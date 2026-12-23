@@ -97,11 +97,11 @@ public final class MinecraftAdapter26Test {
             testRenderLayersAndJeiTransfer(tmp);
             testCloudsRetargetF1DropsAndHeldItem(tmp);
             testJeiDefaultsUninstallAndSenderDeferral(tmp);
-            testVesselReadersMouseButtonsCommandExecAndCleanup(tmp);
+            testMouseButtonsCommandExecAndCleanup(tmp);
             testDefaultsKnownPackCommandExecAndEffectSync(tmp);
             testFogSkyEffectsAndBlockInteractDefId(tmp);
             testCommandVetoCombatUseOnAndCreative(tmp);
-            testVesselWireupHeldMetaAndCommittedBreak26(tmp);
+            testHeldMetaAndCommittedBreak26(tmp);
             testShadowGuardEntityChunkKeybindAndNetBridge26(tmp);
             testPortBusSerializerStopClearAndBroadcastDedup26(tmp);
             testOpaquePortBusRebuildAndResolverEpoch26(tmp);
@@ -1081,7 +1081,6 @@ public final class MinecraftAdapter26Test {
     }
 
     private static void testRenderLayersAndJeiTransfer(Path tmp) throws Exception {
-        VesselSuite.getInstance().resetForTest();
         try {
             ClassLoader tcl = MinecraftAdapter26Test.class.getClassLoader();
             Field fPcl = HostSuite.privateField(MinecraftAdapter26.class, "proxyClassLoader");
@@ -1326,7 +1325,6 @@ public final class MinecraftAdapter26Test {
             }
         } finally {
             ProxyBlockFactory.resetRuntimeStateForTest();
-            VesselSuite.getInstance().resetForTest();
         }
     }
 
@@ -1844,8 +1842,6 @@ public final class MinecraftAdapter26Test {
     }
 
     private static void testWorldActionsDirtyGateAndHideGui(Path tmp) throws Exception {
-        VesselPatchHooks.resetForTest();
-        VesselConfigBridge.applyConfig("vessel.profile", "off");
         String[][] cls = {
             { Mc26PatchPlan.CLS_MINECRAFT, V11Mc26.class.getName().replace('.', '/') },
             { "net/minecraft/client/Options", V11Opt26.class.getName().replace('.', '/') },
@@ -1912,27 +1908,14 @@ public final class MinecraftAdapter26Test {
             check("1".equals(b.configs.get("hud.hidden")), "26 hideGui=true -> hud.hidden=1");
             checkEq(afterFirst + 1L, b.setConfigCalls.get(), "26 transition emits once");
 
-            // onSectionDirty skips ingest when Vessel & hooks 40..42 are off.
+            // onSectionDirty feeds chunk ingest only while a mod subscribes to one of the hooks 40..42.
             MinecraftAdapter26.onSectionDirty(lr, 2, 3, 4);
-            checkEq(0L, lvl.chunkLookups, "26 onSectionDirty skipped when gated");
-            VesselPatchHooks.setEnabled(true);
-            VesselAotRuntime.drawStateCache().putSection(0, 2, 3, 4, "b26", 1L);
-            MinecraftAdapter26.onSectionDirty(lr, 2, 3, 4);
-            check(VesselAotRuntime.drawStateCache().getSection(0, 2, 3, 4) == null, "26 VesselPatchHooks.onSectionDirty fired");
-            check(lvl.chunkLookups >= 1, "26 ingest ran when Vessel enabled");
-            VesselPatchHooks.setEnabled(false);
-            int before40 = lvl.chunkLookups;
+            checkEq(0L, lvl.chunkLookups, "26 onSectionDirty skipped without a terrain hook");
             rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_TERRAIN_REBUILD);
             rt.syncHooksMask();
             MinecraftAdapter26.onSectionDirty(lr, 5, 3, 6);
-            check(lvl.chunkLookups > before40, "26 ingest ran when HOOK_TERRAIN_REBUILD set");
-            VesselPatchHooks.setEnabled(true);
-
-            // onSetLevel(null) forwards to VesselPatchHooks.onWorldUnload.
-            VesselAotRuntime.drawStateCache().putSection(0, 8, 1, 8, "b26_wu", 1L);
+            check(lvl.chunkLookups >= 1, "26 ingest ran when HOOK_TERRAIN_REBUILD set");
             MinecraftAdapter26.onSetLevel(mc, null);
-            check(VesselAotRuntime.drawStateCache().getSection(0, 8, 1, 8) == null, "26 onSetLevel(null) calls Vessel onWorldUnload");
-
             // CMD_SYNTH_MOUSE (36) + re-entrancy suppression.
             rt.hostFrame().putFloat(HostAbi.HF_MOUSE_X, -2.0f);
             byte[] click = HostWorldActions.encodeSynthMouse(
@@ -1964,7 +1947,6 @@ public final class MinecraftAdapter26Test {
         } finally {
             ad.uninstall();
             rt.shutdown();
-            VesselPatchHooks.resetForTest();
         }
     }
     public static final class V15KeyEv26 {
@@ -2286,7 +2268,6 @@ public final class MinecraftAdapter26Test {
             }
         } finally {
             ProxyBlockFactory.resetRuntimeStateForTest();
-            VesselSuite.getInstance().resetForTest();
         }
     }
 
@@ -4066,9 +4047,7 @@ public final class MinecraftAdapter26Test {
         private void startUseItem() { useCalls++; }
     }
 
-    private static void testVesselReadersMouseButtonsCommandExecAndCleanup(Path tmp) throws Exception {
-        VesselSuite suite = VesselSuite.getInstance();
-        suite.resetForTest();
+    private static void testMouseButtonsCommandExecAndCleanup(Path tmp) throws Exception {
         String cMc = V29Mc26.class.getName().replace('.', '/');
         String cL = V29Level26.class.getName().replace('.', '/');
         String cRk = V29Rk26.class.getName().replace('.', '/');
@@ -4153,31 +4132,6 @@ public final class MinecraftAdapter26Test {
             V29Mc26 mc = new V29Mc26();
             MinecraftAdapter26.onMinecraftInit(mc);
 
-            // VesselSuite readers bound and functional.
-            VesselSuite.EntityAabbReader er = suite.entityAabbReader();
-            VesselSuite.BlockEntityPosReader ber = suite.blockEntityPosReader();
-            VesselSuite.LightmapKeyProvider lmp = suite.lightmapKeyProvider();
-            check(er != null && ber != null && lmp != null, "26 init binds all 3 VesselSuite readers");
-            V29Entity26 ent = new V29Entity26();
-            ent.bb = new V29Aabb26(1, 2, 3, 4, 5, 6);
-            ent.x = 5; ent.y = 65; ent.z = -15;
-            double[] out = new double[6];
-            check(er.readEntityAabb(ent, out) && out[0] == 0.5d && out[3] == 4.5d, "26 reads inflated AABB");
-            ent.bb = null;
-            check(er.readEntityAabb(ent, out) && out[0] == 3.0d && out[3] == 7.0d, "26 null AABB fallback [x-2..x+2]");
-            ent.bb = new V29Aabb26(0, Double.NaN, 0, 1, 1, 1);
-            check(er.readEntityAabb(ent, out) && out[2] == -17.0d && out[5] == -13.0d, "26 NaN AABB fallback [x-2..x+2]");
-            int[] pos = new int[3];
-            check(ber.readBlockEntityPos(new V29Be26(7, 80, -9), pos)
-                && pos[0] == 7 && pos[1] == 80 && pos[2] == -9, "26 reads BlockEntity pos");
-            long[] k0 = new long[1];
-            long[] k1 = new long[1];
-            check(lmp.readLightmapEnvKey(0.5f, k0), "26 lightmap key valid");
-            mc.options.g.val = Double.valueOf(1.0d);
-            check(lmp.readLightmapEnvKey(0.5f, k1) && k0[0] != k1[0], "26 gamma alters lightmap key");
-            mc.level.skyFlash = 3;
-            check(!lmp.readLightmapEnvKey(0.5f, k1), "26 skyFlash > 0 fails open");
-
             // RenderFrameSync receives renderDistanceChunks * 16.0f.
             check(Math.abs(rt.renderFrameSync().getRenderDistanceBlocks() - 128.0f) < 1.0e-5f,
                 "26 RenderFrameSync renderDistanceBlocks == 128 from Options");
@@ -4223,22 +4177,9 @@ public final class MinecraftAdapter26Test {
             rt.hostFrame().putInt(HostAbi.HF_MOUSE_BUTTONS, 1);
             MinecraftAdapter26.onClientTickHook(mc);
             checkEq(3L, mc.attackCalls, "26 onWorldUnload resets prevSynthMouseButtons");
-
-            // onRunTickHead forwards onFrameBegin to VesselSuite.
-            final int[] fb = { 0 };
-            suite.registerSubsystem("v29-26-l", new VesselSuite.LifecycleListener() {
-                @Override public void onFrameBegin(int d, double x, double y, double z, float yaw, float p, float f, float a, float n, float far, long idx) { fb[0]++; }
-            });
-            MinecraftAdapter26.onRunTickHead(mc, true);
-            checkEq(1L, fb[0], "26 onRunTickHead forwards onFrameBegin to VesselSuite");
-
-            ad.uninstall();
-            check(suite.entityAabbReader() == null && suite.blockEntityPosReader() == null
-                && suite.lightmapKeyProvider() == null, "26 uninstall clears all VesselSuite readers");
         } finally {
             ad.uninstall();
             rt.shutdown();
-            suite.resetForTest();
         }
     }
 
@@ -5194,20 +5135,11 @@ public final class MinecraftAdapter26Test {
         }
     }
 
-    public static final class V95LightmapState26 {
-        public float skyFactor = 1.0f;
-        public float blockFactor = 0.5f;
-    }
-
-    private static void testVesselWireupHeldMetaAndCommittedBreak26(Path tmp) throws Exception {
-        VesselSuite suite = VesselSuite.getInstance();
-        suite.resetForTest();
-        String cLm = V95LightmapState26.class.getName().replace('.', '/');
+    private static void testHeldMetaAndCommittedBreak26(Path tmp) throws Exception {
         String cLvl = V79Level26.class.getName().replace('.', '/');
         String cPos = V79Pos26.class.getName().replace('.', '/');
         byte[] mv = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
-                { VesselLiveReaders.CLS_LIGHTMAP_RENDER_STATE, cLm },
                 { Mc26PatchPlan.CLS_LEVEL, cLvl },
                 { Mc26PatchPlan.CLS_SERVER_LEVEL, cLvl },
                 { "net/minecraft/core/BlockPos", cPos },
@@ -5233,21 +5165,7 @@ public final class MinecraftAdapter26Test {
                 checkEq(0, res.resolveStackMetaId(McComponentSerializers.ModernStack.empty(1L, 0)),
                     "v95-26: empty ModernStack meta_id == 0");
 
-                ad.onInit(new V95LightmapState26(), HostAbi.MC_26_1_2);
-                java.util.function.ToLongFunction<Object> lmProv = suite.lightmapRenderStateKeyProvider();
-                check(lmProv != null, "v95-26: VesselLiveReaders attached lightmapRenderStateKeyProvider");
-                V95LightmapState26 s = new V95LightmapState26();
-                long k0 = lmProv.applyAsLong(s);
-                s.skyFactor = 0.25f;
-                long k1 = lmProv.applyAsLong(s);
-                check(k0 != k1, "v95-26: lightmapRenderStateKeyProvider hashes field changes");
-                check(suite.hudGl() == null, "v95-26: HudGl fails closed without LWJGL");
-                check(suite.immediateBatchSink() == null, "v95-26: BatchSink fails closed without LWJGL");
-                check(suite.sectionCompileDelegate() == null,
-                    "v95-26: unbound VesselSectionCompileDelegate does not occupy sectionCompileDelegate");
-                check(suite.hotLoopGateDelegate() == null,
-                    "v95-26: unbound VesselSectionCompileDelegate does not occupy hotLoopGateDelegate");
-
+                ad.onInit(new Object(), HostAbi.MC_26_1_2);
                 // onBlockBreak (/setblock / affectNeighborsAfterRemoval) sets EV_FLAG_COMMITTED.
                 V79Level26 lvl = new V79Level26(false);
                 ad.onBlockBreak(1, new Object(), lvl, new V79Pos26(WorldEventGate.packBlockPos(8, 64, 9)), false, HostAbi.MC_26_1_2);
@@ -5265,15 +5183,12 @@ public final class MinecraftAdapter26Test {
                 check(rt.vesselMmdl2RegionForTest() == null, "v95-26: null modelManager MMDL2 fails closed");
 
                 ad.uninstall();
-                check(suite.lightmapRenderStateKeyProvider() == null,
-                    "v95-26: uninstall clears lightmapRenderStateKeyProvider");
                 check(rt.heldStackMetaResolver() == null, "v95-26: uninstall clears HeldStackMetaResolver");
             } finally {
                 ad.uninstall();
             }
         } finally {
             rt.shutdown();
-            suite.resetForTest();
         }
     }
 
@@ -6713,8 +6628,6 @@ public final class MinecraftAdapter26Test {
                 return 0;
             }
         };
-        VesselPatchHooks.resetForTest();
-        VesselConfigBridge.applyConfig("vessel.profile", "off");
         HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v4-26"), HostAbi.MC_26_1_2, true, false, false);
         MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
         try {
@@ -6843,7 +6756,6 @@ public final class MinecraftAdapter26Test {
         } finally {
             ad.uninstall();
             rt.shutdown();
-            VesselPatchHooks.resetForTest();
         }
     }
 

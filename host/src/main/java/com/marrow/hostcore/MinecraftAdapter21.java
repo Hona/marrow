@@ -40,9 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
-import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
-import java.util.function.LongSupplier;
 import java.util.function.ToIntFunction;
 
 /**
@@ -96,8 +94,6 @@ public final class MinecraftAdapter21
 
     /** ABI v2 {@code CMD_OPEN_SCREEN} payload length in bytes. */
     public static final int CMD_OPEN_SCREEN_BYTES = 16;
-    private static final long TERRAIN_INGEST_HOOK_MASK =
-        HostAbi.HOOK_TERRAIN_REBUILD | HostAbi.HOOK_TERRAIN_DRAW | HostAbi.HOOK_ENTITY_CULL;
     private static final MethodType MT_O_ = MethodType.methodType(Object.class);
     private static final MethodType MT_O_O = MethodType.methodType(Object.class, Object.class);
     private static final MethodType MT_O_OO = MethodType.methodType(Object.class, Object.class, Object.class);
@@ -380,7 +376,6 @@ public final class MinecraftAdapter21
     private final Object chunkIngestLock = new Object();
     private final AtomicInteger chunkIngestGen = new AtomicInteger();
     private final short[] paletteScratch = new short[ChunkIngestBridge.MAX_INDIRECT_PALETTE_LEN];
-    private final short[] uniformPaletteScratch1 = new short[1];
     private final int[] lightFillScratch = new int[2];
     private final int[] biomesScratch = new int[ChunkIngestBridge.BIOME_COUNT];
     private volatile Object vesselMmdl2BiomeLevel;
@@ -596,17 +591,7 @@ public final class MinecraftAdapter21
         }
     };
     private final Object vesselLock = new Object();
-    private VesselSuite.EntityAabbReader vesselEntityReader;
-    private VesselSuite.BlockEntityPosReader vesselBeReader;
-    private VesselSuite.LightmapKeyProvider vesselLightmapProvider;
-    private VesselChunkRenderDriver.TerrainGl vesselTerrainGl;
-    private VesselHudCacheBridge.HudGl vesselHudGl;
-    private VesselImmediateBatcher.StreamingVboFlushSink vesselBatchSink;
-    private VesselSuite.ServerTickKeyReader vesselServerTickKeyReader;
-    private volatile VesselCullBridge.ChunkIngestOpacityLookup vesselOpacityLookup;
-    private VesselCullBridge vesselOpacityLookupOwner;
     private volatile VesselSectionCompileDelegate vesselSectionCompileDelegate;
-    private boolean vesselSectionCompileAttempted;
     private boolean vesselRendererNamesRegistered;
     private volatile boolean contentRegistered;
     private volatile boolean proxyCallbacksInstalled;
@@ -1178,7 +1163,7 @@ public final class MinecraftAdapter21
         }
         runtime.portStore().setChangeListener(null);
         activeSoundVoices.clear();
-        detachVesselSuiteReaders();
+        detachVesselRuntime();
         runtime.uninstallFromBridge();
     }
 
@@ -1293,7 +1278,7 @@ public final class MinecraftAdapter21
         ClassLoader initCl = mc != null ? mc.getClass().getClassLoader() : resolveGameClassLoader();
         if (!runtime.isDedicatedServer()) {
             Handles initHnd = handles != null ? handles : ensureHandlesForLoader(initCl);
-            attachVesselSuiteReaders(initCl, initHnd);
+            attachVesselRuntime(initCl, initHnd);
         }
         applyClientRenderLayersIfNeeded(initCl);
         if (!runtime.isDedicatedServer()) {
@@ -1542,7 +1527,7 @@ public final class MinecraftAdapter21
         }
         lastPrewarmScreenRef = null;
         WorldLoadAccel.shutdownWorldStemPrewarmer();
-        detachVesselSuiteReaders();
+        detachVesselRuntime();
         runtime.shutdown();
     }
 
@@ -1615,7 +1600,6 @@ public final class MinecraftAdapter21
         boolean wasMarrowScreenOpen = this.marrowScreenOpen;
         int out = runtime.onFrameBegin(mc);
         OffHeapRegion frame = runtime.hostFrame();
-        forwardVesselBeginFrame(frame);
         runtime.onShaderFrameBegin(frame != null ? frame.address() : 0L);
         try {
             applyClientControlOutputs(mc, out, wasMarrowScreenOpen);
@@ -1767,7 +1751,7 @@ public final class MinecraftAdapter21
         boolean isShadow = inShadowPass || (gb != null && gb.isInShadowPass());
         boolean gbEnabled = gb != null && gb.isEnabled();
         boolean shaderActive = gbEnabled || runtime.isExternalZipShaderActive();
-        boolean shadedMdi = shaderActive && gbEnabled && VesselConfigBridge.isShadedMdiEnabled();
+        boolean shadedMdi = shaderActive && gbEnabled && runtime.isShadedTerrainEnabled();
         if (isShadow && !shadedMdi) {
             return false;
         }
@@ -2416,7 +2400,7 @@ public final class MinecraftAdapter21
         HostCoreRuntime.writeTerrainFogParams(frame, fogR, fogG, fogB, fogA, fogStart, fogEnd, shape, hasColor && hasRange);
     }
 
-    /** Releases any managed shadow framebuffer target and notifies Vessel on world unload. */
+    /** Releases any managed shadow framebuffer target and per-world runtime state on world unload. */
     public void onWorldUnload() {
         lastPrewarmScreenRef = null;
         shaderEnvSyncedThisFrame = false;
@@ -2429,10 +2413,6 @@ public final class MinecraftAdapter21
         OffHeapRegion frame = runtime.hostFrame();
         int dim = frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0;
         clearVanillaPortWatchesForDim(dim);
-        VesselCullBridge.ChunkIngestOpacityLookup opLookup = this.vesselOpacityLookup;
-        if (opLookup != null) {
-            opLookup.unloadWorld(dim);
-        }
         VesselSectionCompileDelegate scd = this.vesselSectionCompileDelegate;
         if (scd != null) {
             try {
@@ -2444,94 +2424,16 @@ public final class MinecraftAdapter21
                 diag.warn("VESSEL_SCD_DRAIN_FAIL", "VesselSectionCompileDelegate.drainPendingReleases failed: " + t);
             }
         }
-        runtime.onWorldUnload(dim);
+        runtime.onWorldUnload();
     }
 
-    private void forwardVesselBeginFrame(OffHeapRegion frame) {
-        RenderFrameSync rfs = runtime.renderFrameSync();
-        InputDpiNormalizer.Viewport vp = runtime.inputNormalizer().getCurrentViewport();
-        float aspect = (vp.fbWidth > 0 && vp.fbHeight > 0)
-            ? ((float) vp.fbWidth / (float) vp.fbHeight)
-            : (16.0f / 9.0f);
-        int dim = frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0;
-        long frameIdx = frame != null ? frame.getLong(HostAbi.HF_FRAME_INDEX) : runtime.frameCount();
-        HostCoreRuntime.forwardVesselFrameBegin(
-            dim,
-            rfs.getCamX(), rfs.getCamY(), rfs.getCamZ(),
-            rfs.getYaw(), rfs.getPitch(),
-            rfs.getEffectiveFovDeg(),
-            aspect,
-            rfs.getDepthNear(), rfs.getDepthFar(),
-            frameIdx,
-            diag);
-    }
-
-    private void attachVesselSuiteReaders(ClassLoader cl, final Handles hnd) {
+    private void attachVesselRuntime(ClassLoader cl, final Handles hnd) {
         if (hnd == null) {
             return;
         }
-        VesselSuite suite = VesselSuite.getInstance();
         synchronized (vesselLock) {
-            VesselSuite.EntityAabbReader nextEntity = buildVesselEntityReader(hnd);
-            if (suite != null && (suite.entityAabbReader() == null || suite.entityAabbReader() == vesselEntityReader)) {
-                suite.setEntityAabbReader(nextEntity);
-                vesselEntityReader = nextEntity;
-            }
-            VesselSuite.BlockEntityPosReader nextBe = buildVesselBeReader(hnd);
-            if (suite != null && (suite.blockEntityPosReader() == null || suite.blockEntityPosReader() == vesselBeReader)) {
-                suite.setBlockEntityPosReader(nextBe);
-                vesselBeReader = nextBe;
-            }
-            VesselSuite.LightmapKeyProvider nextLm = buildVesselLightmapProvider(hnd);
-            if (suite != null && (suite.lightmapKeyProvider() == null || suite.lightmapKeyProvider() == vesselLightmapProvider)) {
-                suite.setLightmapKeyProvider(nextLm);
-                vesselLightmapProvider = nextLm;
-            }
-            if (suite != null) {
-                boolean hadEntity = suite.entityAabbReader() != null;
-                boolean hadBe = suite.blockEntityPosReader() != null;
-                boolean hadSrvTick = suite.serverTickKeyReader() != null;
-                LongSupplier tickSupplier = new LongSupplier() {
-                    @Override
-                    public long getAsLong() {
-                        return runtime.serverTickCount();
-                    }
-                };
-                try {
-                    VesselLiveReaders.attachAllIfReady(
-                        HostAbi.MC_1_21_1, hnd.symbols, cl, suite, null, tickSupplier, diag);
-                } catch (Throwable t) {
-                    if (t instanceof VirtualMachineError) {
-                        throw (VirtualMachineError) t;
-                    }
-                    diag.warn("VESSEL_LIVE_READERS_FAIL", "VesselLiveReaders.attachAllIfReady failed: " + t);
-                }
-                if (!hadEntity && suite.entityAabbReader() != null) {
-                    vesselEntityReader = suite.entityAabbReader();
-                }
-                if (!hadBe && suite.blockEntityPosReader() != null) {
-                    vesselBeReader = suite.blockEntityPosReader();
-                }
-                if (!hadSrvTick && suite.serverTickKeyReader() != null) {
-                    vesselServerTickKeyReader = suite.serverTickKeyReader();
-                }
-                if (runtime.isVesselTerrainDrawActive()) {
-                    vesselTerrainGl = HostCoreRuntime.attachVesselTerrainGl(
-                        HostAbi.MC_1_21_1, cl, suite, vesselTerrainGl, diag);
-                    vesselHudGl = HostCoreRuntime.attachVesselHudGl(
-                        HostAbi.MC_1_21_1, cl, suite, vesselHudGl, diag);
-                    vesselBatchSink = HostCoreRuntime.attachVesselImmediateBatchSink(
-                        cl, suite, vesselBatchSink, diag);
-                    attachVesselSectionCompileDelegateLocked(cl, hnd.symbols, suite);
-                }
-                VesselCullBridge cull = suite.cullBridge();
-                if (cull != null && (vesselOpacityLookup == null || vesselOpacityLookupOwner != cull)) {
-                    VesselCullBridge.ChunkIngestOpacityLookup nextLookup =
-                        new VesselCullBridge.ChunkIngestOpacityLookup();
-                    cull.setOpacityLookup(nextLookup);
-                    vesselOpacityLookup = nextLookup;
-                    vesselOpacityLookupOwner = cull;
-                }
+            if (vesselSectionCompileDelegate == null) {
+                vesselSectionCompileDelegate = runtime.installSectionCompileVeto(hnd.symbols, cl, diag);
             }
             if (HostCoreRuntime.registerVesselRendererMemberNames(
                 hnd.symbols,
@@ -2547,45 +2449,10 @@ public final class MinecraftAdapter21
         }
     }
 
-    private void detachVesselSuiteReaders() {
-        VesselSuite suite = VesselSuite.getInstance();
+    private void detachVesselRuntime() {
         synchronized (vesselLock) {
-            if (suite != null) {
-                if (vesselEntityReader != null && suite.entityAabbReader() == vesselEntityReader) {
-                    suite.setEntityAabbReader(null);
-                }
-                if (vesselBeReader != null && suite.blockEntityPosReader() == vesselBeReader) {
-                    suite.setBlockEntityPosReader(null);
-                }
-                if (vesselLightmapProvider != null && suite.lightmapKeyProvider() == vesselLightmapProvider) {
-                    suite.setLightmapKeyProvider(null);
-                }
-                if (vesselServerTickKeyReader != null
-                    && suite.serverTickKeyReader() == vesselServerTickKeyReader) {
-                    suite.setServerTickKeyReader(null);
-                }
-                if (vesselTerrainGl != null && suite.terrainGl() == vesselTerrainGl) {
-                    suite.setTerrainGl(null);
-                }
-                if (vesselSectionCompileDelegate != null
-                    && suite.sectionCompileDelegate() == vesselSectionCompileDelegate) {
-                    suite.setSectionCompileDelegate(null);
-                }
-            }
-            HostCoreRuntime.detachVesselHudGl(suite, vesselHudGl, diag);
-            HostCoreRuntime.detachVesselImmediateBatchSink(suite, vesselBatchSink, diag);
-            if (vesselOpacityLookupOwner != null) {
-                vesselOpacityLookupOwner.setOpacityLookup(null);
-                vesselOpacityLookupOwner = null;
-            }
-            VesselCullBridge.ChunkIngestOpacityLookup prevLookup = vesselOpacityLookup;
-            vesselOpacityLookup = null;
-            if (prevLookup != null) {
-                prevLookup.clear();
-            }
             VesselSectionCompileDelegate prevScd = vesselSectionCompileDelegate;
             vesselSectionCompileDelegate = null;
-            vesselSectionCompileAttempted = false;
             if (prevScd != null) {
                 try {
                     prevScd.close();
@@ -2596,54 +2463,11 @@ public final class MinecraftAdapter21
                     diag.warn("VESSEL_SCD_CLOSE_FAIL", "VesselSectionCompileDelegate.close failed: " + t);
                 }
             }
-            vesselEntityReader = null;
-            vesselBeReader = null;
-            vesselLightmapProvider = null;
-            vesselServerTickKeyReader = null;
-            vesselTerrainGl = null;
-            vesselHudGl = null;
-            vesselBatchSink = null;
             runtime.clearVesselMmdl2Region(true);
             if (vesselRendererNamesRegistered) {
                 vesselRendererNamesRegistered = false;
                 HostCoreRuntime.resetVesselRendererMemberNames();
             }
-        }
-    }
-
-    private void attachVesselSectionCompileDelegateLocked(ClassLoader cl, SymbolTable sym, VesselSuite suite) {
-        if (vesselSectionCompileDelegate != null || vesselSectionCompileAttempted
-            || sym == null || suite == null || !suite.isInitialized() || runtime.isDedicatedServer()) {
-            return;
-        }
-        if (suite.sectionCompileDelegate() != null) {
-            return;
-        }
-        long gen = suite.shutdownGeneration();
-        vesselSectionCompileAttempted = true;
-        try {
-            BooleanSupplier owning = new BooleanSupplier() {
-                @Override
-                public boolean getAsBoolean() {
-                    return VesselConfigBridge.isMdiTerrainEnabled();
-                }
-            };
-            VesselSectionCompileDelegate bound =
-                VesselSectionCompileDelegate.bind(sym, cl, owning, null, null, diag);
-            if (bound != null && bound.isBound()) {
-                if (suite.setSectionCompileDelegateIfAbsent(bound, gen)) {
-                    vesselSectionCompileDelegate = bound;
-                } else {
-                    bound.close();
-                }
-            } else if (bound != null) {
-                bound.close();
-            }
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
-            }
-            diag.warn("VESSEL_SCD_BIND_FAIL", "VesselSectionCompileDelegate.bind failed: " + t);
         }
     }
 
@@ -2848,276 +2672,12 @@ public final class MinecraftAdapter21
         int fancyOverride = level == null
             ? readDesiredFancyLeaves21(hnd, mc)
             : VesselMmdl2Exporter.ReflectiveModelExportSource.FANCY_LEAVES_UNKNOWN;
-        boolean[] prevOpaque = runtime.vesselOpaqueByState();
         if (runtime.exportAndPublishVesselMmdl2(
             HostAbi.MC_1_21_1, sym, cl, mm, blockColors, biomes, fancyOverride, diag)) {
             if (level != null && !biomes.isEmpty()) {
                 this.vesselMmdl2BiomeLevel = level;
             }
-            boolean[] nextOpaque = runtime.vesselOpaqueByState();
-            VesselCullBridge.ChunkIngestOpacityLookup opLookup = this.vesselOpacityLookup;
-            if (opLookup != null && prevOpaque != nextOpaque) {
-                opLookup.clear();
-            }
         }
-    }
-
-    private VesselSuite.EntityAabbReader buildVesselEntityReader(final Handles hnd) {
-        final MethodHandle getCullBb = hnd.mEntGetBoundingBoxForCulling;
-        final MethodHandle getBb = hnd.mEntGetBoundingBox;
-        final MethodHandle minX = hnd.gAabbMinX;
-        final MethodHandle minY = hnd.gAabbMinY;
-        final MethodHandle minZ = hnd.gAabbMinZ;
-        final MethodHandle maxX = hnd.gAabbMaxX;
-        final MethodHandle maxY = hnd.gAabbMaxY;
-        final MethodHandle maxZ = hnd.gAabbMaxZ;
-        if ((getCullBb == null && getBb == null)
-            || minX == null || minY == null || minZ == null
-            || maxX == null || maxY == null || maxZ == null) {
-            return null;
-        }
-        final Class<?> clsEntity = hnd.clsEntity;
-        final MethodHandle noCulling = hnd.gEntNoCulling;
-        final MethodHandle posX = adapt(hnd.mEntGetX, MT_D_O);
-        final MethodHandle posY = adapt(hnd.mEntGetY, MT_D_O);
-        final MethodHandle posZ = adapt(hnd.mEntGetZ, MT_D_O);
-        return new VesselSuite.EntityAabbReader() {
-            @Override
-            public boolean readEntityAabb(Object entity, double[] outMinMax6) {
-                if (entity == null || outMinMax6 == null || outMinMax6.length < 6
-                    || (clsEntity != null && !clsEntity.isInstance(entity))) {
-                    return false;
-                }
-                try {
-                    if (noCulling != null && (boolean) noCulling.invokeExact(entity)) {
-                        return false;
-                    }
-                    Object bb = getCullBb != null ? getCullBb.invokeExact(entity) : null;
-                    if (bb == null && getBb != null) {
-                        bb = getBb.invokeExact(entity);
-                    }
-                    if (bb != null && HostCoreRuntime.writeInflatedEntityAabb(
-                        (double) minX.invokeExact(bb),
-                        (double) minY.invokeExact(bb),
-                        (double) minZ.invokeExact(bb),
-                        (double) maxX.invokeExact(bb),
-                        (double) maxY.invokeExact(bb),
-                        (double) maxZ.invokeExact(bb),
-                        outMinMax6
-                    )) {
-                        return true;
-                    }
-                    if (posX != null && posY != null && posZ != null) {
-                        return HostCoreRuntime.writeFallbackEntityAabb(
-                            (double) posX.invokeExact(entity),
-                            (double) posY.invokeExact(entity),
-                            (double) posZ.invokeExact(entity),
-                            outMinMax6
-                        );
-                    }
-                    return false;
-                } catch (Throwable t) {
-                    if (t instanceof VirtualMachineError) {
-                        throw (VirtualMachineError) t;
-                    }
-                    handleInvokeError("vessel.entityAabb", t);
-                    return false;
-                }
-            }
-
-            @Override
-            public int readCullFlags(Object entity) {
-                if (entity == null || noCulling == null
-                    || (clsEntity != null && !clsEntity.isInstance(entity))) {
-                    return VesselPatchHooks.CULL_FLAG_NONE;
-                }
-                try {
-                    return (boolean) noCulling.invokeExact(entity)
-                        ? VesselPatchHooks.CULL_FLAG_ALWAYS_VISIBLE
-                        : VesselPatchHooks.CULL_FLAG_NONE;
-                } catch (Throwable t) {
-                    if (t instanceof VirtualMachineError) {
-                        throw (VirtualMachineError) t;
-                    }
-                    handleInvokeError("vessel.entityCullFlags", t);
-                    return VesselPatchHooks.CULL_FLAG_NONE;
-                }
-            }
-        };
-    }
-
-    private VesselSuite.BlockEntityPosReader buildVesselBeReader(final Handles hnd) {
-        final MethodHandle getPos = hnd.mBeGetBlockPos;
-        final MethodHandle asLong = adapt(hnd.mPosAsLong, MT_J_O);
-        if (getPos == null || asLong == null) {
-            return null;
-        }
-        final Class<?> clsBe = hnd.clsBlockEntity;
-        return new VesselSuite.BlockEntityPosReader() {
-            @Override
-            public boolean readBlockEntityPos(Object blockEntity, int[] outXyz3) {
-                if (blockEntity == null || outXyz3 == null || outXyz3.length < 3
-                    || (clsBe != null && !clsBe.isInstance(blockEntity))) {
-                    return false;
-                }
-                try {
-                    Object pos = getPos.invokeExact(blockEntity);
-                    if (pos == null) {
-                        return false;
-                    }
-                    long packed = (long) asLong.invokeExact(pos);
-                    HostCoreRuntime.unpackBlockPosLong(packed, outXyz3);
-                    return true;
-                } catch (Throwable t) {
-                    if (t instanceof VirtualMachineError) {
-                        throw (VirtualMachineError) t;
-                    }
-                    handleInvokeError("vessel.bePos", t);
-                    return false;
-                }
-            }
-        };
-    }
-
-    private VesselSuite.LightmapKeyProvider buildVesselLightmapProvider(final Handles hnd) {
-        final MethodHandle getLevel = adapt(hnd.gMcLevel, MT_O_O);
-        final MethodHandle getPlayer = adapt(hnd.gMcPlayer, MT_O_O);
-        final MethodHandle getOptions = hnd.gMcOptions;
-        final MethodHandle getDim = adapt(hnd.mLevelDimension, MT_O_O);
-        final MethodHandle getRkLoc = adapt(hnd.mRkLocation, MT_O_O);
-        final MethodHandle getDayTime = adapt(hnd.mLevelDayTime, MT_J_O);
-        final MethodHandle getRain = adapt(hnd.mLevelRain, MT_F_OF);
-        final MethodHandle getThunder = adapt(hnd.mLevelThunder, MT_F_OF);
-        final MethodHandle getGammaOpt = hnd.mOptGamma;
-        final MethodHandle getOptVal = hnd.mOptInstanceGet;
-        final MethodHandle getNvHolder = adapt(hnd.gMobEffectsNightVision, MT_O_);
-        final MethodHandle getDarkHolder = hnd.gMobEffectsDarkness;
-        final MethodHandle hasEffect = adapt(hnd.mLivingHasEffect, MT_Z_OO);
-        final MethodHandle getEffect = adapt(hnd.mLivingGetEffect, MT_O_OO);
-        final MethodHandle getEffectDur = adapt(hnd.mEffectGetDuration, MT_I_O);
-        final MethodHandle getNvScale = adapt(hnd.mGrNightVisionScale, MT_F_OF);
-        final MethodHandle getBlendFactor = hnd.mEffectGetBlendFactor;
-        final MethodHandle getSkyFlash = hnd.mClientLevelSkyFlashTime;
-        final MethodHandle getGameRenderer = hnd.gMcGameRenderer;
-        final MethodHandle getLightTexture = hnd.mGrLightTexture;
-        final MethodHandle getLtUpdateNeeded = hnd.gLtUpdateNeeded;
-        final MethodHandle getScreen = hnd.gMcScreen;
-        final Class<?> clsReceivingScreen = hnd.clsReceivingLevelScreen;
-        final boolean ready = getLevel != null && getPlayer != null && getOptions != null
-            && getDim != null && getRkLoc != null && getDayTime != null
-            && getRain != null && getThunder != null && getGammaOpt != null && getOptVal != null
-            && getNvHolder != null && getDarkHolder != null && hasEffect != null && getSkyFlash != null
-            && getGameRenderer != null && getLightTexture != null && getLtUpdateNeeded != null;
-        return new VesselSuite.LightmapKeyProvider() {
-            private volatile CachedDimId cachedDim;
-
-            @Override
-            public boolean readLightmapEnvKey(float partialTick, long[] outEnvKey1) {
-                if (!ready || !Float.isFinite(partialTick) || outEnvKey1 == null || outEnvKey1.length < 1) {
-                    return false;
-                }
-                if (lastWasReceivingScreen) {
-                    return false;
-                }
-                Object mc = minecraftInstance;
-                if (mc == null) {
-                    return false;
-                }
-                try {
-                    // Fail open when LightTexture.updateLightTexture is false so HEAD_VETO never
-                    // caches an env key ahead of vanilla's early return and latches the initial
-                    // 0xFFFFFFFF lightmap (or a pre-pause/pre-tick state).
-                    Object gr = getGameRenderer.invokeExact(mc);
-                    Object lt = gr != null ? getLightTexture.invokeExact(gr) : null;
-                    if (lt == null || !(boolean) getLtUpdateNeeded.invokeExact(lt)) {
-                        return false;
-                    }
-                    if (clsReceivingScreen != null && getScreen != null) {
-                        Object screen = getScreen.invokeExact(mc);
-                        if (screen != null && clsReceivingScreen.isInstance(screen)) {
-                            return false;
-                        }
-                    }
-                    Object lvl = getLevel.invokeExact(mc);
-                    Object player = getPlayer.invokeExact(mc);
-                    Object opts = getOptions.invokeExact(mc);
-                    if (lvl == null || player == null || opts == null) {
-                        return false;
-                    }
-                    int skyFlash = (int) getSkyFlash.invokeExact(lvl);
-                    if (skyFlash > 0) {
-                        return false;
-                    }
-                    Object rk = getDim.invokeExact(lvl);
-                    if (rk == null) {
-                        return false;
-                    }
-                    final int dim;
-                    CachedDimId cd = cachedDim;
-                    if (cd != null && cd.key == rk) {
-                        dim = cd.dimId;
-                    } else {
-                        Object loc = getRkLoc.invokeExact(rk);
-                        if (loc == null) {
-                            return false;
-                        }
-                        dim = encodeDimId(loc.toString());
-                        cachedDim = new CachedDimId(rk, dim);
-                    }
-                    long worldTime = (long) getDayTime.invokeExact(lvl);
-                    float pt = Math.max(0.0f, Math.min(1.0f, partialTick));
-                    float rain = (float) getRain.invokeExact(lvl, pt);
-                    float thunder = (float) getThunder.invokeExact(lvl, pt);
-                    Object gammaInst = getGammaOpt.invokeExact(opts);
-                    Object gammaObj = gammaInst != null ? getOptVal.invokeExact(gammaInst) : null;
-                    if (!(gammaObj instanceof Number)) {
-                        return false;
-                    }
-                    float gamma = ((Number) gammaObj).floatValue();
-                    Object nvHolder = getNvHolder.invokeExact();
-                    Object darkHolder = getDarkHolder.invokeExact();
-                    if (nvHolder == null || darkHolder == null) {
-                        return false;
-                    }
-                    float nightVision = 0.0f;
-                    if ((boolean) hasEffect.invokeExact(player, nvHolder)) {
-                        nightVision = 1.0f;
-                        if (getNvScale != null) {
-                            float s = (float) getNvScale.invokeExact(player, pt);
-                            if (Float.isFinite(s)) {
-                                nightVision = Math.max(0.0f, Math.min(1.0f, s));
-                            }
-                        } else if (getEffect != null && getEffectDur != null) {
-                            Object eff = getEffect.invokeExact(player, nvHolder);
-                            if (eff != null) {
-                                nightVision = nightVisionFromDuration((int) getEffectDur.invokeExact(eff), pt);
-                            }
-                        }
-                    }
-                    float darkness = 0.0f;
-                    if ((boolean) hasEffect.invokeExact(player, darkHolder)) {
-                        darkness = 1.0f;
-                        if (getEffect != null && getBlendFactor != null) {
-                            Object eff = getEffect.invokeExact(player, darkHolder);
-                            if (eff != null) {
-                                float bf = (float) getBlendFactor.invokeExact(eff, player, pt);
-                                if (Float.isFinite(bf)) {
-                                    darkness = Math.max(0.0f, Math.min(1.0f, bf));
-                                }
-                            }
-                        }
-                    }
-                    return HostCoreRuntime.computeLightmapEnvKey(
-                        dim, worldTime, rain, thunder, gamma, nightVision, darkness, skyFlash, outEnvKey1);
-                } catch (Throwable t) {
-                    if (t instanceof VirtualMachineError) {
-                        throw (VirtualMachineError) t;
-                    }
-                    handleInvokeError("vessel.lightmapKey", t);
-                    return false;
-                }
-            }
-        };
     }
 
     void setShadowGlForTest(ShaderShadowPassDriver.ShadowGl gl) {
@@ -3970,8 +3530,7 @@ public final class MinecraftAdapter21
         long dirtyStartNs = onRender ? System.nanoTime() : 0L;
         try {
             dirtySectionEvents++;
-            boolean vesselOn = VesselPatchHooks.ENABLED;
-            boolean wantIngest = vesselOn || (runtime.activeHooksMask() & TERRAIN_INGEST_HOOK_MASK) != 0L;
+            boolean wantIngest = runtime.isTerrainIngestActive();
             if (!markDirtySection(sx, sy, sz)) {
                 if (wantIngest) {
                     // Defer duplicate same-tick dirties so post-light-update snapshots are not lost.
@@ -3982,12 +3541,8 @@ public final class MinecraftAdapter21
             runtime.hostFrame().putInt(HostAbi.HF_CHUNK_DIRTY, 1);
             if (wantIngest) {
                 if (onRender && this.slowFrameDirtyNs >= PENDING_INGEST_BUDGET_NS) {
-                    if (vesselOn) {
-                        OffHeapRegion frame = runtime.hostFrame();
-                        runtime.onSectionDirty(frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0, sx, sy, sz);
-                    }
                     enqueueIngestRetry(sx, sy, sz);
-                } else if (!ingestDirtySection(levelRenderer, sx, sy, sz, vesselOn)) {
+                } else if (!ingestDirtySection(levelRenderer, sx, sy, sz, true)) {
                     enqueueIngestRetry(sx, sy, sz);
                 }
             }
@@ -4184,7 +3739,7 @@ public final class MinecraftAdapter21
         if (!pendingLightRetryNonEmpty || budget <= 0 || runtime.isShutdown()) {
             return;
         }
-        if (!VesselPatchHooks.ENABLED && (runtime.activeHooksMask() & TERRAIN_INGEST_HOOK_MASK) == 0L) {
+        if (!runtime.isTerrainIngestActive()) {
             return;
         }
         long lightStartNs = System.nanoTime();
@@ -4322,7 +3877,7 @@ public final class MinecraftAdapter21
         if (!pendingIngestRetryNonEmpty || budget <= 0 || runtime.isShutdown()) {
             return;
         }
-        if (!VesselPatchHooks.ENABLED && (runtime.activeHooksMask() & TERRAIN_INGEST_HOOK_MASK) == 0L) {
+        if (!runtime.isTerrainIngestActive()) {
             return;
         }
         long ingestStartNs = System.nanoTime();
@@ -4367,7 +3922,7 @@ public final class MinecraftAdapter21
                 @Override
                 public boolean accept(long key) {
                     return ingestDirtySection(
-                        null, unpackDirtySx(key), unpackDirtySy(key), unpackDirtySz(key), false, false
+                        null, unpackDirtySx(key), unpackDirtySy(key), unpackDirtySz(key), false
                     );
                 }
             }
@@ -4844,7 +4399,7 @@ public final class MinecraftAdapter21
             clientSide = true;
         }
         boolean terrainDrawActive = runtime.isVesselTerrainDrawActive();
-        if (clientSide && !terrainDrawActive && !VesselPatchHooks.ENABLED) {
+        if (clientSide && !terrainDrawActive) {
             return;
         }
         if (hnd != null) {
@@ -4898,9 +4453,6 @@ public final class MinecraftAdapter21
                     }
                 }
             } else if (kind == HostAbi.EV_CHUNK_UNLOAD) {
-                if (terrainDrawActive || VesselPatchHooks.ENABLED) {
-                    runtime.onChunkUnload(dim, cx, cz);
-                }
                 if (allowIngest) {
                     clearIngestRetryColumn(cx, cz);
                     clearLightRetryColumn(cx, cz);
@@ -8684,7 +8236,6 @@ public final class MinecraftAdapter21
                 Object prevLvl = prevRef != null ? prevRef.get() : null;
                 if (lvl != prevLvl) {
                     this.lastObservedClientLevel = lvl != null ? new WeakReference<Object>(lvl) : null;
-                    VesselPatchHooks.invalidateRenderFactorCaches();
                     if (prevLvl != null || lvl == null) {
                         standingChunkIngestedThisWorld = false;
                         firstWorldFrameMarkedThisWorld = false;
@@ -10257,7 +9808,6 @@ public final class MinecraftAdapter21
                             }
                             this.lastWasReceivingScreen = false;
                             this.receivingScreenTicks = 0;
-                            VesselPatchHooks.invalidateRenderFactorCaches();
                             String line = runtime.worldLoadPhases().markReceivingScreenClosedAndFormat();
                             if (line != null) {
                                 System.out.println(line);
@@ -10276,7 +9826,6 @@ public final class MinecraftAdapter21
         if (this.lastWasReceivingScreen) {
             this.lastWasReceivingScreen = false;
             this.receivingScreenTicks = 0;
-            VesselPatchHooks.invalidateRenderFactorCaches();
             String line = runtime.worldLoadPhases().markReceivingScreenClosedAndFormat();
             if (line != null) {
                 System.out.println(line);
@@ -11868,16 +11417,6 @@ public final class MinecraftAdapter21
         }
     }
 
-    private static final class CachedDimId {
-        final Object key;
-        final int dimId;
-
-        CachedDimId(Object key, int dimId) {
-            this.key = key;
-            this.dimId = dimId;
-        }
-    }
-
     private static int normalizeStateBits(int sb) {
         int m = sb & (ProxyBlockFactory.STATE_FACING
             | ProxyBlockFactory.STATE_LIT
@@ -13380,10 +12919,6 @@ public final class MinecraftAdapter21
     }
 
     private void emitUnloadColumn(int dim, int cx, int cz) {
-        VesselCullBridge.ChunkIngestOpacityLookup opLookup = this.vesselOpacityLookup;
-        if (opLookup != null) {
-            opLookup.unloadColumn(dim, cx, cz);
-        }
         OffHeapRegion ring = ensureChunkIngestRing();
         if (ring == null) {
             return;
@@ -13397,10 +12932,6 @@ public final class MinecraftAdapter21
     }
 
     private void emitUnloadSection(int dim, int sx, int sy, int sz) {
-        VesselCullBridge.ChunkIngestOpacityLookup opLookup = this.vesselOpacityLookup;
-        if (opLookup != null) {
-            opLookup.unloadSection(dim, sx, sy, sz);
-        }
         OffHeapRegion ring = ensureChunkIngestRing();
         if (ring == null) {
             return;
@@ -13413,14 +12944,7 @@ public final class MinecraftAdapter21
         }
     }
 
-    private boolean ingestDirtySection(Object levelRenderer, int sx, int sy, int sz, boolean notifyVessel) {
-        return ingestDirtySection(levelRenderer, sx, sy, sz, notifyVessel, true);
-    }
-
-    private boolean ingestDirtySection(
-        Object levelRenderer, int sx, int sy, int sz, boolean notifyVessel, boolean playerEdit
-    ) {
-        boolean vesselNotified = false;
+    private boolean ingestDirtySection(Object levelRenderer, int sx, int sy, int sz, boolean playerEdit) {
         try {
             Handles hnd = ensureHandles(levelRenderer != null ? levelRenderer : minecraftInstance);
             if (hnd == null) {
@@ -13438,10 +12962,6 @@ public final class MinecraftAdapter21
                 return true;
             }
             int dim = readDimensionId(hnd, level);
-            if (notifyVessel) {
-                runtime.onSectionDirty(dim, sx, sy, sz);
-                vesselNotified = true;
-            }
             if (hnd.mChunkGetSections == null) {
                 return true;
             }
@@ -13477,11 +12997,6 @@ public final class MinecraftAdapter21
             }
             logOnceInfo("MC21_INGEST_DIRTY_ERR", "ingestDirtySection failed: " + t.getMessage());
             return true;
-        } finally {
-            if (notifyVessel && !vesselNotified) {
-                OffHeapRegion frame = runtime.hostFrame();
-                runtime.onSectionDirty(frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0, sx, sy, sz);
-            }
         }
     }
 
@@ -13701,7 +13216,6 @@ public final class MinecraftAdapter21
                     chunkSectionsIngested++;
                     recordIngestedSectionLightState(dim, sx, sy, sz, skyState, blkState, trackLightRetry, lightCorrect);
                 }
-                recordUniformOpacity21Locked(dim, sx, sy, sz, 0);
                 return wrote;
             }
             if (hnd.mSectionGetStates == null || hnd.gPcData == null
@@ -13739,7 +13253,6 @@ public final class MinecraftAdapter21
                     chunkSectionsIngested++;
                     recordIngestedSectionLightState(dim, sx, sy, sz, skyState, blkState, trackLightRetry, lightCorrect);
                 }
-                recordUniformOpacity21Locked(dim, sx, sy, sz, gid);
                 return wrote;
             }
             if (bpe < 1 || bpe > ChunkIngestBridge.MAX_DIRECT_BPE) {
@@ -13766,7 +13279,6 @@ public final class MinecraftAdapter21
                         chunkSectionsIngested++;
                         recordIngestedSectionLightState(dim, sx, sy, sz, skyState, blkState, trackLightRetry, lightCorrect);
                     }
-                    recordUniformOpacity21Locked(dim, sx, sy, sz, 0);
                     return wrote;
                 }
                 boolean wrote = ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED, bpe, flags,
@@ -13775,8 +13287,6 @@ public final class MinecraftAdapter21
                     chunkSectionsIngested++;
                     recordIngestedSectionLightState(dim, sx, sy, sz, skyState, blkState, trackLightRetry, lightCorrect);
                 }
-                recordSectionOpacity21Locked(dim, sx, sy, sz, ChunkIngestBridge.OP_INDIRECT_PALETTED, bpe,
-                    paletteScratch, palSize, rawLongs, expectedLongs);
                 return wrote;
             } else if (bpe >= ChunkIngestBridge.MIN_DIRECT_BPE) {
                 boolean wrote = ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, bpe, flags,
@@ -13785,8 +13295,6 @@ public final class MinecraftAdapter21
                     chunkSectionsIngested++;
                     recordIngestedSectionLightState(dim, sx, sy, sz, skyState, blkState, trackLightRetry, lightCorrect);
                 }
-                recordSectionOpacity21Locked(dim, sx, sy, sz, ChunkIngestBridge.OP_DIRECT_GLOBAL, bpe,
-                    null, 0, rawLongs, expectedLongs);
                 return wrote;
             }
             return true;
@@ -13887,37 +13395,6 @@ public final class MinecraftAdapter21
             if (t instanceof VirtualMachineError) throw (VirtualMachineError) t;
         }
         return null;
-    }
-
-    private void recordUniformOpacity21Locked(int dim, int sx, int sy, int sz, int stateId) {
-        VesselCullBridge.ChunkIngestOpacityLookup opLookup = this.vesselOpacityLookup;
-        if (opLookup == null) {
-            return;
-        }
-        boolean[] opaque = runtime.vesselOpaqueByState();
-        if (opaque != null) {
-            uniformPaletteScratch1[0] = (short) stateId;
-            opLookup.recordSection(dim, sx, sy, sz, ChunkIngestBridge.OP_UNIFORM, 0,
-                uniformPaletteScratch1, 1, null, 0, opaque);
-        } else if (opLookup.loadedSectionCount() > 0) {
-            opLookup.unloadSection(dim, sx, sy, sz);
-        }
-    }
-
-    private void recordSectionOpacity21Locked(
-        int dim, int sx, int sy, int sz, int opMode, int bpe,
-        short[] palette, int paletteLen, long[] longs, int longCount
-    ) {
-        VesselCullBridge.ChunkIngestOpacityLookup opLookup = this.vesselOpacityLookup;
-        if (opLookup == null) {
-            return;
-        }
-        boolean[] opaque = runtime.vesselOpaqueByState();
-        if (opaque != null) {
-            opLookup.recordSection(dim, sx, sy, sz, opMode, bpe, palette, paletteLen, longs, longCount, opaque);
-        } else if (opLookup.loadedSectionCount() > 0) {
-            opLookup.unloadSection(dim, sx, sy, sz);
-        }
     }
 
     private int readPaletteIntoScratch(Handles hnd, Object palette, int bpe) throws Throwable {

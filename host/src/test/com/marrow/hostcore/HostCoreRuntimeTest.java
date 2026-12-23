@@ -1,6 +1,7 @@
 package com.marrow.hostcore;
 
 import com.marrow.bridge.MarrowBridge;
+import com.marrow.bridge.VesselRuntime;
 import com.marrow.hostcore.ShaderGbufferBridge.GlCallbacks;
 import com.marrow.hostcore.VanillaRegistryCatalog.CatalogEntry;
 import java.io.ByteArrayInputStream;
@@ -56,17 +57,17 @@ public final class HostCoreRuntimeTest {
             testPortBusBridgeGetterAndRefresh(tmp);
             testNativeShaderBridgeWiringAndSynthMouseOpcode(tmp);
             testJava21PostBindOffHeapRebindAndLazyUniforms(tmp);
-            testV11VesselConfigLastTrapWorldIdLatchAndClouds(tmp);
+            testV11ShadedTerrainLastTrapWorldIdLatchAndClouds(tmp);
             testV11Adapter17ActionsDirtyGateAndHideGui(tmp);
-            testV13VesselSuiteGbufferHookFontsAndPacketArena(tmp);
+            testV13VesselRuntimeGbufferHookFontsAndPacketArena(tmp);
             testV13MidFrameShaderDisableAndPreBindRingMigration(tmp);
             testV15GbufferInterceptPropsAndPacketArena(tmp);
             testV20ProductionFixes(tmp);
-            testV29VesselShaderUniformsRenderDistAndMrcpAtomic(tmp);
+            testV29ShaderUniformsRenderDistAndMrcpAtomic(tmp);
             testV46StageFbosGeomDrawnCommandExecAndInPlaceRebind(tmp);
             testV60ShaderEnvColorsRenderTypeAndEffectHelpers(tmp);
             testV79CombatDamageNetSendCreativeAndGbufferResolved(tmp);
-            testVesselWireupOldLightingHeldMetaAndItemAction(tmp);
+            testOldLightingHeldMetaAndItemAction(tmp);
             testSuppressDropsOldLightingBit4ThreadLocalItemActionAndSoundUnload(tmp);
             testTeardownComponentClearDedupResetPreWaterDeferredAndLocalBroadcast(tmp);
             testLazyGbufferGlForwardingReloadAtlasAndChunkIngestDiscard(tmp);
@@ -977,41 +978,38 @@ public final class HostCoreRuntimeTest {
     }
 
     // -------------------------------------------------------------------------
-    // 8. V11: VesselConfigBridge forwarding, lastTrap skip, WorldIdMap17 latch,
+    // 8. V11: shaded terrain setting, lastTrap skip, WorldIdMap17 latch,
     //    and MarrowBridge.suppressVanillaClouds
     // -------------------------------------------------------------------------
 
-    private static void testV11VesselConfigLastTrapWorldIdLatchAndClouds(Path tmp) throws Exception {
-        String prevProfileProp = System.getProperty("vessel.profile");
+    private static void testV11ShadedTerrainLastTrapWorldIdLatchAndClouds(Path tmp) throws Exception {
+        String prevShadedProp = System.getProperty(HostCoreRuntime.CFG_VESSEL_SHADED_MDI);
         boolean prevClouds = MarrowBridge.suppressVanillaClouds;
-        VesselPatchHooks.resetForTest();
-        VesselConfigBridge.applyConfig("vessel.profile", "off");
         try {
-            // 8a. initInternal applies -Dvessel.* once.
-            System.setProperty("vessel.profile", "safe");
+            // 8a. Shaded terrain is on by default; -Dvessel.shaded_mdi turns it off.
+            System.clearProperty(HostCoreRuntime.CFG_VESSEL_SHADED_MDI);
+            HostCoreRuntime rtDefault = new HostCoreRuntime(
+                new MockBackend(), tmp.resolve("v11-shaded"), HostAbi.MC_1_21_1, true, false, false);
+            check(rtDefault.isShadedTerrainEnabled(), "shaded terrain defaults to on");
+            rtDefault.shutdown();
+            System.setProperty(HostCoreRuntime.CFG_VESSEL_SHADED_MDI, "off");
             MockBackend b = new MockBackend();
             HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v11-rt"), HostAbi.MC_1_21_1, true, false, false);
             try {
                 rt.setGbufferGlCallbacksForTest(new StubGl());
                 check(rt.init(0x5678L), "v11 rt.init succeeded");
-                checkEq("safe", VesselConfigBridge.activeProfile(), "initInternal applied -Dvessel.profile=safe");
-                check(VesselPatchHooks.isEnabled(), "VesselPatchHooks enabled by -Dvessel.profile=safe");
+                check(!rt.isShadedTerrainEnabled(), "-Dvessel.shaded_mdi=off turns shaded terrain off");
 
-                // 8b. setConfig("vessel.profile", "max") forwards to VesselConfigBridge & backend.
-                checkEq(0, rt.setConfig("vessel.profile", "max"), "setConfig vessel.profile=max rc=0");
-                checkEq("max", VesselConfigBridge.activeProfile(), "VesselConfigBridge activeProfile == max");
-                check(VesselConfigBridge.isMdiTerrainEnabled(), "max profile enables MDI terrain");
-                checkEq("max", b.configs.get("vessel.profile"), "backend received vessel.profile=max");
+                // 8b. The config key overrides the property, reaches the backend, and ignores unknown values.
+                checkEq(0, rt.setConfig(HostCoreRuntime.CFG_VESSEL_SHADED_MDI, "true"), "setConfig vessel.shaded_mdi rc=0");
+                check(rt.isShadedTerrainEnabled(), "setConfig turns shaded terrain on");
+                checkEq("true", b.configs.get(HostCoreRuntime.CFG_VESSEL_SHADED_MDI), "backend received vessel.shaded_mdi");
+                rt.setConfig(HostCoreRuntime.CFG_VESSEL_SHADED_MDI, "maybe");
+                check(rt.isShadedTerrainEnabled(), "unknown value keeps the current setting");
 
-                // Second init is a no-op and does not re-apply -Dvessel.profile=safe.
+                // 8c. Second init is a no-op and does not re-apply the property.
                 check(rt.init(0x5678L), "second init returns true");
-                checkEq("max", VesselConfigBridge.activeProfile(), "second init does not overwrite vessel.profile");
-
-                // 8c. endResourceReload forwards to VesselPatchHooks.onResourceReload().
-                VesselAotRuntime.drawStateCache().putSection(0, 1, 2, 3, "batch", 1L);
-                check(VesselAotRuntime.drawStateCache().getSection(0, 1, 2, 3) != null, "draw cache populated");
-                rt.endResourceReload();
-                check(VesselAotRuntime.drawStateCache().getSection(0, 1, 2, 3) == null, "endResourceReload clears draw cache");
+                check(rt.isShadedTerrainEnabled(), "second init does not overwrite the setting");
 
                 // 8d. dispatch() skips backend.lastTrap() when rc >= 0, queries it when rc < 0.
                 b.nextDispatchRc = 0;
@@ -1096,15 +1094,12 @@ public final class HostCoreRuntimeTest {
                 rt.shutdown();
             }
             check(!MarrowBridge.shouldSkipVanillaClouds(), "suppressVanillaClouds reset false on shutdown");
-            check(!VesselPatchHooks.isEnabled(), "VesselPatchHooks disabled on shutdown");
         } finally {
-            if (prevProfileProp == null) {
-                System.clearProperty("vessel.profile");
+            if (prevShadedProp == null) {
+                System.clearProperty(HostCoreRuntime.CFG_VESSEL_SHADED_MDI);
             } else {
-                System.setProperty("vessel.profile", prevProfileProp);
+                System.setProperty(HostCoreRuntime.CFG_VESSEL_SHADED_MDI, prevShadedProp);
             }
-            VesselPatchHooks.resetForTest();
-            VesselConfigBridge.applyConfig("vessel.profile", "off");
             MarrowBridge.suppressVanillaClouds = prevClouds;
         }
     }
@@ -1237,8 +1232,6 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testV11Adapter17ActionsDirtyGateAndHideGui(Path tmp) throws Exception {
-        VesselPatchHooks.resetForTest();
-        VesselConfigBridge.applyConfig("vessel.profile", "off");
         String cMc = V11Mc17.class.getName().replace('.', '/');
         String cGs = V11Gs17.class.getName().replace('.', '/');
         String cScr = V11Screen17.class.getName().replace('.', '/');
@@ -1352,17 +1345,17 @@ public final class HostCoreRuntimeTest {
             checkEq("1", b.configs.get("hud.hidden"), "1.7.10 hideGUI=true emits hud.hidden=1");
             checkEq(afterFirst + 1, b.setConfigCalls.get(), "1.7.10 transition emits exactly once");
 
-            // onSectionDirty skips ChunkIngestRing when Vessel & hooks 40..42 are off.
+            // onSectionDirty feeds ChunkIngestRing only while a mod subscribes to one of the hooks 40..42.
             V11World17 world = new V11World17();
             V11Chunk17 chunk = new V11Chunk17(world, 2, 3);
-            check(!ad.onSectionDirty(chunk, 4, true), "1.7.10 onSectionDirty skipped when Vessel & hooks off");
+            rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, 0L);
+            rt.syncHooksMask();
+            check(!ad.onSectionDirty(chunk, 4, true), "1.7.10 onSectionDirty skipped without a terrain hook");
             checkEq(0, chunk.storageReads, "1.7.10 chunk storage untouched when gated");
-            VesselPatchHooks.setEnabled(true);
-            VesselAotRuntime.drawStateCache().putSection(0, 2, 4, 3, "b17", 1L);
-            check(ad.onSectionDirty(chunk, 4, true), "1.7.10 onSectionDirty runs when Vessel enabled");
-            check(chunk.storageReads > 0, "1.7.10 chunk storage read when Vessel enabled");
-            check(VesselAotRuntime.drawStateCache().getSection(0, 2, 4, 3) == null,
-                "1.7.10 onSectionDirty forwarded to VesselPatchHooks");
+            rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_ENTITY_CULL);
+            rt.syncHooksMask();
+            check(ad.onSectionDirty(chunk, 4, true), "1.7.10 onSectionDirty runs when HOOK_ENTITY_CULL set");
+            check(chunk.storageReads > 0, "1.7.10 chunk storage read when HOOK_ENTITY_CULL set");
 
             // CMD_SYNTH_MOUSE (36) + re-entrancy suppression of pollInput().
             byte[] click = HostWorldActions.encodeSynthMouse(
@@ -1394,7 +1387,6 @@ public final class HostCoreRuntimeTest {
         } finally {
             ad.uninstall();
             rt.shutdown();
-            VesselPatchHooks.resetForTest();
         }
     }
     private static byte[] buildMvmap(int mcCode, String[][] classes, String[][] fields, String[][] methods) throws IOException {
@@ -1716,7 +1708,7 @@ public final class HostCoreRuntimeTest {
     }
 
     // -------------------------------------------------------------------------
-    // 10. V13: VesselSuite lifecycle, HOOK_WORLD_GBUFFER, font include, JEI & PacketArena
+    // 10. V13: VesselRuntime lifecycle, HOOK_WORLD_GBUFFER, font include, JEI & PacketArena
     // -------------------------------------------------------------------------
 
     private static int countHook(MockBackend b, long hookBit) {
@@ -1750,33 +1742,12 @@ public final class HostCoreRuntimeTest {
         return env;
     }
 
-    private static void testV13VesselSuiteGbufferHookFontsAndPacketArena(Path tmp) throws Exception {
-        VesselSuite suite = VesselSuite.getInstance();
-        suite.resetForTest();
-        VesselPatchHooks.resetForTest();
-        VesselConfigBridge.applyConfig("vessel.profile", "off");
+    private static void testV13VesselRuntimeGbufferHookFontsAndPacketArena(Path tmp) throws Exception {
+        VesselRuntime.reset();
         try {
-            // 10a. VesselSuite lifecycle forwarding (init, setConfig, reload, worldUnload, shutdown).
-            final AtomicInteger cfgEvents = new AtomicInteger();
-            final AtomicInteger reloadEvents = new AtomicInteger();
-            final AtomicInteger unloadEvents = new AtomicInteger();
-            final AtomicInteger lastUnloadDim = new AtomicInteger(Integer.MIN_VALUE);
-            final AtomicInteger shutdownEvents = new AtomicInteger();
-            suite.registerSubsystem("v13-probe", new VesselSuite.LifecycleListener() {
-                @Override
-                public void onConfigChanged(String k, String v, boolean bench, boolean mdi, boolean srv) {
-                    if ("vessel.benchmark_mode".equals(k)) {
-                        cfgEvents.incrementAndGet();
-                    }
-                }
-                @Override public void onResourceReload() { reloadEvents.incrementAndGet(); }
-                @Override public void onWorldUnload(int dim) {
-                    unloadEvents.incrementAndGet();
-                    lastUnloadDim.set(dim);
-                }
-                @Override public void onShutdown() { shutdownEvents.incrementAndGet(); }
-            });
-            check(!suite.isInitialized(), "VesselSuite starts uninitialized");
+            // 10a. The runtime drives the VesselRuntime lifecycle (reload, world unload, shutdown).
+            java.lang.reflect.Field vertexPool = HostSuite.privateField(VesselRuntime.class, "VERTEX_INTERN_POOL");
+            VesselRuntime.HotLoopGateAdapter gate = new VesselRuntime.HotLoopGateAdapter() {};
 
             MockBackend b = new MockBackend();
             b.hooksMask = HostAbi.HOOK_WORLD_GBUFFER | HostAbi.HOOK_NET_S2C;
@@ -1784,26 +1755,22 @@ public final class HostCoreRuntimeTest {
             rt.installIntoBridge();
             try {
                 check(rt.init(0L), "v13 rt.init succeeded");
-                check(suite.isInitialized(), "initInternal initialized VesselSuite");
-                checkEq(HostAbi.MC_1_21_1, suite.mcVersion(), "VesselSuite mcVersion matches runtime");
-                check(suite.chunkIoPool() == null, "initInternal leaves VesselChunkIoPool lazy (not started)");
+                check(VesselRuntime.hotLoopGate == null, "init installs no hot-loop gate");
 
-                // Uninitialized sibling runtime shutdown must not kill the active VesselSuite.
+                // Shutting down a runtime that never initialized must not drop live adapters.
+                VesselRuntime.setHotLoopGateAdapter(gate);
                 HostCoreRuntime uninit = new HostCoreRuntime(
                     new MockBackend(), tmp.resolve("v13-uninit"), HostAbi.MC_1_21_1, true, false, false);
                 uninit.shutdown();
-                check(suite.isInitialized(), "uninitialized sibling shutdown preserves VesselSuite");
-                checkEq(0, shutdownEvents.get(), "uninitialized sibling did not fire VesselSuite.onShutdown");
+                check(VesselRuntime.hotLoopGate == gate, "uninitialized sibling shutdown preserves VesselRuntime adapters");
 
-                rt.setConfig("vessel.benchmark_mode", "true");
-                checkEq(1, cfgEvents.get(), "setConfig forwarded vessel.* to VesselSuite");
-
+                rt.beginResourceReload();
+                check(vertexPool.get(null) != null, "beginResourceReload opens the vertex intern pool");
+                rt.onWorldUnload();
+                check(vertexPool.get(null) == null, "onWorldUnload releases the vertex intern pool");
+                check(VesselRuntime.isReloadActive(), "onWorldUnload keeps the reload window open");
                 rt.endResourceReload();
-                checkEq(1, reloadEvents.get(), "endResourceReload forwarded to VesselSuite");
-
-                rt.onWorldUnload(-1);
-                checkEq(1, unloadEvents.get(), "onWorldUnload forwarded to VesselSuite");
-                checkEq(-1, lastUnloadDim.get(), "onWorldUnload forwarded dimension -1");
+                check(!VesselRuntime.hasRetainedPools(), "endResourceReload releases every reload pool");
 
                 // 10b. HOOK_WORLD_GBUFFER dispatch gated on shaderGbufferBridge.isEnabled() and activeHooksMask.
                 StubGl gl = new StubGl();
@@ -1899,11 +1866,8 @@ public final class HostCoreRuntimeTest {
                 rtNoHook.onShaderFrameEnd();
                 checkEq(0, countHook(bNoHook, HostAbi.HOOK_WORLD_GBUFFER), "inactive hook mask skips HOOK_WORLD_GBUFFER");
                 rtNoHook.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
-                // Shutting down sibling rtNoHook releases only its own lease; rt keeps VesselSuite alive.
                 rtNoHook.shutdown();
-                check(suite.isInitialized(), "initialized sibling shutdown preserves VesselSuite while rt holds lease");
-                checkEq(1, suite.activeLeaseCount(), "activeLeaseCount decremented back to 1 after sibling shutdown");
-                checkEq(0, shutdownEvents.get(), "initialized sibling shutdown did not fire VesselSuite.onShutdown");
+                check(VesselRuntime.hotLoopGate == null, "shutdown drops VesselRuntime adapters");
 
                 // 10d. Lazy VanillaJeiTransferBridge.ReflectiveHandles cache + rebind on loadMappings.
                 check(!rt.isJeiCheatEnabled(), "jei.cheat_mode defaults to false (fail-closed)");
@@ -2025,8 +1989,6 @@ public final class HostCoreRuntimeTest {
             } finally {
                 rt.shutdown();
             }
-            check(!suite.isInitialized(), "rt.shutdown shut down VesselSuite");
-            check(shutdownEvents.get() >= 1, "VesselSuite.onShutdown fired on rt.shutdown");
             checkEq(0L, MarrowBridge.packetArenaAddr, "MarrowBridge.packetArenaAddr cleared on shutdown");
 
             // 10g. streamMinecraftFonts streams include/default.json before default.json when referenced.
@@ -2084,9 +2046,7 @@ public final class HostCoreRuntimeTest {
                 rtf.shutdown();
             }
         } finally {
-            suite.resetForTest();
-            VesselPatchHooks.resetForTest();
-            VesselConfigBridge.applyConfig("vessel.profile", "off");
+            VesselRuntime.reset();
         }
     }
 
@@ -2224,7 +2184,6 @@ public final class HostCoreRuntimeTest {
             checkEq(700, Xxh64.le32(r3, 4), "event #3 field a preserved in FIFO order");
         } finally {
             rtMig.shutdown();
-            VesselSuite.getInstance().resetForTest();
         }
     }
 
@@ -2534,48 +2493,8 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testV20ProductionFixes(Path tmp) throws Exception {
-        // 12a. VesselSuite.Lease sibling teardown (uninitialized + initialized siblings keep A and hooks alive).
-        VesselSuite suite = VesselSuite.getInstance();
-        suite.resetForTest();
-        VesselPatchHooks.resetForTest();
-        VesselConfigBridge.applyConfig("vessel.profile", "balanced");
-        final AtomicInteger shutCount = new AtomicInteger();
         try {
-            suite.registerSubsystem("v20-lease", new VesselSuite.LifecycleListener() {
-                @Override public void onShutdown() { shutCount.incrementAndGet(); }
-            });
-            HostCoreRuntime rtA = new HostCoreRuntime(new MockBackend(), tmp.resolve("v20-a"), HostAbi.MC_1_21_1, true, false, false);
-            HostCoreRuntime rtUninit = new HostCoreRuntime(new MockBackend(), tmp.resolve("v20-u"), HostAbi.MC_1_21_1, true, false, false);
-            HostCoreRuntime rtB = new HostCoreRuntime(new MockBackend(), tmp.resolve("v20-b"), HostAbi.MC_1_21_1, true, false, false);
-            try {
-                check(rtA.init(0L), "rtA init succeeded");
-                check(suite.isInitialized(), "VesselSuite initialized after rtA.init");
-                checkEq(1, suite.activeLeaseCount(), "activeLeaseCount == 1 after rtA");
-                check(VesselPatchHooks.ENABLED, "VesselPatchHooks.ENABLED true after rtA");
-
-                rtUninit.shutdown();
-                check(suite.isInitialized(), "uninitialized sibling shutdown preserves VesselSuite");
-                check(VesselPatchHooks.ENABLED, "uninitialized sibling shutdown preserves VesselPatchHooks");
-                checkEq(0, shutCount.get(), "uninitialized sibling does not fire onShutdown");
-
-                check(rtB.init(0L), "rtB init succeeded");
-                checkEq(2, suite.activeLeaseCount(), "activeLeaseCount == 2 after rtB");
-                rtB.shutdown();
-                check(suite.isInitialized(), "rtB shutdown preserves rtA VesselSuite");
-                checkEq(1, suite.activeLeaseCount(), "activeLeaseCount == 1 after rtB shutdown");
-                check(VesselPatchHooks.ENABLED, "rtB shutdown preserves VesselPatchHooks");
-                checkEq(0, shutCount.get(), "rtB shutdown does not fire onShutdown while rtA active");
-            } finally {
-                rtB.shutdown();
-                rtUninit.shutdown();
-                rtA.shutdown();
-            }
-            check(!suite.isInitialized(), "VesselSuite shut down after rtA shutdown");
-            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount == 0 after rtA shutdown");
-            check(!VesselPatchHooks.ENABLED, "VesselPatchHooks disabled after rtA shutdown");
-            checkEq(1, shutCount.get(), "onShutdown fired once after last lease released");
-
-            // 12b. Font include/default.json reload re-resolve & hash update only after rc == 0.
+            // 12a. Font include/default.json reload re-resolve & hash update only after rc == 0.
             String base = "com/marrow/hostcore/HostCoreRuntimeTest$";
             byte[] fontMv = buildMvmap(
                 HostAbi.MC_26_1_2,
@@ -2819,9 +2738,7 @@ public final class HostCoreRuntimeTest {
                 rtDed.shutdown();
             }
         } finally {
-            suite.resetForTest();
-            VesselPatchHooks.resetForTest();
-            VesselConfigBridge.applyConfig("vessel.profile", "off");
+            VesselRuntime.reset();
         }
     }
 
@@ -2896,9 +2813,7 @@ public final class HostCoreRuntimeTest {
         return buf;
     }
 
-    private static void testV29VesselShaderUniformsRenderDistAndMrcpAtomic(Path tmp) throws Exception {
-        VesselSuite suite = VesselSuite.getInstance();
-        suite.resetForTest();
+    private static void testV29ShaderUniformsRenderDistAndMrcpAtomic(Path tmp) throws Exception {
         try {
             // RenderFrameSync.HF_RENDER_DISTANCE flushed to hostFrame (valid + reset to 0).
             MockBackend b = new MockBackend();
@@ -2915,26 +2830,6 @@ public final class HostCoreRuntimeTest {
                 rt.flushRenderToHostFrame();
                 checkEq(0, Float.floatToRawIntBits(rt.hostFrame().getFloat(HostAbi.HF_RENDER_DISTANCE)),
                     "flushRenderToHostFrame resets HF_RENDER_DISTANCE to +0.0f");
-
-                // VesselSuite helper forwarding (onFrameBegin, onChunkUnload, onSectionDirty).
-                final int[] counts = new int[3];
-                suite.registerSubsystem("v29-hcr", new VesselSuite.LifecycleListener() {
-                    @Override public void onFrameBegin(int d, double x, double y, double z, float yaw, float p, float f, float a, float n, float far, long idx) {
-                        counts[0]++;
-                    }
-                    @Override public void onChunkUnload(int d, int cx, int cz) {
-                        counts[1]++;
-                    }
-                    @Override public void onSectionDirty(int d, int sx, int sy, int sz) {
-                        counts[2]++;
-                    }
-                });
-                HostCoreRuntime.forwardVesselFrameBegin(0, 1, 2, 3, 0, 0, 70, 1.5f, 0.05f, 256, 1L, rt.diagnostics());
-                rt.onChunkUnload(0, 4, -5);
-                rt.onSectionDirty(0, 4, 2, -5);
-                checkEq(1, counts[0], "forwardVesselFrameBegin delivered to VesselSuite");
-                checkEq(1, counts[1], "onChunkUnload delivered to VesselSuite");
-                checkEq(1, counts[2], "onSectionDirty delivered to VesselSuite");
 
                 // rightExclusionX syncs from HF_OUT_RIGHT_EXCL_X (clamped >= 0) only while mcScreenOpen or drawerOpen,
                 // resets to 0 when both are closed, and resets to 0 on uninstallFromBridge.
@@ -2988,34 +2883,6 @@ public final class HostCoreRuntimeTest {
                 rt.shutdown();
             }
 
-            // Shared geometry and lightmap key helpers.
-            double[] box = new double[6];
-            check(HostCoreRuntime.writeInflatedEntityAabb(1.0d, 2.0d, 3.0d, 4.0d, 5.0d, 6.0d, box),
-                "writeInflatedEntityAabb accepts finite box");
-            check(box[0] == 0.5d && box[1] == 1.5d && box[2] == 2.5d
-                && box[3] == 4.5d && box[4] == 5.5d && box[5] == 6.5d, "AABB inflated by +0.5d");
-            check(!HostCoreRuntime.writeInflatedEntityAabb(Double.NaN, 0, 0, 1, 1, 1, box), "NaN AABB rejected");
-            check(!HostCoreRuntime.writeInflatedEntityAabb(5, 0, 0, 1, 1, 1, box), "inverted AABB rejected");
-            check(HostCoreRuntime.writeFallbackEntityAabb(10.0d, 64.0d, -3.0d, box), "fallback AABB succeeds");
-            check(box[0] == 8.0d && box[1] == 62.0d && box[2] == -5.0d
-                && box[3] == 12.0d && box[4] == 66.0d && box[5] == -1.0d, "fallback AABB is [x-2..x+2]");
-            int[] xyz = new int[3];
-            long packed = (((long) (-17) & 0x3FFFFFFL) << 38) | (((long) (-64) & 0xFFFL)) | (((long) 42 & 0x3FFFFFFL) << 12);
-            HostCoreRuntime.unpackBlockPosLong(packed, xyz);
-            checkEq(-17, xyz[0], "unpackBlockPosLong x");
-            checkEq(-64, xyz[1], "unpackBlockPosLong y");
-            checkEq(42, xyz[2], "unpackBlockPosLong z");
-
-            long[] k1 = new long[1];
-            long[] k2 = new long[1];
-            check(HostCoreRuntime.computeLightmapEnvKey(0, 6000L, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0, k1), "lm key valid");
-            check(HostCoreRuntime.computeLightmapEnvKey(0, 6000L, -0.0f, -0.0f, 1.0f, -0.0f, -0.0f, 0, k2), "lm -0.0f valid");
-            checkEq(k1[0], k2[0], "lm key canonicalizes -0.0f");
-            check(!HostCoreRuntime.computeLightmapEnvKey(0, 6000L, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1, k2),
-                "lm key fails open when skyFlash > 0");
-            check(!HostCoreRuntime.computeLightmapEnvKey(0, 6000L, Float.NaN, 0.0f, 1.0f, 0.0f, 0.0f, 0, k2),
-                "lm key fails open on NaN");
-
             // isPopulatedProjectionMatrix rejects null, zero, identity, NaN; accepts perspective.
             check(!HostCoreRuntime.isPopulatedProjectionMatrix(null), "null proj rejected");
             check(!HostCoreRuntime.isPopulatedProjectionMatrix(new float[16]), "zero proj rejected");
@@ -3052,7 +2919,7 @@ public final class HostCoreRuntimeTest {
                 rtMrcp.shutdown();
             }
         } finally {
-            suite.resetForTest();
+            VesselRuntime.reset();
         }
     }
 
@@ -3792,37 +3659,8 @@ public final class HostCoreRuntimeTest {
         }
     }
 
-    private static final class StubHudGlV95 implements VesselHudCacheBridge.HudGl {
-        int releases;
-        @Override public int genFramebuffer() { return 0; }
-        @Override public void deleteFramebuffer(int fb) {}
-        @Override public void bindFramebuffer(int t, int fb) {}
-        @Override public int genTexture() { return 0; }
-        @Override public void deleteTexture(int tex) {}
-        @Override public void bindTexture(int t, int tex) {}
-        @Override public void texImage2D(int t, int l, int inf, int w, int h, int b, int f, int ty, ByteBuffer d) {}
-        @Override public void texParameteri(int t, int p, int v) {}
-        @Override public void framebufferTexture2D(int t, int a, int tt, int tex, int l) {}
-        @Override public int checkFramebufferStatus(int t) { return 0; }
-        @Override public int getInteger(int p) { return 0; }
-        @Override public void getIntegerv(int p, int[] o) {}
-        @Override public void getFloatv(int p, float[] o) {}
-        @Override public void viewport(int x, int y, int w, int h) {}
-        @Override public void clearColor(float r, float g, float b, float a) {}
-        @Override public void clear(int m) {}
-        @Override public boolean isEnabled(int c) { return false; }
-        @Override public void enable(int c) {}
-        @Override public void disable(int c) {}
-        @Override public void blendFuncSeparate(int sr, int dr, int sa, int da) {}
-        @Override public void activeTexture(int t) {}
-        @Override public void blitOrCompositeQuad(int tex, int w, int h, int sf, int df) {}
-        @Override public void releaseResources() { releases++; }
-    }
-
-    private static void testVesselWireupOldLightingHeldMetaAndItemAction(Path tmp) throws Exception {
+    private static void testOldLightingHeldMetaAndItemAction(Path tmp) throws Exception {
         boolean prevOldLighting = MarrowBridge.isShaderDisableOldLighting();
-        VesselSuite suite = VesselSuite.getInstance();
-        suite.resetForTest();
         try {
             MarrowBridge.setShaderDisableOldLighting(false);
 
@@ -3864,62 +3702,7 @@ public final class HostCoreRuntimeTest {
                 rt1.shutdown();
             }
 
-            // 2. attachVesselHudGl & attachVesselImmediateBatchSink fail-closed and non-clobbering detach.
-            HostDiagRing diag = new HostDiagRing();
-            ClassLoader emptyCl = new ClassLoader(null) {};
-            check(HostCoreRuntime.attachVesselHudGl(HostAbi.MC_1_21_1, emptyCl, null, null, diag) == null,
-                "attachVesselHudGl null suite returns previous null");
-            check(HostCoreRuntime.attachVesselImmediateBatchSink(emptyCl, null, null, diag) == null,
-                "attachVesselImmediateBatchSink null suite returns previous null");
-
-            StubHudGlV95 callerHud = new StubHudGlV95();
-            suite.setHudGl(callerHud);
-            check(HostCoreRuntime.attachVesselHudGl(HostAbi.MC_1_21_1, emptyCl, suite, null, diag) == null,
-                "attachVesselHudGl returns previous null when caller owns HudGl");
-            check(suite.hudGl() == callerHud, "attachVesselHudGl preserves caller-owned HudGl");
-            checkEq(0, callerHud.releases, "caller-owned HudGl not released");
-
-            StubHudGlV95 ownedHud = new StubHudGlV95();
-            suite.setHudGl(ownedHud);
-            check(HostCoreRuntime.attachVesselHudGl(HostAbi.MC_1_21_1, emptyCl, suite, ownedHud, diag) == null,
-                "attachVesselHudGl fails closed to null without LWJGL");
-            check(suite.hudGl() == null, "attachVesselHudGl clears previousOwned on fail-closed");
-            checkEq(1, ownedHud.releases, "attachVesselHudGl releases previousOwned on detach");
-
-            VesselImmediateBatcher.BatchFlushSink callerSink = new VesselImmediateBatcher.BatchFlushSink() {
-                @Override
-                public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {}
-            };
-            suite.setImmediateBatchSink(callerSink);
-            check(HostCoreRuntime.attachVesselImmediateBatchSink(emptyCl, suite, null, diag) == null,
-                "attachVesselImmediateBatchSink preserves caller-owned sink");
-            check(suite.immediateBatchSink() == callerSink, "caller-owned batch sink preserved");
-            suite.setImmediateBatchSink(null);
-
-            final int[] sinkClosed = { 0 };
-            VesselImmediateBatcher.StreamingVboFlushSink.GlOps stubOps =
-                new VesselImmediateBatcher.StreamingVboFlushSink.GlOps() {
-                    @Override public int genVertexArrays() { return 0; }
-                    @Override public void deleteVertexArrays(int vao) {}
-                    @Override public void bindVertexArray(int vao) {}
-                    @Override public int genBuffers() { return 1; }
-                    @Override public void deleteBuffers(int buffer) { sinkClosed[0]++; }
-                    @Override public void bindBuffer(int target, int buffer) {}
-                    @Override public void bufferData(int target, long sizeBytes, int usage) {}
-                    @Override public void bufferSubData(int target, long offsetBytes, ByteBuffer data) {}
-                    @Override public void drawArrays(int mode, int first, int count) {}
-                    @Override public int getInteger(int pname) { return 0; }
-                };
-            VesselImmediateBatcher.StreamingVboFlushSink ownedSink =
-                new VesselImmediateBatcher.StreamingVboFlushSink(stubOps);
-            suite.setImmediateBatchSink(ownedSink);
-            check(HostCoreRuntime.attachVesselImmediateBatchSink(emptyCl, suite, ownedSink, diag) == null,
-                "attachVesselImmediateBatchSink fails closed without LWJGL");
-            check(suite.immediateBatchSink() == null, "attachVesselImmediateBatchSink clears previousOwned");
-            check(ownedSink.isClosed(), "attachVesselImmediateBatchSink closes previousOwned on detach");
-            check(sinkClosed[0] >= 0, "sinkClosed observed cleanly");
-
-            // 3. HeldStackMetaResolver 32-bit meta_id > 4095 mailbox write, finally zeroing, null stack.
+            // 2. HeldStackMetaResolver 32-bit meta_id > 4095 mailbox write, finally zeroing, null stack.
             MockBackend bm = new MockBackend();
             bm.hooksMask = HostAbi.HOOK_BLOCK_PLACE | HostAbi.HOOK_BLOCK_BREAK | HostAbi.HOOK_ITEM_ACTION;
             final HostCoreRuntime rtm = new HostCoreRuntime(bm, tmp.resolve("v95-meta"), HostAbi.MC_1_21_1, true, false, false);
@@ -4053,8 +3836,9 @@ public final class HostCoreRuntimeTest {
 
                 // 6. MMDL2 export fails closed when incomplete/inactive and cleans up retained region on shutdown.
                 SymbolTable emptySym = SymbolTable.identity(HostAbi.MC_26_1_2);
-                check(!rtm.exportAndPublishVesselMmdl2(HostAbi.MC_26_1_2, emptySym, emptyCl, null, diag),
-                    "MMDL2 export fails closed when VesselSuite inactive / modelManager null");
+                check(!rtm.exportAndPublishVesselMmdl2(
+                    HostAbi.MC_26_1_2, emptySym, new ClassLoader(null) {}, null, rtm.diagnostics()),
+                    "MMDL2 export fails closed without a model manager");
                 OffHeapRegion fakeRegion = bm.allocAligned(VesselMmdl2Exporter.HEADER_BYTES + 16L, HostAbi.ALIGNMENT);
                 fakeRegion.putInt(0L, VesselMmdl2Exporter.MAGIC);
                 java.lang.reflect.Field fReg = HostCoreRuntime.class.getDeclaredField("vesselMmdl2Region");
@@ -4074,7 +3858,6 @@ public final class HostCoreRuntimeTest {
             }
         } finally {
             MarrowBridge.setShaderDisableOldLighting(prevOldLighting);
-            suite.resetForTest();
         }
     }
 
@@ -4166,7 +3949,7 @@ public final class HostCoreRuntimeTest {
 
                 b.nextDispatchRc = HostAbi.OUT_SUPPRESS_VANILLA_DROPS;
                 rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_BREAK, 1L, 0, 15, 64, 10, 0, null, 0, false, null);
-                rt.onWorldUnload(0);
+                rt.onWorldUnload();
                 check(!rt.consumeLastBlockBreakSuppressVanillaDrops(), "onWorldUnload clears break suppress flag");
 
                 // 2. soundQueue.clear() runs on client onWorldUnload (and not on dedicated server).
@@ -4174,7 +3957,7 @@ public final class HostCoreRuntimeTest {
                 SoundCommandQueue.encodePayload(123L, 1L, 0f, 64f, 0f, 1f, 1f, sndPayload, 0);
                 check(rt.soundQueue().enqueue(SoundCommandQueue.CMD_SOUND, 0, sndPayload), "enqueue client sound");
                 checkEq(1, rt.soundQueue().size(), "client soundQueue size == 1 before unload");
-                rt.onWorldUnload(0);
+                rt.onWorldUnload();
                 checkEq(0, rt.soundQueue().size(), "client onWorldUnload clears pending soundQueue");
 
                 // 3. writeUntargetedItemAction forwards masked interactFlags (sneaking | offhand).
@@ -4340,7 +4123,7 @@ public final class HostCoreRuntimeTest {
                 byte[] sp = new byte[SoundCommandQueue.CMD_SOUND_BYTES];
                 SoundCommandQueue.encodePayload(7L, 2L, 0f, 0f, 0f, 1f, 1f, sp, 0);
                 rtd.soundQueue().enqueue(SoundCommandQueue.CMD_SOUND, 0, sp);
-                rtd.onWorldUnload(0);
+                rtd.onWorldUnload();
                 checkEq(1, rtd.soundQueue().size(), "dedicated server onWorldUnload does not clear client soundQueue");
             } finally {
                 rtd.shutdown();
@@ -4374,8 +4157,6 @@ public final class HostCoreRuntimeTest {
             checkEq(2, cb.size(), "both jvm and blood CMD_COMPONENT_INTERN entries resident");
 
             long ep0 = rtComp.componentBridgeEpoch();
-            rtComp.onWorldUnload(0);
-            rtComp.onWorldUnload(-1);
             rtComp.onWorldUnload();
             checkEq(2, cb.size(), "per-dimension onWorldUnload preserves componentBridge entries");
             check(cb.containsMetaId(jvmId) && cb.containsMetaId(bloodId),
@@ -4909,7 +4690,7 @@ public final class HostCoreRuntimeTest {
             // World-B record in the same dimension survives per-dimension onWorldUnload.
             check(ChunkIngestBridge.writeUniform(ring, 0, 99, 1, -2, 1, false, 7, 15, 0, null, null, null),
                 "write world-B record");
-            rtChunk.onWorldUnload(0);
+            rtChunk.onWorldUnload();
             check(rtChunk.readChunkSection(rec), "world-B record survives per-dimension onWorldUnload");
             checkEq(99, rec.sx, "world-B record sx=99");
 
@@ -5658,7 +5439,7 @@ public final class HostCoreRuntimeTest {
                         ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(33)))));
             check(ComponentInternBridge.isJvmMetaId(jvmId2), "jvmId2 allocated");
             check(!spsc.isEmpty(), "jvmId2 queued");
-            rtDelta.onWorldUnload(0);
+            rtDelta.onWorldUnload();
             check(!spsc.isEmpty(), "per-dimension onWorldUnload preserves queued MCD1 deltas");
             Path wA = tmp.resolve("mcd1-wa");
             Path wB = tmp.resolve("mcd1-wb");
@@ -6567,8 +6348,6 @@ public final class HostCoreRuntimeTest {
         VesselMmdl2ExporterTest.SynIdMapper prevStates = VesselMmdl2ExporterTest.V285SynBlock.BLOCK_STATE_REGISTRY;
         VesselMmdl2ExporterTest.V285SynRegistry prevReg = VesselMmdl2ExporterTest.V285SynBuiltIn.BLOCK;
         boolean prevCutout = VesselMmdl2ExporterTest.V285SynRenderTypes.renderCutout;
-        VesselSuite suite = VesselSuite.getInstance();
-        suite.resetForTest();
         MockBackend b = new MockBackend();
         HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v285-mmd2"), HostAbi.MC_1_21_1, true, false, false);
         try {
@@ -6673,7 +6452,6 @@ public final class HostCoreRuntimeTest {
 
             // 8. MinecraftAdapter21 pre-join Options.graphicsMode override and onTick Fast <-> Fancy refresh.
             rt.shutdown();
-            suite.resetForTest();
             MockBackend b2 = new MockBackend();
             b2.hooksMask = HostAbi.HOOK_VESSEL_TERRAIN_DRAW;
             HostCoreRuntime rt2 = new HostCoreRuntime(b2, tmp.resolve("v285-ad21"), HostAbi.MC_1_21_1, true, false, false);
@@ -6715,7 +6493,6 @@ public final class HostCoreRuntimeTest {
             }
         } finally {
             rt.shutdown();
-            suite.resetForTest();
             VesselMmdl2ExporterTest.V285SynBlock.BLOCK_STATE_REGISTRY = prevStates;
             VesselMmdl2ExporterTest.V285SynBuiltIn.BLOCK = prevReg;
             VesselMmdl2ExporterTest.V285SynRenderTypes.renderCutout = prevCutout;

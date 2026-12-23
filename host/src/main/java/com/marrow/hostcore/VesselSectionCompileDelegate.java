@@ -796,6 +796,27 @@ public final class VesselSectionCompileDelegate
     }
 
     /**
+     * Binds a delegate and makes it the live {@link VesselRuntime#hotLoopGate} until {@link #close()}.
+     * Returns {@code null} when the symbols do not bind or another gate is already installed.
+     */
+    static VesselSectionCompileDelegate install(
+            SymbolTable symbols,
+            ClassLoader loader,
+            BooleanSupplier owningPredicate,
+            HostDiagRing diag) {
+        if (VesselRuntime.hotLoopGate != null) {
+            return null;
+        }
+        VesselSectionCompileDelegate delegate = bind(symbols, loader, owningPredicate, null, null, diag);
+        if (!delegate.isBound()) {
+            delegate.close();
+            return null;
+        }
+        VesselRuntime.setHotLoopGateAdapter(delegate);
+        return delegate;
+    }
+
+    /**
      * Binds a delegate using {@code symbols} and a per-section ownership predicate. Clean, already
      * compiled sections preserve existing {@code renderableBlockEntities} and
      * {@code visibilitySet}. Dirty or uncompiled sections read fresh block entities from the loaded
@@ -3105,11 +3126,14 @@ public final class VesselSectionCompileDelegate
     }
 
     /**
-     * Marks this delegate closed so subsequent {@link #vetoSectionCompile} calls fail open, and
-     * performs a best-effort cleanup pass for any pending displaced meshes.
+     * Marks this delegate closed so subsequent {@link #vetoSectionCompile} calls fail open, removes
+     * it as the live gate, and performs a best-effort cleanup pass for any pending displaced meshes.
      */
     @Override
     public void close() {
+        if (VesselRuntime.hotLoopGate == this) {
+            VesselRuntime.setHotLoopGateAdapter(null);
+        }
         if (taskCompletionListener != null) {
             VesselRuntime.unregisterSectionTaskCompletionListener(taskCompletionListener);
         }

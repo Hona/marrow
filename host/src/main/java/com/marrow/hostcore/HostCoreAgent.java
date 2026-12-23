@@ -1871,14 +1871,6 @@ public final class HostCoreAgent {
                 if (!Arrays.equals(ping, pong)) {
                     throw new IllegalStateException("DualSpscRing round-trip mismatch");
                 }
-                // Exercise basic helpers.
-                rt.startupDeduplicator().beginReload();
-                int[] a = rt.startupDeduplicator().internIntArray(new int[] { 7, 8 });
-                int[] b = rt.startupDeduplicator().internIntArray(new int[] { 7, 8 });
-                if (a != b) {
-                    throw new IllegalStateException("StartupDeduplicator intern mismatch");
-                }
-                rt.startupDeduplicator().endReload();
                 rt.diagnostics().info("SELF_TEST", "HostCoreAgent self-test passed");
                 return rt.toStatusJson();
             } finally {

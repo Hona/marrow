@@ -184,11 +184,11 @@ public final class MinecraftAdapter17Test {
             testJeiTransferUtilityAndVesselUnload(tmpRoot);
             testCloudsF1LatchAndHideGuiRetry(tmpRoot);
             testJeiDefaultsSenderDeferralAndServerRef(tmpRoot);
-            testVesselReadersRenderDistAndCleanup(tmpRoot);
+            testRenderDist(tmpRoot);
             testCommandExecAndEffectSync(tmpRoot);
             testFogSkyEffectsAndBlockInteractDefId(tmpRoot);
             testCommandVetoCombatPayloadsUseOnAndPotionBounds(tmpRoot);
-            testVesselWireupHeldMetaMmdl2AndCommittedBreak(tmpRoot);
+            testHeldMetaMmdl2AndCommittedBreak(tmpRoot);
             testHostWorldActionsRoutingAndKeybinds17(tmpRoot);
             testVanillaAtlasIconBinding17(tmpRoot);
             testSameSaveServerReplacementClearsInternsAndTracked17(tmpRoot);
@@ -2072,7 +2072,7 @@ public final class MinecraftAdapter17Test {
     }
 
     // -------------------------------------------------------------------------
-    // V13: VanillaJeiTransferBridge routing (C17 + PacketArena) & VesselSuite unload
+    // V13: VanillaJeiTransferBridge routing (C17 + PacketArena)
     // -------------------------------------------------------------------------
 
     public static final class V13Item17 {
@@ -2139,8 +2139,6 @@ public final class MinecraftAdapter17Test {
     }
 
     private static void testJeiTransferUtilityAndVesselUnload(Path tmp) throws Exception {
-        VesselSuite suite = VesselSuite.getInstance();
-        suite.resetForTest();
         String cIt = V13Item17.class.getName().replace('.', '/');
         String cStk = V13Stack17.class.getName().replace('.', '/');
         String cSl = V13Slot17.class.getName().replace('.', '/');
@@ -2227,10 +2225,6 @@ public final class MinecraftAdapter17Test {
                 return true;
             }
         });
-        final AtomicInteger unloads = new AtomicInteger();
-        suite.registerSubsystem("v13-ad17-u", new VesselSuite.LifecycleListener() {
-            @Override public void onWorldUnload(int dim) { unloads.incrementAndGet(); }
-        });
         ad.install();
         try {
             check(rt.init(0L), "v13 ad17 init");
@@ -2304,14 +2298,9 @@ public final class MinecraftAdapter17Test {
             check(offRes.get() == null, "1.7.10 off-thread transfer deferred");
             ad.onServerTick(new Object());
             check(wb.detected >= 2, "1.7.10 deferred transfer executed on server tick");
-
-            // onWorldUnload forwards to VesselSuite.
-            ad.onWorldUnload();
-            checkEq(1, unloads.get(), "1.7.10 onWorldUnload forwarded to VesselSuite");
         } finally {
             ad.uninstall();
             rt.shutdown();
-            suite.resetForTest();
         }
     }
 
@@ -2468,8 +2457,6 @@ public final class MinecraftAdapter17Test {
     }
 
     private static void testJeiDefaultsSenderDeferralAndServerRef(Path tmp) throws Exception {
-        VesselSuite suite = VesselSuite.getInstance();
-        suite.resetForTest();
         FakeCraftingManager.reset();
         String cPl = V20Player17.class.getName().replace('.', '/');
         String cNh = V20NetHandler17.class.getName().replace('.', '/');
@@ -2666,7 +2653,6 @@ public final class MinecraftAdapter17Test {
         } finally {
             adUn.uninstall();
             rtUn.shutdown();
-            suite.resetForTest();
         }
     }
 
@@ -2718,9 +2704,7 @@ public final class MinecraftAdapter17Test {
         public V29Settings17 u = new V29Settings17();
     }
 
-    private static void testVesselReadersRenderDistAndCleanup(Path tmp) throws Exception {
-        VesselSuite suite = VesselSuite.getInstance();
-        suite.resetForTest();
+    private static void testRenderDist(Path tmp) throws Exception {
         String cMc = V29Mc17.class.getName().replace('.', '/');
         String cW = V29World17.class.getName().replace('.', '/');
         String cP = V29Provider17.class.getName().replace('.', '/');
@@ -2787,91 +2771,14 @@ public final class MinecraftAdapter17Test {
             V29Mc17 mc = new V29Mc17();
             ad.onInit(mc, HostAbi.MC_1_7_10);
 
-            VesselSuite.EntityAabbReader er = suite.entityAabbReader();
-            VesselSuite.BlockEntityPosReader ber = suite.blockEntityPosReader();
-            VesselSuite.LightmapKeyProvider lmp = suite.lightmapKeyProvider();
-            check(er != null, "1.7.10 onInit binds EntityAabbReader");
-            check(ber != null, "1.7.10 onInit binds BlockEntityPosReader");
-            check(lmp != null, "1.7.10 onInit binds LightmapKeyProvider");
-
-            V29Entity17 ent = new V29Entity17();
-            ent.C = new V29Aabb17(1, 2, 3, 4, 5, 6);
-            ent.s = 20; ent.t = 70; ent.u = -10;
-            double[] out = new double[6];
-            check(er.readEntityAabb(ent, out), "1.7.10 reads normal AABB");
-            check(out[0] == 0.5d && out[1] == 1.5d && out[2] == 2.5d
-                && out[3] == 4.5d && out[4] == 5.5d && out[5] == 6.5d, "1.7.10 AABB inflated by +0.5d");
-            ent.ak = true;
-            check(!er.readEntityAabb(ent, out), "1.7.10 ignoreFrustumCheck fails open");
-            checkEq(VesselPatchHooks.CULL_FLAG_ALWAYS_VISIBLE, er.readCullFlags(ent), "1.7.10 ignoreFrustumCheck cull flag");
-            ent.ak = false;
-            ent.C = null;
-            check(er.readEntityAabb(ent, out) && out[0] == 18.0d && out[3] == 22.0d, "1.7.10 null AABB fallback [x-2..x+2]");
-            ent.C = new V29Aabb17(Double.NaN, 0, 0, 1, 1, 1);
-            check(er.readEntityAabb(ent, out) && out[1] == 68.0d && out[4] == 72.0d, "1.7.10 NaN AABB fallback [x-2..x+2]");
-
-            int[] pos = new int[3];
-            check(ber.readBlockEntityPos(new V29Tile17(10, 64, -5), pos), "1.7.10 reads TileEntity pos");
-            check(pos[0] == 10 && pos[1] == 64 && pos[2] == -5, "1.7.10 TileEntity pos matches");
-
-            long[] k0 = new long[1];
-            long[] k1 = new long[1];
-            check(lmp.readLightmapEnvKey(0.25f, k0), "1.7.10 lightmap key valid");
-            mc.u.aG = 1.0f;
-            check(lmp.readLightmapEnvKey(0.25f, k1) && k0[0] != k1[0], "1.7.10 gamma change alters lightmap key");
-            mc.f.q = 2;
-            check(!lmp.readLightmapEnvKey(0.25f, k1), "1.7.10 skyFlash > 0 fails open");
-
             // RenderFrameSync receives renderDistanceChunks * 16.0f.
             check(Math.abs(rt.renderFrameSync().getRenderDistanceBlocks() - 192.0f) < 1.0e-5f,
                 "1.7.10 RenderFrameSync renderDistanceBlocks == 192");
             check(Math.abs(rt.hostFrame().getFloat(HostAbi.HF_RENDER_DISTANCE) - 192.0f) < 1.0e-5f,
                 "1.7.10 HF_RENDER_DISTANCE == 192");
-
-            // onFrameBegin & onChunkUnload forward to VesselSuite.
-            final AtomicInteger fb = new AtomicInteger();
-            final AtomicInteger cu = new AtomicInteger();
-            suite.registerSubsystem("v29-17-l", new VesselSuite.LifecycleListener() {
-                @Override public void onFrameBegin(int d, double x, double y, double z, float yaw, float p, float f, float a, float n, float far, long idx) { fb.incrementAndGet(); }
-                @Override public void onChunkUnload(int d, int cx, int cz) { cu.incrementAndGet(); }
-            });
-            ad.onFrameBegin(mc);
-            V29Chunk17 ch = new V29Chunk17();
-            ch.d = mc.f; ch.g = 3; ch.h = -4;
-            ad.onChunkUnload(ch);
-            checkEq(1L, fb.get(), "1.7.10 onFrameBegin forwards to VesselSuite");
-            checkEq(1L, cu.get(), "1.7.10 onChunkUnload forwards to VesselSuite");
-
-            // uninstall clears bound readers cleanly.
-            ad.uninstall();
-            check(suite.entityAabbReader() == null, "1.7.10 uninstall clears EntityAabbReader");
-            check(suite.blockEntityPosReader() == null, "1.7.10 uninstall clears BlockEntityPosReader");
-            check(suite.lightmapKeyProvider() == null, "1.7.10 uninstall clears LightmapKeyProvider");
         } finally {
             ad.uninstall();
             rt.shutdown();
-            suite.resetForTest();
-        }
-
-        // Missing optional gamma handle: boot succeeds and lightmap provider fails open.
-        byte[] mvMin = SyntheticMvmap.encode(HostAbi.MC_1_7_10,
-            new String[][] { { "net/minecraft/client/Minecraft", cMc } },
-            new String[0][],
-            new String[0][]
-        );
-        HostCoreRuntime rtMin = new HostCoreRuntime(new MockBackend(), tmp.resolve("v29-17-min"), HostAbi.MC_1_7_10, true, false, false);
-        rtMin.loadMappings(mvMin);
-        MinecraftAdapter17 adMin = new MinecraftAdapter17(rtMin);
-        try {
-            adMin.install();
-            adMin.onInit(new V29Mc17(), HostAbi.MC_1_7_10);
-            check(suite.entityAabbReader() == null, "1.7.10 unmapped AABB skips EntityAabbReader");
-            check(suite.lightmapKeyProvider() != null && !suite.lightmapKeyProvider().readLightmapEnvKey(0.0f, new long[1]),
-                "1.7.10 missing lightmap handles fail open");
-        } finally {
-            adMin.uninstall();
-            rtMin.shutdown();
-            suite.resetForTest();
         }
     }
 
@@ -3643,9 +3550,7 @@ public final class MinecraftAdapter17Test {
         public boolean isOpaqueCube() { return opaque; }
     }
 
-    private static void testVesselWireupHeldMetaMmdl2AndCommittedBreak(Path tmpRoot) throws Exception {
-        VesselSuite suite = VesselSuite.getInstance();
-        suite.resetForTest();
+    private static void testHeldMetaMmdl2AndCommittedBreak(Path tmpRoot) throws Exception {
         V95Block17.byId = new V95Block17[] { null, new V95Block17(true) };
         String cMc = V29Mc17.class.getName().replace('.', '/');
         String cW = V79World17.class.getName().replace('.', '/');
@@ -3691,10 +3596,7 @@ public final class MinecraftAdapter17Test {
                 int meta = res.resolveStackMetaId(McComponentSerializers.LegacyStack.of(1L, 1, 7, null));
                 check(meta != 0, "v95-17: damaged LegacyStack resolves non-zero meta_id");
 
-                // onInit attaches VesselLiveReaders / fails closed on absent LWJGL HudGl & BatchSink.
                 ad.onInit(new V29Mc17(), HostAbi.MC_1_7_10);
-                check(suite.hudGl() == null, "v95-17: HudGl fails closed without LWJGL");
-                check(suite.immediateBatchSink() == null, "v95-17: BatchSink fails closed without LWJGL");
 
                 // Committed Block.breakBlock (onBlockBreak outside onPlayerBlockBreak) sets EV_FLAG_COMMITTED.
                 V79World17 srvWorld = new V79World17(false);
@@ -3717,18 +3619,15 @@ public final class MinecraftAdapter17Test {
                 checkEq(0, pmods & HostCoreRuntime.EV_MOD_COMMITTED,
                     "v95-17: onPlayerBlockBreak does not set EV_MOD_COMMITTED");
 
-                // Reload exports MMDL2 region when VesselSuite is active, without rejecting in VesselConfigBridge.
-                long rejBefore = VesselConfigBridge.rejectedConfigs();
+                // Reload exports the MMDL2 region.
                 ad.onReloadResources(new Object(), null);
                 String desc = b.configs.get(HostCoreRuntime.CFG_VESSEL_MMDL2_REGION);
                 check(desc != null && desc.split(":").length == 3, "v95-17: vessel.mmdl2_region published");
-                checkEq(rejBefore, VesselConfigBridge.rejectedConfigs(),
-                    "v95-17: vessel.mmdl2_region does not bump rejectedConfigs");
                 OffHeapRegion reg = rt.vesselMmdl2RegionForTest();
                 check(reg != null && reg.getInt(0L) == VesselMmdl2Exporter.MAGIC, "v95-17: MMD2 magic written");
-                boolean[] opaque = rt.vesselOpaqueByState();
-                check(opaque != null && opaque.length >= 32 && !opaque[0] && opaque[16],
-                    "v95-17: vesselOpaqueByState reflects isOpaqueCube");
+                checkEq(0, stateFlags(reg, 0) & VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL, "v95-17: air is not opaque");
+                check((stateFlags(reg, 16) & VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL) != 0,
+                    "v95-17: exported opacity reflects isOpaqueCube");
 
                 // Shutdown retires MMDL2 region cleanly.
                 ad.onShutdown(null);
@@ -3740,9 +3639,13 @@ public final class MinecraftAdapter17Test {
             }
         } finally {
             rt.shutdown();
-            suite.resetForTest();
             V95Block17.byId = new V95Block17[0];
         }
+    }
+
+    private static int stateFlags(OffHeapRegion mmdl2, int state) {
+        long entry = VesselMmdl2Exporter.HEADER_BYTES + (long) state * VesselMmdl2Exporter.STATE_ENTRY_BYTES;
+        return mmdl2.getByte(entry + 7L) & 0xFF;
     }
 
     public static final class WireEnt17 {

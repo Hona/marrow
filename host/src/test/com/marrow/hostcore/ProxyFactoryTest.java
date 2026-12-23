@@ -1781,7 +1781,6 @@ public final class ProxyFactoryTest {
             { -33554432, -2048, -33554432 },
             { 33554431, 2047, 33554431 }
         };
-        int[] unpacked = new int[3];
         for (int i = 0; i < coords.length; i++) {
             int cx = coords[i][0];
             int cy = coords[i][1];
@@ -1799,10 +1798,11 @@ public final class ProxyFactoryTest {
             eq(cx, t.x, "coord[" + i + "] x");
             eq(cy, t.y, "coord[" + i + "] y");
             eq(cz, t.z, "coord[" + i + "] z");
-            HostCoreRuntime.unpackBlockPosLong(t.pos64(), unpacked);
-            eq(cx, unpacked[0], "coord[" + i + "] pos64 roundtrip x");
-            eq(cy, unpacked[1], "coord[" + i + "] pos64 roundtrip y");
-            eq(cz, unpacked[2], "coord[" + i + "] pos64 roundtrip z");
+            // BlockPos.asLong layout: 26-bit X, 26-bit Z, 12-bit Y.
+            long packed = t.pos64();
+            eq(cx, (int) (packed >> 38), "coord[" + i + "] pos64 roundtrip x");
+            eq(cy, (int) ((packed << 52) >> 52), "coord[" + i + "] pos64 roundtrip y");
+            eq(cz, (int) ((packed << 26) >> 38), "coord[" + i + "] pos64 roundtrip z");
             check(t.level == srv121, "coord[" + i + "] level");
             check(t.player == sneakingPlayer, "coord[" + i + "] player");
             check(t.itemStack == wrenchMain, "coord[" + i + "] main hand stack via LivingEntity");

@@ -100,7 +100,6 @@ public final class HostCoreIntegrationTest {
             testWorldEventGateAndBlockEvents(tmpRoot);
             testInputRenderAndCameraOverride(tmpRoot);
             testWorldIdMapPersistence(tmpRoot);
-            testStartupDeduplicator(tmpRoot);
             testBridgeWiringAndShutdown(tmpRoot);
             testConcurrentDualDomainRings(tmpRoot);
             testAgentSelfTest();
@@ -675,19 +674,6 @@ public final class HostCoreIntegrationTest {
         checkEq(conduitId, rt2.worldIdMap17().blockId("marrow:conduit"), "conduit id restored");
         checkEq(wrenchId, rt2.worldIdMap17().itemId("marrow:yeta_wrench"), "wrench id restored");
         rt2.shutdown();
-    }
-
-    private static void testStartupDeduplicator(Path tmp) {
-        MockBackend backend = new MockBackend();
-        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("dedup"), HostAbi.MC_1_21_1, true, false, false);
-        rt.beginResourceReload();
-        int[] a = rt.startupDeduplicator().internIntArray(new int[] { 1, 2, 3 });
-        int[] b = rt.startupDeduplicator().internIntArray(new int[] { 1, 2, 3 });
-        check(a == b, "internIntArray deduplicated");
-        checkEq(1L, rt.startupDeduplicator().dedupHits(), "dedupHits == 1");
-        rt.endResourceReload();
-        checkEq(0L, rt.startupDeduplicator().retainedEntryCount(), "dedup cleared after reload");
-        rt.shutdown();
     }
 
     private static void testBridgeWiringAndShutdown(Path tmp) {

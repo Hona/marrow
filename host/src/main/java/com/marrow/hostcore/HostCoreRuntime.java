@@ -108,6 +108,10 @@ public final class HostCoreRuntime {
 
     /** Native config key publishing the retained off-heap {@code MMD2} model pack region descriptor. */
     public static final String CFG_VESSEL_MMDL2_REGION = "vessel.mmdl2_region";
+    /** Setting (config key or system property) that lets native terrain draw into an active shader pack's G-buffer. */
+    static final String CFG_VESSEL_SHADED_MDI = "vessel.shaded_mdi";
+    /** System property that stops vanilla from meshing sections the native terrain renderer draws (used by {@code bench-ab}). */
+    static final String PROP_PERF_ENABLED = "marrow.perf.enabled";
 
     /** Relative byte offset of {@code BloodUbo.extra[22]} ({@code [r, g, b, a]: f32[4]}, host {@code 0xCE0..0xCEF}). */
     static final long UBO_EXTRA_TERRAIN_FOG_COLOR = 1760L;
@@ -504,7 +508,6 @@ public final class HostCoreRuntime {
     private volatile Runnable shaderDisableListener;
     private volatile ShadowPass121Hook shadowPass121Hook;
     private final SoundCommandQueue soundQueue;
-    private final VesselAotRuntime.StartupDeduplicator startupDeduplicator;
     private final VirtualPackV2 virtualPack;
     private static final long CHUNK_INGEST_DRAIN_HOOKS =
         HostAbi.HOOK_FRAME_BEGIN
@@ -628,7 +631,6 @@ public final class HostCoreRuntime {
     private WeakReference<Object> vesselMmdl2BlockColorsRef;
     private WeakReference<SymbolTable> vesselMmdl2SymbolTableRef;
     private VesselMmdl2Exporter.ExportStats vesselMmdl2LastStats;
-    private volatile boolean[] vesselOpaqueByState;
 
     private volatile long lastHudPollNanos;
     private volatile boolean hudActive;
@@ -642,19 +644,11 @@ public final class HostCoreRuntime {
     private volatile boolean strictSchemaHash;
     private volatile boolean schemaHashVerified;
     private volatile boolean vesselReloadActive;
-    private volatile boolean vesselSysPropsApplied;
-    private volatile VesselSuite.Lease vesselSuiteLease;
+    private volatile boolean shadedTerrainEnabled = parseSwitch(System.getProperty(CFG_VESSEL_SHADED_MDI), true);
     private final float[] shaderMvScratch = new float[16];
     private final float[] shaderProjScratch = new float[16];
     private final float[] shaderLightmapMatScratch = new float[16];
     private final float[] shaderMatProbeScratch = new float[16];
-    private static final long VESSEL_LIGHTMAP_KEY_SEED = 0x56455353454C4C4DL;
-    private static final ThreadLocal<byte[]> VESSEL_LIGHTMAP_SCRATCH = new ThreadLocal<byte[]>() {
-        @Override
-        protected byte[] initialValue() {
-            return new byte[36];
-        }
-    };
     private volatile boolean bridgeInstalled;
     private volatile long clientTickCount;
     private volatile long serverTickCount;
@@ -926,7 +920,6 @@ public final class HostCoreRuntime {
             this.gbufferGl, new ShaderGbufferBridge.ShaderFrameUniforms(), this.diagRing
         );
         this.soundQueue = new SoundCommandQueue(this.diagRing);
-        this.startupDeduplicator = new VesselAotRuntime.StartupDeduplicator();
         this.virtualPack = new VirtualPackV2(mcVersion);
         if (mcVersion == HostAbi.MC_1_7_10) {
             this.legacyComponentSerializer = new McComponentSerializers.Legacy1710Serializer(diagRing);
@@ -1604,26 +1597,6 @@ public final class HostCoreRuntime {
             hostFrame.putLong(HostAbi.HF_BOOT_US, bootUs);
         }
         this.lastInitGlLoaderAddr = glLoaderAddr;
-        if (!vesselSysPropsApplied) {
-            vesselSysPropsApplied = true;
-            boolean suiteInitialized = false;
-            try {
-                VesselSuite suite = VesselSuite.getInstance();
-                if (suite != null && vesselSuiteLease == null) {
-                    VesselSuite.Lease lease = suite.acquire(mcVersion, false);
-                    vesselSuiteLease = lease;
-                    suiteInitialized = lease != null && lease.didInitialize();
-                }
-            } catch (Throwable t) {
-                if (t instanceof VirtualMachineError) {
-                    throw (VirtualMachineError) t;
-                }
-                diagRing.warn("VESSEL_SUITE_INIT_FAIL", "VesselSuite.acquire failed: " + t);
-            }
-            if (!suiteInitialized) {
-                VesselConfigBridge.applySystemProperties();
-            }
-        }
         initialized = true;
         if (this.componentDeltaRing != null) {
             publishComponentDeltaRingIfNeeded();
@@ -1753,30 +1726,18 @@ public final class HostCoreRuntime {
             || "java".equals(ns);
     }
 
-    /**
-     * Applies a configuration entry to the native backend (when bound) and forwards any
-     * {@code vessel.*} key to {@link VesselConfigBridge#applyConfig(String, String)}.
-     */
+    /** Applies a configuration entry to the host and, when bound, the native backend. */
     public int setConfig(String key, String value) {
         return setConfig(0L, key, value);
     }
 
-    /**
-     * Applies a flagged configuration entry to the native backend (when bound) and forwards any
-     * {@code vessel.*} key to {@link VesselConfigBridge#applyConfig(String, String)}.
-     */
+    /** Applies a flagged configuration entry to the host and, when bound, the native backend. */
     public int setConfig(long flags, String key, String value) {
         Objects.requireNonNull(key, "key");
         String safeVal = value != null ? value : "";
-        if (CFG_JEI_CHEAT_MODE.equals(key)) {
-            this.jeiCheatEnabled = parseBoolConfig(safeVal);
-        } else if (CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED.equals(key)) {
-            applyOldLightingConfig("1".equals(safeVal));
-        }
-        boolean isVessel = key.startsWith(VesselConfigBridge.PREFIX) && !CFG_VESSEL_MMDL2_REGION.equals(key);
-        boolean vesselApplied = isVessel && applyVesselConfigSafely(key, safeVal);
+        applyHostConfig(key, safeVal);
         if (!backend.isBound()) {
-            return (isVessel && vesselApplied) ? 0 : -1;
+            return -1;
         }
         int rc = backend.setConfig(flags, key, safeVal);
         if (rc < 0) {
@@ -1786,14 +1747,7 @@ public final class HostCoreRuntime {
     }
 
     private boolean sendConfig(long flags, String key, String val) {
-        if (CFG_JEI_CHEAT_MODE.equals(key)) {
-            this.jeiCheatEnabled = parseBoolConfig(val);
-        } else if (CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED.equals(key)) {
-            applyOldLightingConfig("1".equals(val));
-        }
-        if (key != null && key.startsWith(VesselConfigBridge.PREFIX) && !CFG_VESSEL_MMDL2_REGION.equals(key)) {
-            applyVesselConfigSafely(key, val);
-        }
+        applyHostConfig(key, val);
         int rc = backend.setConfig(flags, key, val);
         if (rc < 0) {
             diagRing.warn("CONFIG_REJECTED", "setConfig rejected key='" + key + "' rc=" + rc);
@@ -1803,19 +1757,15 @@ public final class HostCoreRuntime {
         return true;
     }
 
-    private boolean applyVesselConfigSafely(String key, String value) {
-        try {
-            VesselSuite suite = VesselSuite.getInstance();
-            if (suite != null) {
-                return suite.applyConfig(key, value);
-            }
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
-            }
-            diagRing.warn("VESSEL_SUITE_CONFIG_FAIL", "VesselSuite.applyConfig failed for key='" + key + "': " + t);
+    /** Applies the few settings the host itself reads; every other key only goes to the backend. */
+    private void applyHostConfig(String key, String value) {
+        if (CFG_JEI_CHEAT_MODE.equals(key)) {
+            this.jeiCheatEnabled = parseBoolConfig(value);
+        } else if (CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED.equals(key)) {
+            applyOldLightingConfig("1".equals(value));
+        } else if (CFG_VESSEL_SHADED_MDI.equals(key)) {
+            this.shadedTerrainEnabled = parseSwitch(value, this.shadedTerrainEnabled);
         }
-        return VesselConfigBridge.applyConfig(key, value);
     }
 
     private void applyOldLightingConfig(boolean disable) {
@@ -2044,6 +1994,24 @@ public final class HostCoreRuntime {
         }
         String trimmed = value.trim();
         return "true".equalsIgnoreCase(trimmed) || "1".equals(trimmed);
+    }
+
+    /** Parses an on/off setting; a missing or unknown value keeps {@code current}. */
+    private static boolean parseSwitch(String value, boolean current) {
+        switch (value == null ? "" : value.trim().toLowerCase(Locale.ROOT)) {
+            case "1":
+            case "true":
+            case "on":
+            case "yes":
+                return true;
+            case "0":
+            case "false":
+            case "off":
+            case "no":
+                return false;
+            default:
+                return current;
+        }
     }
 
     /** Returns an immutable list of config keys successfully forwarded via {@link #forwardSystemProperties}. */
@@ -4065,10 +4033,9 @@ public final class HostCoreRuntime {
         return vesselReloadActive;
     }
 
-    /** Opens a resource-reload deduplication window in {@link VesselAotRuntime.StartupDeduplicator} and {@link VesselRuntime}. */
+    /** Opens a resource-reload deduplication window in {@link VesselRuntime}. */
     public void beginResourceReload() {
         boolean wasReloading = vesselReloadActive;
-        startupDeduplicator.beginReload();
         vesselReloadActive = true;
         if (!wasReloading) {
             synchronized (vesselMmdl2Lock) {
@@ -4080,27 +4047,10 @@ public final class HostCoreRuntime {
         invalidateNativeShaderDeduplication();
     }
 
-    /** Closes the resource-reload deduplication window in {@link VesselAotRuntime.StartupDeduplicator} and {@link VesselRuntime}. */
+    /** Closes the resource-reload deduplication window in {@link VesselRuntime}. */
     public void endResourceReload() {
-        startupDeduplicator.endReload();
         vesselReloadActive = false;
         BridgeAdapter.endVesselReload();
-        boolean suiteReloaded = false;
-        try {
-            VesselSuite suite = VesselSuite.getInstance();
-            if (suite != null && suite.isInitialized()) {
-                suite.onResourceReload();
-                suiteReloaded = true;
-            }
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
-            }
-            diagRing.warn("VESSEL_SUITE_RELOAD_FAIL", "VesselSuite.onResourceReload failed: " + t);
-        }
-        if (!suiteReloaded) {
-            VesselPatchHooks.onResourceReload();
-        }
         SoundCommandQueue.MinecraftSoundDispatcher dispatcher = ownedDefaultSoundDispatcher;
         if (dispatcher != null) {
             dispatcher.indexVirtualPack(virtualPack);
@@ -4203,426 +4153,19 @@ public final class HostCoreRuntime {
         }
     }
 
-    /** Notifies {@link VesselSuite} (or {@link VesselPatchHooks} when uninitialized) that the current dimension unloaded. */
+    /** Drops state scoped to the current dimension when it unloads. */
     public void onWorldUnload() {
-        OffHeapRegion frame = this.hostFrame;
-        onWorldUnload(frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0);
-    }
-
-    /** Notifies {@link VesselSuite} (or {@link VesselPatchHooks} when uninitialized) that dimension {@code dim} unloaded. */
-    public void onWorldUnload(int dim) {
         lastBlockBreakSuppressVanillaDrops.set(false);
         resetPlayerDestroyScopesOnTick();
         if (!dedicatedServer) {
             soundQueue.clear();
         }
-        boolean suiteNotified = false;
-        try {
-            VesselSuite suite = VesselSuite.getInstance();
-            if (suite != null && suite.isInitialized()) {
-                suite.onWorldUnload(dim);
-                suiteNotified = true;
-            }
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
-            }
-            diagRing.warn("VESSEL_SUITE_WORLD_UNLOAD_FAIL", "VesselSuite.onWorldUnload failed: " + t);
-        }
-        if (!suiteNotified) {
-            VesselPatchHooks.onWorldUnload(dim);
-        }
-    }
-
-    /** Notifies {@link VesselSuite} (or {@link VesselPatchHooks} when uninitialized) that chunk {@code (dim, cx, cz)} unloaded. */
-    public void onChunkUnload(int dim, int cx, int cz) {
-        boolean suiteNotified = false;
-        try {
-            VesselSuite suite = VesselSuite.getInstance();
-            if (suite != null && suite.isInitialized()) {
-                suite.onChunkUnload(dim, cx, cz);
-                suiteNotified = true;
-            }
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
-            }
-            diagRing.warn("VESSEL_SUITE_CHUNK_UNLOAD_FAIL", "VesselSuite.onChunkUnload failed: " + t);
-        }
-        if (!suiteNotified && VesselPatchHooks.ENABLED) {
-            VesselPatchHooks.onChunkUnload(dim, cx, cz);
-        }
-    }
-
-    /** Notifies {@link VesselSuite} (or {@link VesselPatchHooks} when uninitialized) that section {@code (dim, sx, sy, sz)} became dirty. */
-    public void onSectionDirty(int dim, int sx, int sy, int sz) {
-        boolean suiteNotified = false;
-        try {
-            VesselSuite suite = VesselSuite.getInstance();
-            if (suite != null && suite.isInitialized()) {
-                suite.onSectionDirty(dim, sx, sy, sz);
-                suiteNotified = true;
-            }
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
-            }
-            diagRing.warn("VESSEL_SUITE_SECTION_DIRTY_FAIL", "VesselSuite.onSectionDirty failed: " + t);
-        }
-        if (!suiteNotified && VesselPatchHooks.ENABLED) {
-            VesselPatchHooks.onSectionDirty(dim, sx, sy, sz);
-        }
-    }
-
-    /** Forwards per-frame camera and clip state to {@link VesselSuite} (or {@link VesselPatchHooks} when uninitialized). */
-    static void forwardVesselFrameBegin(
-        int dim,
-        double camX,
-        double camY,
-        double camZ,
-        float yawDeg,
-        float pitchDeg,
-        float fovDeg,
-        float aspect,
-        float near,
-        float far,
-        long frameIdx,
-        HostDiagRing diag
-    ) {
-        boolean suiteNotified = false;
-        try {
-            VesselSuite suite = VesselSuite.getInstance();
-            if (suite != null && suite.isInitialized()) {
-                suite.onFrameBegin(dim, camX, camY, camZ, yawDeg, pitchDeg, fovDeg, aspect, near, far, frameIdx);
-                suiteNotified = true;
-            }
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
-            }
-            if (diag != null) {
-                diag.warn("VESSEL_SUITE_FRAME_BEGIN_FAIL", "VesselSuite.onFrameBegin failed: " + t);
-            }
-        }
-        if (!suiteNotified && VesselPatchHooks.ENABLED) {
-            VesselPatchHooks.beginFrame(dim, camX, camY, camZ, yawDeg, pitchDeg, fovDeg, aspect, near, far, frameIdx);
-        }
-    }
-
-    /** Writes a finite, non-inverted AABB inflated by {@code +0.5d} on every axis into {@code outMinMax6}. */
-    static boolean writeInflatedEntityAabb(
-        double minX,
-        double minY,
-        double minZ,
-        double maxX,
-        double maxY,
-        double maxZ,
-        double[] outMinMax6
-    ) {
-        if (outMinMax6 == null || outMinMax6.length < 6
-            || !Double.isFinite(minX) || !Double.isFinite(minY) || !Double.isFinite(minZ)
-            || !Double.isFinite(maxX) || !Double.isFinite(maxY) || !Double.isFinite(maxZ)
-            || minX > maxX || minY > maxY || minZ > maxZ) {
-            return false;
-        }
-        double x0 = minX - 0.5d;
-        double y0 = minY - 0.5d;
-        double z0 = minZ - 0.5d;
-        double x1 = maxX + 0.5d;
-        double y1 = maxY + 0.5d;
-        double z1 = maxZ + 0.5d;
-        if (!Double.isFinite(x0) || !Double.isFinite(y0) || !Double.isFinite(z0)
-            || !Double.isFinite(x1) || !Double.isFinite(y1) || !Double.isFinite(z1)) {
-            return false;
-        }
-        outMinMax6[0] = x0;
-        outMinMax6[1] = y0;
-        outMinMax6[2] = z0;
-        outMinMax6[3] = x1;
-        outMinMax6[4] = y1;
-        outMinMax6[5] = z1;
-        return true;
-    }
-
-    /** Writes the {@code [x-2..x+2]} degenerate fallback AABB when an entity AABB is null or non-finite. */
-    static boolean writeFallbackEntityAabb(double x, double y, double z, double[] outMinMax6) {
-        if (outMinMax6 == null || outMinMax6.length < 6
-            || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
-            return false;
-        }
-        double x0 = x - 2.0d;
-        double y0 = y - 2.0d;
-        double z0 = z - 2.0d;
-        double x1 = x + 2.0d;
-        double y1 = y + 2.0d;
-        double z1 = z + 2.0d;
-        if (!Double.isFinite(x0) || !Double.isFinite(y0) || !Double.isFinite(z0)
-            || !Double.isFinite(x1) || !Double.isFinite(y1) || !Double.isFinite(z1)) {
-            return false;
-        }
-        outMinMax6[0] = x0;
-        outMinMax6[1] = y0;
-        outMinMax6[2] = z0;
-        outMinMax6[3] = x1;
-        outMinMax6[4] = y1;
-        outMinMax6[5] = z1;
-        return true;
-    }
-
-    /** Unpacks a modern Minecraft {@code BlockPos.asLong()} value (26-bit X, 26-bit Z, 12-bit Y) into {@code outXyz3}. */
-    static void unpackBlockPosLong(long packed, int[] outXyz3) {
-        outXyz3[0] = (int) (packed >> 38);
-        outXyz3[1] = (int) ((packed << 52) >> 52);
-        outXyz3[2] = (int) ((packed << 26) >> 38);
-    }
-
-    /**
-     * Computes the zero-allocation 64-bit {@link Xxh64} lightmap environment key over
-     * {@code (dim, worldTime, rain, thunder, gamma, nightVision, darkness, skyFlash)},
-     * failing open ({@code false}) when {@code skyFlash > 0} or any float input is non-finite.
-     */
-    static boolean computeLightmapEnvKey(
-        int dim,
-        long worldTime,
-        float rain,
-        float thunder,
-        float gamma,
-        float nightVision,
-        float darkness,
-        int skyFlash,
-        long[] outEnvKey1
-    ) {
-        if (skyFlash > 0 || outEnvKey1 == null || outEnvKey1.length < 1
-            || !Float.isFinite(rain) || !Float.isFinite(thunder) || !Float.isFinite(gamma)
-            || !Float.isFinite(nightVision) || !Float.isFinite(darkness)) {
-            return false;
-        }
-        byte[] buf = VESSEL_LIGHTMAP_SCRATCH.get();
-        Xxh64.putLe32(buf, 0, dim);
-        putLe64(buf, 4, worldTime);
-        Xxh64.putLe32(buf, 12, Float.floatToIntBits(rain == 0.0f ? 0.0f : rain));
-        Xxh64.putLe32(buf, 16, Float.floatToIntBits(thunder == 0.0f ? 0.0f : thunder));
-        Xxh64.putLe32(buf, 20, Float.floatToIntBits(gamma == 0.0f ? 0.0f : gamma));
-        Xxh64.putLe32(buf, 24, Float.floatToIntBits(nightVision == 0.0f ? 0.0f : nightVision));
-        Xxh64.putLe32(buf, 28, Float.floatToIntBits(darkness == 0.0f ? 0.0f : darkness));
-        Xxh64.putLe32(buf, 32, skyFlash);
-        outEnvKey1[0] = Xxh64.hash(buf, 0, 36, VESSEL_LIGHTMAP_KEY_SEED);
-        return true;
-    }
-
-    /**
-     * Resolves {@link VesselChunkRenderDriver.TerrainGl#bindAuto} and attaches it to {@code suite}
-     * without clobbering a caller-owned backend or aborting boot when live GL handles block replacement.
-     */
-    static VesselChunkRenderDriver.TerrainGl attachVesselTerrainGl(
-        int mcVersion,
-        ClassLoader loader,
-        VesselSuite suite,
-        VesselChunkRenderDriver.TerrainGl previousOwned,
-        HostDiagRing diag
-    ) {
-        if (suite == null) {
-            return previousOwned;
-        }
-        VesselChunkRenderDriver.TerrainGl existing = suite.terrainGl();
-        if (existing != null && existing != previousOwned) {
-            return previousOwned;
-        }
-        VesselChunkRenderDriver.TerrainGl bound;
-        try {
-            bound = VesselChunkRenderDriver.TerrainGl.bindAuto(mcVersion, loader, diag);
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
-            }
-            if (diag != null) {
-                diag.warn("VESSEL_TERRAIN_GL_BIND_FAIL", "TerrainGl.bindAuto failed: " + t);
-            }
-            return previousOwned;
-        }
-        if (bound == null) {
-            if (previousOwned != null && suite.terrainGl() == previousOwned) {
-                suite.setTerrainGl(null);
-            }
-            return null;
-        }
-        try {
-            suite.setTerrainGl(bound);
-            return bound;
-        } catch (IllegalStateException e) {
-            if (diag != null) {
-                diag.warn("VESSEL_TERRAIN_GL_ATTACH_SKIP", "Skipped replacing active TerrainGl: " + e.getMessage());
-            }
-            return previousOwned;
-        }
-    }
-
-    /**
-     * Resolves {@link VesselHudCacheBridge.HudGl#bindAuto} and attaches it to {@code suite}
-     * without clobbering a caller-owned backend, cleanly releasing {@code previousOwned} when
-     * replaced or detached.
-     */
-    static VesselHudCacheBridge.HudGl attachVesselHudGl(
-        int mcVersion,
-        ClassLoader loader,
-        VesselSuite suite,
-        VesselHudCacheBridge.HudGl previousOwned,
-        HostDiagRing diag
-    ) {
-        if (suite == null) {
-            return previousOwned;
-        }
-        VesselHudCacheBridge.HudGl existing = suite.hudGl();
-        if (existing != null && existing != previousOwned) {
-            return previousOwned;
-        }
-        VesselHudCacheBridge.HudGl bound;
-        try {
-            bound = VesselHudCacheBridge.HudGl.bindAuto(mcVersion, loader, diag);
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
-            }
-            if (diag != null) {
-                diag.warn("VESSEL_HUD_GL_BIND_FAIL", "HudGl.bindAuto failed: " + t);
-            }
-            return previousOwned;
-        }
-        if (bound == null) {
-            detachVesselHudGl(suite, previousOwned, diag);
-            return null;
-        }
-        if (bound == previousOwned) {
-            if (suite.hudGl() != bound) {
-                suite.setHudGl(bound);
-            }
-            return bound;
-        }
-        if (previousOwned != null) {
-            detachVesselHudGl(suite, previousOwned, diag);
-        }
-        suite.setHudGl(bound);
-        return bound;
-    }
-
-    /** Detaches {@code owned} from {@code suite} (if currently attached) and releases its GL resources. */
-    static void detachVesselHudGl(
-        VesselSuite suite,
-        VesselHudCacheBridge.HudGl owned,
-        HostDiagRing diag
-    ) {
-        if (owned == null) {
-            return;
-        }
-        boolean wasAttached = false;
-        if (suite != null && suite.hudGl() == owned) {
-            suite.setHudGl(null);
-            wasAttached = true;
-        }
-        try {
-            VesselHudCacheBridge cache = (wasAttached && suite != null) ? suite.hudCacheBridge() : null;
-            if (cache != null) {
-                cache.destroy(owned);
-            } else {
-                owned.releaseResources();
-            }
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
-            }
-            if (diag != null) {
-                diag.warn("VESSEL_HUD_GL_CLOSE_FAIL", "Failed releasing HudGl resources: " + t);
-            }
-        }
-    }
-
-    /**
-     * Resolves {@link VesselImmediateBatcher.StreamingVboFlushSink#bindAuto} and attaches it to
-     * {@code suite} without clobbering a caller-owned sink, closing {@code previousOwned} when
-     * replaced or detached.
-     */
-    static VesselImmediateBatcher.StreamingVboFlushSink attachVesselImmediateBatchSink(
-        ClassLoader loader,
-        VesselSuite suite,
-        VesselImmediateBatcher.StreamingVboFlushSink previousOwned,
-        HostDiagRing diag
-    ) {
-        if (suite == null) {
-            return previousOwned;
-        }
-        VesselImmediateBatcher.BatchFlushSink existing = suite.immediateBatchSink();
-        if (existing != null && existing != previousOwned) {
-            return previousOwned;
-        }
-        VesselImmediateBatcher.StreamingVboFlushSink bound;
-        try {
-            bound = VesselImmediateBatcher.StreamingVboFlushSink.bindAuto(
-                loader,
-                VesselImmediateBatcher.StreamingVboFlushSink.DEFAULT_RING_CAPACITY_BYTES,
-                VesselImmediateBatcher.StreamingVboFlushSink.GL_TRIANGLES,
-                null,
-                diag
-            );
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
-            }
-            if (diag != null) {
-                diag.warn("VESSEL_BATCH_SINK_BIND_FAIL", "StreamingVboFlushSink.bindAuto failed: " + t);
-            }
-            return previousOwned;
-        }
-        if (bound == null) {
-            detachVesselImmediateBatchSink(suite, previousOwned, diag);
-            return null;
-        }
-        if (bound == previousOwned) {
-            if (suite.immediateBatchSink() != bound) {
-                suite.setImmediateBatchSink(bound);
-            }
-            return bound;
-        }
-        suite.setImmediateBatchSink(bound);
-        if (previousOwned != null) {
-            closeVesselImmediateBatchSinkSafely(previousOwned, diag);
-        }
-        return bound;
-    }
-
-    /** Detaches {@code owned} from {@code suite} (if currently attached) and closes its GL buffers. */
-    static void detachVesselImmediateBatchSink(
-        VesselSuite suite,
-        VesselImmediateBatcher.StreamingVboFlushSink owned,
-        HostDiagRing diag
-    ) {
-        if (owned == null) {
-            return;
-        }
-        if (suite != null && suite.immediateBatchSink() == owned) {
-            suite.setImmediateBatchSink(null);
-        }
-        closeVesselImmediateBatchSinkSafely(owned, diag);
-    }
-
-    private static void closeVesselImmediateBatchSinkSafely(
-        VesselImmediateBatcher.StreamingVboFlushSink sink,
-        HostDiagRing diag
-    ) {
-        try {
-            sink.close();
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
-            }
-            if (diag != null) {
-                diag.warn("VESSEL_BATCH_SINK_CLOSE_FAIL", "StreamingVboFlushSink.close failed: " + t);
-            }
-        }
+        VesselRuntime.onWorldUnload();
     }
 
     /**
      * Exports baked block-state models into a retained aligned {@link OffHeapRegion} when
-     * {@link VesselSuite} is initialized and {@code sym} satisfies all required reflective
+     * this runtime is initialized and {@code sym} satisfies all required reflective
      * bindings, then publishes {@code addr:len:crc32} under {@value #CFG_VESSEL_MMDL2_REGION}.
      * Fails closed when inactive, unbound, or missing symbols.
      */
@@ -4670,10 +4213,6 @@ public final class HostCoreRuntime {
         if (b == null || !b.isBound()) {
             return false;
         }
-        VesselSuite suite = VesselSuite.getInstance();
-        if (suite == null || !suite.isInitialized()) {
-            return false;
-        }
         HostDiagRing log = diag != null ? diag : this.diagRing;
         java.util.List<?> safeBiomes = biomes != null ? biomes : Collections.emptyList();
         synchronized (vesselMmdl2Lock) {
@@ -4694,7 +4233,6 @@ public final class HostCoreRuntime {
                 int effectiveFancy = normOverride >= 0 ? normOverride : probedFancy;
                 int publishedFancy = effectiveFancy;
                 VesselMmdl2Exporter.ExportResult res = null;
-                boolean[] opaque = this.vesselOpaqueByState;
                 boolean sameModels = vesselMmdl2Published
                     && vesselMmdl2Region != null
                     && vesselMmdl2Region.address() != 0L
@@ -4724,7 +4262,6 @@ public final class HostCoreRuntime {
                         );
                     exportedBiomeCount = biomeEntries.length;
                     res = VesselMmdl2Exporter.replaceBiomes(existing, biomeEntries, vesselMmdl2LastStats);
-                    suite.recordMmdl2Export(res);
                 } else {
                     int exportOverride = (normOverride >= 0 && normOverride != probedFancy)
                         ? normOverride
@@ -4737,13 +4274,11 @@ public final class HostCoreRuntime {
                         return false;
                     }
                     publishedFancy = src.appliedFancyLeaves(probedFancy);
-                    res = suite.exportMmdl2(src, true);
+                    res = VesselMmdl2Exporter.export(src, true);
                     if (res == null || res.stats().stateCount() <= 0 || res.byteLength() <= 0) {
                         return false;
                     }
                     exportedBiomeCount = res.stats().biomeCount();
-                    boolean trustOpacity = hasOpacitySymbol(targetMcVersion, sym);
-                    opaque = trustOpacity ? extractOpaqueByState(res) : null;
                 }
                 int len = res.byteLength();
                 int crc = res.crc32();
@@ -4760,7 +4295,6 @@ public final class HostCoreRuntime {
                     vesselMmdl2BlockColorsRef = blockColors != null ? new WeakReference<Object>(blockColors) : null;
                     vesselMmdl2SymbolTableRef = new WeakReference<SymbolTable>(sym);
                     vesselMmdl2LastStats = res.stats();
-                    this.vesselOpaqueByState = opaque;
                     return true;
                 }
                 OffHeapRegion prev = vesselMmdl2Region;
@@ -4799,7 +4333,6 @@ public final class HostCoreRuntime {
                 vesselMmdl2BlockColorsRef = blockColors != null ? new WeakReference<Object>(blockColors) : null;
                 vesselMmdl2SymbolTableRef = new WeakReference<SymbolTable>(sym);
                 vesselMmdl2LastStats = res.stats();
-                this.vesselOpaqueByState = opaque;
                 return true;
             } catch (Throwable t) {
                 if (t instanceof VirtualMachineError) {
@@ -4892,7 +4425,6 @@ public final class HostCoreRuntime {
             vesselMmdl2BlockColorsRef = null;
             vesselMmdl2SymbolTableRef = null;
             vesselMmdl2LastStats = null;
-            this.vesselOpaqueByState = null;
             retireMmdl2Region(prev, this.diagRing);
             if (clearNativeConfig && wasPublished && backend != null && backend.isBound()) {
                 try {
@@ -4911,40 +4443,6 @@ public final class HostCoreRuntime {
         synchronized (vesselMmdl2Lock) {
             return vesselMmdl2Region;
         }
-    }
-
-    boolean[] vesselOpaqueByState() {
-        return this.vesselOpaqueByState;
-    }
-
-    private static boolean hasOpacitySymbol(int targetMcVersion, SymbolTable sym) {
-        if (sym == null) {
-            return false;
-        }
-        if (targetMcVersion == HostAbi.MC_1_7_10) {
-            return sym.findMethod("net/minecraft/block/Block", "isOpaqueCube", "()Z") != null;
-        }
-        return sym.findMethod("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", "canOcclude", "()Z") != null
-            || sym.findMethod("net/minecraft/world/level/block/state/BlockState", "canOcclude", "()Z") != null;
-    }
-
-    private static boolean[] extractOpaqueByState(VesselMmdl2Exporter.ExportResult res) {
-        int states = res.stats().stateCount();
-        if (states <= 0) {
-            return null;
-        }
-        byte[] raw = res.bytes();
-        int statesOff = VesselMmdl2Exporter.HEADER_BYTES;
-        int stride = VesselMmdl2Exporter.STATE_ENTRY_BYTES;
-        if (raw.length < statesOff + (long) states * stride) {
-            return null;
-        }
-        boolean[] out = new boolean[states];
-        for (int i = 0; i < states; i++) {
-            int flags = raw[statesOff + i * stride + 7] & 0xFF;
-            out[i] = (flags & VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL) != 0;
-        }
-        return out;
     }
 
     private static void retireMmdl2Region(OffHeapRegion region, HostDiagRing diag) {
@@ -5053,22 +4551,12 @@ public final class HostCoreRuntime {
             this.shaderDisableListener = null;
         }
         this.shadowPass121Hook = null;
-        startupDeduplicator.endReload();
         if (vesselReloadActive) {
             vesselReloadActive = false;
             BridgeAdapter.endVesselReload();
         }
-        VesselSuite.Lease lease = this.vesselSuiteLease;
-        this.vesselSuiteLease = null;
-        if (lease != null) {
-            try {
-                lease.release(VesselSuite.DEFAULT_SHUTDOWN_TIMEOUT_MS);
-            } catch (Throwable t) {
-                if (t instanceof VirtualMachineError) {
-                    throw (VirtualMachineError) t;
-                }
-                diagRing.warn("VESSEL_SUITE_SHUTDOWN_FAIL", "VesselSuite.Lease.release failed: " + t);
-            }
+        if (initialized) {
+            VesselRuntime.onShutdown();
         }
         virtualPack.clear();
         synchronized (packetArenaLock) {
@@ -7651,6 +7139,47 @@ public final class HostCoreRuntime {
     /** Returns {@code true} when native terrain MDI draw dispatch ({@link HostAbi#HOOK_VESSEL_TERRAIN_DRAW}) is active. */
     boolean isVesselTerrainDrawActive() {
         return (activeHooksMask & HostAbi.HOOK_VESSEL_TERRAIN_DRAW) != 0L;
+    }
+
+    /** Returns {@code true} when a mod subscribes to a hook that reads chunk sections, so changed ones must be ingested. */
+    boolean isTerrainIngestActive() {
+        return (activeHooksMask
+            & (HostAbi.HOOK_TERRAIN_REBUILD | HostAbi.HOOK_TERRAIN_DRAW | HostAbi.HOOK_ENTITY_CULL)) != 0L;
+    }
+
+    /** Returns whether terrain keeps its native draw path while a shader pack is active ({@value #CFG_VESSEL_SHADED_MDI}, on by default). */
+    boolean isShadedTerrainEnabled() {
+        return shadedTerrainEnabled;
+    }
+
+    /**
+     * Stops vanilla from meshing the chunk sections the native terrain renderer draws, until the
+     * returned delegate is closed. Returns {@code null} when the veto does not apply.
+     *
+     * <p>Opt-in through {@value #PROP_PERF_ENABLED}: without it the vanilla meshes stay visible
+     * behind gaps in the native passes (26.1.2 fluids), so vetoing by default would change the picture.
+     */
+    VesselSectionCompileDelegate installSectionCompileVeto(SymbolTable sym, ClassLoader loader, HostDiagRing diag) {
+        if (sym == null || dedicatedServer || !isVesselTerrainDrawActive()
+            || !parseSwitch(System.getProperty(PROP_PERF_ENABLED), false)) {
+            return null;
+        }
+        try {
+            return VesselSectionCompileDelegate.install(sym, loader, this::nativeTerrainReplacesVanilla, diag);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diag.warn("VESSEL_SCD_BIND_FAIL", "VesselSectionCompileDelegate.install failed: " + t);
+            return null;
+        }
+    }
+
+    /** Shader packs may still draw vanilla sections, so the G-buffer must be free. */
+    private boolean nativeTerrainReplacesVanilla() {
+        return isVesselTerrainDrawActive()
+            && MarrowBridge.gbufferListener == null
+            && MarrowBridge.gbufferDrawListener == null;
     }
 
     /** Keeps host-side G-buffer/deferred frame flags aligned when native shaded MDI draws a terrain layer. */
@@ -10402,7 +9931,6 @@ public final class HostCoreRuntime {
     public int activeScreenDim() { return activeScreenDim; }
     public long activeScreenPos64() { return activeScreenPos64; }
     public boolean isActiveScreenOpen() { return activeScreenOpen; }
-    public VesselAotRuntime.StartupDeduplicator startupDeduplicator() { return startupDeduplicator; }
     public VirtualPackV2 getVirtualPack() { return virtualPack; }
     public ProxyBlockFactory.StatePropTable blockStateProps() { return blockStateProps; }
 

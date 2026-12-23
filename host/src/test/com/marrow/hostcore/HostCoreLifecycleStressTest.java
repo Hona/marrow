@@ -1829,8 +1829,6 @@ public final class HostCoreLifecycleStressTest {
                             int tpl = (cycle + k) & 63;
                             int[] q = VesselRuntime.dedupQuad(QUAD_TEMPLATES[tpl].clone());
                             check(Arrays.equals(QUAD_TEMPLATES[tpl], q), "t7 dedupQuad");
-                            int[] qa = rt.startupDeduplicator().internIntArray(QUAD_TEMPLATES[tpl].clone());
-                            check(Arrays.equals(QUAD_TEMPLATES[tpl], qa), "t7 startupDeduplicator");
                             TestShape s = new TestShape(tpl, tpl * 13);
                             Object so = VesselRuntime.dedupShape(s);
                             check(so instanceof TestShape && s.equals(so), "t7 dedupShape");
@@ -1923,7 +1921,6 @@ public final class HostCoreLifecycleStressTest {
         // Final reload close and drain.
         rt.endResourceReload();
         assertVesselPoolsNull("p6-after-endReload");
-        check(!rt.startupDeduplicator().isReloadActive(), "p6 startupDeduplicator inactive");
 
         rt.drainClientCommands();
         rt.drainServerCommands();
