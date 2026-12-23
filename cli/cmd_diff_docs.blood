@@ -1798,7 +1798,6 @@ pub fn doc_package_summary(pkg: str) -> str {
     else if pkg == "cli" { "Single native marrow CLI for scaffolding, DAG checks, building, fusing, testing, and docs." }
     else if pkg == "kit_vanilla" { "Official shareable Minecraft-native light/dark UI kit for containers and machine screens." }
     else if pkg == "kit_studio" { "Official dark-slate Minecraft-native UI kit for developer tools, overlays, and inspectors." }
-    else if pkg == "bloodstream" { "Flagship standalone Tier A shader engine mod with instant-swap built-in presets." }
     else if pkg == "ember" { "Flagship tutorial and showcase mod combining declarative content, weapons, and worldgen." }
     else if pkg == "showcase" { "Interactive Minecraft-native UI kit and widget showcase mod built on kit_vanilla and kit_studio." }
     else if pkg == "vitals" { "Minimal FPS, frame-time sparkline, boot breakdown, and per-mod telemetry HUD." }
@@ -3684,7 +3683,7 @@ test "docs_all_workspace_packages_have_summaries" {
             .None => { assert false; return },
         }
         let members: Vec<str> = doc_parse_workspace_members(ws_src)
-        assert members.len() == 68u64
+        assert members.len() == 67u64
         let i: u64 = 0u64
         while i < members.len() {
             let m: str = members[i].clone()

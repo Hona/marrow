@@ -22,7 +22,7 @@ Marrow runs unmodified vanilla Minecraft with **zero** Forge, NeoForge, Fabric, 
 | `packages/engine/chunk` | Exists (Tier 2) | `section.blood` (`ChunkSection`, `PaddedSection` `18x18x18 = 5,832`), `mesher.blood` (`16 B` `ChunkQuad`, culled + greedy), `cull.blood` (frustum-only `cull_sections`), `ctm.blood` (47-tile LUT). |
 | `packages/engine/gpu` | Exists (Tier 3) | `lib.blood` (`GpuPipeline`, 6-mip Kawase bloom, program binary cache, `ChunkRenderer` per-section VBO/VAO), `batch3d.blood` (`MeshRenderer`, `BeamRenderer`, `ParticleRenderer`), `shaders3d.blood` (`VSH_CHUNK_QUAD`). |
 | `packages/engine/font` | Exists (Tier 3) | Pixel, SDF, and TTF font helpers. |
-| `mods/bloodstream` | Exists (Tier 6 in `Tier 0..7`) | First-party shader mod (`Off` plus `30` built-in post-process grading presets with no built-in shadow-map pass, `B` drawer, plus `packages/core/glsl` `.zip` shaderpack runner). |
+| [MarrowMC/bloodstream](https://github.com/MarrowMC/bloodstream) | Exists in its own repository | First-party shader mod (`Off` plus `30` built-in post-process grading presets with no built-in shadow-map pass, `B` drawer, plus `packages/core/glsl` `.zip` shaderpack runner). |
 | `host/src` (`host-core`) | Exists (canonical) | Unified multi-release host: `marrow-bridge-core.jar` (`--release 8`, `java.base` only) + `marrow-agent-core.jar` (`Multi-Release: true`, `--release 8` base + `META-INF/versions/25` FFM overlay), `2,990` JAR-verified `MVMAP` entries (`650` `1.7.10` [`128/188/334`, `70,626 B`] + `1,123` `1.21.1` [`271/221/631`, `138,830 B`] + `1,217` `26.1.2` [`326/241/650`, `203,054 B`], `412,510 B` total, `2,990/2,990` verified against all 3 real Mojang client JARs with `0` JAR errors, `4a361d74`), `34` `MCPT1` targets (`7,670 B`, `25` client / `11` server active on `1.21.1` and `26.1.2`, `0` on `1.7.10`, `20/20` owner classes verified with `0` `VerifyError`s via JDK 25 `ClassFile.of().verify`, `c4f3765`), no LOC cap. Supersedes legacy standalone `host/agent` and `host/agent17`. |
 | `host/agent` / `host/agent17` | Retired (deleted in `8cb914b`) | Earlier standalone Java 25 (`1.21.1`/`26.1.2`) and Java 8 (`1.7.10`) hosts retired and deleted alongside `host/bridge`, `host/test`, and `host/build.{ps1,sh}` after cutting over to `host-core` (`BLK-023`). Historical `1.7.10` cold-start `10/10` PNG captures passed (`6.16 s`); remaining world-join parity tracked under `BLK-009`. |
 | `mods/perf_terrain` | In Vessel | Native terrain renderer mod: section store, async meshing, Tomcc + fog + vertical-clip culling, `8x4x8` region arenas, 7-facing-bucket multi-draw, translucent index sorting. |
@@ -78,7 +78,7 @@ Ranks reflect real-world frame-time impact on vanilla Minecraft at `rd = 12` to 
 |---|---|---|---|---|---|
 | 1 | Chunk meshing, `8x4x8` arenas, 7-facing buckets, compact vertices, MDEBV/MDI, async `PaddedSection` pool | `packages/engine/chunk`, `packages/engine/gpu`, `mods/perf_terrain` | Very high (`3x-8x` vs vanilla `1.7.10`) | Very high (`2.5x-5x` vs vanilla `1.21.1`/`26.1.2`) | Per-section draw calls, display lists, fat `32 B` vertices, 50% back-facing quads, main-thread meshing stalls, translucent re-mesh on look. |
 | 2 | Tomcc BFS visibility graph + fog + vertical-clip culling | `packages/engine/chunk/cull.blood`, `mods/perf_terrain` | Very high (`1.5x-3x`, huge underground) | High (`1.3x-2.2x`, faster native traversal vs Java) | Occluded sections behind hills/caves, beyond fog cutoff, or above/below occupied Y bounds. |
-| 3 | Iris-style shader pipeline (shadow frustum culling, packed `colortex`, lazy ping-pong, unified pass graph, LOD hook) | `packages/engine/gpu`, `mods/bloodstream` | High with shaders (`2x-4x` vs naive shaders) | High with shaders (`2x-4x` vs naive shaders) | Full-scene shadow pass, redundant MRT clears/bandwidth, idle ping-pong VRAM, unpruned empty passes. |
+| 3 | Iris-style shader pipeline (shadow frustum culling, packed `colortex`, lazy ping-pong, unified pass graph, LOD hook) | `packages/engine/gpu` | High with shaders (`2x-4x` vs naive shaders) | High with shaders (`2x-4x` vs naive shaders) | Full-scene shadow pass, redundant MRT clears/bandwidth, idle ping-pong VRAM, unpruned empty passes. |
 | 4 | GL state elision (`GLStateManager`) + CoW stacks + lazy commit | `packages/engine/sys/c/gl_dispatch.c`, `packages/engine/gpu`, `mods/perf_batch` | Very high (`1.4x-2.5x` vs vanilla `1.7.10`) | Moderate (`1.05x-1.25x`) | Redundant `glBind*`/`glEnable*`, `glGet*` pipeline stalls in `msys_gl_save_state`, legacy GL 1.x/2.x matrix/attrib churn. |
 | 5 | DirectTessellator, immediate batching & retained FontRenderer VBO | `packages/engine/gpu`, `packages/engine/font`, `mods/perf_batch` | High (`1.3x-2.0x` on text/entities/GUIs) | Moderate (`1.1x-1.4x` in entity/text-heavy scenes) | `glCallList` stalls, per-frame Java `int[]` `Tessellator` churn, 1-draw-per-glyph/entity/BE calls. |
 | 6 | HUDCaching dirty offscreen FBO | `packages/engine/gpu`, `mods/hudcache` | Moderate to high (`1.1x-1.8x` in heavy modded HUDs; `1.02x-1.15x` vanilla) | Low to moderate (`1.02x-1.2x`, higher with F3/mod overlays) | Re-tessellating static HUD widgets and text every frame. |
@@ -190,7 +190,7 @@ Always clamp `glMultiDrawElementsBaseVertex` upload and copy work to a per-frame
 
 ---
 
-### 2.4 Rank 3: Iris-Style Shader-Pipeline Wins (`packages/engine/gpu` + `mods/bloodstream`)
+### 2.4 Rank 3: Iris-Style Shader-Pipeline Wins (`packages/engine/gpu`)
 
 **Reference design:** Iris (`1.21.1` and `26.1` `pipeline/`, `shadows/frustum/`, `targets/`, `compat/dh/`, `IrisLimits`) and Angelica's Iris backport.
 
@@ -469,7 +469,7 @@ All parity runs follow `tests/bench/receipts/` conventions (`BLK-020`) and write
 #### Checklist
 - [ ] **`mods/hudcache`:** Implement dirty-tracked offscreen `RGBA8` + `DEPTH24_STENCIL8` FBO cache, `20 Hz` default timer, instant dirty invalidation on `HostFrame`/`EventRing` state deltas, `mc_screen_open == 1` bypass, exclusion list, and premultiplied-alpha blit. Wire `HOOK_HUD_PRE` on `1.21.1` and `26.1.2`.
 - [ ] **`mods/entitycull`:** Implement section-visibility bitset + frustum + fog-distance + backface culling (`HOOK_ENTITY_CULL`) and smart leaf culling modes in `packages/engine/chunk`.
-- [ ] **`packages/engine/gpu` + `mods/bloodstream` (Iris-style pipeline):**
+- [ ] **`packages/engine/gpu` (Iris-style pipeline):**
   - Add `ChunkVert16` (`16 B`) PBR/shader vertex format (`mat_hint_id`, octahedral normal, tangent sign).
   - Implement `Advanced` and `SafeZone` shadow-caster convex hull culling sharing `mods/perf_terrain`'s `8x4x8` arenas and 7-facing buckets.
   - Implement lazy `colortex` `main`/`alt` ping-pong allocator (`16` slots `1.7.10`/`1.21.1`, `32` slots `26.1.2`), `depthtex1`/`depthtex2` lazy blit, and `ClearPass` elision.

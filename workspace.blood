@@ -63,7 +63,6 @@ Workspace {
         "examples/showcase",
         "packages/runtime",
         "cli",
-        "mods/bloodstream",
         "examples/vitals",
         "examples/optic",
         "examples/probe",

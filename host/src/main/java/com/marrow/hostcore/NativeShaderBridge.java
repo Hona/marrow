@@ -1964,7 +1964,7 @@ public final class NativeShaderBridge {
      *
      * <p>The fixed {@value #SHADER_STATE_BYTES}-byte {@link #QUERY_SHADER_STATE} wire payload
      * ({@code ShaderStateWire}) does not currently carry {@code sunPathRotation} (it remains
-     * internal to {@code mods/bloodstream/pass_runner.blood}), so this returns {@code 0.0f} until
+     * internal to {@code packages/engine/gpu/shader_pass_runner.blood}), so this returns {@code 0.0f} until
      * an additive wire query or extended header exposes it.
      */
     public float sunPathRotationDeg() {
@@ -2078,7 +2078,7 @@ public final class NativeShaderBridge {
     /**
      * Returns {@code true} when {@code uniforms} carries a finite, non-zero, non-identity
      * {@code gbufferProjection} matrix (using the same {@code 1e-5} identity tolerance as
-     * {@code pr_is_identity_mat4} in {@code mods/bloodstream/pass_runner.blood}).
+     * {@code pr_is_identity_mat4} in {@code packages/engine/gpu/shader_pass_runner.blood}).
      */
     public static boolean hasPopulatedProjection(ShaderFrameUniforms uniforms) {
         return uniforms != null
@@ -2116,7 +2116,7 @@ public final class NativeShaderBridge {
      * Copies the active camera matrices, clip/fog distances, viewport, double-precision camera
      * positions, world time, celestial vectors, timing counters, weather, eye brightness, and held
      * light from a little-endian {@code HostFrame} region into {@code dst}, matching
-     * {@code build_iris_uniforms_from_frame} in {@code mods/bloodstream/pass_runner.blood}.
+     * {@code build_iris_uniforms_from_frame} in {@code packages/engine/gpu/shader_pass_runner.blood}.
      *
      * <p>Fail-closed: returns {@code false} without mutating {@code dst} if {@code hostFrame} or
      * {@code dst} is {@code null}, if {@code hostFrame} is shorter than
@@ -2228,7 +2228,7 @@ public final class NativeShaderBridge {
         dst.moonPhase = (int) (dayNum % 8L);
 
         // HF_SUN_ANGLE_RAD uses vanilla radians (0 = noon, pi/2 = sunset, pi = midnight, 3pi/2 = sunrise).
-        // Treat exact/near-zero as unset (matching mods/bloodstream/lib.blood) and derive from worldTime.
+        // Treat exact/near-zero as unset (matching packages/engine/gpu/shader_host.blood) and derive from worldTime.
         float sunRad = hf.getFloat(HostAbi.HF_SUN_ANGLE_RAD);
         float irisSunAngle;
         if (Float.isFinite(sunRad) && Math.abs(sunRad) > SUN_ANGLE_UNSET_EPS) {

@@ -857,11 +857,11 @@ pub fn search_and_save_profile(
       { type: "h2", id: "si-iris", text: "2. Iris shaderpacks to Bloodstream" },
       {
         type: "p",
-        text: "**Bloodstream** (`mods/bloodstream`) ships **`30` built-in native grading presets** (plus `0 = Off`, `31` entries total) over a **single `#version 330 core` pass graph**. Uniform block bindings and sampler units are set explicitly from Blood so the same shaders run on **macOS OpenGL 4.1 Core** as well as Windows and Linux OpenGL 4.6. External OptiFine/Iris `.zip` packs compile through the separate `packages/core/glsl` pipeline; see **Honest current status** above for current validation and live-wiring counts.",
+        text: "**Bloodstream** ([MarrowMC/bloodstream](https://github.com/MarrowMC/bloodstream)) ships **`30` built-in native grading presets** (plus `0 = Off`, `31` entries total) over a **single `#version 330 core` pass graph**. Uniform block bindings and sampler units are set explicitly from Blood so the same shaders run on **macOS OpenGL 4.1 Core** as well as Windows and Linux OpenGL 4.6. External OptiFine/Iris `.zip` packs compile through the separate `packages/core/glsl` pipeline; see **Honest current status** above for current validation and live-wiring counts.",
       },
       {
         type: "table",
-        headers: ["Axis", "Iris (.vsh/.fsh packs)", "Bloodstream (mods/bloodstream)"],
+        headers: ["Axis", "Iris (.vsh/.fsh packs)", "Bloodstream"],
         rows: [
           [
             "Switching packs",

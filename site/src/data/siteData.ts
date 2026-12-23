@@ -91,8 +91,8 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
 // packages/core/pack/lib.blood (MAX_SECTIONS), and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
 export const SITE_COUNTS = {
   cliCommands: 41,
-  workspacePackages: 68,
-  workspaceEdges: 274,
+  workspacePackages: 67,
+  workspaceEdges: 264,
   hooks: 45,
   sdkV2Opcodes: 136,
   mvmapEntries: 3339,
@@ -876,8 +876,8 @@ export interface TierDagLayer {
   packages: readonly string[];
 }
 
-// Exact 68 canonical packages and Tier 0..7 assignments verified against cli/cmd_new_check.blood (package_tier).
-// Counts: 1, 21, 24, 9, 1, 4, 7, 1 (total = 68).
+// Exact 67 canonical packages and Tier 0..7 assignments verified against cli/cmd_new_check.blood (package_tier).
+// Counts: 1, 21, 24, 9, 1, 4, 6, 1 (total = 67).
 export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
   {
     tier: 0,
@@ -934,9 +934,9 @@ export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
   {
     tier: 6,
     name: "Mods & Examples",
-    role: "Bloodstream and 6 showcase/example mods.",
+    role: "6 showcase and example mods, plus every mod from its own repository.",
     ceiling: "Sandboxed engine caps (host caps opt-in)",
-    packages: ["bloodstream", "vitals", "optic", "probe", "siphon", "ember", "showcase"],
+    packages: ["vitals", "optic", "probe", "siphon", "ember", "showcase"],
   },
   {
     tier: 7,

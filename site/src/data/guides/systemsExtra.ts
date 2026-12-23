@@ -708,7 +708,7 @@ marrow fuse --compile ember -o pack.clot`,
       { type: "h2", id: "tweak", text: "4. Edit live without restarting" },
       {
         type: "p",
-        text: "Change `client.hud_theme` and `server.kiln_speed` in your `.bcfg` file (or change `DEFAULT_HUD_THEME` in `ember/config.blood` while `marrow dev ember` is running). Call `reload_settings` to swap the theme and speed live with zero reboot. `mods/bloodstream` uses this same `.bcfg` codec to persist its active preset (default `Off` plus 30 built-in LDR grading presets; see [Your first shaderpack with glsl](/docs/first-shaderpack-glsl/) for the presets and the GLSL `120` to `330` / `410` Core upgrader).",
+        text: "Change `client.hud_theme` and `server.kiln_speed` in your `.bcfg` file (or change `DEFAULT_HUD_THEME` in `ember/config.blood` while `marrow dev ember` is running). Call `reload_settings` to swap the theme and speed live with zero reboot. [Bloodstream](https://github.com/MarrowMC/bloodstream) uses this same `.bcfg` codec to persist its active preset (default `Off` plus 30 built-in LDR grading presets; see [Your first shaderpack with glsl](/docs/first-shaderpack-glsl/) for the presets and the GLSL `120` to `330` / `410` Core upgrader).",
       },
       {
         type: "code",

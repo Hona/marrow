@@ -275,10 +275,8 @@ test "cli_bench_all_strict_wiring_and_all_scenarios" {
         if true {
             let names: Vec<str> = fs_list_sorted_names(scenarios_dir)
             let e2e_count: u64 = 0u64
-            let rec_count: u64 = 0u64
             let seen_1710: bool = false
             let seen_2612: bool = false
-            let seen_shaders: bool = false
             let ni: u64 = 0u64
             while ni < names.len() {
                 let nm: str = names[ni].clone()
@@ -290,7 +288,6 @@ test "cli_bench_all_strict_wiring_and_all_scenarios" {
                     }
                     assert txt.len() > 0u64
                     if e2e_is_record_spec_filename(nm) {
-                        rec_count += 1u64
                         match parse_record_scenario_json(txt) {
                             .Ok(rsc) => {
                                 let fps: u32 = rsc.fps ?? RECORD_DEFAULT_FPS
@@ -307,15 +304,6 @@ test "cli_bench_all_strict_wiring_and_all_scenarios" {
                                     si += 1u64
                                 }
                                 assert total_frames > 0u64
-                                if nm == "shaders_showcase_record.json" {
-                                    seen_shaders = true
-                                    assert fps == 30u32
-                                    assert total_frames == 270u64
-                                    assert txt.contains("BSL_v10.1.1.zip")
-                                    assert txt.contains("MC_FONT_MISSING")
-                                    assert txt.contains("MC_FONT_NOT_LOADED")
-                                    assert txt.contains("Safe Mode")
-                                }
                             },
                             .Err(_) => assert false,
                         }
@@ -343,8 +331,7 @@ test "cli_bench_all_strict_wiring_and_all_scenarios" {
                 ni += 1u64
             }
             assert e2e_count == 4u64
-            assert rec_count == 1u64
-            assert seen_1710 && seen_2612 && seen_shaders
+            assert seen_1710 && seen_2612
 
             // Verify HEAD cmd_e2e directory scan skips *_record.json and validates all 4 E2E specs.
             let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())

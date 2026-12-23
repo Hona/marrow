@@ -425,7 +425,6 @@ test "cli_dag_check_repo_tier_table" {
     assert package_tier("agent", false) == .Some(5u32)
     assert package_tier("cli", false) == .Some(5u32)
     assert package_tier("ember", false) == .Some(6u32)
-    assert package_tier("bloodstream", false) == .Some(6u32)
     assert package_tier("runtime", false) == .Some(7u32)
 
     let names: Vec<str> = [
@@ -435,7 +434,7 @@ test "cli_dag_check_repo_tier_table" {
         "marrow", "gpu", "importer",
         "ui",
         "agent", "kit_studio", "cli",
-        "bloodstream", "vitals", "optic", "probe", "siphon",
+        "showcase", "vitals", "optic", "probe", "siphon",
         "runtime",
     ]
     let tiers: [u32; 23] = [
@@ -464,7 +463,7 @@ test "cli_dag_check_repo_tier_table" {
         i += 1u64
     }
 
-    // Valid downward edges + acyclic intra-Tier-6 mod dep (bloodstream -> probe).
+    // Valid downward edges + acyclic intra-Tier-6 mod dep (showcase -> probe).
     let edges: Vec<(u32, u32)> = [
         (7u32, 1u32), (8u32, 1u32), (8u32, 2u32), (9u32, 3u32),
         (10u32, 1u32),
@@ -479,7 +478,7 @@ test "cli_dag_check_repo_tier_table" {
     ]
     assert find_workspace_dag_violation(names, tiers, is_mod, edges) is .None
 
-    // Intra-Tier-6 mod cycle (probe -> bloodstream) must be flagged as a cycle.
+    // Intra-Tier-6 mod cycle (probe -> showcase) must be flagged as a cycle.
     let cyc_edges: Vec<(u32, u32)> = edges.clone()
     cyc_edges.push((20u32, 17u32))
     assert find_workspace_dag_violation(names, tiers, is_mod, cyc_edges) == .Some(DagViolation {
