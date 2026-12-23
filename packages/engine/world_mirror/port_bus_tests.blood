@@ -530,6 +530,49 @@ test "port_bus unregister_mod cleanup, dirty ring drain/growth, and overflow lat
     assert pb_check_invariants(tiny)
 }
 
+test "a handover keeps what the ports hold that the new build declares" {
+    let bus: PortBus = PortBus.with_capacity(4u64)
+    let kept: PortEndpointKey = PortEndpointKey.new(0i32, 1i32, 64i32, 1i32, FACE_NONE, PortDomain.Item)
+    let gone: PortEndpointKey = PortEndpointKey.new(0i32, 2i32, 64i32, 1i32, FACE_NONE, PortDomain.Item)
+    let moved: PortEndpointKey = PortEndpointKey.new(0i32, 3i32, 64i32, 1i32, FACE_NONE, PortDomain.Item)
+    let other: PortEndpointKey = PortEndpointKey.new(0i32, 4i32, 64i32, 1i32, FACE_NONE, PortDomain.Item)
+    let mine: [PortEndpointKey; 3] = [kept, gone, moved]
+    for i in 0u64..3u64 {
+        assert PortBus.declare_port(mut bus, mine[i], PBT_MOD_LASERIO, PortAccess.Both, 1000i64)
+        assert PortBus.insert(mut bus, mine[i], 7u64, 3u32, 640i64, false) == 640i64
+    }
+    assert PortBus.declare_port(mut bus, other, PBT_MOD_ENDERIO, PortAccess.Both, 1000i64)
+    assert PortBus.insert(mut bus, other, 7u64, 3u32, 640i64, false) == 640i64
+
+    // The new build declares a port twice, then with less room, and no other mod can take it then.
+    PortBus.begin_handover(mut bus, PBT_MOD_LASERIO)
+    assert PortBus.declare_port(mut bus, kept, PBT_MOD_LASERIO, PortAccess.Extract, 2000i64)
+    assert PortBus.declare_port(mut bus, kept, PBT_MOD_LASERIO, PortAccess.Extract, 2000i64)
+    assert !PortBus.declare_port(mut bus, kept, PBT_MOD_ENDERIO, PortAccess.Both, 2000i64)
+    let p: PortEndpointView = pbt_expect_view(bus, kept)
+    assert p.amount == 640i64 && p.resource_hash == 7u64 && p.meta_id == 3u32
+    assert p.capacity == 2000i64 && p.access == PortAccess.Extract && p.flags == 0u32
+    assert PortBus.declare_port(mut bus, kept, PBT_MOD_LASERIO, PortAccess.Both, 500i64)
+
+    // A port that moved to another mod of the pack starts empty, as after a restart of the game.
+    assert PortBus.declare_port(mut bus, moved, PBT_MOD_ENDERIO, PortAccess.Both, 1000i64)
+    assert pbt_expect_view(bus, moved).owner_mod_slot == PBT_MOD_ENDERIO && pbt_expect_view(bus, moved).amount == 0i64
+    assert PortBus.end_handover(mut bus, PBT_MOD_LASERIO) == 1u64
+    assert PortBus.get_port(bus, gone) is .None && pbt_expect_view(bus, kept).amount == 500i64
+
+    // The next handover starts over. Unregistering removes a port at once, as at any other time.
+    assert PortBus.declare_port(mut bus, gone, PBT_MOD_LASERIO, PortAccess.Both, 1000i64)
+    PortBus.begin_handover(mut bus, PBT_MOD_LASERIO)
+    assert PortBus.unregister_port(mut bus, gone) && PortBus.get_port(bus, gone) is .None
+    assert PortBus.end_handover(mut bus, PBT_MOD_LASERIO) == 1u64 && PortBus.get_port(bus, kept) is .None
+
+    // Outside a handover a new declaration empties the port. The handovers above were not of this mod.
+    assert pbt_expect_view(bus, other).amount == 640i64
+    assert PortBus.declare_port(mut bus, other, PBT_MOD_ENDERIO, PortAccess.Both, 1000i64)
+    assert pbt_expect_view(bus, other).amount == 0i64
+    assert PortBus.len(bus) == 2u64 && pb_check_invariants(bus)
+}
+
 @budget(max_heap_allocs: 0)
 priv fn pbt_probe_zero_alloc(
     mut bus: PortBus,

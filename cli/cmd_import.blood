@@ -28,8 +28,7 @@ priv fn ascii_lower_str(s: str) -> str {
 }
 
 priv fn cli_is_case_insensitive_fs() -> bool {
-    let os: u8 = std.os.target_os()
-    os == 2u8 || os == 1u8
+    is_win() || is_macos()
 }
 
 priv fn cli_is_win_drive_root_str(p: str) -> bool {

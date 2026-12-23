@@ -466,6 +466,32 @@ public final class HostDiagRing {
         return sb.toString();
     }
 
+    /**
+     * Serializes the newest warning or error of each code, most recent first, as a JSON array
+     * of at most {@code maxCodes} entries.
+     */
+    synchronized String problemsJson(int maxCodes) {
+        StringBuilder sb = new StringBuilder("[");
+        Set<String> seen = new HashSet<String>();
+        int idx = head;
+        for (int i = 0; i < count && seen.size() < maxCodes; i++) {
+            idx = (idx == 0 ? slots.length : idx) - 1;
+            Slot s = slots[idx];
+            if (s.severity == Severity.INFO || !seen.add(s.code)) {
+                continue;
+            }
+            if (seen.size() > 1) {
+                sb.append(',');
+            }
+            sb.append("{\"severity\":\"").append(s.severity.name()).append("\",\"code\":");
+            appendJsonString(sb, s.code);
+            sb.append(",\"mod_slot\":").append(s.modSlot).append(",\"message\":");
+            appendJsonString(sb, s.message);
+            sb.append('}');
+        }
+        return sb.append(']').toString();
+    }
+
     static int nextIndex(int idx, int cap) {
         if (++idx == cap) {
             idx = 0;

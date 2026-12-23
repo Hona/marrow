@@ -370,14 +370,12 @@ pub struct HostBridge {
     pub config: Map<str, str>
     /// Compact metadata for loaded mods (`0..mod_count`).
     pub mods: Vec<ModMeta>
-    /// Dynamic mod source paths keyed by slot index.
-    pub dyn_paths: Map<u32, str>
     /// Queued log entries flushed into `AgentServer` after each hook.
     pub pending_logs: Vec<PendingLog>
     /// Queued mod enable/disable toggles `(slot, enabled)`.
     pub pending_toggles: Vec<(u32, bool)>
-    /// Queued hot-reload requests `(slot, dll_path)`.
-    pub pending_reloads: Vec<(u32, str)>
+    /// Slots whose module a mod asked to start again from its current file.
+    pub pending_reloads: Vec<u32>
     /// SDK v2 world, GPU resource, and data-cache backing state.
     pub sim: marrow.SimState
     /// Map from SDK v2 texture handle to live OpenGL texture name (when `gl_ready`).
@@ -423,6 +421,10 @@ pub struct HostBridge {
     pub world_borrowed: bool
     /// Per-mod-slot in-memory `u64` state handles indexed by `0..MAX_MOD_SLOTS` (`0` when unset or reset).
     pub state_handles: Vec<u64>
+    /// Per-mod-slot `SVC_BIT_*` mask of services that were denied, shifted left by 32 once logged.
+    pub denied_svcs: Vec<u64>
+    /// `true` while `denied_svcs` holds a service that is not in the log yet.
+    pub has_unlogged_denials: bool
     /// Per-mod-slot canonical UTF-8 mod IDs indexed by `0..MAX_MOD_SLOTS` (empty when unset),
     /// populated for fused sibling slots before `BMOD_OP_INIT` so service dispatch attributes
     /// logs, `Save`, and `UiV2` `owner_mod` to the active child mod.
@@ -595,8 +597,6 @@ pub struct RuntimeCore {
     pub active_hooks_mask: u64
     /// Total loaded mod count (`>= BUILTIN_MOD_COUNT`).
     pub mod_count: u32
-    /// Dynamic mod hook bitmasks returned by `BMOD_OP_HOOKS_MASK`.
-    pub dyn_hooks: [u64; 256]
     /// 512-bit bitmap of currently held keys.
     pub keys_down: [u64; 8]
     /// 512-bit bitmap of keys tapped since the last `HOOK_CLIENT_TICK`.
@@ -777,10 +777,9 @@ pub fn HostBridge.new() -> HostBridge {
         active_mod_id: "runtime",
         config: Map.new<str, str>(),
         mods: default_mod_metas(),
-        dyn_paths: Map.new<u32, str>(),
         pending_logs: Vec.new<PendingLog>(),
         pending_toggles: Vec.new<(u32, bool)>(),
-        pending_reloads: Vec.new<(u32, str)>(),
+        pending_reloads: Vec.new<u32>(),
         sim: marrow.SimState.new(),
         gpu_gl_textures: Map.new<u32, u32>(),
         cached_clot_addr: 0u64,
@@ -803,6 +802,8 @@ pub fn HostBridge.new() -> HostBridge {
         dirty_saves: save.DirtySaveTracker.new(),
         world_borrowed: false,
         state_handles: Vec.filled<u64>(MAX_MOD_SLOTS.to_u64(), 0u64),
+        denied_svcs: Vec.filled<u64>(MAX_MOD_SLOTS.to_u64(), 0u64),
+        has_unlogged_denials: false,
         mod_ids: empty_slot_mod_ids(),
         port_bus: world_mirror.PortBus.with_capacity(4u64),
         pending_mesh_uploads: Vec.new<marrow.MeshUploadV32>(),
@@ -1293,7 +1294,6 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         frame: zero_host_frame(),
         active_hooks_mask: 0u64,
         mod_count: BUILTIN_MOD_COUNT,
-        dyn_hooks: [0u64; 256],
         keys_down: [0u64; 8],
         keys_tapped_tick: [0u64; 8],
         keys_tapped_frame: [0u64; 8],
@@ -6424,19 +6424,15 @@ pub fn json_push_str(mut out: std.bytes.Bytes, s: str) {
 pub fn compute_active_hooks(
     core: RuntimeCore,
     mods_meta: Vec<ModMeta>,
-) -> u64 needs { sys.SysC } {
+) -> u64 {
     let mask: u64 = wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_FRAME_END | wire.HOOK_INPUT | wire.HOOK_WORLD_LOAD | wire.HOOK_WORLD_SAVE | core.loader.active_hooks_mask
     let i: u32 = 0u32
     while i < MAX_MOD_SLOTS {
         let idx: u64 = i.to_u64()
         let enabled: bool = core.agent.mod_enabled[idx]
         let quarantined: bool = agent.is_mod_quarantined(core.agent, i)
-        if enabled && !quarantined {
-            if sys.SysC.msys_dyn_is_loaded(i) != 0i32 {
-                mask = mask | core.dyn_hooks[idx]
-            } else if idx < mods_meta.len() {
-                mask = mask | mods_meta[idx].hooks_mask
-            }
+        if enabled && !quarantined && !loader_slot_active_or_quarantined(core.loader, i) && idx < mods_meta.len() {
+            mask = mask | mods_meta[idx].hooks_mask
         }
         i += 1u32
     }
@@ -6507,7 +6503,7 @@ pub fn sync_mod_tables(mut core: RuntimeCore, mut bridge: HostBridge) {
             slot: s,
             id: "mod_${s}",
             caps_mask: 0u64,
-            hooks_mask: core.dyn_hooks[s.to_u64()],
+            hooks_mask: core.loader.slots[s.to_u64()].hooks_mask,
             traps: core.agent.traps.counts[s.to_u64()],
             enabled: core.agent.mod_enabled[s.to_u64()],
             quarantined: core.agent.traps.quarantined[s.to_u64()],

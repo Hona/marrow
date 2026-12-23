@@ -138,12 +138,12 @@ marrow inspect pack.clot --json`,
           ["marrow prop", "Runs all 8 deterministic property-based test suites (`800/800` checks across `pack`, `manifest`, `image`, `video`, `launcher`, `zip`, `wire`, `text`; `--seed`, `--cases`, `--json`)."],
           ["marrow abi-gen", "Emits or `--check`s Blood and Java ABI files from `wire` schema (`--out-blood`, `--out-java`, `--out-manifest`)."],
           ["marrow build-host", "Builds unified `host-core` Java host JARs (`--out-dir`, `--root`; verified by `41/41` registered `build-core` suites (`cfc5057a`) with `0` unregistered `*Test.java` and `0` warnings, including `NativeShaderBridgeTest` (`315` checks), `ProxyEntityFactoryTest` `183/183`, `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, and `CrossLangWireTest --require-real` `952/952` on JDK 25 FFM, forced JNI, and JRE 8)."],
-          ["marrow build <dir>", "Compiles one mod into a hot-reloadable `--cdylib` `.bmod` (`--dev|--release`, `-o`, `--rt-prefix`)."],
-          ["marrow fuse <dir>", "Packs or `--compile`s a single mod or parent mods folder into `.clot` plus `marrow.lock` v2 and `generated_dispatch.blood`. Defaults to `--release`, auto-harvests `MCNT` (`--no-export-content` to skip), supports `--no-vessel-patches` (emit an empty 24-byte `MCPT1` table with `0` Vessel patches; reports `vessel_patches_embedded` in `--json`), and accepts `--assets-from`, `--merge-clot`, `--mc`, `--sdk`, `--dev|--release`, `--opt=0|2`, `--allow-host-caps`, `--include-c-tags`, `--json`."],
-          ["marrow inspect <file>", "Maps a `.clot` file, verifies BLAKE3-256, and prints sections, `bin_tables`, `class_patches`, and mods (`--json`)."],
+          ["marrow build <dir>", "Compiles one mod, or a folder of mods, into the same `.bmod` library that `fuse --compile` packs (`--dev|--release`, `-o`, `--sdk`, `--json`)."],
+          ["marrow fuse <dir>", "Packs or `--compile`s a single mod or parent mods folder into `.clot` plus `marrow.lock` v2 and `generated_dispatch.blood`. A pack is for one Minecraft version: `--mc`, or the newest one every mod lists in `mc:` when you leave it out (printed as `mc:`, and `mc` in `--json`). Defaults to `--release`, auto-harvests `MCNT` (`--no-export-content` to skip), supports `--no-vessel-patches` (emit an empty 24-byte `MCPT1` table with `0` Vessel patches; reports `vessel_patches_embedded` in `--json`), and accepts `--assets-from`, `--merge-clot`, `--mc`, `--sdk`, `--dev|--release`, `--opt=0|2`, `--allow-host-caps`, `--include-c-tags`, `--json`."],
+          ["marrow inspect <file>", "Maps a `.clot` file, verifies BLAKE3-256, and prints the Minecraft version it was fused for, sections, `bin_tables`, `class_patches`, and mods (`--json`)."],
           ["marrow mvmap <dump|verify>", "Dumps verified built-in `MVMAP` v1 mapping tables (`dump --mc <1.7.10|1.21.1|26.1.2|all>`, `-o <path>`, `--out-dir <dir>`) or verifies an `.mvmap` file (`verify <path>`, `--json`)."],
           ["marrow import-assets <mod-dir> <zip>", "Imports what the mod's `import.bcfg` allows into `.clot` (`-o`, `--policy <import.bcfg>` instead of the folder, repeatable `--extra-jar`, `--compile-sections` / `--no-compile-sections` for `MTAG`/`MRC2`/`MMDL`/`MLOC2`, `--mc`, `--inspect`, `--json`)."],
-          ["marrow dev <dir>", "Watches files, rebuilds on save, and hot-reloads via `/act` (`--game-dir`, `--slot`, `--once`, `--poll-ms`)."],
+          ["marrow dev <dir>", "Watches files, rebuilds on save, and reloads the mod in the running game (`--game-dir`, `--sdk`, `--once`, `--poll-ms`, `--slot`)."],
           ["marrow install --prism <dir|ver>", "Writes a standalone single-`-javaagent:` (`marrow-agent-core.jar`, `-Xss8m`) PrismLauncher patch (`--mc <1.7.10|1.21.1|26.1.2>`, `--build-pack`, `--assets-from`, `--merge-clot`, `--shaderpacks`, `--sdk`, `--dry-run`)."],
           ["marrow drive <verb>", "Controls a running `--agent` instance over loopback HTTP (`state`, `tree`, `act`, `wait`, `shot`, `bench` [`GET /bench` emits `frame_min_us` and `frame_max_us` alongside percentiles], `logs`, `cmd`, `look`, `goto`, `place`, `interact`)."],
           ["marrow mcp", "Starts the stdio JSON-RPC 2.0 MCP server (7 tools) for coding agents (`--game-dir`)."],
@@ -378,91 +378,125 @@ marrow inspect pack.clot --json`,
     blocks: [
       {
         type: "p",
-        text: "Neither Fabric nor NeoForge ships a built-in save-to-reload mod loader workflow: both rely on IDE debugger hotswapping for code and manual vanilla reloads for assets and data. Marrow builds it straight in. `marrow dev` watches your mod folder, rebuilds only the changed dynamic `--dev --cdylib` mod, and swaps its logic live while your world stays open. Adding new blocks, items, or registry entries still requires a client restart because vanilla registries freeze on startup.",
+        text: "Neither Fabric nor NeoForge ships a built-in save-to-reload mod loader workflow: both rely on IDE debugger hotswapping for code and manual vanilla reloads for assets and data. Marrow builds it straight in. `marrow dev` watches your mod folder, rebuilds the mod, and swaps its logic live while your world stays open. Adding new blocks, items, or registry entries still requires a client restart because vanilla registries freeze on startup.",
       },
       { type: "h2", id: "run-dev", text: "1. Start the watcher" },
       {
         type: "p",
-        text: "Launch Minecraft with `--agent`, then point `marrow dev` at your mod directory and game directory (optional `--once` or `--poll-ms 200`). Live E2E reload timing benchmarks are pending.",
+        text: "Launch Minecraft with `--agent` and a pack that contains your mod, then point `marrow dev` at your mod folder and game folder. It asks the game which slot the mod runs in. If the pack fuses several mods into one library, point it at the folder you fused, because they reload together. Live E2E reload timing benchmarks are pending.",
       },
       {
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `marrow dev coords --game-dir ./run --slot 0`,
+        code: `marrow fuse --compile coords --mc 26.1.2 -o pack.clot
+marrow dev coords --game-dir ./run`,
       },
       { type: "h2", id: "how-swap", text: "2. What happens when you save" },
       {
         type: "steps",
         steps: [
           {
-            title: "Compile one isolated library",
-            text: "Only the changed mod compiles with `--dev --cdylib --rt-prefix bmod`. The rest of your modpack stays untouched.",
+            title: "Compile the mod",
+            text: "`dev`, `build` and `fuse --compile` share one compiler path, so you reload what you will ship. A compile error is printed and the game keeps the previous build.",
           },
           {
-            title: "Copy to a shadow path",
-            text: "Marrow writes the new library to a versioned filename so the running process never hits a file lock on Windows.",
+            title: "Load it next to the running one",
+            text: "Marrow copies the library to a versioned filename, so Windows never hits a file lock, and checks it. It may use fewer services than its pack was granted, never more.",
           },
           {
-            title: "Save and restore state",
-            text: "The old instance encodes its live state via `SERIALIZE`; the new instance receives those exact bytes via `DESERIALIZE`.",
+            title: "Rehearse on a copy",
+            text: "The old build saves its state via `SERIALIZE`. The new one runs `INIT`, then receives those exact bytes via `DESERIALIZE`, all on a copy of everything a mod can reach. If any step up to here fails, the copy is thrown away and the old build keeps running with its ports, meshes and chunks as they were. The reason appears in the `marrow dev` output, in `GET /logs` and in the `mod_reload` reply (`409`), after `the previous module keeps running`. The copy includes every loaded chunk section, so a large area makes a short pause: about 33 ms and 66 MB for 4,096 sections, about 160 ms and 322 MB for 16,384, the most Marrow keeps (runtime without the game, arm64 Linux).",
           },
           {
-            title: "Swap atomically",
-            text: "Marrow flips the active slot pointer between frames and resumes. Retired handles on Windows are never unloaded with `FreeLibrary`; old shadow files are cleaned up on the next launch.",
+            title: "Restart the mod",
+            text: "Then the old build shuts down and the new one starts for real, in the order you get when you quit the game and start it again. If the new one fails only now, the reply is `409` too, but it says `the mod is stopped`. Known problem on Linux and macOS: Marrow unloads the library of the old build, and a thread that ran it crashes the game when it ends. For a mod with server hooks that is when you leave the world, right after Minecraft saved it.",
           },
         ],
       },
       { type: "h2", id: "state", text: "3. Preserve state across reloads" },
       {
         type: "p",
-        text: "Keep stateful counters, toggle flags, or cached animation timers inside a small struct and serialize them as plain bytes. Every dev-mode shared library exposes one compact 7-opcode entry point:",
+        text: "A mod starts fresh after a reload unless its `marrow.blood` says `keeps_state: true`. Then it defines `on_state_save`, which returns up to 64 KiB, and `on_state_load`, which receives those bytes in the next build. Treat them as input from another version of your mod. Both end up behind the entry point that every mod library exports:",
       },
       {
         type: "code",
         lang: "c",
-        label: "Dev-mode module ABI",
-        code: `// Single 7-opcode entry exported by every --dev --cdylib mod
+        label: "Module ABI",
+        code: `// The one entry exported by every mod library
 int64_t bmod_entry(uint64_t op, uint64_t a0, uint64_t a1);
 // 0 = ABI_VER    1 = INIT         2 = SHUTDOWN   3 = DISPATCH
-// 4 = SERIALIZE  5 = DESERIALIZE  6 = HOOKS_MASK`,
-        disclosureLabel: "Show example serialize / deserialize helpers",
+// 4 = SERIALIZE  5 = DESERIALIZE  6 = HOOKS_MASK 7 = EXPORT_VTBL`,
+        disclosureLabel: "Show a tick counter that survives reloads",
         disclosureCode: {
           lang: "blood",
           label: "coords/state.blood",
           code: `namespace coords
 
-/// Persisted UI toggle state carried across live reloads.
-pub struct HudState {
-    pub visible: bool
-    pub accent_rgba: u32
+priv fn ticks() -> u64 needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    match std.hot.try_box_claim<u64>(h) {
+        .Claimed { value } => {
+            let v: u64 = value
+            let _: Option<u64> = std.hot.try_box_put<u64>(h, v)
+            v
+        },
+        _ => 0u64,
+    }
 }
 
-/// Encodes \`HudState\` into a compact 5-byte little-endian buffer.
-pub fn serialize(st: HudState) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(5u64)
-    out.push_byte(if st.visible { 1u8 } else { 0u8 })
-    out.push_byte((st.accent_rgba & 0xFFu32).to_u8())
-    out.push_byte(((st.accent_rgba >> 8u32) & 0xFFu32).to_u8())
-    out.push_byte(((st.accent_rgba >> 16u32) & 0xFFu32).to_u8())
-    out.push_byte(((st.accent_rgba >> 24u32) & 0xFFu32).to_u8())
+priv fn set_ticks(v: u64) needs { marrow.Core } {
+    let old: u64 = marrow.Core.state_handle_get()
+    if std.hot.try_box_new_shared<u64>(v) is .Ok(h) {
+        marrow.Core.state_handle_set(h)
+        let _: bool = std.hot.try_box_drop<u64>(old)
+    }
+}
+
+/// Counts client ticks.
+pub fn on_client_tick() -> bool needs { marrow.Core } {
+    set_ticks(ticks() + 1u64)
+    true
+}
+
+/// Returns the bytes the next build starts from.
+pub fn on_state_save() -> Vec<u8> needs { marrow.Core } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u64_le(ticks())
     out.into_vec()
 }
 
-/// Decodes \`HudState\`, falling back to defaults on a short buffer.
-pub fn deserialize(raw: [u8]) -> HudState {
-    if raw.len() < 5u64 {
-        return HudState { visible: true, accent_rgba: 0xF2F2EFFFu32 }
+/// Takes over the bytes of the previous build, whatever version it was.
+pub fn on_state_load(raw: [u8]) needs { marrow.Core } {
+    if raw.len() == 8u64 {
+        set_ticks(std.bytes.load_u64_le(raw, 0u64))
     }
-    let rgba = raw[1u64].to_u32()
-        | (raw[2u64].to_u32() << 8u32)
-        | (raw[3u64].to_u32() << 16u32)
-        | (raw[4u64].to_u32() << 24u32)
-    HudState { visible: raw[0u64] != 0u8, accent_rgba: rgba }
 }`,
         },
       },
-      { type: "h2", id: "quarantine", text: "4. The 3-in-60 trap firewall" },
+      { type: "h2", id: "what-stays", text: "4. What a reload keeps and removes" },
+      {
+        type: "p",
+        text: "What a mod sets up in the game belongs to the mod, not to one build of it. `on_init` runs twice per reload, first in the rehearsal, and only the second run counts. The rehearsal starts without the mod's ports, and what it sends reaches nobody.",
+      },
+      {
+        type: "table",
+        headers: ["What", "After a good reload"],
+        rows: [
+          ["Ports", "A port that the old build leaves registered and the new one registers again in `on_init` or `on_state_load` keeps what it holds, up to its capacity, so do not fill it again. If your mod saves the contents itself, unregister the port in `on_shutdown`: it then starts empty and `on_init` can fill it. The mod's other ports are removed."],
+          ["Meshes, textures, forced chunks", "Marrow does not track which mod owns them. Release them in `on_shutdown`, or they stay until the game exits."],
+          ["Open screen", "Stays open unless `on_shutdown` closes it."],
+          ["Saved blobs and settings", "Kept. The new build reads what the old one saved in `on_shutdown`."],
+          ["State handle", "Starts at `0`. Carry memory over with `on_state_save`."],
+        ],
+      },
+      {
+        type: "callout",
+        tone: "warn",
+        title: "What a failed reload cannot undo",
+        text: "`on_state_save` runs in the build that keeps running, so it should only read. `on_shutdown` runs after it: do not give the player items back there that you also put in the saved state. A build that passes the rehearsal and then traps in the real `on_init` or `on_state_load` is quarantined, because the old build has already stopped. The mod is then stopped and its ports are gone. Saved blobs stay, and the state from `on_state_save` goes to the next build that starts, so save a fixed build to start the mod again. A trap in `on_shutdown` does not stop the reload and is not logged, and what the old build saves there may be missing.",
+      },
+      { type: "h2", id: "quarantine", text: "5. The 3-in-60 trap firewall" },
       {
         type: "p",
         text: "Every native call runs behind Blood's automatic trap boundary. An out-of-bounds index or failed `assert` never brings down the JVM or corrupts your world save.",

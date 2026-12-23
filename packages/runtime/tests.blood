@@ -385,7 +385,7 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
             assert marrow.Host.mod_id(0u32) == "bloodstream"
             assert marrow.Host.mod_id(99u32) == ""
             assert marrow.Host.mod_info(0u32).enabled
-            assert !marrow.Host.mod_reload(0u32)
+            assert marrow.Host.mod_reload(0u32) && !marrow.Host.mod_reload(1u32)
             marrow.Host.log(marrow.LogLevel.Info, "layer-smoke")
 
             // Drain any prior CMD_CURSOR then test CMD_CHAT and CMD_EXEC.
@@ -524,6 +524,8 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         assert gpu.BeamRenderer.count(core_after.beams_alpha) == 0u32
         assert diag.TraceRing.len(core_after.agent.trace) >= 5u32
         assert core_after.agent.profiler.frame_us.count >= 1u32
+        // The reload a mod asked for is answered in the log: this pack holds data only.
+        assert core_after.last_error == "no pack module runs in this slot"
         core_after.agent.trace_active = false
         std.hot.box_put<RuntimeCore>(core_h, move core_after)
 
@@ -876,6 +878,8 @@ test "bot_controller_writes_and_releases_host_frame_virtual_input" {
         // Attack job sets aim angles and primary mouse button (bit 0).
         let j2: u32 = bot.enqueue_attack(mut core.agent.bot_ctrl, 0.0f64, 65.62f64, 5.0f64, 1u32)
         assert j2 > 0u32
+        let _bf: u32 = step_bot_controller(mut core, f_addr)
+        assert (wire.get_u32_le(core.frame.bytes, wire.HF_MOUSE_BUTTONS) & 1u32) == 0u32
         let _bf: u32 = step_bot_controller(mut core, f_addr)
         assert (wire.get_u32_le(core.frame.bytes, wire.HF_MOUSE_BUTTONS) & 1u32) == 1u32
         assert std.f32.abs(wire.get_f32_le(core.frame.bytes, wire.HF_CAM_YAW)) < 1.0f32
@@ -3583,46 +3587,13 @@ test "mvid_one_frame_cold_pbo_drains_without_dropping_and_preserves_frame_idx" {
     }
 }
 
-priv struct MockDynState {
-    priv loaded: bool
-    priv gen: u32
-    priv ser_rc: i64
-    priv ser_trap: str
-    priv load_rc: i32
-    priv abi_rc: i64
-    priv abi_trap: str
-    priv init_rc: i64
-    priv init_trap: str
-    priv hmask_rc: i64
-    priv hmask_trap: str
-    priv load_calls: u32
-    priv retire_calls: u32
-    priv last_expected_abi: i64
-    priv last_init_op: u64
-    priv last_init_a0: u64
-    priv last_init_a1: u64
-}
-
-priv fn mock_dyn_state_new() -> MockDynState {
-    MockDynState {
-        loaded: false,
-        gen: 0u32,
-        ser_rc: 0i64,
-        ser_trap: "",
-        load_rc: 0i32,
-        abi_rc: wire.ABI_VERSION.to_i64(),
-        abi_trap: "",
-        init_rc: 0i64,
-        init_trap: "",
-        hmask_rc: wire.HOOK_HUD_2D.to_i64(),
-        hmask_trap: "",
-        load_calls: 0u32,
-        retire_calls: 0u32,
-        last_expected_abi: 0i64,
-        last_init_op: 0u64,
-        last_init_a0: 0u64,
-        last_init_a1: 0u64,
-    }
+priv fn test_mount_module(mut core: RuntimeCore, slot: u32, hooks_mask: u64) {
+    let idx: u64 = slot.to_u64()
+    core.loader.slots[idx].active = true
+    core.loader.slots[idx].enabled = true
+    core.loader.slots[idx].dyn_slot = slot
+    core.loader.slots[idx].hooks_mask = hooks_mask
+    core.loader.active_hooks_mask = loader_active_hooks_mask(core.loader)
 }
 
 priv fn mock_write_trap(mut out: [u8], msg: str) {
@@ -3638,250 +3609,6 @@ priv fn mock_write_trap(mut out: [u8], msg: str) {
         i += 1u64
     }
     out[n] = 0u8
-}
-
-priv layer MockReloadDyn(h: u64): ReloadDyn {
-    fn is_loaded(_slot: u32) -> i32 {
-        let st: MockDynState = std.hot.box_take<MockDynState>(h)
-        defer std.hot.box_put<MockDynState>(h, move st)
-        if st.loaded { 1i32 } else { 0i32 }
-    }
-    fn load_slot_ex(
-        _slot: u32,
-        _dll_bytes: [u8],
-        _shadow_bytes: [u8],
-        expected_abi: i64,
-        init_op: u64,
-        init_a0: u64,
-        init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32 {
-        let st: MockDynState = std.hot.box_take<MockDynState>(h)
-        defer std.hot.box_put<MockDynState>(h, move st)
-        mock_write_trap(mut trap_out, "")
-        st.load_calls += 1u32
-        st.last_expected_abi = expected_abi
-        st.last_init_op = init_op
-        st.last_init_a0 = init_a0
-        st.last_init_a1 = init_a1
-        if st.load_rc != 0i32 {
-            return st.load_rc
-        }
-        if expected_abi != 0i64 && (st.abi_trap.len() > 0u64 || st.abi_rc != expected_abi) {
-            mock_write_trap(mut trap_out, st.abi_trap)
-            return -6i32
-        }
-        if init_op != 0u64 && (st.init_trap.len() > 0u64 || st.init_rc != 0i64) {
-            mock_write_trap(mut trap_out, st.init_trap)
-            return -7i32
-        }
-        st.loaded = true
-        st.gen += 1u32
-        0i32
-    }
-    fn call(_slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
-        let st: MockDynState = std.hot.box_take<MockDynState>(h)
-        defer std.hot.box_put<MockDynState>(h, move st)
-        mock_write_trap(mut trap_out, "")
-        if op == wire.BMOD_OP_SERIALIZE {
-            mock_write_trap(mut trap_out, st.ser_trap)
-            st.ser_rc
-        } else if op == wire.BMOD_OP_HOOKS_MASK {
-            mock_write_trap(mut trap_out, st.hmask_trap)
-            st.hmask_rc
-        } else {
-            -1i64
-        }
-    }
-    fn retire_slot(_slot: u32) {
-        let st: MockDynState = std.hot.box_take<MockDynState>(h)
-        defer std.hot.box_put<MockDynState>(h, move st)
-        st.retire_calls += 1u32
-        st.loaded = false
-    }
-}
-
-test "reload_slot_validates_serialize_abi_init_hooks_and_clears_failed_metadata" {
-    provide { sys.SysC, RtC } {
-        assert RtC.mrt_try_enter() == 1i32
-        defer RtC.mrt_leave()
-        ensure_slots()
-        let bh: u64 = bridge_handle()
-        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
-        defer RtC.mrt_free(f_addr)
-        let dll: [u8] = "mod.dll"
-        let sdir: [u8] = ".marrow/dev"
-        let cap: u64 = RtC.mrt_scratch_cap()
-
-        // 1. Serialize trap, error, and oversized length abort before replacing the live module.
-        let mh: u64 = std.hot.box_new<MockDynState>(mock_dyn_state_new())
-        let core: RuntimeCore = RuntimeCore.new()
-        core.frame_addr = f_addr
-
-        let s1: MockDynState = std.hot.box_take<MockDynState>(mh)
-        s1.loaded = true
-        s1.ser_trap = "boom"
-        std.hot.box_put<MockDynState>(mh, move s1)
-        provide { MockReloadDyn(mh) } {
-            assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == -9i32
-        }
-        assert core.last_error.contains("serialize trap")
-
-        let s2: MockDynState = std.hot.box_take<MockDynState>(mh)
-        assert s2.load_calls == 0u32 && s2.retire_calls == 0u32 && s2.loaded
-        s2.ser_trap = ""
-        s2.ser_rc = -3i64
-        std.hot.box_put<MockDynState>(mh, move s2)
-        provide { MockReloadDyn(mh) } {
-            assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == -9i32
-        }
-        assert core.last_error.contains("serialize failed")
-
-        let s3: MockDynState = std.hot.box_take<MockDynState>(mh)
-        assert s3.load_calls == 0u32 && s3.retire_calls == 0u32 && s3.loaded
-        s3.ser_rc = (cap + 1u64).to_i64()
-        std.hot.box_put<MockDynState>(mh, move s3)
-        provide { MockReloadDyn(mh) } {
-            assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == -10i32
-        }
-        assert core.last_error.contains("exceeds scratch")
-
-        // 2. Successful reload with 0 serialized bytes runs BMOD_OP_INIT; 64 bytes runs BMOD_OP_DESERIALIZE.
-        let _drop_s3: MockDynState = std.hot.box_take<MockDynState>(mh)
-        let s4: MockDynState = mock_dyn_state_new()
-        s4.loaded = true
-        s4.ser_rc = 0i64
-        s4.hmask_rc = wire.HOOK_CLIENT_TICK.to_i64()
-        std.hot.box_put<MockDynState>(mh, move s4)
-        provide { MockReloadDyn(mh) } {
-            assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == 0i32
-        }
-        assert core.dyn_hooks[12u64] == wire.HOOK_CLIENT_TICK
-        assert core.agent.mod_enabled[12u64]
-
-        let s5: MockDynState = std.hot.box_take<MockDynState>(mh)
-        assert s5.last_expected_abi == wire.ABI_VERSION.to_i64()
-        assert s5.last_init_op == wire.BMOD_OP_INIT && s5.last_init_a0 == f_addr && s5.gen == 1u32
-        s5.ser_rc = 64i64
-        s5.hmask_rc = 0i64
-        std.hot.box_put<MockDynState>(mh, move s5)
-        provide { MockReloadDyn(mh) } {
-            assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == 0i32
-        }
-        assert core.dyn_hooks[12u64] == 0u64
-        assert core.agent.mod_enabled[12u64]
-
-        let s6: MockDynState = std.hot.box_take<MockDynState>(mh)
-        assert s6.last_init_op == wire.BMOD_OP_DESERIALIZE && s6.last_init_a1 == 64u64 && s6.gen == 2u32
-
-        // 3. Staged load_slot_ex failures (ABI mismatch/trap, init/deserialize failure/trap)
-        //    roll back atomically without retiring the live module or altering slot generation/metadata.
-        let b_prep: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let saved_mods: Vec<ModMeta> = std.mem.replace<Vec<ModMeta>>(mut b_prep.mods, default_mod_metas())
-        b_prep.dyn_paths.clear()
-        b_prep.dyn_paths.insert(12u32, "old.dll")
-        b_prep.dyn_paths.insert(0u32, "override.dll")
-        sync_mod_tables(mut core, mut b_prep)
-        b_prep.mods[12u64].hooks_mask = wire.HOOK_CLIENT_TICK
-        std.hot.box_put<HostBridge>(bh, move b_prep)
-        core.dyn_hooks[12u64] = wire.HOOK_CLIENT_TICK
-        core.dyn_hooks[0u64] = wire.HOOK_HUD_2D
-        core.agent.mod_enabled[12u64] = true
-
-        let s_abi: MockDynState = mock_dyn_state_new()
-        s_abi.loaded = true
-        s_abi.gen = 5u32
-        s_abi.abi_rc = 99i64
-        std.hot.box_put<MockDynState>(mh, move s_abi)
-        provide { MockReloadDyn(mh) } {
-            assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == -6i32
-        }
-        let s_abi_after: MockDynState = std.hot.box_take<MockDynState>(mh)
-        assert s_abi_after.retire_calls == 0u32 && s_abi_after.loaded && s_abi_after.gen == 5u32
-        assert core.dyn_hooks[12u64] == wire.HOOK_CLIENT_TICK && core.agent.mod_enabled[12u64]
-        let b_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
-        assert b_chk.dyn_paths.lookup(12u32) == .Some("old.dll")
-        assert b_chk.mods[12u64].hooks_mask == wire.HOOK_CLIENT_TICK
-        std.hot.box_put<HostBridge>(bh, move b_chk)
-
-        // Built-in slot 0 ABI trap also preserves the active live override and generation.
-        let s_abi0: MockDynState = mock_dyn_state_new()
-        s_abi0.loaded = true
-        s_abi0.gen = 5u32
-        s_abi0.abi_trap = "abi trap"
-        std.hot.box_put<MockDynState>(mh, move s_abi0)
-        provide { MockReloadDyn(mh) } {
-            assert reload_slot_with_dyn(mut core, 0u32, dll, sdir) == -6i32
-        }
-        let s_abi0_after: MockDynState = std.hot.box_take<MockDynState>(mh)
-        assert s_abi0_after.retire_calls == 0u32 && s_abi0_after.loaded && s_abi0_after.gen == 5u32
-        assert core.last_error == "abi trap" && core.dyn_hooks[0u64] == wire.HOOK_HUD_2D
-        let b_chk0: HostBridge = std.hot.box_take<HostBridge>(bh)
-        assert b_chk0.dyn_paths.lookup(0u32) == .Some("override.dll")
-        std.hot.box_put<HostBridge>(bh, move b_chk0)
-
-        // Init non-zero on an empty slot -> -7, remains unloaded with gen 0.
-        let s_ini: MockDynState = mock_dyn_state_new()
-        s_ini.init_rc = -2i64
-        std.hot.box_put<MockDynState>(mh, move s_ini)
-        provide { MockReloadDyn(mh) } {
-            assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == -7i32
-        }
-        let s_ini_after: MockDynState = std.hot.box_take<MockDynState>(mh)
-        assert s_ini_after.retire_calls == 0u32 && !s_ini_after.loaded && s_ini_after.gen == 0u32
-        assert core.last_error.contains("init failed")
-
-        // Deserialize trap on a live slot -> -7, live module and metadata stay untouched.
-        let s_des: MockDynState = mock_dyn_state_new()
-        s_des.loaded = true
-        s_des.gen = 7u32
-        s_des.ser_rc = 16i64
-        s_des.init_trap = "des trap"
-        std.hot.box_put<MockDynState>(mh, move s_des)
-        provide { MockReloadDyn(mh) } {
-            assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == -7i32
-        }
-        let s_des_after: MockDynState = std.hot.box_take<MockDynState>(mh)
-        assert s_des_after.retire_calls == 0u32 && s_des_after.loaded && s_des_after.gen == 7u32
-        assert core.agent.mod_enabled[12u64] && core.dyn_hooks[12u64] == wire.HOOK_CLIENT_TICK
-        assert core.last_error.contains("deserialize trap")
-
-        // 4. Hooks mask negative and trap happen AFTER promotion -> retire slot and return -11.
-        let s_hm: MockDynState = mock_dyn_state_new()
-        s_hm.hmask_rc = -1i64
-        std.hot.box_put<MockDynState>(mh, move s_hm)
-        provide { MockReloadDyn(mh) } {
-            assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == -11i32
-        }
-        let s_hm_after: MockDynState = std.hot.box_take<MockDynState>(mh)
-        assert s_hm_after.retire_calls == 1u32 && !s_hm_after.loaded
-        assert !core.agent.mod_enabled[12u64] && core.dyn_hooks[12u64] == 0u64
-
-        let s_hmt: MockDynState = mock_dyn_state_new()
-        s_hmt.hmask_trap = "mask trap"
-        std.hot.box_put<MockDynState>(mh, move s_hmt)
-        provide { MockReloadDyn(mh) } {
-            assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == -11i32
-        }
-        let s_hmt_after: MockDynState = std.hot.box_take<MockDynState>(mh)
-        assert s_hmt_after.retire_calls == 1u32 && !s_hmt_after.loaded
-        assert !core.agent.mod_enabled[12u64] && core.last_error.contains("hooks_mask trap")
-        std.hot.box_put<MockDynState>(mh, mock_dyn_state_new())
-
-        // 5. Live msys_dyn_load_slot_ex via reload_slot_inner leaves unloaded slot gen untouched on missing file.
-        let missing_dll: [u8] = "nonexistent_marrow_reload_xyz.dll"
-        let gen_before: u32 = sys.SysC.msys_dyn_gen(200u32)
-        assert reload_slot_inner(mut core, 200u32, missing_dll, sdir) < 0i32
-        assert sys.SysC.msys_dyn_gen(200u32) == gen_before
-        assert sys.SysC.msys_dyn_is_loaded(200u32) == 0i32
-
-        // Restore singleton bridge state and free mock state handle.
-        let _done_mock: MockDynState = std.hot.box_take<MockDynState>(mh)
-        let b_res: HostBridge = std.hot.box_take<HostBridge>(bh)
-        b_res.mods = move saved_mods
-        b_res.dyn_paths.clear()
-        std.hot.box_put<HostBridge>(bh, move b_res)
-    }
 }
 
 test "failed_remount_invalidates_ui_icons_and_equal_size_remount_refreshes" {
@@ -4032,7 +3759,7 @@ test "failed_remount_invalidates_ui_icons_and_equal_size_remount_refreshes" {
     }
 }
 
-test "cmd_ring_full_reports_drops_and_mod_list_uses_dyn_loaded_mask" {
+test "cmd_ring_full_reports_drops" {
     provide { sys.SysC, RtC } {
         let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
         defer RtC.mrt_free(cmd_addr)
@@ -4061,23 +3788,6 @@ test "cmd_ring_full_reports_drops_and_mod_list_uses_dyn_loaded_mask" {
         assert core.cmd_ring_dropped == 5u64
         assert core.last_error.contains("command ring full")
 
-        // effective_mod_hooks_mask uses dyn_loaded presence instead of non-zero dyn_hooks.
-        let m: ModMeta = ModMeta {
-            slot: 0u32,
-            id: "bloodstream",
-            caps_mask: 0u64,
-            hooks_mask: 0x1Fu64,
-            traps: 0u32,
-            enabled: true,
-            quarantined: false,
-            last_us: 0u32,
-        }
-        core.dyn_hooks[0u64] = 0u64
-        assert effective_mod_hooks_mask(core, m, true) == 0u64
-        core.dyn_hooks[0u64] = 0xAAu64
-        assert effective_mod_hooks_mask(core, m, false) == 0x1Fu64
-        assert effective_mod_hooks_mask(core, m, true) == 0xAAu64
-
         // Multi-chunk FillBlocks exec reports false when ring fits only the first chunk.
         raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, 0u64)
         raw_write_u64(cmd_addr + wire.RING_READ_OFF, 64u64)
@@ -4092,32 +3802,6 @@ test "cmd_ring_full_reports_drops_and_mod_list_uses_dyn_loaded_mask" {
         assert core.cmd_ring_dropped == dropped_before + 1u64
         assert core.last_error.contains("command ring full")
 
-        // QUERY_MOD_LIST_JSON ignores stale dyn_hooks[0] when slot 0 is not loaded.
-        assert RtC.mrt_try_enter() == 1i32
-        ensure_slots()
-        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
-        let bh: u64 = bridge_handle()
-        let b_snap: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let had_mods: bool = b_snap.mods.len() > 0u64
-        if !had_mods {
-            b_snap.mods.push(ModMeta { slot: 0u32, id: "m0", caps_mask: 0u64, hooks_mask: 7u64, traps: 0u32, enabled: true, quarantined: false, last_us: 0u32 })
-        }
-        let builtin_mask: u64 = b_snap.mods[0u64].hooks_mask
-        std.hot.box_put<HostBridge>(bh, move b_snap)
-        let c_snap: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
-        let prev_dh0: u64 = c_snap.dyn_hooks[0u64]
-        c_snap.dyn_hooks[0u64] = 0x1234_5678u64
-        let json: str = build_mod_list_json(c_snap)
-        c_snap.dyn_hooks[0u64] = prev_dh0
-        std.hot.box_put<RuntimeCore>(ch, move c_snap)
-        if !had_mods {
-            let b_clr: HostBridge = std.hot.box_take<HostBridge>(bh)
-            b_clr.mods.clear()
-            std.hot.box_put<HostBridge>(bh, move b_clr)
-        }
-        RtC.mrt_leave()
-        assert json.contains("\"hooks_mask\":${builtin_mask}")
-        assert !json.contains("305419896")
     }
 }
 
@@ -5597,6 +5281,30 @@ priv fn test_w6_build_single_quad_mmdl(key: u64) -> Vec<u8> {
     mmdl.into_vec()
 }
 
+test "host diagnostics reach GET /state without reloading mod config" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let core: RuntimeCore = RuntimeCore.new()
+            let ctx: ui.UiContext = ui.UiContext.new()
+            core.agent = agent.new_offline("", "26.1.2", "secret-token-host-diag", 43213u32)
+            let diag: str = "[{\"severity\":\"ERROR\",\"code\":\"CLOT_MOUNT_FAIL\",\"mod_slot\":-1,\"message\":\"rc=-3\"}]"
+            assert !rt_cfg_would_change(CFG_HOST_DIAG, diag)
+            assert apply_config_inner(mut core, 0u64, CFG_HOST_DIAG.clone(), diag.clone()) == 0i32
+            assert apply_config_inner(mut core, 0u64, CFG_HOST_DIAG.clone(), "not json") == -2i32
+
+            let req: Vec<u8> = test_http_req("GET", "/state", "secret-token-host-diag", 43213u32, "")
+            let .Some(resp) = dispatch_agent_http(mut core, mut ctx, 1i32, req.view_of()) else {
+                assert false
+                return
+            }
+            let (_hdr, body): (str, str) = test_w6_split_http(resp.view_of())
+            assert body.contains("\"host_diag\":${diag}")
+        }
+    }
+}
+
 test "w6_get_state_telemetry_abi_hash_and_dropped_commands" {
     let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
     defer gl_api.mock_gl_close(move mock)
@@ -6614,26 +6322,8 @@ priv fn w7_file_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv layer W7MockSaveDyn(sh: u64): ReloadDyn needs { sys.SysC, RtC, std.sys.Fs } {
-    fn is_loaded(slot: u32) -> i32 {
-        let st: W7MockSaveDynState = std.hot.box_take<W7MockSaveDynState>(sh)
-        let loaded: bool = slot == st.legacy_slot
-        std.hot.box_put<W7MockSaveDynState>(sh, move st)
-        if loaded { 1i32 } else { 0i32 }
-    }
-    fn load_slot_ex(
-        _slot: u32,
-        _dll_bytes: [u8],
-        _shadow_bytes: [u8],
-        _expected_abi: i64,
-        _init_op: u64,
-        _init_a0: u64,
-        _init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32 {
-        mock_write_trap(mut trap_out, "")
-        -1i32
-    }
+priv layer W7MockSaveDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC, std.sys.Fs } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
     fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
         mock_write_trap(mut trap_out, "")
         if op != wire.BMOD_OP_DISPATCH || a1 != wire.HOOK_WORLD_SAVE {
@@ -6727,7 +6417,7 @@ test "w7_rt_save_dispatches_dynamic_mod_before_flush" {
             c0.agent.mod_enabled[l_slot.to_u64()] = true
 
             b0.mods[leg_slot.to_u64()].id = "w7_legacy_mod"
-            c0.dyn_hooks[leg_slot.to_u64()] = wire.HOOK_WORLD_SAVE
+            test_mount_module(mut c0, leg_slot, wire.HOOK_WORLD_SAVE)
             c0.agent.mod_enabled[leg_slot.to_u64()] = true
             sync_mod_tables(mut c0, mut b0)
             std.hot.box_put<HostBridge>(bh, move b0)
@@ -7081,26 +6771,8 @@ priv struct W8MockEventDynState {
     pub seen: Vec<W8EventRecord>
 }
 
-priv layer W8MockEventDyn(sh: u64): ReloadDyn needs { RtC } {
-    fn is_loaded(slot: u32) -> i32 {
-        let st: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
-        let ok: bool = slot == st.slot
-        std.hot.box_put<W8MockEventDynState>(sh, move st)
-        if ok { 1i32 } else { 0i32 }
-    }
-    fn load_slot_ex(
-        _slot: u32,
-        _dll_bytes: [u8],
-        _shadow_bytes: [u8],
-        _expected_abi: i64,
-        _init_op: u64,
-        _init_a0: u64,
-        _init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32 {
-        mock_write_trap(mut trap_out, "")
-        -1i32
-    }
+priv layer W8MockEventDyn(sh: u64): LoaderDyn needs { RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
     fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
         mock_write_trap(mut trap_out, "")
         if op != wire.BMOD_OP_DISPATCH {
@@ -8523,6 +8195,67 @@ test "w9_int1_fused_sibling_slots_rt_init_and_post_init" {
     }
 }
 
+test "a pack or loose mod that does not start at boot says why in the log" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let dir: str = test_temp_subdir("boot-failure")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            std.sys.Fs.make_dir_all(path_join(dir, BMOD_MODS_LEAF))?
+            let spec: [FusedSiblingEntry; 1] = [
+                FusedSiblingEntry { id: "alpha", caps_mask: manifest.CAP_HUD, hooks_mask: wire.HOOK_INIT },
+            ]
+            let pack_path: str = path_join(dir, "pack1.clot")
+            std.sys.Fs.write_atomic(pack_path, lt_build_fused_mod_clot(spec, true).view_of())?
+            let loose: str = "loose${loader_host_bmod_ext()}"
+            let garbage: str = "not a library"
+            std.sys.Fs.write_atomic(path_join(path_join(dir, BMOD_MODS_LEAF), loose), garbage)?
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            rt_shutdown()
+            ensure_slots()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert test_set_cfg(0u64, "clot_path", pack_path) == 0i32
+            defer rt_shutdown()
+
+            // The mock module asks for services that do not exist, so its header is refused.
+            let mst: std.sync.Shared<std.sync.Mutex<MockFusedState>> = std.sync.Shared.new_mutex<MockFusedState>(MockFusedState {
+                hdr_hooks: wire.HOOK_INIT,
+                hdr_caps: ~abi_vtable.SVC_ALL_MASK,
+                mode: 0u32,
+                fail_init: false,
+                loaded_slots: Vec.new<u32>(),
+                retired_slots: Vec.new<u32>(),
+                init_calls: 0u32,
+                init_ok: false,
+                ui_owner_seen: "",
+                ui_owner_restored: false,
+                init_sibling_denied_rc: 0i32,
+            })
+            defer std.sync.Shared.release_mutex<MockFusedState>(move mst)
+            provide { MockFusedDyn(mst) } {
+                assert rt_init_with_loader_dyn(f_addr, 0u64) == 0i32
+            }
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let pack_said: str = ""
+            let loose_said: str = ""
+            for e in core.agent.logs {
+                if e.mod_id == "alpha" { pack_said = e.msg.clone() }
+                if e.msg.contains(loose) { loose_said = e.msg.clone() }
+            }
+            std.hot.box_put<RuntimeCore>(ch, move core)
+            assert pack_said.contains("did not start: bmod header rejected")
+            assert loose_said.contains("did not start: load_bmod_file: msys_dyn_load_slot failed (-3)")
+        }
+    }
+}
+
 test "w9_int1_synth_mouse_emission_and_panel_gate" {
     let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
     defer gl_api.mock_gl_close(move mock)
@@ -9451,23 +9184,8 @@ priv struct V15MockWorldLoadDynState {
     pub insert_ok: bool
 }
 
-priv layer V15MockWorldLoadDyn(sh: u64): ReloadDyn needs { RtC } {
-    fn is_loaded(_slot: u32) -> i32 {
-        0i32
-    }
-    fn load_slot_ex(
-        _slot: u32,
-        _dll_bytes: [u8],
-        _shadow_bytes: [u8],
-        _expected_abi: i64,
-        _init_op: u64,
-        _init_a0: u64,
-        _init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32 {
-        mock_write_trap(mut trap_out, "")
-        -1i32
-    }
+priv layer V15MockWorldLoadDyn(sh: u64): LoaderDyn needs { RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
     fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
         mock_write_trap(mut trap_out, "")
         if op != wire.BMOD_OP_DISPATCH || a1 != wire.HOOK_WORLD_LOAD {
@@ -10731,26 +10449,8 @@ priv struct V41MockDynState {
     pub reload_count: u32
 }
 
-priv layer V41MockDyn(sh: u64): ReloadDyn needs { RtC } {
-    fn is_loaded(slot: u32) -> i32 {
-        let st: V41MockDynState = std.hot.box_take<V41MockDynState>(sh)
-        let ok: bool = slot == st.slot
-        std.hot.box_put<V41MockDynState>(sh, move st)
-        if ok { 1i32 } else { 0i32 }
-    }
-    fn load_slot_ex(
-        _slot: u32,
-        _dll_bytes: [u8],
-        _shadow_bytes: [u8],
-        _expected_abi: i64,
-        _init_op: u64,
-        _init_a0: u64,
-        _init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32 {
-        mock_write_trap(mut trap_out, "")
-        -1i32
-    }
+priv layer V41MockDyn(sh: u64): LoaderDyn needs { RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
     fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
         mock_write_trap(mut trap_out, "")
         if op != wire.BMOD_OP_DISPATCH {
@@ -11046,6 +10746,18 @@ test "v41_rt_empty_hud_2d_zero_gl_and_poll_control_throttle" {
             cp.mvid.active = false
             cp.agent.rec.state = video.RecordState.Idle
 
+            // A click no widget took is reported right after its frame, not only when 50 ms have passed.
+            let ctx_c: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            ui.inject_click(mut ctx_c, "mod:demo/nope")
+            ui.begin_frame_logical(mut ctx_c, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            std.hot.box_put<ui.UiContext>(uh, move ctx_c)
+            let logged: u64 = cp.agent.logs.len()
+            raw_write_u64(f_addr + wire.HF_WALL_TIME_NS, 1_025_000_001u64)
+            assert poll_control_inner(mut cp, f_addr, false) == 0i32
+            assert cp.agent.logs.len() == logged + 1u64
+            assert cp.agent.logs[logged].msg == "no widget took click on 'mod:demo/nope'"
+            cp.last_control_poll_ns = 1_025_000_000u64
+
             // 1 ns short of 50 ms stays throttled; exact 50 ms boundary polls.
             raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 5u64)
             raw_write_u64(f_addr + wire.HF_WALL_TIME_NS, 1_074_999_999u64)
@@ -11089,7 +10801,7 @@ test "v41_rt_command_exec_event_and_text_decode" {
             let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
             ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
             c0.mod_count = slot + 1u32
-            c0.dyn_hooks[slot.to_u64()] = wire.HOOK_COMMAND_EXEC
+            test_mount_module(mut c0, slot, wire.HOOK_COMMAND_EXEC)
             c0.agent.mod_enabled[slot.to_u64()] = true
             sync_mod_tables(mut c0, mut b0)
             std.hot.box_put<HostBridge>(bh, move b0)
@@ -11409,26 +11121,8 @@ priv fn v52_read_live_sdk_command_text(slot: u32) -> str needs { sys.SysC, RtC }
     }
 }
 
-priv layer V52SdkCmdDyn(sh: u64): ReloadDyn needs { sys.SysC, RtC } {
-    fn is_loaded(slot: u32) -> i32 {
-        let st: V52SdkDynState = std.hot.box_take<V52SdkDynState>(sh)
-        let ok: bool = slot == st.slot
-        std.hot.box_put<V52SdkDynState>(sh, move st)
-        if ok { 1i32 } else { 0i32 }
-    }
-    fn load_slot_ex(
-        _slot: u32,
-        _dll_bytes: [u8],
-        _shadow_bytes: [u8],
-        _expected_abi: i64,
-        _init_op: u64,
-        _init_a0: u64,
-        _init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32 {
-        mock_write_trap(mut trap_out, "")
-        -1i32
-    }
+priv layer V52SdkCmdDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
     fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
         mock_write_trap(mut trap_out, "")
         if op != wire.BMOD_OP_DISPATCH {
@@ -11768,10 +11462,11 @@ test "v52_rt_command_text_live_sdk_scoped_to_dispatch" {
             let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
             ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
             c0.mod_count = slot + 1u32
-            c0.dyn_hooks[slot.to_u64()] = wire.HOOK_COMMAND_EXEC
-                | wire.HOOK_SERVER_TICK
-                | wire.HOOK_CLIENT_TICK
-                | wire.HOOK_BLOCK_BREAK
+            test_mount_module(
+                mut c0,
+                slot,
+                wire.HOOK_COMMAND_EXEC | wire.HOOK_SERVER_TICK | wire.HOOK_CLIENT_TICK | wire.HOOK_BLOCK_BREAK,
+            )
             c0.agent.mod_enabled[slot.to_u64()] = true
             sync_mod_tables(mut c0, mut b0)
             std.hot.box_put<HostBridge>(bh, move b0)
@@ -11811,7 +11506,7 @@ test "v52_rt_command_text_live_sdk_scoped_to_dispatch" {
 
             // 3. Direct HOOK_COMMAND_EXEC with no subscribed mod still clears status buffer.
             let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
-            c1.dyn_hooks[slot.to_u64()] = wire.HOOK_CLIENT_TICK
+            test_mount_module(mut c1, slot, wire.HOOK_CLIENT_TICK)
             std.hot.box_put<RuntimeCore>(ch, move c1)
             raw_write_u32(f_addr + wire.HF_STATUS_LEN, cmd1.len().to_u32())
             sys.SysC.msys_mem_write(f_addr + wire.HF_STATUS_DATA, cmd1)
@@ -12020,26 +11715,8 @@ priv fn rt_zero_alloc_combat_info_roundtrip(
     inside == decoded && outside == marrow.combat_event_info_empty()
 }
 
-priv layer CombatHookDyn(sh: u64): ReloadDyn needs { sys.SysC, RtC } {
-    fn is_loaded(slot: u32) -> i32 {
-        let st: CombatHookDynState = std.hot.box_take<CombatHookDynState>(sh)
-        let ok: bool = slot == st.slot
-        std.hot.box_put<CombatHookDynState>(sh, move st)
-        if ok { 1i32 } else { 0i32 }
-    }
-    fn load_slot_ex(
-        _slot: u32,
-        _dll_bytes: [u8],
-        _shadow_bytes: [u8],
-        _expected_abi: i64,
-        _init_op: u64,
-        _init_a0: u64,
-        _init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32 {
-        mock_write_trap(mut trap_out, "")
-        -1i32
-    }
+priv layer CombatHookDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
     fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
         mock_write_trap(mut trap_out, "")
         if op != wire.BMOD_OP_DISPATCH {
@@ -12110,10 +11787,11 @@ test "rt_combat_info_scoped_to_hook_combat_damage_and_damage_out" {
             let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
             ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
             c0.mod_count = slot + 1u32
-            c0.dyn_hooks[slot.to_u64()] = wire.HOOK_COMBAT_DAMAGE
-                | wire.HOOK_ITEM_ACTION
-                | wire.HOOK_CLIENT_TICK
-                | wire.HOOK_HUD_2D
+            test_mount_module(
+                mut c0,
+                slot,
+                wire.HOOK_COMBAT_DAMAGE | wire.HOOK_ITEM_ACTION | wire.HOOK_CLIENT_TICK | wire.HOOK_HUD_2D,
+            )
             c0.agent.mod_enabled[slot.to_u64()] = true
             sync_mod_tables(mut c0, mut b0)
             std.hot.box_put<HostBridge>(bh, move b0)
@@ -12190,7 +11868,7 @@ test "rt_combat_info_scoped_to_hook_combat_damage_and_damage_out" {
 
             // 6. Unsubscribed HOOK_COMBAT_DAMAGE clears any pre-seeded combat state.
             let c_unsub: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
-            c_unsub.dyn_hooks[slot.to_u64()] = wire.HOOK_CLIENT_TICK
+            test_mount_module(mut c_unsub, slot, wire.HOOK_CLIENT_TICK)
             std.hot.box_put<RuntimeCore>(ch, move c_unsub)
             provide { CombatHookDyn(sh) } {
                 let _r5: u32 = rt_dispatch_inner(f_addr, wire.HOOK_COMBAT_DAMAGE)
@@ -12220,26 +11898,8 @@ priv struct UiLayerLeakDynState {
     pub b_calls: u32
 }
 
-priv layer UiLayerLeakDyn(sh: u64): ReloadDyn needs { RtC } {
-    fn is_loaded(slot: u32) -> i32 {
-        let st: UiLayerLeakDynState = std.hot.box_take<UiLayerLeakDynState>(sh)
-        let ok: bool = slot == st.slot_a || slot == st.slot_b
-        std.hot.box_put<UiLayerLeakDynState>(sh, move st)
-        if ok { 1i32 } else { 0i32 }
-    }
-    fn load_slot_ex(
-        _slot: u32,
-        _dll_bytes: [u8],
-        _shadow_bytes: [u8],
-        _expected_abi: i64,
-        _init_op: u64,
-        _init_a0: u64,
-        _init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32 {
-        mock_write_trap(mut trap_out, "")
-        -1i32
-    }
+priv layer UiLayerLeakDyn(sh: u64): LoaderDyn needs { RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
     fn call(slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
         mock_write_trap(mut trap_out, "")
         if op != wire.BMOD_OP_DISPATCH {
@@ -12332,8 +11992,8 @@ test "rt_clear_dynamic_mod_context_unwinds_leaked_ui_layer" {
             c0.mod_count = slot_b + 1u32
             c0.agent.mod_ids[slot_a.to_u64()] = "mod_a"
             c0.agent.mod_ids[slot_b.to_u64()] = "mod_b"
-            c0.dyn_hooks[slot_a.to_u64()] = wire.HOOK_HUD_2D
-            c0.dyn_hooks[slot_b.to_u64()] = wire.HOOK_HUD_2D
+            test_mount_module(mut c0, slot_a, wire.HOOK_HUD_2D)
+            test_mount_module(mut c0, slot_b, wire.HOOK_HUD_2D)
             c0.agent.mod_enabled[slot_a.to_u64()] = true
             c0.agent.mod_enabled[slot_b.to_u64()] = true
             sync_mod_tables(mut c0, mut b0)
@@ -12943,26 +12603,8 @@ priv struct V85ClipLeakDynState {
     pub b_calls: u32
 }
 
-priv layer V85ClipLeakDyn(sh: u64): ReloadDyn needs { RtC } {
-    fn is_loaded(slot: u32) -> i32 {
-        let st: V85ClipLeakDynState = std.hot.box_take<V85ClipLeakDynState>(sh)
-        let ok: bool = slot == st.slot_a || slot == st.slot_b
-        std.hot.box_put<V85ClipLeakDynState>(sh, move st)
-        if ok { 1i32 } else { 0i32 }
-    }
-    fn load_slot_ex(
-        _slot: u32,
-        _dll_bytes: [u8],
-        _shadow_bytes: [u8],
-        _expected_abi: i64,
-        _init_op: u64,
-        _init_a0: u64,
-        _init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32 {
-        mock_write_trap(mut trap_out, "")
-        -1i32
-    }
+priv layer V85ClipLeakDyn(sh: u64): LoaderDyn needs { RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
     fn call(slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
         mock_write_trap(mut trap_out, "")
         if op != wire.BMOD_OP_DISPATCH {
@@ -13042,8 +12684,8 @@ test "v85_rt_shadowed_bloodstream_log_flush_and_clip_scope" {
             core.mod_count = slot_b + 1u32
             core.agent.mod_ids[slot_a.to_u64()] = "clip_a"
             core.agent.mod_ids[slot_b.to_u64()] = "clip_b"
-            core.dyn_hooks[slot_a.to_u64()] = wire.HOOK_HUD_2D
-            core.dyn_hooks[slot_b.to_u64()] = wire.HOOK_HUD_2D
+            test_mount_module(mut core, slot_a, wire.HOOK_HUD_2D)
+            test_mount_module(mut core, slot_b, wire.HOOK_HUD_2D)
             core.agent.mod_enabled[slot_a.to_u64()] = true
             core.agent.mod_enabled[slot_b.to_u64()] = true
             sync_mod_tables(mut core, mut b0)
@@ -14036,21 +13678,8 @@ priv struct V123MockDynState {
     pub world_load_calls: u32
 }
 
-priv layer V123MockDyn(sh: u64): ReloadDyn needs { RtC } {
-    fn is_loaded(_slot: u32) -> i32 { 0i32 }
-    fn load_slot_ex(
-        _slot: u32,
-        _dll_bytes: [u8],
-        _shadow_bytes: [u8],
-        _expected_abi: i64,
-        _init_op: u64,
-        _init_a0: u64,
-        _init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32 {
-        mock_write_trap(mut trap_out, "")
-        -1i32
-    }
+priv layer V123MockDyn(sh: u64): LoaderDyn needs { RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
     fn call(_slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
         mock_write_trap(mut trap_out, "")
         if op != wire.BMOD_OP_DISPATCH {
@@ -14545,26 +14174,8 @@ priv struct V169TerrainCancelDynState {
     pub calls: u32
 }
 
-priv layer V169TerrainCancelDyn(sh: u64): ReloadDyn needs { sys.SysC, RtC } {
-    fn is_loaded(slot: u32) -> i32 {
-        let st: V169TerrainCancelDynState = std.hot.box_take<V169TerrainCancelDynState>(sh)
-        let ok: bool = slot == st.slot
-        std.hot.box_put<V169TerrainCancelDynState>(sh, move st)
-        if ok { 1i32 } else { 0i32 }
-    }
-    fn load_slot_ex(
-        _slot: u32,
-        _dll_bytes: [u8],
-        _shadow_bytes: [u8],
-        _expected_abi: i64,
-        _init_op: u64,
-        _init_a0: u64,
-        _init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32 {
-        mock_write_trap(mut trap_out, "")
-        -1i32
-    }
+priv layer V169TerrainCancelDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
     fn call(slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
         mock_write_trap(mut trap_out, "")
         if op != wire.BMOD_OP_DISPATCH {
@@ -14661,7 +14272,7 @@ test "v169_rt_terrain_draw_cancel_requires_positive_draws" {
             let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
             ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
             c0.mod_count = slot + 1u32
-            c0.dyn_hooks[slot.to_u64()] = wire.HOOK_VESSEL_TERRAIN_DRAW | wire.HOOK_BLOCK_BREAK
+            test_mount_module(mut c0, slot, wire.HOOK_VESSEL_TERRAIN_DRAW | wire.HOOK_BLOCK_BREAK)
             c0.active_hooks_mask = c0.active_hooks_mask | wire.HOOK_VESSEL_TERRAIN_DRAW
             c0.agent.mod_enabled[slot.to_u64()] = true
             sync_mod_tables(mut c0, mut b0)
@@ -15148,25 +14759,8 @@ test "builtin_bloodstream_apply_config_syncs_zip_pack_and_gbuffers_immediately" 
     }
 }
 
-priv layer CloseScreenOnTickDyn(sh: u64): ReloadDyn needs { RtC } {
-    fn is_loaded(slot: u32) -> i32 {
-        let want: u32 = std.hot.box_take<u32>(sh)
-        std.hot.box_put<u32>(sh, want)
-        if slot == want { 1i32 } else { 0i32 }
-    }
-    fn load_slot_ex(
-        _slot: u32,
-        _dll_bytes: [u8],
-        _shadow_bytes: [u8],
-        _expected_abi: i64,
-        _init_op: u64,
-        _init_a0: u64,
-        _init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32 {
-        mock_write_trap(mut trap_out, "")
-        -1i32
-    }
+priv layer CloseScreenOnTickDyn(sh: u64): LoaderDyn needs { RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
     fn call(slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
         mock_write_trap(mut trap_out, "")
         if op != wire.BMOD_OP_DISPATCH {
@@ -15243,7 +14837,7 @@ test "active_screen_id_consumes_keys_and_suppresses_escape_mirror" {
             let b_dyn: HostBridge = std.hot.box_take<HostBridge>(bh)
             ensure_mod_meta_len(mut c_dyn, mut b_dyn, (slot + 1u32).to_u64())
             c_dyn.mod_count = slot + 1u32
-            c_dyn.dyn_hooks[slot.to_u64()] = wire.HOOK_CLIENT_TICK
+            test_mount_module(mut c_dyn, slot, wire.HOOK_CLIENT_TICK)
             c_dyn.agent.mod_enabled[slot.to_u64()] = true
             sync_mod_tables(mut c_dyn, mut b_dyn)
             std.hot.box_put<HostBridge>(bh, move b_dyn)
@@ -15263,7 +14857,7 @@ test "active_screen_id_consumes_keys_and_suppresses_escape_mirror" {
             assert rt_bridge_active_screen_id() == 0u32
 
             let c_off: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
-            c_off.dyn_hooks[slot.to_u64()] = 0u64
+            test_mount_module(mut c_off, slot, 0u64)
             std.hot.box_put<RuntimeCore>(ch, move c_off)
 
             // 4. Subsequent idle tick does not leak the suppressed Escape tap; a fresh tap mirrors normally.
@@ -15589,26 +15183,8 @@ priv struct V250TerrainEvDynState {
     pub request_from_flags: bool
 }
 
-priv layer V250TerrainEvDyn(sh: u64): ReloadDyn needs { sys.SysC, RtC } {
-    fn is_loaded(slot: u32) -> i32 {
-        let st: V250TerrainEvDynState = std.hot.box_take<V250TerrainEvDynState>(sh)
-        let ok: bool = slot == st.slot
-        std.hot.box_put<V250TerrainEvDynState>(sh, move st)
-        if ok { 1i32 } else { 0i32 }
-    }
-    fn load_slot_ex(
-        _slot: u32,
-        _dll_bytes: [u8],
-        _shadow_bytes: [u8],
-        _expected_abi: i64,
-        _init_op: u64,
-        _init_a0: u64,
-        _init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32 {
-        mock_write_trap(mut trap_out, "")
-        -1i32
-    }
+priv layer V250TerrainEvDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
     fn call(slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
         mock_write_trap(mut trap_out, "")
         if op != wire.BMOD_OP_DISPATCH {
@@ -15815,7 +15391,7 @@ test "v250_rt_terrain_v1_gate_budget_fog_event_ctx_shader_bypass_and_cancel" {
             let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
             ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
             c0.mod_count = slot + 1u32
-            c0.dyn_hooks[slot.to_u64()] = wire.HOOK_VESSEL_TERRAIN_DRAW
+            test_mount_module(mut c0, slot, wire.HOOK_VESSEL_TERRAIN_DRAW)
             c0.active_hooks_mask = c0.active_hooks_mask | wire.HOOK_VESSEL_TERRAIN_DRAW
             c0.agent.mod_enabled[slot.to_u64()] = true
             sync_mod_tables(mut c0, mut b0)
@@ -16385,25 +15961,8 @@ priv struct V270InputCancelState {
     pub b_saw_esc_down: bool
 }
 
-priv layer V270InputCancelDyn(sh: u64): ReloadDyn needs { RtC } {
-    fn is_loaded(slot: u32) -> i32 {
-        let st: V270InputCancelState = std.hot.box_take<V270InputCancelState>(sh)
-        let ok: i32 = if slot == st.slot_a || slot == st.slot_b { 1i32 } else { 0i32 }
-        std.hot.box_put<V270InputCancelState>(sh, move st)
-        ok
-    }
-    fn load_slot_ex(
-        _slot: u32,
-        _dll_bytes: [u8],
-        _shadow_bytes: [u8],
-        _expected_abi: i64,
-        _init_op: u64,
-        _init_a0: u64,
-        _init_a1: u64,
-        mut _trap_out: [u8],
-    ) -> i32 {
-        0i32
-    }
+priv layer V270InputCancelDyn(sh: u64): LoaderDyn needs { RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
     fn call(slot: u32, _op: u64, _a0: u64, _a1: u64, mut _trap_out: [u8]) -> i64 {
         let st: V270InputCancelState = std.hot.box_take<V270InputCancelState>(sh)
         let rc: i64 = 0i64
@@ -16464,8 +16023,8 @@ test "v270_hook_input_cancel_stops_propagation_and_consuming_keys" {
             c0.agent.mod_ids.push("mod_${c0.agent.mod_ids.len()}")
         }
         c0.mod_count = slot_b + 1u32
-        c0.dyn_hooks[slot_a.to_u64()] = wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK
-        c0.dyn_hooks[slot_b.to_u64()] = wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK
+        test_mount_module(mut c0, slot_a, wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK)
+        test_mount_module(mut c0, slot_b, wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK)
         c0.agent.mod_enabled[slot_a.to_u64()] = true
         c0.agent.mod_enabled[slot_b.to_u64()] = true
         std.hot.box_put<HostBridge>(bh, move b1)

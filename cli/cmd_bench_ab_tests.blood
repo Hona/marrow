@@ -834,8 +834,7 @@ test "bench_ab_receipt_validation_and_cli_smoke" {
 
 // BenchAbMachine only defines Windows and macOS profiles (no Linux profile).
 priv fn bab_has_local_machine_profile() -> bool {
-    let os: u8 = std.os.target_os()
-    os == 1u8 || os == 2u8
+    is_win() || is_macos()
 }
 
 priv fn bab_test_env_lookup(name: str, prism_dir: str, prism_root: str, repo_root: str, host: str) -> std.Option<str> {

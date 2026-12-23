@@ -94,9 +94,11 @@ public final class HostCoreIntegrationTest {
             testAbiAndSchemaVerification(tmpRoot);
             testSystemPropertyForwarding(tmpRoot);
             testMultiClotAndCorruptClot(tmpRoot);
+            testForeignSymbolTablesAreRefused(tmpRoot);
             testTransformerAndCache(tmpRoot);
             testDualDomainCommandsAndValidation(tmpRoot);
             testNativeDiagRing(tmpRoot);
+            testDiagnosticsReachAgentState(tmpRoot);
             testWorldEventGateAndBlockEvents(tmpRoot);
             testInputRenderAndCameraOverride(tmpRoot);
             testWorldIdMapPersistence(tmpRoot);
@@ -304,6 +306,68 @@ public final class HostCoreIntegrationTest {
         rt.loadMcptPatchesFromMountedClots();
         check(hasDiagCode(rt.diagnostics(), "CLOT_MVMAP_READ_FAIL"), "diag CLOT_MVMAP_READ_FAIL");
         check(hasDiagCode(rt.diagnostics(), "CLOT_MCPT_READ_FAIL"), "diag CLOT_MCPT_READ_FAIL");
+        rt.shutdown();
+    }
+
+    private static void testForeignSymbolTablesAreRefused(Path tmp) throws IOException {
+        Path dir = tmp.resolve("foreign-mvmap");
+        Files.createDirectories(dir);
+        String[][] cls = { { "net/minecraft/test/Sample", "obf/S" } };
+        byte[] map21 = buildMvmap(HostAbi.MC_1_21_1, cls, new String[0][]);
+        byte[] map26 = buildMvmap(HostAbi.MC_26_1_2, new String[0][], new String[0][]);
+        Path pack21 = dir.resolve("pack21.clot");
+        Path pack26 = dir.resolve("pack26.clot");
+        Path neutral = dir.resolve("neutral.clot");
+        Path mvmap21 = dir.resolve("table21.mvmap");
+        Files.write(pack21, buildClot(map21, null));
+        Files.write(pack26, buildClot(map26, null));
+        Files.write(neutral, buildClot(null, null));
+        Files.write(mvmap21, map21);
+
+        // Readable names on 26.1.2 do not excuse a foreign pack: its recipes and assets are foreign too.
+        checkForeignPackRefused(dir, HostAbi.MC_26_1_2, "26.1.2", pack21, "1.21.1", pack21);
+        checkForeignPackRefused(dir, HostAbi.MC_1_21_1, "1.21.1", pack26, "26.1.2", pack26);
+        checkForeignPackRefused(dir, HostAbi.MC_1_7_10, "1.7.10", pack21, "1.21.1", pack21);
+        // A matching or version-neutral pack in front must not hide a foreign one behind it.
+        checkForeignPackRefused(dir, HostAbi.MC_26_1_2, "26.1.2", pack21, "1.21.1", pack26, pack21);
+        checkForeignPackRefused(dir, HostAbi.MC_26_1_2, "26.1.2", pack21, "1.21.1", neutral, pack21);
+
+        final HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), dir, HostAbi.MC_26_1_2, true, false, false);
+        String fromFile = messageOf(IllegalStateException.class, "foreign -Dmarrow.mvmap file", new ThrowingRunnable() {
+            @Override public void run() throws Exception { rt.loadMappingsFromFile(mvmap21); }
+        });
+        check(fromFile.contains(mvmap21.toString()), "names the table file: " + fromFile);
+        check(fromFile.contains("marrow mvmap dump --mc 26.1.2 -o " + mvmap21), "names the dump command: " + fromFile);
+
+        rt.mountClots(Arrays.asList(neutral, pack26));
+        checkEq(HostAbi.MC_26_1_2, rt.loadMappingsFromMountedClots().mcCode(), "matching pack behind a neutral one loads");
+        rt.shutdown();
+
+        HostCoreRuntime rt21 = new HostCoreRuntime(new MockBackend(), dir, HostAbi.MC_1_21_1, true, false, false);
+        rt21.mountClots(Collections.singletonList(neutral));
+        rt21.loadMappingsFromMountedClots();
+        HostDiagRing.Entry missing = findDiag(rt21.diagnostics(), "MVMAP_EMPTY");
+        check(missing != null && missing.severity() == HostDiagRing.Severity.ERROR,
+            "an obfuscated game without a table is an error: " + missing);
+        check(missing.message().contains("--mc 1.21.1"), "says how to get a table: " + missing);
+        rt21.shutdown();
+    }
+
+    private static void checkForeignPackRefused(
+        Path dir, int runningCode, String running, Path foreign, String foreignVersion, Path... packs
+    ) {
+        final HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), dir, runningCode, true, false, false);
+        rt.mountClots(Arrays.asList(packs));
+        String label = foreign.getFileName() + " on " + running;
+        String msg = messageOf(IllegalStateException.class, label, new ThrowingRunnable() {
+            @Override public void run() { rt.loadMappingsFromMountedClots(); }
+        });
+        check(msg.contains(foreign.toString()), label + " names the pack: " + msg);
+        check(msg.contains("Minecraft " + foreignVersion), label + " names the pack version: " + msg);
+        check(msg.contains("Minecraft " + running), label + " names the running version: " + msg);
+        check(msg.contains("marrow fuse --compile <mod-dir> --mc " + running + " -o " + foreign),
+            label + " names the fix: " + msg);
+        checkEq(runningCode, rt.symbolTable().mcCode(), label + " keeps the foreign table out");
         rt.shutdown();
     }
 
@@ -556,6 +620,30 @@ public final class HostCoreIntegrationTest {
         check(hasDiagCode(rt.diagnostics(), "MOD_OOM"), "structured native diag drained");
         check(hasDiagCode(rt.diagnostics(), "NATIVE_DIAG"), "raw native diag drained");
         check(rt.diagnostics().toJson().contains("\"MOD_OOM\""), "diag JSON contains code");
+        rt.shutdown();
+    }
+
+    private static void testDiagnosticsReachAgentState(Path tmp) {
+        MockBackend backend = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("diag-state"), HostAbi.MC_26_1_2, true, true, false);
+        rt.init();
+        rt.diagnostics().info("QUIET", "routine detail");
+        rt.diagnostics().warn("CLOT_MISSING", "first \"pack\"");
+        rt.diagnostics().warn("CLOT_MISSING", "second pack");
+        check(rt.rings().diag.tryPush(
+            HostCoreRuntime.encodeNativeDiagRecord(HostDiagRing.Severity.ERROR, 3, "MOD_OOM", "arena full")
+        ), "push native diag");
+        rt.onClientTick();
+
+        String published = String.valueOf(backend.configs.get("host.diag"));
+        check(published.startsWith("[{\"severity\":\"ERROR\",\"code\":\"MOD_OOM\",\"mod_slot\":3,\"message\":\"arena full\"},"
+            + "{\"severity\":\"WARN\",\"code\":\"CLOT_MISSING\",\"mod_slot\":-1,\"message\":\"second pack\"}"),
+            "newest problem first, one per code: " + published);
+        check(!published.contains("QUIET"), "INFO entries stay in the ring: " + published);
+
+        backend.configs.remove("host.diag");
+        rt.onClientTick();
+        check(!backend.configs.containsKey("host.diag"), "an unchanged ring is not published again");
         rt.shutdown();
     }
 
@@ -3327,22 +3415,30 @@ public final class HostCoreIntegrationTest {
     }
 
     private static boolean hasDiagCode(HostDiagRing ring, String code) {
+        return findDiag(ring, code) != null;
+    }
+
+    private static HostDiagRing.Entry findDiag(HostDiagRing ring, String code) {
         List<HostDiagRing.Entry> entries = ring.snapshot();
         for (int i = 0; i < entries.size(); i++) {
             if (code.equals(entries.get(i).code())) {
-                return true;
+                return entries.get(i);
             }
         }
-        return false;
+        return null;
     }
 
     private static void expectThrows(Class<? extends Throwable> expected, String label, ThrowingRunnable r) {
+        messageOf(expected, label, r);
+    }
+
+    private static String messageOf(Class<? extends Throwable> expected, String label, ThrowingRunnable r) {
         checks++;
         try {
             r.run();
         } catch (Throwable t) {
             if (expected.isInstance(t)) {
-                return;
+                return String.valueOf(t.getMessage());
             }
             throw new AssertionError(label + ": expected " + expected.getName() + ", got " + t, t);
         }

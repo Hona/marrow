@@ -540,73 +540,132 @@ test "cli_mc_driver_auto_quit_checks_forbidden_logs_before_shutdown" {
         st1.last_logs_json = clean.clone()
         st1.logs_dirty = false
         let idx1: u64 = 0u64
-        let failed1: u64 = 0u64
-        let err1: str = ""
-        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st1, mut idx1, mut failed1, mut err1)
+        let fails1: Vec<str> = Vec.new<str>()
+        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st1, mut idx1, mut fails1)
         let reqs1: Vec<str> = md_mock_take_reqs(mock)
         assert st1.quit_sent
         assert reqs1.len() == 2u64
         assert reqs1[0u64].starts_with("GET /logs?since=0 ")
         assert reqs1[1u64].starts_with("POST /act ")
-        assert failed1 == 1u64 && idx1 == 1u64
-        assert err1.contains("forbidden_log_patterns") && err1.contains("VerifyError")
+        assert fails1.len() == 1u64 && idx1 == 1u64
+        assert fails1[0u64].contains("forbidden_log_patterns") && fails1[0u64].contains("VerifyError")
         st1.quit_exit_code = .Some(0i64)
         st1.quit_exit_ms = .Some(12u64)
         let pe_res: E2eStepResult = e2e_exec_one_step_with_http(sc, sc.assertions[0u64], idx1, ctrl, "", 1000u64, mut st1)
         assert pe_res.ok
-        assert failed1 == 1u64
+        assert fails1.len() == 1u64
 
         // 2. Clean logs on launch 1 succeed; relaunch auto-quit re-fetches launch 2 logs and catches late hit.
         md_mock_set_logs(mock, 200u32, 0i32, clean)
         let st2: E2eRunState = e2e_new_run_state("")
         let idx2: u64 = 0u64
-        let failed2: u64 = 0u64
-        let err2: str = ""
-        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st2, mut idx2, mut failed2, mut err2)
+        let fails2: Vec<str> = Vec.new<str>()
+        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st2, mut idx2, mut fails2)
         let reqs2a: Vec<str> = md_mock_take_reqs(mock)
-        assert st2.quit_sent && failed2 == 0u64 && err2.len() == 0u64
+        assert st2.quit_sent && fails2.len() == 0u64
         assert reqs2a.len() == 2u64
         // Already-quit state issues no extra HTTP requests.
-        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st2, mut idx2, mut failed2, mut err2)
+        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st2, mut idx2, mut fails2)
         assert md_mock_take_reqs(mock).len() == 0u64
         // Simulate relaunch clearing quit_sent while retaining launch 1 cached logs.
         st2.quit_sent = false
         md_mock_set_logs(mock, 200u32, 0i32, bad)
-        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st2, mut idx2, mut failed2, mut err2)
+        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st2, mut idx2, mut fails2)
         let reqs2b: Vec<str> = md_mock_take_reqs(mock)
-        assert st2.quit_sent && failed2 == 1u64
-        assert err2.contains("VerifyError")
+        assert st2.quit_sent && fails2.len() == 1u64
+        assert fails2[0u64].contains("VerifyError")
         assert reqs2b.len() == 2u64
         assert reqs2b[0u64].starts_with("GET /logs?since=0 ")
         assert reqs2b[1u64].starts_with("POST /act ")
 
-        // 3. Log fetch transport failure and HTTP 500 record failure and preserve earlier first_err while still sending quit.
+        // 3. Log fetch transport failure and HTTP 500 are recorded after earlier failures while still sending quit.
         md_mock_set_logs(mock, 200u32, -2i32, "")
         let st3: E2eRunState = e2e_new_run_state("")
         let idx3: u64 = 0u64
-        let failed3: u64 = 1u64
-        let err3: str = "earlier step failed"
-        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st3, mut idx3, mut failed3, mut err3)
-        assert st3.quit_sent && failed3 == 2u64 && err3 == "earlier step failed"
+        let fails3: Vec<str> = ["earlier step failed"]
+        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st3, mut idx3, mut fails3)
+        assert st3.quit_sent && fails3.len() == 2u64 && fails3[0u64] == "earlier step failed"
         assert md_mock_take_reqs(mock).len() == 2u64
 
         md_mock_set_logs(mock, 500u32, 0i32, "{\"error\":\"boom\"}")
         let st4: E2eRunState = e2e_new_run_state("")
         let idx4: u64 = 0u64
-        let failed4: u64 = 0u64
-        let err4: str = ""
-        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st4, mut idx4, mut failed4, mut err4)
-        assert st4.quit_sent && failed4 == 1u64 && err4.contains("HTTP 500")
+        let fails4: Vec<str> = Vec.new<str>()
+        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st4, mut idx4, mut fails4)
+        assert st4.quit_sent && fails4.len() == 1u64 && fails4[0u64].contains("HTTP 500")
         assert md_mock_take_reqs(mock).len() == 2u64
 
         // 4. Empty forbidden_log_patterns skips /logs and only sends quit.
         let st5: E2eRunState = e2e_new_run_state("")
         let idx5: u64 = 0u64
-        let failed5: u64 = 0u64
-        let err5: str = ""
-        md_auto_quit_with_http(sc_empty, ctrl, 1000u64, mut st5, mut idx5, mut failed5, mut err5)
+        let fails5: Vec<str> = Vec.new<str>()
+        md_auto_quit_with_http(sc_empty, ctrl, 1000u64, mut st5, mut idx5, mut fails5)
         let reqs5: Vec<str> = md_mock_take_reqs(mock)
-        assert st5.quit_sent && failed5 == 0u64 && reqs5.len() == 1u64
+        assert st5.quit_sent && fails5.len() == 0u64 && reqs5.len() == 1u64
         assert reqs5[0u64].starts_with("POST /act ")
     }
+}
+
+priv layer MdMockLoadingWorld(polls: std.sync.Shared<std.sync.Mutex<u64>>, loaded_after: u64): E2eRawHttp {
+    fn exchange(_port: u32, _req: [u8], mut resp_out: [u8], _timeout_ms: u32) -> i32 {
+        let n: u64 = std.sync.Shared.with_mutex(polls) { mut p =>
+            p += 1u64
+            p
+        }
+        let body: str = if n > loaded_after { "{\"in_world\":true}" } else { "{\"in_world\":false}" }
+        md_mock_write_resp(200u32, body, mut resp_out)
+    }
+}
+
+test "cli_mc_driver_waits_for_the_world_before_scenario_steps" {
+    let ctrl: ControlInfo = ControlInfo { port: 18081u32, token: "test-token-123456" }
+    let polls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move polls)
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let self_pid: u64 = std.sys.Process.pid().to_u64()
+        provide { MdMockLoadingWorld(polls, 2u64) } {
+            assert md_wait_for_world(self_pid, ctrl, 30u32) is .Ok(_)
+        }
+        assert std.sync.Shared.with_mutex(polls) { mut p => p } == 3u64
+        provide { MdMockLoadingWorld(polls, std.u64.MAX) } {
+            assert md_wait_for_world(self_pid, ctrl, 1u32) is .Err(_)
+        }
+    }
+}
+
+test "cli_mc_driver_summary_names_every_failed_step" {
+    let sc_doc: str = """
+    {
+      "id": "two_waits",
+      "mc_versions": ["26.1.2"],
+      "steps": [
+        {"method": "POST", "path": "/wait", "body": {
+          "tree_has": "mod:a/first"
+        }},
+        {"method": "POST", "path": "/wait", "body": {"tree_has": "mod:a/second"}}
+      ],
+      "assertions": []
+    }
+    """
+    let sc: E2eScenario = match parse_e2e_scenario_json(sc_doc) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    let failures: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < sc.steps.len() {
+        failures.push(md_step_failure(sc.steps[i], E2eStepResult {
+            index: 40u64 + i,
+            kind: "wait",
+            label: sc.steps[i].label.clone(),
+            ok: false,
+            status: 408u32,
+            elapsed_ms: 5000u64,
+            detail: "expected HTTP 200, got 408",
+        }))
+        i += 1u64
+    }
+    let summary: str = md_checks_summary(7u64, failures.view_of())
+    assert summary.starts_with("7 passed, 2 failed: #40 ") && !summary.contains("\n")
+    assert summary.contains("mod:a/first") && summary.contains("; #41 ") && summary.contains("mod:a/second")
 }

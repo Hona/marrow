@@ -378,6 +378,13 @@ test "cli_mcp_protocol_framing" {
         .Err { .. } => assert false,
     }
     assert build_dev_reload_payload(0u32, "../escape.dll") is .Err { .. }
+
+    // marrow dev finds the slot of a mod by its id.
+    let bench: str = "{\"fps\":60,\"mods\":[{\"slot\":0,\"id\":\"coords\"},{\"slot\":1,\"id\":\"vitals\",\"enabled\":false}],\"frame_ns\":[]}"
+    assert find_mod_slot(bench, "coords") == .Some(0u32)
+    assert find_mod_slot(bench, "vitals") == .Some(1u32)
+    assert find_mod_slot(bench, "ember") is .None
+    assert find_mod_slot("not json", "coords") is .None
 }
 
 test "cli_dag_check_repo_tier_table" {

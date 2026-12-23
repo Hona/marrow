@@ -960,22 +960,11 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
         })
     }
 
-    // 4. marrow.dll / .dylib / .so presence
-    let lib_name: str = "marrow${ext}"
+    // 4. Marrow runtime library presence
+    let lib_name: str = runtime_lib_name()
     let lib_cands: Vec<str> = doctor_artifact_cands(game_dir, lib_name)
     lib_cands.push(pjoin("packages/runtime/build", lib_name))
     lib_cands.push(pjoin("packages/runtime", lib_name))
-    if !is_win() {
-        let unix_lib: str = "libmarrow${ext}"
-        let uc: Vec<str> = doctor_artifact_cands(game_dir, unix_lib)
-        let ui: u64 = 0u64
-        while ui < uc.len() {
-            lib_cands.push(uc[ui].clone())
-            ui += 1u64
-        }
-        lib_cands.push(pjoin("packages/runtime/build", unix_lib))
-        lib_cands.push(pjoin("packages/runtime", unix_lib))
-    }
     match find_first_existing(lib_cands) {
         .Some(found) => {
             let sz: u64 = fs_file_size(found)
@@ -1650,7 +1639,7 @@ test "cmd_doctor_reports_core_artifacts_mvmap_sdk_and_ffmpeg" {
     let mdir: str = pjoin(gd, "marrow")
     assert fs_write_text(pjoin(mdir, PRISM_AGENT_CORE_JAR), "PK-agent")
     assert fs_write_text(pjoin(mdir, PRISM_BRIDGE_CORE_JAR), "PK-bridge")
-    assert fs_write_text(pjoin(mdir, "marrow${cdylib_ext()}"), "MZ-dll")
+    assert fs_write_text(pjoin(mdir, runtime_lib_name()), "MZ-dll")
     assert fs_write_text(pjoin(mdir, "1.21.1.mvmap"), "MVMAP")
 
     let mv: Vec<str> = doc_collect_mvmaps(gd)
@@ -1690,6 +1679,7 @@ test "cmd_doctor_reports_core_artifacts_mvmap_sdk_and_ffmpeg" {
         assert js.contains("1.21.1.mvmap")
         assert js.contains("marrow-agent-core.jar")
         assert js.contains("marrow-bridge-core.jar")
+        assert js.contains("${runtime_lib_name()} (6 B)")
 
         let _ = cmd_doctor(["doctor", "--game-dir", gd])
         let txt: str = install_capture_take(out_buf)

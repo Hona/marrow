@@ -221,7 +221,7 @@ Marrow uses one canonical 64-bit default seed across headless arenas, capture pl
 
 | Category | `POST /act` `type` Discriminants & Payload Fields (`27` Total) |
 |---|---|
-| **Core (12, unchanged)** | `key {code, action}`, `click {id}`, `slider {id, value}`, `text {id, value}`, `toggle {id, checked?}`, `pack {index, instant?}`, `knob {name, value}`, `cmd {text}`, `clock {mode?, steps?}`, `mod_reload {slot, path}`, `mod_toggle {slot, enabled}`, `quit {}` |
+| **Core (12, unchanged)** | `key {code, action}`, `click {id}`, `slider {id, value}`, `text {id, value}`, `toggle {id, checked?}`, `pack {index, instant?}`, `knob {name, value}`, `cmd {text}`, `clock {mode?, steps?}`, `mod_reload {slot, path?}` (answers once the reload is done: `200 {ok, slot, message}` or `409 {ok, slot, error}`), `mod_toggle {slot, enabled}`, `quit {}` |
 | **UI & Containers (3)** | `hover {id, hold_ms?}`, `slot_click {id, button, shift?, hotbar?}`, `scroll {id?, dx?, dy}` |
 | **World & Portals (5)** | `place_block {dim?, x, y, z, id, facing?}`, `break_block {dim?, x, y, z, drop?}`, `interact_block {dim?, x, y, z, face, hand?, sneak?}`, `teleport {dim?, x, y, z, yaw?, pitch?}`, `ignite_portal {dim?, x, y, z, igniter?}` |
 | **Gear, Entities & Combat (7)** | `give_item {id, count?, meta_id?, aux_val?}`, `equip_item {entity?, slot, id, count?, meta_id?, aux_val?}`, `spawn_entity {id, dim?, x, y, z, yaw?, meta_id?}`, `attack_entity {attacker?, target}`, `use_item {phase, hand?, ticks?}`, `damage_entity {target?, damage_type, amount, attacker?}`, `roll_loot {table, seed, looting?, fortune?, silk?}` |

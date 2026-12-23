@@ -662,31 +662,6 @@ priv fn eb_has_nul(s: str) -> bool {
     false
 }
 
-priv fn eb_arch_name() -> str needs { std.sys.Env } {
-    if is_win() {
-        let raw: str = std.sys.Env.var("PROCESSOR_ARCHITEW6432")
-            ?? (std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? "")
-        let low: str = ascii_lower_str(raw.trim())
-        if low == "arm64" || low == "aarch64" {
-            return "arm64"
-        } else if low == "x86" || low == "i386" || low == "i686" {
-            return "ia32"
-        }
-        return "x64"
-    }
-    let host_type: str = ascii_lower_str((std.sys.Env.var("HOSTTYPE") ?? "").trim())
-    if is_macos() {
-        if host_type == "x86_64" || host_type == "amd64" {
-            return "x64"
-        }
-        return "arm64"
-    }
-    if host_type == "aarch64" || host_type == "arm64" {
-        return "arm64"
-    }
-    "x64"
-}
-
 priv fn eb_default_prism_root() -> str needs { std.sys.Env, std.sys.Fs } {
     let env_prism: str = std.sys.Env.var("PRISM_ROOT") ?? ""
     if env_prism.len() > 0u64 {
@@ -722,7 +697,7 @@ priv fn eb_find_workspace_ancestor(start_dir: str) -> Option<str> needs { std.sy
     .None
 }
 
-priv fn eb_to_display_path(p: str) -> str needs { std.sys.Env } {
+priv fn eb_to_display_path(p: str) -> str {
     if !is_win() {
         return p.clone()
     }
@@ -784,7 +759,7 @@ priv fn eb_split_posix_segs(p: str) -> Vec<str> {
     out
 }
 
-priv fn eb_rel_posix(base: str, target: str) -> str needs { std.sys.Env } {
+priv fn eb_rel_posix(base: str, target: str) -> str {
     let nb: str = eb_norm_lexical(base)
     let nt: str = eb_norm_lexical(target)
     if nb == nt {
@@ -834,7 +809,7 @@ priv fn eb_rel_posix(base: str, target: str) -> str needs { std.sys.Env } {
     bytes_to_str_lossy(b)
 }
 
-priv fn eb_is_path_inside(root: str, candidate: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+priv fn eb_is_path_inside(root: str, candidate: str) -> bool needs { std.sys.Fs } {
     if eb_has_nul(root) || eb_has_nul(candidate) {
         return false
     }
@@ -941,7 +916,7 @@ priv fn eb_set_base_meta(mut o: EbObj, receipt_type: str, generated_at: str) nee
     eb_obj_set_str(mut o, "generator", "marrow extract-baselines")
     let host: EbObj = eb_obj_new()
     eb_obj_set_str(mut host, "platform", platform_name())
-    eb_obj_set_str(mut host, "arch", eb_arch_name())
+    eb_obj_set_str(mut host, "arch", host_cpu().receipt_name())
     eb_obj_set_str(mut host, "cli_version", CLI_VERSION)
     eb_obj_set(mut o, "host", eb_obj_encode(host))
 }
@@ -949,7 +924,7 @@ priv fn eb_set_base_meta(mut o: EbObj, receipt_type: str, generated_at: str) nee
 priv fn eb_base_meta_host_raw() -> str needs { std.sys.Env } {
     let host: EbObj = eb_obj_new()
     eb_obj_set_str(mut host, "platform", platform_name())
-    eb_obj_set_str(mut host, "arch", eb_arch_name())
+    eb_obj_set_str(mut host, "arch", host_cpu().receipt_name())
     eb_obj_set_str(mut host, "cli_version", CLI_VERSION)
     eb_obj_encode(host)
 }
@@ -2831,7 +2806,7 @@ priv struct EbMetaLibs {
 priv fn eb_measure_meta_libraries(
     prism_root: str,
     meta_rel: str,
-) -> Option<EbMetaLibs> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+) -> Option<EbMetaLibs> needs { std.sys.Fs, std.sys.Stdio } {
     let meta_path: str = pjoin(pjoin(prism_root, "meta"), meta_rel)
     let .Some(meta) = eb_read_json_if_exists(meta_path) else {
         return .None
@@ -3988,7 +3963,7 @@ priv fn eb_write_receipt_file(
     out_dir: str,
     name: str,
     raw_json: str,
-) -> Result<ExtractedReceiptFile, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+) -> Result<ExtractedReceiptFile, str> needs { std.sys.Fs, std.sys.Stdio } {
     let text: str = match eb_format_pretty_json(raw_json) {
         .Ok { value } => move value,
         .Err { error } => return .Err("Cannot format ${name}: ${error}"),

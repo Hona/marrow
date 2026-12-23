@@ -158,7 +158,7 @@ priv fn parity_push_opt_nonempty_str(mut b: std.bytes.Bytes, s: str) {
     }
 }
 
-priv fn parity_paths_equal(a: str, b: str) -> bool needs { std.sys.Env } {
+priv fn parity_paths_equal(a: str, b: str) -> bool {
     let na: str = normalize_posix_path(a)
     let nb: str = normalize_posix_path(b)
     if is_win() {
@@ -168,7 +168,7 @@ priv fn parity_paths_equal(a: str, b: str) -> bool needs { std.sys.Env } {
     }
 }
 
-priv fn parity_path_is_ancestor_or_same(ancestor: str, candidate: str) -> bool needs { std.sys.Env } {
+priv fn parity_path_is_ancestor_or_same(ancestor: str, candidate: str) -> bool {
     let na: str = normalize_posix_path(ancestor)
     let nc: str = normalize_posix_path(candidate)
     let ka: str = if is_win() { prim.ascii_to_lower(na) } else { na }
@@ -176,7 +176,7 @@ priv fn parity_path_is_ancestor_or_same(ancestor: str, candidate: str) -> bool n
     rel_dir_from_root(kc, ka) is .Some { .. }
 }
 
-priv fn parity_resolve_clean_path(p: str) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn parity_resolve_clean_path(p: str) -> str needs { std.sys.Fs } {
     let resolved: str = resolve_abs_path(p)
     let norm: str = normalize_posix_path(resolved)
     let stripped: str = if is_win() && norm.starts_with("//?/") && norm.len() >= 6u64 {
@@ -192,7 +192,7 @@ priv fn parity_resolve_clean_path(p: str) -> str needs { std.sys.Fs, std.sys.Env
     normalize_posix_path(std.path.normalize(for_norm))
 }
 
-priv fn parity_paths_overlap(a: str, b: str) -> bool needs { std.sys.Env } {
+priv fn parity_paths_overlap(a: str, b: str) -> bool {
     parity_path_is_ancestor_or_same(a, b) || parity_path_is_ancestor_or_same(b, a)
 }
 
@@ -208,7 +208,7 @@ priv fn parity_check_diff_target(
     diff_dir: str,
     abs_diff: str,
     rel_diff: str,
-) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<(), str> needs { std.sys.Fs } {
     if !is_confined_rel_file_path(rel_diff) {
         return .Err("refusing invalid diff output path: ${rel_diff}")
     }
@@ -1325,7 +1325,7 @@ priv fn sdk_is_regular_file(path: str) -> bool needs { std.sys.Fs } {
 
 /// Copies the default Marrow SDK (`sdk_stage_rel_dirs()`, `kit_vanilla`, and its transitive dependencies)
 /// from `from_root` into `dest_dir`, writing `workspace.blood` and `sdk_manifest.json`.
-pub fn install_sdk_packages(from_root: str, dest_dir: str) -> Result<SdkInstallSummary, str> needs { std.sys.Fs, std.sys.Env } {
+pub fn install_sdk_packages(from_root: str, dest_dir: str) -> Result<SdkInstallSummary, str> needs { std.sys.Fs } {
     install_sdk_packages_with_opts(from_root, dest_dir, false)
 }
 
@@ -1339,7 +1339,7 @@ pub fn install_sdk_packages_with_opts(
     from_root: str,
     dest_dir: str,
     full: bool,
-) -> Result<SdkInstallSummary, str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<SdkInstallSummary, str> needs { std.sys.Fs } {
     if !is_sdk_root(from_root) {
         return .Err("invalid SDK source '${from_root}': expected packages/sdk/package.blood and packages/core/prim/package.blood")
     }
@@ -1765,7 +1765,7 @@ pub fn run_snapshot(
     diff_dir: str,
     update: bool,
     max_mae: f64,
-) -> Result<SnapshotReport, str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<SnapshotReport, str> needs { std.sys.Fs } {
     if !fs_is_dir(actual_dir) {
         return .Err("--actual directory does not exist: ${actual_dir}")
     }
@@ -2047,7 +2047,7 @@ priv fn format_snapshot_text(rep: SnapshotReport) -> str {
 }
 
 /// Runs `marrow snapshot` to compare or update a golden PNG snapshot directory.
-pub fn cmd_snapshot(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+pub fn cmd_snapshot(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let opts: SnapshotOptions = match parse_snapshot_args(args) {
         .Ok(v) => move v,
         .Err(msg) => {

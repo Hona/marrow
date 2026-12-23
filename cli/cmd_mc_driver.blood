@@ -779,32 +779,13 @@ pub fn mc_driver_parse_scenario_lifecycle(
 // 4. Discovery & PrismLauncher launch plan resolution
 // ---------------------------------------------------------------------------
 
-priv fn md_host_arch() -> launcher.ArchKind needs { std.sys.Env } {
-    if eb_arch_name() == "arm64" {
-        .Arm64
-    } else {
-        .X64
-    }
-}
-
-priv fn md_native_lib_filename() -> str {
-    let os: u8 = std.os.target_os()
-    if os == 2u8 {
-        "marrow.dll"
-    } else if os == 1u8 {
-        "libmarrow.dylib"
-    } else {
-        "libmarrow.so"
-    }
-}
-
 /// Locates the Marrow runtime shared library (`marrow.dll`, `libmarrow.dylib`, or
 /// `libmarrow.so`), preferring `explicit` when non-empty.
 pub fn mc_driver_find_dll(explicit: str, repo_root: str) -> str needs { std.sys.Fs } {
     if explicit.len() > 0u64 {
         return resolve_abs_path(explicit)
     }
-    let name: str = md_native_lib_filename()
+    let name: str = runtime_lib_name()
     let cands: Vec<str> = [
         pjoin(pjoin(repo_root, "dist"), name),
         pjoin(pjoin(pjoin(repo_root, "packages"), "runtime"), pjoin("build", name)),
@@ -818,7 +799,7 @@ pub fn mc_driver_find_dll(explicit: str, repo_root: str) -> str needs { std.sys.
     }
 }
 
-priv fn md_prefer_javaw(java_exe: str, headless: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn md_prefer_javaw(java_exe: str, headless: bool) -> str needs { std.sys.Fs } {
     if !headless || !is_win() || java_exe.len() == 0u64 {
         return java_exe.clone()
     }
@@ -844,7 +825,7 @@ priv fn md_prefer_javaw(java_exe: str, headless: bool) -> str needs { std.sys.En
 /// Locates an appropriate Java executable for `version` (JRE 8 for `1.7.10`, JDK 25
 /// otherwise). Returns `(path, found_on_disk)`.
 pub fn mc_driver_find_java(version: str, prism_root: str, explicit: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env } {
-    let os: launcher.OsKind = lp_host_os()
+    let os: launcher.OsKind = host_os()
     let exe_name: str = if os is .Windows { "java.exe" } else { "java" }
     let cands: Vec<str> = Vec.new<str>()
     if explicit.len() > 0u64 {
@@ -987,8 +968,8 @@ pub fn mc_driver_resolve_launch_plan(
     let repo_root: str = target.repo_root.clone()
     let game_dir: str = target.game_dir.clone()
     let world_name: str = target.world_name.clone()
-    let os: launcher.OsKind = lp_host_os()
-    let arch: launcher.ArchKind = md_host_arch()
+    let os: launcher.OsKind = host_os()
+    let arch: launcher.ArchKind = host_cpu().launcher_arch()
     let is_1710: bool = launcher.is_mc_1_7_10(version)
     let prism_root: str = md_resolve_prism_root(opts.prism_dir, os)
     let libs_dir: str = lp_join_os(prism_root, "libraries", os)
@@ -1265,11 +1246,11 @@ priv fn md_build_spawn_env(audio_env: Vec<launcher.EnvVar>) -> Vec<str> needs { 
     bab_env_entries_to_kv_strs(entries)
 }
 
-priv fn md_kill_process_tree(cpid: u64, self_pid: u64) needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+priv fn md_kill_process_tree(cpid: u64, self_pid: u64) needs { std.sys.Clock, std.sys.Process } {
     if cpid == 0u64 || cpid == self_pid {
         return
     }
-    let os: launcher.OsKind = lp_host_os()
+    let os: launcher.OsKind = host_os()
     if os is .Windows {
         let cmd: Vec<str> = mc_driver_kill_tree_command(cpid, os, true)
         let _r: CmdResult = run_cmd_capture(cmd[0u64].clone(), [cmd[1u64].clone(), cmd[2u64].clone(), cmd[3u64].clone(), cmd[4u64].clone()], "")
@@ -1305,7 +1286,7 @@ priv fn md_wait_or_kill_child(
     move child: std.sys.PipeChild,
     self_pid: u64,
     wait_ms: u64,
-) -> (Option<i64>, u64) needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+) -> (Option<i64>, u64) needs { std.sys.Clock, std.sys.Process } {
     let t0: u64 = std.sys.Clock.now()
     let deadline: u64 = t0 + wait_ms * 1_000_000u64
     let cpid: u64 = child.pid().to_u64()
@@ -1380,7 +1361,7 @@ priv fn md_wait_for_control(
     cpid: u64,
     game_dir: str,
     timeout_sec: u32,
-) -> Result<ControlInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+) -> Result<ControlInfo, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let ctrl_path: str = control_json_path(game_dir)
     let deadline: u64 = std.sys.Clock.now() + timeout_sec.to_u64() * 1_000_000_000u64
     while std.sys.Clock.now() < deadline {
@@ -1401,12 +1382,64 @@ priv fn md_wait_for_control(
     .Err("timed out after ${timeout_sec}s waiting for ${ctrl_path}")
 }
 
+/// Polls `/state` until the player is in the world. World actions sent earlier are accepted
+/// and then dropped, because there is no server to run them yet.
+priv fn md_wait_for_world(
+    cpid: u64,
+    ctrl: ControlInfo,
+    timeout_sec: u32,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Clock, std.sys.Process, E2eRawHttp } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_sec.to_u64() * 1_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if !bab_pid_is_alive(cpid) {
+            return .Err("Minecraft exited early while loading the world")
+        }
+        let state: Result<(HttpResp, str), str> = e2e_http_send(
+            E2eHttpRequest {
+                port: ctrl.port,
+                token: ctrl.token.clone(),
+                method: "GET",
+                path: "/state",
+                body: "",
+                origin: "",
+            },
+            MC_DRIVER_HTTP_TEXT_MAX,
+            5000u32,
+        )
+        if state is .Ok((resp, _)) {
+            if resp.status == 200u32
+                && eb_json_field_bool(slice_to_str_lossy(resp.body.view_of()), "in_world") == .Some(true)
+            {
+                return .Ok(())
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(MC_DRIVER_POLL_MS))
+    }
+    .Err("timed out after ${timeout_sec}s waiting for the world to load")
+}
+
+/// Waits until a scenario may send its first step: the control server answers and, when the
+/// launch opens a world, the player is in it.
+priv fn md_wait_for_scenario_start(
+    plan: McDriverLaunchSpec,
+    cpid: u64,
+    timeout_sec: u32,
+) -> Result<ControlInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    let ctrl: ControlInfo = md_wait_for_control(cpid, plan.game_dir, timeout_sec)?
+    if str_vec_contains(plan.game_args, "--quickPlaySingleplayer") {
+        provide { E2eSysRawHttp } {
+            md_wait_for_world(cpid, ctrl, timeout_sec)
+        }?
+    }
+    .Ok(move ctrl)
+}
+
 priv fn md_wait_for_splash(
     cpid: u64,
     ctrl: ControlInfo,
     stdout_log: str,
     timeout_sec: u32,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
     let deadline: u64 = std.sys.Clock.now() + timeout_sec.to_u64() * 1_000_000_000u64
     while std.sys.Clock.now() < deadline {
         if !bab_pid_is_alive(cpid) {
@@ -1781,8 +1814,7 @@ priv fn md_auto_quit_with_http(
     timeout_ms: u64,
     mut st: E2eRunState,
     mut idx: u64,
-    mut failed: u64,
-    mut first_err: str,
+    mut failures: Vec<str>,
 ) needs { E2eRawHttp } {
     if st.quit_sent {
         return
@@ -1790,10 +1822,7 @@ priv fn md_auto_quit_with_http(
     if sc.forbidden_log_patterns.len() > 0u64 {
         let ltimeout: u32 = e2e_effective_timeout_ms(0u64, sc.timeout_ms, timeout_ms)
         if e2e_check_forbidden_logs_before_quit(ctrl, ltimeout, sc.forbidden_log_patterns.view_of(), mut st) is .Err(msg) {
-            failed += 1u64
-            if first_err.len() == 0u64 {
-                first_err = "forbidden_log_patterns: ${msg}"
-            }
+            failures.push("forbidden_log_patterns: ${msg}")
             idx += 1u64
         }
     }
@@ -1818,12 +1847,31 @@ priv fn md_auto_quit(
     timeout_ms: u64,
     mut st: E2eRunState,
     mut idx: u64,
-    mut failed: u64,
-    mut first_err: str,
+    mut failures: Vec<str>,
 ) needs { sys.SysC } {
     provide { E2eSysRawHttp } {
-        md_auto_quit_with_http(sc, ctrl, timeout_ms, mut st, mut idx, mut failed, mut first_err)
+        md_auto_quit_with_http(sc, ctrl, timeout_ms, mut st, mut idx, mut failures)
     }
+}
+
+priv fn md_step_failure(step: E2eStep, r: E2eStepResult) -> str {
+    let request: str = ""
+    for line in doc_split_lines(step.body_json) {
+        request = "${request} ${line.trim()}"
+    }
+    "#${r.index} ${r.label}${request}: ${r.detail}"
+}
+
+priv fn md_checks_summary(passed: u64, failures: [str]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + failures.len() * 96u64)
+    b.push_str("${passed} passed, ${failures.len()} failed")
+    let i: u64 = 0u64
+    while i < failures.len() {
+        b.push_str(if i == 0u64 { ": " } else { "; " })
+        b.push_str(failures[i])
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
 }
 
 priv fn md_exec_step_list(
@@ -1835,8 +1883,7 @@ priv fn md_exec_step_list(
     mut st: E2eRunState,
     mut idx: u64,
     mut passed: u64,
-    mut failed: u64,
-    mut first_err: str,
+    mut failures: Vec<str>,
 ) needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
     let i: u64 = 0u64
     while i < steps.len() {
@@ -1844,10 +1891,7 @@ priv fn md_exec_step_list(
         if r.ok {
             passed += 1u64
         } else {
-            failed += 1u64
-            if first_err.len() == 0u64 {
-                first_err = "${r.label}: ${r.detail}"
-            }
+            failures.push(md_step_failure(steps[i], r))
         }
         idx += 1u64
         i += 1u64
@@ -1884,7 +1928,7 @@ priv fn md_run_scenario_live(
             return rows
         },
     }
-    let ctrl1: ControlInfo = match md_wait_for_control(child1.pid().to_u64(), plan.game_dir, opts.timeout_sec) {
+    let ctrl1: ControlInfo = match md_wait_for_scenario_start(plan, child1.pid().to_u64(), opts.timeout_sec) {
         .Ok(c) => move c,
         .Err(msg) => {
             let (rc_opt, _e) = md_wait_or_kill_child(move child1, self_pid, 1000u64)
@@ -1911,26 +1955,22 @@ priv fn md_run_scenario_live(
     let st: E2eRunState = e2e_new_run_state(plan.game_dir)
     let idx: u64 = 0u64
     let passed: u64 = 0u64
-    let failed: u64 = 0u64
-    let first_err: str = ""
+    let failures: Vec<str> = Vec.new<str>()
 
-    md_exec_step_list(sc, extra.preamble.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failed, mut first_err)
-    md_exec_step_list(sc, sc.steps.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failed, mut first_err)
+    md_exec_step_list(sc, extra.preamble.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures)
+    md_exec_step_list(sc, sc.steps.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures)
 
     if !st.quit_sent {
-        md_auto_quit(sc, ctrl1, timeout_ms, mut st, mut idx, mut failed, mut first_err)
+        md_auto_quit(sc, ctrl1, timeout_ms, mut st, mut idx, mut failures)
     }
     let (exit1, exit1_ms) = md_wait_or_kill_child(move child1, self_pid, MC_DRIVER_QUIT_WAIT_MS)
     st.quit_exit_code = exit1
     st.quit_exit_ms = .Some(exit1_ms)
     if exit1 != .Some(0i64) {
-        failed += 1u64
-        if first_err.len() == 0u64 {
-            first_err = match exit1 {
-                .Some(c) => "launch_1 exited with code ${c}",
-                .None => "launch_1 did not exit cleanly; killed process tree",
-            }
-        }
+        failures.push(match exit1 {
+            .Some(c) => "launch_1 exited with code ${c}",
+            .None => "launch_1 did not exit cleanly; killed process tree",
+        })
     }
 
     if needs_relaunch && exit1 == .Some(0i64) {
@@ -1939,10 +1979,7 @@ priv fn md_run_scenario_live(
             let rel_msav: str = extra.relaunch.expected_msav_files[mi].clone()
             match eval_e2e_msav_exists(plan.game_dir, rel_msav, true) {
                 .Ok(_) => { passed += 1u64 },
-                .Err(msg) => {
-                    failed += 1u64
-                    if first_err.len() == 0u64 { first_err = move msg }
-                },
+                .Err(msg) => { failures.push(move msg) },
             }
             mi += 1u64
         }
@@ -1951,48 +1988,44 @@ priv fn md_run_scenario_live(
         let child2_res: Result<std.sys.PipeChild, str> = md_spawn_minecraft(plan, pjoin(plan.game_dir, "stdout_relaunch.log"), pjoin(plan.game_dir, "stderr_relaunch.log"))
         match move child2_res {
             .Ok(child2) => {
-                match md_wait_for_control(child2.pid().to_u64(), plan.game_dir, opts.timeout_sec) {
+                match md_wait_for_scenario_start(plan, child2.pid().to_u64(), opts.timeout_sec) {
                     .Ok(ctrl2) => {
-                        md_exec_step_list(sc, extra.reload_steps.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failed, mut first_err)
+                        md_exec_step_list(sc, extra.reload_steps.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures)
                         if !st.quit_sent {
-                            md_auto_quit(sc, ctrl2, timeout_ms, mut st, mut idx, mut failed, mut first_err)
+                            md_auto_quit(sc, ctrl2, timeout_ms, mut st, mut idx, mut failures)
                         }
                         let (exit2, exit2_ms) = md_wait_or_kill_child(move child2, self_pid, MC_DRIVER_QUIT_WAIT_MS)
                         st.quit_exit_code = exit2
                         st.quit_exit_ms = .Some(exit2_ms)
                         if exit2 != .Some(0i64) {
-                            failed += 1u64
-                            if first_err.len() == 0u64 {
-                                first_err = match exit2 {
-                                    .Some(c) => "launch_2 exited with code ${c}",
-                                    .None => "launch_2 did not exit cleanly; killed process tree",
-                                }
-                            }
+                            failures.push(match exit2 {
+                                .Some(c) => "launch_2 exited with code ${c}",
+                                .None => "launch_2 did not exit cleanly; killed process tree",
+                            })
                         }
-                        md_exec_step_list(sc, sc.assertions.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failed, mut first_err)
+                        md_exec_step_list(sc, sc.assertions.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures)
                     },
                     .Err(msg) => {
                         let _w2: (Option<i64>, u64) = md_wait_or_kill_child(move child2, self_pid, 1000u64)
-                        failed += 1u64
-                        if first_err.len() == 0u64 { first_err = "relaunch: ${msg}" }
+                        failures.push("relaunch: ${msg}")
                     },
                 }
             },
             .Err(msg) => {
-                failed += 1u64
-                if first_err.len() == 0u64 { first_err = "relaunch: ${msg}" }
+                failures.push("relaunch: ${msg}")
             },
         }
     } else {
-        md_exec_step_list(sc, sc.assertions.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failed, mut first_err)
+        md_exec_step_list(sc, sc.assertions.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures)
     }
 
-    let detail: str = if failed == 0u64 {
+    let ok: bool = failures.len() == 0u64
+    let detail: str = if ok {
         "${passed}/${passed} checks passed (relaunch=${needs_relaunch})"
     } else {
-        "${passed} passed, ${failed} failed: ${first_err}"
+        md_checks_summary(passed, failures.view_of())
     }
-    rows.push(md_row(plan.version, sc.id, if failed == 0u64 { "pass" } else { "fail" }, e2e_elapsed_ms(t0, std.sys.Clock.now()), detail))
+    rows.push(md_row(plan.version, sc.id, if ok { "pass" } else { "fail" }, e2e_elapsed_ms(t0, std.sys.Clock.now()), detail))
     rows
 }
 

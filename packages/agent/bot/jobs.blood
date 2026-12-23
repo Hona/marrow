@@ -284,6 +284,7 @@ priv struct BotJob {
     pub wp_start: u32
     pub wp_len: u32
     pub hotbar_slot: i8
+    pub aimed: bool
 }
 
 priv fn idle_job() -> BotJob {
@@ -316,6 +317,7 @@ priv fn idle_job() -> BotJob {
         wp_start: 0u32
         wp_len: 0u32
         hotbar_slot: HOTBAR_UNCHANGED
+        aimed: false
     }
 }
 
@@ -745,6 +747,7 @@ priv fn clone_job(j: BotJob) -> BotJob {
         wp_start: j.wp_start
         wp_len: j.wp_len
         hotbar_slot: j.hotbar_slot
+        aimed: j.aimed
     }
 }
 
@@ -1395,6 +1398,20 @@ priv fn step_goto(mut b: BotController, pose: BotPose, tick: u64) -> VirtualInpu
     )
 }
 
+/// Turns the player toward `(hx, hy, hz)`. The host picks the block or entity under the crosshair
+/// before it applies new angles, so the first tick of a job only turns; `b.active.aimed` tells
+/// the caller that the target has been picked and a button may be pressed.
+priv fn aim_before_press(mut b: BotController, pose: BotPose, hx: f64, hy: f64, hz: f64) -> (VirtualInput, bool) {
+    let (tyaw, tpitch): (f32, f32) = aim_angles(pose.x, pose.eye_y, pose.z, hx, hy, hz)
+    let vi: VirtualInput = VirtualInput.zero()
+    vi.set_angles = true
+    vi.yaw = tyaw
+    vi.pitch = tpitch
+    let may_press: bool = b.active.aimed
+    b.active.aimed = true
+    (vi, may_press)
+}
+
 priv fn step_active_once(
     mut b: BotController,
     pose: BotPose,
@@ -1499,6 +1516,18 @@ priv fn step_active_once(
         return step_goto(mut b, pose, tick)
     }
     if kind == .Dig {
+        let (hx, hy, hz): (f64, f64, f64) = face_hit_point(
+            b.active.bx,
+            b.active.by,
+            b.active.bz,
+            b.active.face,
+            0.5f32,
+            0.5f32,
+        )
+        let (vi, may_press): (VirtualInput, bool) = aim_before_press(mut b, pose, hx, hy, hz)
+        if !may_press {
+            return vi
+        }
         b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
         if target_block_broken {
             finish_active(mut b, .Succeeded, "broken", tick)
@@ -1509,19 +1538,6 @@ priv fn step_active_once(
             finish_active(mut b, .TimedOut, "timeout", tick)
             return VirtualInput.zero()
         }
-        let (hx, hy, hz): (f64, f64, f64) = face_hit_point(
-            b.active.bx,
-            b.active.by,
-            b.active.bz,
-            b.active.face,
-            0.5f32,
-            0.5f32,
-        )
-        let (tyaw, tpitch): (f32, f32) = aim_angles(pose.x, pose.eye_y, pose.z, hx, hy, hz)
-        let vi: VirtualInput = VirtualInput.zero()
-        vi.set_angles = true
-        vi.yaw = tyaw
-        vi.pitch = tpitch
         vi.attack_hold = true
         return vi
     }
@@ -1534,16 +1550,15 @@ priv fn step_active_once(
             b.active.u,
             b.active.v,
         )
-        let (tyaw, tpitch): (f32, f32) = aim_angles(pose.x, pose.eye_y, pose.z, hx, hy, hz)
-        let vi: VirtualInput = VirtualInput.zero()
-        vi.set_angles = true
-        vi.yaw = tyaw
-        vi.pitch = tpitch
-        vi.use_hold = true
+        let (vi, may_press): (VirtualInput, bool) = aim_before_press(mut b, pose, hx, hy, hz)
         vi.sneak = b.active.sneak
         if kind == .Place {
             vi.hotbar_slot = b.active.hotbar_slot
         }
+        if !may_press {
+            return vi
+        }
+        vi.use_hold = true
         b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
         finish_active(mut b, .Succeeded, "ok", tick)
         return vi
@@ -1554,18 +1569,16 @@ priv fn step_active_once(
             finish_active(mut b, .Failed, "invalid_target", tick)
             return VirtualInput.zero()
         }
-        let (tyaw, tpitch): (f32, f32) = aim_angles(
-            pose.x,
-            pose.eye_y,
-            pose.z,
+        let (vi, may_press): (VirtualInput, bool) = aim_before_press(
+            mut b,
+            pose,
             b.active.tx,
             b.active.ty,
             b.active.tz,
         )
-        let vi: VirtualInput = VirtualInput.zero()
-        vi.set_angles = true
-        vi.yaw = tyaw
-        vi.pitch = tpitch
+        if !may_press {
+            return vi
+        }
         vi.attack_hold = true
         b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
         if b.active.elapsed_ticks >= b.active.duration_ticks {

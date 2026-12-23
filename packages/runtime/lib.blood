@@ -15,6 +15,7 @@ priv const CFG_SHADER_MSFU_HEX: str = "shader.msfu_hex"
 priv const CFG_SHADER_BLOCK_STATES_REGION: str = "shader.block_states_region"
 priv const SHADER_BLOCK_STATES_REGION_MAX_BYTES: u64 = 16_777_216u64
 priv const CFG_BLOODSTREAM_GEOM_DRAWN: str = "bloodstream.geom_drawn"
+priv const CFG_HOST_DIAG: str = "host.diag"
 priv const CFG_GL_HOST_SHADOW_ADDR: str = "gl.host_shadow_addr"
 priv const RT_POLL_CONTROL_IDLE_INTERVAL_NS: u64 = 50_000_000u64
 // EventContext.flags / HF_INTERACT_FLAGS bit 2 for creative-mode EV_BLOCK_BREAK.
@@ -639,7 +640,7 @@ pub fn drain_chunk_ingest_ring(
 }
 
 /// Synchronizes all active or quarantined `core.loader.slots` entries into `core.mod_count`,
-/// `core.dyn_hooks`, `core.agent`, and `b.mods` (with `is_builtin = false` for slots
+/// `core.agent`, and `b.mods` (with `is_builtin = false` for slots
 /// `>= BUILTIN_MOD_COUNT`).
 pub fn sync_loader_mods_into_tables(mut core: RuntimeCore, mut b: HostBridge) {
     let s: u32 = 0u32
@@ -651,7 +652,6 @@ pub fn sync_loader_mods_into_tables(mut core: RuntimeCore, mut b: HostBridge) {
             if s + 1u32 > core.mod_count {
                 core.mod_count = s + 1u32
             }
-            core.dyn_hooks[idx] = core.loader.slots[idx].hooks_mask
             core.agent.mod_enabled[idx] = core.loader.slots[idx].enabled
             core.agent.mod_last_us[idx] = core.loader.slots[idx].last_us
             if core.loader.slots[idx].quarantined {
@@ -817,7 +817,7 @@ priv fn ensure_mod_meta_len(mut core: RuntimeCore, mut b: HostBridge, target_len
             slot: s,
             id: "mod_${s}",
             caps_mask: 0u64,
-            hooks_mask: core.dyn_hooks[s.to_u64()],
+            hooks_mask: core.loader.slots[s.to_u64()].hooks_mask,
             traps: core.agent.traps.counts[s.to_u64()],
             enabled: core.agent.mod_enabled[s.to_u64()],
             quarantined: core.agent.traps.quarantined[s.to_u64()],
@@ -832,7 +832,7 @@ priv fn find_free_clot_meta_slot(
     reserved: [bool; 256],
     mod_ids: [str],
     start: u32,
-) -> Option<u32> needs { sys.SysC } {
+) -> Option<u32> {
     let s: u32 = if start < BUILTIN_MOD_COUNT { BUILTIN_MOD_COUNT } else { start }
     while s < MAX_MOD_SLOTS {
         let idx: u64 = s.to_u64()
@@ -840,8 +840,7 @@ priv fn find_free_clot_meta_slot(
             && (core.loader.slots[idx].active || core.loader.slots[idx].quarantined)
         let sib_busy: bool = core.loader.parent_slot[idx] != 0u16 || core.loader.sibling_count[idx] != 0u16
         let id_busy: bool = idx < mod_ids.len() && mod_ids[idx].len() > 0u64
-        let dyn_busy: bool = sys.SysC.msys_dyn_is_loaded(s) != 0i32
-        if !loader_busy && !sib_busy && !id_busy && !dyn_busy && owners[idx] == RT_CLOT_META_NONE && !reserved[idx] {
+        if !loader_busy && !sib_busy && !id_busy && owners[idx] == RT_CLOT_META_NONE && !reserved[idx] {
             return .Some(s)
         }
         s += 1u32
@@ -871,10 +870,9 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
             let loader_busy: bool = idx < core.loader.slots.len()
                 && (core.loader.slots[idx].active || core.loader.slots[idx].quarantined)
             let sib_busy: bool = core.loader.parent_slot[idx] != 0u16 || core.loader.sibling_count[idx] != 0u16
-            if !loader_busy && !sib_busy && sys.SysC.msys_dyn_is_loaded(s_clr) == 0i32 {
+            if !loader_busy && !sib_busy {
                 core.agent.mod_enabled[idx] = false
                 core.agent.mod_last_us[idx] = 0u32
-                core.dyn_hooks[idx] = 0u64
                 if idx < b.mods.len() {
                     b.mods[idx].id = "mod_${s_clr}"
                     b.mods[idx].caps_mask = 0u64
@@ -894,8 +892,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
             && (core.loader.slots[idx].active || core.loader.slots[idx].quarantined)
         let sib_busy: bool = core.loader.parent_slot[idx] != 0u16 || core.loader.sibling_count[idx] != 0u16
         let id_busy: bool = idx < b.mod_ids.len() && b.mod_ids[idx].len() > 0u64
-        let dyn_busy: bool = sys.SysC.msys_dyn_is_loaded(s_chk) != 0i32
-        if loader_busy || dyn_busy || sib_busy {
+        if loader_busy || sib_busy {
             if sib_busy {
                 reserved[idx] = true
             }
@@ -982,7 +979,6 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
                 aux.clot_meta_owner[tidx] = cs.to_u8()
                 core.agent.mod_enabled[tidx] = sibling_enabled
                 core.agent.mod_last_us[tidx] = 0u32
-                core.dyn_hooks[tidx] = 0u64
                 ensure_mod_meta_len(mut core, mut b, tidx + 1u64)
                 b.mods[tidx].id = entries[k].id.clone()
                 b.mods[tidx].caps_mask = if tidx < core.loader.slots.len() {
@@ -1009,7 +1005,6 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
                 aux.clot_meta_owner[tidx] = cs.to_u8()
                 core.agent.mod_enabled[tidx] = sibling_enabled
                 core.agent.mod_last_us[tidx] = 0u32
-                core.dyn_hooks[tidx] = 0u64
                 ensure_mod_meta_len(mut core, mut b, tidx + 1u64)
                 b.mods[tidx].id = entries[k].id.clone()
                 b.mods[tidx].caps_mask = entries[k].caps_mask
@@ -1125,6 +1120,7 @@ priv fn flush_pending_logs_vec(mut core: RuntimeCore, logs: Vec<PendingLog>) nee
 }
 
 priv fn flush_pending_logs_from_bridge(mut core: RuntimeCore, mut b: HostBridge) needs { RtC } {
+    queue_denial_logs(mut b)
     if b.pending_logs.len() == 0u64 {
         return
     }
@@ -1169,8 +1165,13 @@ priv fn rt_load_clot_bmod_slot_with_dyn(
         abi_vtable.SVC_ALL_MASK,
         core.mc_version,
     )
-    if loaded_slot >= 0i32 {
-        rt_gl_aux_set_clot_bmod(clot_slot, loaded_slot.to_u32(), pre_label, is_fused)
+    if loaded_slot < 0i32 && loaded_slot != LOADER_ERR_NOT_FOUND {
+        log_load_failure(core.loader, pre_label)
+    }
+    // A pack whose module was rejected or failed to start still owns its quarantined slot, so the
+    // mod can be found and reloaded there.
+    if loaded_slot >= 0i32 || loaded_slot < LOADER_ERR_DLOPEN {
+        rt_gl_aux_set_clot_bmod(clot_slot, next_slot, pre_label, is_fused)
     }
     loaded_slot
 }
@@ -1186,7 +1187,7 @@ priv fn try_load_clot_bmod_post_init_with_dyn(
     let cache_dir: str = path_join(core.game_dir, BMOD_CACHE_LEAF)
     let loaded_slot: i32 = rt_load_clot_bmod_slot_with_dyn(mut core, slot, cache_dir, core.frame_addr)
     set_active_mod_id("runtime")
-    if loaded_slot >= 0i32 || loaded_slot != LOADER_ERR_NOT_FOUND {
+    if loaded_slot != LOADER_ERR_NOT_FOUND {
         let bh: u64 = bridge_handle()
         if bh != 0u64 {
             let b: HostBridge = std.hot.box_take<HostBridge>(bh)
@@ -1199,15 +1200,6 @@ priv fn try_load_clot_bmod_post_init_with_dyn(
         write_active_mask(core.frame_addr, core.active_hooks_mask)
         if core.frame_addr != 0u64 {
             raw_write_u32(core.frame_addr + wire.HF_MOD_COUNT, core.mod_count)
-        }
-        if loaded_slot < 0i32 {
-            agent.record_log(
-                mut core.agent,
-                1u8,
-                "loader",
-                "clot slot ${slot} bmod load failed (${loaded_slot})",
-                core.loader.last_error.clone(),
-            )
         }
     }
 }
@@ -3138,6 +3130,18 @@ priv fn ui_has_focused_input() -> bool needs { RtC } {
     ctx.focused_id.len() > 0u64
 }
 
+// Input from `POST /act` that waits for a frame, or that no widget of the last frame took. The poll
+// after that frame reports the second kind, so it must not be skipped.
+priv fn ui_has_injected_input() -> bool needs { RtC } {
+    let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return false
+    }
+    let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    defer std.hot.box_put<ui.UiContext>(uh, move ctx)
+    ui.has_pending_input(ctx)
+}
+
 priv fn rt_bridge_screen_open(bh: u64) -> bool {
     if bh == 0u64 {
         return false
@@ -3253,216 +3257,91 @@ priv fn marrow_screen_consuming_keys(core: RuntimeCore, out_flags: u32) -> bool 
         || ui_has_focused_input()
 }
 
-priv service ReloadDyn {
-    fn is_loaded(slot: u32) -> i32
-    fn load_slot_ex(
-        slot: u32,
-        dll_bytes: [u8],
-        shadow_bytes: [u8],
-        expected_abi: i64,
-        init_op: u64,
-        init_a0: u64,
-        init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32
-    fn call(slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64
-    fn retire_slot(slot: u32)
+// A reload runs between hooks, when the world and the save store are not with the bridge. Without
+// them `Save` and `WorldRead` find nothing. Returns `false` when there is nothing to give back.
+priv fn lend_live_world_to_bridge(mut core: RuntimeCore) -> bool needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return false
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    if b.is_headless_sim || b.world_borrowed {
+        return false
+    }
+    rt_borrow_live_world(mut core, mut b)
+    true
 }
 
-priv layer LiveReloadDyn: ReloadDyn needs { sys.SysC } {
-    fn is_loaded(slot: u32) -> i32 {
-        sys.SysC.msys_dyn_is_loaded(slot)
-    }
-    fn load_slot_ex(
-        slot: u32,
-        dll_bytes: [u8],
-        shadow_bytes: [u8],
-        expected_abi: i64,
-        init_op: u64,
-        init_a0: u64,
-        init_a1: u64,
-        mut trap_out: [u8],
-    ) -> i32 {
-        sys.SysC.msys_dyn_load_slot_ex(
-            slot,
-            dll_bytes,
-            shadow_bytes,
-            expected_abi,
-            init_op,
-            init_a0,
-            init_a1,
-            mut trap_out,
-        )
-    }
-    fn call(slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
-        sys.SysC.msys_dyn_call(slot, op, a0, a1, mut trap_out)
-    }
-    fn retire_slot(slot: u32) {
-        sys.SysC.msys_dyn_retire_slot(slot)
-    }
-}
-
-priv fn clear_failed_reload_slot(
-    mut core: RuntimeCore,
-    slot: u32,
-    err_msg: str,
-) needs { sys.SysC, RtC, ReloadDyn } {
-    core.last_error = err_msg.clone()
-    agent.record_log(mut core.agent, 2u8, "slot_${slot}", err_msg, "")
-    ReloadDyn.retire_slot(slot)
-    if slot >= MAX_MOD_SLOTS {
-        return
+// What a failed reload left in `slot`, to put in front of the reason. Empty if no pack module is there.
+priv fn slot_after_failed_reload(ldr: BmodLoader, slot: u32) -> str {
+    if !loader_slot_active_or_quarantined(ldr, slot) {
+        return ""
     }
     let idx: u64 = slot.to_u64()
-    core.dyn_hooks[idx] = 0u64
-    if slot >= BUILTIN_MOD_COUNT {
-        core.agent.mod_enabled[idx] = false
-    }
-    let bh: u64 = bridge_handle()
-    if bh != 0u64 {
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        defer std.hot.box_put<HostBridge>(bh, move b)
-        let _removed: Option<str> = b.dyn_paths.remove(slot)
-        if slot >= BUILTIN_MOD_COUNT && idx < b.mods.len() {
-            b.mods[idx].hooks_mask = 0u64
-        }
-        sync_mod_tables(mut core, mut b)
-        core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
-        write_active_mask(core.frame_addr, core.active_hooks_mask)
+    let saved: u64 = ldr.slots[idx].saved_state.len()
+    if ldr.slots[idx].active {
+        "the previous module keeps running: "
+    } else if saved > 0u64 {
+        "the mod is stopped, the next good build gets the ${saved} bytes of state it saved: "
+    } else {
+        "the mod is stopped, it saved no state: "
     }
 }
 
+// Reloads the pack module that owns `slot` and logs the outcome. Both results carry the message.
 priv fn reload_slot_with_dyn(
     mut core: RuntimeCore,
     slot: u32,
-    dll_bytes: [u8],
-    shadow_bytes: [u8],
-) -> i32 needs { sys.SysC, RtC, ReloadDyn } {
-    if slot >= MAX_MOD_SLOTS || dll_bytes.len() == 0u64 {
-        core.last_error = "invalid reload_mod arguments"
-        return -1i32
+    path: str,
+) -> Result<str, BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
+    let root: u32 = loader_resolve_root_slot(core.loader, slot)
+    sync_bridge_for_bmod_init(core)
+    let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
+    let mod_id: str = prepare_dynamic_mod_context(core, root, wire.HOOK_INIT)
+    let lent: bool = lend_live_world_to_bridge(mut core)
+    let res: Result<BmodInstalled, BmodLoadError> =
+        reload_bmod_slot_with_dyn(mut core.loader, root, path, core.frame_addr, core.mc_version)
+    if lent {
+        commit_bridge_live_world(mut core)
     }
-    let scratch_addr: u64 = RtC.mrt_scratch_addr()
-    let scratch_cap: u64 = RtC.mrt_scratch_cap()
-    let trap_buf: [u8; 256] = [0u8; 256]
-    let saved_len: u64 = 0u64
-
-    if ReloadDyn.is_loaded(slot) != 0i32 {
-        if scratch_addr == 0u64 || scratch_cap == 0u64 {
-            core.last_error = "bmod serialize scratch unavailable"
-            return -9i32
-        }
-        trap_buf[0u64] = 0u8
-        let ser_rc: i64 = ReloadDyn.call(
-            slot,
-            wire.BMOD_OP_SERIALIZE,
-            scratch_addr,
-            scratch_cap,
-            mut trap_buf,
-        )
-        if trap_buf[0u64] != 0u8 {
-            let msg: str = cbuf_to_str(trap_buf)
-            core.last_error = "bmod serialize trap: ${msg}"
-            agent.record_log(mut core.agent, 2u8, "slot_${slot}", "bmod serialize trap", msg)
-            return -9i32
-        }
-        if ser_rc < 0i64 {
-            let msg: str = "bmod serialize failed (${ser_rc})"
-            core.last_error = msg.clone()
-            agent.record_log(mut core.agent, 2u8, "slot_${slot}", msg, "")
-            return -9i32
-        }
-        let n: u64 = ser_rc.to_u64()
-        if n > scratch_cap {
-            let msg: str = "bmod serialized state (${n} B) exceeds scratch (${scratch_cap} B)"
-            core.last_error = msg.clone()
-            agent.record_log(mut core.agent, 2u8, "slot_${slot}", msg, "")
-            return -10i32
-        }
-        saved_len = n
+    clear_dynamic_mod_context_with_scope(wire.HOOK_INIT, clip_scope)
+    if res is .Ok {
+        agent.clear_mod_quarantine(mut core.agent, root)
     }
-
-    let init_op: u64 = if saved_len > 0u64 { wire.BMOD_OP_DESERIALIZE } else { wire.BMOD_OP_INIT }
-    let init_a0: u64 = if saved_len > 0u64 { scratch_addr } else { core.frame_addr }
-    let init_a1: u64 = if saved_len > 0u64 { saved_len } else { 0u64 }
-    trap_buf[0u64] = 0u8
-    let load_rc: i32 = ReloadDyn.load_slot_ex(
-        slot,
-        dll_bytes,
-        shadow_bytes,
-        wire.ABI_VERSION.to_i64(),
-        init_op,
-        init_a0,
-        init_a1,
-        mut trap_buf,
-    )
-    if load_rc != 0i32 {
-        // Staged load_slot_ex leaves any prior live module and slot generation untouched.
-        let msg: str = if load_rc == -6i32 {
-            if trap_buf[0u64] != 0u8 {
-                cbuf_to_str(trap_buf)
-            } else {
-                "bmod ABI mismatch: expected ${wire.ABI_VERSION}"
-            }
-        } else if load_rc == -7i32 {
-            let label: str = if saved_len > 0u64 { "bmod deserialize" } else { "bmod init" }
-            if trap_buf[0u64] != 0u8 {
-                "${label} trap: ${cbuf_to_str(trap_buf)}"
-            } else {
-                "${label} failed"
-            }
-        } else {
-            "msys_dyn_load_slot_ex failed (${load_rc})"
-        }
-        core.last_error = msg.clone()
-        agent.record_log(mut core.agent, 2u8, "slot_${slot}", msg, "")
-        return load_rc
-    }
-
-    trap_buf[0u64] = 0u8
-    let hmask_rc: i64 = ReloadDyn.call(slot, wire.BMOD_OP_HOOKS_MASK, 0u64, 0u64, mut trap_buf)
-    if trap_buf[0u64] != 0u8 || hmask_rc < 0i64 {
-        let msg: str = if trap_buf[0u64] != 0u8 {
-            "bmod hooks_mask trap: ${cbuf_to_str(trap_buf)}"
-        } else {
-            "bmod hooks_mask failed (${hmask_rc})"
-        }
-        clear_failed_reload_slot(mut core, slot, msg)
-        return -11i32
-    }
-    let hmask: u64 = hmask_rc.to_u64()
-    let idx: u64 = slot.to_u64()
-    core.dyn_hooks[idx] = hmask
-
-    if slot + 1u32 > core.mod_count {
-        core.mod_count = slot + 1u32
-    }
-    core.agent.mod_enabled[idx] = true
-    agent.clear_mod_quarantine(mut core.agent, slot)
-
     let bh: u64 = bridge_handle()
     if bh != 0u64 {
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
         defer std.hot.box_put<HostBridge>(bh, move b)
-        b.dyn_paths.insert(slot, bytes_to_str(dll_bytes))
-        sync_mod_tables(mut core, mut b)
-        if slot >= BUILTIN_MOD_COUNT && idx < b.mods.len() {
-            b.mods[idx].hooks_mask = hmask
-        }
+        sync_loader_mods_into_tables(mut core, mut b)
+        sync_clot_mod_tables(mut core, mut b)
+        flush_pending_logs_from_bridge(mut core, mut b)
         core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
         write_active_mask(core.frame_addr, core.active_hooks_mask)
     }
-    0i32
+    match move res {
+        .Ok { value } => {
+            let kept: bool = value.state_error.len() == 0u64
+            let msg: str = if kept {
+                "reloaded, ${value.state_bytes} bytes of state kept"
+            } else {
+                "reloaded without its state, the previous module could not save it: ${value.state_error}"
+            }
+            agent.record_log(mut core.agent, if kept { 0u8 } else { 1u8 }, mod_id, msg, "")
+            .Ok(move msg)
+        },
+        .Err { error } => {
+            core.last_error = error.msg.clone()
+            let msg: str = "${slot_after_failed_reload(core.loader, root)}${error.msg}"
+            agent.record_log(mut core.agent, 2u8, mod_id, "reload failed, ${msg}", "")
+            .Err(BmodLoadError { code: error.code, msg: move msg })
+        },
+    }
 }
 
-priv fn reload_slot_inner(
-    mut core: RuntimeCore,
-    slot: u32,
-    dll_bytes: [u8],
-    shadow_bytes: [u8],
-) -> i32 needs { sys.SysC, RtC } {
-    provide { LiveReloadDyn } {
-        reload_slot_with_dyn(mut core, slot, dll_bytes, shadow_bytes)
+priv fn reload_slot(mut core: RuntimeCore, slot: u32, path: str) -> Result<str, BmodLoadError> needs { sys.SysC, RtC } {
+    provide { LiveLoaderDyn } {
+        reload_slot_with_dyn(mut core, slot, path)
     }
 }
 
@@ -3722,20 +3601,16 @@ priv fn drain_agent_actions(
     }
 
     let reloads: Vec<agent.PendingReload> = agent.take_pending_reloads(mut core.agent)
-    if reloads.len() > 0u64 {
-        let sd: str = default_shadow_dir(core.game_dir)
-        let sd_bytes: [u8] = sd
-        let ri: u64 = 0u64
-        while ri < reloads.len() {
-            let r_slot: u32 = reloads[ri].slot
-            let r_path: str = reloads[ri].path.clone()
-            if r_path.len() > 0u64 && is_safe_path_str(r_path, MAX_FS_PATH_BYTES) {
-                let p_bytes: [u8] = r_path
-                let _rc: i32 = reload_slot_inner(mut core, r_slot, p_bytes, sd_bytes)
-                mask_dirty = true
-            }
-            ri += 1u64
+    let ri: u64 = 0u64
+    while ri < reloads.len() {
+        let outcome: Result<str, str> = match reload_slot(mut core, reloads[ri].slot, reloads[ri].path) {
+            .Ok { value } => .Ok(value.clone()),
+            .Err { error } => .Err(error.msg.clone()),
         }
+        if reloads[ri].client_id is .Some(client_id) {
+            agent.reply_reload(client_id, reloads[ri].slot, outcome)
+        }
+        ri += 1u64
     }
 
     let pack_opt: Option<(u32, bool)> = agent.take_pending_pack(mut core.agent)
@@ -3866,9 +3741,10 @@ priv fn flush_bridge_outputs(
     let fc_pitch: f32 = b.out_fc_pitch
     b.cam_dirty = false
 
+    queue_denial_logs(mut b)
     let logs: Vec<PendingLog> = std.mem.replace<Vec<PendingLog>>(mut b.pending_logs, Vec.new<PendingLog>())
     let toggles: Vec<(u32, bool)> = std.mem.replace<Vec<(u32, bool)>>(mut b.pending_toggles, Vec.new<(u32, bool)>())
-    let reloads: Vec<(u32, str)> = std.mem.replace<Vec<(u32, str)>>(mut b.pending_reloads, Vec.new<(u32, str)>())
+    let reloads: Vec<u32> = std.mem.replace<Vec<u32>>(mut b.pending_reloads, Vec.new<u32>())
     let beam_draws: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(
         mut b.sim.beam_draws,
         Vec.new<marrow.BeamDrawCall>(),
@@ -3963,8 +3839,9 @@ priv fn flush_bridge_outputs(
     let ri: u64 = 0u64
     while ri < reloads.len() {
         core.agent.pending_reloads.push(agent.PendingReload {
-            slot: reloads[ri].0,
-            path: reloads[ri].1.clone(),
+            slot: reloads[ri],
+            path: "",
+            client_id: .None,
         })
         ri += 1u64
     }
@@ -4308,7 +4185,7 @@ priv fn rt_sync_shader_host_tick(
     rt_flush_shader_host_logs(mut core)
 }
 
-priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, RtC, ReloadDyn } {
+priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, RtC, LoaderDyn } {
     if !core.initialized || !has_subscribed_dyn_mods_with(core, wire.HOOK_CONFIG_RELOAD) {
         return
     }
@@ -4345,7 +4222,7 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
                 let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
                 let mid: str = prepare_dynamic_mod_context(core, slot_u, hook_bit)
                 trap_buf[0u64] = 0u8
-                let _rc: i64 = ReloadDyn.call(dslot, wire.BMOD_OP_DISPATCH, frame_addr, hook_bit, mut trap_buf)
+                let _rc: i64 = LoaderDyn.call(dslot, wire.BMOD_OP_DISPATCH, frame_addr, hook_bit, mut trap_buf)
                 clear_dynamic_mod_context_with_scope(hook_bit, clip_scope)
                 if trap_buf[0u64] != 0u8 {
                     let msg: str = cbuf_to_str(trap_buf)
@@ -4359,31 +4236,6 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
     }
     if core.loader.quarantined_count != q_before {
         mask_dirty = true
-    }
-
-    let slot: u32 = 0u32
-    while slot < MAX_MOD_SLOTS {
-        let idx: u64 = slot.to_u64()
-        if !loader_slot_active_or_quarantined(core.loader, slot)
-            && (core.dyn_hooks[idx] & hook_bit) != 0u64
-            && core.agent.mod_enabled[idx]
-            && !agent.is_mod_quarantined(core.agent, slot)
-            && ReloadDyn.is_loaded(slot) != 0i32
-        {
-            let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
-            let mid: str = prepare_dynamic_mod_context(core, slot, hook_bit)
-            trap_buf[0u64] = 0u8
-            let _rc: i64 = ReloadDyn.call(slot, wire.BMOD_OP_DISPATCH, frame_addr, hook_bit, mut trap_buf)
-            clear_dynamic_mod_context_with_scope(hook_bit, clip_scope)
-            if trap_buf[0u64] != 0u8 {
-                let msg: str = cbuf_to_str(trap_buf)
-                core.last_error = msg.clone()
-                if agent.record_mod_trap(mut core.agent, slot, frame_idx, mid, msg) {
-                    mask_dirty = true
-                }
-            }
-        }
-        slot += 1u32
     }
 
     let bh: u64 = bridge_handle()
@@ -4402,6 +4254,10 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
 }
 
 priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
+    // Host diagnostics are for GET /state readers, not a setting mods should reload for.
+    if key == CFG_HOST_DIAG {
+        return false
+    }
     if key == "bloodstream.zip_pack" && !rt_is_valid_zip_pack_cfg(val) {
         return false
     }
@@ -4422,32 +4278,13 @@ priv fn rt_dispatch_config_reload(mut core: RuntimeCore) needs { sys.SysC, RtC }
     if !core.initialized {
         return
     }
-    provide { LiveReloadDyn } {
+    provide { LiveLoaderDyn } {
         rt_dispatch_config_reload_with(mut core)
     }
 }
 
-priv fn has_subscribed_dyn_mods_with(core: RuntimeCore, hook_bit: u64) -> bool needs { ReloadDyn } {
-    if hook_bit == 0u64 {
-        return false
-    }
-    if (core.loader.active_hooks_mask & hook_bit) != 0u64 {
-        return true
-    }
-    let slot: u32 = 0u32
-    while slot < MAX_MOD_SLOTS {
-        let idx: u64 = slot.to_u64()
-        if !loader_slot_active_or_quarantined(core.loader, slot)
-            && (core.dyn_hooks[idx] & hook_bit) != 0u64
-            && core.agent.mod_enabled[idx]
-            && !agent.is_mod_quarantined(core.agent, slot)
-            && ReloadDyn.is_loaded(slot) != 0i32
-        {
-            return true
-        }
-        slot += 1u32
-    }
-    false
+priv fn has_subscribed_dyn_mods_with(core: RuntimeCore, hook_bit: u64) -> bool {
+    (core.loader.active_hooks_mask & hook_bit) != 0u64
 }
 
 priv fn dispatch_dynamic_mods(
@@ -4455,7 +4292,7 @@ priv fn dispatch_dynamic_mods(
     frame_addr: u64,
     hook_bit: u64,
 ) -> u32 needs { sys.SysC, std.sys.Clock, RtC } {
-    provide { LiveReloadDyn } {
+    provide { LiveLoaderDyn } {
         dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
     }
 }
@@ -4488,7 +4325,7 @@ priv fn dispatch_dynamic_mods_with(
     mut core: RuntimeCore,
     frame_addr: u64,
     hook_bit: u64,
-) -> u32 needs { sys.SysC, std.sys.Clock, RtC, ReloadDyn } {
+) -> u32 needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
     let saved_status_len: u32 = rt_hide_status_len_for_hook(hook_bit, frame_addr)
     let saved_combat: (bool, marrow.CombatEventInfo) = rt_hide_combat_info_for_hook(hook_bit)
     defer {
@@ -4506,7 +4343,6 @@ priv fn dispatch_dynamic_mods_with(
         || hook_bit == wire.HOOK_CLIENT_TICK
         || hook_bit == wire.HOOK_HUD_2D
     let bridge_cancel_seen: bool = if track_cancel { rt_bridge_cancel_event_set() } else { false }
-    let input_cancelled: bool = false
     let frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
     let dyn_ns: u64 = 0u64
     let trap_buf: [u8; 256] = [0u8; 256]
@@ -4526,7 +4362,7 @@ priv fn dispatch_dynamic_mods_with(
                 let mid: str = prepare_dynamic_mod_context(core, slot_u, hook_bit)
                 trap_buf[0u64] = 0u8
                 let t0: u64 = std.sys.Clock.now()
-                let rc: i64 = ReloadDyn.call(
+                let rc: i64 = LoaderDyn.call(
                     dslot,
                     wire.BMOD_OP_DISPATCH,
                     frame_addr,
@@ -4566,7 +4402,6 @@ priv fn dispatch_dynamic_mods_with(
                         if mod_cancelled {
                             rt_clear_consumed_escape_keys(mut core)
                             if hook_bit == wire.HOOK_INPUT {
-                                input_cancelled = true
                                 break
                             }
                         }
@@ -4577,66 +4412,7 @@ priv fn dispatch_dynamic_mods_with(
         }
     }
 
-    let mask_dirty: bool = core.loader.quarantined_count != q_before
-    let slot: u32 = 0u32
-    while !input_cancelled && slot < MAX_MOD_SLOTS {
-        let idx: u64 = slot.to_u64()
-        if !loader_slot_active_or_quarantined(core.loader, slot)
-            && (core.dyn_hooks[idx] & hook_bit) != 0u64
-            && core.agent.mod_enabled[idx]
-            && !agent.is_mod_quarantined(core.agent, slot)
-            && ReloadDyn.is_loaded(slot) != 0i32
-        {
-            let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
-            let mid: str = prepare_dynamic_mod_context(core, slot, hook_bit)
-            trap_buf[0u64] = 0u8
-            let t0: u64 = std.sys.Clock.now()
-            let rc: i64 = ReloadDyn.call(
-                slot,
-                wire.BMOD_OP_DISPATCH,
-                frame_addr,
-                hook_bit,
-                mut trap_buf,
-            )
-            let t1: u64 = std.sys.Clock.now()
-            if t1 > t0 {
-                dyn_ns = std.u64.saturating_add(dyn_ns, t1 - t0)
-            }
-            clear_dynamic_mod_context_with_scope(hook_bit, clip_scope)
-            record_mod_timing(mut core, slot, t0, t1, false)
-            if trap_buf[0u64] != 0u8 {
-                let msg: str = cbuf_to_str(trap_buf)
-                core.last_error = msg.clone()
-                let quarantined_now: bool = agent.record_mod_trap(mut core.agent, slot, frame_idx, mid, msg)
-                if quarantined_now {
-                    mask_dirty = true
-                }
-            } else {
-                let rc_flags: u32 = if rc > 0i64 {
-                    (rc.to_u64() & 0xFFFF_FFFFu64).to_u32()
-                } else {
-                    0u32
-                }
-                out_flags = out_flags | rc_flags
-                if track_cancel {
-                    let bc_now: bool = rt_bridge_cancel_event_set()
-                    let mod_cancelled: bool = (rc_flags & wire.OUT_CANCEL_EVENT) != 0u32
-                        || (!bridge_cancel_seen && bc_now)
-                    if bc_now {
-                        bridge_cancel_seen = true
-                    }
-                    if mod_cancelled {
-                        rt_clear_consumed_escape_keys(mut core)
-                        if hook_bit == wire.HOOK_INPUT {
-                            break
-                        }
-                    }
-                }
-            }
-        }
-        slot += 1u32
-    }
-    if mask_dirty {
+    if core.loader.quarantined_count != q_before {
         let bh: u64 = bridge_handle()
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
         defer std.hot.box_put<HostBridge>(bh, move b)
@@ -6544,14 +6320,6 @@ priv fn mount_clot_inner(mut core: RuntimeCore, slot: u32, path_bytes: [u8]) -> 
     sz
 }
 
-priv fn effective_mod_hooks_mask(core: RuntimeCore, m: ModMeta, dyn_loaded: bool) -> u64 {
-    if dyn_loaded {
-        core.dyn_hooks[m.slot.to_u64()]
-    } else {
-        m.hooks_mask
-    }
-}
-
 priv fn build_mod_list_json(core: RuntimeCore) -> str needs { sys.SysC, RtC } {
     let bh: u64 = bridge_handle()
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
@@ -6587,8 +6355,7 @@ priv fn build_mod_list_json(core: RuntimeCore) -> str needs { sys.SysC, RtC } {
         out.push_str(",\"caps_mask\":")
         out.push_u64(m.caps_mask)
         out.push_str(",\"hooks_mask\":")
-        let hm: u64 = effective_mod_hooks_mask(core, m, sys.SysC.msys_dyn_is_loaded(m.slot) != 0i32)
-        out.push_u64(hm)
+        out.push_u64(m.hooks_mask)
         out.push_byte('}')
         i += 1u64
     }
@@ -6668,6 +6435,7 @@ priv fn poll_control_inner(
         && !rt_agent_has_pending_work(core.agent)
         && now_ns >= core.last_control_poll_ns
         && (now_ns - core.last_control_poll_ns) < RT_POLL_CONTROL_IDLE_INTERVAL_NS
+        && !ui_has_injected_input()
     {
         return 0i32
     }
@@ -6814,6 +6582,13 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     if core.game_dir.len() > 0u64 {
         let sd: str = default_shadow_dir(core.game_dir)
         core.loader.shadow_dir = sd.clone()
+        // dynload.c creates only the last folder, and `.marrow` does not exist on a first launch.
+        let _made: bool = try {
+            std.sys.Fs.make_dir_all(sd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
         let sd_b: [u8] = sd
         sys.SysC.msys_dyn_sweep_stale(sd_b)
     }
@@ -7019,14 +6794,6 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     clear_particle_queues(mut core)
     worker_pool_shutdown()
     loader_shutdown_all(mut core.loader)
-    let s: u32 = 0u32
-    while s < MAX_MOD_SLOTS {
-        if sys.SysC.msys_dyn_is_loaded(s) != 0i32 {
-            sys.SysC.msys_dyn_retire_slot(s)
-        }
-        core.dyn_hooks[s.to_u64()] = 0u64
-        s += 1u32
-    }
     close_all_mmaps()
 
     core.initialized = false
@@ -7114,7 +6881,6 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     b.prev_keys_down = [0u64; 8]
     b.extra_content_packs.clear()
     b.block_hash_by_def_id.clear()
-    b.dyn_paths.clear()
     b.pending_logs.clear()
     b.active_mod_id = "runtime"
     b.active_mod_slot = NO_ACTIVE_MOD_SLOT
@@ -7139,7 +6905,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
     std.sys.Fs,
     std.sys.Clock,
 } {
-    provide { LiveReloadDyn } {
+    provide { LiveLoaderDyn } {
         rt_dispatch_inner(frame_addr, hook_bit)
     }
 }
@@ -7150,7 +6916,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     RtC,
     std.sys.Fs,
     std.sys.Clock,
-    ReloadDyn,
+    LoaderDyn,
 } {
     if RtC.mrt_try_enter() == 0i32 {
         return RT_DISPATCH_ERR_REENTRANT
@@ -8430,7 +8196,8 @@ pub fn rt_poll_control(frame_addr: u64) -> i32 needs { sys.SysC, gl_api.GlDispat
     poll_control_inner(mut core, frame_addr, false)
 }
 
-/// Hot-reloads a child `--cdylib --rt-prefix bmod` module into `slot` with state preservation.
+/// Replaces the pack module that runs in `slot` with the library at the given path, keeping its
+/// state. Returns `0`, or a negative `LOADER_ERR_*` code when the running module stays.
 pub fn rt_reload_mod(slot: u64, dll_ptr: u64, dll_len: u64, shadow_ptr: u64, shadow_len: u64) -> i32 needs {
     sys.SysC,
     RtC,
@@ -8457,12 +8224,12 @@ pub fn rt_reload_mod(slot: u64, dll_ptr: u64, dll_len: u64, shadow_ptr: u64, sha
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
     let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
     defer std.hot.box_put<RuntimeCore>(ch, move core)
-    if sd_vec.len() == 0u64 {
-        let fb: str = default_shadow_dir(core.game_dir)
-        let fb_b: [u8] = fb
-        reload_slot_inner(mut core, slot.to_u32(), dll_vec.view_of(), fb_b)
-    } else {
-        reload_slot_inner(mut core, slot.to_u32(), dll_vec.view_of(), sd_vec.view_of())
+    if sd_vec.len() > 0u64 {
+        core.loader.shadow_dir = bytes_to_str(sd_vec.view_of())
+    }
+    match reload_slot(mut core, slot.to_u32(), bytes_to_str(dll_vec.view_of())) {
+        .Ok { .. } => 0i32,
+        .Err { error } => error.code,
     }
 }
 
@@ -9092,6 +8859,8 @@ priv fn apply_config_inner(
         }
         rt_set_runtime_flag(RT_FLAG_GEOM_DRAWN, drawn)
         return 0i32
+    } else if key == CFG_HOST_DIAG {
+        return if agent.set_host_diag_json(mut core.agent, val) { 0i32 } else { -2i32 }
     } else if key == "fog.rgba" {
         let .Some(rgba) = parse_hex_rgba(val) else {
             return -2i32

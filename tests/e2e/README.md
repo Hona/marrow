@@ -94,4 +94,4 @@ Capture upstream NeoForge screenshots into an isolated, untracked temp folder (f
 
 - `PrismLauncher` is strictly read-only; each Minecraft version boots inside an isolated temp `--gameDir` under `%TEMP%\opencode\marrow-e2e-<ver>\`.
 - Every `blood test` run uses a private `--db` path under temp.
-- `NativeE2eTest.java` loads `marrow.dll` inside `Arena.global()` and never unloads it on Windows.
+- `NativeE2eTest.java` loads `marrow.dll` inside `Arena.global()` and never unloads it.

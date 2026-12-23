@@ -701,7 +701,8 @@ test "POST /act dispatches all actions into server, frame, and ui.UiContext" {
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"knob\",\"name\":\"exposure\",\"value\":1.5}") == 200u16
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"cmd\",\"text\":\"time set 12250\"}") == 200u16
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"clock\",\"mode\":\"step\",\"steps\":4}") == 200u16
-        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"mod_reload\",\"slot\":2,\"path\":\"m.dll\"}") == 200u16
+        // mod_reload is parked (0) until the runtime reports the outcome through reply_reload.
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"mod_reload\",\"slot\":2,\"path\":\"m.dll\"}") == 0u16
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"mod_toggle\",\"slot\":1,\"enabled\":false}") == 200u16
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"quit\"}") == 200u16
 
@@ -733,7 +734,12 @@ test "POST /act dispatches all actions into server, frame, and ui.UiContext" {
         assert reloads.len() == 1u64
         assert reloads[0u64].slot == 2u32
         assert reloads[0u64].path == ".marrow/dev/m.dll"
+        assert reloads[0u64].client_id == .Some(0i32)
         assert take_pending_reloads(mut srv).is_empty()
+        let (ok_st, _ok_h, ok_body) = split_resp(encode_reload_reply(2u32, .Ok("reloaded")).view_of())
+        assert ok_st == 200u16 && std.text.from_utf8_lossy(ok_body) == "{\"ok\":true,\"slot\":2,\"message\":\"reloaded\"}"
+        let (err_st, _err_h, err_body) = split_resp(encode_reload_reply(2u32, .Err("no \"init\"")).view_of())
+        assert err_st == 409u16 && std.text.from_utf8_lossy(err_body) == "{\"ok\":false,\"slot\":2,\"error\":\"no \\\"init\\\"\"}"
 
         let toggles: Vec<(u32, bool)> = take_pending_toggles(mut srv)
         assert toggles.len() == 1u64
@@ -1262,9 +1268,9 @@ test "edge cases: NaN state floats, escaped Windows reload path, action defaults
 
         // Escaped Windows path in mod_reload, text fallback field, default instant=false, default path="", negative knob.
         let r1: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"mod_reload\",\"slot\":0,\"path\":\"mods\\\\foo.dll\"}")
-        assert split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r1.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
+        assert dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r1.view_of()) is .None
         let r2: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"mod_reload\",\"slot\":1}")
-        assert split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r2.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
+        assert dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r2.view_of()) is .None
         let r3: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"pack\",\"index\":5}")
         assert split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r3.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
         let r4: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"knob\",\"name\":\"bias\",\"value\":-0.75}")
@@ -2240,6 +2246,11 @@ test "W8: all 19 scenario POST /act types, world queue cap, push_event ring wrap
     assert !set_extra_state_json(mut srv_s, "[]")
     assert !set_persistence_json(mut srv_s, "[]")
     assert !set_world_probe_json(mut srv_s, "{\"not_a_probe\":[]}")
+    assert set_host_diag_json(mut srv_s, "[{\"severity\":\"WARN\",\"code\":\"CLOT_MISSING\"}]")
+    for bad in ["", "{}", "[", "[] trailing", "[1,]"] {
+        assert !set_host_diag_json(mut srv_s, bad)
+    }
+    assert !set_extra_state_json(mut srv_s, "{\"host_diag\":[]}")
     let huge: str = repeat_ascii('a', MAX_EXTRA_STATE_BYTES)
     assert !set_extra_state_json(mut srv_s, "{\"k\":\"${huge}\"}")
 
@@ -2253,6 +2264,7 @@ test "W8: all 19 scenario POST /act types, world queue cap, push_event ring wrap
             && c.field("persistence")?.field("rs.network_online")?.as_bool()?
             && c.field("blocks")?.index(0u64)?.field("block")?.as_str()? == "minecraft:stone"
             && c.field("custom_flag")?.as_u64()? == 42u64
+            && c.field("host_diag")?.index(0u64)?.field("code")?.as_str()? == "CLOT_MISSING"
     } catch {
         std.json.Bad { .. } => false,
     }
@@ -2585,6 +2597,36 @@ test "POST /wait idle blocks until pending UI click, slider, toggle, and text in
     assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 110u64, "{\"idle\":true,\"timeout_ms\":0}").0 == 408u16
     assert ui.consume_click(mut ui_ctx, "ok")
     assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 110u64, "{\"idle\":true}").0 == 200u16
+}
+
+test "POST /act input that no widget takes is reported in /logs" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 41403u32)
+    srv.ready = true
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    let r: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 40.0f32, 12.0f32)
+
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"click\",\"id\":\"mod:demo/ok\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"click\",\"id\":\"mod:demo/label\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"slider\",\"id\":\"mod:demo/vol\",\"value\":0.5}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"text\",\"id\":\"mod:demo/name\",\"value\":\"x\"}").0 == 200u16
+
+    // A poll before the next HUD frame must not give up on input that is still queued.
+    assert prepare_poll_tick(mut srv, mut frame, mut ui_ctx)
+    assert srv.logs.len() == 0u64
+
+    ui.begin_frame(mut ui_ctx, 640i32, 360i32, 1.0f32, 300.0f32, 300.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ui_ctx, "demo")
+    assert ui.button(mut ui_ctx, "ok", "Ok", r)
+    assert prepare_poll_tick(mut srv, mut frame, mut ui_ctx)
+
+    assert srv.logs.len() == 3u64
+    assert srv.logs[0u64].level == 1u8 && srv.logs[0u64].msg == "no widget took click on 'mod:demo/label'"
+    assert srv.logs[1u64].msg == "no widget took slider on 'mod:demo/vol'"
+    assert srv.logs[2u64].msg == "no widget took text on 'mod:demo/name'"
+    assert prepare_poll_tick(mut srv, mut frame, mut ui_ctx)
+    assert srv.logs.len() == 3u64
 }
 
 test "POST /act use_item parses and enforces timeout_ms and timeout_ticks" {

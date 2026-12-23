@@ -1719,6 +1719,31 @@ test "seeded 256-case adversarial fuzz across manifest lockfile_v2 and archive" 
     assert man_rej > 0u64 && lock_rej > 0u64 && zip_rej > 0u64
 }
 
+test "keeps_state wires on_state_save and on_state_load into the reload opcodes" {
+    let quiet: ModManifest = make_mod("quiet", 0u64, HOOK_CLIENT_TICK, [])
+    let coords: ModManifest = parse_manifest(
+        "Mod { id: \"coords\", version: \"1.0.0\", caps: [.Hud], hooks: [.Hud2d], keeps_state: true }",
+    )?
+    assert coords.keeps_state && clone_manifest(coords).keeps_state
+    assert parse_manifest(format_manifest(coords))?.keeps_state
+    assert parse_err_of("Mod { id: \"x\", version: \"1.0.0\", keeps_state: yes }") == .Some(ManifestError.Syntax { line: 1u32 })
+
+    // Each mod saves and loads inside its own slot and capability sandbox.
+    let both: str = emit_fused_bmod_shim("pack", "pack", [quiet, coords], [0u32, 1u32], [])
+    assert both.contains("4u64 => provide { BmodC } { bmod_state_save(a0, a1) },")
+    assert both.contains("5u64 => provide { BmodC } { bmod_state_load(a0, a1) },")
+    assert !both.contains("quiet.on_state_save()")
+    let save_at: u64 = both.find("priv fn bmod_state_save(")?
+    let load_at: u64 = both.find("priv fn bmod_state_load(")?
+    let save_src: str = both[save_at..load_at]
+    assert save_src.contains("bmod_scope_ctx(base_ctx, 0x0000000000000021u64, 1u32)")
+    assert save_src.contains("coords.on_state_save()") && save_src.contains("out.push_u32_le(1u32)")
+    assert both[load_at..both.len()].contains("if slot == 1u32 {")
+
+    let none: str = emit_fused_bmod_shim("pack", "pack", [make_mod("quiet", 0u64, HOOK_CLIENT_TICK, [])], [0u32], [])
+    assert !none.contains("bmod_state_")
+}
+
 test "emit_fused_bmod_shim assigns per-child mod_slot offsets and narrows caps" {
     let mods: Vec<ModManifest> = [
         make_mod("alpha", CAP_HUD, HOOK_INIT, []),

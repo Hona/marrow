@@ -28,6 +28,12 @@ priv const PB_ALLOWED_FLAGS: u32 = PORT_SLOT_FILTERED | PORT_SLOT_LOCKED
 /// Internal bit stored in `PortEndpointRecord.flags` while the key is queued in `dirty_keys`.
 priv const PB_FLAG_DIRTY: u32 = 1u32 << 31u32
 
+/// Internal bit of an endpoint whose mod is being reloaded (`begin_handover` to `end_handover`).
+priv const PB_FLAG_HANDOVER: u32 = 1u32 << 30u32
+
+/// Internal bit of an endpoint in a handover that the new build has declared.
+priv const PB_FLAG_CLAIMED: u32 = 1u32 << 29u32
+
 /// Minimum pre-allocated endpoint count for `PortBus.with_capacity`.
 priv const PB_MIN_CAP: u64 = 4u64
 
@@ -382,7 +388,7 @@ priv struct PortEndpointRecord {
     pub owner_mod_slot: u16
     /// Transfer direction policy.
     pub access: PortAccess
-    /// Public flags (`PB_ALLOWED_FLAGS`) plus internal `PB_FLAG_DIRTY` bit.
+    /// Public flags (`PB_ALLOWED_FLAGS`) plus the internal `PB_FLAG_*` bits.
     pub flags: u32
     /// Interned component metadata ID currently stored (or filtered when empty), or `0`.
     pub meta_id: u32
@@ -919,9 +925,9 @@ pub fn PortBus.register_port(
         }
         bus.next_gen = pb_next_gen(bus.next_gen)
         let gen: u64 = bus.next_gen
-        let prev_dirty: u32 = bus.endpoints[du].flags & PB_FLAG_DIRTY
+        let internal: u32 = bus.endpoints[du].flags & ~PB_ALLOWED_FLAGS
         bus.endpoints[du].access = access
-        bus.endpoints[du].flags = clean_flags | prev_dirty
+        bus.endpoints[du].flags = clean_flags | internal
         bus.endpoints[du].meta_id = clean_meta
         bus.endpoints[du].resource_hash = clean_hash
         bus.endpoints[du].amount = amount
@@ -965,6 +971,34 @@ pub fn PortBus.register_port(
     true
 }
 
+/// Declares an endpoint of `owner_mod_slot`, which starts empty, also when the mod already has it.
+/// Only in a handover does it keep what it holds, up to `capacity`, however often it is declared.
+/// An endpoint that another mod of the pack left behind is free to take, and starts empty.
+pub fn PortBus.declare_port(
+    mut bus: PortBus,
+    key: PortEndpointKey,
+    owner_mod_slot: u16,
+    access: PortAccess,
+    capacity: i64,
+) -> bool {
+    if pb_find_index(bus, key) is .Some(ii) {
+        let du: u64 = bus.index[ii].dense_idx.to_u64()
+        let cur: PortEndpointRecord = bus.endpoints[du]
+        if (cur.flags & PB_FLAG_HANDOVER) != 0u32 && cur.owner_mod_slot == owner_mod_slot {
+            bus.endpoints[du].flags = cur.flags | PB_FLAG_CLAIMED
+            let kept: i64 = if cur.amount < capacity { cur.amount } else { capacity }
+            return PortBus.register_port(
+                mut bus, key, owner_mod_slot, access, cur.resource_hash, cur.meta_id, kept, capacity, cur.flags,
+            )
+        }
+        let left_behind: bool = (cur.flags & (PB_FLAG_HANDOVER | PB_FLAG_CLAIMED)) == PB_FLAG_HANDOVER
+        if left_behind {
+            pb_remove_dense(mut bus, du)
+        }
+    }
+    PortBus.register_port(mut bus, key, owner_mod_slot, access, 0u64, 0u32, 0i64, capacity, 0u32)
+}
+
 /// Unregisters the endpoint at `key` and queues `key` for dirty-endpoint sync
 /// (so the host can remove it with `PORT_SYNC_FLAG_REMOVE`). Returns `true` if removed.
 @budget(max_heap_allocs: 0)
@@ -976,8 +1010,43 @@ pub fn PortBus.unregister_port(mut bus: PortBus, key: PortEndpointKey) -> bool {
     true
 }
 
+/// Starts to hand the endpoints that `owner_mod_slot` still has over to the next build of the mod.
+/// Call it after the old build has shut down, and `end_handover` once the new one has started.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.begin_handover(mut bus: PortBus, owner_mod_slot: u16) {
+    let i: u64 = 0u64
+    while i < bus.count {
+        if bus.endpoints[i].owner_mod_slot == owner_mod_slot {
+            bus.endpoints[i].flags = bus.endpoints[i].flags | PB_FLAG_HANDOVER
+        }
+        i += 1u64
+    }
+}
+
+/// Ends a handover: removes the endpoints of `owner_mod_slot` that the new build did not declare.
+/// Returns the number of endpoints removed.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.end_handover(mut bus: PortBus, owner_mod_slot: u16) -> u64 {
+    let removed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bus.count {
+        let r: PortEndpointRecord = bus.endpoints[i]
+        let waiting: bool = r.owner_mod_slot == owner_mod_slot && (r.flags & PB_FLAG_HANDOVER) != 0u32
+        if waiting && (r.flags & PB_FLAG_CLAIMED) == 0u32 {
+            pb_remove_dense(mut bus, i)
+            removed += 1u64
+        } else {
+            if waiting {
+                bus.endpoints[i].flags = r.flags & ~(PB_FLAG_HANDOVER | PB_FLAG_CLAIMED)
+            }
+            i += 1u64
+        }
+    }
+    removed
+}
+
 /// Evicts every endpoint owned by `owner_mod_slot` across all dimensions and domains
-/// for clean mod unload or hot reload, queueing each removed key for dirty sync.
+/// for clean mod unload, queueing each removed key for dirty sync.
 /// Returns the number of endpoints removed.
 @budget(max_heap_allocs: 0)
 pub fn PortBus.unregister_mod(mut bus: PortBus, owner_mod_slot: u16) -> u64 {
@@ -1179,7 +1248,7 @@ pub fn PortBus.drain_dirty_endpoints(mut bus: PortBus, mut out: [PortEndpointKey
             if (bus.endpoints[du].flags & PB_FLAG_DIRTY) == 0u32 {
                 false
             } else {
-                bus.endpoints[du].flags = bus.endpoints[du].flags & PB_ALLOWED_FLAGS
+                bus.endpoints[du].flags = bus.endpoints[du].flags & ~PB_FLAG_DIRTY
                 true
             }
         } else {

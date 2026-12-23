@@ -43,7 +43,7 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
           ["2", "`SECT_HOOK_TABLES`", "64-slot lifecycle and frame dispatch tables."],
           ["3", "`SECT_CAP_BITMAP`", "Resolved deny-by-default capability masks."],
           ["4", "`SECT_ASSET_VFS`", "Sorted `xxh64` asset index (`12.26 ns` lookup)."],
-          ["5", "`SECT_BIN_TABLES`", "Subtables indexed by FourCC: `MMAP` (`MVMAP` v1 symbol table, **2,996** `javap`-verified entries across `1.7.10`, `1.21.1`, and `26.1.2`, `413,273 B`) and `BWIN`/`BMAC`/`BLNX` plus `BMOD` alias."],
+          ["5", "`SECT_BIN_TABLES`", "Subtables indexed by FourCC: `MMAP` (`MVMAP` v1 symbol table, **2,996** `javap`-verified entries across `1.7.10`, `1.21.1`, and `26.1.2`, `413,273 B`) and `BWIN`/`BMAC`/`BLNX` plus `BMOD` alias. The `MMAP` header names the one Minecraft version the pack was fused for, and the host refuses to start on any other."],
           ["6", "`SECT_CLASS_PATCHES`", "Declarative `MCPT1` AOT bytecode patch table (`marrow/mcpt1`, `34` built-in Vessel targets, `7,670 B`; `25` client / `11` server active on `1.21.1` and `26.1.2`, `0` on `1.7.10`, `20/20` owner classes verified with `0` `VerifyError`s, `c4f3765`)."],
           ["7", "`SECT_TEX_ATLAS`", "Packed texture atlas pages and UV coordinates."],
           ["8", "`SECT_SHADER_CACHE`", "Pre-validated shader program cache."],

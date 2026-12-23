@@ -1,0 +1,68 @@
+namespace cli
+
+test "host_cpu_on_linux_and_macos_comes_from_the_kernel_not_the_environment" {
+    let environments: [std.sys.EnvMap; 3] = [
+        std.sys.EnvMap.empty(),
+        std.sys.EnvMap.from([("HOSTTYPE", "x86_64"), ("PROCESSOR_ARCHITECTURE", "AMD64"), ("OS", "Windows_NT")])?,
+        std.sys.EnvMap.from([("HOSTTYPE", "aarch64"), ("PROCESSOR_ARCHITECTURE", "ARM64"), ("OS", "Windows_NT")])?,
+    ]
+    let i: u64 = 0u64
+    while i < environments.len() {
+        provide { std.sys.Env.Fixed(environments[i].clone()) } {
+            assert host_cpu_from(.Linux, .Aarch64) is .Arm64
+            assert host_cpu_from(.Linux, .X86_64) is .X64
+            assert host_cpu_from(.Macos, .Aarch64) is .Arm64
+            assert host_cpu_from(.Macos, .X86_64) is .X64
+        }
+        i += 1u64
+    }
+}
+
+test "host_cpu_on_windows_prefers_the_real_cpu_over_the_wow64_one" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PROCESSOR_ARCHITEW6432", "ARM64"), ("PROCESSOR_ARCHITECTURE", "x86")])?) } {
+        assert host_cpu_from(.Windows, .X86_64) is .Arm64
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PROCESSOR_ARCHITECTURE", "ARM64")])?) } {
+        assert host_cpu_from(.Windows, .Aarch64) is .Arm64
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PROCESSOR_ARCHITECTURE", "AMD64")])?) } {
+        assert host_cpu_from(.Windows, .X86_64) is .X64
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PROCESSOR_ARCHITECTURE", "x86")])?) } {
+        assert host_cpu_from(.Windows, .X86_64) is .Ia32
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        assert host_cpu_from(.Windows, .X86_64) is .X64
+    }
+}
+
+test "host_cpu_receipt_names_and_launcher_archs_are_stable" {
+    assert HostCpu.X64.receipt_name() == "x64"
+    assert HostCpu.Arm64.receipt_name() == "arm64"
+    assert HostCpu.Ia32.receipt_name() == "ia32"
+    assert HostCpu.X64.launcher_arch() is .X64
+    assert HostCpu.Arm64.launcher_arch() is .Arm64
+    assert HostCpu.Ia32.launcher_arch() is .X64
+}
+
+test "host_os_facts_agree_when_the_environment_claims_windows" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OS", "Windows_NT")])?) } {
+        match host_os() {
+            .Windows => {
+                assert is_win() && !is_macos()
+                assert platform_name() == "win32"
+                assert runtime_lib_name() == "marrow.dll"
+            },
+            .Macos => {
+                assert is_macos() && !is_win()
+                assert platform_name() == "darwin"
+                assert runtime_lib_name() == "libmarrow.dylib"
+            },
+            .Linux => {
+                assert !is_win() && !is_macos()
+                assert platform_name() == "linux"
+                assert runtime_lib_name() == "libmarrow.so"
+            },
+        }
+    }
+}

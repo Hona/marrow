@@ -27,12 +27,12 @@ priv fn v2t_budget_client_tick() -> u64 needs { marrow.Core, marrow.Input } {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2t_budget_tick_v2(mut st: VitalsState, mut inp: VitalsV2Input) needs { marrow.Core, marrow.Input } {
-    tick_v2(mut st, mut inp)
+priv fn v2t_budget_tick_v2(mut st: VitalsState) needs { marrow.Core, marrow.Input } {
+    tick_v2(mut st)
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2t_budget_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldRead } {
+priv fn v2t_budget_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.WorldRead } {
     on_hud_2d()
 }
 
@@ -87,30 +87,31 @@ test "vitals_v2_tick_zero_alloc_and_f6_toggle" {
     }
 
     let st: VitalsState = VitalsState.new()
-    let inp: VitalsV2Input = VitalsV2Input.new()
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.frame = 10u64
         s.dt = 1.0f32 / 120.0f32
     })
 
     let t: u64 = provide { marrow.SimHostV2(sim) } {
-        v2t_budget_tick_v2(mut st, mut inp)
+        v2t_budget_tick_v2(mut st)
         v2t_budget_client_tick()
     }
     assert t == 10u64 && st.visible && st.fps_ewma > 100.0f32
     assert !provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot().present }
 
+    marrow.sim_tap_key(sim, marrow.KEY_F6)
     marrow.sim_set_key(sim, marrow.KEY_F6, true)
-    provide { marrow.SimHostV2(sim) } { v2t_budget_tick_v2(mut st, mut inp) }
-    assert !st.visible && inp.prev_f6
+    provide { marrow.SimHostV2(sim) } { v2t_budget_tick_v2(mut st) }
+    assert !st.visible
     // Holding F6 does not flicker visibility.
-    provide { marrow.SimHostV2(sim) } { v2t_budget_tick_v2(mut st, mut inp) }
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } { v2t_budget_tick_v2(mut st) }
     assert !st.visible
     marrow.sim_set_key(sim, marrow.KEY_F6, false)
-    provide { marrow.SimHostV2(sim) } { v2t_budget_tick_v2(mut st, mut inp) }
+    provide { marrow.SimHostV2(sim) } { v2t_budget_tick_v2(mut st) }
     assert !st.visible
-    marrow.sim_set_key(sim, marrow.KEY_F6, true)
-    provide { marrow.SimHostV2(sim) } { v2t_budget_tick_v2(mut st, mut inp) }
+    marrow.sim_tap_key(sim, marrow.KEY_F6)
+    provide { marrow.SimHostV2(sim) } { v2t_budget_tick_v2(mut st) }
     assert st.visible
 }
 
@@ -154,8 +155,7 @@ test "vitals_v2_hud_honest_unmeasured_and_contiguous_sparkline" {
         record_frame(mut st, 0.008f32 + (k % 5u32).to_f32() * 0.001f32)
         k += 1u32
     }
-    let inp: VitalsV2Input = VitalsV2Input.new()
-    provide { marrow.SimHostV2(sim) } { render_hud_v2(mut st, mut inp) }
+    provide { marrow.SimHostV2(sim) } { render_hud_v2(mut st) }
 
     let bar_col: u32 = fps_color(st)
     let spark_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
@@ -210,14 +210,12 @@ test "vitals_v2_show_coords_toggle_and_same_plate_layout" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_cfg_off, |mut s: marrow.SimState| { s.dt = 0.016f32 })
 
     let st_a: VitalsState = VitalsState.new()
-    let inp_a: VitalsV2Input = VitalsV2Input.new()
-    provide { marrow.SimHostV2(sim_base) } { render_hud_v2_at(mut st_a, mut inp_a, .None) }
+    provide { marrow.SimHostV2(sim_base) } { render_hud_v2_at(mut st_a, .None) }
 
     // Default show_coords == false with in-world coordinates stays identical to title screen.
     let st_b: VitalsState = VitalsState.new()
-    let inp_b: VitalsV2Input = VitalsV2Input.new()
     v2t_budget_set_coords(mut st_b, pos)
-    provide { marrow.SimHostV2(sim_cfg_off) } { render_hud_v2(mut st_b, mut inp_b) }
+    provide { marrow.SimHostV2(sim_cfg_off) } { render_hud_v2(mut st_b) }
 
     let cnt_a: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim_base, |mut s: marrow.SimState| -> u64 { s.surfaces.len() * 100u64 + s.glyphs.len() })
     let cnt_b: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim_cfg_off, |mut s: marrow.SimState| -> u64 { s.surfaces.len() * 100u64 + s.glyphs.len() })
@@ -230,7 +228,7 @@ test "vitals_v2_show_coords_toggle_and_same_plate_layout" {
     marrow.sim_advance_frame(sim_cfg_off)
     provide { marrow.SimHostV2(sim_cfg_off) } {
         load_config_v2(mut st_b)
-        render_hud_v2_at(mut st_b, mut inp_b, .None)
+        render_hud_v2_at(mut st_b, .None)
     }
     assert st_b.show_coords
     let cnt_menu: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim_cfg_off, |mut s: marrow.SimState| -> u64 { s.glyphs.len() })
@@ -238,7 +236,7 @@ test "vitals_v2_show_coords_toggle_and_same_plate_layout" {
 
     // In-world with show_coords == true draws XYZ beneath summary on the exact same 1px-bordered plate.
     marrow.sim_advance_frame(sim_cfg_off)
-    provide { marrow.SimHostV2(sim_cfg_off) } { render_hud_v2(mut st_b, mut inp_b) }
+    provide { marrow.SimHostV2(sim_cfg_off) } { render_hud_v2(mut st_b) }
     let coords_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim_cfg_off, |mut s: marrow.SimState| -> bool {
         if s.surfaces.len() != 2u64 || s.glyphs.len() != 3u64 {
             return false
@@ -332,28 +330,17 @@ test "vitals_v2_hot_box_handle_stability_120_frames_and_percentiles" {
     assert s1.fps_ewma > 20.0f32 && s1.fps_ewma <= 105.0f32
 
     // Clicking [+] expands the card across frames and displays the live rolling percentiles.
-    let chip_rect: marrow.Rect = std.sync.Shared.with_mutex<marrow.SimState, marrow.Rect>(sim, |mut s: marrow.SimState| -> marrow.Rect {
-        let (_l, r, _st) = s.surfaces[1u64]
-        r
-    })
     marrow.sim_advance_frame(sim)
+    marrow.sim_click(sim, "vitals.more")
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.dt = 0.010f32
-        s.pointer_x = chip_rect.x + 2.0f32
-        s.pointer_y = chip_rect.y + 2.0f32
-        s.mouse_buttons = 1u32
     })
     provide { marrow.SimHostV2(sim) } { on_hud_2d() }
     let s_exp: VitalsLiveSnapshot = provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot() }
     assert s_exp.expanded && s_exp.handle == h0
     assert v2t_glyph_text(sim, "vitals.stats") == .Some("p95 20.0 ms \u{00B7} 1% 25 fps \u{00B7} boot 0 \u{00B5}s")
 
-    // Release mouse and push 120 steady 8.0 ms frames; old 20/40/50 ms spikes roll out completely.
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.mouse_buttons = 0u32
-        s.pointer_x = 0.0f32
-        s.pointer_y = 0.0f32
-    })
+    // Push 120 steady 8.0 ms frames; old 20/40/50 ms spikes roll out completely.
     let j: u32 = 0u32
     while j < 120u32 {
         marrow.sim_advance_frame(sim)
@@ -372,9 +359,9 @@ test "vitals_v2_hot_box_handle_stability_120_frames_and_percentiles" {
     assert v2t_near_f32(s2.p1_low_fps, 125.0f32, 0.25f32)
     assert v2t_glyph_text(sim, "vitals.stats") == .Some("p95 8.0 ms \u{00B7} 1% 125 fps \u{00B7} boot 0 \u{00B5}s")
 
-    // F6 rising-edge toggle via on_client_tick hides the plate without double-toggling in on_hud_2d,
-    // and keeps recording per-frame dt while hidden.
-    marrow.sim_set_key(sim, marrow.KEY_F6, true)
+    // An F6 press toggles in on_client_tick only, hiding the plate while on_hud_2d keeps
+    // recording per-frame dt.
+    marrow.sim_tap_key(sim, marrow.KEY_F6)
     provide { marrow.SimHostV2(sim) } { let _: u64 = on_client_tick() }
     marrow.sim_advance_frame(sim)
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
@@ -385,10 +372,9 @@ test "vitals_v2_hot_box_handle_stability_120_frames_and_percentiles" {
     let s_hid: VitalsLiveSnapshot = provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot() }
     assert hidden_surfaces == 0u64 && !s_hid.visible && s_hid.hud_frames == s2.hud_frames + 1u64
 
-    // Release and press F6 again restores visibility on the exact same handle.
-    marrow.sim_set_key(sim, marrow.KEY_F6, false)
+    // Pressing F6 again restores visibility on the exact same handle.
+    marrow.sim_tap_key(sim, marrow.KEY_F6)
     provide { marrow.SimHostV2(sim) } { let _: u64 = on_client_tick() }
-    marrow.sim_set_key(sim, marrow.KEY_F6, true)
     marrow.sim_advance_frame(sim)
     provide { marrow.SimHostV2(sim) } { on_hud_2d() }
     let s_vis: VitalsLiveSnapshot = provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot() }
@@ -607,20 +593,9 @@ test "vitals_v2_steady_state_zero_heap_allocs" {
 
     // Warm up box allocation, full 120-sample ring, and expand the card via [+] click.
     provide { marrow.SimHostV2(sim) } { on_hud_2d() }
-    let chip_rect: marrow.Rect = std.sync.Shared.with_mutex<marrow.SimState, marrow.Rect>(sim, |mut s: marrow.SimState| -> marrow.Rect {
-        let (_l, r, _st) = s.surfaces[1u64]
-        r
-    })
     marrow.sim_advance_frame(sim)
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.pointer_x = chip_rect.x + 2.0f32
-        s.pointer_y = chip_rect.y + 2.0f32
-        s.mouse_buttons = 1u32
-    })
+    marrow.sim_click(sim, "vitals.more")
     provide { marrow.SimHostV2(sim) } { on_hud_2d() }
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.mouse_buttons = 0u32
-    })
     let warm: u32 = 0u32
     while warm < 124u32 {
         marrow.sim_advance_frame(sim)
@@ -652,7 +627,7 @@ test "vitals_v2_steady_state_zero_heap_allocs" {
     }
 
     // Hidden steady-state frame directly under raw SimHostV2 also performs 0 heap allocs.
-    marrow.sim_set_key(sim, marrow.KEY_F6, true)
+    marrow.sim_tap_key(sim, marrow.KEY_F6)
     provide { marrow.SimHostV2(sim) } { let _: u64 = v2t_budget_client_tick() }
     marrow.sim_advance_frame(sim)
     provide { marrow.SimHostV2(sim) } {
@@ -692,9 +667,8 @@ test "vitals_v2_never_prints_zero_fps_or_nan_and_uses_wall_time_fallback" {
     st_nan.sample_count = 1u32
     st_nan.p95_ms = std.f32.NAN
     st_nan.p1_low_fps = std.f32.INFINITY
-    let inp_nan: VitalsV2Input = VitalsV2Input.new()
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } { render_hud_v2(mut st_nan, mut inp_nan) }
+    provide { marrow.SimHostV2(sim) } { render_hud_v2(mut st_nan) }
     assert v2t_glyph_text(sim, "vitals.summary") == .Some("-- FPS \u{00B7} -- ms \u{00B7} 0 mods")
     assert v2t_glyph_text(sim, "vitals.stats") == .Some("p95 -- ms \u{00B7} 1% -- fps \u{00B7} boot 0 \u{00B5}s")
 
@@ -723,11 +697,8 @@ test "vitals_v2_never_prints_zero_fps_or_nan_and_uses_wall_time_fallback" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2t_budget_render_hud_at(
-    mut st: VitalsState,
-    mut inp: VitalsV2Input,
-) needs { marrow.Core, marrow.UiV2, marrow.Input } {
-    render_hud_v2_at(mut st, mut inp, .None)
+priv fn v2t_budget_render_hud_at(mut st: VitalsState) needs { marrow.Core, marrow.UiV2 } {
+    render_hud_v2_at(mut st, .None)
 }
 
 test "vitals_v2_honors_hud_hidden_and_visible_cfg_zero_alloc" {
@@ -749,16 +720,13 @@ test "vitals_v2_honors_hud_hidden_and_visible_cfg_zero_alloc" {
     marrow.sim_advance_frame(sim)
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "1")
-        s.mouse_buttons = 1u32
     })
     let st: VitalsState = VitalsState.new()
-    let inp: VitalsV2Input = VitalsV2Input.new()
     provide { marrow.SimHostV2(sim) } {
         on_config_reload()
         v2t_budget_hud_2d()
-        v2t_budget_render_hud_at(mut st, mut inp)
+        v2t_budget_render_hud_at(mut st)
     }
-    assert inp.prev_mouse_left
     let empty1: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
         s.surfaces.len() == 0u64 && s.glyphs.len() == 0u64 && s.tree.len() == 0u64
     })
@@ -775,7 +743,7 @@ test "vitals_v2_honors_hud_hidden_and_visible_cfg_zero_alloc" {
     provide { marrow.SimHostV2(sim) } {
         on_config_reload()
         v2t_budget_hud_2d()
-        v2t_budget_render_hud_at(mut st, mut inp)
+        v2t_budget_render_hud_at(mut st)
     }
     let empty2: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
         s.surfaces.len() == 0u64 && s.glyphs.len() == 0u64 && s.tree.len() == 0u64
@@ -786,7 +754,6 @@ test "vitals_v2_honors_hud_hidden_and_visible_cfg_zero_alloc" {
     marrow.sim_advance_frame(sim)
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         let _ = s.config.insert(VISIBLE_CFG_KEY.clone(), "")
-        s.mouse_buttons = 0u32
     })
     provide { marrow.SimHostV2(sim) } {
         on_config_reload()
@@ -866,16 +833,15 @@ test "vitals_v2_plate_region_middot_and_steady_state_cache_hits" {
 
     // Direct render_hud_v2_at also performs 0 heap allocs on warmed same-tuple steady-state frames.
     let st_dir: VitalsState = VitalsState.new()
-    let inp_dir: VitalsV2Input = VitalsV2Input.new()
     record_frame(mut st_dir, 1.0f32 / 120.0f32)
-    provide { marrow.SimHostV2(sim) } { render_hud_v2_at(mut st_dir, mut inp_dir, .None) }
+    provide { marrow.SimHostV2(sim) } { render_hud_v2_at(mut st_dir, .None) }
     let dir_sum0: u64 = st_dir.hud_cache.summary_rebuilds
     let dir_met0: u64 = st_dir.hud_cache.metrics_rebuilds
     provide { marrow.SimHostV2(sim) } {
         provide { marrow.VtableInvoker = V2tNoopInvoker } {
             provide { marrow.UiV2 = marrow.BmodUiLayer(zero) } {
-                v2t_budget_render_hud_at(mut st_dir, mut inp_dir)
-                v2t_budget_render_hud_at(mut st_dir, mut inp_dir)
+                v2t_budget_render_hud_at(mut st_dir)
+                v2t_budget_render_hud_at(mut st_dir)
             }
         }
     }
@@ -960,7 +926,6 @@ test "vitals_v2_hud_hidden_icase_ignores_chip_click_and_zero_alloc" {
         )
     assert base_nodes == 3u64 && base_excl == 1u64
     let st: VitalsState = VitalsState.new()
-    let inp: VitalsV2Input = VitalsV2Input.new()
 
     // All trimmed ASCII case-insensitive truthy values suppress with 0 allocs, 0 nodes/draws/exclusions,
     // and ignore clicks aimed directly at the [+] chip.
@@ -973,12 +938,12 @@ test "vitals_v2_hud_hidden_icase_ignores_chip_click_and_zero_alloc" {
             let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), v.clone())
             s.pointer_x = chip_r.x + 2.0f32
             s.pointer_y = chip_r.y + 2.0f32
-            s.mouse_buttons = if (ti & 1u64) == 0u64 { 1u32 } else { 0u32 }
+            let _ = s.clicks.insert("vitals.more")
         })
         provide { marrow.SimHostV2(sim) } {
             v2t_budget_config_reload()
             v2t_budget_hud_2d()
-            v2t_budget_render_hud_at(mut st, mut inp)
+            v2t_budget_render_hud_at(mut st)
         }
         let counts: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
             s.surfaces.len() + s.glyphs.len() + s.tree.len() + s.exclusions.len()
@@ -1036,11 +1001,7 @@ test "vitals_v2_hud_hidden_icase_ignores_chip_click_and_zero_alloc" {
 
     // A fresh click on [+] after unhiding expands cleanly.
     marrow.sim_advance_frame(sim)
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.pointer_x = chip_r.x + 2.0f32
-        s.pointer_y = chip_r.y + 2.0f32
-        s.mouse_buttons = 1u32
-    })
+    marrow.sim_click(sim, "vitals.more")
     provide { marrow.SimHostV2(sim) } { on_hud_2d() }
     assert provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot().expanded }
 }
@@ -1322,7 +1283,6 @@ test "vitals_v2_show_fps_and_show_coords_independent_and_split" {
 
     // Direct sandbox split helpers: read_vitals_config_v2 + sample_world_coords_v2 + render_hud_v2_with_config.
     let st: VitalsState = VitalsState.new()
-    let inp: VitalsV2Input = VitalsV2Input.new()
     let dim: i32 = 0i32
     let manual_cfg: VitalsV2Config = VitalsV2Config {
         enabled: true,
@@ -1338,7 +1298,7 @@ test "vitals_v2_show_fps_and_show_coords_independent_and_split" {
         assert sampled_cfg.show_fps && !sampled_cfg.show_coords
         let sampled_pos: Option<marrow.Vec3d> = sample_world_coords_v2(mut st, mut dim)
         assert sampled_pos is .Some(_) && dim == 0i32
-        render_hud_v2_with_config(mut st, mut inp, manual_cfg, sampled_pos, .Some(dim))
+        render_hud_v2_with_config(mut st, manual_cfg, sampled_pos, .Some(dim))
     }
     assert v2t_glyph_text(sim, "vitals.summary") is .None
     assert v2t_glyph_text(sim, "vitals.coords") == .Some("XYZ: 10 64 -6 (OW)")
@@ -1392,17 +1352,11 @@ test "vitals_v2_position_anchors_and_enabled_dormancy" {
         return
     }
     assert br.x == 400.0f32 - br.w - 8.0f32 && br.y == 240.0f32 - br.h - 8.0f32
-    let chip_r: marrow.Rect = std.sync.Shared.with_mutex<marrow.SimState, marrow.Rect>(sim, |mut s: marrow.SimState| -> marrow.Rect {
-        let (_l, r, pst) = s.surfaces[0u64]
-        assert pst.radius_px == 0u8
-        s.surfaces[1u64].1
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.surfaces[0u64].2.radius_px == 0u8
     })
     marrow.sim_advance_frame(sim)
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.pointer_x = chip_r.x + 2.0f32
-        s.pointer_y = chip_r.y + 2.0f32
-        s.mouse_buttons = 1u32
-    })
+    marrow.sim_click(sim, "vitals.more")
     provide { marrow.SimHostV2(sim) } { on_hud_2d() }
     let .Some(card_r) = v2t_region_rect(sim, "vitals.card") else {
         assert false
@@ -1415,7 +1369,6 @@ test "vitals_v2_position_anchors_and_enabled_dormancy" {
     // Bottom-left corner anchors at x = 8, y = 240 - h - 8.
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.config.insert(POSITION_CFG_KEY.clone(), "bottom_left")
-        s.mouse_buttons = 0u32
     })
     marrow.sim_advance_frame(sim)
     provide { marrow.SimHostV2(sim) } {
@@ -1433,8 +1386,8 @@ test "vitals_v2_position_anchors_and_enabled_dormancy" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.config.insert(ENABLED_CFG_KEY.clone(), "0")
     })
-    marrow.sim_set_key(sim, marrow.KEY_F6, true)
     marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, marrow.KEY_F6)
     provide { marrow.SimHostV2(sim) } {
         v2t_budget_config_reload()
         let _: u64 = v2t_budget_client_tick()
@@ -1448,7 +1401,6 @@ test "vitals_v2_position_anchors_and_enabled_dormancy" {
     assert draws_off == 0u64
 
     // Re-enabling resumes rendering cleanly.
-    marrow.sim_set_key(sim, marrow.KEY_F6, false)
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.config.insert(ENABLED_CFG_KEY.clone(), "true")
     })
@@ -1638,8 +1590,7 @@ test "vitals_v2_scans_mod_slots_64_through_255_and_keeps_refresh_interval" {
     let st: VitalsState = VitalsState.new()
     st.expanded = true
     record_frame(mut st, 1.0f32 / 120.0f32)
-    let inp: VitalsV2Input = VitalsV2Input.new()
-    provide { marrow.SimHostV2(sim) } { render_hud_v2(mut st, mut inp) }
+    provide { marrow.SimHostV2(sim) } { render_hud_v2(mut st) }
     assert match v2t_glyph_text(sim, "vitals.summary") {
         .Some(txt) => txt.contains("65 mods"),
         .None => false,
@@ -1675,7 +1626,7 @@ test "vitals_v2_scans_mod_slots_64_through_255_and_keeps_refresh_interval" {
 
     assert provide { marrow.SimHostV2(sim) } { count_live_mods_v2() } == 66u32
     marrow.sim_advance_frame(sim)
-    provide { marrow.SimHostV2(sim) } { render_hud_v2(mut st, mut inp) }
+    provide { marrow.SimHostV2(sim) } { render_hud_v2(mut st) }
     assert match v2t_glyph_text(sim, "vitals.summary") {
         .Some(txt) => txt.contains("66 mods"),
         .None => false,
@@ -1705,4 +1656,55 @@ test "vitals_v2_scans_mod_slots_64_through_255_and_keeps_refresh_interval" {
     marrow.sim_advance_frame(sim)
     provide { marrow.SimHostV2(sim) } { on_hud_2d() }
     assert provide { marrow.SimHostV2(sim) } { v2t_cache_counts().2 } == scan0 + 1u64
+}
+
+test "vitals_v2_click_by_id_toggles_the_card" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let more_role: Option<marrow.UiRole> = std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.UiRole>>(sim, |mut s: marrow.SimState| -> Option<marrow.UiRole> {
+        let i: u64 = 0u64
+        while i < s.tree.len() {
+            if s.tree[i].id == "vitals.more" { return .Some(s.tree[i].role) }
+            i += 1u64
+        }
+        .None
+    })
+    assert more_role == .Some(marrow.UiRole.Button)
+    assert v2t_region_rect(sim, "vitals.card") is .None
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_click(sim, "vitals.more")
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    assert v2t_region_rect(sim, "vitals.card") is .Some(_)
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_click(sim, "vitals.more")
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    assert v2t_region_rect(sim, "vitals.card") is .None
+}
+
+test "vitals_v2_f6_tap_shorter_than_a_tick_toggles_once" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    assert provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot().visible }
+
+    // Pressed and released between two polls: the key is never seen held.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, marrow.KEY_F6)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        let _: u64 = on_client_tick()
+        on_hud_2d()
+    }
+    assert !provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot().visible }
 }

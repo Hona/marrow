@@ -439,6 +439,40 @@ pub fn is_supported_mc_version(mc_code: str) -> bool {
     mc_code == "1.7.10" || mc_code == "1.21.1" || mc_code == "26.1.2"
 }
 
+/// Returns the supported Minecraft targets that `solve_pack_v2` can build all of `mods` for,
+/// newest first. Empty when no single version runs the whole pack.
+pub fn common_mc_versions(mods: Vec<ModManifest>) -> Vec<str> {
+    let newest_first: [str; 3] = ["26.1.2", "1.21.1", "1.7.10"]
+    let out: Vec<str> = []
+    for mc_code in newest_first {
+        let mc_ver: semver.Version = match parse_ver_v2(mc_code, 0u32) {
+            .Ok { value } => move value,
+            .Err { .. } => continue,
+        }
+        let every_id_covered: bool = mods.len() > 0u64
+        let i: u64 = 0u64
+        while i < mods.len() && every_id_covered {
+            every_id_covered = any_release_supports_mc(mods, mods[i].id, mc_code, mc_ver)
+            i += 1u64
+        }
+        if every_id_covered {
+            out.push(mc_code.clone())
+        }
+    }
+    out
+}
+
+priv fn any_release_supports_mc(mods: Vec<ModManifest>, id: str, mc_code: str, mc_ver: semver.Version) -> bool {
+    let i: u64 = 0u64
+    while i < mods.len() {
+        if mods[i].id == id && mod_supports_mc(mods[i], mc_code, mc_ver) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn to_semver_kind(kind: PkgKind) -> semver.PkgKind {
     match kind {
         PkgKind.Mod => semver.PkgKind.Mod,

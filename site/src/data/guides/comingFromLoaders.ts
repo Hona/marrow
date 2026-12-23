@@ -386,7 +386,7 @@ pub fn send_toggle(machine_id: u32) -> bool needs { marrow.Host } {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow dev ember --game-dir ./run --slot 0`,
+marrow dev ember --game-dir ./run`,
       },
       {
         type: "code",
@@ -704,7 +704,7 @@ pub fn on_net_c2s() needs { marrow.Host } {
         lang: "shell",
         label: "Terminal",
         code: `marrow test compass
-marrow dev compass --game-dir ./run --slot 0`,
+marrow dev compass --game-dir ./run`,
       },
     ],
   },
@@ -1678,7 +1678,7 @@ test "tags, recipes, and Silk Touch loot match pack rules" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test pack
-marrow dev pack --game-dir ./run --slot 0`,
+marrow dev pack --game-dir ./run`,
       },
       {
         type: "files",

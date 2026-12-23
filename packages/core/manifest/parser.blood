@@ -423,7 +423,7 @@ priv fn parse_deps_list(src: str, mut pos: u64, mut line: u32) -> Vec<DepSpec> f
 /// optional commas, arbitrary whitespace, LF/CRLF line endings, and an optional
 /// leading UTF-8 BOM. `id` and `version` are required; `name` defaults to `id`,
 /// `side` defaults to `Side.Both`, and all remaining optional fields default to
-/// empty (or `0` for `allow_caps`).
+/// empty (or `0` for `allow_caps` and `false` for `keeps_state`).
 pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
     let pos: u64 = 0u64
     let line: u32 = 1u32
@@ -464,6 +464,7 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
     let repo: str = ""
     let exports: Vec<str> = []
     let allow_caps: u64 = 0u64
+    let keeps_state: bool = false
 
     let has_id: bool = false
     let has_name: bool = false
@@ -482,6 +483,7 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
     let has_repo: bool = false
     let has_exports: bool = false
     let has_allow_caps: bool = false
+    let has_keeps_state: bool = false
 
     let id_line: u32 = start_line
     let version_line: u32 = start_line
@@ -614,6 +616,13 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
             }
             allow_caps = parse_caps_list(src, mut pos, mut line)?
             has_allow_caps = true
+        } else if key == "keeps_state" {
+            let word: str = read_ident(src, mut pos)
+            if has_keeps_state || (word != "true" && word != "false") {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            keeps_state = word == "true"
+            has_keeps_state = true
         } else {
             fail ManifestError.Syntax { line: field_line }
         }
@@ -679,6 +688,7 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
         repo: repo
         exports: move exports
         allow_caps: allow_caps
+        keeps_state: keeps_state
     }
 }
 
@@ -735,6 +745,9 @@ pub fn format_manifest(m: ModManifest) -> str {
     if m.allow_caps != 0u64 {
         b.push_str("\n    allow_caps: ")
         b.push_str(format_caps(m.allow_caps))
+    }
+    if m.keeps_state {
+        b.push_str("\n    keeps_state: true")
     }
     b.push_str("\n}\n")
     finish_utf8(b)

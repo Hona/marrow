@@ -240,7 +240,7 @@ public class TestKb {
         MemoryUtil.memFree(in);
         MemoryUtil.memFree(out);
         MemoryUtil.memFree(small);
-        lib.free();                                              // NativeResource.free() -> dlclose
+        // No lib.free(): it calls dlclose, and this thread would later exit into unmapped code (BLD-001).
     }
 }
 ```
@@ -335,5 +335,5 @@ On LP64 platforms (macOS arm64, Linux x86-64/arm64) `size_t` is 8 bytes, so `lon
 2. In `.blood`: `namespace ...`, `@export("c_name")` on `pub fn`; use `[u8]` / `mut [u8]` for length-delimited buffers, scalar returns for sizing totals (`i64` with negative overflow sentinels), and 64-bit opaque handles from `std.hot.try_box_new_shared` for state.
 3. Build: `blood --db <dir> build <pkg> --cdylib -o libfoo.dylib --emit-header foo.h` (optionally `--rt-prefix foo` when several Blood dylibs share one process).
 4. Host: `Library.loadNative(null, absAbsPath)` (or JNA `Native.load`), bind symbols with `getFunctionAddress`, call through `JNI.invoke*` with the function address last; always check the `*_cdylib_last_trap()` hook after each call.
-5. Buffer discipline: probe with `(0, 0)`, allocate the returned total, re-call with that capacity, assert `ret == total`, keep input/output buffers disjoint, free via `MemoryUtil.memFree` / `lib.free()`.
+5. Buffer discipline: probe with `(0, 0)`, allocate the returned total, re-call with that capacity, assert `ret == total`, keep input/output buffers disjoint, free buffers via `MemoryUtil.memFree`. Never free the library itself (`BLD-001`).
 6. Threads: call `blood_thread_enter()` at entry and `blood_thread_leave()` at exit for every JVM/foreign thread that calls into the dylib, and do not call Blood exports from a JVM signal handler.

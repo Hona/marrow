@@ -2758,6 +2758,7 @@ pub fn rtw_port_sync_state_for(
 }
 
 /// Registers or updates a `PortBus` endpoint on `b.port_bus` enforcing `owner_mod_slot` ownership.
+/// It starts empty, except when a reload hands it over with what it holds.
 pub fn rtw_port_register_for(
     mut b: HostBridge,
     owner_mod_slot: u16,
@@ -2777,7 +2778,7 @@ pub fn rtw_port_register_for(
         return false
     }
     let key: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(dim, x, y, z, face, dom)
-    world_mirror.PortBus.register_port(mut b.port_bus, key, owner_mod_slot, acc, 0u64, 0u32, 0i64, capacity, 0u32)
+    world_mirror.PortBus.declare_port(mut b.port_bus, key, owner_mod_slot, acc, capacity)
 }
 
 /// Unregisters a `PortBus` endpoint on `b.port_bus` only when owned by `owner_mod_slot`.

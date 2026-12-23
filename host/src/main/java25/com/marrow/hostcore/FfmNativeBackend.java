@@ -27,7 +27,7 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
  * Instantiated by {@link NativeBackend#create()} on Java 22+.
  *
  * <p>All native library mappings and long-lived off-heap allocations live in {@link Arena#global()}
- * so Windows {@code FreeLibrary} is never called during JVM teardown (preserving {@code BLD-001}
+ * so the runtime library is never unloaded during JVM teardown (preserving {@code BLD-001}
  * safety). Short-lived string marshaling reuses an 8 KiB per-thread direct scratch segment with a
  * zero-allocation ASCII fast path and spills to a temporary {@link Arena#ofConfined()} only when
  * the encoded payload exceeds {@value #SCRATCH_BYTES} bytes or a call re-enters on the same thread.

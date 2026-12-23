@@ -240,6 +240,31 @@ test "solve_pack_v2 resolves provides virtual aliases and optional_deps" {
     }
 }
 
+test "common_mc_versions lists what the whole pack supports, newest first" {
+    let any: ModManifest = mk_v2("any", "1.0.0", ["1.7.10", "1.21.1", "26.1.2"], 0u64, 0u64, [])
+    assert common_mc_versions([any]) == ["26.1.2", "1.21.1", "1.7.10"]
+
+    let older: Vec<ModManifest> = [
+        mk_v2("any", "1.0.0", ["1.7.10", "1.21.1", "26.1.2"], 0u64, 0u64, []),
+        mk_v2("old", "1.0.0", ["1.7.10", "~1.21"], 0u64, 0u64, []),
+    ]
+    assert common_mc_versions(older) == ["1.21.1", "1.7.10"]
+
+    // Like the solver, count an id as covered when any of its releases supports the version.
+    let releases: Vec<ModManifest> = [
+        mk_v2("lib", "1.0.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2("lib", "2.0.0", ["26.1.2"], 0u64, 0u64, []),
+    ]
+    assert common_mc_versions(releases) == ["26.1.2", "1.21.1"]
+
+    let split: Vec<ModManifest> = [
+        mk_v2("left", "1.0.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2("right", "1.0.0", ["26.1.2"], 0u64, 0u64, []),
+    ]
+    assert common_mc_versions(split).len() == 0u64
+    assert common_mc_versions(Vec.new<ModManifest>()).len() == 0u64
+}
+
 test "solve_pack_v2 enforces mc version compatibility" {
     assert is_supported_mc_version("1.7.10")
     assert is_supported_mc_version("1.21.1")

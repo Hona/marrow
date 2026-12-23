@@ -750,7 +750,7 @@ pub fn mod_parity_check_path_syntax(raw_path: str, label: str, allow_dir: bool) 
     .Ok(move trimmed)
 }
 
-priv fn mp_is_strictly_within(candidate: str, root: str) -> bool needs { std.sys.Env } {
+priv fn mp_is_strictly_within(candidate: str, root: str) -> bool {
     if parity_paths_equal(candidate, root) {
         return false
     }
@@ -798,7 +798,7 @@ pub fn mod_parity_resolve_input_file(
     raw_file: str,
     label: str,
     allowed_root: str,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<str, str> needs { std.sys.Fs } {
     let cleaned: str = match mod_parity_check_path_syntax(raw_file, label, false) {
         .Ok(v) => move v,
         .Err(e) => return .Err(e.clone()),
@@ -833,7 +833,7 @@ pub fn mod_parity_resolve_output_file(
     raw_file: str,
     label: str,
     allowed_root: str,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<str, str> needs { std.sys.Fs } {
     let cleaned: str = match mod_parity_check_path_syntax(raw_file, label, false) {
         .Ok(v) => move v,
         .Err(e) => return .Err(e.clone()),
@@ -1339,7 +1339,7 @@ priv fn mp_parse_assertions(arr: std.json.Cursor, label: str) -> Result<Vec<ModP
 pub fn mod_parity_parse_manifest(
     src: str,
     repo_root: str,
-) -> Result<ModParityManifest, str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<ModParityManifest, str> needs { std.sys.Fs } {
     let bytes: [u8] = src
     let root: std.json.Cursor = std.json.Cursor.new(bytes)
     let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .Err("Failed to parse parity manifest: malformed JSON") }
@@ -1757,7 +1757,7 @@ pub fn mod_parity_parse_manifest(
 pub fn mod_parity_load_manifest(
     manifest_path: str,
     repo_root: str,
-) -> Result<(str, ModParityManifest), str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<(str, ModParityManifest), str> needs { std.sys.Fs } {
     let safe_path: str = match mod_parity_resolve_input_file(manifest_path, "parity manifest", "") {
         .Ok(p) => move p,
         .Err(e) => return .Err(e.clone()),
@@ -2001,7 +2001,7 @@ pub fn mod_parity_prepare_capture(
     game_dir: str,
     defaults: ModParityDefaults,
     overrides: [ModParityKv],
-) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<(str, str), str> needs { std.sys.Fs } {
     let safe_dir: str = match mod_parity_resolve_output_dir(game_dir, "capture game directory") {
         .Ok(d) => move d,
         .Err(e) => return .Err(e.clone()),
@@ -2036,7 +2036,7 @@ priv fn mp_find_case_png(
     root_dir: str,
     c: ModParityCase,
     label: str,
-) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Option<str>, str> needs { std.sys.Fs } {
     let cands: [str; 2] = ["${c.id}.png", "${c.mod_name}/${c.id}.png"]
     let i: u64 = 0u64
     while i < 2u64 {
@@ -2061,7 +2061,7 @@ priv fn mp_find_case_png(
 pub fn mod_parity_resolve_golden_png(
     c: ModParityCase,
     repo_root: str,
-) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Option<str>, str> needs { std.sys.Fs } {
     if c.reference_mode != "golden" || c.golden_path.len() == 0u64 {
         return .Ok(.None)
     }
@@ -2081,7 +2081,7 @@ priv fn mp_find_reference_png(
     ref_dir: str,
     c: ModParityCase,
     repo_root: str,
-) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Option<str>, str> needs { std.sys.Fs } {
     match mp_find_case_png(ref_dir, c, "reference PNG") {
         .Ok(.Some(p)) => .Ok(.Some(p.clone())),
         .Ok(.None) => mod_parity_resolve_golden_png(c, repo_root),
@@ -2542,7 +2542,7 @@ pub fn mod_parity_compare_pack(
     jar_path_raw: str,
     clot_path_raw: str,
     mod_filter: str,
-) -> Result<ModParityPackCounts, str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<ModParityPackCounts, str> needs { std.sys.Fs } {
     let jar_path: str = match mod_parity_resolve_input_file(jar_path_raw, "upstream JAR", "") {
         .Ok(p) => move p,
         .Err(e) => return .Err(e.clone()),
@@ -2866,7 +2866,7 @@ priv fn mp_case_list_status(
     c: ModParityCase,
     ref_dir: str,
     repo_root: str,
-) -> str needs { std.sys.Fs, std.sys.Env } {
+) -> str needs { std.sys.Fs } {
     if ref_dir.len() > 0u64 {
         match mp_find_reference_png(ref_dir, c, repo_root) {
             .Ok(.Some(_)) => "PRESENT",

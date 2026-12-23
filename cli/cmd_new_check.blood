@@ -1569,25 +1569,10 @@ priv fn cmd_test(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
 }
 
 // ---------------------------------------------------------------------------
-// 4. `marrow build <mod-dir> [--dev|--release] [-o <out>]`
+// 4. `marrow build <mod-dir> [--dev|--release] [-o <out>] [--sdk <dir>]`
 // ---------------------------------------------------------------------------
 
-priv fn resolve_mod_build_target(mod_dir: str) -> str needs { std.sys.Fs } {
-    if mod_dir.ends_with(".blood") {
-        return mod_dir.clone()
-    }
-    let pkg_f: str = pjoin(mod_dir, "package.blood")
-    match fs_read_text(pkg_f) {
-        .Some(txt) => {
-            let p: ParsedPkg = parse_package_blood(txt)
-            if p.name.len() > 0u64 {
-                return p.name
-            }
-        },
-        .None => (),
-    }
-    mod_dir.clone()
-}
+priv const BUILD_USAGE: str = "usage: marrow build <mod-or-mods-dir> [--dev|--release] [-o <out.bmod.ext>] [--sdk <dir>] [--json]"
 
 priv fn resolve_mod_id_from_dir(mod_dir: str) -> str needs { std.sys.Fs } {
     let mp: str = pjoin(mod_dir, "marrow.blood")
@@ -1613,77 +1598,43 @@ priv fn resolve_mod_id_from_dir(mod_dir: str) -> str needs { std.sys.Fs } {
     sanitize_ident(pbase(mod_dir))
 }
 
-priv fn build_mod_cdylib(
+/// Compiles `mod_dir` into the library `out_path` and returns its mod ids in slot order.
+///
+/// Host capabilities are allowed here because the running pack decides: a reload never gets a
+/// service its pack was not granted.
+priv fn build_mod_library(
     mod_dir: str,
+    sdk_dir: str,
     release: bool,
     out_path: str,
-    rt_prefix: str,
-    capture: bool,
-) -> CmdResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let blood: str = find_blood_exe()
-    let entry: str = resolve_mod_build_target(mod_dir)
-    let parent: str = pparent(out_path)
-    if parent.len() > 0u64 {
-        let _ = fs_mkdir_all(parent)
-    }
-    let abs_out: str = if parent.len() > 0u64 {
-        let rp: str = try { std.path.resolve(parent)? } catch { std.sys.IoError { .. } => parent.clone() }
-        pjoin_os(rp, pbase(out_path))
-    } else {
-        let rc_opt: Option<str> = try { .Some(std.path.resolve(".")?) } catch { std.sys.IoError { .. } => .None }
-        match rc_opt {
-            .Some(rc) => pjoin_os(rc, out_path),
-            .None => out_path.clone(),
-        }
-    }
-    let abs_blood: str = try { std.path.resolve(blood)? } catch { std.sys.IoError { .. } => blood.clone() }
-    // Run inside mod_dir when it is a standalone directory so non-workspace mods resolve cleanly.
-    let cwd: str = if fs_is_dir(mod_dir) { mod_dir.clone() } else { "" }
-    // Stable per-mod db path so incremental `--dev` builds stay warm (~315 ms).
-    let key: str = try { std.path.resolve(mod_dir)? } catch { std.sys.IoError { .. } => mod_dir.clone() }
-    key.push(if release { "|rel" } else { "|dev" })
-    let db: str = temp_db_path("build", std.hash.xxh64(key, 0u64))
-
-    let bargs: Vec<str> = Vec.new<str>()
-    bargs.push("--no-color")
-    bargs.push("--db")
-    bargs.push(move db)
-    bargs.push("build")
-    bargs.push(move entry)
-    bargs.push("--cdylib")
-    bargs.push("--rt-prefix")
-    bargs.push(rt_prefix.clone())
-    if release {
-        bargs.push("--release")
-    } else {
-        bargs.push("--dev")
-    }
-    bargs.push("-o")
-    bargs.push(move abs_out)
-
-    if capture {
-        run_cmd_capture(abs_blood, bargs, cwd)
-    } else {
-        let code: u8 = run_cmd_inherit(abs_blood, bargs, cwd)
-        CmdResult { code: code, stdout: "", stderr: "" }
+) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    match compile_mods_to_bmod(mod_dir, "", sdk_dir, true, release, "") {
+        .Ok { value } => {
+            let parent: str = pparent(out_path)
+            if (parent.len() > 0u64 && !fs_mkdir_all(parent)) || !fs_write_bytes(out_path, value.bmod_bytes.view_of()) {
+                return .Err("cannot write ${out_path}")
+            }
+            .Ok(value.mod_ids.clone())
+        },
+        .Err { error } => .Err(move error),
     }
 }
 
 priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if args.len() < 2u64 {
-        err_line("usage: marrow build <mod-dir> [--dev|--release] [-o <out.bmod.ext>] [--rt-prefix <pfx>]")
+        err_line(BUILD_USAGE)
         return 2u8
     }
     let mod_dir: str = ""
     let release: bool = false
     let out_path: str = ""
-    let rt_prefix: str = "bmod"
+    let sdk_dir: str = ""
     let as_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "-h" || a == "--help" {
-            out_line("usage: marrow build <mod-dir> [--dev|--release] [-o <out.bmod.ext>] [--rt-prefix <pfx>]")
+            out_line(BUILD_USAGE)
             return 0u8
         } else if a == "--release" {
             release = true
@@ -1692,9 +1643,9 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         } else if a == "-o" && i + 1u64 < args.len() {
             i += 1u64
             out_path = args[i].clone()
-        } else if a == "--rt-prefix" && i + 1u64 < args.len() {
+        } else if a == "--sdk" && i + 1u64 < args.len() {
             i += 1u64
-            rt_prefix = args[i].clone()
+            sdk_dir = args[i].clone()
         } else if a == "--json" {
             as_json = true
         } else if a.len() > 0u64 && a.byte(0u64) != '-' && mod_dir.len() == 0u64 {
@@ -1714,12 +1665,15 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         let fname: str = mid
         fname.push(".bmod")
         fname.push(cdylib_ext())
-        let bdir: str = if mod_dir.ends_with(".blood") { pparent(mod_dir) } else { mod_dir.clone() }
-        out_path = pjoin_os(pjoin_os(bdir, "build"), fname)
+        out_path = pjoin_os(pjoin_os(mod_dir, "build"), fname)
     }
 
     let t0: u64 = std.sys.Clock.now()
-    let res: CmdResult = build_mod_cdylib(mod_dir, release, out_path, rt_prefix, as_json)
+    let failure: str = match build_mod_library(mod_dir, sdk_dir, release, out_path) {
+        .Ok { .. } => "",
+        .Err { error } => move error,
+    }
+    let code: u8 = if failure.len() == 0u64 { 0u8 } else { 1u8 }
     let dt_ns: u64 = std.sys.Clock.now() - t0
     let dt_ms: f64 = dt_ns.to_f64() / 1000000.0f64
     let mode: str = if release { "release" } else { "dev" }
@@ -1727,9 +1681,9 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     if as_json {
         let jb: std.bytes.Bytes = std.bytes.Bytes.new()
         jb.push_str("{\"ok\":")
-        jb.push_str(if res.code == 0u8 { "true" } else { "false" })
+        jb.push_str(if code == 0u8 { "true" } else { "false" })
         jb.push_str(",\"exit_code\":")
-        jb.push_u64(res.code.to_u64())
+        jb.push_u64(code.to_u64())
         jb.push_str(",\"mode\":")
         json_push_str(mut jb, mode)
         jb.push_str(",\"out\":")
@@ -1737,13 +1691,15 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         jb.push_str(",\"ms\":")
         json_push_f64(mut jb, dt_ms, 2u8)
         jb.push_str(",\"stderr\":")
-        json_push_str(mut jb, res.stderr)
+        json_push_str(mut jb, failure)
         jb.push_str("}")
         out_line(bytes_to_str_lossy(jb))
-    } else if res.code == 0u8 {
-        out_line("built ${out_path} (${mode}, --rt-prefix ${rt_prefix}) in ${fmt_f64_2(dt_ms)} ms")
+    } else if code == 0u8 {
+        out_line("built ${out_path} (${mode}) in ${fmt_f64_2(dt_ms)} ms")
+    } else {
+        err_line("error: ${failure}")
     }
-    res.code
+    code
 }
 
 // ---------------------------------------------------------------------------
@@ -1813,8 +1769,8 @@ pub fn skill_markdown() -> str {
     b.push_str("marrow new ping [--ui|--gpu|--world]    # scaffold package.blood, marrow.blood, lib.blood, tests.blood\n")
     b.push_str("marrow check [workspace-root]           # verify strict Tier(dep) < Tier(pkg) DAG\n")
     b.push_str("marrow test ping                        # < 10 ms SimHost unit test (isolated --db)\n")
-    b.push_str("marrow build ping [--dev|--release]     # build --cdylib --rt-prefix bmod (~315 ms incremental --dev)\n")
-    b.push_str("marrow dev ping --game-dir <mc>         # watch *.blood, rebuild, POST mod_reload to live game\n")
+    b.push_str("marrow build ping [--dev|--release]     # compile the mod library alone\n")
+    b.push_str("marrow dev ping --game-dir <mc>         # watch *.blood, rebuild, reload the mod in the live game\n")
     b.push_str("marrow fuse ./mods -o pack.clot         # Kahn topo + BLAKE3-256 .clot + lockfile + dispatch codegen\n")
     b.push_str("marrow inspect pack.clot [--json]       # mmap + verify BLAKE3 + print sections and mods\n")
     b.push_str("marrow bench --mods 200 --json          # native fuse + mmap + 10k-node SoA + trigram benchmark\n")

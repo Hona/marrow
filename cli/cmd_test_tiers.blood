@@ -1480,7 +1480,7 @@ pub fn cmd_test_tiers(args: [str]) -> i32 needs {
         opts.seed,
         opts.cases,
         platform_name(),
-        eb_arch_name(),
+        host_cpu().receipt_name(),
         opts.dry_run,
         arts,
         rows.view_of(),

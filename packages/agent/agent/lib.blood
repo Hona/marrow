@@ -193,6 +193,8 @@ pub struct PendingReload {
     /// Optional path to the rebuilt dynamic library resolved under `<game_dir>/.marrow/dev/`
     /// (`""` reloads the existing path).
     pub path: str
+    /// IPC client that waits for `reply_reload`, or `.None` when a mod asked for the reload.
+    pub client_id: Option<i32>
 }
 
 /// Queued virtual mouse event emitted by `POST /act` (`click` with `x`/`y` or `mouse_move`).
@@ -372,6 +374,8 @@ pub struct AgentServer {
     priv extra_state_body: str
     /// Validated JSON object emitted under `"persistence"` in `GET /state` (empty when unset).
     priv persistence_json: str
+    /// Validated JSON array emitted under `"host_diag"` in `GET /state` (empty when unset).
+    priv host_diag_json: str
     /// Validated inner JSON object members for world-probe fields merged into `GET /state`.
     priv world_probe_body: str
     /// Bitmask of well-known optional keys currently owned by `extra_state_body`.
@@ -1335,6 +1339,7 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         cid_buf: [0u8; 4],
         extra_state_body: "",
         persistence_json: "",
+        host_diag_json: "",
         world_probe_body: "",
         extra_state_mask: 0u16,
         bench_frame_ns: Vec.with_capacity<u64>(MAX_BENCH_FRAMES),
@@ -1639,6 +1644,7 @@ priv fn is_reserved_state_key(key: str) -> bool {
         || key == "in_world"
         || key == "abi_schema_hash"
         || key == "dropped_commands"
+        || key == "host_diag"
 }
 
 priv fn optional_state_key_bit(key: str) -> u16 {
@@ -1713,6 +1719,17 @@ pub fn set_persistence_json(mut srv: AgentServer, json_obj: str) -> bool {
         return false
     }
     srv.persistence_json = copy_slice_to_str(trimmed)
+    true
+}
+
+/// Sets the host adapter's recent warnings and errors, a JSON array emitted as `"host_diag"`
+/// in `GET /state`. Returns `false` (leaving existing state unchanged) unless it is an array.
+pub fn set_host_diag_json(mut srv: AgentServer, json_arr: str) -> bool {
+    let raw: [u8] = trim_json_ws_slice(json_arr)
+    if raw.len() == 0u64 || raw[0u64] != '[' || !json_value_is_complete(raw) {
+        return false
+    }
+    srv.host_diag_json = copy_slice_to_str(raw)
     true
 }
 
@@ -1798,6 +1815,7 @@ pub fn clear_extra_state(mut srv: AgentServer) {
     srv.ring_corruption = 0u64
     srv.extra_state_body = ""
     srv.persistence_json = ""
+    srv.host_diag_json = ""
     srv.world_probe_body = ""
     srv.extra_state_mask = 0u16
 }
@@ -1892,7 +1910,45 @@ pub fn is_mod_quarantined(srv: AgentServer, slot: u32) -> bool {
     srv.traps.quarantined[s]
 }
 
-/// Drains and returns all queued `PendingReload` requests.
+priv fn queue_reload(mut srv: AgentServer, slot: u32, rel_path: str, client_id: Option<i32>) -> bool {
+    let path: str = if rel_path.len() == 0u64 {
+        ""
+    } else {
+        let .Some(resolved) = resolve_dev_path(srv.game_dir, rel_path) else {
+            return false
+        }
+        resolved
+    }
+    srv.pending_reloads.push(PendingReload { slot: slot, path: move path, client_id: client_id })
+    true
+}
+
+priv fn encode_reload_reply(slot: u32, outcome: Result<str, str>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let code: u16 = match outcome {
+        .Ok { value } => {
+            out.push_str("{\"ok\":true,\"slot\":${slot},\"message\":")
+            push_json_str(mut out, value, MAX_LOG_STR_BYTES)
+            200u16
+        },
+        .Err { error } => {
+            out.push_str("{\"ok\":false,\"slot\":${slot},\"error\":")
+            push_json_str(mut out, error, MAX_LOG_STR_BYTES)
+            409u16
+        },
+    }
+    out.push_byte('}')
+    build_json_response(code, finish_utf8(out))
+}
+
+/// Answers the parked `mod_reload` request of `client_id`: `200` with what happened, or `409`
+/// with the reason it failed and whether the previous module still runs.
+pub fn reply_reload(client_id: i32, slot: u32, outcome: Result<str, str>) needs { sys.SysC } {
+    let _sent: i32 = sys.SysC.msys_ipc_send_resp(client_id, encode_reload_reply(slot, outcome).view_of())
+}
+
+/// Drains and returns all queued `PendingReload` requests. Every one with a `client_id` must be
+/// answered through `reply_reload`.
 pub fn take_pending_reloads(mut srv: AgentServer) -> Vec<PendingReload> {
     let out: Vec<PendingReload> = move srv.pending_reloads
     srv.pending_reloads = Vec.new<PendingReload>()
@@ -2614,11 +2670,7 @@ pub fn apply_action(
             wire.put_u32_le(mut frame.bytes, wire.HF_STEP_REMAINING, srv.step_budget)
         },
         .ModReload(slot, path) => {
-            if path.len() == 0u64 {
-                srv.pending_reloads.push(PendingReload { slot: slot, path: "" })
-            } else if resolve_dev_path(srv.game_dir, path) is .Some(resolved) {
-                srv.pending_reloads.push(PendingReload { slot: slot, path: move resolved })
-            }
+            let _queued: bool = queue_reload(mut srv, slot, path, .None)
         },
         .ModToggle(slot, enabled) => {
             srv.pending_toggles.push((slot, enabled))
@@ -2776,6 +2828,10 @@ priv fn encode_state_json(
     if srv.persistence_json.len() > 0u64 {
         out.push_str(",\"persistence\":")
         out.push_str(srv.persistence_json)
+    }
+    if srv.host_diag_json.len() > 0u64 {
+        out.push_str(",\"host_diag\":")
+        out.push_str(srv.host_diag_json)
     }
     if srv.world_probe_body.len() > 0u64 {
         out.push_byte(',')
@@ -3751,7 +3807,7 @@ pub fn dispatch_http_pure(
 
 /// Processes a single complete raw HTTP/1.1 request against `srv`, `frame`, `ui_ctx`, and
 /// `gpu_ctx`. Returns `.Some(response_bytes)` for immediate responses, or `.None` when a
-/// `POST /wait` request was parked asynchronously for `client_id`.
+/// `POST /wait` or `mod_reload` request was parked asynchronously for `client_id`.
 pub fn dispatch_http_request(
     mut srv: AgentServer,
     mut frame: wire.HostFrame,
@@ -3781,11 +3837,14 @@ priv fn dispatch_http_bytes(
         .Parked => .None,
         .Screenshot(qs, qe) => .Some(handle_screenshot_request(frame, mut ui_ctx, mut gpu_ctx, raw_req[qs..qe])),
         .ModReload(slot, norm_rel) => {
-            if !is_confined_no_symlink(srv.game_dir, "dev", norm_rel) {
+            if norm_rel.len() > 0u64 && !is_confined_no_symlink(srv.game_dir, "dev", norm_rel) {
                 return .Some(build_json_response(403u16, "{\"error\":\"forbidden_path\"}"))
             }
-            apply_action(mut srv, mut frame, mut ui_ctx, .ModReload(slot, move norm_rel))
-            .Some(build_json_response(200u16, "{\"ok\":true}"))
+            if queue_reload(mut srv, slot, norm_rel, .Some(client_id)) {
+                .None
+            } else {
+                .Some(build_json_response(400u16, "{\"error\":\"bad_action\"}"))
+            }
         },
         .RecordStart(cfg, norm_rel, ts) => {
             if !is_confined_no_symlink(srv.game_dir, "captures", norm_rel) {
@@ -3891,8 +3950,7 @@ priv fn dispatch_http_core(
                         }
                         return .ModReload(slot, move norm_rel)
                     }
-                    apply_action(mut srv, mut frame, mut ui_ctx, .ModReload(slot, ""))
-                    return .Reply(build_json_response(200u16, "{\"ok\":true}"))
+                    return .ModReload(slot, "")
                 },
                 other => {
                     apply_action(mut srv, mut frame, mut ui_ctx, move other)
@@ -4010,6 +4068,9 @@ priv fn sync_frame_telemetry(mut srv: AgentServer, mut frame: wire.HostFrame) {
 priv fn prepare_poll_tick(mut srv: AgentServer, mut frame: wire.HostFrame, mut ui_ctx: ui.UiContext) -> bool {
     if !srv.ready {
         return false
+    }
+    for (kind, id) in ui.untaken_input(ui_ctx) {
+        record_log(mut srv, 1u8, "agent", "no widget took ${kind} on '${id}'", "")
     }
     ui.expire_pending_input(mut ui_ctx)
     sync_frame_telemetry(mut srv, mut frame)

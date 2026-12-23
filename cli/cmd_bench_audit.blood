@@ -152,6 +152,7 @@ priv fn bench_build_synth_pack(mod_count: u32) -> FusedPackSummary needs { std.s
     let a_len: u64 = asset_hashes.len()
 
     FusedPackSummary {
+        mc_ver: ""
         mod_count: n.to_u64()
         asset_count: a_len
         clot_bytes: img_len

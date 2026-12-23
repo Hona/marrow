@@ -39,24 +39,10 @@ priv const V2_COL_CHIP_HOVER: u32 = 0x343A48FFu32
 priv const V2_COL_CHIP_BORDER: u32 = 0x525A6CFFu32
 
 priv const VHK_LIVE_BOX_TAG: u64 = 0x5654_4C53_4C49_5631u64
-priv const VHK_LIVE_BOX_GEN: u64 = 3u64
+priv const VHK_LIVE_BOX_GEN: u64 = 5u64
 priv const V2_MOD_SCAN_INTERVAL_MS: f32 = 250.0f32
 priv const V2_MOD_SCAN_EXPANDED_MS: f32 = 100.0f32
 priv const V2_MOD_SCAN_ZERO_DT_FRAMES: u32 = 16u32
-
-/// Edge-detection state paired with `VitalsState` for `marrow.Input` (key-down only).
-@derive(Copy)
-pub struct VitalsV2Input {
-    /// Whether `KEY_F6` was held during the previous tick or HUD frame.
-    pub prev_f6: bool = false
-    /// Whether the primary mouse button was held during the previous HUD frame.
-    pub prev_mouse_left: bool = false
-}
-
-/// Creates a fresh `VitalsV2Input` with no held keys or buttons.
-pub fn VitalsV2Input.new() -> VitalsV2Input {
-    VitalsV2Input {}
-}
 
 /// Screen corner anchor for the SDK v2 Vitals HUD plate (`vitals.position`).
 @derive(Copy, Eq)
@@ -187,7 +173,6 @@ priv struct VitalsLiveBox {
     pub tag: u64
     pub generation: u64
     pub state: VitalsState
-    pub input: VitalsV2Input
     pub cfg: VitalsV2Config
     pub last_dim: i32
     pub client_ticks: u64
@@ -289,7 +274,6 @@ priv fn vhk_fresh_box_with_cfg(cfg: VitalsV2Config) -> VitalsLiveBox {
         tag: VHK_LIVE_BOX_TAG
         generation: VHK_LIVE_BOX_GEN
         state: st
-        input: VitalsV2Input.new()
         cfg
         last_dim: 0i32
         client_ticks: 0u64
@@ -538,13 +522,6 @@ pub fn format_coords_dim_v2(pos: marrow.Vec3d, dim: i32) -> str {
     out
 }
 
-priv fn v2_poll_f6_toggle(mut st: VitalsState, mut inp: VitalsV2Input, f6: bool) {
-    if f6 && !inp.prev_f6 {
-        st.visible = !st.visible
-    }
-    inp.prev_f6 = f6
-}
-
 priv fn v2_collect_top_mods(
     mut top_slot: [u32; 4],
     mut top_us: [u32; 4],
@@ -609,10 +586,12 @@ pub fn count_live_mods_v2() -> u32 needs { marrow.Core } {
     count
 }
 
-/// Toggles visibility on `KEY_F6` rising edge and records `marrow.Core.dt()` into `st`.
+/// Toggles visibility when `KEY_F6` was pressed and records `marrow.Core.dt()` into `st`.
 /// Performs zero heap allocations.
-pub fn tick_v2(mut st: VitalsState, mut inp: VitalsV2Input) needs { marrow.Core, marrow.Input } {
-    v2_poll_f6_toggle(mut st, mut inp, marrow.Input.key_down(marrow.KEY_F6))
+pub fn tick_v2(mut st: VitalsState) needs { marrow.Core, marrow.Input } {
+    if marrow.Input.key_just_pressed(marrow.KEY_F6) {
+        st.visible = !st.visible
+    }
     record_frame(mut st, marrow.Core.dt())
 }
 
@@ -780,7 +759,6 @@ priv fn v2_anchor_origin(
 
 priv fn v2_render_hud_cached(
     mut st: VitalsState,
-    mut inp: VitalsV2Input,
     show_fps: bool,
     show_coords: bool,
     position: VitalsPosition,
@@ -788,10 +766,7 @@ priv fn v2_render_hud_cached(
     dim: Option<i32>,
     mut mc: V2ModScanCache,
     use_mod_cache: bool,
-) needs { marrow.Core, marrow.UiV2, marrow.Input } {
-    let mouse_left: bool = (marrow.Input.mouse_buttons() & 1u32) != 0u32
-    let clicked_left: bool = mouse_left && !inp.prev_mouse_left
-    inp.prev_mouse_left = mouse_left
+) needs { marrow.Core, marrow.UiV2 } {
     if !st.visible || (!show_fps && !show_coords) {
         return
     }
@@ -897,15 +872,15 @@ priv fn v2_render_hud_cached(
         px + pad_x + text_w + gap
     }
     let chip_r: marrow.Rect = marrow.rect(chip_x, py + 2.0f32, chip_w, top_h - 4.0f32)
-    let chip_hov: bool = marrow.UiV2.hit_test(chip_r)
-    marrow.UiV2.surface(chip_r, v2_surface_style(if chip_hov { V2_COL_CHIP_HOVER } else { V2_COL_CHIP_BG }, V2_COL_CHIP_BORDER))
-    marrow.UiV2.glyph_run("vitals.more", chip, chip_r.x + 3.0f32, ty, 0u8, 1.0f32, COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
+    let more: marrow.Interaction = marrow.UiV2.sense("vitals.more", marrow.UiRole.Button, chip, chip_r)
+    marrow.UiV2.surface(chip_r, v2_surface_style(if more.hovered { V2_COL_CHIP_HOVER } else { V2_COL_CHIP_BG }, V2_COL_CHIP_BORDER))
+    marrow.UiV2.glyph_run("vitals.more", chip, chip_r.x + 3.0f32, ty, 0u8, 1.0f32, COL_TEXT, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
     if has_coords {
         let cy: f32 = snap_px(ty + lh + 3.0f32)
         marrow.UiV2.glyph_run("vitals.coords", st.hud_cache.coords_str, px + pad_x, cy, 0u8, 1.0f32, COL_TEXT_STATS, marrow.GLYPH_FLAG_SHADOW)
     }
     marrow.UiV2.r#region("vitals.plate", plate_r, true)
-    if chip_hov && clicked_left {
+    if more.clicked {
         st.expanded = !st.expanded
     }
     if !st.expanded {
@@ -983,19 +958,17 @@ priv fn v2_render_hud_cached(
 /// Performs zero `cfg_get_str` or `marrow.WorldRead` calls.
 pub fn render_hud_v2_with_config(
     mut st: VitalsState,
-    mut inp: VitalsV2Input,
     cfg: VitalsV2Config,
     coords: Option<marrow.Vec3d>,
     dim: Option<i32>,
-) needs { marrow.Core, marrow.UiV2, marrow.Input } {
+) needs { marrow.Core, marrow.UiV2 } {
     let suppressed: bool = !st.visible || cfg.is_suppressed()
     hud_cache_note_suppressed(mut st.hud_cache, suppressed)
     if suppressed {
-        inp.prev_mouse_left = (marrow.Input.mouse_buttons() & 1u32) != 0u32
         return
     }
     let mc: V2ModScanCache = V2ModScanCache.new()
-    v2_render_hud_cached(mut st, mut inp, cfg.show_fps, cfg.show_coords, cfg.position, coords, dim, mut mc, false)
+    v2_render_hud_cached(mut st, cfg.show_fps, cfg.show_coords, cfg.position, coords, dim, mut mc, false)
 }
 
 /// Renders the sharp top-left Jade/F3-style Vitals HUD plate and optional expanded
@@ -1008,41 +981,39 @@ pub fn render_hud_v2_with_config(
 /// is `false` (default) or `coords` is `.None`, emits the exact single-line plate.
 pub fn render_hud_v2_at(
     mut st: VitalsState,
-    mut inp: VitalsV2Input,
     coords: Option<marrow.Vec3d>,
-) needs { marrow.Core, marrow.UiV2, marrow.Input } {
+) needs { marrow.Core, marrow.UiV2 } {
     let suppressed: bool = !st.visible || v2_hud_suppressed()
     hud_cache_note_suppressed(mut st.hud_cache, suppressed)
     if suppressed {
-        inp.prev_mouse_left = (marrow.Input.mouse_buttons() & 1u32) != 0u32
         return
     }
     let mc: V2ModScanCache = V2ModScanCache.new()
-    v2_render_hud_cached(mut st, mut inp, true, st.show_coords, .TopLeft, coords, .None, mut mc, false)
+    v2_render_hud_cached(mut st, true, st.show_coords, .TopLeft, coords, .None, mut mc, false)
 }
 
 /// Renders the Vitals HUD via `marrow.UiV2` using `st.last_pos` when `st.in_world` is `true`.
 pub fn render_hud_v2(
     mut st: VitalsState,
-    mut inp: VitalsV2Input,
-) needs { marrow.Core, marrow.UiV2, marrow.Input } {
+) needs { marrow.Core, marrow.UiV2 } {
     let coords: Option<marrow.Vec3d> = if st.in_world { .Some(st.last_pos) } else { .None }
-    render_hud_v2_at(mut st, mut inp, coords)
+    render_hud_v2_at(mut st, coords)
 }
 
 /// Standalone 0-argument `.ClientTick` entrypoint invoked by fused `.bmod` shims.
-/// Handles `KEY_F6` rising-edge visibility toggles against the resident `std.hot` box
-/// without sampling 20 Hz frame times (per-frame `dt` is recorded in `on_hud_2d`).
+/// Owns the `KEY_F6` visibility toggle on the resident `std.hot` box: the host reports a press
+/// to exactly one client tick, but to every HUD frame drawn before that tick.
+/// Never samples 20 Hz frame times (per-frame `dt` is recorded in `on_hud_2d`).
 /// Performs zero heap allocations when idle or in steady state.
 pub fn on_client_tick() -> u64 needs { marrow.Core, marrow.Input } {
-    let f6: bool = marrow.Input.key_down(marrow.KEY_F6)
-    if marrow.Core.state_handle_get() != 0u64 || f6 {
+    let f6_pressed: bool = marrow.Input.key_just_pressed(marrow.KEY_F6)
+    if marrow.Core.state_handle_get() != 0u64 || f6_pressed {
         match vhk_acquire_live_box() {
             .Ready { handle, persisted, fresh: _, slot } => {
                 let live: VitalsLiveBox = move slot
                 defer vhk_release_live_box(handle, persisted, move live)
-                if live.cfg.enabled {
-                    v2_poll_f6_toggle(mut live.state, mut live.input, f6)
+                if live.cfg.enabled && f6_pressed {
+                    live.state.visible = !live.state.visible
                 }
                 live.client_ticks += 1u64
             }
@@ -1057,7 +1028,7 @@ pub fn on_client_tick() -> u64 needs { marrow.Core, marrow.Input } {
 /// reads in steady state), records live per-frame `marrow.Core.dt()` into the 120-frame
 /// rolling ring buffer when enabled, samples `marrow.WorldRead` coordinates only when
 /// `vitals.show_coords` is `true`, and renders the integer-snapped `marrow.UiV2` HUD plate.
-pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldRead } {
+pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.WorldRead } {
     match vhk_acquire_live_box() {
         .Busy => return,
         .Ready { handle, persisted, fresh: _, slot } => {
@@ -1070,7 +1041,6 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldR
                 }
                 return
             }
-            v2_poll_f6_toggle(mut live.state, mut live.input, marrow.Input.key_down(marrow.KEY_F6))
             let dt_sec: f32 = v2_sample_dt_sec(mut live.last_wall_ns)
             record_frame(mut live.state, dt_sec)
             live.hud_frames += 1u64
@@ -1080,11 +1050,9 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldR
                 v2_mod_cache_invalidate(mut live.mod_cache)
             }
             if suppressed {
-                live.input.prev_mouse_left = (marrow.Input.mouse_buttons() & 1u32) != 0u32
                 return
             }
             if !live.cfg.show_fps && !live.cfg.show_coords {
-                live.input.prev_mouse_left = (marrow.Input.mouse_buttons() & 1u32) != 0u32
                 return
             }
             if live.cfg.show_fps {
@@ -1110,7 +1078,6 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldR
             let dim: Option<i32> = if coords is .Some(_) { .Some(live.last_dim) } else { .None }
             v2_render_hud_cached(
                 mut live.state,
-                mut live.input,
                 live.cfg.show_fps,
                 live.cfg.show_coords,
                 live.cfg.position,

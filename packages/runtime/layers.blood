@@ -374,17 +374,11 @@ pub layer RuntimeHost(h: u64): marrow.Host needs { sys.SysC } {
     fn mod_reload(slot: u32) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        match b.dyn_paths.lookup(slot) {
-            .Some(p) => {
-                if p.len() == 0u64 {
-                    false
-                } else {
-                    b.pending_reloads.push((slot, p))
-                    true
-                }
-            },
-            .None => false,
+        let accepted: bool = slot.to_u64() < b.mods.len()
+        if accepted {
+            b.pending_reloads.push(slot)
         }
+        accepted
     }
 }
 

@@ -696,8 +696,10 @@ priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
 }
 
 // ---------------------------------------------------------------------------
-// 8. `marrow dev <mod-dir> [--game-dir <dir>] [--slot 0] [--once]`
+// 8. `marrow dev <mod-dir> [--game-dir <dir>] [--sdk <dir>] [--slot <n>] [--once]`
 // ---------------------------------------------------------------------------
+
+priv const DEV_USAGE: str = "usage: marrow dev <mod-or-mods-dir> [--game-dir <dir>] [--sdk <dir>] [--slot <n>] [--once] [--poll-ms 200]"
 
 priv fn fingerprint_blood_sources(dir: str, rel: str, seed: u64) -> u64 needs { std.sys.Fs } {
     let cur: str = if rel.len() == 0u64 { dir.clone() } else { pjoin(dir, rel) }
@@ -758,51 +760,89 @@ pub fn build_dev_reload_payload(slot: u32, rel_path: str) -> Result<str, str> {
     .Ok(bytes_to_str_lossy(payload))
 }
 
+/// Finds the slot of `mod_id` in a `GET /bench` body.
+pub fn find_mod_slot(bench_json: str, mod_id: str) -> Option<u32> {
+    for entry in eb_json_field_arr_elems(bench_json, "mods") {
+        if eb_json_field_str(entry, "id") is .Some(id) && id == mod_id {
+            if eb_json_field_u64(entry, "slot") is .Some(slot) && slot <= 255u64 {
+                return .Some(slot.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+priv fn dev_reload(
+    ci: ControlInfo,
+    slot_arg: Option<u32>,
+    mod_id: str,
+    rel_path: str,
+) -> Result<str, str> needs { sys.SysC } {
+    let slot: u32 = match slot_arg {
+        .Some(s) => s,
+        .None => {
+            let bench: str = match http_local_request(ci.port, ci.token, "GET", "/bench?frames=1", "", 262144u64, 5000u32) {
+                .Ok { value } => slice_to_str_lossy(value.body.view_of()),
+                .Err { error } => return .Err(move error),
+            }
+            let .Some(s) = find_mod_slot(bench, mod_id) else {
+                return .Err("${mod_id} is not loaded in this game. Start the game with a pack that contains it: marrow fuse --compile <mod-dir> -o pack.clot")
+            }
+            s
+        },
+    }
+    let body: str = match build_dev_reload_payload(slot, rel_path) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    match http_local_request(ci.port, ci.token, "POST", "/act", body, 65536u64, 15000u32) {
+        .Ok { value } => {
+            let reply: str = slice_to_str_lossy(value.body.view_of())
+            if value.status == 200u32 {
+                .Ok("slot ${slot} ${eb_json_field_str(reply, "message") ?? reply}")
+            } else {
+                .Err("slot ${slot}: ${eb_json_field_str(reply, "error") ?? reply}")
+            }
+        },
+        .Err { error } => .Err(move error),
+    }
+}
+
 priv fn dev_rebuild_once(
     mod_dir: str,
-    mod_id: str,
+    sdk_dir: str,
     game_dir: str,
-    slot: u32,
-    dll_path: str,
-    rel_path: str,
+    slot_arg: Option<u32>,
+    lib_name: str,
 ) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let t0: u64 = std.sys.Clock.now()
-    let res: CmdResult = build_mod_cdylib(mod_dir, false, dll_path, "bmod", true)
-    let dt_ms: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0f64
-    if res.code != 0u8 {
-        err_line("dev: build failed for ${mod_id} in ${fmt_f64_2(dt_ms)} ms (exit ${res.code})")
-        if res.stderr.len() > 0u64 {
-            err_line(res.stderr)
-        } else if res.stdout.len() > 0u64 {
-            err_line(res.stdout)
-        }
-        return false
+    let lib_path: str = pjoin(pjoin(pjoin(game_dir, ".marrow"), "dev"), lib_name)
+    let mod_ids: Vec<str> = match build_mod_library(mod_dir, sdk_dir, false, lib_path) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("dev: build failed, the game keeps the previous build: ${error}")
+            return false
+        },
     }
-
-    match load_control(game_dir) {
+    let label: str = std.text.join(mod_ids, " + ")
+    let built: str = "built ${label} in ${fmt_f64_2((std.sys.Clock.now() - t0).to_f64() / 1000000.0f64)} ms"
+    let ci: ControlInfo = match load_control(game_dir) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            out_line("dev: ${built}, no running game to reload (${error})")
+            return true
+        },
+    }
+    match dev_reload(ci, slot_arg, mod_ids[0u64], lib_name) {
         .Ok { value } => {
-            let body: str = match build_dev_reload_payload(slot, rel_path) {
-                .Ok { value: b } => move b,
-                .Err { error } => {
-                    err_line("error: ${error}")
-                    return false
-                },
-            }
-            match http_local_request(value.port, value.token, "POST", "/act", body, 65536u64, 5000u32) {
-                .Ok { value: resp } => {
-                    let rtxt: str = slice_to_str_lossy(resp.body.view_of()).trim()
-                    out_line("dev: rebuilt ${mod_id} in ${fmt_f64_2(dt_ms)} ms -> reload slot ${slot} HTTP ${resp.status} ${rtxt}")
-                },
-                .Err { error } => {
-                    out_line("dev: rebuilt ${mod_id} in ${fmt_f64_2(dt_ms)} ms -> ${dll_path} (reload skipped: ${error})")
-                },
-            }
+            out_line("dev: ${built}, ${value}")
+            true
         },
-        .Err { .. } => {
-            out_line("dev: rebuilt ${mod_id} in ${fmt_f64_2(dt_ms)} ms -> ${dll_path} (no running game)")
+        .Err { error } => {
+            err_line("dev: ${built}, reload failed: ${error}")
+            false
         },
     }
-    true
 }
 
 priv fn clamp_poll_ms(p: u64) -> i64 {
@@ -817,24 +857,35 @@ priv fn clamp_poll_ms(p: u64) -> i64 {
 
 priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     if args.len() < 2u64 {
-        err_line("usage: marrow dev <mod-dir> [--game-dir <dir>] [--slot 0] [--once] [--poll-ms 200]")
+        err_line(DEV_USAGE)
         return 2u8
     }
     let mod_dir: str = ""
+    let sdk_dir: str = ""
     let game_dir: str = default_game_dir()
-    let slot: u32 = 0u32
+    let slot: Option<u32> = .None
     let once: bool = false
     let poll_ms: i64 = 200i64
 
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "--game-dir" && i + 1u64 < args.len() {
+        if a == "-h" || a == "--help" {
+            out_line(DEV_USAGE)
+            return 0u8
+        } else if a == "--game-dir" && i + 1u64 < args.len() {
             i += 1u64
             game_dir = args[i].clone()
+        } else if a == "--sdk" && i + 1u64 < args.len() {
+            i += 1u64
+            sdk_dir = args[i].clone()
         } else if a == "--slot" && i + 1u64 < args.len() {
             i += 1u64
-            slot = parse_u32_or(args[i], 0u32)
+            slot = parse_u32_dec_opt(args[i])
+            if slot is .None {
+                err_line("error: --slot expects a number, got '${args[i]}'")
+                return 2u8
+            }
         } else if a == "--poll-ms" && i + 1u64 < args.len() {
             i += 1u64
             poll_ms = clamp_poll_ms(parse_u64_or(args[i], 200u64))
@@ -842,6 +893,9 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
             once = true
         } else if a.len() > 0u64 && a.byte(0u64) != '-' && mod_dir.len() == 0u64 {
             mod_dir = a
+        } else {
+            err_line("error: unknown argument: ${a}")
+            return 2u8
         }
         i += 1u64
     }
@@ -849,37 +903,31 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
         err_line("error: missing <mod-dir>")
         return 2u8
     }
-    if !fs_exists(mod_dir) {
-        err_line("error: mod path not found: ${mod_dir}")
+    if !fs_is_dir(mod_dir) {
+        err_line("error: mod folder not found: ${mod_dir}")
         return 1u8
     }
-    let mod_id: str = resolve_mod_id_from_dir(mod_dir)
-    let dev_dir: str = pjoin(pjoin(game_dir, ".marrow"), "dev")
-    let _ = fs_mkdir_all(dev_dir)
-    let fname: str = mod_id.clone()
-    fname.push(cdylib_ext())
-    if !is_safe_dev_rel_path(fname) {
-        err_line("error: mod id '${mod_id}' produces unsafe .marrow/dev relative library name '${fname}'")
+    let lib_name: str = resolve_mod_id_from_dir(mod_dir)
+    lib_name.push(cdylib_ext())
+    if !is_safe_dev_rel_path(lib_name) {
+        err_line("error: '${lib_name}' is not a safe library name under .marrow/dev")
         return 1u8
     }
-    let dll_path: str = pjoin(dev_dir, fname)
 
-    let watch_dir: str = if mod_dir.ends_with(".blood") { pparent(mod_dir) } else { mod_dir.clone() }
-    if watch_dir.len() == 0u64 { watch_dir = "." }
-    let last_fp: u64 = fingerprint_blood_sources(watch_dir, "", 0u64)
-    let ok: bool = dev_rebuild_once(mod_dir, mod_id, game_dir, slot, dll_path, fname)
+    let last_fp: u64 = fingerprint_blood_sources(mod_dir, "", 0u64)
+    let ok: bool = dev_rebuild_once(mod_dir, sdk_dir, game_dir, slot, lib_name)
     if once {
         return if ok { 0u8 } else { 1u8 }
     }
 
-    out_line("dev: watching ${watch_dir}/*.blood every ${poll_ms} ms (Ctrl+C to stop)")
+    out_line("dev: watching ${mod_dir}/**/*.blood every ${poll_ms} ms (Ctrl+C to stop)")
     let watching: bool = true
     while watching {
         std.sys.Clock.sleep(std.time.millis(poll_ms))
-        let fp: u64 = fingerprint_blood_sources(watch_dir, "", 0u64)
+        let fp: u64 = fingerprint_blood_sources(mod_dir, "", 0u64)
         if fp != last_fp {
             last_fp = fp
-            let _ = dev_rebuild_once(mod_dir, mod_id, game_dir, slot, dll_path, fname)
+            let _ = dev_rebuild_once(mod_dir, sdk_dir, game_dir, slot, lib_name)
         }
     }
     0u8
@@ -1003,7 +1051,7 @@ priv fn prism_strip_win_verbatim(p: str) -> str {
     }
 }
 
-priv fn prism_to_abs_path(p: str) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn prism_to_abs_path(p: str) -> str needs { std.sys.Fs } {
     if fs_exists(p) {
         let resolved: str = try {
             std.path.resolve(p)?
@@ -1064,17 +1112,6 @@ priv fn prism_to_abs_path(p: str) -> str needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-priv fn prism_runtime_lib_name() -> str {
-    let os: u8 = std.os.target_os()
-    if os == 2u8 {
-        "marrow.dll"
-    } else if os == 1u8 {
-        "libmarrow.dylib"
-    } else {
-        "libmarrow.so"
-    }
-}
-
 priv fn prism_bridge_jar_name(mc_ver: str, legacy_agent: bool) -> str {
     if legacy_agent {
         if launcher.is_mc_1_7_10(mc_ver) { PRISM_BRIDGE17_LEGACY_JAR } else { PRISM_BRIDGE_LEGACY_JAR }
@@ -1102,7 +1139,7 @@ priv fn prism_copy_file_if_diff(
     dst: str,
     label: str,
     dry_run: bool,
-) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<bool, str> needs { std.sys.Fs } {
     let src_abs: str = prism_to_abs_path(src)
     let dst_abs: str = prism_to_abs_path(dst)
     if src_abs == dst_abs {
@@ -1280,7 +1317,7 @@ priv fn resolve_and_stage_prism_runtime_lib(
     marrow_dir: str,
     dry_run: bool,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
-    let default_name: str = prism_runtime_lib_name()
+    let default_name: str = runtime_lib_name()
     if explicit_dll.len() > 0u64 {
         if fs_exists(explicit_dll) && !fs_is_dir(explicit_dll) {
             let base: str = pbase(explicit_dll)
@@ -1366,7 +1403,7 @@ priv fn copy_prism_shaderpacks(
     game_dir: str,
     force: bool,
     dry_run: bool,
-) -> Result<u64, str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<u64, str> needs { std.sys.Fs } {
     let names: Vec<str> = fs_list_sorted_names(src_dir)
     let dst_dir: str = pjoin_os(game_dir, "shaderpacks")
     let copied: u64 = 0u64
@@ -1400,7 +1437,7 @@ priv fn copy_prism_shaderpacks(
     .Ok(copied)
 }
 
-priv fn prism_is_safe_clot_list(clot_arg: str) -> bool needs { std.sys.Env } {
+priv fn prism_is_safe_clot_list(clot_arg: str) -> bool {
     if !is_safe_cfg_value(clot_arg) || clot_arg.len() == 0u64 {
         return false
     }
@@ -2310,7 +2347,7 @@ priv fn is_safe_instance_name(name: str) -> bool {
     true
 }
 
-priv fn prism_default_game_subdir(inst_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn prism_default_game_subdir(inst_dir: str) -> str needs { std.sys.Fs } {
     if is_win() || is_macos() {
         if fs_is_dir(pjoin_os(inst_dir, "minecraft")) {
             "minecraft"
@@ -3920,7 +3957,7 @@ priv fn assert_prism_layout_idempotent(
     out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
     err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
 ) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    let lib_name: str = prism_runtime_lib_name()
+    let lib_name: str = runtime_lib_name()
     let name: str = "Inst ${mc} ${slot}"
     let inst_dir: str = pjoin_os(pjoin_os(prism_root, "instances"), name)
     let gdir: str = pjoin_os(inst_dir, sub)
@@ -4027,7 +4064,7 @@ test "cli_install_prism_idempotent_layouts_pack_shaders_loaders_and_traversal" {
         let src_dir: str = pjoin(base, "dist-src")
         let src_agent: str = pjoin(src_dir, "marrow-agent-core.jar")
         let src_bridge: str = pjoin(src_dir, "marrow-bridge-core.jar")
-        let lib_name: str = prism_runtime_lib_name()
+        let lib_name: str = runtime_lib_name()
         let src_lib: str = pjoin(src_dir, lib_name)
         assert fs_write_text(src_agent, "PK-core-agent")
         assert fs_write_text(src_bridge, "PK-core-bridge")
@@ -4363,7 +4400,7 @@ test "cli_install_prism_build_pack_and_single_javaagent" {
         let src_dir: str = pjoin(base, "dist")
         let src_agent: str = pjoin(src_dir, "marrow-agent-core.jar")
         let src_bridge: str = pjoin(src_dir, "marrow-bridge-core.jar")
-        let src_lib: str = pjoin(src_dir, prism_runtime_lib_name())
+        let src_lib: str = pjoin(src_dir, runtime_lib_name())
         assert fs_mkdir_all(mods_dir)
         assert fs_mkdir_all(jars_a)
         assert fs_mkdir_all(jars_b)

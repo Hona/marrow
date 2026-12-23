@@ -366,7 +366,7 @@ public final class Poc {
             System.out.printf("100k version: %.3f ms, %.1f ns/call (vacc=%d)%n",
                 (t3 - t2) / 1e6, (t3 - t2) / 100000.0, vacc);
         }
-        lib.free();
+        // The library stays loaded: unloading a Blood cdylib is unsafe (BLD-001).
     }
 
     private static FFICIF prep(MemoryStack stack, FFIType ret, PointerBuffer argTypes) {

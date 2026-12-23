@@ -1887,10 +1887,6 @@ priv fn cs_file_size(path: str) -> u64 needs { std.sys.Fs } {
     }
 }
 
-priv fn cs_host_arch() -> launcher.ArchKind {
-    if is_macos() { launcher.ArchKind.Arm64 } else { launcher.ArchKind.X64 }
-}
-
 /// Extracts OS-matching native shared libraries from a Maven native JAR using
 /// `zip` and `launcher.list_extractable_natives` (skipping symlinks and traversal).
 pub fn site_media_extract_natives(
@@ -2866,7 +2862,7 @@ priv fn cs_shutdown_error(sess_name: str, shutdown: CsSessionShutdown) -> Option
 priv fn cs_wait_and_close_session_child(
     move child: std.sys.PipeChild,
     timeout_ns: u64,
-) -> CsSessionShutdown needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+) -> CsSessionShutdown needs { std.sys.Clock, std.sys.Process } {
     let pid: u64 = child.pid().to_u64()
     let q0: u64 = std.sys.Clock.now()
     while true {
@@ -3352,7 +3348,7 @@ priv fn cs_spawn_and_run_session(
     if !fs_exists(clot_path) {
         return .Err("Missing required .clot bundle for session '${sess_name}': ${clot_path}")
     }
-    let dll_name: str = if is_win() { "marrow.dll" } else if is_macos() { "libmarrow.dylib" } else { "libmarrow.so" }
+    let dll_name: str = runtime_lib_name()
     let dll_path: str = pjoin(bin_dir, dll_name)
     if !fs_exists(dll_path) {
         return .Err("Missing ${dll_name} in ${bin_dir}. Pass --bin-dir <dir>.")
@@ -3362,7 +3358,7 @@ priv fn cs_spawn_and_run_session(
         .Err(e) => return .Err(move e),
     }
 
-    let os: launcher.OsKind = lp_host_os()
+    let os: launcher.OsKind = host_os()
     let penv: launcher.PrismEnv = launcher.PrismEnv {
         appdata: match std.sys.Env.var("APPDATA") { .Some(v) => move v, .None => "" }
         home: match std.sys.Env.var("USERPROFILE") {
@@ -3409,7 +3405,7 @@ priv fn cs_spawn_and_run_session(
         .Some(t) => move t,
         .None => return .Err("missing PrismLauncher meta '${lp_rep.meta_path}'"),
     }
-    let arch: launcher.ArchKind = cs_host_arch()
+    let arch: launcher.ArchKind = host_cpu().launcher_arch()
     let lplan: launcher.LaunchPlan = try {
         launcher.parse_minecraft_meta(meta_json, os, arch)?
     } catch {

@@ -621,7 +621,7 @@ test "cli_capture_site_isolates_spawned_sessions_logs_and_default_audio" {
             home: home.clone()
             xdg_data_home: xdg.clone()
         }
-        let prism_root: str = launcher.prism_default_root(lp_host_os(), penv)
+        let prism_root: str = launcher.prism_default_root(host_os(), penv)
         let meta_path: str = pjoin(pjoin(pjoin(prism_root, "meta"), "net.minecraft"), "26.1.2.json")
         assert fs_write_text(meta_path, cst_minimal_mc26_meta_json())
 
@@ -1523,7 +1523,7 @@ test "cli_capture_site_audio_fresh_staging_and_continuous_attach" {
     }
 }
 
-priv fn cst_make_exit_cmd(code: u8) -> std.sys.Command needs { std.sys.Env } {
+priv fn cst_make_exit_cmd(code: u8) -> std.sys.Command {
     if is_win() {
         let cmd: std.sys.Command = std.sys.command("cmd.exe")
         cmd.args = ["/C", "exit ${code}"]
@@ -1535,7 +1535,7 @@ priv fn cst_make_exit_cmd(code: u8) -> std.sys.Command needs { std.sys.Env } {
     }
 }
 
-priv fn cst_make_sleep_cmd() -> std.sys.Command needs { std.sys.Env } {
+priv fn cst_make_sleep_cmd() -> std.sys.Command {
     if is_win() {
         let cmd: std.sys.Command = std.sys.command("cmd.exe")
         cmd.args = ["/C", "ping -n 30 127.0.0.1 >nul"]

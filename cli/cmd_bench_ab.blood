@@ -1691,7 +1691,7 @@ priv fn bab_find_repo_root() -> str needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-priv fn bab_is_local_os(plat: str) -> bool needs { std.sys.Env } {
+priv fn bab_is_local_os(plat: str) -> bool {
     (plat == "win32" && is_win()) || (plat == "darwin" && is_macos())
 }
 
@@ -8521,7 +8521,7 @@ priv fn bab_write_empty_servers_dat(dst_path: str) -> bool needs { std.sys.Fs } 
     fs_write_bytes(dst_path, bytes)
 }
 
-priv fn bab_sample_process_rss_mb(pid: u64) -> Option<f64> needs { std.sys.Env, std.sys.Process } {
+priv fn bab_sample_process_rss_mb(pid: u64) -> Option<f64> needs { std.sys.Process } {
     if pid == 0u64 {
         return .None
     }
@@ -8592,7 +8592,7 @@ priv fn bab_posix_ps_probe_is_alive(code: u8, stdout: str) -> bool {
     st.len() > 0u64 && !st.starts_with("Z")
 }
 
-priv fn bab_pid_is_alive(pid: u64) -> bool needs { std.sys.Env, std.sys.Process } {
+priv fn bab_pid_is_alive(pid: u64) -> bool needs { std.sys.Process } {
     if pid == 0u64 {
         return false
     }
@@ -8617,7 +8617,7 @@ priv fn bab_pid_is_alive(pid: u64) -> bool needs { std.sys.Env, std.sys.Process 
     }
 }
 
-priv fn bab_terminate_child(move child: std.sys.PipeChild, self_pid: u64) -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+priv fn bab_terminate_child(move child: std.sys.PipeChild, self_pid: u64) -> u8 needs { std.sys.Clock, std.sys.Process } {
     let cpid: u64 = child.pid().to_u64()
     if cpid > 0u64 && cpid != self_pid && bab_pid_is_alive(cpid) {
         if !is_win() {
@@ -8841,7 +8841,7 @@ priv fn bab_empty_session_out() -> BabRunSessionOut {
     }
 }
 
-priv fn bab_record_rss(pid: u64, mut steady: Option<f64>, mut peak: Option<f64>) needs { std.sys.Env, std.sys.Process } {
+priv fn bab_record_rss(pid: u64, mut steady: Option<f64>, mut peak: Option<f64>) needs { std.sys.Process } {
     match bab_sample_process_rss_mb(pid) {
         .Some(rss) => {
             let r: f64 = bab_round_f64(rss, 1u8)
@@ -9109,7 +9109,7 @@ priv fn bab_marrow_wait_settle(
     settle_ms: u32,
     cpid: u64,
     deadline_ns: u64,
-) -> Result<(), str> needs { std.sys.Clock, std.sys.Process, std.sys.Env } {
+) -> Result<(), str> needs { std.sys.Clock, std.sys.Process } {
     if settle_ms == 0u32 {
         return .Ok(())
     }
@@ -9276,7 +9276,7 @@ priv fn bab_run_marrow_session(
     verify_png_local: str,
     t_spawn_ns: u64,
     deadline_ns: u64,
-) -> BabRunSessionOut needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+) -> BabRunSessionOut needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
     let out: BabRunSessionOut = bab_empty_session_out()
     out.native_active = .Some(false)
     let self_pid: u64 = std.sys.Process.pid().to_u64()
@@ -9475,7 +9475,7 @@ priv fn bab_run_probe_session(
     stdout_log: str,
     t_spawn_ns: u64,
     deadline_ns: u64,
-) -> BabRunSessionOut needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+) -> BabRunSessionOut needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let out: BabRunSessionOut = bab_empty_session_out()
     let self_pid: u64 = std.sys.Process.pid().to_u64()
     let cpid: u64 = child.pid().to_u64()

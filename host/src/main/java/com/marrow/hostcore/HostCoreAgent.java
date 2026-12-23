@@ -543,6 +543,13 @@ public final class HostCoreAgent {
         throw new IllegalArgumentException("Invalid Minecraft version string: " + raw);
     }
 
+    /** Formats a packed version code the way {@link #parseMcVersion} reads it ({@code 260102} is {@code "26.1.2"}). */
+    static String formatMcVersion(int mcCode) {
+        String majorMinor = (mcCode / 10000) + "." + (mcCode / 100 % 100);
+        int patch = mcCode % 100;
+        return patch == 0 ? majorMinor : majorMinor + "." + patch;
+    }
+
     static String nativeLibraryFileName() {
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
         if (os.contains("win")) {

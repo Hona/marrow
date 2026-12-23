@@ -1305,7 +1305,7 @@ pub fn cmd_bench_all(args: [str]) -> i32 needs {
     let t_all0: u64 = std.sys.Clock.now()
     let generated_at: str = std.time.format_rfc3339(std.sys.Clock.wall())
     let home_dir: str = std.sys.home_dir() ?? ""
-    let arch: str = eb_arch_name()
+    let arch: str = host_cpu().receipt_name()
     let machine: str = if opts.machine.len() > 0u64 {
         opts.machine.clone()
     } else {

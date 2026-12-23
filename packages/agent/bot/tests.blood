@@ -310,12 +310,19 @@ test "goto_stuck_detection_and_timeout" {
     assert r3.reason == "empty_path"
 }
 
+/// Runs the turn-only first tick of an aimed job and returns the input of the tick after it.
+priv fn step_past_turn(mut ctrl: BotController, pose: BotPose, tick: u64) -> VirtualInput {
+    let turn: VirtualInput = step_tick(mut ctrl, pose, false, tick)
+    assert turn.set_angles && !turn.use_hold && !turn.attack_hold
+    step_tick(mut ctrl, pose, false, tick)
+}
+
 test "dig_completes_on_broken_and_interact_targets_face_uv_with_sneak" {
     let ctrl: BotController = BotController.new()
     let pose: BotPose = bot_pose(0.5f64, 64.0f64, 0.5f64, 0.0f32, 0.0f32)
 
     let j_dig: u32 = enqueue_dig(mut ctrl, 0i32, 65i32, 3i32, mesh.FACE_NORTH, 20u32, 100u32)
-    let vi1: VirtualInput = step_tick(mut ctrl, pose, false, 1u64)
+    let vi1: VirtualInput = step_past_turn(mut ctrl, pose, 1u64)
     assert vi1.attack_hold
     assert vi1.set_angles
     assert !is_idle(ctrl)
@@ -338,7 +345,7 @@ test "dig_completes_on_broken_and_interact_targets_face_uv_with_sneak" {
     let j_int: u32 = enqueue_interact(mut ctrl, 2i32, 65i32, 1i32, mesh.FACE_WEST, u, v, true)
     let (hx, hy, hz): (f64, f64, f64) = face_hit_point(2i32, 65i32, 1i32, mesh.FACE_WEST, u, v)
     let (eyaw, epitch): (f32, f32) = aim_angles(pose.x, pose.eye_y, pose.z, hx, hy, hz)
-    let vi_int: VirtualInput = step_tick(mut ctrl, pose, false, 3u64)
+    let vi_int: VirtualInput = step_past_turn(mut ctrl, pose, 3u64)
     assert vi_int.use_hold
     assert vi_int.sneak
     assert vi_int.set_angles
@@ -421,6 +428,34 @@ test "event_ring_wraps_past_256_with_monotonic_seq" {
     assert none.len() == 0u64
 }
 
+test "aimed_jobs_turn_one_tick_before_they_press" {
+    // The host picks the block under the crosshair before it reads new angles, so a button
+    // pressed on the tick that turns the player still acts on the old target.
+    let ctrl: BotController = BotController.new()
+    let pose: BotPose = bot_pose(0.5f64, 64.0f64, 0.3f64, 0.0f32, 26.98f32)
+    let jobs: [u32; 4] = [
+        enqueue_place(mut ctrl, 0i32, 63i32, 2i32, mesh.FACE_UP, 0.5f32, 0.5f32, true, 3i8),
+        enqueue_interact(mut ctrl, 0i32, 63i32, 2i32, mesh.FACE_UP, 0.5f32, 0.5f32, true),
+        enqueue_dig(mut ctrl, 0i32, 63i32, 2i32, mesh.FACE_UP, 1u32, 10u32),
+        enqueue_attack(mut ctrl, 0.5f64, 64.0f64, 2.5f64, 1u32),
+    ]
+    let tick: u64 = 1u64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let turn: VirtualInput = step_tick(mut ctrl, pose, false, tick)
+        assert active_job_id(ctrl) == jobs[i]
+        assert turn.set_angles && !turn.use_hold && !turn.attack_hold
+        let press: VirtualInput = step_tick(mut ctrl, pose, false, tick + 1u64)
+        assert press.use_hold || press.attack_hold
+        assert press.yaw == turn.yaw && press.pitch == turn.pitch
+        assert press.sneak == turn.sneak && press.hotbar_slot == turn.hotbar_slot
+        let _: bool = cancel_job(mut ctrl, jobs[i])
+        tick += 2u64
+        i += 1u64
+    }
+    assert is_idle(ctrl)
+}
+
 test "look_use_place_attack_follow_queue_cap_and_input_mapping" {
     let ctrl: BotController = BotController.new()
     let pose: BotPose = bot_pose(0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32)
@@ -448,7 +483,7 @@ test "look_use_place_attack_follow_queue_cap_and_input_mapping" {
 
     // Place selects hotbar slot 3 and maps to input.KEY_4 + input.MOUSE_2.
     let _: u32 = enqueue_place(mut ctrl, 0i32, 0i32, 2i32, mesh.FACE_NORTH, 0.5f32, 0.5f32, true, 3i8)
-    let vp: VirtualInput = step_tick(mut ctrl, pose, false, 5u64)
+    let vp: VirtualInput = step_past_turn(mut ctrl, pose, 5u64)
     assert vp.use_hold && vp.sneak && vp.hotbar_slot == 3i8
     assert virtual_input_mods(vp) == input.MOD_SHIFT
     assert virtual_input_hotbar_key(3i8) == input.KEY_4
@@ -460,7 +495,7 @@ test "look_use_place_attack_follow_queue_cap_and_input_mapping" {
 
     // Attack + Follow timeout.
     let ja: u32 = enqueue_attack(mut ctrl, 0.0f64, 1.62f64, 2.0f64, 1u32)
-    assert step_tick(mut ctrl, pose, false, 6u64).attack_hold
+    assert step_past_turn(mut ctrl, pose, 6u64).attack_hold
     let .Some(ra) = job_result(ctrl, ja) else { assert false; return }
     assert ra.state == .Succeeded
 
@@ -549,7 +584,7 @@ test "cancel_active_job_advances_fifo_and_queued_gotos_compact" {
 
     // Dig & Look timeouts and clear_events preserving monotonic seq.
     let jd: u32 = enqueue_dig(mut ctrl, 0i32, 0i32, 2i32, mesh.FACE_NORTH, 5u32, 2u32)
-    let _: VirtualInput = step_tick(mut ctrl, pose, false, 4u64)
+    let _: VirtualInput = step_past_turn(mut ctrl, pose, 4u64)
     let _: VirtualInput = step_tick(mut ctrl, pose, false, 5u64)
     let .Some(rd) = job_result(ctrl, jd) else { assert false; return }
     assert rd.state == .TimedOut
@@ -1555,7 +1590,7 @@ test "dig_place_interact_attack_cancel_and_timeout_matrix" {
     assert rmp.state == .Succeeded
 
     // Active Dig runs 3 ticks (past expected_ticks=2), then is cancelled mid-dig.
-    assert step_tick(mut ctrl, pose, false, 2u64).attack_hold
+    assert step_past_turn(mut ctrl, pose, 2u64).attack_hold
     assert step_tick(mut ctrl, pose, false, 3u64).attack_hold
     assert step_tick(mut ctrl, pose, false, 4u64).attack_hold
     assert active_job_id(ctrl) == jd_a
@@ -1566,19 +1601,19 @@ test "dig_place_interact_attack_cancel_and_timeout_matrix" {
     assert rda.state == .Cancelled && rda.elapsed_ticks == 3u32
 
     // Dig timeout_ticks=3: holds attack on ticks 1 and 2, times out on tick 3.
-    assert step_tick(mut ctrl, pose, false, 5u64).attack_hold
+    assert step_past_turn(mut ctrl, pose, 5u64).attack_hold
     assert step_tick(mut ctrl, pose, false, 6u64).attack_hold
     assert step_tick(mut ctrl, pose, false, 7u64) == VirtualInput.zero()
     let .Some(rdto) = job_result(ctrl, jd_to) else { assert false; return }
     assert rdto.state == .TimedOut && rdto.reason == "timeout" && rdto.elapsed_ticks == 3u32
 
     // Dig timeout_ticks=1 with unbroken block times out on tick 1.
-    assert step_tick(mut ctrl, pose, false, 8u64) == VirtualInput.zero()
+    assert step_past_turn(mut ctrl, pose, 8u64) == VirtualInput.zero()
     let .Some(rdto1) = job_result(ctrl, jd_to1) else { assert false; return }
     assert rdto1.state == .TimedOut && rdto1.elapsed_ticks == 1u32
 
     // Dig breaking on exact timeout tick 2 succeeds with reason "broken".
-    assert step_tick(mut ctrl, pose, false, 9u64).attack_hold
+    assert step_past_turn(mut ctrl, pose, 9u64).attack_hold
     assert step_tick(mut ctrl, pose, true, 10u64) == VirtualInput.zero()
     let .Some(rdtie) = job_result(ctrl, jd_tie) else { assert false; return }
     assert rdtie.state == .Succeeded && rdtie.reason == "broken" && rdtie.elapsed_ticks == 2u32
@@ -1592,18 +1627,18 @@ test "dig_place_interact_attack_cancel_and_timeout_matrix" {
     let .Some(rpq) = job_result(ctrl, jp_q) else { assert false; return }
     assert rpq.state == .Cancelled && rpq.elapsed_ticks == 0u32
 
-    let vp_bad: VirtualInput = step_tick(mut ctrl, pose, false, 11u64)
+    let vp_bad: VirtualInput = step_past_turn(mut ctrl, pose, 11u64)
     assert_vi_finite(vp_bad)
     assert vp_bad.use_hold && vp_bad.sneak && vp_bad.hotbar_slot == HOTBAR_UNCHANGED
     assert !cancel_job(mut ctrl, jp_bad)
 
-    let vp_neg: VirtualInput = step_tick(mut ctrl, pose, false, 12u64)
+    let vp_neg: VirtualInput = step_past_turn(mut ctrl, pose, 12u64)
     assert_vi_finite(vp_neg)
     assert vp_neg.use_hold && vp_neg.hotbar_slot == HOTBAR_UNCHANGED
     let .Some(rpneg) = job_result(ctrl, jp_neg) else { assert false; return }
     assert rpneg.state == .Succeeded && rpneg.elapsed_ticks == 1u32
 
-    let vp_ok: VirtualInput = step_tick(mut ctrl, pose, false, 13u64)
+    let vp_ok: VirtualInput = step_past_turn(mut ctrl, pose, 13u64)
     assert_vi_finite(vp_ok)
     assert vp_ok.use_hold && vp_ok.hotbar_slot == 8i8
     let .Some(rpok) = job_result(ctrl, jp_ok) else { assert false; return }
@@ -1613,7 +1648,7 @@ test "dig_place_interact_attack_cancel_and_timeout_matrix" {
     let ji_q: u32 = enqueue_interact(mut ctrl, 0i32, 65i32, -2i32, mesh.FACE_SOUTH, 0.5f32, 0.5f32, false)
     let ji_ok: u32 = enqueue_interact(mut ctrl, 0i32, 65i32, -2i32, 99u8, std.f32.NAN, 2.5f32, true)
     assert cancel_job(mut ctrl, ji_q)
-    let vi_ok: VirtualInput = step_tick(mut ctrl, pose, false, 14u64)
+    let vi_ok: VirtualInput = step_past_turn(mut ctrl, pose, 14u64)
     assert_vi_finite(vi_ok)
     assert vi_ok.use_hold && vi_ok.sneak && vi_ok.hotbar_slot == HOTBAR_UNCHANGED
     assert !cancel_job(mut ctrl, ji_ok)
@@ -1628,7 +1663,7 @@ test "dig_place_interact_attack_cancel_and_timeout_matrix" {
     let ja_4: u32 = enqueue_attack(mut ctrl, 0.5f64, 65.62f64, -3.0f64, 4u32)
     assert cancel_job(mut ctrl, ja_q)
 
-    assert step_tick(mut ctrl, pose, false, 15u64).attack_hold
+    assert step_past_turn(mut ctrl, pose, 15u64).attack_hold
     assert step_tick(mut ctrl, pose, false, 16u64).attack_hold
     assert active_job_id(ctrl) == ja_a
     assert cancel_job(mut ctrl, ja_a)
@@ -1636,13 +1671,13 @@ test "dig_place_interact_attack_cancel_and_timeout_matrix" {
     let .Some(raa) = job_result(ctrl, ja_a) else { assert false; return }
     assert raa.state == .Cancelled && raa.elapsed_ticks == 2u32
 
-    let va0: VirtualInput = step_tick(mut ctrl, pose, false, 17u64)
+    let va0: VirtualInput = step_past_turn(mut ctrl, pose, 17u64)
     assert_vi_finite(va0)
     assert va0.attack_hold
     let .Some(ra0) = job_result(ctrl, ja_0) else { assert false; return }
     assert ra0.state == .Succeeded && ra0.elapsed_ticks == 1u32
 
-    assert step_tick(mut ctrl, pose, false, 18u64).attack_hold
+    assert step_past_turn(mut ctrl, pose, 18u64).attack_hold
     assert step_tick(mut ctrl, pose, false, 19u64).attack_hold
     assert step_tick(mut ctrl, pose, false, 20u64).attack_hold
     assert active_job_id(ctrl) == ja_4

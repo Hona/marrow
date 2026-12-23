@@ -69,6 +69,9 @@ pub struct ModManifest {
     pub exports: Vec<str> = []
     /// Explicitly approved privileged capability mask declared by a root `.Pack`.
     pub allow_caps: u64 = 0u64
+    /// `true` when the mod defines `on_state_save() -> Vec<u8>` and `on_state_load(raw: [u8])` to
+    /// carry its state across a live reload.
+    pub keeps_state: bool = false
 }
 
 /// Errors produced while parsing or resolving Marrow mod manifests.
@@ -266,6 +269,7 @@ pub fn clone_manifest(m: ModManifest) -> ModManifest {
         repo: m.repo.clone()
         exports: clone_str_vec(m.exports)
         allow_caps: m.allow_caps
+        keeps_state: m.keeps_state
     }
 }
 

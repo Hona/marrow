@@ -1,0 +1,92 @@
+namespace cli
+
+// Which operating system and CPU this process runs on, and the names that follow from it. The one
+// place that decides: commands ask here instead of reading the environment or `std.os` tags.
+
+/// CPU of the machine running this process.
+@derive(Copy, Eq)
+pub enum HostCpu {
+    /// 64-bit x86.
+    X64,
+    /// 64-bit ARM.
+    Arm64,
+    /// 32-bit x86, which only a Windows environment can report.
+    Ia32,
+}
+
+/// Name of `cpu` in receipts and `--json` reports. Other tools read these, so they must not change.
+pub fn HostCpu.receipt_name(cpu: HostCpu) -> str {
+    match cpu {
+        .X64 => "x64",
+        .Arm64 => "arm64",
+        .Ia32 => "ia32",
+    }
+}
+
+/// CPU whose Minecraft natives run here. Minecraft and Marrow are 64-bit, so 32-bit x86 means x64.
+pub fn HostCpu.launcher_arch(cpu: HostCpu) -> launcher.ArchKind {
+    match cpu {
+        .Arm64 => .Arm64,
+        .X64 | .Ia32 => .X64,
+    }
+}
+
+priv fn host_cpu() -> HostCpu needs { std.sys.Env } {
+    host_cpu_from(host_os(), std.os.host_cpu())
+}
+
+/// Windows shows an emulated process the emulated CPU and names the real one only in
+/// `PROCESSOR_ARCHITEW6432`. Everywhere else the kernel's answer is right, and shell variables such
+/// as `HOSTTYPE` are not: bash never exports it.
+priv fn host_cpu_from(os: launcher.OsKind, kernel_cpu: std.os.CpuArch) -> HostCpu needs { std.sys.Env } {
+    if !(os is .Windows) {
+        return match kernel_cpu {
+            .Aarch64 => .Arm64,
+            .X86_64 => .X64,
+        }
+    }
+    let raw: str = std.sys.Env.var("PROCESSOR_ARCHITEW6432")
+        ?? (std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? "")
+    let low: str = ascii_lower_str(raw.trim())
+    if low == "arm64" || low == "aarch64" {
+        .Arm64
+    } else if low == "x86" || low == "i386" || low == "i686" {
+        .Ia32
+    } else {
+        .X64
+    }
+}
+
+priv fn host_os() -> launcher.OsKind {
+    match std.os.target() {
+        .Windows => .Windows,
+        .MacOs => .Macos,
+        .Linux | .Wasm => .Linux,
+    }
+}
+
+priv fn is_win() -> bool {
+    host_os() is .Windows
+}
+
+priv fn is_macos() -> bool {
+    host_os() is .Macos
+}
+
+/// Name of the operating system in receipts and `--json` reports, as stable as the CPU names.
+priv fn platform_name() -> str {
+    match host_os() {
+        .Windows => "win32",
+        .Macos => "darwin",
+        .Linux => "linux",
+    }
+}
+
+priv fn cdylib_ext() -> str {
+    std.os.DLL_SUFFIX
+}
+
+/// File name every build and release gives the Marrow runtime library on this operating system.
+priv fn runtime_lib_name() -> str {
+    "${std.os.DLL_PREFIX}marrow${std.os.DLL_SUFFIX}"
+}

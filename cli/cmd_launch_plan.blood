@@ -66,17 +66,6 @@ priv fn lp_is_sep(b: u8) -> bool {
     b == '/' || b == '\\'
 }
 
-priv fn lp_host_os() -> launcher.OsKind {
-    let os: u8 = std.os.target_os()
-    if os == 2u8 {
-        .Windows
-    } else if os == 1u8 {
-        .Macos
-    } else {
-        .Linux
-    }
-}
-
 priv fn lp_join_os(base: str, rel_slash: str, os: launcher.OsKind) -> str {
     let sep: u8 = if os is .Windows { '\\' } else { '/' }
     let bn: u64 = base.len()
@@ -519,7 +508,7 @@ priv fn cmd_launch_plan(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs,
         return 0u8
     }
 
-    let os: launcher.OsKind = lp_host_os()
+    let os: launcher.OsKind = host_os()
     let appdata: str = std.sys.Env.var("APPDATA") ?? ""
     let home_raw: str = std.sys.Env.var("HOME") ?? ""
     let home: str = if home_raw.len() > 0u64 {
@@ -553,7 +542,7 @@ priv fn cmd_launch_plan(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs,
                 },
             }
             let parsed: launcher.LaunchPlan = try {
-                launcher.parse_minecraft_meta(meta_json, os, launcher.ArchKind.X64)?
+                launcher.parse_minecraft_meta(meta_json, os, host_cpu().launcher_arch())?
             } catch {
                 e => {
                     err_line("error: invalid metadata in '${probe_meta}': ${format_launcher_err(e)}")

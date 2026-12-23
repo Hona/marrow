@@ -825,6 +825,8 @@ pub fn emit_bmod_tramp_c() -> str {
     b.push_str("static uint64_t g_vt_addr = 0u;\n\n")
     b.push_str("void mbmod_store_vtable(uint64_t vt_addr) { g_vt_addr = vt_addr; }\n")
     b.push_str("uint64_t mbmod_load_vtable(void) { return g_vt_addr; }\n\n")
+    b.push_str("void mbmod_mem_read(uint64_t src, uint8_t *dst, size_t n) { if (n > 0u) memcpy(dst, (const void *)(uintptr_t)src, n); }\n")
+    b.push_str("void mbmod_mem_write(uint64_t dst, const uint8_t *src, size_t n) { if (n > 0u) memcpy((void *)(uintptr_t)dst, src, n); }\n\n")
     b.push_str("int32_t mbmod_read_vtable(uint64_t vt_addr, uint8_t *out_p, size_t out_n) {\n")
     b.push_str("    if (vt_addr == 0u || vt_addr > UINT64_MAX - 32u || (uint64_t)(uintptr_t)vt_addr != vt_addr || out_p == NULL || out_n < 32u) return -3;\n")
     b.push_str("    memcpy(out_p, (const void *)(uintptr_t)vt_addr, 32u);\n")
@@ -989,6 +991,8 @@ priv fn push_bmod_shim_prelude(
     b.push_str("priv shareable extern service BmodC {\n")
     b.push_str("    fn mbmod_store_vtable(vt_addr: u64) = \"mbmod_store_vtable\"\n")
     b.push_str("    fn mbmod_load_vtable() -> u64 = \"mbmod_load_vtable\"\n")
+    b.push_str("    fn mbmod_mem_read(src: u64, mut dst: [u8]) = \"mbmod_mem_read\"\n")
+    b.push_str("    fn mbmod_mem_write(dst: u64, src: [u8]) = \"mbmod_mem_write\"\n")
     b.push_str("    fn mbmod_read_vtable(vt_addr: u64, mut out_buf: [u8]) -> i32 = \"mbmod_read_vtable\"\n")
     b.push_str("    fn mbmod_invoke(vt_addr: u64, slot_off: u32, host_ctx: u64, mod_slot: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 = \"mbmod_invoke\"\n")
     b.push_str("}\n\n")
@@ -1051,7 +1055,85 @@ priv fn push_bmod_shim_prelude(
     }
 }
 
-priv fn push_bmod_entry_fn(mut b: std.bytes.Bytes, clean_hooks: u64) {
+// Emits `bmod_state_save` and `bmod_state_load` for the mods that keep state. The buffer holds one
+// `slot: u32, len: u32, bytes` record per mod, so it still fits when another mod of the pack starts
+// or stops keeping state.
+priv fn push_bmod_state_fns(mut b: std.bytes.Bytes, mods: Vec<ModManifest>, slots: Vec<u32>, slot_ns: Vec<str>) {
+    b.push_str("""
+priv fn bmod_state_save(dst: u64, cap: u64) -> i64 needs { BmodC } {
+    let base_ctx: marrow.VtableCallCtx = bmod_load_ctx()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    provide { marrow.VtableInvoker = BmodCInvoker } {
+""")
+    push_bmod_state_calls(mut b, mods, slots, slot_ns, true)
+    b.push_str("""
+    }
+    if out.len() > cap {
+        return BMOD_ERR_TOO_SMALL.to_i64()
+    }
+    BmodC.mbmod_mem_write(dst, out.view_of())
+    out.len().to_i64()
+}
+
+priv fn bmod_state_load(src: u64, len: u64) -> i64 needs { BmodC } {
+    let base_ctx: marrow.VtableCallCtx = bmod_load_ctx()
+    let raw: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    BmodC.mbmod_mem_read(src, mut raw.view_of_mut())
+    let at: u64 = 0u64
+    provide { marrow.VtableInvoker = BmodCInvoker } {
+        while at + 8u64 <= raw.len() {
+            let slot: u32 = std.bytes.load_u32_le(raw.view_of(), at)
+            let end: u64 = at + 8u64 + std.bytes.load_u32_le(raw.view_of(), at + 4u64).to_u64()
+            if end > raw.len() {
+                return BMOD_ERR_BAD_ARG.to_i64()
+            }
+""")
+    push_bmod_state_calls(mut b, mods, slots, slot_ns, false)
+    b.push_str("""
+            at = end
+        }
+    }
+    BMOD_ERR_OK.to_i64()
+}
+
+""")
+    b.push_str("\n\n")
+}
+
+priv fn push_bmod_state_calls(
+    mut b: std.bytes.Bytes,
+    mods: Vec<ModManifest>,
+    slots: Vec<u32>,
+    slot_ns: Vec<str>,
+    saving: bool,
+) {
+    b.push_byte('\n')
+    let s: u64 = 0u64
+    while s < slots.len() && s < BMOD_MAX_MOD_SLOTS {
+        let midx: u64 = slots[s].to_u64()
+        if mods[midx].keeps_state {
+            let caps: u64 = mods[midx].caps_mask & CAP_VALID_MASK
+            b.push_str(if saving { "            {\n" } else { "            if slot == ${s}u32 {\n" })
+            b.push_str("                let ctx: marrow.VtableCallCtx = bmod_scope_ctx(base_ctx, ")
+            push_hex_u64(mut b, caps_to_svc_mask(caps))
+            b.push_str("u64, ${s}u32)\n                provide { ")
+            push_bmod_provide_list(mut b, caps)
+            b.push_str(" } {\n                    ")
+            if saving {
+                b.push_str("let raw: Vec<u8> = ${slot_ns[s]}.on_state_save()\n")
+                b.push_str("                    out.push_u32_le(${s}u32)\n")
+                b.push_str("                    out.push_u32_le(raw.len().to_u32())\n")
+                b.push_str("                    out.push_bytes(raw.view_of())\n")
+            } else {
+                b.push_str("${slot_ns[s]}.on_state_load(raw.view_of()[at + 8u64..end])\n")
+            }
+            b.push_str("                }\n            }\n")
+        }
+        s += 1u64
+    }
+}
+
+priv fn push_bmod_entry_fn(mut b: std.bytes.Bytes, clean_hooks: u64, keeps_state: bool) {
     b.push_str("/// Dynamic `.bmod` C-ABI entrypoint resolved by `msys_dyn_load_slot` in `dynload.c`.\n")
     b.push_str("@export(\"bmod_entry\")\n")
     b.push_str("pub fn bmod_entry(op: u64, a0: u64, a1: u64) -> i64 {\n")
@@ -1083,16 +1165,21 @@ priv fn push_bmod_entry_fn(mut b: std.bytes.Bytes, clean_hooks: u64) {
     b.push_str("                bmod_dispatch_hook(a1, a0)\n")
     b.push_str("            }\n")
     b.push_str("        },\n")
-    b.push_str("        4u64 => {\n")
-    b.push_str("            let _buf: u64 = a0\n")
-    b.push_str("            let _cap: u64 = a1\n")
-    b.push_str("            0i64\n")
-    b.push_str("        },\n")
-    b.push_str("        5u64 => {\n")
-    b.push_str("            let _buf: u64 = a0\n")
-    b.push_str("            let _len: u64 = a1\n")
-    b.push_str("            BMOD_ERR_OK.to_i64()\n")
-    b.push_str("        },\n")
+    if keeps_state {
+        b.push_str("        4u64 => provide { BmodC } { bmod_state_save(a0, a1) },\n")
+        b.push_str("        5u64 => provide { BmodC } { bmod_state_load(a0, a1) },\n")
+    } else {
+        b.push_str("        4u64 => {\n")
+        b.push_str("            let _buf: u64 = a0\n")
+        b.push_str("            let _cap: u64 = a1\n")
+        b.push_str("            0i64\n")
+        b.push_str("        },\n")
+        b.push_str("        5u64 => {\n")
+        b.push_str("            let _buf: u64 = a0\n")
+        b.push_str("            let _len: u64 = a1\n")
+        b.push_str("            BMOD_ERR_OK.to_i64()\n")
+        b.push_str("        },\n")
+    }
     b.push_str("        6u64 => BMOD_HOOKS_MASK.to_i64(),\n")
     b.push_str("        7u64 => {\n")
     b.push_str("            if a0 == 0u64 {\n")
@@ -1189,7 +1276,7 @@ pub fn emit_bmod_entry_shim(mod_id: str, hooks_mask: u64, caps_mask: u64, hook_f
         b.push_str("}\n\n")
     }
 
-    push_bmod_entry_fn(mut b, clean_hooks)
+    push_bmod_entry_fn(mut b, clean_hooks, false)
     finish_utf8(b)
 }
 
@@ -1238,11 +1325,13 @@ pub fn emit_fused_bmod_shim_checked(
     let valid_slots: Vec<u32> = Vec.with_capacity<u32>(order.len())
     let union_hooks: u64 = 0u64
     let union_caps: u64 = 0u64
+    let keeps_state: bool = false
 
     let i: u64 = 0u64
     while i < order.len() {
         let idx: u64 = order[i].to_u64()
         if idx < n_mods && !seen[idx] {
+            keeps_state = keeps_state || mods[idx].keeps_state
             seen[idx] = true
             valid_slots.push(order[i])
             union_hooks = union_hooks | (mods[idx].hooks_mask & HOOK_VALID_MASK)
@@ -1259,7 +1348,7 @@ pub fn emit_fused_bmod_shim_checked(
     let canon_ns: str = if pkg_ns.len() == 0u64 { "fused_pack" } else { pkg_ns }
     let canon_id: str = if pack_id.len() == 0u64 { canon_ns } else { pack_id }
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    push_bmod_shim_prelude(mut b, canon_ns, canon_id, union_hooks, union_caps, union_hooks != 0u64)
+    push_bmod_shim_prelude(mut b, canon_ns, canon_id, union_hooks, union_caps, union_hooks != 0u64 || keeps_state)
 
     b.push_str("priv fn bmod_dispatch_hook(hook_bit: u64, frame_addr: u64) -> i64 needs { BmodC } {\n")
     b.push_str("    let _frame: u64 = frame_addr\n")
@@ -1324,6 +1413,9 @@ pub fn emit_fused_bmod_shim_checked(
         b.push_str("}\n\n")
     }
 
-    push_bmod_entry_fn(mut b, union_hooks)
+    if keeps_state {
+        push_bmod_state_fns(mut b, mods, valid_slots, slot_ns)
+    }
+    push_bmod_entry_fn(mut b, union_hooks, keeps_state)
     .Ok(finish_utf8(b))
 }

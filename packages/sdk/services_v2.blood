@@ -733,7 +733,9 @@ pub shareable service WorldWrite {
     /// Opens a cursor-ungrabbed Marrow UI screen `(screen_id, dim, x, y, z)` for `player_id`.
     fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool
     /// Registers or updates a `PortBus` endpoint at `(dim, x, y, z, face, domain)` with `access`
-    /// (`PORT_ACCESS_*`) and `capacity` (`>= 0`). Returns `true` when accepted.
+    /// (`PORT_ACCESS_*`) and `capacity` (`>= 0`). Registering a port the mod already has empties it.
+    /// After a live reload, `on_init` and `on_state_load` get the ports that the previous build left
+    /// registered with what they hold, up to `capacity`. Returns `true` when accepted.
     fn port_register(
         dim: i32,
         x: i32,
@@ -744,7 +746,8 @@ pub shareable service WorldWrite {
         access: u8,
         capacity: i64,
     ) -> bool
-    /// Unregisters the `PortBus` endpoint at `(dim, x, y, z, face, domain)`. Returns `true` if removed.
+    /// Unregisters the `PortBus` endpoint at `(dim, x, y, z, face, domain)` and drops what it holds.
+    /// Returns `true` if removed.
     fn port_unregister(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8) -> bool
     /// Inserts up to `amount` units of `(resource_hash, meta_id)` into the `PortBus` endpoint at
     /// `(dim, x, y, z, face, domain)`. When `simulate` is `true`, leaves state untouched.

@@ -359,7 +359,7 @@ pub const SHIELD_RATIO: f32 = 0.75f32`,
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `marrow dev ember --game-dir ./run --slot 0
+        code: `marrow dev ember --game-dir ./run
 # After saving gear.blood, re-run the same hit at --seed 0x6D6172726F77:
 marrow drive shot --stage final -o gear-shield-75.png
 marrow diff-png gear-shield-50.png gear-shield-75.png --out-diff gear-shield-diff.png`,
@@ -666,7 +666,7 @@ marrow drive shot --stage final -o tank-orange.png`,
       { type: "h2", id: "tweak", text: "5. Tweak the tint color and compare" },
       {
         type: "p",
-        text: "Run `marrow dev ember --game-dir ./run --slot 0`. Swap `MOLTEN_TINT` from molten orange (`0xFF5A1FFFu32`) to soul cyan (`0x22D3EEFFu32`), save, and take a second shot from the same camera pose.",
+        text: "Run `marrow dev ember --game-dir ./run`. Swap `MOLTEN_TINT` from molten orange (`0xFF5A1FFFu32`) to soul cyan (`0x22D3EEFFu32`), save, and take a second shot from the same camera pose.",
       },
       {
         type: "code",
@@ -953,7 +953,7 @@ curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer
       { type: "h2", id: "tweak", text: "5. Bump the amplifier on save and compare" },
       {
         type: "p",
-        text: "With `marrow dev ember --game-dir ./run --slot 0` running, change `BURN_AMPLIFIER` from `0u8` (`1.5 HP` per pulse) to `2u8` (`4.5 HP` per pulse) and save. Replay the same `--seed 0x6D6172726F77` clip and diff the final frames.",
+        text: "With `marrow dev ember --game-dir ./run` running, change `BURN_AMPLIFIER` from `0u8` (`1.5 HP` per pulse) to `2u8` (`4.5 HP` per pulse) and save. Replay the same `--seed 0x6D6172726F77` clip and diff the final frames.",
       },
       {
         type: "code",
@@ -1337,7 +1337,7 @@ marrow drive shot --stage final -o loot-base.png`,
       { type: "h2", id: "tweak", text: "6. Add a bonus drop on save and compare" },
       {
         type: "p",
-        text: "With `marrow dev ember --game-dir ./run --slot 0` running, change `BONUS_CORE_CHANCE_BPS` from `0u16` to `2500u16` (25% chance) and save. Re-run `marrow test ember`, replay the `--seed 0x6D6172726F77` break, and diff both shots.",
+        text: "With `marrow dev ember --game-dir ./run` running, change `BONUS_CORE_CHANCE_BPS` from `0u16` to `2500u16` (25% chance) and save. Re-run `marrow test ember`, replay the `--seed 0x6D6172726F77` break, and diff both shots.",
       },
       {
         type: "code",

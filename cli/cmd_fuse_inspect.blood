@@ -3,6 +3,8 @@ namespace cli
 // Subcommands: `fuse` and `inspect` (plus reusable `fuse_mods_dir`).
 
 priv struct FusedPackSummary {
+    /// Minecraft version the pack was fused for (`""` when its content is version-neutral).
+    pub mc_ver: str
     /// Number of fused mods recorded in the `.clot` image.
     pub mod_count: u64
     /// Number of packed asset entries written to `SECT_ASSET_VFS`.
@@ -39,6 +41,7 @@ priv struct FusedPackSummary {
 
 priv fn empty_fuse_err(msg: str) -> FusedPackSummary {
     FusedPackSummary {
+        mc_ver: ""
         mod_count: 0u64
         asset_count: 0u64
         clot_bytes: 0u64
@@ -128,13 +131,10 @@ pub fn fuse_mc_code(mc_ver: str) -> Option<u32> {
 /// Returns the platform-specific FourCC tag (`FOURCC_BWIN`, `FOURCC_BMAC`, or `FOURCC_BLNX`)
 /// for the current host operating system.
 pub fn host_bmod_fourcc() -> u32 {
-    let os: u8 = std.os.target_os()
-    if os == 2u8 {
-        FOURCC_BWIN
-    } else if os == 1u8 {
-        FOURCC_BMAC
-    } else {
-        FOURCC_BLNX
+    match host_os() {
+        .Windows => FOURCC_BWIN,
+        .Macos => FOURCC_BMAC,
+        .Linux => FOURCC_BLNX,
     }
 }
 
@@ -796,6 +796,42 @@ priv fn fuse_resolve_sdk_manifest_deps(
     .Ok(())
 }
 
+/// Returns the Minecraft versions all of `mods` support, newest first, or says what each one supports.
+priv fn require_common_mc_versions(mods: Vec<manifest.ModManifest>) -> Result<Vec<str>, str> {
+    let versions: Vec<str> = manifest.common_mc_versions(mods)
+    if versions.len() > 0u64 {
+        return .Ok(move versions)
+    }
+    let supports: Vec<str> = Vec.with_capacity<str>(mods.len())
+    let i: u64 = 0u64
+    while i < mods.len() {
+        supports.push("${mods[i].id} (${fuse_join_csv(mods[i].mc)})")
+        i += 1u64
+    }
+    .Err("no Minecraft version is supported by every mod: ${fuse_join_csv(supports)}")
+}
+
+/// Returns the Minecraft versions the pack in `mods_dir` can be fused for, newest first (never empty).
+priv fn fuse_mc_candidates(mods_dir: str, sdk_root: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if !fs_is_dir(mods_dir) {
+        return .Err("mods directory not found: ${mods_dir}")
+    }
+    let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
+    let mod_dirs: Vec<str> = Vec.new<str>()
+    match fuse_load_initial_mods(mods_dir, mut mods, mut mod_dirs) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    match fuse_resolve_sdk_manifest_deps(sdk_root, mut mods, mut mod_dirs) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    if mods.len() == 0u64 {
+        return .Err("no marrow.blood found in ${mods_dir} or its immediate subdirectories")
+    }
+    require_common_mc_versions(mods)
+}
+
 priv fn fuse_mods_from_dir_opts(mods_dir: str, allow_host_caps: bool, include_c_tags: bool) -> FuseRunResult needs { std.sys.Fs, std.sys.Clock } {
     fuse_mods_from_dir_with_sdk(mods_dir, "", allow_host_caps, include_c_tags)
 }
@@ -806,7 +842,10 @@ priv fn fuse_mods_from_dir_with_sdk(
     allow_host_caps: bool,
     include_c_tags: bool,
 ) -> FuseRunResult needs { std.sys.Fs, std.sys.Clock } {
-    fuse_mods_from_dir_with_opts(mods_dir, sdk_root, "1.21.1", allow_host_caps, include_c_tags, fuse_extra_opts_empty())
+    match fuse_mc_candidates(mods_dir, sdk_root) {
+        .Ok { value } => fuse_mods_from_dir_with_opts(mods_dir, sdk_root, value[0u64], allow_host_caps, include_c_tags, fuse_extra_opts_empty()),
+        .Err { error } => empty_fuse_run_err(error),
+    }
 }
 
 priv fn fuse_mods_from_dir_with_opts(
@@ -949,6 +988,7 @@ priv fn fuse_mods_from_dir_with_outputs(
 
     FuseRunResult {
         summary: FusedPackSummary {
+            mc_ver: mc_ver.clone()
             mod_count: m_len
             asset_count: fin.asset_count
             clot_bytes: img_len
@@ -990,6 +1030,7 @@ priv fn build_c_tags_only_clot() -> FuseRunResult needs { std.sys.Clock } {
 
     FuseRunResult {
         summary: FusedPackSummary {
+            mc_ver: ""
             mod_count: 1u64
             asset_count: 1u64 + c_tag_count
             clot_bytes: img_len
@@ -3355,6 +3396,10 @@ priv struct FuseContentBuilderSpec {
 }
 
 priv struct FusedBuildOutput {
+    /// SDK checkout the mods were compiled against.
+    pub sdk_root: str
+    /// Mod identifiers in slot order.
+    pub mod_ids: Vec<str>
     /// Compiled host `.bmod` shared-library bytes.
     pub bmod_bytes: Vec<u8>
     /// Mod identifiers whose canonical content-clot builder succeeded and passed verification.
@@ -4014,7 +4059,15 @@ priv fn emit_and_build_fused_bmod(
         }
     }
 
+    let mod_ids: Vec<str> = Vec.with_capacity<str>(order.len())
+    let ii: u64 = 0u64
+    while ii < order.len() {
+        mod_ids.push(mods[order[ii].to_u64()].id.clone())
+        ii += 1u64
+    }
     .Ok(FusedBuildOutput {
+        sdk_root: sdk_root.clone()
+        mod_ids: move mod_ids
         bmod_bytes: move bmod_bytes
         exported_mods: move exported_mods
         exported_clot_paths: move exported_clot_paths
@@ -4200,12 +4253,7 @@ priv fn assemble_compiled_clot_with_outputs(
     }
     let solve_ns: u64 = std.sys.Clock.now() - t_solve0
 
-    let pack_id: str = if solved.order.len() == 1u64 {
-        mods[solved.order[0u64].to_u64()].id.clone()
-    } else {
-        "fused_pack"
-    }
-    match validate_fused_bmod_header(pack_id, solved.union_hooks_mask, solved.union_caps_mask) {
+    match validate_fused_bmod_header(fused_pack_id(mods, solved.order.view_of()), solved.union_hooks_mask, solved.union_caps_mask) {
         .Ok { .. } => (),
         .Err { error } => return .Err(move error),
     }
@@ -4320,6 +4368,7 @@ priv fn assemble_compiled_clot_with_outputs(
 
     .Ok(FuseRunResult {
         summary: FusedPackSummary {
+            mc_ver: mc_ver.clone()
             mod_count: resolved_n
             asset_count: fin.asset_count
             clot_bytes: img_len
@@ -4369,6 +4418,107 @@ priv fn fuse_compile_mods_dir_opts(
     fuse_compile_mods_dir_with_outputs(mods_dir, mc_ver, sdk_dir, allow_host_caps, include_c_tags, release, extra, Vec.new<str>())
 }
 
+// Names a module by its mods in slot order. The runtime refuses to reload a slot with a module of
+// another name, because grants belong to slots.
+priv fn fused_pack_id(mods: Vec<manifest.ModManifest>, order: [u32]) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < order.len() {
+        if i > 0u64 {
+            out.push("+")
+        }
+        out.push(mods[order[i].to_u64()].id)
+        i += 1u64
+    }
+    out
+}
+
+/// The only way a mod folder, or a folder of mods, is compiled into a `.bmod` library. `marrow
+/// fuse --compile`, `marrow build` and `marrow dev` all call it, so what `dev` reloads is what
+/// `fuse` ships.
+///
+/// An empty `mc_ver` means the newest version all the mods support. Content images go to
+/// `export_dir`, or are skipped when it is empty.
+priv fn compile_mods_to_bmod(
+    mods_dir: str,
+    mc_ver: str,
+    sdk_dir: str,
+    allow_host_caps: bool,
+    release: bool,
+    export_dir: str,
+) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let t0: u64 = std.sys.Clock.now()
+    let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
+    let mod_dirs: Vec<str> = Vec.new<str>()
+    match fuse_load_initial_mods(mods_dir, mut mods, mut mod_dirs) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    if mods.len() == 0u64 {
+        return .Err("no marrow.blood found in ${mods_dir} or its immediate subdirectories")
+    }
+    let sdk_root: str = match resolve_sdk_root(sdk_dir, mods_dir) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    match fuse_resolve_sdk_manifest_deps(sdk_root, mut mods, mut mod_dirs) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    let allowed_caps: u64 = if allow_host_caps { manifest.CAP_HOST_MASK } else { 0u64 }
+    let mc: str = if mc_ver.len() > 0u64 {
+        mc_ver.clone()
+    } else {
+        match require_common_mc_versions(mods) {
+            .Ok { value } => value[0u64].clone(),
+            .Err { error } => return .Err(move error),
+        }
+    }
+    let solved: manifest.ResolvedPackV2 = match manifest.solve_pack_v2(mods, mc, allowed_caps) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err("pack solve failed: ${manifest.format_solve_error(error)}"),
+    }
+    let pack_id: str = fused_pack_id(mods, solved.order.view_of())
+    match validate_fused_bmod_header(pack_id, solved.union_hooks_mask, solved.union_caps_mask) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+
+    let stage_mod_dirs: Vec<str> = Vec.new<str>()
+    let stage_mod_orig_idx: Vec<u64> = Vec.new<u64>()
+    let oi: u64 = 0u64
+    while oi < solved.order.len() {
+        let orig_idx: u64 = solved.order[oi].to_u64()
+        let mdir: str = mod_dirs[orig_idx]
+        if fs_exists(pjoin(mdir, "package.blood")) {
+            stage_mod_dirs.push(mdir.clone())
+            stage_mod_orig_idx.push(orig_idx)
+        } else if mods[orig_idx].hooks_mask != 0u64 {
+            return .Err("mod '${mods[orig_idx].id}' declares hooks but is missing package.blood in '${mdir}'")
+        }
+        oi += 1u64
+    }
+
+    let mod_namespaces: Vec<str> = fuse_collect_mod_namespaces(mod_dirs)
+    let dispatch_v2: str = match manifest.emit_fused_dispatch_v2_with_namespaces(mods, solved.order.view_of(), mod_namespaces) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    emit_and_build_fused_bmod(
+        fuse_workspace_dir(solved.lockfile, mc, t0),
+        sdk_root,
+        pack_id,
+        mods,
+        solved.order.view_of(),
+        stage_mod_dirs,
+        stage_mod_orig_idx,
+        dispatch_v2,
+        release,
+        export_dir,
+        export_dir.len() == 0u64,
+    )
+}
+
 priv fn fuse_compile_mods_dir_with_outputs(
     mods_dir: str,
     mc_ver: str,
@@ -4390,75 +4540,25 @@ priv fn fuse_compile_mods_dir_with_outputs(
         .Ok { .. } => (),
         .Err { error } => return empty_fuse_run_err(error),
     }
-    let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
-    let mod_dirs: Vec<str> = Vec.new<str>()
-    match fuse_load_initial_mods(mods_dir, mut mods, mut mod_dirs) {
-        .Ok { .. } => (),
-        .Err { error } => return empty_fuse_run_err(error),
-    }
-    if mods.len() == 0u64 {
-        return empty_fuse_run_err("no marrow.blood found in ${mods_dir} or its immediate subdirectories")
-    }
-    let sdk_root: str = match resolve_sdk_root(sdk_dir, mods_dir) {
-        .Ok { value } => move value,
-        .Err { error } => return empty_fuse_run_err(error),
-    }
-    match fuse_resolve_sdk_manifest_deps(sdk_root, mut mods, mut mod_dirs) {
-        .Ok { .. } => (),
-        .Err { error } => return empty_fuse_run_err(error),
-    }
-    let allowed_caps: u64 = if allow_host_caps { manifest.CAP_HOST_MASK } else { 0u64 }
-    let solved: manifest.ResolvedPackV2 = match manifest.solve_pack_v2(mods, mc_ver, allowed_caps) {
-        .Ok { value } => move value,
-        .Err { error } => return empty_fuse_run_err("pack solve failed: ${manifest.format_solve_error(error)}"),
-    }
-    let pack_id: str = if solved.order.len() == 1u64 {
-        mods[solved.order[0u64].to_u64()].id.clone()
+    let export_dir: str = if extra.no_export_content {
+        ""
     } else {
-        "fused_pack"
+        temp_stage_dir("fuse-mcnt", std.hash.xxh64(mods_dir, prim.CANONICAL_SEED) ^ t_fuse0)
     }
-    match validate_fused_bmod_header(pack_id, solved.union_hooks_mask, solved.union_caps_mask) {
-        .Ok { .. } => (),
-        .Err { error } => return empty_fuse_run_err(error),
-    }
-
-    let stage_mod_dirs: Vec<str> = Vec.new<str>()
-    let stage_mod_orig_idx: Vec<u64> = Vec.new<u64>()
-    let oi: u64 = 0u64
-    while oi < solved.order.len() {
-        let orig_idx: u64 = solved.order[oi].to_u64()
-        let mdir: str = mod_dirs[orig_idx]
-        if fs_exists(pjoin(mdir, "package.blood")) {
-            stage_mod_dirs.push(mdir.clone())
-            stage_mod_orig_idx.push(orig_idx)
-        } else if mods[orig_idx].hooks_mask != 0u64 {
-            return empty_fuse_run_err("mod '${mods[orig_idx].id}' declares hooks but is missing package.blood in '${mdir}'")
-        }
-        oi += 1u64
-    }
-
-    let mod_namespaces: Vec<str> = fuse_collect_mod_namespaces(mod_dirs)
-    let dispatch_v2: str = match manifest.emit_fused_dispatch_v2_with_namespaces(mods, solved.order.view_of(), mod_namespaces) {
-        .Ok { value } => move value,
-        .Err { error } => return empty_fuse_run_err(error),
-    }
-    let ws_dir: str = fuse_workspace_dir(solved.lockfile, mc_ver, t_fuse0)
-    let export_dir: str = temp_stage_dir("fuse-mcnt", std.hash.xxh64(ws_dir, prim.CANONICAL_SEED) ^ t_fuse0)
     let export_cleanup: str = export_dir.clone()
-    defer fs_remove_tree_quiet(export_cleanup)
+    defer {
+        if export_cleanup.len() > 0u64 {
+            fs_remove_tree_quiet(export_cleanup)
+        }
+    }
     let t_compile0: u64 = std.sys.Clock.now()
-    let build_out: FusedBuildOutput = match emit_and_build_fused_bmod(
-        ws_dir,
-        sdk_root,
-        pack_id,
-        mods,
-        solved.order.view_of(),
-        stage_mod_dirs,
-        stage_mod_orig_idx,
-        dispatch_v2,
+    let build_out: FusedBuildOutput = match compile_mods_to_bmod(
+        mods_dir,
+        mc_ver,
+        sdk_dir,
+        allow_host_caps,
         release,
         export_dir,
-        extra.no_export_content,
     ) {
         .Ok { value } => move value,
         .Err { error } => return empty_fuse_run_err(error),
@@ -4480,7 +4580,7 @@ priv fn fuse_compile_mods_dir_with_outputs(
     }
     let default_sdk: str = find_sdk_workspace_ancestor(mods_dir) ?? ""
     let use_default_assemble: bool = sdk_dir.len() == 0u64
-        && sdk_root == default_sdk
+        && build_out.sdk_root == default_sdk
         && fuse_extra_opts_is_empty(merged_extra)
         && !merged_extra.no_export_content
         && !merged_extra.no_vessel_patches
@@ -4488,7 +4588,7 @@ priv fn fuse_compile_mods_dir_with_outputs(
     let assembled: Result<FuseRunResult, str> = if use_default_assemble {
         assemble_compiled_clot(mods_dir, mc_ver, allow_host_caps, include_c_tags, build_out.bmod_bytes.view_of())
     } else {
-        assemble_compiled_clot_with_outputs(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, build_out.bmod_bytes.view_of(), merged_extra, excluded_keys)
+        assemble_compiled_clot_with_outputs(mods_dir, mc_ver, build_out.sdk_root, allow_host_caps, include_c_tags, build_out.bmod_bytes.view_of(), merged_extra, excluded_keys)
     }
     match assembled {
         .Ok { value } => {
@@ -4619,6 +4719,10 @@ priv fn format_fuse_json_with_upstream(
     let jb: std.bytes.Bytes = std.bytes.Bytes.new()
     jb.push_str("{\"ok\":true,\"out\":")
     json_push_str(mut jb, out_clot)
+    if res.mc_ver.len() > 0u64 {
+        jb.push_str(",\"mc\":")
+        json_push_str(mut jb, res.mc_ver)
+    }
     if c_tags_only {
         jb.push_str(",\"c_tags_only\":true")
     } else {
@@ -4713,7 +4817,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let out_clot: str = ""
     let lock_path: str = ""
     let dispatch_path: str = ""
-    let mc_ver: str = "1.21.1"
+    let mc_arg: Option<str> = .None
     let sdk_dir: str = ""
     let extra: FuseExtraOptions = fuse_extra_opts_empty()
     let compile_mode: bool = false
@@ -4740,7 +4844,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             dispatch_path = args[i].clone()
         } else if a == "--mc" && i + 1u64 < args.len() {
             i += 1u64
-            mc_ver = args[i].clone()
+            mc_arg = .Some(args[i].clone())
         } else if a == "--sdk" {
             if i + 1u64 >= args.len() {
                 err_line("error: --sdk requires a directory argument")
@@ -4882,6 +4986,32 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         }
     }
 
+    let mc_ver: str = ""
+    let other_mc: Vec<str> = Vec.new<str>()
+    if mc_arg is .Some(v) {
+        mc_ver = v.clone()
+    } else if !c_tags_only {
+        let sdk_hint: str = match resolve_sdk_root(sdk_dir, mods_dir) {
+            .Ok { value } => move value,
+            .Err { .. } => "",
+        }
+        match fuse_mc_candidates(mods_dir, sdk_hint) {
+            .Ok { value } => {
+                for mc in value {
+                    if mc_ver.len() == 0u64 {
+                        mc_ver = mc.clone()
+                    } else {
+                        other_mc.push(mc.clone())
+                    }
+                }
+            },
+            .Err { error } => {
+                err_line("error: ${error}")
+                return 1u8
+            },
+        }
+    }
+
     let run: FuseRunResult = if c_tags_only {
         build_c_tags_only_clot()
     } else if compile_mode {
@@ -4962,6 +5092,11 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             } else {
                 out_line("fused ${res.mod_count} mods, ${res.asset_count} assets -> ${out_clot} (${res.clot_bytes} B, blake3 ${short_b3}..)")
             }
+            if other_mc.len() > 0u64 {
+                out_line("  mc:       ${res.mc_ver} (newest version every mod supports; use --mc for ${fuse_join_csv(other_mc)})")
+            } else {
+                out_line("  mc:       ${res.mc_ver}")
+            }
             out_line("  time:     ${fmt_f64_3(total_ms)} ms (${fmt_f64_2(total_us)} us)")
             out_line("  hooks:    ${hooks_hex}  caps: ${caps_hex}")
             if c_tag_count > 0u64 {
@@ -5013,6 +5148,14 @@ priv fn inspect_mod_iter_count(raw: [u8], header_count: u32) -> u32 {
     if header_count.to_u64() > cap { cap.to_u32() } else { header_count }
 }
 
+/// Returns the Minecraft version named by the image's `MMAP` symbol table, or `.None` without one.
+priv fn inspect_mc_version(raw: [u8]) -> Option<str> {
+    let bin: [u8] = pack.section_slice(raw, pack.SECT_BIN_TABLES)
+    let (off, len) = lookup_bin_subtable(bin, FOURCC_MMAP)?
+    let header: mappings.MvmapHeader = mappings.mvmap_header(bin[off..off + len])?
+    .Some(mvmap_version_label(header.mc_code))
+}
+
 priv fn inspect_status_line(path: str, digest_ok: bool, digest_err: str) -> str {
     let status: str = if digest_ok { "ok (BLAKE3-256 verified)" } else { "FAILED (${digest_err})" }
     "clot: ${path} - ${status}"
@@ -5035,6 +5178,11 @@ priv fn format_inspect_json(
     jb.push_str(if digest_ok { "true" } else { "false" })
     jb.push_str(",\"path\":")
     json_push_str(mut jb, path)
+    jb.push_str(",\"mc\":")
+    match inspect_mc_version(raw) {
+        .Some(mc) => json_push_str(mut jb, mc),
+        .None => jb.push_str("null"),
+    }
     jb.push_str(",\"mmap_us\":")
     json_push_f64(mut jb, mmap_us, 2u8)
     jb.push_str(",\"verify_blake3_us\":")
@@ -5232,6 +5380,7 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
         out_line(format_inspect_json(path, raw, digest_ok, mmap_us, verify_us, metrics))
     } else {
         out_line(inspect_status_line(path, digest_ok, digest_err))
+        out_line("  mc:      ${inspect_mc_version(raw) ?? "not recorded (no symbol table)"}")
         out_line("  mmap_us: ${fmt_f64_2(mmap_us)}  verify_us: ${fmt_f64_2(verify_us)}  bytes: ${total}  mods: ${mcount}")
         out_line("  counts:  assets=${metrics.assets}  mcnt=${metrics.mcnt}  mtag=${metrics.mtag}  mrcp2=${metrics.mrcp2}  mmdl=${metrics.mmdl}  mloc2=${metrics.mloc2}  bwin_bytes=${metrics.bwin_bytes}")
         out_line("  blake3:  ${b3_hex}")
@@ -5579,6 +5728,114 @@ test "cli_fuse_single_mod_dir_and_multi_mod_dir" {
         // Empty directory with neither direct nor child marrow.blood fails cleanly.
         let empty_out: str = pjoin(pjoin(base, "out-empty"), "empty.clot")
         assert cmd_fuse(["fuse", empty_dir, "-o", empty_out]) == 1u8
+    }
+}
+
+priv fn write_mc_test_mod(mods_dir: str, id: str, mc: str) -> str needs { std.sys.Fs } {
+    let dir: str = pjoin(mods_dir, id)
+    assert fs_mkdir_all(dir)
+    assert fs_write_text(
+        pjoin(dir, "marrow.blood"),
+        "Mod {\n    id: \"${id}\"\n    name: \"${id}\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [${mc}]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+    )
+    dir
+}
+
+test "cli_fuse_says_which_minecraft_version_it_targets" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-target-mc-tmp")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+        let out_clot: str = pjoin(base, "out/pack.clot")
+
+        // One version in the manifest leaves nothing to choose.
+        let only21: str = write_mc_test_mod(base, "only21", "\"1.21.1\"")
+        assert cmd_fuse(["fuse", only21.clone(), "-o", out_clot.clone()]) == 0u8
+        let only21_out: str = install_capture_take(out_cap)
+        assert only21_out.contains("  mc:       1.21.1\n")
+
+        // Several versions: the newest one, said out loud together with the others.
+        let any: str = write_mc_test_mod(base, "any", "\"1.7.10\", \"1.21.1\", \"26.1.2\"")
+        assert cmd_fuse(["fuse", any.clone(), "-o", out_clot.clone()]) == 0u8
+        assert install_capture_take(out_cap).contains("  mc:       26.1.2 (newest version every mod supports; use --mc for 1.21.1, 1.7.10)\n")
+        assert cmd_fuse(["fuse", any.clone(), "-o", out_clot.clone(), "--json"]) == 0u8
+        assert install_capture_take(out_cap).contains("\"mc\":\"26.1.2\"")
+
+        // An explicit --mc is final.
+        assert cmd_fuse(["fuse", any, "-o", out_clot.clone(), "--mc", "1.7.10"]) == 0u8
+        assert install_capture_take(out_cap).contains("  mc:       1.7.10\n")
+
+        // A pack of mods targets a version they all share, not the newest any of them knows.
+        let shared: str = pjoin(base, "shared")
+        let _ = write_mc_test_mod(shared, "old", "\"1.7.10\", \"1.21.1\"")
+        let _ = write_mc_test_mod(shared, "new", "\"1.21.1\", \"26.1.2\"")
+        assert cmd_fuse(["fuse", shared, "-o", out_clot]) == 0u8
+        assert install_capture_take(out_cap).contains("  mc:       1.21.1\n")
+
+        // No shared version: name what each mod supports and write nothing.
+        let split: str = pjoin(base, "split")
+        let _ = write_mc_test_mod(split, "left", "\"1.21.1\"")
+        let _ = write_mc_test_mod(split, "right", "\"26.1.2\"")
+        let split_clot: str = pjoin(base, "split.clot")
+        let _ = install_capture_take(err_cap)
+        assert cmd_fuse(["fuse", split, "-o", split_clot.clone()]) == 1u8
+        let split_err: str = install_capture_take(err_cap)
+        assert split_err.contains("no Minecraft version is supported by every mod")
+        assert split_err.contains("left (1.21.1)")
+        assert split_err.contains("right (26.1.2)")
+        assert !fs_exists(split_clot)
+    }
+}
+
+test "cli_inspect_shows_which_minecraft_version_a_pack_is_for" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-inspect-mc-tmp")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+        let mod_dir: str = write_mc_test_mod(base, "demo", "\"1.21.1\", \"26.1.2\"")
+        let clot: str = pjoin(base, "demo.clot")
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x90u8, 0x00u8]
+        for mc in ["1.21.1", "26.1.2"] {
+            match assemble_compiled_clot(mod_dir, mc, false, false, fake_bmod) {
+                .Ok { value } => assert fs_write_bytes(clot, value.summary.image.view_of()),
+                .Err { .. } => assert false,
+            }
+            assert cmd_inspect(["inspect", clot.clone()]) == 0u8
+            assert install_capture_take(out_cap).contains("  mc:      ${mc}\n")
+            assert cmd_inspect(["inspect", clot.clone(), "--json"]) == 0u8
+            assert install_capture_take(out_cap).contains("\"mc\":\"${mc}\"")
+        }
+
+        // Tag-only packs carry no symbol table and run on every version.
+        assert fs_write_bytes(clot, build_c_tags_only_clot().summary.image.view_of())
+        assert cmd_inspect(["inspect", clot.clone()]) == 0u8
+        assert install_capture_take(out_cap).contains("  mc:      not recorded (no symbol table)\n")
+        assert cmd_inspect(["inspect", clot, "--json"]) == 0u8
+        assert install_capture_take(out_cap).contains("\"mc\":null")
     }
 }
 
