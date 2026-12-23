@@ -1557,6 +1557,7 @@ pub fn site_media_build_audio_env(audio_wav: str) -> Vec<str> needs { std.sys.En
         let lower: str = prim.ascii_to_lower(entry)
         let skip: bool = lower.starts_with("alsoft_drivers=")
             || lower.starts_with("alsoft_wave_out=")
+            || lower.starts_with("alsoft_conf=")
             || lower.starts_with("marrow_capture_audio=")
         if !skip {
             out.push(move entry)
@@ -2391,7 +2392,12 @@ priv fn cs_record_segment(
                 if cue_err is .Some(_) { break }
                 let st_str: str = mp_str_or(cur, "state", "rec", "")
                 let rec_b: bool = mp_bool_or(cur, "recording", "rec", true)
-                if st_str == "idle" || !rec_b {
+                let state_done: bool = if st_str.len() > 0u64 {
+                    st_str != "recording" && st_str != "draining"
+                } else {
+                    !rec_b
+                }
+                if state_done {
                     end_ns = std.sys.Clock.now()
                     is_idle = true
                     break
@@ -2408,6 +2414,26 @@ priv fn cs_record_segment(
     if cue_err is .Some(e) {
         fs_remove_quiet(staged_mvid)
         return .Err(move e)
+    }
+    let drain_try: u64 = 0u64
+    while (!fs_exists(staged_mvid) || fs_file_size(staged_mvid) == 0u64) && drain_try < 60u64 {
+        if drain_try == 0u64 {
+            cs_wait(50u64, 2u64)
+        } else {
+            rec_sleep_ms(50u64)
+        }
+        if cs_http_json("GET", "/record/status", "", 5000u32) is .Ok(dr) {
+            if dr.status == 200u32 {
+                let dtxt: str = slice_to_str_lossy(dr.body.view_of())
+                let dcbytes: [u8] = dtxt
+                let dcur: std.json.Cursor = std.json.Cursor.new(dcbytes)
+                let dst: str = mp_str_or(dcur, "state", "rec", "")
+                if dst == "draining" || dst == "recording" {
+                    cs_wait(50u64, 2u64)
+                }
+            }
+        }
+        drain_try += 1u64
     }
     if !fs_exists(staged_mvid) || fs_file_size(staged_mvid) == 0u64 {
         return .Err("missing recorded mvid: ${staged_mvid}")
@@ -2429,7 +2455,7 @@ priv fn cs_drive_tasks_http(
     mut audio_spans: Vec<CsSegmentAudioSpan>,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, CsControlHttp } {
     cs_wait(1500u64, 28u64)
-    let rules: [str; 12] = [
+    let rules: [str; 13] = [
         "/gamerule send_command_feedback false",
         "/gamerule command_block_output false",
         "/gamerule block_drops false",
@@ -2439,6 +2465,7 @@ priv fn cs_drive_tasks_http(
         "/gamerule advance_weather false",
         "/gamerule spawn_mobs false",
         "/gamerule show_advancement_messages false",
+        "/recipe give @p *",
         "/weather clear",
         "/gamemode spectator @p",
         "/clear @p",
@@ -2450,9 +2477,10 @@ priv fn cs_drive_tasks_http(
         if plan.sessions[sidx].courtyard == "scenic_spruce" {
             let scenic: Vec<str> = site_media_build_scenic_ring_commands()
             cs_batch_cmds(scenic.view_of())
-            cs_wait(1100u64, 32u64)
         }
     }
+    // Wait past vanilla RecipeToast 5.0 s display duration so no recipe toast overlaps early captures.
+    cs_wait(5200u64, 165u64)
 
     let rec_dirs: CsRecordDirs = CsRecordDirs { game_dir: game_dir.clone(), raw_dir: raw_dir.clone() }
     let cur_stage: str = ""
@@ -3467,6 +3495,27 @@ priv fn cs_spawn_and_run_session(
     }
 
     let cmd: std.sys.Command = cs_build_session_command(java_exe, move final_argv, spawn_sp)
+    if audio_wav.len() > 0u64 {
+        let abs_wav: str = resolve_abs_path(audio_wav)
+        let norm_wav_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(abs_wav.len())
+        let raw_w: [u8] = abs_wav
+        let wi: u64 = 0u64
+        while wi < raw_w.len() {
+            let ch_b: u8 = raw_w[wi]
+            norm_wav_b.push_byte(if ch_b == 92u8 { 47u8 } else { ch_b })
+            wi += 1u64
+        }
+        let ini_path: str = resolve_abs_path(pjoin(gd, "alsoft.ini"))
+        let ini_txt: str = "[general]\ndrivers = wave\n\n[wave]\nfile = ${bytes_to_str_lossy(norm_wav_b)}\n"
+        if !fs_write_text(ini_path, ini_txt) {
+            return .Err("[${sess_name}] failed to write OpenAL Soft wave config '${ini_path}'")
+        }
+        if cmd.env is .Some(existing_env) {
+            let env_with_conf: Vec<str> = existing_env.clone()
+            env_with_conf.push("ALSOFT_CONF=${ini_path}")
+            cmd.env = .Some(move env_with_conf)
+        }
+    }
     defer {
         if !keep_raw {
             fs_remove_quiet(stdout_log)

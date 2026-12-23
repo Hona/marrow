@@ -2170,6 +2170,8 @@ priv struct CstRecMockState {
     pub start_out_paths: Vec<str>
     pub write_payload: str
     pub reject_start: bool
+    pub draining_polls_left: u32
+    pub pending_out_path: str
     pub now_ns: u64
 }
 
@@ -2200,9 +2202,10 @@ priv layer CstRecMockHttp(st: std.sync.Shared<std.sync.Mutex<CstRecMockState>>):
                 .Ok(.None) => "",
                 .Err(e) => return .Err(e.clone()),
             }
-            let (caps_dir, payload, reject): (str, str, bool) = std.sync.Shared.with_mutex(st) { mut s =>
+            let (caps_dir, payload, reject, drain_left): (str, str, bool, u32) = std.sync.Shared.with_mutex(st) { mut s =>
                 s.start_out_paths.push(out_p.clone())
-                (s.captures_dir.clone(), s.write_payload.clone(), s.reject_start)
+                s.pending_out_path = out_p.clone()
+                (s.captures_dir.clone(), s.write_payload.clone(), s.reject_start, s.draining_polls_left)
             }
             if reject || !cap_is_safe_confined_rel_path(out_p) {
                 let err_raw: [u8] = "{\"error\":\"bad_record\"}"
@@ -2211,12 +2214,32 @@ priv layer CstRecMockHttp(st: std.sync.Shared<std.sync.Mutex<CstRecMockState>>):
                 while i < err_raw.len() { err_vec.push(err_raw[i]); i += 1u64 }
                 return .Ok(HttpResp { status: 400u32, body: move err_vec })
             }
-            if payload.len() > 0u64 {
+            if payload.len() > 0u64 && drain_left == 0u32 {
                 let _ = fs_write_text(pjoin(caps_dir, out_p), payload)
             }
             return cst_http_ok("{\"recording\":true,\"state\":\"recording\"}")
         }
         if method == "GET" && path == "/record/status" {
+            let (was_draining, caps_dir, pend_out, payload): (bool, str, str, str) = std.sync.Shared.with_mutex(st) { mut s =>
+                if s.draining_polls_left > 0u32 {
+                    s.draining_polls_left -= 1u32
+                    let flush_now: bool = s.draining_polls_left == 0u32
+                    (
+                        !flush_now || true,
+                        s.captures_dir.clone(),
+                        if flush_now { s.pending_out_path.clone() } else { "" },
+                        if flush_now { s.write_payload.clone() } else { "" },
+                    )
+                } else {
+                    (false, "", "", "")
+                }
+            }
+            if was_draining {
+                if pend_out.len() > 0u64 && payload.len() > 0u64 {
+                    let _ = fs_write_text(pjoin(caps_dir, pend_out), payload)
+                }
+                return cst_http_ok("{\"encoded_frames\":28,\"state\":\"draining\",\"recording\":false}")
+            }
             return cst_http_ok("{\"encoded_frames\":30,\"state\":\"idle\",\"recording\":false}")
         }
         cst_http_ok("{}")
@@ -2260,6 +2283,8 @@ test "cli_capture_site_record_segment_uses_confined_relative_path_and_stages" {
             start_out_paths: Vec.new<str>()
             write_payload: "MVID-FAKE-BYTES-1"
             reject_start: false
+            draining_polls_left: 0u32
+            pending_out_path: ""
             now_ns: 100u64
         })
         defer std.sync.Shared.release_mutex(move st)
@@ -2316,8 +2341,21 @@ test "cli_capture_site_record_segment_uses_confined_relative_path_and_stages" {
         assert r_rej is .Err(_)
         assert fs_list_sorted_names(captures_dir).len() == 1u64
 
+        // Draining state (`recording:false`, `state:"draining"`) keeps polling until `state:"idle"` and `.mvid` flushes.
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.write_payload = "MVID-DRAINED-BYTES-3"
+            s.reject_start = false
+            s.draining_polls_left = 3u32
+        }
+        let r_drain: Result<CsRecordedSegment, str> = provide { CstRecMockClock(st), CstRecMockHttp(st) } {
+            cs_record_segment(rec_ok_dirs, "fixed_step", 30u32, "docs-first-animation-after_main", 30u32, no_cues.view_of())
+        }
+        assert r_drain is .Ok(_)
+        assert fs_read_text(pjoin(raw_dir, "docs-first-animation-after_main.mvid")) == .Some("MVID-DRAINED-BYTES-3")
+        assert fs_list_sorted_names(captures_dir).len() == 1u64
+
         let sent: Vec<str> = cst_rec_mock_out_paths(st)
-        assert sent.len() == 4u64
+        assert sent.len() == 5u64
         assert cap_is_safe_confined_rel_path(sent[0u64])
         assert !sent[0u64].contains("/") && !sent[0u64].contains("\\")
         assert sent[0u64] != "docs-first-animation-after_main.mvid"

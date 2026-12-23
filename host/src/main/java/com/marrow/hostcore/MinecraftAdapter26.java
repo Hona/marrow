@@ -3071,7 +3071,12 @@ public final class MinecraftAdapter26
             }
             syncShaderEnvironmentColors26(ch, mc, cameraRenderState);
         }
-        runtime.onWorldPost(levelRenderer, modelViewMatrix, null, HostAbi.MC_26_1_2);
+        runtime.flushRenderToHostFrame();
+        int instOut = runtime.dispatchIfActive(HostAbi.HOOK_WORLD_RENDER_INSTANCED);
+        runtime.syncClientOutputs(instOut);
+        applyClientControlOutputs(mc, instOut);
+        int postOut = runtime.onWorldPost(levelRenderer, modelViewMatrix, null, HostAbi.MC_26_1_2);
+        applyClientControlOutputs(mc, postOut);
     }
 
     private void handleSectionDirty(Object levelRenderer, int sx, int sy, int sz, boolean immediate) {
@@ -9405,6 +9410,10 @@ public final class MinecraftAdapter26
                 }
                 syncShaderEnvironmentColors26(ch, mc, null);
             }
+            runtime.flushRenderToHostFrame();
+            int instOut = runtime.dispatchIfActive(HostAbi.HOOK_WORLD_RENDER_INSTANCED);
+            runtime.syncClientOutputs(instOut);
+            applyClientControlOutputs(minecraftInstance, instOut);
             int out = runtime.onWorldPost(target, mv, proj, HostAbi.MC_26_1_2);
             applyClientControlOutputs(minecraftInstance, out);
         } catch (Throwable t) {

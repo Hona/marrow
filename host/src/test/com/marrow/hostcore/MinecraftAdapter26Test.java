@@ -3004,6 +3004,7 @@ public final class MinecraftAdapter26Test {
                 rt.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
             }
             check(Math.abs(frame.getFloat(HostAbi.HF_GBUFFER_MV_INV + 48L) - (-2.0f)) < 1.0e-5f, "mv inverse written when shaders on");
+            check(firedHooks.contains(Long.valueOf(HostAbi.HOOK_WORLD_RENDER_INSTANCED)), "HOOK_WORLD_RENDER_INSTANCED fired");
             check(firedHooks.contains(Long.valueOf(HostAbi.HOOK_WORLD_POST)), "HOOK_WORLD_POST fired");
 
             // Check LAVA and POWDER_SNOW fog types.
