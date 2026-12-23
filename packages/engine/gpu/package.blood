@@ -1,6 +1,7 @@
 Package {
     name: "gpu"
     caps: []
+    test_caps: [.Fs]
     deps: [
         Dep { name: "wire", caps: [] },
         Dep { name: "math", caps: [] },

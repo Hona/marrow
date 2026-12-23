@@ -1,0 +1,635 @@
+namespace gpu
+
+priv fn audit_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+priv fn audit_not_neg_zero(v: f32) -> bool {
+    !(v == 0.0f32 && (v.to_bits() & 0x80000000u32) != 0u32)
+}
+
+priv fn audit_in_range(v: f32, lo: f32, hi: f32) -> bool {
+    std.f32.is_finite(v) && v >= lo && v <= hi && audit_not_neg_zero(v)
+}
+
+priv fn audit_is_valid_group(g: str) -> bool {
+    g == "vanilla"
+        || g == "stylized"
+        || g == "semi-realistic"
+        || g == "fantasy stylized"
+        || g == "fantasy semi-realistic"
+        || g == "colored-lighting"
+        || g == "painterly"
+        || g == "vanilla-like"
+        || g == "horror"
+        || g == "fantasy"
+        || g == "pastel"
+        || g == "atmosphere"
+        || g == "realistic"
+        || g == "performance"
+}
+
+priv fn audit_is_valid_tonemap(tm: u32) -> bool {
+    tm == TONEMAP_ACES
+        || tm == TONEMAP_REINHARD_JODIE
+        || tm == TONEMAP_UNCHARTED2
+        || tm == TONEMAP_AGX
+}
+
+priv fn audit_eq_icase(a: str, b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ba.len() {
+        if ascii_lower_byte(ba[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn audit_params_exact_eq(a: PackParams, b: PackParams) -> bool {
+    a.exposure.to_bits() == b.exposure.to_bits()
+        && a.bloom_strength.to_bits() == b.bloom_strength.to_bits()
+        && a.bloom_threshold.to_bits() == b.bloom_threshold.to_bits()
+        && a.sat.to_bits() == b.sat.to_bits()
+        && a.contrast.to_bits() == b.contrast.to_bits()
+        && a.warmth.to_bits() == b.warmth.to_bits()
+        && a.sun_r.to_bits() == b.sun_r.to_bits()
+        && a.sun_g.to_bits() == b.sun_g.to_bits()
+        && a.sun_b.to_bits() == b.sun_b.to_bits()
+        && a.sky_r.to_bits() == b.sky_r.to_bits()
+        && a.sky_g.to_bits() == b.sky_g.to_bits()
+        && a.sky_b.to_bits() == b.sky_b.to_bits()
+        && a.fog_r.to_bits() == b.fog_r.to_bits()
+        && a.fog_g.to_bits() == b.fog_g.to_bits()
+        && a.fog_b.to_bits() == b.fog_b.to_bits()
+        && a.fog_density.to_bits() == b.fog_density.to_bits()
+        && a.shadow_boost.to_bits() == b.shadow_boost.to_bits()
+        && a.ao_strength.to_bits() == b.ao_strength.to_bits()
+        && a.godray_strength.to_bits() == b.godray_strength.to_bits()
+        && a.cloud_density.to_bits() == b.cloud_density.to_bits()
+        && a.water_tint_r.to_bits() == b.water_tint_r.to_bits()
+        && a.water_tint_g.to_bits() == b.water_tint_g.to_bits()
+        && a.water_tint_b.to_bits() == b.water_tint_b.to_bits()
+        && a.vignette.to_bits() == b.vignette.to_bits()
+        && a.tonemap_mode == b.tonemap_mode
+        && a.grade_lift.to_bits() == b.grade_lift.to_bits()
+        && a.grade_gamma.to_bits() == b.grade_gamma.to_bits()
+        && a.grade_gain.to_bits() == b.grade_gain.to_bits()
+}
+
+priv fn audit_repeat_byte(ch: u8, count: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        b.push_byte(ch)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn audit_build_frame() -> [u8; 4096] {
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 1280i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 720i32)
+    wire.put_f32_le(mut frame, wire.HF_DT_SEC, 0.016f32)
+    wire.put_i64_le(mut frame, wire.HF_WORLD_TIME_TICKS, 6000i64)
+    let mv: math.M4 = math.m4_look_at(
+        math.v3(0.0f32, 0.0f32, 0.0f32),
+        math.v3(0.0f32, 0.0f32, -1.0f32),
+        math.v3(0.0f32, 1.0f32, 0.0f32),
+    )
+    let proj: math.M4 = math.m4_perspective(70.0f32 * math.DEG_TO_RAD, 16.0f32 / 9.0f32, 0.05f32, 512.0f32)
+    math.m4_write_le(mv, mut frame, wire.HF_GBUFFER_MV)
+    math.m4_write_le(proj, mut frame, wire.HF_GBUFFER_PROJ)
+    frame
+}
+
+test "preset order is fixed because saved configs store the index" {
+    let ids: [str; 31] = [
+        "off", "complementary-reimagined", "complementary-unbound", "bsl-shaders",
+        "photon-shader", "solas-shader", "bliss-shader", "makeup-ultra-fast-shaders",
+        "rethinking-voxels", "mellow", "super-duper-vanilla", "insanity-shader",
+        "astralex", "miniature-shader", "pastel-shaders", "nostalgia-shader",
+        "hysteria-shaders", "potato-shaders", "kappa-shader", "spooklementary",
+        "vanillaa", "i-like-vanilla", "vanilla-plus-shader", "visual-vibrance",
+        "noble", "bsl-shaders-classic", "shrimple", "bloop-shaders",
+        "fastpbr", "lite-shaders", "clarityshader",
+    ]
+    assert PACK_COUNT == 31u32
+    let i: u32 = 0u32
+    while i < PACK_COUNT {
+        std.test.assert_eq("preset ${i}", pack_id(i), ids[i.to_u64()])
+        let e: PackEntry = pack_entry(i)
+        assert e.rank == i && e.id == pack_id(i) && e.name == pack_name(i) && e.group == pack_group(i)
+        assert audit_params_exact_eq(e.params, pack_params(i))
+        assert audit_is_valid_group(e.group)
+        // Two presets that look the same are a copy and paste mistake.
+        let j: u32 = i + 1u32
+        while j < PACK_COUNT {
+            assert !audit_eq_icase(e.name, pack_name(j))
+            assert !audit_params_exact_eq(e.params, pack_params(j))
+            j += 1u32
+        }
+        i += 1u32
+    }
+
+    let bad: [u32; 2] = [31u32, 0xFFFFFFFFu32]
+    let bi: u64 = 0u64
+    while bi < bad.len() {
+        let e: PackEntry = pack_entry(bad[bi])
+        assert e.rank == 0u32 && e.id == "off" && e.name == "Off" && e.group == "vanilla"
+        assert pack_id(bad[bi]) == "off" && pack_name(bad[bi]) == "Off"
+        assert audit_params_exact_eq(pack_params(bad[bi]), pack_params(0u32))
+        bi += 1u64
+    }
+}
+
+test "pack_ubo uploads finite, knob scaled values for every preset" {
+    let frame: [u8; 4096] = audit_build_frame()
+    let muls: [f32; 3] = [0.0f32, 1.0f32, 10.0f32]
+    let mi: u64 = 0u64
+    while mi < 3u64 {
+        let mv: f32 = muls[mi]
+        let i: u32 = 0u32
+        while i < PACK_COUNT {
+            let st: ShaderHostState = ShaderHostState.new()
+            select_pack_logical(mut st, i, true, true)
+            assert set_knob(mut st, "exposure", mv)
+            assert set_knob(mut st, "bloom", mv)
+            assert set_knob(mut st, "saturation", mv)
+            assert set_knob(mut st, "fog", mv)
+            assert set_knob(mut st, "clouds", mv)
+            assert set_knob(mut st, "ao", mv)
+            pack_ubo(mut st, frame)
+
+            // Every f32 word in the 1,792-byte std140 UBO is finite.
+            let off: u64 = 0u64
+            while off < wire.UBO_BYTES {
+                assert std.f32.is_finite(wire.get_f32_le(st.ubo_buf, off))
+                off += 4u64
+            }
+
+            let p: PackParams = pack_params(i)
+            let ctrl_w: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_CTRL + 12u64)
+            if i == 0u32 {
+                assert ctrl_w == 0.0f32
+            } else {
+                assert ctrl_w == 1.0f32
+            }
+            let eff_exp: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_FRAME + 14u64 * 16u64)
+            let eff_bloom: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_FRAME + 14u64 * 16u64 + 8u64)
+            let eff_sat: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_FRAME + 15u64 * 16u64 + 4u64)
+            let tm: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_FRAME + 15u64 * 16u64 + 12u64)
+            assert eff_exp > 0.0f32 && audit_near(eff_exp, p.exposure * st.exposure_mul, 1.0e-5f32)
+            assert eff_bloom >= 0.0f32 && audit_near(eff_bloom, p.bloom_strength * st.bloom_mul, 1.0e-5f32)
+            assert eff_sat >= 0.0f32 && audit_near(eff_sat, p.sat * st.sat_mul, 1.0e-5f32)
+            assert audit_near(tm, p.tonemap_mode.to_f32(), 1.0e-6f32)
+            i += 1u32
+        }
+        mi += 1u64
+    }
+
+    // select_pack_logical clamps out-of-range indices to 30.
+    let st_hi: ShaderHostState = ShaderHostState.new()
+    select_pack_logical(mut st_hi, 31u32, true, true)
+    assert st_hi.active_pack == 30u32 && st_hi.committed_pack == 30u32
+    select_pack_logical(mut st_hi, 0xFFFFFFFFu32, false, true)
+    assert st_hi.active_pack == 30u32
+}
+
+test "config round trips every preset, mode, and toggle and saves broken values clamped" {
+    // Round-trip all 31 presets while leaving an uncommitted hover preview active.
+    let i: u32 = 0u32
+    while i < PACK_COUNT {
+        let st: ShaderHostState = ShaderHostState.new()
+        st.committed_pack = i
+        st.active_pack = (i + 7u32) % PACK_COUNT
+        let enc: str = encode_config(st)
+        let dst: ShaderHostState = ShaderHostState.new()
+        decode_config(mut dst, enc)
+        assert dst.committed_pack == i
+        assert dst.active_pack == i
+        assert encode_config(dst) == enc
+        i += 1u32
+    }
+
+    // Round-trip all 6 transition modes.
+    let m: u8 = 0u8
+    while m <= TRANS_FADE {
+        let st: ShaderHostState = ShaderHostState.new()
+        st.transition_mode = m
+        let enc: str = encode_config(st)
+        let dst: ShaderHostState = ShaderHostState.new()
+        decode_config(mut dst, enc)
+        assert dst.transition_mode == m
+        assert encode_config(dst) == enc
+        m += 1u8
+    }
+
+    // Round-trip all 32 boolean toggle combinations.
+    let mask: u32 = 0u32
+    while mask < 32u32 {
+        let st: ShaderHostState = ShaderHostState.new()
+        st.hover_preview = (mask & 1u32) != 0u32
+        st.fx_bloom = (mask & 2u32) != 0u32
+        st.fx_clouds = (mask & 4u32) != 0u32
+        st.fx_godrays = (mask & 8u32) != 0u32
+        st.fx_vignette = (mask & 16u32) != 0u32
+        let enc: str = encode_config(st)
+        let dst: ShaderHostState = ShaderHostState.new()
+        decode_config(mut dst, enc)
+        assert dst.hover_preview == st.hover_preview
+        assert dst.fx_bloom == st.fx_bloom
+        assert dst.fx_clouds == st.fx_clouds
+        assert dst.fx_godrays == st.fx_godrays
+        assert dst.fx_vignette == st.fx_vignette
+        assert encode_config(dst) == enc
+        mask += 1u32
+    }
+
+    // Encoding a state with NaN, +/-inf, and out-of-range fields emits valid clamped bcfg.
+    let bad: ShaderHostState = ShaderHostState.new()
+    bad.committed_pack = 999u32
+    bad.exposure_mul = std.f32.NAN
+    bad.bloom_mul = std.f32.INFINITY
+    bad.sat_mul = std.f32.NEG_INFINITY
+    bad.fog_mul = -0.0f32
+    bad.clouds_mul = 100.0f32
+    bad.ao_mul = -100.0f32
+    bad.transition_mode = 255u8
+    bad.transition_ms = std.f32.INFINITY
+    let bad_enc: str = encode_config(bad)
+    let bad_dec: ShaderHostState = ShaderHostState.new()
+    decode_config(mut bad_dec, bad_enc)
+    assert bad_dec.committed_pack == 30u32 && bad_dec.active_pack == 30u32
+    assert audit_near(bad_dec.exposure_mul, 0.25f32, 1.0e-5f32)
+    assert audit_near(bad_dec.bloom_mul, 3.0f32, 1.0e-5f32)
+    assert audit_near(bad_dec.sat_mul, 0.0f32, 1.0e-5f32)
+    assert bad_dec.fog_mul == 0.0f32 && audit_not_neg_zero(bad_dec.fog_mul)
+    assert audit_near(bad_dec.clouds_mul, 2.5f32, 1.0e-5f32)
+    assert audit_near(bad_dec.ao_mul, 0.0f32, 1.0e-5f32)
+    assert bad_dec.transition_mode == TRANS_FADE
+    assert audit_near(bad_dec.transition_ms, 900.0f32, 1.0e-3f32)
+    assert encode_config(bad_dec) == bad_enc
+}
+
+test "config decoding clamps known keys and ignores malformed lines" {
+    let base: ShaderHostState = ShaderHostState.new()
+    decode_config(mut base, "")
+    decode_config(mut base, "   \t  \r\n\n  ")
+    decode_config(mut base, "# comment\n  // indented comment\nno_equals_here\n")
+    assert base.active_pack == 0u32 && base.committed_pack == 0u32
+    assert base.exposure_mul == 1.0f32
+    assert !base.dirty_config
+
+    // Leading UTF-8 BOM must not corrupt the first key.
+    let bom_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    bom_b.push_byte(0xEFu8)
+    bom_b.push_byte(0xBBu8)
+    bom_b.push_byte(0xBFu8)
+    bom_b.push_str("active_pack=12\nexposure_mul=1.5\n")
+    let bom_st: ShaderHostState = ShaderHostState.new()
+    decode_config(mut bom_st, std.text.from_utf8_lossy(bom_b.view_of()))
+    assert bom_st.active_pack == 12u32 && bom_st.committed_pack == 12u32
+    assert audit_near(bom_st.exposure_mul, 1.5f32, 1.0e-4f32)
+
+    // No trailing newline, whitespace around key/value, duplicate keys (last valid wins).
+    let st: ShaderHostState = ShaderHostState.new()
+    decode_config(mut st, "  exposure_mul  =   1.25  \r\nexposure_mul=1.75\nexposure_mul=bad\n\tbloom_mul = 0.5")
+    assert audit_near(st.exposure_mul, 1.75f32, 1.0e-4f32)
+    assert audit_near(st.bloom_mul, 0.5f32, 1.0e-4f32)
+    assert !st.dirty_config
+
+    // Non-finite floats, overflows, case-mismatched keys, and multiple '=' are ignored.
+    let bad_vals: str = "exposure_mul=NaN\nexposure_mul=nan\nexposure_mul=-nan\nexposure_mul=inf\nexposure_mul=+inf\nexposure_mul=-inf\nexposure_mul=Infinity\nexposure_mul=-Infinity\nexposure_mul=INF\nexposure_mul=1e39\nexposure_mul=-1e39\nexposure_mul=1e309\nexposure_mul=1.5=2\nEXPOSURE_MUL=2.5\nActive_Pack=5\nactive_pack=-1\nactive_pack=1.5\nactive_pack=18446744073709551616\ntransition_mode=-1\ntransition_mode=18446744073709551616\nfx_bloom=2\nfx_bloom=-1\nfx_bloom=y\nfx_bloom=true=false\n"
+    decode_config(mut st, bad_vals)
+    assert audit_near(st.exposure_mul, 1.75f32, 1.0e-4f32)
+    assert st.active_pack == 0u32
+    assert st.transition_mode == TRANS_WIPE
+    assert st.fx_bloom
+
+    // u64.MAX clamps active_pack to 30 and transition_mode to 5; clears in-flight transition and hover state.
+    select_pack_logical(mut st, 4u32, false, false)
+    st.hover_pack = 4i32
+    st.hover_dwell_sec = 0.08f32
+    assert st.transition.active
+    decode_config(mut st, "active_pack=18446744073709551615\ntransition_mode=18446744073709551615\n")
+    assert st.active_pack == 30u32 && st.committed_pack == 30u32 && st.prev_pack == 30u32
+    assert st.hover_pack == -1i32 && st.hover_dwell_sec == 0.0f32
+    assert !st.transition.active
+    assert st.transition_mode == TRANS_FADE
+
+    // Exact boundary indices: 0 stays 0, 31 clamps to 30; mode 0 stays 0, 6 clamps to 5.
+    decode_config(mut st, "active_pack=0\ntransition_mode=0\n")
+    assert st.active_pack == 0u32 && st.transition_mode == 0u8
+    decode_config(mut st, "active_pack=31\ntransition_mode=6\n")
+    assert st.active_pack == 30u32 && st.transition_mode == TRANS_FADE
+
+    // BOM before a comment line still parses the following keys cleanly.
+    let bom_c: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    bom_c.push_byte(0xEFu8)
+    bom_c.push_byte(0xBBu8)
+    bom_c.push_byte(0xBFu8)
+    bom_c.push_str("# header\r\nactive_pack=5\r\n")
+    decode_config(mut st, std.text.from_utf8_lossy(bom_c.view_of()))
+    assert st.active_pack == 5u32
+
+    // Tiny subnormal / signed finite floats and every knob lower/upper clamp.
+    decode_config(mut st, "exposure_mul=1e-50\nbloom_mul=-1e-50\nsat_mul=-9.0\nfog_mul=-0.001\nclouds_mul=-5.0\nao_mul=-2.0\ntransition_ms=-500.0\n")
+    assert audit_near(st.exposure_mul, 0.25f32, 1.0e-5f32)
+    assert st.bloom_mul == 0.0f32
+    assert st.sat_mul == 0.0f32
+    assert st.fog_mul == 0.0f32
+    assert st.clouds_mul == 0.0f32
+    assert st.ao_mul == 0.0f32
+    assert audit_near(st.transition_ms, 150.0f32, 1.0e-3f32)
+
+    decode_config(mut st, "exposure_mul=99.0\nbloom_mul=99.0\nsat_mul=99.0\nfog_mul=99.0\nclouds_mul=99.0\nao_mul=99.0\ntransition_ms=99999.0\n")
+    assert audit_near(st.exposure_mul, 3.0f32, 1.0e-5f32)
+    assert audit_near(st.bloom_mul, 3.0f32, 1.0e-5f32)
+    assert audit_near(st.sat_mul, 2.5f32, 1.0e-5f32)
+    assert audit_near(st.fog_mul, 3.0f32, 1.0e-5f32)
+    assert audit_near(st.clouds_mul, 2.5f32, 1.0e-5f32)
+    assert audit_near(st.ao_mul, 2.5f32, 1.0e-5f32)
+    assert audit_near(st.transition_ms, 900.0f32, 1.0e-3f32)
+
+    // Case-insensitive boolean spellings.
+    decode_config(mut st, "hover_preview=OfF\nfx_bloom=NO\nfx_clouds=0\nfx_godrays=False\nfx_vignette=off\n")
+    assert !st.hover_preview && !st.fx_bloom && !st.fx_clouds && !st.fx_godrays && !st.fx_vignette
+    decode_config(mut st, "hover_preview=oN\nfx_bloom=Yes\nfx_clouds=1\nfx_godrays=TRUE\nfx_vignette=on\n")
+    assert st.hover_preview && st.fx_bloom && st.fx_clouds && st.fx_godrays && st.fx_vignette
+
+    // Huge 64 KiB unknown key and value do not crash or drop surrounding valid keys.
+    let huge: str = audit_repeat_byte('k', 65536u64)
+    let big_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140000u64)
+    big_b.push_str(huge)
+    big_b.push_str("=123\nexposure_mul=")
+    big_b.push_str(huge)
+    big_b.push_str("\nactive_pack=7\n")
+    decode_config(mut st, std.text.from_utf8_lossy(big_b.view_of()))
+    assert st.active_pack == 7u32
+    assert audit_near(st.exposure_mul, 3.0f32, 1.0e-5f32)
+
+    // Multi-byte UTF-8 comments and unknown keys slice cleanly on ASCII delimiters.
+    decode_config(mut st, "# café résumé\nclée=valeur\nactive_pack=9\n")
+    assert st.active_pack == 9u32
+    assert !st.dirty_config
+}
+
+test "set_knob clamps finite values and refuses anything else without marking the config dirty" {
+    let flt_max: f32 = std.f32.from_bits(0x7F7FFFFFu32)
+    let flt_min: f32 = -flt_max
+    let subnormal: f32 = std.f32.from_bits(0x00000001u32)
+    let payload_nan: f32 = std.f32.from_bits(0x7FC01234u32)
+
+    let keys: [str; 8] = [
+        "exposure",
+        "bloom",
+        "saturation",
+        "fog",
+        "clouds",
+        "ao",
+        "transition_ms",
+        "transition_mode",
+    ]
+    let nonfinite: [f32; 5] = [
+        std.f32.NAN,
+        -std.f32.NAN,
+        payload_nan,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+
+    // Every non-finite value is rejected on every known key without mutating state or dirty_config.
+    let ki: u64 = 0u64
+    while ki < 8u64 {
+        let ni: u64 = 0u64
+        while ni < 5u64 {
+            let st: ShaderHostState = ShaderHostState.new()
+            assert !set_knob(mut st, keys[ki], nonfinite[ni])
+            assert !st.dirty_config
+            assert st.exposure_mul == 1.0f32
+            assert st.bloom_mul == 1.0f32
+            assert st.sat_mul == 1.0f32
+            assert st.fog_mul == 1.0f32
+            assert st.clouds_mul == 1.0f32
+            assert st.ao_mul == 1.0f32
+            assert st.transition_ms == 420.0f32
+            assert st.transition_mode == TRANS_WIPE
+            ni += 1u64
+        }
+        ki += 1u64
+    }
+
+    // Clamp bounds for all 7 continuous knobs across extreme finite values.
+    let st: ShaderHostState = ShaderHostState.new()
+    assert set_knob(mut st, "exposure", flt_min) && st.exposure_mul == 0.25f32
+    assert set_knob(mut st, "exposure", -0.0f32) && st.exposure_mul == 0.25f32
+    assert set_knob(mut st, "exposure", subnormal) && st.exposure_mul == 0.25f32
+    assert set_knob(mut st, "exposure", 0.25f32) && st.exposure_mul == 0.25f32
+    assert set_knob(mut st, "exposure", 3.0f32) && st.exposure_mul == 3.0f32
+    assert set_knob(mut st, "exposure", flt_max) && st.exposure_mul == 3.0f32
+
+    assert set_knob(mut st, "bloom", flt_min) && st.bloom_mul == 0.0f32
+    assert set_knob(mut st, "bloom", -0.0f32) && st.bloom_mul == 0.0f32
+    assert set_knob(mut st, "bloom", subnormal) && st.bloom_mul == subnormal
+    assert set_knob(mut st, "bloom", flt_max) && st.bloom_mul == 3.0f32
+
+    assert set_knob(mut st, "saturation", flt_min) && st.sat_mul == 0.0f32
+    assert set_knob(mut st, "saturation", flt_max) && st.sat_mul == 2.5f32
+
+    assert set_knob(mut st, "fog", flt_min) && st.fog_mul == 0.0f32
+    assert set_knob(mut st, "fog", flt_max) && st.fog_mul == 3.0f32
+
+    assert set_knob(mut st, "clouds", flt_min) && st.clouds_mul == 0.0f32
+    assert set_knob(mut st, "clouds", flt_max) && st.clouds_mul == 2.5f32
+
+    assert set_knob(mut st, "ao", flt_min) && st.ao_mul == 0.0f32
+    assert set_knob(mut st, "ao", flt_max) && st.ao_mul == 2.5f32
+
+    assert set_knob(mut st, "transition_ms", flt_min) && st.transition_ms == 150.0f32
+    assert set_knob(mut st, "transition_ms", 149.99f32) && st.transition_ms == 150.0f32
+    assert set_knob(mut st, "transition_ms", 150.0f32) && st.transition_ms == 150.0f32
+    assert set_knob(mut st, "transition_ms", 900.0f32) && st.transition_ms == 900.0f32
+    assert set_knob(mut st, "transition_ms", flt_max) && st.transition_ms == 900.0f32
+    assert st.dirty_config
+
+    // transition_mode clamping and nearest-integer rounding.
+    assert set_knob(mut st, "transition_mode", flt_min) && st.transition_mode == 0u8
+    assert set_knob(mut st, "transition_mode", -0.5f32) && st.transition_mode == 0u8
+    assert set_knob(mut st, "transition_mode", 0.0f32) && st.transition_mode == 0u8
+    assert set_knob(mut st, "transition_mode", 0.49f32) && st.transition_mode == 0u8
+    assert set_knob(mut st, "transition_mode", 0.5f32) && st.transition_mode == 1u8
+    assert set_knob(mut st, "transition_mode", 1.49f32) && st.transition_mode == 1u8
+    assert set_knob(mut st, "transition_mode", 1.5f32) && st.transition_mode == 2u8
+    assert set_knob(mut st, "transition_mode", 2.5f32) && st.transition_mode == 3u8
+    assert set_knob(mut st, "transition_mode", 3.5f32) && st.transition_mode == 4u8
+    assert set_knob(mut st, "transition_mode", 4.5f32) && st.transition_mode == 5u8
+    assert set_knob(mut st, "transition_mode", 5.0f32) && st.transition_mode == 5u8
+    assert set_knob(mut st, "transition_mode", 99.0f32) && st.transition_mode == 5u8
+    assert set_knob(mut st, "transition_mode", flt_max) && st.transition_mode == 5u8
+
+    // Unknown keys and huge keys are rejected cleanly with no state change.
+    let clean: ShaderHostState = ShaderHostState.new()
+    let unknown: [str; 16] = [
+        "",
+        " ",
+        "Exposure",
+        "exposure_mul",
+        "bloom_mul",
+        "sat",
+        "sat_mul",
+        "fog_mul",
+        "clouds_mul",
+        "ao_mul",
+        "exposure ",
+        " exposure",
+        "gamma",
+        "contrast",
+        "active_pack",
+        "exposuré",
+    ]
+    let ui_k: u64 = 0u64
+    while ui_k < 16u64 {
+        assert !set_knob(mut clean, unknown[ui_k], 1.5f32)
+        assert !set_knob(mut clean, unknown[ui_k], std.f32.NAN)
+        ui_k += 1u64
+    }
+
+    let huge4k: str = audit_repeat_byte('a', 4096u64)
+    let huge64k: str = audit_repeat_byte('x', 65536u64)
+    let pref: str = "exposure${huge64k}"
+    let suff: str = "${huge64k}exposure"
+    assert !set_knob(mut clean, huge4k, 1.5f32)
+    assert !set_knob(mut clean, huge64k, 1.5f32)
+    assert !set_knob(mut clean, pref, 1.5f32)
+    assert !set_knob(mut clean, suff, 1.5f32)
+    assert !set_knob(mut clean, huge64k, std.f32.INFINITY)
+
+    let nul_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    nul_b.push_str("exposure")
+    nul_b.push_byte(0u8)
+    assert !set_knob(mut clean, std.text.from_utf8_lossy(nul_b.view_of()), 2.0f32)
+    assert !clean.dirty_config
+    assert clean.exposure_mul == 1.0f32
+}
+
+test "the transition mode cycles through all six modes and clamps corrupt values" {
+    assert transition_mode_name(0u8) == "Instant"
+    assert transition_mode_name(1u8) == "Wipe"
+    assert transition_mode_name(2u8) == "Diagonal"
+    assert transition_mode_name(3u8) == "Iris"
+    assert transition_mode_name(4u8) == "Curtain"
+    assert transition_mode_name(5u8) == "Fade"
+    assert transition_mode_name(6u8) == "Wipe"
+    assert transition_mode_name(255u8) == "Wipe"
+
+    // Full cycle 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 0 and out-of-range clamp 6 -> 0.
+    let m: u8 = 0u8
+    while m < 6u8 {
+        assert next_transition_mode(m) == (if m == 5u8 { 0u8 } else { m + 1u8 })
+        m += 1u8
+    }
+    assert next_transition_mode(6u8) == 0u8
+    assert next_transition_mode(255u8) == 0u8
+
+    // push_f32_fixed4 never overflows or emits negative zero on extreme/non-finite inputs.
+    let fb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    push_f32_fixed4(mut fb, -0.0f32)
+    assert std.text.from_utf8_lossy(fb.view_of()) == "0.0000"
+    fb.clear()
+    push_f32_fixed4(mut fb, std.f32.NAN)
+    assert std.text.from_utf8_lossy(fb.view_of()) == "0.0000"
+    fb.clear()
+    push_f32_fixed4(mut fb, std.f32.INFINITY)
+    assert std.text.from_utf8_lossy(fb.view_of()) == "0.0000"
+    fb.clear()
+    push_f32_fixed4(mut fb, std.f32.from_bits(0x7F7FFFFFu32))
+    assert std.text.from_utf8_lossy(fb.view_of()) == "100000000000.0000"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audit_zero_alloc_set_knob(mut st: ShaderHostState, huge: str) -> bool {
+    let ok0: bool = set_knob(mut st, "exposure", 1.5f32)
+    let ok1: bool = set_knob(mut st, "bloom", std.f32.NAN)
+    let ok2: bool = set_knob(mut st, "saturation", std.f32.INFINITY)
+    let ok3: bool = set_knob(mut st, "transition_mode", 3.6f32)
+    let ok4: bool = set_knob(mut st, huge, 1.0f32)
+    ok0 && !ok1 && !ok2 && ok3 && !ok4
+}
+
+test "set_knob does not allocate" {
+    let st: ShaderHostState = ShaderHostState.new()
+    let huge: str = audit_repeat_byte('z', 16384u64)
+    assert audit_zero_alloc_set_knob(mut st, huge)
+    assert st.exposure_mul == 1.5f32 && st.transition_mode == TRANS_CURTAIN
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audit_zero_alloc_preset_lookups() -> u32 {
+    let acc: u32 = 0u32
+    let i: u32 = 0u32
+    while i <= PACK_COUNT + 1u32 {
+        let pp: PackParams = pack_params(i)
+        let _nm: str = pack_name(i)
+        let _id: str = pack_id(i)
+        let _gr: str = pack_group(i)
+        if pp.exposure > 0.0f32 {
+            acc += 1u32
+        }
+        i += 1u32
+    }
+    acc
+}
+
+test "no preset can black out, white out, or miscolour the screen" {
+    let i: u32 = 0u32
+    while i < PACK_COUNT {
+        let p: PackParams = pack_params(i)
+        assert audit_in_range(p.exposure, 0.5f32, 1.5f32)
+        assert audit_in_range(p.contrast, 0.5f32, 1.5f32)
+        assert audit_in_range(p.grade_gamma, 0.8f32, 1.25f32)
+        assert audit_in_range(p.grade_gain, 0.5f32, 1.5f32)
+        assert audit_in_range(p.exposure * p.grade_gain, 0.5f32, 1.75f32)
+        assert audit_in_range(p.grade_lift, -0.15f32, 0.15f32)
+        assert audit_in_range(p.sat, 0.0f32, 2.5f32)
+        assert audit_in_range(p.warmth, -0.8f32, 0.8f32)
+        assert audit_in_range(p.bloom_strength, 0.0f32, 2.0f32)
+        assert audit_in_range(p.bloom_threshold, 0.55f32, 4.0f32)
+        assert audit_in_range(p.ao_strength, 0.0f32, 2.0f32)
+        assert audit_in_range(p.cloud_density, 0.0f32, 2.0f32)
+        assert audit_in_range(p.vignette, 0.0f32, 0.6f32)
+        let unit_range: [f32; 15] = [
+            p.sun_r, p.sun_g, p.sun_b, p.sky_r, p.sky_g, p.sky_b, p.fog_r, p.fog_g, p.fog_b,
+            p.water_tint_r, p.water_tint_g, p.water_tint_b, p.fog_density, p.shadow_boost, p.godray_strength,
+        ]
+        let k: u64 = 0u64
+        while k < unit_range.len() {
+            assert audit_in_range(unit_range[k], 0.0f32, 1.0f32)
+            k += 1u64
+        }
+        assert audit_is_valid_tonemap(p.tonemap_mode)
+        if i > 0u32 {
+            assert p.sun_r > 0.05f32 || p.sun_g > 0.05f32 || p.sun_b > 0.05f32
+            assert p.sky_r > 0.05f32 || p.sky_g > 0.05f32 || p.sky_b > 0.05f32
+            assert p.fog_r > 0.05f32 || p.fog_g > 0.05f32 || p.fog_b > 0.05f32
+        }
+        i += 1u32
+    }
+
+    let off: PackParams = pack_params(0u32)
+    assert off.exposure == 1.0f32 && off.sat == 1.0f32 && off.contrast == 1.0f32 && off.warmth == 0.0f32
+    assert off.bloom_strength == 0.0f32 && off.fog_density == 0.0f32 && off.shadow_boost == 0.0f32
+    assert off.ao_strength == 0.0f32 && off.godray_strength == 0.0f32 && off.cloud_density == 0.0f32
+    assert off.vignette == 0.0f32 && off.grade_lift == 0.0f32 && off.grade_gamma == 1.0f32 && off.grade_gain == 1.0f32
+}
+
+test "looking up presets does not allocate" {
+    assert audit_zero_alloc_preset_lookups() == PACK_COUNT + 2u32
+}

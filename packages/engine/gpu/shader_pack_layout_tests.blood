@@ -1,4 +1,4 @@
-namespace bloodstream
+namespace gpu
 
 // Focused tests verifying that pack_loader wires glsl.upgrade_to_core_for_stage
 // for geometry passes (gbuffers_* and shadow*) while leaving fullscreen passes
@@ -13,7 +13,7 @@ priv fn pll_add_text(mut w: zip.ZipWriter, path: str, body: str) {
     }
 }
 
-priv fn pll_find_pass_idx(pack: gpu.CompiledZipPack, stage: str) -> u64 {
+priv fn pll_find_pass_idx(pack: CompiledZipPack, stage: str) -> u64 {
     let i: u64 = 0u64
     while i < pack.passes.len() {
         if pack.passes[i].stage == stage {
@@ -98,14 +98,14 @@ test "pack_loader translates geometry passes with stage vertex layouts and keeps
     let fs_vsh: str = "#version 120\nvarying vec2 texcoord;\nvoid main() { texcoord = gl_MultiTexCoord0.xy; gl_Position = ftransform(); }\n"
     let raw: Vec<u8> = pll_build_layout_pack_zip(fs_vsh)
     let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
-    let cp: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack(
+    let cp: CompiledZipPack = pl_compiled(compile_zip_pack(
         "LayoutPack",
         "shaderpacks/LayoutPack.zip",
         raw.view_of(),
         0i32,
         "",
         no_ov.view_of(),
-        gpu.CoreUpgradeConfig.default_330(),
+        CoreUpgradeConfig.default_330(),
     ))?
 
     // Block layout stages: terrain, water, shadow.
@@ -157,7 +157,7 @@ test "pack_loader translates geometry passes with stage vertex layouts and keeps
         assert cp.passes[p_idx].is_fullscreen
         let raw_v: str = cp.graph.passes[p_idx].vertex_src
         let exp_res: glsl.UpgradeResult = glsl.upgrade_to_core(raw_v, .Vertex, fs_opts)
-        let exp_src: str = gpu.finalize_upgraded_glsl_core(exp_res.source, .Vertex, true, 330u16)
+        let exp_src: str = finalize_upgraded_glsl_core(exp_res.source, .Vertex, true, 330u16)
         assert cp.passes[p_idx].vertex.source == exp_src
         assert cp.passes[p_idx].vertex.source.contains("marrow_QuadPos")
         assert !cp.passes[p_idx].vertex.source.contains("aNormal")
@@ -166,16 +166,16 @@ test "pack_loader translates geometry passes with stage vertex layouts and keeps
     }
 }
 
-priv fn pll_compile_zip(raw: Vec<u8>) -> Result<gpu.CompiledZipPack, gpu.StageDiagnostic> {
+priv fn pll_compile_zip(raw: Vec<u8>) -> Result<CompiledZipPack, StageDiagnostic> {
     let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
-    gpu.compile_zip_pack(
+    compile_zip_pack(
         "InheritLayout",
         "shaderpacks/InheritLayout.zip",
         raw.view_of(),
         0i32,
         "",
         no_ov.view_of(),
-        gpu.CoreUpgradeConfig.default_330(),
+        CoreUpgradeConfig.default_330(),
     )
 }
 
@@ -188,7 +188,7 @@ test "pack_loader caches inherited geometry vertex layouts by source pass and la
     pll_add_text(mut w, "shaders/gbuffers_textured_lit.fsh", min_fsh)
     pll_add_text(mut w, "shaders/final.vsh", fs_vsh)
     pll_add_text(mut w, "shaders/final.fsh", min_fsh)
-    let cp: gpu.CompiledZipPack = match pll_compile_zip(w.finish()) {
+    let cp: CompiledZipPack = match pll_compile_zip(w.finish()) {
         .Ok(c) => move c,
         .Err(_) => {
             assert false
@@ -210,7 +210,7 @@ test "pack_loader caches inherited geometry vertex layouts by source pass and la
     assert !lit_src.contains("chunkOffset")
 
     // Terrain inherits gbuffers_textured_lit but upgrades with Block layout (Color=1, UV0=2, chunkOffset).
-    let r_ter: gpu.ResolvedGeometryStage = match gpu.resolve_geometry_stage_layout(cp, "gbuffers_terrain") {
+    let r_ter: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp, "gbuffers_terrain") {
         .Some(r) => r,
         .None => {
             assert false
@@ -220,17 +220,17 @@ test "pack_loader caches inherited geometry vertex layouts by source pass and la
     assert r_ter.source_pass_index == lit_idx
     assert r_ter.layout == .Block
     assert r_ter.variant_index.is_some()
-    let ter_src: str = gpu.resolve_geometry_vertex_source(cp, "gbuffers_terrain") ?? ""
+    let ter_src: str = resolve_geometry_vertex_source(cp, "gbuffers_terrain") ?? ""
     pll_assert_block_layout(ter_src)
 
     // Siblings sharing the Block layout reuse the exact same cached variant slot.
-    let r_water: gpu.ResolvedGeometryStage = gpu.resolve_geometry_stage_layout(cp, "gbuffers_water") ?? r_ter
-    let r_solid: gpu.ResolvedGeometryStage = gpu.resolve_geometry_stage_layout(cp, "gbuffers_terrain_solid") ?? r_ter
+    let r_water: ResolvedGeometryStage = resolve_geometry_stage_layout(cp, "gbuffers_water") ?? r_ter
+    let r_solid: ResolvedGeometryStage = resolve_geometry_stage_layout(cp, "gbuffers_terrain_solid") ?? r_ter
     assert r_water.source_pass_index == lit_idx && r_water.variant_index == r_ter.variant_index
     assert r_solid.source_pass_index == lit_idx && r_solid.variant_index == r_ter.variant_index
 
     // Entities, hand, block, and hand_water reuse one cached NewEntity variant.
-    let r_ent: gpu.ResolvedGeometryStage = match gpu.resolve_geometry_stage_layout(cp, "gbuffers_entities") {
+    let r_ent: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp, "gbuffers_entities") {
         .Some(r) => r,
         .None => {
             assert false
@@ -240,14 +240,14 @@ test "pack_loader caches inherited geometry vertex layouts by source pass and la
     assert r_ent.source_pass_index == lit_idx
     assert r_ent.layout == .NewEntity
     assert r_ent.variant_index.is_some() && r_ent.variant_index != r_ter.variant_index
-    let ent_src: str = gpu.resolve_geometry_vertex_source(cp, "gbuffers_entities") ?? ""
+    let ent_src: str = resolve_geometry_vertex_source(cp, "gbuffers_entities") ?? ""
     pll_assert_new_entity_layout(ent_src)
-    assert gpu.resolve_geometry_stage_layout(cp, "gbuffers_hand") == .Some(r_ent)
-    assert gpu.resolve_geometry_stage_layout(cp, "gbuffers_block") == .Some(r_ent)
-    assert gpu.resolve_geometry_stage_layout(cp, "gbuffers_hand_water") == .Some(r_ent)
+    assert resolve_geometry_stage_layout(cp, "gbuffers_hand") == .Some(r_ent)
+    assert resolve_geometry_stage_layout(cp, "gbuffers_block") == .Some(r_ent)
+    assert resolve_geometry_stage_layout(cp, "gbuffers_hand_water") == .Some(r_ent)
 
     // Damagedblock resolves to PositionColorTexLightmap without chunkOffset.
-    let r_dmg: gpu.ResolvedGeometryStage = match gpu.resolve_geometry_stage_layout(cp, "gbuffers_damagedblock") {
+    let r_dmg: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp, "gbuffers_damagedblock") {
         .Some(r) => r,
         .None => {
             assert false
@@ -255,13 +255,13 @@ test "pack_loader caches inherited geometry vertex layouts by source pass and la
         },
     }
     assert r_dmg.layout == .PositionColorTexLightmap && r_dmg.variant_index.is_some()
-    let dmg_src: str = gpu.resolve_geometry_vertex_source(cp, "gbuffers_damagedblock") ?? ""
+    let dmg_src: str = resolve_geometry_vertex_source(cp, "gbuffers_damagedblock") ?? ""
     assert dmg_src.contains("layout(location = 1) in vec4 aColor;")
     assert dmg_src.contains("layout(location = 2) in vec2 aUv;")
     assert !dmg_src.contains("chunkOffset")
 
     // Weather and particles share the parent Particle layout directly (no variant slot needed).
-    let r_wx: gpu.ResolvedGeometryStage = match gpu.resolve_geometry_stage_layout(cp, "gbuffers_weather") {
+    let r_wx: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp, "gbuffers_weather") {
         .Some(r) => r,
         .None => {
             assert false
@@ -269,10 +269,10 @@ test "pack_loader caches inherited geometry vertex layouts by source pass and la
         },
     }
     assert r_wx.source_pass_index == lit_idx && r_wx.layout == .Particle && r_wx.variant_index.is_none()
-    assert (gpu.resolve_geometry_vertex_source(cp, "gbuffers_weather") ?? "") == lit_src
+    assert (resolve_geometry_vertex_source(cp, "gbuffers_weather") ?? "") == lit_src
 
     // Lightning resolves to SkyBasic (Color=1, no chunkOffset).
-    let r_lgt: gpu.ResolvedGeometryStage = match gpu.resolve_geometry_stage_layout(cp, "gbuffers_lightning") {
+    let r_lgt: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp, "gbuffers_lightning") {
         .Some(r) => r,
         .None => {
             assert false
@@ -280,15 +280,15 @@ test "pack_loader caches inherited geometry vertex layouts by source pass and la
         },
     }
     assert r_lgt.layout == .SkyBasic && r_lgt.variant_index.is_some()
-    let lgt_src: str = gpu.resolve_geometry_vertex_source(cp, "gbuffers_lightning") ?? ""
+    let lgt_src: str = resolve_geometry_vertex_source(cp, "gbuffers_lightning") ?? ""
     assert lgt_src.contains("layout(location = 1) in vec4 aColor;")
     assert !lgt_src.contains("chunkOffset")
 
     // Unrelated and fullscreen stages return None.
-    assert gpu.resolve_geometry_stage_layout(cp, "gbuffers_clouds").is_none()
-    assert gpu.resolve_geometry_stage_layout(cp, "gbuffers_basic").is_none()
-    assert gpu.resolve_geometry_stage_layout(cp, "final").is_none()
-    assert gpu.resolve_geometry_vertex_source(cp, "final").is_none()
+    assert resolve_geometry_stage_layout(cp, "gbuffers_clouds").is_none()
+    assert resolve_geometry_stage_layout(cp, "gbuffers_basic").is_none()
+    assert resolve_geometry_stage_layout(cp, "final").is_none()
+    assert resolve_geometry_vertex_source(cp, "final").is_none()
 
     // Every cached variant key (source_pass_index, layout) is unique.
     let i: u64 = 0u64
@@ -313,7 +313,7 @@ test "pack_loader layout variant caching skips identical outputs and supports on
     let inv_vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
     pll_add_text(mut w_inv, "shaders/gbuffers_basic.vsh", inv_vsh)
     pll_add_text(mut w_inv, "shaders/gbuffers_basic.fsh", min_fsh)
-    let cp_inv: gpu.CompiledZipPack = match pll_compile_zip(w_inv.finish()) {
+    let cp_inv: CompiledZipPack = match pll_compile_zip(w_inv.finish()) {
         .Ok(c) => move c,
         .Err(_) => {
             assert false
@@ -321,7 +321,7 @@ test "pack_loader layout variant caching skips identical outputs and supports on
         },
     }
     assert cp_inv.geometry_layout_variants.len() == 0u64
-    let r_inv: gpu.ResolvedGeometryStage = match gpu.resolve_geometry_stage_layout(cp_inv, "gbuffers_terrain") {
+    let r_inv: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp_inv, "gbuffers_terrain") {
         .Some(r) => r,
         .None => {
             assert false
@@ -342,7 +342,7 @@ test "pack_loader layout variant caching skips identical outputs and supports on
     pll_add_text(mut w2, "shaders/gbuffers_terrain.fsh", min_fsh)
     pll_add_text(mut w2, "shaders/final.vsh", inv_vsh)
     pll_add_text(mut w2, "shaders/final.fsh", min_fsh)
-    let cp2: gpu.CompiledZipPack = match pll_compile_zip(w2.finish()) {
+    let cp2: CompiledZipPack = match pll_compile_zip(w2.finish()) {
         .Ok(c) => move c,
         .Err(_) => {
             assert false
@@ -350,7 +350,7 @@ test "pack_loader layout variant caching skips identical outputs and supports on
         },
     }
 
-    let r_ss: gpu.ResolvedGeometryStage = match gpu.resolve_geometry_stage_layout(cp2, "shadow_solid") {
+    let r_ss: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp2, "shadow_solid") {
         .Some(r) => r,
         .None => {
             assert false
@@ -358,9 +358,9 @@ test "pack_loader layout variant caching skips identical outputs and supports on
         },
     }
     assert r_ss.variant_index.is_none()
-    assert (gpu.resolve_geometry_vertex_source(cp2, "shadow_solid") ?? "").contains("chunkOffset")
+    assert (resolve_geometry_vertex_source(cp2, "shadow_solid") ?? "").contains("chunkOffset")
 
-    let r_se: gpu.ResolvedGeometryStage = match gpu.resolve_geometry_stage_layout(cp2, "shadow_entities") {
+    let r_se: ResolvedGeometryStage = match resolve_geometry_stage_layout(cp2, "shadow_entities") {
         .Some(r) => r,
         .None => {
             assert false
@@ -368,15 +368,15 @@ test "pack_loader layout variant caching skips identical outputs and supports on
         },
     }
     assert r_se.layout == .NewEntity && r_se.variant_index.is_some()
-    let se_src: str = gpu.resolve_geometry_vertex_source(cp2, "shadow_entities") ?? ""
+    let se_src: str = resolve_geometry_vertex_source(cp2, "shadow_entities") ?? ""
     assert se_src.contains("layout(location = 1) in vec4 aColor;")
     assert se_src.contains("layout(location = 2) in vec2 aUv;")
     assert !se_src.contains("chunkOffset")
 
     // On-demand upgrade for (gbuffers_textured_lit, Block) when gbuffers_terrain was present directly.
     let lit_i: u32 = pll_find_pass_idx(cp2, "gbuffers_textured_lit").to_u32()
-    assert gpu.find_geometry_layout_variant(cp2, lit_i, .Block).is_none()
-    match gpu.upgrade_geometry_vertex_for_layout(cp2, lit_i, "gbuffers_terrain", .Block) {
+    assert find_geometry_layout_variant(cp2, lit_i, .Block).is_none()
+    match upgrade_geometry_vertex_for_layout(cp2, lit_i, "gbuffers_terrain", .Block) {
         .Ok(up) => {
             assert up.source.contains("layout(location = 1) in vec4 aColor;")
             assert up.source.contains("layout(location = 2) in vec2 aUv;")
@@ -384,13 +384,13 @@ test "pack_loader layout variant caching skips identical outputs and supports on
         },
         .Err(_) => assert false,
     }
-    match gpu.upgrade_geometry_vertex_for_layout(cp2, lit_i, "gbuffers_textured_lit", .Particle) {
+    match upgrade_geometry_vertex_for_layout(cp2, lit_i, "gbuffers_textured_lit", .Particle) {
         .Ok(up_same) => assert up_same.source == cp2.passes[lit_i.to_u64()].vertex.source,
         .Err(_) => assert false,
     }
     let fin_i: u32 = pll_find_pass_idx(cp2, "final").to_u32()
-    assert gpu.upgrade_geometry_vertex_for_layout(cp2, fin_i, "final", .Block) is .Err(_)
-    assert gpu.upgrade_geometry_vertex_for_layout(cp2, 999u32, "gbuffers_terrain", .Block) is .Err(_)
+    assert upgrade_geometry_vertex_for_layout(cp2, fin_i, "final", .Block) is .Err(_)
+    assert upgrade_geometry_vertex_for_layout(cp2, 999u32, "gbuffers_terrain", .Block) is .Err(_)
 }
 
 priv fn pll_block_comment(inner: str) -> str {
@@ -489,7 +489,7 @@ priv fn pll_build_env_pack_zip() -> Vec<u8> {
 
 test "pl_seed_builtin_pp_macros_with_env forwards mc_version and os_tag and normalizes zero" {
     let mac_env: Map<str, str> = Map.new<str, str>()
-    gpu.pl_seed_builtin_pp_macros_with_env(mut mac_env, 330u16, 260102u32, .Mac)
+    pl_seed_builtin_pp_macros_with_env(mut mac_env, 330u16, 260102u32, .Mac)
     assert mac_env.get_cloned_str("MC_VERSION") == .Some("260102")
     assert mac_env.get_cloned_str("MC_OS_MAC") == .Some("1")
     assert mac_env.get_cloned_str("MC_OS_WINDOWS").is_none()
@@ -497,22 +497,22 @@ test "pl_seed_builtin_pp_macros_with_env forwards mc_version and os_tag and norm
     assert mac_env.get_cloned_str("MC_OS_OTHER").is_none()
 
     let win_env: Map<str, str> = Map.new<str, str>()
-    gpu.pl_seed_builtin_pp_macros_with_env(mut win_env, 410u16, 10710u32, .Windows)
+    pl_seed_builtin_pp_macros_with_env(mut win_env, 410u16, 10710u32, .Windows)
     assert win_env.get_cloned_str("MC_VERSION") == .Some("10710")
     assert win_env.get_cloned_str("MC_GL_VERSION") == .Some("410")
     assert win_env.get_cloned_str("MC_OS_WINDOWS") == .Some("1")
     assert win_env.get_cloned_str("MC_OS_MAC").is_none()
 
     let lin_env: Map<str, str> = Map.new<str, str>()
-    gpu.pl_seed_builtin_pp_macros_with_env(mut lin_env, 330u16, 12101u32, .Linux)
+    pl_seed_builtin_pp_macros_with_env(mut lin_env, 330u16, 12101u32, .Linux)
     assert lin_env.get_cloned_str("MC_OS_LINUX") == .Some("1")
 
     let oth_env: Map<str, str> = Map.new<str, str>()
-    gpu.pl_seed_builtin_pp_macros_with_env(mut oth_env, 330u16, 12101u32, .Other)
+    pl_seed_builtin_pp_macros_with_env(mut oth_env, 330u16, 12101u32, .Other)
     assert oth_env.get_cloned_str("MC_OS_OTHER") == .Some("1")
 
     let zero_env: Map<str, str> = Map.new<str, str>()
-    gpu.pl_seed_builtin_pp_macros_with_env(mut zero_env, 330u16, 0u32, .None)
+    pl_seed_builtin_pp_macros_with_env(mut zero_env, 330u16, 0u32, .None)
     assert zero_env.get_cloned_str("MC_VERSION") == .Some("12101")
     assert zero_env.get_cloned_str("MC_OS_MAC").is_none()
     assert zero_env.get_cloned_str("MC_OS_WINDOWS").is_none()
@@ -520,7 +520,7 @@ test "pl_seed_builtin_pp_macros_with_env forwards mc_version and os_tag and norm
     assert zero_env.get_cloned_str("MC_OS_OTHER").is_none()
 
     let def_env: Map<str, str> = Map.new<str, str>()
-    gpu.pl_seed_builtin_pp_macros(mut def_env, 330u16)
+    pl_seed_builtin_pp_macros(mut def_env, 330u16)
     assert def_env.get_cloned_str("MC_VERSION") == .Some("12101")
     assert def_env.get_cloned_str("MC_OS_MAC").is_none()
     assert def_env.get_cloned_str("MC_OS_WINDOWS").is_none()
@@ -528,32 +528,32 @@ test "pl_seed_builtin_pp_macros_with_env forwards mc_version and os_tag and norm
     // Existing caller entries remain preserved (seed-if-absent).
     let keep_env: Map<str, str> = Map.new<str, str>()
     keep_env.insert("MC_VERSION", "11605")
-    gpu.pl_seed_builtin_pp_macros_with_env(mut keep_env, 330u16, 260102u32, .Mac)
+    pl_seed_builtin_pp_macros_with_env(mut keep_env, 330u16, 260102u32, .Mac)
     assert keep_env.get_cloned_str("MC_VERSION") == .Some("11605")
     assert keep_env.get_cloned_str("MC_OS_MAC") == .Some("1")
 
     // pl_filter_active_glsl_with_env evaluates MC_VERSION and MC_OS_* while legacy wrapper keeps defaults.
     let snippet: str = "#if MC_VERSION >= 260100 && defined(MC_OS_MAC)\nMAC26\n#else\nLEGACY\n#endif\n"
-    let active_mac: str = gpu.pl_filter_active_glsl_with_env(snippet, 330u16, 260102u32, .Mac)
+    let active_mac: str = pl_filter_active_glsl_with_env(snippet, 330u16, 260102u32, .Mac)
     assert active_mac.contains("MAC26") && !active_mac.contains("LEGACY")
-    let active_def: str = gpu.pl_filter_active_glsl(snippet, 330u16)
+    let active_def: str = pl_filter_active_glsl(snippet, 330u16)
     assert active_def.contains("LEGACY") && !active_def.contains("MAC26")
 
     // pl_inject_glsl_env_macros places env defines after #version (including after leading comments).
     let lead_src: str = "// banner\n#version 410 core\nvoid main() {}\n"
-    let lead_out: str = gpu.pl_inject_glsl_env_macros(lead_src, 260102u32, .Mac)
+    let lead_out: str = pl_inject_glsl_env_macros(lead_src, 260102u32, .Mac)
     assert pll_find_subslice(lead_out, "#version 410 core") < pll_find_subslice(lead_out, "#define MC_VERSION 260102")
     assert pll_find_subslice(lead_out, "#define MC_VERSION 260102") < pll_find_subslice(lead_out, "#define MC_OS_MAC 1")
-    let nover_out: str = gpu.pl_inject_glsl_env_macros("void main() {}\n", 260102u32, .None)
+    let nover_out: str = pl_inject_glsl_env_macros("void main() {}\n", 260102u32, .None)
     assert nover_out.starts_with("#ifndef MC_VERSION\n#define MC_VERSION 260102\n#endif\n")
 }
 
 test "compile_zip_pack_with_env propagates MC_VERSION and MC_OS_* to properties and GLSL" {
     let raw: Vec<u8> = pll_build_env_pack_zip()
     let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
-    let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.default_330()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
 
-    let cp_mac: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env(
+    let cp_mac: CompiledZipPack = pl_compiled(compile_zip_pack_with_env(
         "EnvPack",
         "shaderpacks/EnvPack.zip",
         raw.view_of(),
@@ -589,7 +589,7 @@ test "compile_zip_pack_with_env propagates MC_VERSION and MC_OS_* to properties 
 
     // On-demand layout upgrade preserves the pack's mc_version and os_tag.
     let lit_i: u32 = pll_find_pass_idx(cp_mac, "gbuffers_textured_lit").to_u32()
-    match gpu.upgrade_geometry_vertex_for_layout(cp_mac, lit_i, "gbuffers_terrain", .Block) {
+    match upgrade_geometry_vertex_for_layout(cp_mac, lit_i, "gbuffers_terrain", .Block) {
         .Ok(up) => {
             assert up.source.contains("#define MC_VERSION 260102\n")
             assert up.source.contains("#define MC_OS_MAC 1\n")
@@ -598,7 +598,7 @@ test "compile_zip_pack_with_env propagates MC_VERSION and MC_OS_* to properties 
     }
 
     // Legacy compile_zip_pack stays on 12101 and .None.
-    let cp_def: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack(
+    let cp_def: CompiledZipPack = pl_compiled(compile_zip_pack(
         "EnvPack",
         "shaderpacks/EnvPack.zip",
         raw.view_of(),
@@ -623,7 +623,7 @@ test "compile_zip_pack_with_env propagates MC_VERSION and MC_OS_* to properties 
     assert !def_fsrc.contains("#ifndef MC_OS_") && !def_fsrc.contains("#define MC_OS_")
 
     // Zero mc_version with .None matches legacy compile_zip_pack output byte-for-byte.
-    let cp_zero: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env(
+    let cp_zero: CompiledZipPack = pl_compiled(compile_zip_pack_with_env(
         "EnvPack",
         "shaderpacks/EnvPack.zip",
         raw.view_of(),
@@ -638,7 +638,7 @@ test "compile_zip_pack_with_env propagates MC_VERSION and MC_OS_* to properties 
     assert cp_zero.passes[pll_find_pass_idx(cp_zero, "composite")].fragment.source == def_fsrc
 
     // Zero mc_version with .Mac normalizes MC_VERSION to 12101 while emitting MC_OS_MAC 1.
-    let cp_zmac: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env(
+    let cp_zmac: CompiledZipPack = pl_compiled(compile_zip_pack_with_env(
         "EnvPack",
         "shaderpacks/EnvPack.zip",
         raw.view_of(),
@@ -657,7 +657,7 @@ test "compile_zip_pack_with_env propagates MC_VERSION and MC_OS_* to properties 
     assert zmac_fsrc.contains("#define MC_OS_MAC 1\n")
 
     // Older 1.7.10 pack with Windows tag emits MC_VERSION 10710 and MC_OS_WINDOWS 1.
-    let cp_win: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env(
+    let cp_win: CompiledZipPack = pl_compiled(compile_zip_pack_with_env(
         "EnvPack",
         "shaderpacks/EnvPack.zip",
         raw.view_of(),
@@ -674,21 +674,21 @@ test "compile_zip_pack_with_env propagates MC_VERSION and MC_OS_* to properties 
     assert win_fsrc.contains("#define MC_OS_WINDOWS 1\n")
 
     // load_and_select_zip_pack_with_env and legacy load_and_select_zip_pack match compile results.
-    let st_mac: gpu.ShaderHostState = gpu.ShaderHostState.new()
-    let opts: gpu.ShaderPackOptions = gpu.ShaderPackOptions.new()
-    assert gpu.load_and_select_zip_pack_with_env(mut st_mac, "EnvPack", "shaderpacks/EnvPack.zip", raw.view_of(), 0i32, opts, cfg, 260102u32, .Mac) == .Ok(0u32)
+    let st_mac: ShaderHostState = ShaderHostState.new()
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    assert load_and_select_zip_pack_with_env(mut st_mac, "EnvPack", "shaderpacks/EnvPack.zip", raw.view_of(), 0i32, opts, cfg, 260102u32, .Mac) == .Ok(0u32)
     assert st_mac.zip_packs[0].shadow_map_resolution == 512i32
 
-    let st_def: gpu.ShaderHostState = gpu.ShaderHostState.new()
-    let opts2: gpu.ShaderPackOptions = gpu.ShaderPackOptions.new()
-    assert gpu.load_and_select_zip_pack(mut st_def, "EnvPack", "shaderpacks/EnvPack.zip", raw.view_of(), 0i32, opts2, cfg) == .Ok(0u32)
+    let st_def: ShaderHostState = ShaderHostState.new()
+    let opts2: ShaderPackOptions = ShaderPackOptions.new()
+    assert load_and_select_zip_pack(mut st_def, "EnvPack", "shaderpacks/EnvPack.zip", raw.view_of(), 0i32, opts2, cfg) == .Ok(0u32)
     assert st_def.zip_packs[0].shadow_map_resolution == 2048i32
 
 }
 
 test "compile_folder_pack_with_env and compile_shaderpack_path_with_env forward env via MemFs" {
     let raw: Vec<u8> = pll_build_env_pack_zip()
-    let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.default_330()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
     provide { std.sys.MemFs() } {
         std.sys.Fs.make_dir_all("game/shaderpacks/EnvDir/shaders")?
         std.sys.Fs.write_atomic("game/shaderpacks/EnvPack.zip", raw.view_of())?
@@ -700,15 +700,15 @@ test "compile_folder_pack_with_env and compile_shaderpack_path_with_env forward 
         std.sys.Fs.write_atomic("game/shaderpacks/EnvDir/shaders/final.fsh", "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n")?
 
         let no_ov2: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
-        let dir_mac: gpu.CompiledZipPack = pl_compiled(compile_folder_pack_with_env("EnvDir", "game/shaderpacks/EnvDir", 0i32, "", no_ov2.view_of(), cfg, 260102u32, .Mac))?
+        let dir_mac: CompiledZipPack = pl_compiled(compile_folder_pack_with_env("EnvDir", "game/shaderpacks/EnvDir", 0i32, "", no_ov2.view_of(), cfg, 260102u32, .Mac))?
         assert dir_mac.prop_conditions.get_cloned_str("mac26") == .Some(true)
         assert dir_mac.passes[0].fragment.source.contains("#define MC_VERSION 260102\n")
         assert dir_mac.passes[0].fragment.source.contains("#define MC_OS_MAC 1\n")
 
-        let path_mac: gpu.CompiledZipPack = pl_compiled(compile_shaderpack_path_with_env("EnvPack", "game/shaderpacks/EnvPack.zip", 0i32, "", no_ov2.view_of(), cfg, 260102u32, .Mac))?
+        let path_mac: CompiledZipPack = pl_compiled(compile_shaderpack_path_with_env("EnvPack", "game/shaderpacks/EnvPack.zip", 0i32, "", no_ov2.view_of(), cfg, 260102u32, .Mac))?
         assert path_mac.prop_conditions.get_cloned_str("is_mc26") == .Some(true)
 
-        let path_def: gpu.CompiledZipPack = pl_compiled(compile_shaderpack_path("EnvDir", "game/shaderpacks/EnvDir", 0i32, "", no_ov2.view_of(), cfg))?
+        let path_def: CompiledZipPack = pl_compiled(compile_shaderpack_path("EnvDir", "game/shaderpacks/EnvDir", 0i32, "", no_ov2.view_of(), cfg))?
         assert path_def.prop_conditions.get_cloned_str("mac26") == .Some(false)
     }
 }
@@ -728,7 +728,7 @@ priv fn pll_find_buffer_size(sizes: [glsl.BufferSizeSpec], buf: u8) -> Option<gl
     .None
 }
 
-priv fn pll_find_pass_scale(scales: [gpu.PassScaleSpec], pass: str) -> Option<(f32, f32)> {
+priv fn pll_find_pass_scale(scales: [PassScaleSpec], pass: str) -> Option<(f32, f32)> {
     let i: u64 = 0u64
     while i < scales.len() {
         if scales[i].pass == pass {
@@ -808,12 +808,12 @@ priv fn pll_build_reflection_res_pack_zip() -> Vec<u8> {
 
 test "compile_zip_pack resolves macro-expanded size.buffer.colortex1 and colortex7 from REFLECTION_RES" {
     let raw: Vec<u8> = pll_build_reflection_res_pack_zip()
-    let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.default_330()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
     let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
 
     // Default compile leaves IRIS_FEATURE_BLOCK_EMISSION_ATTRIBUTE undefined, so guarded
     // colortex1/colortex7 sizes stay omitted while unguarded colortex2 and scale/alphaTest expand to 0.5.
-    let cp_def: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env(
+    let cp_def: CompiledZipPack = pl_compiled(compile_zip_pack_with_env(
         "RefRes",
         "shaderpacks/RefRes.zip",
         raw.view_of(),
@@ -861,7 +861,7 @@ test "compile_zip_pack resolves macro-expanded size.buffer.colortex1 and colorte
         action: .Enable,
         value: "",
     })
-    let cp_half: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env(
+    let cp_half: CompiledZipPack = pl_compiled(compile_zip_pack_with_env(
         "RefRes",
         "shaderpacks/RefRes.zip",
         raw.view_of(),
@@ -882,7 +882,7 @@ test "compile_zip_pack resolves macro-expanded size.buffer.colortex1 and colorte
     } else {
         assert false
     }
-    let plan: gpu.TargetAllocPlan = gpu.compute_allocation_plan(cp_half.graph, 1280u32, 720u32)
+    let plan: TargetAllocPlan = compute_allocation_plan(cp_half.graph, 1280u32, 720u32)
     assert plan.widths[0u64] == 1280u32 && plan.heights[0u64] == 720u32
     assert plan.widths[1u64] == 640u32 && plan.heights[1u64] == 360u32
     assert plan.widths[7u64] == 640u32 && plan.heights[7u64] == 360u32
@@ -901,7 +901,7 @@ test "compile_zip_pack resolves macro-expanded size.buffer.colortex1 and colorte
         action: .SetValue,
         value: "1.0",
     })
-    let cp_full: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack(
+    let cp_full: CompiledZipPack = pl_compiled(compile_zip_pack(
         "RefRes",
         "shaderpacks/RefRes.zip",
         raw.view_of(),
@@ -910,12 +910,12 @@ test "compile_zip_pack resolves macro-expanded size.buffer.colortex1 and colorte
         ov_full.view_of(),
         cfg,
     ))?
-    let plan_full: gpu.TargetAllocPlan = gpu.compute_allocation_plan(cp_full.graph, 1280u32, 720u32)
+    let plan_full: TargetAllocPlan = compute_allocation_plan(cp_full.graph, 1280u32, 720u32)
     assert plan_full.widths[1u64] == 1280u32 && plan_full.heights[1u64] == 720u32
     assert plan_full.widths[7u64] == 1280u32 && plan_full.heights[7u64] == 720u32
 
     // Profile override sets REFLECTION_RES=0.25 (320x180), and Mac disables the weather colortex12 blend entry.
-    let cp_qtr: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env(
+    let cp_qtr: CompiledZipPack = pl_compiled(compile_zip_pack_with_env(
         "RefRes",
         "shaderpacks/RefRes.zip",
         raw.view_of(),
@@ -926,7 +926,7 @@ test "compile_zip_pack resolves macro-expanded size.buffer.colortex1 and colorte
         12101u32,
         .Mac,
     ))?
-    let plan_qtr: gpu.TargetAllocPlan = gpu.compute_allocation_plan(cp_qtr.graph, 1280u32, 720u32)
+    let plan_qtr: TargetAllocPlan = compute_allocation_plan(cp_qtr.graph, 1280u32, 720u32)
     assert plan_qtr.widths[1u64] == 320u32 && plan_qtr.heights[1u64] == 180u32
     assert plan_qtr.widths[7u64] == 320u32 && plan_qtr.heights[7u64] == 180u32
     assert !pll_has_blend_off(cp_qtr.graph.props.blends.view_of(), "gbuffers_weather", 12i8)
@@ -981,10 +981,10 @@ test "compile_zip_pack_with_env evaluates #if in block/item/entity.properties an
         ep,
         "//#define USE_ALT_ITEM\n",
     )
-    let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.default_330()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
     let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
 
-    let cp_121: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env(
+    let cp_121: CompiledZipPack = pl_compiled(compile_zip_pack_with_env(
         "MakeUpStyle",
         "MakeUpStyle.zip",
         raw.view_of(),
@@ -1003,7 +1003,7 @@ test "compile_zip_pack_with_env evaluates #if in block/item/entity.properties an
     assert cp_121.item_index.lookup("minecraft:torch", []) == .Some(200i32)
     assert cp_121.entity_index.lookup("minecraft:zombie", []) == .Some(301i32)
 
-    let cp_107: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env(
+    let cp_107: CompiledZipPack = pl_compiled(compile_zip_pack_with_env(
         "MakeUpStyle",
         "MakeUpStyle.zip",
         raw.view_of(),
@@ -1030,7 +1030,7 @@ test "compile_zip_pack_with_env evaluates #if in block/item/entity.properties an
         "",
         "",
     )
-    let cp_gated: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env(
+    let cp_gated: CompiledZipPack = pl_compiled(compile_zip_pack_with_env(
         "GatedOnly",
         "GatedOnly.zip",
         gated_raw.view_of(),
@@ -1052,7 +1052,7 @@ test "compile_zip_pack_with_env evaluates #if in block/item/entity.properties an
         "#endif\nentity.301 = zombie\n",
         "",
     )
-    let cp_bad: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env(
+    let cp_bad: CompiledZipPack = pl_compiled(compile_zip_pack_with_env(
         "BadConds",
         "BadConds.zip",
         bad_raw.view_of(),
@@ -1090,14 +1090,14 @@ test "compile_zip_pack resolves Complementary colon-state oak_leaves waterlogged
     let bp: str = "block.10009 = oak_leaves:waterlogged=false\nblock.10011 = oak_leaves:waterlogged=true\n"
     let raw: Vec<u8> = pll_build_minimal_env_props_zip("", bp, "", "", "")
     let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
-    let cp: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack(
+    let cp: CompiledZipPack = pl_compiled(compile_zip_pack(
         "CompLeaves",
         "CompLeaves.zip",
         raw.view_of(),
         0i32,
         "",
         no_ov.view_of(),
-        gpu.CoreUpgradeConfig.default_330(),
+        CoreUpgradeConfig.default_330(),
     ))?
     let wl_false: [glsl.BlockPropFilter; 1] = [pll_prop_filter("waterlogged", "false")]
     let wl_true: [glsl.BlockPropFilter; 1] = [pll_prop_filter("waterlogged", "true")]
@@ -1110,25 +1110,25 @@ test "compile_zip_pack resolves Complementary colon-state oak_leaves waterlogged
 
 test "compiled_pack_old_lighting_disabled and compiled_pack_separate_ao match shader properties" {
     let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
-    let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.default_330()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
 
     let raw_off: Vec<u8> = pll_build_minimal_env_props_zip("oldLighting = false\nseparateAo = true\n", "", "", "", "")
-    let cp_off: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack("Off", "Off.zip", raw_off.view_of(), 0i32, "", no_ov.view_of(), cfg))?
-    assert gpu.compiled_pack_old_lighting_disabled(cp_off)
-    assert gpu.compiled_pack_separate_ao(cp_off)
+    let cp_off: CompiledZipPack = pl_compiled(compile_zip_pack("Off", "Off.zip", raw_off.view_of(), 0i32, "", no_ov.view_of(), cfg))?
+    assert compiled_pack_old_lighting_disabled(cp_off)
+    assert compiled_pack_separate_ao(cp_off)
 
     let raw_on: Vec<u8> = pll_build_minimal_env_props_zip("oldLighting = true\nseparateAo = false\n", "", "", "", "")
-    let cp_on: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack("On", "On.zip", raw_on.view_of(), 0i32, "", no_ov.view_of(), cfg))?
-    assert !gpu.compiled_pack_old_lighting_disabled(cp_on)
-    assert !gpu.compiled_pack_separate_ao(cp_on)
+    let cp_on: CompiledZipPack = pl_compiled(compile_zip_pack("On", "On.zip", raw_on.view_of(), 0i32, "", no_ov.view_of(), cfg))?
+    assert !compiled_pack_old_lighting_disabled(cp_on)
+    assert !compiled_pack_separate_ao(cp_on)
 
     let raw_def: Vec<u8> = pll_build_minimal_env_props_zip("", "", "", "", "")
-    let cp_def: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack("Def", "Def.zip", raw_def.view_of(), 0i32, "", no_ov.view_of(), cfg))?
-    assert !gpu.compiled_pack_old_lighting_disabled(cp_def)
-    assert !gpu.compiled_pack_separate_ao(cp_def)
+    let cp_def: CompiledZipPack = pl_compiled(compile_zip_pack("Def", "Def.zip", raw_def.view_of(), 0i32, "", no_ov.view_of(), cfg))?
+    assert !compiled_pack_old_lighting_disabled(cp_def)
+    assert !compiled_pack_separate_ao(cp_def)
 }
 
-test "multi-branch #if const float sunPathRotation selects active branch in pass_graph and pack_loader" {
+test "multi-branch #if const float sunPathRotation selects active branch in pack_loader" {
     let body: std.bytes.Bytes = std.bytes.Bytes.new()
     body.push_str("#define SHADER_STYLE 1 //[1 4]\n")
     body.push_str("#define SUN_ANGLE -1 //[-1 0 20 -60]\n")
@@ -1144,31 +1144,17 @@ test "multi-branch #if const float sunPathRotation selects active branch in pass
     body.push_str("    const float sunPathRotation = -60.0;\n")
     body.push_str("#endif\n")
     let raw: Vec<u8> = pll_build_minimal_env_props_zip("", "", "", "", std.text.from_utf8_lossy(body.view_of()))
-    let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.default_330()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
     let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
 
-    let cp_def: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack("Sun", "Sun.zip", raw.view_of(), 0i32, "", no_ov.view_of(), cfg))?
+    let cp_def: CompiledZipPack = pl_compiled(compile_zip_pack("Sun", "Sun.zip", raw.view_of(), 0i32, "", no_ov.view_of(), cfg))?
     assert pll_near(cp_def.graph.consts.sun_path_rotation, 0.0f32, 0.0001f32)
     assert pll_near(cp_def.meta.sun_path_rotation, 0.0f32, 0.0001f32)
 
     let ov_20: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
     ov_20.push(glsl.OptionOverride.set("SUN_ANGLE", "20"))
-    let cp_20: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack("Sun", "Sun.zip", raw.view_of(), 0i32, "", ov_20.view_of(), cfg))?
+    let cp_20: CompiledZipPack = pl_compiled(compile_zip_pack("Sun", "Sun.zip", raw.view_of(), 0i32, "", ov_20.view_of(), cfg))?
     assert pll_near(cp_20.graph.consts.sun_path_rotation, 20.0f32, 0.0001f32)
-
-    let g_direct: glsl.CompiledPassGraph = match glsl.compile_shaderpack_zip(raw.view_of(), 0i32, "", ov_20.view_of()) {
-        .Ok(g) => move g,
-        .Err(_) => { assert false; return },
-    }
-    assert pll_near(g_direct.consts.sun_path_rotation, 20.0f32, 0.0001f32)
-
-    let ov_s4: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
-    ov_s4.push(glsl.OptionOverride.set("SHADER_STYLE", "4"))
-    let g_s4: glsl.CompiledPassGraph = match glsl.compile_shaderpack_zip(raw.view_of(), 0i32, "", ov_s4.view_of()) {
-        .Ok(g) => move g,
-        .Err(_) => { assert false; return },
-    }
-    assert pll_near(g_s4.consts.sun_path_rotation, -40.0f32, 0.0001f32)
 }
 
 priv fn pll_build_composite_rt3_zip(version_line: str, comp_body: str) -> Vec<u8> {
@@ -1183,7 +1169,7 @@ priv fn pll_build_composite_rt3_zip(version_line: str, comp_body: str) -> Vec<u8
     w.finish()
 }
 
-priv fn pll_assert_composite_rt3(cp: gpu.CompiledZipPack, expect_rt3: bool) {
+priv fn pll_assert_composite_rt3(cp: CompiledZipPack, expect_rt3: bool) {
     let idx: u64 = match cp.graph.find_exact_pass("composite") {
         .Some(i) => i.to_u64(),
         .None => { assert false; return },
@@ -1206,44 +1192,44 @@ test "compile_zip_pack_with_env handles bitwise #if, __VERSION__, and comment-pr
     let rt3: str = pll_block_comment("RENDERTARGETS: 3")
     let fmt3: str = pll_block_comment("const int colortex3Format = RGBA16F;")
     let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
-    let cfg_330: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.default_330()
-    let cfg_410: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.macos_410()
+    let cfg_330: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let cfg_410: CoreUpgradeConfig = CoreUpgradeConfig.macos_410()
 
     // 1. Bitwise AND in GLSL #if preserves RENDERTARGETS: 3 and RGBA16F.
     let bit_zip: Vec<u8> = pll_build_composite_rt3_zip(
         "#version 330 core",
         "#if (3 & 1) != 0\n${rt3}\n${fmt3}\n#endif",
     )
-    let cp_bit: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env("Bit", "Bit.zip", bit_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None))?
+    let cp_bit: CompiledZipPack = pl_compiled(compile_zip_pack_with_env("Bit", "Bit.zip", bit_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None))?
     pll_assert_composite_rt3(cp_bit, true)
 
     // 2. __VERSION__ is seeded with the effective GLSL Core version in both scans.
     let v_env: Map<str, str> = Map.new<str, str>()
-    gpu.pl_seed_builtin_pp_macros_with_env(mut v_env, 330u16, 12101u32, .None)
+    pl_seed_builtin_pp_macros_with_env(mut v_env, 330u16, 12101u32, .None)
     assert v_env.get_cloned_str("__VERSION__") == .Some("330")
     let v_hi: Map<str, str> = Map.new<str, str>()
-    gpu.pl_seed_builtin_pp_macros_with_env(mut v_hi, 500u16, 12101u32, .None)
+    pl_seed_builtin_pp_macros_with_env(mut v_hi, 500u16, 12101u32, .None)
     assert v_hi.get_cloned_str("__VERSION__") == .Some("410")
     let v_keep: Map<str, str> = Map.new<str, str>()
     v_keep.insert("__VERSION__", "420")
-    gpu.pl_seed_builtin_pp_macros_with_env(mut v_keep, 330u16, 12101u32, .None)
+    pl_seed_builtin_pp_macros_with_env(mut v_keep, 330u16, 12101u32, .None)
     assert v_keep.get_cloned_str("__VERSION__") == .Some("420")
 
     let v330_zip: Vec<u8> = pll_build_composite_rt3_zip(
         "#version 330 core",
         "#if __VERSION__ >= 330\n${rt3}\n${fmt3}\n#endif",
     )
-    let cp_v330: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env("V330", "V330.zip", v330_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None))?
+    let cp_v330: CompiledZipPack = pl_compiled(compile_zip_pack_with_env("V330", "V330.zip", v330_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None))?
     pll_assert_composite_rt3(cp_v330, true)
 
     let v410_zip: Vec<u8> = pll_build_composite_rt3_zip(
         "#version 430 core",
         "#if __VERSION__ >= 410\n${rt3}\n${fmt3}\n#endif",
     )
-    let cp_down: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env("VDown", "VDown.zip", v410_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None))?
+    let cp_down: CompiledZipPack = pl_compiled(compile_zip_pack_with_env("VDown", "VDown.zip", v410_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None))?
     pll_assert_composite_rt3(cp_down, false)
 
-    let cp_up: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env("VUp", "VUp.zip", v410_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_410, 12101u32, .Mac))?
+    let cp_up: CompiledZipPack = pl_compiled(compile_zip_pack_with_env("VUp", "VUp.zip", v410_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_410, 12101u32, .Mac))?
     pll_assert_composite_rt3(cp_up, true)
 
     // 3. Single-line and multiline block comments before #endif close #if 0 properly.
@@ -1252,7 +1238,7 @@ test "compile_zip_pack_with_env handles bitwise #if, __VERSION__, and comment-pr
         "#version 330 core",
         "#if 0\n${disabled} #endif\n${rt3}\n${fmt3}",
     )
-    let cp_cmt: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env("Cmt", "Cmt.zip", cmt_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None))?
+    let cp_cmt: CompiledZipPack = pl_compiled(compile_zip_pack_with_env("Cmt", "Cmt.zip", cmt_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None))?
     pll_assert_composite_rt3(cp_cmt, true)
 
     let multi_body: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -1267,7 +1253,7 @@ test "compile_zip_pack_with_env handles bitwise #if, __VERSION__, and comment-pr
     multi_body.push_str("\n")
     multi_body.push_str(fmt3)
     let mcmt_zip: Vec<u8> = pll_build_composite_rt3_zip("#version 330 core", std.text.from_utf8_lossy(multi_body.view_of()))
-    let cp_mcmt: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env("MCmt", "MCmt.zip", mcmt_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None))?
+    let cp_mcmt: CompiledZipPack = pl_compiled(compile_zip_pack_with_env("MCmt", "MCmt.zip", mcmt_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None))?
     pll_assert_composite_rt3(cp_mcmt, true)
 
     // 4. Unsupported #if expression fails cleanly with a diagnostic both with and without const.
@@ -1275,7 +1261,7 @@ test "compile_zip_pack_with_env handles bitwise #if, __VERSION__, and comment-pr
         "#version 330 core",
         "#if 1 ? 2 : 3\n${rt3}\n${fmt3}\n#endif",
     )
-    match gpu.compile_zip_pack_with_env("BadC", "BadC.zip", bad_const_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None) {
+    match compile_zip_pack_with_env("BadC", "BadC.zip", bad_const_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None) {
         .Ok(_) => assert false,
         .Err(diag) => {
             assert diag.file == "shaders/composite.fsh"
@@ -1288,7 +1274,7 @@ test "compile_zip_pack_with_env handles bitwise #if, __VERSION__, and comment-pr
         "#version 330 core",
         "#if 1 ? 2 : 3\n${rt3}\n#endif",
     )
-    match gpu.compile_zip_pack_with_env("BadRT", "BadRT.zip", bad_rt_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None) {
+    match compile_zip_pack_with_env("BadRT", "BadRT.zip", bad_rt_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None) {
         .Ok(_) => assert false,
         .Err(diag) => {
             assert diag.stage == ""
@@ -1312,7 +1298,7 @@ test "compile_zip_pack_with_env handles bitwise #if, __VERSION__, and comment-pr
     pll_add_text(mut gw, "shaders/final.vsh", g_vsh)
     pll_add_text(mut gw, "shaders/final.fsh", g_fsh)
     let bad_geom_zip: Vec<u8> = gw.finish()
-    match gpu.compile_zip_pack_with_env("BadGeom", "BadGeom.zip", bad_geom_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None) {
+    match compile_zip_pack_with_env("BadGeom", "BadGeom.zip", bad_geom_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None) {
         .Ok(_) => assert false,
         .Err(diag) => {
             assert diag.file == "shaders/lib/bad_geom.glsl"
@@ -1326,6 +1312,6 @@ test "compile_zip_pack_with_env handles bitwise #if, __VERSION__, and comment-pr
         "#version 330 core",
         "#define SUM 1+2\n#if SUM * 3 == 7\n${rt3}\n${fmt3}\n#endif",
     )
-    let cp_prec: gpu.CompiledZipPack = pl_compiled(gpu.compile_zip_pack_with_env("Prec", "Prec.zip", prec_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None))?
+    let cp_prec: CompiledZipPack = pl_compiled(compile_zip_pack_with_env("Prec", "Prec.zip", prec_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None))?
     pll_assert_composite_rt3(cp_prec, true)
 }

@@ -1041,3 +1041,41 @@ test "pass_graph extracts ambientOcclusionLevel from active #if branch across in
     }
     assert pgt_near(g_unset.consts.ambient_occlusion_level, 1.0f32, 0.0001f32)
 }
+
+test "compile_shaderpack_zip selects the active branch of a multi-branch #if const float sunPathRotation" {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_str("#define SHADER_STYLE 1 //[1 4]\n")
+    body.push_str("#define SUN_ANGLE -1 //[-1 0 20 -60]\n")
+    body.push_str("#if SUN_ANGLE == -1\n")
+    body.push_str("    #if SHADER_STYLE == 1\n")
+    body.push_str("        const float sunPathRotation = 0.0;\n")
+    body.push_str("    #elif SHADER_STYLE == 4\n")
+    body.push_str("        const float sunPathRotation = -40.0;\n")
+    body.push_str("    #endif\n")
+    body.push_str("#elif SUN_ANGLE == 20\n")
+    body.push_str("    const float sunPathRotation = 20.0;\n")
+    body.push_str("#elif SUN_ANGLE == -60\n")
+    body.push_str("    const float sunPathRotation = -60.0;\n")
+    body.push_str("#endif\n")
+    let vsh: [u8] = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let fsh: str = "#version 120\n${bytes_buf_to_str(body)}\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+    let fsh_raw: [u8] = fsh
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    try {
+        w.add_file("shaders/gbuffers_terrain.vsh", vsh, false)?
+        w.add_file("shaders/gbuffers_terrain.fsh", fsh_raw, false)?
+    } catch {
+        _e => assert false,
+    }
+    let raw: Vec<u8> = w.finish()
+
+    let ov_20: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    ov_20.push(OptionOverride.set("SUN_ANGLE", "20"))
+    let g_20: CompiledPassGraph = pgt_graph(compile_shaderpack_zip(raw.view_of(), 0i32, "", ov_20.view_of()))?
+    assert pgt_near(g_20.consts.sun_path_rotation, 20.0f32, 0.0001f32)
+
+    let ov_s4: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    ov_s4.push(OptionOverride.set("SHADER_STYLE", "4"))
+    let g_s4: CompiledPassGraph = pgt_graph(compile_shaderpack_zip(raw.view_of(), 0i32, "", ov_s4.view_of()))?
+    assert pgt_near(g_s4.consts.sun_path_rotation, -40.0f32, 0.0001f32)
+}
