@@ -4,8 +4,7 @@ namespace world_mirror
 // Energy (FE), and Chemicals keyed by `(dim, x, y, z, face, domain)` and
 // owned by `owner_mod_slot: u16`.
 //
-// Enables independent Tier-6 `.bmod` modules (such as LaserIO, Ender IO, RS2,
-// and Mekanism) plus vanilla hoppers (via `CMD_PORT_MIRROR_SYNC`) to exchange
+// Enables independent Tier-6 `.bmod` modules plus vanilla hoppers (via `CMD_PORT_MIRROR_SYNC`) to exchange
 // resources with zero cross-mod compile-time dependencies, strict domain and
 // `meta_id` isolation, atomic simulate-before-commit transfers, clean
 // `unregister_mod` hot-reload eviction, and zero-allocation steady-state hot

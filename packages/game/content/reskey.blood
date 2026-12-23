@@ -2,8 +2,8 @@ namespace content
 
 // Single canonical cross-mod resource identity contract (`PM-11`).
 //
-// Replaces ad-hoc 28-bit ID folding and per-mod sequential IDs across `host`,
-// `jei`, `laserio`, `mekanism`, `enderio`, and `refinedstorage` with one
+// Replaces ad-hoc 28-bit ID folding and per-mod sequential IDs across `host`
+// and all mods with one
 // `(kind, id_hash)` pair where `id_hash = xxh64("namespace:path", 0)` and bare
 // paths normalize to `"minecraft:<path>"`.
 //
@@ -90,7 +90,7 @@ pub fn canonical_item_hash(ns: str, path: str) -> u64 {
 ///
 /// Bare identifiers without `:` (for example `"iron_ingot"`) and leading-colon identifiers
 /// (for example `":iron_ingot"`) normalize to `"minecraft:<path>"`. Identifiers with a
-/// non-empty namespace prefix (for example `"mekanism:ingot_osmium"`) are hashed verbatim.
+/// non-empty namespace prefix (for example `"examplemod:ingot_tin"`) are hashed verbatim.
 /// Returns `0` for an empty string or an identifier with an empty path after `:`.
 ///
 /// Performs zero heap allocations when `raw` already contains a namespace or when the
@@ -197,8 +197,8 @@ pub fn canonical_key_hash(key: CanonicalKey) -> u64 {
 /// Folds a full 64-bit `id_hash` into the single canonical non-zero 28-bit ID (`1..=0x0FFF_FFFF`)
 /// used when bridging into packed `resource.ResourceKey` bits.
 ///
-/// Matches the `(h ^ (h >> 28)) & 0x0FFF_FFFF` fold (mapping `0` to `1`) so `jei`, `laserio`,
-/// `mekanism`, `enderio`, and `refinedstorage` produce identical 28-bit bridge IDs.
+/// Matches the `(h ^ (h >> 28)) & 0x0FFF_FFFF` fold (mapping `0` to `1`) so all mods produce
+/// identical 28-bit bridge IDs.
 pub fn canonical_fold_id28(hash: u64) -> u32 {
     let raw: u32 = ((hash ^ (hash >> 28u64)) & RK_RES_ID_MASK).to_u32()
     if raw == 0u32 { 1u32 } else { raw }

@@ -341,11 +341,6 @@ test "compat notice path filtering binary skip wrapper strip and plural loot_tab
 }
 
 test "compat softens non-minecraft tag entries to optional across namespaces and preserves vanilla" {
-    assert is_minecraft_tag_path("data/minecraft/tags/block/sand.json")
-    assert is_minecraft_tag_path("data/minecraft/TAGS/item/planks.JSON")
-    assert !is_minecraft_tag_path("data/enderio/tags/block/sand.json")
-    assert !is_minecraft_tag_path("data/minecraft/tags/.json")
-
     assert is_non_vanilla_tag_ref("enderio:painted_sand")
     assert is_non_vanilla_tag_ref("#c:bricks")
     assert !is_non_vanilla_tag_ref("minecraft:sand")
@@ -467,15 +462,6 @@ test "compat softens non-minecraft tag entries to optional across namespaces and
     }
     match pack.lookup_asset(r21, "data/enderio/tags/block/glass.json") {
         .Some(v) => assert std.bytes.eq(v, "{\"values\":[{\"id\":\"enderio:clear_glass\",\"required\":false},{\"id\":\"#c:glass_blocks\",\"required\":false},{\"id\":\"other:opt\",\"required\":false}]}"),
-        .None => assert false,
-    }
-
-    // Legacy untargeted `compile_archive_to_clot` also softens `data/minecraft/tags/**/*.json`.
-    let wl: zip.ZipWriter = zip.ZipWriter.new()
-    wl.add_file("data/minecraft/tags/block/sand.json", "{\"values\":[\"enderio:painted_sand\"]}", false)?
-    let out_leg: ImportOutput = compile_archive_to_clot(.LaserIo, wl.finish().view_of(), 64u32, 16u32, 65536u64)?
-    match pack.lookup_asset(out_leg.clot_bytes.view_of(), "data/minecraft/tags/block/sand.json") {
-        .Some(v) => assert std.bytes.eq(v, "{\"values\":[{\"id\":\"enderio:painted_sand\",\"required\":false}]}"),
         .None => assert false,
     }
 }

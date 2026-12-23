@@ -4,7 +4,7 @@ namespace theme
 // centering, and exact integer progress-bar clipping helpers (Tier 0, caps: []).
 //
 // Replaces per-mod duplicated screen/sprite coordinate tables across ported
-// container screens (such as Ender IO, Mekanism, Refined Storage, and JEI).
+// container screens.
 // All steady-state lookup and geometry helpers execute with zero heap allocations.
 
 /// Canonical static layout descriptor for a single container or mod GUI screen.

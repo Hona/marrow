@@ -956,19 +956,18 @@ pub fn inspect_archive_with_policy(
     max_total_uncomp: u64,
 ) -> ImportReport fails { zip.ZipError } {
     let arch: zip.ZipArchive = zip.open_zip(zip_bytes, max_entries, max_total_uncomp)?
-    let plan: ImportPlan = plan_open_archive_with_policy(policy, zip_bytes, arch)
+    let plan: ImportPlan = plan_open_archive(policy, zip_bytes, arch)
     plan.report
 }
 
 /// Compiles allowed runtime assets from `zip_bytes` into a deterministic,
 /// BLAKE3-256-verified `.clot` image driven by a declarative `ImportPolicy`.
 ///
-/// Reuses the same planning, deduplication, tag/lang merge, atlas packing,
+/// Runs planning, deduplication, tag/lang merge, atlas packing,
 /// optional `26.1` recipe normalization and `marrow_recipe/` remapping (enabled
 /// when `policy.normalize_recipes_26` is `true` or `mc_version` targets `26.1+`),
 /// optional `1.21.4+` / `26.1+` client item synthesis (enabled when `policy.synthesize_26_items` is `true` or `mc_version` targets `1.21.4+`),
-/// and localization pipeline as `compile_archive_to_clot_for_mc`, without
-/// referencing `UpstreamKind`.
+/// and localization.
 pub fn compile_archive_with_policy(
     policy: ImportPolicy,
     mc_version: str,
@@ -978,7 +977,7 @@ pub fn compile_archive_with_policy(
     max_total_uncomp: u64,
 ) -> ImportOutput fails { zip.ZipError } {
     let arch: zip.ZipArchive = zip.open_zip(zip_bytes, max_entries, max_total_uncomp)?
-    let plan: ImportPlan = plan_open_archive_with_policy(policy, zip_bytes, arch)
+    let plan: ImportPlan = plan_open_archive(policy, zip_bytes, arch)
     let resolved_sha: str = policy_sha_for_mc(policy, mc_version)
     let body: CompiledBody = compile_planned_body(
         arch,
@@ -997,7 +996,7 @@ pub fn compile_archive_with_policy(
         body.report.included_total,
         body.report.excluded_count,
     )
-    let prefix_len: u64 = detect_wrapper_prefix_len_with_policy(policy, zip_bytes, arch)
+    let prefix_len: u64 = detect_wrapper_prefix_len(policy, zip_bytes, arch)
     let license_md: str = append_single_archive_notices(zip_bytes, arch, prefix_len, move base_license)
     finalize_compiled_clot(move body, move license_md)
 }

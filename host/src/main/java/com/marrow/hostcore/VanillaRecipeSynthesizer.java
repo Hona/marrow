@@ -58,16 +58,6 @@ public final class VanillaRecipeSynthesizer {
     private static final String TYPE_CRAFTING_SHAPED = "minecraft:crafting_shaped";
     private static final String TYPE_CRAFTING_SHAPELESS = "minecraft:crafting_shapeless";
 
-    private static final String TYPE_MEK_DATA = "mekanism:mek_data";
-    private static final String TYPE_EIO_SHAPED_ENTITY = "enderio:shaped_entity_storage";
-    private static final String TYPE_LASERIO_CARDCLEAR = "laserio:cardclear";
-    private static final String TYPE_RS_RECOLORING = "refinedstorage:recoloring";
-    private static final String TYPE_RS_DISK_UPGRADE = "refinedstorage:storage_disk_upgrade";
-    private static final String TYPE_RS_BLOCK_UPGRADE = "refinedstorage:storage_block_upgrade";
-    private static final String TYPE_RS_FLUID_DISK_UPGRADE = "refinedstorage:fluid_storage_disk_upgrade";
-    private static final String TYPE_RS_FLUID_BLOCK_UPGRADE = "refinedstorage:fluid_storage_block_upgrade";
-    private static final String TYPE_RS_ENCHANTED_UPGRADE = "refinedstorage:upgrade_with_enchanted_book";
-
     private static final String COMP_CUSTOM_MODEL_DATA = "minecraft:custom_model_data";
     private static final String COMP_CUSTOM_DATA = "minecraft:custom_data";
     private static final String COMP_GLINT_OVERRIDE = "minecraft:enchantment_glint_override";
@@ -86,16 +76,7 @@ public final class VanillaRecipeSynthesizer {
     );
 
     private static final Set<String> SUPPORTED_LOADED_MODS = Collections.unmodifiableSet(
-        new HashSet<String>(Arrays.asList(
-            "minecraft",
-            "marrow",
-            "jei",
-            "laserio",
-            "refinedstorage",
-            "enderio",
-            "mekanism",
-            "mekanismgenerators"
-        ))
+        new HashSet<String>(Arrays.asList("minecraft", "marrow"))
     );
 
     private VanillaRecipeSynthesizer() {
@@ -106,7 +87,7 @@ public final class VanillaRecipeSynthesizer {
      * custom-serializer recipe file.
      *
      * @param path      pack-relative entry path (for example
-     *                  {@code data/mekanism/recipe/atomic_disassembler.json})
+     *                  {@code data/examplemod/recipe/drill.json})
      * @param rawJson   raw UTF-8 recipe JSON bytes
      * @param mcVersion target Minecraft version code from {@link HostAbi}
      * @return UTF-8 bytes of a valid {@code minecraft:crafting_shaped} or
@@ -132,39 +113,10 @@ public final class VanillaRecipeSynthesizer {
         if (!evaluateRootConditions(root)) {
             return null;
         }
-        String type = normalizeResourceId(root.getString("type"));
-        if (type == null) {
-            return null;
-        }
-        // All currently known custom crafting serializers require runtime state
-        // transfer, custom remainders, or component-aware ingredient matching.
-        // Reject them rather than emitting lossy or ambiguous fixed recipes.
-        if (requiresRuntimeAssembly(type)) {
-            return null;
-        }
+        // A custom crafting serializer may transfer runtime state, return custom remainders, or
+        // match components. Nothing in the JSON says it does not, so no type becomes a fixed
+        // recipe: that would lose items or accept the wrong ones.
         return null;
-    }
-
-    private static boolean requiresRuntimeAssembly(String type) {
-        // Storage upgrades transfer the storage link and return the replaced part in remainders.
-        if (TYPE_RS_DISK_UPGRADE.equals(type)
-            || TYPE_RS_BLOCK_UPGRADE.equals(type)
-            || TYPE_RS_FLUID_DISK_UPGRADE.equals(type)
-            || TYPE_RS_FLUID_BLOCK_UPGRADE.equals(type)) {
-            return true;
-        }
-        // Card clearing extracts the installed item in slot 0 and returns the modified card.
-        if (TYPE_LASERIO_CARDCLEAR.equals(type)) {
-            return true;
-        }
-        // Enchanted book upgrades share one 3x3 pattern and check exact enchantment and level.
-        if (TYPE_RS_ENCHANTED_UPGRADE.equals(type)) {
-            return true;
-        }
-        // Shaped/recoloring serializers transfer input inventories, souls, or block entity data.
-        return TYPE_MEK_DATA.equals(type)
-            || TYPE_EIO_SHAPED_ENTITY.equals(type)
-            || TYPE_RS_RECOLORING.equals(type);
     }
 
     private static boolean isModernRecipeVersion(int mcVersion) {
@@ -309,7 +261,7 @@ public final class VanillaRecipeSynthesizer {
             }
             return sawUnknown ? COND_UNKNOWN : COND_FALSE;
         }
-        // neoforge:tag_empty, mekanism:mod_version_loaded, and other runtime
+        // neoforge:tag_empty, a mod's own condition types, and other runtime
         // conditions cannot be proved statically without a live tag/version index.
         return COND_UNKNOWN;
     }

@@ -175,7 +175,7 @@ test "cli_bench_all_receipt_validation_and_honesty" {
 
     // Valid ab_receipt/1 document.
     let good_ab: str = "{\"schema_version\":\"marrow.ab_receipt/1\",\"generated_at\":\"2026-12-22T00:00:00Z\",\"status\":\"pending\",\"protocol\":{},\"arms\":[]}"
-    match validate_bench_receipt_json("vessel_ab_parity.json", good_ab) {
+    match validate_bench_receipt_json("ab_parity.json", good_ab) {
         .Ok(info) => assert info.receipt_type == "ab_parity",
         .Err(_) => assert false,
     }
@@ -269,7 +269,7 @@ test "cli_bench_all_strict_wiring_and_all_scenarios" {
         assert vrep.dir_exists
         assert vrep.errors.len() == 0u64
         assert vrep.ok
-        assert vrep.valid.len() >= 9u64
+        assert vrep.valid.len() >= 8u64
 
         // Parse and validate every JSON file in tests/e2e/scenarios/.
         if true {
@@ -278,7 +278,7 @@ test "cli_bench_all_strict_wiring_and_all_scenarios" {
             let rec_count: u64 = 0u64
             let seen_1710: bool = false
             let seen_2612: bool = false
-            let seen_all17: bool = false
+            let seen_shaders: bool = false
             let ni: u64 = 0u64
             while ni < names.len() {
                 let nm: str = names[ni].clone()
@@ -307,10 +307,10 @@ test "cli_bench_all_strict_wiring_and_all_scenarios" {
                                     si += 1u64
                                 }
                                 assert total_frames > 0u64
-                                if nm == "all17_creative_factory_record.json" {
-                                    seen_all17 = true
+                                if nm == "shaders_showcase_record.json" {
+                                    seen_shaders = true
                                     assert fps == 30u32
-                                    assert total_frames == 180u64
+                                    assert total_frames == 270u64
                                     assert txt.contains("BSL_v10.1.1.zip")
                                     assert txt.contains("MC_FONT_MISSING")
                                     assert txt.contains("MC_FONT_NOT_LOADED")
@@ -342,18 +342,18 @@ test "cli_bench_all_strict_wiring_and_all_scenarios" {
                 }
                 ni += 1u64
             }
-            assert e2e_count == 8u64
-            assert rec_count == 4u64
-            assert seen_1710 && seen_2612 && seen_all17
+            assert e2e_count == 5u64
+            assert rec_count == 1u64
+            assert seen_1710 && seen_2612 && seen_shaders
 
-            // Verify HEAD cmd_e2e directory scan skips *_record.json and validates all 8 E2E specs.
+            // Verify HEAD cmd_e2e directory scan skips *_record.json and validates all 5 E2E specs.
             let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
             defer { std.sync.Shared.release_mutex(move cap) }
             provide { BaCaptureStdio(cap) } {
                 let rc: i32 = cmd_e2e(["e2e", "--dir", scenarios_dir, "--validate", "--json"])
                 let out: str = ba_test_take(cap)
                 assert rc == 0i32
-                assert out.contains("\"total_scenarios\":8")
+                assert out.contains("\"total_scenarios\":5")
                 assert out.contains("\"failed\":0")
             }
         }

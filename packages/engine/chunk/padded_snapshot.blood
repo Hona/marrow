@@ -6,8 +6,8 @@ namespace chunk
 // Converts flat little-endian `16x16x16` block-state buffers (`YZX` order matching
 // `section_idx`), `16x16` neighbor border slices, and Minecraft 1.16+ non-spanning
 // `SimpleBitStorage` paletted `u64` arrays into `PaddedSection` and the shared
-// `64`-word `[u64]` opaque bitset consumed by `perf_terrain.compute_section_visibility`
-// and `entitycull.OpacityGrid.load_section`.
+// `64`-word `[u64]` opaque bitset used for occlusion culling (voxel `idx` is bit
+// `idx & 63` of word `idx >> 6`).
 
 /// Byte length of one unpacked `16x16x16` section of little-endian `u16` state IDs (`4,096 * 2`).
 pub const SNAPSHOT_SECTION_BYTES: u64 = 8192u64
@@ -383,10 +383,9 @@ pub fn decode_paletted_longs(
 ///
 /// Bit `idx & 63` of `out_64[idx >> 6]` is set when `src_4096[idx]` is in range of
 /// `state_flags`, lacks `BLOCK_AIR`, and has both `BLOCK_OPAQUE` and `BLOCK_FULL_CUBE`
-/// set (matching `perf_terrain.compute_section_visibility` and
-/// `entitycull.OpacityGrid.load_section`). Out-of-range state IDs are treated as
-/// non-opaque. All `64` words of `out_64` are overwritten on success (zeroed when
-/// `state_flags` is empty). Returns `0` without mutating `out_64` when
+/// set. Out-of-range state IDs are treated as non-opaque. All `64` words of `out_64`
+/// are overwritten on success (zeroed when `state_flags` is empty). Returns `0`
+/// without mutating `out_64` when
 /// `src_4096.len() < 4,096` or `out_64.len() < SNAPSHOT_OPAQUE_WORDS`.
 pub fn extract_opaque_bitset(src_4096: [u16], state_flags: [u8], mut out_64: [u64]) -> u32 {
     if src_4096.len() < PS_SECTION_VOL || out_64.len() < SNAPSHOT_OPAQUE_WORDS {

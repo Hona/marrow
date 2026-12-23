@@ -490,7 +490,7 @@ pub struct ThemeIndexEntry {
 /// One `screen_id -> theme_id` entry parsed from `marrow_themes.json` or stored in `ThemeRegistry`.
 @derive(Eq)
 pub struct ScreenThemeEntry {
-    /// Mod screen identifier (for example `"mekanism:crusher"`).
+    /// Mod screen identifier (for example `"examplemod:crusher"`).
     pub screen: str,
     /// Theme identifier assigned to `screen`.
     pub theme_id: str,

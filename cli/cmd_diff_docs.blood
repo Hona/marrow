@@ -1786,7 +1786,7 @@ pub fn doc_package_summary(pkg: str) -> str {
     else if pkg == "bot" { "Cancellable, timeout-bounded headless player controller (goto, look, dig, interact, events)." }
     else if pkg == "video" { "Async PBO ring, realtime/fixed-step pacing, lossless .mvid RLE codec, and ffmpeg argv builder." }
     else if pkg == "launcher" { "Standalone vanilla Minecraft metadata parser, safe native extractor, and PNG snapshot diff." }
-    else if pkg == "importer" { "License-audited upstream asset compiler (Mekanism, Ender IO, Refined Storage, JEI -> .clot)." }
+    else if pkg == "importer" { "License-audited compiler from an upstream mod archive to .clot, ruled by the mod's import.bcfg." }
     else if pkg == "math" { "V2/V3/V4/M4 math, frustum culling, and HDR tonemap helpers." }
     else if pkg == "image" { "Pure-Blood 5-filter PNG decoder and stored-DEFLATE PNG encoder." }
     else if pkg == "gpu" { "OpenGL program cache, FBO/MRT routing, 6-mip Kawase bloom, and PBO screenshots." }
@@ -1799,10 +1799,6 @@ pub fn doc_package_summary(pkg: str) -> str {
     else if pkg == "kit_vanilla" { "Official shareable Minecraft-native light/dark UI kit for containers and machine screens." }
     else if pkg == "kit_studio" { "Official dark-slate Minecraft-native UI kit for developer tools, overlays, and inspectors." }
     else if pkg == "bloodstream" { "Flagship standalone Tier A shader engine mod with instant-swap built-in presets." }
-    else if pkg == "jei" { "Unofficial Marrow port inspired by JustEnoughItems: ingredient index, recipes, and bookmarks." }
-    else if pkg == "refinedstorage" { "Unofficial Marrow port inspired by Refined Storage: grid views, networks, and logistics." }
-    else if pkg == "enderio" { "Unofficial Marrow port inspired by Ender IO: machines, capacitors, conduits, and obelisks." }
-    else if pkg == "mekanism" { "Unofficial Marrow port inspired by Mekanism: processing, upgrades, and thermal machines." }
     else if pkg == "laserio" { "Unofficial Marrow port inspired by LaserIO: card-driven logistics nodes and 3D laser beams." }
     else if pkg == "ember" { "Flagship tutorial and showcase mod combining declarative content, weapons, and worldgen." }
     else if pkg == "showcase" { "Interactive Minecraft-native UI kit and widget showcase mod built on kit_vanilla and kit_studio." }
@@ -3700,7 +3696,7 @@ test "docs_all_workspace_packages_have_summaries" {
             .None => { assert false; return },
         }
         let members: Vec<str> = doc_parse_workspace_members(ws_src)
-        assert members.len() == 84u64
+        assert members.len() == 80u64
         let i: u64 = 0u64
         while i < members.len() {
             let m: str = members[i].clone()

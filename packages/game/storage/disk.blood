@@ -65,7 +65,7 @@ pub const DISK_FLUID_4096K: i64 = 4_096_000i64 * 81i64
 /// Creative disk capacity (`resource.I64_MAX`).
 pub const DISK_CREATIVE: i64 = resource.I64_MAX
 
-/// Sentinel `max_types` value allowing unlimited distinct resource keys (Refined Storage default).
+/// Sentinel `max_types` value allowing unlimited distinct resource keys (the default).
 pub const MAX_TYPES_UNLIMITED: u32 = 0u32
 
 /// Optional cell-style `max_types` cap limiting a disk to `63` distinct resource keys.

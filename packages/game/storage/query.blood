@@ -7,7 +7,7 @@ namespace storage
 // - `|` splits OR clauses (with or without surrounding spaces).
 // - Whitespace splits AND terms inside each clause.
 // - Leading `-` negates a term (for example `-tin`, `-@minecraft`, `-#ores`).
-// - Sigils select the target field (aligned with JEI `19.64.0.455`):
+// - Sigils select the target field, as players know them from recipe viewers:
 //   - `@mod`          -> `GridEntry.mod_id` (and display name / initials via `matches_mod_query`)
 //   - `#tag`          -> any tag in `GridEntry.tags`
 //   - `$tooltip`      -> `GridEntry.tooltip`
@@ -18,10 +18,10 @@ namespace storage
 // - Optional `"..."` after optional `-` and sigil preserves internal spaces (supports `\"` and `\\`).
 // - Empty clauses and empty/whitespace-only queries match every entry.
 
-/// Hard upper bound on OR clauses parsed into one `GridQuery` (matches `jei.MAX_EXT_QUERY_CLAUSES`).
+/// Hard upper bound on OR clauses parsed into one `GridQuery`.
 pub const MAX_QUERY_CLAUSES: u32 = 64u32
 
-/// Hard upper bound on AND terms parsed into one `QueryClause` (matches `jei.MAX_EXT_QUERY_TERMS`).
+/// Hard upper bound on AND terms parsed into one `QueryClause`.
 pub const MAX_QUERY_TERMS: u32 = 64u32
 
 /// Target metadata field inspected by a `QueryTerm`.
@@ -131,7 +131,7 @@ priv fn bytes_to_owned_str(b: std.bytes.Bytes) -> str {
     }
 }
 
-/// Parses a JEI-aligned grid search string such as `"@mekanism #ingots -tin | diamond"` into a
+/// Parses a grid search string such as `"@examplemod #ingots -tin | diamond"` into a
 /// `GridQuery`.
 pub fn parse_query(input: str) -> GridQuery {
     let raw: [u8] = input
@@ -296,8 +296,8 @@ priv fn is_ascii_alnum_byte(b: u8) -> bool {
 
 /// Returns `true` when `needle` (non-empty alphanumeric abbreviation) matches a prefix of the
 /// word-initial, CamelCase, and digit-boundary initials extracted from `haystack` (for example
-/// `"rs"` matches `"Refined Storage"`, `"eio"` matches `"Ender IO"`, `"lio"` matches `"LaserIO"`,
-/// and `"ae2"` matches `"Applied Energistics 2"`). Performs zero heap allocations.
+/// `"em"` matches `"Example Mod"`, `"eio"` matches `"ExampleIO"`, and `"em2"` matches
+/// `"Example Mod 2"`). Performs zero heap allocations.
 pub fn matches_mod_initials(haystack: str, needle: str) -> bool {
     let hb: [u8] = haystack
     let nb: [u8] = needle
@@ -361,7 +361,7 @@ pub fn matches_mod_query(mod_id: str, mod_name: str, needle: str) -> bool {
 
 /// Optional extended string metadata evaluated alongside `GridEntry` by `entry_matches_query_ext`.
 pub struct GridEntryMeta {
-    /// Human-readable owning mod display name (for example `"Refined Storage"`).
+    /// Human-readable owning mod display name (for example `"Example Mod"`).
     pub mod_name: str
     /// Creative tab identifier or title (matched by `%creative_tab`).
     pub creative_tab: str

@@ -2652,7 +2652,7 @@ pub fn Batch3D.beam_draw_batch(mut b: Batch3D, segments: [BeamSegment], additive
     }
 }
 
-/// Queues one world-space pixel-width analytical-AA line segment (for JEI F7/F9 overlays,
+/// Queues one world-space pixel-width analytical-AA line segment (for light-level and chunk-border overlays,
 /// selection cages, and gizmos; zero `glLineWidth` usage). Zero allocations when pre-sized.
 pub fn Batch3D.line_draw(
     mut b: Batch3D,
@@ -2694,7 +2694,7 @@ pub fn Batch3D.line_draw_box(
 }
 
 /// Queues the outer `16x16` chunk boundary cage and sub-chunk rings for `(chunk_x, chunk_z)`
-/// across `[min_y, max_y]` into the alpha-blended line queue (JEI F9). Zero allocations when pre-sized.
+/// across `[min_y, max_y]` into the alpha-blended line queue (chunk borders). Zero allocations when pre-sized.
 pub fn Batch3D.line_draw_chunk_border(
     mut b: Batch3D,
     chunk_x: i32,

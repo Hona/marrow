@@ -8,6 +8,8 @@ interface ModTile {
   readonly label: string;
   readonly license: string;
   readonly pkg?: string;
+  /** Repository under github.com/MarrowMC, for ports that do not live in Marrow itself. */
+  readonly repo?: string;
   readonly src: string;
   readonly alt: string;
   readonly videoSrc?: string;
@@ -29,7 +31,7 @@ const MOD_TILES: readonly ModTile[] = [
     id: "jei",
     label: "JEI",
     license: "MIT",
-    pkg: "jei",
+    repo: "jei",
     src: "/media/mod-jei-overlay.webp",
     alt: "JEI item index overlay beside the survival inventory on standalone vanilla 1.21.1",
   },
@@ -37,7 +39,7 @@ const MOD_TILES: readonly ModTile[] = [
     id: "enderio-smelter",
     label: "Ender IO · Alloy Smelter",
     license: "CC0",
-    pkg: "enderio",
+    repo: "enderio",
     src: "/media/mod-enderio-smelter.webp",
     alt: "Ender IO Alloy Smelter screen with energy bar and JEI overlay on standalone vanilla 1.21.1",
   },
@@ -52,7 +54,7 @@ const MOD_TILES: readonly ModTile[] = [
     id: "rs2-grid",
     label: "Refined Storage 2 · Grid",
     license: "MIT",
-    pkg: "refinedstorage",
+    repo: "refinedstorage",
     src: "/media/mod-rs2-grid.webp",
     alt: "Refined Storage 2 Grid screen with search input and stored items on standalone vanilla 1.21.1",
   },
@@ -67,7 +69,7 @@ const MOD_TILES: readonly ModTile[] = [
     id: "mekanism-heatgen",
     label: "Mekanism · Heat Generator",
     license: "MIT",
-    pkg: "mekanism",
+    repo: "mekanism",
     src: "/media/mod-mekanism-heatgen.webp",
     alt: "Mekanism Heat Generator screen outputting power on standalone vanilla 1.21.1",
   },
@@ -127,6 +129,20 @@ export function ModsShowcaseBeat() {
                       <span>API</span>
                       <IconArrowRight size={12} />
                     </Link>
+                  </>
+                )}
+                {tile.repo && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <a
+                      href={`https://github.com/MarrowMC/${tile.repo}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-link"
+                    >
+                      <span>Source</span>
+                      <IconArrowRight size={12} />
+                    </a>
                   </>
                 )}
               </span>

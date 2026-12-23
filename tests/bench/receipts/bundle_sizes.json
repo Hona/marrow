@@ -1,7 +1,7 @@
 {
   "schema_version": "marrow.receipt/1",
   "receipt_type": "bundle_sizes",
-  "status": "legacy_pre_vessel_prototype_placeholder",
+  "status": "legacy_prototype_placeholder",
   "comparable_to_iris_deferred_shadows": false,
   "harness_caveat": "Captured inside NeoForge + Sodium + ImmediatelyFast + FerriteCore + ModernFix comparing a 28-float post-process grading filter against full multi-pass Iris shaderpacks.",
   "generated_at": "2026-12-22T14:54:37.4370063Z",

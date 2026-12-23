@@ -13,7 +13,7 @@ namespace gpu
 //   `pitch = 30 deg`, `0.625` scale on a `[-1, 1]^3` cube) with vanilla
 //   directional shading (top `1.0`, east/west `0.8`, north/south `0.6`, bottom `0.5`)
 // - Bounded, deduplicated two-tier priority queue (`enqueue_visible` boosts currently
-//   scrolled JEI/container icons ahead of background work) with strict
+//   scrolled icons ahead of background work) with strict
 //   `MAX_BAKES_PER_FRAME = 4` pacing so a 5,000-item sidebar never hitches
 // - Deterministic `2x2` magenta/black missingno fallback when neither model nor
 //   sprite source exists (never silent transparent blank)
@@ -31,7 +31,7 @@ pub const ICON_BAKE_BYTES: u64 = 16_384u64
 pub const MAX_BAKES_PER_FRAME: u32 = 4u32
 
 /// Maximum number of pending deduplicated entries held in `IconBakeQueue`
-/// (covers a 5,000-item JEI sidebar with headroom while bounding memory).
+/// (covers a 5,000-item sidebar with headroom while bounding memory).
 pub const ICON_BAKE_QUEUE_MAX: u32 = 8192u32
 
 /// Hard upper bound on quads accepted when baking a single `MMDL` block model.
@@ -680,7 +680,7 @@ pub fn IconBakeQueue.pop_next(mut q: IconBakeQueue) -> Option<IconBakeRequest> {
 }
 
 /// Moves all currently visible entries to the front of the background band (useful
-/// when the user scrolls to a fresh JEI/container page before calling `enqueue_visible`).
+/// when the user scrolls to a fresh page before calling `enqueue_visible`).
 pub fn IconBakeQueue.demote_all_visible(mut q: IconBakeQueue) {
     if q.hi_head == IB_QUEUE_NONE {
         q.hi_len = 0u32
@@ -2177,7 +2177,7 @@ pub fn IconBaker.enqueue_visible(mut b: IconBaker, canonical_key: u64, job: Icon
 }
 
 /// Demotes all currently visible queued entries back to the front of the background
-/// band (call on scroll/page change before re-registering visible JEI/container icons).
+/// band (call on scroll/page change before re-registering visible icons).
 pub fn IconBaker.demote_visible(mut b: IconBaker) {
     b.queue.demote_all_visible()
 }
@@ -3381,7 +3381,7 @@ pub enum IconResolvedKind {
 pub struct IconEntryId {
     /// Canonical `xxh64("ns:id", 0)` key.
     pub key: u64,
-    /// Resource namespace (for example `"mekanism"`).
+    /// Resource namespace (for example `"examplemod"`).
     pub ns: str,
     /// Resource path without namespace or extension (for example `"ingot_osmium"`).
     pub id: str,
@@ -3425,7 +3425,7 @@ pub struct IconResolvedPlan {
 pub enum IconResolveStep {
     /// Caller should load raw UTF-8 JSON bytes for `path` (hash `path_hash`) and call `supply_asset`.
     NeedAsset {
-        /// Normalized VFS path (for example `"assets/mekanism/models/item/foo.json"`).
+        /// Normalized VFS path (for example `"assets/examplemod/models/item/foo.json"`).
         path: str,
         /// Precomputed `xxh64(path, 0)` hash matching `.clot` `SECT_ASSET_VFS`.
         path_hash: u64,
@@ -3731,7 +3731,7 @@ pub fn icon_normalize_res_loc(raw: str) -> str {
 }
 
 /// Converts a Minecraft model resource location (for example `"block/stone"` or
-/// `"mekanism:block/steel_casing"`) to its VFS path `"assets/<ns>/models/<path>.json"`.
+/// `"examplemod:block/casing"`) to its VFS path `"assets/<ns>/models/<path>.json"`.
 /// Strips an optional trailing `".json"` and returns `""` on empty, `.obj`, or unsafe paths.
 pub fn icon_res_loc_to_model_path(ref_id: str) -> str {
     let (ns, path): (str, str) = ib_split_res_loc(ref_id)
@@ -3752,7 +3752,7 @@ pub fn icon_res_loc_to_model_path(ref_id: str) -> str {
 }
 
 /// Converts a Minecraft texture resource location (for example `"item/diamond"` or
-/// `"mekanism:block/steel_casing"`) to its VFS path `"assets/<ns>/textures/<path>.png"`.
+/// `"examplemod:block/casing"`) to its VFS path `"assets/<ns>/textures/<path>.png"`.
 /// Strips an optional trailing `".png"` and returns `""` on empty, `#var`, or unsafe paths.
 pub fn icon_res_loc_to_texture_path(ref_id: str) -> str {
     let raw: [u8] = ref_id

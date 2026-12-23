@@ -2172,7 +2172,7 @@ priv struct FuseAssetStage {
     pub bin_payloads: Vec<Vec<u8>>
     /// Optional index into `bin_tags` aliased by `FOURCC_BMOD` (`-1` when absent).
     pub bmod_alias_idx: i64
-    /// Extra loaded mod ID hashes unlocked by imported companion addon JARs (such as `mekanismgenerators`).
+    /// Extra loaded mod ID hashes unlocked by imported companion addon JARs.
     pub extra_loaded_mods: Vec<u64>
     /// Count of external `.clot` images ingested.
     pub merged_clot_count: u64
@@ -5776,8 +5776,8 @@ test "cli_fuse_resolves_bare_sibling_manifest_ids_and_provides" {
         // Umbrella pack depending on bare sibling id in mods/*, bare id in examples/*,
         // transitive provides token in kits/*, and priority override (mods/* beats examples/*).
         assert fs_write_text(
-            pjoin(ws, "mods/badopt/marrow.blood"),
-            "Mod {\n    id: \"badopt\"\n    name: \"BadOpt\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+            pjoin(ws, "mods/leaf_mod/marrow.blood"),
+            "Mod {\n    id: \"leaf_mod\"\n    name: \"LeafMod\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
         )
         assert fs_write_text(
             pjoin(ws, "mods/dup_id/marrow.blood"),
@@ -5799,10 +5799,10 @@ test "cli_fuse_resolves_bare_sibling_manifest_ids_and_provides" {
             pjoin(ws, "packages/internal_only/marrow.blood"),
             "Library {\n    id: \"internal_only\"\n    name: \"Internal\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
         )
-        let umbrella_dir: str = pjoin(ws, "mods/vessel")
+        let umbrella_dir: str = pjoin(ws, "mods/umbrella")
         assert fs_write_text(
             pjoin(umbrella_dir, "marrow.blood"),
-            "Pack {\n    id: \"vessel\"\n    name: \"Vessel\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: [\"badopt\", \"probe\", \"dup_id\"]\n}\n",
+            "Pack {\n    id: \"umbrella\"\n    name: \"Umbrella\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: [\"leaf_mod\", \"probe\", \"dup_id\"]\n}\n",
         )
         let internal_user_dir: str = pjoin(ws, "mods/uses_internal")
         assert fs_write_text(
@@ -5812,9 +5812,9 @@ test "cli_fuse_resolves_bare_sibling_manifest_ids_and_provides" {
         ws_members.push("examples/dup_id")
         ws_members.push("examples/probe")
         ws_members.push("kits/custom_dir")
-        ws_members.push("mods/badopt")
+        ws_members.push("mods/leaf_mod")
         ws_members.push("mods/dup_id")
-        ws_members.push("mods/vessel")
+        ws_members.push("mods/umbrella")
         ws_members.push("mods/uses_internal")
         ws_members.push("packages/internal_only")
         assert write_workspace_blood(ws, ws_members)
@@ -5823,8 +5823,8 @@ test "cli_fuse_resolves_bare_sibling_manifest_ids_and_provides" {
         match assemble_compiled_clot_with_sdk(umbrella_dir, "1.21.1", ws, false, false, fake_bmod) {
             .Ok { value } => {
                 assert value.summary.mod_count == 5u64
-                assert value.summary.lock_text.contains("vessel")
-                assert value.summary.lock_text.contains("badopt")
+                assert value.summary.lock_text.contains("umbrella")
+                assert value.summary.lock_text.contains("leaf_mod")
                 assert value.summary.lock_text.contains("probe")
                 assert value.summary.lock_text.contains("marrow/kits/custom_dir")
                 assert value.summary.lock_text.contains("2.0.0")
@@ -5845,7 +5845,7 @@ test "cli_fuse_resolves_bare_sibling_manifest_ids_and_provides" {
         let direct_pack: str = pjoin(ws, "mods/direct_pack")
         assert fs_write_text(
             pjoin(direct_pack, "marrow.blood"),
-            "Pack {\n    id: \"direct_pack\"\n    name: \"DirectPack\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: [\"badopt\", \"plain_probe\", \"renamed_mod\"]\n}\n",
+            "Pack {\n    id: \"direct_pack\"\n    name: \"DirectPack\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: [\"leaf_mod\", \"plain_probe\", \"renamed_mod\"]\n}\n",
         )
         ws_members.push("examples/plain_probe")
         ws_members.push("mods/renamed_dir")
@@ -5854,7 +5854,7 @@ test "cli_fuse_resolves_bare_sibling_manifest_ids_and_provides" {
         let non_compile: FuseRunResult = fuse_mods_from_dir_with_sdk(direct_pack, ws, false, false)
         assert non_compile.summary.err.len() == 0u64
         assert non_compile.summary.mod_count == 4u64
-        assert non_compile.summary.lock_text.contains("badopt")
+        assert non_compile.summary.lock_text.contains("leaf_mod")
         assert non_compile.summary.lock_text.contains("plain_probe")
         assert non_compile.summary.lock_text.contains("renamed_mod")
 

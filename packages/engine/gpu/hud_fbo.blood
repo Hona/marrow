@@ -1,9 +1,8 @@
 namespace gpu
 
 // Offscreen `GL_RGBA8` framebuffer + `GL_DEPTH24_STENCIL8` renderbuffer target
-// and `#version 330 core` fullscreen-triangle composite pass backing
-// `mods/hudcache` (cached 2D HUD rendering across Minecraft `1.7.10`, `1.21.1`,
-// and `26.1.2`).
+// and `#version 330 core` fullscreen-triangle composite pass for cached 2D HUD
+// rendering across Minecraft `1.7.10`, `1.21.1`, and `26.1.2`.
 //
 // Safe on macOS OpenGL 4.1 Core and Windows/Linux OpenGL 3.3-4.6:
 // - Zero `layout(binding = N)` qualifiers (GL 4.2+)

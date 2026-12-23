@@ -156,7 +156,7 @@ pub fn region_camera_rel(
 }
 
 /// Computes the 7-bit visible facing bucket mask for section `(sx, sy, sz)` viewed from
-/// `(cam_x, cam_y, cam_z)` in `f64`, matching `perf_terrain.section_visible_face_mask`.
+/// `(cam_x, cam_y, cam_z)` in `f64` (bit `b` set when bucket `chunk.BAKED_BUCKET_*` `b` can face the camera).
 ///
 /// Always keeps `chunk.BAKED_BUCKET_UNASSIGNED` (bit `6`). Non-finite (`NaN`) camera
 /// coordinates fail open and keep the affected cardinal faces visible.

@@ -558,7 +558,7 @@ pub fn draw_relic_batch(
       },
       {
         type: "p",
-        text: "In Java modding, JEI scans your classpath for `@JeiPlugin`, registers mutable category classes, and delegates `[+]` grid filling to per-mod `IRecipeTransferHandler` callbacks. In Marrow, `mods/jei` (an unofficial clean-room port inspired by `mezz/JustEnoughItems`, MIT) reads flat CSR data from `craft.RecipeIndex` and `jei.JeiCatalog`, avoids your screen via `layout.ExclusionSet`, and executes `[+]` transfers atomically on the server.",
+        text: "In Java modding, JEI scans your classpath for `@JeiPlugin`, registers mutable category classes, and delegates `[+]` grid filling to per-mod `IRecipeTransferHandler` callbacks. In Marrow, [MarrowMC/jei](https://github.com/MarrowMC/jei) (an unofficial clean-room port inspired by `mezz/JustEnoughItems`, MIT) reads flat CSR data from `craft.RecipeIndex` and `jei.JeiCatalog`, avoids your screen via `layout.ExclusionSet`, and executes `[+]` transfers atomically on the server.",
       },
       { type: "h2", id: "jei-map", text: "1. Concept and API map" },
       {
@@ -833,7 +833,7 @@ pub fn search_and_save_profile(
     short: "Coming from Sodium & Iris",
     readTime: "6 min",
     summary:
-      "Replace the multi-mod Sodium, ImmediatelyFast, FerriteCore, ModernFix, Lithium, and Iris stack with two first-party Marrow packs: Vessel (10 modules, in active build) and Bloodstream (30 built-in native grading presets plus a clean-room OptiFine/Iris .zip GLSL compiler in active build).",
+      "Where the Sodium, ImmediatelyFast, FerriteCore, ModernFix, Lithium, and Iris stack maps to: Vessel for performance (its own repository, not bundled with Marrow) and Bloodstream for shaders (30 built-in native grading presets plus a clean-room OptiFine/Iris .zip GLSL compiler in active build).",
     blocks: [
       {
         type: "p",
@@ -841,74 +841,18 @@ pub fn search_and_save_profile(
       },
       {
         type: "p",
-        text: "A typical Java performance setup chains six to ten separate Mixin mods across mismatched licenses, plus Iris compiling a fresh `.vsh`/`.fsh` shader pipeline every time you swap packs. Marrow splits that job cleanly into **Vessel** (one umbrella pack bundling `10` MIT-clean modules, in active build) and **Bloodstream** (`Off` plus `30` built-in native grading presets driven by a single `#version 330 core` pass graph, paired with the `packages/core/glsl` compiler for external packs summarized below).",
+        text: "A typical Java performance setup chains six to ten separate Mixin mods across mismatched licenses, plus Iris compiling a fresh `.vsh`/`.fsh` shader pipeline every time you swap packs. Marrow splits that job cleanly into **Vessel** (performance mods, in [their own repository](https://github.com/MarrowMC/vessel)) and **Bloodstream** (`Off` plus `30` built-in native grading presets driven by a single `#version 330 core` pass graph, paired with the `packages/core/glsl` compiler for external packs summarized below).",
       },
       {
         type: "callout",
         tone: "status",
         title: "Honest current status",
-        text: "**Vessel** is in active build: all `10` modules compile and pass unit tests today, while full 3-trial idle `bench-ab` runs (Vanilla vs. NeoForge + Sodium vs. Marrow + Vessel across Adais RTX 5070 Ti, Blade RTX 3080 Ti Laptop, and MacBook Air Apple M4) remain **pending** in `tests/bench/receipts/vessel_ab_parity.json`. **Bloodstream** renders `30` built-in LDR grading presets live today (plus `Off`). For external OptiFine/Iris shaderpacks, `packages/core/glsl` verifies `1,200/1,200` pass pairs (`2,400/2,400` stages, `0` failed at GLSL `330`/`410` Core) across 5 packs and 3 dimensions (including `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss`) via `glslangValidator`; `v10` live runs (`4109d78`) on unmodified vanilla `1.21.1` exited `0` (`4/4`) with `0` GL/GLSL errors and `0` traps (`MakeUp-UltraFast` upper sky dome `26.37% -> 5.68%` black, `BSL` frame-1 `smooth_eye_sky` toggle MAE `30.50 -> 4.06`, and `Bliss` cold-start `6.84% -> 0.16%` fixed); follow-ups for `MakeUp -> Bliss` whiteout, `Complementary Reimagined` flat gray terrain and `v10` water-surface regression, `MakeUp` vertical dark faces, and `BSL` lower-horizon band stay active for `v11` (pre-water deferred + `depthtex1` copy `057bfc8`/`6a56c03`, shadow-space `Matrix4f` reuse `0ffc181`, and `oldLighting` flags `1f9aa007`/`cfc5057a` have since landed). Earlier Bloodstream `1.21.1` FPS numbers ran inside a legacy NeoForge harness alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not standalone Marrow.",
+        text: "**Vessel** is being rebuilt in [its own repository](https://github.com/MarrowMC/vessel) and is not a finished replacement yet; its page has the current state. **Bloodstream** renders `30` built-in LDR grading presets live today (plus `Off`). For external OptiFine/Iris shaderpacks, `packages/core/glsl` verifies `1,200/1,200` pass pairs (`2,400/2,400` stages, `0` failed at GLSL `330`/`410` Core) across 5 packs and 3 dimensions (including `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss`) via `glslangValidator`; `v10` live runs (`4109d78`) on unmodified vanilla `1.21.1` exited `0` (`4/4`) with `0` GL/GLSL errors and `0` traps (`MakeUp-UltraFast` upper sky dome `26.37% -> 5.68%` black, `BSL` frame-1 `smooth_eye_sky` toggle MAE `30.50 -> 4.06`, and `Bliss` cold-start `6.84% -> 0.16%` fixed); follow-ups for `MakeUp -> Bliss` whiteout, `Complementary Reimagined` flat gray terrain and `v10` water-surface regression, `MakeUp` vertical dark faces, and `BSL` lower-horizon band stay active for `v11` (pre-water deferred + `depthtex1` copy `057bfc8`/`6a56c03`, shadow-space `Matrix4f` reuse `0ffc181`, and `oldLighting` flags `1f9aa007`/`cfc5057a` have since landed). Earlier Bloodstream `1.21.1` FPS numbers ran inside a legacy NeoForge harness alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not standalone Marrow.",
       },
-      { type: "h2", id: "si-map", text: "1. Performance stack to Vessel (10 modules)" },
+      { type: "h2", id: "si-map", text: "1. Performance stack to Vessel" },
       {
         type: "p",
-        text: "`mods/vessel` bundles **6 original clean-room Marrow modules** and **4 verified MIT direct ports** (each labeled as an unofficial Marrow port, with zero LGPL, GPL, AGPL, PolyForm, or ARR code).",
-      },
-      {
-        type: "table",
-        headers: ["In the Java stack", "In Marrow Vessel", "Origin and role"],
-        rows: [
-          [
-            "Sodium / Angelica terrain",
-            "`perf_terrain`",
-            "Clean-room MIT. `7`-facing-bucket culling, Tomcc-style BFS graph occlusion, frustum culling, and `glMultiDrawArraysIndirect` (MDI) batching.",
-          ],
-          [
-            "ImmediatelyFast batching",
-            "`perf_batch`",
-            "Clean-room MIT. `GlStateCache` state-diff elision, `RingBufferAlloc`, and `DrawBatcher`.",
-          ],
-          [
-            "ImmediatelyFast / Angelica HUD cache",
-            "`hudcache`",
-            "Clean-room MIT. `20 Hz` dirty FBO offscreen HUD compositor with immediate redraw on tracked state change.",
-          ],
-          [
-            "EntityCulling",
-            "`entitycull`",
-            "Clean-room MIT. Tick-stamped 3D DDA (Amanatides-Woo) entity and block-entity occlusion culler (`CullCache`).",
-          ],
-          [
-            "FerriteCore",
-            "`ferrite`",
-            "Unofficial MIT port (`FerriteCore v7.0.3`). Blockstate and voxel-shape memory deduplication.",
-          ],
-          [
-            "ModernFix",
-            "`perf_startup`",
-            "Clean-room MIT. ResourceLocation interning, dynamic model cache, and `O(log N)` `LazyAssetIndex`.",
-          ],
-          [
-            "Lithium",
-            "`perf_sim`",
-            "Clean-room MIT. AABB voxel sweep collision, chunk-section POI spatial hash, and `64`-slot hashed tick timing wheel.",
-          ],
-          [
-            "Dynamic FPS",
-            "`dynamicfps`",
-            "Unofficial MIT port (`Dynamic-FPS v3.11.10`, code-only). Focused, hovered, and unfocused FPS caps.",
-          ],
-          [
-            "BadOptimizations",
-            "`badopt`",
-            "Unofficial MIT port (`BadOptimizations v2.2.3`, final MIT release). Targeted micro-optimizations.",
-          ],
-          [
-            "C2ME",
-            "`c2me`",
-            "Unofficial MIT port (`C2ME 0.4.0+beta.1` + `FlowSched`, pre-LGPL commit). Parallel chunk scheduling.",
-          ],
-        ],
+        text: "Marrow bundles no performance mods. They live in [MarrowMC/vessel](https://github.com/MarrowMC/vessel), a normal mods folder: build one with `marrow fuse --compile <vessel>/mods/<mod> --sdk <marrow> -o perf.clot`.",
       },
       { type: "h2", id: "si-iris", text: "2. Iris shaderpacks to Bloodstream" },
       {
@@ -941,63 +885,7 @@ pub fn search_and_save_profile(
           ],
         ],
       },
-      { type: "h2", id: "si-code", text: "3. Configuring Vessel and swapping presets" },
-      {
-        type: "p",
-        text: "Instead of editing six separate JSON and TOML files under `config/`, pick a `vessel.VesselProfile` (`Balanced`, `MaxFps`, `LowMemory`, `VanillaParity`, or `Custom`) and serialize one flat `vessel.bcfg` file.",
-      },
-      {
-        type: "code",
-        tabs: [
-          {
-            label: "In Sodium/Iris you wrote",
-            lang: "text",
-            code: `# Separate JARs in mods/:
-sodium.jar  iris.jar  immediatelyfast.jar
-ferritecore.jar  modernfix.jar  lithium.jar
-entityculling.jar  dynamic-fps.jar  badoptimizations.jar  c2me.jar
-
-# Separate config files in config/:
-sodium-options.json
-iris.properties
-immediatelyfast.json
-ferritecore-mixin.toml
-modernfix-mixins.properties
-lithium.properties`,
-          },
-          {
-            label: "In Marrow you write",
-            lang: "blood",
-            code: `namespace my_pack
-
-/// Starts from the MaxFps profile and writes one flat vessel.bcfg file.
-pub fn build_vessel_config() -> str {
-    let cfg: vessel.VesselConfig = vessel.VesselConfig.for_profile(.MaxFps)
-    cfg.enable_terrain = true
-    cfg.enable_hudcache = true
-    vessel.encode_config(cfg)
-}`,
-          },
-          {
-            label: "mods/vessel/marrow.blood",
-            lang: "blood",
-            code: `Pack {
-    id: "vessel"
-    name: "Vessel"
-    version: "0.1.0"
-    side: .Both
-    mc: ["1.7.10", "1.21.1", "26.1.2"]
-    deps: [
-        "ferrite", "dynamicfps", "badopt", "c2me",
-        "perf_terrain", "perf_batch", "hudcache",
-        "entitycull", "perf_startup", "perf_sim",
-    ]
-    license: "MIT"
-}`,
-          },
-        ],
-      },
-      { type: "h2", id: "si-shader", text: "4. GLSL rules for Bloodstream" },
+      { type: "h2", id: "si-shader", text: "3. GLSL rules for Bloodstream" },
       {
         type: "p",
         text: "Bloodstream stays strictly inside `#version 330 core` so macOS OpenGL 4.1 Core never rejects a shader. Avoid OpenGL 4.2-only `layout(binding = ...)` qualifiers in GLSL; `gpu` binds UBOs and samplers explicitly from Blood.",
@@ -1027,17 +915,13 @@ uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
 // BloodUbo (1,792 B std140) is bound via glUniformBlockBinding.`,
         },
       },
-      { type: "h2", id: "si-steps", text: "5. Migration steps" },
+      { type: "h2", id: "si-steps", text: "4. Migration steps" },
       {
         type: "steps",
         steps: [
           {
-            title: "Drop the multi-mod JAR chain",
-            text: "Enable the single `vessel` umbrella pack instead of juggling loader-specific Mixin JARs and version pins.",
-          },
-          {
-            title: "Use VanillaParity for A/B testing",
-            text: "Switch to `VesselProfile.VanillaParity` to disable all `10` modules cleanly on the same binary whenever you measure a change.",
+            title: "Measure before you switch",
+            text: "Fuse the performance mods you want into one `.clot` and compare it with vanilla: `marrow bench-ab --clot perf.clot`.",
           },
           {
             title: "Press B to pick a Bloodstream preset",
@@ -1370,7 +1254,7 @@ marrow dev ./examples/ember --game-dir ./run`,
           ],
           [
             "Copying upstream assets",
-            "`marrow import-assets [<mod>] <archive.zip> -o <out.clot> --policy import.bcfg --extra-jar <jar> --compile-sections`",
+            "`marrow import-assets <mod-dir> <archive.zip> -o <out.clot> --extra-jar <jar>`",
             "Imported `36,114` upstream entries across `5` pinned ZIPs in `~420 ms` (`420.34 ms` in `asset_import.json`, `0` failed PNGs, `56.1 MB` -> `28.3 MB`), with ZIP firewall, license/deny-list checks, compiled `MTAG`/`MRC2`/`MMDL`/`MLOC2` sections (default on with `--policy`), and automatic `26.1` `items/*.json` synthesis.",
           ],
           [
@@ -1491,7 +1375,7 @@ pub fn build_pack_clot(
       { type: "h2", id: "reg-cli", text: "4. Importing upstream assets and fusing packs" },
       {
         type: "p",
-        text: "When porting an MIT/BSD/Apache-2.0/CC0/Unlicense mod, `marrow import-assets` scans the archive through a ZIP firewall, checks the license deny-list, packs atlas PNGs plus standalone sprites, merges `lang`/`tags`/`data_maps`, and **automatically generates `assets/<ns>/items/<id>.json` for Minecraft `26.1.2`** whenever an upstream `1.21.1` archive omits it.",
+        text: "When porting an MIT/BSD/Apache-2.0/CC0/Unlicense mod, `marrow import-assets` scans the archive through a ZIP firewall, applies the license and path rules in the mod's own `import.bcfg`, packs atlas PNGs plus standalone sprites, merges `lang`/`tags`/`data_maps`, and **automatically generates `assets/<ns>/items/<id>.json` for Minecraft `26.1.2`** whenever an upstream `1.21.1` archive omits it.",
       },
       {
         type: "code-compare",
@@ -1507,8 +1391,8 @@ pub fn build_pack_clot(
           label: "Marrow",
           filename: "Terminal",
           lang: "shell",
-          code: `# Import verified upstream assets with a declarative policy and compiled sections:
-marrow import-assets ./mekanism.jar -o ./mek-assets.clot --policy ./mods/mekanism/import.bcfg --extra-jar ./mek-generators.jar --compile-sections
+          code: `# Import what ./mekanism/import.bcfg allows from the upstream jars:
+marrow import-assets ./mekanism ./mekanism.jar -o ./mek-assets.clot --extra-jar ./mek-generators.jar
 
 # Fuse and compile mods (defaults to --release, auto-harvests MCNT):
 marrow fuse --compile ./mods -o ./pack.clot --assets-from ./jars --merge-clot ./mek-assets.clot

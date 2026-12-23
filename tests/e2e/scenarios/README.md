@@ -2,7 +2,7 @@
 
 Deterministic JSON scenarios targeting unmodified vanilla Minecraft `1.7.10`, `1.21.1`, and `26.1.2` over `packages/agent/agent`'s loopback HTTP/1.1 API.
 
-All five scenarios share fixed environment defaults matching `tests/e2e/parity_cases.json`:
+The scenarios share fixed environment defaults matching `tests/e2e/parity_cases.json`:
 
 - **Seed:** `0x6D6172726F77` (`120265299357559`)
 - **Viewport:** `1280x720`, `gui_scale: 2`
@@ -15,9 +15,8 @@ All five scenarios share fixed environment defaults matching `tests/e2e/parity_c
 |---|---|---|---|
 | `hostcore_smoke.json` | `W5-P0-01..04` | `vitals` | Unauthed `401`, cross-origin `403`, `abi_schema_hash == 0xDDF946659267068C`, cold PNG (`0` `503`s), top-left `vitals` HUD `d80 > 5000` (`0,0,340,64`), `DualSpscRing` key/mouse/char/place dispatch, `0` traps, `0` dropped commands, clean exit `0`. |
 | `laserio_jei_live_slice.json` | `W5-P0-01..04`, `W5-P1-07`, `W5-P1-08` | `laserio`, `jei`, `vitals` | 2x `laser_node` + chest + barrel, `laser_wrench` link, `card_item` with `filter_nbt` + enchanted pickaxe transfer preserving `meta_id`, hopper push/pull + private-slot guard, JEI `R`/`U`/`[+]`, save/quit `0`/reload `.msav`. |
-| `rs2_live_slice.json` | `4B-RS-5`, `W5-P1-09` | `refinedstorage`, `jei`, `vitals` | Controller, DiskDrive, 1k and 64b fluid disks, unified Grid, PatternGrid, Cable, enchanted pickaxe `meta_id` store/withdraw, Fluid Grid lava bucket drain/fill, JEI `[+]` pattern encode + Autocrafter, Importer/Exporter/ExternalStorage + hoppers, WirelessGrid, save/quit `0`/reload. |
-| `enderio_live_slice.json` | `4B-EIO-5`, `W5-P1-10` | `enderio`, `jei`, `vitals` | StirlingGenerator, AlloySmelter, SAGMill, 2x VibrantCapBank merge/break, 4-in-1 conduit bundle, painted stone facade, YetaWrench toggle preserving redstone mode, SoulVial cow capture/release, TravelAnchor rename and StaffOfTravelling teleport, save/quit `0`/reload. |
-| `mekanism_live_slice.json` | `4B-MEK-5`, `W5-P1-11` | `mekanism`, `jei`, `vitals` | WindGenerator, MetallurgicInfuser, EnrichmentChamber, BasicEnergyCube, UniversalCable, LogisticalTransporter, `active=true` processing, 3x3x3 DynamicTank and 3x4x3 FissionReactor form/unform on single casing break, tinted `heavy_water_bucket` fill/drain, save/quit `0`/reload. |
+
+A mod keeps its own scenarios and parity cases in its repository: `marrow mc-driver --scenario <file>`, `marrow e2e --dir <folder>` and `marrow mod-parity --cases <file>` take them from there. The JEI pack for `laserio_jei_live_slice.json` comes from [MarrowMC/jei](https://github.com/MarrowMC/jei).
 
 ## Schema & Protocol Contract
 

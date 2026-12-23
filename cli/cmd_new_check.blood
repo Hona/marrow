@@ -656,22 +656,7 @@ pub fn package_tier(name: str, is_mod: bool) -> Option<u32> {
         || name == "siphon"
         || name == "ember"
         || name == "showcase"
-        || name == "mekanism"
-        || name == "enderio"
-        || name == "refinedstorage"
-        || name == "jei"
         || name == "laserio"
-        || name == "vessel"
-        || name == "ferrite"
-        || name == "dynamicfps"
-        || name == "badopt"
-        || name == "entitycull"
-        || name == "hudcache"
-        || name == "perf_terrain"
-        || name == "perf_batch"
-        || name == "perf_startup"
-        || name == "perf_sim"
-        || name == "c2me"
     {
         .Some(6u32)
     } else if name == "runtime" {
@@ -806,7 +791,7 @@ priv fn check_add_pkg_dir(
                 err_line("error: duplicate Marrow package '${pname}' (${pf})")
                 return false
             }
-            let t: u32 = match package_tier(pname, false) {
+            let t: u32 = match package_tier(pname, mod_flag) {
                 .Some(tv) => tv,
                 .None => {
                     err_line("error: unknown Marrow package tier for '${pname}' (${pf})")
@@ -1865,7 +1850,7 @@ priv fn cmd_skill() -> u8 needs { std.sys.Stdio } {
     0u8
 }
 
-test "cli_check_package_tier_all_84_and_no_override" {
+test "cli_check_package_tier_all_69_and_no_override" {
     let t0: Vec<str> = ["prim"]
     let t1: Vec<str> = [
         "wire", "pack", "math", "image", "sys", "resource", "graph", "thermo", "nbt",
@@ -1884,12 +1869,10 @@ test "cli_check_package_tier_all_84_and_no_override" {
     let t5: Vec<str> = ["agent", "kit_studio", "kit_vanilla", "cli"]
     let t6: Vec<str> = [
         "bloodstream", "vitals", "optic", "probe", "siphon", "ember",
-        "showcase", "mekanism", "enderio", "refinedstorage", "jei", "laserio",
-        "vessel", "ferrite", "dynamicfps", "badopt", "entitycull", "hudcache",
-        "perf_terrain", "perf_batch", "perf_startup", "perf_sim", "c2me",
+        "showcase", "laserio",
     ]
     let t7: Vec<str> = ["runtime"]
-    assert t0.len() + t1.len() + t2.len() + t3.len() + t4.len() + t5.len() + t6.len() + t7.len() == 84u64
+    assert t0.len() + t1.len() + t2.len() + t3.len() + t4.len() + t5.len() + t6.len() + t7.len() == 69u64
 
     let i: u64 = 0u64
     while i < t0.len() { assert package_tier(t0[i], false) == .Some(0u32); i += 1u64 }
@@ -1917,7 +1900,6 @@ test "cli_check_package_tier_all_84_and_no_override" {
         assert package_tier("cli", true) == .Some(5u32)
     assert package_tier("runtime", true) == .Some(7u32)
     assert package_tier("sim", false) is .None
-    assert package_tier("vessel", true) == .Some(6u32)
     assert package_tier("unknown_pkg", false) is .None
     assert package_tier("unknown_mod", true) == .Some(6u32)
 }

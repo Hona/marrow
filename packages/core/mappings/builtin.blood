@@ -612,7 +612,7 @@ pub fn builtin_builder_1_7_10() -> MvmapBuilder {
     rm(mut b, "net/minecraft/client/renderer/entity/RenderManager", "renderEntityStatic", "(Lnet/minecraft/entity/Entity;FZ)Z", "a", "(Lsa;FZ)Z")
     rm(mut b, "net/minecraft/client/renderer/tileentity/TileEntityRendererDispatcher", "renderTileEntity", "(Lnet/minecraft/tileentity/TileEntity;F)V", "a", "(Laor;F)V")
     rm(mut b, "net/minecraft/client/renderer/tileentity/TileEntityRendererDispatcher", "renderTileEntityAt", "(Lnet/minecraft/tileentity/TileEntity;DDDF)V", "a", "(Laor;DDDF)V")
-    // Vanilla JEI transfer and OP utility methods
+    // Vanilla recipe transfer and OP utility methods
     rm(mut b, "net/minecraft/inventory/Container", "detectAndSendChanges", "()V", "b", "()V")
     rm(mut b, "net/minecraft/inventory/Container", "canInteractWith", "(Lnet/minecraft/entity/player/EntityPlayer;)Z", "a", "(Lyz;)Z")
     rm(mut b, "net/minecraft/inventory/Slot", "getStack", "()Lnet/minecraft/item/ItemStack;", "d", "()Ladd;")
@@ -1588,7 +1588,7 @@ pub fn builtin_builder_1_21_1() -> MvmapBuilder {
     rm(mut b, "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "render", "(Lnet/minecraft/world/level/block/entity/BlockEntity;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;)V", "a", "(Ldqh;FLfbi;Lgez;)V")
     rm(mut b, "net/minecraft/world/RandomizableContainer", "getLootTable", "()Lnet/minecraft/resources/ResourceKey;", "aB_", "()Lakq;")
     rm(mut b, "net/minecraft/world/level/block/entity/RandomizableContainerBlockEntity", "getLootTable", "()Lnet/minecraft/resources/ResourceKey;", "aB_", "()Lakq;")
-    // ModelManager reload, vanilla JEI transfer, and OP utility methods
+    // ModelManager reload, vanilla recipe transfer, and OP utility methods
     rm(mut b, "net/minecraft/client/resources/model/ModelManager", "reload", "(Lnet/minecraft/server/packs/resources/PreparableReloadListener$$PreparationBarrier;Lnet/minecraft/server/packs/resources/ResourceManager;Lnet/minecraft/util/profiling/ProfilerFiller;Lnet/minecraft/util/profiling/ProfilerFiller;Ljava/util/concurrent/Executor;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;", "a", "(Laty$$a;Laue;Lbnf;Lbnf;Ljava/util/concurrent/Executor;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;")
     rm(mut b, "net/minecraft/world/inventory/AbstractContainerMenu", "stillValid", "(Lnet/minecraft/world/entity/player/Player;)Z", "b", "(Lcmx;)Z")
     rm(mut b, "net/minecraft/world/inventory/Slot", "getItem", "()Lnet/minecraft/world/item/ItemStack;", "g", "()Lcuq;")
@@ -3077,7 +3077,7 @@ pub fn builtin_builder_26_1_2() -> MvmapBuilder {
     idm(mut b, "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "submit", "(Lnet/minecraft/client/renderer/blockentity/state/BlockEntityRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V")
     idm(mut b, "net/minecraft/world/RandomizableContainer", "getLootTable", "()Lnet/minecraft/resources/ResourceKey;")
     idm(mut b, "net/minecraft/world/level/block/entity/RandomizableContainerBlockEntity", "getLootTable", "()Lnet/minecraft/resources/ResourceKey;")
-    // ModelManager reload, vanilla JEI transfer, and OP utility methods
+    // ModelManager reload, vanilla recipe transfer, and OP utility methods
     idm(mut b, "net/minecraft/client/resources/model/ModelManager", "reload", "(Lnet/minecraft/server/packs/resources/PreparableReloadListener$$SharedState;Ljava/util/concurrent/Executor;Lnet/minecraft/server/packs/resources/PreparableReloadListener$$PreparationBarrier;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;")
     idm(mut b, "net/minecraft/world/inventory/AbstractContainerMenu", "stillValid", "(Lnet/minecraft/world/entity/player/Player;)Z")
     idm(mut b, "net/minecraft/world/inventory/Slot", "getItem", "()Lnet/minecraft/world/item/ItemStack;")

@@ -121,7 +121,7 @@ priv fn draw_tiled_fill_snapped(
 
 /// Draws a crisp stepped-notch 9-slice Minecraft container panel at `r` with a hard
 /// `2px` pixel drop shadow and optional title header, registers `r` as a HUD exclusion
-/// zone (so sidebars such as JEI automatically move clear), and emits a `Panel` node.
+/// zone (so sidebars such as recipe viewers automatically move clear), and emits a `Panel` node.
 pub fn container_panel(
     mut ctx: ui.UiContext,
     th: VanillaTheme,
@@ -607,7 +607,7 @@ pub fn mc_durability_bar_vanilla(mut ctx: ui.UiContext, slot_rect: marrow.Rect, 
 
 /// Draws a semantic `ui.SlotHighlight` overlay over the pixel-snapped interior of `slot_rect`
 /// (hover `#80FFFFFF`, missing transfer red, ghost target green, ghost hover bright green,
-/// or JEI search dim `#AA000000`).
+/// or search dim `#AA000000`).
 pub fn mc_slot_overlay(mut ctx: ui.UiContext, slot_rect: marrow.Rect, kind: ui.SlotHighlight) {
     ui.draw_slot_highlight(mut ctx, slot_rect, kind)
 }
@@ -676,7 +676,7 @@ pub fn mc_progress_bar(
 }
 
 /// Clickable sibling of `mc_progress_arrow` that returns `true` when clicked and shows
-/// a `"Show Recipes"` hover tooltip so machine screens can open JEI recipes.
+/// a `"Show Recipes"` hover tooltip so machine screens can open a recipe viewer.
 pub fn mc_progress_arrow_clickable(mut ctx: ui.UiContext, id: str, progress01: f32, x: f32, y: f32) -> bool {
     let r: marrow.Rect = marrow.rect(snap_px(x), snap_px(y), ARROW_W, ARROW_H)
     let p: f32 = clamp01(progress01)
@@ -851,7 +851,7 @@ priv fn draw_vertical_gauge(
 
 /// Draws a recessed dark fluid or energy tank gauge at `r` with a sharp vertical filled
 /// column clamped to `[0, inner_h]`, proportional 1px horizontal graduated gauge tick
-/// marks (Mekanism/Ender IO style), and a deferred rich hover tooltip formatted via
+/// marks, and a deferred rich hover tooltip formatted via
 /// `text.format_fluid_mb` (when `is_fluid`) or `text.format_energy_fe`.
 pub fn mc_tank_gauge(
     mut ctx: ui.UiContext,

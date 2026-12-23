@@ -1,961 +1,120 @@
 namespace bloodstream
 
-// Filesystem-backed shaderpack scanning, folder loading, on-disk program binary
-// caching, and lazy pending-ZIP activation helpers for Bloodstream.
-// Pure byte-slice compilation and GPU execution live in `packages/engine/gpu`.
-
-priv fn pl_fs_is_dir(p: str) -> bool needs { std.sys.Fs } {
-    try {
-        let st: std.sys.Stat = std.sys.Fs.stat(p)?
-        st.kind == std.sys.FileKind.Dir
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-priv fn pl_fs_read_regular(p: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let data: std.bytes.Bytes = try {
-        std.sys.Fs.read_regular_bounded(p, max_bytes)?
-    } catch {
-        std.sys.IoError { .. } => return .None,
-    }
-    .Some(std.bytes.Bytes.into_vec(move data))
-}
-
-priv fn pl_walk_shader_dir(
-    root_shaders: str,
-    rel_prefix: str,
-    depth: u32,
-    mut total_bytes: u64,
-    mut count: u32,
-    mut map: glsl.SourceMap,
-) -> Result<(), glsl.GlslErr> needs { std.sys.Fs } {
-    if depth > 16u32 {
-        return .Ok(())
-    }
-    let cur: str = if rel_prefix.is_empty() { root_shaders.clone() } else { gpu.pl_path_join(root_shaders, rel_prefix) }
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(cur)?
-    } catch {
-        std.sys.IoError { .. } => return .Ok(()),
-    }
-    let i: u64 = 0u64
-    while i < entries.len() {
-        let nm: str = entries[i].name.clone()
-        let kind: std.sys.FileKind = entries[i].kind
-        if nm.len() > 0u64 && nm.byte(0u64) != '.' && nm != "__MACOSX" {
-            let rel: str = if rel_prefix.is_empty() { nm.clone() } else { "${rel_prefix}/${nm}" }
-            let key: str = "shaders/${rel}"
-            let kb: [u8] = key
-            if !zip.is_safe_rel_path(kb) {
-                return .Err(.UnsafeArchivePath { path: move key })
-            }
-            if kind == std.sys.FileKind.Dir {
-                match pl_walk_shader_dir(root_shaders, rel, depth + 1u32, mut total_bytes, mut count, mut map) {
-                    .Ok(()) => {},
-                    .Err(e) => return .Err(move e),
-                }
-            } else if kind == std.sys.FileKind.File && !gpu.pl_has_binary_asset_ext(nm) {
-                if count >= glsl.MAX_ZIP_ENTRIES {
-                    return .Err(.SourceMapTooLarge)
-                }
-                let full: str = gpu.pl_path_join(root_shaders, rel)
-                if pl_fs_read_regular(full, glsl.MAX_FILE_BYTES) is .Some(data) {
-                    if data.len() > glsl.MAX_SOURCE_MAP_BYTES - total_bytes {
-                        return .Err(.SourceMapTooLarge)
-                    }
-                    total_bytes += data.len()
-                    count += 1u32
-                    let raw_slice: [u8] = data.view_of()
-                    let content_slice: [u8] = if raw_slice.len() >= 3u64
-                        && raw_slice[0u64] == 0xEFu8
-                        && raw_slice[1u64] == 0xBBu8
-                        && raw_slice[2u64] == 0xBFu8
-                    {
-                        raw_slice[3u64..raw_slice.len()]
-                    } else {
-                        raw_slice
-                    }
-                    map.insert(key, std.text.from_utf8_lossy(content_slice))
-                }
-            }
-        }
-        i += 1u64
-    }
-    .Ok(())
-}
-
-priv fn load_folder_texture_assets(
-    pack_dir: str,
-    descs: [glsl.CustomTextureDesc],
-) -> Vec<gpu.PackTextureAsset> needs { std.sys.Fs } {
-    let out: Vec<gpu.PackTextureAsset> = Vec.new<gpu.PackTextureAsset>()
-    if descs.len() == 0u64 {
-        return out
-    }
-    let shaders_dir: str = gpu.pl_path_join(pack_dir, "shaders")
-    let i: u64 = 0u64
-    while i < descs.len() {
-        let d: glsl.CustomTextureDesc = gpu.clone_custom_texture_desc(descs[i])
-        if glsl.is_safe_texture_rel_path(d.path) {
-            let full: str = gpu.pl_path_join(shaders_dir, d.path)
-            if pl_fs_read_regular(full, glsl.MAX_FILE_BYTES) is .Some(data) {
-                let (blur, clamp): (Option<bool>, Option<bool>) = match pl_fs_read_regular("${full}.mcmeta", 65_536u64) {
-                    .Some(mb) => gpu.parse_mcmeta_texture_flags(mb.view_of()),
-                    .None => (.None, .None),
-                }
-                out.push(gpu.PackTextureAsset {
-                    desc: move d,
-                    data: move data,
-                    mcmeta_blur: blur,
-                    mcmeta_clamp: clamp,
-                })
-            }
-        }
-        i += 1u64
-    }
-    out
-}
+// Thin forwarders to Tier-3 `gpu` filesystem shaderpack helpers.
 
 /// Returns `true` when `path` is an unpacked directory containing a `shaders/` subdirectory.
 pub fn is_shaderpack_folder(path: str) -> bool needs { std.sys.Fs } {
-    if path.is_empty() {
-        return false
-    }
-    let clean: str = gpu.pl_strip_trailing_seps(path)
-    pl_fs_is_dir(clean) && pl_fs_is_dir(gpu.pl_path_join(clean, "shaders"))
+    gpu.is_shaderpack_folder(path)
 }
 
-/// Loads all safe text files under `<pack_dir>/shaders/` into a `glsl.SourceMap`.
+/// Reads all non-binary shader text files under `<pack_dir>/shaders/` into a `glsl.SourceMap`.
 pub fn load_folder_source_map(pack_dir: str) -> Result<glsl.SourceMap, gpu.StageDiagnostic> needs { std.sys.Fs } {
-    let clean: str = gpu.pl_strip_trailing_seps(pack_dir)
-    if !is_shaderpack_folder(clean) {
-        return .Err(gpu.glsl_err_to_diagnostic(.NoShadersFound, pack_dir))
-    }
-    let shaders_dir: str = gpu.pl_path_join(clean, "shaders")
-    let map: glsl.SourceMap = glsl.SourceMap.new()
-    let total_bytes: u64 = 0u64
-    let count: u32 = 0u32
-    match pl_walk_shader_dir(shaders_dir, "", 0u32, mut total_bytes, mut count, mut map) {
-        .Ok(()) => {},
-        .Err(err) => return .Err(gpu.glsl_err_to_diagnostic(err, pack_dir)),
-    }
-    if map.is_empty() {
-        return .Err(gpu.glsl_err_to_diagnostic(.NoShadersFound, pack_dir))
-    }
-    .Ok(move map)
+    gpu.load_folder_source_map(pack_dir)
 }
 
-/// Compiles, upgrades, and extracts validated custom texture payloads from an unpacked
-/// shaderpack directory (`<pack_dir>/shaders/...`) using explicit `MC_VERSION` (`mc_version`,
-/// defaulting to `12101` when `0`) and `MC_OS_*` (`os_tag`) preprocessor macros.
+/// Compiles an unpacked shaderpack directory with an explicit MC version and OS tag.
 pub fn compile_folder_pack_with_env(
     name: str,
     pack_dir: str,
     dim_id: i32,
-    profile: str,
-    overrides: [glsl.OptionOverride],
+    active_profile: str,
+    user_overrides: [glsl.OptionOverride],
     upgrade_cfg: gpu.CoreUpgradeConfig,
     mc_version: u32,
     os_tag: glsl.BuiltinOsTag,
 ) -> Result<gpu.CompiledZipPack, gpu.StageDiagnostic> needs { std.sys.Fs } {
-    let eff_mc: u32 = gpu.pl_normalize_mc_version(mc_version)
-    let clean: str = gpu.pl_strip_trailing_seps(pack_dir)
-    let files: glsl.SourceMap = match load_folder_source_map(clean) {
-        .Ok(m) => move m,
-        .Err(d) => return .Err(move d),
-    }
-    let compiled: gpu.CompiledZipPack = match gpu.compile_source_map_pack(name, clean, mut files, dim_id, profile, overrides, upgrade_cfg, eff_mc, os_tag) {
-        .Ok(c) => move c,
-        .Err(d) => return .Err(move d),
-    }
-    if compiled.custom_textures.len() > 0u64 {
-        compiled.texture_assets = load_folder_texture_assets(clean, compiled.custom_textures.view_of())
-    }
-    .Ok(move compiled)
+    gpu.compile_folder_pack_with_env(name, pack_dir, dim_id, active_profile, user_overrides, upgrade_cfg, mc_version, os_tag)
 }
 
-/// Compiles, upgrades, and extracts validated custom texture payloads from an unpacked
-/// shaderpack directory (`<pack_dir>/shaders/...`).
+/// Compiles an unpacked shaderpack directory using default environment tags.
 pub fn compile_folder_pack(
     name: str,
     pack_dir: str,
     dim_id: i32,
-    profile: str,
-    overrides: [glsl.OptionOverride],
+    active_profile: str,
+    user_overrides: [glsl.OptionOverride],
     upgrade_cfg: gpu.CoreUpgradeConfig,
 ) -> Result<gpu.CompiledZipPack, gpu.StageDiagnostic> needs { std.sys.Fs } {
-    compile_folder_pack_with_env(name, pack_dir, dim_id, profile, overrides, upgrade_cfg, gpu.PL_DEFAULT_MC_VERSION, .None)
+    gpu.compile_folder_pack(name, pack_dir, dim_id, active_profile, user_overrides, upgrade_cfg)
 }
 
-/// Compiles a shaderpack from either an unpacked directory (`<path>/shaders/`) or a `.zip` archive
-/// using explicit `MC_VERSION` (`mc_version`, defaulting to `12101` when `0`) and `MC_OS_*`
-/// (`os_tag`) preprocessor macros.
+/// Compiles either a `.zip` archive or unpacked directory with explicit MC version and OS tag.
 pub fn compile_shaderpack_path_with_env(
     name: str,
     path: str,
     dim_id: i32,
-    profile: str,
-    overrides: [glsl.OptionOverride],
+    active_profile: str,
+    user_overrides: [glsl.OptionOverride],
     upgrade_cfg: gpu.CoreUpgradeConfig,
     mc_version: u32,
     os_tag: glsl.BuiltinOsTag,
 ) -> Result<gpu.CompiledZipPack, gpu.StageDiagnostic> needs { std.sys.Fs } {
-    let eff_mc: u32 = gpu.pl_normalize_mc_version(mc_version)
-    let clean: str = gpu.pl_strip_trailing_seps(path.trim())
-    if is_shaderpack_folder(clean) {
-        return compile_folder_pack_with_env(name, clean, dim_id, profile, overrides, upgrade_cfg, eff_mc, os_tag)
-    }
-    match pl_fs_read_regular(clean, glsl.MAX_ZIP_TOTAL_BYTES) {
-        .Some(zbytes) if zbytes.len() > 0u64 => gpu.compile_zip_pack_with_env(name, clean, zbytes.view_of(), dim_id, profile, overrides, upgrade_cfg, eff_mc, os_tag),
-        _ => .Err(gpu.StageDiagnostic {
-            stage: "",
-            shader_kind: "archive",
-            file: clean,
-            line: 0u32,
-            message: "failed to read shaderpack archive or folder",
-        }),
-    }
+    gpu.compile_shaderpack_path_with_env(name, path, dim_id, active_profile, user_overrides, upgrade_cfg, mc_version, os_tag)
 }
 
-/// Compiles a shaderpack from either an unpacked directory (`<path>/shaders/`) or a `.zip` archive.
+/// Compiles either a `.zip` archive or unpacked directory using default environment tags.
 pub fn compile_shaderpack_path(
     name: str,
     path: str,
     dim_id: i32,
-    profile: str,
-    overrides: [glsl.OptionOverride],
+    active_profile: str,
+    user_overrides: [glsl.OptionOverride],
     upgrade_cfg: gpu.CoreUpgradeConfig,
 ) -> Result<gpu.CompiledZipPack, gpu.StageDiagnostic> needs { std.sys.Fs } {
-    compile_shaderpack_path_with_env(name, path, dim_id, profile, overrides, upgrade_cfg, gpu.PL_DEFAULT_MC_VERSION, .None)
+    gpu.compile_shaderpack_path(name, path, dim_id, active_profile, user_overrides, upgrade_cfg)
 }
 
-/// Scans `<game_dir>/shaderpacks/` via `std.sys.Fs` for regular `.zip` archives and
-/// unpacked shaderpack directories (containing `shaders/`), sorted deterministically by name.
-/// Skips dotfiles and symlinks. Returns an empty list when the folder does not exist.
+/// Lists all valid `.zip` archives and unpacked folders under `<game_dir>/shaderpacks/`.
 pub fn scan_shaderpacks_dir(game_dir: str) -> Vec<gpu.DiscoveredShaderPack> needs { std.sys.Fs } {
-    let out: Vec<gpu.DiscoveredShaderPack> = Vec.new<gpu.DiscoveredShaderPack>()
-    let sp_dir: str = if game_dir.trim().is_empty() {
-        "shaderpacks"
-    } else {
-        gpu.pl_path_join(gpu.pl_strip_trailing_seps(game_dir.trim()), "shaderpacks")
-    }
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(sp_dir)?
-    } catch {
-        std.sys.IoError { .. } => return out,
-    }
-    let names: Vec<str> = Vec.with_capacity<str>(entries.len())
-    let i: u64 = 0u64
-    while i < entries.len() {
-        names.push(entries[i].name.clone())
-        i += 1u64
-    }
-    names.sort()
-    let j: u64 = 0u64
-    while j < names.len() {
-        let nm: str = names[j].clone()
-        if nm.len() > 0u64 && nm.byte(0u64) != '.' && nm != "__MACOSX" {
-            let full: str = gpu.pl_path_join(sp_dir, nm)
-            let is_reg: bool = false
-            let is_dir: bool = false
-            let k: u64 = 0u64
-            while k < entries.len() {
-                if entries[k].name == nm {
-                    is_reg = entries[k].kind == std.sys.FileKind.File
-                    is_dir = entries[k].kind == std.sys.FileKind.Dir
-                    break
-                }
-                k += 1u64
-            }
-            if is_reg && gpu.pl_has_zip_ext(nm) {
-                out.push(gpu.DiscoveredShaderPack {
-                    name: gpu.display_name_from_path(nm),
-                    path: move full,
-                    is_dir: false,
-                })
-            } else if is_dir && pl_fs_is_dir(gpu.pl_path_join(full, "shaders")) {
-                out.push(gpu.DiscoveredShaderPack {
-                    name: gpu.display_name_from_path(nm),
-                    path: move full,
-                    is_dir: true,
-                })
-            }
-        }
-        j += 1u64
-    }
-    out
+    gpu.scan_shaderpacks_dir(game_dir)
 }
 
-/// Scans `<game_dir>/shaderpacks/` and registers every valid `.zip` archive and unpacked
-/// shaderpack directory in `st.zip_packs`. Invalid entries are skipped without clearing
-/// valid packs. Returns the number of shaderpacks successfully registered.
+/// Scans `<game_dir>/shaderpacks/` and registers discovered packs into `st`.
 pub fn register_shaderpacks_dir(
     mut st: gpu.ShaderHostState,
     game_dir: str,
     dim_id: i32,
 ) -> u32 needs { std.sys.Fs } {
-    let found: Vec<gpu.DiscoveredShaderPack> = scan_shaderpacks_dir(game_dir)
-    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
-    let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.default_330()
-    let added: u32 = 0u32
-    let i: u64 = 0u64
-    while i < found.len() {
-        let entry_name: str = found[i].name.clone()
-        let entry_path: str = found[i].path.clone()
-        if found[i].is_dir {
-            if compile_folder_pack(entry_name, entry_path, dim_id, "", no_ov.view_of(), cfg) is .Ok(cp) {
-                let slot: u32 = gpu.upsert_zip_meta(mut st, move cp.meta)
-                if !st.pending_zip_pack_id.is_empty() && gpu.pl_matches_pending_id(st.zip_packs[slot.to_u64()], st.pending_zip_pack_id) {
-                    st.active_zip_pack = .Some(slot)
-                    st.committed_zip_pack = .Some(slot)
-                    st.active_pack = 0u32
-                    st.committed_pack = 0u32
-                    st.prev_pack = 0u32
-                    st.pending_zip_pack_id = ""
-                }
-                added += 1u32
-            }
-        } else if pl_fs_read_regular(entry_path, glsl.MAX_ZIP_TOTAL_BYTES) is .Some(zbytes) {
-            if gpu.register_zip_pack(mut st, entry_name, entry_path, zbytes.view_of(), dim_id, "", no_ov.view_of()) is .Ok(_) {
-                added += 1u32
-            }
-        }
-        i += 1u64
-    }
-    added
+    gpu.register_shaderpacks_dir(mut st, game_dir, dim_id)
 }
 
-/// Loads from disk cache or compiles the seven Bloodstream OpenGL 3.3 Core shader programs.
-/// Safe to call repeatedly; no-op once all seven handles are ready or while `g` is unready.
+/// Compiles or loads cached native Tier-A GL programs for `g`.
 pub fn ensure_programs(
     mut st: gpu.ShaderHostState,
     mut g: gpu.GpuPipeline,
 ) needs { gl_api.GlDispatch, std.sys.Fs } {
-    if st.programs_ready || !g.ready {
-        return
-    }
-    if st.prog_sky_lut == 0u32 {
-        st.prog_sky_lut = gpu.load_or_compile_program(mut g, "bs_skylut", gpu.VSH_FULLSCREEN, gpu.FSH_SKY_LUT)
-    }
-    if st.prog_gi_cascade == 0u32 {
-        st.prog_gi_cascade = gpu.load_or_compile_program(mut g, "bs_gicasc", gpu.VSH_FULLSCREEN, gpu.FSH_GI_CASCADE)
-    }
-    if st.prog_composite == 0u32 {
-        st.prog_composite = gpu.load_or_compile_program(mut g, "bs_comp", gpu.VSH_FULLSCREEN, gpu.FSH_COMPOSITE)
-    }
-    if st.prog_bloom_down == 0u32 {
-        st.prog_bloom_down = gpu.load_or_compile_program(mut g, "bs_bdown", gpu.VSH_FULLSCREEN, gpu.FSH_BLOOM_DOWN)
-    }
-    if st.prog_bloom_up == 0u32 {
-        st.prog_bloom_up = gpu.load_or_compile_program(mut g, "bs_bup", gpu.VSH_FULLSCREEN, gpu.FSH_BLOOM_UP)
-    }
-    if st.prog_final == 0u32 {
-        st.prog_final = gpu.load_or_compile_program(mut g, "bs_final", gpu.VSH_FULLSCREEN, gpu.FSH_FINAL)
-    }
-    if st.prog_trans == 0u32 {
-        st.prog_trans = gpu.load_or_compile_program(mut g, "bs_trans", gpu.VSH_FULLSCREEN, gpu.FSH_TRANSITION)
-    }
-    st.programs_ready = st.prog_sky_lut != 0u32
-        && st.prog_gi_cascade != 0u32
-        && st.prog_composite != 0u32
-        && st.prog_bloom_down != 0u32
-        && st.prog_bloom_up != 0u32
-        && st.prog_final != 0u32
-        && st.prog_trans != 0u32
+    gpu.ensure_programs(mut st, mut g)
 }
 
-priv fn read_zip_archive_bounded(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    if path.is_empty() || path.len() > 4096u64 {
-        return .None
-    }
-    let .Some(bytes) = pl_fs_read_regular(path, glsl.MAX_ZIP_TOTAL_BYTES) else {
-        return .None
-    }
-    if bytes.len() == 0u64 {
-        return .None
-    }
-    .Some(move bytes)
-}
-
-priv fn bs_as_stat_info(path: str) -> Option<(std.sys.FileKind, u64)> needs { std.sys.Fs } {
-    try {
-        let info: std.sys.Stat = std.sys.Fs.stat(path)?
-        .Some((info.kind, info.len))
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-}
-
-priv fn bs_has_zip_local_magic(path: str, file_size: u64) -> bool needs { std.sys.Fs } {
-    if path.is_empty() || path.len() > 4096u64 || file_size < 4u64 || file_size > glsl.MAX_ZIP_TOTAL_BYTES {
-        return false
-    }
-    let opened: Result<std.os.Fd, ()> = try {
-        .Ok(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?)
-    } catch {
-        std.sys.IoError { .. } => .Err(()),
-    }
-    let .Ok(fd) = move opened else {
-        return false
-    }
-    defer std.sys.Fs.close_quiet(move fd)
-    let st_res: Result<std.sys.Stat, ()> = try {
-        .Ok(std.sys.Fs.stat_fd(fd)?)
-    } catch {
-        std.sys.IoError { .. } => .Err(()),
-    }
-    let .Ok(info) = st_res else {
-        return false
-    }
-    if info.kind != std.sys.FileKind.File || info.len < 4u64 || info.len > glsl.MAX_ZIP_TOTAL_BYTES {
-        return false
-    }
-    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
-    let read_res: Result<u64, ()> = try {
-        .Ok(std.sys.Fs.read_at(fd, 0u64, 4u64, mut hdr)?)
-    } catch {
-        std.sys.IoError { .. } => .Err(()),
-    }
-    let .Ok(n) = read_res else {
-        return false
-    }
-    if n < 4u64 {
-        return false
-    }
-    let raw: [u8] = hdr.view_of()
-    raw.len() >= 4u64
-        && raw[0u64] == 0x50u8
-        && raw[1u64] == 0x4Bu8
-        && raw[2u64] == 0x03u8
-        && raw[3u64] == 0x04u8
-}
-
-priv fn bs_has_shader_stage_ext(name: str) -> bool {
-    let raw: [u8] = name
-    let n: u64 = raw.len()
-    if n < 5u64 || raw[n - 4u64] != '.' {
-        return false
-    }
-    let c0: u8 = raw[n - 3u64]
-    let c1: u8 = raw[n - 2u64]
-    let c2: u8 = raw[n - 1u64]
-    let l0: u8 = if c0 >= 'A' && c0 <= 'Z' { c0 + 32u8 } else { c0 }
-    let l1: u8 = if c1 >= 'A' && c1 <= 'Z' { c1 + 32u8 } else { c1 }
-    let l2: u8 = if c2 >= 'A' && c2 <= 'Z' { c2 + 32u8 } else { c2 }
-    (l1 == 's' && l2 == 'h' && (l0 == 'v' || l0 == 'f' || l0 == 'g' || l0 == 'c'))
-        || (l0 == 't' && (l1 == 'c' || l1 == 'e') && l2 == 's')
-}
-
-priv fn bs_dir_has_shader_stage(dir: str) -> bool needs { std.sys.Fs } {
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(dir)?
-    } catch {
-        std.sys.IoError { .. } => return false,
-    }
-    let i: u64 = 0u64
-    while i < entries.len() {
-        let nm: str = entries[i].name.clone()
-        if entries[i].kind == std.sys.FileKind.File
-            && nm.len() > 0u64
-            && nm.byte(0u64) != '.'
-            && bs_has_shader_stage_ext(nm)
-        {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
-
-priv fn bs_folder_has_shader_for_dim(pack_dir: str, dim_id: i32) -> bool needs { std.sys.Fs } {
-    let shaders_dir: str = gpu.pl_path_join(pack_dir, "shaders")
-    if bs_dir_has_shader_stage(shaders_dir) {
-        return true
-    }
-    let dim_dir: str = gpu.pl_path_join(shaders_dir, "world${dim_id}")
-    pl_fs_is_dir(dim_dir) && bs_dir_has_shader_stage(dim_dir)
-}
-
-priv fn bs_autoscan_current_dim(st: gpu.ShaderHostState) -> i32 {
-    if st.pass_rt.ready || st.pass_rt.msfu_pending || st.pass_rt.msfu_epoch > 0u64 {
-        st.pass_rt.dimension_id
-    } else if st.active_compiled_pack is .Some(cp) {
-        cp.graph.dim_id
-    } else {
-        0i32
-    }
-}
-
-/// Scans `<game_dir>/shaderpacks/` (falling back to `"."` when `game_dir` is blank)
-/// for regular `*.zip` archives and unpacked directories containing a `shaders/` directory.
-/// Registers newly discovered packs for `dim_id` in sorted alphabetical order, deduplicated by
-/// canonical lowercase basename and normalized slug (updating the existing entry's path
-/// when a more specific or absolute path is found), queues diagnostic log lines, and
-/// returns the newly added count.
-priv fn bs_autoscan_shaderpacks_dir_for_dim(
-    mut st: gpu.ShaderHostState,
-    game_dir: str,
-    dim_id: i32,
-) -> u32 needs { std.sys.Fs } {
-    let trimmed_dir: str = game_dir.trim().clone()
-    let root_dir: str = if trimmed_dir.is_empty() { "." } else { trimmed_dir }
-    let packs_dir: str = gpu.bs_as_path_join(root_dir, "shaderpacks")
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(packs_dir)?
-    } catch {
-        std.sys.IoError { .. } => return 0u32,
-    }
-    let candidates: Vec<str> = Vec.new<str>()
-    let ei: u64 = 0u64
-    while ei < entries.len() && candidates.len() < gpu.BS_AS_SCAN_MAX_ENTRIES {
-        let ename: str = entries[ei].name.clone()
-        if gpu.bs_as_is_safe_entry_name(ename) {
-            if entries[ei].kind == std.sys.FileKind.File && gpu.has_zip_extension(ename) {
-                candidates.push(move ename)
-            } else if entries[ei].kind == std.sys.FileKind.Dir {
-                let full_dir: str = gpu.bs_as_path_join(packs_dir, ename)
-                if pl_fs_is_dir(gpu.bs_as_path_join(full_dir, "shaders")) {
-                    candidates.push(move ename)
-                }
-            }
-        }
-        ei += 1u64
-    }
-    gpu.bs_as_sort_strings_ci(mut candidates)
-
-    let prev_err: str = st.last_pack_error.clone()
-    let added: u32 = 0u32
-    let ci: u64 = 0u64
-    while ci < candidates.len() {
-        let ename: str = candidates[ci].clone()
-        let full_path: str = gpu.bs_as_path_join(packs_dir, ename)
-        match gpu.bs_as_find_zip_pack(st, full_path) {
-            .Some(slot) => {
-                let sidx: u64 = slot.to_u64()
-                if sidx < st.zip_packs.len() {
-                    if gpu.bs_as_should_replace_zip_path(st.zip_packs[sidx].path, full_path) {
-                        st.zip_packs[sidx].path = full_path.clone()
-                    }
-                    if !st.pending_zip_pack_id.is_empty()
-                        && gpu.bs_as_zip_matches_query(st.zip_packs[sidx], st.pending_zip_pack_id)
-                    {
-                        if st.active_zip_pack == .Some(slot) {
-                            st.pending_zip_pack_id = ""
-                        } else if st.active_zip_pack.is_none() {
-                            let _: bool = gpu.select_zip_pack(mut st, slot, true)
-                        }
-                    }
-                }
-            },
-            .None => {
-                let is_dir: bool = false
-                let file_size: u64 = 0u64
-                let fail_key: str = match bs_as_stat_info(full_path) {
-                    .Some((std.sys.FileKind.Dir, _)) => {
-                        is_dir = true
-                        "${full_path}#dir#${dim_id}"
-                    },
-                    .Some((_, sz)) => {
-                        file_size = sz
-                        "${full_path}#${sz}"
-                    },
-                    .None => "${full_path}#0",
-                }
-                if !gpu.bs_as_str_vec_contains(st.failed_scan_keys, fail_key) {
-                    let entry_ok: bool = if is_dir {
-                        bs_folder_has_shader_for_dim(full_path, dim_id)
-                    } else {
-                        bs_has_zip_local_magic(full_path, file_size)
-                    }
-                    if entry_ok {
-                        match gpu.register_zip_pack_lazy(mut st, ename, full_path, file_size, is_dir) {
-                            .Ok(slot) => {
-                                if slot.to_u64() < st.zip_packs.len() && st.zip_packs[slot.to_u64()].is_lazy {
-                                    st.zip_packs[slot.to_u64()].dim_id = dim_id
-                                }
-                                if !st.pending_zip_pack_id.is_empty()
-                                    && st.active_zip_pack.is_none()
-                                    && slot.to_u64() < st.zip_packs.len()
-                                    && gpu.bs_as_zip_matches_query(st.zip_packs[slot.to_u64()], st.pending_zip_pack_id)
-                                {
-                                    let _: bool = gpu.select_zip_pack(mut st, slot, true)
-                                }
-                                added += 1u32
-                            },
-                            .Err(err) => {
-                                gpu.bs_as_record_failed_key(mut st, fail_key)
-                                let reason: str = gpu.format_pack_load_err(err)
-                                gpu.bs_as_push_log(mut st, gpu.BS_AS_LOG_WARN, "bloodstream: skipped shaderpack '${ename}': ${reason}")
-                            },
-                        }
-                    } else if is_dir {
-                        gpu.bs_as_record_failed_key(mut st, fail_key)
-                        gpu.bs_as_push_log(mut st, gpu.BS_AS_LOG_WARN, "bloodstream: skipped shaderpack '${ename}': archive contains no files under shaders/")
-                    } else {
-                        gpu.bs_as_record_failed_key(mut st, fail_key)
-                        gpu.bs_as_push_log(mut st, gpu.BS_AS_LOG_WARN, "bloodstream: skipped unreadable shaderpack '${ename}'")
-                    }
-                }
-            },
-        }
-        ci += 1u64
-    }
-    st.last_pack_error = move prev_err
-    if added > 0u32 {
-        st.scroll_offset = 0i32
-    }
-    let total_zips: u32 = gpu.zip_pack_count(st)
-    if added > 0u32 || !st.has_scanned_once {
-        gpu.bs_as_push_log(
-            mut st,
-            gpu.BS_AS_LOG_INFO,
-            "bloodstream: shaderpacks scan (${packs_dir}): found ${total_zips} external pack(s) (${added} new)",
-        )
-    }
-    added
-}
-
-/// Scans `<game_dir>/shaderpacks/` (falling back to `"."` when `game_dir` is blank)
-/// for regular `*.zip` archives and unpacked directories containing a `shaders/` directory.
-/// Registers newly discovered packs in sorted alphabetical order, deduplicated by
-/// canonical lowercase basename and normalized slug (updating the existing entry's path
-/// when a more specific or absolute path is found), queues diagnostic log lines, and
-/// returns the newly added count.
+/// Scans `<game_dir>/shaderpacks/` lazily for the active dimension of `st`.
 pub fn bs_autoscan_shaderpacks_dir(mut st: gpu.ShaderHostState, game_dir: str) -> u32 needs { std.sys.Fs } {
-    bs_autoscan_shaderpacks_dir_for_dim(mut st, game_dir, bs_autoscan_current_dim(st))
+    gpu.bs_autoscan_shaderpacks_dir(mut st, game_dir)
 }
 
-priv fn bs_frame_dim_id(frame_bytes: [u8]) -> Option<i32> {
-    if frame_bytes.len() >= wire.HF_DIMENSION_ID + 4u64 {
-        .Some(wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID))
-    } else {
-        .None
-    }
+/// Loads and bounds-checks custom texture assets referenced by `descs` under `<pack_dir>/shaders/`.
+pub fn load_folder_texture_assets(
+    pack_dir: str,
+    descs: [glsl.CustomTextureDesc],
+) -> Vec<gpu.PackTextureAsset> needs { std.sys.Fs } {
+    gpu.load_folder_texture_assets(pack_dir, descs)
 }
 
-priv fn bs_active_zip_dim_mismatch(
-    st: gpu.ShaderHostState,
-    opt_frame_dim: Option<i32>,
-    target_id: str,
-    fallback_dim: i32,
-) -> bool {
-    let .Some(frame_dim) = opt_frame_dim else {
-        return false
-    }
-    let compiled_dim: i32 = match st.active_compiled_pack {
-        .Some(cp) if cp.meta.id == target_id => cp.graph.dim_id,
-        _ => fallback_dim,
-    }
-    compiled_dim != frame_dim
+/// Reads a `.zip` shaderpack archive into memory up to `MAX_ZIP_ARCHIVE_BYTES`.
+pub fn read_zip_archive_bounded(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    gpu.read_zip_archive_bounded(path)
 }
 
-priv fn bs_pass_rt_matches_compiled_stages(rt: gpu.ShaderPassRuntime, cp: gpu.CompiledZipPack) -> bool {
-    if rt.passes.len() != cp.passes.len() {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < cp.passes.len() {
-        if rt.passes[i].stage != cp.passes[i].stage {
-            return false
-        }
-        i += 1u64
-    }
-    true
+/// Returns `true` when `path` (`file_size >= 4`) begins with the 4-byte ZIP local-file-header magic `PK\x03\x04`.
+pub fn bs_has_zip_local_magic(path: str, file_size: u64) -> bool needs { std.sys.Fs } {
+    gpu.bs_has_zip_local_magic(path, file_size)
 }
 
-priv fn bs_pass_rt_dim_stale(
-    st: gpu.ShaderHostState,
-    target_id: str,
-    fallback_dim: i32,
-) -> bool {
-    if !st.pass_rt.ready || st.pass_rt.pack_id != target_id {
-        return false
-    }
-    match st.active_compiled_pack {
-        .Some(cp) if cp.meta.id == target_id => {
-            if st.pass_rt.msfu_epoch == 0u64 && st.pass_rt.dimension_id != cp.graph.dim_id {
-                return true
-            }
-            !bs_pass_rt_matches_compiled_stages(st.pass_rt, cp)
-        },
-        _ => st.pass_rt.msfu_epoch == 0u64 && st.pass_rt.dimension_id != fallback_dim,
-    }
+/// Reads a regular file up to `max_bytes`, returning `.None` for directories, non-regular entries, or oversized files.
+pub fn pl_fs_read_regular(p: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    gpu.pl_fs_read_regular(p, max_bytes)
 }
 
-priv fn bs_saved_compile_env(
-    st: gpu.ShaderHostState,
-    target_id: str,
-    target_ver: u16,
-) -> (gpu.CoreUpgradeConfig, u32, glsl.BuiltinOsTag) {
-    let default_cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.for_version(target_ver)
-    match st.active_compiled_pack {
-        .Some(cp) if cp.meta.id == target_id => {
-            let saved_ver: u16 = gpu.clamp_target_version(cp.upgrade_cfg.target_version)
-            let cfg: gpu.CoreUpgradeConfig = if target_ver == saved_ver {
-                cp.upgrade_cfg
-            } else {
-                default_cfg
-            }
-            (cfg, gpu.pl_normalize_mc_version(cp.mc_version), cp.os_tag)
-        },
-        _ => (default_cfg, gpu.PL_DEFAULT_MC_VERSION, .None),
-    }
-}
-
-priv fn bs_as_try_compile_pack_path(
-    name: str,
-    path: str,
-    dim_id: i32,
-    profile: str,
-    overrides: [glsl.OptionOverride],
-    cfg: gpu.CoreUpgradeConfig,
-    mc_version: u32,
-    os_tag: glsl.BuiltinOsTag,
-) -> Option<Result<gpu.CompiledZipPack, gpu.StageDiagnostic>> needs { std.sys.Fs } {
-    if path.is_empty() || path.len() > 4096u64 {
-        return .None
-    }
-    let clean: str = gpu.pl_strip_trailing_seps(path.trim())
-    if clean.is_empty() {
-        return .None
-    }
-    if is_shaderpack_folder(clean) {
-        return .Some(compile_folder_pack_with_env(
-            name,
-            clean,
-            dim_id,
-            profile,
-            overrides,
-            cfg,
-            mc_version,
-            os_tag,
-        ))
-    }
-    match read_zip_archive_bounded(path) {
-        .Some(zbytes) => .Some(gpu.compile_zip_pack_with_env(
-            name,
-            path,
-            zbytes.view_of(),
-            dim_id,
-            profile,
-            overrides,
-            cfg,
-            mc_version,
-            os_tag,
-        )),
-        .None => .None,
-    }
-}
-
-priv fn bs_as_activate_compiled_and_log(
-    mut st: gpu.ShaderHostState,
-    name: str,
-    path: str,
-    move compiled_res: Result<gpu.CompiledZipPack, gpu.StageDiagnostic>,
-    opts: gpu.ShaderPackOptions,
-    vw: u32,
-    vh: u32,
-    fail_query: str,
-) needs { gl_api.GlDispatch } {
-    st.pending_zip_pack_id = ""
-    st.pending_zip_recompile = false
-    st.zip_activation_count += 1u64
-    gpu.bs_reset_gpu_lighting_flags(mut st)
-    let res: Result<u32, gpu.StageDiagnostic> = match move compiled_res {
-        .Ok(compiled) => gpu.activate_compiled_pack_gpu(mut st, move compiled, opts, vw, vh),
-        .Err(diag) => {
-            gpu.quarantine_to_off_gpu(mut st, gpu.format_stage_diagnostic(diag))
-            .Err(move diag)
-        },
-    }
-    st.pending_zip_pack_id = ""
-    st.pending_zip_recompile = false
-    st.pending_gbuffer_sync = false
-    match res {
-        .Ok(slot) => {
-            gpu.bs_sync_pass_rt_pack_id(mut st, slot)
-            gpu.bs_clear_failed_zip_hash(mut st)
-            st.pending_host_zip_error_clear = false
-            gpu.bs_as_log_zip_activated(mut st, slot)
-        },
-        .Err(diag) => {
-            gpu.bs_reset_gpu_lighting_flags(mut st)
-            let reason: str = gpu.format_stage_diagnostic(diag)
-            let q: str = if !fail_query.trim().is_empty() {
-                fail_query
-            } else if !path.trim().is_empty() {
-                path
-            } else {
-                name
-            }
-            gpu.bs_record_failed_zip_query(mut st, q)
-            st.pending_host_zip_error_clear = true
-            st.last_logged_error = st.last_pack_error.clone()
-            st.last_logged_active_zip_key = ""
-            gpu.bs_as_push_log(mut st, gpu.BS_AS_LOG_ERROR, "bloodstream: zip pack failed '${path}': ${reason}")
-        },
-    }
-}
-
-priv fn maybe_activate_pending_zip_gpu(
-    mut st: gpu.ShaderHostState,
-    frame_bytes: [u8],
-    vw: u32,
-    vh: u32,
-) needs { gl_api.GlDispatch, std.sys.Fs } {
-    let opt_frame_dim: Option<i32> = bs_frame_dim_id(frame_bytes)
-    if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
-        let zi: u64 = zidx.to_u64()
-        let pack_dim: i32 = st.zip_packs[zi].dim_id
-        if bs_active_zip_dim_mismatch(st, opt_frame_dim, st.zip_packs[zi].id, pack_dim) {
-            st.pending_zip_recompile = true
-        }
-        let rt_stale: bool = bs_pass_rt_dim_stale(st, st.zip_packs[zi].id, pack_dim)
-        let needs_init: bool = !st.pass_rt.ready
-            || st.pass_rt.pack_id != st.zip_packs[zi].id
-            || st.pending_zip_recompile
-            || rt_stale
-        if !needs_init {
-            if !st.pending_zip_pack_id.is_empty() && gpu.bs_as_zip_matches_query(st.zip_packs[zi], st.pending_zip_pack_id) {
-                let p_trim: str = st.pending_zip_pack_id.trim().clone()
-                if gpu.bs_as_looks_like_pack_path(p_trim) && gpu.bs_as_should_replace_zip_path(st.zip_packs[zi].path, p_trim) {
-                    st.zip_packs[zi].path = p_trim
-                }
-                st.pending_zip_pack_id = ""
-            }
-            gpu.bs_refresh_lighting_flags(mut st)
-            return
-        }
-        if !gl_api.GlDispatch.ready() {
-            return
-        }
-        let target_ver: u16 = gpu.clamp_target_version(st.zip_target_version)
-        let opts: gpu.ShaderPackOptions = gpu.ShaderPackOptions.cloned(st.zip_options)
-        let target_id: str = st.zip_packs[zi].id.clone()
-        let target_name: str = st.zip_packs[zi].name.clone()
-        let target_path: str = st.zip_packs[zi].path.clone()
-        let dim_id: i32 = opt_frame_dim ?? pack_dim
-        let fail_q: str = if !st.pending_zip_pack_id.is_empty() {
-            std.mem.replace<str>(mut st.pending_zip_pack_id, "")
-        } else if !target_path.is_empty() {
-            target_path.clone()
-        } else {
-            target_id.clone()
-        }
-        if gpu.bs_try_reuse_compiled_pack(mut st, zidx, target_id, vw, vh, fail_q) {
-            return
-        }
-        let (cfg, mc_version, os_tag): (gpu.CoreUpgradeConfig, u32, glsl.BuiltinOsTag) = bs_saved_compile_env(st, target_id, target_ver)
-        // Destroy any outgoing GPU runtime before loading or compiling a replacement pack.
-        gpu.bs_teardown_pass_rt(mut st)
-        if target_path.is_empty() {
-            gpu.bs_record_failed_zip_query(mut st, fail_q)
-            gpu.bs_as_log_quarantine(mut st, "external shaderpack has no archive path: ${target_id}")
-            return
-        }
-        match bs_as_try_compile_pack_path(target_name, target_path, dim_id, opts.profile, opts.overrides.view_of(), cfg, mc_version, os_tag) {
-            .Some(compiled_res) => {
-                bs_as_activate_compiled_and_log(mut st, target_name, target_path, move compiled_res, opts, vw, vh, fail_q)
-            },
-            .None => {
-                gpu.bs_record_failed_zip_query(mut st, fail_q)
-                gpu.bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${target_path}")
-            },
-        }
-        return
-    }
-
-    if !gl_api.GlDispatch.ready() {
-        return
-    }
-    if st.active_zip_pack.is_none() && st.active_pack == 0u32 && !st.pending_zip_pack_id.is_empty() {
-        let pid: str = st.pending_zip_pack_id.clone()
-        let pid_trimmed: str = pid.trim().clone()
-        if gpu.bs_as_find_zip_pack(st, pid_trimmed) is .Some(zidx) {
-            st.pending_zip_pack_id = ""
-            let zi: u64 = zidx.to_u64()
-            if zi < st.zip_packs.len()
-                && gpu.bs_as_looks_like_pack_path(pid_trimmed)
-                && gpu.bs_as_should_replace_zip_path(st.zip_packs[zi].path, pid_trimmed)
-            {
-                st.zip_packs[zi].path = pid_trimmed.clone()
-            }
-            let _: bool = gpu.select_zip_pack(mut st, zidx, true)
-            let target_id: str = st.zip_packs[zi].id.clone()
-            let pack_dim: i32 = st.zip_packs[zi].dim_id
-            if bs_active_zip_dim_mismatch(st, opt_frame_dim, target_id, pack_dim) {
-                st.pending_zip_recompile = true
-            }
-            let rt_stale: bool = bs_pass_rt_dim_stale(st, target_id, pack_dim)
-            if st.pass_rt.ready && !st.pending_zip_recompile && !rt_stale && st.pass_rt.pack_id == target_id {
-                gpu.bs_refresh_lighting_flags(mut st)
-                return
-            }
-            if gpu.bs_try_reuse_compiled_pack(mut st, zidx, target_id, vw, vh, pid_trimmed) {
-                return
-            }
-            let target_ver: u16 = gpu.clamp_target_version(st.zip_target_version)
-            let (cfg, mc_version, os_tag): (gpu.CoreUpgradeConfig, u32, glsl.BuiltinOsTag) = bs_saved_compile_env(st, target_id, target_ver)
-            gpu.bs_teardown_pass_rt(mut st)
-            let opts: gpu.ShaderPackOptions = gpu.ShaderPackOptions.cloned(st.zip_options)
-            let target_name: str = st.zip_packs[zi].name.clone()
-            let target_path: str = st.zip_packs[zi].path.clone()
-            let dim_id: i32 = opt_frame_dim ?? pack_dim
-            if !target_path.is_empty() {
-                match bs_as_try_compile_pack_path(target_name, target_path, dim_id, opts.profile, opts.overrides.view_of(), cfg, mc_version, os_tag) {
-                    .Some(compiled_res) => {
-                        bs_as_activate_compiled_and_log(mut st, target_name, target_path, move compiled_res, opts, vw, vh, pid_trimmed)
-                    },
-                    .None => {
-                        if gpu.bs_as_looks_like_pack_path(pid_trimmed) && pid_trimmed != target_path {
-                            match bs_as_try_compile_pack_path(target_name, pid_trimmed, dim_id, opts.profile, opts.overrides.view_of(), cfg, mc_version, os_tag) {
-                                .Some(compiled_res) => {
-                                    st.zip_packs[zi].path = pid_trimmed.clone()
-                                    bs_as_activate_compiled_and_log(mut st, target_name, pid_trimmed, move compiled_res, opts, vw, vh, pid_trimmed)
-                                },
-                                .None => {
-                                    gpu.bs_record_failed_zip_query(mut st, pid_trimmed)
-                                    gpu.bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${target_path}")
-                                },
-                            }
-                        } else {
-                            gpu.bs_record_failed_zip_query(mut st, pid_trimmed)
-                            gpu.bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${target_path}")
-                        }
-                    },
-                }
-            } else {
-                gpu.bs_record_failed_zip_query(mut st, pid_trimmed)
-                gpu.bs_as_log_quarantine(mut st, "external shaderpack has no archive path: ${target_id}")
-            }
-        } else if gpu.has_zip_extension(pid_trimmed) || is_shaderpack_folder(pid_trimmed) {
-            st.pending_zip_pack_id = ""
-            gpu.bs_teardown_pass_rt(mut st)
-            let target_ver: u16 = gpu.clamp_target_version(st.zip_target_version)
-            let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.for_version(target_ver)
-            let opts: gpu.ShaderPackOptions = gpu.ShaderPackOptions.cloned(st.zip_options)
-            let dim_id: i32 = opt_frame_dim ?? 0i32
-            match bs_as_try_compile_pack_path("", pid_trimmed, dim_id, opts.profile, opts.overrides.view_of(), cfg, gpu.PL_DEFAULT_MC_VERSION, .None) {
-                .Some(compiled_res) => {
-                    bs_as_activate_compiled_and_log(mut st, "", pid_trimmed, move compiled_res, opts, vw, vh, pid_trimmed)
-                },
-                .None => {
-                    gpu.bs_record_failed_zip_query(mut st, pid_trimmed)
-                    gpu.bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${pid_trimmed}")
-                },
-            }
-        } else if st.has_scanned_once {
-            st.pending_zip_pack_id = ""
-            gpu.bs_record_failed_zip_query(mut st, pid_trimmed)
-            gpu.bs_as_log_quarantine(mut st, "shaderpack not found: ${pid_trimmed}")
-        }
-    }
-}
-
-/// Compiles, upgrades, and initializes a shaderpack from either a `.zip` archive or an
-/// unpacked directory (`<path>/shaders/`) via `std.sys.Fs` and `gl_api.GlDispatch`.
-/// On failure, quarantines `st` cleanly back to `Off` with zero leaked GL handles.
+/// Compiles, upgrades, and initializes a shaderpack from either a `.zip` archive or unpacked folder.
 pub fn sh_activate_shaderpack_path_gpu(
     mut st: gpu.ShaderHostState,
     name: str,
@@ -966,19 +125,5 @@ pub fn sh_activate_shaderpack_path_gpu(
     view_w: u32,
     view_h: u32,
 ) -> Result<u32, gpu.StageDiagnostic> needs { gl_api.GlDispatch, std.sys.Fs } {
-    let compiled: gpu.CompiledZipPack = match compile_shaderpack_path(
-        name,
-        path,
-        dim_id,
-        opts.profile,
-        opts.overrides.view_of(),
-        upgrade_cfg,
-    ) {
-        .Ok(c) => move c,
-        .Err(diag) => {
-            gpu.quarantine_to_off_gpu(mut st, gpu.format_stage_diagnostic(diag))
-            return .Err(move diag)
-        },
-    }
-    gpu.activate_compiled_pack_gpu(mut st, move compiled, opts, view_w, view_h)
+    gpu.sh_activate_shaderpack_path_gpu(mut st, name, path, dim_id, opts, upgrade_cfg, view_w, view_h)
 }

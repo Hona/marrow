@@ -68,7 +68,7 @@ priv const ENT_TAG_TOMBSTONED: u16 = 3u16
 /// Registry category stored inside a `DefIdRemap`.
 @derive(Copy, Eq)
 pub enum RemapKind {
-    /// Block definitions (for example `enderio:alloy_smelter`).
+    /// Block definitions (for example `ember:forge`).
     Block,
     /// Item definitions.
     Item,

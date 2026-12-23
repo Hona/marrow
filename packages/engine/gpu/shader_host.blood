@@ -2175,7 +2175,12 @@ pub const BS_SHADER_FLAG_SUPPRESS_CLOUDS: u8 = wire.SHADER_STATE_FLAG_SUPPRESS_C
 
 /// Internal shader-host helper `bs_pass_rt_active` exported for workspace callers.
 pub fn bs_pass_rt_active(st: ShaderHostState) -> bool {
-    st.pass_rt.ready
+    let valid_slot: bool = match st.active_zip_pack {
+        .Some(zidx) => zidx.to_u64() < st.zip_packs.len(),
+        .None => false,
+    }
+    valid_slot
+        && st.pass_rt.ready
         && !st.pending_zip_recompile
         && active_source_kind(st) == .ExternalZipPack
         && !bs_pass_rt_pack_mismatch(st)
@@ -3296,6 +3301,143 @@ pub fn sh_bind_tv20_stage_pass(
     st.pass_rt.pool = move pool
     st.active_compiled_pack = .Some(move pack)
     res
+}
+
+/// Pure-data view of one `.zip` shaderpack option row for the right-docked `B` drawer UI.
+pub struct ZipOptionView {
+    /// Stable deduplicated UI node ID (`bloodstream.zip.opt.<slug>`).
+    pub node_id: str
+    /// Raw option name inside `meta.options`.
+    pub name: str
+    /// Display label (`opt-<idx>` fallback when `name` is blank).
+    pub label: str
+    /// `true` when the option is a boolean `.Toggle`, `false` for value cycle buttons.
+    pub is_toggle: bool
+    /// Effective boolean value when `is_toggle` is `true`.
+    pub enabled: bool
+    /// Effective string value when `is_toggle` is `false`.
+    pub value_str: str
+}
+
+priv fn sh_opt_has_any_empty_or_dup(options: [glsl.ShaderOption]) -> bool {
+    let n: u64 = options.len()
+    let i: u64 = 0u64
+    while i < n {
+        let a: str = options[i].name.trim()
+        if a.is_empty() {
+            return true
+        }
+        let j: u64 = i + 1u64
+        while j < n {
+            if options[j].name.trim() == a {
+                return true
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sh_opt_raw_exists_after(options: [glsl.ShaderOption], after: u64, cand: str) -> bool {
+    let j: u64 = after + 1u64
+    while j < options.len() {
+        if options[j].name.trim() == cand {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+priv fn sh_zip_opt_node_id(options: [glsl.ShaderOption], target: u64) -> str {
+    if target >= options.len() {
+        return "bloodstream.zip.opt.slot-${target}"
+    }
+    let raw: str = options[target].name.trim()
+    if !raw.is_empty() && !sh_opt_has_any_empty_or_dup(options) {
+        return "bloodstream.zip.opt.${raw}"
+    }
+    let assigned: Vec<str> = Vec.with_capacity<str>(target + 1u64)
+    let i: u64 = 0u64
+    while i <= target {
+        let ri: str = options[i].name.trim()
+        let base: str = if ri.is_empty() { "slot-${i}" } else { ri.clone() }
+        let cand: str = base.clone()
+        let suffix: u64 = 2u64
+        while bs_as_str_vec_contains(assigned, cand) || (suffix > 2u64 && sh_opt_raw_exists_after(options, i, cand)) {
+            cand = "${base}-${suffix}"
+            suffix += 1u64
+        }
+        if i == target {
+            return "bloodstream.zip.opt.${cand}"
+        }
+        assigned.push(move cand)
+        i += 1u64
+    }
+    "bloodstream.zip.opt.slot-${target}"
+}
+
+/// Builds up to `max_rows` resolved `ZipOptionView` entries for `st.zip_packs[zidx]` without exposing `glsl` types to callers.
+pub fn sh_zip_option_views(st: ShaderHostState, zidx: u32, max_rows: u64) -> Vec<ZipOptionView> {
+    let out: Vec<ZipOptionView> = Vec.new<ZipOptionView>()
+    if zidx.to_u64() >= st.zip_packs.len() {
+        return out
+    }
+    let meta: ZipPackMeta = clone_zip_pack_meta(st.zip_packs[zidx.to_u64()])
+    let props: glsl.ShaderProps = active_zip_props(st)
+    let shown: u64 = 0u64
+    while shown < meta.options.len() && shown < max_rows {
+        let oname: str = meta.options[shown].name.clone()
+        let opt_id: str = sh_zip_opt_node_id(meta.options.view_of(), shown)
+        let opt_lbl: str = if oname.trim().is_empty() { "opt-${shown}" } else { oname.clone() }
+        let is_toggle: bool = meta.options[shown].kind == .Toggle
+        if is_toggle {
+            let cur_on: bool = match effective_option_enabled(meta.options.view_of(), props, st.zip_options, oname) {
+                .Some(bv) => bv,
+                .None => meta.options[shown].enabled,
+            }
+            out.push(ZipOptionView {
+                node_id: move opt_id,
+                name: move oname,
+                label: move opt_lbl,
+                is_toggle: true,
+                enabled: cur_on,
+                value_str: "",
+            })
+        } else {
+            let cur_v: str = match effective_option_value(meta.options.view_of(), props, st.zip_options, oname) {
+                .Some(sv) => move sv,
+                .None => meta.options[shown].default_value.clone(),
+            }
+            out.push(ZipOptionView {
+                node_id: move opt_id,
+                name: move oname,
+                label: move opt_lbl,
+                is_toggle: false,
+                enabled: false,
+                value_str: move cur_v,
+            })
+        }
+        shown += 1u64
+    }
+    out
+}
+
+/// Applies a toggle or cycle interaction on `oname` inside `st.zip_packs[zidx]` and marks `pending_zip_recompile` and `dirty_config`.
+pub fn sh_apply_zip_option_click(mut st: ShaderHostState, zidx: u32, oname: str, is_toggle: bool, next_on: bool) {
+    if zidx.to_u64() >= st.zip_packs.len() {
+        return
+    }
+    if is_toggle {
+        ShaderPackOptions.set_toggle(mut st.zip_options, oname, next_on)
+    } else {
+        let meta: ZipPackMeta = clone_zip_pack_meta(st.zip_packs[zidx.to_u64()])
+        let props: glsl.ShaderProps = active_zip_props(st)
+        let _ov: Option<glsl.OptionOverride> = toggle_shader_option(mut st.zip_options, meta.options.view_of(), props, oname)
+    }
+    st.pending_zip_recompile = true
+    st.dirty_config = true
 }
 
 /// Returns `true` when `haystack` contains `needle` using ASCII case-insensitive matching.

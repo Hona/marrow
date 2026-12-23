@@ -1,29 +1,16 @@
 namespace cli
 
-// Subcommand: `import-assets [<mod>] <archive.zip> -o <out.clot> [--policy <import.bcfg> | --bcfg <import.bcfg>] [--extra-jar <path>]... [--mc <version>] [--compile-sections | --no-compile-sections] [--inspect] [--json]`
+// Subcommand: `import-assets (<mod-dir> | --policy <import.bcfg>) <archive.zip> -o <out.clot> [--extra-jar <path>]... [--mc <version>] [--compile-sections | --no-compile-sections] [--inspect] [--json]`
+//
+// What may be imported is written in the mod's own `import.bcfg`; the CLI knows no mod by name.
 
 priv const IMPORT_MAX_ATLAS_DIM: u32 = 4096u32
 priv const IMPORT_MAX_ENTRIES: u32 = 65534u32
 priv const IMPORT_MAX_TOTAL_UNCOMP: u64 = 1_073_741_824u64
 priv const IMPORT_MAX_MC_VERSION_LEN: u64 = 32u64
 
-/// Parses an upstream mod family name (`mekanism`, `enderio`, `refinedstorage`, `jei`, `laserio`).
-pub fn parse_upstream_kind(raw: str) -> Option<importer.UpstreamKind> {
-    let lower: str = ascii_lower_str(raw)
-    if lower == "mekanism" {
-        .Some(importer.UpstreamKind.Mekanism)
-    } else if lower == "enderio" {
-        .Some(importer.UpstreamKind.EnderIo)
-    } else if lower == "refinedstorage" {
-        .Some(importer.UpstreamKind.RefinedStorage)
-    } else if lower == "jei" {
-        .Some(importer.UpstreamKind.Jei)
-    } else if lower == "laserio" {
-        .Some(importer.UpstreamKind.LaserIo)
-    } else {
-        .None
-    }
-}
+/// File name of the import policy inside a mod folder.
+priv const IMPORT_POLICY_FILE: str = "import.bcfg"
 
 priv fn ascii_lower_str(s: str) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
@@ -361,11 +348,14 @@ priv struct ImportReportMeta {
     pub license_path: str
     /// Lowercase hex BLAKE3-256 digest of the emitted `.clot` (empty for `"inspect"`).
     pub blake3_hex: str
+    /// Upstream commit SHA the policy pins for the target Minecraft version.
+    pub pinned_sha: str
 }
 
 /// Serializes an `importer.ImportReport` into RFC 8259 JSON with zeroed section counts.
 pub fn format_import_report_json(
-    profile: importer.UpstreamProfile,
+    policy: importer.ImportPolicy,
+    pinned_sha: str,
     mode: str,
     out_path: str,
     license_path: str,
@@ -377,13 +367,14 @@ pub fn format_import_report_json(
         out_path: out_path.clone()
         license_path: license_path.clone()
         blake3_hex: blake3_hex.clone()
+        pinned_sha: pinned_sha.clone()
     }
-    format_import_report_json_with_metrics(profile, meta, rep, empty_clot_metrics())
+    format_import_report_json_with_metrics(policy, meta, rep, empty_clot_metrics())
 }
 
 /// Serializes an `importer.ImportReport` and decoded `.clot` section metrics into RFC 8259 JSON.
 priv fn format_import_report_json_with_metrics(
-    profile: importer.UpstreamProfile,
+    policy: importer.ImportPolicy,
     meta: ImportReportMeta,
     rep: importer.ImportReport,
     metrics: ClotSectionMetrics,
@@ -392,13 +383,13 @@ priv fn format_import_report_json_with_metrics(
     jb.push_str("{\"ok\":true,\"mode\":")
     json_push_str(mut jb, meta.mode)
     jb.push_str(",\"upstream\":")
-    json_push_str(mut jb, profile.id)
+    json_push_str(mut jb, policy.mod_id)
     jb.push_str(",\"repo\":")
-    json_push_str(mut jb, profile.repo)
+    json_push_str(mut jb, policy.upstream_repo)
     jb.push_str(",\"pinned_sha\":")
-    json_push_str(mut jb, profile.pinned_sha)
+    json_push_str(mut jb, meta.pinned_sha)
     jb.push_str(",\"spdx\":")
-    json_push_str(mut jb, profile.spdx)
+    json_push_str(mut jb, policy.license)
     jb.push_str(",\"out\":")
     json_push_str(mut jb, meta.out_path)
     jb.push_str(",\"license\":")
@@ -485,16 +476,17 @@ priv fn import_emit_error(as_json: bool, msg: str) needs { std.sys.Stdio } {
 }
 
 priv fn import_usage_line() -> str {
-    "usage: marrow import-assets [<mod>] <archive.zip> -o <out.clot> [--policy <import.bcfg> | --bcfg <import.bcfg>] [--extra-jar <path>]... [--mc <version>] [--compile-sections | --no-compile-sections] [--inspect] [--json]"
+    "usage: marrow import-assets (<mod-dir> | --policy <import.bcfg>) <archive.zip> -o <out.clot> [--extra-jar <path>]... [--mc <version>] [--compile-sections | --no-compile-sections] [--inspect] [--json]"
 }
 
 priv fn import_print_usage() needs { std.sys.Stdio } {
     out_line(import_usage_line())
+    out_line("  <mod-dir>              mod folder whose import.bcfg says what may be imported")
+    out_line("  --policy <path>        that file itself, instead of a mod folder (alias: --bcfg)")
     out_line("  -o <out.clot>          output .clot path (required unless --inspect is set)")
-    out_line("  --policy <path>        declarative import.bcfg policy file (alias: --bcfg)")
-    out_line("  --extra-jar <path>     repeatable companion JAR/ZIP merged in order (requires --policy)")
-    out_line("  --mc <version>         optional target Minecraft version for upstream profile SHA (1..=32 safe printable ASCII chars)")
-    out_line("  --compile-sections     compile MTAG/MRC2/MMDL/MLOC2 binary sections (default on with --policy)")
+    out_line("  --extra-jar <path>     repeatable companion JAR/ZIP merged in order")
+    out_line("  --mc <version>         optional target Minecraft version for the pinned upstream SHA (1..=32 safe printable ASCII chars)")
+    out_line("  --compile-sections     compile MTAG/MRC2/MMDL/MLOC2 binary sections (default)")
     out_line("  --no-compile-sections  disable compiled MTAG/MRC2/MMDL/MLOC2 sections")
     out_line("  --inspect              inspect archive contents without writing .clot or license files")
     out_line("  --json                 emit machine-readable JSON output")
@@ -529,8 +521,7 @@ priv fn import_print_warnings(warnings: Vec<str>) needs { std.sys.Stdio } {
 
 /// Parsed CLI options for `marrow import-assets`.
 pub struct ImportAssetsOptions {
-    /// Upstream mod family kind (ignored when `policy_path` is provided without a `<mod>` arg).
-    pub kind: importer.UpstreamKind
+
     /// Path to the primary input upstream `.zip` or `.jar` archive.
     pub archive_path: str
     /// Destination `.clot` path (empty when `--inspect` is set without `-o`).
@@ -543,7 +534,7 @@ pub struct ImportAssetsOptions {
     pub show_help: bool
     /// Optional target Minecraft version from `--mc` (empty when omitted).
     pub mc_version: str
-    /// Optional declarative `import.bcfg` policy path from `--policy` or `--bcfg` (empty when omitted).
+    /// Declarative `import.bcfg` policy path, from `--policy`, `--bcfg` or the mod folder.
     pub policy_path: str
     /// Whether to emit compiled `MTAG`, `MRC2`, `MMDL`, and `MLOC2` sections (slots `10..=13`).
     pub compile_sections: bool
@@ -561,7 +552,7 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
     let has_mc: bool = false
     let policy_path: str = ""
     let has_policy: bool = false
-    let compile_mode: u8 = 0u8
+    let compile_sections: bool = true
     let extra_jars: Vec<str> = Vec.new<str>()
     let inspect_only: bool = false
     let as_json: bool = false
@@ -571,7 +562,7 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
         let a: str = args[i].clone()
         if a == "-h" || a == "--help" {
             return .Ok(ImportAssetsOptions {
-                kind: importer.UpstreamKind.Mekanism,
+
                 archive_path: "",
                 out_path: "",
                 inspect_only: false,
@@ -610,9 +601,9 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
             i += 1u64
             extra_jars.push(args[i].clone())
         } else if a == "--compile-sections" {
-            compile_mode = 1u8
+            compile_sections = true
         } else if a == "--no-compile-sections" {
-            compile_mode = 2u8
+            compile_sections = false
         } else if a == "--inspect" {
             inspect_only = true
         } else if a == "--json" {
@@ -631,34 +622,23 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
         i += 1u64
     }
 
-    let kind_str: str = ""
     let archive_path: str = ""
     if has_policy && pos0.len() > 0u64 && pos1.len() == 0u64 {
         archive_path = pos0
-    } else if pos0.len() > 0u64 && pos1.len() > 0u64 {
-        kind_str = pos0
+    } else if has_policy && pos1.len() > 0u64 {
+        return .Err("give either a mod folder or --policy, not both")
+    } else if pos1.len() > 0u64 {
+        policy_path = pjoin(pos0, IMPORT_POLICY_FILE)
         archive_path = pos1
     } else {
         return .Err(import_usage_line())
     }
 
-    let kind: importer.UpstreamKind = if kind_str.len() > 0u64 {
-        match parse_upstream_kind(kind_str) {
-            .Some(k) => k,
-            .None => return .Err("unknown upstream '${kind_str}' (expected mekanism, enderio, refinedstorage, jei, or laserio)"),
-        }
-    } else {
-        importer.UpstreamKind.Mekanism
-    }
-
     if !is_safe_cli_file_path(archive_path) {
         return .Err("unsafe archive path '${archive_path}'")
     }
-    if has_policy && !is_safe_cli_file_path(policy_path) {
+    if !is_safe_cli_file_path(policy_path) {
         return .Err("unsafe policy path '${policy_path}'")
-    }
-    if extra_jars.len() > 0u64 && !has_policy {
-        return .Err("--extra-jar requires --policy <import.bcfg> (or --bcfg)")
     }
     let ei: u64 = 0u64
     while ei < extra_jars.len() {
@@ -678,16 +658,7 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
         return .Err("invalid value for --mc (expected 1..=32 safe printable ASCII characters)")
     }
 
-    let compile_sections: bool = if compile_mode == 1u8 {
-        true
-    } else if compile_mode == 2u8 {
-        false
-    } else {
-        has_policy
-    }
-
     .Ok(ImportAssetsOptions {
-        kind: kind,
         archive_path: move archive_path,
         out_path: move out_path,
         inspect_only: inspect_only,
@@ -698,22 +669,6 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
         compile_sections: compile_sections,
         extra_jars: move extra_jars,
     })
-}
-
-priv fn import_profile_from_policy(
-    kind: importer.UpstreamKind,
-    policy: importer.ImportPolicy,
-    mc_version: str,
-) -> importer.UpstreamProfile {
-    importer.UpstreamProfile {
-        kind: kind,
-        id: policy.mod_id.clone(),
-        repo: policy.upstream_repo.clone(),
-        pinned_sha: importer.policy_sha_for_mc(policy, mc_version),
-        spdx: policy.license.clone(),
-        copyright_line: policy.authors.clone(),
-        notice_url: "",
-    }
 }
 
 priv fn import_load_archive_list(
@@ -739,21 +694,22 @@ priv fn import_load_archive_list(
 }
 
 priv fn import_emit_inspect(
-    profile: importer.UpstreamProfile,
+    policy: importer.ImportPolicy,
+    pinned_sha: str,
     rep: importer.ImportReport,
     metrics: ClotSectionMetrics,
     as_json: bool,
 ) needs { std.sys.Stdio } {
     if as_json {
         if metrics == empty_clot_metrics() {
-            out_line(format_import_report_json(profile, "inspect", "", "", "", rep))
+            out_line(format_import_report_json(policy, pinned_sha, "inspect", "", "", "", rep))
         } else {
-            let meta: ImportReportMeta = ImportReportMeta { mode: "inspect", out_path: "", license_path: "", blake3_hex: "" }
-            out_line(format_import_report_json_with_metrics(profile, meta, rep, metrics))
+            let meta: ImportReportMeta = ImportReportMeta { mode: "inspect", out_path: "", license_path: "", blake3_hex: "", pinned_sha: pinned_sha.clone() }
+            out_line(format_import_report_json_with_metrics(policy, meta, rep, metrics))
         }
     } else {
-        out_line("inspect ${profile.id} (${profile.repo}, ${profile.spdx}):")
-        out_line("  pinned_sha:    ${profile.pinned_sha}")
+        out_line("inspect ${policy.mod_id} (${policy.upstream_repo}, ${policy.license}):")
+        out_line("  pinned_sha:    ${pinned_sha}")
         out_line("  total_entries: ${rep.total_entries}")
         out_line("  included:      textures=${rep.included_textures} models=${rep.included_models} blockstates=${rep.included_blockstates} recipes=${rep.included_recipes} langs=${rep.included_langs} tags=${rep.included_tags} sounds=${rep.included_sounds} other=${rep.included_other} total=${rep.included_total}")
         out_line("  excluded:      ${rep.excluded_count}")
@@ -764,7 +720,8 @@ priv fn import_emit_inspect(
 }
 
 priv fn import_finish_write(
-    profile: importer.UpstreamProfile,
+    policy: importer.ImportPolicy,
+    pinned_sha: str,
     out_path: str,
     as_json: bool,
     move out: importer.ImportOutput,
@@ -795,11 +752,12 @@ priv fn import_finish_write(
             out_path: out_path.clone()
             license_path: license_path.clone()
             blake3_hex: b3_hex.clone()
+            pinned_sha: pinned_sha.clone()
         }
-        out_line(format_import_report_json_with_metrics(profile, meta, rep, metrics))
+        out_line(format_import_report_json_with_metrics(policy, meta, rep, metrics))
     } else {
-        out_line("imported ${profile.id} -> ${out_path} (${rep.clot_bytes} B, blake3 ${b3_hex})")
-        out_line("  pinned_sha:    ${profile.pinned_sha}")
+        out_line("imported ${policy.mod_id} -> ${out_path} (${rep.clot_bytes} B, blake3 ${b3_hex})")
+        out_line("  pinned_sha:    ${pinned_sha}")
         out_line("  license:       ${license_path}")
         out_line("  total_entries: ${rep.total_entries}")
         out_line("  included:      textures=${rep.included_textures} models=${rep.included_models} blockstates=${rep.included_blockstates} recipes=${rep.included_recipes} langs=${rep.included_langs} tags=${rep.included_tags} sounds=${rep.included_sounds} other=${rep.included_other} total=${rep.included_total} failed_pngs=${rep.failed_pngs}")
@@ -834,7 +792,7 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
         import_print_usage()
         return 0u8
     }
-    let kind: importer.UpstreamKind = opts.kind
+
     let archive_path: str = move opts.archive_path
     let out_path: str = move opts.out_path
     let mc_version: str = move opts.mc_version
@@ -862,102 +820,27 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
         },
     }
 
-    if policy_path.len() > 0u64 {
-        let .Some(bcfg_raw) = fs_read_text(policy_path) else {
-            import_emit_error(as_json, "cannot read policy: ${policy_path}")
+    let .Some(bcfg_raw) = fs_read_text(policy_path) else {
+        import_emit_error(as_json, "cannot read policy: ${policy_path}")
+        return 1u8
+    }
+    let policy: importer.ImportPolicy = match importer.parse_import_policy_bcfg(bcfg_raw) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            import_emit_error(as_json, "${policy_path}: ${error}")
             return 1u8
-        }
-        let policy: importer.ImportPolicy = match importer.parse_import_policy_bcfg(bcfg_raw) {
-            .Ok { value } => move value,
-            .Err { error } => {
-                import_emit_error(as_json, "${policy_path}: ${error}")
-                return 1u8
-            },
-        }
-        if !importer.is_permissive_license(policy.license) {
-            import_emit_error(as_json, "${policy_path}: rejected non-permissive license '${policy.license}'")
-            return 1u8
-        }
-        let profile: importer.UpstreamProfile = import_profile_from_policy(kind, policy, mc_version)
-        let compile_opts: importer.ImportCompileOptions = if compile_sections {
-            importer.ImportCompileOptions.compiled(policy.include_c_tags)
-        } else {
-            importer.ImportCompileOptions.defaults()
-        }
-
-        if extra_jars.len() == 0u64 && inspect_only {
-            let rep_opt: Option<importer.ImportReport> = try {
-                .Some(importer.inspect_archive_with_policy(policy, raw_zip.view_of(), IMPORT_MAX_ENTRIES, IMPORT_MAX_TOTAL_UNCOMP)?)
-            } catch {
-                e => {
-                    import_emit_error(as_json, "${archive_path}: ${format_zip_err(e)}")
-                    .None
-                },
-            }
-            let rep: importer.ImportReport = match rep_opt {
-                .Some(r) => move r,
-                .None => return 1u8,
-            }
-            import_emit_inspect(profile, rep, empty_clot_metrics(), as_json)
-            return 0u8
-        }
-
-        let extra_count: u64 = extra_jars.len()
-        let out_opt: Option<importer.ImportOutput> = if extra_count > 0u64 {
-            let .Some(archives) = import_load_archive_list(move raw_zip, extra_jars, as_json) else {
-                return 1u8
-            }
-            try {
-                .Some(importer.import_multi_jars_with_policy(
-                    policy,
-                    mc_version,
-                    archives.view_of(),
-                    IMPORT_MAX_ATLAS_DIM,
-                    IMPORT_MAX_ENTRIES,
-                    IMPORT_MAX_TOTAL_UNCOMP,
-                    compile_opts,
-                )?)
-            } catch {
-                e => {
-                    import_emit_error(as_json, "${archive_path} (+${extra_count} extra): ${format_zip_err(e)}")
-                    .None
-                },
-            }
-        } else {
-            try {
-                .Some(importer.compile_archive_with_policy_options(
-                    policy,
-                    mc_version,
-                    raw_zip.view_of(),
-                    IMPORT_MAX_ATLAS_DIM,
-                    IMPORT_MAX_ENTRIES,
-                    IMPORT_MAX_TOTAL_UNCOMP,
-                    compile_opts,
-                )?)
-            } catch {
-                e => {
-                    import_emit_error(as_json, "${archive_path}: ${format_zip_err(e)}")
-                    .None
-                },
-            }
-        }
-        let out: importer.ImportOutput = match out_opt {
-            .Some(o) => move o,
-            .None => return 1u8,
-        }
-        if inspect_only {
-            let metrics: ClotSectionMetrics = inspect_clot_metrics(out.clot_bytes.view_of())
-            import_emit_inspect(profile, out.report, metrics, as_json)
-            return 0u8
-        }
-        return import_finish_write(profile, out_path, as_json, move out)
+        },
+    }
+    let pinned_sha: str = importer.policy_sha_for_mc(policy, mc_version)
+    let compile_opts: importer.ImportCompileOptions = if compile_sections {
+        importer.ImportCompileOptions.compiled(policy.include_c_tags)
+    } else {
+        importer.ImportCompileOptions.defaults()
     }
 
-    let profile: importer.UpstreamProfile = importer.upstream_profile_for_mc(kind, mc_version)
-
-    if inspect_only {
+    if extra_jars.len() == 0u64 && inspect_only {
         let rep_opt: Option<importer.ImportReport> = try {
-            .Some(importer.inspect_archive(kind, raw_zip.view_of(), IMPORT_MAX_ENTRIES, IMPORT_MAX_TOTAL_UNCOMP)?)
+            .Some(importer.inspect_archive_with_policy(policy, raw_zip.view_of(), IMPORT_MAX_ENTRIES, IMPORT_MAX_TOTAL_UNCOMP)?)
         } catch {
             e => {
                 import_emit_error(as_json, "${archive_path}: ${format_zip_err(e)}")
@@ -968,41 +851,82 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
             .Some(r) => move r,
             .None => return 1u8,
         }
-        import_emit_inspect(profile, rep, empty_clot_metrics(), as_json)
+        import_emit_inspect(policy, pinned_sha, rep, empty_clot_metrics(), as_json)
         return 0u8
     }
 
-    let compile_opts: importer.ImportCompileOptions = if compile_sections {
-        importer.ImportCompileOptions.compiled(false)
+    let extra_count: u64 = extra_jars.len()
+    let out_opt: Option<importer.ImportOutput> = if extra_count > 0u64 {
+        let .Some(archives) = import_load_archive_list(move raw_zip, extra_jars, as_json) else {
+            return 1u8
+        }
+        try {
+            .Some(importer.import_multi_jars_with_policy(
+                policy,
+                mc_version,
+                archives.view_of(),
+                IMPORT_MAX_ATLAS_DIM,
+                IMPORT_MAX_ENTRIES,
+                IMPORT_MAX_TOTAL_UNCOMP,
+                compile_opts,
+            )?)
+        } catch {
+            e => {
+                import_emit_error(as_json, "${archive_path} (+${extra_count} extra): ${format_zip_err(e)}")
+                .None
+            },
+        }
     } else {
-        importer.ImportCompileOptions.defaults()
-    }
-    let out_opt: Option<importer.ImportOutput> = try {
-        .Some(importer.compile_archive_to_clot_with_options(
-            kind,
-            mc_version,
-            raw_zip.view_of(),
-            IMPORT_MAX_ATLAS_DIM,
-            IMPORT_MAX_ENTRIES,
-            IMPORT_MAX_TOTAL_UNCOMP,
-            compile_opts,
-        )?)
-    } catch {
-        e => {
-            import_emit_error(as_json, "${archive_path}: ${format_zip_err(e)}")
-            .None
-        },
+        try {
+            .Some(importer.compile_archive_with_policy_options(
+                policy,
+                mc_version,
+                raw_zip.view_of(),
+                IMPORT_MAX_ATLAS_DIM,
+                IMPORT_MAX_ENTRIES,
+                IMPORT_MAX_TOTAL_UNCOMP,
+                compile_opts,
+            )?)
+        } catch {
+            e => {
+                import_emit_error(as_json, "${archive_path}: ${format_zip_err(e)}")
+                .None
+            },
+        }
     }
     let out: importer.ImportOutput = match out_opt {
         .Some(o) => move o,
         .None => return 1u8,
     }
-    import_finish_write(profile, out_path, as_json, move out)
+    if inspect_only {
+        let metrics: ClotSectionMetrics = inspect_clot_metrics(out.clot_bytes.view_of())
+        import_emit_inspect(policy, pinned_sha, out.report, metrics, as_json)
+        return 0u8
+    }
+    import_finish_write(policy, pinned_sha, out_path, as_json, move out)
 }
 
-test "cli_import_laserio_paths_and_report_counters" {
-    assert parse_upstream_kind("laserio") == .Some(importer.UpstreamKind.LaserIo)
-    assert parse_upstream_kind("LaserIO") == .Some(importer.UpstreamKind.LaserIo)
+priv fn import_test_policy() -> importer.ImportPolicy {
+    importer.ImportPolicy {
+        mod_id: "laserio",
+        display_name: "LaserIO",
+        license: "MIT",
+        upstream_repo: "Direwolf20-MC/LaserIO",
+        upstream_sha: "4d278a6351a434d343fbf70d942baeeaf2607536",
+        upstream_mc: "1.21.1",
+        authors: "",
+        allowed_asset_ns: ["laserio"],
+        allowed_data_ns: ["laserio"],
+        denied_prefixes: Vec.new<str>(),
+        denied_exts: Vec.new<str>(),
+        include_c_tags: false,
+        normalize_recipes_26: false,
+        synthesize_26_items: true,
+        mc_sha_overrides: [("26.1.2", "3ec81b9e2ee88ba779144fa45ea249b7d54aeb70")],
+    }
+}
+
+test "cli_import_paths_and_report_counters" {
     assert import_license_sibling_path("C:\\out\\jei.clot") == "C:\\out\\THIRD_PARTY_LICENSES.md"
     assert import_license_sibling_path("out/mek.clot") == "out/THIRD_PARTY_LICENSES.md"
     assert import_license_sibling_path("mek.clot") == "THIRD_PARTY_LICENSES.md"
@@ -1032,8 +956,7 @@ test "cli_import_laserio_paths_and_report_counters" {
         non_pot_textures: 1u32,
         warnings: Vec.new<str>(),
     }
-    let prof: importer.UpstreamProfile = importer.upstream_profile(importer.UpstreamKind.LaserIo)
-    let js: str = format_import_report_json(prof, "import", "out\\l.clot", "out\\THIRD_PARTY_LICENSES.md", "", rep)
+    let js: str = format_import_report_json(import_test_policy(), "", "import", "out\\l.clot", "out\\THIRD_PARTY_LICENSES.md", "", rep)
     assert js.contains("\"upstream\":\"laserio\"")
     assert js.contains("\"included_tags\":2")
     assert js.contains("\"included_sounds\":0")
@@ -1054,6 +977,23 @@ test "cli_import_laserio_paths_and_report_counters" {
         std.json.Bad { .. } => false,
     }
     assert ok
+}
+
+test "the import policy comes from the mod folder or from --policy, never from both or neither" {
+    match parse_import_assets_args(["import-assets", "mods/example", "in.zip", "--inspect"]) {
+        .Ok { value } => assert value.policy_path == "mods/example/import.bcfg" && value.archive_path == "in.zip",
+        .Err { .. } => assert false,
+    }
+    match parse_import_assets_args(["import-assets", "mods/example", "in.zip", "--policy", "p.bcfg", "--inspect"]) {
+        .Err { error } => assert error.contains("not both"),
+        .Ok { .. } => assert false,
+    }
+    match parse_import_assets_args(["import-assets", "in.zip", "--inspect"]) {
+        .Err { error } => assert error.starts_with("usage:"),
+        .Ok { .. } => assert false,
+    }
+    assert parse_import_assets_args(["import-assets", "../example", "in.zip", "--inspect"]) is .Err
+    assert parse_import_assets_args(["import-assets", ".", "in.zip", "--inspect"]) is .Ok
 }
 
 test "cmd_import_path_and_arg_hardening" {
@@ -1082,6 +1022,7 @@ test "cmd_import_path_and_arg_hardening" {
 test "cli_import_mc_version_flag" {
     assert import_usage_line().contains("[--mc <version>]")
 
+    let policy: importer.ImportPolicy = import_test_policy()
     let sha_26: str = "3ec81b9e2ee88ba779144fa45ea249b7d54aeb70"
     let sha_21: str = "4d278a6351a434d343fbf70d942baeeaf2607536"
     let rep: importer.ImportReport = importer.ImportReport {
@@ -1112,31 +1053,26 @@ test "cli_import_mc_version_flag" {
 
     match parse_import_assets_args(["import-assets", "laserio", "in.zip", "-o", "out/laserio.clot", "--mc", "26.1.2"]) {
         .Ok { value } => {
-            assert value.kind == importer.UpstreamKind.LaserIo
             assert value.mc_version == "26.1.2"
-            let p26: importer.UpstreamProfile = importer.upstream_profile_for_mc(value.kind, value.mc_version)
-            assert p26.pinned_sha == sha_26
-            assert p26.pinned_sha == importer.LASERIO_PINNED_SHA_26_1_2
-            assert p26.notice_url.contains(sha_26)
-            let js26: str = format_import_report_json(p26, "import", "out/laserio.clot", "out/THIRD_PARTY_LICENSES.md", "", rep)
+            let p26: str = importer.policy_sha_for_mc(policy, value.mc_version)
+            assert p26 == sha_26
+            let js26: str = format_import_report_json(policy, p26, "import", "out/laserio.clot", "out/THIRD_PARTY_LICENSES.md", "", rep)
             assert js26.contains("\"pinned_sha\":\"3ec81b9e2ee88ba779144fa45ea249b7d54aeb70\"")
-            let lic26: str = importer.render_third_party_license(p26, rep.included_total, rep.excluded_count)
+            let lic26: str = importer.render_policy_license(policy, p26, rep.included_total, rep.excluded_count)
             assert lic26.contains("- **Pinned Commit SHA:** `3ec81b9e2ee88ba779144fa45ea249b7d54aeb70`")
-            assert lic26.contains("- **License URL:** https://github.com/Direwolf20-MC/LaserIO/blob/3ec81b9e2ee88ba779144fa45ea249b7d54aeb70/LICENSE.txt")
+
         },
         .Err { .. } => assert false,
     }
 
     match parse_import_assets_args(["import-assets", "--mc", "1.21.1", "laserio", "in.zip", "--inspect"]) {
         .Ok { value } => {
-            assert value.kind == importer.UpstreamKind.LaserIo
             assert value.mc_version == "1.21.1"
-            let p21: importer.UpstreamProfile = importer.upstream_profile_for_mc(value.kind, value.mc_version)
-            assert p21.pinned_sha == sha_21
-            assert p21.pinned_sha == importer.LASERIO_PINNED_SHA_1_21_1
-            let js21: str = format_import_report_json(p21, "inspect", "", "", "", rep)
+            let p21: str = importer.policy_sha_for_mc(policy, value.mc_version)
+            assert p21 == sha_21
+            let js21: str = format_import_report_json(policy, p21, "inspect", "", "", "", rep)
             assert js21.contains("\"pinned_sha\":\"4d278a6351a434d343fbf70d942baeeaf2607536\"")
-            let lic21: str = importer.render_third_party_license(p21, rep.included_total, rep.excluded_count)
+            let lic21: str = importer.render_policy_license(policy, p21, rep.included_total, rep.excluded_count)
             assert lic21.contains("- **Pinned Commit SHA:** `4d278a6351a434d343fbf70d942baeeaf2607536`")
         },
         .Err { .. } => assert false,
@@ -1145,8 +1081,7 @@ test "cli_import_mc_version_flag" {
     match parse_import_assets_args(["import-assets", "laserio", "in.zip", "-o", "out/laserio.clot"]) {
         .Ok { value } => {
             assert value.mc_version == ""
-            let pdef: importer.UpstreamProfile = importer.upstream_profile_for_mc(value.kind, value.mc_version)
-            assert pdef.pinned_sha == sha_21
+            assert importer.policy_sha_for_mc(policy, value.mc_version) == sha_21
         },
         .Err { .. } => assert false,
     }
@@ -1155,15 +1090,6 @@ test "cli_import_mc_version_flag" {
         .Ok { value } => {
             assert value.show_help
             assert value.mc_version == ""
-        },
-        .Err { .. } => assert false,
-    }
-
-    match parse_import_assets_args(["import-assets", "jei", "in.zip", "--inspect", "--mc", "26.1.2"]) {
-        .Ok { value } => {
-            assert value.mc_version == "26.1.2"
-            let pjei: importer.UpstreamProfile = importer.upstream_profile_for_mc(value.kind, value.mc_version)
-            assert pjei.pinned_sha == importer.upstream_profile(importer.UpstreamKind.Jei).pinned_sha
         },
         .Err { .. } => assert false,
     }
@@ -1239,11 +1165,12 @@ test "cli_import_mc_version_clot_round_trip" {
 
         let zip_path: str = pjoin_os(base, "laserio.zip")
         assert fs_write_bytes(zip_path, zbytes.view_of())
+        assert fs_write_text(pjoin_os(base, IMPORT_POLICY_FILE), importer.encode_import_policy_bcfg(import_test_policy()))
 
         let clot_26: str = pjoin_os(dir_26, "laserio.clot")
         let lic_26_path: str = pjoin_os(dir_26, importer.LICENSE_ASSET_PATH)
         let rc_26: u8 = cmd_import_assets([
-            "import-assets", "laserio", zip_path.clone(), "-o", clot_26.clone(), "--mc", "26.1.2", "--json",
+            "import-assets", base.clone(), zip_path.clone(), "-o", clot_26.clone(), "--mc", "26.1.2", "--json",
         ])
         assert rc_26 == 0u8
 
@@ -1264,7 +1191,6 @@ test "cli_import_mc_version_clot_round_trip" {
             .None => "",
         }
         assert sib_26.contains("- **Pinned Commit SHA:** `3ec81b9e2ee88ba779144fa45ea249b7d54aeb70`")
-        assert sib_26.contains("https://github.com/Direwolf20-MC/LaserIO/blob/3ec81b9e2ee88ba779144fa45ea249b7d54aeb70/LICENSE.txt")
         match pack.lookup_asset(view_26, importer.LICENSE_ASSET_PATH) {
             .Some(emb_26) => assert std.bytes.eq(emb_26, sib_26),
             .None => assert false,
@@ -1273,7 +1199,7 @@ test "cli_import_mc_version_clot_round_trip" {
         let clot_def: str = pjoin_os(dir_def, "laserio.clot")
         let lic_def_path: str = pjoin_os(dir_def, importer.LICENSE_ASSET_PATH)
         let rc_def: u8 = cmd_import_assets([
-            "import-assets", "laserio", zip_path, "-o", clot_def.clone(), "--json",
+            "import-assets", base.clone(), zip_path, "-o", clot_def.clone(), "--json",
         ])
         assert rc_def == 0u8
 
@@ -1299,17 +1225,13 @@ test "cli_import_mc_version_clot_round_trip" {
     }
 }
 test "cli_import_policy_compile_sections_and_extra_jar_args" {
-    assert import_usage_line().contains("[--policy <import.bcfg> | --bcfg <import.bcfg>]")
+    assert import_usage_line().contains("(<mod-dir> | --policy <import.bcfg>)")
     assert import_usage_line().contains("[--extra-jar <path>]...")
     assert import_usage_line().contains("[--compile-sections | --no-compile-sections]")
 
-    // Legacy mode defaults compile_sections to false; --compile-sections enables it.
-    match parse_import_assets_args(["import-assets", "mekanism", "mek.jar", "-o", "out.clot"]) {
-        .Ok { value } => {
-            assert value.policy_path == ""
-            assert !value.compile_sections
-            assert value.extra_jars.is_empty()
-        },
+    // Sections are compiled by default; the last of the two flags wins.
+    match parse_import_assets_args(["import-assets", "mekanism", "mek.jar", "-o", "out.clot", "--no-compile-sections"]) {
+        .Ok { value } => assert !value.compile_sections && value.extra_jars.is_empty(),
         .Err { .. } => assert false,
     }
     match parse_import_assets_args(["import-assets", "mekanism", "mek.jar", "-o", "out.clot", "--compile-sections"]) {
@@ -1317,7 +1239,7 @@ test "cli_import_policy_compile_sections_and_extra_jar_args" {
         .Err { .. } => assert false,
     }
 
-    // --policy defaults compile_sections to true and allows omitting the positional <mod>.
+
     match parse_import_assets_args([
         "import-assets", "--policy", "mods/mekanism/import.bcfg", "mek.jar",
         "--extra-jar", "mekgen.jar", "--extra-jar", "mektools.jar", "-o", "out.clot",
@@ -1333,24 +1255,25 @@ test "cli_import_policy_compile_sections_and_extra_jar_args" {
         .Err { .. } => assert false,
     }
 
-    // --bcfg alias with explicit <mod> and --no-compile-sections opt-out.
+    // --bcfg alias and --no-compile-sections opt-out.
     match parse_import_assets_args([
-        "import-assets", "enderio", "eio.jar", "--bcfg", "mods/enderio/import.bcfg",
+        "import-assets", "eio.jar", "--bcfg", "mods/enderio/import.bcfg",
         "--no-compile-sections", "-o", "out.clot",
     ]) {
         .Ok { value } => {
-            assert value.kind == importer.UpstreamKind.EnderIo
             assert value.policy_path == "mods/enderio/import.bcfg"
             assert !value.compile_sections
         },
         .Err { .. } => assert false,
     }
 
-    // Validation failures.
+    // A mod folder takes companion jars just as --policy does.
     match parse_import_assets_args(["import-assets", "mekanism", "mek.jar", "--extra-jar", "gen.jar", "-o", "out.clot"]) {
-        .Err { error } => assert error.contains("--extra-jar requires --policy"),
-        .Ok { .. } => assert false,
+        .Ok { value } => assert value.extra_jars.len() == 1u64,
+        .Err { .. } => assert false,
     }
+
+    // Validation failures.
     assert parse_import_assets_args(["import-assets", "--policy"]) is .Err
     assert parse_import_assets_args(["import-assets", "--bcfg"]) is .Err
     assert parse_import_assets_args(["import-assets", "--policy", "../bad.bcfg", "a.jar", "--inspect"]) is .Err
@@ -1445,7 +1368,7 @@ test "cli_import_policy_multi_jar_and_section_counts_round_trip" {
         assert mnc.mmdl == 0u64
 
         // JSON report encodes exact mtag, mrcp2, mmdl, mloc2, and vfs_entries keys.
-        let prof: importer.UpstreamProfile = importer.upstream_profile(importer.UpstreamKind.Mekanism)
+
         let rep: importer.ImportReport = importer.ImportReport {
             total_entries: 9u32,
             included_textures: 0u32,
@@ -1471,8 +1394,8 @@ test "cli_import_policy_multi_jar_and_section_counts_round_trip" {
             non_pot_textures: 0u32,
             warnings: Vec.new<str>(),
         }
-        let meta: ImportReportMeta = ImportReportMeta { mode: "import", out_path: "compiled.clot", license_path: "THIRD_PARTY_LICENSES.md", blake3_hex: "" }
-        let js: str = format_import_report_json_with_metrics(prof, meta, rep, mc)
+        let meta: ImportReportMeta = ImportReportMeta { mode: "import", out_path: "compiled.clot", license_path: "THIRD_PARTY_LICENSES.md", blake3_hex: "", pinned_sha: "" }
+        let js: str = format_import_report_json_with_metrics(import_test_policy(), meta, rep, mc)
         let json_ok: bool = try {
             let cur: std.json.Cursor = std.json.Cursor.new(js)
             cur.field("mtag")?.as_u64()? == mc.mtag
@@ -1548,11 +1471,11 @@ test "cli_import_rejects_conflicting_output_and_input_paths" {
 
         // 1. -o naming sibling THIRD_PARTY_LICENSES.md is rejected before writing.
         let lic_out: str = pjoin_os(out_dir, importer.LICENSE_ASSET_PATH)
-        assert cmd_import_assets(["import-assets", "jei", jar_path.clone(), "-o", lic_out.clone(), "--json"]) != 0u8
+        assert cmd_import_assets(["import-assets", in_dir.clone(), jar_path.clone(), "-o", lic_out.clone(), "--json"]) != 0u8
         assert !fs_exists(lic_out)
 
         // 2. -o naming the input JAR is rejected without modifying it.
-        assert cmd_import_assets(["import-assets", "jei", jar_path.clone(), "-o", jar_path.clone(), "--json"]) != 0u8
+        assert cmd_import_assets(["import-assets", in_dir.clone(), jar_path.clone(), "-o", jar_path.clone(), "--json"]) != 0u8
         let after_jar: Vec<u8> = fs_read_bytes(jar_path) ?? Vec.new<u8>()
         assert std.bytes.eq(after_jar.view_of(), jar_bytes.view_of())
 
@@ -1581,14 +1504,14 @@ test "cli_import_rejects_conflicting_output_and_input_paths" {
         // 5. Case-insensitive collision is rejected on Windows and macOS before writing.
         if cli_is_case_insensitive_fs() {
             let lower_lic: str = pjoin_os(out_dir, "third_party_licenses.md")
-            assert cmd_import_assets(["import-assets", "jei", jar_path.clone(), "-o", lower_lic.clone(), "--json"]) != 0u8
+            assert cmd_import_assets(["import-assets", in_dir.clone(), jar_path.clone(), "-o", lower_lic.clone(), "--json"]) != 0u8
             assert !fs_exists(lower_lic)
             let upper_jar: str = pjoin_os(in_dir, "JEI.JAR")
-            assert cmd_import_assets(["import-assets", "jei", jar_path.clone(), "-o", upper_jar, "--json"]) != 0u8
+            assert cmd_import_assets(["import-assets", in_dir.clone(), jar_path.clone(), "-o", upper_jar, "--json"]) != 0u8
             assert std.bytes.eq((fs_read_bytes(jar_path) ?? Vec.new<u8>()).view_of(), jar_bytes.view_of())
         }
 
         // 6. --inspect does not write and still succeeds even when -o matches the input archive.
-        assert cmd_import_assets(["import-assets", "jei", jar_path.clone(), "-o", jar_path.clone(), "--inspect", "--json"]) == 0u8
+        assert cmd_import_assets(["import-assets", in_dir.clone(), jar_path.clone(), "-o", jar_path.clone(), "--inspect", "--json"]) == 0u8
     }
 }

@@ -52,7 +52,7 @@ The native `marrow` CLI (`cli/`) exposes the following Blood-first testing, capt
 
 - `marrow test-tiers [--tier <0|1|2|3|all>] [opts]`: runs the multi-tier verification suite and emits `tests/e2e/report.json`.
 - `marrow mc-driver [--mc <V>] [--versions <list>] [--scenario <f>] [opts]`: launches and drives headless vanilla Minecraft against `packages/agent/agent`.
-- `marrow mod-parity --list|--compare|--check-missing|--prepare-capture|--compare-pack|--self-test`: runs 1:1 upstream pixel-diff parity checks against `tests/e2e/parity_cases.json`.
+- `marrow mod-parity --list|--compare|--check-missing|--prepare-capture|--compare-pack|--self-test`: runs 1:1 upstream pixel-diff parity checks against `tests/e2e/parity_cases.json`, or against a mod's own case file with `--cases <file>`.
 - `marrow capture-site [--all|--only <ids>|--list|--verify-plan|--dry-run|--self-test]`: captures and encodes site media plan assets from `tests/e2e/site_media_plan.json`.
 - `marrow bench-ab [--run|--dry-run|--list-arms|--check-idle|--summarize|--init-receipt] [opts]`: runs the 3-machine A/B performance parity suite.
 - `marrow bench-all [--dry-run] [--out-dir <d>] [opts]`: runs the cross-platform benchmark harness and validates `tests/bench/receipts/`.

@@ -41,7 +41,7 @@ pub const QUERY_SHADER_STATE: u64 = wire.QUERY_SHADER_STATE
 pub const QUERY_SHADER_STATE_BYTES: u64 = wire.SHADER_STATE_WIRE_BYTES
 
 /// Query opcode `15`: alias of `wire.QUERY_SHADER_STAGE_FBOS` returning the packed 108-byte
-/// little-endian `stage_fbos[27]: u32` table from `bloodstream.pr_export_stage_fbos`.
+/// little-endian `stage_fbos[27]: u32` table from `gpu.pr_export_stage_fbos`.
 pub const QUERY_SHADER_STAGE_FBOS: u64 = wire.QUERY_SHADER_STAGE_FBOS
 
 /// Byte length of the packed `QUERY_SHADER_STAGE_FBOS` response buffer (`108` bytes).
@@ -49,14 +49,14 @@ pub const QUERY_SHADER_STAGE_FBOS_BYTES: u64 = wire.SHADER_STAGE_FBOS_BYTES
 
 /// Query opcode `16`: alias of `wire.QUERY_SHADER_PACK_META` returning the packed 16-byte
 /// little-endian shader pack metadata payload (`water_entity_id`, `lava_entity_id`,
-/// `block_map_epoch`, `block_rule_count`) from `bloodstream.bs_export_shader_pack_meta_wire`.
+/// `block_map_epoch`, `block_rule_count`) from `gpu.sh_export_shader_pack_meta_wire`.
 pub const QUERY_SHADER_PACK_META: u64 = wire.QUERY_SHADER_PACK_META
 
 /// Byte length of the packed `QUERY_SHADER_PACK_META` response buffer (`16` bytes).
 pub const QUERY_SHADER_PACK_META_BYTES: u64 = wire.SHADER_PACK_META_BYTES
 
 /// Query opcode `17`: alias of `wire.QUERY_SHADER_BLOCK_ENTITY_LUT` returning the packed
-/// little-endian `u16` `mc_Entity` lookup table from `bloodstream.bs_export_block_entity_lut_bytes`.
+/// little-endian `u16` `mc_Entity` lookup table from `gpu.sh_export_block_entity_lut_bytes`.
 pub const QUERY_SHADER_BLOCK_ENTITY_LUT: u64 = wire.QUERY_SHADER_BLOCK_ENTITY_LUT
 
 priv fn clamp_viewport_dim(px: i32, scale: f32) -> i32 {
@@ -802,32 +802,12 @@ priv fn compute_clot_dispatch_label(core: RuntimeCore, clot_slot: u32, fallback_
     ("mod_${fallback_slot}", false)
 }
 
-priv fn find_builtin_mod_slot(mods: [ModMeta], mod_id: str) -> Option<u32> {
-    let lim: u64 = std.num.min<u64>(BUILTIN_MOD_COUNT.to_u64(), mods.len())
-    let i: u64 = 0u64
-    while i < lim {
-        if mods[i].id == mod_id {
-            return .Some(i.to_u32())
-        }
-        i += 1u64
-    }
+priv fn find_builtin_mod_slot(_mods: [ModMeta], _mod_id: str) -> Option<u32> {
     .None
 }
 
-priv fn is_builtin_mod_id(mods: [ModMeta], mod_id: str) -> bool {
-    find_builtin_mod_slot(mods, mod_id).is_some()
-}
-
-priv fn builtin_configured_enabled(core: RuntimeCore, slot: u32) -> bool {
-    if slot == EMBER_MOD_SLOT {
-        core.ember_enabled
-    } else if slot == SHOWCASE_MOD_SLOT {
-        core.showcase_enabled
-    } else if slot == LASERIO_MOD_SLOT {
-        core.laserio_enabled
-    } else {
-        true
-    }
+priv fn is_builtin_mod_id(_mods: [ModMeta], _mod_id: str) -> bool {
+    false
 }
 
 priv fn ensure_mod_meta_len(mut core: RuntimeCore, mut b: HostBridge, target_len: u64) {
@@ -1043,19 +1023,8 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
         cs += 1u32
     }
 
+    let _ = prev_shadowed
     aux.builtin_shadowed_mask = new_shadowed
-    let bi: u32 = 0u32
-    while bi < BUILTIN_MOD_COUNT {
-        let bit: u8 = (1u32 << bi).to_u8()
-        let was_shadowed: bool = (prev_shadowed & bit) != 0u8
-        let is_shadowed: bool = (new_shadowed & bit) != 0u8
-        if is_shadowed {
-            core.agent.mod_enabled[bi.to_u64()] = false
-        } else if was_shadowed {
-            core.agent.mod_enabled[bi.to_u64()] = builtin_configured_enabled(core, bi)
-        }
-        bi += 1u32
-    }
     if b.mods.len() > new_count.to_u64() {
         b.mods.truncate(new_count.to_u64())
     }
@@ -1068,7 +1037,6 @@ priv fn sync_clot_mod_tables_locked(mut core: RuntimeCore) needs { sys.SysC, RtC
     if bh != 0u64 {
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
         sync_clot_mod_tables(mut core, mut b)
-        rt_sync_bloodstream_host_drawer_cfg(core, mut b)
         core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
         std.hot.box_put<HostBridge>(bh, move b)
     }
@@ -1092,9 +1060,6 @@ priv fn sync_bridge_for_bmod_init(core: RuntimeCore) needs { sys.SysC, RtC } {
     b.clot_addrs = core.clot_addrs
     b.clot_lens = core.clot_lens
     b.clot_gens = core.clot_gens
-    if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && builtin_configured_enabled(core, 0u32) {
-        b.config.insert(bloodstream.HOST_DRAWER_CFG_KEY.clone(), "1")
-    }
     sync_bridge_content_pack(mut b)
 }
 
@@ -1282,25 +1247,25 @@ priv fn append_particle_batches(mut core: RuntimeCore, batches: Vec<marrow.Parti
     }
 }
 
-priv fn bloodstream_needs_targets(bs: bloodstream.BloodstreamState) -> bool {
-    if bloodstream.has_pending_shaderpacks_scan(bs)
-        && bs.active_pack == 0u32
-        && !bs.transition.active
-        && bs.active_zip_pack.is_none()
-        && bs.pending_zip_pack_id.is_empty()
-        && !bs.pass_rt.ready
+priv fn bloodstream_needs_targets(sh: gpu.ShaderHostState) -> bool {
+    if gpu.has_pending_shaderpacks_scan(sh)
+        && sh.active_pack == 0u32
+        && !sh.transition.active
+        && sh.active_zip_pack.is_none()
+        && sh.pending_zip_pack_id.is_empty()
+        && !sh.pass_rt.ready
     {
         return false
     }
-    !bloodstream.should_skip_world_post(bs)
-        || bs.active_zip_pack.is_some()
-        || !bs.pending_zip_pack_id.is_empty()
+    !gpu.should_skip_world_post(sh)
+        || sh.active_zip_pack.is_some()
+        || !sh.pending_zip_pack_id.is_empty()
 }
 
-priv fn bloodstream_world_post_active(bs: bloodstream.BloodstreamState) -> bool {
-    bloodstream_needs_targets(bs)
-        || bs.pass_rt.ready
-        || bloodstream.has_pending_shaderpacks_scan(bs)
+priv fn bloodstream_world_post_active(sh: gpu.ShaderHostState) -> bool {
+    bloodstream_needs_targets(sh)
+        || sh.pass_rt.ready
+        || gpu.has_pending_shaderpacks_scan(sh)
 }
 priv fn write_telemetry_fields(
     mut core: RuntimeCore,
@@ -2133,7 +2098,7 @@ priv fn rt_hud_is_hidden() -> bool needs { RtC } {
     }
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     defer std.hot.box_put<HostBridge>(bh, move b)
-    match b.config.lookup(bloodstream.HUD_HIDDEN_CFG_KEY) {
+    match b.config.lookup(gpu.HUD_HIDDEN_CFG_KEY) {
         .Some(raw) => bcfg.parse_bool_scalar(raw) == .Some(true),
         .None => false,
     }
@@ -2235,7 +2200,7 @@ priv fn rt_normalize_gbuffer_stage_name(stage: str) -> str {
     }
 }
 
-priv fn rt_resolve_gbuffer_stage_program(rt: bloodstream.PassGraphRuntime, stage: str) -> u32 {
+priv fn rt_resolve_gbuffer_stage_program(rt: gpu.ShaderPassRuntime, stage: str) -> u32 {
     if !rt.ready || !rt.gbuffers_enabled || !rt.gbuffer_ready || stage.len() == 0u64 {
         return 0u32
     }
@@ -2243,15 +2208,15 @@ priv fn rt_resolve_gbuffer_stage_program(rt: bloodstream.PassGraphRuntime, stage
     if norm == "none" {
         return 0u32
     }
-    let exact: u32 = bloodstream.PassGraphRuntime.find_pass_program(rt, norm)
+    let exact: u32 = gpu.ShaderPassRuntime.find_pass_program(rt, norm)
     if exact != 0u32 {
         return exact
     }
-    bloodstream.pr_resolve_stage_program(rt, norm)
+    gpu.pr_resolve_stage_program(rt, norm)
 }
 
 priv fn rt_bind_gbuffer_stage_name(
-    rt: bloodstream.PassGraphRuntime,
+    rt: gpu.ShaderPassRuntime,
     stage: str,
 ) -> bool needs { gl_api.GlDispatch } {
     if !rt.ready || !rt.gbuffers_enabled || !rt.gbuffer_ready || stage.len() == 0u64 {
@@ -2261,11 +2226,11 @@ priv fn rt_bind_gbuffer_stage_name(
     if norm == "none" {
         return false
     }
-    bloodstream.PassGraphRuntime.bind_stage_pass(rt, norm)
+    gpu.ShaderPassRuntime.bind_stage_pass(rt, norm)
 }
 
 priv fn rt_bind_gbuffer_stage_id(
-    rt: bloodstream.PassGraphRuntime,
+    rt: gpu.ShaderPassRuntime,
     stage_id: u32,
 ) -> bool needs { gl_api.GlDispatch } {
     if stage_id == RT_STAGE_ID_NONE {
@@ -2277,12 +2242,12 @@ priv fn rt_bind_gbuffer_stage_id(
     }
 }
 
-priv fn rt_bloodstream_gbuffer_active(core: RuntimeCore, bs: bloodstream.BloodstreamState) -> bool needs { sys.SysC, RtC } {
-    bloodstream.bs_compat_pass_rt_active(bs)
-        && bs.pass_rt.gbuffers_enabled
-        && bs.pass_rt.gbuffer_ready
+priv fn rt_bloodstream_gbuffer_active(core: RuntimeCore) -> bool needs { sys.SysC, RtC } {
+    gpu.bs_pass_rt_active(core.shader_host)
+        && core.shader_host.pass_rt.gbuffers_enabled
+        && core.shader_host.pass_rt.gbuffer_ready
         && core.gl_ready
-        && rt_bloodstream_shader_host_active(core)
+        && rt_shader_host_active(core)
 }
 
 priv fn rt_m4_is_finite(m: math.M4) -> bool {
@@ -2596,15 +2561,15 @@ priv fn rt_cam_mats_are_perspective(mv: math.M4, proj: math.M4) -> bool {
 }
 
 priv fn rt_resolve_shadow_frustum(
-    bs: bloodstream.BloodstreamState,
+    sh: gpu.ShaderHostState,
     frame_bytes: [u8],
     frame_cam_mv: math.M4,
     frame_cam_proj: math.M4,
 ) -> math.Frustum {
-    let shadow_dist: f32 = match bs.active_zip_pack {
+    let shadow_dist: f32 = match sh.active_zip_pack {
         .Some(idx) => {
             let i: u64 = idx.to_u64()
-            if i < bs.zip_packs.len() { bs.zip_packs[i].shadow_distance } else { 0.0f32 }
+            if i < sh.zip_packs.len() { sh.zip_packs[i].shadow_distance } else { 0.0f32 }
         },
         .None => 0.0f32,
     }
@@ -2614,8 +2579,8 @@ priv fn rt_resolve_shadow_frustum(
     let has_sh: bool = false
     let sh_mv: math.M4 = math.m4_identity()
     let sh_proj: math.M4 = math.m4_identity()
-    if bloodstream.bs_has_pending_msfu(bs) {
-        let pending: [u8; 992] = bloodstream.bs_pending_msfu_bytes(bs)
+    if gpu.bs_has_pending_msfu(sh) {
+        let pending: [u8; 992] = gpu.bs_pending_msfu_bytes(sh)
         if gpu.parse_msfu_uniforms(pending) is .Some(mf_pair) {
             let mf = mf_pair.0
             if !has_cam && rt_cam_mats_are_perspective(mf.gbuffer_model_view, mf.gbuffer_projection) {
@@ -2651,8 +2616,8 @@ priv fn rt_resolve_shadow_frustum(
         }
     }
     if !has_cam {
-        let bs_cmv: math.M4 = math.m4_read_le(bs.ubo_buf, wire.UBO_GBUFFER_MV)
-        let bs_cproj: math.M4 = math.m4_read_le(bs.ubo_buf, wire.UBO_GBUFFER_PROJ)
+        let bs_cmv: math.M4 = math.m4_read_le(sh.ubo_buf, wire.UBO_GBUFFER_MV)
+        let bs_cproj: math.M4 = math.m4_read_le(sh.ubo_buf, wire.UBO_GBUFFER_PROJ)
         if rt_cam_mats_are_perspective(bs_cmv, bs_cproj) {
             cam_mv = bs_cmv
             cam_proj = bs_cproj
@@ -2660,8 +2625,8 @@ priv fn rt_resolve_shadow_frustum(
         }
     }
     if !has_sh {
-        let bs_mv: math.M4 = math.m4_read_le(bs.ubo_buf, wire.UBO_SHADOW_MV)
-        let bs_proj: math.M4 = math.m4_read_le(bs.ubo_buf, wire.UBO_SHADOW_PROJ)
+        let bs_mv: math.M4 = math.m4_read_le(sh.ubo_buf, wire.UBO_SHADOW_MV)
+        let bs_proj: math.M4 = math.m4_read_le(sh.ubo_buf, wire.UBO_SHADOW_PROJ)
         if rt_shadow_mats_valid(bs_mv, bs_proj) {
             sh_mv = bs_mv
             sh_proj = bs_proj
@@ -2771,17 +2736,17 @@ priv fn rt_merge_host_iris_over_msfu(mut mf: gpu.StdUniformFrame, host: gpu.Iris
 }
 
 priv fn rt_sync_bloodstream_geometry_frame(
-    mut bs: bloodstream.BloodstreamState,
+    mut sh: gpu.ShaderHostState,
     frame_bytes: [u8],
 ) needs { gl_api.GlDispatch } {
-    bloodstream.pack_ubo(mut bs, frame_bytes)
-    let iris: gpu.IrisUniformBlock = bloodstream.build_iris_uniforms_from_frame(
+    gpu.pack_ubo(mut sh, frame_bytes)
+    let iris: gpu.IrisUniformBlock = gpu.build_iris_uniforms_from_frame(
         frame_bytes,
-        bs.pass_rt.view_w,
-        bs.pass_rt.view_h,
+        sh.pass_rt.view_w,
+        sh.pass_rt.view_h,
     )
-    if bloodstream.bs_has_pending_msfu(bs) {
-        let pending: [u8; 992] = bloodstream.bs_pending_msfu_bytes(bs)
+    if gpu.bs_has_pending_msfu(sh) {
+        let pending: [u8; 992] = gpu.bs_pending_msfu_bytes(sh)
         if gpu.parse_msfu_uniforms(pending) is .Some(mf_pair) {
             let mf = mf_pair.0
             if rt_msfu_has_identity_camera(mf) && rt_iris_has_valid_perspective(iris) {
@@ -2804,11 +2769,11 @@ priv fn rt_sync_bloodstream_geometry_frame(
                         wire.put_f64_le(mut merged_raw, gpu.MSFU_OFF_EXT_PREV_CAMERA_POS_F64 + 8u64, iris.previous_camera_position.y.to_f64())
                         wire.put_f64_le(mut merged_raw, gpu.MSFU_OFF_EXT_PREV_CAMERA_POS_F64 + 16u64, iris.previous_camera_position.z.to_f64())
                     }
-                    if bloodstream.pr_apply_msfu_bytes_gpu(mut bs.pass_rt, merged_raw) {
+                    if gpu.pr_apply_msfu_bytes_gpu(mut sh.pass_rt, merged_raw) {
                         return
                     }
                 }
-            } else if bloodstream.pr_apply_msfu_bytes_gpu(mut bs.pass_rt, pending) {
+            } else if gpu.pr_apply_msfu_bytes_gpu(mut sh.pass_rt, pending) {
                 return
             }
         }
@@ -2817,7 +2782,7 @@ priv fn rt_sync_bloodstream_geometry_frame(
     let id: math.M4 = math.m4_identity()
     let tex_mats: [math.M4; 8] = [
         id,
-        bloodstream.pr_vanilla_lightmap_texture_matrix(),
+        gpu.pr_vanilla_lightmap_texture_matrix(),
         id,
         id,
         id,
@@ -2825,11 +2790,11 @@ priv fn rt_sync_bloodstream_geometry_frame(
         id,
         id,
     ]
-    let _: u32 = bloodstream.pr_upload_geometry_frame_uniforms(mut bs.pass_rt, std_frame, tex_mats)
+    let _: u32 = gpu.pr_upload_geometry_frame_uniforms(mut sh.pass_rt, std_frame, tex_mats)
 }
 
 priv fn rt_snapshot_gbuffer_depthtex1(
-    rt: bloodstream.PassGraphRuntime,
+    rt: gpu.ShaderPassRuntime,
 ) -> bool needs { gl_api.GlDispatch, RtC } {
     if rt_get_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED)
         || !rt.ready
@@ -2840,7 +2805,7 @@ priv fn rt_snapshot_gbuffer_depthtex1(
         return false
     }
     gl_api.GlDispatch.save_state()
-    let copied: bool = bloodstream.PassGraphRuntime.copy_depthtex1(rt)
+    let copied: bool = gpu.ShaderPassRuntime.copy_depthtex1(rt)
     gl_api.GlDispatch.restore_state()
     if copied {
         rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, true)
@@ -2851,28 +2816,28 @@ priv fn rt_snapshot_gbuffer_depthtex1(
 priv const RT_SHADER_STATE_FLAG_OLD_LIGHTING_DISABLED: u8 = 0x10u8
 priv const RT_SHADER_STATE_FLAG_SEPARATE_AO: u8 = 0x20u8
 
-priv fn rt_encode_shader_state(bs: bloodstream.BloodstreamState) -> [u8; 124] {
-    let out: [u8; 124] = bloodstream.bs_export_shader_state_wire(bs)
+priv fn rt_encode_shader_state(sh: gpu.ShaderHostState) -> [u8; 124] {
+    let out: [u8; 124] = gpu.bs_export_shader_state_wire(sh)
     if out[wire.SHADER_STATE_OFF_ENABLED] != 0u8 {
         let gbuf_mask: u8 = wire.SHADER_STATE_FLAG_SHADOW
             | wire.SHADER_STATE_FLAG_GBUFFERS
             | wire.SHADER_STATE_FLAG_DEPTH_SNAPSHOT
-        if bs.pass_rt.gbuffers_enabled && bs.pass_rt.gbuffer_ready {
+        if sh.pass_rt.gbuffers_enabled && sh.pass_rt.gbuffer_ready {
             out[wire.SHADER_STATE_OFF_FLAGS] = out[wire.SHADER_STATE_OFF_FLAGS]
-                | (bs.pass_rt.gbuffer_flags & gbuf_mask)
-            if bs.pass_rt.gbuffer_fbo != 0u32 && bs.pass_rt.gbuffer_fbo <= I32_MAX_U32 {
-                wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_GBUFFER_FBO, bs.pass_rt.gbuffer_fbo.to_i32())
+                | (sh.pass_rt.gbuffer_flags & gbuf_mask)
+            if sh.pass_rt.gbuffer_fbo != 0u32 && sh.pass_rt.gbuffer_fbo <= I32_MAX_U32 {
+                wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_GBUFFER_FBO, sh.pass_rt.gbuffer_fbo.to_i32())
             }
-            if bs.pass_rt.shadow_fbo != 0u32 && bs.pass_rt.shadow_fbo <= I32_MAX_U32 {
-                wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_SHADOW_FBO, bs.pass_rt.shadow_fbo.to_i32())
+            if sh.pass_rt.shadow_fbo != 0u32 && sh.pass_rt.shadow_fbo <= I32_MAX_U32 {
+                wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_SHADOW_FBO, sh.pass_rt.shadow_fbo.to_i32())
             }
-            if bs.pass_rt.depthtex1 != 0u32 && bs.pass_rt.depthtex1 <= I32_MAX_U32 {
-                wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_DEPTHTEX1, bs.pass_rt.depthtex1.to_i32())
+            if sh.pass_rt.depthtex1 != 0u32 && sh.pass_rt.depthtex1 <= I32_MAX_U32 {
+                wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_DEPTHTEX1, sh.pass_rt.depthtex1.to_i32())
             }
             wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_STAGE_PROGRAMS, 0i32)
             let i: u64 = 1u64
             while i < wire.SHADER_STATE_STAGE_COUNT {
-                let p: u32 = bs.pass_rt.stage_programs[i]
+                let p: u32 = sh.pass_rt.stage_programs[i]
                 if p != 0u32 && p <= I32_MAX_U32 {
                     wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_STAGE_PROGRAMS + i * 4u64, p.to_i32())
                 }
@@ -2892,10 +2857,10 @@ priv fn rt_encode_shader_state(bs: bloodstream.BloodstreamState) -> [u8; 124] {
         }
     }
     let lighting_flags: u8 = 0u8
-    if bloodstream.bs_old_lighting_disabled(bs) {
+    if gpu.bs_old_lighting_disabled(sh) {
         lighting_flags = lighting_flags | RT_SHADER_STATE_FLAG_OLD_LIGHTING_DISABLED
     }
-    if bloodstream.bs_separate_ao_enabled(bs) {
+    if gpu.bs_separate_ao_enabled(sh) {
         lighting_flags = lighting_flags | RT_SHADER_STATE_FLAG_SEPARATE_AO
     }
     if lighting_flags != 0u8 {
@@ -2906,7 +2871,7 @@ priv fn rt_encode_shader_state(bs: bloodstream.BloodstreamState) -> [u8; 124] {
 }
 
 priv fn rt_publish_shader_frame_handles(
-    bs: bloodstream.BloodstreamState,
+    sh: gpu.ShaderHostState,
     frame_addr: u64,
     shader_host_active: bool,
 ) needs { sys.SysC, RtC } {
@@ -2914,12 +2879,12 @@ priv fn rt_publish_shader_frame_handles(
         return
     }
     if shader_host_active
-        && bs.active_zip_pack.is_some()
-        && bs.pass_rt.ready
-        && bs.pass_rt.gbuffers_enabled
-        && bs.pass_rt.gbuffer_ready
+        && sh.active_zip_pack.is_some()
+        && sh.pass_rt.ready
+        && sh.pass_rt.gbuffers_enabled
+        && sh.pass_rt.gbuffer_ready
     {
-        let wire_buf: [u8; 124] = rt_encode_shader_state(bs)
+        let wire_buf: [u8; 124] = rt_encode_shader_state(sh)
         if wire_buf[wire.SHADER_STATE_OFF_ENABLED] != 0u8 {
             let gb_i: i32 = wire.get_i32_le(wire_buf, wire.SHADER_STATE_OFF_GBUFFER_FBO)
             let sh_i: i32 = wire.get_i32_le(wire_buf, wire.SHADER_STATE_OFF_SHADOW_FBO)
@@ -2928,7 +2893,7 @@ priv fn rt_publish_shader_frame_handles(
             let shadow_fbo: u32 = if sh_i > 0i32 { sh_i.to_u32() } else { 0u32 }
             let depthtex1: u32 = if d1_i > 0i32 { d1_i.to_u32() } else { 0u32 }
             let has_d1_flag: bool = (wire_buf[wire.SHADER_STATE_OFF_FLAGS] & wire.SHADER_STATE_FLAG_DEPTH_SNAPSHOT) != 0u8
-            let d1_fbo_raw: u32 = bs.pass_rt.pool.depth_fbo[1u64]
+            let d1_fbo_raw: u32 = sh.pass_rt.pool.depth_fbo[1u64]
             let depthtex1_fbo: u32 = if has_d1_flag
                 && depthtex1 > 0u32
                 && d1_fbo_raw != 0u32
@@ -3241,7 +3206,7 @@ priv fn rt_pointer_hits_bloodstream_drawer(core: RuntimeCore, bh: u64) -> bool n
     let (log_w, log_h, _sc): (i32, i32, i32) = compute_logical_gui_viewport(fbw, fbh, gs)
     let vw: f32 = if log_w > 0i32 { log_w.to_f32() } else { 1280.0f32 }
     let vh: f32 = if log_h > 0i32 { log_h.to_f32() } else { 720.0f32 }
-    let dw: f32 = bloodstream.DRAWER_WIDTH
+    let dw: f32 = 184.0f32
     let margin: f32 = 5.0f32
     let bottom_margin: f32 = 14.0f32
     let px: f32 = if vw > dw + margin * 2.0f32 { std.f32.floor(vw - dw - margin) } else { margin }
@@ -3260,14 +3225,13 @@ priv fn rt_bridge_active_screen_id() -> u32 needs { RtC } {
     sid
 }
 
-priv fn rt_has_open_marrow_panel(core: RuntimeCore, mods: BuiltinMods) -> bool needs { RtC } {
-    mods.bloodstream.drawer_open
-        || (core.showcase_enabled && mods.showcase.open)
+priv fn rt_has_open_marrow_panel(core: RuntimeCore) -> bool needs { RtC } {
+    core.shader_host.drawer_open
         || rt_bridge_active_screen_id() != 0u32
 }
 
-priv fn rt_sync_agent_state_telemetry(mut core: RuntimeCore, bs: bloodstream.BloodstreamState) needs { sys.SysC, RtC } {
-    core.agent.active_pack = bloodstream.bs_active_pack_effective(bs)
+priv fn rt_sync_agent_state_telemetry(mut core: RuntimeCore) needs { sys.SysC, RtC } {
+    core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
     let was_synced: bool = core.agent.has_ring_counters
     let dropped: u64 = total_dropped_commands(core)
     agent.set_ring_counters(mut core.agent, dropped, core.agent.ring_corruption)
@@ -3282,9 +3246,8 @@ priv fn rt_push_block_update_event(mut srv: agent.AgentServer, placed: bool, ev_
     let _seq: u64 = agent.push_event(mut srv, "block_update", payload)
 }
 
-priv fn marrow_screen_consuming_keys(core: RuntimeCore, mods: BuiltinMods, out_flags: u32) -> bool needs { RtC } {
-    mods.bloodstream.drawer_open
-        || (core.showcase_enabled && mods.showcase.open)
+priv fn marrow_screen_consuming_keys(core: RuntimeCore, out_flags: u32) -> bool needs { RtC } {
+    core.shader_host.drawer_open
         || rt_bridge_active_screen_id() != 0u32
         || (out_flags & (wire.OUT_UNGRAB_CURSOR | wire.OUT_CANCEL_EVENT)) != 0u32
         || ui_has_focused_input()
@@ -3505,7 +3468,6 @@ priv fn reload_slot_inner(
 
 priv fn apply_pack_and_knobs(
     mut core: RuntimeCore,
-    mut mods: BuiltinMods,
     pack_idx: i32,
     instant: bool,
     knobs: Vec<(str, f32)>,
@@ -3513,15 +3475,15 @@ priv fn apply_pack_and_knobs(
     if pack_idx >= 0i32 {
         let pidx: u32 = pack_idx.to_u32()
         if core.gl_ready {
-            bloodstream.select_pack(mut mods.bloodstream, mut core.gpu, pidx, true, instant)
+            gpu.select_pack(mut core.shader_host, mut core.gpu, pidx, true, instant)
         } else {
-            bloodstream.select_pack_logical(mut mods.bloodstream, pidx, true, instant)
+            gpu.select_pack_logical(mut core.shader_host, pidx, true, instant)
         }
-        core.agent.active_pack = bloodstream.bs_active_pack_effective(mods.bloodstream)
+        core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
     }
     let i: u64 = 0u64
     while i < knobs.len() {
-        let _changed: bool = bloodstream.set_knob(mut mods.bloodstream, knobs[i].0, knobs[i].1)
+        let _changed: bool = gpu.set_knob(mut core.shader_host, knobs[i].0, knobs[i].1)
         i += 1u64
     }
 }
@@ -3627,7 +3589,6 @@ priv fn rt_apply_agent_mouse_mirror(
 
 priv fn drain_agent_actions(
     mut core: RuntimeCore,
-    mut mods: BuiltinMods,
 ) -> bool needs { sys.SysC, RtC } {
     let all_cmds_ok: bool = true
     let keys: Vec<(u32, u8)> = agent.take_pending_keys(mut core.agent)
@@ -3661,7 +3622,7 @@ priv fn drain_agent_actions(
             routes.legacy_cmd != 0u64
         }
         let mc_screen_open: bool = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN) != 0u32
-        let panel_open: bool = rt_has_open_marrow_panel(core, mods)
+        let panel_open: bool = rt_has_open_marrow_panel(core)
         rt_record_agent_mouse_mirror(mouse_events.view_of(), !mc_screen_open && !panel_open)
         if has_client_cmd_ring && mc_screen_open && !panel_open {
             let payload: [u8; 16] = [0u8; 16]
@@ -3755,14 +3716,6 @@ priv fn drain_agent_actions(
                 core.loader.slots[slot.to_u64()].enabled = on
                 core.loader.active_hooks_mask = loader_active_hooks_mask(core.loader)
             }
-            if slot == EMBER_MOD_SLOT {
-                core.ember_enabled = on
-            } else if slot == SHOWCASE_MOD_SLOT {
-                core.showcase_enabled = on
-                mods.showcase.open = on
-            } else if slot == LASERIO_MOD_SLOT {
-                core.laserio_enabled = on
-            }
             mask_dirty = true
         }
         ti += 1u64
@@ -3790,11 +3743,11 @@ priv fn drain_agent_actions(
     match pack_opt {
         .Some((pidx, inst)) => {
             let safe_pidx: i32 = if pidx <= I32_MAX_U32 { pidx.to_i32() } else { -1i32 }
-            apply_pack_and_knobs(mut core, mut mods, safe_pidx, inst, knobs)
+            apply_pack_and_knobs(mut core, safe_pidx, inst, knobs)
         },
         .None => {
             if knobs.len() > 0u64 {
-                apply_pack_and_knobs(mut core, mut mods, -1i32, false, knobs)
+                apply_pack_and_knobs(mut core, -1i32, false, knobs)
             }
         },
     }
@@ -3811,7 +3764,7 @@ priv fn drain_agent_actions(
             && ck != CFG_BLOODSTREAM_GEOM_DRAWN
             && ck != CFG_GL_HOST_SHADOW_ADDR
             && rt_cfg_would_change(ck, cv)
-        let rc: i32 = apply_config_inner(mut core, mut mods, 0u64, move ck, move cv)
+        let rc: i32 = apply_config_inner(mut core, 0u64, move ck, move cv)
         if rc == 0i32 {
             mask_dirty = true
             if want_reload {
@@ -3844,17 +3797,6 @@ priv fn parse_bool_cfg(val: str) -> Option<bool> {
     } else {
         .None
     }
-}
-
-priv fn ensure_ember_init(mut mods: BuiltinMods, bh: u64) needs { sys.SysC, RtC } {
-    if mods.ember_inited {
-        return
-    }
-    set_active_mod_id("ember")
-    provide { RuntimeHost(bh) } {
-        ember.legacy_on_init(mut mods.ember)
-    }
-    mods.ember_inited = true
 }
 
 priv fn init_beam_renderer_preserving(move prev: gpu.BeamRenderer) -> gpu.BeamRenderer needs { gl_api.GlDispatch } {
@@ -3906,7 +3848,6 @@ pub fn sync_bridge_mod_timings(core: RuntimeCore, mut bridge: HostBridge) {
 
 priv fn flush_bridge_outputs(
     mut core: RuntimeCore,
-    mut mods: BuiltinMods,
     frame_addr: u64,
 ) -> u32 needs { sys.SysC, RtC } {
     let bh: u64 = bridge_handle()
@@ -4016,14 +3957,6 @@ priv fn flush_bridge_outputs(
                 core.loader.slots[s.to_u64()].enabled = toggles[ti].1
                 core.loader.active_hooks_mask = loader_active_hooks_mask(core.loader)
             }
-            if s == EMBER_MOD_SLOT {
-                core.ember_enabled = toggles[ti].1
-            } else if s == SHOWCASE_MOD_SLOT {
-                core.showcase_enabled = toggles[ti].1
-                mods.showcase.open = toggles[ti].1
-            } else if s == LASERIO_MOD_SLOT {
-                core.laserio_enabled = toggles[ti].1
-            }
         }
         ti += 1u64
     }
@@ -4035,7 +3968,7 @@ priv fn flush_bridge_outputs(
         })
         ri += 1u64
     }
-    core.agent.active_pack = bloodstream.bs_active_pack_effective(mods.bloodstream)
+    core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
     if frame_addr != 0u64 {
         if fov_dirty {
             raw_write_f32(frame_addr + wire.HF_OUT_FOV_SCALE, fov_scale)
@@ -4111,14 +4044,6 @@ priv fn maybe_init_gl(mut core: RuntimeCore, final_attempt: bool) needs { gl_api
     }
 }
 
-priv fn builtin_active(core: RuntimeCore, slot: u32) -> bool needs { sys.SysC, RtC } {
-    let idx: u64 = slot.to_u64()
-    core.agent.mod_enabled[idx]
-        && !agent.is_mod_quarantined(core.agent, slot)
-        && sys.SysC.msys_dyn_is_loaded(slot) == 0i32
-        && !rt_gl_aux_is_builtin_shadowed(slot)
-}
-
 priv fn rt_slot_is_enabled_and_unquarantined(core: RuntimeCore, slot: u32) -> bool {
     if slot >= MAX_MOD_SLOTS || agent.is_mod_quarantined(core.agent, slot) {
         return false
@@ -4135,22 +4060,21 @@ priv fn rt_slot_is_enabled_and_unquarantined(core: RuntimeCore, slot: u32) -> bo
     core.agent.mod_enabled[idx]
 }
 
-// Returns true when either built-in slot 0 bloodstream is active, or slot 0 is shadowed
-// by a mounted dynamic/fused bloodstream mod that is currently enabled and unquarantined
-// (along with its owning fused/clot bmod slot, if any).
-priv fn rt_bloodstream_shader_host_active(core: RuntimeCore) -> bool needs { sys.SysC, RtC } {
-    if builtin_active(core, 0u32) {
-        return true
-    }
-    if !rt_gl_aux_is_builtin_shadowed(0u32) || agent.is_mod_quarantined(core.agent, 0u32) {
+// Returns true when the Tier-3 shader host is active: either a mounted "bloodstream" mod slot
+// (and its owning .clot/.bmod slot) is enabled and unquarantined, or (when no "bloodstream"
+// mod is mounted) standalone shader_host has active presets/packs or explicit bloodstream.enabled=true.
+priv fn rt_shader_host_active(core: RuntimeCore) -> bool needs { sys.SysC, RtC } {
+    if !core.shader_host_enabled {
         return false
     }
     let n: u64 = core.agent.mod_ids.len()
     let lim: u64 = if n > MAX_MOD_SLOTS.to_u64() { MAX_MOD_SLOTS.to_u64() } else { n }
     let h_aux: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
-    let s: u64 = BUILTIN_MOD_COUNT.to_u64()
+    let saw_mounted_bs: bool = false
+    let s: u64 = 0u64
     while s < lim {
         if core.agent.mod_ids[s] == "bloodstream" {
+            saw_mounted_bs = true
             let slot_u: u32 = s.to_u32()
             if rt_slot_is_enabled_and_unquarantined(core, slot_u) {
                 let ok_owner: bool = if core.loader.parent_slot[s] != 0u16 {
@@ -4179,23 +4103,36 @@ priv fn rt_bloodstream_shader_host_active(core: RuntimeCore) -> bool needs { sys
         }
         s += 1u64
     }
-    false
+    if saw_mounted_bs {
+        return false
+    }
+    core.mod_count == 0u32
+        || core.shader_host.drawer_open
+        || core.shader_host_explicit_on
+        || core.shader_host.active_pack > 0u32
+        || core.shader_host.transition.active
+        || core.shader_host.active_zip_pack.is_some()
+        || !core.shader_host.pending_zip_pack_id.is_empty()
+        || core.shader_host.pass_rt.ready
+        || gpu.bs_lighting_flags_active(core.shader_host)
 }
 
 // Returns true when Bloodstream is running or activating an external OptiFine/Iris .zip shaderpack.
 // Native Tier-A presets (1..30) run directly on top of Vessel's unshaded MDI terrain + native shadow map.
-priv fn rt_shader_pack_active(core: RuntimeCore, bs: bloodstream.BloodstreamState) -> bool needs { sys.SysC, RtC } {
-    if !rt_bloodstream_shader_host_active(core) {
+priv fn rt_shader_pack_active(core: RuntimeCore) -> bool needs { sys.SysC, RtC } {
+    if !rt_shader_host_active(core) {
         return false
     }
-    bs.active_zip_pack.is_some()
-        || !bs.pending_zip_pack_id.is_empty()
-        || (bs.pass_rt.ready && bs.pass_rt.gbuffers_enabled && bs.pass_rt.gbuffer_ready)
+    core.shader_host.active_zip_pack.is_some()
+        || !core.shader_host.pending_zip_pack_id.is_empty()
+        || (core.shader_host.pass_rt.ready
+            && core.shader_host.pass_rt.gbuffers_enabled
+            && core.shader_host.pass_rt.gbuffer_ready)
 }
 
 priv fn rt_compute_active_hooks(core: RuntimeCore, mods_meta: Vec<ModMeta>) -> u64 needs { sys.SysC, RtC } {
     let mask: u64 = compute_active_hooks(core, mods_meta)
-    if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && rt_bloodstream_shader_host_active(core) {
+    if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && rt_shader_host_active(core) {
         mask | wire.HOOK_WORLD_SHADOW
             | wire.HOOK_WORLD_GBUFFER
             | wire.HOOK_WORLD_DEFERRED
@@ -4219,72 +4156,53 @@ priv fn rt_is_valid_zip_pack_cfg(raw: str) -> bool {
     raw.trim().len() > 0u64
 }
 
-priv fn rt_sync_bloodstream_host_drawer_cfg(core: RuntimeCore, mut b: HostBridge) needs { sys.SysC, RtC } {
-    let want: bool = (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
-        && rt_bloodstream_shader_host_active(core)
-    let want_str: str = if want { "1" } else { "0" }
-    let need_write: bool = match b.config.lookup(bloodstream.HOST_DRAWER_CFG_KEY) {
-        .Some(v) => v != want_str,
-        .None => want,
-    }
-    if need_write {
-        b.config.insert(bloodstream.HOST_DRAWER_CFG_KEY.clone(), want_str)
+priv fn rt_flush_shader_host_logs(mut core: RuntimeCore) {
+    let logs: Vec<(u8, str)> = gpu.sh_take_pending_logs(mut core.shader_host)
+    let i: u64 = 0u64
+    while i < logs.len() {
+        agent.record_log(mut core.agent, logs[i].0, "bloodstream", logs[i].1.clone(), "")
+        i += 1u64
     }
 }
 
-priv fn rt_sync_bloodstream_host_drawer_cfg_locked(core: RuntimeCore, bh: u64) needs { sys.SysC, RtC } {
-    if bh == 0u64 {
-        return
+priv fn rt_apply_shader_host_sync_out(mut core: RuntimeCore, mut b: HostBridge, out: gpu.ShaderHostSyncOut) {
+    if out.clear_zip_pack_cfg {
+        b.config.insert("bloodstream.zip_pack", "")
+        core.shader_host_last_zip_cfg = ""
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    rt_sync_bloodstream_host_drawer_cfg(core, mut b)
-    std.hot.box_put<HostBridge>(bh, move b)
+    if out.set_source_kind is .Some(sk) {
+        b.config.insert("bloodstream.source_kind", sk.clone())
+    }
+    if out.set_old_lighting_disabled is .Some(old_off) {
+        b.config.insert("bloodstream.old_lighting_disabled", if old_off { "1" } else { "0" })
+    }
+    if out.set_separate_ao is .Some(sep_ao) {
+        b.config.insert("bloodstream.separate_ao", if sep_ao { "1" } else { "0" })
+    }
+    if out.schedule_rescan {
+        core.shader_host.pending_shaderpacks_scan = true
+    }
 }
 
-priv fn rt_mirror_shadowed_bloodstream_cfg_from_bridge(
+priv fn rt_sync_shader_host_cfg(
     mut core: RuntimeCore,
-    b: HostBridge,
-) {
-    core.shadow_bs_last_gbuf_cfg = match b.config.lookup("bloodstream.gbuffers_enabled") {
-        .Some(v) => v.trim().clone(),
-        .None => "",
-    }
-    let raw_zip_orig: str = match b.config.lookup("bloodstream.zip_pack") {
-        .Some(v) => v,
-        .None => "",
-    }
-    if rt_is_valid_zip_pack_cfg(raw_zip_orig) {
-        core.shadow_bs_last_zip_cfg = raw_zip_orig.trim().clone()
-    }
-    core.shadow_bs_last_pack_cfg = match b.config.lookup("bloodstream.pack") {
-        .Some(v) if v.trim().len() > 0u64 => v.trim().clone(),
-        _ => match b.config.lookup("pack") {
-            .Some(v) => v.trim().clone(),
-            .None => "",
-        },
-    }
-}
-
-priv fn rt_sync_shadowed_bloodstream_cfg(
-    mut core: RuntimeCore,
-    mut mods: BuiltinMods,
-    b: HostBridge,
+    mut b: HostBridge,
 ) {
     let raw_gb: str = match b.config.lookup("bloodstream.gbuffers_enabled") {
         .Some(v) => v.trim().clone(),
         .None => "",
     }
-    if raw_gb != core.shadow_bs_last_gbuf_cfg {
-        core.shadow_bs_last_gbuf_cfg = raw_gb.clone()
+    if raw_gb != core.shader_host_last_gbuf_cfg {
+        core.shader_host_last_gbuf_cfg = raw_gb.clone()
         let want_gb: bool = if raw_gb.len() == 0u64 {
             false
         } else {
-            parse_bool_cfg(raw_gb) ?? mods.bloodstream.pass_rt.gbuffers_enabled
+            parse_bool_cfg(raw_gb) ?? core.shader_host.pass_rt.gbuffers_enabled
         }
-        let changed_gb: bool = mods.bloodstream.pass_rt.gbuffers_enabled != want_gb
-        bloodstream.pr_set_gbuffers_enabled(mut mods.bloodstream.pass_rt, want_gb)
-        if changed_gb && mods.bloodstream.pass_rt.ready {
-            core.shadow_bs_gbuf_dirty = true
+        let changed_gb: bool = core.shader_host.pass_rt.gbuffers_enabled != want_gb
+        gpu.pr_set_gbuffers_enabled(mut core.shader_host.pass_rt, want_gb)
+        if changed_gb && core.shader_host.pass_rt.ready {
+            core.shader_host_gbuf_dirty = true
         }
     }
 
@@ -4296,13 +4214,36 @@ priv fn rt_sync_shadowed_bloodstream_cfg(
     let raw_zip: str = if zip_valid {
         raw_zip_orig.trim().clone()
     } else {
-        core.shadow_bs_last_zip_cfg.clone()
+        core.shader_host_last_zip_cfg.clone()
     }
-    if zip_valid && raw_zip != core.shadow_bs_last_zip_cfg {
-        core.shadow_bs_last_zip_cfg = raw_zip.clone()
-        if bloodstream.apply_host_zip_config(mut mods.bloodstream, raw_zip.clone()) && raw_zip.len() == 0u64 {
-            core.shadow_bs_last_pack_cfg = ""
+    let raw_prof: str = match b.config.lookup("bloodstream.zip_profile") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let cur_sk: str = match b.config.lookup("bloodstream.source_kind") {
+        .Some(v) => v,
+        .None => "",
+    }
+    if zip_valid && raw_zip != core.shader_host_last_zip_cfg {
+        core.shader_host_last_zip_cfg = raw_zip.clone()
+        if gpu.apply_host_zip_config(mut core.shader_host, raw_zip.clone()) && raw_zip.len() == 0u64 {
+            core.shader_host_last_pack_cfg = ""
         }
+    }
+    if raw_prof.trim().len() > 0u64 {
+        let cfg_in: gpu.ShaderHostConfigIn = gpu.ShaderHostConfigIn {
+            game_dir: core.game_dir.clone(),
+            raw_zip_pack: raw_zip_orig,
+            raw_pack: "",
+            raw_zip_profile: raw_prof,
+            raw_gbuffers_enabled: raw_gb,
+            cur_source_kind: cur_sk,
+            now_ns: 0u64,
+            dt_sec: 0.0f32,
+            frame_id: wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX),
+        }
+        let sync_out: gpu.ShaderHostSyncOut = gpu.sh_sync_config_inputs(mut core.shader_host, cfg_in)
+        rt_apply_shader_host_sync_out(mut core, mut b, sync_out)
     }
 
     let raw_pack: str = match b.config.lookup("bloodstream.pack") {
@@ -4312,77 +4253,59 @@ priv fn rt_sync_shadowed_bloodstream_cfg(
             .None => "",
         },
     }
-    if raw_pack != core.shadow_bs_last_pack_cfg {
-        core.shadow_bs_last_pack_cfg = raw_pack.clone()
+    if raw_pack != core.shader_host_last_pack_cfg {
+        core.shader_host_last_pack_cfg = raw_pack.clone()
         if raw_zip.len() == 0u64
-            || (mods.bloodstream.active_zip_pack.is_none() && mods.bloodstream.pending_zip_pack_id.is_empty())
+            || (core.shader_host.active_zip_pack.is_none() && core.shader_host.pending_zip_pack_id.is_empty())
         {
             if parse_u32_strict(raw_pack) is .Some(pidx) {
-                let pcnt: u32 = bloodstream.pack_count()
+                let pcnt: u32 = gpu.pack_count()
                 let safe_p: u32 = if pcnt > 0u32 && pidx >= pcnt { pcnt - 1u32 } else { pidx }
                 if safe_p != 0u32
-                    || (mods.bloodstream.active_zip_pack.is_none() && mods.bloodstream.pending_zip_pack_id.is_empty())
+                    || (core.shader_host.active_zip_pack.is_none() && core.shader_host.pending_zip_pack_id.is_empty())
                 {
                     let empty_k: Vec<(str, f32)> = Vec.new<(str, f32)>()
-                    apply_pack_and_knobs(mut core, mut mods, safe_p.to_i32(), true, empty_k)
+                    apply_pack_and_knobs(mut core, safe_p.to_i32(), true, empty_k)
                 }
             }
         }
     }
+    let l_out: gpu.ShaderHostSyncOut = gpu.ShaderHostSyncOut.empty()
+    gpu.sh_collect_lighting_sync(mut core.shader_host, mut l_out)
+    rt_apply_shader_host_sync_out(mut core, mut b, l_out)
 }
 
-priv fn rt_sync_shadowed_bloodstream_tick(
+priv fn rt_sync_shader_host_tick(
     mut core: RuntimeCore,
-    mut mods: BuiltinMods,
     bh: u64,
-) needs { sys.SysC, std.sys.Fs, RtC } {
-    let need_scan: bool = (!core.shadow_bs_scanned || bloodstream.has_pending_shaderpacks_scan(mods.bloodstream))
+) needs { sys.SysC, std.sys.Fs, std.sys.Clock, RtC } {
+    let need_scan: bool = (!core.shader_host_scanned || gpu.has_pending_shaderpacks_scan(core.shader_host))
         && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
-    if need_scan && bh != 0u64 {
+    let scan_gdir: str = core.game_dir.clone()
+    if scan_gdir.len() == 0u64 && bh != 0u64 {
         let b_s: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let has_gdir: bool = if core.game_dir.len() > 0u64 {
-            if b_s.config.lookup("game_dir").is_none() {
-                b_s.config.insert("game_dir", core.game_dir.clone())
-            }
-            true
-        } else {
-            match b_s.config.lookup("game_dir") {
-                .Some(v) => v.trim().len() > 0u64,
-                .None => false,
-            }
+        if b_s.config.lookup("game_dir") is .Some(v) {
+            scan_gdir = v.trim().clone()
         }
         std.hot.box_put<HostBridge>(bh, move b_s)
-        if has_gdir {
-            provide { RuntimeHost(bh) } {
-                let _scanned: u32 = bloodstream.bs_autoscan_host_shaderpacks(mut mods.bloodstream)
-            }
-            core.shadow_bs_scanned = true
-        }
+    }
+    if need_scan && scan_gdir.len() > 0u64 {
+        let _scanned: u32 = gpu.sh_autoscan_shaderpacks(mut core.shader_host, scan_gdir, std.sys.Clock.now())
+        core.shader_host_scanned = true
+    }
+    let dt: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
+    let fid: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
+    if core.shader_host.transition.active && std.f32.is_finite(dt) && dt > 0.0f32 && core.shader_host.last_stepped_frame != fid {
+        core.shader_host.trans_progress = math.clamp01(gpu.step_transition(mut core.shader_host.transition, dt))
+        core.shader_host.last_stepped_frame = fid
     }
     if bh != 0u64 {
         let b_c: HostBridge = std.hot.box_take<HostBridge>(bh)
-        rt_sync_bloodstream_host_drawer_cfg(core, mut b_c)
-        rt_sync_shadowed_bloodstream_cfg(mut core, mut mods, b_c)
+        rt_sync_shader_host_cfg(mut core, mut b_c)
         std.hot.box_put<HostBridge>(bh, move b_c)
-        rt_flush_shadowed_bloodstream_logs(mut core, mut mods, bh)
     }
-}
-
-priv fn rt_flush_shadowed_bloodstream_logs(
-    mut core: RuntimeCore,
-    mut mods: BuiltinMods,
-    bh: u64,
-) needs { sys.SysC, RtC } {
-    if bh == 0u64 {
-        return
-    }
-    set_active_mod_id("bloodstream")
-    provide { RuntimeHost(bh) } {
-        bloodstream.bs_flush_host_logs(mut mods.bloodstream)
-    }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    flush_pending_logs_from_bridge(mut core, mut b)
-    std.hot.box_put<HostBridge>(bh, move b)
+    core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
+    rt_flush_shader_host_logs(mut core)
 }
 
 priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, RtC, ReloadDyn } {
@@ -4402,7 +4325,7 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
         if saved_combat.0 {
             rt_set_bridge_combat_info(true, saved_combat.1)
         }
-        if saved_status_len != 0u32 && frame_addr != 0u64 {
+        if saved_status_len != 0u32 && frame_addr != 0u64 && raw_read_u32(frame_addr + wire.HF_STATUS_LEN) == 0u32 {
             raw_write_u32(frame_addr + wire.HF_STATUS_LEN, saved_status_len)
         }
     }
@@ -4572,7 +4495,7 @@ priv fn dispatch_dynamic_mods_with(
         if saved_combat.0 {
             rt_set_bridge_combat_info(true, saved_combat.1)
         }
-        if saved_status_len != 0u32 && frame_addr != 0u64 {
+        if saved_status_len != 0u32 && frame_addr != 0u64 && raw_read_u32(frame_addr + wire.HF_STATUS_LEN) == 0u32 {
             raw_write_u32(frame_addr + wire.HF_STATUS_LEN, saved_status_len)
         }
     }
@@ -6020,47 +5943,70 @@ priv fn preload_clot_priority_icons(
         "assets/ember/textures/item/upgrade_eff.png", mut icon_count,
     )
 
-    let lid: u32 = 1u32
-    while lid <= laserio.ITEM_COUNT {
-        let reg: str = laserio.item_registry_id(lid)
-        if reg.starts_with("laserio:") && reg.len() > 8u64 {
-            let leaf: str = reg[8u64..reg.len()].clone()
-            let vpath: str = "assets/laserio/textures/item/${leaf}.png"
-            let _li: bool = try_register_clot_icon(
-                mut ctx, addrs, lens, mut cache,
-                lid.to_u64(), content.id_hash_full(reg),
-                vpath, mut icon_count,
-            )
+    let max_icons: u32 = ui_preload_icon_limit()
+    let cs: u64 = 0u64
+    while cs < MAX_MMAP_SLOTS.to_u64() && icon_count < max_icons {
+        if addrs[cs] != 0u64 && lens[cs] >= CLOT_HEADER_AND_DIR {
+            let mcnt: Vec<u8> = match clot_section_bounds(addrs[cs], lens[cs], pack.SECT_CONTENT_DEFS) {
+                .Some((sec_off, _elem, byte_len)) if byte_len > 0u64 && byte_len <= MAX_CONTENT_SECTION_BYTES => {
+                    let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+                    sys.SysC.msys_mem_copy(addrs[cs] + sec_off, mut buf.view_of_mut())
+                    move buf
+                },
+                _ => Vec.new<u8>(),
+            }
+            let mraw: [u8] = mcnt.view_of()
+            if mraw.len() > 0u64 {
+                let item_n: u32 = content.count_of(mraw, content.TBL_ITEM)
+                let ii: u32 = 0u32
+                while ii < item_n && icon_count < max_icons {
+                    if content.item_at(mraw, ii) is .Some(idef) {
+                        let id_bytes: [u8] = content.read_str(mraw, idef.name_off, idef.name_len)
+                        if content.split_content_id(id_bytes) is .Some((ns, leaf)) {
+                            let vpath: str = "assets/${ns}/textures/item/${leaf}.png"
+                            let _li: bool = try_register_clot_icon(
+                                mut ctx, addrs, lens, mut cache,
+                                idef.id_hash, 0u64,
+                                vpath, mut icon_count,
+                            )
+                        }
+                    }
+                    ii += 1u32
+                }
+                let blk_n: u32 = content.count_of(mraw, content.TBL_BLOCK)
+                let bi: u32 = 0u32
+                while bi < blk_n && icon_count < max_icons {
+                    if content.block_at(mraw, bi) is .Some(bdef) {
+                        let id_bytes: [u8] = content.read_str(mraw, bdef.name_off, bdef.name_len)
+                        if content.split_content_id(id_bytes) is .Some((ns, leaf)) {
+                            let vpath: str = "assets/${ns}/textures/block/${leaf}.png"
+                            let _lb: bool = try_register_clot_icon(
+                                mut ctx, addrs, lens, mut cache,
+                                bdef.id_hash, 0u64,
+                                vpath, mut icon_count,
+                            )
+                        }
+                    }
+                    bi += 1u32
+                }
+            }
         }
-        lid += 1u32
-    }
-    let lbid: u32 = 1u32
-    while lbid <= laserio.BLOCK_COUNT {
-        let reg: str = laserio.block_registry_id(lbid)
-        if reg.starts_with("laserio:") && reg.len() > 8u64 {
-            let leaf: str = reg[8u64..reg.len()].clone()
-            let vpath: str = "assets/laserio/textures/block/${leaf}.png"
-            let _lb: bool = try_register_clot_icon(
-                mut ctx, addrs, lens, mut cache,
-                content.id_hash_full(reg), 0u64,
-                vpath, mut icon_count,
-            )
-        }
-        lbid += 1u32
+        cs += 1u64
     }
 }
 
+/// Returns `true` for `assets/<ns>/textures/gui/**.png` of any namespace. Those are uploaded up
+/// front; every other sprite is uploaded the first time a screen draws it.
 priv fn is_extra_gui_sprite_path(p: str) -> bool {
-    if !p.ends_with(".png") {
+    let raw: [u8] = p
+    if !p.ends_with(".png") || !rt_bytes_starts_with(raw, 0u64, "assets/") {
         return false
     }
-    p.starts_with("assets/enderio/textures/gui/")
-        || p.starts_with("assets/refinedstorage/textures/gui/")
-        || p.starts_with("assets/mekanism/textures/gui/sprites/")
-        || p.starts_with("assets/mekanismgenerators/textures/gui/sprites/")
-        || p.starts_with("assets/jei/textures/gui/sprites/")
-        || p.starts_with("assets/jei/textures/jei/")
-        || p.starts_with("assets/laserio/textures/gui/")
+    let ns_end: u64 = 7u64
+    while ns_end < raw.len() && raw[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    ns_end > 7u64 && rt_bytes_starts_with(raw, ns_end, "/textures/gui/")
 }
 
 priv fn ui_preload_icon_limit() -> u32 {
@@ -6730,7 +6676,6 @@ priv fn rt_agent_has_pending_work(a: agent.AgentServer) -> bool {
 
 priv fn poll_control_inner(
     mut core: RuntimeCore,
-    mut mods: BuiltinMods,
     frame_addr: u64,
     force_default_fbo: bool,
 ) -> i32 needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs, RtC } {
@@ -6770,7 +6715,7 @@ priv fn poll_control_inner(
         core.frame_addr = frame_addr
         sys.SysC.msys_mem_copy(frame_addr, mut core.frame.bytes)
     }
-    rt_sync_agent_state_telemetry(mut core, mods.bloodstream)
+    rt_sync_agent_state_telemetry(mut core)
     let saved_wrap: u32 = core.gpu.wrap_fbo
     if force_default_fbo {
         core.frame.bytes[wire.HF_MAIN_FBO_ID] = 0u8
@@ -6793,8 +6738,8 @@ priv fn poll_control_inner(
     if core.agent.trace_active && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
         core.active_hooks_mask = core.active_hooks_mask | wire.HOOK_WORLD_RENDER_INSTANCED
     }
-    let _cmds_ok: bool = drain_agent_actions(mut core, mut mods)
-    let key_suppressed: bool = marrow_screen_consuming_keys(core, mods, 0u32)
+    let _cmds_ok: bool = drain_agent_actions(mut core)
+    let key_suppressed: bool = marrow_screen_consuming_keys(core, 0u32)
     let key_out: u32 = rt_gl_aux_apply_agent_key_mirror(mut core, frame_addr, key_suppressed, false)
     if frame_addr != 0u64 {
         let cur_out: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_OUT_FLAGS) | key_out
@@ -6836,11 +6781,8 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     ensure_slots()
 
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
-    let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
     let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
     defer std.hot.box_put<RuntimeCore>(ch, move core)
-    let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-    defer std.hot.box_put<BuiltinMods>(mh, move mods)
 
     if frame_addr == 0u64 {
         core.last_error = "marrow_init: null HostFrame"
@@ -6889,12 +6831,11 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core.frame_begin_ns = 0u64
     core.last_control_poll_ns = 0u64
     core.has_polled_control = false
-    core.shadow_bs_last_zip_cfg = ""
-    core.shadow_bs_last_gbuf_cfg = ""
-    core.shadow_bs_last_pack_cfg = ""
-    core.shadow_bs_gbuf_dirty = false
-    core.shadow_bs_scanned = false
-    mods.ember_inited = false
+    core.shader_host_last_zip_cfg = ""
+    core.shader_host_last_gbuf_cfg = ""
+    core.shader_host_last_pack_cfg = ""
+    core.shader_host_gbuf_dirty = false
+    core.shader_host_scanned = false
     gpu.BeamRenderer.clear(mut core.beams)
     gpu.BeamRenderer.clear(mut core.beams_alpha)
     gpu.MeshRenderer.clear(mut core.meshes)
@@ -6957,14 +6898,17 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         set_active_mod_id("runtime")
     }
 
-    mods.bloodstream.splash_done = (core.host_flags & wire.HOST_FLAG_SPLASH_DONE) != 0u32
-    load_bcfg(core.game_dir, mut mods.bloodstream)
+    core.shader_host.splash_done = (core.host_flags & wire.HOST_FLAG_SPLASH_DONE) != 0u32
+    if load_bcfg(core.game_dir, mut core.shader_host) is .Some(bcfg_en) {
+        core.shader_host_enabled = bcfg_en
+        core.shader_host_explicit_on = bcfg_en
+    }
 
     if core.init_pack >= 0i32 || core.init_knobs.len() > 0u64 {
         let p: i32 = core.init_pack
         core.init_pack = -1i32
         let ks: Vec<(str, f32)> = std.mem.replace<Vec<(str, f32)>>(mut core.init_knobs, Vec.new<(str, f32)>())
-        apply_pack_and_knobs(mut core, mut mods, p, true, ks)
+        apply_pack_and_knobs(mut core, p, true, ks)
     }
 
     if (core.host_flags & wire.HOST_FLAG_AGENT) != 0u32 && core.game_dir.len() > 0u64 {
@@ -6973,20 +6917,14 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         core.agent = agent.new_offline(core.game_dir, core.mc_ver_str, "", 0u32)
     }
 
-    let i: u32 = 0u32
-    while i < BUILTIN_MOD_COUNT {
-        core.agent.mod_enabled[i.to_u64()] = builtin_configured_enabled(core, i)
-        i += 1u32
-    }
     if core.mod_count < BUILTIN_MOD_COUNT {
         core.mod_count = BUILTIN_MOD_COUNT
     }
     rt_gl_aux_reset_mc_screen_open_cache()
-    core.agent.active_pack = bloodstream.bs_active_pack_effective(mods.bloodstream)
+    core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
 
     let elapsed: u64 = elapsed_us(t0, std.sys.Clock.now())
     core.boot_us = if elapsed == 0u64 { 1u64 } else { elapsed }
-    mods.vitals.boot_us = core.boot_us
     agent.set_boot_metrics(mut core.agent, core.boot_us, core.clot_mmap_us, core.clot_len, core.mod_count)
 
     let bh: u64 = bridge_handle()
@@ -7005,12 +6943,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     }
     let _wp_ok: bool = worker_pool_init(wp_threads)
     core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
-    if core.ember_enabled && builtin_active(core, EMBER_MOD_SLOT) {
-        std.hot.box_put<HostBridge>(bh, move b)
-        ensure_ember_init(mut mods, bh)
-        b = std.hot.box_take<HostBridge>(bh)
-    }
-    let shader_host_on: bool = rt_bloodstream_shader_host_active(core)
+    let shader_host_on: bool = rt_shader_host_active(core)
     rt_sync_bloodstream_host_drawer_cfg(core, mut b)
     if core.game_dir.len() > 0u64
         && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
@@ -7019,24 +6952,21 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         if b.config.lookup("game_dir").is_none() {
             b.config.insert("game_dir", core.game_dir.clone())
         }
-        std.hot.box_put<HostBridge>(bh, move b)
-        provide { RuntimeHost(bh) } {
-            let _scanned_packs: u32 = bloodstream.bs_autoscan_host_shaderpacks(mut mods.bloodstream)
-        }
-        core.shadow_bs_scanned = true
-        b = std.hot.box_take<HostBridge>(bh)
-        flush_pending_logs_from_bridge(mut core, mut b)
+        let _scanned_packs: u32 = gpu.sh_autoscan_shaderpacks(mut core.shader_host, core.game_dir, std.sys.Clock.now())
+        core.shader_host_scanned = true
+        rt_flush_shader_host_logs(mut core)
     }
-    if shader_host_on && !builtin_active(core, 0u32) {
-        rt_sync_shadowed_bloodstream_cfg(mut core, mut mods, b)
+    if shader_host_on {
+        rt_sync_shader_host_cfg(mut core, mut b)
+        core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
     }
     if shader_host_on
         && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
-        && bloodstream.bs_block_entity_lut_byte_len(mods.bloodstream) == 0u64
+        && gpu.sh_block_entity_lut_byte_len(core.shader_host) == 0u64
     {
         if b.config.lookup(CFG_SHADER_BLOCK_STATES_REGION) is .Some(raw_bsr) {
             if raw_bsr.len() > 0u64 {
-                let _ok_bsr: bool = rt_apply_shader_block_states_region(core, mut mods, raw_bsr)
+                let _ok_bsr: bool = rt_apply_shader_block_states_region(mut core, raw_bsr)
             }
         }
     }
@@ -7063,12 +6993,9 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
         return
     }
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
-    let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
     let uh: u64 = RtC.mrt_slot_get(SLOT_UI)
     let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
     defer std.hot.box_put<RuntimeCore>(ch, move core)
-    let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-    defer std.hot.box_put<BuiltinMods>(mh, move mods)
     let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
     defer std.hot.box_put<ui.UiContext>(uh, move ctx)
 
@@ -7081,8 +7008,8 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     }
     sys.SysC.msys_gl_set_host_shadow_addr(0u64)
     agent.stop_server(mut core.agent)
-    if mods.bloodstream.dirty_config {
-        save_bcfg(core.game_dir, mut mods.bloodstream)
+    if core.shader_host.dirty_config {
+        save_bcfg(core.game_dir, mut core.shader_host)
     }
     commit_bridge_live_world(mut core)
     if core.world_dir.len() > 0u64 || core.save_blobs.bound_world_dir.len() > 0u64 {
@@ -7094,13 +7021,12 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     mvid_release_pbo_ring(mut core)
     let clear_shader_frame: bool = rt_gl_aux_was_shader_frame_published()
     if core.gl_ready {
+        let destroy_out: gpu.ShaderHostSyncOut = gpu.sh_destroy_and_reset_lighting(mut core.shader_host)
         let bh_bs: u64 = bridge_handle()
         if bh_bs != 0u64 {
-            provide { RuntimeHost(bh_bs) } {
-                bloodstream.bs_destroy_with_host(mut mods.bloodstream)
-            }
-        } else {
-            bloodstream.destroy(mut mods.bloodstream)
+            let b_bs: HostBridge = std.hot.box_take<HostBridge>(bh_bs)
+            rt_apply_shader_host_sync_out(mut core, mut b_bs, destroy_out)
+            std.hot.box_put<HostBridge>(bh_bs, move b_bs)
         }
         rt_gl_aux_destroy_gpu()
         ui.destroy_gpu_gl(mut ctx)
@@ -7111,6 +7037,15 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
         gpu.destroy_gpu(mut core.gpu)
         sys.SysC.msys_gl_shutdown()
     } else {
+        gpu.bs_clear_lighting_flags(mut core.shader_host)
+        let bh_bs: u64 = bridge_handle()
+        if bh_bs != 0u64 {
+            let b_bs: HostBridge = std.hot.box_take<HostBridge>(bh_bs)
+            let l_out: gpu.ShaderHostSyncOut = gpu.ShaderHostSyncOut.empty()
+            gpu.sh_collect_lighting_sync(mut core.shader_host, mut l_out)
+            rt_apply_shader_host_sync_out(mut core, mut b_bs, l_out)
+            std.hot.box_put<HostBridge>(bh_bs, move b_bs)
+        }
         rt_gl_aux_reset_offline()
         ui.reset_sprites(mut ctx)
         gpu.BeamRenderer.clear(mut core.beams)
@@ -7118,7 +7053,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
         gpu.MeshRenderer.clear(mut core.meshes)
         core.particles.staging.clear()
     }
-    bloodstream.bs_clear_block_state_registry(mut mods.bloodstream)
+    gpu.sh_clear_block_state_registry(mut core.shader_host)
     clear_particle_queues(mut core)
     worker_pool_shutdown()
     loader_shutdown_all(mut core.loader)
@@ -7157,12 +7092,14 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     core.pending_server_events.clear()
     core.last_control_poll_ns = 0u64
     core.has_polled_control = false
-    core.shadow_bs_last_zip_cfg = ""
-    core.shadow_bs_last_gbuf_cfg = ""
-    core.shadow_bs_last_pack_cfg = ""
-    core.shadow_bs_gbuf_dirty = false
-    core.shadow_bs_scanned = false
-    mods.ember_inited = false
+    core.shader_host_enabled = true
+    core.shader_host_explicit_on = false
+    core.shader_host_last_zip_cfg = ""
+    core.shader_host_last_gbuf_cfg = ""
+    core.shader_host_last_pack_cfg = ""
+    core.shader_host_gbuf_dirty = false
+    core.shader_host_scanned = false
+    core.shader_host.drawer_open = false
     if core.frame_addr != 0u64 {
         if clear_shader_frame {
             raw_write_u32(core.frame_addr + wire.HF_GBUFFER_FBO, 0u32)
@@ -7261,11 +7198,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         return 0u32
     }
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
-    let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
     let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
     defer std.hot.box_put<RuntimeCore>(ch, move core)
-    let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-    defer std.hot.box_put<BuiltinMods>(mh, move mods)
 
     if !core.initialized {
         return 0u32
@@ -7275,7 +7209,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         || hook_bit == wire.HOOK_WORLD_DEFERRED
         || hook_bit == wire.HOOK_WORLD_TRANSLUCENT
     if is_world_stage_hook
-        && mods.bloodstream.active_zip_pack.is_none()
+        && core.shader_host.active_zip_pack.is_none()
         && !has_subscribed_dyn_mods_with(core, hook_bit)
     {
         return if core.agent.quit_requested { wire.OUT_QUIT } else { 0u32 }
@@ -7286,7 +7220,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     let _ws_ok: bool = world_mirror.sync_frame_scalars(mut core.world_mirror, core.frame.bytes)
     let live_flags: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_HOST_FLAGS)
     core.host_flags = (core.host_flags & (~wire.HOST_FLAG_SPLASH_DONE)) | (live_flags & wire.HOST_FLAG_SPLASH_DONE)
-    mods.bloodstream.splash_done = (core.host_flags & wire.HOST_FLAG_SPLASH_DONE) != 0u32
+    core.shader_host.splash_done = (core.host_flags & wire.HOST_FLAG_SPLASH_DONE) != 0u32
 
     let prev_mouse_btns: u32 = core.prev_mouse_buttons
     let prev_mouse_clicked: bool = core.mouse_clicked
@@ -7385,10 +7319,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             rt_set_bridge_terrain_host_pass_active(bh, false)
         }
         let dt_frame: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
-        if builtin_active(core, 1u32) {
-            vitals.record_frame(mut mods.vitals, dt_frame)
-            core.agent.fps_ewma = mods.vitals.fps_ewma
-        } else if std.f32.is_finite(dt_frame) && dt_frame > 0.0f32 && dt_frame < 5.0f32 {
+        if std.f32.is_finite(dt_frame) && dt_frame > 0.0f32 && dt_frame < 5.0f32 {
             let ms: f32 = math.clamp_f32(dt_frame * 1000.0f32, 0.01f32, 5000.0f32)
             let inst_fps: f32 = 1000.0f32 / ms
             core.agent.fps_ewma = if !(core.agent.fps_ewma > 0.0f32) || !std.f32.is_finite(core.agent.fps_ewma) {
@@ -7397,46 +7328,36 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 math.damp_exp(core.agent.fps_ewma, inst_fps, 8.0f32, dt_frame)
             }
         }
-        if builtin_active(core, 2u32) {
-            sync_bridge_from_core(mut core, false, true, frame_addr)
-            set_active_mod_id("optic")
-            let tm: u64 = std.sys.Clock.now()
-            provide { RuntimeHost(bh), RuntimeGpu(bh) } {
-                optic.on_frame(mut mods.optic)
-            }
-            record_mod_timing(mut core, 2u32, tm, std.sys.Clock.now(), false)
-            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
-        } else {
-            rt_sync_bridge_pose_and_screen(core)
-        }
-        rt_sync_agent_state_telemetry(mut core, mods.bloodstream)
+        rt_sync_bridge_pose_and_screen(core)
+        rt_sync_agent_state_telemetry(mut core)
     } else if hook_bit == wire.HOOK_CLIENT_TICK {
         if !core.gl_ready {
-            let _polled: i32 = poll_control_inner(mut core, mut mods, frame_addr, false)
+            let _polled: i32 = poll_control_inner(mut core, frame_addr, false)
         }
-        let screen_consumed_before: bool = marrow_screen_consuming_keys(core, mods, 0u32)
-        let panel_open_before: bool = rt_has_open_marrow_panel(core, mods)
-        let _cmds_ok: bool = drain_agent_actions(mut core, mut mods)
+        let screen_consumed_before: bool = marrow_screen_consuming_keys(core, 0u32)
+        let panel_open_before: bool = rt_has_open_marrow_panel(core)
+        let _cmds_ok: bool = drain_agent_actions(mut core)
         write_fog_override(mut core, frame_addr)
         let _world_ok: bool = drain_world_actions(mut core)
         out_flags = out_flags | step_bot_controller(mut core, frame_addr)
         sync_bridge_from_core(mut core, false, false, frame_addr)
 
         rt_sync_bloodstream_host_drawer_cfg_locked(core, bh)
-        if rt_bloodstream_shader_host_active(core) && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
-            let shadowed_bs: bool = !builtin_active(core, 0u32)
-            if shadowed_bs {
-                rt_sync_shadowed_bloodstream_tick(mut core, mut mods, bh)
-            }
-            let was_drawer_open: bool = mods.bloodstream.drawer_open
+        if rt_shader_host_active(core) && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
+            rt_sync_shader_host_tick(mut core, bh)
+            let was_drawer_open: bool = core.shader_host.drawer_open
             let focused_now: bool = ui_has_focused_input()
-            let showcase_open: bool = core.showcase_enabled && mods.showcase.open
-            let drawer_guard: bloodstream.DrawerKeyGuard = bloodstream.DrawerKeyGuard {
-                allow_open: !rt_bridge_screen_open(bh) && !focused_now && !showcase_open,
-                allow_b_close: !focused_now,
-            }
+            let allow_open: bool = !rt_bridge_screen_open(bh) && !focused_now
+            let allow_b_close: bool = !focused_now
             let esc_was_tapped: bool = bitmap_get(core.keys_tapped_tick, marrow.KEY_ESCAPE)
-            if core.game_dir.len() > 0u64 && bh != 0u64 {
+            let scan_gdir: str = core.game_dir.clone()
+            if scan_gdir.len() == 0u64 && bh != 0u64 {
+                let b_gd: HostBridge = std.hot.box_take<HostBridge>(bh)
+                if b_gd.config.lookup("game_dir") is .Some(v) {
+                    scan_gdir = v.trim().clone()
+                }
+                std.hot.box_put<HostBridge>(bh, move b_gd)
+            } else if core.game_dir.len() > 0u64 && bh != 0u64 {
                 let b_gd: HostBridge = std.hot.box_take<HostBridge>(bh)
                 if b_gd.config.lookup("game_dir").is_none() {
                     b_gd.config.insert("game_dir", core.game_dir.clone())
@@ -7444,81 +7365,38 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 std.hot.box_put<HostBridge>(bh, move b_gd)
             }
             set_active_mod_id("bloodstream")
-            let tm: u64 = std.sys.Clock.now()
-            let scanned_on_open: bool = false
             provide { RuntimeHost(bh) } {
-                bloodstream.on_tick_guarded(mut mods.bloodstream, drawer_guard)
-                if !was_drawer_open && mods.bloodstream.drawer_open {
-                    let has_gdir: bool = core.game_dir.len() > 0u64
-                        || marrow.Host.cfg("game_dir", "").trim().len() > 0u64
-                    if has_gdir {
-                        let _scanned_packs: u32 = bloodstream.bs_autoscan_host_shaderpacks(mut mods.bloodstream)
-                        scanned_on_open = true
-                    }
-                }
+                rt_shader_drawer_tick_keys(
+                    mut core.shader_host,
+                    allow_open,
+                    allow_b_close,
+                    std.sys.Clock.now(),
+                )
             }
-            if scanned_on_open {
-                core.shadow_bs_scanned = true
+            set_active_mod_id("runtime")
+            if !was_drawer_open && core.shader_host.drawer_open && scan_gdir.len() > 0u64 {
+                let _scanned_packs: u32 = gpu.sh_autoscan_shaderpacks(mut core.shader_host, scan_gdir, std.sys.Clock.now())
+                core.shader_host_scanned = true
             }
-            if was_drawer_open && !mods.bloodstream.drawer_open {
+            if was_drawer_open && !core.shader_host.drawer_open {
                 rt_clear_bloodstream_ui_focus()
                 if esc_was_tapped {
                     rt_clear_consumed_escape_keys(mut core)
                     out_flags = out_flags | wire.OUT_CANCEL_EVENT
                 }
             }
-            if shadowed_bs {
-                if bh != 0u64 {
-                    let b_mir: HostBridge = std.hot.box_take<HostBridge>(bh)
-                    rt_mirror_shadowed_bloodstream_cfg_from_bridge(mut core, b_mir)
-                    std.hot.box_put<HostBridge>(bh, move b_mir)
-                }
-                rt_flush_shadowed_bloodstream_logs(mut core, mut mods, bh)
-            } else {
-                record_mod_timing(mut core, 0u32, tm, std.sys.Clock.now(), false)
+            if bh != 0u64 {
+                let b_mir: HostBridge = std.hot.box_take<HostBridge>(bh)
+                rt_mirror_shader_host_cfg_from_bridge(mut core, b_mir)
+                std.hot.box_put<HostBridge>(bh, move b_mir)
             }
-        } else if rt_bloodstream_shader_host_active(core) && !builtin_active(core, 0u32) {
-            rt_sync_shadowed_bloodstream_tick(mut core, mut mods, bh)
-        }
-        if builtin_active(core, 1u32) {
-            set_active_mod_id("vitals")
-            let tm: u64 = std.sys.Clock.now()
-            if bitmap_get(core.keys_tapped_tick, marrow.KEY_F6) {
-                mods.vitals.visible = !mods.vitals.visible
-            }
-            record_mod_timing(mut core, 1u32, tm, std.sys.Clock.now(), false)
-            core.agent.fps_ewma = mods.vitals.fps_ewma
-        }
-        if builtin_active(core, 3u32) {
-            set_active_mod_id("probe")
-            let tm: u64 = std.sys.Clock.now()
-            provide { RuntimeHost(bh) } {
-                probe.on_tick(mut mods.probe)
-            }
-            record_mod_timing(mut core, 3u32, tm, std.sys.Clock.now(), false)
-        }
-        if builtin_active(core, 4u32) {
-            set_active_mod_id("siphon")
-            let tm: u64 = std.sys.Clock.now()
-            provide { RuntimeHost(bh) } {
-                siphon.legacy_on_client_tick(mut mods.siphon)
-            }
-            record_mod_timing(mut core, 4u32, tm, std.sys.Clock.now(), false)
-        }
-        if builtin_active(core, EMBER_MOD_SLOT) {
-            ensure_ember_init(mut mods, bh)
-            set_active_mod_id("ember")
-            let tm: u64 = std.sys.Clock.now()
-            provide { RuntimeHost(bh) } {
-                ember.legacy_on_client_tick(mut mods.ember)
-            }
-            record_mod_timing(mut core, EMBER_MOD_SLOT, tm, std.sys.Clock.now(), false)
+            rt_flush_shader_host_logs(mut core)
         }
         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
-        out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
-        let screen_consumed: bool = screen_consumed_before || marrow_screen_consuming_keys(core, mods, out_flags)
-        let mouse_suppressed: bool = screen_consumed || panel_open_before || rt_has_open_marrow_panel(core, mods)
+        out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
+        let screen_consumed: bool = screen_consumed_before || marrow_screen_consuming_keys(core, out_flags)
+        let mouse_suppressed: bool = screen_consumed || panel_open_before || rt_has_open_marrow_panel(core)
         out_flags = out_flags | rt_gl_aux_apply_agent_key_mirror(mut core, frame_addr, screen_consumed, true)
         out_flags = out_flags | rt_apply_agent_mouse_mirror(mut core, frame_addr, mouse_suppressed, true)
         core.keys_tapped_tick = [0u64; 8]
@@ -7587,29 +7465,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 rt_refresh_inv_on_delta(mut core)
             }
         }
-        if !ran_srv && (builtin_active(core, 4u32) || builtin_active(core, EMBER_MOD_SLOT)) {
-            sync_bridge_from_core(mut core, true, false, frame_addr)
-            ran_srv = true
-        }
-        if builtin_active(core, 4u32) {
-            set_active_mod_id("siphon")
-            let tm: u64 = std.sys.Clock.now()
-            provide { RuntimeHost(bh) } {
-                siphon.legacy_on_server_tick(mut mods.siphon)
-            }
-            record_mod_timing(mut core, 4u32, tm, std.sys.Clock.now(), false)
-        }
-        if builtin_active(core, EMBER_MOD_SLOT) {
-            ensure_ember_init(mut mods, bh)
-            set_active_mod_id("ember")
-            let tm: u64 = std.sys.Clock.now()
-            provide { RuntimeHost(bh) } {
-                ember.legacy_on_server_tick(mut mods.ember)
-            }
-            record_mod_timing(mut core, EMBER_MOD_SLOT, tm, std.sys.Clock.now(), false)
-        }
         if ran_srv {
-            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+            out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
         } else {
             rt_sync_bridge_pose_and_screen(core)
         }
@@ -7626,7 +7483,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
         rt_gl_aux_drain_bridge_3d(bh, core.gl_ready)
-        out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+        out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
         let has_beams: bool = gpu.BeamRenderer.count(core.beams) > 0u32
             || gpu.BeamRenderer.count(core.beams_alpha) > 0u32
         let has_meshes: bool = gpu.MeshRenderer.count(core.meshes) > 0u32
@@ -7647,8 +7504,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
             }
             let draw_fbo: u32 = if mfbo == 0u32 && core.gpu.wrap_fbo != 0u32 { core.gpu.wrap_fbo } else { mfbo }
-            bloodstream.pack_ubo(mut mods.bloodstream, core.frame.bytes)
-            gpu.upload_blood_ubo(mut core.gpu, mods.bloodstream.ubo_buf, gpu.BLOOD_UBO_ALT_SLOT)
+            gpu.pack_ubo(mut core.shader_host, core.frame.bytes)
+            gpu.upload_blood_ubo(mut core.gpu, core.shader_host.ubo_buf, gpu.BLOOD_UBO_ALT_SLOT)
             let bones_up: bool = drain_bridge_bones(bh, has_meshes || has_batch3d, core.meshes)
             if has_meshes {
                 gpu.MeshRenderer.flush(
@@ -7767,8 +7624,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
     } else if hook_bit == wire.HOOK_VESSEL_TERRAIN_DRAW {
-        let shader_active: bool = rt_shader_pack_active(core, mods.bloodstream)
-        let shaded_gb_ready: bool = shader_active && rt_bloodstream_gbuffer_active(core, mods.bloodstream)
+        let shader_active: bool = rt_shader_pack_active(core)
+        let shaded_gb_ready: bool = shader_active && rt_bloodstream_gbuffer_active(core)
         if !terrain_hook_on || (shader_active && !shaded_gb_ready) {
             dyn_dispatched = true
             if bh != 0u64 {
@@ -7784,8 +7641,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         } else {
             maybe_init_gl(mut core, false)
             if shaded_gb_ready {
-                let lut_epoch: u32 = bloodstream.bs_block_map_epoch(mods.bloodstream)
-                rt_gl_aux_terrain_sync_entity_lut(lut_epoch, mods.bloodstream.inner.block_entity_lut.view_of())
+                let lut_epoch: u32 = gpu.sh_block_map_epoch(core.shader_host)
+                rt_gl_aux_terrain_sync_entity_lut(lut_epoch, core.shader_host.block_entity_lut.view_of())
             } else {
                 rt_gl_aux_terrain_clear_entity_lut()
             }
@@ -7855,7 +7712,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 let mv_mat: math.M4 = if mv_ok { raw_mv } else { math.m4_identity() }
                 let proj_mat: math.M4 = if proj_ok { raw_proj } else { math.m4_identity() }
                 let frustum: math.Frustum = if is_shadow_req {
-                    rt_resolve_shadow_frustum(mods.bloodstream, core.frame.bytes, mv_mat, proj_mat)
+                    rt_resolve_shadow_frustum(core.shader_host, core.frame.bytes, mv_mat, proj_mat)
                 } else if mv_ok && proj_ok {
                     math.frustum_from_vp(math.m4_mul(proj_mat, mv_mat))
                 } else {
@@ -7866,13 +7723,13 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     prev_frame_mask = rt_gl_aux_terrain_prev_frame_mask()
                     if !is_shadow_req && !rt_get_runtime_flag(RT_FLAG_GBUFFER_BEGUN) && !rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) {
                         rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, false)
-                        rt_sync_bloodstream_geometry_frame(mut mods.bloodstream, core.frame.bytes)
-                        if bloodstream.PassGraphRuntime.begin_gbuffer_frame(mut mods.bloodstream.pass_rt) {
+                        rt_sync_bloodstream_geometry_frame(mut core.shader_host, core.frame.bytes)
+                        if gpu.ShaderPassRuntime.begin_gbuffer_frame(mut core.shader_host.pass_rt) {
                             rt_set_runtime_flag(RT_FLAG_GBUFFER_BEGUN, true)
                         }
                     }
                     if !is_shadow_req && (req_mask & wire.TERRAIN_PASS_BIT_TRANSLUCENT) != 0u32 {
-                        let _def_ran: bool = bloodstream.bs_run_deferred_before_water(mut mods.bloodstream)
+                        let _def_ran: bool = gpu.bs_run_deferred_before_water(mut core.shader_host)
                     }
                     let drawn_mask: u32 = 0u32
                     let total_draws: u32 = 0u32
@@ -7903,8 +7760,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                                 else if pi_sh == 2u32 { 10i32 }
                                 else { 17i32 }
                             gl_api.GlDispatch.save_state_minimal()
-                            let mut_res: (bool, i32, i32, bool, bool) = bloodstream.bs_bind_tv20_stage_pass(
-                                mut mods.bloodstream,
+                            let mut_res: (bool, i32, i32, bool, bool) = gpu.sh_bind_tv20_stage_pass(
+                                mut core.shader_host,
                                 st_name,
                                 a_ref,
                                 rs_id,
@@ -7916,10 +7773,10 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                             let newly: bool = mut_res.4
                             if newly {
                                 gl_api.GlDispatch.restore_state()
-                                rt_sync_bloodstream_geometry_frame(mut mods.bloodstream, core.frame.bytes)
+                                rt_sync_bloodstream_geometry_frame(mut core.shader_host, core.frame.bytes)
                                 gl_api.GlDispatch.save_state_minimal()
-                                let r2: (bool, i32, i32, bool, bool) = bloodstream.bs_bind_tv20_stage_pass(
-                                    mut mods.bloodstream,
+                                let r2: (bool, i32, i32, bool, bool) = gpu.sh_bind_tv20_stage_pass(
+                                    mut core.shader_host,
                                     st_name,
                                     a_ref,
                                     rs_id,
@@ -7960,9 +7817,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     }
                     if total_draws > 0u32 {
                         if is_shadow_req {
-                            bloodstream.PassGraphRuntime.mark_shadow_bound(mut mods.bloodstream.pass_rt)
+                            gpu.ShaderPassRuntime.mark_shadow_bound(mut core.shader_host.pass_rt)
                         } else {
-                            bloodstream.PassGraphRuntime.mark_gbuffers_bound(mut mods.bloodstream.pass_rt)
+                            gpu.ShaderPassRuntime.mark_gbuffers_bound(mut core.shader_host.pass_rt)
                             rt_set_runtime_flag(RT_FLAG_GEOM_DRAWN, true)
                             if (drawn_mask & wire.TERRAIN_PASS_BIT_TRANSLUCENT) != 0u32 {
                                 rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, true)
@@ -7999,7 +7856,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 }
             }
             if has_dyn {
-                out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+                out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
             }
             let handled_pass_mask: u32 = wire.TERRAIN_PASS_BIT_SOLID
                 | wire.TERRAIN_PASS_BIT_CUTOUT
@@ -8021,54 +7878,54 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             }
         }
     } else if hook_bit == wire.HOOK_WORLD_SHADOW {
-        if rt_bloodstream_gbuffer_active(core, mods.bloodstream) {
-            if rt_resolve_gbuffer_stage_program(mods.bloodstream.pass_rt, "shadow") != 0u32 {
-                rt_sync_bloodstream_geometry_frame(mut mods.bloodstream, core.frame.bytes)
-                if rt_bind_gbuffer_stage_id(mods.bloodstream.pass_rt, RT_STAGE_ID_SHADOW) {
-                    bloodstream.PassGraphRuntime.mark_shadow_bound(mut mods.bloodstream.pass_rt)
+        if rt_bloodstream_gbuffer_active(core) {
+            if rt_resolve_gbuffer_stage_program(core.shader_host.pass_rt, "shadow") != 0u32 {
+                rt_sync_bloodstream_geometry_frame(mut core.shader_host, core.frame.bytes)
+                if rt_bind_gbuffer_stage_id(core.shader_host.pass_rt, RT_STAGE_ID_SHADOW) {
+                    gpu.ShaderPassRuntime.mark_shadow_bound(mut core.shader_host.pass_rt)
                 }
             }
         }
     } else if hook_bit == wire.HOOK_WORLD_GBUFFER {
-        if rt_bloodstream_gbuffer_active(core, mods.bloodstream) {
+        if rt_bloodstream_gbuffer_active(core) {
             if !rt_get_runtime_flag(RT_FLAG_GBUFFER_BEGUN) && !rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) {
                 rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, false)
-                rt_sync_bloodstream_geometry_frame(mut mods.bloodstream, core.frame.bytes)
-                let begun: bool = bloodstream.PassGraphRuntime.begin_gbuffer_frame(mut mods.bloodstream.pass_rt)
+                rt_sync_bloodstream_geometry_frame(mut core.shader_host, core.frame.bytes)
+                let begun: bool = gpu.ShaderPassRuntime.begin_gbuffer_frame(mut core.shader_host.pass_rt)
                 if begun {
                     rt_set_runtime_flag(RT_FLAG_GBUFFER_BEGUN, true)
                 }
             }
         }
     } else if hook_bit == wire.HOOK_WORLD_DEFERRED {
-        if rt_bloodstream_gbuffer_active(core, mods.bloodstream) {
-            let _def_ran: bool = bloodstream.bs_run_deferred_before_water(mut mods.bloodstream)
+        if rt_bloodstream_gbuffer_active(core) {
+            let _def_ran: bool = gpu.bs_run_deferred_before_water(mut core.shader_host)
         }
     } else if hook_bit == wire.HOOK_WORLD_TRANSLUCENT {
-        if rt_bloodstream_gbuffer_active(core, mods.bloodstream) {
-            let _def_ran: bool = bloodstream.bs_run_deferred_before_water(mut mods.bloodstream)
-            if rt_resolve_gbuffer_stage_program(mods.bloodstream.pass_rt, "gbuffers_water") != 0u32 {
+        if rt_bloodstream_gbuffer_active(core) {
+            let _def_ran: bool = gpu.bs_run_deferred_before_water(mut core.shader_host)
+            if rt_resolve_gbuffer_stage_program(core.shader_host.pass_rt, "gbuffers_water") != 0u32 {
                 if (!rt_get_runtime_flag(RT_FLAG_GBUFFER_BEGUN) && !rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN))
-                    || bloodstream.bs_has_pending_msfu(mods.bloodstream)
+                    || gpu.bs_has_pending_msfu(core.shader_host)
                 {
-                    rt_sync_bloodstream_geometry_frame(mut mods.bloodstream, core.frame.bytes)
+                    rt_sync_bloodstream_geometry_frame(mut core.shader_host, core.frame.bytes)
                 }
-                // bind_stage_pass calls PassGraphRuntime.copy_depthtex1 once per frame on
+                // bind_stage_pass calls ShaderPassRuntime.copy_depthtex1 once per frame on
                 // translucent water stages via its per-runtime stage gate, avoiding double blits.
-                if rt_bind_gbuffer_stage_id(mods.bloodstream.pass_rt, RT_STAGE_ID_GBUFFERS_WATER) {
+                if rt_bind_gbuffer_stage_id(core.shader_host.pass_rt, RT_STAGE_ID_GBUFFERS_WATER) {
                     rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, true)
                 }
             } else {
-                let _snap_ok: bool = rt_snapshot_gbuffer_depthtex1(mods.bloodstream.pass_rt)
+                let _snap_ok: bool = rt_snapshot_gbuffer_depthtex1(core.shader_host.pass_rt)
             }
         }
     } else if hook_bit == wire.HOOK_WORLD_POST {
         maybe_init_gl(mut core, false)
-        if core.gl_ready && rt_bloodstream_shader_host_active(core) && bloodstream_world_post_active(mods.bloodstream) {
-            if core.shadow_bs_gbuf_dirty && mods.bloodstream.pass_rt.ready {
-                core.shadow_bs_gbuf_dirty = false
-                if mods.bloodstream.pass_rt.gbuffers_enabled {
-                    let _: bool = bloodstream.pr_ensure_gbuffer_targets(mut mods.bloodstream.pass_rt)
+        if core.gl_ready && rt_shader_host_active(core) && bloodstream_world_post_active(core.shader_host) {
+            if core.shader_host_gbuf_dirty && core.shader_host.pass_rt.ready {
+                core.shader_host_gbuf_dirty = false
+                if core.shader_host.pass_rt.gbuffers_enabled {
+                    let _: bool = gpu.pr_ensure_gbuffer_targets(mut core.shader_host.pass_rt)
                 }
             }
             let fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
@@ -8077,38 +7934,35 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let mcol: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_COLOR_TEX)
             let mdep: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_DEPTH_TEX)
             let drbo: bool = wire.get_u32_le(core.frame.bytes, wire.HF_DEPTH_IS_RBO) != 0u32
-            if bloodstream_needs_targets(mods.bloodstream) && fbw > 0i32 && fbh > 0i32 {
+            if bloodstream_needs_targets(core.shader_host) && fbw > 0i32 && fbh > 0i32 {
                 gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
             }
             if rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) {
-                bloodstream.PassGraphRuntime.mark_gbuffers_bound(mut mods.bloodstream.pass_rt)
+                gpu.ShaderPassRuntime.mark_gbuffers_bound(mut core.shader_host.pass_rt)
             }
-            let native_tier_a_active: bool = mods.bloodstream.active_zip_pack.is_none()
-                && mods.bloodstream.pending_zip_pack_id.is_empty()
-                && !mods.bloodstream.pass_rt.ready
-                && (mods.bloodstream.active_pack != 0u32 || mods.bloodstream.transition.active)
+            let native_tier_a_active: bool = core.shader_host.active_zip_pack.is_none()
+                && core.shader_host.pending_zip_pack_id.is_empty()
+                && !core.shader_host.pass_rt.ready
+                && (core.shader_host.active_pack != 0u32 || core.shader_host.transition.active)
             if native_tier_a_active && fbw > 0i32 && fbh > 0i32 {
                 let _sh_dc: u32 = rt_gl_aux_render_native_shadow_map(mut core.gpu, core.frame.bytes)
             } else {
                 core.gpu.native_shadow_valid = false
             }
-            // bloodstream.bs_apply_msfu_config_hex and legacy_on_world_post stage pending MSFU bytes into pass_rt.
-            let tm: u64 = std.sys.Clock.now()
-            let gpu_ns: u64 = bloodstream.legacy_on_world_post(
-                mut mods.bloodstream,
+            // gpu.bs_apply_msfu_config_hex and sh_run_world_post_fs stage pending MSFU bytes into pass_rt.
+            let gpu_ns: u64 = gpu.sh_run_world_post_fs(
+                mut core.shader_host,
                 mut core.gpu,
                 core.frame.bytes,
                 mfbo,
                 mcol,
                 mdep,
             )
-            if rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) && !mods.bloodstream.pass_rt.ready {
+            if rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) && !core.shader_host.pass_rt.ready {
                 // Drop any carried skip-seed flag when the outgoing pack tore down with no replacement.
-                bloodstream.PassGraphRuntime.destroy(mut mods.bloodstream.pass_rt)
+                gpu.ShaderPassRuntime.destroy(mut core.shader_host.pass_rt)
             }
-            if !builtin_active(core, 0u32) {
-                rt_flush_shadowed_bloodstream_logs(mut core, mut mods, bh)
-            }
+            rt_flush_shader_host_logs(mut core)
             core.agent.last_gpu_ns = gpu_ns
             if gpu_ns > 0u64 {
                 let gus: u64 = gpu_ns / 1000u64
@@ -8117,7 +7971,6 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     if gus > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { gus.to_u32() },
                 )
             }
-            record_mod_timing(mut core, 0u32, tm, std.sys.Clock.now(), false)
         } else {
             core.agent.last_gpu_ns = 0u64
         }
@@ -8218,106 +8071,42 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             rt_sync_bloodstream_host_drawer_cfg_locked(core, bh)
             let overlay_open: bool = false
             if !hud_hidden {
-                if rt_bloodstream_shader_host_active(core) && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
-                    let shadowed_bs: bool = !builtin_active(core, 0u32)
-                    let was_open_hud: bool = mods.bloodstream.drawer_open
-                    let prev_zip: Option<u32> = mods.bloodstream.active_zip_pack
-                    let prev_czip: Option<u32> = mods.bloodstream.committed_zip_pack
-                    let prev_pack: u32 = mods.bloodstream.active_pack
-                    let prev_cpack: u32 = mods.bloodstream.committed_pack
-                    let prev_gb: bool = mods.bloodstream.pass_rt.gbuffers_enabled
+                if rt_shader_host_active(core) && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
+                    let was_open_hud: bool = core.shader_host.drawer_open
+                    let prev_zip: Option<u32> = core.shader_host.active_zip_pack
+                    let prev_czip: Option<u32> = core.shader_host.committed_zip_pack
+                    let prev_pack: u32 = core.shader_host.active_pack
+                    let prev_cpack: u32 = core.shader_host.committed_pack
+                    let prev_gb: bool = core.shader_host.pass_rt.gbuffers_enabled
                     set_active_mod_id("bloodstream")
                     set_ui_owner("bloodstream")
-                    let tm: u64 = std.sys.Clock.now()
                     let ctx_bs: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-                    let _ = provide { RuntimeHost(bh), RuntimeGpu(bh) } {
-                        bloodstream.on_hud_ui(mut mods.bloodstream, mut ctx_bs)
+                    provide { RuntimeHost(bh), RuntimeGpu(bh) } {
+                        rt_shader_drawer_render_hud_ui(mut core.shader_host, mut ctx_bs)
                     }
                     std.hot.box_put<ui.UiContext>(uh, move ctx_bs)
-                    if !shadowed_bs {
-                        record_mod_timing(mut core, 0u32, tm, std.sys.Clock.now(), true)
-                    }
-                    if was_open_hud && !mods.bloodstream.drawer_open {
+                    if was_open_hud && !core.shader_host.drawer_open {
                         rt_clear_bloodstream_ui_focus()
                     }
-                    if shadowed_bs
-                        && (mods.bloodstream.active_zip_pack != prev_zip
-                            || mods.bloodstream.committed_zip_pack != prev_czip
-                            || mods.bloodstream.active_pack != prev_pack
-                            || mods.bloodstream.committed_pack != prev_cpack
-                            || mods.bloodstream.pass_rt.gbuffers_enabled != prev_gb)
+                    if (core.shader_host.active_zip_pack != prev_zip
+                        || core.shader_host.committed_zip_pack != prev_czip
+                        || core.shader_host.active_pack != prev_pack
+                        || core.shader_host.committed_pack != prev_cpack
+                        || core.shader_host.pass_rt.gbuffers_enabled != prev_gb)
                         && bh != 0u64
                     {
                         let b_mir: HostBridge = std.hot.box_take<HostBridge>(bh)
-                        rt_mirror_shadowed_bloodstream_cfg_from_bridge(mut core, b_mir)
+                        rt_mirror_shader_host_cfg_from_bridge(mut core, b_mir)
                         std.hot.box_put<HostBridge>(bh, move b_mir)
                     }
+                    rt_flush_shader_host_logs(mut core)
                 }
-                if builtin_active(core, 1u32) {
-                    set_active_mod_id("vitals")
-                    set_ui_owner("vitals")
-                    let tm: u64 = std.sys.Clock.now()
-                    let ctx_vt: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-                    provide { RuntimeHost(bh) } {
-                        vitals.on_hud_ui(mut mods.vitals, mut ctx_vt)
-                    }
-                    std.hot.box_put<ui.UiContext>(uh, move ctx_vt)
-                    record_mod_timing(mut core, 1u32, tm, std.sys.Clock.now(), true)
-                }
-                if builtin_active(core, 3u32) {
-                    set_active_mod_id("probe")
-                    set_ui_owner("probe")
-                    let tm: u64 = std.sys.Clock.now()
-                    let ctx_pr: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-                    provide { RuntimeHost(bh) } {
-                        probe.on_hud_ui(mut mods.probe, mut ctx_pr)
-                    }
-                    std.hot.box_put<ui.UiContext>(uh, move ctx_pr)
-                    record_mod_timing(mut core, 3u32, tm, std.sys.Clock.now(), true)
-                }
-                if builtin_active(core, 4u32) {
-                    set_active_mod_id("siphon")
-                    set_ui_owner("siphon")
-                    let tm: u64 = std.sys.Clock.now()
-                    provide { RuntimeUi(uh) } {
-                        siphon.on_hud(mods.siphon)
-                    }
-                    record_mod_timing(mut core, 4u32, tm, std.sys.Clock.now(), true)
-                }
-                if builtin_active(core, EMBER_MOD_SLOT) {
-                    ensure_ember_init(mut mods, bh)
-                    set_active_mod_id("ember")
-                    set_ui_owner("ember")
-                    let tm: u64 = std.sys.Clock.now()
-                    provide { RuntimeUi(uh) } {
-                        ember.on_hud(mods.ember)
-                    }
-                    record_mod_timing(mut core, EMBER_MOD_SLOT, tm, std.sys.Clock.now(), true)
-                }
-                if core.showcase_enabled && builtin_active(core, SHOWCASE_MOD_SLOT) && mods.showcase.open {
-                    set_active_mod_id("showcase")
-                    set_ui_owner("showcase")
-                    let tm: u64 = std.sys.Clock.now()
-                    let ctx_sc: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-                    provide { RuntimeHost(bh) } {
-                        showcase.render_showcase_ui_with_host(mut mods.showcase, mut ctx_sc, log_w.to_f32(), log_h.to_f32())
-                    }
-                    std.hot.box_put<ui.UiContext>(uh, move ctx_sc)
-                    record_mod_timing(mut core, SHOWCASE_MOD_SLOT, tm, std.sys.Clock.now(), true)
-                    if mods.showcase.open {
-                        overlay_open = true
-                    }
-                } else {
-                    core.agent.mod_last_us[SHOWCASE_MOD_SLOT.to_u64()] = 0u32
-                }
-            } else {
-                core.agent.mod_last_us[SHOWCASE_MOD_SLOT.to_u64()] = 0u32
             }
 
             clear_dynamic_mod_context(hook_bit)
             out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
             dyn_dispatched = true
-            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+            out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
             let ctx_cur: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
             if !hud_hidden {
                 rt_inv_draw_core_carried(mut ctx_cur, core)
@@ -8402,29 +8191,18 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_HOOK)
         if core.agent.ready {
-            let _polled: i32 = poll_control_inner(mut core, mut mods, frame_addr, core.gl_ready)
+            let _polled: i32 = poll_control_inner(mut core, frame_addr, core.gl_ready)
         }
     } else if hook_bit == wire.HOOK_CHUNK_GEN {
         let frame_player: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
         let ev_ctx: marrow.EventContext = rt_event_from_frame(core.frame.bytes, hook_bit, frame_player)
-        let want_siphon: bool = builtin_active(core, 4u32)
         let want_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
-        if want_siphon || want_dyn {
+        if want_dyn {
             sync_bridge_from_core(mut core, true, false, frame_addr)
             rt_set_bridge_current_event(ev_ctx)
-            if want_siphon {
-                set_active_mod_id("siphon")
-                let cx: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_PLAYER_BLOCK_POS) >> 4i32
-                let cz: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_PLAYER_BLOCK_POS + 8u64) >> 4i32
-                provide { RuntimeWorld(bh) } {
-                    siphon.legacy_on_chunk_gen(mut mods.siphon, cx, cz)
-                }
-            }
-            if want_dyn {
-                out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
-            }
+            out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
             rt_set_bridge_current_event(marrow.event_context_empty())
-            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+            out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
         } else {
             rt_set_bridge_current_event(ev_ctx)
             rt_set_bridge_current_event(marrow.event_context_empty())
@@ -8472,7 +8250,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     rt_clear_command_text_state(mut core, frame_addr)
                 }
                 rt_set_bridge_current_event(marrow.event_context_empty())
-                out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+                out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
             } else {
                 rt_set_bridge_current_event(ev_ctx)
                 if is_cmd_exec {
@@ -8498,7 +8276,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 rt_clear_combat_info_state()
             }
             rt_set_bridge_current_event(marrow.event_context_empty())
-            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+            out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
         } else {
             rt_set_bridge_current_event(ev_ctx)
             if is_combat_damage {
@@ -8548,7 +8326,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             sync_bridge_from_core(mut core, true, false, frame_addr)
             out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
             dyn_dispatched = true
-            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+            out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
         }
         if rt_has_world_save_target(core) {
             commit_bridge_live_world(mut core)
@@ -8561,16 +8339,17 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         sync_bridge_from_core(mut core, false, false, frame_addr)
         rt_sync_bloodstream_host_drawer_cfg_locked(core, bh)
         let bs_consumed: bool = false
-        if mods.bloodstream.drawer_open
+        if core.shader_host.drawer_open
             && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
-            && rt_bloodstream_shader_host_active(core)
+            && rt_shader_host_active(core)
         {
             if bitmap_get(core.keys_tapped_tick, marrow.KEY_ESCAPE) {
                 let grab_after: bool = !rt_bridge_screen_open(bh)
                 set_active_mod_id("bloodstream")
                 provide { RuntimeHost(bh) } {
-                    bloodstream.dismiss_drawer(mut mods.bloodstream, grab_after)
+                    rt_shader_drawer_dismiss(mut core.shader_host, grab_after)
                 }
+                set_active_mod_id("runtime")
                 rt_clear_bloodstream_ui_focus()
                 rt_clear_consumed_escape_keys(mut core)
                 out_flags = out_flags | wire.OUT_CANCEL_EVENT
@@ -8590,13 +8369,13 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         }
         dyn_dispatched = true
-        out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+        out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
     } else if hook_bit == wire.HOOK_FRAME_END {
         if core.agent.quit_requested {
             out_flags = out_flags | wire.OUT_QUIT
         }
-        if mods.bloodstream.dirty_config {
-            save_bcfg(core.game_dir, mut mods.bloodstream)
+        if core.shader_host.dirty_config {
+            save_bcfg(core.game_dir, mut core.shader_host)
         }
         record_frame_end_timing(mut core, t_start, std.sys.Clock.now())
     }
@@ -8610,7 +8389,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         if has_dyn {
-            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+            out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
         }
     }
 
@@ -8628,9 +8407,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     if core.agent.quit_requested {
         out_flags = out_flags | wire.OUT_QUIT
     }
-    raw_write_u32(frame_addr + wire.HF_ACTIVE_PACK_IDX, bloodstream.bs_active_pack_effective(mods.bloodstream))
-    raw_write_u32(frame_addr + wire.HF_DRAWER_OPEN, if mods.bloodstream.drawer_open { 1u32 } else { 0u32 })
-    rt_publish_shader_frame_handles(mods.bloodstream, frame_addr, rt_bloodstream_shader_host_active(core))
+    raw_write_u32(frame_addr + wire.HF_ACTIVE_PACK_IDX, gpu.bs_active_pack_effective(core.shader_host))
+    raw_write_u32(frame_addr + wire.HF_DRAWER_OPEN, if core.shader_host.drawer_open { 1u32 } else { 0u32 })
+    rt_publish_shader_frame_handles(core.shader_host, frame_addr, rt_shader_host_active(core))
 
     let t_end: u64 = std.sys.Clock.now()
     let dispatch_ns: u64 = if t_end > t_start { t_end - t_start } else { 0u64 }
@@ -8684,12 +8463,9 @@ pub fn rt_poll_control(frame_addr: u64) -> i32 needs { sys.SysC, gl_api.GlDispat
         return 0i32
     }
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
-    let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
     let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
     defer std.hot.box_put<RuntimeCore>(ch, move core)
-    let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-    defer std.hot.box_put<BuiltinMods>(mh, move mods)
-    poll_control_inner(mut core, mut mods, frame_addr, false)
+    poll_control_inner(mut core, frame_addr, false)
 }
 
 /// Hot-reloads a child `--cdylib --rt-prefix bmod` module into `slot` with state preservation.
@@ -9091,30 +8867,23 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
         std.bytes.store_u64_le_slice(mut buf, 0u64, wire.ABI_SCHEMA_HASH)
         write_query_bytes(buf, out_ptr, out_len)
     } else if kind == wire.QUERY_SHADER_STATE {
-        let buf: [u8; 124] = if rt_bloodstream_shader_host_active(core) {
-            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
-            let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-            let encoded: [u8; 124] = rt_encode_shader_state(mods.bloodstream)
-            std.hot.box_put<BuiltinMods>(mh, move mods)
-            encoded
+        let buf: [u8; 124] = if rt_shader_host_active(core) {
+            rt_encode_shader_state(core.shader_host)
         } else {
             [0u8; 124]
         }
         write_query_bytes(buf, out_ptr, out_len)
     } else if kind == wire.QUERY_SHADER_STAGE_FBOS {
         let buf: [u8; 108] = [0u8; 108]
-        if rt_bloodstream_shader_host_active(core) {
-            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
-            let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-            let active: bool = bloodstream.bs_compat_pass_rt_active(mods.bloodstream)
-                && mods.bloodstream.pass_rt.gbuffers_enabled
-                && mods.bloodstream.pass_rt.gbuffer_ready
+        if rt_shader_host_active(core) {
+            let active: bool = gpu.bs_pass_rt_active(core.shader_host)
+                && core.shader_host.pass_rt.gbuffers_enabled
+                && core.shader_host.pass_rt.gbuffer_ready
             let fbos: [u32; 27] = if active {
-                bloodstream.pr_export_stage_fbos(mods.bloodstream.pass_rt)
+                gpu.pr_export_stage_fbos(core.shader_host.pass_rt)
             } else {
                 [0u32; 27]
             }
-            std.hot.box_put<BuiltinMods>(mh, move mods)
             let fi: u64 = 1u64
             while fi < wire.SHADER_STAGE_FBOS_COUNT {
                 wire.put_u32_le(mut buf, fi * 4u64, fbos[fi])
@@ -9123,32 +8892,25 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
         }
         write_query_bytes(buf, out_ptr, out_len)
     } else if kind == wire.QUERY_SHADER_PACK_META {
-        let buf: [u8; 16] = [0u8; 16]
-        if rt_bloodstream_shader_host_active(core) {
-            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
-            let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-            let _written: u64 = bloodstream.bs_export_shader_pack_meta_wire(mods.bloodstream, mut buf)
-            std.hot.box_put<BuiltinMods>(mh, move mods)
+        let buf: [u8; 16] = if rt_shader_host_active(core) {
+            gpu.sh_export_shader_pack_meta_wire(core.shader_host)
+        } else {
+            [0u8; 16]
         }
         write_query_bytes(buf, out_ptr, out_len)
     } else if kind == wire.QUERY_SHADER_BLOCK_ENTITY_LUT {
-        if !rt_bloodstream_shader_host_active(core) {
+        if !rt_shader_host_active(core) {
             0i64
         } else {
-            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
-            let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-            let _rebaked: bool = bloodstream.bs_rebake_block_entity_lut(mut mods.bloodstream)
-            let need: u64 = bloodstream.bs_block_entity_lut_byte_len(mods.bloodstream)
+            let _rebaked: bool = gpu.sh_rebake_block_entity_lut(mut core.shader_host)
+            let need: u64 = gpu.sh_block_entity_lut_byte_len(core.shader_host)
             if need == 0u64 {
-                std.hot.box_put<BuiltinMods>(mh, move mods)
                 0i64
             } else if out_ptr == 0u64 || out_len < need {
-                std.hot.box_put<BuiltinMods>(mh, move mods)
                 need.to_i64()
             } else {
                 let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
-                let written: u64 = bloodstream.bs_export_block_entity_lut_bytes(mods.bloodstream, mut buf.view_of_mut())
-                std.hot.box_put<BuiltinMods>(mh, move mods)
+                let written: u64 = gpu.sh_export_block_entity_lut_bytes(core.shader_host, mut buf.view_of_mut())
                 write_query_bytes(buf.view_of()[0u64..written], out_ptr, out_len)
             }
         }
@@ -9202,12 +8964,11 @@ priv fn rt_split_block_state_registry_lines(raw: [u8]) -> Option<Vec<str>> {
 }
 
 priv fn rt_apply_shader_block_states_region(
-    core: RuntimeCore,
-    mut mods: BuiltinMods,
+    mut core: RuntimeCore,
     val: str,
 ) -> bool needs { sys.SysC, RtC } {
     if val.len() == 0u64 {
-        bloodstream.bs_clear_block_state_registry(mut mods.bloodstream)
+        gpu.sh_clear_block_state_registry(mut core.shader_host)
         return true
     }
     let .Some((addr, len)) = rt_parse_ring_desc(val) else {
@@ -9216,7 +8977,7 @@ priv fn rt_apply_shader_block_states_region(
     if len > SHADER_BLOCK_STATES_REGION_MAX_BYTES {
         return false
     }
-    if !rt_bloodstream_shader_host_active(core) {
+    if !rt_shader_host_active(core) {
         return true
     }
     let raw_buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
@@ -9224,13 +8985,12 @@ priv fn rt_apply_shader_block_states_region(
     let .Some(states) = rt_split_block_state_registry_lines(raw_buf.view_of()) else {
         return false
     }
-    bloodstream.bs_set_block_state_registry(mut mods.bloodstream, states.view_of())
+    gpu.sh_set_block_state_registry(mut core.shader_host, states.view_of())
     true
 }
 
 priv fn apply_config_inner(
     mut core: RuntimeCore,
-    mut mods: BuiltinMods,
     flags: u64,
     move key: str,
     move val: str,
@@ -9243,7 +9003,7 @@ priv fn apply_config_inner(
             return -2i32
         }
         core.game_dir = val.clone()
-        core.shadow_bs_scanned = false
+        core.shader_host_scanned = false
         core.config_flags = core.config_flags | (flags & 0xFFFF_FFFFu64).to_u32()
     } else if key == "world_dir" {
         if has_ctrl_char(val) || val.len() > MAX_FS_PATH_BYTES {
@@ -9305,81 +9065,25 @@ priv fn apply_config_inner(
             return -2i32
         }
         if core.initialized {
-            core.shadow_bs_last_pack_cfg = val.trim().clone()
+            core.shader_host_last_pack_cfg = val.trim().clone()
             let empty_k: Vec<(str, f32)> = Vec.new<(str, f32)>()
-            apply_pack_and_knobs(mut core, mut mods, p.to_i32(), flags != 0u64, empty_k)
+            apply_pack_and_knobs(mut core, p.to_i32(), flags != 0u64, empty_k)
         } else {
             core.init_pack = p.to_i32()
         }
-    } else if key == "ember.enabled" || key == "mod.ember" {
+    } else if key == "bloodstream.enabled" || key == "mod.bloodstream" {
         let .Some(on) = parse_bool_cfg(val) else {
             return -2i32
         }
-        core.ember_enabled = on
+        core.shader_host_enabled = on
+        core.shader_host_explicit_on = on
         if core.initialized {
-            core.agent.mod_enabled[EMBER_MOD_SLOT.to_u64()] = on && !rt_gl_aux_is_builtin_shadowed(EMBER_MOD_SLOT)
-            let bh_e: u64 = bridge_handle()
-            let b_e: HostBridge = std.hot.box_take<HostBridge>(bh_e)
-            sync_mod_tables(mut core, mut b_e)
-            core.active_hooks_mask = rt_compute_active_hooks(core, b_e.mods)
-            std.hot.box_put<HostBridge>(bh_e, move b_e)
-            write_active_mask(core.frame_addr, core.active_hooks_mask)
-            if on && builtin_active(core, EMBER_MOD_SLOT) {
-                ensure_ember_init(mut mods, bh_e)
-            }
-        }
-    } else if key == "showcase.enabled" || key == "mod.showcase" {
-        let .Some(on) = parse_bool_cfg(val) else {
-            return -2i32
-        }
-        let sc_shadowed: bool = rt_gl_aux_is_builtin_shadowed(SHOWCASE_MOD_SLOT)
-        core.showcase_enabled = on
-        mods.showcase.open = on && !sc_shadowed
-        if core.initialized {
-            core.agent.mod_enabled[SHOWCASE_MOD_SLOT.to_u64()] = on && !sc_shadowed
-            let bh_s: u64 = bridge_handle()
-            let b_s: HostBridge = std.hot.box_take<HostBridge>(bh_s)
-            sync_mod_tables(mut core, mut b_s)
-            core.active_hooks_mask = rt_compute_active_hooks(core, b_s.mods)
-            std.hot.box_put<HostBridge>(bh_s, move b_s)
-            write_active_mask(core.frame_addr, core.active_hooks_mask)
-        }
-    } else if key == "showcase.theme" {
-        let t: str = val.trim()
-        let vth: kit_vanilla.VanillaTheme = if t == "light" {
-            kit_vanilla.VanillaTheme.light()
-        } else if t == "dark" {
-            kit_vanilla.VanillaTheme.dark()
-        } else if t == "hc" {
-            kit_vanilla.VanillaTheme.high_contrast()
-        } else {
-            return -2i32
-        }
-        mods.showcase.mode = vth.mode
-    } else if key == "showcase.tab" {
-        let t: str = val.trim()
-        let tab: u32 = if t == "0" {
-            showcase.TAB_SMELT
-        } else if t == "1" {
-            showcase.TAB_IO
-        } else if t == "2" {
-            showcase.TAB_UPGRADES
-        } else {
-            return -2i32
-        }
-        mods.showcase.tab = tab
-    } else if key == "laserio.enabled" || key == "mod.laserio" {
-        let .Some(on) = parse_bool_cfg(val) else {
-            return -2i32
-        }
-        core.laserio_enabled = on
-        if core.initialized {
-            core.agent.mod_enabled[LASERIO_MOD_SLOT.to_u64()] = on && !rt_gl_aux_is_builtin_shadowed(LASERIO_MOD_SLOT)
-            let bh_l: u64 = bridge_handle()
-            let b_l: HostBridge = std.hot.box_take<HostBridge>(bh_l)
-            sync_mod_tables(mut core, mut b_l)
-            core.active_hooks_mask = rt_compute_active_hooks(core, b_l.mods)
-            std.hot.box_put<HostBridge>(bh_l, move b_l)
+            let bh_bs: u64 = bridge_handle()
+            let b_bs: HostBridge = std.hot.box_take<HostBridge>(bh_bs)
+            sync_mod_tables(mut core, mut b_bs)
+            rt_sync_bloodstream_host_drawer_cfg(core, mut b_bs)
+            core.active_hooks_mask = rt_compute_active_hooks(core, b_bs.mods)
+            std.hot.box_put<HostBridge>(bh_bs, move b_bs)
             write_active_mask(core.frame_addr, core.active_hooks_mask)
         }
     } else if key == CFG_GL_HOST_SHADOW_ADDR {
@@ -9400,22 +9104,22 @@ priv fn apply_config_inner(
         let raw_buf: [u8; 992] = [0u8; 992]
         let rc: i32 = rt_gl_aux_apply_msfu_hex_decoded(raw_hex, mut raw_buf)
         if rc == 1i32 {
-            let _bs_ok: bool = bloodstream.bs_apply_msfu_config_hex(mut mods.bloodstream, val)
+            let _bs_ok: bool = gpu.bs_apply_msfu_config_hex(mut core.shader_host, val)
             return 0i32
         }
-        if rc == 0i32 && !bloodstream.bs_has_pending_msfu(mods.bloodstream) {
-            let _bs_ok: bool = bloodstream.bs_apply_msfu_config_hex(mut mods.bloodstream, val)
+        if rc == 0i32 && !gpu.bs_has_pending_msfu(core.shader_host) {
+            let _bs_ok: bool = gpu.bs_apply_msfu_config_hex(mut core.shader_host, val)
         }
         return rc
     } else if key == CFG_SHADER_BLOCK_STATES_REGION {
         if val.len() == 0u64 {
-            bloodstream.bs_clear_block_state_registry(mut mods.bloodstream)
+            gpu.sh_clear_block_state_registry(mut core.shader_host)
         } else {
-            if !rt_apply_shader_block_states_region(core, mut mods, val) {
+            if !rt_apply_shader_block_states_region(mut core, val) {
                 return -2i32
             }
-            if rt_bloodstream_shader_host_active(core)
-                && bloodstream.bs_block_entity_lut_byte_len(mods.bloodstream) == 0u64
+            if rt_shader_host_active(core)
+                && gpu.sh_block_entity_lut_byte_len(core.shader_host) == 0u64
             {
                 val = ""
             }
@@ -9604,7 +9308,7 @@ priv fn apply_config_inner(
             return -2i32
         }
         if core.initialized {
-            let _ok: bool = bloodstream.set_knob(mut mods.bloodstream, kname, kv)
+            let _ok: bool = gpu.set_knob(mut core.shader_host, kname, kv)
         } else if core.init_knobs.len() < MAX_INIT_KNOBS {
             core.init_knobs.push((kname, kv))
         } else {
@@ -9615,9 +9319,9 @@ priv fn apply_config_inner(
     if key == "bloodstream.zip_pack" && !rt_is_valid_zip_pack_cfg(val) {
         return 0i32
     }
-    let sync_builtin_bs: bool = key == "bloodstream.zip_pack"
+    let is_bs_cfg_key: bool = key == "bloodstream.zip_pack"
+        || key == "bloodstream.zip_profile"
         || key == "bloodstream.gbuffers_enabled"
-    let is_bs_cfg_key: bool = sync_builtin_bs
         || key == "bloodstream.pack"
         || key == "pack"
     let bh: u64 = bridge_handle()
@@ -9625,17 +9329,19 @@ priv fn apply_config_inner(
     b.config.insert(key, val)
     if is_bs_cfg_key {
         write_terrain_draw_pass_mask(mut core, if core.initialized { core.frame_addr } else { 0u64 }, 0u32)
-        if core.initialized && rt_bloodstream_shader_host_active(core) {
-            if builtin_active(core, 0u32) {
-                std.hot.box_put<HostBridge>(bh, move b)
-                if sync_builtin_bs {
-                    provide { RuntimeHost(bh) } {
-                        bloodstream.sync_host_zip_config(mut mods.bloodstream)
+        if core.initialized {
+            if rt_shader_host_active(core) {
+                rt_sync_shader_host_cfg(mut core, mut b)
+            } else {
+                rt_sync_shader_host_cfg(mut core, mut b)
+                if rt_shader_host_active(core) {
+                    rt_sync_bloodstream_host_drawer_cfg(core, mut b)
+                    core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
+                    if core.frame_addr != 0u64 {
+                        write_active_mask(core.frame_addr, core.active_hooks_mask)
                     }
                 }
-                return 0i32
             }
-            rt_sync_shadowed_bloodstream_cfg(mut core, mut mods, b)
         }
     }
     std.hot.box_put<HostBridge>(bh, move b)
@@ -9673,12 +9379,12 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
             if rc <= 0i32 {
                 return rc
             }
-            let mh_msfu: u64 = RtC.mrt_slot_get(SLOT_MODS)
-            if mh_msfu != 0u64 {
-                let mods_msfu: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_msfu)
-                defer std.hot.box_put<BuiltinMods>(mh_msfu, move mods_msfu)
+            let ch_msfu: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            if ch_msfu != 0u64 {
+                let core_msfu: RuntimeCore = std.hot.box_take<RuntimeCore>(ch_msfu)
+                defer std.hot.box_put<RuntimeCore>(ch_msfu, move core_msfu)
                 let hex_str: str = bytes_to_str(hex_buf)
-                let _bs_ok: bool = bloodstream.bs_apply_msfu_config_hex(mut mods_msfu.bloodstream, hex_str)
+                let _bs_ok: bool = gpu.bs_apply_msfu_config_hex(mut core_msfu.shader_host, hex_str)
             }
             return 0i32
         }
@@ -9716,18 +9422,15 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         return -1i32
     }
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
-    let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
     let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
     defer std.hot.box_put<RuntimeCore>(ch, move core)
-    let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-    defer std.hot.box_put<BuiltinMods>(mh, move mods)
     let want_reload: bool = core.initialized
         && key != CFG_SHADER_MSFU_HEX
         && key != CFG_SHADER_BLOCK_STATES_REGION
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
         && key != CFG_GL_HOST_SHADOW_ADDR
         && rt_cfg_would_change(key, val)
-    let rc: i32 = apply_config_inner(mut core, mut mods, flags, move key, move val)
+    let rc: i32 = apply_config_inner(mut core, flags, move key, move val)
     if rc == 0i32 && want_reload {
         rt_dispatch_config_reload(mut core)
     }

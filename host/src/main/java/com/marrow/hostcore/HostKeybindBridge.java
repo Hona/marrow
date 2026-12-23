@@ -137,11 +137,11 @@ public final class HostKeybindBridge {
      * Immutable specification for one declarative keybind to register in vanilla Controls.
      */
     public static final class KeybindSpec {
-        /** Canonical {@code "ns:path"} identifier (for example {@code "jei:show_recipes"}). */
+        /** Canonical {@code "ns:path"} identifier (for example {@code "examplemod:open_panel"}). */
         public final String id;
         /** Localization key passed to Minecraft's {@code KeyMapping} / {@code KeyBinding} constructor. */
         public final String translationKey;
-        /** Category localization key (for example {@code "category.refinedstorage.key_bindings"}). */
+        /** Category localization key (for example {@code "category.examplemod.key_bindings"}). */
         public final String category;
         /** Default GLFW key code ({@code >= 32}), 1-based mouse button ({@code 1..8}), or {@code 0} when unbound. */
         public final int glfwKey;

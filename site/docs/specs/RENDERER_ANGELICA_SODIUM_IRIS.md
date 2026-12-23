@@ -1,8 +1,9 @@
 # Unified Native Renderer Specification: Angelica, Sodium, and Iris Reference
 
-> **Status:** Architecture & Wiring Spec (standalone vanilla `1.7.10`, `1.21.1`, `26.1.2`; inventory snapshot predates the `Tier 0..7` `84`-package DAG and unified `host-core` cutover - see `MARROW_ARCHITECTURE.md` and live code for current package tiers, host layout, and `HOOK_*` `40..44` assignments).
+> **Status:** Architecture & Wiring Spec (standalone vanilla `1.7.10`, `1.21.1`, `26.1.2`; inventory snapshot predates the `Tier 0..7` package DAG and unified `host-core` cutover - see `MARROW_ARCHITECTURE.md` and live code for current package tiers, host layout, and `HOOK_*` `40..44` assignments).
 > **Scope:** License audit, ranked rendering techniques, clean-room Blood architecture, GL 3.3 Core to 4.6 backend tiers, unified hook surface (`host-core`, superseding legacy `host/agent` and `host/agent17`), and Phase 1 to Phase 3 parity gates.
 > **Marrow License:** `MIT` (`LICENSE`). Every non-permissive upstream project listed below is reference-only; Marrow implements its public rendering algorithms from scratch in Blood with zero copied source.
+> **Performance mods:** `mods/perf_terrain`, `mods/perf_batch`, `mods/hudcache`, and `mods/entitycull` below live in [MarrowMC/vessel](https://github.com/MarrowMC/vessel), not in this repository.
 > **Related Blockers:** `BLK-009` (pure vanilla `1.7.10` standalone host), `BLK-010` (standalone media and benchmarks), `BLK-020` (native performance parity suite and `blood_bench` receipts).
 > **Verified Upstream Date:** `2026-12-22` (strictly read-only static inspection via GitHub API and public docs; zero external code executed).
 
@@ -24,10 +25,10 @@ Marrow runs unmodified vanilla Minecraft with **zero** Forge, NeoForge, Fabric, 
 | `mods/bloodstream` | Exists (Tier 6 in `Tier 0..7`) | First-party shader mod (`Off` plus `30` built-in post-process grading presets with no built-in shadow-map pass, `B` drawer, plus `packages/core/glsl` `.zip` shaderpack runner). |
 | `host/src` (`host-core`) | Exists (canonical) | Unified multi-release host: `marrow-bridge-core.jar` (`--release 8`, `java.base` only) + `marrow-agent-core.jar` (`Multi-Release: true`, `--release 8` base + `META-INF/versions/25` FFM overlay), `2,990` JAR-verified `MVMAP` entries (`650` `1.7.10` [`128/188/334`, `70,626 B`] + `1,123` `1.21.1` [`271/221/631`, `138,830 B`] + `1,217` `26.1.2` [`326/241/650`, `203,054 B`], `412,510 B` total, `2,990/2,990` verified against all 3 real Mojang client JARs with `0` JAR errors, `4a361d74`), `34` `MCPT1` targets (`7,670 B`, `25` client / `11` server active on `1.21.1` and `26.1.2`, `0` on `1.7.10`, `20/20` owner classes verified with `0` `VerifyError`s via JDK 25 `ClassFile.of().verify`, `c4f3765`), no LOC cap. Supersedes legacy standalone `host/agent` and `host/agent17`. |
 | `host/agent` / `host/agent17` | Retired (deleted in `8cb914b`) | Earlier standalone Java 25 (`1.21.1`/`26.1.2`) and Java 8 (`1.7.10`) hosts retired and deleted alongside `host/bridge`, `host/test`, and `host/build.{ps1,sh}` after cutting over to `host-core` (`BLK-023`). Historical `1.7.10` cold-start `10/10` PNG captures passed (`6.16 s`); remaining world-join parity tracked under `BLK-009`. |
-| `mods/perf_terrain` | Planned | Native terrain renderer mod: section store, async meshing, Tomcc + fog + vertical-clip culling, `8x4x8` region arenas, 7-facing-bucket multi-draw, translucent index sorting. |
-| `mods/perf_batch` | Planned | GL state elision policy, immediate/Tessellator/entity/BE/item batching, and retained font VBO batching (especially `1.7.10`). |
-| `mods/hudcache` | Planned | Dirty-tracked offscreen FBO HUD cache with timer + instant state invalidation and open-screen bypass. |
-| `mods/entitycull` | Planned | Entity, block-entity, item-frame, and leaf culling backed by frustum, fog distance, and the terrain visibility graph. |
+| `mods/perf_terrain` | In Vessel | Native terrain renderer mod: section store, async meshing, Tomcc + fog + vertical-clip culling, `8x4x8` region arenas, 7-facing-bucket multi-draw, translucent index sorting. |
+| `mods/perf_batch` | In Vessel | GL state elision policy, immediate/Tessellator/entity/BE/item batching, and retained font VBO batching (especially `1.7.10`). |
+| `mods/hudcache` | In Vessel | Dirty-tracked offscreen FBO HUD cache with timer + instant state invalidation and open-screen bypass. |
+| `mods/entitycull` | In Vessel | Entity, block-entity, item-frame, and leaf culling backed by frustum, fog distance, and the terrain visibility graph. |
 
 ### 0.2 Hard Technical Constraints
 

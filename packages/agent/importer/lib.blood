@@ -1,8 +1,8 @@
 namespace importer
 
 // Pure-Blood, zero-capability (`caps: []`) upstream mod asset importer,
-// license auditor, and `.clot` image compiler for audited upstream mods
-// (Mekanism, Ender IO, Refined Storage, JEI, and LaserIO).
+// license auditor, and `.clot` image compiler. What may be imported comes from
+// the mod's own `import.bcfg`; the importer knows no mod by name.
 
 /// Format and contract version for `marrow/importer`.
 pub const IMPORTER_VERSION: u32 = 1u32

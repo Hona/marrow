@@ -1,7 +1,7 @@
 namespace resource
 
 // High-capacity open-addressed `StorageLedger` (`u64 -> i64`) designed for 100k+ unique
-// resource stacks (for example Refined Storage / AE2 style bulk networks).
+// resource stacks (for example a bulk storage network).
 //
 // Features:
 // - Incremental `delta_keys` log deduplicated across live updates and drain-to-zero/re-insert churn.

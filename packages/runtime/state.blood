@@ -3,17 +3,8 @@ namespace runtime
 // Persistent runtime state, C11 handle-slot externs, raw ring/clot readers,
 // and `marrow.bcfg` config persistence for the fused `marrow` native library.
 
-/// Number of built-in first-party mods statically fused into `marrow` (slots `0..4` active, slots `5..7` opt-in).
-pub const BUILTIN_MOD_COUNT: u32 = 8u32
-
-/// Slot index of the opt-in built-in `examples/ember` showcase mod.
-pub const EMBER_MOD_SLOT: u32 = 5u32
-
-/// Slot index of the opt-in built-in `examples/showcase` UI kit showcase mod.
-pub const SHOWCASE_MOD_SLOT: u32 = 6u32
-
-/// Slot index of the opt-in built-in `mods/laserio` mod.
-pub const LASERIO_MOD_SLOT: u32 = 7u32
+/// Number of built-in first-party mods statically fused into `marrow` (`0`; all mods load via `.clot`/`.bmod`).
+pub const BUILTIN_MOD_COUNT: u32 = 0u32
 
 /// Maximum number of runtime mod slots (built-in `0..7` plus dynamic overrides).
 pub const MAX_MOD_SLOTS: u32 = 256u32
@@ -145,7 +136,6 @@ priv const DUAL_EVENT_DRAIN_LIMIT: u32 = 4096u32
 priv const DUAL_DIAG_MAX_FIELD_BYTES: u64 = 65535u64
 priv const DUAL_F32_MAX_F64: f64 = 3.4028234663852886e38f64
 priv const SLOT_UI: u32 = 1u32
-priv const SLOT_MODS: u32 = 2u32
 priv const SLOT_BRIDGE: u32 = 3u32
 
 priv const CLOT_HEADER_AND_DIR: u64 = 320u64
@@ -651,12 +641,6 @@ pub struct RuntimeCore {
     pub particle_additive: Vec<u8>
     /// Active lossless `.mvid` (`MVID1`) video recorder accumulator.
     pub mvid: MvidRecorder
-    /// Whether the opt-in built-in `ember` showcase mod (slot 5) is enabled.
-    pub ember_enabled: bool
-    /// Whether the opt-in built-in `showcase` UI mod (slot 6) is enabled.
-    pub showcase_enabled: bool
-    /// Whether the opt-in built-in `laserio` mod (slot 7) is enabled.
-    pub laserio_enabled: bool
     /// Optional fog tint override (`0xRRGGBBAA`) written to `wire.HF_OUT_FOG_RGBA` (`0` = off).
     pub fog_override_rgba: u32
     /// Pending decoded Minecraft `ascii.png` font sheet width in texels (`0` when unset).
@@ -715,36 +699,22 @@ pub struct RuntimeCore {
     pub last_control_poll_ns: u64
     /// `true` once `poll_control_inner` has executed at least one poll since `rt_init`.
     pub has_polled_control: bool
-    /// Last trimmed `bloodstream.zip_pack` value synced to the shader host backend while slot `0` is shadowed.
-    pub shadow_bs_last_zip_cfg: str
-    /// Last trimmed `bloodstream.gbuffers_enabled` value synced to the shader host backend while slot `0` is shadowed.
-    pub shadow_bs_last_gbuf_cfg: str
-    /// Last trimmed `bloodstream.pack` (or `pack`) value synced to the shader host backend while slot `0` is shadowed.
-    pub shadow_bs_last_pack_cfg: str
-    /// `true` when the shadowed shader host backend must call `pr_ensure_gbuffer_targets` on the next GL world post.
-    pub shadow_bs_gbuf_dirty: bool
+    /// Tier-3 shader-host state driving GL passes, `shaderpacks/` discovery, `marrow.bcfg`, and `QUERY_SHADER_STATE`.
+    pub shader_host: gpu.ShaderHostState
+    /// `true` when the Tier-3 shader host is enabled (`bloodstream.enabled`, default `true`).
+    pub shader_host_enabled: bool
+    /// `true` when `bloodstream.enabled=true` was explicitly set via `marrow.bcfg` or `rt_set_config`.
+    pub shader_host_explicit_on: bool
+    /// Last trimmed `bloodstream.zip_pack` value synced from `HostBridge.config`.
+    pub shader_host_last_zip_cfg: str
+    /// Last trimmed `bloodstream.gbuffers_enabled` value synced from `HostBridge.config`.
+    pub shader_host_last_gbuf_cfg: str
+    /// Last trimmed `bloodstream.pack` (or `pack`) value synced from `HostBridge.config`.
+    pub shader_host_last_pack_cfg: str
+    /// `true` when `pr_ensure_gbuffer_targets` must run on the next GL world post.
+    pub shader_host_gbuf_dirty: bool
     /// `true` once boot `shaderpacks/` autoscan completed for the current `game_dir`.
-    pub shadow_bs_scanned: bool
-}
-
-/// Container holding the statically fused first-party mod states (including opt-in slots `5..7`).
-pub struct BuiltinMods {
-    /// Slot 0: Bloodstream shader loader and drawer.
-    pub bloodstream: bloodstream.BloodstreamState
-    /// Slot 1: Vitals quiet FPS and telemetry HUD.
-    pub vitals: vitals.VitalsState
-    /// Slot 2: Optic smooth zoom and freecam.
-    pub optic: optic.OpticState
-    /// Slot 3: Probe live mod inspector and reloader.
-    pub probe: probe.ProbeState
-    /// Slot 4: Siphon SoA factory simulation and worldgen.
-    pub siphon: siphon.SiphonState
-    /// Slot 5: Opt-in Ember tutorial and showcase mod.
-    pub ember: ember.EmberState
-    /// `true` once `ember.legacy_on_init` has executed during the current runtime session.
-    pub ember_inited: bool
-    /// Slot 6: Opt-in UI kit showcase mod state.
-    pub showcase: showcase.ShowcaseState
+    pub shader_host_scanned: bool
 }
 
 /// Constructs an empty `wire.HostFrame`.
@@ -752,106 +722,9 @@ pub fn zero_host_frame() -> wire.HostFrame {
     wire.HostFrame { bytes: [0u8; 4096] }
 }
 
-/// Constructs the eight default built-in first-party mod metadata entries.
+/// Constructs the default built-in mod metadata list (empty since `BUILTIN_MOD_COUNT == 0`).
 pub fn default_mod_metas() -> Vec<ModMeta> {
-    let out: Vec<ModMeta> = Vec.with_capacity<ModMeta>(8u64)
-    out.push(ModMeta {
-        slot: 0u32,
-        id: "bloodstream",
-        caps_mask: manifest.CAP_RENDER | manifest.CAP_WORLD_READ | manifest.CAP_INPUT | manifest.CAP_HUD,
-        hooks_mask: wire.HOOK_INIT
-            | wire.HOOK_SHUTDOWN
-            | wire.HOOK_RESIZE
-            | wire.HOOK_FRAME_BEGIN
-            | wire.HOOK_WORLD_SHADOW
-            | wire.HOOK_WORLD_GBUFFER
-            | wire.HOOK_WORLD_TRANSLUCENT
-            | wire.HOOK_WORLD_POST
-            | wire.HOOK_HUD_2D
-            | wire.HOOK_CLIENT_TICK,
-        traps: 0u32,
-        enabled: true,
-        quarantined: false,
-        last_us: 0u32,
-    })
-    out.push(ModMeta {
-        slot: 1u32,
-        id: "vitals",
-        caps_mask: manifest.CAP_HUD,
-        hooks_mask: wire.HOOK_CLIENT_TICK | wire.HOOK_HUD_2D,
-        traps: 0u32,
-        enabled: true,
-        quarantined: false,
-        last_us: 0u32,
-    })
-    out.push(ModMeta {
-        slot: 2u32,
-        id: "optic",
-        caps_mask: manifest.CAP_RENDER | manifest.CAP_INPUT,
-        hooks_mask: wire.HOOK_FRAME_BEGIN,
-        traps: 0u32,
-        enabled: true,
-        quarantined: false,
-        last_us: 0u32,
-    })
-    out.push(ModMeta {
-        slot: 3u32,
-        id: "probe",
-        caps_mask: manifest.CAP_HOST | manifest.CAP_HUD | manifest.CAP_INPUT,
-        hooks_mask: wire.HOOK_CLIENT_TICK | wire.HOOK_HUD_2D,
-        traps: 0u32,
-        enabled: true,
-        quarantined: false,
-        last_us: 0u32,
-    })
-    out.push(ModMeta {
-        slot: 4u32,
-        id: "siphon",
-        caps_mask: manifest.CAP_GEN | manifest.CAP_MACHINE | manifest.CAP_HUD | manifest.CAP_NET,
-        hooks_mask: wire.HOOK_SERVER_TICK
-            | wire.HOOK_CLIENT_TICK
-            | wire.HOOK_CHUNK_GEN
-            | wire.HOOK_HUD_2D
-            | wire.HOOK_NET_S2C,
-        traps: 0u32,
-        enabled: true,
-        quarantined: false,
-        last_us: 0u32,
-    })
-    out.push(ModMeta {
-        slot: EMBER_MOD_SLOT,
-        id: "ember",
-        caps_mask: manifest.CAP_MACHINE | manifest.CAP_RENDER | manifest.CAP_HUD | manifest.CAP_INPUT | manifest.CAP_GEN,
-        hooks_mask: wire.HOOK_INIT
-            | wire.HOOK_SERVER_TICK
-            | wire.HOOK_CLIENT_TICK
-            | wire.HOOK_HUD_2D,
-        traps: 0u32,
-        enabled: false,
-        quarantined: false,
-        last_us: 0u32,
-    })
-    out.push(ModMeta {
-        slot: SHOWCASE_MOD_SLOT,
-        id: "showcase",
-        caps_mask: manifest.CAP_HUD | manifest.CAP_INPUT,
-        hooks_mask: wire.HOOK_HUD_2D,
-        traps: 0u32,
-        enabled: false,
-        quarantined: false,
-        last_us: 0u32,
-    })
-    out.push(ModMeta {
-        slot: LASERIO_MOD_SLOT,
-        id: "laserio",
-        caps_mask: manifest.CAP_MACHINE | manifest.CAP_RENDER | manifest.CAP_HUD | manifest.CAP_INPUT | manifest.CAP_NET,
-        hooks_mask: wire.HOOK_HUD_2D,
-        traps: 0u32,
-        enabled: false,
-        quarantined: false,
-        last_us: 0u32,
-    })
-    out
+    Vec.new<ModMeta>()
 }
 
 /// Constructs an empty `HostBridge`.
@@ -1443,9 +1316,6 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         particle_alpha: Vec.new<u8>(),
         particle_additive: Vec.new<u8>(),
         mvid: MvidRecorder.new(),
-        ember_enabled: false,
-        showcase_enabled: false,
-        laserio_enabled: false,
         fog_override_rgba: 0u32,
         mc_font_ascii_w: 0u32,
         mc_font_ascii_h: 0u32,
@@ -1475,42 +1345,21 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         world_borrowed_to_bridge: false,
         last_control_poll_ns: 0u64,
         has_polled_control: false,
-        shadow_bs_last_zip_cfg: "",
-        shadow_bs_last_gbuf_cfg: "",
-        shadow_bs_last_pack_cfg: "",
-        shadow_bs_gbuf_dirty: false,
-        shadow_bs_scanned: false,
+        shader_host: gpu.ShaderHostState.new(),
+        shader_host_enabled: true,
+        shader_host_explicit_on: false,
+        shader_host_last_zip_cfg: "",
+        shader_host_last_gbuf_cfg: "",
+        shader_host_last_pack_cfg: "",
+        shader_host_gbuf_dirty: false,
+        shader_host_scanned: false,
     }
-    core.agent.mod_enabled[EMBER_MOD_SLOT.to_u64()] = false
-    core.agent.mod_enabled[SHOWCASE_MOD_SLOT.to_u64()] = false
-    core.agent.mod_enabled[LASERIO_MOD_SLOT.to_u64()] = false
+    core.shader_host.active_pack = 0u32
+    core.shader_host.committed_pack = 0u32
     core
 }
 
-priv fn default_showcase_state() -> showcase.ShowcaseState {
-    let st: showcase.ShowcaseState = showcase.ShowcaseState.new()
-    st.open = false
-    st
-}
-
-/// Constructs default state for all built-in first-party mods (including opt-in slots `5..7`).
-pub fn BuiltinMods.new() -> BuiltinMods {
-    let bs: bloodstream.BloodstreamState = bloodstream.BloodstreamState.new()
-    bs.active_pack = 0u32
-    bs.committed_pack = 0u32
-    BuiltinMods {
-        bloodstream: move bs,
-        vitals: vitals.VitalsState.new(),
-        optic: optic.OpticState.new(),
-        probe: probe.ProbeState.new(),
-        siphon: siphon.SiphonState.new(16u32),
-        ember: ember.EmberState.new(),
-        ember_inited: false,
-        showcase: default_showcase_state(),
-    }
-}
-
-/// Lazily allocates the four `std.hot` singleton boxes when first called.
+/// Lazily allocates the three `std.hot` singleton boxes when first called.
 /// Caller must hold `RtC.mrt_lock()`.
 pub fn ensure_slots() needs { RtC } {
     if RtC.mrt_slot_get(SLOT_CORE) == 0u64 {
@@ -1520,10 +1369,6 @@ pub fn ensure_slots() needs { RtC } {
     if RtC.mrt_slot_get(SLOT_UI) == 0u64 {
         let h: u64 = std.hot.box_new_shared<ui.UiContext>(ui.UiContext.new())
         RtC.mrt_slot_set(SLOT_UI, h)
-    }
-    if RtC.mrt_slot_get(SLOT_MODS) == 0u64 {
-        let h: u64 = std.hot.box_new_shared<BuiltinMods>(BuiltinMods.new())
-        RtC.mrt_slot_set(SLOT_MODS, h)
     }
     if RtC.mrt_slot_get(SLOT_BRIDGE) == 0u64 {
         let h: u64 = std.hot.box_new_shared<HostBridge>(HostBridge.new())
@@ -6464,10 +6309,42 @@ pub fn bcfg_path(game_dir: str) -> str {
     path_join(path_join(game_dir, "config"), "marrow.bcfg")
 }
 
-/// Loads `<game_dir>/config/marrow.bcfg` into `bs` when present.
-pub fn load_bcfg(game_dir: str, mut bs: bloodstream.BloodstreamState) needs { std.sys.Fs } {
+priv fn parse_bcfg_bloodstream_enabled(src: str) -> Option<bool> {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let s: u64 = 0u64
+    let result: Option<bool> = .None
+    while s < n {
+        let e: u64 = s
+        while e < n && raw[e] != '\n' && raw[e] != '\r' {
+            e += 1u64
+        }
+        let line: str = std.text.from_utf8_lossy(raw[s..e]).trim()
+        if line.len() > 0u64 && line.byte(0u64) != '#' {
+            let lraw: [u8] = line
+            let eq: u64 = 0u64
+            while eq < lraw.len() && lraw[eq] != '=' {
+                eq += 1u64
+            }
+            if eq < lraw.len() {
+                let k: str = std.text.from_utf8_lossy(lraw[0u64..eq]).trim()
+                if k == "bloodstream.enabled" {
+                    let v: str = std.text.from_utf8_lossy(lraw[eq + 1u64..lraw.len()]).trim()
+                    if bcfg.parse_bool_scalar(v) is .Some(bval) {
+                        result = .Some(bval)
+                    }
+                }
+            }
+        }
+        s = e + 1u64
+    }
+    result
+}
+
+/// Loads `<game_dir>/config/marrow.bcfg` into `sh` when present, returning any explicit `bloodstream.enabled` setting.
+pub fn load_bcfg(game_dir: str, mut sh: gpu.ShaderHostState) -> Option<bool> needs { std.sys.Fs } {
     if game_dir.len() == 0u64 {
-        return
+        return .None
     }
     let p: str = bcfg_path(game_dir)
     let has_file: bool = try {
@@ -6476,22 +6353,23 @@ pub fn load_bcfg(game_dir: str, mut bs: bloodstream.BloodstreamState) needs { st
         std.sys.IoError { .. } => false,
     }
     if !has_file {
-        return
+        return .None
     }
     let txt: str = try {
         std.sys.Fs.read_text(p)?
     } catch {
-        std.sys.IoError { .. } => return,
-        std.Malformed { .. } => return,
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
     }
-    bloodstream.decode_config(mut bs, txt)
-    bs.dirty_config = false
+    gpu.decode_config(mut sh, txt)
+    sh.dirty_config = false
+    parse_bcfg_bloodstream_enabled(txt)
 }
 
-/// Atomically writes `bs` to `<game_dir>/config/marrow.bcfg` and clears `dirty_config`.
-pub fn save_bcfg(game_dir: str, mut bs: bloodstream.BloodstreamState) needs { std.sys.Fs } {
+/// Atomically writes `sh` to `<game_dir>/config/marrow.bcfg` and clears `dirty_config`.
+pub fn save_bcfg(game_dir: str, mut sh: gpu.ShaderHostState) needs { std.sys.Fs } {
     if game_dir.len() == 0u64 {
-        bs.dirty_config = false
+        sh.dirty_config = false
         return
     }
     let cfg_dir: str = path_join(game_dir, "config")
@@ -6501,7 +6379,7 @@ pub fn save_bcfg(game_dir: str, mut bs: bloodstream.BloodstreamState) needs { st
     } catch {
         std.sys.IoError { .. } => false,
     }
-    let encoded: str = bloodstream.encode_config(bs)
+    let encoded: str = gpu.encode_config(sh)
     let raw: [u8] = encoded
     let _ok: bool = try {
         std.sys.Fs.write_atomic(bcfg_path(game_dir), raw)?
@@ -6509,7 +6387,7 @@ pub fn save_bcfg(game_dir: str, mut bs: bloodstream.BloodstreamState) needs { st
     } catch {
         std.sys.IoError { .. } => false,
     }
-    bs.dirty_config = false
+    sh.dirty_config = false
 }
 
 /// Appends a JSON-escaped string (including surrounding quotes) to `out`.

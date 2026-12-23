@@ -231,7 +231,7 @@ test "mdi command 16-byte little-endian encode, decode, and bounds" {
     assert padded[23] == MT_SENTINEL_BYTE
     mt_assert_decoded_eq(padded, 3u64, 4u32, 128u32, 0u32, 4096u32)
 
-    // Packed multi-command stream matching perf_terrain.MdiCommand conventions.
+    // Packed multi-command stream: one 16-byte command every 16 bytes.
     let stream: [u8; 48] = [0u8; 48]
     assert encode_mdi_cmd_le(4u32, 64u32, 0u32, 12u32, mut stream, 0u64)
     assert encode_mdi_cmd_le(36u32, 1u32, 120u32, 0u32, mut stream, 16u64)

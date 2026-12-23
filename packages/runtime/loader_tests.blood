@@ -923,7 +923,7 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
                 assert marrow.Core.mc_code() == wire.MC_26_1_2
                 assert marrow.Core.host_caps_mask() == abi_vtable.SVC_ALL_MASK
                 marrow.Core.log(marrow.LogLevel.Info, "hello")
-                assert marrow.Core.mod_meta(0u32).is_builtin
+                assert !marrow.Core.mod_meta(0u32).is_builtin
                 assert !marrow.Core.mod_meta(BUILTIN_MOD_COUNT).is_builtin
                 assert marrow.Core.rng_seed() == 0x1234_5678u64
                 assert marrow.Core.cfg_get_str("rt.mode", "slow") == "fast"
@@ -1453,7 +1453,7 @@ test "storage_transfer_emits_resolved_utf8_item_id_and_warns_when_unresolved" {
         b.is_headless_sim = false
         b.local_player_entity_id = 0x1000_0000_0000_004Du64
         b.active_mod_id = "laserio"
-        b.active_mod_slot = LASERIO_MOD_SLOT
+        b.active_mod_slot = 0u32
         b.diag_ring_addr = dg
         b.ring_routes.is_dual = true
         b.ring_routes.server_cmd = sc
@@ -1562,11 +1562,10 @@ test "loader_find_free_slot_skips_builtins_and_post_init_mmap_clot" {
             assert rt_init(f_addr, 0u64) == 0i32
             defer rt_shutdown()
 
-            // RuntimeHost.mod_info delegates to build_mod_info (is_builtin accurate).
+            // RuntimeHost.mod_info delegates to build_mod_info (is_builtin is false for all slots when BUILTIN_MOD_COUNT == 0).
             let bh: u64 = bridge_handle()
             provide { RuntimeHost(bh) } {
-                assert marrow.Host.mod_info(0u32).is_builtin
-                assert marrow.Host.mod_info(BUILTIN_MOD_COUNT - 1u32).is_builtin
+                assert !marrow.Host.mod_info(0u32).is_builtin
                 assert !marrow.Host.mod_info(BUILTIN_MOD_COUNT).is_builtin
             }
 
@@ -1590,7 +1589,8 @@ test "loader_find_free_slot_skips_builtins_and_post_init_mmap_clot" {
             assert cache_entries.len() >= 1u64
 
             let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
-            assert !c1.loader.slots[0u64].active && !c1.loader.slots[0u64].quarantined
+            assert c1.loader.slots[dslot].active
+            assert !c1.loader.slots[dslot + 1u64].active && !c1.loader.slots[dslot + 1u64].quarantined
             assert c1.mod_count == BUILTIN_MOD_COUNT + 1u32
             assert c1.agent.mod_count == BUILTIN_MOD_COUNT + 1u32
             assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_TERRAIN_REBUILD) != 0u64
@@ -1817,6 +1817,7 @@ test "mrt_svc_dispatch_binds_active_mod_and_routes_six_ops_live_and_offline" {
         defer RtC.mrt_free(dg)
         defer RtC.mrt_free(out_addr)
 
+        let probe_slot: u32 = BUILTIN_MOD_COUNT + 2u32
         let mek_slot: u32 = BUILTIN_MOD_COUNT + 3u32
         let unreg_slot: u32 = BUILTIN_MOD_COUNT + 4u32
         let player_eid: u64 = 0x0001_0000_0000_0007u64
@@ -1829,6 +1830,16 @@ test "mrt_svc_dispatch_binds_active_mod_and_routes_six_ops_live_and_offline" {
         nb.ring_routes.server_cmd = sc
         nb.ring_routes.client_cmd = cc
         nb.diag_ring_addr = dg
+        nb.mods.push(ModMeta {
+            slot: probe_slot,
+            id: "probe",
+            caps_mask: abi_vtable.SVC_ALL_MASK,
+            hooks_mask: 0u64,
+            traps: 0u32,
+            enabled: true,
+            quarantined: false,
+            last_us: 0u32,
+        })
         nb.mods.push(ModMeta {
             slot: mek_slot,
             id: "mekanism",
@@ -1863,15 +1874,15 @@ test "mrt_svc_dispatch_binds_active_mod_and_routes_six_ops_live_and_offline" {
             std.hot.box_put<HostBridge>(bh, move prev_b)
         }
 
-        RtC.mrt_slot_caps_set(3u32, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(probe_slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
         RtC.mrt_slot_caps_set(mek_slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
         RtC.mrt_slot_caps_set(unreg_slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
-        defer RtC.mrt_slot_caps_set(3u32, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(probe_slot, 0u64, 0u32)
         defer RtC.mrt_slot_caps_set(mek_slot, 0u64, 0u32)
         defer RtC.mrt_slot_caps_set(unreg_slot, 0u64, 0u32)
 
-        // Registered built-in slot ("probe", 5 bytes inline) stays zero-alloc on Core queries.
-        assert lt_zero_alloc_core_queries(3u32, out_addr, bh)
+        // Registered dynamic slot ("probe", 5 bytes inline) stays zero-alloc on Core queries.
+        assert lt_zero_alloc_core_queries(probe_slot, out_addr, bh)
 
         let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
         defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
@@ -1879,7 +1890,7 @@ test "mrt_svc_dispatch_binds_active_mod_and_routes_six_ops_live_and_offline" {
             vtable_addr: 0x1000_0000u64, host_ctx: 0u64, mod_slot: mek_slot, granted_caps: abi_vtable.SVC_ALL_MASK,
         }
         let ctx_probe: marrow.VtableCallCtx = marrow.VtableCallCtx {
-            vtable_addr: 0x1000_0000u64, host_ctx: 0u64, mod_slot: 3u32, granted_caps: abi_vtable.SVC_ALL_MASK,
+            vtable_addr: 0x1000_0000u64, host_ctx: 0u64, mod_slot: probe_slot, granted_caps: abi_vtable.SVC_ALL_MASK,
         }
         let ctx_unreg: marrow.VtableCallCtx = marrow.VtableCallCtx {
             vtable_addr: 0x1000_0000u64, host_ctx: 0u64, mod_slot: unreg_slot, granted_caps: abi_vtable.SVC_ALL_MASK,
@@ -2824,6 +2835,11 @@ test "fused_sibling_slots_caps_narrowing_overflow_and_init_ordering" {
             s.mode = 3u32
             s.fail_init = false
         })
+        let fill_i: u64 = 0u64
+        while fill_i < 8u64 {
+            ldr.slots[fill_i].active = true
+            fill_i += 1u64
+        }
         let b_p: HostBridge = std.hot.box_take<HostBridge>(bh)
         assert activate_fused_sibling_slots(mut ldr, mut b_p, 8u32, init_spec, union_caps) == 3u32
         std.hot.box_put<HostBridge>(bh, move b_p)
@@ -2863,6 +2879,11 @@ test "loader_find_free_slot_run_teardown_quarantine_and_simhost_port_unregister"
         }
 
         let ldr: BmodLoader = BmodLoader.new()
+        let pre_i: u64 = 0u64
+        while pre_i < 8u64 {
+            ldr.slots[pre_i].active = true
+            pre_i += 1u64
+        }
         // Populate 1-slot gaps separated by active, quarantined, clot_meta_owner, sibling run, and mod_ids.
         ldr.slots[8u64].active = true
         ldr.slots[10u64].quarantined = true
@@ -6685,7 +6706,7 @@ test "v245_op_ui_sprite_lazy_loads_vfs_and_atlas_and_caches_misses" {
         sys.SysC.msys_mem_copy(out_addr, mut out_b)
         assert out_b[0u64] == 1u8
 
-        // 5. clear_sprite_misses lets miss_path load from the newly mounted slot; is_extra_gui_sprite_path matches new prefixes.
+        // 5. clear_sprite_misses lets miss_path load from the newly mounted slot; is_extra_gui_sprite_path knows the folder, not the mod.
         ui.clear_sprite_misses(mut ctx)
         assert !ui.sprite_is_missing(ctx, k_miss)
         assert marrow.encode_ui_sprite_req(mut req, k_miss, src, dst, 0xFFFFFFFFu32)
@@ -6693,7 +6714,11 @@ test "v245_op_ui_sprite_lazy_loads_vfs_and_atlas_and_caches_misses" {
         sys.SysC.msys_mem_copy(out_addr, mut out_b)
         assert out_b[0u64] == 1u8
         assert is_extra_gui_sprite_path("assets/mekanismgenerators/textures/gui/sprites/foo.png")
-        assert is_extra_gui_sprite_path("assets/jei/textures/jei/gui/debug.png")
+        assert is_extra_gui_sprite_path("assets/a_mod_nobody_listed/textures/gui/panel.png")
+        assert !is_extra_gui_sprite_path("assets/a_mod_nobody_listed/textures/item/textures/gui/a.png")
+        assert !is_extra_gui_sprite_path("assets/a_mod_nobody_listed/textures/gui/panel.png.mcmeta")
+        assert !is_extra_gui_sprite_path("assets//textures/gui/panel.png")
+        assert !is_extra_gui_sprite_path("data/a_mod_nobody_listed/textures/gui/panel.png")
         assert is_extra_gui_sprite_path("assets/laserio/textures/gui/buttons/settings.png")
     }
 }

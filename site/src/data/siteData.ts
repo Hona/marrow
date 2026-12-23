@@ -91,8 +91,8 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
 // packages/core/pack/lib.blood (MAX_SECTIONS), and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
 export const SITE_COUNTS = {
   cliCommands: 41,
-  workspacePackages: 84,
-  workspaceEdges: 412,
+  workspacePackages: 80,
+  workspaceEdges: 323,
   hooks: 45,
   sdkV2Opcodes: 136,
   mvmapEntries: 3339,
@@ -214,21 +214,6 @@ export const SLASH_CODE_ICE_LINES = [
   "    }",
   "}",
 ] as const;
-
-export interface ModPortEntry {
-  name: string;
-  license: string;
-  status: string;
-  active?: boolean;
-}
-
-export const MOD_PORTS: readonly ModPortEntry[] = [
-  { name: "LaserIO", license: "MIT", status: "Live on 1.21.1", active: true },
-  { name: "Ender IO", license: "Unlicense / CC0", status: "Live on 1.21.1" },
-  { name: "Refined Storage", license: "MIT", status: "Live on 1.21.1" },
-  { name: "Mekanism", license: "MIT", status: "Live on 1.21.1" },
-  { name: "JEI", license: "MIT", status: "Live on 1.21.1" },
-];
 
 export type McVersion = "1.7.10" | "1.21.1" | "26.1.2";
 export type OsId = "win" | "mac" | "linux";
@@ -639,105 +624,6 @@ export const GAMEPLAY_SWIPE_PAIRS: readonly GameplaySwipePair[] = [
   },
 ];
 
-export interface ModPortDetail {
-  id: string;
-  name: string;
-  license: string;
-  upstream: string;
-  files: number;
-  loc: number;
-  status: string;
-  tone: StatusTone;
-  summary: string;
-  subsystems: readonly string[];
-  active?: boolean;
-}
-
-// File and line counts verified directly across mods/*/*.blood (138,902 lines across 146 Blood files).
-export const MOD_PORTS_DETAIL: readonly ModPortDetail[] = [
-  {
-    id: "laserio",
-    name: "LaserIO",
-    license: "MIT",
-    upstream: "Direwolf20-MC/LaserIO",
-    files: 17,
-    loc: 18824,
-    status: "Prototype slice",
-    tone: "warn",
-    summary: "9-channel item, fluid, energy, and redstone routing with open-cage 3D nodes and six-face card screens.",
-    subsystems: [
-      "9-channel item, fluid, energy, and redstone transfer solver",
-      "Open-cage 3D Laser Node + depth-occluded dual-core beams",
-      "Six-face (U/D/N/S/W/E) card matrix, docked Holder, and 37 MIT button sprites",
-    ],
-    active: true,
-  },
-  {
-    id: "enderio",
-    name: "Ender IO",
-    license: "Unlicense / CC0",
-    upstream: "Team-EnderIO/EnderIO",
-    files: 38,
-    loc: 32157,
-    status: "Sim, assets & GUI",
-    tone: "neutral",
-    summary: "4-in-1 single-block conduit bundles, SAG Mill, Alloy Smelter, capacitor scaling, and aligned native screens.",
-    subsystems: [
-      "4-in-1 single-block 3D conduit bundle mesher",
-      "SAG Mill, Alloy Smelter, and capacitor tier scaling",
-      "6 aligned pixel-native screens and imported atlas assets",
-    ],
-  },
-  {
-    id: "refinedstorage",
-    name: "Refined Storage 2",
-    license: "MIT",
-    upstream: "refinedmods/refinedstorage2",
-    files: 25,
-    loc: 28000,
-    status: "Sim, assets & GUI",
-    tone: "neutral",
-    summary: "Graph-based storage networks, Exact and Fuzzy autocrafting, storage disks, and dyeable bus families.",
-    subsystems: [
-      "Network graph autocrafting solver (Exact and Fuzzy)",
-      "Item and fluid storage disks with external storage links",
-      "5 dyeable bus families and terminal search UI",
-    ],
-  },
-  {
-    id: "mekanism",
-    name: "Mekanism",
-    license: "MIT",
-    upstream: "mekanism/Mekanism",
-    files: 39,
-    loc: 35722,
-    status: "Sim, assets & GUI",
-    tone: "neutral",
-    summary: "Chemical transport networks, thermodynamics, radiation decay, and tiered processing factories.",
-    subsystems: [
-      "Gas, infuse, slurry, and pigment chemical networks",
-      "Thermodynamics solver and radiation decay simulation",
-      "Enrichment and crushing factories with 8 aligned screens",
-    ],
-  },
-  {
-    id: "jei",
-    name: "JEI",
-    license: "MIT",
-    upstream: "mezz/JustEnoughItems",
-    files: 27,
-    loc: 24199,
-    status: "Sim, assets & GUI",
-    tone: "neutral",
-    summary: "Frozen trigram search over 52,042 packed MRCP v2 recipes with R/U lookup, bookmarks, and sprite blits.",
-    subsystems: [
-      "Frozen trigram search index backed by MRCP v2",
-      "Recipe (R) and usage (U) lookup overlay",
-      "Persistent bookmark list and 51 imported MIT sprites",
-    ],
-  },
-];
-
 export interface ComingFromDiff {
   id: string;
   label: string;
@@ -990,8 +876,8 @@ export interface TierDagLayer {
   packages: readonly string[];
 }
 
-// Exact 84 canonical packages and Tier 0..7 assignments verified against cli/cmd_new_check.blood (package_tier).
-// Counts: 1, 21, 24, 9, 1, 4, 23, 1 (total = 84).
+// Exact 69 canonical packages and Tier 0..7 assignments verified against cli/cmd_new_check.blood (package_tier).
+// Counts: 1, 21, 24, 9, 1, 4, 8, 1 (total = 69).
 export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
   {
     tier: 0,
@@ -1047,14 +933,12 @@ export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
   },
   {
     tier: 6,
-    name: "Mods & Vessel Suite",
-    role: "Bloodstream, 6 showcase/example mods, 5 classic mod ports, and Vessel plus its 10 native performance modules.",
+    name: "Mods & Examples",
+    role: "Bloodstream, the LaserIO port, and 6 showcase/example mods.",
     ceiling: "Sandboxed engine caps (host caps opt-in)",
     packages: [
       "bloodstream", "vitals", "optic", "probe", "siphon", "ember",
-      "showcase", "mekanism", "enderio", "refinedstorage", "jei", "laserio",
-      "vessel", "ferrite", "dynamicfps", "badopt", "entitycull", "hudcache",
-      "perf_terrain", "perf_batch", "perf_startup", "perf_sim", "c2me",
+      "showcase", "laserio",
     ],
   },
   {

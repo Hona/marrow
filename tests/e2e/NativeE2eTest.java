@@ -98,13 +98,11 @@ public final class NativeE2eTest {
 
     private static final long HOOK_CLIENT_TICK = 1L << 2;
     private static final long HOOK_SERVER_TICK = 1L << 3;
+    private static final long HOOK_WORLD_POST = 1L << 5;
     private static final long HOOK_HUD_2D = 1L << 6;
     private static final long HOOK_INPUT = 1L << 8;
     private static final long HOOK_WORLD_RENDER_INSTANCED = 1L << 27;
 
-    private static final int EMBER_MOD_SLOT = 5;
-    private static final int SHOWCASE_MOD_SLOT = 6;
-    private static final int LASERIO_MOD_SLOT = 7;
     private static final long MAX_CLOT_SLOTS = 16L;
 
     private static final List<String> EXPECTED_MARROW_SYMBOLS = List.of(
@@ -571,23 +569,30 @@ public final class NativeE2eTest {
                     return "bit=1<<27 headless out=" + r1 + "," + r2 + " traps=" + trapsAfter;
                 }));
 
-                checks.add(runCheck("ember_config_toggle", () -> {
+                final boolean hasBootClot = resolvedClot != null;
+                checks.add(runCheck("shader_host_config_toggle", () -> {
                     int trapsBefore = frame.get(INT_LE, OFF_TRAP_COUNT);
                     int qBefore = frame.get(INT_LE, OFF_QUARANTINED_COUNT);
-                    String beforeObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), EMBER_MOD_SLOT);
-                    req(beforeObj != null && "ember".equals(parseJsonString(beforeObj, "id")),
-                        "slot 5 ember missing from mod list JSON");
-                    req(!parseJsonBool(beforeObj, "enabled"), "expected ember initially disabled: " + beforeObj);
-                    req(parseJsonInt(beforeObj, "traps") == 0, "expected ember initial traps == 0: " + beforeObj);
+                    String modJson = new String(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), StandardCharsets.UTF_8).trim();
+                    if (!hasBootClot) {
+                        req("[]".equals(modJson), "expected empty [] mod list on bare boot, got: " + modJson);
+                    }
 
-                    int badRc = abi.callSetConfig(0L, "ember.enabled", "maybe");
-                    req(badRc == -2, "expected -2 for invalid ember.enabled value, got " + badRc);
+                    int badRc = abi.callSetConfig(0L, "bloodstream.enabled", "maybe");
+                    req(badRc == -2, "expected -2 for invalid bloodstream.enabled value, got " + badRc);
 
                     try {
-                        int onRc = abi.callSetConfig(0L, "ember.enabled", "1");
-                        req(onRc == 0, "marrow_set_config(ember.enabled=1) returned " + onRc);
-                        String onObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), EMBER_MOD_SLOT);
-                        req(onObj != null && parseJsonBool(onObj, "enabled"), "expected ember enabled after set_config=1: " + onObj);
+                        int offRc = abi.callSetConfig(0L, "bloodstream.enabled", "0");
+                        req(offRc == 0, "marrow_set_config(bloodstream.enabled=0) returned " + offRc);
+                        if (!hasBootClot) {
+                            req((frame.get(LONG_LE, OFF_ACTIVE_HOOKS_MASK) & HOOK_WORLD_POST) == 0L,
+                                "expected HOOK_WORLD_POST cleared when bloodstream.enabled=0");
+                        }
+
+                        int onRc = abi.callSetConfig(0L, "bloodstream.enabled", "1");
+                        req(onRc == 0, "marrow_set_config(bloodstream.enabled=1) returned " + onRc);
+                        req((frame.get(LONG_LE, OFF_ACTIVE_HOOKS_MASK) & HOOK_WORLD_POST) != 0L,
+                            "expected HOOK_WORLD_POST set when bloodstream.enabled=1");
 
                         long faddr = frame.address();
                         tickFrame(frame);
@@ -595,31 +600,14 @@ public final class NativeE2eTest {
                         int c1 = (int) abi.dispatch.invokeExact(faddr, HOOK_CLIENT_TICK);
                         int s1 = (int) abi.dispatch.invokeExact(faddr, HOOK_SERVER_TICK);
                         int h1 = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
-                        req(((c1 | s1 | h1) & (1 << 5)) == 0, "unexpected OUT_QUIT while ember enabled");
-
-                        String midObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), EMBER_MOD_SLOT);
-                        req(midObj != null && parseJsonInt(midObj, "traps") == 0 && !parseJsonBool(midObj, "quarantined"),
-                            "ember trapped or quarantined: " + midObj);
+                        req(((c1 | s1 | h1) & OUT_QUIT) == 0, "unexpected OUT_QUIT while shader_host enabled");
                         req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore,
-                            "frame trap count changed while ember enabled");
+                            "frame trap count changed while shader_host enabled");
                         req(frame.get(INT_LE, OFF_QUARANTINED_COUNT) == qBefore,
-                            "frame quarantine count changed while ember enabled");
-
-                        int offRc = abi.callSetConfig(0L, "ember.enabled", "0");
-                        req(offRc == 0, "marrow_set_config(ember.enabled=0) returned " + offRc);
-                        String offObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), EMBER_MOD_SLOT);
-                        req(offObj != null && !parseJsonBool(offObj, "enabled"), "expected ember disabled after set_config=0: " + offObj);
-
-                        tickFrame(frame);
-                        frame.set(LONG_LE, OFF_SERVER_TICK, frame.get(LONG_LE, OFF_SERVER_TICK) + 1L);
-                        int ignoredC = (int) abi.dispatch.invokeExact(faddr, HOOK_CLIENT_TICK);
-                        int ignoredS = (int) abi.dispatch.invokeExact(faddr, HOOK_SERVER_TICK);
-                        int ignoredH = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
-                        req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore,
-                            "frame trap count changed after disabling ember (" + (ignoredC | ignoredS | ignoredH) + ")");
-                        return "slot=5 off->on(CLIENT_TICK/SERVER_TICK/HUD_2D)->off traps=0";
+                            "frame quarantine count changed while shader_host enabled");
+                        return "BUILTIN_MOD_COUNT=0 shader_host off->on(CLIENT_TICK/SERVER_TICK/HUD_2D) traps=0";
                     } finally {
-                        abi.callSetConfig(0L, "ember.enabled", "0");
+                        abi.callSetConfig(0L, "bloodstream.enabled", "1");
                     }
                 }));
 
@@ -1569,158 +1557,18 @@ public final class NativeE2eTest {
             }
         }));
 
-        checks.add(runCheck("demo_hud_shield_overlays", () -> {
+        checks.add(runCheck("legacy_demo_hud_rejected", () -> {
             int trapsBefore = frame.get(INT_LE, OFF_TRAP_COUNT);
             int qBefore = frame.get(INT_LE, OFF_QUARANTINED_COUNT);
             req(abi.callSetConfig(0L, "demo.hud", "no_such_overlay") == -2,
-                "expected -2 for unknown demo.hud selector");
-
-            long faddr = frame.address();
-            try {
-                for (String selector : List.of("shield_50", "shield_75")) {
-                    int rc = abi.callSetConfig(0L, "demo.hud", selector);
-                    req(rc == 0, "marrow_set_config(demo.hud=" + selector + ") returned " + rc);
-                    long activeMask = frame.get(LONG_LE, OFF_ACTIVE_HOOKS_MASK);
-                    req((activeMask & HOOK_HUD_2D) != 0L,
-                        "HOOK_HUD_2D not set in active_hooks_mask for demo.hud=" + selector);
-
-                    tickFrame(frame);
-                    int outFlags = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
-                    req((outFlags & OUT_QUIT) == 0, "unexpected OUT_QUIT during demo.hud=" + selector);
-                    String tree = new String(abi.callQuery(QUERY_UI_TREE_JSON, 0L), StandardCharsets.UTF_8);
-                    req(isJson(tree) && tree.contains("\"id\":\"mod:demo/demo:" + selector + "\""),
-                        "expected panel mod:demo/demo:" + selector + " in UI tree JSON, got: " + tree);
-                    req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore,
-                        "trap during demo.hud=" + selector);
-                    req(frame.get(INT_LE, OFF_QUARANTINED_COUNT) == qBefore,
-                        "quarantine during demo.hud=" + selector);
-                }
-
-                int offRc = abi.callSetConfig(0L, "demo.hud", "none");
-                req(offRc == 0, "marrow_set_config(demo.hud=none) returned " + offRc);
-                tickFrame(frame);
-                int offFlags = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
-                req((offFlags & OUT_QUIT) == 0, "unexpected OUT_QUIT after demo.hud=none");
-                String clearedTree = new String(abi.callQuery(QUERY_UI_TREE_JSON, 0L), StandardCharsets.UTF_8);
-                req(isJson(clearedTree)
-                        && !clearedTree.contains("\"id\":\"mod:demo/demo:shield_50\"")
-                        && !clearedTree.contains("\"id\":\"mod:demo/demo:shield_75\""),
-                    "expected shield panels cleared after demo.hud=none, got: " + clearedTree);
-                req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore, "trap after demo.hud=none");
-                req(frame.get(INT_LE, OFF_QUARANTINED_COUNT) == qBefore, "quarantine after demo.hud=none");
-                return "shield_50 + shield_75 + none verified via HOOK_HUD_2D & UI tree, traps=" + trapsBefore;
-            } finally {
-                abi.callSetConfig(0L, "demo.hud", "none");
-            }
-        }));
-
-        checks.add(runCheck("showcase_config_toggle", () -> {
-            int trapsBefore = frame.get(INT_LE, OFF_TRAP_COUNT);
-            int qBefore = frame.get(INT_LE, OFF_QUARANTINED_COUNT);
-            String beforeObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), SHOWCASE_MOD_SLOT);
-            req(beforeObj != null && "showcase".equals(parseJsonString(beforeObj, "id")),
-                "slot 6 showcase missing from mod list JSON");
-            req(!parseJsonBool(beforeObj, "enabled"), "expected showcase initially disabled: " + beforeObj);
-            req(parseJsonInt(beforeObj, "traps") == 0, "expected showcase initial traps == 0: " + beforeObj);
-
-            req(abi.callSetConfig(0L, "showcase.enabled", "maybe") == -2,
-                "expected -2 for invalid showcase.enabled value");
-
-            long faddr = frame.address();
-            try {
-                req(abi.callSetConfig(0L, "showcase.enabled", "1") == 0, "showcase.enabled=1 failed");
-                String onObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), SHOWCASE_MOD_SLOT);
-                req(onObj != null && parseJsonBool(onObj, "enabled"),
-                    "expected showcase enabled after set_config=1: " + onObj);
-
-                tickFrame(frame);
-                int hOn = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
-                req((hOn & OUT_QUIT) == 0, "unexpected OUT_QUIT while showcase enabled");
-                req((hOn & OUT_UNGRAB_CURSOR) != 0,
-                    "expected OUT_UNGRAB_CURSOR while showcase overlay open, got 0x" + Integer.toHexString(hOn));
-
-                String midObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), SHOWCASE_MOD_SLOT);
-                req(midObj != null && parseJsonInt(midObj, "traps") == 0 && !parseJsonBool(midObj, "quarantined"),
-                    "showcase trapped or quarantined: " + midObj);
-                req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore, "frame trap count changed while showcase enabled");
-                req(frame.get(INT_LE, OFF_QUARANTINED_COUNT) == qBefore, "frame quarantine changed while showcase enabled");
-
-                req(abi.callSetConfig(0L, "showcase.enabled", "0") == 0, "showcase.enabled=0 failed");
-                String offObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), SHOWCASE_MOD_SLOT);
-                req(offObj != null && !parseJsonBool(offObj, "enabled"),
-                    "expected showcase disabled after set_config=0: " + offObj);
-
-                tickFrame(frame);
-                int hOff = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
-                req((hOff & OUT_QUIT) == 0, "unexpected OUT_QUIT after showcase disabled");
-                req((hOff & OUT_UNGRAB_CURSOR) == 0,
-                    "unexpected OUT_UNGRAB_CURSOR after showcase disabled: 0x" + Integer.toHexString(hOff));
-                req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore, "frame trap count changed after disabling showcase");
-                return "slot=6 off->on(HOOK_HUD_2D, OUT_UNGRAB_CURSOR)->off traps=0";
-            } finally {
-                abi.callSetConfig(0L, "showcase.enabled", "0");
-            }
-        }));
-
-        checks.add(runCheck("laserio_config_toggle", () -> {
-            int trapsBefore = frame.get(INT_LE, OFF_TRAP_COUNT);
-            int qBefore = frame.get(INT_LE, OFF_QUARANTINED_COUNT);
-            String beforeObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), LASERIO_MOD_SLOT);
-            req(beforeObj != null && "laserio".equals(parseJsonString(beforeObj, "id")),
-                "slot 7 laserio missing from mod list JSON");
-            req(!parseJsonBool(beforeObj, "enabled"), "expected laserio initially disabled: " + beforeObj);
-            req(parseJsonInt(beforeObj, "traps") == 0, "expected laserio initial traps == 0: " + beforeObj);
-
-            req(abi.callSetConfig(0L, "laserio.enabled", "maybe") == -2,
-                "expected -2 for invalid laserio.enabled value");
-            req(abi.callSetConfig(0L, "laserio.demo", "maybe") == -2,
-                "expected -2 for invalid laserio.demo value");
-
-            long faddr = frame.address();
-            try {
-                req(abi.callSetConfig(0L, "laserio.enabled", "1") == 0, "laserio.enabled=1 failed");
-                String onObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), LASERIO_MOD_SLOT);
-                req(onObj != null && parseJsonBool(onObj, "enabled"),
-                    "expected laserio enabled after set_config=1: " + onObj);
-                req((frame.get(LONG_LE, OFF_ACTIVE_HOOKS_MASK) & HOOK_WORLD_RENDER_INSTANCED) == 0L,
-                    "HOOK_WORLD_RENDER_INSTANCED should stay clear before laserio.demo=1");
-
-                req(abi.callSetConfig(0L, "laserio.demo", "1") == 0, "laserio.demo=1 failed");
-                req((frame.get(LONG_LE, OFF_ACTIVE_HOOKS_MASK) & HOOK_WORLD_RENDER_INSTANCED) != 0L,
-                    "HOOK_WORLD_RENDER_INSTANCED should activate when laserio.enabled=1 and laserio.demo=1");
-
-                tickFrame(frame);
-                int c1 = (int) abi.dispatch.invokeExact(faddr, HOOK_CLIENT_TICK);
-                int w1 = (int) abi.dispatch.invokeExact(faddr, HOOK_WORLD_RENDER_INSTANCED);
-                int h1 = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
-                req(((c1 | w1 | h1) & OUT_QUIT) == 0, "unexpected OUT_QUIT while laserio demo enabled");
-                req(w1 == 0, "expected HOOK_WORLD_RENDER_INSTANCED out_flags == 0 in headless mode, got " + w1);
-
-                String midObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), LASERIO_MOD_SLOT);
-                req(midObj != null && parseJsonInt(midObj, "traps") == 0 && !parseJsonBool(midObj, "quarantined"),
-                    "laserio trapped or quarantined: " + midObj);
-                req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore, "frame trap count changed while laserio enabled");
-                req(frame.get(INT_LE, OFF_QUARANTINED_COUNT) == qBefore, "frame quarantine changed while laserio enabled");
-
-                req(abi.callSetConfig(0L, "laserio.demo", "0") == 0, "laserio.demo=0 failed");
-                req((frame.get(LONG_LE, OFF_ACTIVE_HOOKS_MASK) & HOOK_WORLD_RENDER_INSTANCED) == 0L,
-                    "HOOK_WORLD_RENDER_INSTANCED should clear after laserio.demo=0");
-
-                req(abi.callSetConfig(0L, "laserio.enabled", "0") == 0, "laserio.enabled=0 failed");
-                String offObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), LASERIO_MOD_SLOT);
-                req(offObj != null && !parseJsonBool(offObj, "enabled"),
-                    "expected laserio disabled after set_config=0: " + offObj);
-
-                tickFrame(frame);
-                int w2 = (int) abi.dispatch.invokeExact(faddr, HOOK_WORLD_RENDER_INSTANCED);
-                int h2 = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
-                req(((w2 | h2) & OUT_QUIT) == 0, "unexpected OUT_QUIT after laserio disabled");
-                req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore, "frame trap count changed after disabling laserio");
-                return "slot=7 enabled+demo toggles + HOOK_WORLD_RENDER_INSTANCED mask OK, traps=0";
-            } finally {
-                abi.callSetConfig(0L, "laserio.demo", "0");
-                abi.callSetConfig(0L, "laserio.enabled", "0");
-            }
+                "expected -2 for removed legacy demo.hud key");
+            req(abi.callSetConfig(0L, "demo.hud", "shield_50") == -2,
+                "expected -2 for removed legacy demo.hud=shield_50");
+            req(abi.callSetConfig(0L, "demo.hud", "none") == -2,
+                "expected -2 for removed legacy demo.hud=none");
+            req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore, "trap after demo.hud rejection");
+            req(frame.get(INT_LE, OFF_QUARANTINED_COUNT) == qBefore, "quarantine after demo.hud rejection");
+            return "removed legacy demo.hud rejected cleanly (-2), traps=" + trapsBefore;
         }));
     }
 

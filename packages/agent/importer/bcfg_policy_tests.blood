@@ -252,7 +252,7 @@ test "bcfg_policy mc_sha_overrides resolution" {
     assert std.bytes.eq(policy_sha_for_mc(p, ""), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 }
 
-test "bcfg_policy compiles arbitrary sixth mod applied_custom without UpstreamKind" {
+test "bcfg_policy compiles a mod from its policy alone" {
     let raw_policy: str = "mod_id = applied_custom\ndisplay_name = Applied Custom\nlicense = BSD-3-Clause\nupstream_repo = example/applied-custom\nupstream_sha = 1111111111111111111111111111111111111111\nupstream_mc = 1.21.1\nauthors = Copyright (c) 2026 Example Authors\nallowed_asset_ns = applied_custom\nallowed_data_ns = applied_custom\ndenied_prefixes = assets/applied_custom/wip/\ndenied_exts = .ogg\ninclude_c_tags = true\nnormalize_recipes_26 = true\nsynthesize_26_items = true\n\n[mc_sha_overrides]\n26.1.2 = 2222222222222222222222222222222222222222\n"
     let p: ImportPolicy = unwrap_policy(raw_policy)
 
@@ -309,145 +309,6 @@ test "bcfg_policy compiles arbitrary sixth mod applied_custom without UpstreamKi
     let raw21: [u8] = out21.clot_bytes.view_of()
     assert std.bytes.eq(pack.mod_ver_slice(raw21, 0u32), "1111111111111111111111111111111111111111")
     assert pack.lookup_asset(raw21, "assets/applied_custom/items/drive.json").is_none()
-}
-
-priv fn assert_matches_profile(p: ImportPolicy, kind: UpstreamKind) {
-    let prof: UpstreamProfile = upstream_profile(kind)
-    assert std.bytes.eq(p.mod_id, prof.id)
-    assert std.bytes.eq(p.upstream_repo, prof.repo)
-    assert std.bytes.eq(p.upstream_sha, prof.pinned_sha)
-    assert std.bytes.eq(p.license, prof.spdx)
-    assert std.bytes.eq(p.authors, prof.copyright_line)
-}
-
-priv fn assert_path_parity(p: ImportPolicy, kind: UpstreamKind, paths: [str]) {
-    let i: u64 = 0u64
-    while i < paths.len() {
-        let want: PathVerdict = classify_path(kind, paths[i])
-        let got: PathVerdict = classify_path_with_policy(p, paths[i])
-        assert got == want
-        assert policy_allows_path(p, paths[i]) == is_path_allowed(kind, paths[i])
-        i += 1u64
-    }
-}
-
-test "bcfg_policy all five real mod manifests parse round trip and match profiles" {
-    let lio: ImportPolicy = unwrap_policy(provide { std.sys.SystemFs } { read_repo_text("mods/laserio/import.bcfg") })
-    let eio: ImportPolicy = unwrap_policy(provide { std.sys.SystemFs } { read_repo_text("mods/enderio/import.bcfg") })
-    let rs: ImportPolicy = unwrap_policy(provide { std.sys.SystemFs } { read_repo_text("mods/refinedstorage/import.bcfg") })
-    let mek: ImportPolicy = unwrap_policy(provide { std.sys.SystemFs } { read_repo_text("mods/mekanism/import.bcfg") })
-    let jei: ImportPolicy = unwrap_policy(provide { std.sys.SystemFs } { read_repo_text("mods/jei/import.bcfg") })
-
-    assert_policy_eq(lio, unwrap_policy(encode_import_policy_bcfg(lio)))
-    assert_policy_eq(eio, unwrap_policy(encode_import_policy_bcfg(eio)))
-    assert_policy_eq(rs, unwrap_policy(encode_import_policy_bcfg(rs)))
-    assert_policy_eq(mek, unwrap_policy(encode_import_policy_bcfg(mek)))
-    assert_policy_eq(jei, unwrap_policy(encode_import_policy_bcfg(jei)))
-
-    assert_matches_profile(lio, .LaserIo)
-    assert_matches_profile(eio, .EnderIo)
-    assert_matches_profile(rs, .RefinedStorage)
-    assert_matches_profile(mek, .Mekanism)
-    assert_matches_profile(jei, .Jei)
-
-    let mek_lic: str = render_policy_license(mek, mek.upstream_sha, 10u32, 2u32)
-    assert contains_bytes(mek_lic, "Permission is hereby granted, free of charge")
-    assert contains_bytes(mek_lic, mek.upstream_sha)
-    let eio_lic: str = render_policy_license(eio, eio.upstream_sha, 5u32, 3u32)
-    assert contains_bytes(eio_lic, "public domain")
-    assert contains_bytes(eio_lic, eio.upstream_sha)
-
-    // LaserIO 26.1.2 SHA override parity.
-    assert std.bytes.eq(policy_sha_for_mc(lio, "1.21.1"), LASERIO_PINNED_SHA_1_21_1)
-    assert std.bytes.eq(policy_sha_for_mc(lio, "26.1.2"), LASERIO_PINNED_SHA_26_1_2)
-    assert std.bytes.eq(
-        policy_sha_for_mc(lio, "26.1.2"),
-        upstream_profile_for_mc(.LaserIo, "26.1.2").pinned_sha,
-    )
-
-    // Mekanism `data/c` allowance (from `imp-recipe-norm`).
-    assert is_path_allowed(.Mekanism, "src/datagen/generated/mekanism/data/c/tags/item/ingots/osmium.json")
-    assert policy_allows_path(mek, "data/c/tags/item/ingots/osmium.json")
-    assert !policy_allows_path(mek, "assets/c/textures/item/osmium.png")
-    assert mek.include_c_tags
-
-    let mek_paths: [str; 12] = [
-        "assets/mekanism/textures/block/osmium_block.png",
-        "src/generators/resources/assets/mekanismgenerators/lang/en_us.json",
-        "src/tools/resources/assets/mekanismtools/models/item/osmium_pickaxe.json",
-        "src/additions/resources/data/mekanismadditions/recipe/plastic.json",
-        "data/c/tags/item/ingots/osmium.json",
-        "assets/mekanism/sounds/tile/enrichment.ogg",
-        "assets/mekanism/shaders/core/mekasuit.json",
-        "assets/mekanism/banner.png",
-        "assets/mekanism/textures/mekanism_logo.png",
-        "assets/mekanism/computer_help/en_us.json",
-        "data/mekanism/pe_custom_conversions/default.json",
-        "assets/emi/recipe/defaults/mekanism.json",
-    ]
-    assert_path_parity(mek, .Mekanism, mek_paths)
-
-    let eio_paths: [str; 12] = [
-        "enderio/src/main/resources/assets/enderio/textures/block/alloy_smelter.png",
-        "endercore/src/main/resources/assets/endercore/textures/gui/widgets.png",
-        "assets/enderio/lang/en_us.json",
-        "assets/enderio/textures/lang/icon_en.png",
-        "data/c/tags/item/ingots/dark_steel.json",
-        "assets/enderio/sounds/machine/grind.ogg",
-        "assets/enderio/sounds.json",
-        "assets/enderio/lang/fr_fr.json",
-        "assets/enderio/textures/gui/IOConfigWidget.png",
-        "assets/enderio/textures/gui/ioconfigwidget_v2/slot.png",
-        "ioconfig/assets/enderio/lang/en_us.json",
-        "assets/patchouli/textures/a.png",
-    ]
-    assert_path_parity(eio, .EnderIo, eio_paths)
-
-    let rs_paths: [str; 9] = [
-        "refinedstorage-common/src/main/resources/assets/refinedstorage/textures/block/controller.png",
-        "refinedstorage-common/src/main/resources/assets/refinedstorage/sounds/wrench.ogg",
-        "refinedstorage-common/src/main/resources/data/c/tags/item/silicon.json",
-        "refinedstorage-common/src/generated/resources/data/minecraft/tags/block/mineable/pickaxe.json",
-        "refinedstorage-common/src/generated/resources/data/minecraft/recipe/foo.json",
-        "abego/treelayout/assets/refinedstorage/textures/a.png",
-        "abego/data/minecraft/tags/item/foo.json",
-        "docs/assets/a.png",
-        "assets/jei/textures/a.png",
-    ]
-    assert_path_parity(rs, .RefinedStorage, rs_paths)
-    assert is_path_allowed(.RefinedStorage, "data/minecraft/tags/block/mineable/pickaxe.json")
-    assert !is_path_allowed(.RefinedStorage, "data/minecraft/recipe/foo.json")
-
-    let jei_paths: [str; 4] = [
-        "Common/src/main/resources/assets/jei/textures/gui/icons/info.png",
-        "Common/src/main/resources/assets/jei/lang/en_us.json",
-        "assets/emi/textures/gui/icons/info.png",
-        "Debug/src/main/resources/assets/jei/textures/debug.png",
-    ]
-    assert_path_parity(jei, .Jei, jei_paths)
-
-    let lio_paths: [str; 19] = [
-        "src/main/resources/assets/laserio/textures/block/laser_node.png",
-        "src/main/resources/assets/laserio/textures/gui/buttons/allowlisttrue.png",
-        "src/generated/resources/assets/laserio/lang/en_us.json",
-        "src/generated/resources/data/minecraft/tags/block/mineable/pickaxe.json",
-        "CREDITS.txt",
-        "src/main/resources/pack.mcmeta",
-        "src/main/resources/assets/laserio/patchouli_books/laseriobook/en_us/entries/basics.json",
-        "src/main/resources/assets/laserio/textures/book/entries/basics1.png",
-        "src/main/resources/assets/laserio/textures/gui/laser_node.png",
-        "src/main/resources/assets/laserio/textures/gui/buttons/allowlistfalse_old.png",
-        "src/main/resources/assets/laserio/textures/gui/buttons/allowlisttrueold.png",
-        "src/main/resources/assets/laserio/textures/gui/buttons/foo.old.png",
-        "src/main/resources/assets/laserio/textures/gui/buttons/dire.png",
-        "src/main/resources/assets/laserio/textures/gui/buttons/laser_node_orig.png",
-        "patchouli_books/data/minecraft/tags/item/foo.json",
-        "src/main/resources/assets/laserio/textures/block/laser_node.png.old",
-        "src/main/resources/assets/laserio/lang/zh_cn.json",
-        "src/generated/resources/data/c/tags/item/wrenches.json",
-        "data/minecraft/recipe/data/minecraft/tags/block/mineable/pickaxe.json",
-    ]
-    assert_path_parity(lio, .LaserIo, lio_paths)
 }
 
 test "bcfg_policy normalize_recipes_26 converts 1.21 ingredients and remaps custom recipes" {
@@ -553,26 +414,6 @@ test "bcfg_policy normalize_recipes_26 converts 1.21 ingredients and remaps cust
         .None => assert false,
     }
     assert pack.lookup_asset(raw_off, "data/enderio/marrow_recipe/alloy_smelting/conductive_alloy.json").is_none()
-
-    // `compile_archive_to_clot_for_mc` activates normalization when targeting `26.1+` and preserves `1.21.1`.
-    let out_mc_26: ImportOutput = compile_archive_to_clot_for_mc(.EnderIo, "26.1.2", z.view_of(), 64u32, 32u32, 1_048_576u64)?
-    let raw_mc_26: [u8] = out_mc_26.clot_bytes.view_of()
-    match pack.lookup_asset(raw_mc_26, "data/enderio/recipe/iron_gear.json") {
-        .Some(v) => assert std.bytes.eq(v, vanilla_want),
-        .None => assert false,
-    }
-    assert pack.lookup_asset(raw_mc_26, "data/enderio/recipe/alloy_smelting/conductive_alloy.json").is_none()
-    match pack.lookup_asset(raw_mc_26, "data/enderio/marrow_recipe/alloy_smelting/conductive_alloy.json") {
-        .Some(v) => assert std.bytes.eq(v, alloy_raw),
-        .None => assert false,
-    }
-    let out_mc_21: ImportOutput = compile_archive_to_clot_for_mc(.EnderIo, "1.21.1", z.view_of(), 64u32, 32u32, 1_048_576u64)?
-    match pack.lookup_asset(out_mc_21.clot_bytes.view_of(), "data/enderio/recipe/iron_gear.json") {
-        .Some(v) => assert std.bytes.eq(v, vanilla_121),
-        .None => assert false,
-    }
-
-    assert pack.lookup_asset(out_mc_21.clot_bytes.view_of(), "data/enderio/marrow_recipe/alloy_smelting/conductive_alloy.json").is_none()
 }
 
 @budget(max_heap_allocs: 0)
@@ -1087,10 +928,8 @@ test "attach_compiled_pack_sections preserves existing MCNT in slot 10" {
 }
 
 test "policy allows obj.mek and classifies gui render icon png as TexturePng" {
-    let mek_p: ImportPolicy = unwrap_policy(provide { std.sys.SystemFs } { read_repo_text("mods/mekanism/import.bcfg") })
-    assert is_path_allowed(.Mekanism, "assets/mekanism/models/block/transmitter_large.obj.mek")
-    assert is_path_allowed(.Mekanism, "assets/mekanism/models/block/transmitter_small.obj.mek")
-    assert is_path_allowed(.Mekanism, "assets/mekanism/models/block/TRANSMITTER_LARGE.OBJ.MEK")
+    let mek_p: ImportPolicy = sample_policy(.Mekanism)
+    assert policy_allows_path(mek_p, "assets/mekanism/models/block/TRANSMITTER_LARGE.OBJ.MEK")
     assert policy_allows_path(mek_p, "assets/mekanism/models/block/transmitter_large.obj.mek")
     assert policy_allows_path(mek_p, "assets/mekanism/models/block/transmitter_small.obj.mek")
     assert !policy_allows_path(mek_p, "assets/mekanism/models/custom.mek")
@@ -1282,10 +1121,4 @@ test "render_policy_license emits only declared terms and preserves AND/OR" {
     let md_fake: str = render_policy_license(p_fake, "deadbeef", 0u32, 0u32)
     assert !contains_bytes(md_fake, "This is free and unencumbered software")
     assert !contains_bytes(md_fake, "creativecommons.org")
-
-    // Built-in Ender IO profile uses Unlicense OR CC0-1.0 and must preserve OR rather than claiming AND.
-    let md_eio_prof: str = render_third_party_license(upstream_profile(.EnderIo), 5u32, 1u32)
-    assert contains_bytes(md_eio_prof, "**OR**")
-    assert !contains_bytes(md_eio_prof, "additionally dedicated")
-    assert !contains_bytes(md_eio_prof, em_dash)
 }

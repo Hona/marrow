@@ -98,7 +98,7 @@ pub struct BmodSlot {
 
 /// Decoded `SECT_MOD_TABLE` sibling entry (index `i` maps to slot `base + i`) for fused `.bmod` activation.
 pub struct FusedSiblingEntry {
-    /// Canonical UTF-8 child mod identifier from `SECT_MOD_TABLE` (for example `"jei"`).
+    /// Canonical UTF-8 child mod identifier from `SECT_MOD_TABLE` (for example `"ember"`).
     pub id: str
     /// Raw manifest `manifest.CAP_*` bitmask declared for this child mod.
     pub caps_mask: u64

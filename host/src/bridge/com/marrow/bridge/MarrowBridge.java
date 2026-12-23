@@ -970,7 +970,7 @@ public final class MarrowBridge {
 
     /**
      * Clamps {@code screenWidth} inside {@code DefaultTooltipPositioner}/{@code MenuTooltipPositioner}
-     * so vanilla tooltips flip left of right-anchored overlays (for example JEI).
+     * so vanilla tooltips flip left of right-anchored overlays.
      * Disabled fast path performs a single volatile read and branch.
      */
     public static int clampTooltipScreenWidth(int screenWidth) {

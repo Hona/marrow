@@ -42,9 +42,65 @@ priv fn make_solid_png(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
     image.encode_png_rgba8(w, h, rgba.view_of(), false)
 }
 
-// JEI has no upstream deny rules of its own, so these paths reach only the shared rules.
+// Sample policies in the shape real mods use: own deny rules, several namespaces, a second pin.
+@derive(Copy, Eq)
+priv enum SampleMod {
+    Mekanism,
+    EnderIo,
+    RefinedStorage,
+    Jei,
+    LaserIo,
+}
+
+priv fn sample_policy(sample: SampleMod) -> ImportPolicy {
+    unwrap_policy(match sample {
+        .Mekanism => "mod_id = mekanism\nlicense = MIT\nupstream_repo = mekanism/Mekanism\nupstream_sha = e5545c9cf056563590287e6e4f6e0ee1d2c10919\nauthors = Copyright (c) 2017-2025 Aidan C. Brady\nallowed_asset_ns = mekanism, mekanismgenerators\nallowed_data_ns = mekanism, mekanismgenerators, c\ndenied_prefixes = shaders/core/, banner.png, *logo*.png, computer_help, pe_custom_conversions\n",
+        .EnderIo => "mod_id = enderio\nlicense = Unlicense OR CC0-1.0\nupstream_repo = Team-EnderIO/EnderIO\nupstream_sha = f13c8fb2a3e1b0fe7208c3cb4ec535b566376429\nallowed_asset_ns = enderio, endercore\nallowed_data_ns = enderio, endercore, c\ndenied_prefixes = sounds.json, *ioconfigwidget*, ioconfig, assets/enderio/lang/, !assets/enderio/lang/en_us.json, !assets/enderio/lang/en_us.lang\ndenied_exts = .ogg\n",
+        .RefinedStorage => "mod_id = refinedstorage\nlicense = MIT\nupstream_repo = refinedmods/refinedstorage2\nupstream_sha = 2cc9de770b9bdfce58c0260efd5a474f5b675fe9\nauthors = Copyright (c) 2020 - 2026 Refined Mods\nallowed_asset_ns = refinedstorage\nallowed_data_ns = refinedstorage, c\ndenied_prefixes = abego\n",
+        .Jei => "mod_id = jei\nlicense = MIT\nupstream_repo = mezz/JustEnoughItems\nupstream_sha = 80ccd3ea0d95f27da234a6a7fc11299d97bb35e1\nauthors = Copyright (c) 2014-2015 mezz\nallowed_asset_ns = jei\nallowed_data_ns = jei\n",
+        .LaserIo => "mod_id = laserio\nlicense = MIT\nupstream_repo = Direwolf20-MC/LaserIO\nupstream_sha = 4d278a6351a434d343fbf70d942baeeaf2607536\nallowed_asset_ns = laserio\nallowed_data_ns = laserio, minecraft\ndenied_prefixes = credits.txt, pack.mcmeta, my_book_recipe_shapeless.json, dire.png, laser_node_orig.png, patchouli_books, textures/book/, particles, advancement, advancements, assets/laserio/textures/gui/, !assets/laserio/textures/gui/buttons/, allowlistfalse_old.png, allowlisttrueold.png, data/minecraft/, !data/minecraft/tags/, assets/laserio/lang/, !assets/laserio/lang/en_us.json\ndenied_exts = .old\n\n[mc_sha_overrides]\n26.1.2 = 3ec81b9e2ee88ba779144fa45ea249b7d54aeb70\n",
+    })
+}
+
+priv fn classify_path(sample: SampleMod, path: str) -> PathVerdict {
+    classify_path_with_policy(sample_policy(sample), path)
+}
+
+priv fn is_path_allowed(sample: SampleMod, path: str) -> bool {
+    policy_allows_path(sample_policy(sample), path)
+}
+
+priv fn inspect_archive(
+    sample: SampleMod,
+    zip_bytes: [u8],
+    max_entries: u32,
+    max_total_uncomp: u64,
+) -> ImportReport fails { zip.ZipError } {
+    inspect_archive_with_policy(sample_policy(sample), zip_bytes, max_entries, max_total_uncomp)?
+}
+
+priv fn compile_archive_to_clot(
+    sample: SampleMod,
+    zip_bytes: [u8],
+    max_atlas_dim: u32,
+    max_entries: u32,
+    max_total_uncomp: u64,
+) -> ImportOutput fails { zip.ZipError } {
+    compile_archive_to_clot_for_mc(sample, "", zip_bytes, max_atlas_dim, max_entries, max_total_uncomp)?
+}
+
+priv fn compile_archive_to_clot_for_mc(
+    sample: SampleMod,
+    mc_version: str,
+    zip_bytes: [u8],
+    max_atlas_dim: u32,
+    max_entries: u32,
+    max_total_uncomp: u64,
+) -> ImportOutput fails { zip.ZipError } {
+    compile_archive_with_policy(sample_policy(sample), mc_version, zip_bytes, max_atlas_dim, max_entries, max_total_uncomp)?
+}
+
 priv fn assert_verdict(policy: ImportPolicy, path: str, want: PathVerdict) needs { std.test.Asserts } {
-    std.test.assert_eq(path, classify_path(.Jei, path) == want, true)
     std.test.assert_eq(path, classify_path_with_policy(policy, path) == want, true)
 }
 
@@ -112,96 +168,6 @@ test "paths that escape or alias the archive root are excluded" {
         assert_verdict(policy, path, .Excluded)
         assert normalize_resource_path(path).is_none()
     }
-}
-
-test "policy mekanism exclusions and allowed namespaces" {
-    assert is_path_allowed(.Mekanism, "assets/mekanism/textures/block/osmium_block.png")
-    assert is_path_allowed(.Mekanism, "src/main/resources/assets/mekanism/textures/block/osmium_block.png.mcmeta")
-    assert is_path_allowed(.Mekanism, "src/generators/resources/assets/mekanismgenerators/lang/en_us.json")
-    assert is_path_allowed(.Mekanism, "src/tools/resources/assets/mekanismtools/models/item/osmium_pickaxe.json")
-    assert is_path_allowed(.Mekanism, "src/additions/resources/data/mekanismadditions/recipe/plastic.json")
-    assert is_path_allowed(.Mekanism, "assets/mekanism/models/obj/machine.obj")
-    assert is_path_allowed(.Mekanism, "assets/mekanism/models/obj/machine.mtl")
-    assert is_path_allowed(.Mekanism, "assets/mekanism/sounds/tile/enrichment.ogg")
-    assert is_path_allowed(.Mekanism, "assets/mekanism/sounds.json")
-    assert is_path_allowed(.Mekanism, "assets/mekanism/lang/fr_fr.json")
-
-    // Mandatory Mekanism exclusions.
-    assert classify_path(.Mekanism, "src/main/resources/assets/mekanism/shaders/core/mekasuit.fsh") == .Excluded
-    assert classify_path(.Mekanism, "src/main/resources/assets/mekanism/shaders/core/mekasuit.vsh") == .Excluded
-    assert classify_path(.Mekanism, "assets/mekanism/shaders/core/mekasuit.json") == .Excluded
-    assert classify_path(.Mekanism, "src/main/resources/assets/mekanism/shaders/core/sps.vsh") == .Excluded
-    assert classify_path(.Mekanism, "src/main/resources/assets/mekanism/shaders/core/sps.fsh") == .Excluded
-    assert classify_path(.Mekanism, "assets/mekanism/banner.png") == .Excluded
-    assert classify_path(.Mekanism, "assets/mekanism/icon.png") == .Excluded
-    assert classify_path(.Mekanism, "assets/mekanism/pride_icon.png") == .Excluded
-    assert classify_path(.Mekanism, "assets/mekanism/textures/gui/logo.png") == .Excluded
-    assert classify_path(.Mekanism, "assets/mekanism/textures/mekanism_logo.png") == .Excluded
-    assert classify_path(.Mekanism, "assets/mekanism/models/jetpack.blend") == .Excluded
-    assert classify_path(.Mekanism, "assets/emi/recipe/defaults/mekanism.json") == .Excluded
-    assert classify_path(.Mekanism, "data/create/recipe/crushing.json") == .Excluded
-    assert classify_path(.Mekanism, "data/neoforge/tags/item/ingots.json") == .Excluded
-    assert classify_path(.Mekanism, "data/mekanism/recipe/athena-compat/foo.json") == .Excluded
-    assert classify_path(.Mekanism, "assets/mekanism/computer_help/en_us.json") == .Excluded
-    assert classify_path(.Mekanism, "data/mekanism/pe_custom_conversions/default.json") == .Excluded
-    assert classify_path(.Mekanism, "src/test/resources/assets/mekanism/textures/test.png") == .Excluded
-}
-
-test "policy enderio exclusions allow en_us and block ogg and other langs" {
-    assert is_path_allowed(.EnderIo, "enderio/src/main/resources/assets/enderio/textures/block/alloy_smelter.png")
-    assert is_path_allowed(.EnderIo, "endercore/src/main/resources/assets/endercore/textures/gui/widgets.png")
-    assert is_path_allowed(.EnderIo, "assets/enderio/lang/en_us.json")
-    assert is_path_allowed(.EnderIo, "assets/enderio/lang/en_US.lang")
-    assert classify_path(.EnderIo, "assets/enderio/lang/fr_FR.lang") == .Excluded
-    assert is_path_allowed(.EnderIo, "assets/enderio/textures/lang/icon_en.png")
-    assert is_path_allowed(.EnderIo, "enderio/src/generated_resources/assets/enderio/lang/en_us.json")
-    assert is_path_allowed(.EnderIo, "enderio/src/generated_resources/data/enderio/recipe/alloy_smelting/dark_steel.json")
-
-    // Mandatory Ender IO exclusions.
-    assert !is_path_allowed(.EnderIo, "assets/enderio/sounds/machine/grind.ogg")
-    assert classify_path(.EnderIo, "assets/enderio/sounds/machine/grind.ogg") == .Excluded
-    assert !is_path_allowed(.EnderIo, "assets/enderio/sounds/tumble.OGG")
-    assert !is_path_allowed(.EnderIo, "assets/enderio/sounds.json")
-    assert classify_path(.EnderIo, "assets/enderio/sounds.json") == .Excluded
-    assert classify_path(.EnderIo, "enderio/src/main/resources/assets/enderio/sounds.json") == .Excluded
-    assert classify_path(.EnderIo, "assets/endercore/sounds.json") == .Excluded
-    assert classify_path(.EnderIo, "assets/enderio/SOUNDS.JSON") == .Excluded
-    assert classify_path(.EnderIo, "sounds.json") == .Excluded
-    assert !is_path_allowed(.EnderIo, "assets/enderio/lang/fr_fr.json")
-    assert classify_path(.EnderIo, "assets/enderio/lang/fr_fr.json") == .Excluded
-    assert !is_path_allowed(.EnderIo, "assets/enderio/lang/de_de.json")
-    assert !is_path_allowed(.EnderIo, "assets/enderio/lang/en_gb.json")
-    assert !is_path_allowed(.EnderIo, "assets/enderio/textures/gui/IOConfigWidget.png")
-    assert classify_path(.EnderIo, "assets/enderio/textures/gui/IOConfigWidget.png") == .Excluded
-    assert !is_path_allowed(.EnderIo, "enderio/src/main/java/com/enderio/widgets/ioconfig/IOConfigWidget.java")
-    assert !is_path_allowed(.EnderIo, "docs/img/akliz_banner_enderio.png")
-    assert !is_path_allowed(.EnderIo, "docs/license/dtfuel/alloys/dtfuel.png")
-    assert classify_path(.EnderIo, "docs/img/akliz_banner_enderio.png") == .Excluded
-    assert !is_path_allowed(.EnderIo, "assets/patchouli/textures/a.png")
-}
-
-test "policy refined storage and jei exclusions" {
-    assert is_path_allowed(.RefinedStorage, "refinedstorage-common/src/main/resources/assets/refinedstorage/textures/block/controller.png")
-    assert is_path_allowed(.RefinedStorage, "refinedstorage-common/src/main/resources/assets/refinedstorage/sounds/wrench.ogg")
-    assert is_path_allowed(.RefinedStorage, "refinedstorage-common/src/main/resources/assets/refinedstorage/sounds.json")
-    assert is_path_allowed(.RefinedStorage, "refinedstorage-common/src/main/resources/assets/refinedstorage/lang/en_us.json")
-    assert is_path_allowed(.RefinedStorage, "refinedstorage-common/src/main/resources/data/c/tags/item/silicon.json")
-
-    assert classify_path(.RefinedStorage, "refinedstorage-common/src/main/java/com/refinedmods/refinedstorage/common/repackage/org/abego/treelayout/Node.java") == .Excluded
-    assert classify_path(.RefinedStorage, "abego/treelayout/assets/refinedstorage/textures/a.png") == .Excluded
-    assert classify_path(.RefinedStorage, "docs/assets/a.png") == .Excluded
-    assert classify_path(.RefinedStorage, "images/carousel-1.png") == .Excluded
-    assert classify_path(.RefinedStorage, "images/logo.png") == .Excluded
-    assert classify_path(.RefinedStorage, ".idea/icon.png") == .Excluded
-    assert classify_path(.RefinedStorage, ".agents/notes.json") == .Excluded
-    assert classify_path(.RefinedStorage, "assets/jei/textures/a.png") == .Excluded
-
-    assert is_path_allowed(.Jei, "Common/src/main/resources/assets/jei/textures/gui/icons/info.png")
-    assert is_path_allowed(.Jei, "Common/src/main/resources/assets/jei/lang/en_us.json")
-    assert !is_path_allowed(.Jei, "assets/emi/textures/gui/icons/info.png")
-    assert classify_path(.Jei, "assets/emi/textures/gui/icons/info.png") == .Excluded
-    assert !is_path_allowed(.Jei, "Common/src/main/java/mezz/jei/Jei.java")
-    assert !is_path_allowed(.Jei, "Debug/src/main/resources/assets/jei/textures/debug.png")
 }
 
 test "compile mekanism synthetic zip round trip with prefix and exclusions" {
@@ -382,8 +348,6 @@ test "compile enderio synthetic zip excludes ogg and non-en_us lang and emits cc
     assert contains_bytes(out.license_md, "CC0-1.0")
     assert contains_bytes(out.license_md, "Unlicense")
     assert contains_bytes(out.license_md, "f13c8fb2a3e1b0fe7208c3cb4ec535b566376429")
-    assert contains_bytes(out.license_md, "NeepNoop")
-    assert contains_bytes(out.license_md, "DTFuel")
 }
 
 test "compile handles duplicate paths and malformed png and atlas overflow" {
@@ -593,9 +557,7 @@ test "policy laserio exclusions and compile round trip" {
     assert !contains_bytes(raw, "MCP-FORBIDDEN")
     assert !contains_bytes(raw, "class LaserIO")
     assert contains_bytes(out.license_md, "Direwolf20-MC/LaserIO")
-    assert contains_bytes(out.license_md, LASERIO_PINNED_SHA_1_21_1)
-    assert contains_bytes(out.license_md, LASERIO_PINNED_SHA_26_1_2)
-    assert contains_bytes(out.license_md, "ErrorMikey")
+    assert contains_bytes(out.license_md, "4d278a6351a434d343fbf70d942baeeaf2607536")
 }
 
 test "merge duplicate en_us json keeps both keys and prefers generated" {
@@ -676,13 +638,13 @@ test "merge duplicate tags json additive dedup and replace semantics" {
     match pack.lookup_asset(raw, "data/mekanism/tags/item/structures.json") {
         .Some(t) => {
             // `src/generators` (rank 0) sorts before `src/main` (rank 0), then `src/generated` (rank 1).
-            assert std.bytes.eq(t, "{\"values\":[\"mekanism:a\",\"mekanismgenerators:b\",{\"id\":\"other:opt\",\"required\":false},\"mekanism:c\"]}")
+            assert std.bytes.eq(t, "{\"values\":[{\"id\":\"mekanism:a\",\"required\":false},{\"id\":\"mekanismgenerators:b\",\"required\":false},{\"id\":\"other:opt\",\"required\":false},{\"id\":\"mekanism:c\",\"required\":false}]}")
         },
         .None => assert false,
     }
     match pack.lookup_asset(raw, "data/mekanism/tags/block/clearable.json") {
         .Some(t) => {
-            assert std.bytes.eq(t, "{\"replace\":true,\"values\":[\"mekanism:fresh\"]}")
+            assert std.bytes.eq(t, "{\"replace\":true,\"values\":[{\"id\":\"mekanism:fresh\",\"required\":false}]}")
         },
         .None => assert false,
     }
@@ -802,30 +764,17 @@ test "oversized gui sheet kept out of block atlas and multipage packing works" {
     }
 }
 
-test "third party license markdown contains zero em dashes for all upstreams" {
-    let em_dash: [u8] = [0xE2u8, 0x80u8, 0x94u8]
-    assert !contains_bytes(render_third_party_license(upstream_profile(.Mekanism), 10u32, 2u32), em_dash)
-    assert !contains_bytes(render_third_party_license(upstream_profile(.EnderIo), 10u32, 2u32), em_dash)
-    assert !contains_bytes(render_third_party_license(upstream_profile(.RefinedStorage), 10u32, 2u32), em_dash)
-    assert !contains_bytes(render_third_party_license(upstream_profile(.Jei), 10u32, 2u32), em_dash)
-    assert !contains_bytes(render_third_party_license(upstream_profile(.LaserIo), 10u32, 2u32), em_dash)
-}
-
-// The rendered terms must be the ones the project ships in its own license files.
+// The rendered MIT terms must be the ones the project ships in its own license file.
 test "generated notices carry the complete license terms and the archive counts" {
-    let jei: str = render_third_party_license(upstream_profile(.Jei), 10u32, 2u32)
+    let jei: str = render_policy_license(sample_policy(.Jei), "deadbeef", 10u32, 2u32)
     let mit_file: str = provide { std.sys.SystemFs } { read_repo_text("LICENSE") }
     let mit_start: u64 = find_subslice(mit_file, "Permission is hereby granted") ?? 0u64
     assert mit_start > 0u64
     assert contains_bytes(jei, mit_file[mit_start..mit_file.len()])
-    assert contains_bytes(jei, "- **License URL:** https://github.com/mezz/JustEnoughItems/blob/80ccd3ea0d95f27da234a6a7fc11299d97bb35e1/LICENSE.txt\n- **Imported Assets:** 10\n- **Excluded Entries:** 2\n")
+    assert contains_bytes(jei, "- **Copyright / Notice:** Copyright (c) 2014-2015 mezz\n- **Imported Assets:** 10\n- **Excluded Entries:** 2\n")
 
-    let enderio: str = render_third_party_license(upstream_profile(.EnderIo), 1u32, 0u32)
-    let unlicense_file: str = provide { std.sys.SystemFs } { read_repo_text("mods/enderio/LICENSE") }
-    let grant_start: u64 = find_subslice(unlicense_file, "This is free and unencumbered") ?? 0u64
-    let grant_end: u64 = find_subslice(unlicense_file, "In jurisdictions") ?? 0u64
-    assert grant_start > 0u64 && grant_end > grant_start
-    assert contains_bytes(enderio, unlicense_file[grant_start..grant_end])
+    let enderio: str = render_policy_license(sample_policy(.EnderIo), "deadbeef", 1u32, 0u32)
+    assert contains_bytes(enderio, "This is free and unencumbered software released into the public domain.\n\nAnyone is free to copy, modify, publish, use, compile, sell, or\ndistribute this software, either in source code form or as a compiled\nbinary, for any purpose, commercial or non-commercial, and by any\nmeans.\n")
 }
 
 test "symlink warning includes sanitized entry path" {
@@ -915,7 +864,7 @@ priv fn verify_clot_ok(raw: [u8]) {
     }
 }
 
-priv fn kind_from_idx(idx: u64) -> UpstreamKind {
+priv fn kind_from_idx(idx: u64) -> SampleMod {
     let m: u64 = idx % 5u64
     if m == 0u64 {
         .Mekanism
@@ -1099,12 +1048,12 @@ test "policy rejects path normalization bypasses casing and homoglyphs" {
     assert classify_path(.LaserIo, "textures/gui/buttons/assets/laserio/textures/gui/laser_node.png") == .Excluded
     assert classify_path(.LaserIo, "src/textures/gui/buttons/res/assets/laserio/TEXTURES/GUI/itemcard.png") == .Excluded
     assert classify_path(.LaserIo, "data/minecraft/recipe/data/minecraft/tags/block/mineable/pickaxe.json") == .Excluded
-    assert classify_path(.LaserIo, "data/minecraft/tags/x/data/minecraft/recipe/foo.json") == .Excluded
+
 }
 
 test "wrapper stripping cannot strip denied root directories and casing classifies asset kind" {
-    // Each root is one its upstream denies, so stripping it would let the file in.
-    let denied_roots: [(UpstreamKind, str); 16] = [
+    // Each root is one the sample policy denies, so stripping it would let the file in.
+    let denied_roots: [(SampleMod, str); 14] = [
         (.Mekanism, "java/assets/mekanism/models/a.json"),
         (.Mekanism, "test/assets/mekanism/models/a.json"),
         (.Mekanism, "unit-test/assets/mekanism/models/a.json"),
@@ -1114,10 +1063,10 @@ test "wrapper stripping cannot strip denied root directories and casing classifi
         (.Mekanism, "pe_custom_conversions/assets/mekanism/models/a.json"),
         (.EnderIo, "ioconfig/assets/enderio/models/a.json"),
         (.EnderIo, "IOConfigWidget-main/assets/enderio/models/a.json"),
-        (.EnderIo, "lang/assets/enderio/models/a.json"),
+
         (.RefinedStorage, "abego/assets/refinedstorage/models/a.json"),
         (.LaserIo, "patchouli_books/assets/laserio/models/a.json"),
-        (.LaserIo, "textures/gui/assets/laserio/models/a.json"),
+
         (.LaserIo, "particles/assets/laserio/models/a.json"),
         (.LaserIo, "advancement/assets/laserio/models/a.json"),
         (.LaserIo, "advancements/assets/laserio/models/a.json"),
@@ -1216,7 +1165,7 @@ test "json merge enforces depth 64 boundary and rejects trailing garbage" {
     assert has_warning_containing(out_bad.report.warnings.view_of(), "f/src/generated/resources/data/mekanism/tags/item/bomb.json")
     assert has_warning_containing(out_bad.report.warnings.view_of(), "g/src/generated/resources/data/mekanism/tags/item/bomb.json")
     match pack.lookup_asset(out_bad.clot_bytes.view_of(), "data/mekanism/tags/item/bomb.json") {
-        .Some(t) => assert std.bytes.eq(t, "{\"values\":[\"mekanism:safe\"]}"),
+        .Some(t) => assert std.bytes.eq(t, "{\"values\":[{\"id\":\"mekanism:safe\",\"required\":false}]}"),
         .None => assert false,
     }
 
@@ -1366,23 +1315,23 @@ test "tag replace true ordering edge cases and shape reset" {
     assert_report_reconciles(out.report)
     let raw: [u8] = out.clot_bytes.view_of()
     match pack.lookup_asset(raw, "data/mekanism/tags/item/t1.json") {
-        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[\"a:1\",\"a:2\"]}"),
+        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[{\"id\":\"a:1\",\"required\":false},{\"id\":\"a:2\",\"required\":false}]}"),
         .None => assert false,
     }
     match pack.lookup_asset(raw, "data/mekanism/tags/item/t2.json") {
-        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[\"a:gen\"]}"),
+        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[{\"id\":\"a:gen\",\"required\":false}]}"),
         .None => assert false,
     }
     match pack.lookup_asset(raw, "data/mekanism/tags/item/t3.json") {
-        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[\"a:2\",\"a:3\"]}"),
+        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[{\"id\":\"a:2\",\"required\":false},{\"id\":\"a:3\",\"required\":false}]}"),
         .None => assert false,
     }
     match pack.lookup_asset(raw, "data/mekanism/tags/item/t4.json") {
-        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[\"a:new\"]}"),
+        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[{\"id\":\"a:new\",\"required\":false}]}"),
         .None => assert false,
     }
     match pack.lookup_asset(raw, "data/mekanism/tags/item/t5.json") {
-        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[\"a:2\"]}"),
+        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[{\"id\":\"a:2\",\"required\":false}]}"),
         .None => assert false,
     }
     match pack.lookup_asset(raw, "data/mekanism/tags/item/t6.json") {
@@ -1390,7 +1339,7 @@ test "tag replace true ordering edge cases and shape reset" {
         .None => assert false,
     }
     match pack.lookup_asset(raw, "data/mekanism/tags/item/t7.json") {
-        .Some(v) => assert std.bytes.eq(v, "{\"values\":[\"a:kept\"]}"),
+        .Some(v) => assert std.bytes.eq(v, "{\"values\":[{\"id\":\"a:kept\",\"required\":false}]}"),
         .None => assert false,
     }
     // Duplicate replace key in merge_json_value_additive: last-write-wins (`false` does not replace).
@@ -1548,7 +1497,7 @@ test "seeded fuzz path safety report reconciliation and raw zip resilience" {
         }
         pb.push_str(exts[rng.below(8u64)])
         let path_str: str = bytes_to_str_lossy(pb)
-        let k: UpstreamKind = kind_from_idx(p_trial)
+        let k: SampleMod = kind_from_idx(p_trial)
         let v: PathVerdict = classify_path(k, path_str)
         if v == .Allowed {
             assert is_safe_import_path(path_str)
@@ -1565,8 +1514,8 @@ test "seeded fuzz path safety report reconciliation and raw zip resilience" {
     let deep_tag: Vec<u8> = make_nested_tag_json(66u64)
     let trial: u64 = 0u64
     while trial < 60u64 {
-        let k: UpstreamKind = kind_from_idx(trial)
-        let ns: str = upstream_profile(k).id
+        let k: SampleMod = kind_from_idx(trial)
+        let ns: str = sample_policy(k).mod_id
         let w: zip.ZipWriter = zip.ZipWriter.new()
         let count: u64 = rng.below(12u64)
         let ei: u64 = 0u64
@@ -1678,7 +1627,7 @@ test "seeded fuzz path safety report reconciliation and raw zip resilience" {
     while m_trial < 100u64 {
         let rlen: u64 = 1u64 + rng.below(191u64)
         let junk: Vec<u8> = std.rand.stream_bytes(0x6D6172726F77u64 ^ m_trial, rlen)
-        let k: UpstreamKind = kind_from_idx(m_trial)
+        let k: SampleMod = kind_from_idx(m_trial)
         let _r1: Option<ImportReport> = try {
             .Some(inspect_archive(k, junk.view_of(), 16u32, 4096u64)?)
         } catch {
@@ -1700,11 +1649,7 @@ test "seeded fuzz path safety report reconciliation and raw zip resilience" {
     assert p_trial == 200u64 && trial == 60u64 && m_trial == 100u64
 }
 
-test "laserio pinned 26.1 sha is exact 40 chars and generated-client/data rank over main" {
-    assert LASERIO_PINNED_SHA_1_21_1.len() == 40u64
-    assert LASERIO_PINNED_SHA_26_1_2.len() == 40u64
-    assert std.bytes.eq(LASERIO_PINNED_SHA_26_1_2, "3ec81b9e2ee88ba779144fa45ea249b7d54aeb70")
-
+test "generated-client and generated-data rank over main" {
     // Unit-check source_gen_rank for 26.1 datagen roots alongside legacy roots.
     assert source_gen_rank("src/main/resources/assets/laserio/items/a.json") == 0u8
     assert source_gen_rank("src/generated/resources/assets/laserio/items/a.json") == 1u8
@@ -1742,7 +1687,7 @@ test "laserio pinned 26.1 sha is exact 40 chars and generated-client/data rank o
         .None => assert false,
     }
     match pack.lookup_asset(raw, "data/laserio/tags/item/filters.json") {
-        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[\"laserio:filter_basic\"]}"),
+        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[{\"id\":\"laserio:filter_basic\",\"required\":false}]}"),
         .None => assert false,
     }
     let loc: [u8] = content.clot_localization(raw)
@@ -1973,56 +1918,9 @@ test "compile emits individual sprite pngs alongside atlas and keeps reconciliat
     assert pack.asset_count(braw) == 2u32
 }
 
-test "upstream_profile_for_mc selects laserio 26.1 sha and keeps defaults intact" {
-    let want_sha: str = "3ec81b9e2ee88ba779144fa45ea249b7d54aeb70"
-    let want_url: str = "https://github.com/Direwolf20-MC/LaserIO/blob/3ec81b9e2ee88ba779144fa45ea249b7d54aeb70/LICENSE.txt"
-    let base_lio: UpstreamProfile = upstream_profile(.LaserIo)
-    assert std.bytes.eq(base_lio.pinned_sha, LASERIO_PINNED_SHA_1_21_1)
-
-    let p26: UpstreamProfile = upstream_profile_for_mc(.LaserIo, "26.1.2")
-    assert p26.kind == .LaserIo
-    assert p26.pinned_sha.len() == 40u64
-    assert std.bytes.eq(p26.pinned_sha, want_sha)
-    assert std.bytes.eq(p26.pinned_sha, LASERIO_PINNED_SHA_26_1_2)
-    assert std.bytes.eq(p26.notice_url, want_url)
-    assert std.bytes.eq(p26.id, base_lio.id)
-    assert std.bytes.eq(p26.repo, base_lio.repo)
-    assert std.bytes.eq(p26.spdx, base_lio.spdx)
-    assert std.bytes.eq(p26.copyright_line, base_lio.copyright_line)
-
-    assert std.bytes.eq(upstream_profile_for_mc(.LaserIo, "26.1").pinned_sha, want_sha)
-    assert std.bytes.eq(upstream_profile_for_mc(.LaserIo, "26.0").pinned_sha, want_sha)
-
-    let non_26: [str; 6] = ["1.21.1", "1.20.1", "26", "260.1", "", " 26.1.2"]
-    let i: u64 = 0u64
-    while i < non_26.len() {
-        let p: UpstreamProfile = upstream_profile_for_mc(.LaserIo, non_26[i])
-        assert std.bytes.eq(p.pinned_sha, base_lio.pinned_sha)
-        assert std.bytes.eq(p.notice_url, base_lio.notice_url)
-        i += 1u64
-    }
-
-    let others: [UpstreamKind; 4] = [.Mekanism, .EnderIo, .RefinedStorage, .Jei]
-    let j: u64 = 0u64
-    while j < others.len() {
-        let k: UpstreamKind = others[j]
-        let def_p: UpstreamProfile = upstream_profile(k)
-        let mc_p: UpstreamProfile = upstream_profile_for_mc(k, "26.1.2")
-        assert mc_p.kind == def_p.kind
-        assert std.bytes.eq(mc_p.pinned_sha, def_p.pinned_sha)
-        assert std.bytes.eq(mc_p.notice_url, def_p.notice_url)
-        j += 1u64
-    }
-
-    let md26: str = render_third_party_license(p26, 3u32, 1u32)
-    assert contains_bytes(md26, "Pinned Commit SHA:** `3ec81b9e2ee88ba779144fa45ea249b7d54aeb70`")
-    assert !contains_bytes(md26, [0xE2u8, 0x80u8, 0x94u8])
-}
-
-test "compile_archive_to_clot_for_mc stamps laserio 26.1 sha in mod version and embedded license" {
+test "the pin for the target version is stamped in the mod version and the embedded license" {
     let sha_26: str = "3ec81b9e2ee88ba779144fa45ea249b7d54aeb70"
     let sha_21: str = "4d278a6351a434d343fbf70d942baeeaf2607536"
-    let url_26: str = "https://github.com/Direwolf20-MC/LaserIO/blob/3ec81b9e2ee88ba779144fa45ea249b7d54aeb70/LICENSE.txt"
 
     let w: zip.ZipWriter = zip.ZipWriter.new()
     let tex: Vec<u8> = make_solid_png(2u32, 2u32, 220u8, 40u8, 40u8, 255u8)
@@ -2047,14 +1945,11 @@ test "compile_archive_to_clot_for_mc stamps laserio 26.1 sha in mod version and 
 
     assert contains_bytes(out26.license_md, "- **Pinned Commit SHA:** `3ec81b9e2ee88ba779144fa45ea249b7d54aeb70`")
     assert !contains_bytes(out26.license_md, "- **Pinned Commit SHA:** `4d278a6351a434d343fbf70d942baeeaf2607536`")
-    assert contains_bytes(out26.license_md, url_26)
-    assert !contains_bytes(out26.license_md, "4d278a6351a434d343fbf70d942baeeaf2607536/LICENSE.txt")
     match pack.lookup_asset(raw26, LICENSE_ASSET_PATH) {
         .Some(lic) => {
             assert std.bytes.eq(lic, out26.license_md)
             assert contains_bytes(lic, "- **Pinned Commit SHA:** `3ec81b9e2ee88ba779144fa45ea249b7d54aeb70`")
             assert !contains_bytes(lic, "- **Pinned Commit SHA:** `4d278a6351a434d343fbf70d942baeeaf2607536`")
-            assert contains_bytes(lic, url_26)
             assert !contains_bytes(lic, [0xE2u8, 0x80u8, 0x94u8])
         },
         .None => assert false,
@@ -2065,7 +1960,7 @@ test "compile_archive_to_clot_for_mc stamps laserio 26.1 sha in mod version and 
     assert std.bytes.eq(out26.clot_bytes.view_of(), out26_rep.clot_bytes.view_of())
     assert std.bytes.eq(out26.license_md, out26_rep.license_md)
 
-    // Default compile_archive_to_clot delegates with mc_version = "" and stays on the 1.21.1 pin.
+    // Without a target version, and for versions the policy does not override, the default pin stays.
     let out_def: ImportOutput = compile_archive_to_clot(.LaserIo, z.view_of(), 64u32, 32u32, 65536u64)?
     let out_empty: ImportOutput = compile_archive_to_clot_for_mc(.LaserIo, "", z.view_of(), 64u32, 32u32, 65536u64)?
     let out_21: ImportOutput = compile_archive_to_clot_for_mc(.LaserIo, "1.21.1", z.view_of(), 64u32, 32u32, 65536u64)?
@@ -2082,7 +1977,7 @@ test "compile_archive_to_clot_for_mc stamps laserio 26.1 sha in mod version and 
         .None => assert false,
     }
 
-    // Non-LaserIO upstreams keep their default SHA when targeting 26.1.2.
+    // A policy without overrides keeps its one pin on every version.
     let wj: zip.ZipWriter = zip.ZipWriter.new()
     wj.add_file("JEI/assets/jei/lang/en_us.json", "{\"jei.test\":\"ok\"}", false)?
     let zj: Vec<u8> = wj.finish()

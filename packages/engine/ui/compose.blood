@@ -3,7 +3,7 @@ namespace ui
 // Wave 5 rich immediate-mode UI composition primitives powering `marrow/kits/vanilla`
 // and `marrow/kits/studio`: 9-slice sprites, tiled progress/fluid rects, vertical
 // gradients, analytical drop shadows, legacy `§`/24-bit hex rich text, cached
-// `uItem` slots with JEI hover tracking, deferred screen-clamped tooltips, and
+// `uItem` slots with ingredient hover tracking, deferred screen-clamped tooltips, and
 // HUD exclusion-zone registration.
 
 /// Width and height of the shared `uItem` icon atlas sheet in texels (`1024x1024`).
@@ -54,16 +54,16 @@ pub const DURABILITY_BAR_W: f32 = 13.0f32
 /// Vanilla Minecraft translucent white slot hover overlay (`#80FFFFFF` ARGB).
 pub const SLOT_OVERLAY_HOVER: u32 = 0xFFFFFF80u32
 
-/// JEI recipe-transfer missing-ingredient red slot overlay (`#66FF0000` ARGB).
+/// Recipe-transfer missing-ingredient red slot overlay (`#66FF0000` ARGB).
 pub const SLOT_OVERLAY_MISSING: u32 = 0xFF000066u32
 
-/// JEI ghost-ingredient eligible drop-target green slot overlay (`#4013C90A` ARGB).
+/// Ghost-ingredient eligible drop-target green slot overlay (`#4013C90A` ARGB).
 pub const SLOT_OVERLAY_GHOST: u32 = 0x13C90A40u32
 
-/// JEI ghost-ingredient hovered drop-target bright green slot overlay (`#804CC919` ARGB).
+/// Ghost-ingredient hovered drop-target bright green slot overlay (`#804CC919` ARGB).
 pub const SLOT_OVERLAY_GHOST_HOVER: u32 = 0x4CC91980u32
 
-/// JEI yellow-bar inventory search non-matching dark dim overlay (`#AA000000` ARGB).
+/// Inventory search non-matching dark dim overlay (`#AA000000` ARGB).
 pub const SLOT_OVERLAY_SEARCH_DIM: u32 = 0x000000AAu32
 
 /// Semantic tint selector for `draw_slot_highlight`.
@@ -73,13 +73,13 @@ pub enum SlotHighlight {
     None
     /// Vanilla translucent white hover highlight (`0xFFFFFF80`).
     Hover
-    /// JEI missing recipe-transfer ingredient red tint (`0xFF000066`).
+    /// Missing recipe-transfer ingredient red tint (`0xFF000066`).
     Missing
-    /// JEI eligible ghost-ingredient drop target green tint (`0x13C90A40`).
+    /// Eligible ghost-ingredient drop target green tint (`0x13C90A40`).
     GhostTarget
-    /// JEI hovered ghost-ingredient drop target bright green tint (`0x4CC91980`).
+    /// Hovered ghost-ingredient drop target bright green tint (`0x4CC91980`).
     GhostHover
-    /// JEI yellow-bar inventory search non-matching dim overlay (`0x000000AA`).
+    /// Inventory search non-matching dim overlay (`0x000000AA`).
     SearchDim
 }
 
@@ -221,7 +221,7 @@ priv fn buf_push_item_count_scaled(mut buf: [u8; 32], start: u64, mag: u64, unit
     pos
 }
 
-/// Formats an `i64` item stack count as a compact RS2/AE2-style slot badge using exact
+/// Formats an `i64` item stack count as a compact slot badge using exact
 /// integer arithmetic: `0` and `1` return `""` (hidden), `2..999` return exact digits
 /// (`"64"`, `"512"`), `1_000..999_999` return `k` (`"1k"`, `"1.2k"`, `"64k"`),
 /// `1_000_000..999_999_999` return `M` (`"1M"`, `"1.5M"`), and `1_000_000_000+` return
@@ -2298,7 +2298,7 @@ pub fn draw_mc_tooltip_frame(mut ctx: UiContext, r: marrow.Rect) {
 
 /// Draws an authentic vanilla Minecraft hover tooltip anchored at `(anchor_x, anchor_y)`
 /// on `LAYER_TOOLTIP`, strictly clamped inside `(0..ctx.width, 0..ctx.height)` so it never
-/// clips off-screen on the right or bottom edge (for example JEI overlays).
+/// clips off-screen on the right or bottom edge.
 ///
 /// Renders the stepped-notch `#F0100010` frame with `#505000FF -> #5028007F` 1 px inner
 /// gradient border via `draw_mc_tooltip_frame`, a title line followed by an extra 2 px

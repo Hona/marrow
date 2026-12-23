@@ -378,7 +378,7 @@ pub struct MrcpView {
 }
 
 /// Lightweight owned CSR lookup index extracted from an `MRCP` v2 blob for zero-allocation
-/// JEI output (`R`) and input-use (`U`) queries without retaining the full blob or names.
+/// recipe viewer output (`R`) and input-use (`U`) queries without retaining the full blob or names.
 pub struct MrcpCsrView {
     /// Sorted unique output item hashes.
     pub out_keys: Vec<u64>

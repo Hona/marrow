@@ -16,7 +16,7 @@ pub const REDSTONE_HIGH: u8 = 1u8
 /// Redstone control mode: active only when unpowered (matches `kit_vanilla.REDSTONE_LOW`).
 pub const REDSTONE_LOW: u8 = 2u8
 
-/// Redstone control mode: never active via redstone gating (matches Ender IO `EP_RS_NEVER`).
+/// Redstone control mode: never active via redstone gating.
 pub const REDSTONE_NEVER: u8 = 3u8
 
 /// Evaluates whether a standard `REDSTONE_*` control mode allows transfer for `powered`.

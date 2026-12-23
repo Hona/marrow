@@ -95,16 +95,16 @@ pub const REDSTONE_MODE_COUNT: u8 = 3u8
 /// Vanilla Minecraft translucent white slot hover overlay (`#80FFFFFF` ARGB).
 pub const SLOT_HIGHLIGHT_HOVER: u32 = ui.SLOT_OVERLAY_HOVER
 
-/// JEI recipe-transfer missing-ingredient red slot overlay (`#66FF0000` ARGB).
+/// Recipe-transfer missing-ingredient red slot overlay (`#66FF0000` ARGB).
 pub const SLOT_HIGHLIGHT_MISSING: u32 = ui.SLOT_OVERLAY_MISSING
 
-/// JEI ghost-ingredient eligible drop-target green slot overlay (`#4013C90A` ARGB).
+/// Ghost-ingredient eligible drop-target green slot overlay (`#4013C90A` ARGB).
 pub const SLOT_HIGHLIGHT_GHOST_TARGET: u32 = ui.GHOST_DROP_TARGET_TINT
 
-/// JEI ghost-ingredient hovered drop-target bright green slot overlay (`#804CC919` ARGB).
+/// Ghost-ingredient hovered drop-target bright green slot overlay (`#804CC919` ARGB).
 pub const SLOT_HIGHLIGHT_GHOST_HOVER: u32 = ui.GHOST_DROP_HOVER_TINT
 
-/// JEI yellow-bar inventory search non-matching dark dim overlay (`#AA000000` ARGB).
+/// Inventory search non-matching dark dim overlay (`#AA000000` ARGB).
 pub const SLOT_HIGHLIGHT_SEARCH_DIM: u32 = ui.SLOT_OVERLAY_SEARCH_DIM
 
 /// Vanilla Minecraft tooltip semi-transparent interior fill (`#F0100010` ARGB).
@@ -226,7 +226,7 @@ pub fn gauge_fill_height(fill01: f32, inner_h: f32) -> f32 {
     clamp_f32(std.f32.round(max_h * c), 1.0f32, max_h)
 }
 
-/// Formats an `i64` item stack count as a compact RS2/AE2-style slot badge:
+/// Formats an `i64` item stack count as a compact slot badge:
 /// `0` and `1` return `""`, `2..999` return exact digits (`"64"`, `"512"`),
 /// `1_000..999_999` return `k` (`"1k"`, `"1.2k"`, `"64k"`), `1_000_000..999_999_999`
 /// return `M` (`"1M"`, `"1.5M"`), and `1_000_000_000+` return `G` (`"1G"`).

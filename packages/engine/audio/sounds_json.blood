@@ -22,7 +22,7 @@ pub const DEFAULT_SOUND_PITCH: f32 = 1.0f32
 pub struct SoundEventSpec {
     /// Event key inside `assets/<ns>/sounds.json` (for example `"machine.sag_mill"`).
     pub event_name: str
-    /// Backing sound resource identifier (for example `"enderio:machine/sag_mill"`).
+    /// Backing sound resource identifier (for example `"examplemod:machine/mill"`).
     pub sound_id: str
     /// Playback gain clamped to `MIN_SOUND_VOLUME..=MAX_SOUND_VOLUME` (`0.0` for `NaN`).
     pub volume: f32
@@ -64,7 +64,7 @@ pub fn SoundClipSpec.from_clip(move event: SoundEventSpec, clip: AudioClip) -> S
 
 /// One virtual-pack sound asset entry ready to insert into a `.clot` `VirtualPack`.
 pub struct SoundPackAsset {
-    /// Canonical resource path (for example `"assets/enderio/sounds.json"`).
+    /// Canonical resource path (for example `"assets/examplemod/sounds.json"`).
     pub path: str
     /// File payload bytes (UTF-8 JSON or canonical 44-byte-header RIFF/WAVE PCM16LE).
     pub data: Vec<u8>
@@ -339,7 +339,7 @@ priv fn str_to_utf8_vec(s: str) -> Vec<u8> {
 /// Deprecated: Minecraft's sound engine plays Ogg Vorbis (`.ogg`), not RIFF/WAVE (`.wav`).
 /// Prefer `ogg_passthrough_sound_pack` (with `OggSoundSpec` and `ogg_sound_asset_path`) for
 /// verified `.ogg` resource-pack bundles. Kept temporarily for backwards compatibility with
-/// existing WAV callers (such as `enderio`).
+/// existing WAV callers.
 ///
 /// Bundles `clips` into deterministic `SoundPackAsset` entries sorted by `path`, ready to insert
 /// into a `.clot` `VirtualPack`. Emits `assets/<namespace_id>/sounds.json` alongside one encoded

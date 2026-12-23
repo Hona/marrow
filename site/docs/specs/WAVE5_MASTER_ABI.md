@@ -1,6 +1,6 @@
 # Wave 5 Master ABI & Workspace Lock (`WAVE5_MASTER_ABI.md`)
 
-> **Status:** historical wave spec (superseded by `MARROW_ARCHITECTURE.md` and live code). For the live ABI schema (`0xDDF946659267068C`), `Tier 0..7` (`84` packages), unified multi-release `host-core`, and `packages/game/component` (`ComponentInternTable` / `"MCP1"`), see `MARROW_ARCHITECTURE.md` and `packages/core/wire/abi_schema.blood`.
+> **Status:** historical wave spec (superseded by `MARROW_ARCHITECTURE.md` and live code). For the live ABI schema (`0xDDF946659267068C`), `Tier 0..7` (`69` packages), unified multi-release `host-core`, and `packages/game/component` (`ComponentInternTable` / `"MCP1"`), see `MARROW_ARCHITECTURE.md` and `packages/core/wire/abi_schema.blood`.
 > **Original Wave 5 Mandate (Zero Fallbacks):** Wave 5 ABI lock resolving colliding slot numbers, hook bits, opcodes, `HostFrame` offsets, GPU layouts, SDK signatures, and package tiers across `site/docs/specs/WAVE5_*.md`. Marrow is a **100% standalone mod loader** targeting **unmodified vanilla Minecraft only** (zero Forge, NeoForge, Fabric, Quilt, Sodium, Iris, Mixin, ASM, or LWJGL3ify hooks or fallbacks).
 
 ---
@@ -162,7 +162,7 @@ Allocated once via `Arena.global().allocate(4096, 128)`. Every `u64`/`f64` sits 
 
 ## 6. Canonical Strict-DAG Workspace Tier Matrix (`Tier(dep) < Tier(pkg)`, `BLK-002` Closed)
 
-*(Historical Wave 5 7-tier table below; live code now uses **`Tier 0..7`** across `84` packages with `packages/core/prim` at Tier 0 and `packages/game/component` at Tier 2 - see `MARROW_ARCHITECTURE.md` Section 1.3.)* Every `package.blood` in the original Wave 5 table obeyed strict integer `Tier(dep) < Tier(pkg)` with **zero** horizontal intra-tier imports:
+*(Historical Wave 5 7-tier table below; live code now uses **`Tier 0..7`** across `69` packages with `packages/core/prim` at Tier 0 and `packages/game/component` at Tier 2 - see `MARROW_ARCHITECTURE.md` Section 1.3.)* Every `package.blood` in the original Wave 5 table obeyed strict integer `Tier(dep) < Tier(pkg)` with **zero** horizontal intra-tier imports:
 - **`packages/game/sim` Retired (`BLK-012` Closed):** The legacy Wave-1 `packages/game/sim` prototype (and its planned Tier-2 wrapper) was deleted in favor of `packages/core/text` (`text.TrigramIndex` and `ascii_lower`, Tier 0), `packages/game/graph`, `packages/game/resource`, `packages/game/craft`, `packages/game/storage`, and `packages/game/noise`. The `10,000`-node / `7,500`-edge benchmark parity contract (closed `BLK-003`, checksum `62670352`) now runs on the domain-neutral CSR resource graph in `cli/cmd_bench_audit.blood`.
 - **`bloodstream -> probe` Acyclic Resolution:** Shared inspector-list and drawer widgets live in Tier 3 `kits/studio` (`kit_studio`). Both `bloodstream` and `probe` sit at **Tier 5** with zero horizontal `package.blood` edge (`bloodstream` declares `optional_deps: ["probe"]` in `marrow.blood` only for Kahn `SECT_TOPO_ORDER`).
 

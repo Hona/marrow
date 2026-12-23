@@ -70,7 +70,7 @@ public final class VanillaRegistryCatalog {
     /** Default {@code max_stack} for items when registry metadata is unavailable. */
     public static final int DEFAULT_ITEM_MAX_STACK = 64;
 
-    /** Default {@code max_stack} for fluids ({@code 0} = unspecified, matching JEI catalog). */
+    /** Default {@code max_stack} for fluids ({@code 0} = unspecified). */
     public static final int DEFAULT_FLUID_MAX_STACK = 0;
 
     /** Native config key carrying lowercase hex of an encoded {@code VCAT} v1 blob. */

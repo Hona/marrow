@@ -9,7 +9,7 @@ namespace chunk
 // `msys_gl_multi_draw_elements_base_vertex`.
 //
 // Pure package (`caps: []`). All coordinates and winding match `section.blood`,
-// `mesher.blood`, `translucent_sort.blood`, and `perf_terrain`.
+// `mesher.blood`, and `translucent_sort.blood`.
 
 /// Fixed-point `Q10.6` scale factor: `64` units equal `1.0` block (`1` unit = `1/64` block = `0.25 px`).
 pub const BAKED_SUBVOXEL_SCALE: i16 = 64i16
@@ -345,7 +345,7 @@ priv fn bm_normalize_pass(pass: u8) -> u8 {
 }
 
 /// Returns the canonical `0..=6` facing bucket for `q` (`0..=5` matching `FACE_*`,
-/// `BAKED_BUCKET_UNASSIGNED = 6` otherwise), matching `perf_terrain.FacingBucket`.
+/// `BAKED_BUCKET_UNASSIGNED = 6` otherwise).
 ///
 /// Unculled quads (`cull_face == BAKED_CULL_NONE`) that vary along their claimed cardinal
 /// `normal_face` axis (such as slanted rails, tilted fluids, or diagonal foliage) and quads
@@ -1590,7 +1590,7 @@ priv fn bm_floor_mod(v: i32, m: u32) -> u32 {
 }
 
 /// Maps world section coordinate `(sx, sy, sz)` to its dense `0..256` slot inside an
-/// `8x4x8` region: `(ly << 6) | (lz << 3) | lx`, matching `perf_terrain.region_local_slot`.
+/// `8x4x8` region: `(ly << 6) | (lz << 3) | lx`.
 pub fn region_section_slot(sx: i32, sy: i32, sz: i32) -> u16 {
     let lx: u32 = bm_floor_mod(sx, REGION_DIM_X)
     let ly: u32 = bm_floor_mod(sy, REGION_DIM_Y)
@@ -1909,7 +1909,7 @@ pub fn region_origin_table_bucket(
 
 /// Emits parallel `counts`, `byte_offsets` (`first_index * 4`), and `base_vertices` into
 /// `out` for all occupied sections matching `pass` (`0..=3`) and their 7-bit facing mask
-/// in `face_mask_by_slot` (matching `perf_terrain.section_visible_face_mask`).
+/// in `face_mask_by_slot` (bit `b` set draws facing bucket `b`, a `BAKED_BUCKET_*` value).
 ///
 /// Clears `out` while preserving capacity (zero heap allocation when pre-reserved). When
 /// `face_mask_by_slot` is shorter than `slot + 1` (for example empty), all 7 buckets

@@ -6,8 +6,8 @@ namespace gpu
 // disjoint slot regions with `GLsync` fence tracking.
 //
 // Consumes tightly packed 16-byte little-endian `DrawArraysIndirectCommand`
-// streams matching `perf_terrain.MdiCommand` (`count`, `instance_count`,
-// `first`, `base_instance`) and allocates `max_cmds * 16 * 3` bytes inside a
+// streams (four `u32`: `count`, `instance_count`, `first`,
+// `base_instance`) and allocates `max_cmds * 16 * 3` bytes inside a
 // single `GL_DRAW_INDIRECT_BUFFER` partitioned into 3 disjoint slot slices
 // `[slot * stride_bytes .. (slot + 1) * stride_bytes)`. Call `begin_frame()`
 // once before submitting Solid, Cutout, and Translucent passes (each appended
@@ -300,8 +300,8 @@ pub fn MdiTerrainPipeline.reserve_slot_slice(
 }
 
 /// Serializes one `16`-byte little-endian OpenGL `DrawArraysIndirectCommand`
-/// (`count`, `instance_count`, `first`, `base_instance`) into `out[off .. off + 16]`,
-/// matching `perf_terrain.MdiCommand` byte for byte.
+/// (four `u32`: `count`, `instance_count`, `first`, `base_instance`) into
+/// `out[off .. off + 16]`.
 ///
 /// Returns `false` without modifying `out` if `off` overflows or fewer than `16` bytes remain.
 pub fn encode_mdi_cmd_le(

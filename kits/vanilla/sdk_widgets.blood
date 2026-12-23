@@ -1014,8 +1014,7 @@ pub fn mc_progress_arrow_sdk(id: str, progress01: f32, x: f32, y: f32) needs { m
 }
 
 /// Clickable sibling of `mc_progress_arrow_sdk` that returns `true` when clicked and
-/// attaches a `"Show Recipes"` hover tooltip so machine GUIs (Ender IO, Mekanism, RS2,
-/// and vanilla furnaces) can open JEI recipes.
+/// attaches a `"Show Recipes"` hover tooltip so machine GUIs can open a recipe viewer.
 pub fn mc_progress_arrow_clickable_sdk(id: str, progress01: f32, x: f32, y: f32) -> bool needs { marrow.UiV2 } {
     let r: marrow.Rect = marrow.rect(snap_px(x), snap_px(y), ARROW_W, ARROW_H)
     let p: f32 = clamp01(progress01)

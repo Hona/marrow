@@ -5477,28 +5477,28 @@ test "execute_command zip reselection resets frame gate on switch-back and keeps
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_compat_apply_msfu_config_hex(mut st: BloodstreamState, hex: str) -> bool {
-    bs_apply_msfu_config_hex(mut st, hex)
+priv fn zero_alloc_compat_apply_msfu_config_hex(mut st: gpu.ShaderHostState, hex: str) -> bool {
+    gpu.bs_apply_msfu_config_hex(mut st, hex)
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_compat_has_pending_msfu(st: BloodstreamState) -> bool {
-    bs_has_pending_msfu(st)
+priv fn zero_alloc_compat_has_pending_msfu(st: gpu.ShaderHostState) -> bool {
+    gpu.bs_has_pending_msfu(st)
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_compat_pass_rt_active(st: BloodstreamState) -> bool {
-    bs_compat_pass_rt_active(st)
+priv fn zero_alloc_compat_pass_rt_active(st: gpu.ShaderHostState) -> bool {
+    gpu.bs_pass_rt_active(st)
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_compat_old_lighting_disabled(st: BloodstreamState) -> bool {
-    bs_old_lighting_disabled(st)
+priv fn zero_alloc_compat_old_lighting_disabled(st: gpu.ShaderHostState) -> bool {
+    gpu.bs_old_lighting_disabled(st)
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_compat_separate_ao_enabled(st: BloodstreamState) -> bool {
-    bs_separate_ao_enabled(st)
+priv fn zero_alloc_compat_separate_ao_enabled(st: gpu.ShaderHostState) -> bool {
+    gpu.bs_separate_ao_enabled(st)
 }
 
 priv fn bs_t_make_msfu_pkt_with_time(dim_id: i32, world_time: i32) -> [u8; 992] {
@@ -5537,28 +5537,28 @@ test "compat bs_apply_msfu_config_hex stages into live pass_rt for deferred and 
     let pkt3: [u8; 992] = bs_t_make_msfu_pkt_with_time(-1i32, 15000i32)
     let hex2: str = std.enc.hex_str(pkt2)
     let hex3: str = std.enc.hex_str(pkt3)
-    let st: BloodstreamState = BloodstreamState.new()
+    let st: gpu.ShaderHostState = gpu.ShaderHostState.new()
 
     provide { std.sys.MemFs(), gl_api.MockGlDispatch(mock) } {
         std.sys.Fs.make_dir_all("shaderpacks")?
         std.sys.Fs.write_atomic("shaderpacks/DefCompat.zip", raw_zip.view_of())?
-        assert activate_shaderpack_path_gpu(
+        assert sh_activate_shaderpack_path_gpu(
             mut st,
             "DefCompat",
             "shaderpacks/DefCompat.zip",
             0i32,
-            ShaderPackOptions.new(),
-            CoreUpgradeConfig.default_330(),
+            gpu.ShaderPackOptions.new(),
+            gpu.CoreUpgradeConfig.default_330(),
             320u32,
             180u32,
         ) is .Ok(_)
-        pr_set_gbuffers_enabled(mut st.pass_rt, true)
-        assert pr_ensure_gbuffer_targets(mut st.pass_rt)
+        gpu.pr_set_gbuffers_enabled(mut st.pass_rt, true)
+        assert gpu.pr_ensure_gbuffer_targets(mut st.pass_rt)
         assert st.pass_rt.ready && st.pass_rt.gbuffer_ready
 
-        // Stage and upload packet 1 directly on pass_rt, then update via compat hex before deferred.
-        assert pr_apply_msfu_bytes_gpu(mut st.pass_rt, pkt1)
-        assert PassGraphRuntime.begin_gbuffer_frame(mut st.pass_rt)
+        // Stage and upload packet 1 directly on pass_rt, then update via hex before deferred.
+        assert gpu.pr_apply_msfu_bytes_gpu(mut st.pass_rt, pkt1)
+        assert gpu.ShaderPassRuntime.begin_gbuffer_frame(mut st.pass_rt)
         assert !zero_alloc_compat_has_pending_msfu(st)
         let ubo1: Vec<u8> = gl_api.mock_gl_read_buffer(mock, st.pass_rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
         let .Some(got1) = gpu.unpack_iris_uniforms_std140(ubo1.view_of()) else { assert false; return }
@@ -5566,53 +5566,52 @@ test "compat bs_apply_msfu_config_hex stages into live pass_rt for deferred and 
 
         assert !zero_alloc_compat_apply_msfu_config_hex(mut st, "bad-hex")
         assert !zero_alloc_compat_has_pending_msfu(st)
-        assert st.pass_rt.inner.dimension_id == -1i32
+        assert st.pass_rt.dimension_id == -1i32
 
-        let epoch1: u64 = st.pass_rt.inner.msfu_epoch
+        let epoch1: u64 = st.pass_rt.msfu_epoch
         assert zero_alloc_compat_apply_msfu_config_hex(mut st, hex2)
         assert zero_alloc_compat_has_pending_msfu(st)
-        assert std.bytes.eq(bs_pending_msfu_bytes(st), pkt2)
-        assert st.pass_rt.inner.msfu_pending
-        assert !st.pass_rt.inner.msfu_geom_uploaded
-        assert st.pass_rt.inner.msfu_epoch != epoch1
-        assert st.pass_rt.inner.dimension_id == 1i32
-        assert !st.inner.pass_rt.msfu_pending
+        assert std.bytes.eq(gpu.bs_pending_msfu_bytes(st), pkt2)
+        assert st.pass_rt.msfu_pending
+        assert !st.pass_rt.msfu_geom_uploaded
+        assert st.pass_rt.msfu_epoch != epoch1
+        assert st.pass_rt.dimension_id == 1i32
 
-        // Invalid input after staging preserves packet 2 on both outer state and live pass_rt.
+        // Invalid input after staging preserves packet 2 on live pass_rt.
         assert !zero_alloc_compat_apply_msfu_config_hex(mut st, "not-valid")
-        assert std.bytes.eq(bs_pending_msfu_bytes(st), pkt2)
-        assert st.pass_rt.inner.msfu_pending && st.pass_rt.inner.dimension_id == 1i32
+        assert std.bytes.eq(gpu.bs_pending_msfu_bytes(st), pkt2)
+        assert st.pass_rt.msfu_pending && st.pass_rt.dimension_id == 1i32
 
-        let .Some(staged2) = st.pass_rt.inner.msfu_frame else { assert false; return }
+        let .Some(staged2) = st.pass_rt.msfu_frame else { assert false; return }
         assert staged2.world_time == 9000i32
 
         // Deferred passes and world post must observe packet 2, not the superseded packet 1.
         bs_t_clear_gl_log(mock)
-        assert bs_run_deferred_before_water(mut st)
+        assert gpu.bs_run_deferred_before_water(mut st)
         assert bs_t_count_gl(mock, gl_api.GlCallTag.DrawFullscreen) == 1u64
-        assert st.pass_rt.inner.msfu_pending && st.pass_rt.inner.dimension_id == 1i32
+        assert st.pass_rt.msfu_pending && st.pass_rt.dimension_id == 1i32
 
-        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        let _: u64 = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
         assert !zero_alloc_compat_has_pending_msfu(st)
-        assert !st.pass_rt.inner.msfu_pending
-        assert st.pass_rt.inner.dimension_id == 1i32
+        assert !st.pass_rt.msfu_pending
+        assert st.pass_rt.dimension_id == 1i32
         let ubo2_post: Vec<u8> = gl_api.mock_gl_read_buffer(mock, st.pass_rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
         let .Some(got2_post) = gpu.unpack_iris_uniforms_std140(ubo2_post.view_of()) else { assert false; return }
         assert got2_post.world_time == 9000i32
 
         // Superseding a pending pass_rt packet directly before world post also replaces it.
-        assert pr_apply_msfu_bytes_gpu(mut st.pass_rt, pkt2)
-        assert st.pass_rt.inner.msfu_pending
+        assert gpu.pr_apply_msfu_bytes_gpu(mut st.pass_rt, pkt2)
+        assert st.pass_rt.msfu_pending
         assert zero_alloc_compat_apply_msfu_config_hex(mut st, hex3)
-        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        let _: u64 = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
         assert !zero_alloc_compat_has_pending_msfu(st)
-        assert !st.pass_rt.inner.msfu_pending
-        assert st.pass_rt.inner.dimension_id == -1i32
+        assert !st.pass_rt.msfu_pending
+        assert st.pass_rt.dimension_id == -1i32
         let ubo3: Vec<u8> = gl_api.mock_gl_read_buffer(mock, st.pass_rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
         let .Some(got3) = gpu.unpack_iris_uniforms_std140(ubo3.view_of()) else { assert false; return }
         assert got3.world_time == 15000i32
 
-        destroy(mut st)
+        gpu.destroy(mut st)
     }
     assert gl_api.mock_gl_is_clean(mock)
 }
@@ -5622,27 +5621,27 @@ test "compat lighting wrappers follow outer selection, readiness, and latched fl
     defer gl_api.mock_gl_close(move mock)
     let zip_both: Vec<u8> = bs_t_make_zip_with_props("oldLighting = false\nseparateAo = true\n")
     let zip_def: Vec<u8> = bs_t_make_zip_with_props("oldLighting = true\nseparateAo = false\n")
-    let st: BloodstreamState = BloodstreamState.new()
+    let st: gpu.ShaderHostState = gpu.ShaderHostState.new()
     assert !zero_alloc_compat_old_lighting_disabled(st)
     assert !zero_alloc_compat_separate_ao_enabled(st)
 
     provide { std.sys.MemFs(), gl_api.MockGlDispatch(mock) } {
         std.sys.Fs.make_dir_all("shaderpacks")?
         std.sys.Fs.write_atomic("shaderpacks/Both.zip", zip_both.view_of())?
-        assert activate_shaderpack_path_gpu(
+        assert sh_activate_shaderpack_path_gpu(
             mut st,
             "Both",
             "shaderpacks/Both.zip",
             0i32,
-            ShaderPackOptions.new(),
-            CoreUpgradeConfig.default_330(),
+            gpu.ShaderPackOptions.new(),
+            gpu.CoreUpgradeConfig.default_330(),
             320u32,
             180u32,
         ) is .Ok(_)
         assert zero_alloc_compat_old_lighting_disabled(st)
         assert zero_alloc_compat_separate_ao_enabled(st)
 
-        // Outer readiness and ZIP selection mismatch gate the flags off.
+        // Readiness and ZIP selection mismatch gate the flags off.
         st.pass_rt.ready = false
         assert !zero_alloc_compat_old_lighting_disabled(st)
         assert !zero_alloc_compat_separate_ao_enabled(st)
@@ -5667,17 +5666,17 @@ test "compat lighting wrappers follow outer selection, readiness, and latched fl
             no_ov.view_of(),
             gpu.CoreUpgradeConfig.default_330(),
         ) else { assert false; return }
-        st.inner.active_compiled_pack = .Some(move cp_def)
-        assert st.pass_rt.inner.stage_gate_handle != 0u64
+        st.active_compiled_pack = .Some(move cp_def)
+        assert st.pass_rt.stage_gate_handle != 0u64
         assert zero_alloc_compat_old_lighting_disabled(st)
         assert zero_alloc_compat_separate_ao_enabled(st)
 
         // Clearing the latched gate falls back to active_compiled_pack.
-        st.inner.gpu_lighting_gate_handle = 0u64
+        st.gpu_lighting_gate_handle = 0u64
         assert !zero_alloc_compat_old_lighting_disabled(st)
         assert !zero_alloc_compat_separate_ao_enabled(st)
 
-        destroy(mut st)
+        gpu.destroy(mut st)
     }
     assert gl_api.mock_gl_is_clean(mock)
 }
@@ -5847,8 +5846,8 @@ test "run_shader_world_post skips Tier A while Off with a pending scan" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_compat_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
-    bs_export_shader_state_wire(st)
+priv fn zero_alloc_compat_export_shader_state_wire(st: gpu.ShaderHostState) -> [u8; 124] {
+    gpu.bs_export_shader_state_wire(st)
 }
 
 @budget(max_heap_allocs: 0)
@@ -6004,27 +6003,27 @@ test "pending profile recompile gates snapshots and geometry while retaining sta
         assert gpu.bs_run_deferred_before_water(mut st)
         gpu.destroy(mut st)
 
-        // Compatibility BloodstreamState wrapper also gates snapshot, lighting, and deferred on pending recompile.
-        let cst: BloodstreamState = BloodstreamState.new()
+        // Second ShaderHostState instance also gates snapshot, lighting, and deferred on pending recompile.
+        let cst: gpu.ShaderHostState = gpu.ShaderHostState.new()
         assert !zero_alloc_compat_pass_rt_active(cst)
-        assert activate_shaderpack_path_gpu(
+        assert sh_activate_shaderpack_path_gpu(
             mut cst,
             "ProfPack",
             "shaderpacks/ProfPack.zip",
             0i32,
-            ShaderPackOptions.new(),
-            CoreUpgradeConfig.default_330(),
+            gpu.ShaderPackOptions.new(),
+            gpu.CoreUpgradeConfig.default_330(),
             320u32,
             180u32,
         ) is .Ok(_)
-        pr_set_gbuffers_enabled(mut cst.pass_rt, true)
-        assert pr_ensure_gbuffer_targets(mut cst.pass_rt)
+        gpu.pr_set_gbuffers_enabled(mut cst.pass_rt, true)
+        assert gpu.pr_ensure_gbuffer_targets(mut cst.pass_rt)
         assert cst.pass_rt.ready && cst.pass_rt.gbuffer_ready
         assert zero_alloc_compat_pass_rt_active(cst)
-        let saved_pack_id: str = cst.pass_rt.inner.pack_id.clone()
-        cst.pass_rt.inner.pack_id = "other_pack"
+        let saved_pack_id: str = cst.pass_rt.pack_id.clone()
+        cst.pass_rt.pack_id = "other_pack"
         assert !zero_alloc_compat_pass_rt_active(cst)
-        cst.pass_rt.inner.pack_id = move saved_pack_id
+        cst.pass_rt.pack_id = move saved_pack_id
         assert zero_alloc_compat_pass_rt_active(cst)
         let saved_active: Option<u32> = cst.active_zip_pack
         cst.active_zip_pack = .Some(99u32)
@@ -6037,8 +6036,8 @@ test "pending profile recompile gates snapshots and geometry while retaining sta
         sim_v2_set_cfg(sim, "bloodstream.zip_pack", cst.zip_packs[0u64].id.clone())
         sim_v2_set_cfg(sim, "bloodstream.zip_profile", "HIGH")
         sim_v2_set_cfg(sim, "bloodstream.gbuffers_enabled", "true")
-        sync_host_zip_config(mut cst)
-        assert cst.inner.pending_zip_recompile
+        sh_sync_host_zip_config(mut cst)
+        assert cst.pending_zip_recompile
         assert zero_alloc_compat_apply_msfu_config_hex(mut cst, pkt_compat_hex)
         assert zero_alloc_compat_has_pending_msfu(cst)
 
@@ -6047,13 +6046,13 @@ test "pending profile recompile gates snapshots and geometry while retaining sta
         assert !zero_alloc_compat_old_lighting_disabled(cst)
         assert !zero_alloc_compat_separate_ao_enabled(cst)
         bs_t_clear_gl_log(mock)
-        assert !bs_run_deferred_before_water(mut cst)
+        assert !gpu.bs_run_deferred_before_water(mut cst)
         assert bs_t_gl_log_len(mock) == 0u64
         assert zero_alloc_compat_has_pending_msfu(cst)
-        assert std.bytes.eq(bs_pending_msfu_bytes(cst), pkt_compat)
+        assert std.bytes.eq(gpu.bs_pending_msfu_bytes(cst), pkt_compat)
 
-        let _: u64 = legacy_on_world_post(mut cst, mut g, frame, 0u32, 0u32, 0u32)
-        assert !cst.inner.pending_zip_recompile && cst.pass_rt.ready
+        let _: u64 = sh_legacy_on_world_post(mut cst, mut g, frame, 0u32, 0u32, 0u32)
+        assert !cst.pending_zip_recompile && cst.pass_rt.ready
         assert zero_alloc_compat_pass_rt_active(cst)
         assert cst.zip_packs[0u64].active_profile == "HIGH"
         assert zero_alloc_compat_export_shader_state_wire(cst)[0u64] == 1u8
@@ -6064,25 +6063,50 @@ test "pending profile recompile gates snapshots and geometry while retaining sta
         let .Some(got_c) = gpu.unpack_iris_uniforms_std140(ubo_c.view_of()) else { assert false; return }
         assert got_c.world_time == 6789i32
 
-        destroy(mut cst)
+        gpu.destroy(mut cst)
         gpu.destroy_gpu(mut g)
     }
     assert gl_api.mock_gl_is_clean(mock)
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_compat_export_shader_pack_meta_wire(st: BloodstreamState, mut out: [u8]) -> u64 {
-    bs_export_shader_pack_meta_wire(st, mut out)
+priv fn zero_alloc_compat_export_shader_pack_meta_wire(st: gpu.ShaderHostState, mut out: [u8]) -> u64 {
+    if out.len() < wire.SHADER_PACK_META_BYTES {
+        return 0u64
+    }
+    let src: [u8; 16] = if gpu.bs_pass_rt_active(st) {
+        gpu.sh_export_shader_pack_meta_wire(st)
+    } else {
+        [0u8; 16]
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = src[i]
+        i += 1u64
+    }
+    wire.SHADER_PACK_META_BYTES
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_compat_export_block_entity_lut_bytes(st: BloodstreamState, mut out: [u8]) -> u64 {
-    bs_export_block_entity_lut_bytes(st, mut out)
+priv fn zero_alloc_compat_export_block_entity_lut_bytes(st: gpu.ShaderHostState, mut out: [u8]) -> u64 {
+    let need: u64 = gpu.sh_block_entity_lut_byte_len(st)
+    if out.len() < need {
+        return 0u64
+    }
+    if !gpu.bs_pass_rt_active(st) {
+        let i: u64 = 0u64
+        while i < need {
+            out[i] = 0u8
+            i += 1u64
+        }
+        return need
+    }
+    gpu.sh_export_block_entity_lut_bytes(st, mut out)
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_compat_block_entity_lut_byte_len(st: BloodstreamState) -> u64 {
-    bs_block_entity_lut_byte_len(st)
+priv fn zero_alloc_compat_block_entity_lut_byte_len(st: gpu.ShaderHostState) -> u64 {
+    gpu.sh_block_entity_lut_byte_len(st)
 }
 
 priv fn bs_t_assert_slice_all_zero(buf: [u8]) {
@@ -6126,7 +6150,7 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         s.viewport_h = 180i32
     })
 
-    let st: BloodstreamState = BloodstreamState.new()
+    let st: gpu.ShaderHostState = gpu.ShaderHostState.new()
     let meta_short: [u8; 15] = [0xA5u8; 15]
     let meta_buf: [u8; 16] = [0xFFu8; 16]
     let meta_wide: [u8; 24] = [0x77u8; 24]
@@ -6142,7 +6166,7 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
     assert zero_alloc_compat_export_block_entity_lut_bytes(st, mut lut_buf) == 0u64
 
     // Built-in LDR preset stays inactive and emits zeros.
-    select_pack_logical(mut st, 2u32, true, true)
+    gpu.select_pack_logical(mut st, 2u32, true, true)
     meta_buf = [0xEEu8; 16]
     assert zero_alloc_compat_export_shader_pack_meta_wire(st, mut meta_buf) == wire.SHADER_PACK_META_BYTES
     bs_t_assert_slice_all_zero(meta_buf)
@@ -6155,7 +6179,7 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         "minecraft:oak_leaves[persistent=false]",
         "minecraft:stone",
     ]
-    bs_set_block_state_registry(mut st, states)
+    gpu.sh_set_block_state_registry(mut st, states)
     assert zero_alloc_compat_block_entity_lut_byte_len(st) == 10u64
     assert zero_alloc_compat_export_block_entity_lut_bytes(st, mut lut_short) == 0u64
     assert lut_short[0u64] == 0x5Au8 && lut_short[8u64] == 0x5Au8
@@ -6196,19 +6220,19 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         g.width = 320i32
         g.height = 180i32
 
-        let opts_low: ShaderPackOptions = ShaderPackOptions.new()
-        gpu.ShaderPackOptions.set_profile(mut opts_low.inner, "LOW")
-        assert activate_shaderpack_path_gpu(
+        let opts_low: gpu.ShaderPackOptions = gpu.ShaderPackOptions.new()
+        gpu.ShaderPackOptions.set_profile(mut opts_low, "LOW")
+        assert sh_activate_shaderpack_path_gpu(
             mut st,
             "BSL",
             "shaderpacks/BSL.zip",
             0i32,
             opts_low,
-            CoreUpgradeConfig.default_330(),
+            gpu.CoreUpgradeConfig.default_330(),
             320u32,
             180u32,
         ) is .Ok(_)
-        assert bs_compat_pass_rt_active(st)
+        assert gpu.bs_pass_rt_active(st)
 
         // BSL water entity ID (20000), lava (10068), rule count (4), and non-zero epoch.
         assert zero_alloc_compat_export_shader_pack_meta_wire(st, mut meta_short) == 0u64
@@ -6227,8 +6251,8 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         assert meta_wide[16u64] == 0x77u8 && meta_wide[23u64] == 0x77u8
 
         // Rebake and zero-alloc LUT export.
-        assert bs_rebake_block_entity_lut(mut st)
-        assert !bs_rebake_block_entity_lut(mut st)
+        assert gpu.sh_rebake_block_entity_lut(mut st)
+        assert !gpu.sh_rebake_block_entity_lut(mut st)
         assert zero_alloc_compat_export_block_entity_lut_bytes(st, mut lut_buf) == 10u64
         assert wire.get_u16_le(lut_buf, 0u64) == 0u16
         assert wire.get_u16_le(lut_buf, 2u64) == 20000u16
@@ -6239,9 +6263,9 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         // Pending profile recompile gates both meta and LUT exports to all zeros.
         sim_v2_set_cfg(sim, "bloodstream.zip_pack", st.zip_packs[0u64].id.clone())
         sim_v2_set_cfg(sim, "bloodstream.zip_profile", "HIGH")
-        sync_host_zip_config(mut st)
-        assert st.inner.pending_zip_recompile
-        assert !bs_compat_pass_rt_active(st)
+        sh_sync_host_zip_config(mut st)
+        assert st.pending_zip_recompile
+        assert !gpu.bs_pass_rt_active(st)
         meta_buf = [0xEEu8; 16]
         assert zero_alloc_compat_export_shader_pack_meta_wire(st, mut meta_buf) == wire.SHADER_PACK_META_BYTES
         bs_t_assert_slice_all_zero(meta_buf)
@@ -6250,21 +6274,21 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         bs_t_assert_slice_all_zero(lut_buf)
 
         // Completing the recompile restores BSL metadata with monotonic epoch.
-        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
-        assert !st.inner.pending_zip_recompile && bs_compat_pass_rt_active(st)
+        let _: u64 = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert !st.pending_zip_recompile && gpu.bs_pass_rt_active(st)
         assert zero_alloc_compat_export_shader_pack_meta_wire(st, mut meta_buf) == wire.SHADER_PACK_META_BYTES
         let .Some(m_bsl_hi) = wire.decode_shader_pack_meta_wire(meta_buf) else { assert false; return }
         assert m_bsl_hi.water_entity_id == 20000i32
         assert m_bsl_hi.block_map_epoch >= ep_bsl
 
         // Switch to Comp (32000) and verify epoch bump and outer-field zero gates.
-        assert activate_shaderpack_path_gpu(
+        assert sh_activate_shaderpack_path_gpu(
             mut st,
             "Comp",
             "shaderpacks/Comp.zip",
             0i32,
-            ShaderPackOptions.new(),
-            CoreUpgradeConfig.default_330(),
+            gpu.ShaderPackOptions.new(),
+            gpu.CoreUpgradeConfig.default_330(),
             320u32,
             180u32,
         ) is .Ok(_)
@@ -6274,12 +6298,12 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         assert m_comp.lava_entity_id == 10068i32
         assert m_comp.block_rule_count == 4u32
         assert m_comp.block_map_epoch > m_bsl_hi.block_map_epoch
-        assert bs_rebake_block_entity_lut(mut st)
+        assert gpu.sh_rebake_block_entity_lut(mut st)
         assert zero_alloc_compat_export_block_entity_lut_bytes(st, mut lut_buf) == 10u64
         assert wire.get_u16_le(lut_buf, 2u64) == 32000u16
         assert wire.get_u16_le(lut_buf, 6u64) == 10009u16
 
-        // Outer readiness, pack_id mismatch, and out-of-bounds active_zip_pack gate to zeros.
+        // Readiness, pack_id mismatch, and out-of-bounds active_zip_pack gate to zeros.
         st.pass_rt.ready = false
         meta_buf = [0xBBu8; 16]
         assert zero_alloc_compat_export_shader_pack_meta_wire(st, mut meta_buf) == wire.SHADER_PACK_META_BYTES
@@ -6289,12 +6313,12 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         bs_t_assert_slice_all_zero(lut_buf)
         st.pass_rt.ready = true
 
-        let saved_pid: str = st.pass_rt.inner.pack_id.clone()
-        st.pass_rt.inner.pack_id = "other_pack"
+        let saved_pid: str = st.pass_rt.pack_id.clone()
+        st.pass_rt.pack_id = "other_pack"
         meta_buf = [0xBBu8; 16]
         assert zero_alloc_compat_export_shader_pack_meta_wire(st, mut meta_buf) == wire.SHADER_PACK_META_BYTES
         bs_t_assert_slice_all_zero(meta_buf)
-        st.pass_rt.inner.pack_id = move saved_pid
+        st.pass_rt.pack_id = move saved_pid
 
         let saved_active: Option<u32> = st.active_zip_pack
         st.active_zip_pack = .Some(99u32)
@@ -6304,23 +6328,23 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         st.active_zip_pack = saved_active
 
         // Unlatched gate handle falls back to active_compiled_pack with zero heap allocations.
-        let saved_gh: u64 = st.inner.gpu_lighting_gate_handle
-        st.inner.gpu_lighting_gate_handle = 0u64
+        let saved_gh: u64 = st.gpu_lighting_gate_handle
+        st.gpu_lighting_gate_handle = 0u64
         assert zero_alloc_compat_export_shader_pack_meta_wire(st, mut meta_buf) == wire.SHADER_PACK_META_BYTES
         let .Some(m_comp_fb) = wire.decode_shader_pack_meta_wire(meta_buf) else { assert false; return }
         assert m_comp_fb.water_entity_id == 32000i32
         assert m_comp_fb.lava_entity_id == 10068i32
         assert m_comp_fb.block_rule_count == 4u32
-        st.inner.gpu_lighting_gate_handle = saved_gh
+        st.gpu_lighting_gate_handle = saved_gh
 
         // Switch to MakeUp (10008, clamps 80000 -> 65535 in LUT).
-        assert activate_shaderpack_path_gpu(
+        assert sh_activate_shaderpack_path_gpu(
             mut st,
             "MakeUp",
             "shaderpacks/MakeUp.zip",
             0i32,
-            ShaderPackOptions.new(),
-            CoreUpgradeConfig.default_330(),
+            gpu.ShaderPackOptions.new(),
+            gpu.CoreUpgradeConfig.default_330(),
             320u32,
             180u32,
         ) is .Ok(_)
@@ -6329,19 +6353,19 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         assert m_mu.water_entity_id == 10008i32
         assert m_mu.lava_entity_id == 0i32
         assert m_mu.block_map_epoch > m_comp.block_map_epoch
-        assert bs_rebake_block_entity_lut(mut st)
+        assert gpu.sh_rebake_block_entity_lut(mut st)
         assert zero_alloc_compat_export_block_entity_lut_bytes(st, mut lut_buf) == 10u64
         assert wire.get_u16_le(lut_buf, 2u64) == 10008u16
         assert wire.get_u16_le(lut_buf, 8u64) == 65535u16
 
         // Switch to Bliss (8).
-        assert activate_shaderpack_path_gpu(
+        assert sh_activate_shaderpack_path_gpu(
             mut st,
             "Bliss",
             "shaderpacks/Bliss.zip",
             0i32,
-            ShaderPackOptions.new(),
-            CoreUpgradeConfig.default_330(),
+            gpu.ShaderPackOptions.new(),
+            gpu.CoreUpgradeConfig.default_330(),
             320u32,
             180u32,
         ) is .Ok(_)
@@ -6352,13 +6376,13 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         assert m_bliss.block_map_epoch > m_mu.block_map_epoch
 
         // Pack without block.properties exports 0 for unmapped IDs (never -1) and advances epoch.
-        assert activate_shaderpack_path_gpu(
+        assert sh_activate_shaderpack_path_gpu(
             mut st,
             "NoBlock",
             "shaderpacks/NoBlock.zip",
             0i32,
-            ShaderPackOptions.new(),
-            CoreUpgradeConfig.default_330(),
+            gpu.ShaderPackOptions.new(),
+            gpu.CoreUpgradeConfig.default_330(),
             320u32,
             180u32,
         ) is .Ok(_)
@@ -6370,8 +6394,8 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         assert m_empty.block_map_epoch > m_bliss.block_map_epoch
 
         // Switching to Off zeroes both meta and LUT exports, and reactivating BSL advances epoch.
-        select_pack_logical(mut st, 0u32, true, true)
-        assert !bs_compat_pass_rt_active(st)
+        gpu.select_pack_logical(mut st, 0u32, true, true)
+        assert !gpu.bs_pass_rt_active(st)
         meta_buf = [0xAAu8; 16]
         assert zero_alloc_compat_export_shader_pack_meta_wire(st, mut meta_buf) == wire.SHADER_PACK_META_BYTES
         bs_t_assert_slice_all_zero(meta_buf)
@@ -6379,13 +6403,13 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         assert zero_alloc_compat_export_block_entity_lut_bytes(st, mut lut_buf) == 10u64
         bs_t_assert_slice_all_zero(lut_buf)
 
-        assert activate_shaderpack_path_gpu(
+        assert sh_activate_shaderpack_path_gpu(
             mut st,
             "BSL",
             "shaderpacks/BSL.zip",
             0i32,
-            ShaderPackOptions.new(),
-            CoreUpgradeConfig.default_330(),
+            gpu.ShaderPackOptions.new(),
+            gpu.CoreUpgradeConfig.default_330(),
             320u32,
             180u32,
         ) is .Ok(_)
@@ -6395,12 +6419,12 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         assert m_bsl2.block_map_epoch > m_empty.block_map_epoch
 
         // Clearing the block-state registry empties the LUT.
-        bs_clear_block_state_registry(mut st)
+        gpu.sh_clear_block_state_registry(mut st)
         assert zero_alloc_compat_block_entity_lut_byte_len(st) == 0u64
         assert zero_alloc_compat_export_block_entity_lut_bytes(st, mut lut_buf) == 0u64
-        assert !bs_rebake_block_entity_lut(mut st)
+        assert !gpu.sh_rebake_block_entity_lut(mut st)
 
-        destroy(mut st)
+        gpu.destroy(mut st)
         gpu.destroy_gpu(mut g)
     }
     assert gl_api.mock_gl_is_clean(mock)

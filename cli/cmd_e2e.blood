@@ -136,9 +136,9 @@ pub enum E2eStepKind {
     MetaIdPreserved,
     /// Asserts that the target process exited with the expected code within an optional timeout.
     ProcessExit,
-    /// Asserts an Ender IO conduit bundle state at `[x, y, z]`.
+    /// Asserts a conduit bundle state at `[x, y, z]`.
     ConduitState,
-    /// Asserts an Ender IO capacitor bank cluster merge and break outcome.
+    /// Asserts a capacitor bank cluster merge and break outcome.
     CapbankCluster,
     /// Asserts that a captured-and-released entity is present near a target coordinate.
     EntityRoundtrip,
@@ -9064,32 +9064,22 @@ test "cli_e2e_validate_all_repo_scenarios_and_strict_wiring" {
                 let rc: i32 = cmd_e2e(["e2e", "--dir", DEFAULT_E2E_SCENARIOS_DIR, "--validate", "--json"])
                 let out: str = e2e_test_take(cap)
                 assert rc == 0i32
-                assert out.contains("\"total_scenarios\":8")
-                assert out.contains("\"total_steps\":807")
+                assert out.contains("\"total_scenarios\":5")
+                assert out.contains("\"total_steps\":308")
                 assert out.contains("\"failed\":0")
             }
-            let live_slices: [str; 4] = [
-                "tests/e2e/scenarios/enderio_live_slice.json",
-                "tests/e2e/scenarios/laserio_jei_live_slice.json",
-                "tests/e2e/scenarios/mekanism_live_slice.json",
-                "tests/e2e/scenarios/rs2_live_slice.json",
-            ]
-            let li: u64 = 0u64
-            while li < 4u64 {
-                match fs_read_text(live_slices[li]) {
-                    .Some(raw) => match parse_e2e_scenario_json(raw) {
-                        .Ok(sc) => {
-                            assert sc.forbidden_log_patterns.len() == 4u64
-                            assert sc.forbidden_log_patterns[0u64] == "MC_FONT_NOT_LOADED"
-                            assert sc.forbidden_log_patterns[1u64] == "MC_FONT_MISSING"
-                            assert sc.forbidden_log_patterns[2u64] == "VerifyError"
-                            assert sc.forbidden_log_patterns[3u64] == "WrongMethodTypeException"
-                        },
-                        .Err(_) => assert false,
+            match fs_read_text("tests/e2e/scenarios/laserio_jei_live_slice.json") {
+                .Some(raw) => match parse_e2e_scenario_json(raw) {
+                    .Ok(sc) => {
+                        assert sc.forbidden_log_patterns.len() == 4u64
+                        assert sc.forbidden_log_patterns[0u64] == "MC_FONT_NOT_LOADED"
+                        assert sc.forbidden_log_patterns[1u64] == "MC_FONT_MISSING"
+                        assert sc.forbidden_log_patterns[2u64] == "VerifyError"
+                        assert sc.forbidden_log_patterns[3u64] == "WrongMethodTypeException"
                     },
-                    .None => assert false,
-                }
-                li += 1u64
+                    .Err(_) => assert false,
+                },
+                .None => assert false,
             }
         }
     }

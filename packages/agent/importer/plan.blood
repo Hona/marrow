@@ -27,7 +27,7 @@ pub enum AssetKind {
     Other,
 }
 
-/// Summary report returned by `inspect_archive` and `compile_archive_to_clot`.
+/// Summary report returned by `inspect_archive_with_policy` and `compile_archive_with_policy`.
 pub struct ImportReport {
     /// Total number of Central Directory entries in the archive.
     pub total_entries: u32,
@@ -107,10 +107,9 @@ priv struct ImportPlan {
 }
 
 priv fn is_reserved_root_dir(seg: [u8]) -> bool {
-    if is_denied_global_segment(seg) || is_denied_prefix_segment(seg) {
-        return true
-    }
-    if bytes_eq_ascii_ci(seg, "assets")
+    is_denied_global_segment(seg)
+        || is_denied_prefix_segment(seg)
+        || bytes_eq_ascii_ci(seg, "assets")
         || bytes_eq_ascii_ci(seg, "data")
         || bytes_eq_ascii_ci(seg, "src")
         || bytes_eq_ascii_ci(seg, "common")
@@ -120,26 +119,9 @@ priv fn is_reserved_root_dir(seg: [u8]) -> bool {
         || bytes_eq_ascii_ci(seg, "library")
         || bytes_eq_ascii_ci(seg, "changelog")
         || bytes_eq_ascii_ci(seg, "vanillaserver")
-        || bytes_eq_ascii_ci(seg, "enderio")
-        || bytes_eq_ascii_ci(seg, "endercore")
-        || bytes_eq_ascii_ci(seg, "enderio-modded-conduits")
-        || bytes_eq_ascii_ci(seg, "repackage")
-        || bytes_eq_ascii_ci(seg, "abego")
         || bytes_eq_ascii_ci(seg, "shaders")
         || bytes_eq_ascii_ci(seg, "textures")
         || bytes_eq_ascii_ci(seg, "lang")
-        || bytes_eq_ascii_ci(seg, "ioconfig")
-        || bytes_eq_ascii_ci(seg, "computer_help")
-        || bytes_eq_ascii_ci(seg, "pe_custom_conversions")
-        || bytes_eq_ascii_ci(seg, "patchouli_books")
-        || bytes_eq_ascii_ci(seg, "particles")
-        || bytes_eq_ascii_ci(seg, "advancement")
-        || bytes_eq_ascii_ci(seg, "advancements")
-        || contains_ascii_ci(seg, "ioconfigwidget")
-    {
-        return true
-    }
-    starts_with_ascii_ci(seg, "refinedstorage-")
 }
 
 priv fn first_slash_pos(raw: [u8]) -> Option<u64> {
@@ -155,7 +137,10 @@ priv fn first_slash_pos(raw: [u8]) -> Option<u64> {
 
 /// Detects the byte length (including trailing `/`) of a shared top-level GitHub wrapper
 /// directory prefix across all safe entries in `arch`, or `0` when none applies.
-priv fn detect_wrapper_prefix_len(zip_bytes: [u8], arch: zip.ZipArchive) -> u64 {
+///
+/// A directory that a rule in `policy.denied_prefixes` names is never a wrapper: cutting it
+/// off would hide the file from that rule.
+priv fn detect_wrapper_prefix_len(policy: ImportPolicy, zip_bytes: [u8], arch: zip.ZipArchive) -> u64 {
     let n: u64 = arch.entries.len()
     let has_ref: bool = false
     let ref_idx: u64 = 0u64
@@ -175,7 +160,7 @@ priv fn detect_wrapper_prefix_len(zip_bytes: [u8], arch: zip.ZipArchive) -> u64 
             }
             let seg: [u8] = name[0u64..slash]
             if !has_ref {
-                if is_reserved_root_dir(seg) {
+                if is_reserved_root_dir(seg) || is_denied_wrapper_segment(seg, policy.denied_prefixes.view_of()) {
                     return 0u64
                 }
                 has_ref = true
@@ -551,95 +536,12 @@ priv fn finalize_import_plan(
 }
 
 priv fn plan_open_archive(
-    kind: UpstreamKind,
-    zip_bytes: [u8],
-    arch: zip.ZipArchive,
-) -> ImportPlan {
-    let n: u64 = arch.entries.len()
-    let prefix_len: u64 = detect_wrapper_prefix_len(zip_bytes, arch)
-    let raw_planned: Vec<RawPlanned> = Vec.new<RawPlanned>()
-    let warnings: Vec<str> = Vec.new<str>()
-    let excluded_count: u64 = 0u64
-    let skipped_non_asset: u64 = 0u64
-
-    let i: u64 = 0u64
-    while i < n {
-        let e: zip.ZipEntry = arch.entries[i]
-        let raw_name: [u8] = zip.entry_name(zip_bytes, e)
-        if e.is_symlink {
-            excluded_count += 1u64
-            warnings.push(concat_two("excluded symlink entry: ", sanitize_path_for_warning(raw_name)))
-        } else if !is_safe_import_path(raw_name) {
-            excluded_count += 1u64
-            warnings.push(concat_two("excluded unsafe path entry: ", sanitize_path_for_warning(raw_name)))
-        } else if e.is_dir || raw_name.len() <= prefix_len {
-            skipped_non_asset += 1u64
-        } else {
-            let stripped: [u8] = raw_name[prefix_len..raw_name.len()]
-            match try_slice_to_str(stripped) {
-                .None => {
-                    excluded_count += 1u64
-                    warnings.push("excluded non-UTF-8 path entry")
-                },
-                .Some(norm_path) => {
-                    let v: PathVerdict = classify_path(kind, norm_path)
-                    append_scanned_entry(
-                        i,
-                        raw_name,
-                        v,
-                        norm_path,
-                        mut raw_planned,
-                        mut excluded_count,
-                        mut skipped_non_asset,
-                    )
-                },
-            }
-        }
-        i += 1u64
-    }
-
-    finalize_import_plan(
-        zip_bytes,
-        arch,
-        raw_planned.view_of(),
-        excluded_count,
-        skipped_non_asset,
-        move warnings,
-    )
-}
-
-priv fn detect_wrapper_prefix_len_with_policy(
-    policy: ImportPolicy,
-    zip_bytes: [u8],
-    arch: zip.ZipArchive,
-) -> u64 {
-    let prefix_len: u64 = detect_wrapper_prefix_len(zip_bytes, arch)
-    if prefix_len <= 1u64 {
-        return 0u64
-    }
-    let rules: [str] = policy.denied_prefixes.view_of()
-    let i: u64 = 0u64
-    while i < arch.entries.len() {
-        let e: zip.ZipEntry = arch.entries[i]
-        let name: [u8] = zip.entry_name(zip_bytes, e)
-        if !e.is_symlink && is_safe_import_path(name) && name.len() >= prefix_len {
-            if is_denied_wrapper_segment(name[0u64..prefix_len - 1u64], rules) {
-                return 0u64
-            }
-            return prefix_len
-        }
-        i += 1u64
-    }
-    0u64
-}
-
-priv fn plan_open_archive_with_policy(
     policy: ImportPolicy,
     zip_bytes: [u8],
     arch: zip.ZipArchive,
 ) -> ImportPlan {
     let n: u64 = arch.entries.len()
-    let prefix_len: u64 = detect_wrapper_prefix_len_with_policy(policy, zip_bytes, arch)
+    let prefix_len: u64 = detect_wrapper_prefix_len(policy, zip_bytes, arch)
     let raw_planned: Vec<RawPlanned> = Vec.new<RawPlanned>()
     let warnings: Vec<str> = Vec.new<str>()
     let excluded_count: u64 = 0u64
@@ -689,16 +591,4 @@ priv fn plan_open_archive_with_policy(
         skipped_non_asset,
         move warnings,
     )
-}
-/// Inspects `zip_bytes` without decompressing any entry payload, stripping an optional
-/// GitHub `<repo>-<sha>/` top-level directory prefix and classifying every entry under `kind`.
-pub fn inspect_archive(
-    kind: UpstreamKind,
-    zip_bytes: [u8],
-    max_entries: u32,
-    max_total_uncomp: u64,
-) -> ImportReport fails { zip.ZipError } {
-    let arch: zip.ZipArchive = zip.open_zip(zip_bytes, max_entries, max_total_uncomp)?
-    let plan: ImportPlan = plan_open_archive(kind, zip_bytes, arch)
-    plan.report
 }

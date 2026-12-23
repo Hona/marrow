@@ -4820,8 +4820,8 @@ public final class VanillaJeiTransferBridgeTest {
         check(!evalConditionsJson("{\"fabric:load_conditions\":[{\"condition\":\"fabric:all_mods_loaded\"}]}"), "fabric conditions rejected");
         check(!evalConditionsJson("{\"neoforge:unknown_directive\":true}"), "unknown top-level loader key rejected");
 
-        check(evalConditionsJson("{\"neoforge:conditions\":[{\"type\":\"neoforge:true\"},{\"type\":\"neoforge:not\",\"value\":{\"type\":\"neoforge:mod_loaded\",\"modid\":\"curios\"}},{\"type\":\"neoforge:or\",\"values\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"ae2\"},{\"type\":\"neoforge:mod_loaded\",\"modid\":\"mekanismgenerators\"}]}]}"), "compound true conditions");
-        check(evalConditionsJson("{\"forge:conditions\":[{\"type\":\"forge:mod_loaded\",\"modid\":\"enderio\"}]}"), "legacy forge condition accepted");
+        check(evalConditionsJson("{\"neoforge:conditions\":[{\"type\":\"neoforge:true\"},{\"type\":\"neoforge:not\",\"value\":{\"type\":\"neoforge:mod_loaded\",\"modid\":\"curios\"}},{\"type\":\"neoforge:or\",\"values\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"ae2\"},{\"type\":\"neoforge:mod_loaded\",\"modid\":\"marrow\"}]}]}"), "compound true conditions");
+        check(evalConditionsJson("{\"forge:conditions\":[{\"type\":\"forge:mod_loaded\",\"modid\":\"minecraft\"}]}"), "legacy forge condition accepted");
     }
 
     private static void testRecipeSynthesizerIngredientsAndRejections() {

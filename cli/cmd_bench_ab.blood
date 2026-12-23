@@ -1,8 +1,10 @@
 namespace cli
 
-// Pure-Blood 3-machine (adais, blade, air) A/B performance-parity runner.
-// Ports `tests/bench/bench_ab.ts` (Sections 4 and 6 of PERF_PARITY_PLAN.md)
+// Pure-Blood 3-machine (adais, blade, air) A/B performance-parity runner
 // across Minecraft 1.21.1 (Arms A-F), 26.1.2 (Arms G-H), and 1.7.10 (Arms I-K).
+//
+// The Marrow arms run whatever pack `--clot` points at, so any mods folder can be
+// compared: `marrow fuse --compile <mods-dir> -o <pack.clot>`.
 //
 // Safety and honesty guarantees:
 //   - Strictly read-only on PrismLauncher and `bench/`.
@@ -16,7 +18,7 @@ namespace cli
 // 1. Constants & protocol defaults
 // ---------------------------------------------------------------------------
 
-/// Canonical receipt schema identifier shared with `PERF_PARITY_PLAN.md` and `vessel_ab_parity.json`.
+/// Canonical `marrow bench-ab` receipt schema identifier.
 pub const BENCH_AB_SCHEMA_VERSION: str = "marrow.ab_receipt/1"
 
 /// Default repository-relative path to the unified Marrow host-core agent JAR.
@@ -129,21 +131,21 @@ pub enum BenchAbArm {
     A,
     /// 1.21.1 standalone Marrow bare loader.
     B,
-    /// 1.21.1 standalone Marrow + Vessel 10-mod perf suite.
+    /// 1.21.1 standalone Marrow + the performance mods in the `--clot` pack.
     C,
     /// 1.21.1 NeoForge + Sodium + ImmediatelyFast + FerriteCore + ModernFix.
     D,
-    /// 1.21.1 standalone Marrow + Vessel + Bloodstream (shaded).
+    /// 1.21.1 standalone Marrow + performance mods + Bloodstream (shaded).
     E,
     /// 1.21.1 NeoForge + 4 perf mods + Iris (shaded).
     F,
-    /// 26.1.2 standalone Marrow + Vessel (ZGC).
+    /// 26.1.2 standalone Marrow + performance mods (ZGC).
     G,
     /// 26.1.2 Fabric + Distantly Optimized perf subset (ZGC).
     H,
     /// 1.7.10 vanilla baseline.
     I,
-    /// 1.7.10 standalone Marrow + Vessel (gated on BLK-009).
+    /// 1.7.10 standalone Marrow + performance mods (gated on BLK-009).
     J,
     /// 1.7.10 GTNH Angelica minimal perf subset.
     K,
@@ -306,7 +308,7 @@ pub struct BenchAbArmSpec {
     pub driver: BenchAbDriver
     /// Whether `native_active` must be `true` on every valid trial.
     pub requires_native_active: bool
-    /// Whether Vessel performance modules are enabled in `marrow.bcfg`.
+    /// Whether performance mods are enabled in `marrow.bcfg` (`marrow.perf.enabled`).
     pub marrow_perf_enabled: bool
     /// Whether Bloodstream shaders are enabled in `marrow.bcfg`.
     pub marrow_bloodstream: bool
@@ -324,8 +326,6 @@ pub struct BenchAbArmSpec {
     pub required_mod_patterns: Vec<BenchAbJarPattern>
     /// Forbidden mod JAR patterns that abort staging when present.
     pub forbidden_mod_patterns: Vec<BenchAbJarPattern>
-    /// Vessel module identifiers active in this arm.
-    pub perf_suite: Vec<str>
     /// Optional blocker ID gating this arm (e.g. `BLK-009` for Arm J).
     pub blocker: Option<str>
     /// Short purpose statement for this arm.
@@ -2026,22 +2026,6 @@ pub fn bench_ab_asset_index(v: BenchAbMcVersion) -> str {
     }
 }
 
-/// Returns the 10-module Vessel performance suite identifiers.
-pub fn bench_ab_vessel_perf_suite() -> Vec<str> {
-    [
-        "ferrite",
-        "dynamicfps",
-        "badopt",
-        "c2me",
-        "perf_terrain",
-        "perf_batch",
-        "hudcache",
-        "entitycull",
-        "perf_startup",
-        "perf_sim",
-    ]
-}
-
 /// Returns the expected lowercase 16-character SHA-256 prefix for a known competitor mod JAR.
 pub fn bench_ab_expected_mod_sha256_prefix(mod_name: str) -> Option<str> {
     if mod_name == "sodium-neoforge-0.6.13+mc1.21.1.jar" { .Some("7acd7af2ef75ec88") }
@@ -2247,7 +2231,6 @@ pub fn bench_ab_arm_spec(arm: BenchAbArm) -> BenchAbArmSpec {
             required_mods: Vec.new<str>()
             required_mod_patterns: Vec.new<BenchAbJarPattern>()
             forbidden_mod_patterns: [bab_pat_prefix("marrow", "marrow"), bab_pat_prefix("bloodstream", "bloodstream")]
-            perf_suite: Vec.new<str>()
             blocker: .None
             purpose: "True zero-mod 1.21.1 vanilla floor (+ bench-probe.jar timer only)."
         },
@@ -2270,15 +2253,14 @@ pub fn bench_ab_arm_spec(arm: BenchAbArm) -> BenchAbArmSpec {
             required_mods: Vec.new<str>()
             required_mod_patterns: Vec.new<BenchAbJarPattern>()
             forbidden_mod_patterns: [bab_pat_prefix("sodium", "sodium"), bab_pat_prefix("bloodstream", "bloodstream")]
-            perf_suite: Vec.new<str>()
             blocker: .None
             purpose: "Proves standalone Marrow loader overhead vs Arm A (target: within <= 2%)."
         },
         .C => BenchAbArmSpec {
             id: BenchAbArm.C
             mc_version: BenchAbMcVersion.V1_21_1
-            label: "Marrow + Vessel"
-            short_label: "Marrow + Vessel"
+            label: "Marrow + perf mods"
+            short_label: "Marrow + perf mods"
             loader: "marrow-standalone"
             gc: BenchAbGcMode.G1
             world: "blood_bench"
@@ -2293,9 +2275,8 @@ pub fn bench_ab_arm_spec(arm: BenchAbArm) -> BenchAbArmSpec {
             required_mods: Vec.new<str>()
             required_mod_patterns: Vec.new<BenchAbJarPattern>()
             forbidden_mod_patterns: [bab_pat_prefix("sodium", "sodium"), bab_pat_prefix("neoforge", "neoforge")]
-            perf_suite: bench_ab_vessel_perf_suite()
             blocker: .None
-            purpose: "Standalone Marrow 1.21.1 + 10-mod Vessel perf suite (target: >= 0.95x Arm D FPS)."
+            purpose: "Standalone Marrow 1.21.1 + the perf mods in --clot (target: >= 0.95x Arm D FPS)."
         },
         .D => BenchAbArmSpec {
             id: BenchAbArm.D
@@ -2316,15 +2297,14 @@ pub fn bench_ab_arm_spec(arm: BenchAbArm) -> BenchAbArmSpec {
             required_mods: bab_neoforge_4_mods()
             required_mod_patterns: Vec.new<BenchAbJarPattern>()
             forbidden_mod_patterns: [bab_pat_prefix("bloodstream", "bloodstream"), bab_pat_prefix("iris", "iris")]
-            perf_suite: Vec.new<str>()
             blocker: .None
             purpose: "Competitor 4-mod 1.21.1 baseline (no Bloodstream, no Iris)."
         },
         .E => BenchAbArmSpec {
             id: BenchAbArm.E
             mc_version: BenchAbMcVersion.V1_21_1
-            label: "Marrow + Vessel + Bloodstream"
-            short_label: "Marrow + Vessel + BS"
+            label: "Marrow + perf mods + Bloodstream"
+            short_label: "Marrow + perf mods + BS"
             loader: "marrow-standalone"
             gc: BenchAbGcMode.G1
             world: "blood_bench"
@@ -2339,9 +2319,8 @@ pub fn bench_ab_arm_spec(arm: BenchAbArm) -> BenchAbArmSpec {
             required_mods: Vec.new<str>()
             required_mod_patterns: Vec.new<BenchAbJarPattern>()
             forbidden_mod_patterns: [bab_pat_prefix("iris", "iris"), bab_pat_prefix("sodium", "sodium")]
-            perf_suite: bench_ab_vessel_perf_suite()
             blocker: .None
-            purpose: "Standalone Marrow 1.21.1 + Vessel + Bloodstream across 3 shader packs (target: >= 1.5x Arm F)."
+            purpose: "Standalone Marrow 1.21.1 + perf mods + Bloodstream across 3 shader packs (target: >= 1.5x Arm F)."
         },
         .F => {
             let mods: Vec<str> = bab_neoforge_4_mods()
@@ -2365,7 +2344,6 @@ pub fn bench_ab_arm_spec(arm: BenchAbArm) -> BenchAbArmSpec {
                 required_mods: move mods
                 required_mod_patterns: Vec.new<BenchAbJarPattern>()
                 forbidden_mod_patterns: [bab_pat_prefix("bloodstream", "bloodstream")]
-                perf_suite: Vec.new<str>()
                 blocker: .None
                 purpose: "Competitor 1.21.1 shaded baseline with Iris 1.8.12 (no Bloodstream)."
             }
@@ -2373,8 +2351,8 @@ pub fn bench_ab_arm_spec(arm: BenchAbArm) -> BenchAbArmSpec {
         .G => BenchAbArmSpec {
             id: BenchAbArm.G
             mc_version: BenchAbMcVersion.V26_1_2
-            label: "Marrow + Vessel"
-            short_label: "Marrow + Vessel"
+            label: "Marrow + perf mods"
+            short_label: "Marrow + perf mods"
             loader: "marrow-standalone"
             gc: BenchAbGcMode.Zgc
             world: "blood_bench_26_1_2"
@@ -2389,9 +2367,8 @@ pub fn bench_ab_arm_spec(arm: BenchAbArm) -> BenchAbArmSpec {
             required_mods: Vec.new<str>()
             required_mod_patterns: Vec.new<BenchAbJarPattern>()
             forbidden_mod_patterns: [bab_pat_prefix("fabric", "fabric"), bab_pat_prefix("sodium", "sodium")]
-            perf_suite: bench_ab_vessel_perf_suite()
             blocker: .None
-            purpose: "Standalone Marrow 26.1.2 + Vessel perf suite baseline (ZGC)."
+            purpose: "Standalone Marrow 26.1.2 + perf mods baseline (ZGC)."
         },
         .H => BenchAbArmSpec {
             id: BenchAbArm.H
@@ -2425,7 +2402,6 @@ pub fn bench_ab_arm_spec(arm: BenchAbArm) -> BenchAbArmSpec {
                 bab_pat_prefix("voicechat", "voicechat"),
                 bab_pat_prefix("continuity", "continuity"),
             ]
-            perf_suite: Vec.new<str>()
             blocker: .None
             purpose: "Competitor 26.1.2 Fabric perf subset (excludes Distant Horizons, Dynamic FPS, voicechat, continuity)."
         },
@@ -2448,15 +2424,14 @@ pub fn bench_ab_arm_spec(arm: BenchAbArm) -> BenchAbArmSpec {
             required_mods: Vec.new<str>()
             required_mod_patterns: Vec.new<BenchAbJarPattern>()
             forbidden_mod_patterns: [bab_pat_prefix("forge", "forge"), bab_pat_prefix("lwjgl3ify", "lwjgl3ify")]
-            perf_suite: Vec.new<str>()
             blocker: .None
             purpose: "True zero-mod 1.7.10 vanilla display-list floor (+ minimal Java 8 bench-probe.jar)."
         },
         .J => BenchAbArmSpec {
             id: BenchAbArm.J
             mc_version: BenchAbMcVersion.V1_7_10
-            label: "Marrow + Vessel"
-            short_label: "Marrow + Vessel"
+            label: "Marrow + perf mods"
+            short_label: "Marrow + perf mods"
             loader: "marrow-standalone"
             gc: BenchAbGcMode.G1
             world: "blood_bench_1_7_10"
@@ -2476,9 +2451,8 @@ pub fn bench_ab_arm_spec(arm: BenchAbArm) -> BenchAbArmSpec {
                 bab_pat_contains("unimixins", "unimixins"),
                 bab_pat_prefix("angelica", "angelica"),
             ]
-            perf_suite: bench_ab_vessel_perf_suite()
             blocker: .Some("BLK-009")
-            purpose: "Standalone Marrow 1.7.10 + Vessel perf suite (zero Forge, zero LWJGL3ify; gated on BLK-009)."
+            purpose: "Standalone Marrow 1.7.10 + perf mods (zero Forge, zero LWJGL3ify; gated on BLK-009)."
         },
         .K => BenchAbArmSpec {
             id: BenchAbArm.K
@@ -2505,7 +2479,6 @@ pub fn bench_ab_arm_spec(arm: BenchAbArm) -> BenchAbArmSpec {
             ]
             required_mod_patterns: [bab_pat_contains("UniMixins 0.3.1", "unimixins")]
             forbidden_mod_patterns: Vec.new<BenchAbJarPattern>()
-            perf_suite: Vec.new<str>()
             blocker: .None
             purpose: "Competitor 1.7.10 GTNH Angelica 2.2.36 minimal perf subset (hudCachingActive=false)."
         },
@@ -3134,7 +3107,7 @@ pub fn bench_ab_resolve_pack_index(pack_name: Option<str>) -> Result<u32, str> {
 
 /// Options for rendering `<gameDir>/config/marrow.bcfg`.
 pub struct BenchAbBcfgOptions {
-    /// Whether Vessel performance modules are enabled.
+    /// Whether performance mods are enabled.
     pub perf_enabled: bool
     /// Whether Bloodstream shaders are enabled.
     pub bloodstream_enabled: bool
@@ -7997,7 +7970,7 @@ pub fn bench_ab_build_initial_receipt(repo_head: str, generated_at: str) -> Benc
         completed_trials: .None
         expected_trials: .None
         notes: [
-            "All metrics are null until measured on idle hardware under the strict Section 4 protocol in site/docs/specs/PERF_PARITY_PLAN.md.",
+            "All metrics are null until measured on idle hardware (marrow bench-ab --check-idle).",
             "Do not populate cells from legacy NeoForge + 4 perf mods receipts (rtx5070ti_fps.json, m4_air_fps.json).",
             "Arm J (standalone Marrow 1.7.10) is gated on BLK-009 (pure vanilla 1.7.10 host without Forge or LWJGL3ify).",
             "On air (fanless Apple M4), enforce >= 180 s cooldown and Nominal thermal pressure between trials.",
@@ -8130,8 +8103,8 @@ pub fn bench_ab_format_summary_markdown(r: BenchAbReceipt, show_all: bool) -> st
     b.push_str("- Protocol: world=`${r.protocol.world}`, camera=`[${fmt_f64_n(r.protocol.cam_x, 1u8)}, ${fmt_f64_n(r.protocol.cam_y, 1u8)}, ${fmt_f64_n(r.protocol.cam_z, 1u8)}, ${fmt_f64_n(r.protocol.cam_yaw, 1u8)}, ${fmt_f64_n(r.protocol.cam_pitch, 1u8)}]`, time=`${r.protocol.world_time_ticks}`, rd=`${r.protocol.render_distance}`, warmup=`${r.protocol.warmup_frames}`, frames=`${r.protocol.measured_frames}` x `${r.protocol.runs_per_cell}` ${order_s}, `ALSOFT_DRIVERS=${r.protocol.audio_driver}`\n\n")
     let grp1: [BenchAbArm; 3] = [BenchAbArm.A, BenchAbArm.D, BenchAbArm.C]
     let grp2: [BenchAbArm; 3] = [BenchAbArm.I, BenchAbArm.K, BenchAbArm.J]
-    bab_summary_render_group(mut b, "Minecraft 1.21.1 (Vanilla vs NeoForge + Sodium vs Marrow + Vessel)", grp1, r.arms, r.host.machine)
-    bab_summary_render_group(mut b, "Minecraft 1.7.10 (Vanilla vs GTNH Angelica vs Marrow + Vessel)", grp2, r.arms, r.host.machine)
+    bab_summary_render_group(mut b, "Minecraft 1.21.1 (Vanilla vs NeoForge + Sodium vs Marrow + perf mods)", grp1, r.arms, r.host.machine)
+    bab_summary_render_group(mut b, "Minecraft 1.7.10 (Vanilla vs GTNH Angelica vs Marrow + perf mods)", grp2, r.arms, r.host.machine)
     if show_all {
         let has_extra: bool = false
         let i: u64 = 0u64
@@ -12610,7 +12583,8 @@ priv fn bab_print_usage() needs { std.sys.Stdio } {
     out_line("  --shaderpacks-dir <dir>       override shader packs directory")
     out_line("  --java <path>                 override Java executable path")
     out_line("  --dll <path>                  override native Marrow library (marrow.dll/libmarrow.dylib)")
-    out_line("  --clot <path>                 override fused .clot pack path for Marrow arms")
+    out_line("  --clot <path>                 .clot pack for Marrow arms (default: dist/pack.clot);")
+    out_line("                                `marrow fuse` packs any mods folder into one")
     out_line("  --clot-arm-b <path>           override bare .clot pack path for Arm B only")
     out_line("  --agent-jar <path>            override marrow-agent-core.jar path")
     out_line("  --bridge-jar <path>           override marrow-bridge-core.jar path")

@@ -354,7 +354,7 @@ test "minimal shaderpack resolves fallback and formats" {
         type: "callout",
         tone: "status",
         title: "Build and benchmark status",
-        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `34` targets, `7,670 B`, `c4f3765`), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **41/41** registered `host-core` suites (`cfc5057a`, `0` warnings, `0` unregistered, registering `NativeShaderBridgeTest` `315` checks alongside `ProxyEntityFactoryTest`, `VesselLightSimTest`, `VesselServerAccelTest`, `VesselPerfBenchTest`, the prior 29-entry embedded `PatcherV2Test` golden (`ce20bb5`), `ShaderGbufferBridgeTest`, `ShaderShadowPassDriverTest`, and `VanillaPortBusBridgeTest`; 41 on JDK 25 with **0** `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 41 on JRE 8 when available) across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`), backed by byte-exact `CrossLangWireTest` checks (**952/952** on JDK 25 FFM, forced JNI, and JRE 8) and **2,996** `javap`-verified `MVMAP` entries (`650` `1.7.10` + `1,129` `1.21.1` + `1,217` `26.1.2`, `413,273 B` total, `0` JAR errors, `412b72bb`). Full 3-trial idle `bench-ab` runs across all three machines are still in progress, so no FPS or RSS numbers are published yet.",
+        text: "`packages/core/patch` (`MCPT1`, `34` targets, `7,670 B`, `c4f3765`), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **41/41** registered `host-core` suites (`cfc5057a`, `0` warnings, `0` unregistered, registering `NativeShaderBridgeTest` `315` checks alongside `ProxyEntityFactoryTest`, `VesselLightSimTest`, `VesselServerAccelTest`, `VesselPerfBenchTest`, the prior 29-entry embedded `PatcherV2Test` golden (`ce20bb5`), `ShaderGbufferBridgeTest`, `ShaderShadowPassDriverTest`, and `VanillaPortBusBridgeTest`; 41 on JDK 25 with **0** `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 41 on JRE 8 when available) across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`), backed by byte-exact `CrossLangWireTest` checks (**952/952** on JDK 25 FFM, forced JNI, and JRE 8) and **2,996** `javap`-verified `MVMAP` entries (`650` `1.7.10` + `1,129` `1.21.1` + `1,217` `26.1.2`, `413,273 B` total, `0` JAR errors, `412b72bb`). Full 3-trial idle `bench-ab` runs across all three machines are still in progress, so no FPS or RSS numbers are published yet.",
       },
       {
         type: "h2",
@@ -532,7 +532,7 @@ pub fn demo_mvmap() -> Vec<u8> fails { mappings.MvmapError } {
           },
           {
             title: "Pack 8x4x8 regions into shared VBO/EBO arenas",
-            text: "`chunk.RegionOriginTable` and `perf_terrain.RegionArena` group `256` chunk sections (`8x4x8`) into one contiguous region arena with `3 passes x 7 facing buckets = 21` `RegionBucketDraw` slices per slot. The `TerrainRegionArena` `#version 330 core` vertex shader (`packages/engine/gpu/shaders3d.blood`) pulls each section's origin by slot index instead of issuing per-section uniform updates.",
+            text: "`chunk.RegionOriginTable` and `gpu.TerrainRegionArena` group `256` chunk sections (`8x4x8`) into one contiguous region arena with `3 passes x 7 facing buckets = 21` `RegionBucketDraw` slices per slot. The `TerrainRegionArena` `#version 330 core` vertex shader (`packages/engine/gpu/shaders3d.blood`) pulls each section's origin by slot index instead of issuing per-section uniform updates.",
           },
           {
             title: "Submit via glMultiDrawElementsBaseVertex or MDI",
@@ -542,52 +542,12 @@ pub fn demo_mvmap() -> Vec<u8> fails { mappings.MvmapError } {
       },
       {
         type: "h2",
-        id: "vessel-modules",
-        text: "5. Vessel's 10 modules and A/B profiles",
+        id: "vessel-mods",
+        text: "5. The performance mods",
       },
       {
         type: "p",
-        text: "`mods/vessel` bundles `10` optimization modules (`VESSEL_MODULES` in `mods/vessel/lib.blood`): `4` verified MIT upstream ports and `6` original clean-room Marrow modules. To keep Tier 6 packages decoupled, `mods/vessel/package.blood` depends only on `bcfg` and `prim`, while `mods/vessel/marrow.blood` declares the 10-module pack bundle in `deps`.",
-      },
-      {
-        type: "table",
-        headers: ["Module ID", "Origin", "Versions", "What it optimizes"],
-        rows: [
-          ["ferrite", "MIT port (FerriteCore)", "`1.21.1`, `26.1.2`", "Block-state `FastMap`, neighbor table, interning, and `VoxelShape` dedup"],
-          ["dynamicfps", "MIT port (Dynamic-FPS)", "`1.7.10`, `1.21.1`, `26.1.2`", "Power-state frame-rate limiting, volume scaling, and idle throttling"],
-          ["badopt", "MIT port (BadOptimizations)", "`1.21.1`, `26.1.2`", "Lightmap, sky-color, sky-angle, and renderer-lookup caching"],
-          ["c2me", "MIT port (C2ME + FlowSched)", "`1.21.1`, `26.1.2`", "Concurrent chunk-gen scheduler and striped radius locks"],
-          ["perf_terrain", "Clean-room Marrow", "`1.21.1`, `26.1.2`", "Terrain frustum/graph occlusion, dirty-section scheduling, and indirect draw batching"],
-          ["perf_batch", "Clean-room Marrow", "`1.21.1`, `26.1.2`", "Draw-call batching, streaming ring-buffer allocation, and GL state-diff elision"],
-          ["hudcache", "Clean-room Marrow", "`1.7.10`, `1.21.1`, `26.1.2`", "Offscreen 2D HUD compositor with dirty-state invalidation and tunable Hz cadence"],
-          ["entitycull", "Clean-room Marrow", "`1.21.1`, `26.1.2`", "Tick-stamped 3D DDA (Amanatides-Woo) entity and block-entity occlusion culler"],
-          ["perf_startup", "Clean-room Marrow", "`1.21.1`, `26.1.2`", "`ResourceLocation` interning, dynamic model cache, and lazy sorted asset index"],
-          ["perf_sim", "Clean-room Marrow", "`1.21.1`, `26.1.2`", "Full-cube AABB voxel sweep collision, chunk-section POI spatial hash, and tick timing wheel"],
-        ],
-      },
-      {
-        type: "p",
-        text: "`vessel.VesselProfile` exposes seven presets via `VesselConfig.for_profile` (serialized with `vessel.encode_config` and `vessel.decode_config`): `.Full`, `.Balanced` (all 10 modules on, 15 FPS unfocused, 20 Hz HUD cache), `.MaxFps` (10 Hz HUD cache, 1 FPS unfocused), `.LowMemory` (disables FBO HUD cache and C2ME workers), `.SafeMode`, `.VanillaParity` (all 10 off as a clean A/B baseline), and `.Custom`. `VesselControlConfig` pairs those profiles with `12` feature toggles (`VESSEL_FEATURE_COUNT = 12`).",
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "vessel_profile.blood",
-        code: `namespace my_bench
-
-import vessel
-
-test "vessel vanilla parity disables all ten modules" {
-    let bal: vessel.VesselConfig = vessel.VesselConfig.for_profile(.Balanced)
-    let base: vessel.VesselConfig = vessel.VesselConfig.for_profile(.VanillaParity)
-
-    assert vessel.VesselConfig.enabled_count(bal) == 10u32
-    assert vessel.VesselConfig.enabled_count(base) == 0u32
-
-    let encoded: str = vessel.encode_config(bal)
-    let roundtrip: vessel.VesselConfig = vessel.decode_config(encoded)
-    assert roundtrip.profile == .Balanced
-}`,
+        text: "Marrow bundles no performance mods. They live in their own repository, [MarrowMC/vessel](https://github.com/MarrowMC/vessel). To measure any mods folder against vanilla or another loader, fuse it with `marrow fuse --compile <mods-dir> -o perf.clot` and pass it to `marrow bench-ab --clot perf.clot`.",
       },
     ],
   },
@@ -602,16 +562,16 @@ test "vessel vanilla parity disables all ten modules" {
     short: "Multi-tier packages",
     readTime: "6 min",
     summary:
-      "How Marrow's 84-package strict DAG (412 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.",
+      "How Marrow's 69-package strict DAG (305 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.",
     blocks: [
       {
         type: "p",
-        text: "Marrow organizes all **84** workspace members declared in `workspace.blood` (**412** dependency edges, **0** cycles, **0** upward deps, **0** refused tests, **0** strict-wiring violations) into **8** numbered tiers (`0` through `7`), enforced by `package_tier` and `find_workspace_dag_violation` in `cli/cmd_new_check.blood`. A strict upward-only graph stops circular imports, keeps OS and GPU symbols out of pure game math, and prevents every package from reinventing endian or hashing helpers.",
+        text: "Marrow organizes all **69** workspace members declared in `workspace.blood` (**305** dependency edges, **0** cycles, **0** upward deps, **0** refused tests, **0** strict-wiring violations) into **8** numbered tiers (`0` through `7`), enforced by `package_tier` and `find_workspace_dag_violation` in `cli/cmd_new_check.blood`. A strict upward-only graph stops circular imports, keeps OS and GPU symbols out of pure game math, and prevents every package from reinventing endian or hashing helpers.",
       },
       {
         type: "h2",
         id: "tiers-map",
-        text: "1. The 84-package tier map (Tier 0 to 7)",
+        text: "1. The 69-package tier map (Tier 0 to 7)",
       },
       {
         type: "table",
@@ -655,9 +615,9 @@ test "vessel vanilla parity disables all ten modules" {
           ],
           [
             "Tier 6",
-            "`23`",
-            "Mods (`17`) and examples (`6`), plus all external mods",
-            "`bloodstream`, `mekanism`, `enderio`, `refinedstorage`, `jei`, `laserio`, `vessel`, `ferrite`, `dynamicfps`, `badopt`, `entitycull`, `hudcache`, `perf_terrain`, `perf_batch`, `perf_startup`, `perf_sim`, `c2me`; examples `vitals`, `optic`, `probe`, `siphon`, `ember`, `showcase`",
+            "`8`",
+            "Mods (`2`) and examples (`6`), plus all external mods",
+            "`bloodstream`, `laserio`; examples `vitals`, `optic`, `probe`, `siphon`, `ember`, `showcase`",
           ],
           [
             "Tier 7",
@@ -712,7 +672,7 @@ marrow check --strict-wiring --json`,
         type: "table",
         headers: ["Verified check", "Result"],
         rows: [
-          ["Workspace DAG", "`84` packages (`Tier 0..7`), `412` edges, `0` cycles, `0` upward deps, `0` strict-wiring violations"],
+          ["Workspace DAG", "`69` packages (`Tier 0..7`), `305` edges, `0` cycles, `0` upward deps, `0` strict-wiring violations"],
           ["Test suite & strict wiring", "`0` refused tests; `0` strict-wiring violations (all 6 legacy harness scripts retired); `8` `marrow prop` suites (`800/800` property checks)"],
           ["Single native CLI", "`41` CLI commands (including `mvmap`, `e2e`, `record`, `mc-driver`, `test-tiers`, `bench-ab`, `bench-all`, `mod-parity`, `capture-site`, `extract-baselines`, `prop`, `parity`, `snapshot`, `sdk install`, `audit-mods`, `gen-200-mods`)"],
           ["OpenGL dispatch & shaders", "`101` `GlDispatch` GL 3.3/4.1 Core ops; `4,096`-slot lazy multi-layer item icon atlas; zero-GL empty `HOOK_HUD_2D`; `1,200/1,200` pass pairs (`2,400/2,400` stages) pass `glslangValidator -l` across 5 packs x 3 dimensions at GLSL 330/410 Core; `100%` of live `gbuffers_*` + `shadow` stages compile and link (`22/22` geometry stages behind opt-in `bloodstream.gbuffers_enabled`; live G-buffer/shadow frame wiring in progress)"],

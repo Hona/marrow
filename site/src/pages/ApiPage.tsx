@@ -34,7 +34,7 @@ const FALLBACK_TIER_META: readonly TierMeta[] = [
   { tier: 3, short: "SDK & GPU", label: "SDK, GPU & World Pipelines", desc: "The 11-service capability-split marrow mod SDK, GPU backend, world mirrors, spatial pools, and worldgen." },
   { tier: 4, short: "UI", label: "Immediate-Mode UI Kernel", desc: "Integer-snapped UI kernel emitting semantic trees for native Minecraft rendering." },
   { tier: 5, short: "Kits & CLI", label: "Widget Kits, Agent & CLI", desc: "Vanilla and studio widget kits, headless automation agent, and the marrow CLI." },
-  { tier: 6, short: "Mods", label: "Standalone Mods & Examples", desc: "First-party mods, clean-room ports, Vessel performance modules, and starter examples." },
+  { tier: 6, short: "Mods", label: "Standalone Mods & Examples", desc: "First-party mods, clean-room ports, and starter examples." },
   { tier: 7, short: "Runtime", label: "Generic Runtime Loader", desc: "Shared native runtime library linked with the vanilla JVM bridge." },
 ];
 

@@ -1,0 +1,965 @@
+namespace runtime
+
+// Tier-3 shader-host interactive right-docked `B` drawer (`bloodstream.drawer`).
+// Renders directly from `RuntimeCore.shader_host: gpu.ShaderHostState` onto `ui.UiContext`
+// with zero Tier-5/Tier-6 mod dependencies, while setting `bloodstream.host_drawer = "1"`
+// when active so a mounted `bloodstream` `.bmod` suppresses its fallback status plate.
+
+priv const RT_DRAWER_WIDTH: f32 = 184.0f32
+priv const RT_HOVER_DWELL_SEC: f32 = 0.120f32
+priv const RT_ROW_HEADER_BUILTINS: u32 = 0xFFFF_FFFEu32
+priv const RT_HOST_DRAWER_CFG_KEY: str = "bloodstream.host_drawer"
+
+priv fn rt_sync_bloodstream_host_drawer_cfg(core: RuntimeCore, mut b: HostBridge) needs { sys.SysC, RtC } {
+    let active: bool = rt_shader_host_active(core) && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
+    let want: str = if active { "1" } else { "0" }
+    let need_set: bool = match b.config.lookup(RT_HOST_DRAWER_CFG_KEY) {
+        .Some(cur) => cur != want,
+        .None => active,
+    }
+    if need_set {
+        b.config.insert(RT_HOST_DRAWER_CFG_KEY.clone(), move want)
+    }
+}
+
+priv fn rt_sync_bloodstream_host_drawer_cfg_locked(core: RuntimeCore, bh: u64) needs { sys.SysC, RtC } {
+    if bh == 0u64 {
+        return
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    rt_sync_bloodstream_host_drawer_cfg(core, mut b)
+    std.hot.box_put<HostBridge>(bh, move b)
+}
+
+priv fn rt_mirror_shader_host_cfg_from_bridge(mut core: RuntimeCore, b: HostBridge) {
+    core.shader_host_last_gbuf_cfg = match b.config.lookup("bloodstream.gbuffers_enabled") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    core.shader_host_last_zip_cfg = match b.config.lookup("bloodstream.zip_pack") {
+        .Some(v) => if rt_is_valid_zip_pack_cfg(v) { v.trim().clone() } else { core.shader_host_last_zip_cfg.clone() },
+        .None => "",
+    }
+    core.shader_host_last_pack_cfg = match b.config.lookup("bloodstream.pack") {
+        .Some(v) if v.trim().len() > 0u64 => v.trim().clone(),
+        _ => match b.config.lookup("pack") {
+            .Some(v) => v.trim().clone(),
+            .None => "",
+        },
+    }
+}
+
+priv fn rt_drawer_rect_is_finite(r: marrow.Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+}
+
+priv fn rt_drawer_knob_changed(a: f32, b: f32) -> bool {
+    std.f32.is_finite(a) && (!std.f32.is_finite(b) || std.f32.abs(a - b) > 0.0001f32)
+}
+
+priv fn rt_drawer_persist_pack_cfg(idx: u32, instant: bool) needs { marrow.Host } {
+    let kind: gpu.PackSourceKind = if idx == 0u32 { .Off } else { .BuiltinLdrPreset }
+    marrow.Host.set_cfg("bloodstream.pack", "${idx}")
+    marrow.Host.set_cfg("bloodstream.source_kind", gpu.pack_source_kind_label(kind))
+    marrow.Host.set_cfg("bloodstream.zip_pack", "")
+    marrow.Host.set_cfg("bloodstream.pack_instant", if instant { "true" } else { "false" })
+}
+
+priv fn rt_drawer_persist_zip_cfg(st: gpu.ShaderHostState, zidx: u32) needs { marrow.Host } {
+    let zid: str = if zidx.to_u64() < st.zip_packs.len() { st.zip_packs[zidx.to_u64()].id.clone() } else { "" }
+    marrow.Host.set_cfg("bloodstream.pack", "0")
+    marrow.Host.set_cfg("bloodstream.source_kind", gpu.pack_source_kind_label(.ExternalZipPack))
+    marrow.Host.set_cfg("bloodstream.zip_pack", zid)
+    marrow.Host.set_cfg("bloodstream.zip_profile", st.zip_options.profile)
+    marrow.Host.set_cfg("bloodstream.gbuffers_enabled", if st.pass_rt.gbuffers_enabled { "true" } else { "false" })
+}
+
+priv fn rt_drawer_persist_knob_cfg(name: str, val: f32) needs { marrow.Host } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    gpu.push_f32_fixed4(mut b, val)
+    marrow.Host.set_cfg("bloodstream.knob.${name}", std.text.from_utf8_lossy(b.view_of()))
+}
+
+priv fn rt_drawer_sync_host_lighting_cfg(mut st: gpu.ShaderHostState) needs { marrow.Host } {
+    gpu.bs_refresh_lighting_flags(mut st)
+    if st.cached_old_lighting_disabled != st.host_old_lighting_disabled {
+        st.host_old_lighting_disabled = st.cached_old_lighting_disabled
+        marrow.Host.set_cfg(
+            "bloodstream.old_lighting_disabled",
+            if st.cached_old_lighting_disabled { "1" } else { "0" },
+        )
+    }
+    if st.cached_separate_ao != st.host_separate_ao {
+        st.host_separate_ao = st.cached_separate_ao
+        marrow.Host.set_cfg(
+            "bloodstream.separate_ao",
+            if st.cached_separate_ao { "1" } else { "0" },
+        )
+    }
+}
+
+priv fn rt_shader_drawer_dismiss(mut st: gpu.ShaderHostState, grab_cursor: bool) needs { marrow.Host } {
+    if !st.drawer_open {
+        return
+    }
+    st.drawer_open = false
+    st.scroll_offset = 0i32
+    gpu.clear_hover_and_revert(mut st)
+    rt_drawer_sync_host_lighting_cfg(mut st)
+    if grab_cursor {
+        marrow.Host.cursor(true)
+    }
+}
+
+priv fn rt_shader_drawer_tick_keys(
+    mut st: gpu.ShaderHostState,
+    allow_open: bool,
+    allow_b_close: bool,
+    now_ns: u64,
+) needs { marrow.Host } {
+    let toggled_b: bool = false
+    if marrow.Host.tapped(marrow.KEY_B) {
+        let can_toggle: bool = if st.drawer_open { allow_b_close } else { allow_open }
+        if can_toggle {
+            st.drawer_open = !st.drawer_open
+            st.scroll_offset = 0i32
+            if st.drawer_open {
+                if gpu.bs_as_can_rescan(st, now_ns) {
+                    st.pending_shaderpacks_scan = true
+                    st.last_scan_time_ns = now_ns
+                    st.last_scan_elapsed_sec = 0.0f32
+                }
+            } else {
+                gpu.clear_hover_and_revert(mut st)
+                rt_drawer_sync_host_lighting_cfg(mut st)
+            }
+            marrow.Host.cursor(!st.drawer_open)
+            toggled_b = true
+        }
+    }
+    if !toggled_b && st.drawer_open && marrow.Host.tapped(marrow.KEY_ESCAPE) {
+        rt_shader_drawer_dismiss(mut st, true)
+    }
+}
+
+priv fn rt_drawer_zip_has_any_empty_or_dup(st: gpu.ShaderHostState) -> bool {
+    let n: u64 = st.zip_packs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let a: str = st.zip_packs[i].id.trim()
+        if a.is_empty() {
+            return true
+        }
+        let j: u64 = i + 1u64
+        while j < n {
+            if st.zip_packs[j].id.trim() == a {
+                return true
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rt_drawer_zip_raw_exists_after(st: gpu.ShaderHostState, after: u64, cand: str) -> bool {
+    let j: u64 = after + 1u64
+    while j < st.zip_packs.len() {
+        if st.zip_packs[j].id.trim() == cand {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+priv fn rt_drawer_zip_row_node_id(st: gpu.ShaderHostState, zidx: u32) -> str {
+    let target: u64 = zidx.to_u64()
+    if target >= st.zip_packs.len() {
+        return "bloodstream.pack.zip.slot-${target}"
+    }
+    let raw: str = st.zip_packs[target].id.trim()
+    if !raw.is_empty() && !rt_drawer_zip_has_any_empty_or_dup(st) {
+        return "bloodstream.pack.zip.${raw}"
+    }
+    let assigned: Vec<str> = Vec.with_capacity<str>(target + 1u64)
+    let i: u64 = 0u64
+    while i <= target {
+        let ri: str = st.zip_packs[i].id.trim()
+        let base: str = if ri.is_empty() { "slot-${i}" } else { ri.clone() }
+        let cand: str = base.clone()
+        let suffix: u64 = 2u64
+        while gpu.bs_as_str_vec_contains(assigned, cand) || (suffix > 2u64 && rt_drawer_zip_raw_exists_after(st, i, cand)) {
+            cand = "${base}-${suffix}"
+            suffix += 1u64
+        }
+        if i == target {
+            return "bloodstream.pack.zip.${cand}"
+        }
+        assigned.push(move cand)
+        i += 1u64
+    }
+    "bloodstream.pack.zip.slot-${target}"
+}
+
+priv fn rt_drawer_preset_status_text(active_pack: u32, zip_count: u32, query_empty: bool, match_count: i32) -> str {
+    if query_empty {
+        if zip_count == 0u32 {
+            if active_pack == 0u32 {
+                "Off + 30 presets · native LDR"
+            } else {
+                "30 presets · ${gpu.pack_group(active_pack)}"
+            }
+        } else if active_pack == 0u32 {
+            "Off + 30 presets + ${zip_count} zip"
+        } else {
+            "30 presets + ${zip_count} zip · ${gpu.pack_group(active_pack)}"
+        }
+    } else {
+        let noun: str = if zip_count == 0u32 {
+            if match_count == 1i32 { "preset" } else { "presets" }
+        } else if match_count == 1i32 {
+            "pack"
+        } else {
+            "packs"
+        }
+        let suffix: str = if active_pack == 0u32 { "native LDR" } else { gpu.pack_group(active_pack) }
+        "${match_count} ${noun} · ${suffix}"
+    }
+}
+
+priv fn rt_drawer_zip_display_label(meta: gpu.ZipPackMeta) -> str {
+    let leaf: str = gpu.bs_as_leaf_name(meta.path)
+    if meta.name.is_empty() {
+        if !leaf.is_empty() { return leaf }
+        return meta.id.clone()
+    }
+    if !leaf.is_empty() && gpu.has_zip_extension(leaf) && !gpu.has_zip_extension(meta.name) {
+        if meta.name == gpu.display_name_from_path(meta.path) {
+            return leaf
+        }
+    }
+    meta.name.clone()
+}
+
+priv fn rt_drawer_zip_row_lt(st: gpu.ShaderHostState, a: u32, b: u32) -> bool {
+    let la: str = rt_drawer_zip_display_label(st.zip_packs[a.to_u64()])
+    let lb: str = rt_drawer_zip_display_label(st.zip_packs[b.to_u64()])
+    if la != lb {
+        let lt: bool = gpu.bs_as_str_lt_ci(la, lb)
+        let gt: bool = gpu.bs_as_str_lt_ci(lb, la)
+        if lt || gt {
+            return lt
+        }
+    }
+    gpu.bs_as_str_lt_ci(st.zip_packs[a.to_u64()].id, st.zip_packs[b.to_u64()].id)
+}
+
+priv fn rt_drawer_collect_ordered_pack_rows(
+    st: gpu.ShaderHostState,
+    query: str,
+    show_builtin_header: bool,
+) -> (Vec<u32>, i32) {
+    let rows: Vec<u32> = Vec.with_capacity<u32>(gpu.PACK_COUNT.to_u64() + st.zip_packs.len() + 1u64)
+    let match_count: i32 = 0i32
+    if gpu.contains_icase(gpu.pack_name(0u32), query) || gpu.contains_icase(gpu.pack_id(0u32), query) || gpu.contains_icase(gpu.pack_group(0u32), query) {
+        rows.push(0u32)
+        match_count += 1i32
+    }
+    let zip_matches: Vec<u32> = Vec.new<u32>()
+    let zi: u64 = 0u64
+    while zi < st.zip_packs.len() {
+        let m_name: str = st.zip_packs[zi].name.clone()
+        let m_id: str = st.zip_packs[zi].id.clone()
+        let m_leaf: str = gpu.bs_as_leaf_name(st.zip_packs[zi].path)
+        if gpu.contains_icase(m_name, query)
+            || gpu.contains_icase(m_id, query)
+            || gpu.contains_icase(m_leaf, query)
+            || gpu.contains_icase("zip shaderpack", query)
+        {
+            zip_matches.push(zi.to_u32())
+        }
+        zi += 1u64
+    }
+    let si: u64 = 1u64
+    while si < zip_matches.len() {
+        let sj: u64 = si
+        while sj > 0u64 && rt_drawer_zip_row_lt(st, zip_matches[sj], zip_matches[sj - 1u64]) {
+            let tmp: u32 = zip_matches[sj]
+            zip_matches[sj] = zip_matches[sj - 1u64]
+            zip_matches[sj - 1u64] = tmp
+            sj -= 1u64
+        }
+        si += 1u64
+    }
+    let zk: u64 = 0u64
+    while zk < zip_matches.len() {
+        rows.push(gpu.PACK_COUNT + zip_matches[zk])
+        match_count += 1i32
+        zk += 1u64
+    }
+    let builtin_matches: Vec<u32> = Vec.new<u32>()
+    let bi: u32 = 1u32
+    while bi < gpu.PACK_COUNT {
+        if gpu.contains_icase(gpu.pack_name(bi), query) || gpu.contains_icase(gpu.pack_id(bi), query) || gpu.contains_icase(gpu.pack_group(bi), query) {
+            builtin_matches.push(bi)
+        }
+        bi += 1u32
+    }
+    if show_builtin_header && builtin_matches.len() > 0u64 {
+        rows.push(RT_ROW_HEADER_BUILTINS)
+    }
+    let bk: u64 = 0u64
+    while bk < builtin_matches.len() {
+        rows.push(builtin_matches[bk])
+        match_count += 1i32
+        bk += 1u64
+    }
+    (move rows, match_count)
+}
+
+priv fn rt_drawer_compact_pack_label(pidx: u32, max_w: f32, scale: f32) -> str {
+    let full: str = gpu.pack_name(pidx)
+    if ui.measure_text(full, scale) <= max_w {
+        return full.clone()
+    }
+    if pidx == 1u32 {
+        return "Complementary Reimagined"
+    }
+    if pidx == 2u32 {
+        return "Complementary Unbound"
+    }
+    if pidx == 29u32 {
+        return "E-LITE (MakeUp edit)"
+    }
+    full.clone()
+}
+
+priv fn rt_drawer_step_hover_dwell(mut st: gpu.ShaderHostState, hovered_idx: i32, clicked_any: bool) needs { marrow.Host } {
+    if !st.hover_preview || clicked_any {
+        return
+    }
+    if !std.f32.is_finite(st.hover_dwell_sec) || st.hover_dwell_sec < 0.0f32 {
+        st.hover_dwell_sec = 0.0f32
+    }
+    let dt: f32 = marrow.Host.dt()
+    let step_dt: f32 = if dt > 0.0f32 && std.f32.is_finite(dt) { math.clamp_f32(dt, 0.0f32, 10.0f32) } else { 0.0f32 }
+    if hovered_idx >= 0i32 {
+        if hovered_idx == st.hover_pack {
+            st.hover_dwell_sec = math.clamp_f32(st.hover_dwell_sec + step_dt, 0.0f32, 10.0f32)
+        } else {
+            st.hover_pack = hovered_idx
+            st.hover_dwell_sec = step_dt
+        }
+        if st.hover_dwell_sec >= RT_HOVER_DWELL_SEC && hovered_idx != st.last_hover_preview {
+            let target: u32 = hovered_idx.to_u32()
+            st.last_hover_preview = hovered_idx
+            if target != st.active_pack || st.active_zip_pack.is_some() {
+                gpu.select_pack_logical(mut st, target, false, false)
+            }
+        }
+    } else {
+        st.hover_pack = -1i32
+        st.hover_dwell_sec = 0.0f32
+        st.last_hover_preview = -1i32
+    }
+}
+
+priv fn rt_drawer_draw_pack_row(
+    mut ctx: ui.UiContext,
+    id: str,
+    display: str,
+    node_label: str,
+    selected: bool,
+    accent_rgba: u32,
+    r: marrow.Rect,
+    s: f32,
+) -> (bool, bool) {
+    if !rt_drawer_rect_is_finite(r) {
+        return (false, false)
+    }
+    let sr: marrow.Rect = marrow.rect(
+        std.f32.floor(r.x),
+        std.f32.floor(r.y),
+        std.f32.floor(r.w),
+        std.f32.floor(r.h),
+    )
+    let inter: marrow.Interaction = ui.sense(mut ctx, id, marrow.UiRole.Button, node_label, sr)
+    let bw: u8 = if s <= 1.0f32 { 1u8 } else if s >= 255.0f32 { 255u8 } else { s.to_u8() }
+    if selected {
+        ui.rect_fill(mut ctx, sr, 0x363B48FFu32, 0u8)
+        ui.rect_border(mut ctx, sr, 0xC8D0E0FFu32, 0u8, bw)
+        if sr.w > s * 3.0f32 && sr.h > s * 2.0f32 {
+            ui.rect_fill(
+                mut ctx,
+                marrow.rect(sr.x + s, sr.y + s, s * 2.0f32, sr.h - s * 2.0f32),
+                accent_rgba,
+                0u8,
+            )
+        }
+    } else if inter.hovered {
+        ui.rect_fill(mut ctx, sr, 0x252932FFu32, 0u8)
+    }
+
+    let pad_l: f32 = if selected { s * 5.0f32 } else { s * 3.0f32 }
+    let pad_r: f32 = s * 2.0f32
+    let max_label_w: f32 = if sr.w > pad_l + pad_r { sr.w - pad_l - pad_r } else { 0.0f32 }
+    let ty: f32 = sr.y + std.f32.floor((sr.h - ui.FONT_CAP_H * s) * 0.5f32)
+    if display.len() > 0u64 && max_label_w > 0.0f32 {
+        let shown: str = ui.truncate_text(display, max_label_w, s)
+        let col: u32 = if selected {
+            0xFFFFFFFFu32
+        } else if inter.hovered {
+            0xFFFFA0FFu32
+        } else {
+            0xF0F2F5FFu32
+        }
+        ui.draw_text_shadow(mut ctx, shown, sr.x + pad_l, ty, s, col)
+    }
+    (inter.clicked, inter.hovered)
+}
+
+priv fn rt_drawer_render_packs_tab(mut st: gpu.ShaderHostState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
+    if !rt_drawer_rect_is_finite(area) {
+        return
+    }
+    let s: f32 = math.clamp_f32(gpu.pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
+    let x: f32 = area.x
+    let y: f32 = area.y
+    let w: f32 = area.w
+    let search_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 15.0f32 }
+    let search_gap: f32 = 6.0f32 * s
+    let footer_h: f32 = if s >= 2.0f32 { 18.0f32 } else { 11.0f32 }
+    let footer_gap: f32 = 4.0f32 * s
+
+    let prev_search: str = st.search.clone()
+    let zip_count: u32 = gpu.zip_pack_count(st)
+    let placeholder: str = if zip_count == 0u32 { "Search presets..." } else { "Search packs..." }
+    let next_search: str = ui.input_placeholder(
+        mut ctx,
+        "bloodstream.packs.search",
+        st.search,
+        placeholder,
+        marrow.rect(x, y, w, search_h),
+    )
+    st.search = next_search
+    if st.search != prev_search {
+        st.scroll_offset = 0i32
+    }
+    let query: str = st.search.trim()
+
+    let show_hdr: bool = query.is_empty() || zip_count > 0u32
+    let (rows, match_count): (Vec<u32>, i32) = rt_drawer_collect_ordered_pack_rows(st, query, show_hdr)
+    let row_count: i32 = rows.len().to_i32()
+
+    let well_y: f32 = y + search_h + search_gap
+    let chrome_h: f32 = search_h + search_gap + footer_h + footer_gap
+    let well_h: f32 = if area.h > chrome_h + 24.0f32 * s {
+        area.h - chrome_h
+    } else {
+        24.0f32 * s
+    }
+    let well_r: marrow.Rect = marrow.rect(x, well_y, w, well_h)
+    ui.inset_well(mut ctx, well_r)
+
+    let inset_x: f32 = s
+    let inset_y: f32 = s * 2.0f32
+    let sb_w: f32 = s * 8.0f32
+    let inner_x: f32 = x + inset_x
+    let inner_y: f32 = well_y + inset_y
+    let inner_h: f32 = if well_h > inset_y * 2.0f32 { well_h - inset_y * 2.0f32 } else { 0.0f32 }
+    let row_x: f32 = inner_x + s
+    let sb_x: f32 = x + w - inset_x - sb_w
+    let row_w: f32 = if sb_x > row_x + s { sb_x - row_x - s } else { 0.0f32 }
+    let row_h: f32 = 13.0f32 * s
+    let cap_raw: i32 = if std.f32.is_finite(inner_h) && std.f32.is_finite(row_h) && row_h > 0.0f32 { math.clamp_f32(std.f32.floor(inner_h / row_h), 1.0f32, 128.0f32).to_i32() } else { 1i32 }
+    let visible_cap: i32 = if cap_raw < 1i32 { 1i32 } else if cap_raw > 128i32 { 128i32 } else { cap_raw }
+
+    let scroll: f32 = marrow.Host.scroll()
+    if std.f32.is_finite(scroll) {
+        if scroll > 0.01f32 {
+            st.scroll_offset -= 1i32
+        } else if scroll < -0.01f32 {
+            st.scroll_offset += 1i32
+        }
+    }
+    let max_scroll: i32 = if row_count > visible_cap { row_count - visible_cap } else { 0i32 }
+    if st.scroll_offset < 0i32 {
+        st.scroll_offset = 0i32
+    } else if st.scroll_offset > max_scroll {
+        st.scroll_offset = max_scroll
+    }
+
+    ui.scrollbar(mut ctx, marrow.rect(sb_x, well_y + s, sb_w, if well_h > s * 2.0f32 { well_h - s * 2.0f32 } else { 0.0f32 }), st.scroll_offset, visible_cap, row_count)
+
+    let hovered_idx: i32 = -1i32
+    let clicked_any: bool = false
+    let visible: i32 = if row_count - st.scroll_offset < visible_cap {
+        row_count - st.scroll_offset
+    } else {
+        visible_cap
+    }
+
+    let _: u8 = ui.push_clip(mut ctx, marrow.rect(inner_x, inner_y, row_w + s, inner_h))
+    let max_text_w: f32 = if row_w > s * 12.0f32 { row_w - s * 12.0f32 } else { 0.0f32 }
+    let ry: f32 = inner_y
+    let r: i32 = 0i32
+    while r < visible {
+        let entry_idx: u32 = rows[(st.scroll_offset + r).to_u64()]
+        let row_r: marrow.Rect = marrow.rect(row_x, ry, row_w, row_h)
+        if entry_idx == RT_ROW_HEADER_BUILTINS {
+            let hdr_x: f32 = std.f32.floor(row_x + s * 3.0f32)
+            let hdr_y: f32 = std.f32.floor(ry + std.f32.floor((row_h - ui.FONT_CAP_H * s) * 0.5f32))
+            let hdr_txt: str = ui.truncate_text("Built-in shaders (HDR + GI)", max_text_w, s)
+            ui.text(mut ctx, "bloodstream.packs.section.builtins", hdr_txt, hdr_x, hdr_y, 0x8A91A0FFu32)
+            if row_w > s * 4.0f32 {
+                ui.rect_fill(
+                    mut ctx,
+                    marrow.rect(std.f32.floor(row_x + s * 2.0f32), std.f32.floor(ry + row_h - s), std.f32.floor(row_w - s * 4.0f32), s),
+                    0x343844FFu32,
+                    0u8,
+                )
+            }
+        } else if entry_idx < gpu.PACK_COUNT {
+            let is_committed: bool = st.committed_zip_pack.is_none() && entry_idx == st.committed_pack
+            let is_active: bool = st.active_zip_pack.is_none() && entry_idx == st.active_pack
+            let selected: bool = is_committed || is_active
+            let accent: u32 = if is_committed { 0xDC2626FFu32 } else { 0xF2CF76FFu32 }
+            let display: str = rt_drawer_compact_pack_label(entry_idx, max_text_w, s)
+            let full_name: str = gpu.pack_name(entry_idx)
+            let slug: str = gpu.pack_id(entry_idx)
+            let (clicked, hovered): (bool, bool) = rt_drawer_draw_pack_row(
+                mut ctx,
+                "bloodstream.pack.${slug}",
+                display,
+                full_name,
+                selected,
+                accent,
+                row_r,
+                s,
+            )
+            if hovered {
+                hovered_idx = entry_idx.to_i32()
+            }
+            if clicked {
+                gpu.select_pack_logical(mut st, entry_idx, true, false)
+                rt_drawer_persist_pack_cfg(entry_idx, st.transition_mode == gpu.TRANS_INSTANT)
+                st.last_host_zip_cfg = ""
+                st.last_host_pack_cfg = entry_idx.to_i32()
+                st.hover_pack = entry_idx.to_i32()
+                st.hover_dwell_sec = 0.0f32
+                st.last_hover_preview = entry_idx.to_i32()
+                clicked_any = true
+            }
+        } else {
+            let zidx: u32 = entry_idx - gpu.PACK_COUNT
+            let is_committed: bool = st.committed_zip_pack == .Some(zidx)
+            let is_active: bool = st.active_zip_pack == .Some(zidx)
+            let selected: bool = is_committed || is_active
+            let accent: u32 = if is_committed { 0xDC2626FFu32 } else { 0xF2CF76FFu32 }
+            let zlabel: str = rt_drawer_zip_display_label(st.zip_packs[zidx.to_u64()])
+            let ztagged: str = "[ZIP] ${zlabel}"
+            let zslug: str = st.zip_packs[zidx.to_u64()].id.clone()
+            let zrow_id: str = rt_drawer_zip_row_node_id(st, zidx)
+            let (clicked, _hovered): (bool, bool) = rt_drawer_draw_pack_row(
+                mut ctx,
+                zrow_id,
+                ztagged,
+                ztagged,
+                selected,
+                accent,
+                row_r,
+                s,
+            )
+            if clicked {
+                gpu.bs_clear_failed_zip_hash(mut st)
+                let _: bool = gpu.bs_select_zip_pack_dedup(mut st, zidx)
+                gpu.bs_apply_gbuffers_enabled(mut st, true)
+                st.last_host_gbuffers_cfg = 2u8
+                rt_drawer_persist_zip_cfg(st, zidx)
+                st.last_host_zip_cfg = zslug
+                st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
+                st.last_host_pack_cfg = 0i32
+                st.hover_pack = -1i32
+                st.hover_dwell_sec = 0.0f32
+                st.last_hover_preview = -1i32
+                clicked_any = true
+            }
+        }
+        ry += row_h
+        r += 1i32
+    }
+    if visible == 0i32 {
+        let empty_msg: str = if zip_count == 0u32 { "No matching presets" } else { "No matching packs" }
+        ui.text(mut ctx, "bloodstream.packs.empty", empty_msg, row_x + s * 2.0f32, inner_y + s * 3.0f32, 0x7A808EFFu32)
+    }
+    ui.pop_clip(mut ctx)
+
+    rt_drawer_step_hover_dwell(mut st, hovered_idx, clicked_any)
+
+    let status_y: f32 = well_y + well_h + footer_gap + std.f32.floor((footer_h - ui.FONT_CAP_H * s) * 0.5f32)
+    let status_w: f32 = if w > s * 2.0f32 { w - s * 2.0f32 } else { 0.0f32 }
+    if gpu.active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx < zip_count {
+        let ztxt: str = gpu.zip_pack_status_text(st.zip_packs[zidx.to_u64()])
+        ui.text(mut ctx, "bloodstream.packs.status", ui.truncate_text(ztxt, status_w, s), x + s, status_y, 0xB4BAC8FFu32)
+    } else if !st.pending_zip_pack_id.is_empty() {
+        let plabel: str = gpu.bs_as_leaf_name(st.pending_zip_pack_id)
+        let pshown: str = if plabel.is_empty() { st.pending_zip_pack_id.clone() } else { plabel }
+        ui.text(mut ctx, "bloodstream.packs.status", ui.truncate_text("Loading ZIP: ${pshown}", status_w, s), x + s, status_y, 0xB4BAC8FFu32)
+    } else if st.active_pack != st.committed_pack || st.active_zip_pack != st.committed_zip_pack {
+        let preview_txt: str = ui.truncate_text("Preview: ${gpu.pack_name(st.active_pack)}", status_w, s)
+        ui.text(mut ctx, "bloodstream.packs.status", preview_txt, x + s, status_y, 0xF2CF76FFu32)
+    } else if !st.last_pack_error.is_empty() {
+        let err_txt: str = ui.truncate_text("Err: ${st.last_pack_error}", status_w, s)
+        ui.text(mut ctx, "bloodstream.packs.status", err_txt, x + s, status_y, 0xF87171FFu32)
+    } else {
+        let status_txt: str = rt_drawer_preset_status_text(st.active_pack, zip_count, query.is_empty(), match_count)
+        ui.text(mut ctx, "bloodstream.packs.status", ui.truncate_text(status_txt, status_w, s), x + s, status_y, 0xB4BAC8FFu32)
+    }
+}
+
+priv fn rt_drawer_render_zip_options_tab(mut st: gpu.ShaderHostState, zidx: u32, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
+    if !rt_drawer_rect_is_finite(area) {
+        return
+    }
+    let s: f32 = math.clamp_f32(gpu.pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
+    let x: f32 = area.x
+    let y: f32 = area.y + s
+    let w: f32 = area.w
+    let row_h: f32 = 13.0f32 * s
+    let ctrl_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 15.0f32 }
+    let meta: gpu.ZipPackMeta = gpu.clone_zip_pack_meta(st.zip_packs[zidx.to_u64()])
+
+    let hdr: str = ui.truncate_text("External ZIP · ${meta.name}", w, s)
+    ui.text(mut ctx, "bloodstream.zip.header", hdr, x, y + s * 2.0f32, 0xB4BAC8FFu32)
+    y += row_h + s * 2.0f32
+
+    if meta.profiles.len() > 0u64 {
+        let shown_prof: str = if st.zip_options.profile.is_empty() { "Default" } else { st.zip_options.profile.clone() }
+        if ui.button(mut ctx, "bloodstream.zip.profile", "Profile: ${shown_prof}", marrow.rect(x, y, w, ctrl_h)) {
+            let next_p: str = gpu.cycle_pack_profile(meta.profiles.view_of(), st.zip_options.profile)
+            gpu.ShaderPackOptions.set_profile(mut st.zip_options, next_p)
+            st.pending_zip_recompile = true
+            st.dirty_config = true
+            marrow.Host.set_cfg("bloodstream.zip_profile", st.zip_options.profile)
+            st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
+        }
+        y += ctrl_h + s * 2.0f32
+    }
+
+    let cur_ver: u16 = gpu.clamp_target_version(st.zip_target_version)
+    if ui.button(mut ctx, "bloodstream.zip.target", "GLSL: ${cur_ver} core", marrow.rect(x, y, w, ctrl_h)) {
+        st.zip_target_version = if cur_ver == gpu.CORE_GLSL_MACOS_VERSION { gpu.CORE_GLSL_DEFAULT_VERSION } else { gpu.CORE_GLSL_MACOS_VERSION }
+        st.pending_zip_recompile = true
+        st.dirty_config = true
+    }
+    y += ctrl_h + s * 3.0f32
+
+    let views: Vec<gpu.ZipOptionView> = gpu.sh_zip_option_views(st, zidx, 8u64)
+    let shown: u64 = 0u64
+    while shown < views.len() {
+        let v: gpu.ZipOptionView = gpu.ZipOptionView {
+            node_id: views[shown].node_id.clone(),
+            name: views[shown].name.clone(),
+            label: views[shown].label.clone(),
+            is_toggle: views[shown].is_toggle,
+            enabled: views[shown].enabled,
+            value_str: views[shown].value_str.clone(),
+        }
+        if v.is_toggle {
+            let next_on: bool = ui.toggle(mut ctx, v.node_id, v.label, v.enabled, marrow.rect(x, y, w, row_h))
+            if next_on != v.enabled {
+                gpu.sh_apply_zip_option_click(mut st, zidx, v.name, true, next_on)
+            }
+            y += row_h + s * 2.0f32
+        } else {
+            let lbl: str = ui.truncate_text("${v.label}: ${v.value_str}", if w > s * 6.0f32 { w - s * 6.0f32 } else { 0.0f32 }, s)
+            if ui.button(mut ctx, v.node_id, lbl, marrow.rect(x, y, w, ctrl_h)) {
+                gpu.sh_apply_zip_option_click(mut st, zidx, v.name, false, false)
+            }
+            y += ctrl_h + s * 2.0f32
+        }
+        shown += 1u64
+    }
+    if st.pending_zip_recompile {
+        ui.text(mut ctx, "bloodstream.zip.pending", "Pending recompile", x, y + s * 2.0f32, 0xF2CF76FFu32)
+    }
+}
+
+priv fn rt_drawer_render_knobs_tab(mut st: gpu.ShaderHostState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
+    if !rt_drawer_rect_is_finite(area) {
+        return
+    }
+    if gpu.active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+        rt_drawer_render_zip_options_tab(mut st, zidx, mut ctx, area)
+        return
+    }
+    let s: f32 = math.clamp_f32(gpu.pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
+    let x: f32 = area.x
+    let y: f32 = area.y + s
+    let w: f32 = area.w
+    let ctrl_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 15.0f32 }
+    let step: f32 = ctrl_h + s * 3.0f32
+
+    let exp: f32 = ui.slider(mut ctx, "bloodstream.knob.exposure", "Exposure", gpu.clamp_exposure(gpu.pr_sanitize_finite_f32(st.exposure_mul, 1.0f32)), 0.25f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
+    if rt_drawer_knob_changed(exp, st.exposure_mul) { st.exposure_mul = gpu.clamp_exposure(exp); st.dirty_config = true; rt_drawer_persist_knob_cfg("exposure", st.exposure_mul) }
+    y += step
+
+    let bloom: f32 = ui.slider(mut ctx, "bloodstream.knob.bloom", "Bloom", gpu.clamp_bloom(gpu.pr_sanitize_finite_f32(st.bloom_mul, 1.0f32)), 0.0f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
+    if rt_drawer_knob_changed(bloom, st.bloom_mul) { st.bloom_mul = gpu.clamp_bloom(bloom); st.dirty_config = true; rt_drawer_persist_knob_cfg("bloom", st.bloom_mul) }
+    y += step
+
+    let sat: f32 = ui.slider(mut ctx, "bloodstream.knob.saturation", "Saturation", gpu.clamp_sat(gpu.pr_sanitize_finite_f32(st.sat_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
+    if rt_drawer_knob_changed(sat, st.sat_mul) { st.sat_mul = gpu.clamp_sat(sat); st.dirty_config = true; rt_drawer_persist_knob_cfg("saturation", st.sat_mul) }
+    y += step
+
+    let fog: f32 = ui.slider(mut ctx, "bloodstream.knob.fog", "Fog", gpu.clamp_fog(gpu.pr_sanitize_finite_f32(st.fog_mul, 1.0f32)), 0.0f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
+    if rt_drawer_knob_changed(fog, st.fog_mul) { st.fog_mul = gpu.clamp_fog(fog); st.dirty_config = true; rt_drawer_persist_knob_cfg("fog", st.fog_mul) }
+    y += step
+
+    let clouds: f32 = ui.slider(mut ctx, "bloodstream.knob.clouds", "Clouds", gpu.clamp_clouds(gpu.pr_sanitize_finite_f32(st.clouds_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
+    if rt_drawer_knob_changed(clouds, st.clouds_mul) { st.clouds_mul = gpu.clamp_clouds(clouds); st.dirty_config = true; rt_drawer_persist_knob_cfg("clouds", st.clouds_mul) }
+    y += step
+
+    let ao: f32 = ui.slider(mut ctx, "bloodstream.knob.ao", "AO", gpu.clamp_ao(gpu.pr_sanitize_finite_f32(st.ao_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
+    if rt_drawer_knob_changed(ao, st.ao_mul) { st.ao_mul = gpu.clamp_ao(ao); st.dirty_config = true; rt_drawer_persist_knob_cfg("ao", st.ao_mul) }
+    y += step + s * 3.0f32
+
+    if ui.button(mut ctx, "bloodstream.knob.reset", "Reset Defaults", marrow.rect(x, y, w, ctrl_h)) {
+        st.exposure_mul = 1.0f32
+        st.bloom_mul = 1.0f32
+        st.sat_mul = 1.0f32
+        st.fog_mul = 1.0f32
+        st.clouds_mul = 1.0f32
+        st.ao_mul = 1.0f32
+        st.dirty_config = true
+        rt_drawer_persist_knob_cfg("exposure", 1.0f32)
+        rt_drawer_persist_knob_cfg("bloom", 1.0f32)
+        rt_drawer_persist_knob_cfg("saturation", 1.0f32)
+        rt_drawer_persist_knob_cfg("fog", 1.0f32)
+        rt_drawer_persist_knob_cfg("clouds", 1.0f32)
+        rt_drawer_persist_knob_cfg("ao", 1.0f32)
+    }
+}
+
+priv fn rt_drawer_render_fx_tab(mut st: gpu.ShaderHostState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
+    if !rt_drawer_rect_is_finite(area) {
+        return
+    }
+    let s: f32 = math.clamp_f32(gpu.pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
+    let x: f32 = area.x
+    let y: f32 = area.y + s
+    let w: f32 = area.w
+    let row_h: f32 = 13.0f32 * s
+    let ctrl_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 15.0f32 }
+    let step: f32 = row_h + s * 2.0f32
+
+    let b: bool = ui.toggle(mut ctx, "bloodstream.fx.bloom", "Bloom", st.fx_bloom, marrow.rect(x, y, w, row_h))
+    if b != st.fx_bloom { st.fx_bloom = b; st.dirty_config = true }
+    y += step
+
+    let c: bool = ui.toggle(mut ctx, "bloodstream.fx.clouds", "Clouds", st.fx_clouds, marrow.rect(x, y, w, row_h))
+    if c != st.fx_clouds { st.fx_clouds = c; st.dirty_config = true }
+    y += step
+
+    let gr: bool = ui.toggle(mut ctx, "bloodstream.fx.godrays", "Godrays", st.fx_godrays, marrow.rect(x, y, w, row_h))
+    if gr != st.fx_godrays { st.fx_godrays = gr; st.dirty_config = true }
+    y += step
+
+    let v: bool = ui.toggle(mut ctx, "bloodstream.fx.vignette", "Vignette", st.fx_vignette, marrow.rect(x, y, w, row_h))
+    if v != st.fx_vignette { st.fx_vignette = v; st.dirty_config = true }
+    y += step + s * 2.0f32
+
+    let hp: bool = ui.toggle(mut ctx, "bloodstream.fx.hover_preview", "Hover sweep", st.hover_preview, marrow.rect(x, y, w, row_h))
+    if hp != st.hover_preview {
+        st.hover_preview = hp
+        st.dirty_config = true
+        if !hp { gpu.clear_hover_and_revert(mut st) }
+    }
+    y += step + s * 4.0f32
+
+    let mode_label: str = "Transition: ${gpu.transition_mode_name(st.transition_mode)}"
+    if ui.button(mut ctx, "bloodstream.fx.transition", mode_label, marrow.rect(x, y, w, ctrl_h)) {
+        st.transition_mode = gpu.next_transition_mode(st.transition_mode)
+        st.dirty_config = true
+        rt_drawer_persist_knob_cfg("transition_mode", st.transition_mode.to_f32())
+    }
+    y += ctrl_h + s * 3.0f32
+
+    let ms: f32 = ui.slider(mut ctx, "bloodstream.fx.speed", "Speed (ms)", gpu.clamp_transition_ms(gpu.pr_sanitize_finite_f32(st.transition_ms, 420.0f32)), 150.0f32, 900.0f32, marrow.rect(x, y, w, ctrl_h))
+    if rt_drawer_knob_changed(ms, st.transition_ms) {
+        st.transition_ms = gpu.clamp_transition_ms(ms)
+        st.dirty_config = true
+        rt_drawer_persist_knob_cfg("transition_ms", st.transition_ms)
+    }
+}
+
+priv fn rt_drawer_render_mods_tab(mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
+    if !rt_drawer_rect_is_finite(area) {
+        return
+    }
+    let s: f32 = math.clamp_f32(gpu.pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
+    let x: f32 = std.f32.floor(area.x)
+    let y: f32 = std.f32.floor(area.y + s)
+    let w: f32 = if area.w > 0.0f32 { std.f32.floor(area.w) } else { 0.0f32 }
+    let h: f32 = if area.h > s { std.f32.floor(area.h - s) } else { 0.0f32 }
+    let count: u32 = marrow.Host.mod_count()
+    let summary_full: str = if count == 1u32 { "1 mod loaded" } else { "${count} mods loaded" }
+    let summary_h: f32 = 11.0f32 * s
+    let summary_w: f32 = if w > s * 2.0f32 { w - s * 2.0f32 } else { 0.0f32 }
+    let summary_shown: str = ui.truncate_text(summary_full, summary_w, s)
+    ui.draw_text_shadow(mut ctx, summary_shown, x + s, y, s, 0xA8B0BEFFu32)
+    ui.record_text_node(mut ctx, "bloodstream.mods.summary", summary_full, marrow.rect(x, y, w, summary_h))
+
+    let well_y: f32 = y + summary_h + s * 3.0f32
+    let well_h: f32 = if y + h > well_y + 24.0f32 * s { y + h - well_y } else { 24.0f32 * s }
+    ui.inset_well(mut ctx, marrow.rect(x, well_y, w, well_h))
+
+    let inner_x: f32 = x + s * 4.0f32
+    let inner_y: f32 = well_y + s * 5.0f32
+    let inner_w: f32 = if w > s * 8.0f32 { w - s * 8.0f32 } else { 0.0f32 }
+    let empty_full: str = "No mod inspector embedded"
+    let empty_shown: str = ui.truncate_text(empty_full, inner_w, s)
+    ui.draw_text_shadow(mut ctx, empty_shown, inner_x, inner_y, s, 0x7A808EFFu32)
+    ui.record_text_node(mut ctx, "bloodstream.mods.empty", empty_full, marrow.rect(inner_x, inner_y, inner_w, ui.FONT_LINE_H * s))
+}
+
+priv fn rt_shader_drawer_render_hud_ui(mut st: gpu.ShaderHostState, mut ctx: ui.UiContext) needs { marrow.Host, marrow.Gpu } {
+    let hud_suppressed: bool = bcfg.parse_bool_scalar(marrow.Host.cfg(gpu.HUD_HIDDEN_CFG_KEY, "")) == .Some(true)
+    if !st.drawer_open || hud_suppressed {
+        return
+    }
+    let s: f32 = math.clamp_f32(gpu.pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
+    let vp: (i32, i32) = marrow.Gpu.viewport()
+    let vw: f32 = if ctx.width > 0i32 {
+        ctx.width.to_f32()
+    } else if vp.0 > 0i32 {
+        vp.0.to_f32()
+    } else {
+        gpu.DEFAULT_VIEW_W
+    }
+    let vh: f32 = if ctx.height > 0i32 {
+        ctx.height.to_f32()
+    } else if vp.1 > 0i32 {
+        vp.1.to_f32()
+    } else {
+        gpu.DEFAULT_VIEW_H
+    }
+    let drawer_w: f32 = std.f32.floor(RT_DRAWER_WIDTH * s)
+    let margin: f32 = 5.0f32 * s
+    let bottom_margin: f32 = 14.0f32 * s
+    let min_ph: f32 = 120.0f32 * s
+    let px: f32 = if vw > drawer_w + margin * 2.0f32 {
+        std.f32.floor(vw - drawer_w - margin)
+    } else {
+        margin
+    }
+    let ph: f32 = if vh > min_ph + margin + bottom_margin {
+        std.f32.floor(vh - margin - bottom_margin)
+    } else {
+        min_ph
+    }
+
+    let drawer_r: marrow.Rect = marrow.rect(px, margin, drawer_w, ph)
+    ui.push_layer(mut ctx, ui.LAYER_POPOVER)
+    if !ui.panel(mut ctx, "bloodstream.drawer", "Bloodstream", drawer_r) {
+        ui.pop_layer(mut ctx)
+        st.drawer_open = false
+        st.scroll_offset = 0i32
+        gpu.clear_hover_and_revert(mut st)
+        marrow.Host.cursor(true)
+        return
+    }
+    ui.push_popover_rect(mut ctx, drawer_r)
+    ui.register_exclusion(mut ctx, drawer_r)
+
+    let inner_x: f32 = px + s * 5.0f32
+    let inner_w: f32 = drawer_w - s * 10.0f32
+    let hdr_h: f32 = if s >= 2.0f32 { 38.0f32 } else { 26.0f32 }
+    let tab_y: f32 = margin + hdr_h
+    let tab_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 15.0f32 }
+    let gap: f32 = s
+    let avail: f32 = inner_w - gap * 3.0f32
+    let w0: f32 = std.f32.floor(avail * 0.266f32 + 0.5f32)
+    let w1: f32 = std.f32.floor(avail * 0.273f32 + 0.5f32)
+    let w2: f32 = std.f32.floor(avail * 0.209f32 + 0.5f32)
+    let w3: f32 = avail - w0 - w1 - w2
+    let x0: f32 = inner_x
+    let x1: f32 = x0 + w0 + gap
+    let x2: f32 = x1 + w1 + gap
+    let x3: f32 = x2 + w2 + gap
+
+    let prev_tab: gpu.DrawerTab = st.tab
+    let next_tab: gpu.DrawerTab = st.tab
+
+    if st.tab != gpu.DrawerTab.Packs {
+        if ui.tab(mut ctx, "bloodstream.tab.packs", "Packs", false, marrow.rect(x0, tab_y, w0, tab_h)) {
+            next_tab = gpu.DrawerTab.Packs
+        }
+    }
+    if st.tab != gpu.DrawerTab.Knobs {
+        if ui.tab(mut ctx, "bloodstream.tab.knobs", "Knobs", false, marrow.rect(x1, tab_y, w1, tab_h)) {
+            next_tab = gpu.DrawerTab.Knobs
+        }
+    }
+    if st.tab != gpu.DrawerTab.Fx {
+        if ui.tab(mut ctx, "bloodstream.tab.fx", "FX", false, marrow.rect(x2, tab_y, w2, tab_h)) {
+            next_tab = gpu.DrawerTab.Fx
+        }
+    }
+    if st.tab != gpu.DrawerTab.Mods {
+        if ui.tab(mut ctx, "bloodstream.tab.mods", "Mods", false, marrow.rect(x3, tab_y, w3, tab_h)) {
+            next_tab = gpu.DrawerTab.Mods
+        }
+    }
+
+    let seam_y: f32 = tab_y + tab_h - s
+    let seam_x: f32 = px + s * 4.0f32
+    let seam_w: f32 = drawer_w - s * 8.0f32
+    ui.rect_fill(mut ctx, marrow.rect(seam_x, seam_y, seam_w, s), 0x09090CFFu32, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(seam_x, seam_y + s, seam_w, s), 0x4E5360FFu32, 0u8)
+
+    let active_h: f32 = tab_h + s
+    match st.tab {
+        gpu.DrawerTab.Packs => {
+            if ui.tab(mut ctx, "bloodstream.tab.packs", "Packs", true, marrow.rect(x0, tab_y, w0, active_h)) {
+                next_tab = gpu.DrawerTab.Packs
+            }
+        },
+        gpu.DrawerTab.Knobs => {
+            if ui.tab(mut ctx, "bloodstream.tab.knobs", "Knobs", true, marrow.rect(x1, tab_y, w1, active_h)) {
+                next_tab = gpu.DrawerTab.Knobs
+            }
+        },
+        gpu.DrawerTab.Fx => {
+            if ui.tab(mut ctx, "bloodstream.tab.fx", "FX", true, marrow.rect(x2, tab_y, w2, active_h)) {
+                next_tab = gpu.DrawerTab.Fx
+            }
+        },
+        gpu.DrawerTab.Mods => {
+            if ui.tab(mut ctx, "bloodstream.tab.mods", "Mods", true, marrow.rect(x3, tab_y, w3, active_h)) {
+                next_tab = gpu.DrawerTab.Mods
+            }
+        },
+    }
+    st.tab = next_tab
+    if prev_tab == gpu.DrawerTab.Packs && st.tab != gpu.DrawerTab.Packs {
+        gpu.clear_hover_and_revert(mut st)
+    }
+
+    let content_y: f32 = seam_y + s * 2.0f32 + s * 3.0f32
+    let bottom_pad: f32 = s * 6.0f32
+    let bottom_y: f32 = margin + ph - bottom_pad
+    let min_ch: f32 = 40.0f32 * s
+    let content_h: f32 = if bottom_y > content_y + min_ch { bottom_y - content_y } else { min_ch }
+    let content_area: marrow.Rect = marrow.rect(inner_x, content_y, inner_w, content_h)
+
+    match st.tab {
+        gpu.DrawerTab.Packs => rt_drawer_render_packs_tab(mut st, mut ctx, content_area),
+        gpu.DrawerTab.Knobs => rt_drawer_render_knobs_tab(mut st, mut ctx, content_area),
+        gpu.DrawerTab.Fx => rt_drawer_render_fx_tab(mut st, mut ctx, content_area),
+        gpu.DrawerTab.Mods => rt_drawer_render_mods_tab(mut ctx, content_area),
+    }
+    ui.pop_layer(mut ctx)
+    rt_drawer_sync_host_lighting_cfg(mut st)
+}

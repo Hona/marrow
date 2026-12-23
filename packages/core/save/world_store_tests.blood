@@ -269,8 +269,8 @@ test "mod save ID validation covers charset, bounds, traversal, and Windows devi
         "laserio",
         "jei",
         "bloodstream",
-        "perf_batch",
-        "c2me",
+        "tick_sync",
+        "grid2d",
         "my-mod_2",
         "com0",
     ]

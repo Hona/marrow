@@ -35,7 +35,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  fuse <dir> -o <out.clot> [--compile] [--no-vessel-patches] [opts]  pack or compile mod/pack + assets into .clot\n")
     b.push_str("  inspect <file.clot> [--json]                  mmap, verify BLAKE3-256, print sections/mods\n")
     b.push_str("  mvmap <dump|verify> [opts]                    dump or verify built-in MVMAP v1 mapping tables\n")
-    b.push_str("  import-assets <mod> <zip> -o <out.clot>       import allowed upstream mod assets to .clot\n")
+    b.push_str("  import-assets <mod-dir> <zip> -o <out.clot>   import what the mod's import.bcfg allows to .clot\n")
     b.push_str("  dev <mod-dir> [--game-dir <d>] [--slot 0]     watch, rebuild, and hot-reload via /act\n")
     b.push_str("  install --prism <dir|ver> [--mc <ver>] [--build-pack <mods_dir>]  write PrismLauncher patch (optional fuse)\n")
     b.push_str("  drive <verb> [args...]                        control a running --agent instance\n")
@@ -418,8 +418,7 @@ test "cli_dag_check_repo_tier_table" {
     assert package_tier("agent", false) == .Some(5u32)
     assert package_tier("cli", false) == .Some(5u32)
     assert package_tier("ember", false) == .Some(6u32)
-    assert package_tier("mekanism", false) == .Some(6u32)
-    assert package_tier("vessel", false) == .Some(6u32)
+    assert package_tier("bloodstream", false) == .Some(6u32)
     assert package_tier("runtime", false) == .Some(7u32)
 
     let names: Vec<str> = [
@@ -912,13 +911,6 @@ test "cli_parsers_edge_cases_and_zero_alloc" {
 }
 
 test "cli_import_assets_parsing_and_json" {
-    assert parse_upstream_kind("mekanism") == .Some(importer.UpstreamKind.Mekanism)
-    assert parse_upstream_kind("EnderIO") == .Some(importer.UpstreamKind.EnderIo)
-    assert parse_upstream_kind("refinedstorage") == .Some(importer.UpstreamKind.RefinedStorage)
-    assert parse_upstream_kind("JEI") == .Some(importer.UpstreamKind.Jei)
-    assert parse_upstream_kind("unknown") is .None
-    assert parse_upstream_kind("") is .None
-
     assert import_license_sibling_path("out/mek.clot") == "out/THIRD_PARTY_LICENSES.md"
     assert import_license_sibling_path("mek.clot") == "THIRD_PARTY_LICENSES.md"
 
@@ -939,11 +931,11 @@ test "cli_import_assets_parsing_and_json" {
     // Build a tiny synthetic upstream ZIP and inspect + compile through importer.
     let zw: zip.ZipWriter = zip.ZipWriter.new()
     let add_ok: bool = try {
-        zw.add_file("Mekanism-abc/assets/mekanism/models/item/ingot.json", "{\"parent\":\"item/generated\"}", false)?
-        zw.add_file("Mekanism-abc/assets/mekanism/blockstates/ore.json", "{\"variants\":{}}", false)?
-        zw.add_file("Mekanism-abc/data/mekanism/recipe/smelt.json", "{\"type\":\"smelting\"}", false)?
-        zw.add_file("Mekanism-abc/assets/mekanism/lang/en_us.json", "{\"item.mekanism.ingot\":\"Ingot\"}", false)?
-        zw.add_file("Mekanism-abc/src/main/java/Bad.java", "class Bad {}", false)?
+        zw.add_file("LaserIO-abc/assets/laserio/models/item/ingot.json", "{\"parent\":\"item/generated\"}", false)?
+        zw.add_file("LaserIO-abc/assets/laserio/blockstates/ore.json", "{\"variants\":{}}", false)?
+        zw.add_file("LaserIO-abc/data/laserio/recipe/smelt.json", "{\"type\":\"smelting\"}", false)?
+        zw.add_file("LaserIO-abc/assets/laserio/lang/en_us.json", "{\"item.laserio.ingot\":\"Ingot\"}", false)?
+        zw.add_file("LaserIO-abc/src/main/java/Bad.java", "class Bad {}", false)?
         true
     } catch {
         _ => {
@@ -954,9 +946,10 @@ test "cli_import_assets_parsing_and_json" {
     assert add_ok
     let zbytes: Vec<u8> = zip.ZipWriter.finish(move zw)
 
+    let policy: importer.ImportPolicy = import_test_policy()
     let insp_ok: bool = try {
-        let rep: importer.ImportReport = importer.inspect_archive(
-            importer.UpstreamKind.Mekanism,
+        let rep: importer.ImportReport = importer.inspect_archive_with_policy(
+            policy,
             zbytes.view_of(),
             64u32,
             1_048_576u64,
@@ -976,18 +969,18 @@ test "cli_import_assets_parsing_and_json" {
     assert insp_ok
 
     let comp_json: str = try {
-        let out: importer.ImportOutput = importer.compile_archive_to_clot(
-            importer.UpstreamKind.Mekanism,
+        let out: importer.ImportOutput = importer.compile_archive_with_policy(
+            policy,
+            "",
             zbytes.view_of(),
             256u32,
             64u32,
             1_048_576u64,
         )?
         let b3: str = fmt_hex_bytes(out.clot_bytes.view_of()[32u64..64u64])
-        let prof: importer.UpstreamProfile = importer.upstream_profile(importer.UpstreamKind.Mekanism)
         assert b3.len() == 64u64
-        assert out.license_md.contains("mekanism/Mekanism")
-        format_import_report_json(prof, "import", "out/mek.clot", "out/THIRD_PARTY_LICENSES.md", b3, out.report)
+        assert out.license_md.contains("Direwolf20-MC/LaserIO")
+        format_import_report_json(policy, "", "import", "out/mek.clot", "out/THIRD_PARTY_LICENSES.md", b3, out.report)
     } catch {
         _ => {
             assert false

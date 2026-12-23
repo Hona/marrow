@@ -9,8 +9,8 @@ priv const ATLAS_PNG_DEFLATE_LEVEL: u8 = 4u8
 // values never overflow `u32`/`u64` or emit PNGs beyond `image`'s 64M-pixel decode cap.
 priv const MAX_ATLAS_PAGE_DIM: u32 = 4096u32
 
-/// Compiled output produced by `compile_archive_to_clot`, `compile_archive_to_clot_for_mc`,
-/// `compile_archive_with_policy`, `import_jar_with_compiled_sections`, and `import_multi_jars_with_policy`.
+/// Compiled output produced by `compile_archive_with_policy`, `import_jar_with_compiled_sections`,
+/// and `import_multi_jars_with_policy`.
 pub struct ImportOutput {
     /// Complete BLAKE3-256-verified `.clot` binary image.
     pub clot_bytes: Vec<u8>,
@@ -658,27 +658,6 @@ priv fn synthesize_missing_client_item_defs(entries: [PlannedEntry], mut clot: p
         i += 1u64
     }
     saturating_u32(synthesized)
-}
-
-/// Compiles allowed runtime assets from `zip_bytes` into a deterministic,
-/// BLAKE3-256-verified `.clot` image using the default `upstream_profile(kind)`.
-///
-/// Delegates to `compile_archive_to_clot_for_mc` with `mc_version = ""`.
-pub fn compile_archive_to_clot(
-    kind: UpstreamKind,
-    zip_bytes: [u8],
-    max_atlas_dim: u32,
-    max_entries: u32,
-    max_total_uncomp: u64,
-) -> ImportOutput fails { zip.ZipError } {
-    compile_archive_to_clot_for_mc(
-        kind,
-        "",
-        zip_bytes,
-        max_atlas_dim,
-        max_entries,
-        max_total_uncomp,
-    )?
 }
 
 priv struct CompiledBody {
@@ -1572,19 +1551,16 @@ priv fn resolve_recipe_target_and_bytes(
 priv fn add_tag_entry(
     canon: str,
     data: [u8],
-    soft_optional: bool,
     sort_values: bool,
     mut clot: pack.ClotBuilder,
     stage_datapack: bool,
     mut staged_paths: Vec<str>,
     mut staged_payloads: Vec<Vec<u8>>,
 ) {
-    if soft_optional || is_minecraft_tag_path(canon) {
-        if soften_tag_json_entries(data, sort_values) is .Some(rewritten) {
-            clot.add_asset(canon, rewritten.view_of())
-            record_staged_asset(stage_datapack, canon, rewritten.view_of(), mut staged_paths, mut staged_payloads)
-            return
-        }
+    if soften_tag_json_entries(data, sort_values) is .Some(rewritten) {
+        clot.add_asset(canon, rewritten.view_of())
+        record_staged_asset(stage_datapack, canon, rewritten.view_of(), mut staged_paths, mut staged_payloads)
+        return
     }
     clot.add_asset(canon, data)
     record_staged_asset(stage_datapack, canon, data, mut staged_paths, mut staged_payloads)
@@ -1609,7 +1585,6 @@ priv fn compile_planned_body(
         mod_version,
         synthesize_26_items,
         normalize_recipes_26,
-        true,
         false,
         empty_mods[0u64..0u64],
         zip_bytes,
@@ -1625,7 +1600,6 @@ priv fn compile_planned_body_inner(
     mod_version: str,
     synthesize_26_items: bool,
     normalize_recipes_26: bool,
-    soft_optional_tags: bool,
     stage_datapack: bool,
     extra_loaded_mods: [str],
     zip_bytes: [u8],
@@ -1741,7 +1715,6 @@ priv fn compile_planned_body_inner(
                 add_tag_entry(
                     canon,
                     merged_bytes.view_of(),
-                    soft_optional_tags,
                     false,
                     mut clot,
                     stage_datapack,
@@ -1755,7 +1728,6 @@ priv fn compile_planned_body_inner(
             add_tag_entry(
                 canon,
                 data.view_of(),
-                soft_optional_tags,
                 false,
                 mut clot,
                 stage_datapack,
@@ -1911,124 +1883,6 @@ priv fn finalize_compiled_clot_with_options(
     }
 }
 
-/// Compiles allowed runtime assets from `zip_bytes` for target `mc_version` into a deterministic,
-/// BLAKE3-256-verified `.clot` image along with `THIRD_PARTY_LICENSES.md` and an `ImportReport`.
-///
-/// Resolves the pinned upstream commit SHA and license URL with
-/// `upstream_profile_for_mc(kind, mc_version)` (passing `""` selects the default profile) and
-/// stamps that SHA into both `mods[0].version` in `SECT_MOD_TABLE` and the generated
-/// `THIRD_PARTY_LICENSES.md` embedded in `SECT_ASSET_VFS`.
-///
-/// - Automatically strips an optional GitHub `<repo>-<sha>/` top-level wrapper directory.
-/// - Never decompresses or includes excluded entries; counts them in `report.excluded_count`.
-/// - Merges colliding `lang/*.json` / `*.lang`, `data/<ns>/tags/**/*.json`, and
-///   `data/<ns>/data_maps/**/*.json` files deterministically across source and generated trees.
-/// - Prefers `src/generated/`, `src/generated_resources/`, `src/generated-client/`, and
-///   `src/generated-data/` over `src/main/` for colliding non-mergeable assets (such as
-///   `blockstates/*.json` and `models/*.json`).
-/// - Compiles allowed `en_us.json` (and `en_us.lang`) tables into `.clot` `SECT_LOCALIZATION` (`13`).
-/// - When targeting Minecraft `26.1+`, classifies `data/<ns>/recipe[s]/*.json` via
-///   `datapack.classify_recipe_route`, normalizes vanilla `1.21.1` `{"item"}`/`{"tag"}`
-///   ingredients with `datapack.normalize_recipe_json_121_to_26`, and remaps non-vanilla or
-///   malformed recipes under `data/<ns>/marrow_recipe/` via `datapack.remap_recipe_path_for_marrow`.
-/// - Synthesizes minimal vanilla `26.1` client item definitions (`assets/<ns>/items/<id>.json`)
-///   for each included `assets/<ns>/models/item/<id>.json` when not already present in the VFS,
-///   without altering archive entry reconciliation counts in `ImportReport`.
-/// - Decodes allowed `textures/**/*.png` images: sprites up to `ATLAS_MAX_SPRITE_DIM` (`256x256`)
-///   are stored with their original PNG bytes at their canonical `assets/<ns>/textures/**/*.png`
-///   paths in `SECT_ASSET_VFS` (`4`) and packed into one or more DEFLATE-compressed PNG atlas
-///   pages (`ATLAS_PNG_PATH` or `marrow/atlas_0.png`, `marrow/atlas_1.png`, ...) with
-///   `ATLAS_MANIFEST_PATH`; larger standalone sheets are stored directly as PNGs in `SECT_ASSET_VFS`.
-/// - Stores allowed models, blockstates, recipes, tags, sounds, metadata, and generated
-///   `THIRD_PARTY_LICENSES.md` normalized inside `SECT_ASSET_VFS` (`4`).
-pub fn compile_archive_to_clot_for_mc(
-    kind: UpstreamKind,
-    mc_version: str,
-    zip_bytes: [u8],
-    max_atlas_dim: u32,
-    max_entries: u32,
-    max_total_uncomp: u64,
-) -> ImportOutput fails { zip.ZipError } {
-    compile_archive_to_clot_with_options(
-        kind,
-        mc_version,
-        zip_bytes,
-        max_atlas_dim,
-        max_entries,
-        max_total_uncomp,
-        ImportCompileOptions.defaults(),
-    )?
-}
-
-/// Compiles allowed runtime assets from `zip_bytes` for target `mc_version` using
-/// `upstream_profile_for_mc(kind, mc_version)` and explicit `ImportCompileOptions`.
-pub fn compile_archive_to_clot_with_options(
-    kind: UpstreamKind,
-    mc_version: str,
-    zip_bytes: [u8],
-    max_atlas_dim: u32,
-    max_entries: u32,
-    max_total_uncomp: u64,
-    options: ImportCompileOptions,
-) -> ImportOutput fails { zip.ZipError } {
-    let empty_mods: [str; 0] = []
-    compile_archive_to_clot_with_loaded_mods(
-        kind,
-        mc_version,
-        zip_bytes,
-        max_atlas_dim,
-        max_entries,
-        max_total_uncomp,
-        options,
-        empty_mods[0u64..0u64],
-    )?
-}
-
-/// Compiles allowed runtime assets from `zip_bytes` for target `mc_version` using
-/// `upstream_profile_for_mc(kind, mc_version)`, explicit `ImportCompileOptions`, and
-/// `extra_loaded_mods` treated as loaded for cross-mod recipe conditions.
-pub fn compile_archive_to_clot_with_loaded_mods(
-    kind: UpstreamKind,
-    mc_version: str,
-    zip_bytes: [u8],
-    max_atlas_dim: u32,
-    max_entries: u32,
-    max_total_uncomp: u64,
-    options: ImportCompileOptions,
-    extra_loaded_mods: [str],
-) -> ImportOutput fails { zip.ZipError } {
-    let arch: zip.ZipArchive = zip.open_zip(zip_bytes, max_entries, max_total_uncomp)?
-    let plan: ImportPlan = plan_open_archive(kind, zip_bytes, arch)
-    let profile: UpstreamProfile = upstream_profile_for_mc(kind, mc_version)
-    let body: CompiledBody = compile_planned_body_inner(
-        arch,
-        move plan,
-        profile.id,
-        profile.pinned_sha,
-        true,
-        targets_mc_26_1_plus(mc_version),
-        mc_version.len() > 0u64,
-        options.compile_pack_sections,
-        extra_loaded_mods,
-        zip_bytes,
-        max_atlas_dim,
-        max_total_uncomp,
-    )?
-    let base_license: str = render_third_party_license(
-        profile,
-        body.report.included_total,
-        body.report.excluded_count,
-    )
-    let prefix_len: u64 = detect_wrapper_prefix_len(zip_bytes, arch)
-    let license_md: str = append_single_archive_notices(zip_bytes, arch, prefix_len, move base_license)
-    finalize_compiled_clot_with_options(
-        move body,
-        move license_md,
-        parse_mc_version_code(mc_version),
-        options,
-    )
-}
-
 /// Compiles allowed runtime assets from `zip_bytes` under a declarative `ImportPolicy` with
 /// explicit `ImportCompileOptions`.
 pub fn compile_archive_with_policy_options(
@@ -2053,9 +1907,36 @@ pub fn compile_archive_with_policy_options(
     )?
 }
 
-/// Compiles allowed runtime assets from `zip_bytes` under a declarative `ImportPolicy` with
-/// explicit `ImportCompileOptions` and `extra_loaded_mods` treated as loaded for cross-mod
-/// recipe conditions.
+/// Compiles allowed runtime assets from `zip_bytes` for target `mc_version` into a deterministic,
+/// BLAKE3-256-verified `.clot` image along with `THIRD_PARTY_LICENSES.md` and an `ImportReport`.
+/// `extra_loaded_mods` count as loaded for cross-mod recipe conditions.
+///
+/// Resolves the pinned upstream commit SHA with `policy_sha_for_mc(policy, mc_version)` (passing
+/// `""` selects the default) and stamps that SHA into both `mods[0].version` in `SECT_MOD_TABLE`
+/// and the generated `THIRD_PARTY_LICENSES.md` embedded in `SECT_ASSET_VFS`.
+///
+/// - Automatically strips an optional GitHub `<repo>-<sha>/` top-level wrapper directory.
+/// - Never decompresses or includes excluded entries; counts them in `report.excluded_count`.
+/// - Merges colliding `lang/*.json` / `*.lang`, `data/<ns>/tags/**/*.json`, and
+///   `data/<ns>/data_maps/**/*.json` files deterministically across source and generated trees.
+/// - Prefers `src/generated/`, `src/generated_resources/`, `src/generated-client/`, and
+///   `src/generated-data/` over `src/main/` for colliding non-mergeable assets (such as
+///   `blockstates/*.json` and `models/*.json`).
+/// - Compiles allowed `en_us.json` (and `en_us.lang`) tables into `.clot` `SECT_LOCALIZATION` (`13`).
+/// - When targeting Minecraft `26.1+`, classifies `data/<ns>/recipe[s]/*.json` via
+///   `datapack.classify_recipe_route`, normalizes vanilla `1.21.1` `{"item"}`/`{"tag"}`
+///   ingredients with `datapack.normalize_recipe_json_121_to_26`, and remaps non-vanilla or
+///   malformed recipes under `data/<ns>/marrow_recipe/` via `datapack.remap_recipe_path_for_marrow`.
+/// - Synthesizes minimal vanilla `26.1` client item definitions (`assets/<ns>/items/<id>.json`)
+///   for each included `assets/<ns>/models/item/<id>.json` when not already present in the VFS,
+///   without altering archive entry reconciliation counts in `ImportReport`.
+/// - Decodes allowed `textures/**/*.png` images: sprites up to `ATLAS_MAX_SPRITE_DIM` (`256x256`)
+///   are stored with their original PNG bytes at their canonical `assets/<ns>/textures/**/*.png`
+///   paths in `SECT_ASSET_VFS` (`4`) and packed into one or more DEFLATE-compressed PNG atlas
+///   pages (`ATLAS_PNG_PATH` or `marrow/atlas_0.png`, `marrow/atlas_1.png`, ...) with
+///   `ATLAS_MANIFEST_PATH`; larger standalone sheets are stored directly as PNGs in `SECT_ASSET_VFS`.
+/// - Stores allowed models, blockstates, recipes, tags, sounds, metadata, and generated
+///   `THIRD_PARTY_LICENSES.md` normalized inside `SECT_ASSET_VFS` (`4`).
 pub fn compile_archive_with_policy_and_loaded_mods(
     policy: ImportPolicy,
     mc_version: str,
@@ -2067,7 +1948,7 @@ pub fn compile_archive_with_policy_and_loaded_mods(
     extra_loaded_mods: [str],
 ) -> ImportOutput fails { zip.ZipError } {
     let arch: zip.ZipArchive = zip.open_zip(zip_bytes, max_entries, max_total_uncomp)?
-    let plan: ImportPlan = plan_open_archive_with_policy(policy, zip_bytes, arch)
+    let plan: ImportPlan = plan_open_archive(policy, zip_bytes, arch)
     let resolved_sha: str = policy_sha_for_mc(policy, mc_version)
     let body: CompiledBody = compile_planned_body_inner(
         arch,
@@ -2076,7 +1957,6 @@ pub fn compile_archive_with_policy_and_loaded_mods(
         resolved_sha,
         policy.synthesize_26_items || targets_mc_1_21_4_plus(mc_version),
         policy.normalize_recipes_26 || targets_mc_26_1_plus(mc_version),
-        true,
         options.compile_pack_sections,
         extra_loaded_mods,
         zip_bytes,
@@ -2089,7 +1969,7 @@ pub fn compile_archive_with_policy_and_loaded_mods(
         body.report.included_total,
         body.report.excluded_count,
     )
-    let prefix_len: u64 = detect_wrapper_prefix_len_with_policy(policy, zip_bytes, arch)
+    let prefix_len: u64 = detect_wrapper_prefix_len(policy, zip_bytes, arch)
     let license_md: str = append_single_archive_notices(zip_bytes, arch, prefix_len, move base_license)
     finalize_compiled_clot_with_options(
         move body,
@@ -2270,7 +2150,7 @@ priv fn plan_multi_archives_with_policy(
         let zb: [u8] = archives[orig_idxs[ai]].view_of()
         let arch_n: u64 = archs[ai].entries.len()
         total_entries += arch_n
-        let prefix_len: u64 = detect_wrapper_prefix_len_with_policy(policy, zb, archs[ai])
+        let prefix_len: u64 = detect_wrapper_prefix_len(policy, zb, archs[ai])
         let i: u64 = 0u64
         while i < arch_n {
             let e: zip.ZipEntry = archs[ai].entries[i]
@@ -2477,8 +2357,7 @@ priv fn plan_multi_archives_with_policy(
 }
 
 /// Compiles and merges allowed runtime assets from one or more upstream ZIP or JAR archives
-/// (for example `Mekanism` plus `MekanismGenerators`, or `Ender IO` plus an add-on JAR) under a
-/// single declarative `ImportPolicy` into one deterministic, BLAKE3-256-verified `.clot` image.
+/// (for example a mod plus its add-on JARs) under a single declarative `ImportPolicy` into one deterministic, BLAKE3-256-verified `.clot` image.
 ///
 /// Enforces `max_entries` and `max_total_uncomp` across the aggregate of all input archives.
 /// Each archive strips its own optional single top-level wrapper directory independently.
@@ -2693,7 +2572,6 @@ pub fn import_multi_jars_with_policy_and_loaded_mods(
                 add_tag_entry(
                     canon,
                     merged_bytes.view_of(),
-                    true,
                     sort_merged_arrays,
                     mut clot,
                     stage_datapack,
@@ -2707,7 +2585,6 @@ pub fn import_multi_jars_with_policy_and_loaded_mods(
             add_tag_entry(
                 canon,
                 data.view_of(),
-                true,
                 false,
                 mut clot,
                 stage_datapack,
@@ -2791,7 +2668,7 @@ pub fn import_multi_jars_with_policy_and_loaded_mods(
     let ni: u64 = 0u64
     while ni < archs.len() {
         let n_zb: [u8] = archives[orig_idxs[ni]].view_of()
-        let n_pref: u64 = detect_wrapper_prefix_len_with_policy(policy, n_zb, archs[ni])
+        let n_pref: u64 = detect_wrapper_prefix_len(policy, n_zb, archs[ni])
         collect_archive_notices(n_zb, archs[ni], n_pref, mut notices)
         ni += 1u64
     }

@@ -382,7 +382,7 @@ pub struct ModParityPackCounts {
 pub struct ModParitySelfTestResult {
     /// True when every self-test check succeeded.
     pub ok: bool
-    /// Number of executed parity checks (`>= 153` on the full repository checkout).
+    /// Number of executed parity checks.
     pub checks: u64
     /// Number of cases loaded from `parity_cases.json`.
     pub manifest_cases: u64
@@ -2883,7 +2883,7 @@ priv fn mp_case_list_status(
 }
 
 // ---------------------------------------------------------------------------
-// Offline 153-check self-test (ported from `tests/e2e/mod_parity.ts`)
+// Offline self-test (ported from `tests/e2e/mod_parity.ts`)
 // ---------------------------------------------------------------------------
 
 priv fn mp_make_pattern(w: u32, h: u32) -> image.RgbaImage {
@@ -3076,7 +3076,7 @@ priv fn mp_expect_err_str<T>(r: Result<T, str>, needle: str, label: str, mut che
     }
 }
 
-/// Runs the full offline parity harness self-test (`>= 153` checks on the full checkout).
+/// Runs the full offline parity harness self-test on any case manifest.
 /// Cleans up its temporary scratch directory via `defer`.
 pub fn mod_parity_run_self_test(
     cases_path: str,
@@ -3127,8 +3127,8 @@ pub fn mod_parity_run_self_test(
     if !om_ok || !on_ok || !ot_ok {
         return mp_st_fail(checks, mcases, "manifest defaults.options missing muted keys")
     }
-    if mcases != 29u64 {
-        return mp_st_fail(checks, mcases, "expected 29 manifest cases, got ${mcases}")
+    if mcases == 0u64 {
+        return mp_st_fail(checks, mcases, "manifest has no cases")
     }
     checks += 12u64
 
@@ -3187,44 +3187,6 @@ pub fn mod_parity_run_self_test(
         _ => (),
     }
 
-    let req_ids: [str; 29] = [
-        "vanilla_title_26_1_2", "vanilla_title_1_21_1", "vanilla_hud_26_1_2", "vanilla_hud_1_21_1",
-        "laser_node_3d", "laser_node_3d_angle2", "laser_connector_3d", "laser_connector_adv_3d",
-        "laser_node_gui_north", "laser_card_item_gui", "laser_beams_occluded",
-        "alloy_smelter_3d", "alloy_smelter_gui", "sag_mill_gui", "conduit_bundle_3d",
-        "xp_obelisk_3d", "travel_anchor_3d",
-        "controller_3d", "grid_3d", "grid_gui", "disk_drive_3d", "cable_6way_3d",
-        "enrichment_chamber_3d", "enrichment_chamber_gui", "metallurgic_infuser_gui",
-        "energy_cube_3d", "universal_cable_3d",
-        "jei_overlay_grid", "jei_recipe_lookup_gui",
-    ]
-    let ri: u64 = 0u64
-    while ri < 29u64 {
-        if mp_find_case(manifest.cases.view_of(), req_ids[ri]) is .None {
-            return mp_st_fail(checks, mcases, "manifest missing required case '${req_ids[ri]}'")
-        }
-        ri += 1u64
-    }
-    let c_van: u64 = 0u64
-    let c_las: u64 = 0u64
-    let c_eio: u64 = 0u64
-    let c_rs2: u64 = 0u64
-    let c_mek: u64 = 0u64
-    let c_jei: u64 = 0u64
-    let ci: u64 = 0u64
-    while ci < mcases {
-        let mn: str = manifest.cases[ci].mod_name
-        if mn == "vanilla" { c_van += 1u64 }
-        else if mn == "laserio" { c_las += 1u64 }
-        else if mn == "enderio" { c_eio += 1u64 }
-        else if mn == "refinedstorage" { c_rs2 += 1u64 }
-        else if mn == "mekanism" { c_mek += 1u64 }
-        else if mn == "jei" { c_jei += 1u64 }
-        ci += 1u64
-    }
-    if c_van != 4u64 || c_las != 7u64 || c_eio != 6u64 || c_rs2 != 5u64 || c_mek != 5u64 || c_jei != 2u64 {
-        return mp_st_fail(checks, mcases, "unexpected per-mod case counts")
-    }
     let pre_floor: bool = false
     let pi: u64 = 0u64
     while pi < manifest.preamble.len() {
@@ -3238,7 +3200,7 @@ pub fn mod_parity_run_self_test(
         return mp_st_fail(checks, mcases, "shared preamble missing y=63 arena floor")
     }
 
-    // Per-case invariant checks (29 cases).
+    // Per-case invariant checks. They hold for the manifest of any mod.
     let k: u64 = 0u64
     while k < mcases {
         let c: ModParityCase = manifest.cases[k]
@@ -3252,15 +3214,9 @@ pub fn mod_parity_run_self_test(
         {
             return mp_st_fail(checks, mcases, "${c.id}: missing canonical metadata or steps")
         }
-        let exp_rs: str = if c.reference_mode == "golden" {
-            if c.golden_path.len() > 0u64 { "golden_present" } else { "missing_golden" }
-        } else if c.mod_name == "refinedstorage" {
-            "missing_upstream_jar"
-        } else {
-            "jar_present"
-        }
-        if c.ref_status != exp_rs {
-            return mp_st_fail(checks, mcases, "${c.id}: expected ref_status '${exp_rs}', got '${c.ref_status}'")
+        let golden_rs: str = if c.golden_path.len() > 0u64 { "golden_present" } else { "missing_golden" }
+        if c.reference_mode == "golden" && c.ref_status != golden_rs {
+            return mp_st_fail(checks, mcases, "${c.id}: expected ref_status '${golden_rs}', got '${c.ref_status}'")
         }
         let shot_idx: Option<u64> = .None
         let has_tp: bool = false
@@ -3326,46 +3282,6 @@ pub fn mod_parity_run_self_test(
         checks += 1u64
         k += 1u64
     }
-
-    // Specific Wave 4B & vanilla step invariants.
-    let .Some(i_lc) = mp_find_case(manifest.cases.view_of(), "laser_connector_3d") else { return mp_st_fail(checks, mcases, "missing laser_connector_3d") }
-    let .Some(i_lca) = mp_find_case(manifest.cases.view_of(), "laser_connector_adv_3d") else { return mp_st_fail(checks, mcases, "missing laser_connector_adv_3d") }
-    let .Some(i_a2) = mp_find_case(manifest.cases.view_of(), "laser_node_3d_angle2") else { return mp_st_fail(checks, mcases, "missing laser_node_3d_angle2") }
-    let .Some(i_cab) = mp_find_case(manifest.cases.view_of(), "cable_6way_3d") else { return mp_st_fail(checks, mcases, "missing cable_6way_3d") }
-    let .Some(i_con) = mp_find_case(manifest.cases.view_of(), "conduit_bundle_3d") else { return mp_st_fail(checks, mcases, "missing conduit_bundle_3d") }
-    let .Some(i_lng) = mp_find_case(manifest.cases.view_of(), "laser_node_gui_north") else { return mp_st_fail(checks, mcases, "missing laser_node_gui_north") }
-    let .Some(i_lcg) = mp_find_case(manifest.cases.view_of(), "laser_card_item_gui") else { return mp_st_fail(checks, mcases, "missing laser_card_item_gui") }
-    let .Some(i_jog) = mp_find_case(manifest.cases.view_of(), "jei_overlay_grid") else { return mp_st_fail(checks, mcases, "missing jei_overlay_grid") }
-    let .Some(i_jrg) = mp_find_case(manifest.cases.view_of(), "jei_recipe_lookup_gui") else { return mp_st_fail(checks, mcases, "missing jei_recipe_lookup_gui") }
-    if !mp_case_has_cmd(manifest.cases[i_lc], "laserio:laser_connector[facing=down]")
-        || mp_case_has_cmd(manifest.cases[i_lc], "facing=up")
-        || !mp_case_has_cmd(manifest.cases[i_lca], "laserio:laser_connector_advanced[facing=down]")
-        || mp_case_has_cmd(manifest.cases[i_lca], "facing=up")
-    {
-        return mp_st_fail(checks, mcases, "laser connector facing=down invariant failed")
-    }
-    if !mp_case_has_cmd(manifest.cases[i_a2], "generic.gravity base set 0")
-        || !mp_case_has_cmd(manifest.cases[i_a2], "generic.gravity base set 0.08")
-        || !mp_case_has_cmd(manifest.cases[i_cab], "/setblock 0 63 2 minecraft:grass_block replace")
-        || !mp_case_has_cmd(manifest.cases[i_con], "enderio:item_conduit")
-        || !mp_case_has_cmd(manifest.cases[i_con], "enderio:energy_conduit")
-        || !mp_case_has_cmd(manifest.cases[i_con], "enderio:fluid_conduit")
-        || !mp_case_has_cmd(manifest.cases[i_con], "enderio:redstone_conduit")
-    {
-        return mp_st_fail(checks, mcases, "Wave 4B step invariant failed")
-    }
-    let cr_lng: CropRect = manifest.cases[i_lng].crop
-    let cr_lcg: CropRect = manifest.cases[i_lcg].crop
-    let cr_jog: CropRect = manifest.cases[i_jog].crop
-    let cr_jrg: CropRect = manifest.cases[i_jrg].crop
-    if cr_lng.x != 264u32 || cr_lng.y != 140u32 || cr_lng.w != 552u32 || cr_lng.h != 404u32
-        || cr_lcg.x != 414u32 || cr_lcg.y != 178u32 || cr_lcg.w != 402u32 || cr_lcg.h != 364u32
-        || cr_jog.x != 916u32 || cr_jog.y != 8u32 || cr_jog.w != 356u32 || cr_jog.h != 704u32
-        || cr_jrg.x != 398u32 || cr_jrg.y != 48u32 || cr_jrg.w != 440u32 || cr_jrg.h != 646u32
-    {
-        return mp_st_fail(checks, mcases, "GUI crop rect invariant mismatch")
-    }
-    checks += 26u64
 
     // Scratch workspace for synthetic diff + schema checks.
     let work_dir: str = temp_stage_dir("parity-st", std.sys.Clock.now())

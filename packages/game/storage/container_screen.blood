@@ -1,13 +1,13 @@
 namespace storage
 
 // Canonical authoritative `ContainerScreen` and `SlotGroup` transaction engine shared by
-// all ported mods (`LaserIO`, `JEI`, `RS2`, `Ender IO`, and `Mekanism`).
+// all mods.
 //
 // Reuses `player_inv.blood`'s `MirrorSlot` stack rules and `apply_container_click` solver while
 // adding per-player session scoping, revision and reach gating, `meta_id: u32` preservation,
 // `SlotKind` semantics (`MachineOutput` take-only, `GhostFilter` zero-mass templates),
 // per-slot `max_stack_override` and `allowed_tag_hash` checks, priority-ordered `QuickMoveRule`
-// routing, stateful `QuickCraft` drag-split, atomic JEI `[+]` recipe transfer, and exact
+// routing, stateful `QuickCraft` drag-split, atomic `[+]` recipe transfer, and exact
 // `(item_hash, meta_id)` mass conservation accounting.
 
 /// Squared vanilla container interaction reach (`8.0 * 8.0 = 64.0`) from block center.
@@ -207,7 +207,7 @@ pub struct ContainerSession {
     pub dirty_slots: Vec<u16>
     /// Real item stacks thrown out of the container since the last `ContainerSession.clear_dropped`.
     pub dropped_items: Vec<SlotStack>
-    /// Registered `(item_hash, tag_hash)` pairs used for `allowed_tag_hash` and JEI tag matching.
+    /// Registered `(item_hash, tag_hash)` pairs used for `allowed_tag_hash` and recipe tag matching.
     pub item_tags: Vec<(u64, u64)>
 }
 
@@ -601,7 +601,7 @@ pub fn ContainerSession.add_rule(
     s.rules.push(QuickMoveRule.new(from_group, to_group, priority, reverse))
 }
 
-/// Registers `(item_hash, tag_hash)` membership for `allowed_tag_hash` and JEI tag matching.
+/// Registers `(item_hash, tag_hash)` membership for `allowed_tag_hash` and recipe tag matching.
 pub fn ContainerSession.add_item_tag(mut s: ContainerSession, item_hash: u64, tag_hash: u64) {
     if item_hash == 0u64 || tag_hash == 0u64 {
         return

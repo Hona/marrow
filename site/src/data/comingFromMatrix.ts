@@ -168,7 +168,7 @@ export const COMING_FROM_ECOSYSTEMS: readonly ComingFromEcosystem[] = [
     category: "Rendering & Perf",
     tagline: "Performance & shaders",
     replaces: "Sodium, Iris, FerriteCore, Lithium, ModernFix, shaderpacks",
-    marrowEquivalent: "mods/vessel (10 modules), bloodstream (30 presets), glsl",
+    marrowEquivalent: "bloodstream (30 presets), glsl, Vessel (separate repository)",
     mcEras: "1.21.1 · 26.1.2",
     readMinutes: 6,
     status: "Presets + BSL comp.",
@@ -190,7 +190,7 @@ export const COMING_FROM_ECOSYSTEMS: readonly ComingFromEcosystem[] = [
     category: "Servers & APIs",
     tagline: "Recipe & item viewer",
     replaces: "@JeiPlugin, IRecipeCategory, IGuiContainerHandler",
-    marrowEquivalent: "craft.RecipeIndex, layout.ExclusionSet, mods/jei",
+    marrowEquivalent: "craft.RecipeIndex, layout.ExclusionSet, JEI port (separate repository)",
     mcEras: "1.21.1 · 26.1.2",
     readMinutes: 6,
     status: "In active build",
@@ -455,8 +455,8 @@ export const ROSETTA_CONCEPTS: readonly RosettaConcept[] = [
   {
     from: "Sodium / FerriteCore / Lithium",
     ecosystem: "Sodium & Iris",
-    to: "mods/vessel (10 modules)",
-    pkg: "vessel",
+    to: "Vessel (github.com/MarrowMC/vessel)",
+    pkg: "separate repository",
     slug: "coming-from-sodium-iris",
   },
   // Cloth Config

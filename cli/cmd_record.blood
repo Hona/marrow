@@ -3870,8 +3870,8 @@ test "cli_record_forbidden_log_patterns_parse_and_eval" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, sys.SysC } {
         let ctrl: ControlInfo = ControlInfo { port: 0u32, token: "tok" }
         assert rec_check_forbidden_logs(ctrl, []) is .Ok
-        let all17_path: str = "tests/e2e/scenarios/all17_creative_factory_record.json"
-        if fs_read_text(all17_path) is .Some(src) {
+        let record_path: str = "tests/e2e/scenarios/shaders_showcase_record.json"
+        if fs_read_text(record_path) is .Some(src) {
             match parse_record_scenario_json(src) {
                 .Ok(sc) => {
                     assert sc.forbidden_log_patterns.len() == 3u64

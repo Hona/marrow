@@ -748,12 +748,6 @@ test "bench_ab_receipt_validation_and_cli_smoke" {
         assert validate_bench_receipt(bab_replace_str(comp_json, "\"runs_per_cell\": 1", "\"runs_per_cell\": 3")).len() > 0u64
         assert validate_bench_receipt(bab_replace_str(comp_json, "\"verify_png_written\": true", "\"verify_png_written\": \"yes\"")).len() > 0u64
 
-        // Check committed vessel_ab_parity.json validates cleanly if running from repo root.
-        match fs_read_text("tests/bench/receipts/vessel_ab_parity.json") {
-            .Some(raw) => assert validate_bench_receipt(raw).len() == 0u64,
-            .None => (),
-        }
-
         // Strict-wiring self-check on both new files (0 violations).
         let violations: Vec<WiringViolation> = Vec.new<WiringViolation>()
         match fs_read_text("cli/cmd_bench_ab.blood") {

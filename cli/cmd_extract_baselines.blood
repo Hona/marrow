@@ -2511,7 +2511,7 @@ priv fn eb_build_rtx5070ti(
         .None => eb_obj_new(),
     }
     eb_set_base_meta(mut root, "rtx5070ti_fps", generated_at)
-    eb_obj_set_str(mut root, "status", "legacy_pre_vessel_prototype_placeholder")
+    eb_obj_set_str(mut root, "status", "legacy_prototype_placeholder")
     eb_obj_set_bool(mut root, "comparable_to_iris_deferred_shadows", false)
     eb_obj_set_str(
         mut root,
@@ -2755,7 +2755,7 @@ priv fn eb_build_m4_air(
         .None => eb_obj_new(),
     }
     eb_set_base_meta(mut root, "m4_air_fps", generated_at)
-    eb_obj_set_str(mut root, "status", "legacy_pre_vessel_prototype_placeholder")
+    eb_obj_set_str(mut root, "status", "legacy_prototype_placeholder")
     eb_obj_set_bool(mut root, "comparable_to_iris_deferred_shadows", false)
     eb_obj_set_str(
         mut root,
@@ -3645,7 +3645,7 @@ priv fn eb_build_bundle_sizes(
         .None => eb_obj_new(),
     }
     eb_set_base_meta(mut root, "bundle_sizes", generated_at)
-    eb_obj_set_str(mut root, "status", "legacy_pre_vessel_prototype_placeholder")
+    eb_obj_set_str(mut root, "status", "legacy_prototype_placeholder")
     eb_obj_set_bool(mut root, "comparable_to_iris_deferred_shadows", false)
     eb_obj_set_str(
         mut root,

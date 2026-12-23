@@ -671,17 +671,21 @@ test "RuntimeWorld, RuntimeWorldRead, RuntimeWorldWrite, and RuntimeSave back on
         assert rt_get_block(b_done.sim, 0i32, 6i32, 64i32, 5i32) == 0u32
         rt_commit_live_world_to_core(mut core, mut b_done)
 
-        // Confirm core.dirty_saves (siphon = slot 4) and core.save_blobs contain the blob.
-        assert save.DirtySaveTracker.is_dirty(core.dirty_saves, 4u64)
+        // Confirm core.dirty_saves (dynamically allocated save slot 0) and core.save_blobs contain the blob.
+        let .Some(siphon_slot) = rt_save_find_or_alloc_slot(core.save_blobs, "siphon") else {
+            assert false
+            return
+        }
+        assert save.DirtySaveTracker.is_dirty(core.dirty_saves, siphon_slot.to_u64())
         let sbuf: [u8; 32] = [0u8; 32]
-        assert rt_save_blob_get(core, 4u32, 0xCAFEu64, mut sbuf) == 12i64
+        assert rt_save_blob_get(core, siphon_slot, 0xCAFEu64, mut sbuf) == 12i64
         assert bytes_to_str(sbuf[0u64..12u64]) == "persisted-v2"
         assert rt_world_get_block(core, 0i32, 6i32, 64i32, 5i32) == 456u32
 
         // Flush to disk as <world_dir>/data/marrow/siphon.msav and reload into a fresh core.
         let wdir: str = rt_test_temp_dir("save_roundtrip")
         assert rt_save_world_blobs(mut core, wdir, 6000u64) == 1u32
-        assert !save.DirtySaveTracker.is_dirty(core.dirty_saves, 4u64)
+        assert !save.DirtySaveTracker.is_dirty(core.dirty_saves, siphon_slot.to_u64())
         let msav_path: str = path_join(path_join(wdir, "data/marrow"), "siphon.msav")
         let exists_ok: bool = try {
             std.sys.Fs.exists(msav_path)?
@@ -1302,6 +1306,8 @@ test "msav slot resolution prevents clobbering between dynamic mods and built-in
         assert core.save_blobs.mod_ids[0u64] == "enderio"
 
         let b: HostBridge = HostBridge.new()
+        rt_test_register_dyn_mod(mut b, 0u32, "bloodstream")
+        rt_test_register_dyn_mod(mut b, 4u32, "siphon")
         rt_slot_mod_id_set(mut b, 0u32, "refinedstorage")
         rt_slot_mod_id_set(mut b, 1u32, "mekanism")
         rt_test_register_dyn_mod(mut b, 12u32, "enderio")

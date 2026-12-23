@@ -31,7 +31,7 @@ pub const TEXT_FIELD_BORDER: u32 = 0xA0A0A0FFu32
 /// Vanilla Minecraft `EditBox` focused 1 px border (`#FFFFFFFF` ARGB).
 pub const TEXT_FIELD_BORDER_FOCUSED: u32 = 0xFFFFFFFFu32
 
-/// JEI inventory-highlight mode active golden-yellow 1 px border (`#FFFFFF55` ARGB).
+/// Inventory-highlight mode active golden-yellow 1 px border (`#FFFFFF55` ARGB).
 pub const TEXT_FIELD_BORDER_HIGHLIGHT: u32 = 0xFFFF55FFu32
 
 priv const TEXT_FIELD_DEFAULT_INK: u32 = 0xE0E0E0FFu32
@@ -45,7 +45,7 @@ pub struct TextFieldEntry {
     pub controller: input.TextEditController
     /// Monotonic pool access tick when this entry was last used.
     pub last_used_tick: u64
-    /// When `true`, draws the golden-yellow `#FFFFFF55` JEI inventory-highlight border.
+    /// When `true`, draws the golden-yellow `#FFFFFF55` inventory-highlight border.
     pub highlight: bool
     /// Focused frame counter driving the blinking underscore/pipe caret.
     pub blink_frames: u32
@@ -277,7 +277,7 @@ priv fn tf_existing_or_default_max_chars(st: UiTextFieldState, full_id: str) -> 
     }
 }
 
-/// Enables or disables the golden-yellow JEI inventory-highlight border (`#FFFFFF55`)
+/// Enables or disables the golden-yellow inventory-highlight border (`#FFFFFF55`)
 /// for pooled text field `id` (qualified with `ctx.owner_mod`), preserving any
 /// existing entry's character limit and using `input.TEXT_EDIT_DEFAULT_MAX_CHARS`
 /// only when creating a new entry.
@@ -288,7 +288,7 @@ pub fn text_field_set_highlight(mut ctx: UiContext, id: str, active: bool) {
     ctx.text_fields.entries[idx].highlight = active
 }
 
-/// Returns `true` when the golden-yellow JEI inventory-highlight border is active
+/// Returns `true` when the golden-yellow inventory-highlight border is active
 /// for pooled text field `id` (qualified with `ctx.owner_mod`).
 pub fn text_field_is_highlighted(ctx: UiContext, id: str) -> bool {
     let full_id: str = qualify_id(ctx.owner_mod, id)
@@ -606,7 +606,7 @@ priv fn tf_measure_prefix_px(ctx: UiContext, s: str, byte_end: u64, scale: f32) 
 /// qualified `id` inside `r`.
 ///
 /// Renders a sharp `0 px` recessed black interior (`#FF000000`) with a 1 px `#FFA0A0A0`
-/// border (white `#FFFFFFFF` when focused, or golden-yellow `#FFFFFF55` when JEI
+/// border (white `#FFFFFFFF` when focused, or golden-yellow `#FFFFFF55` when
 /// inventory-highlight mode is active via `text_field_set_highlight` or
 /// `draw_text_field_styled`), clipped horizontal scrolling, selection highlight quad, and
 /// a blinking underscore (at end of text) / pipe (mid-text) caret. Supports right-click
@@ -625,7 +625,7 @@ pub fn draw_text_field(
     draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, false)
 }
 
-/// Variant of `draw_text_field` that activates the golden-yellow `#FFFFFF55` JEI
+/// Variant of `draw_text_field` that activates the golden-yellow `#FFFFFF55`
 /// inventory-highlight border whenever `highlight` is `true` (or when persisted via
 /// `text_field_set_highlight`).
 pub fn draw_text_field_styled(

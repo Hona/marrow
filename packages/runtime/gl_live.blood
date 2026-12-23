@@ -1875,17 +1875,8 @@ priv fn rt_gl_aux_set_shader_frame_published(published: bool) needs { RtC } {
     std.hot.box_put<RtGlAux>(h, move aux)
 }
 
-priv fn rt_gl_aux_is_builtin_shadowed(slot: u32) -> bool needs { RtC } {
-    if slot >= BUILTIN_MOD_COUNT {
-        return false
-    }
-    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
-    if h == 0u64 {
-        return false
-    }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    ((aux.builtin_shadowed_mask.to_u32() >> slot) & 1u32) != 0u32
+priv fn rt_gl_aux_is_builtin_shadowed(_slot: u32) -> bool {
+    false
 }
 
 priv fn rt_gl_aux_has_mapped_meshes() -> bool needs { RtC } {
@@ -5604,7 +5595,7 @@ priv fn rt_gl_aux_hud_hidden_state() -> u8 needs { RtC } {
     }
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     defer std.hot.box_put<HostBridge>(bh, move b)
-    match b.config.lookup(bloodstream.HUD_HIDDEN_CFG_KEY) {
+    match b.config.lookup(gpu.HUD_HIDDEN_CFG_KEY) {
         .Some(raw) => match bcfg.parse_bool_scalar(raw) {
             .Some(true) => 2u8,
             .Some(false) => 1u8,

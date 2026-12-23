@@ -47,14 +47,5 @@ Package {
         Dep { name: "video", caps: [] },
         Dep { name: "bot", caps: [] },
         Dep { name: "agent", caps: [] },
-        Dep { name: "bloodstream", caps: [] },
-        Dep { name: "vitals", caps: [] },
-        Dep { name: "optic", caps: [] },
-        Dep { name: "probe", caps: [] },
-        Dep { name: "siphon", caps: [] },
-        Dep { name: "ember", caps: [] },
-        Dep { name: "kit_vanilla", caps: [] },
-        Dep { name: "showcase", caps: [] },
-        Dep { name: "laserio", caps: [] },
     ]
 }

@@ -37,6 +37,8 @@ pub const BS_SHADER_STATE_WIRE_BYTES: u64 = gpu.BS_SHADER_STATE_WIRE_BYTES
 pub const BS_SHADER_STAGE_TABLE_LEN: u64 = gpu.BS_SHADER_STAGE_TABLE_LEN
 /// `QUERY_SHADER_STATE` byte `1` (`flags`) bit 3: active pack suppresses vanilla clouds.
 pub const BS_SHADER_FLAG_SUPPRESS_CLOUDS: u8 = gpu.BS_SHADER_FLAG_SUPPRESS_CLOUDS
+/// Configuration key hiding the drawer and HUD overlay when Minecraft `hideGui` (`F1`) is active.
+pub const HUD_HIDDEN_CFG_KEY: str = gpu.HUD_HIDDEN_CFG_KEY
 /// Configuration key set to `"1"` by the host runtime when it owns the full interactive `B` drawer
 /// so a dynamic SDK v2 `bloodstream` mod suppresses its compact non-interactive status plate.
 pub const HOST_DRAWER_CFG_KEY: str = "bloodstream.host_drawer"
@@ -392,79 +394,7 @@ pub fn sh_legacy_on_world_post(
     main_color: u32,
     main_depth: u32,
 ) -> u64 needs { gl_api.GlDispatch, std.sys.Fs } {
-    if !gpu.sh_world_post_begin(mut st, mut g) {
-        return g.last_gpu_ns
-    }
-
-    if st.pending_shaderpacks_scan {
-        st.pending_shaderpacks_scan = false
-        let scan_dim: i32 = bs_frame_dim_id(frame_bytes) ?? bs_autoscan_current_dim(st)
-        let _: u32 = bs_autoscan_shaderpacks_dir_for_dim(mut st, st.cached_game_dir, scan_dim)
-        st.has_scanned_once = true
-        let zip_active: bool = st.active_zip_pack.is_some()
-            || !st.pending_zip_pack_id.is_empty()
-            || st.pass_rt.ready
-        if st.active_pack == 0u32 && !zip_active && !st.transition.active {
-            st.pass_rt.host_gbuffers_bound = false
-            st.pass_rt.host_shadow_bound = false
-            st.trans_needs_capture = false
-            return g.last_gpu_ns
-        }
-    }
-
-    if st.active_zip_pack.is_none()
-        && st.committed_zip_pack.is_none()
-        && st.pending_zip_pack_id.is_empty()
-    {
-        gpu.bs_teardown_pass_rt(mut st)
-    }
-
-    let fb_w: u32 = if g.width > 0i32 {
-        g.width.to_u32()
-    } else if frame_bytes.len() >= wire.HF_FB_WIDTH + 4u64 && wire.get_i32_le(frame_bytes, wire.HF_FB_WIDTH) > 0i32 {
-        wire.get_i32_le(frame_bytes, wire.HF_FB_WIDTH).to_u32()
-    } else {
-        1280u32
-    }
-    let fb_h: u32 = if g.height > 0i32 {
-        g.height.to_u32()
-    } else if frame_bytes.len() >= wire.HF_FB_HEIGHT + 4u64 && wire.get_i32_le(frame_bytes, wire.HF_FB_HEIGHT) > 0i32 {
-        wire.get_i32_le(frame_bytes, wire.HF_FB_HEIGHT).to_u32()
-    } else {
-        720u32
-    }
-    let rt_stale: bool = false
-    if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
-        let zi: u64 = zidx.to_u64()
-        let opt_frame_dim: Option<i32> = bs_frame_dim_id(frame_bytes)
-        if bs_active_zip_dim_mismatch(st, opt_frame_dim, st.zip_packs[zi].id, st.zip_packs[zi].dim_id) {
-            st.pending_zip_recompile = true
-        }
-        rt_stale = bs_pass_rt_dim_stale(st, st.zip_packs[zi].id, st.zip_packs[zi].dim_id)
-    }
-    let needs_zip_sync: bool = if !st.pending_zip_pack_id.is_empty() {
-        true
-    } else if st.active_zip_pack.is_some() {
-        rt_stale || !gpu.bs_is_active_zip_ready(st)
-    } else {
-        false
-    }
-    if needs_zip_sync {
-        maybe_activate_pending_zip_gpu(mut st, frame_bytes, fb_w, fb_h)
-        if st.active_zip_pack.is_none() && st.committed_zip_pack.is_none() {
-            gpu.bs_teardown_pass_rt(mut st)
-        }
-    }
-
-    if gpu.sh_world_post_run_zip(mut st, mut g, frame_bytes, main_fbo, main_color, main_depth) {
-        return g.last_gpu_ns
-    }
-    if gpu.should_skip_world_post(st) {
-        st.trans_needs_capture = false
-        return g.last_gpu_ns
-    }
-    ensure_programs(mut st, mut g)
-    gpu.sh_world_post_run_tier_a(mut st, mut g, frame_bytes, main_fbo, main_color, main_depth)
+    gpu.sh_run_world_post_fs(mut st, mut g, frame_bytes, main_fbo, main_color, main_depth)
 }
 
 priv fn bs_rect_is_finite(r: marrow.Rect) -> bool {
