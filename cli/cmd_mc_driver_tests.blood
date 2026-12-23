@@ -299,18 +299,24 @@ test "cli_mc_driver_help_dry_run_defer_and_strict_wiring" {
             assert out_dry.contains("-Xss8m")
             assert out_dry.contains("\"audio_mode\":\"null\"")
 
-            // --dry-run with a real relaunch scenario emits ordered lifecycle phases including verify_msav and launch_2.
-            let ws_sc: str = pjoin(eb_find_workspace_ancestor(".") ?? ".", "tests/e2e/scenarios/laserio_jei_live_slice.json")
-            if fs_exists(ws_sc) {
-                let rc_rel: i32 = cmd_mc_driver(["mc-driver", "--mc", "1.21.1", "--prism", fake_prism.clone(), "--scenario", ws_sc, "--dry-run", "--json"])
-                let out_rel: str = tt_take_buf(cap)
-                assert rc_rel == 0i32
-                assert eb_json_is_object(out_rel.trim())
-                assert out_rel.contains("\"verify_msav\"")
-                assert out_rel.contains("\"launch_2\"")
-                assert out_rel.contains("\"reload_steps\"")
-                assert out_rel.contains("\"lwjgl_version\":\"3.4.1\"")
-            }
+            // --dry-run with a relaunch scenario emits ordered lifecycle phases including verify_msav and launch_2.
+            let rel_dir: str = pjoin(std.sys.temp_dir(), "marrow-md-relaunch-${std.sys.Clock.now()}")
+            let rel_cleanup: str = rel_dir.clone()
+            defer { fs_remove_tree_quiet(rel_cleanup) }
+            assert fs_mkdir_all(rel_dir)
+            let rel_sc: str = pjoin(rel_dir, "relaunch.json")
+            assert fs_write_text(
+                rel_sc,
+                "{\"version\":1,\"id\":\"relaunch\",\"mc_versions\":[\"1.21.1\"],\"world\":{\"name\":\"w1\",\"preset\":\"superflat\"},\"steps\":[{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"quit\"},\"expect_exit_code\":0}],\"relaunch\":{\"reuse_game_dir\":true,\"world\":\"w1\",\"expected_msav_files\":[\"saves/w1/data/marrow/a.msav\"]},\"reload_steps\":[{\"method\":\"GET\",\"path\":\"/state\"}],\"assertions\":[]}",
+            )
+            let rc_rel: i32 = cmd_mc_driver(["mc-driver", "--mc", "1.21.1", "--prism", fake_prism.clone(), "--scenario", rel_sc, "--dry-run", "--json"])
+            let out_rel: str = tt_take_buf(cap)
+            assert rc_rel == 0i32
+            assert eb_json_is_object(out_rel.trim())
+            assert out_rel.contains("\"verify_msav\"")
+            assert out_rel.contains("\"launch_2\"")
+            assert out_rel.contains("\"reload_steps\"")
+            assert out_rel.contains("\"lwjgl_version\":\"3.4.1\"")
 
             // --dry-run for 1.7.10 selects LWJGL 2 (2.9.4-nightly-20150209).
             let rc_17: i32 = cmd_mc_driver(["--mc", "1.7.10", "--prism", fake_prism, "--dry-run", "--json"])

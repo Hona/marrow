@@ -102,28 +102,23 @@ test "cli_mod_parity_manifest_selftest_and_cli_e2e" {
             match mod_parity_load_manifest(DEFAULT_PARITY_CASES_PATH, root) {
                 .Ok((_, m)) => {
                     assert m.version == 1u32
-                    assert m.cases.len() == 11u64
+                    assert m.cases.len() == 4u64
                     assert m.defaults.seed == MOD_PARITY_CANONICAL_SEED
                     assert m.defaults.width == 1280u32
                     assert m.defaults.height == 720u32
-                    match mod_parity_select_cases(m.cases.view_of(), [], ["laserio"], false) {
-                        .Ok(sel) => assert sel.len() == 7u64,
+                    match mod_parity_select_cases(m.cases.view_of(), [], ["vanilla"], false) {
+                        .Ok(sel) => assert sel.len() == 4u64,
                         .Err(_) => assert false,
                     }
                     assert mod_parity_select_cases(m.cases.view_of(), [], ["no_such_mod"], false) is .Err(_)
 
                     let cs: [ModParityCase] = m.cases.view_of()
-                    let .Some(conn) = mp_find_case(cs, "laser_connector_3d") else { assert false; return }
-                    let .Some(adv) = mp_find_case(cs, "laser_connector_adv_3d") else { assert false; return }
-                    let .Some(angle2) = mp_find_case(cs, "laser_node_3d_angle2") else { assert false; return }
-                    let .Some(node_gui) = mp_find_case(cs, "laser_node_gui_north") else { assert false; return }
-                    let .Some(card_gui) = mp_find_case(cs, "laser_card_item_gui") else { assert false; return }
-                    assert mp_case_has_cmd(cs[conn], "laserio:laser_connector[facing=down]")
-                    assert mp_case_has_cmd(cs[adv], "laserio:laser_connector_advanced[facing=down]")
-                    assert !mp_case_has_cmd(cs[conn], "facing=up") && !mp_case_has_cmd(cs[adv], "facing=up")
-                    assert mp_case_has_cmd(cs[angle2], "generic.gravity base set 0.08")
-                    assert cs[node_gui].crop == CropRect { x: 264u32, y: 140u32, w: 552u32, h: 404u32 }
-                    assert cs[card_gui].crop == CropRect { x: 414u32, y: 178u32, w: 402u32, h: 364u32 }
+                    let .Some(title) = mp_find_case(cs, "vanilla_title_26_1_2") else { assert false; return }
+                    let .Some(hud) = mp_find_case(cs, "vanilla_hud_26_1_2") else { assert false; return }
+                    assert mp_case_has_cmd(cs[hud], "/xp set @p 12 levels")
+                    assert !mp_case_has_cmd(cs[title], "/xp set @p 12 levels")
+                    assert cs[title].crop == CropRect { x: 320u32, y: 240u32, w: 640u32, h: 400u32 }
+                    assert cs[hud].crop == CropRect { x: 420u32, y: 580u32, w: 440u32, h: 140u32 }
                 },
                 .Err(e) => assert e == "",
             }
@@ -131,7 +126,7 @@ test "cli_mod_parity_manifest_selftest_and_cli_e2e" {
             assert st.error == ""
             assert st.ok
             assert st.checks >= 100u64
-            assert st.manifest_cases == 11u64
+            assert st.manifest_cases == 4u64
         }
 
         // Isolated temp directory cleaned up via defer.
@@ -153,11 +148,11 @@ test "cli_mod_parity_manifest_selftest_and_cli_e2e" {
             let _ = mpt_read_cap(cap)
 
             if fs_exists(DEFAULT_PARITY_CASES_PATH) {
-                assert cmd_mod_parity(["mod-parity", "--list", "--filter", "laserio", "--json"]) == 0i32
+                assert cmd_mod_parity(["mod-parity", "--list", "--filter", "vanilla", "--json"]) == 0i32
                 let lj: str = mpt_read_cap(cap)
                 assert e2e_is_valid_json_object(lj)
-                assert lj.contains("\"count\":7")
-                assert lj.contains("laser_beams_occluded")
+                assert lj.contains("\"count\":4")
+                assert lj.contains("vanilla_hud_1_21_1")
 
                 let gd: str = pjoin(tmp, "game")
                 assert cmd_mod_parity(["mod-parity", "--prepare-capture", gd.clone(), "--json"]) == 0i32

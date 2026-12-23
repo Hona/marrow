@@ -4156,7 +4156,7 @@ priv fn cs_plan_needed_clot_rebuilds(
         let laser_name: str = plan.sessions[lidx].clot
         let laser_path: str = pjoin(bin_dir, laser_name)
         if !fs_exists(laser_path) {
-            return .Err("--rebuild-clots: '${laser_name}' requires upstream MIT LaserIO assets; stage it via 'marrow import-assets' or 'marrow fuse --compile mods/laserio --assets-from <dir> -o ${laser_path}', or pass --bin-dir containing '${laser_name}'")
+            return .Err("--rebuild-clots: '${laser_name}' requires upstream MIT LaserIO assets; stage it via 'marrow import-assets' or 'marrow fuse --compile <MarrowMC/laserio checkout> --assets-from <dir> -o ${laser_path}', or pass --bin-dir containing '${laser_name}'")
         }
     }
     if need_ember {

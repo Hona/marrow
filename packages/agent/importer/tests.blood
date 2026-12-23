@@ -489,7 +489,7 @@ priv fn make_compressed_solid_png(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) ->
 }
 
 test "policy laserio exclusions and compile round trip" {
-    // Approved MIT paths per WAVE7_LASERIO.md Section 1.3.
+    // Approved MIT paths per WAVE7_LASERIO.md Section 1.3 in MarrowMC/laserio.
     assert is_path_allowed(.LaserIo, "src/main/resources/assets/laserio/textures/block/laser_node.png")
     assert is_path_allowed(.LaserIo, "src/main/resources/assets/laserio/textures/block/laser_node.png.mcmeta")
     assert is_path_allowed(.LaserIo, "src/main/resources/assets/laserio/textures/item/card_item.png")

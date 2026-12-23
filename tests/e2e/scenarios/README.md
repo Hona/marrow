@@ -14,9 +14,8 @@ The scenarios share fixed environment defaults matching `tests/e2e/parity_cases.
 | File | Gates | Mods | Coverage |
 |---|---|---|---|
 | `hostcore_smoke.json` | `W5-P0-01..04` | `vitals` | Unauthed `401`, cross-origin `403`, `abi_schema_hash == 0xDDF946659267068C`, cold PNG (`0` `503`s), top-left `vitals` HUD `d80 > 5000` (`0,0,340,64`), `DualSpscRing` key/mouse/char/place dispatch, `0` traps, `0` dropped commands, clean exit `0`. |
-| `laserio_jei_live_slice.json` | `W5-P0-01..04`, `W5-P1-07`, `W5-P1-08` | `laserio`, `jei`, `vitals` | 2x `laser_node` + chest + barrel, `laser_wrench` link, `card_item` with `filter_nbt` + enchanted pickaxe transfer preserving `meta_id`, hopper push/pull + private-slot guard, JEI `R`/`U`/`[+]`, save/quit `0`/reload `.msav`. |
 
-A mod keeps its own scenarios and parity cases in its repository: `marrow mc-driver --scenario <file>`, `marrow e2e --dir <folder>` and `marrow mod-parity --cases <file>` take them from there. The JEI pack for `laserio_jei_live_slice.json` comes from [MarrowMC/jei](https://github.com/MarrowMC/jei).
+A mod keeps its own scenarios and parity cases in its repository: `marrow mc-driver --scenario <file>`, `marrow e2e --dir <folder>` and `marrow mod-parity --cases <file>` take them from there.
 
 ## Schema & Protocol Contract
 

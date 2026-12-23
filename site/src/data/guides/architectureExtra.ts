@@ -562,16 +562,16 @@ pub fn demo_mvmap() -> Vec<u8> fails { mappings.MvmapError } {
     short: "Multi-tier packages",
     readTime: "6 min",
     summary:
-      "How Marrow's 69-package strict DAG (305 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.",
+      "How Marrow's 68-package strict DAG (274 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.",
     blocks: [
       {
         type: "p",
-        text: "Marrow organizes all **69** workspace members declared in `workspace.blood` (**305** dependency edges, **0** cycles, **0** upward deps, **0** refused tests, **0** strict-wiring violations) into **8** numbered tiers (`0` through `7`), enforced by `package_tier` and `find_workspace_dag_violation` in `cli/cmd_new_check.blood`. A strict upward-only graph stops circular imports, keeps OS and GPU symbols out of pure game math, and prevents every package from reinventing endian or hashing helpers.",
+        text: "Marrow organizes all **68** workspace members declared in `workspace.blood` (**274** dependency edges, **0** cycles, **0** upward deps, **0** refused tests, **0** strict-wiring violations) into **8** numbered tiers (`0` through `7`), enforced by `package_tier` and `find_workspace_dag_violation` in `cli/cmd_new_check.blood`. A strict upward-only graph stops circular imports, keeps OS and GPU symbols out of pure game math, and prevents every package from reinventing endian or hashing helpers.",
       },
       {
         type: "h2",
         id: "tiers-map",
-        text: "1. The 69-package tier map (Tier 0 to 7)",
+        text: "1. The 68-package tier map (Tier 0 to 7)",
       },
       {
         type: "table",
@@ -615,9 +615,9 @@ pub fn demo_mvmap() -> Vec<u8> fails { mappings.MvmapError } {
           ],
           [
             "Tier 6",
-            "`8`",
-            "Mods (`2`) and examples (`6`), plus all external mods",
-            "`bloodstream`, `laserio`; examples `vitals`, `optic`, `probe`, `siphon`, `ember`, `showcase`",
+            "`7`",
+            "Mods (`1`) and examples (`6`), plus all external mods",
+            "`bloodstream`; examples `vitals`, `optic`, `probe`, `siphon`, `ember`, `showcase`",
           ],
           [
             "Tier 7",
@@ -672,7 +672,7 @@ marrow check --strict-wiring --json`,
         type: "table",
         headers: ["Verified check", "Result"],
         rows: [
-          ["Workspace DAG", "`69` packages (`Tier 0..7`), `305` edges, `0` cycles, `0` upward deps, `0` strict-wiring violations"],
+          ["Workspace DAG", "`68` packages (`Tier 0..7`), `274` edges, `0` cycles, `0` upward deps, `0` strict-wiring violations"],
           ["Test suite & strict wiring", "`0` refused tests; `0` strict-wiring violations (all 6 legacy harness scripts retired); `8` `marrow prop` suites (`800/800` property checks)"],
           ["Single native CLI", "`41` CLI commands (including `mvmap`, `e2e`, `record`, `mc-driver`, `test-tiers`, `bench-ab`, `bench-all`, `mod-parity`, `capture-site`, `extract-baselines`, `prop`, `parity`, `snapshot`, `sdk install`, `audit-mods`, `gen-200-mods`)"],
           ["OpenGL dispatch & shaders", "`101` `GlDispatch` GL 3.3/4.1 Core ops; `4,096`-slot lazy multi-layer item icon atlas; zero-GL empty `HOOK_HUD_2D`; `1,200/1,200` pass pairs (`2,400/2,400` stages) pass `glslangValidator -l` across 5 packs x 3 dimensions at GLSL 330/410 Core; `100%` of live `gbuffers_*` + `shadow` stages compile and link (`22/22` geometry stages behind opt-in `bloodstream.gbuffers_enabled`; live G-buffer/shadow frame wiring in progress)"],

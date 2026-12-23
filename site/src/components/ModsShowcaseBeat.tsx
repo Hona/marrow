@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { Link } from "../lib/router";
 import { IconArrowRight } from "./Icons";
 import { LazyVideo } from "./LazyVideo";
 
@@ -7,8 +6,7 @@ interface ModTile {
   readonly id: string;
   readonly label: string;
   readonly license: string;
-  readonly pkg?: string;
-  /** Repository under github.com/MarrowMC, for ports that do not live in Marrow itself. */
+  /** Repository under github.com/MarrowMC. */
   readonly repo?: string;
   readonly src: string;
   readonly alt: string;
@@ -21,7 +19,7 @@ const MOD_TILES: readonly ModTile[] = [
     id: "laserio",
     label: "LaserIO",
     license: "MIT",
-    pkg: "laserio",
+    repo: "laserio",
     src: "/media/laserio-beams-loop-poster.webp",
     videoSrc: "/media/laserio-beams-loop.webm",
     videoMp4Src: "/media/laserio-beams-loop.mp4",
@@ -122,15 +120,6 @@ export function ModsShowcaseBeat() {
               <span className="home-mod-cap-title">{tile.label}</span>
               <span className="home-mod-cap-meta">
                 <span>{tile.license}</span>
-                {tile.pkg && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <Link href={`/api/?pkg=${tile.pkg}`} className="text-link">
-                      <span>API</span>
-                      <IconArrowRight size={12} />
-                    </Link>
-                  </>
-                )}
                 {tile.repo && (
                   <>
                     <span aria-hidden="true">·</span>

@@ -9064,18 +9064,19 @@ test "cli_e2e_validate_all_repo_scenarios_and_strict_wiring" {
                 let rc: i32 = cmd_e2e(["e2e", "--dir", DEFAULT_E2E_SCENARIOS_DIR, "--validate", "--json"])
                 let out: str = e2e_test_take(cap)
                 assert rc == 0i32
-                assert out.contains("\"total_scenarios\":5")
-                assert out.contains("\"total_steps\":308")
+                assert out.contains("\"total_scenarios\":4")
+                assert out.contains("\"total_steps\":142")
                 assert out.contains("\"failed\":0")
             }
-            match fs_read_text("tests/e2e/scenarios/laserio_jei_live_slice.json") {
+            match fs_read_text("tests/e2e/scenarios/mc_1710_live_smoke.json") {
                 .Some(raw) => match parse_e2e_scenario_json(raw) {
                     .Ok(sc) => {
-                        assert sc.forbidden_log_patterns.len() == 4u64
+                        assert sc.forbidden_log_patterns.len() == 5u64
                         assert sc.forbidden_log_patterns[0u64] == "MC_FONT_NOT_LOADED"
                         assert sc.forbidden_log_patterns[1u64] == "MC_FONT_MISSING"
                         assert sc.forbidden_log_patterns[2u64] == "VerifyError"
-                        assert sc.forbidden_log_patterns[3u64] == "WrongMethodTypeException"
+                        assert sc.forbidden_log_patterns[3u64] == "UnsupportedClassVersionError"
+                        assert sc.forbidden_log_patterns[4u64] == "Safe Mode"
                     },
                     .Err(_) => assert false,
                 },

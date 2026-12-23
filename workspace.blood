@@ -61,7 +61,6 @@ Workspace {
         "packages/engine/audio",
         "packages/agent/launcher",
         "examples/showcase",
-        "mods/laserio",
         "packages/runtime",
         "cli",
         "mods/bloodstream",

@@ -342,18 +342,18 @@ test "cli_bench_all_strict_wiring_and_all_scenarios" {
                 }
                 ni += 1u64
             }
-            assert e2e_count == 5u64
+            assert e2e_count == 4u64
             assert rec_count == 1u64
             assert seen_1710 && seen_2612 && seen_shaders
 
-            // Verify HEAD cmd_e2e directory scan skips *_record.json and validates all 5 E2E specs.
+            // Verify HEAD cmd_e2e directory scan skips *_record.json and validates all 4 E2E specs.
             let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
             defer { std.sync.Shared.release_mutex(move cap) }
             provide { BaCaptureStdio(cap) } {
                 let rc: i32 = cmd_e2e(["e2e", "--dir", scenarios_dir, "--validate", "--json"])
                 let out: str = ba_test_take(cap)
                 assert rc == 0i32
-                assert out.contains("\"total_scenarios\":5")
+                assert out.contains("\"total_scenarios\":4")
                 assert out.contains("\"failed\":0")
             }
         }

@@ -1,6 +1,6 @@
 # ModularUI2 Static Analysis and Marrow Modular UI Blueprint
 
-**Status:** Historical clean-room architecture study (2026-12-22; superseded by `MARROW_ARCHITECTURE.md` and live code). The temporary `mui` package proposed below was later **deleted** in `5df8a51` and its layout/widget ergonomics folded into `packages/engine/layout` and `kits/vanilla`. The workspace now uses `Tier 0..7` (`69` packages), the ports other than `laserio` live in their own repositories, and `host/agent17` is superseded by unified multi-release `host-core`.
+**Status:** Historical clean-room architecture study (2026-12-22; superseded by `MARROW_ARCHITECTURE.md` and live code). The temporary `mui` package proposed below was later **deleted** in `5df8a51` and its layout/widget ergonomics folded into `packages/engine/layout` and `kits/vanilla`. The workspace now uses `Tier 0..7` (`68` packages), the ports live in their own repositories, and `host/agent17` is superseded by unified multi-release `host-core`.
 **Scope:** `GTNewHorizons/ModularUI2` (and upstream `CleanroomMC/ModularUI`) vs Marrow (`161bba4`)
 **Policy:** Zero LGPL code, JSON themes, or texture assets copied. Zero changes made to the Marrow repository.
 

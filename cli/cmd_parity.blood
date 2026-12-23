@@ -2221,7 +2221,7 @@ test "cli_parity_schema_validation_and_defaults" {
         if fs_read_text(DEFAULT_PARITY_CASES_PATH) is .Some(real_src) {
             match parse_parity_cases_json(real_src) {
                 .Ok(real_cs) => {
-                    assert real_cs.len() == 11u64
+                    assert real_cs.len() == 4u64
                 },
                 .Err(_) => assert false,
             }

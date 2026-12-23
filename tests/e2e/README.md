@@ -71,7 +71,7 @@ The native `marrow` CLI (`cli/`) exposes the following Blood-first testing, capt
 Default tolerances are strict:
 
 - Full frame: `max_mae_full = 0.002` (normalized RGBA MAE, `0.2%`)
-- Exact GUI/model crop: `max_mae_crop = 0.001` (`0.1%`; `0.002` for 3D `laser_node_3d` angles)
+- Exact GUI/model crop: `max_mae_crop = 0.001` (`0.1%`)
 - Changed pixels: `max_changed_pixel_pct = 0.5%`
 
 Common commands:

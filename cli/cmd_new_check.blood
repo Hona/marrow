@@ -656,7 +656,6 @@ pub fn package_tier(name: str, is_mod: bool) -> Option<u32> {
         || name == "siphon"
         || name == "ember"
         || name == "showcase"
-        || name == "laserio"
     {
         .Some(6u32)
     } else if name == "runtime" {
@@ -1867,12 +1866,9 @@ test "cli_check_package_tier_all_69_and_no_override" {
     ]
     let t4: Vec<str> = ["ui"]
     let t5: Vec<str> = ["agent", "kit_studio", "kit_vanilla", "cli"]
-    let t6: Vec<str> = [
-        "bloodstream", "vitals", "optic", "probe", "siphon", "ember",
-        "showcase", "laserio",
-    ]
+    let t6: Vec<str> = ["bloodstream", "vitals", "optic", "probe", "siphon", "ember", "showcase"]
     let t7: Vec<str> = ["runtime"]
-    assert t0.len() + t1.len() + t2.len() + t3.len() + t4.len() + t5.len() + t6.len() + t7.len() == 69u64
+    assert t0.len() + t1.len() + t2.len() + t3.len() + t4.len() + t5.len() + t6.len() + t7.len() == 68u64
 
     let i: u64 = 0u64
     while i < t0.len() { assert package_tier(t0[i], false) == .Some(0u32); i += 1u64 }
