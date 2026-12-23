@@ -6322,7 +6322,7 @@ priv layer W7MockSaveDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC, std.sys.Fs }
         }
         0i64
     }
-    fn retire_slot(_slot: u32) {}
+    fn retire_slot(_slot: u32) -> str { "" }
 }
 
 test "w7_rt_save_dispatches_dynamic_mod_before_flush" {
@@ -6753,7 +6753,7 @@ priv layer W8MockEventDyn(sh: u64): LoaderDyn needs { RtC } {
         std.hot.box_put<W8MockEventDynState>(sh, move st)
         0i64
     }
-    fn retire_slot(_slot: u32) {}
+    fn retire_slot(_slot: u32) -> str { "" }
 }
 
 priv fn w8_pack_pos64_pair(x: i32, y: i32, z: i32) -> (i32, i32) {
@@ -9195,7 +9195,7 @@ priv layer V15MockWorldLoadDyn(sh: u64): LoaderDyn needs { RtC } {
         std.hot.box_put<V15MockWorldLoadDynState>(sh, move st2)
         0i64
     }
-    fn retire_slot(_slot: u32) {}
+    fn retire_slot(_slot: u32) -> str { "" }
 }
 
 test "v15_rt_world_load_clears_port_bus_before_dispatch" {
@@ -10435,7 +10435,7 @@ priv layer V41MockDyn(sh: u64): LoaderDyn needs { RtC } {
         std.hot.box_put<V41MockDynState>(sh, move st)
         0i64
     }
-    fn retire_slot(_slot: u32) {}
+    fn retire_slot(_slot: u32) -> str { "" }
 }
 
 priv fn v41_write_m4_offheap(f_addr: u64, off: u64, m: math.M4) needs { sys.SysC } {
@@ -11102,7 +11102,7 @@ priv layer V52SdkCmdDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
         std.hot.box_put<V52SdkDynState>(sh, move st)
         0i64
     }
-    fn retire_slot(_slot: u32) {}
+    fn retire_slot(_slot: u32) -> str { "" }
 }
 
 priv fn v52_all_zero(xs: [u8]) -> bool {
@@ -11720,7 +11720,7 @@ priv layer CombatHookDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
         }
         0i64
     }
-    fn retire_slot(_slot: u32) {}
+    fn retire_slot(_slot: u32) -> str { "" }
 }
 
 test "rt_combat_info_scoped_to_hook_combat_damage_and_damage_out" {
@@ -11897,7 +11897,7 @@ priv layer UiLayerLeakDyn(sh: u64): LoaderDyn needs { RtC } {
         }
         0i64
     }
-    fn retire_slot(_slot: u32) {}
+    fn retire_slot(_slot: u32) -> str { "" }
 }
 
 test "rt_clear_dynamic_mod_context_unwinds_leaked_ui_layer" {
@@ -12600,7 +12600,7 @@ priv layer V85ClipLeakDyn(sh: u64): LoaderDyn needs { RtC } {
         }
         0i64
     }
-    fn retire_slot(_slot: u32) {}
+    fn retire_slot(_slot: u32) -> str { "" }
 }
 
 test "v85_rt_shadowed_bloodstream_log_flush_and_clip_scope" {
@@ -13661,7 +13661,7 @@ priv layer V123MockDyn(sh: u64): LoaderDyn needs { RtC } {
         std.hot.box_put<V123MockDynState>(sh, move st)
         0i64
     }
-    fn retire_slot(_slot: u32) {}
+    fn retire_slot(_slot: u32) -> str { "" }
 }
 
 test "v123_rt_flush_interns_chunk_forces_frame_end_edges_and_blocked_world_load" {
@@ -14180,7 +14180,7 @@ priv layer V169TerrainCancelDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
         }
         ret_flags.to_i64()
     }
-    fn retire_slot(_slot: u32) {}
+    fn retire_slot(_slot: u32) -> str { "" }
 }
 
 priv fn v169_set_dyn(
@@ -14742,7 +14742,7 @@ priv layer CloseScreenOnTickDyn(sh: u64): LoaderDyn needs { RtC } {
         }
         0i64
     }
-    fn retire_slot(_slot: u32) {}
+    fn retire_slot(_slot: u32) -> str { "" }
 }
 
 test "active_screen_id_consumes_keys_and_suppresses_escape_mirror" {
@@ -15169,7 +15169,7 @@ priv layer V250TerrainEvDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
         std.hot.box_put<HostBridge>(bh, move b)
         0i64
     }
-    fn retire_slot(_slot: u32) {}
+    fn retire_slot(_slot: u32) -> str { "" }
 }
 
 priv fn v250_write_terrain_fog(
@@ -15953,7 +15953,7 @@ priv layer V270InputCancelDyn(sh: u64): LoaderDyn needs { RtC } {
         std.hot.box_put<V270InputCancelState>(sh, move st)
         rc
     }
-    fn retire_slot(_slot: u32) {}
+    fn retire_slot(_slot: u32) -> str { "" }
 }
 
 test "v270_hook_input_cancel_stops_propagation_and_consuming_keys" {

@@ -945,7 +945,8 @@ pub fn record_slot_trap(mut ldr: BmodLoader, slot: u32, now_ns: u64, reason: str
 priv service LoaderDyn {
     fn load_slot(slot: u32, path_bytes: [u8], shadow_bytes: [u8]) -> i32
     fn call(slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64
-    fn retire_slot(slot: u32)
+    /// Returns why the module trapped in `BMOD_OP_SHUTDOWN`, or `""`.
+    fn retire_slot(slot: u32) -> str
 }
 
 priv layer LiveLoaderDyn: LoaderDyn needs { sys.SysC } {
@@ -955,8 +956,10 @@ priv layer LiveLoaderDyn: LoaderDyn needs { sys.SysC } {
     fn call(slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
         sys.SysC.msys_dyn_call(slot, op, a0, a1, mut trap_out)
     }
-    fn retire_slot(slot: u32) {
-        sys.SysC.msys_dyn_retire_slot(slot)
+    fn retire_slot(slot: u32) -> str {
+        let trap_buf: [u8; 256] = [0u8; 256]
+        sys.SysC.msys_dyn_retire_slot_ex(slot, mut trap_buf)
+        cbuf_to_str(trap_buf)
     }
 }
 
@@ -1093,7 +1096,7 @@ priv fn stage_module(
         mc_code,
     )
     if checked is .Err {
-        LoaderDyn.retire_slot(dyn_slot)
+        let _trap: str = LoaderDyn.retire_slot(dyn_slot)
     }
     checked
 }
@@ -1399,13 +1402,20 @@ priv fn rehearse_module(
 
 // Shuts the running module down. The ports it leaves registered wait for the next one.
 priv fn stop_module(slot: u32, run_len: u32, dyn_slot: u32) needs { RtC, LoaderDyn } {
-    LoaderDyn.retire_slot(dyn_slot)
+    let trap: str = LoaderDyn.retire_slot(dyn_slot)
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
         return
     }
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     defer std.hot.box_put<HostBridge>(bh, move b)
+    if trap.len() > 0u64 {
+        b.pending_logs.push(PendingLog {
+            level: 1u8,
+            mod_id: b.active_mod_id.clone(),
+            msg: "the previous module did not shut down cleanly, what it saves there may be missing: ${trap}",
+        })
+    }
     let i: u32 = 0u32
     while i < run_len {
         world_mirror.PortBus.begin_handover(mut b.port_bus, (slot + i).to_u16())
@@ -1514,7 +1524,7 @@ priv fn install_module(
             },
         }
         if rehearse_module(mut ldr, slot, run_len, mods, next, frame_addr, state.view_of()) is .Err(error) {
-            LoaderDyn.retire_slot(next.dyn_slot)
+            let _trap: str = LoaderDyn.retire_slot(next.dyn_slot)
             return .Err(move error)
         }
     }
@@ -1529,7 +1539,7 @@ priv fn install_module(
     }
     if move started is .Err(error) {
         quarantine_slot(mut ldr, slot, error.msg)
-        LoaderDyn.retire_slot(next.dyn_slot)
+        let _trap: str = LoaderDyn.retire_slot(next.dyn_slot)
         ldr.slots[idx].saved_state = move state
         return .Err(move error)
     }

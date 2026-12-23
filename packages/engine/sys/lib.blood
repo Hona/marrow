@@ -974,6 +974,11 @@ pub shareable extern service SysC {
     /// `slot`. The retired library stays mapped until the process exits (`BLD-001`).
     fn msys_dyn_retire_slot(slot: u32) = "msys_dyn_retire_slot"
 
+    /// `msys_dyn_retire_slot` that writes the NUL-terminated trap message of
+    /// `BMOD_OP_SHUTDOWN` into `trap_out`, or sets `trap_out[0] = 0` if it did not trap.
+    /// Another call still inside the module shuts it down later, and then no trap is reported.
+    fn msys_dyn_retire_slot_ex(slot: u32, mut trap_out: [u8]) = "msys_dyn_retire_slot_ex"
+
     /// Returns `1` if `slot` currently holds a loaded module, else `0`.
     fn msys_dyn_is_loaded(slot: u32) -> i32 = "msys_dyn_is_loaded"
 

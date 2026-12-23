@@ -745,10 +745,10 @@ static int64_t msys_dyn_invoke_entry(
     return res;
 }
 
-static void msys_dyn_finalize_module(MsysDynModule *mod) {
+static void msys_dyn_finalize_module(MsysDynModule *mod, uint8_t *trap_out, size_t trap_len) {
     if (!mod) return;
     if (mod->entry && !mod->init_failed) {
-        (void)msys_dyn_invoke_entry(mod, BMOD_OP_SHUTDOWN, 0u, 0u, NULL, 0u, NULL);
+        (void)msys_dyn_invoke_entry(mod, BMOD_OP_SHUTDOWN, 0u, 0u, trap_out, trap_len, NULL);
     }
 #ifndef _WIN32
     if (mod->shadow_path[0] != '\0') {
@@ -764,7 +764,7 @@ static void msys_dyn_finalize_module(MsysDynModule *mod) {
  * calls to drain; any caller currently inside a module frame (including cross-
  * slot callbacks and lifecycle hooks) defers finalization to the last ref to
  * avoid AB-BA cross-slot retirement deadlocks. Always releases g_dyn_lock. */
-static void msys_dyn_drain_and_finalize_locked(MsysDynModule *old) {
+static void msys_dyn_drain_and_finalize_locked(MsysDynModule *old, uint8_t *trap_out, size_t trap_len) {
     if (g_tls_frames == NULL) {
         while (old->refcount > 1u) {
             msys_dyn_cv_wait();
@@ -774,7 +774,7 @@ static void msys_dyn_drain_and_finalize_locked(MsysDynModule *old) {
     int do_finalize = (old->refcount == 0u);
     msys_dyn_unlock();
     if (do_finalize) {
-        msys_dyn_finalize_module(old);
+        msys_dyn_finalize_module(old, trap_out, trap_len);
     }
 }
 
@@ -854,7 +854,11 @@ void msys_dyn_sweep_stale(const uint8_t *shadow_dir, size_t dir_len) {
 #endif
 }
 
-void msys_dyn_retire_slot(uint32_t slot) {
+/* Shuts the module in slot down and empties slot. trap_out receives the trap of
+ * BMOD_OP_SHUTDOWN, unless another call still runs the module: then the last one
+ * to leave shuts it down, and nobody is left to tell. */
+void msys_dyn_retire_slot_ex(uint32_t slot, uint8_t *trap_out, size_t trap_len) {
+    if (trap_out && trap_len > 0u) trap_out[0] = 0u;
     if (slot >= MSYS_DYN_MAX_SLOTS) return;
     msys_dyn_lock();
     MsysDynModule *old = g_slots[slot].mod;
@@ -864,7 +868,11 @@ void msys_dyn_retire_slot(uint32_t slot) {
     }
     g_slots[slot].mod = NULL;
     old->retired = 1;
-    msys_dyn_drain_and_finalize_locked(old);
+    msys_dyn_drain_and_finalize_locked(old, trap_out, trap_len);
+}
+
+void msys_dyn_retire_slot(uint32_t slot) {
+    msys_dyn_retire_slot_ex(slot, NULL, 0u);
 }
 
 /* Stages a dynamic library into an isolated per-run shadow directory with
@@ -1071,7 +1079,7 @@ int32_t msys_dyn_load_slot_ex(
             msys_dyn_lock();
             g_slots[slot].loading--;
             msys_dyn_unlock();
-            msys_dyn_finalize_module(mod);
+            msys_dyn_finalize_module(mod, NULL, 0u);
             return -6;
         }
     }
@@ -1087,7 +1095,7 @@ int32_t msys_dyn_load_slot_ex(
             msys_dyn_lock();
             g_slots[slot].loading--;
             msys_dyn_unlock();
-            msys_dyn_finalize_module(mod);
+            msys_dyn_finalize_module(mod, NULL, 0u);
             return -7;
         }
     }
@@ -1104,7 +1112,7 @@ int32_t msys_dyn_load_slot_ex(
         }
         g_slots[slot].mod = NULL;
         old->retired = 1;
-        msys_dyn_drain_and_finalize_locked(old);
+        msys_dyn_drain_and_finalize_locked(old, NULL, 0u);
     }
 }
 
@@ -1159,7 +1167,7 @@ int64_t msys_dyn_call(
     msys_dyn_unlock();
 
     if (do_finalize) {
-        msys_dyn_finalize_module(mod);
+        msys_dyn_finalize_module(mod, NULL, 0u);
     }
     return res;
 }

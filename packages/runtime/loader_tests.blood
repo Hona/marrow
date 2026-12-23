@@ -2590,10 +2590,11 @@ priv layer MockFusedDyn(
         }
         0i64
     }
-    fn retire_slot(slot: u32) {
+    fn retire_slot(slot: u32) -> str {
         std.sync.Shared.with_mutex<MockFusedState, ()>(st, |mut s: MockFusedState| {
             s.retired_slots.push(slot)
         })
+        ""
     }
 }
 
@@ -2949,7 +2950,7 @@ priv layer MockReloadDyn(h: u64, slot: u32): LoaderDyn needs { sys.SysC, RtC } {
         std.hot.box_put<MockReloadState>(h, move st)
         rc
     }
-    fn retire_slot(dyn_slot: u32) {
+    fn retire_slot(dyn_slot: u32) -> str {
         let view: str = mock_reload_view(slot)
         let st: MockReloadState = std.hot.box_take<MockReloadState>(h)
         let path: str = std.mem.replace<str>(mut st.loaded[dyn_slot.to_u64()], "")
@@ -2957,6 +2958,7 @@ priv layer MockReloadDyn(h: u64, slot: u32): LoaderDyn needs { sys.SysC, RtC } {
             st.events.push("stop ${path} ${view}")
         }
         std.hot.box_put<MockReloadState>(h, move st)
+        if path == "nosave.so" { "cannot stop" } else { "" }
     }
 }
 
@@ -3066,13 +3068,15 @@ test "reload_swaps_module_with_its_services_or_leaves_the_running_one_alone" {
             assert said[0u64].msg.starts_with("every call to the ui service is denied")
             assert mock_call_denied(slot + 1u32).len() == 0u64
 
-            // A module that cannot save its state can still be replaced, and the reply says so.
+            // A module that cannot save its state or shut down can still be replaced, and the log says so.
             assert reload_slot_with_dyn(mut core, slot, "nosave.so") is .Ok
             assert mock_call_denied(slot + 1u32).len() == 1u64
             match reload_slot_with_dyn(mut core, slot, "fresh.so") {
                 .Ok { value } => assert value.contains("without its state") && value.contains("cannot save"),
                 .Err { .. } => assert false,
             }
+            let warned: agent.LogEntry = core.agent.logs[core.agent.logs.len() - 2u64]
+            assert warned.level == 1u8 && warned.msg.contains("did not shut down") && warned.msg.ends_with(": cannot stop")
 
             // A module that starts in the rehearsal but not after the old one has stopped is quarantined.
             match reload_slot_with_dyn(mut core, slot, "needy.so") {
@@ -3156,13 +3160,14 @@ priv layer MockOwnerDyn(h: u64): LoaderDyn needs { sys.SysC, RtC } {
         }
         0i64
     }
-    fn retire_slot(dyn_slot: u32) {
+    fn retire_slot(dyn_slot: u32) -> str {
         let st: MockReloadState = std.hot.box_take<MockReloadState>(h)
         let path: str = std.mem.replace<str>(mut st.loaded[dyn_slot.to_u64()], "")
         std.hot.box_put<MockReloadState>(h, move st)
         if path.len() > 0u64 {
             mock_owner_take_down(path)
         }
+        ""
     }
 }
 
@@ -5341,7 +5346,7 @@ priv layer NestedCombatDyn(
         })
         0i64
     }
-    fn retire_slot(_slot: u32) {}
+    fn retire_slot(_slot: u32) -> str { "" }
 }
 
 test "dispatch_hook_nested_combat_replaces_outer_hit_and_restores" {
