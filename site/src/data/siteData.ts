@@ -91,8 +91,8 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
 // packages/core/pack/lib.blood (MAX_SECTIONS), and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
 export const SITE_COUNTS = {
   cliCommands: 41,
-  workspacePackages: 80,
-  workspaceEdges: 323,
+  workspacePackages: 69,
+  workspaceEdges: 296,
   hooks: 45,
   sdkV2Opcodes: 136,
   mvmapEntries: 3339,

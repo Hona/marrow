@@ -140,7 +140,7 @@ public final class ChunkIngestBridge {
     public static final int MAX_LIGHT_FILL = 15;
 
     // Canonical Face6 ordinals and 6x6 symmetric 36-bit cave-visibility bitmask constants
-    // matching prim.Face6 and mods/perf_terrain/occlusion.blood.
+    // matching prim.Face6 and perf_terrain/occlusion.blood in MarrowMC/vessel.
     public static final int FACE_DOWN = 0;
     public static final int FACE_UP = 1;
     public static final int FACE_NORTH = 2;

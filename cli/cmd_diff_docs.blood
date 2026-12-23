@@ -1816,17 +1816,6 @@ pub fn doc_package_summary(pkg: str) -> str {
     else if pkg == "component" { "Item data component model, deterministic MCP1 binary codec, and legacy 1.7.10 NBT adapters." }
     else if pkg == "datapack" { "Minecraft data-pack and resource-pack compiler targeting .clot tags, recipes, models, and locale sections." }
     else if pkg == "world_pool" { "Dimension-aware spatial pool with generational handles and backward-shift position lookups." }
-    else if pkg == "ferrite" { "Unofficial Marrow port of FerriteCore: compact blockstate table metadata, startup deduplication, and memory telemetry." }
-    else if pkg == "dynamicfps" { "Unofficial Marrow port of Dynamic FPS: unfocused and battery-aware frame pacing with instant input wake." }
-    else if pkg == "badopt" { "Unofficial Marrow port of BadOptimizations: dirty-flag caching for lightmap, sky color, and client frame updates." }
-    else if pkg == "c2me" { "Unofficial Marrow port of C2ME: chunk generation scheduling, worker pool sizing, and striped chunk locks." }
-    else if pkg == "entitycull" { "3D voxel-traversal occlusion culler and tick-stamped visibility cache for entities and block entities." }
-    else if pkg == "hudcache" { "Offscreen 2D HUD compositor that caches static frames and redraws immediately when state changes." }
-    else if pkg == "perf_terrain" { "Terrain visibility culling, dirty chunk-section scheduling, and indirect draw-call batch builder." }
-    else if pkg == "perf_batch" { "Draw-call batcher, streaming ring allocator, and OpenGL state cache that skips redundant calls." }
-    else if pkg == "perf_startup" { "Startup optimizer with resource-location interning, dynamic model caching, and lazy asset indexing." }
-    else if pkg == "perf_sim" { "Server simulation fast paths for voxel sweep collision, chunk POI lookups, and scheduled tick wheels." }
-    else if pkg == "vessel" { "Umbrella pack unifying config profiles and telemetry across all 10 Vessel performance mods." }
     else { "" }
 }
 
@@ -3696,7 +3685,7 @@ test "docs_all_workspace_packages_have_summaries" {
             .None => { assert false; return },
         }
         let members: Vec<str> = doc_parse_workspace_members(ws_src)
-        assert members.len() == 80u64
+        assert members.len() == 69u64
         let i: u64 = 0u64
         while i < members.len() {
             let m: str = members[i].clone()

@@ -68,17 +68,6 @@ Workspace {
         "examples/vitals",
         "examples/optic",
         "examples/probe",
-        "examples/siphon",
-        "mods/ferrite",
-        "mods/dynamicfps",
-        "mods/badopt",
-        "mods/entitycull",
-        "mods/hudcache",
-        "mods/perf_terrain",
-        "mods/perf_batch",
-        "mods/perf_startup",
-        "mods/perf_sim",
-        "mods/c2me",
-        "mods/vessel"
+        "examples/siphon"
     ]
 }
