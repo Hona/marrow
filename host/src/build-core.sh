@@ -392,7 +392,7 @@ elif [ "$BUILD_FFM" -eq 0 ]; then
     echo "[build-core] WARNING: JNI-only mode requested (using JDK $JDK_VER); built JNI-only host JARs without META-INF/versions/25 FFM overlay." >&2
 fi
 
-# 5. Compile all hostcore test suites (Java 8 bytecode).
+# 5. Compile all 41 hostcore test suites (Java 8 bytecode).
 TEST_SRC=()
 find "$SRC_DIR/test" -name '*.java' | sort > "$SRC_LIST_TMP"
 while IFS= read -r f; do TEST_SRC+=("$f"); done < "$SRC_LIST_TMP"
@@ -409,9 +409,21 @@ SUITES=(
     "com.marrow.hostcore.ProxyFactoryTest"
     "com.marrow.hostcore.ProxyEntityFactoryTest"
     "com.marrow.hostcore.InputDpiSyncTest"
+    "com.marrow.hostcore.VesselAotRuntimeTest"
     "com.marrow.hostcore.VesselRuntimeTest"
+    "com.marrow.hostcore.VesselPatchHooksTest"
+    "com.marrow.hostcore.VesselConfigBridgeTest"
+    "com.marrow.hostcore.VesselChunkIoTest"
+    "com.marrow.hostcore.VesselStartupAccelTest"
+    "com.marrow.hostcore.VesselCullBridgeTest"
+    "com.marrow.hostcore.VesselHudCacheBridgeTest"
+    "com.marrow.hostcore.VesselSimIoBridgeTest"
     "com.marrow.hostcore.VesselMmdl2ExporterTest"
-    "com.marrow.hostcore.VanillaChunkEntityAttrib21Test"
+    "com.marrow.hostcore.VesselChunkRenderDriverTest"
+    "com.marrow.hostcore.VesselPerfBenchTest"
+    "com.marrow.hostcore.VesselServerAccelTest"
+    "com.marrow.hostcore.VesselLightSimTest"
+    "com.marrow.hostcore.VesselSuiteTest"
     "com.marrow.hostcore.VirtualPackV2Test"
     "com.marrow.hostcore.CreativeTabBridgeTest"
     "com.marrow.hostcore.VanillaJeiTransferBridgeTest"
@@ -496,7 +508,7 @@ else
     "$JAVA" ${JAVA_FLAGS[@]+"${JAVA_FLAGS[@]}"} -jar "$AGENT_JAR" --self-test
 fi
 
-# 7. Run all test suites and --self-test on JRE 8 if available (skip when step 6 already ran on JDK 8).
+# 7. Run all 41 test suites and --self-test on JRE 8 if available (skip when step 6 already ran on JDK 8).
 if [ "$JDK_MAJOR" -ne 8 ]; then
     if JAVA8="$(find_java8_bin)"; then
         echo "[build-core] JRE 8: $JAVA8"
