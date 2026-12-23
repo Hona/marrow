@@ -2083,6 +2083,14 @@ priv fn verify_screen_recipe_audit_1_21_1_methods_a(raw: [u8]) {
     assert_mtd(raw, "net/minecraft/client/Camera", "setRotation", "(FF)V", "a", "(FF)V")
     assert_mtd(raw, "net/minecraft/client/DeltaTracker", "getGameTimeDeltaPartialTick", "(Z)F", "a", "(Z)F")
     assert_mtd(raw, "net/minecraft/client/gui/components/AbstractWidget", "isFocused", "()Z", "aO_", "()Z")
+    assert_mtd(raw, "net/minecraft/client/gui/components/AbstractWidget", "getX", "()I", "D", "()I")
+    assert_mtd(raw, "net/minecraft/client/gui/components/AbstractWidget", "getY", "()I", "E", "()I")
+    assert_mtd(raw, "net/minecraft/client/gui/components/AbstractWidget", "getWidth", "()I", "y", "()I")
+    assert_mtd(raw, "net/minecraft/client/gui/components/AbstractWidget", "getHeight", "()I", "w", "()I")
+    assert_cls(raw, "net/minecraft/client/gui/components/Button$$OnPress", "fim$$c")
+    assert_mtd(raw, "net/minecraft/client/gui/components/Button$$Builder", "build", "()Lnet/minecraft/client/gui/components/Button;", "a", "()Lfim;")
+    assert_mtd(raw, "net/minecraft/client/gui/screens/Screen", "clearFocus", "()V", "o", "()V")
+    assert_mtd(raw, "net/minecraft/client/gui/screens/Screen", "children", "()Ljava/util/List;", "aK_", "()Ljava/util/List;")
     assert_mtd(raw, "net/minecraft/client/gui/components/EditBox", "isVisible", "()Z", "i", "()Z")
     assert_mtd(raw, "net/minecraft/client/gui/components/events/AbstractContainerEventHandler", "getFocused", "()Lnet/minecraft/client/gui/components/events/GuiEventListener;", "aN_", "()Lfki;")
     assert_mtd(raw, "net/minecraft/client/Minecraft", "getOverlay", "()Lnet/minecraft/client/gui/screens/Overlay;", "aK", "()Lfnx;")
@@ -2231,9 +2239,9 @@ priv fn verify_world_load_accel_1_21_1_entries(raw: [u8]) {
 test "builtin_1_21_1_all_new_entries" {
     let b: MvmapBuilder = builtin_builder_1_21_1()
     assert b.duplicate_count() == 0u64
-    assert b.class_count() == 354u32
+    assert b.class_count() == 357u32
     assert b.field_count() == 262u32
-    assert b.method_count() == 773u32
+    assert b.method_count() == 783u32
     let raw: Vec<u8> = b.finish()
     assert mvmap_verify(raw)
     verify_new_1_21_1_classes(raw)
@@ -3260,6 +3268,11 @@ priv fn verify_screen_recipe_audit_26_1_2_methods_a(raw: [u8]) {
     assert_idm(raw, "net/minecraft/client/Camera", "setRotation", "(FF)V")
     assert_idm(raw, "net/minecraft/client/DeltaTracker", "getGameTimeDeltaPartialTick", "(Z)F")
     assert_idm(raw, "net/minecraft/client/gui/components/AbstractWidget", "isFocused", "()Z")
+    assert_idm(raw, "net/minecraft/client/gui/components/AbstractWidget", "getX", "()I")
+    assert_idc(raw, "net/minecraft/client/gui/components/Button$$OnPress")
+    assert_idm(raw, "net/minecraft/client/gui/components/Button$$Builder", "build", "()Lnet/minecraft/client/gui/components/Button;")
+    assert_idm(raw, "net/minecraft/client/gui/screens/Screen", "clearFocus", "()V")
+    assert_idm(raw, "net/minecraft/client/gui/screens/Screen", "children", "()Ljava/util/List;")
     assert_idm(raw, "net/minecraft/client/gui/components/EditBox", "isVisible", "()Z")
     assert_idm(raw, "net/minecraft/client/gui/components/events/AbstractContainerEventHandler", "getFocused", "()Lnet/minecraft/client/gui/components/events/GuiEventListener;")
     assert_idm(raw, "net/minecraft/client/input/CharacterEvent", "codepoint", "()I")
@@ -3347,9 +3360,9 @@ priv fn verify_screen_recipe_audit_26_1_2_methods_b(raw: [u8]) {
 test "builtin_26_1_2_all_new_entries" {
     let b: MvmapBuilder = builtin_builder_26_1_2()
     assert b.duplicate_count() == 0u64
-    assert b.class_count() == 372u32
+    assert b.class_count() == 375u32
     assert b.field_count() == 275u32
-    assert b.method_count() == 747u32
+    assert b.method_count() == 757u32
     let raw: Vec<u8> = b.finish()
     assert mvmap_verify(raw)
     verify_new_26_1_2_classes(raw)

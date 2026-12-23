@@ -155,7 +155,7 @@ test "cli_mvmap_dump_single_1_21_1_and_json" {
 
         let expected: Vec<u8> = mappings.builtin_mvmap_1_21_1()
         let expected_b3: str = mvmap_blake3_hex(expected.view_of())
-        assert expected.len() == 172763u64
+        assert expected.len() == 174473u64
         assert expected_b3.len() == 64u64
 
         assert cmd_mvmap(["mvmap", "dump", "--mc", "1.21.1", "-o", out_p.clone()]) == 0u8
@@ -163,11 +163,11 @@ test "cli_mvmap_dump_single_1_21_1_and_json" {
         assert mvmap_test_take_err(cap).len() == 0u64
         assert txt.contains("1.21.1")
         assert txt.contains(out_p)
-        assert txt.contains("172763 bytes")
-        assert txt.contains("1389 entries")
-        assert txt.contains("354 classes")
+        assert txt.contains("174473 bytes")
+        assert txt.contains("1402 entries")
+        assert txt.contains("357 classes")
         assert txt.contains("262 fields")
-        assert txt.contains("773 methods")
+        assert txt.contains("783 methods")
         assert txt.contains(expected_b3)
         assert txt.contains("verified: true")
 
@@ -189,11 +189,11 @@ test "cli_mvmap_dump_single_1_21_1_and_json" {
         assert js.contains("\"ok\":true")
         assert js.contains("\"version\":\"1.21.1\"")
         assert js.contains("\"mc_code\":12101")
-        assert js.contains("\"bytes\":172763")
-        assert js.contains("\"entries\":1389")
-        assert js.contains("\"classes\":354")
+        assert js.contains("\"bytes\":174473")
+        assert js.contains("\"entries\":1402")
+        assert js.contains("\"classes\":357")
         assert js.contains("\"fields\":262")
-        assert js.contains("\"methods\":773")
+        assert js.contains("\"methods\":783")
         assert js.contains("\"blake3\":\"${expected_b3}\"")
         assert js.contains("\"verified\":true")
 
@@ -218,13 +218,13 @@ test "cli_mvmap_dump_all_counts_and_sizes" {
         assert txt.contains("71265 bytes")
         assert txt.contains("656 entries")
         assert txt.contains("1.21.1")
-        assert txt.contains("172763 bytes")
-        assert txt.contains("1389 entries")
+        assert txt.contains("174473 bytes")
+        assert txt.contains("1402 entries")
         assert txt.contains("26.1.2")
-        assert txt.contains("230116 bytes")
-        assert txt.contains("1394 entries")
-        assert txt.contains("3439 entries total")
-        assert txt.contains("474144 bytes")
+        assert txt.contains("232343 bytes")
+        assert txt.contains("1407 entries")
+        assert txt.contains("3465 entries total")
+        assert txt.contains("478081 bytes")
         assert txt.contains("verified: true")
 
         let p17: str = pjoin(out_dir, "1.7.10.mvmap")
@@ -235,8 +235,8 @@ test "cli_mvmap_dump_all_counts_and_sizes" {
         let exp21: Vec<u8> = match mappings.builtin_mvmap_for(wire.MC_1_21_1) { .Some(v) => move v, .None => Vec.new<u8>() }
         let exp26: Vec<u8> = match mappings.builtin_mvmap_for(wire.MC_26_1_2) { .Some(v) => move v, .None => Vec.new<u8>() }
         assert exp17.len() == 71265u64
-        assert exp21.len() == 172763u64
-        assert exp26.len() == 230116u64
+        assert exp21.len() == 174473u64
+        assert exp26.len() == 232343u64
 
         match fs_read_bytes(p17) {
             .Some(b) => assert std.bytes.eq(b.view_of(), exp17.view_of()) && mappings.mvmap_verify(b.view_of()),
@@ -258,11 +258,11 @@ test "cli_mvmap_dump_all_counts_and_sizes" {
         assert is_valid_json_text(js)
         assert js.contains("\"ok\":true")
         assert js.contains("\"mc\":\"all\"")
-        assert js.contains("\"total_bytes\":474144")
-        assert js.contains("\"total_entries\":3439")
-        assert js.contains("\"total_classes\":855")
+        assert js.contains("\"total_bytes\":478081")
+        assert js.contains("\"total_entries\":3465")
+        assert js.contains("\"total_classes\":861")
         assert js.contains("\"total_fields\":727")
-        assert js.contains("\"total_methods\":1857")
+        assert js.contains("\"total_methods\":1877")
         assert js.contains("\"verified\":true")
 
         // Using an existing regular file as --out-dir fails with exit 1 without clobbering it.
@@ -1191,7 +1191,7 @@ test "cli_mvmap_dump_single_atomic_only_no_fallback" {
         let _ = mvmap_test_take_out(cap)
         assert mvmap_fault_direct_writes(fst) == 0u64
         match fs_read_bytes(existing_p) {
-            .Some(b) => assert b.len() == 172763u64 && mappings.mvmap_verify(b.view_of()),
+            .Some(b) => assert b.len() == 174473u64 && mappings.mvmap_verify(b.view_of()),
             .None => assert false,
         }
     }
@@ -1278,8 +1278,8 @@ test "cli_mvmap_dump_all_rollback_preserves_existing_and_removes_created" {
         }
         let _ = mvmap_test_take_out(cap)
         match fs_read_bytes(p17) { .Some(b) => assert b.len() == 71265u64 && mappings.mvmap_verify(b.view_of()), .None => assert false }
-        match fs_read_bytes(p21) { .Some(b) => assert b.len() == 172763u64 && mappings.mvmap_verify(b.view_of()), .None => assert false }
-        match fs_read_bytes(p26) { .Some(b) => assert b.len() == 230116u64 && mappings.mvmap_verify(b.view_of()), .None => assert false }
+        match fs_read_bytes(p21) { .Some(b) => assert b.len() == 174473u64 && mappings.mvmap_verify(b.view_of()), .None => assert false }
+        match fs_read_bytes(p26) { .Some(b) => assert b.len() == 232343u64 && mappings.mvmap_verify(b.view_of()), .None => assert false }
         assert fs_read_text(keep) == .Some("keep-unrelated")
         assert fs_list_sorted_names(out_dir).len() == 4u64
 
@@ -1692,7 +1692,7 @@ test "cli_mvmap_dump_serializes_concurrent_writers_with_lock" {
         let _ = mvmap_test_take_out(cap)
         assert !fs_exists(lock_p)
         match fs_read_bytes(active_p) {
-            .Some(b) => assert b.len() == 172763u64 && mappings.mvmap_verify(b.view_of()),
+            .Some(b) => assert b.len() == 174473u64 && mappings.mvmap_verify(b.view_of()),
             .None => assert false,
         }
 

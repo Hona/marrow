@@ -1,0 +1,258 @@
+namespace runtime
+
+priv fn mm_row(slot: u32, id: str, version: str) -> kit_studio.ModRowData {
+    kit_studio.ModRowData {
+        slot
+        id: id.clone()
+        name: ""
+        caps_label: ""
+        has_host_caps: false
+        enabled: true
+        traps: 0u32
+        last_us: 0u32
+        version: version.clone()
+    }
+}
+
+priv fn mm_frame(mut ctx: ui.UiContext, mut st: ModsMenuState, rows: [kit_studio.ModRowData], mx: f32, my: f32, clicked: bool, scroll: f32) {
+    ui.begin_frame_logical(mut ctx, 427i32, 240i32, 1.0f32, mx, my, clicked, clicked, scroll)
+    ui.set_owner_mod(mut ctx, "marrow")
+    rt_mods_menu_render(mut st, mut ctx, rows)
+}
+
+priv fn mm_node(ctx: ui.UiContext, id: str) -> Option<marrow.Rect> {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == id {
+            return .Some(ctx.nodes[i].bounds)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "mods_menu_lists_and_closes" {
+    let rows: Vec<kit_studio.ModRowData> = [mm_row(0u32, "jei", "0.1.0"), mm_row(1u32, "sethome", "0.2.0")]
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let st: ModsMenuState = ModsMenuState { on_title: true, open: true }
+    mm_frame(mut ctx, mut st, rows.view_of(), 5.0f32, 5.0f32, true, 0.0f32)
+    assert st.open
+    assert mm_node(ctx, "mod:marrow/mods.list.jei.row") is .Some(_)
+    assert mm_node(ctx, "mod:marrow/mods.list.sethome.row") is .Some(_)
+    let .Some(done) = mm_node(ctx, "mod:marrow/mods.done") else {
+        assert false
+        return
+    }
+    mm_frame(mut ctx, mut st, rows.view_of(), done.x + 5.0f32, done.y + 5.0f32, true, 0.0f32)
+    assert !st.open && st.on_title
+
+    // Leaving the title screen closes an open list.
+    st.open = true
+    rt_mods_menu_set_title(mut st, false)
+    assert st == ModsMenuState.new()
+}
+
+test "mods_menu_scrolls_long_lists" {
+    let rows: Vec<kit_studio.ModRowData> = Vec.new<kit_studio.ModRowData>()
+    let i: u32 = 0u32
+    while i < 40u32 {
+        rows.push(mm_row(i, "many${i}", "1.0.0"))
+        rows[i.to_u64()].description = "A line of text."
+        i += 1u32
+    }
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let st: ModsMenuState = ModsMenuState { on_title: true, open: true }
+    mm_frame(mut ctx, mut st, rows.view_of(), 213.0f32, 100.0f32, false, 0.0f32)
+    assert mm_node(ctx, "mod:marrow/mods.list.many0.row") is .Some(_)
+    mm_frame(mut ctx, mut st, rows.view_of(), 213.0f32, 100.0f32, false, -200.0f32)
+    let .Some(last) = mm_node(ctx, "mod:marrow/mods.list.many39.row") else {
+        assert false
+        return
+    }
+    assert last.y + last.h <= 240.0f32 - 34.0f32
+
+    let none: Vec<kit_studio.ModRowData> = Vec.new<kit_studio.ModRowData>()
+    mm_frame(mut ctx, mut st, none.view_of(), 0.0f32, 0.0f32, false, 0.0f32)
+    assert mm_node(ctx, "mod:marrow/mods.done") is .Some(_)
+}
+
+test "mods_menu_through_runtime_dispatch" {
+    let mock = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            // A mod with no HUD hook must still be listed, with the text from its language file.
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            let _m0: u32 = pack.ClotBuilder.add_mod(mut cb, "sethome", "0.3.1", 0u8, 0u64, wire.HOOK_COMMAND_EXEC)
+            let desc: str = "Save places and teleport back."
+            let loc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+            loc.push_u32_le(0x434F4C4Du32)
+            loc.push_u32_le(1u32)
+            loc.push_u32_le(1u32)
+            loc.push_u32_le(desc.len().to_u32())
+            loc.push_u64_le(std.hash.xxh64("mod.sethome.description", 0u64))
+            loc.push_u32_le(0u32)
+            loc.push_u32_le(0u32)
+            loc.push_u32_le(0u32)
+            loc.push_u32_le(desc.len().to_u32())
+            loc.push_str(desc)
+            pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_LOCALIZATION, 1u32, loc.view_of())
+            let img: Vec<u8> = pack.ClotBuilder.finish(move cb)
+            let img_addr: u64 = test_alloc_copy(img.view_of())
+            defer RtC.mrt_free(img_addr)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            let ev_addr: u64 = RtC.mrt_alloc_zero(wire.EVENT_RING_BYTES)
+            defer RtC.mrt_free(ev_addr)
+            test_init_offheap_frame(f_addr, ev_addr, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+            raw_write_f32(f_addr + wire.HF_GUI_SCALE, 2.0f32)
+
+            rt_shutdown()
+            ensure_slots()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let uh: u64 = ui_handle()
+
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c0.clot_addrs[0u64] = img_addr
+            c0.clot_lens[0u64] = img.len()
+            c0.shader_host_enabled = false
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            sync_clot_mod_tables(mut c0, mut b0)
+            assert b0.mods[BUILTIN_MOD_COUNT.to_u64()].id == "sethome"
+            assert b0.mods[BUILTIN_MOD_COUNT.to_u64()].version == "0.3.1"
+            c0.active_hooks_mask = rt_compute_active_hooks(c0, b0.mods)
+            assert (c0.active_hooks_mask & wire.HOOK_HUD_2D) == 0u64
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            // Opening does nothing away from the title screen.
+            assert test_set_cfg(0u64, MODS_MENU_OPEN_CFG_KEY, "1") == 0i32
+            assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_HUD_2D) == 0u64
+            assert test_set_cfg(0u64, MODS_MENU_TITLE_CFG_KEY, "1") == 0i32
+            assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_HUD_2D) == 0u64
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32)
+            assert (rt_dispatch(f_addr, wire.HOOK_INPUT) & wire.OUT_CANCEL_EVENT) == 0u32
+
+            assert test_set_cfg(0u64, MODS_MENU_OPEN_CFG_KEY, "1") == 0i32
+            assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_HUD_2D) != 0u64
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b1.clot_addrs[0u64] = img_addr
+            b1.clot_lens[0u64] = img.len()
+            let rows: Vec<kit_studio.ModRowData> = rt_mods_menu_rows(b1)
+            std.hot.box_put<HostBridge>(bh, move b1)
+            assert rows.len() == 1u64 && rows[0u64].version == "0.3.1"
+            assert rows[0u64].description == desc
+
+            // The open list takes every event and shows the mod.
+            let in_blk: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+            assert (in_blk & wire.OUT_CANCEL_EVENT) != 0u32
+            let _h1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let ctx1: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let listed: bool = mm_node(ctx1, "mod:marrow/mods.list.sethome.row") is .Some(_)
+            std.hot.box_put<ui.UiContext>(uh, move ctx1)
+            assert listed
+
+            test_push_key_event(ev_addr, marrow.KEY_ESCAPE, 1i32)
+            let in_esc: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+            assert (in_esc & wire.OUT_CANCEL_EVENT) != 0u32
+            test_push_key_event(ev_addr, marrow.KEY_ESCAPE, 0i32)
+            let in_after: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+            assert (in_after & wire.OUT_CANCEL_EVENT) == 0u32
+
+            // An agent key only reaches the tick, and closes the list there.
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c1.mods_menu.open = true
+            c1.keys_tapped_tick = bitmap_set(mut c1.keys_tapped_tick, marrow.KEY_ESCAPE, true)
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+            let _tk: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let closed: bool = !c2.mods_menu.open && c2.mods_menu.on_title
+            std.hot.box_put<RuntimeCore>(ch, move c2)
+            assert closed
+
+            // In a world the mod is back to its own hooks.
+            assert test_set_cfg(0u64, MODS_MENU_TITLE_CFG_KEY, "0") == 0i32
+            assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_HUD_2D) == 0u64
+        }
+    }
+}
+
+priv fn mm_mloc1(key: str, val: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u32_le(RT_MLOC_MAGIC)
+    b.push_u32_le(1u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(val.len().to_u32())
+    b.push_u64_le(std.hash.xxh64(key, 0u64))
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(val.len().to_u32())
+    b.push_str(val)
+    b
+}
+
+// `MLOC` v2 as `marrow fuse` writes it: one v1 table per locale, `de_de` then `en_us`.
+priv fn mm_mloc2_clot(def_idx: u16, bad_len: bool) -> Vec<u8> {
+    let tables: Vec<std.bytes.Bytes> = [mm_mloc1("k", "Hallo"), mm_mloc1("k", "Hello")]
+    let tags: [str; 2] = ["de_de", "en_us"]
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_u32_le(RT_MLOC_MAGIC)
+    b.push_u32_le(2u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(def_idx)
+    b.push_u32_le(0u32)
+    let off: u64 = RT_MLOC_V2_HDR + 2u64 * RT_MLOC_V2_DIR
+    let i: u64 = 0u64
+    while i < 2u64 {
+        b.push_str(tags[i])
+        let pad: u64 = tags[i].len()
+        while pad < 16u64 {
+            b.push_byte(0u8)
+            pad += 1u64
+        }
+        b.push_u32_le(off.to_u32())
+        b.push_u32_le(if bad_len { 0xFFFF_FFF0u32 } else { tables[i].len().to_u32() })
+        off += tables[i].len()
+        i += 1u64
+    }
+    b.push_bytes(tables[0u64].view_of())
+    b.push_bytes(tables[1u64].view_of())
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_LOCALIZATION, 2u32, b.view_of())
+    pack.ClotBuilder.finish(move cb)
+}
+
+test "localize_reads_the_default_locale_of_fused_packs" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("mloc2-localize")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let key: u64 = std.hash.xxh64("k", 0u64)
+        let cases: [(u16, bool); 4] = [(1u16, false), (0u16, false), (0xFFFFu16, false), (1u16, true)]
+        let want: [str; 4] = ["Hello", "Hallo", "", ""]
+        let c: u64 = 0u64
+        while c < 4u64 {
+            let img: Vec<u8> = mm_mloc2_clot(cases[c].0, cases[c].1)
+            let addr: u64 = test_alloc_copy(img.view_of())
+            let addrs: [u64; 16] = [0u64; 16]
+            let lens: [u64; 16] = [0u64; 16]
+            let gens: [u64; 16] = [0u64; 16]
+            addrs[0u64] = addr
+            lens[0u64] = img.len()
+            let out: [u8; 16] = [0u8; 16]
+            let n: i64 = clot_slots_copy_locale(addrs, lens, gens, key, mut out)
+            assert n == (if want[c].len() == 0u64 { CLOT_COPY_MISS } else { 5i64 })
+            assert n < 0i64 || bytes_to_str(out[0u64..5u64]) == want[c]
+            assert clot_slots_copy_locale(addrs, lens, gens, key + 1u64, mut out) == CLOT_COPY_MISS
+            RtC.mrt_free(addr)
+            c += 1u64
+        }
+    }
+}

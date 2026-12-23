@@ -199,6 +199,10 @@ pub struct ModRowData {
     pub last_us: u32
     /// `true` when this mod is statically fused into the runtime (`marrow.ModInfo.is_builtin`).
     pub is_builtin: bool = false
+    /// Version shown by `mod_list_view_readonly`, or `""` when unknown.
+    pub version: str = ""
+    /// Short text shown under the name by `mod_list_view_readonly`, or `""` for none.
+    pub description: str = ""
 }
 
 /// Builds a `ModRowData` snapshot from a `marrow.ModInfo` record and display labels,

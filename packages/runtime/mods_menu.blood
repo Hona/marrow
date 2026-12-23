@@ -1,0 +1,115 @@
+namespace runtime
+
+// Full-screen mod list over the vanilla title screen, built from `kit_studio` widgets.
+// The host adapter owns the button: it adds a vanilla `Mods` button to the title screen and
+// sets `ui.mods_menu_open` when the player presses it.
+
+/// Config key a host adapter sets to `"1"` while the vanilla title screen is open.
+pub const MODS_MENU_TITLE_CFG_KEY: str = "ui.mc_title_screen"
+/// Config key a host adapter sets to `"1"` each time the player presses the `Mods` button.
+pub const MODS_MENU_OPEN_CFG_KEY: str = "ui.mods_menu_open"
+
+priv const RT_MODS_MENU_OWNER: str = "marrow"
+priv const RT_MODS_MENU_DESC_MAX: u64 = 256u64
+
+/// Title-screen mod list state held in `RuntimeCore`.
+@derive(Copy, Eq)
+pub struct ModsMenuState {
+    /// `true` while the host reports the vanilla title screen.
+    pub on_title: bool
+    /// `true` while the mod list covers the title screen.
+    pub open: bool
+}
+
+/// Returns a closed `ModsMenuState` away from the title screen.
+pub fn ModsMenuState.new() -> ModsMenuState {
+    ModsMenuState { on_title: false, open: false }
+}
+
+// Looks up `mod.<id>.description`, which a mod ships in `assets/<id>/lang/<locale>.json`.
+priv fn rt_mods_menu_description(b: HostBridge, id: str) -> str needs { sys.SysC } {
+    let buf: [u8; 256] = [0u8; 256]
+    let key: u64 = std.hash.xxh64("mod.${id}.description", 0u64)
+    let total: i64 = clot_slots_copy_locale(b.clot_addrs, b.clot_lens, b.clot_gens, key, mut buf)
+    if total <= 0i64 {
+        return ""
+    }
+    let cut: bool = total.to_u64() > RT_MODS_MENU_DESC_MAX
+    let n: u64 = if cut { RT_MODS_MENU_DESC_MAX } else { total.to_u64() }
+    let raw: [u8] = buf[0u64..n]
+    bytes_to_str(raw[0u64..svc_utf8_clamped_len(raw, cut)])
+}
+
+// Unused slots carry the placeholder ID `mod_<slot>`.
+priv fn rt_mods_menu_rows(b: HostBridge) -> Vec<kit_studio.ModRowData> needs { sys.SysC } {
+    let rows: Vec<kit_studio.ModRowData> = Vec.with_capacity<kit_studio.ModRowData>(b.mods.len())
+    let i: u64 = 0u64
+    while i < b.mods.len() {
+        if b.mods[i].id != "mod_${b.mods[i].slot}" {
+            rows.push(kit_studio.ModRowData {
+                slot: b.mods[i].slot
+                id: b.mods[i].id.clone()
+                name: ""
+                caps_label: ""
+                has_host_caps: false
+                enabled: b.mods[i].enabled && !b.mods[i].quarantined
+                traps: b.mods[i].traps
+                last_us: b.mods[i].last_us
+                version: b.mods[i].version.clone()
+                description: rt_mods_menu_description(b, b.mods[i].id)
+            })
+        }
+        i += 1u64
+    }
+    rows
+}
+
+/// Draws the open mod list page in logical GUI pixels.
+priv fn rt_mods_menu_render(mut st: ModsMenuState, mut ctx: ui.UiContext, rows: [kit_studio.ModRowData]) {
+    let th: kit_studio.StudioTheme = kit_studio.StudioTheme.dark()
+    let w: f32 = ctx.width.to_f32()
+    let h: f32 = ctx.height.to_f32()
+    ui.rect_fill(mut ctx, marrow.rect(0.0f32, 0.0f32, w, h), th.tokens.surface_1, 0u8)
+    let page: layout.Rect = layout.center_in(layout.rect(0.0f32, 0.0f32, w, h), math.clamp_f32(w - 16.0f32, 0.0f32, 340.0f32), h - 16.0f32)
+    let body: layout.Rect = kit_studio.drawer_at(mut ctx, th, "mods.page", "Mods (${rows.len()})", page, kit_studio.DRAWER_PAD)
+    let list_r: layout.Rect = layout.rect(body.x, body.y, body.w, body.h - 26.0f32)
+    let _: kit_studio.ModListAction = kit_studio.mod_list_view_readonly(mut ctx, th, "mods.list", rows, "", list_r)
+    let done_r: layout.Rect = layout.rect(std.f32.floor(w * 0.5f32) - 100.0f32, body.y + body.h - 20.0f32, 200.0f32, 20.0f32)
+    if kit_studio.bevel_button(mut ctx, th, "mods.done", "Done", done_r) {
+        st.open = false
+    }
+}
+
+/// Applies `ui.mc_title_screen`. Leaving the title screen closes the list.
+priv fn rt_mods_menu_set_title(mut st: ModsMenuState, on_title: bool) {
+    st.on_title = on_title
+    if !on_title {
+        st.open = false
+    }
+}
+
+// Keeps every key, click, and scroll away from the vanilla screen under the open list.
+// `Escape` closes the list. Returns `true` when the event was consumed.
+priv fn rt_mods_menu_consume_input(mut core: RuntimeCore) -> bool needs { RtC } {
+    if !core.mods_menu.open {
+        return false
+    }
+    if bitmap_get(core.keys_tapped_tick, marrow.KEY_ESCAPE) {
+        core.mods_menu.open = false
+        rt_clear_consumed_escape_keys(mut core)
+    }
+    true
+}
+
+priv fn rt_mods_menu_render_hud(mut core: RuntimeCore, bh: u64, uh: u64) needs { sys.SysC, RtC } {
+    if !core.mods_menu.open {
+        return
+    }
+    set_ui_owner(RT_MODS_MENU_OWNER)
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let rows: Vec<kit_studio.ModRowData> = rt_mods_menu_rows(b)
+    std.hot.box_put<HostBridge>(bh, move b)
+    let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    rt_mods_menu_render(mut core.mods_menu, mut ctx, rows.view_of())
+    std.hot.box_put<ui.UiContext>(uh, move ctx)
+}

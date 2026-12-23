@@ -19,6 +19,9 @@ priv const MOD_ROW_PAD_L: f32 = 4.0f32
 priv const MOD_ROW_PAD_R: f32 = 3.0f32
 priv const MOD_DOT_SIZE: f32 = 4.0f32
 priv const MOD_DOT_GAP: f32 = 3.0f32
+priv const MOD_DESC_X: f32 = MOD_ROW_PAD_L + MOD_DOT_SIZE + MOD_DOT_GAP
+priv const MOD_DESC_LINE_H: f32 = 10.0f32
+priv const MOD_DESC_LINES: u64 = 2u64
 priv const SEARCH_ICON_SIZE: f32 = 7.0f32
 
 // ---------------------------------------------------------------------------
@@ -1286,6 +1289,66 @@ pub fn mod_list_view(
     filter: str,
     area: layout.Rect,
 ) -> ModListAction {
+    mod_list_impl(mut ctx, th, id_prefix, mods, filter, area, true)
+}
+
+/// Renders the `mod_list_view` rows without the enable checkbox and `Reload` button, for
+/// screens that only show what is loaded. The version takes the timing column, the badge
+/// appears only for a mod that is off or has trapped, and the description wraps to at most
+/// two lines under the name.
+pub fn mod_list_view_readonly(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id_prefix: str,
+    mods: [ModRowData],
+    filter: str,
+    area: layout.Rect,
+) -> ModListAction {
+    mod_list_impl(mut ctx, th, id_prefix, mods, filter, area, false)
+}
+
+// Text width left for a description, always clear of the scrollbar so wrapping never
+// depends on whether the list scrolls.
+priv fn mod_desc_width(inner_w: f32) -> f32 {
+    max_f32(inner_w - MOD_SCROLL_W - 2.0f32 - MOD_DESC_X - MOD_ROW_PAD_R, 0.0f32)
+}
+
+// Wraps `m.description` into at most `MOD_DESC_LINES` lines, cutting the last one with `..`.
+priv fn mod_desc_lines(ctx: ui.UiContext, m: ModRowData, widths: [f32; 128], max_w: f32) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let wrapped: Vec<text.WrappedLine> = Vec.new<text.WrappedLine>()
+    text.wrap_widths(m.description, widths, 6.0f32, max_w, mut wrapped)
+    let i: u64 = 0u64
+    while i < wrapped.len() && i < MOD_DESC_LINES {
+        let start: u64 = wrapped[i].start.to_u64()
+        let end: u64 = start + wrapped[i].len.to_u64()
+        if i + 1u64 == MOD_DESC_LINES && wrapped.len() > MOD_DESC_LINES {
+            out.push(truncate_head(ctx, m.description[start..m.description.len()].clone(), max_w))
+        } else {
+            out.push(m.description[start..end].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn mod_row_height(desc_lines: u64) -> f32 {
+    if desc_lines == 0u64 {
+        MOD_ROW_HEIGHT
+    } else {
+        MOD_ROW_HEIGHT + desc_lines.to_f32() * MOD_DESC_LINE_H + 3.0f32
+    }
+}
+
+priv fn mod_list_impl(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id_prefix: str,
+    mods: [ModRowData],
+    filter: str,
+    area: layout.Rect,
+    controls: bool,
+) -> ModListAction {
     let sr: layout.Rect = snap_lrect(area)
     if layout.rect_is_empty(sr) {
         let _: f32 = ui.update_scrollbar_drag(mut ctx, id_prefix, marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), 0.0f32, 0.0f32, 12.0f32)
@@ -1299,9 +1362,22 @@ pub fn mod_list_view(
     }
 
     let needle: str = filter.trim()
+    let widths: [f32; 128] = [6.0f32; 128]
+    if !controls {
+        let ci: u64 = 32u64
+        while ci < 127u64 {
+            let (slot, _): (u32, u64) = ui.decode_utf8_glyph([ci.to_u8()], 0u64)
+            widths[ci] = ui.glyph_advance_ctx(ctx, slot)
+            ci += 1u64
+        }
+    }
+    let desc_w: f32 = mod_desc_width(inner.w)
+    let descs: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(mods.len())
+    let content_h: f32 = 0.0f32
     let total_matches: u64 = 0u64
     let i: u64 = 0u64
     while i < mods.len() {
+        descs.push(if controls { Vec.new<str>() } else { mod_desc_lines(ctx, mods[i], widths, desc_w) })
         let m_id: str = mods[i].id
         let m_name: str = mods[i].name
         let m_caps: str = mods[i].caps_label
@@ -1310,11 +1386,11 @@ pub fn mod_list_view(
             || contains_ascii_icase(m_caps, needle)
         {
             total_matches += 1u64
+            content_h += mod_row_height(descs[i].len())
         }
         i += 1u64
     }
 
-    let content_h: f32 = total_matches.to_f32() * MOD_ROW_HEIGHT
     let has_scroll: bool = content_h > inner.h && inner.w > MOD_SCROLL_W + 24.0f32
     let track: layout.Rect = layout.rect(
         inner.x + inner.w - MOD_SCROLL_W,
@@ -1363,13 +1439,14 @@ pub fn mod_list_view(
             || contains_ascii_icase(m.name, needle)
             || contains_ascii_icase(m.caps_label, needle)
         if matches {
+            let row_h: f32 = mod_row_height(descs[i].len())
             if ry >= view_bot {
                 break
             }
-            if ry + MOD_ROW_HEIGHT > view_top {
-                let row_r: layout.Rect = layout.rect(inner.x, ry, content_w, MOD_ROW_HEIGHT)
-                let show_reload: bool = row_r.w >= MOD_RELOAD_W + MOD_ROW_PAD_L + MOD_ROW_PAD_R
-                let show_chk: bool = row_r.w >= (if show_reload { MOD_RELOAD_W + MOD_CTRL_GAP } else { 0.0f32 })
+            if ry + row_h > view_top {
+                let row_r: layout.Rect = layout.rect(inner.x, ry, content_w, row_h)
+                let show_reload: bool = controls && row_r.w >= MOD_RELOAD_W + MOD_ROW_PAD_L + MOD_ROW_PAD_R
+                let show_chk: bool = controls && row_r.w >= (if show_reload { MOD_RELOAD_W + MOD_CTRL_GAP } else { 0.0f32 })
                     + CHECKBOX_SIZE + MOD_ROW_PAD_L + MOD_ROW_PAD_R
                 let reload_x: f32 = row_r.x + row_r.w - MOD_RELOAD_W - MOD_ROW_PAD_R
                 let reload_y: f32 = row_r.y + floor_f32((MOD_ROW_HEIGHT - MOD_RELOAD_H) * 0.5f32)
@@ -1398,7 +1475,7 @@ pub fn mod_list_view(
                     th.tokens.text_muted
                 }
                 let label: str = if m.name.len() > 0u64 { m.name } else { m.id }
-                let timing: str = format_mod_timing(m.traps, m.last_us)
+                let timing: str = if controls { format_mod_timing(m.traps, m.last_us) } else { m.version.clone() }
 
                 let right_limit: f32 = if show_chk {
                     chk_x - MOD_CTRL_GAP
@@ -1426,6 +1503,7 @@ pub fn mod_list_view(
                     th.tokens.text_secondary
                 }
                 let show_badge: bool = right_limit - row_r.x >= MOD_BADGE_W + 76.0f32
+                    && (controls || m.traps > 0u32 || !m.enabled)
                 if show_badge {
                     let bx: f32 = right_limit - MOD_BADGE_W
                     let by: f32 = row_r.y + floor_f32((MOD_ROW_HEIGHT - PILL_HEIGHT) * 0.5f32)
@@ -1468,10 +1546,16 @@ pub fn mod_list_view(
                     let lcol: u32 = if m.enabled { th.tokens.text_primary } else { th.tokens.text_muted }
                     draw_text_shadowed(mut ctx, fit_l, lx, text_y, lcol)
                 }
+                let di: u64 = 0u64
+                while di < descs[i].len() {
+                    let dy: f32 = row_r.y + MOD_ROW_HEIGHT - 1.0f32 + di.to_f32() * MOD_DESC_LINE_H
+                    draw_text_shadowed(mut ctx, descs[i][di], row_r.x + MOD_DESC_X, dy, th.tokens.text_muted)
+                    di += 1u64
+                }
                 if row_hov { ui.set_capture_mouse(mut ctx, true) }
                 let row_inj: bool = poll_injected_click(mut ctx, row_id, marrow.UiRole.Button)
                 let row_clicked: bool = (row_hov && ctx.mouse_clicked) || row_inj
-                ui.push_ui_node(mut ctx, row_id, marrow.UiRole.Button, label, 0.0f32, row_clicked, true, false, to_mrect(left_r))
+                ui.push_ui_node(mut ctx, row_id, marrow.UiRole.Button, label, 0.0f32, row_clicked, true, false, marrow.rect(left_r.x, left_r.y, left_r.w, row_h))
 
                 let next_on: bool = if show_chk {
                     checkbox(mut ctx, th, "${id_prefix}.${m.id}.toggle", m.enabled, chk_x, chk_y)
@@ -1492,7 +1576,7 @@ pub fn mod_list_view(
                     action = ModListAction.Select { slot: m.slot }
                 }
             }
-            ry += MOD_ROW_HEIGHT
+            ry += row_h
         }
         i += 1u64
     }

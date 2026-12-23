@@ -7773,6 +7773,12 @@ public final class MinecraftAdapter21Test {
         e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getModelManager",
             "()L" + Mc21PatchPlan.MOJANG_MODEL_MANAGER + ";", "getModelManager", "()Ljava/lang/Object;"));
         e.add(rawClass("net/minecraft/client/gui/screens/inventory/AbstractContainerScreen", cCs));
+        for (String[] c : FakeTitleScreen.classes()) {
+            e.add(rawClass(c[0], c[1]));
+        }
+        for (String[] m : FakeTitleScreen.methods()) {
+            e.add(rawMethod(m[0], m[1], m[2], m[3], m[4]));
+        }
         e.add(rawClass("net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen", cCr));
         e.add(rawField("net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen",
             "searchBox", "searchBox", "L" + cEb + ";"));
@@ -7852,6 +7858,7 @@ public final class MinecraftAdapter21Test {
             checkEq("0", b.configs.get("ui.mc_container_screen"), "V4 21 init resets ui.mc_container_screen=0");
             checkEq("0", b.configs.get("ui.mc_creative_screen"), "V4 21 init resets ui.mc_creative_screen=0");
             checkEq("0", b.configs.get("ui.mc_creative_search"), "V4 21 init resets ui.mc_creative_search=0");
+            checkEq("0", b.configs.get("ui.mc_title_screen"), "V4 21 init resets ui.mc_title_screen=0");
 
             // Arm B gate: HOOK_VESSEL_TERRAIN_DRAW == 0 skips onChunkEvent ingest and MMDL2 modelManager lookup.
             V4Level21 cliLvl = new V4Level21(true);
@@ -7966,9 +7973,34 @@ public final class MinecraftAdapter21Test {
             ad.onTick(mc, HostAbi.MC_1_21_1);
             checkEq(steady, b.setConfigCalls.get(), "V4 21 steady chat emits 0 setConfig calls");
 
+            FakeTitleScreen.Screen titleScr = new FakeTitleScreen.Screen();
+            mc.screen = titleScr;
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            checkEq("1", b.configs.get("ui.mc_title_screen"), "V4 21 title=1");
+            checkEq("0", b.configs.get("ui.mc_container_screen"), "V4 21 title container=0");
+            FakeTitleScreen.Button modsBtn = titleScr.mods();
+            check(modsBtn != null && "Mods".equals(modsBtn.message.text), "V4 21 title gets one Mods button");
+            check(modsBtn != null && modsBtn.x == 304 && modsBtn.y == 108 && modsBtn.width == 48 && modsBtn.height == 20,
+                "V4 21 Mods sits right of the first button at its height");
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            check(titleScr.mods() == modsBtn, "V4 21 Mods is not added twice");
+            check(b.configs.get("ui.mods_menu_open") == null, "V4 21 Mods stays closed until pressed");
+            modsBtn.onPress.onPress(modsBtn);
+            checkEq("1", b.configs.get("ui.mods_menu_open"), "V4 21 pressing Mods opens the list");
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            check(titleScr.focusClears == 1, "V4 21 Mods drops its focus once after a press");
+            titleScr.rebuild(60);
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            check(titleScr.mods() != null && titleScr.mods().x == 264, "V4 21 Mods comes back after a rebuild");
+            steady = b.setConfigCalls.get();
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            checkEq(steady, b.setConfigCalls.get(), "V4 21 steady title emits 0 setConfig calls");
+
             mc.screen = new V4ContainerScreen21();
             ad.onTick(mc, HostAbi.MC_1_21_1);
             checkEq("1", b.configs.get("ui.mc_container_screen"), "V4 21 container=1");
+            checkEq("0", b.configs.get("ui.mc_title_screen"), "V4 21 container title=0");
             checkEq("0", b.configs.get("ui.mc_creative_screen"), "V4 21 container creative=0");
 
             V4CreativeScreen21 cr = new V4CreativeScreen21();
@@ -7996,6 +8028,14 @@ public final class MinecraftAdapter21Test {
             checkEq("0", b.configs.get("ui.mc_container_screen"), "V4 21 uninstall resets container=0");
             checkEq("0", b.configs.get("ui.mc_creative_screen"), "V4 21 uninstall resets creative=0");
             checkEq("0", b.configs.get("ui.mc_creative_search"), "V4 21 uninstall resets search=0");
+            mc.screen = new FakeTitleScreen.Screen();
+            ad.install();
+            ad.onInit(mc, HostAbi.MC_1_21_1);
+            ad.onTick(mc, HostAbi.MC_1_21_1);
+            checkEq("1", b.configs.get("ui.mc_title_screen"), "V4 21 title=1 before uninstall");
+            ad.uninstall();
+            checkEq("0", b.configs.get("ui.mc_title_screen"), "V4 21 uninstall resets title=0");
+            mc.screen = cr;
 
             ad.install();
             ad.onInit(mc, HostAbi.MC_1_21_1);

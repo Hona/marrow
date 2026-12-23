@@ -107,6 +107,9 @@ public final class MinecraftAdapter21
     private static final MethodType MT_J_O = MethodType.methodType(long.class, Object.class);
     private static final MethodType MT_F_ = MethodType.methodType(float.class);
     private static final MethodType MT_FA_ = MethodType.methodType(float[].class);
+    private static final MethodType MT_V_O = MethodType.methodType(void.class, Object.class);
+    private static final MethodType MT_O_OIIII = MethodType.methodType(
+        Object.class, Object.class, int.class, int.class, int.class, int.class);
     private static final MethodType MT_F_OF = MethodType.methodType(float.class, Object.class, float.class);
     private static final MethodType MT_F_OOF = MethodType.methodType(float.class, Object.class, Object.class, float.class);
     private static final MethodType MT_D_O = MethodType.methodType(double.class, Object.class);
@@ -213,10 +216,13 @@ public final class MinecraftAdapter21
     private static final String CFG_UI_MC_CONTAINER_SCREEN = "ui.mc_container_screen";
     private static final String CFG_UI_MC_CREATIVE_SCREEN = "ui.mc_creative_screen";
     private static final String CFG_UI_MC_CREATIVE_SEARCH = "ui.mc_creative_search";
+    private static final String CFG_UI_MC_TITLE_SCREEN = "ui.mc_title_screen";
+    private static final String CFG_UI_MODS_MENU_OPEN = "ui.mods_menu_open";
     private static final String MOJANG_CREATIVE_SCREEN =
         "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen";
     private static final String MOJANG_EDIT_BOX =
         "net/minecraft/client/gui/components/EditBox";
+    private static final String MOJANG_BUTTON = "net/minecraft/client/gui/components/Button";
     private static final String MOJANG_ABSTRACT_WIDGET =
         "net/minecraft/client/gui/components/AbstractWidget";
     private static final String MOJANG_ABSTRACT_CONTAINER_EVENT_HANDLER =
@@ -856,6 +862,8 @@ public final class MinecraftAdapter21
     private int lastMcContainerScreen = -1;
     private int lastMcCreativeScreen = -1;
     private int lastMcCreativeSearch = -1;
+    private int lastMcTitleScreen = -1;
+    private TitleModsButton titleModsButton;
     private NativeBackend lastScreenFlagsBackend;
     private Handles terrainRtHandles;
     private Object cachedRtSolid;
@@ -986,6 +994,7 @@ public final class MinecraftAdapter21
         this.lastMcContainerScreen = -1;
         this.lastMcCreativeScreen = -1;
         this.lastMcCreativeSearch = -1;
+        this.lastMcTitleScreen = -1;
         this.lastScreenFlagsBackend = null;
         clearCachedTerrainRenderTypes();
     }
@@ -8416,7 +8425,12 @@ public final class MinecraftAdapter21
         int container = 0;
         int creative = 0;
         int creativeSearch = 0;
+        int title = 0;
         if (screen != null && hnd != null) {
+            if (hnd.clsTitleScreen != null && hnd.clsTitleScreen.isInstance(screen)) {
+                title = 1;
+                ensureTitleModsButton(hnd, screen);
+            }
             if (hnd.clsAbstractContainerScreen != null && hnd.clsAbstractContainerScreen.isInstance(screen)) {
                 container = 1;
             }
@@ -8427,7 +8441,7 @@ public final class MinecraftAdapter21
                 }
             }
         }
-        publishMcScreenTypeFlags(container, creative, creativeSearch);
+        publishMcScreenTypeFlags(container, creative, creativeSearch, title);
     }
 
     private boolean isCreativeSearchActive(Handles hnd, Object screen) {
@@ -8466,7 +8480,36 @@ public final class MinecraftAdapter21
         }
     }
 
-    private void publishMcScreenTypeFlags(int container, int creative, int creativeSearch) {
+    /** Keeps the vanilla {@code Mods} button on the title screen. */
+    private void ensureTitleModsButton(Handles hnd, Object screen) {
+        TitleModsButton mods = this.titleModsButton;
+        if (mods == null) {
+            TitleModsButton.Handles th = hnd.titleMods;
+            if (th == null) {
+                return;
+            }
+            mods = new TitleModsButton(th, new Runnable() {
+                @Override
+                public void run() {
+                    NativeBackend backend = runtime.backend();
+                    if (backend != null && backend.isBound() && !runtime.isShutdown()) {
+                        backend.setConfig(0L, CFG_UI_MODS_MENU_OPEN, "1");
+                    }
+                }
+            });
+            this.titleModsButton = mods;
+        }
+        try {
+            mods.ensure(screen);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            handleInvokeError("TitleScreen.mods", t);
+        }
+    }
+
+    private void publishMcScreenTypeFlags(int container, int creative, int creativeSearch, int title) {
         if (runtime.isDedicatedServer() || runtime.isShutdown()) {
             return;
         }
@@ -8479,6 +8522,7 @@ public final class MinecraftAdapter21
             this.lastMcContainerScreen = -1;
             this.lastMcCreativeScreen = -1;
             this.lastMcCreativeSearch = -1;
+            this.lastMcTitleScreen = -1;
         }
         if (container != this.lastMcContainerScreen
             && backend.setConfig(0L, CFG_UI_MC_CONTAINER_SCREEN, container != 0 ? "1" : "0") == 0) {
@@ -8492,6 +8536,10 @@ public final class MinecraftAdapter21
             && backend.setConfig(0L, CFG_UI_MC_CREATIVE_SEARCH, creativeSearch != 0 ? "1" : "0") == 0) {
             this.lastMcCreativeSearch = creativeSearch;
         }
+        if (title != this.lastMcTitleScreen
+            && backend.setConfig(0L, CFG_UI_MC_TITLE_SCREEN, title != 0 ? "1" : "0") == 0) {
+            this.lastMcTitleScreen = title;
+        }
     }
 
     private void resetMcScreenTypeFlagsOnInit() {
@@ -8504,19 +8552,21 @@ public final class MinecraftAdapter21
             this.lastMcContainerScreen = -1;
             this.lastMcCreativeScreen = -1;
             this.lastMcCreativeSearch = -1;
+            this.lastMcTitleScreen = -1;
             return;
         }
-        publishMcScreenTypeFlags(0, 0, 0);
+        publishMcScreenTypeFlags(0, 0, 0, 0);
     }
 
     private void resetMcScreenTypeFlagsOnTeardown() {
         if (this.lastScreenFlagsBackend != null) {
-            publishMcScreenTypeFlags(0, 0, 0);
+            publishMcScreenTypeFlags(0, 0, 0, 0);
         }
         this.lastScreenFlagsBackend = null;
         this.lastMcContainerScreen = -1;
         this.lastMcCreativeScreen = -1;
         this.lastMcCreativeSearch = -1;
+        this.lastMcTitleScreen = -1;
     }
 
     private void syncMcPauseScreen(Handles hnd, Object screen) {
@@ -14466,6 +14516,8 @@ public final class MinecraftAdapter21
         final Class<?> clsReceivingLevelScreen;
         final Class<?> clsSelectWorldScreen;
         final Class<?> clsTitleScreen;
+        /** {@code null} when a member the title-screen button needs is unmapped. */
+        final TitleModsButton.Handles titleMods;
         final MethodHandle mScreenIsPause;
         final Class<?> clsAbstractContainerScreen;
         final Class<?> clsCreativeModeInventoryScreen;
@@ -14792,6 +14844,28 @@ public final class MinecraftAdapter21
         final MethodHandle mRandomCreateThreadSafe;
         final Object[] soundSourceValues;
 
+        /** Binds the title-screen {@code Mods} button, or returns {@code null} when this table lacks it. */
+        private static TitleModsButton.Handles bindTitleMods(MinecraftAdapter21 a, ClassLoader cl, SymbolTable s) {
+            if (s.findClass(MOJANG_BUTTON) == null) {
+                return null;
+            }
+            TitleModsButton.Handles t = new TitleModsButton.Handles();
+            t.widget = a.resolveClass(cl, s, MOJANG_ABSTRACT_WIDGET);
+            t.onPress = a.resolveClass(cl, s, MOJANG_BUTTON + "$OnPress");
+            t.children = adapt(a.bindMethod(cl, s, MOJANG_SCREEN, "children", "()Ljava/util/List;", false), MT_O_O);
+            t.add = adapt(a.bindMethod(cl, s, MOJANG_SCREEN, "addRenderableWidget", "(L" + MOJANG_GUI_EVENT_LISTENER + ";)L" + MOJANG_GUI_EVENT_LISTENER + ";", false), MT_O_OO);
+            t.clearFocus = adapt(a.bindMethod(cl, s, MOJANG_SCREEN, "clearFocus", "()V", false), MT_V_O);
+            t.x = adapt(a.bindMethod(cl, s, MOJANG_ABSTRACT_WIDGET, "getX", "()I", false), MT_I_O);
+            t.y = adapt(a.bindMethod(cl, s, MOJANG_ABSTRACT_WIDGET, "getY", "()I", false), MT_I_O);
+            t.width = adapt(a.bindMethod(cl, s, MOJANG_ABSTRACT_WIDGET, "getWidth", "()I", false), MT_I_O);
+            t.height = adapt(a.bindMethod(cl, s, MOJANG_ABSTRACT_WIDGET, "getHeight", "()I", false), MT_I_O);
+            t.literal = adapt(a.bindMethod(cl, s, "net/minecraft/network/chat/Component", "literal", "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;", true), MT_O_O);
+            t.builder = adapt(a.bindMethod(cl, s, MOJANG_BUTTON, "builder", "(Lnet/minecraft/network/chat/Component;L" + MOJANG_BUTTON + "$OnPress;)L" + MOJANG_BUTTON + "$Builder;", true), MT_O_OO);
+            t.bounds = adapt(a.bindMethod(cl, s, MOJANG_BUTTON + "$Builder", "bounds", "(IIII)L" + MOJANG_BUTTON + "$Builder;", false), MT_O_OIIII);
+            t.build = adapt(a.bindMethod(cl, s, MOJANG_BUTTON + "$Builder", "build", "()L" + MOJANG_BUTTON + ";", false), MT_O_O);
+            return t.complete() ? t : null;
+        }
+
         Handles(ClassLoader cl, SymbolTable s, MinecraftAdapter21 a) {
             this.loader = cl;
             this.symbols = s;
@@ -14822,6 +14896,7 @@ public final class MinecraftAdapter21
                 ? a.resolveClass(cl, s, WorldLoadAccel.MOJANG_SELECT_WORLD_SCREEN) : null;
             clsTitleScreen = s.findClass(WorldLoadAccel.MOJANG_TITLE_SCREEN) != null
                 ? a.resolveClass(cl, s, WorldLoadAccel.MOJANG_TITLE_SCREEN) : null;
+            titleMods = bindTitleMods(a, cl, s);
             clsAbstractContainerScreen = a.resolveClass(cl, s, "net/minecraft/client/gui/screens/inventory/AbstractContainerScreen");
             clsCreativeModeInventoryScreen = s.findClass(MOJANG_CREATIVE_SCREEN) != null
                 ? a.resolveClass(cl, s, MOJANG_CREATIVE_SCREEN) : null;

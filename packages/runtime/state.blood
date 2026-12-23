@@ -226,6 +226,8 @@ pub struct ModMeta {
     pub slot: u32
     /// Canonical string identifier (for example `"bloodstream"`).
     pub id: str
+    /// Version from the `.clot` mod table, or `""` when the mod was not loaded from one.
+    pub version: str = ""
     /// Granted engine capability bitmask.
     pub caps_mask: u64
     /// Registered hook bitmask (for dynamic mods, updated from `BMOD_OP_HOOKS_MASK`).
@@ -705,6 +707,8 @@ pub struct RuntimeCore {
     pub shader_host_enabled: bool
     /// `true` when `bloodstream.enabled=true` was explicitly set via `marrow.bcfg` or `rt_set_config`.
     pub shader_host_explicit_on: bool
+    /// Title-screen `Mods` button and mod list.
+    pub mods_menu: ModsMenuState
     /// Last trimmed `bloodstream.zip_pack` value synced from `HostBridge.config`.
     pub shader_host_last_zip_cfg: str
     /// Last trimmed `bloodstream.gbuffers_enabled` value synced from `HostBridge.config`.
@@ -1348,6 +1352,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         shader_host: gpu.ShaderHostState.new(),
         shader_host_enabled: true,
         shader_host_explicit_on: false,
+        mods_menu: ModsMenuState.new(),
         shader_host_last_zip_cfg: "",
         shader_host_last_gbuf_cfg: "",
         shader_host_last_pack_cfg: "",
@@ -3255,8 +3260,19 @@ pub fn sync_bridge_content_pack(mut b: HostBridge) needs { sys.SysC } {
     b.block_hash_by_def_id = rt_collect_block_hashes(b.sim.content_pack.view_of(), b.extra_content_packs.view_of())
 }
 
-/// Binary-searches a mapped `.clot` `SECT_LOCALIZATION` (`MLOC` v1) section for `key_hash`
-/// and returns `(raw_val_addr, val_len)` on match.
+// Bounds of the default locale's `MLOC` v1 table inside an `MLOC` v2 section, relative to the
+// section start. `hdr` is the 16-byte section header.
+priv fn rt_mloc2_default_dir_off(hdr: [u8]) -> Option<u64> {
+    let count: u16 = std.bytes.load_u16_le(hdr, 8u64)
+    let def_idx: u16 = std.bytes.load_u16_le(hdr, 10u64)
+    if def_idx == RT_MLOC_V2_NO_DEFAULT || def_idx >= count {
+        return .None
+    }
+    .Some(RT_MLOC_V2_HDR + def_idx.to_u64() * RT_MLOC_V2_DIR)
+}
+
+/// Binary-searches a mapped `.clot` `SECT_LOCALIZATION` section for `key_hash` and returns
+/// `(raw_val_addr, val_len)` on match. Reads `MLOC` v1, and the default locale of `MLOC` v2.
 pub fn clot_locate_locale(clot_addr: u64, clot_len: u64, key_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
     let (sec_off, _elem, sec_len) = match clot_section_bounds(clot_addr, clot_len, pack.SECT_LOCALIZATION) {
         .Some(v) => v,
@@ -3266,6 +3282,23 @@ pub fn clot_locate_locale(clot_addr: u64, clot_len: u64, key_hash: u64) -> Optio
         return .None
     }
     let base: u64 = clot_addr + sec_off
+    if raw_read_u32(base) == RT_MLOC_MAGIC && raw_read_u32(base + 4u64) == 2u32 {
+        let v2: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(base, mut v2)
+        let .Some(dir) = rt_mloc2_default_dir_off(v2) else {
+            return .None
+        }
+        if sec_len < dir + RT_MLOC_V2_DIR {
+            return .None
+        }
+        let off: u64 = raw_read_u32(base + dir + 16u64).to_u64()
+        let len: u64 = raw_read_u32(base + dir + 20u64).to_u64()
+        if len < 16u64 || off > sec_len || len > sec_len - off {
+            return .None
+        }
+        base += off
+        sec_len = len
+    }
     let magic: u32 = raw_read_u32(base)
     let ver: u32 = raw_read_u32(base + 4u64)
     if magic != 0x434F4C4Du32 || ver != 1u32 {
@@ -3479,6 +3512,28 @@ priv fn clot_copy_locale_slot_mmap(
     let lhdr: [u8; 16] = [0u8; 16]
     if sys.SysC.msys_mmap_copy(slot, gen, sec_off, mut lhdr) != 16i64 {
         return CLOT_COPY_STALE
+    }
+    if std.bytes.load_u32_le(lhdr, 0u64) == RT_MLOC_MAGIC && std.bytes.load_u32_le(lhdr, 4u64) == 2u32 {
+        let .Some(dir) = rt_mloc2_default_dir_off(lhdr) else {
+            return CLOT_COPY_MISS
+        }
+        if sec_len < dir + RT_MLOC_V2_DIR {
+            return CLOT_COPY_MISS
+        }
+        let span: [u8; 8] = [0u8; 8]
+        if sys.SysC.msys_mmap_copy(slot, gen, sec_off + dir + 16u64, mut span) != 8i64 {
+            return CLOT_COPY_STALE
+        }
+        let off: u64 = std.bytes.load_u32_le(span, 0u64).to_u64()
+        let len: u64 = std.bytes.load_u32_le(span, 4u64).to_u64()
+        if len < 16u64 || off > sec_len || len > sec_len - off {
+            return CLOT_COPY_MISS
+        }
+        sec_off += off
+        sec_len = len
+        if sys.SysC.msys_mmap_copy(slot, gen, sec_off, mut lhdr) != 16i64 {
+            return CLOT_COPY_STALE
+        }
     }
     let magic: u32 = std.bytes.load_u32_le(lhdr, 0u64)
     let ver: u32 = std.bytes.load_u32_le(lhdr, 4u64)
@@ -6459,6 +6514,7 @@ pub fn clone_mod_meta(m: ModMeta) -> ModMeta {
     ModMeta {
         slot: m.slot,
         id: m.id.clone(),
+        version: m.version.clone(),
         caps_mask: m.caps_mask,
         hooks_mask: m.hooks_mask,
         traps: m.traps,

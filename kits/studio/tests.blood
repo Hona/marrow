@@ -1231,3 +1231,28 @@ test "mod_list_view scrollbar thumb drag tracks pointer delta releases outside t
     assert ui.scroll_offset(ctx, "mld") == 0.0f32
     assert ui.find_node_bounds(ctx, "mld.mod_8.row") is .Some(_)
 }
+
+test "read-only mod list shows versions, descriptions, and only stopped badges" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let mods: Vec<ModRowData> = sample_mods()
+    mods[0u64].version = "1.2.3"
+    mods[0u64].description = "Short."
+    mods[1u64].description = "This text is far too long for the list, so it has to wrap onto a second line and then stop with dots instead of pushing every other mod off the page."
+    ui.begin_frame(mut ctx, 400i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let area: layout.Rect = layout.rect(10.0f32, 10.0f32, 290.0f32, 140.0f32)
+    let _: ModListAction = mod_list_view_readonly(mut ctx, StudioTheme.dark(), "m", mods.view_of(), "", area)
+    // One line, two lines, and no description at all.
+    assert ctx.nodes[node_index(ctx, "m.pure_recipes.row")].bounds.h == mod_row_height(1u64)
+    assert ctx.nodes[node_index(ctx, "m.bloodstream.row")].bounds.h == mod_row_height(2u64)
+    assert ctx.nodes[node_index(ctx, "m.faulty_mod.row")].bounds.h == MOD_ROW_HEIGHT
+    assert ctx.nodes[node_index(ctx, "m.faulty_mod.badge")].label == "trap"
+    let widths: [f32; 128] = [6.0f32; 128]
+    let lines: Vec<str> = mod_desc_lines(ctx, mods[1u64], widths, 200.0f32)
+    assert lines.len() == 2u64 && !lines[0u64].ends_with("..") && lines[1u64].ends_with("..")
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        assert !ctx.nodes[i].id.ends_with(".toggle") && !ctx.nodes[i].id.ends_with(".reload")
+        assert ctx.nodes[i].id != "m.pure_recipes.badge"
+        i += 1u64
+    }
+}

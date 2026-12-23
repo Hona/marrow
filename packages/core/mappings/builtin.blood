@@ -734,7 +734,7 @@ pub fn builtin_mvmap_1_7_10() -> Vec<u8> {
 }
 
 /// Builds the verified built-in `MvmapBuilder` for vanilla Minecraft 1.21.1
-/// (353 classes, 260 fields, 772 methods).
+/// (357 classes, 262 fields, 783 methods).
 pub fn builtin_builder_1_21_1() -> MvmapBuilder {
     let b: MvmapBuilder = MvmapBuilder.new(wire.MC_1_21_1)
     // Classes
@@ -2025,6 +2025,19 @@ pub fn builtin_builder_1_21_1() -> MvmapBuilder {
     rm(mut b, "net/minecraft/client/Camera", "setRotation", "(FF)V", "a", "(FF)V")
     rm(mut b, "net/minecraft/client/DeltaTracker", "getGameTimeDeltaPartialTick", "(Z)F", "a", "(Z)F")
     rm(mut b, "net/minecraft/client/gui/components/AbstractWidget", "isFocused", "()Z", "aO_", "()Z")
+    rm(mut b, "net/minecraft/client/gui/screens/Screen", "children", "()Ljava/util/List;", "aK_", "()Ljava/util/List;")
+    rm(mut b, "net/minecraft/client/gui/components/AbstractWidget", "getX", "()I", "D", "()I")
+    rm(mut b, "net/minecraft/client/gui/components/AbstractWidget", "getY", "()I", "E", "()I")
+    rm(mut b, "net/minecraft/client/gui/components/AbstractWidget", "getWidth", "()I", "y", "()I")
+    rm(mut b, "net/minecraft/client/gui/components/AbstractWidget", "getHeight", "()I", "w", "()I")
+    rc(mut b, "net/minecraft/client/gui/components/Button", "fim")
+    rc(mut b, "net/minecraft/client/gui/components/Button$$Builder", "fim$$a")
+    rc(mut b, "net/minecraft/client/gui/components/Button$$OnPress", "fim$$c")
+    rm(mut b, "net/minecraft/client/gui/components/Button", "builder", "(Lnet/minecraft/network/chat/Component;Lnet/minecraft/client/gui/components/Button$$OnPress;)Lnet/minecraft/client/gui/components/Button$$Builder;", "a", "(Lwz;Lfim$$c;)Lfim$$a;")
+    rm(mut b, "net/minecraft/client/gui/components/Button$$Builder", "bounds", "(IIII)Lnet/minecraft/client/gui/components/Button$$Builder;", "a", "(IIII)Lfim$$a;")
+    rm(mut b, "net/minecraft/client/gui/components/Button$$Builder", "build", "()Lnet/minecraft/client/gui/components/Button;", "a", "()Lfim;")
+    rm(mut b, "net/minecraft/client/gui/screens/Screen", "addRenderableWidget", "(Lnet/minecraft/client/gui/components/events/GuiEventListener;)Lnet/minecraft/client/gui/components/events/GuiEventListener;", "c", "(Lfki;)Lfki;")
+    rm(mut b, "net/minecraft/client/gui/screens/Screen", "clearFocus", "()V", "o", "()V")
     rm(mut b, "net/minecraft/client/gui/components/EditBox", "isVisible", "()Z", "i", "()Z")
     rm(mut b, "net/minecraft/client/gui/components/events/AbstractContainerEventHandler", "getFocused", "()Lnet/minecraft/client/gui/components/events/GuiEventListener;", "aN_", "()Lfki;")
     rm(mut b, "net/minecraft/client/Minecraft", "getOverlay", "()Lnet/minecraft/client/gui/screens/Overlay;", "aK", "()Lfnx;")
@@ -2173,7 +2186,7 @@ pub fn builtin_mvmap_1_21_1() -> Vec<u8> {
 }
 
 /// Builds the verified built-in `MvmapBuilder` for vanilla Minecraft 26.1.2
-/// (371 classes, 271 fields, 745 methods).
+/// (375 classes, 275 fields, 757 methods).
 pub fn builtin_builder_26_1_2() -> MvmapBuilder {
     let b: MvmapBuilder = MvmapBuilder.new(wire.MC_26_1_2)
     // Classes (identity Mojang-mapped)
@@ -3523,6 +3536,19 @@ pub fn builtin_builder_26_1_2() -> MvmapBuilder {
     idm(mut b, "net/minecraft/client/Camera", "setRotation", "(FF)V")
     idm(mut b, "net/minecraft/client/DeltaTracker", "getGameTimeDeltaPartialTick", "(Z)F")
     idm(mut b, "net/minecraft/client/gui/components/AbstractWidget", "isFocused", "()Z")
+    idm(mut b, "net/minecraft/client/gui/screens/Screen", "children", "()Ljava/util/List;")
+    idm(mut b, "net/minecraft/client/gui/components/AbstractWidget", "getX", "()I")
+    idm(mut b, "net/minecraft/client/gui/components/AbstractWidget", "getY", "()I")
+    idm(mut b, "net/minecraft/client/gui/components/AbstractWidget", "getWidth", "()I")
+    idm(mut b, "net/minecraft/client/gui/components/AbstractWidget", "getHeight", "()I")
+    idc(mut b, "net/minecraft/client/gui/components/Button")
+    idc(mut b, "net/minecraft/client/gui/components/Button$$Builder")
+    idc(mut b, "net/minecraft/client/gui/components/Button$$OnPress")
+    idm(mut b, "net/minecraft/client/gui/components/Button", "builder", "(Lnet/minecraft/network/chat/Component;Lnet/minecraft/client/gui/components/Button$$OnPress;)Lnet/minecraft/client/gui/components/Button$$Builder;")
+    idm(mut b, "net/minecraft/client/gui/components/Button$$Builder", "bounds", "(IIII)Lnet/minecraft/client/gui/components/Button$$Builder;")
+    idm(mut b, "net/minecraft/client/gui/components/Button$$Builder", "build", "()Lnet/minecraft/client/gui/components/Button;")
+    idm(mut b, "net/minecraft/client/gui/screens/Screen", "addRenderableWidget", "(Lnet/minecraft/client/gui/components/events/GuiEventListener;)Lnet/minecraft/client/gui/components/events/GuiEventListener;")
+    idm(mut b, "net/minecraft/client/gui/screens/Screen", "clearFocus", "()V")
     idm(mut b, "net/minecraft/client/gui/components/EditBox", "isVisible", "()Z")
     idm(mut b, "net/minecraft/client/gui/components/events/AbstractContainerEventHandler", "getFocused", "()Lnet/minecraft/client/gui/components/events/GuiEventListener;")
     idm(mut b, "net/minecraft/client/input/CharacterEvent", "codepoint", "()I")

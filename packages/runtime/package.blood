@@ -43,6 +43,8 @@ Package {
         Dep { name: "marrow", caps: [] },
         Dep { name: "gpu", caps: [] },
         Dep { name: "ui", caps: [] },
+        Dep { name: "layout", caps: [] },
+        Dep { name: "kit_studio", caps: [] },
         Dep { name: "diag", caps: [] },
         Dep { name: "video", caps: [] },
         Dep { name: "bot", caps: [] },

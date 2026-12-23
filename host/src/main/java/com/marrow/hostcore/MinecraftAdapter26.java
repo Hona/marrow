@@ -139,6 +139,8 @@ public final class MinecraftAdapter26
 
     // Canonical adapted MethodTypes shared across bind calls.
     private static final MethodType MT_O_O = MethodType.methodType(Object.class, Object.class);
+    private static final MethodType MT_O_OIIII = MethodType.methodType(
+        Object.class, Object.class, int.class, int.class, int.class, int.class);
     private static final MethodType MT_O_OO = MethodType.methodType(Object.class, Object.class, Object.class);
     private static final MethodType MT_O_OOO = MethodType.methodType(Object.class, Object.class, Object.class, Object.class);
     private static final MethodType MT_O_OOOO = MethodType.methodType(
@@ -236,12 +238,15 @@ public final class MinecraftAdapter26
     private static final String CFG_UI_MC_CONTAINER_SCREEN = "ui.mc_container_screen";
     private static final String CFG_UI_MC_CREATIVE_SCREEN = "ui.mc_creative_screen";
     private static final String CFG_UI_MC_CREATIVE_SEARCH = "ui.mc_creative_search";
+    private static final String CFG_UI_MC_TITLE_SCREEN = "ui.mc_title_screen";
+    private static final String CFG_UI_MODS_MENU_OPEN = "ui.mods_menu_open";
     private static final String CLS_ABSTRACT_CONTAINER_SCREEN =
         "net/minecraft/client/gui/screens/inventory/AbstractContainerScreen";
     private static final String CLS_CREATIVE_SCREEN =
         "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen";
     private static final String CLS_EDIT_BOX =
         "net/minecraft/client/gui/components/EditBox";
+    private static final String CLS_BUTTON = "net/minecraft/client/gui/components/Button";
     private static final String CLS_ABSTRACT_WIDGET =
         "net/minecraft/client/gui/components/AbstractWidget";
     private static final String CLS_ABSTRACT_CONTAINER_EVENT_HANDLER =
@@ -918,6 +923,8 @@ public final class MinecraftAdapter26
     private int lastMcContainerScreen = -1;
     private int lastMcCreativeScreen = -1;
     private int lastMcCreativeSearch = -1;
+    private int lastMcTitleScreen = -1;
+    private TitleModsButton titleModsButton;
     private NativeBackend lastScreenFlagsBackend;
 
     /** Creates a Minecraft 26.1.2 adapter backed by {@code runtime}. */
@@ -2856,7 +2863,12 @@ public final class MinecraftAdapter26
         int container = 0;
         int creative = 0;
         int creativeSearch = 0;
+        int title = 0;
         if (screen != null && ch != null) {
+            if (ch.clsTitleScreen != null && ch.clsTitleScreen.isInstance(screen)) {
+                title = 1;
+                ensureTitleModsButton(ch, screen);
+            }
             if (ch.clsAbstractContainerScreen != null && ch.clsAbstractContainerScreen.isInstance(screen)) {
                 container = 1;
             }
@@ -2867,7 +2879,7 @@ public final class MinecraftAdapter26
                 }
             }
         }
-        publishMcScreenTypeFlags(container, creative, creativeSearch);
+        publishMcScreenTypeFlags(container, creative, creativeSearch, title);
     }
 
     private boolean isCreativeSearchActive26(ClientHandles ch, Object screen) {
@@ -2906,7 +2918,36 @@ public final class MinecraftAdapter26
         }
     }
 
-    private void publishMcScreenTypeFlags(int container, int creative, int creativeSearch) {
+    /** Keeps the vanilla {@code Mods} button on the title screen. */
+    private void ensureTitleModsButton(ClientHandles ch, Object screen) {
+        TitleModsButton mods = this.titleModsButton;
+        if (mods == null) {
+            TitleModsButton.Handles th = ch.titleMods;
+            if (th == null) {
+                return;
+            }
+            mods = new TitleModsButton(th, new Runnable() {
+                @Override
+                public void run() {
+                    NativeBackend backend = runtime.backend();
+                    if (backend != null && backend.isBound() && !runtime.isShutdown()) {
+                        backend.setConfig(0L, CFG_UI_MODS_MENU_OPEN, "1");
+                    }
+                }
+            });
+            this.titleModsButton = mods;
+        }
+        try {
+            mods.ensure(screen);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            reportHookError("TitleScreen.mods", t);
+        }
+    }
+
+    private void publishMcScreenTypeFlags(int container, int creative, int creativeSearch, int title) {
         if (runtime.isDedicatedServer() || runtime.isShutdown()) {
             return;
         }
@@ -2919,6 +2960,7 @@ public final class MinecraftAdapter26
             this.lastMcContainerScreen = -1;
             this.lastMcCreativeScreen = -1;
             this.lastMcCreativeSearch = -1;
+            this.lastMcTitleScreen = -1;
         }
         if (container != this.lastMcContainerScreen
             && backend.setConfig(0L, CFG_UI_MC_CONTAINER_SCREEN, container != 0 ? "1" : "0") == 0) {
@@ -2932,6 +2974,10 @@ public final class MinecraftAdapter26
             && backend.setConfig(0L, CFG_UI_MC_CREATIVE_SEARCH, creativeSearch != 0 ? "1" : "0") == 0) {
             this.lastMcCreativeSearch = creativeSearch;
         }
+        if (title != this.lastMcTitleScreen
+            && backend.setConfig(0L, CFG_UI_MC_TITLE_SCREEN, title != 0 ? "1" : "0") == 0) {
+            this.lastMcTitleScreen = title;
+        }
     }
 
     private void resetMcScreenTypeFlagsOnInit() {
@@ -2944,19 +2990,21 @@ public final class MinecraftAdapter26
             this.lastMcContainerScreen = -1;
             this.lastMcCreativeScreen = -1;
             this.lastMcCreativeSearch = -1;
+            this.lastMcTitleScreen = -1;
             return;
         }
-        publishMcScreenTypeFlags(0, 0, 0);
+        publishMcScreenTypeFlags(0, 0, 0, 0);
     }
 
     private void resetMcScreenTypeFlagsOnTeardown() {
         if (this.lastScreenFlagsBackend != null) {
-            publishMcScreenTypeFlags(0, 0, 0);
+            publishMcScreenTypeFlags(0, 0, 0, 0);
         }
         this.lastScreenFlagsBackend = null;
         this.lastMcContainerScreen = -1;
         this.lastMcCreativeScreen = -1;
         this.lastMcCreativeSearch = -1;
+        this.lastMcTitleScreen = -1;
     }
 
     private void syncMcPauseScreen(ClientHandles ch, Object screen) {
@@ -13015,6 +13063,9 @@ public final class MinecraftAdapter26
         final MethodHandle mcScreen;
         final MethodHandle screenIsPause;
         final Class<?> clsAbstractContainerScreen;
+        final Class<?> clsTitleScreen;
+        /** {@code null} when a member the title-screen button needs is unmapped. */
+        final TitleModsButton.Handles titleMods;
         final Class<?> clsCreativeModeInventoryScreen;
         final MethodHandle creativeSearchBox;
         final MethodHandle editBoxIsVisible;
@@ -13187,6 +13238,28 @@ public final class MinecraftAdapter26
         final MethodHandle playerGetFoodData;
         final MethodHandle foodGetFoodLevel;
 
+        /** Binds the title-screen {@code Mods} button, or returns {@code null} when this table lacks it. */
+        private static TitleModsButton.Handles bindTitleMods(SymbolTable sym, ClassLoader cl, HostDiagRing diag) {
+            if (sym.findClass(CLS_BUTTON) == null) {
+                return null;
+            }
+            TitleModsButton.Handles t = new TitleModsButton.Handles();
+            t.widget = loadClassOpt(sym, cl, CLS_ABSTRACT_WIDGET, diag);
+            t.onPress = loadClassOpt(sym, cl, CLS_BUTTON + "$OnPress", diag);
+            t.children = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_SCREEN, diag), diag, CLS_SCREEN, "children", "()Ljava/util/List;", false, MT_O_O);
+            t.add = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_SCREEN, diag), diag, CLS_SCREEN, "addRenderableWidget", "(L" + CLS_GUI_EVENT_LISTENER + ";)L" + CLS_GUI_EVENT_LISTENER + ";", false, MT_O_OO);
+            t.clearFocus = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_SCREEN, diag), diag, CLS_SCREEN, "clearFocus", "()V", false, MT_V_O);
+            t.x = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_ABSTRACT_WIDGET, diag), diag, CLS_ABSTRACT_WIDGET, "getX", "()I", false, MT_I_O);
+            t.y = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_ABSTRACT_WIDGET, diag), diag, CLS_ABSTRACT_WIDGET, "getY", "()I", false, MT_I_O);
+            t.width = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_ABSTRACT_WIDGET, diag), diag, CLS_ABSTRACT_WIDGET, "getWidth", "()I", false, MT_I_O);
+            t.height = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_ABSTRACT_WIDGET, diag), diag, CLS_ABSTRACT_WIDGET, "getHeight", "()I", false, MT_I_O);
+            t.literal = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, "net/minecraft/network/chat/Component", diag), diag, "net/minecraft/network/chat/Component", "literal", "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;", true, MT_O_O);
+            t.builder = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_BUTTON, diag), diag, CLS_BUTTON, "builder", "(Lnet/minecraft/network/chat/Component;L" + CLS_BUTTON + "$OnPress;)L" + CLS_BUTTON + "$Builder;", true, MT_O_OO);
+            t.bounds = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_BUTTON + "$Builder", diag), diag, CLS_BUTTON + "$Builder", "bounds", "(IIII)L" + CLS_BUTTON + "$Builder;", false, MT_O_OIIII);
+            t.build = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, CLS_BUTTON + "$Builder", diag), diag, CLS_BUTTON + "$Builder", "build", "()L" + CLS_BUTTON + ";", false, MT_O_O);
+            return t.complete() ? t : null;
+        }
+
         ClientHandles(ClassLoader cl, SymbolTable sym, HostDiagRing diag) {
             this.loader = cl;
             MethodHandles.Lookup pub = MethodHandles.publicLookup();
@@ -13217,6 +13290,8 @@ public final class MinecraftAdapter26
                 ? bindMethod(sym, cl, pub, diag, CLS_SCREEN, "isPauseScreen", "()Z", false, MT_Z_O, false)
                 : null;
             clsAbstractContainerScreen = loadClassOpt(sym, cl, CLS_ABSTRACT_CONTAINER_SCREEN, diag);
+            clsTitleScreen = loadClassOpt(sym, cl, WorldLoadAccel.MOJANG_TITLE_SCREEN, diag);
+            titleMods = bindTitleMods(sym, cl, diag);
             clsCreativeModeInventoryScreen = loadClassOpt(sym, cl, CLS_CREATIVE_SCREEN, diag);
             MethodHandle csb = null;
             if (clsCreativeModeInventoryScreen != null) {

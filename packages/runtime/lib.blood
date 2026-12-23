@@ -680,6 +680,7 @@ pub fn sync_loader_mods_into_tables(mut core: RuntimeCore, mut b: HostBridge) {
 
 priv struct ClotModEntry {
     pub id: str
+    pub version: str
     pub caps_mask: u64
     pub hooks_mask: u64
 }
@@ -718,6 +719,8 @@ priv fn read_clot_mod_table_entries(
         }
         let id_off: u64 = std.bytes.load_u32_le(rec, 0u64).to_u64()
         let id_len: u64 = std.bytes.load_u16_le(rec, 4u64).to_u64()
+        let ver_off: u64 = std.bytes.load_u32_le(rec, 8u64).to_u64()
+        let ver_len: u64 = std.bytes.load_u32_le(rec, 12u64).to_u64()
         let caps_mask: u64 = std.bytes.load_u64_le(rec, 16u64)
         let hooks_mask: u64 = std.bytes.load_u64_le(rec, 24u64)
         let id_str: str = if id_len > 0u64 && id_len <= 128u64 && id_off <= arena_len && id_len <= arena_len - id_off {
@@ -732,8 +735,18 @@ priv fn read_clot_mod_table_entries(
         if id_str.len() == 0u64 {
             id_str = "clot_${slot}_mod_${i}"
         }
+        let ver_str: str = if ver_len > 0u64 && ver_len <= 128u64 && ver_off <= arena_len && ver_len <= arena_len - ver_off {
+            if !rt_gl_aux_copy_slot_bytes(slot, addr, gen, arena_off + ver_off, mut id_buf[0u64..ver_len]) {
+                out.clear()
+                return out
+            }
+            bytes_to_str(id_buf[0u64..ver_len])
+        } else {
+            ""
+        }
         out.push(ClotModEntry {
             id: move id_str,
+            version: move ver_str,
             caps_mask: caps_mask,
             hooks_mask: hooks_mask,
         })
@@ -875,6 +888,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
                 core.agent.mod_last_us[idx] = 0u32
                 if idx < b.mods.len() {
                     b.mods[idx].id = "mod_${s_clr}"
+                    b.mods[idx].version = ""
                     b.mods[idx].caps_mask = 0u64
                     b.mods[idx].hooks_mask = 0u64
                 }
@@ -966,6 +980,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
                 let bidx: u64 = bmod_slot.to_u64()
                 ensure_mod_meta_len(mut core, mut b, bidx + 1u64)
                 b.mods[bidx].id = entries[0u64].id.clone()
+                b.mods[bidx].version = entries[0u64].version.clone()
                 if bmod_slot + 1u32 > new_count {
                     new_count = bmod_slot + 1u32
                 }
@@ -981,6 +996,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
                 core.agent.mod_last_us[tidx] = 0u32
                 ensure_mod_meta_len(mut core, mut b, tidx + 1u64)
                 b.mods[tidx].id = entries[k].id.clone()
+                b.mods[tidx].version = entries[k].version.clone()
                 b.mods[tidx].caps_mask = if tidx < core.loader.slots.len() {
                     core.loader.slots[tidx].granted_caps
                 } else {
@@ -1007,6 +1023,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
                 core.agent.mod_last_us[tidx] = 0u32
                 ensure_mod_meta_len(mut core, mut b, tidx + 1u64)
                 b.mods[tidx].id = entries[k].id.clone()
+                b.mods[tidx].version = entries[k].version.clone()
                 b.mods[tidx].caps_mask = entries[k].caps_mask
                 b.mods[tidx].hooks_mask = 0u64
                 if target + 1u32 > new_count {
@@ -3231,6 +3248,7 @@ priv fn rt_bridge_active_screen_id() -> u32 needs { RtC } {
 
 priv fn rt_has_open_marrow_panel(core: RuntimeCore) -> bool needs { RtC } {
     core.shader_host.drawer_open
+        || core.mods_menu.open
         || rt_bridge_active_screen_id() != 0u32
 }
 
@@ -4009,6 +4027,9 @@ priv fn rt_shader_pack_active(core: RuntimeCore) -> bool needs { sys.SysC, RtC }
 
 priv fn rt_compute_active_hooks(core: RuntimeCore, mods_meta: Vec<ModMeta>) -> u64 needs { sys.SysC, RtC } {
     let mask: u64 = compute_active_hooks(core, mods_meta)
+    if core.mods_menu.open {
+        mask = mask | wire.HOOK_HUD_2D | wire.HOOK_INPUT
+    }
     if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && rt_shader_host_active(core) {
         mask | wire.HOOK_WORLD_SHADOW
             | wire.HOOK_WORLD_GBUFFER
@@ -7108,6 +7129,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         out_flags = out_flags | step_bot_controller(mut core, frame_addr)
         sync_bridge_from_core(mut core, false, false, frame_addr)
 
+        // Keys sent by the agent arrive on the tick instead of through HOOK_INPUT.
+        let _menu_open: bool = rt_mods_menu_consume_input(mut core)
         rt_sync_bloodstream_host_drawer_cfg_locked(core, bh)
         if rt_shader_host_active(core) && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
             rt_sync_shader_host_tick(mut core, bh)
@@ -7872,6 +7895,10 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             clear_dynamic_mod_context(hook_bit)
             out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
             dyn_dispatched = true
+            // After the mods, so the open list covers their HUDs.
+            if !hud_hidden {
+                rt_mods_menu_render_hud(mut core, bh, uh)
+            }
             out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
             let ctx_cur: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
             if !hud_hidden {
@@ -8104,8 +8131,13 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     } else if hook_bit == wire.HOOK_INPUT {
         sync_bridge_from_core(mut core, false, false, frame_addr)
         rt_sync_bloodstream_host_drawer_cfg_locked(core, bh)
+        let menu_consumed: bool = rt_mods_menu_consume_input(mut core)
+        if menu_consumed {
+            out_flags = out_flags | wire.OUT_CANCEL_EVENT
+        }
         let bs_consumed: bool = false
-        if core.shader_host.drawer_open
+        if !menu_consumed
+            && core.shader_host.drawer_open
             && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
             && rt_shader_host_active(core)
         {
@@ -8131,7 +8163,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 }
             }
         }
-        if !bs_consumed {
+        if !menu_consumed && !bs_consumed {
             out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         }
         dyn_dispatched = true
@@ -9093,9 +9125,21 @@ priv fn apply_config_inner(
         || key == "bloodstream.gbuffers_enabled"
         || key == "bloodstream.pack"
         || key == "pack"
+    let is_menu_key: bool = key == MODS_MENU_TITLE_CFG_KEY || key == MODS_MENU_OPEN_CFG_KEY
+    if key == MODS_MENU_TITLE_CFG_KEY {
+        rt_mods_menu_set_title(mut core.mods_menu, val == "1")
+    } else if key == MODS_MENU_OPEN_CFG_KEY {
+        core.mods_menu.open = core.mods_menu.on_title && val == "1"
+    }
     let bh: u64 = bridge_handle()
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     b.config.insert(key, val)
+    if is_menu_key && core.initialized {
+        core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
+        if core.frame_addr != 0u64 {
+            write_active_mask(core.frame_addr, core.active_hooks_mask)
+        }
+    }
     if is_bs_cfg_key {
         write_terrain_draw_pass_mask(mut core, if core.initialized { core.frame_addr } else { 0u64 }, 0u32)
         if core.initialized {
@@ -9198,6 +9242,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         && key != CFG_SHADER_BLOCK_STATES_REGION
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
         && key != CFG_GL_HOST_SHADOW_ADDR
+        && key != MODS_MENU_OPEN_CFG_KEY
         && rt_cfg_would_change(key, val)
     let rc: i32 = apply_config_inner(mut core, flags, move key, move val)
     if rc == 0i32 && want_reload {

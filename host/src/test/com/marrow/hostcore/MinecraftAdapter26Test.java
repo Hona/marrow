@@ -6641,7 +6641,7 @@ public final class MinecraftAdapter26Test {
         String cCk = V4Chunk26.class.getName().replace('.', '/');
         String cLv = V4Level26.class.getName().replace('.', '/');
         byte[] mv = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
-            new String[][] {
+            FakeTitleScreen.join(FakeTitleScreen.classes(), new String[][] {
                 { Mc26PatchPlan.CLS_MINECRAFT, cMc },
                 { "net/minecraft/client/gui/screens/inventory/AbstractContainerScreen", cCs },
                 { "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen", cCr },
@@ -6654,7 +6654,7 @@ public final class MinecraftAdapter26Test {
                 { Mc26PatchPlan.CLS_LEVEL, cLv },
                 { "net/minecraft/world/level/LevelAccessor", cLv },
                 { "net/minecraft/world/level/chunk/ChunkSource", cLv },
-            },
+            }),
             new String[][] {
                 { Mc26PatchPlan.CLS_MINECRAFT, "screen", "screen", "Ljava/lang/Object;" },
                 { "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen",
@@ -6662,7 +6662,7 @@ public final class MinecraftAdapter26Test {
                 { "net/minecraft/world/level/ChunkPos", "x", "x", "I" },
                 { "net/minecraft/world/level/ChunkPos", "z", "z", "I" },
             },
-            new String[][] {
+            FakeTitleScreen.join(FakeTitleScreen.methods(), new String[][] {
                 { Mc26PatchPlan.CLS_MINECRAFT, "getModelManager",
                     "()L" + Mc26PatchPlan.CLS_MODEL_MANAGER + ";", "getModelManager", "()Ljava/lang/Object;" },
                 { "net/minecraft/client/gui/components/EditBox", "isVisible", "()Z", "isVisible", "()Z" },
@@ -6681,7 +6681,7 @@ public final class MinecraftAdapter26Test {
                     "()Lnet/minecraft/world/level/ChunkPos;", "getPos", "()L" + cCp + ";" },
                 { "net/minecraft/world/level/chunk/ChunkAccess", "getSections",
                     "()[Lnet/minecraft/world/level/chunk/LevelChunkSection;", "getSections", "()[Ljava/lang/Object;" },
-            }
+            })
         );
         MockBackend b = new MockBackend();
         final List<Integer> seenReqMasks = new ArrayList<Integer>();
@@ -6816,6 +6816,30 @@ public final class MinecraftAdapter26Test {
             ad.onTick(mc, HostAbi.MC_26_1_2);
             checkEq((long) steady, b.setConfigCalls.get(), "V4 26 steady chat 0 setConfig calls");
 
+            FakeTitleScreen.Screen titleScr = new FakeTitleScreen.Screen();
+            mc.screen = titleScr;
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            check("1".equals(b.configs.get("ui.mc_title_screen")), "V4 26 title=1");
+            check("0".equals(b.configs.get("ui.mc_container_screen")), "V4 26 title container=0");
+            FakeTitleScreen.Button modsBtn = titleScr.mods();
+            check(modsBtn != null && "Mods".equals(modsBtn.message.text), "V4 26 title gets one Mods button");
+            check(modsBtn != null && modsBtn.x == 304 && modsBtn.y == 108 && modsBtn.width == 48 && modsBtn.height == 20,
+                "V4 26 Mods sits right of the first button at its height");
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            check(titleScr.mods() == modsBtn, "V4 26 Mods is not added twice");
+            check(b.configs.get("ui.mods_menu_open") == null, "V4 26 Mods stays closed until pressed");
+            modsBtn.onPress.onPress(modsBtn);
+            check("1".equals(b.configs.get("ui.mods_menu_open")), "V4 26 pressing Mods opens the list");
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            check(titleScr.focusClears == 1, "V4 26 Mods drops its focus once after a press");
+            titleScr.rebuild(60);
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            check(titleScr.mods() != null && titleScr.mods().x == 264, "V4 26 Mods comes back after a rebuild");
+            steady = b.setConfigCalls.get();
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            checkEq((long) steady, b.setConfigCalls.get(), "V4 26 steady title 0 setConfig calls");
+
             V4CreativeScreen26 cr = new V4CreativeScreen26();
             cr.searchBox.visible = false;
             cr.searchBox.focused = true;
@@ -6823,6 +6847,7 @@ public final class MinecraftAdapter26Test {
             ad.onTick(mc, HostAbi.MC_26_1_2);
             check("1".equals(b.configs.get("ui.mc_container_screen")), "V4 26 creative container=1");
             check("1".equals(b.configs.get("ui.mc_creative_screen")), "V4 26 creative=1");
+            check("0".equals(b.configs.get("ui.mc_title_screen")), "V4 26 creative title=0");
             check("0".equals(b.configs.get("ui.mc_creative_search")), "V4 26 hidden creative search=0");
             cr.searchBox.visible = true;
             ad.onTick(mc, HostAbi.MC_26_1_2);
@@ -6832,6 +6857,15 @@ public final class MinecraftAdapter26Test {
             check("0".equals(b.configs.get("ui.mc_container_screen")), "V4 26 uninstall resets container=0");
             check("0".equals(b.configs.get("ui.mc_creative_screen")), "V4 26 uninstall resets creative=0");
             check("0".equals(b.configs.get("ui.mc_creative_search")), "V4 26 uninstall resets search=0");
+
+            mc.screen = new FakeTitleScreen.Screen();
+            ad.install();
+            MinecraftAdapter26.onMinecraftInit(mc);
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            check("1".equals(b.configs.get("ui.mc_title_screen")), "V4 26 title=1 before uninstall");
+            ad.uninstall();
+            check("0".equals(b.configs.get("ui.mc_title_screen")), "V4 26 uninstall resets title=0");
+            mc.screen = cr;
 
             ad.install();
             MinecraftAdapter26.onMinecraftInit(mc);
