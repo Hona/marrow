@@ -2123,10 +2123,39 @@ public final class ProxyBlockFactory {
         return applyVanillaPlacement(baseState, ctx, spec, sb, tag);
     }
 
+    private static final ThreadLocal<int[]> LAST_PLACED_SIDE_17 = new ThreadLocal<int[]>() {
+        @Override
+        protected int[] initialValue() {
+            return new int[] { -1, 0, 0, 0, -1 };
+        }
+    };
+
+    /**
+     * Consumes the clicked face ({@code 0..5}) recorded by {@link #onBlockPlaced17} on the current
+     * thread for {@code (defId, x, y, z)}, returning {@code 0} when no matching placement is active.
+     */
+    public static int consumePlacedSide17(int defId, int x, int y, int z) {
+        int[] slot = LAST_PLACED_SIDE_17.get();
+        int side = slot[4];
+        if (side >= 0 && side <= 5 && slot[0] == defId && slot[1] == x && slot[2] == y && slot[3] == z) {
+            slot[4] = -1;
+            return side;
+        }
+        return 0;
+    }
+
     /** Trampoline invoked by 1.7.10 {@code ProxyBlock_1_7_10.onBlockPlaced}. */
     public static int onBlockPlaced17(
             int defId, Object world, int x, int y, int z, int side,
             float hitX, float hitY, float hitZ, int meta) {
+        if (side >= 0 && side <= 5) {
+            int[] slot = LAST_PLACED_SIDE_17.get();
+            slot[0] = defId;
+            slot[1] = x;
+            slot[2] = y;
+            slot[3] = z;
+            slot[4] = side;
+        }
         BlockStateSpec spec = BLOCK_STATES.get(Integer.valueOf(defId));
         if (spec == null) {
             return meta & 15;

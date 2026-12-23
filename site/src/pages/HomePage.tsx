@@ -95,9 +95,9 @@ export function HomePage() {
       <section className="sec" id="benchmarks">
         <div className="wrap">
           <div className="sec-head">
-            <h2 className="sec-title">450 FPS on vanilla 1.21.1.</h2>
+            <h2 className="sec-title">Up to 3,935 FPS on vanilla 1.21.1.</h2>
             <p className="sec-sub">
-              Idle-gated 3-trial Apple M4 runs against Sodium, Vanilla, and Iris.
+              Idle-gated 3-trial runs across RTX 3080 Ti, RTX 5070 Ti, and Apple M4.
             </p>
           </div>
           <LiveBenchBeat />

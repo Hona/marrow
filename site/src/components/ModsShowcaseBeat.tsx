@@ -16,6 +16,15 @@ interface ModTile {
 
 const MOD_TILES: readonly ModTile[] = [
   {
+    id: "cross-mod-factory",
+    label: "Cross-mod factory · 5 mods",
+    license: "MIT / CC0",
+    src: "/media/factory-cross-mod-poster.webp",
+    videoSrc: "/media/factory-cross-mod-1.21.1.webm",
+    videoMp4Src: "/media/factory-cross-mod-1.21.1.mp4",
+    alt: "Live cross-mod factory running Ender IO, Refined Storage 2, Mekanism, LaserIO, and JEI together on standalone vanilla 1.21.1",
+  },
+  {
     id: "laserio",
     label: "LaserIO",
     license: "MIT",

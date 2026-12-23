@@ -514,12 +514,12 @@ export const GLSL_VERIFIED_PACKS: readonly GlslVerifiedPack[] = [
   },
   {
     id: "comp-reimagined",
-    name: "Complementary Reimagined",
+    name: "Complementary Reimagined 5.9.3",
     shadowResPx: 2048,
-    summary: "All gbuffers_* and shadow stages compile and link at GLSL 330/410 Core with 0 GL/GLSL errors on vanilla 1.21.1.",
+    summary: "All gbuffers_* and shadow stages run live on vanilla 1.21.1 with lit terrain, 3D voxel clouds, and water reflections (0 GL/GLSL errors).",
     highlights: [
       "0 GL/GLSL errors on vanilla 1.21.1",
-      "Shaded 3D clouds render live",
+      "Lit terrain side faces, water sheet, and 3D clouds",
       "Conditional DRAWBUFFERS and RENDERTARGETS",
     ],
     status: "Live on 1.21.1",
@@ -538,12 +538,12 @@ export const GLSL_VERIFIED_PACKS: readonly GlslVerifiedPack[] = [
   },
   {
     id: "bliss",
-    name: "Bliss",
+    name: "Bliss 2.1.2",
     shadowResPx: 2048,
-    summary: "All gbuffers_* and shadow stages compile and link at GLSL 330/410 Core with 0 GL/GLSL errors on vanilla 1.21.1.",
+    summary: "All gbuffers_* and shadow stages run live on vanilla 1.21.1 across both cold start and hot pack switches (0.0086 cold/hot MAE, 0 GL/GLSL errors).",
     highlights: [
       "0 GL/GLSL errors on vanilla 1.21.1",
-      "Cold-start pass graph verified",
+      "Cold-start and hot-switch parity (MAE 0.0086)",
       "Phase-scoped texture overrides",
     ],
     status: "Live on 1.21.1",

@@ -117,19 +117,7 @@ export const LOADER_SIZES: readonly LoaderSizeRow[] = [
   },
 ];
 
-export const M4_BENCH_META = {
-  machine: "MacBook Air (Apple M4)",
-  api: "OpenGL 4.1 (Metal)",
-  mcVersion: "1.21.1",
-  resolution: "1280x720",
-  renderDistance: 12,
-  java: "Java 21",
-  lwjgl: "3.3.3",
-  trials: 3,
-  warmupFrames: 120,
-  measuredFrames: 300,
-  commit: "aada413c",
-} as const;
+export type BenchMachineId = "blade" | "adais" | "air";
 
 export interface UnshadedBenchRow {
   readonly id: string;
@@ -144,34 +132,167 @@ export interface UnshadedBenchRow {
   readonly highlight?: boolean;
 }
 
-// Settled 3/3 idle-gated trials (commit 1b71f437; MAE and follow-up settle verified on aada413c).
+export interface MachineBenchSuite {
+  readonly id: BenchMachineId;
+  readonly chipLabel: string;
+  readonly metaLine: string;
+  readonly vanillaFps: number;
+  readonly vesselFps: number;
+  readonly caption: string;
+  readonly rows: readonly UnshadedBenchRow[];
+}
+
+export const M4_BENCH_META = {
+  machine: "MacBook Air (Apple M4)",
+  api: "OpenGL 4.1 (Metal)",
+  mcVersion: "1.21.1",
+  resolution: "1280x720",
+  renderDistance: 12,
+  java: "Java 21",
+  lwjgl: "3.3.3",
+  trials: 3,
+  warmupFrames: 2000,
+  measuredFrames: 300,
+  commit: "6a13f406",
+} as const;
+
 export const M4_UNSHADED_BENCH: readonly UnshadedBenchRow[] = [
-  {
-    id: "marrow-mdi",
-    label: "Marrow + Vessel MDI",
-    medianFps: 450.4,
-    p1LowFps: 114.0,
-    rssPeakMb: 4727,
-    draws: 47,
-    deltaVsSodium: "+75.6%",
-    deltaVsVanilla: "+191%",
-    maeVsVanilla: 0.0137,
-    highlight: true,
-  },
   {
     id: "sodium-stack",
     label: "Sodium stack",
-    medianFps: 256.5,
-    p1LowFps: 81.0,
-    rssPeakMb: 3417,
-    deltaVsVanilla: "+65.8%",
+    medianFps: 663.1,
+    p1LowFps: 125.3,
+    rssPeakMb: 2928,
+    deltaVsVanilla: "+39.2%",
+    maeVsVanilla: 0.0055,
+    highlight: true,
   },
   {
     id: "vanilla",
     label: "Vanilla",
-    medianFps: 154.7,
-    p1LowFps: 57.6,
-    rssPeakMb: 3645,
+    medianFps: 476.4,
+    p1LowFps: 119.8,
+    rssPeakMb: 3717,
+  },
+  {
+    id: "marrow-mdi",
+    label: "Marrow + Vessel (GL 4.1)",
+    medianFps: 445.9,
+    p1LowFps: 123.9,
+    rssPeakMb: 4284,
+    draws: 47,
+    deltaVsVanilla: "-6.4%",
+    maeVsVanilla: 0.0062,
+  },
+  {
+    id: "marrow-bare",
+    label: "Marrow (bare)",
+    medianFps: 444.2,
+    p1LowFps: 119.4,
+    rssPeakMb: 3786,
+    deltaVsVanilla: "-6.8%",
+    maeVsVanilla: 0.0007,
+  },
+];
+
+// Idle-gated 3-trial interleaved marrow.ab_receipt/1 runs across blade, adais, and air (6a13f406).
+export const UNSHADED_MACHINE_SUITES: readonly MachineBenchSuite[] = [
+  {
+    id: "blade",
+    chipLabel: "RTX 3080 Ti",
+    metaLine: "1920x1080 · RD 12 · OpenGL 4.6",
+    vanillaFps: 696.1,
+    vesselFps: 1118.7,
+    caption:
+      "RTX 3080 Ti Laptop · 1920x1080 · RD 12 · Java 21 · 3/3 settled trials (60 s cooldown) · 47 draws/frame · Sodium stack = Sodium + ImmediatelyFast + FerriteCore + ModernFix.",
+    rows: [
+      {
+        id: "marrow-mdi",
+        label: "Marrow + Vessel MDI",
+        medianFps: 1118.7,
+        p1LowFps: 419.5,
+        rssPeakMb: 4723,
+        draws: 47,
+        deltaVsSodium: "+46.3%",
+        deltaVsVanilla: "+60.7%",
+        maeVsVanilla: 0.0067,
+        highlight: true,
+      },
+      {
+        id: "marrow-bare",
+        label: "Marrow (bare)",
+        medianFps: 892.1,
+        p1LowFps: 323.7,
+        rssPeakMb: 3629,
+        deltaVsSodium: "+16.7%",
+        deltaVsVanilla: "+28.2%",
+        maeVsVanilla: 0.0006,
+      },
+      {
+        id: "sodium-stack",
+        label: "Sodium stack",
+        medianFps: 764.5,
+        p1LowFps: 217.4,
+        rssPeakMb: 3083,
+        deltaVsVanilla: "+9.8%",
+        maeVsVanilla: 0.0039,
+      },
+      {
+        id: "vanilla",
+        label: "Vanilla",
+        medianFps: 696.1,
+        p1LowFps: 140.0,
+        rssPeakMb: 3020,
+      },
+    ],
+  },
+  {
+    id: "adais",
+    chipLabel: "RTX 5070 Ti",
+    metaLine: "1920x1080 · RD 12 · OpenGL 4.6",
+    vanillaFps: 1098.5,
+    vesselFps: 3935.5,
+    caption:
+      "Desktop RTX 5070 Ti · 1920x1080 · RD 12 · Java 21 · 3/3 settled trials · 47 draws/frame · 0.25 ms p50 frame time (standalone Arms A, B, and C).",
+    rows: [
+      {
+        id: "marrow-mdi",
+        label: "Marrow + Vessel MDI",
+        medianFps: 3935.5,
+        p1LowFps: 1740.6,
+        rssPeakMb: 4073,
+        draws: 47,
+        deltaVsVanilla: "+258.3%",
+        maeVsVanilla: 0.0067,
+        highlight: true,
+      },
+      {
+        id: "marrow-bare",
+        label: "Marrow (bare)",
+        medianFps: 1673.6,
+        p1LowFps: 567.8,
+        rssPeakMb: 3330,
+        deltaVsVanilla: "+52.4%",
+        maeVsVanilla: 0.0007,
+      },
+      {
+        id: "vanilla",
+        label: "Vanilla",
+        medianFps: 1098.5,
+        p1LowFps: 302.6,
+        rssPeakMb: 3226,
+      },
+    ],
+  },
+  {
+    id: "air",
+    chipLabel: "Apple M4",
+    metaLine: "1280x720 Retina · RD 12 · OpenGL 4.1",
+    vanillaFps: 476.4,
+    vesselFps: 445.9,
+    caption:
+      "MacBook Air (Apple M4, fanless) · 1280x720 Retina · RD 12 · Java 21 · 3/3 settled trials (180 s cooldown) · 47 draws/frame on macOS OpenGL 4.1 Core fallback (no GL 4.3 MDI).",
+    rows: M4_UNSHADED_BENCH,
   },
 ];
 

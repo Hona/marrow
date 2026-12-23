@@ -2118,6 +2118,31 @@ public final class MinecraftAdapter26Test {
             checkEq(secondHash, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH), "26 onHook(HOOK_ITEM_ACTION) updates to second item");
             checkEq(0L, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_HASH), "26 onHook(HOOK_ITEM_ACTION) does not write HF_COMBAT_LOOT_HASH");
 
+            // Generated ProxyItem_26_1_2 skips untargeted client HOOK_ITEM_ACTION in onStartUseItem (server useOn/use is authoritative).
+            Field fPicUse = HostSuite.privateField(MinecraftAdapter26.class, "proxyItemClass");
+            final int[] itemActCalls = { 0 };
+            MockBackend.DispatchCallback prevCb = b.onDispatch;
+            b.onDispatch = new MockBackend.DispatchCallback() {
+                @Override public int onDispatch(OffHeapRegion frame, long hookBit) {
+                    if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
+                        itemActCalls[0]++;
+                        return HostAbi.OUT_CANCEL_EVENT;
+                    }
+                    return HostAbi.OUT_MOVEMENT_OVERRIDE;
+                }
+            };
+            try {
+                fPicUse.set(ad, V15Item26.class);
+                rt.hostFrame().putLong(HostAbi.HF_HELD_ITEM_HASH, 0L);
+                boolean vetoProxy = MinecraftAdapter26.onStartUseItem(mc);
+                check(!vetoProxy, "26 onStartUseItem does not veto generated ProxyItem_26_1_2 on client");
+                checkEq(0L, itemActCalls[0], "26 onStartUseItem skips untargeted client HOOK_ITEM_ACTION for ProxyItem_26_1_2");
+                checkEq(secondHash, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH), "26 onStartUseItem still syncs HF_HELD_ITEM_HASH for ProxyItem_26_1_2");
+            } finally {
+                fPicUse.set(ad, null);
+                b.onDispatch = prevCb;
+            }
+
             // F1 (GLFW 290) tap forwards edge-triggered PRESS + RELEASE.
             int word = 290 >>> 6;
             long bit = 1L << (290 & 63);

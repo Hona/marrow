@@ -3031,7 +3031,13 @@ public final class MinecraftAdapter26
         if (marrowScreenOpen && !isVanillaScreenOpen()) {
             return true;
         }
-        syncHeldItemForItemAction(mc != null ? mc : minecraftInstance);
+        Object activeMc = mc != null ? mc : minecraftInstance;
+        if (syncHeldItemForItemAction(activeMc)) {
+            // ProxyItem_26_1_2 and ProxyBlockItem_26_1_2 dispatch HOOK_ITEM_ACTION on the
+            // server thread via ProxyItemFactory.dispatchItemUseOn / dispatchItemUse with
+            // the authoritative UseOnTarget (pos64, face, sneaking, hand), matching 1.21.1.
+            return false;
+        }
         runtime.pushClientEvent(HostAbi.EV_ITEM_USE, runtime.inputNormalizer().getKeyModsMask(), 0, 0, 0);
         int out = runtime.dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);
         runtime.syncClientOutputs(out);
@@ -9018,10 +9024,67 @@ public final class MinecraftAdapter26
         return hash;
     }
 
-    private void syncHeldItemForItemAction(Object mc) {
+    private boolean isGeneratedProxyItem26(Object item) {
+        if (item == null) {
+            return false;
+        }
+        Class<?> pItm = this.proxyItemClass;
+        if (pItm != null && pItm.isInstance(item)) {
+            return true;
+        }
+        Class<?> pBi = this.proxyBlockItemClass;
+        return pBi != null && pBi.isInstance(item);
+    }
+
+    private boolean isActiveStackProxyItem26(ServerHandles sh, Object player) {
+        if (sh == null || player == null || sh.itemStackGetItem == null) {
+            return false;
+        }
+        if (this.proxyItemClass == null && this.proxyBlockItemClass == null) {
+            return false;
+        }
+        try {
+            Object mainStack = sh.livingGetMainHandItem != null ? sh.livingGetMainHandItem.invokeExact(player) : null;
+            if (mainStack == null && sh.playerGetInventory != null && sh.invGetItem != null) {
+                Object inv = sh.playerGetInventory.invokeExact(player);
+                if (inv != null) {
+                    int slot = sh.invGetSelectedSlot != null ? (int) sh.invGetSelectedSlot.invokeExact(inv) : 0;
+                    if (slot < 0 || slot > 8) {
+                        slot = 0;
+                    }
+                    mainStack = sh.invGetItem.invokeExact(inv, slot);
+                }
+            }
+            if (mainStack != null) {
+                boolean empty = sh.itemStackIsEmpty != null && (boolean) sh.itemStackIsEmpty.invokeExact(mainStack);
+                int cnt = (!empty && sh.itemStackGetCount != null) ? (int) sh.itemStackGetCount.invokeExact(mainStack) : (empty ? 0 : 1);
+                if (cnt > 0) {
+                    return isGeneratedProxyItem26(sh.itemStackGetItem.invokeExact(mainStack));
+                }
+            }
+            if (sh.livingGetOffhandItem != null) {
+                Object offStack = sh.livingGetOffhandItem.invokeExact(player);
+                if (offStack != null) {
+                    boolean empty = sh.itemStackIsEmpty != null && (boolean) sh.itemStackIsEmpty.invokeExact(offStack);
+                    int cnt = (!empty && sh.itemStackGetCount != null) ? (int) sh.itemStackGetCount.invokeExact(offStack) : (empty ? 0 : 1);
+                    if (cnt > 0) {
+                        return isGeneratedProxyItem26(sh.itemStackGetItem.invokeExact(offStack));
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            reportHookError("isActiveStackProxyItem26", t);
+        }
+        return false;
+    }
+
+    private boolean syncHeldItemForItemAction(Object mc) {
         OffHeapRegion frame = runtime.hostFrame();
         if (frame == null || frame.address() == 0L) {
-            return;
+            return false;
         }
         Object player = null;
         Thread rt = this.renderThread;
@@ -9042,10 +9105,11 @@ public final class MinecraftAdapter26
             player = serverPlayers.values().iterator().next();
         }
         if (player == null) {
-            return;
+            return false;
         }
         ServerHandles sh = ensureServerHandles(player);
         syncHeldItem(sh, player, frame);
+        return isActiveStackProxyItem26(sh, player);
     }
 
     private float readPartialTickFromMinecraft(Object mc) throws Throwable {
@@ -13747,6 +13811,7 @@ public final class MinecraftAdapter26
         final MethodHandle entityIsShiftKeyDown;
 
         final MethodHandle livingGetMainHandItem;
+        final MethodHandle livingGetOffhandItem;
         final MethodHandle playerGetInventory;
         final MethodHandle playerContainerMenu;
         final MethodHandle playerInventoryMenu;
@@ -13984,6 +14049,8 @@ public final class MinecraftAdapter26
 
             livingGetMainHandItem = bindMethod(sym, cl, pub, diag, "net/minecraft/world/entity/LivingEntity",
                 "getMainHandItem", "()Lnet/minecraft/world/item/ItemStack;", false, MT_O_O, false);
+            livingGetOffhandItem = bindMethod(sym, cl, pub, diag, "net/minecraft/world/entity/LivingEntity",
+                "getOffhandItem", "()Lnet/minecraft/world/item/ItemStack;", false, MT_O_O, false);
             String pl = "net/minecraft/world/entity/player/Player";
             playerGetInventory = bindMethod(sym, cl, pub, diag, pl, "getInventory",
                 "()Lnet/minecraft/world/entity/player/Inventory;", false, MT_O_O, false);

@@ -1,13 +1,13 @@
 import { SplitCompare, type SplitMedia } from "./SplitCompare";
 
 const LEFT_PANE: SplitMedia = {
-  src: "/media/standalone-1710-title.webp",
-  alt: "Unmodified vanilla Minecraft 1.7.10 title screen running Marrow on Java 8 with no Forge",
+  src: "/media/era-1710-factory-grid.webp",
+  alt: "Refined Storage 2 Grid holding Vibrant Alloy smelted by Ender IO alongside JEI on unmodified vanilla Minecraft 1.7.10 (Java 8, no Forge)",
 };
 
 const RIGHT_PANE: SplitMedia = {
-  src: "/media/docs/quickstart-title.webp",
-  alt: "Unmodified vanilla Minecraft 26.1.2 title screen running Marrow on Java 25",
+  src: "/media/era-2612-factory-grid.webp",
+  alt: "Refined Storage 2 Grid holding Vibrant Alloy smelted by Ender IO alongside JEI on unmodified vanilla Minecraft 26.1.2 (Java 25)",
 };
 
 export function ErasBeat() {
@@ -22,12 +22,12 @@ export function ErasBeat() {
         defaultSplit={50}
         width={1280}
         height={720}
-        ariaLabel="Compare unmodified vanilla Minecraft 1.7.10 and 26.1.2 running Marrow. Drag or press arrow keys."
+        ariaLabel="Compare the same 18-mod cross-mod factory running live on unmodified vanilla Minecraft 1.7.10 and 26.1.2. Drag or press arrow keys."
       />
 
       <p className="hero-caption">
-        Unmodified vanilla 1.7.10 (Java 8, no Forge) and 26.1.2 (Java 25, FFM) running the same
-        loader and HUD.
+        Same 18-mod cross-mod factory running live in world on unmodified vanilla 1.7.10 (Java 8,
+        zero Forge) and 26.1.2 (Java 25, FFM).
       </p>
     </div>
   );

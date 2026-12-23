@@ -5824,6 +5824,7 @@ public final class MinecraftAdapter17 implements
         int[] xyz = unpackPosArg(pos);
         boolean isClient = isWorldRemote(level);
         long pos64 = WorldEventGate.packBlockPos(xyz[0], xyz[1], xyz[2]);
+        int face = ProxyBlockFactory.consumePlacedSide17(defId, xyz[0], xyz[1], xyz[2]);
         int wireDefId = (defId >= 0 && defId < WorldEventGate.DEF_ID_MASK) ? (defId + 1) : 0;
         int out = rt.onBlockEvent(
             isClient,
@@ -5832,7 +5833,7 @@ public final class MinecraftAdapter17 implements
             readEntityId(placer),
             readWorldDimId(level),
             pos64,
-            0,
+            face,
             wireDefId,
             0,
             0,
@@ -6814,9 +6815,9 @@ public final class MinecraftAdapter17 implements
                             continue;
                         }
                         try {
-                            ItemDef88 blkItemDef = blockItemDefByBlockId.get(Integer.valueOf(b.defId));
+                            ItemDef88 blkItemDef = b.name != null ? blockItemDefByName.get(b.name) : null;
                             if (blkItemDef == null) {
-                                blkItemDef = blockItemDefByName.get(b.name);
+                                blkItemDef = blockItemDefByBlockId.get(Integer.valueOf(b.defId));
                             }
                             int proxyDefId = blkItemDef != null ? blkItemDef.defId : b.defId;
                             boolean hasId = invokeBoolInt(sh.regContainsId, itemReg, b.numericId);
@@ -6918,12 +6919,13 @@ public final class MinecraftAdapter17 implements
                         if (it.category == ItemDef88.ITEM_BLOCK_ITEM
                             && (blockBindings.containsKey(Integer.valueOf(it.blockId))
                                 || blockBindingsByName.containsKey(norm))) {
-                            RegisteredBinding bb = blockItemBindings.get(Integer.valueOf(it.blockId));
+                            RegisteredBinding bb = null;
+                            RegisteredBinding bMatch = blockBindingsByName.get(norm);
+                            if (bMatch != null) {
+                                bb = blockItemBindings.get(Integer.valueOf(bMatch.defId));
+                            }
                             if (bb == null) {
-                                RegisteredBinding bMatch = blockBindingsByName.get(norm);
-                                if (bMatch != null) {
-                                    bb = blockItemBindings.get(Integer.valueOf(bMatch.defId));
-                                }
+                                bb = blockItemBindings.get(Integer.valueOf(it.blockId));
                             }
                             if (bb != null && bb.obj != null && !itemBindings.containsKey(Integer.valueOf(it.defId))) {
                                 registerItemBinding(it.defId, norm, bb.numericId, bb.obj);
@@ -8772,7 +8774,8 @@ public final class MinecraftAdapter17 implements
                             continue;
                         }
                         if (sh.worldGetEntityById != null) {
-                            target = sh.worldGetEntityById.invoke(w, id32);
+                            int rawId32 = (entityId == ENTITY_ID_ZERO_SENTINEL) ? 0 : id32;
+                            target = sh.worldGetEntityById.invoke(w, rawId32);
                         } else if (sh.worldLoadedEntityList != null) {
                             Object listObj = sh.worldLoadedEntityList.invoke(w);
                             if (listObj instanceof List<?>) {
@@ -9249,13 +9252,24 @@ public final class MinecraftAdapter17 implements
         return readBoolField(h.worldIsRemote, world, false);
     }
 
+    // Vanilla 1.7.10 Entity.nextEntityID post-increments from 0, so the first player in a
+    // fresh singleplayer world has getEntityId() == 0 on both EntityClientPlayerMP and
+    // EntityPlayerMP. Map 0 to a shared non-zero 31-bit sentinel so PlayerInvSync and
+    // 32-bit Blood player_id match across client and server instances.
+    static final long ENTITY_ID_ZERO_SENTINEL = 0x7FFF_FFFFL;
+
     private long readEntityId(Object entity) {
         if (entity == null) {
             return 0L;
         }
-        int id = invokeInt0(h.entGetEntityId, entity, 0);
-        if (id != 0) {
-            return Integer.toUnsignedLong(id);
+        if (h.entGetEntityId != null) {
+            int id = invokeInt0(h.entGetEntityId, entity, Integer.MIN_VALUE);
+            if (id == 0) {
+                return ENTITY_ID_ZERO_SENTINEL;
+            }
+            if (id != Integer.MIN_VALUE) {
+                return Integer.toUnsignedLong(id);
+            }
         }
         return Integer.toUnsignedLong(System.identityHashCode(entity));
     }

@@ -4521,6 +4521,15 @@ public final class MinecraftAdapter17Test {
         } finally {
             rtPs.shutdown();
         }
+
+        // 8. onBlockPlaced17 records clicked face for same-thread onBlockPlace and entityId==0 maps to shared sentinel.
+        ProxyBlockFactory.onBlockPlaced17(42, null, 3, 4, 2, 5, 0.5f, 0.5f, 0.5f, 0);
+        checkEq(0L, ProxyBlockFactory.consumePlacedSide17(42, 3, 4, 9), "mismatched pos does not consume placed side");
+        checkEq(5L, ProxyBlockFactory.consumePlacedSide17(42, 3, 4, 2), "matching (defId,x,y,z) consumes placed side 5");
+        checkEq(0L, ProxyBlockFactory.consumePlacedSide17(42, 3, 4, 2), "consumed placed side resets to 0");
+        check(MinecraftAdapter17.ENTITY_ID_ZERO_SENTINEL > 0L
+                && (MinecraftAdapter17.ENTITY_ID_ZERO_SENTINEL & 0xFFFFFFFFL) != 0L,
+            "1.7.10 entityId==0 sentinel is non-zero in 64-bit and low 32-bit");
     }
 
 }

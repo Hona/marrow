@@ -1,5 +1,9 @@
 import { useId, useRef, useState, type KeyboardEvent } from "react";
-import { M4_SHADED_BENCH, M4_UNSHADED_BENCH } from "../data/benchmarks";
+import {
+  M4_SHADED_BENCH,
+  UNSHADED_MACHINE_SUITES,
+  type BenchMachineId,
+} from "../data/benchmarks";
 import { SplitCompare, type SplitMedia } from "./SplitCompare";
 
 type BenchTab = "unshaded" | "shaders";
@@ -15,17 +19,16 @@ const SHADER_PACK_TABS: readonly { id: ShaderPackId; label: string; note: string
   { id: "makeup", label: "MakeUp 9.6b", note: "Shadows and clouds · MAE 0.0424 vs Iris" },
 ];
 
-const UNSHADED_MAX_FPS = 450.4;
 const SHADED_MAX_FPS = Math.max(...M4_SHADED_BENCH.map((p) => Math.max(p.irisFps, p.marrowFps)));
 
 const VANILLA_PANE: SplitMedia = {
   src: "/media/bench-vanilla.webp",
-  alt: "Unmodified vanilla Minecraft 1.21.1 forest and ocean benchmark scene at 154.7 median FPS",
+  alt: "Unmodified vanilla Minecraft 1.21.1 forest and ocean benchmark scene (blood_bench, RD 12)",
 };
 
 const MARROW_MDI_PANE: SplitMedia = {
   src: "/media/bench-marrow-mdi.webp",
-  alt: "Standalone Marrow with Vessel MDI on vanilla Minecraft 1.21.1 at 450.4 median FPS settled (MAE 0.0137 vs vanilla)",
+  alt: "Standalone Marrow with Vessel MDI on unmodified vanilla Minecraft 1.21.1 (blood_bench, RD 12, 47 draws/frame)",
 };
 
 const BSL_IRIS_PANE: SplitMedia = {
@@ -52,6 +55,12 @@ function formatGb(mb: number): string {
   return `${(mb / 1000).toFixed(1)} GB`;
 }
 
+function formatFps(fps: number): string {
+  return fps >= 1000
+    ? fps.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+    : fps.toFixed(1);
+}
+
 function pctWidth(value: number, max: number): string {
   return `${Math.max(2, Math.min(100, (value / max) * 100)).toFixed(2)}%`;
 }
@@ -60,10 +69,14 @@ export function LiveBenchBeat() {
   const uid = useId();
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [tab, setTab] = useState<BenchTab>("unshaded");
+  const [machineId, setMachineId] = useState<BenchMachineId>("blade");
   const [shaderPack, setShaderPack] = useState<ShaderPackId>("bsl");
 
   const isUnshaded = tab === "unshaded";
   const isBsl = shaderPack === "bsl";
+  const activeMachine =
+    UNSHADED_MACHINE_SUITES.find((m) => m.id === machineId) ?? UNSHADED_MACHINE_SUITES[0];
+  const unshadedMaxFps = Math.max(...activeMachine.rows.map((r) => r.medianFps));
   const activeShaderPack = SHADER_PACK_TABS.find((p) => p.id === shaderPack) ?? SHADER_PACK_TABS[0];
 
   const onTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
@@ -109,7 +122,7 @@ export function LiveBenchBeat() {
         </div>
         <span className="stage-meta-quiet">
           {isUnshaded
-            ? "Higher is better · 3/3 settled · delta vs Vanilla"
+            ? "Higher is better · 3/3 trials · delta vs Vanilla"
             : "Higher is better · 3/3 cool trials · delta vs Iris"}
         </span>
       </div>
@@ -120,8 +133,29 @@ export function LiveBenchBeat() {
         aria-labelledby={`${uid}-tab-unshaded`}
         hidden={!isUnshaded}
       >
+        <div className="bench-compare-bar">
+          <div className="whispers" role="group" aria-label="Hardware machine">
+            {UNSHADED_MACHINE_SUITES.map((suite) => {
+              const active = activeMachine.id === suite.id;
+              return (
+                <button
+                  key={suite.id}
+                  type="button"
+                  className="whisper"
+                  aria-pressed={active}
+                  data-active={active}
+                  onClick={() => setMachineId(suite.id)}
+                >
+                  {suite.chipLabel}
+                </button>
+              );
+            })}
+          </div>
+          <span className="stage-meta-quiet">{activeMachine.metaLine}</span>
+        </div>
+
         <div className="bench-rows">
-          {M4_UNSHADED_BENCH.map((row) => {
+          {activeMachine.rows.map((row) => {
             const peak = Boolean(row.highlight);
             const delta = row.deltaVsVanilla ?? "base";
             return (
@@ -129,18 +163,18 @@ export function LiveBenchBeat() {
                 <div className="bench-row-head">
                   <span className="bench-row-label">{row.label}</span>
                   <span className="bench-row-meta">
-                    P1 {Math.round(row.p1LowFps)} · {formatGb(row.rssPeakMb)}
+                    P1 {Math.round(row.p1LowFps).toLocaleString("en-US")} · {formatGb(row.rssPeakMb)}
                     {row.deltaVsSodium ? ` · ${row.deltaVsSodium} vs Sodium` : ""}
                   </span>
                 </div>
                 <div className="bench-track" aria-hidden="true">
                   <span
                     className={`bench-fill${peak ? " is-peak" : ""}`}
-                    style={{ width: pctWidth(row.medianFps, UNSHADED_MAX_FPS) }}
+                    style={{ width: pctWidth(row.medianFps, unshadedMaxFps) }}
                   />
                 </div>
                 <div className="bench-row-val">
-                  <span className="bench-fps">{row.medianFps.toFixed(1)} FPS</span>
+                  <span className="bench-fps">{formatFps(row.medianFps)} FPS</span>
                   <span className="bench-delta">{delta}</span>
                 </div>
               </div>
@@ -153,16 +187,12 @@ export function LiveBenchBeat() {
           active={isUnshaded}
           left={VANILLA_PANE}
           right={MARROW_MDI_PANE}
-          leftLabel="Vanilla · 154.7 FPS"
-          rightLabel="Marrow + Vessel · 450.4 FPS"
-          ariaLabel="Compare Vanilla Minecraft at 154.7 FPS and Marrow with Vessel MDI at 450.4 FPS. Drag or press arrow keys."
+          leftLabel={`Vanilla · ${formatFps(activeMachine.vanillaFps)} FPS`}
+          rightLabel={`Marrow + Vessel · ${formatFps(activeMachine.vesselFps)} FPS`}
+          ariaLabel={`Compare Vanilla Minecraft at ${formatFps(activeMachine.vanillaFps)} FPS and Marrow with Vessel at ${formatFps(activeMachine.vesselFps)} FPS on ${activeMachine.chipLabel}. Drag or press arrow keys.`}
         />
 
-        <p className="hero-caption">
-          Apple M4 · 1280x720 · RD 12 · Java 21 · MAE 0.0137 vs vanilla (aada413c) · 450.4 FPS
-          settled (1b71f437; aada413c 16 s smoke 465.0 FPS, 12 s 3-trial median 398.5 FPS) · Sodium
-          stack = Sodium + ImmediatelyFast + FerriteCore + ModernFix.
-        </p>
+        <p className="hero-caption">{activeMachine.caption}</p>
       </div>
 
       <div
@@ -272,9 +302,9 @@ export function LiveBenchBeat() {
         </div>
 
         <p className="hero-caption">
-          Apple M4 · 1280x720 · RD 12 · Java 21 · cool-chassis median of 3 idle trials · commit
-          aada413c (+33.7% MakeUp, +8.4% BSL with volumetric clouds restored vs. 1b71f437;
-          shadow-pass optimization underway).
+          Apple M4 · 1280x720 · RD 12 · Java 21 · cool-chassis median of 3 idle trials · live
+          G-buffer parity verified across BSL, Complementary Reimagined, MakeUp-UltraFast, and
+          Bliss.
         </p>
       </div>
     </div>
