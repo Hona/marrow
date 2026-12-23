@@ -392,84 +392,26 @@ elif [ "$BUILD_FFM" -eq 0 ]; then
     echo "[build-core] WARNING: JNI-only mode requested (using JDK $JDK_VER); built JNI-only host JARs without META-INF/versions/25 FFM overlay." >&2
 fi
 
-# 5. Compile all 41 hostcore test suites (Java 8 bytecode).
+# 5. Compile all hostcore test suites (Java 8 bytecode).
 TEST_SRC=()
 find "$SRC_DIR/test" -name '*.java' | sort > "$SRC_LIST_TMP"
 while IFS= read -r f; do TEST_SRC+=("$f"); done < "$SRC_LIST_TMP"
 "$JAVAC" "${JAVAC8_FLAGS[@]}" -cp "$BRIDGE_JAR:$AGENT_JAR" -d "$TEST_CLASSES" "${TEST_SRC[@]}"
 
-SUITES=(
-    "com.marrow.hostcore.HostCoreRingTest"
-    "com.marrow.hostcore.SymbolTableTest"
-    "com.marrow.hostcore.PatcherV2Test"
-    "com.marrow.hostcore.McptLowererTest"
-    "com.marrow.hostcore.EventAndComponentTest"
-    "com.marrow.hostcore.McComponentSerializersTest"
-    "com.marrow.hostcore.ProxyHelpersTest"
-    "com.marrow.hostcore.ProxyFactoryTest"
-    "com.marrow.hostcore.ProxyEntityFactoryTest"
-    "com.marrow.hostcore.InputDpiSyncTest"
-    "com.marrow.hostcore.VesselAotRuntimeTest"
-    "com.marrow.hostcore.VesselRuntimeTest"
-    "com.marrow.hostcore.VesselPatchHooksTest"
-    "com.marrow.hostcore.VesselConfigBridgeTest"
-    "com.marrow.hostcore.VesselChunkIoTest"
-    "com.marrow.hostcore.VesselStartupAccelTest"
-    "com.marrow.hostcore.VesselCullBridgeTest"
-    "com.marrow.hostcore.VesselHudCacheBridgeTest"
-    "com.marrow.hostcore.VesselSimIoBridgeTest"
-    "com.marrow.hostcore.VesselMmdl2ExporterTest"
-    "com.marrow.hostcore.VesselChunkRenderDriverTest"
-    "com.marrow.hostcore.VesselPerfBenchTest"
-    "com.marrow.hostcore.VesselServerAccelTest"
-    "com.marrow.hostcore.VesselLightSimTest"
-    "com.marrow.hostcore.VesselSuiteTest"
-    "com.marrow.hostcore.VirtualPackV2Test"
-    "com.marrow.hostcore.CreativeTabBridgeTest"
-    "com.marrow.hostcore.VanillaJeiTransferBridgeTest"
-    "com.marrow.hostcore.VanillaPortBusBridgeTest"
-    "com.marrow.hostcore.VanillaRegistryCatalogTest"
-    "com.marrow.hostcore.ShaderGbufferBridgeTest"
-    "com.marrow.hostcore.ShaderShadowPassDriverTest"
-    "com.marrow.hostcore.NativeShaderBridgeTest"
-    "com.marrow.hostcore.MinecraftAdapter17Test"
-    "com.marrow.hostcore.MinecraftAdapter21Test"
-    "com.marrow.hostcore.MinecraftAdapter26Test"
-    "com.marrow.hostcore.HostWorldActionsTest"
-    "com.marrow.hostcore.HostCoreRuntimeTest"
-    "com.marrow.hostcore.HostCoreIntegrationTest"
-    "com.marrow.hostcore.HostCoreLifecycleStressTest"
-    "com.marrow.hostcore.CrossLangWireTest"
-)
-
-UNREGISTERED=()
-HOSTCORE_TEST_DIR="$SRC_DIR/test/com/marrow/hostcore"
-if [ -d "$HOSTCORE_TEST_DIR" ]; then
-    find "$HOSTCORE_TEST_DIR" -maxdepth 1 -type f -name '*Test.java' | sort > "$SRC_LIST_TMP"
-    while IFS= read -r f; do
-        if tr '\r\n' '  ' < "$f" | grep -E '(^|[^A-Za-z0-9_])public[[:space:]]+static[[:space:]]+void[[:space:]]+main[[:space:]]*\(' >/dev/null; then
-            base="$(basename "$f")"
-            cls="com.marrow.hostcore.${base%.java}"
-            found=0
-            for s in "${SUITES[@]}"; do
-                if [ "$s" = "$cls" ]; then
-                    found=1
-                    break
-                fi
-            done
-            if [ "$found" -eq 0 ]; then
-                UNREGISTERED+=("$base")
-            fi
-        fi
-    done < "$SRC_LIST_TMP"
+# Every *Test.java with a main method is a suite.
+SUITES=()
+find "$SRC_DIR/test/com/marrow/hostcore" -maxdepth 1 -type f -name '*Test.java' | sort > "$SRC_LIST_TMP"
+while IFS= read -r f; do
+    if tr '\r\n' '  ' < "$f" | grep -E '(^|[^A-Za-z0-9_])public[[:space:]]+static[[:space:]]+void[[:space:]]+main[[:space:]]*\(' >/dev/null; then
+        base="$(basename "$f")"
+        SUITES+=("com.marrow.hostcore.${base%.java}")
+    fi
+done < "$SRC_LIST_TMP"
+if [ "${#SUITES[@]}" -eq 0 ]; then
+    echo "[build-core] no test suites found" >&2
+    exit 1
 fi
-if [ "${#UNREGISTERED[@]}" -gt 0 ]; then
-    joined="${UNREGISTERED[0]}"
-    for ((i = 1; i < ${#UNREGISTERED[@]}; i++)); do
-        joined="$joined, ${UNREGISTERED[$i]}"
-    done
-    echo "[build-core] unregistered *Test.java: $joined"
-fi
+echo "[build-core] ${#SUITES[@]} test suites"
 
 CROSS_ARGS=("--repo" "$REPO_ROOT")
 if BLOOD_BIN="$(find_blood_bin "$REPO_ROOT")"; then
@@ -508,7 +450,7 @@ else
     "$JAVA" ${JAVA_FLAGS[@]+"${JAVA_FLAGS[@]}"} -jar "$AGENT_JAR" --self-test
 fi
 
-# 7. Run all 41 test suites and --self-test on JRE 8 if available (skip when step 6 already ran on JDK 8).
+# 7. Run all test suites and --self-test on JRE 8 if available (skip when step 6 already ran on JDK 8).
 if [ "$JDK_MAJOR" -ne 8 ]; then
     if JAVA8="$(find_java8_bin)"; then
         echo "[build-core] JRE 8: $JAVA8"

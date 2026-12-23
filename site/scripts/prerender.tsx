@@ -72,7 +72,6 @@ const API_PENDING_BOOT_SCRIPT = [
   "}catch(_e){try{if(s&&s.release)s.release();else d.removeAttribute('data-api-pending');}catch(_e2){}}})();",
 ].join("");
 const MAX_CF_ASSET_BYTES = 25 * 1024 * 1024;
-const MIN_API_PACKAGE_CHUNKS = 80;
 // Matches cli/main.blood print_usage() order and registered_cli_subcommands().
 const CLI_COMMANDS = [
   "new",
@@ -445,9 +444,9 @@ async function verifyApiDataIntegrity(): Promise<{ pkgJsonCount: number; searchI
   }
 
   const entries = (await readdir(pkgDir)).filter((f) => f.endsWith(".json"));
-  if (entries.length < MIN_API_PACKAGE_CHUNKS) {
+  if (entries.length < WORKSPACE_PACKAGE_COUNT) {
     throw new Error(
-      `API data check failed: expected at least ${MIN_API_PACKAGE_CHUNKS} package JSON files in dist/data/api/pkg/, found ${entries.length}.`
+      `API data check failed: expected at least ${WORKSPACE_PACKAGE_COUNT} package JSON files in dist/data/api/pkg/, found ${entries.length}.`
     );
   }
 

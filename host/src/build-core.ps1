@@ -319,73 +319,20 @@ try {
         Write-Output "[build-core] WARNING: JNI-only mode requested (using JDK $JdkVer); built JNI-only host JARs without META-INF/versions/25 FFM overlay."
     }
 
-    # 5. Compile all 41 hostcore test suites (Java 8 bytecode).
+    # 5. Compile all hostcore test suites (Java 8 bytecode).
     $TestSrc = @(Get-ChildItem -Path (Join-Path $SrcDir "test") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
     & $Javac @Javac8Flags -cp "$BridgeJar;$AgentJar" -d $TestClasses @TestSrc
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    $Suites = @(
-        "com.marrow.hostcore.HostCoreRingTest",
-        "com.marrow.hostcore.SymbolTableTest",
-        "com.marrow.hostcore.PatcherV2Test",
-        "com.marrow.hostcore.McptLowererTest",
-        "com.marrow.hostcore.EventAndComponentTest",
-        "com.marrow.hostcore.McComponentSerializersTest",
-        "com.marrow.hostcore.ProxyHelpersTest",
-        "com.marrow.hostcore.ProxyFactoryTest",
-        "com.marrow.hostcore.ProxyEntityFactoryTest",
-        "com.marrow.hostcore.InputDpiSyncTest",
-        "com.marrow.hostcore.VesselAotRuntimeTest",
-        "com.marrow.hostcore.VesselRuntimeTest",
-        "com.marrow.hostcore.VesselPatchHooksTest",
-        "com.marrow.hostcore.VesselConfigBridgeTest",
-        "com.marrow.hostcore.VesselChunkIoTest",
-        "com.marrow.hostcore.VesselStartupAccelTest",
-        "com.marrow.hostcore.VesselCullBridgeTest",
-        "com.marrow.hostcore.VesselHudCacheBridgeTest",
-        "com.marrow.hostcore.VesselSimIoBridgeTest",
-        "com.marrow.hostcore.VesselMmdl2ExporterTest",
-        "com.marrow.hostcore.VesselChunkRenderDriverTest",
-        "com.marrow.hostcore.VesselPerfBenchTest",
-        "com.marrow.hostcore.VesselServerAccelTest",
-        "com.marrow.hostcore.VesselLightSimTest",
-        "com.marrow.hostcore.VesselSuiteTest",
-        "com.marrow.hostcore.VirtualPackV2Test",
-        "com.marrow.hostcore.CreativeTabBridgeTest",
-        "com.marrow.hostcore.VanillaJeiTransferBridgeTest",
-        "com.marrow.hostcore.VanillaPortBusBridgeTest",
-        "com.marrow.hostcore.VanillaRegistryCatalogTest",
-        "com.marrow.hostcore.ShaderGbufferBridgeTest",
-        "com.marrow.hostcore.ShaderShadowPassDriverTest",
-        "com.marrow.hostcore.NativeShaderBridgeTest",
-        "com.marrow.hostcore.MinecraftAdapter17Test",
-        "com.marrow.hostcore.MinecraftAdapter21Test",
-        "com.marrow.hostcore.MinecraftAdapter26Test",
-        "com.marrow.hostcore.HostWorldActionsTest",
-        "com.marrow.hostcore.HostCoreRuntimeTest",
-        "com.marrow.hostcore.HostCoreIntegrationTest",
-        "com.marrow.hostcore.HostCoreLifecycleStressTest",
-        "com.marrow.hostcore.CrossLangWireTest"
-    )
-
-    $Registered = New-Object 'System.Collections.Generic.HashSet[string]'
-    foreach ($suite in $Suites) { [void]$Registered.Add($suite) }
-    $Unregistered = New-Object System.Collections.Generic.List[string]
-    $HostcoreTestDir = Join-Path $SrcDir "test\com\marrow\hostcore"
-    if (Test-Path $HostcoreTestDir) {
-        Get-ChildItem -Path $HostcoreTestDir -File -Filter "*Test.java" | Sort-Object Name | ForEach-Object {
-            $raw = [IO.File]::ReadAllText($_.FullName, [Text.Encoding]::UTF8)
-            if ($raw -match '\bpublic\s+static\s+void\s+main\s*\(') {
-                $cls = "com.marrow.hostcore." + $_.BaseName
-                if (-not $Registered.Contains($cls)) {
-                    $Unregistered.Add($_.Name)
-                }
-            }
-        }
+    # Every *Test.java with a main method is a suite.
+    $Suites = @(Get-ChildItem -Path (Join-Path $SrcDir "test\com\marrow\hostcore") -File -Filter "*Test.java" | Sort-Object Name | Where-Object {
+        [IO.File]::ReadAllText($_.FullName, [Text.Encoding]::UTF8) -match '\bpublic\s+static\s+void\s+main\s*\('
+    } | ForEach-Object { "com.marrow.hostcore." + $_.BaseName })
+    if ($Suites.Count -eq 0) {
+        Write-Output "[build-core] no test suites found"
+        exit 1
     }
-    if ($Unregistered.Count -gt 0) {
-        Write-Output ("[build-core] unregistered *Test.java: " + ($Unregistered -join ", "))
-    }
+    Write-Output ("[build-core] " + $Suites.Count + " test suites")
 
     $BloodExe = Find-BloodExe $RepoRoot
     $CrossArgs = @("--repo", $RepoRoot)
@@ -433,7 +380,7 @@ try {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 
-    # 7. Run all 41 test suites and --self-test on JRE 8 if available (skip when step 6 already ran on JDK 8).
+    # 7. Run all test suites and --self-test on JRE 8 if available (skip when step 6 already ran on JDK 8).
     if ($JdkMajor -ne 8) {
         $Java8 = Find-Java8Exe
         if ($Java8) {
