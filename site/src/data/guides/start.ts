@@ -410,7 +410,7 @@ marrow dev coords --game-dir ./run`,
           },
           {
             title: "Restart the mod",
-            text: "Then the old build shuts down and the new one starts for real, in the order you get when you quit the game and start it again. If the new one fails only now, the reply is `409` too, but it says `the mod is stopped`. Known problem on Linux and macOS: Marrow unloads the library of the old build, and a thread that ran it crashes the game when it ends. For a mod with server hooks that is when you leave the world, right after Minecraft saved it.",
+            text: "Then the old build shuts down and the new one starts for real, in the order you get when you quit the game and start it again. If the new one fails only now, the reply is `409` too, but it says `the mod is stopped`. The library of the old build stays in memory until the game exits, because unloading it would crash threads that ran it.",
           },
         ],
       },

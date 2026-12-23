@@ -1,0 +1,57 @@
+namespace sys
+
+// `dynload.c` against a real Blood `--cdylib`, because the hazard (`BLD-001`) lives in the
+// runtime Blood links into every module and a hand-written fake would not have it.
+
+priv const TEST_SLOT: u32 = 240u32
+
+priv const TEST_MOD_MANIFEST: str = "Package { name: \"tinymod\", ffi: Ffi { symbols: [\"bmod_entry\"] } }\n"
+
+priv const TEST_MOD_SOURCE: str = r#"namespace tinymod
+
+@export("bmod_entry")
+pub fn bmod_entry(_op: u64, _a0: u64, _a1: u64) -> i64 { 0i64 }
+"#
+
+priv shareable extern service DynloadSymbols {
+    @c_symbol("msys_dyn_retire_slot")
+    fn retire_slot() -> std.ffi.CFn<fn(u32)>
+}
+
+/// Builds the smallest hot-reloadable module in `dir` and returns the library path.
+priv fn build_test_mod(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.write("${dir}/package.blood", std.bytes.of_str(TEST_MOD_MANIFEST))?
+    std.sys.Fs.write("${dir}/lib.blood", std.bytes.of_str(TEST_MOD_SOURCE))?
+    let lib_path: str = "${dir}/tinymod.bmod"
+    let build: std.sys.Command = std.sys.command(std.sys.Env.var("MARROW_BLOOD") ?? "blood")
+    build.args = [
+        "--no-color", "--db", "${dir}/db", "build", "tinymod.bmod_entry",
+        "--dev", "--cdylib", "--rt-prefix", "bmod", "-o", lib_path.clone(),
+    ]
+    build.cwd = dir.clone()
+    build.stdout = std.sys.Stream.Capture
+    build.stderr = std.sys.Stream.Capture
+    let out: std.sys.Output = std.sys.Process.run_status(build)?
+    if out.stderr.len() > 0u64 {
+        dbg(out.stderr)
+    }
+    lib_path
+}
+
+test "a thread that ran a retired module can still exit" {
+    provide { SysC, DynloadSymbols, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-dynload")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lib_path: str = build_test_mod(tmp.path())?
+        assert SysC.msys_dyn_load_slot(TEST_SLOT, lib_path, "${tmp.path()}/shadow") == 0i32
+
+        // Retiring runs BMOD_OP_SHUTDOWN on the worker, which registers the module's
+        // thread-exit destructor there. Destroying the pool joins the worker and runs it.
+        let worker: u64 = SysC.msys_wp_create(1u32, 1u32)
+        let retire: u64 = std.ffi.CFn.raw(DynloadSymbols.retire_slot())
+        assert SysC.msys_wp_submit(worker, retire, TEST_SLOT.to_u64()) == 0i32
+        assert SysC.msys_wp_drain(worker) == 0i32
+        assert SysC.msys_dyn_is_loaded(TEST_SLOT) == 0i32
+        SysC.msys_wp_destroy(worker, 1i32)
+    }
+}

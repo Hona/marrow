@@ -1762,7 +1762,7 @@ pub fn skill_markdown() -> str {
     b.push_str("- Put `needs { ... }` on helpers; only roots (`main`, `test`, `@export`) write `provide { ... }`.\n")
     b.push_str("- Use `std.bytes.Bytes` for byte buffers (`b.to_str()?`) and `Vec.filled<u8>(n, 0u8)` for zeroed vecs.\n")
     b.push_str("- Enforce zero-alloc hot paths with `@budget(max_heap_allocs: 0)` on a `priv fn` test wrapper.\n")
-    b.push_str("- **Never** call `FreeLibrary` on retired Blood `--cdylib` modules on Windows (park the handle instead).\n")
+    b.push_str("- **Never** unload a Blood `--cdylib` module on any platform (no `FreeLibrary`, no `dlclose`).\n")
     b.push_str("- List declarative `marrow.blood` in `package.blood` `unloaded: [...]` (workspace-relative inside a workspace, `\"marrow.blood\"` standalone).\n")
     b.push_str("- Always pass an isolated `--db <dir>` when running `blood` concurrently.\n\n")
     b.push_str("## 4. Fast Dev & Verification Loop\n\n")

@@ -927,7 +927,7 @@ pub shareable extern service SysC {
     fn msys_gl_cache_set_enabled(enabled: i32) = "msys_gl_cache_set_enabled"
 
     // -----------------------------------------------------------------------
-    // 256-slot hot-reload dynamic library loader (never calls FreeLibrary)
+    // 256-slot hot-reload dynamic library loader (never unloads a library, `BLD-001`)
     // -----------------------------------------------------------------------
 
     /// Removes dead per-run `bmod_r<pid>_<16hex>/` shadow directories (skipping
@@ -937,8 +937,7 @@ pub shareable extern service SysC {
 
     /// Shadow-copies `dll_path` into `shadow_dir/bmod_r<pid>_<16hex>/bmod_s<slot>_g<gen>.<ext>`
     /// with exclusive file creation, requires `bmod_entry` and `bmod_cdylib_last_trap`,
-    /// and retires any prior library in `slot` (never calls `FreeLibrary` on
-    /// Windows; POSIX unloads via `dlclose` once active calls drain). Returns `0`
+    /// and retires any prior library in `slot`. Returns `0`
     /// on success, or `< 0` on error (`-1` invalid args, `-2` shadow dir/copy,
     /// `-3` load failed, `-4` missing required export, `-5` OOM).
     fn msys_dyn_load_slot(slot: u32, dll_path: [u8], shadow_dir: [u8]) -> i32 = "msys_dyn_load_slot"
@@ -971,8 +970,8 @@ pub shareable extern service SysC {
     /// `trap_out[0] = 0`.
     fn msys_dyn_call(slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 = "msys_dyn_call"
 
-    /// Shuts down (`BMOD_OP_SHUTDOWN`), invokes `bmod_thread_leave`, and parks
-    /// the handle for `slot` in the retired ring (never calls `FreeLibrary`).
+    /// Shuts down (`BMOD_OP_SHUTDOWN`), invokes `bmod_thread_leave`, and empties
+    /// `slot`. The retired library stays mapped until the process exits (`BLD-001`).
     fn msys_dyn_retire_slot(slot: u32) = "msys_dyn_retire_slot"
 
     /// Returns `1` if `slot` currently holds a loaded module, else `0`.
