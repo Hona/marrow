@@ -3248,6 +3248,44 @@ test "atlas_manifest_slicing_bounds_and_laserio_preload" {
     }
 }
 
+test "clot_preload_treats_every_mod_the_same" {
+    provide { sys.SysC, RtC, std.sys.SystemFs } {
+        let px: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0x5Au8)
+        let png: Vec<u8> = image.encode_png_rgba8_compressed(16u32, 16u32, px.view_of(), false)
+        let mods: [str; 3] = ["ember", "laserio", "a_mod_nobody_listed"]
+        let defs: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let i: u64 = 0u64
+        while i < mods.len() {
+            let ns: str = mods[i].clone()
+            defs.add_item(ns.clone(), "in_content_table", test_make_item_def(16u16))
+            cb.add_asset("assets/${ns}/textures/item/in_content_table.png", png.view_of())
+            cb.add_asset("assets/${ns}/textures/item/only_a_texture.png", png.view_of())
+            cb.add_asset("assets/${ns}/textures/gui/buttons/ok.png", png.view_of())
+            i += 1u64
+        }
+        let mcnt: Vec<u8> = defs.finish()
+        cb.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, mcnt.view_of())
+        let img: Vec<u8> = cb.finish()
+        let addr: u64 = test_alloc_copy(img.view_of())
+        defer RtC.mrt_free(addr)
+
+        let core: RuntimeCore = RuntimeCore.new()
+        core.clot_addrs[0u64] = addr
+        core.clot_lens[0u64] = img.len()
+        let ctx: ui.UiContext = ui.UiContext.new()
+        preload_ui_icons(mut core, mut ctx)
+
+        i = 0u64
+        while i < mods.len() {
+            assert ctx.icon_slots.lookup(content.id_hash(mods[i], "in_content_table")) is .Some(_)
+            assert ctx.icon_slots.lookup(content.id_hash(mods[i], "only_a_texture")) is .None
+            assert test_sprite_registered(mut ctx, "assets/${mods[i]}/textures/gui/buttons/ok.png")
+            i += 1u64
+        }
+    }
+}
+
 priv fn test_read_content_query(addrs: [u64; 16], lens: [u64; 16]) -> Vec<u8> needs { sys.SysC, RtC } {
     let need: i64 = query_clot_content_defs(addrs, lens, 0u64, 0u64)
     if need <= 0i64 {

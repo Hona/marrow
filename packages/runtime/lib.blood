@@ -6064,45 +6064,33 @@ priv fn parse_asset_icon_path_bytes(raw: [u8]) -> Option<(u64, u64, u64, u64, u8
     .Some((7u64, ns_end, sub_start, end_no_ext, kind))
 }
 
-priv fn preload_classify_vfs_path(
+priv fn preload_clot_gui_sprite(
     mut ctx: ui.UiContext,
     addrs: [u64; 16],
     lens: [u64; 16],
     mut cache: SlotAtlasCache,
     move p: str,
     mut seen_paths: Map<str, bool>,
-    mut extra_items: Vec<str>,
-    mut extra_sprites: Vec<str>,
     mut sprite_count: u32,
 ) needs { sys.SysC } {
-    if !p.ends_with(".png") || seen_paths.contains_str(p) {
+    if !is_extra_gui_sprite_path(p) || seen_paths.contains_str(p) {
         return
     }
-    seen_paths.insert(p.clone(), true)
-    if p.starts_with("assets/laserio/textures/gui/buttons/") {
-        let _ok: bool = try_register_clot_sprite(mut ctx, addrs, lens, mut cache, p, mut sprite_count)
-    } else if p.starts_with("assets/ember/textures/item/")
-        || p.starts_with("assets/laserio/textures/item/")
-    {
-        // Keep external .clot mod icons out of the preload atlas so gpu.IconVfsIndex and
-        // IconResolveSession bake them on demand into uItemArray (4096 slots).
-        extra_items.push(move p)
-    } else if is_extra_gui_sprite_path(p) {
-        extra_sprites.push(move p)
-    }
+    let _ok: bool = try_register_clot_sprite(mut ctx, addrs, lens, mut cache, p, mut sprite_count)
+    seen_paths.insert(move p, true)
 }
 
-priv fn preload_clot_vfs_scan(
+/// Uploads the GUI sprites of every mounted `.clot`. Item icons are not looked up here:
+/// `preload_clot_priority_icons` takes the ones in the content table, and `gpu.IconVfsIndex` bakes
+/// any other the first time it is drawn.
+priv fn preload_clot_gui_sprites(
     mut ctx: ui.UiContext,
     addrs: [u64; 16],
     lens: [u64; 16],
     mut cache: SlotAtlasCache,
-    mut icon_count: u32,
     mut sprite_count: u32,
 ) needs { sys.SysC } {
     let seen_paths: Map<str, bool> = Map.new<str, bool>()
-    let extra_sprites: Vec<str> = Vec.new<str>()
-    let extra_items: Vec<str> = Vec.new<str>()
     let list_vec: Vec<u8> = clot_slots_build_asset_list(addrs, lens, 0u64)
     let raw: [u8] = list_vec.view_of()
     if raw.len() > 0u64 {
@@ -6112,10 +6100,7 @@ priv fn preload_clot_vfs_scan(
             if i == raw.len() || raw[i] == 0u8 {
                 if i > s + 4u64 {
                     let p: str = bytes_to_str(raw[s..i])
-                    preload_classify_vfs_path(
-                        mut ctx, addrs, lens, mut cache, move p,
-                        mut seen_paths, mut extra_items, mut extra_sprites, mut sprite_count,
-                    )
+                    preload_clot_gui_sprite(mut ctx, addrs, lens, mut cache, move p, mut seen_paths, mut sprite_count)
                 }
                 s = i + 1u64
             }
@@ -6133,34 +6118,11 @@ priv fn preload_clot_vfs_scan(
             let pi: u64 = 0u64
             while pi < pn {
                 let p: str = cache.slots[slot_i].sprite_paths[pi].clone()
-                preload_classify_vfs_path(
-                    mut ctx, addrs, lens, mut cache, move p,
-                    mut seen_paths, mut extra_items, mut extra_sprites, mut sprite_count,
-                )
+                preload_clot_gui_sprite(mut ctx, addrs, lens, mut cache, move p, mut seen_paths, mut sprite_count)
                 pi += 1u64
             }
         }
         slot_i += 1u64
-    }
-    let max_icons: u32 = ui_preload_icon_limit()
-    let ei: u64 = 0u64
-    while ei < extra_items.len() && icon_count < max_icons {
-        let p: str = extra_items[ei].clone()
-        let praw: [u8] = p
-        if parse_asset_icon_path_bytes(praw) is .Some((ns_s, ns_e, sub_s, sub_e, _kind)) {
-            let key: u64 = prim.id_hash(praw[ns_s..ns_e], praw[sub_s..sub_e])
-            let _ok: bool = try_register_clot_icon(
-                mut ctx, addrs, lens, mut cache,
-                key, 0u64,
-                p, mut icon_count,
-            )
-        }
-        ei += 1u64
-    }
-    let si: u64 = 0u64
-    while si < extra_sprites.len() && sprite_count < UI_PRELOAD_MAX_SPRITES {
-        let _ok: bool = try_register_clot_sprite(mut ctx, addrs, lens, mut cache, extra_sprites[si].clone(), mut sprite_count)
-        si += 1u64
     }
 }
 
@@ -6420,7 +6382,7 @@ pub fn preload_ui_icons(mut core: RuntimeCore, mut ctx: ui.UiContext) needs { sy
         preload_vanilla_jar_priority(mut ctx, jar_raw, arch, mut icon_count, max_icons)
     }
     if has_clot {
-        preload_clot_vfs_scan(mut ctx, core.clot_addrs, core.clot_lens, mut atlas_cache, mut icon_count, mut sprite_count)
+        preload_clot_gui_sprites(mut ctx, core.clot_addrs, core.clot_lens, mut atlas_cache, mut sprite_count)
         if core.mc_font_default_json.len() == 0u64 && !ctx.use_unicode_atlas {
             try_load_clot_default_font_json(core, mut ctx)
         }
