@@ -14,13 +14,21 @@ $HostDir = Split-Path -Parent $SrcDir
 $RepoRoot = Split-Path -Parent $HostDir
 $BuildDir = Join-Path $HostDir "build"
 
+# "java -version" and JDK 8 "javac -version" print to stderr. Under "Stop", Windows
+# PowerShell 5.1 turns redirected native stderr into a terminating error, so read
+# the banner under "Continue".
+function Get-VersionText([string]$Exe) {
+    $ErrorActionPreference = "Continue"
+    return (& $Exe -version 2>&1 | ForEach-Object { "$_" } | Out-String)
+}
+
 function Get-JdkInfo([string]$BinDir) {
     if (-not $BinDir) { return $null }
     $javac = Join-Path $BinDir "javac.exe"
     $jar = Join-Path $BinDir "jar.exe"
     $java = Join-Path $BinDir "java.exe"
     if (-not ((Test-Path $javac) -and (Test-Path $jar) -and (Test-Path $java))) { return $null }
-    $ver = (& $javac -version 2>&1 | Out-String)
+    $ver = Get-VersionText $javac
     if (-not ($ver -match 'javac\s+([0-9][^\s]*)')) { return $null }
     $raw = $Matches[1].Trim()
     $major = 0
@@ -136,7 +144,7 @@ function Find-Java8Exe {
     }
     foreach ($c in $candidates) {
         if ($c -and (Test-Path $c)) {
-            $ver = (& $c -version 2>&1 | Out-String)
+            $ver = Get-VersionText $c
             if ($ver -match 'version\s+"1\.8\.') { return $c }
         }
     }

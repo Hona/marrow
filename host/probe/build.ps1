@@ -79,11 +79,18 @@ public final class ProbeSmoke {
 & $Javac --release 8 -Xlint:all,-options -Werror -d $SmokeCls (Join-Path $SmokeSrc "org\lwjgl\glfw\GLFW.java") (Join-Path $SmokeSrc "ProbeSmoke.java")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+# "java -version" prints to stderr. Under "Stop", Windows PowerShell 5.1 turns
+# redirected native stderr into a terminating error, so read the banner under "Continue".
+function Get-JavaVersionLine([string]$Exe) {
+    $ErrorActionPreference = "Continue"
+    return (& $Exe -version 2>&1 | ForEach-Object { "$_" } | Select-Object -First 1)
+}
+
 $Runtimes = @($Java)
 $Java21 = if ($PrismRoot) { Join-Path $PrismRoot "java\java-runtime-delta\bin\java.exe" } else { "" }
 if ($Java21 -and (Test-Path $Java21) -and ($Java21 -ne $Java)) { $Runtimes += $Java21 }
 foreach ($rt in $Runtimes) {
-    $ver = (& $rt -version 2>&1 | Select-Object -First 1)
+    $ver = Get-JavaVersionLine $rt
     $trialOut = Join-Path $SmokeDir ("trial-" + [IO.Path]::GetRandomFileName() + ".json")
     $stdout = (& $rt "-javaagent:$ProbeJar" "-Dbench.probe.warmup=3" "-Dbench.probe.frames=5" "-Dbench.probe.width=640" "-Dbench.probe.height=480" "-Dbench.probe.out=$trialOut" "-Dbench.probe.quit=true" -cp $SmokeCls ProbeSmoke) -join "`n"
     if ($LASTEXITCODE -ne 0) { Write-Error "Smoke failed on $rt (exit $LASTEXITCODE): $stdout"; exit $LASTEXITCODE }
@@ -112,7 +119,7 @@ public final class GLFW {
 & $Javac --release 21 -d (Join-Path $ModOut "org.lwjgl.glfw") (Join-Path $ModSrc "org.lwjgl.glfw\module-info.java") (Join-Path $ModSrc "org.lwjgl.glfw\org\lwjgl\glfw\GLFW.java")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 foreach ($rt in $Runtimes) {
-    $ver = (& $rt -version 2>&1 | Select-Object -First 1)
+    $ver = Get-JavaVersionLine $rt
     $modTrial = Join-Path $SmokeDir ("trial-jpms-" + [IO.Path]::GetRandomFileName() + ".json")
     & $rt "-javaagent:$ProbeJar" "-Dbench.probe.warmup=1" "-Dbench.probe.frames=3" "-Dbench.probe.out=$modTrial" "-Dbench.probe.quit=true" --module-path $ModOut -m org.lwjgl.glfw/org.lwjgl.glfw.GLFW
     if ($LASTEXITCODE -ne 0) { Write-Error "JPMS smoke failed on $rt (exit $LASTEXITCODE)"; exit $LASTEXITCODE }
