@@ -59,8 +59,10 @@ public final class DedicatedServerTest {
         "RenderpearlFrameAccel",
         "RenderpearlItemIconBaker",
         "RenderpearlMrhiReplayer",
+        "RenderpearlTerrainAccel",
         "RenderpearlVulkanAccel",
-        "RenderpearlWorldBridge"
+        "RenderpearlWorldBridge",
+        "TerrainShaderAccel"
     );
 
     private DedicatedServerTest() {}
@@ -172,6 +174,9 @@ public final class DedicatedServerTest {
         }
         if (!Mc264RenderAccelHooks.targetClasses(true).isEmpty()) {
             throw new AssertionError("Mc264RenderAccelHooks must not target any class on a dedicated server");
+        }
+        if (!Mc264TerrainHooks.targetClasses(true).isEmpty()) {
+            throw new AssertionError("Mc264TerrainHooks must not target any class on a dedicated server");
         }
         if (!Mc264SceneHooks.targetClasses(true).isEmpty()) {
             throw new AssertionError("Mc264SceneHooks must not target any class on a dedicated server");
