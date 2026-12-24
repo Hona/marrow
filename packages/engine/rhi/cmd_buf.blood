@@ -1,0 +1,592 @@
+// Zero-allocation, 8-byte-aligned little-endian binary command stream (`MRHI` v1).
+//
+// Lets Blood record an entire frame of `rhi.GpuDispatch` commands into a
+// caller-owned (or FFM-shared off-heap) byte slice with zero heap allocations
+// and zero per-draw FFM upcalls into Java `Renderpearl`, Vulkan, or Metal.
+//
+// Stream header (16 bytes):
+//   0..4   magic:     u32 = 0x4948_524D ("MRHI" LE)
+//   4..6   version:   u16 = 1
+//   6..8   flags:     u16 = 0 (reserved, must be 0)
+//   8..12  cmd_count: u32
+//   12..16 byte_len:  u32 (total stream length including header, 8-byte aligned)
+//
+// Record header (8 bytes, always 8-byte aligned):
+//   0..2   opcode:      u16
+//   2..4   flags:       u16 (reserved, must be 0)
+//   4..8   payload_len: u32 (unpadded payload bytes; record ends at align8(8 + payload_len))
+
+/// Little-endian `"MRHI"` stream header magic word.
+pub const MRHI_MAGIC: u32 = 0x4948_524Du32
+
+/// Current `MRHI` binary command-stream format version.
+pub const MRHI_VERSION: u16 = 1u16
+
+/// Byte size of the `MRHI` stream header.
+pub const MRHI_HEADER_BYTES: u64 = 16u64
+
+/// Byte size of each `MRHI` command record header.
+pub const MRHI_RECORD_HEADER_BYTES: u64 = 8u64
+
+/// Opcode: `write_buffer(dst, data)`.
+pub const CMD_WRITE_BUFFER: u16 = 1u16
+/// Opcode: `copy_buffer(src, dst)`.
+pub const CMD_COPY_BUFFER: u16 = 2u16
+/// Opcode: `begin_render_pass(desc, colors)`.
+pub const CMD_BEGIN_PASS: u16 = 3u16
+/// Opcode: `next_subpass()`.
+pub const CMD_NEXT_SUBPASS: u16 = 4u16
+/// Opcode: `end_render_pass()`.
+pub const CMD_END_PASS: u16 = 5u16
+/// Opcode: `set_pipeline(pipeline)`.
+pub const CMD_SET_PIPELINE: u16 = 6u16
+/// Opcode: `set_uniform_buffer(slot, slice)`.
+pub const CMD_SET_UNIFORM_BUFFER: u16 = 7u16
+/// Opcode: `set_uniform_texture(slot, view_h, sampler)`.
+pub const CMD_SET_UNIFORM_TEXTURE: u16 = 8u16
+/// Opcode: `push_constants(data)`.
+pub const CMD_PUSH_CONSTANTS: u16 = 9u16
+/// Opcode: `set_viewport(x, y, width, height)`.
+pub const CMD_SET_VIEWPORT: u16 = 10u16
+/// Opcode: `enable_scissor(x, y, width, height)`.
+pub const CMD_ENABLE_SCISSOR: u16 = 11u16
+/// Opcode: `disable_scissor()`.
+pub const CMD_DISABLE_SCISSOR: u16 = 12u16
+/// Opcode: `set_vertex_buffer(slot, slice)`.
+pub const CMD_SET_VERTEX_BUFFER: u16 = 13u16
+/// Opcode: `set_index_buffer(buf, index_type)`.
+pub const CMD_SET_INDEX_BUFFER: u16 = 14u16
+/// Opcode: `draw(vertex_count, instance_count, first_vertex, first_instance)`.
+pub const CMD_DRAW: u16 = 15u16
+/// Opcode: `draw_indexed(index_count, instance_count, first_index, vertex_offset, first_instance)`.
+pub const CMD_DRAW_INDEXED: u16 = 16u16
+/// Opcode: `draw_indirect(args, draw_count)`.
+pub const CMD_DRAW_INDIRECT: u16 = 17u16
+/// Opcode: `draw_indexed_indirect(args, draw_count)`.
+pub const CMD_DRAW_INDEXED_INDIRECT: u16 = 18u16
+/// Opcode: `submit()`.
+pub const CMD_SUBMIT: u16 = 19u16
+
+priv const BEGIN_PASS_FIXED_BYTES: u64 = 40u64
+priv const COLOR_ATT_BYTES: u64 = 32u64
+
+/// Error returned when validating or replaying an `MRHI` command stream.
+@derive(Copy, Eq)
+pub enum CmdStreamError {
+    BadMagic,
+    UnsupportedVersion,
+    NonZeroFlags,
+    Truncated,
+    UnalignedLength,
+    CountMismatch,
+    UnknownOpcode,
+    BadPayloadLength,
+    BadEnumValue,
+    Dispatch(RhiError),
+}
+
+/// Zero-allocation cursor tracking writes into a caller-owned `MRHI` byte slice.
+/// Every `CmdWriter.*` call is transactional: if space is insufficient it returns
+/// `false` and leaves `cursor`, `cmd_count`, and the stream header untouched.
+@derive(Copy, Eq)
+pub struct CmdWriter {
+    /// Current 8-byte-aligned write offset (always `>= MRHI_HEADER_BYTES` after `begin`).
+    pub cursor: u64,
+    /// Number of complete command records written since `begin`.
+    pub cmd_count: u32,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_align8(n: u64) -> Option<u64> {
+    if n > std.u64.MAX - 7u64 { return .None }
+    .Some((n + 7u64) & (~7u64))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_put_u16(mut out: [u8], off: u64, v: u16) {
+    out[off] = (v & 0xFFu16).to_u8()
+    out[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_get_u16(src: [u8], off: u64) -> u16 {
+    src[off].to_u16() | (src[off + 1u64].to_u16() << 8u16)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_put_u64(mut out: [u8], off: u64, v: u64) {
+    put_u32_le(mut out, off, (v & 0xFFFF_FFFFu64).to_u32())
+    put_u32_le(mut out, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_get_u64(src: [u8], off: u64) -> u64 {
+    get_u32_le(src, off).to_u64() | (get_u32_le(src, off + 4u64).to_u64() << 32u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_load_to_u8(op: LoadOp) -> u8 {
+    match op { .Load => 0u8, .Clear => 1u8, .DontCare => 2u8 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_load_from_u8(v: u8) -> Option<LoadOp> {
+    if v == 0u8 { .Some(.Load) }
+    else if v == 1u8 { .Some(.Clear) }
+    else if v == 2u8 { .Some(.DontCare) }
+    else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_store_to_u8(op: StoreOp) -> u8 {
+    match op { .Store => 0u8, .DontCare => 1u8 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_store_from_u8(v: u8) -> Option<StoreOp> {
+    if v == 0u8 { .Some(.Store) }
+    else if v == 1u8 { .Some(.DontCare) }
+    else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_reserve(mut w: CmdWriter, mut buf: [u8], opcode: u16, payload_len: u64) -> Option<u64> {
+    if w.cursor < MRHI_HEADER_BYTES || w.cmd_count == std.u32.MAX { return .None }
+    if payload_len > std.u32.MAX.to_u64() { return .None }
+    let .Some(padded) = cb_align8(payload_len) else { return .None }
+    if padded > std.u64.MAX - MRHI_RECORD_HEADER_BYTES { return .None }
+    let rec_len: u64 = MRHI_RECORD_HEADER_BYTES + padded
+    if w.cursor > buf.len() || rec_len > buf.len() - w.cursor { return .None }
+    let end: u64 = w.cursor + rec_len
+    if end > std.u32.MAX.to_u64() { return .None }
+
+    let h: u64 = w.cursor
+    cb_put_u16(mut buf, h, opcode)
+    cb_put_u16(mut buf, h + 2u64, 0u16)
+    put_u32_le(mut buf, h + 4u64, payload_len.to_u32())
+    let p_off: u64 = h + MRHI_RECORD_HEADER_BYTES
+    // Zero trailing alignment pad bytes for deterministic wire output.
+    let zi: u64 = payload_len
+    while zi < padded {
+        buf[p_off + zi] = 0u8
+        zi += 1u64
+    }
+    w.cursor = end
+    w.cmd_count += 1u32
+    put_u32_le(mut buf, 8u64, w.cmd_count)
+    put_u32_le(mut buf, 12u64, end.to_u32())
+    .Some(p_off)
+}
+
+/// Initializes an empty `MRHI` v1 stream header in `buf` (`buf.len() >= 16`).
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.begin(mut buf: [u8]) -> Option<CmdWriter> {
+    if buf.len() < MRHI_HEADER_BYTES { return .None }
+    put_u32_le(mut buf, 0u64, MRHI_MAGIC)
+    cb_put_u16(mut buf, 4u64, MRHI_VERSION)
+    cb_put_u16(mut buf, 6u64, 0u16)
+    put_u32_le(mut buf, 8u64, 0u32)
+    put_u32_le(mut buf, 12u64, MRHI_HEADER_BYTES.to_u32())
+    .Some(CmdWriter { cursor: MRHI_HEADER_BYTES, cmd_count: 0u32 })
+}
+
+/// Returns the total encoded byte length of the stream (including the 16-byte header).
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.byte_len(w: CmdWriter) -> u64 {
+    w.cursor
+}
+
+/// Records `CMD_WRITE_BUFFER` (`data.len()` must be `<= dst.length`).
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.write_buffer(mut w: CmdWriter, mut buf: [u8], dst: BufferSlice, data: [u8]) -> bool {
+    if data.len() > dst.length || data.len() > std.u32.MAX.to_u64() - 24u64 { return false }
+    let .Some(p) = cb_reserve(mut w, mut buf, CMD_WRITE_BUFFER, 24u64 + data.len()) else { return false }
+    cb_put_u64(mut buf, p, dst.buffer)
+    cb_put_u64(mut buf, p + 8u64, dst.offset)
+    cb_put_u64(mut buf, p + 16u64, dst.length)
+    let i: u64 = 0u64
+    while i < data.len() {
+        buf[p + 24u64 + i] = data[i]
+        i += 1u64
+    }
+    true
+}
+
+/// Records `CMD_COPY_BUFFER`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.copy_buffer(mut w: CmdWriter, mut buf: [u8], src: BufferSlice, dst: BufferSlice) -> bool {
+    if src.length != dst.length { return false }
+    let .Some(p) = cb_reserve(mut w, mut buf, CMD_COPY_BUFFER, 40u64) else { return false }
+    cb_put_u64(mut buf, p, src.buffer)
+    cb_put_u64(mut buf, p + 8u64, src.offset)
+    cb_put_u64(mut buf, p + 16u64, dst.buffer)
+    cb_put_u64(mut buf, p + 24u64, dst.offset)
+    cb_put_u64(mut buf, p + 32u64, src.length)
+    true
+}
+
+/// Records `CMD_BEGIN_PASS` (up to `MAX_COLOR_ATTACHMENTS` color attachments).
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.begin_render_pass(mut w: CmdWriter, mut buf: [u8], desc: RenderPassDesc, colors: [ColorAttachmentDesc]) -> bool {
+    if colors.len() > MAX_COLOR_ATTACHMENTS { return false }
+    let plen: u64 = BEGIN_PASS_FIXED_BYTES + colors.len() * COLOR_ATT_BYTES
+    let .Some(p) = cb_reserve(mut w, mut buf, CMD_BEGIN_PASS, plen) else { return false }
+    put_u32_le(mut buf, p, desc.x)
+    put_u32_le(mut buf, p + 4u64, desc.y)
+    put_u32_le(mut buf, p + 8u64, desc.width)
+    put_u32_le(mut buf, p + 12u64, desc.height)
+    cb_put_u64(mut buf, p + 16u64, desc.depth.view)
+    buf[p + 24u64] = cb_load_to_u8(desc.depth.depth_load)
+    buf[p + 25u64] = cb_store_to_u8(desc.depth.depth_store)
+    buf[p + 26u64] = desc.depth.clear_stencil
+    buf[p + 27u64] = colors.len().to_u8()
+    put_u32_le(mut buf, p + 28u64, 0u32)
+    cb_put_u64(mut buf, p + 32u64, desc.depth.clear_depth.to_bits())
+    let i: u64 = 0u64
+    while i < colors.len() {
+        let co: u64 = p + BEGIN_PASS_FIXED_BYTES + i * COLOR_ATT_BYTES
+        let c: ColorAttachmentDesc = colors[i]
+        cb_put_u64(mut buf, co, c.view)
+        buf[co + 8u64] = cb_load_to_u8(c.load_op)
+        buf[co + 9u64] = cb_store_to_u8(c.store_op)
+        cb_put_u16(mut buf, co + 10u64, 0u16)
+        put_u32_le(mut buf, co + 12u64, 0u32)
+        put_u32_le(mut buf, co + 16u64, c.clear_rgba[0u64].to_bits())
+        put_u32_le(mut buf, co + 20u64, c.clear_rgba[1u64].to_bits())
+        put_u32_le(mut buf, co + 24u64, c.clear_rgba[2u64].to_bits())
+        put_u32_le(mut buf, co + 28u64, c.clear_rgba[3u64].to_bits())
+        i += 1u64
+    }
+    true
+}
+
+/// Records `CMD_NEXT_SUBPASS`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.next_subpass(mut w: CmdWriter, mut buf: [u8]) -> bool {
+    cb_reserve(mut w, mut buf, CMD_NEXT_SUBPASS, 0u64) is .Some(_)
+}
+
+/// Records `CMD_END_PASS`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.end_render_pass(mut w: CmdWriter, mut buf: [u8]) -> bool {
+    cb_reserve(mut w, mut buf, CMD_END_PASS, 0u64) is .Some(_)
+}
+
+/// Records `CMD_SET_PIPELINE`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.set_pipeline(mut w: CmdWriter, mut buf: [u8], pipeline: u64) -> bool {
+    let .Some(p) = cb_reserve(mut w, mut buf, CMD_SET_PIPELINE, 8u64) else { return false }
+    cb_put_u64(mut buf, p, pipeline)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_put_slot_slice(mut w: CmdWriter, mut buf: [u8], opcode: u16, slot: u32, slice: BufferSlice) -> bool {
+    let .Some(p) = cb_reserve(mut w, mut buf, opcode, 32u64) else { return false }
+    put_u32_le(mut buf, p, slot)
+    put_u32_le(mut buf, p + 4u64, 0u32)
+    cb_put_u64(mut buf, p + 8u64, slice.buffer)
+    cb_put_u64(mut buf, p + 16u64, slice.offset)
+    cb_put_u64(mut buf, p + 24u64, slice.length)
+    true
+}
+
+/// Records `CMD_SET_UNIFORM_BUFFER`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.set_uniform_buffer(mut w: CmdWriter, mut buf: [u8], slot: u32, slice: BufferSlice) -> bool {
+    cb_put_slot_slice(mut w, mut buf, CMD_SET_UNIFORM_BUFFER, slot, slice)
+}
+
+/// Records `CMD_SET_UNIFORM_TEXTURE`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.set_uniform_texture(mut w: CmdWriter, mut buf: [u8], slot: u32, view_h: u64, sampler: u64) -> bool {
+    let .Some(p) = cb_reserve(mut w, mut buf, CMD_SET_UNIFORM_TEXTURE, 24u64) else { return false }
+    put_u32_le(mut buf, p, slot)
+    put_u32_le(mut buf, p + 4u64, 0u32)
+    cb_put_u64(mut buf, p + 8u64, view_h)
+    cb_put_u64(mut buf, p + 16u64, sampler)
+    true
+}
+
+/// Records `CMD_PUSH_CONSTANTS` (`data.len() <= MAX_PUSH_CONSTANT_BYTES`, multiple of 4).
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.push_constants(mut w: CmdWriter, mut buf: [u8], data: [u8]) -> bool {
+    if data.len() > MAX_PUSH_CONSTANT_BYTES || (data.len() & 3u64) != 0u64 { return false }
+    let .Some(p) = cb_reserve(mut w, mut buf, CMD_PUSH_CONSTANTS, data.len()) else { return false }
+    let i: u64 = 0u64
+    while i < data.len() {
+        buf[p + i] = data[i]
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_put_rect(mut w: CmdWriter, mut buf: [u8], opcode: u16, x: i32, y: i32, width: u32, height: u32) -> bool {
+    let .Some(p) = cb_reserve(mut w, mut buf, opcode, 16u64) else { return false }
+    put_u32_le(mut buf, p, x.to_u32())
+    put_u32_le(mut buf, p + 4u64, y.to_u32())
+    put_u32_le(mut buf, p + 8u64, width)
+    put_u32_le(mut buf, p + 12u64, height)
+    true
+}
+
+/// Records `CMD_SET_VIEWPORT`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.set_viewport(mut w: CmdWriter, mut buf: [u8], x: i32, y: i32, width: u32, height: u32) -> bool {
+    cb_put_rect(mut w, mut buf, CMD_SET_VIEWPORT, x, y, width, height)
+}
+
+/// Records `CMD_ENABLE_SCISSOR`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.enable_scissor(mut w: CmdWriter, mut buf: [u8], x: i32, y: i32, width: u32, height: u32) -> bool {
+    cb_put_rect(mut w, mut buf, CMD_ENABLE_SCISSOR, x, y, width, height)
+}
+
+/// Records `CMD_DISABLE_SCISSOR`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.disable_scissor(mut w: CmdWriter, mut buf: [u8]) -> bool {
+    cb_reserve(mut w, mut buf, CMD_DISABLE_SCISSOR, 0u64) is .Some(_)
+}
+
+/// Records `CMD_SET_VERTEX_BUFFER`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.set_vertex_buffer(mut w: CmdWriter, mut buf: [u8], slot: u32, slice: BufferSlice) -> bool {
+    cb_put_slot_slice(mut w, mut buf, CMD_SET_VERTEX_BUFFER, slot, slice)
+}
+
+/// Records `CMD_SET_INDEX_BUFFER`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.set_index_buffer(mut w: CmdWriter, mut buf: [u8], ibuf: u64, index_type: IndexType) -> bool {
+    let .Some(p) = cb_reserve(mut w, mut buf, CMD_SET_INDEX_BUFFER, 16u64) else { return false }
+    cb_put_u64(mut buf, p, ibuf)
+    put_u32_le(mut buf, p + 8u64, match index_type { .Short => 0u32, .Int => 1u32 })
+    put_u32_le(mut buf, p + 12u64, 0u32)
+    true
+}
+
+/// Records `CMD_DRAW`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.draw(mut w: CmdWriter, mut buf: [u8], vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) -> bool {
+    let .Some(p) = cb_reserve(mut w, mut buf, CMD_DRAW, 16u64) else { return false }
+    put_u32_le(mut buf, p, vertex_count)
+    put_u32_le(mut buf, p + 4u64, instance_count)
+    put_u32_le(mut buf, p + 8u64, first_vertex)
+    put_u32_le(mut buf, p + 12u64, first_instance)
+    true
+}
+
+/// Records `CMD_DRAW_INDEXED`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.draw_indexed(mut w: CmdWriter, mut buf: [u8], index_count: u32, instance_count: u32, first_index: u32, vertex_offset: i32, first_instance: u32) -> bool {
+    let .Some(p) = cb_reserve(mut w, mut buf, CMD_DRAW_INDEXED, 24u64) else { return false }
+    put_u32_le(mut buf, p, index_count)
+    put_u32_le(mut buf, p + 4u64, instance_count)
+    put_u32_le(mut buf, p + 8u64, first_index)
+    put_u32_le(mut buf, p + 12u64, vertex_offset.to_u32())
+    put_u32_le(mut buf, p + 16u64, first_instance)
+    put_u32_le(mut buf, p + 20u64, 0u32)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_put_indirect(mut w: CmdWriter, mut buf: [u8], opcode: u16, args: BufferSlice, draw_count: u32) -> bool {
+    let .Some(p) = cb_reserve(mut w, mut buf, opcode, 32u64) else { return false }
+    cb_put_u64(mut buf, p, args.buffer)
+    cb_put_u64(mut buf, p + 8u64, args.offset)
+    cb_put_u64(mut buf, p + 16u64, args.length)
+    put_u32_le(mut buf, p + 24u64, draw_count)
+    put_u32_le(mut buf, p + 28u64, 0u32)
+    true
+}
+
+/// Records `CMD_DRAW_INDIRECT`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.draw_indirect(mut w: CmdWriter, mut buf: [u8], args: BufferSlice, draw_count: u32) -> bool {
+    cb_put_indirect(mut w, mut buf, CMD_DRAW_INDIRECT, args, draw_count)
+}
+
+/// Records `CMD_DRAW_INDEXED_INDIRECT`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.draw_indexed_indirect(mut w: CmdWriter, mut buf: [u8], args: BufferSlice, draw_count: u32) -> bool {
+    cb_put_indirect(mut w, mut buf, CMD_DRAW_INDEXED_INDIRECT, args, draw_count)
+}
+
+/// Records `CMD_SUBMIT`.
+@budget(max_heap_allocs: 0)
+pub fn CmdWriter.submit(mut w: CmdWriter, mut buf: [u8]) -> bool {
+    cb_reserve(mut w, mut buf, CMD_SUBMIT, 0u64) is .Some(_)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_parse_header(stream: [u8]) -> Result<(u32, u64), CmdStreamError> {
+    if stream.len() < MRHI_HEADER_BYTES { return .Err(.Truncated) }
+    if get_u32_le(stream, 0u64) != MRHI_MAGIC { return .Err(.BadMagic) }
+    if cb_get_u16(stream, 4u64) != MRHI_VERSION { return .Err(.UnsupportedVersion) }
+    if cb_get_u16(stream, 6u64) != 0u16 { return .Err(.NonZeroFlags) }
+    let count: u32 = get_u32_le(stream, 8u64)
+    let total: u64 = get_u32_le(stream, 12u64).to_u64()
+    if total < MRHI_HEADER_BYTES || total > stream.len() { return .Err(.Truncated) }
+    if (total & 7u64) != 0u64 { return .Err(.UnalignedLength) }
+    .Ok((count, total))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cb_map_rhi(r: Result<(), RhiError>) -> Result<(), CmdStreamError> {
+    match r {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(.Dispatch(e)),
+    }
+}
+
+/// Validates and replays an `MRHI` v1 command stream into the provided `GpuDispatch`.
+/// Returns the number of executed commands, or stops at the first framing or dispatch error.
+pub fn replay_cmd_stream(stream: [u8]) -> Result<u32, CmdStreamError> needs { GpuDispatch } {
+    let (want_count, total): (u32, u64) = match cb_parse_header(stream) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let cur: u64 = MRHI_HEADER_BYTES
+    let seen: u32 = 0u32
+    let empty_att: ColorAttachmentDesc = ColorAttachmentDesc {
+        view: RHI_INVALID_HANDLE,
+        load_op: .DontCare,
+        store_op: .DontCare,
+        clear_rgba: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    }
+    let colors: [ColorAttachmentDesc; 8] = [empty_att; 8]
+
+    while cur < total {
+        if total - cur < MRHI_RECORD_HEADER_BYTES { return .Err(.Truncated) }
+        let op: u16 = cb_get_u16(stream, cur)
+        let fl: u16 = cb_get_u16(stream, cur + 2u64)
+        if fl != 0u16 { return .Err(.NonZeroFlags) }
+        let plen: u64 = get_u32_le(stream, cur + 4u64).to_u64()
+        let .Some(padded) = cb_align8(plen) else { return .Err(.Truncated) }
+        let p: u64 = cur + MRHI_RECORD_HEADER_BYTES
+        if padded > total - p { return .Err(.Truncated) }
+        if seen >= want_count { return .Err(.CountMismatch) }
+
+        let step: Result<(), CmdStreamError> = if op == CMD_WRITE_BUFFER {
+            if plen < 24u64 { return .Err(.BadPayloadLength) }
+            let sl: BufferSlice = BufferSlice {
+                buffer: cb_get_u64(stream, p),
+                offset: cb_get_u64(stream, p + 8u64),
+                length: cb_get_u64(stream, p + 16u64),
+            }
+            cb_map_rhi(GpuDispatch.write_buffer(sl, stream[(p + 24u64)..(p + plen)]))
+        } else if op == CMD_COPY_BUFFER {
+            if plen != 40u64 { return .Err(.BadPayloadLength) }
+            let len: u64 = cb_get_u64(stream, p + 32u64)
+            let src: BufferSlice = BufferSlice { buffer: cb_get_u64(stream, p), offset: cb_get_u64(stream, p + 8u64), length: len }
+            let dst: BufferSlice = BufferSlice { buffer: cb_get_u64(stream, p + 16u64), offset: cb_get_u64(stream, p + 24u64), length: len }
+            cb_map_rhi(GpuDispatch.copy_buffer(src, dst))
+        } else if op == CMD_BEGIN_PASS {
+            if plen < BEGIN_PASS_FIXED_BYTES { return .Err(.BadPayloadLength) }
+            let cc: u64 = stream[p + 27u64].to_u64()
+            if cc > MAX_COLOR_ATTACHMENTS || plen != BEGIN_PASS_FIXED_BYTES + cc * COLOR_ATT_BYTES {
+                return .Err(.BadPayloadLength)
+            }
+            let .Some(dl) = cb_load_from_u8(stream[p + 24u64]) else { return .Err(.BadEnumValue) }
+            let .Some(ds) = cb_store_from_u8(stream[p + 25u64]) else { return .Err(.BadEnumValue) }
+            let desc: RenderPassDesc = RenderPassDesc {
+                x: get_u32_le(stream, p),
+                y: get_u32_le(stream, p + 4u64),
+                width: get_u32_le(stream, p + 8u64),
+                height: get_u32_le(stream, p + 12u64),
+                depth: DepthAttachmentDesc {
+                    view: cb_get_u64(stream, p + 16u64),
+                    depth_load: dl,
+                    depth_store: ds,
+                    clear_depth: std.f64.from_bits(cb_get_u64(stream, p + 32u64)),
+                    clear_stencil: stream[p + 26u64],
+                },
+            }
+            let ci: u64 = 0u64
+            while ci < cc {
+                let co: u64 = p + BEGIN_PASS_FIXED_BYTES + ci * COLOR_ATT_BYTES
+                let .Some(cl) = cb_load_from_u8(stream[co + 8u64]) else { return .Err(.BadEnumValue) }
+                let .Some(cs) = cb_store_from_u8(stream[co + 9u64]) else { return .Err(.BadEnumValue) }
+                colors[ci] = ColorAttachmentDesc {
+                    view: cb_get_u64(stream, co),
+                    load_op: cl,
+                    store_op: cs,
+                    clear_rgba: [
+                        std.f32.from_bits(get_u32_le(stream, co + 16u64)),
+                        std.f32.from_bits(get_u32_le(stream, co + 20u64)),
+                        std.f32.from_bits(get_u32_le(stream, co + 24u64)),
+                        std.f32.from_bits(get_u32_le(stream, co + 28u64)),
+                    ],
+                }
+                ci += 1u64
+            }
+            cb_map_rhi(GpuDispatch.begin_render_pass(desc, colors[0u64..cc]))
+        } else if op == CMD_NEXT_SUBPASS {
+            if plen != 0u64 { return .Err(.BadPayloadLength) }
+            cb_map_rhi(GpuDispatch.next_subpass())
+        } else if op == CMD_END_PASS {
+            if plen != 0u64 { return .Err(.BadPayloadLength) }
+            cb_map_rhi(GpuDispatch.end_render_pass())
+        } else if op == CMD_SET_PIPELINE {
+            if plen != 8u64 { return .Err(.BadPayloadLength) }
+            cb_map_rhi(GpuDispatch.set_pipeline(cb_get_u64(stream, p)))
+        } else if op == CMD_SET_UNIFORM_BUFFER {
+            if plen != 32u64 { return .Err(.BadPayloadLength) }
+            let sl: BufferSlice = BufferSlice { buffer: cb_get_u64(stream, p + 8u64), offset: cb_get_u64(stream, p + 16u64), length: cb_get_u64(stream, p + 24u64) }
+            cb_map_rhi(GpuDispatch.set_uniform_buffer(get_u32_le(stream, p), sl))
+        } else if op == CMD_SET_UNIFORM_TEXTURE {
+            if plen != 24u64 { return .Err(.BadPayloadLength) }
+            cb_map_rhi(GpuDispatch.set_uniform_texture(get_u32_le(stream, p), cb_get_u64(stream, p + 8u64), cb_get_u64(stream, p + 16u64)))
+        } else if op == CMD_PUSH_CONSTANTS {
+            if plen > MAX_PUSH_CONSTANT_BYTES { return .Err(.BadPayloadLength) }
+            cb_map_rhi(GpuDispatch.push_constants(stream[p..(p + plen)]))
+        } else if op == CMD_SET_VIEWPORT {
+            if plen != 16u64 { return .Err(.BadPayloadLength) }
+            cb_map_rhi(GpuDispatch.set_viewport(get_u32_le(stream, p).to_i32(), get_u32_le(stream, p + 4u64).to_i32(), get_u32_le(stream, p + 8u64), get_u32_le(stream, p + 12u64)))
+        } else if op == CMD_ENABLE_SCISSOR {
+            if plen != 16u64 { return .Err(.BadPayloadLength) }
+            cb_map_rhi(GpuDispatch.enable_scissor(get_u32_le(stream, p).to_i32(), get_u32_le(stream, p + 4u64).to_i32(), get_u32_le(stream, p + 8u64), get_u32_le(stream, p + 12u64)))
+        } else if op == CMD_DISABLE_SCISSOR {
+            if plen != 0u64 { return .Err(.BadPayloadLength) }
+            cb_map_rhi(GpuDispatch.disable_scissor())
+        } else if op == CMD_SET_VERTEX_BUFFER {
+            if plen != 32u64 { return .Err(.BadPayloadLength) }
+            let sl: BufferSlice = BufferSlice { buffer: cb_get_u64(stream, p + 8u64), offset: cb_get_u64(stream, p + 16u64), length: cb_get_u64(stream, p + 24u64) }
+            cb_map_rhi(GpuDispatch.set_vertex_buffer(get_u32_le(stream, p), sl))
+        } else if op == CMD_SET_INDEX_BUFFER {
+            if plen != 16u64 { return .Err(.BadPayloadLength) }
+            let raw_ty: u32 = get_u32_le(stream, p + 8u64)
+            let ty: IndexType = if raw_ty == 0u32 { .Short } else if raw_ty == 1u32 { .Int } else { return .Err(.BadEnumValue) }
+            cb_map_rhi(GpuDispatch.set_index_buffer(cb_get_u64(stream, p), ty))
+        } else if op == CMD_DRAW {
+            if plen != 16u64 { return .Err(.BadPayloadLength) }
+            cb_map_rhi(GpuDispatch.draw(get_u32_le(stream, p), get_u32_le(stream, p + 4u64), get_u32_le(stream, p + 8u64), get_u32_le(stream, p + 12u64)))
+        } else if op == CMD_DRAW_INDEXED {
+            if plen != 24u64 { return .Err(.BadPayloadLength) }
+            cb_map_rhi(GpuDispatch.draw_indexed(get_u32_le(stream, p), get_u32_le(stream, p + 4u64), get_u32_le(stream, p + 8u64), get_u32_le(stream, p + 12u64).to_i32(), get_u32_le(stream, p + 16u64)))
+        } else if op == CMD_DRAW_INDIRECT {
+            if plen != 32u64 { return .Err(.BadPayloadLength) }
+            let sl: BufferSlice = BufferSlice { buffer: cb_get_u64(stream, p), offset: cb_get_u64(stream, p + 8u64), length: cb_get_u64(stream, p + 16u64) }
+            cb_map_rhi(GpuDispatch.draw_indirect(sl, get_u32_le(stream, p + 24u64)))
+        } else if op == CMD_DRAW_INDEXED_INDIRECT {
+            if plen != 32u64 { return .Err(.BadPayloadLength) }
+            let sl: BufferSlice = BufferSlice { buffer: cb_get_u64(stream, p), offset: cb_get_u64(stream, p + 8u64), length: cb_get_u64(stream, p + 16u64) }
+            cb_map_rhi(GpuDispatch.draw_indexed_indirect(sl, get_u32_le(stream, p + 24u64)))
+        } else if op == CMD_SUBMIT {
+            if plen != 0u64 { return .Err(.BadPayloadLength) }
+            cb_map_rhi(GpuDispatch.submit())
+        } else {
+            return .Err(.UnknownOpcode)
+        }
+
+        match step {
+            .Ok(()) => (),
+            .Err(e) => return .Err(e),
+        }
+        seen += 1u32
+        cur = p + padded
+    }
+
+    if seen != want_count { return .Err(.CountMismatch) }
+    .Ok(seen)
+}

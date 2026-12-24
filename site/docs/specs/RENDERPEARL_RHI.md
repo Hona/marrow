@@ -70,6 +70,15 @@ Mojang splits `com.mojang.renderpearl` into a validating frontend (`FrontendGpuD
 - **All 56 `GpuFormat` variants:** `rhi.GpuFormat` mirrors every `26.4.1` format with `@budget(max_heap_allocs: 0)` `format_block_size`, `format_has_color`, `format_has_depth`, and `format_has_stencil`.
 - **Zero-allocation codecs:** `encode_draw_indirect` / `decode_draw_indirect` (16 B), `encode_draw_indexed_indirect` / `decode_draw_indexed_indirect` (20 B), and `validate_spirv_header` (20 B, magic `0x07230203`) are all guarded by `@budget(max_heap_allocs: 0)`.
 
+### Batched Command Stream (`MRHI` v1, `packages/engine/rhi/cmd_buf.blood`)
+
+To avoid one FFM upcall per draw into Java `Renderpearl`, `CmdWriter` records a full frame of 19 per-frame opcodes (`CMD_WRITE_BUFFER = 1` through `CMD_SUBMIT = 19`) into a caller-owned, 8-byte-aligned little-endian byte slice:
+
+- **16-byte stream header:** magic `0x4948524D` (`"MRHI"`), version `1`, reserved flags `0`, `cmd_count: u32`, `byte_len: u32`.
+- **8-byte record header:** `opcode: u16`, reserved flags `0`, `payload_len: u32`, followed by payload and zero-filled padding to an 8-byte boundary.
+- **Zero-allocation and transactional:** Every `CmdWriter.*` method is `@budget(max_heap_allocs: 0)` and leaves the cursor and header unchanged on overflow.
+- **Fail-loud replay:** `replay_cmd_stream` checks header, alignment, count, payload lengths, and enum values, and propagates `RhiError` via `CmdStreamError.Dispatch`.
+
 ## Cutover Sequence (Aligned with `plan.md`)
 
 1. **After M1.3 (`com.marrow.mc264`):** Wire a live `RenderpearlGpuDispatch` layer backed by `RenderSystem.getDevice()` for Vulkan (Windows/Linux) and add `FrontendGpuSurface.present()` timing to `BenchProbeAgent.java`.

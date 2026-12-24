@@ -1,0 +1,150 @@
+// Tests for `MRHI` v1 zero-allocation command-stream encoder and replayer.
+
+@budget(max_heap_allocs: 0)
+priv fn rhi_record_full_frame(
+    mut buf: [u8],
+    vbo: u64,
+    ibo: u64,
+    ubo: u64,
+    ind: u64,
+    col_view: u64,
+    dep_view: u64,
+    samp: u64,
+    pipe: u64,
+) -> (u32, u64) {
+    let .Some(w) = CmdWriter.begin(mut buf) else { return (0u32, 0u64) }
+    let payload: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+    assert CmdWriter.write_buffer(mut w, mut buf, BufferSlice { buffer: vbo, offset: 0u64, length: 8u64 }, payload)
+    assert CmdWriter.copy_buffer(
+        mut w, mut buf,
+        BufferSlice { buffer: vbo, offset: 0u64, length: 5u64 },
+        BufferSlice { buffer: vbo, offset: 16u64, length: 5u64 },
+    )
+    let colors: [ColorAttachmentDesc; 1] = [ColorAttachmentDesc {
+        view: col_view,
+        load_op: .Clear,
+        store_op: .Store,
+        clear_rgba: [0.25f32, 0.5f32, 0.75f32, 1.0f32],
+    }]
+    let rp: RenderPassDesc = RenderPassDesc {
+        x: 0u32, y: 0u32, width: 128u32, height: 128u32,
+        depth: DepthAttachmentDesc {
+            view: dep_view, depth_load: .Clear, depth_store: .Store, clear_depth: 1.0f64, clear_stencil: 0u8,
+        },
+    }
+    assert CmdWriter.begin_render_pass(mut w, mut buf, rp, colors)
+    assert CmdWriter.set_pipeline(mut w, mut buf, pipe)
+    assert CmdWriter.set_viewport(mut w, mut buf, 0i32, 0i32, 128u32, 128u32)
+    assert CmdWriter.enable_scissor(mut w, mut buf, 4i32, 4i32, 64u32, 64u32)
+    assert CmdWriter.disable_scissor(mut w, mut buf)
+    assert CmdWriter.set_uniform_buffer(mut w, mut buf, 0u32, BufferSlice { buffer: ubo, offset: 256u64, length: 64u64 })
+    assert CmdWriter.set_uniform_texture(mut w, mut buf, 1u32, col_view, samp)
+    let pc: [u8; 12] = [9u8; 12]
+    assert CmdWriter.push_constants(mut w, mut buf, pc)
+    assert CmdWriter.set_vertex_buffer(mut w, mut buf, 0u32, BufferSlice { buffer: vbo, offset: 0u64, length: 64u64 })
+    assert CmdWriter.set_index_buffer(mut w, mut buf, ibo, .Int)
+    assert CmdWriter.draw(mut w, mut buf, 3u32, 1u32, 0u32, 0u32)
+    assert CmdWriter.draw_indexed(mut w, mut buf, 6u32, 1u32, 0u32, -2i32, 0u32)
+    assert CmdWriter.draw_indirect(mut w, mut buf, BufferSlice { buffer: ind, offset: 0u64, length: 64u64 }, 2u32)
+    assert CmdWriter.draw_indexed_indirect(mut w, mut buf, BufferSlice { buffer: ind, offset: 0u64, length: 80u64 }, 3u32)
+    assert CmdWriter.next_subpass(mut w, mut buf)
+    assert CmdWriter.end_render_pass(mut w, mut buf)
+    assert CmdWriter.submit(mut w, mut buf)
+    (w.cmd_count, w.byte_len())
+}
+
+test "rhi cmd_buf records all 19 opcodes zero-alloc and replays cleanly" {
+    let s = mock_rhi_new()
+    defer mock_rhi_close(move s)
+    provide { MockGpuDispatch(s) } {
+        let spv: [u8; 20] = rhi_test_valid_spv()
+        let vs: u64 = rhi_test_unwrap_u64(GpuDispatch.create_spv_module(.Vertex, spv))
+        let fs: u64 = rhi_test_unwrap_u64(GpuDispatch.create_spv_module(.Fragment, spv))
+        let pipe: u64 = rhi_test_unwrap_u64(GpuDispatch.compile_pipeline(PipelineDesc {
+            vertex_shader: vs, fragment_shader: fs, topology: .Triangles, polygon_mode: .Fill,
+            cull_back: true, depth_test: true, depth_write: true, depth_compare: .LessThanOrEqual,
+            color_format: .Rgba8Unorm, blend: BlendState.opaque(), push_constant_bytes: 16u32,
+        }))
+        let col: u64 = rhi_test_unwrap_u64(GpuDispatch.create_texture(TextureDesc {
+            usage: TEX_USAGE_RENDER_ATTACHMENT | TEX_USAGE_TEXTURE_BINDING,
+            format: .Rgba8Unorm, width: 128u32, height: 128u32, depth_or_layers: 1u32, mip_levels: 1u32,
+        }))
+        let dep: u64 = rhi_test_unwrap_u64(GpuDispatch.create_texture(TextureDesc {
+            usage: TEX_USAGE_RENDER_ATTACHMENT,
+            format: .D32Float, width: 128u32, height: 128u32, depth_or_layers: 1u32, mip_levels: 1u32,
+        }))
+        let cv: u64 = rhi_test_unwrap_u64(GpuDispatch.create_texture_view(col, 0u32, 1u32))
+        let dv: u64 = rhi_test_unwrap_u64(GpuDispatch.create_texture_view(dep, 0u32, 1u32))
+        let samp: u64 = rhi_test_unwrap_u64(GpuDispatch.create_sampler(SamplerDesc.nearest_clamp()))
+        let vbo: u64 = rhi_test_unwrap_u64(GpuDispatch.create_buffer(BUF_USAGE_VERTEX | BUF_USAGE_COPY_SRC | BUF_USAGE_COPY_DST, 128u64))
+        let ibo: u64 = rhi_test_unwrap_u64(GpuDispatch.create_buffer(BUF_USAGE_INDEX, 128u64))
+        let ubo: u64 = rhi_test_unwrap_u64(GpuDispatch.create_buffer(BUF_USAGE_UNIFORM, 512u64))
+        let ind: u64 = rhi_test_unwrap_u64(GpuDispatch.create_buffer(BUF_USAGE_INDIRECT_PARAMETERS, 128u64))
+
+        let raw: [u8; 1024] = [0xAAu8; 1024]
+        let (cnt, blen): (u32, u64) = rhi_record_full_frame(mut raw, vbo, ibo, ubo, ind, cv, dv, samp, pipe)
+        assert cnt == 19u32
+        assert (blen & 7u64) == 0u64 && blen < 1024u64
+        // Trailing pad bytes of the 5-byte write_buffer payload (24+5=29 -> 32) are zeroed.
+        let pad_off: u64 = MRHI_HEADER_BYTES + MRHI_RECORD_HEADER_BYTES + 24u64 + 5u64
+        assert raw[pad_off] == 0u8 && raw[pad_off + 1u64] == 0u8 && raw[pad_off + 2u64] == 0u8
+
+        assert replay_cmd_stream(raw[0u64..blen]) == .Ok(19u32)
+        let copied: Vec<u8> = mock_rhi_read_buffer(s, vbo, 16u64, 5u64)
+        assert copied.len() == 5u64 && copied[0u64] == 1u8 && copied[4u64] == 5u8
+
+        let (draws, copies, passes, submits): (u64, u64, u64, u64) = std.sync.Shared.with_mutex<MockRhiState, (u64, u64, u64, u64)>(
+            s, |mut st: MockRhiState| -> (u64, u64, u64, u64) { (st.draw_calls, st.buffer_copies, st.passes_completed, st.submits) },
+        )
+        assert draws == 4u64 && copies == 1u64 && passes == 1u64 && submits == 1u64
+    }
+}
+
+test "rhi cmd_buf overflow is transactional and malformed streams fail loudly" {
+    let tiny: [u8; 15] = [0u8; 15]
+    assert CmdWriter.begin(mut tiny) is .None
+
+    let buf: [u8; 32] = [0u8; 32]
+    let .Some(w) = CmdWriter.begin(mut buf) else { assert false; return }
+    assert CmdWriter.submit(mut w, mut buf)
+    assert w.cmd_count == 1u32 && w.byte_len() == 24u64
+    // 8 bytes left: set_pipeline needs 16 bytes and must not modify cursor or header.
+    assert !CmdWriter.set_pipeline(mut w, mut buf, 99u64)
+    assert w.cmd_count == 1u32 && w.byte_len() == 24u64
+
+    let s = mock_rhi_new()
+    defer mock_rhi_close(move s)
+    provide { MockGpuDispatch(s) } {
+        assert replay_cmd_stream(buf[0u64..24u64]) == .Ok(1u32)
+
+        let bad: [u8; 24] = [0u8; 24]
+        let i: u64 = 0u64
+        while i < 24u64 { bad[i] = buf[i]; i += 1u64 }
+
+        bad[0u64] = 0u8
+        assert replay_cmd_stream(bad) is .Err(.BadMagic)
+        bad[0u64] = buf[0u64]
+
+        bad[4u64] = 2u8
+        assert replay_cmd_stream(bad) is .Err(.UnsupportedVersion)
+        bad[4u64] = 1u8
+
+        bad[6u64] = 1u8
+        assert replay_cmd_stream(bad) is .Err(.NonZeroFlags)
+        bad[6u64] = 0u8
+
+        bad[12u64] = 20u8
+        assert replay_cmd_stream(bad) is .Err(.UnalignedLength)
+        bad[12u64] = 24u8
+
+        bad[8u64] = 2u8
+        assert replay_cmd_stream(bad) is .Err(.CountMismatch)
+        bad[8u64] = 1u8
+
+        bad[16u64] = 250u8
+        assert replay_cmd_stream(bad) is .Err(.UnknownOpcode)
+        bad[16u64] = CMD_END_PASS.to_u8()
+        // Valid framing, invalid GPU state (end_render_pass outside a pass) propagates RhiError.
+        assert replay_cmd_stream(bad) is .Err(.Dispatch(.NoActivePass))
+    }
+}
