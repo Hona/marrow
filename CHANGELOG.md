@@ -2,6 +2,92 @@
 
 What changed in Marrow, newest first.
 
+## 2026-12-24 v0.3.5
+
+### Highlights
+
+- **All Five Ported Content Mods Playable Together on 26.4.1**: `JEI`, `LaserIO`, `Ender IO`, `Mekanism`, `Refined Storage 2`, and `Bloodstream` now fuse and boot together with their full upstream asset layers (`16,619` assets, `3,494` content defs, `3,324` mod recipes) on unmodified Minecraft `26.4.1`. Live fixes cover `26.4.1` `worldgen/feature` translation, empty animation `frames` lists, default `cookingtime`, and `1.21` advancements and blockstates. ([#220](https://github.com/MarrowMC/marrow/pull/220), [#235](https://github.com/MarrowMC/marrow/pull/235), [#236](https://github.com/MarrowMC/marrow/pull/236), [#242](https://github.com/MarrowMC/marrow/pull/242))
+- **Vanilla GPU Item Icons, Tiled `ui48` Atlases, and Live JEI Recipes**: Mod UIs now render real 2D, 3D isometric, biome-tinted, block-entity, enchanted, and potion/tipped-arrow/book subtype icons plus custom 2D VFS sprites and 32-page Unicode fonts in one `PIPE_UI48` draw call on Vulkan and native Metal 3. The `26.4.1` host also publishes the full live `VCAT` registry catalog and `MRC2` recipe graph (zero reflection), expanding JEI to `1/90` pages and `1/1573` crafting pages with all six mods loaded. ([#206](https://github.com/MarrowMC/marrow/pull/206), [#225](https://github.com/MarrowMC/marrow/pull/225), [#242](https://github.com/MarrowMC/marrow/pull/242))
+- **Live `.ChunkLoad`, `.ChunkUnload`, and `.ItemAction` Hooks**: Server-side chunk load/unload and held-item use (`useOn` and in-air `use`) now dispatch on Minecraft `26.4.1`, clearing all unwired-hook warnings on `JEI`, `LaserIO`, `Ender IO`, and `Refined Storage 2`. ([#242](https://github.com/MarrowMC/marrow/pull/242))
+- **Client Audio and Microphone Services, `.Save`, and Richer Player APIs**: Mods can now stream 48 kHz mono PCM audio and capture microphone input via `marrow.Audio` and `marrow.Mic`, request `.Save` without `.WorldWrite`, read `WorldRead.player_name`, `player_vitals`, and `player_effects`, and trigger hotbar, drop, swap-hands, and inventory actions via `InputWrite`. ([#198](https://github.com/MarrowMC/marrow/pull/198), [#201](https://github.com/MarrowMC/marrow/pull/201), [#204](https://github.com/MarrowMC/marrow/pull/204), [#207](https://github.com/MarrowMC/marrow/pull/207), [#221](https://github.com/MarrowMC/marrow/pull/221))
+- **Lower Frame Overhead and Full RD-32 `WorldRead`**: `MRHI` no longer issues mid-frame GPU queue submits, mirrors are gated on active mod capabilities, and `WorldRead` now uses paletted chunk sections capped at `131,072` sections with eviction and re-queueing (covering vanilla render distance 32). Existing `v0.3.4` ABI v4 `.clot` binaries remain compatible via `SDK1` (`SDK_SCHEMA_HASH = 0x445ABFAD2B0A9CFA`, 15 services, 187 ops). ([#202](https://github.com/MarrowMC/marrow/pull/202), [#231](https://github.com/MarrowMC/marrow/pull/231), [#243](https://github.com/MarrowMC/marrow/pull/243))
+
+### Core & Runtime
+
+#### Improvements
+
+- Add per-opcode 1-based `SdkOpSpec.wire_rev`, emit `SDK_OP_COUNTS_JSON` in `packages/sdk/opcodes_gen.blood`, and add `wire.sdk_schema_is_compat_abi_v4_prefix` (retaining `v0.3.4` 174-op compatibility while rejecting pre-v4 prefixes). ([#202](https://github.com/MarrowMC/marrow/pull/202))
+- Add bidirectional `assets/<ns>/<rest>` and `<ns>:<rest>` path aliasing for `OP_UI_SPRITE` across standalone `ASSET_VFS` PNGs and `atlas_manifest.json`. ([#225](https://github.com/MarrowMC/marrow/pull/225))
+- Switch `world_mirror` to paletted chunk sections, raise the section cap to `131,072` (covering render distance 32), and evict/re-queue cleanly instead of silently dropping chunks. ([#231](https://github.com/MarrowMC/marrow/pull/231))
+- Gate chunk ingest, entity mirror streaming, redstone ring allocation, and per-frame `HostFrame` flushes on active capabilities and hooks, iterate compact `active_dyn_slots`, avoid duplicate `4 KiB` `HostFrame` copies, and add `.EntityCull`, `.HudCache`, and `.StateDedup` manifest hook aliases. ([#243](https://github.com/MarrowMC/marrow/pull/243))
+
+#### Bug fixes
+
+- Prevent one mod's unread `Net` message from blocking `Net.recv` for other mods, dropping stale unread messages with a warning. Thanks [@G9Pedro](https://github.com/G9Pedro). ([#213](https://github.com/MarrowMC/marrow/pull/213))
+- Set `EventContext.face = 255` for untargeted (in-air) `HOOK_ITEM_ACTION` dispatches when `HF_CLICKED_FACE < 0`. ([#242](https://github.com/MarrowMC/marrow/pull/242))
+
+### SDK
+
+#### Improvements
+
+- Add a standalone `.Save` capability so mods (including client-only mods) can use `marrow.Save` without requesting `.WorldWrite`. ([#198](https://github.com/MarrowMC/marrow/pull/198))
+- Add `WorldRead.player_name(player_id)` on both servers and remote clients. ([#201](https://github.com/MarrowMC/marrow/pull/201))
+- Add capability-gated client-only `marrow.Audio` (48 kHz mono 16-bit PCM streaming) and `marrow.Mic` (microphone capture) services. ([#204](https://github.com/MarrowMC/marrow/pull/204))
+- Add `WorldRead.player_vitals` and `WorldRead.player_effects` for live health, food, air, armor, velocity, movement flags, game mode, vehicle, crosshair target, and active status effects. ([#207](https://github.com/MarrowMC/marrow/pull/207))
+- Add `InputWrite` actions for selecting hotbar slots, dropping items, swapping hands, and opening the inventory through the player's bound keys. Thanks [@andresmarpz](https://github.com/andresmarpz). ([#221](https://github.com/MarrowMC/marrow/pull/221))
+- Expose pure-CPU `batch3d` constants, `MeshInstance`/`BeamSegment` codecs, `pack_rgba_le`, `encode_hdr_q3_5`, `WireframeBuilder`, and `push_line_box` directly in `packages/sdk/batch3d.blood` so mods do not need `packages/engine/gpu`. ([#226](https://github.com/MarrowMC/marrow/pull/226))
+
+### Host
+
+#### Improvements
+
+- Deliver client-to-server mod `Net` payloads on arrival by waking the server thread instead of waiting up to a full 50 ms tick. ([#203](https://github.com/MarrowMC/marrow/pull/203))
+- Publish the live Minecraft `26.4.1` item/fluid catalog (`VCAT` v1, `ui.vanilla_catalog_vcat_hex`) and `RecipeManager` recipe graph (`MRC2` v2, `ui.vanilla_recipes_mrc2_hex`, refreshed on `/reload`) using public `26.4.1` APIs with zero reflection. ([#225](https://github.com/MarrowMC/marrow/pull/225))
+- Wire server-side `.ChunkLoad`, `.ChunkUnload`, and `.ItemAction` (`MarrowItem.useOn` and `use`) on Minecraft `26.4.1` and update `HostAbi.HOOK_WIRED_MASK`. ([#242](https://github.com/MarrowMC/marrow/pull/242))
+- Resolve synthetic vanilla subtype icon hashes (potions, splash/lingering potions, tipped arrows, enchanted books, suspicious stews, colored shields, and fireworks) into real component-bearing `ItemStack`s. ([#242](https://github.com/MarrowMC/marrow/pull/242))
+
+#### Bug fixes
+
+- Wire server-side player inventory writes (`player_inv_transfer`, `WorldWrite.set_player_slot`, and `WorldWrite.set_carried`) to the live `ServerPlayer` and prevent item duplication. ([#205](https://github.com/MarrowMC/marrow/pull/205))
+- Close open vanilla container screens (chest, inventory, furnace, villager, lectern) and notify the server from `Ui.close_local_screen`. Thanks [@andresmarpz](https://github.com/andresmarpz). ([#209](https://github.com/MarrowMC/marrow/pull/209))
+- Support `Audio` stream gain above `1.0`, recover across sound-device changes and lost microphones, and pull microphone samples every frame instead of every tick. Thanks [@G9Pedro](https://github.com/G9Pedro). ([#215](https://github.com/MarrowMC/marrow/pull/215))
+- Translate `1.21`-format advancements to `26.4+` and adapt imported blockstate JSONs whose properties are absent from the registered block. ([#220](https://github.com/MarrowMC/marrow/pull/220))
+- Default missing `cookingtime` values (`200` for smelting, `100` for blasting, smoking, and campfire cooking) required by Minecraft `26.4.1`. Thanks [@B0redDev](https://github.com/B0redDev). ([#235](https://github.com/MarrowMC/marrow/pull/235))
+- Drop empty `"frames": []` lists in `.png.mcmeta` animations on `26.4.1` so animated mod textures (such as Mekanism's) no longer abort resource-pack loading. Thanks [@B0redDev](https://github.com/B0redDev). ([#236](https://github.com/MarrowMC/marrow/pull/236))
+- Serve pre-`26.4` `worldgen/configured_feature/*.json` entries as flattened `26.4.1` `worldgen/feature/*.json` (collapsing bare `{"Name": "ns:id"}` states) so Mekanism's 11 ore and salt features pass registry freeze. ([#242](https://github.com/MarrowMC/marrow/pull/242))
+
+### Renderer
+
+#### Improvements
+
+- Add `RES_WRITE_TEXTURE_SUBRECT` and `texelFetch`-clamped tiled `sampler2D` mega-atlases in `PIPE_UI48` for 32-page Unicode fonts (`4096x2048`, `8x4` of `512x512`) and custom 2D sprites (`MRHI_HANDLE_TEX_UI_SPRITE`, `4096x4096`, `2x2` of `2048x2048`). ([#206](https://github.com/MarrowMC/marrow/pull/206))
+- Add `RenderpearlItemIconBaker` (`RES_BAKE_ITEM_ICON`) baking up to 64 item/block icons per frame into a lazy `4096x4096` (`4,096`-slot) atlas via vanilla `ItemModelResolver`, `Lighting`, and `FeatureRenderDispatcher` with a `32 KiB` scratch target and zero CPU readback, skipping the legacy `client.jar` PNG scan. ([#206](https://github.com/MarrowMC/marrow/pull/206))
+- Defer `CommandEncoder.submit()` in `RenderpearlWorldBridge`, `RenderpearlMrhiReplayer`, and `RenderpearlItemIconBaker` to Minecraft's single end-of-frame submit, and preserve `USAGE_UNIFORM_TEXEL_BUFFER` and `USAGE_INDIRECT_PARAMETERS` on `RES_CREATE_BUFFER`. ([#243](https://github.com/MarrowMC/marrow/pull/243))
+
+#### Bug fixes
+
+- Scale `BEAM_PIXEL_WIDTH` segments in `mrhi_append_beams` to screen pixels instead of treating pixel widths as world blocks. ([#233](https://github.com/MarrowMC/marrow/pull/233))
+
+### CLI & Installers
+
+#### Improvements
+
+- Add optional `sdk_op_counts` and `bmod_abi` matching on registry `clot-*` layers (preferring exact schema matches over additive prefixes), emit `sdk_op_counts` in `release.json`, and derive `bmod_abi` from `abi_vtable.ABI_VTABLE_VERSION`. ([#202](https://github.com/MarrowMC/marrow/pull/202))
+- Decouple `macos-arm64` release builds from initial release publishing so Linux, Windows, host JARs, and SDK archives publish immediately and `macos-arm64` attaches with refreshed `SHA256SUMS` once a macOS runner finishes. ([#238](https://github.com/MarrowMC/marrow/pull/238))
+
+#### Bug fixes
+
+- Find the installed default runtime in `$MARROW_HOME/lib` (and platform `marrow/lib` directories) during `marrow install --prism`. Thanks [@B0redDev](https://github.com/B0redDev). ([#234](https://github.com/MarrowMC/marrow/pull/234))
+- Stop `marrow new` from overwriting files that already exist in the target directory. Thanks [@G9Pedro](https://github.com/G9Pedro). ([#237](https://github.com/MarrowMC/marrow/pull/237))
+
+### Site & Docs
+
+#### Improvements
+
+- Align the `26.4.1` hook status table (including newly wired `.ChunkLoad`, `.ChunkUnload`, and `.ItemAction`) and Vessel preview summary, and reserve scrollbar space on `marrowmc.com` to prevent layout shift. ([#210](https://github.com/MarrowMC/marrow/pull/210), [#216](https://github.com/MarrowMC/marrow/pull/216), [#242](https://github.com/MarrowMC/marrow/pull/242))
+
+**Full Changelog**: https://github.com/MarrowMC/marrow/compare/v0.3.4...v0.3.5
+
 ## 2026-12-24 v0.3.4
 
 ### Highlights

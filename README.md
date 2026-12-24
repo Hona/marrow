@@ -86,7 +86,7 @@ SDK v3 splits host access across **15** capability-scoped, side-scoped services 
 
 ## Honest status
 
-Marrow is in **active development** (latest release [`v0.3.4`](https://github.com/MarrowMC/marrow/releases/latest)). Core and SDK use SemVer (`0.3.x`, patch-only releases while early, with `stable`, `beta`, and opt-in `nightly` channels), decoupled from Minecraft's version number; see [`VERSIONING.md`](site/docs/specs/VERSIONING.md) and [`CHANGELOG.md`](CHANGELOG.md). `main` targets the `latest` stable Minecraft release (**`26.4.1`**, JDK 25 FFM, plus one `lts` track for fixes starting when `27.1` lands). Instances and worlds pin exact versions and never auto-upgrade.
+Marrow is in **active development** (latest release [`v0.3.5`](https://github.com/MarrowMC/marrow/releases/latest)). Core and SDK use SemVer (`0.3.x`, patch-only releases while early, with `stable`, `beta`, and opt-in `nightly` channels), decoupled from Minecraft's version number; see [`VERSIONING.md`](site/docs/specs/VERSIONING.md) and [`CHANGELOG.md`](CHANGELOG.md). `main` targets the `latest` stable Minecraft release (**`26.4.1`**, JDK 25 FFM, plus one `lts` track for fixes starting when `27.1` lands). Instances and worlds pin exact versions and never auto-upgrade.
 
 | Area | Works today (`main` / `26.4.1`) | Pending / in progress |
 |---|---|---|
@@ -151,7 +151,7 @@ irm https://marrowmc.com/install.ps1 | iex
 marrow install --prism <instance-dir> --mc 26.4.1
 ```
 
-Pin a version with `MARROW_VERSION=v0.3.4`, skip changing your default with `MARROW_NO_DEFAULT=1`, or build `main` from source with `MARROW_CHANNEL=nightly`.
+Pin a version with `MARROW_VERSION=v0.3.5`, skip changing your default with `MARROW_NO_DEFAULT=1`, or build `main` from source with `MARROW_CHANNEL=nightly`.
 
 ### Build from source (contributors & mod authors)
 
