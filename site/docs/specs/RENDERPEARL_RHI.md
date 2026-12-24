@@ -1,0 +1,78 @@
+# Renderpearl RHI Contract (Minecraft 26.4.1, Vulkan and Native Metal)
+
+Status: **Contract landed (`packages/engine/rhi`); native Vulkan/Metal host bindings pending M1.3 and M3.4.**
+Target: Minecraft Java Edition `26.4.1` (official `client.jar` SHA-1 `c51ee711a01fe08367403248f57ab6be85b372ac`, `42,629,497` bytes, JDK 25 `java-runtime-epsilon`).
+
+## Verified 26.4.1 Platform Facts
+
+All class names, signatures, and constants below were verified directly with `javap -public -constants` against the official `26.4.1` `client.jar` and Mojang's `26.4.1.json` manifest.
+
+- **SDL3 replaces GLFW:** `26.4.1` ships `org.lwjgl:lwjgl-sdl:3.4.3-mojang` (`SdlDebug`, `SDLEventHandler`) and does not include `lwjgl-glfw`.
+- **Bundled Vulkan and SPIR-V toolchain:** `26.4.1` ships `lwjgl-vulkan`, `lwjgl-vma`, `lwjgl-shaderc`, `lwjgl-spvc` (SPIRV-Cross), and `lwjgl-opengl` at `3.4.3-mojang`.
+- **SPIR-V is the shader IR:** `GpuDevice.createSpvModule` accepts SPIR-V bytecode (`SpvModule`) for `ShaderType.VERTEX` and `ShaderType.FRAGMENT`, not raw GLSL strings.
+- **Windows DXGI presentation:** `com.mojang.renderpearl.backend.vulkan.D3D12GpuSurface` pairs Vulkan rendering with a D3D12/DXGI swapchain (`DXGISwapchain3`).
+- **Vanilla vertex pulling:** `com.mojang.blaze3d.vertex` already includes `UberGpuBuffer`, `TlsfAllocator`, `StagingBuffer`, `PulledFormats`, and `QuadInstance`.
+- **Benchmark probe impact:** Because GLFW is gone, `host/probe/BenchProbeAgent.java` must hook `GpuSurface.present()` (specifically `FrontendGpuSurface.present()`) instead of `glfwSwapBuffers` for `26.4.1` frame timing.
+
+## Renderpearl Backend SPI
+
+Mojang splits `com.mojang.renderpearl` into a validating frontend (`FrontendGpuDevice(GpuDeviceBackend, GpuDebugOptions)`) and five backend interfaces under `com.mojang.renderpearl.backend.api`:
+
+| Interface | Role |
+|---|---|
+| `GpuBackend` (`api.device`) | `getName()`, `loadLibrary()`, `unloadLibrary()`, `createWindow(title, w, h, flags)`, `createDevice(name, version, debugOpts)` |
+| `GpuDeviceBackend` | Creates surfaces, command encoders, samplers, textures, texture views, buffers, async `BackendRenderPipeline.Pending`, and timestamp query pools |
+| `GpuSurfaceBackend` | `configure`, `acquireNextTexture`, `blitFromTexture`, `present`, `supportedPresentModes`, `isDXGI`, `isSuboptimal` |
+| `CommandEncoderBackend` | `transientMemory`, `createRenderPass`, `submitRenderPass`, clears, buffer/texture writes and copies, `createFence`, `writeTimestamp`, `submit` |
+| `RenderPassBackend` | `nextSubpass`, `setPipeline`, `setUniform(int, Object)`, `pushConstants`, viewport/scissor, vertex/index buffers, direct/multi/indirect draws |
+| `BackendRenderPipeline` | Closeable handle for a compiled immutable pipeline (`isClosed()`) |
+
+`RenderSystem.initRenderer(GpuDevice)` installs the active device, and `RenderSystem.trackBackendLibraryForShutdown(GpuBackend)` registers backend teardown.
+
+## Two-Backend Architecture
+
+- **Windows and Linux (Vulkan):** Reuse Mojang's `VulkanBackend` and `GpuDevice` directly. Marrow's `rhi.GpuDispatch` submits through `CommandEncoder` and `RenderPass` (or an FFM-exposed `VkCommandBuffer` fast path inside the active render pass once profiled). This removes the entire OpenGL `save_state` / `restore_state` firewall in `packages/engine/sys/c/gl_dispatch.c`.
+- **macOS (native Metal):** Implement `MetalBackend` as a `GpuBackend` returning `new FrontendGpuDevice(new MetalDeviceBackend(...), debugOpts)`. It bypasses both deprecated OpenGL 4.1 and MoltenVK, translates `SpvModule` SPIR-V to MSL at `compilePipeline` time using the already-bundled `lwjgl-spvc`, creates the surface with SDL3 `SDL_Metal_CreateView` / `CAMetalLayer`, and executes through a thin Objective-C/Metal shim in `packages/engine/sys/`.
+- **No OpenGL 4.1 investment:** `packages/engine/gl_api` stays frozen until `M3.4` completes the cutover and removes it from core.
+
+## Pure-Blood Contract (`packages/engine/rhi`)
+
+`rhi` is a Tier 1 package (`caps: []`, `deps: []`) exposing `pub shareable service GpuDispatch` and a strict validating `MockGpuDispatch` layer for headless tests.
+
+### Exact 26.4.1 Bitmasks and Sizes
+
+| Renderpearl symbol | Value | `rhi` constant |
+|---|---:|---|
+| `GpuBuffer.USAGE_MAP_READ` | `1` | `BUF_USAGE_MAP_READ` |
+| `GpuBuffer.USAGE_MAP_WRITE` | `2` | `BUF_USAGE_MAP_WRITE` |
+| `GpuBuffer.USAGE_HINT_CLIENT_STORAGE` | `4` | `BUF_USAGE_HINT_CLIENT_STORAGE` |
+| `GpuBuffer.USAGE_COPY_DST` | `8` | `BUF_USAGE_COPY_DST` |
+| `GpuBuffer.USAGE_COPY_SRC` | `16` | `BUF_USAGE_COPY_SRC` |
+| `GpuBuffer.USAGE_VERTEX` | `32` | `BUF_USAGE_VERTEX` |
+| `GpuBuffer.USAGE_INDEX` | `64` | `BUF_USAGE_INDEX` |
+| `GpuBuffer.USAGE_UNIFORM` | `128` | `BUF_USAGE_UNIFORM` |
+| `GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER` | `256` | `BUF_USAGE_UNIFORM_TEXEL_BUFFER` |
+| `GpuBuffer.USAGE_INDIRECT_PARAMETERS` | `512` | `BUF_USAGE_INDIRECT_PARAMETERS` |
+| `GpuTexture.USAGE_COPY_DST` | `1` | `TEX_USAGE_COPY_DST` |
+| `GpuTexture.USAGE_COPY_SRC` | `2` | `TEX_USAGE_COPY_SRC` |
+| `GpuTexture.USAGE_TEXTURE_BINDING` | `4` | `TEX_USAGE_TEXTURE_BINDING` |
+| `GpuTexture.USAGE_RENDER_ATTACHMENT` | `8` | `TEX_USAGE_RENDER_ATTACHMENT` |
+| `GpuTexture.USAGE_CUBEMAP_COMPATIBLE` | `16` | `TEX_USAGE_CUBEMAP_COMPATIBLE` |
+| `RenderPass.INDIRECT_DRAW_SIZE` | `16` | `INDIRECT_DRAW_BYTES` |
+| `RenderPass.INDIRECT_INDEXED_DRAW_SIZE` | `20` | `INDIRECT_INDEXED_DRAW_BYTES` |
+
+### Key Contract Rules
+
+- **Fail-loud errors:** Every fallible `GpuDispatch` method returns `Result<T, RhiError>` (`NotReady`, `InvalidHandle`, `InvalidArgument`, `OutOfBounds`, `OverlappingCopy`, `UnsupportedFeature`, `MissingUsage`, `PassActive`, `NoActivePass`, `InvalidSpirv`, `OutOfMemory`, `DeviceLost`).
+- **Explicit pass scoping:** Transfers (`write_buffer`, `copy_buffer`, `write_texture`), `create_fence`, and `submit` are rejected with `PassActive` inside a render pass. Draws and bindings are rejected with `NoActivePass` outside one.
+- **No CPU VBO shadows:** Buffer growth and compaction use `copy_buffer` directly on the GPU. Same-buffer overlapping copies fail with `OverlappingCopy`.
+- **Feature-gated indirect draws:** `DeviceFeatures` mirrors all 9 `Renderpearl` flags. `draw_indexed_indirect` with `draw_count > 1` requires `multi_draw_indirect` (enabled on desktop Vulkan; disabled on baseline Metal, where callers encode single-draw indirect or Metal indirect command buffers).
+- **All 56 `GpuFormat` variants:** `rhi.GpuFormat` mirrors every `26.4.1` format with `@budget(max_heap_allocs: 0)` `format_block_size`, `format_has_color`, `format_has_depth`, and `format_has_stencil`.
+- **Zero-allocation codecs:** `encode_draw_indirect` / `decode_draw_indirect` (16 B), `encode_draw_indexed_indirect` / `decode_draw_indexed_indirect` (20 B), and `validate_spirv_header` (20 B, magic `0x07230203`) are all guarded by `@budget(max_heap_allocs: 0)`.
+
+## Cutover Sequence (Aligned with `plan.md`)
+
+1. **After M1.3 (`com.marrow.mc264`):** Wire a live `RenderpearlGpuDispatch` layer backed by `RenderSystem.getDevice()` for Vulkan (Windows/Linux) and add `FrontendGpuSurface.present()` timing to `BenchProbeAgent.java`.
+2. **macOS native Metal backend:** Implement `MetalBackend` (`GpuBackend` + the 5 `backend.api` interfaces) using `lwjgl-spvc` for SPIR-V to MSL and SDL3 `CAMetalLayer` presentation.
+3. **With M3.4 (evict `Vessel` and `Bloodstream` from core):** Move shaderpack and terrain-renderer extensions behind `rhi.GpuDispatch`, migrate `packages/engine/ui` and `packages/engine/gpu` off `gl_api`, and retire `gl_api` and `gl_dispatch.c`.
+4. **Benchmarks:** Record 3-trial `26.4.1` unified-probe receipts on real hardware (status: `pending`).

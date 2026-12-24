@@ -1,0 +1,979 @@
+// Pure-Blood Renderpearl-aligned RHI service contract (Tier 1, zero deps, zero caps).
+//
+// Grounded against Minecraft Java Edition 26.4.1 (`com.mojang.renderpearl.api.*`
+// and `com.mojang.renderpearl.backend.api.*`, client.jar SHA-1
+// `c51ee711a01fe08367403248f57ab6be85b372ac`). Targets Vulkan (Windows/Linux)
+// and native Metal (macOS) with SPIR-V shader modules and no global OpenGL
+// state firewall (`save_state` / `restore_state`).
+
+// ---------------------------------------------------------------------------
+// Constants (exact match to 26.4.1 Renderpearl)
+// ---------------------------------------------------------------------------
+
+/// Sentinel value representing an absent or invalid RHI resource handle.
+pub const RHI_INVALID_HANDLE: u64 = 0u64
+
+/// `GpuBuffer.USAGE_MAP_READ` (`1 << 0`).
+pub const BUF_USAGE_MAP_READ: u32 = 1u32
+
+/// `GpuBuffer.USAGE_MAP_WRITE` (`1 << 1`).
+pub const BUF_USAGE_MAP_WRITE: u32 = 2u32
+
+/// `GpuBuffer.USAGE_HINT_CLIENT_STORAGE` (`1 << 2`).
+pub const BUF_USAGE_HINT_CLIENT_STORAGE: u32 = 4u32
+
+/// `GpuBuffer.USAGE_COPY_DST` (`1 << 3`).
+pub const BUF_USAGE_COPY_DST: u32 = 8u32
+
+/// `GpuBuffer.USAGE_COPY_SRC` (`1 << 4`).
+pub const BUF_USAGE_COPY_SRC: u32 = 16u32
+
+/// `GpuBuffer.USAGE_VERTEX` (`1 << 5`).
+pub const BUF_USAGE_VERTEX: u32 = 32u32
+
+/// `GpuBuffer.USAGE_INDEX` (`1 << 6`).
+pub const BUF_USAGE_INDEX: u32 = 64u32
+
+/// `GpuBuffer.USAGE_UNIFORM` (`1 << 7`).
+pub const BUF_USAGE_UNIFORM: u32 = 128u32
+
+/// `GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER` (`1 << 8`).
+pub const BUF_USAGE_UNIFORM_TEXEL_BUFFER: u32 = 256u32
+
+/// `GpuBuffer.USAGE_INDIRECT_PARAMETERS` (`1 << 9`).
+pub const BUF_USAGE_INDIRECT_PARAMETERS: u32 = 512u32
+
+/// Bitmask of all valid `BUF_USAGE_*` flags in Renderpearl 26.4.1.
+pub const BUF_USAGE_ALL: u32 = 1023u32
+
+/// `GpuTexture.USAGE_COPY_DST` (`1 << 0`).
+pub const TEX_USAGE_COPY_DST: u32 = 1u32
+
+/// `GpuTexture.USAGE_COPY_SRC` (`1 << 1`).
+pub const TEX_USAGE_COPY_SRC: u32 = 2u32
+
+/// `GpuTexture.USAGE_TEXTURE_BINDING` (`1 << 2`).
+pub const TEX_USAGE_TEXTURE_BINDING: u32 = 4u32
+
+/// `GpuTexture.USAGE_RENDER_ATTACHMENT` (`1 << 3`).
+pub const TEX_USAGE_RENDER_ATTACHMENT: u32 = 8u32
+
+/// `GpuTexture.USAGE_CUBEMAP_COMPATIBLE` (`1 << 4`).
+pub const TEX_USAGE_CUBEMAP_COMPATIBLE: u32 = 16u32
+
+/// Bitmask of all valid `TEX_USAGE_*` flags in Renderpearl 26.4.1.
+pub const TEX_USAGE_ALL: u32 = 31u32
+
+/// `RenderPass.INDIRECT_DRAW_SIZE`: byte size of one non-indexed indirect draw command.
+pub const INDIRECT_DRAW_BYTES: u64 = 16u64
+
+/// `RenderPass.INDIRECT_INDEXED_DRAW_SIZE`: byte size of one indexed indirect draw command.
+pub const INDIRECT_INDEXED_DRAW_BYTES: u64 = 20u64
+
+/// Standard little-endian SPIR-V binary magic word (`0x07230203`).
+pub const SPIRV_MAGIC: u32 = 0x0723_0203u32
+
+/// Minimum SPIR-V header length in bytes (5 `u32` words).
+pub const SPIRV_HEADER_BYTES: u64 = 20u64
+
+/// Maximum color attachments supported by a single `RenderPassDesc`.
+pub const MAX_COLOR_ATTACHMENTS: u64 = 8u64
+
+/// Guaranteed minimum push-constant payload size in bytes across Vulkan 1.0+ and Metal.
+pub const MAX_PUSH_CONSTANT_BYTES: u64 = 128u64
+
+/// `DeviceFeatures` bit 0: Windows DXGI swapchain surface (`D3D12GpuSurface`).
+pub const FEAT_DXGI_SURFACE: u32 = 1u32 << 0u32
+
+/// `DeviceFeatures` bit 1: wireframe polygon fill mode.
+pub const FEAT_WIREFRAME_FILL_MODE: u32 = 1u32 << 1u32
+
+/// `DeviceFeatures` bit 2: `gl_DrawID` / `BaseVertex` / `BaseInstance` shader draw parameters.
+pub const FEAT_SHADER_DRAW_PARAMETERS: u32 = 1u32 << 2u32
+
+/// `DeviceFeatures` bit 3: interleaved direct multi-draw.
+pub const FEAT_MULTI_DRAW_DIRECT_INTERLEAVED: u32 = 1u32 << 3u32
+
+/// `DeviceFeatures` bit 4: separate-array direct multi-draw.
+pub const FEAT_MULTI_DRAW_DIRECT_SEPARATE: u32 = 1u32 << 4u32
+
+/// `DeviceFeatures` bit 5: `draw_indirect` / `draw_indexed_indirect` with `draw_count > 1`.
+pub const FEAT_MULTI_DRAW_INDIRECT: u32 = 1u32 << 5u32
+
+/// `DeviceFeatures` bit 6: `draw_indirect` / `draw_indexed_indirect` with `draw_count == 1`.
+pub const FEAT_DRAW_INDIRECT: u32 = 1u32 << 6u32
+
+/// `DeviceFeatures` bit 7: non-zero `first_instance` in draw calls.
+pub const FEAT_NON_ZERO_FIRST_INSTANCE: u32 = 1u32 << 7u32
+
+/// `DeviceFeatures` bit 8: persistently mapped GPU buffers.
+pub const FEAT_PERSISTENT_MAPPING: u32 = 1u32 << 8u32
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+/// Active graphics backend implementing `GpuDispatch`.
+@derive(Copy, Eq)
+pub enum BackendKind {
+    Vulkan,
+    Metal,
+    OpenGl,
+    Mock,
+}
+
+/// Physical adapter classification matching `renderpearl.api.device.DeviceType`.
+@derive(Copy, Eq)
+pub enum DeviceType {
+    Other,
+    Integrated,
+    Discrete,
+    Virtual,
+    Cpu,
+}
+
+/// Swapchain presentation mode matching `GpuSurface.PresentMode`.
+@derive(Copy, Eq)
+pub enum PresentMode {
+    Immediate,
+    Mailbox,
+    Fifo,
+    FifoRelaxed,
+}
+
+/// Shader stage matching `renderpearl.api.pipeline.ShaderType`.
+@derive(Copy, Eq)
+pub enum ShaderStage {
+    Vertex,
+    Fragment,
+}
+
+/// Resource binding kind matching `renderpearl.api.pipeline.UniformType`.
+@derive(Copy, Eq)
+pub enum UniformType {
+    CombinedImageSampler,
+    UniformBuffer,
+    TexelBuffer,
+    InputAttachment,
+}
+
+/// Primitive assembly topology matching `renderpearl.api.pipeline.PrimitiveTopology`.
+@derive(Copy, Eq)
+pub enum PrimitiveTopology {
+    Lines,
+    DebugLines,
+    DebugLineStrip,
+    Points,
+    Triangles,
+    TriangleStrip,
+    TriangleFan,
+    Quads,
+}
+
+/// Index buffer element width matching `renderpearl.api.pipeline.IndexType`.
+@derive(Copy, Eq)
+pub enum IndexType {
+    Short,
+    Int,
+}
+
+/// Returns the byte width of one index (`2` for `Short`, `4` for `Int`).
+@budget(max_heap_allocs: 0)
+pub fn index_type_bytes(ty: IndexType) -> u64 {
+    match ty {
+        .Short => 2u64,
+        .Int => 4u64,
+    }
+}
+
+/// Depth and stencil comparison function matching `renderpearl.api.pipeline.CompareOp`.
+@derive(Copy, Eq)
+pub enum CompareOp {
+    AlwaysPass,
+    LessThan,
+    LessThanOrEqual,
+    Equal,
+    NotEqual,
+    GreaterThanOrEqual,
+    GreaterThan,
+    NeverPass,
+}
+
+/// Color/alpha blend factor matching `renderpearl.api.pipeline.BlendFactor`.
+@derive(Copy, Eq)
+pub enum BlendFactor {
+    ConstantAlpha,
+    ConstantColor,
+    DstAlpha,
+    DstColor,
+    One,
+    OneMinusConstantAlpha,
+    OneMinusConstantColor,
+    OneMinusDstAlpha,
+    OneMinusDstColor,
+    OneMinusSrcAlpha,
+    OneMinusSrcColor,
+    SrcAlpha,
+    SrcAlphaSaturate,
+    SrcColor,
+    Zero,
+}
+
+/// Color/alpha blend equation matching `renderpearl.api.pipeline.BlendOp`.
+@derive(Copy, Eq)
+pub enum BlendOp {
+    Add,
+    Subtract,
+    ReverseSubtract,
+    Min,
+    Max,
+}
+
+/// Rasterizer polygon fill mode matching `renderpearl.api.pipeline.PolygonMode`.
+@derive(Copy, Eq)
+pub enum PolygonMode {
+    Fill,
+    Wireframe,
+}
+
+/// Texture coordinate wrap mode matching `renderpearl.api.textures.AddressMode`.
+@derive(Copy, Eq)
+pub enum AddressMode {
+    Repeat,
+    ClampToEdge,
+}
+
+/// Texture sampling filter matching `renderpearl.api.textures.FilterMode`.
+@derive(Copy, Eq)
+pub enum FilterMode {
+    Nearest,
+    Linear,
+}
+
+/// Render-pass attachment load behavior at pass start.
+@derive(Copy, Eq)
+pub enum LoadOp {
+    Load,
+    Clear,
+    DontCare,
+}
+
+/// Render-pass attachment store behavior at pass end.
+@derive(Copy, Eq)
+pub enum StoreOp {
+    Store,
+    DontCare,
+}
+
+/// Fence wait result.
+@derive(Copy, Eq)
+pub enum FenceStatus {
+    Signaled,
+    Timeout,
+}
+
+/// Explicit, fail-loud error returned by `GpuDispatch` operations.
+@derive(Copy, Eq)
+pub enum RhiError {
+    NotReady,
+    InvalidHandle,
+    InvalidArgument,
+    OutOfBounds,
+    OverlappingCopy,
+    UnsupportedFeature,
+    MissingUsage,
+    PassActive,
+    NoActivePass,
+    InvalidSpirv,
+    OutOfMemory,
+    DeviceLost,
+}
+
+/// Pixel and texel format matching all 56 `com.mojang.renderpearl.api.GpuFormat` variants in 26.4.1.
+@derive(Copy, Eq)
+pub enum GpuFormat {
+    R8Unorm,
+    R8Snorm,
+    Rg8Unorm,
+    Rg8Snorm,
+    Rgb8Unorm,
+    Rgb8Snorm,
+    Rgba8Unorm,
+    Rgba8Snorm,
+    R16Unorm,
+    R16Snorm,
+    Rg16Unorm,
+    Rg16Snorm,
+    Rgb16Unorm,
+    Rgb16Snorm,
+    Rgba16Unorm,
+    Rgba16Snorm,
+    R8Uint,
+    R8Sint,
+    Rg8Uint,
+    Rg8Sint,
+    Rgb8Uint,
+    Rgb8Sint,
+    Rgba8Uint,
+    Rgba8Sint,
+    R16Uint,
+    R16Sint,
+    Rg16Uint,
+    Rg16Sint,
+    Rgb16Uint,
+    Rgb16Sint,
+    Rgba16Uint,
+    Rgba16Sint,
+    R32Uint,
+    R32Sint,
+    Rg32Uint,
+    Rg32Sint,
+    Rgb32Uint,
+    Rgb32Sint,
+    Rgba32Uint,
+    Rgba32Sint,
+    R16Float,
+    Rg16Float,
+    Rgb16Float,
+    Rgba16Float,
+    R32Float,
+    Rg32Float,
+    Rgb32Float,
+    Rgba32Float,
+    Rgb10A2Unorm,
+    Rgb10A2Uint,
+    Rg11B10Float,
+    D32Float,
+    D32FloatS8Uint,
+    D24UnormS8Uint,
+    D16Unorm,
+    S8Uint,
+}
+
+/// Returns the unpacked byte size of one texel for `fmt`.
+@budget(max_heap_allocs: 0)
+pub fn format_block_size(fmt: GpuFormat) -> u32 {
+    match fmt {
+        .R8Unorm | .R8Snorm | .R8Uint | .R8Sint | .S8Uint => 1u32,
+        .Rg8Unorm | .Rg8Snorm | .Rg8Uint | .Rg8Sint
+        | .R16Unorm | .R16Snorm | .R16Uint | .R16Sint | .R16Float
+        | .D16Unorm => 2u32,
+        .Rgb8Unorm | .Rgb8Snorm | .Rgb8Uint | .Rgb8Sint => 3u32,
+        .Rgba8Unorm | .Rgba8Snorm | .Rgba8Uint | .Rgba8Sint
+        | .Rg16Unorm | .Rg16Snorm | .Rg16Uint | .Rg16Sint | .Rg16Float
+        | .R32Uint | .R32Sint | .R32Float
+        | .Rgb10A2Unorm | .Rgb10A2Uint | .Rg11B10Float
+        | .D32Float | .D24UnormS8Uint => 4u32,
+        .Rgb16Unorm | .Rgb16Snorm | .Rgb16Uint | .Rgb16Sint | .Rgb16Float => 6u32,
+        .Rgba16Unorm | .Rgba16Snorm | .Rgba16Uint | .Rgba16Sint | .Rgba16Float
+        | .Rg32Uint | .Rg32Sint | .Rg32Float | .D32FloatS8Uint => 8u32,
+        .Rgb32Uint | .Rgb32Sint | .Rgb32Float => 12u32,
+        .Rgba32Uint | .Rgba32Sint | .Rgba32Float => 16u32,
+    }
+}
+
+/// Returns `true` when `fmt` carries a depth aspect.
+@budget(max_heap_allocs: 0)
+pub fn format_has_depth(fmt: GpuFormat) -> bool {
+    match fmt {
+        .D32Float | .D32FloatS8Uint | .D24UnormS8Uint | .D16Unorm => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `fmt` carries a stencil aspect.
+@budget(max_heap_allocs: 0)
+pub fn format_has_stencil(fmt: GpuFormat) -> bool {
+    match fmt {
+        .D32FloatS8Uint | .D24UnormS8Uint | .S8Uint => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `fmt` carries a color aspect.
+@budget(max_heap_allocs: 0)
+pub fn format_has_color(fmt: GpuFormat) -> bool {
+    !format_has_depth(fmt) && !format_has_stencil(fmt)
+}
+
+// ---------------------------------------------------------------------------
+// Value types and descriptors
+// ---------------------------------------------------------------------------
+
+/// Optional hardware capabilities matching `renderpearl.api.device.DeviceFeatures`.
+@derive(Copy, Eq)
+pub struct DeviceFeatures {
+    /// Windows DXGI swapchain interop surface available.
+    pub dxgi_surface: bool,
+    /// `PolygonMode.Wireframe` supported.
+    pub wireframe_fill_mode: bool,
+    /// Shader draw parameters (`DrawIndex`, `BaseVertex`, `BaseInstance`) supported.
+    pub shader_draw_parameters: bool,
+    /// Interleaved direct multi-draw supported.
+    pub multi_draw_direct_interleaved: bool,
+    /// Separate-array direct multi-draw supported.
+    pub multi_draw_direct_separate: bool,
+    /// Multi-draw indirect (`draw_count > 1`) supported.
+    pub multi_draw_indirect: bool,
+    /// Single-draw indirect (`draw_count == 1`) supported.
+    pub draw_indirect: bool,
+    /// Non-zero `first_instance` supported.
+    pub non_zero_first_instance: bool,
+    /// Persistently mapped buffer storage supported.
+    pub persistent_mapping: bool,
+}
+
+/// Returns a `DeviceFeatures` value with all 9 optional flags disabled.
+@budget(max_heap_allocs: 0)
+pub fn DeviceFeatures.none() -> DeviceFeatures {
+    DeviceFeatures {
+        dxgi_surface: false,
+        wireframe_fill_mode: false,
+        shader_draw_parameters: false,
+        multi_draw_direct_interleaved: false,
+        multi_draw_direct_separate: false,
+        multi_draw_indirect: false,
+        draw_indirect: false,
+        non_zero_first_instance: false,
+        persistent_mapping: false,
+    }
+}
+
+/// Returns a `DeviceFeatures` profile typical of desktop Vulkan 1.3.
+@budget(max_heap_allocs: 0)
+pub fn DeviceFeatures.vulkan_desktop() -> DeviceFeatures {
+    DeviceFeatures {
+        dxgi_surface: false,
+        wireframe_fill_mode: true,
+        shader_draw_parameters: true,
+        multi_draw_direct_interleaved: true,
+        multi_draw_direct_separate: false,
+        multi_draw_indirect: true,
+        draw_indirect: true,
+        non_zero_first_instance: true,
+        persistent_mapping: true,
+    }
+}
+
+/// Returns a `DeviceFeatures` profile typical of Apple Silicon Metal 3.
+@budget(max_heap_allocs: 0)
+pub fn DeviceFeatures.metal_apple_silicon() -> DeviceFeatures {
+    DeviceFeatures {
+        dxgi_surface: false,
+        wireframe_fill_mode: true,
+        shader_draw_parameters: true,
+        multi_draw_direct_interleaved: false,
+        multi_draw_direct_separate: false,
+        multi_draw_indirect: false,
+        draw_indirect: true,
+        non_zero_first_instance: true,
+        persistent_mapping: true,
+    }
+}
+
+/// Packs all 9 `DeviceFeatures` flags into a `FEAT_*` bitmask.
+@budget(max_heap_allocs: 0)
+pub fn DeviceFeatures.to_mask(f: DeviceFeatures) -> u32 {
+    let m: u32 = 0u32
+    if f.dxgi_surface { m = m | FEAT_DXGI_SURFACE }
+    if f.wireframe_fill_mode { m = m | FEAT_WIREFRAME_FILL_MODE }
+    if f.shader_draw_parameters { m = m | FEAT_SHADER_DRAW_PARAMETERS }
+    if f.multi_draw_direct_interleaved { m = m | FEAT_MULTI_DRAW_DIRECT_INTERLEAVED }
+    if f.multi_draw_direct_separate { m = m | FEAT_MULTI_DRAW_DIRECT_SEPARATE }
+    if f.multi_draw_indirect { m = m | FEAT_MULTI_DRAW_INDIRECT }
+    if f.draw_indirect { m = m | FEAT_DRAW_INDIRECT }
+    if f.non_zero_first_instance { m = m | FEAT_NON_ZERO_FIRST_INSTANCE }
+    if f.persistent_mapping { m = m | FEAT_PERSISTENT_MAPPING }
+    m
+}
+
+/// Unpacks a `FEAT_*` bitmask into `DeviceFeatures`.
+@budget(max_heap_allocs: 0)
+pub fn DeviceFeatures.from_mask(m: u32) -> DeviceFeatures {
+    DeviceFeatures {
+        dxgi_surface: (m & FEAT_DXGI_SURFACE) != 0u32,
+        wireframe_fill_mode: (m & FEAT_WIREFRAME_FILL_MODE) != 0u32,
+        shader_draw_parameters: (m & FEAT_SHADER_DRAW_PARAMETERS) != 0u32,
+        multi_draw_direct_interleaved: (m & FEAT_MULTI_DRAW_DIRECT_INTERLEAVED) != 0u32,
+        multi_draw_direct_separate: (m & FEAT_MULTI_DRAW_DIRECT_SEPARATE) != 0u32,
+        multi_draw_indirect: (m & FEAT_MULTI_DRAW_INDIRECT) != 0u32,
+        draw_indirect: (m & FEAT_DRAW_INDIRECT) != 0u32,
+        non_zero_first_instance: (m & FEAT_NON_ZERO_FIRST_INSTANCE) != 0u32,
+        persistent_mapping: (m & FEAT_PERSISTENT_MAPPING) != 0u32,
+    }
+}
+
+/// Hardware resource limits matching `renderpearl.api.device.DeviceLimits`.
+@derive(Copy, Eq)
+pub struct DeviceLimits {
+    /// Maximum anisotropic filtering level (`>= 1`).
+    pub max_anisotropy: u32,
+    /// Required byte alignment for uniform buffer slice offsets (power of two, `>= 1`).
+    pub min_uniform_offset_alignment: u32,
+    /// Maximum 2D texture width and height in texels.
+    pub max_texture_size: u32,
+    /// Maximum single GPU buffer or image allocation in bytes.
+    pub max_memory_allocation_size: u64,
+    /// Maximum draw count for interleaved direct multi-draw.
+    pub max_multi_draw_direct_interleaved_count: u32,
+    /// Maximum draw count for a single `draw_indirect` or `draw_indexed_indirect` call.
+    pub max_draw_indirect_count: u32,
+    /// Maximum elements in a uniform texel buffer.
+    pub max_texel_buffer_elements: u32,
+}
+
+/// Returns conservative baseline `DeviceLimits` compatible with Vulkan 1.2+ and Metal 3.
+@budget(max_heap_allocs: 0)
+pub fn DeviceLimits.baseline() -> DeviceLimits {
+    DeviceLimits {
+        max_anisotropy: 16u32,
+        min_uniform_offset_alignment: 256u32,
+        max_texture_size: 16_384u32,
+        max_memory_allocation_size: 268_435_456u64,
+        max_multi_draw_direct_interleaved_count: 65_536u32,
+        max_draw_indirect_count: 65_536u32,
+        max_texel_buffer_elements: 65_536u32,
+    }
+}
+
+/// Sub-range of a GPU buffer matching `renderpearl.api.buffers.GpuBufferSlice`.
+@derive(Copy, Eq)
+pub struct BufferSlice {
+    /// Owning buffer handle.
+    pub buffer: u64,
+    /// Byte offset from the start of `buffer`.
+    pub offset: u64,
+    /// Byte length of the slice.
+    pub length: u64,
+}
+
+/// Texture allocation descriptor matching `GpuDevice.createTexture`.
+@derive(Copy, Eq)
+pub struct TextureDesc {
+    /// Bitmask of `TEX_USAGE_*` flags.
+    pub usage: u32,
+    /// Texel format.
+    pub format: GpuFormat,
+    /// Base mip width in texels (`>= 1`).
+    pub width: u32,
+    /// Base mip height in texels (`>= 1`).
+    pub height: u32,
+    /// Depth or array layer count (`>= 1`; `6` for cubemaps).
+    pub depth_or_layers: u32,
+    /// Mip level count (`>= 1`).
+    pub mip_levels: u32,
+}
+
+/// Sampler state descriptor matching `GpuDevice.createSampler`.
+@derive(Copy, Eq)
+pub struct SamplerDesc {
+    /// Horizontal wrap mode.
+    pub address_u: AddressMode,
+    /// Vertical wrap mode.
+    pub address_v: AddressMode,
+    /// Minification filter.
+    pub min_filter: FilterMode,
+    /// Magnification filter.
+    pub mag_filter: FilterMode,
+    /// Maximum anisotropy (`1..=limits.max_anisotropy`).
+    pub max_anisotropy: u32,
+    /// Whether `max_lod` clamps mip selection.
+    pub has_max_lod: bool,
+    /// Optional upper LOD clamp when `has_max_lod` is `true`.
+    pub max_lod: f32,
+}
+
+/// Returns a crisp pixel-art nearest-neighbor clamped sampler (`GL_NEAREST` equivalent).
+@budget(max_heap_allocs: 0)
+pub fn SamplerDesc.nearest_clamp() -> SamplerDesc {
+    SamplerDesc {
+        address_u: .ClampToEdge,
+        address_v: .ClampToEdge,
+        min_filter: .Nearest,
+        mag_filter: .Nearest,
+        max_anisotropy: 1u32,
+        has_max_lod: false,
+        max_lod: 0.0f32,
+    }
+}
+
+/// Color attachment binding for `RenderPassDesc`.
+@derive(Copy, Eq)
+pub struct ColorAttachmentDesc {
+    /// Texture view handle (must reference a color texture with `TEX_USAGE_RENDER_ATTACHMENT`).
+    pub view: u64,
+    /// Load action at pass begin.
+    pub load_op: LoadOp,
+    /// Store action at pass end.
+    pub store_op: StoreOp,
+    /// Clear RGBA color used when `load_op == .Clear`.
+    pub clear_rgba: [f32; 4],
+}
+
+/// Depth/stencil attachment binding for `RenderPassDesc`.
+@derive(Copy, Eq)
+pub struct DepthAttachmentDesc {
+    /// Texture view handle (`RHI_INVALID_HANDLE` when no depth attachment is bound).
+    pub view: u64,
+    /// Depth load action at pass begin.
+    pub depth_load: LoadOp,
+    /// Depth store action at pass end.
+    pub depth_store: StoreOp,
+    /// Clear depth value used when `depth_load == .Clear`.
+    pub clear_depth: f64,
+    /// Clear stencil value.
+    pub clear_stencil: u8,
+}
+
+/// Returns an empty (unbound) `DepthAttachmentDesc`.
+@budget(max_heap_allocs: 0)
+pub fn DepthAttachmentDesc.none() -> DepthAttachmentDesc {
+    DepthAttachmentDesc {
+        view: RHI_INVALID_HANDLE,
+        depth_load: .DontCare,
+        depth_store: .DontCare,
+        clear_depth: 1.0f64,
+        clear_stencil: 0u8,
+    }
+}
+
+/// Render-pass descriptor with explicit render area and attachments.
+@derive(Copy, Eq)
+pub struct RenderPassDesc {
+    /// Render area X origin in pixels.
+    pub x: u32,
+    /// Render area Y origin in pixels.
+    pub y: u32,
+    /// Render area width in pixels (`>= 1`).
+    pub width: u32,
+    /// Render area height in pixels (`>= 1`).
+    pub height: u32,
+    /// Optional depth/stencil attachment.
+    pub depth: DepthAttachmentDesc,
+}
+
+/// Blend state for one color target.
+@derive(Copy, Eq)
+pub struct BlendState {
+    /// Whether blending is enabled on this target.
+    pub enabled: bool,
+    /// Source RGB factor.
+    pub src_color: BlendFactor,
+    /// Destination RGB factor.
+    pub dst_color: BlendFactor,
+    /// RGB blend equation.
+    pub color_op: BlendOp,
+    /// Source alpha factor.
+    pub src_alpha: BlendFactor,
+    /// Destination alpha factor.
+    pub dst_alpha: BlendFactor,
+    /// Alpha blend equation.
+    pub alpha_op: BlendOp,
+    /// RGBA write mask (`bit 0 = R, 1 = G, 2 = B, 3 = A`).
+    pub write_mask: u8,
+}
+
+/// Returns an opaque blend state writing all four RGBA channels.
+@budget(max_heap_allocs: 0)
+pub fn BlendState.opaque() -> BlendState {
+    BlendState {
+        enabled: false,
+        src_color: .One,
+        dst_color: .Zero,
+        color_op: .Add,
+        src_alpha: .One,
+        dst_alpha: .Zero,
+        alpha_op: .Add,
+        write_mask: 0x0Fu8,
+    }
+}
+
+/// Immutable graphics pipeline descriptor compiled from SPIR-V modules.
+@derive(Copy, Eq)
+pub struct PipelineDesc {
+    /// Compiled vertex `SpvModule` handle.
+    pub vertex_shader: u64,
+    /// Compiled fragment `SpvModule` handle.
+    pub fragment_shader: u64,
+    /// Primitive assembly topology.
+    pub topology: PrimitiveTopology,
+    /// Polygon fill mode (`Wireframe` requires `DeviceFeatures.wireframe_fill_mode`).
+    pub polygon_mode: PolygonMode,
+    /// Whether back-face culling is enabled.
+    pub cull_back: bool,
+    /// Whether depth testing is enabled.
+    pub depth_test: bool,
+    /// Whether depth writes are enabled.
+    pub depth_write: bool,
+    /// Depth comparison function.
+    pub depth_compare: CompareOp,
+    /// Primary color target format.
+    pub color_format: GpuFormat,
+    /// Primary color target blend state.
+    pub blend: BlendState,
+    /// Declared push-constant block size in bytes (`0..=MAX_PUSH_CONSTANT_BYTES`, multiple of 4).
+    pub push_constant_bytes: u32,
+}
+
+/// 16-byte non-indexed indirect draw command matching `VkDrawIndirectCommand` and `MTLDrawPrimitivesIndirectArguments`.
+@derive(Copy, Eq)
+pub struct DrawIndirectCmd {
+    /// Number of vertices per instance.
+    pub vertex_count: u32,
+    /// Number of instances to draw.
+    pub instance_count: u32,
+    /// First vertex index.
+    pub first_vertex: u32,
+    /// First instance ID (non-zero requires `DeviceFeatures.non_zero_first_instance`).
+    pub first_instance: u32,
+}
+
+/// 20-byte indexed indirect draw command matching `VkDrawIndexedIndirectCommand` and `MTLDrawIndexedPrimitivesIndirectArguments`.
+@derive(Copy, Eq)
+pub struct DrawIndexedIndirectCmd {
+    /// Number of indices per instance.
+    pub index_count: u32,
+    /// Number of instances to draw.
+    pub instance_count: u32,
+    /// First index in the bound index buffer.
+    pub first_index: u32,
+    /// Signed offset added to each vertex index before indexing the vertex buffer.
+    pub vertex_offset: i32,
+    /// First instance ID (non-zero requires `DeviceFeatures.non_zero_first_instance`).
+    pub first_instance: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation codecs and SPIR-V header validation
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn put_u32_le(mut out: [u8], off: u64, v: u32) {
+    out[off] = (v & 0xFFu32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn get_u32_le(src: [u8], off: u64) -> u32 {
+    src[off].to_u32()
+        | (src[off + 1u64].to_u32() << 8u32)
+        | (src[off + 2u64].to_u32() << 16u32)
+        | (src[off + 3u64].to_u32() << 24u32)
+}
+
+/// Encodes `cmd` as 16 little-endian bytes at `out[off..off+16]`. Returns `false` if out of bounds.
+@budget(max_heap_allocs: 0)
+pub fn encode_draw_indirect(cmd: DrawIndirectCmd, mut out: [u8], off: u64) -> bool {
+    if off > out.len() || out.len() - off < INDIRECT_DRAW_BYTES {
+        return false
+    }
+    put_u32_le(mut out, off, cmd.vertex_count)
+    put_u32_le(mut out, off + 4u64, cmd.instance_count)
+    put_u32_le(mut out, off + 8u64, cmd.first_vertex)
+    put_u32_le(mut out, off + 12u64, cmd.first_instance)
+    true
+}
+
+/// Decodes a 16-byte little-endian `DrawIndirectCmd` from `src[off..off+16]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_draw_indirect(src: [u8], off: u64) -> Option<DrawIndirectCmd> {
+    if off > src.len() || src.len() - off < INDIRECT_DRAW_BYTES {
+        return .None
+    }
+    .Some(DrawIndirectCmd {
+        vertex_count: get_u32_le(src, off),
+        instance_count: get_u32_le(src, off + 4u64),
+        first_vertex: get_u32_le(src, off + 8u64),
+        first_instance: get_u32_le(src, off + 12u64),
+    })
+}
+
+/// Encodes `cmd` as 20 little-endian bytes at `out[off..off+20]`. Returns `false` if out of bounds.
+@budget(max_heap_allocs: 0)
+pub fn encode_draw_indexed_indirect(cmd: DrawIndexedIndirectCmd, mut out: [u8], off: u64) -> bool {
+    if off > out.len() || out.len() - off < INDIRECT_INDEXED_DRAW_BYTES {
+        return false
+    }
+    put_u32_le(mut out, off, cmd.index_count)
+    put_u32_le(mut out, off + 4u64, cmd.instance_count)
+    put_u32_le(mut out, off + 8u64, cmd.first_index)
+    put_u32_le(mut out, off + 12u64, cmd.vertex_offset.to_u32())
+    put_u32_le(mut out, off + 16u64, cmd.first_instance)
+    true
+}
+
+/// Decodes a 20-byte little-endian `DrawIndexedIndirectCmd` from `src[off..off+20]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_draw_indexed_indirect(src: [u8], off: u64) -> Option<DrawIndexedIndirectCmd> {
+    if off > src.len() || src.len() - off < INDIRECT_INDEXED_DRAW_BYTES {
+        return .None
+    }
+    .Some(DrawIndexedIndirectCmd {
+        index_count: get_u32_le(src, off),
+        instance_count: get_u32_le(src, off + 4u64),
+        first_index: get_u32_le(src, off + 8u64),
+        vertex_offset: get_u32_le(src, off + 12u64).to_i32(),
+        first_instance: get_u32_le(src, off + 16u64),
+    })
+}
+
+/// Validates a little-endian SPIR-V module header and returns its packed version word.
+/// Rejects truncated, non-4-byte-aligned, wrong-magic, zero-bound, or non-zero-schema blobs.
+@budget(max_heap_allocs: 0)
+pub fn validate_spirv_header(spv: [u8]) -> Result<u32, RhiError> {
+    if spv.len() < SPIRV_HEADER_BYTES || (spv.len() & 3u64) != 0u64 {
+        return .Err(.InvalidSpirv)
+    }
+    let magic: u32 = get_u32_le(spv, 0u64)
+    let version: u32 = get_u32_le(spv, 4u64)
+    let bound: u32 = get_u32_le(spv, 12u64)
+    let schema: u32 = get_u32_le(spv, 16u64)
+    if magic != SPIRV_MAGIC || version == 0u32 || bound == 0u32 || schema != 0u32 {
+        return .Err(.InvalidSpirv)
+    }
+    .Ok(version)
+}
+
+/// Returns `true` when `offset` satisfies `alignment` (must be a non-zero power of two).
+@budget(max_heap_allocs: 0)
+pub fn is_aligned(offset: u64, alignment: u32) -> bool {
+    if alignment == 0u32 || (alignment & (alignment - 1u32)) != 0u32 {
+        return false
+    }
+    (offset & (alignment.to_u64() - 1u64)) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// GpuDispatch service contract
+// ---------------------------------------------------------------------------
+
+/// Renderpearl-aligned GPU dispatch service shared by Vulkan, native Metal, and `MockGpuDispatch`.
+///
+/// Unlike `gl_api.GlDispatch`, all rendering occurs inside explicit `begin_render_pass` /
+/// `end_render_pass` scopes with immutable SPIR-V pipelines, so no global state-save firewall
+/// is required. Every fallible operation returns `Result<..., RhiError>` and fails loudly.
+pub shareable service GpuDispatch {
+    /// Returns `true` when the backend device is initialized and ready to accept commands.
+    fn ready() -> bool
+
+    /// Returns the active backend implementation kind.
+    fn backend_kind() -> BackendKind
+
+    /// Returns the active physical adapter classification.
+    fn device_type() -> DeviceType
+
+    /// Returns the active device's optional capability flags.
+    fn features() -> DeviceFeatures
+
+    /// Returns the active device's resource limits.
+    fn limits() -> DeviceLimits
+
+    /// Allocates an uninitialized GPU buffer with `BUF_USAGE_*` flags and `size > 0` bytes.
+    fn create_buffer(usage: u32, size: u64) -> Result<u64, RhiError>
+
+    /// Destroys a live GPU buffer handle (deferred until in-flight GPU work completes).
+    fn destroy_buffer(buf: u64) -> Result<(), RhiError>
+
+    /// Writes `data` into `dst` (must be outside a render pass; requires `BUF_USAGE_COPY_DST`).
+    fn write_buffer(dst: BufferSlice, data: [u8]) -> Result<(), RhiError>
+
+    /// Copies `src.length` bytes from `src` to `dst` on the GPU (outside a render pass;
+    /// requires `BUF_USAGE_COPY_SRC` on `src`, `BUF_USAGE_COPY_DST` on `dst`, equal lengths,
+    /// and non-overlapping ranges when `src.buffer == dst.buffer`).
+    fn copy_buffer(src: BufferSlice, dst: BufferSlice) -> Result<(), RhiError>
+
+    /// Allocates a GPU texture described by `desc`.
+    fn create_texture(desc: TextureDesc) -> Result<u64, RhiError>
+
+    /// Destroys a live GPU texture handle.
+    fn destroy_texture(tex: u64) -> Result<(), RhiError>
+
+    /// Creates a mip-range view over `tex`.
+    fn create_texture_view(tex: u64, base_mip: u32, mip_levels: u32) -> Result<u64, RhiError>
+
+    /// Destroys a live GPU texture view handle.
+    fn destroy_texture_view(view_h: u64) -> Result<(), RhiError>
+
+    /// Creates an immutable sampler object.
+    fn create_sampler(desc: SamplerDesc) -> Result<u64, RhiError>
+
+    /// Destroys a live sampler handle.
+    fn destroy_sampler(sampler: u64) -> Result<(), RhiError>
+
+    /// Uploads tightly packed texels into mip `mip_level`, layer `layer` of `tex` (outside a render pass).
+    fn write_texture(tex: u64, mip_level: u32, layer: u32, x: u32, y: u32, width: u32, height: u32, data: [u8]) -> Result<(), RhiError>
+
+    /// Creates a validated SPIR-V shader module for `stage`.
+    fn create_spv_module(stage: ShaderStage, spv: [u8]) -> Result<u64, RhiError>
+
+    /// Destroys a live SPIR-V shader module handle.
+    fn destroy_spv_module(module: u64) -> Result<(), RhiError>
+
+    /// Compiles an immutable graphics pipeline from `desc`.
+    fn compile_pipeline(desc: PipelineDesc) -> Result<u64, RhiError>
+
+    /// Destroys a live compiled graphics pipeline handle.
+    fn destroy_pipeline(pipeline: u64) -> Result<(), RhiError>
+
+    /// Begins a render pass targeting `colors` (up to `MAX_COLOR_ATTACHMENTS`) and `desc.depth`.
+    fn begin_render_pass(desc: RenderPassDesc, colors: [ColorAttachmentDesc]) -> Result<(), RhiError>
+
+    /// Advances to the next subpass inside the active render pass.
+    fn next_subpass() -> Result<(), RhiError>
+
+    /// Ends the active render pass.
+    fn end_render_pass() -> Result<(), RhiError>
+
+    /// Binds a compiled graphics pipeline inside the active render pass.
+    fn set_pipeline(pipeline: u64) -> Result<(), RhiError>
+
+    /// Binds a uniform buffer slice at binding `slot` (offset must satisfy `min_uniform_offset_alignment`).
+    fn set_uniform_buffer(slot: u32, slice: BufferSlice) -> Result<(), RhiError>
+
+    /// Binds a sampled texture view and sampler at binding `slot`.
+    fn set_uniform_texture(slot: u32, view_h: u64, sampler: u64) -> Result<(), RhiError>
+
+    /// Updates push-constant bytes (`len <= MAX_PUSH_CONSTANT_BYTES`, multiple of 4) inside the active pass.
+    fn push_constants(data: [u8]) -> Result<(), RhiError>
+
+    /// Sets the active viewport rectangle in pixels.
+    fn set_viewport(x: i32, y: i32, width: u32, height: u32) -> Result<(), RhiError>
+
+    /// Enables scissor clipping to `(x, y, width, height)` in pixels.
+    fn enable_scissor(x: i32, y: i32, width: u32, height: u32) -> Result<(), RhiError>
+
+    /// Disables scissor clipping inside the active render pass.
+    fn disable_scissor() -> Result<(), RhiError>
+
+    /// Binds a vertex buffer slice at vertex input `slot` (requires `BUF_USAGE_VERTEX`).
+    fn set_vertex_buffer(slot: u32, slice: BufferSlice) -> Result<(), RhiError>
+
+    /// Binds an index buffer with `index_type` (requires `BUF_USAGE_INDEX`).
+    fn set_index_buffer(buf: u64, index_type: IndexType) -> Result<(), RhiError>
+
+    /// Issues a non-indexed draw inside the active render pass.
+    fn draw(vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) -> Result<(), RhiError>
+
+    /// Issues an indexed draw inside the active render pass.
+    fn draw_indexed(index_count: u32, instance_count: u32, first_index: u32, vertex_offset: i32, first_instance: u32) -> Result<(), RhiError>
+
+    /// Issues `draw_count` non-indexed indirect draws packed as 16-byte `DrawIndirectCmd` records in `args`.
+    fn draw_indirect(args: BufferSlice, draw_count: u32) -> Result<(), RhiError>
+
+    /// Issues `draw_count` indexed indirect draws packed as 20-byte `DrawIndexedIndirectCmd` records in `args`.
+    fn draw_indexed_indirect(args: BufferSlice, draw_count: u32) -> Result<(), RhiError>
+
+    /// Submits all recorded commands on the active encoder (must be outside a render pass).
+    fn submit() -> Result<(), RhiError>
+
+    /// Inserts a GPU fence after previously recorded commands and returns its handle.
+    fn create_fence() -> Result<u64, RhiError>
+
+    /// Waits up to `timeout_ns` for `fence` to signal.
+    fn wait_fence(fence: u64, timeout_ns: u64) -> Result<FenceStatus, RhiError>
+
+    /// Destroys a live fence handle.
+    fn destroy_fence(fence: u64) -> Result<(), RhiError>
+}

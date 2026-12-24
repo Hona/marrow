@@ -1,0 +1,931 @@
+// Strict, validating headless mock implementation of `rhi.GpuDispatch`.
+
+priv const MOCK_RHI_MAX_TRACKED_BYTES: u64 = 16_777_216u64
+
+priv struct MockBuf {
+    pub id: u64,
+    pub usage: u32,
+    pub size: u64,
+    pub bytes: Vec<u8>,
+}
+
+priv struct MockTex {
+    pub id: u64,
+    pub desc: TextureDesc,
+}
+
+priv struct MockView {
+    pub id: u64,
+    pub tex_id: u64,
+    pub format: GpuFormat,
+    pub tex_usage: u32,
+    pub base_mip: u32,
+    pub mip_levels: u32,
+}
+
+priv struct MockSpv {
+    pub id: u64,
+    pub stage: ShaderStage,
+    pub version: u32,
+}
+
+priv struct MockPipe {
+    pub id: u64,
+    pub desc: PipelineDesc,
+}
+
+priv struct MockFence {
+    pub id: u64,
+    pub signaled: bool,
+}
+
+/// Snapshot of live resource counts inside `MockRhiState` for leak assertions.
+@derive(Copy, Eq)
+pub struct MockRhiLiveCounts {
+    /// Live GPU buffers.
+    pub buffers: u64,
+    /// Live GPU textures.
+    pub textures: u64,
+    /// Live texture views.
+    pub views: u64,
+    /// Live samplers.
+    pub samplers: u64,
+    /// Live SPIR-V modules.
+    pub spv_modules: u64,
+    /// Live compiled pipelines.
+    pub pipelines: u64,
+    /// Live fences.
+    pub fences: u64,
+}
+
+/// Returns `true` when every resource count is zero.
+@budget(max_heap_allocs: 0)
+pub fn MockRhiLiveCounts.is_empty(c: MockRhiLiveCounts) -> bool {
+    c.buffers == 0u64
+        && c.textures == 0u64
+        && c.views == 0u64
+        && c.samplers == 0u64
+        && c.spv_modules == 0u64
+        && c.pipelines == 0u64
+        && c.fences == 0u64
+}
+
+/// Mutable state backing `MockGpuDispatch`.
+pub struct MockRhiState {
+    /// Whether the mock device reports ready.
+    pub is_ready: bool,
+    /// Whether the mock device simulates `RhiError.DeviceLost`.
+    pub device_lost: bool,
+    /// Reported backend kind.
+    pub kind: BackendKind,
+    /// Reported physical adapter type.
+    pub dev_type: DeviceType,
+    /// Active optional capability flags.
+    pub features: DeviceFeatures,
+    /// Active resource limits.
+    pub limits: DeviceLimits,
+    /// When `true`, the next resource allocation fails with `RhiError.OutOfMemory` and resets.
+    pub fail_next_alloc: bool,
+    /// Total completed `draw*` calls.
+    pub draw_calls: u64,
+    /// Total completed `copy_buffer` calls.
+    pub buffer_copies: u64,
+    /// Total completed `submit` calls.
+    pub submits: u64,
+    /// Total completed `end_render_pass` calls.
+    pub passes_completed: u64,
+    /// Active subpass index inside the current render pass.
+    pub active_subpass: u32,
+    /// Whether a render pass is currently open.
+    pub in_pass: bool,
+    /// Currently bound pipeline inside the active render pass (`0` if none).
+    pub bound_pipeline: u64,
+    /// Currently bound index buffer inside the active render pass (`0` if none).
+    pub bound_index_buf: u64,
+    /// Whether scissor clipping is currently enabled inside the active render pass.
+    pub scissor_enabled: bool,
+    /// Monotonic handle allocator (never reuses IDs).
+    priv next_id: u64,
+    priv buffers: Vec<MockBuf>,
+    priv textures: Vec<MockTex>,
+    priv views: Vec<MockView>,
+    priv samplers: Vec<u64>,
+    priv spv_modules: Vec<MockSpv>,
+    priv pipelines: Vec<MockPipe>,
+    priv fences: Vec<MockFence>,
+}
+
+/// Creates a ready `MockRhiState` with desktop Vulkan features and baseline limits.
+pub fn MockRhiState.new() -> MockRhiState {
+    MockRhiState.with_profile(.Mock, .Discrete, DeviceFeatures.vulkan_desktop(), DeviceLimits.baseline())
+}
+
+/// Creates a ready `MockRhiState` with an explicit backend, device type, features, and limits.
+pub fn MockRhiState.with_profile(
+    kind: BackendKind,
+    dev_type: DeviceType,
+    features: DeviceFeatures,
+    limits: DeviceLimits,
+) -> MockRhiState {
+    MockRhiState {
+        is_ready: true,
+        device_lost: false,
+        kind: kind,
+        dev_type: dev_type,
+        features: features,
+        limits: limits,
+        fail_next_alloc: false,
+        draw_calls: 0u64,
+        buffer_copies: 0u64,
+        submits: 0u64,
+        passes_completed: 0u64,
+        active_subpass: 0u32,
+        in_pass: false,
+        bound_pipeline: RHI_INVALID_HANDLE,
+        bound_index_buf: RHI_INVALID_HANDLE,
+        scissor_enabled: false,
+        next_id: 1u64,
+        buffers: Vec.new<MockBuf>(),
+        textures: Vec.new<MockTex>(),
+        views: Vec.new<MockView>(),
+        samplers: Vec.new<u64>(),
+        spv_modules: Vec.new<MockSpv>(),
+        pipelines: Vec.new<MockPipe>(),
+        fences: Vec.new<MockFence>(),
+    }
+}
+
+/// Allocates a shared, mutex-guarded `MockRhiState` with default desktop Vulkan features.
+pub fn mock_rhi_new() -> std.sync.Shared<std.sync.Mutex<MockRhiState>> {
+    std.sync.Shared.new_mutex<MockRhiState>(MockRhiState.new())
+}
+
+/// Allocates a shared, mutex-guarded `MockRhiState` with an explicit device profile.
+pub fn mock_rhi_with_profile(
+    kind: BackendKind,
+    dev_type: DeviceType,
+    features: DeviceFeatures,
+    limits: DeviceLimits,
+) -> std.sync.Shared<std.sync.Mutex<MockRhiState>> {
+    std.sync.Shared.new_mutex<MockRhiState>(MockRhiState.with_profile(kind, dev_type, features, limits))
+}
+
+/// Releases a shared `MockRhiState` created by `mock_rhi_new` or `mock_rhi_with_profile`.
+pub fn mock_rhi_close(move s: std.sync.Shared<std.sync.Mutex<MockRhiState>>) {
+    std.sync.Shared.release_mutex<MockRhiState>(move s)
+}
+
+/// Arms a one-shot `RhiError.OutOfMemory` failure on the next resource creation call.
+pub fn mock_rhi_fail_next_alloc(s: view std.sync.Shared<std.sync.Mutex<MockRhiState>>) {
+    std.sync.Shared.with_mutex<MockRhiState, ()>(s, |mut st: MockRhiState| {
+        st.fail_next_alloc = true
+    })
+}
+
+/// Returns current live resource counts for leak assertions.
+pub fn mock_rhi_live_counts(s: view std.sync.Shared<std.sync.Mutex<MockRhiState>>) -> MockRhiLiveCounts {
+    std.sync.Shared.with_mutex<MockRhiState, MockRhiLiveCounts>(s, |mut st: MockRhiState| -> MockRhiLiveCounts {
+        MockRhiLiveCounts {
+            buffers: st.buffers.len(),
+            textures: st.textures.len(),
+            views: st.views.len(),
+            samplers: st.samplers.len(),
+            spv_modules: st.spv_modules.len(),
+            pipelines: st.pipelines.len(),
+            fences: st.fences.len(),
+        }
+    })
+}
+
+/// Reads `len` bytes from live mock buffer `buf` starting at `off`, or returns an empty `Vec` on error.
+pub fn mock_rhi_read_buffer(
+    s: view std.sync.Shared<std.sync.Mutex<MockRhiState>>,
+    buf: u64,
+    off: u64,
+    len: u64,
+) -> Vec<u8> {
+    std.sync.Shared.with_mutex<MockRhiState, Vec<u8>>(s, |mut st: MockRhiState| -> Vec<u8> {
+        let .Some(idx) = mr_find_buf(st.buffers.view_of(), buf) else {
+            return Vec.new<u8>()
+        }
+        let sz: u64 = st.buffers[idx].size
+        if off > sz || len > sz - off || off + len > MOCK_RHI_MAX_TRACKED_BYTES {
+            return Vec.new<u8>()
+        }
+        let out: Vec<u8> = Vec.with_capacity<u8>(len)
+        let blen: u64 = st.buffers[idx].bytes.len()
+        let i: u64 = 0u64
+        while i < len {
+            let p: u64 = off + i
+            out.push(if p < blen { st.buffers[idx].bytes[p] } else { 0u8 })
+            i += 1u64
+        }
+        out
+    })
+}
+
+priv fn mr_check_ready(st: MockRhiState) -> Result<(), RhiError> {
+    if st.device_lost { return .Err(.DeviceLost) }
+    if !st.is_ready { return .Err(.NotReady) }
+    .Ok(())
+}
+
+priv fn mr_alloc_id(mut st: MockRhiState) -> Result<u64, RhiError> {
+    if st.fail_next_alloc {
+        st.fail_next_alloc = false
+        return .Err(.OutOfMemory)
+    }
+    if st.next_id == std.u64.MAX {
+        return .Err(.OutOfMemory)
+    }
+    let id: u64 = st.next_id
+    st.next_id += 1u64
+    .Ok(id)
+}
+
+priv fn mr_find_buf(list: [MockBuf], id: u64) -> Option<u64> {
+    if id == RHI_INVALID_HANDLE { return .None }
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mr_find_tex(list: [MockTex], id: u64) -> Option<u64> {
+    if id == RHI_INVALID_HANDLE { return .None }
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mr_find_view(list: [MockView], id: u64) -> Option<u64> {
+    if id == RHI_INVALID_HANDLE { return .None }
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mr_find_u64(list: [u64], id: u64) -> Option<u64> {
+    if id == RHI_INVALID_HANDLE { return .None }
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mr_find_spv(list: [MockSpv], id: u64) -> Option<u64> {
+    if id == RHI_INVALID_HANDLE { return .None }
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mr_find_pipe(list: [MockPipe], id: u64) -> Option<u64> {
+    if id == RHI_INVALID_HANDLE { return .None }
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mr_find_fence(list: [MockFence], id: u64) -> Option<u64> {
+    if id == RHI_INVALID_HANDLE { return .None }
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mr_ensure_len(mut v: Vec<u8>, need: u64) {
+    if v.len() >= need { return }
+    let add: u64 = need - v.len()
+    v.reserve(add)
+    let i: u64 = 0u64
+    while i < add {
+        v.push(0u8)
+        i += 1u64
+    }
+}
+
+priv fn mr_check_slice(st: MockRhiState, sl: BufferSlice, req_usage: u32) -> Result<u64, RhiError> {
+    let .Some(idx) = mr_find_buf(st.buffers.view_of(), sl.buffer) else {
+        return .Err(.InvalidHandle)
+    }
+    if (st.buffers[idx].usage & req_usage) != req_usage {
+        return .Err(.MissingUsage)
+    }
+    let sz: u64 = st.buffers[idx].size
+    if sl.offset > sz || sl.length > sz - sl.offset {
+        return .Err(.OutOfBounds)
+    }
+    .Ok(idx)
+}
+
+priv fn mr_mip_dim(base: u32, mip: u32) -> u32 {
+    if mip >= 31u32 { return 1u32 }
+    let d: u32 = base >> mip
+    if d == 0u32 { 1u32 } else { d }
+}
+
+priv fn mr_check_indirect(st: MockRhiState, args: BufferSlice, draw_count: u32, stride: u64) -> Result<(), RhiError> {
+    if !st.in_pass { return .Err(.NoActivePass) }
+    if st.bound_pipeline == RHI_INVALID_HANDLE { return .Err(.InvalidArgument) }
+    if !st.features.draw_indirect { return .Err(.UnsupportedFeature) }
+    if draw_count > 1u32 && !st.features.multi_draw_indirect { return .Err(.UnsupportedFeature) }
+    if draw_count > st.limits.max_draw_indirect_count { return .Err(.OutOfBounds) }
+    if (args.offset & 3u64) != 0u64 { return .Err(.InvalidArgument) }
+    match mr_check_slice(st, args, BUF_USAGE_INDIRECT_PARAMETERS) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let need: u64 = draw_count.to_u64() * stride
+    if need > args.length { return .Err(.OutOfBounds) }
+    .Ok(())
+}
+
+/// Validating `GpuDispatch` layer for headless unit and property tests.
+/// Provide with `provide { rhi.MockGpuDispatch(state) } { ... }`.
+pub layer MockGpuDispatch(s: std.sync.Shared<std.sync.Mutex<MockRhiState>>): GpuDispatch {
+    fn ready() -> bool {
+        std.sync.Shared.with_mutex<MockRhiState, bool>(s, |mut st: MockRhiState| -> bool {
+            st.is_ready && !st.device_lost
+        })
+    }
+
+    fn backend_kind() -> BackendKind {
+        std.sync.Shared.with_mutex<MockRhiState, BackendKind>(s, |mut st: MockRhiState| -> BackendKind { st.kind })
+    }
+
+    fn device_type() -> DeviceType {
+        std.sync.Shared.with_mutex<MockRhiState, DeviceType>(s, |mut st: MockRhiState| -> DeviceType { st.dev_type })
+    }
+
+    fn features() -> DeviceFeatures {
+        std.sync.Shared.with_mutex<MockRhiState, DeviceFeatures>(s, |mut st: MockRhiState| -> DeviceFeatures { st.features })
+    }
+
+    fn limits() -> DeviceLimits {
+        std.sync.Shared.with_mutex<MockRhiState, DeviceLimits>(s, |mut st: MockRhiState| -> DeviceLimits { st.limits })
+    }
+
+    fn create_buffer(usage: u32, size: u64) -> Result<u64, RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<u64, RhiError>>(s, |mut st: MockRhiState| -> Result<u64, RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if size == 0u64 || usage == 0u32 || (usage & (~BUF_USAGE_ALL)) != 0u32 {
+                return .Err(.InvalidArgument)
+            }
+            if size > st.limits.max_memory_allocation_size {
+                return .Err(.OutOfMemory)
+            }
+            let id: u64 = match mr_alloc_id(mut st) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            st.buffers.push(MockBuf { id: id, usage: usage, size: size, bytes: Vec.new<u8>() })
+            .Ok(id)
+        })
+    }
+
+    fn destroy_buffer(buf: u64) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            let .Some(idx) = mr_find_buf(st.buffers.view_of(), buf) else {
+                return .Err(.InvalidHandle)
+            }
+            let last: u64 = st.buffers.len() - 1u64
+            let popped: MockBuf = try { st.buffers.pop()? } catch { std.NotFound { .. } => return .Err(.InvalidHandle) }
+            if idx < last { st.buffers[idx] = move popped }
+            if st.bound_index_buf == buf { st.bound_index_buf = RHI_INVALID_HANDLE }
+            .Ok(())
+        })
+    }
+
+    fn write_buffer(dst: BufferSlice, data: [u8]) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if st.in_pass { return .Err(.PassActive) }
+            if data.len() > dst.length { return .Err(.OutOfBounds) }
+            let idx: u64 = match mr_check_slice(st, dst, BUF_USAGE_COPY_DST) {
+                .Ok(i) => i,
+                .Err(e) => return .Err(e),
+            }
+            let end: u64 = dst.offset + data.len()
+            if end <= MOCK_RHI_MAX_TRACKED_BYTES {
+                mr_ensure_len(mut st.buffers[idx].bytes, end)
+                let i: u64 = 0u64
+                while i < data.len() {
+                    st.buffers[idx].bytes[dst.offset + i] = data[i]
+                    i += 1u64
+                }
+            }
+            .Ok(())
+        })
+    }
+
+    fn copy_buffer(src: BufferSlice, dst: BufferSlice) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if st.in_pass { return .Err(.PassActive) }
+            if src.length != dst.length { return .Err(.InvalidArgument) }
+            let si: u64 = match mr_check_slice(st, src, BUF_USAGE_COPY_SRC) {
+                .Ok(i) => i,
+                .Err(e) => return .Err(e),
+            }
+            let di: u64 = match mr_check_slice(st, dst, BUF_USAGE_COPY_DST) {
+                .Ok(i) => i,
+                .Err(e) => return .Err(e),
+            }
+            if src.length == 0u64 { return .Ok(()) }
+            if src.buffer == dst.buffer {
+                if src.offset < dst.offset + dst.length && dst.offset < src.offset + src.length {
+                    return .Err(.OverlappingCopy)
+                }
+            }
+            let s_end: u64 = src.offset + src.length
+            let d_end: u64 = dst.offset + dst.length
+            if s_end <= MOCK_RHI_MAX_TRACKED_BYTES && d_end <= MOCK_RHI_MAX_TRACKED_BYTES {
+                mr_ensure_len(mut st.buffers[di].bytes, d_end)
+                let s_blen: u64 = st.buffers[si].bytes.len()
+                let k: u64 = 0u64
+                while k < src.length {
+                    let sp: u64 = src.offset + k
+                    let b: u8 = if sp < s_blen { st.buffers[si].bytes[sp] } else { 0u8 }
+                    st.buffers[di].bytes[dst.offset + k] = b
+                    k += 1u64
+                }
+            }
+            st.buffer_copies += 1u64
+            .Ok(())
+        })
+    }
+
+    fn create_texture(desc: TextureDesc) -> Result<u64, RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<u64, RhiError>>(s, |mut st: MockRhiState| -> Result<u64, RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if desc.width == 0u32 || desc.height == 0u32 || desc.depth_or_layers == 0u32 || desc.mip_levels == 0u32 {
+                return .Err(.InvalidArgument)
+            }
+            if desc.usage == 0u32 || (desc.usage & (~TEX_USAGE_ALL)) != 0u32 {
+                return .Err(.InvalidArgument)
+            }
+            if desc.width > st.limits.max_texture_size || desc.height > st.limits.max_texture_size {
+                return .Err(.OutOfBounds)
+            }
+            if (desc.usage & TEX_USAGE_CUBEMAP_COMPATIBLE) != 0u32 && (desc.depth_or_layers != 6u32 || desc.width != desc.height) {
+                return .Err(.InvalidArgument)
+            }
+            let id: u64 = match mr_alloc_id(mut st) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            st.textures.push(MockTex { id: id, desc: desc })
+            .Ok(id)
+        })
+    }
+
+    fn destroy_texture(tex: u64) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            let .Some(idx) = mr_find_tex(st.textures.view_of(), tex) else {
+                return .Err(.InvalidHandle)
+            }
+            let last: u64 = st.textures.len() - 1u64
+            let popped: MockTex = try { st.textures.pop()? } catch { std.NotFound { .. } => return .Err(.InvalidHandle) }
+            if idx < last { st.textures[idx] = popped }
+            .Ok(())
+        })
+    }
+
+    fn create_texture_view(tex: u64, base_mip: u32, mip_levels: u32) -> Result<u64, RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<u64, RhiError>>(s, |mut st: MockRhiState| -> Result<u64, RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            let .Some(ti) = mr_find_tex(st.textures.view_of(), tex) else {
+                return .Err(.InvalidHandle)
+            }
+            let td: TextureDesc = st.textures[ti].desc
+            if mip_levels == 0u32 || base_mip >= td.mip_levels || mip_levels > td.mip_levels - base_mip {
+                return .Err(.OutOfBounds)
+            }
+            let id: u64 = match mr_alloc_id(mut st) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            st.views.push(MockView {
+                id: id,
+                tex_id: tex,
+                format: td.format,
+                tex_usage: td.usage,
+                base_mip: base_mip,
+                mip_levels: mip_levels,
+            })
+            .Ok(id)
+        })
+    }
+
+    fn destroy_texture_view(view_h: u64) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            let .Some(idx) = mr_find_view(st.views.view_of(), view_h) else {
+                return .Err(.InvalidHandle)
+            }
+            let last: u64 = st.views.len() - 1u64
+            let popped: MockView = try { st.views.pop()? } catch { std.NotFound { .. } => return .Err(.InvalidHandle) }
+            if idx < last { st.views[idx] = popped }
+            .Ok(())
+        })
+    }
+
+    fn create_sampler(desc: SamplerDesc) -> Result<u64, RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<u64, RhiError>>(s, |mut st: MockRhiState| -> Result<u64, RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if desc.max_anisotropy == 0u32 || desc.max_anisotropy > st.limits.max_anisotropy {
+                return .Err(.InvalidArgument)
+            }
+            let id: u64 = match mr_alloc_id(mut st) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            st.samplers.push(id)
+            .Ok(id)
+        })
+    }
+
+    fn destroy_sampler(sampler: u64) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            let .Some(idx) = mr_find_u64(st.samplers.view_of(), sampler) else {
+                return .Err(.InvalidHandle)
+            }
+            let last: u64 = st.samplers.len() - 1u64
+            let popped: u64 = try { st.samplers.pop()? } catch { std.NotFound { .. } => return .Err(.InvalidHandle) }
+            if idx < last { st.samplers[idx] = popped }
+            .Ok(())
+        })
+    }
+
+    fn write_texture(tex: u64, mip_level: u32, layer: u32, x: u32, y: u32, width: u32, height: u32, data: [u8]) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if st.in_pass { return .Err(.PassActive) }
+            let .Some(ti) = mr_find_tex(st.textures.view_of(), tex) else {
+                return .Err(.InvalidHandle)
+            }
+            let td: TextureDesc = st.textures[ti].desc
+            if (td.usage & TEX_USAGE_COPY_DST) == 0u32 { return .Err(.MissingUsage) }
+            if mip_level >= td.mip_levels || layer >= td.depth_or_layers { return .Err(.OutOfBounds) }
+            let mw: u32 = mr_mip_dim(td.width, mip_level)
+            let mh: u32 = mr_mip_dim(td.height, mip_level)
+            if width == 0u32 || height == 0u32 || x > mw || width > mw - x || y > mh || height > mh - y {
+                return .Err(.OutOfBounds)
+            }
+            let need: u64 = width.to_u64() * height.to_u64() * format_block_size(td.format).to_u64()
+            if data.len() < need { return .Err(.OutOfBounds) }
+            .Ok(())
+        })
+    }
+
+    fn create_spv_module(stage: ShaderStage, spv: [u8]) -> Result<u64, RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<u64, RhiError>>(s, |mut st: MockRhiState| -> Result<u64, RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            let ver: u32 = match validate_spirv_header(spv) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let id: u64 = match mr_alloc_id(mut st) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            st.spv_modules.push(MockSpv { id: id, stage: stage, version: ver })
+            .Ok(id)
+        })
+    }
+
+    fn destroy_spv_module(module: u64) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            let .Some(idx) = mr_find_spv(st.spv_modules.view_of(), module) else {
+                return .Err(.InvalidHandle)
+            }
+            let last: u64 = st.spv_modules.len() - 1u64
+            let popped: MockSpv = try { st.spv_modules.pop()? } catch { std.NotFound { .. } => return .Err(.InvalidHandle) }
+            if idx < last { st.spv_modules[idx] = popped }
+            .Ok(())
+        })
+    }
+
+    fn compile_pipeline(desc: PipelineDesc) -> Result<u64, RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<u64, RhiError>>(s, |mut st: MockRhiState| -> Result<u64, RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            let .Some(vi) = mr_find_spv(st.spv_modules.view_of(), desc.vertex_shader) else {
+                return .Err(.InvalidHandle)
+            }
+            let .Some(fi) = mr_find_spv(st.spv_modules.view_of(), desc.fragment_shader) else {
+                return .Err(.InvalidHandle)
+            }
+            if st.spv_modules[vi].stage != .Vertex || st.spv_modules[fi].stage != .Fragment {
+                return .Err(.InvalidArgument)
+            }
+            if desc.polygon_mode == .Wireframe && !st.features.wireframe_fill_mode {
+                return .Err(.UnsupportedFeature)
+            }
+            if !format_has_color(desc.color_format) {
+                return .Err(.InvalidArgument)
+            }
+            if desc.push_constant_bytes.to_u64() > MAX_PUSH_CONSTANT_BYTES || (desc.push_constant_bytes & 3u32) != 0u32 {
+                return .Err(.InvalidArgument)
+            }
+            let id: u64 = match mr_alloc_id(mut st) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            st.pipelines.push(MockPipe { id: id, desc: desc })
+            .Ok(id)
+        })
+    }
+
+    fn destroy_pipeline(pipeline: u64) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            let .Some(idx) = mr_find_pipe(st.pipelines.view_of(), pipeline) else {
+                return .Err(.InvalidHandle)
+            }
+            let last: u64 = st.pipelines.len() - 1u64
+            let popped: MockPipe = try { st.pipelines.pop()? } catch { std.NotFound { .. } => return .Err(.InvalidHandle) }
+            if idx < last { st.pipelines[idx] = popped }
+            if st.bound_pipeline == pipeline { st.bound_pipeline = RHI_INVALID_HANDLE }
+            .Ok(())
+        })
+    }
+
+    fn begin_render_pass(desc: RenderPassDesc, colors: [ColorAttachmentDesc]) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if st.in_pass { return .Err(.PassActive) }
+            if desc.width == 0u32 || desc.height == 0u32 || colors.len() > MAX_COLOR_ATTACHMENTS {
+                return .Err(.InvalidArgument)
+            }
+            if colors.is_empty() && desc.depth.view == RHI_INVALID_HANDLE {
+                return .Err(.InvalidArgument)
+            }
+            let i: u64 = 0u64
+            while i < colors.len() {
+                let .Some(vi) = mr_find_view(st.views.view_of(), colors[i].view) else {
+                    return .Err(.InvalidHandle)
+                }
+                if (st.views[vi].tex_usage & TEX_USAGE_RENDER_ATTACHMENT) == 0u32 {
+                    return .Err(.MissingUsage)
+                }
+                if !format_has_color(st.views[vi].format) {
+                    return .Err(.InvalidArgument)
+                }
+                i += 1u64
+            }
+            if desc.depth.view != RHI_INVALID_HANDLE {
+                let .Some(di) = mr_find_view(st.views.view_of(), desc.depth.view) else {
+                    return .Err(.InvalidHandle)
+                }
+                if (st.views[di].tex_usage & TEX_USAGE_RENDER_ATTACHMENT) == 0u32 {
+                    return .Err(.MissingUsage)
+                }
+                let df: GpuFormat = st.views[di].format
+                if !format_has_depth(df) && !format_has_stencil(df) {
+                    return .Err(.InvalidArgument)
+                }
+            }
+            st.in_pass = true
+            st.active_subpass = 0u32
+            st.bound_pipeline = RHI_INVALID_HANDLE
+            st.bound_index_buf = RHI_INVALID_HANDLE
+            st.scissor_enabled = false
+            .Ok(())
+        })
+    }
+
+    fn next_subpass() -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if !st.in_pass { return .Err(.NoActivePass) }
+            st.active_subpass += 1u32
+            .Ok(())
+        })
+    }
+
+    fn end_render_pass() -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if !st.in_pass { return .Err(.NoActivePass) }
+            st.in_pass = false
+            st.bound_pipeline = RHI_INVALID_HANDLE
+            st.bound_index_buf = RHI_INVALID_HANDLE
+            st.scissor_enabled = false
+            st.passes_completed += 1u64
+            .Ok(())
+        })
+    }
+
+    fn set_pipeline(pipeline: u64) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if !st.in_pass { return .Err(.NoActivePass) }
+            if mr_find_pipe(st.pipelines.view_of(), pipeline) is .None {
+                return .Err(.InvalidHandle)
+            }
+            st.bound_pipeline = pipeline
+            .Ok(())
+        })
+    }
+
+    fn set_uniform_buffer(_slot: u32, slice: BufferSlice) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if !st.in_pass { return .Err(.NoActivePass) }
+            if !is_aligned(slice.offset, st.limits.min_uniform_offset_alignment) {
+                return .Err(.InvalidArgument)
+            }
+            match mr_check_slice(st, slice, BUF_USAGE_UNIFORM) {
+                .Ok(_) => .Ok(()),
+                .Err(e) => .Err(e),
+            }
+        })
+    }
+
+    fn set_uniform_texture(_slot: u32, view_h: u64, sampler: u64) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if !st.in_pass { return .Err(.NoActivePass) }
+            let .Some(vi) = mr_find_view(st.views.view_of(), view_h) else {
+                return .Err(.InvalidHandle)
+            }
+            if (st.views[vi].tex_usage & TEX_USAGE_TEXTURE_BINDING) == 0u32 {
+                return .Err(.MissingUsage)
+            }
+            if mr_find_u64(st.samplers.view_of(), sampler) is .None {
+                return .Err(.InvalidHandle)
+            }
+            .Ok(())
+        })
+    }
+
+    fn push_constants(data: [u8]) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if !st.in_pass { return .Err(.NoActivePass) }
+            if data.len() > MAX_PUSH_CONSTANT_BYTES || (data.len() & 3u64) != 0u64 {
+                return .Err(.InvalidArgument)
+            }
+            if st.bound_pipeline != RHI_INVALID_HANDLE {
+                if mr_find_pipe(st.pipelines.view_of(), st.bound_pipeline) is .Some(pi) {
+                    if data.len() > st.pipelines[pi].desc.push_constant_bytes.to_u64() {
+                        return .Err(.OutOfBounds)
+                    }
+                }
+            }
+            .Ok(())
+        })
+    }
+
+    fn set_viewport(_x: i32, _y: i32, width: u32, height: u32) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if !st.in_pass { return .Err(.NoActivePass) }
+            if width == 0u32 || height == 0u32 { return .Err(.InvalidArgument) }
+            .Ok(())
+        })
+    }
+
+    fn enable_scissor(_x: i32, _y: i32, _width: u32, _height: u32) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if !st.in_pass { return .Err(.NoActivePass) }
+            st.scissor_enabled = true
+            .Ok(())
+        })
+    }
+
+    fn disable_scissor() -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if !st.in_pass { return .Err(.NoActivePass) }
+            st.scissor_enabled = false
+            .Ok(())
+        })
+    }
+
+    fn set_vertex_buffer(_slot: u32, slice: BufferSlice) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if !st.in_pass { return .Err(.NoActivePass) }
+            match mr_check_slice(st, slice, BUF_USAGE_VERTEX) {
+                .Ok(_) => .Ok(()),
+                .Err(e) => .Err(e),
+            }
+        })
+    }
+
+    fn set_index_buffer(buf: u64, _index_type: IndexType) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if !st.in_pass { return .Err(.NoActivePass) }
+            let .Some(idx) = mr_find_buf(st.buffers.view_of(), buf) else {
+                return .Err(.InvalidHandle)
+            }
+            if (st.buffers[idx].usage & BUF_USAGE_INDEX) == 0u32 {
+                return .Err(.MissingUsage)
+            }
+            st.bound_index_buf = buf
+            .Ok(())
+        })
+    }
+
+    fn draw(_vertex_count: u32, _instance_count: u32, _first_vertex: u32, first_instance: u32) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if !st.in_pass { return .Err(.NoActivePass) }
+            if st.bound_pipeline == RHI_INVALID_HANDLE { return .Err(.InvalidArgument) }
+            if first_instance != 0u32 && !st.features.non_zero_first_instance {
+                return .Err(.UnsupportedFeature)
+            }
+            st.draw_calls += 1u64
+            .Ok(())
+        })
+    }
+
+    fn draw_indexed(_index_count: u32, _instance_count: u32, _first_index: u32, _vertex_offset: i32, first_instance: u32) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if !st.in_pass { return .Err(.NoActivePass) }
+            if st.bound_pipeline == RHI_INVALID_HANDLE || st.bound_index_buf == RHI_INVALID_HANDLE {
+                return .Err(.InvalidArgument)
+            }
+            if first_instance != 0u32 && !st.features.non_zero_first_instance {
+                return .Err(.UnsupportedFeature)
+            }
+            st.draw_calls += 1u64
+            .Ok(())
+        })
+    }
+
+    fn draw_indirect(args: BufferSlice, draw_count: u32) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            match mr_check_indirect(st, args, draw_count, INDIRECT_DRAW_BYTES) {
+                .Ok(()) => (),
+                .Err(e) => return .Err(e),
+            }
+            st.draw_calls += 1u64
+            .Ok(())
+        })
+    }
+
+    fn draw_indexed_indirect(args: BufferSlice, draw_count: u32) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if st.bound_index_buf == RHI_INVALID_HANDLE { return .Err(.InvalidArgument) }
+            match mr_check_indirect(st, args, draw_count, INDIRECT_INDEXED_DRAW_BYTES) {
+                .Ok(()) => (),
+                .Err(e) => return .Err(e),
+            }
+            st.draw_calls += 1u64
+            .Ok(())
+        })
+    }
+
+    fn submit() -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if st.in_pass { return .Err(.PassActive) }
+            st.submits += 1u64
+            let i: u64 = 0u64
+            while i < st.fences.len() {
+                st.fences[i].signaled = true
+                i += 1u64
+            }
+            .Ok(())
+        })
+    }
+
+    fn create_fence() -> Result<u64, RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<u64, RhiError>>(s, |mut st: MockRhiState| -> Result<u64, RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            if st.in_pass { return .Err(.PassActive) }
+            let id: u64 = match mr_alloc_id(mut st) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            st.fences.push(MockFence { id: id, signaled: false })
+            .Ok(id)
+        })
+    }
+
+    fn wait_fence(fence: u64, _timeout_ns: u64) -> Result<FenceStatus, RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<FenceStatus, RhiError>>(s, |mut st: MockRhiState| -> Result<FenceStatus, RhiError> {
+            match mr_check_ready(st) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            let .Some(idx) = mr_find_fence(st.fences.view_of(), fence) else {
+                return .Err(.InvalidHandle)
+            }
+            .Ok(if st.fences[idx].signaled { .Signaled } else { .Timeout })
+        })
+    }
+
+    fn destroy_fence(fence: u64) -> Result<(), RhiError> {
+        std.sync.Shared.with_mutex<MockRhiState, Result<(), RhiError>>(s, |mut st: MockRhiState| -> Result<(), RhiError> {
+            let .Some(idx) = mr_find_fence(st.fences.view_of(), fence) else {
+                return .Err(.InvalidHandle)
+            }
+            let last: u64 = st.fences.len() - 1u64
+            let popped: MockFence = try { st.fences.pop()? } catch { std.NotFound { .. } => return .Err(.InvalidHandle) }
+            if idx < last { st.fences[idx] = popped }
+            .Ok(())
+        })
+    }
+}

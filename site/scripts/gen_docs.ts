@@ -163,6 +163,7 @@ const FALLBACK_TIERS: Record<string, number> = {
   http: 1,
   bcfg: 1,
   gl_api: 1,
+  rhi: 1,
   manifest: 2,
   save: 2,
   craft: 2,

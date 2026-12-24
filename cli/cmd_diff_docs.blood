@@ -1810,6 +1810,7 @@ pub fn doc_package_summary(pkg: str) -> str {
     else if pkg == "patch" { "Deterministic MCPT1 bytecode patch builder and reader using mapping-neutral Mojang names." }
     else if pkg == "glsl" { "Shaderpack parser, GLSL #include preprocessor, properties reader, pass graph compiler, and core-profile upgrader." }
     else if pkg == "gl_api" { "Pure-Blood OpenGL dispatch service contract, constants, and mock driver for headless testing." }
+    else if pkg == "rhi" { "Pure-Blood Renderpearl-aligned Vulkan and Metal GPU dispatch service contract, SPIR-V validator, and mock driver." }
     else if pkg == "world_mirror" { "Dimension-aware mirror of live chunks, entities, player inventories, redstone overrides, and transfer ports." }
     else if pkg == "component" { "Item data component model, deterministic MCP1 binary codec, and legacy 1.7.10 NBT adapters." }
     else if pkg == "datapack" { "Minecraft data-pack and resource-pack compiler targeting .clot tags, recipes, models, and locale sections." }
@@ -3683,7 +3684,7 @@ test "docs_all_workspace_packages_have_summaries" {
             .None => { assert false; return },
         }
         let members: Vec<str> = doc_parse_workspace_members(ws_src)
-        assert members.len() == 67u64
+        assert members.len() == 68u64
         let i: u64 = 0u64
         while i < members.len() {
             let m: str = members[i].clone()

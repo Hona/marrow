@@ -619,6 +619,7 @@ pub fn package_tier(name: str, is_mod: bool) -> Option<u32> {
         || name == "http"
         || name == "bcfg"
         || name == "gl_api"
+        || name == "rhi"
     {
         .Some(1u32)
     } else if name == "manifest"
@@ -1944,7 +1945,7 @@ test "cli_check_package_tier_all_and_no_override" {
     let t0: Vec<str> = ["prim"]
     let t1: Vec<str> = [
         "wire", "pack", "math", "image", "sys", "resource", "graph", "thermo", "nbt",
-        "text", "cmd", "semver", "audio", "font", "zip", "input", "expr", "theme", "http", "bcfg", "gl_api",
+        "text", "cmd", "semver", "audio", "font", "zip", "input", "expr", "theme", "http", "bcfg", "gl_api", "rhi",
     ]
     let t2: Vec<str> = [
         "manifest", "save", "craft", "layout", "mesh", "content", "combat", "ai", "net",
@@ -1959,7 +1960,7 @@ test "cli_check_package_tier_all_and_no_override" {
     let t5: Vec<str> = ["agent", "kit_studio", "kit_vanilla", "cli"]
     let t6: Vec<str> = ["vitals", "optic", "probe", "siphon", "ember", "showcase"]
     let t7: Vec<str> = ["runtime"]
-    assert t0.len() + t1.len() + t2.len() + t3.len() + t4.len() + t5.len() + t6.len() + t7.len() == 67u64
+    assert t0.len() + t1.len() + t2.len() + t3.len() + t4.len() + t5.len() + t6.len() + t7.len() == 68u64
 
     let i: u64 = 0u64
     while i < t0.len() { assert package_tier(t0[i], false) == .Some(0u32); i += 1u64 }

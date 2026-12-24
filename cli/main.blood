@@ -402,6 +402,7 @@ test "cli_dag_check_repo_tier_table" {
     assert package_tier("zip", false) == .Some(1u32)
     assert package_tier("bcfg", false) == .Some(1u32)
     assert package_tier("gl_api", false) == .Some(1u32)
+    assert package_tier("rhi", false) == .Some(1u32)
     assert package_tier("diag", false) == .Some(2u32)
     assert package_tier("launcher", false) == .Some(2u32)
     assert package_tier("video", false) == .Some(2u32)

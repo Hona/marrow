@@ -6,6 +6,7 @@ Workspace {
         "packages/game/component",
         "packages/engine/world_mirror",
         "packages/engine/gl_api",
+        "packages/engine/rhi",
         "packages/core/glsl",
         "packages/core/patch",
         "packages/core/abi_vtable",

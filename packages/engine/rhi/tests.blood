@@ -1,0 +1,267 @@
+// Unit, edge-case, and zero-allocation budget tests for `rhi`.
+
+priv fn rhi_test_valid_spv() -> [u8; 20] {
+    // Magic 0x07230203, version 1.3 (0x00010300), generator 0, bound 8, schema 0.
+    [
+        0x03u8, 0x02u8, 0x23u8, 0x07u8,
+        0x00u8, 0x03u8, 0x01u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x08u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+}
+
+priv fn rhi_test_unwrap_u64(r: Result<u64, RhiError>) -> u64 {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            0u64
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rhi_probe_zero_alloc() -> u32 {
+    let buf: [u8; 40] = [0u8; 40]
+    let d: DrawIndirectCmd = DrawIndirectCmd {
+        vertex_count: 6u32,
+        instance_count: 3u32,
+        first_vertex: 12u32,
+        first_instance: 2u32,
+    }
+    assert encode_draw_indirect(d, mut buf, 0u64)
+    assert decode_draw_indirect(buf, 0u64) == .Some(d)
+
+    let di: DrawIndexedIndirectCmd = DrawIndexedIndirectCmd {
+        index_count: 24u32,
+        instance_count: 1u32,
+        first_index: 6u32,
+        vertex_offset: -16i32,
+        first_instance: 0u32,
+    }
+    assert encode_draw_indexed_indirect(di, mut buf, 16u64)
+    assert decode_draw_indexed_indirect(buf, 16u64) == .Some(di)
+
+    let spv: [u8; 20] = rhi_test_valid_spv()
+    assert validate_spirv_header(spv) == .Ok(0x0001_0300u32)
+
+    let vk: DeviceFeatures = DeviceFeatures.vulkan_desktop()
+    let mask: u32 = vk.to_mask()
+    assert DeviceFeatures.from_mask(mask) == vk
+    assert is_aligned(512u64, 256u32) && !is_aligned(128u64, 256u32)
+    mask + format_block_size(.Rgba8Unorm) + index_type_bytes(.Int).to_u32()
+}
+
+test "rhi constants match Minecraft 26.4.1 Renderpearl" {
+    assert BUF_USAGE_MAP_READ == 1u32
+    assert BUF_USAGE_MAP_WRITE == 2u32
+    assert BUF_USAGE_HINT_CLIENT_STORAGE == 4u32
+    assert BUF_USAGE_COPY_DST == 8u32
+    assert BUF_USAGE_COPY_SRC == 16u32
+    assert BUF_USAGE_VERTEX == 32u32
+    assert BUF_USAGE_INDEX == 64u32
+    assert BUF_USAGE_UNIFORM == 128u32
+    assert BUF_USAGE_UNIFORM_TEXEL_BUFFER == 256u32
+    assert BUF_USAGE_INDIRECT_PARAMETERS == 512u32
+    assert BUF_USAGE_ALL == 1023u32
+
+    assert TEX_USAGE_COPY_DST == 1u32
+    assert TEX_USAGE_COPY_SRC == 2u32
+    assert TEX_USAGE_TEXTURE_BINDING == 4u32
+    assert TEX_USAGE_RENDER_ATTACHMENT == 8u32
+    assert TEX_USAGE_CUBEMAP_COMPATIBLE == 16u32
+    assert TEX_USAGE_ALL == 31u32
+
+    assert INDIRECT_DRAW_BYTES == 16u64
+    assert INDIRECT_INDEXED_DRAW_BYTES == 20u64
+    assert rhi_probe_zero_alloc() > 0u32
+}
+
+test "rhi format block sizes and aspects" {
+    assert format_block_size(.R8Unorm) == 1u32 && format_has_color(.R8Unorm)
+    assert format_block_size(.Rgba8Unorm) == 4u32 && format_has_color(.Rgba8Unorm)
+    assert format_block_size(.Rgba16Float) == 8u32 && format_has_color(.Rgba16Float)
+    assert format_block_size(.Rgba32Float) == 16u32 && format_has_color(.Rgba32Float)
+    assert format_block_size(.Rgb10A2Unorm) == 4u32 && format_has_color(.Rgb10A2Unorm)
+    assert format_block_size(.D16Unorm) == 2u32 && format_has_depth(.D16Unorm) && !format_has_stencil(.D16Unorm) && !format_has_color(.D16Unorm)
+    assert format_block_size(.D32Float) == 4u32 && format_has_depth(.D32Float) && !format_has_stencil(.D32Float)
+    assert format_block_size(.D24UnormS8Uint) == 4u32 && format_has_depth(.D24UnormS8Uint) && format_has_stencil(.D24UnormS8Uint)
+    assert format_block_size(.D32FloatS8Uint) == 8u32 && format_has_depth(.D32FloatS8Uint) && format_has_stencil(.D32FloatS8Uint)
+    assert format_block_size(.S8Uint) == 1u32 && !format_has_depth(.S8Uint) && format_has_stencil(.S8Uint) && !format_has_color(.S8Uint)
+}
+
+test "rhi device features round-trip across all 512 bitmasks" {
+    let m: u32 = 0u32
+    while m < 512u32 {
+        let f: DeviceFeatures = DeviceFeatures.from_mask(m)
+        assert f.to_mask() == m
+        m += 1u32
+    }
+    assert DeviceFeatures.none().to_mask() == 0u32
+    let mtl: DeviceFeatures = DeviceFeatures.metal_apple_silicon()
+    assert mtl.draw_indirect && !mtl.multi_draw_indirect && mtl.persistent_mapping
+}
+
+test "rhi indirect codecs and spirv header validation reject malformed inputs" {
+    let short_buf: [u8; 15] = [0u8; 15]
+    let d: DrawIndirectCmd = DrawIndirectCmd { vertex_count: 1u32, instance_count: 1u32, first_vertex: 0u32, first_instance: 0u32 }
+    assert !encode_draw_indirect(d, mut short_buf, 0u64)
+    assert decode_draw_indirect(short_buf, 0u64) is .None
+    assert decode_draw_indexed_indirect(short_buf, std.u64.MAX) is .None
+
+    let spv: [u8; 20] = rhi_test_valid_spv()
+    assert validate_spirv_header(spv) == .Ok(0x0001_0300u32)
+    assert validate_spirv_header(spv[0u64..16u64]) is .Err(.InvalidSpirv)
+    let odd: [u8; 22] = [0u8; 22]
+    assert validate_spirv_header(odd) is .Err(.InvalidSpirv)
+
+    let bad_magic: [u8; 20] = rhi_test_valid_spv()
+    bad_magic[0u64] = 0xFFu8
+    assert validate_spirv_header(bad_magic) is .Err(.InvalidSpirv)
+
+    let zero_bound: [u8; 20] = rhi_test_valid_spv()
+    zero_bound[12u64] = 0u8
+    assert validate_spirv_header(zero_bound) is .Err(.InvalidSpirv)
+
+    let bad_schema: [u8; 20] = rhi_test_valid_spv()
+    bad_schema[16u64] = 1u8
+    assert validate_spirv_header(bad_schema) is .Err(.InvalidSpirv)
+}
+
+test "rhi mock buffer write copy overlap usage and oom validation" {
+    let s = mock_rhi_new()
+    defer mock_rhi_close(move s)
+    provide { MockGpuDispatch(s) } {
+        assert GpuDispatch.ready()
+        assert GpuDispatch.create_buffer(0u32, 64u64) is .Err(.InvalidArgument)
+        assert GpuDispatch.create_buffer(BUF_USAGE_VERTEX, 0u64) is .Err(.InvalidArgument)
+        assert GpuDispatch.create_buffer(1u32 << 20u32, 64u64) is .Err(.InvalidArgument)
+
+        mock_rhi_fail_next_alloc(s)
+        assert GpuDispatch.create_buffer(BUF_USAGE_VERTEX, 64u64) is .Err(.OutOfMemory)
+
+        let a: u64 = rhi_test_unwrap_u64(GpuDispatch.create_buffer(BUF_USAGE_COPY_SRC | BUF_USAGE_COPY_DST, 64u64))
+        let ro: u64 = rhi_test_unwrap_u64(GpuDispatch.create_buffer(BUF_USAGE_VERTEX, 64u64))
+        let data: [u8; 8] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8]
+
+        assert GpuDispatch.write_buffer(BufferSlice { buffer: ro, offset: 0u64, length: 8u64 }, data) is .Err(.MissingUsage)
+        assert GpuDispatch.write_buffer(BufferSlice { buffer: a, offset: 60u64, length: 8u64 }, data) is .Err(.OutOfBounds)
+        assert GpuDispatch.write_buffer(BufferSlice { buffer: a, offset: 0u64, length: 8u64 }, data) is .Ok(())
+
+        // Overlapping same-buffer copy fails loudly; disjoint same-buffer copy preserves bytes.
+        assert GpuDispatch.copy_buffer(
+            BufferSlice { buffer: a, offset: 0u64, length: 8u64 },
+            BufferSlice { buffer: a, offset: 4u64, length: 8u64 },
+        ) is .Err(.OverlappingCopy)
+        assert GpuDispatch.copy_buffer(
+            BufferSlice { buffer: a, offset: 0u64, length: 8u64 },
+            BufferSlice { buffer: a, offset: 16u64, length: 8u64 },
+        ) is .Ok(())
+        let got: Vec<u8> = mock_rhi_read_buffer(s, a, 16u64, 8u64)
+        assert got.len() == 8u64 && got[0u64] == 10u8 && got[7u64] == 80u8
+
+        assert GpuDispatch.destroy_buffer(a) is .Ok(())
+        assert GpuDispatch.destroy_buffer(a) is .Err(.InvalidHandle)
+        assert GpuDispatch.destroy_buffer(ro) is .Ok(())
+    }
+    assert mock_rhi_live_counts(s).is_empty()
+}
+
+test "rhi mock render pass lifecycle and metal vs vulkan feature gates" {
+    let s = mock_rhi_with_profile(.Metal, .Integrated, DeviceFeatures.metal_apple_silicon(), DeviceLimits.baseline())
+    defer mock_rhi_close(move s)
+    provide { MockGpuDispatch(s) } {
+        assert GpuDispatch.backend_kind() == .Metal
+        assert GpuDispatch.device_type() == .Integrated
+
+        let spv: [u8; 20] = rhi_test_valid_spv()
+        let vs: u64 = rhi_test_unwrap_u64(GpuDispatch.create_spv_module(.Vertex, spv))
+        let fs: u64 = rhi_test_unwrap_u64(GpuDispatch.create_spv_module(.Fragment, spv))
+
+        // Swapped shader stages fail loudly.
+        let bad_p: PipelineDesc = PipelineDesc {
+            vertex_shader: fs,
+            fragment_shader: vs,
+            topology: .Triangles,
+            polygon_mode: .Fill,
+            cull_back: true,
+            depth_test: true,
+            depth_write: true,
+            depth_compare: .LessThanOrEqual,
+            color_format: .Rgba8Unorm,
+            blend: BlendState.opaque(),
+            push_constant_bytes: 16u32,
+        }
+        assert GpuDispatch.compile_pipeline(bad_p) is .Err(.InvalidArgument)
+        bad_p.vertex_shader = vs
+        bad_p.fragment_shader = fs
+        let pipe: u64 = rhi_test_unwrap_u64(GpuDispatch.compile_pipeline(bad_p))
+
+        let col_tex: u64 = rhi_test_unwrap_u64(GpuDispatch.create_texture(TextureDesc {
+            usage: TEX_USAGE_RENDER_ATTACHMENT | TEX_USAGE_TEXTURE_BINDING | TEX_USAGE_COPY_DST,
+            format: .Rgba8Unorm,
+            width: 64u32,
+            height: 64u32,
+            depth_or_layers: 1u32,
+            mip_levels: 2u32,
+        }))
+        let col_view: u64 = rhi_test_unwrap_u64(GpuDispatch.create_texture_view(col_tex, 0u32, 1u32))
+        assert GpuDispatch.create_texture_view(col_tex, 1u32, 2u32) is .Err(.OutOfBounds)
+        let samp: u64 = rhi_test_unwrap_u64(GpuDispatch.create_sampler(SamplerDesc.nearest_clamp()))
+
+        let ubo: u64 = rhi_test_unwrap_u64(GpuDispatch.create_buffer(BUF_USAGE_UNIFORM | BUF_USAGE_COPY_DST, 1024u64))
+        let ibo: u64 = rhi_test_unwrap_u64(GpuDispatch.create_buffer(BUF_USAGE_INDEX | BUF_USAGE_COPY_DST, 256u64))
+        let ind: u64 = rhi_test_unwrap_u64(GpuDispatch.create_buffer(BUF_USAGE_INDIRECT_PARAMETERS | BUF_USAGE_COPY_DST, 64u64))
+
+        // Draw outside a render pass fails loudly.
+        assert GpuDispatch.draw(3u32, 1u32, 0u32, 0u32) is .Err(.NoActivePass)
+
+        let colors: [ColorAttachmentDesc; 1] = [ColorAttachmentDesc {
+            view: col_view,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_rgba: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        }]
+        let rp: RenderPassDesc = RenderPassDesc {
+            x: 0u32, y: 0u32, width: 64u32, height: 64u32, depth: DepthAttachmentDesc.none(),
+        }
+        assert GpuDispatch.begin_render_pass(rp, colors) is .Ok(())
+        assert GpuDispatch.begin_render_pass(rp, colors) is .Err(.PassActive)
+        assert GpuDispatch.submit() is .Err(.PassActive)
+
+        assert GpuDispatch.set_pipeline(pipe) is .Ok(())
+        // Unaligned uniform slice offset is rejected (min_uniform_offset_alignment = 256).
+        assert GpuDispatch.set_uniform_buffer(0u32, BufferSlice { buffer: ubo, offset: 64u64, length: 64u64 }) is .Err(.InvalidArgument)
+        assert GpuDispatch.set_uniform_buffer(0u32, BufferSlice { buffer: ubo, offset: 256u64, length: 64u64 }) is .Ok(())
+        assert GpuDispatch.set_uniform_texture(1u32, col_view, samp) is .Ok(())
+
+        let pc_ok: [u8; 16] = [0u8; 16]
+        let pc_big: [u8; 20] = [0u8; 20]
+        assert GpuDispatch.push_constants(pc_ok) is .Ok(())
+        assert GpuDispatch.push_constants(pc_big) is .Err(.OutOfBounds)
+
+        assert GpuDispatch.set_index_buffer(ibo, .Int) is .Ok(())
+        // Metal profile allows single-draw indirect (count == 1) and rejects multi-draw indirect (count > 1).
+        assert GpuDispatch.draw_indexed_indirect(BufferSlice { buffer: ind, offset: 0u64, length: 40u64 }, 1u32) is .Ok(())
+        assert GpuDispatch.draw_indexed_indirect(BufferSlice { buffer: ind, offset: 0u64, length: 40u64 }, 2u32) is .Err(.UnsupportedFeature)
+        assert GpuDispatch.end_render_pass() is .Ok(())
+
+        let fence: u64 = rhi_test_unwrap_u64(GpuDispatch.create_fence())
+        assert GpuDispatch.wait_fence(fence, 0u64) == .Ok(.Timeout)
+        assert GpuDispatch.submit() is .Ok(())
+        assert GpuDispatch.wait_fence(fence, 0u64) == .Ok(.Signaled)
+
+        assert GpuDispatch.destroy_fence(fence) is .Ok(())
+        assert GpuDispatch.destroy_buffer(ind) is .Ok(())
+        assert GpuDispatch.destroy_buffer(ibo) is .Ok(())
+        assert GpuDispatch.destroy_buffer(ubo) is .Ok(())
+        assert GpuDispatch.destroy_sampler(samp) is .Ok(())
+        assert GpuDispatch.destroy_texture_view(col_view) is .Ok(())
+        assert GpuDispatch.destroy_texture(col_tex) is .Ok(())
+        assert GpuDispatch.destroy_pipeline(pipe) is .Ok(())
+        assert GpuDispatch.destroy_spv_module(fs) is .Ok(())
+        assert GpuDispatch.destroy_spv_module(vs) is .Ok(())
+    }
+    assert mock_rhi_live_counts(s).is_empty()
+}
