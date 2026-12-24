@@ -1417,14 +1417,221 @@ public final class Mc264HooksTest {
                     + (handled ? "handled" : "unhandled"));
         }
     }
+    private static void testChunkIngestEncoderAndQueue() throws Exception {
+        FfmNativeBackend backend = new FfmNativeBackend();
+        ChunkIngestBridge.SectionEncoder enc = new ChunkIngestBridge.SectionEncoder();
+        ChunkIngestBridge.SectionRecord rec = ChunkIngestBridge.SectionRecord.preallocated();
+        short[] states = new short[ChunkIngestBridge.SECTION_VOLUME];
+        short[] unpacked = new short[ChunkIngestBridge.SECTION_VOLUME];
+
+        // uniformNibble checks.
+        byte[] nib = new byte[ChunkIngestBridge.LIGHT_ARRAY_BYTES];
+        check(ChunkIngestBridge.uniformNibble(nib, nib.length) == 0, "uniformNibble all-zero");
+        java.util.Arrays.fill(nib, (byte) 0xFF);
+        check(ChunkIngestBridge.uniformNibble(nib, nib.length) == 15, "uniformNibble all-15");
+        java.util.Arrays.fill(nib, (byte) 0x77);
+        check(ChunkIngestBridge.uniformNibble(nib, 128) == 7, "uniformNibble slice all-7");
+        nib[0] = (byte) 0x78;
+        check(ChunkIngestBridge.uniformNibble(nib, nib.length) == -1, "uniformNibble split nibble");
+        nib[0] = (byte) 0x77;
+        nib[2047] = (byte) 0x66;
+        check(ChunkIngestBridge.uniformNibble(nib, nib.length) == -1, "uniformNibble tail mismatch");
+        check(ChunkIngestBridge.uniformNibble(null, 0) == -1, "uniformNibble null");
+
+        // SectionEncoder round-trips across UNIFORM, INDIRECT (bpe 1..8), and DIRECT (bpe 16).
+        OffHeapRegion ring = ChunkIngestBridge.allocateRing(backend, 65536L);
+        byte[] sky = new byte[ChunkIngestBridge.LIGHT_ARRAY_BYTES];
+        byte[] blk = new byte[ChunkIngestBridge.LIGHT_ARRAY_BYTES];
+        int[] biomes = new int[ChunkIngestBridge.BIOME_COUNT];
+        for (int i = 0; i < sky.length; i++) {
+            sky[i] = (byte) ((i * 3) & 0xFF);
+            blk[i] = (byte) ((i * 5 + 1) & 0xFF);
+        }
+        for (int by = 0; by < 4; by++) {
+            for (int bz = 0; bz < 4; bz++) {
+                for (int bx = 0; bx < 4; bx++) {
+                    biomes[(by << 4) | (bz << 2) | bx] = 100 + by * 16 + bz * 4 + bx;
+                }
+            }
+        }
+
+        // Uniform high u16 state (0xFEDC) + uniform light fills + biomes.
+        java.util.Arrays.fill(states, (short) 0xFEDC);
+        check(enc.encodeAndWriteIfFits(ring, -1, 2, -4, -3, 1, false, states, 15, 3, null, null, biomes),
+            "encode uniform high u16");
+        check(ChunkIngestBridge.readSection(ring, rec), "read uniform high u16");
+        check(rec.opMode == ChunkIngestBridge.OP_UNIFORM && rec.bpe == 0, "uniform opMode/bpe");
+        check(rec.dim == -1 && rec.sx == 2 && rec.sy == -4 && rec.sz == -3, "uniform coords");
+        check(!rec.hasSkyArray() && rec.skyFill() == 15 && !rec.hasBlockArray() && rec.blockFill() == 3,
+            "uniform light fills");
+        check(rec.hasBiomes64() && java.util.Arrays.equals(rec.biomes, biomes), "uniform biomes round-trip");
+        check(ChunkIngestBridge.unpackStates(rec, unpacked) == ChunkIngestBridge.SECTION_VOLUME, "uniform non-air count");
+        check(java.util.Arrays.equals(states, unpacked), "uniform states round-trip");
+
+        // Indirect paletted across bpe boundaries (2->1, 3->2, 5->3, 16->4, 17->5, 256->8).
+        int[] palCounts = { 2, 3, 5, 16, 17, 256 };
+        int[] expectedBpe = { 1, 2, 3, 4, 5, 8 };
+        for (int c = 0; c < palCounts.length; c++) {
+            int n = palCounts[c];
+            for (int i = 0; i < states.length; i++) {
+                int p = i % n;
+                states[i] = (short) (p == 0 ? 0 : (0x8000 + p * 7));
+            }
+            check(enc.encodeAndWriteIfFits(ring, 0, c, 1, -c, 10 + c, c == 0, states, 0, 0, sky, blk, biomes),
+                "encode indirect n=" + n);
+            check(ChunkIngestBridge.readSection(ring, rec), "read indirect n=" + n);
+            check(rec.opMode == ChunkIngestBridge.OP_INDIRECT_PALETTED && rec.bpe == expectedBpe[c],
+                "indirect opMode/bpe n=" + n + " got bpe=" + rec.bpe);
+            check(rec.paletteLen == n && rec.isPlayerEdit() == (c == 0), "indirect paletteLen/playerEdit n=" + n);
+            check(rec.hasSkyArray() && java.util.Arrays.equals(rec.skyLight, sky), "indirect sky n=" + n);
+            check(rec.hasBlockArray() && java.util.Arrays.equals(rec.blockLight, blk), "indirect blk n=" + n);
+            ChunkIngestBridge.unpackStates(rec, unpacked);
+            check(java.util.Arrays.equals(states, unpacked), "indirect states round-trip n=" + n);
+        }
+
+        // Direct global (257 and 300 distinct states, including 0xFFFF).
+        for (int n : new int[] { 257, 300 }) {
+            for (int i = 0; i < states.length; i++) {
+                int p = i % n;
+                states[i] = (short) (p == n - 1 ? 0xFFFF : p * 13);
+            }
+            check(enc.encodeAndWriteIfFits(ring, 1, 0, 5, 0, 50 + n, true, states, 12, 0, null, blk, biomes),
+                "encode direct n=" + n);
+            check(ChunkIngestBridge.readSection(ring, rec), "read direct n=" + n);
+            check(rec.opMode == ChunkIngestBridge.OP_DIRECT_GLOBAL && rec.bpe == 16 && rec.longCount == 1024,
+                "direct opMode/bpe/longCount n=" + n);
+            ChunkIngestBridge.unpackStates(rec, unpacked);
+            check(java.util.Arrays.equals(states, unpacked), "direct states round-trip n=" + n);
+        }
+        check(ChunkIngestBridge.dropped(ring) == 0L, "zero drops on encoder round-trips");
+
+        // hasSpace wrap-around and full-ring backpressure without incrementing dropped.
+        // A uniform record without optional arrays is 32 + 8 = 40 bytes.
+        OffHeapRegion tiny = ChunkIngestBridge.allocateRing(backend, 128L);
+        check(!ChunkIngestBridge.hasSpace(tiny, 136), "hasSpace rejects record larger than cap");
+        check(ChunkIngestBridge.hasSpace(tiny, 40), "hasSpace empty ring");
+        ChunkIngestQueue q = new ChunkIngestQueue(64, 16);
+        check(q.enqueueColumnLoad(0, 3, 4, -2, 2), "enqueue 5-section column");
+        check(q.pendingSectionCount() == 5 && q.loadedColumnCount() == 1, "5 pending sections, 1 loaded column");
+        // Ignore out-of-range padding section and unknown column; deduplicate in-range section.
+        check(!q.enqueueSection(0, 3, -3, 4, false), "ignore below minSy");
+        check(!q.enqueueSection(0, 3, 3, 4, false), "ignore above maxSy");
+        check(!q.enqueueSection(0, 99, 0, 99, true), "ignore unloaded column");
+        check(q.enqueueSection(0, 3, 0, 4, false), "dedup bulk section");
+        check(q.pendingSectionCount() == 5, "dedup keeps count 5");
+        // Promote sy=2 to priority via playerEdit=true.
+        check(q.enqueueSection(0, 3, 2, 4, true), "promote priority section");
+        check(q.pendingSectionCount() == 5, "promotion keeps count 5");
+
+        ChunkIngestQueue.SectionWriter uniformWriter = (r, dim, sx, sy, sz, gen, edit) ->
+            enc.writeUniformIfFits(r, dim, sx, sy, sz, gen, edit, sy + 100, 15, 0, null, null, null)
+                ? ChunkIngestQueue.WriteOutcome.WRITTEN
+                : ChunkIngestQueue.WriteOutcome.RING_FULL;
+
+        // 128 B ring fits 3 x 40 B = 120 B; 4th section must stay queued with dropped == 0.
+        int w1 = q.drain(tiny, 16, 16, uniformWriter);
+        check(w1 == 3, "first drain wrote 3 of 5 sections, got " + w1);
+        check(q.pendingSectionCount() == 2, "2 sections remain queued after ring-full");
+        check(q.emittedColumnCount() == 1, "column marked emitted");
+        check(ChunkIngestBridge.dropped(tiny) == 0L, "ring-full backpressure does not increment dropped");
+
+        // Verify priority section sy=2 came out first with FLAG_PLAYER_EDIT, followed by -2, -1.
+        check(ChunkIngestBridge.readSection(tiny, rec) && rec.sy == 2 && rec.isPlayerEdit(), "priority sy=2 first");
+        check(ChunkIngestBridge.readSection(tiny, rec) && rec.sy == -2 && !rec.isPlayerEdit(), "bulk sy=-2 second");
+        check(ChunkIngestBridge.readSection(tiny, rec) && rec.sy == -1 && !rec.isPlayerEdit(), "bulk sy=-1 third");
+        check(!ChunkIngestBridge.readSection(tiny, rec), "tiny ring empty after 3 reads");
+
+        // Now head=120 (8 B tail left), so next 40 B record wraps to offset 0 and drains remaining 2 (sy=0, 1).
+        int w2 = q.drain(tiny, 16, 16, uniformWriter);
+        check(w2 == 2 && q.isIdle(), "second drain writes remaining 2 sections across wrap");
+        check(ChunkIngestBridge.readSection(tiny, rec) && rec.sy == 0, "wrapped sy=0");
+        check(ChunkIngestBridge.readSection(tiny, rec) && rec.sy == 1, "wrapped sy=1");
+        check(ChunkIngestBridge.dropped(tiny) == 0L, "zero drops across wrap");
+
+        // Unload before emit cancels pending sections without queueing OP_UNLOAD_COLUMN.
+        check(q.enqueueColumnLoad(0, 7, 8, 0, 1), "enqueue unemitted column");
+        q.enqueueColumnUnload(0, 7, 8);
+        check(q.pendingSectionCount() == 0 && q.pendingUnloadCount() == 0, "unemitted unload emits nothing");
+
+        // Unload then reload an emitted column: OP_UNLOAD_COLUMN must drain strictly before new loads.
+        q.enqueueColumnUnload(0, 3, 4);
+        check(q.pendingUnloadCount() == 1 && q.emittedColumnCount() == 0, "emitted unload queued");
+        check(q.enqueueColumnLoad(0, 3, 4, 0, 0), "reload column before drain");
+        // Fill ring so unload cannot fit; verify load does not jump ahead of unload.
+        ChunkIngestBridge.resetRing(tiny);
+        check(enc.writeUniformIfFits(tiny, 0, 0, 0, 0, 1, false, 1, 0, 0, null, null, null), "fill 1");
+        check(enc.writeUniformIfFits(tiny, 0, 0, 0, 0, 2, false, 1, 0, 0, null, null, null), "fill 2");
+        check(enc.writeUniformIfFits(tiny, 0, 0, 0, 0, 3, false, 1, 0, 0, null, null, null), "fill 3");
+        check(q.drain(tiny, 16, 16, uniformWriter) == 0, "blocked unload prevents load from jumping ahead");
+        check(q.pendingUnloadCount() == 1 && q.pendingSectionCount() == 1, "both unload and load retained");
+        ChunkIngestBridge.resetRing(tiny);
+        check(q.drain(tiny, 16, 16, uniformWriter) == 2, "unload + reload both drained");
+        check(ChunkIngestBridge.readSection(tiny, rec)
+            && rec.opMode == ChunkIngestBridge.OP_UNLOAD_COLUMN && rec.sx == 3 && rec.sy == 0 && rec.sz == 4,
+            "OP_UNLOAD_COLUMN emitted before reload");
+        check(ChunkIngestBridge.readSection(tiny, rec)
+            && rec.opMode == ChunkIngestBridge.OP_UNIFORM && rec.sx == 3 && rec.sy == 0 && rec.sz == 4,
+            "reloaded section emitted after OP_UNLOAD_COLUMN");
+
+        // pruneColumns affects only the requested dimension.
+        ChunkIngestBridge.resetRing(tiny);
+        check(q.enqueueColumnLoad(-1, 1, 1, 0, 0), "enqueue nether column");
+        check(q.drain(tiny, 16, 16, uniformWriter) == 1, "drain nether column");
+        check(ChunkIngestBridge.readSection(tiny, rec) && rec.dim == -1, "read nether column");
+        check(q.pruneColumns(0, (cx, cz) -> false) == 1, "prune overworld column only");
+        check(q.loadedColumnCount() == 1 && q.pendingUnloadCount() == 1, "nether column kept, overworld unload queued");
+
+        // unloadAllTracked preserves existing pending unloads and adds remaining emitted columns.
+        check(q.enqueueColumnLoad(-1, 2, 2, 0, 1), "enqueue unemitted nether column");
+        q.unloadAllTracked();
+        check(q.loadedColumnCount() == 0 && q.emittedColumnCount() == 0
+            && q.pendingSectionCount() == 0 && q.pendingUnloadCount() == 2,
+            "unloadAllTracked clears pending loads and queues all emitted unloads");
+        ChunkIngestBridge.resetRing(tiny);
+        check(q.drainUnloadsOnly(tiny, 16) == 2 && q.isIdle(), "drainUnloadsOnly drains both unloads");
+
+        // Bounded overflow tracking and reset.
+        ChunkIngestQueue bounded = new ChunkIngestQueue(2, 1);
+        check(!bounded.enqueueColumnLoad(0, 0, 0, 0, 3), "bounded queue reports overflow");
+        check(bounded.pendingSectionCount() == 2 && bounded.overflowedSections() == 2L, "bounded queue cap enforced");
+        bounded.reset();
+        check(bounded.isIdle() && bounded.loadedColumnCount() == 0 && bounded.emittedColumnCount() == 0, "reset clears all");
+
+        // HostCoreRuntime publishes HF_MAIN_CHUNK_BUF_ADDR and reads queued records back.
+        Path tmp = Files.createTempDirectory("marrow-chunk-ingest-test-");
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            OffHeapRegion rtRing = rt.chunkIngestRing();
+            check(rt.hostFrame().loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR) == rtRing.address(),
+                "HF_MAIN_CHUNK_BUF_ADDR published");
+            q.enqueueColumnLoad(0, -1, 2, 4, 4);
+            check(q.drain(rtRing, 8, 8, uniformWriter) == 1, "drain into HostCoreRuntime ring");
+            check(rt.readChunkSection(rec) && rec.sx == -1 && rec.sy == 4 && rec.sz == 2,
+                "HostCoreRuntime.readChunkSection matches drained record");
+        } finally {
+            rt.shutdown();
+            Files.walk(tmp).sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (java.io.IOException ignored) {}
+            });
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 11, "expected 11 dedicated-server target classes, got " + serverTargets.size());
-        check(clientTargets.size() == 21, "expected 21 client target classes, got " + clientTargets.size());
+        check(serverTargets.size() == 14, "expected 14 dedicated-server target classes, got " + serverTargets.size());
+        check(clientTargets.size() == 26, "expected 26 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER, true), "server targets Player");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER, false), "client targets Player");
         check(HostCoreRuntime.EV_FLAG_ENTITY_INTERACT == (1 << 5), "EV_FLAG_ENTITY_INTERACT is bit 5");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LEVEL_CHUNK, true), "server targets LevelChunk");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_CHUNK_CACHE, true), "server targets ServerChunkCache");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHUNK_MAP, true), "server targets ChunkMap");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, false), "client targets ClientLevel");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, true), "dedicated server skips ClientLevel");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, false), "client targets ClientChunkCache");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, true), "dedicated server skips ClientChunkCache");
+        testChunkIngestEncoderAndQueue();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_MENU, false), "client targets AbstractContainerMenu");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_MENU, true), "dedicated server skips AbstractContainerMenu");
         check("marrow.menu_mirror_ring".equals(HostCoreRuntime.CFG_MENU_MIRROR_RING), "menu mirror config key");

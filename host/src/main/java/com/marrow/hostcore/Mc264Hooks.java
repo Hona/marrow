@@ -29,6 +29,11 @@ public final class Mc264Hooks {
     public static final String CLS_KEYBOARD = "net/minecraft/client/KeyboardHandler";
     public static final String CLS_MOUSE = "net/minecraft/client/MouseHandler";
     public static final String CLS_SERVER = "net/minecraft/server/MinecraftServer";
+    public static final String CLS_LEVEL_CHUNK = "net/minecraft/world/level/chunk/LevelChunk";
+    public static final String CLS_SERVER_CHUNK_CACHE = "net/minecraft/server/level/ServerChunkCache";
+    public static final String CLS_CHUNK_MAP = "net/minecraft/server/level/ChunkMap";
+    public static final String CLS_CLIENT_LEVEL = "net/minecraft/client/multiplayer/ClientLevel";
+    public static final String CLS_CLIENT_CHUNK_CACHE = "net/minecraft/client/multiplayer/ClientChunkCache";
     public static final String CLS_PLAYER_LIST = "net/minecraft/server/players/PlayerList";
     public static final String CLS_COMMANDS = "net/minecraft/commands/Commands";
     public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
@@ -51,14 +56,16 @@ public final class Mc264Hooks {
     public static final String DESC_PACK_REPO_INIT =
         "([Lnet/minecraft/server/packs/repository/RepositorySource;)V";
 
-    private static final Map<String, List<Hook>> COMMON_HOOKS = Map.of(
-        CLS_REGISTRY_BUILDER, List.of(
+    private static final Map<String, List<Hook>> COMMON_HOOKS = Map.ofEntries(
+        Map.entry(CLS_REGISTRY_BUILDER, List.of(
             Hook.beforeInvoke(
                 "bootStrap", "()V",
                 InvokeMatch.first(CLS_REGISTRY_BUILDER, "freeze", "()V"),
                 ADAPTER, "onBeforeRegistryFreeze", "()V")
-        ),
-        CLS_SERVER, List.of(
+        )),
+        Map.entry(CLS_SERVER, List.of(
+            Hook.head("loadLevel", "()V",
+                ADAPTER, "onBeforeServerLoadLevel", "(Lnet/minecraft/server/MinecraftServer;)V", Arg.THIS),
             Hook.tail("loadLevel", "()V",
                 ADAPTER, "onServerLoadLevel", "(Lnet/minecraft/server/MinecraftServer;)V", Arg.THIS),
             Hook.tail("tickServer", "(Ljava/util/function/BooleanSupplier;)V",
@@ -67,15 +74,44 @@ public final class Mc264Hooks {
                 ADAPTER, "onServerSave", "(Lnet/minecraft/server/MinecraftServer;)V", Arg.THIS),
             Hook.head("stopServer", "()V",
                 ADAPTER, "onServerStop", "(Lnet/minecraft/server/MinecraftServer;)V", Arg.THIS)
-        ),
-        CLS_COMMANDS, List.of(
+        )),
+        Map.entry(CLS_LEVEL_CHUNK, List.of(
+            Hook.tail("setLoaded", "(Z)V",
+                ADAPTER, "onLevelChunkSetLoaded", "(Lnet/minecraft/world/level/chunk/LevelChunk;Z)V",
+                Arg.THIS, Arg.iload(1)),
+            // Fire after markUnsaved so no-op setBlockState calls (air->air or identical state) are skipped.
+            Hook.afterInvoke(
+                "setBlockState",
+                "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Lnet/minecraft/world/level/block/state/BlockState;",
+                InvokeMatch.first(CLS_LEVEL_CHUNK, "markUnsaved", "()V"),
+                ADAPTER, "onLevelChunkBlockChanged",
+                "(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/core/BlockPos;)V",
+                Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_SERVER_CHUNK_CACHE, List.of(
+            Hook.tail(
+                "onLightUpdate",
+                "(Lnet/minecraft/world/level/LightLayer;Lnet/minecraft/core/SectionPos;)V",
+                ADAPTER, "onServerLightUpdate",
+                "(Lnet/minecraft/server/level/ServerChunkCache;Lnet/minecraft/core/SectionPos;)V",
+                Arg.THIS, Arg.aload(2))
+        )),
+        Map.entry(CLS_CHUNK_MAP, List.of(
+            Hook.tail(
+                "resendBiomesForChunks",
+                "(Ljava/util/List;)V",
+                ADAPTER, "onServerBiomesChanged",
+                "(Ljava/util/List;)V",
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_COMMANDS, List.of(
             Hook.headVeto(
                 "performPrefixedCommand", "(Lnet/minecraft/commands/CommandSourceStack;Ljava/lang/String;)V",
                 ADAPTER, "onCommand",
                 "(Lnet/minecraft/commands/CommandSourceStack;Ljava/lang/String;)Z",
                 Arg.aload(1), Arg.aload(2))
-        ),
-        CLS_LIVING_ENTITY, List.of(
+        )),
+        Map.entry(CLS_LIVING_ENTITY, List.of(
             Hook.redirectInvoke(
                 "<init>",
                 "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V",
@@ -91,15 +127,15 @@ public final class Mc264Hooks {
                 ADAPTER, "onLivingHurt",
                 "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
                 Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3))
-        ),
-        CLS_PLAYER, List.of(
+        )),
+        Map.entry(CLS_PLAYER, List.of(
             Hook.headVeto(
                 "wantsToStopRiding", "()Z",
                 ADAPTER, "shouldPreventSneakDismount",
                 "(Lnet/minecraft/world/entity/player/Player;)Z",
                 Arg.THIS)
-        ),
-        CLS_DEFAULT_ATTRIBUTES, List.of(
+        )),
+        Map.entry(CLS_DEFAULT_ATTRIBUTES, List.of(
             Hook.headVeto(
                 "hasSupplier",
                 "(Lnet/minecraft/world/entity/EntityType;)Z",
@@ -107,28 +143,28 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/entity/EntityType;)Z",
                 false, true,
                 Arg.aload(0))
-        ),
-        CLS_CLIENTBOUND_CUSTOM_PAYLOAD, List.of(
+        )),
+        Map.entry(CLS_CLIENTBOUND_CUSTOM_PAYLOAD, List.of(
             Hook.redirectInvoke(
                 "<clinit>", "()V",
                 InvokeMatch.all(CLS_CUSTOM_PACKET_PAYLOAD, "codec", DESC_PAYLOAD_CODEC),
                 ADAPTER, "wrapPayloadCodec", DESC_PAYLOAD_CODEC)
-        ),
-        CLS_SERVERBOUND_CUSTOM_PAYLOAD, List.of(
+        )),
+        Map.entry(CLS_SERVERBOUND_CUSTOM_PAYLOAD, List.of(
             Hook.redirectInvoke(
                 "<clinit>", "()V",
                 InvokeMatch.all(CLS_CUSTOM_PACKET_PAYLOAD, "codec", DESC_PAYLOAD_CODEC),
                 ADAPTER, "wrapPayloadCodec", DESC_PAYLOAD_CODEC)
-        ),
-        CLS_SERVER_COMMON_NET, List.of(
+        )),
+        Map.entry(CLS_SERVER_COMMON_NET, List.of(
             Hook.headVeto(
                 "handleCustomPayload",
                 "(Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)V",
                 ADAPTER, "onServerCustomPayload",
                 "(Lnet/minecraft/server/network/ServerCommonPacketListenerImpl;Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)Z",
                 Arg.THIS, Arg.aload(1))
-        ),
-        CLS_PLAYER_LIST, List.of(
+        )),
+        Map.entry(CLS_PLAYER_LIST, List.of(
             Hook.tail(
                 "placeNewPlayer",
                 "(Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/network/CommonListenerCookie;)V",
@@ -141,27 +177,52 @@ public final class Mc264Hooks {
                 ADAPTER, "onPlayerLeave",
                 "(Lnet/minecraft/server/level/ServerPlayer;)V",
                 Arg.aload(1))
-        )
+        ))
     );
 
-    private static final Map<String, List<Hook>> CLIENT_HOOKS = Map.of(
-        CLS_MINECRAFT, List.of(
+    private static final Map<String, List<Hook>> CLIENT_HOOKS = Map.ofEntries(
+        Map.entry(CLS_MINECRAFT, List.of(
             Hook.tail("<init>", "(Lnet/minecraft/client/main/GameConfig;)V",
                 ADAPTER, "onClientInit", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS),
             Hook.tail("tick", "()V",
                 ADAPTER, "onClientTick", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS),
+            Hook.tail("updateLevelInEngines", "(Lnet/minecraft/client/multiplayer/ClientLevel;Z)V",
+                ADAPTER, "onClientLevelChanged",
+                "(Lnet/minecraft/client/Minecraft;Lnet/minecraft/client/multiplayer/ClientLevel;)V",
+                Arg.THIS, Arg.aload(1)),
             Hook.head("close", "()V",
                 ADAPTER, "onClientClose", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS)
-        ),
-        CLS_CAMERA, List.of(
+        )),
+        Map.entry(CLS_CLIENT_LEVEL, List.of(
+            Hook.tail("onChunkLoaded", "(Lnet/minecraft/world/level/ChunkPos;)V",
+                ADAPTER, "onClientChunkLoaded",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/minecraft/world/level/ChunkPos;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tail("unload", "(Lnet/minecraft/world/level/chunk/LevelChunk;)V",
+                ADAPTER, "onClientChunkUnloaded",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/minecraft/world/level/chunk/LevelChunk;)V",
+                Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_CLIENT_CHUNK_CACHE, List.of(
+            Hook.tail("onLightUpdate",
+                "(Lnet/minecraft/world/level/LightLayer;Lnet/minecraft/core/SectionPos;)V",
+                ADAPTER, "onClientLightUpdate",
+                "(Lnet/minecraft/client/multiplayer/ClientChunkCache;Lnet/minecraft/core/SectionPos;)V",
+                Arg.THIS, Arg.aload(2)),
+            Hook.tail("updateViewRadius", "(I)V",
+                ADAPTER, "onClientViewRadiusChanged",
+                "(Lnet/minecraft/client/multiplayer/ClientChunkCache;)V",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_CAMERA, List.of(
             Hook.tail(
                 "extractRenderState",
                 "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/DeltaTracker;)V",
                 ADAPTER, "onCameraExtract",
                 "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V",
                 Arg.aload(1))
-        ),
-        CLS_GAME_RENDERER, List.of(
+        )),
+        Map.entry(CLS_GAME_RENDERER, List.of(
             Hook.head("render", "()V", ADAPTER, "onFrameBegin", "()V"),
             // Fire right after LevelRenderer.render and BEFORE render3dHud clears the world depth buffer for the hand.
             Hook.afterInvoke(
@@ -172,21 +233,21 @@ public final class Mc264Hooks {
                     "(Lcom/mojang/blaze3d/resource/GraphicsResourceAllocator;ZLnet/minecraft/client/renderer/state/level/CameraRenderState;Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;Z)V"),
                 ADAPTER, "onWorldPost", "()V"),
             Hook.tail("render", "()V", ADAPTER, "onFrameEnd", "()V")
-        ),
-        CLS_GUI, List.of(
+        )),
+        Map.entry(CLS_GUI, List.of(
             Hook.tail("extractRenderState", "(Lnet/minecraft/client/DeltaTracker;ZZ)V",
                 ADAPTER, "onGuiExtract", "(Lnet/minecraft/client/gui/Gui;ZZ)V",
                 Arg.THIS, Arg.iload(2), Arg.iload(3))
-        ),
-        CLS_KEYBOARD, List.of(
+        )),
+        Map.entry(CLS_KEYBOARD, List.of(
             Hook.headVeto("keyPress", "(JILnet/minecraft/client/input/KeyEvent;)V",
                 ADAPTER, "onKeyPress", "(JILnet/minecraft/client/input/KeyEvent;)Z",
                 Arg.lload(1), Arg.iload(3), Arg.aload(4)),
             Hook.headVeto("charTyped", "(JLnet/minecraft/client/input/CharacterEvent;)V",
                 ADAPTER, "onCharTyped", "(JLnet/minecraft/client/input/CharacterEvent;)Z",
                 Arg.lload(1), Arg.aload(3))
-        ),
-        CLS_MOUSE, List.of(
+        )),
+        Map.entry(CLS_MOUSE, List.of(
             Hook.headVeto("onButton", "(JLnet/minecraft/client/input/MouseButtonInfo;I)V",
                 ADAPTER, "onMouseButton", "(JLnet/minecraft/client/input/MouseButtonInfo;I)Z",
                 Arg.lload(1), Arg.aload(3), Arg.iload(4)),
@@ -196,24 +257,24 @@ public final class Mc264Hooks {
             Hook.head("onMove", "(JDDDD)V",
                 ADAPTER, "onMouseMove", "(JDDDD)V",
                 Arg.lload(1), Arg.dload(3), Arg.dload(5), Arg.dload(7), Arg.dload(9))
-        ),
-        CLS_CLIENT_COMMON_NET, List.of(
+        )),
+        Map.entry(CLS_CLIENT_COMMON_NET, List.of(
             Hook.headVeto(
                 "handleCustomPayload",
                 "(Lnet/minecraft/network/protocol/common/ClientboundCustomPayloadPacket;)V",
                 ADAPTER, "onClientCustomPayload",
                 "(Lnet/minecraft/client/multiplayer/ClientCommonPacketListenerImpl;Lnet/minecraft/network/protocol/common/ClientboundCustomPayloadPacket;)Z",
                 Arg.THIS, Arg.aload(1))
-        ),
-        CLS_ENTITY_RENDERERS, List.of(
+        )),
+        Map.entry(CLS_ENTITY_RENDERERS, List.of(
             Hook.tail(
                 "bootstrap",
                 "(Lnet/minecraft/core/WritableRegistry;)V",
                 ADAPTER, "onRegisterEntityRenderers",
                 "(Lnet/minecraft/core/WritableRegistry;)V",
                 Arg.aload(0))
-        ),
-        CLS_WINDOW, List.of(
+        )),
+        Map.entry(CLS_WINDOW, List.of(
             Hook.head(
                 "createWindow",
                 "(Lcom/mojang/renderpearl/api/device/GpuBackend;IILjava/lang/String;)J",
@@ -221,15 +282,15 @@ public final class Mc264Hooks {
             Hook.head(
                 "show", "()V",
                 ADAPTER, "onBeforeWindowShow", "()V")
-        ),
-        CLS_ABSTRACT_CONTAINER_MENU, List.of(
+        )),
+        Map.entry(CLS_ABSTRACT_CONTAINER_MENU, List.of(
             Hook.tail(
                 "addDataSlot",
                 "(Lnet/minecraft/world/inventory/DataSlot;)Lnet/minecraft/world/inventory/DataSlot;",
                 ADAPTER, "onMenuAddDataSlot",
                 "(Lnet/minecraft/world/inventory/AbstractContainerMenu;Lnet/minecraft/world/inventory/DataSlot;)V",
                 Arg.THIS, Arg.aload(1))
-        )
+        ))
     );
 
     private static final Set<String> SERVER_TARGETS;

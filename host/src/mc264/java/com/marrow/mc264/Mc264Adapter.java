@@ -1,5 +1,7 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.ChunkIngestBridge;
+import com.marrow.hostcore.ChunkIngestQueue;
 import com.marrow.hostcore.ClientText;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.ContainerTransfer;
@@ -40,6 +42,7 @@ import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonInfo;
+import net.minecraft.client.multiplayer.ClientChunkCache;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -56,6 +59,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.Registry;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.WritableRegistry;
 import net.minecraft.core.particles.ColorParticleOption;
 import net.minecraft.core.particles.DustParticleOptions;
@@ -81,6 +85,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.util.StringUtil;
+import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
@@ -118,9 +123,18 @@ import net.minecraft.world.item.Rarity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.DataLayer;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.lighting.LayerLightEventListener;
+import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -250,6 +264,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private float pendingTurnDpitch;
     private final java.util.concurrent.ConcurrentHashMap<java.util.UUID, Long> pendingHandshakes =
         new java.util.concurrent.ConcurrentHashMap<>();
+    private final ChunkIngestQueue chunkIngestQueue = new ChunkIngestQueue();
+    // Scratch buffers below are only accessed inside chunkIngestQueue.drain (serialized by its drainLock).
+    private final ChunkIngestBridge.SectionEncoder chunkEncoder = new ChunkIngestBridge.SectionEncoder();
+    private final short[] chunkStatesScratch = new short[ChunkIngestBridge.SECTION_VOLUME];
+    private final byte[] chunkSkyScratch = new byte[ChunkIngestBridge.LIGHT_ARRAY_BYTES];
+    private final int[] chunkBiomesScratch = new int[ChunkIngestBridge.BIOME_COUNT];
+    private volatile ClientLevel lastClientLevel;
+    private volatile boolean warnedChunkStateOverflow;
+    private volatile boolean warnedChunkQueueOverflow;
 
     public Mc264Adapter(HostCoreRuntime runtime) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
@@ -2583,6 +2606,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         ad.syncLogicalInput(mc);
+        if (ad.isClientChunkOwner()) {
+            if (mc.level != null) {
+                ad.drainClientChunkIngest(mc.level);
+            } else if (ad.chunkIngestQueue.pendingUnloadCount() > 0) {
+                ad.drainChunkUnloadsOnly();
+            }
+        }
         int out = ad.runtime.onClientTick(mc, HostAbi.MC_26_4_1);
         if (((out | ad.runtime.lastOutFlags()) & HostAbi.OUT_QUIT) != 0) {
             mc.stop();
@@ -2880,6 +2910,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.releaseModHolds(mc, false);
         ad.desiredModHoldMask = 0;
         ad.syncTextInput(mc, false);
+        ad.chunkIngestQueue.reset();
+        ad.lastClientLevel = null;
         ad.worldBridge.close();
         ad.runtime.shutdown();
     }
@@ -3043,6 +3075,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    public static void onBeforeServerLoadLevel(MinecraftServer srv) {
+        Mc264Adapter ad = active;
+        if (ad == null) {
+            return;
+        }
+        ad.server = srv;
+        ad.chunkIngestQueue.reset();
+        ad.runtime.onBeforeWorldLoad();
+    }
+
     public static void onServerLoadLevel(MinecraftServer srv) {
         Mc264Adapter ad = active;
         if (ad == null) {
@@ -3053,6 +3095,406 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.damageTypeByHash = null;
         Path worldDir = srv.getWorldPath(LevelResource.ROOT);
         ad.runtime.onWorldLoad(worldDir);
+    }
+
+    /**
+     * Returns {@code true} when the client thread owns {@code ChunkIngestRing} (remote server
+     * connection with no integrated server in this JVM). In singleplayer and on dedicated servers,
+     * the server thread owns the ring to avoid duplicate conflicting writes.
+     */
+    private boolean isClientChunkOwner() {
+        if (runtime.isDedicatedServer() || this.server != null) {
+            return false;
+        }
+        Minecraft mc = this.client;
+        return mc != null && !mc.isLocalServer() && !mc.hasSingleplayerServer();
+    }
+
+    private void warnIfChunkQueueOverflowed() {
+        if (!warnedChunkQueueOverflow
+            && (chunkIngestQueue.overflowedSections() > 0L || chunkIngestQueue.overflowedUnloads() > 0L)) {
+            warnedChunkQueueOverflow = true;
+            runtime.diagnostics().warn(
+                "CHUNK_INGEST_QUEUE_FULL",
+                "ChunkIngestQueue reached its pending bound (sections="
+                    + chunkIngestQueue.overflowedSections()
+                    + ", unloads=" + chunkIngestQueue.overflowedUnloads() + ")"
+            );
+        }
+    }
+
+    public static void onLevelChunkSetLoaded(LevelChunk chunk, boolean loaded) {
+        Mc264Adapter ad = active;
+        if (ad == null || chunk == null || chunk.isEmpty()) {
+            return;
+        }
+        Level level = chunk.getLevel();
+        if (level == null || level.isClientSide()) {
+            return;
+        }
+        ChunkPos pos = chunk.getPos();
+        int dim = dimensionId(level);
+        if (loaded) {
+            if (!ad.chunkIngestQueue.enqueueColumnLoad(
+                dim, pos.x(), pos.z(), chunk.getMinSectionY(), chunk.getMaxSectionY()
+            )) {
+                ad.warnIfChunkQueueOverflowed();
+            }
+        } else {
+            ad.chunkIngestQueue.enqueueColumnUnload(dim, pos.x(), pos.z());
+            ad.warnIfChunkQueueOverflowed();
+        }
+    }
+
+    public static void onLevelChunkBlockChanged(LevelChunk chunk, BlockPos pos) {
+        Mc264Adapter ad = active;
+        if (ad == null || chunk == null || pos == null || chunk.isEmpty()) {
+            return;
+        }
+        Level level = chunk.getLevel();
+        if (level == null) {
+            return;
+        }
+        if (level.isClientSide() && !ad.isClientChunkOwner()) {
+            return;
+        }
+        ad.chunkIngestQueue.enqueueSection(
+            dimensionId(level),
+            pos.getX() >> 4,
+            pos.getY() >> 4,
+            pos.getZ() >> 4,
+            true
+        );
+        ad.warnIfChunkQueueOverflowed();
+    }
+
+    public static void onServerLightUpdate(ServerChunkCache cache, SectionPos pos) {
+        Mc264Adapter ad = active;
+        if (ad == null || cache == null || pos == null) {
+            return;
+        }
+        Level level = cache.getLevel();
+        if (level == null) {
+            return;
+        }
+        ad.chunkIngestQueue.enqueueSection(dimensionId(level), pos.x(), pos.y(), pos.z(), false);
+        ad.warnIfChunkQueueOverflowed();
+    }
+
+    public static void onServerBiomesChanged(List<? extends ChunkAccess> chunks) {
+        Mc264Adapter ad = active;
+        if (ad == null || chunks == null || chunks.isEmpty()) {
+            return;
+        }
+        for (ChunkAccess ca : chunks) {
+            if (ca instanceof LevelChunk lc && !lc.isEmpty()) {
+                Level level = lc.getLevel();
+                if (level != null && !level.isClientSide()) {
+                    ChunkPos pos = lc.getPos();
+                    ad.chunkIngestQueue.enqueueColumnLoad(
+                        dimensionId(level), pos.x(), pos.z(), lc.getMinSectionY(), lc.getMaxSectionY()
+                    );
+                }
+            }
+        }
+        ad.warnIfChunkQueueOverflowed();
+    }
+
+    public static void onClientLevelChanged(Minecraft mc, ClientLevel newLevel) {
+        Mc264Adapter ad = active;
+        if (ad == null || mc == null) {
+            return;
+        }
+        ad.client = mc;
+        ClientLevel prev = ad.lastClientLevel;
+        ad.lastClientLevel = newLevel;
+        if (newLevel == null) {
+            if (ad.isClientChunkOwner()
+                && (prev != null
+                    || ad.chunkIngestQueue.emittedColumnCount() > 0
+                    || ad.chunkIngestQueue.pendingUnloadCount() > 0)) {
+                ad.runtime.onDisconnect();
+                ad.chunkIngestQueue.unloadAllTracked();
+                ad.drainChunkUnloadsOnly();
+            }
+        } else if (newLevel != prev && ad.isClientChunkOwner()) {
+            ad.chunkIngestQueue.unloadAllTracked();
+            ad.drainChunkUnloadsOnly();
+        }
+    }
+
+    public static void onClientChunkLoaded(ClientLevel level, ChunkPos pos) {
+        Mc264Adapter ad = active;
+        if (ad == null || level == null || pos == null || !ad.isClientChunkOwner()) {
+            return;
+        }
+        if (!ad.chunkIngestQueue.enqueueColumnLoad(
+            dimensionId(level), pos.x(), pos.z(), level.getMinSectionY(), level.getMaxSectionY()
+        )) {
+            ad.warnIfChunkQueueOverflowed();
+        }
+    }
+
+    public static void onClientChunkUnloaded(ClientLevel level, LevelChunk chunk) {
+        Mc264Adapter ad = active;
+        if (ad == null || level == null || chunk == null || chunk.isEmpty() || !ad.isClientChunkOwner()) {
+            return;
+        }
+        ChunkPos pos = chunk.getPos();
+        ad.chunkIngestQueue.enqueueColumnUnload(dimensionId(level), pos.x(), pos.z());
+        ad.warnIfChunkQueueOverflowed();
+    }
+
+    public static void onClientLightUpdate(ClientChunkCache cache, SectionPos pos) {
+        Mc264Adapter ad = active;
+        if (ad == null || cache == null || pos == null || !ad.isClientChunkOwner()) {
+            return;
+        }
+        if (cache.getLevel() instanceof ClientLevel level) {
+            ad.chunkIngestQueue.enqueueSection(dimensionId(level), pos.x(), pos.y(), pos.z(), false);
+            ad.warnIfChunkQueueOverflowed();
+        }
+    }
+
+    public static void onClientViewRadiusChanged(ClientChunkCache cache) {
+        Mc264Adapter ad = active;
+        if (ad == null || cache == null || !ad.isClientChunkOwner()) {
+            return;
+        }
+        if (cache.getLevel() instanceof ClientLevel level) {
+            ad.chunkIngestQueue.pruneColumns(dimensionId(level), cache::hasChunk);
+            ad.warnIfChunkQueueOverflowed();
+        }
+    }
+
+    private OffHeapRegion chunkIngestRingForDrain(boolean allocate) {
+        if (!runtime.isInitialized() || runtime.isShutdown() || !runtime.backend().isBound()) {
+            return null;
+        }
+        return allocate ? runtime.chunkIngestRing() : runtime.chunkIngestRingIfAllocated();
+    }
+
+    private void drainChunkUnloadsOnly() {
+        if (chunkIngestQueue.pendingUnloadCount() == 0) {
+            return;
+        }
+        OffHeapRegion ring = chunkIngestRingForDrain(false);
+        if (ring == null) {
+            return;
+        }
+        chunkIngestQueue.drainUnloadsOnly(ring, ChunkIngestQueue.DEFAULT_MAX_UNLOADS_PER_DRAIN);
+    }
+
+    private void drainServerChunkIngest(MinecraftServer srv) {
+        if (srv == null || chunkIngestQueue.isIdle()) {
+            return;
+        }
+        if (runtime.activeHooksMask() == 0L) {
+            drainChunkUnloadsOnly();
+            return;
+        }
+        OffHeapRegion ring = chunkIngestRingForDrain(true);
+        if (ring == null) {
+            return;
+        }
+        chunkIngestQueue.drain(
+            ring,
+            ChunkIngestQueue.DEFAULT_MAX_UNLOADS_PER_DRAIN,
+            ChunkIngestQueue.DEFAULT_MAX_SECTIONS_PER_DRAIN,
+            (r, dim, sx, sy, sz, gen, playerEdit) -> {
+                ServerLevel level = levelForDim(dim);
+                if (level == null) {
+                    return ChunkIngestQueue.WriteOutcome.SKIP;
+                }
+                return writeLevelSection(r, level, dim, sx, sy, sz, gen, playerEdit);
+            }
+        );
+    }
+
+    private void drainClientChunkIngest(ClientLevel level) {
+        if (level == null || chunkIngestQueue.isIdle()) {
+            return;
+        }
+        if (runtime.activeHooksMask() == 0L) {
+            drainChunkUnloadsOnly();
+            return;
+        }
+        OffHeapRegion ring = chunkIngestRingForDrain(true);
+        if (ring == null) {
+            return;
+        }
+        int activeDim = dimensionId(level);
+        chunkIngestQueue.drain(
+            ring,
+            ChunkIngestQueue.DEFAULT_MAX_UNLOADS_PER_DRAIN,
+            ChunkIngestQueue.DEFAULT_MAX_SECTIONS_PER_DRAIN,
+            (r, dim, sx, sy, sz, gen, playerEdit) -> {
+                if (dim != activeDim) {
+                    return ChunkIngestQueue.WriteOutcome.SKIP;
+                }
+                return writeLevelSection(r, level, dim, sx, sy, sz, gen, playerEdit);
+            }
+        );
+    }
+
+    private ChunkIngestQueue.WriteOutcome writeLevelSection(
+        OffHeapRegion ring,
+        Level level,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        int generation,
+        boolean playerEdit
+    ) {
+        LevelChunk chunk = level.getChunkSource().getChunkNow(sx, sz);
+        if (chunk == null || chunk.isEmpty()) {
+            return ChunkIngestQueue.WriteOutcome.SKIP;
+        }
+        int secIdx = chunk.getSectionIndexFromSectionY(sy);
+        LevelChunkSection[] sections = chunk.getSections();
+        if (secIdx < 0 || secIdx >= sections.length) {
+            return ChunkIngestQueue.WriteOutcome.SKIP;
+        }
+        LevelChunkSection section = sections[secIdx];
+        if (section == null) {
+            return ChunkIngestQueue.WriteOutcome.SKIP;
+        }
+
+        // 1. Quart-cell biomes (4x4x4 in YZX order: (by << 4) | (bz << 2) | bx).
+        int[] biomes = null;
+        Registry<Biome> biomeReg = level.registryAccess().lookup(Registries.BIOME).orElse(null);
+        if (biomeReg != null) {
+            biomes = this.chunkBiomesScratch;
+            int bi = 0;
+            for (int by = 0; by < 4; by++) {
+                for (int bz = 0; bz < 4; bz++) {
+                    for (int bx = 0; bx < 4; bx++) {
+                        Holder<Biome> holder = section.getBiome(bx, by, bz);
+                        int id = (holder != null && holder.isBound()) ? biomeReg.getId(holder.value()) : -1;
+                        biomes[bi++] = id >= 0 ? id : 0;
+                    }
+                }
+            }
+        }
+
+        // 2. Sky and block light (2048-byte YZX nibble arrays, or uniform fill nibbles).
+        LevelLightEngine lightEngine = level.getLightEngine();
+        SectionPos sp = SectionPos.of(sx, sy, sz);
+        int skyFill = 0;
+        byte[] skyArr = null;
+        if (level.dimensionType().hasSkyLight()) {
+            LayerLightEventListener skyListener = lightEngine.getLayerListener(LightLayer.SKY);
+            DataLayer skyLayer = skyListener.getDataLayerData(sp);
+            if (skyLayer != null) {
+                if (skyLayer.isDefinitelyHomogenous()) {
+                    skyFill = skyLayer.get(0, 0, 0) & 0x0F;
+                } else {
+                    byte[] raw = skyLayer.getData();
+                    int uni = ChunkIngestBridge.uniformNibble(raw, ChunkIngestBridge.LIGHT_ARRAY_BYTES);
+                    if (uni >= 0) {
+                        skyFill = uni;
+                    } else {
+                        skyArr = raw;
+                    }
+                }
+            } else {
+                // Match SkyLightSectionStorage: sections without a DataLayer inherit the bottom
+                // (y = 0) slice of the nearest DataLayer above them, or 15 when none exists above.
+                int maxLightSy = lightEngine.getMaxLightSection();
+                DataLayer above = null;
+                for (int uy = sy + 1; uy <= maxLightSy; uy++) {
+                    DataLayer candidate = skyListener.getDataLayerData(SectionPos.of(sx, uy, sz));
+                    if (candidate != null) {
+                        above = candidate;
+                        break;
+                    }
+                }
+                if (above == null) {
+                    skyFill = 15;
+                } else if (above.isDefinitelyHomogenous()) {
+                    skyFill = above.get(0, 0, 0) & 0x0F;
+                } else {
+                    byte[] aboveRaw = above.getData();
+                    int uni = ChunkIngestBridge.uniformNibble(aboveRaw, DataLayer.LAYER_SIZE);
+                    if (uni >= 0) {
+                        skyFill = uni;
+                    } else {
+                        byte[] dst = this.chunkSkyScratch;
+                        for (int y = 0; y < 16; y++) {
+                            System.arraycopy(aboveRaw, 0, dst, y * DataLayer.LAYER_SIZE, DataLayer.LAYER_SIZE);
+                        }
+                        skyArr = dst;
+                    }
+                }
+            }
+        }
+
+        int blockFill = 0;
+        byte[] blockArr = null;
+        DataLayer blockLayer = lightEngine.getLayerListener(LightLayer.BLOCK).getDataLayerData(sp);
+        if (blockLayer != null) {
+            if (blockLayer.isDefinitelyHomogenous()) {
+                blockFill = blockLayer.get(0, 0, 0) & 0x0F;
+            } else {
+                byte[] raw = blockLayer.getData();
+                int uni = ChunkIngestBridge.uniformNibble(raw, ChunkIngestBridge.LIGHT_ARRAY_BYTES);
+                if (uni >= 0) {
+                    blockFill = uni;
+                } else {
+                    blockArr = raw;
+                }
+            }
+        }
+
+        // 3. Block states (global u16 Block.getId, with all isAir() variants mapped to 0 so
+        // cave_air and void_air never act as opaque blockers in WorldRead.raycast or sees_sky).
+        boolean ok;
+        if (section.hasOnlyAir()) {
+            ok = chunkEncoder.writeUniformIfFits(
+                ring, dim, sx, sy, sz, generation, playerEdit, 0,
+                skyFill, blockFill, skyArr, blockArr, biomes
+            );
+        } else {
+            PalettedContainer<BlockState> states = section.getStates();
+            short[] dst = this.chunkStatesScratch;
+            BlockState lastState = null;
+            short lastId = 0;
+            int idx = 0;
+            for (int y = 0; y < 16; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        BlockState st = states.get(x, y, z);
+                        if (st != lastState) {
+                            lastState = st;
+                            if (st == null || st.isAir()) {
+                                lastId = 0;
+                            } else {
+                                int rawId = Block.getId(st);
+                                if (rawId < 0 || rawId > ChunkIngestBridge.MAX_U16) {
+                                    if (!warnedChunkStateOverflow) {
+                                        warnedChunkStateOverflow = true;
+                                        runtime.diagnostics().warn(
+                                            "CHUNK_STATE_ID_OVERFLOW",
+                                            "BlockState ID " + rawId + " exceeds u16 ChunkIngestRing range; encoding as 0"
+                                        );
+                                    }
+                                    lastId = 0;
+                                } else {
+                                    lastId = (short) rawId;
+                                }
+                            }
+                        }
+                        dst[idx++] = lastId;
+                    }
+                }
+            }
+            ok = chunkEncoder.encodeAndWriteIfFits(
+                ring, dim, sx, sy, sz, generation, playerEdit, dst,
+                skyFill, blockFill, skyArr, blockArr, biomes
+            );
+        }
+        return ok ? ChunkIngestQueue.WriteOutcome.WRITTEN : ChunkIngestQueue.WriteOutcome.RING_FULL;
     }
 
     /**
@@ -3245,6 +3687,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (ad.runtime.activeHooksMask() != 0L) {
                 ad.streamEntityMirror(srv);
             }
+            ad.drainServerChunkIngest(srv);
         }
         ad.runtime.onServerTick(srv);
         if (ad.runtime.isInitialized()) {
@@ -3267,6 +3710,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.runtime.onWorldSave(srv != null ? srv.getWorldPath(LevelResource.ROOT) : null);
         ad.runtime.onServerStop();
+        ad.chunkIngestQueue.unloadAllTracked();
         ad.pendingHandshakes.clear();
         ad.transientToMcId.clear();
         ad.watchedRedstone.clear();

@@ -471,6 +471,53 @@ public final class ChunkIngestBridge {
         return ring.loadLongAcquire(RING_OFF_HEAD) == ring.loadLongAcquire(RING_OFF_TAIL);
     }
 
+    /**
+     * Returns {@code true} when the producer can currently append a contiguous 8-byte-aligned
+     * record of {@code totalBytes} (including any required wrap marker padding) without overflowing
+     * {@code ring}. Does not mutate cursors or increment {@link #RING_OFF_DROPPED}.
+     */
+    public static boolean hasSpace(OffHeapRegion ring, int totalBytes) {
+        long cap = readValidatedCapacity(ring);
+        if (totalBytes <= 0 || totalBytes > cap) {
+            return false;
+        }
+        long head = ring.getLong(RING_OFF_HEAD);
+        long tail = ring.loadLongAcquire(RING_OFF_TAIL);
+        if ((head & 7L) != 0L || (tail & 7L) != 0L) {
+            return false;
+        }
+        long used = head - tail;
+        if (Long.compareUnsigned(used, cap) > 0) {
+            return false;
+        }
+        long free = cap - used;
+        long wPos = head & (cap - 1L);
+        long tailRem = cap - wPos;
+        long advance = totalBytes > tailRem ? (tailRem + totalBytes) : totalBytes;
+        return Long.compareUnsigned(advance, free) <= 0;
+    }
+
+    /**
+     * Returns the repeated 4-bit nibble ({@code 0..15}) when every byte in {@code data[0..length)}
+     * has both nibbles equal to that value, or {@code -1} when {@code data} is non-uniform or empty.
+     */
+    public static int uniformNibble(byte[] data, int length) {
+        if (data == null || length <= 0 || length > data.length) {
+            return -1;
+        }
+        byte first = data[0];
+        int lo = first & 0x0F;
+        if (lo != ((first >>> 4) & 0x0F)) {
+            return -1;
+        }
+        for (int i = 1; i < length; i++) {
+            if (data[i] != first) {
+                return -1;
+            }
+        }
+        return lo;
+    }
+
     /** Rounds a non-negative byte count up to the next multiple of 8. */
     public static int align8(int bytes) {
         if (bytes < 0 || bytes > Integer.MAX_VALUE - 7) {
@@ -711,6 +758,204 @@ public final class ChunkIngestBridge {
             ring, OP_UNLOAD_COLUMN, 0, 0, dim, sx, 0, sz, generation,
             null, 0, null, 0, null, null, null
         );
+    }
+
+    /**
+     * Enqueues a 32-byte {@link #OP_UNLOAD_COLUMN} record if contiguous space is available,
+     * returning {@code false} without incrementing {@link #RING_OFF_DROPPED} when full.
+     */
+    public static boolean writeUnloadColumnIfFits(OffHeapRegion ring, int dim, int sx, int sz, int generation) {
+        if (!hasSpace(ring, RECORD_HEADER_BYTES)) {
+            return false;
+        }
+        return writeUnloadColumn(ring, dim, sx, sz, generation);
+    }
+
+    /**
+     * Reusable, zero-allocation section encoder that packs 4,096 unsigned 16-bit block-state IDs
+     * (in canonical {@code YZX} order) into {@link #OP_UNIFORM}, {@link #OP_INDIRECT_PALETTED}
+     * ({@code bpe = 1..8}), or {@link #OP_DIRECT_GLOBAL} ({@code bpe = 16}) and writes the record
+     * only when {@link #hasSpace(OffHeapRegion, int)} succeeds. Not thread-safe; callers must
+     * serialize access to both the encoder and the single-producer ring.
+     */
+    public static final class SectionEncoder {
+        private static final int HASH_SIZE = 512;
+        private static final int HASH_MASK = HASH_SIZE - 1;
+
+        private final short[] palette = new short[MAX_INDIRECT_PALETTE_LEN];
+        private final int[] hashTable = new int[HASH_SIZE];
+        private final byte[] indices = new byte[SECTION_VOLUME];
+        private final long[] longs = new long[DIRECT_LONG_COUNT];
+
+        /** Creates a preallocated reusable section encoder. */
+        public SectionEncoder() {}
+
+        /**
+         * Writes an {@link #OP_UNIFORM} section record if {@code ring} currently has contiguous
+         * space for it, without incrementing {@link #RING_OFF_DROPPED} when full.
+         */
+        public boolean writeUniformIfFits(
+            OffHeapRegion ring,
+            int dim,
+            int sx,
+            int sy,
+            int sz,
+            int generation,
+            boolean playerEdit,
+            int stateIdU16,
+            int skyFill,
+            int blockFill,
+            byte[] skyLight2048,
+            byte[] blockLight2048,
+            int[] biomes64
+        ) {
+            int flags = packFlags(
+                playerEdit,
+                skyLight2048 != null,
+                blockLight2048 != null,
+                skyFill,
+                blockFill,
+                biomes64 != null
+            );
+            int totalBytes = computeRecordBytes(OP_UNIFORM, 1, 0, flags);
+            if (!hasSpace(ring, totalBytes)) {
+                return false;
+            }
+            return writeUniform(
+                ring, dim, sx, sy, sz, generation, playerEdit, stateIdU16,
+                skyFill, blockFill, skyLight2048, blockLight2048, biomes64
+            );
+        }
+
+        /**
+         * Encodes {@code states4096} (4,096 unsigned {@code u16} state IDs ordered by
+         * {@code (y << 8) | (z << 4) | x}) and writes the canonical record into {@code ring} if
+         * contiguous space is available. Returns {@code false} without incrementing
+         * {@link #RING_OFF_DROPPED} when {@code ring} is full.
+         */
+        public boolean encodeAndWriteIfFits(
+            OffHeapRegion ring,
+            int dim,
+            int sx,
+            int sy,
+            int sz,
+            int generation,
+            boolean playerEdit,
+            short[] states4096,
+            int skyFill,
+            int blockFill,
+            byte[] skyLight2048,
+            byte[] blockLight2048,
+            int[] biomes64
+        ) {
+            if (states4096 == null || states4096.length < SECTION_VOLUME) {
+                throw new IllegalArgumentException("states4096 must have length >= " + SECTION_VOLUME);
+            }
+            int flags = packFlags(
+                playerEdit,
+                skyLight2048 != null,
+                blockLight2048 != null,
+                skyFill,
+                blockFill,
+                biomes64 != null
+            );
+
+            int[] ht = this.hashTable;
+            short[] pal = this.palette;
+            byte[] idxBuf = this.indices;
+            Arrays.fill(ht, -1);
+
+            int palLen = 0;
+            int lastState = -1;
+            int lastPalIdx = 0;
+            boolean direct = false;
+            for (int i = 0; i < SECTION_VOLUME; i++) {
+                int st = states4096[i] & MAX_U16;
+                if (st == lastState) {
+                    idxBuf[i] = (byte) lastPalIdx;
+                    continue;
+                }
+                int slot = (st * 0x9E3779B1) >>> 23;
+                int found = -1;
+                for (;;) {
+                    int entry = ht[slot];
+                    if (entry < 0) {
+                        break;
+                    }
+                    if ((entry >>> 8) == st) {
+                        found = entry & 0xFF;
+                        break;
+                    }
+                    slot = (slot + 1) & HASH_MASK;
+                }
+                if (found < 0) {
+                    if (palLen >= MAX_INDIRECT_PALETTE_LEN) {
+                        direct = true;
+                        break;
+                    }
+                    found = palLen++;
+                    pal[found] = (short) st;
+                    ht[slot] = (st << 8) | found;
+                }
+                idxBuf[i] = (byte) found;
+                lastState = st;
+                lastPalIdx = found;
+            }
+
+            if (!direct && palLen == 1) {
+                int totalBytes = computeRecordBytes(OP_UNIFORM, 1, 0, flags);
+                if (!hasSpace(ring, totalBytes)) {
+                    return false;
+                }
+                return writeUniform(
+                    ring, dim, sx, sy, sz, generation, playerEdit, pal[0] & MAX_U16,
+                    skyFill, blockFill, skyLight2048, blockLight2048, biomes64
+                );
+            }
+
+            long[] words = this.longs;
+            if (!direct) {
+                int bpe = 32 - Integer.numberOfLeadingZeros(palLen - 1);
+                int longCount = requiredLongCount(bpe);
+                int totalBytes = computeRecordBytes(OP_INDIRECT_PALETTED, palLen, longCount, flags);
+                if (!hasSpace(ring, totalBytes)) {
+                    return false;
+                }
+                int epl = 64 / bpe;
+                int idx = 0;
+                for (int wi = 0; wi < longCount; wi++) {
+                    long word = 0L;
+                    int shift = 0;
+                    for (int lane = 0; lane < epl && idx < SECTION_VOLUME; lane++) {
+                        word |= (idxBuf[idx++] & 0xFFL) << shift;
+                        shift += bpe;
+                    }
+                    words[wi] = word;
+                }
+                return writeSection(
+                    ring, OP_INDIRECT_PALETTED, bpe, flags, dim, sx, sy, sz, generation,
+                    pal, palLen, words, longCount, skyLight2048, blockLight2048, biomes64
+                );
+            }
+
+            int totalBytes = computeRecordBytes(OP_DIRECT_GLOBAL, 0, DIRECT_LONG_COUNT, flags);
+            if (!hasSpace(ring, totalBytes)) {
+                return false;
+            }
+            int idx = 0;
+            for (int wi = 0; wi < DIRECT_LONG_COUNT; wi++) {
+                long s0 = states4096[idx] & 0xFFFFL;
+                long s1 = states4096[idx + 1] & 0xFFFFL;
+                long s2 = states4096[idx + 2] & 0xFFFFL;
+                long s3 = states4096[idx + 3] & 0xFFFFL;
+                words[wi] = s0 | (s1 << 16) | (s2 << 32) | (s3 << 48);
+                idx += 4;
+            }
+            return writeSection(
+                ring, OP_DIRECT_GLOBAL, DIRECT_BPE_16, flags, dim, sx, sy, sz, generation,
+                null, 0, words, DIRECT_LONG_COUNT, skyLight2048, blockLight2048, biomes64
+            );
+        }
     }
 
     /**
