@@ -6846,7 +6846,7 @@ test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.Input = marrow.BmodInputLayer(vctx) } {
                 assert marrow.Input.key_just_pressed(65u32) && !marrow.Input.key_just_released(65u32)
-                assert marrow.Input.key_just_pressed(70u32) && !marrow.Input.key_just_released(70u32)
+                assert marrow.Input.key_just_pressed(70u32) && marrow.Input.key_just_released(70u32)
                 assert !marrow.Input.key_just_pressed(512u32) && !marrow.Input.key_just_released(512u32)
             }
         }

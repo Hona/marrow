@@ -1689,11 +1689,11 @@ test "sdk_v2_focus_clipboard_chat_and_key_edges" {
     }
     sim_tap_key(s, 70u32)
     provide { SimHost(s) } {
-        assert Input.key_just_pressed(70u32) && !Input.key_just_released(70u32)
+        assert Input.key_just_pressed(70u32) && Input.key_just_released(70u32)
     }
     sim_advance_frame(s)
     provide { SimHost(s) } {
-        assert !Input.key_just_pressed(70u32)
+        assert !Input.key_just_pressed(70u32) && !Input.key_just_released(70u32)
     }
 
     // Ui.set_focus promotion, frame clearing for unconsumed focus, and persistence once promoted.

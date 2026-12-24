@@ -3418,6 +3418,7 @@ priv fn sync_bridge_from_core(
     }
 
     b_sl21[0u64].raw_actions = core.raw_actions & wire.ACTION_VALID_MASK
+    b_sl21[0u64].tick_edges = !use_frame_taps
     b_sl21[0u64].actions_tapped = if use_frame_taps { core.actions_tapped_frame } else { core.actions_tapped_tick }
     b_sl21[0u64].view_yaw = core.view_yaw
     b_sl21[0u64].view_pitch = core.view_pitch
@@ -7824,6 +7825,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].has_view_angles = false
     b_sl62[0u64].last_sent_hold_mask = 0u32
     b_sl62[0u64].prev_keys_down = [0u64; 8]
+    b_sl62[0u64].prev_keys_tick = [0u64; 8]
+    b_sl62[0u64].prev_actions_tick = 0u32
     b_sl62[0u64].extra_content_packs.clear()
     b_sl62[0u64].clot_mtag_tables.clear()
     b_sl62[0u64].vanilla_mtag.clear()
@@ -8142,6 +8145,12 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         out_flags = out_flags | rt_apply_agent_mouse_mirror(mut core, frame_addr, mouse_suppressed, true)
         core.keys_tapped_tick = [0u64; 8]
         core.actions_tapped_tick = 0u32
+        if bh != 0u64 {
+            let b_te_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_te_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_te_bx)
+            rt_advance_bridge_tick_edges(mut b_te_sl[0u64])
+            rt_box_put<HostBridge>(bh, move b_te_bx)
+        }
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_TICK)
     } else if hook_bit == wire.HOOK_SERVER_TICK {
         let ran_srv: bool = false
@@ -8225,7 +8234,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         record_trace_span(mut core, t_start, t_srv_end, diag.TRACE_SLOT_HOST, diag.TRACE_KIND_TICK)
     } else if hook_bit == wire.HOOK_WORLD_RENDER_INSTANCED {
         maybe_init_gl(mut core, false)
-        sync_bridge_from_core(mut core, false, false, frame_addr)
+        sync_bridge_from_core(mut core, false, true, frame_addr)
         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
         let m_fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
@@ -8265,7 +8274,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             ev_ctx.hook_id = 41u16
             ev_ctx.flags = host_req_mask
             ev_ctx.dim = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
-            sync_bridge_from_core(mut core, false, false, frame_addr)
+            sync_bridge_from_core(mut core, false, true, frame_addr)
             rt_set_bridge_current_event(ev_ctx)
             out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
             rt_set_bridge_current_event(marrow.event_context_empty())
@@ -8368,7 +8377,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             }
             rt_box_put<ui.UiContext>(uh, move ctx_begin_bx68)
 
-            sync_bridge_from_core(mut core, false, false, frame_addr)
+            sync_bridge_from_core(mut core, false, true, frame_addr)
             if vmouse_active {
                 let b_vm_bx69: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
                 let b_vm_sl69: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_vm_bx69)
@@ -8585,7 +8594,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             }
         }
     } else if hook_bit == wire.HOOK_INPUT {
-        sync_bridge_from_core(mut core, false, false, frame_addr)
+        sync_bridge_from_core(mut core, false, true, frame_addr)
         let marrow_screen_before: bool = rt_bridge_marrow_screen_open()
         let bs_consumed: bool = false
         if !bs_consumed {
@@ -8616,7 +8625,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
 
     if !dyn_dispatched && has_subscribed_dyn_mods_with(core, hook_bit) {
         let is_srv: bool = rt_is_server_hook(hook_bit)
-        let use_frame_taps: bool = hook_bit == wire.HOOK_FRAME_BEGIN || hook_bit == wire.HOOK_FRAME_END
+        let use_frame_taps: bool = !is_srv && hook_bit != wire.HOOK_CLIENT_TICK
         sync_bridge_from_core(mut core, is_srv, use_frame_taps, frame_addr)
         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)

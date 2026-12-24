@@ -11145,6 +11145,113 @@ test "v123_rt_flush_interns_chunk_forces_frame_end_edges_and_blocked_world_load"
     }
 }
 
+@derive(Copy)
+priv struct KeyEdgeSeen {
+    pub hook: u64
+    pub pressed: u32
+    pub released: u32
+}
+
+/// Counts what the bridge answers for H in the hook that it is synced for.
+priv fn key_edge_count(sh: u64) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    let st: KeyEdgeSeen = std.hot.box_take<KeyEdgeSeen>(sh)
+    let b: HostBridge = rt_slot_take<HostBridge>(bh)
+    if rt_bridge_key_pressed(b, 72u32) { st.pressed += 1u32 }
+    if rt_bridge_key_released(b, 72u32) { st.released += 1u32 }
+    rt_slot_put<HostBridge>(bh, move b)
+    std.hot.box_put<KeyEdgeSeen>(sh, move st)
+}
+
+priv layer KeyEdgeDyn(sh: u64): LoaderDyn needs { RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st: KeyEdgeSeen = std.hot.box_take<KeyEdgeSeen>(sh)
+        let hook: u64 = st.hook
+        std.hot.box_put<KeyEdgeSeen>(sh, move st)
+        if a1 == hook { key_edge_count(sh) }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+/// Presses H for 14 frames while `ticks_per_4_frames` client ticks run every fourth frame, then taps it
+/// between two frames, and returns how often `hook` saw it go down and up.
+priv fn key_edge_run(hook: u64, ticks_per_4_frames: u32) -> (u32, u32) needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let ev_addr: u64 = RtC.mrt_alloc_zero(wire.EVENT_RING_BYTES)
+    let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+    defer RtC.mrt_free(ev_addr)
+    defer RtC.mrt_free(f_addr)
+    test_init_offheap_frame(f_addr, ev_addr, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+    rt_shutdown()
+    assert rt_init(f_addr, 0u64) == 0i32
+    defer rt_shutdown()
+
+    let sh: u64 = std.hot.box_new_shared<KeyEdgeSeen>(KeyEdgeSeen { hook: hook, pressed: 0u32, released: 0u32 })
+    let slot: u32 = BUILTIN_MOD_COUNT
+    let mask: u64 = wire.HOOK_CLIENT_TICK | wire.HOOK_INPUT | wire.HOOK_FRAME_BEGIN | wire.HOOK_WORLD_RENDER_INSTANCED
+        | wire.HOOK_WORLD_POST | wire.HOOK_HUD_2D | wire.HOOK_FRAME_END
+    let c: RuntimeCore = rt_slot_take<RuntimeCore>(RtC.mrt_slot_get(SLOT_CORE))
+    let b: HostBridge = rt_slot_take<HostBridge>(bridge_handle())
+    ensure_mod_meta_len(mut c, mut b, (slot + 1u32).to_u64())
+    c.mod_count = slot + 1u32
+    c.loader.slots[slot.to_u64()].active = true
+    c.loader.slots[slot.to_u64()].enabled = true
+    c.loader.slots[slot.to_u64()].quarantined = false
+    c.loader.slots[slot.to_u64()].dyn_slot = slot
+    c.loader.slots[slot.to_u64()].hooks_mask = mask
+    c.loader.active_hooks_mask = mask
+    b.mods[slot.to_u64()].id = "key_edges"
+    c.agent.mod_enabled[slot.to_u64()] = true
+    sync_mod_tables(mut c, mut b)
+    rt_slot_put<HostBridge>(bridge_handle(), move b)
+    rt_slot_put<RuntimeCore>(RtC.mrt_slot_get(SLOT_CORE), move c)
+
+    provide { KeyEdgeDyn(sh) } {
+        let frame: u32 = 0u32
+        while frame < 32u32 {
+            // the host hands over key events between two frames, one HOOK_INPUT for each
+            if frame == 5u32 || frame == 25u32 {
+                test_push_key_event(ev_addr, 72u32, 1i32)
+                let _down: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            }
+            if frame == 19u32 || frame == 25u32 {
+                test_push_key_event(ev_addr, 72u32, 0i32)
+                let _up: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            }
+            let t: u32 = 0u32
+            while frame % 4u32 == 0u32 && t < ticks_per_4_frames {
+                let _t: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+                t += 1u32
+            }
+            let _b: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_BEGIN)
+            let _i: u32 = rt_dispatch_inner(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+            let _p: u32 = rt_dispatch_inner(f_addr, wire.HOOK_WORLD_POST)
+            let _h: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            // the HUD hook runs outside this mock loader, so ask right after it
+            if hook == wire.HOOK_HUD_2D { key_edge_count(sh) }
+            let _e: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            frame += 1u32
+        }
+    }
+    let seen: KeyEdgeSeen = std.hot.box_take<KeyEdgeSeen>(sh)
+    (seen.pressed, seen.released)
+}
+
+test "key_edges_are_seen_once_per_frame_hook_and_once_per_client_tick" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let hooks: [u64; 6] = [wire.HOOK_FRAME_BEGIN, wire.HOOK_WORLD_RENDER_INSTANCED, wire.HOOK_WORLD_POST, wire.HOOK_HUD_2D, wire.HOOK_FRAME_END, wire.HOOK_CLIENT_TICK]
+        for hook in hooks {
+            // one tick every four frames, then three ticks in one slow frame: two presses, two releases
+            assert key_edge_run(hook, 1u32) == (2u32, 2u32)
+            assert key_edge_run(hook, 3u32) == (2u32, 2u32)
+        }
+    }
+}
 priv fn v142_terrain_pending_len() -> u64 needs { RtC } {
     let ah: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
     if ah == 0u64 {

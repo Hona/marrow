@@ -535,9 +535,9 @@ pub shareable service Input {
     fn typed_chars(mut out: [u32]) -> u32
     /// Returns the active modifier key bitmask (`MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER`).
     fn mods_mask() -> u8
-    /// Returns `true` on the frame key `key` transitioned from released to pressed (or was tapped).
+    /// Returns `true` once when key `key` goes down: in that frame for frame and HUD hooks, in the next tick for `.ClientTick`.
     fn key_just_pressed(_key: u32) -> bool
-    /// Returns `true` on the frame key `key` transitioned from pressed to released.
+    /// Returns `true` once when key `key` goes up, on the same terms as `key_just_pressed`. A quick tap reports both.
     fn key_just_released(_key: u32) -> bool
     /// Returns `true` when logical player `action` (`ACTION_*`) is effectively held down
     /// (physical bound key OR any active mod hold). Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
@@ -545,7 +545,7 @@ pub shareable service Input {
     /// Returns `true` only when the physical player is holding the key bound to logical `action`
     /// (`ACTION_*`), ignoring mod holds so mods can yield control. Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
     fn action_raw_down(action: u32) -> bool
-    /// Returns `true` on the frame or tick logical `action` (`ACTION_*`) transitioned from
+    /// Returns `true` once, on the frame or tick logical `action` (`ACTION_*`) transitioned from
     /// released to effectively pressed. Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
     fn action_just_pressed(action: u32) -> bool
     /// Returns the current local player view angles `(yaw, pitch)` in degrees.

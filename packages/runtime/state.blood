@@ -459,6 +459,12 @@ pub struct HostBridge {
     pub raw_actions: u32
     /// Bitmask of effective logical actions held during the previous frame (updated by `rt_advance_bridge_key_edges`).
     pub prev_actions_down: u32
+    /// `true` while a tick hook runs: edges then count from the previous `HOOK_CLIENT_TICK`, not the previous frame.
+    pub tick_edges: bool
+    /// 512-bit bitmap of keys held during the previous client tick (updated by `rt_advance_bridge_tick_edges`).
+    pub prev_keys_tick: [u64; 8]
+    /// Bitmask of effective logical actions held during the previous client tick.
+    pub prev_actions_tick: u32
     /// Bitmask of physical logical actions with a rising edge for the active hook (tick or frame).
     pub actions_tapped: u32
     /// Latest local player yaw in degrees published via `wire.EV_ACTION_STATE`.
@@ -1126,6 +1132,9 @@ pub fn HostBridge.new() -> HostBridge {
         prev_keys_down: [0u64; 8],
         raw_actions: 0u32,
         prev_actions_down: 0u32,
+        tick_edges: false,
+        prev_keys_tick: [0u64; 8],
+        prev_actions_tick: 0u32,
         actions_tapped: 0u32,
         view_yaw: 0.0f32,
         view_pitch: 0.0f32,
@@ -1598,6 +1607,28 @@ pub fn rt_advance_bridge_key_edges(mut b: HostBridge) {
 @budget(max_heap_allocs: 0)
 priv fn rt_bridge_has_marrow_screen(b: HostBridge) -> bool {
     b.marrow_screen_open || b.active_screen_id != 0u32
+}
+
+/// Remembers the keys and actions held in this client tick, so the next tick sees only what changed since.
+@budget(max_heap_allocs: 0)
+pub fn rt_advance_bridge_tick_edges(mut b: HostBridge) {
+    b.prev_keys_tick = b.keys_down
+    b.prev_actions_tick = rt_input_effective_actions(b)
+}
+
+/// Whether `key` went down since the previous frame, or since the previous tick in a tick hook.
+@budget(max_heap_allocs: 0)
+pub fn rt_bridge_key_pressed(b: HostBridge, key: u32) -> bool {
+    let was_down: bool = if b.tick_edges { bitmap_get(b.prev_keys_tick, key) } else { bitmap_get(b.prev_keys_down, key) }
+    bitmap_get(b.keys_tapped, key) || (bitmap_get(b.keys_down, key) && !was_down)
+}
+
+/// Whether `key` went up since the previous frame, or since the previous tick in a tick hook.
+/// A key that went down and up in between counts as well.
+@budget(max_heap_allocs: 0)
+pub fn rt_bridge_key_released(b: HostBridge, key: u32) -> bool {
+    let was_down: bool = if b.tick_edges { bitmap_get(b.prev_keys_tick, key) } else { bitmap_get(b.prev_keys_down, key) }
+    !bitmap_get(b.keys_down, key) && (was_down || bitmap_get(b.keys_tapped, key))
 }
 
 /// Returns the effective logical action bitmask (physical keys OR active mod holds,

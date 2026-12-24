@@ -775,6 +775,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     b_sl7[0u64].sim.interned_component_bytes = 0u64
     b_sl7[0u64].sim.vanilla_drops_suppressed = false
     b_sl7[0u64].prev_keys_down = [0u64; 8]
+    b_sl7[0u64].prev_keys_tick = [0u64; 8]
 }
 
 priv fn deactivate_fused_siblings_c_and_loader(mut ldr: BmodLoader, base_slot: u32) -> (u32, u32) needs { RtC } {
@@ -3974,8 +3975,7 @@ priv fn svc_dispatch_input(
         let .Some(key) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
         let b_bx30: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl30: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx30)
-        let pressed: bool = bitmap_get(b_sl30[0u64].keys_tapped, key)
-            || (bitmap_get(b_sl30[0u64].keys_down, key) && !bitmap_get(b_sl30[0u64].prev_keys_down, key))
+        let pressed: bool = rt_bridge_key_pressed(b_sl30[0u64], key)
         rt_box_put<HostBridge>(bh, move b_bx30)
         svc_reply_bool(out_ptr, out_cap, pressed)
     } else if op == marrow.OP_INPUT_KEY_JUST_RELEASED {
@@ -3983,7 +3983,7 @@ priv fn svc_dispatch_input(
         let .Some(key) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
         let b_bx31: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl31: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx31)
-        let released: bool = !bitmap_get(b_sl31[0u64].keys_down, key) && bitmap_get(b_sl31[0u64].prev_keys_down, key)
+        let released: bool = rt_bridge_key_released(b_sl31[0u64], key)
         rt_box_put<HostBridge>(bh, move b_bx31)
         svc_reply_bool(out_ptr, out_cap, released)
     } else if op == marrow.OP_INPUT_ACTION_DOWN {
@@ -4014,8 +4014,9 @@ priv fn svc_dispatch_input(
         let b_bx34: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl34: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx34)
         let eff: u32 = rt_input_effective_actions(b_sl34[0u64])
+        let was_down: u32 = if b_sl34[0u64].tick_edges { b_sl34[0u64].prev_actions_tick } else { b_sl34[0u64].prev_actions_down }
         let pressed: bool = (b_sl34[0u64].actions_tapped & bit) != 0u32
-            || ((eff & bit) != 0u32 && (b_sl34[0u64].prev_actions_down & bit) == 0u32)
+            || ((eff & bit) != 0u32 && (was_down & bit) == 0u32)
         rt_box_put<HostBridge>(bh, move b_bx34)
         svc_reply_bool(out_ptr, out_cap, pressed)
     } else if op == marrow.OP_INPUT_VIEW_ANGLES {
