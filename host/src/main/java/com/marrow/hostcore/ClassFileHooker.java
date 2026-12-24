@@ -12,6 +12,7 @@ import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.CodeTransform;
 import java.lang.classfile.FieldModel;
+import java.lang.classfile.Instruction;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.MethodTransform;
@@ -50,6 +51,7 @@ public final class ClassFileHooker {
         HEAD_OVERRIDE_REF,
         TAIL,
         TAIL_FILTER_RETURN,
+        FINALLY,
         BEFORE_INVOKE,
         AFTER_INVOKE,
         REDIRECT_INVOKE,
@@ -203,6 +205,9 @@ public final class ClassFileHooker {
             if (!needsMatch && match != null) {
                 throw new IllegalArgumentException(point + " does not accept an InvokeMatch");
             }
+            if (point == Point.FINALLY && !targetDesc.endsWith(")V")) {
+                throw new IllegalArgumentException("FINALLY hook target must return void: " + targetDesc);
+            }
         }
 
         public Hook asOptional() {
@@ -238,6 +243,18 @@ public final class ClassFileHooker {
         public static Hook tail(String methodName, String methodDesc,
                 String targetOwner, String targetName, String targetDesc, Arg... args) {
             return new Hook(methodName, methodDesc, Point.TAIL, targetOwner, targetName, targetDesc,
+                List.of(args), null, false, false, false);
+        }
+
+        /**
+         * Invokes a {@code void} static helper on every normal return and every uncaught exception
+         * leaving the original method body (after any {@code HEAD}/{@code HEAD_VETO} prologue).
+         * Skipped when {@code HEAD_VETO} or {@code HEAD_OVERRIDE_REF} returns early, and excluded
+         * from its own catch-all range so a throwing exit hook is never invoked twice.
+         */
+        public static Hook exit(String methodName, String methodDesc,
+                String targetOwner, String targetName, String targetDesc, Arg... args) {
+            return new Hook(methodName, methodDesc, Point.FINALLY, targetOwner, targetName, targetDesc,
                 List.of(args), null, false, false, false);
         }
 
@@ -426,6 +443,10 @@ public final class ClassFileHooker {
         private final int[] seenOrdinals;
         private final boolean[] matched;
         private final boolean[] anyChanged;
+        private final boolean hasFinally;
+        private final List<Label[]> finallyRanges;
+        private Label finallySegStart;
+        private boolean finallySegHasInsn;
 
         MethodHookTransform(
             MethodModel mm,
@@ -441,6 +462,37 @@ public final class ClassFileHooker {
             this.seenOrdinals = new int[indices.size()];
             this.matched = matched;
             this.anyChanged = anyChanged;
+            boolean fin = false;
+            for (int idx : indices) {
+                if (allHooks.get(idx).point() == Point.FINALLY) {
+                    fin = true;
+                    break;
+                }
+            }
+            this.hasFinally = fin;
+            this.finallyRanges = fin ? new ArrayList<>() : List.of();
+        }
+
+        private void closeFinallySegment(CodeBuilder cb) {
+            if (finallySegStart != null && finallySegHasInsn) {
+                Label segEnd = cb.newLabel();
+                cb.labelBinding(segEnd);
+                finallyRanges.add(new Label[] { finallySegStart, segEnd });
+            }
+            finallySegStart = null;
+            finallySegHasInsn = false;
+        }
+
+        private void emitFinallyHooks(CodeBuilder cb) {
+            for (int k = 0; k < indices.size(); k++) {
+                int idx = indices.get(k);
+                Hook h = allHooks.get(idx);
+                if (h.point() == Point.FINALLY) {
+                    emitCall(cb, h);
+                    matched[idx] = true;
+                    anyChanged[0] = true;
+                }
+            }
         }
 
         @Override
@@ -503,6 +555,13 @@ public final class ClassFileHooker {
                     default -> {}
                 }
             }
+            if (hasFinally) {
+                // Start the guarded body strictly after HEAD / HEAD_VETO / HEAD_OVERRIDE_REF so
+                // early veto returns (and prologue throws) do not trigger FINALLY hooks.
+                finallySegStart = cb.newLabel();
+                cb.labelBinding(finallySegStart);
+                finallySegHasInsn = false;
+            }
         }
 
         @Override
@@ -515,10 +574,25 @@ public final class ClassFileHooker {
                         emitCall(cb, h);
                         matched[idx] = true;
                         anyChanged[0] = true;
+                        if (hasFinally) {
+                            finallySegHasInsn = true;
+                        }
                     }
+                }
+                if (hasFinally) {
+                    closeFinallySegment(cb);
+                    emitFinallyHooks(cb);
+                    cb.with(el);
+                    finallySegStart = cb.newLabel();
+                    cb.labelBinding(finallySegStart);
+                    finallySegHasInsn = false;
+                    return;
                 }
                 cb.with(el);
                 return;
+            }
+            if (hasFinally && el instanceof Instruction) {
+                finallySegHasInsn = true;
             }
             if (el instanceof InvokeInstruction inv) {
                 Hook redirect = null;
@@ -575,6 +649,27 @@ public final class ClassFileHooker {
                 return;
             }
             cb.with(el);
+        }
+
+        @Override
+        public void atEnd(CodeBuilder cb) {
+            if (!hasFinally) {
+                return;
+            }
+            closeFinallySegment(cb);
+            if (finallyRanges.isEmpty()) {
+                return;
+            }
+            // Emitted after all original ExceptionCatch entries so the method's own catch blocks
+            // keep priority and this handler only runs for exceptions escaping the body.
+            Label handler = cb.newLabel();
+            cb.labelBinding(handler);
+            // The caught Throwable remains on the operand stack across void FINALLY calls.
+            emitFinallyHooks(cb);
+            cb.athrow();
+            for (Label[] range : finallyRanges) {
+                cb.exceptionCatchAll(range[0], range[1], handler);
+            }
         }
 
         private static void emitCall(CodeBuilder cb, Hook h) {

@@ -67,9 +67,9 @@ public final class WorldEventGate {
     /** Event flag indicating the offhand was used (bit {@code 1}). */
     public static final int EV_FLAG_OFFHAND = 1 << 1;
     /**
-     * Event flag indicating a Creative-mode player triggered the break (bit {@code 2},
+     * Event flag indicating a Creative-mode player triggered the block event (bit {@code 2},
      * matching {@code LHK_EV_FLAG_CREATIVE} and {@code RHK_EV_FLAG_CREATIVE}).
-     * Applied only on {@link #EV_BLOCK_BREAK}.
+     * Applied on {@link #EV_BLOCK_BREAK}, {@link #EV_BLOCK_PLACE}, and {@link #EV_BLOCK_INTERACT}.
      */
     public static final int EV_FLAG_CREATIVE = 1 << 2;
     /**
@@ -139,7 +139,8 @@ public final class WorldEventGate {
         /**
          * Dispatches one accepted authoritative event with its normalized
          * {@code eventFlags} bitmask ({@link #EV_FLAG_SNEAKING}, {@link #EV_FLAG_OFFHAND},
-         * plus {@link #EV_FLAG_CREATIVE} and {@link #EV_FLAG_COMMITTED} strictly on
+         * {@link #EV_FLAG_CREATIVE} on {@link #EV_BLOCK_BREAK}, {@link #EV_BLOCK_PLACE}, and
+         * {@link #EV_BLOCK_INTERACT}, and {@link #EV_FLAG_COMMITTED} strictly on
          * {@link #EV_BLOCK_BREAK}) and returns the runtime {@code outFlags} bitmask.
          *
          * <p>The default implementation delegates to the 12-argument {@link #onEvent}
@@ -399,8 +400,9 @@ public final class WorldEventGate {
 
     /**
      * Overload of {@link #fire} accepting additional event flags
-     * ({@link #EV_FLAG_CREATIVE} and {@link #EV_FLAG_COMMITTED}, forwarded only when
-     * {@code eventKind == EV_BLOCK_BREAK}). Automatically sets {@link #EV_FLAG_COMMITTED}
+     * ({@link #EV_FLAG_CREATIVE} on {@link #EV_BLOCK_BREAK}, {@link #EV_BLOCK_PLACE}, and
+     * {@link #EV_BLOCK_INTERACT}; {@link #EV_FLAG_COMMITTED} only on
+     * {@link #EV_BLOCK_BREAK}). Automatically sets {@link #EV_FLAG_COMMITTED}
      * when {@code eventKind == EV_BLOCK_BREAK && fromPassiveRemoval}.
      * Normalized via {@link #packEventFlags(int, int, boolean, int)}.
      */
@@ -532,8 +534,9 @@ public final class WorldEventGate {
 
     /**
      * Convenience overload of {@link #fireAt} accepting additional event flags
-     * ({@link #EV_FLAG_CREATIVE} and {@link #EV_FLAG_COMMITTED}, forwarded only when
-     * {@code eventKind == EV_BLOCK_BREAK}; {@link #EV_FLAG_COMMITTED} is automatically
+     * ({@link #EV_FLAG_CREATIVE} on {@link #EV_BLOCK_BREAK}, {@link #EV_BLOCK_PLACE}, and
+     * {@link #EV_BLOCK_INTERACT}; {@link #EV_FLAG_COMMITTED} only on
+     * {@link #EV_BLOCK_BREAK}, automatically
      * set when {@code fromPassiveRemoval} is {@code true}).
      */
     public int fireAt(
@@ -615,8 +618,9 @@ public final class WorldEventGate {
 
     /**
      * Overload of {@link #fireWithDefId} accepting additional event flags
-     * ({@link #EV_FLAG_CREATIVE} and {@link #EV_FLAG_COMMITTED}, forwarded only when
-     * {@code eventKind == EV_BLOCK_BREAK}). Automatically sets {@link #EV_FLAG_COMMITTED}
+     * ({@link #EV_FLAG_CREATIVE} on {@link #EV_BLOCK_BREAK}, {@link #EV_BLOCK_PLACE}, and
+     * {@link #EV_BLOCK_INTERACT}; {@link #EV_FLAG_COMMITTED} only on
+     * {@link #EV_BLOCK_BREAK}). Automatically sets {@link #EV_FLAG_COMMITTED}
      * when {@code eventKind == EV_BLOCK_BREAK && fromPassiveRemoval}.
      * Normalized via {@link #packEventFlags(int, int, boolean, int)}.
      */
@@ -755,10 +759,11 @@ public final class WorldEventGate {
     /**
      * Packs canonical {@code EventContext.flags} / {@code HF_INTERACT_FLAGS} bits:
      * {@link #EV_FLAG_SNEAKING} (bit {@code 0}), {@link #EV_FLAG_OFFHAND} (bit {@code 1}),
-     * plus {@link #EV_FLAG_CREATIVE} (bit {@code 2}) and {@link #EV_FLAG_COMMITTED}
+     * {@link #EV_FLAG_CREATIVE} (bit {@code 2}) on {@link #EV_BLOCK_BREAK},
+     * {@link #EV_BLOCK_PLACE}, and {@link #EV_BLOCK_INTERACT}, and {@link #EV_FLAG_COMMITTED}
      * (bit {@code 3}) strictly when {@code eventKind == EV_BLOCK_BREAK}.
      *
-     * <p>All other bits in {@code extraFlags} are masked off so break-only flags
+     * <p>All other bits in {@code extraFlags} are masked off so {@link #EV_FLAG_COMMITTED}
      * cannot leak into {@link #EV_BLOCK_PLACE}, {@link #EV_BLOCK_INTERACT}, or other events,
      * and bits {@code 0..1} always match {@code sneaking} and {@code handOrdinal}.
      */
@@ -766,6 +771,8 @@ public final class WorldEventGate {
         int flags = (sneaking ? EV_FLAG_SNEAKING : 0) | ((handOrdinal & 1) != 0 ? EV_FLAG_OFFHAND : 0);
         if (eventKind == EV_BLOCK_BREAK) {
             flags |= extraFlags & (EV_FLAG_CREATIVE | EV_FLAG_COMMITTED);
+        } else if (eventKind == EV_BLOCK_PLACE || eventKind == EV_BLOCK_INTERACT) {
+            flags |= extraFlags & EV_FLAG_CREATIVE;
         }
         return flags;
     }

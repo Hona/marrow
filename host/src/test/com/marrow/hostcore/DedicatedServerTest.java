@@ -170,10 +170,15 @@ public final class DedicatedServerTest {
     }
 
     private static void verifyServerHookTargets() {
-        for (String target : Mc264Hooks.targetClasses(true)) {
+        Set<String> serverTargets = Mc264Hooks.targetClasses(true);
+        for (String target : serverTargets) {
             if (clientOnly(target)) {
                 throw new AssertionError("Mc264Hooks targets client-only class on dedicated server: " + target);
             }
+        }
+        if (!serverTargets.contains(Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE)
+            || !serverTargets.contains(Mc264Hooks.CLS_SERVER_PLAYER)) {
+            throw new AssertionError("Mc264Hooks must target ServerPlayerGameMode and ServerPlayer on dedicated server");
         }
         if (!Mc264RenderAccelHooks.targetClasses(true).isEmpty()) {
             throw new AssertionError("Mc264RenderAccelHooks must not target any class on a dedicated server");

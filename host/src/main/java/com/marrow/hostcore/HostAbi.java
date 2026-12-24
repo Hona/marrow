@@ -848,7 +848,7 @@ public final class HostAbi {
 
     // CmdHeader.opcode discriminants
     /** Bitmask of command opcodes (< 64) marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
-    public static final long CMD_WIRED_MASK = 0x000007FC2F1F9DBEL;
+    public static final long CMD_WIRED_MASK = 0x000007FCBF1FBDBEL;
     /** Bitmask of command opcodes (< 64) owned by the Shared domain. */
     public static final long CMD_DOMAIN_SHARED_MASK = 0x0000000000000080L;
     /** Bitmask of command opcodes (< 64) owned by the Client domain. */

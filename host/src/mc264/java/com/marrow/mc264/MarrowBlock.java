@@ -9,6 +9,8 @@ import java.util.IdentityHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.stats.Stats;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.WorldlyContainer;
@@ -21,6 +23,10 @@ import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Mirror;
+import net.minecraft.world.level.block.RotatedPillarBlock;
+import net.minecraft.world.level.block.Rotation;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.StateDefinition;
@@ -47,7 +53,10 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
 
     private final int defId;
     private final int wireDefId;
+    static final int INTERACT_CANCEL_MASK = HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_CANCEL_INTERACT;
+
     private final int stateBits;
+    private final boolean faceClicked;
     private final boolean signalSource;
     private volatile boolean dynamicSignalSource;
     private final VoxelShape outlineShape;
@@ -89,22 +98,42 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         Msh2ShapeReader shapes,
         HostCoreRuntime runtime
     ) {
+        this(defId, stateBits, false, properties, signalSource, outlineShape, collisionShape, shapes, runtime);
+    }
+
+    public MarrowBlock(
+        int defId,
+        int stateBits,
+        boolean faceClicked,
+        BlockBehaviour.Properties properties,
+        boolean signalSource,
+        VoxelShape outlineShape,
+        VoxelShape collisionShape,
+        Msh2ShapeReader shapes,
+        HostCoreRuntime runtime
+    ) {
         // Assign before super() (JDK 25 JEP 513) because Block.<init> invokes createBlockStateDefinition.
         this.stateBits = stateBits;
         super(properties);
         this.defId = defId;
         this.wireDefId = defId + 1;
+        this.faceClicked = faceClicked;
         this.signalSource = signalSource;
         this.outlineShape = outlineShape != null ? outlineShape : Shapes.block();
-        this.collisionShape = collisionShape != null ? collisionShape : this.outlineShape;
-        if (shapes != null && stateBits != 0 && shapes.hasPerStateShape(defId)) {
+        this.collisionShape = !this.hasCollision
+            ? Shapes.empty()
+            : (collisionShape != null ? collisionShape : this.outlineShape);
+        // Waterlogging never changes voxel geometry; exclude it so STATE_WATERLOGGED-only blocks
+        // (for example cables) do not map waterlogged=true to MSH2 connection-arm mask 1.
+        int shapeBits = stateBits & ~McntDefs.STATE_WATERLOGGED;
+        if (shapes != null && shapeBits != 0 && shapes.hasPerStateShape(defId)) {
             java.util.List<BlockState> possible = this.stateDefinition.getPossibleStates();
             IdentityHashMap<BlockState, VoxelShape> outMap = new IdentityHashMap<>(possible.size());
             IdentityHashMap<BlockState, VoxelShape> colMap = new IdentityHashMap<>(possible.size());
             IdentityHashMap<double[][], VoxelShape> built = new IdentityHashMap<>();
             for (BlockState st : possible) {
-                int sk = stateKeyFor(st, stateBits);
-                int fk = facingKeyFor(st, stateBits);
+                int sk = stateKeyFor(st, shapeBits);
+                int fk = facingKeyFor(st, shapeBits);
                 double[][] outBoxes = lookupChannelForState(shapes, defId, sk, fk, Msh2ShapeReader.OUTLINE);
                 VoxelShape out = outBoxes != null
                     ? built.computeIfAbsent(outBoxes, MarrowBlock::toVoxelShape)
@@ -197,12 +226,56 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
             return state;
         }
         if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
-            state = state.setValue(BlockStateProperties.FACING, ctx.getNearestLookingDirection().getOpposite());
+            Direction facing = faceClicked
+                ? ctx.getClickedFace().getOpposite()
+                : ctx.getNearestLookingDirection().getOpposite();
+            state = state.setValue(BlockStateProperties.FACING, facing);
         } else if ((stateBits & McntDefs.STATE_FACING) != 0) {
             state = state.setValue(BlockStateProperties.HORIZONTAL_FACING, ctx.getHorizontalDirection().getOpposite());
         }
         if ((stateBits & McntDefs.STATE_AXIS) != 0) {
             state = state.setValue(BlockStateProperties.AXIS, ctx.getClickedFace().getAxis());
+        }
+        return state;
+    }
+
+    @Override
+    protected BlockState rotate(BlockState state, Rotation rotation) {
+        if (state == null || rotation == null || stateBits == 0) {
+            return state;
+        }
+        if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
+            state = state.setValue(
+                BlockStateProperties.FACING,
+                rotation.rotate(state.getValue(BlockStateProperties.FACING))
+            );
+        } else if ((stateBits & McntDefs.STATE_FACING) != 0) {
+            state = state.setValue(
+                BlockStateProperties.HORIZONTAL_FACING,
+                rotation.rotate(state.getValue(BlockStateProperties.HORIZONTAL_FACING))
+            );
+        }
+        if ((stateBits & McntDefs.STATE_AXIS) != 0) {
+            state = RotatedPillarBlock.rotatePillar(state, rotation);
+        }
+        return state;
+    }
+
+    @Override
+    protected BlockState mirror(BlockState state, Mirror mirror) {
+        if (state == null || mirror == null || stateBits == 0) {
+            return state;
+        }
+        if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
+            state = state.setValue(
+                BlockStateProperties.FACING,
+                mirror.mirror(state.getValue(BlockStateProperties.FACING))
+            );
+        } else if ((stateBits & McntDefs.STATE_FACING) != 0) {
+            state = state.setValue(
+                BlockStateProperties.HORIZONTAL_FACING,
+                mirror.mirror(state.getValue(BlockStateProperties.HORIZONTAL_FACING))
+            );
         }
         return state;
     }
@@ -222,15 +295,19 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
      * {@code stateBits} property from least-significant bit upward:
      * {@code FACING}/{@code HORIZONTAL_FACING} (3 bits, {@link Direction#get3DDataValue()}
      * {@code 0..5}), {@code AXIS} (2 bits, {@code 0..2}), {@code OPEN} (1 bit), {@code LIT}
-     * (1 bit), {@code POWERED} (1 bit), {@code ACTIVE} (1 bit), {@code TIER} (2 bits,
-     * {@code 0..3}), and {@code WATERLOGGED} (1 bit).
+     * (1 bit), {@code POWERED} (1 bit), {@code ACTIVE} (1 bit), and {@code TIER} (2 bits,
+     * {@code 0..3}). {@link McntDefs#STATE_WATERLOGGED} is intentionally excluded because water
+     * does not alter voxel geometry and would otherwise map {@code waterlogged=true} on a
+     * waterloggable-only block to {@code 1}, colliding with {@code MSH2} connection-arm mask {@code 1}.
      *
-     * <p>A block with only {@code STATE_FACING_6} or {@code STATE_FACING} therefore maps directly
-     * to {@code FACE_DOWN..FACE_EAST} ({@code 0..5}). Returns {@link Msh2ShapeReader#STATE_DEFAULT}
-     * when {@code stateBits == 0} or {@code state == null}.
+     * <p>A block with only {@code STATE_FACING_6} or {@code STATE_FACING} (optionally plus
+     * {@code STATE_WATERLOGGED}) therefore maps directly to {@code FACE_DOWN..FACE_EAST}
+     * ({@code 0..5}). Returns {@link Msh2ShapeReader#STATE_DEFAULT} when no shape-bearing
+     * {@code stateBits} are set or {@code state == null}.
      */
     public static int stateKeyFor(BlockState state, int stateBits) {
-        if (state == null || stateBits == 0) {
+        int shapeBits = stateBits & ~McntDefs.STATE_WATERLOGGED;
+        if (state == null || shapeBits == 0) {
             return Msh2ShapeReader.STATE_DEFAULT;
         }
         int key = 0;
@@ -272,12 +349,6 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         }
         if ((stateBits & McntDefs.STATE_TIER) != 0) {
             key |= (state.getValue(TIER) & 0x3) << shift;
-            shift += 2;
-        }
-        if ((stateBits & McntDefs.STATE_WATERLOGGED) != 0) {
-            if (state.getValue(BlockStateProperties.WATERLOGGED)) {
-                key |= 1 << shift;
-            }
         }
         return key;
     }
@@ -367,6 +438,9 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
 
     @Override
     protected VoxelShape getCollisionShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext ctx) {
+        if (!this.hasCollision) {
+            return Shapes.empty();
+        }
         return collisionFor(state);
     }
 
@@ -419,6 +493,23 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         }
     }
 
+    /** Resolves the clicked face captured by {@link MarrowBlockItem#place}, falling back to block facing. */
+    static int resolvePlacedFace(BlockState state) {
+        int pending = MarrowBlockItem.consumePendingClickedFace();
+        if (pending >= 0 && pending <= 5) {
+            return pending;
+        }
+        if (state != null) {
+            if (state.hasProperty(BlockStateProperties.FACING)) {
+                return state.getValue(BlockStateProperties.FACING).get3DDataValue();
+            }
+            if (state.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
+                return state.getValue(BlockStateProperties.HORIZONTAL_FACING).get3DDataValue();
+            }
+        }
+        return 0;
+    }
+
     @Override
     protected InteractionResult useWithoutItem(
         BlockState state,
@@ -430,6 +521,7 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         if (runtime == null) {
             return InteractionResult.PASS;
         }
+        int flags = (player != null && player.isCreative()) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
         int rc = runtime.onBlockEvent(
             level.isClientSide(),
             false,
@@ -438,12 +530,13 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
             Mc264Adapter.dimensionId(level),
             pos.getX(), pos.getY(), pos.getZ(),
             hit.getDirection().get3DDataValue(),
-            this,
+            state != null ? state : this,
             0,
             player != null && player.isShiftKeyDown(),
-            ItemStack.EMPTY
+            ItemStack.EMPTY,
+            flags
         );
-        return rc != 0 ? InteractionResult.SUCCESS : InteractionResult.PASS;
+        return (rc & INTERACT_CANCEL_MASK) != 0 ? InteractionResult.SUCCESS : InteractionResult.PASS;
     }
 
     @Override
@@ -456,9 +549,14 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         InteractionHand hand,
         BlockHitResult hit
     ) {
-        if (runtime == null) {
+        if (stack == null || stack.isEmpty()) {
             return InteractionResult.TRY_WITH_EMPTY_HAND;
         }
+        if (runtime == null) {
+            return InteractionResult.PASS;
+        }
+        int handOrdinal = hand.ordinal();
+        int flags = (player != null && player.isCreative()) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
         int rc = runtime.onBlockEvent(
             level.isClientSide(),
             false,
@@ -467,20 +565,29 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
             Mc264Adapter.dimensionId(level),
             pos.getX(), pos.getY(), pos.getZ(),
             hit.getDirection().get3DDataValue(),
-            this,
-            hand.ordinal(),
+            state != null ? state : this,
+            handOrdinal,
             player != null && player.isShiftKeyDown(),
-            stack
+            stack,
+            flags
         );
-        return rc != 0 ? InteractionResult.SUCCESS : InteractionResult.TRY_WITH_EMPTY_HAND;
+        if ((rc & INTERACT_CANCEL_MASK) != 0) {
+            if (!level.isClientSide() && player != null && stack.getItem() instanceof MarrowItem) {
+                runtime.recordHandledItemUseOn(player.getId(), handOrdinal, level.getGameTime());
+            }
+            return InteractionResult.SUCCESS;
+        }
+        return InteractionResult.PASS;
     }
 
     @Override
     public void setPlacedBy(Level level, BlockPos pos, BlockState state, LivingEntity placer, ItemStack stack) {
         super.setPlacedBy(level, pos, state, placer, stack);
+        int face = resolvePlacedFace(state);
         if (runtime == null) {
             return;
         }
+        int flags = (placer instanceof Player p && p.isCreative()) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
         runtime.onBlockEvent(
             level.isClientSide(),
             false,
@@ -488,11 +595,12 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
             placer != null ? placer.getId() : 0L,
             Mc264Adapter.dimensionId(level),
             pos.getX(), pos.getY(), pos.getZ(),
-            0,
-            this,
+            face,
+            state != null ? state : this,
             0,
             placer != null && placer.isShiftKeyDown(),
-            stack
+            stack,
+            flags
         );
     }
 
@@ -508,14 +616,35 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
                 Mc264Adapter.dimensionId(level),
                 pos.getX(), pos.getY(), pos.getZ(),
                 0,
-                this,
+                state != null ? state : this,
                 0,
                 player != null && player.isShiftKeyDown(),
-                ItemStack.EMPTY,
+                player != null ? player.getMainHandItem() : ItemStack.EMPTY,
                 flags
             );
         }
         return super.playerWillDestroy(level, pos, state, player);
+    }
+
+    @Override
+    public void playerDestroy(
+        ServerLevel level,
+        ServerPlayer player,
+        BlockPos pos,
+        BlockState state,
+        BlockEntity blockEntity,
+        ItemStack tool
+    ) {
+        if (runtime != null && pos != null
+            && runtime.shouldSuppressPlayerDestroyDrops(
+                level, WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ()))) {
+            if (player != null) {
+                player.awardStat(Stats.BLOCK_MINED.get(this));
+                player.causeFoodExhaustion(0.005f);
+            }
+            return;
+        }
+        super.playerDestroy(level, player, pos, state, blockEntity, tool);
     }
 
     @Override
@@ -541,7 +670,7 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
                 dim,
                 pos.getX(), pos.getY(), pos.getZ(),
                 0,
-                this,
+                state != null ? state : this,
                 0,
                 false,
                 ItemStack.EMPTY

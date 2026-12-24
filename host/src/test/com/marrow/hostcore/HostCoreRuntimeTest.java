@@ -71,6 +71,7 @@ public final class HostCoreRuntimeTest {
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
             testChunkGenEntityTickAndWorldSeed(tmp);
+            testSurvivalBlockInteractAndSaveLifecycle(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -3844,6 +3845,250 @@ public final class HostCoreRuntimeTest {
             checkEq(1, countHook(bOff, HostAbi.HOOK_SERVER_TICK), "HOOK_SERVER_TICK still fires");
         } finally {
             rtOff.shutdown();
+        }
+    }
+
+    private static void testSurvivalBlockInteractAndSaveLifecycle(Path tmp) throws Exception {
+        check(HostAbi.isCmdWired(HostAbi.CMD_DIRTY_CHUNK), "CMD_DIRTY_CHUNK marked Wired");
+        check(HostAbi.isCmdWired(HostAbi.CMD_CONSUME_HELD), "CMD_CONSUME_HELD marked Wired");
+        check(HostAbi.isCmdWired(HostAbi.CMD_MARK_SECTION_DIRTY), "CMD_MARK_SECTION_DIRTY marked Wired");
+
+        Path dir = tmp.resolve("survival-lifecycle");
+        Files.createDirectories(dir);
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_BLOCK_PLACE
+            | HostAbi.HOOK_BLOCK_BREAK
+            | HostAbi.HOOK_BLOCK_INTERACT
+            | HostAbi.HOOK_ITEM_ACTION
+            | HostAbi.HOOK_COMBAT_DAMAGE
+            | HostAbi.HOOK_COMMAND_EXEC
+            | HostAbi.HOOK_WORLD_SAVE;
+        HostCoreRuntime rt = new HostCoreRuntime(b, dir, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            check(rt.init(0L), "survival: init succeeds");
+            OffHeapRegion frame = rt.hostFrame();
+            long wrenchHash = Xxh64.hash("laserio:laser_wrench");
+            long nodeHash = Xxh64.hash("laserio:laser_node");
+            rt.setBlockDefIdResolver(new WorldEventGate.DefIdResolver() {
+                @Override public int resolveDefId(Object obj) { return 7; }
+                @Override public int resolveStateMeta(Object obj) { return 3; }
+            });
+            rt.setHeldItemHashResolver(obj -> "wrench".equals(obj) ? wrenchHash : 0L);
+
+            final long[] seenHeld = new long[1];
+            final long[] seenActor = new long[1];
+            final long[] seenTarget = new long[1];
+            final long[] seenPos = new long[1];
+            final int[] seenFace = new int[1];
+            final int[] seenFlags = new int[1];
+            final int[] seenStateMeta = new int[1];
+            b.onDispatch = () -> {
+                seenHeld[0] = frame.getLong(HostAbi.HF_HELD_ITEM_HASH);
+                seenActor[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                seenTarget[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET);
+                seenPos[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                seenFace[0] = frame.getInt(HostAbi.HF_CLICKED_FACE);
+                seenFlags[0] = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+                seenStateMeta[0] = frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS + 4L);
+            };
+
+            // 1. Block events write HF_HELD_ITEM_HASH, HF_COMBAT_LOOT_ACTOR, stateMeta, and EV_FLAG_CREATIVE,
+            //    and restore previous HF_HELD_ITEM_HASH / HF_COMBAT_LOOT_ACTOR in finally.
+            frame.putLong(HostAbi.HF_HELD_ITEM_HASH, 0x1111L);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0x2222L);
+            int bothExtra = WorldEventGate.EV_FLAG_CREATIVE | WorldEventGate.EV_FLAG_COMMITTED;
+
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 42L, 0, 1, 64, 2, 4, "blk", 0, false, "wrench", bothExtra);
+            checkEq(wrenchHash, seenHeld[0], "survival: PLACE writes HF_HELD_ITEM_HASH");
+            checkEq(42L, seenActor[0], "survival: PLACE writes HF_COMBAT_LOOT_ACTOR");
+            checkEq(4, seenFace[0], "survival: PLACE writes clicked face");
+            checkEq(3, seenStateMeta[0], "survival: PLACE writes resolved stateMeta");
+            checkEq(WorldEventGate.EV_FLAG_CREATIVE, seenFlags[0], "survival: PLACE keeps creative and strips committed");
+            checkEq(0x1111L, frame.getLong(HostAbi.HF_HELD_ITEM_HASH), "survival: PLACE restores HF_HELD_ITEM_HASH");
+            checkEq(0x2222L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "survival: PLACE restores HF_COMBAT_LOOT_ACTOR");
+
+            // Empty stack writes 0L (does not leak stale 0x1111L) and restores in finally.
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_INTERACT, 43L, 0, 2, 64, 2, 5, "blk", 1, true, "empty", bothExtra);
+            checkEq(0L, seenHeld[0], "survival: INTERACT empty stack clears HF_HELD_ITEM_HASH during dispatch");
+            checkEq(43L, seenActor[0], "survival: INTERACT writes HF_COMBAT_LOOT_ACTOR");
+            checkEq(WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | WorldEventGate.EV_FLAG_CREATIVE,
+                seenFlags[0], "survival: INTERACT keeps sneak/offhand/creative and strips committed");
+            checkEq(0x1111L, frame.getLong(HostAbi.HF_HELD_ITEM_HASH), "survival: INTERACT restores HF_HELD_ITEM_HASH");
+            checkEq(0x2222L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "survival: INTERACT restores HF_COMBAT_LOOT_ACTOR");
+
+            // Break keeps both creative and committed, and latches OUT_SUPPRESS_VANILLA_DROPS.
+            b.nextDispatchRc = HostAbi.OUT_SUPPRESS_VANILLA_DROPS;
+            int brkRc = rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_BREAK, 44L, 0, 3, 64, 2, 0, "blk", 0, false, "wrench", bothExtra);
+            checkEq(HostAbi.OUT_SUPPRESS_VANILLA_DROPS, brkRc, "survival: BREAK returns OUT_SUPPRESS_VANILLA_DROPS");
+            checkEq(wrenchHash, seenHeld[0], "survival: BREAK writes HF_HELD_ITEM_HASH");
+            checkEq(44L, seenActor[0], "survival: BREAK writes HF_COMBAT_LOOT_ACTOR");
+            checkEq(bothExtra, seenFlags[0], "survival: BREAK keeps creative and committed");
+            check(rt.consumeLastBlockBreakSuppressVanillaDrops(), "survival: suppress latch set and consumed");
+            check(!rt.consumeLastBlockBreakSuppressVanillaDrops(), "survival: suppress latch is one-shot");
+            b.nextDispatchRc = 0;
+
+            // Verify EventRecord.mods on the serverEvent ring matches EV_MOD_CREATIVE / EV_MOD_COMMITTED.
+            byte[] evBuf = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
+            checkEq(evBuf.length, rt.rings().serverEvent.tryPop(evBuf, 0, evBuf.length), "survival: pop PLACE record");
+            int placeMods = (evBuf[2] & 0xFF) | ((evBuf[3] & 0xFF) << 8);
+            check((placeMods & HostCoreRuntime.EV_MOD_CREATIVE) != 0 && (placeMods & HostCoreRuntime.EV_MOD_COMMITTED) == 0,
+                "survival: PLACE EventRecord.mods has creative only");
+            checkEq(evBuf.length, rt.rings().serverEvent.tryPop(evBuf, 0, evBuf.length), "survival: pop INTERACT record");
+            int intMods = (evBuf[2] & 0xFF) | ((evBuf[3] & 0xFF) << 8);
+            check((intMods & HostCoreRuntime.EV_MOD_CREATIVE) != 0 && (intMods & HostCoreRuntime.EV_MOD_COMMITTED) == 0,
+                "survival: INTERACT EventRecord.mods has creative only");
+            checkEq(evBuf.length, rt.rings().serverEvent.tryPop(evBuf, 0, evBuf.length), "survival: pop BREAK record");
+            int brkMods = (evBuf[2] & 0xFF) | ((evBuf[3] & 0xFF) << 8);
+            check((brkMods & HostCoreRuntime.EV_MOD_CREATIVE) != 0 && (brkMods & HostCoreRuntime.EV_MOD_COMMITTED) != 0,
+                "survival: BREAK EventRecord.mods has creative and committed");
+
+            // Restores HF_HELD_ITEM_HASH and HF_COMBAT_LOOT_ACTOR even when dispatch throws.
+            b.dispatchThrow = new IllegalStateException("boom");
+            boolean threw = false;
+            try {
+                rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_INTERACT, 45L, 0, 4, 64, 2, 1, "blk", 0, false, "wrench", 0);
+            } catch (IllegalStateException expected) {
+                threw = true;
+            } finally {
+                b.dispatchThrow = null;
+            }
+            check(threw || frame.getLong(HostAbi.HF_HELD_ITEM_HASH) == 0x1111L, "survival: throw path completed");
+            checkEq(0x1111L, frame.getLong(HostAbi.HF_HELD_ITEM_HASH), "survival: throw restores HF_HELD_ITEM_HASH");
+            checkEq(0x2222L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "survival: throw restores HF_COMBAT_LOOT_ACTOR");
+
+            // 2. Scoped playerDestroy drop suppression (one-shot, nested, position- and level-scoped).
+            Object lvlA = new Object();
+            Object lvlB = new Object();
+            long posA = WorldEventGate.packBlockPos(10, 64, 10);
+            long posB = WorldEventGate.packBlockPos(11, 64, 10);
+            rt.enterPlayerDestroyScope(lvlA, posA, true);
+            rt.enterPlayerDestroyScope(lvlA, posB, false);
+            check(!rt.shouldSuppressPlayerDestroyDrops(lvlA, posB), "survival: inner non-suppressed scope returns false");
+            check(!rt.shouldSuppressPlayerDestroyDrops(lvlB, posA), "survival: wrong level returns false");
+            rt.exitPlayerDestroyScope();
+            check(rt.shouldSuppressPlayerDestroyDrops(lvlA, posA), "survival: outer suppressed scope returns true once");
+            check(!rt.shouldSuppressPlayerDestroyDrops(lvlA, posA), "survival: outer suppressed scope is one-shot");
+            rt.exitPlayerDestroyScope();
+
+            // 3. dispatchItemAction targetBlockHash + (0,0,0) + save/restore + combat/command cleanup.
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, 0x9999L);
+            b.nextDispatchRc = HostAbi.OUT_CANCEL_INTERACT;
+            check(rt.dispatchItemAction(50L, 0, 0, 0, 0, 1, 12, 0, false, wrenchHash, 1, "wrench", false, true, nodeHash),
+                "survival: dispatchItemAction returns true on OUT_CANCEL_INTERACT");
+            checkEq(nodeHash, seenTarget[0], "survival: dispatchItemAction writes targetBlockHash");
+            checkEq(0L, seenPos[0], "survival: dispatchItemAction packs (0,0,0) as 0L");
+            checkEq(1, seenFace[0], "survival: dispatchItemAction keeps face 1 at (0,0,0)");
+            checkEq(0x9999L, frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET), "survival: dispatchItemAction restores prev target");
+
+            b.nextDispatchRc = 0;
+            check(!rt.dispatchItemAction(50L, 0, 0, 0, 0, -1, 0, 0, false, wrenchHash, 1, "wrench", true, false, nodeHash),
+                "survival: in-air dispatchItemAction returns false when unhandled");
+            checkEq(0L, seenTarget[0], "survival: in-air dispatchItemAction zeroes targetBlockHash");
+            checkEq(-1, seenFace[0], "survival: in-air dispatchItemAction sets face -1");
+            checkEq(0x9999L, frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET), "survival: in-air restores prev target");
+
+            // 14-arg overload delegates with targetBlockHash = 0L.
+            rt.dispatchItemAction(50L, 0, 1, 2, 3, 2, 12, 0, false, wrenchHash, 1, "wrench", false, false);
+            checkEq(0L, seenTarget[0], "survival: 14-arg dispatchItemAction defaults targetBlockHash to 0");
+
+            // Untargeted direct dispatch clears HF_COMBAT_LOOT_TARGET.
+            rt.dispatch(HostAbi.HOOK_ITEM_ACTION);
+            checkEq(0L, seenTarget[0], "survival: untargeted HOOK_ITEM_ACTION clears HF_COMBAT_LOOT_TARGET");
+            checkEq(0L, frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET), "survival: untargeted leaves target 0");
+
+            // dispatchCombatDamage clears ACTOR and TARGET in finally; dispatchCommandExec restores ACTOR.
+            rt.dispatchCombatDamage(71L, 72L, wrenchHash, 5.0f, 0);
+            checkEq(71L, seenActor[0], "survival: combat writes actor");
+            checkEq(72L, seenTarget[0], "survival: combat writes target");
+            checkEq(0L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "survival: combat clears actor in finally");
+            checkEq(0L, frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET), "survival: combat clears target in finally");
+
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0x3333L);
+            rt.dispatchCommandExec(81L, "/marrow test");
+            checkEq(81L, seenActor[0], "survival: command writes actor");
+            checkEq(0x3333L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "survival: command restores actor in finally");
+
+            // 4. useOn -> use() same-tick / +1-tick consume-once latch.
+            rt.recordHandledItemUseOn(10, 0, 100L);
+            check(!rt.consumeHandledItemUseOn(10, 1, 100L), "survival: latch isolated by hand");
+            check(!rt.consumeHandledItemUseOn(11, 0, 100L), "survival: latch isolated by player");
+            check(rt.consumeHandledItemUseOn(10, 0, 100L), "survival: latch suppresses same-tick use()");
+            check(!rt.consumeHandledItemUseOn(10, 0, 100L), "survival: latch is consume-once");
+
+            rt.recordHandledItemUseOn(10, 0, 200L);
+            check(rt.consumeHandledItemUseOn(10, 0, 201L), "survival: latch suppresses +1-tick boundary use()");
+
+            rt.recordHandledItemUseOn(10, 0, 300L);
+            check(!rt.consumeHandledItemUseOn(10, 0, 302L), "survival: latch expires at +2 ticks");
+
+            rt.recordHandledItemUseOn(10, 0, 400L);
+            check(!rt.consumeHandledItemUseOn(10, 0, 399L), "survival: latch rejects negative delta");
+
+            rt.recordHandledItemUseOn(10, 0, 500L);
+            rt.recordHandledItemUseOn(10, 1, 500L);
+            rt.clearHandledItemUseOn(10);
+            check(!rt.consumeHandledItemUseOn(10, 0, 500L) && !rt.consumeHandledItemUseOn(10, 1, 500L),
+                "survival: clearHandledItemUseOn clears both hands");
+
+            for (int i = 0; i < 300; i++) {
+                rt.recordHandledItemUseOn(1000 + i, 0, 600L);
+            }
+            check(rt.consumeHandledItemUseOn(1299, 0, 600L), "survival: bounded latch keeps newest entry");
+            rt.recordHandledItemUseOn(12, 0, 700L);
+            rt.onBeforeWorldLoad();
+            check(!rt.consumeHandledItemUseOn(12, 0, 700L), "survival: onBeforeWorldLoad clears latches");
+
+            // 5. drainServerCommandsForActor scopes actor ID for CMD_CONSUME_HELD and restores on exit.
+            final long[] cmdActor = new long[1];
+            final int[] cmdCount = new int[1];
+            final int[] cmdHand = new int[1];
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
+                    if (opcode == HostAbi.CMD_CONSUME_HELD) {
+                        cmdActor[0] = rt.activeServerCommandActor();
+                        cmdCount[0] = Xxh64.le32(payload, offset);
+                        cmdHand[0] = Xxh64.le32(payload, offset + 4);
+                        return true;
+                    }
+                    return false;
+                }
+            });
+            byte[] consumePayload = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(2).putInt(1).array();
+            byte[] consumeBytes = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_CONSUME_HELD, 0, consumePayload, 0, consumePayload.length);
+            check(rt.rings().serverCmd.tryPush(consumeBytes, 0, consumeBytes.length), "survival: push CMD_CONSUME_HELD");
+            rt.drainServerCommandsForActor(9001L);
+            checkEq(9001L, cmdActor[0], "survival: CMD_CONSUME_HELD sees bound actor");
+            checkEq(2, cmdCount[0], "survival: CMD_CONSUME_HELD count");
+            checkEq(1, cmdHand[0], "survival: CMD_CONSUME_HELD hand");
+            checkEq(0L, rt.activeServerCommandActor(), "survival: activeServerCommandActor restored to 0");
+
+            // 6. Single-save shutdown: onWorldSave (from saveAllChunks) -> onServerStop(dir, false) -> onDisconnect.
+            AtomicInteger saves = new AtomicInteger();
+            b.onDispatch = () -> {
+                if (!b.dispatchedHooks.isEmpty()
+                    && b.dispatchedHooks.get(b.dispatchedHooks.size() - 1).longValue() == HostAbi.HOOK_WORLD_SAVE) {
+                    saves.incrementAndGet();
+                }
+            };
+            Path worldDir = dir.resolve("saves").resolve("w1").toAbsolutePath();
+            Files.createDirectories(worldDir);
+            rt.onWorldLoad(worldDir);
+            rt.onWorldSave(worldDir);
+            checkEq(1, saves.get(), "survival: saveAllChunks saves once");
+            rt.recordHandledItemUseOn(15, 0, 800L);
+            rt.onServerStop(worldDir, false);
+            checkEq(1, saves.get(), "survival: onServerStop(dir, false) skips duplicate save");
+            check(rt.worldDir() == null, "survival: onServerStop(dir, false) clears worldDir");
+            checkEq("", b.configs.get("world_dir"), "survival: onServerStop(dir, false) clears native world_dir");
+            check(!rt.consumeHandledItemUseOn(15, 0, 800L), "survival: onServerStop clears useOn latches");
+            int cfgAfterStop = b.setConfigCalls.get();
+            rt.onServerStop(worldDir, false);
+            rt.onDisconnect();
+            checkEq(1, saves.get(), "survival: repeat onServerStop and onDisconnect do not save again");
+            checkEq(cfgAfterStop, b.setConfigCalls.get(), "survival: repeat stop/disconnect skip redundant world_dir clear");
+        } finally {
+            rt.shutdown();
         }
     }
 

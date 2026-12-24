@@ -31,6 +31,8 @@ public final class McntDefs {
     public static final int BLK_WATERLOGGABLE = 1 << 4;
     public static final int BLK_SUB_BOX_SHAPE = 1 << 5;
     public static final int BLK_EMITS_REDSTONE = 1 << 6;
+    public static final int BLK_FACE_CLICKED = 1 << 7;
+    public static final int BLK_NO_COLLISION = 1 << 8;
     /** {@code BlockDef.stateBits} flags matching {@code packages/game/content/defs.blood}. */
     public static final int STATE_FACING = 1 << 0;
     public static final int STATE_LIT = 1 << 1;

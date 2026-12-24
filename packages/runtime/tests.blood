@@ -10167,15 +10167,16 @@ test "v78_rt_block_break_creative_flag_and_chunk_overflow_skip" {
 
             let (px, pyz): (i32, i32) = w8_pack_pos64_pair(12i32, 64i32, -8i32)
 
-            // 1. Queued server-tick drain: EV_BLOCK_BREAK reads creative bit from ev.mods bit 5
-            // (face=5 sets ev.mods bit 2 and must stay clear of EV_FLAG_CREATIVE), preserves bits 0..1,
-            // ignores stale HF_INTERACT_FLAGS, and does not alter place/interact semantics.
-            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, RT_EV_FLAG_CREATIVE)
+            // 1. Queued server-tick drain: EV_BLOCK_BREAK, EV_BLOCK_PLACE, and EV_BLOCK_INTERACT
+            // read creative bit from ev.mods bit 5 (face=5 sets ev.mods bit 2 and stays clear of
+            // EV_FLAG_CREATIVE), preserve bits 0..1, ignore stale HF_INTERACT_FLAGS, and keep
+            // EV_FLAG_COMMITTED strictly EV_BLOCK_BREAK-only.
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, RT_EV_FLAG_CREATIVE | RT_EV_FLAG_COMMITTED)
             assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 5u16 | 16u16, a: px, b: pyz, c: 1u32 })
             assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 5u16 | RT_EV_MOD_CREATIVE, a: px, b: pyz, c: 2u32 })
             assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 3u16 | 8u16 | 16u16 | RT_EV_MOD_CREATIVE, a: px, b: pyz, c: 3u32 })
-            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 1u16 | 8u16 | 16u16 | RT_EV_MOD_CREATIVE, a: px, b: pyz, c: 4u32 })
-            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: 2u16 | 8u16 | 16u16 | RT_EV_MOD_CREATIVE, a: px, b: pyz, c: 5u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 1u16 | 8u16 | 16u16 | RT_EV_MOD_CREATIVE | RT_EV_MOD_COMMITTED, a: px, b: pyz, c: 4u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: 2u16 | 8u16 | 16u16 | RT_EV_MOD_CREATIVE | RT_EV_MOD_COMMITTED, a: px, b: pyz, c: 5u32 })
             provide { W8MockEventDyn(sh) } {
                 let _st: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
             }
@@ -10184,14 +10185,14 @@ test "v78_rt_block_break_creative_flag_and_chunk_overflow_skip" {
             assert s1.seen[0u64].ev.face == 5u8 && s1.seen[0u64].ev.flags == 1u32 && (s1.seen[0u64].ev.flags & 4u32) == 0u32
             assert s1.seen[1u64].ev.face == 5u8 && s1.seen[1u64].ev.flags == 4u32 && (s1.seen[1u64].ev.flags & 4u32) != 0u32
             assert s1.seen[2u64].ev.face == 3u8 && s1.seen[2u64].ev.hand == 1u8 && s1.seen[2u64].ev.flags == 7u32
-            assert s1.seen[3u64].hook_bit == wire.HOOK_BLOCK_PLACE && s1.seen[3u64].ev.flags == 3u32
-            assert s1.seen[4u64].hook_bit == wire.HOOK_BLOCK_INTERACT && s1.seen[4u64].ev.flags == 3u32
+            assert s1.seen[3u64].hook_bit == wire.HOOK_BLOCK_PLACE && s1.seen[3u64].ev.flags == 7u32
+            assert s1.seen[4u64].hook_bit == wire.HOOK_BLOCK_INTERACT && s1.seen[4u64].ev.flags == 7u32
             s1.seen.clear()
             std.hot.box_put<W8MockEventDynState>(sh, move s1)
 
-            // 2. Direct HOOK_BLOCK_BREAK preserves bit 2 from HF_INTERACT_FLAGS and ev.mods bit 5,
-            // both with a matching ring record and in the rt_event_from_frame fallback, without
-            // setting bit 2 on direct HOOK_BLOCK_PLACE or HOOK_BLOCK_INTERACT ring records.
+            // 2. Direct HOOK_BLOCK_BREAK/PLACE/INTERACT preserve bit 2 (EV_FLAG_CREATIVE) from
+            // HF_INTERACT_FLAGS and ev.mods bit 5, while keeping bit 3 (EV_FLAG_COMMITTED) strictly
+            // on HOOK_BLOCK_BREAK.
             raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, RT_EV_FLAG_CREATIVE)
             assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 2u16 | 16u16, a: px, b: pyz, c: 6u32 })
             provide { W8MockEventDyn(sh) } {
@@ -10210,9 +10211,9 @@ test "v78_rt_block_break_creative_flag_and_chunk_overflow_skip" {
             provide { W8MockEventDyn(sh) } {
                 let _d3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_BREAK)
             }
-            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 7u32)
-            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: RT_EV_MOD_CREATIVE, a: px, b: pyz, c: 8u32 })
-            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: RT_EV_MOD_CREATIVE, a: px, b: pyz, c: 9u32 })
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 15u32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: RT_EV_MOD_CREATIVE | RT_EV_MOD_COMMITTED, a: px, b: pyz, c: 8u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: RT_EV_MOD_COMMITTED, a: px, b: pyz, c: 9u32 })
             provide { W8MockEventDyn(sh) } {
                 let _d4: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
                 let _d5: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_INTERACT)
@@ -10223,8 +10224,8 @@ test "v78_rt_block_break_creative_flag_and_chunk_overflow_skip" {
             assert s2.seen[1u64].ev.flags == 2u32
             assert s2.seen[2u64].ev.flags == 7u32 && s2.seen[2u64].ev.hand == 1u8
             assert s2.seen[3u64].ev.flags == 1u32 && s2.seen[3u64].ev.hand == 0u8
-            assert s2.seen[4u64].hook_bit == wire.HOOK_BLOCK_PLACE && s2.seen[4u64].ev.flags == 0u32
-            assert s2.seen[5u64].hook_bit == wire.HOOK_BLOCK_INTERACT && s2.seen[5u64].ev.flags == 0u32
+            assert s2.seen[4u64].hook_bit == wire.HOOK_BLOCK_PLACE && s2.seen[4u64].ev.flags == RT_EV_FLAG_CREATIVE
+            assert s2.seen[5u64].hook_bit == wire.HOOK_BLOCK_INTERACT && s2.seen[5u64].ev.flags == RT_EV_FLAG_CREATIVE
             s2.seen.clear()
             std.hot.box_put<W8MockEventDynState>(sh, move s2)
 
@@ -10454,7 +10455,8 @@ test "v85_rt_block_break_committed_flag_and_no_place_leak" {
 
             let (px, pyz): (i32, i32) = w8_pack_pos64_pair(4i32, 70i32, -3i32)
 
-            // 1. Queued HOOK_SERVER_TICK decodes bit 6 (64) to EV_FLAG_COMMITTED (8) strictly on EV_BLOCK_BREAK.
+            // 1. Queued HOOK_SERVER_TICK decodes bit 6 (64) to EV_FLAG_COMMITTED (8) strictly on EV_BLOCK_BREAK,
+            //    while keeping bit 5 (32) -> EV_FLAG_CREATIVE (4) on place and interact.
             raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 12u32)
             assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 5u16, a: px, b: pyz, c: 1u32 })
             assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 5u16 | 64u16, a: px, b: pyz, c: 2u32 })
@@ -10469,12 +10471,13 @@ test "v85_rt_block_break_committed_flag_and_no_place_leak" {
             assert s1.seen[0u64].ev.face == 5u8 && s1.seen[0u64].ev.flags == 0u32
             assert s1.seen[1u64].ev.face == 5u8 && s1.seen[1u64].ev.flags == 8u32
             assert s1.seen[2u64].ev.face == 3u8 && s1.seen[2u64].ev.flags == 15u32
-            assert s1.seen[3u64].hook_bit == wire.HOOK_BLOCK_PLACE && s1.seen[3u64].ev.flags == 0u32
-            assert s1.seen[4u64].hook_bit == wire.HOOK_BLOCK_INTERACT && s1.seen[4u64].ev.flags == 0u32
+            assert s1.seen[3u64].hook_bit == wire.HOOK_BLOCK_PLACE && s1.seen[3u64].ev.flags == 4u32
+            assert s1.seen[4u64].hook_bit == wire.HOOK_BLOCK_INTERACT && s1.seen[4u64].ev.flags == 4u32
             s1.seen.clear()
             std.hot.box_put<W8MockEventDynState>(sh, move s1)
 
-            // 2. Direct HOOK_BLOCK_BREAK ORs HF_INTERACT_FLAGS & 12 without leaking to place/interact.
+            // 2. Direct HOOK_BLOCK_BREAK ORs HF_INTERACT_FLAGS & 12; place/interact keep creative (4)
+            //    and never receive EV_FLAG_COMMITTED (8).
             raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 8u32)
             assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 2u16 | 16u16, a: px, b: pyz, c: 6u32 })
             provide { W8MockEventDyn(sh) } {
@@ -10501,8 +10504,8 @@ test "v85_rt_block_break_committed_flag_and_no_place_leak" {
             assert s2.seen[0u64].ev.flags == 9u32
             assert s2.seen[1u64].ev.flags == 14u32
             assert s2.seen[2u64].ev.flags == 15u32
-            assert s2.seen[3u64].hook_bit == wire.HOOK_BLOCK_PLACE && s2.seen[3u64].ev.flags == 0u32
-            assert s2.seen[4u64].hook_bit == wire.HOOK_BLOCK_INTERACT && s2.seen[4u64].ev.flags == 0u32
+            assert s2.seen[3u64].hook_bit == wire.HOOK_BLOCK_PLACE && s2.seen[3u64].ev.flags == 4u32
+            assert s2.seen[4u64].hook_bit == wire.HOOK_BLOCK_INTERACT && s2.seen[4u64].ev.flags == 4u32
             std.hot.box_put<W8MockEventDynState>(sh, move s2)
         }
     }
@@ -13213,5 +13216,92 @@ test "mc264_agent_host_synth_input_and_state_telemetry" {
             assert c2.agent.host_synth_input
             rt_slot_put<RuntimeCore>(ch, move c2)
         }
+    }
+}
+
+test "mc264_survival_block_actor_held_hash_and_item_action_origin" {
+    provide { sys.SysC, RtC } {
+        let frame: Vec<u8> = Vec.filled<u8>(wire.HOST_FRAME_BYTES, 0u8)
+        let z_addrs: [u64; 256] = [0u64; 256]
+        let z_lens: [u64; 256] = [0u64; 256]
+        let z_gens: [u64; 256] = [0u64; 256]
+        let (px, pyz): (i32, i32) = w8_pack_pos64_pair(4i32, 64i32, -9i32)
+        let wrench_hash: u64 = 0xCAFE_BABE_1234_5678u64
+        let block_hash: u64 = 0x0BAD_F00D_DEAD_BEEFu64
+
+        // 1. Block events prefer non-zero HF_COMBAT_LOOT_ACTOR (dedicated server & LAN guest),
+        //    and fall back to HF_LOCAL_PLAYER_ENTITY / player_entity only when actor is 0.
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_HELD_ITEM_HASH, wrench_hash)
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_LOCAL_PLAYER_ENTITY, 0u64)
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_ACTOR, (1u64 << 32u64) | 77u64)
+        let ev_i: wire.EventRecord = wire.EventRecord {
+            kind: wire.EV_BLOCK_INTERACT,
+            mods: 3u16 | RT_EV_MOD_CREATIVE | RT_EV_MOD_COMMITTED,
+            a: px,
+            b: pyz,
+            c: 5u32,
+        }
+        let ci_ded: marrow.EventContext = rt_decode_server_event(ev_i, frame.view_of(), 0u64, z_addrs, z_lens, z_gens).1
+        assert ci_ded.player_id == 77u32
+        assert ci_ded.item_hash == wrench_hash
+        assert ci_ded.flags == RT_EV_FLAG_CREATIVE
+
+        // LAN: host is 11, guest actor is 88 -> guest wins on place/break/interact.
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_LOCAL_PLAYER_ENTITY, 11u64)
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_ACTOR, 88u64)
+        let ev_p: wire.EventRecord = wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 1u16 | RT_EV_MOD_CREATIVE, a: px, b: pyz, c: 5u32 }
+        let ev_b: wire.EventRecord = wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: RT_EV_MOD_COMMITTED, a: px, b: pyz, c: 5u32 }
+        let cp_lan: marrow.EventContext = rt_decode_server_event(ev_p, frame.view_of(), 11u64, z_addrs, z_lens, z_gens).1
+        let cb_lan: marrow.EventContext = rt_decode_server_event(ev_b, frame.view_of(), 11u64, z_addrs, z_lens, z_gens).1
+        assert cp_lan.player_id == 88u32 && cp_lan.flags == RT_EV_FLAG_CREATIVE && cp_lan.item_hash == wrench_hash
+        assert cb_lan.player_id == 88u32 && cb_lan.flags == RT_EV_FLAG_COMMITTED
+
+        // Actor == 0 falls back to HF_LOCAL_PLAYER_ENTITY.
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_ACTOR, 0u64)
+        let ci_fb: marrow.EventContext = rt_decode_server_event(ev_i, frame.view_of(), 0u64, z_addrs, z_lens, z_gens).1
+        assert ci_fb.player_id == 11u32
+
+        // Frame-only fallback for HOOK_BLOCK_INTERACT and HOOK_PLAYER_LEAVE also reads non-zero actor.
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_ACTOR, 99u64)
+        assert rt_event_from_frame(frame.view_of(), wire.HOOK_BLOCK_INTERACT, 11u64).player_id == 99u32
+        assert rt_event_from_frame(frame.view_of(), wire.HOOK_PLAYER_LEAVE, 11u64).player_id == 99u32
+
+        // 2. HOOK_ITEM_ACTION block-targeted at (0, 0, 0) (pos64 == 0) unpacks (0, 0, 0) instead of
+        //    keeping HF_PLAYER_BLOCK_POS and populates block_hash from HF_COMBAT_LOOT_TARGET.
+        wire.put_i32_le(mut frame.view_of_mut(), wire.HF_PLAYER_BLOCK_POS, 120i32)
+        wire.put_i32_le(mut frame.view_of_mut(), wire.HF_PLAYER_BLOCK_POS + 4u64, 70i32)
+        wire.put_i32_le(mut frame.view_of_mut(), wire.HF_PLAYER_BLOCK_POS + 8u64, -45i32)
+        wire.put_i32_le(mut frame.view_of_mut(), wire.HF_CLICKED_FACE, 1i32)
+        wire.put_u32_le(mut frame.view_of_mut(), wire.HF_INTERACT_FLAGS, RT_EV_FLAG_CREATIVE)
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_ACTOR, 42u64)
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_HASH, wrench_hash)
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_TARGET, block_hash)
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_POS64, 0u64)
+        let ia_origin: marrow.EventContext = rt_event_from_frame(frame.view_of(), wire.HOOK_ITEM_ACTION, 11u64)
+        assert ia_origin.player_id == 42u32
+        assert ia_origin.face == 1u8
+        assert ia_origin.x == 0i32 && ia_origin.y == 0i32 && ia_origin.z == 0i32
+        assert ia_origin.cx == 0i32 && ia_origin.cz == 0i32
+        assert ia_origin.block_hash == block_hash
+        assert ia_origin.item_hash == wrench_hash
+        assert ia_origin.flags == RT_EV_FLAG_CREATIVE
+
+        // 3. HOOK_ITEM_ACTION in-air (HF_CLICKED_FACE = -1 -> face 255) preserves player block pos
+        //    and does not copy HF_COMBAT_LOOT_TARGET into block_hash.
+        wire.put_i32_le(mut frame.view_of_mut(), wire.HF_CLICKED_FACE, -1i32)
+        let ia_air: marrow.EventContext = rt_event_from_frame(frame.view_of(), wire.HOOK_ITEM_ACTION, 11u64)
+        assert ia_air.face == 255u8
+        assert ia_air.x == 120i32 && ia_air.y == 70i32 && ia_air.z == -45i32
+        assert ia_air.block_hash == 0u64
+        assert ia_air.item_hash == wrench_hash
+
+        // 4. HOOK_ITEM_ACTION with EV_FLAG_ENTITY_INTERACT keeps target entity ID in block_hash
+        //    and exact mb_hash (even when 0) in item_hash.
+        wire.put_u32_le(mut frame.view_of_mut(), wire.HF_INTERACT_FLAGS, marrow.EV_FLAG_ENTITY_INTERACT)
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_HASH, 0u64)
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_TARGET, 555u64)
+        let ia_ent: marrow.EventContext = rt_event_from_frame(frame.view_of(), wire.HOOK_ITEM_ACTION, 11u64)
+        assert ia_ent.block_hash == 555u64
+        assert ia_ent.item_hash == 0u64
     }
 }

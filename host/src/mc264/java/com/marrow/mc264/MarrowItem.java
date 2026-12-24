@@ -13,6 +13,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
 
 /** Typed Minecraft {@code 26.4.1} item subclass backing a Marrow-registered item definition. */
 public class MarrowItem extends Item {
@@ -55,26 +56,37 @@ public class MarrowItem extends Item {
         Player player = ctx.getPlayer();
         BlockPos pos = ctx.getClickedPos();
         ItemStack stack = ctx.getItemInHand();
+        BlockState state = level.getBlockState(pos);
+        Identifier blockId = BuiltInRegistries.BLOCK.getKey(state.getBlock());
+        long blockHash = blockId != null ? Xxh64.hash(blockId.toString()) : 0L;
+        int handOrdinal = ctx.getHand().ordinal();
         boolean handled = runtime.dispatchItemAction(
             player != null ? player.getId() : 0L,
             Mc264Adapter.dimensionId(level),
             pos.getX(), pos.getY(), pos.getZ(),
             ctx.getClickedFace().get3DDataValue(),
-            Block.getId(level.getBlockState(pos)),
-            ctx.getHand().ordinal(),
+            Block.getId(state),
+            handOrdinal,
             player != null && player.isShiftKeyDown(),
             itemHash(),
             stack != null ? stack.getCount() : 0,
             stack,
             false,
-            player != null && player.isCreative()
+            player != null && player.isCreative(),
+            blockHash
         );
+        if (handled && player != null) {
+            runtime.recordHandledItemUseOn(player.getId(), handOrdinal, level.getGameTime());
+        }
         return handled ? InteractionResult.SUCCESS : InteractionResult.PASS;
     }
 
     @Override
     public InteractionResult use(Level level, Player player, InteractionHand hand) {
         if (runtime == null || level.isClientSide()) {
+            return InteractionResult.PASS;
+        }
+        if (player != null && runtime.consumeHandledItemUseOn(player.getId(), hand.ordinal(), level.getGameTime())) {
             return InteractionResult.PASS;
         }
         BlockPos pos = player.blockPosition();

@@ -1905,8 +1905,14 @@ priv fn rt_decode_server_event(
         let (x, y, z): (i32, i32, i32) = rt_unpack_pos64(pos64)
         let face_raw: u8 = (ev.mods & 7u16).to_u8()
         let hand: u8 = ((ev.mods >> 3u16) & 1u16).to_u8()
+        if frame_bytes.len() >= wire.HF_COMBAT_LOOT_ACTOR + 8u64 {
+            let actor: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_ACTOR)
+            if actor != 0u64 {
+                ctx.player_id = (actor & 0xFFFF_FFFFu64).to_u32()
+            }
+        }
         let sneaking: bool = (ev.mods & 16u16) != 0u16
-        let creative: bool = ev.kind == wire.EV_BLOCK_BREAK && (ev.mods & RT_EV_MOD_CREATIVE) != 0u16
+        let creative: bool = (ev.mods & RT_EV_MOD_CREATIVE) != 0u16
         let committed: bool = ev.kind == wire.EV_BLOCK_BREAK && (ev.mods & RT_EV_MOD_COMMITTED) != 0u16
         ctx.hook_id = rt_hook_bit_to_id(hook_bit)
         ctx.face = if face_raw <= 5u8 { face_raw } else { 0u8 }
@@ -2097,6 +2103,8 @@ priv fn rt_event_from_frame(
         let tf: u8 = frame_bytes[wire.HF_TARGET_BLOCK_FACE]
         if tf <= 5u8 {
             ctx.face = tf
+        } else if hook_bit == wire.HOOK_ITEM_ACTION {
+            ctx.face = 255u8
         }
     }
     ctx.flags = wire.get_u32_le(frame_bytes, wire.HF_INTERACT_FLAGS)
@@ -2115,12 +2123,20 @@ priv fn rt_event_from_frame(
             ctx.player_id = (actor & 0xFFFF_FFFFu64).to_u32()
         }
         let mb_hash: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_HASH)
+        let is_block_item_action: bool = hook_bit == wire.HOOK_ITEM_ACTION
+            && (ctx.flags & marrow.EV_FLAG_ENTITY_INTERACT) == 0u32
+            && ctx.face != 255u8
         if hook_bit == wire.HOOK_ITEM_ACTION {
             if (ctx.flags & marrow.EV_FLAG_ENTITY_INTERACT) != 0u32 {
                 ctx.block_hash = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_TARGET)
                 ctx.item_hash = mb_hash
-            } else if mb_hash != 0u64 {
-                ctx.item_hash = mb_hash
+            } else {
+                if mb_hash != 0u64 {
+                    ctx.item_hash = mb_hash
+                }
+                if is_block_item_action {
+                    ctx.block_hash = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_TARGET)
+                }
             }
         }
         if hook_bit == wire.HOOK_COMBAT_DAMAGE {
@@ -2130,7 +2146,7 @@ priv fn rt_event_from_frame(
             }
         }
         let mb_pos64: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_POS64)
-        if mb_pos64 != 0u64 {
+        if mb_pos64 != 0u64 || is_block_item_action {
             let (mx, my, mz): (i32, i32, i32) = rt_unpack_pos64(mb_pos64)
             ctx.x = mx
             ctx.y = my
@@ -2152,7 +2168,13 @@ priv fn rt_event_from_frame(
         ctx.x = if cx >= -134_217_728i32 && cx <= 134_217_727i32 { cx * 16i32 } else { 0i32 }
         ctx.y = 0i32
         ctx.z = if cz >= -134_217_728i32 && cz <= 134_217_727i32 { cz * 16i32 } else { 0i32 }
-    } else if hook_bit == wire.HOOK_COMMAND_EXEC {
+    } else if hook_bit == wire.HOOK_COMMAND_EXEC
+        || hook_bit == wire.HOOK_BLOCK_PLACE
+        || hook_bit == wire.HOOK_BLOCK_BREAK
+        || hook_bit == wire.HOOK_BLOCK_INTERACT
+        || hook_bit == wire.HOOK_PLAYER_JOIN
+        || hook_bit == wire.HOOK_PLAYER_LEAVE
+    {
         let actor: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_ACTOR)
         if actor != 0u64 {
             ctx.player_id = (actor & 0xFFFF_FFFFu64).to_u32()
@@ -8703,6 +8725,8 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
                     let decoded: marrow.EventContext = rt_decode_server_event(ev, core.frame.bytes, frame_player, core.clot_addrs, core.clot_lens, core.clot_gens).1
                     if want_kind == wire.EV_BLOCK_BREAK {
                         decoded.flags = decoded.flags | (wire.get_u32_le(core.frame.bytes, wire.HF_INTERACT_FLAGS) & RT_EV_FLAG_BREAK_EXTRA_MASK)
+                    } else if want_kind == wire.EV_BLOCK_PLACE || want_kind == wire.EV_BLOCK_INTERACT {
+                        decoded.flags = decoded.flags | (wire.get_u32_le(core.frame.bytes, wire.HF_INTERACT_FLAGS) & RT_EV_FLAG_CREATIVE)
                     }
                     decoded
                 },

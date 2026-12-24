@@ -46,6 +46,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -976,6 +977,9 @@ public final class HostCoreRuntime {
     private final AtomicBoolean pendingOldLightingChunkRebuild = new AtomicBoolean();
     private volatile Runnable chunkRebuildListener;
     private final AtomicBoolean lastBlockBreakSuppressVanillaDrops = new AtomicBoolean();
+    private static final int MAX_HANDLED_USE_ON_LATCHES = 256;
+    private final ConcurrentHashMap<Long, Long> handledUseOnTicks = new ConcurrentHashMap<>();
+    private final ThreadLocal<Long> activeServerCommandActor = new ThreadLocal<>();
 
     private volatile long lastHudPollNanos;
     private volatile boolean hudActive;
@@ -1008,6 +1012,7 @@ public final class HostCoreRuntime {
 
     private volatile WorldEventGate.DefIdResolver blockDefIdResolver;
     private volatile HeldStackMetaResolver heldStackMetaResolver;
+    private volatile ToLongFunction<Object> heldItemHashResolver;
     private volatile PlayerInvSync.ItemMaxStackResolver itemMaxStackResolverOverride;
     private volatile ServerCommandListener serverCommandListener;
     private volatile ClientCommandListener clientCommandListener;
@@ -1102,12 +1107,14 @@ public final class HostCoreRuntime {
         ) {
             int interactFlags = WorldEventGate.packEventFlags(eventKind, handOrdinal, sneaking, eventFlags);
             int mods = WorldEventGate.packInteractMods(face, handOrdinal, sneaking);
-            if (eventKind == HostAbi.EV_BLOCK_BREAK) {
+            if (eventKind == HostAbi.EV_BLOCK_BREAK
+                || eventKind == HostAbi.EV_BLOCK_PLACE
+                || eventKind == HostAbi.EV_BLOCK_INTERACT) {
                 if ((eventFlags & WorldEventGate.EV_FLAG_CREATIVE) != 0) {
                     interactFlags |= WorldEventGate.EV_FLAG_CREATIVE;
                     mods |= EV_MOD_CREATIVE;
                 }
-                if ((eventFlags & EV_FLAG_COMMITTED) != 0) {
+                if (eventKind == HostAbi.EV_BLOCK_BREAK && (eventFlags & EV_FLAG_COMMITTED) != 0) {
                     interactFlags |= EV_FLAG_COMMITTED;
                     mods |= EV_MOD_COMMITTED;
                 }
@@ -1133,18 +1140,23 @@ public final class HostCoreRuntime {
                     || eventKind == HostAbi.EV_BLOCK_INTERACT
                     || eventKind == HostAbi.EV_BLOCK_BREAK;
                 int stackMetaId = carryStackMeta ? resolveHeldStackMeta(heldStack) : 0;
+                long heldItemHash = carryStackMeta ? resolveHeldItemHash(heldStack) : 0L;
                 int out;
                 synchronized (eventContextLock) {
                     serverDimensionId = dimId;
                     boolean prevActive = serverDimensionDispatchActive;
                     int prevDim = hostFrame.getInt(HostAbi.HF_DIMENSION_ID);
                     long prevPos64 = carryStackMeta ? hostFrame.getLong(HostAbi.HF_COMBAT_LOOT_POS64) : 0L;
+                    long prevHeldItemHash = carryStackMeta ? hostFrame.getLong(HostAbi.HF_HELD_ITEM_HASH) : 0L;
+                    long prevActor = carryStackMeta ? hostFrame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR) : 0L;
                     serverDimensionDispatchActive = true;
                     try {
                         hostFrame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
                         hostFrame.putInt(HostAbi.HF_CLICKED_FACE, face);
                         hostFrame.putInt(HostAbi.HF_INTERACT_FLAGS, interactFlags);
                         if (carryStackMeta) {
+                            hostFrame.putLong(HostAbi.HF_HELD_ITEM_HASH, heldItemHash);
+                            hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, playerEntityId);
                             hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, blockPos64);
                             hostFrame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, stackMetaId != 0 ? (byte) 1 : (byte) 0);
                             hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS, stackMetaId);
@@ -1157,6 +1169,8 @@ public final class HostCoreRuntime {
                             hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS, 0);
                             hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS + 4L, 0);
                             hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, prevPos64);
+                            hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, prevActor);
+                            hostFrame.putLong(HostAbi.HF_HELD_ITEM_HASH, prevHeldItemHash);
                         }
                         serverDimensionDispatchActive = prevActive;
                         if (prevActive || !dedicatedServer) {
@@ -1168,7 +1182,7 @@ public final class HostCoreRuntime {
                 if (eventKind == HostAbi.EV_BLOCK_BREAK) {
                     lastBlockBreakSuppressVanillaDrops.set((out & HostAbi.OUT_SUPPRESS_VANILLA_DROPS) != 0);
                 }
-                drainServerCommands();
+                drainServerCommandsForActor(playerEntityId);
                 return out;
             }
             if (eventKind == HostAbi.EV_BLOCK_BREAK) {
@@ -1342,6 +1356,34 @@ public final class HostCoreRuntime {
             }
             diagRing.warn("HELD_STACK_META_FAIL", "HeldStackMetaResolver failed: " + t);
             return ComponentInternBridge.META_ID_EMPTY;
+        }
+    }
+
+    /** Sets the optional held-stack XXH64 item-ID hash resolver used to populate {@link HostAbi#HF_HELD_ITEM_HASH} on block events. */
+    public void setHeldItemHashResolver(ToLongFunction<Object> resolver) {
+        this.heldItemHashResolver = resolver;
+    }
+
+    ToLongFunction<Object> heldItemHashResolver() {
+        return this.heldItemHashResolver;
+    }
+
+    private long resolveHeldItemHash(Object heldStack) {
+        if (heldStack == null) {
+            return 0L;
+        }
+        ToLongFunction<Object> resolver = this.heldItemHashResolver;
+        if (resolver == null) {
+            return 0L;
+        }
+        try {
+            return resolver.applyAsLong(heldStack);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diagRing.warn("HELD_ITEM_HASH_FAIL", "heldItemHashResolver failed: " + t);
+            return 0L;
         }
     }
 
@@ -3884,6 +3926,7 @@ public final class HostCoreRuntime {
     public void onBeforeWorldLoad() {
         discardPendingChunkIngestRecords(true);
         clearPortMirrorRing();
+        clearAllHandledItemUseOn();
     }
 
     /** Handles world load and dispatches {@code HOOK_WORLD_LOAD}. */
@@ -3914,6 +3957,7 @@ public final class HostCoreRuntime {
         worldEventGate.reset();
         lastBlockBreakSuppressVanillaDrops.set(false);
         resetPlayerDestroyScopesOnTick();
+        clearAllHandledItemUseOn();
         if (initialized && backend.isBound() && !shutdownDone) {
             ensureComponentDeltaRing();
             publishComponentDeltaRingIfNeeded();
@@ -4059,7 +4103,7 @@ public final class HostCoreRuntime {
      * {@link #onWorldUnload()}).
      */
     public void onServerStop() {
-        stopServerInternal(true, null);
+        stopServerInternal(true, null, true);
     }
 
     /**
@@ -4067,7 +4111,16 @@ public final class HostCoreRuntime {
      * once, then clears {@code world_dir} and all world-scoped host state on full server stop.
      */
     public void onServerStop(Path targetWorldDir) {
-        stopServerInternal(true, targetWorldDir);
+        stopServerInternal(true, targetWorldDir, true);
+    }
+
+    /**
+     * Clears {@code world_dir} and all world-scoped host state on full server stop, optionally
+     * flushing {@code HOOK_WORLD_SAVE} first when {@code saveAllChunks} did not already save
+     * during shutdown.
+     */
+    public void onServerStop(Path targetWorldDir, boolean flushSave) {
+        stopServerInternal(true, targetWorldDir, flushSave);
     }
 
     /**
@@ -4077,13 +4130,13 @@ public final class HostCoreRuntime {
      */
     public void onDisconnect() {
         this.pendingOldLightingChunkRebuild.set(false);
-        stopServerInternal(false, null);
+        stopServerInternal(false, null, true);
     }
 
-    private void flushAndClearWorldDir(Path targetWorldDir) {
+    private void flushAndClearWorldDir(Path targetWorldDir, boolean flushSave) {
         Path prev = this.worldDir;
         Path flushDir = targetWorldDir != null ? targetWorldDir.toAbsolutePath() : prev;
-        if (flushDir != null && initialized && backend.isBound() && !shutdownDone) {
+        if (flushSave && flushDir != null && initialized && backend.isBound() && !shutdownDone) {
             try {
                 onWorldSave(flushDir);
             } catch (Throwable t) {
@@ -4092,20 +4145,21 @@ public final class HostCoreRuntime {
                     "Failed flushing world save before clearing world_dir: " + t);
             }
         }
-        boolean hadDir = this.worldDir != null || prev != null || flushDir != null;
+        boolean hadDir = this.worldDir != null || prev != null || (flushSave && flushDir != null);
         this.worldDir = null;
         if (hadDir && backend.isBound() && !shutdownDone) {
             sendConfig(0L, "world_dir", "");
         }
     }
 
-    private void stopServerInternal(boolean preservePendingWorldLoadChunks, Path targetWorldDir) {
+    private void stopServerInternal(boolean preservePendingWorldLoadChunks, Path targetWorldDir, boolean flushSave) {
         resetNetC2sDrainSchedule();
-        flushAndClearWorldDir(targetWorldDir);
+        flushAndClearWorldDir(targetWorldDir, flushSave);
         lastPublishedWorldProbeJson = null;
         lastPublishedServerStateJson = null;
         lastBlockBreakSuppressVanillaDrops.set(false);
         resetPlayerDestroyScopesOnTick();
+        clearAllHandledItemUseOn();
         synchronized (packetArenaLock) {
             localS2cQueue.clear();
             pendingS2cNotify = false;
@@ -4190,6 +4244,8 @@ public final class HostCoreRuntime {
         lastBlockBreakSuppressVanillaDrops.set(false);
         resetPlayerDestroyScopesOnTick();
         destroyDropGuard.remove();
+        clearAllHandledItemUseOn();
+        activeServerCommandActor.remove();
         registeredNetChannels.clear();
         pendingItemActionSnapshot.remove();
         this.lastNativeShaderSyncFrame = Long.MIN_VALUE;
@@ -4484,31 +4540,33 @@ public final class HostCoreRuntime {
             if (frame == null) {
                 return 0;
             }
-            frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, senderEntityId);
-            frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, cmdHash);
-            frame.putInt(HostAbi.HF_STATUS_LEN, n);
-            if (n > 0) {
-                frame.putBytes(HostAbi.HF_STATUS_DATA, utf8, 0, n);
-            }
-            encodeEventRecord(
-                cmdEventScratch, 0,
-                HostAbi.EV_COMMAND_EXEC, 0,
-                (int) senderEntityId, (int) cmdHash, (int) HostAbi.HF_STATUS_DATA
-            );
-            if (!tryPushEventRing(false, cmdEventScratch, 0, cmdEventScratch.length)) {
-                diagRing.warn(
-                    "SERVER_EVENT_RING_FULL",
-                    "Dropped server event kind=" + HostAbi.EV_COMMAND_EXEC
-                        + " dropped=" + rings.serverEvent.dropped()
-                );
-            }
+            long prevActor = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
             try {
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, senderEntityId);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, cmdHash);
+                frame.putInt(HostAbi.HF_STATUS_LEN, n);
+                if (n > 0) {
+                    frame.putBytes(HostAbi.HF_STATUS_DATA, utf8, 0, n);
+                }
+                encodeEventRecord(
+                    cmdEventScratch, 0,
+                    HostAbi.EV_COMMAND_EXEC, 0,
+                    (int) senderEntityId, (int) cmdHash, (int) HostAbi.HF_STATUS_DATA
+                );
+                if (!tryPushEventRing(false, cmdEventScratch, 0, cmdEventScratch.length)) {
+                    diagRing.warn(
+                        "SERVER_EVENT_RING_FULL",
+                        "Dropped server event kind=" + HostAbi.EV_COMMAND_EXEC
+                            + " dropped=" + rings.serverEvent.dropped()
+                    );
+                }
                 out = dispatchIfActive(HostAbi.HOOK_COMMAND_EXEC);
             } finally {
                 frame.putInt(HostAbi.HF_STATUS_LEN, 0);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, prevActor);
             }
         }
-        drainServerCommands();
+        drainServerCommandsForActor(senderEntityId);
         return out;
     }
 
@@ -4553,15 +4611,20 @@ public final class HostCoreRuntime {
             if (frame == null) {
                 return 0;
             }
-            frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, attackerId);
-            frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, victimId);
-            frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, weaponHash);
-            frame.putFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT, safeAmount);
-            frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, safeAmount);
-            frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) (flags & 0xFF));
-            out = dispatchIfActive(HostAbi.HOOK_COMBAT_DAMAGE);
+            try {
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, attackerId);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, victimId);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, weaponHash);
+                frame.putFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT, safeAmount);
+                frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, safeAmount);
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) (flags & 0xFF));
+                out = dispatchIfActive(HostAbi.HOOK_COMBAT_DAMAGE);
+            } finally {
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0L);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, 0L);
+            }
         }
-        drainServerCommands();
+        drainServerCommandsForActor(attackerId);
         return out;
     }
 
@@ -4644,7 +4707,7 @@ public final class HostCoreRuntime {
                 frame.putInt(HostAbi.HF_INTERACT_FLAGS, prevFlags);
             }
         }
-        drainServerCommands();
+        drainServerCommandsForActor(playerEntityId);
         return out;
     }
 
@@ -4780,6 +4843,35 @@ public final class HostCoreRuntime {
         boolean inAir,
         boolean creative
     ) {
+        return dispatchItemAction(
+            playerEntityId, dimId, x, y, z, face, blockStateId,
+            handOrdinal, sneaking, heldItemHash, count, heldStack, inAir, creative, 0L
+        );
+    }
+
+    /**
+     * Dispatches {@link HostAbi#HOOK_ITEM_ACTION} including the player's creative-mode flag and
+     * the clicked block's XXH64 registry-ID hash ({@code targetBlockHash}, stored in
+     * {@link HostAbi#HF_COMBAT_LOOT_TARGET} for block-targeted {@code useOn} calls and restored in
+     * {@code finally}).
+     */
+    public boolean dispatchItemAction(
+        long playerEntityId,
+        int dimId,
+        int x,
+        int y,
+        int z,
+        int face,
+        int blockStateId,
+        int handOrdinal,
+        boolean sneaking,
+        long heldItemHash,
+        int count,
+        Object heldStack,
+        boolean inAir,
+        boolean creative,
+        long targetBlockHash
+    ) {
         if (shutdownDone) {
             return false;
         }
@@ -4806,6 +4898,7 @@ public final class HostCoreRuntime {
             byte prevTargetFace = frame.getByte(HostAbi.HF_TARGET_BLOCK_FACE);
             int prevFace = frame.getInt(HostAbi.HF_CLICKED_FACE);
             int prevFlags = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+            long prevTargetHash = frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET);
             long prevHeldHash = frame.getLong(HostAbi.HF_HELD_STACK);
             int prevHeldCount = frame.getInt(HostAbi.HF_HELD_STACK + 8L);
             int prevHeldMeta = frame.getInt(HostAbi.HF_HELD_STACK + 12L);
@@ -4813,11 +4906,15 @@ public final class HostCoreRuntime {
                 frame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
                 frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, inAir ? 0 : blockStateId);
                 frame.putByte(HostAbi.HF_TARGET_BLOCK_FACE, inAir ? (byte) 255 : (byte) (clampedFace & 0xFF));
-                writeUseOnTarget(playerEntityId, heldItemHash, pos64, clampedFace, interactFlags, count, metaId);
+                writeUseOnTarget(
+                    playerEntityId, heldItemHash, pos64, clampedFace, interactFlags, count, metaId,
+                    inAir ? 0L : targetBlockHash
+                );
                 out = dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);
             } finally {
                 pendingItemActionSnapshot.remove();
                 clearUntargetedItemActionMailboxLocked(frame);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, prevTargetHash);
                 frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
                 frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, prevTargetBlock);
                 frame.putByte(HostAbi.HF_TARGET_BLOCK_FACE, prevTargetFace);
@@ -4828,7 +4925,7 @@ public final class HostCoreRuntime {
                 frame.putInt(HostAbi.HF_HELD_STACK + 12L, prevHeldMeta);
             }
         }
-        drainServerCommands();
+        drainServerCommandsForActor(playerEntityId);
         return (out & (HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_CANCEL_INTERACT)) != 0;
     }
 
@@ -4840,9 +4937,11 @@ public final class HostCoreRuntime {
         final int interactFlags;
         final int count;
         final int metaId;
+        final long targetBlockHash;
 
         ItemActionSnapshot(
-            long actorId, long itemHash, long pos64, int face, int interactFlags, int count, int metaId
+            long actorId, long itemHash, long pos64, int face, int interactFlags, int count, int metaId,
+            long targetBlockHash
         ) {
             this.actorId = actorId;
             this.itemHash = itemHash;
@@ -4851,6 +4950,7 @@ public final class HostCoreRuntime {
             this.interactFlags = interactFlags;
             this.count = count;
             this.metaId = metaId;
+            this.targetBlockHash = targetBlockHash;
         }
     }
 
@@ -4868,6 +4968,19 @@ public final class HostCoreRuntime {
         int count,
         int metaId
     ) {
+        writeUseOnTarget(actorId, itemHash, pos64, face, interactFlags, count, metaId, 0L);
+    }
+
+    void writeUseOnTarget(
+        long actorId,
+        long itemHash,
+        long pos64,
+        int face,
+        int interactFlags,
+        int count,
+        int metaId,
+        long targetBlockHash
+    ) {
         if (shutdownDone) {
             pendingItemActionSnapshot.remove();
             return;
@@ -4875,7 +4988,7 @@ public final class HostCoreRuntime {
         int clampedFace = (face >= 0 && face <= 5) ? face : -1;
         int clampedFlags = interactFlags & (WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | WorldEventGate.EV_FLAG_CREATIVE);
         pendingItemActionSnapshot.set(new ItemActionSnapshot(
-            actorId, itemHash, pos64, clampedFace, clampedFlags, Math.max(0, count), metaId
+            actorId, itemHash, pos64, clampedFace, clampedFlags, Math.max(0, count), metaId, targetBlockHash
         ));
     }
 
@@ -4898,6 +5011,7 @@ public final class HostCoreRuntime {
 
     private static void applyItemActionSnapshotLocked(OffHeapRegion frame, ItemActionSnapshot snap) {
         frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, snap.actorId);
+        frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, snap.targetBlockHash);
         frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, snap.itemHash);
         frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, snap.pos64);
         frame.putInt(HostAbi.HF_CLICKED_FACE, snap.face);
@@ -4909,6 +5023,7 @@ public final class HostCoreRuntime {
 
     private static void clearUntargetedItemActionMailboxLocked(OffHeapRegion frame) {
         frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0L);
+        frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, 0L);
         frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, 0L);
         frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, 0L);
         frame.putInt(HostAbi.HF_CLICKED_FACE, -1);
@@ -6709,6 +6824,87 @@ public final class HostCoreRuntime {
         }
         g.overflowDepth = 0;
     }
+    private static long useOnLatchKey(int playerId, int handOrdinal) {
+        return (Integer.toUnsignedLong(playerId) << 1) | (handOrdinal & 1L);
+    }
+
+    /**
+     * Records a server-handled block {@code useOn} (or block {@code useItemOn}) for
+     * {@code (playerId, handOrdinal)} at {@code gameTime} so the client's back-to-back fallback
+     * {@code ServerboundUseItemPacket} (sent when client-side {@code useOn} returns {@code PASS})
+     * is suppressed once within {@code 0..1} ticks (inside Minecraft's 4-tick {@code rightClickDelay}).
+     */
+    public void recordHandledItemUseOn(int playerId, int handOrdinal, long gameTime) {
+        if (shutdownDone) {
+            return;
+        }
+        if (handledUseOnTicks.size() >= MAX_HANDLED_USE_ON_LATCHES) {
+            handledUseOnTicks.entrySet().removeIf(e -> {
+                long dt = gameTime - e.getValue().longValue();
+                return dt < 0L || dt > 1L;
+            });
+            if (handledUseOnTicks.size() >= MAX_HANDLED_USE_ON_LATCHES) {
+                handledUseOnTicks.clear();
+            }
+        }
+        handledUseOnTicks.put(Long.valueOf(useOnLatchKey(playerId, handOrdinal)), Long.valueOf(gameTime));
+    }
+
+    /**
+     * Atomically consumes a pending {@link #recordHandledItemUseOn} latch for
+     * {@code (playerId, handOrdinal)} and returns {@code true} when {@code 0 <= gameTime - lastTick <= 1}.
+     */
+    public boolean consumeHandledItemUseOn(int playerId, int handOrdinal, long gameTime) {
+        Long prev = handledUseOnTicks.remove(Long.valueOf(useOnLatchKey(playerId, handOrdinal)));
+        if (prev == null) {
+            return false;
+        }
+        long dt = gameTime - prev.longValue();
+        return dt >= 0L && dt <= 1L;
+    }
+
+    /** Clears any pending {@code useOn} suppression latches for {@code playerId} (both hands). */
+    public void clearHandledItemUseOn(int playerId) {
+        handledUseOnTicks.remove(Long.valueOf(useOnLatchKey(playerId, 0)));
+        handledUseOnTicks.remove(Long.valueOf(useOnLatchKey(playerId, 1)));
+    }
+
+    /** Clears all pending {@code useOn} suppression latches across all players. */
+    public void clearAllHandledItemUseOn() {
+        handledUseOnTicks.clear();
+    }
+
+    /**
+     * Returns the acting entity ID bound to the current thread's {@link #drainServerCommandsForActor(long)}
+     * call, or {@code 0L} when draining outside a player-scoped event dispatch.
+     */
+    public long activeServerCommandActor() {
+        Long v = activeServerCommandActor.get();
+        return v != null ? v.longValue() : 0L;
+    }
+
+    /**
+     * Drains queued server commands while binding {@code actorEntityId} on the current thread so
+     * actor-less legacy commands such as {@link HostAbi#CMD_CONSUME_HELD} target the triggering player.
+     */
+    public int drainServerCommandsForActor(long actorEntityId) {
+        Long prev = activeServerCommandActor.get();
+        if (actorEntityId != 0L) {
+            activeServerCommandActor.set(Long.valueOf(actorEntityId));
+        } else {
+            activeServerCommandActor.remove();
+        }
+        try {
+            return drainServerCommands();
+        } finally {
+            if (prev != null) {
+                activeServerCommandActor.set(prev);
+            } else {
+                activeServerCommandActor.remove();
+            }
+        }
+    }
+
     public long clientTickCount() { return clientTickCount; }
     public long serverTickCount() { return serverTickCount; }
     public long frameCount() { return frameCount; }

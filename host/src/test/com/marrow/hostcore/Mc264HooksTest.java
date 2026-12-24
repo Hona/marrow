@@ -237,7 +237,11 @@ public final class Mc264HooksTest {
         buf.put(blkOff + 26, (byte) McntDefs.RENDER_CUTOUT);
         buf.putShort(blkOff + 28, (short) 1);
         buf.putShort(blkOff + 30, (short) 4);
-        buf.putInt(blkOff + 32, McntDefs.BLK_REQUIRES_TOOL | McntDefs.BLK_EMITS_REDSTONE);
+        check(McntDefs.BLK_FACE_CLICKED == (1 << 7), "BLK_FACE_CLICKED is bit 7");
+        check(McntDefs.BLK_NO_COLLISION == (1 << 8), "BLK_NO_COLLISION is bit 8");
+        int expectedFlags = McntDefs.BLK_REQUIRES_TOOL | McntDefs.BLK_EMITS_REDSTONE
+            | McntDefs.BLK_FACE_CLICKED | McntDefs.BLK_NO_COLLISION;
+        buf.putInt(blkOff + 32, expectedFlags);
         buf.putInt(blkOff + 36, 7);
         buf.putInt(blkOff + 40, 8);
         buf.putInt(blkOff + 44, 0xFF884422);
@@ -249,7 +253,7 @@ public final class Mc264HooksTest {
         check(d.defId() == 5 && "ember:forge".equals(d.id()) && d.idHash() == 0x1122334455667788L, "block identity");
         check(d.hardness() == 3.5f && d.blastRes() == 6.0f && d.lightLevel() == 13, "block strength/light");
         check(d.minToolTier() == 2 && d.renderLayer() == McntDefs.RENDER_CUTOUT && d.toolKindMask() == 1, "block tool/layer");
-        check(d.stateBits() == 4 && d.flags() == (McntDefs.BLK_REQUIRES_TOOL | McntDefs.BLK_EMITS_REDSTONE), "block flags");
+        check(d.stateBits() == 4 && d.flags() == expectedFlags, "block flags");
         check(d.modelId() == 7 && d.lootTableId() == 8 && d.mapColor() == 0xFF884422, "block ids/color");
         check(d.base().isNone(), "legacy MCNT without MBLB defaults to BlockBase.NONE");
         testDecodeBlockBasesFromMcnt();
@@ -2055,15 +2059,166 @@ public final class Mc264HooksTest {
             testNonSaveableMarrowEntityBehavior(meBytes, am);
         }
 
+        // Survival block-break, interaction, placement, DFU, and section-dirty wiring checks.
+        check(allRefs.contains("com/marrow/hostcore/HostCoreRuntime.setHeldItemHashResolver"),
+            "Mc264Adapter installs heldItemHashResolver");
+        check(allRefs.contains("com/marrow/hostcore/HostCoreRuntime.enterPlayerDestroyScope")
+                && allRefs.contains("com/marrow/hostcore/HostCoreRuntime.exitPlayerDestroyScope")
+                && allRefs.contains("com/marrow/hostcore/HostCoreRuntime.consumeLastBlockBreakSuppressVanillaDrops"),
+            "Mc264Adapter brackets destroyBlock with player destroy drop-suppression scope");
+        check(allRefs.contains("net/minecraft/network/protocol/game/ClientboundBlockUpdatePacket.<init>"),
+            "Mc264Adapter resends ClientboundBlockUpdatePacket on cancelled block break");
+        check(allRefs.contains("net/minecraft/world/level/material/PushReaction.IMMOVEABLE"),
+            "Mc264Adapter sets PushReaction.IMMOVEABLE on non-BLK_TICKLESS MarrowBlocks");
+        check(allRefs.contains("net/minecraft/world/level/block/state/BlockBehaviour$Properties.replaceable"),
+            "Mc264Adapter honors BLK_REPLACEABLE");
+        check(allRefs.contains("net/minecraft/world/level/block/state/BlockBehaviour$Properties.noCollision"),
+            "Mc264Adapter honors BLK_NO_COLLISION");
+        check(allRefs.contains("com/marrow/mc264/MarrowBlock.ACTIVE"),
+            "Mc264Adapter honors STATE_ACTIVE in lightLevel");
+        check(allRefs.contains("net/minecraft/SharedConstants.CHECK_DATA_FIXER_SCHEMA"),
+            "Mc264Adapter suppresses CHECK_DATA_FIXER_SCHEMA around EntityType.Builder.build");
+        check(allRefs.contains("net/minecraft/client/multiplayer/ClientLevel.setSectionRangeDirty"),
+            "Mc264Adapter wires CMD_MARK_SECTION_DIRTY and CMD_DIRTY_CHUNK to ClientLevel.setSectionRangeDirty");
+        check(allRefs.contains("net/minecraft/world/entity/player/Inventory.placeItemBackInInventory"),
+            "Mc264Adapter returns carried inventoryMenu stack on leave/death");
+
+        // Verify onPlayerLeave dispatches HOOK_PLAYER_LEAVE and drains server commands BEFORE removePlayer.
+        int idxDispatchLeave = -1;
+        int idxDrainLeave = -1;
+        int idxReturnCarried = -1;
+        int idxRemovePlayer = -1;
+        for (java.lang.classfile.MethodModel mm : am.methods()) {
+            if (!"onPlayerLeave".equals(mm.methodName().stringValue()) || mm.code().isEmpty()) {
+                continue;
+            }
+            int pos = 0;
+            for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                    String n = ii.name().stringValue();
+                    if ("dispatchIfActive".equals(n) && idxDispatchLeave < 0) idxDispatchLeave = pos;
+                    if ("drainServerCommandsForActor".equals(n) && idxDrainLeave < 0) idxDrainLeave = pos;
+                    if ("returnCarriedInventoryMenuItem".equals(n) && idxReturnCarried < 0) idxReturnCarried = pos;
+                    if ("removePlayer".equals(n) && "com/marrow/hostcore/PlayerInvSync".equals(ii.owner().asInternalName())) {
+                        idxRemovePlayer = pos;
+                    }
+                    pos++;
+                }
+            }
+        }
+        check(idxDispatchLeave >= 0 && idxDrainLeave > idxDispatchLeave
+                && idxReturnCarried > idxDrainLeave && idxRemovePlayer > idxReturnCarried,
+            "Mc264Adapter.onPlayerLeave runs dispatchIfActive -> drainServerCommandsForActor -> returnCarried -> removePlayer");
+
+        // Verify #283 chunk-gen flush runs in onBeforeServerStop (pre-save) while drop warnings/reset run in onServerStop,
+        // onBeforeDestroyBlock discards the shared suppress latch (no nested-break poisoning), and onServerPlayerDie syncs.
+        Set<String> beforeStopInv = new java.util.HashSet<>();
+        Set<String> stopInv = new java.util.HashSet<>();
+        Set<String> stopConsts = new java.util.HashSet<>();
+        Set<String> dieInv = new java.util.HashSet<>();
+        int consumeLatchCalls = 0;
+        int consumeLatchPopped = 0;
+        for (java.lang.classfile.MethodModel mm : am.methods()) {
+            if (mm.code().isEmpty()) continue;
+            String mn = mm.methodName().stringValue();
+            boolean prevWasConsume = false;
+            for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                if ("onBeforeDestroyBlock".equals(mn)) {
+                    if (prevWasConsume && ce instanceof java.lang.classfile.Instruction ins) {
+                        if (ins.opcode() == java.lang.classfile.Opcode.POP) {
+                            consumeLatchPopped++;
+                        }
+                        prevWasConsume = false;
+                    }
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                        && "consumeLastBlockBreakSuppressVanillaDrops".equals(ii.name().stringValue())) {
+                        consumeLatchCalls++;
+                        prevWasConsume = true;
+                    }
+                }
+                if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                    if ("onBeforeServerStop".equals(mn)) beforeStopInv.add(ii.name().stringValue());
+                    if ("onServerStop".equals(mn)) stopInv.add(ii.name().stringValue());
+                    if ("onServerPlayerDie".equals(mn)) dieInv.add(ii.name().stringValue());
+                } else if ("onServerStop".equals(mn)
+                    && ce instanceof java.lang.classfile.instruction.ConstantInstruction ci
+                    && ci.constantValue() instanceof String s) {
+                    stopConsts.add(s);
+                }
+            }
+        }
+        check(beforeStopInv.contains("flushPendingChunkGen") && beforeStopInv.contains("drainDeferredChunkGenWrites"),
+            "Mc264Adapter.onBeforeServerStop flushes deferred chunk-gen before saveAllChunks");
+        check(!stopInv.contains("flushPendingChunkGen") && !stopInv.contains("drainDeferredChunkGenWrites")
+                && stopInv.contains("resetChunkGenState")
+                && stopConsts.contains("CHUNK_GEN_DROPPED") && stopConsts.contains("CHUNK_GEN_WRITES_DROPPED"),
+            "Mc264Adapter.onServerStop warns and resets chunk-gen state at exit");
+        check(consumeLatchCalls == 2 && consumeLatchPopped == 2,
+            "Mc264Adapter.onBeforeDestroyBlock only clears shared suppress latch without ORing it into suppress");
+        check(dieInv.contains("broadcastChanges") && dieInv.contains("forceRepublishServerPlayerInventory"),
+            "Mc264Adapter.onServerPlayerDie broadcasts and republishes inventory when returning carried item");
+
         Path blockClass = adapterClass.resolveSibling("MarrowBlock.class");
         if (Files.isRegularFile(blockClass)) {
             ClassModel bm = ClassFile.of().parse(Files.readAllBytes(blockClass));
             Set<String> names = new java.util.HashSet<>();
+            Set<String> blockRefs = new java.util.HashSet<>();
+            boolean stateKeyReadsWaterlogged = false;
             for (java.lang.classfile.MethodModel mm : bm.methods()) {
-                names.add(mm.methodName().stringValue());
+                String mn = mm.methodName().stringValue();
+                names.add(mn);
+                if (mm.code().isPresent()) {
+                    for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                        if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                            blockRefs.add(ii.owner().asInternalName() + "." + ii.name().stringValue());
+                        } else if (ce instanceof java.lang.classfile.instruction.FieldInstruction fi) {
+                            String ref = fi.owner().asInternalName() + "." + fi.name().stringValue();
+                            blockRefs.add(ref);
+                            if ("stateKeyFor".equals(mn) && ref.endsWith(".WATERLOGGED")) {
+                                stateKeyReadsWaterlogged = true;
+                            }
+                        }
+                    }
+                }
             }
             check(names.contains("getShape") && names.contains("getCollisionShape") && names.contains("getOcclusionShape"),
                 "MarrowBlock overrides getShape, getCollisionShape, and getOcclusionShape");
+            check(names.contains("playerDestroy") && names.contains("rotate") && names.contains("mirror"),
+                "MarrowBlock overrides playerDestroy, rotate, and mirror");
+            check(blockRefs.contains("com/marrow/hostcore/HostCoreRuntime.shouldSuppressPlayerDestroyDrops")
+                    && blockRefs.contains("net/minecraft/stats/Stats.BLOCK_MINED")
+                    && blockRefs.contains("net/minecraft/server/level/ServerPlayer.causeFoodExhaustion"),
+                "MarrowBlock.playerDestroy suppresses drops while keeping stats and exhaustion");
+            check(!stateKeyReadsWaterlogged,
+                "MarrowBlock.stateKeyFor excludes STATE_WATERLOGGED to avoid MSH2 connection-arm collisions");
+        }
+
+        Path blockItemClass = adapterClass.resolveSibling("MarrowBlockItem.class");
+        if (Files.isRegularFile(blockItemClass)) {
+            ClassModel bim = ClassFile.of().parse(Files.readAllBytes(blockItemClass));
+            Set<String> names = new java.util.HashSet<>();
+            for (java.lang.classfile.MethodModel mm : bim.methods()) {
+                names.add(mm.methodName().stringValue());
+            }
+            check(names.contains("place") && names.contains("consumePendingClickedFace"),
+                "MarrowBlockItem captures clicked face in place()");
+        }
+
+        Path itemClass = adapterClass.resolveSibling("MarrowItem.class");
+        if (Files.isRegularFile(itemClass)) {
+            ClassModel im = ClassFile.of().parse(Files.readAllBytes(itemClass));
+            Set<String> itemRefs = new java.util.HashSet<>();
+            for (java.lang.classfile.MethodModel mm : im.methods()) {
+                mm.code().ifPresent(code -> {
+                    for (java.lang.classfile.CodeElement ce : code) {
+                        if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                            itemRefs.add(ii.name().stringValue());
+                        }
+                    }
+                });
+            }
+            check(itemRefs.contains("recordHandledItemUseOn") && itemRefs.contains("consumeHandledItemUseOn"),
+                "MarrowItem latches handled useOn and suppresses duplicate use()");
         }
 
         // Verify newNoopEntityRendererProvider executes a fresh `new MarrowNoopRendererProvider()`
@@ -2479,6 +2634,15 @@ public final class Mc264HooksTest {
                     c.aload(0).dup().getfield(cdServerPlayer, "rootVehicleWrites", ConstantDescs.CD_int)
                         .iconst_1().iadd().putfield(cdServerPlayer, "rootVehicleWrites", ConstantDescs.CD_int)
                         .return_());
+            cb.withMethodBody("die",
+                MethodTypeDesc.ofDescriptor("(Lnet/minecraft/world/damagesource/DamageSource;)V"),
+                pub, c -> c.return_());
+        }));
+        ClassDesc cdDamageSource = ClassDesc.ofInternalName("net/minecraft/world/damagesource/DamageSource");
+        map.put("net.minecraft.world.damagesource.DamageSource", cf.build(cdDamageSource, cb -> {
+            cb.withFlags(pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("()V"), pub, c ->
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V")).return_());
         }));
         map.put("net.minecraft.world.level.chunk.storage.EntityStorage", cf.build(cdEntityStorage, cb -> {
             cb.withFlags(pub);
@@ -2550,9 +2714,13 @@ public final class Mc264HooksTest {
                         c.aload(1).putstatic(cdAd, "lastVehicle", cdEnt);
                         c.getstatic(cdAd, "allowRide", ConstantDescs.CD_boolean).ireturn();
                     });
+                cb.withField("lastDiedPlayer", cdSp, pubStatic);
                 cb.withMethodBody("shouldSkipSaveParentVehicle",
                     MethodTypeDesc.of(ConstantDescs.CD_boolean, cdSp), pubStatic, c ->
                         c.getstatic(cdAd, "skipSave", ConstantDescs.CD_boolean).ireturn());
+                cb.withMethodBody("onServerPlayerDie",
+                    MethodTypeDesc.of(ConstantDescs.CD_void, cdSp), pubStatic, c ->
+                        c.aload(0).putstatic(cdAd, "lastDiedPlayer", cdSp).return_());
                 cb.withMethodBody("onStoreChunkEntities",
                     MethodTypeDesc.of(cdTag, cdCmp, ConstantDescs.CD_String, cdTag, cdCe), pubStatic, c -> {
                         c.aload(3).putstatic(cdAd, "lastChunkEntities", cdCe);
@@ -2600,6 +2768,11 @@ public final class Mc264HooksTest {
             saveParent.invoke(rider, new Object[] { null });
             check(spCls.getField("rootVehicleWrites").getInt(rider) == 1,
                 "synthetic saveParentVehicle runs when shouldSkipSaveParentVehicle returns false");
+
+            Class<?> dsCls = cl.loadClass("net.minecraft.world.damagesource.DamageSource");
+            spCls.getMethod("die", dsCls).invoke(rider, new Object[] { null });
+            check(adCls.getField("lastDiedPlayer").get(null) == rider,
+                "synthetic ServerPlayer.die invokes onServerPlayerDie");
 
             Object storage = esCls.getConstructor().newInstance();
             Object listTag = ltCls.getConstructor().newInstance();
@@ -3825,16 +3998,181 @@ public final class Mc264HooksTest {
         }
     }
 
+    /**
+     * Verifies {@link ClassFileHooker.Hook#exit} ({@link ClassFileHooker.Point#FINALLY}) runs on
+     * every normal return and uncaught exception (preserving {@code this} and rethrowing the exact
+     * exception), preserves inner typed {@code catch} handlers, is skipped when {@code HEAD_VETO}
+     * returns early, and does not re-enter itself when the exit hook throws.
+     */
+    private static void testFinallyHookRunsOnReturnAndThrowNotVeto() throws Exception {
+        boolean rejectedNonVoid = false;
+        try {
+            ClassFileHooker.Hook.exit("run", "(I)Z", "com/marrow/test/FinallySink", "bad", "()Z");
+        } catch (IllegalArgumentException expected) {
+            rejectedNonVoid = true;
+        }
+        check(rejectedNonVoid, "Hook.exit rejects non-void target descriptor");
+
+        int pub = ClassFile.ACC_PUBLIC;
+        int pubStatic = pub | ClassFile.ACC_STATIC;
+        ClassDesc cdTarget = ClassDesc.ofInternalName("com/marrow/test/FinallyTarget");
+        ClassDesc cdSink = ClassDesc.ofInternalName("com/marrow/test/FinallySink");
+        ClassDesc cdIae = ClassDesc.ofInternalName("java/lang/IllegalArgumentException");
+        ClassDesc cdIse = ClassDesc.ofInternalName("java/lang/IllegalStateException");
+        ClassDesc cdUoe = ClassDesc.ofInternalName("java/lang/UnsupportedOperationException");
+        ClassFile cf = ClassFile.of();
+
+        byte[] sinkBytes = cf.build(cdSink, cb -> {
+            cb.withFlags(pub);
+            cb.withField("veto", ConstantDescs.CD_boolean, pubStatic);
+            cb.withField("throwInExit", ConstantDescs.CD_boolean, pubStatic);
+            cb.withField("beforeCount", ConstantDescs.CD_int, pubStatic);
+            cb.withField("exitCount", ConstantDescs.CD_int, pubStatic);
+            cb.withField("lastSelf", ConstantDescs.CD_Object, pubStatic);
+            cb.withMethodBody("before", MethodTypeDesc.of(ConstantDescs.CD_boolean, cdTarget), pubStatic, c -> {
+                c.getstatic(cdSink, "beforeCount", ConstantDescs.CD_int).iconst_1().iadd()
+                    .putstatic(cdSink, "beforeCount", ConstantDescs.CD_int);
+                c.getstatic(cdSink, "veto", ConstantDescs.CD_boolean).ireturn();
+            });
+            cb.withMethodBody("after", MethodTypeDesc.of(ConstantDescs.CD_void, cdTarget), pubStatic, c -> {
+                c.getstatic(cdSink, "exitCount", ConstantDescs.CD_int).iconst_1().iadd()
+                    .putstatic(cdSink, "exitCount", ConstantDescs.CD_int);
+                c.aload(0).putstatic(cdSink, "lastSelf", ConstantDescs.CD_Object);
+                java.lang.classfile.Label ok = c.newLabel();
+                c.getstatic(cdSink, "throwInExit", ConstantDescs.CD_boolean).ifeq(ok);
+                c.new_(cdUoe).dup().loadConstant("exit-boom")
+                    .invokespecial(cdUoe, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_String))
+                    .athrow();
+                c.labelBinding(ok).return_();
+            });
+        });
+
+        // mode 0 -> return true; mode 1 -> early return false; mode 2 -> throw & catch IAE -> return true;
+        // mode 3 -> throw uncaught ISE("body-boom").
+        byte[] targetRaw = cf.build(cdTarget, cb -> {
+            cb.withFlags(pub);
+            cb.withField("bodyRuns", ConstantDescs.CD_int, pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("()V"), pub, c ->
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V")).return_());
+            cb.withMethodBody("run", MethodTypeDesc.ofDescriptor("(I)Z"), pub, c -> {
+                c.aload(0).dup().getfield(cdTarget, "bodyRuns", ConstantDescs.CD_int).iconst_1().iadd()
+                    .putfield(cdTarget, "bodyRuns", ConstantDescs.CD_int);
+                java.lang.classfile.Label not1 = c.newLabel();
+                java.lang.classfile.Label not2 = c.newLabel();
+                java.lang.classfile.Label not3 = c.newLabel();
+                c.iload(1).iconst_1().if_icmpne(not1);
+                c.iconst_0().ireturn();
+                c.labelBinding(not1);
+                c.iload(1).iconst_2().if_icmpne(not2);
+                java.lang.classfile.Label ts = c.newLabel();
+                java.lang.classfile.Label te = c.newLabel();
+                java.lang.classfile.Label th = c.newLabel();
+                c.labelBinding(ts);
+                c.new_(cdIae).dup().loadConstant("caught")
+                    .invokespecial(cdIae, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_String))
+                    .athrow();
+                c.labelBinding(te);
+                c.labelBinding(th);
+                c.pop().iconst_1().ireturn();
+                c.exceptionCatch(ts, te, th, cdIae);
+                c.labelBinding(not2);
+                c.iload(1).iconst_3().if_icmpne(not3);
+                c.new_(cdIse).dup().loadConstant("body-boom")
+                    .invokespecial(cdIse, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_String))
+                    .athrow();
+                c.labelBinding(not3);
+                c.iconst_1().ireturn();
+            });
+        });
+
+        Map<String, byte[]> map = new HashMap<>();
+        map.put("com.marrow.test.FinallySink", sinkBytes);
+        map.put("com.marrow.test.FinallyTarget", targetRaw);
+        ClassHierarchyResolver resolver = resolverForByteMap(map);
+        byte[] patched = ClassFileHooker.apply(targetRaw, List.of(
+            ClassFileHooker.Hook.headVeto("run", "(I)Z",
+                "com/marrow/test/FinallySink", "before", "(Lcom/marrow/test/FinallyTarget;)Z",
+                ClassFileHooker.Arg.THIS),
+            ClassFileHooker.Hook.exit("run", "(I)Z",
+                "com/marrow/test/FinallySink", "after", "(Lcom/marrow/test/FinallyTarget;)V",
+                ClassFileHooker.Arg.THIS)
+        ), List.of(), resolver);
+        check(patched != null && ClassFileHooker.verify(patched, resolver).isEmpty(),
+            "synthetic FINALLY-patched class verifies cleanly");
+        map.put("com.marrow.test.FinallyTarget", patched);
+
+        ClassLoader cl = new ByteMapClassLoader(map, Mc264HooksTest.class.getClassLoader());
+        Class<?> sinkCls = cl.loadClass("com.marrow.test.FinallySink");
+        Class<?> tgtCls = cl.loadClass("com.marrow.test.FinallyTarget");
+        Object tgt = tgtCls.getConstructor().newInstance();
+        Method run = tgtCls.getMethod("run", int.class);
+
+        // 1. HEAD_VETO returns early -> FINALLY does NOT run.
+        sinkCls.getField("veto").setBoolean(null, true);
+        check(Boolean.FALSE.equals(run.invoke(tgt, 0)), "FINALLY: veto returns false");
+        check(sinkCls.getField("beforeCount").getInt(null) == 1
+                && sinkCls.getField("exitCount").getInt(null) == 0
+                && tgtCls.getField("bodyRuns").getInt(tgt) == 0,
+            "FINALLY: skipped on HEAD_VETO early return");
+
+        // 2. Normal return (mode 0) and early return (mode 1) -> FINALLY runs once each.
+        sinkCls.getField("veto").setBoolean(null, false);
+        check(Boolean.TRUE.equals(run.invoke(tgt, 0)), "FINALLY: mode 0 returns true");
+        check(sinkCls.getField("exitCount").getInt(null) == 1
+                && sinkCls.getField("lastSelf").get(null) == tgt,
+            "FINALLY: ran once on normal return with this");
+        check(Boolean.FALSE.equals(run.invoke(tgt, 1)), "FINALLY: mode 1 returns false");
+        check(sinkCls.getField("exitCount").getInt(null) == 2,
+            "FINALLY: ran once on early return");
+
+        // 3. Internally caught exception (mode 2) -> inner catch wins, FINALLY runs once.
+        check(Boolean.TRUE.equals(run.invoke(tgt, 2)), "FINALLY: mode 2 inner catch returns true");
+        check(sinkCls.getField("exitCount").getInt(null) == 3,
+            "FINALLY: ran once when inner catch handled exception");
+
+        // 4. Uncaught exception (mode 3) -> FINALLY runs once and rethrows original exception.
+        sinkCls.getField("lastSelf").set(null, null);
+        Throwable caught = null;
+        try {
+            run.invoke(tgt, 3);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            caught = ite.getCause();
+        }
+        check(caught instanceof IllegalStateException && "body-boom".equals(caught.getMessage()),
+            "FINALLY: rethrows original uncaught exception");
+        check(sinkCls.getField("exitCount").getInt(null) == 4
+                && sinkCls.getField("lastSelf").get(null) == tgt,
+            "FINALLY: ran once on uncaught exception with this");
+
+        // 5. Exit hook throwing on normal return is NOT re-entered by catch-all.
+        sinkCls.getField("throwInExit").setBoolean(null, true);
+        Throwable exitCaught = null;
+        try {
+            run.invoke(tgt, 0);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            exitCaught = ite.getCause();
+        }
+        check(exitCaught instanceof UnsupportedOperationException && "exit-boom".equals(exitCaught.getMessage()),
+            "FINALLY: propagates exit-hook exception");
+        check(sinkCls.getField("exitCount").getInt(null) == 5,
+            "FINALLY: throwing exit hook is not invoked twice");
+    }
+
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 20, "expected 20 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 40,
-            "expected 40 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 41,
-            "expected 41 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 42, "expected 42 client target classes, got " + clientTargets.size());
-        for (String cls : List.of(Mc264Hooks.CLS_ENTITY, Mc264Hooks.CLS_SERVER_PLAYER, Mc264Hooks.CLS_ENTITY_STORAGE)) {
+        check(serverTargets.size() == 21, "expected 21 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 41,
+            "expected 41 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 42,
+            "expected 42 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 43, "expected 43 client target classes, got " + clientTargets.size());
+        for (String cls : List.of(
+            Mc264Hooks.CLS_ENTITY,
+            Mc264Hooks.CLS_SERVER_PLAYER,
+            Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE,
+            Mc264Hooks.CLS_ENTITY_STORAGE
+        )) {
             check(Mc264Hooks.isTargetClass(cls, true), "server targets " + cls);
             check(Mc264Hooks.isTargetClass(cls, false), "client targets " + cls);
         }
@@ -3916,6 +4254,32 @@ public final class Mc264HooksTest {
                 && hook.point() == ClassFileHooker.Point.TAIL
                 && hook.targetName().equals("onBlockEntityChanged")),
             "server hooks static BlockEntity.setChanged(Level, BlockPos, BlockState) tail");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE, true).stream().anyMatch(hook ->
+            hook.methodName().equals("destroyBlock")
+                && hook.point() == ClassFileHooker.Point.HEAD_VETO
+                && hook.targetName().equals("onBeforeDestroyBlock")),
+            "server hooks ServerPlayerGameMode.destroyBlock headVeto");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE, true).stream().anyMatch(hook ->
+            hook.methodName().equals("destroyBlock")
+                && hook.point() == ClassFileHooker.Point.FINALLY
+                && hook.targetName().equals("onAfterDestroyBlock")),
+            "server hooks ServerPlayerGameMode.destroyBlock exit (FINALLY)");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER, true).stream().anyMatch(hook ->
+            hook.methodName().equals("die")
+                && hook.point() == ClassFileHooker.Point.HEAD
+                && hook.targetName().equals("onServerPlayerDie")),
+            "server hooks ServerPlayer.die head");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER, true).stream().anyMatch(hook ->
+            hook.methodName().equals("stopServer")
+                && hook.point() == ClassFileHooker.Point.HEAD
+                && hook.targetName().equals("onBeforeServerStop")),
+            "server hooks MinecraftServer.stopServer head with onBeforeServerStop");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER, true).stream().anyMatch(hook ->
+            hook.methodName().equals("stopServer")
+                && hook.point() == ClassFileHooker.Point.FINALLY
+                && hook.targetName().equals("onServerStop")),
+            "server hooks MinecraftServer.stopServer exit (FINALLY) with onServerStop");
+        testFinallyHookRunsOnReturnAndThrowNotVeto();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_CHUNK_CACHE, true), "server targets ServerChunkCache");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHUNK_MAP, true), "server targets ChunkMap");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, false), "client targets ClientLevel");
@@ -4123,6 +4487,59 @@ public final class Mc264HooksTest {
                             "(Lnet/minecraft/world/level/storage/ValueOutput;)V");
                         check(inv.contains(Mc264Hooks.ADAPTER + ".shouldSkipSaveParentVehicle"),
                             "patched 26.4.1 ServerPlayer.saveParentVehicle calls shouldSkipSaveParentVehicle");
+                        Set<String> dieInv = methodInvokes(patched, "die",
+                            "(Lnet/minecraft/world/damagesource/DamageSource;)V");
+                        check(dieInv.contains(Mc264Hooks.ADAPTER + ".onServerPlayerDie"),
+                            "patched 26.4.1 ServerPlayer.die calls onServerPlayerDie");
+                    } else if (Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "destroyBlock", "(Lnet/minecraft/core/BlockPos;)Z");
+                        check(inv.contains(Mc264Hooks.ADAPTER + ".onBeforeDestroyBlock")
+                                && inv.contains(Mc264Hooks.ADAPTER + ".onAfterDestroyBlock"),
+                            "patched 26.4.1 ServerPlayerGameMode.destroyBlock brackets with onBefore/onAfterDestroyBlock");
+                        boolean hasCatchAll = false;
+                        for (java.lang.classfile.MethodModel mm : ClassFile.of().parse(patched).methods()) {
+                            if ("destroyBlock".equals(mm.methodName().stringValue()) && mm.code().isPresent()) {
+                                hasCatchAll = mm.code().get().exceptionHandlers().stream()
+                                    .anyMatch(eh -> eh.catchType().isEmpty());
+                            }
+                        }
+                        check(hasCatchAll, "patched 26.4.1 destroyBlock installs catch-all FINALLY handler");
+                    } else if (Mc264Hooks.CLS_SERVER.equals(internal)) {
+                        ClassModel sm = ClassFile.of().parse(patched);
+                        int iBefore = -1, iSave = -1, iStop = -1, stopCalls = 0;
+                        boolean sawTypedBeforeCatchAll = false;
+                        boolean hasCatchAll = false;
+                        for (java.lang.classfile.MethodModel mm : sm.methods()) {
+                            if (!"stopServer".equals(mm.methodName().stringValue()) || mm.code().isEmpty()) continue;
+                            int k = 0;
+                            for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                                    String n = ii.name().stringValue();
+                                    if ("onBeforeServerStop".equals(n) && iBefore < 0) iBefore = k;
+                                    if ("saveAllChunks".equals(n)) iSave = k;
+                                    if ("onServerStop".equals(n)) {
+                                        if (iStop < 0) iStop = k;
+                                        stopCalls++;
+                                    }
+                                    k++;
+                                }
+                            }
+                            int lastTyped = -1, firstCatchAll = -1, ei = 0;
+                            for (java.lang.classfile.instruction.ExceptionCatch eh : mm.code().get().exceptionHandlers()) {
+                                if (eh.catchType().isPresent()) {
+                                    lastTyped = ei;
+                                } else if (firstCatchAll < 0) {
+                                    firstCatchAll = ei;
+                                }
+                                ei++;
+                            }
+                            hasCatchAll = firstCatchAll >= 0;
+                            sawTypedBeforeCatchAll = hasCatchAll && (lastTyped < 0 || lastTyped < firstCatchAll);
+                        }
+                        check(iBefore >= 0 && iSave > iBefore && iStop > iSave && stopCalls >= 2,
+                            "patched 26.4.1 stopServer orders onBeforeServerStop < saveAllChunks < onServerStop (return + finally)");
+                        check(hasCatchAll && sawTypedBeforeCatchAll,
+                            "patched 26.4.1 stopServer places catch-all FINALLY after original typed handlers");
                     } else if (Mc264Hooks.CLS_ENTITY_STORAGE.equals(internal)) {
                         Set<String> inv = methodInvokes(patched, "storeEntities",
                             "(Lnet/minecraft/world/level/entity/ChunkEntities;)V");
@@ -4228,6 +4645,8 @@ public final class Mc264HooksTest {
                     }
                     if (Mc264Hooks.CLS_ENTITY.equals(internal)
                         || Mc264Hooks.CLS_SERVER_PLAYER.equals(internal)
+                        || Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE.equals(internal)
+                        || Mc264Hooks.CLS_SERVER.equals(internal)
                         || Mc264Hooks.CLS_ENTITY_STORAGE.equals(internal)
                         || Mc264Hooks.CLS_LEVEL_CHUNK.equals(internal)) {
                         byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);

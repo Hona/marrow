@@ -846,6 +846,79 @@ test "state_bits canonical constants non-overlapping and roundtrip" {
     assert got_all.state_bits == combined
 }
 
+test "block flags canonical constants non-overlapping and roundtrip" {
+    assert BLK_REQUIRES_TOOL == 1u32
+    assert BLK_OPAQUE == 2u32
+    assert BLK_TICKLESS == 4u32
+    assert BLK_REPLACEABLE == 8u32
+    assert BLK_WATERLOGGABLE == 16u32
+    assert BLK_SUB_BOX_SHAPE == 32u32
+    assert BLK_EMITS_REDSTONE == 64u32
+    assert BLK_FACE_CLICKED == 128u32
+    assert BLK_NO_COLLISION == 256u32
+
+    let bits: [u32; 9] = [
+        BLK_REQUIRES_TOOL,
+        BLK_OPAQUE,
+        BLK_TICKLESS,
+        BLK_REPLACEABLE,
+        BLK_WATERLOGGABLE,
+        BLK_SUB_BOX_SHAPE,
+        BLK_EMITS_REDSTONE,
+        BLK_FACE_CLICKED,
+        BLK_NO_COLLISION,
+    ]
+    let combined: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 9u64 {
+        assert bits[i] != 0u32
+        assert (combined & bits[i]) == 0u32
+        combined = combined | bits[i]
+        i += 1u64
+    }
+    assert combined == 0x01FFu32
+
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    let d_fc: BlockDef = make_block_def(1u32)
+    d_fc.state_bits = STATE_FACING_6
+    d_fc.flags = BLK_FACE_CLICKED | BLK_SUB_BOX_SHAPE
+    b.add_block("marrow", "flg_face_clicked", d_fc)
+
+    let d_nc: BlockDef = make_block_def(2u32)
+    d_nc.flags = BLK_NO_COLLISION | BLK_REPLACEABLE | BLK_TICKLESS
+    b.add_block("marrow", "flg_no_collision", d_nc)
+
+    let d_all: BlockDef = make_block_def(3u32)
+    d_all.flags = combined
+    b.add_block("marrow", "flg_all", d_all)
+
+    let raw: Vec<u8> = b.finish()
+    assert verify_digest(raw).is_ok()
+    assert STRIDE_BLOCK == 48u32
+    assert wire.get_u32_le(raw, CONTENT_HEADER_BYTES + 8u64) == STRIDE_BLOCK
+    let blk_off: u64 = wire.get_u32_le(raw, CONTENT_HEADER_BYTES).to_u64()
+
+    let .Some(got_fc) = find_block(raw, id_hash("marrow", "flg_face_clicked")) else {
+        assert false
+        return
+    }
+    assert got_fc.flags == (BLK_FACE_CLICKED | BLK_SUB_BOX_SHAPE)
+    assert got_fc.state_bits == STATE_FACING_6
+
+    let .Some(got_nc) = find_block(raw, id_hash("marrow", "flg_no_collision")) else {
+        assert false
+        return
+    }
+    assert got_nc.flags == (BLK_NO_COLLISION | BLK_REPLACEABLE | BLK_TICKLESS)
+
+    let .Some(all_idx) = find_index(raw, TBL_BLOCK, id_hash("marrow", "flg_all")) else {
+        assert false
+        return
+    }
+    let rec: u64 = blk_off + all_idx.to_u64() * 48u64
+    assert wire.get_u32_le(raw, rec + 32u64) == combined
+}
+
 test "BlockShapeBox pack_u48 unpack_u48 edge cases" {
     let full: BlockShapeBox = BlockShapeBox.full_cube()
     assert full.min_x == 0u8 && full.min_y == 0u8 && full.min_z == 0u8

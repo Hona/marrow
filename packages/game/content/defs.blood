@@ -83,6 +83,10 @@ pub const BLK_WATERLOGGABLE: u32 = 1u32 << 4u32
 pub const BLK_SUB_BOX_SHAPE: u32 = 1u32 << 5u32
 /// `BlockDef.flags`: block can emit a redstone signal.
 pub const BLK_EMITS_REDSTONE: u32 = 1u32 << 6u32
+/// `BlockDef.flags`: with `STATE_FACING_6`, orient `facing` opposite the clicked face to attach to the target block.
+pub const BLK_FACE_CLICKED: u32 = 1u32 << 7u32
+/// `BlockDef.flags`: block has no physical entity collision (`Properties.noCollision()`).
+pub const BLK_NO_COLLISION: u32 = 1u32 << 8u32
 
 /// `BlockDef.state_bits`: block carries a horizontal `facing` state property (`NORTH..EAST`).
 pub const STATE_FACING: u16 = 1u16 << 0u16

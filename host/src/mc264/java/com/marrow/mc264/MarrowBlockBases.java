@@ -6,6 +6,8 @@ import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.WorldEventGate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.stats.Stats;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.LivingEntity;
@@ -24,6 +26,7 @@ import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.WallBlock;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockSetType;
@@ -118,6 +121,7 @@ public final class MarrowBlockBases {
     static boolean fireInteract(
         HostCoreRuntime runtime,
         Block self,
+        BlockState state,
         Level level,
         BlockPos pos,
         Player player,
@@ -128,7 +132,8 @@ public final class MarrowBlockBases {
         if (runtime == null) {
             return false;
         }
-        return runtime.onBlockEvent(
+        int flags = (player != null && player.isCreative()) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
+        int rc = runtime.onBlockEvent(
             level.isClientSide(),
             false,
             HostAbi.EV_BLOCK_INTERACT,
@@ -136,17 +141,36 @@ public final class MarrowBlockBases {
             Mc264Adapter.dimensionId(level),
             pos.getX(), pos.getY(), pos.getZ(),
             hit.getDirection().get3DDataValue(),
-            self,
+            state != null ? state : self,
             hand,
             player != null && player.isShiftKeyDown(),
-            stack
-        ) != 0;
+            stack,
+            flags
+        );
+        if ((rc & MarrowBlock.INTERACT_CANCEL_MASK) != 0) {
+            if (!level.isClientSide() && player != null && stack != null && !stack.isEmpty()
+                && stack.getItem() instanceof MarrowItem) {
+                runtime.recordHandledItemUseOn(player.getId(), hand, level.getGameTime());
+            }
+            return true;
+        }
+        return false;
     }
 
-    static void firePlaced(HostCoreRuntime runtime, Block self, Level level, BlockPos pos, LivingEntity placer, ItemStack stack) {
+    static void firePlaced(
+        HostCoreRuntime runtime,
+        Block self,
+        BlockState state,
+        Level level,
+        BlockPos pos,
+        LivingEntity placer,
+        ItemStack stack
+    ) {
+        int face = MarrowBlock.resolvePlacedFace(state);
         if (runtime == null) {
             return;
         }
+        int flags = (placer instanceof Player p && p.isCreative()) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
         runtime.onBlockEvent(
             level.isClientSide(),
             false,
@@ -154,15 +178,23 @@ public final class MarrowBlockBases {
             placer != null ? placer.getId() : 0L,
             Mc264Adapter.dimensionId(level),
             pos.getX(), pos.getY(), pos.getZ(),
-            0,
-            self,
+            face,
+            state != null ? state : self,
             0,
             placer != null && placer.isShiftKeyDown(),
-            stack
+            stack,
+            flags
         );
     }
 
-    static void firePlayerBreak(HostCoreRuntime runtime, Block self, Level level, BlockPos pos, Player player) {
+    static void firePlayerBreak(
+        HostCoreRuntime runtime,
+        Block self,
+        BlockState state,
+        Level level,
+        BlockPos pos,
+        Player player
+    ) {
         if (runtime == null) {
             return;
         }
@@ -175,12 +207,31 @@ public final class MarrowBlockBases {
             Mc264Adapter.dimensionId(level),
             pos.getX(), pos.getY(), pos.getZ(),
             0,
-            self,
+            state != null ? state : self,
             0,
             player != null && player.isShiftKeyDown(),
-            ItemStack.EMPTY,
+            player != null ? player.getMainHandItem() : ItemStack.EMPTY,
             flags
         );
+    }
+
+    static boolean suppressPlayerDestroy(
+        HostCoreRuntime runtime,
+        Block self,
+        ServerLevel level,
+        ServerPlayer player,
+        BlockPos pos
+    ) {
+        if (runtime != null && pos != null
+            && runtime.shouldSuppressPlayerDestroyDrops(
+                level, WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ()))) {
+            if (player != null) {
+                player.awardStat(Stats.BLOCK_MINED.get(self));
+                player.causeFoodExhaustion(0.005f);
+            }
+            return true;
+        }
+        return false;
     }
 
     static void fireRemoved(HostCoreRuntime runtime, Block self, ServerLevel level, BlockPos pos) {
@@ -214,16 +265,22 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, hd.ordinal(), st) ? InteractionResult.SUCCESS : super.useItemOn(st, s, l, p, pl, hd, h);
+            if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
+                return InteractionResult.SUCCESS;
+            }
+            return super.useItemOn(st, s, l, p, pl, hd, h);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, l, p, pl, st);
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
-            firePlayerBreak(runtime, this, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override public void playerDestroy(ServerLevel l, ServerPlayer pl, BlockPos p, BlockState s, BlockEntity be, ItemStack tool) {
+            if (!suppressPlayerDestroy(runtime, this, l, pl, p)) { super.playerDestroy(l, pl, p, s, be, tool); }
         }
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
@@ -242,16 +299,22 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, hd.ordinal(), st) ? InteractionResult.SUCCESS : super.useItemOn(st, s, l, p, pl, hd, h);
+            if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
+                return InteractionResult.SUCCESS;
+            }
+            return super.useItemOn(st, s, l, p, pl, hd, h);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, l, p, pl, st);
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
-            firePlayerBreak(runtime, this, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override public void playerDestroy(ServerLevel l, ServerPlayer pl, BlockPos p, BlockState s, BlockEntity be, ItemStack tool) {
+            if (!suppressPlayerDestroy(runtime, this, l, pl, p)) { super.playerDestroy(l, pl, p, s, be, tool); }
         }
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
@@ -270,16 +333,22 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, hd.ordinal(), st) ? InteractionResult.SUCCESS : super.useItemOn(st, s, l, p, pl, hd, h);
+            if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
+                return InteractionResult.SUCCESS;
+            }
+            return super.useItemOn(st, s, l, p, pl, hd, h);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, l, p, pl, st);
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
-            firePlayerBreak(runtime, this, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override public void playerDestroy(ServerLevel l, ServerPlayer pl, BlockPos p, BlockState s, BlockEntity be, ItemStack tool) {
+            if (!suppressPlayerDestroy(runtime, this, l, pl, p)) { super.playerDestroy(l, pl, p, s, be, tool); }
         }
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
@@ -298,16 +367,22 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, hd.ordinal(), st) ? InteractionResult.SUCCESS : super.useItemOn(st, s, l, p, pl, hd, h);
+            if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
+                return InteractionResult.SUCCESS;
+            }
+            return super.useItemOn(st, s, l, p, pl, hd, h);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, l, p, pl, st);
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
-            firePlayerBreak(runtime, this, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override public void playerDestroy(ServerLevel l, ServerPlayer pl, BlockPos p, BlockState s, BlockEntity be, ItemStack tool) {
+            if (!suppressPlayerDestroy(runtime, this, l, pl, p)) { super.playerDestroy(l, pl, p, s, be, tool); }
         }
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
@@ -326,16 +401,22 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, hd.ordinal(), st) ? InteractionResult.SUCCESS : super.useItemOn(st, s, l, p, pl, hd, h);
+            if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
+                return InteractionResult.SUCCESS;
+            }
+            return super.useItemOn(st, s, l, p, pl, hd, h);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, l, p, pl, st);
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
-            firePlayerBreak(runtime, this, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override public void playerDestroy(ServerLevel l, ServerPlayer pl, BlockPos p, BlockState s, BlockEntity be, ItemStack tool) {
+            if (!suppressPlayerDestroy(runtime, this, l, pl, p)) { super.playerDestroy(l, pl, p, s, be, tool); }
         }
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
@@ -354,16 +435,22 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, hd.ordinal(), st) ? InteractionResult.SUCCESS : super.useItemOn(st, s, l, p, pl, hd, h);
+            if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
+                return InteractionResult.SUCCESS;
+            }
+            return super.useItemOn(st, s, l, p, pl, hd, h);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, l, p, pl, st);
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
-            firePlayerBreak(runtime, this, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override public void playerDestroy(ServerLevel l, ServerPlayer pl, BlockPos p, BlockState s, BlockEntity be, ItemStack tool) {
+            if (!suppressPlayerDestroy(runtime, this, l, pl, p)) { super.playerDestroy(l, pl, p, s, be, tool); }
         }
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
@@ -382,16 +469,22 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, hd.ordinal(), st) ? InteractionResult.SUCCESS : super.useItemOn(st, s, l, p, pl, hd, h);
+            if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
+                return InteractionResult.SUCCESS;
+            }
+            return super.useItemOn(st, s, l, p, pl, hd, h);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, l, p, pl, st);
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
-            firePlayerBreak(runtime, this, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override public void playerDestroy(ServerLevel l, ServerPlayer pl, BlockPos p, BlockState s, BlockEntity be, ItemStack tool) {
+            if (!suppressPlayerDestroy(runtime, this, l, pl, p)) { super.playerDestroy(l, pl, p, s, be, tool); }
         }
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
@@ -410,16 +503,22 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, hd.ordinal(), st) ? InteractionResult.SUCCESS : super.useItemOn(st, s, l, p, pl, hd, h);
+            if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
+                return InteractionResult.SUCCESS;
+            }
+            return super.useItemOn(st, s, l, p, pl, hd, h);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, l, p, pl, st);
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
-            firePlayerBreak(runtime, this, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override public void playerDestroy(ServerLevel l, ServerPlayer pl, BlockPos p, BlockState s, BlockEntity be, ItemStack tool) {
+            if (!suppressPlayerDestroy(runtime, this, l, pl, p)) { super.playerDestroy(l, pl, p, s, be, tool); }
         }
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
@@ -438,16 +537,22 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, hd.ordinal(), st) ? InteractionResult.SUCCESS : super.useItemOn(st, s, l, p, pl, hd, h);
+            if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
+                return InteractionResult.SUCCESS;
+            }
+            return super.useItemOn(st, s, l, p, pl, hd, h);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, l, p, pl, st);
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
-            firePlayerBreak(runtime, this, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override public void playerDestroy(ServerLevel l, ServerPlayer pl, BlockPos p, BlockState s, BlockEntity be, ItemStack tool) {
+            if (!suppressPlayerDestroy(runtime, this, l, pl, p)) { super.playerDestroy(l, pl, p, s, be, tool); }
         }
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
@@ -466,16 +571,22 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, hd.ordinal(), st) ? InteractionResult.SUCCESS : super.useItemOn(st, s, l, p, pl, hd, h);
+            if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
+                return InteractionResult.SUCCESS;
+            }
+            return super.useItemOn(st, s, l, p, pl, hd, h);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, l, p, pl, st);
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
-            firePlayerBreak(runtime, this, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override public void playerDestroy(ServerLevel l, ServerPlayer pl, BlockPos p, BlockState s, BlockEntity be, ItemStack tool) {
+            if (!suppressPlayerDestroy(runtime, this, l, pl, p)) { super.playerDestroy(l, pl, p, s, be, tool); }
         }
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
@@ -494,16 +605,22 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
-            return fireInteract(runtime, this, l, p, pl, h, hd.ordinal(), st) ? InteractionResult.SUCCESS : super.useItemOn(st, s, l, p, pl, hd, h);
+            if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
+                return InteractionResult.SUCCESS;
+            }
+            return super.useItemOn(st, s, l, p, pl, hd, h);
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
-            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, l, p, pl, st);
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
-            firePlayerBreak(runtime, this, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override public void playerDestroy(ServerLevel l, ServerPlayer pl, BlockPos p, BlockState s, BlockEntity be, ItemStack tool) {
+            if (!suppressPlayerDestroy(runtime, this, l, pl, p)) { super.playerDestroy(l, pl, p, s, be, tool); }
         }
         @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
             super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);

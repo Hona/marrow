@@ -45,6 +45,7 @@ public final class Mc264Hooks {
     public static final String CLS_CLIENT_CHUNK_CACHE = "net/minecraft/client/multiplayer/ClientChunkCache";
     public static final String CLS_PLAYER_LIST = "net/minecraft/server/players/PlayerList";
     public static final String CLS_SERVER_PLAYER = "net/minecraft/server/level/ServerPlayer";
+    public static final String CLS_SERVER_PLAYER_GAME_MODE = "net/minecraft/server/level/ServerPlayerGameMode";
     public static final String CLS_COMMANDS = "net/minecraft/commands/Commands";
     public static final String CLS_ENTITY = "net/minecraft/world/entity/Entity";
     public static final String CLS_ENTITY_TYPE = "net/minecraft/world/entity/EntityType";
@@ -95,7 +96,11 @@ public final class Mc264Hooks {
                 ADAPTER, "onServerTick", "(Lnet/minecraft/server/MinecraftServer;)V", Arg.THIS),
             Hook.tail("saveAllChunks", "(ZZZ)Z",
                 ADAPTER, "onServerSave", "(Lnet/minecraft/server/MinecraftServer;)V", Arg.THIS),
+            // Mark shutdown start and flush deferred chunk-gen before removeAllForShutdown/saveAllChunks,
+            // and tear down world_dir on exit (normal return or thrown exception).
             Hook.head("stopServer", "()V",
+                ADAPTER, "onBeforeServerStop", "(Lnet/minecraft/server/MinecraftServer;)V", Arg.THIS),
+            Hook.exit("stopServer", "()V",
                 ADAPTER, "onServerStop", "(Lnet/minecraft/server/MinecraftServer;)V", Arg.THIS)
         )),
         Map.entry(CLS_LEVEL_CHUNK, List.of(
@@ -208,7 +213,34 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/level/storage/ValueOutput;)V",
                 ADAPTER, "shouldSkipSaveParentVehicle",
                 "(Lnet/minecraft/server/level/ServerPlayer;)Z",
+                Arg.THIS),
+            // Return or drop any carried inventoryMenu stack before dropAllDeathLoot so items held
+            // on the cursor inside a MarrowScreen are never stranded or voided on death.
+            Hook.head(
+                "die",
+                "(Lnet/minecraft/world/damagesource/DamageSource;)V",
+                ADAPTER, "onServerPlayerDie",
+                "(Lnet/minecraft/server/level/ServerPlayer;)V",
                 Arg.THIS)
+        )),
+        Map.entry(CLS_SERVER_PLAYER_GAME_MODE, List.of(
+            // Fire EV_BLOCK_BREAK before playerWillDestroy/removeBlock so OUT_CANCEL_EVENT vetoes
+            // the break (and resends the block state) and OUT_SUPPRESS_VANILLA_DROPS is scoped
+            // strictly across every return path of destroyBlock.
+            Hook.headVeto(
+                "destroyBlock",
+                "(Lnet/minecraft/core/BlockPos;)Z",
+                ADAPTER, "onBeforeDestroyBlock",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/GameType;)Z",
+                Arg.field(CLS_SERVER_PLAYER_GAME_MODE, "level", "Lnet/minecraft/server/level/ServerLevel;"),
+                Arg.field(CLS_SERVER_PLAYER_GAME_MODE, "player", "Lnet/minecraft/server/level/ServerPlayer;"),
+                Arg.aload(1),
+                Arg.field(CLS_SERVER_PLAYER_GAME_MODE, "gameModeForPlayer", "Lnet/minecraft/world/level/GameType;")),
+            Hook.exit(
+                "destroyBlock",
+                "(Lnet/minecraft/core/BlockPos;)Z",
+                ADAPTER, "onAfterDestroyBlock",
+                "()V")
         )),
         Map.entry(CLS_ENTITY_STORAGE, List.of(
             // Persist saveable non-player passengers riding a non-saveable MarrowEntity as
