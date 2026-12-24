@@ -84,6 +84,7 @@ public final class VirtualPackV2Test {
             testMc26CustomLoaderModelParentUnwrap();
             testDevAssetOverrides();
             testIssue341DevAssetValidation();
+            testMc264WorldgenAndDatapackSupport();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -8069,6 +8070,383 @@ public final class VirtualPackV2Test {
             throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
         }
         checksPassed++;
+    }
+
+    private static void testMc264WorldgenAndDatapackSupport() throws IOException {
+        // 1. Clean-room synthetic 26.4.1 worldgen datapack (issue #405).
+        StringBuilder deepDf = new StringBuilder();
+        int okDepth = 180;
+        for (int i = 0; i < okDepth; i++) {
+            deepDf.append("{\"type\":\"minecraft:abs\",\"input\":");
+        }
+        deepDf.append("0.5");
+        for (int i = 0; i < okDepth; i++) {
+            deepDf.append('}');
+        }
+        StringBuilder tooDeepDf = new StringBuilder();
+        int badDepth = 265;
+        for (int i = 0; i < badDepth; i++) {
+            tooDeepDf.append("{\"type\":\"minecraft:abs\",\"input\":");
+        }
+        tooDeepDf.append("0.5");
+        for (int i = 0; i < badDepth; i++) {
+            tooDeepDf.append('}');
+        }
+
+        String biome = "{\"carvers\":[],\"downfall\":0.5,\"effects\":{\"water_color\":\"#3f76e4\"},"
+            + "\"features\":[[],[],[],[],[],[],[],[],[],[],[\"testgen:marker_placed\",\"testgen:inline_placed\"]],"
+            + "\"has_precipitation\":false,\"temperature\":0.6}";
+        String nativeFeat = "{\"type\":\"minecraft:no_op\"}";
+        String legacyOre = "{\"type\":\"minecraft:ore\",\"config\":{\"size\":6,\"discard_chance_on_air_exposure\":0.0,"
+            + "\"targets\":[{\"target\":{\"predicate_type\":\"minecraft:tag_match\",\"tag\":\"minecraft:stone_ore_replaceables\"},"
+            + "\"state\":{\"Name\":\"minecraft:iron_ore\"}}]}}";
+        String matCond = "{\"type\":\"minecraft:stone_depth\",\"add_surface_depth\":true,\"offset\":0,"
+            + "\"secondary_depth_range\":0,\"surface_type\":\"floor\"}";
+        String matRule = "{\"type\":\"minecraft:condition\",\"if_true\":\"testgen:is_floor\","
+            + "\"then_run\":{\"type\":\"minecraft:block\",\"result_state\":\"minecraft:stone\"}}";
+        String bsp = "{\"type\":\"minecraft:weighted\",\"entries\":[{\"data\":\"minecraft:stone\",\"weight\":1}]}";
+        String carver = "{\"type\":\"minecraft:canyon\",\"probability\":0.01,\"y\":{\"absolute\":32},"
+            + "\"yScale\":1.0,\"vertical_rotation\":0.0}";
+        String noise = "{\"firstOctave\":-7,\"amplitudes\":[1.0,1.0]}";
+        String placedDiskClay = "{\"feature\":\"minecraft:disk_clay\",\"placement\":["
+            + "{\"type\":\"minecraft:in_square\"},"
+            + "{\"type\":\"minecraft:heightmap\",\"heightmap\":\"OCEAN_FLOOR_WG\"},"
+            + "{\"type\":\"minecraft:block_predicate_filter\",\"predicate\":{"
+            + "\"type\":\"minecraft:matching_fluids\",\"fluids\":\"minecraft:water\",\"state\":{\"source\":\"true\"}}},"
+            + "{\"type\":\"minecraft:biome\"}]}";
+        String placedGeode = "{\"feature\":\"minecraft:amethyst_geode\",\"placement\":["
+            + "{\"type\":\"minecraft:random_chance\",\"chance\":0.05},"
+            + "{\"type\":\"minecraft:height_range\",\"height\":{\"type\":\"minecraft:uniform\","
+            + "\"min_inclusive\":{\"above_bottom\":6},\"max_inclusive\":{\"relative_to_sea_level\":-20}}},"
+            + "{\"type\":\"minecraft:offset\",\"x\":{\"type\":\"minecraft:very_biased_to_bottom\",\"min_inclusive\":-4,\"max_inclusive\":4},"
+            + "\"y\":0,\"z\":{\"type\":\"minecraft:trapezoid\",\"min\":-3,\"max\":3,\"plateau\":1}},"
+            + "{\"type\":\"minecraft:cuboid\",\"xz_size\":2,\"y_size\":3,\"include_edges\":false,\"include_interior\":true},"
+            + "{\"type\":\"minecraft:randomly_selected\",\"placements\":[{\"type\":\"minecraft:in_square\"},{\"type\":\"minecraft:biome\"}]},"
+            + "{\"type\":\"minecraft:block_predicate_filter\",\"predicate\":{\"type\":\"minecraft:all_of\",\"predicates\":["
+            + "{\"type\":\"minecraft:below_heightmap\",\"heightmap\":\"MOTION_BLOCKING\"},"
+            + "{\"type\":\"minecraft:height_range\",\"min_inclusive\":{\"above_bottom\":0},\"max_inclusive\":{\"relative_to_sea_level\":10}},"
+            + "{\"type\":\"minecraft:matching_biomes\",\"biomes\":[\"testgen:skylands\",\"minecraft:plains\"]},"
+            + "{\"type\":\"minecraft:volume_match\",\"min\":[-1,-1,-1],\"max\":[1,2,1],\"match\":{\"type\":\"minecraft:true\"}},"
+            + "{\"type\":\"minecraft:would_survive\",\"state\":\"minecraft:oak_sapling\"},"
+            + "{\"type\":\"minecraft:would_survive\",\"state\":{\"id\":\"minecraft:oak_sapling\",\"properties\":{\"stage\":\"0\"}}}"
+            + "]}}]}";
+        String placedMarker = "{\"feature\":\"testgen:marker\",\"placement\":[]}";
+        String placedLegacy = "{\"feature\":\"testgen:legacy_ore\",\"placement\":[{\"type\":\"minecraft:in_square\"}]}";
+        String placedInline = "{\"feature\":{\"type\":\"minecraft:no_op\"},\"placement\":[]}";
+        String placedShadow = "{\"feature\":\"testgen:shadowed\",\"placement\":[]}";
+        String noiseSettings = "{\"default_fluid\":\"minecraft:water\",\"disable_mob_generation\":false,"
+            + "\"legacy_random_source\":false,\"sea_level\":63,\"noise\":{\"min_y\":-64,\"height\":384},"
+            + "\"material_rule\":\"testgen:surface\","
+            + "\"debug_functions\":[{\"function\":\"testgen:overworld/base_erosion\",\"label\":\"Erosion\"},"
+            + "{\"function\":{\"type\":\"minecraft:abs\",\"input\":\"testgen:overworld/base_erosion\"},\"label\":\"Abs\"}],"
+            + "\"noise_router\":{\"final_density\":\"testgen:overworld/base_erosion\"},"
+            + "\"spawn_target\":[{\"testgen:overworld/base_erosion\":[-0.5,0.5]}]}";
+        String procListDataFirst = "{\"processors\":[{\"processor_type\":\"minecraft:rule\",\"rules\":[{"
+            + "\"input_predicate\":{\"predicate_type\":\"minecraft:always_true\"},"
+            + "\"location_predicate\":{\"predicate_type\":\"minecraft:always_true\"},"
+            + "\"output_state\":\"minecraft:chest\","
+            + "\"block_entity_modifier\":{\"data\":{\"type\":\"testgen:custom_nbt\",\"neoforge:tag\":1,\"extra\":2},"
+            + "\"type\":\"minecraft:append_static\"}}]}]}";
+        String procListArrayRoot = "[{\"processor_type\":\"minecraft:block_rot\",\"integrity\":0.9}]";
+        String templatePool = "{\"fallback\":\"minecraft:empty\",\"elements\":[{\"weight\":1,"
+            + "\"element\":{\"element_type\":\"minecraft:single_pool_element\",\"location\":\"testgen:camp\","
+            + "\"processors\":\"testgen:camp_proc\",\"projection\":\"rigid\"}}]}";
+        String structure = "{\"type\":\"minecraft:jigsaw\",\"biomes\":\"#testgen:has_camp\",\"step\":\"surface_structures\","
+            + "\"spawn_overrides\":{},\"start_pool\":\"testgen:camp_pool\",\"size\":1,\"start_height\":{\"absolute\":0},"
+            + "\"max_distance_from_center\":64,\"use_expansion_hack\":false}";
+        String structureSet = "{\"structures\":[{\"structure\":\"testgen:camp\",\"weight\":1}],"
+            + "\"placement\":{\"type\":\"minecraft:random_spread\",\"salt\":12345,\"spacing\":24,\"separation\":8}}";
+        String dimType = "{\"ambient_light\":0.0,\"coordinate_scale\":1.0,\"has_ceiling\":false,\"has_skylight\":true,"
+            + "\"height\":384,\"logical_height\":384,\"min_y\":-64,\"infiniburn\":\"#minecraft:infiniburn_overworld\","
+            + "\"monster_spawn_block_light_limit\":0,\"monster_spawn_light_level\":0}";
+        String dimension = "{\"type\":\"testgen:sky_type\",\"generator\":{\"type\":\"minecraft:noise\","
+            + "\"biome_source\":{\"type\":\"minecraft:fixed\",\"biome\":\"testgen:skylands\"},"
+            + "\"settings\":{\"debug_functions\":[{\"function\":\"testgen:overworld/base_erosion\",\"label\":\"E\"}]}}}";
+        String worldPreset = "{\"dimensions\":{\"minecraft:overworld\":{\"type\":\"testgen:sky_type\","
+            + "\"generator\":{\"type\":\"minecraft:noise\",\"biome_source\":{\"type\":\"minecraft:fixed\","
+            + "\"biome\":\"testgen:skylands\"},\"settings\":\"minecraft:overworld\"}}}}";
+        String flatPreset = "{\"display\":\"minecraft:grass_block\",\"settings\":{\"biome\":\"testgen:skylands\","
+            + "\"layers\":[{\"block\":\"minecraft:bedrock\",\"height\":1}]}}";
+        String multiNoise = "{\"preset\":\"minecraft:overworld\"}";
+        String predicate = "{\"type\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:conditional\","
+            + "\"condition\":\"testgen:helper\",\"if_true\":1.0,\"if_false\":0.0}}";
+        String itemMod = "{\"tag\":{\"type\":\"testgen:relic\",\"neoforge:meta\":1},"
+            + "\"type\":\"minecraft:set_custom_data\",\"condition\":\"testgen:always_ok\"}";
+        String lootTable = "{\"type\":\"minecraft:chest\",\"pools\":[{\"rolls\":1,\"condition\":\"testgen:always_ok\","
+            + "\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"minecraft:shield\",\"condition\":\"testgen:always_ok\","
+            + "\"modifier\":[{\"type\":\"minecraft:set_custom_data\",\"tag\":{\"type\":\"testgen:relic\",\"forge:k\":1}},"
+            + "{\"type\":\"minecraft:set_components\",\"components\":{"
+            + "\"minecraft:custom_data\":{\"type\":\"testgen:cd\"},"
+            + "\"minecraft:entity_data\":{\"id\":\"minecraft:pig\",\"type\":\"testgen:nbt\"},"
+            + "\"minecraft:block_entity_data\":{\"id\":\"minecraft:chest\",\"type\":\"testgen:nbt\"},"
+            + "\"minecraft:blocks_attacks\":{\"damage_reductions\":[{\"type\":\"testgen:arcane\",\"base\":1.0,\"factor\":0.5}]}"
+            + "}}]}]}]}";
+        String damageType = "{\"exhaustion\":0.1,\"message_id\":\"testgen.arcane\",\"scaling\":\"never\"}";
+        String enchant264 = "{\"anvil_cost\":2,\"description\":{\"translate\":\"enchantment.testgen.frost\"},"
+            + "\"max_cost\":{\"base\":20,\"per_level_above_first\":5},\"max_level\":2,"
+            + "\"min_cost\":{\"base\":5,\"per_level_above_first\":5},\"slots\":[\"feet\"],"
+            + "\"supported_items\":\"#minecraft:enchantable/foot_armor\",\"weight\":2,"
+            + "\"effects\":{\"minecraft:post_attack\":[{\"enchanted\":\"victim\",\"affected\":\"attacker\","
+            + "\"effect\":{\"type\":\"minecraft:damage_entity\",\"damage_type\":\"testgen:arcane\","
+            + "\"min_damage\":1.0,\"max_damage\":2.0},"
+            + "\"requirements\":{\"type\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:conditional\","
+            + "\"condition\":\"testgen:always_ok\",\"if_true\":0.5,\"if_false\":0.1}}}],"
+            + "\"minecraft:location_changed\":[{\"effect\":{\"type\":\"minecraft:replace_disk\","
+            + "\"radius\":2.0,\"height\":1.0,\"block_state\":{\"id\":\"minecraft:frosted_ice\",\"properties\":{\"age\":\"0\"}},"
+            + "\"predicate\":{\"type\":\"minecraft:below_heightmap\",\"heightmap\":\"MOTION_BLOCKING\"}},"
+            + "\"requirements\":\"testgen:always_ok\"}]}}";
+        String biomeColors = "{\"testgen:skylands\":{\"color\":\"#88ccff\",\"type\":\"testgen:meta\"}}";
+        String structureIcons = "{\"testgen:camp\":\"testgen:icon\"}";
+        String cTag = "{\"values\":[\"testgen:skylands\"]}";
+
+        List<RawEntry> good = Arrays.asList(
+            entry("data/testgen/worldgen/biome/skylands.json", biome),
+            entry("data/testgen/worldgen/density_function/overworld/base_erosion.json", deepDf.toString()),
+            entry("data/testgen/worldgen/density_function/zero.json", "0.0"),
+            entry("data/testgen/worldgen/density_function/alias.json", "\"testgen:overworld/base_erosion\""),
+            entry("data/testgen/worldgen/feature/marker.json", nativeFeat),
+            entry("data/testgen/worldgen/configured_feature/legacy_ore.json", legacyOre),
+            entry("data/testgen/worldgen/material_condition/is_floor.json", matCond),
+            entry("data/testgen/worldgen/material_rule/surface.json", matRule),
+            entry("data/testgen/worldgen/block_state_provider/stone.json", bsp),
+            entry("data/testgen/worldgen/carver/canyon.json", carver),
+            entry("data/testgen/worldgen/noise/base.json", noise),
+            entry("data/minecraft/worldgen/placed_feature/disk_clay.json", placedDiskClay),
+            entry("data/minecraft/worldgen/placed_feature/amethyst_geode.json", placedGeode),
+            entry("data/testgen/worldgen/placed_feature/marker_placed.json", placedMarker),
+            entry("data/testgen/worldgen/placed_feature/legacy_placed.json", placedLegacy),
+            entry("data/testgen/worldgen/placed_feature/inline_placed.json", placedInline),
+            entry("data/minecraft/worldgen/noise_settings/overworld.json", noiseSettings),
+            entry("data/testgen/worldgen/processor_list/camp_proc.json", procListDataFirst),
+            entry("data/testgen/worldgen/processor_list/rot.json", procListArrayRoot),
+            entry("data/testgen/worldgen/template_pool/camp_pool.json", templatePool),
+            entry("data/testgen/worldgen/structure/camp.json", structure),
+            entry("data/testgen/worldgen/structure_set/camps.json", structureSet),
+            entry("data/testgen/dimension_type/sky_type.json", dimType),
+            entry("data/testgen/dimension/sky_dim.json", dimension),
+            entry("data/testgen/worldgen/world_preset/all_skylands.json", worldPreset),
+            entry("data/testgen/worldgen/flat_level_generator_preset/sky_flat.json", flatPreset),
+            entry("data/testgen/worldgen/multi_noise_biome_source_parameter_list/sky.json", multiNoise),
+            entry("data/testgen/predicate/always_ok.json", predicate),
+            entry("data/testgen/item_modifier/relic.json", itemMod),
+            entry("data/testgen/loot_table/chests/camp.json", lootTable),
+            entry("data/testgen/damage_type/arcane.json", damageType),
+            entry("data/testgen/enchantment/frost.json", enchant264),
+            entry("data/testgen/world_clock/sky.json", "{}"),
+            entryRaw("data/testgen/structure/camp.nbt".getBytes(StandardCharsets.UTF_8), new byte[] { 0x1f, (byte) 0x8b, 0x08, 0x00 }),
+            entry("data/testgen/function/init.mcfunction", "say hello\n"),
+            entry("data/testgen/tags/worldgen/biome/has_camp.json", cTag),
+            entry("data/c/tags/worldgen/biome/is_sky.json", cTag),
+            entry("data/c/worldgen/biome_colors.json", biomeColors),
+            entry("data/c/worldgen/structure_icons.json", structureIcons)
+        );
+        VfsSection goodVfs = buildVfsList(good);
+        VirtualPackV2 vpGood = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpGood.mountSlot(0, goodVfs.vfs, goodVfs.arena);
+        check(vpGood.unloadedServerData().isEmpty(),
+            "26.4.1 synthetic datapack has 0 unloaded entries, got: " + vpGood.unloadedServerData());
+        checkEq(0, vpGood.deferredServerDataCount(), "26.4.1 synthetic datapack deferred count 0");
+        checkStr(noiseSettings, vpGood.getResource(true, "minecraft", "worldgen/noise_settings/overworld.json"),
+            "26.4.1 noise_settings override served");
+        checkStr(placedDiskClay, vpGood.getResource(true, "minecraft", "worldgen/placed_feature/disk_clay.json"),
+            "26.4.1 placed_feature referencing built-in minecraft:disk_clay served");
+        checkStr(placedGeode, vpGood.getResource(true, "minecraft", "worldgen/placed_feature/amethyst_geode.json"),
+            "26.4.1 placed_feature with new modifiers/predicates/relative_to_sea_level served");
+        checkStr(placedInline, vpGood.getResource(true, "testgen", "worldgen/placed_feature/inline_placed.json"),
+            "26.4.1 placed_feature with inline feature served");
+        checkStr(lootTable, vpGood.getResource(true, "testgen", "loot_table/chests/camp.json"),
+            "26.4.1 loot_table with predicate ref and opaque NBT served untouched");
+        check(vpGood.resourceExists(true, "testgen", "structure/camp.nbt"), "26.4.1 structure nbt kept");
+        check(vpGood.resourceExists(true, "testgen", "function/init.mcfunction"), "26.4.1 mcfunction kept");
+        check(vpGood.resourceExists(true, "c", "tags/worldgen/biome/is_sky.json"), "26.4.1 c biome tag kept");
+        checkEq(Collections.emptyList(), vpGood.listPaths(true, "c", "worldgen/biome"),
+            "biome_colors.json does not appear under worldgen/biome");
+        checkEq(Collections.emptyList(), vpGood.listPaths(true, "c", "worldgen/structure"),
+            "structure_icons.json does not appear under worldgen/structure");
+        check(VirtualPackV2.isSafeVanillaServerData(
+            "data/testgen/worldgen/biome/skylands.json", biome.getBytes(StandardCharsets.UTF_8), HostAbi.MC_26_4_1),
+            "version-aware isSafeVanillaServerData accepts 26.4.1 custom biome");
+        check(!VirtualPackV2.isSafeVanillaServerData(
+            "data/testgen/worldgen/biome/skylands.json", biome.getBytes(StandardCharsets.UTF_8)),
+            "legacy 2-arg isSafeVanillaServerData keeps pre-26.4 contract");
+        check(!VirtualPackV2.isSafeVanillaServerData(
+            "data/minecraft/worldgen/placed_feature/sea.json",
+            "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:height_range\",\"height\":{\"relative_to_sea_level\":0}}]}"
+                .getBytes(StandardCharsets.UTF_8),
+            HostAbi.MC_26_1_2),
+            "26.1.2 rejects 26.4.1-only relative_to_sea_level anchor");
+
+        // 2. Native 26.4.1 worldgen/feature shadows a rejected legacy worldgen/configured_feature.
+        VfsSection shadowVfs = buildVfs(
+            entry("data/testgen/worldgen/feature/shadowed.json", nativeFeat),
+            entry("data/testgen/worldgen/configured_feature/shadowed.json", "{\"type\":\"mekanism:ore\",\"config\":{}}"),
+            entry("data/testgen/worldgen/placed_feature/shadowed.json", placedShadow)
+        );
+        VirtualPackV2 vpShadow = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpShadow.mountSlot(0, shadowVfs.vfs, shadowVfs.arena);
+        check(vpShadow.resourceExists(true, "testgen", "worldgen/feature/shadowed.json"), "native feature kept");
+        check(!vpShadow.resourceExists(true, "testgen", "worldgen/configured_feature/shadowed.json"), "bad legacy cf excluded");
+        check(vpShadow.resourceExists(true, "testgen", "worldgen/placed_feature/shadowed.json"),
+            "placed_feature stays resolved when valid native feature shadows bad legacy cf");
+
+        // 3. Negative checks: loader-only keys/codecs, unregistered mod codecs, removed 26.4 modifiers, depth > 256.
+        String[][] badEntries = {
+            {"data/mekanism/worldgen/feature/bad_ore.json", "{\"type\":\"mekanism:ore\"}"},
+            {"data/mekanism/worldgen/placed_feature/bad_ore_ref.json", "{\"feature\":\"mekanism:bad_ore\",\"placement\":[]}"},
+            {"data/mekanism/worldgen/placed_feature/bad_mod.json", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"mekanism:disableable\"}]}"},
+            {"data/testgen/worldgen/feature/bogus_mc.json", "{\"type\":\"minecraft:not_a_real_feature\"}"},
+            {"data/testgen/worldgen/feature/nf_cond.json", "{\"neoforge:conditions\":[],\"type\":\"minecraft:no_op\"}"},
+            {"data/testgen/worldgen/feature/forge_cond.json", "{\"forge:conditions\":[],\"type\":\"minecraft:no_op\"}"},
+            {"data/testgen/worldgen/feature/fabric_cond.json", "{\"fabric:load_conditions\":[],\"type\":\"minecraft:no_op\"}"},
+            {"data/testgen/worldgen/feature/quilt_cond.json", "{\"quilt:load_conditions\":[],\"type\":\"minecraft:no_op\"}"},
+            {"data/testgen/worldgen/feature/fabric_codec.json", "{\"type\":\"fabric:custom_feature\"}"},
+            {"data/testgen/worldgen/placed_feature/inline_bad.json", "{\"feature\":{\"type\":\"mekanism:ore\"},\"placement\":[]}"},
+            {"data/testgen/worldgen/placed_feature/inline_bogus.json", "{\"feature\":{\"type\":\"minecraft:bogus\"},\"placement\":[]}"},
+            {"data/testgen/worldgen/placed_feature/missing_mc.json", "{\"feature\":\"minecraft:no_such_feature\",\"placement\":[]}"},
+            {"data/testgen/worldgen/placed_feature/old_random_offset.json", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:random_offset\",\"xz_spread\":1,\"y_spread\":1}]}"},
+            {"data/testgen/worldgen/placed_feature/old_carving.json", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:carving_mask\",\"step\":\"air\"}]}"},
+            {"data/testgen/worldgen/placed_feature/bad_vol.json", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:block_predicate_filter\",\"predicate\":{\"type\":\"minecraft:volume_match\",\"min\":[2,0,0],\"max\":[1,0,0],\"match\":{\"type\":\"minecraft:true\"}}}]}"},
+            {"data/testgen/worldgen/density_function/too_deep.json", tooDeepDf.toString()},
+            {"data/testgen/worldgen/world_preset/bad_gen.json", "{\"dimensions\":{\"minecraft:overworld\":{\"type\":\"testgen:sky_type\",\"generator\":{\"type\":\"testgen:custom_gen\"}}}}"},
+            {"data/testgen/dimension/bad_loader_type.json", "{\"type\":\"neoforge:dim\",\"generator\":{\"type\":\"minecraft:debug\"}}"},
+            {"data/testgen/dimension/bad_gen.json", "{\"type\":\"testgen:sky_type\",\"generator\":{\"type\":\"testgen:custom_gen\"}}"},
+            {"data/testgen/worldgen/processor_list/bad_data.json", "{\"processors\":[{\"data\":{\"type\":\"testgen:bad\"},\"type\":\"minecraft:not_append_static\"}]}"},
+            {"data/testgen/worldgen/noise_settings/bad_fn.json", "{\"function\":\"mekanism:bad\"}"},
+            {"data/testgen/item_modifier/legacy_fn.json", "{\"function\":\"mekanism:copy_data\"}"},
+            {"data/testgen/predicate/legacy_root.json", "{\"condition\":\"mekanism:custom\"}"},
+            {"data/testgen/loot_table/legacy_cond.json", "{\"type\":\"minecraft:chest\",\"pools\":[{\"rolls\":1,\"conditions\":[{\"condition\":\"demo:custom_cond\"}],\"entries\":[]}]}"},
+            {"data/testgen/loot_table/loader_cond.json", "{\"type\":\"minecraft:chest\",\"pools\":[{\"rolls\":1,\"condition\":\"neoforge:can_do\",\"entries\":[]}]}"},
+            {"data/testgen/loot_table/inline_legacy_cond.json", "{\"type\":\"minecraft:chest\",\"pools\":[{\"rolls\":1,\"condition\":{\"condition\":\"demo:custom_cond\"},\"entries\":[]}]}"},
+            {"data/testgen/worldgen/biome/BadUpper.json", biome},
+            {"data/testgen/worldgen/biome/note.txt", "ignored"}
+        };
+        List<RawEntry> badList = new ArrayList<RawEntry>(badEntries.length);
+        for (String[] be : badEntries) {
+            badList.add(entry(be[0], be[1]));
+        }
+        VfsSection badVfs = buildVfsList(badList);
+        VirtualPackV2 vpBad = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpBad.mountSlot(0, badVfs.vfs, badVfs.arena);
+        Map<String, String> badReasons = vpBad.unloadedServerData();
+        for (String[] be : badEntries) {
+            check(badReasons.containsKey(be[0]), "26.4.1 rejects " + be[0]);
+            String rest = be[0].substring("data/".length());
+            int slash = rest.indexOf('/');
+            check(!vpBad.resourceExists(true, rest.substring(0, slash), rest.substring(slash + 1)),
+                "26.4.1 resourceExists false for " + be[0]);
+            check(vpBad.getRaw(be[0]) != null, "26.4.1 getRaw retains " + be[0]);
+        }
+        String mekReason = badReasons.get("data/mekanism/worldgen/feature/bad_ore.json");
+        check(mekReason != null && mekReason.contains("type='mekanism:ore'"),
+            "custom codec reason includes offending key and value: " + mekReason);
+
+        // 4. Full stock Minecraft 26.4.1 client.jar data/minecraft/** corpus when available.
+        verifyVanilla264FullServerDataCorpus();
+    }
+
+    private static Path locateMc264Jar() {
+        String env = System.getenv("MARROW_MC264_JAR");
+        if (env != null && !env.trim().isEmpty()) {
+            Path p = Paths.get(env.trim());
+            if (Files.isRegularFile(p)) {
+                return p;
+            }
+        }
+        Path prismDir = locatePrismDir();
+        if (prismDir != null) {
+            Path p = prismDir.resolve("libraries").resolve("com").resolve("mojang").resolve("minecraft")
+                .resolve("26.4.1").resolve("minecraft-26.4.1-client.jar");
+            if (Files.isRegularFile(p)) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private static void verifyVanilla264FullServerDataCorpus() throws IOException {
+        Path jarPath = locateMc264Jar();
+        if (jarPath == null) {
+            return;
+        }
+        List<RawEntry> mcEntries = new ArrayList<RawEntry>();
+        List<RawEntry> tgEntries = new ArrayList<RawEntry>();
+        List<RawEntry> pfOnlyEntries = new ArrayList<RawEntry>();
+        List<RawEntry> optPackEntries = new ArrayList<RawEntry>();
+        Set<String> featureStems = new java.util.HashSet<String>();
+        int jsonCount = 0;
+        try (ZipFile zip = new ZipFile(jarPath.toFile(), StandardCharsets.UTF_8)) {
+            Enumeration<? extends ZipEntry> en = zip.entries();
+            while (en.hasMoreElements()) {
+                ZipEntry ze = en.nextElement();
+                String name = ze.getName();
+                if (ze.isDirectory() || !name.startsWith("data/minecraft/")) {
+                    continue;
+                }
+                byte[] raw;
+                try (InputStream in = zip.getInputStream(ze)) {
+                    raw = readAllStream(in);
+                }
+                if (name.endsWith(".json")) {
+                    jsonCount++;
+                }
+                mcEntries.add(entryRaw(name.getBytes(StandardCharsets.UTF_8), raw));
+                String rel = name.substring("data/minecraft/".length());
+                if (rel.startsWith("datapacks/")) {
+                    int marker = rel.indexOf("/data/minecraft/");
+                    if (marker > 0) {
+                        String sub = rel.substring(marker + "/data/minecraft/".length());
+                        optPackEntries.add(entryRaw(("data/testgen/" + sub).getBytes(StandardCharsets.UTF_8), raw));
+                    }
+                    continue;
+                }
+                tgEntries.add(entryRaw(("data/testgen/" + rel).getBytes(StandardCharsets.UTF_8), raw));
+                if (rel.startsWith("worldgen/feature/") && rel.endsWith(".json")) {
+                    featureStems.add(rel.substring("worldgen/feature/".length(), rel.length() - ".json".length()));
+                } else if (rel.startsWith("worldgen/placed_feature/") && rel.endsWith(".json")) {
+                    pfOnlyEntries.add(entryRaw(("data/testgen/" + rel).getBytes(StandardCharsets.UTF_8), raw));
+                }
+            }
+        }
+        Set<String> builtins = VirtualPackV2.builtinVanillaConfiguredFeatures(HostAbi.MC_26_4_1);
+        checkEq(featureStems.size(), builtins.size(), "26.4.1 built-in feature table size matches client.jar");
+        check(builtins.equals(featureStems), "26.4.1 built-in feature table matches client.jar stems exactly");
+
+        VfsSection mcVfs = buildVfsList(mcEntries);
+        VirtualPackV2 vpMc = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpMc.mountSlot(0, mcVfs.vfs, mcVfs.arena);
+        check(vpMc.unloadedServerData().isEmpty(),
+            "26.4.1 data/minecraft/** has 0 unloaded, got " + vpMc.unloadedServerData().size()
+                + ": " + vpMc.unloadedServerData().entrySet().stream().limit(5).toList());
+        checkEq(0, vpMc.skippedInvalidEntryCount(), "26.4.1 data/minecraft/** has 0 skipped");
+
+        VfsSection tgVfs = buildVfsList(tgEntries);
+        VirtualPackV2 vpTg = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpTg.mountSlot(0, tgVfs.vfs, tgVfs.arena);
+        check(vpTg.unloadedServerData().isEmpty(),
+            "26.4.1 mirrored data/testgen/** has 0 unloaded, got " + vpTg.unloadedServerData().size()
+                + ": " + vpTg.unloadedServerData().entrySet().stream().limit(5).toList());
+        checkEq(0, vpTg.skippedInvalidEntryCount(), "26.4.1 mirrored data/testgen/** has 0 skipped");
+
+        VfsSection pfVfs = buildVfsList(pfOnlyEntries);
+        VirtualPackV2 vpPf = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpPf.mountSlot(0, pfVfs.vfs, pfVfs.arena);
+        check(vpPf.unloadedServerData().isEmpty(),
+            "26.4.1 standalone placed_feature/** resolves against built-in vanilla features, got: "
+                + vpPf.unloadedServerData().entrySet().stream().limit(5).toList());
+
+        if (!optPackEntries.isEmpty()) {
+            VfsSection optVfs = buildVfsList(optPackEntries);
+            VirtualPackV2 vpOpt = new VirtualPackV2(HostAbi.MC_26_4_1);
+            vpOpt.mountSlot(0, optVfs.vfs, optVfs.arena);
+            check(vpOpt.unloadedServerData().isEmpty(),
+                "26.4.1 optional datapacks mirrored to testgen have 0 unloaded, got: "
+                    + vpOpt.unloadedServerData().entrySet().stream().limit(5).toList());
+        }
+
+        System.out.println("[VirtualPackV2Test] vanilla 26.4.1 full corpus: mc=" + mcEntries.size()
+            + " (json=" + jsonCount + ") testgen=" + tgEntries.size()
+            + " features=" + featureStems.size() + " placed_standalone=" + pfOnlyEntries.size()
+            + " opt_datapacks=" + optPackEntries.size() + " unloaded=0");
     }
 
     private static void checkStr(String expected, byte[] actual, String msg) {

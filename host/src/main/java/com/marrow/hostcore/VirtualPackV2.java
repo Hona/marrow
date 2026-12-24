@@ -139,7 +139,11 @@ public final class VirtualPackV2 {
     private static final String PFX_TEX_FLUID = "textures/fluid/";
     private static final String PFX_MC_TEXTURES = "assets/minecraft/textures/";
     private static final String PFX_WG_CONFIGURED = "worldgen/configured_feature/";
+    private static final String PFX_WG_FEATURE = "worldgen/feature/";
     private static final String PFX_WG_PLACED = "worldgen/placed_feature/";
+    private static final String PFX_WG_WORLD_PRESET = "worldgen/world_preset/";
+    private static final String PFX_DIMENSION = "dimension/";
+    private static final String PFX_PREDICATE = "predicate/";
     private static final String PFX_ENCHANTMENT = "enchantment/";
     private static final String PFX_DATA_MAPS = "data_maps/";
     private static final String PFX_NEOFORGE = "neoforge/";
@@ -158,6 +162,8 @@ public final class VirtualPackV2 {
     private static final String PFX_TAGS_ITEMS = "tags/items/";
     private static final String COLON_NEOFORGE = "neoforge:";
     private static final String COLON_FORGE = "forge:";
+    private static final String COLON_FABRIC = "fabric:";
+    private static final String COLON_QUILT = "quilt:";
     private static final String KEY_FABRIC_LOAD_CONDITIONS = "fabric:load_conditions";
     private static final String KEY_QUILT_LOAD_CONDITIONS = "quilt:load_conditions";
     private static final int SD_KIND_NONE = 0;
@@ -168,6 +174,11 @@ public final class VirtualPackV2 {
     private static final int WG_KIND_NONE = 0;
     private static final int WG_KIND_CONFIGURED = 1;
     private static final int WG_KIND_PLACED = 2;
+    private static final int WG_KIND_FEATURE_264 = 3;
+    private static final int REG_KIND_OTHER = 0;
+    private static final int REG_KIND_DIMENSION = 1;
+    private static final int REG_KIND_WORLD_PRESET = 2;
+    private static final int REG_KIND_PREDICATE = 3;
     private static final int WORLDGEN_MIN_Y = -2032;
     private static final int WORLDGEN_MAX_Y = 2031;
 
@@ -265,13 +276,123 @@ public final class VirtualPackV2 {
         ))
     );
 
-    /** Returns the unmodifiable set of built-in vanilla configured_feature stems for {@code mcVersion}. */
+    // Sorted vanilla data/minecraft/worldgen/feature/*.json stems for Minecraft 26.4.1
+    // (verified against the stock 26.4.1 client JAR in VirtualPackV2Test).
+    private static final Set<String> VANILLA_26_4_1_FEATURES = Collections.unmodifiableSet(
+        new HashSet<String>(Arrays.asList(
+        "acacia", "amethyst_geode", "azalea_tree", "bamboo_no_podzol", "bamboo_some_podzol",
+        "bamboo_vegetation", "basalt_blobs", "basalt_pillar", "berry_bush", "birch", "birch_bees_0002",
+        "birch_bees_0002_leaf_litter", "birch_bees_002", "birch_bees_005", "birch_leaf_litter",
+        "birch_tall", "blackstone_blobs", "blue_ice", "bonus_chest", "brown_mushroom", "bush", "cactus",
+        "cave_vine", "cave_vine_in_moss", "cherry", "cherry_bees_005", "chorus_plant",
+        "clay_pool_with_dripleaves", "clay_with_dripleaves", "coral/block_decoration", "coral/brain_block",
+        "coral/bubble_block", "coral/fire_block", "coral/horn_block", "coral/tube_block",
+        "crimson_forest_vegetation", "crimson_fungus", "crimson_fungus_planted", "crimson_roots",
+        "dark_forest_vegetation", "dark_oak", "dark_oak_leaf_litter", "dead_bush", "delta", "desert_well",
+        "disk_clay", "disk_grass", "disk_gravel", "disk_sand", "dripleaf", "dripstone_cluster", "dry_grass",
+        "end_gateway_delayed", "end_gateway_return", "end_island", "end_platform", "end_podium_active",
+        "end_podium_inactive", "end_spike", "fallen_birch_tree", "fallen_jungle_tree", "fallen_oak_tree",
+        "fallen_poplar_tree", "fallen_spruce_tree", "fallen_super_birch_tree", "fancy_oak",
+        "fancy_oak_bees", "fancy_oak_bees_0002_leaf_litter", "fancy_oak_bees_002", "fancy_oak_bees_005",
+        "fancy_oak_leaf_litter", "firefly_bush", "flower_cherry", "flower_default", "flower_flower_forest",
+        "flower_meadow", "flower_pale_garden", "flower_plain", "flower_swamp", "forest_flowers",
+        "forest_rock", "fossil_coal", "fossil_diamonds", "freeze_top_layer", "glow_lichen",
+        "glowstone_extra", "grass", "grass_jungle", "huge_brown_mushroom", "huge_red_mushroom",
+        "ice_cave_ore_andesite", "ice_cave_ore_coal", "ice_cave_ore_coal_buried",
+        "ice_cave_ore_copper_small", "ice_cave_ore_diamond_buried", "ice_cave_ore_diamond_large",
+        "ice_cave_ore_diamond_medium", "ice_cave_ore_diamond_small", "ice_cave_ore_diorite",
+        "ice_cave_ore_gold_buried", "ice_cave_ore_gravel", "ice_cave_ore_iron", "ice_cave_ore_iron_small",
+        "ice_cave_ore_lapis", "ice_cave_ore_lapis_buried", "ice_cave_ore_redstone", "ice_crevasse",
+        "ice_crystal", "ice_patch", "ice_spike", "iceberg_blue", "iceberg_packed", "icicle_cluster",
+        "jungle_bush", "jungle_tree", "jungle_tree_no_vine", "kelp", "lake_lava", "large_basalt_columns",
+        "large_dripstone", "large_fern", "large_icicle", "leaf_litter", "lush_caves_clay", "mangrove",
+        "mangrove_vegetation", "meadow_trees", "mega_jungle_tree", "mega_pine", "mega_spruce", "melon",
+        "monster_room", "moss_patch", "moss_patch_bonemeal", "moss_patch_ceiling", "moss_vegetation",
+        "mushroom_island_vegetation", "nether_sprouts", "nylium_bonemeal", "oak",
+        "oak_bees_0002_leaf_litter", "oak_bees_002", "oak_bees_005", "oak_leaf_litter", "orange_poplar",
+        "orange_poplar_leaf_litter", "ore_ancient_debris_large", "ore_ancient_debris_small", "ore_andesite",
+        "ore_blackstone", "ore_clay", "ore_coal", "ore_coal_buried", "ore_copper_large", "ore_copper_small",
+        "ore_diamond_buried", "ore_diamond_large", "ore_diamond_medium", "ore_diamond_small", "ore_diorite",
+        "ore_dirt", "ore_emerald", "ore_gold", "ore_gold_buried", "ore_granite", "ore_gravel",
+        "ore_gravel_nether", "ore_infested", "ore_iron", "ore_iron_small", "ore_lapis", "ore_lapis_buried",
+        "ore_magma", "ore_nether_gold", "ore_quartz", "ore_redstone", "ore_soul_sand", "ore_tuff",
+        "pale_forest_flower", "pale_garden_vegetation", "pale_moss_patch", "pale_moss_patch_bonemeal",
+        "pale_moss_vegetation", "pale_oak", "pale_oak_bonemeal", "pale_oak_creaking", "patch_fire",
+        "patch_soul_fire", "pile_hay", "pile_ice", "pile_melon", "pile_pumpkin", "pile_snow", "pine",
+        "pointed_dripstone", "pumpkin", "red_mushroom", "red_poplar", "red_poplar_leaf_litter", "red_shrub",
+        "rooted_azalea_tree", "rooted_sulfur_spring", "sculk_patch_ancient_city", "sculk_patch_deep_dark",
+        "sculk_vein", "sea_pickle", "seagrass_mid", "seagrass_short", "seagrass_slightly_less_short",
+        "seagrass_tall", "small_basalt_columns", "snow_layer", "spore_blossom", "spring_lava_frozen",
+        "spring_lava_nether", "spring_lava_overworld", "spring_nether_closed", "spring_nether_open",
+        "spring_water", "spruce", "sugar_cane", "sulfur_pool", "sulfur_spike", "sulfur_spike_cluster",
+        "sulfur_spring", "sunflower", "super_birch_bees", "super_birch_bees_0002", "swamp_oak",
+        "taiga_grass", "tall_grass", "tall_mangrove", "trees_badlands", "trees_birch",
+        "trees_birch_and_oak_leaf_litter", "trees_dappled_forest", "trees_flower_forest", "trees_grove",
+        "trees_jungle", "trees_old_growth_pine_taiga", "trees_old_growth_spruce_taiga", "trees_plains",
+        "trees_savanna", "trees_snowy", "trees_sparse_jungle", "trees_taiga", "trees_water",
+        "trees_windswept_hills", "twisting_vines", "underwater_magma", "vines", "void_start_platform",
+        "warm_ocean_vegetation", "warped_forest_vegetation", "warped_fungus", "warped_fungus_planted",
+        "waterlily", "weeping_vines", "wildflower", "yellow_poplar", "yellow_poplar_leaf_litter"
+        ))
+    );
+
+    // BuiltInRegistries.FEATURE_TYPE paths for Minecraft 26.4.1 (verified against runtime in Mc264HostSpineTest).
+    private static final Set<String> VANILLA_26_4_1_FEATURE_TYPES = Collections.unmodifiableSet(
+        new HashSet<String>(Arrays.asList(
+            "bamboo", "block_blob", "block_column", "block_pile", "blue_ice", "bonus_chest",
+            "chorus_plant", "coral_claw", "coral_tree", "crevasse", "delta_feature", "disk",
+            "end_gateway", "end_island", "end_platform", "end_podium", "end_spike", "fallen_tree",
+            "fill_layer", "fossil", "freeze_top_layer", "geode", "huge_brown_mushroom", "huge_fungus",
+            "huge_red_mushroom", "iceberg", "lake", "large_speleothem", "monster_room",
+            "multiface_growth", "netherrack_replace_blobs", "no_op", "ore", "overlay",
+            "projected_random_patchy_square", "random_boolean_selector", "random_neighbor_spread",
+            "random_selector", "replace_single_block", "root_system", "scattered_ore", "sculk_patch",
+            "sequence", "simple_block", "simple_random_selector", "single_block_pillar", "speleothem",
+            "speleothem_cluster", "spike", "spring_feature", "stepped_column_cluster", "template",
+            "tree", "underwater_magma", "vegetation_patch", "vines", "void_start_platform",
+            "waterlogged_vegetation_patch", "weighted_random_selector"
+        ))
+    );
+
+    // BuiltInRegistries.PLACEMENT_MODIFIER_TYPE paths for Minecraft 26.4.1 (verified in Mc264HostSpineTest).
+    private static final Set<String> VANILLA_26_4_1_PLACEMENT_MODIFIER_TYPES = Collections.unmodifiableSet(
+        new HashSet<String>(Arrays.asList(
+            "biome", "block_predicate_filter", "count", "count_on_every_layer", "cuboid",
+            "environment_scan", "fixed_placement", "height_range", "heightmap", "in_square",
+            "noise_based_count", "noise_threshold_count", "offset", "random_chance",
+            "randomly_selected", "rarity_filter", "surface_relative_threshold_filter",
+            "surface_water_depth_filter"
+        ))
+    );
+
+    // BuiltInRegistries.BLOCK_STATE_PROVIDER_TYPE paths for Minecraft 26.4.1.
+    private static final Set<String> VANILLA_26_4_1_BLOCK_STATE_PROVIDER_TYPES = Collections.unmodifiableSet(
+        new HashSet<String>(Arrays.asList(
+            "copy_properties", "dual_noise", "noise", "noise_threshold", "random_block",
+            "randomized_int", "rotated", "rule_based", "simple", "weighted"
+        ))
+    );
+
+    // BuiltInRegistries.CONTEXT_FLOAT_PROVIDER_TYPE paths for Minecraft 26.4.1.
+    private static final Set<String> VANILLA_26_4_1_CONTEXT_FLOAT_PROVIDER_TYPES = Collections.unmodifiableSet(
+        new HashSet<String>(Arrays.asList(
+            "abs", "add", "avg", "ceil", "conditional", "constant", "cos", "div",
+            "enchantment_level", "environment_attribute", "floor", "from_int", "length",
+            "max", "min", "mod", "mul", "negate", "number_dispatcher", "pow", "round",
+            "sin", "sqrt", "storage", "sub", "truncate", "uniform", "weighted_list"
+        ))
+    );
+
+    /** Returns the unmodifiable set of built-in vanilla configured_feature (or 26.4+ feature) stems for {@code mcVersion}. */
     static Set<String> builtinVanillaConfiguredFeatures(int mcVersion) {
         if (mcVersion == HostAbi.MC_1_21_1) {
             return VANILLA_1_21_1_CONFIGURED_FEATURES;
         }
         if (mcVersion == HostAbi.MC_26_1_2) {
             return VANILLA_26_1_2_CONFIGURED_FEATURES;
+        }
+        if (mcVersion >= HostAbi.MC_26_4_1) {
+            return VANILLA_26_4_1_FEATURES;
         }
         return Collections.emptySet();
     }
@@ -310,7 +431,9 @@ public final class VirtualPackV2 {
     private static final String NS_COMMON = "c";
     private static final String NS_MARROW = "marrow";
     private static final String PFX_MARROW_ENCHANT_MASK_TAG = PFX_TAGS_ITEM + "enchantable/mask_";
-    private static final int MAX_REGISTRY_JSON_DEPTH = 128;
+    // Matches Gson 2.15 JsonReader's default nesting limit (255) used by Minecraft's StrictJsonParser,
+    // allowing deeply nested worldgen density_function and noise_settings trees while bounding recursion.
+    private static final int MAX_REGISTRY_JSON_DEPTH = 256;
     private static final int MAX_MODEL_JSON_DEPTH = 64;
     private static final int MAX_MODEL_FLATTEN_DEPTH = 8;
     private static final int MAX_EMPTY_PARENT_DEPTH = 4;
@@ -453,6 +576,74 @@ public final class VirtualPackV2 {
         ))
     );
 
+    // Exact Minecraft 26.4.1 RegistryDataLoader directories (WORLD_REGISTRIES + DIMENSION_REGISTRIES
+    // + RELOADABLE_REGISTRIES excluding recipe/, advancement/, and loot_table/ which have dedicated
+    // validators in classifyServerDataEntry). Non-registry files such as data/c/worldgen/biome_colors.json
+    // are intentionally absent so they are neither rejected as registry entries nor loaded by Minecraft.
+    private static final Set<String> REGISTRY_DATA_DIRS_264 = Collections.unmodifiableSet(
+        new HashSet<String>(Arrays.asList(
+            "banner_pattern/",
+            "block_sound_set/",
+            "block_transformer/",
+            "cat_sound_variant/",
+            "cat_variant/",
+            "chat_type/",
+            "chicken_sound_variant/",
+            "chicken_variant/",
+            "context_float_provider/",
+            "context_int_provider/",
+            "cow_sound_variant/",
+            "cow_variant/",
+            "damage_type/",
+            "decorated_pot_pattern/",
+            "dialog/",
+            "dimension/",
+            "dimension_type/",
+            "dispense_behavior/",
+            "enchantment/",
+            "enchantment_provider/",
+            "frog_variant/",
+            "instrument/",
+            "item_modifier/",
+            "jukebox_song/",
+            "painting_variant/",
+            "pig_sound_variant/",
+            "pig_variant/",
+            "predicate/",
+            "slot_source/",
+            "sulfur_cube_archetype/",
+            "test_environment/",
+            "test_instance/",
+            "timeline/",
+            "trade_set/",
+            "trial_spawner/",
+            "trim_material/",
+            "trim_pattern/",
+            "villager_trade/",
+            "wolf_sound_variant/",
+            "wolf_variant/",
+            "world_clock/",
+            "worldgen/biome/",
+            "worldgen/block_state_provider/",
+            "worldgen/carver/",
+            "worldgen/density_function/",
+            "worldgen/feature/",
+            "worldgen/flat_level_generator_preset/",
+            "worldgen/material_condition/",
+            "worldgen/material_rule/",
+            "worldgen/multi_noise_biome_source_parameter_list/",
+            "worldgen/noise/",
+            "worldgen/noise_settings/",
+            "worldgen/placed_feature/",
+            "worldgen/processor_list/",
+            "worldgen/structure/",
+            "worldgen/structure_set/",
+            "worldgen/template_pool/",
+            "worldgen/world_preset/",
+            "zombie_nautilus_variant/"
+        ))
+    );
+
     private static final byte[] CLOT_MAGIC = { 'C', 'L', 'O', 'T', 'I', 'M', 'G', '1' };
     private static final int CLOT_FORMAT_VERSION = 1;
     private static final byte[] EMPTY_BYTES = new byte[0];
@@ -476,6 +667,9 @@ public final class VirtualPackV2 {
     private int lastLoggedDeferredHash;
     private volatile Path gameDir;
     private volatile long requiredPackHash;
+    private volatile Set<String> registryDataDirs264 = REGISTRY_DATA_DIRS_264;
+    private volatile Set<String> featureTypes264 = VANILLA_26_4_1_FEATURE_TYPES;
+    private volatile Set<String> placementModifierTypes264 = VANILLA_26_4_1_PLACEMENT_MODIFIER_TYPES;
 
     private volatile Map<String, byte[]> devOverrides = Collections.emptyMap();
     private long devOverrideBytes;
@@ -793,6 +987,17 @@ public final class VirtualPackV2 {
      * {@code marrow_recipe} entries return {@code true}.
      */
     public static boolean isSafeVanillaServerData(String path, byte[] bytes) {
+        return isSafeVanillaServerData(path, bytes, 0);
+    }
+
+    /**
+     * Version-aware variant of {@link #isSafeVanillaServerData(String, byte[])}. When
+     * {@code mcVersion >= HostAbi.MC_26_4_1}, permits valid vanilla-codec data-driven entries in
+     * any non-loader namespace across all Minecraft {@code 26.4.1} {@code RegistryDataLoader}
+     * directories (including {@code worldgen/*}, {@code dimension/}, {@code dimension_type/}, and
+     * reloadable registries) while still rejecting loader-only keys and custom non-vanilla codecs.
+     */
+    public static boolean isSafeVanillaServerData(String path, byte[] bytes, int mcVersion) {
         if (path == null || path.isEmpty()) {
             return false;
         }
@@ -805,26 +1010,114 @@ public final class VirtualPackV2 {
         }
         String ns = path.substring(PFX_DATA.length(), sep);
         String rel = path.substring(sep + 1);
-        if (isUnconditionallyExcludedServerData(ns, rel) || isNonMinecraftRegistryData(ns, rel, true)) {
+        boolean allowModern = mcVersion == 0 || isModernMcVersion(mcVersion);
+        if (isUnconditionallyExcludedServerData(ns, rel)
+            || isNonMinecraftRegistryData(ns, rel, allowModern, mcVersion, REGISTRY_DATA_DIRS_264)) {
             return false;
         }
-        if (isRegistryDataLoaderPath(rel)) {
+        if (isRegistryDataLoaderPath(rel, mcVersion, REGISTRY_DATA_DIRS_264)) {
             boolean isEnchantment = rel.startsWith(PFX_ENCHANTMENT);
-            int wgKind = worldgenFeatureKind(rel);
+            int wgKind = worldgenFeatureKind(rel, mcVersion);
             if (isEnchantment && !isValidEnchantmentJson(ns, rel)) {
                 return false;
             }
-            if (wgKind != WG_KIND_NONE && !isValidWorldgenFeatureJson(ns, rel)) {
+            if (wgKind != WG_KIND_NONE && !isValidWorldgenFeatureJson(ns, rel, mcVersion)) {
                 return false;
             }
-            RegistryJsonScan scan = scanRegistryJson(bytes, isEnchantment, wgKind, !NS_MINECRAFT.equals(ns), 0, null);
+            if (mcVersion >= HostAbi.MC_26_4_1) {
+                String regDir = matchRegistryDataDir264(rel, REGISTRY_DATA_DIRS_264);
+                if (regDir != null && !isValidRegistryJsonPath(ns, rel, regDir)) {
+                    return false;
+                }
+            }
+            RegistryJsonScan scan = scanRegistryJson(
+                bytes, isEnchantment, wgKind, registryScanKind(rel), !NS_MINECRAFT.equals(ns),
+                mcVersion, null, null, VANILLA_26_4_1_FEATURE_TYPES, VANILLA_26_4_1_PLACEMENT_MODIFIER_TYPES
+            );
             return !scan.invalid && !scan.hasCustomCodec;
         }
         int kind = classifyServerDataEntry(ns, rel);
         if (kind != SD_KIND_NONE) {
-            return !shouldDeferServerDataEntry(kind, bytes, 0, null, null, null);
+            return !shouldDeferServerDataEntry(kind, bytes, mcVersion, null, null, null);
         }
         return true;
+    }
+
+    /** Returns the default unmodifiable Minecraft {@code 26.4.1} {@code RegistryDataLoader} directory prefixes. */
+    public static Set<String> defaultRegistryDataDirs264() {
+        return REGISTRY_DATA_DIRS_264;
+    }
+
+    /** Returns the default unmodifiable Minecraft {@code 26.4.1} {@code worldgen/feature_type} paths. */
+    public static Set<String> defaultFeatureTypes264() {
+        return VANILLA_26_4_1_FEATURE_TYPES;
+    }
+
+    /** Returns the default unmodifiable Minecraft {@code 26.4.1} {@code worldgen/placement_modifier_type} paths. */
+    public static Set<String> defaultPlacementModifierTypes264() {
+        return VANILLA_26_4_1_PLACEMENT_MODIFIER_TYPES;
+    }
+
+    /**
+     * Replaces the {@code 26.4+} {@code RegistryDataLoader} directory prefixes and built-in
+     * {@code feature_type} / {@code placement_modifier_type} path sets with values read from the
+     * running Minecraft host. Only invalidates the cached index when a set actually changes.
+     */
+    public void configureRuntimeRegistries(
+        Collection<String> registryDirs,
+        Collection<String> featureTypes,
+        Collection<String> placementModifierTypes
+    ) {
+        Set<String> nextDirs = normalizeRuntimeDirs(registryDirs, REGISTRY_DATA_DIRS_264);
+        Set<String> nextFeatures = normalizeRuntimePaths(featureTypes, VANILLA_26_4_1_FEATURE_TYPES);
+        Set<String> nextPlacements = normalizeRuntimePaths(placementModifierTypes, VANILLA_26_4_1_PLACEMENT_MODIFIER_TYPES);
+        synchronized (lock) {
+            if (nextDirs.equals(this.registryDataDirs264)
+                && nextFeatures.equals(this.featureTypes264)
+                && nextPlacements.equals(this.placementModifierTypes264)) {
+                return;
+            }
+            this.registryDataDirs264 = nextDirs;
+            this.featureTypes264 = nextFeatures;
+            this.placementModifierTypes264 = nextPlacements;
+            this.indexSnapshot = null;
+        }
+    }
+
+    private static Set<String> normalizeRuntimeDirs(Collection<String> raw, Set<String> fallback) {
+        if (raw == null || raw.isEmpty()) {
+            return fallback;
+        }
+        Set<String> out = new HashSet<String>(raw.size() * 2);
+        for (String entry : raw) {
+            if (entry == null || entry.isEmpty()) {
+                continue;
+            }
+            String trimmed = entry.endsWith("/") ? entry.substring(0, entry.length() - 1) : entry;
+            if (!isValidMcPath(trimmed) || !isSafePath(trimmed)) {
+                continue;
+            }
+            String dir = trimmed + "/";
+            if (PFX_RECIPE.equals(dir) || PFX_ADVANCEMENT.equals(dir) || PFX_LOOT_TABLE.equals(dir)) {
+                continue;
+            }
+            out.add(dir);
+        }
+        return out.isEmpty() ? fallback : Collections.unmodifiableSet(out);
+    }
+
+    private static Set<String> normalizeRuntimePaths(Collection<String> raw, Set<String> fallback) {
+        if (raw == null || raw.isEmpty()) {
+            return fallback;
+        }
+        Set<String> out = new HashSet<String>(raw.size() * 2);
+        for (String entry : raw) {
+            String path = vanillaRegistryPath(entry);
+            if (path != null) {
+                out.add(path);
+            }
+        }
+        return out.isEmpty() ? fallback : Collections.unmodifiableSet(out);
     }
 
     /**
@@ -1663,11 +1956,13 @@ public final class VirtualPackV2 {
         Slot[] snap;
         PublishedSlots pub = null;
         if (isServerData) {
+            Set<String> regDirs264 = this.registryDataDirs264;
             if (isUnconditionallyExcludedServerData(namespace, path)
-                || isNonMinecraftRegistryData(namespace, path, isModernMcVersion(mcVersion))) {
+                || isNonMinecraftRegistryData(namespace, path, isModernMcVersion(mcVersion), mcVersion, regDirs264)) {
                 return null;
             }
-            if (isRegistryDataLoaderPath(path) || classifyServerDataEntry(namespace, path) != SD_KIND_NONE) {
+            if (isRegistryDataLoaderPath(path, mcVersion, regDirs264)
+                || classifyServerDataEntry(namespace, path) != SD_KIND_NONE) {
                 IndexSnapshot idx = ensureIndex();
                 byte[] synth = idx.synthesizedServerData.get(primaryKey);
                 if (synth != null) {
@@ -1801,11 +2096,13 @@ public final class VirtualPackV2 {
         Slot[] snap;
         PublishedSlots pub = null;
         if (isServerData) {
+            Set<String> regDirs264 = this.registryDataDirs264;
             if (isUnconditionallyExcludedServerData(namespace, path)
-                || isNonMinecraftRegistryData(namespace, path, isModernMcVersion(mcVersion))) {
+                || isNonMinecraftRegistryData(namespace, path, isModernMcVersion(mcVersion), mcVersion, regDirs264)) {
                 return false;
             }
-            if (isRegistryDataLoaderPath(path) || classifyServerDataEntry(namespace, path) != SD_KIND_NONE) {
+            if (isRegistryDataLoaderPath(path, mcVersion, regDirs264)
+                || classifyServerDataEntry(namespace, path) != SD_KIND_NONE) {
                 IndexSnapshot idx = ensureIndex();
                 if (idx.synthesizedServerData.containsKey(primaryKey)) {
                     return true;
@@ -2214,8 +2511,13 @@ public final class VirtualPackV2 {
             }
             Set<String> excludedServerKeys = new HashSet<String>();
             TreeMap<String, String> unloadedReasons = new TreeMap<String, String>();
+            Set<String> regDirs264 = this.registryDataDirs264;
+            Set<String> featTypes264 = this.featureTypes264;
+            Set<String> pmTypes264 = this.placementModifierTypes264;
             Set<String> allowedConfiguredFeatures = new HashSet<String>();
             Set<String> excludedConfiguredFeatures = new HashSet<String>();
+            Set<String> allowedNativeFeatures = mcVersion >= HostAbi.MC_26_4_1 ? new HashSet<String>() : null;
+            Set<String> excludedNativeFeatures = mcVersion >= HostAbi.MC_26_4_1 ? new HashSet<String>() : null;
             List<PlacedFeatureRef> keptPlacedFeatures = new ArrayList<PlacedFeatureRef>();
             Set<String> excludedAdvancements = new HashSet<String>();
             List<AdvancementRef> keptAdvancements = new ArrayList<AdvancementRef>();
@@ -2335,13 +2637,19 @@ public final class VirtualPackV2 {
                             }
                             continue;
                         }
-                        if (isNonMinecraftRegistryData(ns, rel, allowCustomEnchantments)) {
+                        if (isNonMinecraftRegistryData(ns, rel, allowCustomEnchantments, mcVersion, regDirs264)) {
                             if (excludedServerKeys.add(key)) {
                                 unloadedReasons.put(key, "unsupported non-minecraft registry data entry");
                                 deferredRegistry++;
                                 String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
                                 if (cfgId != null) {
                                     excludedConfiguredFeatures.add(cfgId);
+                                }
+                                if (excludedNativeFeatures != null) {
+                                    String featId = extractRegistryId(ns, rel, PFX_WG_FEATURE);
+                                    if (featId != null) {
+                                        excludedNativeFeatures.add(featId);
+                                    }
                                 }
                             }
                             continue;
@@ -2399,14 +2707,16 @@ public final class VirtualPackV2 {
                 Iterator<String> relIt = rels.iterator();
                 while (relIt.hasNext()) {
                     String rel = relIt.next();
-                    if (!isRegistryDataLoaderPath(rel)) {
+                    if (!isRegistryDataLoaderPath(rel, mcVersion, regDirs264)) {
                         continue;
                     }
                     String fullKey = PFX_DATA + ns + "/" + rel;
                     boolean isEnchantment = rel.startsWith(PFX_ENCHANTMENT);
-                    int wgKind = worldgenFeatureKind(rel);
+                    int wgKind = worldgenFeatureKind(rel, mcVersion);
+                    String regDir264 = mcVersion >= HostAbi.MC_26_4_1 ? matchRegistryDataDir264(rel, regDirs264) : null;
                     if ((isEnchantment && !isValidEnchantmentJson(ns, rel))
-                        || (wgKind != WG_KIND_NONE && !isValidWorldgenFeatureJson(ns, rel))) {
+                        || (wgKind != WG_KIND_NONE && !isValidWorldgenFeatureJson(ns, rel, mcVersion))
+                        || (regDir264 != null && !isValidRegistryJsonPath(ns, rel, regDir264))) {
                         relIt.remove();
                         excludedServerKeys.add(fullKey);
                         unloadedReasons.put(fullKey, "invalid registry data path or identifier");
@@ -2416,25 +2726,41 @@ public final class VirtualPackV2 {
                             if (cfgId != null) {
                                 excludedConfiguredFeatures.add(cfgId);
                             }
+                        } else if (wgKind == WG_KIND_FEATURE_264 && excludedNativeFeatures != null) {
+                            String featId = extractRegistryId(ns, rel, PFX_WG_FEATURE);
+                            if (featId != null) {
+                                excludedNativeFeatures.add(featId);
+                            }
                         }
                         continue;
                     }
                     byte[] payload = lookupExactAcrossSlots(snap, fullKey);
                     RegistryJsonScan scan = scanRegistryJson(
-                        payload, isEnchantment, wgKind, !NS_MINECRAFT.equals(ns), mcVersion, knownBlockIds
+                        payload, isEnchantment, wgKind, registryScanKind(rel), !NS_MINECRAFT.equals(ns),
+                        mcVersion, knownBlockIds, knownEntityIds, featTypes264, pmTypes264
                     );
                     if (scan.invalid || scan.hasCustomCodec) {
                         relIt.remove();
                         excludedServerKeys.add(fullKey);
-                        unloadedReasons.put(
-                            fullKey,
-                            scan.invalid ? "invalid JSON or unsupported registry schema" : "uses custom non-vanilla codec"
-                        );
+                        String reason;
+                        if (scan.invalid) {
+                            reason = "invalid JSON or unsupported registry schema";
+                        } else if (scan.customCodecDetail != null) {
+                            reason = "uses custom non-vanilla codec (" + scan.customCodecDetail + ")";
+                        } else {
+                            reason = "uses custom non-vanilla codec";
+                        }
+                        unloadedReasons.put(fullKey, reason);
                         deferredCodec++;
                         if (wgKind == WG_KIND_CONFIGURED) {
                             String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
                             if (cfgId != null) {
                                 excludedConfiguredFeatures.add(cfgId);
+                            }
+                        } else if (wgKind == WG_KIND_FEATURE_264 && excludedNativeFeatures != null) {
+                            String featId = extractRegistryId(ns, rel, PFX_WG_FEATURE);
+                            if (featId != null) {
+                                excludedNativeFeatures.add(featId);
                             }
                         }
                     } else if (wgKind == WG_KIND_CONFIGURED) {
@@ -2442,15 +2768,22 @@ public final class VirtualPackV2 {
                         if (cfgId != null) {
                             allowedConfiguredFeatures.add(cfgId);
                         }
+                    } else if (wgKind == WG_KIND_FEATURE_264 && allowedNativeFeatures != null) {
+                        String featId = extractRegistryId(ns, rel, PFX_WG_FEATURE);
+                        if (featId != null) {
+                            allowedNativeFeatures.add(featId);
+                        }
                     } else if (wgKind == WG_KIND_PLACED) {
-                        String targetId = normalizeResourceId(scan.topLevelFeature);
-                        if (targetId == null) {
-                            relIt.remove();
-                            excludedServerKeys.add(fullKey);
-                            unloadedReasons.put(fullKey, "missing or invalid 'feature' reference");
-                            deferredCodec++;
-                        } else {
-                            keptPlacedFeatures.add(new PlacedFeatureRef(ns, rel, fullKey, targetId));
+                        if (!scan.hasInlineFeature) {
+                            String targetId = normalizeResourceId(scan.topLevelFeature);
+                            if (targetId == null) {
+                                relIt.remove();
+                                excludedServerKeys.add(fullKey);
+                                unloadedReasons.put(fullKey, "missing or invalid 'feature' reference");
+                                deferredCodec++;
+                            } else {
+                                keptPlacedFeatures.add(new PlacedFeatureRef(ns, rel, fullKey, targetId));
+                            }
                         }
                     }
                 }
@@ -2459,14 +2792,20 @@ public final class VirtualPackV2 {
                 }
             }
 
-            // Transitively exclude placed_feature entries whose configured_feature was excluded
-            // or does not resolve in the effective configured_feature registry for mcVersion
-            // (accepted pack entries or verified built-in vanilla configured features).
+            // Transitively exclude placed_feature entries whose target feature was excluded
+            // or does not resolve in the effective feature registry for mcVersion (accepted native
+            // 26.4+ worldgen/feature entries, legacy worldgen/configured_feature entries, or
+            // verified built-in vanilla features). Native worldgen/feature shadows legacy configured_feature.
             if (!keptPlacedFeatures.isEmpty()) {
                 for (int i = 0; i < keptPlacedFeatures.size(); i++) {
                     PlacedFeatureRef ref = keptPlacedFeatures.get(i);
-                    boolean resolved = !excludedConfiguredFeatures.contains(ref.featureId)
-                        && (allowedConfiguredFeatures.contains(ref.featureId)
+                    boolean nativeAllowed = allowedNativeFeatures != null && allowedNativeFeatures.contains(ref.featureId);
+                    boolean nativeExcluded = excludedNativeFeatures != null && excludedNativeFeatures.contains(ref.featureId);
+                    boolean excluded = nativeExcluded
+                        || (!nativeAllowed && excludedConfiguredFeatures.contains(ref.featureId));
+                    boolean resolved = !excluded
+                        && (nativeAllowed
+                            || allowedConfiguredFeatures.contains(ref.featureId)
                             || isBuiltinVanillaConfiguredFeature(mcVersion, ref.featureId));
                     if (!resolved) {
                         TreeSet<String> rels = serverMap.get(ref.namespace);
@@ -2476,7 +2815,7 @@ public final class VirtualPackV2 {
                         if (excludedServerKeys.add(ref.fullKey)) {
                             unloadedReasons.put(
                                 ref.fullKey,
-                                excludedConfiguredFeatures.contains(ref.featureId)
+                                excluded
                                     ? "references unloaded configured_feature '" + ref.featureId + "'"
                                     : "references unresolved configured_feature '" + ref.featureId + "'"
                             );
@@ -3809,17 +4148,83 @@ public final class VirtualPackV2 {
         }
     }
 
-    private static int worldgenFeatureKind(String rel) {
+    private static int worldgenFeatureKind(String rel, int mcVersion) {
         if (rel == null) {
             return WG_KIND_NONE;
         }
         if (rel.startsWith(PFX_WG_CONFIGURED)) {
             return WG_KIND_CONFIGURED;
         }
+        if (mcVersion >= HostAbi.MC_26_4_1 && rel.startsWith(PFX_WG_FEATURE)) {
+            return WG_KIND_FEATURE_264;
+        }
         if (rel.startsWith(PFX_WG_PLACED)) {
             return WG_KIND_PLACED;
         }
         return WG_KIND_NONE;
+    }
+
+    private static int registryScanKind(String rel) {
+        if (rel == null) {
+            return REG_KIND_OTHER;
+        }
+        if (rel.startsWith(PFX_DIMENSION)) {
+            return REG_KIND_DIMENSION;
+        }
+        if (rel.startsWith(PFX_WG_WORLD_PRESET)) {
+            return REG_KIND_WORLD_PRESET;
+        }
+        if (rel.startsWith(PFX_PREDICATE)) {
+            return REG_KIND_PREDICATE;
+        }
+        return REG_KIND_OTHER;
+    }
+
+    private static String matchRegistryDataDir264(String rel, Set<String> regDirs264) {
+        if (rel == null || rel.isEmpty()) {
+            return null;
+        }
+        if (rel.startsWith(PFX_WG_CONFIGURED)) {
+            return PFX_WG_CONFIGURED;
+        }
+        int slash1 = rel.indexOf('/');
+        if (slash1 <= 0) {
+            return null;
+        }
+        String top = rel.substring(0, slash1 + 1);
+        if (regDirs264.contains(top)) {
+            return top;
+        }
+        int slash2 = rel.indexOf('/', slash1 + 1);
+        if (slash2 > slash1 + 1) {
+            String sub = rel.substring(0, slash2 + 1);
+            if (regDirs264.contains(sub)) {
+                return sub;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isValidRegistryJsonPath(String namespace, String rel, String dirPrefix) {
+        if (namespace == null || rel == null || dirPrefix == null
+            || !rel.startsWith(dirPrefix) || !rel.endsWith(SFX_JSON)) {
+            return false;
+        }
+        if (namespace.length() > MAX_PATH_BYTES
+            || rel.length() > MAX_PATH_BYTES
+            || PFX_DATA.length() + namespace.length() + 1 + rel.length() > MAX_PATH_BYTES) {
+            return false;
+        }
+        int stemEnd = rel.length() - SFX_JSON.length();
+        if (stemEnd <= dirPrefix.length()) {
+            return false;
+        }
+        String stem = rel.substring(dirPrefix.length(), stemEnd);
+        if (!isValidMcNamespace(namespace) || !isValidMcPath(stem)) {
+            return false;
+        }
+        String id = namespace + ":" + stem;
+        return isSafePath(rel) && isSafeResourceRef(id);
     }
 
     /**
@@ -3887,46 +4292,55 @@ public final class VirtualPackV2 {
         return changed;
     }
 
-    private static boolean isValidWorldgenFeatureJson(String namespace, String rel) {
-        if (namespace == null || rel == null || !rel.endsWith(SFX_JSON)) {
-            return false;
-        }
-        int kind = worldgenFeatureKind(rel);
+    private static boolean isValidWorldgenFeatureJson(String namespace, String rel, int mcVersion) {
+        int kind = worldgenFeatureKind(rel, mcVersion);
         if (kind == WG_KIND_NONE) {
             return false;
         }
-        String pfx = kind == WG_KIND_CONFIGURED ? PFX_WG_CONFIGURED : PFX_WG_PLACED;
-        if (namespace.length() > MAX_PATH_BYTES
-            || rel.length() > MAX_PATH_BYTES
-            || PFX_DATA.length() + namespace.length() + 1 + rel.length() > MAX_PATH_BYTES) {
-            return false;
-        }
-        int stemEnd = rel.length() - SFX_JSON.length();
-        if (stemEnd <= pfx.length()) {
-            return false;
-        }
-        String stem = rel.substring(pfx.length(), stemEnd);
-        if (!isValidMcNamespace(namespace) || !isValidMcPath(stem)) {
-            return false;
-        }
-        String id = namespace + ":" + stem;
-        return isSafePath(rel) && isSafeResourceRef(id);
+        String pfx = kind == WG_KIND_CONFIGURED
+            ? PFX_WG_CONFIGURED
+            : (kind == WG_KIND_FEATURE_264 ? PFX_WG_FEATURE : PFX_WG_PLACED);
+        return isValidRegistryJsonPath(namespace, rel, pfx);
     }
 
     private static boolean isNonMinecraftRegistryData(
         String namespace,
         String rel,
-        boolean allowModernCustomRegistry
+        boolean allowModernCustomRegistry,
+        int mcVersion,
+        Set<String> regDirs264
     ) {
-        if (NS_MINECRAFT.equals(namespace) || !isRegistryDataLoaderDir(rel)) {
+        if (NS_MINECRAFT.equals(namespace)) {
+            return false;
+        }
+        if (mcVersion >= HostAbi.MC_26_4_1) {
+            String dir = matchRegistryDataDir264(rel, regDirs264);
+            if (dir == null) {
+                return false;
+            }
+            if (!allowModernCustomRegistry) {
+                return true;
+            }
+            if (PFX_ENCHANTMENT.equals(dir)) {
+                return !isValidEnchantmentJson(namespace, rel);
+            }
+            return !isValidRegistryJsonPath(namespace, rel, dir);
+        }
+        if (!isRegistryDataLoaderDir(rel)) {
             return false;
         }
         return !(allowModernCustomRegistry
-            && (isValidEnchantmentJson(namespace, rel) || isValidWorldgenFeatureJson(namespace, rel)));
+            && (isValidEnchantmentJson(namespace, rel) || isValidWorldgenFeatureJson(namespace, rel, mcVersion)));
     }
 
-    private static boolean isRegistryDataLoaderPath(String rel) {
-        return rel != null && rel.endsWith(SFX_JSON) && isRegistryDataLoaderDir(rel);
+    private static boolean isRegistryDataLoaderPath(String rel, int mcVersion, Set<String> regDirs264) {
+        if (rel == null || !rel.endsWith(SFX_JSON)) {
+            return false;
+        }
+        if (mcVersion >= HostAbi.MC_26_4_1) {
+            return matchRegistryDataDir264(rel, regDirs264) != null;
+        }
+        return isRegistryDataLoaderDir(rel);
     }
 
     private static byte[] readMcntFromBytes(byte[] clotBytes, long total) {
@@ -4228,8 +4642,32 @@ public final class VirtualPackV2 {
         return key != null && (key.startsWith(COLON_NEOFORGE) || key.startsWith(COLON_FORGE));
     }
 
+    private static boolean isLoaderNamespaced(String value) {
+        return value != null && (value.startsWith(COLON_NEOFORGE)
+            || value.startsWith(COLON_FORGE)
+            || value.startsWith(COLON_FABRIC)
+            || value.startsWith(COLON_QUILT));
+    }
+
+    private static boolean isRegistryLoaderKey(String key, boolean is264) {
+        if (isLoaderPrefixedKey(key)) {
+            return true;
+        }
+        return is264 && (KEY_FABRIC_LOAD_CONDITIONS.equals(key) || KEY_QUILT_LOAD_CONDITIONS.equals(key));
+    }
+
     private static boolean isOpaqueCustomDataKey(String key) {
         return KEY_MC_CUSTOM_DATA.equals(key) || KEY_CUSTOM_DATA.equals(key);
+    }
+
+    private static boolean isOpaqueComponentKey(String key, boolean is264) {
+        if (isOpaqueCustomDataKey(key)) {
+            return true;
+        }
+        return is264 && ("minecraft:entity_data".equals(key)
+            || "entity_data".equals(key)
+            || "minecraft:block_entity_data".equals(key)
+            || "block_entity_data".equals(key));
     }
 
     private static boolean isComponentOrPredicateMapKey(String key) {
@@ -4243,12 +4681,17 @@ public final class VirtualPackV2 {
         if (val instanceof JsonObj) {
             JsonObj obj = (JsonObj) val;
             boolean inComponentMap = isComponentOrPredicateMapKey(parentKey);
+            String objType = obj.getString("type");
+            if (objType == null) {
+                objType = obj.getString("function");
+            }
+            boolean isSetCustomData = "minecraft:set_custom_data".equals(normalizeResourceId(objType));
             for (Map.Entry<String, JsonVal> e : obj.fields.entrySet()) {
                 String k = e.getKey();
                 if (isLoaderPrefixedKey(k)) {
                     return true;
                 }
-                if (inComponentMap && isOpaqueCustomDataKey(k)) {
+                if ((inComponentMap && isOpaqueCustomDataKey(k)) || (isSetCustomData && "tag".equals(k))) {
                     continue;
                 }
                 if (containsLoaderPrefixedKey(e.getValue(), k, depth + 1)) {
@@ -4602,14 +5045,36 @@ public final class VirtualPackV2 {
         Set<String> knownEntityIds,
         int depth
     ) {
+        return lootValSkipReason(
+            val, parentKey, inEntityPredicate, false, false, mcVersion,
+            knownItemIds, knownItemNamespaces, knownEntityIds, depth
+        );
+    }
+
+    private static String lootValSkipReason(
+        JsonVal val,
+        String parentKey,
+        boolean inEntityPredicate,
+        boolean inLegacyConditions,
+        boolean inDamageReduction,
+        int mcVersion,
+        Set<String> knownItemIds,
+        Set<String> knownItemNamespaces,
+        Set<String> knownEntityIds,
+        int depth
+    ) {
         if (val == null || depth > MAX_REGISTRY_JSON_DEPTH) {
             return null;
         }
+        boolean is264 = mcVersion >= HostAbi.MC_26_4_1;
         if (val instanceof JsonArr) {
             JsonArr arr = (JsonArr) val;
+            boolean childLegacyCond = inLegacyConditions || "conditions".equals(parentKey);
+            boolean childDmgRed = is264 && "damage_reductions".equals(parentKey);
+            String childParent = "terms".equals(parentKey) ? "term" : null;
             for (int i = 0; i < arr.items.size(); i++) {
                 String r = lootValSkipReason(
-                    arr.items.get(i), null, false, mcVersion,
+                    arr.items.get(i), childParent, false, childLegacyCond, childDmgRed, mcVersion,
                     knownItemIds, knownItemNamespaces, knownEntityIds, depth + 1
                 );
                 if (r != null) {
@@ -4635,11 +5100,23 @@ public final class VirtualPackV2 {
                 if (er != null) {
                     return er;
                 }
+            } else if (is264 && inDamageReduction) {
+                // BlocksAttacks.DamageReduction.type is a HolderSet<DamageType> (data-driven registry).
+                if (isLoaderNamespaced(type)) {
+                    return "unsupported loot type '" + type + "'";
+                }
             } else if (isNonMinecraftNamespaced(type)) {
                 return "unsupported loot type '" + type + "'";
             }
             String cond = obj.getString("condition");
-            if (isNonMinecraftNamespaced(cond)) {
+            if (is264 && !inLegacyConditions && !"condition".equals(parentKey) && !"term".equals(parentKey)) {
+                // In 26.4+, LootItemCondition dispatches on "type"; a string "condition" field on a
+                // pool, entry, modifier, or number provider is a Holder<LootItemCondition> (predicate ID).
+                if (cond != null && (isLoaderNamespaced(cond)
+                    || (isNonMinecraftNamespaced(cond) && !isValidMcResourceLocation(cond)))) {
+                    return "unsupported loot condition '" + cond + "'";
+                }
+            } else if (isNonMinecraftNamespaced(cond)) {
                 return "unsupported loot condition '" + cond + "'";
             }
             String fn = obj.getString("function");
@@ -4666,17 +5143,21 @@ public final class VirtualPackV2 {
             }
             String condOrType = !inEntityPredicate ? normalizeResourceId(type != null ? type : cond) : null;
             boolean isEntityProps = "minecraft:entity_properties".equals(condOrType);
+            String fnOrType = !inEntityPredicate ? normalizeResourceId(type != null ? type : fn) : null;
+            boolean isSetCustomData = "minecraft:set_custom_data".equals(fnOrType);
             boolean inComponentMap = isComponentOrPredicateMapKey(parentKey);
             for (Map.Entry<String, JsonVal> e : obj.fields.entrySet()) {
                 String k = e.getKey();
-                if (inComponentMap && isOpaqueCustomDataKey(k)) {
+                if ((inComponentMap && isOpaqueComponentKey(k, is264))
+                    || (isSetCustomData && "tag".equals(k))) {
                     continue;
                 }
                 JsonVal child = e.getValue();
                 if (child instanceof JsonObj || child instanceof JsonArr) {
                     boolean childEntityPred = isEntityProps && "predicate".equals(k) && child instanceof JsonObj;
+                    boolean childLegacyCond = inLegacyConditions || "conditions".equals(k);
                     String r = lootValSkipReason(
-                        child, k, childEntityPred, mcVersion,
+                        child, k, childEntityPred, childLegacyCond, false, mcVersion,
                         knownItemIds, knownItemNamespaces, knownEntityIds, depth + 1
                     );
                     if (r != null) {
@@ -4964,9 +5445,13 @@ public final class VirtualPackV2 {
         byte[] bytes,
         boolean checkEnchantmentMaps,
         int wgKind,
+        int regKind,
         boolean strictWorldgenAllowlist,
         int mcVersion,
-        Set<String> knownBlockIds
+        Set<String> knownBlockIds,
+        Set<String> knownEntityIds,
+        Set<String> featureTypes264,
+        Set<String> placementModifierTypes264
     ) {
         RegistryJsonScan out = new RegistryJsonScan();
         String text = decodeStrictUtf8(bytes);
@@ -4974,9 +5459,13 @@ public final class VirtualPackV2 {
             out.invalid = true;
             return out;
         }
-        boolean checkLoaderKeys = checkEnchantmentMaps || wgKind != WG_KIND_NONE;
-        new JsonCodecScanner(text, checkEnchantmentMaps, checkLoaderKeys, out).scan();
-        if (checkLoaderKeys && !out.invalid && !out.hasCustomCodec) {
+        boolean is264 = mcVersion >= HostAbi.MC_26_4_1;
+        boolean needSchemaCheck = checkEnchantmentMaps || wgKind != WG_KIND_NONE;
+        boolean checkLoaderKeys = needSchemaCheck || is264;
+        new JsonCodecScanner(
+            text, checkEnchantmentMaps, checkLoaderKeys, needSchemaCheck, is264, regKind, knownEntityIds, out
+        ).scan();
+        if (needSchemaCheck && !out.invalid && !out.hasCustomCodec) {
             JsonVal parsed = new StrictJsonParser(text, MAX_REGISTRY_JSON_DEPTH).parse();
             if (!(parsed instanceof JsonObj)) {
                 out.invalid = true;
@@ -4991,9 +5480,16 @@ public final class VirtualPackV2 {
                 if (!isValidVanillaConfiguredFeature(root, mcVersion, knownBlockIds, strictWorldgenAllowlist)) {
                     out.invalid = true;
                 }
-            } else if (wgKind == WG_KIND_PLACED) {
-                if (!isValidVanillaPlacedFeature(root, mcVersion, knownBlockIds)) {
+            } else if (wgKind == WG_KIND_FEATURE_264) {
+                if (!isValidVanillaFeature264(root, featureTypes264)) {
                     out.invalid = true;
+                }
+            } else if (wgKind == WG_KIND_PLACED) {
+                if (!isValidVanillaPlacedFeature(root, mcVersion, knownBlockIds, featureTypes264, placementModifierTypes264)) {
+                    out.invalid = true;
+                } else if (is264 && root.get("feature") instanceof JsonObj) {
+                    out.hasInlineFeature = true;
+                    out.topLevelFeature = null;
                 } else {
                     out.topLevelFeature = root.getString("feature");
                 }
@@ -5382,16 +5878,20 @@ public final class VirtualPackV2 {
             case "replace_block":
                 JsonVal rbPred = obj.get("predicate");
                 return isOptionalVec3i(obj, "offset")
-                    && (rbPred == null || isValidBlockPredicate(rbPred, depth + 1))
-                    && isValidBlockStateProvider(obj.get("block_state"), mcVersion, null, depth + 1)
+                    && (rbPred == null || isValidBlockPredicate(rbPred, mcVersion, depth + 1))
+                    && (mcVersion >= HostAbi.MC_26_4_1
+                        ? isValidBlockStateProvider264(obj.get("block_state"), null, depth + 1)
+                        : isValidBlockStateProvider(obj.get("block_state"), mcVersion, null, depth + 1))
                     && isOptionalResourceLocation(obj, "trigger_game_event");
             case "replace_disk":
                 JsonVal rdPred = obj.get("predicate");
                 return isValidLevelBasedValue(obj.get("radius"), mcVersion, depth + 1)
                     && isValidLevelBasedValue(obj.get("height"), mcVersion, depth + 1)
                     && isOptionalVec3i(obj, "offset")
-                    && (rdPred == null || isValidBlockPredicate(rdPred, depth + 1))
-                    && isValidBlockStateProvider(obj.get("block_state"), mcVersion, null, depth + 1)
+                    && (rdPred == null || isValidBlockPredicate(rdPred, mcVersion, depth + 1))
+                    && (mcVersion >= HostAbi.MC_26_4_1
+                        ? isValidBlockStateProvider264(obj.get("block_state"), null, depth + 1)
+                        : isValidBlockStateProvider(obj.get("block_state"), mcVersion, null, depth + 1))
                     && isOptionalResourceLocation(obj, "trigger_game_event");
             case "run_function":
                 return isValidMcResourceLocation(obj.getString("function"));
@@ -5828,7 +6328,26 @@ public final class VirtualPackV2 {
         return bounds[0] >= minBound && bounds[1] <= maxBound && bounds[1] >= bounds[0];
     }
 
-    private static boolean isValidBlockPredicate(JsonVal val, int depth) {
+    private static boolean isValidBlockStateProvider264(JsonVal val, Set<String> knownBlockIds, int depth) {
+        if (val == null || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        if (val instanceof JsonStr) {
+            String raw = ((JsonStr) val).value;
+            return isValidNonLoaderResourceLocation(raw) && !isLoaderNamespaced(raw);
+        }
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        if (obj.get("type") == null) {
+            return isValidBlockState264(obj, knownBlockIds);
+        }
+        String type = vanillaRegistryPath(obj.getString("type"));
+        return type != null && VANILLA_26_4_1_BLOCK_STATE_PROVIDER_TYPES.contains(type);
+    }
+
+    private static boolean isValidBlockPredicate(JsonVal val, int mcVersion, int depth) {
         if (!(val instanceof JsonObj) || depth > MAX_REGISTRY_JSON_DEPTH) {
             return false;
         }
@@ -5848,8 +6367,20 @@ public final class VirtualPackV2 {
             case "inside_world_bounds":
             case "unobstructed":
                 return isOptionalVec3i(obj, "offset");
+            case "below_heightmap":
+                return mcVersion >= HostAbi.MC_26_4_1 && isValidHeightmapType(obj.getString("heightmap"));
+            case "height_range":
+                return mcVersion >= HostAbi.MC_26_4_1
+                    && isValidVerticalAnchor(obj.get("min_inclusive"), mcVersion)
+                    && isValidVerticalAnchor(obj.get("max_inclusive"), mcVersion);
+            case "matching_biomes":
+                return mcVersion >= HostAbi.MC_26_4_1 && isValidHolderSet(obj.get("biomes"));
+            case "volume_match":
+                return mcVersion >= HostAbi.MC_26_4_1
+                    && isValidVolumeBounds(obj.get("min"), obj.get("max"), 16)
+                    && isValidBlockPredicate(obj.get("match"), mcVersion, depth + 1);
             case "not":
-                return isValidBlockPredicate(obj.get("predicate"), depth + 1);
+                return isValidBlockPredicate(obj.get("predicate"), mcVersion, depth + 1);
             case "any_of":
             case "all_of":
                 JsonVal preds = obj.get("predicates");
@@ -5858,7 +6389,7 @@ public final class VirtualPackV2 {
                 }
                 JsonArr arr = (JsonArr) preds;
                 for (int i = 0; i < arr.items.size(); i++) {
-                    if (!isValidBlockPredicate(arr.items.get(i), depth + 1)) {
+                    if (!isValidBlockPredicate(arr.items.get(i), mcVersion, depth + 1)) {
                         return false;
                     }
                 }
@@ -5874,6 +6405,11 @@ public final class VirtualPackV2 {
         if (val == null || depth > MAX_REGISTRY_JSON_DEPTH) {
             return false;
         }
+        boolean is264 = mcVersion >= HostAbi.MC_26_4_1;
+        if (is264 && val instanceof JsonStr) {
+            String raw = ((JsonStr) val).value;
+            return isValidNonLoaderResourceLocation(raw) && !isLoaderNamespaced(raw);
+        }
         if (val instanceof JsonArr) {
             JsonArr arr = (JsonArr) val;
             for (int i = 0; i < arr.items.size(); i++) {
@@ -5887,7 +6423,7 @@ public final class VirtualPackV2 {
             return false;
         }
         JsonObj obj = (JsonObj) val;
-        String cond = vanillaRegistryPath(obj.getString("condition"));
+        String cond = vanillaRegistryPath(obj.getString(is264 ? "type" : "condition"));
         if (cond == null) {
             return false;
         }
@@ -5910,16 +6446,22 @@ public final class VirtualPackV2 {
             case "enchantment_active_check":
                 return obj.get("active") instanceof JsonBool;
             case "reference":
-                return isValidMcResourceLocation(obj.getString("name"));
+                return !is264 && isValidMcResourceLocation(obj.getString("name"));
             case "environment_attribute_check":
                 return allowsMc26EnchantmentCodec(mcVersion);
             case "random_chance":
                 return isValidNumberProvider(obj.get("chance"), mcVersion, depth + 1);
+            case "block_state_property":
+            case "value_check":
+                return !is264;
+            case "match_block":
+            case "float_value_check":
+            case "int_value_check":
+                return is264;
             case "random_chance_with_enchanted_bonus":
             case "entity_properties":
             case "killed_by_player":
             case "entity_scores":
-            case "block_state_property":
             case "match_tool":
             case "table_bonus":
             case "survives_explosion":
@@ -5927,7 +6469,6 @@ public final class VirtualPackV2 {
             case "location_check":
             case "weather_check":
             case "time_check":
-            case "value_check":
                 return true;
             default:
                 return false;
@@ -5967,6 +6508,10 @@ public final class VirtualPackV2 {
         }
         if (val instanceof JsonNum) {
             return isJsonFloat(val);
+        }
+        if (mcVersion >= HostAbi.MC_26_4_1 && val instanceof JsonStr) {
+            String raw = ((JsonStr) val).value;
+            return isValidNonLoaderResourceLocation(raw) && !isLoaderNamespaced(raw);
         }
         if (!(val instanceof JsonObj)) {
             return false;
@@ -6019,7 +6564,8 @@ public final class VirtualPackV2 {
                 return allowsMc26EnchantmentCodec(mcVersion)
                     && isValidMcResourceLocation(obj.getString("attribute"));
             default:
-                return false;
+                return mcVersion >= HostAbi.MC_26_4_1
+                    && VANILLA_26_4_1_CONTEXT_FLOAT_PROVIDER_TYPES.contains(type);
         }
     }
 
@@ -6297,6 +6843,44 @@ public final class VirtualPackV2 {
         return props == null || isValidBlockStatePropertiesMap(props);
     }
 
+    private static boolean isValidBlockState264(JsonVal val, Set<String> knownBlockIds) {
+        if (val instanceof JsonStr) {
+            return isAllowedWorldgenBlockId(((JsonStr) val).value, knownBlockIds);
+        }
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        if (!isAllowedWorldgenBlockId(obj.getString("id"), knownBlockIds)) {
+            return false;
+        }
+        JsonVal props = obj.get("properties");
+        return props == null || isValidBlockStatePropertiesMap(props);
+    }
+
+    private static boolean isValidVolumeBounds(JsonVal minVal, JsonVal maxVal, int maxAbs) {
+        if (!(minVal instanceof JsonArr) || !(maxVal instanceof JsonArr)) {
+            return false;
+        }
+        JsonArr minArr = (JsonArr) minVal;
+        JsonArr maxArr = (JsonArr) maxVal;
+        if (minArr.items.size() != 3 || maxArr.items.size() != 3) {
+            return false;
+        }
+        int[] lo = new int[1];
+        int[] hi = new int[1];
+        for (int i = 0; i < 3; i++) {
+            if (!parseJsonInt(minArr.items.get(i), lo, 0)
+                || !parseJsonInt(maxArr.items.get(i), hi, 0)
+                || lo[0] < -maxAbs || lo[0] > maxAbs
+                || hi[0] < -maxAbs || hi[0] > maxAbs
+                || lo[0] > hi[0]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static boolean isValidWorldgenBlockHolderSet(JsonVal val, Set<String> knownBlockIds) {
         if (val instanceof JsonStr) {
             String raw = ((JsonStr) val).value;
@@ -6430,9 +7014,19 @@ public final class VirtualPackV2 {
     }
 
     private static boolean isValidWorldgenBlockPredicate(JsonVal val, Set<String> knownBlockIds, int depth) {
+        return isValidWorldgenBlockPredicate(val, 0, knownBlockIds, depth);
+    }
+
+    private static boolean isValidWorldgenBlockPredicate(
+        JsonVal val,
+        int mcVersion,
+        Set<String> knownBlockIds,
+        int depth
+    ) {
         if (!(val instanceof JsonObj) || depth > MAX_REGISTRY_JSON_DEPTH) {
             return false;
         }
+        boolean is264 = mcVersion >= HostAbi.MC_26_4_1;
         JsonObj obj = (JsonObj) val;
         String type = vanillaRegistryPath(obj.getString("type"));
         if (type == null) {
@@ -6446,21 +7040,37 @@ public final class VirtualPackV2 {
                 return isOptionalOffsetVec3i(obj, "offset", 16)
                     && isValidNonLoaderResourceLocation(obj.getString("tag"));
             case "matching_fluids":
+                JsonVal fluidState = obj.get("state");
                 return isOptionalOffsetVec3i(obj, "offset", 16)
-                    && isValidWorldgenFluidHolderSet(obj.get("fluids"));
+                    && isValidWorldgenFluidHolderSet(obj.get("fluids"))
+                    && (!is264 || fluidState == null || fluidState instanceof JsonObj);
             case "has_sturdy_face":
                 return isOptionalOffsetVec3i(obj, "offset", 16)
                     && isValidDirection(obj.getString("direction"));
             case "would_survive":
                 return isOptionalOffsetVec3i(obj, "offset", 16)
-                    && isValidWorldgenBlockState(obj.get("state"), knownBlockIds);
+                    && (is264
+                        ? isValidBlockState264(obj.get("state"), knownBlockIds)
+                        : isValidWorldgenBlockState(obj.get("state"), knownBlockIds));
+            case "below_heightmap":
+                return is264 && isValidHeightmapType(obj.getString("heightmap"));
+            case "height_range":
+                return is264
+                    && isValidVerticalAnchor(obj.get("min_inclusive"), mcVersion)
+                    && isValidVerticalAnchor(obj.get("max_inclusive"), mcVersion);
+            case "matching_biomes":
+                return is264 && isValidHolderSet(obj.get("biomes"));
+            case "volume_match":
+                return is264
+                    && isValidVolumeBounds(obj.get("min"), obj.get("max"), 16)
+                    && isValidWorldgenBlockPredicate(obj.get("match"), mcVersion, knownBlockIds, depth + 1);
             case "solid":
             case "replaceable":
             case "inside_world_bounds":
             case "unobstructed":
                 return isOptionalOffsetVec3i(obj, "offset", 16);
             case "not":
-                return isValidWorldgenBlockPredicate(obj.get("predicate"), knownBlockIds, depth + 1);
+                return isValidWorldgenBlockPredicate(obj.get("predicate"), mcVersion, knownBlockIds, depth + 1);
             case "any_of":
             case "all_of":
                 JsonVal preds = obj.get("predicates");
@@ -6469,7 +7079,7 @@ public final class VirtualPackV2 {
                 }
                 JsonArr arr = (JsonArr) preds;
                 for (int i = 0; i < arr.items.size(); i++) {
-                    if (!isValidWorldgenBlockPredicate(arr.items.get(i), knownBlockIds, depth + 1)) {
+                    if (!isValidWorldgenBlockPredicate(arr.items.get(i), mcVersion, knownBlockIds, depth + 1)) {
                         return false;
                     }
                 }
@@ -6547,6 +7157,10 @@ public final class VirtualPackV2 {
                     break;
                 case "uniform":
                 case "biased_to_bottom":
+                case "very_biased_to_bottom":
+                    if ("very_biased_to_bottom".equals(type) && mcVersion < HostAbi.MC_26_4_1) {
+                        return false;
+                    }
                     if (!parseJsonInt(obj.get("min_inclusive"), tmp, 0)
                         || !parseJsonInt(obj.get("max_inclusive"), tmp, 1)
                         || tmp[1] < tmp[0]) {
@@ -6641,7 +7255,7 @@ public final class VirtualPackV2 {
         return !bounded || (pMin >= minBound && pMax <= maxBound);
     }
 
-    private static boolean isValidVerticalAnchor(JsonVal val) {
+    private static boolean isValidVerticalAnchor(JsonVal val, int mcVersion) {
         if (!(val instanceof JsonObj)) {
             return false;
         }
@@ -6649,21 +7263,22 @@ public final class VirtualPackV2 {
         JsonVal abs = obj.get("absolute");
         JsonVal ab = obj.get("above_bottom");
         JsonVal bt = obj.get("below_top");
-        int present = (abs != null ? 1 : 0) + (ab != null ? 1 : 0) + (bt != null ? 1 : 0);
+        JsonVal sea = mcVersion >= HostAbi.MC_26_4_1 ? obj.get("relative_to_sea_level") : null;
+        int present = (abs != null ? 1 : 0) + (ab != null ? 1 : 0) + (bt != null ? 1 : 0) + (sea != null ? 1 : 0);
         if (present != 1) {
             return false;
         }
-        JsonVal chosen = abs != null ? abs : (ab != null ? ab : bt);
+        JsonVal chosen = abs != null ? abs : (ab != null ? ab : (bt != null ? bt : sea));
         return isJsonIntInRange(chosen, WORLDGEN_MIN_Y, WORLDGEN_MAX_Y);
     }
 
-    private static boolean isValidHeightProvider(JsonVal val, int depth) {
+    private static boolean isValidHeightProvider(JsonVal val, int mcVersion, int depth) {
         if (!(val instanceof JsonObj) || depth > MAX_REGISTRY_JSON_DEPTH) {
             return false;
         }
         JsonObj obj = (JsonObj) val;
         if (obj.get("type") == null) {
-            return isValidVerticalAnchor(obj);
+            return isValidVerticalAnchor(obj, mcVersion);
         }
         String type = vanillaRegistryPath(obj.getString("type"));
         if (type == null) {
@@ -6671,19 +7286,19 @@ public final class VirtualPackV2 {
         }
         switch (type) {
             case "constant":
-                return isValidVerticalAnchor(obj.get("value"));
+                return isValidVerticalAnchor(obj.get("value"), mcVersion);
             case "uniform":
-                return isValidVerticalAnchor(obj.get("min_inclusive"))
-                    && isValidVerticalAnchor(obj.get("max_inclusive"));
+                return isValidVerticalAnchor(obj.get("min_inclusive"), mcVersion)
+                    && isValidVerticalAnchor(obj.get("max_inclusive"), mcVersion);
             case "biased_to_bottom":
             case "very_biased_to_bottom":
                 JsonVal inner = obj.get("inner");
-                return isValidVerticalAnchor(obj.get("min_inclusive"))
-                    && isValidVerticalAnchor(obj.get("max_inclusive"))
+                return isValidVerticalAnchor(obj.get("min_inclusive"), mcVersion)
+                    && isValidVerticalAnchor(obj.get("max_inclusive"), mcVersion)
                     && (inner == null || isJsonIntInRange(inner, 1, Integer.MAX_VALUE));
             case "trapezoid":
-                return isValidVerticalAnchor(obj.get("min_inclusive"))
-                    && isValidVerticalAnchor(obj.get("max_inclusive"))
+                return isValidVerticalAnchor(obj.get("min_inclusive"), mcVersion)
+                    && isValidVerticalAnchor(obj.get("max_inclusive"), mcVersion)
                     && isOptionalJsonInt(obj, "plateau");
             case "weighted_list":
                 JsonVal distVal = obj.get("distribution");
@@ -6703,7 +7318,7 @@ public final class VirtualPackV2 {
                     }
                     JsonObj entry = (JsonObj) item;
                     if (!parseJsonInt(entry.get("weight"), w, 0) || w[0] < 0
-                        || !isValidHeightProvider(entry.get("data"), depth + 1)) {
+                        || !isValidHeightProvider(entry.get("data"), mcVersion, depth + 1)) {
                         return false;
                     }
                     totalWeight += w[0];
@@ -6772,10 +7387,26 @@ public final class VirtualPackV2 {
         }
     }
 
-    private static boolean isValidPlacementModifier(JsonVal val, int mcVersion, Set<String> knownBlockIds) {
-        if (!(val instanceof JsonObj)) {
+    private static boolean isValidVanillaFeature264(JsonObj root, Set<String> featureTypes264) {
+        String type = vanillaRegistryPath(root.getString("type"));
+        if (type == null) {
             return false;
         }
+        Set<String> allowed = featureTypes264 != null ? featureTypes264 : VANILLA_26_4_1_FEATURE_TYPES;
+        return allowed.contains(type);
+    }
+
+    private static boolean isValidPlacementModifier(
+        JsonVal val,
+        int mcVersion,
+        Set<String> knownBlockIds,
+        Set<String> placementModifierTypes264,
+        int depth
+    ) {
+        if (!(val instanceof JsonObj) || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        boolean is264 = mcVersion >= HostAbi.MC_26_4_1;
         JsonObj obj = (JsonObj) val;
         String type = vanillaRegistryPath(obj.getString("type"));
         if (type == null) {
@@ -6787,20 +7418,54 @@ public final class VirtualPackV2 {
                 return true;
             case "count":
                 int maxCount = allowsMc26EnchantmentCodec(mcVersion) ? 4096 : 256;
-                return isValidIntProvider(obj.get("count"), 0, maxCount, true, mcVersion, 0, null);
+                return isValidIntProvider(obj.get("count"), 0, maxCount, true, mcVersion, depth + 1, null);
             case "count_on_every_layer":
-                return isValidIntProvider(obj.get("count"), 0, 256, true, mcVersion, 0, null);
+                return isValidIntProvider(obj.get("count"), 0, 256, true, mcVersion, depth + 1, null);
             case "rarity_filter":
                 return isJsonIntInRange(obj.get("chance"), 1, Integer.MAX_VALUE);
+            case "random_chance":
+                return is264 && isJsonFloatInRange(obj.get("chance"), 0.0f, 1.0f);
             case "height_range":
-                return isValidHeightProvider(obj.get("height"), 0);
+                return isValidHeightProvider(obj.get("height"), mcVersion, depth + 1);
             case "heightmap":
                 return isValidHeightmapType(obj.getString("heightmap"));
             case "block_predicate_filter":
-                return isValidWorldgenBlockPredicate(obj.get("predicate"), knownBlockIds, 0);
+                return isValidWorldgenBlockPredicate(obj.get("predicate"), mcVersion, knownBlockIds, depth + 1);
             case "random_offset":
-                return isValidIntProvider(obj.get("xz_spread"), -16, 16, true, mcVersion, 0, null)
-                    && isValidIntProvider(obj.get("y_spread"), -16, 16, true, mcVersion, 0, null);
+                return !is264
+                    && isValidIntProvider(obj.get("xz_spread"), -16, 16, true, mcVersion, depth + 1, null)
+                    && isValidIntProvider(obj.get("y_spread"), -16, 16, true, mcVersion, depth + 1, null);
+            case "offset":
+                return is264
+                    && isValidIntProvider(obj.get("x"), -16, 16, true, mcVersion, depth + 1, null)
+                    && isValidIntProvider(obj.get("y"), -16, 16, true, mcVersion, depth + 1, null)
+                    && isValidIntProvider(obj.get("z"), -16, 16, true, mcVersion, depth + 1, null);
+            case "cuboid":
+                return is264
+                    && isValidIntProvider(obj.get("xz_size"), 1, 16, true, mcVersion, depth + 1, null)
+                    && isValidIntProvider(obj.get("y_size"), 1, 16, true, mcVersion, depth + 1, null)
+                    && isOptionalBool(obj, "include_edges")
+                    && isOptionalBool(obj, "include_interior");
+            case "randomly_selected":
+                if (!is264) {
+                    return false;
+                }
+                JsonVal placementsVal = obj.get("placements");
+                if (!(placementsVal instanceof JsonArr)) {
+                    return false;
+                }
+                JsonArr placements = (JsonArr) placementsVal;
+                if (placements.items.isEmpty()) {
+                    return false;
+                }
+                for (int i = 0; i < placements.items.size(); i++) {
+                    if (!isValidPlacementModifier(
+                        placements.items.get(i), mcVersion, knownBlockIds, placementModifierTypes264, depth + 1
+                    )) {
+                        return false;
+                    }
+                }
+                return true;
             case "surface_water_depth_filter":
                 return isJsonIntInRange(obj.get("max_water_depth"), Integer.MIN_VALUE, Integer.MAX_VALUE);
             case "surface_relative_threshold_filter":
@@ -6812,8 +7477,9 @@ public final class VirtualPackV2 {
                 JsonVal allowed = obj.get("allowed_search_condition");
                 return ("up".equals(dir) || "down".equals(dir))
                     && isJsonIntInRange(obj.get("max_steps"), 1, 32)
-                    && isValidWorldgenBlockPredicate(obj.get("target_condition"), knownBlockIds, 0)
-                    && (allowed == null || isValidWorldgenBlockPredicate(allowed, knownBlockIds, 0));
+                    && isValidWorldgenBlockPredicate(obj.get("target_condition"), mcVersion, knownBlockIds, depth + 1)
+                    && (allowed == null
+                        || isValidWorldgenBlockPredicate(allowed, mcVersion, knownBlockIds, depth + 1));
             case "noise_based_count":
                 JsonVal offset = obj.get("noise_offset");
                 return isJsonIntInRange(obj.get("noise_to_count_ratio"), Integer.MIN_VALUE, Integer.MAX_VALUE)
@@ -6840,13 +7506,28 @@ public final class VirtualPackV2 {
                 return allowsMc21EnchantmentCodec(mcVersion)
                     && ("air".equals(step) || "liquid".equals(step));
             default:
-                return false;
+                return is264 && placementModifierTypes264 != null && placementModifierTypes264.contains(type);
         }
     }
 
-    private static boolean isValidVanillaPlacedFeature(JsonObj root, int mcVersion, Set<String> knownBlockIds) {
-        if (!isValidNonLoaderResourceLocation(root.getString("feature"))) {
-            return false;
+    private static boolean isValidVanillaPlacedFeature(
+        JsonObj root,
+        int mcVersion,
+        Set<String> knownBlockIds,
+        Set<String> featureTypes264,
+        Set<String> placementModifierTypes264
+    ) {
+        JsonVal featureVal = root.get("feature");
+        if (mcVersion >= HostAbi.MC_26_4_1 && featureVal instanceof JsonObj) {
+            if (!isValidVanillaFeature264((JsonObj) featureVal, featureTypes264)) {
+                return false;
+            }
+        } else {
+            String featureId = root.getString("feature");
+            if (!isValidNonLoaderResourceLocation(featureId)
+                || (mcVersion >= HostAbi.MC_26_4_1 && isLoaderNamespaced(featureId))) {
+                return false;
+            }
         }
         JsonVal placementVal = root.get("placement");
         if (!(placementVal instanceof JsonArr)) {
@@ -6854,7 +7535,9 @@ public final class VirtualPackV2 {
         }
         JsonArr placement = (JsonArr) placementVal;
         for (int i = 0; i < placement.items.size(); i++) {
-            if (!isValidPlacementModifier(placement.items.get(i), mcVersion, knownBlockIds)) {
+            if (!isValidPlacementModifier(
+                placement.items.get(i), mcVersion, knownBlockIds, placementModifierTypes264, 0
+            )) {
                 return false;
             }
         }
@@ -6889,7 +7572,9 @@ public final class VirtualPackV2 {
     private static final class RegistryJsonScan {
         boolean hasCustomCodec;
         boolean invalid;
+        boolean hasInlineFeature;
         String topLevelFeature;
+        String customCodecDetail;
     }
 
     private static final class PlacedFeatureRef {
@@ -7827,14 +8512,32 @@ public final class VirtualPackV2 {
         private final int len;
         private final boolean checkEnchantmentMaps;
         private final boolean checkLoaderKeys;
+        private final boolean requireObjectRoot;
+        private final boolean is264;
+        private final int regKind;
+        private final Set<String> knownEntityIds;
         private final RegistryJsonScan out;
         private int pos;
+        private int deferDepth;
 
-        JsonCodecScanner(String s, boolean checkEnchantmentMaps, boolean checkLoaderKeys, RegistryJsonScan out) {
+        JsonCodecScanner(
+            String s,
+            boolean checkEnchantmentMaps,
+            boolean checkLoaderKeys,
+            boolean requireObjectRoot,
+            boolean is264,
+            int regKind,
+            Set<String> knownEntityIds,
+            RegistryJsonScan out
+        ) {
             this.s = s;
             this.len = s.length();
             this.checkEnchantmentMaps = checkEnchantmentMaps;
             this.checkLoaderKeys = checkLoaderKeys;
+            this.requireObjectRoot = requireObjectRoot;
+            this.is264 = is264;
+            this.regKind = regKind;
+            this.knownEntityIds = knownEntityIds;
             this.out = out;
         }
 
@@ -7844,11 +8547,11 @@ public final class VirtualPackV2 {
                 out.invalid = true;
                 return;
             }
-            if ((checkEnchantmentMaps || checkLoaderKeys) && s.charAt(pos) != '{') {
+            if (requireObjectRoot && s.charAt(pos) != '{') {
                 out.invalid = true;
                 return;
             }
-            parseValue(null, 0);
+            parseValue(null, null, null, false, 0, false);
             if (out.invalid || out.hasCustomCodec) {
                 return;
             }
@@ -7858,30 +8561,103 @@ public final class VirtualPackV2 {
             }
         }
 
-        private String parseValue(String memberKey, int depth) {
+        private boolean isAllowedNonMcRef264(
+            String memberKey,
+            String val,
+            String ownerKey,
+            String grandParentKey,
+            boolean ownerFromArray,
+            int depth
+        ) {
+            if (!is264 || isLoaderNamespaced(val)) {
+                return false;
+            }
+            if ("type".equals(memberKey)) {
+                // LevelStem.type is Holder<DimensionType> (data-driven registry, not a Java codec).
+                if (regKind == REG_KIND_DIMENSION && depth == 1 && !ownerFromArray) {
+                    return isValidMcResourceLocation(val);
+                }
+                if (regKind == REG_KIND_WORLD_PRESET && depth == 3 && !ownerFromArray
+                    && "dimensions".equals(grandParentKey)) {
+                    return isValidMcResourceLocation(val);
+                }
+                // BlocksAttacks.DamageReduction.type is HolderSet<DamageType>.
+                if (ownerFromArray && "damage_reductions".equals(ownerKey)) {
+                    return isValidMcResourceLocation(val);
+                }
+                // MobSpawnSettings.SpawnerData.type is EntityType<?> (allow MCNT-registered entities).
+                if (ownerFromArray && ("spawns".equals(ownerKey) || "spawns_by_category".equals(grandParentKey))) {
+                    return knownEntityIds != null && knownEntityIds.contains(val);
+                }
+                return false;
+            }
+            if ("function".equals(memberKey)) {
+                // NoiseGeneratorSettings.DebugFunctionEntry.function is Holder<DensityFunction>.
+                return ownerFromArray && "debug_functions".equals(ownerKey) && isValidMcResourceLocation(val);
+            }
+            if ("condition".equals(memberKey)) {
+                // In 26.4+, LootItemCondition dispatches on "type"; string "condition" is Holder<LootItemCondition>
+                // (except at a predicate root, inside an inline condition object, or inside legacy "conditions": [...]).
+                if ((ownerFromArray && ("conditions".equals(ownerKey) || "terms".equals(ownerKey)))
+                    || (!ownerFromArray && ("condition".equals(ownerKey) || "term".equals(ownerKey)))
+                    || (regKind == REG_KIND_PREDICATE && depth == 1)) {
+                    return false;
+                }
+                return isValidMcResourceLocation(val);
+            }
+            if ("damage_type".equals(memberKey)) {
+                // DamageEntity / ExplodeEffect / SulfurCubeArchetype.ContactDamage hold Holder<DamageType>.
+                return isValidMcResourceLocation(val);
+            }
+            if ("entity_type".equals(memberKey) || "minecraft:entity_type".equals(memberKey)) {
+                return knownEntityIds != null && knownEntityIds.contains(val);
+            }
+            return false;
+        }
+
+        private String parseValue(
+            String memberKey,
+            String ownerKey,
+            String grandParentKey,
+            boolean fromArray,
+            int depth,
+            boolean opaque
+        ) {
             if (depth > MAX_REGISTRY_JSON_DEPTH || pos >= len) {
                 out.invalid = true;
                 return null;
             }
             char c = s.charAt(pos);
             if (c == '{') {
-                parseObject(memberKey, depth);
+                if (memberKey != null) {
+                    parseObject(memberKey, ownerKey, false, depth, opaque);
+                } else {
+                    parseObject(ownerKey, grandParentKey, fromArray, depth, opaque);
+                }
             } else if (c == '[') {
-                parseArray(depth);
+                if (memberKey != null) {
+                    parseArray(memberKey, ownerKey, depth, opaque);
+                } else {
+                    parseArray(null, null, depth, opaque);
+                }
             } else if (c == '"') {
                 String val = readString();
                 if (val == null) {
                     out.invalid = true;
                     return null;
                 }
-                if (memberKey != null) {
+                if (!opaque && memberKey != null) {
                     if (depth == 1 && "feature".equals(memberKey)) {
                         out.topLevelFeature = val;
                     }
                     if (isCodecTypeKey(memberKey)
                         && !(checkEnchantmentMaps && "function".equals(memberKey))
-                        && isNonMinecraftNamespaced(val)) {
-                        out.hasCustomCodec = true;
+                        && isNonMinecraftNamespaced(val)
+                        && !isAllowedNonMcRef264(memberKey, val, ownerKey, grandParentKey, fromArray, depth)) {
+                        if (!out.hasCustomCodec) {
+                            out.hasCustomCodec = true;
+                            out.customCodecDetail = sanitizeShortLabel(memberKey) + "='" + sanitizeShortLabel(val) + "'";
+                        }
                     }
                 }
                 return val;
@@ -7899,17 +8675,26 @@ public final class VirtualPackV2 {
             return null;
         }
 
-        private void parseObject(String parentKey, int depth) {
+        private void parseObject(
+            String parentKey,
+            String grandParentKey,
+            boolean fromArray,
+            int depth,
+            boolean opaque
+        ) {
             pos++;
             skipWs();
             if (pos < len && s.charAt(pos) == '}') {
                 pos++;
                 return;
             }
-            boolean inspectMapKeys = checkEnchantmentMaps
+            boolean inComponentMap = !opaque && !fromArray && isComponentOrPredicateMapKey(parentKey);
+            boolean inspectMapKeys = !opaque && checkEnchantmentMaps && !fromArray
                 && ("effects".equals(parentKey) || "predicates".equals(parentKey));
             String objType = null;
-            boolean sawNonMcFunction = false;
+            String deferredDataHit = null;
+            String deferredTagHit = null;
+            String nonMcFunctionVal = null;
             boolean sawCondition = false;
             while (pos < len) {
                 if (s.charAt(pos) != '"') {
@@ -7921,10 +8706,15 @@ public final class VirtualPackV2 {
                     out.invalid = true;
                     return;
                 }
-                if ((checkLoaderKeys && isLoaderPrefixedKey(key))
-                    || (inspectMapKeys && isNonMinecraftNamespaced(key))) {
-                    out.hasCustomCodec = true;
-                    return;
+                if (!opaque && ((checkLoaderKeys && isRegistryLoaderKey(key, is264))
+                    || (inspectMapKeys && isNonMinecraftNamespaced(key)))) {
+                    if (!out.hasCustomCodec) {
+                        out.hasCustomCodec = true;
+                        out.customCodecDetail = "key '" + sanitizeShortLabel(key) + "'";
+                    }
+                    if (deferDepth == 0) {
+                        return;
+                    }
                 }
                 skipWs();
                 if (pos >= len || s.charAt(pos) != ':') {
@@ -7933,16 +8723,47 @@ public final class VirtualPackV2 {
                 }
                 pos++;
                 skipWs();
-                String strVal = parseValue(key, depth + 1);
-                if (out.invalid || out.hasCustomCodec) {
+                boolean childOpaque = opaque || (inComponentMap && isOpaqueComponentKey(key, is264));
+                boolean deferNbt = is264 && !childOpaque && pos < len && s.charAt(pos) == '{'
+                    && ("data".equals(key) || "tag".equals(key));
+                boolean prevCustom = out.hasCustomCodec;
+                String prevDetail = out.customCodecDetail;
+                if (deferNbt) {
+                    out.hasCustomCodec = false;
+                    out.customCodecDetail = null;
+                    deferDepth++;
+                }
+                String strVal = parseValue(key, parentKey, grandParentKey, fromArray, depth + 1, childOpaque);
+                if (deferNbt) {
+                    deferDepth--;
+                }
+                if (out.invalid) {
                     return;
                 }
-                if (checkEnchantmentMaps) {
+                if (deferNbt) {
+                    if (out.hasCustomCodec) {
+                        // Defer flagging until '}' so AppendStatic.data and SetCustomDataFunction.tag
+                        // (arbitrary CompoundTag NBT) remain allowed regardless of JSON member order.
+                        String hit = out.customCodecDetail != null ? out.customCodecDetail : key;
+                        if ("data".equals(key)) {
+                            if (deferredDataHit == null) {
+                                deferredDataHit = hit;
+                            }
+                        } else if (deferredTagHit == null) {
+                            deferredTagHit = hit;
+                        }
+                    }
+                    out.hasCustomCodec = prevCustom;
+                    out.customCodecDetail = prevDetail;
+                } else if (out.hasCustomCodec && deferDepth == 0) {
+                    return;
+                }
+                if (!opaque) {
                     if ("type".equals(key)) {
                         objType = strVal;
-                    } else if ("function".equals(key) && isNonMinecraftNamespaced(strVal)) {
-                        sawNonMcFunction = true;
-                    } else if ("condition".equals(key)) {
+                    } else if (checkEnchantmentMaps && "function".equals(key) && isNonMinecraftNamespaced(strVal)) {
+                        nonMcFunctionVal = strVal;
+                    } else if (checkEnchantmentMaps && "condition".equals(key)) {
                         sawCondition = true;
                     }
                 }
@@ -7957,9 +8778,19 @@ public final class VirtualPackV2 {
                     skipWs();
                 } else if (c == '}') {
                     pos++;
-                    if (sawNonMcFunction
-                        && (sawCondition || !"run_function".equals(vanillaRegistryPath(objType)))) {
-                        out.hasCustomCodec = true;
+                    if (!out.hasCustomCodec) {
+                        String normType = vanillaRegistryPath(objType);
+                        if (deferredDataHit != null && !"append_static".equals(normType)) {
+                            out.hasCustomCodec = true;
+                            out.customCodecDetail = deferredDataHit;
+                        } else if (deferredTagHit != null && !"set_custom_data".equals(normType)) {
+                            out.hasCustomCodec = true;
+                            out.customCodecDetail = deferredTagHit;
+                        } else if (nonMcFunctionVal != null
+                            && (sawCondition || !"run_function".equals(normType))) {
+                            out.hasCustomCodec = true;
+                            out.customCodecDetail = "function='" + sanitizeShortLabel(nonMcFunctionVal) + "'";
+                        }
                     }
                     return;
                 } else {
@@ -7970,7 +8801,7 @@ public final class VirtualPackV2 {
             out.invalid = true;
         }
 
-        private void parseArray(int depth) {
+        private void parseArray(String arrayKey, String grandParentKey, int depth, boolean opaque) {
             pos++;
             skipWs();
             if (pos < len && s.charAt(pos) == ']') {
@@ -7978,8 +8809,8 @@ public final class VirtualPackV2 {
                 return;
             }
             while (pos < len) {
-                parseValue(null, depth + 1);
-                if (out.invalid || out.hasCustomCodec) {
+                parseValue(null, arrayKey, grandParentKey, true, depth + 1, opaque);
+                if (out.invalid || (out.hasCustomCodec && deferDepth == 0)) {
                     return;
                 }
                 skipWs();
