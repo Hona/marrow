@@ -1581,6 +1581,112 @@ pub fn rt_sync_entity_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.S
     applied
 }
 
+/// Drains up to `max_records` `MID1` player item-details records from `ring_addr` into `pm`.
+///
+/// Returns `0` with zero heap allocations when the ring is empty, invalid, or corrupt.
+/// Malformed, oversized, or zero-`owner_id` records are popped and discarded.
+pub fn rt_drain_player_item_details_ring(
+    mut pm: world_mirror.PlayerMirror,
+    ring_addr: u64,
+    ring_len: u64,
+    max_records: u32,
+) -> u32 needs { sys.SysC } {
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || max_records == 0u32
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u32
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u32
+    }
+    let first_len: i64 = dual_ring_peek_len(ring_addr)
+    if first_len == DUAL_RING_EMPTY || first_len == DUAL_RING_CORRUPT {
+        return 0u32
+    }
+    let buf: Vec<u8> = Vec.new<u8>()
+    let applied: u32 = 0u32
+    let seen: u32 = 0u32
+    let cur_len: i64 = first_len
+    while seen < max_records && cur_len >= 0i64 {
+        seen += 1u32
+        let rec_len: u64 = cur_len.to_u64()
+        if rec_len < world_mirror.MID1_HEADER_BYTES || rec_len > world_mirror.MID1_MAX_RECORD_BYTES {
+            let drop_buf: [u8; 0] = []
+            let _d: i64 = dual_ring_pop(ring_addr, mut drop_buf)
+        } else {
+            if buf.len() < rec_len {
+                buf = Vec.filled<u8>(rec_len, 0u8)
+            }
+            let bv = buf.view_of_mut()
+            let got: i64 = dual_ring_pop(ring_addr, mut bv[0u64..rec_len])
+            if got == cur_len {
+                if world_mirror.apply_player_item_details_mid1(mut pm, buf.view_of()[0u64..rec_len]) {
+                    applied += 1u32
+                }
+            } else if got == DUAL_RING_CORRUPT {
+                break
+            }
+        }
+        cur_len = dual_ring_peek_len(ring_addr)
+    }
+    applied
+}
+
+/// Synchronizes `b.world_mirror.players` item-stack details from `CFG_PLAYER_ITEM_DETAILS_RING`
+/// (`"marrow.player_item_details_ring"`) in live mode. Returns the number of `MID1` records applied.
+pub fn rt_sync_player_item_details_from_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    if !rt_bridge_uses_live_world(b) {
+        return 0u32
+    }
+    let cfg_opt: Option<str> = b.config.lookup(CFG_PLAYER_ITEM_DETAILS_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.player_item_details_ring_cfg,
+        mut b.player_item_details_ring_addr,
+        mut b.player_item_details_ring_len,
+    )
+    if b.player_item_details_ring_addr == 0u64 {
+        return 0u32
+    }
+    let applied: u32 = rt_drain_player_item_details_ring(
+        mut b.world_mirror.players,
+        b.player_item_details_ring_addr,
+        b.player_item_details_ring_len,
+        RT_ITEM_DETAILS_DRAIN_MAX,
+    )
+    if applied == 0u32
+        && b.diag_ring_addr != 0u64
+        && dual_ring_peek_len(b.player_item_details_ring_addr) == DUAL_RING_CORRUPT
+    {
+        let _d: bool = dual_ring_diag_push(
+            b.diag_ring_addr,
+            DIAG_SEV_WARN,
+            DIAG_NO_MOD_SLOT,
+            "PLAYER_ITEM_DETAILS_RING_CORRUPT",
+            "corrupt header or record framing in marrow.player_item_details_ring",
+        )
+    }
+    applied
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_mirrored_item_details_to_sdk(d: world_mirror.MirroredItemDetails) -> marrow.ItemDetails {
+    marrow.ItemDetails {
+        max_stack: d.max_stack
+        damage: d.damage
+        max_damage: d.max_damage
+        potion_hash: d.potion_hash
+        enchant_count: d.enchant_count
+        lore_lines: d.lore_lines
+        book_pages: d.book_pages
+        flags: d.flags
+    }
+}
+
 priv fn rtw_resolve_port_face(
     ports: world_mirror.PortMirrorArena,
     dim: i32,
@@ -4171,6 +4277,98 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_get_blocks(b_sl[0u64], dim, x, y, z, size_x, size_y, size_z, mut out)
     }
+    fn player_item_details(player_id: u32, slot: u16) -> Option<marrow.ItemDetails> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_item_details(mut b_sl[0u64], player_id, slot)
+    }
+    fn player_item_enchantments(player_id: u32, slot: u16, mut out: [marrow.ItemEnchantment]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_item_enchantments(mut b_sl[0u64], player_id, slot, mut out)
+    }
+    fn player_item_text(player_id: u32, slot: u16, kind: u8, index: u32, mut out: [u8]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_item_text(mut b_sl[0u64], player_id, slot, kind, index, mut out)
+    }
+}
+
+priv fn rtw_player_item_details(
+    mut b: HostBridge,
+    player_id: u32,
+    slot: u16,
+) -> Option<marrow.ItemDetails> needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if slot.to_u64() >= world_mirror.PLAYER_TOTAL_SLOTS {
+            return .None
+        }
+        let _em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let _id: u32 = rt_sync_player_item_details_from_bridge(mut b)
+        let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+        let .Some(d) = world_mirror.get_player_item_details(b.world_mirror.players, eid, slot) else {
+            return .None
+        }
+        return .Some(rt_mirrored_item_details_to_sdk(d))
+    }
+    marrow.sim_player_item_details_locked(b.sim, player_id, slot)
+}
+
+priv fn rtw_player_item_enchantments(
+    mut b: HostBridge,
+    player_id: u32,
+    slot: u16,
+    mut out: [marrow.ItemEnchantment],
+) -> u32 needs { sys.SysC } {
+    if out.len() == 0u64 {
+        return 0u32
+    }
+    if rt_bridge_uses_live_world(b) {
+        if slot.to_u64() >= world_mirror.PLAYER_TOTAL_SLOTS {
+            return 0u32
+        }
+        let _em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let _id: u32 = rt_sync_player_item_details_from_bridge(mut b)
+        let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+        let hard: u64 = world_mirror.MID1_MAX_ENCHANTMENTS
+        let cap: u64 = if out.len() < hard { out.len() } else { hard }
+        let tmp: [world_mirror.MirroredItemEnchantment; 64] = [world_mirror.mirrored_item_enchantment_empty(); 64]
+        let got: u32 = world_mirror.get_player_item_enchantments(b.world_mirror.players, eid, slot, mut tmp[0u64..cap])
+        let n: u64 = got.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = marrow.ItemEnchantment { hash: tmp[i].hash, level: tmp[i].level }
+            i += 1u64
+        }
+        return got
+    }
+    marrow.sim_player_item_enchantments_locked(b.sim, player_id, slot, mut out)
+}
+
+priv fn rtw_player_item_text(
+    mut b: HostBridge,
+    player_id: u32,
+    slot: u16,
+    kind: u8,
+    index: u32,
+    mut out: [u8],
+) -> u32 needs { sys.SysC } {
+    if kind >= marrow.ITEM_TEXT_KIND_COUNT {
+        return 0u32
+    }
+    if rt_bridge_uses_live_world(b) {
+        if slot.to_u64() >= world_mirror.PLAYER_TOTAL_SLOTS {
+            return 0u32
+        }
+        let _em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let _id: u32 = rt_sync_player_item_details_from_bridge(mut b)
+        let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+        return world_mirror.get_player_item_text(b.world_mirror.players, eid, slot, kind, index, mut out)
+    }
+    marrow.sim_player_item_text_locked(b.sim, player_id, slot, kind, index, mut out)
 }
 
 priv fn rtw_block_facts(b: HostBridge, states: [u32], mut out: [marrow.BlockFacts]) -> u32 {

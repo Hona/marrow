@@ -323,6 +323,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private boolean lastMenuOpen;
     private int lastMenuSnapLen;
     private long lastMenuSnapHash;
+    private final Mc264ItemDetails.PlayerTracker serverItemDetails = new Mc264ItemDetails.PlayerTracker();
+    private final Mc264ItemDetails.PlayerTracker clientItemDetails = new Mc264ItemDetails.PlayerTracker();
+    private final Mc264ItemDetails.MenuTracker menuItemDetails = new Mc264ItemDetails.MenuTracker();
 
     private static final int BOSS_BAR_TRACK_CAP = 256;
     private static final java.util.Comparator<net.minecraft.world.scores.PlayerScoreEntry> SIDEBAR_SCORE_ORDER =
@@ -649,6 +652,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         lastMenuOpen = false;
         lastMenuSnapLen = 0;
         lastMenuSnapHash = 0L;
+        serverItemDetails.resetLocal();
+        clientItemDetails.resetLocal();
+        menuItemDetails.resetLocal();
         watchedRedstone.clear();
         runtime.clearEmittedRedstone();
         warnedNonMarrowRedstoneSet = false;
@@ -1332,6 +1338,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             mirrorEntities.clear();
         }
         syncServerPlayerInventories(players, tick);
+        if (runtime.isWorldReadActive()) {
+            serverItemDetails.syncPlayers(players, runtime);
+        } else {
+            serverItemDetails.onInactive(runtime);
+        }
     }
 
     private void streamClientEntityMirror(Minecraft mc) {
@@ -1371,6 +1382,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         } finally {
             clientMirrorPlayers.clear();
             clientMirrorEntities.clear();
+        }
+        if (runtime.isWorldReadActive()) {
+            clientItemDetails.syncSinglePlayer(local, liveEntityId(local.getId()), true, runtime);
+        } else {
+            clientItemDetails.onInactive(runtime);
         }
     }
 
@@ -1908,6 +1924,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.clientMirrorEntities.clear();
         this.lastTagsClientLevel = null;
         this.lastToolsClientLevel = null;
+        this.clientItemDetails.resetLocal();
+        this.menuItemDetails.resetLocal();
         runtime.onDisconnect();
     }
 
@@ -2362,6 +2380,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         long localEid = (!runtime.isDedicatedServer() && frame != null && frame.address() != 0L)
             ? frame.getLong(HostAbi.HF_LOCAL_PLAYER_ENTITY)
             : 0L;
+        if (runtime.isWorldReadActive()) {
+            serverItemDetails.syncSinglePlayer(sp, eid, false, runtime);
+        }
         if (localEid != 0L && eid == localEid) {
             runtime.publishPlayerInventory(serverInvBuf, 0, true);
             return;
@@ -3915,6 +3936,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.syncClientPlayerInventory(asPlayer(mc.player));
             if (ad.runtime.isEntityMirrorActive()) {
                 ad.streamClientEntityMirror(mc);
+            } else {
+                ad.clientItemDetails.onInactive(ad.runtime);
             }
         }
         ad.syncLogicalInput(mc);
@@ -4403,6 +4426,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 runtime.clearMenuActionRing();
             }
+            menuItemDetails.onClosedOrInactive(runtime);
             return;
         }
         // Ensure the return action ring is allocated and published whenever a menu is open.
@@ -4448,12 +4472,22 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             putMenuOffer(buf, offerBase + i * MENU_OFFER_BYTES, offers.get(i));
         }
         long snapHash = Xxh64.hash(buf, 0, total, 0L);
+        boolean menuSnapSynced = true;
         if (!lastMenuOpen || total != lastMenuSnapLen || snapHash != lastMenuSnapHash) {
             if (runtime.publishMenuMirrorSnapshot(buf, 0, total)) {
                 lastMenuOpen = true;
                 lastMenuSnapLen = total;
                 lastMenuSnapHash = snapHash;
+            } else {
+                menuSnapSynced = false;
             }
+        }
+        if (runtime.isHudMirrorActive()) {
+            if (lastMenuOpen && menuSnapSynced) {
+                menuItemDetails.syncMenu(menu, slotCount, runtime);
+            }
+        } else {
+            menuItemDetails.onClosedOrInactive(runtime);
         }
     }
 
@@ -4878,6 +4912,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.transientToMcId.clear();
         ad.serverPlayerInvHashes.clear();
         ad.serverPlayerInvGens.clear();
+        ad.serverItemDetails.resetLocal();
         ad.runtime.playerInvSync().clearAll();
         ad.damageTypeByHash = null;
         if (ad.runtime.isInitialized()) {
@@ -5066,6 +5101,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.lastToolsClientLevel = null;
         }
         if (newLevel == null) {
+            ad.clientItemDetails.resetLocal();
+            ad.menuItemDetails.onClosedOrInactive(ad.runtime);
             if (ad.isClientChunkOwner()
                 && (prev != null
                     || ad.chunkIngestQueue.emittedColumnCount() > 0
@@ -5798,6 +5835,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.syncWatchedRedstone();
             if (ad.runtime.isEntityMirrorActive()) {
                 ad.streamEntityMirror(srv);
+            } else {
+                ad.serverItemDetails.onInactive(ad.runtime);
             }
             ad.drainServerChunkIngest(srv);
         }
@@ -5829,6 +5868,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.transientToMcId.clear();
         ad.serverPlayerInvHashes.clear();
         ad.serverPlayerInvGens.clear();
+        ad.serverItemDetails.resetLocal();
         ad.runtime.playerInvSync().clearAll();
         ad.watchedRedstone.clear();
         ad.runtime.clearEmittedRedstone();
@@ -6305,6 +6345,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Long eidKey = Long.valueOf(eid);
         ad.serverPlayerInvHashes.remove(eidKey);
         ad.serverPlayerInvGens.remove(eidKey);
+        ad.serverItemDetails.removePlayer(eid, ad.runtime);
         ad.runtime.playerInvSync().removePlayer(eid);
         ad.pushPlayerEvent(HostAbi.EV_PLAYER_LEAVE, player);
         ad.runtime.dispatchIfActive(HostAbi.HOOK_PLAYER_LEAVE);

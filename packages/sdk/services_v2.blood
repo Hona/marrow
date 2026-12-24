@@ -751,6 +751,18 @@ pub shareable service Ui {
     /// plain UTF-8 bytes into `text`; `text_len` is the full retained byte length (up to
     /// `SIDEBAR_MAX_LINE_BYTES`).
     fn sidebar_line(index: u32, mut text: [u8]) -> Option<(u32, i32)>
+    /// Returns the mirrored `ItemDetails` for `slot` of the local client's currently open
+    /// container menu screen, or `.None` when no menu is open or `slot` is empty or out of range.
+    fn menu_item_details(slot: u32) -> Option<ItemDetails>
+    /// Copies up to `out.len()` (capped at `ITEM_MAX_ENCHANTMENTS`) enchantments (including stored
+    /// enchantments on enchanted books) from `slot` of the open client container menu into `out`
+    /// and returns the number written (`0` when closed, empty, out of range, or `out` is empty).
+    fn menu_item_enchantments(slot: u32, mut out: [ItemEnchantment]) -> u32
+    /// Copies up to `out.len()` plain UTF-8 bytes of the `ITEM_TEXT_*` field `(kind, index)` from
+    /// `slot` of the open client container menu into `out`, returning the full byte length even
+    /// when `out` is smaller (`0` when closed, absent, or out of range). Pass an empty `out` to
+    /// query the required length.
+    fn menu_item_text(slot: u32, kind: u8, index: u32, mut out: [u8]) -> u32
 }
 
 /// `ClientMessage.kind`: player chat message (including disguised chat, where sender UUID is zero).
@@ -1159,6 +1171,118 @@ pub shareable service WorldRead {
     /// `.WorldRead`. The ring retains at most `BLOCK_CHANGE_RING_CAP` entries and is cleared on
     /// disconnect or world reset; a gap in `seq` means older or dropped changes were missed.
     fn block_changes(after_seq: u64, mut out: [BlockChange]) -> u32
+    /// Returns the mirrored `ItemDetails` for `slot` (`0..=41`, where `41` is the cursor-carried
+    /// stack) of `player_id`'s inventory, or `.None` when the player is unknown or `slot` is empty
+    /// or out of range. Pass `LOCAL_PLAYER_ID` (`0`) for the local player.
+    fn player_item_details(player_id: u32, slot: u16) -> Option<ItemDetails>
+    /// Copies up to `out.len()` (capped at `ITEM_MAX_ENCHANTMENTS`) enchantments (including stored
+    /// enchantments on enchanted books) from `slot` of `player_id`'s inventory into `out` and
+    /// returns the number written (`0` when absent, empty, out of range, or `out` is empty).
+    /// Pass `LOCAL_PLAYER_ID` (`0`) for the local player.
+    fn player_item_enchantments(player_id: u32, slot: u16, mut out: [ItemEnchantment]) -> u32
+    /// Copies up to `out.len()` plain UTF-8 bytes of the `ITEM_TEXT_*` field `(kind, index)` from
+    /// `slot` of `player_id`'s inventory into `out`, returning the full byte length even when `out`
+    /// is smaller (`0` when absent or out of range). Pass an empty `out` to query the required
+    /// length, and `LOCAL_PLAYER_ID` (`0`) for the local player.
+    fn player_item_text(player_id: u32, slot: u16, kind: u8, index: u32, mut out: [u8]) -> u32
+}
+
+/// `ItemDetails.flags` bit 0: stack has an explicit custom name (`DataComponents.CUSTOM_NAME`).
+pub const ITEM_FLAG_CUSTOM_NAME: u32 = 1u32
+/// `ItemDetails.flags` bit 1: stack is unbreakable (`DataComponents.UNBREAKABLE`).
+pub const ITEM_FLAG_UNBREAKABLE: u32 = 2u32
+/// `ItemDetails.flags` bit 2: stack carries patched components not exposed by `ItemDetails`
+/// (such as `CONTAINER` on a shulker box, custom potion effects, or custom data) or hit a mirror size cap.
+pub const ITEM_FLAG_HAS_OTHER: u32 = 4u32
+/// `ItemDetails.flags` bit 3: `enchant_count` includes `DataComponents.STORED_ENCHANTMENTS` (for example enchanted books).
+pub const ITEM_FLAG_STORED_ENCHANTS: u32 = 8u32
+/// Bitmask of all defined `ITEM_FLAG_*` bits.
+pub const ITEM_FLAG_MASK: u32 = 15u32
+
+/// Text `kind` for `player_item_text` and `menu_item_text`: effective display/hover name (`index` must be `0`).
+pub const ITEM_TEXT_DISPLAY_NAME: u8 = 0u8
+/// Text `kind` for `player_item_text` and `menu_item_text`: explicit custom name (`index` must be `0`).
+pub const ITEM_TEXT_CUSTOM_NAME: u8 = 1u8
+/// Text `kind` for `player_item_text` and `menu_item_text`: lore line at `index` (`0..lore_lines`).
+pub const ITEM_TEXT_LORE: u8 = 2u8
+/// Text `kind` for `player_item_text` and `menu_item_text`: written book title (`index` must be `0`).
+pub const ITEM_TEXT_BOOK_TITLE: u8 = 3u8
+/// Text `kind` for `player_item_text` and `menu_item_text`: written book author (`index` must be `0`).
+pub const ITEM_TEXT_BOOK_AUTHOR: u8 = 4u8
+/// Text `kind` for `player_item_text` and `menu_item_text`: written or writable book page at `index` (`0..book_pages`).
+pub const ITEM_TEXT_BOOK_PAGE: u8 = 5u8
+/// Total number of valid `ITEM_TEXT_*` constants (`0..ITEM_TEXT_KIND_COUNT`).
+pub const ITEM_TEXT_KIND_COUNT: u8 = 6u8
+
+/// Maximum number of enchantments mirrored per item stack (`64`).
+pub const ITEM_MAX_ENCHANTMENTS: u32 = 64u32
+/// Maximum number of lore lines mirrored per item stack (`64`).
+pub const ITEM_MAX_LORE_LINES: u32 = 64u32
+/// Maximum number of book pages mirrored per item stack (`100`).
+pub const ITEM_MAX_BOOK_PAGES: u32 = 100u32
+/// Maximum combined UTF-8 text bytes mirrored per item stack (`32 KiB`).
+pub const ITEM_MAX_TOTAL_TEXT_BYTES: u32 = 32_768u32
+
+/// Wire byte length of one little-endian encoded `ItemDetails` record (`36` bytes).
+///
+/// Layout: `max_stack: u32 @ 0`, `damage: u32 @ 4`, `max_damage: u32 @ 8`, `flags: u32 @ 12`,
+/// `potion_hash: u64 @ 16`, `enchant_count: u32 @ 24`, `lore_lines: u32 @ 28`, `book_pages: u32 @ 32`.
+pub const ITEM_DETAILS_WIRE_BYTES: u64 = 36u64
+
+/// Wire byte length of one little-endian encoded `ItemEnchantment` record (`12` bytes).
+///
+/// Layout: `hash: u64 @ 0`, `level: u32 @ 8`.
+pub const ITEM_ENCHANTMENT_WIRE_BYTES: u64 = 12u64
+
+/// Durability, potion, enchantment, lore, book, and flag summary for one non-empty item stack.
+@derive(Copy, Eq)
+pub struct ItemDetails {
+    /// Maximum stack size (`ItemStack.getMaxStackSize`).
+    pub max_stack: u32
+    /// Current damage value (`0` when undamaged or when `max_damage == 0`).
+    pub damage: u32
+    /// Maximum damage value (`0` when the item cannot be damaged).
+    pub max_damage: u32
+    /// `xxh64("ns:path")` of the base potion registry key, or `0` without a potion.
+    pub potion_hash: u64
+    /// Number of mirrored enchantments (includes `STORED_ENCHANTMENTS` for enchanted books).
+    pub enchant_count: u32
+    /// Number of mirrored lore lines.
+    pub lore_lines: u32
+    /// Number of mirrored book pages (written or writable books).
+    pub book_pages: u32
+    /// Bitmask of `ITEM_FLAG_*` flags.
+    pub flags: u32
+}
+
+/// One enchantment (or stored enchantment) and its level on an item stack.
+@derive(Copy, Eq)
+pub struct ItemEnchantment {
+    /// `xxh64("ns:path")` of the enchantment registry key (for example `"minecraft:sharpness"`).
+    pub hash: u64
+    /// Enchantment level.
+    pub level: u32
+}
+
+/// Returns a zeroed `ItemDetails`.
+@budget(max_heap_allocs: 0)
+pub fn item_details_empty() -> ItemDetails {
+    ItemDetails {
+        max_stack: 0u32
+        damage: 0u32
+        max_damage: 0u32
+        potion_hash: 0u64
+        enchant_count: 0u32
+        lore_lines: 0u32
+        book_pages: 0u32
+        flags: 0u32
+    }
+}
+
+/// Returns a zeroed `ItemEnchantment`.
+@budget(max_heap_allocs: 0)
+pub fn item_enchantment_empty() -> ItemEnchantment {
+    ItemEnchantment { hash: 0u64, level: 0u32 }
 }
 
 /// `BlockFacts.flags` bit 0: state ID exists in the block-state registry (clear for unknown IDs).

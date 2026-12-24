@@ -3573,3 +3573,128 @@ test "bmod_world_read_block_facts_and_chunked_get_blocks" {
     assert max_c <= BMOD_GET_BLOCKS_CHUNK_CELLS
     std.sync.Shared.release_mutex<BlockFactsMockStats>(move stats)
 }
+
+priv layer ItemDetailsMockInvoker(denied_ref: std.sync.Shared<std.sync.Mutex<u32>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        assert code == abi_vtable.SVC_ERR_DENIED
+        std.sync.Shared.with_mutex<u32, ()>(denied_ref, |mut n: u32| {
+            n += 1u32
+        })
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        if op == OP_WR_PLAYER_ITEM_DETAILS || op == OP_UI_MENU_ITEM_DETAILS {
+            let slot: u32 = if op == OP_WR_PLAYER_ITEM_DETAILS {
+                assert svc_id == abi_vtable.SVC_WORLD_READ && in_bytes.len() == 8u64
+                wire.get_u16_le(in_bytes, 4u64).to_u32()
+            } else {
+                assert svc_id == abi_vtable.SVC_UI && in_bytes.len() == 4u64
+                wire.get_u32_le(in_bytes, 0u64)
+            }
+            if out_buf.len() < 37u64 { return abi_vtable.SVC_ERR_TOO_SMALL }
+            if slot == 9u32 {
+                out_buf[0u64] = 0u8
+                return 37i32
+            }
+            out_buf[0u64] = 1u8
+            let d: ItemDetails = ItemDetails {
+                max_stack: 1u32, damage: slot, max_damage: 250u32, potion_hash: 0x55u64,
+                enchant_count: 20u32, lore_lines: 1u32, book_pages: 1u32, flags: ITEM_FLAG_CUSTOM_NAME,
+            }
+            let _ok: bool = encode_item_details(mut out_buf[1u64..37u64], d)
+            return 37i32
+        }
+        if op == OP_WR_PLAYER_ITEM_ENCHANTMENTS || op == OP_UI_MENU_ITEM_ENCHANTMENTS {
+            let max_out: u64 = if op == OP_WR_PLAYER_ITEM_ENCHANTMENTS {
+                assert svc_id == abi_vtable.SVC_WORLD_READ && in_bytes.len() == 12u64
+                wire.get_u32_le(in_bytes, 8u64).to_u64()
+            } else {
+                assert svc_id == abi_vtable.SVC_UI && in_bytes.len() == 8u64
+                wire.get_u32_le(in_bytes, 4u64).to_u64()
+            }
+            let n: u64 = if max_out < 20u64 { max_out } else { 20u64 }
+            let need: u64 = 4u64 + n * 12u64
+            if out_buf.len() < need { return abi_vtable.SVC_ERR_TOO_SMALL }
+            wire.put_u32_le(mut out_buf, 0u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                let _ok: bool = encode_item_enchantment(
+                    mut out_buf[4u64 + i * 12u64 .. 16u64 + i * 12u64],
+                    ItemEnchantment { hash: 1000u64 + i, level: (i + 1u64).to_u32() },
+                )
+                i += 1u64
+            }
+            return need.to_i32()
+        }
+        if op == OP_WR_PLAYER_ITEM_TEXT || op == OP_UI_MENU_ITEM_TEXT {
+            assert in_bytes.len() == 16u64
+            let index: u32 = wire.get_u32_le(in_bytes, 8u64)
+            let max_b: u64 = wire.get_u32_le(in_bytes, 12u64).to_u64()
+            if index == 77u32 {
+                // Malformed reply: claims total=10, copied=2 when max_b >= 10.
+                wire.put_u32_le(mut out_buf, 0u64, 10u32)
+                wire.put_u32_le(mut out_buf, 4u64, 2u32)
+                return 10i32
+            }
+            let total: u64 = 300u64
+            let cp: u64 = if total < max_b { total } else { max_b }
+            if out_buf.len() < 8u64 + cp { return abi_vtable.SVC_ERR_TOO_SMALL }
+            wire.put_u32_le(mut out_buf, 0u64, total.to_u32())
+            wire.put_u32_le(mut out_buf, 4u64, cp.to_u32())
+            let i: u64 = 0u64
+            while i < cp {
+                out_buf[8u64 + i] = (97u64 + (i % 26u64)).to_u8()
+                i += 1u64
+            }
+            return (8u64 + cp).to_i32()
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+test "issue_255_bmod_item_details_layers_fast_and_heap_paths" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_UI)
+    let denied: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let denied_cnt: std.sync.Shared<std.sync.Mutex<u32>> = std.sync.Shared.new_mutex<u32>(0u32)
+    provide { VtableInvoker = ItemDetailsMockInvoker(denied_cnt) } {
+        provide { WorldRead = BmodWorldReadLayer(ctx), Ui = BmodUiLayer(ctx) } {
+            assert WorldRead.player_item_details(0u32, 3u16).is_some()
+            assert WorldRead.player_item_details(0u32, 9u16) is .None
+            assert Ui.menu_item_details(5u32).is_some()
+            assert Ui.menu_item_details(9u32) is .None
+
+            // Stack path (<= 16) and heap path (> 16).
+            let es: [ItemEnchantment; 4] = [item_enchantment_empty(); 4]
+            assert WorldRead.player_item_enchantments(0u32, 3u16, mut es) == 4u32
+            assert es[3u64] == ItemEnchantment { hash: 1003u64, level: 4u32 }
+            let eh: [ItemEnchantment; 24] = [item_enchantment_empty(); 24]
+            assert Ui.menu_item_enchantments(5u32, mut eh) == 20u32
+            assert eh[19u64] == ItemEnchantment { hash: 1019u64, level: 20u32 }
+
+            // Text: empty probe, stack truncation (<= 256), heap full (> 256), malformed reply, bad kind.
+            let empty: [u8; 0] = []
+            assert WorldRead.player_item_text(0u32, 3u16, ITEM_TEXT_BOOK_PAGE, 0u32, mut empty) == 300u32
+            let small: [u8; 5] = [0u8; 5]
+            assert Ui.menu_item_text(5u32, ITEM_TEXT_BOOK_PAGE, 0u32, mut small) == 300u32
+            assert std.text.from_utf8_lossy(small) == "abcde"
+            let big: Vec<u8> = Vec.filled<u8>(400u64, 0u8)
+            assert WorldRead.player_item_text(0u32, 3u16, ITEM_TEXT_BOOK_PAGE, 0u32, mut big.view_of_mut()) == 300u32
+            assert big[0u64] == 'a' && big[299u64] == (97u64 + (299u64 % 26u64)).to_u8()
+            let bad_out: [u8; 32] = [0u8; 32]
+            assert Ui.menu_item_text(5u32, ITEM_TEXT_DISPLAY_NAME, 77u32, mut bad_out) == 0u32
+            assert WorldRead.player_item_text(0u32, 3u16, ITEM_TEXT_KIND_COUNT, 0u32, mut bad_out) == 0u32
+        }
+        provide { WorldRead = BmodWorldReadLayer(denied), Ui = BmodUiLayer(denied) } {
+            let es: [ItemEnchantment; 2] = [item_enchantment_empty(); 2]
+            let tb: [u8; 8] = [0u8; 8]
+            assert WorldRead.player_item_details(0u32, 0u16) is .None
+            assert WorldRead.player_item_enchantments(0u32, 0u16, mut es) == 0u32
+            assert WorldRead.player_item_text(0u32, 0u16, ITEM_TEXT_DISPLAY_NAME, 0u32, mut tb) == 0u32
+            assert Ui.menu_item_details(0u32) is .None
+            assert Ui.menu_item_enchantments(0u32, mut es) == 0u32
+            assert Ui.menu_item_text(0u32, ITEM_TEXT_DISPLAY_NAME, 0u32, mut tb) == 0u32
+        }
+    }
+    let got_denied: u32 = std.sync.Shared.with_mutex<u32, u32>(denied_cnt, |mut n: u32| -> u32 { n })
+    assert got_denied == 6u32
+    std.sync.Shared.release_mutex<u32>(move denied_cnt)
+}

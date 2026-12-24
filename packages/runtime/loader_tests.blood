@@ -661,16 +661,19 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 200u32
+        assert total_ops == 206u32
 
-        // Contiguous Ui opcodes through OP_UI_SIDEBAR_LINE (0x052F) and bounds check at 0x0530.
+        // Contiguous Ui opcodes through OP_UI_MENU_ITEM_TEXT (0x0532) and bounds check at 0x0533.
         let ui_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_UI)
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_CLIENT_MESSAGE_NEXT) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOSS_BAR) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SIDEBAR_LINE) == ui_bit
-        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0530u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_ITEM_DETAILS) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_ITEM_ENCHANTMENTS) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_ITEM_TEXT) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0533u32) == 0u64
 
-        // Contiguous WorldRead opcodes through OP_WR_BLOCK_CHANGES (0x071F) and bounds check at 0x0720.
+        // Contiguous WorldRead opcodes through OP_WR_PLAYER_ITEM_TEXT (0x0722) and bounds check at 0x0723.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_SELECTED_SLOT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_XP) == wr_bit
@@ -687,7 +690,10 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_BREAK_TICKS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_GET_BLOCKS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_CHANGES) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0720u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_ITEM_DETAILS) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_ITEM_ENCHANTMENTS) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_ITEM_TEXT) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0723u32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_ENTITY_SET_POSE (0x081E) and bounds check at 0x081F.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -12109,5 +12115,197 @@ test "issue_244_hud_mirror_and_block_changes_vtable" {
         assert b_u.hud_mirror_ring_addr == 0u64 && b_u.block_change_ring_addr == 0u64
         rt_slot_put<HostBridge>(bh, move b_u)
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+    }
+}
+
+test "issue_255_player_and_menu_item_details_rings_and_vtable" {
+    provide { sys.SysC, RtC } {
+        let mm_len: u64 = dual_ring_total_bytes(4096u64)
+        let mm_addr: u64 = RtC.mrt_alloc_zero(mm_len)
+        let pid_len: u64 = dual_ring_total_bytes(16384u64)
+        let pid_addr: u64 = RtC.mrt_alloc_zero(pid_len)
+        let mid_len: u64 = dual_ring_total_bytes(16384u64)
+        let mid_addr: u64 = RtC.mrt_alloc_zero(mid_len)
+        assert mm_addr != 0u64 && pid_addr != 0u64 && mid_addr != 0u64
+        defer RtC.mrt_free(mm_addr)
+        defer RtC.mrt_free(pid_addr)
+        defer RtC.mrt_free(mid_addr)
+        assert dual_ring_init(mm_addr, 4096u64)
+        assert dual_ring_init(pid_addr, 16384u64)
+        assert dual_ring_init(mid_addr, 16384u64)
+
+        let local_eid: u64 = (1u64 << 32u64) | 17u64
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.world_borrowed = true
+        b0.local_player_entity_id = local_eid
+        assert world_mirror.ensure_player_inv_entry(mut b0.world_mirror.players, local_eid)
+        b0.config.insert(CFG_MENU_MIRROR_RING.clone(), "${mm_addr}:${mm_len}")
+        b0.config.insert(CFG_PLAYER_ITEM_DETAILS_RING.clone(), "${pid_addr}:${pid_len}")
+        b0.config.insert(CFG_MENU_ITEM_DETAILS_RING.clone(), "${mid_addr}:${mid_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_ok: u32 = 6u32
+        let slot_no: u32 = 7u32
+        let caps_ok: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_UI
+        RtC.mrt_slot_caps_set(slot_ok, caps_ok, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_no, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_ok, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_no, 0u64, 0u32)
+        }
+        let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64,
+            host_ctx: 0u64,
+            mod_slot: slot_ok,
+            granted_caps: caps_ok,
+        }
+
+        // Build a 320-byte book page (> 256 B stack fast path) and 18 enchantments (> 16 fast path).
+        let page_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320u64)
+        let pi: u64 = 0u64
+        while pi < 320u64 {
+            page_b.push_byte((65u64 + (pi % 26u64)).to_u8())
+            pi += 1u64
+        }
+        let long_page: str = page_b.to_str() ?? ""
+        assert long_page.len() == 320u64
+        let enchs: Vec<world_mirror.MirroredItemEnchantment> = Vec.new<world_mirror.MirroredItemEnchantment>()
+        let ei: u64 = 0u64
+        while ei < 18u64 {
+            enchs.push(world_mirror.MirroredItemEnchantment { hash: 500u64 + ei, level: (ei + 1u64).to_u32() })
+            ei += 1u64
+        }
+        let pot: u64 = std.hash.xxh64("minecraft:swiftness", 0u64)
+        let .Some(p_rec) = world_mirror.encode_mid1_set(
+            local_eid, 2u32, 1u32, 50u32, 250u32,
+            world_mirror.ITEM_FLAG_CUSTOM_NAME | world_mirror.ITEM_FLAG_STORED_ENCHANTS,
+            pot, enchs.view_of(), "Runeblade", "Runeblade", "Codex", "Alex",
+            ["Sharp"], [long_page.clone()],
+        ) else {
+            assert false
+            return
+        }
+        // Push malformed garbage ahead of valid record; must not block draining.
+        assert dual_ring_push(pid_addr, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+        assert dual_ring_push(pid_addr, p_rec.view_of())
+
+        // Open menu cid=12 with 2 slots (slot 0 non-empty, slot 1 non-empty).
+        let sh: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(77u64), amount: 1i64, aux_val: 0u64 }
+        let info12: marrow.MenuInfo = marrow.MenuInfo {
+            menu_type_hash: 88u64, container_id: 12i32, state_id: 1i32,
+            slot_count: 2u32, player_slot_count: 0u32, data_count: 0u32, offer_count: 0u32,
+        }
+        let snap: [u8; 256] = [0u8; 256]
+        let sn: u64 = rt_menu_encode_open(mut snap, info12, marrow.stack_handle_empty(), [sh, sh], [], [])
+        assert sn > 0u64 && dual_ring_push(mm_addr, snap[0u64..sn])
+
+        // Push a stale cid=11 record, then a fresh cid=12 record for slot 0 and slot 1.
+        let .Some(stale_m) = world_mirror.encode_mid1_set(11u64, 0u32, 64u32, 0u32, 0u32, 0u32, 0u64, [], "Stale", "", "", "", [], []) else {
+            assert false
+            return
+        }
+        let .Some(m_rec0) = world_mirror.encode_mid1_set(
+            12u64, 0u32, 1u32, 0u32, 0u32, world_mirror.ITEM_FLAG_HAS_OTHER, 0u64,
+            enchs.view_of()[0u64..2u64], "Shulker", "", "Guide", "Steve", ["Packed"], [long_page.clone()],
+        ) else {
+            assert false
+            return
+        }
+        let .Some(m_rec1) = world_mirror.encode_mid1_set(12u64, 1u32, 16u32, 0u32, 0u32, 0u32, 0u64, [], "Pearl", "", "", "", [], []) else {
+            assert false
+            return
+        }
+        assert dual_ring_push(mid_addr, stale_m.view_of())
+        assert dual_ring_push(mid_addr, m_rec0.view_of())
+        assert dual_ring_push(mid_addr, m_rec1.view_of())
+
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide {
+                marrow.WorldRead = marrow.BmodWorldReadLayer(ctx),
+                marrow.Ui = marrow.BmodUiLayer(ctx),
+            } {
+                // Player reads via LOCAL_PLAYER_ID and explicit id 17.
+                let pd: Option<marrow.ItemDetails> = marrow.WorldRead.player_item_details(marrow.LOCAL_PLAYER_ID, 2u16)
+                assert pd == marrow.WorldRead.player_item_details(17u32, 2u16)
+                assert pd == .Some(marrow.ItemDetails {
+                    max_stack: 1u32, damage: 50u32, max_damage: 250u32, potion_hash: pot,
+                    enchant_count: 18u32, lore_lines: 1u32, book_pages: 1u32,
+                    flags: marrow.ITEM_FLAG_CUSTOM_NAME | marrow.ITEM_FLAG_STORED_ENCHANTS,
+                })
+                assert marrow.WorldRead.player_item_details(marrow.LOCAL_PLAYER_ID, 3u16) is .None
+                assert marrow.WorldRead.player_item_details(marrow.LOCAL_PLAYER_ID, 42u16) is .None
+                let pe: [marrow.ItemEnchantment; 20] = [marrow.item_enchantment_empty(); 20]
+                assert marrow.WorldRead.player_item_enchantments(marrow.LOCAL_PLAYER_ID, 2u16, mut pe) == 18u32
+                assert pe[17u64] == marrow.ItemEnchantment { hash: 517u64, level: 18u32 }
+                let empty: [u8; 0] = []
+                assert marrow.WorldRead.player_item_text(marrow.LOCAL_PLAYER_ID, 2u16, marrow.ITEM_TEXT_BOOK_PAGE, 0u32, mut empty) == 320u32
+                let pbuf: Vec<u8> = Vec.filled<u8>(320u64, 0u8)
+                assert marrow.WorldRead.player_item_text(marrow.LOCAL_PLAYER_ID, 2u16, marrow.ITEM_TEXT_BOOK_PAGE, 0u32, mut pbuf.view_of_mut()) == 320u32
+                assert std.text.from_utf8_lossy(pbuf.view_of()) == long_page
+
+                // Menu reads.
+                let md0: Option<marrow.ItemDetails> = marrow.Ui.menu_item_details(0u32)
+                assert md0 == .Some(marrow.ItemDetails {
+                    max_stack: 1u32, damage: 0u32, max_damage: 0u32, potion_hash: 0u64,
+                    enchant_count: 2u32, lore_lines: 1u32, book_pages: 1u32, flags: marrow.ITEM_FLAG_HAS_OTHER,
+                })
+                assert marrow.Ui.menu_item_details(1u32).is_some()
+                assert marrow.Ui.menu_item_details(2u32) is .None
+                let me: [marrow.ItemEnchantment; 4] = [marrow.item_enchantment_empty(); 4]
+                assert marrow.Ui.menu_item_enchantments(0u32, mut me) == 2u32
+                let mbuf: Vec<u8> = Vec.filled<u8>(350u64, 0u8)
+                assert marrow.Ui.menu_item_text(0u32, marrow.ITEM_TEXT_BOOK_PAGE, 0u32, mut mbuf.view_of_mut()) == 320u32
+                assert std.text.from_utf8_lossy(mbuf.view_of()[0u64..320u64]) == long_page
+
+                // Emptying slot 1 in MMN1 clears its details immediately.
+                let sn2: u64 = rt_menu_encode_open(mut snap, info12, marrow.stack_handle_empty(), [sh, marrow.stack_handle_empty()], [], [])
+                assert dual_ring_push(mm_addr, snap[0u64..sn2])
+                assert marrow.Ui.menu_item_details(1u32) is .None
+                assert marrow.Ui.menu_item_details(0u32).is_some()
+
+                // Closing menu in MMN1 clears remaining details.
+                let closed: [u8; 40] = [0u8; 40]
+                assert rt_menu_encode_closed(mut closed)
+                assert dual_ring_push(mm_addr, closed)
+                assert marrow.Ui.menu_item_details(0u32) is .None
+            }
+        }
+
+        // Error paths: BAD_ARG, TOO_SMALL, DENIED, and is_server_hook (WR allowed, UI denied).
+        let out37: [u8; 37] = [0u8; 37]
+        let out4: [u8; 4] = [0u8; 4]
+        let wr_det_req: [u8; 8] = [0u8; 8]
+        wire.put_u16_le(mut wr_det_req, 4u64, 2u16)
+        let ui_det_req: [u8; 4] = [0u8; 4]
+        let ui_enc_req: [u8; 8] = [0u8; 8]
+        let ui_txt_req: [u8; 16] = [0u8; 16]
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_PLAYER_ITEM_DETAILS, [0u8; 4], mut out37) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_PLAYER_ITEM_DETAILS, wr_det_req, mut out4) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_no, marrow.OP_WR_PLAYER_ITEM_DETAILS, wr_det_req, mut out37) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_MENU_ITEM_DETAILS, [0u8; 2], mut out37) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_MENU_ITEM_DETAILS, ui_det_req, mut out4) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_no, marrow.OP_UI_MENU_ITEM_DETAILS, ui_det_req, mut out37) == abi_vtable.SVC_ERR_DENIED
+
+        let b_srv: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_srv.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move b_srv)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_PLAYER_ITEM_DETAILS, wr_det_req, mut out37) == 37i32
+        assert out37[0u64] == 1u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_MENU_ITEM_DETAILS, ui_det_req, mut out37) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_MENU_ITEM_ENCHANTMENTS, ui_enc_req, mut out37) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_MENU_ITEM_TEXT, ui_txt_req, mut out37) == abi_vtable.SVC_ERR_DENIED
+
+        // CLEAR_ALL wipes player details (disconnect path).
+        let clr: [u8; 20] = [0u8; 20]
+        assert world_mirror.encode_mid1_control(mut clr, world_mirror.MID1_OP_CLEAR_ALL, 0u64, 0u32)
+        assert dual_ring_push(pid_addr, clr)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_PLAYER_ITEM_DETAILS, wr_det_req, mut out37) == 37i32
+        assert out37[0u64] == 0u8
     }
 }

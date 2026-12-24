@@ -669,6 +669,8 @@ pub struct PlayerMirror {
     priv count: u64
     /// Fixed 512-slot open-addressed index table (`entity_id -> dense_idx`).
     priv table: Vec<PlayerIdSlot>
+    /// Lazily allocated, bounded sparse store of per-player per-slot `MID1` item-stack details.
+    priv item_details: ItemDetailsStore
 }
 
 /// Creates an empty `PlayerMirror` pre-allocated for all `256` player slots.
@@ -685,6 +687,7 @@ pub fn PlayerMirror.new() -> PlayerMirror {
         slot_break_speed: Vec.filled<f32>(MAX_PLAYERS * PLAYER_TOTAL_SLOTS, 1.0f32),
         count: 0u64,
         table: Vec.filled<PlayerIdSlot>(PM_TABLE_CAP, empty_player_id_slot()),
+        item_details: ItemDetailsStore.new(MAX_PLAYERS * PLAYER_TOTAL_SLOTS, PLAYER_ITEM_DETAILS_MAX_BYTES),
     }
 }
 
@@ -790,6 +793,7 @@ pub fn upsert_player(mut pm: PlayerMirror, p: MirroredPlayer) -> bool {
 
 priv fn player_remove_dense(mut pm: PlayerMirror, du: u64) {
     let victim_id: u64 = pm.players[du].entity_id
+    let _id_rm: u32 = item_details_clear_owner(mut pm.item_details, victim_id, PLAYER_TOTAL_SLOTS.to_u32())
     if player_find_table(pm, victim_id) is .Some(ti) {
         player_remove_table_at(mut pm, ti)
     }
@@ -879,6 +883,61 @@ pub fn clear_players_all(mut pm: PlayerMirror) {
         p += 1u64
     }
     pm.count = 0u64
+    item_details_clear_all(mut pm.item_details)
+}
+
+/// Validates and applies one `MID1` v1 player item-details record onto `pm`.
+pub fn apply_player_item_details_mid1(mut pm: PlayerMirror, src: [u8]) -> bool {
+    if src.len() >= MID1_HEADER_BYTES && src[5u64] != MID1_OP_CLEAR_ALL && wire.get_u64_le(src, 8u64) == 0u64 {
+        return false
+    }
+    item_details_apply_mid1(mut pm.item_details, src, PLAYER_TOTAL_SLOTS.to_u32(), false, true, 0u64)
+}
+
+/// Clears all mirrored player item-details entries without removing mirrored players.
+@budget(max_heap_allocs: 0)
+pub fn clear_player_item_details_all(mut pm: PlayerMirror) {
+    item_details_clear_all(mut pm.item_details)
+}
+
+/// Returns the mirrored `MirroredItemDetails` for `(entity_id, slot)`, or `.None` if absent or out of range.
+@budget(max_heap_allocs: 0)
+pub fn get_player_item_details(pm: PlayerMirror, entity_id: u64, slot: u16) -> Option<MirroredItemDetails> {
+    if entity_id == 0u64 || slot.to_u64() >= PLAYER_TOTAL_SLOTS {
+        return .None
+    }
+    item_details_get(pm.item_details, entity_id, slot.to_u32())
+}
+
+/// Copies up to `out.len()` mirrored enchantments for `(entity_id, slot)` and returns the count written.
+@budget(max_heap_allocs: 0)
+pub fn get_player_item_enchantments(
+    pm: PlayerMirror,
+    entity_id: u64,
+    slot: u16,
+    mut out: [MirroredItemEnchantment],
+) -> u32 {
+    if entity_id == 0u64 || slot.to_u64() >= PLAYER_TOTAL_SLOTS {
+        return 0u32
+    }
+    item_details_get_enchantments(pm.item_details, entity_id, slot.to_u32(), mut out)
+}
+
+/// Copies up to `out.len()` plain UTF-8 bytes of `(kind, index)` for `(entity_id, slot)`,
+/// returning the full stored byte length (or `0` if absent or out of range).
+@budget(max_heap_allocs: 0)
+pub fn get_player_item_text(
+    pm: PlayerMirror,
+    entity_id: u64,
+    slot: u16,
+    kind: u8,
+    index: u32,
+    mut out: [u8],
+) -> u32 {
+    if entity_id == 0u64 || slot.to_u64() >= PLAYER_TOTAL_SLOTS {
+        return 0u32
+    }
+    item_details_get_text(pm.item_details, entity_id, slot.to_u32(), kind, index, mut out)
 }
 
 /// Ensures an inventory-only entry exists for `entity_id` (`entity_id != 0`) without marking `has_pose`.

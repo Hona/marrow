@@ -52,6 +52,14 @@ pub const CFG_MENU_MIRROR_RING: str = "marrow.menu_mirror_ring"
 /// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_MENU_ACTION_RING: str = "marrow.menu_action_ring"
 
+/// Config key carrying the host-published off-heap player item-stack details (`MID1`)
+/// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_PLAYER_ITEM_DETAILS_RING: str = "marrow.player_item_details_ring"
+
+/// Config key carrying the host-published off-heap open-menu item-stack details (`MID1`)
+/// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_MENU_ITEM_DETAILS_RING: str = "marrow.menu_item_details_ring"
+
 /// Config key carrying the host-published off-heap live redstone signal mirror (`MRS1`)
 /// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_REDSTONE_MIRROR_RING: str = "marrow.redstone_mirror_ring"
@@ -688,6 +696,18 @@ pub struct HostBridge {
     pub menu_action_ring_len: u64
     /// Cached raw `CFG_MENU_ACTION_RING` descriptor matching `(menu_action_ring_addr, menu_action_ring_len)`.
     pub menu_action_ring_cfg: str
+    /// Cached off-heap `DualSpscRing` address parsed from `CFG_PLAYER_ITEM_DETAILS_RING` (`0` when unset).
+    pub player_item_details_ring_addr: u64
+    /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_PLAYER_ITEM_DETAILS_RING`.
+    pub player_item_details_ring_len: u64
+    /// Cached raw `CFG_PLAYER_ITEM_DETAILS_RING` descriptor matching `(player_item_details_ring_addr, player_item_details_ring_len)`.
+    pub player_item_details_ring_cfg: str
+    /// Cached off-heap `DualSpscRing` address parsed from `CFG_MENU_ITEM_DETAILS_RING` (`0` when unset).
+    pub menu_item_details_ring_addr: u64
+    /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_MENU_ITEM_DETAILS_RING`.
+    pub menu_item_details_ring_len: u64
+    /// Cached raw `CFG_MENU_ITEM_DETAILS_RING` descriptor matching `(menu_item_details_ring_addr, menu_item_details_ring_len)`.
+    pub menu_item_details_ring_cfg: str
     /// Mirrored open client container menu snapshot and bounded FIFO `MenuWrite` action queue.
     pub menu: MenuMirrorState
     /// Cached `MTAG` v1 CSR tables loaded from mounted `.clot` `SECT_BIN_TABLES` (`0..255`).
@@ -1170,6 +1190,12 @@ pub fn HostBridge.new() -> HostBridge {
         menu_action_ring_addr: 0u64,
         menu_action_ring_len: 0u64,
         menu_action_ring_cfg: "",
+        player_item_details_ring_addr: 0u64,
+        player_item_details_ring_len: 0u64,
+        player_item_details_ring_cfg: "",
+        menu_item_details_ring_addr: 0u64,
+        menu_item_details_ring_len: 0u64,
+        menu_item_details_ring_cfg: "",
         menu: rt_menu_state_new(),
         clot_mtag_tables: Vec.new<Vec<u8>>(),
         vanilla_mtag: Vec.new<u8>(),

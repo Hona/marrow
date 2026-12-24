@@ -2264,6 +2264,7 @@ priv fn rt_reset_live_world_mirror(mut core: RuntimeCore, bh: u64) needs { RtC }
         let b_sl17: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx17)
         rt_return_live_world(mut core, mut b_sl17[0u64])
         world_mirror.clear_all(mut b_sl17[0u64].world_mirror)
+        world_mirror.item_details_clear_all(mut b_sl17[0u64].menu.item_details)
         b_sl17[0u64].local_player_entity_id = 0u64
         b_sl17[0u64].inv = RtInvState.new()
         b_sl17[0u64].active_screen_id = 0u32
@@ -4291,6 +4292,9 @@ priv fn flush_bridge_outputs(
             let _ad: u32 = rt_audio_close_slot(mut b_sl37[0u64], toggles[mti].0)
         }
         mti += 1u64
+    }
+    if !b_sl37[0u64].is_server_hook && b_sl37[0u64].config.contains(CFG_MENU_ITEM_DETAILS_RING) {
+        let _menu_sync: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl37[0u64])
     }
     let _menu_n: u64 = rt_flush_pending_menu_actions(mut b_sl37[0u64])
     let _audio_n: u64 = rt_flush_pending_audio(mut b_sl37[0u64])
@@ -7710,6 +7714,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].mods = default_mod_metas()
     let _cfg_flushed: u32 = flush_mod_configs(core_sl59[0u64].game_dir, mut b_sl62[0u64])
     mod_cfg_reset_session(mut b_sl62[0u64])
+    world_mirror.clear_player_item_details_all(mut core_sl59[0u64].world_mirror.players)
+    world_mirror.clear_player_item_details_all(mut b_sl62[0u64].world_mirror.players)
     world_mirror.clear_block_facts(mut core_sl59[0u64].world_mirror)
     world_mirror.clear_tool_table(mut core_sl59[0u64].world_mirror)
     world_mirror.clear_block_facts(mut b_sl62[0u64].world_mirror)
@@ -9584,6 +9590,7 @@ priv fn apply_config_inner(
         if cleared_world_dir {
             rt_hud_clear_local(mut b_sl87[0u64])
             rt_block_changes_clear_local(mut b_sl87[0u64])
+            world_mirror.item_details_clear_all(mut b_sl87[0u64].menu.item_details)
             rt_audio_close_all(mut b_sl87[0u64], true)
             let _af_wd: u64 = rt_flush_pending_audio(mut b_sl87[0u64])
         }

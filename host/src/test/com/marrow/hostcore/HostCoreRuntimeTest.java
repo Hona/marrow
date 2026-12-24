@@ -65,6 +65,7 @@ public final class HostCoreRuntimeTest {
             testIssue199PlayerInvWritesAndForceRepublish(tmp);
             testIssue200Mem1PlayerVitalsAndEffectsEncoding();
             testIssue228BlockFactsAndToolTableRegions(tmp);
+            testIssue255ItemDetailsCodecAndRings(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
@@ -1665,6 +1666,154 @@ public final class HostCoreRuntimeTest {
             rt.shutdown();
         }
     }
+    private static void testIssue255ItemDetailsCodecAndRings(Path tmp) throws Exception {
+        // 1. Control records and invalid argument rejection.
+        byte[] ctrl = new byte[ItemDetailsCodec.MID1_HEADER_BYTES];
+        checkEq(0, ItemDetailsCodec.encodeControl(new byte[19], 0, ItemDetailsCodec.OP_CLEAR_ALL, 0L, 0), "i255: short ctrl rejected");
+        checkEq(0, ItemDetailsCodec.encodeControl(ctrl, 0, ItemDetailsCodec.OP_SET, 1L, 0), "i255: OP_SET rejected in encodeControl");
+        checkEq(0, ItemDetailsCodec.encodeControl(ctrl, 0, ItemDetailsCodec.OP_CLEAR_SLOT, 1L, -1), "i255: negative slot rejected");
+        checkEq(20, ItemDetailsCodec.encodeControl(ctrl, 0, ItemDetailsCodec.OP_CLEAR_SLOT, 0x1_0000_0007L, 41), "i255: CLEAR_SLOT 20B");
+        checkEq(ItemDetailsCodec.MID1_MAGIC, Xxh64.le32(ctrl, 0), "i255: ctrl magic");
+        checkEq(1, ctrl[4] & 0xFF, "i255: ctrl version");
+        checkEq(ItemDetailsCodec.OP_CLEAR_SLOT, ctrl[5], "i255: ctrl op");
+        checkEq(0x1_0000_0007L, Xxh64.le64(ctrl, 8), "i255: ctrl owner_id");
+        checkEq(41, Xxh64.le32(ctrl, 16), "i255: ctrl slot");
+
+        // 2. Full OP_SET encoding: sword/book/potion metadata, exact LE layout, and damage clamping.
+        byte[] buf = new byte[ItemDetailsCodec.MID1_MAX_RECORD_BYTES];
+        long sharp = Xxh64.hash("minecraft:sharpness");
+        long mend = Xxh64.hash("minecraft:mending");
+        long pot = Xxh64.hash("minecraft:strong_healing");
+        int flags = ItemDetailsCodec.FLAG_CUSTOM_NAME | ItemDetailsCodec.FLAG_UNBREAKABLE | ItemDetailsCodec.FLAG_STORED_ENCHANTS;
+        int len = ItemDetailsCodec.encodeSet(
+            buf, 0x1_0000_002AL, 3, 1, 9999, 1561, flags | 0x8000, pot,
+            new long[] { sharp, mend }, new int[] { 5, 1 }, 2,
+            "Dawnbreaker", "Dawnbreaker", "Chronicle", "Alex",
+            List.of("Line one", "Line two"), List.of("Page 1", "", "Page 3"),
+            false
+        );
+        int expectedLen = 20 + 40 + 2 * 12 + (2 + 3) * 2 + 11 + 11 + 9 + 4 + 8 + 8 + 6 + 0 + 6;
+        checkEq(expectedLen, len, "i255: OP_SET exact byte length");
+        checkEq(ItemDetailsCodec.MID1_MAGIC, Xxh64.le32(buf, 0), "i255: set magic");
+        checkEq(ItemDetailsCodec.OP_SET, buf[5], "i255: set op");
+        checkEq(0x1_0000_002AL, Xxh64.le64(buf, 8), "i255: set owner");
+        checkEq(3, Xxh64.le32(buf, 16), "i255: set slot");
+        checkEq(1, Xxh64.le32(buf, 20), "i255: max_stack");
+        checkEq(1561, Xxh64.le32(buf, 24), "i255: damage clamped to max_damage");
+        checkEq(1561, Xxh64.le32(buf, 28), "i255: max_damage");
+        checkEq(flags, Xxh64.le32(buf, 32), "i255: unknown flag bits masked off");
+        checkEq(pot, Xxh64.le64(buf, 36), "i255: potion_hash");
+        checkEq(2, (buf[44] & 0xFF) | ((buf[45] & 0xFF) << 8), "i255: enchant_count");
+        checkEq(2, (buf[46] & 0xFF) | ((buf[47] & 0xFF) << 8), "i255: lore_count");
+        checkEq(3, (buf[48] & 0xFF) | ((buf[49] & 0xFF) << 8), "i255: page_count");
+        checkEq(sharp, Xxh64.le64(buf, 60), "i255: ench[0].hash");
+        checkEq(5, Xxh64.le32(buf, 68), "i255: ench[0].level");
+        checkEq(mend, Xxh64.le64(buf, 72), "i255: ench[1].hash");
+        checkEq(1, Xxh64.le32(buf, 80), "i255: ench[1].level");
+        checkEq(0, ItemDetailsCodec.encodeSet(new byte[len - 1], 1L, 0, 1, 0, 0, 0, 0L,
+            new long[] { sharp, mend }, new int[] { 5, 1 }, 2,
+            "Dawnbreaker", "Dawnbreaker", "Chronicle", "Alex",
+            List.of("Line one", "Line two"), List.of("Page 1", "", "Page 3"), false), "i255: short dst rejected");
+
+        // 3. UTF-8 boundary-safe truncation (3-byte CJK + 4-byte surrogate pair) and 100-page malicious book cap.
+        String cjk = "\u4E2D".repeat(200); // 600 UTF-8 bytes > MAX_NAME_BYTES (512); 170 * 3 = 510
+        String emoji = "\uD83D\uDD25".repeat(200); // 800 UTF-8 bytes > 512; 128 * 4 = 512 (and 256 for title)
+        int uLen = ItemDetailsCodec.encodeSet(
+            buf, 1L, 0, 1, 0, 0, 0, 0L, null, null, 0,
+            cjk, "a" + emoji, emoji, "", List.of(), List.of(), false
+        );
+        check(uLen > 60 && uLen <= ItemDetailsCodec.MID1_MAX_RECORD_BYTES, "i255: utf8 set encoded");
+        checkEq(ItemDetailsCodec.FLAG_HAS_OTHER, Xxh64.le32(buf, 32), "i255: truncation sets FLAG_HAS_OTHER");
+        int dispLen = (buf[50] & 0xFF) | ((buf[51] & 0xFF) << 8);
+        int custLen = (buf[52] & 0xFF) | ((buf[53] & 0xFF) << 8);
+        int titleLen = (buf[54] & 0xFF) | ((buf[55] & 0xFF) << 8);
+        checkEq(510, dispLen, "i255: 3-byte UTF-8 floored to 510");
+        checkEq(509, custLen, "i255: 1 + 127*4 = 509 does not split 4-byte emoji");
+        checkEq(256, titleLen, "i255: title 64*4 = 256");
+        java.nio.charset.CharsetDecoder dec = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT);
+        dec.decode(ByteBuffer.wrap(buf, 60, dispLen));
+        dec.reset().decode(ByteBuffer.wrap(buf, 60 + dispLen, custLen));
+        dec.reset().decode(ByteBuffer.wrap(buf, 60 + dispLen + custLen, titleLen));
+
+        ArrayList<String> hugePages = new ArrayList<>();
+        String hugePage = "\u4E2D".repeat(12_000); // 36 KiB per page x 120 pages
+        for (int i = 0; i < 120; i++) {
+            hugePages.add(hugePage);
+        }
+        int bLen = ItemDetailsCodec.encodeSet(
+            buf, 9L, 0, 1, 0, 0, 0, 0L, null, null, 0,
+            "Big Book", "", "Big Book", "Evil", List.of(), hugePages, false
+        );
+        check(bLen > 60 && bLen <= ItemDetailsCodec.MID1_MAX_RECORD_BYTES, "i255: huge book bounded <= 36 KiB");
+        checkEq(ItemDetailsCodec.FLAG_HAS_OTHER, Xxh64.le32(buf, 32), "i255: huge book sets FLAG_HAS_OTHER");
+        int keptPages = (buf[48] & 0xFF) | ((buf[49] & 0xFF) << 8);
+        check(keptPages > 0 && keptPages <= ItemDetailsCodec.MAX_BOOK_PAGES, "i255: keptPages in (0, 100]");
+        int textStart = 60 + keptPages * 2;
+        int totalText = bLen - textStart;
+        check(totalText <= ItemDetailsCodec.MAX_TOTAL_TEXT_BYTES, "i255: totalText <= 32 KiB");
+        int pCur = textStart + 8 + 8 + 4;
+        for (int i = 0; i < keptPages; i++) {
+            int pl = (buf[60 + i * 2] & 0xFF) | ((buf[60 + i * 2 + 1] & 0xFF) << 8);
+            check(pl > 0 && pl <= ItemDetailsCodec.MAX_BOOK_PAGE_BYTES, "i255: page len bounded");
+            dec.reset().decode(ByteBuffer.wrap(buf, pCur, pl));
+            pCur += pl;
+        }
+        checkEq(bLen, pCur, "i255: huge book exact end offset");
+
+        // 4. Lazy SidebandRing publish, isUiActive/isWorldReadActive, disconnect CLEAR_ALL, shutdown clear.
+        for (boolean dedicated : new boolean[] { true, false }) {
+            MockBackend be = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(be, tmp.resolve(dedicated ? "i255-srv" : "i255-cli"), HostAbi.MC_26_4_1, true, false, dedicated);
+            check(rt.init(0L), "i255: init dedicated=" + dedicated);
+            check(!rt.isWorldReadActive() && !rt.isHudMirrorActive(), "i255: caps default false");
+            rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_HUD);
+            rt.syncHooksMask();
+            check(rt.isHudMirrorActive() == !dedicated && !rt.isWorldReadActive(), "i255: isHudMirrorActive tracks CAP_HUD on client");
+            rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) (HostAbi.CAP_HUD | HostAbi.CAP_WORLD_READ));
+            rt.syncHooksMask();
+            check(rt.isHudMirrorActive() == !dedicated && rt.isWorldReadActive(), "i255: both caps active");
+
+            // Lazy: unallocated before first publish, and disconnect does not allocate.
+            checkEq(0L, rt.playerItemDetailsRingAddress(), "i255: player ring lazy");
+            checkEq(0L, rt.menuItemDetailsRingAddress(), "i255: menu ring lazy");
+            rt.onDisconnect();
+            checkEq(0L, rt.playerItemDetailsRingAddress(), "i255: disconnect keeps player ring unallocated");
+            check(!rt.publishPlayerItemDetails(new byte[10], 0, 10), "i255: short player record rejected");
+            check(!rt.publishMenuItemDetails(new byte[ItemDetailsCodec.MID1_MAX_RECORD_BYTES + 1], 0,
+                ItemDetailsCodec.MID1_MAX_RECORD_BYTES + 1), "i255: oversized menu record rejected");
+
+            check(rt.publishPlayerItemDetails(buf, 0, bLen), "i255: publish player MID1");
+            check(rt.publishMenuItemDetails(ctrl, 0, 20), "i255: publish menu MID1");
+            OffHeapRegion pReg = rt.playerItemDetailsRingForTest();
+            OffHeapRegion mReg = rt.menuItemDetailsRingForTest();
+            check(pReg != null && mReg != null, "i255: rings allocated");
+            check(be.configs.get(HostCoreRuntime.CFG_PLAYER_ITEM_DETAILS_RING).startsWith(Long.toUnsignedString(pReg.address()) + ":"),
+                "i255: player ring cfg published");
+            check(be.configs.get(HostCoreRuntime.CFG_MENU_ITEM_DETAILS_RING).startsWith(Long.toUnsignedString(mReg.address()) + ":"),
+                "i255: menu ring cfg published");
+
+            // Disconnect drops stale queued records and leaves a single 20-byte MID1_OP_CLEAR_ALL.
+            rt.onDisconnect();
+            DualSpscRing pRing = DualSpscRing.attach(pReg);
+            DualSpscRing mRing = DualSpscRing.attach(mReg);
+            byte[] popped = new byte[64];
+            checkEq(20, pRing.tryPop(popped), "i255: player ring has CLEAR_ALL after disconnect");
+            checkEq(ItemDetailsCodec.OP_CLEAR_ALL, popped[5], "i255: player CLEAR_ALL op");
+            checkEq(-1, pRing.tryPop(popped), "i255: player ring otherwise empty");
+            checkEq(20, mRing.tryPop(popped), "i255: menu ring has CLEAR_ALL after disconnect");
+            checkEq(ItemDetailsCodec.OP_CLEAR_ALL, popped[5], "i255: menu CLEAR_ALL op");
+            checkEq(-1, mRing.tryPop(popped), "i255: menu ring otherwise empty");
+
+            rt.shutdown();
+            checkEq("", be.configs.get(HostCoreRuntime.CFG_PLAYER_ITEM_DETAILS_RING), "i255: player ring cleared on shutdown");
+            checkEq("", be.configs.get(HostCoreRuntime.CFG_MENU_ITEM_DETAILS_RING), "i255: menu ring cleared on shutdown");
+            check(rt.playerItemDetailsRingForTest() == null && rt.menuItemDetailsRingForTest() == null, "i255: rings released");
+        }
+        checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i255: ABI_SCHEMA_HASH preserved");
+    }
+
     private static void testIssue228BlockFactsAndToolTableRegions(Path tmp) throws Exception {
         // 1. MBF1 encoding: box dedup (including -0.0f normalization), non-finite guards,
         // shared-prefix default entries, sorted mod_map filtering, and Xxh64 name index.

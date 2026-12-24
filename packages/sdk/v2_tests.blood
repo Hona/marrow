@@ -2925,3 +2925,108 @@ test "issue_244_sim_host_client_hud_and_block_changes_and_codecs" {
     }
     sim_close(move s)
 }
+
+test "issue_255_item_details_codecs_and_sim_host" {
+    let d: ItemDetails = ItemDetails {
+        max_stack: 1u32
+        damage: 42u32
+        max_damage: 1561u32
+        potion_hash: 0x1122_3344_5566_7788u64
+        enchant_count: 2u32
+        lore_lines: 3u32
+        book_pages: 4u32
+        flags: ITEM_FLAG_CUSTOM_NAME | ITEM_FLAG_UNBREAKABLE | ITEM_FLAG_HAS_OTHER | ITEM_FLAG_STORED_ENCHANTS
+    }
+    let dbuf: [u8; 36] = [0u8; 36]
+    let dshort: [u8; 35] = [0u8; 35]
+    assert !encode_item_details(mut dshort, d)
+    assert decode_item_details(dshort) is .None
+    assert encode_item_details(mut dbuf, d)
+    assert decode_item_details(dbuf) == .Some(d)
+
+    let e: ItemEnchantment = ItemEnchantment { hash: 0xAABB_CCDD_EEFF_0011u64, level: 5u32 }
+    let ebuf: [u8; 12] = [0u8; 12]
+    let eshort: [u8; 11] = [0u8; 11]
+    assert !encode_item_enchantment(mut eshort, e)
+    assert decode_item_enchantment(eshort) is .None
+    assert encode_item_enchantment(mut ebuf, e)
+    assert decode_item_enchantment(ebuf) == .Some(e)
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let sword: SimItemDetails = sim_item_details_new(
+        1u32, 10u32, 1561u32, 0u64, ITEM_FLAG_UNBREAKABLE,
+        "Excalibur", "Excalibur",
+        [e, ItemEnchantment { hash: 99u64, level: 1u32 }],
+        ["Ancient blade"], "", "", [],
+    )
+    sim_set_player_item_details(s, LOCAL_PLAYER_ID, 0u16, move sword)
+
+    // > 64 enchantments clamps and sets ITEM_FLAG_HAS_OTHER.
+    let many_e: Vec<ItemEnchantment> = Vec.filled<ItemEnchantment>(70u64, e)
+    let over: SimItemDetails = sim_item_details_new(
+        1u32, 0u32, 0u32, 77u64, 0u32, "Tome", "", many_e.view_of(), [], "Tome", "Steve", ["Hello world"],
+    )
+    assert over.details.enchant_count == ITEM_MAX_ENCHANTMENTS
+    assert (over.details.flags & ITEM_FLAG_HAS_OTHER) != 0u32
+    sim_set_player_item_details(s, 7u32, 41u16, move over)
+
+    // Menu closed: setting menu item details is a no-op.
+    let ignored: SimItemDetails = sim_item_details_new(64u32, 0u32, 0u32, 0u64, 0u32, "Dirt", "", [], [], "", "", [])
+    sim_set_menu_item_details(s, 0u32, move ignored)
+
+    provide { SimHost(s) } {
+        let got: Option<ItemDetails> = WorldRead.player_item_details(LOCAL_PLAYER_ID, 0u16)
+        assert got == .Some(ItemDetails {
+            max_stack: 1u32
+            damage: 10u32
+            max_damage: 1561u32
+            potion_hash: 0u64
+            enchant_count: 2u32
+            lore_lines: 1u32
+            book_pages: 0u32
+            flags: ITEM_FLAG_CUSTOM_NAME | ITEM_FLAG_UNBREAKABLE
+        })
+        assert WorldRead.player_item_details(LOCAL_PLAYER_ID, 1u16) is .None
+        assert WorldRead.player_item_details(999u32, 0u16) is .None
+        let eo: [ItemEnchantment; 1] = [item_enchantment_empty(); 1]
+        assert WorldRead.player_item_enchantments(LOCAL_PLAYER_ID, 0u16, mut eo) == 1u32
+        assert eo[0u64] == e
+        let empty: [u8; 0] = []
+        assert WorldRead.player_item_text(LOCAL_PLAYER_ID, 0u16, ITEM_TEXT_CUSTOM_NAME, 0u32, mut empty) == 9u32
+        let tiny: [u8; 4] = [0u8; 4]
+        assert WorldRead.player_item_text(LOCAL_PLAYER_ID, 0u16, ITEM_TEXT_CUSTOM_NAME, 0u32, mut tiny) == 9u32
+        assert std.text.from_utf8_lossy(tiny) == "Exca"
+        assert WorldRead.player_item_text(7u32, 41u16, ITEM_TEXT_BOOK_PAGE, 0u32, mut empty) == 11u32
+        assert WorldRead.player_item_text(7u32, 41u16, ITEM_TEXT_BOOK_TITLE, 1u32, mut empty) == 0u32
+        assert WorldRead.player_item_text(7u32, 41u16, 99u8, 0u32, mut empty) == 0u32
+        assert Ui.menu_item_details(0u32) is .None
+    }
+
+    sim_clear_player_item_details(s, LOCAL_PLAYER_ID, 0u16)
+    let sh: StackHandle = StackHandle { key: resource.key_from_bits(123u64), amount: 1i64, aux_val: 0u64 }
+    sim_set_menu(s, 55u64, 9i32, 1i32, 0u32, [sh, stack_handle_empty()], stack_handle_empty(), [])
+    let book: SimItemDetails = sim_item_details_new(
+        1u32, 0u32, 0u32, 0u64, ITEM_FLAG_STORED_ENCHANTS,
+        "Enchanted Book", "", [e], ["Rare"], "Guide", "Alex", ["P0", "P1"],
+    )
+    sim_set_menu_item_details(s, 0u32, move book)
+    provide { SimHost(s) } {
+        assert WorldRead.player_item_details(LOCAL_PLAYER_ID, 0u16) is .None
+        assert Ui.menu_item_details(0u32).is_some()
+        assert Ui.menu_item_details(1u32) is .None
+        assert Ui.menu_item_details(2u32) is .None
+        let eo: [ItemEnchantment; 2] = [item_enchantment_empty(); 2]
+        assert Ui.menu_item_enchantments(0u32, mut eo) == 1u32
+        assert eo[0u64] == e
+        let tb: [u8; 16] = [0u8; 16]
+        assert Ui.menu_item_text(0u32, ITEM_TEXT_BOOK_PAGE, 1u32, mut tb) == 2u32
+        assert std.text.from_utf8_lossy(tb[0u64..2u64]) == "P1"
+        assert Ui.close_local_screen()
+        assert Ui.menu_item_details(0u32) is .None
+    }
+
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x0779CE308668042Au64)
+    assert is_compatible_sdk_schema_hash(0xF76265F7C7C80850u64)
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

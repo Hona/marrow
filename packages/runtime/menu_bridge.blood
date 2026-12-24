@@ -28,6 +28,17 @@ pub const MMA1_OP_PLACE_RECIPE: u32 = 3u32
 pub const MMA1_OP_SELECT_TRADE: u32 = 4u32
 
 priv const RT_MENU_MIRROR_DRAIN_MAX: u32 = 64u32
+priv const RT_ITEM_DETAILS_DRAIN_MAX: u32 = 1024u32
+
+/// Converts an `AbstractContainerMenu.containerId` (`i32`) into its unsigned 32-bit `MID1` `owner_id`.
+@budget(max_heap_allocs: 0)
+pub fn rt_menu_cid_owner(container_id: i32) -> u64 {
+    if container_id >= 0i32 {
+        container_id.to_u64()
+    } else {
+        (container_id.to_i64() + 0x1_0000_0000i64).to_u64()
+    }
+}
 
 /// One validated, mod-slot-tagged client menu action awaiting FIFO flush to `CFG_MENU_ACTION_RING`.
 @derive(Copy, Eq)
@@ -58,6 +69,8 @@ pub struct MenuMirrorState {
     pub data: Vec<i32>
     /// Mirrored merchant trade offers (`0..=marrow.MENU_MAX_OFFERS`).
     pub offers: Vec<marrow.MenuOffer>
+    /// Bounded sparse store of mirrored `MID1` item-stack details for the open menu's slots.
+    pub item_details: world_mirror.ItemDetailsStore
     /// Bounded FIFO queue of pending client menu actions (capped at `marrow.MENU_MAX_PENDING_ACTIONS`).
     pub pending: Vec<PendingMenuAction>
 }
@@ -70,6 +83,10 @@ pub fn rt_menu_state_new() -> MenuMirrorState {
         slots: Vec.new<marrow.StackHandle>(),
         data: Vec.new<i32>(),
         offers: Vec.new<marrow.MenuOffer>(),
+        item_details: world_mirror.ItemDetailsStore.new(
+            marrow.MENU_MAX_SLOTS.to_u64(),
+            world_mirror.MENU_ITEM_DETAILS_MAX_BYTES,
+        ),
         pending: Vec.new<PendingMenuAction>(),
     }
 }
@@ -86,6 +103,7 @@ pub fn rt_menu_close_local(mut b: HostBridge) {
     b.menu.slots.clear()
     b.menu.data.clear()
     b.menu.offers.clear()
+    world_mirror.item_details_clear_all(mut b.menu.item_details)
     b.menu.pending.clear()
 }
 
@@ -248,6 +266,7 @@ pub fn rt_menu_apply_snapshot(mut st: MenuMirrorState, src: [u8]) -> bool {
         st.slots.clear()
         st.data.clear()
         st.offers.clear()
+        world_mirror.item_details_clear_all(mut st.item_details)
         st.pending.clear()
         return true
     }
@@ -289,8 +308,11 @@ pub fn rt_menu_apply_snapshot(mut st: MenuMirrorState, src: [u8]) -> bool {
         .Some(prev) => prev.container_id == container_id,
         .None => false,
     }
+    let prev_sc: u64 = st.slots.len()
+    let cid_owner: u64 = rt_menu_cid_owner(container_id)
     if !same_cid {
         st.pending.clear()
+        world_mirror.item_details_clear_all(mut st.item_details)
     }
     st.info = .Some(marrow.MenuInfo {
         menu_type_hash,
@@ -309,8 +331,18 @@ pub fn rt_menu_apply_snapshot(mut st: MenuMirrorState, src: [u8]) -> bool {
         let sh: marrow.StackHandle = marrow.decode_stack_handle(
             src[off..(off + marrow.STACK_HANDLE_WIRE_BYTES)],
         ) ?? marrow.stack_handle_empty()
+        if same_cid && marrow.stack_handle_is_empty(sh) {
+            let _rm: bool = world_mirror.item_details_remove(mut st.item_details, cid_owner, i.to_u32())
+        }
         st.slots.push(sh)
         i += 1u64
+    }
+    if same_cid && prev_sc > sc {
+        let ri: u64 = sc
+        while ri < prev_sc {
+            let _rm: bool = world_mirror.item_details_remove(mut st.item_details, cid_owner, ri.to_u32())
+            ri += 1u64
+        }
     }
     st.data.clear()
     let j: u64 = 0u64
@@ -565,8 +597,117 @@ pub fn rt_drain_menu_mirror_ring(
     applied
 }
 
+/// Drains up to `max_records` `MID1` item-details records from `ring_addr` into `store`.
+///
+/// Returns `0` with zero heap allocations when the ring is empty, invalid, or corrupt.
+/// Malformed or oversized records are popped and discarded to prevent head-of-line deadlock.
+pub fn rt_drain_item_details_ring(
+    mut store: world_mirror.ItemDetailsStore,
+    ring_addr: u64,
+    ring_len: u64,
+    max_records: u32,
+    max_slot_excl: u32,
+    filter_owner: bool,
+    accept_owner: bool,
+    expected_owner: u64,
+) -> u32 needs { sys.SysC } {
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || max_records == 0u32
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u32
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u32
+    }
+    let first_len: i64 = dual_ring_peek_len(ring_addr)
+    if first_len == DUAL_RING_EMPTY || first_len == DUAL_RING_CORRUPT {
+        return 0u32
+    }
+    let buf: Vec<u8> = Vec.new<u8>()
+    let applied: u32 = 0u32
+    let seen: u32 = 0u32
+    let cur_len: i64 = first_len
+    while seen < max_records && cur_len >= 0i64 {
+        seen += 1u32
+        let rec_len: u64 = cur_len.to_u64()
+        if rec_len < world_mirror.MID1_HEADER_BYTES || rec_len > world_mirror.MID1_MAX_RECORD_BYTES {
+            let drop_buf: [u8; 0] = []
+            let _d: i64 = dual_ring_pop(ring_addr, mut drop_buf)
+        } else {
+            if buf.len() < rec_len {
+                buf = Vec.filled<u8>(rec_len, 0u8)
+            }
+            let bv = buf.view_of_mut()
+            let got: i64 = dual_ring_pop(ring_addr, mut bv[0u64..rec_len])
+            if got == cur_len {
+                if world_mirror.item_details_apply_mid1(
+                    mut store,
+                    buf.view_of()[0u64..rec_len],
+                    max_slot_excl,
+                    filter_owner,
+                    accept_owner,
+                    expected_owner,
+                ) {
+                    applied += 1u32
+                }
+            } else if got == DUAL_RING_CORRUPT {
+                break
+            }
+        }
+        cur_len = dual_ring_peek_len(ring_addr)
+    }
+    applied
+}
+
+/// Synchronizes `b.menu.item_details` from `CFG_MENU_ITEM_DETAILS_RING` (`"marrow.menu_item_details_ring"`).
+/// Records whose `owner_id` does not match the currently open `b.menu.info.container_id` are ignored
+/// (except `MID1_OP_CLEAR_ALL`, which always clears).
+pub fn rt_sync_menu_item_details_from_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    let cfg_opt: Option<str> = b.config.lookup(CFG_MENU_ITEM_DETAILS_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.menu_item_details_ring_cfg,
+        mut b.menu_item_details_ring_addr,
+        mut b.menu_item_details_ring_len,
+    )
+    if b.menu_item_details_ring_addr == 0u64 {
+        return 0u32
+    }
+    let (accept, owner): (bool, u64) = match b.menu.info {
+        .Some(info) => (true, rt_menu_cid_owner(info.container_id)),
+        .None => (false, 0u64),
+    }
+    let applied: u32 = rt_drain_item_details_ring(
+        mut b.menu.item_details,
+        b.menu_item_details_ring_addr,
+        b.menu_item_details_ring_len,
+        RT_ITEM_DETAILS_DRAIN_MAX,
+        marrow.MENU_MAX_SLOTS,
+        true,
+        accept,
+        owner,
+    )
+    if applied == 0u32
+        && b.diag_ring_addr != 0u64
+        && dual_ring_peek_len(b.menu_item_details_ring_addr) == DUAL_RING_CORRUPT
+    {
+        let _d: bool = dual_ring_diag_push(
+            b.diag_ring_addr,
+            DIAG_SEV_WARN,
+            DIAG_NO_MOD_SLOT,
+            "MENU_ITEM_DETAILS_RING_CORRUPT",
+            "corrupt header or record framing in marrow.menu_item_details_ring",
+        )
+    }
+    applied
+}
+
 /// Synchronizes `b.menu` from the host-published `CFG_MENU_MIRROR_RING` (`"marrow.menu_mirror_ring"`)
-/// `DualSpscRing`. Returns the number of `MMN1` snapshot records applied.
+/// `DualSpscRing` and then drains `CFG_MENU_ITEM_DETAILS_RING`. Returns the number of `MMN1` snapshot records applied.
 pub fn rt_sync_menu_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
     let cfg_opt: Option<str> = b.config.lookup(CFG_MENU_MIRROR_RING)
     rt_refresh_menu_ring_cfg(
@@ -576,6 +717,7 @@ pub fn rt_sync_menu_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.Sys
         mut b.menu_mirror_ring_len,
     )
     if b.menu_mirror_ring_addr == 0u64 {
+        let _mid0: u32 = rt_sync_menu_item_details_from_bridge(mut b)
         return 0u32
     }
     let applied: u32 = rt_drain_menu_mirror_ring(
@@ -596,6 +738,7 @@ pub fn rt_sync_menu_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.Sys
             "corrupt header or record framing in marrow.menu_mirror_ring",
         )
     }
+    let _mid: u32 = rt_sync_menu_item_details_from_bridge(mut b)
     applied
 }
 

@@ -1,0 +1,867 @@
+namespace world_mirror
+
+// Bounded `MID1` v1 item-stack details codec and O(1) sparse store shared by
+// `PlayerMirror` (`WorldRead.player_item_*`) and the runtime's open-menu mirror
+// (`Ui.menu_item_*`).
+//
+// Each stored slot keeps one validated `MID1_OP_SET` payload buffer (one heap
+// allocation per changed stack) so all lookups, enchantment reads, and UTF-8
+// text reads execute with zero heap allocations.
+
+/// Four-byte little-endian magic `"MID1"` (`0x3144494D`) for item-details ring records.
+pub const MID1_MAGIC: u32 = 0x3144_494Du32
+/// Supported `MID1` wire format version (`1`).
+pub const MID1_VERSION: u8 = 1u8
+/// Fixed little-endian byte size of every `MID1` record header (`20` bytes).
+pub const MID1_HEADER_BYTES: u64 = 20u64
+/// Fixed little-endian byte size of the `MID1_OP_SET` summary prefix following the header (`40` bytes).
+pub const MID1_SET_FIXED_BYTES: u64 = 40u64
+/// Fixed little-endian byte size of one `MID1` enchantment entry (`hash: u64`, `level: u32`, `12` bytes).
+pub const MID1_ENCHANT_BYTES: u64 = 12u64
+
+/// `MID1` opcode: clear every stored entry in the target store.
+pub const MID1_OP_CLEAR_ALL: u8 = 0u8
+/// `MID1` opcode: clear every stored entry belonging to `owner_id`.
+pub const MID1_OP_CLEAR_OWNER: u8 = 1u8
+/// `MID1` opcode: clear the single entry `(owner_id, slot)`.
+pub const MID1_OP_CLEAR_SLOT: u8 = 2u8
+/// `MID1` opcode: insert or replace the entry `(owner_id, slot)`.
+pub const MID1_OP_SET: u8 = 3u8
+
+/// `MirroredItemDetails.flags` bit 0: stack has an explicit `CUSTOM_NAME` component.
+pub const ITEM_FLAG_CUSTOM_NAME: u32 = 1u32
+/// `MirroredItemDetails.flags` bit 1: stack has the `UNBREAKABLE` component.
+pub const ITEM_FLAG_UNBREAKABLE: u32 = 2u32
+/// `MirroredItemDetails.flags` bit 2: stack carries other patched components or truncated metadata.
+pub const ITEM_FLAG_HAS_OTHER: u32 = 4u32
+/// `MirroredItemDetails.flags` bit 3: `enchant_count` includes `STORED_ENCHANTMENTS`.
+pub const ITEM_FLAG_STORED_ENCHANTS: u32 = 8u32
+/// Bitmask of all valid `ITEM_FLAG_*` bits.
+pub const ITEM_FLAG_MASK: u32 = 15u32
+
+/// Text selector: effective hover/display name (`index == 0`).
+pub const ITEM_TEXT_DISPLAY_NAME: u8 = 0u8
+/// Text selector: explicit custom name (`index == 0`).
+pub const ITEM_TEXT_CUSTOM_NAME: u8 = 1u8
+/// Text selector: lore line (`0..lore_lines`).
+pub const ITEM_TEXT_LORE: u8 = 2u8
+/// Text selector: written book title (`index == 0`).
+pub const ITEM_TEXT_BOOK_TITLE: u8 = 3u8
+/// Text selector: written book author (`index == 0`).
+pub const ITEM_TEXT_BOOK_AUTHOR: u8 = 4u8
+/// Text selector: written or writable book page (`0..book_pages`).
+pub const ITEM_TEXT_BOOK_PAGE: u8 = 5u8
+/// Total number of valid `ITEM_TEXT_*` selectors.
+pub const ITEM_TEXT_KIND_COUNT: u8 = 6u8
+
+/// Maximum enchantments accepted in one `MID1_OP_SET` record (`64`).
+pub const MID1_MAX_ENCHANTMENTS: u64 = 64u64
+/// Maximum lore lines accepted in one `MID1_OP_SET` record (`64`).
+pub const MID1_MAX_LORE_LINES: u64 = 64u64
+/// Maximum book pages accepted in one `MID1_OP_SET` record (`100`).
+pub const MID1_MAX_BOOK_PAGES: u64 = 100u64
+/// Maximum UTF-8 bytes for display name or custom name (`512`).
+pub const MID1_MAX_NAME_BYTES: u64 = 512u64
+/// Maximum UTF-8 bytes for written book title (`256`).
+pub const MID1_MAX_TITLE_BYTES: u64 = 256u64
+/// Maximum UTF-8 bytes for written book author (`256`).
+pub const MID1_MAX_AUTHOR_BYTES: u64 = 256u64
+/// Maximum UTF-8 bytes for a single lore line (`512`).
+pub const MID1_MAX_LORE_LINE_BYTES: u64 = 512u64
+/// Maximum UTF-8 bytes for a single book page (`1024`).
+pub const MID1_MAX_BOOK_PAGE_BYTES: u64 = 1024u64
+/// Maximum combined UTF-8 text bytes across all text fields of one stack (`32 KiB`).
+pub const MID1_MAX_TOTAL_TEXT_BYTES: u64 = 32_768u64
+/// Hard upper bound on a single `MID1` record (`36 KiB`, strictly above `60 + 64*12 + 164*2 + 32768 = 33924`).
+pub const MID1_MAX_RECORD_BYTES: u64 = 36_864u64
+
+/// Default byte budget for `PlayerMirror`'s item-details store (`16 MiB`).
+pub const PLAYER_ITEM_DETAILS_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+/// Default byte budget for the open-menu item-details store (`4 MiB`).
+pub const MENU_ITEM_DETAILS_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+priv const ITEM_DETAILS_ENTRY_OVERHEAD: u64 = 64u64
+priv const BUCKET_EMPTY: u8 = 0u8
+priv const BUCKET_LIVE: u8 = 1u8
+priv const BUCKET_TOMB: u8 = 2u8
+
+/// Mirrored scalar summary of one non-empty item stack.
+@derive(Copy, Eq)
+pub struct MirroredItemDetails {
+    /// Maximum stack size.
+    pub max_stack: u32
+    /// Current damage value (`0` when undamaged or not damageable).
+    pub damage: u32
+    /// Maximum damage value (`0` when the item cannot be damaged).
+    pub max_damage: u32
+    /// `xxh64("ns:path")` of the base potion registry key, or `0` when absent.
+    pub potion_hash: u64
+    /// Number of mirrored enchantments (including stored enchantments).
+    pub enchant_count: u32
+    /// Number of mirrored lore lines.
+    pub lore_lines: u32
+    /// Number of mirrored book pages.
+    pub book_pages: u32
+    /// Bitmask of `ITEM_FLAG_*` bits.
+    pub flags: u32
+}
+
+/// One mirrored enchantment `(hash, level)` pair.
+@derive(Copy, Eq)
+pub struct MirroredItemEnchantment {
+    /// `xxh64("ns:path")` of the enchantment registry key.
+    pub hash: u64
+    /// Enchantment level.
+    pub level: u32
+}
+
+/// Returns a zeroed `MirroredItemDetails`.
+@budget(max_heap_allocs: 0)
+pub fn mirrored_item_details_empty() -> MirroredItemDetails {
+    MirroredItemDetails {
+        max_stack: 0u32,
+        damage: 0u32,
+        max_damage: 0u32,
+        potion_hash: 0u64,
+        enchant_count: 0u32,
+        lore_lines: 0u32,
+        book_pages: 0u32,
+        flags: 0u32,
+    }
+}
+
+/// Returns a zeroed `MirroredItemEnchantment`.
+@budget(max_heap_allocs: 0)
+pub fn mirrored_item_enchantment_empty() -> MirroredItemEnchantment {
+    MirroredItemEnchantment { hash: 0u64, level: 0u32 }
+}
+
+priv struct ItemDetailsEntry {
+    priv owner_id: u64
+    priv slot: u32
+    priv summary: MirroredItemDetails
+    priv payload: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv struct ItemDetailsBucket {
+    priv state: u8
+    priv dense_idx: u32
+    priv owner_id: u64
+    priv slot: u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_item_bucket() -> ItemDetailsBucket {
+    ItemDetailsBucket { state: BUCKET_EMPTY, dense_idx: 0u32, owner_id: 0u64, slot: 0u32 }
+}
+
+/// Bounded, lazily allocated sparse store mapping `(owner_id, slot)` to validated `MID1` item details.
+///
+/// Allocates zero bytes when constructed and zero bytes on reads, removals, and clears.
+pub struct ItemDetailsStore {
+    priv entries: Vec<ItemDetailsEntry>
+    priv buckets: Vec<ItemDetailsBucket>
+    priv tombstones: u64
+    priv used_bytes: u64
+    priv max_entries: u64
+    priv max_bytes: u64
+}
+
+/// Constructs an empty `ItemDetailsStore` bounded by `max_entries` and `max_bytes`.
+pub fn ItemDetailsStore.new(max_entries: u64, max_bytes: u64) -> ItemDetailsStore {
+    ItemDetailsStore {
+        entries: Vec.new<ItemDetailsEntry>(),
+        buckets: Vec.new<ItemDetailsBucket>(),
+        tombstones: 0u64,
+        used_bytes: 0u64,
+        max_entries,
+        max_bytes,
+    }
+}
+
+/// Returns the number of live `(owner_id, slot)` entries currently stored.
+@budget(max_heap_allocs: 0)
+pub fn item_details_len(store: ItemDetailsStore) -> u64 {
+    store.entries.len()
+}
+
+/// Returns the accounted byte usage (payload bytes plus fixed per-entry overhead).
+@budget(max_heap_allocs: 0)
+pub fn item_details_used_bytes(store: ItemDetailsStore) -> u64 {
+    store.used_bytes
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn item_details_hash(owner_id: u64, slot: u32) -> u64 {
+    let x: u64 = owner_id ^ (slot.to_u64() * 0x9E37_79B9_7F4A_7C15u64) ^ 0xBF58_476D_1CE4_E5B9u64
+    x = (x ^ (x >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    x = (x ^ (x >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    x ^ (x >> 31u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn item_details_find_bucket(store: ItemDetailsStore, owner_id: u64, slot: u32) -> Option<u64> {
+    let cap: u64 = store.buckets.len()
+    if cap == 0u64 || store.entries.len() == 0u64 {
+        return .None
+    }
+    let mask: u64 = cap - 1u64
+    let idx: u64 = item_details_hash(owner_id, slot) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let b: ItemDetailsBucket = store.buckets[idx]
+        if b.state == BUCKET_EMPTY {
+            return .None
+        }
+        if b.state == BUCKET_LIVE && b.owner_id == owner_id && b.slot == slot {
+            return .Some(idx)
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn item_details_rehash(mut store: ItemDetailsStore, new_cap: u64) {
+    let fresh: Vec<ItemDetailsBucket> = Vec.filled<ItemDetailsBucket>(new_cap, empty_item_bucket())
+    let mask: u64 = new_cap - 1u64
+    let n: u64 = store.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let oid: u64 = store.entries[i].owner_id
+        let sl: u32 = store.entries[i].slot
+        let idx: u64 = item_details_hash(oid, sl) & mask
+        while fresh[idx].state == BUCKET_LIVE {
+            idx = (idx + 1u64) & mask
+        }
+        fresh[idx] = ItemDetailsBucket {
+            state: BUCKET_LIVE,
+            dense_idx: i.to_u32(),
+            owner_id: oid,
+            slot: sl,
+        }
+        i += 1u64
+    }
+    store.buckets = move fresh
+    store.tombstones = 0u64
+}
+
+priv fn item_details_ensure_bucket_cap(mut store: ItemDetailsStore) {
+    let cap: u64 = store.buckets.len()
+    let live_next: u64 = store.entries.len() + 1u64
+    if cap == 0u64 {
+        item_details_rehash(mut store, 64u64)
+        return
+    }
+    if (live_next + store.tombstones) * 10u64 < cap * 7u64 {
+        return
+    }
+    // Rehash in place (same size) when tombstones caused the load spike; otherwise double.
+    let target: u64 = if live_next * 2u64 < cap && cap >= 64u64 { cap } else { cap * 2u64 }
+    item_details_rehash(mut store, target)
+}
+
+/// Removes all stored entries with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn item_details_clear_all(mut store: ItemDetailsStore) {
+    store.entries.clear()
+    store.buckets.clear()
+    store.tombstones = 0u64
+    store.used_bytes = 0u64
+}
+
+/// Removes `(owner_id, slot)` if present, returning `true` when an entry was removed.
+@budget(max_heap_allocs: 0)
+pub fn item_details_remove(mut store: ItemDetailsStore, owner_id: u64, slot: u32) -> bool {
+    let .Some(bi) = item_details_find_bucket(store, owner_id, slot) else {
+        return false
+    }
+    let du: u64 = store.buckets[bi].dense_idx.to_u64()
+    store.buckets[bi] = ItemDetailsBucket {
+        state: BUCKET_TOMB,
+        dense_idx: 0u32,
+        owner_id: 0u64,
+        slot: 0u32,
+    }
+    store.tombstones += 1u64
+    let cost: u64 = store.entries[du].payload.len() + ITEM_DETAILS_ENTRY_OVERHEAD
+    store.used_bytes = if store.used_bytes >= cost { store.used_bytes - cost } else { 0u64 }
+    let last: u64 = store.entries.len() - 1u64
+    let tail_opt: Option<ItemDetailsEntry> = try {
+        .Some(store.entries.pop()?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if tail_opt is .Some(tail) {
+        if du != last {
+            let m_oid: u64 = tail.owner_id
+            let m_slot: u32 = tail.slot
+            if item_details_find_bucket(store, m_oid, m_slot) is .Some(mbi) {
+                store.buckets[mbi].dense_idx = du.to_u32()
+            }
+            store.entries[du] = move tail
+        }
+    }
+    if store.entries.len() == 0u64 {
+        store.buckets.clear()
+        store.tombstones = 0u64
+        store.used_bytes = 0u64
+    }
+    true
+}
+
+/// Removes every stored entry owned by `owner_id`, returning the number of removed entries.
+///
+/// When `slot_bound > 0` and `store` holds more than `slot_bound` entries, probes
+/// `0..slot_bound` directly in O(`slot_bound`) instead of scanning all entries.
+@budget(max_heap_allocs: 0)
+pub fn item_details_clear_owner(mut store: ItemDetailsStore, owner_id: u64, slot_bound: u32) -> u32 {
+    if store.entries.len() == 0u64 {
+        return 0u32
+    }
+    let removed: u32 = 0u32
+    if slot_bound > 0u32 && store.entries.len() > slot_bound.to_u64() {
+        let s: u32 = 0u32
+        while s < slot_bound {
+            if item_details_remove(mut store, owner_id, s) {
+                removed += 1u32
+            }
+            s += 1u32
+        }
+        return removed
+    }
+    let i: u64 = 0u64
+    while i < store.entries.len() {
+        if store.entries[i].owner_id == owner_id {
+            let sl: u32 = store.entries[i].slot
+            if item_details_remove(mut store, owner_id, sl) {
+                removed += 1u32
+            } else {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Strict RFC 3629 UTF-8 validator (rejects truncated sequences, overlongs, surrogates, and `> U+10FFFF`).
+@budget(max_heap_allocs: 0)
+pub fn mid1_is_valid_utf8(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = bytes[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= n { return false }
+            let b1: u8 = bytes[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 { return false }
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2u64 >= n { return false }
+            let b1: u8 = bytes[i + 1u64]
+            let b2: u8 = bytes[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return false }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 { return false }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 { return false }
+            i += 3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 3u64 >= n { return false }
+            let b1: u8 = bytes[i + 1u64]
+            let b2: u8 = bytes[i + 2u64]
+            let b3: u8 = bytes[i + 3u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            if b0 == 0xF0u8 && b1 < 0x90u8 { return false }
+            if b0 == 0xF4u8 && b1 >= 0x90u8 { return false }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mid1_validate_set_payload(payload: [u8]) -> Option<MirroredItemDetails> {
+    if payload.len() < MID1_SET_FIXED_BYTES || payload.len() > MID1_MAX_RECORD_BYTES - MID1_HEADER_BYTES {
+        return .None
+    }
+    let max_stack: u32 = wire.get_u32_le(payload, 0u64)
+    let damage: u32 = wire.get_u32_le(payload, 4u64)
+    let max_damage: u32 = wire.get_u32_le(payload, 8u64)
+    let flags: u32 = wire.get_u32_le(payload, 12u64)
+    if (flags & (~ITEM_FLAG_MASK)) != 0u32 {
+        return .None
+    }
+    let potion_hash: u64 = wire.get_u64_le(payload, 16u64)
+    let ench_cnt: u64 = wire.get_u16_le(payload, 24u64).to_u64()
+    let lore_cnt: u64 = wire.get_u16_le(payload, 26u64).to_u64()
+    let page_cnt: u64 = wire.get_u16_le(payload, 28u64).to_u64()
+    let disp_len: u64 = wire.get_u16_le(payload, 30u64).to_u64()
+    let cust_len: u64 = wire.get_u16_le(payload, 32u64).to_u64()
+    let title_len: u64 = wire.get_u16_le(payload, 34u64).to_u64()
+    let auth_len: u64 = wire.get_u16_le(payload, 36u64).to_u64()
+    let reserved: u16 = wire.get_u16_le(payload, 38u64)
+    if reserved != 0u16
+        || ench_cnt > MID1_MAX_ENCHANTMENTS
+        || lore_cnt > MID1_MAX_LORE_LINES
+        || page_cnt > MID1_MAX_BOOK_PAGES
+        || disp_len > MID1_MAX_NAME_BYTES
+        || cust_len > MID1_MAX_NAME_BYTES
+        || title_len > MID1_MAX_TITLE_BYTES
+        || auth_len > MID1_MAX_AUTHOR_BYTES
+    {
+        return .None
+    }
+    let lore_lens_off: u64 = MID1_SET_FIXED_BYTES + ench_cnt * MID1_ENCHANT_BYTES
+    let page_lens_off: u64 = lore_lens_off + lore_cnt * 2u64
+    let text_off: u64 = page_lens_off + page_cnt * 2u64
+    if payload.len() < text_off {
+        return .None
+    }
+    let total_text: u64 = disp_len + cust_len + title_len + auth_len
+    let li: u64 = 0u64
+    while li < lore_cnt {
+        let ll: u64 = wire.get_u16_le(payload, lore_lens_off + li * 2u64).to_u64()
+        if ll > MID1_MAX_LORE_LINE_BYTES {
+            return .None
+        }
+        total_text += ll
+        li += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < page_cnt {
+        let pl: u64 = wire.get_u16_le(payload, page_lens_off + pi * 2u64).to_u64()
+        if pl > MID1_MAX_BOOK_PAGE_BYTES {
+            return .None
+        }
+        total_text += pl
+        pi += 1u64
+    }
+    if total_text > MID1_MAX_TOTAL_TEXT_BYTES || payload.len() != text_off + total_text {
+        return .None
+    }
+    // Validate each individual UTF-8 segment so no code point can straddle a boundary.
+    let cur: u64 = text_off
+    if !mid1_is_valid_utf8(payload[cur..cur + disp_len]) { return .None }
+    cur += disp_len
+    if !mid1_is_valid_utf8(payload[cur..cur + cust_len]) { return .None }
+    cur += cust_len
+    if !mid1_is_valid_utf8(payload[cur..cur + title_len]) { return .None }
+    cur += title_len
+    if !mid1_is_valid_utf8(payload[cur..cur + auth_len]) { return .None }
+    cur += auth_len
+    let lv: u64 = 0u64
+    while lv < lore_cnt {
+        let ll: u64 = wire.get_u16_le(payload, lore_lens_off + lv * 2u64).to_u64()
+        if !mid1_is_valid_utf8(payload[cur..cur + ll]) { return .None }
+        cur += ll
+        lv += 1u64
+    }
+    let pv: u64 = 0u64
+    while pv < page_cnt {
+        let pl: u64 = wire.get_u16_le(payload, page_lens_off + pv * 2u64).to_u64()
+        if !mid1_is_valid_utf8(payload[cur..cur + pl]) { return .None }
+        cur += pl
+        pv += 1u64
+    }
+    .Some(MirroredItemDetails {
+        max_stack,
+        damage,
+        max_damage,
+        potion_hash,
+        enchant_count: ench_cnt.to_u32(),
+        lore_lines: lore_cnt.to_u32(),
+        book_pages: page_cnt.to_u32(),
+        flags,
+    })
+}
+
+priv fn item_details_put_validated(
+    mut store: ItemDetailsStore,
+    owner_id: u64,
+    slot: u32,
+    summary: MirroredItemDetails,
+    payload: [u8],
+) -> bool {
+    let plen: u64 = payload.len()
+    let new_cost: u64 = plen + ITEM_DETAILS_ENTRY_OVERHEAD
+    if item_details_find_bucket(store, owner_id, slot) is .Some(bi) {
+        let du: u64 = store.buckets[bi].dense_idx.to_u64()
+        let old_len: u64 = store.entries[du].payload.len()
+        let old_cost: u64 = old_len + ITEM_DETAILS_ENTRY_OVERHEAD
+        let base_used: u64 = if store.used_bytes >= old_cost { store.used_bytes - old_cost } else { 0u64 }
+        if new_cost > store.max_bytes || base_used > store.max_bytes - new_cost {
+            // Drop stale data for this slot instead of serving outdated details.
+            let _rm: bool = item_details_remove(mut store, owner_id, slot)
+            return false
+        }
+        let copied: Vec<u8> = Vec.with_capacity<u8>(plen)
+        let i: u64 = 0u64
+        while i < plen {
+            copied.push(payload[i])
+            i += 1u64
+        }
+        store.entries[du].summary = summary
+        store.entries[du].payload = move copied
+        store.used_bytes = base_used + new_cost
+        return true
+    }
+    if store.entries.len() >= store.max_entries
+        || new_cost > store.max_bytes
+        || store.used_bytes > store.max_bytes - new_cost
+    {
+        return false
+    }
+    item_details_ensure_bucket_cap(mut store)
+    let copied: Vec<u8> = Vec.with_capacity<u8>(plen)
+    let i: u64 = 0u64
+    while i < plen {
+        copied.push(payload[i])
+        i += 1u64
+    }
+    let du: u64 = store.entries.len()
+    store.entries.push(ItemDetailsEntry {
+        owner_id,
+        slot,
+        summary,
+        payload: move copied,
+    })
+    let mask: u64 = store.buckets.len() - 1u64
+    let idx: u64 = item_details_hash(owner_id, slot) & mask
+    while store.buckets[idx].state == BUCKET_LIVE {
+        idx = (idx + 1u64) & mask
+    }
+    if store.buckets[idx].state == BUCKET_TOMB && store.tombstones > 0u64 {
+        store.tombstones -= 1u64
+    }
+    store.buckets[idx] = ItemDetailsBucket {
+        state: BUCKET_LIVE,
+        dense_idx: du.to_u32(),
+        owner_id,
+        slot,
+    }
+    store.used_bytes += new_cost
+    true
+}
+
+/// Validates and applies one `MID1` v1 record to `store`.
+///
+/// - `max_slot_excl`: exclusive upper bound on `slot` for `CLEAR_SLOT` and `SET`.
+/// - `filter_owner`: when `true`, only records whose `owner_id == expected_owner` mutate
+///   `store` (except `CLEAR_ALL`, which always clears); valid records for another owner
+///   (or when `accept_owner == false`, e.g. a closed menu) are ignored and return `true`.
+///
+/// Returns `false` when `src` is malformed or when a `SET` exceeds `store`'s entry/byte budget.
+pub fn item_details_apply_mid1(
+    mut store: ItemDetailsStore,
+    src: [u8],
+    max_slot_excl: u32,
+    filter_owner: bool,
+    accept_owner: bool,
+    expected_owner: u64,
+) -> bool {
+    if src.len() < MID1_HEADER_BYTES || src.len() > MID1_MAX_RECORD_BYTES {
+        return false
+    }
+    if wire.get_u32_le(src, 0u64) != MID1_MAGIC {
+        return false
+    }
+    if src[4u64] != MID1_VERSION || wire.get_u16_le(src, 6u64) != 0u16 {
+        return false
+    }
+    let op: u8 = src[5u64]
+    let owner_id: u64 = wire.get_u64_le(src, 8u64)
+    let slot: u32 = wire.get_u32_le(src, 16u64)
+    if op == MID1_OP_CLEAR_ALL {
+        if src.len() != MID1_HEADER_BYTES {
+            return false
+        }
+        item_details_clear_all(mut store)
+        return true
+    }
+    if op == MID1_OP_CLEAR_OWNER {
+        if src.len() != MID1_HEADER_BYTES {
+            return false
+        }
+        if filter_owner && (!accept_owner || owner_id != expected_owner) {
+            return true
+        }
+        let _rm: u32 = item_details_clear_owner(mut store, owner_id, max_slot_excl)
+        return true
+    }
+    if op == MID1_OP_CLEAR_SLOT {
+        if src.len() != MID1_HEADER_BYTES || slot >= max_slot_excl {
+            return false
+        }
+        if filter_owner && (!accept_owner || owner_id != expected_owner) {
+            return true
+        }
+        let _rm: bool = item_details_remove(mut store, owner_id, slot)
+        return true
+    }
+    if op == MID1_OP_SET {
+        if slot >= max_slot_excl {
+            return false
+        }
+        let payload: [u8] = src[MID1_HEADER_BYTES..src.len()]
+        let .Some(summary) = mid1_validate_set_payload(payload) else {
+            return false
+        }
+        if filter_owner && (!accept_owner || owner_id != expected_owner) {
+            return true
+        }
+        return item_details_put_validated(mut store, owner_id, slot, summary, payload)
+    }
+    false
+}
+
+/// Returns the mirrored `MirroredItemDetails` for `(owner_id, slot)`, or `.None` if absent.
+@budget(max_heap_allocs: 0)
+pub fn item_details_get(store: ItemDetailsStore, owner_id: u64, slot: u32) -> Option<MirroredItemDetails> {
+    let .Some(bi) = item_details_find_bucket(store, owner_id, slot) else {
+        return .None
+    }
+    let du: u64 = store.buckets[bi].dense_idx.to_u64()
+    .Some(store.entries[du].summary)
+}
+
+/// Copies up to `out.len()` enchantments for `(owner_id, slot)` into `out` and returns the count written.
+@budget(max_heap_allocs: 0)
+pub fn item_details_get_enchantments(
+    store: ItemDetailsStore,
+    owner_id: u64,
+    slot: u32,
+    mut out: [MirroredItemEnchantment],
+) -> u32 {
+    if out.len() == 0u64 {
+        return 0u32
+    }
+    let .Some(bi) = item_details_find_bucket(store, owner_id, slot) else {
+        return 0u32
+    }
+    let du: u64 = store.buckets[bi].dense_idx.to_u64()
+    let avail: u64 = store.entries[du].summary.enchant_count.to_u64()
+    let n: u64 = if avail < out.len() { avail } else { out.len() }
+    let payload: [u8] = store.entries[du].payload.view_of()
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = MID1_SET_FIXED_BYTES + i * MID1_ENCHANT_BYTES
+        out[i] = MirroredItemEnchantment {
+            hash: wire.get_u64_le(payload, off),
+            level: wire.get_u32_le(payload, off + 8u64),
+        }
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Copies up to `out.len()` plain UTF-8 bytes of the requested `ITEM_TEXT_*` field for
+/// `(owner_id, slot)` into `out`, returning the full stored byte length (even when `out`
+/// is smaller) or `0` when absent or out of range.
+@budget(max_heap_allocs: 0)
+pub fn item_details_get_text(
+    store: ItemDetailsStore,
+    owner_id: u64,
+    slot: u32,
+    kind: u8,
+    index: u32,
+    mut out: [u8],
+) -> u32 {
+    if kind >= ITEM_TEXT_KIND_COUNT {
+        return 0u32
+    }
+    let .Some(bi) = item_details_find_bucket(store, owner_id, slot) else {
+        return 0u32
+    }
+    let du: u64 = store.buckets[bi].dense_idx.to_u64()
+    let payload: [u8] = store.entries[du].payload.view_of()
+    let ench_cnt: u64 = wire.get_u16_le(payload, 24u64).to_u64()
+    let lore_cnt: u64 = wire.get_u16_le(payload, 26u64).to_u64()
+    let page_cnt: u64 = wire.get_u16_le(payload, 28u64).to_u64()
+    let disp_len: u64 = wire.get_u16_le(payload, 30u64).to_u64()
+    let cust_len: u64 = wire.get_u16_le(payload, 32u64).to_u64()
+    let title_len: u64 = wire.get_u16_le(payload, 34u64).to_u64()
+    let auth_len: u64 = wire.get_u16_le(payload, 36u64).to_u64()
+    let lore_lens_off: u64 = MID1_SET_FIXED_BYTES + ench_cnt * MID1_ENCHANT_BYTES
+    let page_lens_off: u64 = lore_lens_off + lore_cnt * 2u64
+    let text_off: u64 = page_lens_off + page_cnt * 2u64
+    let seg_off: u64 = 0u64
+    let seg_len: u64 = 0u64
+    if kind == ITEM_TEXT_DISPLAY_NAME {
+        if index != 0u32 { return 0u32 }
+        seg_off = text_off
+        seg_len = disp_len
+    } else if kind == ITEM_TEXT_CUSTOM_NAME {
+        if index != 0u32 { return 0u32 }
+        seg_off = text_off + disp_len
+        seg_len = cust_len
+    } else if kind == ITEM_TEXT_BOOK_TITLE {
+        if index != 0u32 { return 0u32 }
+        seg_off = text_off + disp_len + cust_len
+        seg_len = title_len
+    } else if kind == ITEM_TEXT_BOOK_AUTHOR {
+        if index != 0u32 { return 0u32 }
+        seg_off = text_off + disp_len + cust_len + title_len
+        seg_len = auth_len
+    } else if kind == ITEM_TEXT_LORE {
+        let idx: u64 = index.to_u64()
+        if idx >= lore_cnt { return 0u32 }
+        let cur: u64 = text_off + disp_len + cust_len + title_len + auth_len
+        let i: u64 = 0u64
+        while i < idx {
+            cur += wire.get_u16_le(payload, lore_lens_off + i * 2u64).to_u64()
+            i += 1u64
+        }
+        seg_off = cur
+        seg_len = wire.get_u16_le(payload, lore_lens_off + idx * 2u64).to_u64()
+    } else {
+        let idx: u64 = index.to_u64()
+        if idx >= page_cnt { return 0u32 }
+        let cur: u64 = text_off + disp_len + cust_len + title_len + auth_len
+        let li: u64 = 0u64
+        while li < lore_cnt {
+            cur += wire.get_u16_le(payload, lore_lens_off + li * 2u64).to_u64()
+            li += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < idx {
+            cur += wire.get_u16_le(payload, page_lens_off + pi * 2u64).to_u64()
+            pi += 1u64
+        }
+        seg_off = cur
+        seg_len = wire.get_u16_le(payload, page_lens_off + idx * 2u64).to_u64()
+    }
+    let copy_n: u64 = if seg_len < out.len() { seg_len } else { out.len() }
+    let k: u64 = 0u64
+    while k < copy_n {
+        out[k] = payload[seg_off + k]
+        k += 1u64
+    }
+    seg_len.to_u32()
+}
+
+/// Encodes a 20-byte `MID1` control record (`CLEAR_ALL`, `CLEAR_OWNER`, or `CLEAR_SLOT`) into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_mid1_control(mut dst: [u8], op: u8, owner_id: u64, slot: u32) -> bool {
+    if dst.len() < MID1_HEADER_BYTES || op > MID1_OP_CLEAR_SLOT {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, MID1_MAGIC)
+    dst[4u64] = MID1_VERSION
+    dst[5u64] = op
+    wire.put_u16_le(mut dst, 6u64, 0u16)
+    wire.put_u64_le(mut dst, 8u64, owner_id)
+    wire.put_u32_le(mut dst, 16u64, slot)
+    true
+}
+
+/// Encodes a validated `MID1_OP_SET` record, returning `.None` if any field exceeds `MID1` bounds
+/// or `flags` carries unknown bits.
+pub fn encode_mid1_set(
+    owner_id: u64,
+    slot: u32,
+    max_stack: u32,
+    damage: u32,
+    max_damage: u32,
+    flags: u32,
+    potion_hash: u64,
+    enchants: [MirroredItemEnchantment],
+    display_name: str,
+    custom_name: str,
+    book_title: str,
+    book_author: str,
+    lore: [str],
+    pages: [str],
+) -> Option<Vec<u8>> {
+    if (flags & (~ITEM_FLAG_MASK)) != 0u32
+        || enchants.len() > MID1_MAX_ENCHANTMENTS
+        || lore.len() > MID1_MAX_LORE_LINES
+        || pages.len() > MID1_MAX_BOOK_PAGES
+        || display_name.len() > MID1_MAX_NAME_BYTES
+        || custom_name.len() > MID1_MAX_NAME_BYTES
+        || book_title.len() > MID1_MAX_TITLE_BYTES
+        || book_author.len() > MID1_MAX_AUTHOR_BYTES
+    {
+        return .None
+    }
+    let total_text: u64 = display_name.len() + custom_name.len() + book_title.len() + book_author.len()
+    let li: u64 = 0u64
+    while li < lore.len() {
+        if lore[li].len() > MID1_MAX_LORE_LINE_BYTES { return .None }
+        total_text += lore[li].len()
+        li += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < pages.len() {
+        if pages[pi].len() > MID1_MAX_BOOK_PAGE_BYTES { return .None }
+        total_text += pages[pi].len()
+        pi += 1u64
+    }
+    if total_text > MID1_MAX_TOTAL_TEXT_BYTES {
+        return .None
+    }
+    let total: u64 = MID1_HEADER_BYTES
+        + MID1_SET_FIXED_BYTES
+        + enchants.len() * MID1_ENCHANT_BYTES
+        + (lore.len() + pages.len()) * 2u64
+        + total_text
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    b.push_u32_le(MID1_MAGIC)
+    b.push_byte(MID1_VERSION)
+    b.push_byte(MID1_OP_SET)
+    b.push_u16_le(0u16)
+    b.push_u64_le(owner_id)
+    b.push_u32_le(slot)
+    b.push_u32_le(max_stack)
+    b.push_u32_le(damage)
+    b.push_u32_le(max_damage)
+    b.push_u32_le(flags)
+    b.push_u64_le(potion_hash)
+    b.push_u16_le(enchants.len().to_u16())
+    b.push_u16_le(lore.len().to_u16())
+    b.push_u16_le(pages.len().to_u16())
+    b.push_u16_le(display_name.len().to_u16())
+    b.push_u16_le(custom_name.len().to_u16())
+    b.push_u16_le(book_title.len().to_u16())
+    b.push_u16_le(book_author.len().to_u16())
+    b.push_u16_le(0u16)
+    let ei: u64 = 0u64
+    while ei < enchants.len() {
+        b.push_u64_le(enchants[ei].hash)
+        b.push_u32_le(enchants[ei].level)
+        ei += 1u64
+    }
+    let l2: u64 = 0u64
+    while l2 < lore.len() {
+        b.push_u16_le(lore[l2].len().to_u16())
+        l2 += 1u64
+    }
+    let p2: u64 = 0u64
+    while p2 < pages.len() {
+        b.push_u16_le(pages[p2].len().to_u16())
+        p2 += 1u64
+    }
+    b.push_str(display_name)
+    b.push_str(custom_name)
+    b.push_str(book_title)
+    b.push_str(book_author)
+    let l3: u64 = 0u64
+    while l3 < lore.len() {
+        b.push_str(lore[l3])
+        l3 += 1u64
+    }
+    let p3: u64 = 0u64
+    while p3 < pages.len() {
+        b.push_str(pages[p3])
+        p3 += 1u64
+    }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}

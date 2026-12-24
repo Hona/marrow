@@ -176,6 +176,24 @@ public final class HostCoreRuntime {
     public static final long MENU_ACTION_RING_CAPACITY = 16L * 1024L;
 
     /**
+     * Native config key publishing the off-heap player item-stack details ({@code MID1})
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_PLAYER_ITEM_DETAILS_RING = "marrow.player_item_details_ring";
+
+    /** Circular data byte capacity of the off-heap player item-details ring ({@code 512 KiB}). */
+    public static final long PLAYER_ITEM_DETAILS_RING_CAPACITY = 512L * 1024L;
+
+    /**
+     * Native config key publishing the off-heap open-menu item-stack details ({@code MID1})
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_MENU_ITEM_DETAILS_RING = "marrow.menu_item_details_ring";
+
+    /** Circular data byte capacity of the off-heap open-menu item-details ring ({@code 512 KiB}). */
+    public static final long MENU_ITEM_DETAILS_RING_CAPACITY = 512L * 1024L;
+
+    /**
      * Native config key publishing the off-heap live redstone signal mirror ({@code MRS1})
      * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
      */
@@ -732,6 +750,10 @@ public final class HostCoreRuntime {
         new SidebandRing(CFG_MENU_MIRROR_RING, "MENU_MIRROR", MENU_MIRROR_RING_CAPACITY);
     private final SidebandRing menuAction =
         new SidebandRing(CFG_MENU_ACTION_RING, "MENU_ACTION", MENU_ACTION_RING_CAPACITY);
+    private final SidebandRing playerItemDetails =
+        new SidebandRing(CFG_PLAYER_ITEM_DETAILS_RING, "PLAYER_ITEM_DETAILS", PLAYER_ITEM_DETAILS_RING_CAPACITY);
+    private final SidebandRing menuItemDetails =
+        new SidebandRing(CFG_MENU_ITEM_DETAILS_RING, "MENU_ITEM_DETAILS", MENU_ITEM_DETAILS_RING_CAPACITY);
     private final SidebandRing redstoneMirror =
         new SidebandRing(CFG_REDSTONE_MIRROR_RING, "REDSTONE_MIRROR", REDSTONE_MIRROR_RING_CAPACITY);
     private final SidebandRing redstoneAction =
@@ -1585,6 +1607,10 @@ public final class HostCoreRuntime {
             if (mmRb > 0) { reboundAny = true; } else if (mmRb < 0) { allNonZero = false; }
             int maRb = menuAction.rebindIfZeroLocked();
             if (maRb > 0) { reboundAny = true; } else if (maRb < 0) { allNonZero = false; }
+            int pidRb = playerItemDetails.rebindIfZeroLocked();
+            if (pidRb > 0) { reboundAny = true; } else if (pidRb < 0) { allNonZero = false; }
+            int midRb = menuItemDetails.rebindIfZeroLocked();
+            if (midRb > 0) { reboundAny = true; } else if (midRb < 0) { allNonZero = false; }
             int rmRb = redstoneMirror.rebindIfZeroLocked();
             if (rmRb > 0) { reboundAny = true; } else if (rmRb < 0) { allNonZero = false; }
             int raRb = redstoneAction.rebindIfZeroLocked();
@@ -1645,6 +1671,12 @@ public final class HostCoreRuntime {
         }
         if (initialized && menuAction.isAllocated()) {
             menuAction.publishIfNeeded();
+        }
+        if (initialized && playerItemDetails.isAllocated()) {
+            playerItemDetails.publishIfNeeded();
+        }
+        if (initialized && menuItemDetails.isAllocated()) {
+            menuItemDetails.publishIfNeeded();
         }
         if (initialized && redstoneMirror.isAllocated()) {
             redstoneMirror.publishIfNeeded();
@@ -1878,6 +1910,12 @@ public final class HostCoreRuntime {
         }
         if (menuAction.isAllocated()) {
             menuAction.publishIfNeeded();
+        }
+        if (playerItemDetails.isAllocated()) {
+            playerItemDetails.publishIfNeeded();
+        }
+        if (menuItemDetails.isAllocated()) {
+            menuItemDetails.publishIfNeeded();
         }
         if (redstoneMirror.isAllocated()) {
             redstoneMirror.publishIfNeeded();
@@ -3827,6 +3865,12 @@ public final class HostCoreRuntime {
             if (menuAction.isAllocated()) {
                 menuAction.publishIfNeeded();
             }
+            if (playerItemDetails.isAllocated()) {
+                playerItemDetails.publishIfNeeded();
+            }
+            if (menuItemDetails.isAllocated()) {
+                menuItemDetails.publishIfNeeded();
+            }
             if (redstoneMirror.isAllocated()) {
                 redstoneMirror.publishIfNeeded();
             }
@@ -4037,6 +4081,8 @@ public final class HostCoreRuntime {
         clearPlayerInventory();
         menuMirror.clear();
         menuAction.clear();
+        clearItemDetailsRingAndNotify(playerItemDetails);
+        clearItemDetailsRingAndNotify(menuItemDetails);
         redstoneMirror.clear();
         redstoneAction.clear();
         audioMirror.clear();
@@ -4105,6 +4151,8 @@ public final class HostCoreRuntime {
         clearPlayerInventoryOnShutdown();
         menuMirror.clearOnShutdown();
         menuAction.clearOnShutdown();
+        playerItemDetails.clearOnShutdown();
+        menuItemDetails.clearOnShutdown();
         redstoneMirror.clearOnShutdown();
         redstoneAction.clearOnShutdown();
         audioMirror.clearOnShutdown();
@@ -4271,6 +4319,12 @@ public final class HostCoreRuntime {
         }
         if (menuAction.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             menuAction.publishIfNeeded();
+        }
+        if (playerItemDetails.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            playerItemDetails.publishIfNeeded();
+        }
+        if (menuItemDetails.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            menuItemDetails.publishIfNeeded();
         }
         if (redstoneMirror.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             redstoneMirror.publishIfNeeded();
@@ -7479,6 +7533,62 @@ public final class HostCoreRuntime {
      */
     public boolean publishMenuMirrorSnapshot(byte[] buf, int off, int len) {
         return menuMirror.push(buf, off, len);
+    }
+
+    /** Returns the native address of the player item-details ({@code MID1}) ring, or {@code 0L} when unallocated. */
+    public long playerItemDetailsRingAddress() {
+        return playerItemDetails.address();
+    }
+
+    /** Returns the native address of the open-menu item-details ({@code MID1}) ring, or {@code 0L} when unallocated. */
+    public long menuItemDetailsRingAddress() {
+        return menuItemDetails.address();
+    }
+
+    /**
+     * Pushes one bounded {@code MID1} v1 player item-details record into
+     * {@value #CFG_PLAYER_ITEM_DETAILS_RING}, lazily allocating the ring on first use.
+     */
+    public boolean publishPlayerItemDetails(byte[] buf, int off, int len) {
+        if (len < ItemDetailsCodec.MID1_HEADER_BYTES || len > ItemDetailsCodec.MID1_MAX_RECORD_BYTES) {
+            return false;
+        }
+        return playerItemDetails.push(buf, off, len);
+    }
+
+    /**
+     * Pushes one bounded {@code MID1} v1 open-menu item-details record into
+     * {@value #CFG_MENU_ITEM_DETAILS_RING}, lazily allocating the ring on first use.
+     */
+    public boolean publishMenuItemDetails(byte[] buf, int off, int len) {
+        if (len < ItemDetailsCodec.MID1_HEADER_BYTES || len > ItemDetailsCodec.MID1_MAX_RECORD_BYTES) {
+            return false;
+        }
+        return menuItemDetails.push(buf, off, len);
+    }
+
+    OffHeapRegion playerItemDetailsRingForTest() {
+        DualSpscRing r = playerItemDetails.ring;
+        return r != null ? r.region() : null;
+    }
+
+    OffHeapRegion menuItemDetailsRingForTest() {
+        DualSpscRing r = menuItemDetails.ring;
+        return r != null ? r.region() : null;
+    }
+
+    private void clearItemDetailsRingAndNotify(SidebandRing ring) {
+        if (!ring.isAllocated()) {
+            return;
+        }
+        ring.clear();
+        if (!shutdownDone) {
+            byte[] clr = new byte[ItemDetailsCodec.MID1_HEADER_BYTES];
+            int n = ItemDetailsCodec.encodeControl(clr, 0, ItemDetailsCodec.OP_CLEAR_ALL, 0L, 0);
+            if (n > 0) {
+                ring.push(clr, 0, n);
+            }
+        }
     }
 
     /**

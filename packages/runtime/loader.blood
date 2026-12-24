@@ -5858,6 +5858,12 @@ priv fn svc_dispatch_world_read(
             i += 1u64
         }
         svc_reply_bytes(out_ptr, out_cap, out_vec.view_of())
+    } else if op == marrow.OP_WR_PLAYER_ITEM_DETAILS {
+        svc_wr_player_item_details(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_PLAYER_ITEM_ENCHANTMENTS {
+        svc_wr_player_item_enchantments(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_PLAYER_ITEM_TEXT {
+        svc_wr_player_item_text(bh, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -7104,6 +7110,9 @@ priv fn svc_dispatch_decoded(
             || op == marrow.OP_UI_CLIENT_MESSAGE_NEXT
             || op == marrow.OP_UI_BOSS_BAR
             || op == marrow.OP_UI_SIDEBAR_LINE
+            || op == marrow.OP_UI_MENU_ITEM_DETAILS
+            || op == marrow.OP_UI_MENU_ITEM_ENCHANTMENTS
+            || op == marrow.OP_UI_MENU_ITEM_TEXT
         {
             if bh == 0u64 {
                 return abi_vtable.SVC_ERR_UNSUPPORTED
@@ -7115,6 +7124,9 @@ priv fn svc_dispatch_decoded(
                 || op == marrow.OP_UI_MENU_CARRIED
                 || op == marrow.OP_UI_MENU_DATA
                 || op == marrow.OP_UI_MENU_OFFERS
+                || op == marrow.OP_UI_MENU_ITEM_DETAILS
+                || op == marrow.OP_UI_MENU_ITEM_ENCHANTMENTS
+                || op == marrow.OP_UI_MENU_ITEM_TEXT
             {
                 svc_dispatch_ui_menu(bh, op, in_bytes, out_ptr, out_cap)
             } else if op == marrow.OP_UI_CLIENT_MESSAGE_NEXT
@@ -7567,9 +7579,259 @@ priv fn svc_dispatch_ui_menu(
         }
         rt_box_put<HostBridge>(bh, move b_bx91)
         svc_reply_bytes(out_ptr, out_cap, out_vec.view_of())
+    } else if op == marrow.OP_UI_MENU_ITEM_DETAILS {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 37u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let slot: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl[0u64])
+        let det_opt: Option<marrow.ItemDetails> = match b_sl[0u64].menu.info {
+            .Some(info) => {
+                if slot >= info.slot_count {
+                    .None
+                } else {
+                    match world_mirror.item_details_get(
+                        b_sl[0u64].menu.item_details,
+                        rt_menu_cid_owner(info.container_id),
+                        slot,
+                    ) {
+                        .Some(d) => .Some(rt_mirrored_item_details_to_sdk(d)),
+                        .None => .None,
+                    }
+                }
+            },
+            .None => .None,
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_item_details(out_ptr, out_cap, det_opt)
+    } else if op == marrow.OP_UI_MENU_ITEM_ENCHANTMENTS {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let slot: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let hard: u64 = marrow.ITEM_MAX_ENCHANTMENTS.to_u64()
+        let req_cap: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl[0u64])
+        let mtmp: [world_mirror.MirroredItemEnchantment; 64] = [world_mirror.mirrored_item_enchantment_empty(); 64]
+        let got: u32 = match b_sl[0u64].menu.info {
+            .Some(info) => {
+                if slot >= info.slot_count || req_cap == 0u64 {
+                    0u32
+                } else {
+                    world_mirror.item_details_get_enchantments(
+                        b_sl[0u64].menu.item_details,
+                        rt_menu_cid_owner(info.container_id),
+                        slot,
+                        mut mtmp[0u64..req_cap],
+                    )
+                }
+            },
+            .None => 0u32,
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let tmp: [marrow.ItemEnchantment; 64] = [marrow.item_enchantment_empty(); 64]
+        let n: u64 = got.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            tmp[i] = marrow.ItemEnchantment { hash: mtmp[i].hash, level: mtmp[i].level }
+            i += 1u64
+        }
+        svc_reply_item_enchantments(out_ptr, out_cap, tmp, n)
+    } else if op == marrow.OP_UI_MENU_ITEM_TEXT {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let slot: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let kind: u8 = in_bytes[4u64]
+        let index: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 12u64)
+        let hard: u64 = marrow.ITEM_MAX_TOTAL_TEXT_BYTES.to_u64()
+        let rm: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        let cap: u64 = svc_clamp_resp_cap(rm.to_u32(), 8u64, 1u64, out_cap)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl[0u64])
+        if cap <= 256u64 {
+            let tmp: [u8; 256] = [0u8; 256]
+            let total: u32 = match b_sl[0u64].menu.info {
+                .Some(info) => {
+                    if slot >= info.slot_count {
+                        0u32
+                    } else {
+                        world_mirror.item_details_get_text(
+                            b_sl[0u64].menu.item_details,
+                            rt_menu_cid_owner(info.container_id),
+                            slot,
+                            kind,
+                            index,
+                            mut tmp[0u64..cap],
+                        )
+                    }
+                },
+                .None => 0u32,
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return svc_reply_item_text(out_ptr, out_cap, total, rm, tmp[0u64..cap])
+        }
+        let tmp: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+        let total: u32 = match b_sl[0u64].menu.info {
+            .Some(info) => {
+                if slot >= info.slot_count {
+                    0u32
+                } else {
+                    world_mirror.item_details_get_text(
+                        b_sl[0u64].menu.item_details,
+                        rt_menu_cid_owner(info.container_id),
+                        slot,
+                        kind,
+                        index,
+                        mut tmp.view_of_mut(),
+                    )
+                }
+            },
+            .None => 0u32,
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_item_text(out_ptr, out_cap, total, rm, tmp.view_of())
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
+}
+
+priv fn svc_reply_item_details(
+    out_ptr: u64,
+    out_cap: u32,
+    det_opt: Option<marrow.ItemDetails>,
+) -> i32 needs { sys.SysC } {
+    let out_buf: [u8; 37] = [0u8; 37]
+    if det_opt is .Some(d) {
+        out_buf[0u64] = 1u8
+        let _ok: bool = marrow.encode_item_details(mut out_buf[1u64..37u64], d)
+    }
+    svc_reply_bytes(out_ptr, out_cap, out_buf)
+}
+
+priv fn svc_reply_item_enchantments(
+    out_ptr: u64,
+    out_cap: u32,
+    items: [marrow.ItemEnchantment],
+    count: u64,
+) -> i32 needs { sys.SysC } {
+    let n: u64 = if count < items.len() { count } else { items.len() }
+    let need: u64 = 4u64 + n * marrow.ITEM_ENCHANTMENT_WIRE_BYTES
+    if out_cap.to_u64() < need {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    // `n` is bounded by `ITEM_MAX_ENCHANTMENTS` (64), so `4 + 64 * 12 = 772` bytes fits on the stack.
+    let out_buf: [u8; 772] = [0u8; 772]
+    wire.put_u32_le(mut out_buf, 0u64, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = 4u64 + i * marrow.ITEM_ENCHANTMENT_WIRE_BYTES
+        let _ok: bool = marrow.encode_item_enchantment(mut out_buf[off..off + marrow.ITEM_ENCHANTMENT_WIRE_BYTES], items[i])
+        i += 1u64
+    }
+    svc_reply_bytes(out_ptr, out_cap, out_buf[0u64..need])
+}
+
+priv fn svc_reply_item_text(
+    out_ptr: u64,
+    out_cap: u32,
+    total: u32,
+    req_max: u64,
+    copied_src: [u8],
+) -> i32 needs { sys.SysC } {
+    let tu: u64 = total.to_u64()
+    let want: u64 = if tu < req_max { tu } else { req_max }
+    if out_cap.to_u64() < 8u64 + want {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let copy_n: u64 = if tu < copied_src.len() { tu } else { copied_src.len() }
+    let hdr: [u8; 8] = [0u8; 8]
+    wire.put_u32_le(mut hdr, 0u64, total)
+    wire.put_u32_le(mut hdr, 4u64, copy_n.to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    if copy_n > 0u64 {
+        sys.SysC.msys_mem_write(out_ptr + 8u64, copied_src[0u64..copy_n])
+    }
+    (8u64 + copy_n).to_i32()
+}
+
+priv fn svc_wr_player_item_details(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap < 37u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+    let slot: u16 = wire.get_u16_le(in_bytes, 4u64)
+    let det_opt: Option<marrow.ItemDetails> = provide { RuntimeWorldRead(bh) } {
+        marrow.WorldRead.player_item_details(pid, slot)
+    }
+    svc_reply_item_details(out_ptr, out_cap, det_opt)
+}
+
+priv fn svc_wr_player_item_enchantments(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+    let slot: u16 = wire.get_u16_le(in_bytes, 4u64)
+    let max_u32: u32 = wire.get_u32_le(in_bytes, 8u64)
+    let hard: u64 = marrow.ITEM_MAX_ENCHANTMENTS.to_u64()
+    let req_cap: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+    let tmp: [marrow.ItemEnchantment; 64] = [marrow.item_enchantment_empty(); 64]
+    let got: u32 = if req_cap == 0u64 {
+        0u32
+    } else {
+        provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.player_item_enchantments(pid, slot, mut tmp[0u64..req_cap])
+        }
+    }
+    svc_reply_item_enchantments(out_ptr, out_cap, tmp, got.to_u64())
+}
+
+priv fn svc_wr_player_item_text(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+    let slot: u16 = wire.get_u16_le(in_bytes, 4u64)
+    let kind: u8 = in_bytes[6u64]
+    let index: u32 = wire.get_u32_le(in_bytes, 8u64)
+    let max_u32: u32 = wire.get_u32_le(in_bytes, 12u64)
+    let hard: u64 = marrow.ITEM_MAX_TOTAL_TEXT_BYTES.to_u64()
+    let rm: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+    let cap: u64 = svc_clamp_resp_cap(rm.to_u32(), 8u64, 1u64, out_cap)
+    if cap <= 256u64 {
+        let tmp: [u8; 256] = [0u8; 256]
+        let total: u32 = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.player_item_text(pid, slot, kind, index, mut tmp[0u64..cap])
+        }
+        return svc_reply_item_text(out_ptr, out_cap, total, rm, tmp[0u64..cap])
+    }
+    let tmp: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let total: u32 = provide { RuntimeWorldRead(bh) } {
+        marrow.WorldRead.player_item_text(pid, slot, kind, index, mut tmp.view_of_mut())
+    }
+    svc_reply_item_text(out_ptr, out_cap, total, rm, tmp.view_of())
 }
 
 priv fn svc_dispatch_menu_write(

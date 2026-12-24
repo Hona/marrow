@@ -1839,6 +1839,10 @@ pub struct SimState {
     pub menu_data: Vec<i32>
     /// Merchant trade offers of the currently open simulated client container menu.
     pub menu_offers: Vec<MenuOffer>
+    /// Simulated per-slot item details for the currently open client container menu (keyed by slot index).
+    pub menu_item_details: Map<u32, SimItemDetails>
+    /// Simulated per-player per-slot item details (keyed by `(player_id << 16) | slot`).
+    pub player_item_details: Map<u64, SimItemDetails>
     /// Ordered FIFO queue of accepted `MenuWrite` actions recorded by `SimHost`.
     pub menu_actions: Vec<SimMenuAction>
     /// Last `abi_vtable.SVC_ERR_*` recorded by `SimHost` for an invalid `MenuWrite` call (`0` when none).
@@ -2191,6 +2195,8 @@ pub fn SimState.new() -> SimState {
         menu_carried: stack_handle_empty()
         menu_data: Vec.new<i32>()
         menu_offers: Vec.new<MenuOffer>()
+        menu_item_details: Map.new<u32, SimItemDetails>()
+        player_item_details: Map.new<u64, SimItemDetails>()
         menu_actions: Vec.new<SimMenuAction>()
         menu_last_error: 0i32
         ride_links: Vec.new<SimRideLink>()
@@ -3477,6 +3483,273 @@ pub fn sim_get_blocks_locked(
         dy += 1u64
     }
     vol.to_u32()
+}
+
+/// Simulated item-stack metadata stored in `SimState` for `WorldRead.player_item_*` and `Ui.menu_item_*`.
+pub struct SimItemDetails {
+    /// Scalar summary (`enchant_count`, `lore_lines`, and `book_pages` match the stored vectors).
+    pub details: ItemDetails
+    /// Mirrored enchantments (including stored enchantments), capped at `ITEM_MAX_ENCHANTMENTS`.
+    pub enchantments: Vec<ItemEnchantment>
+    /// Effective display/hover name (plain UTF-8).
+    pub display_name: str
+    /// Explicit custom name (plain UTF-8; empty when absent).
+    pub custom_name: str
+    /// Written book title (plain UTF-8; empty when absent).
+    pub book_title: str
+    /// Written book author (plain UTF-8; empty when absent).
+    pub book_author: str
+    /// Lore lines (plain UTF-8), capped at `ITEM_MAX_LORE_LINES`.
+    pub lore: Vec<str>
+    /// Written or writable book pages (plain UTF-8), capped at `ITEM_MAX_BOOK_PAGES`.
+    pub pages: Vec<str>
+}
+
+/// Builds a `SimItemDetails` snapshot, clamping counts to `ITEM_MAX_*` and setting
+/// `ITEM_FLAG_CUSTOM_NAME` automatically when `custom_name` is non-empty.
+pub fn sim_item_details_new(
+    max_stack: u32,
+    damage: u32,
+    max_damage: u32,
+    potion_hash: u64,
+    flags: u32,
+    display_name: str,
+    custom_name: str,
+    enchantments: [ItemEnchantment],
+    lore: [str],
+    book_title: str,
+    book_author: str,
+    pages: [str],
+) -> SimItemDetails {
+    let ec: u64 = if enchantments.len() > ITEM_MAX_ENCHANTMENTS.to_u64() { ITEM_MAX_ENCHANTMENTS.to_u64() } else { enchantments.len() }
+    let ev: Vec<ItemEnchantment> = Vec.with_capacity<ItemEnchantment>(ec)
+    let ei: u64 = 0u64
+    while ei < ec {
+        ev.push(enchantments[ei])
+        ei += 1u64
+    }
+    let lc: u64 = if lore.len() > ITEM_MAX_LORE_LINES.to_u64() { ITEM_MAX_LORE_LINES.to_u64() } else { lore.len() }
+    let lv: Vec<str> = Vec.with_capacity<str>(lc)
+    let li: u64 = 0u64
+    while li < lc {
+        lv.push(lore[li].clone())
+        li += 1u64
+    }
+    let pc: u64 = if pages.len() > ITEM_MAX_BOOK_PAGES.to_u64() { ITEM_MAX_BOOK_PAGES.to_u64() } else { pages.len() }
+    let pv: Vec<str> = Vec.with_capacity<str>(pc)
+    let pi: u64 = 0u64
+    while pi < pc {
+        pv.push(pages[pi].clone())
+        pi += 1u64
+    }
+    let f: u32 = flags & ITEM_FLAG_MASK
+    if custom_name.len() > 0u64 {
+        f = f | ITEM_FLAG_CUSTOM_NAME
+    }
+    if enchantments.len() > ec || lore.len() > lc || pages.len() > pc {
+        f = f | ITEM_FLAG_HAS_OTHER
+    }
+    SimItemDetails {
+        details: ItemDetails {
+            max_stack
+            damage
+            max_damage
+            potion_hash
+            enchant_count: ec.to_u32()
+            lore_lines: lc.to_u32()
+            book_pages: pc.to_u32()
+            flags: f
+        }
+        enchantments: move ev
+        display_name: display_name.clone()
+        custom_name: custom_name.clone()
+        book_title: book_title.clone()
+        book_author: book_author.clone()
+        lore: move lv
+        pages: move pv
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_player_item_key(player_id: u32, slot: u16) -> u64 {
+    (player_id.to_u64() << 16u64) | slot.to_u64()
+}
+
+/// Sets simulated item-stack details for `(player_id, slot)` on `s` (use `LOCAL_PLAYER_ID` for local player).
+pub fn sim_set_player_item_details(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    slot: u16,
+    move item: SimItemDetails,
+) {
+    let key: u64 = sim_player_item_key(player_id, slot)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.player_item_details.insert(key, move item)
+    })
+}
+
+/// Clears simulated item-stack details for `(player_id, slot)` on `s`.
+pub fn sim_clear_player_item_details(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    slot: u16,
+) {
+    let key: u64 = sim_player_item_key(player_id, slot)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let _prev: Option<SimItemDetails> = st.player_item_details.remove(key)
+    })
+}
+
+/// Sets simulated item-stack details for `slot` of the currently open simulated client menu.
+/// Does nothing when no menu is open or `slot >= info.slot_count`.
+pub fn sim_set_menu_item_details(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    slot: u32,
+    move item: SimItemDetails,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if st.menu_info is .Some(info) {
+            if slot < info.slot_count {
+                st.menu_item_details.insert(slot, move item)
+            }
+        }
+    })
+}
+
+/// Clears simulated item-stack details for `slot` of the currently open simulated client menu.
+pub fn sim_clear_menu_item_details(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    slot: u32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let _prev: Option<SimItemDetails> = st.menu_item_details.remove(slot)
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_copy_item_enchantments(item: SimItemDetails, mut out: [ItemEnchantment]) -> u32 {
+    let avail: u64 = item.enchantments.len()
+    let n: u64 = if avail < out.len() { avail } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = item.enchantments[i]
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_copy_str_bytes(src: str, mut out: [u8]) -> u32 {
+    let raw: [u8] = src
+    let full: u64 = if raw.len() > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw.len() }
+    let n: u64 = if full < out.len() { full } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = raw[i]
+        i += 1u64
+    }
+    full.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_copy_item_text(item: SimItemDetails, kind: u8, index: u32, mut out: [u8]) -> u32 {
+    if kind == ITEM_TEXT_DISPLAY_NAME {
+        if index != 0u32 { return 0u32 }
+        return sim_copy_str_bytes(item.display_name, mut out)
+    }
+    if kind == ITEM_TEXT_CUSTOM_NAME {
+        if index != 0u32 { return 0u32 }
+        return sim_copy_str_bytes(item.custom_name, mut out)
+    }
+    if kind == ITEM_TEXT_LORE {
+        let idx: u64 = index.to_u64()
+        if idx >= item.lore.len() { return 0u32 }
+        return sim_copy_str_bytes(item.lore[idx], mut out)
+    }
+    if kind == ITEM_TEXT_BOOK_TITLE {
+        if index != 0u32 { return 0u32 }
+        return sim_copy_str_bytes(item.book_title, mut out)
+    }
+    if kind == ITEM_TEXT_BOOK_AUTHOR {
+        if index != 0u32 { return 0u32 }
+        return sim_copy_str_bytes(item.book_author, mut out)
+    }
+    if kind == ITEM_TEXT_BOOK_PAGE {
+        let idx: u64 = index.to_u64()
+        if idx >= item.pages.len() { return 0u32 }
+        return sim_copy_str_bytes(item.pages[idx], mut out)
+    }
+    0u32
+}
+
+/// Reads simulated `ItemDetails` for `(player_id, slot)` from a borrowed `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_player_item_details_locked(st: SimState, player_id: u32, slot: u16) -> Option<ItemDetails> {
+    let .Some(item) = st.player_item_details.get_view(sim_player_item_key(player_id, slot)) else {
+        return .None
+    }
+    .Some(item.details)
+}
+
+/// Copies simulated enchantments for `(player_id, slot)` from a borrowed `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_player_item_enchantments_locked(
+    st: SimState,
+    player_id: u32,
+    slot: u16,
+    mut out: [ItemEnchantment],
+) -> u32 {
+    if out.len() == 0u64 { return 0u32 }
+    let .Some(item) = st.player_item_details.get_view(sim_player_item_key(player_id, slot)) else {
+        return 0u32
+    }
+    sim_copy_item_enchantments(item, mut out)
+}
+
+/// Copies simulated plain UTF-8 item text for `(player_id, slot, kind, index)` from a borrowed `SimState`,
+/// returning the full byte length (or `0` when absent or out of range).
+@budget(max_heap_allocs: 0)
+pub fn sim_player_item_text_locked(
+    st: SimState,
+    player_id: u32,
+    slot: u16,
+    kind: u8,
+    index: u32,
+    mut out: [u8],
+) -> u32 {
+    let .Some(item) = st.player_item_details.get_view(sim_player_item_key(player_id, slot)) else {
+        return 0u32
+    }
+    sim_copy_item_text(item, kind, index, mut out)
+}
+
+/// Reads simulated `ItemDetails` for open-menu `slot` from a borrowed `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_menu_item_details_locked(st: SimState, slot: u32) -> Option<ItemDetails> {
+    let .Some(info) = st.menu_info else { return .None }
+    if slot >= info.slot_count { return .None }
+    let .Some(item) = st.menu_item_details.get_view(slot) else { return .None }
+    .Some(item.details)
+}
+
+/// Copies simulated enchantments for open-menu `slot` from a borrowed `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_menu_item_enchantments_locked(st: SimState, slot: u32, mut out: [ItemEnchantment]) -> u32 {
+    if out.len() == 0u64 { return 0u32 }
+    let .Some(info) = st.menu_info else { return 0u32 }
+    if slot >= info.slot_count { return 0u32 }
+    let .Some(item) = st.menu_item_details.get_view(slot) else { return 0u32 }
+    sim_copy_item_enchantments(item, mut out)
+}
+
+/// Copies simulated plain UTF-8 item text for open-menu `(slot, kind, index)` from a borrowed `SimState`,
+/// returning the full byte length (or `0` when closed, absent, or out of range).
+@budget(max_heap_allocs: 0)
+pub fn sim_menu_item_text_locked(st: SimState, slot: u32, kind: u8, index: u32, mut out: [u8]) -> u32 {
+    let .Some(info) = st.menu_info else { return 0u32 }
+    if slot >= info.slot_count { return 0u32 }
+    let .Some(item) = st.menu_item_details.get_view(slot) else { return 0u32 }
+    sim_copy_item_text(item, kind, index, mut out)
 }
 
 /// Registers a simulated face-aware storage port backed by `resource.Inventory`.

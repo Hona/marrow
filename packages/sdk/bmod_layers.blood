@@ -2308,6 +2308,38 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         let _w: u64 = copy_bytes_into(resp[13u64..(13u64 + copied)], mut text)
         .Some((text_len, score))
     }
+    fn menu_item_details(slot: u32) -> Option<ItemDetails> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return .None
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, slot)
+        bmod_call_item_details(ctx, abi_vtable.SVC_UI, OP_UI_MENU_ITEM_DETAILS, req)
+    }
+    fn menu_item_enchantments(slot: u32, mut out: [ItemEnchantment]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) || out.len() == 0u64 {
+            return 0u32
+        }
+        let cap: u64 = ITEM_MAX_ENCHANTMENTS.to_u64()
+        let want: u64 = if out.len() < cap { out.len() } else { cap }
+        let max_out: u64 = bmod_clamp_items(want, 4u64, ITEM_ENCHANTMENT_WIRE_BYTES)
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, slot)
+        wire.put_u32_le(mut req, 4u64, max_out.to_u32())
+        bmod_call_item_enchantments(ctx, abi_vtable.SVC_UI, OP_UI_MENU_ITEM_ENCHANTMENTS, req, max_out, mut out)
+    }
+    fn menu_item_text(slot: u32, kind: u8, index: u32, mut out: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) || kind >= ITEM_TEXT_KIND_COUNT {
+            return 0u32
+        }
+        let max_bytes: u64 = bmod_item_text_req_cap(out.len())
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut req, 0u64, slot)
+        req[4u64] = kind
+        wire.put_u32_le(mut req, 8u64, index)
+        wire.put_u32_le(mut req, 12u64, max_bytes.to_u32())
+        bmod_call_item_text(ctx, abi_vtable.SVC_UI, OP_UI_MENU_ITEM_TEXT, req, max_bytes, mut out)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3206,6 +3238,154 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         bmod_get_blocks_chunked(ctx, dim, x, y, z, size_x, size_y, size_z, BMOD_GET_BLOCKS_CHUNK_CELLS, mut out)
     }
+    fn player_item_details(player_id: u32, slot: u16) -> Option<ItemDetails> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return .None
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_u16_le(mut req, 4u64, slot)
+        bmod_call_item_details(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_ITEM_DETAILS, req)
+    }
+    fn player_item_enchantments(player_id: u32, slot: u16, mut out: [ItemEnchantment]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || out.len() == 0u64 {
+            return 0u32
+        }
+        let cap: u64 = ITEM_MAX_ENCHANTMENTS.to_u64()
+        let want: u64 = if out.len() < cap { out.len() } else { cap }
+        let max_out: u64 = bmod_clamp_items(want, 4u64, ITEM_ENCHANTMENT_WIRE_BYTES)
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_u16_le(mut req, 4u64, slot)
+        wire.put_u32_le(mut req, 8u64, max_out.to_u32())
+        bmod_call_item_enchantments(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_ITEM_ENCHANTMENTS, req, max_out, mut out)
+    }
+    fn player_item_text(player_id: u32, slot: u16, kind: u8, index: u32, mut out: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || kind >= ITEM_TEXT_KIND_COUNT {
+            return 0u32
+        }
+        let max_bytes: u64 = bmod_item_text_req_cap(out.len())
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_u16_le(mut req, 4u64, slot)
+        req[6u64] = kind
+        wire.put_u32_le(mut req, 8u64, index)
+        wire.put_u32_le(mut req, 12u64, max_bytes.to_u32())
+        bmod_call_item_text(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_ITEM_TEXT, req, max_bytes, mut out)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_item_text_req_cap(out_len: u64) -> u64 {
+    let clamped: u64 = bmod_clamp_items(out_len, 8u64, 1u64)
+    let hard: u64 = ITEM_MAX_TOTAL_TEXT_BYTES.to_u64()
+    if clamped < hard { clamped } else { hard }
+}
+
+priv fn bmod_call_item_details(
+    ctx: VtableCallCtx,
+    svc_id: u32,
+    op: u32,
+    req: [u8],
+) -> Option<ItemDetails> needs { VtableInvoker } {
+    let resp: [u8; 37] = [0u8; 37]
+    let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp) else {
+        return .None
+    }
+    if n < 1u64 + ITEM_DETAILS_WIRE_BYTES || resp[0u64] != 1u8 {
+        return .None
+    }
+    decode_item_details(resp[1u64..1u64 + ITEM_DETAILS_WIRE_BYTES])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_decode_item_enchantments_slice(src: [u8], max_out: u64, mut out: [ItemEnchantment]) -> u32 {
+    if src.len() < 4u64 {
+        return 0u32
+    }
+    let cnt: u64 = wire.get_u32_le(src, 0u64).to_u64()
+    let avail: u64 = (src.len() - 4u64) / ITEM_ENCHANTMENT_WIRE_BYTES
+    if cnt > max_out || cnt > out.len() || cnt > avail {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < cnt {
+        let off: u64 = 4u64 + i * ITEM_ENCHANTMENT_WIRE_BYTES
+        let .Some(e) = decode_item_enchantment(src[off..off + ITEM_ENCHANTMENT_WIRE_BYTES]) else {
+            return 0u32
+        }
+        out[i] = e
+        i += 1u64
+    }
+    cnt.to_u32()
+}
+
+priv fn bmod_call_item_enchantments(
+    ctx: VtableCallCtx,
+    svc_id: u32,
+    op: u32,
+    req: [u8],
+    max_out: u64,
+    mut out: [ItemEnchantment],
+) -> u32 needs { VtableInvoker } {
+    let need: u64 = 4u64 + max_out * ITEM_ENCHANTMENT_WIRE_BYTES
+    if max_out <= 16u64 {
+        let resp: [u8; 196] = [0u8; 196]
+        let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp[0u64..need]) else {
+            return 0u32
+        }
+        return bmod_decode_item_enchantments_slice(resp[0u64..n], max_out, mut out)
+    }
+    let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp.view_of_mut()) else {
+        return 0u32
+    }
+    bmod_decode_item_enchantments_slice(resp.view_of()[0u64..n], max_out, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_decode_item_text_slice(src: [u8], max_bytes: u64, mut out: [u8]) -> u32 {
+    if src.len() < 8u64 {
+        return 0u32
+    }
+    let total: u32 = wire.get_u32_le(src, 0u64)
+    let copied: u64 = wire.get_u32_le(src, 4u64).to_u64()
+    let total_u: u64 = total.to_u64()
+    let avail: u64 = src.len() - 8u64
+    let lim: u64 = if max_bytes < out.len() { max_bytes } else { out.len() }
+    let expected: u64 = if total_u < lim { total_u } else { lim }
+    if copied != expected || copied > avail {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < copied {
+        out[i] = src[8u64 + i]
+        i += 1u64
+    }
+    total
+}
+
+priv fn bmod_call_item_text(
+    ctx: VtableCallCtx,
+    svc_id: u32,
+    op: u32,
+    req: [u8],
+    max_bytes: u64,
+    mut out: [u8],
+) -> u32 needs { VtableInvoker } {
+    let need: u64 = 8u64 + max_bytes
+    if max_bytes <= 256u64 {
+        let resp: [u8; 264] = [0u8; 264]
+        let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp[0u64..need]) else {
+            return 0u32
+        }
+        return bmod_decode_item_text_slice(resp[0u64..n], max_bytes, mut out)
+    }
+    let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp.view_of_mut()) else {
+        return 0u32
+    }
+    bmod_decode_item_text_slice(resp.view_of()[0u64..n], max_bytes, mut out)
 }
 
 /// Per-call batch cap for `BmodWorldReadLayer.block_facts` (fits in the 64 KiB vtable scratch buffer).

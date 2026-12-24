@@ -3528,3 +3528,201 @@ test "get_blocks_bulk_uniform_pal4_pal8_dense_and_unloaded" {
     assert get_blocks(cm, 0i32, 2_147_483_647i32, 0i32, 0i32, 2u32, 1u32, 1u32, mut edge) == 2u32
     assert edge[0u64] == BLOCK_UNLOADED && edge[1u64] == BLOCK_UNLOADED
 }
+
+@budget(max_heap_allocs: 0)
+priv fn wm_check_item_reads_zero_alloc(
+    store: ItemDetailsStore,
+    owner: u64,
+    slot: u32,
+    mut ench_out: [MirroredItemEnchantment],
+    mut txt_out: [u8],
+) -> (Option<MirroredItemDetails>, u32, u32) {
+    let d: Option<MirroredItemDetails> = item_details_get(store, owner, slot)
+    let ec: u32 = item_details_get_enchantments(store, owner, slot, mut ench_out)
+    let tl: u32 = item_details_get_text(store, owner, slot, ITEM_TEXT_BOOK_PAGE, 2u32, mut txt_out)
+    (d, ec, tl)
+}
+
+test "issue_255_mid1_codec_store_bounds_and_player_mirror" {
+    let store: ItemDetailsStore = ItemDetailsStore.new(256u64, 131_072u64)
+    assert item_details_len(store) == 0u64 && item_details_used_bytes(store) == 0u64
+
+    let sharp: u64 = std.hash.xxh64("minecraft:sharpness", 0u64)
+    let mend: u64 = std.hash.xxh64("minecraft:mending", 0u64)
+    let pot: u64 = std.hash.xxh64("minecraft:strong_healing", 0u64)
+    let enchs: [MirroredItemEnchantment; 2] = [
+        MirroredItemEnchantment { hash: sharp, level: 5u32 },
+        MirroredItemEnchantment { hash: mend, level: 1u32 },
+    ]
+    let flags: u32 = ITEM_FLAG_CUSTOM_NAME | ITEM_FLAG_UNBREAKABLE | ITEM_FLAG_STORED_ENCHANTS
+    let .Some(rec) = encode_mid1_set(
+        42u64, 3u32, 1u32, 120u32, 1561u32, flags, pot,
+        enchs, "Dawnbreaker", "Dawnbreaker", "Chronicle", "Alex",
+        ["Forged in fire", ""], ["Page 1", "", "Page 3: ok"],
+    ) else {
+        assert false
+        return
+    }
+    assert item_details_apply_mid1(mut store, rec.view_of(), 42u32, false, true, 0u64)
+    assert item_details_len(store) == 1u64
+    assert item_details_used_bytes(store) == (rec.len() - MID1_HEADER_BYTES) + 64u64
+
+    let eo: [MirroredItemEnchantment; 4] = [mirrored_item_enchantment_empty(); 4]
+    let to: [u8; 4] = [0u8; 4]
+    let (d_opt, ec, tl) = wm_check_item_reads_zero_alloc(store, 42u64, 3u32, mut eo, mut to)
+    assert d_opt == .Some(MirroredItemDetails {
+        max_stack: 1u32,
+        damage: 120u32,
+        max_damage: 1561u32,
+        potion_hash: pot,
+        enchant_count: 2u32,
+        lore_lines: 2u32,
+        book_pages: 3u32,
+        flags,
+    })
+    assert ec == 2u32 && eo[0u64] == enchs[0u64] && eo[1u64] == enchs[1u64]
+    // Short buffer receives prefix and returns full byte length (10).
+    assert tl == 10u32
+    assert std.text.from_utf8_lossy(to) == "Page"
+
+    // Empty buffer length probe, scalar index != 0, empty page/lore, and unknown kind.
+    let empty: [u8; 0] = []
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_DISPLAY_NAME, 0u32, mut empty) == 11u32
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_DISPLAY_NAME, 1u32, mut empty) == 0u32
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_CUSTOM_NAME, 0u32, mut empty) == 11u32
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_BOOK_TITLE, 0u32, mut empty) == 9u32
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_BOOK_AUTHOR, 0u32, mut empty) == 4u32
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_BOOK_AUTHOR, 1u32, mut empty) == 0u32
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_LORE, 0u32, mut empty) == 14u32
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_LORE, 1u32, mut empty) == 0u32
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_LORE, 2u32, mut empty) == 0u32
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_BOOK_PAGE, 1u32, mut empty) == 0u32
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_BOOK_PAGE, 3u32, mut empty) == 0u32
+    assert item_details_get_text(store, 42u64, 3u32, 6u8, 0u32, mut empty) == 0u32
+    let e1: [MirroredItemEnchantment; 1] = [mirrored_item_enchantment_empty(); 1]
+    assert item_details_get_enchantments(store, 42u64, 3u32, mut e1) == 1u32
+    assert e1[0u64] == enchs[0u64]
+    let full: [u8; 32] = [0u8; 32]
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_BOOK_AUTHOR, 0u32, mut full) == 4u32
+    assert std.text.from_utf8_lossy(full[0u64..4u64]) == "Alex"
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_LORE, 0u32, mut full) == 14u32
+    assert std.text.from_utf8_lossy(full[0u64..14u64]) == "Forged in fire"
+
+    // Malformed MID1 records are rejected without mutating existing state.
+    let bad: Vec<u8> = rec.clone()
+    bad[0u64] = 0u8
+    assert !item_details_apply_mid1(mut store, bad.view_of(), 42u32, false, true, 0u64)
+    bad = rec.clone()
+    bad[4u64] = 2u8
+    assert !item_details_apply_mid1(mut store, bad.view_of(), 42u32, false, true, 0u64)
+    bad = rec.clone()
+    bad[6u64] = 1u8
+    assert !item_details_apply_mid1(mut store, bad.view_of(), 42u32, false, true, 0u64)
+    bad = rec.clone()
+    bad[5u64] = 9u8
+    assert !item_details_apply_mid1(mut store, bad.view_of(), 42u32, false, true, 0u64)
+    bad = rec.clone()
+    bad[32u64] = 0x80u8
+    assert !item_details_apply_mid1(mut store, bad.view_of(), 42u32, false, true, 0u64)
+    bad = rec.clone()
+    bad[58u64] = 1u8
+    assert !item_details_apply_mid1(mut store, bad.view_of(), 42u32, false, true, 0u64)
+    // Truncated and trailing bytes, plus slot >= max_slot_excl.
+    assert !item_details_apply_mid1(mut store, rec.view_of()[0u64..rec.len() - 1u64], 42u32, false, true, 0u64)
+    bad = rec.clone()
+    bad.push(0u8)
+    assert !item_details_apply_mid1(mut store, bad.view_of(), 42u32, false, true, 0u64)
+    assert !item_details_apply_mid1(mut store, rec.view_of(), 3u32, false, true, 0u64)
+    // Invalid UTF-8 inside display_name (and strict validator checks).
+    assert mid1_is_valid_utf8("hello")
+    assert mid1_is_valid_utf8([0xC3u8, 0xA9u8, 0xE4u8, 0xB8u8, 0xADu8, 0xF0u8, 0x9Fu8, 0x94u8, 0xA5u8])
+    assert !mid1_is_valid_utf8([0xC0u8, 0xAFu8])
+    assert !mid1_is_valid_utf8([0xE0u8, 0x80u8, 0xAFu8])
+    assert !mid1_is_valid_utf8([0xEDu8, 0xA0u8, 0x80u8])
+    assert !mid1_is_valid_utf8([0xF4u8, 0x90u8, 0x80u8, 0x80u8])
+    assert !mid1_is_valid_utf8([0xE4u8, 0xB8u8])
+    bad = rec.clone()
+    let text_start: u64 = 60u64 + 2u64 * 12u64 + 5u64 * 2u64
+    bad[text_start] = 0xFFu8
+    assert !item_details_apply_mid1(mut store, bad.view_of(), 42u32, false, true, 0u64)
+    // Code point split across display_name (11 B) and custom_name boundary is rejected.
+    bad = rec.clone()
+    bad[text_start + 10u64] = 0xC3u8
+    bad[text_start + 11u64] = 0xA9u8
+    assert !item_details_apply_mid1(mut store, bad.view_of(), 42u32, false, true, 0u64)
+    // Unknown flag rejected by encoder.
+    assert encode_mid1_set(1u64, 0u32, 1u32, 0u32, 0u32, 16u32, 0u64, [], "", "", "", "", [], []) is .None
+
+    // Owner filtering (menu mode): stale container_id and closed menu ignored; CLEAR_ALL still clears.
+    let .Some(other_rec) = encode_mid1_set(99u64, 0u32, 64u32, 0u32, 0u32, 0u32, 0u64, [], "Stone", "", "", "", [], []) else {
+        assert false
+        return
+    }
+    assert item_details_apply_mid1(mut store, other_rec.view_of(), 64u32, true, true, 42u64)
+    assert item_details_get(store, 99u64, 0u32) is .None
+    assert item_details_apply_mid1(mut store, other_rec.view_of(), 64u32, true, false, 0u64)
+    assert item_details_get(store, 99u64, 0u32) is .None
+    let ctrl: [u8; 20] = [0u8; 20]
+    assert encode_mid1_control(mut ctrl, MID1_OP_CLEAR_ALL, 0u64, 0u32)
+    assert item_details_apply_mid1(mut store, ctrl, 64u32, true, false, 0u64)
+    assert item_details_len(store) == 0u64 && item_details_used_bytes(store) == 0u64
+
+    // Rehash + tombstone reuse + slot_bound clear_owner across 120 entries (3 owners x 40 slots).
+    let o: u64 = 1u64
+    while o <= 3u64 {
+        let s: u32 = 0u32
+        while s < 40u32 {
+            let .Some(r) = encode_mid1_set(o, s, 64u32, s, 100u32, 0u32, 0u64, [], "Item", "", "", "", [], []) else {
+                assert false
+                return
+            }
+            assert item_details_apply_mid1(mut store, r.view_of(), 42u32, false, true, 0u64)
+            s += 1u32
+        }
+        o += 1u64
+    }
+    assert item_details_len(store) == 120u64
+    assert item_details_clear_owner(mut store, 2u64, 42u32) == 40u32
+    assert item_details_len(store) == 80u64
+    assert item_details_get(store, 2u64, 10u32) is .None
+    assert item_details_get(store, 1u64, 39u32).is_some()
+    assert item_details_get(store, 3u64, 39u32).is_some()
+
+    // Tight byte budget: replacing with an oversized entry evicts the stale slot and returns false.
+    let tiny: ItemDetailsStore = ItemDetailsStore.new(2u64, 140u64)
+    let .Some(small_r) = encode_mid1_set(1u64, 0u32, 64u32, 0u32, 0u32, 0u32, 0u64, [], "A", "", "", "", [], []) else {
+        assert false
+        return
+    }
+    assert item_details_apply_mid1(mut tiny, small_r.view_of(), 42u32, false, true, 0u64)
+    assert !item_details_apply_mid1(mut tiny, rec.view_of(), 42u32, false, true, 0u64)
+    let .Some(big_same) = encode_mid1_set(
+        1u64, 0u32, 1u32, 0u32, 0u32, 0u32, 0u64, [],
+        "01234567890123456789012345678901234567890123456789", "", "", "", [], [],
+    ) else {
+        assert false
+        return
+    }
+    assert !item_details_apply_mid1(mut tiny, big_same.view_of(), 42u32, false, true, 0u64)
+    assert item_details_get(tiny, 1u64, 0u32) is .None
+    assert item_details_used_bytes(tiny) == 0u64
+
+    // PlayerMirror integration: rejects owner_id == 0, clears on remove_player and clear_all.
+    let wm: WorldMirror = WorldMirror.new()
+    let .Some(zero_r) = encode_mid1_set(0u64, 0u32, 1u32, 0u32, 0u32, 0u32, 0u64, [], "Bad", "", "", "", [], []) else {
+        assert false
+        return
+    }
+    assert !apply_player_item_details_mid1(mut wm.players, zero_r.view_of())
+    assert ensure_player_inv_entry(mut wm.players, 42u64)
+    assert ensure_player_inv_entry(mut wm.players, 99u64)
+    assert apply_player_item_details_mid1(mut wm.players, rec.view_of())
+    assert apply_player_item_details_mid1(mut wm.players, other_rec.view_of())
+    assert get_player_item_details(wm.players, 42u64, 3u16).is_some()
+    assert get_player_item_details(wm.players, 42u64, 42u16) is .None
+    assert remove_player(mut wm.players, 42u64)
+    assert get_player_item_details(wm.players, 42u64, 3u16) is .None
+    assert get_player_item_details(wm.players, 99u64, 0u16).is_some()
+    clear_all(mut wm)
+    assert get_player_item_details(wm.players, 99u64, 0u16) is .None
+}

@@ -1,0 +1,366 @@
+package com.marrow.hostcore;
+
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+/**
+ * Pure-JDK little-endian encoder for bounded {@code MID1} v1 item-stack detail records
+ * consumed by {@code world_mirror} ({@code WorldRead.player_item_*}) and the runtime's
+ * open-menu mirror ({@code Ui.menu_item_*}).
+ *
+ * <p>Every text field is truncated on a valid UTF-8 code-point boundary and bounded by both
+ * per-field caps and {@link #MAX_TOTAL_TEXT_BYTES} so oversized or malicious books cannot
+ * exhaust host or native memory.
+ */
+public final class ItemDetailsCodec {
+    /** Four-byte little-endian magic {@code "MID1"} ({@code 0x3144494D}). */
+    public static final int MID1_MAGIC = 0x3144_494D;
+    /** Supported {@code MID1} wire format version ({@code 1}). */
+    public static final byte MID1_VERSION = 1;
+    /** Fixed byte length of every {@code MID1} record header ({@code 20}). */
+    public static final int MID1_HEADER_BYTES = 20;
+    /** Fixed byte length of the {@code MID1_OP_SET} summary prefix ({@code 40}). */
+    public static final int MID1_SET_FIXED_BYTES = 40;
+    /** Fixed byte length of one encoded enchantment entry ({@code 12}). */
+    public static final int MID1_ENCHANT_BYTES = 12;
+
+    /** {@code MID1} opcode: clear all stored entries in the target store. */
+    public static final byte OP_CLEAR_ALL = 0;
+    /** {@code MID1} opcode: clear all stored entries belonging to {@code owner_id}. */
+    public static final byte OP_CLEAR_OWNER = 1;
+    /** {@code MID1} opcode: clear the single entry {@code (owner_id, slot)}. */
+    public static final byte OP_CLEAR_SLOT = 2;
+    /** {@code MID1} opcode: insert or replace {@code (owner_id, slot)}. */
+    public static final byte OP_SET = 3;
+
+    /** {@code ItemDetails.flags} bit 0: explicit {@code CUSTOM_NAME} component present. */
+    public static final int FLAG_CUSTOM_NAME = 1;
+    /** {@code ItemDetails.flags} bit 1: {@code UNBREAKABLE} component present. */
+    public static final int FLAG_UNBREAKABLE = 2;
+    /** {@code ItemDetails.flags} bit 2: other patched components present or metadata truncated. */
+    public static final int FLAG_HAS_OTHER = 4;
+    /** {@code ItemDetails.flags} bit 3: {@code enchant_count} includes {@code STORED_ENCHANTMENTS}. */
+    public static final int FLAG_STORED_ENCHANTS = 8;
+    /** Bitmask of all defined {@code FLAG_*} bits. */
+    public static final int FLAG_MASK = 15;
+
+    /** Maximum enchantments encoded per stack ({@code 64}). */
+    public static final int MAX_ENCHANTMENTS = 64;
+    /** Maximum lore lines encoded per stack ({@code 64}). */
+    public static final int MAX_LORE_LINES = 64;
+    /** Maximum book pages encoded per stack ({@code 100}). */
+    public static final int MAX_BOOK_PAGES = 100;
+    /** Maximum UTF-8 bytes for display name or custom name ({@code 512}). */
+    public static final int MAX_NAME_BYTES = 512;
+    /** Maximum UTF-8 bytes for written book title ({@code 256}). */
+    public static final int MAX_TITLE_BYTES = 256;
+    /** Maximum UTF-8 bytes for written book author ({@code 256}). */
+    public static final int MAX_AUTHOR_BYTES = 256;
+    /** Maximum UTF-8 bytes for a single lore line ({@code 512}). */
+    public static final int MAX_LORE_LINE_BYTES = 512;
+    /** Maximum UTF-8 bytes for a single book page ({@code 1024}). */
+    public static final int MAX_BOOK_PAGE_BYTES = 1024;
+    /** Maximum combined UTF-8 text bytes across all text fields of one stack ({@code 32 KiB}). */
+    public static final int MAX_TOTAL_TEXT_BYTES = 32_768;
+    /** Hard upper bound on one {@code MID1} record ({@code 36 KiB}). */
+    public static final int MID1_MAX_RECORD_BYTES = 36_864;
+
+    private static final byte[] EMPTY_BYTES = new byte[0];
+
+    private ItemDetailsCodec() {}
+
+    /**
+     * Encodes a 20-byte {@code MID1} control record ({@link #OP_CLEAR_ALL},
+     * {@link #OP_CLEAR_OWNER}, or {@link #OP_CLEAR_SLOT}) at {@code dst[off..off+20]}.
+     *
+     * @return {@link #MID1_HEADER_BYTES} ({@code 20}), or {@code 0} when arguments are invalid
+     */
+    public static int encodeControl(byte[] dst, int off, byte op, long ownerId, int slot) {
+        if (dst == null || off < 0 || dst.length - off < MID1_HEADER_BYTES
+            || op < OP_CLEAR_ALL || op > OP_CLEAR_SLOT || slot < 0) {
+            return 0;
+        }
+        ComponentInternBridge.putI32Le(dst, off, MID1_MAGIC);
+        dst[off + 4] = MID1_VERSION;
+        dst[off + 5] = op;
+        ComponentInternBridge.putU16Le(dst, off + 6, 0);
+        ComponentInternBridge.putI64Le(dst, off + 8, ownerId);
+        ComponentInternBridge.putI32Le(dst, off + 16, slot);
+        return MID1_HEADER_BYTES;
+    }
+
+    /**
+     * Returns the largest byte offset {@code <= min(len, limit)} that does not split a
+     * multi-byte UTF-8 sequence in {@code buf[0..len)}.
+     */
+    public static int utf8FloorBoundary(byte[] buf, int len, int limit) {
+        if (buf == null || len <= 0 || limit <= 0) {
+            return 0;
+        }
+        int end = Math.min(len, buf.length);
+        if (limit >= end) {
+            return end;
+        }
+        int cut = limit;
+        // If buf[cut] is a continuation byte (10xxxxxx), step back to the sequence's lead byte.
+        while (cut > 0 && (buf[cut] & 0xC0) == 0x80) {
+            cut--;
+        }
+        return cut;
+    }
+
+    private static byte[] toBoundedUtf8(String s, int maxBytes, boolean[] truncated) {
+        if (s == null || s.isEmpty()) {
+            return EMPTY_BYTES;
+        }
+        if (maxBytes <= 0) {
+            truncated[0] = true;
+            return EMPTY_BYTES;
+        }
+        String src = s;
+        if (src.length() > maxBytes) {
+            int cut = maxBytes;
+            if (Character.isHighSurrogate(src.charAt(cut - 1))) {
+                cut--;
+            }
+            src = src.substring(0, cut);
+            truncated[0] = true;
+        }
+        byte[] raw = src.getBytes(StandardCharsets.UTF_8);
+        if (raw.length <= maxBytes) {
+            return raw;
+        }
+        truncated[0] = true;
+        int keep = utf8FloorBoundary(raw, raw.length, maxBytes);
+        if (keep == 0) {
+            return EMPTY_BYTES;
+        }
+        byte[] out = new byte[keep];
+        System.arraycopy(raw, 0, out, 0, keep);
+        return out;
+    }
+
+    /**
+     * Encodes one bounded {@code MID1_OP_SET} record into {@code dst} starting at offset {@code 0}.
+     *
+     * <p>Sets {@link #FLAG_HAS_OTHER} automatically whenever {@code alreadyTruncated} is
+     * {@code true} or any enchantment list, lore list, book page list, or UTF-8 text field is
+     * truncated to fit the {@code MID1} limits.
+     *
+     * @return exact number of bytes written, or {@code 0} if {@code dst} is null/too small or
+     *     {@code slot < 0}
+     */
+    public static int encodeSet(
+        byte[] dst,
+        long ownerId,
+        int slot,
+        int maxStack,
+        int damage,
+        int maxDamage,
+        int flags,
+        long potionHash,
+        long[] enchantHashes,
+        int[] enchantLevels,
+        int enchantCount,
+        String displayName,
+        String customName,
+        String bookTitle,
+        String bookAuthor,
+        List<String> lore,
+        List<String> pages,
+        boolean alreadyTruncated
+    ) {
+        if (dst == null || slot < 0 || dst.length < MID1_HEADER_BYTES + MID1_SET_FIXED_BYTES) {
+            return 0;
+        }
+        boolean[] trunc = new boolean[] { alreadyTruncated };
+        int rawEnch = Math.max(0, enchantCount);
+        if (enchantHashes == null || enchantLevels == null) {
+            if (rawEnch > 0) {
+                return 0;
+            }
+            rawEnch = 0;
+        } else {
+            rawEnch = Math.min(rawEnch, Math.min(enchantHashes.length, enchantLevels.length));
+        }
+        int ec = rawEnch;
+        if (ec > MAX_ENCHANTMENTS) {
+            ec = MAX_ENCHANTMENTS;
+            trunc[0] = true;
+        }
+
+        int rem = MAX_TOTAL_TEXT_BYTES;
+        byte[] dispBytes = toBoundedUtf8(displayName, Math.min(MAX_NAME_BYTES, rem), trunc);
+        rem -= dispBytes.length;
+        byte[] custBytes = toBoundedUtf8(customName, Math.min(MAX_NAME_BYTES, rem), trunc);
+        rem -= custBytes.length;
+        byte[] titleBytes = toBoundedUtf8(bookTitle, Math.min(MAX_TITLE_BYTES, rem), trunc);
+        rem -= titleBytes.length;
+        byte[] authBytes = toBoundedUtf8(bookAuthor, Math.min(MAX_AUTHOR_BYTES, rem), trunc);
+        rem -= authBytes.length;
+
+        int rawLore = lore != null ? lore.size() : 0;
+        int loreCap = Math.min(rawLore, MAX_LORE_LINES);
+        if (rawLore > MAX_LORE_LINES) {
+            trunc[0] = true;
+        }
+        byte[][] loreBytes = loreCap > 0 ? new byte[loreCap][] : null;
+        int lc = 0;
+        boolean budgetHit = false;
+        for (int i = 0; i < loreCap; i++) {
+            String line = lore.get(i);
+            if (line == null || line.isEmpty()) {
+                if (budgetHit) {
+                    trunc[0] = true;
+                    break;
+                }
+                loreBytes[lc++] = EMPTY_BYTES;
+                continue;
+            }
+            if (rem <= 0) {
+                trunc[0] = true;
+                budgetHit = true;
+                break;
+            }
+            int lineCap = Math.min(MAX_LORE_LINE_BYTES, rem);
+            boolean[] lineTrunc = new boolean[1];
+            byte[] encoded = toBoundedUtf8(line, lineCap, lineTrunc);
+            if (lineTrunc[0]) {
+                trunc[0] = true;
+                if (lineCap == rem && rem < MAX_LORE_LINE_BYTES) {
+                    budgetHit = true;
+                }
+            }
+            if (encoded.length == 0) {
+                budgetHit = true;
+                break;
+            }
+            loreBytes[lc++] = encoded;
+            rem -= encoded.length;
+            if (budgetHit) {
+                if (i + 1 < loreCap) {
+                    trunc[0] = true;
+                }
+                break;
+            }
+        }
+
+        int rawPages = pages != null ? pages.size() : 0;
+        int pageCap = Math.min(rawPages, MAX_BOOK_PAGES);
+        if (rawPages > MAX_BOOK_PAGES) {
+            trunc[0] = true;
+        }
+        byte[][] pageBytes = pageCap > 0 ? new byte[pageCap][] : null;
+        int pc = 0;
+        for (int i = 0; i < pageCap; i++) {
+            String page = pages.get(i);
+            if (page == null || page.isEmpty()) {
+                if (budgetHit) {
+                    trunc[0] = true;
+                    break;
+                }
+                pageBytes[pc++] = EMPTY_BYTES;
+                continue;
+            }
+            if (rem <= 0) {
+                trunc[0] = true;
+                budgetHit = true;
+                break;
+            }
+            int pCap = Math.min(MAX_BOOK_PAGE_BYTES, rem);
+            boolean[] pageTrunc = new boolean[1];
+            byte[] encoded = toBoundedUtf8(page, pCap, pageTrunc);
+            if (pageTrunc[0]) {
+                trunc[0] = true;
+                if (pCap == rem && rem < MAX_BOOK_PAGE_BYTES) {
+                    budgetHit = true;
+                }
+            }
+            if (encoded.length == 0) {
+                budgetHit = true;
+                break;
+            }
+            pageBytes[pc++] = encoded;
+            rem -= encoded.length;
+            if (budgetHit) {
+                if (i + 1 < pageCap) {
+                    trunc[0] = true;
+                }
+                break;
+            }
+        }
+
+        int totalText = MAX_TOTAL_TEXT_BYTES - rem;
+        int total = MID1_HEADER_BYTES
+            + MID1_SET_FIXED_BYTES
+            + ec * MID1_ENCHANT_BYTES
+            + (lc + pc) * 2
+            + totalText;
+        if (total > MID1_MAX_RECORD_BYTES || total > dst.length) {
+            return 0;
+        }
+
+        int cleanFlags = flags & FLAG_MASK;
+        if (trunc[0]) {
+            cleanFlags |= FLAG_HAS_OTHER;
+        }
+        int cleanMaxStack = Math.max(0, maxStack);
+        int cleanMaxDamage = Math.max(0, maxDamage);
+        int cleanDamage = cleanMaxDamage > 0 ? Math.max(0, Math.min(damage, cleanMaxDamage)) : 0;
+
+        ComponentInternBridge.putI32Le(dst, 0, MID1_MAGIC);
+        dst[4] = MID1_VERSION;
+        dst[5] = OP_SET;
+        ComponentInternBridge.putU16Le(dst, 6, 0);
+        ComponentInternBridge.putI64Le(dst, 8, ownerId);
+        ComponentInternBridge.putI32Le(dst, 16, slot);
+
+        int p = MID1_HEADER_BYTES;
+        ComponentInternBridge.putI32Le(dst, p, cleanMaxStack);
+        ComponentInternBridge.putI32Le(dst, p + 4, cleanDamage);
+        ComponentInternBridge.putI32Le(dst, p + 8, cleanMaxDamage);
+        ComponentInternBridge.putI32Le(dst, p + 12, cleanFlags);
+        ComponentInternBridge.putI64Le(dst, p + 16, potionHash);
+        ComponentInternBridge.putU16Le(dst, p + 24, ec);
+        ComponentInternBridge.putU16Le(dst, p + 26, lc);
+        ComponentInternBridge.putU16Le(dst, p + 28, pc);
+        ComponentInternBridge.putU16Le(dst, p + 30, dispBytes.length);
+        ComponentInternBridge.putU16Le(dst, p + 32, custBytes.length);
+        ComponentInternBridge.putU16Le(dst, p + 34, titleBytes.length);
+        ComponentInternBridge.putU16Le(dst, p + 36, authBytes.length);
+        ComponentInternBridge.putU16Le(dst, p + 38, 0);
+
+        int cur = p + MID1_SET_FIXED_BYTES;
+        for (int i = 0; i < ec; i++) {
+            ComponentInternBridge.putI64Le(dst, cur, enchantHashes[i]);
+            ComponentInternBridge.putI32Le(dst, cur + 8, Math.max(0, enchantLevels[i]));
+            cur += MID1_ENCHANT_BYTES;
+        }
+        for (int i = 0; i < lc; i++) {
+            ComponentInternBridge.putU16Le(dst, cur, loreBytes[i].length);
+            cur += 2;
+        }
+        for (int i = 0; i < pc; i++) {
+            ComponentInternBridge.putU16Le(dst, cur, pageBytes[i].length);
+            cur += 2;
+        }
+        cur = copyInto(dst, cur, dispBytes);
+        cur = copyInto(dst, cur, custBytes);
+        cur = copyInto(dst, cur, titleBytes);
+        cur = copyInto(dst, cur, authBytes);
+        for (int i = 0; i < lc; i++) {
+            cur = copyInto(dst, cur, loreBytes[i]);
+        }
+        for (int i = 0; i < pc; i++) {
+            cur = copyInto(dst, cur, pageBytes[i]);
+        }
+        return cur;
+    }
+
+    private static int copyInto(byte[] dst, int off, byte[] src) {
+        if (src.length > 0) {
+            System.arraycopy(src, 0, dst, off, src.length);
+        }
+        return off + src.length;
+    }
+}

@@ -731,6 +731,7 @@ pub fn rt_sync_live_world_from_cached_frame(
     let inv_updated: bool = if b.world_borrowed {
         let _ok: bool = world_mirror.sync_frame_scalars(mut b.world_mirror, core.frame.bytes)
         let _em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let _pid: u32 = rt_sync_player_item_details_from_bridge(mut b)
         rt_inv_sync_into_bridge(core.frame.bytes, mut b.inv, mut b.world_mirror.players)
     } else {
         let _ok: bool = world_mirror.sync_frame_scalars(mut core.world_mirror, core.frame.bytes)
