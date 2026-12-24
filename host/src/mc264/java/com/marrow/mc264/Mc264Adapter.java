@@ -228,6 +228,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile com.marrow.mc264.bloodstream.BloodstreamEngine bloodstream;
     private volatile Mc264LodRenderer lodRenderer;
     private volatile Mc264Atmosphere atmosphere;
+    private volatile Mc264CameraOps cameraOps;
     private final MarrowOpenAlAudio audio;
     private final Mc264StackSerializer stackSerializer;
     private static final int PATCH_META_CACHE_MAX = 2048;
@@ -5816,6 +5817,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.flushInputToHostFrame();
         ad.ensureBloodstream();
         ad.ensureAtmosphere();
+        ad.ensureCameraOps();
         if (!ad.runtime.isInitialized() && ad.runtime.backend().isBound()) {
             ad.runtime.init(0L);
             if (ad.runtime.isInitialized()) {
@@ -7015,6 +7017,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (atmo != null) {
             atmo.reset(ad.client);
         }
+        Mc264CameraOps camOps = ad.cameraOps;
+        if (camOps != null) {
+            camOps.reset(mc != null ? mc : ad.client, ad.runtime);
+        }
         Mc264LodRenderer lod = ad.lodRenderer;
         if (lod != null) {
             lod.onWorldChanged(ad.runtime);
@@ -7091,6 +7097,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
         ad.audio.shutdown();
+        ad.closeCameraOps(mc);
         ad.closeAtmosphere();
         ad.closeLodRenderer();
         ad.closeBloodstream();
@@ -7106,6 +7113,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public static void onCameraExtract(CameraRenderState state) {
         Mc264Adapter ad = active;
         if (ad != null) {
+            Mc264CameraOps camOps = ad.cameraOps;
+            if (camOps != null) {
+                camOps.onCameraExtract(state);
+            }
             ad.worldBridge.applyCameraOffset(state);
         }
     }
@@ -7133,8 +7144,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.audio.syncBeforeHooks(ad.client);
                 ad.syncLodBeforeHooks();
                 ad.worldBridge.syncCamera(ad.client, ad.runtime.renderFrameSync());
+                Mc264CameraOps camOps = ad.cameraOps;
+                if (camOps != null) {
+                    camOps.syncBeforeHooks(ad.client, ad.runtime);
+                }
             }
             int fbFlags = ad.runtime.onFrameBegin(ad.client);
+            Mc264CameraOps camOpsAfter = ad.cameraOps;
+            if (camOpsAfter != null) {
+                camOpsAfter.applySmoothCamera(ad.client);
+            }
             if ((fbFlags & (HostAbi.OUT_UNGRAB_CURSOR | HostAbi.OUT_GRAB_CURSOR)) != 0) {
                 ad.syncCursorGrab(ad.client, fbFlags);
             } else if (ad.drawerCursorOwned) {
@@ -7189,6 +7208,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     ) {
         Mc264Adapter ad = active;
         if (ad != null) {
+            Mc264CameraOps camOps = ad.cameraOps;
+            if (camOps != null) {
+                camOps.applyProjectionScale(ad.runtime.renderFrameSync(), proj);
+            }
             Mc264LodRenderer lod = ad.lodRenderer;
             if (lod != null) {
                 lod.captureProjectionMatrix(proj);
@@ -7314,6 +7337,65 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (at != null) {
             at.reset(null);
         }
+    }
+
+    private Mc264CameraOps ensureCameraOps() {
+        Mc264CameraOps co = this.cameraOps;
+        if (co == null) {
+            synchronized (this) {
+                co = this.cameraOps;
+                if (co == null) {
+                    Mc264CameraOps created = new Mc264CameraOps();
+                    if (this.worldBridge != null) {
+                        this.worldBridge.setCameraSink(bb -> created.applyResourcePacket(bb, this.client, this.runtime));
+                    }
+                    this.cameraOps = created;
+                    co = created;
+                }
+            }
+        }
+        return co;
+    }
+
+    private void closeCameraOps(Minecraft mc) {
+        if (worldBridge != null) {
+            worldBridge.setCameraSink(null);
+        }
+        Mc264CameraOps co = this.cameraOps;
+        this.cameraOps = null;
+        if (co != null) {
+            co.reset(mc != null ? mc : this.client, this.runtime);
+        }
+    }
+
+    /** Returns the active XY projection scale applied for {@code Gpu.set_fov} ({@code 1.0f} when neutral). */
+    static float activeProjectionScale() {
+        Mc264Adapter ad = active;
+        Mc264CameraOps co = ad != null ? ad.cameraOps : null;
+        return co != null ? co.lastProjScale() : 1.0f;
+    }
+
+    /** Redirects {@code Camera.createCullFrustum}'s {@code Math.max(fov, optionFov)} for zoom-out FOV scales. */
+    public static float onCameraCullFov(float camFov, float optionFov) {
+        Mc264Adapter ad = active;
+        if (ad == null || ad.runtime.isDedicatedServer()) {
+            return Math.max(camFov, optionFov);
+        }
+        return Mc264CameraOps.computeCullFov(camFov, optionFov, ad.runtime.renderFrameSync().getFovScale());
+    }
+
+    /** Head veto on {@code GameRenderer.renderItemInHand} for {@code Gpu.set_hand_hidden}. */
+    public static boolean shouldHideFirstPersonHand() {
+        Mc264Adapter ad = active;
+        Mc264CameraOps co = ad != null ? ad.cameraOps : null;
+        return co != null && co.isHandHidden();
+    }
+
+    /** Head veto on {@code LevelRenderer.submitBlockOutline} for {@code Gpu.set_block_outline_hidden}. */
+    public static boolean shouldSuppressBlockOutline() {
+        Mc264Adapter ad = active;
+        Mc264CameraOps co = ad != null ? ad.cameraOps : null;
+        return co != null && co.isBlockOutlineHidden();
     }
 
     /** Redirects {@code Camera.update}'s {@code Math.max(rd * 64, cloudRange * 16)} for {@code Gpu.set_far_plane}. */
@@ -7485,7 +7567,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Vec3 eye = camera.pos;
             lightPass.draw(length / LightPass.LIGHT_BYTES, client.gameRenderer.mainRenderTarget(), client.level, eye,
                 (float) (packedCamX - eye.x), (float) (packedCamY - eye.y), (float) (packedCamZ - eye.z),
-                camera.viewRotationMatrix, projection, camera.projectionMatrix.m11(),
+                camera.viewRotationMatrix, projection, camera.projectionMatrix.m11() * activeProjectionScale(),
                 (Util.getMillis() % 3_600_000L) * 0.001f);
         } catch (RuntimeException e) {
             // A mod's lights must not take the game down: release GPU state, go on without them, and say so once.
@@ -8769,6 +8851,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264Atmosphere atmo = ad.atmosphere;
             if (atmo != null) {
                 atmo.reset(ad.client);
+            }
+            Mc264CameraOps camOps = ad.cameraOps;
+            if (camOps != null) {
+                camOps.reset(mc != null ? mc : ad.client, ad.runtime);
             }
             Mc264LodRenderer lod = ad.lodRenderer;
             if (lod != null) {

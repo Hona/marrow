@@ -1,0 +1,429 @@
+namespace marrow
+
+// Camera state snapshot, FOV-scale helpers, cinematic smooth-camera override,
+// first-person hand visibility, and vanilla block-outline suppression:
+// `Gpu.set_fov`, `Gpu.camera_state`, `Gpu.set_smooth_camera_override`,
+// `Gpu.set_hand_hidden`, and `Gpu.set_block_outline_hidden`.
+
+/// Minimum multiplicative FOV scale applied by the host (`0.01`, matches `RenderFrameSync.MIN_FOV_SCALE`).
+pub const FOV_SCALE_MIN: f32 = 0.01f32
+/// Maximum multiplicative FOV scale applied by the host (`4.0`, matches `RenderFrameSync.MAX_FOV_SCALE`).
+pub const FOV_SCALE_MAX: f32 = 4.0f32
+
+/// `CameraState.camera_type`: first-person perspective (`CameraType.FIRST_PERSON`).
+pub const CAMERA_TYPE_FIRST_PERSON: u8 = 0u8
+/// `CameraState.camera_type`: third-person rear perspective (`CameraType.THIRD_PERSON_BACK`).
+pub const CAMERA_TYPE_THIRD_PERSON_BACK: u8 = 1u8
+/// `CameraState.camera_type`: third-person front perspective (`CameraType.THIRD_PERSON_FRONT`).
+pub const CAMERA_TYPE_THIRD_PERSON_FRONT: u8 = 2u8
+
+/// `CameraState.flags` bit 0: effective `Options.smoothCamera` is currently enabled.
+pub const CAMERA_FLAG_SMOOTH: u8 = 1u8 << 0u8
+/// `CameraState.flags` bit 1: saved user `Options.smoothCamera` value prior to mod override.
+pub const CAMERA_FLAG_USER_SMOOTH: u8 = 1u8 << 1u8
+/// `CameraState.flags` bit 2: Minecraft's main `Camera` is initialized.
+pub const CAMERA_FLAG_INITIALIZED: u8 = 1u8 << 2u8
+/// `CameraState.flags` bit 3: camera is in panoramic mode (for example title screen).
+pub const CAMERA_FLAG_PANORAMIC: u8 = 1u8 << 3u8
+/// `CameraState.flags` bit 4: camera is detached from the camera entity (`Camera.isDetached`).
+pub const CAMERA_FLAG_DETACHED: u8 = 1u8 << 4u8
+/// `CameraState.flags` bit 5: a client world and local player are currently active.
+pub const CAMERA_FLAG_IN_WORLD: u8 = 1u8 << 5u8
+/// Bitmask of all recognized `CameraState.flags` bits.
+pub const CAMERA_FLAG_VALID_MASK: u8 =
+    CAMERA_FLAG_SMOOTH
+    | CAMERA_FLAG_USER_SMOOTH
+    | CAMERA_FLAG_INITIALIZED
+    | CAMERA_FLAG_PANORAMIC
+    | CAMERA_FLAG_DETACHED
+    | CAMERA_FLAG_IN_WORLD
+
+/// `Gpu.set_smooth_camera_override` mode: clear the calling mod's override and restore the user's setting.
+pub const SMOOTH_CAMERA_INHERIT: u8 = 0u8
+/// `Gpu.set_smooth_camera_override` mode: force `Options.smoothCamera = true` while active.
+pub const SMOOTH_CAMERA_FORCE_ON: u8 = 1u8
+/// `Gpu.set_smooth_camera_override` mode: force `Options.smoothCamera = false` while active.
+pub const SMOOTH_CAMERA_FORCE_OFF: u8 = 2u8
+
+/// Exact little-endian wire byte size of `CameraState` (`16` bytes).
+pub const CAMERA_STATE_WIRE_BYTES: u64 = 16u64
+
+priv const CAM_DEG_TO_RAD_F64: f64 = 0.017453292519943295f64
+priv const CAM_RAD_TO_DEG_F64: f64 = 57.29577951308232f64
+
+/// Live unscaled camera FOV, perspective, and cinematic smooth-camera snapshot returned by `Gpu.camera_state`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct CameraState {
+    /// Live unscaled vertical world FOV in degrees (`Camera.getFov()`, `0.0` when uninitialized).
+    pub fov_deg: f32
+    /// Configured vertical FOV option in degrees (`Options.fov().get()`, for example `70.0`).
+    pub option_fov_deg: f32
+    /// Unscaled 3D HUD / viewmodel vertical FOV in degrees (`CameraRenderState.hudFov`).
+    pub hud_fov_deg: f32
+    /// Active perspective (`CAMERA_TYPE_FIRST_PERSON`, `CAMERA_TYPE_THIRD_PERSON_BACK`, or `CAMERA_TYPE_THIRD_PERSON_FRONT`).
+    pub camera_type: u8
+    /// Bitmask of `CAMERA_FLAG_*` state bits.
+    pub flags: u8
+    /// Reserved padding (always `0`).
+    pub pad: u16
+}
+
+/// Returns a zeroed, uninitialized `CameraState`.
+@budget(max_heap_allocs: 0)
+pub fn camera_state_empty() -> CameraState {
+    CameraState {
+        fov_deg: 0.0f32,
+        option_fov_deg: 0.0f32,
+        hud_fov_deg: 0.0f32,
+        camera_type: CAMERA_TYPE_FIRST_PERSON,
+        flags: 0u8,
+        pad: 0u16,
+    }
+}
+
+/// Returns the default `SimHost` `CameraState` (`70.0` deg FOV, first-person, initialized, in-world).
+@budget(max_heap_allocs: 0)
+pub fn camera_state_default_sim() -> CameraState {
+    CameraState {
+        fov_deg: 70.0f32,
+        option_fov_deg: 70.0f32,
+        hud_fov_deg: 70.0f32,
+        camera_type: CAMERA_TYPE_FIRST_PERSON,
+        flags: CAMERA_FLAG_INITIALIZED | CAMERA_FLAG_IN_WORLD,
+        pad: 0u16,
+    }
+}
+
+/// Returns `true` when `scale` is finite and strictly positive for `Gpu.set_fov`.
+@budget(max_heap_allocs: 0)
+pub fn fov_scale_valid(scale: f32) -> bool {
+    std.f32.is_finite(scale) && scale > 0.0f32
+}
+
+/// Clamps a valid `Gpu.set_fov` multiplier into `[FOV_SCALE_MIN, FOV_SCALE_MAX]`.
+/// Returns `1.0` when `scale` is non-finite or non-positive.
+@budget(max_heap_allocs: 0)
+pub fn fov_scale_clamp(scale: f32) -> f32 {
+    if !fov_scale_valid(scale) {
+        return 1.0f32
+    }
+    if scale < FOV_SCALE_MIN {
+        FOV_SCALE_MIN
+    } else if scale > FOV_SCALE_MAX {
+        FOV_SCALE_MAX
+    } else {
+        scale
+    }
+}
+
+/// Converts an optical/tangent-space projection scale (`tan_scale`, such as `0.23` for `1 / 0.23`
+/// focal-length zoom where `proj.scale(1 / tan_scale, 1 / tan_scale, 1)`) into the canonical
+/// linear-degree multiplier expected by `Gpu.set_fov` for `base_fov_deg`.
+/// Returns `1.0` when either argument is non-finite or non-positive.
+@budget(max_heap_allocs: 0)
+pub fn fov_scale_for_tangent(base_fov_deg: f32, tan_scale: f32) -> f32 {
+    if !std.f32.is_finite(base_fov_deg) || base_fov_deg <= 0.0f32 || !fov_scale_valid(tan_scale) {
+        return 1.0f32
+    }
+    let base: f64 = if base_fov_deg < 1.0f32 {
+        1.0f64
+    } else if base_fov_deg > 179.0f32 {
+        179.0f64
+    } else {
+        base_fov_deg.to_f64()
+    }
+    let half_tan: f64 = std.f64.tan(base * 0.5f64 * CAM_DEG_TO_RAD_F64) * tan_scale.to_f64()
+    let eff: f64 = 2.0f64 * std.f64.atan(half_tan) * CAM_RAD_TO_DEG_F64
+    let eff_clamped: f64 = if eff < 1.0f64 { 1.0f64 } else if eff > 179.0f64 { 179.0f64 } else { eff }
+    fov_scale_clamp((eff_clamped / base).to_f32())
+}
+
+/// Returns `true` when `mode` is a valid `SMOOTH_CAMERA_*` constant (`0..=2`).
+@budget(max_heap_allocs: 0)
+pub fn smooth_camera_mode_valid(mode: u8) -> bool {
+    mode <= SMOOTH_CAMERA_FORCE_OFF
+}
+
+/// Computes the effective `Options.smoothCamera` boolean from the user's setting and composed override `mode`.
+@budget(max_heap_allocs: 0)
+pub fn effective_smooth_camera(user_smooth: bool, mode: u8) -> bool {
+    if mode == SMOOTH_CAMERA_FORCE_ON {
+        true
+    } else if mode == SMOOTH_CAMERA_FORCE_OFF {
+        false
+    } else {
+        user_smooth
+    }
+}
+
+/// Encodes `st` into `out[0..16]` in little-endian layout. Returns `false` if `out.len() < 16`.
+@budget(max_heap_allocs: 0)
+pub fn encode_camera_state(mut out: [u8], st: CameraState) -> bool {
+    if out.len() < CAMERA_STATE_WIRE_BYTES {
+        return false
+    }
+    let fov: f32 = if std.f32.is_finite(st.fov_deg) && st.fov_deg >= 0.0f32 { st.fov_deg } else { 0.0f32 }
+    let opt: f32 = if std.f32.is_finite(st.option_fov_deg) && st.option_fov_deg >= 0.0f32 { st.option_fov_deg } else { 0.0f32 }
+    let hud: f32 = if std.f32.is_finite(st.hud_fov_deg) && st.hud_fov_deg >= 0.0f32 { st.hud_fov_deg } else { 0.0f32 }
+    let ct: u8 = if st.camera_type <= CAMERA_TYPE_THIRD_PERSON_FRONT { st.camera_type } else { CAMERA_TYPE_FIRST_PERSON }
+    wire.put_f32_le(mut out, 0u64, fov)
+    wire.put_f32_le(mut out, 4u64, opt)
+    wire.put_f32_le(mut out, 8u64, hud)
+    out[12u64] = ct
+    out[13u64] = st.flags & CAMERA_FLAG_VALID_MASK
+    wire.put_u16_le(mut out, 14u64, 0u16)
+    true
+}
+
+/// Decodes a 16-byte little-endian `CameraState` record. Rejects wrong lengths, non-finite/negative
+/// FOV values, or unknown `camera_type` values (`> 2`).
+@budget(max_heap_allocs: 0)
+pub fn decode_camera_state(src: [u8]) -> Option<CameraState> {
+    if src.len() != CAMERA_STATE_WIRE_BYTES {
+        return .None
+    }
+    let fov: f32 = wire.get_f32_le(src, 0u64)
+    let opt: f32 = wire.get_f32_le(src, 4u64)
+    let hud: f32 = wire.get_f32_le(src, 8u64)
+    if !std.f32.is_finite(fov) || fov < 0.0f32
+        || !std.f32.is_finite(opt) || opt < 0.0f32
+        || !std.f32.is_finite(hud) || hud < 0.0f32
+    {
+        return .None
+    }
+    let ct: u8 = src[12u64]
+    if ct > CAMERA_TYPE_THIRD_PERSON_FRONT {
+        return .None
+    }
+    .Some(CameraState {
+        fov_deg: fov,
+        option_fov_deg: opt,
+        hud_fov_deg: hud,
+        camera_type: ct,
+        flags: src[13u64] & CAMERA_FLAG_VALID_MASK,
+        pad: 0u16,
+    })
+}
+
+/// Per-slot camera override accumulator shared by `SimHost` and the live runtime.
+pub struct SimCameraCtrl {
+    /// Active non-unit `(mod_slot, fov_scale)` overrides (multiplied together).
+    pub fov_scales: Vec<(u32, f32)>
+    /// Active non-inherit `(mod_slot, mode)` smooth-camera overrides in update order (last wins).
+    pub smooth_modes: Vec<(u32, u8)>
+    /// 256-bit mask of mod slots requesting hidden first-person hands.
+    pub hand_hidden_slots: [u64; 4]
+    /// 256-bit mask of mod slots requesting vanilla block-outline suppression.
+    pub outline_hidden_slots: [u64; 4]
+}
+
+/// Creates an empty `SimCameraCtrl` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn sim_camera_ctrl_new() -> SimCameraCtrl {
+    SimCameraCtrl {
+        fov_scales: Vec.new<(u32, f32)>(),
+        smooth_modes: Vec.new<(u32, u8)>(),
+        hand_hidden_slots: [0u64; 4],
+        outline_hidden_slots: [0u64; 4],
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cam_mask_any(m: [u64; 4]) -> bool {
+    m[0u64] != 0u64 || m[1u64] != 0u64 || m[2u64] != 0u64 || m[3u64] != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cam_mask_set(mut m: [u64; 4], slot: u32, on: bool) {
+    if slot >= 256u32 {
+        return
+    }
+    let w: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    if on {
+        m[w] = m[w] | bit
+    } else {
+        m[w] = m[w] & (std.u64.MAX ^ bit)
+    }
+}
+
+/// Computes the composed multiplicative FOV scale across all active slots in `c` (clamped to `[FOV_SCALE_MIN, FOV_SCALE_MAX]`).
+@budget(max_heap_allocs: 0)
+pub fn sim_camera_ctrl_fov(c: SimCameraCtrl) -> f32 {
+    if c.fov_scales.is_empty() {
+        return 1.0f32
+    }
+    let prod: f64 = 1.0f64
+    let i: u64 = 0u64
+    while i < c.fov_scales.len() {
+        let v: f32 = c.fov_scales[i].1
+        if fov_scale_valid(v) {
+            prod = prod * v.to_f64()
+        }
+        i += 1u64
+    }
+    if !std.f64.is_finite(prod) || prod <= 0.0f64 {
+        return FOV_SCALE_MIN
+    }
+    let lo: f64 = FOV_SCALE_MIN.to_f64()
+    let hi: f64 = FOV_SCALE_MAX.to_f64()
+    if prod < lo { FOV_SCALE_MIN } else if prod > hi { FOV_SCALE_MAX } else { prod.to_f32() }
+}
+
+/// Computes the composed smooth-camera override mode (`SMOOTH_CAMERA_*`) across active slots in `c`.
+@budget(max_heap_allocs: 0)
+pub fn sim_camera_ctrl_smooth(c: SimCameraCtrl) -> u8 {
+    let n: u64 = c.smooth_modes.len()
+    if n == 0u64 { SMOOTH_CAMERA_INHERIT } else { c.smooth_modes[n - 1u64].1 }
+}
+
+/// Returns `true` when any active slot in `c` requests hiding the first-person hand.
+@budget(max_heap_allocs: 0)
+pub fn sim_camera_ctrl_hand_hidden(c: SimCameraCtrl) -> bool {
+    cam_mask_any(c.hand_hidden_slots)
+}
+
+/// Returns `true` when any active slot in `c` requests suppressing the vanilla block selection outline.
+@budget(max_heap_allocs: 0)
+pub fn sim_camera_ctrl_outline_hidden(c: SimCameraCtrl) -> bool {
+    cam_mask_any(c.outline_hidden_slots)
+}
+
+/// Updates `slot`'s FOV scale in `c`. Rejects non-finite or non-positive values without mutating `c`.
+pub fn sim_camera_ctrl_set_fov(mut c: SimCameraCtrl, slot: u32, scale: f32) -> bool {
+    if slot >= 256u32 || !fov_scale_valid(scale) {
+        return false
+    }
+    let clamped: f32 = fov_scale_clamp(scale)
+    let is_unit: bool = clamped.to_bits() == 1.0f32.to_bits()
+    let i: u64 = 0u64
+    while i < c.fov_scales.len() {
+        if c.fov_scales[i].0 == slot {
+            if is_unit {
+                let _: Option<(u32, f32)> = try { .Some(c.fov_scales.swap_remove(i)?) } catch { NotFound { .. } => .None }
+            } else {
+                c.fov_scales[i] = (slot, clamped)
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if !is_unit {
+        c.fov_scales.push((slot, clamped))
+    }
+    true
+}
+
+priv fn cam_remove_smooth_slot(mut c: SimCameraCtrl, slot: u32) -> bool {
+    let i: u64 = 0u64
+    while i < c.smooth_modes.len() {
+        if c.smooth_modes[i].0 == slot {
+            let k: u64 = i
+            let last: u64 = c.smooth_modes.len() - 1u64
+            while k < last {
+                c.smooth_modes[k] = c.smooth_modes[k + 1u64]
+                k += 1u64
+            }
+            let _: Option<(u32, u8)> = try { .Some(c.smooth_modes.pop()?) } catch { NotFound { .. } => .None }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Updates `slot`'s smooth-camera override mode in `c`. Rejects `mode > 2` without mutating `c`.
+pub fn sim_camera_ctrl_set_smooth(mut c: SimCameraCtrl, slot: u32, mode: u8) -> bool {
+    if slot >= 256u32 || !smooth_camera_mode_valid(mode) {
+        return false
+    }
+    let _removed: bool = cam_remove_smooth_slot(mut c, slot)
+    if mode != SMOOTH_CAMERA_INHERIT {
+        c.smooth_modes.push((slot, mode))
+    }
+    true
+}
+
+/// Updates `slot`'s first-person hand-hidden flag in `c`.
+@budget(max_heap_allocs: 0)
+pub fn sim_camera_ctrl_set_hand_hidden(mut c: SimCameraCtrl, slot: u32, hidden: bool) -> bool {
+    if slot >= 256u32 {
+        return false
+    }
+    cam_mask_set(mut c.hand_hidden_slots, slot, hidden)
+    true
+}
+
+/// Updates `slot`'s vanilla block-outline-hidden flag in `c`.
+@budget(max_heap_allocs: 0)
+pub fn sim_camera_ctrl_set_outline_hidden(mut c: SimCameraCtrl, slot: u32, hidden: bool) -> bool {
+    if slot >= 256u32 {
+        return false
+    }
+    cam_mask_set(mut c.outline_hidden_slots, slot, hidden)
+    true
+}
+
+/// Clears all camera overrides owned by `slot` in `c`. Returns `true` if any entry was removed.
+pub fn sim_camera_ctrl_clear_slot(mut c: SimCameraCtrl, slot: u32) -> bool {
+    if slot >= 256u32 {
+        return false
+    }
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < c.fov_scales.len() {
+        if c.fov_scales[i].0 == slot {
+            let _: Option<(u32, f32)> = try { .Some(c.fov_scales.swap_remove(i)?) } catch { NotFound { .. } => .None }
+            changed = true
+            break
+        }
+        i += 1u64
+    }
+    if cam_remove_smooth_slot(mut c, slot) {
+        changed = true
+    }
+    let w: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    if (c.hand_hidden_slots[w] & bit) != 0u64 {
+        c.hand_hidden_slots[w] = c.hand_hidden_slots[w] & (std.u64.MAX ^ bit)
+        changed = true
+    }
+    if (c.outline_hidden_slots[w] & bit) != 0u64 {
+        c.outline_hidden_slots[w] = c.outline_hidden_slots[w] & (std.u64.MAX ^ bit)
+        changed = true
+    }
+    changed
+}
+
+/// Clears all camera overrides across every slot in `c`.
+@budget(max_heap_allocs: 0)
+pub fn sim_camera_ctrl_clear_all(mut c: SimCameraCtrl) {
+    c.fov_scales.clear()
+    c.smooth_modes.clear()
+    c.hand_hidden_slots = [0u64; 4]
+    c.outline_hidden_slots = [0u64; 4]
+}
+
+/// Clears all `SimHost` camera overrides owned by `slot` and recomputes the composed `SimState` fields.
+pub fn sim_camera_clear_slot(mut st: SimState, slot: u32) {
+    if sim_camera_ctrl_clear_slot(mut st.cam_ctrl, slot) {
+        st.fov_scale = sim_camera_ctrl_fov(st.cam_ctrl)
+        st.smooth_camera_override = sim_camera_ctrl_smooth(st.cam_ctrl)
+        st.hand_hidden = sim_camera_ctrl_hand_hidden(st.cam_ctrl)
+        st.block_outline_hidden = sim_camera_ctrl_outline_hidden(st.cam_ctrl)
+    }
+}
+
+/// Returns `st.camera_state` with `CAMERA_FLAG_USER_SMOOTH` and `CAMERA_FLAG_SMOOTH` synchronized
+/// from `st.user_smooth_camera` and `st.smooth_camera_override`.
+@budget(max_heap_allocs: 0)
+pub fn sim_camera_state_snapshot(st: SimState) -> CameraState {
+    let out: CameraState = st.camera_state
+    let base: u8 = out.flags & (CAMERA_FLAG_VALID_MASK ^ (CAMERA_FLAG_SMOOTH | CAMERA_FLAG_USER_SMOOTH))
+    let u: u8 = if st.user_smooth_camera { CAMERA_FLAG_USER_SMOOTH } else { 0u8 }
+    let e: u8 = if effective_smooth_camera(st.user_smooth_camera, st.smooth_camera_override) { CAMERA_FLAG_SMOOTH } else { 0u8 }
+    out.flags = base | u | e
+    out.pad = 0u16
+    out
+}

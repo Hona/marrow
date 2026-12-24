@@ -1,0 +1,171 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn cam_t_roundtrip_zero_alloc(st: CameraState) -> Option<CameraState> {
+    let buf: [u8; 16] = [0u8; 16]
+    if !encode_camera_state(mut buf, st) {
+        return .None
+    }
+    decode_camera_state(buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cam_t_tangent_zero_alloc(base: f32, ts: f32) -> f32 {
+    fov_scale_for_tangent(base, ts)
+}
+
+test "camera_state codec roundtrip and validation are zero-alloc" {
+    let st: CameraState = CameraState {
+        fov_deg: 82.5f32,
+        option_fov_deg: 70.0f32,
+        hud_fov_deg: 70.0f32,
+        camera_type: CAMERA_TYPE_THIRD_PERSON_FRONT,
+        flags: CAMERA_FLAG_SMOOTH | CAMERA_FLAG_USER_SMOOTH | CAMERA_FLAG_INITIALIZED | CAMERA_FLAG_DETACHED | CAMERA_FLAG_IN_WORLD,
+        pad: 0u16,
+    }
+    assert cam_t_roundtrip_zero_alloc(st) == .Some(st)
+
+    let short_buf: [u8; 15] = [0u8; 15]
+    assert !encode_camera_state(mut short_buf, st)
+    assert decode_camera_state(short_buf).is_none()
+
+    let long_buf: [u8; 17] = [0u8; 17]
+    assert decode_camera_state(long_buf).is_none()
+
+    let bad: [u8; 16] = [0u8; 16]
+    assert encode_camera_state(mut bad, st)
+    bad[12u64] = 3u8
+    assert decode_camera_state(bad).is_none()
+
+    bad[12u64] = 0u8
+    bad[13u64] = 0xFFu8
+    let .Some(masked) = decode_camera_state(bad) else { assert false; return }
+    assert masked.flags == CAMERA_FLAG_VALID_MASK
+    assert masked.pad == 0u16
+
+    // Reject NaN, Inf, and negative FOV fields.
+    wire.put_u32_le(mut bad, 0u64, 0x7FC0_0000u32)
+    assert decode_camera_state(bad).is_none()
+    wire.put_f32_le(mut bad, 0u64, 70.0f32)
+    wire.put_u32_le(mut bad, 4u64, 0x7F80_0000u32)
+    assert decode_camera_state(bad).is_none()
+    wire.put_f32_le(mut bad, 4u64, 70.0f32)
+    wire.put_f32_le(mut bad, 8u64, -1.0f32)
+    assert decode_camera_state(bad).is_none()
+}
+
+test "fov_scale_for_tangent matches optical projection zoom across FOVs" {
+    let s70: f32 = cam_t_tangent_zero_alloc(70.0f32, 0.23f32)
+    assert std.f32.abs(70.0f32 * s70 - 18.2976f32) < 0.01f32
+    let s90: f32 = cam_t_tangent_zero_alloc(90.0f32, 0.23f32)
+    assert std.f32.abs(90.0f32 * s90 - 25.9055f32) < 0.01f32
+    let s110: f32 = cam_t_tangent_zero_alloc(110.0f32, 0.23f32)
+    assert std.f32.abs(110.0f32 * s110 - 36.3680f32) < 0.01f32
+    let s135: f32 = cam_t_tangent_zero_alloc(135.0f32, 0.23f32)
+    assert std.f32.abs(135.0f32 * s135 - 58.0841f32) < 0.01f32
+
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let inf: f32 = std.f32.from_bits(0x7F80_0000u32)
+    assert !fov_scale_valid(nan)
+    assert !fov_scale_valid(inf)
+    assert !fov_scale_valid(0.0f32)
+    assert !fov_scale_valid(-0.5f32)
+    assert fov_scale_valid(0.01f32)
+    assert fov_scale_clamp(0.001f32) == FOV_SCALE_MIN
+    assert fov_scale_clamp(99.0f32) == FOV_SCALE_MAX
+    assert fov_scale_clamp(nan) == 1.0f32
+    assert fov_scale_for_tangent(nan, 0.23f32) == 1.0f32
+    assert fov_scale_for_tangent(70.0f32, 0.0f32) == 1.0f32
+}
+
+test "SimHost camera controls compose per slot, reject invalid input, and clear cleanly" {
+    let sh = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move sh)
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let inf: f32 = std.f32.from_bits(0x7F80_0000u32)
+
+    provide { SimHost(sh) } {
+        let init: CameraState = Gpu.camera_state()
+        assert init.fov_deg == 70.0f32
+        assert init.option_fov_deg == 70.0f32
+        assert init.hud_fov_deg == 70.0f32
+        assert init.camera_type == CAMERA_TYPE_FIRST_PERSON
+        assert init.flags == (CAMERA_FLAG_INITIALIZED | CAMERA_FLAG_IN_WORLD)
+
+        // Slot 0 sets FOV, smooth camera, hand hidden, and outline hidden.
+        Gpu.set_fov(0.5f32)
+        Gpu.set_fov(nan)
+        Gpu.set_fov(inf)
+        Gpu.set_fov(0.0f32)
+        Gpu.set_fov(-2.0f32)
+        assert !Gpu.set_smooth_camera_override(3u8)
+        assert Gpu.set_smooth_camera_override(SMOOTH_CAMERA_FORCE_ON)
+        assert Gpu.set_hand_hidden(true)
+        assert Gpu.set_block_outline_hidden(true)
+        let after0: CameraState = Gpu.camera_state()
+        assert (after0.flags & CAMERA_FLAG_SMOOTH) != 0u8
+        assert (after0.flags & CAMERA_FLAG_USER_SMOOTH) == 0u8
+    }
+
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert st.fov_scale == 0.5f32
+        assert st.smooth_camera_override == SMOOTH_CAMERA_FORCE_ON
+        assert st.hand_hidden
+        assert st.block_outline_hidden
+        st.active_mod_slot = 2u16
+        st.user_smooth_camera = true
+    })
+
+    // Slot 2 composes multiplicatively on FOV and OR on hand/outline, last-writer on smooth.
+    provide { SimHost(sh) } {
+        Gpu.set_fov(0.5f32)
+        assert Gpu.set_smooth_camera_override(SMOOTH_CAMERA_FORCE_OFF)
+        assert Gpu.set_hand_hidden(true)
+        let cs: CameraState = Gpu.camera_state()
+        assert (cs.flags & CAMERA_FLAG_USER_SMOOTH) != 0u8
+        assert (cs.flags & CAMERA_FLAG_SMOOTH) == 0u8
+    }
+
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert std.f32.abs(st.fov_scale - 0.25f32) < 1.0e-6f32
+        assert st.hand_hidden
+        assert st.block_outline_hidden
+        // Clearing slot 2 restores slot 0's overrides.
+        sim_camera_clear_slot(mut st, 2u32)
+        assert st.fov_scale == 0.5f32
+        assert st.smooth_camera_override == SMOOTH_CAMERA_FORCE_ON
+        assert st.hand_hidden
+        assert st.block_outline_hidden
+        // Clearing slot 0 restores neutral defaults and preserves user_smooth_camera = true.
+        sim_camera_clear_slot(mut st, 0u32)
+        assert st.fov_scale == 1.0f32
+        assert st.smooth_camera_override == SMOOTH_CAMERA_INHERIT
+        assert !st.hand_hidden
+        assert !st.block_outline_hidden
+    })
+
+    provide { SimHost(sh) } {
+        let end_cs: CameraState = Gpu.camera_state()
+        assert (end_cs.flags & CAMERA_FLAG_USER_SMOOTH) != 0u8
+        assert (end_cs.flags & CAMERA_FLAG_SMOOTH) != 0u8
+    }
+}
+
+test "SDK batch3d exports MESH_FLAG_*, BEAM_NO_DEPTH, pack_mesh_light, and GPU_MAT_VFX_XRAY" {
+    assert MESH_FLAG_SKINNED == 1u16
+    assert MESH_FLAG_BILLBOARD == 2u16
+    assert MESH_FLAG_BILLBOARD_Y == 4u16
+    assert MESH_FLAG_CUTOUT == 8u16
+    assert MESH_FLAG_UNSHADED == 16u16
+    assert MESH_FLAG_TRANSLUCENT == 32u16
+    assert MESH_FLAG_PREMULTIPLIED == 64u16
+    assert MESH_FLAG_WORLD_LIT == 128u16
+    assert BEAM_NO_DEPTH == 8u16
+    assert pack_mesh_light(0u8) == 0u8
+    assert pack_mesh_light(13u8) == 208u8
+    assert pack_mesh_light(15u8) == 240u8
+    assert pack_mesh_light(255u8) == 240u8
+    assert GPU_MAT_VFX_XRAY == 0x4000_000Bu32
+    let vfx: SimGpuVfxState = SimGpuVfxState.new()
+    assert SimGpuVfxState.material_is_valid(vfx, GPU_MAT_VFX_XRAY)
+}

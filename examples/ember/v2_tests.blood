@@ -4988,6 +4988,10 @@ priv layer V2tCountingGpu(
     fn rendered_sections(origin_cx: i32, origin_cz: i32, sx: u32, sz: u32, mut out: [u64]) -> marrow.RenderedSectionsMeta {
         provide { marrow.SimHost(s) } { marrow.Gpu.rendered_sections(origin_cx, origin_cz, sx, sz, mut out) }
     }
+    fn camera_state() -> marrow.CameraState { provide { marrow.SimHost(s) } { marrow.Gpu.camera_state() } }
+    fn set_smooth_camera_override(mode: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_smooth_camera_override(mode) } }
+    fn set_hand_hidden(hidden: bool) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_hand_hidden(hidden) } }
+    fn set_block_outline_hidden(hidden: bool) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_block_outline_hidden(hidden) } }
 }
 
 @budget(max_heap_allocs: 0)

@@ -163,6 +163,8 @@ pub struct LodBridgeState {
     pub seam_sent_active: bool
     /// `true` when `MLD1_OP_SEAM_SUBSCRIBE` must be flushed onto `marrow.lod_cmd_ring`.
     pub pending_seam_sync: bool
+    /// Per-slot camera/FOV/smooth-camera/hand/outline overrides and `MGM1_OP_CAMERA_STATE` mirror.
+    pub cam: CameraBridgeState
 }
 
 /// Creates an empty `LodBridgeState` with zero heap allocations.
@@ -200,6 +202,7 @@ pub fn rt_lod_state_new() -> LodBridgeState {
         seam_query_slots: [0u64; 4],
         seam_sent_active: false,
         pending_seam_sync: false,
+        cam: rt_cam_state_new(),
     }
 }
 
@@ -411,6 +414,7 @@ pub fn rt_gpu_meta_apply_record(mut st: LodBridgeState, src: [u8]) -> bool {
             st.pending_clear_slots = [0u64; 4]
             st.local_touched = false
             atmo_drop_all_local(mut st, false)
+            rt_cam_drop_all_local(mut st.cam, false)
         }
         if epoch != 0u32 {
             st.world_epoch = epoch
@@ -442,6 +446,9 @@ pub fn rt_gpu_meta_apply_record(mut st: LodBridgeState, src: [u8]) -> bool {
         st.sections_meta = meta
         st.has_sections_meta = true
         return true
+    }
+    if op == MGM1_OP_CAMERA_STATE {
+        return rt_cam_apply_mgm1(mut st.cam, src)
     }
     false
 }
@@ -670,6 +677,9 @@ pub fn rt_drain_gpu_meta_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC } {
             "corrupt header or record framing in marrow.gpu_meta_ring",
         )
     }
+    if b.lod.cam.pending_fov_frame {
+        rt_cam_sync_fov_to_bridge(mut b)
+    }
     applied
 }
 
@@ -697,6 +707,7 @@ pub fn rt_lod_clear_slot(mut b: HostBridge, slot: u32) -> u32 {
         lod_mark_pending_clear_slot(mut b.lod, slot)
     }
     atmo_drop_slot_local(mut b.lod, slot)
+    rt_cam_clear_slot(mut b, slot)
     removed
 }
 
@@ -729,12 +740,13 @@ pub fn rt_lod_clear_all(mut b: HostBridge, emit_host_clear: bool) {
         b.lod.local_touched = false
     }
     atmo_drop_all_local(mut b.lod, emit_host_clear)
+    rt_cam_clear_all(mut b, emit_host_clear)
 }
 
 /// Flushes any pending `MLD1_OP_CLEAR_ALL` / `MLD1_OP_CLEAR_MOD` records onto `marrow.lod_cmd_ring`.
 /// Returns the number of records pushed.
 pub fn rt_flush_pending_lod(mut b: HostBridge) -> u64 needs { sys.SysC } {
-    let pushed: u64 = rt_flush_pending_atmo(mut b)
+    let pushed: u64 = rt_flush_pending_atmo(mut b) + rt_flush_pending_cam(mut b)
     if !lod_has_pending_clears(b.lod) && !b.lod.pending_seam_sync {
         return pushed
     }

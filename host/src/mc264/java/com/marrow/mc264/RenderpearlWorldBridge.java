@@ -178,6 +178,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_FOG_OVERRIDE = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_FOG_OVERRIDE;
     /** {@code CMD_MRHI_RESOURCE} sub-op: composed cloud-range override ({@code 16} B). */
     public static final int RES_CLOUD_RANGE = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_CLOUD_RANGE;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: composed camera view-control override ({@code 16} B). */
+    public static final int RES_CAMERA_CTRL = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_CAMERA_CTRL;
     private static final int MAX_MOD_LIGHTS = 16;
     private static final ValueLayout.OfShort I16_LE = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final ValueLayout.OfInt I32_LE = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
@@ -230,6 +232,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private double lastCamX, lastCamY, lastCamZ;
     private volatile java.util.function.Consumer<ByteBuffer> bloodstreamStateSink;
     private volatile java.util.function.Consumer<ByteBuffer> atmosphereSink;
+    private volatile java.util.function.Consumer<ByteBuffer> cameraSink;
+    private float worldSkyDarken;
+    private float worldAmbientFloor;
+    private float worldNightVision;
+    private float worldBrightness;
     private volatile java.util.function.Consumer<ByteBuffer> bloodstreamZipSink;
     private GpuBuffer bonesUbo;
     private int ringSlot;
@@ -288,6 +295,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     /** Installs the immediate sink for {@link #RES_FAR_PLANE}, {@link #RES_FOG_OVERRIDE}, and {@link #RES_CLOUD_RANGE}. */
     public void setAtmosphereSink(java.util.function.Consumer<ByteBuffer> sink) {
         this.atmosphereSink = sink;
+    }
+
+    /** Installs the immediate sink for {@link #RES_CAMERA_CTRL}. */
+    public void setCameraSink(java.util.function.Consumer<ByteBuffer> sink) {
+        this.cameraSink = sink;
     }
 
     /** Installs the immediate sink for {@link #RES_BLOODSTREAM_ZIP} ({@code BSZN} v1) packets. */
@@ -744,6 +756,14 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 markArenaConsumed(record);
                 return;
             }
+            if (subAtmo == RES_CAMERA_CTRL) {
+                java.util.function.Consumer<ByteBuffer> sink = this.cameraSink;
+                if (sink != null) {
+                    sink.accept(bbAtmo);
+                }
+                markArenaConsumed(record);
+                return;
+            }
         }
         if (rlen >= 24L && rlen <= Integer.MAX_VALUE) {
             ByteBuffer bb0 = record.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
@@ -997,6 +1017,10 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                         viewProjScratch.scaleLocal(inv, inv, 1.0f);
                     }
                 }
+                float fovProjScale = Mc264CameraOps.computeProjScale(rfs.getFovDeg(), rfs.getFovScale());
+                if (Float.floatToIntBits(fovProjScale) != Float.floatToIntBits(1.0f)) {
+                    viewProjScratch.scaleLocal(fovProjScale, fovProjScale, 1.0f);
+                }
                 viewProjScratch.get(mat16Scratch);
                 rfs.setViewProj(mat16Scratch);
             }
@@ -1033,6 +1057,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             if (!sawLightsWriteThisFrame) modLightsCount = 0;
             return 0;
         }
+        syncWorldLightEnv(mc);
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
         // Defer encoder.submit() to Minecraft.renderFrame() so world-post does not stall the GPU pipeline.
         return flushQueue(pendingStreams, device, color, rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime, false, false, true);
@@ -1295,6 +1320,40 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         return renderPassLayout(new GpuTextureView[] { mainColorView }, mainColorView != null ? 1 : 0, mainDepthView);
     }
 
+    private void syncWorldLightEnv(Minecraft mc) {
+        float skyDark = 0.0f;
+        float amb = 0.0f;
+        float nv = 0.0f;
+        float br = 0.0f;
+        if (mc != null && mc.gameRenderer != null && mc.gameRenderer.gameRenderState() != null) {
+            net.minecraft.client.renderer.state.LightmapRenderState lm =
+                mc.gameRenderer.gameRenderState().lightmapRenderState;
+            if (lm != null) {
+                if (Float.isFinite(lm.skyFactor)) {
+                    skyDark = 1.0f - Math.max(0.0f, Math.min(1.0f, lm.skyFactor));
+                }
+                if (lm.ambientColor != null) {
+                    float m = Math.max(lm.ambientColor.x(), Math.max(lm.ambientColor.y(), lm.ambientColor.z()));
+                    if (Float.isFinite(m)) amb = Math.max(0.0f, Math.min(1.0f, m));
+                }
+                if (Float.isFinite(lm.nightVisionEffectIntensity)) {
+                    nv = Math.max(0.0f, Math.min(1.0f, lm.nightVisionEffectIntensity));
+                }
+                if (Float.isFinite(lm.brightness)) {
+                    br = Math.max(0.0f, Math.min(1.0f, lm.brightness));
+                }
+            }
+        }
+        if (mc != null && mc.level != null && mc.level.dimensionType() != null) {
+            float da = mc.level.dimensionType().ambientLight();
+            if (Float.isFinite(da) && da > amb) amb = Math.min(1.0f, da);
+        }
+        this.worldSkyDarken = skyDark;
+        this.worldAmbientFloor = amb;
+        this.worldNightVision = nv;
+        this.worldBrightness = br;
+    }
+
     private void writeFrameUbo(CommandEncoder encoder, int width, int height, RenderFrameSync rfs) {
         frameUboScratch.clear();
         if (rfs != null) {
@@ -1322,8 +1381,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             frameUboScratch.putFloat(0.0f);
             for (int i = 0; i < 4; i++) frameUboScratch.putFloat(0.0f);
         }
-        // Final 16-byte pad (bytes 112..128).
-        frameUboScratch.putLong(0L).putLong(0L);
+        // Final 16-byte world-light env lane (bytes 112..128; defaults to 0 = full daylight for v32 MESH_FLAG_WORLD_LIT).
+        frameUboScratch.putFloat(worldSkyDarken);
+        frameUboScratch.putFloat(worldAmbientFloor);
+        frameUboScratch.putFloat(worldNightVision);
+        frameUboScratch.putFloat(worldBrightness);
         frameUboScratch.flip();
         encoder.writeToBuffer(frameUboRing[ringSlot].slice(), frameUboScratch);
     }

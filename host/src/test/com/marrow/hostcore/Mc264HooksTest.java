@@ -5879,6 +5879,23 @@ public final class Mc264HooksTest {
                         check(inv.contains(Mc264Hooks.ADAPTER + ".onCameraDepthFar")
                             && !inv.contains("java/lang/Math.max"),
                             "patched 26.4.1 Camera.update redirects Math.max -> onCameraDepthFar: " + inv);
+                        Set<String> cullInv = methodInvokes(patched, "createCullFrustum",
+                            "()Lnet/minecraft/client/renderer/culling/Frustum;");
+                        check(cullInv.contains(Mc264Hooks.ADAPTER + ".onCameraCullFov")
+                            && !cullInv.contains("java/lang/Math.max"),
+                            "patched 26.4.1 Camera.createCullFrustum redirects Math.max -> onCameraCullFov: " + cullInv);
+                    }
+                    if (Mc264Hooks.CLS_GAME_RENDERER.equals(internal)) {
+                        Set<String> handInv = methodInvokes(patched, "renderItemInHand",
+                            "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V");
+                        check(handInv.contains(Mc264Hooks.ADAPTER + ".shouldHideFirstPersonHand"),
+                            "patched 26.4.1 GameRenderer.renderItemInHand vetoes via shouldHideFirstPersonHand: " + handInv);
+                    }
+                    if (Mc264Hooks.CLS_LEVEL_RENDERER.equals(internal)) {
+                        Set<String> outInv = methodInvokes(patched, "submitBlockOutline",
+                            "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V");
+                        check(outInv.contains(Mc264Hooks.ADAPTER + ".shouldSuppressBlockOutline"),
+                            "patched 26.4.1 LevelRenderer.submitBlockOutline vetoes via shouldSuppressBlockOutline: " + outInv);
                     }
                     if (Mc264Hooks.CLS_FOG_RENDERER.equals(internal)) {
                         Set<String> inv = methodInvokes(patched, "updateBuffer", Mc264Hooks.DESC_FOG_UPDATE_BUFFER);
@@ -6418,6 +6435,12 @@ public final class Mc264HooksTest {
                 "Mc264Adapter exports public static onLodRenderTranslucentOit" + Mc264Hooks.DESC_LOD_RENDER_OIT);
             check(adapterExported.contains("onCameraDepthFar(FF)F"),
                 "Mc264Adapter exports public static onCameraDepthFar(FF)F");
+            check(adapterExported.contains("onCameraCullFov(FF)F"),
+                "Mc264Adapter exports public static onCameraCullFov(FF)F");
+            check(adapterExported.contains("shouldHideFirstPersonHand()Z"),
+                "Mc264Adapter exports public static shouldHideFirstPersonHand()Z");
+            check(adapterExported.contains("shouldSuppressBlockOutline()Z"),
+                "Mc264Adapter exports public static shouldSuppressBlockOutline()Z");
             check(adapterExported.contains("onFogUpdateBuffer" + Mc264Hooks.DESC_FOG_UPDATE_BUFFER),
                 "Mc264Adapter exports public static onFogUpdateBuffer" + Mc264Hooks.DESC_FOG_UPDATE_BUFFER);
             testMc264AdapterRegistrationContract(adapterClass, am);

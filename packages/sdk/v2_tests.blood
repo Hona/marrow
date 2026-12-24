@@ -1408,6 +1408,10 @@ priv layer MinimalGpuV2Compat: Gpu {
     fn set_fog_override(_ov: FogOverride) -> bool { false }
     fn set_cloud_range(_chunks: u32) -> bool { false }
     fn rendered_sections(_origin_cx: i32, _origin_cz: i32, _sx: u32, _sz: u32, mut _out: [u64]) -> RenderedSectionsMeta { rendered_sections_meta_empty() }
+    fn camera_state() -> CameraState { camera_state_empty() }
+    fn set_smooth_camera_override(_mode: u8) -> bool { false }
+    fn set_hand_hidden(_hidden: bool) -> bool { false }
+    fn set_block_outline_hidden(_hidden: bool) -> bool { false }
 }
 
 priv fn v2t_demo_palette_atlas_rgba8() -> [u8; 32] {
@@ -4109,7 +4113,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 292u32
+    assert SDK_OP_COUNT == 296u32
+    assert is_compatible_sdk_schema_hash(0x5FFF3E4893EE68DAu64)
     assert is_compatible_sdk_schema_hash(0x657578531C4C576Au64)
     assert is_compatible_sdk_schema_hash(0x3D717BA9B4839787u64)
     assert is_compatible_sdk_schema_hash(0x4E4334C41CCFC5A3u64)

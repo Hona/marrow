@@ -11,6 +11,8 @@ pub const GPU_MAT_VFX_ADDITIVE: u32 = 7u32
 pub const GPU_MAT_V32_OPAQUE: u32 = 8u32
 /// Built-in material handle: 24 B depth-biased alpha-blended decal (matches `rhi.MRHI_HANDLE_PIPE_DECAL_ALPHA`).
 pub const GPU_MAT_DECAL_ALPHA: u32 = 9u32
+/// Built-in material handle: 24 B `RibbonVertex` depth-always alpha-blended X-Ray VFX (matches `rhi.MRHI_HANDLE_PIPE_VFX_XRAY`).
+pub const GPU_MAT_VFX_XRAY: u32 = 0x4000_000Bu32
 /// First handle ID allocated for custom mod materials and post passes (matches `rhi.MRHI_FIRST_USER_HANDLE`).
 pub const GPU_MAT_FIRST_USER: u32 = 16u32
 
@@ -321,7 +323,7 @@ pub fn SimGpuVfxState.add_impulse(mut s: SimGpuVfxState, trauma: f32, fov_kick: 
 
 /// Returns `true` when `mat_id` is a valid built-in VFX/decal material or a registered custom material.
 pub fn SimGpuVfxState.material_is_valid(s: SimGpuVfxState, mat_id: u32) -> bool {
-    if mat_id == GPU_MAT_VFX_ALPHA || mat_id == GPU_MAT_VFX_ADDITIVE || mat_id == GPU_MAT_DECAL_ALPHA {
+    if mat_id == GPU_MAT_VFX_ALPHA || mat_id == GPU_MAT_VFX_ADDITIVE || mat_id == GPU_MAT_DECAL_ALPHA || mat_id == GPU_MAT_VFX_XRAY {
         return true
     }
     let i: u64 = 0u64

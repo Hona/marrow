@@ -10,7 +10,7 @@ layout(set = 0, binding = 0, std140) uniform FrameUbo {
     vec4 camPosFov;
     vec4 viewportTimePt;
     vec4 camRotRd;
-    vec4 pad;
+    vec4 pad; // x = skyDarken (1 - skyFactor), y = ambientFloor, z = nightVision, w = brightness (0 = default)
 } u0;
 
 // 256 row-major 3x4 bone matrices (3 vec4 rows per bone = 768 vec4 = 12,288 B).
@@ -24,7 +24,7 @@ layout(push_constant) uniform Push {
     mat4 model;     // camera-relative translation in column 3 (f64-subtracted on CPU)
     vec4 tint;      // unpacked RGBA8 instance tint
     vec4 uvRect;    // normalized [u0, v0, u1, v1] atlas sub-rectangle
-    uvec4 flagsPad; // x = effective MESH_FLAG_* bitmask (mesh upload | instance meta[2])
+    uvec4 flagsPad; // x = effective MESH_FLAG_* bitmask, y = packed light_mat[0..3] (blk, sky, em, ao)
 } pc;
 
 layout(location = 0) out vec2 vUv;
@@ -32,6 +32,7 @@ layout(location = 1) out vec3 vNormal;
 layout(location = 2) out vec4 vTint;
 layout(location = 3) out vec3 vWorldRel;
 layout(location = 4) flat out uint vFlags;
+layout(location = 5) flat out vec4 vWorldLight; // rgb = world light * ao, a = Q3.5 emissive boost
 
 vec3 octDecode(vec2 e) {
     vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
@@ -52,6 +53,34 @@ vec3 applyBoneDir(uint b, vec3 d) {
     return vec3(dot(u2.rows[i].xyz, d), dot(u2.rows[i + 1u].xyz, d), dot(u2.rows[i + 2u].xyz, d));
 }
 
+float mcLightCurve(float level) {
+    return level / (4.0 - 3.0 * level);
+}
+
+vec4 evalWorldLight(uint packedLm, vec4 env) {
+    float blk = clamp(float(packedLm & 255u) / 240.0, 0.0, 1.0);
+    float sky = clamp(float((packedLm >> 8u) & 255u) / 240.0, 0.0, 1.0);
+    float em = float((packedLm >> 16u) & 255u) / 32.0;
+    float ao = float((packedLm >> 24u) & 255u) / 255.0;
+    float skyFactor = 1.0 - clamp(env.x, 0.0, 1.0);
+    float ambient = max(0.05, clamp(env.y, 0.0, 1.0));
+    float nightVis = clamp(env.z, 0.0, 1.0);
+    float brightness = clamp(env.w, 0.0, 1.0);
+    float blkB = mcLightCurve(blk);
+    float skyB = mcLightCurve(sky) * skyFactor;
+    float para = (2.0 * blk - 1.0) * (2.0 * blk - 1.0);
+    vec3 blkCol = mix(vec3(1.0, 0.82, 0.62), vec3(1.0), 0.9 * para);
+    vec3 col = vec3(max(ambient, nightVis)) + vec3(0.95, 0.97, 1.0) * skyB + blkCol * blkB;
+    col = clamp(col, 0.0, 1.0);
+    float maxC = max(max(col.r, col.g), col.b);
+    if (maxC > 1.0e-4 && brightness > 0.0) {
+        float inv = 1.0 - maxC;
+        float scaled = 1.0 - inv * inv * inv * inv;
+        col = mix(col, col * (scaled / maxC), brightness);
+    }
+    return vec4(col * ao, em);
+}
+
 void main() {
     vec4 lp = vec4(inPos, 1.0);
     vec3 ln = octDecode(inOctNormTan.xy);
@@ -70,4 +99,6 @@ void main() {
     vUv = mix(pc.uvRect.xy, pc.uvRect.zw, inUv);
     vTint = pc.tint;
     vFlags = pc.flagsPad.x;
+    // MESH_FLAG_WORLD_LIT = 1 << 7 (128): modulate by instance light_mat[0..3] and FrameUbo sky/ambient.
+    vWorldLight = ((pc.flagsPad.x & 128u) != 0u) ? evalWorldLight(pc.flagsPad.y, u0.pad) : vec4(1.0, 1.0, 1.0, 0.0);
 }

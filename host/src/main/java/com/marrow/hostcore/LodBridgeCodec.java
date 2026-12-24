@@ -33,6 +33,8 @@ public final class LodBridgeCodec {
     public static final int MGM1_OP_ATMOSPHERE_INFO = 2;
     /** {@code MGM1} opcode: compiled-section seam-mask epoch and metadata ({@code 36} bytes). */
     public static final int MGM1_OP_RENDERED_SECTIONS_EPOCH = 3;
+    /** {@code MGM1} opcode: live unscaled {@code CameraState} snapshot ({@code 24} bytes). */
+    public static final int MGM1_OP_CAMERA_STATE = 4;
 
     /** Four-byte little-endian magic {@code "MRS2"} ({@code 0x3253524D}); distinct from {@code MRS1} redstone. */
     public static final int MRS2_MAGIC = 0x3253_524D;
@@ -67,6 +69,41 @@ public final class LodBridgeCodec {
     public static final int MRHI_RES_FOG_OVERRIDE = 23;
     /** {@code CMD_MRHI_RESOURCE} sub-op: composed cloud-range override ({@code 16} bytes). */
     public static final int MRHI_RES_CLOUD_RANGE = 24;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: composed camera view-control override ({@code 16} bytes). */
+    public static final int MRHI_RES_CAMERA_CTRL = 25;
+    /** Exact byte size of {@link #MRHI_RES_CAMERA_CTRL}. */
+    public static final int MRHI_RES_CAMERA_CTRL_BYTES = 16;
+
+    /** {@link #MRHI_RES_CAMERA_CTRL} flag: hide first-person hands and held items. */
+    public static final int CAM_CTRL_FLAG_HAND_HIDDEN = 1;
+    /** {@link #MRHI_RES_CAMERA_CTRL} flag: suppress vanilla single-block selection outline. */
+    public static final int CAM_CTRL_FLAG_OUTLINE_HIDDEN = 2;
+    /** {@link #MRHI_RES_CAMERA_CTRL} flag: apply {@code fovScale} at offset {@code 12}. */
+    public static final int CAM_CTRL_FLAG_APPLY_FOV = 4;
+    /** Bitmask of all recognized {@link #MRHI_RES_CAMERA_CTRL} flags. */
+    public static final int CAM_CTRL_FLAG_VALID_MASK =
+        CAM_CTRL_FLAG_HAND_HIDDEN | CAM_CTRL_FLAG_OUTLINE_HIDDEN | CAM_CTRL_FLAG_APPLY_FOV;
+
+    /** {@code CameraState.camera_type} codes. */
+    public static final int CAMERA_TYPE_FIRST_PERSON = 0;
+    public static final int CAMERA_TYPE_THIRD_PERSON_BACK = 1;
+    public static final int CAMERA_TYPE_THIRD_PERSON_FRONT = 2;
+
+    /** {@code CameraState.flags} bits. */
+    public static final int CAMERA_FLAG_SMOOTH = 1;
+    public static final int CAMERA_FLAG_USER_SMOOTH = 2;
+    public static final int CAMERA_FLAG_INITIALIZED = 4;
+    public static final int CAMERA_FLAG_PANORAMIC = 8;
+    public static final int CAMERA_FLAG_DETACHED = 16;
+    public static final int CAMERA_FLAG_IN_WORLD = 32;
+    public static final int CAMERA_FLAG_VALID_MASK =
+        CAMERA_FLAG_SMOOTH | CAMERA_FLAG_USER_SMOOTH | CAMERA_FLAG_INITIALIZED
+            | CAMERA_FLAG_PANORAMIC | CAMERA_FLAG_DETACHED | CAMERA_FLAG_IN_WORLD;
+
+    /** {@code Gpu.set_smooth_camera_override} modes. */
+    public static final int SMOOTH_CAMERA_INHERIT = 0;
+    public static final int SMOOTH_CAMERA_FORCE_ON = 1;
+    public static final int SMOOTH_CAMERA_FORCE_OFF = 2;
     /** Exact byte size of {@link #MRHI_RES_FAR_PLANE} and {@link #MRHI_RES_CLOUD_RANGE}. */
     public static final int MRHI_RES_ATMO_SCALAR_BYTES = 16;
     /** Exact byte size of {@link #MRHI_RES_FOG_OVERRIDE} ({@code 8 B} hdr + {@code 48 B} {@code FogOverride}). */
@@ -180,6 +217,10 @@ public final class LodBridgeCodec {
     public static final int RENDERED_SECTIONS_META_WIRE_BYTES = 28;
     /** Exact byte size of {@link #MGM1_OP_RENDERED_SECTIONS_EPOCH} ({@code 8 + 28}). */
     public static final int MGM1_RENDERED_SECTIONS_EPOCH_BYTES = MGM1_HEADER_BYTES + RENDERED_SECTIONS_META_WIRE_BYTES;
+    /** Wire byte size of {@code CameraState}. */
+    public static final int CAMERA_STATE_WIRE_BYTES = 16;
+    /** Exact byte size of {@link #MGM1_OP_CAMERA_STATE} ({@code 8 + 16}). */
+    public static final int MGM1_CAMERA_STATE_BYTES = MGM1_HEADER_BYTES + CAMERA_STATE_WIRE_BYTES;
 
     /** Default per-frame LOD vertex upload budget ({@code 16 MiB}). */
     public static final int DEFAULT_UPLOAD_BUDGET_BYTES = 16 * 1024 * 1024;
@@ -689,6 +730,114 @@ public final class LodBridgeCodec {
         putShortLE(dst, p + 24, Math.max(0, Math.min(MRS2_MAX_RADIUS, radius)));
         putShortLE(dst, p + 26, 0);
         return MGM1_RENDERED_SECTIONS_EPOCH_BYTES;
+    }
+
+    /** Decoded {@link #MGM1_OP_CAMERA_STATE} snapshot. */
+    public record CameraStateSnapshot(
+        float fovDeg, float optionFovDeg, float hudFovDeg, int cameraType, int flags
+    ) {}
+
+    /** Decoded {@link #MRHI_RES_CAMERA_CTRL} payload. */
+    public record CameraCtrlSpec(
+        int smoothMode, boolean handHidden, boolean blockOutlineHidden, boolean applyFov, float fovScale
+    ) {}
+
+    /** Encodes a 24-byte {@link #MGM1_OP_CAMERA_STATE} record, returning {@code 24} or {@code -1}. */
+    public static int encodeCameraState(
+        byte[] dst, int off,
+        float fovDeg, float optionFovDeg, float hudFovDeg, int cameraType, int flags
+    ) {
+        if (dst == null || off < 0 || off > dst.length - MGM1_CAMERA_STATE_BYTES) {
+            return -1;
+        }
+        float safeFov = (Float.isFinite(fovDeg) && fovDeg >= 0.0f) ? fovDeg : 0.0f;
+        float safeOpt = (Float.isFinite(optionFovDeg) && optionFovDeg >= 0.0f) ? optionFovDeg : 0.0f;
+        float safeHud = (Float.isFinite(hudFovDeg) && hudFovDeg >= 0.0f) ? hudFovDeg : 0.0f;
+        int safeType = (cameraType >= 0 && cameraType <= CAMERA_TYPE_THIRD_PERSON_FRONT)
+            ? cameraType : CAMERA_TYPE_FIRST_PERSON;
+        putIntLE(dst, off, MGM1_MAGIC);
+        putIntLE(dst, off + 4, MGM1_OP_CAMERA_STATE);
+        int p = off + MGM1_HEADER_BYTES;
+        putIntLE(dst, p, Float.floatToRawIntBits(safeFov));
+        putIntLE(dst, p + 4, Float.floatToRawIntBits(safeOpt));
+        putIntLE(dst, p + 8, Float.floatToRawIntBits(safeHud));
+        dst[p + 12] = (byte) safeType;
+        dst[p + 13] = (byte) (flags & CAMERA_FLAG_VALID_MASK);
+        putShortLE(dst, p + 14, 0);
+        return MGM1_CAMERA_STATE_BYTES;
+    }
+
+    /** Decodes a 24-byte {@link #MGM1_OP_CAMERA_STATE} record, or {@code null} if invalid. */
+    public static CameraStateSnapshot decodeCameraState(byte[] src, int off, int len) {
+        if (src == null || off < 0 || len != MGM1_CAMERA_STATE_BYTES || off > src.length - len) {
+            return null;
+        }
+        if (getIntLE(src, off) != MGM1_MAGIC || getIntLE(src, off + 4) != MGM1_OP_CAMERA_STATE) {
+            return null;
+        }
+        int p = off + MGM1_HEADER_BYTES;
+        float fov = Float.intBitsToFloat(getIntLE(src, p));
+        float opt = Float.intBitsToFloat(getIntLE(src, p + 4));
+        float hud = Float.intBitsToFloat(getIntLE(src, p + 8));
+        int ct = src[p + 12] & 0xFF;
+        if (!Float.isFinite(fov) || fov < 0.0f || !Float.isFinite(opt) || opt < 0.0f
+            || !Float.isFinite(hud) || hud < 0.0f || ct > CAMERA_TYPE_THIRD_PERSON_FRONT) {
+            return null;
+        }
+        return new CameraStateSnapshot(fov, opt, hud, ct, src[p + 13] & CAMERA_FLAG_VALID_MASK);
+    }
+
+    /** Encodes a 16-byte {@link #MRHI_RES_CAMERA_CTRL} payload, returning {@code 16} or {@code -1}. */
+    public static int encodeCameraCtrl(
+        byte[] dst, int off,
+        int smoothMode, boolean handHidden, boolean blockOutlineHidden, boolean applyFov, float fovScale
+    ) {
+        if (dst == null || off < 0 || off > dst.length - MRHI_RES_CAMERA_CTRL_BYTES
+            || smoothMode < 0 || smoothMode > SMOOTH_CAMERA_FORCE_OFF) {
+            return -1;
+        }
+        if (applyFov && (!Float.isFinite(fovScale) || fovScale <= 0.0f)) {
+            return -1;
+        }
+        int flags = (handHidden ? CAM_CTRL_FLAG_HAND_HIDDEN : 0)
+            | (blockOutlineHidden ? CAM_CTRL_FLAG_OUTLINE_HIDDEN : 0)
+            | (applyFov ? CAM_CTRL_FLAG_APPLY_FOV : 0);
+        float fs = (Float.isFinite(fovScale) && fovScale > 0.0f) ? fovScale : 1.0f;
+        putIntLE(dst, off, MRHI_RES_CAMERA_CTRL);
+        putIntLE(dst, off + 4, flags);
+        putIntLE(dst, off + 8, smoothMode);
+        putIntLE(dst, off + 12, Float.floatToRawIntBits(fs));
+        return MRHI_RES_CAMERA_CTRL_BYTES;
+    }
+
+    /** Decodes a 16-byte {@link #MRHI_RES_CAMERA_CTRL} payload, or {@code null} if invalid. */
+    public static CameraCtrlSpec decodeCameraCtrl(byte[] src, int off, int len) {
+        if (src == null || off < 0 || len != MRHI_RES_CAMERA_CTRL_BYTES || off > src.length - len) {
+            return null;
+        }
+        if (getIntLE(src, off) != MRHI_RES_CAMERA_CTRL) {
+            return null;
+        }
+        int flags = getIntLE(src, off + 4);
+        if ((flags & ~CAM_CTRL_FLAG_VALID_MASK) != 0) {
+            return null;
+        }
+        int sm = getIntLE(src, off + 8);
+        if (sm < 0 || sm > SMOOTH_CAMERA_FORCE_OFF) {
+            return null;
+        }
+        boolean applyFov = (flags & CAM_CTRL_FLAG_APPLY_FOV) != 0;
+        float fs = Float.intBitsToFloat(getIntLE(src, off + 12));
+        if (applyFov && (!Float.isFinite(fs) || fs <= 0.0f)) {
+            return null;
+        }
+        return new CameraCtrlSpec(
+            sm,
+            (flags & CAM_CTRL_FLAG_HAND_HIDDEN) != 0,
+            (flags & CAM_CTRL_FLAG_OUTLINE_HIDDEN) != 0,
+            applyFov,
+            applyFov ? fs : 1.0f
+        );
     }
 
     /** Decodes a 36-byte {@link #MGM1_OP_RENDERED_SECTIONS_EPOCH} record, or {@code null} if invalid. */

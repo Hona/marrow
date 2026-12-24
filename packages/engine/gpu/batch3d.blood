@@ -92,6 +92,10 @@ pub const MESH_FLAG_TRANSLUCENT: u16 = 1u16 << 5u16
 /// standard straight-alpha blending (`GL_SRC_ALPHA / GL_ONE_MINUS_SRC_ALPHA`).
 pub const MESH_FLAG_PREMULTIPLIED: u16 = 1u16 << 6u16
 
+/// `MeshInstance.meta[2]` bit `7`: modulate `v32` shading by `light_mat[0..3]`
+/// (`block_light` and `sky_light` in `0..=240`, `emissive` in `Q3.5`, `ao` in `0..=255`).
+pub const MESH_FLAG_WORLD_LIT: u16 = 1u16 << 7u16
+
 /// Sampler texture unit assigned to `uSceneDepth` (blitted depth snapshot for translucent meshes).
 pub const SAMPLER_SCENE_DEPTH_UNIT: i32 = 3i32
 
@@ -264,6 +268,9 @@ pub const BEAM_XRAY_DASH: u16 = 1u16 << 1u16
 
 /// `BeamSegment.uv_flags[0]` bit `2`: boost beam core intensity for additive HDR bloom.
 pub const BEAM_ADDITIVE_HDR: u16 = 1u16 << 2u16
+
+/// `BeamSegment.uv_flags[0]` bit `3`: disable depth testing (draw through occluding geometry).
+pub const BEAM_NO_DEPTH: u16 = 1u16 << 3u16
 
 /// Mask selecting the fallback 5-bit shader material ID in `MaterialHint.pbr_params[3]`.
 pub const MAT_ID_MASK: u8 = 0x1Fu8

@@ -681,6 +681,10 @@ public final class Mc264Hooks {
                 "update", "(Lnet/minecraft/client/DeltaTracker;)V",
                 InvokeMatch.first("java/lang/Math", "max", "(FF)F"),
                 ADAPTER, "onCameraDepthFar", "(FF)F"),
+            Hook.redirectInvoke(
+                "createCullFrustum", "()Lnet/minecraft/client/renderer/culling/Frustum;",
+                InvokeMatch.first("java/lang/Math", "max", "(FF)F"),
+                ADAPTER, "onCameraCullFov", "(FF)F"),
             Hook.tail(
                 "extractRenderState",
                 "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/DeltaTracker;)V",
@@ -697,6 +701,10 @@ public final class Mc264Hooks {
         Map.entry(CLS_GAME_RENDERER, List.of(
             Hook.head("render", "()V", ADAPTER, "onFrameBegin", "()V"),
             Hook.headVeto("useImprovedTransparency", "()Z", ADAPTER, "shouldSkipVanillaOit", "()Z"),
+            Hook.headVeto(
+                "renderItemInHand",
+                "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V",
+                ADAPTER, "shouldHideFirstPersonHand", "()Z"),
             Hook.redirectInvoke(
                 "renderLevel", "()V",
                 InvokeMatch.first(
@@ -728,7 +736,11 @@ public final class Mc264Hooks {
                 "(Lcom/mojang/blaze3d/framegraph/FrameGraphBuilder;Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;)V",
                 ADAPTER, "shouldSkipVanillaSkyOrClouds", "()Z"),
             Hook.headVeto("shouldRenderSky", "()Z", ADAPTER, "shouldSkipVanillaSkyOrClouds", "()Z"),
-            Hook.headVeto("shouldRenderClouds", "()Z", ADAPTER, "shouldSkipVanillaSkyOrClouds", "()Z")
+            Hook.headVeto("shouldRenderClouds", "()Z", ADAPTER, "shouldSkipVanillaSkyOrClouds", "()Z"),
+            Hook.headVeto(
+                "submitBlockOutline",
+                "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V",
+                ADAPTER, "shouldSuppressBlockOutline", "()Z")
         )),
         Map.entry(CLS_LEVEL_EXTRACTOR, List.of(
             Hook.tail(

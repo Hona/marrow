@@ -8,6 +8,7 @@ layout(location = 1) in vec3 vNormal;
 layout(location = 2) in vec4 vTint;
 layout(location = 3) in vec3 vWorldRel;
 layout(location = 4) flat in uint vFlags;
+layout(location = 5) flat in vec4 vWorldLight;
 
 layout(set = 0, binding = 1) uniform sampler2D u1;
 
@@ -34,6 +35,9 @@ void main() {
         vec3 l0 = normalize(vec3(0.2, 1.0, -0.7));
         vec3 l1 = normalize(vec3(-0.2, 1.0, 0.7));
         lit = vec3(clamp(max(dot(n, l0), 0.0) * 0.6 + max(dot(n, l1), 0.0) * 0.35 + 0.38, 0.0, 1.0));
+        if ((vFlags & 128u) != 0u) {
+            lit *= vWorldLight.rgb;
+        }
         uint cnt = min(u3.header.x, 16u);
         for (uint i = 0u; i < cnt; i++) {
             vec4 pr = u3.data[i * 2u];
@@ -46,6 +50,12 @@ void main() {
                 lit += ci.rgb * (ci.a * ndl * att * att);
             }
         }
+    } else if ((vFlags & 128u) != 0u) {
+        // Flat world-lit quad (e.g. drawer front-face labels and indicators).
+        lit = vWorldLight.rgb;
+    }
+    if ((vFlags & 128u) != 0u && vWorldLight.a > 0.0) {
+        lit += vec3(vWorldLight.a);
     }
     outColor = vec4(albedo.rgb * lit, albedo.a);
 }

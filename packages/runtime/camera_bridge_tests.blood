@@ -1,0 +1,280 @@
+namespace runtime
+
+test "camera_bridge composes per slot, rejects invalid FOV, and resets on slot clear and disconnect" {
+    provide { sys.SysC, RtC } {
+        let cc_cap: u64 = 4096u64
+        let cc_len: u64 = dual_ring_total_bytes(cc_cap)
+        let cc: u64 = RtC.mrt_alloc_zero(cc_len)
+        let meta_cap: u64 = 4096u64
+        let meta_len: u64 = dual_ring_total_bytes(meta_cap)
+        let meta_addr: u64 = RtC.mrt_alloc_zero(meta_len)
+        assert cc != 0u64 && meta_addr != 0u64
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(meta_addr)
+        assert dual_ring_init(cc, cc_cap)
+        assert dual_ring_init(meta_addr, meta_cap)
+
+        let b: HostBridge = HostBridge.new()
+        b.ring_routes.is_dual = true
+        b.ring_routes.client_cmd = cc
+        let meta_cfg: str = "${meta_addr}:${meta_len}"
+        b.config.insert(CFG_GPU_META_RING.clone(), meta_cfg.clone())
+        rt_lod_refresh_cfg_key(mut b, CFG_GPU_META_RING, meta_cfg)
+
+        let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+        let pinf: f32 = std.f32.from_bits(0x7F80_0000u32)
+        let ninf: f32 = std.f32.from_bits(0xFF80_0000u32)
+        let out: [u8; 64] = [0u8; 64]
+
+        // Invalid FOV values must not corrupt out_fov_scale, fov_dirty, or out_flags.
+        assert !rt_cam_set_fov(mut b, 1u32, nan)
+        assert !rt_cam_set_fov(mut b, 1u32, pinf)
+        assert !rt_cam_set_fov(mut b, 1u32, ninf)
+        assert !rt_cam_set_fov(mut b, 1u32, 0.0f32)
+        assert !rt_cam_set_fov(mut b, 1u32, -0.5f32)
+        assert !rt_cam_set_fov(mut b, MAX_MOD_SLOTS, 0.5f32)
+        assert b.out_fov_scale == 1.0f32 && !b.fov_dirty && b.out_flags == 0u32
+
+        // Multi-slot FOV + invalid call after zoom keeps 0.5 intact.
+        assert rt_cam_set_fov(mut b, 1u32, 0.5f32)
+        assert b.out_fov_scale == 0.5f32 && b.fov_dirty && (b.out_flags & wire.OUT_CAMERA_OVERRIDE) != 0u32
+        b.fov_dirty = false
+        b.out_flags = 0u32
+        assert !rt_cam_set_fov(mut b, 1u32, nan)
+        assert b.out_fov_scale == 0.5f32 && !b.fov_dirty && b.out_flags == 0u32
+        assert rt_cam_set_fov(mut b, 2u32, 0.5f32)
+        assert std.f32.abs(b.out_fov_scale - 0.25f32) < 1.0e-6f32
+        b.fov_dirty = false
+        b.out_flags = 0u32
+
+        // Smooth camera, hand hidden, and block outline hidden emit MRHI_RES_CAMERA_CTRL (25).
+        assert !rt_cam_set_smooth_camera(mut b, 1u32, 3u8)
+        assert rt_cam_set_smooth_camera(mut b, 1u32, marrow.SMOOTH_CAMERA_FORCE_ON)
+        let .Some((op1, _, l1)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op1 == wire.CMD_MRHI_RESOURCE && l1 == 16u32
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_CAMERA_CTRL
+        assert wire.get_u32_le(out, 4u64) == 0u32
+        assert wire.get_u32_le(out, 8u64) == marrow.SMOOTH_CAMERA_FORCE_ON.to_u32()
+
+        assert rt_cam_set_hand_hidden(mut b, 1u32, true)
+        let .Some((_, _, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert wire.get_u32_le(out, 4u64) == CAM_CTRL_FLAG_HAND_HIDDEN
+
+        assert rt_cam_set_block_outline_hidden(mut b, 2u32, true)
+        let .Some((_, _, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert wire.get_u32_le(out, 4u64) == (CAM_CTRL_FLAG_HAND_HIDDEN | CAM_CTRL_FLAG_OUTLINE_HIDDEN)
+
+        // Resetting/quarantining slot 2 restores slot 1's FOV (0.5) and clears outline_hidden, keeping hand_hidden.
+        reset_bridge_slot_in(mut b, 2u32)
+        assert b.out_fov_scale == 0.5f32 && b.fov_dirty && (b.out_flags & wire.OUT_CAMERA_OVERRIDE) != 0u32
+        assert b.lod.cam.pending_fov_frame
+        assert rt_flush_pending_lod(mut b) == 1u64
+        let .Some((_, _, lr)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert lr == 16u32 && wire.get_u32_le(out, 0u64) == MRHI_RES_CAMERA_CTRL
+        assert wire.get_u32_le(out, 4u64) == (CAM_CTRL_FLAG_HAND_HIDDEN | CAM_CTRL_FLAG_APPLY_FOV)
+        assert wire.get_u32_le(out, 8u64) == marrow.SMOOTH_CAMERA_FORCE_ON.to_u32()
+        assert wire.get_f32_le(out, 12u64) == 0.5f32
+
+        // HostFrame fallback before first MGM1_OP_CAMERA_STATE.
+        b.lod.cam.host_frame_fov_deg = 90.0f32
+        let pre: marrow.CameraState = rt_cam_get_state(mut b)
+        assert pre.fov_deg == 90.0f32
+        assert (pre.flags & marrow.CAMERA_FLAG_SMOOTH) != 0u8
+
+        // Push in-world MGM1_OP_CAMERA_STATE, then disconnect (in_world: true -> false) auto-resets slot 1!
+        let rec: [u8; 24] = [0u8; 24]
+        let in_w: marrow.CameraState = marrow.CameraState {
+            fov_deg: 77.0f32, option_fov_deg: 70.0f32, hud_fov_deg: 70.0f32,
+            camera_type: marrow.CAMERA_TYPE_FIRST_PERSON,
+            flags: marrow.CAMERA_FLAG_INITIALIZED | marrow.CAMERA_FLAG_IN_WORLD | marrow.CAMERA_FLAG_USER_SMOOTH,
+            pad: 0u16,
+        }
+        assert rt_mgm1_encode_camera_state(mut rec, in_w)
+        assert dual_ring_push(meta_addr, rec)
+        let got_in: marrow.CameraState = rt_cam_get_state(mut b)
+        assert got_in.fov_deg == 77.0f32 && got_in.option_fov_deg == 70.0f32
+        assert (got_in.flags & marrow.CAMERA_FLAG_USER_SMOOTH) != 0u8
+        assert (got_in.flags & marrow.CAMERA_FLAG_SMOOTH) != 0u8
+
+        b.lod.cam.pending_fov_frame = false
+        b.fov_dirty = false
+        b.out_flags = 0u32
+        let out_w: marrow.CameraState = marrow.CameraState {
+            fov_deg: 0.0f32, option_fov_deg: 70.0f32, hud_fov_deg: 0.0f32,
+            camera_type: marrow.CAMERA_TYPE_FIRST_PERSON,
+            flags: marrow.CAMERA_FLAG_USER_SMOOTH | marrow.CAMERA_FLAG_SMOOTH,
+            pad: 0u16,
+        }
+        assert rt_mgm1_encode_camera_state(mut rec, out_w)
+        assert dual_ring_push(meta_addr, rec)
+        let _got_out: marrow.CameraState = rt_cam_get_state(mut b)
+        assert b.out_fov_scale == 1.0f32
+        assert b.lod.cam.active_smooth_mode == marrow.SMOOTH_CAMERA_INHERIT
+        assert !b.lod.cam.active_hand_hidden
+        assert !b.lod.cam.active_outline_hidden
+        assert b.lod.cam.pending_fov_frame && b.fov_dirty
+        assert (b.out_flags & wire.OUT_CAMERA_OVERRIDE) != 0u32
+        assert rt_flush_pending_lod(mut b) == 1u64
+        let .Some((_, _, ld)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert ld == 16u32 && wire.get_u32_le(out, 4u64) == CAM_CTRL_FLAG_APPLY_FOV
+        assert wire.get_u32_le(out, 8u64) == 0u32
+        assert wire.get_f32_le(out, 12u64) == 1.0f32
+    }
+}
+
+test "camera_bridge vtable dispatch enforces CAP_RENDER, client side, and argument bounds" {
+    provide { sys.SysC, RtC } {
+        let p_in: u64 = RtC.mrt_alloc_zero(32u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(64u64)
+        assert p_in != 0u64 && p_out != 0u64
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.lod.cam.host_frame_fov_deg = 70.0f32
+        b0.is_server_hook = true
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let ops: [u32; 5] = [
+            marrow.OP_GPU_SET_FOV,
+            marrow.OP_GPU_CAMERA_STATE,
+            marrow.OP_GPU_SET_SMOOTH_CAMERA,
+            marrow.OP_GPU_SET_HAND_HIDDEN,
+            marrow.OP_GPU_SET_BLOCK_OUTLINE_HIDDEN,
+        ]
+        let i: u64 = 0u64
+        while i < 5u64 {
+            // Missing CAP_RENDER -> DENIED.
+            assert svc_dispatch_with_handles(
+                abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+                0u32, ops[i], p_in, 1u32, p_out, 64u32, 0u64, bh
+            ) == abi_vtable.SVC_ERR_DENIED
+            // Server hook with CAP_RENDER -> DENIED.
+            assert svc_dispatch_with_handles(
+                abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+                0u32, ops[i], p_in, 1u32, p_out, 64u32, 0u64, bh
+            ) == abi_vtable.SVC_ERR_DENIED
+            i += 1u64
+        }
+
+        {
+            let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+            bs.is_server_hook = false
+            bs.host_flags = wire.HOST_FLAG_SERVER
+            rt_slot_put<HostBridge>(bh, move bs)
+        }
+        i = 0u64
+        while i < 5u64 {
+            assert svc_dispatch_with_handles(
+                abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+                0u32, ops[i], p_in, 1u32, p_out, 64u32, 0u64, bh
+            ) == abi_vtable.SVC_ERR_DENIED
+            i += 1u64
+        }
+
+        // Client hook: bad args rejected, valid calls succeed.
+        {
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+            bc.host_flags = 0u32
+            rt_slot_put<HostBridge>(bh, move bc)
+        }
+        let fbuf: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut fbuf, 0u64, 0x7FC0_0000u32) // NaN
+        sys.SysC.msys_mem_write(p_in, fbuf)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            3u32, marrow.OP_GPU_SET_FOV, p_in, 4u32, p_out, 0u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_f32_le(mut fbuf, 0u64, 0.25f32)
+        sys.SysC.msys_mem_write(p_in, fbuf)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            3u32, marrow.OP_GPU_SET_FOV, p_in, 4u32, p_out, 0u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_OK
+
+        let b1: [u8; 1] = [3u8]
+        sys.SysC.msys_mem_write(p_in, b1)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            3u32, marrow.OP_GPU_SET_SMOOTH_CAMERA, p_in, 1u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_BAD_ARG
+        let b2: [u8; 1] = [2u8]
+        sys.SysC.msys_mem_write(p_in, b2)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            3u32, marrow.OP_GPU_SET_HAND_HIDDEN, p_in, 1u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            3u32, marrow.OP_GPU_SET_BLOCK_OUTLINE_HIDDEN, p_in, 1u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_BAD_ARG
+
+        let ok1: [u8; 1] = [1u8]
+        sys.SysC.msys_mem_write(p_in, ok1)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            3u32, marrow.OP_GPU_SET_SMOOTH_CAMERA, p_in, 1u32, p_out, 1u32, 0u64, bh
+        ) == 1i32
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            3u32, marrow.OP_GPU_SET_HAND_HIDDEN, p_in, 1u32, p_out, 1u32, 0u64, bh
+        ) == 1i32
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            3u32, marrow.OP_GPU_SET_BLOCK_OUTLINE_HIDDEN, p_in, 1u32, p_out, 1u32, 0u64, bh
+        ) == 1i32
+
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            3u32, marrow.OP_GPU_CAMERA_STATE, 0u64, 0u32, p_out, 8u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            3u32, marrow.OP_GPU_CAMERA_STATE, 0u64, 0u32, p_out, 16u32, 0u64, bh
+        ) == 16i32
+        let resp: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(p_out, mut resp)
+        let .Some(cs) = marrow.decode_camera_state(resp) else { assert false; return }
+        assert cs.fov_deg == 70.0f32 && (cs.flags & marrow.CAMERA_FLAG_SMOOTH) != 0u8
+    }
+}
+
+test "mrhi_append_beams routes BEAM_NO_DEPTH to MRHI_HANDLE_PIPE_VFX_XRAY and v32 packs light_mat" {
+    let seg_norm: marrow.BeamSegment = marrow.BeamSegment {
+        rel_start: [-1.0f32, 0.0f32, -4.0f32],
+        width: 2.0f32,
+        rel_end: [1.0f32, 0.0f32, -4.0f32],
+        glow_or_dash: 0.0f32,
+        rgba_start: 0xFF00_FF00u32,
+        rgba_end: 0xFF00_FF00u32,
+        uv_flags: [marrow.BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16],
+    }
+    let seg_xray: marrow.BeamSegment = marrow.BeamSegment {
+        rel_start: [-1.0f32, 1.0f32, -4.0f32],
+        width: 2.0f32,
+        rel_end: [1.0f32, 1.0f32, -4.0f32],
+        glow_or_dash: 0.0f32,
+        rgba_start: 0xFF00_00FFu32,
+        rgba_end: 0xFF00_00FFu32,
+        uv_flags: [marrow.BEAM_PIXEL_WIDTH | marrow.BEAM_NO_DEPTH, 0u16, 0u16, 0u16],
+    }
+    let calls: [marrow.BeamDrawCall; 1] = [marrow.BeamDrawCall {
+        segments: [seg_norm, seg_xray],
+        additive: false,
+    }]
+    let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let extra: u64 = 64u64
+    mrhi_append_beams(calls, 720i32, 70.0f32, math.v3(0.0f32, 0.0f32, -1.0f32), mut extra, mut vfx)
+    assert vfx.vfx_draws.len() == 2u64
+    assert vfx.vfx_draws[0u64].material_id == marrow.GPU_MAT_VFX_ALPHA
+    assert vfx.vfx_draws[1u64].material_id == marrow.GPU_MAT_VFX_XRAY
+    assert vfx.vfx_draws[1u64].material_id.to_u64() == rhi.MRHI_HANDLE_PIPE_VFX_XRAY
+
+    let inst: marrow.MeshInstance = marrow.MeshInstance.identity()
+    inst.light_mat = [marrow.pack_mesh_light(13u8), marrow.pack_mesh_light(4u8), 32u8, 200u8]
+    inst.meta[2u64] = marrow.MESH_FLAG_WORLD_LIT | marrow.MESH_FLAG_UNSHADED
+    let pc: [u8; 112] = mrhi_pack_instance_push(inst, inst.meta[2u64].to_u32())
+    assert wire.get_u32_le(pc, 96u64) == (gpu.MESH_FLAG_WORLD_LIT | gpu.MESH_FLAG_UNSHADED).to_u32()
+    assert wire.get_u32_le(pc, 100u64) == (208u32 | (64u32 << 8u32) | (32u32 << 16u32) | (200u32 << 24u32))
+}
