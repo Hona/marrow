@@ -5225,6 +5225,7 @@ public final class HostCoreRuntimeTest {
             final long[] seenActor = new long[1];
             final long[] seenTarget = new long[1];
             final long[] seenPos = new long[1];
+            final int[] seenPlayer = new int[3];
             final int[] seenFace = new int[1];
             final int[] seenFlags = new int[1];
             final int[] seenStateMeta = new int[1];
@@ -5235,6 +5236,9 @@ public final class HostCoreRuntimeTest {
                 seenActor[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
                 seenTarget[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET);
                 seenPos[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                for (int k = 0; k < 3; k++) {
+                    seenPlayer[k] = frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k);
+                }
                 seenFace[0] = frame.getInt(HostAbi.HF_CLICKED_FACE);
                 seenFlags[0] = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
                 seenStateMeta[0] = frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS + 4L);
@@ -5334,6 +5338,35 @@ public final class HostCoreRuntimeTest {
             checkEq(0L, seenTarget[0], "survival: in-air dispatchItemAction zeroes targetBlockHash");
             checkEq(-1, seenFace[0], "survival: in-air dispatchItemAction sets face -1");
             checkEq(0x9999L, frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET), "survival: in-air restores prev target");
+
+            // A use in the air gives the block position of the player, also above the 12 bits of a packed Y.
+            // Face -1 still tells it from a use on a block, and the frame gets its old position back.
+            int[] before = {7, 8, 9};
+            for (int k = 0; k < 3; k++) {
+                frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k, before[k]);
+            }
+            for (int[] at : new int[][] {{120, 70, -45}, {-30000000, 3000, 29999999}, {5, -3000, 5}, {0, 0, 0}}) {
+                rt.dispatchItemAction(50L, 0, at[0], at[1], at[2], -1, 0, 0, false, wrenchHash, 1, "wrench", true, false);
+                for (int k = 0; k < 3; k++) {
+                    checkEq(at[k], seenPlayer[k], "in-air dispatchItemAction gives the player position, axis " + k);
+                    checkEq(before[k], frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k), "in-air restores the position, axis " + k);
+                }
+                checkEq(0L, seenPos[0], "in-air dispatchItemAction has no block position");
+                checkEq(-1, seenFace[0], "in-air dispatchItemAction with a position keeps face -1");
+                checkEq(0L, seenTarget[0], "in-air dispatchItemAction with a position has no target block");
+            }
+            b.dispatchThrow = new IllegalStateException("boom");
+            try {
+                rt.dispatchItemAction(50L, 0, 1, 2, 3, -1, 0, 0, false, wrenchHash, 1, "wrench", true, false);
+            } catch (IllegalStateException expected) {
+                // The frame matters here, not who reports the error.
+            } finally {
+                b.dispatchThrow = null;
+            }
+            for (int k = 0; k < 3; k++) {
+                checkEq(before[k], frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k), "in-air restores the position after a throw, axis " + k);
+                frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k, 0);
+            }
 
             // 14-arg overload delegates with targetBlockHash = 0L.
             rt.dispatchItemAction(50L, 0, 1, 2, 3, 2, 12, 0, false, wrenchHash, 1, "wrench", false, false);

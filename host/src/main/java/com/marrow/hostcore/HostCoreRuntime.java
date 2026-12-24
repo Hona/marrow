@@ -6011,7 +6011,16 @@ public final class HostCoreRuntime {
             long prevHeldHash = frame.getLong(HostAbi.HF_HELD_STACK);
             int prevHeldCount = frame.getInt(HostAbi.HF_HELD_STACK + 8L);
             int prevHeldMeta = frame.getInt(HostAbi.HF_HELD_STACK + 12L);
+            int prevX = frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS);
+            int prevY = frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L);
+            int prevZ = frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 8L);
             try {
+                if (inAir) {
+                    // Not packed into pos64: its 12 bits for Y end at 2047, and a player can fly higher.
+                    frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS, x);
+                    frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L, y);
+                    frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 8L, z);
+                }
                 frame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
                 frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, inAir ? 0 : blockStateId);
                 frame.putByte(HostAbi.HF_TARGET_BLOCK_FACE, inAir ? (byte) 255 : (byte) (clampedFace & 0xFF));
@@ -6032,6 +6041,9 @@ public final class HostCoreRuntime {
                 frame.putLong(HostAbi.HF_HELD_STACK, prevHeldHash);
                 frame.putInt(HostAbi.HF_HELD_STACK + 8L, prevHeldCount);
                 frame.putInt(HostAbi.HF_HELD_STACK + 12L, prevHeldMeta);
+                frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS, prevX);
+                frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L, prevY);
+                frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 8L, prevZ);
             }
         }
         drainServerCommandsForActor(playerEntityId);
