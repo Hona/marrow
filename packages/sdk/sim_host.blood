@@ -1929,6 +1929,24 @@ pub struct SimState {
     pub menu_renamed: Option<str>
     /// Last `abi_vtable.SVC_ERR_*` recorded by `SimHost` for an invalid `MenuWrite` call (`0` when none).
     pub menu_last_error: i32
+    /// Simulated layout, hover/focus, and carried-stack equality snapshot for the open container screen.
+    pub menu_screen_info: Option<MenuScreenInfo>
+    /// Simulated per-slot metadata aligned with `menu_slots`.
+    pub menu_slot_meta: Vec<MenuSlotMeta>
+    /// Simulated plain UTF-8 display title of the open container screen (capped at `MENU_TITLE_MAX_BYTES`).
+    pub menu_title: Vec<u8>
+    /// Simulated UTF-8 translation key of the open container screen title (capped at `MENU_TITLE_MAX_BYTES`).
+    pub menu_title_key: Vec<u8>
+    /// Optional simulated bundle item counts keyed by menu slot index for `MenuWrite.menu_select_bundle_item` bounds checks.
+    pub menu_bundle_sizes: Map<u32, u32>
+    /// Whether `MenuWrite.menu_request_continue()` was accepted during the active simulated `HOOK_SCREEN_MOUSE`.
+    pub menu_continue_requested: bool
+    /// Active simulated `ScreenMouseEvent` returned by `Input.screen_mouse_event()`.
+    pub current_screen_mouse_event: Option<ScreenMouseEvent>
+    /// Last opt-out flags passed to `Ui.set_screen_menu_meta`.
+    pub screen_menu_flags: u32
+    /// Last carried `ItemView` passed to `Ui.set_screen_menu_meta`.
+    pub screen_menu_carried: ItemView
     /// Active simulated `(vehicle, rider, seat)` riding links.
     pub ride_links: Vec<SimRideLink>
     /// Simulated per-rider `RiderInput` snapshots read by `WorldRead.rider_input`.
@@ -2278,6 +2296,10 @@ pub const SIM_MENU_ACT_PLACE_RECIPE: u32 = 3u32
 pub const SIM_MENU_ACT_SELECT_TRADE: u32 = 4u32
 /// Discriminant for a queued `MenuWrite.menu_rename` action in `SimMenuAction.op`.
 pub const SIM_MENU_ACT_RENAME: u32 = 5u32
+/// Discriminant for a queued `MenuWrite.menu_cancel_quick_craft` action in `SimMenuAction.op` (`button` in `-1..=2`, `use_max_items` holds `skip_next_release`).
+pub const SIM_MENU_ACT_CANCEL_QUICK_CRAFT: u32 = 6u32
+/// Discriminant for a queued `MenuWrite.menu_select_bundle_item` action in `SimMenuAction.op` (`slot` holds slot index, `button` holds `selected_index`).
+pub const SIM_MENU_ACT_SELECT_BUNDLE_ITEM: u32 = 7u32
 
 /// One queued `MenuWrite` action recorded by `SimHost`.
 @derive(Copy, Eq)
@@ -2482,6 +2504,15 @@ pub fn SimState.new() -> SimState {
         menu_actions: Vec.new<SimMenuAction>()
         menu_renamed: .None
         menu_last_error: 0i32
+        menu_screen_info: .None
+        menu_slot_meta: Vec.new<MenuSlotMeta>()
+        menu_title: Vec.new<u8>()
+        menu_title_key: Vec.new<u8>()
+        menu_bundle_sizes: Map.new<u32, u32>()
+        menu_continue_requested: false
+        current_screen_mouse_event: .None
+        screen_menu_flags: 0u32
+        screen_menu_carried: item_view_empty()
         ride_links: Vec.new<SimRideLink>()
         rider_inputs: Vec.new<SimRiderInputEntry>()
         entity_poses: Vec.new<SimEntityPose>()

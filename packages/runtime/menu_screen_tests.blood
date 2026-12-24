@@ -1,0 +1,424 @@
+namespace runtime
+
+priv struct SmTestSeen {
+    priv slot: u32
+    priv ev: Option<marrow.ScreenMouseEvent>
+    priv hovered: i32
+    priv cont_ok: bool
+}
+
+priv struct SmTestState {
+    priv cancel_slot: u32
+    priv cont_slot: u32
+    priv trap_slot: u32
+    priv seen: Vec<SmTestSeen>
+}
+
+priv layer SmTestDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH || a1 != wire.HOOK_SCREEN_MOUSE {
+            return 0i64
+        }
+        let st_in: SmTestState = std.hot.box_take<SmTestState>(sh)
+        let do_cancel: bool = slot == st_in.cancel_slot
+        let do_cont: bool = slot == st_in.cont_slot
+        let do_trap: bool = slot == st_in.trap_slot
+        std.hot.box_put<SmTestState>(sh, move st_in)
+
+        let seen_ops: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen_ops)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64,
+            host_ctx: 0u64,
+            mod_slot: slot,
+            granted_caps: abi_vtable.SVC_ALL_MASK,
+        }
+        let ev_opt: Option<marrow.ScreenMouseEvent> = .None
+        let hov: i32 = -99i32
+        let cont_ok: bool = false
+        provide { LiveMrtInvoker(seen_ops) } {
+            provide {
+                marrow.BmodCoreLayer(vctx),
+                marrow.BmodInputLayer(vctx),
+                marrow.BmodUiLayer(vctx),
+                marrow.BmodMenuWriteLayer(vctx),
+            } {
+                ev_opt = marrow.Input.screen_mouse_event()
+                if marrow.Ui.menu_screen_info() is .Some(si) {
+                    hov = si.hovered_slot
+                }
+                if do_cont {
+                    cont_ok = marrow.MenuWrite.menu_request_continue()
+                }
+                if do_cancel {
+                    marrow.Core.cancel_event()
+                }
+            }
+        }
+        let st_out: SmTestState = std.hot.box_take<SmTestState>(sh)
+        st_out.seen.push(SmTestSeen { slot, ev: ev_opt, hovered: hov, cont_ok })
+        std.hot.box_put<SmTestState>(sh, move st_out)
+        if do_trap {
+            mock_write_trap(mut trap_out, "boom")
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "rt_mms1_mirror_mma1_actions_and_cap_denial" {
+    provide { sys.SysC, RtC } {
+        let mm_len: u64 = dual_ring_total_bytes(32768u64)
+        let mm_addr: u64 = RtC.mrt_alloc_zero(mm_len)
+        let ma_len: u64 = dual_ring_total_bytes(2048u64)
+        let ma_addr: u64 = RtC.mrt_alloc_zero(ma_len)
+        assert mm_addr != 0u64 && ma_addr != 0u64
+        defer RtC.mrt_free(mm_addr)
+        defer RtC.mrt_free(ma_addr)
+        assert dual_ring_init(mm_addr, 32768u64)
+        assert dual_ring_init(ma_addr, 2048u64)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.config.insert(CFG_MENU_MIRROR_RING.clone(), "${mm_addr}:${mm_len}")
+        b0.config.insert(CFG_MENU_ACTION_RING.clone(), "${ma_addr}:${ma_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_a: u32 = 6u32
+        let slot_nocap: u32 = 7u32
+        let full_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_INPUT | abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_MENU_WRITE
+        RtC.mrt_slot_caps_set(slot_a, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+
+        // 1. Push MMN1 open (container_id = 0, InventoryScreen) + MMS1 with bad UTF-8 (rejected) + valid MMS1.
+        let s0: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(11u64), amount: 1i64, aux_val: 0u64 }
+        let s1: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(22u64), amount: 5i64, aux_val: 0u64 }
+        let minfo: marrow.MenuInfo = marrow.MenuInfo {
+            menu_type_hash: 0u64, container_id: 0i32, state_id: 1i32,
+            slot_count: 2u32, player_slot_count: 1u32, data_count: 0u32, offer_count: 0u32,
+        }
+        let mmn_buf: [u8; 256] = [0u8; 256]
+        let no_data: [i32; 0] = []
+        let no_off: [marrow.MenuOffer; 0] = []
+        let mmn_n: u64 = rt_menu_encode_open(mut mmn_buf, minfo, marrow.stack_handle_empty(), [s0, s1], no_data, no_off)
+        assert mmn_n > 0u64 && dual_ring_push(mm_addr, mmn_buf[0u64..mmn_n])
+
+        let si: marrow.MenuScreenInfo = marrow.menu_screen_info_empty()
+        si.screen_gen = 1u64
+        si.container_id = 0i32
+        si.left_pos = 200i32
+        si.top_pos = 80i32
+        si.image_width = 176i32
+        si.image_height = 166i32
+        si.hovered_slot = 0i32
+        si.focused_slot = 1i32
+        si.hovered_meta_id = 77u32
+        let m0: marrow.MenuSlotMeta = marrow.menu_slot_meta_empty()
+        m0.x = 208i16
+        m0.y = 98i16
+        m0.w = 18u16
+        m0.h = 18u16
+        m0.flags = marrow.MENU_SLOT_FLAG_ACTIVE | marrow.MENU_SLOT_FLAG_IS_BUNDLE
+        m0.eq_id = 10u64
+        let m1: marrow.MenuSlotMeta = marrow.menu_slot_meta_empty()
+        m1.x = 226i16
+        m1.y = 98i16
+        m1.w = 18u16
+        m1.h = 18u16
+        m1.flags = marrow.MENU_SLOT_FLAG_ACTIVE | marrow.MENU_SLOT_FLAG_PLAYER_INV
+        m1.eq_id = 11u64
+
+        let mms_buf: [u8; 512] = [0u8; 512]
+        let bad_utf8: [u8; 2] = [0xC3u8, 0x28u8]
+        let bad_n: u64 = rt_menu_encode_screen_meta(mut mms_buf, si, [m0, m1], bad_utf8, "")
+        assert bad_n > 0u64 && dual_ring_push(mm_addr, mms_buf[0u64..bad_n])
+        let wrong_si: marrow.MenuScreenInfo = si
+        wrong_si.container_id = 99i32
+        let wrong_n: u64 = rt_menu_encode_screen_meta(mut mms_buf, wrong_si, [m0, m1], "Bad", "")
+        assert wrong_n > 0u64 && dual_ring_push(mm_addr, mms_buf[0u64..wrong_n])
+        let ok_n: u64 = rt_menu_encode_screen_meta(mut mms_buf, si, [m0, m1], "Ender Chest", "container.enderchest")
+        assert ok_n > 0u64 && dual_ring_push(mm_addr, mms_buf[0u64..ok_n])
+
+        let seen_ops: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen_ops)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_a, granted_caps: full_caps,
+        }
+        provide { LiveMrtInvoker(seen_ops) } {
+            provide { marrow.BmodUiLayer(vctx), marrow.BmodMenuWriteLayer(vctx), marrow.BmodInputLayer(vctx) } {
+                assert marrow.Input.screen_mouse_event() is .None
+                assert marrow.Ui.menu_screen_info() == .Some(si)
+                let out_m: [marrow.MenuSlotMeta; 4] = [marrow.menu_slot_meta_empty(); 4]
+                assert marrow.Ui.menu_slot_meta(mut out_m) == 2u32
+                assert out_m[0u64] == m0 && out_m[1u64] == m1
+                let tb: [u8; 64] = [0u8; 64]
+                assert marrow.Ui.menu_title(mut tb) == 11u32
+                assert std.bytes.eq(tb[0u64..11u64], "Ender Chest")
+                assert marrow.Ui.menu_title_key(mut tb) == 20u32
+                assert std.bytes.eq(tb[0u64..20u64], "container.enderchest")
+
+                // Enqueue cancel_quick_craft, click, and select_bundle_item in FIFO order.
+                assert marrow.MenuWrite.menu_cancel_quick_craft(0i32, 1i32, true)
+                assert marrow.MenuWrite.menu_click(0i32, 1i32, 0i32, marrow.MENU_CLICK_PICKUP)
+                assert marrow.MenuWrite.menu_select_bundle_item(0i32, 0u32, 14i32)
+                assert !marrow.MenuWrite.menu_select_bundle_item(0i32, 1u32, 0i32)
+                assert !marrow.MenuWrite.menu_request_continue()
+            }
+        }
+
+        // Flush and verify exact MMA1 FIFO encoding.
+        let b_fl: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_flush_pending_menu_actions(mut b_fl) == 3u64
+        rt_slot_put<HostBridge>(bh, move b_fl)
+        let rec: [u8; 24] = [0u8; 24]
+        assert dual_ring_pop(ma_addr, mut rec) == 24i64
+        assert wire.get_u32_le(rec, 4u64) == MMA1_OP_CANCEL_QUICK_CRAFT
+            && wire.get_i32_le(rec, 12u64) == 1i32 && wire.get_i32_le(rec, 16u64) == 1i32
+        assert dual_ring_pop(ma_addr, mut rec) == 24i64
+        assert wire.get_u32_le(rec, 4u64) == MMA1_OP_CLICK
+        assert dual_ring_pop(ma_addr, mut rec) == 24i64
+        assert wire.get_u32_le(rec, 4u64) == MMA1_OP_SELECT_BUNDLE_ITEM
+            && wire.get_i32_le(rec, 12u64) == 0i32 && wire.get_i32_le(rec, 16u64) == 14i32
+
+        // 2. screen_gen bump on same container_id == 0 drops stale pending actions.
+        let b_gen: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_menu_enqueue_cancel_quick_craft(mut b_gen, slot_a, 0i32, -1i32, false) == .Ok(true)
+        assert b_gen.menu.pending.len() == 1u64
+        let si2: marrow.MenuScreenInfo = si
+        si2.screen_gen = 2u64
+        let n2: u64 = rt_menu_encode_screen_meta(mut mms_buf, si2, [m0, m1], "Crafting", "container.crafting")
+        assert rt_menu_apply_screen_meta(mut b_gen.menu, mms_buf[0u64..n2])
+        assert b_gen.menu.pending.len() == 0u64
+        // Server-hook denial and missing-cap denial.
+        b_gen.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move b_gen)
+
+        let none_in: [u8; 0] = []
+        let out65: [u8; 65] = [0u8; 65]
+        let req4: [u8; 4] = [4u8, 0u8, 0u8, 0u8]
+        let req12: [u8; 12] = [0u8; 12]
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, slot_a, marrow.OP_INPUT_SCREEN_MOUSE_EVENT, none_in, mut out65[0u64..41u64]) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_MENU_SCREEN_INFO, none_in, mut out65) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_MENU_SLOT_META, req4, mut out65) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_MENU_TITLE, req4, mut out65) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_MENU_TITLE_KEY, req4, mut out65) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SET_SCREEN_MENU_META, req4, mut out65) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_CANCEL_QUICK_CRAFT, req12, mut out65) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_REQUEST_CONTINUE, none_in, mut out65) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_SELECT_BUNDLE_ITEM, req12, mut out65) == abi_vtable.SVC_ERR_DENIED
+
+        let b_cli: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_cli.is_server_hook = false
+        rt_slot_put<HostBridge>(bh, move b_cli)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_nocap, marrow.OP_UI_MENU_SCREEN_INFO, none_in, mut out65) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_nocap, marrow.OP_MW_MENU_REQUEST_CONTINUE, none_in, mut out65) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, slot_nocap, marrow.OP_INPUT_SCREEN_MOUSE_EVENT, none_in, mut out65[0u64..41u64]) == abi_vtable.SVC_ERR_DENIED
+
+        // Invalid button (-2) returns SVC_ERR_BAD_ARG.
+        wire.put_i32_le(mut req12, 4u64, -2i32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_CANCEL_QUICK_CRAFT, req12, mut out65) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // 3. MMN1 closed clears MMS1 metadata and titles.
+        let closed: [u8; 40] = [0u8; 40]
+        assert rt_menu_encode_closed(mut closed) && dual_ring_push(mm_addr, closed)
+        let b_cl: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_sync_menu_mirror_from_bridge(mut b_cl) == 1u32
+        assert b_cl.menu.screen_info is .None && b_cl.menu.slot_meta.is_empty()
+        assert b_cl.menu.title.is_empty() && b_cl.menu.title_key.is_empty()
+        rt_slot_put<HostBridge>(bh, move b_cl)
+    }
+}
+
+test "rt_screen_mouse_dispatch_consumed_continue_trap_and_dedicated" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let mb_addr: u64 = RtC.mrt_alloc_zero(SCREEN_MOUSE_MAILBOX_BYTES)
+        let mm_len: u64 = dual_ring_total_bytes(4096u64)
+        let mm_addr: u64 = RtC.mrt_alloc_zero(mm_len)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(mb_addr)
+        defer RtC.mrt_free(mm_addr)
+        assert dual_ring_init(mm_addr, 4096u64)
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        assert test_set_cfg(0u64, CFG_SCREEN_MOUSE_REGION, "bad") == -2i32
+        assert test_set_cfg(0u64, CFG_SCREEN_MOUSE_REGION, "0:48") == -2i32
+        assert test_set_cfg(0u64, CFG_SCREEN_MOUSE_REGION, "${mb_addr + 1u64}:48") == -2i32
+        assert test_set_cfg(0u64, CFG_SCREEN_MOUSE_REGION, "${mb_addr}:16") == -2i32
+        assert test_set_cfg(0u64, CFG_SCREEN_MOUSE_REGION, "${mb_addr}:${SCREEN_MOUSE_MAILBOX_BYTES}") == 0i32
+
+        let s0: u32 = BUILTIN_MOD_COUNT
+        let s1: u32 = BUILTIN_MOD_COUNT + 1u32
+        RtC.mrt_slot_caps_set(s0, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(s1, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(s0, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(s1, 0u64, 0u32)
+        }
+
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        b0.config.insert(CFG_MENU_MIRROR_RING.clone(), "${mm_addr}:${mm_len}")
+        ensure_mod_meta_len(mut c0, mut b0, (s1 + 1u32).to_u64())
+        c0.mod_count = s1 + 1u32
+        test_mount_module(mut c0, s0, wire.HOOK_SCREEN_MOUSE)
+        test_mount_module(mut c0, s1, wire.HOOK_SCREEN_MOUSE)
+        c0.agent.mod_enabled[s0.to_u64()] = true
+        c0.agent.mod_enabled[s1.to_u64()] = true
+        b0.mods[s0.to_u64()].hooks_mask = wire.HOOK_SCREEN_MOUSE
+        b0.mods[s1.to_u64()].hooks_mask = wire.HOOK_SCREEN_MOUSE
+        sync_mod_tables(mut c0, mut b0)
+        c0.active_hooks_mask = compute_active_hooks(c0, b0.mods)
+        assert (c0.active_hooks_mask & wire.HOOK_SCREEN_MOUSE) != 0u64
+        c0.mouse_clicked = true
+        rt_slot_put<HostBridge>(bh, move b0)
+        rt_slot_put<RuntimeCore>(ch, move c0)
+
+        // Stage MMN1 + MMS1 in ring; HOOK_SCREEN_MOUSE must drain it before dispatching mods.
+        let minfo: marrow.MenuInfo = marrow.MenuInfo {
+            menu_type_hash: 0u64, container_id: 4i32, state_id: 1i32,
+            slot_count: 1u32, player_slot_count: 0u32, data_count: 0u32, offer_count: 0u32,
+        }
+        let mmn: [u8; 128] = [0u8; 128]
+        let no_d: [i32; 0] = []
+        let no_o: [marrow.MenuOffer; 0] = []
+        let mn: u64 = rt_menu_encode_open(mut mmn, minfo, marrow.stack_handle_empty(), [marrow.stack_handle_empty()], no_d, no_o)
+        assert dual_ring_push(mm_addr, mmn[0u64..mn])
+        let si: marrow.MenuScreenInfo = marrow.menu_screen_info_empty()
+        si.screen_gen = 3u64
+        si.container_id = 4i32
+        si.hovered_slot = 0i32
+        let mms: [u8; 160] = [0u8; 160]
+        let sn: u64 = rt_menu_encode_screen_meta(mut mms, si, [marrow.menu_slot_meta_empty()], "Chest", "container.chest")
+        assert dual_ring_push(mm_addr, mms[0u64..sn])
+
+        // Write MSM1 PRESS_PRE; s0 cancels and requests continue, s1 must observe CONSUMED!
+        let ev: marrow.ScreenMouseEvent = marrow.ScreenMouseEvent {
+            kind: marrow.SCREEN_MOUSE_PRESS_PRE, mods: marrow.MOD_SHIFT, flags: 0u8,
+            button: 0i32, x: 100.0f64, y: 50.0f64, dx: 0.0f64, dy: 0.0f64,
+        }
+        let mb: [u8; 48] = [0u8; 48]
+        wire.put_u32_le(mut mb, 0u64, MSM1_MAGIC)
+        assert marrow.encode_screen_mouse_event(mut mb[8u64..48u64], ev)
+        sys.SysC.msys_mem_write(mb_addr, mb)
+
+        let sh: u64 = std.hot.box_new<SmTestState>(SmTestState {
+            cancel_slot: s0, cont_slot: s0, trap_slot: 0xFFFFu32, seen: Vec.new<SmTestSeen>(),
+        })
+        provide { SmTestDyn(sh) } {
+            let rc: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SCREEN_MOUSE)
+            assert (rc & wire.OUT_CANCEL_EVENT) != 0u32
+            assert (rc & wire.OUT_MENU_CONTINUE) != 0u32
+            assert raw_read_u32(mb_addr) == 0u32
+
+            // Trapping mod's continue request is dropped.
+            let st_t: SmTestState = std.hot.box_take<SmTestState>(sh)
+            st_t.cancel_slot = 0xFFFFu32
+            st_t.cont_slot = s1
+            st_t.trap_slot = s1
+            std.hot.box_put<SmTestState>(sh, move st_t)
+            sys.SysC.msys_mem_write(mb_addr, mb)
+            let rc2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SCREEN_MOUSE)
+            assert (rc2 & wire.OUT_MENU_CONTINUE) == 0u32
+        }
+
+        let c_after: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        let b_after: HostBridge = rt_slot_take<HostBridge>(bh)
+        // Cancelled PRESS_PRE button 0 cleared latched mouse_clicked.
+        assert !c_after.mouse_clicked
+        assert b_after.current_screen_mouse_event is .None
+        c_after.host_flags = c_after.host_flags | wire.HOST_FLAG_SERVER
+        assert (compute_active_hooks(c_after, b_after.mods) & wire.HOOK_SCREEN_MOUSE) == 0u64
+        rt_slot_put<HostBridge>(bh, move b_after)
+        rt_slot_put<RuntimeCore>(ch, move c_after)
+
+        let st_end: SmTestState = std.hot.box_take<SmTestState>(sh)
+        assert st_end.seen.len() == 4u64
+        assert st_end.seen[0u64].slot == s0 && st_end.seen[0u64].hovered == 0i32 && st_end.seen[0u64].cont_ok
+        let .Some(e0) = st_end.seen[0u64].ev else { assert false; return }
+        let .Some(e1) = st_end.seen[1u64].ev else { assert false; return }
+        assert (e0.flags & marrow.SCREEN_MOUSE_FLAG_CONSUMED) == 0u8
+        assert (e1.flags & marrow.SCREEN_MOUSE_FLAG_CONSUMED) != 0u8
+    }
+}
+
+test "rt_virtual_marrow_screen_menu_and_hover_refresh" {
+    let b: HostBridge = HostBridge.new()
+    let ctx: ui.UiContext = ui.UiContext.new()
+    b.marrow_screen_open = true
+    b.active_screen_id = 12u32
+
+    rt_virt_menu_begin_hud(mut b, mut ctx)
+    assert ctx.publish_screen_slots
+    ui.begin_frame_logical(mut ctx, 320i32, 200i32, 2.0f32, 12.0f32, 22.0f32, false, false, 0.0f32)
+    let iv: marrow.ItemView = marrow.item_view_empty()
+    iv.id = "minecraft:gold_ingot"
+    iv.count = 3u32
+    ui.set_screen_menu_meta(mut ctx, marrow.MENU_SCREEN_FLAG_DISABLE_TWEAKS, marrow.item_view_clone(iv))
+    let _0 = ui.slot_ex(mut ctx, "in", marrow.item_view_clone(iv), marrow.rect(10.0f32, 20.0f32, 18.0f32, 18.0f32), 0u8)
+    let _1 = ui.slot_ex(mut ctx, "ghost", marrow.item_view_empty(), marrow.rect(30.0f32, 20.0f32, 18.0f32, 18.0f32), marrow.SLOT_FLAG_GHOST)
+    let _2 = ui.slot_ex(mut ctx, "inv0", marrow.item_view_empty(), marrow.rect(50.0f32, 20.0f32, 18.0f32, 18.0f32), marrow.SLOT_FLAG_PLAYER_INV)
+    rt_virt_menu_end_hud(mut b, mut ctx)
+
+    let .Some(vi) = b.menu.virt.info else { assert false; return }
+    let .Some(vsi) = b.menu.virt.screen_info else { assert false; return }
+    assert vi.container_id == -1012i32 && vi.slot_count == 3u32 && vi.player_slot_count == 1u32
+    assert (vsi.flags & marrow.MENU_SCREEN_FLAG_MARROW_SCREEN) != 0u32
+    assert (vsi.flags & marrow.MENU_SCREEN_FLAG_DISABLE_TWEAKS) != 0u32
+    assert vsi.hovered_slot == 0i32 && vsi.carried_eq_id != 0u64
+    assert (b.menu.virt.slot_meta[1u64].flags & (marrow.MENU_SLOT_FLAG_FAKE | marrow.MENU_SLOT_FLAG_IGNORED))
+        == (marrow.MENU_SLOT_FLAG_FAKE | marrow.MENU_SLOT_FLAG_IGNORED)
+    assert (b.menu.virt.slot_meta[2u64].flags & marrow.MENU_SLOT_FLAG_MAY_PLACE_HOVERED) != 0u32
+
+    // Move pointer to empty slot 2: hovered_slot updates and MAY_PLACE_HOVERED clears.
+    rt_virt_menu_refresh_hover(mut b.menu.virt, 55.0f64, 25.0f64)
+    let .Some(vsi2) = b.menu.virt.screen_info else { assert false; return }
+    assert vsi2.hovered_slot == 2i32
+    assert (b.menu.virt.slot_meta[0u64].flags & marrow.MENU_SLOT_FLAG_MAY_PLACE_HOVERED) == 0u32
+
+    // Enqueue virtual click, transfer to UiContext, and deliver on next Hud2d frame.
+    assert rt_menu_enqueue_click(mut b, 3u32, -1012i32, 2i32, 0i32, marrow.MENU_CLICK_QUICK_MOVE) == .Ok(true)
+    assert rt_menu_enqueue_click(mut b, 3u32, -1012i32, marrow.MENU_SLOT_OUTSIDE, 0i32, marrow.MENU_CLICK_PICKUP) == .Ok(false)
+    assert rt_menu_enqueue_click(mut b, 3u32, -1012i32, 9i32, 0i32, marrow.MENU_CLICK_PICKUP) == .Err(abi_vtable.SVC_ERR_BAD_ARG)
+    assert b.menu.pending.is_empty() && b.menu.virt.pending.len() == 1u64
+
+    rt_virt_menu_begin_hud(mut b, mut ctx)
+    ui.begin_frame_logical(mut ctx, 320i32, 200i32, 2.0f32, 55.0f32, 25.0f32, false, false, 0.0f32)
+    let _a0 = ui.slot_ex(mut ctx, "in", marrow.item_view_clone(iv), marrow.rect(10.0f32, 20.0f32, 18.0f32, 18.0f32), 0u8)
+    let _a1 = ui.slot_ex(mut ctx, "ghost", marrow.item_view_empty(), marrow.rect(30.0f32, 20.0f32, 18.0f32, 18.0f32), marrow.SLOT_FLAG_GHOST)
+    let a2 = ui.slot_ex(mut ctx, "inv0", marrow.item_view_empty(), marrow.rect(50.0f32, 20.0f32, 18.0f32, 18.0f32), marrow.SLOT_FLAG_PLAYER_INV)
+    assert a2.action == marrow.SlotAction.QuickMove
+
+    // Closing MarrowScreen clears virtual menu and queued actions; reopening bumps screen_gen.
+    let old_gen: u64 = vsi.screen_gen
+    b.marrow_screen_open = false
+    b.active_screen_id = 0u32
+    rt_virt_menu_begin_hud(mut b, mut ctx)
+    assert !ctx.publish_screen_slots && b.menu.virt.info is .None
+    b.marrow_screen_open = true
+    b.active_screen_id = 12u32
+    rt_virt_menu_begin_hud(mut b, mut ctx)
+    ui.begin_frame_logical(mut ctx, 320i32, 200i32, 2.0f32, 12.0f32, 22.0f32, false, false, 0.0f32)
+    let _r0 = ui.slot_ex(mut ctx, "in", marrow.item_view_empty(), marrow.rect(10.0f32, 20.0f32, 18.0f32, 18.0f32), 0u8)
+    rt_virt_menu_end_hud(mut b, mut ctx)
+    let .Some(vsi3) = b.menu.virt.screen_info else { assert false; return }
+    assert vsi3.screen_gen != old_gen
+}

@@ -28,8 +28,25 @@ pub const MMA1_OP_PLACE_RECIPE: u32 = 3u32
 pub const MMA1_OP_SELECT_TRADE: u32 = 4u32
 /// `MMA1` action opcode for `MenuWrite.menu_rename` (`24 + name_len` bytes).
 pub const MMA1_OP_RENAME: u32 = 5u32
+/// `MMA1` action opcode for `MenuWrite.menu_cancel_quick_craft`.
+pub const MMA1_OP_CANCEL_QUICK_CRAFT: u32 = 6u32
+/// `MMA1` action opcode for `MenuWrite.menu_select_bundle_item`.
+pub const MMA1_OP_SELECT_BUNDLE_ITEM: u32 = 7u32
 /// Maximum byte size of a single `MMA1` record (`24 + ANVIL_NAME_MAX_BYTES`).
 pub const MMA1_MAX_RECORD_BYTES: u64 = 174u64
+
+/// Four-byte little-endian magic `"MMS1"` (`0x31534D4D`) for companion container screen metadata records on `CFG_MENU_MIRROR_RING`.
+pub const MMS1_MAGIC: u32 = 0x3153_4D4Du32
+/// `MMS1` header flag bit 0: `1` when open screen metadata follows, `0` to clear metadata.
+pub const MMS1_FLAG_OPEN: u32 = 1u32 << 0u32
+/// Fixed byte size of the `MMS1` header (also the exact size of a clear record).
+pub const MMS1_HEADER_BYTES: u64 = 16u64
+/// Byte size of the `MMS1` header plus the 64-byte `MenuScreenInfo` for an open record.
+pub const MMS1_OPEN_PREFIX_BYTES: u64 = 80u64
+/// Maximum byte size of a single `MMS1` record (`80 + 512 * 32 + 256 + 256`).
+pub const MMS1_MAX_RECORD_BYTES: u64 = 16976u64
+/// High-bit tag separating virtual `MarrowScreen` `screen_gen` values from Java's monotonic counter.
+pub const VIRT_MENU_SCREEN_GEN_TAG: u64 = 0x4000_0000_0000_0000u64
 
 priv const RT_MENU_MIRROR_DRAIN_MAX: u32 = 64u32
 priv const RT_ITEM_DETAILS_DRAIN_MAX: u32 = 1024u32
@@ -79,6 +96,82 @@ pub struct MenuMirrorState {
     pub pending: Vec<PendingMenuAction>
     /// Flat UTF-8 payload storage referenced by queued `MMA1_OP_RENAME` entries (`arg2` offset, `arg0` len).
     pub pending_rename_bytes: Vec<u8>
+    /// Companion `MMS1` container screen layout, hover/focus, and carried equality snapshot.
+    pub screen_info: Option<marrow.MenuScreenInfo>
+    /// Companion `MMS1` per-slot metadata aligned with `slots`.
+    pub slot_meta: Vec<marrow.MenuSlotMeta>
+    /// Companion `MMS1` plain UTF-8 display title (capped at `MENU_TITLE_MAX_BYTES`).
+    pub title: Vec<u8>
+    /// Companion `MMS1` UTF-8 translation key (capped at `MENU_TITLE_MAX_BYTES`).
+    pub title_key: Vec<u8>
+    /// Virtual menu snapshot synthesized from an open `MarrowScreen`'s last `Hud2d` `Ui.slot_ex` calls.
+    pub virt: VirtualMenuState
+}
+
+/// Virtual open-menu snapshot and pending synthetic `SlotAction` FIFO for an open `MarrowScreen`.
+pub struct VirtualMenuState {
+    /// Virtual `MenuInfo` (`.None` when no `MarrowScreen` with emitted slots is active).
+    pub info: Option<marrow.MenuInfo>
+    /// Virtual `MenuScreenInfo` carrying `MENU_SCREEN_FLAG_MARROW_SCREEN`.
+    pub screen_info: Option<marrow.MenuScreenInfo>
+    /// Cursor-carried stack published via `Ui.set_screen_menu_meta`.
+    pub carried: marrow.StackHandle
+    /// Mirrored slot stacks aligned with `slot_meta` and `slot_id_hashes`.
+    pub slots: Vec<marrow.StackHandle>
+    /// Mirrored per-slot metadata.
+    pub slot_meta: Vec<marrow.MenuSlotMeta>
+    /// Qualified widget ID hashes aligned with `slots` for safe synthetic click routing.
+    pub slot_id_hashes: Vec<u64>
+    /// Raw `SLOT_FLAG_*` bits aligned with `slots` for refreshing `MAY_PLACE_HOVERED` on pointer move.
+    pub slot_raw_flags: Vec<u8>
+    /// Last active `MarrowScreen` `screen_id` (`0` when unset).
+    pub last_screen_id: u32
+    /// Whether a `MarrowScreen` was open on the last `Hud2d` frame.
+    pub was_open: bool
+    /// Monotonic counter incremented whenever a `MarrowScreen` opens or changes `screen_id`.
+    pub gen_seq: u64
+    /// Synthetic `SlotAction`s queued since the last `Hud2d` frame awaiting transfer to `UiContext`.
+    pub pending: Vec<ui.SynthSlotAction>
+    /// Set to `true` when `UiContext.synth_slot_queue` must be cleared before the next `Hud2d` frame.
+    pub needs_ui_clear: bool
+    /// 256-bit mask of mod slots whose already-transferred `UiContext.synth_slot_queue` entries must be dropped.
+    pub dropped_mod_slots: [u64; 4]
+}
+
+/// Returns an empty, closed `VirtualMenuState`.
+pub fn rt_virt_menu_new() -> VirtualMenuState {
+    VirtualMenuState {
+        info: .None,
+        screen_info: .None,
+        carried: marrow.stack_handle_empty(),
+        slots: Vec.new<marrow.StackHandle>(),
+        slot_meta: Vec.new<marrow.MenuSlotMeta>(),
+        slot_id_hashes: Vec.new<u64>(),
+        slot_raw_flags: Vec.new<u8>(),
+        last_screen_id: 0u32,
+        was_open: false,
+        gen_seq: 0u64,
+        pending: Vec.new<ui.SynthSlotAction>(),
+        needs_ui_clear: false,
+        dropped_mod_slots: [0u64; 4],
+    }
+}
+
+/// Clears the active virtual `MarrowScreen` menu snapshot and queued synthetic actions.
+pub fn rt_virt_menu_clear(mut v: VirtualMenuState) {
+    if v.was_open || v.info.is_some() || v.pending.len() > 0u64 {
+        v.needs_ui_clear = true
+    }
+    v.info = .None
+    v.screen_info = .None
+    v.carried = marrow.stack_handle_empty()
+    v.slots.clear()
+    v.slot_meta.clear()
+    v.slot_id_hashes.clear()
+    v.slot_raw_flags.clear()
+    v.was_open = false
+    v.last_screen_id = 0u32
+    v.pending.clear()
 }
 
 /// Returns an empty, closed `MenuMirrorState`.
@@ -95,6 +188,11 @@ pub fn rt_menu_state_new() -> MenuMirrorState {
         ),
         pending: Vec.new<PendingMenuAction>(),
         pending_rename_bytes: Vec.new<u8>(),
+        screen_info: .None,
+        slot_meta: Vec.new<marrow.MenuSlotMeta>(),
+        title: Vec.new<u8>(),
+        title_key: Vec.new<u8>(),
+        virt: rt_virt_menu_new(),
     }
 }
 
@@ -102,6 +200,15 @@ pub fn rt_menu_state_new() -> MenuMirrorState {
 pub fn rt_menu_actions_clear(mut b: HostBridge) {
     b.menu.pending.clear()
     b.menu.pending_rename_bytes.clear()
+    b.menu.virt.pending.clear()
+    b.menu.virt.needs_ui_clear = true
+}
+
+priv fn rt_menu_clear_screen_meta(mut st: MenuMirrorState) {
+    st.screen_info = .None
+    st.slot_meta.clear()
+    st.title.clear()
+    st.title_key.clear()
 }
 
 /// Clears the mirrored open-menu snapshot on `b` and drops all queued `MenuWrite` actions.
@@ -111,16 +218,55 @@ pub fn rt_menu_close_local(mut b: HostBridge) {
     b.menu.slots.clear()
     b.menu.data.clear()
     b.menu.offers.clear()
+    rt_menu_clear_screen_meta(mut b.menu)
     world_mirror.item_details_clear_all(mut b.menu.item_details)
     b.menu.pending.clear()
     b.menu.pending_rename_bytes.clear()
+    rt_virt_menu_clear(mut b.menu.virt)
 }
 
 /// Drops all queued `MenuWrite` actions owned by `slot`, preserving FIFO order of remaining items.
 /// Returns the number of dropped actions.
 pub fn rt_menu_actions_drop_slot(mut b: HostBridge, slot: u32) -> u32 {
+    let v_dropped: u32 = 0u32
+    if b.menu.virt.pending.len() > 0u64 {
+        let vw: u64 = 0u64
+        let vr: u64 = 0u64
+        let vn: u64 = b.menu.virt.pending.len()
+        while vr < vn {
+            let va: ui.SynthSlotAction = b.menu.virt.pending[vr]
+            if va.mod_slot == slot {
+                v_dropped += 1u32
+            } else {
+                if vw != vr {
+                    b.menu.virt.pending[vw] = va
+                }
+                vw += 1u64
+            }
+            vr += 1u64
+        }
+        while b.menu.virt.pending.len() > vw {
+            let _ = try { b.menu.virt.pending.pop()? } catch { NotFound { .. } => ui.SynthSlotAction {
+                slot_index: 0u32, id_hash: 0u64, action: marrow.SlotAction.None, mod_slot: 0u32,
+            } }
+        }
+    }
+    if slot < MAX_MOD_SLOTS {
+        let word: u64 = (slot / 64u32).to_u64()
+        let bit: u64 = 1u64 << (slot % 64u32).to_u64()
+        if b.menu.virt.was_open {
+            b.menu.virt.dropped_mod_slots[word] = b.menu.virt.dropped_mod_slots[word] | bit
+        }
+        if (b.menu_continue_slots[word] & bit) != 0u64 {
+            b.menu_continue_slots[word] = b.menu_continue_slots[word] & (~bit)
+            b.menu_continue_requested = b.menu_continue_slots[0u64] != 0u64
+                || b.menu_continue_slots[1u64] != 0u64
+                || b.menu_continue_slots[2u64] != 0u64
+                || b.menu_continue_slots[3u64] != 0u64
+        }
+    }
     if b.menu.pending.len() == 0u64 {
-        return 0u32
+        return v_dropped
     }
     let write_idx: u64 = 0u64
     let read_idx: u64 = 0u64
@@ -146,12 +292,12 @@ pub fn rt_menu_actions_drop_slot(mut b: HostBridge, slot: u32) -> u32 {
     if b.menu.pending.len() == 0u64 {
         b.menu.pending_rename_bytes.clear()
     }
-    dropped
+    dropped + v_dropped
 }
 
 /// Drops all queued `MenuWrite` actions owned by any slot in `base_slot .. base_slot + count`.
 pub fn rt_menu_actions_drop_range(mut b: HostBridge, base_slot: u32, count: u32) -> u32 {
-    if base_slot >= MAX_MOD_SLOTS || count == 0u32 || b.menu.pending.len() == 0u64 {
+    if base_slot >= MAX_MOD_SLOTS || count == 0u32 || (b.menu.pending.len() == 0u64 && b.menu.virt.pending.len() == 0u64 && !b.menu_continue_requested) {
         return 0u32
     }
     let max_n: u32 = MAX_MOD_SLOTS - base_slot
@@ -278,6 +424,7 @@ pub fn rt_menu_apply_snapshot(mut st: MenuMirrorState, src: [u8]) -> bool {
         st.slots.clear()
         st.data.clear()
         st.offers.clear()
+        rt_menu_clear_screen_meta(mut st)
         world_mirror.item_details_clear_all(mut st.item_details)
         st.pending.clear()
         st.pending_rename_bytes.clear()
@@ -326,8 +473,10 @@ pub fn rt_menu_apply_snapshot(mut st: MenuMirrorState, src: [u8]) -> bool {
     if !same_cid {
         st.pending.clear()
         st.pending_rename_bytes.clear()
+        rt_menu_clear_screen_meta(mut st)
         world_mirror.item_details_clear_all(mut st.item_details)
     }
+    rt_virt_menu_clear(mut st.virt)
     st.info = .Some(marrow.MenuInfo {
         menu_type_hash,
         container_id,
@@ -412,7 +561,7 @@ pub fn rt_menu_enqueue_click(
         return .Err(abi_vtable.SVC_ERR_BAD_ARG)
     }
     let .Some(info) = b.menu.info else {
-        return .Ok(false)
+        return rt_virt_menu_enqueue_click(mut b, mod_slot, container_id, slot, button, kind)
     }
     if info.container_id != container_id {
         return .Ok(false)
@@ -711,17 +860,26 @@ pub fn rt_drain_menu_mirror_ring(
     while seen < max_records && cur_len >= 0i64 {
         seen += 1u32
         let rec_len: u64 = cur_len.to_u64()
-        if rec_len < MMN1_HEADER_BYTES || rec_len > MMN1_MAX_RECORD_BYTES {
+        if rec_len < MMS1_HEADER_BYTES || rec_len > MMN1_MAX_RECORD_BYTES {
             let drop_buf: [u8; 0] = []
             let _d: i64 = dual_ring_pop(ring_addr, mut drop_buf)
         } else {
-            while buf.len() < rec_len {
-                buf.push(0u8)
+            if buf.len() < rec_len {
+                buf = Vec.filled<u8>(rec_len, 0u8)
             }
             let bv = buf.view_of_mut()
             let got: i64 = dual_ring_pop(ring_addr, mut bv[0u64..rec_len])
             if got == cur_len {
-                if rt_menu_apply_snapshot(mut st, buf.view_of()[0u64..rec_len]) {
+                let rec: [u8] = buf.view_of()[0u64..rec_len]
+                let magic: u32 = wire.get_u32_le(rec, 0u64)
+                let ok: bool = if magic == MMN1_MAGIC {
+                    rt_menu_apply_snapshot(mut st, rec)
+                } else if magic == MMS1_MAGIC {
+                    rt_menu_apply_screen_meta(mut st, rec)
+                } else {
+                    false
+                }
+                if ok {
                     applied += 1u32
                 }
             } else if got == DUAL_RING_CORRUPT {
@@ -974,4 +1132,524 @@ pub fn rt_flush_pending_menu_actions(mut b: HostBridge) -> u64 needs { sys.SysC 
         }
     }
     sent
+}
+
+/// Encodes one `MMS1` open container screen metadata record into `out`, returning bytes written
+/// or `0` when counts/lengths exceed caps or `out` is too small.
+pub fn rt_menu_encode_screen_meta(
+    mut out: [u8],
+    info: marrow.MenuScreenInfo,
+    slot_meta: [marrow.MenuSlotMeta],
+    title: [u8],
+    title_key: [u8],
+) -> u64 {
+    let sc: u64 = slot_meta.len()
+    let tl: u64 = title.len()
+    let kl: u64 = title_key.len()
+    let tcap: u64 = marrow.MENU_TITLE_MAX_BYTES.to_u64()
+    if sc > marrow.MENU_MAX_SLOTS.to_u64() || tl > tcap || kl > tcap {
+        return 0u64
+    }
+    let total: u64 = MMS1_OPEN_PREFIX_BYTES + sc * marrow.MENU_SLOT_META_WIRE_BYTES + tl + kl
+    if out.len() < total {
+        return 0u64
+    }
+    wire.put_u32_le(mut out, 0u64, MMS1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MMS1_FLAG_OPEN)
+    wire.put_u32_le(mut out, 8u64, sc.to_u32())
+    wire.put_u16_le(mut out, 12u64, tl.to_u16())
+    wire.put_u16_le(mut out, 14u64, kl.to_u16())
+    let _si: bool = marrow.encode_menu_screen_info(mut out[16u64..80u64], info)
+    let i: u64 = 0u64
+    while i < sc {
+        let off: u64 = MMS1_OPEN_PREFIX_BYTES + i * marrow.MENU_SLOT_META_WIRE_BYTES
+        let _sm: bool = marrow.encode_menu_slot_meta(mut out[off..(off + marrow.MENU_SLOT_META_WIRE_BYTES)], slot_meta[i])
+        i += 1u64
+    }
+    let t_base: u64 = MMS1_OPEN_PREFIX_BYTES + sc * marrow.MENU_SLOT_META_WIRE_BYTES
+    let ti: u64 = 0u64
+    while ti < tl {
+        out[t_base + ti] = title[ti]
+        ti += 1u64
+    }
+    let k_base: u64 = t_base + tl
+    let ki: u64 = 0u64
+    while ki < kl {
+        out[k_base + ki] = title_key[ki]
+        ki += 1u64
+    }
+    total
+}
+
+/// Decodes and applies one `MMS1` companion screen-metadata record onto `st`.
+///
+/// Drops pending `MenuWrite` actions when `screen_gen` changes (for example when `InventoryScreen`
+/// is closed and reopened with the same `container_id == 0`). Returns `false` without mutating `st`
+/// when `src` is malformed or targets a different `container_id` than `st.info`.
+pub fn rt_menu_apply_screen_meta(mut st: MenuMirrorState, src: [u8]) -> bool {
+    if src.len() < MMS1_HEADER_BYTES || src.len() > MMS1_MAX_RECORD_BYTES {
+        return false
+    }
+    if wire.get_u32_le(src, 0u64) != MMS1_MAGIC {
+        return false
+    }
+    let flags: u32 = wire.get_u32_le(src, 4u64)
+    if (flags & (~MMS1_FLAG_OPEN)) != 0u32 {
+        return false
+    }
+    let slot_count: u32 = wire.get_u32_le(src, 8u64)
+    let title_len: u64 = wire.get_u16_le(src, 12u64).to_u64()
+    let title_key_len: u64 = wire.get_u16_le(src, 14u64).to_u64()
+    if (flags & MMS1_FLAG_OPEN) == 0u32 {
+        if src.len() != MMS1_HEADER_BYTES || slot_count != 0u32 || title_len != 0u64 || title_key_len != 0u64 {
+            return false
+        }
+        rt_menu_clear_screen_meta(mut st)
+        return true
+    }
+    let tcap: u64 = marrow.MENU_TITLE_MAX_BYTES.to_u64()
+    if slot_count > marrow.MENU_MAX_SLOTS || title_len > tcap || title_key_len > tcap {
+        return false
+    }
+    let sc: u64 = slot_count.to_u64()
+    let t_base: u64 = MMS1_OPEN_PREFIX_BYTES + sc * marrow.MENU_SLOT_META_WIRE_BYTES
+    let k_base: u64 = t_base + title_len
+    let expected: u64 = k_base + title_key_len
+    if src.len() != expected {
+        return false
+    }
+    let .Some(sinfo) = marrow.decode_menu_screen_info(src[16u64..80u64]) else {
+        return false
+    }
+    let .Some(minfo) = st.info else {
+        return false
+    }
+    if sinfo.container_id != minfo.container_id || sinfo.screen_gen == 0u64 {
+        return false
+    }
+    let t_slice: [u8] = src[t_base..k_base]
+    let k_slice: [u8] = src[k_base..expected]
+    let t_ok: bool = try { std.bytes.validate_utf8(t_slice)?; true } catch { std.Malformed { .. } => false }
+    let k_ok: bool = try { std.bytes.validate_utf8(k_slice)?; true } catch { std.Malformed { .. } => false }
+    if !t_ok || !k_ok {
+        return false
+    }
+    if st.screen_info is .Some(prev) {
+        if prev.screen_gen != sinfo.screen_gen {
+            st.pending.clear()
+            st.pending_rename_bytes.clear()
+        }
+    }
+    st.screen_info = .Some(sinfo)
+    st.slot_meta.clear()
+    let i: u64 = 0u64
+    while i < sc {
+        let off: u64 = MMS1_OPEN_PREFIX_BYTES + i * marrow.MENU_SLOT_META_WIRE_BYTES
+        let m: marrow.MenuSlotMeta = marrow.decode_menu_slot_meta(
+            src[off..(off + marrow.MENU_SLOT_META_WIRE_BYTES)],
+        ) ?? marrow.menu_slot_meta_empty()
+        st.slot_meta.push(m)
+        i += 1u64
+    }
+    st.title.clear()
+    let ti: u64 = 0u64
+    while ti < title_len {
+        st.title.push(t_slice[ti])
+        ti += 1u64
+    }
+    st.title_key.clear()
+    let ki: u64 = 0u64
+    while ki < title_key_len {
+        st.title_key.push(k_slice[ki])
+        ki += 1u64
+    }
+    true
+}
+
+/// Validates and enqueues a `MenuWrite.menu_cancel_quick_craft` action owned by `mod_slot`.
+///
+/// Returns `.Err(abi_vtable.SVC_ERR_BAD_ARG)` when `button` is outside `-1..=2`.
+/// Returns `.Ok(false)` when no vanilla menu is open, `container_id` mismatches, or the queue is full.
+pub fn rt_menu_enqueue_cancel_quick_craft(
+    mut b: HostBridge,
+    mod_slot: u32,
+    container_id: i32,
+    button: i32,
+    skip_next_release: bool,
+) -> Result<bool, i32> {
+    if !marrow.menu_quick_craft_button_valid(button) {
+        return .Err(abi_vtable.SVC_ERR_BAD_ARG)
+    }
+    let .Some(info) = b.menu.info else {
+        return .Ok(false)
+    }
+    if info.container_id != container_id || b.menu.pending.len() >= marrow.MENU_MAX_PENDING_ACTIONS {
+        return .Ok(false)
+    }
+    b.menu.pending.push(PendingMenuAction {
+        mod_slot,
+        op: MMA1_OP_CANCEL_QUICK_CRAFT,
+        container_id,
+        arg0: button,
+        arg1: if skip_next_release { 1i32 } else { 0i32 },
+        arg2: 0u32,
+    })
+    .Ok(true)
+}
+
+/// Validates and enqueues a `MenuWrite.menu_select_bundle_item` action owned by `mod_slot`.
+///
+/// Returns `false` cleanly when no vanilla menu is open, `container_id` mismatches, `slot` is out
+/// of range or mirrored metadata shows it is not a bundle, `selected_index < -1`, or the queue is full.
+pub fn rt_menu_enqueue_select_bundle_item(
+    mut b: HostBridge,
+    mod_slot: u32,
+    container_id: i32,
+    slot: u32,
+    selected_index: i32,
+) -> bool {
+    if mod_slot >= MAX_MOD_SLOTS || selected_index < -1i32 {
+        return false
+    }
+    let .Some(info) = b.menu.info else {
+        return false
+    }
+    if info.container_id != container_id || slot >= info.slot_count {
+        return false
+    }
+    let su: u64 = slot.to_u64()
+    if su < b.menu.slot_meta.len() {
+        if (b.menu.slot_meta[su].flags & marrow.MENU_SLOT_FLAG_IS_BUNDLE) == 0u32 {
+            return false
+        }
+    } else if su >= b.menu.slots.len() || marrow.stack_handle_is_empty(b.menu.slots[su]) {
+        return false
+    }
+    if b.menu.pending.len() >= marrow.MENU_MAX_PENDING_ACTIONS {
+        return false
+    }
+    b.menu.pending.push(PendingMenuAction {
+        mod_slot,
+        op: MMA1_OP_SELECT_BUNDLE_ITEM,
+        container_id,
+        arg0: slot.to_i32(),
+        arg1: selected_index,
+        arg2: 0u32,
+    })
+    true
+}
+
+/// Records a `MenuWrite.menu_request_continue()` request during an active `HOOK_SCREEN_MOUSE`.
+pub fn rt_menu_request_continue(mut b: HostBridge, mod_slot: u32) -> bool {
+    if mod_slot >= MAX_MOD_SLOTS || b.current_screen_mouse_event.is_none() || b.menu.info.is_none() {
+        return false
+    }
+    let word: u64 = (mod_slot / 64u32).to_u64()
+    let bit: u64 = 1u64 << (mod_slot % 64u32).to_u64()
+    b.menu_continue_slots[word] = b.menu_continue_slots[word] | bit
+    b.menu_continue_requested = true
+    true
+}
+
+/// Routes a `MenuWrite.menu_click` against an open virtual `MarrowScreen` into its bounded
+/// synthetic `SlotAction` FIFO (drained 1 action per `Hud2d` frame, bypassing `DoubleClickState`).
+pub fn rt_virt_menu_enqueue_click(
+    mut b: HostBridge,
+    mod_slot: u32,
+    container_id: i32,
+    slot: i32,
+    button: i32,
+    kind: u32,
+) -> Result<bool, i32> {
+    let .Some(vinfo) = b.menu.virt.info else {
+        return .Ok(false)
+    }
+    if vinfo.container_id != container_id {
+        return .Ok(false)
+    }
+    if slot == marrow.MENU_SLOT_OUTSIDE {
+        return .Ok(false)
+    }
+    if !marrow.menu_slot_valid(slot, vinfo.slot_count) {
+        return .Err(abi_vtable.SVC_ERR_BAD_ARG)
+    }
+    let act: marrow.SlotAction = if kind == marrow.MENU_CLICK_PICKUP && button == 0i32 {
+        marrow.SlotAction.PickupAll
+    } else if kind == marrow.MENU_CLICK_PICKUP && button == 1i32 {
+        marrow.SlotAction.PickupHalf
+    } else if kind == marrow.MENU_CLICK_QUICK_MOVE && (button == 0i32 || button == 1i32) {
+        marrow.SlotAction.QuickMove
+    } else if kind == marrow.MENU_CLICK_PICKUP_ALL && button == 0i32 {
+        marrow.SlotAction.PickupAllMatching
+    } else {
+        return .Ok(false)
+    }
+    if b.menu.virt.pending.len() >= marrow.MENU_MAX_PENDING_ACTIONS {
+        return .Ok(false)
+    }
+    let su: u64 = slot.to_u64()
+    let id_hash: u64 = if su < b.menu.virt.slot_id_hashes.len() {
+        b.menu.virt.slot_id_hashes[su]
+    } else {
+        0u64
+    }
+    b.menu.virt.pending.push(ui.SynthSlotAction {
+        slot_index: slot.to_u32(),
+        id_hash,
+        action: act,
+        mod_slot,
+    })
+    .Ok(true)
+}
+
+/// Transfers queued virtual `MarrowScreen` synthetic `SlotAction`s into `ctx` and configures
+/// `ctx.publish_screen_slots` right before `ui.begin_frame_logical`.
+pub fn rt_virt_menu_begin_hud(mut b: HostBridge, mut ctx: ui.UiContext) {
+    let open: bool = rt_bridge_has_marrow_screen(b) && b.menu.info.is_none()
+    let sid: u32 = b.active_screen_id
+    if !open || (b.menu.virt.was_open && b.menu.virt.last_screen_id != sid) {
+        rt_virt_menu_clear(mut b.menu.virt)
+        ui.clear_synth_slot_actions(mut ctx)
+        b.menu.virt.needs_ui_clear = false
+        b.menu.virt.dropped_mod_slots = [0u64; 4]
+    } else if b.menu.virt.needs_ui_clear {
+        ui.clear_synth_slot_actions(mut ctx)
+        b.menu.virt.needs_ui_clear = false
+        b.menu.virt.dropped_mod_slots = [0u64; 4]
+    } else if b.menu.virt.dropped_mod_slots[0u64] != 0u64
+        || b.menu.virt.dropped_mod_slots[1u64] != 0u64
+        || b.menu.virt.dropped_mod_slots[2u64] != 0u64
+        || b.menu.virt.dropped_mod_slots[3u64] != 0u64
+    {
+        let wi: u64 = 0u64
+        while wi < 4u64 {
+            let wm: u64 = b.menu.virt.dropped_mod_slots[wi]
+            if wm != 0u64 {
+                let bi: u64 = 0u64
+                while bi < 64u64 {
+                    if (wm & (1u64 << bi)) != 0u64 {
+                        let _d: u32 = ui.drop_synth_slot_actions_for_mod(mut ctx, (wi * 64u64 + bi).to_u32())
+                    }
+                    bi += 1u64
+                }
+            }
+            wi += 1u64
+        }
+        b.menu.virt.dropped_mod_slots = [0u64; 4]
+    }
+    if open && b.menu.virt.pending.len() > 0u64 {
+        let i: u64 = 0u64
+        let n: u64 = b.menu.virt.pending.len()
+        while i < n {
+            let _ok: bool = ui.push_synth_slot_action(mut ctx, b.menu.virt.pending[i])
+            i += 1u64
+        }
+        b.menu.virt.pending.clear()
+    }
+    ctx.publish_screen_slots = open
+}
+
+/// Rebuilds `b.menu.virt` from `ctx.frame_slots` after a `HOOK_HUD_2D` pass completes.
+pub fn rt_virt_menu_end_hud(mut b: HostBridge, mut ctx: ui.UiContext) {
+    let open: bool = rt_bridge_has_marrow_screen(b) && b.menu.info.is_none()
+    let n: u64 = ctx.frame_slots.len()
+    if !open || n == 0u64 {
+        if !open {
+            rt_virt_menu_clear(mut b.menu.virt)
+            ui.clear_synth_slot_actions(mut ctx)
+            b.menu.virt.needs_ui_clear = false
+        } else {
+            b.menu.virt.info = .None
+            b.menu.virt.screen_info = .None
+            b.menu.virt.carried = marrow.stack_handle_empty()
+            b.menu.virt.slots.clear()
+            b.menu.virt.slot_meta.clear()
+            b.menu.virt.slot_id_hashes.clear()
+            b.menu.virt.slot_raw_flags.clear()
+            b.menu.virt.pending.clear()
+            ui.clear_synth_slot_actions(mut ctx)
+        }
+        return
+    }
+    let sid: u32 = b.active_screen_id
+    if !b.menu.virt.was_open || b.menu.virt.last_screen_id != sid {
+        b.menu.virt.gen_seq += 1u64
+        b.menu.virt.was_open = true
+        b.menu.virt.last_screen_id = sid
+        b.menu.virt.pending.clear()
+        ui.clear_synth_slot_actions(mut ctx)
+    }
+    let cid: i32 = marrow.marrow_screen_container_id(sid)
+    let (ck, camt, caux, ceq): (u64, i64, u64, u64) = ui.item_view_menu_identity(ctx.frame_menu_carried)
+    let carried_non_empty: bool = ceq != 0u64
+    let carried_sh: marrow.StackHandle = if carried_non_empty {
+        marrow.StackHandle { key: resource.key_from_bits(ck), amount: camt, aux_val: caux }
+    } else {
+        marrow.stack_handle_empty()
+    }
+    let hovered_idx: i32 = -1i32
+    let hovered_non_empty: bool = false
+    let min_x: i32 = 0i32
+    let min_y: i32 = 0i32
+    let max_x: i32 = 0i32
+    let max_y: i32 = 0i32
+    let i: u64 = 0u64
+    while i < n {
+        let ps: ui.PublishedSlot = ctx.frame_slots[i]
+        let x0: i32 = ps.x.to_i32()
+        let y0: i32 = ps.y.to_i32()
+        let x1: i32 = x0 + ps.w.to_i32()
+        let y1: i32 = y0 + ps.h.to_i32()
+        if i == 0u64 {
+            min_x = x0
+            min_y = y0
+            max_x = x1
+            max_y = y1
+        } else {
+            if x0 < min_x { min_x = x0 }
+            if y0 < min_y { min_y = y0 }
+            if x1 > max_x { max_x = x1 }
+            if y1 > max_y { max_y = y1 }
+        }
+        if ps.hovered {
+            hovered_idx = i.to_i32()
+            hovered_non_empty = ps.eq_id != 0u64
+        }
+        i += 1u64
+    }
+    b.menu.virt.slots.clear()
+    b.menu.virt.slot_meta.clear()
+    b.menu.virt.slot_id_hashes.clear()
+    b.menu.virt.slot_raw_flags.clear()
+    let j: u64 = 0u64
+    while j < n {
+        let ps: ui.PublishedSlot = ctx.frame_slots[j]
+        let occ: bool = ps.eq_id != 0u64
+        let is_player: bool = (ps.slot_flags & marrow.SLOT_FLAG_PLAYER_INV) != 0u8
+        let is_out: bool = (ps.slot_flags & marrow.SLOT_FLAG_OUTPUT) != 0u8
+        let is_ghost: bool = (ps.slot_flags & marrow.SLOT_FLAG_GHOST) != 0u8
+        let is_ign: bool = (ps.slot_flags & marrow.SLOT_FLAG_IGNORED) != 0u8 || is_ghost
+        let is_ro: bool = (ps.slot_flags & marrow.SLOT_FLAG_READ_ONLY) != 0u8
+        let can_place: bool = !is_ro && !is_out && !is_ghost
+        let mflags: u32 = marrow.MENU_SLOT_FLAG_ACTIVE | marrow.MENU_SLOT_FLAG_HIGHLIGHTABLE
+        if is_player { mflags = mflags | marrow.MENU_SLOT_FLAG_PLAYER_INV }
+        if is_ghost { mflags = mflags | marrow.MENU_SLOT_FLAG_FAKE }
+        if is_out { mflags = mflags | marrow.MENU_SLOT_FLAG_RESULT }
+        if is_ign { mflags = mflags | marrow.MENU_SLOT_FLAG_IGNORED }
+        if !is_ro && !is_ghost { mflags = mflags | marrow.MENU_SLOT_FLAG_MAY_PICKUP }
+        if can_place && carried_non_empty { mflags = mflags | marrow.MENU_SLOT_FLAG_MAY_PLACE_CARRIED }
+        if can_place && hovered_non_empty { mflags = mflags | marrow.MENU_SLOT_FLAG_MAY_PLACE_HOVERED }
+        let sec: u8 = if is_player {
+            marrow.MENU_SLOT_SECTION_INVENTORY
+        } else if is_out {
+            marrow.MENU_SLOT_SECTION_RESULT
+        } else {
+            marrow.MENU_SLOT_SECTION_CONTAINER
+        }
+        b.menu.virt.slots.push(if occ {
+            marrow.StackHandle { key: resource.key_from_bits(ps.key), amount: ps.count, aux_val: ps.aux }
+        } else {
+            marrow.stack_handle_empty()
+        })
+        b.menu.virt.slot_meta.push(marrow.MenuSlotMeta {
+            x: ps.x,
+            y: ps.y,
+            w: ps.w,
+            h: ps.h,
+            section: sec,
+            pad: 0u8,
+            container_slot: j.to_u16(),
+            flags: mflags,
+            max_stack: 64u16,
+            max_stack_carried: if carried_non_empty && can_place { 64u16 } else { 0u16 },
+            max_stack_hovered: if hovered_non_empty && can_place { 64u16 } else { 0u16 },
+            stack_max_stack: if occ { 64u16 } else { 0u16 },
+            eq_id: ps.eq_id,
+        })
+        b.menu.virt.slot_id_hashes.push(ps.id_hash)
+        b.menu.virt.slot_raw_flags.push(ps.slot_flags)
+        j += 1u64
+    }
+    let psc: u32 = 0u32
+    let ri: u64 = n
+    while ri > 0u64 {
+        ri -= 1u64
+        if (ctx.frame_slots[ri].slot_flags & marrow.SLOT_FLAG_PLAYER_INV) != 0u8 {
+            psc += 1u32
+        } else {
+            break
+        }
+    }
+    b.menu.virt.carried = carried_sh
+    b.menu.virt.info = .Some(marrow.MenuInfo {
+        menu_type_hash: 0u64,
+        container_id: cid,
+        state_id: 0i32,
+        slot_count: n.to_u32(),
+        player_slot_count: psc,
+        data_count: 0u32,
+        offer_count: 0u32,
+    })
+    b.menu.virt.screen_info = .Some(marrow.MenuScreenInfo {
+        screen_gen: VIRT_MENU_SCREEN_GEN_TAG | (b.menu.virt.gen_seq & 0x3FFF_FFFF_FFFF_FFFFu64),
+        container_id: cid,
+        left_pos: min_x,
+        top_pos: min_y,
+        image_width: if max_x > min_x { max_x - min_x } else { 0i32 },
+        image_height: if max_y > min_y { max_y - min_y } else { 0i32 },
+        hovered_slot: hovered_idx,
+        focused_slot: -1i32,
+        flags: marrow.MENU_SCREEN_FLAG_MARROW_SCREEN | (ctx.frame_menu_flags & marrow.MENU_SCREEN_META_OPT_MASK),
+        carried_eq_id: ceq,
+        carried_max_stack: if carried_non_empty { 64u32 } else { 0u32 },
+        carried_flags: 0u32,
+        hovered_meta_id: 0u32,
+        focused_meta_id: 0u32,
+    })
+}
+
+/// Refreshes `b.menu.virt.screen_info.hovered_slot` and `MAY_PLACE_HOVERED` against live logical GUI
+/// pointer coordinates `(mx, my)` right before dispatching `HOOK_SCREEN_MOUSE` on a `MarrowScreen`.
+@budget(max_heap_allocs: 0)
+pub fn rt_virt_menu_refresh_hover(mut v: VirtualMenuState, mx: f64, my: f64) {
+    let .Some(si) = v.screen_info else {
+        return
+    }
+    let n: u64 = v.slot_meta.len()
+    let hovered_idx: i32 = -1i32
+    let hovered_non_empty: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let m: marrow.MenuSlotMeta = v.slot_meta[i]
+        let x0: f64 = m.x.to_i32().to_f64()
+        let y0: f64 = m.y.to_i32().to_f64()
+        let x1: f64 = x0 + m.w.to_u32().to_f64()
+        let y1: f64 = y0 + m.h.to_u32().to_f64()
+        if mx >= x0 && mx < x1 && my >= y0 && my < y1 {
+            hovered_idx = i.to_i32()
+            hovered_non_empty = m.eq_id != 0u64
+        }
+        i += 1u64
+    }
+    if si.hovered_slot == hovered_idx {
+        return
+    }
+    let next_si: marrow.MenuScreenInfo = si
+    next_si.hovered_slot = hovered_idx
+    v.screen_info = .Some(next_si)
+    let j: u64 = 0u64
+    while j < n {
+        let rf: u8 = if j < v.slot_raw_flags.len() { v.slot_raw_flags[j] } else { 0u8 }
+        let can_place: bool = (rf & (marrow.SLOT_FLAG_READ_ONLY | marrow.SLOT_FLAG_OUTPUT | marrow.SLOT_FLAG_GHOST)) == 0u8
+        let m: marrow.MenuSlotMeta = v.slot_meta[j]
+        if can_place && hovered_non_empty {
+            m.flags = m.flags | marrow.MENU_SLOT_FLAG_MAY_PLACE_HOVERED
+            m.max_stack_hovered = 64u16
+        } else {
+            m.flags = m.flags & (~marrow.MENU_SLOT_FLAG_MAY_PLACE_HOVERED)
+            m.max_stack_hovered = 0u16
+        }
+        v.slot_meta[j] = m
+        j += 1u64
+    }
 }

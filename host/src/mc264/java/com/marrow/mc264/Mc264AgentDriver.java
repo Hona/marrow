@@ -338,6 +338,29 @@ final class Mc264AgentDriver {
                     relMovePrimed = true;
                 }
             }
+            // Flush accumulated movement immediately while a screen is open so queued drag
+            // waypoints inside the same tick never coalesce and skip intermediate slots.
+            if (resetGen == gen && mc.gui != null && mc.gui.screen() != null && !mh.isMouseGrabbed()) {
+                int prevTransient = transientGlfwMods;
+                int prevMods = runtime.inputNormalizer().getKeyModsMask();
+                if (glfwMods != 0) {
+                    transientGlfwMods = glfwMods;
+                    int effSdl = heldSdlMods | InputDpiNormalizer.glfwToSdlMods(glfwMods);
+                    runtime.inputNormalizer().setKeyModsMask(InputDpiNormalizer.sdlMods(effSdl));
+                }
+                try {
+                    mh.handleAccumulatedMovement();
+                } finally {
+                    if (resetGen == gen) {
+                        transientGlfwMods = prevTransient;
+                        if (glfwMods != 0) {
+                            runtime.inputNormalizer().setKeyModsMask(prevMods);
+                        }
+                    } else {
+                        transientGlfwMods = 0;
+                    }
+                }
+            }
             return;
         }
 
@@ -650,6 +673,8 @@ final class Mc264AgentDriver {
         } else {
             sb.append("null");
         }
+        sb.append(",\"menu\":");
+        Mc264ContainerScreen.appendAgentMenuJson(sb, mc, screen);
         sb.append(",\"player\":");
         LocalPlayer p = mc.player;
         if (p == null) {

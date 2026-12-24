@@ -3379,6 +3379,31 @@ test "act_real_input_parsing_and_state_client_server_json" {
     assert evs[16u64] == .Key { code: 259u32, action: KEY_ACTION_REPEAT, mods: 0u8, hold_ticks: 0u32 }
     assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 20u64, "{\"idle\":true}").0 == 200u16
 
+    // 1a. drag expands multi-waypoint drags (array and object points) with step_ticks and rejects bad payloads.
+    assert send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 20u64,
+        "{\"type\":\"drag\",\"button\":\"right\",\"space\":\"gui\",\"mods\":[\"shift\"],\"points\":[[10,20],[28,20],{\"x\":46,\"y\":20}]}",
+    ).0 == 200u16
+    let devs: Vec<PendingInput> = take_pending_input(mut srv)
+    let df: u32 = (MOD_SHIFT.to_u32()) << wire.SYNTH_MOUSE_MODS_SHIFT
+    assert devs.len() == 7u64
+    assert devs[0u64] == .Mouse { x: 10.0f32, y: 20.0f32, button: 1u8, action: MOUSE_ACTION_DOWN, flags: df }
+    assert devs[1u64] == .WaitTicks { ticks: 1u32 }
+    assert devs[2u64] == .Mouse { x: 28.0f32, y: 20.0f32, button: 0u8, action: MOUSE_ACTION_MOVE, flags: df }
+    assert devs[3u64] == .WaitTicks { ticks: 1u32 }
+    assert devs[4u64] == .Mouse { x: 46.0f32, y: 20.0f32, button: 0u8, action: MOUSE_ACTION_MOVE, flags: df }
+    assert devs[5u64] == .WaitTicks { ticks: 1u32 }
+    assert devs[6u64] == .Mouse { x: 46.0f32, y: 20.0f32, button: 1u8, action: MOUSE_ACTION_UP, flags: df }
+    assert send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 20u64,
+        "{\"type\":\"drag\",\"space\":\"gui\",\"step_ticks\":0,\"points\":[[1,2],[3,4]]}",
+    ).0 == 200u16
+    assert take_pending_input(mut srv).len() == 3u64
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 20u64, "{\"type\":\"drag\",\"points\":[[1,2]]}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 20u64, "{\"type\":\"drag\",\"points\":[[1,2,3],[4,5]]}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 20u64, "{\"type\":\"drag\",\"points\":[[-1,2],[4,5]]}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 20u64, "{\"type\":\"drag\",\"step_ticks\":1001,\"points\":[[1,2],[4,5]]}").0 == 400u16
+
     // 1b. type_text/type without id stays in pending_input FIFO ahead of following key; with id stays on ui.
     assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 21u64, "{\"type\":\"type_text\",\"text\":\"iron\"}").0 == 200u16
     assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 22u64, "{\"type\":\"key\",\"key\":\"Enter\"}").0 == 200u16

@@ -358,6 +358,8 @@ pub enum AgentAction {
     MouseMove(f32, f32, u32),
     /// Virtual mouse wheel scroll `(optional_pos, dx, dy, flags)`.
     Scroll(Option<(f32, f32)>, f32, f32, u32),
+    /// Virtual multi-waypoint pointer drag `(points, button, flags, step_ticks)` (2..=64 points).
+    Drag(Vec<(f32, f32)>, u8, u32, u32),
     /// Virtual UI slider update routed to `ui.inject_slider`.
     Slider(str, f32),
     /// Virtual UI text input update routed to `ui.inject_text`.
@@ -2971,6 +2973,54 @@ priv fn parse_action_bytes(raw: [u8]) -> ActionParse {
         return .Parsed(.MouseMove(x, y, space_flag))
     }
 
+    if kind == "drag" {
+        let .Some(button) = parse_mouse_button(c) else { return .NotCore }
+        let .Some(space_flag) = parse_mouse_space_flag(c) else { return .NotCore }
+        let .Some(mods) = parse_mods_mask(c) else { return .NotCore }
+        let step_opt: Option<std.json.Cursor> = try { c.opt_field("step_ticks")? } catch { std.json.Bad { .. } => return .NotCore }
+        let step_ticks: u32 = match step_opt {
+            .None => 1u32,
+            .Some(sc) => {
+                let sv: u64 = try { sc.as_u64()? } catch { std.json.Bad { .. } => return .NotCore }
+                if sv > 1000u64 { return .NotCore }
+                sv.to_u32()
+            },
+        }
+        let pts_cur: std.json.Cursor = try { c.field("points")? } catch { std.json.Bad { .. } => return .NotCore }
+        let is_arr: bool = try { pts_cur.kind()? == .Array } catch { std.json.Bad { .. } => false }
+        if !is_arr { return .NotCore }
+        let pts: Vec<(f32, f32)> = Vec.new<(f32, f32)>()
+        let i: u64 = 0u64
+        while i <= 64u64 {
+            let elem_opt: Option<std.json.Cursor> = try {
+                .Some(pts_cur.index(i)?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            let .Some(ec) = elem_opt else { break }
+            if i >= 64u64 { return .NotCore }
+            let ek_arr: bool = try { ec.kind()? == .Array } catch { std.json.Bad { .. } => false }
+            let (px, py): (f32, f32) = if ek_arr {
+                let xc: std.json.Cursor = try { ec.index(0u64)? } catch { std.json.Bad { .. } => return .NotCore }
+                let yc: std.json.Cursor = try { ec.index(1u64)? } catch { std.json.Bad { .. } => return .NotCore }
+                let extra: bool = try { let _ = ec.index(2u64)?; true } catch { std.json.Bad { .. } => false }
+                if extra { return .NotCore }
+                let .Some(xv) = parse_mouse_delta_cursor(xc) else { return .NotCore }
+                let .Some(yv) = parse_mouse_delta_cursor(yc) else { return .NotCore }
+                if xv < 0.0f32 || yv < 0.0f32 { return .NotCore }
+                (xv, yv)
+            } else {
+                let .Some(xv) = parse_mouse_coord(ec, "x") else { return .NotCore }
+                let .Some(yv) = parse_mouse_coord(ec, "y") else { return .NotCore }
+                (xv, yv)
+            }
+            pts.push((px, py))
+            i += 1u64
+        }
+        if pts.len() < 2u64 { return .NotCore }
+        return .Parsed(.Drag(move pts, button, space_flag | pack_mouse_mods(mods), step_ticks))
+    }
+
     if kind == "scroll" {
         let .Some(space_flag) = parse_mouse_space_flag(c) else { return .NotCore }
         let .Some(mods) = parse_mods_mask(c) else { return .NotCore }
@@ -3214,6 +3264,38 @@ pub fn apply_action(
                     srv.pending_mouse.push(PendingMouse { x: px, y: py, button: 0u8, action: MOUSE_ACTION_MOVE })
                 }
                 srv.pending_mouse.push(PendingMouse { x: dx, y: dy, button: 0u8, action: MOUSE_ACTION_SCROLL })
+            }
+        },
+        .Drag(pts, button, flags, step_ticks) => {
+            if pts.len() >= 2u64 {
+                let (x0, y0): (f32, f32) = pts[0u64]
+                if srv.host_synth_input {
+                    srv.pending_input.push(.Mouse { x: x0, y: y0, button: button, action: MOUSE_ACTION_DOWN, flags: flags })
+                    if step_ticks > 0u32 {
+                        srv.pending_input.push(.WaitTicks { ticks: step_ticks })
+                    }
+                    let di: u64 = 1u64
+                    while di < pts.len() {
+                        let (px, py): (f32, f32) = pts[di]
+                        srv.pending_input.push(.Mouse { x: px, y: py, button: 0u8, action: MOUSE_ACTION_MOVE, flags: flags })
+                        if step_ticks > 0u32 {
+                            srv.pending_input.push(.WaitTicks { ticks: step_ticks })
+                        }
+                        di += 1u64
+                    }
+                    let (xl, yl): (f32, f32) = pts[pts.len() - 1u64]
+                    srv.pending_input.push(.Mouse { x: xl, y: yl, button: button, action: MOUSE_ACTION_UP, flags: flags })
+                } else {
+                    srv.pending_mouse.push(PendingMouse { x: x0, y: y0, button: button, action: MOUSE_ACTION_DOWN })
+                    let di: u64 = 1u64
+                    while di < pts.len() {
+                        let (px, py): (f32, f32) = pts[di]
+                        srv.pending_mouse.push(PendingMouse { x: px, y: py, button: 0u8, action: MOUSE_ACTION_MOVE })
+                        di += 1u64
+                    }
+                    let (xl, yl): (f32, f32) = pts[pts.len() - 1u64]
+                    srv.pending_mouse.push(PendingMouse { x: xl, y: yl, button: button, action: MOUSE_ACTION_UP })
+                }
             }
         },
         .Slider(id, val) => {

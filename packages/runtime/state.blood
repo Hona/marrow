@@ -96,6 +96,19 @@ pub const CLIENT_COMMAND_MAILBOX_HEADER_BYTES: u64 = 4u64
 /// Exact byte size of the client command mailbox region (`4 + wire.STATUS_MAX_BYTES`).
 pub const CLIENT_COMMAND_MAILBOX_BYTES: u64 = 4u64 + wire.STATUS_MAX_BYTES
 
+/// Config key carrying the host-published reusable off-heap screen-mouse mailbox (`MSM1`)
+/// descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_SCREEN_MOUSE_REGION: str = "marrow.screen_mouse_region"
+
+/// Four-byte little-endian magic `"MSM1"` (`0x314D534D`) for active `HOOK_SCREEN_MOUSE` mailbox payloads.
+pub const MSM1_MAGIC: u32 = 0x314D_534Du32
+
+/// Header byte size (`magic: u32`, `reserved: u32`) of the `MSM1` screen-mouse mailbox region.
+pub const SCREEN_MOUSE_MAILBOX_HEADER_BYTES: u64 = 8u64
+
+/// Exact byte size of the `MSM1` screen-mouse mailbox region (`8 + 40 = 48`).
+pub const SCREEN_MOUSE_MAILBOX_BYTES: u64 = 8u64 + marrow.SCREEN_MOUSE_EVENT_WIRE_BYTES
+
 /// Config key carrying the host-published retained off-heap static built-in registry ID
 /// (`MRG1` v1) region descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_REGISTRY_IDS_STATIC_REGION: str = "marrow.registry_ids_static_region"
@@ -855,6 +868,16 @@ pub struct HostBridge {
     pub client_command_mailbox_addr: u64
     /// Cached byte length of the dedicated client command mailbox (`0` when unset).
     pub client_command_mailbox_len: u64
+    /// Active `ScreenMouseEvent` decoded from `CFG_SCREEN_MOUSE_REGION` during `HOOK_SCREEN_MOUSE` (`.None` otherwise).
+    pub current_screen_mouse_event: Option<marrow.ScreenMouseEvent>
+    /// Cached off-heap address of the dedicated `MSM1` screen-mouse mailbox (`0` when unset).
+    pub screen_mouse_mailbox_addr: u64
+    /// Cached byte length of the dedicated `MSM1` screen-mouse mailbox (`0` when unset).
+    pub screen_mouse_mailbox_len: u64
+    /// `true` when a mod called `MenuWrite.menu_request_continue()` during the active `HOOK_SCREEN_MOUSE`.
+    pub menu_continue_requested: bool
+    /// 256-bit mask of mod slots that called `MenuWrite.menu_request_continue()` during the active `HOOK_SCREEN_MOUSE`.
+    pub menu_continue_slots: [u64; 4]
     /// `true` strictly while dispatching a `HOOK_COMBAT_DAMAGE` hook.
     pub in_combat_damage: bool
     /// Active `HOOK_COMBAT_DAMAGE` mailbox snapshot (zeroed outside combat damage dispatch).
@@ -1538,6 +1561,11 @@ pub fn HostBridge.new() -> HostBridge {
         current_client_command_text: "",
         client_command_mailbox_addr: 0u64,
         client_command_mailbox_len: 0u64,
+        current_screen_mouse_event: .None,
+        screen_mouse_mailbox_addr: 0u64,
+        screen_mouse_mailbox_len: 0u64,
+        menu_continue_requested: false,
+        menu_continue_slots: [0u64; 4],
         in_combat_damage: false,
         current_combat_info: marrow.combat_event_info_empty(),
         screen_open: false,
@@ -9381,7 +9409,7 @@ pub fn compute_active_hooks(
     let mask: u64 = wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_WORLD_LOAD | wire.HOOK_WORLD_SAVE | mod_hooks
     let is_client: bool = (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
     if !is_client {
-        mask = mask & (~wire.HOOK_CLIENT_COMMAND)
+        mask = mask & (~(wire.HOOK_CLIENT_COMMAND | wire.HOOK_SCREEN_MOUSE))
     }
     if (compute_active_caps(core, mods_meta) & (wire.ABI_CAP_WORLD_READ | wire.ABI_CAP_WORLD_WRITE)) != 0u64 {
         mask = mask | wire.HOOK_SERVER_TICK

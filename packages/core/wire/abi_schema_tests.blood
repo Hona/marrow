@@ -189,13 +189,13 @@ test "checks DualRingHeader layout and HostCapabilityMask bits" {
     assert !host_cap_is_valid(HostCapabilityMask { bits: 1u64 << 63u64 })
 }
 
-test "cross-checks every wire/lib.blood constant, hook 0..45, and v2 additions" {
+test "cross-checks every wire/lib.blood constant, hook 0..46, and v2 additions" {
     let s: AbiSchema = canonical_abi_schema()
     assert s.abi_version == 2u16
     assert s.frame_bytes == 4096u32
     assert s.fields.len() == 137u64
     assert s.field_aliases.len() == 3u64
-    assert s.hooks.len() == 46u64
+    assert s.hooks.len() == 47u64
     assert s.cmds.len() == 36u64
     assert s.events.len() == 23u64
     assert s.host_caps.len() == 11u64
@@ -232,8 +232,8 @@ test "cross-checks every wire/lib.blood constant, hook 0..45, and v2 additions" 
     assert find_field_offset(s, "HF_COMBAT_LOOT_MAILBOX") == .Some(HF_COMBAT_LOOT_MAILBOX.to_u32())
     assert find_field_offset(s, "HF_DOES_NOT_EXIST") is .None
 
-    // Verify all 46 hooks 0..45 against wire/lib.blood masks.
-    let lib_hooks: [u64; 46] = [
+    // Verify all 47 hooks 0..46 against wire/lib.blood masks.
+    let lib_hooks: [u64; 47] = [
         HOOK_INIT, HOOK_SHUTDOWN, HOOK_CLIENT_TICK, HOOK_SERVER_TICK,
         HOOK_FRAME_BEGIN, HOOK_WORLD_POST, HOOK_HUD_2D, HOOK_FRAME_END,
         HOOK_INPUT, HOOK_RESIZE, HOOK_CHUNK_GEN, HOOK_PLAYER_JOIN,
@@ -245,10 +245,10 @@ test "cross-checks every wire/lib.blood constant, hook 0..45, and v2 additions" 
         HOOK_PORTAL_IGNITE, HOOK_ENTITY_TICK, HOOK_COMBAT_DAMAGE, HOOK_ITEM_ACTION,
         HOOK_EFFECT_TICK, HOOK_LOOT_MODIFY, HOOK_CONFIG_RELOAD, HOOK_COMMAND_EXEC,
         HOOK_VESSEL_TERRAIN_REBUILD, HOOK_VESSEL_TERRAIN_DRAW, HOOK_VESSEL_ENTITY_CULL,
-        HOOK_VESSEL_HUD_CACHE, HOOK_VESSEL_STATE_DEDUP, HOOK_CLIENT_COMMAND
+        HOOK_VESSEL_HUD_CACHE, HOOK_VESSEL_STATE_DEDUP, HOOK_CLIENT_COMMAND, HOOK_SCREEN_MOUSE
     ]
     i = 0u64
-    while i < 46u64 {
+    while i < 47u64 {
         assert s.hooks[i].bit.to_u64() == i
         assert (1u64 << s.hooks[i].bit.to_u64()) == lib_hooks[i]
         i += 1u64
@@ -270,16 +270,23 @@ test "cross-checks every wire/lib.blood constant, hook 0..45, and v2 additions" 
     assert s.hooks[45u64].domain is .Client
     assert s.hooks[45u64].required_caps == ABI_CAP_INPUT
     assert s.hooks[45u64].host_status is .Wired
+    assert s.hooks[46u64].name == "HOOK_SCREEN_MOUSE" && s.hooks[46u64].legacy_alias == ""
+    assert s.hooks[46u64].fn_name == "on_screen_mouse"
+    assert s.hooks[46u64].domain is .Client
+    assert s.hooks[46u64].required_caps == ABI_CAP_INPUT
+    assert s.hooks[46u64].host_status is .Wired
 
     assert hook_variant_name("HOOK_HUD_2D") == "Hud2d"
     assert hook_variant_name("HOOK_CLIENT_COMMAND") == "ClientCommand"
     assert hook_callback_name("HOOK_CLIENT_COMMAND") == "on_client_command"
+    assert hook_variant_name("HOOK_SCREEN_MOUSE") == "ScreenMouse"
+    assert hook_callback_name("HOOK_SCREEN_MOUSE") == "on_screen_mouse"
     assert hook_variant_name("HOOK_NET_C2S") == "NetC2s"
     assert hook_variant_name("HOOK_TERRAIN_REBUILD") == "TerrainRebuild"
     assert hook_variant_name("HOOK_VESSEL_TERRAIN_REBUILD") == "VesselTerrainRebuild"
     assert hook_callback_name("HOOK_TERRAIN_REBUILD") == "on_terrain_rebuild"
 
-    // Domain masks strictly partition all 46 hooks.
+    // Domain masks strictly partition all 47 hooks.
     let dm_shared: u64 = schema_hook_domain_mask(s, .Shared)
     let dm_client: u64 = schema_hook_domain_mask(s, .Client)
     let dm_server: u64 = schema_hook_domain_mask(s, .Server)
@@ -288,7 +295,9 @@ test "cross-checks every wire/lib.blood constant, hook 0..45, and v2 additions" 
     assert (dm_client & dm_server) == 0u64
     assert (dm_client & HOOK_CLIENT_COMMAND) == HOOK_CLIENT_COMMAND
     assert (dm_server & HOOK_CLIENT_COMMAND) == 0u64
-    assert (dm_shared | dm_client | dm_server) == ((1u64 << 46u64) - 1u64)
+    assert (dm_client & HOOK_SCREEN_MOUSE) == HOOK_SCREEN_MOUSE
+    assert (dm_server & HOOK_SCREEN_MOUSE) == 0u64
+    assert (dm_shared | dm_client | dm_server) == ((1u64 << 47u64) - 1u64)
 
     // Key hook required_caps gates match canonical abi_schema.
     assert s.hooks[0u64].required_caps == ABI_CAP_NONE
@@ -512,9 +521,12 @@ test "checks emit_blood_abi, emit_java_host_abi, and emit_manifest_hooks determi
     assert j1.contains("public static final int CMD_PLAY_SOUND_OGG = 32;")
 
     // Manifest hook fragment includes canonical and legacy lookups.
-    assert m1.contains("pub const HOOK_COUNT: u32 = 46u32")
+    assert m1.contains("pub const HOOK_COUNT: u32 = 47u32")
     assert m1.contains("\"ClientCommand\"")
+    assert m1.contains("\"ScreenMouse\"")
     assert j1.contains("public static final long HOOK_CLIENT_COMMAND = 1L << 45;")
+    assert j1.contains("public static final long HOOK_SCREEN_MOUSE = 1L << 46;")
+    assert j1.contains("public static final int OUT_MENU_CONTINUE = 1 << 14;")
     assert m1.contains("pub fn hook_from_name(name: str) -> Option<u64>")
     assert m1.contains("\"TerrainRebuild\"")
     assert m1.contains("\"VesselTerrainRebuild\"")
@@ -865,13 +877,13 @@ test "abi_codegen --check parity locks wire.ABI_SCHEMA_HASH to canonical schema"
     let s: AbiSchema = canonical_abi_schema()
     let computed: u64 = compute_abi_schema_hash(s)
     assert ABI_SCHEMA_HASH == computed
-    assert ABI_SCHEMA_HASH == 0x743CD49B553E7CC0u64
+    assert ABI_SCHEMA_HASH == 0x5127BA9F851A3F1Eu64
     assert QUERY_ABI_SCHEMA_HASH == 13u64
     assert as_t_expect_ok(validate_abi_schema(s)) == ABI_SCHEMA_HASH
     assert as_t_expect_ok(check_abi_schema_hash(s)) == ABI_SCHEMA_HASH
 
     let hex: str = format_abi_hash_hex(ABI_SCHEMA_HASH)
-    assert hex == "0x743CD49B553E7CC0"
+    assert hex == "0x5127BA9F851A3F1E"
     let blood_src: str = emit_blood_abi(s)
     let java_src: str = emit_java_host_abi(s)
     assert blood_src.contains("pub const ABI_SCHEMA_HASH: u64 = ${hex}u64")
@@ -897,7 +909,7 @@ test "abi_codegen --check parity locks wire.ABI_SCHEMA_HASH to canonical schema"
 
 test "rejects reserved CMD_CHUNK_FORCE layout constant names in extended schemas" {
     let canon: AbiSchema = canonical_abi_schema()
-    assert as_t_expect_ok(validate_abi_schema(canon)) == 0x743CD49B553E7CC0u64
+    assert as_t_expect_ok(validate_abi_schema(canon)) == 0x5127BA9F851A3F1Eu64
     let blood_canon: str = emit_blood_abi(canon)
     let java_canon: str = emit_java_host_abi(canon)
 
@@ -1033,7 +1045,7 @@ test "HostStatus metadata tracks MC_LATEST and is excluded from ABI_SCHEMA_HASH"
     assert host_status_name(.SimOnly) == "SimOnly"
 
     let s: AbiSchema = canonical_abi_schema()
-    assert compute_abi_schema_hash(s) == 0x743CD49B553E7CC0u64
+    assert compute_abi_schema_hash(s) == 0x5127BA9F851A3F1Eu64
 
     let wired_mask: u64 = schema_hook_wired_mask(s)
     assert wired_mask == canonical_hook_wired_mask()
@@ -1053,6 +1065,7 @@ test "HostStatus metadata tracks MC_LATEST and is excluded from ABI_SCHEMA_HASH"
     assert (wired_mask & HOOK_HUD_CACHE) != 0u64
     assert (wired_mask & HOOK_STATE_DEDUP) != 0u64
     assert (wired_mask & HOOK_CLIENT_COMMAND) != 0u64
+    assert (wired_mask & HOOK_SCREEN_MOUSE) != 0u64
 
     assert schema_cmd_is_wired(s, CMD_SET_BLOCK)
     assert schema_cmd_is_wired(s, CMD_OPEN_SCREEN)
@@ -1083,8 +1096,8 @@ test "HostStatus metadata tracks MC_LATEST and is excluded from ABI_SCHEMA_HASH"
     flipped.hooks[0u64].host_status = .SimOnly
     flipped.hooks[31u64].host_status = .Wired
     flipped.cmds[0u64].host_status = .SimOnly
-    assert compute_abi_schema_hash(flipped) == 0x743CD49B553E7CC0u64
-    assert as_t_expect_ok(check_abi_schema_hash(flipped)) == 0x743CD49B553E7CC0u64
+    assert compute_abi_schema_hash(flipped) == 0x5127BA9F851A3F1Eu64
+    assert as_t_expect_ok(check_abi_schema_hash(flipped)) == 0x5127BA9F851A3F1Eu64
 
     let java_src: str = emit_java_host_abi(s)
     assert java_src.contains("public static final int MC_LATEST = 260401;")

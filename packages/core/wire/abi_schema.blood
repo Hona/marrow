@@ -590,7 +590,7 @@ pub struct AbiSchema {
     pub fields: Vec<AbiFieldSpec>
     /// Explicit union or enclosing aggregate aliases over `fields`.
     pub field_aliases: Vec<AbiFieldAlias>
-    /// Active hook bit specifications (`0..45`).
+    /// Active hook bit specifications (`0..46`).
     pub hooks: Vec<AbiHookSpec>
     /// `CmdRing` opcode specifications (`1..35` + `0xFFFF`).
     pub cmds: Vec<AbiCmdSpec>
@@ -1320,7 +1320,7 @@ priv fn as_verify_lib_parity(schema: AbiSchema) -> Result<(), str> {
     match as_expect_field(schema, "HF_OUT_MOVE_BLOCK", HF_OUT_MOVE_BLOCK) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_field(schema, "HF_COMBAT_LOOT_MAILBOX", HF_COMBAT_LOOT_MAILBOX) { .Err(e) => return .Err(e), .Ok(()) => {} }
 
-    // All 46 canonical hook bits 0..45 (checked via legacy names for 40..44 too).
+    // All 47 canonical hook bits 0..46 (checked via legacy names for 40..44 too).
     match as_expect_hook(schema, "HOOK_INIT", HOOK_INIT) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_SHUTDOWN", HOOK_SHUTDOWN) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_CLIENT_TICK", HOOK_CLIENT_TICK) { .Err(e) => return .Err(e), .Ok(()) => {} }
@@ -1367,6 +1367,7 @@ priv fn as_verify_lib_parity(schema: AbiSchema) -> Result<(), str> {
     match as_expect_hook(schema, "HOOK_VESSEL_HUD_CACHE", HOOK_VESSEL_HUD_CACHE) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_VESSEL_STATE_DEDUP", HOOK_VESSEL_STATE_DEDUP) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_CLIENT_COMMAND", HOOK_CLIENT_COMMAND) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_SCREEN_MOUSE", HOOK_SCREEN_MOUSE) { .Err(e) => return .Err(e), .Ok(()) => {} }
 
     // All 23 existing EV_* discriminants.
     match as_expect_event(schema, "EV_KEY", EV_KEY) { .Err(e) => return .Err(e), .Ok(()) => {} }
@@ -1486,7 +1487,7 @@ priv fn as_verify_lib_parity(schema: AbiSchema) -> Result<(), str> {
 /// - Hook bits in `0..63`, zero duplicate bits/names/legacy aliases/`fn_name`s, and valid `required_caps`.
 /// - Zero duplicate command or event opcodes/names, non-zero opcodes, and valid `required_cap`.
 /// - No emitted schema constant uses the six reserved generated `CMD_CHUNK_FORCE_*` layout names.
-/// - Exact parity against all existing `wire/lib.blood` offsets, hooks `0..45`, events `1..23`,
+/// - Exact parity against all existing `wire/lib.blood` offsets, hooks `0..46`, events `1..23`,
 ///   commands `1..31` + `0xFFFF`, host/out flags, `BMOD_OP_*`, and `QUERY_*`.
 ///
 /// Returns the deterministic 64-bit `abi_schema_hash` on success.
@@ -2041,6 +2042,7 @@ priv fn as_build_hooks() -> Vec<AbiHookSpec> {
     as_push_h(mut h, 43u8, "HOOK_HUD_CACHE", "HOOK_VESSEL_HUD_CACHE", "on_hud_cache", .Client, ABI_CAP_RENDER | ABI_CAP_HUD, .Wired, "HUD offscreen cache pre-pass hook.")
     as_push_h(mut h, 44u8, "HOOK_STATE_DEDUP", "HOOK_VESSEL_STATE_DEDUP", "on_state_dedup", .Client, ABI_CAP_RENDER, .Wired, "Render state deduplication boundary hook.")
     as_push_h(mut h, 45u8, "HOOK_CLIENT_COMMAND", "", "on_client_command", .Client, ABI_CAP_INPUT, .Wired, "Client hook fired before a player-typed command is sent; set OUT_CANCEL_EVENT to veto.")
+    as_push_h(mut h, 46u8, "HOOK_SCREEN_MOUSE", "", "on_screen_mouse", .Client, ABI_CAP_INPUT, .Wired, "Client hook fired around open-screen mouse press, release, drag, scroll, and menu continuation; set OUT_CANCEL_EVENT to veto.")
     h
 }
 
@@ -2190,7 +2192,7 @@ priv fn as_build_queries() -> Vec<AbiOpSpec> {
 }
 
 /// Returns the canonical Marrow v2 ABI schema covering all `HostFrame` fields, aliases,
-/// hooks (`0..45`), commands (`1..35` + `0xFFFF`), events (`1..23`), host capabilities,
+/// hooks (`0..46`), commands (`1..35` + `0xFFFF`), events (`1..23`), host capabilities,
 /// host/out flags, `bmod_entry` opcodes, and `marrow_query` kinds.
 pub fn canonical_abi_schema() -> AbiSchema {
     AbiSchema {

@@ -59,6 +59,7 @@ public final class DedicatedServerTest {
         "Mc264Atmosphere",
         "Mc264BlockAppearance",
         "Mc264ClientRecipes",
+        "Mc264ContainerScreen",
         "Mc264LodRenderer",
         "Mc264ScreenFlags",
         "Mc264ScreenText",

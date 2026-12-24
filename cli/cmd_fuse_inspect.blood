@@ -10790,6 +10790,22 @@ test "cli_fuse_warns_on_unwired_host_hooks_non_fatal" {
         assert r_cc_21.warnings.len() == 1u64
         assert r_cc_21.warnings[0u64].contains(".ClientCommand")
 
+        // .ScreenMouse is wired on 26.4.1 (no warning) and unwired on archived 1.21.1 / 26.1.2.
+        let sm_dir: str = pjoin(base, "screenmouse")
+        assert fs_mkdir_all(sm_dir)
+        assert fs_write_text(
+            pjoin(sm_dir, "marrow.blood"),
+            "Mod {\n    id: \"screenmouse\"\n    name: \"ScreenMouse\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"1.21.1\", \"26.4.1\"]\n    caps: [.Input]\n    hooks: [.ScreenMouse]\n    deps: []\n}\n",
+        )
+        let r_sm_264: FuseRunResult = fuse_mods_from_dir_with_opts(sm_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert r_sm_264.summary.err.len() == 0u64
+        assert r_sm_264.warnings.len() == 0u64
+        assert r_sm_264.summary.union_hooks == manifest.HOOK_SCREEN_MOUSE
+        let r_sm_21: FuseRunResult = fuse_mods_from_dir_with_opts(sm_dir, "", "1.21.1", false, false, fuse_extra_opts_empty())
+        assert r_sm_21.summary.err.len() == 0u64
+        assert r_sm_21.warnings.len() == 1u64
+        assert r_sm_21.warnings[0u64].contains(".ScreenMouse")
+
         // Compiled clot assembly surfaces the same warning and exits cleanly.
         let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x00u8, 0x01u8]
         match assemble_compiled_clot(mod_dir, "26.4.1", false, false, fake_bmod) {

@@ -2425,7 +2425,7 @@ priv fn rt_event_from_frame(
         ctx.x = if cx >= -134_217_728i32 && cx <= 134_217_727i32 { cx * 16i32 } else { 0i32 }
         ctx.y = 0i32
         ctx.z = if cz >= -134_217_728i32 && cz <= 134_217_727i32 { cz * 16i32 } else { 0i32 }
-    } else if hook_bit == wire.HOOK_CLIENT_COMMAND {
+    } else if hook_bit == wire.HOOK_CLIENT_COMMAND || hook_bit == wire.HOOK_SCREEN_MOUSE {
         ctx.flags = 0u32
         ctx.hand = 0u8
         ctx.block_state_id = 0u32
@@ -2561,9 +2561,85 @@ priv fn rt_clear_client_command_text_state() needs { sys.SysC, RtC } {
     }
 }
 
+priv fn rt_decode_screen_mouse_event() -> Option<marrow.ScreenMouseEvent> needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return .None
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let addr: u64 = b_sl[0u64].screen_mouse_mailbox_addr
+    let cap: u64 = b_sl[0u64].screen_mouse_mailbox_len
+    rt_box_put<HostBridge>(bh, move b_bx)
+    if addr == 0u64 || cap < SCREEN_MOUSE_MAILBOX_BYTES {
+        return .None
+    }
+    let buf: [u8; 48] = [0u8; 48]
+    sys.SysC.msys_mem_copy(addr, mut buf)
+    if wire.get_u32_le(buf, 0u64) != MSM1_MAGIC || wire.get_u32_le(buf, 4u64) != 0u32 {
+        return .None
+    }
+    marrow.decode_screen_mouse_event(buf[SCREEN_MOUSE_MAILBOX_HEADER_BYTES..SCREEN_MOUSE_MAILBOX_BYTES])
+}
+
+priv fn rt_begin_screen_mouse_state(ev: Option<marrow.ScreenMouseEvent>) needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let _ms: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl[0u64])
+    if ev is .Some(e) {
+        if b_sl[0u64].menu.info.is_none() && b_sl[0u64].menu.virt.info.is_some() {
+            rt_virt_menu_refresh_hover(mut b_sl[0u64].menu.virt, e.x, e.y)
+        }
+    }
+    b_sl[0u64].current_screen_mouse_event = ev
+    b_sl[0u64].menu_continue_requested = false
+    b_sl[0u64].menu_continue_slots = [0u64; 4]
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn rt_mark_screen_mouse_consumed() needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].current_screen_mouse_event is .Some(ev) {
+        let next_ev: marrow.ScreenMouseEvent = ev
+        next_ev.flags = next_ev.flags | marrow.SCREEN_MOUSE_FLAG_CONSUMED
+        b_sl[0u64].current_screen_mouse_event = .Some(next_ev)
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn rt_clear_screen_mouse_state() -> bool needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let want_cont: bool = b_sl[0u64].menu_continue_requested
+    b_sl[0u64].current_screen_mouse_event = .None
+    b_sl[0u64].menu_continue_requested = false
+    b_sl[0u64].menu_continue_slots = [0u64; 4]
+    let addr: u64 = b_sl[0u64].screen_mouse_mailbox_addr
+    let cap: u64 = b_sl[0u64].screen_mouse_mailbox_len
+    rt_box_put<HostBridge>(bh, move b_bx)
+    if addr != 0u64 && cap >= SCREEN_MOUSE_MAILBOX_BYTES {
+        let zeros: [u8; 48] = [0u8; 48]
+        sys.SysC.msys_mem_write(addr, zeros)
+    }
+    want_cont
+}
+
 priv fn rt_hide_status_len_for_hook(hook_bit: u64, frame_addr: u64) -> u32 needs { sys.SysC } {
-    // HOOK_CLIENT_COMMAND reads its own off-heap mailbox and never touches HF_STATUS_LEN.
-    if hook_bit == wire.HOOK_COMMAND_EXEC || hook_bit == wire.HOOK_CLIENT_COMMAND || frame_addr == 0u64 {
+    // HOOK_CLIENT_COMMAND and HOOK_SCREEN_MOUSE read their own off-heap mailboxes and never touch HF_STATUS_LEN.
+    if hook_bit == wire.HOOK_COMMAND_EXEC || hook_bit == wire.HOOK_CLIENT_COMMAND || hook_bit == wire.HOOK_SCREEN_MOUSE || frame_addr == 0u64 {
         return 0u32
     }
     let cur: u32 = raw_read_u32(frame_addr + wire.HF_STATUS_LEN)
@@ -5121,6 +5197,7 @@ priv fn drain_agent_actions(
             && ck != CFG_TOOL_TABLE_REGION
             && ck != CFG_CLIENT_RECIPES_REGION
             && ck != CFG_CLIENT_COMMAND_REGION
+            && ck != CFG_SCREEN_MOUSE_REGION
             && ck != CFG_REGISTRY_IDS_STATIC_REGION
             && ck != CFG_REGISTRY_IDS_DYNAMIC_REGION
             && ck != CFG_HOST_LOCALE_REGION
@@ -5788,6 +5865,7 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_AGENT_ASSET_RELOAD_RESULT
         || key == CFG_UI_CLIPBOARD
         || key == CFG_CLIENT_COMMAND_REGION
+        || key == CFG_SCREEN_MOUSE_REGION
     {
         return false
     }
@@ -5926,6 +6004,7 @@ priv fn dispatch_dynamic_mods_mode(
     let q_before: u32 = core.loader.quarantined_count
     let out_flags: u32 = 0u32
     let track_cancel: bool = hook_bit == wire.HOOK_INPUT
+        || hook_bit == wire.HOOK_SCREEN_MOUSE
         || hook_bit == wire.HOOK_CLIENT_TICK
         || hook_bit == wire.HOOK_HUD_2D
     let bridge_cancel_seen: bool = if track_cancel { rt_bridge_cancel_event_set() } else { false }
@@ -6039,6 +6118,9 @@ priv fn dispatch_dynamic_mods_mode(
                 }
             }
             if trapped {
+                if hook_bit == wire.HOOK_SCREEN_MOUSE {
+                    rt_menu_actions_drop_slot_boxed(slot_u)
+                }
                 let mid: str = resolve_dynamic_mod_label(core, slot_u)
                 let msg: str = cbuf_to_str(trap_buf)
                 core.last_error = msg.clone()
@@ -6069,9 +6151,13 @@ priv fn dispatch_dynamic_mods_mode(
                         bridge_cancel_seen = true
                     }
                     if mod_cancelled {
-                        rt_clear_consumed_escape_keys(mut core)
-                        if hook_bit == wire.HOOK_INPUT {
-                            break
+                        if hook_bit == wire.HOOK_SCREEN_MOUSE {
+                            rt_mark_screen_mouse_consumed()
+                        } else {
+                            rt_clear_consumed_escape_keys(mut core)
+                            if hook_bit == wire.HOOK_INPUT {
+                                break
+                            }
                         }
                     }
                 }
@@ -9084,6 +9170,11 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].current_client_command_text = ""
     b_sl62[0u64].client_command_mailbox_addr = 0u64
     b_sl62[0u64].client_command_mailbox_len = 0u64
+    b_sl62[0u64].current_screen_mouse_event = .None
+    b_sl62[0u64].screen_mouse_mailbox_addr = 0u64
+    b_sl62[0u64].screen_mouse_mailbox_len = 0u64
+    b_sl62[0u64].menu_continue_requested = false
+    b_sl62[0u64].menu_continue_slots = [0u64; 4]
     b_sl62[0u64].in_combat_damage = false
     b_sl62[0u64].current_combat_info = marrow.combat_event_info_empty()
     b_sl62[0u64].screen_open = false
@@ -9745,6 +9836,12 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             if !hud_hidden {
                 rt_gl_aux_stage_missing_icons(core, mut ctx_begin_sl68[0u64])
             }
+            if bh != 0u64 {
+                let b_vm_pre_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_vm_pre_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_vm_pre_bx)
+                rt_virt_menu_begin_hud(mut b_vm_pre_sl[0u64], mut ctx_begin_sl68[0u64])
+                rt_box_put<HostBridge>(bh, move b_vm_pre_bx)
+            }
             ui.begin_frame_logical(mut ctx_begin_sl68[0u64], log_w, log_h, scale_f, lmx, lmy, mdown, mclicked, sy)
             if hud_hidden || hud_screen_closed {
                 ui.clear_exclusions(mut ctx_begin_sl68[0u64])
@@ -9788,6 +9885,12 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
             let ctx_cur_bx70: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
             let ctx_cur_sl70: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_cur_bx70)
+            if bh != 0u64 {
+                let b_vm_post_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_vm_post_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_vm_post_bx)
+                rt_virt_menu_end_hud(mut b_vm_post_sl[0u64], mut ctx_cur_sl70[0u64])
+                rt_box_put<HostBridge>(bh, move b_vm_post_bx)
+            }
             if core.builtin_screen != 0u16 || core.xray_enabled || core.wb_toast_active {
                 rt_builtin_ui_draw(mut core, mut ctx_cur_sl70[0u64], hud_hidden, log_w.to_f32(), log_h.to_f32(), builtin_open_before && core.builtin_screen != 0u16)
             }
@@ -10004,6 +10107,35 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
                 out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
             } else {
                 rt_clear_client_command_text_state()
+            }
+        }
+        dyn_dispatched = true
+    } else if hook_bit == wire.HOOK_SCREEN_MOUSE {
+        if ((core.host_flags | live_flags) & wire.HOST_FLAG_SERVER) == 0u32 {
+            let frame_player: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
+            let ev_ctx: marrow.EventContext = rt_event_from_frame(core.frame.bytes, hook_bit, frame_player)
+            if has_subscribed_dyn_mods_with(core, hook_bit) {
+                let sm_ev: Option<marrow.ScreenMouseEvent> = rt_decode_screen_mouse_event()
+                sync_bridge_from_core(mut core, false, false, frame_addr)
+                rt_set_bridge_current_event(ev_ctx)
+                rt_begin_screen_mouse_state(sm_ev)
+                out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+                let want_cont: bool = rt_clear_screen_mouse_state()
+                rt_set_bridge_current_event(marrow.event_context_empty())
+                out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
+                if want_cont {
+                    out_flags = out_flags | wire.OUT_MENU_CONTINUE
+                }
+                if (out_flags & wire.OUT_CANCEL_EVENT) != 0u32 {
+                    if sm_ev is .Some(e) {
+                        if e.kind == marrow.SCREEN_MOUSE_PRESS_PRE {
+                            if e.button == 0i32 { core.mouse_clicked = false }
+                            if e.button == 1i32 { core.mouse_right_clicked = false }
+                        }
+                    }
+                }
+            } else {
+                let _ = rt_clear_screen_mouse_state()
             }
         }
         dyn_dispatched = true
@@ -10966,6 +11098,53 @@ priv fn rt_apply_client_command_region(
     true
 }
 
+priv fn rt_apply_screen_mouse_region(
+    core: RuntimeCore,
+    val: str,
+) -> bool needs { sys.SysC, RtC } {
+    if val.len() == 0u64 || val == "0" {
+        let bh: u64 = bridge_handle()
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].screen_mouse_mailbox_addr = 0u64
+            b_sl[0u64].screen_mouse_mailbox_len = 0u64
+            b_sl[0u64].current_screen_mouse_event = .None
+            b_sl[0u64].menu_continue_requested = false
+            b_sl[0u64].menu_continue_slots = [0u64; 4]
+        }
+        return true
+    }
+    if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return false
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else {
+        return false
+    }
+    if addr == 0u64 || (addr & 3u64) != 0u64 || len != SCREEN_MOUSE_MAILBOX_BYTES {
+        return false
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return false
+    }
+    if b_sl[0u64].frame_addr != 0u64
+        && (raw_read_u32(b_sl[0u64].frame_addr + wire.HF_HOST_FLAGS) & wire.HOST_FLAG_SERVER) != 0u32
+    {
+        return false
+    }
+    b_sl[0u64].screen_mouse_mailbox_addr = addr
+    b_sl[0u64].screen_mouse_mailbox_len = len
+    true
+}
+
 priv fn rt_apply_client_recipes_region(
     val: str,
 ) -> bool needs { sys.SysC, RtC } {
@@ -11299,6 +11478,8 @@ priv fn apply_config_inner(
         return if rt_apply_client_recipes_region(val) { 0i32 } else { -2i32 }
     } else if key == CFG_CLIENT_COMMAND_REGION {
         return if rt_apply_client_command_region(core, val) { 0i32 } else { -2i32 }
+    } else if key == CFG_SCREEN_MOUSE_REGION {
+        return if rt_apply_screen_mouse_region(core, val) { 0i32 } else { -2i32 }
     } else if key == CFG_REGISTRY_IDS_STATIC_REGION {
         return if rt_apply_registry_ids_region(val, false) { 0i32 } else { -2i32 }
     } else if key == CFG_REGISTRY_IDS_DYNAMIC_REGION {
@@ -11819,6 +12000,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         && key != CFG_TOOL_TABLE_REGION
         && key != CFG_CLIENT_RECIPES_REGION
         && key != CFG_CLIENT_COMMAND_REGION
+        && key != CFG_SCREEN_MOUSE_REGION
         && key != CFG_REGISTRY_IDS_STATIC_REGION
         && key != CFG_REGISTRY_IDS_DYNAMIC_REGION
         && key != CFG_HOST_LOCALE_REGION

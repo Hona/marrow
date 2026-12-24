@@ -1,0 +1,271 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn ms_test_codecs_zero_alloc() -> bool {
+    let ev: ScreenMouseEvent = ScreenMouseEvent {
+        kind: SCREEN_MOUSE_DRAG_PRE
+        mods: MOD_SHIFT | MOD_ALT
+        flags: SCREEN_MOUSE_FLAG_DOUBLE_CLICK | SCREEN_MOUSE_FLAG_CONSUMED
+        button: 1i32
+        x: 245.5f64
+        y: 112.25f64
+        dx: -18.0f64
+        dy: 0.5f64
+    }
+    let eb: [u8; 40] = [0u8; 40]
+    if !encode_screen_mouse_event(mut eb, ev) { return false }
+    let .Some(ev2) = decode_screen_mouse_event(eb) else { return false }
+    if ev2 != ev { return false }
+
+    let si: MenuScreenInfo = MenuScreenInfo {
+        screen_gen: 0x0102_0304_0506_0708u64
+        container_id: -1007i32
+        left_pos: -12i32
+        top_pos: 48i32
+        image_width: 176i32
+        image_height: 166i32
+        hovered_slot: -1i32
+        focused_slot: 5i32
+        flags: MENU_SCREEN_FLAG_CREATIVE | MENU_SCREEN_FLAG_KEYBOARD_FOCUS
+        carried_eq_id: 99u64
+        carried_max_stack: 16u32
+        carried_flags: MENU_STACK_FLAG_BUNDLE
+        hovered_meta_id: 0u32
+        focused_meta_id: 42u32
+    }
+    let sb: [u8; 64] = [0u8; 64]
+    if !encode_menu_screen_info(mut sb, si) { return false }
+    let .Some(si2) = decode_menu_screen_info(sb) else { return false }
+    if si2 != si { return false }
+    if menu_active_slot(si2) != 5i32 || menu_active_meta_id(si2) != 42u32 { return false }
+
+    let sm: MenuSlotMeta = MenuSlotMeta {
+        x: -32768i16
+        y: 32767i16
+        w: 18u16
+        h: 18u16
+        section: MENU_SLOT_SECTION_RESULT
+        pad: 0u8
+        container_slot: 45u16
+        flags: MENU_SLOT_FLAG_ACTIVE | MENU_SLOT_FLAG_RESULT | MENU_SLOT_FLAG_IS_BUNDLE
+        max_stack: 64u16
+        max_stack_carried: 16u16
+        max_stack_hovered: 1u16
+        stack_max_stack: 99u16
+        eq_id: 0xDEAD_BEEF_CAFE_0001u64
+    }
+    let mb: [u8; 32] = [0u8; 32]
+    if !encode_menu_slot_meta(mut mb, sm) { return false }
+    let .Some(sm2) = decode_menu_slot_meta(mb) else { return false }
+    sm2 == sm
+}
+
+test "menu_screen_codecs_roundtrip_and_reject_malformed" {
+    assert ms_test_codecs_zero_alloc()
+    assert SCREEN_MOUSE_EVENT_WIRE_BYTES == 40u64
+    assert MENU_SCREEN_INFO_WIRE_BYTES == 64u64
+    assert MENU_SLOT_META_WIRE_BYTES == 32u64
+    assert marrow_screen_container_id(0u32) == -1000i32
+    assert marrow_screen_container_id(7u32) == -1007i32
+    assert menu_quick_craft_button_valid(-1i32)
+    assert menu_quick_craft_button_valid(0i32)
+    assert menu_quick_craft_button_valid(1i32)
+    assert menu_quick_craft_button_valid(2i32)
+    assert !menu_quick_craft_button_valid(-2i32)
+    assert !menu_quick_craft_button_valid(3i32)
+
+    let short: [u8; 10] = [0u8; 10]
+    assert decode_screen_mouse_event(short) is .None
+    assert decode_menu_screen_info(short) is .None
+    assert decode_menu_slot_meta(short) is .None
+
+    let bad: [u8; 40] = [0u8; 40]
+    assert encode_screen_mouse_event(mut bad, screen_mouse_event_empty())
+    bad[0u64] = SCREEN_MOUSE_KIND_COUNT
+    assert decode_screen_mouse_event(bad) is .None
+    bad[0u64] = SCREEN_MOUSE_SCROLL_POST
+    bad[1u64] = 0x10u8
+    assert decode_screen_mouse_event(bad) is .None
+    bad[1u64] = 0u8
+    bad[2u64] = 0x04u8
+    assert decode_screen_mouse_event(bad) is .None
+    bad[2u64] = 0u8
+    bad[3u64] = 1u8
+    assert decode_screen_mouse_event(bad) is .None
+    bad[3u64] = 0u8
+    wire.put_i32_le(mut bad, 4u64, -2i32)
+    assert decode_screen_mouse_event(bad) is .None
+    wire.put_i32_le(mut bad, 4u64, 32i32)
+    assert decode_screen_mouse_event(bad) is .None
+    wire.put_i32_le(mut bad, 4u64, -1i32)
+    // Quiet NaN in x must be rejected on decode.
+    wire.put_u64_le(mut bad, 8u64, 0x7FF8_0000_0000_0001u64)
+    assert decode_screen_mouse_event(bad) is .None
+
+    // Hovered takes precedence over focused in menu_active_slot/meta_id.
+    let si: MenuScreenInfo = menu_screen_info_empty()
+    assert menu_active_slot(si) == -1i32 && menu_active_meta_id(si) == 0u32
+    si.hovered_slot = 2i32
+    si.hovered_meta_id = 11u32
+    si.focused_slot = 3i32
+    si.focused_meta_id = 22u32
+    assert menu_active_slot(si) == 2i32 && menu_active_meta_id(si) == 11u32
+
+    // Additive SLOT_FLAG_* bits are pairwise disjoint across 0..7.
+    let all_sf: u8 = SLOT_FLAG_DARK | SLOT_FLAG_NO_FRAME | SLOT_FLAG_GHOST | SLOT_FLAG_NO_HOVER_PUBLISH
+        | SLOT_FLAG_PLAYER_INV | SLOT_FLAG_OUTPUT | SLOT_FLAG_IGNORED | SLOT_FLAG_READ_ONLY
+    assert all_sf == 0xFFu8
+}
+
+test "menu_screen_sim_host_introspection_actions_and_cap_denial" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let tbuf: [u8; 64] = [0u8; 64]
+    let mbuf: [MenuSlotMeta; 4] = [menu_slot_meta_empty(); 4]
+    provide { SimHost(s) } {
+        assert Input.screen_mouse_event() is .None
+        assert Ui.menu_screen_info() is .None
+        assert Ui.menu_slot_meta(mut mbuf) == 0u32
+        assert Ui.menu_title(mut tbuf) == 0u32
+        assert Ui.menu_title_key(mut tbuf) == 0u32
+        assert !MenuWrite.menu_cancel_quick_craft(3i32, 1i32, true)
+        assert !MenuWrite.menu_request_continue()
+        assert !MenuWrite.menu_select_bundle_item(3i32, 0u32, 0i32)
+    }
+
+    let sh: StackHandle = StackHandle { key: resource.key_from_bits(123u64), amount: 1i64, aux_val: 0u64 }
+    let no_data: [i32; 0] = []
+    sim_set_menu(s, 77u64, 3i32, 1i32, 1u32, [sh, sh], stack_handle_empty(), no_data)
+
+    let si: MenuScreenInfo = menu_screen_info_empty()
+    si.screen_gen = 9u64
+    si.container_id = 3i32
+    si.left_pos = 100i32
+    si.top_pos = 50i32
+    si.image_width = 176i32
+    si.image_height = 166i32
+    si.hovered_slot = 0i32
+    si.hovered_meta_id = 55u32
+
+    let m0: MenuSlotMeta = menu_slot_meta_empty()
+    m0.x = 108i16
+    m0.y = 68i16
+    m0.w = 18u16
+    m0.h = 18u16
+    m0.section = MENU_SLOT_SECTION_CONTAINER
+    m0.flags = MENU_SLOT_FLAG_ACTIVE | MENU_SLOT_FLAG_IS_BUNDLE
+    m0.eq_id = 1u64
+    let m1: MenuSlotMeta = menu_slot_meta_empty()
+    m1.x = 126i16
+    m1.y = 68i16
+    m1.w = 18u16
+    m1.h = 18u16
+    m1.section = MENU_SLOT_SECTION_INVENTORY
+    m1.flags = MENU_SLOT_FLAG_ACTIVE | MENU_SLOT_FLAG_PLAYER_INV
+    m1.eq_id = 2u64
+    sim_set_menu_screen_meta(s, si, [m0, m1])
+    sim_set_menu_title(s, "Ender Chest", "container.enderchest")
+    sim_set_menu_bundle_size(s, 0u32, 20u32)
+
+    let ev: ScreenMouseEvent = ScreenMouseEvent {
+        kind: SCREEN_MOUSE_SCROLL_PRE
+        mods: MOD_SHIFT
+        flags: 0u8
+        button: -1i32
+        x: 112.0f64
+        y: 72.0f64
+        dx: 0.0f64
+        dy: -1.0f64
+    }
+    sim_set_screen_mouse_event(s, .Some(ev))
+
+    provide { SimHost(s) } {
+        assert Input.screen_mouse_event() == .Some(ev)
+        assert Ui.menu_screen_info() == .Some(si)
+        assert Ui.menu_slot_meta(mut mbuf) == 2u32
+        assert mbuf[0u64] == m0 && mbuf[1u64] == m1
+        let empty: [u8; 0] = []
+        assert Ui.menu_title(mut empty) == 11u32
+        let small: [u8; 5] = [0u8; 5]
+        assert Ui.menu_title(mut small) == 11u32
+        assert std.bytes.eq(small, "Ender")
+        let kn: u32 = Ui.menu_title_key(mut tbuf)
+        assert kn == 20u32 && std.bytes.eq(tbuf[0u64..20u64], "container.enderchest")
+
+        // Quick-craft cancel validation.
+        assert !MenuWrite.menu_cancel_quick_craft(3i32, 5i32, false)
+        assert !MenuWrite.menu_cancel_quick_craft(99i32, 1i32, false)
+        assert MenuWrite.menu_cancel_quick_craft(3i32, 1i32, true)
+        assert MenuWrite.menu_request_continue()
+
+        // Bundle selection past vanilla's 12-item display cap, plus bounds/non-bundle rejections.
+        assert MenuWrite.menu_select_bundle_item(3i32, 0u32, 15i32)
+        assert MenuWrite.menu_select_bundle_item(3i32, 0u32, -1i32)
+        assert !MenuWrite.menu_select_bundle_item(3i32, 0u32, 20i32)
+        assert !MenuWrite.menu_select_bundle_item(3i32, 0u32, -2i32)
+        assert !MenuWrite.menu_select_bundle_item(3i32, 1u32, 0i32)
+        assert !MenuWrite.menu_select_bundle_item(3i32, 9u32, 0i32)
+        assert !MenuWrite.menu_select_bundle_item(4i32, 0u32, 0i32)
+
+        // set_screen_menu_meta accepts opt-out mask and rejects other bits.
+        let iv: ItemView = item_view_empty()
+        iv.id = "minecraft:diamond"
+        iv.count = 4u32
+        Ui.set_screen_menu_meta(MENU_SCREEN_FLAG_DISABLE_WHEEL, iv)
+        Ui.set_screen_menu_meta(MENU_SCREEN_FLAG_CREATIVE, item_view_empty())
+    }
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.menu_last_error == abi_vtable.SVC_ERR_BAD_ARG
+        assert st.menu_continue_requested
+        assert st.menu_actions.len() == 3u64
+        assert st.menu_actions[0u64].op == SIM_MENU_ACT_CANCEL_QUICK_CRAFT
+            && st.menu_actions[0u64].button == 1i32
+            && st.menu_actions[0u64].use_max_items
+        assert st.menu_actions[1u64].op == SIM_MENU_ACT_SELECT_BUNDLE_ITEM
+            && st.menu_actions[1u64].slot == 0i32
+            && st.menu_actions[1u64].button == 15i32
+        assert st.menu_actions[2u64].op == SIM_MENU_ACT_SELECT_BUNDLE_ITEM
+            && st.menu_actions[2u64].button == -1i32
+        assert st.screen_menu_flags == MENU_SCREEN_FLAG_DISABLE_WHEEL
+        assert st.screen_menu_carried.id == "minecraft:diamond" && st.screen_menu_carried.count == 4u32
+        // Simulate dedicated server (no INPUT/UI/MENU_WRITE caps).
+        st.host_caps_mask = abi_vtable.SVC_BIT_CORE
+    })
+
+    provide { SimHost(s) } {
+        assert Input.screen_mouse_event() is .None
+        assert Ui.menu_screen_info() is .None
+        assert Ui.menu_slot_meta(mut mbuf) == 0u32
+        assert Ui.menu_title(mut tbuf) == 0u32
+        assert Ui.menu_title_key(mut tbuf) == 0u32
+        assert !MenuWrite.menu_cancel_quick_craft(3i32, -1i32, false)
+        assert !MenuWrite.menu_request_continue()
+        assert !MenuWrite.menu_select_bundle_item(3i32, 0u32, 0i32)
+    }
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK
+    })
+    // >96 slot_meta heap path.
+    let big: Vec<MenuSlotMeta> = Vec.with_capacity<MenuSlotMeta>(120u64)
+    let i: u64 = 0u64
+    while i < 120u64 {
+        let m: MenuSlotMeta = menu_slot_meta_empty()
+        m.eq_id = i + 1u64
+        big.push(m)
+        i += 1u64
+    }
+    sim_set_menu_screen_meta(s, si, big.view_of())
+    let big_out: Vec<MenuSlotMeta> = Vec.filled<MenuSlotMeta>(120u64, menu_slot_meta_empty())
+    provide { SimHost(s) } {
+        assert Ui.menu_slot_meta(mut big_out.view_of_mut()) == 120u32
+        assert big_out[119u64].eq_id == 120u64
+        assert Ui.close_local_screen()
+        assert Ui.menu_screen_info() is .None
+        assert Ui.menu_slot_meta(mut mbuf) == 0u32
+        assert Ui.menu_title(mut tbuf) == 0u32
+        assert Ui.menu_title_key(mut tbuf) == 0u32
+    }
+}

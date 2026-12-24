@@ -723,6 +723,22 @@ pub struct UiContext {
     pub hovered_ingredient: u64
     /// Full `marrow.ItemView` currently hovered in a `slot` widget, cleared each frame.
     pub hovered_item: Option<marrow.ItemView>
+    /// When `true`, `slot_ex` appends emitted slots into `frame_slots` for cross-mod `MarrowScreen` interop.
+    pub publish_screen_slots: bool
+    /// Slots emitted by `slot_ex` during the current frame while `publish_screen_slots` is `true` (capped at `marrow.MENU_MAX_SLOTS`).
+    pub frame_slots: Vec<PublishedSlot>
+    /// Opt-out flags published via `Ui.set_screen_menu_meta` during the current frame (`marrow.MENU_SCREEN_META_OPT_MASK`).
+    pub frame_menu_flags: u32
+    /// Cursor-carried `ItemView` published via `Ui.set_screen_menu_meta` during the current frame.
+    pub frame_menu_carried: marrow.ItemView
+    /// Bounded FIFO of synthetic `SlotAction`s queued by external mods against an open `MarrowScreen`.
+    pub synth_slot_queue: Vec<SynthSlotAction>
+    /// Single synthetic `SlotAction` popped from `synth_slot_queue` for the current frame.
+    pub active_synth_slot: Option<SynthSlotAction>
+    /// Whether `active_synth_slot` has already been delivered to its target `slot_ex` this frame.
+    pub synth_slot_consumed: bool
+    /// When `true`, raw pointer clicks on `slot_ex` are suppressed while synthetic actions drain.
+    pub synth_slot_suppress_raw: bool
     /// Cached `item_key -> slot_idx` entries present in the legacy single-layer `uItem` atlas sheet.
     pub icon_slots: Map<u64, u16>
     /// Cached `item_key -> ItemIconUv` entries across multi-layer `uItemArray` slices (uncapped; cleared on gen bump).
@@ -991,6 +1007,14 @@ pub fn UiContext.new() -> UiContext {
         nodes: Vec.new<UiNode>()
         hovered_ingredient: 0u64
         hovered_item: .None
+        publish_screen_slots: false
+        frame_slots: Vec.new<PublishedSlot>()
+        frame_menu_flags: 0u32
+        frame_menu_carried: marrow.item_view_empty()
+        synth_slot_queue: Vec.new<SynthSlotAction>()
+        active_synth_slot: .None
+        synth_slot_consumed: false
+        synth_slot_suppress_raw: false
         icon_slots: Map.new<u64, u16>()
         icon_uv_layers: Map.new<u64, ItemIconUv>()
         icon_uv_gen: 0u32
@@ -1656,6 +1680,25 @@ pub fn begin_frame(
     ctx.nodes.clear()
     ctx.hovered_ingredient = 0u64
     ctx.hovered_item = .None
+    ctx.frame_slots.clear()
+    ctx.frame_menu_flags = 0u32
+    ctx.frame_menu_carried = marrow.item_view_empty()
+    ctx.synth_slot_consumed = false
+    if ctx.synth_slot_queue.len() > 0u64 {
+        let head: SynthSlotAction = ctx.synth_slot_queue[0u64]
+        let rem: u64 = ctx.synth_slot_queue.len() - 1u64
+        let si: u64 = 0u64
+        while si < rem {
+            ctx.synth_slot_queue[si] = ctx.synth_slot_queue[si + 1u64]
+            si += 1u64
+        }
+        let _pop = try { ctx.synth_slot_queue.pop()? } catch { NotFound { .. } => head }
+        ctx.active_synth_slot = .Some(head)
+        ctx.synth_slot_suppress_raw = true
+    } else {
+        ctx.active_synth_slot = .None
+        ctx.synth_slot_suppress_raw = false
+    }
     ctx.has_item_draws = false
     if ctx.icon_uv_frame == std.u64.MAX {
         let iu: u64 = 0u64
@@ -5565,6 +5608,157 @@ pub fn sense(mut ctx: UiContext, id: str, role: marrow.UiRole, label: str, r: ma
     }
 }
 
+/// Snapshot of one `slot_ex` widget emitted during a `MarrowScreen` `Hud2d` frame for cross-mod slot interop.
+@derive(Copy, Eq)
+pub struct PublishedSlot {
+    /// `xxh64` hash of the mod-qualified widget ID (`qualify_id(owner_mod, id)`).
+    pub id_hash: u64
+    /// Canonical item key (`stack.key` when non-zero, else `xxh64(stack.id, 0)`).
+    pub key: u64
+    /// Stack amount (`count_i64` when non-zero, else `count`).
+    pub count: i64
+    /// Auxiliary durability damage value (`stack.damage`).
+    pub aux: u64
+    /// Non-zero equality fingerprint combining item key, `nbt_hash`, damage, glint, and fluid flag (`0` when empty).
+    pub eq_id: u64
+    /// Snapped left edge in logical GUI pixels (clamped to `i16`).
+    pub x: i16
+    /// Snapped top edge in logical GUI pixels (clamped to `i16`).
+    pub y: i16
+    /// Snapped width in logical GUI pixels (clamped to `u16`).
+    pub w: u16
+    /// Snapped height in logical GUI pixels (clamped to `u16`).
+    pub h: u16
+    /// Raw `marrow.SLOT_FLAG_*` bitmask passed to `slot_ex`.
+    pub slot_flags: u8
+    /// Whether the pointer hovered this slot when emitted.
+    pub hovered: bool
+}
+
+/// One synthetic `marrow.SlotAction` queued for FIFO 1-per-frame delivery into a `MarrowScreen` `slot_ex`.
+@derive(Copy, Eq)
+pub struct SynthSlotAction {
+    /// Zero-based slot index within the `MarrowScreen`'s emitted `frame_slots`.
+    pub slot_index: u32
+    /// Expected `PublishedSlot.id_hash` (`0` matches any ID at `slot_index`).
+    pub id_hash: u64
+    /// Action to deliver (bypassing `DoubleClickState`).
+    pub action: marrow.SlotAction
+    /// Owning dynamic mod slot that queued the action.
+    pub mod_slot: u32
+}
+
+/// Computes the `StackHandle` key, amount, aux, and non-zero `eq_id` (`0` when empty) for an `ItemView`.
+@budget(max_heap_allocs: 0)
+pub fn item_view_menu_identity(stack: marrow.ItemView) -> (u64, i64, u64, u64) {
+    let amt: i64 = item_view_amount(stack)
+    let occupied: bool = stack.id.len() > 0u64 || stack.count > 0u32 || stack.key != 0u64 || stack.count_i64 != 0i64
+    if !occupied {
+        return (0u64, 0i64, 0u64, 0u64)
+    }
+    let key: u64 = if stack.key != 0u64 {
+        stack.key
+    } else if stack.id.len() > 0u64 {
+        std.hash.xxh64(stack.id, 0u64)
+    } else {
+        0u64
+    }
+    let buf: [u8; 32] = [0u8; 32]
+    wire.put_u64_le(mut buf, 0u64, key)
+    wire.put_u64_le(mut buf, 8u64, stack.nbt_hash)
+    wire.put_u32_le(mut buf, 16u64, stack.damage)
+    wire.put_u32_le(mut buf, 20u64, stack.max_damage)
+    buf[24u64] = if stack.glint { 1u8 } else { 0u8 }
+    buf[25u64] = if stack.is_fluid { 1u8 } else { 0u8 }
+    let h: u64 = std.hash.xxh64(buf, 0x4D53_4C54_0000_0001u64)
+    let eq_id: u64 = if h == 0u64 { 1u64 } else { h }
+    (key, amt, stack.damage.to_u64(), eq_id)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ui_clamp_f32_i16(v: f32) -> i16 {
+    if !std.f32.is_finite(v) {
+        return 0i16
+    }
+    if v <= -32768.0f32 {
+        -32768i16
+    } else if v >= 32767.0f32 {
+        32767i16
+    } else {
+        v.to_i32().to_i16()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ui_clamp_f32_u16(v: f32) -> u16 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        return 0u16
+    }
+    if v >= 65535.0f32 {
+        65535u16
+    } else {
+        v.to_u32().to_u16()
+    }
+}
+
+/// Records `Ui.set_screen_menu_meta` opt-out flags and carried stack for the current `Hud2d` frame.
+pub fn set_screen_menu_meta(mut ctx: UiContext, flags: u32, carried: marrow.ItemView) {
+    ctx.frame_menu_flags = flags & marrow.MENU_SCREEN_META_OPT_MASK
+    ctx.frame_menu_carried = marrow.item_view_clone(carried)
+}
+
+/// Enqueues one synthetic `SlotAction` for FIFO 1-per-frame delivery. Returns `false` when full.
+pub fn push_synth_slot_action(mut ctx: UiContext, act: SynthSlotAction) -> bool {
+    if ctx.synth_slot_queue.len() >= marrow.MENU_MAX_PENDING_ACTIONS {
+        return false
+    }
+    ctx.synth_slot_queue.push(act)
+    true
+}
+
+/// Clears all queued and in-flight synthetic `SlotAction`s (called on screen close or change).
+pub fn clear_synth_slot_actions(mut ctx: UiContext) {
+    ctx.synth_slot_queue.clear()
+    ctx.active_synth_slot = .None
+    ctx.synth_slot_consumed = false
+    ctx.synth_slot_suppress_raw = false
+}
+
+/// Drops all queued and in-flight synthetic `SlotAction`s owned by `mod_slot`, preserving FIFO order.
+pub fn drop_synth_slot_actions_for_mod(mut ctx: UiContext, mod_slot: u32) -> u32 {
+    let dropped: u32 = 0u32
+    if ctx.active_synth_slot is .Some(cur) {
+        if cur.mod_slot == mod_slot {
+            ctx.active_synth_slot = .None
+            dropped += 1u32
+        }
+    }
+    let w: u64 = 0u64
+    let r: u64 = 0u64
+    let n: u64 = ctx.synth_slot_queue.len()
+    while r < n {
+        let a: SynthSlotAction = ctx.synth_slot_queue[r]
+        if a.mod_slot == mod_slot {
+            dropped += 1u32
+        } else {
+            if w != r {
+                ctx.synth_slot_queue[w] = a
+            }
+            w += 1u64
+        }
+        r += 1u64
+    }
+    while ctx.synth_slot_queue.len() > w {
+        let _ = try { ctx.synth_slot_queue.pop()? } catch { NotFound { .. } => SynthSlotAction {
+            slot_index: 0u32, id_hash: 0u64, action: marrow.SlotAction.None, mod_slot: 0u32,
+        } }
+    }
+    if ctx.active_synth_slot.is_none() && ctx.synth_slot_queue.len() == 0u64 {
+        ctx.synth_slot_suppress_raw = false
+    }
+    dropped
+}
+
 /// Runs container slot gestures with `marrow.SLOT_FLAG_*` display and hover-publish
 /// options, applies double-click pickup-all cursor gather detection when frame
 /// timestamps are provided via `set_frame_time_ms` (or `set_double_click`), and
@@ -5651,54 +5845,120 @@ pub fn slot_ex(
         ctx.hovered_ingredient = prev_key
     }
 
-    let double_clicked: bool = if hovered && !ctx.shift_down && !right_clicked && !ctx.double_click_consumed {
-        if ctx.mouse_double_clicked {
-            DoubleClickState.reset(mut ctx.double_click)
-            ctx.double_clicked = true
-            ctx.double_click_consumed = true
-            ctx.slot_clicked_this_frame = true
-            true
-        } else if ctx.mouse_clicked && !ctx.slot_clicked_this_frame {
-            if ctx.has_frame_time {
-                let hit: bool = record_slot_click(mut ctx, id, ctx.frame_time_ms)
-                if hit {
-                    ctx.double_click_consumed = true
+    let pub_slot_idx: u32 = ctx.frame_slots.len().to_u32()
+    let pub_id_hash: u64 = 0u64
+    let pub_recorded: bool = false
+    if ctx.publish_screen_slots && ctx.frame_slots.len() < marrow.MENU_MAX_SLOTS.to_u64() {
+        let qid: str = qualify_id(ctx.owner_mod, id)
+        pub_id_hash = std.hash.xxh64(qid, 0u64)
+        let sr_pub: marrow.Rect = snap_rect(r)
+        let (pk, pamt, paux, peq): (u64, i64, u64, u64) = item_view_menu_identity(stack)
+        ctx.frame_slots.push(PublishedSlot {
+            id_hash: pub_id_hash
+            key: pk
+            count: pamt
+            aux: paux
+            eq_id: peq
+            x: ui_clamp_f32_i16(sr_pub.x)
+            y: ui_clamp_f32_i16(sr_pub.y)
+            w: ui_clamp_f32_u16(sr_pub.w)
+            h: ui_clamp_f32_u16(sr_pub.h)
+            slot_flags: flags
+            hovered
+        })
+        pub_recorded = true
+    }
+
+    let synth_act: Option<marrow.SlotAction> = if ctx.synth_slot_suppress_raw {
+        clicked = false
+        right_clicked = false
+        shift_clicked = false
+        if pub_recorded && !ctx.synth_slot_consumed {
+            if ctx.active_synth_slot is .Some(sa) {
+                if sa.slot_index == pub_slot_idx && (sa.id_hash == 0u64 || sa.id_hash == pub_id_hash) {
+                    ctx.synth_slot_consumed = true
+                    .Some(sa.action)
+                } else {
+                    .None
                 }
-                hit
             } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let double_clicked: bool = false
+    let action: marrow.SlotAction = if synth_act is .Some(sa_kind) {
+        // Bypass DoubleClickState so two sequential synthetic Left clicks emit two PickupAlls.
+        match sa_kind {
+            .PickupAll => { clicked = true },
+            .PickupHalf => { right_clicked = true },
+            .QuickMove => {
+                clicked = true
+                shift_clicked = true
+            },
+            .PickupAllMatching => {
+                clicked = true
+                double_clicked = true
+            },
+            _ => {},
+        }
+        sa_kind
+    } else if ctx.synth_slot_suppress_raw {
+        marrow.SlotAction.None
+    } else {
+        double_clicked = if hovered && !ctx.shift_down && !right_clicked && !ctx.double_click_consumed {
+            if ctx.mouse_double_clicked {
                 DoubleClickState.reset(mut ctx.double_click)
+                ctx.double_clicked = true
+                ctx.double_click_consumed = true
                 ctx.slot_clicked_this_frame = true
+                true
+            } else if ctx.mouse_clicked && !ctx.slot_clicked_this_frame {
+                if ctx.has_frame_time {
+                    let hit: bool = record_slot_click(mut ctx, id, ctx.frame_time_ms)
+                    if hit {
+                        ctx.double_click_consumed = true
+                    }
+                    hit
+                } else {
+                    DoubleClickState.reset(mut ctx.double_click)
+                    ctx.slot_clicked_this_frame = true
+                    false
+                }
+            } else {
                 false
             }
         } else {
             false
         }
-    } else {
-        false
-    }
-    if right_clicked || (clicked && ctx.shift_down) || (clicked && !ctx.mouse_clicked) {
-        DoubleClickState.reset(mut ctx.double_click)
-    }
-
-    // Emit PickupAllMatching only on an empty slot (matching vanilla after click 1 picks up
-    // the stack). On an occupied slot, keep the normal left-click PickupAll so a rapid
-    // place/merge/swap followed by pickup within 250 ms is never swallowed.
-    let action: marrow.SlotAction = if double_clicked {
-        if !occupied {
-            marrow.SlotAction.PickupAllMatching
-        } else {
-            marrow.SlotAction.PickupAll
+        if right_clicked || (clicked && ctx.shift_down) || (clicked && !ctx.mouse_clicked) {
+            DoubleClickState.reset(mut ctx.double_click)
         }
-    } else if clicked {
-        if shift_clicked {
-            marrow.SlotAction.QuickMove
+        // Emit PickupAllMatching only on an empty slot (matching vanilla after click 1 picks up
+        // the stack). On an occupied slot, keep the normal left-click PickupAll so a rapid
+        // place/merge/swap followed by pickup within 250 ms is never swallowed.
+        if double_clicked {
+            if !occupied {
+                marrow.SlotAction.PickupAllMatching
+            } else {
+                marrow.SlotAction.PickupAll
+            }
+        } else if clicked {
+            if shift_clicked {
+                marrow.SlotAction.QuickMove
+            } else {
+                marrow.SlotAction.PickupAll
+            }
+        } else if right_clicked {
+            marrow.SlotAction.PickupHalf
         } else {
-            marrow.SlotAction.PickupAll
+            marrow.SlotAction.None
         }
-    } else if right_clicked {
-        marrow.SlotAction.PickupHalf
-    } else {
-        marrow.SlotAction.None
     }
 
     SlotExEvent {

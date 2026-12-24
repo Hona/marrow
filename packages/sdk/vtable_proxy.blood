@@ -2729,6 +2729,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             (st.yaw, st.pitch)
         })
     }
+    fn screen_mouse_event() -> Option<ScreenMouseEvent> {
+        std.sync.Shared.with_mutex<SimState, Option<ScreenMouseEvent>>(s, |mut st: SimState| -> Option<ScreenMouseEvent> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT) == 0u64 {
+                return .None
+            }
+            st.current_screen_mouse_event
+        })
+    }
 
     // --- 2: Assets ---
     fn read_asset(path_hash: u64, mut out: [u8]) -> i64 {
@@ -5126,6 +5134,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.menu_offers.clear()
             st.menu_item_details.clear()
             st.menu_actions.clear()
+            st.menu_screen_info = .None
+            st.menu_slot_meta.clear()
+            st.menu_title.clear()
+            st.menu_title_key.clear()
+            st.menu_bundle_sizes.clear()
+            st.menu_continue_requested = false
+            st.screen_menu_flags = 0u32
+            st.screen_menu_carried = item_view_empty()
             true
         })
     }
@@ -5549,6 +5565,129 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 return false
             }
             st.hud.book_editor_open
+        })
+    }
+    fn menu_screen_info() -> Option<MenuScreenInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<MenuScreenInfo>>(s, |mut st: SimState| -> Option<MenuScreenInfo> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 || st.menu_info.is_none() {
+                return .None
+            }
+            st.menu_screen_info
+        })
+    }
+    fn menu_slot_meta(mut out: [MenuSlotMeta]) -> u32 {
+        let cap: u64 = out.len()
+        if cap == 0u64 {
+            return 0u32
+        }
+        let hard: u64 = MENU_MAX_SLOTS.to_u64()
+        let want: u64 = if cap < hard { cap } else { hard }
+        if want <= 96u64 {
+            let (buf, n): ([MenuSlotMeta; 96], u64) = std.sync.Shared.with_mutex<SimState, ([MenuSlotMeta; 96], u64)>(
+                s,
+                |mut st: SimState| -> ([MenuSlotMeta; 96], u64) {
+                    let tmp: [MenuSlotMeta; 96] = [menu_slot_meta_empty(); 96]
+                    if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 || st.menu_info.is_none() {
+                        return (tmp, 0u64)
+                    }
+                    let avail: u64 = st.menu_slot_meta.len()
+                    let cnt: u64 = if avail < want { avail } else { want }
+                    let i: u64 = 0u64
+                    while i < cnt {
+                        tmp[i] = st.menu_slot_meta[i]
+                        i += 1u64
+                    }
+                    (tmp, cnt)
+                },
+            )
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = buf[i]
+                i += 1u64
+            }
+            return n.to_u32()
+        }
+        let copied: Vec<MenuSlotMeta> = std.sync.Shared.with_mutex<SimState, Vec<MenuSlotMeta>>(
+            s,
+            |mut st: SimState| -> Vec<MenuSlotMeta> {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 || st.menu_info.is_none() {
+                    return Vec.new<MenuSlotMeta>()
+                }
+                let avail: u64 = st.menu_slot_meta.len()
+                let cnt: u64 = if avail < want { avail } else { want }
+                let tmp: Vec<MenuSlotMeta> = Vec.with_capacity<MenuSlotMeta>(cnt)
+                let i: u64 = 0u64
+                while i < cnt {
+                    tmp.push(st.menu_slot_meta[i])
+                    i += 1u64
+                }
+                tmp
+            },
+        )
+        let n: u64 = copied.len()
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = copied[i]
+            i += 1u64
+        }
+        n.to_u32()
+    }
+    fn menu_title(mut out: [u8]) -> u32 {
+        let want: u64 = if out.len() < MENU_TITLE_MAX_BYTES.to_u64() { out.len() } else { MENU_TITLE_MAX_BYTES.to_u64() }
+        let (full, buf, copied): (u32, [u8; 256], u64) = std.sync.Shared.with_mutex<SimState, (u32, [u8; 256], u64)>(
+            s,
+            |mut st: SimState| -> (u32, [u8; 256], u64) {
+                let tmp: [u8; 256] = [0u8; 256]
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 || st.menu_info.is_none() {
+                    return (0u32, tmp, 0u64)
+                }
+                let avail: u64 = st.menu_title.len()
+                let n: u64 = if avail < want { avail } else { want }
+                let i: u64 = 0u64
+                while i < n {
+                    tmp[i] = st.menu_title[i]
+                    i += 1u64
+                }
+                (avail.to_u32(), tmp, n)
+            },
+        )
+        let _w: u64 = copy_bytes_into(buf[0u64..copied], mut out)
+        full
+    }
+    fn menu_title_key(mut out: [u8]) -> u32 {
+        let want: u64 = if out.len() < MENU_TITLE_MAX_BYTES.to_u64() { out.len() } else { MENU_TITLE_MAX_BYTES.to_u64() }
+        let (full, buf, copied): (u32, [u8; 256], u64) = std.sync.Shared.with_mutex<SimState, (u32, [u8; 256], u64)>(
+            s,
+            |mut st: SimState| -> (u32, [u8; 256], u64) {
+                let tmp: [u8; 256] = [0u8; 256]
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 || st.menu_info.is_none() {
+                    return (0u32, tmp, 0u64)
+                }
+                let avail: u64 = st.menu_title_key.len()
+                let n: u64 = if avail < want { avail } else { want }
+                let i: u64 = 0u64
+                while i < n {
+                    tmp[i] = st.menu_title_key[i]
+                    i += 1u64
+                }
+                (avail.to_u32(), tmp, n)
+            },
+        )
+        let _w: u64 = copy_bytes_into(buf[0u64..copied], mut out)
+        full
+    }
+    fn set_screen_menu_meta(flags: u32, carried: ItemView) {
+        let copy: ItemView = item_view_clone(carried)
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return
+            }
+            if (flags & (~MENU_SCREEN_META_OPT_MASK)) != 0u32 {
+                st.menu_last_error = abi_vtable.SVC_ERR_BAD_ARG
+                return
+            }
+            st.screen_menu_flags = flags
+            st.screen_menu_carried = move copy
         })
     }
     fn close_screen(_player_id: u32) -> bool {
@@ -6097,6 +6236,108 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 offer_index: 0u32
             })
             st.menu_renamed = .Some(copy.clone())
+            true
+        })
+    }
+    fn menu_cancel_quick_craft(container_id: i32, button: i32, skip_next_release: bool) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_MENU_WRITE) == 0u64 {
+                return false
+            }
+            if !menu_quick_craft_button_valid(button) {
+                st.menu_last_error = abi_vtable.SVC_ERR_BAD_ARG
+                return false
+            }
+            let .Some(info) = st.menu_info else {
+                return false
+            }
+            if info.container_id != container_id || st.menu_actions.len() >= MENU_MAX_PENDING_ACTIONS {
+                return false
+            }
+            if st.menu_screen_info is .Some(si) {
+                if (si.flags & MENU_SCREEN_FLAG_MARROW_SCREEN) != 0u32 {
+                    return false
+                }
+            }
+            st.menu_actions.push(SimMenuAction {
+                op: SIM_MENU_ACT_CANCEL_QUICK_CRAFT
+                mod_slot: st.active_mod_slot.to_u32()
+                container_id
+                slot: 0i32
+                button
+                kind: 0u32
+                recipe_id: 0u32
+                use_max_items: skip_next_release
+                offer_index: 0u32
+            })
+            true
+        })
+    }
+    fn menu_request_continue() -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_MENU_WRITE) == 0u64 {
+                return false
+            }
+            if st.current_screen_mouse_event.is_none() || st.menu_info.is_none() {
+                return false
+            }
+            if st.menu_screen_info is .Some(si) {
+                if (si.flags & MENU_SCREEN_FLAG_MARROW_SCREEN) != 0u32 {
+                    return false
+                }
+            }
+            st.menu_continue_requested = true
+            true
+        })
+    }
+    fn menu_select_bundle_item(container_id: i32, slot: u32, selected_index: i32) -> bool {
+        if selected_index < -1i32 {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_MENU_WRITE) == 0u64 {
+                return false
+            }
+            let .Some(info) = st.menu_info else {
+                return false
+            }
+            if info.container_id != container_id || slot >= info.slot_count {
+                return false
+            }
+            if st.menu_screen_info is .Some(si) {
+                if (si.flags & MENU_SCREEN_FLAG_MARROW_SCREEN) != 0u32 {
+                    return false
+                }
+            }
+            let su: u64 = slot.to_u64()
+            if su < st.menu_slot_meta.len() {
+                if (st.menu_slot_meta[su].flags & MENU_SLOT_FLAG_IS_BUNDLE) == 0u32 {
+                    return false
+                }
+            } else if st.menu_bundle_sizes.lookup(slot).is_none() {
+                return false
+            }
+            if selected_index >= 0i32 {
+                if st.menu_bundle_sizes.lookup(slot) is .Some(bsize) {
+                    if selected_index.to_u32() >= bsize {
+                        return false
+                    }
+                }
+            }
+            if st.menu_actions.len() >= MENU_MAX_PENDING_ACTIONS {
+                return false
+            }
+            st.menu_actions.push(SimMenuAction {
+                op: SIM_MENU_ACT_SELECT_BUNDLE_ITEM
+                mod_slot: st.active_mod_slot.to_u32()
+                container_id
+                slot: slot.to_i32()
+                button: selected_index
+                kind: 0u32
+                recipe_id: 0u32
+                use_max_items: false
+                offer_index: 0u32
+            })
             true
         })
     }
@@ -6976,6 +7217,12 @@ pub fn sim_set_menu(
         if !same_cid {
             st.menu_actions.clear()
             st.menu_renamed = .None
+            st.menu_screen_info = .None
+            st.menu_slot_meta.clear()
+            st.menu_title.clear()
+            st.menu_title_key.clear()
+            st.menu_bundle_sizes.clear()
+            st.menu_continue_requested = false
         }
         st.hud.sign_editor = .None
         st.hud.book_editor_open = false
@@ -7379,7 +7626,96 @@ pub fn sim_close_menu(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.menu_item_details.clear()
         st.menu_actions.clear()
         st.menu_renamed = .None
+        st.menu_screen_info = .None
+        st.menu_slot_meta.clear()
+        st.menu_title.clear()
+        st.menu_title_key.clear()
+        st.menu_bundle_sizes.clear()
+        st.menu_continue_requested = false
+        st.screen_menu_flags = 0u32
+        st.screen_menu_carried = item_view_empty()
         st.gui_screen_open = false
+    })
+}
+
+/// Sets the simulated `MenuScreenInfo` and per-slot `MenuSlotMeta` slice (clamped to `MENU_MAX_SLOTS`)
+/// for the currently open simulated client container menu. Does nothing when no menu is open.
+pub fn sim_set_menu_screen_meta(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    info: MenuScreenInfo,
+    slot_meta: [MenuSlotMeta],
+) {
+    let sc: u64 = if slot_meta.len() > MENU_MAX_SLOTS.to_u64() { MENU_MAX_SLOTS.to_u64() } else { slot_meta.len() }
+    let copy: Vec<MenuSlotMeta> = Vec.with_capacity<MenuSlotMeta>(sc)
+    let i: u64 = 0u64
+    while i < sc {
+        copy.push(slot_meta[i])
+        i += 1u64
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if st.menu_info.is_none() {
+            return
+        }
+        st.menu_screen_info = .Some(info)
+        st.menu_slot_meta = move copy
+    })
+}
+
+/// Sets the simulated open container screen display `title` and optional translation `title_key`
+/// (each clamped on a UTF-8 boundary to `MENU_TITLE_MAX_BYTES`). Does nothing when no menu is open.
+pub fn sim_set_menu_title(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    title: str,
+    title_key: str,
+) {
+    let cap: u64 = MENU_TITLE_MAX_BYTES.to_u64()
+    let tn: u64 = if title.len() <= cap { title.len() } else { title.floor_char_boundary(cap) }
+    let kn: u64 = if title_key.len() <= cap { title_key.len() } else { title_key.floor_char_boundary(cap) }
+    let tb: Vec<u8> = Vec.with_capacity<u8>(tn)
+    let i: u64 = 0u64
+    while i < tn {
+        tb.push(title.byte(i))
+        i += 1u64
+    }
+    let kb: Vec<u8> = Vec.with_capacity<u8>(kn)
+    let j: u64 = 0u64
+    while j < kn {
+        kb.push(title_key.byte(j))
+        j += 1u64
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if st.menu_info.is_none() {
+            return
+        }
+        st.menu_title = move tb
+        st.menu_title_key = move kb
+    })
+}
+
+/// Sets the simulated bundle item count for `slot` of the open client menu so
+/// `MenuWrite.menu_select_bundle_item` enforces `selected_index < size` in `SimHost`.
+pub fn sim_set_menu_bundle_size(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    slot: u32,
+    size: u32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if st.menu_info.is_none() {
+            return
+        }
+        st.menu_bundle_sizes.insert(slot, size)
+    })
+}
+
+/// Sets (or clears with `.None`) the active simulated `ScreenMouseEvent` returned by
+/// `Input.screen_mouse_event()`, and clears `menu_continue_requested`.
+pub fn sim_set_screen_mouse_event(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    ev: Option<ScreenMouseEvent>,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.current_screen_mouse_event = ev
+        st.menu_continue_requested = false
     })
 }
 

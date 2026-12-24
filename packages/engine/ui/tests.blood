@@ -1691,3 +1691,65 @@ test "ui font bridge honors bitmap provider before later space provider" {
     }
     assert measure_utf8(bridge, "A", false) == 6i32
 }
+
+test "slot_ex publishes MarrowScreen slots and drains synthetic FIFO 1-per-frame bypassing double click" {
+    let ctx: UiContext = UiContext.new()
+    ctx.publish_screen_slots = true
+    let r0: marrow.Rect = marrow.rect(10.0f32, 20.0f32, 18.0f32, 18.0f32)
+    let r1: marrow.Rect = marrow.rect(28.0f32, 20.0f32, 18.0f32, 18.0f32)
+    let a: marrow.ItemView = marrow.item_view_empty()
+    a.id = "minecraft:iron_ingot"
+    a.count = 8u32
+    let b: marrow.ItemView = marrow.item_view_empty()
+    b.id = "minecraft:iron_ingot"
+    b.count = 8u32
+    b.nbt_hash = 0x99u64
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 2.0f32, 15.0f32, 25.0f32, false, false, 0.0f32)
+    set_screen_menu_meta(mut ctx, marrow.MENU_SCREEN_FLAG_DISABLE_WHEEL, marrow.item_view_clone(a))
+    let _e0: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(a), r0, marrow.SLOT_FLAG_OUTPUT)
+    let _e1: SlotExEvent = slot_ex(mut ctx, "s1", marrow.item_view_clone(b), r1, marrow.SLOT_FLAG_PLAYER_INV)
+    assert ctx.frame_slots.len() == 2u64
+    assert ctx.frame_slots[0u64].hovered && !ctx.frame_slots[1u64].hovered
+    assert ctx.frame_slots[0u64].eq_id != 0u64 && ctx.frame_slots[1u64].eq_id != 0u64
+    assert ctx.frame_slots[0u64].eq_id != ctx.frame_slots[1u64].eq_id
+    assert ctx.frame_menu_flags == marrow.MENU_SCREEN_FLAG_DISABLE_WHEEL
+    let h0: u64 = ctx.frame_slots[0u64].id_hash
+    let h1: u64 = ctx.frame_slots[1u64].id_hash
+
+    // Queue two sequential PickupAlls on s0 + one from mod 9 (to be dropped) + QuickMove on s1.
+    assert push_synth_slot_action(mut ctx, SynthSlotAction { slot_index: 0u32, id_hash: h0, action: marrow.SlotAction.PickupAll, mod_slot: 2u32 })
+    assert push_synth_slot_action(mut ctx, SynthSlotAction { slot_index: 0u32, id_hash: h0, action: marrow.SlotAction.PickupAll, mod_slot: 2u32 })
+    assert push_synth_slot_action(mut ctx, SynthSlotAction { slot_index: 1u32, id_hash: h1, action: marrow.SlotAction.PickupHalf, mod_slot: 9u32 })
+    assert push_synth_slot_action(mut ctx, SynthSlotAction { slot_index: 1u32, id_hash: h1, action: marrow.SlotAction.QuickMove, mod_slot: 2u32 })
+    assert drop_synth_slot_actions_for_mod(mut ctx, 9u32) == 1u32
+
+    // Frame 1 (1000 ms): raw click on s1 must be suppressed while s0 receives first PickupAll.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 2.0f32, 32.0f32, 25.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 1000u64)
+    let f1_0: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(a), r0, marrow.SLOT_FLAG_OUTPUT)
+    let f1_1: SlotExEvent = slot_ex(mut ctx, "s1", marrow.item_view_clone(b), r1, marrow.SLOT_FLAG_PLAYER_INV)
+    assert f1_0.action == marrow.SlotAction.PickupAll && !f1_0.double_clicked
+    assert f1_1.action == marrow.SlotAction.None && !f1_1.clicked
+
+    // Frame 2 (1020 ms, inside double-click window): second PickupAll MUST NOT become PickupAllMatching.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 2.0f32, 15.0f32, 25.0f32, false, false, 0.0f32)
+    set_frame_time_ms(mut ctx, 1020u64)
+    let f2_0: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(a), r0, marrow.SLOT_FLAG_OUTPUT)
+    let f2_1: SlotExEvent = slot_ex(mut ctx, "s1", marrow.item_view_clone(b), r1, marrow.SLOT_FLAG_PLAYER_INV)
+    assert f2_0.action == marrow.SlotAction.PickupAll && !f2_0.double_clicked
+    assert f2_1.action == marrow.SlotAction.None
+
+    // Frame 3: s1 receives QuickMove.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 2.0f32, 15.0f32, 25.0f32, false, false, 0.0f32)
+    let f3_0: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(a), r0, marrow.SLOT_FLAG_OUTPUT)
+    let f3_1: SlotExEvent = slot_ex(mut ctx, "s1", marrow.item_view_clone(b), r1, marrow.SLOT_FLAG_PLAYER_INV)
+    assert f3_0.action == marrow.SlotAction.None
+    assert f3_1.action == marrow.SlotAction.QuickMove && f3_1.shift_clicked
+
+    // Clear drops remaining actions immediately.
+    assert push_synth_slot_action(mut ctx, SynthSlotAction { slot_index: 0u32, id_hash: h0, action: marrow.SlotAction.PickupHalf, mod_slot: 2u32 })
+    clear_synth_slot_actions(mut ctx)
+    begin_frame_logical(mut ctx, 320i32, 200i32, 2.0f32, 15.0f32, 25.0f32, false, false, 0.0f32)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(a), r0, 0u8).action == marrow.SlotAction.None
+}

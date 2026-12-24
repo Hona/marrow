@@ -165,7 +165,7 @@ public final class HostCoreRuntime {
     public static final String CFG_MENU_MIRROR_RING = "marrow.menu_mirror_ring";
 
     /** Circular data byte capacity of the off-heap open client menu mirror ring ({@code 64 KiB}). */
-    public static final long MENU_MIRROR_RING_CAPACITY = 64L * 1024L;
+    public static final long MENU_MIRROR_RING_CAPACITY = 128L * 1024L;
 
     /**
      * Native config key publishing the off-heap queued client menu action ({@code MMA1})
@@ -387,6 +387,12 @@ public final class HostCoreRuntime {
     /** Exact byte size of the client command mailbox: 4-byte LE UTF-8 length + {@link HostAbi#STATUS_MAX_BYTES}. */
     public static final int CLIENT_COMMAND_MAILBOX_BYTES = 4 + (int) HostAbi.STATUS_MAX_BYTES;
 
+    /** Native config key carrying {@code "<addr>:<len>"} of the reusable {@code MSM1} screen-mouse mailbox region. */
+    public static final String CFG_SCREEN_MOUSE_REGION = "marrow.screen_mouse_region";
+
+    /** Exact byte size of the {@code MSM1} screen-mouse mailbox region ({@value MenuScreenCodec#MSM1_MAILBOX_BYTES}). */
+    public static final int SCREEN_MOUSE_MAILBOX_BYTES = MenuScreenCodec.MSM1_MAILBOX_BYTES;
+
     /** Native config key carrying {@code "<addr>:<len>"} of the retained static {@code MRG1} v1 registry ID region. */
     public static final String CFG_REGISTRY_IDS_STATIC_REGION = "marrow.registry_ids_static_region";
 
@@ -562,7 +568,7 @@ public final class HostCoreRuntime {
     public static final long QUERY_ABI_SCHEMA_HASH = 13L;
 
     /** Compiled ABI schema hash fingerprint verified against {@link HostAbi#ABI_SCHEMA_HASH}. */
-    public static final long COMPILED_ABI_SCHEMA_HASH = 0x743CD49B553E7CC0L;
+    public static final long COMPILED_ABI_SCHEMA_HASH = 0x5127BA9F851A3F1EL;
 
     /** Fixed 24-byte payload header length for {@link HostAbi#CMD_PORT_MIRROR_SYNC}. */
     public static final int CMD_PORT_MIRROR_HEADER_BYTES = 24;
@@ -938,6 +944,9 @@ public final class HostCoreRuntime {
     private final RetainedRegion clientRecipesRegion = new RetainedRegion(CFG_CLIENT_RECIPES_REGION, "CLIENT_RECIPES");
     private final RetainedRegion clientCommandRegion = new RetainedRegion(CFG_CLIENT_COMMAND_REGION, "CLIENT_COMMAND");
     private final ThreadLocal<int[]> clientCommandGuard = ThreadLocal.withInitial(() -> new int[1]);
+    private final RetainedRegion screenMouseRegion = new RetainedRegion(CFG_SCREEN_MOUSE_REGION, "SCREEN_MOUSE");
+    private final ThreadLocal<int[]> screenMouseGuard = ThreadLocal.withInitial(() -> new int[1]);
+    private final byte[] screenMouseScratch = new byte[SCREEN_MOUSE_MAILBOX_BYTES];
     private final RetainedRegion registryIdsStaticRegion = new RetainedRegion(CFG_REGISTRY_IDS_STATIC_REGION, "REGISTRY_IDS_STATIC");
     private final RetainedRegion registryIdsDynamicRegion = new RetainedRegion(CFG_REGISTRY_IDS_DYNAMIC_REGION, "REGISTRY_IDS_DYNAMIC");
     private final RetainedRegion hostLocaleRegion = new RetainedRegion(CFG_HOST_LOCALE_REGION, "HOST_LOCALE");
@@ -5128,6 +5137,7 @@ public final class HostCoreRuntime {
         toolTableRegion.clearOnShutdown();
         clientRecipesRegion.clearOnShutdown();
         clientCommandRegion.clearOnShutdown();
+        screenMouseRegion.clearOnShutdown();
         registryIdsStaticRegion.clearOnShutdown();
         registryIdsDynamicRegion.clearOnShutdown();
         hostLocaleRegion.clearOnShutdown();
@@ -5549,6 +5559,89 @@ public final class HostCoreRuntime {
 
     OffHeapRegion clientCommandRegionForTest() {
         return clientCommandRegion.current();
+    }
+
+    /**
+     * Dispatches client-only {@link HostAbi#HOOK_SCREEN_MOUSE} using the dedicated 48-byte
+     * {@code MSM1} off-heap mailbox ({@value #CFG_SCREEN_MOUSE_REGION}). Returns {@code 0}
+     * immediately on dedicated servers, when unsubscribed, on invalid {@code kind}/{@code button},
+     * or on same-thread re-entry.
+     *
+     * @return raw native output flag mask (for example {@link HostAbi#OUT_CANCEL_EVENT} and
+     *     {@link HostAbi#OUT_MENU_CONTINUE}), or {@code 0} when skipped
+     */
+    public int dispatchScreenMouse(
+        int kind,
+        int button,
+        int mods,
+        int flags,
+        double x,
+        double y,
+        double dx,
+        double dy
+    ) {
+        if (shutdownDone || dedicatedServer || !initialized
+            || !MenuScreenCodec.isValidKind(kind) || button < -1 || button > 31
+            || (activeHooksMask & HostAbi.HOOK_SCREEN_MOUSE) == 0L) {
+            return 0;
+        }
+        int[] depth = screenMouseGuard.get();
+        if (depth[0] > 0) {
+            return 0;
+        }
+        depth[0]++;
+        try {
+            synchronized (eventContextLock) {
+                if (shutdownDone || !initialized || this.hostFrame == null
+                    || (activeHooksMask & HostAbi.HOOK_SCREEN_MOUSE) == 0L) {
+                    return 0;
+                }
+                OffHeapRegion mailbox = ensureScreenMouseRegion();
+                if (mailbox == null) {
+                    return 0;
+                }
+                if (!MenuScreenCodec.encodeScreenMouseMailbox(
+                    screenMouseScratch, kind, button, mods, flags, x, y, dx, dy
+                )) {
+                    return 0;
+                }
+                try {
+                    mailbox.putBytes(4L, screenMouseScratch, 4, SCREEN_MOUSE_MAILBOX_BYTES - 4);
+                    backend.releaseFence();
+                    mailbox.putInt(0L, MenuScreenCodec.MSM1_MAGIC);
+                    backend.releaseFence();
+                    if (clientDimensionSet) {
+                        hostFrame.putInt(HostAbi.HF_DIMENSION_ID, clientDimensionId);
+                    }
+                    return dispatchIfActive(HostAbi.HOOK_SCREEN_MOUSE);
+                } finally {
+                    mailbox.putInt(0L, 0);
+                    mailbox.fillZero(4L, SCREEN_MOUSE_MAILBOX_BYTES - 4);
+                    backend.releaseFence();
+                }
+            }
+        } finally {
+            depth[0]--;
+        }
+    }
+
+    private OffHeapRegion ensureScreenMouseRegion() {
+        OffHeapRegion existing = screenMouseRegion.current();
+        if (existing != null) {
+            return existing;
+        }
+        if (!screenMouseRegion.publish(
+            new byte[SCREEN_MOUSE_MAILBOX_BYTES],
+            SCREEN_MOUSE_MAILBOX_BYTES,
+            SCREEN_MOUSE_MAILBOX_BYTES
+        )) {
+            return null;
+        }
+        return screenMouseRegion.current();
+    }
+
+    OffHeapRegion screenMouseRegionForTest() {
+        return screenMouseRegion.current();
     }
 
     /**
@@ -9018,6 +9111,16 @@ public final class HostCoreRuntime {
     public boolean isScreenEditorMirrorActive() {
         return !isDedicatedServer()
             && (activeCapsMask & (HostAbi.CAP_HUD | HostAbi.CAP_INPUT_WRITE)) != 0L;
+    }
+
+    /**
+     * Returns {@code true} on a client when any enabled, non-quarantined mod holds
+     * {@link HostAbi#CAP_HUD} or {@link HostAbi#CAP_MENU_WRITE}, gating companion {@code MMS1}
+     * container screen metadata snapshots.
+     */
+    public boolean isMenuMetaMirrorActive() {
+        return !isDedicatedServer()
+            && (activeCapsMask & (HostAbi.CAP_HUD | HostAbi.CAP_MENU_WRITE)) != 0L;
     }
 
     /** Returns {@code true} when any active mod holds {@link HostAbi#CAP_WORLD_READ} or {@link HostAbi#CAP_WORLD_WRITE}. */
