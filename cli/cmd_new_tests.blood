@@ -82,3 +82,217 @@ test "cli_new_keeps_existing_files" {
         assert cmd_new(["new", "repo", "--dir", repo.clone()]) == 0u8
     }
 }
+
+test "cli_check_standalone_mod_from_new" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let scratch_dir: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-check-solo") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert scratch_dir.len() > 0u64
+        defer { fs_remove_tree_quiet(scratch_dir) }
+
+        // 1. Default standalone mod from `marrow new` passes text, --json, and --strict-wiring.
+        let hello: str = pjoin(scratch_dir, "hello")
+        assert cmd_new(["new", "hello", "--dir", hello.clone()]) == 0u8
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+
+        assert cmd_check(["check", hello.clone()]) == 0u8
+        let ok_out: str = install_capture_take(out_cap)
+        assert ok_out.contains("ok: DAG verified (1 packages, 1 edges, 0 cycles, 0 upward deps)")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert cmd_check(["check", hello.clone(), "--json"]) == 0u8
+        let ok_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(ok_json.trim())
+        assert ok_json.contains("\"ok\":true")
+        assert ok_json.contains("\"packages\":1")
+        assert ok_json.contains("\"edges\":1")
+        assert ok_json.contains("\"warnings\":[]")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert cmd_check(["check", hello.clone(), "--strict-wiring", "--json"]) == 0u8
+        let sw_ok_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(sw_ok_json.trim())
+        assert sw_ok_json.contains("\"ok\":true")
+        assert sw_ok_json.contains("\"strict_wiring\":{\"ok\":true,\"violations\":0,\"items\":[]}")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        // 2. Full scaffolded mod (--ui --gpu --world) also passes with --strict-wiring.
+        let full: str = pjoin(scratch_dir, "full-mod")
+        assert cmd_new(["new", "full-mod", "--dir", full.clone(), "--ui", "--gpu", "--world"]) == 0u8
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+        assert cmd_check(["check", full.clone(), "--strict-wiring", "--json"]) == 0u8
+        let full_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(full_json.trim())
+        assert full_json.contains("\"ok\":true")
+        assert full_json.contains("\"warnings\":[]")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        // 3. Missing capability for a subscribed hook's `needs` clause fails in text and --json.
+        let miss: str = pjoin(scratch_dir, "miss-cap")
+        assert cmd_new(["new", "miss-cap", "--dir", miss.clone()]) == 0u8
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+        assert fs_write_text(
+            pjoin(miss, "lib.blood"),
+            "namespace miss_cap\n\npub fn on_client_tick() -> bool needs { marrow.Core, marrow.Input } {\n    false\n}\n",
+        )
+        assert cmd_check(["check", miss.clone()]) == 1u8
+        assert install_capture_take(out_cap).len() == 0u64
+        let miss_err: str = install_capture_take(err_cap)
+        assert miss_err.contains("lib.blood:3")
+        assert miss_err.contains("marrow.Input")
+        assert miss_err.contains(".Input")
+
+        assert cmd_check(["check", miss.clone(), "--json"]) == 1u8
+        let miss_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(miss_json.trim())
+        assert miss_json.contains("\"ok\":false")
+        assert miss_json.contains("\"packages\":1")
+        assert miss_json.contains("marrow.Input")
+        assert miss_json.contains(".Input")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        // 4. Unwired host hook emits a non-fatal warning in text and --json.
+        let unwired: str = pjoin(scratch_dir, "oregen")
+        assert cmd_new(["new", "oregen", "--dir", unwired.clone()]) == 0u8
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+        assert fs_write_text(
+            pjoin(unwired, "marrow.blood"),
+            "Mod {\n    id: \"oregen\"\n    name: \"oregen\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: [.Gen]\n    hooks: [.ChunkGen]\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(unwired, "lib.blood"),
+            "namespace oregen\n\npub fn on_chunk_gen() needs { marrow.Core } {}\n",
+        )
+        assert cmd_check(["check", unwired.clone()]) == 0u8
+        assert install_capture_take(out_cap).contains("ok: DAG verified")
+        let uw_err: str = install_capture_take(err_cap)
+        assert uw_err.contains("warning:")
+        assert uw_err.contains("[.ChunkGen]")
+        assert uw_err.contains("not dispatched by the 26.4.1 host")
+
+        assert cmd_check(["check", unwired.clone(), "--json"]) == 0u8
+        let uw_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(uw_json.trim())
+        assert uw_json.contains("\"ok\":true")
+        assert uw_json.contains("[.ChunkGen]")
+        assert uw_json.contains("not dispatched by the 26.4.1 host")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        // 5. --strict-wiring flags violations inside a standalone mod while plain check passes.
+        assert fs_write_text(pjoin(hello, "extra.ts"), "export const x = 1;\n")
+        assert cmd_check(["check", hello.clone()]) == 0u8
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+        assert cmd_check(["check", hello.clone(), "--strict-wiring", "--json"]) == 1u8
+        let sw_bad: str = install_capture_take(out_cap)
+        assert is_valid_json_text(sw_bad.trim())
+        assert sw_bad.contains("\"ok\":false")
+        assert sw_bad.contains("\"violations\":1")
+        assert sw_bad.contains("non_blood_script")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        // 6. SDK kit deps and external path deps pass; unknown, non-SDK, upward, and self deps fail.
+        let deps_mod: str = pjoin(scratch_dir, "deps-mod")
+        assert cmd_new(["new", "deps-mod", "--dir", deps_mod.clone()]) == 0u8
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+        assert fs_write_text(
+            pjoin(deps_mod, "package.blood"),
+            "Package {\n    name: \"deps_mod\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n    deps: [\n        Dep { name: \"marrow\", caps: [] },\n        Dep { name: \"kit_vanilla\", caps: [] },\n        Dep { name: \"local_lib\", path: \"../local_lib\", caps: [] },\n    ]\n}\n",
+        )
+        assert cmd_check(["check", deps_mod.clone(), "--json"]) == 0u8
+        let deps_ok: str = install_capture_take(out_cap)
+        assert is_valid_json_text(deps_ok.trim()) && deps_ok.contains("\"ok\":true") && deps_ok.contains("\"edges\":2")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert fs_write_text(
+            pjoin(deps_mod, "package.blood"),
+            "Package {\n    name: \"deps_mod\"\n    caps: []\n    deps: [Dep { name: \"no_such_pkg\", caps: [] }]\n}\n",
+        )
+        assert cmd_check(["check", deps_mod.clone(), "--json"]) == 1u8
+        let unk_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(unk_json.trim()) && unk_json.contains("\"ok\":false") && unk_json.contains("no_such_pkg")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert fs_write_text(
+            pjoin(deps_mod, "package.blood"),
+            "Package {\n    name: \"deps_mod\"\n    caps: []\n    deps: [Dep { name: \"cli\", caps: [] }]\n}\n",
+        )
+        assert cmd_check(["check", deps_mod.clone(), "--json"]) == 1u8
+        let nonsdk_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(nonsdk_json.trim()) && nonsdk_json.contains("\"ok\":false") && nonsdk_json.contains("cli")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert fs_write_text(
+            pjoin(deps_mod, "package.blood"),
+            "Package {\n    name: \"deps_mod\"\n    caps: []\n    deps: [Dep { name: \"runtime\", caps: [] }]\n}\n",
+        )
+        assert cmd_check(["check", deps_mod.clone(), "--json"]) == 1u8
+        let up_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(up_json.trim()) && up_json.contains("\"ok\":false") && up_json.contains("\"upward_deps\":1") && up_json.contains("\"packages\":1")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert fs_write_text(
+            pjoin(deps_mod, "package.blood"),
+            "Package {\n    name: \"deps_mod\"\n    caps: []\n    deps: [Dep { name: \"deps_mod\", caps: [] }]\n}\n",
+        )
+        assert cmd_check(["check", deps_mod.clone(), "--json"]) == 1u8
+        let cyc_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(cyc_json.trim()) && cyc_json.contains("\"ok\":false") && cyc_json.contains("\"cycles\":1")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        // 7. Malformed package.blood, canonical name collision, and malformed marrow.blood fail closed.
+        assert fs_write_text(pjoin(deps_mod, "package.blood"), "not a package manifest\n")
+        assert cmd_check(["check", deps_mod.clone(), "--json"]) == 1u8
+        let bad_pkg: str = install_capture_take(out_cap)
+        assert is_valid_json_text(bad_pkg.trim()) && bad_pkg.contains("\"ok\":false") && bad_pkg.contains("invalid package.blood")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert fs_write_text(pjoin(deps_mod, "package.blood"), "Package {\n    name: \"math\"\n    caps: []\n    deps: []\n}\n")
+        assert cmd_check(["check", deps_mod.clone(), "--json"]) == 1u8
+        let col_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(col_json.trim()) && col_json.contains("\"ok\":false") && col_json.contains("expected tier 6")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert fs_write_text(pjoin(deps_mod, "package.blood"), "Package {\n    name: \"deps_mod\"\n    caps: []\n    deps: [Dep { name: \"marrow\", caps: [] }]\n}\n")
+        assert fs_write_text(pjoin(deps_mod, "marrow.blood"), "Mod { id: \n")
+        assert cmd_check(["check", deps_mod.clone(), "--json"]) == 1u8
+        let bad_man: str = install_capture_take(out_cap)
+        assert is_valid_json_text(bad_man.trim()) && bad_man.contains("\"ok\":false") && bad_man.contains("marrow.blood")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        // 8. Empty dir and dir with only marrow.blood (no package.blood) still exit 1.
+        let empty_dir: str = pjoin(scratch_dir, "empty")
+        assert fs_mkdir_all(empty_dir)
+        assert cmd_check(["check", empty_dir.clone()]) == 1u8
+        assert install_capture_take(out_cap).len() == 0u64
+        assert install_capture_take(err_cap).contains("no Marrow package.blood")
+
+        let only_man: str = pjoin(scratch_dir, "only-manifest")
+        assert fs_mkdir_all(only_man)
+        assert fs_write_text(pjoin(only_man, "marrow.blood"), gen_new_manifest("only-manifest", false, false, false))
+        assert cmd_check(["check", only_man.clone(), "--json"]) == 1u8
+        let om_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(om_json.trim()) && om_json.contains("\"ok\":false") && om_json.contains("no Marrow package.blood")
+        assert install_capture_take(err_cap).len() == 0u64
+    }
+}

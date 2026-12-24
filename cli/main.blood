@@ -26,7 +26,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("usage: marrow <command> [options]\n\n")
     b.push_str("commands:\n")
     b.push_str("  new <mod-id> [--dir <p>] [--ui|--gpu|--world] scaffold a starter Blood mod\n")
-    b.push_str("  check [workspace-root] [--blood] [--strict-wiring] [--json] verify DAG and wiring rules\n")
+    b.push_str("  check [root] [--blood] [--strict-wiring] [--json] verify DAG, mod manifest & wiring rules\n")
     b.push_str("  test [mod-dir] [--sdk <d>] [--db <d>] [args]  run `blood test` (auto-stages SDK)\n")
     b.push_str("  prop [--seed <N|0xHEX>] [--cases <N>] [--json] run deterministic property-based test suites\n")
     b.push_str("  abi-gen [--out-blood <p>] [--out-java <p>] [--out-manifest <p>] [--check] emit ABI files\n")

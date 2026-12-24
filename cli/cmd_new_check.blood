@@ -379,7 +379,7 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
 }
 
 // ---------------------------------------------------------------------------
-// 2. `marrow check [workspace-root] [--blood] [--strict-wiring] [--json]`
+// 2. `marrow check [root] [--blood] [--strict-wiring] [--json]`
 // ---------------------------------------------------------------------------
 
 /// Parsed subset of a `package.blood` manifest used by DAG verification.
@@ -826,11 +826,26 @@ priv fn find_name_idx(names: Vec<str>, target: str) -> Option<u32> {
     .None
 }
 
+priv fn pkg_has_header(src: str) -> bool {
+    let n: u64 = src.len()
+    let pos: u64 = 0u64
+    if n >= 3u64 && src.byte(0u64) == 0xEFu8 && src.byte(1u64) == 0xBBu8 && src.byte(2u64) == 0xBFu8 {
+        pos = 3u64
+    }
+    pkg_skip_trivia(src, mut pos)
+    if pkg_read_ident(src, mut pos) != "Package" {
+        return false
+    }
+    pkg_skip_trivia(src, mut pos)
+    pos < n && src.byte(pos) == '{'
+}
+
 priv fn check_add_pkg_dir(
     pkg_dir: str,
     fallback_name: str,
     mod_flag: bool,
     expected_tier: Option<u32>,
+    as_json: bool,
     mut names: Vec<str>,
     mut tiers: Vec<u32>,
     mut is_mod: Vec<bool>,
@@ -838,25 +853,32 @@ priv fn check_add_pkg_dir(
     mut pkg_dirs: Vec<str>,
 ) -> bool needs { std.sys.Stdio, std.sys.Fs } {
     let pf: str = pjoin(pkg_dir, "package.blood")
+    if !fs_exists(pf) {
+        return true
+    }
     match fs_read_text(pf) {
         .Some(txt) => {
+            if !pkg_has_header(txt) {
+                cli_err_out(as_json, "invalid package.blood (${pf}): expected 'Package { ... }'")
+                return false
+            }
             let p: ParsedPkg = parse_package_blood(txt)
             let pname: str = if p.name.len() > 0u64 { p.name } else { fallback_name.clone() }
             if find_name_idx(names, pname).is_some() {
-                err_line("error: duplicate Marrow package '${pname}' (${pf})")
+                cli_err_out(as_json, "duplicate Marrow package '${pname}' (${pf})")
                 return false
             }
             let t: u32 = match package_tier(pname, mod_flag) {
                 .Some(tv) => tv,
                 .None => {
-                    err_line("error: unknown Marrow package tier for '${pname}' (${pf})")
+                    cli_err_out(as_json, "unknown Marrow package tier for '${pname}' (${pf})")
                     return false
                 },
             }
             match expected_tier {
                 .Some(exp) => {
                     if t != exp {
-                        err_line("error: package '${pname}' (${pf}) has canonical tier ${t}, expected tier ${exp}")
+                        cli_err_out(as_json, "package '${pname}' (${pf}) has canonical tier ${t}, expected tier ${exp}")
                         return false
                     }
                 },
@@ -869,7 +891,10 @@ priv fn check_add_pkg_dir(
             pkg_dirs.push(pkg_dir.clone())
             true
         },
-        .None => true,
+        .None => {
+            cli_err_out(as_json, "cannot read ${pf}")
+            false
+        },
     }
 }
 
@@ -877,6 +902,7 @@ priv fn check_scan_pkg_group(
     group_dir: str,
     mod_flag: bool,
     expected_tier: Option<u32>,
+    as_json: bool,
     mut names: Vec<str>,
     mut tiers: Vec<u32>,
     mut is_mod: Vec<bool>,
@@ -887,7 +913,7 @@ priv fn check_scan_pkg_group(
     let i: u64 = 0u64
     while i < subs.len() {
         let sub: str = subs[i].clone()
-        if !check_add_pkg_dir(pjoin(group_dir, sub), sub, mod_flag, expected_tier, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) {
+        if !check_add_pkg_dir(pjoin(group_dir, sub), sub, mod_flag, expected_tier, as_json, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) {
             return false
         }
         i += 1u64
@@ -1291,8 +1317,50 @@ priv fn check_collect_unwired_hook_warnings(mod_dir: str, mut warnings: Vec<str>
     }
 }
 
+priv fn check_root_pkg_kind(root: str) -> (bool, Option<u32>) needs { std.sys.Fs } {
+    let mp: str = pjoin(root, "marrow.blood")
+    if !fs_exists(mp) {
+        return (false, .None)
+    }
+    let .Some(src) = fs_read_text(mp) else {
+        // Defer the unreadable-manifest error to check_mod_dir_manifest_hooks.
+        return (true, .Some(6u32))
+    }
+    let kind_opt: Option<manifest.PkgKind> = try {
+        .Some(manifest.parse_manifest(src)?.kind)
+    } catch {
+        manifest.ManifestError.Syntax { .. } => .None,
+        manifest.ManifestError.UnknownCap { .. } => .None,
+        manifest.ManifestError.MissingField { .. } => .None,
+        manifest.ManifestError.MissingDep { .. } => .None,
+        manifest.ManifestError.DuplicateId { .. } => .None,
+        manifest.ManifestError.Cycle { .. } => .None,
+        manifest.ManifestError.HostCapDenied { .. } => .None,
+    }
+    match kind_opt {
+        .Some(k) => if k == manifest.PkgKind.Kit {
+            (false, .Some(5u32))
+        } else {
+            (true, .Some(6u32))
+        },
+        // Defer the manifest parse error to check_mod_dir_manifest_hooks.
+        .None => (true, .Some(6u32)),
+    }
+}
+
+priv fn check_standalone_dep_tier(dname: str, pkg_is_mod: bool) -> Option<u32> {
+    if is_sdk_dep_name(dname) {
+        return package_tier(dname, false)
+    }
+    match package_tier(dname, false) {
+        .Some(dt) => if !pkg_is_mod || dt >= 7u32 { .Some(dt) } else { .None },
+        .None => .None,
+    }
+}
+
 priv fn check_load_from_workspace(
     root: str,
+    as_json: bool,
     mut names: Vec<str>,
     mut tiers: Vec<u32>,
     mut is_mod: Vec<bool>,
@@ -1316,7 +1384,7 @@ priv fn check_load_from_workspace(
         let mdir: str = pjoin(root, m)
         let pf: str = pjoin(mdir, "package.blood")
         if !fs_exists(pf) {
-            err_line("error: workspace member '${m}' missing package.blood (${pf})")
+            cli_err_out(as_json, "workspace member '${m}' missing package.blood (${pf})")
             return -1i32
         }
         let mod_flag: bool = m.starts_with("mods/") || m.starts_with("examples/")
@@ -1327,7 +1395,7 @@ priv fn check_load_from_workspace(
         } else {
             .None
         }
-        if !check_add_pkg_dir(mdir, pbase(m), mod_flag, exp_tier, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) {
+        if !check_add_pkg_dir(mdir, pbase(m), mod_flag, exp_tier, as_json, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) {
             return -1i32
         }
         i += 1u64
@@ -1335,7 +1403,7 @@ priv fn check_load_from_workspace(
     1i32
 }
 
-priv const CHECK_USAGE: str = "usage: marrow check [workspace-root] [--blood] [--strict-wiring] [--json]"
+priv const CHECK_USAGE: str = "usage: marrow check [root] [--blood] [--strict-wiring] [--json]"
 
 priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let root: str = "."
@@ -1368,25 +1436,34 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     let is_mod: Vec<bool> = Vec.new<bool>()
     let raw_deps: Vec<Vec<str>> = Vec.new<Vec<str>>()
     let pkg_dirs: Vec<str> = Vec.new<str>()
+    let standalone_pkg: bool = false
 
-    let ws_status: i32 = check_load_from_workspace(root, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs)
+    let ws_status: i32 = check_load_from_workspace(root, as_json, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs)
     if ws_status < 0i32 {
         return 1u8
     }
     if ws_status == 0i32 {
-        // Fallback for partial directories without workspace.blood:
-        //   packages/{core,game,engine,agent}/*, packages/sdk, packages/runtime,
-        //   kits/* (Tier 4), mods/* + examples/* (Tier 5), cli (Tier 4).
-        if !check_scan_pkg_group(pjoin(root, "packages/core"), false, .None, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
-        if !check_scan_pkg_group(pjoin(root, "packages/game"), false, .None, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
-        if !check_scan_pkg_group(pjoin(root, "packages/engine"), false, .None, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
-        if !check_scan_pkg_group(pjoin(root, "packages/agent"), false, .None, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
-        if !check_add_pkg_dir(pjoin(root, "packages/sdk"), "sdk", false, .None, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
-        if !check_add_pkg_dir(pjoin(root, "packages/runtime"), "runtime", false, .None, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
-        if !check_scan_pkg_group(pjoin(root, "kits"), false, .Some(5u32), mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
-        if !check_scan_pkg_group(pjoin(root, "mods"), true, .Some(6u32), mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
-        if !check_scan_pkg_group(pjoin(root, "examples"), true, .Some(6u32), mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
-        if !check_add_pkg_dir(pjoin(root, "cli"), "cli", false, .None, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
+        let root_pkg: str = pjoin(root, "package.blood")
+        if fs_exists(root_pkg) && !fs_is_dir(root_pkg) {
+            let kind: (bool, Option<u32>) = check_root_pkg_kind(root)
+            let root_fallback: str = sanitize_ident(pbase(resolve_abs_path(root)))
+            if !check_add_pkg_dir(root, root_fallback, kind.0, kind.1, as_json, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) {
+                return 1u8
+            }
+            standalone_pkg = names.len() > 0u64
+        } else {
+            // Partial workspace layout without workspace.blood.
+            if !check_scan_pkg_group(pjoin(root, "packages/core"), false, .None, as_json, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
+            if !check_scan_pkg_group(pjoin(root, "packages/game"), false, .None, as_json, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
+            if !check_scan_pkg_group(pjoin(root, "packages/engine"), false, .None, as_json, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
+            if !check_scan_pkg_group(pjoin(root, "packages/agent"), false, .None, as_json, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
+            if !check_add_pkg_dir(pjoin(root, "packages/sdk"), "sdk", false, .None, as_json, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
+            if !check_add_pkg_dir(pjoin(root, "packages/runtime"), "runtime", false, .None, as_json, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
+            if !check_scan_pkg_group(pjoin(root, "kits"), false, .Some(5u32), as_json, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
+            if !check_scan_pkg_group(pjoin(root, "mods"), true, .Some(6u32), as_json, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
+            if !check_scan_pkg_group(pjoin(root, "examples"), true, .Some(6u32), as_json, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
+            if !check_add_pkg_dir(pjoin(root, "cli"), "cli", false, .None, as_json, mut names, mut tiers, mut is_mod, mut raw_deps, mut pkg_dirs) { return 1u8 }
+        }
     }
 
     if names.len() == 0u64 {
@@ -1394,17 +1471,36 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         return 1u8
     }
 
+    let dag_names: Vec<str> = names.clone()
+    let dag_tiers: Vec<u32> = tiers.clone()
+    let dag_is_mod: Vec<bool> = is_mod.clone()
     let edges: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
     let pi: u64 = 0u64
     while pi < names.len() {
         let di: u64 = 0u64
         while di < raw_deps[pi].len() {
             let dname: str = raw_deps[pi][di].clone()
-            match find_name_idx(names, dname) {
+            match find_name_idx(dag_names, dname) {
                 .Some(didx) => edges.push((pi.to_u32(), didx)),
                 .None => {
-                    cli_err_out(as_json, "package '${names[pi]}' depends on unknown package '${dname}'")
-                    return 1u8
+                    let ext_tier: Option<u32> = if standalone_pkg {
+                        check_standalone_dep_tier(dname, is_mod[pi])
+                    } else {
+                        .None
+                    }
+                    match ext_tier {
+                        .Some(dt) => {
+                            let didx: u32 = dag_names.len().to_u32()
+                            dag_names.push(move dname)
+                            dag_tiers.push(dt)
+                            dag_is_mod.push(false)
+                            edges.push((pi.to_u32(), didx))
+                        },
+                        .None => {
+                            cli_err_out(as_json, "package '${names[pi]}' depends on unknown package '${dname}'")
+                            return 1u8
+                        },
+                    }
                 },
             }
             di += 1u64
@@ -1412,12 +1508,12 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         pi += 1u64
     }
 
-    match find_workspace_dag_violation(names, tiers.view_of(), is_mod.view_of(), edges) {
+    match find_workspace_dag_violation(dag_names, dag_tiers.view_of(), dag_is_mod.view_of(), edges) {
         .Some(v) => {
-            let pn: str = names[v.pkg.to_u64()].clone()
-            let dn: str = names[v.dep.to_u64()].clone()
-            let pt: u32 = tiers[v.pkg.to_u64()]
-            let dt: u32 = tiers[v.dep.to_u64()]
+            let pn: str = dag_names[v.pkg.to_u64()].clone()
+            let dn: str = dag_names[v.dep.to_u64()].clone()
+            let pt: u32 = dag_tiers[v.pkg.to_u64()]
+            let dt: u32 = dag_tiers[v.dep.to_u64()]
             let kind: str = if v.is_cycle { "cycle" } else { "tier" }
             if as_json {
                 let jb: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -1540,15 +1636,59 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     }
 
     if run_blood {
-        let blood: str = find_blood_exe()
+        let raw_blood: str = find_blood_exe()
+        let blood: str = if fs_exists(raw_blood) { resolve_abs_path(raw_blood) } else { raw_blood }
         let salt: u64 = std.hash.xxh64(root, sys.SysC.msys_pid() ^ std.sys.Clock.now())
         let db: str = temp_db_path("check", salt)
+        let db_cleanup: str = db.clone()
+        defer { fs_remove_tree_quiet(db_cleanup) }
+        let run_cwd: str = root.clone()
+        let run_target: str = ""
+        let stage_cleanup: str = ""
+        defer {
+            if stage_cleanup.len() > 0u64 {
+                fs_remove_tree_quiet(stage_cleanup)
+            }
+        }
+        if standalone_pkg && pkg_uses_marrow_sdk(root) {
+            let ws_anc: Option<str> = find_sdk_workspace_ancestor(root)
+            let in_sdk_ws: bool = match ws_anc {
+                .Some(ws_root) => is_listed_workspace_member(ws_root, root),
+                .None => false,
+            }
+            if !in_sdk_ws {
+                let sdk_root: str = match resolve_sdk_root("", root) {
+                    .Ok { value } => move value,
+                    .Err { error } => {
+                        err_line("error: ${error}")
+                        return 1u8
+                    },
+                }
+                let stage_dir: str = temp_stage_dir("check", salt)
+                fs_remove_tree_quiet(stage_dir)
+                stage_cleanup = stage_dir.clone()
+                let staged: StagedWorkspace = match stage_sdk_and_mods_workspace(stage_dir, sdk_root, [root.clone()]) {
+                    .Ok { value } => move value,
+                    .Err { error } => {
+                        err_line("error: ${error}")
+                        return 1u8
+                    },
+                }
+                run_cwd = resolve_abs_path(staged.mods[0u64].staged_dir)
+                if staged.mods[0u64].pkg_name.len() > 0u64 {
+                    run_target = staged.mods[0u64].pkg_name.clone()
+                }
+            }
+        }
         let bargs: Vec<str> = Vec.new<str>()
         bargs.push("--no-color")
         bargs.push("--db")
         bargs.push(move db)
         bargs.push("check")
-        return run_cmd_inherit(blood, bargs, root)
+        if run_target.len() > 0u64 {
+            bargs.push(move run_target)
+        }
+        return run_cmd_inherit(blood, bargs, run_cwd)
     }
     0u8
 }
@@ -1992,7 +2132,7 @@ pub fn skill_markdown() -> str {
     b.push_str("\n")
     b.push_str("```sh\n")
     b.push_str("marrow new ping [--ui|--gpu|--world]    # scaffold package.blood, marrow.blood, lib.blood, tests.blood\n")
-    b.push_str("marrow check [workspace-root]           # verify strict Tier(dep) < Tier(pkg) DAG and mod hook caps\n")
+    b.push_str("marrow check [root]                     # verify DAG, mod manifest, hook caps & unwired hooks\n")
     b.push_str("marrow test ping                        # check hook caps + < 10 ms SimHost unit test (isolated --db)\n")
     b.push_str("marrow build ping [--dev|--release]     # compile the mod library alone\n")
     b.push_str("marrow dev ping --game-dir <mc>         # watch *.blood, rebuild, reload the mod in the live game\n")
