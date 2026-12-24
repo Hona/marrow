@@ -69,6 +69,7 @@ public final class VirtualPackV2Test {
             testFabricAndQuiltConditionalRecipeDeferral();
             testLegacy17TextureListingMcmetaIsolation();
             testMc26ClientItemDefSynthesis();
+            testMc26BlockBaseSynthesis();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -6102,6 +6103,170 @@ public final class VirtualPackV2Test {
         check(vp21.getResource(false, "vat", "items/wand.json") == null, "1.21.1 getResource wand null");
         check(!vp21.resourceExists(false, "vat", "items/vat.json"), "1.21.1 does not synthesize block-item fallback");
         checkEq(Arrays.asList("items/colon_custom.json", "items/custom.json"), vp21.listPaths(false, "vat", "items/"), "1.21.1 lists only explicit items");
+    }
+
+    private static void testMc26BlockBaseSynthesis() {
+        String[] blockIds = {
+            "arch:marble",
+            "arch:marble_stairs",
+            "arch:marble_slab",
+            "arch:marble_wall",
+            "arch:oak_fence",
+            "arch:oak_gate",
+            "arch:glass_pane",
+            "arch:oak_door",
+            "arch:oak_trapdoor",
+            "arch:marble_button",
+            "arch:marble_plate",
+            "arch:marble_pillar",
+            "arch:quiet_slab",
+        };
+        int[] tools = {
+            McntDefs.TOOL_PICKAXE, McntDefs.TOOL_PICKAXE, McntDefs.TOOL_PICKAXE, McntDefs.TOOL_PICKAXE,
+            McntDefs.TOOL_AXE, McntDefs.TOOL_AXE, McntDefs.TOOL_PICKAXE, McntDefs.TOOL_AXE,
+            McntDefs.TOOL_AXE, McntDefs.TOOL_PICKAXE, McntDefs.TOOL_PICKAXE, McntDefs.TOOL_PICKAXE,
+            McntDefs.TOOL_PICKAXE,
+        };
+        int[] layers = {
+            0, 0, 0, 0, 0, 0, McntDefs.RENDER_TRANSLUCENT, 0, 0, 0, 0, 0, 0,
+        };
+        int[][] bases = {
+            { 1, McntDefs.BLOCK_BASE_STAIRS, 0, 0 },
+            { 2, McntDefs.BLOCK_BASE_SLAB, 0, -1 },
+            { 3, McntDefs.BLOCK_BASE_WALL, 0, -1 },
+            { 4, McntDefs.BLOCK_BASE_FENCE, 0, -1 },
+            { 5, McntDefs.BLOCK_BASE_FENCE_GATE, 0, -1 },
+            { 6, McntDefs.BLOCK_BASE_PANE, 0, -1 },
+            { 7, McntDefs.BLOCK_BASE_DOOR, 0, -1 },
+            { 8, McntDefs.BLOCK_BASE_TRAPDOOR, 0, -1 },
+            { 9, McntDefs.BLOCK_BASE_BUTTON, 0, -1 },
+            { 10, McntDefs.BLOCK_BASE_PRESSURE_PLATE, 0, -1 },
+            { 11, McntDefs.BLOCK_BASE_PILLAR, 0, -1 },
+            { 12, McntDefs.BLOCK_BASE_SLAB, McntDefs.BLOCK_BASE_FLAG_NO_DEFAULT_TAGS, -1 },
+        };
+        // Register items for marble_stairs and oak_fence only (to test item-tag gating).
+        int[] itemBlockIdx = { 1, 4 };
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] nOff = new int[blockIds.length];
+        int[] nLen = new int[blockIds.length];
+        for (int i = 0; i < blockIds.length; i++) {
+            byte[] b = blockIds[i].getBytes(StandardCharsets.UTF_8);
+            nOff[i] = pool.size();
+            nLen[i] = b.length;
+            pool.write(b, 0, b.length);
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int itemOff = blkOff + blockIds.length * McntDefs.STRIDE_BLOCK;
+        int poolOff = itemOff + itemBlockIdx.length * ItemDef88.STRIDE;
+        int mblbOff = (poolOff + poolBytes.length + 7) & ~7;
+        int total = mblbOff + McntDefs.MBLB_HEADER_BYTES + bases.length * McntDefs.STRIDE_BLOCK_BASE;
+        byte[] mcnt = new byte[total];
+        Xxh64.putLe32(mcnt, 0, ItemDef88.MCNT_MAGIC);
+        Xxh64.putLe32(mcnt, 4, ItemDef88.MCNT_VERSION);
+        Xxh64.putLe32(mcnt, 8, McntDefs.MCNT_FLAG_BLOCK_BASES);
+        Xxh64.putLe32(mcnt, 12, ItemDef88.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(mcnt, 16, total);
+        Xxh64.putLe32(mcnt, 24, poolOff);
+        Xxh64.putLe32(mcnt, 28, poolBytes.length);
+        int bDir = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_BLOCK * 16;
+        Xxh64.putLe32(mcnt, bDir, blkOff);
+        Xxh64.putLe32(mcnt, bDir + 4, blockIds.length);
+        Xxh64.putLe32(mcnt, bDir + 8, McntDefs.STRIDE_BLOCK);
+        int iDir = ItemDef88.MCNT_HEADER_BYTES + ItemDef88.TBL_ITEM * 16;
+        Xxh64.putLe32(mcnt, iDir, itemOff);
+        Xxh64.putLe32(mcnt, iDir + 4, itemBlockIdx.length);
+        Xxh64.putLe32(mcnt, iDir + 8, ItemDef88.STRIDE);
+        Xxh64.putLe32(mcnt, McntDefs.MCNT_MBLB_DIR_EXT_OFF, mblbOff);
+        for (int i = 0; i < blockIds.length; i++) {
+            int at = blkOff + i * McntDefs.STRIDE_BLOCK;
+            HostCoreRuntime.putLe64(mcnt, at, i + 1L);
+            Xxh64.putLe32(mcnt, at + 8, nOff[i]);
+            Xxh64.putLe32(mcnt, at + 12, nLen[i]);
+            mcnt[at + 26] = (byte) layers[i];
+            mcnt[at + 28] = (byte) tools[i];
+        }
+        for (int i = 0; i < itemBlockIdx.length; i++) {
+            int bi = itemBlockIdx[i];
+            int at = itemOff + i * ItemDef88.STRIDE;
+            HostCoreRuntime.putLe64(mcnt, at, bi + 100L);
+            Xxh64.putLe32(mcnt, at + 8, nOff[bi]);
+            Xxh64.putLe32(mcnt, at + 12, nLen[bi]);
+            mcnt[at + 16] = 64;
+        }
+        System.arraycopy(poolBytes, 0, mcnt, poolOff, poolBytes.length);
+        Xxh64.putLe32(mcnt, mblbOff, McntDefs.MBLB_MAGIC);
+        Xxh64.putLe32(mcnt, mblbOff + 4, bases.length);
+        Xxh64.putLe32(mcnt, mblbOff + 8, McntDefs.STRIDE_BLOCK_BASE);
+        Xxh64.putLe32(mcnt, mblbOff + 12, McntDefs.MBLB_VERSION);
+        for (int i = 0; i < bases.length; i++) {
+            int rec = mblbOff + McntDefs.MBLB_HEADER_BYTES + i * McntDefs.STRIDE_BLOCK_BASE;
+            Xxh64.putLe32(mcnt, rec, bases[i][0]);
+            mcnt[rec + 4] = (byte) bases[i][1];
+            mcnt[rec + 5] = (byte) bases[i][2];
+            if (bases[i][3] >= 0) {
+                Xxh64.putLe32(mcnt, rec + 8, nOff[bases[i][3]]);
+                Xxh64.putLe32(mcnt, rec + 12, nLen[bases[i][3]]);
+            }
+        }
+
+        String customSlabBs = "{\"variants\":{\"type=bottom\":{\"model\":\"arch:block/custom\"}}}";
+        String customWallsTag = "{\"replace\":false,\"values\":[\"arch:custom_wall\"]}";
+        VfsSection vfs = buildVfs(
+            entry("assets/arch/textures/block/marble.png", "png"),
+            entry("assets/arch/blockstates/marble_slab.json", customSlabBs),
+            entry("data/minecraft/tags/block/walls.json", customWallsTag)
+        );
+        byte[] clot = buildClotImageWithMcnt(vfs.vfs, vfs.count, vfs.arena, mcnt);
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountClotImage(0, clot, true);
+
+        // Default tags (including wood vs stone, item-tag gating, opt-out, and no overwrite).
+        checkStr("{\"replace\":false,\"values\":[\"arch:marble_stairs\"]}",
+            vp.getResource(true, "minecraft", "tags/block/stairs.json"), "block stairs tag");
+        checkStr("{\"replace\":false,\"values\":[\"arch:marble_stairs\"]}",
+            vp.getResource(true, "minecraft", "tags/item/stairs.json"), "item stairs tag");
+        checkStr("{\"replace\":false,\"values\":[\"arch:marble_slab\"]}",
+            vp.getResource(true, "minecraft", "tags/block/slabs.json"), "block slabs tag excludes quiet_slab");
+        check(!vp.resourceExists(true, "minecraft", "tags/item/slabs.json"), "no item slabs tag without ItemDef");
+        checkStr(customWallsTag, vp.getResource(true, "minecraft", "tags/block/walls.json"), "mod-supplied walls tag preserved");
+        checkStr("{\"replace\":false,\"values\":[\"arch:oak_fence\"]}",
+            vp.getResource(true, "minecraft", "tags/block/wooden_fences.json"), "wooden_fences block tag");
+        checkStr("{\"replace\":false,\"values\":[\"arch:oak_fence\"]}",
+            vp.getResource(true, "minecraft", "tags/item/wooden_fences.json"), "wooden_fences item tag");
+        checkStr("{\"replace\":false,\"values\":[\"arch:marble_button\"]}",
+            vp.getResource(true, "minecraft", "tags/block/stone_buttons.json"), "stone_buttons block tag");
+        checkStr("{\"replace\":false,\"values\":[\"arch:marble_plate\"]}",
+            vp.getResource(true, "minecraft", "tags/block/pressure_plates.json"), "pressure_plates block tag");
+        check(!vp.resourceExists(true, "minecraft", "tags/item/pressure_plates.json"), "no item pressure_plates tag in 26.4.1");
+        check(vp.getNamespaces(true).contains("minecraft"), "minecraft in server namespaces");
+        check(vp.listPaths(true, "minecraft", "tags/block/").contains("tags/block/stairs.json"), "stairs tag listed");
+
+        // Client blockstates, models, and items/*.json for all 11 bases.
+        checkStr(customSlabBs, vp.getResource(false, "arch", "blockstates/marble_slab.json"), "mod-supplied blockstate preserved");
+        check(vp.resourceExists(false, "arch", "models/block/marble_slab_top.json"), "missing slab_top still synthesized");
+        String stairsModel = new String(vp.getResource(false, "arch", "models/block/marble_stairs.json"), StandardCharsets.UTF_8);
+        check(stairsModel.contains("\"arch:block/marble\""), "stairs model falls back to of block texture");
+        String stairsBs = new String(vp.getResource(false, "arch", "blockstates/marble_stairs.json"), StandardCharsets.UTF_8);
+        check(stairsBs.contains("facing=east,half=bottom,shape=inner_left")
+            && stairsBs.contains("facing=north,half=top,shape=outer_right"), "stairs blockstate variants");
+        checkStr("{\"model\":{\"type\":\"minecraft:model\",\"model\":\"arch:block/marble_wall_inventory\"}}",
+            vp.getResource(false, "arch", "items/marble_wall.json"), "wall item def uses _inventory");
+        checkStr("{\"model\":{\"type\":\"minecraft:model\",\"model\":\"arch:block/oak_fence_inventory\"}}",
+            vp.getResource(false, "arch", "items/oak_fence.json"), "fence item def uses _inventory");
+        checkStr("{\"model\":{\"type\":\"minecraft:model\",\"model\":\"arch:block/oak_trapdoor_bottom\"}}",
+            vp.getResource(false, "arch", "items/oak_trapdoor.json"), "trapdoor item def uses _bottom");
+        checkStr("{\"model\":{\"type\":\"minecraft:model\",\"model\":\"arch:block/marble_button_inventory\"}}",
+            vp.getResource(false, "arch", "items/marble_button.json"), "button item def uses _inventory");
+        String panePost = new String(vp.getResource(false, "arch", "models/block/glass_pane_post.json"), StandardCharsets.UTF_8);
+        check(panePost.contains("\"force_translucent\":true"), "translucent pane uses 26.4.1 force_translucent");
+        check(vp.resourceExists(false, "arch", "models/item/glass_pane.json"), "pane item model synthesized");
+        check(vp.resourceExists(false, "arch", "models/block/oak_door_top_right_open.json"), "door 8th model synthesized");
+        check(vp.resourceExists(false, "arch", "models/item/oak_door.json"), "door item model synthesized");
+        check(vp.resourceExists(false, "arch", "blockstates/oak_gate.json"), "fence gate blockstate synthesized");
+        check(vp.resourceExists(false, "arch", "blockstates/marble_plate.json"), "pressure plate blockstate synthesized");
+        check(vp.resourceExists(false, "arch", "models/block/marble_pillar_horizontal.json"), "pillar horizontal model synthesized");
+        check(vp.listPaths(false, "arch", "blockstates/").contains("blockstates/marble_stairs.json"), "synthesized blockstate listed");
     }
 
     private static void checkEq(Object expected, Object actual, String msg) {

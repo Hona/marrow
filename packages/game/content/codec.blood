@@ -9,6 +9,7 @@ priv const MCNT_ALIGN_MASK: u64 = 7u64
 priv const MCNT_MSHP_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + 12u64
 priv const MCNT_MSH2_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_ITEM * MCNT_DIR_ENTRY_BYTES + 12u64
 priv const MCNT_MBSP_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_STATE_PROP * MCNT_DIR_ENTRY_BYTES + 12u64
+priv const MCNT_MBLB_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_FLUID * MCNT_DIR_ENTRY_BYTES + 12u64
 priv const MBSP_MAX_BLOCK_PROPS: u64 = 255u64
 priv const MBSP_INDEX_BYTES: u64 = 4u64
 priv const MCNT_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
@@ -66,6 +67,23 @@ priv struct MbspBuildEntry {
     pub prop_count: u8
 }
 
+@derive(Copy, Eq)
+priv struct BlockBaseStaged {
+    pub block_seq: u64
+    pub kind: u8
+    pub flags: u8
+    pub of_sid: u32
+}
+
+@derive(Copy, Eq)
+priv struct MblbBuildEntry {
+    pub block_idx: u32
+    pub kind: u8
+    pub flags: u8
+    pub of_off: u32
+    pub of_len: u32
+}
+
 /// Contiguous slice `(prop_start, prop_count)` inside an `MCNT` trailing `MBSP` index pool
 /// linking one sorted `TBL_BLOCK` record to its `TBL_STATE_PROP` entries.
 @derive(Copy, Eq)
@@ -102,6 +120,7 @@ pub struct ContentPackBuilder {
     priv msh2_boxes: Vec<QuarterBox>
     priv block_prop_links: Vec<BlockPropLink>
     priv block_prop_hashes: Vec<u64>
+    priv block_bases: Vec<BlockBaseStaged>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -125,6 +144,7 @@ pub struct ContentPackView {
     pub tab_stride: [u32; 16]
     priv shapes: TableSpan
     priv prop_links: MbspSpan
+    priv bases: TableSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -330,6 +350,7 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         msh2_boxes: Vec.new<QuarterBox>()
         block_prop_links: Vec.new<BlockPropLink>()
         block_prop_hashes: Vec.new<u64>()
+        block_bases: Vec.new<BlockBaseStaged>()
     }
 }
 
@@ -518,6 +539,108 @@ pub fn ContentPackBuilder.set_block_state_props(
 ) -> bool {
     if find_latest_block_seq(b, ns, path) is .Some(seq) {
         stage_block_prop_links(mut b, seq, prop_hashes)
+        return true
+    }
+    false
+}
+
+priv fn stage_block_base(mut b: ContentPackBuilder, seq: u64, kind: u8, flags: u8, of_id: str) {
+    let of_sid: u32 = if of_id.len() > 0u64 {
+        intern_string(mut b.pool_strs, mut b.pool_map, of_id)
+    } else {
+        EMPTY_STR_ID
+    }
+    b.block_bases.push(BlockBaseStaged {
+        block_seq: seq
+        kind: kind
+        flags: flags
+        of_sid: of_sid
+    })
+}
+
+/// Adds a `BlockDef` paired with a vanilla `BlockBase` (with default `minecraft:*` tags enabled).
+///
+/// Validation of `base`, `Stairs.of`, and `def.state_bits == 0` runs in
+/// `ContentPackBuilder.finish_checked`.
+pub fn ContentPackBuilder.add_block_with_base(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    def: BlockDef,
+    base: BlockBase
+) {
+    ContentPackBuilder.add_block_with_base_flags(mut b, ns, path, def, base, 0u8)
+}
+
+/// Adds a `BlockDef` paired with a vanilla `BlockBase` and `BLOCK_BASE_FLAG_*` options.
+pub fn ContentPackBuilder.add_block_with_base_flags(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    def: BlockDef,
+    base: BlockBase,
+    base_flags: u8
+) {
+    let seq: u64 = b.blocks.len()
+    ContentPackBuilder.add_block(mut b, ns, path, def)
+    let kind: u8 = BlockBase.kind(base)
+    let of_id: str = BlockBase.of_id(base)
+    if kind != BLOCK_BASE_NONE || base_flags != 0u8 || of_id.len() > 0u64 {
+        stage_block_base(mut b, seq, kind, base_flags, of_id)
+    }
+}
+
+/// Adds a `BlockWithBase` produced by `BlockDef.with_base` (and optional `.without_default_tags()`).
+pub fn ContentPackBuilder.add_block_spec(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    spec: BlockWithBase
+) {
+    ContentPackBuilder.add_block_with_base_flags(mut b, ns, path, spec.def, spec.base, spec.base_flags)
+}
+
+/// Sets or clears the vanilla `BlockBase` on the most recently added block matching `ns:path`.
+///
+/// Returns `true` if a matching block was updated, or `false` if no such block exists.
+pub fn ContentPackBuilder.set_block_base(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    base: BlockBase
+) -> bool {
+    ContentPackBuilder.set_block_base_flags(mut b, ns, path, base, 0u8)
+}
+
+/// Sets or clears the vanilla `BlockBase` and `BLOCK_BASE_FLAG_*` options on the most recently
+/// added block matching `ns:path`.
+///
+/// Returns `true` if a matching block was updated, or `false` if no such block exists.
+pub fn ContentPackBuilder.set_block_base_flags(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    base: BlockBase,
+    base_flags: u8
+) -> bool {
+    let kind: u8 = BlockBase.kind(base)
+    let of_id: str = BlockBase.of_id(base)
+    ContentPackBuilder.set_block_base_raw(mut b, ns, path, kind, base_flags, of_id)
+}
+
+/// Sets a raw numeric `MBLB` block-base `(kind, base_flags, of_id)` on the most recently added
+/// block matching `ns:path`. Unknown kinds, unknown flags, and invalid `of_id` values fail
+/// loudly with `ContentError.InvalidBlockBase` in `ContentPackBuilder.finish_checked`.
+pub fn ContentPackBuilder.set_block_base_raw(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    kind: u8,
+    base_flags: u8,
+    of_id: str
+) -> bool {
+    if find_latest_block_seq(b, ns, path) is .Some(seq) {
+        stage_block_base(mut b, seq, kind, base_flags, of_id)
         return true
     }
     false
@@ -1564,6 +1687,145 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             }
         }
     }
+    // 3e. Append optional trailing MBLB vanilla block-base table (8-byte aligned).
+    let mblb_off: u32 = 0u32
+    let base_n: u64 = b.block_bases.len()
+    if base_n > 0u64 && blk_len > 0u64 {
+        let latest_base: Vec<u64> = Vec.filled<u64>(blk_len, 0u64)
+        let lbi: u64 = 0u64
+        while lbi < base_n {
+            let sq: u64 = b.block_bases[lbi].block_seq
+            if sq < blk_len {
+                latest_base[sq] = lbi + 1u64
+            }
+            lbi += 1u64
+        }
+        let has_prop_link: Vec<bool> = Vec.filled<bool>(blk_len, false)
+        if b.block_prop_links.len() > 0u64 {
+            let pli: u64 = 0u64
+            while pli < b.block_prop_links.len() {
+                let lnk: BlockPropLink = b.block_prop_links[pli]
+                if lnk.block_seq < blk_len {
+                    has_prop_link[lnk.block_seq] = lnk.hash_count > 0u64
+                }
+                pli += 1u64
+            }
+        }
+        let kind_by_idx: Vec<u8> = Vec.filled<u8>(blk_len, BLOCK_BASE_NONE)
+        let mblb_entries: Vec<MblbBuildEntry> = Vec.new<MblbBuildEntry>()
+        let pool_view: [u8] = pool_buf.view_of()
+        let bi: u64 = 0u64
+        while bi < blk_len {
+            let sq: u64 = b.blocks[bi].seq
+            let slot: u64 = latest_base[sq]
+            if slot > 0u64 {
+                let st: BlockBaseStaged = b.block_bases[slot - 1u64]
+                if st.kind == BLOCK_BASE_NONE {
+                    if st.flags != 0u8 || st.of_sid != EMPTY_STR_ID {
+                        return .Err(.InvalidBlockBase)
+                    }
+                } else {
+                    if st.kind > BLOCK_BASE_MAX || (st.flags & (0xFFu8 ^ BLOCK_BASE_FLAGS_MASK)) != 0u8 {
+                        return .Err(.InvalidBlockBase)
+                    }
+                    if b.blocks[bi].def.state_bits != 0u16 || has_prop_link[sq] {
+                        return .Err(.InvalidBlockBase)
+                    }
+                    let of_sp: StrSpan = if st.of_sid != EMPTY_STR_ID {
+                        resolve_span(spans, st.of_sid)
+                    } else {
+                        StrSpan { off: 0u32, len: 0u32 }
+                    }
+                    if st.kind == BLOCK_BASE_STAIRS {
+                        if of_sp.len == 0u32 {
+                            return .Err(.InvalidBlockBase)
+                        }
+                        let of_s: [u8] = pool_view[of_sp.off.to_u64()..of_sp.off.to_u64() + of_sp.len.to_u64()]
+                        if !is_valid_block_id(of_s) {
+                            return .Err(.InvalidBlockBase)
+                        }
+                        let self_off: u64 = b.blocks[bi].def.name_off.to_u64()
+                        let self_len: u64 = b.blocks[bi].def.name_len.to_u64()
+                        if std.bytes.eq(of_s, pool_view[self_off..self_off + self_len]) {
+                            return .Err(.InvalidBlockBase)
+                        }
+                    } else if st.of_sid != EMPTY_STR_ID {
+                        return .Err(.InvalidBlockBase)
+                    }
+                    kind_by_idx[bi] = st.kind
+                    mblb_entries.push(MblbBuildEntry {
+                        block_idx: bi.to_u32()
+                        kind: st.kind
+                        flags: st.flags
+                        of_off: of_sp.off
+                        of_len: of_sp.len
+                    })
+                }
+            }
+            bi += 1u64
+        }
+        // Pass 2: verify non-minecraft Stairs `of` targets exist in this pack and are not themselves Stairs.
+        let ei: u64 = 0u64
+        while ei < mblb_entries.len() {
+            let me: MblbBuildEntry = mblb_entries[ei]
+            if me.kind == BLOCK_BASE_STAIRS {
+                let of_s: [u8] = pool_view[me.of_off.to_u64()..me.of_off.to_u64() + me.of_len.to_u64()]
+                if !is_minecraft_ns_id(of_s) {
+                    let target_h: u64 = std.hash.xxh64(of_s, 0u64)
+                    let lo: u64 = 0u64
+                    let hi: u64 = blk_len
+                    while lo < hi {
+                        let mid: u64 = lo + ((hi - lo) >> 1u64)
+                        if b.blocks[mid].def.id_hash < target_h {
+                            lo = mid + 1u64
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    let found: bool = false
+                    let k: u64 = lo
+                    while k < blk_len && b.blocks[k].def.id_hash == target_h {
+                        let no: u64 = b.blocks[k].def.name_off.to_u64()
+                        let nl: u64 = b.blocks[k].def.name_len.to_u64()
+                        if std.bytes.eq(of_s, pool_view[no..no + nl]) {
+                            if kind_by_idx[k] == BLOCK_BASE_STAIRS {
+                                return .Err(.InvalidBlockBase)
+                            }
+                            found = true
+                            break
+                        }
+                        k += 1u64
+                    }
+                    if !found {
+                        return .Err(.InvalidBlockBase)
+                    }
+                }
+            }
+            ei += 1u64
+        }
+        if mblb_entries.len() > 0u64 {
+            pad_8(mut out)
+            if out.len() > MCNT_U32_MAX_U64 {
+                return .Err(.TableOutOfBounds)
+            }
+            mblb_off = out.len().to_u32()
+            out.push_u32_le(BLOCK_BASE_MAGIC)
+            out.push_u32_le(mblb_entries.len().to_u32())
+            out.push_u32_le(STRIDE_BLOCK_BASE)
+            out.push_u32_le(BLOCK_BASE_VERSION)
+            ei = 0u64
+            while ei < mblb_entries.len() {
+                let me: MblbBuildEntry = mblb_entries[ei]
+                out.push_u32_le(me.block_idx)
+                out.push_byte(me.kind)
+                out.push_byte(me.flags)
+                out.push_u16_le(0u16)
+                out.push_u32_le(me.of_off)
+                out.push_u32_le(me.of_len)
+                ei += 1u64
+            }
+        }
+    }
     let total: u64 = out.len()
 
     // 4. Patch MCNT v1 header (0x00..0x1F) and 16 directory entries (0x40..0x13F).
@@ -1571,6 +1833,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     if shapes_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_BLOCK_SHAPES }
     if msh2_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_BLOCK_SHAPES_V2 }
     if mbsp_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_BLOCK_STATE_PROPS }
+    if mblb_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_BLOCK_BASES }
     out.put_u32_le(0u64, CONTENT_MAGIC)
     out.put_u32_le(4u64, CONTENT_VERSION)
     out.put_u32_le(8u64, header_flags)
@@ -1586,6 +1849,8 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             shapes_off
         } else if i == TBL_ITEM {
             msh2_off
+        } else if i == TBL_FLUID {
+            mblb_off
         } else if i == TBL_STATE_PROP {
             mbsp_off
         } else {
@@ -1781,6 +2046,15 @@ priv struct TrailingSpans {
     pub mshp: TableSpan
     pub msh2: Msh2Span
     pub mbsp: MbspSpan
+    pub has_mblb: bool
+    pub mblb_off: u64
+    pub mblb_end: u64
+    pub mblb: TableSpan
+}
+
+priv fn is_minecraft_ns_id(full_id: [u8]) -> bool {
+    let pfx: [u8] = "minecraft:"
+    full_id.len() > pfx.len() && std.bytes.eq(full_id[0u64..pfx.len()], pfx)
 }
 
 priv fn validate_mshp_header(raw: [u8], layout: DirLayout) -> Result<(u64, u64, TableSpan), ContentError> {
@@ -1878,6 +2152,40 @@ priv fn validate_mbsp_header(raw: [u8], layout: DirLayout) -> Result<MbspSpan, C
     })
 }
 
+priv fn validate_mblb_header(raw: [u8], layout: DirLayout) -> Result<(u64, u64, TableSpan), ContentError> {
+    let ext_off: u64 = wire.get_u32_le(raw, MCNT_MBLB_DIR_EXT_OFF).to_u64()
+    if ext_off < layout.max_end
+        || (ext_off & MCNT_ALIGN_MASK) != 0u64
+        || ext_off > layout.total
+        || BLOCK_BASE_HEADER_BYTES > layout.total - ext_off
+    {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, ext_off) != BLOCK_BASE_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let entry_count: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
+    let stride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
+    if stride != STRIDE_BLOCK_BASE {
+        return .Err(.BadStride)
+    }
+    let ver: u32 = wire.get_u32_le(raw, ext_off + 12u64)
+    if ver != BLOCK_BASE_VERSION {
+        return .Err(.BadVersion)
+    }
+    if entry_count > layout.blk_count {
+        return .Err(.TableOutOfBounds)
+    }
+    let s64: u64 = STRIDE_BLOCK_BASE.to_u64()
+    let rem: u64 = layout.total - ext_off - BLOCK_BASE_HEADER_BYTES
+    if entry_count > rem / s64 {
+        return .Err(.TableOutOfBounds)
+    }
+    let entries_off: u64 = ext_off + BLOCK_BASE_HEADER_BYTES
+    let end_off: u64 = entries_off + entry_count * s64
+    .Ok((ext_off, end_off, TableSpan { off: entries_off, count: entry_count, stride: s64 }))
+}
+
 priv fn ranges_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
     a0 < b1 && b0 < a1
 }
@@ -1886,6 +2194,7 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
     let has_mshp: bool = (layout.flags & CONTENT_FLAG_BLOCK_SHAPES) != 0u32
     let has_msh2: bool = (layout.flags & CONTENT_FLAG_BLOCK_SHAPES_V2) != 0u32
     let has_mbsp: bool = (layout.flags & CONTENT_FLAG_BLOCK_STATE_PROPS) != 0u32
+    let has_mblb: bool = (layout.flags & CONTENT_FLAG_BLOCK_BASES) != 0u32
     let mshp_off: u64 = 0u64
     let mshp_end: u64 = 0u64
     let mshp: TableSpan = empty_span()
@@ -1922,6 +2231,28 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
             return .Err(.TableOutOfBounds)
         }
     }
+    let mblb_off: u64 = 0u64
+    let mblb_end: u64 = 0u64
+    let mblb: TableSpan = empty_span()
+    if has_mblb {
+        match validate_mblb_header(raw, layout) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => {
+                mblb_off = value.0
+                mblb_end = value.1
+                mblb = value.2
+            },
+        }
+        if has_mshp && ranges_overlap(mshp_off, mshp_end, mblb_off, mblb_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if msh2.present && ranges_overlap(msh2.off, msh2.off + msh2.len, mblb_off, mblb_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if mbsp.present && ranges_overlap(mbsp.off, mbsp.off + mbsp.len, mblb_off, mblb_end) {
+            return .Err(.TableOutOfBounds)
+        }
+    }
     .Ok(TrailingSpans {
         has_mshp: has_mshp
         mshp_off: mshp_off
@@ -1929,6 +2260,10 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
         mshp: mshp
         msh2: msh2
         mbsp: mbsp
+        has_mblb: has_mblb
+        mblb_off: mblb_off
+        mblb_end: mblb_end
+        mblb: mblb
     })
 }
 
@@ -2012,6 +2347,128 @@ priv fn validate_trailing_bodies(raw: [u8], layout: DirLayout, tr: TrailingSpans
             .Err { error } => return .Err(error),
             .Ok { value } => { let _ = value },
         }
+    }
+    if tr.has_mblb {
+        match validate_mblb_body(raw, layout, tr.mblb, tr.mbsp) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_mblb_body(
+    raw: [u8],
+    layout: DirLayout,
+    span: TableSpan,
+    mbsp: MbspSpan
+) -> Result<(), ContentError> {
+    let blk_off: u64 = layout.tab_off[TBL_BLOCK]
+    let blk_stride: u64 = layout.tab_stride[TBL_BLOCK]
+    let po: u64 = layout.pool_off
+    let pl: u64 = layout.pool_len
+    let prev_blk: u64 = 0u64
+    let i: u64 = 0u64
+    while i < span.count {
+        let rec: u64 = span.off + i * span.stride
+        let cur_blk: u64 = wire.get_u32_le(raw, rec).to_u64()
+        if cur_blk >= layout.blk_count || (i > 0u64 && cur_blk <= prev_blk) {
+            return .Err(.TableOutOfBounds)
+        }
+        let kind: u8 = raw[rec + 4u64]
+        let flags: u8 = raw[rec + 5u64]
+        let reserved: u16 = wire.get_u16_le(raw, rec + 6u64)
+        let of_off: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
+        let of_len: u64 = wire.get_u32_le(raw, rec + 12u64).to_u64()
+        if kind < BLOCK_BASE_STAIRS
+            || kind > BLOCK_BASE_MAX
+            || (flags & (0xFFu8 ^ BLOCK_BASE_FLAGS_MASK)) != 0u8
+            || reserved != 0u16
+        {
+            return .Err(.InvalidBlockBase)
+        }
+        let blk_at: u64 = blk_off + cur_blk * blk_stride
+        let state_bits: u16 = wire.get_u16_le(raw, blk_at + 30u64)
+        if state_bits != 0u16 {
+            return .Err(.InvalidBlockBase)
+        }
+        if mbsp.present {
+            if lookup_mbsp_entry(raw, mbsp, cur_blk.to_u32()) is .Some(ps) {
+                if ps.prop_count > 0u8 {
+                    return .Err(.InvalidBlockBase)
+                }
+            }
+        }
+        if kind == BLOCK_BASE_STAIRS {
+            if of_len == 0u64 {
+                return .Err(.InvalidBlockBase)
+            }
+            match check_pool_span(raw, po, pl, of_off, of_len) {
+                .Err { error } => return .Err(error),
+                .Ok { value } => { let _ = value },
+            }
+            let of_s: [u8] = raw[po + of_off..po + of_off + of_len]
+            if !is_valid_block_id(of_s) {
+                return .Err(.InvalidBlockBase)
+            }
+            match check_rec_span(raw, po, pl, blk_at + 8u64) {
+                .Err { error } => return .Err(error),
+                .Ok { value } => { let _ = value },
+            }
+            let no: u64 = wire.get_u32_le(raw, blk_at + 8u64).to_u64()
+            let nl: u64 = wire.get_u32_le(raw, blk_at + 12u64).to_u64()
+            if std.bytes.eq(of_s, raw[po + no..po + no + nl]) {
+                return .Err(.InvalidBlockBase)
+            }
+        } else if of_off != 0u64 || of_len != 0u64 {
+            return .Err(.InvalidBlockBase)
+        }
+        prev_blk = cur_blk
+        i += 1u64
+    }
+    // Pass 2: verify non-minecraft Stairs `of` targets exist in TBL_BLOCK and are not themselves Stairs.
+    let blk_span: TableSpan = TableSpan { off: blk_off, count: layout.blk_count, stride: blk_stride }
+    i = 0u64
+    while i < span.count {
+        let rec: u64 = span.off + i * span.stride
+        if raw[rec + 4u64] == BLOCK_BASE_STAIRS {
+            let of_off: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
+            let of_len: u64 = wire.get_u32_le(raw, rec + 12u64).to_u64()
+            let of_s: [u8] = raw[po + of_off..po + of_off + of_len]
+            if !is_minecraft_ns_id(of_s) {
+                let target_h: u64 = std.hash.xxh64(of_s, 0u64)
+                let found: bool = false
+                if lower_bound_hash(raw, blk_span, target_h) is .Some(start_idx) {
+                    let k: u64 = start_idx.to_u64()
+                    while k < layout.blk_count {
+                        let kat: u64 = blk_off + k * blk_stride
+                        if wire.get_u64_le(raw, kat) != target_h {
+                            break
+                        }
+                        match check_rec_span(raw, po, pl, kat + 8u64) {
+                            .Err { error } => return .Err(error),
+                            .Ok { value } => { let _ = value },
+                        }
+                        let no: u64 = wire.get_u32_le(raw, kat + 8u64).to_u64()
+                        let nl: u64 = wire.get_u32_le(raw, kat + 12u64).to_u64()
+                        if std.bytes.eq(of_s, raw[po + no..po + no + nl]) {
+                            if lookup_mblb_entry(raw, span, k.to_u32()) is .Some(te) {
+                                if te.kind == BLOCK_BASE_STAIRS {
+                                    return .Err(.InvalidBlockBase)
+                                }
+                            }
+                            found = true
+                            break
+                        }
+                        k += 1u64
+                    }
+                }
+                if !found {
+                    return .Err(.InvalidBlockBase)
+                }
+            }
+        }
+        i += 1u64
     }
     .Ok(())
 }
@@ -2184,6 +2641,7 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         tab_stride: tab_stride
         shapes: trailing.mshp
         prop_links: trailing.mbsp
+        bases: trailing.mblb
     }
 }
 
@@ -2246,6 +2704,22 @@ pub fn ContentPackView.block_state_props(v: ContentPackView, raw: [u8], block_id
         return .None
     }
     lookup_mbsp_entry(raw, v.prop_links, block_idx)
+}
+
+/// Returns the optional vanilla `BlockBaseEntry` of sorted block index `block_idx` in `O(log N)`,
+/// or `.None` when the block uses the default `MarrowBlock` behaviour.
+///
+/// `raw` must be the blob `v` was opened from.
+pub fn ContentPackView.block_base(v: ContentPackView, raw: [u8], block_idx: u32) -> Option<BlockBaseEntry> {
+    if raw.len() < v.total_bytes {
+        return .None
+    }
+    lookup_mblb_entry(raw, v.bases, block_idx)
+}
+
+/// Returns the number of sparse `MBLB` vanilla block-base entries stored in this pack.
+pub fn ContentPackView.block_base_count(v: ContentPackView) -> u32 {
+    v.bases.count.to_u32()
 }
 
 /// Returns how many block-to-state-property links the pack holds, out of `BLOCK_STATE_PROP_MAX_LINKS`.
@@ -2720,6 +3194,57 @@ priv fn lookup_mbsp_entry(raw: [u8], span: MbspSpan, block_idx: u32) -> Option<B
                 prop_count: raw[rec + 6u64]
             })
         }
+    }
+    .None
+}
+
+priv fn lookup_mblb_entry(raw: [u8], span: TableSpan, block_idx: u32) -> Option<BlockBaseEntry> {
+    let lo: u64 = 0u64
+    let hi: u64 = span.count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let rec: u64 = span.off + mid * span.stride
+        let cur: u32 = wire.get_u32_le(raw, rec)
+        if cur < block_idx {
+            lo = mid + 1u64
+        } else if cur > block_idx {
+            hi = mid
+        } else {
+            return .Some(BlockBaseEntry {
+                kind: raw[rec + 4u64]
+                flags: raw[rec + 5u64]
+                of_off: wire.get_u32_le(raw, rec + 8u64)
+                of_len: wire.get_u32_le(raw, rec + 12u64)
+            })
+        }
+    }
+    .None
+}
+
+/// Returns the number of sparse `MBLB` vanilla block-base entries in `raw`, or `0` when absent or invalid.
+pub fn block_base_count(raw: [u8]) -> u32 {
+    match ContentPackView.open_fast(raw) {
+        .Ok { value } => value.block_base_count(),
+        .Err { .. } => 0u32,
+    }
+}
+
+/// Looks up the optional `MBLB` `BlockBaseEntry` for the block with `id_hash == hash` in `raw`.
+pub fn find_block_base_by_hash(raw: [u8], hash: u64) -> Option<BlockBaseEntry> {
+    let v: ContentPackView = match ContentPackView.open_fast(raw) {
+        .Ok { value } => value,
+        .Err { .. } => return .None,
+    }
+    let sp: TableSpan = TableSpan {
+        off: v.tab_off[TBL_BLOCK].to_u64()
+        count: v.tab_count[TBL_BLOCK].to_u64()
+        stride: v.tab_stride[TBL_BLOCK].to_u64()
+    }
+    if sp.count == 0u64 {
+        return .None
+    }
+    if lower_bound_hash(raw, sp, hash) is .Some(idx) {
+        return v.block_base(raw, idx)
     }
     .None
 }

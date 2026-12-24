@@ -150,6 +150,123 @@ public final class Mc264HooksTest {
         check(d.minToolTier() == 2 && d.renderLayer() == McntDefs.RENDER_CUTOUT && d.toolKindMask() == 1, "block tool/layer");
         check(d.stateBits() == 4 && d.flags() == (McntDefs.BLK_REQUIRES_TOOL | McntDefs.BLK_EMITS_REDSTONE), "block flags");
         check(d.modelId() == 7 && d.lootTableId() == 8 && d.mapColor() == 0xFF884422, "block ids/color");
+        check(d.base().isNone(), "legacy MCNT without MBLB defaults to BlockBase.NONE");
+        testDecodeBlockBasesFromMcnt();
+    }
+
+    private static byte[] buildMcntWithBases(
+        String[] ids,
+        int[] stateBits,
+        int[][] bases, // { blockIdx, kind, flags, reserved, ofIdxOrNeg1 }
+        String[] extraStrings,
+        int mblbVersion
+    ) {
+        java.io.ByteArrayOutputStream pool = new java.io.ByteArrayOutputStream();
+        int[] nameOff = new int[ids.length];
+        int[] nameLen = new int[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            byte[] b = ids[i].getBytes(StandardCharsets.UTF_8);
+            nameOff[i] = pool.size();
+            nameLen[i] = b.length;
+            pool.write(b, 0, b.length);
+        }
+        int[] extOff = new int[extraStrings.length];
+        int[] extLen = new int[extraStrings.length];
+        for (int i = 0; i < extraStrings.length; i++) {
+            byte[] b = extraStrings[i].getBytes(StandardCharsets.UTF_8);
+            extOff[i] = pool.size();
+            extLen[i] = b.length;
+            pool.write(b, 0, b.length);
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int poolStart = blkOff + ids.length * McntDefs.STRIDE_BLOCK;
+        int mblbStart = (poolStart + poolBytes.length + 7) & ~7;
+        int total = mblbStart + McntDefs.MBLB_HEADER_BYTES + bases.length * McntDefs.STRIDE_BLOCK_BASE;
+        ByteBuffer buf = ByteBuffer.allocate(total).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        buf.putInt(0, ItemDef88.MCNT_MAGIC);
+        buf.putInt(4, ItemDef88.MCNT_VERSION);
+        buf.putInt(8, McntDefs.MCNT_FLAG_BLOCK_BASES);
+        buf.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+        buf.putLong(16, total);
+        buf.putInt(24, poolStart);
+        buf.putInt(28, poolBytes.length);
+        int dir = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_BLOCK * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        buf.putInt(dir, blkOff);
+        buf.putInt(dir + 4, ids.length);
+        buf.putInt(dir + 8, McntDefs.STRIDE_BLOCK);
+        buf.putInt(McntDefs.MCNT_MBLB_DIR_EXT_OFF, mblbStart);
+        for (int i = 0; i < ids.length; i++) {
+            int at = blkOff + i * McntDefs.STRIDE_BLOCK;
+            buf.putLong(at, i + 1L);
+            buf.putInt(at + 8, nameOff[i]);
+            buf.putInt(at + 12, nameLen[i]);
+            buf.putFloat(at + 16, 1.5f);
+            buf.putFloat(at + 20, 6.0f);
+            buf.putShort(at + 28, (short) McntDefs.TOOL_PICKAXE);
+            buf.putShort(at + 30, (short) stateBits[i]);
+        }
+        buf.position(poolStart);
+        buf.put(poolBytes);
+        buf.putInt(mblbStart, McntDefs.MBLB_MAGIC);
+        buf.putInt(mblbStart + 4, bases.length);
+        buf.putInt(mblbStart + 8, McntDefs.STRIDE_BLOCK_BASE);
+        buf.putInt(mblbStart + 12, mblbVersion);
+        for (int i = 0; i < bases.length; i++) {
+            int rec = mblbStart + McntDefs.MBLB_HEADER_BYTES + i * McntDefs.STRIDE_BLOCK_BASE;
+            buf.putInt(rec, bases[i][0]);
+            buf.put(rec + 4, (byte) bases[i][1]);
+            buf.put(rec + 5, (byte) bases[i][2]);
+            buf.putShort(rec + 6, (short) bases[i][3]);
+            int oi = bases[i][4];
+            if (oi >= 0) {
+                buf.putInt(rec + 8, extOff[oi]);
+                buf.putInt(rec + 12, extLen[oi]);
+            }
+        }
+        return buf.array();
+    }
+
+    private static void expectBadMblb(byte[] mcnt, String label) {
+        try {
+            McntDefs.decodeBlocksFromMcnt(mcnt, 0);
+            check(false, "expected IllegalArgumentException for " + label);
+        } catch (IllegalArgumentException expected) {
+            check(true, "rejected " + label);
+        }
+    }
+
+    private static void testDecodeBlockBasesFromMcnt() {
+        String[] ids = { "m:marble", "m:marble_stairs", "m:stone_stairs", "m:marble_slab" };
+        int[] sb = { 0, 0, 0, 0 };
+        int[][] bases = {
+            { 1, McntDefs.BLOCK_BASE_STAIRS, 0, 0, 0 },
+            { 2, McntDefs.BLOCK_BASE_STAIRS, 0, 0, 1 },
+            { 3, McntDefs.BLOCK_BASE_SLAB, McntDefs.BLOCK_BASE_FLAG_NO_DEFAULT_TAGS, 0, -1 },
+        };
+        byte[] ok = buildMcntWithBases(ids, sb, bases, new String[] { "m:marble", "minecraft:stone" }, 1);
+        McntDefs.BlockDef[] decoded = McntDefs.decodeBlocksFromMcnt(ok, 10);
+        check(decoded.length == 4, "MBLB decoded 4 blocks");
+        check(decoded[0].base().isNone(), "marble has no base");
+        check(decoded[1].base().kind() == McntDefs.BLOCK_BASE_STAIRS && "m:marble".equals(decoded[1].base().of()), "marble_stairs of");
+        check(decoded[2].base().kind() == McntDefs.BLOCK_BASE_STAIRS && "minecraft:stone".equals(decoded[2].base().of()), "stone_stairs of");
+        check(decoded[3].base().kind() == McntDefs.BLOCK_BASE_SLAB && decoded[3].base().noDefaultTags(), "marble_slab opt-out");
+
+        // Reject unknown kind, kind 0, unknown flag, non-zero reserved, bad version, unsorted, stateBits, bad stairs `of`.
+        expectBadMblb(buildMcntWithBases(new String[] { "m:a" }, new int[] { 0 }, new int[][] { { 0, 99, 0, 0, -1 } }, new String[0], 1), "unknown kind");
+        expectBadMblb(buildMcntWithBases(new String[] { "m:a" }, new int[] { 0 }, new int[][] { { 0, 0, 0, 0, -1 } }, new String[0], 1), "kind NONE in MBLB");
+        expectBadMblb(buildMcntWithBases(new String[] { "m:a" }, new int[] { 0 }, new int[][] { { 0, 2, 0x40, 0, -1 } }, new String[0], 1), "unknown flag");
+        expectBadMblb(buildMcntWithBases(new String[] { "m:a" }, new int[] { 0 }, new int[][] { { 0, 2, 0, 1, -1 } }, new String[0], 1), "non-zero reserved");
+        expectBadMblb(buildMcntWithBases(new String[] { "m:a" }, new int[] { 0 }, new int[][] { { 0, 2, 0, 0, -1 } }, new String[0], 2), "bad version");
+        expectBadMblb(buildMcntWithBases(new String[] { "m:a", "m:b" }, new int[] { 0, 0 }, new int[][] { { 1, 2, 0, 0, -1 }, { 0, 3, 0, 0, -1 } }, new String[0], 1), "unsorted block_idx");
+        expectBadMblb(buildMcntWithBases(new String[] { "m:a" }, new int[] { McntDefs.STATE_FACING }, new int[][] { { 0, 2, 0, 0, -1 } }, new String[0], 1), "conflicting stateBits");
+        expectBadMblb(buildMcntWithBases(new String[] { "m:s" }, new int[] { 0 }, new int[][] { { 0, 1, 0, 0, -1 } }, new String[0], 1), "stairs empty of");
+        expectBadMblb(buildMcntWithBases(new String[] { "m:s" }, new int[] { 0 }, new int[][] { { 0, 1, 0, 0, 0 } }, new String[] { "Bad:Id" }, 1), "stairs invalid of");
+        expectBadMblb(buildMcntWithBases(new String[] { "m:s" }, new int[] { 0 }, new int[][] { { 0, 1, 0, 0, 0 } }, new String[] { "m:s" }, 1), "stairs self of");
+        expectBadMblb(buildMcntWithBases(new String[] { "m:s" }, new int[] { 0 }, new int[][] { { 0, 1, 0, 0, 0 } }, new String[] { "m:nope" }, 1), "stairs missing of");
+        expectBadMblb(buildMcntWithBases(new String[] { "m:b", "m:s1", "m:s2" }, new int[] { 0, 0, 0 },
+            new int[][] { { 1, 1, 0, 0, 0 }, { 2, 1, 0, 0, 1 } }, new String[] { "m:b", "m:s1" }, 1), "stairs of stairs");
+        expectBadMblb(buildMcntWithBases(new String[] { "m:a" }, new int[] { 0 }, new int[][] { { 0, 2, 0, 0, 0 } }, new String[] { "minecraft:stone" }, 1), "non-stairs with of");
     }
 
     private static final class IsolatedSdlLoader extends ClassLoader {

@@ -1,0 +1,270 @@
+namespace content
+
+priv fn bb_plain_def() -> BlockDef {
+    BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: 1.5f32
+        blast_res: 6.0f32
+        light_level: 0u8
+        min_tool_tier: 1u8
+        tool_kind_mask: TOOL_PICKAXE
+        render_layer: RENDER_SOLID
+        flags: BLK_REQUIRES_TOOL | BLK_OPAQUE
+        state_bits: 0u16
+        model_id: 0u32
+        loot_table_id: 0u32
+        map_color: 0xFF888888u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bb_lookup_no_alloc(v: ContentPackView, raw: [u8], idx: u32) -> Option<BlockBaseEntry> {
+    v.block_base(raw, idx)
+}
+
+test "MBLB omitted on plain packs and when cleared back to None" {
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_block("mymod", "marble", bb_plain_def())
+    let raw1: Vec<u8> = b1.finish_checked().unwrap_or(Vec.new<u8>())
+    assert raw1.len() > 0u64
+    assert (wire.get_u32_le(raw1.view_of(), 8u64) & CONTENT_FLAG_BLOCK_BASES) == 0u32
+    assert wire.get_u32_le(raw1.view_of(), CONTENT_HEADER_BYTES + TBL_FLUID * 16u64 + 12u64) == 0u32
+    assert block_base_count(raw1.view_of()) == 0u32
+    assert find_block_base_by_hash(raw1.view_of(), id_hash("mymod", "marble")).is_none()
+
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_block_with_base("mymod", "marble", bb_plain_def(), .Slab)
+    assert b2.set_block_base("mymod", "marble", .None)
+    let raw2: Vec<u8> = b2.finish_checked().unwrap_or(Vec.new<u8>())
+    assert std.bytes.eq(raw1.view_of(), raw2.view_of())
+}
+
+test "MBLB round-trip for all 11 vanilla bases, flags, and insertion-order determinism" {
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    // Declare stairs BEFORE its target block to confirm order independence.
+    b.add_block_with_base("mymod", "marble_stairs", bb_plain_def(), BlockBase.stairs("mymod:marble"))
+    b.add_block_with_base("mymod", "stone_stairs", bb_plain_def(), .Stairs { of: "minecraft:stone" })
+    b.add_block_spec("mymod", "marble_slab", bb_plain_def().with_base(.Slab).without_default_tags())
+    b.add_block_with_base("mymod", "marble_wall", bb_plain_def(), .Wall)
+    b.add_block_with_base("mymod", "marble_fence", bb_plain_def(), .Fence)
+    b.add_block_with_base("mymod", "marble_gate", bb_plain_def(), .FenceGate)
+    b.add_block_with_base("mymod", "marble_pane", bb_plain_def(), .Pane)
+    b.add_block_with_base("mymod", "marble_door", bb_plain_def(), .Door)
+    b.add_block_with_base("mymod", "marble_trapdoor", bb_plain_def(), .Trapdoor)
+    b.add_block_with_base("mymod", "marble_button", bb_plain_def(), .Button)
+    b.add_block_with_base("mymod", "marble_plate", bb_plain_def(), .PressurePlate)
+    b.add_block_with_base("mymod", "marble_pillar", bb_plain_def(), .Pillar)
+    b.add_block("mymod", "marble", bb_plain_def())
+    let raw: Vec<u8> = match b.finish_checked() {
+        .Ok { value } => move value,
+        .Err { .. } => Vec.new<u8>(),
+    }
+    assert raw.len() > 0u64
+    let sl: [u8] = raw.view_of()
+    assert (wire.get_u32_le(sl, 8u64) & CONTENT_FLAG_BLOCK_BASES) != 0u32
+
+    let v: ContentPackView = match ContentPackView.open(sl) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    assert v.block_base_count() == 12u32
+    assert block_base_count(sl) == 12u32
+    assert find_block_base_by_hash(sl, id_hash("mymod", "marble")).is_none()
+
+    let st: BlockBaseEntry = match find_block_base_by_hash(sl, id_hash("mymod", "marble_stairs")) {
+        .Some(e) => e,
+        .None => { assert false; return },
+    }
+    assert st.kind == BLOCK_BASE_STAIRS
+    assert !st.no_default_tags()
+    assert std.bytes.eq(v.read_str(sl, st.of_off, st.of_len), "mymod:marble")
+
+    let vst: BlockBaseEntry = match find_block_base_by_hash(sl, id_hash("mymod", "stone_stairs")) {
+        .Some(e) => e,
+        .None => { assert false; return },
+    }
+    assert vst.kind == BLOCK_BASE_STAIRS
+    assert std.bytes.eq(v.read_str(sl, vst.of_off, vst.of_len), "minecraft:stone")
+
+    let slab: BlockBaseEntry = match find_block_base_by_hash(sl, id_hash("mymod", "marble_slab")) {
+        .Some(e) => e,
+        .None => { assert false; return },
+    }
+    assert slab.kind == BLOCK_BASE_SLAB
+    assert slab.no_default_tags()
+    assert slab.of_off == 0u32 && slab.of_len == 0u32
+
+    let names: [str; 9] = [
+        "marble_wall", "marble_fence", "marble_gate", "marble_pane",
+        "marble_door", "marble_trapdoor", "marble_button", "marble_plate", "marble_pillar",
+    ]
+    let kinds: [u8; 9] = [
+        BLOCK_BASE_WALL, BLOCK_BASE_FENCE, BLOCK_BASE_FENCE_GATE, BLOCK_BASE_PANE,
+        BLOCK_BASE_DOOR, BLOCK_BASE_TRAPDOOR, BLOCK_BASE_BUTTON, BLOCK_BASE_PRESSURE_PLATE, BLOCK_BASE_PILLAR,
+    ]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let got: Option<BlockBaseEntry> = find_block_base_by_hash(sl, id_hash("mymod", names[i]))
+        assert got is .Some(e) && e.kind == kinds[i] && e.flags == 0u8 && e.of_len == 0u32
+        i += 1u64
+    }
+
+    // Zero-allocation lookup check on every sorted block index.
+    let bi: u32 = 0u32
+    while bi < v.count(TBL_BLOCK) {
+        let _ = bb_lookup_no_alloc(v, sl, bi)
+        bi += 1u32
+    }
+
+    // Reverse insertion order produces byte-identical MCNT.
+    let rev: ContentPackBuilder = ContentPackBuilder.new()
+    rev.add_block("mymod", "marble", bb_plain_def())
+    rev.add_block_with_base("mymod", "marble_pillar", bb_plain_def(), .Pillar)
+    rev.add_block_with_base("mymod", "marble_plate", bb_plain_def(), .PressurePlate)
+    rev.add_block_with_base("mymod", "marble_button", bb_plain_def(), .Button)
+    rev.add_block_with_base("mymod", "marble_trapdoor", bb_plain_def(), .Trapdoor)
+    rev.add_block_with_base("mymod", "marble_door", bb_plain_def(), .Door)
+    rev.add_block_with_base("mymod", "marble_pane", bb_plain_def(), .Pane)
+    rev.add_block_with_base("mymod", "marble_gate", bb_plain_def(), .FenceGate)
+    rev.add_block_with_base("mymod", "marble_fence", bb_plain_def(), .Fence)
+    rev.add_block_with_base("mymod", "marble_wall", bb_plain_def(), .Wall)
+    rev.add_block_with_base_flags("mymod", "marble_slab", bb_plain_def(), .Slab, BLOCK_BASE_FLAG_NO_DEFAULT_TAGS)
+    rev.add_block_with_base("mymod", "stone_stairs", bb_plain_def(), .Stairs { of: "minecraft:stone" })
+    rev.add_block_with_base("mymod", "marble_stairs", bb_plain_def(), .Stairs { of: "mymod:marble" })
+    let raw_rev: Vec<u8> = rev.finish_checked().unwrap_or(Vec.new<u8>())
+    assert std.bytes.eq(sl, raw_rev.view_of())
+}
+
+test "MBLB rejects invalid kinds, flags, stairs targets, and conflicting state properties" {
+    // Unknown kind
+    let b_kind: ContentPackBuilder = ContentPackBuilder.new()
+    b_kind.add_block("m", "a", bb_plain_def())
+    assert b_kind.set_block_base_raw("m", "a", 99u8, 0u8, "")
+    assert b_kind.finish_checked() is .Err(.InvalidBlockBase)
+
+    // Unknown flag
+    let b_flag: ContentPackBuilder = ContentPackBuilder.new()
+    b_flag.add_block_with_base_flags("m", "a", bb_plain_def(), .Slab, 0x80u8)
+    assert b_flag.finish_checked() is .Err(.InvalidBlockBase)
+
+    // None with flag
+    let b_none_flag: ContentPackBuilder = ContentPackBuilder.new()
+    b_none_flag.add_block_with_base_flags("m", "a", bb_plain_def(), .None, BLOCK_BASE_FLAG_NO_DEFAULT_TAGS)
+    assert b_none_flag.finish_checked() is .Err(.InvalidBlockBase)
+
+    // Non-stairs with `of`
+    let b_extra_of: ContentPackBuilder = ContentPackBuilder.new()
+    b_extra_of.add_block("m", "a", bb_plain_def())
+    assert b_extra_of.set_block_base_raw("m", "a", BLOCK_BASE_SLAB, 0u8, "minecraft:stone")
+    assert b_extra_of.finish_checked() is .Err(.InvalidBlockBase)
+
+    // Stairs with empty `of`
+    let b_empty: ContentPackBuilder = ContentPackBuilder.new()
+    b_empty.add_block_with_base("m", "s", bb_plain_def(), .Stairs { of: "" })
+    assert b_empty.finish_checked() is .Err(.InvalidBlockBase)
+
+    // Stairs with invalid `of` identifier
+    let b_bad_id: ContentPackBuilder = ContentPackBuilder.new()
+    b_bad_id.add_block_with_base("m", "s", bb_plain_def(), .Stairs { of: "Bad:ID" })
+    assert b_bad_id.finish_checked() is .Err(.InvalidBlockBase)
+
+    // Stairs referencing itself
+    let b_self: ContentPackBuilder = ContentPackBuilder.new()
+    b_self.add_block_with_base("m", "s", bb_plain_def(), .Stairs { of: "m:s" })
+    assert b_self.finish_checked() is .Err(.InvalidBlockBase)
+
+    // Stairs referencing missing pack block
+    let b_miss: ContentPackBuilder = ContentPackBuilder.new()
+    b_miss.add_block_with_base("m", "s", bb_plain_def(), .Stairs { of: "m:missing" })
+    assert b_miss.finish_checked() is .Err(.InvalidBlockBase)
+
+    // Stairs referencing another stairs block
+    let b_chain: ContentPackBuilder = ContentPackBuilder.new()
+    b_chain.add_block("m", "base", bb_plain_def())
+    b_chain.add_block_with_base("m", "s1", bb_plain_def(), .Stairs { of: "m:base" })
+    b_chain.add_block_with_base("m", "s2", bb_plain_def(), .Stairs { of: "m:s1" })
+    assert b_chain.finish_checked() is .Err(.InvalidBlockBase)
+
+    // Conflicting custom state_bits
+    let d_state: BlockDef = bb_plain_def()
+    d_state.state_bits = STATE_FACING
+    let b_sb: ContentPackBuilder = ContentPackBuilder.new()
+    b_sb.add_block_with_base("m", "slab", d_state, .Slab)
+    assert b_sb.finish_checked() is .Err(.InvalidBlockBase)
+
+    // Conflicting linked MBSP state property
+    let b_mbsp: ContentPackBuilder = ContentPackBuilder.new()
+    b_mbsp.add_block_with_base("m", "slab", bb_plain_def(), .Slab)
+    let ph: [u64; 1] = [id_hash("m", "lit")]
+    assert b_mbsp.set_block_state_props("m", "slab", ph)
+    assert b_mbsp.finish_checked() is .Err(.InvalidBlockBase)
+
+    // Wire-level corruption: unknown kind and bad version rejected by open_fast
+    let b_ok: ContentPackBuilder = ContentPackBuilder.new()
+    b_ok.add_block_with_base("m", "slab", bb_plain_def(), .Slab)
+    let ok_raw: Vec<u8> = b_ok.finish_checked().unwrap_or(Vec.new<u8>())
+    let mblb_off: u64 = wire.get_u32_le(ok_raw.view_of(), CONTENT_HEADER_BYTES + TBL_FLUID * 16u64 + 12u64).to_u64()
+
+    let bad_kind: Vec<u8> = ok_raw.clone()
+    bad_kind[mblb_off + BLOCK_BASE_HEADER_BYTES + 4u64] = 0u8
+    assert ContentPackView.open_fast(bad_kind.view_of()) is .Err(.InvalidBlockBase)
+    bad_kind[mblb_off + BLOCK_BASE_HEADER_BYTES + 4u64] = 12u8
+    assert ContentPackView.open_fast(bad_kind.view_of()) is .Err(.InvalidBlockBase)
+
+    let bad_ver: Vec<u8> = ok_raw.clone()
+    wire.put_u32_le(mut bad_ver, mblb_off + 12u64, 2u32)
+    assert ContentPackView.open_fast(bad_ver.view_of()) is .Err(.BadVersion)
+
+    let bad_rsv: Vec<u8> = ok_raw.clone()
+    bad_rsv[mblb_off + BLOCK_BASE_HEADER_BYTES + 6u64] = 1u8
+    assert ContentPackView.open_fast(bad_rsv.view_of()) is .Err(.InvalidBlockBase)
+}
+
+test "MBLB survives multi-pack merge_content_packs_strict and keep_first alongside MSHP" {
+    let ba: ContentPackBuilder = ContentPackBuilder.new()
+    ba.add_block_with_shape("moda", "marble", bb_plain_def(), BlockShapeBox { min_x: 0u8, min_y: 0u8, min_z: 0u8, max_x: 16u8, max_y: 12u8, max_z: 16u8 })
+    ba.add_block_with_base("moda", "marble_stairs", bb_plain_def(), .Stairs { of: "moda:marble" })
+    let ra: Vec<u8> = ba.finish_checked().unwrap_or(Vec.new<u8>())
+
+    let bb: ContentPackBuilder = ContentPackBuilder.new()
+    bb.add_block_with_base_flags("modb", "slate_wall", bb_plain_def(), .Wall, BLOCK_BASE_FLAG_NO_DEFAULT_TAGS)
+    bb.add_block("modb", "plain", bb_plain_def())
+    let rb: Vec<u8> = bb.finish_checked().unwrap_or(Vec.new<u8>())
+
+    let blobs: [Vec<u8>; 2] = [ra.clone(), rb.clone()]
+    let merged: Vec<u8> = match merge_content_packs_strict(blobs) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    let msl: [u8] = merged.view_of()
+    let mv: ContentPackView = match ContentPackView.open(msl) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    assert mv.block_base_count() == 2u32
+    let st: BlockBaseEntry = match find_block_base_by_hash(msl, id_hash("moda", "marble_stairs")) {
+        .Some(e) => e,
+        .None => { assert false; return },
+    }
+    assert st.kind == BLOCK_BASE_STAIRS
+    assert std.bytes.eq(mv.read_str(msl, st.of_off, st.of_len), "moda:marble")
+    let wl: BlockBaseEntry = match find_block_base_by_hash(msl, id_hash("modb", "slate_wall")) {
+        .Some(e) => e,
+        .None => { assert false; return },
+    }
+    assert wl.kind == BLOCK_BASE_WALL && wl.no_default_tags()
+    assert find_block_base_by_hash(msl, id_hash("modb", "plain")).is_none()
+
+    // keep_first keeps the first pack's base on duplicate block ID.
+    let bc: ContentPackBuilder = ContentPackBuilder.new()
+    bc.add_block_with_base("modb", "slate_wall", bb_plain_def(), .Fence)
+    let rc: Vec<u8> = bc.finish_checked().unwrap_or(Vec.new<u8>())
+    let kf_blobs: [Vec<u8>; 2] = [rb, rc]
+    let kf: Vec<u8> = match merge_content_packs_keep_first(kf_blobs) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    assert find_block_base_by_hash(kf.view_of(), id_hash("modb", "slate_wall")) is .Some(e) && e.kind == BLOCK_BASE_WALL
+}

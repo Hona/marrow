@@ -3570,7 +3570,10 @@ priv fn fuse_content_merge_err(paths: Vec<str>, mcnts: Vec<Vec<u8>>, error: cont
             }
             "merged content has more than ${content.BLOCK_STATE_PROP_MAX_LINKS} links from blocks to state properties: ${fuse_join_csv(linked)}"
         },
-        .InvalidInput { slot_idx, .. } => "${paths[slot_idx.to_u64()]}: content cannot be merged: malformed or overlapping records",
+        .InvalidInput { slot_idx, error } => match error {
+            .InvalidBlockBase => "${paths[slot_idx.to_u64()]}: content cannot be merged: invalid block base definition",
+            _ => "${paths[slot_idx.to_u64()]}: content cannot be merged: malformed or overlapping records",
+        },
         _ => "content packs cannot be merged",
     }
 }
@@ -4321,8 +4324,22 @@ priv fn gen_content_exporter_source(
     b.push_str("    }\n")
     b.push_str("}\n\n")
     if has_registrar {
-        b.push_str("priv fn wrap_registered_mcnt_clot(mod_id: str, move b: content.ContentPackBuilder) -> Vec<u8> {\n")
-        b.push_str("    let mcnt: Vec<u8> = content.ContentPackBuilder.finish(move b)\n")
+        b.push_str("priv fn wrap_registered_mcnt_clot(mod_id: str, move b: content.ContentPackBuilder) -> Option<Vec<u8>> needs { std.sys.Stdio } {\n")
+        b.push_str("    let mcnt: Vec<u8> = match content.ContentPackBuilder.finish_checked(move b) {\n")
+        b.push_str("        .Ok { value } => move value,\n")
+        b.push_str("        .Err { error } => {\n")
+        b.push_str("            let msg: str = match error {\n")
+        b.push_str("                .InvalidBlockBase => \"invalid block base (unknown kind/flag, missing/self/invalid stairs target, or incompatible state_bits/state props)\",\n")
+        b.push_str("                .PropPoolOverflow => \"block state-property link pool exceeded 65535 entries\",\n")
+        b.push_str("                _ => \"failed to encode MCNT content definitions\",\n")
+        b.push_str("            }\n")
+        b.push_str("            let line: str = mod_id.clone()\n")
+        b.push_str("            line.push(\": \")\n")
+        b.push_str("            line.push(msg)\n")
+        b.push_str("            std.sys.Stdio.eprintln(line)\n")
+        b.push_str("            return .None\n")
+        b.push_str("        },\n")
+        b.push_str("    }\n")
         b.push_str("    let total: u32 = 0u32\n")
         b.push_str("    let t: u64 = 0u64\n")
         b.push_str("    while t < content.TABLE_COUNT {\n")
@@ -4336,7 +4353,7 @@ priv fn gen_content_exporter_source(
         b.push_str("    if total > 0u32 {\n")
         b.push_str("        cb.set_section_bytes(pack.SECT_CONTENT_DEFS, total, mcnt.view_of())\n")
         b.push_str("    }\n")
-        b.push_str("    pack.ClotBuilder.finish(move cb)\n")
+        b.push_str("    .Some(pack.ClotBuilder.finish(move cb))\n")
         b.push_str("}\n\n")
     }
     b.push_str("/// Writes each detected canonical mod content .clot image into the working directory.\n")
@@ -4355,13 +4372,21 @@ priv fn gen_content_exporter_source(
             b.push_str("(mut reg_b_")
             b.push_u64(i)
             b.push_str(")\n")
-            b.push_str("        if !write_clot(")
-            json_push_str(mut b, out_files[i])
-            b.push_str(", wrap_registered_mcnt_clot(")
+            b.push_str("        let reg_ok_")
+            b.push_u64(i)
+            b.push_str(": bool = match wrap_registered_mcnt_clot(")
             json_push_str(mut b, builders[i].mod_id)
             b.push_str(", move reg_b_")
             b.push_u64(i)
-            b.push_str(")) {\n")
+            b.push_str(") {\n")
+            b.push_str("            .Some(bytes) => write_clot(")
+            json_push_str(mut b, out_files[i])
+            b.push_str(", bytes),\n")
+            b.push_str("            .None => false,\n")
+            b.push_str("        }\n")
+            b.push_str("        if !reg_ok_")
+            b.push_u64(i)
+            b.push_str(" {\n")
         } else {
             b.push_str("        if !write_clot(")
             json_push_str(mut b, out_files[i])

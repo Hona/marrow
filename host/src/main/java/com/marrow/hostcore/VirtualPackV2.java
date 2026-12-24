@@ -866,14 +866,16 @@ public final class VirtualPackV2 {
         Set<String> contentBlocks = extractContentBlockIds(mcnt);
         McntDefs.EnchantmentDef[] contentEnchantments =
             isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
+        McntDefs.BlockDef[] contentBlockBases =
+            isModernMcVersion(mcVersion) ? extractContentBlockBases(mcnt) : null;
         if (vfsSpan == null) {
-            installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEnchantments));
+            installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEnchantments, contentBlockBases));
             return;
         }
         validateVfsAndArenaSpans(vfsSpan, arenaSpan);
         byte[] vfs = Arrays.copyOfRange(clotBytes, (int) vfsSpan.offset, (int) (vfsSpan.offset + vfsSpan.byteLen));
         byte[] arena = Arrays.copyOfRange(clotBytes, (int) arenaSpan.offset, (int) (arenaSpan.offset + arenaSpan.byteLen));
-        Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEnchantments);
+        Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEnchantments, contentBlockBases);
         mounted.verifySortedHashes();
         installSlot(slot, mounted);
     }
@@ -920,14 +922,16 @@ public final class VirtualPackV2 {
             Set<String> contentBlocks = extractContentBlockIds(mcnt);
             McntDefs.EnchantmentDef[] contentEnchantments =
                 isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
+            McntDefs.BlockDef[] contentBlockBases =
+                isModernMcVersion(mcVersion) ? extractContentBlockBases(mcnt) : null;
             if (vfsSpan == null) {
-                installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEnchantments));
+                installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEnchantments, contentBlockBases));
                 return;
             }
             validateVfsAndArenaSpans(vfsSpan, arenaSpan);
             byte[] vfs = readFullyAt(raf, vfsSpan.offset, (int) vfsSpan.byteLen);
             byte[] arena = readFullyAt(raf, arenaSpan.offset, (int) arenaSpan.byteLen);
-            Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEnchantments);
+            Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEnchantments, contentBlockBases);
             mounted.verifySortedHashes();
             installSlot(slot, mounted);
         }
@@ -1059,7 +1063,8 @@ public final class VirtualPackV2 {
                     return null;
                 }
                 snap = idx.slots;
-            } else if (isModernMcVersion(mcVersion) && isSynthesizedMarrowEnchantmentTag(namespace, path)) {
+            } else if (isModernMcVersion(mcVersion)
+                && (isSynthesizedMarrowEnchantmentTag(namespace, path) || isSynthesizedBlockBaseTag(namespace, path))) {
                 IndexSnapshot idx = ensureIndex();
                 byte[] synth = idx.synthesizedServerData.get(primaryKey);
                 if (synth != null) {
@@ -1148,7 +1153,7 @@ public final class VirtualPackV2 {
                 return SYNTH_MC26_BUILTIN_ENTITY_MODEL.clone();
             }
         }
-        if (!isServerData && mcVersion >= HostAbi.MC_26_1_2 && isClientItemDefPath(path)) {
+        if (!isServerData && mcVersion >= HostAbi.MC_26_1_2 && isSynthesizableClientAssetPath(path)) {
             byte[] synth = ensureIndex().synthesizedClientAssets.get(primaryKey);
             if (synth != null) {
                 return synth.clone();
@@ -1190,7 +1195,8 @@ public final class VirtualPackV2 {
                     return false;
                 }
                 snap = idx.slots;
-            } else if (isModernMcVersion(mcVersion) && isSynthesizedMarrowEnchantmentTag(namespace, path)) {
+            } else if (isModernMcVersion(mcVersion)
+                && (isSynthesizedMarrowEnchantmentTag(namespace, path) || isSynthesizedBlockBaseTag(namespace, path))) {
                 IndexSnapshot idx = ensureIndex();
                 if (idx.synthesizedServerData.containsKey(primaryKey)) {
                     return true;
@@ -1262,7 +1268,7 @@ public final class VirtualPackV2 {
                 || PATH_MODEL_BUILTIN_ENTITY.equals(path))) {
             return true;
         }
-        if (!isServerData && mcVersion >= HostAbi.MC_26_1_2 && isClientItemDefPath(path)
+        if (!isServerData && mcVersion >= HostAbi.MC_26_1_2 && isSynthesizableClientAssetPath(path)
             && ensureIndex().synthesizedClientAssets.containsKey(primaryKey)) {
             return true;
         }
@@ -1803,6 +1809,26 @@ public final class VirtualPackV2 {
                 }
             }
 
+            List<McntDefs.BlockDef> baseBlocks = isModernMcVersion(mcVersion) ? collectBlockBases(snap) : null;
+            if (baseBlocks != null) {
+                Map<String, String> baseTags = BlockBaseAssets.synthesizeDefaultTags(baseBlocks, knownItemIds);
+                TreeSet<String> existingMcRels = serverMap.get(NS_MINECRAFT);
+                for (Map.Entry<String, String> tagEntry : baseTags.entrySet()) {
+                    String tagRel = tagEntry.getKey();
+                    if (existingMcRels != null && existingMcRels.contains(tagRel)) {
+                        continue;
+                    }
+                    String tagKey = PFX_DATA + NS_MINECRAFT + "/" + tagRel;
+                    if (synthesizedServerData == null) {
+                        synthesizedServerData = new HashMap<String, byte[]>();
+                    }
+                    if (!synthesizedServerData.containsKey(tagKey)) {
+                        synthesizedServerData.put(tagKey, utf8(tagEntry.getValue()));
+                        addPath(serverMap, NS_MINECRAFT, tagRel);
+                    }
+                }
+            }
+
             // Collect item tags after enchantment synthesis so recipes and advancements can reference
             // generated #marrow:enchantable/mask_XX tags without requiring an explicit tag file.
             Set<String> vfsItemTags = mcVersion >= HostAbi.MC_26_1_2 ? collectVfsItemTags(serverMap) : null;
@@ -1933,8 +1959,20 @@ public final class VirtualPackV2 {
             }
 
             Map<String, byte[]> synthesizedClientAssets = null;
+            if (mcVersion >= HostAbi.MC_26_1_2 && baseBlocks != null) {
+                synthesizedClientAssets = synthesizeBlockBaseClientAssets(baseBlocks, clientMap, clientNs);
+            }
             if (mcVersion >= HostAbi.MC_26_1_2 && !clientMap.isEmpty()) {
-                synthesizedClientAssets = synthesizeClientItemDefs(clientMap, clientNs, knownItemIds);
+                Map<String, byte[]> itemDefs = synthesizeClientItemDefs(clientMap, clientNs, knownItemIds);
+                if (itemDefs != null) {
+                    if (synthesizedClientAssets == null) {
+                        synthesizedClientAssets = itemDefs;
+                    } else {
+                        for (Map.Entry<String, byte[]> e : itemDefs.entrySet()) {
+                            synthesizedClientAssets.putIfAbsent(e.getKey(), e.getValue());
+                        }
+                    }
+                }
             }
 
             if (isExtendedLegacyTextureEnabled() && !clientMap.isEmpty()) {
@@ -1999,6 +2037,79 @@ public final class VirtualPackV2 {
             && path.startsWith(PFX_ITEMS)
             && path.endsWith(SFX_JSON)
             && path.length() > PFX_ITEMS.length() + SFX_JSON.length();
+    }
+
+    private static boolean isSynthesizableClientAssetPath(String path) {
+        if (path == null || !path.endsWith(SFX_JSON)) {
+            return false;
+        }
+        return isClientItemDefPath(path)
+            || (path.startsWith(PFX_BLOCKSTATES) && path.length() > PFX_BLOCKSTATES.length() + SFX_JSON.length())
+            || (path.startsWith(PFX_MODELS_BLOCK) && path.length() > PFX_MODELS_BLOCK.length() + SFX_JSON.length())
+            || (path.startsWith(PFX_MODELS_ITEM) && path.length() > PFX_MODELS_ITEM.length() + SFX_JSON.length());
+    }
+
+    private static List<McntDefs.BlockDef> collectBlockBases(Slot[] snap) {
+        List<McntDefs.BlockDef> out = null;
+        Set<String> seen = null;
+        for (int si = 0; si < MAX_SLOTS; si++) {
+            Slot s = snap[si];
+            if (s == null || s.contentBlockBases == null) {
+                continue;
+            }
+            for (McntDefs.BlockDef bd : s.contentBlockBases) {
+                if (bd == null || bd.base().isNone() || !McntDefs.isValidChannelId(bd.id())) {
+                    continue;
+                }
+                if (seen == null) {
+                    seen = new HashSet<String>();
+                    out = new ArrayList<McntDefs.BlockDef>();
+                }
+                if (seen.add(bd.id())) {
+                    out.add(bd);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static Map<String, byte[]> synthesizeBlockBaseClientAssets(
+        List<McntDefs.BlockDef> baseBlocks,
+        Map<String, TreeSet<String>> clientMap,
+        TreeSet<String> clientNs
+    ) {
+        Map<String, byte[]> out = null;
+        for (McntDefs.BlockDef bd : baseBlocks) {
+            int colon = bd.id().indexOf(':');
+            if (colon <= 0 || colon >= bd.id().length() - 1) {
+                continue;
+            }
+            String ns = bd.id().substring(0, colon);
+            if (NS_MINECRAFT.equals(ns) || !isSafeNamespace(ns)) {
+                continue;
+            }
+            TreeSet<String> existing = clientMap.get(ns);
+            Map<String, String> generated = BlockBaseAssets.synthesizeClientAssets(bd, existing);
+            for (Map.Entry<String, String> e : generated.entrySet()) {
+                String rel = e.getKey();
+                if (!isSafePath(rel) || (existing != null && existing.contains(rel))) {
+                    continue;
+                }
+                String fullKey = PFX_ASSETS + ns + "/" + rel;
+                if (fullKey.length() > MAX_PATH_BYTES) {
+                    continue;
+                }
+                if (out == null) {
+                    out = new HashMap<String, byte[]>();
+                }
+                if (out.putIfAbsent(fullKey, utf8(e.getValue())) == null) {
+                    addPath(clientMap, ns, rel);
+                    existing = clientMap.get(ns);
+                    clientNs.add(ns);
+                }
+            }
+        }
+        return out;
     }
 
     private static byte[] buildClientItemDefJson(String ns, String kindPrefix, String id) {
@@ -2387,6 +2498,10 @@ public final class VirtualPackV2 {
             && path.endsWith(SFX_JSON);
     }
 
+    private static boolean isSynthesizedBlockBaseTag(String namespace, String path) {
+        return NS_MINECRAFT.equals(namespace) && BlockBaseAssets.isSynthesizedTagPath(path);
+    }
+
     private static boolean isMcIdentifierChar(char c) {
         return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
     }
@@ -2557,6 +2672,43 @@ public final class VirtualPackV2 {
             return null;
         }
         return defs.length == 0 ? null : defs;
+    }
+
+    private static McntDefs.BlockDef[] extractContentBlockBases(byte[] mcnt) {
+        if (mcnt == null || mcnt.length < McntDefs.MCNT_HEADER_AND_DIR_BYTES) {
+            return null;
+        }
+        if (Xxh64.le32(mcnt, 0) != McntDefs.MCNT_MAGIC
+            || (Xxh64.le32(mcnt, 8) & McntDefs.MCNT_FLAG_BLOCK_BASES) == 0) {
+            return null;
+        }
+        McntDefs.BlockDef[] defs;
+        try {
+            defs = McntDefs.decodeBlocksFromMcnt(mcnt, 0);
+        } catch (IllegalArgumentException e) {
+            PrintStream out = System.out;
+            if (out != null) {
+                out.println("[Marrow] [WARN] VirtualPackV2: ignoring malformed MCNT MBLB table: " + e.getMessage());
+            }
+            return null;
+        }
+        int n = 0;
+        for (McntDefs.BlockDef bd : defs) {
+            if (!bd.base().isNone()) {
+                n++;
+            }
+        }
+        if (n == 0) {
+            return null;
+        }
+        McntDefs.BlockDef[] out = new McntDefs.BlockDef[n];
+        int w = 0;
+        for (McntDefs.BlockDef bd : defs) {
+            if (!bd.base().isNone()) {
+                out[w++] = bd;
+            }
+        }
+        return out;
     }
 
     private static Set<String> extractContentItemIds(byte[] mcnt) {
@@ -9990,12 +10142,14 @@ public final class VirtualPackV2 {
         final Set<String> contentItemIds;
         final Set<String> contentBlockIds;
         final McntDefs.EnchantmentDef[] contentEnchantments;
+        final McntDefs.BlockDef[] contentBlockBases;
 
         Slot(
             int count,
             Set<String> contentItemIds,
             Set<String> contentBlockIds,
-            McntDefs.EnchantmentDef[] contentEnchantments
+            McntDefs.EnchantmentDef[] contentEnchantments,
+            McntDefs.BlockDef[] contentBlockBases
         ) {
             this.count = count;
             long n = count;
@@ -10006,6 +10160,7 @@ public final class VirtualPackV2 {
             this.contentItemIds = contentItemIds;
             this.contentBlockIds = contentBlockIds;
             this.contentEnchantments = contentEnchantments;
+            this.contentBlockBases = contentBlockBases;
         }
 
         abstract long hashAt(int idx);
@@ -10102,7 +10257,7 @@ public final class VirtualPackV2 {
         private final byte[] arena;
 
         ByteArraySlot(byte[] vfs, byte[] arena, int count) {
-            this(vfs, arena, count, null, null, null);
+            this(vfs, arena, count, null, null, null, null);
         }
 
         ByteArraySlot(
@@ -10111,9 +10266,10 @@ public final class VirtualPackV2 {
             int count,
             Set<String> contentItemIds,
             Set<String> contentBlockIds,
-            McntDefs.EnchantmentDef[] contentEnchantments
+            McntDefs.EnchantmentDef[] contentEnchantments,
+            McntDefs.BlockDef[] contentBlockBases
         ) {
-            super(count, contentItemIds, contentBlockIds, contentEnchantments);
+            super(count, contentItemIds, contentBlockIds, contentEnchantments, contentBlockBases);
             this.vfs = vfs;
             this.arena = arena;
         }
@@ -10173,7 +10329,7 @@ public final class VirtualPackV2 {
         private final OffHeapRegion arena;
 
         OffHeapSlot(OffHeapRegion vfs, OffHeapRegion arena, int count) {
-            super(count, null, null, null);
+            super(count, null, null, null, null);
             this.vfs = vfs;
             this.arena = arena;
         }

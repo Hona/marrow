@@ -57,6 +57,14 @@ priv fn copy_block(
         }
         stage_block_prop_links(mut b, seq, prop_hashes.view_of())
     }
+    if view.block_base(raw, block_idx) is .Some(be) {
+        let of_id: str = if be.of_len > 0u32 {
+            pool_text(view, raw, be.of_off, be.of_len)
+        } else {
+            ""
+        }
+        stage_block_base(mut b, seq, be.kind, be.flags, of_id)
+    }
 }
 
 priv fn copy_multi_box_shapes(raw: [u8], kept_blocks: Map<u32, u64>, mut b: ContentPackBuilder) {

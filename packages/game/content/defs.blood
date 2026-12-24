@@ -103,6 +103,38 @@ pub const STATE_ACTIVE: u16 = 1u16 << 7u16
 /// `BlockDef.state_bits`: block carries a 6-way `facing` state property (`DOWN..EAST`).
 pub const STATE_FACING_6: u16 = 1u16 << 8u16
 
+/// `MBLB` block-base kind: default standalone `MarrowBlock` (never stored in `MBLB`).
+pub const BLOCK_BASE_NONE: u8 = 0u8
+/// `MBLB` block-base kind: vanilla `StairBlock` (requires a valid `of` block ID).
+pub const BLOCK_BASE_STAIRS: u8 = 1u8
+/// `MBLB` block-base kind: vanilla `SlabBlock`.
+pub const BLOCK_BASE_SLAB: u8 = 2u8
+/// `MBLB` block-base kind: vanilla `WallBlock`.
+pub const BLOCK_BASE_WALL: u8 = 3u8
+/// `MBLB` block-base kind: vanilla `FenceBlock`.
+pub const BLOCK_BASE_FENCE: u8 = 4u8
+/// `MBLB` block-base kind: vanilla `FenceGateBlock`.
+pub const BLOCK_BASE_FENCE_GATE: u8 = 5u8
+/// `MBLB` block-base kind: vanilla `IronBarsBlock` (glass pane or bars).
+pub const BLOCK_BASE_PANE: u8 = 6u8
+/// `MBLB` block-base kind: vanilla `DoorBlock`.
+pub const BLOCK_BASE_DOOR: u8 = 7u8
+/// `MBLB` block-base kind: vanilla `TrapDoorBlock`.
+pub const BLOCK_BASE_TRAPDOOR: u8 = 8u8
+/// `MBLB` block-base kind: vanilla `ButtonBlock`.
+pub const BLOCK_BASE_BUTTON: u8 = 9u8
+/// `MBLB` block-base kind: vanilla `PressurePlateBlock`.
+pub const BLOCK_BASE_PRESSURE_PLATE: u8 = 10u8
+/// `MBLB` block-base kind: vanilla `RotatedPillarBlock`.
+pub const BLOCK_BASE_PILLAR: u8 = 11u8
+/// Highest valid `MBLB` block-base kind ID.
+pub const BLOCK_BASE_MAX: u8 = 11u8
+
+/// `MBLB` block-base flag: omit this block from synthesized default `minecraft:*` tags for its kind.
+pub const BLOCK_BASE_FLAG_NO_DEFAULT_TAGS: u8 = 1u8 << 0u8
+/// Bitmask of all defined `MBLB` block-base flags.
+pub const BLOCK_BASE_FLAGS_MASK: u8 = BLOCK_BASE_FLAG_NO_DEFAULT_TAGS
+
 // ---------------------------------------------------------------------------
 // Item constants
 // ---------------------------------------------------------------------------
@@ -361,6 +393,143 @@ pub struct BlockDef {
     pub loot_table_id: u32
     /// Map color in `0xAARRGGBB` or `0xRRGGBBAA` pack convention.
     pub map_color: u32
+}
+
+/// Optional vanilla Minecraft block behaviour class backing a `BlockDef`.
+///
+/// Stored in the additive trailing `MBLB` subtable of `MCNT` v1 so existing `BlockDef`
+/// records (`48` bytes) and older `.clot` packs remain unchanged.
+@derive(Eq)
+pub enum BlockBase {
+    /// Default standalone `MarrowBlock` with custom `state_bits` and box shapes.
+    None
+    /// Vanilla `StairBlock` referencing a non-stair base block ID (`"ns:path"`).
+    Stairs {
+        /// Base block identifier (`"ns:path"`), present in this pack or in `minecraft:`.
+        of: str
+    }
+    /// Vanilla `SlabBlock` (bottom, top, double, waterloggable).
+    Slab
+    /// Vanilla `WallBlock` (auto-connecting post, low, and tall sides, waterloggable).
+    Wall
+    /// Vanilla `FenceBlock` (auto-connecting four-way fence, waterloggable).
+    Fence
+    /// Vanilla `FenceGateBlock` (openable, redstone-powered gate).
+    FenceGate
+    /// Vanilla `IronBarsBlock` (auto-connecting thin pane or bars, waterloggable).
+    Pane
+    /// Vanilla `DoorBlock` (two-block tall, hinged, openable door).
+    Door
+    /// Vanilla `TrapDoorBlock` (top or bottom, openable, waterloggable).
+    Trapdoor
+    /// Vanilla `ButtonBlock` (floor, wall, or ceiling momentary redstone button).
+    Button
+    /// Vanilla `PressurePlateBlock` (entity-activated redstone pressure plate).
+    PressurePlate
+    /// Vanilla `RotatedPillarBlock` (three-axis `x`/`y`/`z` orientable pillar).
+    Pillar
+}
+
+/// Constructs a `BlockBase.Stairs` referencing `of` (`"ns:path"`).
+pub fn BlockBase.stairs(of: str) -> BlockBase {
+    .Stairs { of: of.clone() }
+}
+
+/// Returns the canonical `MBLB` wire kind byte (`BLOCK_BASE_*`) for `base`.
+pub fn BlockBase.kind(base: BlockBase) -> u8 {
+    match base {
+        .None => BLOCK_BASE_NONE,
+        .Stairs { .. } => BLOCK_BASE_STAIRS,
+        .Slab => BLOCK_BASE_SLAB,
+        .Wall => BLOCK_BASE_WALL,
+        .Fence => BLOCK_BASE_FENCE,
+        .FenceGate => BLOCK_BASE_FENCE_GATE,
+        .Pane => BLOCK_BASE_PANE,
+        .Door => BLOCK_BASE_DOOR,
+        .Trapdoor => BLOCK_BASE_TRAPDOOR,
+        .Button => BLOCK_BASE_BUTTON,
+        .PressurePlate => BLOCK_BASE_PRESSURE_PLATE,
+        .Pillar => BLOCK_BASE_PILLAR,
+    }
+}
+
+/// Returns the `of` base block identifier for `BlockBase.Stairs`, or `""` for all other kinds.
+pub fn BlockBase.of_id(base: BlockBase) -> str {
+    match base {
+        .Stairs { of } => of.clone(),
+        _ => "",
+    }
+}
+
+/// Pairs a `BlockDef` with an optional vanilla `BlockBase` and `BLOCK_BASE_FLAG_*` options.
+pub struct BlockWithBase {
+    /// Core 48-byte `BlockDef` record (must have `state_bits == 0` when `base` is not `.None`).
+    pub def: BlockDef
+    /// Vanilla block behaviour class to instantiate on the host.
+    pub base: BlockBase
+    /// Bitmask of `BLOCK_BASE_FLAG_*` options.
+    pub base_flags: u8
+}
+
+/// Attaches a vanilla `BlockBase` to `def` with default `minecraft:*` tag membership enabled.
+pub fn BlockDef.with_base(def: BlockDef, move base: BlockBase) -> BlockWithBase {
+    BlockWithBase {
+        def: def
+        base: move base
+        base_flags: 0u8
+    }
+}
+
+/// Opts this block out of automatically joining the default `minecraft:*` tags for its `BlockBase`.
+pub fn BlockWithBase.without_default_tags(move spec: BlockWithBase) -> BlockWithBase {
+    spec.base_flags = spec.base_flags | BLOCK_BASE_FLAG_NO_DEFAULT_TAGS
+    move spec
+}
+
+/// Decoded sparse `MBLB` block-base record pointing into an `MCNT` UTF-8 string pool.
+@derive(Copy, Eq)
+pub struct BlockBaseEntry {
+    /// Vanilla base kind (`BLOCK_BASE_STAIRS..=BLOCK_BASE_PILLAR`).
+    pub kind: u8
+    /// Behaviour flags (`BLOCK_BASE_FLAG_*`).
+    pub flags: u8
+    /// Byte offset of the `Stairs` `of` `"ns:path"` identifier in the string pool (`0` otherwise).
+    pub of_off: u32
+    /// Byte length of the `Stairs` `of` `"ns:path"` identifier in the string pool (`0` otherwise).
+    pub of_len: u32
+}
+
+/// Returns `true` when `BLOCK_BASE_FLAG_NO_DEFAULT_TAGS` is set on `entry`.
+pub fn BlockBaseEntry.no_default_tags(entry: BlockBaseEntry) -> bool {
+    (entry.flags & BLOCK_BASE_FLAG_NO_DEFAULT_TAGS) != 0u8
+}
+
+priv fn is_mc_ns_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+}
+
+/// Returns `true` when `full_id` is a valid lowercase Minecraft `"namespace:path"` identifier.
+pub fn is_valid_block_id(full_id: [u8]) -> bool {
+    let n: u64 = full_id.len()
+    let colon: u64 = 0u64
+    while colon < n && full_id[colon] != ':' {
+        if !is_mc_ns_byte(full_id[colon]) {
+            return false
+        }
+        colon += 1u64
+    }
+    if colon == 0u64 || colon + 1u64 >= n {
+        return false
+    }
+    let i: u64 = colon + 1u64
+    while i < n {
+        let c: u8 = full_id[i]
+        if !is_mc_ns_byte(c) && c != '/' {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 /// Compact axis-aligned block shape in Minecraft `0..=16` pixel units (1/16 block per unit).

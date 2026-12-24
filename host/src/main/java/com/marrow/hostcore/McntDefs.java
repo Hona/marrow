@@ -40,9 +40,64 @@ public final class McntDefs {
     public static final int STATE_WATERLOGGED = 1 << 6;
     public static final int STATE_ACTIVE = 1 << 7;
     public static final int STATE_FACING_6 = 1 << 8;
+    /** Table directory index for {@code FluidDef} records (2); its {@code +12} slot points to {@code MBLB}. */
+    public static final int TBL_FLUID = 2;
+    /** {@code MCNT} header flag indicating an optional trailing {@code MBLB} vanilla block-base table. */
+    public static final int MCNT_FLAG_BLOCK_BASES = 1 << 4;
+    /** Little-endian {@code "MBLB"} magic word ({@code 0x424C424D}). */
+    public static final int MBLB_MAGIC = 0x424C424D;
+    /** {@code MBLB} format version ({@code 1}). */
+    public static final int MBLB_VERSION = 1;
+    /** Fixed {@code MBLB} header size in bytes ({@code 16}). */
+    public static final int MBLB_HEADER_BYTES = 16;
+    /** Fixed {@code MBLB} record stride in bytes ({@code 16}). */
+    public static final int STRIDE_BLOCK_BASE = 16;
+    /** Byte offset of the {@code MBLB} extension offset field inside {@code MCNT} ({@code 0x6C}). */
+    public static final int MCNT_MBLB_DIR_EXT_OFF =
+        ItemDef88.MCNT_HEADER_BYTES + TBL_FLUID * ItemDef88.MCNT_DIR_ENTRY_BYTES + 12;
+
+    /** {@code MBLB} vanilla block-base kind IDs matching {@code packages/game/content/defs.blood}. */
+    public static final int BLOCK_BASE_NONE = 0;
+    public static final int BLOCK_BASE_STAIRS = 1;
+    public static final int BLOCK_BASE_SLAB = 2;
+    public static final int BLOCK_BASE_WALL = 3;
+    public static final int BLOCK_BASE_FENCE = 4;
+    public static final int BLOCK_BASE_FENCE_GATE = 5;
+    public static final int BLOCK_BASE_PANE = 6;
+    public static final int BLOCK_BASE_DOOR = 7;
+    public static final int BLOCK_BASE_TRAPDOOR = 8;
+    public static final int BLOCK_BASE_BUTTON = 9;
+    public static final int BLOCK_BASE_PRESSURE_PLATE = 10;
+    public static final int BLOCK_BASE_PILLAR = 11;
+    public static final int BLOCK_BASE_MAX = 11;
+    /** {@code MBLB} flag omitting a block from synthesized default {@code minecraft:*} tags. */
+    public static final int BLOCK_BASE_FLAG_NO_DEFAULT_TAGS = 1 << 0;
+    /** Bitmask of all defined {@code MBLB} flags. */
+    public static final int BLOCK_BASE_FLAGS_MASK = BLOCK_BASE_FLAG_NO_DEFAULT_TAGS;
+
     private static final int MAX_BLOCKS = 1_000_000;
 
-    /** Decoded 48-byte {@code MCNT} {@code TBL_BLOCK} record matching {@code content/codec.blood}. */
+    /** Optional vanilla block behaviour attached to a {@link BlockDef} via trailing {@code MBLB}. */
+    public record BlockBase(int kind, int flags, String of) {
+        /** Default standalone {@code MarrowBlock} (no {@code MBLB} entry). */
+        public static final BlockBase NONE = new BlockBase(BLOCK_BASE_NONE, 0, "");
+
+        public BlockBase {
+            of = of == null ? "" : of;
+        }
+
+        /** Returns {@code true} when this block uses the default standalone {@code MarrowBlock}. */
+        public boolean isNone() {
+            return kind == BLOCK_BASE_NONE;
+        }
+
+        /** Returns {@code true} when the mod opted out of default {@code minecraft:*} tags. */
+        public boolean noDefaultTags() {
+            return (flags & BLOCK_BASE_FLAG_NO_DEFAULT_TAGS) != 0;
+        }
+    }
+
+    /** Decoded 48-byte {@code MCNT} {@code TBL_BLOCK} record plus optional {@code MBLB} {@link BlockBase}. */
     public record BlockDef(
         int defId,
         String id,
@@ -57,12 +112,51 @@ public final class McntDefs {
         int flags,
         int modelId,
         int lootTableId,
-        int mapColor
-    ) {}
+        int mapColor,
+        BlockBase base
+    ) {
+        public BlockDef {
+            base = base == null ? BlockBase.NONE : base;
+        }
+
+        public BlockDef(
+            int defId,
+            String id,
+            long idHash,
+            float hardness,
+            float blastRes,
+            int lightLevel,
+            int minToolTier,
+            int renderLayer,
+            int toolKindMask,
+            int stateBits,
+            int flags,
+            int modelId,
+            int lootTableId,
+            int mapColor
+        ) {
+            this(defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
+                renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor, BlockBase.NONE);
+        }
+
+        /** Returns {@code true} when the block is axe-effective and not pickaxe-effective (wood-like). */
+        public boolean isWoodLike() {
+            return (toolKindMask & TOOL_AXE) != 0 && (toolKindMask & TOOL_PICKAXE) == 0;
+        }
+
+        BlockDef withBase(BlockBase newBase) {
+            return new BlockDef(
+                defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
+                renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor, newBase
+            );
+        }
+    }
 
     /**
-     * Decodes {@code TBL_BLOCK} records from a raw {@code MCNT} v1 section, assigning
-     * {@code defId = baseDefIndex + i}. Rejects malformed headers, strides, or bounds.
+     * Decodes {@code TBL_BLOCK} records and any optional trailing {@code MBLB} block-base table
+     * from a raw {@code MCNT} v1 section, assigning {@code defId = baseDefIndex + i}. Rejects
+     * malformed headers, strides, bounds, unknown base kinds/flags, invalid/missing/self
+     * {@code Stairs} targets, and non-zero {@code stateBits} on vanilla-base blocks.
      */
     public static BlockDef[] decodeBlocksFromMcnt(byte[] mcnt, int baseDefIndex) {
         if (baseDefIndex < 0) {
@@ -74,6 +168,7 @@ public final class McntDefs {
         if (Xxh64.le32(mcnt, 0) != ItemDef88.MCNT_MAGIC) {
             throw new IllegalArgumentException("bad MCNT magic");
         }
+        int hdrFlags = Xxh64.le32(mcnt, 8);
         long total = Xxh64.le64(mcnt, 16);
         if (total < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || total > mcnt.length) {
             throw new IllegalArgumentException("bad MCNT total length: " + total);
@@ -90,11 +185,18 @@ public final class McntDefs {
         long blkOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, dirBase));
         long blkCnt = Integer.toUnsignedLong(Xxh64.le32(mcnt, dirBase + 4));
         int stride = Xxh64.le32(mcnt, dirBase + 8);
+        java.nio.charset.CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT);
         if (blkCnt == 0L) {
             if (stride != 0 && stride != STRIDE_BLOCK) {
                 throw new IllegalArgumentException("bad TBL_BLOCK stride: " + stride);
             }
-            return new BlockDef[0];
+            BlockDef[] empty = new BlockDef[0];
+            if ((hdrFlags & MCNT_FLAG_BLOCK_BASES) != 0) {
+                applyBlockBases(mcnt, total, poolOff, poolLen, empty, decoder);
+            }
+            return empty;
         }
         if (stride != STRIDE_BLOCK || blkCnt > MAX_BLOCKS || blkCnt > Integer.MAX_VALUE - baseDefIndex) {
             throw new IllegalArgumentException("bad TBL_BLOCK stride/count: " + stride + "/" + blkCnt);
@@ -106,9 +208,6 @@ public final class McntDefs {
         int count = (int) blkCnt;
         int base = (int) blkOff;
         int po = (int) poolOff;
-        java.nio.charset.CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
-            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT);
         BlockDef[] out = new BlockDef[count];
         for (int i = 0; i < count; i++) {
             int at = base + i * STRIDE_BLOCK;
@@ -139,7 +238,133 @@ public final class McntDefs {
                 renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor
             );
         }
+        if ((hdrFlags & MCNT_FLAG_BLOCK_BASES) != 0) {
+            applyBlockBases(mcnt, total, poolOff, poolLen, out, decoder);
+        }
         return out;
+    }
+
+    private static void applyBlockBases(
+        byte[] mcnt,
+        long total,
+        long poolOff,
+        long poolLen,
+        BlockDef[] blocks,
+        java.nio.charset.CharsetDecoder decoder
+    ) {
+        long maxEnd = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        if (poolLen > 0L && poolOff + poolLen > maxEnd) {
+            maxEnd = poolOff + poolLen;
+        }
+        for (int t = 0; t < ItemDef88.MCNT_TABLE_COUNT; t++) {
+            int db = ItemDef88.MCNT_HEADER_BYTES + t * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+            long tOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, db));
+            long tCnt = Integer.toUnsignedLong(Xxh64.le32(mcnt, db + 4));
+            long tStr = Integer.toUnsignedLong(Xxh64.le32(mcnt, db + 8));
+            if (tCnt > 0L && tStr > 0L && tOff <= total && tCnt <= (total - tOff) / tStr) {
+                long end = tOff + tCnt * tStr;
+                if (end > maxEnd) {
+                    maxEnd = end;
+                }
+            }
+        }
+        long extOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, MCNT_MBLB_DIR_EXT_OFF));
+        if (extOff < maxEnd || (extOff & 7L) != 0L || extOff > total || MBLB_HEADER_BYTES > total - extOff) {
+            throw new IllegalArgumentException("MBLB table offset out of bounds or unaligned: " + extOff);
+        }
+        int eo = (int) extOff;
+        if (Xxh64.le32(mcnt, eo) != MBLB_MAGIC) {
+            throw new IllegalArgumentException("bad MBLB magic");
+        }
+        long entryCount = Integer.toUnsignedLong(Xxh64.le32(mcnt, eo + 4));
+        int stride = Xxh64.le32(mcnt, eo + 8);
+        int version = Xxh64.le32(mcnt, eo + 12);
+        if (stride != STRIDE_BLOCK_BASE) {
+            throw new IllegalArgumentException("bad MBLB stride: " + stride);
+        }
+        if (version != MBLB_VERSION) {
+            throw new IllegalArgumentException("unsupported MBLB version: " + version);
+        }
+        long rem = total - extOff - MBLB_HEADER_BYTES;
+        if (entryCount > blocks.length || entryCount > rem / STRIDE_BLOCK_BASE) {
+            throw new IllegalArgumentException("MBLB entry count out of bounds: " + entryCount);
+        }
+        int entriesOff = eo + MBLB_HEADER_BYTES;
+        int po = (int) poolOff;
+        int prevIdx = -1;
+        boolean hasStairs = false;
+        for (int i = 0; i < (int) entryCount; i++) {
+            int rec = entriesOff + i * STRIDE_BLOCK_BASE;
+            long blkIdxL = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec));
+            if (blkIdxL >= blocks.length || (int) blkIdxL <= prevIdx) {
+                throw new IllegalArgumentException("MBLB block_idx out of bounds or unsorted: " + blkIdxL);
+            }
+            int blkIdx = (int) blkIdxL;
+            int kind = mcnt[rec + 4] & 0xFF;
+            int flags = mcnt[rec + 5] & 0xFF;
+            int reserved = (mcnt[rec + 6] & 0xFF) | ((mcnt[rec + 7] & 0xFF) << 8);
+            long ofOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec + 8));
+            long ofLen = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec + 12));
+            if (kind < BLOCK_BASE_STAIRS || kind > BLOCK_BASE_MAX) {
+                throw new IllegalArgumentException("unknown MBLB block base kind: " + kind);
+            }
+            if ((flags & ~BLOCK_BASE_FLAGS_MASK) != 0) {
+                throw new IllegalArgumentException("unknown MBLB block base flags: 0x" + Integer.toHexString(flags));
+            }
+            if (reserved != 0) {
+                throw new IllegalArgumentException("non-zero MBLB reserved field: " + reserved);
+            }
+            BlockDef bd = blocks[blkIdx];
+            if (bd.stateBits() != 0) {
+                throw new IllegalArgumentException(
+                    "block '" + bd.id() + "' cannot combine vanilla block base " + kind
+                        + " with custom stateBits=0x" + Integer.toHexString(bd.stateBits()));
+            }
+            String of = "";
+            if (kind == BLOCK_BASE_STAIRS) {
+                if (ofLen == 0L || ofOff > poolLen || ofLen > poolLen - ofOff) {
+                    throw new IllegalArgumentException("MBLB stairs '" + bd.id() + "' has missing or out-of-bounds 'of' block");
+                }
+                try {
+                    of = decoder.reset().decode(java.nio.ByteBuffer.wrap(mcnt, po + (int) ofOff, (int) ofLen)).toString();
+                } catch (java.nio.charset.CharacterCodingException e) {
+                    throw new IllegalArgumentException("MBLB stairs '" + bd.id() + "' has invalid UTF-8 'of' block", e);
+                }
+                if (!isValidChannelId(of)) {
+                    throw new IllegalArgumentException("MBLB stairs '" + bd.id() + "' has invalid 'of' block ID: " + of);
+                }
+                if (of.equals(bd.id())) {
+                    throw new IllegalArgumentException("MBLB stairs '" + bd.id() + "' cannot reference itself");
+                }
+                hasStairs = true;
+            } else if (ofOff != 0L || ofLen != 0L) {
+                throw new IllegalArgumentException("MBLB non-stairs block '" + bd.id() + "' must not specify 'of'");
+            }
+            blocks[blkIdx] = bd.withBase(new BlockBase(kind, flags, of));
+            prevIdx = blkIdx;
+        }
+        if (hasStairs) {
+            java.util.HashMap<String, BlockDef> byId = new java.util.HashMap<>(Math.max(16, blocks.length * 2));
+            for (BlockDef bd : blocks) {
+                if (!bd.id().isEmpty()) {
+                    byId.put(bd.id(), bd);
+                }
+            }
+            for (BlockDef bd : blocks) {
+                if (bd.base().kind() == BLOCK_BASE_STAIRS) {
+                    String of = bd.base().of();
+                    if (!of.startsWith("minecraft:")) {
+                        BlockDef target = byId.get(of);
+                        if (target == null) {
+                            throw new IllegalArgumentException("MBLB stairs '" + bd.id() + "' references missing block '" + of + "'");
+                        }
+                        if (target.base().kind() == BLOCK_BASE_STAIRS) {
+                            throw new IllegalArgumentException("MBLB stairs '" + bd.id() + "' cannot reference stairs block '" + of + "'");
+                        }
+                    }
+                }
+            }
+        }
     }
     public static final String FIELD_DEF_ID = "marrowDefId";
     public static final String CHANNEL_MARROW_RAW = "marrow:raw";

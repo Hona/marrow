@@ -146,6 +146,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final long TRANSIENT_ENTITY_GEN = 0x8000_0000L;
     private static final long GENERIC_DAMAGE_HASH = Xxh64.hash("minecraft:generic");
 
+    private final ConcurrentHashMap<Integer, Block> registeredBlocksByDefId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, EntityType<MarrowEntity>> registeredEntitiesByDefId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<EntityType<?>, McntDefs.EntityDef> registeredEntityDefsByType = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<EntityType<?>, AttributeSupplier> entityAttributes = new ConcurrentHashMap<>();
@@ -213,10 +214,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public void install() {
         runtime.setBlockDefIdResolver(obj -> {
-            if (obj instanceof MarrowBlock mb) {
+            if (obj instanceof MarrowBlockBases.MarrowBlockRef mb) {
                 return mb.wireDefId();
             }
-            if (obj instanceof BlockState bs && bs.getBlock() instanceof MarrowBlock mb) {
+            if (obj instanceof BlockState bs && bs.getBlock() instanceof MarrowBlockBases.MarrowBlockRef mb) {
                 return mb.wireDefId();
             }
             return 0;
@@ -850,7 +851,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 if (lvl == null) {
                     yield false;
                 }
-                lvl.setBlock(new net.minecraft.core.BlockPos(x, y, z), Block.stateById(stateId), 3, 512);
+                BlockState targetState;
+                if ((stateId & HostCoreRuntime.MOD_BLOCK_STATE_BIT) != 0) {
+                    Block modBlk = registeredBlocksByDefId.get(stateId & HostCoreRuntime.MOD_BLOCK_STATE_MASK);
+                    if (modBlk == null) {
+                        yield false;
+                    }
+                    targetState = modBlk.defaultBlockState();
+                } else {
+                    targetState = Block.stateById(stateId);
+                }
+                lvl.setBlock(new net.minecraft.core.BlockPos(x, y, z), targetState, 3, 512);
                 yield true;
             }
             case HostAbi.CMD_ENTITY_SPAWN -> {
@@ -1080,6 +1091,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     ) {
         ResourceKey<Block> key = ResourceKey.create(Registries.BLOCK, Identifier.parse(id));
         MarrowBlock block = new MarrowBlock(defId, stateBits, props.setId(key), signalSource, outline, collision, runtime);
+        return registerBlockInstance(defId, key, block);
+    }
+
+    private <T extends Block> T registerBlockInstance(int defId, ResourceKey<Block> key, T block) {
         Registry.register(BuiltInRegistries.BLOCK, key, block);
         for (BlockState state : block.getStateDefinition().getPossibleStates()) {
             if (Block.BLOCK_STATE_REGISTRY.getId(state) == -1) {
@@ -1087,7 +1102,34 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             state.initCache();
         }
+        registeredBlocksByDefId.put(defId, block);
         return block;
+    }
+
+    private static BlockBehaviour.Properties buildBlockProperties(McntDefs.BlockDef bd) {
+        float hardness = Float.isFinite(bd.hardness()) ? bd.hardness() : 1.5f;
+        float blastRes = Float.isFinite(bd.blastRes()) && bd.blastRes() >= 0.0f ? bd.blastRes() : Math.max(0.0f, hardness);
+        BlockBehaviour.Properties props = BlockBehaviour.Properties.of().strength(hardness, blastRes);
+        int light = Math.clamp(bd.lightLevel(), 0, 15);
+        if (light > 0) {
+            if (bd.base().isNone() && (bd.stateBits() & McntDefs.STATE_LIT) != 0) {
+                props.lightLevel(state -> state.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.LIT) ? light : 0);
+            } else {
+                props.lightLevel(state -> light);
+            }
+        }
+        if ((bd.flags() & McntDefs.BLK_REQUIRES_TOOL) != 0) {
+            props.requiresCorrectToolForDrops();
+        }
+        if ((bd.flags() & McntDefs.BLK_OPAQUE) == 0
+            || bd.renderLayer() != McntDefs.RENDER_SOLID
+            || (bd.flags() & McntDefs.BLK_SUB_BOX_SHAPE) != 0) {
+            props.noOcclusion();
+        }
+        if (!bd.base().isNone()) {
+            MarrowBlockBases.applyBaseProperties(bd.base().kind(), props);
+        }
+        return props;
     }
 
     /** Registers a typed {@link MarrowItem}. */
@@ -1128,42 +1170,60 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         java.util.HashMap<String, Block> byId = new java.util.HashMap<>(Math.max(16, blocks.length * 2));
         java.util.HashMap<Integer, Block> byDefId = new java.util.HashMap<>(Math.max(16, blocks.length * 2));
         int registered = 0;
-        for (McntDefs.BlockDef bd : blocks) {
-            Identifier parsed = Identifier.tryParse(bd.id());
-            if (parsed == null) {
-                runtime.diagnostics().warn("MCNT_BLOCK_ID", "Skipping invalid block ID: " + bd.id());
-                continue;
-            }
-            if (BuiltInRegistries.BLOCK.containsKey(parsed)) {
-                Block existing = BuiltInRegistries.BLOCK.getValue(parsed);
-                byId.put(bd.id(), existing);
-                byDefId.put(bd.defId(), existing);
-                continue;
-            }
-            float hardness = Float.isFinite(bd.hardness()) ? bd.hardness() : 1.5f;
-            float blastRes = Float.isFinite(bd.blastRes()) && bd.blastRes() >= 0.0f ? bd.blastRes() : Math.max(0.0f, hardness);
-            BlockBehaviour.Properties props = BlockBehaviour.Properties.of().strength(hardness, blastRes);
-            int light = Math.clamp(bd.lightLevel(), 0, 15);
-            if (light > 0) {
-                if ((bd.stateBits() & McntDefs.STATE_LIT) != 0) {
-                    props.lightLevel(state -> state.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.LIT) ? light : 0);
-                } else {
-                    props.lightLevel(state -> light);
+        // Register non-stair blocks first so Stairs.of resolves regardless of declaration order.
+        for (int pass = 0; pass < 2; pass++) {
+            boolean stairsPass = pass == 1;
+            for (McntDefs.BlockDef bd : blocks) {
+                boolean isStairs = bd.base().kind() == McntDefs.BLOCK_BASE_STAIRS;
+                if (isStairs != stairsPass) {
+                    continue;
                 }
+                Identifier parsed = Identifier.tryParse(bd.id());
+                if (parsed == null) {
+                    runtime.diagnostics().warn("MCNT_BLOCK_ID", "Skipping invalid block ID: " + bd.id());
+                    continue;
+                }
+                if (BuiltInRegistries.BLOCK.containsKey(parsed)) {
+                    Block existing = BuiltInRegistries.BLOCK.getValue(parsed);
+                    byId.put(bd.id(), existing);
+                    byDefId.put(bd.defId(), existing);
+                    registeredBlocksByDefId.put(bd.defId(), existing);
+                    continue;
+                }
+                BlockBehaviour.Properties props = buildBlockProperties(bd);
+                Block blk;
+                if (bd.base().isNone()) {
+                    boolean signalSource = (bd.flags() & McntDefs.BLK_EMITS_REDSTONE) != 0;
+                    blk = registerBlock(bd.defId(), bd.stateBits(), bd.id(), props, signalSource, Shapes.block(), Shapes.block());
+                } else {
+                    BlockState stairBase = null;
+                    if (isStairs) {
+                        String of = bd.base().of();
+                        if (of.equals(bd.id())) {
+                            throw new IllegalStateException("Stairs block '" + bd.id() + "' cannot reference itself");
+                        }
+                        Block target = byId.get(of);
+                        if (target == null) {
+                            Identifier ofId = Identifier.tryParse(of);
+                            if (ofId != null && BuiltInRegistries.BLOCK.containsKey(ofId)) {
+                                target = BuiltInRegistries.BLOCK.getValue(ofId);
+                            }
+                        }
+                        if (target == null) {
+                            throw new IllegalStateException("Stairs block '" + bd.id() + "' references missing base block '" + of + "'");
+                        }
+                        if (target instanceof net.minecraft.world.level.block.StairBlock) {
+                            throw new IllegalStateException("Stairs block '" + bd.id() + "' cannot reference stairs block '" + of + "'");
+                        }
+                        stairBase = target.defaultBlockState();
+                    }
+                    ResourceKey<Block> key = ResourceKey.create(Registries.BLOCK, parsed);
+                    blk = registerBlockInstance(bd.defId(), key, MarrowBlockBases.create(bd, props.setId(key), stairBase, runtime));
+                }
+                byId.put(bd.id(), blk);
+                byDefId.put(bd.defId(), blk);
+                registered++;
             }
-            if ((bd.flags() & McntDefs.BLK_REQUIRES_TOOL) != 0) {
-                props.requiresCorrectToolForDrops();
-            }
-            if ((bd.flags() & McntDefs.BLK_OPAQUE) == 0
-                || bd.renderLayer() != McntDefs.RENDER_SOLID
-                || (bd.flags() & McntDefs.BLK_SUB_BOX_SHAPE) != 0) {
-                props.noOcclusion();
-            }
-            boolean signalSource = (bd.flags() & McntDefs.BLK_EMITS_REDSTONE) != 0;
-            MarrowBlock blk = registerBlock(bd.defId(), bd.stateBits(), bd.id(), props, signalSource, Shapes.block(), Shapes.block());
-            byId.put(bd.id(), blk);
-            byDefId.put(bd.defId(), blk);
-            registered++;
         }
         for (ItemDef88 it : items) {
             Identifier parsed = Identifier.tryParse(it.id);
@@ -1193,7 +1253,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (paired == null && it.category == ItemDef88.ITEM_BLOCK_ITEM) {
                 paired = byDefId.get(it.blockId);
             }
-            if (paired != null) {
+            if (paired instanceof net.minecraft.world.level.block.DoorBlock) {
+                ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, parsed);
+                net.minecraft.world.item.DoubleHighBlockItem doorItem =
+                    new net.minecraft.world.item.DoubleHighBlockItem(paired, props.setId(key).useBlockDescriptionPrefix());
+                net.minecraft.world.item.DoubleHighBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, doorItem);
+                reg.registerBlocks(Item.BY_BLOCK, reg);
+            } else if (paired != null) {
                 registerBlockItem(it.defId, it.id, paired, props);
             } else {
                 registerItem(it.defId, it.id, props);

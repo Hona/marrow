@@ -37,7 +37,7 @@ import net.minecraft.world.phys.shapes.VoxelShape;
  * <p>Compiled directly against unobfuscated {@code 26.4.1} on JDK 25: zero runtime bytecode
  * emission, zero {@code MVMAP}, and zero reflection.
  */
-public final class MarrowBlock extends Block implements WorldlyContainerHolder {
+public final class MarrowBlock extends Block implements WorldlyContainerHolder, MarrowBlockBases.MarrowBlockRef {
     /** Custom {@code active} boolean property backing {@link McntDefs#STATE_ACTIVE}. */
     public static final BooleanProperty ACTIVE = BooleanProperty.create("active");
     /** Custom {@code tier} integer property ({@code 0..3}) backing {@link McntDefs#STATE_TIER}. */
