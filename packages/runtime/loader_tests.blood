@@ -665,7 +665,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 276u32
+        assert total_ops == 283u32
 
         // Contiguous Data opcodes through OP_DATA_REGISTRY_IDS (0x0A06) and bounds check at 0x0A07.
         let data_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_DATA)
@@ -708,7 +708,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOOK_EDITOR) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, 0x0539u32) == 0u64
 
-        // Contiguous WorldRead opcodes through OP_WR_LOADED_CHUNKS (0x0734) and bounds check at 0x0735.
+        // Contiguous WorldRead opcodes through OP_WR_TERRAIN_SAMPLE_REQ (0x073B) and bounds check at 0x073C.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_SELECTED_SLOT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_XP) == wr_bit
@@ -746,7 +746,14 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_CHUNK_SNAPSHOT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_CHUNK_EVENTS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_LOADED_CHUNKS) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0735u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_SAVED_REGIONS_REQ) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_SAVED_REGION_MASK_REQ) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_SAVED_CHUNK_REQ) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_WORLD_QUERY_CANCEL) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_WORLD_QUERY_POLL) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_WORLD_QUERY_TAKE) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_TERRAIN_SAMPLE_REQ) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x073Cu32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_ENTITY_SET_VELOCITY (0x0820) and bounds check at 0x0821.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)

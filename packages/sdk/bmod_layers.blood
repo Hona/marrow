@@ -4304,6 +4304,165 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
     fn loaded_chunks(dim: i32, offset: u32, mut out: [ChunkCoord]) -> u32 {
         bmod_call_loaded_chunks(ctx, dim, offset, mut out)
     }
+    fn saved_regions_req(dim: i32) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return 0u64
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_i32_le(mut req, 0u64, dim)
+        bmod_call_u64(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_SAVED_REGIONS_REQ, req)
+    }
+    fn saved_region_mask_req(dim: i32, rx: i32, rz: i32) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return 0u64
+        }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, rx)
+        wire.put_i32_le(mut req, 8u64, rz)
+        bmod_call_u64(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_SAVED_REGION_MASK_REQ, req)
+    }
+    fn saved_chunk_req(dim: i32, cx: i32, cz: i32, min_status: u8, flags: u32, priority: u32) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || (flags & (~SAVED_FLAG_VALID_MASK)) != 0u32 {
+            return 0u64
+        }
+        let req: [u8; 24] = [0u8; 24]
+        if !encode_saved_chunk_req(mut req, dim, cx, cz, min_status, flags, priority) {
+            return 0u64
+        }
+        bmod_call_u64(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_SAVED_CHUNK_REQ, req)
+    }
+    fn world_query_cancel(id: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, id)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_WORLD_QUERY_CANCEL, req)
+    }
+    fn world_query_poll(mut out: [WorldQueryDone]) -> u32 {
+        bmod_call_world_query_poll(ctx, mut out)
+    }
+    fn world_query_take(id: u64, mut out: [u8]) -> i64 {
+        bmod_call_world_query_take(ctx, id, mut out)
+    }
+    fn terrain_sample_req(req: TerrainSampleReq) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || !terrain_sample_req_is_valid(req) {
+            return 0u64
+        }
+        let buf: [u8; 24] = [0u8; 24]
+        if !encode_terrain_sample_req(mut buf, req) {
+            return 0u64
+        }
+        bmod_call_u64(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_TERRAIN_SAMPLE_REQ, buf)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_decode_world_query_poll(src: [u8], max_out: u64, mut out: [WorldQueryDone]) -> u32 {
+    let .Some(raw_count) = decode_u32_resp(src) else { return 0u32 }
+    let count: u64 = raw_count.to_u64()
+    let lim: u64 = if max_out < out.len() { max_out } else { out.len() }
+    let avail: u64 = if src.len() >= 4u64 { (src.len() - 4u64) / WORLD_QUERY_DONE_WIRE_BYTES } else { 0u64 }
+    if count > lim || count > avail {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = 4u64 + i * WORLD_QUERY_DONE_WIRE_BYTES
+        let .Some(d) = decode_world_query_done(src[off..(off + WORLD_QUERY_DONE_WIRE_BYTES)]) else {
+            return 0u32
+        }
+        out[i] = d
+        i += 1u64
+    }
+    count.to_u32()
+}
+
+priv fn bmod_call_world_query_poll(ctx: VtableCallCtx, mut out: [WorldQueryDone]) -> u32 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || out.len() == 0u64 {
+        return 0u32
+    }
+    let want: u64 = if out.len() > WQ_POLL_MAX_BATCH { WQ_POLL_MAX_BATCH } else { out.len() }
+    let req: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut req, 0u64, want.to_u32())
+    let need: u64 = 4u64 + want * WORLD_QUERY_DONE_WIRE_BYTES
+    if want <= 16u64 {
+        let resp: [u8; 388] = [0u8; 388]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_WORLD_QUERY_POLL, req, mut resp[0u64..need]) else {
+            return 0u32
+        }
+        return bmod_decode_world_query_poll(resp[0u64..n], want, mut out)
+    }
+    let resp_vec: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_WORLD_QUERY_POLL, req, mut resp_vec.view_of_mut()) else {
+        return 0u32
+    }
+    bmod_decode_world_query_poll(resp_vec.view_of()[0u64..n], want, mut out)
+}
+
+priv fn bmod_call_world_query_take(ctx: VtableCallCtx, id: u64, mut out: [u8]) -> i64 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || id == 0u64 {
+        return WQ_TAKE_ERR_MISSING
+    }
+    let stack_cap: u64 = 4096u64
+    let first_max: u64 = if out.len() < stack_cap { out.len() } else { stack_cap }
+    let req: [u8; 12] = [0u8; 12]
+    if !encode_wq_take_req(mut req, id, first_max.to_u32()) {
+        return WQ_TAKE_ERR_MISSING
+    }
+    let resp: [u8; 4108] = [0u8; 4108]
+    let _p: bool = encode_wq_take_resp_hdr(mut resp[0u64..12u64], WQ_TAKE_ERR_MISSING, 0u32)
+    let first_need: u64 = WQ_TAKE_RESP_HDR_WIRE_BYTES + first_max
+    let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_WORLD_QUERY_TAKE, req, mut resp[0u64..first_need]) else {
+        return WQ_TAKE_ERR_MISSING
+    }
+    let .Some((st, hint)) = decode_wq_take_resp_hdr(resp[0u64..n]) else {
+        return WQ_TAKE_ERR_MISSING
+    }
+    if st >= 0i64 {
+        let copied: u64 = st.to_u64()
+        if hint.to_u64() != copied || copied > first_max || WQ_TAKE_RESP_HDR_WIRE_BYTES + copied > n {
+            return WQ_TAKE_ERR_MISSING
+        }
+        if copied > 0u64 {
+            let _w: u64 = copy_bytes_into(resp[12u64..(12u64 + copied)], mut out)
+        }
+        return st
+    }
+    if st != WQ_TAKE_ERR_TOO_SMALL {
+        return WQ_TAKE_ERR_MISSING
+    }
+    let actual: u64 = hint.to_u64()
+    if out.len() <= stack_cap || actual == 0u64 || actual > out.len() || actual > WQ_MAX_PAYLOAD_BYTES {
+        return WQ_TAKE_ERR_TOO_SMALL
+    }
+    if !encode_wq_take_req(mut req, id, actual.to_u32()) {
+        return WQ_TAKE_ERR_MISSING
+    }
+    let big_need: u64 = WQ_TAKE_RESP_HDR_WIRE_BYTES + actual
+    let big: Vec<u8> = Vec.filled<u8>(big_need, 0u8)
+    let _p2: bool = encode_wq_take_resp_hdr(mut big.view_of_mut(), WQ_TAKE_ERR_MISSING, 0u32)
+    let .Some(n2) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_WORLD_QUERY_TAKE, req, mut big.view_of_mut()) else {
+        return WQ_TAKE_ERR_MISSING
+    }
+    let .Some((st2, hint2)) = decode_wq_take_resp_hdr(big.view_of()[0u64..n2]) else {
+        return WQ_TAKE_ERR_MISSING
+    }
+    if st2 == WQ_TAKE_ERR_TOO_SMALL {
+        return WQ_TAKE_ERR_TOO_SMALL
+    }
+    if st2 < 0i64 {
+        return WQ_TAKE_ERR_MISSING
+    }
+    let copied2: u64 = st2.to_u64()
+    if hint2.to_u64() != copied2 || copied2 > out.len() || WQ_TAKE_RESP_HDR_WIRE_BYTES + copied2 > n2 {
+        return WQ_TAKE_ERR_MISSING
+    }
+    if copied2 > 0u64 {
+        let _w2: u64 = copy_bytes_into(big.view_of()[12u64..(12u64 + copied2)], mut out)
+    }
+    st2
 }
 
 priv fn bmod_call_chunk_snapshot(

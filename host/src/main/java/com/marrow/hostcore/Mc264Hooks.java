@@ -28,6 +28,7 @@ public final class Mc264Hooks {
     public static final String BRIDGE = "com/marrow/bridge/MarrowBridge";
     public static final String ENTITY_MOVES = "com/marrow/mc264/EntityMoves";
     public static final String BULK_NET = "com/marrow/mc264/Mc264BulkNet";
+    public static final String WORLD_QUERY = "com/marrow/mc264/Mc264WorldQuery";
 
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
@@ -322,6 +323,12 @@ public final class Mc264Hooks {
                 Arg.THIS, Arg.aload(2))
         )),
         Map.entry(CLS_CHUNK_MAP, List.of(
+            Hook.tail(
+                "<init>",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;Lcom/mojang/datafixers/DataFixer;Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager;Ljava/util/concurrent/Executor;Lnet/minecraft/util/thread/BlockableEventLoop;Lnet/minecraft/world/level/chunk/LightChunkGetter;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/world/level/entity/ChunkStatusUpdateListener;Lnet/minecraft/world/level/TicketStorage;IZ)V",
+                WORLD_QUERY, "onChunkMapInit",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;)V",
+                Arg.aload(1), Arg.aload(2)),
             Hook.tail(
                 "resendBiomesForChunks",
                 "(Ljava/util/List;)V",

@@ -399,6 +399,20 @@ pub const OP_WR_CHUNK_SNAPSHOT: u32 = 0x0732u32
 pub const OP_WR_CHUNK_EVENTS: u32 = 0x0733u32
 /// Generated SDK vtable opcode for `OP_WR_LOADED_CHUNKS`.
 pub const OP_WR_LOADED_CHUNKS: u32 = 0x0734u32
+/// Generated SDK vtable opcode for `OP_WR_SAVED_REGIONS_REQ`.
+pub const OP_WR_SAVED_REGIONS_REQ: u32 = 0x0735u32
+/// Generated SDK vtable opcode for `OP_WR_SAVED_REGION_MASK_REQ`.
+pub const OP_WR_SAVED_REGION_MASK_REQ: u32 = 0x0736u32
+/// Generated SDK vtable opcode for `OP_WR_SAVED_CHUNK_REQ`.
+pub const OP_WR_SAVED_CHUNK_REQ: u32 = 0x0737u32
+/// Generated SDK vtable opcode for `OP_WR_WORLD_QUERY_CANCEL`.
+pub const OP_WR_WORLD_QUERY_CANCEL: u32 = 0x0738u32
+/// Generated SDK vtable opcode for `OP_WR_WORLD_QUERY_POLL`.
+pub const OP_WR_WORLD_QUERY_POLL: u32 = 0x0739u32
+/// Generated SDK vtable opcode for `OP_WR_WORLD_QUERY_TAKE`.
+pub const OP_WR_WORLD_QUERY_TAKE: u32 = 0x073Au32
+/// Generated SDK vtable opcode for `OP_WR_TERRAIN_SAMPLE_REQ`.
+pub const OP_WR_TERRAIN_SAMPLE_REQ: u32 = 0x073Bu32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -563,17 +577,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 276u32
+pub const SDK_OP_COUNT: u32 = 283u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x3D717BA9B4839787u64
+pub const SDK_SCHEMA_HASH: u64 = 0x657578531C4C576Au64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[22,12,3,14,4,56,35,52,32,5,6,9,5,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[22,12,3,14,4,56,35,59,32,5,6,9,5,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x657578531C4C576Au64 => true,
         0x3D717BA9B4839787u64 => true,
         0x4E4334C41CCFC5A3u64 => true,
         0x6FD2F79DE4293254u64 => true,
@@ -629,7 +644,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         4u32 => 4u32,
         5u32 => 56u32,
         6u32 => 35u32,
-        7u32 => 52u32,
+        7u32 => 59u32,
         8u32 => 32u32,
         9u32 => 5u32,
         10u32 => 6u32,

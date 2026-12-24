@@ -1001,6 +1001,8 @@ pub struct HostBridge {
     pub net_head_since_ns: [u64; 2]
     /// Lazy heap-boxed `MBN1` bulk-networking state (`None` until first use or ring bind).
     pub bulk_net: Option<std.Box<BulkNetState>>
+    /// Lazily boxed server-only `MWQ1` async world-query state (`#363`, `#364`; `BLD-042` stack hygiene).
+    pub world_query: Option<std.Box<WorldQueryState>>
     /// Latest server tick counter synced from `wire.HF_SERVER_TICK` (returned by `OP_CORE_TICK` on server hooks).
     pub server_tick: u64
     /// Outbound command routing mode (`SIM_CMD_LIVE`, `SIM_CMD_COALESCE`, or `SIM_CMD_FORECAST`).
@@ -1608,6 +1610,7 @@ pub fn HostBridge.new() -> HostBridge {
         net_head_channel: [0u64; 2],
         net_head_since_ns: [0u64; 2],
         bulk_net: .None,
+        world_query: .None,
         server_tick: 0u64,
         sim_cmd_mode: SIM_CMD_LIVE,
         port_telem_enabled: false,

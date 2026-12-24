@@ -1,0 +1,347 @@
+namespace runtime
+
+priv fn wqt_set_side(bh: u64, is_srv: bool, host_caps: u64) needs { RtC } {
+    let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+    sl[0u64].is_server_hook = is_srv
+    sl[0u64].sim.host_caps_mask = host_caps
+    rt_box_put<HostBridge>(bh, move bx)
+}
+
+priv fn wqt_push_resp_done(
+    resp_addr: u64,
+    id: u64,
+    kind: u8,
+    status: u8,
+    chunk_status: u8,
+    accuracy: u8,
+    aux: u32,
+    flags: u32,
+    dim: i32,
+    sea_level: i16,
+    min_y: i16,
+    seed: u64,
+    payload: [u8],
+) needs { sys.SysC } {
+    let hdr: [u8; 48] = [0u8; 48]
+    wq_put_hdr(mut hdr, wire.MWQ1_RESP_DONE)
+    wire.put_u64_le(mut hdr, 8u64, id)
+    hdr[16u64] = kind
+    hdr[17u64] = status
+    hdr[18u64] = chunk_status
+    hdr[19u64] = accuracy
+    wire.put_u32_le(mut hdr, 20u64, payload.len().to_u32())
+    wire.put_u32_le(mut hdr, 24u64, aux)
+    wire.put_u32_le(mut hdr, 28u64, flags)
+    wire.put_i32_le(mut hdr, 32u64, dim)
+    wire.put_u16_le(mut hdr, 36u64, wire.mcs1_i16_to_u16(sea_level))
+    wire.put_u16_le(mut hdr, 38u64, wire.mcs1_i16_to_u16(min_y))
+    wire.put_u64_le(mut hdr, 40u64, seed)
+    let empty: [u8; 0] = []
+    assert dual_ring_push_parts(resp_addr, hdr, payload, empty)
+}
+
+priv fn wqt_contains_u64_le(buf: [u8], needle: u64) -> bool {
+    if buf.len() < 8u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 8u64 <= buf.len() {
+        if wire.get_u64_le(buf, i) == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "issue_363_364_runtime_world_query_side_gating_rings_and_lifecycle" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+
+        let ring_cap: u64 = 128u64 * 1024u64
+        let ring_len: u64 = dual_ring_total_bytes(ring_cap)
+        let req_addr: u64 = RtC.mrt_alloc_zero(ring_len)
+        let resp_addr: u64 = RtC.mrt_alloc_zero(ring_len)
+        let frame: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert req_addr != 0u64 && resp_addr != 0u64 && frame != 0u64
+        defer RtC.mrt_free(req_addr)
+        defer RtC.mrt_free(resp_addr)
+        defer RtC.mrt_free(frame)
+        assert dual_ring_init(req_addr, ring_cap)
+        assert dual_ring_init(resp_addr, ring_cap)
+
+        let slot_a: u32 = BUILTIN_MOD_COUNT
+        let slot_b: u32 = BUILTIN_MOD_COUNT + 1u32
+        let slot_no: u32 = BUILTIN_MOD_COUNT + 2u32
+        let wr: u32 = abi_vtable.SVC_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_a, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_b, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_no, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(slot_no, 0u64, 0u32)
+
+        let b0: HostBridge = HostBridge.new()
+        assert b0.world_query is .None
+        b0.is_headless_sim = false
+        b0.frame_addr = frame
+        rt_slot_put<HostBridge>(bh, move b0)
+
+        let req_reg: [u8; 4] = [0u8; 4]
+        wire.put_i32_le(mut req_reg, 0u64, -1i32)
+        let req_mask: [u8; 12] = [0u8; 12]
+        wire.put_i32_le(mut req_mask, 0u64, 0i32)
+        wire.put_i32_le(mut req_mask, 4u64, -2i32)
+        wire.put_i32_le(mut req_mask, 8u64, 3i32)
+        let req_chunk: [u8; 24] = [0u8; 24]
+        assert marrow.encode_saved_chunk_req(mut req_chunk, 0i32, 4i32, -5i32, 10u8, marrow.SAVED_FLAG_ALLOW_UPGRADE, 7u32)
+        let req_cancel: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req_cancel, 0u64, 1u64)
+        let req_poll: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req_poll, 0u64, 4u32)
+        let req_take: [u8; 12] = [0u8; 12]
+        assert marrow.encode_wq_take_req(mut req_take, 1u64, 64u32)
+        let req_ts: [u8; 24] = [0u8; 24]
+        assert marrow.encode_terrain_sample_req(mut req_ts, marrow.TerrainSampleReq {
+            dim: 0i32, origin_x: 16i32, origin_z: -32i32,
+            detail: marrow.TERRAIN_DETAIL_FAST_GRID, step: 4u8, count_x: 2u8, count_z: 2u8,
+            flags: 0u32, priority: 3u32,
+        })
+
+        let out1: [u8; 1] = [0u8; 1]
+        let out8: [u8; 8] = [0u8; 8]
+        let out128: [u8; 128] = [0u8; 128]
+
+        // 1. Missing CAP_WORLD_READ -> SVC_ERR_DENIED.
+        wqt_set_side(bh, true, abi_vtable.SVC_ALL_MASK)
+        assert lt_raw_mrt_call(wr, slot_no, marrow.OP_WR_SAVED_REGIONS_REQ, req_reg, mut out8) == abi_vtable.SVC_ERR_DENIED
+
+        // 2. Client hook -> SVC_ERR_DENIED on all 7 opcodes.
+        wqt_set_side(bh, false, abi_vtable.SVC_ALL_MASK)
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_SAVED_REGIONS_REQ, req_reg, mut out8) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_SAVED_REGION_MASK_REQ, req_mask, mut out8) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_SAVED_CHUNK_REQ, req_chunk, mut out8) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_WORLD_QUERY_CANCEL, req_cancel, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_WORLD_QUERY_POLL, req_poll, mut out128) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_WORLD_QUERY_TAKE, req_take, mut out128) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_TERRAIN_SAMPLE_REQ, req_ts, mut out8) == abi_vtable.SVC_ERR_DENIED
+
+        // 3. Remote client (no SVC_BIT_WORLD_WRITE) -> SVC_ERR_DENIED even if is_server_hook is true.
+        wqt_set_side(bh, true, abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_WORLD_WRITE))
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_SAVED_REGIONS_REQ, req_reg, mut out8) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_TERRAIN_SAMPLE_REQ, req_ts, mut out8) == abi_vtable.SVC_ERR_DENIED
+
+        // 4. Server hook before ring binding: buffers request and drops unsent cancel without ring traffic.
+        wqt_set_side(bh, true, abi_vtable.SVC_ALL_MASK)
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_SAVED_REGIONS_REQ, req_reg, mut out8) == 8i32
+        let id_unsent: u64 = wire.get_u64_le(out8, 0u64)
+        assert id_unsent == 1u64
+        wire.put_u64_le(mut req_cancel, 0u64, id_unsent)
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_WORLD_QUERY_CANCEL, req_cancel, mut out1) == 1i32
+        assert out1[0u64] == 1u8
+        // Poll the cancelled notification.
+        let prc0: i32 = lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_WORLD_QUERY_POLL, req_poll, mut out128)
+        assert prc0 == 28i32 && wire.get_u32_le(out128, 0u64) == 1u32
+        let .Some(d0) = marrow.decode_world_query_done(out128[4u64..28u64]) else { assert false; return }
+        assert d0.id == id_unsent && d0.status == marrow.WQ_STATUS_CANCELLED
+
+        // Also buffer one request before binding rings, then bind and flush.
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_SAVED_REGIONS_REQ, req_reg, mut out8) == 8i32
+        let id_reg: u64 = wire.get_u64_le(out8, 0u64)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rt_world_query_refresh_cfg_key(mut sl[0u64], CFG_WORLD_QUERY_REQ_RING, "${req_addr}:${ring_len}")
+            rt_world_query_refresh_cfg_key(mut sl[0u64], CFG_WORLD_QUERY_RESP_RING, "${resp_addr}:${ring_len}")
+            assert rt_flush_pending_world_query(mut sl[0u64]) == 1u64
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // Verify MWQ1_REQ_REGIONS framing (and that cancelled id_unsent was never sent).
+        let pop_buf: [u8; 64] = [0u8; 64]
+        assert dual_ring_pop(req_addr, mut pop_buf) == 24i64
+        assert wire.get_u32_le(pop_buf, 0u64) == wire.MWQ1_MAGIC
+        assert pop_buf[4u64] == wire.MWQ1_VERSION && pop_buf[5u64] == wire.MWQ1_REQ_REGIONS
+        assert wire.get_u64_le(pop_buf, 8u64) == id_reg
+        assert wire.get_u32_le(pop_buf, 16u64) == slot_a
+        assert wire.get_i32_le(pop_buf, 20u64) == -1i32
+        assert dual_ring_peek_len(req_addr) == DUAL_RING_EMPTY
+
+        // 5. Reject detail > 1 with 0 (no MWQ1 record emitted), and bad padding with SVC_ERR_BAD_ARG.
+        let req_ts_bad: [u8; 24] = [0u8; 24]
+        assert marrow.encode_terrain_sample_req(mut req_ts_bad, marrow.TerrainSampleReq {
+            dim: 0i32, origin_x: 0i32, origin_z: 0i32,
+            detail: 2u8, step: 1u8, count_x: 16u8, count_z: 16u8,
+            flags: 0u32, priority: 0u32,
+        })
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_TERRAIN_SAMPLE_REQ, req_ts_bad, mut out8) == 8i32
+        assert wire.get_u64_le(out8, 0u64) == 0u64
+        let req_chunk_pad: [u8; 24] = req_chunk
+        req_chunk_pad[14u64] = 1u8
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_SAVED_CHUNK_REQ, req_chunk_pad, mut out8) == abi_vtable.SVC_ERR_BAD_ARG
+        assert dual_ring_peek_len(req_addr) == DUAL_RING_EMPTY
+
+        // 6. Submit saved_chunk_req and terrain_sample_req, verify MWQ1 bytes, complete with secret seed.
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_SAVED_CHUNK_REQ, req_chunk, mut out8) == 8i32
+        let id_chunk: u64 = wire.get_u64_le(out8, 0u64)
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_TERRAIN_SAMPLE_REQ, req_ts, mut out8) == 8i32
+        let id_ts: u64 = wire.get_u64_le(out8, 0u64)
+        assert dual_ring_pop(req_addr, mut pop_buf) == 44i64
+        assert pop_buf[5u64] == wire.MWQ1_REQ_SAVED_CHUNK && wire.get_u64_le(pop_buf, 8u64) == id_chunk
+        assert pop_buf[32u64] == 10u8 && wire.get_u32_le(pop_buf, 36u64) == 1u32 && wire.get_u32_le(pop_buf, 40u64) == 7u32
+        assert dual_ring_pop(req_addr, mut pop_buf) == 44i64
+        assert pop_buf[5u64] == wire.MWQ1_REQ_TERRAIN_SAMPLE && wire.get_u64_le(pop_buf, 8u64) == id_ts
+
+        // Cancel sent id_reg -> emits MWQ1_REQ_CANCEL; late response is dropped.
+        wire.put_u64_le(mut req_cancel, 0u64, id_reg)
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_WORLD_QUERY_CANCEL, req_cancel, mut out1) == 1i32
+        assert out1[0u64] == 1u8
+        assert dual_ring_pop(req_addr, mut pop_buf) == 20i64
+        assert pop_buf[5u64] == wire.MWQ1_REQ_CANCEL && wire.get_u64_le(pop_buf, 8u64) == id_reg
+        let late_p: [u8; 8] = [1u8; 8]
+        wqt_push_resp_done(resp_addr, id_reg, marrow.WQ_KIND_REGIONS, marrow.WQ_STATUS_OK, 0u8, 0u8, 1u32, 0u32, -1i32, 0i16, 0i16, 0u64, late_p)
+
+        // Push large (> 4096 B) response for id_chunk and MTS1-like response with secret seed for id_ts.
+        let big: Vec<u8> = Vec.filled<u8>(5000u64, 0xA5u8)
+        big[0u64] = 0x4Du8
+        big[4999u64] = 0x5Au8
+        wqt_push_resp_done(resp_addr, id_chunk, marrow.WQ_KIND_SAVED_CHUNK, marrow.WQ_STATUS_OK, 10u8, marrow.MCS1_ACCURACY_SAVED_DISK, 0u32, marrow.MCS1_FLAG_UPGRADED_DFU.to_u32(), 0i32, 63i16, -64i16, 0u64, big.view_of())
+
+        let secret_seed: u64 = 0xDEAD_BEEF_CAFE_1234u64
+        let ts_payload: [u8; 16] = [7u8; 16]
+        wqt_push_resp_done(resp_addr, id_ts, marrow.WQ_KIND_TERRAIN_SAMPLE, marrow.WQ_STATUS_OK, 0u8, marrow.MTS1_ACCURACY_BASE_NOISE, 0u32, marrow.MTS1_FLAG_PREVIEW_ONLY.to_u32(), 0i32, 63i16, -64i16, secret_seed, ts_payload)
+
+        // Cross-mod isolation: slot_b sees nothing and cannot cancel/take slot_a's results.
+        assert lt_raw_mrt_call(wr, slot_b, marrow.OP_WR_WORLD_QUERY_POLL, req_poll, mut out128) == 4i32
+        assert wire.get_u32_le(out128, 0u64) == 0u32
+
+        // slot_a polls 3 completions (cancelled id_reg, ok id_chunk, ok id_ts); seed NEVER appears.
+        let prc: i32 = lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_WORLD_QUERY_POLL, req_poll, mut out128)
+        assert prc == 76i32 && wire.get_u32_le(out128, 0u64) == 3u32
+        assert !wqt_contains_u64_le(out128[0u64..76u64], secret_seed)
+
+        // slot_b cannot take id_ts.
+        assert marrow.encode_wq_take_req(mut req_take, id_ts, 64u32)
+        assert lt_raw_mrt_call(wr, slot_b, marrow.OP_WR_WORLD_QUERY_TAKE, req_take, mut out128) == 12i32
+        assert marrow.decode_wq_take_resp_hdr(out128[0u64..12u64]) == .Some((marrow.WQ_TAKE_ERR_MISSING, 0u32))
+
+        // Take id_chunk with too-small buffer -> -4 with hint 5000, NOT freed.
+        assert marrow.encode_wq_take_req(mut req_take, id_chunk, 100u32)
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_WORLD_QUERY_TAKE, req_take, mut out128) == 12i32
+        assert marrow.decode_wq_take_resp_hdr(out128[0u64..12u64]) == .Some((marrow.WQ_TAKE_ERR_TOO_SMALL, 5000u32))
+
+        // Take id_chunk with exact buffer -> 5000, then second take -> -1.
+        let big_out: Vec<u8> = Vec.filled<u8>(5012u64, 0u8)
+        assert marrow.encode_wq_take_req(mut req_take, id_chunk, 5000u32)
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_WORLD_QUERY_TAKE, req_take, mut big_out.view_of_mut()) == 5012i32
+        assert marrow.decode_wq_take_resp_hdr(big_out.view_of()[0u64..12u64]) == .Some((5000i64, 5000u32))
+        assert big_out[12u64] == 0x4Du8 && big_out[5011u64] == 0x5Au8
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_WORLD_QUERY_TAKE, req_take, mut out128) == 12i32
+        assert marrow.decode_wq_take_resp_hdr(out128[0u64..12u64]) == .Some((marrow.WQ_TAKE_ERR_MISSING, 0u32))
+
+        // 7. Cleanup on slot close (reload/quarantine/disable) frees unclaimed id_ts and cancels in-flight for slot_a only.
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_SAVED_REGION_MASK_REQ, req_mask, mut out8) == 8i32
+        let _id_a2: u64 = wire.get_u64_le(out8, 0u64)
+        assert lt_raw_mrt_call(wr, slot_b, marrow.OP_WR_SAVED_REGION_MASK_REQ, req_mask, mut out8) == 8i32
+        let id_b1: u64 = wire.get_u64_le(out8, 0u64)
+        assert dual_ring_pop(req_addr, mut pop_buf) == 32i64
+        assert dual_ring_pop(req_addr, mut pop_buf) == 32i64
+
+        reset_bridge_slot_keep_id(slot_a)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert rt_flush_pending_world_query(mut sl[0u64]) == 1u64
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert dual_ring_pop(req_addr, mut pop_buf) == 20i64
+        assert pop_buf[5u64] == wire.MWQ1_REQ_CANCEL && wire.get_u64_le(pop_buf, 8u64) == 0u64 && wire.get_u32_le(pop_buf, 16u64) == slot_a
+        assert marrow.encode_wq_take_req(mut req_take, id_ts, 64u32)
+        assert lt_raw_mrt_call(wr, slot_a, marrow.OP_WR_WORLD_QUERY_TAKE, req_take, mut out128) == 12i32
+        assert marrow.decode_wq_take_resp_hdr(out128[0u64..12u64]) == .Some((marrow.WQ_TAKE_ERR_MISSING, 0u32))
+
+        // 8. World reset cancels slot_b too and emits MWQ1_REQ_CANCEL_ALL; next_id stays monotonic.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rt_world_query_reset_world(mut sl[0u64])
+            assert rt_flush_pending_world_query(mut sl[0u64]) == 1u64
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert dual_ring_pop(req_addr, mut pop_buf) == 8i64
+        assert pop_buf[5u64] == wire.MWQ1_REQ_CANCEL_ALL
+        wqt_push_resp_done(resp_addr, id_b1, marrow.WQ_KIND_REGION_MASK, marrow.WQ_STATUS_OK, 0u8, 0u8, 0u32, 0u32, 0i32, 0i16, 0i16, 0u64, [])
+        assert lt_raw_mrt_call(wr, slot_b, marrow.OP_WR_WORLD_QUERY_POLL, req_poll, mut out128) == 4i32
+        assert wire.get_u32_le(out128, 0u64) == 0u32
+        assert lt_raw_mrt_call(wr, slot_b, marrow.OP_WR_SAVED_REGIONS_REQ, req_reg, mut out8) == 8i32
+        assert wire.get_u64_le(out8, 0u64) > id_b1
+    }
+}
+
+test "issue_363_364_runtime_world_query_queue_and_byte_caps" {
+    provide { sys.SysC } {
+        let st: WorldQueryState = rt_world_query_state_new()
+        assert st.max_queued_per_mod == 256u32
+        assert st.max_queued_global == 512u32
+        assert st.max_unclaimed_bytes_per_mod == 64u64 * 1024u64 * 1024u64
+
+        // Fill 256 for slot 1 -> 257th rejected; fill 256 for slot 2 -> 512 global, slot 3 rejected.
+        let i: u32 = 0u32
+        while i < 256u32 {
+            assert wq_submit_regions_in(mut st, 1u32, 0i32) != 0u64
+            i += 1u32
+        }
+        assert wq_submit_regions_in(mut st, 1u32, 0i32) == 0u64
+        let j: u32 = 0u32
+        while j < 256u32 {
+            assert wq_submit_regions_in(mut st, 2u32, 0i32) != 0u64
+            j += 1u32
+        }
+        assert wq_submit_regions_in(mut st, 3u32, 0i32) == 0u64
+
+        // Cancelling slot 1 frees capacity for slot 3.
+        assert wq_cancel_in(mut st, 1u32, 0u64)
+        let id3: u64 = wq_submit_regions_in(mut st, 3u32, 0i32)
+        assert id3 != 0u64
+
+        // Unclaimed byte cap rejects oversized completion (downgrading to WQ_STATUS_ERR) and blocks new submits at cap.
+        st.max_unclaimed_bytes_per_mod = 16u64
+        let rec: [u8; 64] = [0u8; 64]
+        wq_put_hdr(mut rec, wire.MWQ1_RESP_DONE)
+        wire.put_u64_le(mut rec, 8u64, id3)
+        rec[16u64] = marrow.WQ_KIND_REGIONS
+        rec[17u64] = marrow.WQ_STATUS_OK
+        wire.put_u32_le(mut rec, 20u64, 16u32)
+        assert rt_world_query_apply_resp_record(mut st, rec)
+        assert wq_mod_bytes_get(st, 3u32) == 16u64
+        assert wq_submit_regions_in(mut st, 3u32, 0i32) == 0u64
+
+        // Slot 4 with an already in-flight request whose payload exceeds 16 B gets WQ_STATUS_ERR.
+        let id4: u64 = wq_submit_regions_in(mut st, 4u32, 0i32)
+        assert id4 != 0u64
+        let rec2: [u8; 72] = [0u8; 72]
+        wq_put_hdr(mut rec2, wire.MWQ1_RESP_DONE)
+        wire.put_u64_le(mut rec2, 8u64, id4)
+        rec2[16u64] = marrow.WQ_KIND_REGIONS
+        rec2[17u64] = marrow.WQ_STATUS_OK
+        wire.put_u32_le(mut rec2, 20u64, 24u32)
+        assert rt_world_query_apply_resp_record(mut st, rec2)
+        assert wq_mod_bytes_get(st, 4u32) == 0u64
+        let done4: [marrow.WorldQueryDone; 2] = [marrow.world_query_done_empty(); 2]
+        assert wq_poll_slice_in(mut st, 4u32, mut done4) == 1u32
+        assert done4[0u64].status == marrow.WQ_STATUS_ERR && done4[0u64].len == 0u32
+
+        // MWQ1_RESP_RESET clears all local state.
+        let rst: [u8; 8] = [0u8; 8]
+        wq_put_hdr(mut rst, wire.MWQ1_RESP_RESET)
+        assert rt_world_query_apply_resp_record(mut st, rst)
+        assert st.in_flight.is_empty() && st.done.is_empty() && st.unclaimed.is_empty() && st.mod_bytes.is_empty()
+    }
+}

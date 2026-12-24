@@ -288,7 +288,43 @@ public final class DedicatedServerTest {
                         java.lang.invoke.MethodType.methodType(void.class, connCls, spCls));
                 java.lang.invoke.MethodHandle getBulk = java.lang.invoke.MethodHandles.publicLookup()
                     .findVirtual(adCls, "bulkNet", java.lang.invoke.MethodType.methodType(bulkCls));
+                Class<?> wqCodecCls = Class.forName("com.marrow.hostcore.WorldQueryCodec", true, serverLoader);
+                if (wqCodecCls.getField("MWQ1_MAGIC").getInt(null) != WorldQueryCodec.MWQ1_MAGIC) {
+                    throw new AssertionError("WorldQueryCodec.MWQ1_MAGIC mismatch on dedicated server");
+                }
+                Class<?> wqCls = Class.forName("com.marrow.mc264.Mc264WorldQuery", true, serverLoader);
+                Class<?> slCls = Class.forName("net.minecraft.server.level.ServerLevel", false, serverLoader);
+                Class<?> lsaCls = Class.forName("net.minecraft.world.level.storage.LevelStorageSource$LevelStorageAccess", false, serverLoader);
+                java.lang.invoke.MethodHandle onCmInit = java.lang.invoke.MethodHandles.publicLookup()
+                    .findStatic(wqCls, "onChunkMapInit",
+                        java.lang.invoke.MethodType.methodType(void.class, slCls, lsaCls));
+                java.lang.invoke.MethodHandle getWq = java.lang.invoke.MethodHandles.publicLookup()
+                    .findVirtual(adCls, "worldQuery", java.lang.invoke.MethodType.methodType(wqCls));
                 try {
+                    onCmInit.invokeWithArguments(new Object[] { null, null });
+                    Object wq = getWq.invoke(adapter);
+                    if (wq == null) {
+                        throw new AssertionError("Mc264Adapter.worldQuery must be non-null on dedicated server");
+                    }
+                    try (java.io.InputStream wqIn = serverLoader.getResourceAsStream("com/marrow/mc264/Mc264WorldQuery.class")) {
+                        if (wqIn == null) {
+                            throw new AssertionError("Missing Mc264WorldQuery.class");
+                        }
+                        byte[] wqBytes = wqIn.readAllBytes();
+                        for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(wqBytes).methods()) {
+                            if (mm.code().isEmpty()) continue;
+                            for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                    String sig = inv.owner().asInternalName() + "." + inv.name().stringValue();
+                                    if ("net/minecraft/world/level/chunk/storage/SerializableChunkData.read".equals(sig)
+                                        || "net/minecraft/world/level/chunk/storage/SimpleRegionStorage.write".equals(sig)
+                                        || "net/minecraft/server/level/ChunkMap.write".equals(sig)) {
+                                        throw new AssertionError("Mc264WorldQuery must never call " + sig);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     onChAct.invokeWithArguments(new Object[] { null, null });
                     onChInact.invokeWithArguments(new Object[] { null, null });
                     onPlace.invokeWithArguments(new Object[] { null, null });

@@ -1776,6 +1776,54 @@ pub shareable service WorldRead {
     /// Copies up to `out.len()` currently loaded chunk columns in `dim`, ordered deterministically
     /// by ascending `(cx, cz)`, starting at `offset`, and returns the count written.
     fn loaded_chunks(dim: i32, offset: u32, mut out: [ChunkCoord]) -> u32
+    /// Queues an asynchronous, read-only listing of saved Anvil region files (`r.<rx>.<rz>.mca`)
+    /// in `dim`, returning a non-zero query ID (or `0` when queue/byte caps are full).
+    ///
+    /// On completion (`WQ_KIND_REGIONS`), the payload is sorted packed `(rx: i32, rz: i32)[]`
+    /// little-endian pairs (`aux` holds the region count; parse with `saved_regions_count` /
+    /// `saved_regions_get`). Server-only: denied with `SVC_ERR_DENIED` on `.Client` hooks and
+    /// remote clients.
+    fn saved_regions_req(dim: i32) -> u64
+    /// Queues an asynchronous, read-only 128-byte chunk presence bitmask read for region
+    /// `(rx, rz)` in `dim` (bit `lz * 32 + lx`, OR-ing currently loaded chunks in that region).
+    ///
+    /// Returns a non-zero query ID, or `0` when queue/byte caps are full. Completes with
+    /// `WQ_STATUS_MISSING` when neither the `.mca` file nor any loaded chunk exists in the region.
+    /// Server-only: denied with `SVC_ERR_DENIED` on `.Client` hooks and remote clients.
+    fn saved_region_mask_req(dim: i32, rx: i32, rz: i32) -> u64
+    /// Queues an asynchronous, read-only `MCS1` v1 snapshot of chunk `(cx, cz)` in `dim` without
+    /// loading, ticking, generating, or writing back to disk.
+    ///
+    /// If the chunk is currently loaded, it is encoded directly from memory on the server thread
+    /// with `MCS1_FLAG_FROM_LOADED`. `flags` is a bitmask of `SAVED_FLAG_ALLOW_UPGRADE` (`1`,
+    /// in-memory DataFixerUpper only, sets `MCS1_FLAG_UPGRADED_DFU`), `SAVED_FLAG_NO_LIGHT` (`2`),
+    /// and `SAVED_FLAG_NO_BIOMES` (`4`). Lower `priority` runs first (ties break by ascending ID).
+    /// Returns `0` on invalid `flags` or when caps are full. Server-only (`SVC_ERR_DENIED` on
+    /// `.Client` hooks and remote clients).
+    fn saved_chunk_req(dim: i32, cx: i32, cz: i32, min_status: u8, flags: u32, priority: u32) -> u64
+    /// Cancels one pending, in-flight, or unclaimed world query (`id != 0`), or all world queries
+    /// owned by the calling mod (`id == 0`). Returns `true` when at least one query matched.
+    /// Server-only (`SVC_ERR_DENIED` on `.Client` hooks and remote clients).
+    fn world_query_cancel(id: u64) -> bool
+    /// Pops up to `out.len()` completed `WorldQueryDone` records for the calling mod in FIFO
+    /// completion order and returns the count written. Non-empty `WQ_STATUS_OK` payloads remain
+    /// retained (up to `WQ_MAX_UNCLAIMED_BYTES_PER_MOD`, `64 MiB`) until `world_query_take` or
+    /// `world_query_cancel`. Server-only (`SVC_ERR_DENIED` on `.Client` hooks and remote clients).
+    fn world_query_poll(mut out: [WorldQueryDone]) -> u32
+    /// Copies and frees the retained payload for a polled `WorldQueryDone` with `len > 0`.
+    /// Returns the copied byte length, `WQ_TAKE_ERR_MISSING` (`-1`) if missing/empty/already
+    /// taken, or `WQ_TAKE_ERR_TOO_SMALL` (`-4`) without freeing when `out` is too small.
+    /// Server-only (`SVC_ERR_DENIED` on `.Client` hooks and remote clients).
+    fn world_query_take(id: u64, mut out: [u8]) -> i64
+    /// Queues an asynchronous, ephemeral terrain preview that never inserts chunks into `ChunkMap`
+    /// or writes to disk.
+    ///
+    /// `TERRAIN_DETAIL_FAST_GRID` (`0`) returns `MTS1` v1 (`MTS1_FLAG_PREVIEW_ONLY`,
+    /// `accuracy = 1`); `TERRAIN_DETAIL_TERRAIN` (`1`, `origin_x/z = cx/cz`, `step = 1`,
+    /// `count_x = count_z = 16`) returns `MCS1` v1 (`MCS1_FLAG_PREVIEW_ONLY`, `accuracy = 2`).
+    /// `detail > 1` and invalid parameters return `0` (`DETAIL_FEATURES` is deferred).
+    /// Server-only (`SVC_ERR_DENIED` on `.Client` hooks and remote clients).
+    fn terrain_sample_req(req: TerrainSampleReq) -> u64
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).

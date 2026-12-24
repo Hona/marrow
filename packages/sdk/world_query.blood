@@ -1,0 +1,1112 @@
+namespace marrow
+
+// Server-only asynchronous world queries (#363 saved unloaded chunks and region
+// discovery, #364 ephemeral ungenerated terrain sampling), canonical `MTS1` v1
+// zero-allocation reader (`Mts1Reader`, reused by #365 `on_terrain_preview`),
+// vtable wire codecs, and deterministic `SimHost` queue/completion helpers.
+
+/// Little-endian FourCC magic for canonical `MTS1` terrain-sample grids (`"MTS1"`).
+pub const MTS1_MAGIC: u32 = wire.MTS1_MAGIC
+/// Current `MTS1` wire format version (`1`).
+pub const MTS1_VERSION: u16 = wire.MTS1_VERSION
+/// Fixed byte length of the `MTS1` header (`32`).
+pub const MTS1_HEADER_BYTES: u64 = wire.MTS1_HEADER_BYTES
+/// Fixed byte length of one `MTS1` column sample record (`16`).
+pub const MTS1_RECORD_BYTES: u64 = wire.MTS1_RECORD_BYTES
+/// Maximum total samples (`count_x * count_z`) permitted in one `MTS1` grid (`1,024`).
+pub const MTS1_MAX_SAMPLES: u64 = wire.MTS1_MAX_SAMPLES
+/// Maximum total byte length of one `MTS1` payload (`16,416`).
+pub const MTS1_MAX_BYTES: u64 = wire.MTS1_MAX_BYTES
+
+/// `MTS1` header flag: ephemeral preview data, not persisted to the save (`8`).
+pub const MTS1_FLAG_PREVIEW_ONLY: u16 = wire.MTS1_FLAG_PREVIEW_ONLY
+/// `MTS1` header flag: at least one mod `on_terrain_preview` provider contributed (`16`).
+pub const MTS1_FLAG_HAS_MOD_PREVIEW: u16 = wire.MTS1_FLAG_HAS_MOD_PREVIEW
+/// `MTS1` header flag: an active worldgen mod lacks a terrain-preview provider (`32`).
+pub const MTS1_FLAG_UNPREVIEWED_GEN_MOD: u16 = wire.MTS1_FLAG_UNPREVIEWED_GEN_MOD
+/// `MTS1` header flag: a terrain-preview provider skipped, timed out, or failed (`64`).
+pub const MTS1_FLAG_PREVIEW_PARTIAL: u16 = wire.MTS1_FLAG_PREVIEW_PARTIAL
+/// Bitmask of all defined `MTS1` v1 header flags (`0x0078`).
+pub const MTS1_FLAG_VALID_MASK: u16 = wire.MTS1_FLAG_VALID_MASK
+
+/// `MTS1` accuracy: base noise column and noise biome sample (`1`).
+pub const MTS1_ACCURACY_BASE_NOISE: u8 = wire.MTS1_ACCURACY_BASE_NOISE
+
+/// `WorldQueryDone.kind`: `saved_regions_req` (sorted packed `(rx: i32, rz: i32)[]`).
+pub const WQ_KIND_REGIONS: u8 = 1u8
+/// `WorldQueryDone.kind`: `saved_region_mask_req` (`128`-byte bitmask, bit `lz * 32 + lx`).
+pub const WQ_KIND_REGION_MASK: u8 = 2u8
+/// `WorldQueryDone.kind`: `saved_chunk_req` (`MCS1` v1 column snapshot).
+pub const WQ_KIND_SAVED_CHUNK: u8 = 3u8
+/// `WorldQueryDone.kind`: `terrain_sample_req` (`MTS1` for `detail = 0`, `MCS1` for `detail = 1`).
+pub const WQ_KIND_TERRAIN_SAMPLE: u8 = 4u8
+
+/// `WorldQueryDone.status`: query completed successfully.
+pub const WQ_STATUS_OK: u8 = 0u8
+/// `WorldQueryDone.status`: target dimension, region, or chunk does not exist in the save.
+pub const WQ_STATUS_MISSING: u8 = 1u8
+/// `WorldQueryDone.status`: saved chunk status index is below the requested `min_status`.
+pub const WQ_STATUS_BELOW_MIN: u8 = 2u8
+/// `WorldQueryDone.status`: saved chunk has an older `DataVersion` (`aux`) and `SAVED_FLAG_ALLOW_UPGRADE` was unset.
+pub const WQ_STATUS_OLD_VERSION: u8 = 3u8
+/// `WorldQueryDone.status`: saved chunk has a newer `DataVersion` (`aux`) than the running game.
+pub const WQ_STATUS_NEWER_VERSION: u8 = 4u8
+/// `WorldQueryDone.status`: query was cancelled before completion.
+pub const WQ_STATUS_CANCELLED: u8 = 5u8
+/// `WorldQueryDone.status`: I/O, parse, upgrade, generator, or result-budget error.
+pub const WQ_STATUS_ERR: u8 = 6u8
+
+/// `saved_chunk_req` flag: run DataFixerUpper in memory only when a chunk has an older `DataVersion`.
+pub const SAVED_FLAG_ALLOW_UPGRADE: u32 = 1u32
+/// `saved_chunk_req` flag: omit sky and block light arrays from the returned `MCS1` snapshot.
+pub const SAVED_FLAG_NO_LIGHT: u32 = 2u32
+/// `saved_chunk_req` flag: omit quart-biome arrays from the returned `MCS1` snapshot.
+pub const SAVED_FLAG_NO_BIOMES: u32 = 4u32
+/// Bitmask of all valid `saved_chunk_req` flags (`0x7`).
+pub const SAVED_FLAG_VALID_MASK: u32 =
+    SAVED_FLAG_ALLOW_UPGRADE | SAVED_FLAG_NO_LIGHT | SAVED_FLAG_NO_BIOMES
+
+/// `TerrainSampleReq.detail`: fast strided base-noise column and biome grid returning `MTS1`.
+pub const TERRAIN_DETAIL_FAST_GRID: u8 = 0u8
+/// `TerrainSampleReq.detail`: throwaway `ProtoChunk` `buildTerrain` (no features) returning `MCS1`.
+pub const TERRAIN_DETAIL_TERRAIN: u8 = 1u8
+/// Bitmask of all valid `TerrainSampleReq.flags` bits (currently `0`; reserved bits must be zero).
+pub const TERRAIN_SAMPLE_FLAG_VALID_MASK: u32 = 0u32
+
+/// Minimum valid chunk coordinate for `TERRAIN_DETAIL_TERRAIN` (`cx * 16` fits in `i32`).
+pub const TERRAIN_MIN_CHUNK_COORD: i32 = -134217728i32
+/// Maximum valid chunk coordinate for `TERRAIN_DETAIL_TERRAIN` (`cx * 16 + 15` fits in `i32`).
+pub const TERRAIN_MAX_CHUNK_COORD: i32 = 134217727i32
+
+/// Byte length of a `saved_region_mask_req` presence bitmask (`128` bytes = `1,024` chunks).
+pub const WQ_REGION_MASK_BYTES: u64 = wire.MWQ1_REGION_MASK_BYTES
+/// Byte length of one packed `(rx: i32, rz: i32)` entry in a `saved_regions_req` payload (`8`).
+pub const WQ_REGION_COORD_BYTES: u64 = 8u64
+/// Maximum payload byte length returned by `world_query_take` (`8 MiB`).
+pub const WQ_MAX_PAYLOAD_BYTES: u64 = wire.MWQ1_MAX_PAYLOAD_BYTES
+/// Maximum queued/in-flight world queries per mod (`256`).
+pub const WQ_MAX_QUEUED_PER_MOD: u32 = 256u32
+/// Maximum queued/in-flight world queries across all mods (`512`).
+pub const WQ_MAX_QUEUED_GLOBAL: u32 = 512u32
+/// Maximum unclaimed completed result bytes retained per mod (`64 MiB`).
+pub const WQ_MAX_UNCLAIMED_BYTES_PER_MOD: u64 = 64u64 * 1024u64 * 1024u64
+/// Maximum `WorldQueryDone` records returned by one `world_query_poll` vtable call (`256`).
+pub const WQ_POLL_MAX_BATCH: u64 = 256u64
+
+/// `world_query_take` return code when `id` is unknown, still pending, empty, or already taken (`-1`).
+pub const WQ_TAKE_ERR_MISSING: i64 = -1i64
+/// `world_query_take` return code when `out` is smaller than the stored payload (`-4`, not freed).
+pub const WQ_TAKE_ERR_TOO_SMALL: i64 = -4i64
+
+/// Fixed little-endian wire size of `WorldQueryDone` (`24` bytes).
+pub const WORLD_QUERY_DONE_WIRE_BYTES: u64 = 24u64
+/// Fixed little-endian wire size of `TerrainSampleReq` (`24` bytes).
+pub const TERRAIN_SAMPLE_REQ_WIRE_BYTES: u64 = 24u64
+/// Fixed little-endian wire size of a `saved_chunk_req` vtable request (`24` bytes).
+pub const SAVED_CHUNK_REQ_WIRE_BYTES: u64 = 24u64
+/// Fixed little-endian wire size of a `world_query_take` vtable request (`12` bytes).
+pub const WQ_TAKE_REQ_WIRE_BYTES: u64 = 12u64
+/// Fixed little-endian wire size of a `world_query_take` vtable response header (`12` bytes).
+pub const WQ_TAKE_RESP_HDR_WIRE_BYTES: u64 = 12u64
+
+/// Completion record returned by `WorldRead.world_query_poll`.
+///
+/// When `status == WQ_STATUS_OK && len > 0`, fetch and free the payload with
+/// `WorldRead.world_query_take(id, mut out)`. Zero-length and non-OK completions
+/// hold no retained payload.
+@derive(Copy, Eq)
+pub struct WorldQueryDone {
+    /// Non-zero request ID returned by the originating `*_req` call.
+    pub id: u64
+    /// Query kind (`WQ_KIND_*`, `1..=4`).
+    pub kind: u8
+    /// Completion status (`WQ_STATUS_*`, `0..=6`).
+    pub status: u8
+    /// `ChunkStatus.getIndex()` for `SavedChunk` and `TERRAIN_DETAIL_TERRAIN` (`0` otherwise).
+    pub chunk_status: u8
+    /// `MCS1_ACCURACY_*` / `MTS1_ACCURACY_*` for chunk and terrain payloads (`0` otherwise).
+    pub accuracy: u8
+    /// Retained payload byte length (`0` when `status != WQ_STATUS_OK` or empty).
+    pub len: u32
+    /// Kind-specific detail: `DataVersion` on `OldVer`/`NewerVer`, region count on `Regions`,
+    /// or present-chunk count on `RegionMask`.
+    pub aux: u32
+    /// Payload header flags (for example `MCS1_FLAG_FROM_LOADED`, `MCS1_FLAG_UPGRADED_DFU`,
+    /// `MCS1_FLAG_PREVIEW_ONLY`).
+    pub flags: u32
+}
+
+/// Request descriptor passed to `WorldRead.terrain_sample_req`.
+///
+/// For `TERRAIN_DETAIL_FAST_GRID` (`0`), `origin_x`/`origin_z` are block coordinates,
+/// `step` is `1 | 2 | 4 | 8 | 16`, and `count_x * count_z <= 1024` (both `>= 1`).
+/// For `TERRAIN_DETAIL_TERRAIN` (`1`), `origin_x`/`origin_z` are chunk coordinates `(cx, cz)`,
+/// and `step = 1`, `count_x = 16`, `count_z = 16`. `detail > 1` is rejected with `0`.
+@derive(Copy, Eq)
+pub struct TerrainSampleReq {
+    /// Target dimension ID (`0` overworld, `-1` nether, `1` end, or custom ID).
+    pub dim: i32
+    /// Origin block X (`detail = 0`) or chunk X (`detail = 1`).
+    pub origin_x: i32
+    /// Origin block Z (`detail = 0`) or chunk Z (`detail = 1`).
+    pub origin_z: i32
+    /// Detail level (`TERRAIN_DETAIL_FAST_GRID = 0` or `TERRAIN_DETAIL_TERRAIN = 1`).
+    pub detail: u8
+    /// Horizontal sample stride in blocks (`1 | 2 | 4 | 8 | 16`, or `1` for `detail = 1`).
+    pub step: u8
+    /// Sample count along X (`1..=255`, or `16` for `detail = 1`).
+    pub count_x: u8
+    /// Sample count along Z (`1..=255`, or `16` for `detail = 1`).
+    pub count_z: u8
+    /// Reserved flags (must be `0`).
+    pub flags: u32
+    /// Scheduling priority (lower values execute first; ties break by ascending request `id`).
+    pub priority: u32
+}
+
+/// One `(rx, rz)` Anvil region coordinate (`32 x 32` chunks) decoded from `saved_regions_req`.
+@derive(Copy, Eq)
+pub struct RegionCoord {
+    /// Region X coordinate (`cx >> 5`).
+    pub rx: i32
+    /// Region Z coordinate (`cz >> 5`).
+    pub rz: i32
+}
+
+/// Validation failure returned by `Mts1Reader.open` and `Mts1Reader.open_header`.
+@derive(Copy, Eq)
+pub enum Mts1Error {
+    /// Buffer is shorter than the 32-byte header or the declared record array.
+    Truncated,
+    /// First 4 bytes do not match `MTS1_MAGIC` (`0x3153_544D`).
+    BadMagic,
+    /// Format version is not `MTS1_VERSION` (`1`).
+    UnsupportedVersion,
+    /// Header `flags` contains bits outside `MTS1_FLAG_VALID_MASK`.
+    InvalidFlags,
+    /// `step` is not one of `1, 2, 4, 8, 16`.
+    InvalidStep,
+    /// `count_x` or `count_z` is `0`, or `count_x * count_z > 1024`.
+    InvalidDims,
+    /// `origin + (count - 1) * step` overflows signed 32-bit `i32`.
+    CoordOverflow,
+    /// `accuracy` is not `MTS1_ACCURACY_BASE_NOISE` (`1`).
+    InvalidAccuracy,
+    /// Header `reserved` byte is non-zero.
+    InvalidReserved,
+    /// Buffer has extra bytes past the end of the declared record array.
+    TrailingBytes,
+}
+
+/// Parsed and validated 32-byte `MTS1` v1 header.
+@derive(Copy, Eq)
+pub struct Mts1Header {
+    /// Format version (`1`).
+    pub version: u16
+    /// Header flags (`MTS1_FLAG_*`).
+    pub flags: u16
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X coordinate of sample `(0, 0)`.
+    pub origin_x: i32
+    /// Block Z coordinate of sample `(0, 0)`.
+    pub origin_z: i32
+    /// Sample stride in blocks (`1 | 2 | 4 | 8 | 16`).
+    pub step: u16
+    /// Number of samples along X (`>= 1`).
+    pub count_x: u16
+    /// Number of samples along Z (`>= 1`, `count_x * count_z <= 1024`).
+    pub count_z: u16
+    /// Accuracy tag (`MTS1_ACCURACY_BASE_NOISE = 1`).
+    pub accuracy: u8
+    /// Generator sea level in blocks.
+    pub sea_level: i16
+    /// Dimension minimum build/sample Y in blocks.
+    pub min_y: i16
+}
+
+/// One decoded 16-byte `MTS1` column sample record.
+@derive(Copy, Eq)
+pub struct Mts1Sample {
+    /// Top non-air block Y including fluid (`min_y - 1` clamped to `i16` when empty).
+    pub surface_y: i16
+    /// Top solid (non-fluid) block Y (`min_y - 1` clamped to `i16` when no solid exists).
+    pub floor_y: i16
+    /// Global `BlockState` ID of the solid block at `floor_y`, or `0` if none/unresolved.
+    pub top_state: u32
+    /// Global `BlockState` ID of the fluid block at `surface_y` when fluid, else `0`.
+    pub fluid_state: u32
+    /// Numeric biome ID in `minecraft:worldgen/biome` (matching `WorldRead.biome_at`).
+    pub biome_id: u32
+}
+
+/// Zero-allocation, strictly validated reader over a canonical `MTS1` v1 byte slice.
+///
+/// Safe to pass raw `MTS1` bytes straight into `Core.job_submit` workers and
+/// `on_terrain_preview` providers with `@budget(max_heap_allocs: 0)`.
+@derive(Copy, Eq)
+pub struct Mts1Reader {
+    /// Validated `MTS1` header.
+    pub header: Mts1Header
+    /// Total sample count (`count_x * count_z`, `1..=1024`).
+    pub sample_count: u32
+    /// Exact validated byte length of the `MTS1` buffer (`32 + sample_count * 16`).
+    pub total_bytes: u64
+}
+
+/// Returns a zero-initialized `WorldQueryDone`.
+@budget(max_heap_allocs: 0)
+pub fn world_query_done_empty() -> WorldQueryDone {
+    WorldQueryDone {
+        id: 0u64
+        kind: 0u8
+        status: 0u8
+        chunk_status: 0u8
+        accuracy: 0u8
+        len: 0u32
+        aux: 0u32
+        flags: 0u32
+    }
+}
+
+/// Returns a zero-initialized `TerrainSampleReq`.
+@budget(max_heap_allocs: 0)
+pub fn terrain_sample_req_empty() -> TerrainSampleReq {
+    TerrainSampleReq {
+        dim: 0i32
+        origin_x: 0i32
+        origin_z: 0i32
+        detail: 0u8
+        step: 1u8
+        count_x: 1u8
+        count_z: 1u8
+        flags: 0u32
+        priority: 0u32
+    }
+}
+
+/// Returns a zero-initialized `Mts1Sample`.
+@budget(max_heap_allocs: 0)
+pub fn mts1_sample_empty() -> Mts1Sample {
+    Mts1Sample {
+        surface_y: 0i16
+        floor_y: 0i16
+        top_state: 0u32
+        fluid_state: 0u32
+        biome_id: 0u32
+    }
+}
+
+/// Returns `true` when `req` satisfies the `WorldRead.terrain_sample_req` contract.
+/// Rejects `detail > 1`, invalid strides/dimensions, unknown flags, and coordinate overflow.
+@budget(max_heap_allocs: 0)
+pub fn terrain_sample_req_is_valid(req: TerrainSampleReq) -> bool {
+    if (req.flags & (~TERRAIN_SAMPLE_FLAG_VALID_MASK)) != 0u32 {
+        return false
+    }
+    if req.detail == TERRAIN_DETAIL_FAST_GRID {
+        let step: u16 = req.step.to_u16()
+        let cx: u16 = req.count_x.to_u16()
+        let cz: u16 = req.count_z.to_u16()
+        if !wire.mts1_is_valid_step(step) || !wire.mts1_is_valid_dims(cx, cz) {
+            return false
+        }
+        return wire.mts1_axis_fits_i32(req.origin_x, cx, step)
+            && wire.mts1_axis_fits_i32(req.origin_z, cz, step)
+    }
+    if req.detail == TERRAIN_DETAIL_TERRAIN {
+        if req.step != 1u8 || req.count_x != 16u8 || req.count_z != 16u8 {
+            return false
+        }
+        return req.origin_x >= TERRAIN_MIN_CHUNK_COORD
+            && req.origin_x <= TERRAIN_MAX_CHUNK_COORD
+            && req.origin_z >= TERRAIN_MIN_CHUNK_COORD
+            && req.origin_z <= TERRAIN_MAX_CHUNK_COORD
+    }
+    false
+}
+
+/// Returns `true` when local chunk `(lx, lz)` (`0..32`) is set in a 128-byte `saved_region_mask_req` mask.
+@budget(max_heap_allocs: 0)
+pub fn region_mask_has(mask: [u8], lx: u32, lz: u32) -> bool {
+    if mask.len() < WQ_REGION_MASK_BYTES || lx >= 32u32 || lz >= 32u32 {
+        return false
+    }
+    let bit: u64 = (lz * 32u32 + lx).to_u64()
+    let byte_idx: u64 = bit >> 3u64
+    let bit_mask: u8 = (1u8) << (bit & 7u64).to_u8()
+    (mask[byte_idx] & bit_mask) != 0u8
+}
+
+/// Returns the number of packed `(rx, rz)` entries in a `saved_regions_req` payload, or `.None` if misaligned.
+@budget(max_heap_allocs: 0)
+pub fn saved_regions_count(buf: [u8]) -> Option<u64> {
+    if (buf.len() & 7u64) != 0u64 {
+        return .None
+    }
+    .Some(buf.len() / WQ_REGION_COORD_BYTES)
+}
+
+/// Decodes entry `idx` from a packed `saved_regions_req` payload without allocating.
+@budget(max_heap_allocs: 0)
+pub fn saved_regions_get(buf: [u8], idx: u64) -> Option<RegionCoord> {
+    if (buf.len() & 7u64) != 0u64 || idx >= buf.len() / WQ_REGION_COORD_BYTES {
+        return .None
+    }
+    let off: u64 = idx * WQ_REGION_COORD_BYTES
+    .Some(RegionCoord {
+        rx: wire.get_i32_le(buf, off)
+        rz: wire.get_i32_le(buf, off + 4u64)
+    })
+}
+
+/// Parses and validates only the 32-byte `MTS1` v1 header without requiring the record body.
+@budget(max_heap_allocs: 0)
+pub fn Mts1Reader.open_header(buf: [u8]) -> Result<Mts1Header, Mts1Error> {
+    if buf.len() < MTS1_HEADER_BYTES {
+        return .Err(.Truncated)
+    }
+    if wire.get_u32_le(buf, 0u64) != MTS1_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let version: u16 = wire.get_u16_le(buf, 4u64)
+    if version != MTS1_VERSION {
+        return .Err(.UnsupportedVersion)
+    }
+    let flags: u16 = wire.get_u16_le(buf, 6u64)
+    if (flags & (~MTS1_FLAG_VALID_MASK)) != 0u16 {
+        return .Err(.InvalidFlags)
+    }
+    let dim: i32 = wire.get_i32_le(buf, 8u64)
+    let origin_x: i32 = wire.get_i32_le(buf, 12u64)
+    let origin_z: i32 = wire.get_i32_le(buf, 16u64)
+    let step: u16 = wire.get_u16_le(buf, 20u64)
+    if !wire.mts1_is_valid_step(step) {
+        return .Err(.InvalidStep)
+    }
+    let count_x: u16 = wire.get_u16_le(buf, 22u64)
+    let count_z: u16 = wire.get_u16_le(buf, 24u64)
+    if !wire.mts1_is_valid_dims(count_x, count_z) {
+        return .Err(.InvalidDims)
+    }
+    if !wire.mts1_axis_fits_i32(origin_x, count_x, step)
+        || !wire.mts1_axis_fits_i32(origin_z, count_z, step)
+    {
+        return .Err(.CoordOverflow)
+    }
+    let accuracy: u8 = buf[26u64]
+    if accuracy != MTS1_ACCURACY_BASE_NOISE {
+        return .Err(.InvalidAccuracy)
+    }
+    if buf[27u64] != 0u8 {
+        return .Err(.InvalidReserved)
+    }
+    let sea_level: i16 = wire.mcs1_u16_to_i16(wire.get_u16_le(buf, 28u64))
+    let min_y: i16 = wire.mcs1_u16_to_i16(wire.get_u16_le(buf, 30u64))
+    .Ok(Mts1Header {
+        version: version
+        flags: flags
+        dim: dim
+        origin_x: origin_x
+        origin_z: origin_z
+        step: step
+        count_x: count_x
+        count_z: count_z
+        accuracy: accuracy
+        sea_level: sea_level
+        min_y: min_y
+    })
+}
+
+/// Strictly validates an entire `MTS1` v1 buffer (header and exact byte length) without allocating.
+@budget(max_heap_allocs: 0)
+pub fn Mts1Reader.open(buf: [u8]) -> Result<Mts1Reader, Mts1Error> {
+    let hdr: Mts1Header = match Mts1Reader.open_header(buf) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let count: u64 = hdr.count_x.to_u64() * hdr.count_z.to_u64()
+    let total: u64 = MTS1_HEADER_BYTES + count * MTS1_RECORD_BYTES
+    if buf.len() < total {
+        return .Err(.Truncated)
+    }
+    if buf.len() > total {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(Mts1Reader {
+        header: hdr
+        sample_count: count.to_u32()
+        total_bytes: total
+    })
+}
+
+/// Reads the row-major sample at flat index `idx` (`0..sample_count`) from `buf`.
+/// Re-checks `buf.len()` against `r.total_bytes` so mismatched slices never trap.
+@budget(max_heap_allocs: 0)
+pub fn Mts1Reader.sample_at_index(r: Mts1Reader, buf: [u8], idx: u32) -> Option<Mts1Sample> {
+    if idx >= r.sample_count || buf.len() < r.total_bytes {
+        return .None
+    }
+    let off: u64 = MTS1_HEADER_BYTES + idx.to_u64() * MTS1_RECORD_BYTES
+    if off > buf.len() || buf.len() - off < MTS1_RECORD_BYTES {
+        return .None
+    }
+    .Some(Mts1Sample {
+        surface_y: wire.mcs1_u16_to_i16(wire.get_u16_le(buf, off))
+        floor_y: wire.mcs1_u16_to_i16(wire.get_u16_le(buf, off + 2u64))
+        top_state: wire.get_u32_le(buf, off + 4u64)
+        fluid_state: wire.get_u32_le(buf, off + 8u64)
+        biome_id: wire.get_u32_le(buf, off + 12u64)
+    })
+}
+
+/// Reads the sample at grid index `(ix, iz)` (`z * count_x + x`) from `buf`.
+@budget(max_heap_allocs: 0)
+pub fn Mts1Reader.sample(r: Mts1Reader, buf: [u8], ix: u16, iz: u16) -> Option<Mts1Sample> {
+    if ix >= r.header.count_x || iz >= r.header.count_z {
+        return .None
+    }
+    let idx: u32 = iz.to_u32() * r.header.count_x.to_u32() + ix.to_u32()
+    Mts1Reader.sample_at_index(r, buf, idx)
+}
+
+/// Returns the world block X coordinate of column index `ix`, or `.None` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn Mts1Reader.world_x(r: Mts1Reader, ix: u16) -> Option<i32> {
+    if ix >= r.header.count_x {
+        return .None
+    }
+    let wx: i64 = r.header.origin_x.to_i64() + ix.to_i64() * r.header.step.to_i64()
+    if wx < -2147483648i64 || wx > 2147483647i64 {
+        return .None
+    }
+    .Some(wx.to_i32())
+}
+
+/// Returns the world block Z coordinate of row index `iz`, or `.None` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn Mts1Reader.world_z(r: Mts1Reader, iz: u16) -> Option<i32> {
+    if iz >= r.header.count_z {
+        return .None
+    }
+    let wz: i64 = r.header.origin_z.to_i64() + iz.to_i64() * r.header.step.to_i64()
+    if wz < -2147483648i64 || wz > 2147483647i64 {
+        return .None
+    }
+    .Some(wz.to_i32())
+}
+
+/// Encodes a complete `MTS1` v1 payload (`hdr` + row-major `samples`) into `out` without allocating.
+/// Returns the written byte length, or `0` when `hdr`, `samples.len()`, or `out.len()` is invalid.
+@budget(max_heap_allocs: 0)
+pub fn mts1_encode_into(mut out: [u8], hdr: Mts1Header, samples: [Mts1Sample]) -> u64 {
+    if hdr.version != MTS1_VERSION {
+        return 0u64
+    }
+    let .Some(need) = wire.mts1_total_bytes(hdr.count_x, hdr.count_z) else {
+        return 0u64
+    }
+    let count: u64 = hdr.count_x.to_u64() * hdr.count_z.to_u64()
+    if samples.len() != count || out.len() < need {
+        return 0u64
+    }
+    if !wire.mts1_write_header(
+        mut out,
+        hdr.flags,
+        hdr.dim,
+        hdr.origin_x,
+        hdr.origin_z,
+        hdr.step,
+        hdr.count_x,
+        hdr.count_z,
+        hdr.accuracy,
+        hdr.sea_level,
+        hdr.min_y,
+    ) {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let s: Mts1Sample = samples[i]
+        let off: u64 = MTS1_HEADER_BYTES + i * MTS1_RECORD_BYTES
+        if !wire.mts1_write_record(mut out, off, s.surface_y, s.floor_y, s.top_state, s.fluid_state, s.biome_id) {
+            return 0u64
+        }
+        i += 1u64
+    }
+    need
+}
+
+// --- Vtable wire codecs (all zero-allocation) ---
+
+/// Encodes a `WorldQueryDone` into `out[0..24]` (little-endian).
+@budget(max_heap_allocs: 0)
+pub fn encode_world_query_done(mut out: [u8], d: WorldQueryDone) -> bool {
+    if out.len() < WORLD_QUERY_DONE_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, d.id)
+    out[8u64] = d.kind
+    out[9u64] = d.status
+    out[10u64] = d.chunk_status
+    out[11u64] = d.accuracy
+    wire.put_u32_le(mut out, 12u64, d.len)
+    wire.put_u32_le(mut out, 16u64, d.aux)
+    wire.put_u32_le(mut out, 20u64, d.flags)
+    true
+}
+
+/// Decodes a `WorldQueryDone` from `src[0..24]` (little-endian).
+@budget(max_heap_allocs: 0)
+pub fn decode_world_query_done(src: [u8]) -> Option<WorldQueryDone> {
+    if src.len() < WORLD_QUERY_DONE_WIRE_BYTES {
+        return .None
+    }
+    let kind: u8 = src[8u64]
+    let status: u8 = src[9u64]
+    if kind < WQ_KIND_REGIONS || kind > WQ_KIND_TERRAIN_SAMPLE || status > WQ_STATUS_ERR {
+        return .None
+    }
+    .Some(WorldQueryDone {
+        id: wire.get_u64_le(src, 0u64)
+        kind: kind
+        status: status
+        chunk_status: src[10u64]
+        accuracy: src[11u64]
+        len: wire.get_u32_le(src, 12u64)
+        aux: wire.get_u32_le(src, 16u64)
+        flags: wire.get_u32_le(src, 20u64)
+    })
+}
+
+/// Encodes a `TerrainSampleReq` into `out[0..24]` (little-endian).
+@budget(max_heap_allocs: 0)
+pub fn encode_terrain_sample_req(mut out: [u8], req: TerrainSampleReq) -> bool {
+    if out.len() < TERRAIN_SAMPLE_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, req.dim)
+    wire.put_i32_le(mut out, 4u64, req.origin_x)
+    wire.put_i32_le(mut out, 8u64, req.origin_z)
+    out[12u64] = req.detail
+    out[13u64] = req.step
+    out[14u64] = req.count_x
+    out[15u64] = req.count_z
+    wire.put_u32_le(mut out, 16u64, req.flags)
+    wire.put_u32_le(mut out, 20u64, req.priority)
+    true
+}
+
+/// Decodes a `TerrainSampleReq` from `src[0..24]` (little-endian).
+@budget(max_heap_allocs: 0)
+pub fn decode_terrain_sample_req(src: [u8]) -> Option<TerrainSampleReq> {
+    if src.len() < TERRAIN_SAMPLE_REQ_WIRE_BYTES {
+        return .None
+    }
+    .Some(TerrainSampleReq {
+        dim: wire.get_i32_le(src, 0u64)
+        origin_x: wire.get_i32_le(src, 4u64)
+        origin_z: wire.get_i32_le(src, 8u64)
+        detail: src[12u64]
+        step: src[13u64]
+        count_x: src[14u64]
+        count_z: src[15u64]
+        flags: wire.get_u32_le(src, 16u64)
+        priority: wire.get_u32_le(src, 20u64)
+    })
+}
+
+/// Encodes a `saved_chunk_req` vtable request into `out[0..24]` (little-endian).
+@budget(max_heap_allocs: 0)
+pub fn encode_saved_chunk_req(
+    mut out: [u8],
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    min_status: u8,
+    flags: u32,
+    priority: u32,
+) -> bool {
+    if out.len() < SAVED_CHUNK_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_i32_le(mut out, 4u64, cx)
+    wire.put_i32_le(mut out, 8u64, cz)
+    out[12u64] = min_status
+    out[13u64] = 0u8
+    out[14u64] = 0u8
+    out[15u64] = 0u8
+    wire.put_u32_le(mut out, 16u64, flags)
+    wire.put_u32_le(mut out, 20u64, priority)
+    true
+}
+
+/// Decodes a `saved_chunk_req` vtable request `(dim, cx, cz, min_status, flags, priority)` from `src[0..24]`.
+/// Rejects non-zero reserved padding bytes `13..16`.
+@budget(max_heap_allocs: 0)
+pub fn decode_saved_chunk_req(src: [u8]) -> Option<(i32, i32, i32, u8, u32, u32)> {
+    if src.len() < SAVED_CHUNK_REQ_WIRE_BYTES {
+        return .None
+    }
+    if src[13u64] != 0u8 || src[14u64] != 0u8 || src[15u64] != 0u8 {
+        return .None
+    }
+    .Some((
+        wire.get_i32_le(src, 0u64),
+        wire.get_i32_le(src, 4u64),
+        wire.get_i32_le(src, 8u64),
+        src[12u64],
+        wire.get_u32_le(src, 16u64),
+        wire.get_u32_le(src, 20u64),
+    ))
+}
+
+/// Encodes a `world_query_take` vtable request `(id, max_bytes)` into `out[0..12]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_wq_take_req(mut out: [u8], id: u64, max_bytes: u32) -> bool {
+    if out.len() < WQ_TAKE_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, id)
+    wire.put_u32_le(mut out, 8u64, max_bytes)
+    true
+}
+
+/// Decodes a `world_query_take` vtable request `(id, max_bytes)` from `src[0..12]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_wq_take_req(src: [u8]) -> Option<(u64, u32)> {
+    if src.len() < WQ_TAKE_REQ_WIRE_BYTES {
+        return .None
+    }
+    .Some((wire.get_u64_le(src, 0u64), wire.get_u32_le(src, 8u64)))
+}
+
+/// Encodes a `world_query_take` vtable response header `(status, len_hint)` into `out[0..12]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_wq_take_resp_hdr(mut out: [u8], status: i64, len_hint: u32) -> bool {
+    if out.len() < WQ_TAKE_RESP_HDR_WIRE_BYTES {
+        return false
+    }
+    wire.put_i64_le(mut out, 0u64, status)
+    wire.put_u32_le(mut out, 8u64, len_hint)
+    true
+}
+
+/// Decodes a `world_query_take` vtable response header `(status, len_hint)` from `src[0..12]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_wq_take_resp_hdr(src: [u8]) -> Option<(i64, u32)> {
+    if src.len() < WQ_TAKE_RESP_HDR_WIRE_BYTES {
+        return .None
+    }
+    .Some((wire.get_i64_le(src, 0u64), wire.get_u32_le(src, 8u64)))
+}
+
+// --- Deterministic SimHost world-query queue (mirrors `jobs.blood`) ---
+
+/// One pending simulated world query queued on `SimHost`.
+@derive(Copy, Eq)
+pub struct SimWorldQueryReq {
+    /// Assigned non-zero query ID.
+    pub id: u64
+    /// Query kind (`WQ_KIND_*`, `1..=4`).
+    pub kind: u8
+    /// Target dimension ID.
+    pub dim: i32
+    /// `rx` (`RegionMask`), `cx` (`SavedChunk`), `origin_x` (`TerrainSample`), or `0` (`Regions`).
+    pub x: i32
+    /// `rz` (`RegionMask`), `cz` (`SavedChunk`), `origin_z` (`TerrainSample`), or `0` (`Regions`).
+    pub z: i32
+    /// `min_status` for `SavedChunk`, or `detail` for `TerrainSample`.
+    pub param0: u8
+    /// `step` for `TerrainSample` (`0` otherwise).
+    pub step: u8
+    /// `count_x` for `TerrainSample` (`0` otherwise).
+    pub count_x: u8
+    /// `count_z` for `TerrainSample` (`0` otherwise).
+    pub count_z: u8
+    /// Request flags.
+    pub flags: u32
+    /// Scheduling priority (lower first, `id` tie-break).
+    pub priority: u32
+}
+
+/// One completed simulated world query awaiting `world_query_poll` or `world_query_take`.
+pub struct SimDoneWorldQuery {
+    /// Completion metadata.
+    pub meta: WorldQueryDone
+    /// Retained payload bytes (empty when `status != WQ_STATUS_OK` or `len == 0`).
+    pub payload: Vec<u8>
+}
+
+/// Deterministic in-memory world-query state stored on `SimState`.
+pub struct SimWorldQueryState {
+    /// Next non-zero query ID to issue.
+    pub next_id: u64
+    /// Maximum queued queries accepted (defaults to `WQ_MAX_QUEUED_PER_MOD`).
+    pub max_queued: u32
+    /// Maximum unclaimed completed payload bytes (defaults to `WQ_MAX_UNCLAIMED_BYTES_PER_MOD`).
+    pub budget_bytes: u64
+    /// Current retained payload bytes across `done` and `unclaimed`.
+    pub bytes: u64
+    /// Pending queries waiting to be popped or completed by test code.
+    pub queued: Vec<SimWorldQueryReq>
+    /// Completed queries waiting for `world_query_poll`.
+    pub done: Vec<SimDoneWorldQuery>
+    /// Polled `WQ_STATUS_OK` queries with non-empty payloads waiting for `world_query_take`.
+    pub unclaimed: Vec<SimDoneWorldQuery>
+}
+
+/// Creates an empty `SimWorldQueryState` with production per-mod caps (`256` queued, `64 MiB`).
+pub fn sim_world_query_state_new() -> SimWorldQueryState {
+    SimWorldQueryState {
+        next_id: 1u64
+        max_queued: WQ_MAX_QUEUED_PER_MOD
+        budget_bytes: WQ_MAX_UNCLAIMED_BYTES_PER_MOD
+        bytes: 0u64
+        queued: []
+        done: []
+        unclaimed: []
+    }
+}
+
+priv fn sim_wq_sub_bytes(mut ws: SimWorldQueryState, n: u64) {
+    if n >= ws.bytes {
+        ws.bytes = 0u64
+    } else {
+        ws.bytes -= n
+    }
+}
+
+priv fn sim_wq_copy_slice(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn sim_wq_remove_queued_ordered(mut v: Vec<SimWorldQueryReq>, idx: u64) -> Option<SimWorldQueryReq> {
+    if idx >= v.len() {
+        return .None
+    }
+    let taken: SimWorldQueryReq = v[idx]
+    let i: u64 = idx
+    let last: u64 = v.len() - 1u64
+    while i < last {
+        v[i] = v[i + 1u64]
+        i += 1u64
+    }
+    let _p: Option<SimWorldQueryReq> = try { .Some(v.pop()?) } catch { std.NotFound { .. } => .None }
+    .Some(taken)
+}
+
+priv fn sim_wq_remove_done_ordered(mut v: Vec<SimDoneWorldQuery>, idx: u64) -> Option<SimDoneWorldQuery> {
+    if idx >= v.len() {
+        return .None
+    }
+    let dummy: SimDoneWorldQuery = SimDoneWorldQuery { meta: world_query_done_empty(), payload: [] }
+    let taken: SimDoneWorldQuery = std.mem.replace<SimDoneWorldQuery>(mut v[idx], move dummy)
+    let i: u64 = idx
+    let last: u64 = v.len() - 1u64
+    while i < last {
+        let hole: SimDoneWorldQuery = SimDoneWorldQuery { meta: world_query_done_empty(), payload: [] }
+        let next: SimDoneWorldQuery = std.mem.replace<SimDoneWorldQuery>(mut v[i + 1u64], move hole)
+        v[i] = move next
+        i += 1u64
+    }
+    let _p: Option<SimDoneWorldQuery> = try { .Some(v.pop()?) } catch { std.NotFound { .. } => .None }
+    .Some(move taken)
+}
+
+priv fn sim_wq_enqueue(
+    mut ws: SimWorldQueryState,
+    kind: u8,
+    dim: i32,
+    x: i32,
+    z: i32,
+    param0: u8,
+    step: u8,
+    count_x: u8,
+    count_z: u8,
+    flags: u32,
+    priority: u32,
+) -> u64 {
+    if ws.queued.len() >= ws.max_queued.to_u64() || ws.bytes >= ws.budget_bytes {
+        return 0u64
+    }
+    if ws.next_id == 0u64 {
+        ws.next_id = 1u64
+    }
+    let id: u64 = ws.next_id
+    if id == std.u64.MAX {
+        return 0u64
+    }
+    ws.next_id = id + 1u64
+    ws.queued.push(SimWorldQueryReq {
+        id: id
+        kind: kind
+        dim: dim
+        x: x
+        z: z
+        param0: param0
+        step: step
+        count_x: count_x
+        count_z: count_z
+        flags: flags
+        priority: priority
+    })
+    id
+}
+
+/// Enqueues a simulated `saved_regions_req` on `ws` (returns `0` when full).
+pub fn sim_wq_saved_regions_in(mut ws: SimWorldQueryState, dim: i32) -> u64 {
+    sim_wq_enqueue(mut ws, WQ_KIND_REGIONS, dim, 0i32, 0i32, 0u8, 0u8, 0u8, 0u8, 0u32, 0u32)
+}
+
+/// Enqueues a simulated `saved_region_mask_req` on `ws` (returns `0` when full).
+pub fn sim_wq_saved_region_mask_in(mut ws: SimWorldQueryState, dim: i32, rx: i32, rz: i32) -> u64 {
+    sim_wq_enqueue(mut ws, WQ_KIND_REGION_MASK, dim, rx, rz, 0u8, 0u8, 0u8, 0u8, 0u32, 0u32)
+}
+
+/// Enqueues a simulated `saved_chunk_req` on `ws` (returns `0` on invalid flags or when full).
+pub fn sim_wq_saved_chunk_in(
+    mut ws: SimWorldQueryState,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    min_status: u8,
+    flags: u32,
+    priority: u32,
+) -> u64 {
+    if (flags & (~SAVED_FLAG_VALID_MASK)) != 0u32 {
+        return 0u64
+    }
+    sim_wq_enqueue(mut ws, WQ_KIND_SAVED_CHUNK, dim, cx, cz, min_status, 0u8, 0u8, 0u8, flags, priority)
+}
+
+/// Enqueues a simulated `terrain_sample_req` on `ws` (returns `0` on invalid request or when full).
+pub fn sim_wq_terrain_sample_in(mut ws: SimWorldQueryState, req: TerrainSampleReq) -> u64 {
+    if !terrain_sample_req_is_valid(req) {
+        return 0u64
+    }
+    sim_wq_enqueue(
+        mut ws,
+        WQ_KIND_TERRAIN_SAMPLE,
+        req.dim,
+        req.origin_x,
+        req.origin_z,
+        req.detail,
+        req.step,
+        req.count_x,
+        req.count_z,
+        req.flags,
+        req.priority,
+    )
+}
+
+/// Cancels one simulated world query (`id != 0`) or all queries (`id == 0`) on `ws`.
+pub fn sim_wq_cancel_in(mut ws: SimWorldQueryState, id: u64) -> bool {
+    if id == 0u64 {
+        let any: bool = !ws.queued.is_empty() || !ws.done.is_empty() || !ws.unclaimed.is_empty()
+        ws.queued.clear()
+        ws.done.clear()
+        ws.unclaimed.clear()
+        ws.bytes = 0u64
+        return any
+    }
+    let qi: u64 = 0u64
+    while qi < ws.queued.len() {
+        if ws.queued[qi].id == id {
+            if sim_wq_remove_queued_ordered(mut ws.queued, qi) is .Some(q) {
+                ws.done.push(SimDoneWorldQuery {
+                    meta: WorldQueryDone {
+                        id: q.id
+                        kind: q.kind
+                        status: WQ_STATUS_CANCELLED
+                        chunk_status: 0u8
+                        accuracy: 0u8
+                        len: 0u32
+                        aux: 0u32
+                        flags: 0u32
+                    }
+                    payload: []
+                })
+                return true
+            }
+        }
+        qi += 1u64
+    }
+    let di: u64 = 0u64
+    while di < ws.done.len() {
+        if ws.done[di].meta.id == id {
+            if sim_wq_remove_done_ordered(mut ws.done, di) is .Some(d) {
+                sim_wq_sub_bytes(mut ws, d.payload.len())
+                return true
+            }
+        }
+        di += 1u64
+    }
+    let ui: u64 = 0u64
+    while ui < ws.unclaimed.len() {
+        if ws.unclaimed[ui].meta.id == id {
+            let rem: Option<SimDoneWorldQuery> = try { .Some(ws.unclaimed.swap_remove(ui)?) } catch { std.NotFound { .. } => .None }
+            if rem is .Some(d) {
+                sim_wq_sub_bytes(mut ws, d.payload.len())
+                return true
+            }
+        }
+        ui += 1u64
+    }
+    false
+}
+
+/// Pops up to `cap` completed `WorldQueryDone` records from `ws`, moving non-empty `Ok` payloads to `unclaimed`.
+pub fn sim_wq_poll_vec(mut ws: SimWorldQueryState, cap: u64) -> Vec<WorldQueryDone> {
+    let popped: Vec<WorldQueryDone> = []
+    while popped.len() < cap && !ws.done.is_empty() {
+        let .Some(d) = sim_wq_remove_done_ordered(mut ws.done, 0u64) else {
+            break
+        }
+        popped.push(d.meta)
+        if d.meta.status == WQ_STATUS_OK && d.payload.len() > 0u64 {
+            ws.unclaimed.push(move d)
+        } else {
+            sim_wq_sub_bytes(mut ws, d.payload.len())
+        }
+    }
+    popped
+}
+
+/// Takes and frees a polled simulated world-query payload, returning `(len, bytes)`,
+/// `(WQ_TAKE_ERR_TOO_SMALL, [])` without freeing, or `(WQ_TAKE_ERR_MISSING, [])`.
+pub fn sim_wq_take_vec(mut ws: SimWorldQueryState, id: u64, out_cap: u64) -> (i64, Vec<u8>) {
+    if id == 0u64 {
+        return (WQ_TAKE_ERR_MISSING, [])
+    }
+    let ui: u64 = 0u64
+    while ui < ws.unclaimed.len() {
+        if ws.unclaimed[ui].meta.id == id {
+            let plen: u64 = ws.unclaimed[ui].payload.len()
+            if out_cap < plen {
+                return (WQ_TAKE_ERR_TOO_SMALL, [])
+            }
+            let rem: Option<SimDoneWorldQuery> = try { .Some(ws.unclaimed.swap_remove(ui)?) } catch { std.NotFound { .. } => .None }
+            if rem is .Some(d) {
+                sim_wq_sub_bytes(mut ws, plen)
+                return (plen.to_i64(), move d.payload)
+            }
+        }
+        ui += 1u64
+    }
+    (WQ_TAKE_ERR_MISSING, [])
+}
+
+/// Returns the number of queued (incomplete) simulated world queries on `SimHost`.
+pub fn sim_world_query_queued_len(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        st.world_queries.queued.len()
+    })
+}
+
+/// Peeks the highest-priority queued simulated world query (lowest `priority`, then lowest `id`).
+pub fn sim_world_query_peek_next(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Option<SimWorldQueryReq> {
+    std.sync.Shared.with_mutex<SimState, Option<SimWorldQueryReq>>(s, |mut st: SimState| -> Option<SimWorldQueryReq> {
+        if st.world_queries.queued.is_empty() {
+            return .None
+        }
+        let best: u64 = 0u64
+        let i: u64 = 1u64
+        while i < st.world_queries.queued.len() {
+            let cur: SimWorldQueryReq = st.world_queries.queued[i]
+            let b: SimWorldQueryReq = st.world_queries.queued[best]
+            if cur.priority < b.priority || (cur.priority == b.priority && cur.id < b.id) {
+                best = i
+            }
+            i += 1u64
+        }
+        .Some(st.world_queries.queued[best])
+    })
+}
+
+/// Completes a queued simulated world query with explicit status, metadata, and payload.
+/// Enforces `WQ_MAX_PAYLOAD_BYTES` and `budget_bytes` (downgrading to `WQ_STATUS_ERR` on overflow).
+/// Returns `false` when `id` is not currently queued.
+pub fn sim_world_query_complete(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    id: u64,
+    status: u8,
+    chunk_status: u8,
+    accuracy: u8,
+    aux: u32,
+    flags: u32,
+    payload: [u8],
+) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let found: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < st.world_queries.queued.len() {
+            if st.world_queries.queued[i].id == id {
+                found = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        let .Some(idx) = found else {
+            return false
+        }
+        let .Some(req) = sim_wq_remove_queued_ordered(mut st.world_queries.queued, idx) else {
+            return false
+        }
+        let final_status: u8 = if status > WQ_STATUS_ERR { WQ_STATUS_ERR } else { status }
+        let out_vec: Vec<u8> = []
+        if final_status == WQ_STATUS_OK && payload.len() > 0u64 {
+            let plen: u64 = payload.len()
+            if plen > WQ_MAX_PAYLOAD_BYTES
+                || plen > st.world_queries.budget_bytes
+                || st.world_queries.bytes > st.world_queries.budget_bytes - plen
+            {
+                final_status = WQ_STATUS_ERR
+            } else {
+                st.world_queries.bytes += plen
+                out_vec = sim_wq_copy_slice(payload)
+            }
+        }
+        let out_len: u32 = out_vec.len().to_u32()
+        st.world_queries.done.push(SimDoneWorldQuery {
+            meta: WorldQueryDone {
+                id: req.id
+                kind: req.kind
+                status: final_status
+                chunk_status: chunk_status
+                accuracy: accuracy
+                len: out_len
+                aux: aux
+                flags: flags
+            }
+            payload: move out_vec
+        })
+        true
+    })
+}
+
+/// Overrides the simulated world-query queue cap and unclaimed-byte budget on `SimHost`.
+pub fn sim_world_query_set_limits(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    max_queued: u32,
+    budget_bytes: u64,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.world_queries.max_queued = max_queued
+        st.world_queries.budget_bytes = budget_bytes
+    })
+}
+
+/// Clears all queued, completed, and unclaimed simulated world queries on `SimHost`.
+pub fn sim_world_query_reset(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        let _any: bool = sim_wq_cancel_in(mut st.world_queries, 0u64)
+    })
+}
