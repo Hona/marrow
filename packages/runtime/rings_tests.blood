@@ -3293,3 +3293,211 @@ test "rt_live_gl_dispatch_bind_terrain_entity_vbo_fails_closed" {
         }
     }
 }
+
+test "msav autosave coalesces on frozen world time and backs off on fault" {
+    let ffs: std.sync.Shared<std.sync.Mutex<WsaveFaultFsState>> = wsave_fault_fs_new()
+    defer std.sync.Shared.release_mutex(move ffs)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let wdir: str = rt_test_temp_dir("msav_autosave_main")
+        let wdir_b: str = rt_test_temp_dir("msav_autosave_blocked")
+        let wdir_f: str = rt_test_temp_dir("msav_autosave_fault")
+        let wdir_live: str = rt_test_temp_dir("msav_autosave_live")
+        let gdir_live: str = rt_test_temp_dir("msav_autosave_game")
+        defer lt_rm_tree_quiet(wdir)
+        defer lt_rm_tree_quiet(wdir_b)
+        defer lt_rm_tree_quiet(wdir_f)
+        defer lt_rm_tree_quiet(wdir_live)
+        defer lt_rm_tree_quiet(gdir_live)
+
+        let .Some(paths) = save.build_world_save_journal_paths(wdir, "vatmod") else {
+            assert false
+            return
+        }
+        let .Some(paths_b) = save.build_world_save_journal_paths(wdir_b, "vatmod") else {
+            assert false
+            return
+        }
+        let .Some(paths_f) = save.build_world_save_journal_paths(wdir_f, "vatmod") else {
+            assert false
+            return
+        }
+        let .Some(paths_live) = save.build_world_save_journal_paths(wdir_live, "vatmod") else {
+            assert false
+            return
+        }
+
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        let empty_mods: Vec<ModMeta> = Vec.new<ModMeta>()
+        let buf: [u8; 64] = [0u8; 64]
+
+        // 1. Clean core and unbound dirty core do not arm tick hooks or flush.
+        let core: RuntimeCore = RuntimeCore.new()
+        core.frame_addr = f_addr
+        core.mod_count = 1u32
+        core.shader_host_enabled = false
+        core.loader.active_hooks_mask = wire.HOOK_BLOCK_PLACE
+        core.host_flags = wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_SERVER
+        wire.put_i64_le(mut core.frame.bytes, wire.HF_WORLD_TIME_TICKS, 6000i64)
+        assert !rt_has_pending_dirty_saves(core)
+        assert (compute_active_hooks(core, empty_mods) & (wire.HOOK_SERVER_TICK | wire.HOOK_CLIENT_TICK)) == 0u64
+
+        assert rt_save_blob_put(mut core, 0u32, "vatmod", 1u64, "unbound")
+        assert !rt_has_pending_dirty_saves(core)
+        assert rt_maybe_autosave_world_blobs(mut core, 1_000_000_000u64) == 0u32
+        assert core.dirty_save_since_ns == 0u64
+
+        // 2. Binding world_dir arms tick hooks (server: SERVER_TICK only; client: both).
+        core.world_dir = wdir.clone()
+        assert rt_has_pending_dirty_saves(core)
+        let srv_mask: u64 = compute_active_hooks(core, empty_mods)
+        assert (srv_mask & wire.HOOK_SERVER_TICK) != 0u64
+        assert (srv_mask & wire.HOOK_CLIENT_TICK) == 0u64
+        assert (srv_mask & wire.HOOK_BLOCK_PLACE) != 0u64
+
+        core.host_flags = wire.HOST_FLAG_HEADLESS
+        let cli_mask: u64 = compute_active_hooks(core, empty_mods)
+        assert (cli_mask & wire.HOOK_SERVER_TICK) != 0u64
+        assert (cli_mask & wire.HOOK_CLIENT_TICK) != 0u64
+
+        core.active_hooks_mask = cli_mask
+        write_active_mask(f_addr, cli_mask)
+
+        // 3. Frozen HF_WORLD_TIME_TICKS (doDaylightCycle=false): coalesces for < 2s and flushes at >= 2s.
+        assert rt_maybe_autosave_world_blobs(mut core, 1_000_000_000u64) == 0u32
+        assert core.dirty_save_since_ns == 1_000_000_000u64
+        assert !rt_test_path_exists(paths.primary)
+
+        assert rt_maybe_autosave_world_blobs(mut core, 2_000_000_000u64) == 0u32
+        assert !rt_test_path_exists(paths.primary)
+
+        // Mid-window overwrite must not push out the original deadline (no starvation).
+        assert rt_save_blob_put(mut core, 0u32, "vatmod", 1u64, "vat-count=2")
+        assert rt_save_mark_dirty_store(mut core.save_blobs, mut core.dirty_saves, 0u32, "vatmod")
+        assert rt_maybe_autosave_world_blobs(mut core, 2_999_999_999u64) == 0u32
+        assert core.dirty_save_since_ns == 1_000_000_000u64
+        assert !rt_test_path_exists(paths.primary)
+
+        assert wire.get_i64_le(core.frame.bytes, wire.HF_WORLD_TIME_TICKS) == 6000i64
+        assert rt_maybe_autosave_world_blobs(mut core, 3_000_000_000u64) == 1u32
+        assert rt_test_path_exists(paths.primary)
+        assert !save.DirtySaveTracker.any_dirty(core.dirty_saves)
+        assert core.dirty_save_since_ns == 0u64
+        assert (core.active_hooks_mask & (wire.HOOK_SERVER_TICK | wire.HOOK_CLIENT_TICK)) == 0u64
+        assert (core.active_hooks_mask & wire.HOOK_BLOCK_PLACE) != 0u64
+        assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & (wire.HOOK_SERVER_TICK | wire.HOOK_CLIENT_TICK)) == 0u64
+
+        // 4. Fresh RuntimeCore (simulated hard kill without rt_shutdown) loads the exact blob back.
+        let fresh: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut fresh, wdir) == 1u32
+        let n_fresh: i64 = rt_save_blob_get(fresh, 0u32, 1u64, mut buf)
+        assert n_fresh == 11i64
+        assert bytes_to_str(buf[0u64..11u64]) == "vat-count=2"
+
+        // 5. now_ns == 0 latches 1 instead of 0 sentinel, and rt_clear_world_saves clears it.
+        assert rt_save_blob_put(mut core, 0u32, "vatmod", 2u64, "zero-ts")
+        assert rt_maybe_autosave_world_blobs(mut core, 0u64) == 0u32
+        assert core.dirty_save_since_ns == 1u64
+        rt_clear_world_saves(mut core)
+        assert core.dirty_save_since_ns == 0u64
+        assert !rt_has_pending_dirty_saves(core)
+
+        // 6. Load-blocked world neither arms tick hooks nor overwrites the existing .msav.
+        let seed_b: RuntimeCore = RuntimeCore.new()
+        assert rt_save_blob_put(mut seed_b, 0u32, "vatmod", 1u64, "keep-b")
+        assert rt_save_world_blobs(mut seed_b, wdir_b, 10u64) == 1u32
+        std.sys.Fs.write(paths_b.primary, rt_copy_slice_to_vec("corrupt-bytes"))?
+        let corrupt_before: Vec<u8> = std.sys.Fs.read(paths_b.primary)?
+
+        let blocked: RuntimeCore = RuntimeCore.new()
+        blocked.world_dir = wdir_b.clone()
+        blocked.mod_count = 1u32
+        blocked.shader_host_enabled = false
+        assert rt_load_world_blobs(mut blocked, wdir_b) == 0u32
+        assert rt_save_world_load_blocked(blocked, wdir_b)
+        blocked.save_blobs.mod_ids[0u64] = "vatmod"
+        let _mk: bool = save.DirtySaveTracker.mark_dirty(mut blocked.dirty_saves, 0u64)
+        assert !rt_has_pending_dirty_saves(blocked)
+        assert (compute_active_hooks(blocked, empty_mods) & (wire.HOOK_SERVER_TICK | wire.HOOK_CLIENT_TICK)) == 0u64
+        assert rt_maybe_autosave_world_blobs(mut blocked, 10_000_000_000u64) == 0u32
+        assert rt_maybe_autosave_world_blobs(mut blocked, 20_000_000_000u64) == 0u32
+        assert std.bytes.eq(std.sys.Fs.read(paths_b.primary)?.view_of(), corrupt_before.view_of())
+
+        // 7. Transient save failure backs off for another WORLD_SAVE_AUTOSAVE_NS before retrying.
+        std.sync.Shared.with_mutex(ffs) { mut s =>
+            s.fail_rename_from = paths_f.temp.clone()
+            s.fail_rename_to = paths_f.primary.clone()
+            s.fail_rename_kind = std.sys.IoKind.Denied
+            s.fail_rename_active = true
+        }
+        let faulty: RuntimeCore = RuntimeCore.new()
+        faulty.world_dir = wdir_f.clone()
+        faulty.mod_count = 1u32
+        faulty.shader_host_enabled = false
+        faulty.host_flags = wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_SERVER
+        assert rt_save_blob_put(mut faulty, 0u32, "vatmod", 1u64, "retry-ok")
+        faulty.active_hooks_mask = compute_active_hooks(faulty, empty_mods)
+        assert (faulty.active_hooks_mask & wire.HOOK_SERVER_TICK) != 0u64
+
+        provide { WsaveFaultFs(ffs) } {
+            assert rt_maybe_autosave_world_blobs(mut faulty, 10_000_000_000u64) == 0u32
+            assert faulty.dirty_save_since_ns == 10_000_000_000u64
+            assert rt_maybe_autosave_world_blobs(mut faulty, 12_000_000_000u64) == 0u32
+            assert faulty.dirty_save_since_ns == 12_000_000_000u64
+        }
+        assert save.DirtySaveTracker.is_dirty(faulty.dirty_saves, 0u64)
+        assert !rt_test_path_exists(paths_f.primary)
+        assert (faulty.active_hooks_mask & wire.HOOK_SERVER_TICK) != 0u64
+
+        wsave_fault_fs_clear(ffs)
+        assert rt_maybe_autosave_world_blobs(mut faulty, 13_999_999_999u64) == 0u32
+        assert !rt_test_path_exists(paths_f.primary)
+        assert rt_maybe_autosave_world_blobs(mut faulty, 14_000_000_000u64) == 1u32
+        assert rt_test_path_exists(paths_f.primary)
+        assert !save.DirtySaveTracker.any_dirty(faulty.dirty_saves)
+        assert faulty.dirty_save_since_ns == 0u64
+        assert (faulty.active_hooks_mask & wire.HOOK_SERVER_TICK) == 0u64
+
+        // 8. Live HostBridge + RuntimeSave + flush_bridge_outputs arms HF_ACTIVE_HOOKS_MASK immediately.
+        provide { std.sys.Random.Live, LiveGlDispatch } {
+            rt_shutdown()
+            let live_frame: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(live_frame)
+            let sflags: u32 = wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_SERVER
+            test_init_offheap_frame(live_frame, 0u64, 0u64, 0u64, wire.MC_26_1_2, sflags)
+            assert test_set_cfg(sflags.to_u64(), "game_dir", gdir_live) == 0i32
+            assert test_set_cfg(0u64, "world_dir", wdir_live) == 0i32
+            assert rt_init(live_frame, 0u64) == 0i32
+            defer {
+                let _c: i32 = test_set_cfg(0u64, "world_dir", "")
+                rt_shutdown()
+            }
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let lc: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            lc.mod_count = 1u32
+            lc.shader_host_enabled = false
+            lc.loader.active_hooks_mask = wire.HOOK_BLOCK_PLACE
+            let lb: HostBridge = std.hot.box_take<HostBridge>(bh)
+            lc.active_hooks_mask = rt_compute_active_hooks(lc, lb.mods)
+            write_active_mask(live_frame, lc.active_hooks_mask)
+            assert (raw_read_u64(live_frame + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_SERVER_TICK) == 0u64
+
+            rt_borrow_live_world(mut lc, mut lb)
+            lb.active_mod_id = "vatmod"
+            lb.active_mod_slot = 0u32
+            std.hot.box_put<HostBridge>(bh, move lb)
+            provide { RuntimeSave(bh) } {
+                assert marrow.Save.save_blob(9u64, "bridge-dirty")
+                marrow.Save.mark_dirty()
+            }
+            let _of: u32 = flush_bridge_outputs(mut lc, live_frame)
+            assert (raw_read_u64(live_frame + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_SERVER_TICK) != 0u64
+            assert rt_maybe_autosave_world_blobs(mut lc, 100_000_000_000u64) == 0u32
+            assert rt_maybe_autosave_world_blobs(mut lc, 102_000_000_000u64) == 1u32
+            assert rt_test_path_exists(paths_live.primary)
+            assert (raw_read_u64(live_frame + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_SERVER_TICK) == 0u64
+            std.hot.box_put<RuntimeCore>(ch, move lc)
+        }
+    }
+}

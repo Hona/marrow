@@ -3949,9 +3949,13 @@ public final class HostCoreRuntime {
             ensureServerInitialized();
         }
         clearPendingWorldLoadChunkIngest();
-        Path dir = targetWorldDir != null ? targetWorldDir.toAbsolutePath() : this.worldDir;
+        Path prev = this.worldDir;
+        Path dir = targetWorldDir != null ? targetWorldDir.toAbsolutePath() : prev;
         if (dir != null) {
             this.worldDir = dir;
+            if (!dir.equals(prev) && backend.isBound()) {
+                sendConfig(0L, "world_dir", dir.toString());
+            }
         }
         int out = dispatchIfActive(HostAbi.HOOK_WORLD_SAVE);
         drainServerCommands();

@@ -3780,6 +3780,15 @@ priv fn flush_bridge_outputs(
     if has_deferred_b3d_mesh && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
         core.active_hooks_mask = core.active_hooks_mask | wire.HOOK_WORLD_RENDER_INSTANCED
     }
+    let dirty_hooks_changed: bool = false
+    if rt_has_pending_dirty_saves(core) {
+        let prev_mask: u64 = core.active_hooks_mask
+        core.active_hooks_mask = core.active_hooks_mask | wire.HOOK_SERVER_TICK
+        if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
+            core.active_hooks_mask = core.active_hooks_mask | wire.HOOK_CLIENT_TICK
+        }
+        dirty_hooks_changed = core.active_hooks_mask != prev_mask
+    }
 
     flush_pending_logs_vec(mut core, logs)
     let ti: u64 = 0u64
@@ -3805,6 +3814,9 @@ priv fn flush_bridge_outputs(
     }
     core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
     if frame_addr != 0u64 {
+        if dirty_hooks_changed {
+            write_active_mask(frame_addr, core.active_hooks_mask)
+        }
         if fov_dirty {
             raw_write_f32(frame_addr + wire.HF_OUT_FOV_SCALE, fov_scale)
         }
@@ -3979,6 +3991,19 @@ priv fn rt_compute_active_hooks(core: RuntimeCore, mods_meta: Vec<ModMeta>) -> u
     } else {
         mask
     }
+}
+
+priv fn rt_refresh_active_hooks_mask(mut core: RuntimeCore, frame_addr: u64) needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
+        std.hot.box_put<HostBridge>(bh, move b)
+    } else {
+        let empty_mods: Vec<ModMeta> = Vec.new<ModMeta>()
+        core.active_hooks_mask = rt_compute_active_hooks(core, empty_mods)
+    }
+    write_active_mask(frame_addr, core.active_hooks_mask)
 }
 
 priv fn rt_is_valid_zip_pack_cfg(raw: str) -> bool {
@@ -6714,6 +6739,9 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
         let wt_u: u64 = if wt > 0i64 { wt.to_u64() } else { 0u64 }
         let wdir: str = core.world_dir.clone()
         let _flushed: u32 = rt_save_world_blobs(mut core, wdir, wt_u)
+        if !rt_has_pending_dirty_saves(core) {
+            core.dirty_save_since_ns = 0u64
+        }
     }
     mvid_release_pbo_ring(mut core)
     let clear_shader_frame: bool = rt_gl_aux_was_shader_frame_published()
@@ -7969,10 +7997,15 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         rt_set_bridge_terrain_host_pass_active(bh, false)
         if rt_has_world_save_target(core) {
             commit_bridge_live_world(mut core)
+            let had_pending_save: bool = core.dirty_save_since_ns != 0u64 || rt_has_pending_dirty_saves(core)
             let wdir: str = core.world_dir.clone()
             let _loaded_saves: u32 = rt_load_world_blobs(mut core, wdir)
             if rt_save_world_load_blocked(core, wdir) {
                 dyn_dispatched = true
+            }
+            if had_pending_save && !rt_has_pending_dirty_saves(core) {
+                core.dirty_save_since_ns = 0u64
+                rt_refresh_active_hooks_mask(mut core, frame_addr)
             }
         }
     } else if hook_bit == wire.HOOK_WORLD_SAVE {
@@ -7984,10 +8017,15 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
         if rt_has_world_save_target(core) {
             commit_bridge_live_world(mut core)
+            let had_pending_save: bool = core.dirty_save_since_ns != 0u64 || rt_has_pending_dirty_saves(core)
             let wt: i64 = wire.get_i64_le(core.frame.bytes, wire.HF_WORLD_TIME_TICKS)
             let wt_u: u64 = if wt > 0i64 { wt.to_u64() } else { 0u64 }
             let wdir: str = core.world_dir.clone()
             let _saved_blobs: u32 = rt_save_world_blobs(mut core, wdir, wt_u)
+            if had_pending_save && !rt_has_pending_dirty_saves(core) {
+                core.dirty_save_since_ns = 0u64
+                rt_refresh_active_hooks_mask(mut core, frame_addr)
+            }
         }
     } else if hook_bit == wire.HOOK_INPUT {
         sync_bridge_from_core(mut core, false, false, frame_addr)
@@ -8018,6 +8056,14 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         if has_dyn {
             out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
         }
+    }
+
+    if (hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_CLIENT_TICK)
+        && (save.DirtySaveTracker.any_dirty(core.dirty_saves)
+            || core.dirty_save_since_ns != 0u64
+            || core.world_borrowed_to_bridge)
+    {
+        let _autosaved: u32 = rt_maybe_autosave_world_blobs(mut core, std.sys.Clock.now())
     }
 
     if hook_bit == wire.HOOK_FRAME_END {
@@ -8645,6 +8691,15 @@ priv fn apply_config_inner(
             return -2i32
         }
         core.world_dir = val.clone()
+        if core.initialized
+            && !core.world_borrowed_to_bridge
+            && (save.DirtySaveTracker.any_dirty(core.dirty_saves) || core.dirty_save_since_ns != 0u64)
+        {
+            if !rt_has_pending_dirty_saves(core) {
+                core.dirty_save_since_ns = 0u64
+            }
+            rt_refresh_active_hooks_mask(mut core, core.frame_addr)
+        }
     } else if key == "clot_path" || key.starts_with("clot_path.") || key.starts_with("clot_path_") {
         let c_slot: u32 = if key == "clot_path" {
             0u32

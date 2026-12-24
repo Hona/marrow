@@ -304,6 +304,7 @@ public final class Mc264Adapter {
         if (ad == null) {
             return;
         }
+        ad.runtime.onWorldSave(srv != null ? srv.getWorldPath(LevelResource.ROOT) : null);
         ad.runtime.onServerStop();
         ad.server = null;
     }

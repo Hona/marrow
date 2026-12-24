@@ -11,6 +11,9 @@ priv const WORLD_MAX_Y_MODERN: i32 = 319i32
 priv const WORLD_MC_1_18_0: u32 = 11800u32
 priv const WORLD_SAVE_MAX_BYTES: u64 = 67_108_864u64
 
+/// Monotonic coalescing interval in nanoseconds between the first dirty save mark and an automatic `.msav` flush (`2 s`).
+pub const WORLD_SAVE_AUTOSAVE_NS: u64 = 2_000_000_000u64
+
 /// Return status from `rt_load_world_blob_slot` when loaded from the primary `.msav` file.
 pub const WORLD_LOAD_PRIMARY: i32 = 0i32
 
@@ -324,6 +327,7 @@ priv fn wsave_sync_borrowed_bridge(mut core: RuntimeCore, mut b: HostBridge) {
 /// Call after returning any borrowed `HostBridge` store when switching or clearing `core.world_dir`.
 pub fn rt_clear_world_saves(mut core: RuntimeCore) {
     wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
+    core.dirty_save_since_ns = 0u64
 }
 
 /// Returns `true` when `world_dir` is blocked waiting for a successful `rt_load_world_blobs`
@@ -1265,6 +1269,7 @@ pub fn rt_save_world_blobs(
         if wsave_dir_mismatch_for(core.save_blobs, core.world_dir) {
             if wsave_flush_bound_for_transition(mut core) {
                 wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
+                core.dirty_save_since_ns = 0u64
             }
         }
         return 0u32
@@ -1273,6 +1278,7 @@ pub fn rt_save_world_blobs(
     if prev_dir.len() > 0u64 && prev_dir != norm_target {
         if wsave_flush_bound_for_transition(mut core) {
             wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
+            core.dirty_save_since_ns = 0u64
             wsave_bind_blocked_target(mut core.save_blobs, norm_target, core.world_dir)
         } else {
             wsave_mark_load_blocked(mut core.save_blobs, norm_target)
@@ -1290,7 +1296,49 @@ pub fn rt_save_world_blobs(
     {
         core.save_blobs.bound_from_core_cfg = true
     }
-    wsave_flush_dirty_to_dir(mut core, norm_target, world_tick)
+    let saved: u32 = wsave_flush_dirty_to_dir(mut core, norm_target, world_tick)
+    if !save.DirtySaveTracker.any_dirty(core.dirty_saves) {
+        core.dirty_save_since_ns = 0u64
+    }
+    saved
+}
+
+/// Flushes pending dirty world save blobs once `WORLD_SAVE_AUTOSAVE_NS` of monotonic time has
+/// elapsed since the first dirty mark, returning the number of mod save files committed.
+///
+/// Clears `core.dirty_save_since_ns` when clean, unbound, or load-blocked, refreshes
+/// `core.active_hooks_mask` once no pending dirty saves remain, and resets the deadline to
+/// `now_ns` when a write fails so transient I/O errors back off by `WORLD_SAVE_AUTOSAVE_NS`.
+pub fn rt_maybe_autosave_world_blobs(
+    mut core: RuntimeCore,
+    now_ns: u64,
+) -> u32 needs { sys.SysC, std.sys.Fs, RtC } {
+    if core.world_borrowed_to_bridge {
+        commit_bridge_live_world(mut core)
+    }
+    if !rt_has_pending_dirty_saves(core) {
+        core.dirty_save_since_ns = 0u64
+        return 0u32
+    }
+    let stamp: u64 = if now_ns == 0u64 { 1u64 } else { now_ns }
+    if core.dirty_save_since_ns == 0u64 {
+        core.dirty_save_since_ns = stamp
+        return 0u32
+    }
+    if stamp < core.dirty_save_since_ns || (stamp - core.dirty_save_since_ns) < WORLD_SAVE_AUTOSAVE_NS {
+        return 0u32
+    }
+    let wt: i64 = wire.get_i64_le(core.frame.bytes, wire.HF_WORLD_TIME_TICKS)
+    let wt_u: u64 = if wt > 0i64 { wt.to_u64() } else { 0u64 }
+    let wdir: str = core.world_dir.clone()
+    let saved: u32 = rt_save_world_blobs(mut core, wdir, wt_u)
+    if !rt_has_pending_dirty_saves(core) {
+        core.dirty_save_since_ns = 0u64
+        rt_refresh_active_hooks_mask(mut core, core.frame_addr)
+    } else {
+        core.dirty_save_since_ns = stamp
+    }
+    saved
 }
 
 priv fn wsave_decode_region_into(
@@ -1401,6 +1449,7 @@ pub fn rt_load_world_blob_slot(
         if core.save_blobs.bound_world_dir.len() > 0u64 {
             if wsave_flush_bound_for_transition(mut core) {
                 wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
+                core.dirty_save_since_ns = 0u64
             }
         }
         return WORLD_LOAD_NONE
@@ -1416,6 +1465,7 @@ pub fn rt_load_world_blob_slot(
         }
         let target_blocked: bool = wsave_is_load_blocked(core.save_blobs, norm_target)
         wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
+        core.dirty_save_since_ns = 0u64
         if target_blocked {
             wsave_bind_blocked_target(mut core.save_blobs, norm_target, core.world_dir)
             return WORLD_LOAD_NONE
@@ -1681,6 +1731,7 @@ pub fn rt_load_world_blobs(mut core: RuntimeCore, world_dir: str) -> u32 needs {
             }
         }
         wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
+        core.dirty_save_since_ns = 0u64
         return 0u32
     }
     let same_world: bool = prev_dir.len() > 0u64 && prev_dir == norm_target
@@ -1722,6 +1773,7 @@ pub fn rt_load_world_blobs(mut core: RuntimeCore, world_dir: str) -> u32 needs {
         }
     }
     wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
+    core.dirty_save_since_ns = 0u64
     core.save_blobs.bound_world_dir = norm_target.clone()
     core.save_blobs.bound_from_core_cfg = wsave_dir_eq_normalized(core.world_dir, norm_target)
 

@@ -685,6 +685,8 @@ pub struct RuntimeCore {
     pub components: component.ComponentInternTable
     /// 256-slot dirty-mod bitmask driving atomic `.msav` world save commits.
     pub dirty_saves: save.DirtySaveTracker
+    /// Monotonic nanosecond timestamp when pending dirty world saves were first observed (`0` when clean or idle).
+    pub dirty_save_since_ns: u64
     /// 256-slot in-memory world blob store persisted under `<world_dir>/data/marrow/`.
     pub save_blobs: WorldSaveBlobs
     /// Generic 256-slot `abi_vtable` dynamic `.bmod` loader.
@@ -1343,6 +1345,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         world_mirror: world_mirror.WorldMirror.new(),
         components: component.ComponentInternTable.new(),
         dirty_saves: save.DirtySaveTracker.new(),
+        dirty_save_since_ns: 0u64,
         save_blobs: WorldSaveBlobs.new(),
         loader: BmodLoader.new(),
         agent: agent.new_offline("", "26.1.2", "", 0u32),
@@ -6382,6 +6385,28 @@ pub fn compute_active_caps(
     caps
 }
 
+/// Returns `true` when `core` has at least one dirty world save slot with a writable, non-load-blocked target directory.
+pub fn rt_has_pending_dirty_saves(core: RuntimeCore) -> bool {
+    if !save.DirtySaveTracker.any_dirty(core.dirty_saves) {
+        return false
+    }
+    if core.save_blobs.access_blocked {
+        return false
+    }
+    let raw_core: [u8] = core.world_dir
+    if wsave_trimmed_dir_len(raw_core) > 0u64 {
+        let bound: str = core.save_blobs.bound_world_dir
+        if bound.len() > 0u64 && !wsave_dir_eq_normalized(core.world_dir, bound) {
+            return !wsave_is_load_blocked(core.save_blobs, bound)
+        }
+        return !wsave_is_load_blocked(core.save_blobs, core.world_dir)
+    }
+    if core.save_blobs.bound_world_dir.len() > 0u64 && core.save_blobs.bound_from_core_cfg {
+        return !wsave_is_load_blocked(core.save_blobs, core.save_blobs.bound_world_dir)
+    }
+    false
+}
+
 /// Computes the union of enabled, non-quarantined hook bits across built-in and dynamic mods.
 pub fn compute_active_hooks(
     core: RuntimeCore,
@@ -6419,6 +6444,12 @@ pub fn compute_active_hooks(
             || core.agent.trace_active)
     {
         mask = mask | wire.HOOK_WORLD_RENDER_INSTANCED
+    }
+    if rt_has_pending_dirty_saves(core) {
+        mask = mask | wire.HOOK_SERVER_TICK
+        if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
+            mask = mask | wire.HOOK_CLIENT_TICK
+        }
     }
     mask
 }

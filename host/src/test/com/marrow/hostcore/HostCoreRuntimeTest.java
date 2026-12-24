@@ -79,6 +79,7 @@ public final class HostCoreRuntimeTest {
             testTrackF2PortMirrorRingNetC2sMrcpAndBlockStates(tmp);
             testTrackV4TerrainHelpersAndFogEncoding(tmp);
             testVesselMmdl2FancyLeavesCacheAndBiomeReplace(tmp);
+            testOnWorldSaveSyncsWorldDirConfig(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -6404,6 +6405,59 @@ public final class HostCoreRuntimeTest {
             checkEq(1, srvChatWarn, "i21: server CMD_CHAT unhandled warned once");
             checkEq(1, srvExecWarn, "i21: server CMD_EXEC unhandled warned once");
             checkEq(1, cliChatWarn, "i21: client CMD_CHAT unhandled warned once");
+        } finally {
+            rt.shutdown();
+        }
+    }
+
+    private static void testOnWorldSaveSyncsWorldDirConfig(Path tmp) throws Exception {
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_WORLD_SAVE;
+        final List<String> worldDirAtSave = new ArrayList<String>();
+        b.onDispatch = new Runnable() {
+            @Override
+            public void run() {
+                worldDirAtSave.add(b.configs.get("world_dir"));
+            }
+        };
+        Path dirA = tmp.resolve("save-world-a").toAbsolutePath();
+        Path dirB = tmp.resolve("save-world-b").toAbsolutePath();
+        Path dirC = tmp.resolve("save-world-c").toAbsolutePath();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("save-game"), HostAbi.MC_26_1_2, true, false, false);
+        try {
+            check(rt.init(0L), "save sync: init succeeds");
+            int callsBefore = b.setConfigCalls.get();
+
+            // Unset worldDir: syncs dirA before dispatching HOOK_WORLD_SAVE.
+            rt.onWorldSave(dirA);
+            checkEq(dirA.toString(), String.valueOf(rt.worldDir()), "save sync: worldDir updated to dirA");
+            checkEq(dirA.toString(), b.configs.get("world_dir"), "save sync: config set to dirA");
+            checkEq(1, worldDirAtSave.size(), "save sync: HOOK_WORLD_SAVE dispatched for dirA");
+            checkEq(dirA.toString(), worldDirAtSave.get(0), "save sync: dirA visible before HOOK_WORLD_SAVE");
+            int callsAfterA = b.setConfigCalls.get();
+            checkEq(callsBefore + 1, callsAfterA, "save sync: exactly 1 setConfig call for dirA");
+
+            // Same worldDir or null target: no duplicate world_dir setConfig write.
+            rt.onWorldSave(dirA);
+            rt.onWorldSave((Path) null);
+            checkEq(callsAfterA, b.setConfigCalls.get(), "save sync: repeat/null onWorldSave skips redundant setConfig");
+            checkEq(3, worldDirAtSave.size(), "save sync: HOOK_WORLD_SAVE still dispatched for repeat/null");
+
+            // Changed worldDir: syncs dirB before dispatching HOOK_WORLD_SAVE.
+            rt.onWorldSave(dirB);
+            checkEq(dirB.toString(), String.valueOf(rt.worldDir()), "save sync: worldDir updated to dirB");
+            checkEq(dirB.toString(), b.configs.get("world_dir"), "save sync: config set to dirB");
+            checkEq(4, worldDirAtSave.size(), "save sync: HOOK_WORLD_SAVE dispatched for dirB");
+            checkEq(dirB.toString(), worldDirAtSave.get(3), "save sync: dirB visible before HOOK_WORLD_SAVE");
+            int callsAfterB = b.setConfigCalls.get();
+            checkEq(callsAfterA + 1, callsAfterB, "save sync: exactly 1 setConfig call for dirB");
+
+            // Unbound backend: updates worldDir without calling setConfig.
+            b.bound = false;
+            rt.onWorldSave(dirC);
+            checkEq(dirC.toString(), String.valueOf(rt.worldDir()), "save sync: unbound backend still updates worldDir");
+            checkEq(callsAfterB, b.setConfigCalls.get(), "save sync: unbound backend skips setConfig");
+            b.bound = true;
         } finally {
             rt.shutdown();
         }

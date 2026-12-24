@@ -884,7 +884,11 @@ pub shareable service WorldWrite {
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,
 /// and string configuration reads and writes.
 pub shareable service Save {
-    /// Persists an opaque mod save blob under `key`; returns `true` if accepted.
+    /// Stores an opaque mod save blob under `key` and marks the active mod dirty; returns `true` if accepted.
+    ///
+    /// Dirty blobs flush atomically via `.msav.tmp` -> `.msav.bak` -> `.msav` within about 2 seconds
+    /// (coalesced from the first dirty mark) during gameplay, and immediately on `HOOK_WORLD_SAVE`
+    /// and clean shutdown.
     fn save_blob(key: u64, data: [u8]) -> bool
     /// Reads the persisted mod save blob for `key` into `out`, returning total byte length on success,
     /// `-1` when confirmed absent by the host, or `<= -2` on read, transport, truncation, or capability error.
@@ -893,6 +897,10 @@ pub shareable service Save {
     /// (`total <= out.len()`) whose total exceeds the cap return `-2` without writing `out`.
     fn load_blob(key: u64, mut out: [u8]) -> i64
     /// Marks the active mod's persisted state dirty for inclusion in the next world save flush.
+    ///
+    /// Dirty blobs flush atomically via `.msav.tmp` -> `.msav.bak` -> `.msav` within about 2 seconds
+    /// (coalesced from the first dirty mark) during gameplay, and immediately on `HOOK_WORLD_SAVE`
+    /// and clean shutdown.
     fn mark_dirty()
     /// Reads a string config entry for `key`, returning `fallback` if unset.
     fn cfg_get(key: str, fallback: str) -> str
