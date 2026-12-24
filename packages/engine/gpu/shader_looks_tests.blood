@@ -1,0 +1,65 @@
+namespace gpu
+
+test "shader_looks_parse_clamp_and_reject" {
+    let ok_json: str = "{\"schema\":1,\"id\":\"amber-dusk\",\"name\":\"Amber Dusk\",\"kind\":\"look\",\"versions\":[{\"version\":\"0.0.1\",\"params\":{\"warmth\":0.28,\"exposure\":1.05,\"bloom\":0.42,\"contrast\":1.08,\"saturation\":1.12,\"fog\":0.38,\"vignette\":0.14,\"tonemap\":\"agx\"}},{\"version\":\"0.0.2\",\"yanked\":true,\"params\":{\"warmth\":-0.5}}]}"
+    match parse_shader_look_json(ok_json) {
+        .Ok { value } => {
+            assert value.id == "amber-dusk"
+            assert value.name == "Amber Dusk"
+            assert value.version == "0.0.1"
+            assert value.params.tonemap_mode == TONEMAP_AGX
+            assert value.params.warmth > 0.27f32 && value.params.warmth < 0.29f32
+        },
+        .Err { .. } => assert false,
+    }
+
+    // Out-of-range values clamp safely.
+    let wild: str = "{\"schema\":1,\"id\":\"wild\",\"kind\":\"look\",\"versions\":[{\"version\":\"0.0.1\",\"params\":{\"warmth\":99.0,\"exposure\":-5.0,\"vignette\":4.0,\"tonemap\":\"neutral\"}}]}"
+    match parse_shader_look_json(wild) {
+        .Ok { value } => {
+            assert value.params.warmth == 0.8f32
+            assert value.params.exposure == 0.5f32
+            assert value.params.vignette == 1.0f32
+            assert value.params.tonemap_mode == TONEMAP_REINHARD_JODIE
+        },
+        .Err { .. } => assert false,
+    }
+
+    // Non-look shader packs and bad schemas are rejected.
+    assert parse_shader_look_json("{\"schema\":1,\"id\":\"x\",\"kind\":\"pack\",\"versions\":[]}") is .Err
+    assert parse_shader_look_json("{\"schema\":2,\"id\":\"x\",\"kind\":\"look\",\"versions\":[]}") is .Err
+}
+
+test "shader_looks_scan_select_and_clear" {
+    provide { std.sys.SystemFs } {
+        let dir: str = "marrow-gpu-looks-test-tmp"
+        let _rm0: bool = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        defer {
+            let _rm1: bool = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let _mk: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        let a_txt: str = "{\"schema\":1,\"id\":\"amber-dusk\",\"name\":\"Amber Dusk\",\"kind\":\"look\",\"versions\":[{\"version\":\"0.0.1\",\"params\":{\"warmth\":0.4,\"tonemap\":\"aces\"}}]}"
+        let b_txt: str = "not valid json"
+        let _w1: bool = try { std.sys.write_text(std.path.join(dir, "amber-dusk.json"), a_txt)?; true } catch { std.sys.IoError { .. } => false }
+        let _w2: bool = try { std.sys.write_text(std.path.join(dir, "broken.json"), b_txt)?; true } catch { std.sys.IoError { .. } => false }
+
+        let st: ShaderHostState = ShaderHostState.new()
+        let n: u32 = bs_load_custom_looks(mut st, dir)
+        assert n == 1u32
+        assert custom_look_count(st) == 1u32
+        assert bs_select_custom_look(mut st, 0u32, true)
+        assert bs_active_pack_effective(st) == BS_LOOK_PACK_ID_BASE
+        let eff: PackParams = bs_effective_pack_params(st)
+        assert eff.warmth > 0.39f32 && eff.warmth < 0.41f32
+
+        // Reload preserves active selection by id.
+        assert bs_load_custom_looks(mut st, dir) == 1u32
+        assert st.active_look == .Some(0u32)
+
+        // Selecting Off clears active_look and committed_look.
+        select_pack_logical(mut st, 0u32, true, true)
+        assert st.active_look is .None
+        assert st.committed_look is .None
+        assert bs_active_pack_effective(st) == 0u32
+    }
+}

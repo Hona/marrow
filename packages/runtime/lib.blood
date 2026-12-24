@@ -4328,6 +4328,14 @@ priv fn rt_sync_shader_host_tick(
     }
     if need_scan && scan_gdir.len() > 0u64 {
         let _scanned: u32 = gpu.sh_autoscan_shaderpacks(mut core.shader_host, scan_gdir, std.sys.Clock.now())
+        if bh != 0u64 {
+            let b_mh: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let mh: str = match b_mh.config.lookup("marrow_home") { .Some(v) => v.trim().clone(), .None => "" }
+            std.hot.box_put<HostBridge>(bh, move b_mh)
+            if !mh.is_empty() {
+                let _looks: u32 = gpu.bs_load_custom_looks(mut core.shader_host, std.path.join(std.path.join(mh, "shaders"), "looks"))
+            }
+        }
         core.shader_host_scanned = true
     }
     let dt: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
@@ -6879,6 +6887,12 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
             b.config.insert("game_dir", core.game_dir.clone())
         }
         let _scanned_packs: u32 = gpu.sh_autoscan_shaderpacks(mut core.shader_host, core.game_dir, std.sys.Clock.now())
+        if b.config.lookup("marrow_home") is .Some(mh_raw) {
+            let mh: str = mh_raw.trim().clone()
+            if !mh.is_empty() {
+                let _looks: u32 = gpu.bs_load_custom_looks(mut core.shader_host, std.path.join(std.path.join(mh, "shaders"), "looks"))
+            }
+        }
         core.shader_host_scanned = true
         rt_flush_shader_host_logs(mut core)
     }

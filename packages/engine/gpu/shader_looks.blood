@@ -1,0 +1,261 @@
+namespace gpu
+
+// Native Bloodstream Look loader (`<MARROW_HOME>/shaders/looks/*.json`).
+//
+// Looks are pure declarative, clamped grading presets (schema 1, kind "look")
+// with zero executable code and zero shader recompilation. Selecting a Look
+// updates only the 1,792-byte std140 `BloodUbo` via `bs_effective_pack_params`.
+
+/// Offset added to a zero-based `custom_looks` index by `bs_active_pack_effective`
+/// (`500..627`), disjoint from built-in presets (`0..30`) and external `.zip` packs (`1000+`).
+pub const BS_LOOK_PACK_ID_BASE: u32 = 500u32
+
+/// Maximum number of custom Looks loaded from `<MARROW_HOME>/shaders/looks/`.
+pub const BS_MAX_CUSTOM_LOOKS: u64 = 128u64
+
+/// Maximum accepted byte size for a single Look JSON file (64 KiB).
+pub const BS_MAX_LOOK_BYTES: u64 = 65_536u64
+
+/// One installed native Bloodstream Look ready to show in the `B` drawer.
+pub struct CustomLook {
+    /// Stable lowercase registry slug (for example `"amber-dusk"`).
+    pub id: str
+    /// Human-readable display name shown in the `B` drawer.
+    pub name: str
+    /// Resolved SemVer version string.
+    pub version: str
+    /// Clamped 28-float grading parameters derived from built-in preset 1.
+    pub params: PackParams
+}
+
+priv fn look_clamp_f32(c: std.json.Cursor, key: str, lo: f32, hi: f32, fallback: f32) -> f32 {
+    let raw: Option<f64> = try {
+        .Some(c.field(key)?.as_f64()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match raw {
+        .None => fallback,
+        .Some(v) => {
+            let f: f32 = v.to_f32()
+            if !std.f32.is_finite(f) {
+                fallback
+            } else {
+                math.clamp_f32(f, lo, hi)
+            }
+        },
+    }
+}
+
+priv fn look_tonemap_mode(c: std.json.Cursor, fallback: u32) -> u32 {
+    let s: str = try {
+        c.str_or("tonemap", "")?
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+    if s == "aces" {
+        TONEMAP_ACES
+    } else if s == "agx" {
+        TONEMAP_AGX
+    } else if s == "neutral" {
+        TONEMAP_REINHARD_JODIE
+    } else {
+        fallback
+    }
+}
+
+priv fn look_apply_params(pc: std.json.Cursor) -> PackParams {
+    let p: PackParams = pack_params(1u32)
+    p.warmth = look_clamp_f32(pc, "warmth", -0.8f32, 0.8f32, p.warmth)
+    p.exposure = look_clamp_f32(pc, "exposure", 0.5f32, 2.0f32, p.exposure)
+    p.bloom_strength = look_clamp_f32(pc, "bloom", 0.0f32, 1.5f32, p.bloom_strength)
+    p.contrast = look_clamp_f32(pc, "contrast", 0.7f32, 1.5f32, p.contrast)
+    p.sat = look_clamp_f32(pc, "saturation", 0.0f32, 1.8f32, p.sat)
+    p.fog_density = look_clamp_f32(pc, "fog", 0.0f32, 1.5f32, p.fog_density)
+    p.vignette = look_clamp_f32(pc, "vignette", 0.0f32, 1.0f32, p.vignette)
+    p.tonemap_mode = look_tonemap_mode(pc, p.tonemap_mode)
+    p
+}
+
+/// Parses a `shaders/<id>.json` document (schema 1, `kind: "look"`) and returns
+/// the latest non-yanked version with all numeric parameters clamped to safe bounds.
+pub fn parse_shader_look_json(raw: [u8]) -> Result<CustomLook, str> {
+    if raw.len() == 0u64 || raw.len() > BS_MAX_LOOK_BYTES {
+        return .Err("look JSON size out of range")
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let schema: u64 = try { c.field("schema")?.as_u64()? } catch { std.json.Bad { .. } => return .Err("missing schema") }
+    if schema != 1u64 {
+        return .Err("unsupported look schema")
+    }
+    let kind: str = try { c.field("kind")?.as_str()? } catch { std.json.Bad { .. } => return .Err("missing kind") }
+    if kind != "look" {
+        return .Err("only kind 'look' is supported")
+    }
+    let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .Err("missing id") }
+    if id.is_empty() || id.len() > 63u64 {
+        return .Err("invalid look id")
+    }
+    let name: str = try { c.str_or("name", id)? } catch { std.json.Bad { .. } => id.clone() }
+    let vc: std.json.Cursor = try {
+        let f: std.json.Cursor = c.field("versions")?
+        if f.kind()? != .Array {
+            return .Err("versions must be an array")
+        }
+        f
+    } catch {
+        std.json.Bad { .. } => return .Err("missing versions"),
+    }
+
+    let it: std.json.Cursor = vc
+    let found: bool = false
+    let best_ver: str = ""
+    let best_params: PackParams = pack_params(1u32)
+    let seen: u64 = 0u64
+    loop {
+        if seen >= 1024u64 {
+            break
+        }
+        let nx: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed versions") }
+        match nx {
+            .None => break,
+            .Some(el) => {
+                seen += 1u64
+                let yanked: bool = try { el.field("yanked")?.as_bool()? } catch { std.json.Bad { .. } => false }
+                if !yanked {
+                    let ver: str = try { el.str_or("version", "0.0.1")? } catch { std.json.Bad { .. } => "0.0.1" }
+                    let pc_opt: Option<std.json.Cursor> = try {
+                        let f: std.json.Cursor = el.field("params")?
+                        if f.kind()? == .Object { .Some(f) } else { .None }
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    if pc_opt is .Some(pc) {
+                        best_ver = move ver
+                        best_params = look_apply_params(pc)
+                        found = true
+                    }
+                }
+            },
+        }
+    }
+    if !found {
+        return .Err("no usable non-yanked look version")
+    }
+    .Ok(CustomLook {
+        id: move id
+        name: move name
+        version: move best_ver
+        params: best_params
+    })
+}
+
+/// Scans `looks_dir` for regular `*.json` native Bloodstream Look files in sorted
+/// filename order, skipping symlinks, oversized files, and malformed entries.
+pub fn scan_shader_looks_dir(looks_dir: str) -> Vec<CustomLook> needs { std.sys.Fs } {
+    let out: Vec<CustomLook> = Vec.new<CustomLook>()
+    if looks_dir.is_empty() {
+        return out
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(looks_dir)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    let names: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm: str = entries[i].name.clone()
+        if entries[i].kind == std.sys.FileKind.File && nm.ends_with(".json") && !nm.starts_with(".") {
+            names.push(move nm)
+        }
+        i += 1u64
+    }
+    names.sort()
+    let j: u64 = 0u64
+    while j < names.len() && out.len() < BS_MAX_CUSTOM_LOOKS {
+        let path: str = std.path.join(looks_dir, names[j])
+        if pl_fs_read_regular(path, BS_MAX_LOOK_BYTES) is .Some(raw) {
+            if parse_shader_look_json(raw.view_of()) is .Ok { value } {
+                out.push(move value)
+            }
+        }
+        j += 1u64
+    }
+    out
+}
+
+/// Reloads `st.custom_looks` from `looks_dir`, preserving `active_look` and
+/// `committed_look` by `id` when still present. Returns the loaded Look count.
+pub fn bs_load_custom_looks(mut st: ShaderHostState, looks_dir: str) -> u32 needs { std.sys.Fs } {
+    let prev_active: str = match st.active_look {
+        .Some(i) if i.to_u64() < st.custom_looks.len() => st.custom_looks[i.to_u64()].id.clone(),
+        _ => "",
+    }
+    let prev_committed: str = match st.committed_look {
+        .Some(i) if i.to_u64() < st.custom_looks.len() => st.custom_looks[i.to_u64()].id.clone(),
+        _ => "",
+    }
+    let loaded: Vec<CustomLook> = scan_shader_looks_dir(looks_dir)
+    st.active_look = .None
+    st.committed_look = .None
+    let i: u64 = 0u64
+    while i < loaded.len() {
+        if !prev_active.is_empty() && loaded[i].id == prev_active {
+            st.active_look = .Some(i.to_u32())
+        }
+        if !prev_committed.is_empty() && loaded[i].id == prev_committed {
+            st.committed_look = .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    let count: u32 = loaded.len().to_u32()
+    st.custom_looks = move loaded
+    count
+}
+
+/// Selects custom Look `idx` in `st.custom_looks` with zero shader recompilation.
+/// Returns `false` if `idx` is out of bounds.
+pub fn bs_select_custom_look(mut st: ShaderHostState, idx: u32, commit: bool) -> bool {
+    if idx.to_u64() >= st.custom_looks.len() {
+        return false
+    }
+    st.active_zip_pack = .None
+    st.active_look = .Some(idx)
+    if st.active_pack == 0u32 {
+        st.prev_pack = 0u32
+        st.active_pack = 1u32
+    }
+    if commit {
+        if st.committed_look != .Some(idx) || st.committed_zip_pack.is_some() {
+            st.dirty_config = true
+        }
+        st.committed_zip_pack = .None
+        st.committed_look = .Some(idx)
+        st.committed_pack = 1u32
+        if !st.pending_zip_pack_id.is_empty() {
+            st.pending_zip_pack_id = ""
+        }
+        st.pending_zip_recompile = false
+    }
+    bs_clear_lighting_flags(mut st)
+    if !st.last_pack_error.is_empty() {
+        st.last_pack_error = ""
+    }
+    true
+}
+
+/// Returns the active `PackParams` for `BloodUbo` upload: the selected custom
+/// Look when active and in bounds, otherwise the built-in `pack_params(st.active_pack)`.
+pub fn bs_effective_pack_params(st: ShaderHostState) -> PackParams {
+    if st.active_look is .Some(idx) && idx.to_u64() < st.custom_looks.len() {
+        st.custom_looks[idx.to_u64()].params
+    } else {
+        pack_params(st.active_pack)
+    }
+}
+
+/// Returns the number of loaded custom Looks in `st`.
+pub fn custom_look_count(st: ShaderHostState) -> u32 {
+    st.custom_looks.len().to_u32()
+}

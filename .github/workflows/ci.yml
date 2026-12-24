@@ -1154,11 +1154,11 @@ jobs:
         shell: bash
         run: bun install --frozen-lockfile
 
-      - name: Generate API docs and receipts
+      - name: Generate API docs, receipts, and registry
         if: steps.cli-check.outputs.has_cli == 'true'
         working-directory: site
         shell: bash
-        run: bun run gen:docs
+        run: bun run gen:docs && bun run gen:registry
 
       - name: Type-check site
         if: steps.cli-check.outputs.has_cli == 'true'

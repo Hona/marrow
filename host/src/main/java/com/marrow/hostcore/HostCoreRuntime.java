@@ -1402,6 +1402,10 @@ public final class HostCoreRuntime {
         if (sendConfig(flags, "game_dir", gameDir.toString())) {
             sent++;
         }
+        String marrowHome = resolveDefaultMarrowHome(props);
+        if (marrowHome != null && !marrowHome.isEmpty() && sendConfig(0L, "marrow_home", marrowHome)) {
+            sent++;
+        }
         List<String> keys = new ArrayList<String>();
         for (String name : props.stringPropertyNames()) {
             if (shouldForwardProperty(name)) {
@@ -1462,12 +1466,38 @@ public final class HostCoreRuntime {
             || "server".equals(ns)
             || "gamedir".equals(ns)
             || "game_dir".equals(ns)
+            || "marrow_home".equals(ns)
             || "world_dir".equals(ns)
             || "cache_dir".equals(ns)
             || "cache".equals(ns)
             || "host".equals(ns)
             || "bridge".equals(ns)
             || "java".equals(ns);
+    }
+
+    private static String resolveDefaultMarrowHome(Properties props) {
+        String prop = props.getProperty("marrow.home");
+        if (prop != null && !prop.trim().isEmpty()) {
+            return prop.trim();
+        }
+        String env = System.getenv("MARROW_HOME");
+        if (env != null && !env.trim().isEmpty()) {
+            return env.trim();
+        }
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (os.contains("win")) {
+            String la = System.getenv("LOCALAPPDATA");
+            return (la != null && !la.trim().isEmpty()) ? la.trim() + "\\marrow" : null;
+        }
+        String home = System.getProperty("user.home", "");
+        if (os.contains("mac")) {
+            return home.isEmpty() ? null : home + "/Library/Application Support/marrow";
+        }
+        String xdg = System.getenv("XDG_DATA_HOME");
+        if (xdg != null && !xdg.trim().isEmpty()) {
+            return xdg.trim() + "/marrow";
+        }
+        return home.isEmpty() ? null : home + "/.local/share/marrow";
     }
 
     /** Applies a configuration entry to the host and, when bound, the native backend. */

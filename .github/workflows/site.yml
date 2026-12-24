@@ -1,15 +1,9 @@
 name: Site Deploy
 
+# Manual deploy only, restricted to @Hona on main (plus production environment
+# required reviewer = @Hona). Never triggered on push or merge.
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - "site/**"
-      - "tests/bench/receipts/**"
-      - "**/*.blood"
-      - ".github/workflows/site.yml"
 
 concurrency:
   group: site-deploy-${{ github.ref }}
@@ -23,7 +17,7 @@ jobs:
     name: Build and deploy marrowmc.com
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == 'Hona' && github.ref == 'refs/heads/main' }}
     env:
       ALSOFT_DRIVERS: "null"
       TARGET: linux-x86_64
@@ -380,7 +374,7 @@ jobs:
           bun scripts/deploy.ts --dry-run
 
       - name: Upload built site artifact
-        if: steps.blood-cfg.outputs.available == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.blood-cfg.outputs.available == 'true' && github.event_name == 'workflow_dispatch' && github.actor == 'Hona' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
           name: marrowmc-site-dist
@@ -393,7 +387,7 @@ jobs:
     needs: build-and-deploy
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_SITE_DEPLOY == 'true'
+    if: github.event_name == 'workflow_dispatch' && github.actor == 'Hona' && github.ref == 'refs/heads/main'
     environment:
       name: production
       url: https://marrowmc.com

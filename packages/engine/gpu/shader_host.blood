@@ -143,6 +143,12 @@ pub struct ShaderHostState {
     pub dirty_config: bool
     /// `true` when the host reports `wire.HOST_FLAG_SPLASH_DONE` (splash overlay dismissed).
     pub splash_done: bool
+    /// Installed native Bloodstream Looks loaded from `<MARROW_HOME>/shaders/looks/*.json`.
+    pub custom_looks: Vec<CustomLook>
+    /// Index into `custom_looks` for the currently active Look, or `.None`.
+    pub active_look: Option<u32>
+    /// Index into `custom_looks` for the last user-committed Look, or `.None`.
+    pub committed_look: Option<u32>
     /// Discovered OptiFine/Iris `.zip` shaderpacks compiled alongside the 30 built-in presets.
     pub zip_packs: Vec<ZipPackMeta>
     /// Index into `zip_packs` for the currently active `.zip` shaderpack, or `.None`.
@@ -312,6 +318,9 @@ pub fn ShaderHostState.new() -> ShaderHostState {
         ubo_buf: [0u8; 1792],
         dirty_config: false,
         splash_done: false,
+        custom_looks: Vec.new<CustomLook>(),
+        active_look: .None,
+        committed_look: .None,
         zip_packs: Vec.new<ZipPackMeta>(),
         active_zip_pack: .None,
         committed_zip_pack: .None,
@@ -407,6 +416,8 @@ pub fn bs_active_pack_effective(st: ShaderHostState) -> u32 {
         } else {
             BS_ZIP_PACK_ID_BASE + zidx
         }
+    } else if st.active_look is .Some(lidx) && lidx.to_u64() < st.custom_looks.len() {
+        BS_LOOK_PACK_ID_BASE + lidx
     } else if st.active_pack > 0u32 {
         st.active_pack
     } else {
@@ -419,11 +430,12 @@ pub fn bs_active_pack_effective(st: ShaderHostState) -> u32 {
 pub fn select_pack_logical(mut st: ShaderHostState, idx: u32, commit: bool, instant: bool) {
     let target: u32 = clamp_pack_idx(idx)
     if commit {
-        if st.committed_pack != target || st.committed_zip_pack.is_some() {
+        if st.committed_pack != target || st.committed_zip_pack.is_some() || st.committed_look.is_some() {
             st.dirty_config = true
         }
         st.committed_pack = target
         st.committed_zip_pack = .None
+        st.committed_look = .None
         if !st.pending_zip_pack_id.is_empty() {
             st.pending_zip_pack_id = ""
         }
@@ -435,6 +447,7 @@ pub fn select_pack_logical(mut st: ShaderHostState, idx: u32, commit: bool, inst
         st.pending_host_zip_error_clear = false
     }
     st.active_zip_pack = .None
+    st.active_look = .None
     bs_clear_lighting_flags(mut st)
     if target > 0u32 && !st.last_pack_error.is_empty() {
         st.last_pack_error = ""
@@ -478,11 +491,12 @@ pub fn select_pack(
 ) {
     let target: u32 = clamp_pack_idx(idx)
     if commit {
-        if st.committed_pack != target || st.committed_zip_pack.is_some() {
+        if st.committed_pack != target || st.committed_zip_pack.is_some() || st.committed_look.is_some() {
             st.dirty_config = true
         }
         st.committed_pack = target
         st.committed_zip_pack = .None
+        st.committed_look = .None
         if !st.pending_zip_pack_id.is_empty() {
             st.pending_zip_pack_id = ""
         }
@@ -494,6 +508,7 @@ pub fn select_pack(
         st.pending_host_zip_error_clear = false
     }
     st.active_zip_pack = .None
+    st.active_look = .None
     bs_clear_lighting_flags(mut st)
     if target > 0u32 && !st.last_pack_error.is_empty() {
         st.last_pack_error = ""
@@ -924,7 +939,7 @@ pub fn pack_ubo(mut st: ShaderHostState, frame_bytes: [u8]) {
         if st.fx_vignette { 1.0f32 } else { 0.0f32 },
     )
 
-    let p: PackParams = pack_params(st.active_pack)
+    let p: PackParams = bs_effective_pack_params(st)
     let eff_exposure: f32 = pr_sanitize_finite_f32(p.exposure * pr_sanitize_finite_f32(st.exposure_mul, 1.0f32), p.exposure)
     let eff_bloom: f32 = pr_sanitize_finite_f32(p.bloom_strength * pr_sanitize_finite_f32(st.bloom_mul, 1.0f32), p.bloom_strength)
     let eff_sat: f32 = pr_sanitize_finite_f32(p.sat * pr_sanitize_finite_f32(st.sat_mul, 1.0f32), p.sat)
@@ -1727,6 +1742,8 @@ pub fn bs_select_zip_pack_dedup(mut st: ShaderHostState, zidx: u32) -> bool {
         }
         return false
     }
+    st.active_look = .None
+    st.committed_look = .None
     let ok: bool = select_zip_pack(mut st, zidx, true)
     bs_refresh_lighting_flags(mut st)
     ok
