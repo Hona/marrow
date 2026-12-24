@@ -425,6 +425,8 @@ pub struct HostBridge {
     pub dirty_saves: save.DirtySaveTracker
     /// `true` while `world_mirror`, `save_blobs`, and `dirty_saves` are currently borrowed from `RuntimeCore`.
     pub world_borrowed: bool
+    /// `true` once the one-time `WORLD_ENTITY_MIRROR_UNWIRED` diagnostic warning has been emitted.
+    pub warned_entity_mirror_unwired: bool
     /// Per-mod-slot in-memory `u64` state handles indexed by `0..MAX_MOD_SLOTS` (`0` when unset or reset).
     pub state_handles: Vec<u64>
     /// Per-mod-slot `SVC_BIT_*` mask of services that were denied, shifted left by 32 once logged.
@@ -809,6 +811,7 @@ pub fn HostBridge.new() -> HostBridge {
         save_blobs: WorldSaveBlobs.new(),
         dirty_saves: save.DirtySaveTracker.new(),
         world_borrowed: false,
+        warned_entity_mirror_unwired: false,
         state_handles: Vec.filled<u64>(MAX_MOD_SLOTS.to_u64(), 0u64),
         denied_svcs: Vec.filled<u64>(MAX_MOD_SLOTS.to_u64(), 0u64),
         has_unlogged_denials: false,

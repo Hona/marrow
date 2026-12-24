@@ -671,13 +671,38 @@ priv fn rtw_sees_sky(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> bool {
     }
 }
 
+priv fn rtw_warn_entity_mirror_unwired(mut b: HostBridge) needs { sys.SysC } {
+    if b.warned_entity_mirror_unwired || world_mirror.entity_count(b.world_mirror.entities) != 0u64 {
+        return
+    }
+    b.warned_entity_mirror_unwired = true
+    let msg: str = "WORLD_ENTITY_MIRROR_UNWIRED: live entity mirror is empty; entity mirroring is not wired on 26.1.2 (targets 26.4.1), so entity_query_box returns empty and non-player apply_damage returns cancelled"
+    let slot_i16: i16 = if b.active_mod_slot != NO_ACTIVE_MOD_SLOT && b.active_mod_slot < 32768u32 {
+        b.active_mod_slot.to_i32().to_i16()
+    } else {
+        DIAG_NO_MOD_SLOT
+    }
+    let _d: bool = dual_ring_diag_push(
+        b.diag_ring_addr,
+        DIAG_SEV_WARN,
+        slot_i16,
+        "WORLD_ENTITY_MIRROR_UNWIRED",
+        msg,
+    )
+    b.pending_logs.push(PendingLog {
+        level: DIAG_SEV_WARN,
+        mod_id: b.active_mod_id.clone(),
+        msg: msg,
+    })
+}
+
 priv fn rtw_entity_query_box(
-    b: HostBridge,
+    mut b: HostBridge,
     dim: i32,
     min_p: marrow.Vec3d,
     max_p: marrow.Vec3d,
     mut out: [ai.EntityId],
-) -> u32 {
+) -> u32 needs { sys.SysC } {
     let cap: u64 = out.len()
     if cap == 0u64 {
         return 0u32
@@ -689,6 +714,7 @@ priv fn rtw_entity_query_box(
     let lz: f64 = if min_p.z <= max_p.z { min_p.z } else { max_p.z }
     let hz: f64 = if min_p.z <= max_p.z { max_p.z } else { min_p.z }
     if rt_bridge_uses_live_world(b) {
+        rtw_warn_entity_mirror_unwired(mut b)
         let ids: Vec<u64> = Vec.filled<u64>(cap, 0u64)
         let got: u32 = world_mirror.entity_query_box(
             b.world_mirror.entities,
@@ -2550,7 +2576,7 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
     fn entity_query_box(dim: i32, min_p: marrow.Vec3d, max_p: marrow.Vec3d, mut out: [ai.EntityId]) -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        rtw_entity_query_box(b, dim, min_p, max_p, mut out)
+        rtw_entity_query_box(mut b, dim, min_p, max_p, mut out)
     }
     fn item_drop(dim: i32, pos: marrow.Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
@@ -3229,7 +3255,7 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
     fn entity_query_box(dim: i32, min_p: marrow.Vec3d, max_p: marrow.Vec3d, mut out: [ai.EntityId]) -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        rtw_entity_query_box(b, dim, min_p, max_p, mut out)
+        rtw_entity_query_box(mut b, dim, min_p, max_p, mut out)
     }
     fn player_list(mut out: [u32]) -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
@@ -3285,10 +3311,15 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer std.hot.box_put<HostBridge>(h, move b)
         let safe_in: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
         if rt_bridge_uses_live_world(b) {
-            let exists: bool = target.bits != 0u64
-                && (world_mirror.get_entity(b.world_mirror.entities, target.bits).is_some()
-                    || world_mirror.player_exists(b.world_mirror.players, target.bits))
+            let is_player: bool = target.bits != 0u64
+                && world_mirror.player_exists(b.world_mirror.players, target.bits)
+            let exists: bool = is_player
+                || (target.bits != 0u64
+                    && world_mirror.get_entity(b.world_mirror.entities, target.bits).is_some())
             if !exists || safe_in <= 0.0f32 {
+                if !exists && target.bits != 0u64 && !is_player {
+                    rtw_warn_entity_mirror_unwired(mut b)
+                }
                 return marrow.DamageEvent {
                     target: ai.ENTITY_NULL
                     attacker

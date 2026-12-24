@@ -1152,6 +1152,189 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
     }
 }
 
+priv fn lt_assert_one_entity_mirror_warn(dg: u64, bh: u64) needs { sys.SysC, RtC } {
+    let dbuf: [u8; 256] = [0u8; 256]
+    let dn: i64 = dual_ring_pop(dg, mut dbuf)
+    assert dn >= 8i64
+    assert dbuf[0u64] == DIAG_SEV_WARN
+    let code_len: u64 = wire.get_u16_le(dbuf, 4u64).to_u64()
+    assert bytes_to_str(dbuf[8u64..8u64 + code_len]) == "WORLD_ENTITY_MIRROR_UNWIRED"
+    assert dual_ring_pop(dg, mut dbuf) == DUAL_RING_EMPTY
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let ok: bool = b.pending_logs.len() == 1u64
+        && b.pending_logs[0u64].level == DIAG_SEV_WARN
+        && b.pending_logs[0u64].msg.contains("WORLD_ENTITY_MIRROR_UNWIRED")
+    std.hot.box_put<HostBridge>(bh, move b)
+    assert ok
+}
+
+test "vtable_apply_damage_and_entity_query_box_live_mirror_and_offline" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let sc: u64 = lt_alloc_ring(4096u64)
+        let dg: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        defer {
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+
+        let slot: u32 = BUILTIN_MOD_COUNT
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64,
+            host_ctx: 0u64,
+            mod_slot: slot,
+            granted_caps: abi_vtable.SVC_ALL_MASK,
+        }
+
+        let bmin: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 60.0f64, z: 0.0f64 }
+        let bmax: marrow.Vec3d = marrow.Vec3d { x: 10.0f64, y: 70.0f64, z: 10.0f64 }
+        let cbuf: [u8; 64] = [0u8; 64]
+        let dbuf: [u8; 256] = [0u8; 256]
+        let ebuf: [ai.EntityId; 4] = [ai.ENTITY_NULL; 4]
+
+        // 1. Live mode: OP_WW_APPLY_DAMAGE reads world_mirror (not b.sim), emits 24 B CMD_APPLY_DAMAGE
+        // for a mirrored player without warning, and entity_query_box warns once when entity mirror is empty.
+        let player_eid: u64 = 0x0001_0000_0000_0007u64
+        let b1: HostBridge = HostBridge.new()
+        b1.world_borrowed = true
+        b1.is_headless_sim = false
+        b1.ring_routes.is_dual = true
+        b1.ring_routes.server_cmd = sc
+        b1.diag_ring_addr = dg
+        let sim_eid: ai.EntityId = ai.EntityWorld.spawn(
+            mut b1.sim.entities, 2u32, 0i32, 5.0f64, 64.0f64, 5.0f64, 0.5f32, 1.0f32, 15.0f32,
+        )
+        let pl: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(player_eid, 1u64, 2u64, "Alex")
+        assert world_mirror.upsert_player(mut b1.world_mirror.players, pl)
+        std.hot.box_put<HostBridge>(bh, move b1)
+
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodWorldReadLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
+                let ev_p: marrow.DamageEvent = marrow.WorldWrite.apply_damage(
+                    ai.EntityId { bits: player_eid }, 0x44u64, 5.5f32, ai.EntityId { bits: 99u64 },
+                )
+                assert !ev_p.cancelled && ev_p.target.bits == player_eid
+                assert ev_p.amount == 5.5f32 && ev_p.final_damage == 5.5f32 && ev_p.mitigated == 0.0f32
+                assert ev_p.damage_type == 0x44u64 && ev_p.attacker.bits == 99u64
+                assert dual_ring_pop(dg, mut dbuf) == DUAL_RING_EMPTY
+
+                assert marrow.WorldRead.entity_query_box(0i32, bmin, bmax, mut ebuf) == 0u32
+                assert marrow.WorldRead.entity_query_box(0i32, bmin, bmax, mut ebuf) == 0u32
+                assert marrow.WorldWrite.apply_damage(sim_eid, 1u64, 4.0f32, ai.ENTITY_NULL).cancelled
+                assert marrow.WorldWrite.apply_damage(ai.ENTITY_NULL, 1u64, 4.0f32, ai.ENTITY_NULL).cancelled
+            }
+        }
+        let .Some((op1, fl1, n1)) = dual_ring_cmd_pop(sc, mut cbuf) else { assert false; return }
+        assert op1 == wire.CMD_APPLY_DAMAGE && fl1 == 0u16 && n1 == 24u32
+        assert wire.get_u32_le(cbuf, 0u64) == 7u32
+        assert wire.get_u32_le(cbuf, 4u64) == 5.5f32.to_bits()
+        assert wire.get_u64_le(cbuf, 8u64) == 0x44u64
+        assert wire.get_u64_le(cbuf, 16u64) == 99u64
+        assert dual_ring_cmd_pop(sc, mut cbuf) is .None
+        lt_assert_one_entity_mirror_warn(dg, bh)
+        let b1_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert ai.EntityWorld.index_of(b1_chk.sim.entities, sim_eid) is .Some(si)
+            && b1_chk.sim.entities.hp[si.to_u64()] == 15.0f32
+
+        // 2. Live mode: missing non-player apply_damage triggers the one-time warning (null target does not).
+        let b2: HostBridge = HostBridge.new()
+        b2.world_borrowed = true
+        b2.is_headless_sim = false
+        b2.ring_routes.is_dual = true
+        b2.ring_routes.server_cmd = sc
+        b2.diag_ring_addr = dg
+        std.hot.box_put<HostBridge>(bh, move b2)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodWorldReadLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
+                assert marrow.WorldWrite.apply_damage(ai.ENTITY_NULL, 1u64, 4.0f32, ai.ENTITY_NULL).cancelled
+                assert dual_ring_pop(dg, mut dbuf) == DUAL_RING_EMPTY
+                assert marrow.WorldWrite.apply_damage(ai.EntityId { bits: 0x0002_0000_0000_0123u64 }, 1u64, 4.0f32, ai.ENTITY_NULL).cancelled
+                assert marrow.WorldWrite.apply_damage(ai.EntityId { bits: 0x0002_0000_0000_0124u64 }, 1u64, 4.0f32, ai.ENTITY_NULL).cancelled
+                assert marrow.WorldRead.entity_query_box(0i32, bmin, bmax, mut ebuf) == 0u32
+            }
+        }
+        assert dual_ring_cmd_pop(sc, mut cbuf) is .None
+        lt_assert_one_entity_mirror_warn(dg, bh)
+        let _drop_b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+
+        // 3. Live mode with a mirrored non-player entity: no warning, query finds it, damage pushes CMD_APPLY_DAMAGE.
+        let mob_eid: u64 = 0x0003_0000_0000_0055u64
+        let b3: HostBridge = HostBridge.new()
+        b3.world_borrowed = true
+        b3.is_headless_sim = false
+        b3.ring_routes.is_dual = true
+        b3.ring_routes.server_cmd = sc
+        b3.diag_ring_addr = dg
+        let mob: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(
+            mob_eid, 0xABCDu64, 0i32, 5.0f64, 64.0f64, 5.0f64, 0.4f64, 1.8f64, 20.0f32,
+        )
+        assert world_mirror.upsert_entity(mut b3.world_mirror.entities, mob)
+        std.hot.box_put<HostBridge>(bh, move b3)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodWorldReadLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
+                assert marrow.WorldRead.entity_query_box(0i32, bmin, bmax, mut ebuf) == 1u32
+                assert ebuf[0u64].bits == mob_eid
+                let ev_m: marrow.DamageEvent = marrow.WorldWrite.apply_damage(
+                    ai.EntityId { bits: mob_eid }, 2u64, 3.0f32, ai.EntityId { bits: player_eid },
+                )
+                assert !ev_m.cancelled && ev_m.final_damage == 3.0f32
+                assert marrow.WorldWrite.apply_damage(ai.EntityId { bits: 0x0003_0000_0000_0099u64 }, 2u64, 3.0f32, ai.ENTITY_NULL).cancelled
+            }
+        }
+        let .Some((op3, _fl3, n3)) = dual_ring_cmd_pop(sc, mut cbuf) else { assert false; return }
+        assert op3 == wire.CMD_APPLY_DAMAGE && n3 == 24u32 && wire.get_u32_le(cbuf, 0u64) == 0x55u32
+        assert dual_ring_cmd_pop(sc, mut cbuf) is .None
+        assert dual_ring_pop(dg, mut dbuf) == DUAL_RING_EMPTY
+        let b3_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b3_chk.pending_logs.len() == 0u64
+
+        // 4. Offline mode preserves SimHost player armor mitigation and emits no entity-mirror warning.
+        let b4: HostBridge = HostBridge.new()
+        b4.diag_ring_addr = dg
+        let off_p_eid: ai.EntityId = ai.EntityWorld.spawn(
+            mut b4.sim.entities, 1u32, 0i32, 2.0f64, 64.0f64, 2.0f64, 0.3f32, 1.8f32, 20.0f32,
+        )
+        let off_pl: marrow.SimPlayer = marrow.SimPlayer.new(
+            1u32, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 2.0f64 }, off_p_eid,
+        )
+        off_pl.armor = 10.0f32
+        b4.sim.players.push(move off_pl)
+        let off_mob: ai.EntityId = ai.EntityWorld.spawn(
+            mut b4.sim.entities, 2u32, 0i32, 4.0f64, 64.0f64, 4.0f64, 0.4f32, 1.0f32, 12.0f32,
+        )
+        std.hot.box_put<HostBridge>(bh, move b4)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodWorldReadLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
+                let ev_op: marrow.DamageEvent = marrow.WorldWrite.apply_damage(off_p_eid, 1u64, 6.0f32, off_mob)
+                assert !ev_op.cancelled && ev_op.mitigated > 0.0f32 && ev_op.final_damage < 6.0f32
+                let ev_om: marrow.DamageEvent = marrow.WorldWrite.apply_damage(off_mob, 1u64, 3.0f32, off_p_eid)
+                assert !ev_om.cancelled && ev_om.final_damage == 3.0f32
+                assert marrow.WorldWrite.apply_damage(ai.EntityId { bits: 0x9999u64 }, 1u64, 3.0f32, ai.ENTITY_NULL).cancelled
+                assert marrow.WorldRead.entity_query_box(
+                    0i32,
+                    marrow.Vec3d { x: 50.0f64, y: 60.0f64, z: 50.0f64 },
+                    marrow.Vec3d { x: 55.0f64, y: 65.0f64, z: 55.0f64 },
+                    mut ebuf,
+                ) == 0u32
+            }
+        }
+        assert dual_ring_pop(dg, mut dbuf) == DUAL_RING_EMPTY
+        let b4_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b4_chk.sim.players[0u64].hp < 20.0f32 && b4_chk.pending_logs.len() == 0u64
+        std.hot.box_put<HostBridge>(bh, move b4_chk)
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn lt_zero_alloc_monotonic_ns_probe(slot: u32, out_addr: u64, uh: u64, bh: u64) -> bool needs { sys.SysC } {
     let r_ok: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot, marrow.OP_CORE_MONOTONIC_NS, 0u64, 0u32, out_addr, 8u32, uh, bh)

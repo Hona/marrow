@@ -4824,9 +4824,18 @@ priv fn svc_dispatch_world_write(
         let damage_type: u64 = wire.get_u64_le(in_bytes, 8u64)
         let attacker: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 16u64) }
         let amount: f32 = wire.get_f32_le(in_bytes, 24u64)
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        if rt_bridge_uses_live_world(b) {
+            std.hot.box_put<HostBridge>(bh, move b)
+            let ev: marrow.DamageEvent = provide { RuntimeWorldWrite(bh) } {
+                marrow.WorldWrite.apply_damage(target, damage_type, amount, attacker)
+            }
+            let out_buf: [u8; 40] = [0u8; 40]
+            let _ok: bool = marrow.encode_damage_event(mut out_buf, ev)
+            return svc_reply_bytes(out_ptr, out_cap, out_buf)
+        }
         let safe_in: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
         let matched_player: Option<u32> = .None
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
         let pi: u64 = 0u64
         while pi < b.sim.players.len() {
             if b.sim.players[pi].entity_id.bits == target.bits && !ai.EntityId.is_null(target) {
