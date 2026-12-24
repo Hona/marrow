@@ -34,6 +34,13 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check out MarrowMC/registry
+        uses: actions/checkout@v4
+        with:
+          repository: MarrowMC/registry
+          path: .registry
+          persist-credentials: false
+
       - name: Resolve Blood toolchain config
         id: blood-cfg
         shell: pwsh
@@ -264,6 +271,8 @@ jobs:
       - name: Build and prerender site
         if: steps.blood-cfg.outputs.available == 'true'
         working-directory: site
+        env:
+          REGISTRY_DIR: ${{ github.workspace }}/.registry
         shell: bash
         run: bun run build
 

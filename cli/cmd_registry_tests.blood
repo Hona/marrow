@@ -1,0 +1,181 @@
+namespace cli
+
+test "registry_url_allowlist_and_specs" {
+    assert is_allowed_registry_url("https://marrowmc.com/registry/v1/index.json")
+    assert is_allowed_registry_url("https://github.com/MarrowMC/laserio/releases/download/v0.1.0/laserio.marrow")
+    assert is_allowed_registry_url("https://codeberg.org/user/mod/releases/download/v1/a.marrow")
+    assert is_allowed_registry_url("https://gitlab.com/user/mod/-/releases/v1/downloads/a.marrow")
+    assert !is_allowed_registry_url("http://github.com/a/b")
+    assert !is_allowed_registry_url("file:///etc/passwd")
+    assert !is_allowed_registry_url("https://user@github.com/a/b")
+    assert !is_allowed_registry_url("https://github.com:8443/a/b")
+    assert !is_allowed_registry_url("https://github.com.evil.test/a/b")
+    assert !is_allowed_registry_url("https://github.com/a b")
+    assert !is_allowed_registry_url("https://github.com/a\r\nb")
+
+    assert parse_pkg_spec("laserio") is .Ok
+    match parse_pkg_spec("laserio@0.1.0") {
+        .Ok { value } => {
+            assert value.0 == "laserio"
+            assert value.1 == "0.1.0"
+        },
+        .Err { .. } => assert false,
+    }
+    assert parse_pkg_spec("../evil") is .Err
+    assert parse_pkg_spec("laserio@") is .Err
+    assert parse_pkg_spec("LaserIO") is .Err
+    assert parse_pkg_spec("con") is .Err
+}
+
+test "registry_marrow_home_resolution" {
+    match resolve_marrow_home_for(true, false, "D:\\marrow", "C:\\Local", "", "") {
+        .Ok { value } => assert value == "D:\\marrow",
+        .Err { .. } => assert false,
+    }
+    match resolve_marrow_home_for(true, false, "", "C:\\Users\\a\\AppData\\Local", "", "") {
+        .Ok { value } => assert value == "C:\\Users\\a\\AppData\\Local\\marrow",
+        .Err { .. } => assert false,
+    }
+    match resolve_marrow_home_for(false, true, "", "", "", "/Users/a") {
+        .Ok { value } => assert value == "/Users/a/Library/Application Support/marrow",
+        .Err { .. } => assert false,
+    }
+    match resolve_marrow_home_for(false, false, "", "", "/data/xdg", "/home/a") {
+        .Ok { value } => assert value == "/data/xdg/marrow",
+        .Err { .. } => assert false,
+    }
+    match resolve_marrow_home_for(false, false, "", "", "", "/home/a") {
+        .Ok { value } => assert value == "/home/a/.local/share/marrow",
+        .Err { .. } => assert false,
+    }
+}
+
+test "registry_pack_install_reuse_update_and_gc" {
+    let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move cap) }
+    provide {
+        E2eCaptureStdio(cap),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+    } {
+        let root: str = pjoin_os(std.sys.temp_dir(), "marrow-reg-test-v1")
+        fs_remove_tree_quiet(root)
+        defer { fs_remove_tree_quiet(root) }
+
+        let mod_a: str = pjoin_os(root, "src-alpha")
+        let mod_b: str = pjoin_os(root, "src-beta")
+        let reg: str = pjoin_os(root, "reg")
+        let home: str = pjoin_os(root, "home")
+        assert fs_mkdir_all(pjoin_os(pjoin_os(mod_a, "assets"), "alpha"))
+        assert fs_mkdir_all(mod_b)
+        assert fs_mkdir_all(pjoin_os(reg, "mods"))
+        assert fs_mkdir_all(pjoin_os(reg, "packs"))
+        assert fs_mkdir_all(pjoin_os(reg, "files"))
+
+        assert fs_write_text(pjoin_os(mod_a, "marrow.blood"), "Mod {\n    id: \"alpha\"\n    name: \"Alpha\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
+        assert fs_write_text(pjoin_os(mod_a, "package.blood"), "Package {\n    name: \"alpha\"\n    caps: []\n}\n")
+        assert fs_write_text(pjoin_os(mod_a, "lib.blood"), "namespace alpha\npub fn v() -> u32 { 1u32 }\n")
+        assert fs_write_text(pjoin_os(pjoin_os(pjoin_os(mod_a, "assets"), "alpha"), "tex.txt"), "unchanged-art-bytes")
+
+        // 1. Pack alpha 0.1.0 -> code + assets layers
+        let files_dir: str = pjoin_os(reg, "files")
+        let a1: Vec<PackedLayer> = match pack_mod_layers(mod_a, files_dir) {
+            .Ok { value } => move value,
+            .Err { error } => { assert error == ""; Vec.new<PackedLayer>() },
+        }
+        assert a1.len() == 2u64
+        let a1_code_b3: str = a1[0u64].blake3.clone()
+        let a1_art_b3: str = a1[1u64].blake3.clone()
+
+        // 2. Bugfix alpha 0.1.1 -> code hash changes, assets hash stays identical!
+        assert fs_write_text(pjoin_os(mod_a, "marrow.blood"), "Mod {\n    id: \"alpha\"\n    name: \"Alpha\"\n    version: \"0.1.1\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
+        assert fs_write_text(pjoin_os(mod_a, "lib.blood"), "namespace alpha\npub fn v() -> u32 { 2u32 }\n")
+        let a2: Vec<PackedLayer> = match pack_mod_layers(mod_a, files_dir) {
+            .Ok { value } => move value,
+            .Err { error } => { assert error == ""; Vec.new<PackedLayer>() },
+        }
+        assert a2.len() == 2u64
+        assert a2[0u64].blake3 != a1_code_b3
+        assert a2[1u64].blake3 == a1_art_b3
+
+        // 3. Forbidden binary is rejected by pack_mod_layers
+        let evil_path: str = pjoin_os(mod_a, "evil.dll")
+        assert fs_write_text(evil_path, "MZ")
+        assert pack_mod_layers(mod_a, files_dir) is .Err
+        fs_remove_quiet(evil_path)
+
+        // 4. Pack beta 0.1.0 (code only)
+        assert fs_write_text(pjoin_os(mod_b, "marrow.blood"), "Mod {\n    id: \"beta\"\n    name: \"Beta\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
+        let b1: Vec<PackedLayer> = match pack_mod_layers(mod_b, files_dir) {
+            .Ok { value } => move value,
+            .Err { error } => { assert error == ""; Vec.new<PackedLayer>() },
+        }
+        assert b1.len() == 1u64
+
+        // Write local registry JSON (alpha has 0.1.0 and 0.1.1; beta has 0.1.0; risky asks for PC access)
+        let alpha_json: str = "{\"schema\":1,\"id\":\"alpha\",\"name\":\"Alpha\",\"needs_pc_access\":false,\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[{\"kind\":\"code\",\"blake3\":\"${a1[0u64].blake3}\",\"size\":${a1[0u64].size},\"urls\":[\"files/${a1[0u64].file}\"]},{\"kind\":\"assets\",\"blake3\":\"${a1[1u64].blake3}\",\"size\":${a1[1u64].size},\"urls\":[\"files/${a1[1u64].file}\"]}]},{\"version\":\"0.1.1\",\"mc\":\"26.4.1\",\"layers\":[{\"kind\":\"code\",\"blake3\":\"${a2[0u64].blake3}\",\"size\":${a2[0u64].size},\"urls\":[\"files/${a2[0u64].file}\"]},{\"kind\":\"assets\",\"blake3\":\"${a2[1u64].blake3}\",\"size\":${a2[1u64].size},\"urls\":[\"files/${a2[1u64].file}\"]}]}]}"
+        let beta_json: str = "{\"schema\":1,\"id\":\"beta\",\"name\":\"Beta\",\"needs_pc_access\":false,\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[{\"kind\":\"code\",\"blake3\":\"${b1[0u64].blake3}\",\"size\":${b1[0u64].size},\"urls\":[\"files/${b1[0u64].file}\"]}]}]}"
+        let risky_json: str = "{\"schema\":1,\"id\":\"risky\",\"name\":\"Risky\",\"needs_pc_access\":true,\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"needs_pc_access\":true,\"layers\":[{\"kind\":\"code\",\"blake3\":\"${b1[0u64].blake3}\",\"size\":${b1[0u64].size},\"urls\":[\"files/${b1[0u64].file}\"]}]}]}"
+        let bad_json: str = "{\"schema\":1,\"id\":\"tampered\",\"name\":\"Tampered\",\"needs_pc_access\":false,\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[{\"kind\":\"code\",\"blake3\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"size\":${b1[0u64].size},\"urls\":[\"files/${b1[0u64].file}\"]}]}]}"
+        assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "alpha.json"), alpha_json)
+        assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "beta.json"), beta_json)
+        assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "risky.json"), risky_json)
+        assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "tampered.json"), bad_json)
+        assert fs_write_text(pjoin_os(pjoin_os(reg, "packs"), "starter.json"), "{\"schema\":1,\"id\":\"starter\",\"name\":\"Starter\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"0.1.0\",\"mods\":[{\"id\":\"alpha\",\"version\":\"0.1.0\"}]}]}")
+        assert fs_write_text(pjoin_os(pjoin_os(reg, "packs"), "full.json"), "{\"schema\":1,\"id\":\"full\",\"name\":\"Full\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"0.1.0\",\"mods\":[{\"id\":\"alpha\",\"version\":\"0.1.0\"},{\"id\":\"beta\",\"version\":\"0.1.0\"}]}]}")
+
+        // 5. --plan downloads nothing and creates no lockfile
+        assert cmd_play(["play", "starter", "--plan", "--json", "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let p_out: str = e2e_test_take(cap)
+        assert p_out.contains("\"plan_only\":true")
+        assert p_out.contains("\"download_layers\":2")
+        assert !fs_exists(pjoin_os(pjoin_os(pjoin_os(home, "instances"), "starter"), STORE_LOCK_FILENAME))
+
+        // 6. Install starter, then plan/install full -> alpha's 2 layers are reused!
+        assert cmd_play(["play", "starter", "--json", "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let _s_out: str = e2e_test_take(cap)
+        assert cmd_play(["play", "full", "--json", "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        let f_out: str = e2e_test_take(cap)
+        assert f_out.contains("\"mods_reused\":1")
+        assert f_out.contains("\"reused_layers\":2")
+        assert f_out.contains("\"download_layers\":1")
+
+        // 7. PC access refused without --allow-pc-access; tampered hash refused
+        let starter_inst: str = pjoin_os(pjoin_os(home, "instances"), "starter")
+        assert cmd_add(["add", "risky", "--instance", starter_inst.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
+        let _r_out: str = e2e_test_take(cap)
+        assert cmd_add(["add", "tampered", "--instance", starter_inst.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
+        let _t_out: str = e2e_test_take(cap)
+
+        // 8. update is check-only by default (no auto-update!), then --apply updates alpha
+        assert cmd_update(["update", "--instance", starter_inst.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 0u8
+        let u1: str = e2e_test_take(cap)
+        assert u1.contains("\"applied\":false")
+        assert u1.contains("\"to\":\"0.1.1\"")
+        let lock_before: str = fs_read_text(pjoin_os(starter_inst, STORE_LOCK_FILENAME)) ?? ""
+        assert lock_before.contains("\"0.1.0\"")
+
+        assert cmd_update(["update", "--apply", "--instance", starter_inst.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 0u8
+        let u2: str = e2e_test_take(cap)
+        assert u2.contains("\"applied\":true")
+        let lock_after: str = fs_read_text(pjoin_os(starter_inst, STORE_LOCK_FILENAME)) ?? ""
+        assert lock_after.contains("\"0.1.1\"")
+
+        // 9. Remove 'full' instance -> beta and alpha 0.1.0 code become unused; gc defaults to dry-run
+        fs_remove_tree_quiet(pjoin_os(pjoin_os(home, "instances"), "full"))
+        assert cmd_gc(["gc", "--home", home.clone(), "--json"]) == 0u8
+        let g1: str = e2e_test_take(cap)
+        assert g1.contains("\"applied\":false")
+        assert g1.contains("\"unused\":2")
+        assert g1.contains("\"kept\":2")
+
+        assert cmd_gc(["gc", "--apply", "--home", home.clone(), "--json"]) == 0u8
+        let g2: str = e2e_test_take(cap)
+        assert g2.contains("\"applied\":true")
+        assert g2.contains("\"unused\":2")
+        assert g2.contains("\"kept\":2")
+    }
+}

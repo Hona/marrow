@@ -6,8 +6,9 @@
   "type": "module",
   "scripts": {
     "gen:docs": "bun scripts/gen_docs.ts",
-    "dev": "bun scripts/gen_docs.ts && vite",
-    "build": "bun scripts/gen_docs.ts && vite build && vite build --ssr src/entry-server.tsx --outDir dist-ssr && bun scripts/prerender.tsx",
+    "gen:registry": "bun scripts/gen_registry.ts",
+    "dev": "bun scripts/gen_docs.ts && bun scripts/gen_registry.ts && vite",
+    "build": "bun scripts/gen_docs.ts && bun scripts/gen_registry.ts && vite build && vite build --ssr src/entry-server.tsx --outDir dist-ssr && bun scripts/prerender.tsx",
     "preview": "vite preview",
     "check": "bun scripts/gen_docs.ts && tsc --noEmit",
     "media": "cd .. && marrow capture-site --all",

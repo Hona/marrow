@@ -8,6 +8,7 @@
  */
 import { readdir, rm, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import { CATALOG_MODS, CATALOG_PACKS } from "../src/data/catalogData";
 import { DOC_ALIASES, DOC_BY_SLUG, DOC_PAGES } from "../src/data/docsData";
 import { SITE_COUNTS } from "../src/data/siteData";
 import { HERO_TRAILER } from "../src/data/trailer.generated";
@@ -115,6 +116,12 @@ const CLI_COMMANDS = [
   "mc-driver",
   "test-tiers",
   "doctor",
+  "pack",
+  "add",
+  "play",
+  "sync",
+  "update",
+  "gc",
   "tree",
 ] as const;
 const CLI_COMMAND_COUNT = CLI_COMMANDS.length;
@@ -171,6 +178,49 @@ const ROUTES: RouteSpec[] = [
       noSitemap: true,
     };
   }),
+  {
+    url: "/mods",
+    outFile: "mods/index.html",
+    title: "Mods | Marrow",
+    description: "Browse Marrow mods, shaders, and shared libraries for Minecraft.",
+    ogImage: DEFAULT_OG_IMAGE,
+  },
+  ...CATALOG_MODS.map((mod) => ({
+    url: `/mods/${mod.id}`,
+    outFile: `mods/${mod.id}/index.html`,
+    title: `${mod.name} | Marrow`,
+    description: mod.summary,
+    ogImage: mod.cover?.src ?? DEFAULT_OG_IMAGE,
+  })),
+  {
+    url: "/packs",
+    outFile: "packs/index.html",
+    title: "Packs | Marrow",
+    description: "Ready-to-play Marrow modpacks. Shared mods are never downloaded twice.",
+    ogImage: "/media/factory-cross-mod-poster.webp",
+  },
+  ...CATALOG_PACKS.map((pack) => ({
+    url: `/packs/${pack.id}`,
+    outFile: `packs/${pack.id}/index.html`,
+    title: `${pack.name} | Marrow`,
+    description: pack.summary,
+    ogImage: pack.banner.src,
+  })),
+  {
+    url: "/packs/shared",
+    outFile: "packs/shared/index.html",
+    title: "Shared Pack | Marrow",
+    description: "Open a custom Marrow modpack shared by link.",
+    ogImage: "/media/factory-cross-mod-poster.webp",
+    noSitemap: true,
+  },
+  {
+    url: "/submit",
+    outFile: "submit/index.html",
+    title: "Submit | Marrow",
+    description: "Submit a Marrow mod via GitHub PR or build and share a modpack.",
+    ogImage: DEFAULT_OG_IMAGE,
+  },
   {
     url: "/api",
     outFile: "api/index.html",

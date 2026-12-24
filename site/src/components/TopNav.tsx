@@ -23,6 +23,8 @@ export function TopNav() {
     cleanPath.startsWith("/docs/") && Boolean(resolveDocSlug(cleanPath.slice("/docs/".length)));
   const isDocs = isDocsIndex || isDocsGuide;
   const docsCurrent = isDocsIndex ? "page" : isDocsGuide ? "location" : undefined;
+  const isMods = cleanPath === "/mods" || cleanPath.startsWith("/mods/");
+  const isPacks = cleanPath === "/packs" || cleanPath.startsWith("/packs/");
   const isApi = cleanPath === "/api";
 
   return (
@@ -40,6 +42,22 @@ export function TopNav() {
 
         <div className="nav-right" style={{ minWidth: 0 }}>
           <nav className="nav-links" aria-label="Primary" style={{ minWidth: 0 }}>
+            <Link
+              href="/mods/"
+              className="nav-link"
+              data-active={isMods || undefined}
+              aria-current={cleanPath === "/mods" ? "page" : isMods ? "location" : undefined}
+            >
+              Mods
+            </Link>
+            <Link
+              href="/packs/"
+              className="nav-link"
+              data-active={isPacks || undefined}
+              aria-current={cleanPath === "/packs" ? "page" : isPacks ? "location" : undefined}
+            >
+              Packs
+            </Link>
             <Link
               href="/docs/"
               className="nav-link"

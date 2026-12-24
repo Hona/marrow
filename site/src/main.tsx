@@ -3,6 +3,7 @@ import { createRoot, hydrateRoot } from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/global.css";
 import "./styles/pages.css";
+import "./styles/catalog.css";
 import { App } from "./App";
 
 const API_PENDING_TIMEOUT_MS = 3000;

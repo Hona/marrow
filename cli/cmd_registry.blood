@@ -1,0 +1,1891 @@
+namespace cli
+
+// Registry client, layered mod packer, and shared BLAKE3 layer store.
+//
+// Design rules:
+// - Never auto-install or auto-update. `update` and `gc` are dry-run by default
+//   and require `--apply`; `add`, `play`, and `sync` accept `--plan` / `--dry-run`
+//   so launchers can show a confirmation screen before downloading any layer.
+// - Simple, small network IO: minified JSON, gzip/br (`--compressed`), ETag
+//   conditional GET (`304 Not Modified`), resumable layer downloads (`-C -`),
+//   and strict HTTPS-only host allowlist.
+// - Layer-level CAS (not loose files): `<MARROW_HOME>/store/v1/layers/<aa>/<blake3>`
+//   keeps the store to hundreds of files instead of hundreds of thousands,
+//   avoiding NTFS cluster slack and antivirus storms.
+
+/// Default base URL for the static Marrow v1 registry.
+pub const DEFAULT_REGISTRY_URL: str = "https://marrowmc.com/registry/v1"
+
+/// Maximum accepted JSON metadata payload size in bytes (4 MiB).
+pub const REG_MAX_META_BYTES: u64 = 4_194_304u64
+
+/// Maximum accepted single layer archive size in bytes (128 MiB).
+pub const REG_MAX_LAYER_BYTES: u64 = 134_217_728u64
+
+/// Lockfile name stored inside each instance directory.
+pub const STORE_LOCK_FILENAME: str = "marrow.lock.json"
+
+priv const REG_MAX_VERSIONS: u64 = 1024u64
+priv const REG_MAX_LAYERS: u64 = 16u64
+priv const REG_MAX_URLS: u64 = 8u64
+priv const REG_MAX_PACK_MODS: u64 = 1024u64
+
+/// Single content-addressed layer belonging to a mod version.
+pub struct RegLayer {
+    /// Layer kind (`"code"`, `"assets"`, `"lang"`, `"audio"`, or `"overrides"`).
+    pub kind: str
+    /// Canonical 64-character lowercase hex BLAKE3-256 digest.
+    pub blake3: str
+    /// Exact archive size in bytes.
+    pub size: u64
+    /// Ordered mirror URLs (HTTPS on allowlisted hosts, or relative path in local-dir mode).
+    pub urls: Vec<str>
+}
+
+/// One published version of a mod in the v1 registry.
+pub struct RegModVersion {
+    /// SemVer version string.
+    pub version: str
+    /// Target Minecraft version string.
+    pub mc: str
+    /// True when the author or maintainers yanked this version.
+    pub yanked: bool
+    /// True when this version asks for filesystem, raw network, or OS process access.
+    pub needs_pc_access: bool
+    /// Independent downloadable layers for this version.
+    pub layers: Vec<RegLayer>
+}
+
+/// Parsed `mods/<id>.json` registry record.
+pub struct RegMod {
+    /// Unique mod identifier.
+    pub id: str
+    /// Display name.
+    pub name: str
+    /// True when the mod entry declares PC-level access.
+    pub needs_pc_access: bool
+    /// Published versions in registry order (newest last).
+    pub versions: Vec<RegModVersion>
+}
+
+/// Pinned mod reference inside a pack version.
+pub struct RegPackModRef {
+    /// Mod identifier.
+    pub id: str
+    /// Exact pinned version string.
+    pub version: str
+}
+
+/// One published version of a pack in the v1 registry.
+pub struct RegPackVersion {
+    /// SemVer version string.
+    pub version: str
+    /// Target Minecraft version string.
+    pub mc: str
+    /// True when yanked.
+    pub yanked: bool
+    /// Pinned mod entries.
+    pub mods: Vec<RegPackModRef>
+}
+
+/// Parsed `packs/<id>.json` registry record.
+pub struct RegPack {
+    /// Unique pack identifier.
+    pub id: str
+    /// Display name.
+    pub name: str
+    /// Target Minecraft version string.
+    pub mc: str
+    /// Published pack versions in registry order (newest last).
+    pub versions: Vec<RegPackVersion>
+}
+
+/// Locked mod entry stored in `<instance>/marrow.lock.json`.
+pub struct LockedStoreMod {
+    /// Mod identifier.
+    pub id: str
+    /// Pinned version string.
+    pub version: str
+    /// True when this version requires explicit `--allow-pc-access`.
+    pub needs_pc_access: bool
+    /// Pinned layers in the shared store.
+    pub layers: Vec<RegLayer>
+}
+
+/// Instance lockfile persisted at `<instance>/marrow.lock.json`.
+pub struct StoreLock {
+    /// Target Minecraft version string.
+    pub mc: str
+    /// Locked mods sorted by `id`.
+    pub mods: Vec<LockedStoreMod>
+}
+
+/// Summary of one planned or completed layer install.
+pub struct LayerPlanItem {
+    /// Owning mod identifier.
+    pub mod_id: str
+    /// Layer metadata.
+    pub layer: RegLayer
+    /// True when already present in the shared store with matching byte length.
+    pub reused: bool
+}
+
+/// Computed install plan comparing required layers against the local shared store.
+pub struct InstallPlan {
+    /// Deduplicated list of required layers.
+    pub items: Vec<LayerPlanItem>
+    /// Number of layers already present locally.
+    pub reused_count: u64
+    /// Total bytes skipped thanks to local reuse.
+    pub reused_bytes: u64
+    /// Number of layers that need to be downloaded.
+    pub download_count: u64
+    /// Total bytes to download.
+    pub download_bytes: u64
+    /// Number of mods with every layer already present locally.
+    pub mods_reused: u64
+    /// Total number of mods in the plan.
+    pub mods_total: u64
+}
+
+/// Output metadata for one archive produced by `marrow pack`.
+pub struct PackedLayer {
+    /// Layer kind (`"code"` or `"assets"`).
+    pub kind: str
+    /// Output filename (basename).
+    pub file: str
+    /// Full output path.
+    pub path: str
+    /// Canonical 64-character lowercase hex BLAKE3-256 digest.
+    pub blake3: str
+    /// Exact archive size in bytes.
+    pub size: u64
+    /// Number of files packed into the archive.
+    pub entries: u64
+}
+
+priv fn clone_reg_layer(l: RegLayer) -> RegLayer {
+    let urls: Vec<str> = Vec.with_capacity<str>(l.urls.len())
+    let i: u64 = 0u64
+    while i < l.urls.len() {
+        urls.push(l.urls[i].clone())
+        i += 1u64
+    }
+    RegLayer {
+        kind: l.kind.clone()
+        blake3: l.blake3.clone()
+        size: l.size
+        urls: move urls
+    }
+}
+
+priv fn clone_reg_layers(xs: [RegLayer]) -> Vec<RegLayer> {
+    let out: Vec<RegLayer> = Vec.with_capacity<RegLayer>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(clone_reg_layer(xs[i]))
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_locked_mod(m: LockedStoreMod) -> LockedStoreMod {
+    LockedStoreMod {
+        id: m.id.clone()
+        version: m.version.clone()
+        needs_pc_access: m.needs_pc_access
+        layers: clone_reg_layers(m.layers.view_of())
+    }
+}
+
+/// Pure helper resolving `MARROW_HOME` for a given OS and environment snapshot.
+pub fn resolve_marrow_home_for(
+    win: bool,
+    macos: bool,
+    override_home: str,
+    local_appdata: str,
+    xdg_data_home: str,
+    home: str,
+) -> Result<str, str> {
+    if override_home.len() > 0u64 {
+        return .Ok(override_home.clone())
+    }
+    if win {
+        if local_appdata.len() == 0u64 {
+            return .Err("LOCALAPPDATA is not set; set MARROW_HOME")
+        }
+        return .Ok("${local_appdata}\\marrow")
+    }
+    if macos {
+        if home.len() == 0u64 {
+            return .Err("HOME is not set; set MARROW_HOME")
+        }
+        return .Ok(pjoin(home, "Library/Application Support/marrow"))
+    }
+    if xdg_data_home.len() > 0u64 {
+        return .Ok(pjoin(xdg_data_home, "marrow"))
+    }
+    if home.len() == 0u64 {
+        return .Err("HOME is not set; set MARROW_HOME")
+    }
+    .Ok(pjoin(home, ".local/share/marrow"))
+}
+
+/// Resolves the shared Marrow data directory for the current host and environment.
+pub fn resolve_marrow_home() -> Result<str, str> needs { std.sys.Env } {
+    let ov: str = std.sys.Env.var("MARROW_HOME") ?? ""
+    let la: str = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let xdg: str = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let hm: str = std.sys.Env.var("HOME") ?? ""
+    resolve_marrow_home_for(is_win(), is_macos(), ov, la, xdg, hm)
+}
+
+/// Returns `true` when `url` is a strict HTTPS URL on an allowlisted v1 host
+/// (`marrowmc.com`, `github.com`, `codeberg.org`, or `gitlab.com`) with no
+/// userinfo, whitespace, or control bytes.
+pub fn is_allowed_registry_url(url: str) -> bool {
+    let raw: [u8] = url
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '\\' {
+            return false
+        }
+        i += 1u64
+    }
+    if !url.starts_with("https://") {
+        return false
+    }
+    let start: u64 = 8u64
+    let end: u64 = start
+    while end < raw.len() {
+        let b: u8 = raw[end]
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        if b == '@' || b == ':' {
+            return false
+        }
+        end += 1u64
+    }
+    if end == start {
+        return false
+    }
+    let host: [u8] = raw[start..end]
+    prim.ascii_eq_ignore_case(host, "marrowmc.com")
+        || prim.ascii_eq_ignore_case(host, "github.com")
+        || prim.ascii_eq_ignore_case(host, "codeberg.org")
+        || prim.ascii_eq_ignore_case(host, "gitlab.com")
+}
+
+/// Returns `true` when `id` is a safe registry identifier (`[a-z][a-z0-9-]{1,62}`).
+pub fn is_safe_registry_id(id: str) -> bool {
+    let raw: [u8] = id
+    if raw.len() < 2u64 || raw.len() > 63u64 {
+        return false
+    }
+    let first: u8 = raw[0u64]
+    if first < 'a' || first > 'z' {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    !is_windows_reserved_device_name(id)
+}
+
+/// Splits `<id>` or `<id>@<version>` and validates both parts.
+pub fn parse_pkg_spec(spec: str) -> Result<(str, str), str> {
+    let at_opt: Option<u64> = try {
+        .Some(spec.find("@")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    match at_opt {
+        .None => {
+            if !is_safe_registry_id(spec) {
+                return .Err("invalid package id '${spec}'")
+            }
+            .Ok((spec.clone(), ""))
+        },
+        .Some(idx) => {
+            let id: str = spec[0u64..idx].clone()
+            let ver: str = spec[(idx + 1u64)..spec.len()].clone()
+            if !is_safe_registry_id(id) {
+                return .Err("invalid package id '${id}'")
+            }
+            if ver.len() == 0u64 || ver.len() > 64u64 || ver.contains("/") || ver.contains("\\") || ver.contains(" ") {
+                return .Err("invalid version in '${spec}'")
+            }
+            .Ok((move id, move ver))
+        },
+    }
+}
+
+/// Returns the shared-store file path for a canonical 64-hex BLAKE3 digest.
+pub fn layer_store_path(home: str, blake3_hex: str) -> Result<str, str> {
+    if !manifest.is_valid_blake3_hex(blake3_hex) {
+        return .Err("invalid blake3 digest '${blake3_hex}'")
+    }
+    let prefix: str = blake3_hex[0u64..2u64].clone()
+    let dir: str = pjoin_os(pjoin_os(pjoin_os(pjoin_os(home, "store"), "v1"), "layers"), prefix)
+    .Ok(pjoin_os(dir, blake3_hex))
+}
+
+priv fn reg_file_len(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        if st.kind == std.sys.FileKind.File {
+            .Some(st.len)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn reg_layer_present(home: str, layer: RegLayer) -> bool needs { std.sys.Fs } {
+    match layer_store_path(home, layer.blake3) {
+        .Ok { value } => match reg_file_len(value) {
+            .Some(n) => n == layer.size,
+            .None => false,
+        },
+        .Err { .. } => false,
+    }
+}
+
+priv fn reg_rename_replace(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    if is_win() && fs_exists(dst) {
+        fs_remove_quiet(dst)
+    }
+    try {
+        std.sys.Fs.rename(src, dst)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn reg_write_text_atomic(dst: str, text: str) -> bool needs { std.sys.Fs } {
+    let tmp: str = "${dst}.tmp"
+    if !fs_write_text(tmp, text) {
+        fs_remove_quiet(tmp)
+        return false
+    }
+    if !reg_rename_replace(tmp, dst) {
+        fs_remove_quiet(tmp)
+        return false
+    }
+    true
+}
+
+priv fn reg_is_local_registry(reg: str) -> bool {
+    !reg.starts_with("https://") && !reg.starts_with("http://")
+}
+
+priv fn reg_opt_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try {
+        c.field(key)?.as_bool()?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+priv fn reg_parse_layer(c: std.json.Cursor) -> Result<RegLayer, str> {
+    let kind: str = try { c.field("kind")?.as_str()? } catch { std.json.Bad { .. } => return .Err("layer missing 'kind'") }
+    let blake3: str = try { c.field("blake3")?.as_str()? } catch { std.json.Bad { .. } => return .Err("layer missing 'blake3'") }
+    if !manifest.is_valid_blake3_hex(blake3) {
+        return .Err("layer has invalid blake3 '${blake3}'")
+    }
+    let size: u64 = try { c.field("size")?.as_u64()? } catch { std.json.Bad { .. } => return .Err("layer missing 'size'") }
+    if size == 0u64 || size > REG_MAX_LAYER_BYTES {
+        return .Err("layer size ${size} out of range (1..${REG_MAX_LAYER_BYTES})")
+    }
+    let uc: std.json.Cursor = try {
+        let f: std.json.Cursor = c.field("urls")?
+        if f.kind()? != .Array {
+            return .Err("layer 'urls' must be an array")
+        }
+        f
+    } catch {
+        std.json.Bad { .. } => return .Err("layer missing 'urls'"),
+    }
+    let urls: Vec<str> = Vec.new<str>()
+    let it: std.json.Cursor = uc
+    loop {
+        if urls.len() >= REG_MAX_URLS {
+            return .Err("layer exceeds ${REG_MAX_URLS} mirror URLs")
+        }
+        let nx: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed layer 'urls'") }
+        match nx {
+            .None => break,
+            .Some(el) => {
+                let u: str = try { el.as_str()? } catch { std.json.Bad { .. } => return .Err("layer url must be a string") }
+                urls.push(move u)
+            },
+        }
+    }
+    if urls.is_empty() {
+        return .Err("layer 'urls' must not be empty")
+    }
+    .Ok(RegLayer { kind: move kind, blake3: move blake3, size, urls: move urls })
+}
+
+priv fn reg_parse_layers_field(c: std.json.Cursor) -> Result<Vec<RegLayer>, str> {
+    let lc: std.json.Cursor = try {
+        let f: std.json.Cursor = c.field("layers")?
+        if f.kind()? != .Array {
+            return .Err("'layers' must be an array")
+        }
+        f
+    } catch {
+        std.json.Bad { .. } => return .Err("missing 'layers' array"),
+    }
+    let out: Vec<RegLayer> = Vec.new<RegLayer>()
+    let it: std.json.Cursor = lc
+    loop {
+        if out.len() >= REG_MAX_LAYERS {
+            return .Err("too many layers (max ${REG_MAX_LAYERS})")
+        }
+        let nx: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed 'layers' array") }
+        match nx {
+            .None => break,
+            .Some(el) => match reg_parse_layer(el) {
+                .Ok { value } => out.push(move value),
+                .Err { error } => return .Err(error),
+            },
+        }
+    }
+    .Ok(move out)
+}
+
+/// Parses a `mods/<id>.json` registry document (schema 1).
+pub fn parse_registry_mod_json(raw: [u8]) -> Result<RegMod, str> {
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let schema: u64 = try { c.field("schema")?.as_u64()? } catch { std.json.Bad { .. } => return .Err("mod JSON missing 'schema'") }
+    if schema != 1u64 {
+        return .Err("unsupported mod registry schema ${schema}")
+    }
+    let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .Err("mod JSON missing 'id'") }
+    if !is_safe_registry_id(id) {
+        return .Err("mod JSON has invalid id '${id}'")
+    }
+    let name: str = try { c.str_or("name", id)? } catch { std.json.Bad { .. } => id.clone() }
+    let mod_pc: bool = reg_opt_bool(c, "needs_pc_access", false)
+    let vc: std.json.Cursor = try {
+        let f: std.json.Cursor = c.field("versions")?
+        if f.kind()? != .Array {
+            return .Err("mod 'versions' must be an array")
+        }
+        f
+    } catch {
+        std.json.Bad { .. } => return .Err("mod JSON missing 'versions'"),
+    }
+    let versions: Vec<RegModVersion> = Vec.new<RegModVersion>()
+    let it: std.json.Cursor = vc
+    loop {
+        if versions.len() >= REG_MAX_VERSIONS {
+            return .Err("mod '${id}' exceeds ${REG_MAX_VERSIONS} versions")
+        }
+        let nx: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("mod '${id}' has malformed 'versions'") }
+        match nx {
+            .None => break,
+            .Some(el) => {
+                let ver: str = try { el.field("version")?.as_str()? } catch { std.json.Bad { .. } => return .Err("mod '${id}' version missing 'version'") }
+                let mc: str = try { el.str_or("mc", "26.4.1")? } catch { std.json.Bad { .. } => "26.4.1" }
+                let yanked: bool = reg_opt_bool(el, "yanked", false)
+                let vpc: bool = mod_pc || reg_opt_bool(el, "needs_pc_access", false)
+                let layers: Vec<RegLayer> = match reg_parse_layers_field(el) {
+                    .Ok { value } => move value,
+                    .Err { error } => return .Err("mod '${id}@${ver}': ${error}"),
+                }
+                if layers.is_empty() {
+                    return .Err("mod '${id}@${ver}' has no layers")
+                }
+                versions.push(RegModVersion {
+                    version: move ver
+                    mc: move mc
+                    yanked
+                    needs_pc_access: vpc
+                    layers: move layers
+                })
+            },
+        }
+    }
+    .Ok(RegMod { id: move id, name: move name, needs_pc_access: mod_pc, versions: move versions })
+}
+
+/// Parses a `packs/<id>.json` registry document (schema 1).
+pub fn parse_registry_pack_json(raw: [u8]) -> Result<RegPack, str> {
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let schema: u64 = try { c.field("schema")?.as_u64()? } catch { std.json.Bad { .. } => return .Err("pack JSON missing 'schema'") }
+    if schema != 1u64 {
+        return .Err("unsupported pack registry schema ${schema}")
+    }
+    let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .Err("pack JSON missing 'id'") }
+    if !is_safe_registry_id(id) {
+        return .Err("pack JSON has invalid id '${id}'")
+    }
+    let name: str = try { c.str_or("name", id)? } catch { std.json.Bad { .. } => id.clone() }
+    let pack_mc: str = try { c.str_or("mc", "26.4.1")? } catch { std.json.Bad { .. } => "26.4.1" }
+    let vc: std.json.Cursor = try {
+        let f: std.json.Cursor = c.field("versions")?
+        if f.kind()? != .Array {
+            return .Err("pack 'versions' must be an array")
+        }
+        f
+    } catch {
+        std.json.Bad { .. } => return .Err("pack JSON missing 'versions'"),
+    }
+    let versions: Vec<RegPackVersion> = Vec.new<RegPackVersion>()
+    let it: std.json.Cursor = vc
+    loop {
+        if versions.len() >= REG_MAX_VERSIONS {
+            return .Err("pack '${id}' exceeds ${REG_MAX_VERSIONS} versions")
+        }
+        let nx: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("pack '${id}' has malformed 'versions'") }
+        match nx {
+            .None => break,
+            .Some(el) => {
+                let ver: str = try { el.field("version")?.as_str()? } catch { std.json.Bad { .. } => return .Err("pack '${id}' version missing 'version'") }
+                let mc: str = try { el.str_or("mc", pack_mc)? } catch { std.json.Bad { .. } => pack_mc.clone() }
+                let yanked: bool = reg_opt_bool(el, "yanked", false)
+                let mc_arr: std.json.Cursor = try {
+                    let f: std.json.Cursor = el.field("mods")?
+                    if f.kind()? != .Array {
+                        return .Err("pack '${id}@${ver}' 'mods' must be an array")
+                    }
+                    f
+                } catch {
+                    std.json.Bad { .. } => return .Err("pack '${id}@${ver}' missing 'mods'"),
+                }
+                let mods: Vec<RegPackModRef> = Vec.new<RegPackModRef>()
+                let mit: std.json.Cursor = mc_arr
+                loop {
+                    if mods.len() >= REG_MAX_PACK_MODS {
+                        return .Err("pack '${id}@${ver}' exceeds ${REG_MAX_PACK_MODS} mods")
+                    }
+                    let mn: Option<std.json.Cursor> = try { mit.next_elem()? } catch { std.json.Bad { .. } => return .Err("pack '${id}@${ver}' malformed 'mods'") }
+                    match mn {
+                        .None => break,
+                        .Some(me) => {
+                            let mid: str = try { me.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .Err("pack mod missing 'id'") }
+                            let mver: str = try { me.field("version")?.as_str()? } catch { std.json.Bad { .. } => return .Err("pack mod '${mid}' missing 'version'") }
+                            if !is_safe_registry_id(mid) {
+                                return .Err("pack '${id}' references invalid mod id '${mid}'")
+                            }
+                            mods.push(RegPackModRef { id: move mid, version: move mver })
+                        },
+                    }
+                }
+                versions.push(RegPackVersion { version: move ver, mc: move mc, yanked, mods: move mods })
+            },
+        }
+    }
+    .Ok(RegPack { id: move id, name: move name, mc: move pack_mc, versions: move versions })
+}
+
+/// Encodes a `StoreLock` as deterministic JSON for `<instance>/marrow.lock.json`.
+pub fn encode_store_lock(lock: StoreLock) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\n  \"schema\": 1,\n  \"mc\": ")
+    json_push_str(mut b, lock.mc)
+    b.push_str(",\n  \"mods\": [")
+    let i: u64 = 0u64
+    while i < lock.mods.len() {
+        let m: LockedStoreMod = clone_locked_mod(lock.mods[i])
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str("\n    {\"id\":")
+        json_push_str(mut b, m.id)
+        b.push_str(",\"version\":")
+        json_push_str(mut b, m.version)
+        b.push_str(",\"needs_pc_access\":")
+        b.push_str(if m.needs_pc_access { "true" } else { "false" })
+        b.push_str(",\"layers\":[")
+        let j: u64 = 0u64
+        while j < m.layers.len() {
+            if j > 0u64 { b.push_byte(',') }
+            let l: RegLayer = clone_reg_layer(m.layers[j])
+            b.push_str("{\"kind\":")
+            json_push_str(mut b, l.kind)
+            b.push_str(",\"blake3\":")
+            json_push_str(mut b, l.blake3)
+            b.push_str(",\"size\":")
+            b.push_u64(l.size)
+            b.push_str(",\"urls\":[")
+            let k: u64 = 0u64
+            while k < l.urls.len() {
+                if k > 0u64 { b.push_byte(',') }
+                json_push_str(mut b, l.urls[k])
+                k += 1u64
+            }
+            b.push_str("]}")
+            j += 1u64
+        }
+        b.push_str("]}")
+        i += 1u64
+    }
+    if !lock.mods.is_empty() { b.push_str("\n  ") }
+    b.push_str("]\n}\n")
+    bytes_to_str_lossy(b)
+}
+
+/// Parses an instance `marrow.lock.json` file (schema 1).
+pub fn parse_store_lock(raw: [u8]) -> Result<StoreLock, str> {
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let schema: u64 = try { c.field("schema")?.as_u64()? } catch { std.json.Bad { .. } => return .Err("lockfile missing 'schema'") }
+    if schema != 1u64 {
+        return .Err("unsupported lockfile schema ${schema}")
+    }
+    let mc: str = try { c.str_or("mc", "26.4.1")? } catch { std.json.Bad { .. } => "26.4.1" }
+    let mc_arr: std.json.Cursor = try {
+        let f: std.json.Cursor = c.field("mods")?
+        if f.kind()? != .Array {
+            return .Err("lockfile 'mods' must be an array")
+        }
+        f
+    } catch {
+        std.json.Bad { .. } => return .Err("lockfile missing 'mods'"),
+    }
+    let mods: Vec<LockedStoreMod> = Vec.new<LockedStoreMod>()
+    let it: std.json.Cursor = mc_arr
+    loop {
+        if mods.len() >= REG_MAX_PACK_MODS {
+            return .Err("lockfile exceeds ${REG_MAX_PACK_MODS} mods")
+        }
+        let nx: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed lockfile 'mods'") }
+        match nx {
+            .None => break,
+            .Some(el) => {
+                let id: str = try { el.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .Err("lockfile mod missing 'id'") }
+                let ver: str = try { el.field("version")?.as_str()? } catch { std.json.Bad { .. } => return .Err("lockfile mod '${id}' missing 'version'") }
+                if !is_safe_registry_id(id) {
+                    return .Err("lockfile has invalid mod id '${id}'")
+                }
+                let pc: bool = reg_opt_bool(el, "needs_pc_access", false)
+                let layers: Vec<RegLayer> = match reg_parse_layers_field(el) {
+                    .Ok { value } => move value,
+                    .Err { error } => return .Err("lockfile mod '${id}': ${error}"),
+                }
+                mods.push(LockedStoreMod { id: move id, version: move ver, needs_pc_access: pc, layers: move layers })
+            },
+        }
+    }
+    .Ok(StoreLock { mc: move mc, mods: move mods })
+}
+
+priv fn sort_locked_mods(mut mods: Vec<LockedStoreMod>) {
+    // Simple deterministic insertion sort by id (packs are <= 1024 mods).
+    let i: u64 = 1u64
+    while i < mods.len() {
+        let j: u64 = i
+        while j > 0u64 && mods[j - 1u64].id > mods[j].id {
+            let tmp: LockedStoreMod = clone_locked_mod(mods[j - 1u64])
+            mods[j - 1u64] = clone_locked_mod(mods[j])
+            mods[j] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn upsert_locked_mod(mut lock: StoreLock, entry: LockedStoreMod) {
+    let i: u64 = 0u64
+    while i < lock.mods.len() {
+        if lock.mods[i].id == entry.id {
+            lock.mods[i] = clone_locked_mod(entry)
+            return
+        }
+        i += 1u64
+    }
+    lock.mods.push(clone_locked_mod(entry))
+    sort_locked_mods(mut lock.mods)
+}
+
+priv fn pick_mod_version(m: RegMod, wanted: str) -> Result<RegModVersion, str> {
+    if m.versions.is_empty() {
+        return .Err("mod '${m.id}' has no published releases yet")
+    }
+    if wanted.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < m.versions.len() {
+            if m.versions[i].version == wanted {
+                return .Ok(RegModVersion {
+                    version: m.versions[i].version.clone()
+                    mc: m.versions[i].mc.clone()
+                    yanked: m.versions[i].yanked
+                    needs_pc_access: m.versions[i].needs_pc_access
+                    layers: clone_reg_layers(m.versions[i].layers.view_of())
+                })
+            }
+            i += 1u64
+        }
+        return .Err("mod '${m.id}' has no version '${wanted}'")
+    }
+    let idx: u64 = m.versions.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if !m.versions[idx].yanked {
+            return .Ok(RegModVersion {
+                version: m.versions[idx].version.clone()
+                mc: m.versions[idx].mc.clone()
+                yanked: false
+                needs_pc_access: m.versions[idx].needs_pc_access
+                layers: clone_reg_layers(m.versions[idx].layers.view_of())
+            })
+        }
+    }
+    .Err("all published versions of '${m.id}' are yanked")
+}
+
+priv fn pick_pack_version(p: RegPack, wanted: str) -> Result<RegPackVersion, str> {
+    if p.versions.is_empty() {
+        return .Err("pack '${p.id}' has no published releases yet")
+    }
+    let found: Option<u64> = .None
+    if wanted.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < p.versions.len() {
+            if p.versions[i].version == wanted {
+                found = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+    } else {
+        let idx: u64 = p.versions.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            if !p.versions[idx].yanked {
+                found = .Some(idx)
+                break
+            }
+        }
+    }
+    let .Some(fi) = found else {
+        return .Err(if wanted.len() > 0u64 { "pack '${p.id}' has no version '${wanted}'" } else { "all versions of pack '${p.id}' are yanked" })
+    }
+    let refs: Vec<RegPackModRef> = Vec.with_capacity<RegPackModRef>(p.versions[fi].mods.len())
+    let j: u64 = 0u64
+    while j < p.versions[fi].mods.len() {
+        refs.push(RegPackModRef {
+            id: p.versions[fi].mods[j].id.clone()
+            version: p.versions[fi].mods[j].version.clone()
+        })
+        j += 1u64
+    }
+    .Ok(RegPackVersion {
+        version: p.versions[fi].version.clone()
+        mc: p.versions[fi].mc.clone()
+        yanked: p.versions[fi].yanked
+        mods: move refs
+    })
+}
+
+priv fn curl_bin() -> str {
+    if is_win() { "curl.exe" } else { "curl" }
+}
+
+/// Fetches a registry JSON document (`mods/<id>.json` or `packs/<id>.json`)
+/// using ETag conditional GET (`304 Not Modified`) and gzip/br compression.
+priv fn fetch_registry_json(
+    home: str,
+    registry: str,
+    subdir: str,
+    id: str,
+    offline: bool,
+) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Process } {
+    if !is_safe_registry_id(id) {
+        return .Err("invalid id '${id}'")
+    }
+    let fname: str = "${id}.json"
+    if reg_is_local_registry(registry) {
+        let local_path: str = pjoin_os(pjoin_os(registry, subdir), fname)
+        return match fs_read_bytes(local_path) {
+            .Some(data) => .Ok(move data),
+            .None => .Err("not found in local registry: ${local_path}"),
+        }
+    }
+
+    let cache_dir: str = pjoin_os(pjoin_os(pjoin_os(home, "registry"), "v1"), subdir)
+    let cache_path: str = pjoin_os(cache_dir, fname)
+    let etag_path: str = "${cache_path}.etag"
+
+    if offline {
+        return match fs_read_bytes(cache_path) {
+            .Some(data) => .Ok(move data),
+            .None => .Err("offline: '${subdir}/${fname}' is not cached locally"),
+        }
+    }
+
+    let base: str = if registry.ends_with("/") { registry[0u64..(registry.len() - 1u64)].clone() } else { registry.clone() }
+    let url: str = "${base}/${subdir}/${fname}"
+    if !is_allowed_registry_url(url) {
+        return .Err("refusing non-allowlisted registry URL '${url}'")
+    }
+    if !fs_mkdir_all(cache_dir) {
+        return .Err("could not create registry cache directory '${cache_dir}'")
+    }
+    let body_tmp: str = "${cache_path}.tmp"
+    let etag_tmp: str = "${etag_path}.tmp"
+    fs_remove_quiet(body_tmp)
+    fs_remove_quiet(etag_tmp)
+
+    let args: Vec<str> = [
+        "-sS",
+        "-L",
+        "--compressed",
+        "--proto", "=https",
+        "--proto-redir", "=https",
+        "--max-redirs", "5",
+        "--connect-timeout", "10",
+        "--max-time", "30",
+        "--max-filesize", "${REG_MAX_META_BYTES}",
+        "--etag-save", etag_tmp.clone(),
+        "-w", "%{http_code}",
+        "-o", body_tmp.clone(),
+    ]
+    if fs_exists(cache_path) && fs_exists(etag_path) {
+        args.push("--etag-compare")
+        args.push(etag_path.clone())
+    }
+    args.push(url.clone())
+
+    let res: CmdResult = run_cmd_capture(curl_bin(), args, ".")
+    let code_str: str = res.stdout.trim()
+    if res.code == 0u8 && code_str == "304" {
+        fs_remove_quiet(body_tmp)
+        fs_remove_quiet(etag_tmp)
+        return match fs_read_bytes(cache_path) {
+            .Some(data) => .Ok(move data),
+            .None => .Err("cache disappeared after HTTP 304 for '${url}'"),
+        }
+    }
+    if res.code != 0u8 || code_str != "200" {
+        fs_remove_quiet(body_tmp)
+        fs_remove_quiet(etag_tmp)
+        if code_str == "404" {
+            return .Err("'${id}' was not found in the registry")
+        }
+        return .Err("failed to fetch '${url}' (http=${code_str}, exit=${res.code})")
+    }
+    if !reg_rename_replace(body_tmp, cache_path) {
+        fs_remove_quiet(body_tmp)
+        fs_remove_quiet(etag_tmp)
+        return .Err("could not update cached registry file '${cache_path}'")
+    }
+    if fs_exists(etag_tmp) {
+        let _ok: bool = reg_rename_replace(etag_tmp, etag_path)
+    }
+    match fs_read_bytes(cache_path) {
+        .Some(data) => .Ok(move data),
+        .None => .Err("could not read cached registry file '${cache_path}'"),
+    }
+}
+
+priv fn verify_layer_bytes(layer: RegLayer, data: [u8]) -> Result<(), str> {
+    if data.len() != layer.size {
+        return .Err("size mismatch for ${layer.kind} layer (expected ${layer.size}, got ${data.len()})")
+    }
+    if !manifest.verify_blake3_hex(data, layer.blake3) {
+        return .Err("blake3 mismatch for ${layer.kind} layer (expected ${layer.blake3})")
+    }
+    if layer.kind == "code" {
+        let _m: manifest.ModManifest = try {
+            manifest.validate_marrow_archive(data)?
+        } catch {
+            _ => return .Err("code layer failed source-only archive validation"),
+        }
+    }
+    .Ok(())
+}
+
+priv fn ensure_layer_in_store(
+    home: str,
+    registry: str,
+    layer: RegLayer,
+    offline: bool,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process } {
+    let dst: str = match layer_store_path(home, layer.blake3) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(error),
+    }
+    if reg_layer_present(home, layer) {
+        return .Ok(true)
+    }
+    if offline {
+        return .Err("offline: missing layer ${layer.blake3}")
+    }
+    let prefix: str = layer.blake3[0u64..2u64].clone()
+    let dst_dir: str = pjoin_os(pjoin_os(pjoin_os(pjoin_os(home, "store"), "v1"), "layers"), prefix)
+    let tmp_dir: str = pjoin_os(pjoin_os(pjoin_os(home, "store"), "v1"), "tmp")
+    if !fs_mkdir_all(dst_dir) || !fs_mkdir_all(tmp_dir) {
+        return .Err("could not create shared store directories under '${home}'")
+    }
+    let part: str = pjoin_os(tmp_dir, "${layer.blake3}.part")
+    let local_mode: bool = reg_is_local_registry(registry)
+    let last_err: str = "no usable mirror URL"
+
+    let i: u64 = 0u64
+    while i < layer.urls.len() {
+        let url: str = layer.urls[i].clone()
+        if local_mode && !url.starts_with("https://") && !url.starts_with("http://") {
+            if !zip.is_safe_rel_path(url) {
+                last_err = "unsafe local layer path '${url}'"
+                i += 1u64
+                continue
+            }
+            let src_path: str = pjoin_os(registry, url)
+            match fs_read_bytes(src_path) {
+                .None => {
+                    last_err = "missing local layer '${src_path}'"
+                },
+                .Some(data) => {
+                    match verify_layer_bytes(layer, data.view_of()) {
+                        .Err { error } => {
+                            last_err = error
+                        },
+                        .Ok { .. } => {
+                            if !fs_write_bytes(part, data.view_of()) || !reg_rename_replace(part, dst) {
+                                fs_remove_quiet(part)
+                                return .Err("failed to write layer into '${dst}'")
+                            }
+                            return .Ok(false)
+                        },
+                    }
+                },
+            }
+            i += 1u64
+            continue
+        }
+
+        if !is_allowed_registry_url(url) {
+            last_err = "refusing non-allowlisted download URL '${url}'"
+            i += 1u64
+            continue
+        }
+        let args: Vec<str> = [
+            "-sS",
+            "--fail",
+            "-L",
+            "--proto", "=https",
+            "--proto-redir", "=https",
+            "--max-redirs", "5",
+            "--connect-timeout", "10",
+            "--max-time", "300",
+            "--max-filesize", "${layer.size}",
+            "-C", "-",
+            "-o", part.clone(),
+            url.clone(),
+        ]
+        let res: CmdResult = run_cmd_capture(curl_bin(), args, ".")
+        if res.code != 0u8 {
+            last_err = "download failed for '${url}' (exit=${res.code})"
+            fs_remove_quiet(part)
+            i += 1u64
+            continue
+        }
+        match fs_read_bytes(part) {
+            .None => {
+                last_err = "downloaded file missing for '${url}'"
+                fs_remove_quiet(part)
+            },
+            .Some(data) => match verify_layer_bytes(layer, data.view_of()) {
+                .Err { error } => {
+                    last_err = "${error} (from ${url})"
+                    fs_remove_quiet(part)
+                },
+                .Ok { .. } => {
+                    if reg_layer_present(home, layer) {
+                        fs_remove_quiet(part)
+                        return .Ok(true)
+                    }
+                    if !reg_rename_replace(part, dst) {
+                        fs_remove_quiet(part)
+                        return .Err("failed to move verified layer into '${dst}'")
+                    }
+                    return .Ok(false)
+                },
+            },
+        }
+        i += 1u64
+    }
+    .Err(last_err)
+}
+
+/// Computes a deduplicated install plan for `mods` against the shared store.
+pub fn build_install_plan(home: str, mods: [LockedStoreMod]) -> InstallPlan needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new<str>()
+    let items: Vec<LayerPlanItem> = Vec.new<LayerPlanItem>()
+    let reused_count: u64 = 0u64
+    let reused_bytes: u64 = 0u64
+    let download_count: u64 = 0u64
+    let download_bytes: u64 = 0u64
+    let mods_reused: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < mods.len() {
+        let all_here: bool = !mods[i].layers.is_empty()
+        let j: u64 = 0u64
+        while j < mods[i].layers.len() {
+            let l: RegLayer = clone_reg_layer(mods[i].layers[j])
+            let here: bool = reg_layer_present(home, l)
+            if !here {
+                all_here = false
+            }
+            if !seen.contains(l.blake3) {
+                let _ins: bool = seen.insert(l.blake3.clone())
+                if here {
+                    reused_count += 1u64
+                    reused_bytes += l.size
+                } else {
+                    download_count += 1u64
+                    download_bytes += l.size
+                }
+                items.push(LayerPlanItem {
+                    mod_id: mods[i].id.clone()
+                    layer: move l
+                    reused: here
+                })
+            }
+            j += 1u64
+        }
+        if all_here {
+            mods_reused += 1u64
+        }
+        i += 1u64
+    }
+    InstallPlan {
+        items: move items
+        reused_count
+        reused_bytes
+        download_count
+        download_bytes
+        mods_reused
+        mods_total: mods.len()
+    }
+}
+
+priv fn check_pc_access_gate(mods: [LockedStoreMod], allow_pc: bool) -> Result<(), str> {
+    if allow_pc {
+        return .Ok(())
+    }
+    let i: u64 = 0u64
+    while i < mods.len() {
+        if mods[i].needs_pc_access {
+            return .Err("mod '${mods[i].id}@${mods[i].version}' asks for PC access; re-run with --allow-pc-access to confirm")
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn print_plan_result(as_json: bool, action: str, instance_dir: str, plan_only: bool, plan: InstallPlan) needs { std.sys.Stdio } {
+    if as_json {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"action\":")
+        json_push_str(mut b, action)
+        b.push_str(",\"plan_only\":")
+        b.push_str(if plan_only { "true" } else { "false" })
+        b.push_str(",\"instance\":")
+        json_push_str(mut b, instance_dir)
+        b.push_str(",\"mods_total\":")
+        b.push_u64(plan.mods_total)
+        b.push_str(",\"mods_reused\":")
+        b.push_u64(plan.mods_reused)
+        b.push_str(",\"reused_layers\":")
+        b.push_u64(plan.reused_count)
+        b.push_str(",\"reused_bytes\":")
+        b.push_u64(plan.reused_bytes)
+        b.push_str(",\"download_layers\":")
+        b.push_u64(plan.download_count)
+        b.push_str(",\"download_bytes\":")
+        b.push_u64(plan.download_bytes)
+        b.push_str(",\"layers\":[")
+        let i: u64 = 0u64
+        while i < plan.items.len() {
+            if i > 0u64 { b.push_byte(',') }
+            b.push_str("{\"mod\":")
+            json_push_str(mut b, plan.items[i].mod_id)
+            b.push_str(",\"kind\":")
+            json_push_str(mut b, plan.items[i].layer.kind)
+            b.push_str(",\"blake3\":")
+            json_push_str(mut b, plan.items[i].layer.blake3)
+            b.push_str(",\"size\":")
+            b.push_u64(plan.items[i].layer.size)
+            b.push_str(",\"reused\":")
+            b.push_str(if plan.items[i].reused { "true" } else { "false" })
+            b.push_byte('}')
+            i += 1u64
+        }
+        b.push_str("]}")
+        out_line(bytes_to_str_lossy(b))
+        return
+    }
+    let verb: str = if plan_only { "plan" } else { "ready" }
+    out_line("${action} (${verb}): ${plan.mods_reused} of ${plan.mods_total} mods already on your PC; ${plan.reused_count} layers reused (${plan.reused_bytes} B), ${plan.download_count} to download (${plan.download_bytes} B)")
+    if plan_only {
+        out_line("nothing downloaded (re-run without --plan to install)")
+    }
+}
+
+priv fn execute_plan_downloads(
+    home: str,
+    registry: str,
+    plan: InstallPlan,
+    offline: bool,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let i: u64 = 0u64
+    while i < plan.items.len() {
+        if !plan.items[i].reused {
+            match ensure_layer_in_store(home, registry, plan.items[i].layer, offline) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err("${plan.items[i].mod_id}: ${error}"),
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn load_or_empty_lock(instance_dir: str) -> Result<StoreLock, str> needs { std.sys.Fs } {
+    let p: str = pjoin_os(instance_dir, STORE_LOCK_FILENAME)
+    if !fs_exists(p) {
+        return .Ok(StoreLock { mc: "26.4.1", mods: Vec.new<LockedStoreMod>() })
+    }
+    let .Some(raw) = fs_read_bytes(p) else {
+        return .Err("could not read '${p}'")
+    }
+    parse_store_lock(raw.view_of())
+}
+
+priv fn save_lock(instance_dir: str, lock: StoreLock) -> Result<(), str> needs { std.sys.Fs } {
+    if !fs_mkdir_all(instance_dir) {
+        return .Err("could not create instance directory '${instance_dir}'")
+    }
+    let p: str = pjoin_os(instance_dir, STORE_LOCK_FILENAME)
+    if !reg_write_text_atomic(p, encode_store_lock(lock)) {
+        return .Err("could not write '${p}'")
+    }
+    .Ok(())
+}
+
+priv fn resolve_mod_spec(
+    home: str,
+    registry: str,
+    id: str,
+    wanted_ver: str,
+    offline: bool,
+) -> Result<LockedStoreMod, str> needs { std.sys.Fs, std.sys.Process } {
+    let raw: Vec<u8> = match fetch_registry_json(home, registry, "mods", id, offline) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(error),
+    }
+    let m: RegMod = match parse_registry_mod_json(raw.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(error),
+    }
+    let v: RegModVersion = match pick_mod_version(m, wanted_ver) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(error),
+    }
+    .Ok(LockedStoreMod {
+        id: m.id.clone()
+        version: v.version.clone()
+        needs_pc_access: v.needs_pc_access
+        layers: clone_reg_layers(v.layers.view_of())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `marrow pack`
+// ---------------------------------------------------------------------------
+
+priv fn is_pack_code_file(rel: str) -> bool {
+    if rel == "marrow.blood" || rel == "package.blood" || rel == "import.bcfg" || rel == "README.md" {
+        return true
+    }
+    if rel.starts_with("LICENSE") || rel.starts_with("THIRD_PARTY") || rel.starts_with("ATTRIBUTION") {
+        return true
+    }
+    if rel.ends_with(".blood") && !rel.starts_with("build/") && !rel.starts_with("dist/") {
+        return true
+    }
+    false
+}
+
+priv fn is_pack_asset_file(rel: str) -> bool {
+    rel.starts_with("assets/") || rel.starts_with("data/")
+}
+
+priv fn package_blood_has_ffi(src: str) -> bool {
+    let compact: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    let raw: [u8] = src
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            compact.push_byte(b)
+        }
+        i += 1u64
+    }
+    let s: str = bytes_to_str_lossy(compact)
+    s.contains("allow_ffi:true")
+}
+
+priv fn write_zip_layer(mod_dir: str, rels: [str]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let i: u64 = 0u64
+    while i < rels.len() {
+        let rel: str = rels[i].clone()
+        if manifest.has_forbidden_binary_ext(rel) {
+            return .Err("refusing forbidden binary file '${rel}' (source-only policy)")
+        }
+        let full: str = pjoin(mod_dir, rel)
+        let .Some(data) = fs_read_bytes(full) else {
+            return .Err("could not read '${full}'")
+        }
+        try {
+            w.add_file(rel, data.view_of(), true)?
+        } catch {
+            _ => return .Err("failed to add '${rel}' to archive"),
+        }
+        i += 1u64
+    }
+    .Ok(w.finish())
+}
+
+/// Packs a mod directory into deterministic `code` (`.marrow`) and optional
+/// content-hashed `assets` (`.zip`) layers.
+pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, str> needs { std.sys.Fs } {
+    let man_path: str = pjoin(mod_dir, "marrow.blood")
+    let .Some(man_src) = fs_read_text(man_path) else {
+        return .Err("missing '${man_path}'")
+    }
+    let man: manifest.ModManifest = try {
+        manifest.parse_manifest(man_src)?
+    } catch {
+        _ => return .Err("invalid marrow.blood in '${mod_dir}'"),
+    }
+    if !is_safe_registry_id(man.id) {
+        return .Err("mod id '${man.id}' must match [a-z][a-z0-9-]{1,62}")
+    }
+    let pkg_path: str = pjoin(mod_dir, "package.blood")
+    if fs_exists(pkg_path) {
+        if fs_read_text(pkg_path) is .Some(pkg_src) {
+            if package_blood_has_ffi(pkg_src) {
+                return .Err("refusing '${pkg_path}': mods cannot declare allow_ffi: true")
+            }
+        }
+    }
+
+    let all: Vec<str> = Vec.new<str>()
+    collect_files_rec(mod_dir, "", mut all)
+    all.sort()
+
+    let code_files: Vec<str> = Vec.new<str>()
+    let asset_files: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < all.len() {
+        let rel: str = all[i].replace("\\", "/")
+        if rel.starts_with("build/") || rel.starts_with("dist/") {
+            i += 1u64
+            continue
+        }
+        if manifest.has_forbidden_binary_ext(rel) {
+            return .Err("refusing forbidden binary file '${rel}' (source-only policy)")
+        }
+        if is_pack_asset_file(rel) {
+            asset_files.push(move rel)
+        } else if is_pack_code_file(rel) {
+            code_files.push(move rel)
+        }
+        i += 1u64
+    }
+
+    let code_bytes: Vec<u8> = match write_zip_layer(mod_dir, code_files.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(error),
+    }
+    let _checked: manifest.ModManifest = try {
+        manifest.validate_marrow_archive(code_bytes.view_of())?
+    } catch {
+        _ => return .Err("packed code layer failed validate_marrow_archive"),
+    }
+
+    if !fs_mkdir_all(out_dir) {
+        return .Err("could not create output directory '${out_dir}'")
+    }
+    let out: Vec<PackedLayer> = Vec.new<PackedLayer>()
+    let code_b3: str = fmt_hex_bytes(std.hash.blake3(code_bytes.view_of()))
+    let code_name: str = "${man.id}-${man.version}.marrow"
+    let code_path: str = pjoin_os(out_dir, code_name)
+    if !fs_write_bytes(code_path, code_bytes.view_of()) {
+        return .Err("could not write '${code_path}'")
+    }
+    out.push(PackedLayer {
+        kind: "code"
+        file: move code_name
+        path: move code_path
+        blake3: move code_b3
+        size: code_bytes.len()
+        entries: code_files.len()
+    })
+
+    if !asset_files.is_empty() {
+        let asset_bytes: Vec<u8> = match write_zip_layer(mod_dir, asset_files.view_of()) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(error),
+        }
+        let asset_b3: str = fmt_hex_bytes(std.hash.blake3(asset_bytes.view_of()))
+        let short_b3: str = asset_b3[0u64..8u64].clone()
+        let asset_name: str = "${man.id}-assets-${short_b3}.zip"
+        let asset_path: str = pjoin_os(out_dir, asset_name)
+        if !fs_write_bytes(asset_path, asset_bytes.view_of()) {
+            return .Err("could not write '${asset_path}'")
+        }
+        out.push(PackedLayer {
+            kind: "assets"
+            file: move asset_name
+            path: move asset_path
+            blake3: move asset_b3
+            size: asset_bytes.len()
+            entries: asset_files.len()
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn cmd_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let mod_dir: str = "."
+    let out_dir: str = "dist"
+    let as_json: bool = false
+    let saw_dir: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--help" || a == "-h" {
+            out_line("usage: marrow pack [mod-dir] [-o <out-dir>] [--json]")
+            return 0u8
+        } else if a == "--json" {
+            as_json = true
+        } else if (a == "-o" || a == "--out") && i + 1u64 < args.len() {
+            i += 1u64
+            out_dir = args[i].clone()
+        } else if !a.starts_with("-") && !saw_dir {
+            mod_dir = move a
+            saw_dir = true
+        } else {
+            cli_err_out(as_json, "unknown argument '${a}'")
+            return 2u8
+        }
+        i += 1u64
+    }
+    match pack_mod_layers(mod_dir, out_dir) {
+        .Err { error } => {
+            cli_err_out(as_json, error)
+            1u8
+        },
+        .Ok { value } => {
+            if as_json {
+                let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                b.push_str("{\"ok\":true,\"layers\":[")
+                let j: u64 = 0u64
+                while j < value.len() {
+                    if j > 0u64 { b.push_byte(',') }
+                    b.push_str("{\"kind\":")
+                    json_push_str(mut b, value[j].kind)
+                    b.push_str(",\"file\":")
+                    json_push_str(mut b, value[j].file)
+                    b.push_str(",\"blake3\":")
+                    json_push_str(mut b, value[j].blake3)
+                    b.push_str(",\"size\":")
+                    b.push_u64(value[j].size)
+                    b.push_str(",\"entries\":")
+                    b.push_u64(value[j].entries)
+                    b.push_byte('}')
+                    j += 1u64
+                }
+                b.push_str("]}")
+                out_line(bytes_to_str_lossy(b))
+            } else {
+                let j: u64 = 0u64
+                while j < value.len() {
+                    out_line("${value[j].kind}  ${value[j].file}  ${value[j].size} B  blake3=${value[j].blake3}")
+                    j += 1u64
+                }
+            }
+            0u8
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared flag parser for add / play / sync / update
+// ---------------------------------------------------------------------------
+
+priv struct RegCliOpts {
+    pub positional: Vec<str>
+    pub instance: str
+    pub home: str
+    pub registry: str
+    pub plan_only: bool
+    pub apply: bool
+    pub allow_pc: bool
+    pub offline: bool
+    pub as_json: bool
+    pub help: bool
+}
+
+priv fn parse_reg_opts(args: Vec<str>) -> Result<RegCliOpts, str> {
+    let opts: RegCliOpts = RegCliOpts {
+        positional: Vec.new<str>()
+        instance: ""
+        home: ""
+        registry: DEFAULT_REGISTRY_URL
+        plan_only: false
+        apply: false
+        allow_pc: false
+        offline: false
+        as_json: false
+        help: false
+    }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--help" || a == "-h" {
+            opts.help = true
+        } else if a == "--json" {
+            opts.as_json = true
+        } else if a == "--plan" || a == "--dry-run" {
+            opts.plan_only = true
+        } else if a == "--apply" || a == "--yes" {
+            opts.apply = true
+        } else if a == "--allow-pc-access" {
+            opts.allow_pc = true
+        } else if a == "--offline" {
+            opts.offline = true
+        } else if a == "--instance" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.instance = args[i].clone()
+        } else if a == "--home" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.home = args[i].clone()
+        } else if a == "--registry" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.registry = args[i].clone()
+        } else if !a.starts_with("-") {
+            opts.positional.push(move a)
+        } else {
+            return .Err("unknown flag '${a}'")
+        }
+        i += 1u64
+    }
+    .Ok(move opts)
+}
+
+priv fn opts_home(opts: RegCliOpts) -> Result<str, str> needs { std.sys.Env } {
+    if opts.home.len() > 0u64 {
+        return .Ok(opts.home.clone())
+    }
+    resolve_marrow_home()
+}
+
+priv fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let opts: RegCliOpts = match parse_reg_opts(args) {
+        .Ok { value } => move value,
+        .Err { error } => { err_line("error: ${error}"); return 2u8 },
+    }
+    if opts.help {
+        out_line("usage: marrow add <id[@ver]>... [--instance <dir>] [--plan] [--allow-pc-access] [--registry <url|dir>] [--offline] [--json]")
+        return 0u8
+    }
+    if opts.positional.is_empty() {
+        cli_err_out(opts.as_json, "specify at least one mod id")
+        return 2u8
+    }
+    let home: str = match opts_home(opts) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+    }
+    let inst: str = if opts.instance.len() > 0u64 { opts.instance.clone() } else { "." }
+    let resolved: Vec<LockedStoreMod> = Vec.new<LockedStoreMod>()
+    let i: u64 = 0u64
+    while i < opts.positional.len() {
+        let (id, ver) = match parse_pkg_spec(opts.positional[i]) {
+            .Ok { value } => value,
+            .Err { error } => { cli_err_out(opts.as_json, error); return 2u8 },
+        }
+        match resolve_mod_spec(home, opts.registry, id, ver, opts.offline) {
+            .Ok { value } => resolved.push(move value),
+            .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+        }
+        i += 1u64
+    }
+    let plan: InstallPlan = build_install_plan(home, resolved.view_of())
+    if opts.plan_only {
+        print_plan_result(opts.as_json, "add", inst, true, plan)
+        return 0u8
+    }
+    if check_pc_access_gate(resolved.view_of(), opts.allow_pc) is .Err { error } {
+        cli_err_out(opts.as_json, error)
+        return 1u8
+    }
+    if execute_plan_downloads(home, opts.registry, plan, opts.offline) is .Err { error } {
+        cli_err_out(opts.as_json, error)
+        return 1u8
+    }
+    let lock: StoreLock = match load_or_empty_lock(inst) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+    }
+    let j: u64 = 0u64
+    while j < resolved.len() {
+        upsert_locked_mod(mut lock, resolved[j])
+        j += 1u64
+    }
+    if save_lock(inst, lock) is .Err { error } {
+        cli_err_out(opts.as_json, error)
+        return 1u8
+    }
+    print_plan_result(opts.as_json, "add", inst, false, plan)
+    0u8
+}
+
+priv fn cmd_play(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let opts: RegCliOpts = match parse_reg_opts(args) {
+        .Ok { value } => move value,
+        .Err { error } => { err_line("error: ${error}"); return 2u8 },
+    }
+    if opts.help {
+        out_line("usage: marrow play <pack[@ver]> [--instance <dir>] [--plan] [--allow-pc-access] [--registry <url|dir>] [--offline] [--json]")
+        return 0u8
+    }
+    if opts.positional.len() != 1u64 {
+        cli_err_out(opts.as_json, "specify exactly one pack id")
+        return 2u8
+    }
+    let (pack_id, pack_ver) = match parse_pkg_spec(opts.positional[0u64]) {
+        .Ok { value } => value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 2u8 },
+    }
+    let home: str = match opts_home(opts) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+    }
+    let inst: str = if opts.instance.len() > 0u64 {
+        opts.instance.clone()
+    } else {
+        pjoin_os(pjoin_os(home, "instances"), pack_id)
+    }
+    let raw: Vec<u8> = match fetch_registry_json(home, opts.registry, "packs", pack_id, opts.offline) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+    }
+    let pack: RegPack = match parse_registry_pack_json(raw.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+    }
+    let pv: RegPackVersion = match pick_pack_version(pack, pack_ver) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+    }
+    let resolved: Vec<LockedStoreMod> = Vec.with_capacity<LockedStoreMod>(pv.mods.len())
+    let i: u64 = 0u64
+    while i < pv.mods.len() {
+        match resolve_mod_spec(home, opts.registry, pv.mods[i].id, pv.mods[i].version, opts.offline) {
+            .Ok { value } => resolved.push(move value),
+            .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+        }
+        i += 1u64
+    }
+    sort_locked_mods(mut resolved)
+    let plan: InstallPlan = build_install_plan(home, resolved.view_of())
+    if opts.plan_only {
+        print_plan_result(opts.as_json, "play", inst, true, plan)
+        return 0u8
+    }
+    if check_pc_access_gate(resolved.view_of(), opts.allow_pc) is .Err { error } {
+        cli_err_out(opts.as_json, error)
+        return 1u8
+    }
+    if execute_plan_downloads(home, opts.registry, plan, opts.offline) is .Err { error } {
+        cli_err_out(opts.as_json, error)
+        return 1u8
+    }
+    let lock: StoreLock = StoreLock { mc: pv.mc.clone(), mods: move resolved }
+    if save_lock(inst, lock) is .Err { error } {
+        cli_err_out(opts.as_json, error)
+        return 1u8
+    }
+    print_plan_result(opts.as_json, "play", inst, false, plan)
+    0u8
+}
+
+priv fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let opts: RegCliOpts = match parse_reg_opts(args) {
+        .Ok { value } => move value,
+        .Err { error } => { err_line("error: ${error}"); return 2u8 },
+    }
+    if opts.help {
+        out_line("usage: marrow sync [--instance <dir>] [--plan] [--allow-pc-access] [--registry <url|dir>] [--offline] [--json]")
+        return 0u8
+    }
+    let home: str = match opts_home(opts) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+    }
+    let inst: str = if opts.instance.len() > 0u64 { opts.instance.clone() } else { "." }
+    let lock_path: str = pjoin_os(inst, STORE_LOCK_FILENAME)
+    if !fs_exists(lock_path) {
+        cli_err_out(opts.as_json, "no ${STORE_LOCK_FILENAME} found in '${inst}'")
+        return 1u8
+    }
+    let lock: StoreLock = match load_or_empty_lock(inst) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+    }
+    let plan: InstallPlan = build_install_plan(home, lock.mods.view_of())
+    if opts.plan_only {
+        print_plan_result(opts.as_json, "sync", inst, true, plan)
+        return 0u8
+    }
+    if check_pc_access_gate(lock.mods.view_of(), opts.allow_pc) is .Err { error } {
+        cli_err_out(opts.as_json, error)
+        return 1u8
+    }
+    if execute_plan_downloads(home, opts.registry, plan, opts.offline) is .Err { error } {
+        cli_err_out(opts.as_json, error)
+        return 1u8
+    }
+    print_plan_result(opts.as_json, "sync", inst, false, plan)
+    0u8
+}
+
+priv fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let opts: RegCliOpts = match parse_reg_opts(args) {
+        .Ok { value } => move value,
+        .Err { error } => { err_line("error: ${error}"); return 2u8 },
+    }
+    if opts.help {
+        out_line("usage: marrow update [id...] [--instance <dir>] [--apply] [--allow-pc-access] [--registry <url|dir>] [--offline] [--json]")
+        return 0u8
+    }
+    let home: str = match opts_home(opts) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+    }
+    let inst: str = if opts.instance.len() > 0u64 { opts.instance.clone() } else { "." }
+    let lock_path: str = pjoin_os(inst, STORE_LOCK_FILENAME)
+    if !fs_exists(lock_path) {
+        cli_err_out(opts.as_json, "no ${STORE_LOCK_FILENAME} found in '${inst}'")
+        return 1u8
+    }
+    let lock: StoreLock = match load_or_empty_lock(inst) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+    }
+    let updates: Vec<LockedStoreMod> = Vec.new<LockedStoreMod>()
+    let from_vers: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < lock.mods.len() {
+        let cur_id: str = lock.mods[i].id.clone()
+        let cur_ver: str = lock.mods[i].version.clone()
+        let wanted: bool = opts.positional.is_empty() || opts.positional.contains(cur_id)
+        if wanted {
+            match resolve_mod_spec(home, opts.registry, cur_id, "", opts.offline) {
+                .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+                .Ok { value } => {
+                    if value.version != cur_ver {
+                        from_vers.push(move cur_ver)
+                        updates.push(move value)
+                    }
+                },
+            }
+        }
+        i += 1u64
+    }
+
+    // Check-only by default: never auto-update without explicit `--apply`.
+    if opts.apply && !opts.plan_only && !updates.is_empty() {
+        if check_pc_access_gate(updates.view_of(), opts.allow_pc) is .Err { error } {
+            cli_err_out(opts.as_json, error)
+            return 1u8
+        }
+        let plan: InstallPlan = build_install_plan(home, updates.view_of())
+        if execute_plan_downloads(home, opts.registry, plan, opts.offline) is .Err { error } {
+            cli_err_out(opts.as_json, error)
+            return 1u8
+        }
+        let j: u64 = 0u64
+        while j < updates.len() {
+            upsert_locked_mod(mut lock, updates[j])
+            j += 1u64
+        }
+        if save_lock(inst, lock) is .Err { error } {
+            cli_err_out(opts.as_json, error)
+            return 1u8
+        }
+    }
+
+    let applied: bool = opts.apply && !opts.plan_only
+    if opts.as_json {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"applied\":")
+        b.push_str(if applied { "true" } else { "false" })
+        b.push_str(",\"updates\":[")
+        let k: u64 = 0u64
+        while k < updates.len() {
+            if k > 0u64 { b.push_byte(',') }
+            b.push_str("{\"id\":")
+            json_push_str(mut b, updates[k].id)
+            b.push_str(",\"from\":")
+            json_push_str(mut b, from_vers[k])
+            b.push_str(",\"to\":")
+            json_push_str(mut b, updates[k].version)
+            b.push_str(",\"needs_pc_access\":")
+            b.push_str(if updates[k].needs_pc_access { "true" } else { "false" })
+            b.push_byte('}')
+            k += 1u64
+        }
+        b.push_str("]}")
+        out_line(bytes_to_str_lossy(b))
+    } else if updates.is_empty() {
+        out_line("everything is up to date")
+    } else {
+        let k: u64 = 0u64
+        while k < updates.len() {
+            out_line("  ${updates[k].id}: ${from_vers[k]} -> ${updates[k].version}")
+            k += 1u64
+        }
+        if applied {
+            out_line("updated ${updates.len()} mod(s)")
+        } else {
+            out_line("${updates.len()} update(s) available (re-run with --apply to install)")
+        }
+    }
+    0u8
+}
+
+priv fn collect_lock_roots(lock_path: str, mut keep: Set<str>) needs { std.sys.Fs } {
+    let .Some(raw) = fs_read_bytes(lock_path) else {
+        return
+    }
+    if parse_store_lock(raw.view_of()) is .Ok { value } {
+        let i: u64 = 0u64
+        while i < value.mods.len() {
+            let j: u64 = 0u64
+            while j < value.mods[i].layers.len() {
+                let _ins: bool = keep.insert(value.mods[i].layers[j].blake3.clone())
+                j += 1u64
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn cmd_gc(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let apply: bool = false
+    let as_json: bool = false
+    let home_ov: str = ""
+    let extra_insts: Vec<str> = Vec.new<str>()
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--help" || a == "-h" {
+            out_line("usage: marrow gc [--apply] [--instance <dir>]... [--home <dir>] [--json]")
+            return 0u8
+        } else if a == "--apply" {
+            apply = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--home" && i + 1u64 < args.len() {
+            i += 1u64
+            home_ov = args[i].clone()
+        } else if a == "--instance" && i + 1u64 < args.len() {
+            i += 1u64
+            extra_insts.push(args[i].clone())
+        } else {
+            cli_err_out(as_json, "unknown flag '${a}'")
+            return 2u8
+        }
+        i += 1u64
+    }
+    let home: str = if home_ov.len() > 0u64 {
+        home_ov
+    } else {
+        match resolve_marrow_home() {
+            .Ok { value } => move value,
+            .Err { error } => { cli_err_out(as_json, error); return 1u8 },
+        }
+    }
+
+    let keep: Set<str> = Set.new<str>()
+    let inst_root: str = pjoin_os(home, "instances")
+    if fs_is_dir(inst_root) {
+        let dirs: Vec<str> = fs_list_subdirs_sorted(inst_root)
+        let d: u64 = 0u64
+        while d < dirs.len() {
+            collect_lock_roots(pjoin_os(pjoin_os(inst_root, dirs[d]), STORE_LOCK_FILENAME), mut keep)
+            d += 1u64
+        }
+    }
+    let e: u64 = 0u64
+    while e < extra_insts.len() {
+        collect_lock_roots(pjoin_os(extra_insts[e], STORE_LOCK_FILENAME), mut keep)
+        e += 1u64
+    }
+
+    let layers_root: str = pjoin_os(pjoin_os(pjoin_os(home, "store"), "v1"), "layers")
+    let removed_count: u64 = 0u64
+    let removed_bytes: u64 = 0u64
+    let kept_count: u64 = 0u64
+    let skipped_busy: u64 = 0u64
+    if fs_is_dir(layers_root) {
+        let buckets: Vec<str> = fs_list_subdirs_sorted(layers_root)
+        let bi: u64 = 0u64
+        while bi < buckets.len() {
+            let bdir: str = pjoin_os(layers_root, buckets[bi])
+            let files: Vec<str> = fs_list_sorted_names(bdir)
+            let fi: u64 = 0u64
+            while fi < files.len() {
+                let nm: str = files[fi].clone()
+                let fp: str = pjoin_os(bdir, nm)
+                if keep.contains(nm) {
+                    kept_count += 1u64
+                } else if reg_file_len(fp) is .Some(sz) {
+                    if apply {
+                        let ok: bool = try { std.sys.Fs.remove(fp)?; true } catch { std.sys.IoError { .. } => false }
+                        if ok {
+                            removed_count += 1u64
+                            removed_bytes += sz
+                        } else {
+                            skipped_busy += 1u64
+                        }
+                    } else {
+                        removed_count += 1u64
+                        removed_bytes += sz
+                    }
+                }
+                fi += 1u64
+            }
+            bi += 1u64
+        }
+    }
+
+    if as_json {
+        out_line("{\"ok\":true,\"applied\":${if apply { "true" } else { "false" }},\"kept\":${kept_count},\"unused\":${removed_count},\"bytes\":${removed_bytes},\"skipped_busy\":${skipped_busy}}")
+    } else if apply {
+        out_line("removed ${removed_count} unused layer(s) (${removed_bytes} B); kept ${kept_count}; skipped ${skipped_busy} busy")
+    } else {
+        out_line("${removed_count} unused layer(s) (${removed_bytes} B) can be removed; kept ${kept_count} (re-run with --apply to delete)")
+    }
+    0u8
+}
