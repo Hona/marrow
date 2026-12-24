@@ -2068,7 +2068,13 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
             let .Some(p) = world_mirror.get_player(b.world_mirror.players, eid) else {
                 return .None
             }
-            return .Some((marrow.Vec3d { x: p.x, y: p.y, z: p.z }, p.yaw, p.pitch))
+            if p.has_pose {
+                return .Some((marrow.Vec3d { x: p.x, y: p.y, z: p.z }, p.yaw, p.pitch))
+            }
+            if eid != 0u64 && eid == b.local_player_entity_id {
+                return .Some((marrow.Vec3d { x: b.cam_x, y: b.cam_y, z: b.cam_z }, b.cam_yaw, b.cam_pitch))
+            }
+            return .None
         }
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
             return .None
@@ -2083,7 +2089,13 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
             let .Some(p) = world_mirror.get_player(b.world_mirror.players, eid) else {
                 return .None
             }
-            return .Some(p.dim)
+            if p.has_pose {
+                return .Some(p.dim)
+            }
+            if eid != 0u64 && eid == b.local_player_entity_id {
+                return .Some(b.dim)
+            }
+            return .None
         }
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
             return .None
@@ -2290,14 +2302,23 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
         if live {
             let eid: u64 = rt_resolve_player_entity_id(b, player_id)
             if world_mirror.get_player(b.world_mirror.players, eid) is .Some(p) {
-                let updated: world_mirror.MirroredPlayer = p
-                updated.dim = dim
-                updated.x = pos.x
-                updated.y = pos.y
-                updated.z = pos.z
-                updated.yaw = yaw
-                updated.pitch = pitch
-                let _ok: bool = world_mirror.upsert_player(mut b.world_mirror.players, updated)
+                if p.has_pose {
+                    let updated: world_mirror.MirroredPlayer = p
+                    updated.dim = dim
+                    updated.x = pos.x
+                    updated.y = pos.y
+                    updated.z = pos.z
+                    updated.yaw = yaw
+                    updated.pitch = pitch
+                    let _ok: bool = world_mirror.upsert_player(mut b.world_mirror.players, updated)
+                } else if eid != 0u64 && eid == b.local_player_entity_id {
+                    b.dim = dim
+                    b.cam_x = pos.x
+                    b.cam_y = pos.y
+                    b.cam_z = pos.z
+                    b.cam_yaw = yaw
+                    b.cam_pitch = pitch
+                }
             }
         } else if rt_find_player_idx(b.sim, player_id) is .Some(idx) {
             b.sim.players[idx].dim = dim
@@ -2612,21 +2633,25 @@ priv fn rtw_port_view_from_mirror(v: world_mirror.PortEndpointView) -> marrow.Po
     }
 }
 
-/// Returns the local player's world-space position from `HostBridge` (live `WorldMirror` player when mirrored, else `cam_x/y/z`).
+/// Returns the local player's world-space position from `HostBridge` (live `WorldMirror` player when mirrored with an authoritative pose, else `cam_x/y/z`).
 pub fn rtw_player_pos(b: HostBridge) -> marrow.Vec3d {
     if rt_bridge_uses_live_world(b) && b.local_player_entity_id != 0u64 {
         if world_mirror.get_player(b.world_mirror.players, b.local_player_entity_id) is .Some(p) {
-            return marrow.Vec3d { x: p.x, y: p.y, z: p.z }
+            if p.has_pose {
+                return marrow.Vec3d { x: p.x, y: p.y, z: p.z }
+            }
         }
     }
     marrow.Vec3d { x: b.cam_x, y: b.cam_y, z: b.cam_z }
 }
 
-/// Returns the local player's active dimension identifier from `HostBridge` (live `WorldMirror` player when mirrored, else `b.dim`).
+/// Returns the local player's active dimension identifier from `HostBridge` (live `WorldMirror` player when mirrored with an authoritative pose, else `b.dim`).
 pub fn rtw_player_dim(b: HostBridge) -> i32 {
     if rt_bridge_uses_live_world(b) && b.local_player_entity_id != 0u64 {
         if world_mirror.get_player(b.world_mirror.players, b.local_player_entity_id) is .Some(p) {
-            return p.dim
+            if p.has_pose {
+                return p.dim
+            }
         }
     }
     b.dim

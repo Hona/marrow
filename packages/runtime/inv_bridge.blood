@@ -438,7 +438,7 @@ pub fn rt_inv_slot_from_mirror(st: world_mirror.MirrorStack) -> RtInvSlot {
     }
 }
 
-/// Copies all 42 slots of `st` into `players` for `player_entity_id` (creating the entry if absent).
+/// Copies all 42 slots of `st` into `players` for `player_entity_id` (creating an inventory-only entry if absent).
 ///
 /// Rejects `player_entity_id == 0` without mutating `players`.
 pub fn rt_inv_apply_to_player_mirror(
@@ -449,11 +449,8 @@ pub fn rt_inv_apply_to_player_mirror(
     if player_entity_id == 0u64 {
         return false
     }
-    if !world_mirror.player_exists(players, player_entity_id) {
-        let p: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(player_entity_id, 0u64, 0u64, "")
-        if !world_mirror.upsert_player(mut players, p) {
-            return false
-        }
+    if !world_mirror.ensure_player_inv_entry(mut players, player_entity_id) {
+        return false
     }
     let i: u64 = 0u64
     while i < RT_INV_SLOT_COUNT {

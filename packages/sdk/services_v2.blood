@@ -669,8 +669,14 @@ pub shareable service WorldRead {
     /// Returns the `StackHandle` in `slot` of the storage port at `(dim, x, y, z, face)`.
     fn port_slot_get(dim: i32, x: i32, y: i32, z: i32, face: u8, slot: u16) -> StackHandle
     /// Returns the local player's world-space position in blocks.
+    /// In live client and integrated-server sessions (until an authoritative `PlayerSnapshot` pose
+    /// is mirrored), this reports the active camera/eye position from `HostFrame` (not feet height),
+    /// and `(0, 0, 0)` on a dedicated server with no local client.
     fn player_pos() -> Vec3d
     /// Returns the local player's current dimension identifier (`0` Overworld, `-1` Nether, `1` End).
+    /// In live client and integrated-server sessions (until an authoritative `PlayerSnapshot` pose
+    /// is mirrored), this reports the active dimension from `HostFrame`, and `0` on a dedicated
+    /// server with no local client.
     fn player_dim() -> i32
     /// Queries the adjacent block reached from `(dim, x, y, z)` along `face` for a `PortBus` endpoint
     /// matching `domain` (`PORT_DOMAIN_*`). Checks `opposite_face(face)` first, then `mesh.FACE_NONE`,

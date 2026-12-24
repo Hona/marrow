@@ -2094,3 +2094,81 @@ test "chunk mirror read-only section slot iteration tracks unloads growth and cl
         c += 1u64
     }
 }
+
+test "inventory-only player entries leave has_pose false and preserve authoritative poses" {
+    assert !mirrored_player_empty().has_pose
+    assert mirrored_player_new(1u64, 0u64, 0u64, "Steve").has_pose
+
+    let pm: PlayerMirror = PlayerMirror.new()
+    // ensure_player_inv_entry rejects entity_id 0 without inserting an entry.
+    assert !ensure_player_inv_entry(mut pm, 0u64)
+    assert player_count(pm) == 0u64
+
+    // ensure_player_inv_entry creates an inventory-only entry with has_pose == false.
+    assert ensure_player_inv_entry(mut pm, 10u64)
+    let p10 = get_player(pm, 10u64).get()?
+    assert !p10.has_pose && p10.entity_id == 10u64
+    assert ensure_player_inv_entry(mut pm, 10u64)
+    assert !get_player(pm, 10u64).get()?.has_pose
+
+    // decode_player_inv_snapshot creates an entry with has_pose == false and stores slots.
+    let raw_inv: [u8; 1008] = [0u8; 1008]
+    assert encode_stack_le(mut raw_inv, 0u64, MirrorStack { item_hash: 0xAA01u64, count: 12i32, max_stack: 64i32, meta_id: 7u32 })
+    assert decode_player_inv_snapshot(mut pm, 20u64, 1u32, raw_inv)
+    let p20 = get_player(pm, 20u64).get()?
+    assert !p20.has_pose && p20.inv_gen == 1u32
+    assert p20.slots[0u64].item_hash == 0xAA01u64 && p20.slots[0u64].count == 12i32
+
+    // upsert_player marks has_pose true even when constructed from mirrored_player_empty.
+    let up10: MirroredPlayer = mirrored_player_empty()
+    up10.entity_id = 10u64
+    up10.dim = -1i32
+    up10.x = 12.5f64
+    up10.y = -57.38f64
+    up10.z = 4.25f64
+    up10.yaw = 90.0f32
+    up10.pitch = -15.5f32
+    assert !up10.has_pose
+    assert upsert_player(mut pm, up10)
+    let p10_up = get_player(pm, 10u64).get()?
+    assert p10_up.has_pose && p10_up.dim == -1i32
+    assert p10_up.x == 12.5f64 && p10_up.y == -57.38f64 && p10_up.z == 4.25f64
+    assert p10_up.yaw == 90.0f32 && p10_up.pitch == -15.5f32
+
+    // decode_player_snapshot_at marks has_pose true and preserves inventory when PLAYER_SNAP_HAS_INV is clear.
+    let snap_src: MirroredPlayer = mirrored_player_new(20u64, 3u64, 4u64, "Alex")
+    snap_src.dim = 1i32
+    snap_src.x = -40.25f64
+    snap_src.y = 64.0f64
+    snap_src.z = 18.75f64
+    snap_src.yaw = -120.0f32
+    snap_src.pitch = 22.0f32
+    let snap_buf: [u8; 160] = [0u8; 160]
+    let snap_len: u64 = encode_player_snapshot(snap_src, false, mut snap_buf[24u64..160u64])
+    assert snap_len == PLAYER_SNAPSHOT_HEADER_BYTES
+    assert decode_player_snapshot_at(mut pm, snap_buf, 24u64)
+    let p20_snap = get_player(pm, 20u64).get()?
+    assert p20_snap.has_pose && p20_snap.dim == 1i32
+    assert p20_snap.x == -40.25f64 && p20_snap.y == 64.0f64 && p20_snap.z == 18.75f64
+    assert p20_snap.yaw == -120.0f32 && p20_snap.pitch == 22.0f32
+    assert p20_snap.slots[0u64].item_hash == 0xAA01u64
+
+    // Later inventory snapshots and ensure_player_inv_entry preserve has_pose and the stored pose.
+    assert encode_stack_le(mut raw_inv, 0u64, MirrorStack { item_hash: 0xBB02u64, count: 5i32, max_stack: 64i32, meta_id: 9u32 })
+    assert decode_player_inv_snapshot(mut pm, 20u64, 2u32, raw_inv)
+    assert ensure_player_inv_entry(mut pm, 20u64)
+    let p20_after = get_player(pm, 20u64).get()?
+    assert p20_after.has_pose && p20_after.dim == 1i32 && p20_after.inv_gen == 2u32
+    assert p20_after.x == -40.25f64 && p20_after.y == 64.0f64 && p20_after.z == 18.75f64
+    assert p20_after.yaw == -120.0f32 && p20_after.pitch == 22.0f32
+    assert p20_after.slots[0u64].item_hash == 0xBB02u64 && p20_after.slots[0u64].count == 5i32
+
+    // ensure_player_inv_entry returns false when the mirror is at capacity.
+    let full: PlayerMirror = PlayerMirror.new()
+    let i: u64 = 1u64
+    while i <= MAX_PLAYERS {
+        assert ensure_player_inv_entry(mut full, i)
+        i += 1u64
+    }
+    assert !ensure_player_inv_entry(mut full, MAX_PLAYERS + 1u64)
+}

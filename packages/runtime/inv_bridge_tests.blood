@@ -794,3 +794,214 @@ test "inv_bridge sync_into_bridge does not latch gen before local entity id arri
         assert l0.item_hash == h_cobble && l0.count == 16i32
     }
 }
+
+priv fn ib_test_alloc_dual_ring(cap: u64) -> u64 needs { sys.SysC, RtC } {
+    let addr: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(cap))
+    assert addr != 0u64
+    assert dual_ring_init(addr, cap)
+    addr
+}
+
+priv fn ib_test_write_i32(addr: u64, v: i32) needs { sys.SysC } {
+    let buf: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut buf, 0u64, v)
+    sys.SysC.msys_mem_write(addr, buf)
+}
+
+priv fn ib_test_sync_frame_cam(core: RuntimeCore, mut b: HostBridge) {
+    b.cam_x = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
+    b.cam_y = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
+    b.cam_z = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
+    b.cam_yaw = wire.get_f32_le(core.frame.bytes, wire.HF_CAM_YAW)
+    b.cam_pitch = wire.get_f32_le(core.frame.bytes, wire.HF_CAM_PITCH)
+    b.dim = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
+}
+
+test "inv_bridge inventory sync keeps has_pose false and preserves HostFrame player_pos and player_dim" {
+    // 1. rt_inv_apply_to_player_mirror creates inventory-only entries (has_pose == false)
+    //    and preserves has_pose == true plus pose when already applied via upsert_player.
+    let st: RtInvState = RtInvState.new()
+    st.last_gen = 1u32
+    st.slots[0u64] = RtInvSlot { item_key: IB_TEST_KEY_IRON, amount: 14i32, max_stack: 64i32, meta_hash: 3u64 }
+    let pm: world_mirror.PlayerMirror = world_mirror.PlayerMirror.new()
+    assert rt_inv_apply_to_player_mirror(st, 11u64, mut pm)
+    let .Some(p11) = world_mirror.get_player(pm, 11u64) else { assert false; return }
+    assert !p11.has_pose && p11.slots[0u64].item_hash == IB_TEST_KEY_IRON && p11.slots[0u64].count == 14i32
+
+    let posed: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(12u64, 1u64, 2u64, "Alex")
+    posed.dim = -1i32
+    posed.x = 25.5f64
+    posed.y = 71.0f64
+    posed.z = -9.25f64
+    posed.yaw = -30.0f32
+    posed.pitch = 14.5f32
+    assert world_mirror.upsert_player(mut pm, posed)
+    assert rt_inv_apply_to_player_mirror(st, 12u64, mut pm)
+    let .Some(p12) = world_mirror.get_player(pm, 12u64) else { assert false; return }
+    assert p12.has_pose && p12.dim == -1i32
+    assert p12.x == 25.5f64 && p12.y == 71.0f64 && p12.z == -9.25f64
+    assert p12.yaw == -30.0f32 && p12.pitch == 14.5f32
+    assert p12.slots[0u64].item_hash == IB_TEST_KEY_IRON && p12.slots[0u64].count == 14i32
+
+    // 2. Live sync across HF_PLAYER_INV_GEN 0 -> 1 -> 2 preserves HF_CAM_POS and HF_DIMENSION_ID,
+    //    tracks camera movement, keeps remote inventory-only players .None, and does not latch
+    //    has_pose on RuntimeWorld.player_teleport for an inventory-only local player.
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let ce: u64 = ib_test_alloc_dual_ring(1024u64)
+        let se: u64 = ib_test_alloc_dual_ring(1024u64)
+        let cc: u64 = ib_test_alloc_dual_ring(1024u64)
+        let sc: u64 = ib_test_alloc_dual_ring(1024u64)
+        let dg: u64 = ib_test_alloc_dual_ring(1024u64)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+
+        let inv_addr: u64 = RtC.mrt_alloc_zero(RT_INV_MIRROR_BYTES)
+        assert inv_addr != 0u64
+        defer RtC.mrt_free(inv_addr)
+
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert f_addr != 0u64
+        defer RtC.mrt_free(f_addr)
+        let f: wire.HostFrame = zero_host_frame()
+        wire.host_frame_init(mut f.bytes, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_AGENT)
+        wire.put_u64_le(mut f.bytes, wire.HF_EVENT_RING_ADDR, ce)
+        wire.put_u64_le(mut f.bytes, wire.HF_CMD_RING_ADDR, cc)
+        wire.put_u64_le(mut f.bytes, wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+        wire.put_u64_le(mut f.bytes, wire.HF_SERVER_EVENT_RING_ADDR, se)
+        wire.put_u64_le(mut f.bytes, wire.HF_CLIENT_CMD_RING_ADDR, cc)
+        wire.put_u64_le(mut f.bytes, wire.HF_SERVER_CMD_RING_ADDR, sc)
+        wire.put_u64_le(mut f.bytes, wire.HF_DIAG_RING_ADDR, dg)
+        sys.SysC.msys_mem_write(f_addr, f.bytes)
+
+        let eid: u64 = 42u64
+        raw_write_u64(f_addr + wire.HF_PLAYER_INV_ADDR, inv_addr)
+        raw_write_u32(f_addr + wire.HF_PLAYER_INV_GEN, 0u32)
+        raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, eid)
+        raw_write_f64(f_addr + wire.HF_CAM_POS, 12.5f64)
+        raw_write_f64(f_addr + wire.HF_CAM_POS + 8u64, -57.38f64)
+        raw_write_f64(f_addr + wire.HF_CAM_POS + 16u64, 4.25f64)
+        raw_write_f32(f_addr + wire.HF_CAM_YAW, 45.0f32)
+        raw_write_f32(f_addr + wire.HF_CAM_PITCH, -10.5f32)
+        ib_test_write_i32(f_addr + wire.HF_DIMENSION_ID, -1i32)
+
+        let core: RuntimeCore = RuntimeCore.new()
+        let b: HostBridge = HostBridge.new()
+
+        // gen = 0: no inventory entry yet; reads HostFrame camera pose and dim.
+        assert !rt_sync_live_world_from_frame(mut core, mut b, f_addr)
+        ib_test_sync_frame_cam(core, mut b)
+        let pos0: marrow.Vec3d = rtw_player_pos(b)
+        assert pos0.x == 12.5f64 && pos0.y == -57.38f64 && pos0.z == 4.25f64
+        assert rtw_player_dim(b) == -1i32
+
+        // gen = 0 -> 1: inventory mirror populates slot 0 and creates entity 42 with has_pose == false.
+        let raw_inv: [u8; 1008] = [0u8; 1008]
+        ib_test_write_raw_slot(mut raw_inv, 0u64, IB_TEST_KEY_GOLD, 6i32, 64i32, 19u64)
+        sys.SysC.msys_mem_write(inv_addr, raw_inv)
+        raw_write_u32(f_addr + wire.HF_PLAYER_INV_GEN, 1u32)
+        assert rt_sync_live_world_from_frame(mut core, mut b, f_addr)
+        ib_test_sync_frame_cam(core, mut b)
+        let .Some(lp1) = world_mirror.get_player(b.world_mirror.players, eid) else { assert false; return }
+        assert !lp1.has_pose
+        let .Some(slot1) = world_mirror.get_player_slot(b.world_mirror.players, eid, 0u8) else { assert false; return }
+        assert slot1.item_hash == IB_TEST_KEY_GOLD && slot1.count == 6i32
+        let pos1: marrow.Vec3d = rtw_player_pos(b)
+        assert pos1.x == 12.5f64 && pos1.y == -57.38f64 && pos1.z == 4.25f64
+        assert rtw_player_dim(b) == -1i32
+
+        // gen = 1 -> 2 with moved HF_CAM_POS: tracks new camera pose and updated slot 0.
+        ib_test_write_raw_slot(mut raw_inv, 0u64, IB_TEST_KEY_DIAMOND, 3i32, 64i32, 27u64)
+        sys.SysC.msys_mem_write(inv_addr, raw_inv)
+        raw_write_u32(f_addr + wire.HF_PLAYER_INV_GEN, 2u32)
+        raw_write_f64(f_addr + wire.HF_CAM_POS, 100.25f64)
+        raw_write_f64(f_addr + wire.HF_CAM_POS + 8u64, 65.5f64)
+        raw_write_f64(f_addr + wire.HF_CAM_POS + 16u64, -33.75f64)
+        assert rt_sync_live_world_from_frame(mut core, mut b, f_addr)
+        ib_test_sync_frame_cam(core, mut b)
+        let pos2: marrow.Vec3d = rtw_player_pos(b)
+        assert pos2.x == 100.25f64 && pos2.y == 65.5f64 && pos2.z == -33.75f64
+        assert rtw_player_dim(b) == -1i32
+        let .Some(slot2) = world_mirror.get_player_slot(b.world_mirror.players, eid, 0u8) else { assert false; return }
+        assert slot2.item_hash == IB_TEST_KEY_DIAMOND && slot2.count == 3i32
+
+        // Also seed a remote inventory-only player (99) to verify player_pose/player_dim stay .None.
+        assert world_mirror.ensure_player_inv_entry(mut b.world_mirror.players, 99u64)
+
+        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        defer {
+            let _dropped: bool = std.hot.try_box_drop<HostBridge>(bh)
+        }
+        provide { RuntimeWorld(bh), RuntimeWorldRead(bh) } {
+            let wr_pos: marrow.Vec3d = marrow.WorldRead.player_pos()
+            assert wr_pos.x == 100.25f64 && wr_pos.y == 65.5f64 && wr_pos.z == -33.75f64
+            assert marrow.WorldRead.player_dim() == -1i32
+            let wr_slot: marrow.StackHandle = marrow.WorldRead.player_slot_get(42u32, 0u16)
+            assert wr_slot.key.bits == IB_TEST_KEY_DIAMOND && wr_slot.amount == 3i64
+
+            let .Some((lp_pos, lp_yaw, lp_pitch)) = marrow.World.player_pose(42u32) else { assert false; return }
+            assert lp_pos.x == 100.25f64 && lp_pos.y == 65.5f64 && lp_pos.z == -33.75f64
+            assert lp_yaw == 45.0f32 && lp_pitch == -10.5f32
+            let .Some(lp_dim) = marrow.World.player_dim(42u32) else { assert false; return }
+            assert lp_dim == -1i32
+
+            assert marrow.World.player_pose(99u32) is .None
+            assert marrow.World.player_dim(99u32) is .None
+
+            // Teleporting an inventory-only local player updates bridge camera/dim for same-tick
+            // consistency without latching has_pose = true.
+            let tp: marrow.Vec3d = marrow.Vec3d { x: 0.5f64, y: 72.0f64, z: -4.5f64 }
+            assert marrow.World.player_teleport(42u32, 1i32, tp, 180.0f32, 12.0f32)
+            let tp_pos: marrow.Vec3d = marrow.WorldRead.player_pos()
+            assert tp_pos.x == 0.5f64 && tp_pos.y == 72.0f64 && tp_pos.z == -4.5f64
+            assert marrow.WorldRead.player_dim() == 1i32
+            let .Some((tpp, tpy, tppitch)) = marrow.World.player_pose(42u32) else { assert false; return }
+            assert tpp.x == 0.5f64 && tpp.y == 72.0f64 && tpp.z == -4.5f64
+            assert tpy == 180.0f32 && tppitch == 12.0f32
+        }
+
+        let b_after: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let .Some(lp_after) = world_mirror.get_player(b_after.world_mirror.players, eid) else {
+            std.hot.box_put<HostBridge>(bh, move b_after)
+            assert false
+            return
+        }
+        assert !lp_after.has_pose
+
+        // Because has_pose stayed false, subsequent HostFrame camera updates still flow through.
+        b_after.cam_x = 2.0f64
+        assert rtw_player_pos(b_after).x == 2.0f64
+
+        // Once a full authoritative pose is mirrored, rtw_player_pos/dim prefer it over HostFrame camera,
+        // and player_teleport updates the mirrored pose while keeping has_pose == true.
+        let auth: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(eid, 5u64, 6u64, "Steve")
+        auth.dim = 0i32
+        auth.x = -7.0f64
+        auth.y = 63.0f64
+        auth.z = 19.5f64
+        auth.yaw = 0.0f32
+        auth.pitch = 0.0f32
+        assert world_mirror.upsert_player(mut b_after.world_mirror.players, auth)
+        let ap: marrow.Vec3d = rtw_player_pos(b_after)
+        assert ap.x == -7.0f64 && ap.y == 63.0f64 && ap.z == 19.5f64
+        assert rtw_player_dim(b_after) == 0i32
+
+        std.hot.box_put<HostBridge>(bh, move b_after)
+        provide { RuntimeWorld(bh) } {
+            assert marrow.World.player_teleport(42u32, -1i32, marrow.Vec3d { x: 8.5f64, y: 40.0f64, z: -2.5f64 }, 90.0f32, -5.0f32)
+        }
+        let b_done: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let .Some(lp_auth) = world_mirror.get_player(b_done.world_mirror.players, eid) else {
+            std.hot.box_put<HostBridge>(bh, move b_done)
+            assert false
+            return
+        }
+        assert lp_auth.has_pose && lp_auth.dim == -1i32
+        assert lp_auth.x == 8.5f64 && lp_auth.y == 40.0f64 && lp_auth.z == -2.5f64
+
+        rt_commit_live_world_to_core(mut core, mut b_done)
+        std.hot.box_put<HostBridge>(bh, move b_done)
+    }
+}

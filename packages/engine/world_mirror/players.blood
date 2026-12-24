@@ -164,6 +164,8 @@ pub struct MirroredPlayer {
     pub selected_slot: u8
     /// Current game mode (`GAME_MODE_*`).
     pub game_mode: u8
+    /// Whether `(dim, x, y, z, yaw, pitch)` holds an authoritative player pose (`false` for inventory-only entries).
+    pub has_pose: bool
     /// Last applied inventory snapshot generation counter (`0` if unversioned/unsynced).
     pub inv_gen: u32
     /// All 42 inventory slots (`0..40` inventory + `41` cursor-carried stack).
@@ -187,6 +189,7 @@ pub fn mirrored_player_empty() -> MirroredPlayer {
         pitch: 0.0f32,
         selected_slot: 0u8,
         game_mode: GAME_MODE_SURVIVAL,
+        has_pose: false,
         inv_gen: 0u32,
         slots: [mirror_stack_empty(); 42],
     }
@@ -240,6 +243,7 @@ pub fn mirrored_player_new(entity_id: u64, uuid_hi: u64, uuid_lo: u64, name: str
     p.entity_id = entity_id
     p.uuid_hi = uuid_hi
     p.uuid_lo = uuid_lo
+    p.has_pose = true
     player_set_name(mut p, name)
     p
 }
@@ -556,6 +560,7 @@ pub fn upsert_player(mut pm: PlayerMirror, p: MirroredPlayer) -> bool {
     }
     let du: u64 = got.0
     pm.players[du] = p
+    pm.players[du].has_pose = true
     if pm.players[du].selected_slot > PLAYER_MAX_HOTBAR_SLOT {
         pm.players[du].selected_slot = PLAYER_MAX_HOTBAR_SLOT
     }
@@ -624,6 +629,15 @@ pub fn clear_players_all(mut pm: PlayerMirror) {
         p += 1u64
     }
     pm.count = 0u64
+}
+
+/// Ensures an inventory-only entry exists for `entity_id` (`entity_id != 0`) without marking `has_pose`.
+@budget(max_heap_allocs: 0)
+pub fn ensure_player_inv_entry(mut pm: PlayerMirror, entity_id: u64) -> bool {
+    if entity_id == 0u64 {
+        return false
+    }
+    player_obtain_dense(mut pm, entity_id) is .Some(_)
 }
 
 /// Returns `true` when `entity_id` is currently mirrored in `pm`.
@@ -781,6 +795,7 @@ pub fn decode_player_snapshot_at(mut pm: PlayerMirror, raw: [u8], off: u64) -> b
     pm.players[du].z = z
     pm.players[du].yaw = yaw
     pm.players[du].pitch = pitch
+    pm.players[du].has_pose = true
     pm.players[du].selected_slot = if raw_sel > PLAYER_MAX_HOTBAR_SLOT { PLAYER_MAX_HOTBAR_SLOT } else { raw_sel }
     pm.players[du].game_mode = if raw_gm > GAME_MODE_SPECTATOR { GAME_MODE_SURVIVAL } else { raw_gm }
     pm.players[du].name_len = valid_nlen.to_u8()
