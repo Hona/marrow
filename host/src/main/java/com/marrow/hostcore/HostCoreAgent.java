@@ -685,7 +685,12 @@ public final class HostCoreAgent {
                         java.security.ProtectionDomain pd,
                         byte[] classfileBuffer
                     ) {
-                        if (className == null || classfileBuffer == null || !Mc264Hooks.isTargetClass(className, ded)) {
+                        if (className == null || classfileBuffer == null
+                            || className.startsWith("com/marrow/")
+                            || className.startsWith("java/")
+                            || className.startsWith("jdk/")
+                            || className.startsWith("sun/")
+                            || !Mc264Hooks.isTargetClass(className, ded)) {
                             return null;
                         }
                         try {
@@ -701,6 +706,31 @@ public final class HostCoreAgent {
                         }
                     }
                 };
+                // 1. Eagerly initialize Mc264Hooks and ClassFileHooker (neither references net.minecraft.*)
+                //    BEFORE registering tx264 to prevent re-entrant LinkageError inside transform().
+                int targetCount264 = Mc264Hooks.targetClasses(ded).size();
+                ClassFileHooker.offlineResolver(ClassFileHooker.resolverFor(HostCoreAgent.class.getClassLoader()));
+                // 2. Register transformers BEFORE loading Mc264Adapter so JVM verification of Mc264Adapter
+                //    cannot load any net.minecraft.* target class (e.g. ClientboundCustomPayloadPacket) unpatched.
+                adapterTransformer = tx264;
+                inst.addTransformer(tx264, false);
+                registeredAdapterTx = tx264;
+                inst.addTransformer(transformer, false);
+                registeredCoreTx = transformer;
+                String osName = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+                boolean wantMetal = !ded && osName.contains("mac")
+                    && !"false".equalsIgnoreCase(System.getProperty("marrow.metal"))
+                    && (Boolean.getBoolean("marrow.metal") || System.getProperty("marrow.metal.dylib") != null);
+                if (wantMetal) {
+                    try {
+                        Class<?> mba = Class.forName("com.marrow.mc264.metal.MetalBackendAgent");
+                        mba.getMethod("premain", String.class, Instrumentation.class).invoke(null, null, inst);
+                        diag264.info("MC264_METAL_READY", "Registered native MetalBackendAgent (no fallback)");
+                    } catch (ReflectiveOperationException e) {
+                        throw new IllegalStateException("Failed to register MetalBackendAgent on macOS", e);
+                    }
+                }
+                // 3. Now load and install Mc264Adapter.
                 Object ad264 = null;
                 try {
                     Class<?> adCls = Class.forName(
@@ -722,29 +752,11 @@ public final class HostCoreAgent {
                 } catch (ReflectiveOperationException e) {
                     throw new IllegalStateException("Failed to initialize Mc264Adapter", e);
                 }
-                String osName = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
-                boolean wantMetal = !ded && osName.contains("mac")
-                    && !"false".equalsIgnoreCase(System.getProperty("marrow.metal"))
-                    && (Boolean.getBoolean("marrow.metal") || System.getProperty("marrow.metal.dylib") != null);
-                if (wantMetal) {
-                    try {
-                        Class<?> mba = Class.forName("com.marrow.mc264.metal.MetalBackendAgent");
-                        mba.getMethod("premain", String.class, Instrumentation.class).invoke(null, null, inst);
-                        diag264.info("MC264_METAL_READY", "Registered native MetalBackendAgent (no fallback)");
-                    } catch (ReflectiveOperationException e) {
-                        throw new IllegalStateException("Failed to register MetalBackendAgent on macOS", e);
-                    }
-                }
-                adapterTransformer = tx264;
-                inst.addTransformer(tx264, false);
-                registeredAdapterTx = tx264;
-                inst.addTransformer(transformer, false);
-                registeredCoreTx = transformer;
                 adapter = ad264;
                 diag264.info(
                     "MC264_PLAN_READY",
                     "Registered 26.4.1 ClassFileHooker plan: classes="
-                        + Mc264Hooks.targetClasses(ded).size() + " server=" + ded
+                        + targetCount264 + " server=" + ded
                 );
             } else {
                 inst.addTransformer(transformer, false);

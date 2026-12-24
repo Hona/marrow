@@ -1025,6 +1025,25 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    private void syncViewport(Minecraft mc) {
+        if (mc == null) return;
+        Window win = mc.getWindow();
+        if (win == null) return;
+        int fbW = win.getWidth();
+        int fbH = win.getHeight();
+        int winW = win.getScreenWidth();
+        int winH = win.getScreenHeight();
+        int gs = Math.max(1, win.getGuiScale());
+        if (fbW > 0 && fbH > 0) {
+            runtime.inputNormalizer().updateGlfwViewport(fbW, fbH, winW > 0 ? winW : fbW, winH > 0 ? winH : fbH, gs);
+        }
+        if (fbW != lastFbWidth || fbH != lastFbHeight) {
+            lastFbWidth = fbW;
+            lastFbHeight = fbH;
+            runtime.onResize(mc, fbW, fbH);
+        }
+    }
+
     public static void onClientInit(Minecraft mc) {
         Mc264Adapter ad = active;
         if (ad == null) {
@@ -1032,6 +1051,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.client = mc;
         ad.runtime.setClientInstance(mc);
+        ad.syncViewport(mc);
+        ad.runtime.flushInputToHostFrame();
+        if (!ad.runtime.isInitialized() && ad.runtime.backend().isBound()) {
+            ad.runtime.init(0L);
+        }
     }
 
     public static void onClientTick(Minecraft mc) {
@@ -1043,16 +1067,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (mc.level != null) {
             ad.runtime.setClientDimension(dimensionId(mc.level));
         }
-        Window win = mc.getWindow();
-        if (win != null) {
-            int w = win.getWidth();
-            int h = win.getHeight();
-            if (w != ad.lastFbWidth || h != ad.lastFbHeight) {
-                ad.lastFbWidth = w;
-                ad.lastFbHeight = h;
-                ad.runtime.onResize(mc, w, h);
-            }
-        }
+        ad.syncViewport(mc);
         ad.syncScreenOpenFlag(mc);
         OffHeapRegion frame = ad.runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
@@ -1098,6 +1113,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public static void onFrameBegin() {
         Mc264Adapter ad = active;
         if (ad != null) {
+            ad.syncViewport(ad.client);
             ad.worldBridge.syncCamera(ad.client, ad.runtime.renderFrameSync());
             ad.runtime.onFrameBegin(ad.client);
         }
@@ -1128,10 +1144,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    public static void onGuiExtract(Gui gui, boolean renderLevel, boolean hideGui) {
+    /**
+     * Tail hook on {@code Gui.extractRenderState(DeltaTracker, boolean renderLevel, boolean renderGui)}.
+     * Note: in {@code 26.4.1} the third argument is {@code renderGui} (screens/toasts enabled), not {@code hideGui};
+     * F1 HUD hiding is checked via {@code gui.hud.isHidden()}.
+     */
+    public static void onGuiExtract(Gui gui, boolean renderLevel, boolean renderGui) {
         Mc264Adapter ad = active;
-        if (ad != null && !hideGui) {
+        boolean hudHidden = gui != null && gui.hud != null && gui.hud.isHidden();
+        if (ad != null && (renderLevel || renderGui) && (!hudHidden || ad.marrowScreenOpen)) {
             Minecraft mc = ad.client;
+            ad.syncViewport(mc);
+            ad.runtime.flushInputToHostFrame();
             float pt = (mc != null && mc.getDeltaTracker() != null)
                 ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)
                 : 0.0f;
@@ -1190,6 +1214,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null) {
             return;
         }
+        ad.runtime.inputNormalizer().updateGlfwMouse(x, y);
         com.marrow.hostcore.OffHeapRegion frame = ad.runtime.hostFrame();
         if (frame != null) {
             frame.putFloat(HostAbi.HF_MOUSE_X, (float) x);

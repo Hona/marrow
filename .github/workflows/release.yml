@@ -304,6 +304,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & $bloodBin --no-color --db $db build runtime --cdylib --opt=2 -o (Join-Path $pkg "lib/$($env:LIB_NAME)")
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($IsMacOS) {
+            & clang -O2 -fobjc-arc -Wall -Wextra -Wshadow -Werror -dynamiclib packages/engine/sys/c/metal_dispatch.m -framework Metal -framework QuartzCore -framework Foundation -o (Join-Path $pkg "lib/libmarrow_metal.dylib")
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
           if (-not $IsWindows) { & chmod +x (Join-Path $pkg "bin/$($env:CLI_NAME)") }
           & (Join-Path $pkg "bin/$($env:CLI_NAME)") --version
 

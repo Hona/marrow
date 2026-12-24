@@ -595,6 +595,7 @@ public final class HostCoreRuntime {
     private String publishedDiagJson = "[]";
     private volatile long serverTickCount;
     private volatile long frameCount;
+    private long lastFrameBeginNs;
     private volatile int lastOutFlags;
 
     private volatile WorldEventGate.DefIdResolver blockDefIdResolver;
@@ -2855,10 +2856,16 @@ public final class HostCoreRuntime {
         flushPendingOldLightingChunkRebuild(mc);
         inputNormalizer.beginFrame();
         long nowFrameNs = System.nanoTime();
+        long prevNs = lastFrameBeginNs;
+        lastFrameBeginNs = nowFrameNs;
+        float dtSec = (prevNs != 0L && nowFrameNs > prevNs)
+            ? Math.min(1.0f, (float) ((nowFrameNs - prevNs) * 1.0e-9))
+            : 0.0f;
         long frameIdx = frameCount + 1L;
         frameCount = frameIdx;
         hostFrame.putLong(HostAbi.HF_FRAME_INDEX, frameIdx);
         hostFrame.putLong(HostAbi.HF_WALL_TIME_NS, nowFrameNs - startNs);
+        hostFrame.putFloat(HostAbi.HF_DT_SEC, dtSec);
         flushInputToHostFrame();
         flushRenderToHostFrame();
         int out = dispatchClientHookWithDimension(HostAbi.HOOK_FRAME_BEGIN);

@@ -4015,6 +4015,15 @@ priv fn maybe_init_gl(mut core: RuntimeCore, final_attempt: bool) needs { gl_api
     if core.mc_version == wire.MC_26_4_1
         || wire.get_u32_le(core.frame.bytes, wire.HF_MC_VERSION_ID) == wire.MC_26_4_1
     {
+        let uh264: u64 = ui_handle()
+        if core.mc_font_ascii_rgba.len() > 0u64 && uh264 != 0u64 {
+            let ctx_chk: ui.UiContext = std.hot.box_take<ui.UiContext>(uh264)
+            let need_reload: bool = !ctx_chk.mc_font_loaded
+            std.hot.box_put<ui.UiContext>(uh264, move ctx_chk)
+            if need_reload {
+                apply_pending_mc_fonts(core)
+            }
+        }
         return
     }
     // Allow core.gl_loader == 0 so gpu.init_gpu delegates to msys_gl_init's platform
