@@ -364,6 +364,7 @@ public final class MetalBackend implements GpuBackend {
         @Override public void popDebugGroup() {}
         @Override public void setPipeline(BackendRenderPipeline pipe) { mtl.setPipeline(((MetalRenderPipeline) pipe).id); }
         @Override public void setUniform(int slot, Object value) {
+            if (value == null) return;
             if (value instanceof GpuBufferSlice sl) {
                 mtl.setUniformBuffer(slot, ((MetalBuffer) sl.buffer()).id, sl.offset(), sl.length());
             } else if (value instanceof MetalBuffer mb) {
@@ -379,7 +380,7 @@ public final class MetalBackend implements GpuBackend {
         @Override public void enableScissor(int x, int y, int w, int h) { mtl.enableScissor(x, y, w, h); }
         @Override public void disableScissor() { mtl.disableScissor(); }
         @Override public void setVertexBuffer(int slot, GpuBufferSlice sl) {
-            mtl.setVertexBuffer(slot, ((MetalBuffer) sl.buffer()).id, sl.offset(), sl.length());
+            mtl.setVertexBuffer(MetalNative.VBO_SLOT_BASE + slot, ((MetalBuffer) sl.buffer()).id, sl.offset(), sl.length());
         }
         @Override public void setIndexBuffer(GpuBuffer buf, IndexType ty) {
             mtl.setIndexBuffer(((MetalBuffer) buf).id, ty == IndexType.SHORT ? 0 : 1);
@@ -488,7 +489,7 @@ public final class MetalBackend implements GpuBackend {
         @Override public void writeToTexture(GpuTexture tex, ByteBuffer data, int mip, int layer, int x, int y, int w, int h) {
             mtl.writeTexture(((MetalTexture) tex).id, mip, layer, x, y, w, h, data);
         }
-        @Override public void copyBufferToTexture(GpuBufferSlice src, int rowLen, int imgH, int skipPx, int skipRows, GpuTexture dst, int mip, int layer, int x, int y, int w, int h) {
+        @Override public void copyBufferToTexture(GpuBufferSlice src, int skipPx, int skipRows, int rowLen, int imgH, GpuTexture dst, int x, int y, int w, int h, int mip, int layer) {
             int bpp = dst.getFormat().blockSize();
             int rowBytes = (rowLen > 0 ? rowLen : w) * bpp;
             long off = src.offset() + (long) skipRows * rowBytes + (long) skipPx * bpp;
@@ -600,13 +601,51 @@ public final class MetalBackend implements GpuBackend {
                 case DEBUG_LINE_STRIP -> 3;
                 case POINTS -> 4;
             };
-            long pid = mtl.compilePipeline(
-                vlib, flib, vm.entryPoint(), fm.entryPoint(),
-                MetalNative.mapFormat(cFmt), MetalNative.mapFormat(dFmt),
-                topo, ci.polygonMode() == PolygonMode.WIREFRAME, ci.cull(),
-                dFmt != null && ds != null, dFmt != null && ds != null && ds.writeDepth(), (dFmt != null && ds != null) ? ds.depthTest().ordinal() : 0,
-                ct.blendFunction().isPresent(), ct.writeMask(), ci.pushConstantsSize()
-            );
+            long pid;
+            try (Arena arena = Arena.ofConfined()) {
+                var vbList = ci.vertexBuffers();
+                var vaList = ci.attribBindings();
+                MemorySegment vbs = vbList.isEmpty() ? MemorySegment.NULL : arena.allocate(12L * vbList.size(), 4);
+                for (int i = 0; i < vbList.size(); i++) {
+                    var vb = vbList.get(i);
+                    long o = 12L * i;
+                    vbs.set(ValueLayout.JAVA_INT, o, MetalNative.VBO_SLOT_BASE + vb.bufferSlot());
+                    vbs.set(ValueLayout.JAVA_INT, o + 4, vb.stride());
+                    vbs.set(ValueLayout.JAVA_INT, o + 8, vb.stepRate());
+                }
+                MemorySegment vas = vaList.isEmpty() ? MemorySegment.NULL : arena.allocate(16L * vaList.size(), 4);
+                for (int i = 0; i < vaList.size(); i++) {
+                    var va = vaList.get(i);
+                    int vf = MetalNative.mapVertexFormat(va.format());
+                    if (vf == 0) throw new UnsupportedOperationException("Unsupported Metal vertex format " + va.format() + " in " + ci.name());
+                    long o = 16L * i;
+                    vas.set(ValueLayout.JAVA_INT, o, va.location());
+                    vas.set(ValueLayout.JAVA_INT, o + 4, MetalNative.VBO_SLOT_BASE + va.bufferSlot());
+                    vas.set(ValueLayout.JAVA_INT, o + 8, va.offset());
+                    vas.set(ValueLayout.JAVA_INT, o + 12, vf);
+                }
+                MemorySegment bl = arena.allocate(32, 4);
+                bl.fill((byte) 0);
+                bl.set(ValueLayout.JAVA_INT, 28, ct.writeMask());
+                if (ct.blendFunction().isPresent()) {
+                    var bf = ct.blendFunction().get();
+                    bl.set(ValueLayout.JAVA_INT, 0, 1);
+                    bl.set(ValueLayout.JAVA_INT, 4, bf.color().sourceFactor().ordinal());
+                    bl.set(ValueLayout.JAVA_INT, 8, bf.color().destFactor().ordinal());
+                    bl.set(ValueLayout.JAVA_INT, 12, bf.color().op().ordinal());
+                    bl.set(ValueLayout.JAVA_INT, 16, bf.alpha().sourceFactor().ordinal());
+                    bl.set(ValueLayout.JAVA_INT, 20, bf.alpha().destFactor().ordinal());
+                    bl.set(ValueLayout.JAVA_INT, 24, bf.alpha().op().ordinal());
+                }
+                pid = mtl.compilePipelineEx(
+                    vlib, flib, vm.entryPoint(), fm.entryPoint(),
+                    MetalNative.mapFormat(cFmt), MetalNative.mapFormat(dFmt),
+                    topo, ci.polygonMode() == PolygonMode.WIREFRAME, ci.cull(),
+                    dFmt != null && ds != null, dFmt != null && ds != null && ds.writeDepth(),
+                    (dFmt != null && ds != null) ? ds.depthTest().ordinal() : 0,
+                    ci.pushConstantsSize(), vbs, vbList.size(), vas, vaList.size(), bl
+                );
+            }
             MetalRenderPipeline pipe = new MetalRenderPipeline(mtl, pid, vlib, flib);
             return () -> pipe;
         }

@@ -33,7 +33,8 @@ public final class MetalNative {
     private final MethodHandle createBuf, destroyBuf, writeBuf, readBuf, copyBuf, bufContents;
     private final MethodHandle createTex, destroyTex, createView, destroyView, writeTex, readTex, createSamp, destroySamp;
     private final MethodHandle clearColor, clearDepth, copyTexToBuf, copyBufToTex, copyTexToTex;
-    private final MethodHandle createLib, destroyLib, compilePipe, destroyPipe;
+    public static final int VBO_SLOT_BASE = 16;
+    private final MethodHandle createLib, destroyLib, compilePipe, compilePipeEx, destroyPipe;
     private final MethodHandle beginPass, endPass, setPipe, setUbo, setTex, pushConst, setVp, enScissor, disScissor;
     private final MethodHandle setVbo, setIbo, draw, drawIdx, drawInd, drawIdxInd;
     private final MethodHandle submit, createFence, waitFence, destroyFence, cfgLayer, presentLayer, replayMrhi;
@@ -75,6 +76,7 @@ public final class MetalNative {
         createLib = fn(lk, sym, "msys_mtl_create_msl_library", FunctionDescriptor.of(I32, PTR, I64, PTR));
         destroyLib = fn(lk, sym, "msys_mtl_destroy_library", FunctionDescriptor.of(I32, I64));
         compilePipe = fn(lk, sym, "msys_mtl_compile_pipeline", FunctionDescriptor.of(I32, PTR, PTR));
+        compilePipeEx = fn(lk, sym, "msys_mtl_compile_pipeline_ex", FunctionDescriptor.of(I32, PTR, PTR, I32, PTR, I32, PTR, PTR));
         destroyPipe = fn(lk, sym, "msys_mtl_destroy_pipeline", FunctionDescriptor.of(I32, I64));
 
         beginPass = fn(lk, sym, "msys_mtl_begin_render_pass", FunctionDescriptor.of(I32, PTR, PTR, I32));
@@ -281,6 +283,85 @@ public final class MetalNative {
             d.set(I64, 72, fragLib);
             MemorySegment out = a.allocate(I64);
             check((int) compilePipe.invokeExact(d, out), "compile_pipeline");
+            return out.get(I64, 0);
+        } catch (Throwable t) { throw wrap(t); }
+    }
+    /** Maps a Renderpearl {@link GpuFormat} to {@code MsysMtlVertexFormat} (0 when unsupported). */
+    public static int mapVertexFormat(GpuFormat fmt) {
+        if (fmt == null) return 0;
+        return switch (fmt) {
+            case R32_FLOAT -> 1;
+            case RG32_FLOAT -> 2;
+            case RGB32_FLOAT -> 3;
+            case RGBA32_FLOAT -> 4;
+            case RG8_UNORM -> 5;
+            case RGBA8_UNORM -> 6;
+            case RGBA8_SNORM -> 7;
+            case RG8_UINT -> 8;
+            case RGBA8_UINT -> 9;
+            case RGBA8_SINT -> 10;
+            case RG16_SINT -> 11;
+            case RG16_UINT -> 12;
+            case RG16_SNORM -> 13;
+            case RG16_UNORM -> 14;
+            case RGBA16_SINT -> 15;
+            case RGBA16_UINT -> 16;
+            case R32_SINT -> 17;
+            case R32_UINT -> 18;
+            case RG32_SINT -> 19;
+            case RG32_UINT -> 20;
+            case RGBA32_SINT -> 21;
+            case RGBA32_UINT -> 22;
+            case RG16_FLOAT -> 23;
+            case RGBA16_FLOAT -> 24;
+            case RGB8_SNORM -> 25;
+            case RGB8_UNORM -> 26;
+            case R8_UINT -> 27;
+            case R8_UNORM -> 28;
+            case R8_SNORM -> 29;
+            case R16_UINT -> 30;
+            case R16_SINT -> 31;
+            case RGB32_SINT -> 32;
+            case RGB32_UINT -> 33;
+            case RGB16_SINT -> 34;
+            case RGB16_UINT -> 35;
+            case RGB16_SNORM -> 36;
+            case RGB16_UNORM -> 37;
+            case RGBA16_SNORM -> 38;
+            case RGBA16_UNORM -> 39;
+            case R8_SINT -> 40;
+            case RG8_SINT -> 41;
+            case RG8_SNORM -> 42;
+            case RGB8_SINT -> 43;
+            case RGB8_UINT -> 44;
+            case R16_FLOAT -> 45;
+            case RGB16_FLOAT -> 46;
+            case RGB10A2_UNORM -> 47;
+            case R16_SNORM -> 48;
+            case R16_UNORM -> 49;
+            default -> 0;
+        };
+    }
+
+    public long compilePipelineEx(
+        long vertLib, long fragLib, String vertEntry, String fragEntry,
+        int colorFmt, int depthFmt, int topo, boolean wireframe, boolean cullBack,
+        boolean depthTest, boolean depthWrite, int depthCmp, int pushConstBytes,
+        MemorySegment vbs, int vbCount, MemorySegment vas, int vaCount, MemorySegment blend
+    ) {
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment ve = a.allocateFrom(vertEntry);
+            MemorySegment fe = a.allocateFrom(fragEntry);
+            MemorySegment d = a.allocate(80, 8);
+            d.fill((byte) 0);
+            d.set(I64, 0, vertLib); d.set(PTR, 8, ve); d.set(PTR, 16, fe);
+            d.set(I32, 24, colorFmt); d.set(I32, 28, depthFmt); d.set(I32, 32, topo);
+            d.set(I32, 36, wireframe ? 1 : 0); d.set(I32, 40, cullBack ? 1 : 0);
+            d.set(I32, 44, depthTest ? 1 : 0); d.set(I32, 48, depthWrite ? 1 : 0);
+            d.set(I32, 52, depthCmp); d.set(I32, 56, 0); d.set(I32, 60, 0xF);
+            d.set(I32, 64, pushConstBytes); d.set(I64, 72, fragLib);
+            MemorySegment out = a.allocate(I64);
+            check((int) compilePipeEx.invokeExact(d, vbs, vbCount, vas, vaCount, blend, out), "compile_pipeline_ex");
             return out.get(I64, 0);
         } catch (Throwable t) { throw wrap(t); }
     }

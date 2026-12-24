@@ -57,6 +57,7 @@ extern "C" {
 #define MSYS_MTL_FEAT_PERSISTENT_MAP   (1u << 8)
 
 // Reserved Metal buffer index for push constants (up to 128 bytes via set*Bytes).
+#define MSYS_MTL_VBO_SLOT_BASE   16u
 #define MSYS_MTL_PUSH_CONST_SLOT 30u
 #define MSYS_MTL_MAX_PUSH_CONST  128u
 #define MSYS_MTL_MAX_COLOR_ATTS  8u
@@ -180,6 +181,89 @@ int32_t msys_mtl_copy_texture_to_texture(uint64_t src_id, uint64_t dst_id, uint3
 int32_t msys_mtl_create_msl_library(const char *msl_utf8, uint64_t len, uint64_t *out_id);
 int32_t msys_mtl_destroy_library(uint64_t id);
 int32_t msys_mtl_compile_pipeline(const MsysMtlPipelineDesc *desc, uint64_t *out_id);
+typedef enum MsysMtlVertexFormat {
+    MSYS_MTL_VF_INVALID = 0,
+    MSYS_MTL_VF_FLOAT = 1,
+    MSYS_MTL_VF_FLOAT2 = 2,
+    MSYS_MTL_VF_FLOAT3 = 3,
+    MSYS_MTL_VF_FLOAT4 = 4,
+    MSYS_MTL_VF_UCHAR2_NORM = 5,
+    MSYS_MTL_VF_UCHAR4_NORM = 6,
+    MSYS_MTL_VF_CHAR4_NORM = 7,
+    MSYS_MTL_VF_UCHAR2 = 8,
+    MSYS_MTL_VF_UCHAR4 = 9,
+    MSYS_MTL_VF_CHAR4 = 10,
+    MSYS_MTL_VF_SHORT2 = 11,
+    MSYS_MTL_VF_USHORT2 = 12,
+    MSYS_MTL_VF_SHORT2_NORM = 13,
+    MSYS_MTL_VF_USHORT2_NORM = 14,
+    MSYS_MTL_VF_SHORT4 = 15,
+    MSYS_MTL_VF_USHORT4 = 16,
+    MSYS_MTL_VF_INT = 17,
+    MSYS_MTL_VF_UINT = 18,
+    MSYS_MTL_VF_INT2 = 19,
+    MSYS_MTL_VF_UINT2 = 20,
+    MSYS_MTL_VF_INT4 = 21,
+    MSYS_MTL_VF_UINT4 = 22,
+    MSYS_MTL_VF_HALF2 = 23,
+    MSYS_MTL_VF_HALF4 = 24,
+    MSYS_MTL_VF_CHAR3_NORM = 25,
+    MSYS_MTL_VF_UCHAR3_NORM = 26,
+    MSYS_MTL_VF_UCHAR = 27,
+    MSYS_MTL_VF_UCHAR_NORM = 28,
+    MSYS_MTL_VF_CHAR_NORM = 29,
+    MSYS_MTL_VF_USHORT = 30,
+    MSYS_MTL_VF_SHORT = 31,
+    MSYS_MTL_VF_INT3 = 32,
+    MSYS_MTL_VF_UINT3 = 33,
+    MSYS_MTL_VF_SHORT3 = 34,
+    MSYS_MTL_VF_USHORT3 = 35,
+    MSYS_MTL_VF_SHORT3_NORM = 36,
+    MSYS_MTL_VF_USHORT3_NORM = 37,
+    MSYS_MTL_VF_SHORT4_NORM = 38,
+    MSYS_MTL_VF_USHORT4_NORM = 39,
+    MSYS_MTL_VF_CHAR = 40,
+    MSYS_MTL_VF_CHAR2 = 41,
+    MSYS_MTL_VF_CHAR2_NORM = 42,
+    MSYS_MTL_VF_CHAR3 = 43,
+    MSYS_MTL_VF_UCHAR3 = 44,
+    MSYS_MTL_VF_HALF = 45,
+    MSYS_MTL_VF_HALF3 = 46,
+    MSYS_MTL_VF_UINT1010102_NORM = 47,
+    MSYS_MTL_VF_SHORT_NORM = 48,
+    MSYS_MTL_VF_USHORT_NORM = 49
+} MsysMtlVertexFormat;
+
+typedef struct MsysMtlVertexBuf {
+    uint32_t slot;
+    uint32_t stride;
+    uint32_t step_rate;  // 0 = per-vertex, >=1 = per-instance
+} MsysMtlVertexBuf;
+
+typedef struct MsysMtlVertexAttr {
+    uint32_t location;
+    uint32_t buffer_slot;
+    uint32_t offset;
+    uint32_t format;      // MsysMtlVertexFormat
+} MsysMtlVertexAttr;
+
+typedef struct MsysMtlBlendDesc {
+    uint32_t enabled;
+    uint32_t src_rgb;     // Renderpearl BlendFactor ordinal (0..14)
+    uint32_t dst_rgb;
+    uint32_t op_rgb;      // Renderpearl BlendOp ordinal (0..4)
+    uint32_t src_alpha;
+    uint32_t dst_alpha;
+    uint32_t op_alpha;
+    uint32_t write_mask;
+} MsysMtlBlendDesc;
+
+int32_t msys_mtl_compile_pipeline_ex(
+    const MsysMtlPipelineDesc *desc,
+    const MsysMtlVertexBuf *vbs, uint32_t vb_count,
+    const MsysMtlVertexAttr *vas, uint32_t va_count,
+    const MsysMtlBlendDesc *blend,
+    uint64_t *out_id);
 int32_t msys_mtl_destroy_pipeline(uint64_t id);
 
 // Render pass recording.

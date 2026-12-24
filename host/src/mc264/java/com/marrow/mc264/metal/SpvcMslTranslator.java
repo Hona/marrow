@@ -11,6 +11,7 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.util.spvc.Spv;
 import org.lwjgl.util.spvc.Spvc;
+import org.lwjgl.util.spvc.SpvcMslResourceBinding;
 
 /**
  * Translates Renderpearl {@link SpvModule} SPIR-V bytecode into Metal Shading Language (MSL 3.0)
@@ -70,13 +71,26 @@ public final class SpvcMslTranslator {
                 "set MSL version", label);
             check(ctx, Spvc.spvc_compiler_options_set_bool(opts, Spvc.SPVC_COMPILER_OPTION_MSL_ENABLE_DECORATION_BINDING, true),
                 "set MSL decoration binding", label);
+            check(ctx, Spvc.spvc_compiler_options_set_bool(opts, Spvc.SPVC_COMPILER_OPTION_MSL_TEXTURE_BUFFER_NATIVE, true),
+                "set MSL native texture buffer", label);
+            if (stage == ShaderType.VERTEX) {
+                check(ctx, Spvc.spvc_compiler_options_set_bool(opts, Spvc.SPVC_COMPILER_OPTION_FLIP_VERTEX_Y, true),
+                    "set flip vertex Y", label);
+            }
             check(ctx, Spvc.spvc_compiler_install_compiler_options(comp, opts), "install compiler options", label);
+
+            int execModel = stage == ShaderType.VERTEX ? Spv.SpvExecutionModelVertex : Spv.SpvExecutionModelFragment;
+            SpvcMslResourceBinding pcBind = SpvcMslResourceBinding.calloc(stack);
+            Spvc.spvc_msl_resource_binding_init(pcBind);
+            pcBind.stage(execModel)
+                .desc_set(Spvc.SPVC_MSL_PUSH_CONSTANT_DESC_SET)
+                .binding(Spvc.SPVC_MSL_PUSH_CONSTANT_BINDING)
+                .msl_buffer(30);
+            check(ctx, Spvc.spvc_compiler_msl_add_resource_binding(comp, pcBind), "bind push constants to slot 30", label);
 
             PointerBuffer pMsl = stack.mallocPointer(1);
             check(ctx, Spvc.spvc_compiler_compile(comp, pMsl), "spvc_compiler_compile", label);
             String msl = pMsl.getStringUTF8(0);
-
-            int execModel = stage == ShaderType.VERTEX ? Spv.SpvExecutionModelVertex : Spv.SpvExecutionModelFragment;
             String cleansed = Spvc.spvc_compiler_get_cleansed_entry_point_name(comp, entryPoint, execModel);
             if (cleansed == null || cleansed.isEmpty()) {
                 cleansed = "main".equals(entryPoint) ? "main0" : entryPoint;
