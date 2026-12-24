@@ -942,95 +942,542 @@ priv fn fuse_json_push_timings(mut jb: std.bytes.Bytes, t: FuseTimings) {
 // Tests (#164 & #165)
 // ---------------------------------------------------------------------------
 
+priv fn fuse_cache_test_write_exe(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let parent: str = pparent(path)
+    if parent.len() > 0u64 && !fs_mkdir_all(parent) {
+        return false
+    }
+    fs_remove_quiet(path)
+    let raw: [u8] = text
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(path),
+            std.sys.OpenHow.CreateNew,
+            493u32,
+        )?
+        let werr: bool = try {
+            std.sys.Fs.write_all(fd, raw)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        std.sys.Fs.close(move fd)?
+        !werr
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn fuse_cache_test_path_eq(a: str, b: str) -> bool {
+    if a.len() == 0u64 || b.len() == 0u64 {
+        return false
+    }
+    let ci: bool = is_win()
+    parity_link_key(a, ci) == parity_link_key(b, ci)
+}
+
+priv layer FuseCacheFaultFs(
+    fail_read: str,
+    fail_list: str,
+    fail_rename_to: str,
+    neg_mtime_dir: str,
+    fail_stat_follow: str,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if fuse_cache_test_path_eq(path, fail_read) {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.read(path)?
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if fuse_cache_test_path_eq(dir, fail_list) {
+            fail std.sys.io(std.sys.IoKind.Denied, dir)
+        }
+        std.sys.Fs.list(dir)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        if fuse_cache_test_path_eq(path, neg_mtime_dir) {
+            return std.sys.Stat {
+                kind: st.kind,
+                len: st.len,
+                modified: std.time.Timestamp { ns: -5000i64 },
+                inode: st.inode,
+                inode_hi: st.inode_hi,
+                mode: st.mode,
+                dev: st.dev,
+                changed: st.changed,
+            }
+        }
+        st
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if fuse_cache_test_path_eq(to, fail_rename_to) {
+            fail std.sys.io(std.sys.IoKind.Denied, to)
+        }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path, how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let shown: str = path.display_safe()
+        if fuse_cache_test_path_eq(shown, fail_stat_follow) {
+            fail std.sys.io(std.sys.IoKind.NotFound, shown)
+        }
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let shown: str = to.display_safe()
+        if fuse_cache_test_path_eq(shown, fail_rename_to) {
+            fail std.sys.io(std.sys.IoKind.Denied, shown)
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
 test "cli_fuse_content_hash_cache_keys_artifacts_and_lru" {
     provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
-        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-cache-${std.sys.Clock.now()}")
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-cache-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
         defer fs_remove_tree_quiet(base)
+        let bin_dir: str = pjoin(base, "bin")
+        let fake_blood_name: str = if is_win() { "blood.exe" } else { "blood" }
+        let fake_blood: str = pjoin(bin_dir, fake_blood_name)
+        let fake_cc_name: str = if is_win() { "marrow-fake-cc.exe" } else { "marrow-fake-cc" }
+        let fake_cc: str = pjoin(bin_dir, fake_cc_name)
+        assert fuse_cache_test_write_exe(fake_blood, "fake-blood-v1")
+        assert fuse_cache_test_write_exe(fake_cc, "fake-cc-v1")
+        let abs_bin_dir: str = resolve_abs_path(bin_dir)
+        let abs_fake_blood: str = resolve_abs_path(fake_blood)
+
         let stage: str = pjoin(base, "stage")
         assert fs_mkdir_all(pjoin(stage, "mods/demo/tables/data"))
+        assert fs_mkdir_all(pjoin(stage, "mods/demo/codec"))
         assert fs_mkdir_all(pjoin(stage, "sdk/packages/x/target"))
+        assert fs_write_text(pjoin(stage, "workspace.blood"), "Workspace { members: [\"mods/demo\"] }\n")
         assert fs_write_text(pjoin(stage, "mods/demo/lib.blood"), "namespace demo\n")
         assert fs_write_text(pjoin(stage, "mods/demo/package.blood"), "Package { name: \"demo\" }\n")
+        assert fs_write_text(pjoin(stage, "mods/demo/marrow.blood"), "Mod { id: \"demo\" }\n")
+        assert fs_write_text(pjoin(stage, "mods/demo/codec/package.blood"), "Package { name: \"demo_codec\" }\n")
+        assert fs_write_text(pjoin(stage, "mods/demo/codec/lib.blood"), "namespace demo_codec\n")
         assert fs_write_text(pjoin(stage, "mods/demo/tables/data/rows.blood"), "namespace demo\n// row\n")
         assert fs_write_text(pjoin(stage, "mods/demo/data/tables.blood"), "namespace demo\n// data blood\n")
         assert fs_write_text(pjoin(stage, "mods/demo/assets/script.blood"), "namespace demo\n// asset blood\n")
         assert fs_write_text(pjoin(stage, "sdk/packages/x/target/y.blood"), "namespace x\n")
         assert fs_write_text(pjoin(stage, "fused_pack/c/bmod_tramp.c"), "int x(void) { return 0; }\n")
+        assert fs_write_text(pjoin(stage, "fused_pack/c/bmod_tramp.h"), "#define X 0\n")
+        assert fs_write_text(pjoin(stage, "marrow_content_exporter/content_exporter.blood"), "namespace marrow_content_exporter\n")
         assert fuse_stage_skip_mod_rel("assets/demo/a.json")
         assert fuse_stage_skip_mod_rel("data/demo/r.json")
         assert !fuse_stage_skip_mod_rel("data/tables.blood")
         assert !fuse_stage_skip_mod_rel("assets/demo/script.blood")
         assert !fuse_stage_skip_mod_rel("tables/data/rows.blood")
 
-        let args: Vec<str> = ["--db", "/tmp/one", "build", "fused_pack", "--cdylib", "--rt-prefix", "bmod", "--release", "-o", "/tmp/out.dll"]
-        let args_other_paths: Vec<str> = ["--db", "/tmp/two", "build", "fused_pack", "--cdylib", "--rt-prefix", "bmod", "--release", "-o", "/tmp/other.dll"]
-        let k0: str = fuse_cache_key(stage, "compile", "26.4.1", args)
-        assert k0.len() == 64u64
-        assert fuse_cache_key(stage, "compile", "26.4.1", args_other_paths) == k0
-        assert fuse_cache_key(stage, "compile", "26.4.2", args) != k0
-        let args_dev: Vec<str> = ["--db", "/tmp/one", "build", "fused_pack", "--cdylib", "--rt-prefix", "bmod", "--dev", "-o", "/tmp/out.dll"]
-        assert fuse_cache_key(stage, "compile", "26.4.1", args_dev) != k0
-        assert fuse_cache_key(stage, "export", "26.4.1", args) != k0
-        assert fs_write_text(pjoin(stage, "mods/demo/tables/data/rows.blood"), "namespace demo\n// row2\n")
-        let k1: str = fuse_cache_key(stage, "compile", "26.4.1", args)
-        assert k1 != k0
-        assert fs_write_text(pjoin(stage, "sdk/packages/x/target/y.blood"), "namespace x\n// edit\n")
-        let k2: str = fuse_cache_key(stage, "compile", "26.4.1", args)
-        assert k2 != k1
-        assert fs_write_text(pjoin(stage, "fused_pack/c/bmod_tramp.c"), "int x(void) { return 1; }\n")
-        let k3: str = fuse_cache_key(stage, "compile", "26.4.1", args)
-        assert k3 != k2
-        assert fs_write_text(pjoin(stage, "mods/demo/data/extra.blood"), "namespace demo\n// extra\n")
-        let k4: str = fuse_cache_key(stage, "compile", "26.4.1", args)
-        assert k4 != k3
-        assert fs_write_text(pjoin(stage, "mods/demo/data/tables.blood"), "namespace demo\n// data blood edit\n")
-        let k5: str = fuse_cache_key(stage, "compile", "26.4.1", args)
-        assert k5 != k4
-        assert fs_write_text(pjoin(stage, "mods/demo/assets/script.blood"), "namespace demo\n// asset blood edit\n")
-        assert fuse_cache_key(stage, "compile", "26.4.1", args) != k5
-        let gone_rels: Vec<str> = ["mods/demo/package.blood", "mods/demo/gone.blood"]
-        assert fuse_cache_workspace_digest_from_rels(stage, gone_rels) == ""
-        let real_rels: Vec<str> = ["mods/demo/package.blood"]
-        assert fuse_cache_workspace_digest_from_rels(stage, real_rels).len() == 64u64
-        assert fuse_cache_key_from_digest("", "compile", "26.4.1", args) == ""
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MARROW_BLOOD", abs_fake_blood.clone())
+            std.sys.Env.Test.set("PATH", abs_bin_dir.clone())
+            if is_win() {
+                std.sys.Env.Test.set("PATHEXT", ".EXE;.COM")
+            }
 
-        let root: str = pjoin(base, "cache")
-        let data: Vec<u8> = Vec.filled<u8>(100u64, 7u8)
-        assert !fuse_cache_store_blob("", k0, "bmod.", data.view_of())
-        assert fuse_cache_store_blob(root, k0, "bmod.", data.view_of())
-        match fuse_cache_read_blob(root, k0, "bmod.") {
-            .Some(got) => assert got.len() == 100u64 && got[0u64] == 7u8,
-            .None => assert false,
+            let args: Vec<str> = ["--db", "/tmp/one", "build", "fused_pack", "--cdylib", "--rt-prefix", "bmod", "--release", "-o", "/tmp/out.dll"]
+            let args_other_paths: Vec<str> = ["--db=/tmp/two", "build", "fused_pack", "--cdylib", "--rt-prefix", "bmod", "--release", "-o=/tmp/other.dll"]
+            let k0: str = fuse_cache_key(stage, "compile", "26.4.1", false, args)
+            assert fuse_cache_is_valid_key(k0)
+            assert fuse_cache_key(stage, "compile", "26.4.1", false, args_other_paths) == k0
+            assert fuse_cache_key(stage, "compile", "26.4.2", false, args) != k0
+            assert fuse_cache_key(stage, "compile", "26.4.1", true, args) != k0
+            let args_dev: Vec<str> = ["--db", "/tmp/one", "build", "fused_pack", "--cdylib", "--rt-prefix", "bmod", "--dev", "-o", "/tmp/out.dll"]
+            assert fuse_cache_key(stage, "compile", "26.4.1", false, args_dev) != k0
+            assert fuse_cache_key(stage, "export", "26.4.1", false, args) != k0
+
+            // Bare tool names resolve through PATH and detect binary replacements.
+            let resolved_cc: str = fuse_cache_resolve_tool("marrow-fake-cc")
+            assert fuse_cache_test_path_eq(resolved_cc, resolve_abs_path(fake_cc))
+            let resolved_blood: str = fuse_cache_resolve_tool(fake_blood_name)
+            assert fuse_cache_test_path_eq(resolved_blood, abs_fake_blood)
+
+            // Build-affecting environment variables and unset-vs-empty-vs-sentinel framing.
+            let d0: str = fuse_cache_workspace_digest(stage)
+            assert fuse_cache_is_valid_key(d0)
+            std.sys.Env.Test.set("BLOOD_CC", "")
+            let k_cc_empty: str = fuse_cache_key_from_digest(d0, "compile", "26.4.1", false, args)
+            assert k_cc_empty != k0
+            std.sys.Env.Test.set("BLOOD_CC", "<unset>")
+            let k_cc_sent: str = fuse_cache_key_from_digest(d0, "compile", "26.4.1", false, args)
+            assert k_cc_sent != k0 && k_cc_sent != k_cc_empty
+            std.sys.Env.Test.set("BLOOD_CC", "marrow-fake-cc")
+            let k_cc_v1: str = fuse_cache_key_from_digest(d0, "compile", "26.4.1", false, args)
+            assert k_cc_v1 != k0
+            assert fuse_cache_test_write_exe(fake_cc, "fake-cc-v2-longer")
+            let k_cc_v2: str = fuse_cache_key_from_digest(d0, "compile", "26.4.1", false, args)
+            assert k_cc_v2 != k_cc_v1
+            std.sys.Env.Test.unset("BLOOD_CC")
+
+            let env_knobs: [str; 6] = ["CC", "CFLAGS", "LDFLAGS", "BLOOD_CPU", "BLOOD_STD_STORE", "PATH"]
+            let ei: u64 = 0u64
+            while ei < env_knobs.len() {
+                let knob: str = env_knobs[ei]
+                std.sys.Env.Test.set(knob, "custom-val-${ei}")
+                assert fuse_cache_key_from_digest(d0, "compile", "26.4.1", false, args) != k0
+                if knob == "PATH" {
+                    std.sys.Env.Test.set("PATH", abs_bin_dir.clone())
+                } else {
+                    std.sys.Env.Test.unset(knob)
+                }
+                ei += 1u64
+            }
+
+            // Blood binary change invalidates the key; missing blood binary fails closed.
+            assert fuse_cache_test_write_exe(fake_blood, "fake-blood-v2-longer")
+            let k_blood2: str = fuse_cache_key_from_digest(d0, "compile", "26.4.1", false, args)
+            assert k_blood2 != k0
+            provide { FuseCacheFaultFs("", "", "", "", abs_fake_blood.clone()) } {
+                assert fuse_cache_key_from_digest(d0, "compile", "26.4.1", false, args) == ""
+            }
+
+            // Every staged source, header, manifest, inner .Path dep, and generated file changes the key.
+            let edits: [(str, str); 10] = [
+                ("mods/demo/tables/data/rows.blood", "namespace demo\n// row2\n"),
+                ("sdk/packages/x/target/y.blood", "namespace x\n// edit\n"),
+                ("fused_pack/c/bmod_tramp.c", "int x(void) { return 1; }\n"),
+                ("fused_pack/c/bmod_tramp.h", "#define X 1\n"),
+                ("mods/demo/marrow.blood", "Mod { id: \"demo\", version: \"0.2.0\" }\n"),
+                ("mods/demo/codec/lib.blood", "namespace demo_codec\n// edit\n"),
+                ("marrow_content_exporter/content_exporter.blood", "namespace marrow_content_exporter\n// edit\n"),
+                ("workspace.blood", "Workspace { members: [\"mods/demo\", \"mods/demo/codec\"] }\n"),
+                ("mods/demo/data/tables.blood", "namespace demo\n// data blood edit\n"),
+                ("mods/demo/assets/script.blood", "namespace demo\n// asset blood edit\n"),
+            ]
+            let prev_k: str = k_blood2.clone()
+            let keys: Vec<str> = [k0.clone()]
+            let si: u64 = 0u64
+            while si < edits.len() {
+                let (erel, ebody): (str, str) = edits[si]
+                assert fs_write_text(pjoin(stage, erel), ebody)
+                let nk: str = fuse_cache_key(stage, "compile", "26.4.1", false, args)
+                assert fuse_cache_is_valid_key(nk) && nk != prev_k
+                keys.push(nk.clone())
+                prev_k = move nk
+                si += 1u64
+            }
+            let k1: str = keys[1u64].clone()
+            let k2: str = keys[2u64].clone()
+            let k3: str = keys[3u64].clone()
+
+            let gone_rels: Vec<str> = ["mods/demo/package.blood", "mods/demo/gone.blood"]
+            assert fuse_cache_workspace_digest_from_rels(stage, gone_rels) == ""
+            assert fuse_cache_workspace_digest_from_rels(stage, Vec.new<str>()) == ""
+            let real_rels: Vec<str> = ["mods/demo/package.blood"]
+            assert fuse_cache_is_valid_key(fuse_cache_workspace_digest_from_rels(stage, real_rels))
+            assert fuse_cache_key_from_digest("", "compile", "26.4.1", false, args) == ""
+            assert fuse_cache_key_from_digest("not-a-digest", "compile", "26.4.1", false, args) == ""
+            let upper64: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            assert fuse_cache_key_from_digest(upper64, "compile", "26.4.1", false, args) == ""
+
+            // Store/read round-trip, wall-clock touch, and clean atomic overwrite (no stray temp files).
+            let root: str = pjoin(base, "cache")
+            let data: Vec<u8> = Vec.filled<u8>(100u64, 7u8)
+            assert !fuse_cache_store_blob("", k0, "bmod.", data.view_of())
+            let wall_before: u64 = fuse_cache_clamp_ns(std.sys.Clock.wall().ns)
+            assert fuse_cache_store_blob(root, k0, "bmod.", data.view_of())
+            assert fuse_cache_store_blob(root, k0, "bmod.", data.view_of())
+            let wall_after: u64 = fuse_cache_clamp_ns(std.sys.Clock.wall().ns)
+            let entry: str = fuse_cache_entry_dir(root, k0)
+            let used0: u64 = fuse_cache_used_ns(entry)
+            assert used0 >= wall_before && used0 <= wall_after
+            assert fs_list_sorted_names(entry).len() == 2u64
+            match fuse_cache_read_blob(root, k0, "bmod.") {
+                .Some(got) => assert got.len() == 100u64 && got[0u64] == 7u8,
+                .None => assert false,
+            }
+
+            // Corrupt and empty blobs are rejected and removed; unrelated sibling names stay intact.
+            let digest: str = fuse_cache_hash_hex(data.view_of())
+            let blob_path: str = pjoin_os(entry, "bmod.${digest}")
+            let note_path: str = pjoin_os(entry, "bmod.notes")
+            let upper_blob: str = pjoin_os(entry, "bmod.${upper64}")
+            assert fs_write_text(note_path, "keep")
+            assert fs_write_text(upper_blob, "keep")
+            assert fs_write_text(blob_path, "truncated")
+            assert fuse_cache_read_blob(root, k0, "bmod.") is .None
+            assert !fs_exists(blob_path)
+            assert fs_exists(note_path)
+            assert fs_exists(upper_blob)
+            assert fs_write_text(blob_path, "")
+            assert fuse_cache_read_blob(root, k0, "bmod.") is .None
+            assert !fs_exists(blob_path)
+            fs_remove_quiet(note_path)
+            fs_remove_quiet(upper_blob)
+
+            // Deterministic LRU eviction: reading k0 bumps its used stamp to wall-clock time,
+            // so k1 (oldest remaining) is evicted.
+            assert fuse_cache_store_blob(root, k0, "bmod.", data.view_of())
+            assert fuse_cache_store_blob(root, k1, "bmod.", data.view_of())
+            assert fuse_cache_store_blob(root, k2, "bmod.", data.view_of())
+            assert fuse_cache_store_blob(root, k3, "bmod.", data.view_of())
+            assert fs_write_text(pjoin_os(fuse_cache_entry_dir(root, k0), "used"), "1000")
+            assert fs_write_text(pjoin_os(fuse_cache_entry_dir(root, k1), "used"), "2000")
+            assert fs_write_text(pjoin_os(fuse_cache_entry_dir(root, k2), "used"), "3000")
+            assert fs_write_text(pjoin_os(fuse_cache_entry_dir(root, k3), "used"), "4000")
+            assert fuse_cache_read_blob(root, k0, "bmod.") is .Some(_)
+            fuse_cache_evict(root, 400u64)
+            assert fuse_cache_read_blob(root, k0, "bmod.") is .Some(_)
+            assert fuse_cache_read_blob(root, k1, "bmod.") is .None
+            assert fuse_cache_read_blob(root, k2, "bmod.") is .Some(_)
+            assert fuse_cache_read_blob(root, k3, "bmod.") is .Some(_)
+
+            // Protected entries count toward total bytes without being evicted themselves.
+            let protect: Vec<str> = [k2.clone()]
+            fuse_cache_evict_protected(root, 1u64, protect)
+            assert fuse_cache_read_blob(root, k2, "bmod.") is .Some(_)
+            assert fuse_cache_read_blob(root, k0, "bmod.") is .None
+            assert fuse_cache_read_blob(root, k3, "bmod.") is .None
+
+            let big: Vec<u8> = Vec.filled<u8>(300u64, 9u8)
+            assert fuse_cache_store_blob(root, k0, "bmod.", big.view_of())
+            // k0 (~319 B, protected) + k2 (~119 B) > 350 B, even though k2 alone <= 350 B.
+            fuse_cache_evict_protected(root, 350u64, [k0.clone()])
+            assert fuse_cache_read_blob(root, k0, "bmod.") is .Some(_)
+            assert fuse_cache_read_blob(root, k2, "bmod.") is .None
+
+            fuse_cache_evict(root, 1u64)
+            let left: Vec<str> = fs_list_sorted_names(fuse_cache_entries_dir(root))
+            assert left.len() == 0u64
         }
-        // A corrupt entry named with the expected digest is rejected and removed.
-        let digest: str = fuse_cache_hash_hex(data.view_of())
-        let entry: str = fuse_cache_entry_dir(root, k0)
-        assert fs_write_text(pjoin_os(entry, "bmod.${digest}"), "truncated")
-        assert fuse_cache_read_blob(root, k0, "bmod.") is .None
-        assert !fs_exists(pjoin_os(entry, "bmod.${digest}"))
-        assert fuse_cache_store_blob(root, k0, "bmod.", data.view_of())
+    }
+}
 
-        // LRU eviction removes the least recently touched entry.
-        assert fuse_cache_store_blob(root, k1, "bmod.", data.view_of())
-        std.sys.Clock.sleep(std.time.millis(5i64))
-        assert fuse_cache_store_blob(root, k2, "bmod.", data.view_of())
-        std.sys.Clock.sleep(std.time.millis(5i64))
-        assert fuse_cache_store_blob(root, k3, "bmod.", data.view_of())
-        assert fuse_cache_read_blob(root, k0, "bmod.") is .Some(_)
-        std.sys.Clock.sleep(std.time.millis(5i64))
-        fuse_cache_evict(root, 400u64)
-        assert fuse_cache_read_blob(root, k0, "bmod.") is .Some(_)
-        assert fuse_cache_read_blob(root, k1, "bmod.") is .None
-        assert fuse_cache_read_blob(root, k2, "bmod.") is .Some(_)
-        assert fuse_cache_read_blob(root, k3, "bmod.") is .Some(_)
-        let protect: Vec<str> = [k2.clone()]
-        fuse_cache_evict_protected(root, 1u64, protect)
-        assert fuse_cache_read_blob(root, k2, "bmod.") is .Some(_)
-        assert fuse_cache_read_blob(root, k0, "bmod.") is .None
-        assert fuse_cache_read_blob(root, k3, "bmod.") is .None
-        fuse_cache_evict(root, 1u64)
-        let left: Vec<str> = fs_list_sorted_names(fuse_cache_entries_dir(root))
-        assert left.len() == 0u64
+test "cli_fuse_cache_root_validation_symlinks_and_faults" {
+    assert fuse_cache_clamp_ns(std.i64.MIN) == 0u64
+    assert fuse_cache_clamp_ns(-1i64) == 0u64
+    assert fuse_cache_clamp_ns(0i64) == 0u64
+    assert fuse_cache_clamp_ns(42i64) == 42u64
+
+    let valid_k: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let other_k: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    let upper_k: str = "ABCDEF0000000000000000000000000000000000000000000000000000000000"
+    let bad_hex: str = "0123456789abcdeg0123456789abcdef0123456789abcdef0123456789abcdef"
+    let trav_k: str = "../3456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let short_k: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+    let long_k: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+    assert fuse_cache_entry_dir("/c", valid_k).len() > 0u64
+    assert fuse_cache_entry_dir("", valid_k) == ""
+    assert fuse_cache_entry_dir("/c", "") == ""
+    assert fuse_cache_entry_dir("/c", upper_k) == ""
+    assert fuse_cache_entry_dir("/c", bad_hex) == ""
+    assert fuse_cache_entry_dir("/c", trav_k) == ""
+    assert fuse_cache_entry_dir("/c", short_k) == ""
+    assert fuse_cache_entry_dir("/c", long_k) == ""
+
+    // Environment resolution: MARROW_FUSE_CACHE normalization, MARROW_CACHE_DIR, and XDG_CACHE_HOME.
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "relative/cache")
+        assert fuse_cache_root_for(false, false) == "/home/dev/.cache/marrow"
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "./cache")
+        assert fuse_cache_root_for(false, false) == "/home/dev/.cache/marrow"
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/var/tmp/xdg")
+        assert fuse_cache_root_for(false, false) == "/var/tmp/xdg/marrow"
+        assert fuse_cache_root_for(false, true) == "/home/dev/Library/Caches/marrow"
+
+        std.sys.Env.Test.set("USERPROFILE", "D:\\marrow-test\\profile")
+        assert fuse_cache_root_for(true, false) == "D:\\marrow-test\\profile\\.cache\\marrow"
+        std.sys.Env.Test.set("LOCALAPPDATA", "D:\\marrow-test\\local")
+        assert fuse_cache_root_for(true, false) == "D:\\marrow-test\\local\\marrow\\cache"
+
+        std.sys.Env.Test.set("MARROW_CACHE_DIR", "   ")
+        assert fuse_cache_root_for(false, false) == "/var/tmp/xdg/marrow"
+        std.sys.Env.Test.set("MARROW_CACHE_DIR", " /custom/cache ")
+        assert fuse_cache_root_for(false, false) == "/custom/cache"
+
+        let off_vals: [str; 5] = ["0", " 0 ", "OFF", " False ", "oFf"]
+        let oi: u64 = 0u64
+        while oi < off_vals.len() {
+            std.sys.Env.Test.set("MARROW_FUSE_CACHE", off_vals[oi])
+            assert fuse_cache_root_for(false, false) == ""
+            assert fuse_cache_root_for(true, false) == ""
+            oi += 1u64
+        }
+        std.sys.Env.Test.set("MARROW_FUSE_CACHE", "1")
+        assert fuse_cache_root_for(false, false) == "/custom/cache"
+    }
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-cache-safe-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+        defer fs_remove_tree_quiet(base)
+        let root: str = pjoin(base, "cache")
+        let entries: str = fuse_cache_entries_dir(root)
+        let data: Vec<u8> = Vec.filled<u8>(64u64, 3u8)
+        let digest: str = fuse_cache_hash_hex(data.view_of())
+
+        provide { std.sys.Env.Test } {
+            // Non-key directories and files are never evicted.
+            assert fuse_cache_store_blob(root, valid_k, "bmod.", data.view_of())
+            let keep_dir: str = pjoin_os(entries, "keep-me")
+            let upper_dir: str = pjoin_os(entries, upper_k)
+            assert fs_write_text(pjoin_os(keep_dir, "sentinel.txt"), "stay")
+            assert fs_write_text(pjoin_os(upper_dir, "sentinel.txt"), "stay")
+            fuse_cache_evict(root, 0u64)
+            assert !fs_exists(fuse_cache_entry_dir(root, valid_k))
+            assert fs_exists(pjoin_os(keep_dir, "sentinel.txt"))
+            assert fs_exists(pjoin_os(upper_dir, "sentinel.txt"))
+
+            // Symlinked entry dir and symlinked blob file are never followed, counted, read, or deleted.
+            assert fuse_cache_store_blob(root, valid_k, "bmod.", data.view_of())
+            assert fuse_cache_store_blob(root, other_k, "bmod.", data.view_of())
+            let valid_dir: str = fuse_cache_entry_dir(root, valid_k)
+            let other_dir: str = fuse_cache_entry_dir(root, other_k)
+            let valid_blob: str = pjoin_os(valid_dir, "bmod.${digest}")
+            let valid_used: str = pjoin_os(valid_dir, "used")
+            let ci: bool = is_win()
+
+            let st_dir = std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+                case_insensitive: ci,
+                symlink_keys: [parity_link_key(other_dir, ci)],
+                resolve_from_keys: Vec.new<str>(),
+                resolve_to_paths: Vec.new<str>(),
+                blocked_prefix_key: "",
+                blocked_mutations: 0u64,
+            })
+            defer { std.sync.Shared.release_mutex(move st_dir) }
+            provide { ParityLinkFs(st_dir) } {
+                assert fuse_cache_dir_bytes(other_dir) == 0u64
+                assert fuse_cache_read_blob(root, other_k, "bmod.") is .None
+                assert !fuse_cache_store_blob(root, other_k, "bmod.", data.view_of())
+                fuse_cache_evict(root, 0u64)
+            }
+            assert !fs_exists(valid_dir)
+            assert fs_exists(pjoin_os(other_dir, "bmod.${digest}"))
+
+            assert fuse_cache_store_blob(root, valid_k, "bmod.", data.view_of())
+            let used_len: u64 = (fuse_cache_lstat(valid_used) ?? std.sys.Stat {
+                kind: std.sys.FileKind.Other,
+                len: 0u64,
+                modified: std.time.Timestamp { ns: 0i64 },
+                inode: 0u64,
+                inode_hi: 0u64,
+                mode: 0u16,
+                dev: 0u64,
+                changed: std.time.Timestamp { ns: 0i64 },
+            }).len
+            let st_blob = std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+                case_insensitive: ci,
+                symlink_keys: [parity_link_key(valid_blob, ci)],
+                resolve_from_keys: Vec.new<str>(),
+                resolve_to_paths: Vec.new<str>(),
+                blocked_prefix_key: "",
+                blocked_mutations: 0u64,
+            })
+            defer { std.sync.Shared.release_mutex(move st_blob) }
+            provide { ParityLinkFs(st_blob) } {
+                assert fuse_cache_dir_bytes(valid_dir) == used_len
+                assert fuse_cache_read_blob(root, valid_k, "bmod.") is .None
+            }
+            assert fs_exists(valid_blob)
+
+            // Symlinked staged file fails workspace hashing closed.
+            let ws: str = pjoin(base, "ws")
+            let ws_sub: str = pjoin(ws, "sub")
+            let ws_file: str = pjoin(ws_sub, "a.blood")
+            assert fs_write_text(ws_file, "namespace a\n")
+            assert fuse_cache_is_valid_key(fuse_cache_workspace_digest(ws))
+            let st_ws = std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+                case_insensitive: ci,
+                symlink_keys: [parity_link_key(ws_file, ci)],
+                resolve_from_keys: Vec.new<str>(),
+                resolve_to_paths: Vec.new<str>(),
+                blocked_prefix_key: "",
+                blocked_mutations: 0u64,
+            })
+            defer { std.sync.Shared.release_mutex(move st_ws) }
+            provide { ParityLinkFs(st_ws) } {
+                assert fuse_cache_workspace_digest(ws) == ""
+            }
+
+            // Real OS symlink check where std.sys.Fs.symlink is supported.
+            let outside: str = pjoin(base, "outside")
+            assert fs_write_text(pjoin(outside, "keep.txt"), "precious")
+            let link_k: str = "1111111111111111111111111111111111111111111111111111111111111111"
+            let link_dir: str = pjoin_os(entries, link_k)
+            let linked: bool = try {
+                std.sys.Fs.symlink(outside, link_dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if linked {
+                fuse_cache_evict(root, 0u64)
+                assert fs_exists(pjoin(outside, "keep.txt"))
+                assert fuse_cache_lstat(link_dir) is .Some(_)
+                fs_remove_quiet(link_dir)
+                assert fuse_cache_store_blob(root, valid_k, "bmod.", data.view_of())
+            }
+
+            // Transient read error must NOT unlink a valid blob; unreadable ws subdir fails closed;
+            // negative mtime clamps to 0; concurrent rename failure keeps an existing valid blob and
+            // leaves no stray temp files.
+            provide { FuseCacheFaultFs(valid_blob.clone(), ws_sub.clone(), "", "", "") } {
+                assert fuse_cache_read_blob(root, valid_k, "bmod.") is .None
+                assert fuse_cache_workspace_digest(ws) == ""
+            }
+            assert fs_exists(valid_blob)
+            assert fuse_cache_read_blob(root, valid_k, "bmod.") is .Some(_)
+
+            let no_used_dir: str = pjoin(base, "no_used")
+            assert fs_mkdir_all(no_used_dir)
+            provide { FuseCacheFaultFs("", "", "", no_used_dir.clone(), "") } {
+                assert fuse_cache_used_ns(no_used_dir) == 0u64
+            }
+
+            provide { FuseCacheFaultFs("", "", valid_blob.clone(), "", "") } {
+                assert fuse_cache_store_blob(root, valid_k, "bmod.", data.view_of())
+            }
+            assert fs_exists(valid_blob)
+            assert fs_list_sorted_names(valid_dir).len() == 2u64
+
+            let miss_k: str = "2222222222222222222222222222222222222222222222222222222222222222"
+            let miss_dir: str = fuse_cache_entry_dir(root, miss_k)
+            let miss_blob: str = pjoin_os(miss_dir, "bmod.${digest}")
+            provide { FuseCacheFaultFs("", "", miss_blob.clone(), "", "") } {
+                assert !fuse_cache_store_blob(root, miss_k, "bmod.", data.view_of())
+            }
+            assert !fs_exists(miss_blob)
+            assert fs_list_sorted_names(miss_dir).len() == 0u64
+        }
     }
 }
 

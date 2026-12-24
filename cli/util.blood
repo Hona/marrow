@@ -1543,7 +1543,8 @@ pub fn stage_sdk_and_mods_workspace(
 }
 
 /// Like `stage_sdk_and_mods_workspace`, but skips user mod test files
-/// (`tests.blood`, `*_tests.blood`, `*_test.blood`, `*_spec.blood`) so
+/// (`tests.blood`, `*_tests.blood`, `*_test.blood`, `*_spec.blood`) and
+/// non-`.blood` files under each mod's root `assets/` and `data/` trees so
 /// `marrow fuse --compile` builds only runtime sources.
 pub fn stage_sdk_and_mods_workspace_for_fuse(
     stage_dir: str,
