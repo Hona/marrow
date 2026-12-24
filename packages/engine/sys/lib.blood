@@ -93,6 +93,24 @@ pub shareable extern service SysC {
     /// Returns the monotonic generation counter for `slot` (`0` if never loaded).
     fn msys_dyn_gen(slot: u32) -> u32 = "msys_dyn_gen"
 
+    /// Returns the cumulative count of Blood cdylibs mapped into this process
+    /// by `msys_dyn_load_slot*` and `msys_rt_load`. Never decrements (`BLD-001`)
+    /// and saturates at `u32.MAX`.
+    fn msys_dyn_total_loaded() -> u32 = "msys_dyn_total_loaded"
+
+    /// Returns the soft warning threshold for cumulative loaded cdylibs on this
+    /// OS (`192` macOS, `384` Linux, `1024` Windows).
+    fn msys_dyn_warn_limit() -> u32 = "msys_dyn_warn_limit"
+
+    /// Returns the hard cap threshold for cumulative loaded cdylibs on this OS
+    /// (`320` macOS, `640` Linux, `2048` Windows), leaving TLS/FLS headroom for
+    /// the JVM, drivers, and audio.
+    fn msys_dyn_hard_limit() -> u32 = "msys_dyn_hard_limit"
+
+    /// Returns the platform TLS/FLS key ceiling used to size the cdylib budget
+    /// (`512` macOS, `1024` Linux, `4080` Windows).
+    fn msys_dyn_os_limit() -> u32 = "msys_dyn_os_limit"
+
     // -----------------------------------------------------------------------
     // 256-slot read-only mmap table & raw memory helpers
     // -----------------------------------------------------------------------
@@ -145,6 +163,16 @@ pub shareable extern service SysC {
     /// Copies `src` into raw address `dst_addr` (no-op when `dst_addr == 0` or
     /// `src` is empty).
     fn msys_mem_write(dst_addr: u64, src: [u8]) = "msys_mem_write"
+
+    /// Allocates `bytes` of 128-byte-aligned, zero-initialized memory (suitable
+    /// for `HostFrame`, `ChunkBuf`, and 64-byte-aligned `DualSpscRing` buffers).
+    /// Bounded to `256 MiB` and overflow-safe; returns `0` when `bytes == 0`,
+    /// `bytes > 256 MiB`, or allocation fails. Release with `msys_mem_free`.
+    fn msys_mem_alloc_zero(bytes: u64) -> u64 = "msys_mem_alloc_zero"
+
+    /// Frees a buffer previously returned by `msys_mem_alloc_zero`. Safe no-op
+    /// when `addr == 0` or `addr` is not 128-byte-aligned.
+    fn msys_mem_free(addr: u64) = "msys_mem_free"
 
     /// Performs an acquire-ordered atomic 64-bit load from 8-byte-aligned raw
     /// address `addr`. Fails closed by returning `0` when `addr == 0`,
@@ -505,6 +533,71 @@ pub shareable extern service SysC {
     /// Cancels all jobs, waits up to `wait_ms` for workers to exit, joins exited workers,
     /// and detaches any stuck worker. Returns the count of detached workers.
     fn msys_jp_destroy(h: u64, wait_ms: u32) -> u32 = "msys_jp_destroy"
+
+    // -----------------------------------------------------------------------
+    // Standalone runtime cdylib host loader (`c/rt_host.c`, never unloads, `BLD-001`)
+    // -----------------------------------------------------------------------
+
+    /// Loads a compiled Marrow runtime cdylib (`marrow.dll`, `libmarrow.so`, or
+    /// `libmarrow.dylib`) using `LoadLibraryW` on Windows or
+    /// `dlopen(RTLD_NOW | RTLD_LOCAL)` on POSIX (plus `RTLD_DEEPBIND` on Linux
+    /// when available). Resolves all 10 core `marrow_*` symbols plus optional
+    /// `blood_thread_enter`, `blood_thread_leave`, and `blood_cdylib_last_trap`,
+    /// failing closed if any required `marrow_*` symbol is missing or if only
+    /// one of the thread enter/leave hooks is exported. Increments
+    /// `msys_dyn_total_loaded` on every successful OS load and never unloads
+    /// (`BLD-001`). Returns an opaque non-zero handle, or `0` on failure (call
+    /// `msys_rt_last_error` for diagnostics).
+    fn msys_rt_load(path: [u8]) -> u64 = "msys_rt_load"
+
+    /// Copies the calling thread's last `msys_rt_load` error message into `out`
+    /// as a NUL-terminated UTF-8 string (truncated to `out.len() - 1` bytes).
+    /// Returns the byte count copied excluding the trailing NUL, or `0` when no
+    /// error is recorded or `out` is empty.
+    fn msys_rt_last_error(mut out: [u8]) -> u32 = "msys_rt_last_error"
+
+    /// Calls `marrow_abi_version()` on `h`, or returns `-1` if `h` is invalid.
+    fn msys_rt_abi_version(h: u64) -> i32 = "msys_rt_abi_version"
+
+    /// Calls `marrow_init(frame_addr, gl_loader)` on `h`, or returns `-1` if `h` is invalid.
+    fn msys_rt_init(h: u64, frame_addr: u64, gl_loader: u64) -> i32 = "msys_rt_init"
+
+    /// Calls `marrow_shutdown()` on `h` (no-op if `h` is invalid; never unloads `h`).
+    fn msys_rt_shutdown(h: u64) = "msys_rt_shutdown"
+
+    /// Calls `marrow_dispatch(frame_addr, hook_bit)` on `h`, or returns `0` if `h` is invalid.
+    fn msys_rt_dispatch(h: u64, frame_addr: u64, hook_bit: u64) -> u32 = "msys_rt_dispatch"
+
+    /// Calls `marrow_on_resize(frame_addr, w, height)` on `h` (no-op if `h` is invalid).
+    fn msys_rt_on_resize(h: u64, frame_addr: u64, w: i32, height: i32) = "msys_rt_on_resize"
+
+    /// Calls `marrow_poll_control(frame_addr)` on `h`, or returns `-1` if `h` is invalid.
+    fn msys_rt_poll_control(h: u64, frame_addr: u64) -> i32 = "msys_rt_poll_control"
+
+    /// Calls `marrow_reload_mod` on `h` with `dll_path` and `shadow_dir`, or returns `-1` if `h` is invalid.
+    fn msys_rt_reload_mod(h: u64, slot: u64, dll_path: [u8], shadow_dir: [u8]) -> i32 = "msys_rt_reload_mod"
+
+    /// Calls `marrow_mmap_clot` on `h` for `slot` and `path`, or returns `-1` if `h` is invalid.
+    fn msys_rt_mmap_clot(h: u64, slot: u64, path: [u8]) -> i64 = "msys_rt_mmap_clot"
+
+    /// Calls `marrow_query(kind, arg, out_ptr, out_len)` on `h`. Passing an empty
+    /// `out` slice sends `(0, 0)` for a two-step sizing probe. Returns `-1` if
+    /// `h` is invalid.
+    fn msys_rt_query(h: u64, kind: u64, arg: u64, mut out: [u8]) -> i64 = "msys_rt_query"
+
+    /// Calls `marrow_set_config(flags, key, val)` on `h`, or returns `-1` if `h` is invalid.
+    fn msys_rt_set_config(h: u64, flags: u64, key: [u8], val: [u8]) -> i32 = "msys_rt_set_config"
+
+    /// Calls `blood_thread_enter()` on `h` (`0` if the optional symbol is absent,
+    /// `-1` if `h` is invalid).
+    fn msys_rt_thread_enter(h: u64) -> i32 = "msys_rt_thread_enter"
+
+    /// Calls `blood_thread_leave()` on `h` (no-op if absent or `h` is invalid).
+    fn msys_rt_thread_leave(h: u64) = "msys_rt_thread_leave"
+
+    /// Calls `blood_cdylib_last_trap()` on `h` (`0` if absent or no trap,
+    /// `-1` if `h` is invalid).
+    fn msys_rt_last_trap(h: u64) -> i32 = "msys_rt_last_trap"
 }
 
 test "pid returns positive process id" {
