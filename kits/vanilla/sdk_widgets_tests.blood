@@ -891,6 +891,9 @@ priv layer VtestFracUi(
     fn menu_carried() -> marrow.StackHandle { provide { marrow.SimHost(s) } { marrow.Ui.menu_carried() } }
     fn menu_data(mut out: [i32]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_data(mut out) } }
     fn menu_offers(mut out: [marrow.MenuOffer]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_offers(mut out) } }
+    fn client_message_next(after_seq: u64, mut text: [u8]) -> Option<marrow.ClientMessage> { provide { marrow.SimHost(s) } { marrow.Ui.client_message_next(after_seq, mut text) } }
+    fn boss_bar(index: u32, mut name: [u8]) -> Option<(u32, f32, u8)> { provide { marrow.SimHost(s) } { marrow.Ui.boss_bar(index, mut name) } }
+    fn sidebar_line(index: u32, mut text: [u8]) -> Option<(u32, i32)> { provide { marrow.SimHost(s) } { marrow.Ui.sidebar_line(index, mut text) } }
 }
 
 priv fn vtest_assert_sharp_nine_slices(st: marrow.SimState, max_x: f32, max_y: f32) {
@@ -1196,6 +1199,9 @@ priv layer VtestClipUi(
     fn menu_carried() -> marrow.StackHandle { provide { marrow.SimHost(s) } { marrow.Ui.menu_carried() } }
     fn menu_data(mut out: [i32]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_data(mut out) } }
     fn menu_offers(mut out: [marrow.MenuOffer]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_offers(mut out) } }
+    fn client_message_next(after_seq: u64, mut text: [u8]) -> Option<marrow.ClientMessage> { provide { marrow.SimHost(s) } { marrow.Ui.client_message_next(after_seq, mut text) } }
+    fn boss_bar(index: u32, mut name: [u8]) -> Option<(u32, f32, u8)> { provide { marrow.SimHost(s) } { marrow.Ui.boss_bar(index, mut name) } }
+    fn sidebar_line(index: u32, mut text: [u8]) -> Option<(u32, i32)> { provide { marrow.SimHost(s) } { marrow.Ui.sidebar_line(index, mut text) } }
 }
 
 priv fn vtest_assert_tooltip_clipped_before_pop(tr: std.sync.Shared<std.sync.Mutex<VtestClipTrace>>, expected: marrow.Rect) {

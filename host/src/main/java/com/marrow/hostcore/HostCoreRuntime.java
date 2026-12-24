@@ -224,6 +224,24 @@ public final class HostCoreRuntime {
     public static final long AUDIO_CMD_RING_CAPACITY = 512L * 1024L;
 
     /**
+     * Native config key publishing the off-heap client HUD mirror ({@code MHD1})
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_HUD_MIRROR_RING = "marrow.hud_mirror_ring";
+
+    /** Circular data byte capacity of the off-heap client HUD mirror ring ({@code 128 KiB}). */
+    public static final long HUD_MIRROR_RING_CAPACITY = 128L * 1024L;
+
+    /**
+     * Native config key publishing the off-heap mirrored block-change ({@code MBC1})
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_BLOCK_CHANGE_RING = "marrow.block_change_ring";
+
+    /** Circular data byte capacity of the off-heap block-change mirror ring ({@code 256 KiB}). */
+    public static final long BLOCK_CHANGE_RING_CAPACITY = 256L * 1024L;
+
+    /**
      * Native config key carrying the unsigned decimal {@code abi_vtable.SVC_BIT_*} mask
      * advertised by {@code Core.host_caps_mask}.
      */
@@ -722,6 +740,16 @@ public final class HostCoreRuntime {
         new SidebandRing(CFG_AUDIO_MIRROR_RING, "AUDIO_MIRROR", AUDIO_MIRROR_RING_CAPACITY);
     private final SidebandRing audioCmd =
         new SidebandRing(CFG_AUDIO_CMD_RING, "AUDIO_CMD", AUDIO_CMD_RING_CAPACITY);
+    private final SidebandRing hudMirror =
+        new SidebandRing(CFG_HUD_MIRROR_RING, "HUD_MIRROR", HUD_MIRROR_RING_CAPACITY);
+    private final SidebandRing blockChangeMirror =
+        new SidebandRing(CFG_BLOCK_CHANGE_RING, "BLOCK_CHANGE", BLOCK_CHANGE_RING_CAPACITY);
+    private final Object hudMsgSeqLock = new Object();
+    private long hudMsgSeq;
+    private byte[] hudMsgScratch;
+    private final Object blockChangeSeqLock = new Object();
+    private long blockChangeSeq;
+    private final byte[] blockChangeScratch = new byte[HudBridgeCodec.MBC1_CHANGE_BYTES];
     private final ConcurrentHashMap<RedstonePos, Integer> emittedRedstone =
         new ConcurrentHashMap<RedstonePos, Integer>();
     private volatile long publishedHostSvcCapsMask = -1L;
@@ -1565,6 +1593,10 @@ public final class HostCoreRuntime {
             if (amRb > 0) { reboundAny = true; } else if (amRb < 0) { allNonZero = false; }
             int acRb = audioCmd.rebindIfZeroLocked();
             if (acRb > 0) { reboundAny = true; } else if (acRb < 0) { allNonZero = false; }
+            int hmRb = hudMirror.rebindIfZeroLocked();
+            if (hmRb > 0) { reboundAny = true; } else if (hmRb < 0) { allNonZero = false; }
+            int bcRb = blockChangeMirror.rebindIfZeroLocked();
+            if (bcRb > 0) { reboundAny = true; } else if (bcRb < 0) { allNonZero = false; }
         }
 
         synchronized (chunkIngestLock) {
@@ -1625,6 +1657,12 @@ public final class HostCoreRuntime {
         }
         if (initialized && audioCmd.isAllocated()) {
             audioCmd.publishIfNeeded();
+        }
+        if (initialized && hudMirror.isAllocated()) {
+            hudMirror.publishIfNeeded();
+        }
+        if (initialized && blockChangeMirror.isAllocated()) {
+            blockChangeMirror.publishIfNeeded();
         }
     }
 
@@ -1852,6 +1890,12 @@ public final class HostCoreRuntime {
         }
         if (audioCmd.isAllocated()) {
             audioCmd.publishIfNeeded();
+        }
+        if (hudMirror.isAllocated()) {
+            hudMirror.publishIfNeeded();
+        }
+        if (blockChangeMirror.isAllocated()) {
+            blockChangeMirror.publishIfNeeded();
         }
         if (!hasContentDefs) {
             contentLoaded = false;
@@ -3795,6 +3839,12 @@ public final class HostCoreRuntime {
             if (audioCmd.isAllocated()) {
                 audioCmd.publishIfNeeded();
             }
+            if (hudMirror.isAllocated()) {
+                hudMirror.publishIfNeeded();
+            }
+            if (blockChangeMirror.isAllocated()) {
+                blockChangeMirror.publishIfNeeded();
+            }
         }
         // Do not discard unread ChunkIngestRing records at loadLevel completion: spawn chunks
         // published during loadLevel must survive for the first tick (stale records from a prior
@@ -3991,6 +4041,8 @@ public final class HostCoreRuntime {
         redstoneAction.clear();
         audioMirror.clear();
         audioCmd.clear();
+        clearHudMirror();
+        clearBlockChangeMirror();
         emittedRedstone.clear();
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
@@ -4057,6 +4109,8 @@ public final class HostCoreRuntime {
         redstoneAction.clearOnShutdown();
         audioMirror.clearOnShutdown();
         audioCmd.clearOnShutdown();
+        hudMirror.clearOnShutdown();
+        blockChangeMirror.clearOnShutdown();
         emittedRedstone.clear();
         publishedHostSvcCapsMask = -1L;
         blockFactsRegion.clearOnShutdown();
@@ -4229,6 +4283,12 @@ public final class HostCoreRuntime {
         }
         if (audioCmd.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             audioCmd.publishIfNeeded();
+        }
+        if (hudMirror.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            hudMirror.publishIfNeeded();
+        }
+        if (blockChangeMirror.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            blockChangeMirror.publishIfNeeded();
         }
         if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
             worldGbufferDispatchedThisFrame = true;
@@ -6239,6 +6299,11 @@ public final class HostCoreRuntime {
         return (activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L;
     }
 
+    /** Returns {@code true} on a client when any enabled, non-quarantined mod holds {@link HostAbi#CAP_HUD}. */
+    public boolean isHudMirrorActive() {
+        return !isDedicatedServer() && (activeCapsMask & HostAbi.CAP_HUD) != 0L;
+    }
+
     /** Returns {@code true} when any active mod reads or mutates mirrored entities/players or subscribes to entity culling. */
     public boolean isEntityMirrorActive() {
         return (activeCapsMask & (HostAbi.CAP_WORLD_READ | HostAbi.CAP_WORLD_WRITE)) != 0L
@@ -7580,6 +7645,131 @@ public final class HostCoreRuntime {
     /** Discards all unread {@code MAU1} records from {@value #CFG_AUDIO_CMD_RING}. */
     public void clearAudioCmdRing() {
         audioCmd.clear();
+    }
+
+    /**
+     * Returns the off-heap client HUD mirror ({@code MHD1}) {@link DualSpscRing} backing region,
+     * lazily allocating it, or {@code null} after shutdown.
+     */
+    public OffHeapRegion hudMirrorRing() {
+        DualSpscRing ring = hudMirror.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            hudMirror.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of the HUD mirror ring, or {@code 0L} when unallocated. */
+    public long hudMirrorRingAddress() {
+        return hudMirror.address();
+    }
+
+    /**
+     * Pushes one raw {@code MHD1} record into {@value #CFG_HUD_MIRROR_RING}.
+     * Returns {@code false} on a dedicated server or when no active mod holds {@link HostAbi#CAP_HUD}.
+     */
+    public boolean publishHudMirrorRecord(byte[] buf, int off, int len) {
+        if (shutdownDone || !isHudMirrorActive()) {
+            return false;
+        }
+        synchronized (hudMsgSeqLock) {
+            return hudMirror.push(buf, off, len);
+        }
+    }
+
+    /**
+     * Assigns a strictly increasing 1-based sequence number and enqueues one displayed client
+     * message into {@value #CFG_HUD_MIRROR_RING} while {@link #isHudMirrorActive()} is {@code true}.
+     * If the ring is full, the sequence number is still consumed so readers observe a gap.
+     * Returns the assigned sequence number, or {@code 0L} when skipped or invalid.
+     */
+    public long recordClientMessage(int kind, long senderHi, long senderLo, String text) {
+        if (shutdownDone || !isHudMirrorActive() || !HudBridgeCodec.isValidMsgKind(kind)) {
+            return 0L;
+        }
+        synchronized (hudMsgSeqLock) {
+            if (hudMsgScratch == null) {
+                hudMsgScratch = new byte[HudBridgeCodec.MHD1_MSG_MAX_BYTES];
+            }
+            long seq = ++hudMsgSeq;
+            int len = HudBridgeCodec.encodeMessage(hudMsgScratch, 0, seq, kind, senderHi, senderLo, text);
+            if (len <= 0) {
+                return 0L;
+            }
+            hudMirror.push(hudMsgScratch, 0, len);
+            return seq;
+        }
+    }
+
+    /**
+     * Drops unread {@code MHD1} records and enqueues an {@link HudBridgeCodec#MHD1_OP_CLEAR}
+     * marker when the HUD mirror ring has been allocated, keeping sequence numbers monotonic.
+     */
+    public void clearHudMirror() {
+        synchronized (hudMsgSeqLock) {
+            if (!hudMirror.isAllocated()) {
+                return;
+            }
+            hudMirror.clear();
+            if (!shutdownDone) {
+                byte[] clr = new byte[HudBridgeCodec.MHD1_HEADER_BYTES];
+                HudBridgeCodec.encodeHudClear(clr, 0);
+                hudMirror.push(clr, 0, clr.length);
+            }
+        }
+    }
+
+    /**
+     * Returns the off-heap block-change mirror ({@code MBC1}) {@link DualSpscRing} backing region,
+     * lazily allocating it, or {@code null} after shutdown.
+     */
+    public OffHeapRegion blockChangeRing() {
+        DualSpscRing ring = blockChangeMirror.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            blockChangeMirror.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of the block-change mirror ring, or {@code 0L} when unallocated. */
+    public long blockChangeRingAddress() {
+        return blockChangeMirror.address();
+    }
+
+    /**
+     * Assigns a strictly increasing 1-based sequence number and enqueues one mirrored block change
+     * into {@value #CFG_BLOCK_CHANGE_RING} while {@link #isWorldReadActive()} is {@code true}.
+     * If the ring is full, the sequence number is still consumed so readers observe a gap.
+     * Returns the assigned sequence number, or {@code 0L} when skipped.
+     */
+    public long recordBlockChange(int dim, int x, int y, int z, int stateId) {
+        if (shutdownDone || !isWorldReadActive()) {
+            return 0L;
+        }
+        synchronized (blockChangeSeqLock) {
+            long seq = ++blockChangeSeq;
+            HudBridgeCodec.encodeBlockChange(blockChangeScratch, 0, seq, dim, x, y, z, stateId);
+            blockChangeMirror.push(blockChangeScratch, 0, HudBridgeCodec.MBC1_CHANGE_BYTES);
+            return seq;
+        }
+    }
+
+    /**
+     * Drops unread {@code MBC1} records and enqueues an {@link HudBridgeCodec#MBC1_OP_CLEAR}
+     * marker when the block-change ring has been allocated, keeping sequence numbers monotonic.
+     */
+    public void clearBlockChangeMirror() {
+        synchronized (blockChangeSeqLock) {
+            if (!blockChangeMirror.isAllocated()) {
+                return;
+            }
+            blockChangeMirror.clear();
+            if (!shutdownDone) {
+                byte[] clr = new byte[HudBridgeCodec.MBC1_HEADER_BYTES];
+                HudBridgeCodec.encodeBlockChangeClear(clr, 0);
+                blockChangeMirror.push(clr, 0, clr.length);
+            }
+        }
     }
 
     /**

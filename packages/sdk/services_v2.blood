@@ -723,6 +723,118 @@ pub shareable service Ui {
     /// `gui_screen_id` then returns `screen_id`; draw the screen from `.Hud2d` while it does.
     /// Returns `false` when `screen_id` is `0` or any screen is already open.
     fn open_local_screen(screen_id: u16) -> bool
+    /// Reads the oldest retained displayed client message with `seq > after_seq`, or `.None` when
+    /// none is newer (and always `.None` on a dedicated server).
+    ///
+    /// Text is plain UTF-8 as the client displays it, after client chat settings, filtering, and
+    /// player blocking, with legacy formatting codes stripped. Copies `min(msg.text_len, text.len())`
+    /// bytes into `text`; `msg.text_len` reports the full retained UTF-8 byte length (up to
+    /// `CLIENT_MESSAGE_MAX_BYTES`), so pass `msg.seq - 1` with a larger buffer to re-read a
+    /// truncated message. The queue holds up to `CLIENT_MESSAGE_RING_CAP` messages and is cleared on
+    /// disconnect; a gap in `seq` means older or dropped messages were missed.
+    fn client_message_next(after_seq: u64, mut text: [u8]) -> Option<ClientMessage>
+    /// Reads the active client boss bar at 0-based `index` (in display order, up to
+    /// `BOSS_BAR_MAX_COUNT`), returning `(name_len, progress, color)` or `.None` when absent
+    /// (and always `.None` on a dedicated server).
+    ///
+    /// Copies `min(name_len, name.len())` plain UTF-8 bytes into `name`; `name_len` is the full
+    /// retained byte length (up to `BOSS_BAR_MAX_NAME_BYTES`). `progress` is clamped to `0.0..=1.0`
+    /// and `color` is one of `BOSS_BAR_COLOR_*` (`0..=6`).
+    fn boss_bar(index: u32, mut name: [u8]) -> Option<(u32, f32, u8)>
+    /// Reads one line of the active client scoreboard sidebar, returning `(text_len, score)` or
+    /// `.None` when no sidebar is shown or `index` is out of range (and always `.None` on a
+    /// dedicated server).
+    ///
+    /// Index `0` is the objective display title (`score == 0`). Indices `1..` (up to `15` lines,
+    /// `SIDEBAR_MAX_LINES` total) are the visible team-formatted entries sorted by descending score
+    /// then case-insensitive owner name, matching vanilla's HUD. Copies `min(text_len, text.len())`
+    /// plain UTF-8 bytes into `text`; `text_len` is the full retained byte length (up to
+    /// `SIDEBAR_MAX_LINE_BYTES`).
+    fn sidebar_line(index: u32, mut text: [u8]) -> Option<(u32, i32)>
+}
+
+/// `ClientMessage.kind`: player chat message (including disguised chat, where sender UUID is zero).
+pub const MSG_KIND_CHAT: u8 = 0u8
+/// `ClientMessage.kind`: server or client system chat message.
+pub const MSG_KIND_SYSTEM: u8 = 1u8
+/// `ClientMessage.kind`: actionbar overlay message (`Hud.setOverlayMessage`).
+pub const MSG_KIND_ACTIONBAR: u8 = 2u8
+/// `ClientMessage.kind`: main title message (`Hud.setTitle`).
+pub const MSG_KIND_TITLE: u8 = 3u8
+/// `ClientMessage.kind`: subtitle message (`Hud.setSubtitle`).
+pub const MSG_KIND_SUBTITLE: u8 = 4u8
+/// Total number of valid `MSG_KIND_*` constants (`0..MSG_KIND_COUNT`).
+pub const MSG_KIND_COUNT: u8 = 5u8
+
+/// Boss bar color matching Minecraft `BossEvent.BossBarColor.PINK` (`0`).
+pub const BOSS_BAR_COLOR_PINK: u8 = 0u8
+/// Boss bar color matching Minecraft `BossEvent.BossBarColor.BLUE` (`1`).
+pub const BOSS_BAR_COLOR_BLUE: u8 = 1u8
+/// Boss bar color matching Minecraft `BossEvent.BossBarColor.RED` (`2`).
+pub const BOSS_BAR_COLOR_RED: u8 = 2u8
+/// Boss bar color matching Minecraft `BossEvent.BossBarColor.GREEN` (`3`).
+pub const BOSS_BAR_COLOR_GREEN: u8 = 3u8
+/// Boss bar color matching Minecraft `BossEvent.BossBarColor.YELLOW` (`4`).
+pub const BOSS_BAR_COLOR_YELLOW: u8 = 4u8
+/// Boss bar color matching Minecraft `BossEvent.BossBarColor.PURPLE` (`5`).
+pub const BOSS_BAR_COLOR_PURPLE: u8 = 5u8
+/// Boss bar color matching Minecraft `BossEvent.BossBarColor.WHITE` (`6`).
+pub const BOSS_BAR_COLOR_WHITE: u8 = 6u8
+/// Total number of valid `BOSS_BAR_COLOR_*` constants (`0..BOSS_BAR_COLOR_COUNT`).
+pub const BOSS_BAR_COLOR_COUNT: u8 = 7u8
+
+/// Maximum number of displayed client messages retained in the bounded `Ui.client_message_next` ring.
+pub const CLIENT_MESSAGE_RING_CAP: u32 = 256u32
+/// Maximum plain UTF-8 bytes retained per message in `Ui.client_message_next` (clamped on a UTF-8 boundary).
+pub const CLIENT_MESSAGE_MAX_BYTES: u32 = 4096u32
+/// Maximum number of active boss bars exposed by `Ui.boss_bar`.
+pub const BOSS_BAR_MAX_COUNT: u32 = 32u32
+/// Maximum plain UTF-8 bytes retained per boss bar name (clamped on a UTF-8 boundary).
+pub const BOSS_BAR_MAX_NAME_BYTES: u32 = 512u32
+/// Maximum number of sidebar lines exposed by `Ui.sidebar_line` (index `0` title plus up to `15` entries).
+pub const SIDEBAR_MAX_LINES: u32 = 16u32
+/// Maximum plain UTF-8 bytes retained per sidebar line (clamped on a UTF-8 boundary).
+pub const SIDEBAR_MAX_LINE_BYTES: u32 = 512u32
+/// Fixed little-endian wire size of one encoded `ClientMessage` header (`32` bytes).
+pub const CLIENT_MESSAGE_WIRE_BYTES: u64 = 32u64
+
+/// Metadata for one displayed client text message returned by `Ui.client_message_next`.
+@derive(Copy, Eq)
+pub struct ClientMessage {
+    /// Strictly increasing 1-based sequence number. A gap signals missed or evicted messages.
+    pub seq: u64
+    /// Message kind (`MSG_KIND_CHAT`, `MSG_KIND_SYSTEM`, `MSG_KIND_ACTIONBAR`, `MSG_KIND_TITLE`, or `MSG_KIND_SUBTITLE`).
+    pub kind: u8
+    /// Most-significant 64 bits of the sender UUID for signed/player chat, or `0` otherwise.
+    pub sender_hi: u64
+    /// Least-significant 64 bits of the sender UUID for signed/player chat, or `0` otherwise.
+    pub sender_lo: u64
+    /// Full retained plain UTF-8 byte length (may exceed the caller's `text` buffer; at most `CLIENT_MESSAGE_MAX_BYTES`).
+    pub text_len: u32
+}
+
+/// Returns a zeroed `ClientMessage` value.
+@budget(max_heap_allocs: 0)
+pub fn client_message_empty() -> ClientMessage {
+    ClientMessage {
+        seq: 0u64
+        kind: MSG_KIND_CHAT
+        sender_hi: 0u64
+        sender_lo: 0u64
+        text_len: 0u32
+    }
+}
+
+/// Returns `true` when `kind` is one of `MSG_KIND_*` (`0..MSG_KIND_COUNT`).
+@budget(max_heap_allocs: 0)
+pub fn msg_kind_valid(kind: u8) -> bool {
+    kind < MSG_KIND_COUNT
+}
+
+/// Returns `true` when `color` is one of `BOSS_BAR_COLOR_*` (`0..BOSS_BAR_COLOR_COUNT`).
+@budget(max_heap_allocs: 0)
+pub fn boss_bar_color_valid(color: u8) -> bool {
+    color < BOSS_BAR_COLOR_COUNT
 }
 
 /// Menu click kind matching Minecraft `ContainerInput.PICKUP` (left/right click pickup or place).
@@ -1040,6 +1152,13 @@ pub shareable service WorldRead {
     /// Returns the number of cells written, or `0` when any extent is `0`, the volume overflows
     /// `u32`, or `out` is too small.
     fn get_blocks(dim: i32, x: i32, y: i32, z: i32, size_x: u32, size_y: u32, size_z: u32, mut out: [u32]) -> u32
+    /// Copies up to `out.len()` mirrored block changes with `seq > after_seq` into `out` in
+    /// ascending `seq` order, returning the number of records written (`0` when none or `out` is empty).
+    ///
+    /// Fed by single-block and multi-block updates (not full chunk loads) while a loaded mod holds
+    /// `.WorldRead`. The ring retains at most `BLOCK_CHANGE_RING_CAP` entries and is cleared on
+    /// disconnect or world reset; a gap in `seq` means older or dropped changes were missed.
+    fn block_changes(after_seq: u64, mut out: [BlockChange]) -> u32
 }
 
 /// `BlockFacts.flags` bit 0: state ID exists in the block-state registry (clear for unknown IDs).
@@ -1094,6 +1213,41 @@ pub fn block_facts_empty() -> BlockFacts {
         hardness: 0.0f32
         first_box: 0u32
         box_count: 0u32
+    }
+}
+
+/// Maximum number of mirrored block changes retained in the bounded `WorldRead.block_changes` ring.
+pub const BLOCK_CHANGE_RING_CAP: u32 = 4096u32
+/// Fixed little-endian wire size of one encoded `BlockChange` record (`28` bytes).
+pub const BLOCK_CHANGE_WIRE_BYTES: u64 = 28u64
+
+/// One mirrored block state change returned by `WorldRead.block_changes`.
+@derive(Copy, Eq)
+pub struct BlockChange {
+    /// Strictly increasing 1-based sequence number. A gap signals missed or evicted changes.
+    pub seq: u64
+    /// Numeric dimension ID (`0` overworld, `-1` nether, `1` end, or custom dimension ID).
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// New block state ID (`0` for air).
+    pub state: u32
+}
+
+/// Returns a zeroed `BlockChange` value.
+@budget(max_heap_allocs: 0)
+pub fn block_change_empty() -> BlockChange {
+    BlockChange {
+        seq: 0u64
+        dim: 0i32
+        x: 0i32
+        y: 0i32
+        z: 0i32
+        state: 0u32
     }
 }
 

@@ -4117,6 +4117,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_entity_get(mut b_sl[0u64], entity)
     }
+    fn block_changes(after_seq: u64, mut out: [marrow.BlockChange]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_changes(mut b_sl[0u64], after_seq, mut out)
+    }
     fn player_vitals(player_id: u32) -> Option<marrow.PlayerVitals> {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -4238,6 +4244,14 @@ priv fn rtw_get_blocks(
         return world_mirror.get_blocks(b.world_mirror.chunks, dim, x, y, z, size_x, size_y, size_z, mut out)
     }
     marrow.sim_get_blocks_locked(b.sim, dim, x, y, z, size_x, size_y, size_z, mut out)
+}
+
+priv fn rtw_block_changes(mut b: HostBridge, after_seq: u64, mut out: [marrow.BlockChange]) -> u32 needs { sys.SysC } {
+    let _synced: u32 = rt_sync_block_change_ring_from_bridge(mut b)
+    if rt_bridge_uses_live_world(b) || b.block_change_ring_addr != 0u64 || b.block_changes.len > 0u64 {
+        return rt_block_changes_read(b.block_changes, after_seq, mut out)
+    }
+    marrow.sim_block_changes_locked(b.sim, after_seq, mut out)
 }
 
 priv fn rtw_entity_get(mut b: HostBridge, entity: ai.EntityId) -> Option<marrow.EntityInfo> needs { sys.SysC } {

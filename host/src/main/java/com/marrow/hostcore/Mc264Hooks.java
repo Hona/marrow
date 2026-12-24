@@ -26,6 +26,10 @@ public final class Mc264Hooks {
     public static final String CLS_CAMERA = "net/minecraft/client/Camera";
     public static final String CLS_GAME_RENDERER = "net/minecraft/client/renderer/GameRenderer";
     public static final String CLS_GUI = "net/minecraft/client/gui/Gui";
+    public static final String CLS_HUD = "net/minecraft/client/gui/Hud";
+    public static final String CLS_CHAT_COMPONENT = "net/minecraft/client/gui/components/ChatComponent";
+    public static final String CLS_CHAT_LISTENER = "net/minecraft/client/multiplayer/chat/ChatListener";
+    public static final String CLS_BOSS_HEALTH_OVERLAY = "net/minecraft/client/gui/components/BossHealthOverlay";
     public static final String CLS_KEYBOARD = "net/minecraft/client/KeyboardHandler";
     public static final String CLS_MOUSE = "net/minecraft/client/MouseHandler";
     public static final String CLS_SERVER = "net/minecraft/server/MinecraftServer";
@@ -267,6 +271,45 @@ public final class Mc264Hooks {
             Hook.tail("extractRenderState", "(Lnet/minecraft/client/DeltaTracker;ZZ)V",
                 ADAPTER, "onGuiExtract", "(Lnet/minecraft/client/gui/Gui;ZZ)V",
                 Arg.THIS, Arg.iload(2), Arg.iload(3))
+        )),
+        Map.entry(CLS_HUD, List.of(
+            Hook.tail("setOverlayMessage", "(Lnet/minecraft/network/chat/Component;Z)V",
+                ADAPTER, "onHudOverlayMessage", "(Lnet/minecraft/network/chat/Component;)V",
+                Arg.aload(1)),
+            Hook.tail("setTitle", "(Lnet/minecraft/network/chat/Component;)V",
+                ADAPTER, "onHudTitle", "(Lnet/minecraft/network/chat/Component;)V",
+                Arg.aload(1)),
+            Hook.tail("setSubtitle", "(Lnet/minecraft/network/chat/Component;)V",
+                ADAPTER, "onHudSubtitle", "(Lnet/minecraft/network/chat/Component;)V",
+                Arg.aload(1)),
+            Hook.tail("onDisconnected", "()V",
+                ADAPTER, "onHudDisconnected", "()V")
+        )),
+        Map.entry(CLS_CHAT_LISTENER, List.of(
+            // Bracket showMessageToPlayer so ChatComponent.logChatMessage receives the sender UUID
+            // only when a player chat message passes blocking, trust, and ChatAbilities checks.
+            Hook.head(
+                "showMessageToPlayer",
+                "(Lnet/minecraft/network/chat/ChatType$Bound;Lnet/minecraft/network/chat/PlayerChatMessage;Lnet/minecraft/network/chat/Component;Lcom/mojang/authlib/GameProfile;ZLjava/time/Instant;)Z",
+                ADAPTER, "onChatPlayerBegin", "(Lnet/minecraft/network/chat/PlayerChatMessage;)V",
+                Arg.aload(2)),
+            Hook.tail(
+                "showMessageToPlayer",
+                "(Lnet/minecraft/network/chat/ChatType$Bound;Lnet/minecraft/network/chat/PlayerChatMessage;Lnet/minecraft/network/chat/Component;Lcom/mojang/authlib/GameProfile;ZLjava/time/Instant;)Z",
+                ADAPTER, "onChatPlayerEnd", "()V")
+        )),
+        Map.entry(CLS_CHAT_COMPONENT, List.of(
+            // logChatMessage runs inside addMessage strictly after visibleMessageFilter passes.
+            Hook.head("logChatMessage", "(Lnet/minecraft/client/multiplayer/chat/GuiMessage;)V",
+                ADAPTER, "onChatMessageDisplayed", "(Lnet/minecraft/client/multiplayer/chat/GuiMessage;)V",
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_BOSS_HEALTH_OVERLAY, List.of(
+            Hook.tail("update", "(Lnet/minecraft/network/protocol/game/ClientboundBossEventPacket;)V",
+                ADAPTER, "onBossOverlayUpdate", "(Lnet/minecraft/network/protocol/game/ClientboundBossEventPacket;)V",
+                Arg.aload(1)),
+            Hook.tail("reset", "()V",
+                ADAPTER, "onBossOverlayReset", "()V")
         )),
         Map.entry(CLS_KEYBOARD, List.of(
             Hook.headVeto("keyPress", "(JILnet/minecraft/client/input/KeyEvent;)V",

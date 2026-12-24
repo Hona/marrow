@@ -111,6 +111,7 @@ test "zero_tax_compute_active_hooks_and_caps_gating" {
     core.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_INPUT
     assert (compute_active_hooks(core, empty) & wire.HOOK_FRAME_END) != 0u64
     core.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_UI
+    assert compute_active_caps(core, empty) == wire.ABI_CAP_HUD
     core.loader.slots[0u64].hooks_mask = wire.HOOK_HUD_2D
     core.loader.active_hooks_mask = wire.HOOK_HUD_2D
     let hud_m: u64 = compute_active_hooks(core, empty)

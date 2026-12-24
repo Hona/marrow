@@ -171,6 +171,12 @@ pub const OP_UI_MENU_DATA: u32 = 0x052Au32
 pub const OP_UI_MENU_OFFERS: u32 = 0x052Bu32
 /// Generated SDK vtable opcode for `OP_UI_OPEN_LOCAL_SCREEN`.
 pub const OP_UI_OPEN_LOCAL_SCREEN: u32 = 0x052Cu32
+/// Generated SDK vtable opcode for `OP_UI_CLIENT_MESSAGE_NEXT`.
+pub const OP_UI_CLIENT_MESSAGE_NEXT: u32 = 0x052Du32
+/// Generated SDK vtable opcode for `OP_UI_BOSS_BAR`.
+pub const OP_UI_BOSS_BAR: u32 = 0x052Eu32
+/// Generated SDK vtable opcode for `OP_UI_SIDEBAR_LINE`.
+pub const OP_UI_SIDEBAR_LINE: u32 = 0x052Fu32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -281,6 +287,8 @@ pub const OP_WR_BLOCK_STATE_ID: u32 = 0x071Cu32
 pub const OP_WR_BLOCK_BREAK_TICKS: u32 = 0x071Du32
 /// Generated SDK vtable opcode for `OP_WR_GET_BLOCKS`.
 pub const OP_WR_GET_BLOCKS: u32 = 0x071Eu32
+/// Generated SDK vtable opcode for `OP_WR_BLOCK_CHANGES`.
+pub const OP_WR_BLOCK_CHANGES: u32 = 0x071Fu32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -403,17 +411,18 @@ pub const SDK_SERVICE_COUNT: u32 = 15u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 196u32
+pub const SDK_OP_COUNT: u32 = 200u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xF76265F7C7C80850u64
+pub const SDK_SCHEMA_HASH: u64 = 0x0779CE308668042Au64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[17,12,3,4,4,44,25,30,30,5,5,3,4,5,5]"
+pub const SDK_OP_COUNTS_JSON: str = "[17,12,3,4,4,47,25,31,30,5,5,3,4,5,5]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x0779CE308668042Au64 => true,
         0xF76265F7C7C80850u64 => true,
         0x68FAC8E77D66F1F1u64 => true,
         0x6C6BDB50FDEA1EA3u64 => true,
@@ -445,9 +454,9 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 3u32,
         3u32 => 4u32,
         4u32 => 4u32,
-        5u32 => 44u32,
+        5u32 => 47u32,
         6u32 => 25u32,
-        7u32 => 30u32,
+        7u32 => 31u32,
         8u32 => 30u32,
         9u32 => 5u32,
         10u32 => 5u32,

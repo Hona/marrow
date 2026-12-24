@@ -324,6 +324,107 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private int lastMenuSnapLen;
     private long lastMenuSnapHash;
 
+    private static final int BOSS_BAR_TRACK_CAP = 256;
+    private static final java.util.Comparator<net.minecraft.world.scores.PlayerScoreEntry> SIDEBAR_SCORE_ORDER =
+        java.util.Comparator.comparingInt(net.minecraft.world.scores.PlayerScoreEntry::value)
+            .reversed()
+            .thenComparing(net.minecraft.world.scores.PlayerScoreEntry::owner, String.CASE_INSENSITIVE_ORDER);
+
+    private static final class TrackedBossBar {
+        String name;
+        float progress;
+        int color;
+
+        TrackedBossBar(String name, float progress, int color) {
+            this.name = name;
+            this.progress = progress;
+            this.color = color;
+        }
+    }
+
+    private final java.util.LinkedHashMap<java.util.UUID, TrackedBossBar> trackedBossBars =
+        new java.util.LinkedHashMap<>();
+    private final net.minecraft.network.protocol.game.ClientboundBossEventPacket.Handler bossEventHandler =
+        new net.minecraft.network.protocol.game.ClientboundBossEventPacket.Handler() {
+            @Override
+            public void add(
+                java.util.UUID id,
+                Component name,
+                float progress,
+                net.minecraft.world.BossEvent.BossBarColor color,
+                net.minecraft.world.BossEvent.BossBarOverlay overlay,
+                boolean darkenScreen,
+                boolean playMusic,
+                boolean createWorldFog
+            ) {
+                if (id == null) {
+                    return;
+                }
+                if (!trackedBossBars.containsKey(id) && trackedBossBars.size() >= BOSS_BAR_TRACK_CAP) {
+                    return;
+                }
+                trackedBossBars.put(id, new TrackedBossBar(
+                    plainHudText(name),
+                    com.marrow.hostcore.HudBridgeCodec.clampProgress(progress),
+                    color != null ? color.ordinal() : 0
+                ));
+                bossBarsDirty = true;
+            }
+
+            @Override
+            public void remove(java.util.UUID id) {
+                if (id != null && trackedBossBars.remove(id) != null) {
+                    bossBarsDirty = true;
+                }
+            }
+
+            @Override
+            public void updateProgress(java.util.UUID id, float progress) {
+                TrackedBossBar bar = id != null ? trackedBossBars.get(id) : null;
+                if (bar != null) {
+                    float clamped = com.marrow.hostcore.HudBridgeCodec.clampProgress(progress);
+                    if (bar.progress != clamped) {
+                        bar.progress = clamped;
+                        bossBarsDirty = true;
+                    }
+                }
+            }
+
+            @Override
+            public void updateName(java.util.UUID id, Component name) {
+                TrackedBossBar bar = id != null ? trackedBossBars.get(id) : null;
+                if (bar != null) {
+                    String plain = plainHudText(name);
+                    if (!plain.equals(bar.name)) {
+                        bar.name = plain;
+                        bossBarsDirty = true;
+                    }
+                }
+            }
+
+            @Override
+            public void updateStyle(
+                java.util.UUID id,
+                net.minecraft.world.BossEvent.BossBarColor color,
+                net.minecraft.world.BossEvent.BossBarOverlay overlay
+            ) {
+                TrackedBossBar bar = id != null ? trackedBossBars.get(id) : null;
+                if (bar != null && color != null && bar.color != color.ordinal()) {
+                    bar.color = color.ordinal();
+                    bossBarsDirty = true;
+                }
+            }
+        };
+    private java.util.UUID pendingChatSender;
+    private boolean bossBarsDirty;
+    private boolean lastBossBarsNonEmpty;
+    private int lastBossSnapLen;
+    private long lastBossSnapHash;
+    private boolean lastSidebarNonEmpty;
+    private int lastSidebarSnapLen;
+    private long lastSidebarSnapHash;
+    private byte[] hudSnapBuf;
+
     /** Vanilla {@code Entity.turn(double, double)} multiplies both inputs by {@code 0.15f}. */
     private static final double ENTITY_TURN_DEG_PER_UNIT = 0.15d;
     private static final int SDL_SCANCODE_LIMIT = 512;
@@ -3678,6 +3779,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.closeContainerScreen(mc);
         ad.syncScreenOpenFlag(mc);
         ad.syncMenuMirror(mc);
+        ad.syncHudMirror(mc);
         ad.audio.syncBeforeHooks(mc);
         OffHeapRegion frame = ad.runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
@@ -3921,6 +4023,262 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         menuDataSlots.keySet().removeIf(k -> k != activeMenu && k != invMenu);
     }
 
+    private static String plainHudText(Component component) {
+        if (component == null) {
+            return "";
+        }
+        String plain = net.minecraft.util.StringDecomposer.getPlainText(component);
+        return plain != null ? plain : "";
+    }
+
+    /** Head hook on {@code ChatListener.showMessageToPlayer}; captures the sender UUID for the upcoming display call. */
+    public static void onChatPlayerBegin(net.minecraft.network.chat.PlayerChatMessage message) {
+        Mc264Adapter ad = active;
+        if (ad == null) {
+            return;
+        }
+        ad.pendingChatSender = (message != null && ad.runtime.isHudMirrorActive()) ? message.sender() : null;
+    }
+
+    /** Tail hook on {@code ChatListener.showMessageToPlayer}; clears any unconsumed sender UUID. */
+    public static void onChatPlayerEnd() {
+        Mc264Adapter ad = active;
+        if (ad != null) {
+            ad.pendingChatSender = null;
+        }
+    }
+
+    /** Head hook on {@code ChatComponent.logChatMessage}; fires only after chat settings, blocking, and visibility filters pass. */
+    public static void onChatMessageDisplayed(net.minecraft.client.multiplayer.chat.GuiMessage message) {
+        Mc264Adapter ad = active;
+        if (ad == null) {
+            return;
+        }
+        java.util.UUID sender = ad.pendingChatSender;
+        if (message == null || !ad.runtime.isHudMirrorActive()) {
+            return;
+        }
+        boolean isPlayer = message.source() == net.minecraft.client.multiplayer.chat.GuiMessageSource.PLAYER;
+        if (isPlayer) {
+            ad.pendingChatSender = null;
+        }
+        int kind = isPlayer
+            ? com.marrow.hostcore.HudBridgeCodec.MSG_KIND_CHAT
+            : com.marrow.hostcore.HudBridgeCodec.MSG_KIND_SYSTEM;
+        long sh = (isPlayer && sender != null) ? sender.getMostSignificantBits() : 0L;
+        long sl = (isPlayer && sender != null) ? sender.getLeastSignificantBits() : 0L;
+        ad.runtime.recordClientMessage(kind, sh, sl, plainHudText(message.content()));
+    }
+
+    /** Tail hook on {@code Hud.setOverlayMessage(Component, boolean)}. */
+    public static void onHudOverlayMessage(Component message) {
+        Mc264Adapter ad = active;
+        if (ad == null || message == null || !ad.runtime.isHudMirrorActive()) {
+            return;
+        }
+        ad.runtime.recordClientMessage(
+            com.marrow.hostcore.HudBridgeCodec.MSG_KIND_ACTIONBAR, 0L, 0L, plainHudText(message)
+        );
+    }
+
+    /** Tail hook on {@code Hud.setTitle(Component)}. */
+    public static void onHudTitle(Component title) {
+        Mc264Adapter ad = active;
+        if (ad == null || title == null || !ad.runtime.isHudMirrorActive()) {
+            return;
+        }
+        ad.runtime.recordClientMessage(
+            com.marrow.hostcore.HudBridgeCodec.MSG_KIND_TITLE, 0L, 0L, plainHudText(title)
+        );
+    }
+
+    /** Tail hook on {@code Hud.setSubtitle(Component)}. */
+    public static void onHudSubtitle(Component subtitle) {
+        Mc264Adapter ad = active;
+        if (ad == null || subtitle == null || !ad.runtime.isHudMirrorActive()) {
+            return;
+        }
+        ad.runtime.recordClientMessage(
+            com.marrow.hostcore.HudBridgeCodec.MSG_KIND_SUBTITLE, 0L, 0L, plainHudText(subtitle)
+        );
+    }
+
+    /** Tail hook on {@code Hud.onDisconnected()}; runs after delayed chat flush and clears mirrored HUD state. */
+    public static void onHudDisconnected() {
+        Mc264Adapter ad = active;
+        if (ad == null) {
+            return;
+        }
+        ad.resetHudMirrorLocal();
+        ad.runtime.clearHudMirror();
+    }
+
+    /** Tail hook on {@code BossHealthOverlay.update(ClientboundBossEventPacket)}. */
+    public static void onBossOverlayUpdate(net.minecraft.network.protocol.game.ClientboundBossEventPacket packet) {
+        Mc264Adapter ad = active;
+        if (ad == null || packet == null) {
+            return;
+        }
+        if (!ad.runtime.isHudMirrorActive()) {
+            if (!ad.trackedBossBars.isEmpty()) {
+                ad.trackedBossBars.clear();
+                ad.bossBarsDirty = false;
+            }
+            return;
+        }
+        packet.dispatch(ad.bossEventHandler);
+    }
+
+    /** Tail hook on {@code BossHealthOverlay.reset()}. */
+    public static void onBossOverlayReset() {
+        Mc264Adapter ad = active;
+        if (ad == null) {
+            return;
+        }
+        if (!ad.trackedBossBars.isEmpty()) {
+            ad.trackedBossBars.clear();
+            ad.bossBarsDirty = true;
+        }
+    }
+
+    private void resetHudMirrorLocal() {
+        pendingChatSender = null;
+        trackedBossBars.clear();
+        bossBarsDirty = false;
+        lastBossBarsNonEmpty = false;
+        lastBossSnapLen = 0;
+        lastBossSnapHash = 0L;
+        lastSidebarNonEmpty = false;
+        lastSidebarSnapLen = 0;
+        lastSidebarSnapHash = 0L;
+    }
+
+    private byte[] ensureHudSnapBuf() {
+        if (hudSnapBuf == null) {
+            hudSnapBuf = new byte[com.marrow.hostcore.HudBridgeCodec.MHD1_MAX_RECORD_BYTES];
+        }
+        return hudSnapBuf;
+    }
+
+    private void syncBossBarsMirror() {
+        if (!bossBarsDirty || !runtime.isHudMirrorActive()) {
+            return;
+        }
+        byte[] buf = ensureHudSnapBuf();
+        if (trackedBossBars.isEmpty()) {
+            if (!lastBossBarsNonEmpty) {
+                bossBarsDirty = false;
+                return;
+            }
+            int len = com.marrow.hostcore.HudBridgeCodec.encodeBossBars(buf, 0, List.of());
+            if (len > 0 && runtime.publishHudMirrorRecord(buf, 0, len)) {
+                lastBossBarsNonEmpty = false;
+                lastBossSnapLen = 0;
+                lastBossSnapHash = 0L;
+                bossBarsDirty = false;
+            }
+            return;
+        }
+        int cap = Math.min(trackedBossBars.size(), com.marrow.hostcore.HudBridgeCodec.BOSS_BAR_MAX_COUNT);
+        ArrayList<com.marrow.hostcore.HudBridgeCodec.BossBarEntry> list = new ArrayList<>(cap);
+        for (TrackedBossBar bar : trackedBossBars.values()) {
+            list.add(new com.marrow.hostcore.HudBridgeCodec.BossBarEntry(bar.name, bar.progress, bar.color));
+            if (list.size() >= cap) {
+                break;
+            }
+        }
+        int len = com.marrow.hostcore.HudBridgeCodec.encodeBossBars(buf, 0, list);
+        if (len <= 0) {
+            return;
+        }
+        long hash = Xxh64.hash(buf, 0, len, 0L);
+        if (lastBossBarsNonEmpty && len == lastBossSnapLen && hash == lastBossSnapHash) {
+            bossBarsDirty = false;
+            return;
+        }
+        if (runtime.publishHudMirrorRecord(buf, 0, len)) {
+            lastBossBarsNonEmpty = true;
+            lastBossSnapLen = len;
+            lastBossSnapHash = hash;
+            bossBarsDirty = false;
+        }
+    }
+
+    private void syncSidebarMirror(Minecraft mc) {
+        net.minecraft.world.scores.Objective obj = null;
+        net.minecraft.world.scores.Scoreboard sb = null;
+        if (mc != null && mc.level != null && mc.player != null) {
+            sb = mc.level.getScoreboard();
+            if (sb != null) {
+                net.minecraft.world.scores.PlayerTeam pt = sb.getPlayersTeam(mc.player.getScoreboardName());
+                if (pt != null) {
+                    java.util.Optional<net.minecraft.world.scores.TeamColor> tc = pt.getColor();
+                    if (tc.isPresent()) {
+                        obj = sb.getDisplayObjective(tc.get().displaySlot());
+                    }
+                }
+                if (obj == null) {
+                    obj = sb.getDisplayObjective(net.minecraft.world.scores.DisplaySlot.SIDEBAR);
+                }
+            }
+        }
+        if (obj == null || sb == null) {
+            if (lastSidebarNonEmpty) {
+                byte[] buf = ensureHudSnapBuf();
+                int len = com.marrow.hostcore.HudBridgeCodec.encodeSidebar(buf, 0, List.of());
+                if (len > 0 && runtime.publishHudMirrorRecord(buf, 0, len)) {
+                    lastSidebarNonEmpty = false;
+                    lastSidebarSnapLen = 0;
+                    lastSidebarSnapHash = 0L;
+                }
+            }
+            return;
+        }
+        java.util.Collection<net.minecraft.world.scores.PlayerScoreEntry> raw = sb.listPlayerScores(obj);
+        ArrayList<net.minecraft.world.scores.PlayerScoreEntry> visible = new ArrayList<>(raw.size());
+        for (net.minecraft.world.scores.PlayerScoreEntry entry : raw) {
+            if (entry != null && !entry.isHidden()) {
+                visible.add(entry);
+            }
+        }
+        visible.sort(SIDEBAR_SCORE_ORDER);
+        int entryCount = Math.min(visible.size(), com.marrow.hostcore.HudBridgeCodec.SIDEBAR_MAX_LINES - 1);
+        ArrayList<com.marrow.hostcore.HudBridgeCodec.SidebarEntry> lines = new ArrayList<>(1 + entryCount);
+        lines.add(new com.marrow.hostcore.HudBridgeCodec.SidebarEntry(plainHudText(obj.getDisplayName()), 0));
+        for (int i = 0; i < entryCount; i++) {
+            net.minecraft.world.scores.PlayerScoreEntry entry = visible.get(i);
+            net.minecraft.world.scores.PlayerTeam team = sb.getPlayersTeam(entry.owner());
+            Component formatted = net.minecraft.world.scores.PlayerTeam.formatNameForTeam(team, entry.ownerName());
+            lines.add(new com.marrow.hostcore.HudBridgeCodec.SidebarEntry(plainHudText(formatted), entry.value()));
+        }
+        byte[] buf = ensureHudSnapBuf();
+        int len = com.marrow.hostcore.HudBridgeCodec.encodeSidebar(buf, 0, lines);
+        if (len <= 0) {
+            return;
+        }
+        long hash = Xxh64.hash(buf, 0, len, 0L);
+        if (!lastSidebarNonEmpty || len != lastSidebarSnapLen || hash != lastSidebarSnapHash) {
+            if (runtime.publishHudMirrorRecord(buf, 0, len)) {
+                lastSidebarNonEmpty = true;
+                lastSidebarSnapLen = len;
+                lastSidebarSnapHash = hash;
+            }
+        }
+    }
+
+    private void syncHudMirror(Minecraft mc) {
+        pendingChatSender = null;
+        if (!runtime.isHudMirrorActive()) {
+            if (lastBossBarsNonEmpty || lastSidebarNonEmpty || !trackedBossBars.isEmpty()) {
+                resetHudMirrorLocal();
+                runtime.clearHudMirror();
+            }
+            return;
+        }
+        syncBossBarsMirror();
+        syncSidebarMirror(mc);
+    }
+
     private void syncMenuMirror(Minecraft mc) {
         AbstractContainerMenu menu = openClientMenu(mc);
         AbstractContainerMenu invMenu = (mc != null && mc.player != null) ? mc.player.inventoryMenu : null;
@@ -4088,6 +4446,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 0L);
         }
         ad.localCrosshair = CrosshairSnapshot.NONE;
+        ad.resetHudMirrorLocal();
         ad.audio.onWorldClosed();
         ad.leaveRemoteServer();
     }
@@ -4107,6 +4466,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.chunkIngestTouched = false;
         ad.lastWarnedMirrorBudgetEvents = 0L;
         ad.lastClientLevel = null;
+        ad.resetHudMirrorLocal();
         ad.audio.shutdown();
         ad.worldBridge.close();
         if (ad.lightPass != null) {
@@ -4258,6 +4618,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (wantHud && ((renderLevel && !hudHidden) || (renderGui && ad.marrowScreenOpen))) {
             Minecraft mc = ad.client;
             ad.syncViewport(mc);
+            if (ad.bossBarsDirty) {
+                ad.syncBossBarsMirror();
+            }
             ad.runtime.flushInputToHostFrame();
             float pt = (mc != null && mc.getDeltaTracker() != null)
                 ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)
@@ -4501,15 +4864,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (level.isClientSide() && !ad.isClientChunkOwner()) {
             return;
         }
+        int dim = dimensionId(level);
+        int bx = pos.getX();
+        int by = pos.getY();
+        int bz = pos.getZ();
         ad.chunkIngestTouched = true;
-        ad.chunkIngestQueue.enqueueSection(
-            dimensionId(level),
-            pos.getX() >> 4,
-            pos.getY() >> 4,
-            pos.getZ() >> 4,
-            true
-        );
+        ad.chunkIngestQueue.enqueueSection(dim, bx >> 4, by >> 4, bz >> 4, true);
         ad.warnIfChunkQueueOverflowed();
+        if (ad.runtime.isWorldReadActive()) {
+            BlockState st = chunk.getBlockState(pos);
+            int stateId = (st == null || st.isAir()) ? 0 : Math.max(0, Block.getId(st));
+            ad.runtime.recordBlockChange(dim, bx, by, bz, stateId);
+        }
     }
 
     public static void onServerLightUpdate(ServerChunkCache cache, SectionPos pos) {
@@ -4571,6 +4937,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.drainChunkUnloadsOnly();
             }
         } else if (newLevel != prev && ad.isClientChunkOwner()) {
+            ad.runtime.clearBlockChangeMirror();
             ad.chunkIngestQueue.unloadAllTracked();
             ad.drainChunkUnloadsOnly();
         }

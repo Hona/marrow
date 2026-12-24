@@ -1229,6 +1229,40 @@ priv fn bmod_decode_read_u32_slice(src: [u8], mut out: [u8]) -> u32 {
     total
 }
 
+priv fn bmod_decode_client_message_slice(src: [u8], mut out: [u8]) -> Option<ClientMessage> {
+    if src.len() < 37u64 || src[0u64] != 1u8 {
+        return .None
+    }
+    let .Some(meta) = decode_client_message(src[1u64..33u64]) else {
+        return .None
+    }
+    let copied: u64 = wire.get_u32_le(src, 33u64).to_u64()
+    if copied > src.len() - 37u64 {
+        return .None
+    }
+    let _w: u64 = copy_bytes_into(src[37u64..(37u64 + copied)], mut out)
+    .Some(meta)
+}
+
+priv fn bmod_decode_block_change_list_slice(src: [u8], max_out: u64, mut out: [BlockChange]) -> u32 {
+    let .Some(raw_count) = decode_u32_resp(src) else { return 0u32 }
+    let count: u64 = raw_count.to_u64()
+    let lim: u64 = if max_out < out.len() { max_out } else { out.len() }
+    let avail: u64 = if src.len() >= 4u64 { (src.len() - 4u64) / BLOCK_CHANGE_WIRE_BYTES } else { 0u64 }
+    let n: u64 = if count < lim { count } else { lim }
+    let m: u64 = if n < avail { n } else { avail }
+    let i: u64 = 0u64
+    while i < m {
+        let off: u64 = 4u64 + i * BLOCK_CHANGE_WIRE_BYTES
+        let .Some(rec) = decode_block_change(src[off..(off + BLOCK_CHANGE_WIRE_BYTES)]) else {
+            return i.to_u32()
+        }
+        out[i] = rec
+        i += 1u64
+    }
+    m.to_u32()
+}
+
 priv fn bmod_decode_net_recv_slice(src: [u8], mut out: [u8]) -> Option<(u32, u32)> {
     let r: prim.ByteReader = prim.ByteReader.new(src)
     let .Some(tag) = r.read_u8() else { return .None }
@@ -2192,6 +2226,88 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
     fn menu_offers(mut out: [MenuOffer]) -> u32 {
         bmod_call_menu_offer_list(ctx, abi_vtable.SVC_UI, OP_UI_MENU_OFFERS, mut out)
     }
+    fn client_message_next(after_seq: u64, mut text: [u8]) -> Option<ClientMessage> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return .None
+        }
+        let hard: u64 = CLIENT_MESSAGE_MAX_BYTES.to_u64()
+        let capped: u64 = if text.len() < hard { text.len() } else { hard }
+        let max_bytes: u64 = bmod_clamp_items(capped, 37u64, 1u64)
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, after_seq)
+        wire.put_u32_le(mut req, 8u64, max_bytes.to_u32())
+        let need: u64 = 37u64 + max_bytes
+        if max_bytes <= 512u64 {
+            let resp: [u8; 549] = [0u8; 549]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_CLIENT_MESSAGE_NEXT, req, mut resp[0u64..need]) else {
+                return .None
+            }
+            return bmod_decode_client_message_slice(resp[0u64..n], mut text)
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_CLIENT_MESSAGE_NEXT, req, mut resp.view_of_mut()) else {
+            return .None
+        }
+        bmod_decode_client_message_slice(resp.view_of()[0u64..n], mut text)
+    }
+    fn boss_bar(index: u32, mut name: [u8]) -> Option<(u32, f32, u8)> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return .None
+        }
+        let hard: u64 = BOSS_BAR_MAX_NAME_BYTES.to_u64()
+        let capped: u64 = if name.len() < hard { name.len() } else { hard }
+        let max_bytes: u64 = bmod_clamp_items(capped, 14u64, 1u64)
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, index)
+        wire.put_u32_le(mut req, 4u64, max_bytes.to_u32())
+        let need: u64 = 14u64 + max_bytes
+        let resp: [u8; 526] = [0u8; 526]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_BOSS_BAR, req, mut resp[0u64..need]) else {
+            return .None
+        }
+        if n < 14u64 || resp[0u64] != 1u8 {
+            return .None
+        }
+        let color: u8 = resp[1u64]
+        if !boss_bar_color_valid(color) {
+            return .None
+        }
+        let name_len: u32 = wire.get_u32_le(resp, 2u64)
+        let progress: f32 = wire.get_f32_le(resp, 6u64)
+        let copied: u64 = wire.get_u32_le(resp, 10u64).to_u64()
+        if copied > n - 14u64 {
+            return .None
+        }
+        let _w: u64 = copy_bytes_into(resp[14u64..(14u64 + copied)], mut name)
+        .Some((name_len, progress, color))
+    }
+    fn sidebar_line(index: u32, mut text: [u8]) -> Option<(u32, i32)> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return .None
+        }
+        let hard: u64 = SIDEBAR_MAX_LINE_BYTES.to_u64()
+        let capped: u64 = if text.len() < hard { text.len() } else { hard }
+        let max_bytes: u64 = bmod_clamp_items(capped, 13u64, 1u64)
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, index)
+        wire.put_u32_le(mut req, 4u64, max_bytes.to_u32())
+        let need: u64 = 13u64 + max_bytes
+        let resp: [u8; 525] = [0u8; 525]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_SIDEBAR_LINE, req, mut resp[0u64..need]) else {
+            return .None
+        }
+        if n < 13u64 || resp[0u64] != 1u8 {
+            return .None
+        }
+        let text_len: u32 = wire.get_u32_le(resp, 1u64)
+        let score: i32 = wire.get_i32_le(resp, 5u64)
+        let copied: u64 = wire.get_u32_le(resp, 9u64).to_u64()
+        if copied > n - 13u64 {
+            return .None
+        }
+        let _w: u64 = copy_bytes_into(resp[13u64..(13u64 + copied)], mut text)
+        .Some((text_len, score))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2807,6 +2923,33 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
             return .None
         }
         decode_entity_info(out[1u64..1u64 + ENTITY_INFO_WIRE_BYTES])
+    }
+    fn block_changes(after_seq: u64, mut out: [BlockChange]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || out.len() == 0u64 {
+            return 0u32
+        }
+        let hard: u64 = BLOCK_CHANGE_RING_CAP.to_u64()
+        let capped: u64 = if out.len() < hard { out.len() } else { hard }
+        let max_out: u64 = bmod_clamp_items(capped, 4u64, BLOCK_CHANGE_WIRE_BYTES)
+        if max_out == 0u64 {
+            return 0u32
+        }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, after_seq)
+        wire.put_u32_le(mut req, 8u64, max_out.to_u32())
+        let need: u64 = 4u64 + max_out * BLOCK_CHANGE_WIRE_BYTES
+        if max_out <= 64u64 {
+            let resp: [u8; 1796] = [0u8; 1796]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_CHANGES, req, mut resp[0u64..need]) else {
+                return 0u32
+            }
+            return bmod_decode_block_change_list_slice(resp[0u64..n], max_out, mut out)
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_CHANGES, req, mut resp.view_of_mut()) else {
+            return 0u32
+        }
+        bmod_decode_block_change_list_slice(resp.view_of()[0u64..n], max_out, mut out)
     }
     fn player_vitals(player_id: u32) -> Option<PlayerVitals> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {

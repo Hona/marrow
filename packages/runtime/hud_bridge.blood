@@ -1,0 +1,698 @@
+namespace runtime
+
+// Off-heap client HUD mirror (`MHD1`, Java -> Blood) for `Ui.client_message_next`,
+// `Ui.boss_bar`, and `Ui.sidebar_line`, plus the off-heap block-change mirror (`MBC1`,
+// Java -> Blood) for `WorldRead.block_changes`. Both travel over `DualSpscRing`
+// sideband channels published via config keys so `ABI_SCHEMA_HASH` stays unchanged.
+
+/// Four-byte little-endian magic `"MHD1"` (`0x3144484D`) for client HUD mirror records.
+pub const MHD1_MAGIC: u32 = 0x3144_484Du32
+/// Fixed byte size of the common `MHD1` record header (`magic: u32`, `op: u32`).
+pub const MHD1_HEADER_BYTES: u64 = 8u64
+/// `MHD1` opcode: clear mirrored client messages, boss bars, and sidebar lines (`8 B`).
+pub const MHD1_OP_CLEAR: u32 = 0u32
+/// `MHD1` opcode: append one displayed client message (`40 + text_len B`).
+pub const MHD1_OP_MESSAGE: u32 = 1u32
+/// `MHD1` opcode: replace the active boss bar snapshot (`12 + sum(8 + name_len) B`).
+pub const MHD1_OP_BOSS_BARS: u32 = 2u32
+/// `MHD1` opcode: replace the active scoreboard sidebar snapshot (`12 + sum(8 + text_len) B`).
+pub const MHD1_OP_SIDEBAR: u32 = 3u32
+/// Fixed header byte size of one `MHD1_OP_MESSAGE` record before its UTF-8 text payload.
+pub const MHD1_MSG_HEADER_BYTES: u64 = 40u64
+/// Fixed header byte size of `MHD1_OP_BOSS_BARS` and `MHD1_OP_SIDEBAR` records.
+pub const MHD1_LIST_HEADER_BYTES: u64 = 12u64
+/// Fixed per-entry header byte size inside `MHD1_OP_BOSS_BARS` and `MHD1_OP_SIDEBAR`.
+pub const MHD1_ENTRY_HEADER_BYTES: u64 = 8u64
+/// Maximum byte size of a single `MHD1` record (`12 + 32 * (8 + 512)` = `16652`).
+pub const MHD1_MAX_RECORD_BYTES: u64 = 16652u64
+
+/// Four-byte little-endian magic `"MBC1"` (`0x3143424D`) for mirrored block-change records.
+pub const MBC1_MAGIC: u32 = 0x3143_424Du32
+/// Fixed byte size of the common `MBC1` record header (`magic: u32`, `op: u32`).
+pub const MBC1_HEADER_BYTES: u64 = 8u64
+/// `MBC1` opcode: clear all retained block-change records (`8 B`).
+pub const MBC1_OP_CLEAR: u32 = 0u32
+/// `MBC1` opcode: append one mirrored block-change record (`36 B`).
+pub const MBC1_OP_CHANGE: u32 = 1u32
+/// Exact byte size of one `MBC1_OP_CHANGE` record (`8 + 28` bytes).
+pub const MBC1_CHANGE_BYTES: u64 = 36u64
+
+priv const RT_HUD_MIRROR_DRAIN_MAX: u32 = 512u32
+priv const RT_BLOCK_CHANGE_DRAIN_MAX: u32 = 8192u32
+
+/// One retained displayed client message inside `HudMirrorState`.
+pub struct HudMsgEntry {
+    /// Message metadata (`seq`, `kind`, `sender_hi`, `sender_lo`, `text_len`).
+    pub meta: marrow.ClientMessage
+    /// Valid plain UTF-8 text bytes (`text.len() == meta.text_len`).
+    pub text: Vec<u8>
+}
+
+/// One mirrored active client boss bar inside `HudMirrorState`.
+pub struct HudBossBarEntry {
+    /// Valid plain UTF-8 boss bar name bytes (at most `marrow.BOSS_BAR_MAX_NAME_BYTES`).
+    pub name: Vec<u8>
+    /// Clamped progress in `0.0..=1.0`.
+    pub progress: f32
+    /// Boss bar color (`marrow.BOSS_BAR_COLOR_*`, `0..=6`).
+    pub color: u8
+}
+
+/// One mirrored active scoreboard sidebar line inside `HudMirrorState`.
+pub struct HudSidebarEntry {
+    /// Valid plain UTF-8 line bytes (at most `marrow.SIDEBAR_MAX_LINE_BYTES`).
+    pub text: Vec<u8>
+    /// Score value (`0` for title index `0`).
+    pub score: i32
+}
+
+/// Mirrored client HUD read state (bounded message ring, boss bars, and sidebar lines).
+pub struct HudMirrorState {
+    /// Circular backing buffer of retained client messages (capped at `marrow.CLIENT_MESSAGE_RING_CAP`).
+    pub messages: Vec<HudMsgEntry>
+    /// Index of the oldest retained message in `messages`.
+    pub msg_head: u64
+    /// Number of valid retained messages (`0..=marrow.CLIENT_MESSAGE_RING_CAP`).
+    pub msg_len: u64
+    /// Active boss bars in display order (capped at `marrow.BOSS_BAR_MAX_COUNT`).
+    pub boss_bars: Vec<HudBossBarEntry>
+    /// Active scoreboard sidebar lines (`0` is title, `1..` are sorted entries; capped at `marrow.SIDEBAR_MAX_LINES`).
+    pub sidebar: Vec<HudSidebarEntry>
+}
+
+/// Bounded circular ring of mirrored `marrow.BlockChange` records (capped at `marrow.BLOCK_CHANGE_RING_CAP`).
+pub struct BlockChangeRingState {
+    /// Circular backing storage (capped at `marrow.BLOCK_CHANGE_RING_CAP`).
+    pub entries: Vec<marrow.BlockChange>
+    /// Index of the oldest retained entry in `entries`.
+    pub head: u64
+    /// Number of valid retained entries (`0..=marrow.BLOCK_CHANGE_RING_CAP`).
+    pub len: u64
+}
+
+/// Returns an empty `HudMirrorState`.
+pub fn rt_hud_state_new() -> HudMirrorState {
+    HudMirrorState {
+        messages: Vec.new<HudMsgEntry>(),
+        msg_head: 0u64,
+        msg_len: 0u64,
+        boss_bars: Vec.new<HudBossBarEntry>(),
+        sidebar: Vec.new<HudSidebarEntry>(),
+    }
+}
+
+/// Returns an empty `BlockChangeRingState`.
+pub fn rt_block_change_state_new() -> BlockChangeRingState {
+    BlockChangeRingState {
+        entries: Vec.new<marrow.BlockChange>(),
+        head: 0u64,
+        len: 0u64,
+    }
+}
+
+/// Clears all mirrored client messages, boss bars, and sidebar lines on `b`.
+pub fn rt_hud_clear_local(mut b: HostBridge) {
+    b.hud.messages.clear()
+    b.hud.msg_head = 0u64
+    b.hud.msg_len = 0u64
+    b.hud.boss_bars.clear()
+    b.hud.sidebar.clear()
+}
+
+/// Clears all retained mirrored block changes on `b`.
+pub fn rt_block_changes_clear_local(mut b: HostBridge) {
+    b.block_changes.entries.clear()
+    b.block_changes.head = 0u64
+    b.block_changes.len = 0u64
+}
+
+priv fn rt_hud_copy_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Encodes an 8-byte `MHD1_OP_CLEAR` record into `out`.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_encode_clear(mut out: [u8]) -> bool {
+    if out.len() < MHD1_HEADER_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MHD1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MHD1_OP_CLEAR)
+    true
+}
+
+/// Encodes an `MHD1_OP_MESSAGE` record into `out`, returning the exact byte count written or `0`
+/// when `out` is too small, `seq == 0`, `kind` is invalid, or `text` exceeds `CLIENT_MESSAGE_MAX_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_encode_message(
+    mut out: [u8],
+    seq: u64,
+    kind: u8,
+    sender_hi: u64,
+    sender_lo: u64,
+    text: [u8],
+) -> u64 {
+    if seq == 0u64 || !marrow.msg_kind_valid(kind) || text.len() > marrow.CLIENT_MESSAGE_MAX_BYTES.to_u64() {
+        return 0u64
+    }
+    let total: u64 = MHD1_MSG_HEADER_BYTES + text.len()
+    if out.len() < total {
+        return 0u64
+    }
+    let sh: u64 = if kind == marrow.MSG_KIND_CHAT { sender_hi } else { 0u64 }
+    let sl: u64 = if kind == marrow.MSG_KIND_CHAT { sender_lo } else { 0u64 }
+    wire.put_u32_le(mut out, 0u64, MHD1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MHD1_OP_MESSAGE)
+    wire.put_u64_le(mut out, 8u64, seq)
+    wire.put_u64_le(mut out, 16u64, sh)
+    wire.put_u64_le(mut out, 24u64, sl)
+    wire.put_u32_le(mut out, 32u64, text.len().to_u32())
+    out[36u64] = kind
+    out[37u64] = 0u8
+    out[38u64] = 0u8
+    out[39u64] = 0u8
+    let i: u64 = 0u64
+    while i < text.len() {
+        out[MHD1_MSG_HEADER_BYTES + i] = text[i]
+        i += 1u64
+    }
+    total
+}
+
+/// Encodes an 8-byte `MBC1_OP_CLEAR` record into `out`.
+@budget(max_heap_allocs: 0)
+pub fn rt_block_change_encode_clear(mut out: [u8]) -> bool {
+    if out.len() < MBC1_HEADER_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MBC1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MBC1_OP_CLEAR)
+    true
+}
+
+/// Encodes a 36-byte `MBC1_OP_CHANGE` record into `out`.
+@budget(max_heap_allocs: 0)
+pub fn rt_block_change_encode(mut out: [u8], rec: marrow.BlockChange) -> bool {
+    if rec.seq == 0u64 || out.len() < MBC1_CHANGE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MBC1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MBC1_OP_CHANGE)
+    marrow.encode_block_change(mut out[8u64..MBC1_CHANGE_BYTES], rec)
+}
+
+/// Validates and applies one `MHD1` record to `st`, returning `false` without mutating `st`
+/// on malformed, invalid-UTF-8, or non-increasing-sequence records.
+pub fn rt_hud_apply_record(mut st: HudMirrorState, src: [u8]) -> bool {
+    if src.len() < MHD1_HEADER_BYTES || wire.get_u32_le(src, 0u64) != MHD1_MAGIC {
+        return false
+    }
+    let op: u32 = wire.get_u32_le(src, 4u64)
+    if op == MHD1_OP_CLEAR {
+        if src.len() != MHD1_HEADER_BYTES {
+            return false
+        }
+        st.messages.clear()
+        st.msg_head = 0u64
+        st.msg_len = 0u64
+        st.boss_bars.clear()
+        st.sidebar.clear()
+        return true
+    }
+    if op == MHD1_OP_MESSAGE {
+        if src.len() < MHD1_MSG_HEADER_BYTES {
+            return false
+        }
+        let seq: u64 = wire.get_u64_le(src, 8u64)
+        let raw_sh: u64 = wire.get_u64_le(src, 16u64)
+        let raw_sl: u64 = wire.get_u64_le(src, 24u64)
+        let text_len: u32 = wire.get_u32_le(src, 32u64)
+        let kind: u8 = src[36u64]
+        if seq == 0u64
+            || !marrow.msg_kind_valid(kind)
+            || text_len > marrow.CLIENT_MESSAGE_MAX_BYTES
+            || src.len() != MHD1_MSG_HEADER_BYTES + text_len.to_u64()
+        {
+            return false
+        }
+        if st.msg_len > 0u64 {
+            let last_idx: u64 = (st.msg_head + st.msg_len - 1u64) % st.messages.len()
+            if seq <= st.messages[last_idx].meta.seq {
+                return false
+            }
+        }
+        let payload: [u8] = src[MHD1_MSG_HEADER_BYTES..src.len()]
+        if payload.len() > 0u64 && !std.bytes.is_valid_utf8(payload) {
+            return false
+        }
+        let entry: HudMsgEntry = HudMsgEntry {
+            meta: marrow.ClientMessage {
+                seq: seq,
+                kind: kind,
+                sender_hi: if kind == marrow.MSG_KIND_CHAT { raw_sh } else { 0u64 },
+                sender_lo: if kind == marrow.MSG_KIND_CHAT { raw_sl } else { 0u64 },
+                text_len: text_len,
+            },
+            text: rt_hud_copy_vec(payload),
+        }
+        let cap: u64 = marrow.CLIENT_MESSAGE_RING_CAP.to_u64()
+        if st.messages.len() < cap && st.msg_len == st.messages.len() && st.msg_head == 0u64 {
+            st.messages.push(move entry)
+            st.msg_len += 1u64
+        } else if st.msg_len < cap {
+            let slot: u64 = (st.msg_head + st.msg_len) % cap
+            if slot < st.messages.len() {
+                st.messages[slot] = move entry
+            } else {
+                st.messages.push(move entry)
+            }
+            st.msg_len += 1u64
+        } else {
+            let slot: u64 = st.msg_head
+            st.messages[slot] = move entry
+            st.msg_head = (slot + 1u64) % cap
+        }
+        return true
+    }
+    if op == MHD1_OP_BOSS_BARS {
+        if src.len() < MHD1_LIST_HEADER_BYTES {
+            return false
+        }
+        let count: u32 = wire.get_u32_le(src, 8u64)
+        if count > marrow.BOSS_BAR_MAX_COUNT {
+            return false
+        }
+        let cur: u64 = MHD1_LIST_HEADER_BYTES
+        let i: u32 = 0u32
+        while i < count {
+            if src.len() - cur < MHD1_ENTRY_HEADER_BYTES {
+                return false
+            }
+            let color: u8 = src[cur + 4u64]
+            let nlen: u64 = wire.get_u16_le(src, cur + 6u64).to_u64()
+            if !marrow.boss_bar_color_valid(color)
+                || nlen > marrow.BOSS_BAR_MAX_NAME_BYTES.to_u64()
+                || src.len() - (cur + MHD1_ENTRY_HEADER_BYTES) < nlen
+            {
+                return false
+            }
+            let ns: u64 = cur + MHD1_ENTRY_HEADER_BYTES
+            if nlen > 0u64 && !std.bytes.is_valid_utf8(src[ns..(ns + nlen)]) {
+                return false
+            }
+            cur = ns + nlen
+            i += 1u32
+        }
+        if cur != src.len() {
+            return false
+        }
+        st.boss_bars.clear()
+        let pos: u64 = MHD1_LIST_HEADER_BYTES
+        let j: u32 = 0u32
+        while j < count {
+            let raw_prog: f32 = wire.get_f32_le(src, pos)
+            let prog: f32 = if !std.f32.is_finite(raw_prog) || raw_prog < 0.0f32 {
+                0.0f32
+            } else if raw_prog > 1.0f32 {
+                1.0f32
+            } else {
+                raw_prog
+            }
+            let color: u8 = src[pos + 4u64]
+            let nlen: u64 = wire.get_u16_le(src, pos + 6u64).to_u64()
+            let ns: u64 = pos + MHD1_ENTRY_HEADER_BYTES
+            st.boss_bars.push(HudBossBarEntry {
+                name: rt_hud_copy_vec(src[ns..(ns + nlen)]),
+                progress: prog,
+                color: color,
+            })
+            pos = ns + nlen
+            j += 1u32
+        }
+        return true
+    }
+    if op == MHD1_OP_SIDEBAR {
+        if src.len() < MHD1_LIST_HEADER_BYTES {
+            return false
+        }
+        let count: u32 = wire.get_u32_le(src, 8u64)
+        if count > marrow.SIDEBAR_MAX_LINES {
+            return false
+        }
+        let cur: u64 = MHD1_LIST_HEADER_BYTES
+        let i: u32 = 0u32
+        while i < count {
+            if src.len() - cur < MHD1_ENTRY_HEADER_BYTES {
+                return false
+            }
+            let tlen: u64 = wire.get_u16_le(src, cur + 4u64).to_u64()
+            if tlen > marrow.SIDEBAR_MAX_LINE_BYTES.to_u64()
+                || src.len() - (cur + MHD1_ENTRY_HEADER_BYTES) < tlen
+            {
+                return false
+            }
+            let ts: u64 = cur + MHD1_ENTRY_HEADER_BYTES
+            if tlen > 0u64 && !std.bytes.is_valid_utf8(src[ts..(ts + tlen)]) {
+                return false
+            }
+            cur = ts + tlen
+            i += 1u32
+        }
+        if cur != src.len() {
+            return false
+        }
+        st.sidebar.clear()
+        let pos: u64 = MHD1_LIST_HEADER_BYTES
+        let j: u32 = 0u32
+        while j < count {
+            let score: i32 = wire.get_i32_le(src, pos)
+            let tlen: u64 = wire.get_u16_le(src, pos + 4u64).to_u64()
+            let ts: u64 = pos + MHD1_ENTRY_HEADER_BYTES
+            st.sidebar.push(HudSidebarEntry {
+                text: rt_hud_copy_vec(src[ts..(ts + tlen)]),
+                score: score,
+            })
+            pos = ts + tlen
+            j += 1u32
+        }
+        return true
+    }
+    false
+}
+
+/// Returns the backing index in `st.messages` of the oldest retained entry with `seq > after_seq`.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_find_message_next(st: HudMirrorState, after_seq: u64) -> Option<u64> {
+    if st.msg_len == 0u64 {
+        return .None
+    }
+    let cap: u64 = st.messages.len()
+    let lo: u64 = 0u64
+    let hi: u64 = st.msg_len
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let idx: u64 = (st.msg_head + mid) % cap
+        if st.messages[idx].meta.seq <= after_seq {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= st.msg_len {
+        return .None
+    }
+    .Some((st.msg_head + lo) % cap)
+}
+
+/// Validates and applies one `MBC1` record to `st`, returning `false` on malformed or
+/// non-increasing-sequence records.
+pub fn rt_block_change_apply_record(mut st: BlockChangeRingState, src: [u8]) -> bool {
+    if src.len() < MBC1_HEADER_BYTES || wire.get_u32_le(src, 0u64) != MBC1_MAGIC {
+        return false
+    }
+    let op: u32 = wire.get_u32_le(src, 4u64)
+    if op == MBC1_OP_CLEAR {
+        if src.len() != MBC1_HEADER_BYTES {
+            return false
+        }
+        st.entries.clear()
+        st.head = 0u64
+        st.len = 0u64
+        return true
+    }
+    if op != MBC1_OP_CHANGE || src.len() != MBC1_CHANGE_BYTES {
+        return false
+    }
+    let .Some(rec) = marrow.decode_block_change(src[8u64..MBC1_CHANGE_BYTES]) else {
+        return false
+    }
+    if rec.seq == 0u64 {
+        return false
+    }
+    if st.len > 0u64 {
+        let last_idx: u64 = (st.head + st.len - 1u64) % st.entries.len()
+        if rec.seq <= st.entries[last_idx].seq {
+            return false
+        }
+    }
+    let cap: u64 = marrow.BLOCK_CHANGE_RING_CAP.to_u64()
+    if st.entries.len() < cap && st.len == st.entries.len() && st.head == 0u64 {
+        st.entries.push(rec)
+        st.len += 1u64
+    } else if st.len < cap {
+        let slot: u64 = (st.head + st.len) % cap
+        if slot < st.entries.len() {
+            st.entries[slot] = rec
+        } else {
+            st.entries.push(rec)
+        }
+        st.len += 1u64
+    } else {
+        let slot: u64 = st.head
+        st.entries[slot] = rec
+        st.head = (slot + 1u64) % cap
+    }
+    true
+}
+
+/// Copies up to `out.len()` retained `BlockChange` entries with `seq > after_seq` in ascending
+/// `seq` order and returns the count written.
+@budget(max_heap_allocs: 0)
+pub fn rt_block_changes_read(st: BlockChangeRingState, after_seq: u64, mut out: [marrow.BlockChange]) -> u32 {
+    if st.len == 0u64 || out.len() == 0u64 {
+        return 0u32
+    }
+    let cap: u64 = st.entries.len()
+    let lo: u64 = 0u64
+    let hi: u64 = st.len
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let idx: u64 = (st.head + mid) % cap
+        if st.entries[idx].seq <= after_seq {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let avail: u64 = st.len - lo
+    let n: u64 = if avail < out.len() { avail } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = st.entries[(st.head + lo + i) % cap]
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Drains up to `max_records` `MHD1` records from `ring_addr` into `st`.
+/// Returns `0` with zero heap allocations when the ring is empty, invalid, or corrupt.
+pub fn rt_drain_hud_mirror_ring(
+    mut st: HudMirrorState,
+    ring_addr: u64,
+    ring_len: u64,
+    max_records: u32,
+) -> u32 needs { sys.SysC } {
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || max_records == 0u32
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u32
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u32
+    }
+    let first_len: i64 = dual_ring_peek_len(ring_addr)
+    if first_len == DUAL_RING_EMPTY || first_len == DUAL_RING_CORRUPT {
+        return 0u32
+    }
+    let small: [u8; 512] = [0u8; 512]
+    let buf: Vec<u8> = Vec.new<u8>()
+    let applied: u32 = 0u32
+    let seen: u32 = 0u32
+    let cur_len: i64 = first_len
+    while seen < max_records && cur_len >= 0i64 {
+        seen += 1u32
+        let rec_len: u64 = cur_len.to_u64()
+        if rec_len < MHD1_HEADER_BYTES || rec_len > MHD1_MAX_RECORD_BYTES {
+            let drop_buf: [u8; 0] = []
+            let _d: i64 = dual_ring_pop(ring_addr, mut drop_buf)
+        } else if rec_len <= 512u64 {
+            let got: i64 = dual_ring_pop(ring_addr, mut small[0u64..rec_len])
+            if got == cur_len {
+                if rt_hud_apply_record(mut st, small[0u64..rec_len]) {
+                    applied += 1u32
+                }
+            } else if got == DUAL_RING_CORRUPT {
+                break
+            }
+        } else {
+            while buf.len() < rec_len {
+                buf.push(0u8)
+            }
+            let bv = buf.view_of_mut()
+            let got: i64 = dual_ring_pop(ring_addr, mut bv[0u64..rec_len])
+            if got == cur_len {
+                if rt_hud_apply_record(mut st, buf.view_of()[0u64..rec_len]) {
+                    applied += 1u32
+                }
+            } else if got == DUAL_RING_CORRUPT {
+                break
+            }
+        }
+        cur_len = dual_ring_peek_len(ring_addr)
+    }
+    applied
+}
+
+/// Drains up to `max_records` `MBC1` records from `ring_addr` into `st`.
+/// Uses a fixed 36-byte stack scratch buffer and returns `0` with zero heap allocations when empty.
+pub fn rt_drain_block_change_ring(
+    mut st: BlockChangeRingState,
+    ring_addr: u64,
+    ring_len: u64,
+    max_records: u32,
+) -> u32 needs { sys.SysC } {
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || max_records == 0u32
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u32
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u32
+    }
+    let first_len: i64 = dual_ring_peek_len(ring_addr)
+    if first_len == DUAL_RING_EMPTY || first_len == DUAL_RING_CORRUPT {
+        return 0u32
+    }
+    let rec: [u8; 36] = [0u8; 36]
+    let applied: u32 = 0u32
+    let seen: u32 = 0u32
+    let cur_len: i64 = first_len
+    while seen < max_records && cur_len >= 0i64 {
+        seen += 1u32
+        let rec_len: u64 = cur_len.to_u64()
+        if rec_len != MBC1_HEADER_BYTES && rec_len != MBC1_CHANGE_BYTES {
+            let drop_buf: [u8; 0] = []
+            let _d: i64 = dual_ring_pop(ring_addr, mut drop_buf)
+        } else {
+            let got: i64 = dual_ring_pop(ring_addr, mut rec[0u64..rec_len])
+            if got == cur_len {
+                if rt_block_change_apply_record(mut st, rec[0u64..rec_len]) {
+                    applied += 1u32
+                }
+            } else if got == DUAL_RING_CORRUPT {
+                break
+            }
+        }
+        cur_len = dual_ring_peek_len(ring_addr)
+    }
+    applied
+}
+
+/// Refreshes the cached `MHD1` or `MBC1` ring descriptor when `marrow_set_config` updates its key.
+pub fn rt_hud_refresh_cfg_key(mut b: HostBridge, key: str, val: str) {
+    if key == CFG_HUD_MIRROR_RING {
+        rt_refresh_menu_ring_cfg(
+            .Some(val.clone()),
+            mut b.hud_mirror_ring_cfg,
+            mut b.hud_mirror_ring_addr,
+            mut b.hud_mirror_ring_len,
+        )
+    } else if key == CFG_BLOCK_CHANGE_RING {
+        rt_refresh_menu_ring_cfg(
+            .Some(val.clone()),
+            mut b.block_change_ring_cfg,
+            mut b.block_change_ring_addr,
+            mut b.block_change_ring_len,
+        )
+    }
+}
+
+/// Drains `b.hud` from the already-cached `hud_mirror_ring_addr` without a config map lookup.
+pub fn rt_drain_hud_mirror_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    if b.hud_mirror_ring_addr == 0u64 {
+        return 0u32
+    }
+    let applied: u32 = rt_drain_hud_mirror_ring(
+        mut b.hud,
+        b.hud_mirror_ring_addr,
+        b.hud_mirror_ring_len,
+        RT_HUD_MIRROR_DRAIN_MAX,
+    )
+    if applied == 0u32
+        && b.diag_ring_addr != 0u64
+        && dual_ring_peek_len(b.hud_mirror_ring_addr) == DUAL_RING_CORRUPT
+    {
+        let _d: bool = dual_ring_diag_push(
+            b.diag_ring_addr,
+            DIAG_SEV_WARN,
+            DIAG_NO_MOD_SLOT,
+            "HUD_MIRROR_RING_CORRUPT",
+            "corrupt header or record framing in marrow.hud_mirror_ring",
+        )
+    }
+    applied
+}
+
+/// Synchronizes `b.hud` from the host-published `CFG_HUD_MIRROR_RING` (`"marrow.hud_mirror_ring"`).
+pub fn rt_sync_hud_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    let cfg_opt: Option<str> = b.config.lookup(CFG_HUD_MIRROR_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.hud_mirror_ring_cfg,
+        mut b.hud_mirror_ring_addr,
+        mut b.hud_mirror_ring_len,
+    )
+    rt_drain_hud_mirror_if_bound(mut b)
+}
+
+/// Drains `b.block_changes` from the already-cached `block_change_ring_addr` without a config map lookup.
+pub fn rt_drain_block_change_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    if b.block_change_ring_addr == 0u64 {
+        return 0u32
+    }
+    let applied: u32 = rt_drain_block_change_ring(
+        mut b.block_changes,
+        b.block_change_ring_addr,
+        b.block_change_ring_len,
+        RT_BLOCK_CHANGE_DRAIN_MAX,
+    )
+    if applied == 0u32
+        && b.diag_ring_addr != 0u64
+        && dual_ring_peek_len(b.block_change_ring_addr) == DUAL_RING_CORRUPT
+    {
+        let _d: bool = dual_ring_diag_push(
+            b.diag_ring_addr,
+            DIAG_SEV_WARN,
+            DIAG_NO_MOD_SLOT,
+            "BLOCK_CHANGE_RING_CORRUPT",
+            "corrupt header or record framing in marrow.block_change_ring",
+        )
+    }
+    applied
+}
+
+/// Synchronizes `b.block_changes` from `CFG_BLOCK_CHANGE_RING` (`"marrow.block_change_ring"`).
+pub fn rt_sync_block_change_ring_from_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    let cfg_opt: Option<str> = b.config.lookup(CFG_BLOCK_CHANGE_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.block_change_ring_cfg,
+        mut b.block_change_ring_addr,
+        mut b.block_change_ring_len,
+    )
+    rt_drain_block_change_if_bound(mut b)
+}

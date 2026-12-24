@@ -661,9 +661,16 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 196u32
+        assert total_ops == 200u32
 
-        // Contiguous WorldRead opcodes through OP_WR_GET_BLOCKS (0x071E) and bounds check at 0x071F.
+        // Contiguous Ui opcodes through OP_UI_SIDEBAR_LINE (0x052F) and bounds check at 0x0530.
+        let ui_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_UI)
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_CLIENT_MESSAGE_NEXT) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOSS_BAR) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SIDEBAR_LINE) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0530u32) == 0u64
+
+        // Contiguous WorldRead opcodes through OP_WR_BLOCK_CHANGES (0x071F) and bounds check at 0x0720.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_SELECTED_SLOT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_XP) == wr_bit
@@ -679,7 +686,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_STATE_ID) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_BREAK_TICKS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_GET_BLOCKS) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x071Fu32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_CHANGES) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0720u32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_ENTITY_SET_POSE (0x081E) and bounds check at 0x081F.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -11848,5 +11856,258 @@ test "world_read_block_facts_mbf1_mtl1_and_vtable_round_trip" {
         assert wire.get_u32_le(w4, 0u64) == 1u32
         sys.SysC.msys_mem_copy(out_addr + 4u64 + (16u64 * 256u64) * 4u64, mut w4)
         assert wire.get_u32_le(w4, 0u64) == marrow.BLOCK_UNLOADED
+    }
+}
+
+test "issue_244_hud_mirror_and_block_changes_vtable" {
+    provide { sys.SysC, RtC } {
+        let hm_cap: u64 = 32768u64
+        let hm_len: u64 = dual_ring_total_bytes(hm_cap)
+        let hm_addr: u64 = RtC.mrt_alloc_zero(hm_len)
+        let bc_cap: u64 = 65536u64
+        let bc_len: u64 = dual_ring_total_bytes(bc_cap)
+        let bc_addr: u64 = RtC.mrt_alloc_zero(bc_len)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert hm_addr != 0u64 && bc_addr != 0u64 && f_addr != 0u64
+        defer RtC.mrt_free(hm_addr)
+        defer RtC.mrt_free(bc_addr)
+        defer RtC.mrt_free(f_addr)
+        assert dual_ring_init(hm_addr, hm_cap)
+        assert dual_ring_init(bc_addr, bc_cap)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.frame_addr = f_addr
+        b0.config.insert(CFG_HUD_MIRROR_RING.clone(), "${hm_addr}:${hm_len}")
+        b0.config.insert(CFG_BLOCK_CHANGE_RING.clone(), "${bc_addr}:${bc_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_a: u32 = 11u32
+        let slot_nocap: u32 = 12u32
+        let full_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_a, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+        let ctx_a: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_a, granted_caps: full_caps,
+        }
+
+        // 1. Error paths: denied, bad arg length, undersized output buffer.
+        let req12: [u8; 12] = [0u8; 12]
+        let req8: [u8; 8] = [0u8; 8]
+        let out64: [u8; 64] = [0u8; 64]
+        let out36: [u8; 36] = [0u8; 36]
+        let out13: [u8; 13] = [0u8; 13]
+        let out12: [u8; 12] = [0u8; 12]
+        let out3: [u8; 3] = [0u8; 3]
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_nocap, marrow.OP_UI_CLIENT_MESSAGE_NEXT, req12, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_nocap, marrow.OP_UI_BOSS_BAR, req8, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_nocap, marrow.OP_UI_SIDEBAR_LINE, req8, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_BLOCK_CHANGES, req12, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_CLIENT_MESSAGE_NEXT, req8, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_CLIENT_MESSAGE_NEXT, req12, mut out36) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_BOSS_BAR, req12, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_BOSS_BAR, req8, mut out13) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SIDEBAR_LINE, req12, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SIDEBAR_LINE, req8, mut out12) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_a, marrow.OP_WR_BLOCK_CHANGES, req8, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_a, marrow.OP_WR_BLOCK_CHANGES, req12, mut out3) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // 2. Push MHD1 messages (with a seq gap 1 -> 3, non-chat sender zeroing, invalid UTF-8, and >512 B message).
+        let mbuf: [u8; 700] = [0u8; 700]
+        let n1: u64 = rt_hud_encode_message(mut mbuf, 1u64, marrow.MSG_KIND_CHAT, 0xDEADu64, 0xBEEFu64, "<Steve> hi there")
+        assert n1 == 56u64 && dual_ring_push(hm_addr, mbuf[0u64..n1])
+        // Malformed invalid-UTF-8 record (seq 2) must be dropped cleanly without blocking seq 3.
+        let bad_u8: [u8; 41] = [0u8; 41]
+        let nb: u64 = rt_hud_encode_message(mut bad_u8, 2u64, marrow.MSG_KIND_SYSTEM, 0u64, 0u64, "x")
+        assert nb == 41u64
+        bad_u8[40u64] = 0xFFu8
+        assert dual_ring_push(hm_addr, bad_u8)
+        // Non-chat with non-zero raw sender bits is zeroed on apply.
+        let n3: u64 = rt_hud_encode_message(mut mbuf, 3u64, marrow.MSG_KIND_ACTIONBAR, 0u64, 0u64, "Claim denied")
+        wire.put_u64_le(mut mbuf, 16u64, 0x999u64)
+        wire.put_u64_le(mut mbuf, 24u64, 0x888u64)
+        assert dual_ring_push(hm_addr, mbuf[0u64..n3])
+        // Out-of-order seq 2 after seq 3 is rejected.
+        let n_dup: u64 = rt_hud_encode_message(mut mbuf, 2u64, marrow.MSG_KIND_SYSTEM, 0u64, 0u64, "stale")
+        assert dual_ring_push(hm_addr, mbuf[0u64..n_dup])
+        // 600-byte message exercises the >512 B heap-backed path in both drain and BmodUiLayer.
+        let long_txt: [u8; 600] = [0x61u8; 600]
+        long_txt[599u64] = 0x7Au8
+        let n4: u64 = rt_hud_encode_message(mut mbuf, 4u64, marrow.MSG_KIND_TITLE, 0u64, 0u64, long_txt)
+        assert n4 == 640u64 && dual_ring_push(hm_addr, mbuf[0u64..n4])
+
+        // 3. Push MHD1_OP_BOSS_BARS (2 bars, clamping progress -0.5 -> 0.0 and 0.625 -> 0.625) + invalid color rejected.
+        let bbuf: [u8; 64] = [0u8; 64]
+        wire.put_u32_le(mut bbuf, 0u64, MHD1_MAGIC)
+        wire.put_u32_le(mut bbuf, 4u64, MHD1_OP_BOSS_BARS)
+        wire.put_u32_le(mut bbuf, 8u64, 2u32)
+        wire.put_f32_le(mut bbuf, 12u64, 0.625f32)
+        bbuf[16u64] = marrow.BOSS_BAR_COLOR_RED
+        wire.put_u16_le(mut bbuf, 18u64, 4u16)
+        bbuf[20u64] = 'R'; bbuf[21u64] = 'a'; bbuf[22u64] = 'i'; bbuf[23u64] = 'd'
+        wire.put_f32_le(mut bbuf, 24u64, -0.5f32)
+        bbuf[28u64] = marrow.BOSS_BAR_COLOR_WHITE
+        wire.put_u16_le(mut bbuf, 30u64, 2u16)
+        bbuf[32u64] = 'B'; bbuf[33u64] = '2'
+        assert dual_ring_push(hm_addr, bbuf[0u64..34u64])
+        // Invalid color 7 must NOT overwrite the valid snapshot.
+        let bad_bb: [u8; 20] = [0u8; 20]
+        wire.put_u32_le(mut bad_bb, 0u64, MHD1_MAGIC)
+        wire.put_u32_le(mut bad_bb, 4u64, MHD1_OP_BOSS_BARS)
+        wire.put_u32_le(mut bad_bb, 8u64, 1u32)
+        bad_bb[16u64] = 7u8
+        assert dual_ring_push(hm_addr, bad_bb)
+
+        // 4. Push MHD1_OP_SIDEBAR (title + 2 lines).
+        let sbuf: [u8; 64] = [0u8; 64]
+        wire.put_u32_le(mut sbuf, 0u64, MHD1_MAGIC)
+        wire.put_u32_le(mut sbuf, 4u64, MHD1_OP_SIDEBAR)
+        wire.put_u32_le(mut sbuf, 8u64, 3u32)
+        wire.put_i32_le(mut sbuf, 12u64, 0i32)
+        wire.put_u16_le(mut sbuf, 16u64, 5u16)
+        sbuf[20u64] = 'A'; sbuf[21u64] = 'r'; sbuf[22u64] = 'e'; sbuf[23u64] = 'n'; sbuf[24u64] = 'a'
+        wire.put_i32_le(mut sbuf, 25u64, 15i32)
+        wire.put_u16_le(mut sbuf, 29u64, 3u16)
+        sbuf[33u64] = 'R'; sbuf[34u64] = 'e'; sbuf[35u64] = 'd'
+        wire.put_i32_le(mut sbuf, 36u64, -3i32)
+        wire.put_u16_le(mut sbuf, 40u64, 4u16)
+        sbuf[44u64] = 'B'; sbuf[45u64] = 'l'; sbuf[46u64] = 'u'; sbuf[47u64] = 'e'
+        assert dual_ring_push(hm_addr, sbuf[0u64..48u64])
+
+        // 5. Push 80 MBC1 block changes (with a seq gap 10 -> 12) to exercise >64 heap path too.
+        let brec: [u8; 36] = [0u8; 36]
+        let bi: u64 = 1u64
+        while bi <= 81u64 {
+            if bi != 11u64 {
+                let c: marrow.BlockChange = marrow.BlockChange {
+                    seq: bi, dim: -1i32, x: bi.to_i32(), y: 64i32, z: -bi.to_i32(), state: (100u64 + bi).to_u32(),
+                }
+                assert rt_block_change_encode(mut brec, c)
+                assert dual_ring_push(bc_addr, brec)
+            }
+            bi += 1u64
+        }
+
+        // 6. Read everything through BmodUiLayer and BmodWorldReadLayer.
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide {
+                marrow.Ui = marrow.BmodUiLayer(ctx_a),
+                marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_a),
+            } {
+                let small: [u8; 7] = [0u8; 7]
+                let .Some(m1s) = marrow.Ui.client_message_next(0u64, mut small) else { assert false; return }
+                assert m1s.seq == 1u64 && m1s.kind == marrow.MSG_KIND_CHAT
+                assert m1s.sender_hi == 0xDEADu64 && m1s.sender_lo == 0xBEEFu64
+                assert m1s.text_len == 16u32 && std.bytes.eq(small, "<Steve>")
+
+                let buf: [u8; 64] = [0u8; 64]
+                let .Some(m1) = marrow.Ui.client_message_next(0u64, mut buf) else { assert false; return }
+                assert m1.text_len == 16u32 && std.bytes.eq(buf[0u64..16u64], "<Steve> hi there")
+
+                let .Some(m3) = marrow.Ui.client_message_next(1u64, mut buf) else { assert false; return }
+                assert m3.seq == 3u64 && m3.kind == marrow.MSG_KIND_ACTIONBAR
+                assert m3.sender_hi == 0u64 && m3.sender_lo == 0u64
+                assert m3.text_len == 12u32 && std.bytes.eq(buf[0u64..12u64], "Claim denied")
+
+                let big: [u8; 640] = [0u8; 640]
+                let .Some(m4) = marrow.Ui.client_message_next(3u64, mut big) else { assert false; return }
+                assert m4.seq == 4u64 && m4.kind == marrow.MSG_KIND_TITLE && m4.text_len == 600u32
+                assert big[0u64] == 0x61u8 && big[599u64] == 0x7Au8
+                assert marrow.Ui.client_message_next(4u64, mut buf) is .None
+
+                let .Some((bl0, bp0, bc0)) = marrow.Ui.boss_bar(0u32, mut buf) else { assert false; return }
+                assert bl0 == 4u32 && bp0 == 0.625f32 && bc0 == marrow.BOSS_BAR_COLOR_RED
+                assert std.bytes.eq(buf[0u64..4u64], "Raid")
+                let .Some((bl1, bp1, bc1)) = marrow.Ui.boss_bar(1u32, mut buf) else { assert false; return }
+                assert bl1 == 2u32 && bp1 == 0.0f32 && bc1 == marrow.BOSS_BAR_COLOR_WHITE
+                assert marrow.Ui.boss_bar(2u32, mut buf) is .None
+
+                let .Some((sl0, sc0)) = marrow.Ui.sidebar_line(0u32, mut buf) else { assert false; return }
+                assert sl0 == 5u32 && sc0 == 0i32 && std.bytes.eq(buf[0u64..5u64], "Arena")
+                let .Some((sl1, sc1)) = marrow.Ui.sidebar_line(1u32, mut buf) else { assert false; return }
+                assert sl1 == 3u32 && sc1 == 15i32 && std.bytes.eq(buf[0u64..3u64], "Red")
+                let .Some((sl2, sc2)) = marrow.Ui.sidebar_line(2u32, mut buf) else { assert false; return }
+                assert sl2 == 4u32 && sc2 == -3i32 && std.bytes.eq(buf[0u64..4u64], "Blue")
+                assert marrow.Ui.sidebar_line(3u32, mut buf) is .None
+
+                let bcs_small: [marrow.BlockChange; 4] = [marrow.block_change_empty(); 4]
+                assert marrow.WorldRead.block_changes(9u64, mut bcs_small) == 4u32
+                assert bcs_small[0u64].seq == 10u64 && bcs_small[1u64].seq == 12u64
+                assert bcs_small[1u64].dim == -1i32 && bcs_small[1u64].x == 12i32 && bcs_small[1u64].z == -12i32
+                assert bcs_small[1u64].state == 112u32
+
+                let bcs_big: [marrow.BlockChange; 100] = [marrow.block_change_empty(); 100]
+                assert marrow.WorldRead.block_changes(0u64, mut bcs_big) == 80u32
+                assert bcs_big[0u64].seq == 1u64 && bcs_big[79u64].seq == 81u64
+                assert marrow.WorldRead.block_changes(81u64, mut bcs_small) == 0u32
+
+                // 7. Dedicated server (HOST_FLAG_SERVER) and is_server_hook both answer empty for Ui reads.
+                raw_write_u32(f_addr + wire.HF_HOST_FLAGS, wire.HOST_FLAG_SERVER)
+                assert marrow.Ui.client_message_next(0u64, mut buf) is .None
+                assert marrow.Ui.boss_bar(0u32, mut buf) is .None
+                assert marrow.Ui.sidebar_line(0u32, mut buf) is .None
+                // WorldRead.block_changes is Common and remains readable on dedicated servers.
+                assert marrow.WorldRead.block_changes(80u64, mut bcs_small) == 1u32
+                raw_write_u32(f_addr + wire.HF_HOST_FLAGS, 0u32)
+
+                let b_sh: HostBridge = rt_slot_take<HostBridge>(bh)
+                b_sh.is_server_hook = true
+                rt_slot_put<HostBridge>(bh, move b_sh)
+                assert marrow.Ui.client_message_next(0u64, mut buf) is .None
+                assert marrow.Ui.boss_bar(0u32, mut buf) is .None
+                assert marrow.Ui.sidebar_line(0u32, mut buf) is .None
+                let b_ch: HostBridge = rt_slot_take<HostBridge>(bh)
+                b_ch.is_server_hook = false
+                rt_slot_put<HostBridge>(bh, move b_ch)
+
+                // 8. OP_CLEAR records wipe both rings, and subsequent higher seq records still apply.
+                let clr: [u8; 8] = [0u8; 8]
+                assert rt_hud_encode_clear(mut clr) && dual_ring_push(hm_addr, clr)
+                assert rt_block_change_encode_clear(mut clr) && dual_ring_push(bc_addr, clr)
+                assert marrow.Ui.client_message_next(0u64, mut buf) is .None
+                assert marrow.Ui.boss_bar(0u32, mut buf) is .None
+                assert marrow.Ui.sidebar_line(0u32, mut buf) is .None
+                assert marrow.WorldRead.block_changes(0u64, mut bcs_small) == 0u32
+
+                let n5: u64 = rt_hud_encode_message(mut mbuf, 5u64, marrow.MSG_KIND_SUBTITLE, 0u64, 0u64, "Back")
+                assert dual_ring_push(hm_addr, mbuf[0u64..n5])
+                let .Some(m5) = marrow.Ui.client_message_next(4u64, mut buf) else { assert false; return }
+                assert m5.seq == 5u64 && m5.kind == marrow.MSG_KIND_SUBTITLE
+            }
+        }
+
+        // 9. Bounded ring eviction for BlockChangeRingState and HudMirrorState + config unbind.
+        let bc_st: BlockChangeRingState = rt_block_change_state_new()
+        let ri: u64 = 1u64
+        let total_push: u64 = marrow.BLOCK_CHANGE_RING_CAP.to_u64() + 10u64
+        while ri <= total_push {
+            let c: marrow.BlockChange = marrow.BlockChange {
+                seq: ri, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, state: ri.to_u32(),
+            }
+            assert rt_block_change_encode(mut brec, c)
+            assert rt_block_change_apply_record(mut bc_st, brec)
+            ri += 1u64
+        }
+        let peek: [marrow.BlockChange; 2] = [marrow.block_change_empty(); 2]
+        assert rt_block_changes_read(bc_st, 0u64, mut peek) == 2u32
+        assert peek[0u64].seq == 11u64 && peek[1u64].seq == 12u64
+        assert rt_block_changes_read(bc_st, total_push - 1u64, mut peek) == 1u32
+        assert peek[0u64].seq == total_push
+
+        let b_u: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_hud_refresh_cfg_key(mut b_u, CFG_HUD_MIRROR_RING, "")
+        rt_hud_refresh_cfg_key(mut b_u, CFG_BLOCK_CHANGE_RING, "")
+        assert b_u.hud_mirror_ring_addr == 0u64 && b_u.block_change_ring_addr == 0u64
+        rt_slot_put<HostBridge>(bh, move b_u)
+        assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
     }
 }

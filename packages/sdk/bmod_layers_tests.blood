@@ -1127,6 +1127,10 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert Ui.menu_data(mut md) == 0u32
                         let mo: [MenuOffer; 2] = [menu_offer_empty(); 2]
                         assert Ui.menu_offers(mut mo) == 0u32
+                        let hb: [u8; 8] = [0u8; 8]
+                        assert Ui.client_message_next(0u64, mut hb) is .None
+                        assert Ui.boss_bar(0u32, mut hb) is .None
+                        assert Ui.sidebar_line(0u32, mut hb) is .None
                         assert Ui.tokens() == theme.vanilla_light()
                         assert !Ui.hit_test(r0)
                         assert Ui.text_edit("e", "keep", "", 8u32, r0, 0u8).value == "keep"
@@ -1168,6 +1172,8 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert WorldRead.player_name(0u32) == ""
                         assert WorldRead.player_vitals(0u32) is .None
                         assert WorldRead.entity_get(ai.EntityId { bits: 9u64 }) is .None
+                        let bc: [BlockChange; 2] = [block_change_empty(); 2]
+                        assert WorldRead.block_changes(0u64, mut bc) == 0u32
                         let pe: [ActiveEffect; 2] = [active_effect_empty(); 2]
                         assert WorldRead.player_effects(0u32, mut pe) == 0u32
                         let bf: [BlockFacts; 2] = [block_facts_empty(); 2]

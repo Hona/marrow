@@ -2654,6 +2654,8 @@ test "sim_host_world_read_player_vitals_and_effects_and_codecs" {
 
     // All prior ABI v4 SDK schema hashes remain compatible.
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0xF76265F7C7C80850u64)
+    assert is_compatible_sdk_schema_hash(0x68FAC8E77D66F1F1u64)
     assert is_compatible_sdk_schema_hash(0x6C6BDB50FDEA1EA3u64)
     assert is_compatible_sdk_schema_hash(0x57A83DF823EDF11Fu64)
     assert is_compatible_sdk_schema_hash(0x445ABFAD2B0A9CFAu64)
@@ -2767,9 +2769,159 @@ test "world_read_block_facts_and_get_blocks_sim_host" {
         assert WorldRead.block_state_id("minecraft:oak_stairs") is .None
     }
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0xF76265F7C7C80850u64)
     assert is_compatible_sdk_schema_hash(0x68FAC8E77D66F1F1u64)
     assert is_compatible_sdk_schema_hash(0x6C6BDB50FDEA1EA3u64)
     assert is_compatible_sdk_schema_hash(0x57A83DF823EDF11Fu64)
     assert is_compatible_sdk_schema_hash(0x445ABFAD2B0A9CFAu64)
     std.sync.Shared.release_mutex<SimState>(move s)
+}
+
+test "issue_244_sim_host_client_hud_and_block_changes_and_codecs" {
+    // Wire codecs round-trip and reject short or invalid inputs with zero heap allocations.
+    let cm_in: ClientMessage = ClientMessage {
+        seq: 42u64
+        kind: MSG_KIND_ACTIONBAR
+        sender_hi: 0x1122_3344_5566_7788u64
+        sender_lo: 0x99AA_BBCC_DDEE_FF00u64
+        text_len: 19u32
+    }
+    let cm_buf: [u8; 32] = [0u8; 32]
+    let cm_short: [u8; 31] = [0u8; 31]
+    assert !encode_client_message(mut cm_short, cm_in)
+    assert decode_client_message(cm_short) is .None
+    assert encode_client_message(mut cm_buf, cm_in)
+    assert decode_client_message(cm_buf) == .Some(cm_in)
+    cm_buf[28u64] = MSG_KIND_COUNT
+    assert decode_client_message(cm_buf) is .None
+
+    let bc_in: BlockChange = BlockChange {
+        seq: 99u64, dim: -1i32, x: -128i32, y: 64i32, z: 300i32, state: 12345u32,
+    }
+    let bc_buf: [u8; 28] = [0u8; 28]
+    let bc_short: [u8; 27] = [0u8; 27]
+    assert !encode_block_change(mut bc_short, bc_in)
+    assert decode_block_change(bc_short) is .None
+    assert encode_block_change(mut bc_buf, bc_in)
+    assert decode_block_change(bc_buf) == .Some(bc_in)
+
+    // UTF-8 boundary truncation never splits a multi-byte sequence ("a" + 3-byte U+2603 + "b").
+    let u8_sample: [u8; 5] = [0x61u8, 0xE2u8, 0x98u8, 0x83u8, 0x62u8]
+    assert utf8_truncate_len(u8_sample, 5u64) == 5u64
+    assert utf8_truncate_len(u8_sample, 4u64) == 4u64
+    assert utf8_truncate_len(u8_sample, 3u64) == 1u64
+    assert utf8_truncate_len(u8_sample, 2u64) == 1u64
+    assert utf8_truncate_len(u8_sample, 1u64) == 1u64
+    assert utf8_truncate_len(u8_sample, 0u64) == 0u64
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    assert sim_push_client_message(s, MSG_KIND_COUNT, 0u64, 0u64, "bad") == 0u64
+    let s1: u64 = sim_push_client_message(s, MSG_KIND_CHAT, 0xAAAu64, 0xBBBu64, "<Alex> hello world")
+    let s2: u64 = sim_push_client_message(s, MSG_KIND_SYSTEM, 0x111u64, 0x222u64, "Sold 4 iron")
+    let s3: u64 = sim_push_client_message(s, MSG_KIND_ACTIONBAR, 0u64, 0u64, "No claim")
+    let s4: u64 = sim_push_client_message(s, MSG_KIND_TITLE, 0u64, 0u64, "Round 2")
+    let s5: u64 = sim_push_client_message(s, MSG_KIND_SUBTITLE, 0u64, 0u64, "Fight")
+    assert s1 == 1u64 && s2 == 2u64 && s3 == 3u64 && s4 == 4u64 && s5 == 5u64
+
+    assert sim_set_boss_bar(s, 0u32, "Ender Dragon", 0.75f32, BOSS_BAR_COLOR_PINK)
+    assert sim_set_boss_bar(s, 1u32, "Wither", 1.5f32, BOSS_BAR_COLOR_PURPLE)
+    assert !sim_set_boss_bar(s, 2u32, "Bad", 0.5f32, BOSS_BAR_COLOR_COUNT)
+    assert !sim_set_boss_bar(s, BOSS_BAR_MAX_COUNT, "OOB", 0.5f32, BOSS_BAR_COLOR_RED)
+
+    assert sim_set_sidebar_line(s, 1u32, "Coins", 250i32)
+    assert sim_set_sidebar_line(s, 0u32, "SKYBLOCK", 0i32)
+    assert !sim_set_sidebar_line(s, SIDEBAR_MAX_LINES, "OOB", 1i32)
+
+    provide { SimHost(s) } {
+        // Small buffer copies prefix and reports full text_len; re-read with seq - 1 gets all bytes.
+        let tiny: [u8; 6] = [0u8; 6]
+        let .Some(m1_t) = Ui.client_message_next(0u64, mut tiny) else { assert false; return }
+        assert m1_t.seq == 1u64 && m1_t.kind == MSG_KIND_CHAT
+        assert m1_t.sender_hi == 0xAAAu64 && m1_t.sender_lo == 0xBBBu64
+        assert m1_t.text_len == 18u32 && std.bytes.eq(tiny, "<Alex>")
+
+        let buf: [u8; 64] = [0u8; 64]
+        let .Some(m1) = Ui.client_message_next(m1_t.seq - 1u64, mut buf) else { assert false; return }
+        assert m1.text_len == 18u32 && std.bytes.eq(buf[0u64..18u64], "<Alex> hello world")
+
+        let .Some(m2) = Ui.client_message_next(1u64, mut buf) else { assert false; return }
+        assert m2.seq == 2u64 && m2.kind == MSG_KIND_SYSTEM && m2.sender_hi == 0u64 && m2.sender_lo == 0u64
+        let .Some(m5) = Ui.client_message_next(4u64, mut buf) else { assert false; return }
+        assert m5.seq == 5u64 && m5.kind == MSG_KIND_SUBTITLE
+        assert Ui.client_message_next(5u64, mut buf) is .None
+
+        let .Some((bl0, bp0, bc0)) = Ui.boss_bar(0u32, mut buf) else { assert false; return }
+        assert bl0 == 12u32 && bp0 == 0.75f32 && bc0 == BOSS_BAR_COLOR_PINK
+        assert std.bytes.eq(buf[0u64..12u64], "Ender Dragon")
+        let .Some((bl1, bp1, bc1)) = Ui.boss_bar(1u32, mut tiny) else { assert false; return }
+        assert bl1 == 6u32 && bp1 == 1.0f32 && bc1 == BOSS_BAR_COLOR_PURPLE
+        assert Ui.boss_bar(2u32, mut buf) is .None
+
+        let .Some((sl0, sc0)) = Ui.sidebar_line(0u32, mut buf) else { assert false; return }
+        assert sl0 == 8u32 && sc0 == 0i32 && std.bytes.eq(buf[0u64..8u64], "SKYBLOCK")
+        let .Some((sl1, sc1)) = Ui.sidebar_line(1u32, mut buf) else { assert false; return }
+        assert sl1 == 5u32 && sc1 == 250i32 && std.bytes.eq(buf[0u64..5u64], "Coins")
+        assert Ui.sidebar_line(2u32, mut buf) is .None
+
+        // WorldWrite.set_block and fill_box feed block_changes and skip no-op writes.
+        WorldWrite.set_block(0i32, 1i32, 64i32, 2i32, 10u32)
+        WorldWrite.set_block(0i32, 1i32, 64i32, 2i32, 10u32)
+        WorldWrite.fill_box(0i32, 5i32, 64i32, 5i32, 6i32, 64i32, 5i32, 20u32)
+        let bcs: [BlockChange; 8] = [block_change_empty(); 8]
+        assert WorldRead.block_changes(0u64, mut bcs) == 3u32
+        assert bcs[0u64].seq == 1u64 && bcs[0u64].state == 10u32
+        assert bcs[1u64].seq == 2u64 && bcs[1u64].x == 5i32 && bcs[1u64].state == 20u32
+        assert bcs[2u64].seq == 3u64 && bcs[2u64].x == 6i32 && bcs[2u64].state == 20u32
+        assert WorldRead.block_changes(2u64, mut bcs) == 1u32
+        assert bcs[0u64].seq == 3u64
+        let empty_bc: [BlockChange; 0] = []
+        assert WorldRead.block_changes(0u64, mut empty_bc) == 0u32
+    }
+
+    // Dedicated-server host_caps_mask (no SVC_BIT_UI) answers empty.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_UI)
+    })
+    provide { SimHost(s) } {
+        let buf: [u8; 16] = [0u8; 16]
+        assert Ui.client_message_next(0u64, mut buf) is .None
+        assert Ui.boss_bar(0u32, mut buf) is .None
+        assert Ui.sidebar_line(0u32, mut buf) is .None
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK
+    })
+
+    // Message ring wrap-around evicts oldest and produces a visible seq gap.
+    let k: u32 = 0u32
+    while k < CLIENT_MESSAGE_RING_CAP + 5u32 {
+        let _ = sim_push_client_message(s, MSG_KIND_SYSTEM, 0u64, 0u64, "m")
+        k += 1u32
+    }
+    provide { SimHost(s) } {
+        let buf: [u8; 8] = [0u8; 8]
+        let .Some(oldest) = Ui.client_message_next(0u64, mut buf) else { assert false; return }
+        // 5 initial + 261 pushed = 266 total; oldest retained is 266 - 256 + 1 = 11.
+        assert oldest.seq == 11u64
+        let .Some(last) = Ui.client_message_next(265u64, mut buf) else { assert false; return }
+        assert last.seq == 266u64
+    }
+
+    // Clear drops entries while keeping sequence numbers monotonic.
+    sim_clear_client_hud(s)
+    sim_clear_block_changes(s)
+    let after_clr_msg: u64 = sim_push_client_message(s, MSG_KIND_SYSTEM, 0u64, 0u64, "rejoined")
+    let after_clr_bc: u64 = sim_push_block_change(s, 1i32, 0i32, 50i32, 0i32, 7u32)
+    assert after_clr_msg == 267u64 && after_clr_bc == 4u64
+    provide { SimHost(s) } {
+        let buf: [u8; 16] = [0u8; 16]
+        let .Some(m) = Ui.client_message_next(0u64, mut buf) else { assert false; return }
+        assert m.seq == 267u64
+        assert Ui.boss_bar(0u32, mut buf) is .None
+        assert Ui.sidebar_line(0u32, mut buf) is .None
+        let bcs: [BlockChange; 4] = [block_change_empty(); 4]
+        assert WorldRead.block_changes(3u64, mut bcs) == 1u32
+        assert bcs[0u64].seq == 4u64 && bcs[0u64].dim == 1i32 && bcs[0u64].state == 7u32
+    }
+    sim_close(move s)
 }

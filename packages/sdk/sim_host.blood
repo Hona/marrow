@@ -1851,6 +1851,90 @@ pub struct SimState {
     pub entity_poses: Vec<SimEntityPose>
     /// Simulated client-only `Audio` and `Mic` state for `SimHost`.
     pub audio: SimAudioState
+    /// Simulated client-only displayed HUD text state (messages, boss bars, sidebar) for `SimHost`.
+    pub hud: SimHudState
+    /// Simulated bounded block-change ring read by `WorldRead.block_changes`.
+    pub block_changes: SimBlockChangeRing
+}
+
+/// One simulated displayed client message stored in `SimHudState`.
+pub struct SimClientMessage {
+    /// Message metadata including its assigned sequence number and full retained UTF-8 byte length.
+    pub meta: ClientMessage
+    /// Plain UTF-8 message bytes (at most `CLIENT_MESSAGE_MAX_BYTES`).
+    pub text: Vec<u8>
+}
+
+/// One simulated boss bar slot stored in `SimHudState`.
+pub struct SimBossBar {
+    /// `true` when this slot is populated.
+    pub active: bool
+    /// Plain UTF-8 boss bar name bytes (at most `BOSS_BAR_MAX_NAME_BYTES`).
+    pub name: Vec<u8>
+    /// Clamped progress in `0.0..=1.0`.
+    pub progress: f32
+    /// Boss bar color (`BOSS_BAR_COLOR_*`, `0..=6`).
+    pub color: u8
+}
+
+/// One simulated scoreboard sidebar line slot stored in `SimHudState`.
+pub struct SimSidebarLine {
+    /// `true` when this slot is populated.
+    pub active: bool
+    /// Plain UTF-8 line bytes (at most `SIDEBAR_MAX_LINE_BYTES`).
+    pub text: Vec<u8>
+    /// Score value (`0` for title index `0`).
+    pub score: i32
+}
+
+/// Simulated client HUD read state for `SimHost` (`Ui.client_message_next`, `Ui.boss_bar`, `Ui.sidebar_line`).
+pub struct SimHudState {
+    /// Circular buffer of retained client messages (capped at `CLIENT_MESSAGE_RING_CAP`).
+    pub messages: Vec<SimClientMessage>
+    /// Index of the oldest retained message inside `messages`.
+    pub msg_head: u64
+    /// Number of valid retained messages (`0..=CLIENT_MESSAGE_RING_CAP`).
+    pub msg_len: u64
+    /// Next 1-based sequence number assigned by `sim_push_client_message` (monotonic across clears).
+    pub next_msg_seq: u64
+    /// Simulated boss bar slots indexed by `0..BOSS_BAR_MAX_COUNT`.
+    pub boss_bars: Vec<SimBossBar>
+    /// Simulated sidebar line slots indexed by `0..SIDEBAR_MAX_LINES` (`0` is title).
+    pub sidebar: Vec<SimSidebarLine>
+}
+
+/// Returns an empty `SimHudState` with `next_msg_seq = 1`.
+pub fn SimHudState.new() -> SimHudState {
+    SimHudState {
+        messages: Vec.new<SimClientMessage>()
+        msg_head: 0u64
+        msg_len: 0u64
+        next_msg_seq: 1u64
+        boss_bars: Vec.new<SimBossBar>()
+        sidebar: Vec.new<SimSidebarLine>()
+    }
+}
+
+/// Bounded circular ring of simulated `BlockChange` records for `SimHost`.
+pub struct SimBlockChangeRing {
+    /// Circular backing storage (capped at `BLOCK_CHANGE_RING_CAP`).
+    pub entries: Vec<BlockChange>
+    /// Index of the oldest retained entry inside `entries`.
+    pub head: u64
+    /// Number of valid retained entries (`0..=BLOCK_CHANGE_RING_CAP`).
+    pub len: u64
+    /// Next 1-based sequence number assigned to pushed changes (monotonic across clears).
+    pub next_seq: u64
+}
+
+/// Returns an empty `SimBlockChangeRing` with `next_seq = 1`.
+pub fn SimBlockChangeRing.new() -> SimBlockChangeRing {
+    SimBlockChangeRing {
+        entries: Vec.new<BlockChange>()
+        head: 0u64
+        len: 0u64
+        next_seq: 1u64
+    }
 }
 
 /// One simulated `marrow.Audio` playback stream tracked by `SimHost`.
@@ -2113,6 +2197,8 @@ pub fn SimState.new() -> SimState {
         rider_inputs: Vec.new<SimRiderInputEntry>()
         entity_poses: Vec.new<SimEntityPose>()
         audio: SimAudioState.new()
+        hud: SimHudState.new()
+        block_changes: SimBlockChangeRing.new()
     }
 }
 
@@ -2147,9 +2233,171 @@ priv fn get_block_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> u32 
     st.dims[idx].blocks.lookup(pack_block_pos(x, y, z)) ?? 0u32
 }
 
+/// Returns the largest byte offset `<= min(raw.len(), limit)` that does not split a UTF-8 sequence.
+@budget(max_heap_allocs: 0)
+pub fn utf8_truncate_len(raw: [u8], limit: u64) -> u64 {
+    if raw.len() <= limit {
+        return raw.len()
+    }
+    let cut: u64 = limit
+    while cut > 0u64 && (raw[cut] & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    cut
+}
+
+priv fn sim_copy_utf8_clamped(text: str, max_bytes: u32) -> Vec<u8> {
+    let raw: [u8] = text
+    let n: u64 = utf8_truncate_len(raw, max_bytes.to_u64())
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(raw[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Appends one simulated displayed client message to `st.hud`, returning its assigned `seq`
+/// (or `0` when `kind` is invalid).
+pub fn sim_push_client_message_locked(
+    mut st: SimState,
+    kind: u8,
+    sender_hi: u64,
+    sender_lo: u64,
+    text: str,
+) -> u64 {
+    if !msg_kind_valid(kind) {
+        return 0u64
+    }
+    let seq: u64 = st.hud.next_msg_seq
+    st.hud.next_msg_seq = seq + 1u64
+    let bytes: Vec<u8> = sim_copy_utf8_clamped(text, CLIENT_MESSAGE_MAX_BYTES)
+    let sh: u64 = if kind == MSG_KIND_CHAT { sender_hi } else { 0u64 }
+    let sl: u64 = if kind == MSG_KIND_CHAT { sender_lo } else { 0u64 }
+    let entry: SimClientMessage = SimClientMessage {
+        meta: ClientMessage {
+            seq: seq
+            kind: kind
+            sender_hi: sh
+            sender_lo: sl
+            text_len: bytes.len().to_u32()
+        }
+        text: move bytes
+    }
+    let cap: u64 = CLIENT_MESSAGE_RING_CAP.to_u64()
+    if st.hud.messages.len() < cap && st.hud.msg_len == st.hud.messages.len() && st.hud.msg_head == 0u64 {
+        st.hud.messages.push(move entry)
+        st.hud.msg_len += 1u64
+    } else if st.hud.msg_len < cap {
+        let slot: u64 = (st.hud.msg_head + st.hud.msg_len) % cap
+        if slot < st.hud.messages.len() {
+            st.hud.messages[slot] = move entry
+        } else {
+            st.hud.messages.push(move entry)
+        }
+        st.hud.msg_len += 1u64
+    } else {
+        let slot: u64 = st.hud.msg_head
+        st.hud.messages[slot] = move entry
+        st.hud.msg_head = (slot + 1u64) % cap
+    }
+    seq
+}
+
+/// Returns the backing slot index in `st.hud.messages` of the first entry with `seq > after_seq`.
+@budget(max_heap_allocs: 0)
+pub fn sim_find_client_message_locked(st: SimState, after_seq: u64) -> Option<u64> {
+    if st.hud.msg_len == 0u64 || (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+        return .None
+    }
+    let cap: u64 = st.hud.messages.len()
+    let lo: u64 = 0u64
+    let hi: u64 = st.hud.msg_len
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let idx: u64 = (st.hud.msg_head + mid) % cap
+        if st.hud.messages[idx].meta.seq <= after_seq {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= st.hud.msg_len {
+        return .None
+    }
+    .Some((st.hud.msg_head + lo) % cap)
+}
+
+/// Appends one simulated block change to `st.block_changes`, returning its assigned `seq`.
+pub fn sim_push_block_change_locked(
+    mut st: SimState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+) -> u64 {
+    let seq: u64 = st.block_changes.next_seq
+    st.block_changes.next_seq = seq + 1u64
+    let rec: BlockChange = BlockChange { seq, dim, x, y, z, state }
+    let cap: u64 = BLOCK_CHANGE_RING_CAP.to_u64()
+    if st.block_changes.entries.len() < cap && st.block_changes.len == st.block_changes.entries.len() && st.block_changes.head == 0u64 {
+        st.block_changes.entries.push(rec)
+        st.block_changes.len += 1u64
+    } else if st.block_changes.len < cap {
+        let slot: u64 = (st.block_changes.head + st.block_changes.len) % cap
+        if slot < st.block_changes.entries.len() {
+            st.block_changes.entries[slot] = rec
+        } else {
+            st.block_changes.entries.push(rec)
+        }
+        st.block_changes.len += 1u64
+    } else {
+        let slot: u64 = st.block_changes.head
+        st.block_changes.entries[slot] = rec
+        st.block_changes.head = (slot + 1u64) % cap
+    }
+    seq
+}
+
+/// Copies up to `out.len()` simulated `BlockChange` entries with `seq > after_seq` in ascending
+/// `seq` order and returns the count written.
+@budget(max_heap_allocs: 0)
+pub fn sim_block_changes_locked(st: SimState, after_seq: u64, mut out: [BlockChange]) -> u32 {
+    if st.block_changes.len == 0u64 || out.len() == 0u64 {
+        return 0u32
+    }
+    let cap: u64 = st.block_changes.entries.len()
+    let lo: u64 = 0u64
+    let hi: u64 = st.block_changes.len
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let idx: u64 = (st.block_changes.head + mid) % cap
+        if st.block_changes.entries[idx].seq <= after_seq {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let avail: u64 = st.block_changes.len - lo
+    let n: u64 = if avail < out.len() { avail } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = st.block_changes.entries[(st.block_changes.head + lo + i) % cap]
+        i += 1u64
+    }
+    n.to_u32()
+}
+
 priv fn set_block_locked(mut st: SimState, dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
     let idx: u64 = ensure_dim_idx(mut st, dim)
-    st.dims[idx].blocks.insert(pack_block_pos(x, y, z), state_id)
+    let key: u64 = pack_block_pos(x, y, z)
+    let prev: u32 = st.dims[idx].blocks.lookup(key) ?? 0u32
+    st.dims[idx].blocks.insert(key, state_id)
+    if prev != state_id {
+        let _seq: u64 = sim_push_block_change_locked(mut st, dim, x, y, z, state_id)
+    }
 }
 
 priv fn sees_sky_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> bool {

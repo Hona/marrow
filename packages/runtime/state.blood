@@ -68,6 +68,14 @@ pub const CFG_AUDIO_MIRROR_RING: str = "marrow.audio_mirror_ring"
 /// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_AUDIO_CMD_RING: str = "marrow.audio_cmd_ring"
 
+/// Config key carrying the host-published off-heap client HUD mirror (`MHD1`)
+/// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_HUD_MIRROR_RING: str = "marrow.hud_mirror_ring"
+
+/// Config key carrying the host-published off-heap mirrored block-change (`MBC1`)
+/// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_BLOCK_CHANGE_RING: str = "marrow.block_change_ring"
+
 /// Config key carrying the unsigned decimal `abi_vtable.SVC_BIT_*` mask advertised by the
 /// active host adapter for `Core.host_caps_mask` (empty resets to the `host_flags` default).
 pub const CFG_HOST_SVC_CAPS_MASK: str = "marrow.host_svc_caps_mask"
@@ -720,6 +728,22 @@ pub struct HostBridge {
     pub audio_cmd_ring_cfg: str
     /// Client-only `marrow.Audio` playback streams and `marrow.Mic` capture state.
     pub audio: AudioBridgeState
+    /// Cached off-heap `DualSpscRing` address parsed from `CFG_HUD_MIRROR_RING` (`0` when unset).
+    pub hud_mirror_ring_addr: u64
+    /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_HUD_MIRROR_RING`.
+    pub hud_mirror_ring_len: u64
+    /// Cached raw `CFG_HUD_MIRROR_RING` descriptor matching `(hud_mirror_ring_addr, hud_mirror_ring_len)`.
+    pub hud_mirror_ring_cfg: str
+    /// Mirrored client HUD text state (messages, boss bars, and scoreboard sidebar).
+    pub hud: HudMirrorState
+    /// Cached off-heap `DualSpscRing` address parsed from `CFG_BLOCK_CHANGE_RING` (`0` when unset).
+    pub block_change_ring_addr: u64
+    /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_BLOCK_CHANGE_RING`.
+    pub block_change_ring_len: u64
+    /// Cached raw `CFG_BLOCK_CHANGE_RING` descriptor matching `(block_change_ring_addr, block_change_ring_len)`.
+    pub block_change_ring_cfg: str
+    /// Bounded circular ring of mirrored block state changes for `WorldRead.block_changes`.
+    pub block_changes: BlockChangeRingState
     /// Channel of the oldest unread packet, per `PacketArena` half (`0` client-bound, `1` server-bound).
     pub net_head_channel: [u64; 2]
     /// `time_ns` when `net_head_channel` reached the head or was last read, per half.
@@ -1166,6 +1190,14 @@ pub fn HostBridge.new() -> HostBridge {
         audio_cmd_ring_len: 0u64,
         audio_cmd_ring_cfg: "",
         audio: rt_audio_state_new(),
+        hud_mirror_ring_addr: 0u64,
+        hud_mirror_ring_len: 0u64,
+        hud_mirror_ring_cfg: "",
+        hud: rt_hud_state_new(),
+        block_change_ring_addr: 0u64,
+        block_change_ring_len: 0u64,
+        block_change_ring_cfg: "",
+        block_changes: rt_block_change_state_new(),
         net_head_channel: [0u64; 2],
         net_head_since_ns: [0u64; 2],
     }
@@ -7758,6 +7790,9 @@ pub fn compute_active_caps(
                 if (gc & abi_vtable.SVC_BIT_WORLD_WRITE) != 0u64 {
                     caps = caps | wire.ABI_CAP_WORLD_WRITE
                 }
+                if (gc & abi_vtable.SVC_BIT_UI) != 0u64 {
+                    caps = caps | wire.ABI_CAP_HUD
+                }
             }
         } else if loader_slot_parent(core.loader, i).is_none()
             && core.agent.mod_enabled[idx]
@@ -7770,6 +7805,9 @@ pub fn compute_active_caps(
             }
             if (mc & manifest.CAP_WORLD_WRITE) != 0u64 {
                 caps = caps | wire.ABI_CAP_WORLD_WRITE
+            }
+            if (mc & manifest.CAP_HUD) != 0u64 {
+                caps = caps | wire.ABI_CAP_HUD
             }
         }
         i += 1u32

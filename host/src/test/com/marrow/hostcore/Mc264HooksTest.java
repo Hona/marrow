@@ -2198,11 +2198,148 @@ public final class Mc264HooksTest {
         }
     }
 
+    private static void testHudAndBlockChangeMirrors() throws Exception {
+        check("marrow.hud_mirror_ring".equals(HostCoreRuntime.CFG_HUD_MIRROR_RING), "hud mirror config key");
+        check(HostCoreRuntime.HUD_MIRROR_RING_CAPACITY == 128L * 1024L, "hud mirror ring capacity is 128 KiB");
+        check("marrow.block_change_ring".equals(HostCoreRuntime.CFG_BLOCK_CHANGE_RING), "block change config key");
+        check(HostCoreRuntime.BLOCK_CHANGE_RING_CAPACITY == 256L * 1024L, "block change ring capacity is 256 KiB");
+        check(HudBridgeCodec.MHD1_MAX_RECORD_BYTES == 16652, "MHD1_MAX_RECORD_BYTES == 16652");
+        check(HudBridgeCodec.MBC1_CHANGE_BYTES == 36, "MBC1_CHANGE_BYTES == 36");
+
+        // UTF-8 boundary truncation never splits a 3-byte sequence ("a" + U+2603 + "b").
+        byte[] sample = "a\u2603b".getBytes(StandardCharsets.UTF_8);
+        check(sample.length == 5, "sample UTF-8 len 5");
+        check(HudBridgeCodec.utf8TruncateLen(sample, 4) == 4, "utf8TruncateLen keeps full U+2603");
+        check(HudBridgeCodec.utf8TruncateLen(sample, 3) == 1, "utf8TruncateLen drops split U+2603 at 3");
+        check(HudBridgeCodec.utf8TruncateLen(sample, 2) == 1, "utf8TruncateLen drops split U+2603 at 2");
+        check(HudBridgeCodec.utf8TruncateLen(sample, 0) == 0, "utf8TruncateLen 0");
+
+        // Message encoding zeroes sender UUID for non-chat kinds and clamps oversized UTF-8.
+        byte[] buf = new byte[HudBridgeCodec.MHD1_MAX_RECORD_BYTES];
+        int mn = HudBridgeCodec.encodeMessage(buf, 0, 7L, HudBridgeCodec.MSG_KIND_SYSTEM, 0x11L, 0x22L, "hi");
+        check(mn == 42, "encodeMessage system len");
+        ByteBuffer bb = ByteBuffer.wrap(buf, 0, mn).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        check(bb.getInt(0) == HudBridgeCodec.MHD1_MAGIC && bb.getInt(4) == HudBridgeCodec.MHD1_OP_MESSAGE, "MHD1 msg header");
+        check(bb.getLong(8) == 7L && bb.getLong(16) == 0L && bb.getLong(24) == 0L, "system zeroes sender UUID");
+        check(bb.getInt(32) == 2 && bb.get(36) == HudBridgeCodec.MSG_KIND_SYSTEM, "MHD1 msg len/kind");
+        String manySnowmen = "\u2603".repeat(2000); // 6000 UTF-8 bytes -> 4095 (1365 * 3)
+        int bigN = HudBridgeCodec.encodeMessage(buf, 0, 8L, HudBridgeCodec.MSG_KIND_CHAT, 1L, 2L, manySnowmen);
+        check(bigN == 40 + 4095, "encodeMessage clamps on UTF-8 boundary to 4095, got " + (bigN - 40));
+        check(HudBridgeCodec.encodeMessage(buf, 0, 0L, HudBridgeCodec.MSG_KIND_CHAT, 0L, 0L, "x") == 0, "seq 0 rejected");
+        check(HudBridgeCodec.encodeMessage(buf, 0, 1L, HudBridgeCodec.MSG_KIND_COUNT, 0L, 0L, "x") == 0, "bad kind rejected");
+
+        // Boss bar & sidebar snapshot encoding (clamping progress, capping counts).
+        int bn = HudBridgeCodec.encodeBossBars(buf, 0, List.of(
+            new HudBridgeCodec.BossBarEntry("Dragon", 1.5f, 5),
+            new HudBridgeCodec.BossBarEntry("Wither", Float.NaN, 99)
+        ));
+        ByteBuffer bbb = ByteBuffer.wrap(buf, 0, bn).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        check(bbb.getInt(0) == HudBridgeCodec.MHD1_MAGIC && bbb.getInt(4) == HudBridgeCodec.MHD1_OP_BOSS_BARS, "MHD1 boss header");
+        check(bbb.getInt(8) == 2 && bbb.getFloat(12) == 1.0f && bbb.get(16) == 5 && bbb.getShort(18) == 6, "boss bar 0 clamped");
+        check(bbb.getFloat(26) == 0.0f && bbb.get(30) == 0 && bbb.getShort(32) == 6, "boss bar 1 NaN/color clamped");
+
+        ArrayList<HudBridgeCodec.SidebarEntry> lines = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            lines.add(new HudBridgeCodec.SidebarEntry("L" + i, i == 0 ? 0 : 20 - i));
+        }
+        int sn = HudBridgeCodec.encodeSidebar(buf, 0, lines);
+        ByteBuffer sbb = ByteBuffer.wrap(buf, 0, sn).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        check(sbb.getInt(4) == HudBridgeCodec.MHD1_OP_SIDEBAR && sbb.getInt(8) == 16, "sidebar capped at 16 lines");
+
+        // HostCoreRuntime capability gating, dedicated-server gating, seq gap on full, and OP_CLEAR on disconnect.
+        Path tmp = Files.createTempDirectory("marrow-hud-244-");
+        try {
+            HostCoreRuntime cli = new HostCoreRuntime(new FfmNativeBackend(), tmp.resolve("cli"), HostAbi.MC_26_4_1, true, false, false);
+            try {
+                check(!cli.isHudMirrorActive() && !cli.isWorldReadActive(), "caps inactive by default");
+                check(cli.recordClientMessage(HudBridgeCodec.MSG_KIND_CHAT, 1L, 2L, "ignored") == 0L, "msg skipped without CAP_HUD");
+                check(cli.recordBlockChange(0, 1, 2, 3, 4) == 0L, "block change skipped without CAP_WORLD_READ");
+                check(cli.hudMirrorRingAddress() == 0L && cli.blockChangeRingAddress() == 0L, "rings stay unallocated when inactive");
+
+                cli.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) (HostAbi.CAP_HUD | HostAbi.CAP_WORLD_READ));
+                cli.syncHooksMask();
+                check(cli.isHudMirrorActive() && cli.isWorldReadActive(), "caps active after syncHooksMask");
+                check(cli.recordClientMessage(HudBridgeCodec.MSG_KIND_CHAT, 0xAAL, 0xBBL, "hello") == 1L, "msg seq 1");
+                check(cli.recordBlockChange(-1, 10, 64, -5, 42) == 1L, "block change seq 1");
+
+                DualSpscRing hr = DualSpscRing.attach(cli.hudMirrorRing());
+                DualSpscRing br = DualSpscRing.attach(cli.blockChangeRing());
+                byte[] pop = new byte[HudBridgeCodec.MHD1_MSG_MAX_BYTES];
+                int p1 = hr.tryPop(pop);
+                check(p1 == 45, "popped MHD1 message len 45, got " + p1);
+                ByteBuffer pbb = ByteBuffer.wrap(pop, 0, p1).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                check(pbb.getLong(8) == 1L && pbb.getLong(16) == 0xAAL && pbb.getLong(24) == 0xBBL, "popped chat seq/sender");
+                int bp1 = br.tryPop(pop);
+                check(bp1 == 36, "popped MBC1 change len 36, got " + bp1);
+                ByteBuffer bcbb = ByteBuffer.wrap(pop, 0, bp1).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                check(bcbb.getLong(8) == 1L && bcbb.getInt(16) == -1 && bcbb.getInt(20) == 10
+                    && bcbb.getInt(24) == 64 && bcbb.getInt(28) == -5 && bcbb.getInt(32) == 42, "popped MBC1 fields");
+
+                // Overflowing the 128 KiB HUD ring consumes seq numbers so the next record shows a gap.
+                String filler = "x".repeat(4000);
+                long lastSeq = 1L;
+                for (int i = 0; i < 40; i++) {
+                    lastSeq = cli.recordClientMessage(HudBridgeCodec.MSG_KIND_SYSTEM, 0L, 0L, filler);
+                }
+                check(lastSeq == 41L, "40 pushes advance seq to 41");
+                long maxPopped = 0L;
+                while (hr.tryPop(pop) > 0) {
+                    maxPopped = ByteBuffer.wrap(pop, 8, 8).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong();
+                }
+                check(maxPopped < 41L, "some records dropped when 128 KiB ring filled (maxPopped=" + maxPopped + ")");
+                check(cli.recordClientMessage(HudBridgeCodec.MSG_KIND_SYSTEM, 0L, 0L, "after") == 42L, "post-overflow seq 42");
+                check(hr.tryPop(pop) == 45, "post-overflow popped");
+                long afterSeq = ByteBuffer.wrap(pop, 8, 8).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong();
+                check(afterSeq == 42L && afterSeq > maxPopped + 1L, "seq gap signals overflow");
+
+                // onDisconnect drops unread records and writes OP_CLEAR while keeping seq monotonic.
+                check(cli.recordClientMessage(HudBridgeCodec.MSG_KIND_TITLE, 0L, 0L, "stale") == 43L, "stale msg seq 43");
+                check(cli.recordBlockChange(0, 0, 0, 0, 1) == 2L, "stale bc seq 2");
+                cli.onDisconnect();
+                check(hr.tryPop(pop) == 8 && ByteBuffer.wrap(pop, 0, 8).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(4) == HudBridgeCodec.MHD1_OP_CLEAR,
+                    "onDisconnect emits MHD1_OP_CLEAR");
+                check(hr.tryPop(pop) < 0, "no stale MHD1 record after clear");
+                check(br.tryPop(pop) == 8 && ByteBuffer.wrap(pop, 0, 8).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(4) == HudBridgeCodec.MBC1_OP_CLEAR,
+                    "onDisconnect emits MBC1_OP_CLEAR");
+                check(br.tryPop(pop) < 0, "no stale MBC1 record after clear");
+                check(cli.recordClientMessage(HudBridgeCodec.MSG_KIND_SYSTEM, 0L, 0L, "fresh") == 44L, "seq monotonic after disconnect");
+                check(cli.recordBlockChange(0, 0, 0, 0, 2) == 3L, "bc seq monotonic after disconnect");
+            } finally {
+                cli.shutdown();
+            }
+
+            // Dedicated server never records HUD messages even if CAP_HUD bit is set, but records block changes.
+            HostCoreRuntime srv = new HostCoreRuntime(new FfmNativeBackend(), tmp.resolve("srv"), HostAbi.MC_26_4_1, true, false, true);
+            try {
+                srv.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) (HostAbi.CAP_HUD | HostAbi.CAP_WORLD_READ));
+                srv.syncHooksMask();
+                check(!srv.isHudMirrorActive(), "dedicated server isHudMirrorActive is false");
+                check(srv.recordClientMessage(HudBridgeCodec.MSG_KIND_CHAT, 0L, 0L, "nope") == 0L, "dedicated server skips HUD msg");
+                check(srv.isWorldReadActive() && srv.recordBlockChange(0, 2, 3, 4, 5) == 1L, "dedicated server records block change");
+            } finally {
+                srv.shutdown();
+            }
+        } finally {
+            Files.deleteIfExists(tmp.resolve("cli"));
+            Files.deleteIfExists(tmp.resolve("srv"));
+            Files.deleteIfExists(tmp);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 16, "expected 16 dedicated-server target classes, got " + serverTargets.size());
-        check(clientTargets.size() == 28, "expected 28 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 32, "expected 32 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_HUD, false), "client targets Hud");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_HUD, true), "dedicated server skips Hud");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHAT_COMPONENT, false), "client targets ChatComponent");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHAT_COMPONENT, true), "dedicated server skips ChatComponent");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHAT_LISTENER, false), "client targets ChatListener");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHAT_LISTENER, true), "dedicated server skips ChatListener");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BOSS_HEALTH_OVERLAY, false), "client targets BossHealthOverlay");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BOSS_HEALTH_OVERLAY, true), "dedicated server skips BossHealthOverlay");
+        testHudAndBlockChangeMirrors();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_GAME_NET, true), "server targets ServerGamePacketListenerImpl");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_GAME_NET, false), "client targets ServerGamePacketListenerImpl");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATIVE_MODE_TAB, true), "server targets CreativeModeTab");
