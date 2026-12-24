@@ -22,6 +22,7 @@ public final class Mc264Hooks {
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
     public static final String CLS_MINECRAFT = "net/minecraft/client/Minecraft";
+    public static final String CLS_CAMERA = "net/minecraft/client/Camera";
     public static final String CLS_GAME_RENDERER = "net/minecraft/client/renderer/GameRenderer";
     public static final String CLS_GUI = "net/minecraft/client/gui/Gui";
     public static final String CLS_KEYBOARD = "net/minecraft/client/KeyboardHandler";
@@ -100,6 +101,14 @@ public final class Mc264Hooks {
                 ADAPTER, "onClientTick", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS),
             Hook.head("close", "()V",
                 ADAPTER, "onClientClose", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS)
+        ),
+        CLS_CAMERA, List.of(
+            Hook.tail(
+                "extractRenderState",
+                "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/DeltaTracker;)V",
+                ADAPTER, "onCameraExtract",
+                "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V",
+                Arg.aload(1))
         ),
         CLS_GAME_RENDERER, List.of(
             Hook.head("render", "()V", ADAPTER, "onFrameBegin", "()V"),

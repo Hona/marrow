@@ -449,6 +449,12 @@ pub struct HostBridge {
     pub pending_mesh_tex_binds: Vec<marrow.MeshTexBind>
     /// Queued 1-based custom texture handles removed by `Gpu.texture_delete` for the GL thread to free on `Batch3D`.
     pub pending_tex_deletes: Vec<u32>
+    /// Index count per uploaded `Vertex32` mesh handle on the `MRHI` (`Renderpearl`) path.
+    pub mrhi_mesh_indices: Map<u32, u32>
+    /// Composable camera-feel rig stepped from `SimGpuVfxState.impulse`.
+    pub cam_rig: anim.CameraRig
+    /// Whether the last emitted `RES_CAMERA_OFFSET` packet was active (so settle sends one neutral reset).
+    pub cam_rig_was_active: bool
     /// `true` when `RuntimeCore`'s canonical `VesselTerrainPipeline` is active for `Gpu.terrain_host_pass` requests.
     pub terrain_host_pass_active: bool
     /// Bitmask of `pass_id` (`0..=4`) values requested via `Gpu.terrain_host_pass` (bit `i` = pass `i`).
@@ -824,6 +830,9 @@ pub fn HostBridge.new() -> HostBridge {
         pending_tex_uploads: Vec.new<marrow.TexUploadRgba8>(),
         pending_mesh_tex_binds: Vec.new<marrow.MeshTexBind>(),
         pending_tex_deletes: Vec.new<u32>(),
+        mrhi_mesh_indices: Map.new<u32, u32>(),
+        cam_rig: anim.CameraRig.new(),
+        cam_rig_was_active: false,
         terrain_host_pass_active: false,
         pending_terrain_host_pass_mask: 0u8,
         last_terrain_host_pass: 0xFFu8,

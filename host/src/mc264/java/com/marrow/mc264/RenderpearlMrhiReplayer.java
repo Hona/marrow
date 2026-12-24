@@ -264,6 +264,7 @@ public final class RenderpearlMrhiReplayer {
                         GpuBuffer buf = reqBuf(resources, stream.get(I64_LE, p + 8L), seen);
                         long off = stream.get(I64_LE, p + 16L);
                         long len = stream.get(I64_LE, p + 24L);
+                        if (len == 0L && off >= 0L && off < buf.size()) len = buf.size() - off;
                         requirePass(pass, op, seen).setVertexBuffer(slot, new GpuBufferSlice(buf, off, len));
                     }
                     case CMD_SET_INDEX_BUFFER -> {

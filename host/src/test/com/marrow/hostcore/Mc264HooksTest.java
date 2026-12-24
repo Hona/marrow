@@ -86,7 +86,7 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 7, "expected 7 dedicated-server target classes, got " + serverTargets.size());
-        check(clientTargets.size() == 13, "expected 13 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 14, "expected 14 client target classes, got " + clientTargets.size());
         check(clientTargets.containsAll(serverTargets), "client targets include all server targets");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER_LIST, true), "server targets PlayerList");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MINECRAFT, true), "dedicated server skips Minecraft client");

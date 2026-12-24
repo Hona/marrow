@@ -650,6 +650,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     }
     rt_state_handle_reset(mut b, slot)
     let _evicted: u64 = rtw_port_unregister_all_for_slot(mut b, slot)
+    let _bones: u32 = marrow.SimGpuVfxState.free_bones_for_owner(mut b.sim.vfx, slot)
     rt_slot_mod_id_clear(mut b, slot)
 }
 
@@ -695,6 +696,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     defer std.hot.box_put<HostBridge>(bh, move b)
     rt_state_handle_reset(mut b, slot)
     let _evicted: u64 = rtw_port_unregister_all_for_slot(mut b, slot)
+    let _bones: u32 = marrow.SimGpuVfxState.free_bones_for_owner(mut b.sim.vfx, slot)
 }
 
 priv fn reset_all_bridge_slot_states() needs { RtC } {
@@ -4868,8 +4870,8 @@ priv fn svc_dispatch_gpu(
         let fspv: [u8] = in_bytes[16u64..(16u64 + flen)]
         let pbytes: [u8] = in_bytes[(16u64 + flen)..in_bytes.len()]
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let id: u32 = marrow.SimGpuVfxState.push_post_pass(mut b.sim.vfx, prio, blend, rd, fspv, pbytes)
-        if id != 0u32 {
+        let (id, is_new): (u32, bool) = marrow.SimGpuVfxState.push_post_pass_cached(mut b.sim.vfx, prio, blend, rd, fspv, pbytes)
+        if id != 0u32 && is_new {
             let _em: bool = rt_emit_mrhi_post_pass(b, id, prio, blend, rd, plen.to_u32(), fspv)
         }
         std.hot.box_put<HostBridge>(bh, move b)

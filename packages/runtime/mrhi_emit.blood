@@ -1,23 +1,41 @@
 namespace runtime
 
-// Single-pass coalesced MRHI v1 frame emitter for Renderpearl (Vulkan & native Metal 3).
-// Emits all CMD_WRITE_BUFFER uploads first (bones, lights, dynamic VBO/IBO), then opens
-// ONE CMD_BEGIN_PASS(LOAD, STORE) so Apple Silicon TBDR never pays extra tile load/stores.
+// Single-pass coalesced MRHI v1 frame & chunked resource emitter for Renderpearl
+// (Vulkan & native Metal 3). Handles:
+// - Chunked pointer-free CMD_MRHI_RESOURCE uploads for Vertex32 meshes & RGBA8 textures
+// - Custom SPIR-V materials & cached fullscreen post passes
+// - Composable anim.CameraRig stepping -> RES_CAMERA_OFFSET (yaw, pitch, roll, FOV, pos)
+// - One coalesced main 3D RenderPass (bones, lights, Vertex32 meshes, decals, beams,
+//   particles, vfx_draw) plus one priority-sorted color-only post-pass stream that
+//   requests MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR (zero read-while-write feedback hazard).
 
 priv const MRHI_RES_CREATE_MATERIAL_VFX: u32 = 1u32
 priv const MRHI_RES_CREATE_POST_PASS: u32 = 2u32
+priv const MRHI_RES_CREATE_BUFFER: u32 = 4u32
+priv const MRHI_RES_WRITE_BUFFER: u32 = 5u32
+priv const MRHI_RES_DESTROY_BUFFER: u32 = 6u32
+priv const MRHI_RES_CREATE_TEXTURE_RGBA8: u32 = 7u32
+priv const MRHI_RES_WRITE_TEXTURE_ROWS: u32 = 8u32
+priv const MRHI_RES_DESTROY_TEXTURE: u32 = 9u32
+priv const MRHI_RES_CAMERA_OFFSET: u32 = 10u32
+
+priv const MRHI_CHUNK_BYTES: u64 = 49152u64 // 48 KiB (leaves room inside 65,272 B ring record)
 priv const MRHI_EMIT_BUF_BYTES: u64 = 61440u64
 
-priv fn mrhi_push_client_cmd(b: HostBridge, opcode: u16, payload: [u8]) -> bool needs { sys.SysC } {
+priv fn mrhi_push_client_cmd_fl(b: HostBridge, opcode: u16, flags: u16, payload: [u8]) -> bool needs { sys.SysC } {
     if b.ring_routes.is_dual {
         let target: u64 = b.ring_routes.client_cmd
         if target == 0u64 { return false }
-        dual_ring_cmd_push(target, opcode, 0u16, payload)
+        dual_ring_cmd_push(target, opcode, flags, payload)
     } else {
         let ring: u64 = if b.ring_routes.legacy_cmd != 0u64 { b.ring_routes.legacy_cmd } else { b.cmd_ring_addr }
         if ring == 0u64 { return false }
-        legacy_cmd_push(ring, opcode, 0u16, payload)
+        legacy_cmd_push(ring, opcode, flags, payload)
     }
+}
+
+priv fn mrhi_push_client_cmd(b: HostBridge, opcode: u16, payload: [u8]) -> bool needs { sys.SysC } {
+    mrhi_push_client_cmd_fl(b, opcode, 0u16, payload)
 }
 
 /// Pushes a `CMD_MRHI_RESOURCE` record creating a custom 24-byte VFX SPIR-V material pipeline.
@@ -55,6 +73,102 @@ pub fn rt_emit_mrhi_post_pass(b: HostBridge, handle: u32, priority: i32, blend: 
     mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec.view_of())
 }
 
+priv fn mrhi_emit_buf_chunked(b: HostBridge, handle: u32, usage: u32, data: [u8]) -> bool needs { sys.SysC } {
+    if data.len() == 0u64 || data.len() > 64u64 * 1024u64 * 1024u64 { return false }
+    let hdr: [u8; 16] = [0u8; 16]
+    wire.put_u32_le(mut hdr, 0u64, MRHI_RES_CREATE_BUFFER)
+    wire.put_u32_le(mut hdr, 4u64, handle)
+    wire.put_u32_le(mut hdr, 8u64, usage)
+    wire.put_u32_le(mut hdr, 12u64, data.len().to_u32())
+    if !mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, hdr) { return false }
+    let off: u64 = 0u64
+    while off < data.len() {
+        let rem: u64 = data.len() - off
+        let take: u64 = if rem > MRHI_CHUNK_BYTES { MRHI_CHUNK_BYTES } else { rem }
+        let rec: Vec<u8> = Vec.filled<u8>(16u64 + take, 0u8)
+        wire.put_u32_le(mut rec, 0u64, MRHI_RES_WRITE_BUFFER)
+        wire.put_u32_le(mut rec, 4u64, handle)
+        wire.put_u32_le(mut rec, 8u64, off.to_u32())
+        wire.put_u32_le(mut rec, 12u64, take.to_u32())
+        let i: u64 = 0u64
+        while i < take { rec[16u64 + i] = data[off + i]; i += 1u64 }
+        if !mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec.view_of()) { return false }
+        off += take
+    }
+    true
+}
+
+priv fn mrhi_emit_destroy(b: HostBridge, subop: u32, handle: u32) needs { sys.SysC } {
+    let hdr: [u8; 16] = [0u8; 16]
+    wire.put_u32_le(mut hdr, 0u64, subop)
+    wire.put_u32_le(mut hdr, 4u64, handle)
+    let _ok: bool = mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, hdr)
+}
+
+priv fn mrhi_emit_tex_chunked(b: HostBridge, up: marrow.TexUploadRgba8) -> bool needs { sys.SysC } {
+    let handle: u32 = rhi.MRHI_NS_TEXTURE | (up.tex_id & 0x0FFF_FFFFu32)
+    let row_bytes: u64 = up.width.to_u64() * 4u64
+    if row_bytes == 0u64 || up.height == 0u32 || up.rgba.len() != row_bytes * up.height.to_u64() { return false }
+    if row_bytes > MRHI_CHUNK_BYTES { return false }
+    let hdr: [u8; 16] = [0u8; 16]
+    wire.put_u32_le(mut hdr, 0u64, MRHI_RES_CREATE_TEXTURE_RGBA8)
+    wire.put_u32_le(mut hdr, 4u64, handle)
+    wire.put_u32_le(mut hdr, 8u64, up.width)
+    wire.put_u32_le(mut hdr, 12u64, up.height)
+    if !mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, hdr) { return false }
+    let max_rows: u64 = MRHI_CHUNK_BYTES / row_bytes
+    let y: u64 = 0u64
+    let h: u64 = up.height.to_u64()
+    while y < h {
+        let rows: u64 = if h - y > max_rows { max_rows } else { h - y }
+        let nb: u64 = rows * row_bytes
+        let rec: Vec<u8> = Vec.filled<u8>(16u64 + nb, 0u8)
+        wire.put_u32_le(mut rec, 0u64, MRHI_RES_WRITE_TEXTURE_ROWS)
+        wire.put_u32_le(mut rec, 4u64, handle)
+        wire.put_u32_le(mut rec, 8u64, y.to_u32())
+        wire.put_u32_le(mut rec, 12u64, rows.to_u32())
+        let src_off: u64 = y * row_bytes
+        let i: u64 = 0u64
+        while i < nb { rec[16u64 + i] = up.rgba[src_off + i]; i += 1u64 }
+        if !mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec.view_of()) { return false }
+        y += rows
+    }
+    true
+}
+
+priv fn mrhi_step_camera(mut b: HostBridge) needs { sys.SysC } {
+    let imp: marrow.SimCameraImpulse = b.sim.vfx.impulse
+    if imp.trauma > 0.0f32 { anim.CameraRig.add_trauma(mut b.cam_rig, imp.trauma) }
+    if imp.fov_kick != 0.0f32 { anim.CameraRig.kick_fov(mut b.cam_rig, imp.fov_kick) }
+    if imp.roll_kick_deg_s != 0.0f32 { anim.CameraRig.kick_roll(mut b.cam_rig, imp.roll_kick_deg_s) }
+    if imp.hitstop_s > 0.0f32 { anim.CameraRig.trigger_hitstop(mut b.cam_rig, imp.hitstop_s) }
+    b.sim.vfx.impulse = marrow.SimCameraImpulse { trauma: 0.0f32, fov_kick: 0.0f32, roll_kick_deg_s: 0.0f32, hitstop_s: 0.0f32 }
+
+    let has_energy: bool = b.cam_rig.trauma > 1.0e-4f32
+        || b.cam_rig.hitstop_s > 0.0f32
+        || std.f32.abs(b.cam_rig.fov_spring.value) > 1.0e-4f32
+        || std.f32.abs(b.cam_rig.fov_spring.velocity) > 1.0e-3f32
+        || std.f32.abs(b.cam_rig.roll_spring.value) > 1.0e-3f32
+        || std.f32.abs(b.cam_rig.roll_spring.velocity) > 1.0e-2f32
+    if !has_energy && !b.cam_rig_was_active { return }
+
+    let dt: f32 = if b.dt_sec > 0.0f32 && b.dt_sec < 0.25f32 { b.dt_sec } else { 0.016f32 }
+    let co: anim.CameraOffset = anim.CameraRig.step(mut b.cam_rig, dt)
+    let rec: [u8; 36] = [0u8; 36]
+    wire.put_u32_le(mut rec, 0u64, MRHI_RES_CAMERA_OFFSET)
+    let fl: u32 = (if has_energy { 1u32 } else { 0u32 }) | (if co.hitstop_active { 2u32 } else { 0u32 })
+    wire.put_u32_le(mut rec, 4u64, fl)
+    wire.put_u32_le(mut rec, 8u64, co.yaw_deg.to_bits())
+    wire.put_u32_le(mut rec, 12u64, co.pitch_deg.to_bits())
+    wire.put_u32_le(mut rec, 16u64, co.roll_deg.to_bits())
+    wire.put_u32_le(mut rec, 20u64, co.fov_scale.to_bits())
+    wire.put_u32_le(mut rec, 24u64, co.pos_offset.x.to_bits())
+    wire.put_u32_le(mut rec, 28u64, co.pos_offset.y.to_bits())
+    wire.put_u32_le(mut rec, 32u64, co.pos_offset.z.to_bits())
+    let _ok: bool = mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec)
+    b.cam_rig_was_active = has_energy
+}
+
 priv fn mrhi_put_vfx_vert(mut out: Vec<u8>, x: f32, y: f32, z: f32, u: f32, v: f32, rgba: u32) {
     let base: u64 = out.len()
     let k: u64 = 0u64
@@ -67,6 +181,17 @@ priv fn mrhi_put_vfx_vert(mut out: Vec<u8>, x: f32, y: f32, z: f32, u: f32, v: f
     wire.put_u32_le(mut out, base + 20u64, rgba)
 }
 
+priv fn mrhi_push_quad_idx(mut ibo: Vec<u8>, bv: u32) {
+    let q: [u32; 6] = [bv, bv + 1u32, bv + 2u32, bv, bv + 2u32, bv + 3u32]
+    let qi: u64 = 0u64
+    while qi < 6u64 {
+        let io: u64 = ibo.len()
+        ibo.push(0u8); ibo.push(0u8); ibo.push(0u8); ibo.push(0u8)
+        wire.put_u32_le(mut ibo, io, q[qi])
+        qi += 1u64
+    }
+}
+
 priv fn mrhi_clamp_u8(v: f32) -> u32 {
     let c: f32 = if !std.f32.is_finite(v) || v <= 0.0f32 { 0.0f32 } else if v >= 1.0f32 { 1.0f32 } else { v }
     (c * 255.0f32 + 0.5f32).to_u32()
@@ -74,16 +199,138 @@ priv fn mrhi_clamp_u8(v: f32) -> u32 {
 
 priv fn mrhi_align256(v: u64) -> u64 { ((v + 255u64) / 256u64) * 256u64 }
 
-/// Encodes queued `SimGpuVfxState` (plus `bone_uploads`) into one coalesced `MRHI` v1 stream in `out`.
+priv fn mrhi_pack_instance_push(inst: marrow.MeshInstance) -> [u8; 80] {
+    let qx: f32 = inst.quat[0u64]; let qy: f32 = inst.quat[1u64]
+    let qz: f32 = inst.quat[2u64]; let qw: f32 = inst.quat[3u64]
+    let sx: f32 = inst.rel_pos_sx[3u64]
+    let sy: f32 = inst.scale_yz[0u64]; let sz: f32 = inst.scale_yz[1u64]
+    let xx: f32 = qx * qx; let yy: f32 = qy * qy; let zz: f32 = qz * qz
+    let xy: f32 = qx * qy; let xz: f32 = qx * qz; let yz: f32 = qy * qz
+    let wx: f32 = qw * qx; let wy: f32 = qw * qy; let wz: f32 = qw * qz
+    let m: [f32; 16] = [
+        (1.0f32 - 2.0f32 * (yy + zz)) * sx, 2.0f32 * (xy + wz) * sx, 2.0f32 * (xz - wy) * sx, 0.0f32,
+        2.0f32 * (xy - wz) * sy, (1.0f32 - 2.0f32 * (xx + zz)) * sy, 2.0f32 * (yz + wx) * sy, 0.0f32,
+        2.0f32 * (xz + wy) * sz, 2.0f32 * (yz - wx) * sz, (1.0f32 - 2.0f32 * (xx + yy)) * sz, 0.0f32,
+        inst.rel_pos_sx[0u64], inst.rel_pos_sx[1u64], inst.rel_pos_sx[2u64], 1.0f32,
+    ]
+    let out: [u8; 80] = [0u8; 80]
+    let i: u64 = 0u64
+    while i < 16u64 { wire.put_u32_le(mut out, i * 4u64, m[i].to_bits()); i += 1u64 }
+    let c: u32 = inst.rgba_le
+    let inv: f32 = 1.0f32 / 255.0f32
+    wire.put_u32_le(mut out, 64u64, ((c & 0xFFu32).to_f32() * inv).to_bits())
+    wire.put_u32_le(mut out, 68u64, (((c >> 8u32) & 0xFFu32).to_f32() * inv).to_bits())
+    wire.put_u32_le(mut out, 72u64, (((c >> 16u32) & 0xFFu32).to_f32() * inv).to_bits())
+    wire.put_u32_le(mut out, 76u64, (((c >> 24u32) & 0xFFu32).to_f32() * inv).to_bits())
+    out
+}
+
+priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], mut vfx: marrow.SimGpuVfxState) {
+    let ci: u64 = 0u64
+    while ci < calls.len() {
+        let n: u64 = calls[ci].segments.len()
+        if n > 0u64 {
+            let vv: Vec<u8> = Vec.with_capacity<u8>(n * 96u64)
+            let iv: Vec<u32> = Vec.with_capacity<u32>(n * 6u64)
+            let si: u64 = 0u64
+            while si < n {
+                let sg: marrow.BeamSegment = calls[ci].segments[si]
+                let p0: math.V3 = math.v3(sg.rel_start[0u64], sg.rel_start[1u64], sg.rel_start[2u64])
+                let p1: math.V3 = math.v3(sg.rel_end[0u64], sg.rel_end[1u64], sg.rel_end[2u64])
+                let dir: math.V3 = math.v3_sub(p1, p0)
+                let mid: math.V3 = math.v3_scale(math.v3_add(p0, p1), -0.5f32) // toward camera at origin
+                let sr: math.V3 = math.v3_cross(dir, mid)
+                let side: math.V3 = if math.v3_len(sr) > 1.0e-5f32 { math.v3_norm(sr) } else { math.v3(0.0f32, 1.0f32, 0.0f32) }
+                let hw: f32 = if sg.width > 0.002f32 { sg.width * 0.5f32 } else { 0.015f32 }
+                let off: math.V3 = math.v3_scale(side, hw)
+                let a0: math.V3 = math.v3_sub(p0, off); let a1: math.V3 = math.v3_add(p0, off)
+                let b1: math.V3 = math.v3_add(p1, off); let b0: math.V3 = math.v3_sub(p1, off)
+                let bv: u32 = (si * 4u64).to_u32()
+                mrhi_put_vfx_vert(mut vv, a0.x, a0.y, a0.z, 0.0f32, 0.0f32, sg.rgba_start)
+                mrhi_put_vfx_vert(mut vv, a1.x, a1.y, a1.z, 0.0f32, 1.0f32, sg.rgba_start)
+                mrhi_put_vfx_vert(mut vv, b1.x, b1.y, b1.z, 1.0f32, 1.0f32, sg.rgba_end)
+                mrhi_put_vfx_vert(mut vv, b0.x, b0.y, b0.z, 1.0f32, 0.0f32, sg.rgba_end)
+                iv.push(bv); iv.push(bv + 1u32); iv.push(bv + 2u32)
+                iv.push(bv); iv.push(bv + 2u32); iv.push(bv + 3u32)
+                si += 1u64
+            }
+            let mat: u32 = if calls[ci].additive { marrow.GPU_MAT_VFX_ADDITIVE } else { marrow.GPU_MAT_VFX_ALPHA }
+            let _ok: bool = marrow.SimGpuVfxState.push_vfx(mut vfx, mat, 0u32, vv.view_of(), iv.view_of())
+        }
+        ci += 1u64
+    }
+}
+
+priv fn mrhi_append_particles(batches: [marrow.ParticleDrawBatch], mut vfx: marrow.SimGpuVfxState) {
+    let bi: u64 = 0u64
+    while bi < batches.len() {
+        let n: u64 = batches[bi].instances_32b.len() / 32u64
+        if n > 0u64 {
+            let vv: Vec<u8> = Vec.with_capacity<u8>(n * 96u64)
+            let iv: Vec<u32> = Vec.with_capacity<u32>(n * 6u64)
+            let pi: u64 = 0u64
+            while pi < n {
+                let o: u64 = pi * 32u64
+                let px: f32 = std.f32.from_bits(wire.get_u32_le(batches[bi].instances_32b, o))
+                let py: f32 = std.f32.from_bits(wire.get_u32_le(batches[bi].instances_32b, o + 4u64))
+                let pz: f32 = std.f32.from_bits(wire.get_u32_le(batches[bi].instances_32b, o + 8u64))
+                let sz: f32 = std.f32.from_bits(wire.get_u32_le(batches[bi].instances_32b, o + 12u64)) * 0.5f32
+                let rot: f64 = std.f32.from_bits(wire.get_u32_le(batches[bi].instances_32b, o + 16u64)).to_f64()
+                let rgba: u32 = wire.get_u32_le(batches[bi].instances_32b, o + 24u64)
+                let to_cam: math.V3 = math.v3(-px, -py, -pz)
+                let fwd: math.V3 = if math.v3_len(to_cam) > 1.0e-4f32 { math.v3_norm(to_cam) } else { math.v3(0.0f32, 0.0f32, -1.0f32) }
+                let up_ref: math.V3 = if std.f32.abs(fwd.y) < 0.95f32 { math.v3(0.0f32, 1.0f32, 0.0f32) } else { math.v3(1.0f32, 0.0f32, 0.0f32) }
+                let r0: math.V3 = math.v3_norm(math.v3_cross(up_ref, fwd))
+                let u0: math.V3 = math.v3_cross(fwd, r0)
+                let cs: f32 = std.f64.cos(rot).to_f32() * sz
+                let sn: f32 = std.f64.sin(rot).to_f32() * sz
+                let rx: math.V3 = math.v3_add(math.v3_scale(r0, cs), math.v3_scale(u0, sn))
+                let ux: math.V3 = math.v3_sub(math.v3_scale(u0, cs), math.v3_scale(r0, sn))
+                let c: math.V3 = math.v3(px, py, pz)
+                let q0: math.V3 = math.v3_sub(math.v3_sub(c, rx), ux)
+                let q1: math.V3 = math.v3_sub(math.v3_add(c, rx), ux)
+                let q2: math.V3 = math.v3_add(math.v3_add(c, rx), ux)
+                let q3: math.V3 = math.v3_add(math.v3_sub(c, rx), ux)
+                let bv: u32 = (pi * 4u64).to_u32()
+                mrhi_put_vfx_vert(mut vv, q0.x, q0.y, q0.z, 0.0f32, 1.0f32, rgba)
+                mrhi_put_vfx_vert(mut vv, q1.x, q1.y, q1.z, 1.0f32, 1.0f32, rgba)
+                mrhi_put_vfx_vert(mut vv, q2.x, q2.y, q2.z, 1.0f32, 0.0f32, rgba)
+                mrhi_put_vfx_vert(mut vv, q3.x, q3.y, q3.z, 0.0f32, 0.0f32, rgba)
+                iv.push(bv); iv.push(bv + 1u32); iv.push(bv + 2u32)
+                iv.push(bv); iv.push(bv + 2u32); iv.push(bv + 3u32)
+                pi += 1u64
+            }
+            let mat: u32 = if batches[bi].blend >= 2u8 { marrow.GPU_MAT_VFX_ADDITIVE } else { marrow.GPU_MAT_VFX_ALPHA }
+            let _ok: bool = marrow.SimGpuVfxState.push_vfx(mut vfx, mat, 0u32, vv.view_of(), iv.view_of())
+        }
+        bi += 1u64
+    }
+}
+
+priv fn mrhi_find_mesh_tex(binds: [marrow.MeshTexBind], mesh_id: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < binds.len() {
+        if binds[i].mesh_id == mesh_id && binds[i].tex_id != 0u32 {
+            return (rhi.MRHI_NS_TEXTURE | (binds[i].tex_id & 0x0FFF_FFFFu32)).to_u64()
+        }
+        i += 1u64
+    }
+    rhi.MRHI_HANDLE_TEX_WHITE
+}
+
+/// Encodes queued 3D `Vertex32` meshes, decals, VFX draws, lights, and bones into one coalesced `MRHI` v1 stream.
 /// Returns the byte length written (`0` if nothing is queued or `out` is too small).
-pub fn build_mrhi_vfx_stream(
+pub fn build_mrhi_world_stream(
     vfx: marrow.SimGpuVfxState,
     bones: [marrow.BoneUpload],
+    mesh_draws: [marrow.MeshDrawCall],
+    mesh_indices: Map<u32, u32>,
+    mesh_textures: [marrow.MeshTexBind],
     width: u32,
     height: u32,
     mut out: [u8],
 ) -> u64 {
-    let has_draws: bool = vfx.vfx_draws.len() > 0u64 || vfx.decals_64b.len() > 0u64 || vfx.post_passes.len() > 0u64
+    let has_draws: bool = vfx.vfx_draws.len() > 0u64 || vfx.decals_64b.len() > 0u64 || mesh_draws.len() > 0u64
     let has_lights: bool = vfx.lights_32b.len() > 0u64
     let has_bones: bool = bones.len() > 0u64
     if !has_draws && !has_lights && !has_bones { return 0u64 }
@@ -125,7 +372,6 @@ pub fn build_mrhi_vfx_stream(
     let vbo_off: u64 = 0u64
     let ibo_bytes: Vec<u8> = Vec.new<u8>()
     let dec_count: u64 = vfx.decals_64b.len() / 64u64
-    let dec_v_off: u64 = 0u64
     let dec_v_len: u64 = 0u64
     if dec_count > 0u64 {
         let dv: Vec<u8> = Vec.with_capacity<u8>(dec_count * 96u64)
@@ -156,19 +402,11 @@ pub fn build_mrhi_vfx_stream(
             mrhi_put_vfx_vert(mut dv, cx + rx - fx, cy, cz + rz - fz, u1, v0, rgba)
             mrhi_put_vfx_vert(mut dv, cx + rx + fx, cy, cz + rz + fz, u1, v1, rgba)
             mrhi_put_vfx_vert(mut dv, cx - rx + fx, cy, cz - rz + fz, u0, v1, rgba)
-            let bv: u32 = (di * 4u64).to_u32()
-            let q: [u32; 6] = [bv, bv + 1u32, bv + 2u32, bv, bv + 2u32, bv + 3u32]
-            let qi: u64 = 0u64
-            while qi < 6u64 {
-                let io: u64 = ibo_bytes.len()
-                ibo_bytes.push(0u8); ibo_bytes.push(0u8); ibo_bytes.push(0u8); ibo_bytes.push(0u8)
-                wire.put_u32_le(mut ibo_bytes, io, q[qi])
-                qi += 1u64
-            }
+            mrhi_push_quad_idx(mut ibo_bytes, (di * 4u64).to_u32())
             di += 1u64
         }
         dec_v_len = dv.len()
-        let sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_DYN_VBO, offset: dec_v_off, length: dec_v_len }
+        let sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_DYN_VBO, offset: 0u64, length: dec_v_len }
         if !rhi.CmdWriter.write_buffer(mut w, mut out, sl, dv.view_of()) { return 0u64 }
         vbo_off = mrhi_align256(dec_v_len)
     }
@@ -216,15 +454,53 @@ pub fn build_mrhi_vfx_stream(
     }]
     if !rhi.CmdWriter.begin_render_pass(mut w, mut out, rpd, col) { return 0u64 }
     let frame_sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_FRAME_UBO, offset: 0u64, length: rhi.MRHI_FRAME_UBO_BYTES }
+    let bones_sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_BONES_UBO, offset: 0u64, length: rhi.MRHI_BONES_UBO_BYTES }
+    let lights_sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_LIGHTS_UBO, offset: 0u64, length: rhi.MRHI_LIGHTS_UBO_BYTES }
+
+    // 1. Opaque Vertex32 meshes (skinned + dynamically lit).
+    if mesh_draws.len() > 0u64 {
+        let bound_v32: bool = false
+        let mi: u64 = 0u64
+        while mi < mesh_draws.len() {
+            let mid: u32 = mesh_draws[mi].mesh_id
+            let ic_opt: Option<u32> = try { .Some(mesh_indices.get(mid)?) } catch { std.NotFound { .. } => .None }
+            if ic_opt is .Some(ic) && ic > 0u32 && mesh_draws[mi].instances.len() > 0u64 {
+                if !bound_v32 {
+                    if !rhi.CmdWriter.set_pipeline(mut w, mut out, rhi.MRHI_HANDLE_PIPE_V32_OPAQUE) { return 0u64 }
+                    if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 0u32, frame_sl) { return 0u64 }
+                    if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 2u32, bones_sl) { return 0u64 }
+                    if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 3u32, lights_sl) { return 0u64 }
+                    bound_v32 = true
+                }
+                let th: u64 = mrhi_find_mesh_tex(mesh_textures, mid)
+                let vh: u64 = (rhi.MRHI_NS_MESH_VBO | (mid & 0x0FFF_FFFFu32)).to_u64()
+                let ih: u64 = (rhi.MRHI_NS_MESH_IBO | (mid & 0x0FFF_FFFFu32)).to_u64()
+                if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 1u32, th, rhi.MRHI_HANDLE_SAMPLER_NEAREST) { return 0u64 }
+                // length = 0 binds the full remaining VBO (buf.size() - off) in RenderpearlMrhiReplayer.
+                let vsl: rhi.BufferSlice = rhi.BufferSlice { buffer: vh, offset: 0u64, length: 0u64 }
+                if !rhi.CmdWriter.set_vertex_buffer(mut w, mut out, 0u32, vsl) { return 0u64 }
+                if !rhi.CmdWriter.set_index_buffer(mut w, mut out, ih, .Int) { return 0u64 }
+                let ii: u64 = 0u64
+                while ii < mesh_draws[mi].instances.len() {
+                    let pc: [u8; 80] = mrhi_pack_instance_push(mesh_draws[mi].instances[ii])
+                    if !rhi.CmdWriter.push_constants(mut w, mut out, pc) { return 0u64 }
+                    if !rhi.CmdWriter.draw_indexed(mut w, mut out, ic, 1u32, 0u32, 0i32, 0u32) { return 0u64 }
+                    ii += 1u64
+                }
+            }
+            mi += 1u64
+        }
+    }
+
+    // 2. Dynamic decals, ribbons, beams, particles, and custom VFX.
     if ibo_bytes.len() > 0u64 {
         if !rhi.CmdWriter.set_index_buffer(mut w, mut out, rhi.MRHI_HANDLE_DYN_IBO, .Int) { return 0u64 }
     }
-
     if dec_count > 0u64 {
         if !rhi.CmdWriter.set_pipeline(mut w, mut out, rhi.MRHI_HANDLE_PIPE_DECAL_ALPHA) { return 0u64 }
         if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 0u32, frame_sl) { return 0u64 }
         if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 1u32, rhi.MRHI_HANDLE_TEX_WHITE, rhi.MRHI_HANDLE_SAMPLER_LINEAR) { return 0u64 }
-        let vsl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_DYN_VBO, offset: dec_v_off, length: dec_v_len }
+        let vsl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_DYN_VBO, offset: 0u64, length: dec_v_len }
         if !rhi.CmdWriter.set_vertex_buffer(mut w, mut out, 0u32, vsl) { return 0u64 }
         if !rhi.CmdWriter.draw_indexed(mut w, mut out, (dec_count * 6u64).to_u32(), 1u32, 0u32, 0i32, 0u32) { return 0u64 }
     }
@@ -232,7 +508,8 @@ pub fn build_mrhi_vfx_stream(
     let di2: u64 = 0u64
     while di2 < vfx.vfx_draws.len() {
         let mid: u64 = vfx.vfx_draws[di2].material_id.to_u64()
-        let tid: u64 = if vfx.vfx_draws[di2].tex_id == 0u32 { rhi.MRHI_HANDLE_TEX_WHITE } else { vfx.vfx_draws[di2].tex_id.to_u64() }
+        let raw_t: u32 = vfx.vfx_draws[di2].tex_id
+        let tid: u64 = if raw_t == 0u32 { rhi.MRHI_HANDLE_TEX_WHITE } else { (rhi.MRHI_NS_TEXTURE | (raw_t & 0x0FFF_FFFFu32)).to_u64() }
         if !rhi.CmdWriter.set_pipeline(mut w, mut out, mid) { return 0u64 }
         if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 0u32, frame_sl) { return 0u64 }
         if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 1u32, tid, rhi.MRHI_HANDLE_SAMPLER_LINEAR) { return 0u64 }
@@ -242,39 +519,168 @@ pub fn build_mrhi_vfx_stream(
         di2 += 1u64
     }
 
-    let pi: u64 = 0u64
-    while pi < vfx.post_passes.len() {
-        if !rhi.CmdWriter.set_pipeline(mut w, mut out, vfx.post_passes[pi].id.to_u64()) { return 0u64 }
-        if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 0u32, frame_sl) { return 0u64 }
-        if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 1u32, rhi.MRHI_HANDLE_TEX_WHITE, rhi.MRHI_HANDLE_SAMPLER_LINEAR) { return 0u64 }
-        if vfx.post_passes[pi].push_bytes.len() > 0u64 {
-            if !rhi.CmdWriter.push_constants(mut w, mut out, vfx.post_passes[pi].push_bytes.view_of()) { return 0u64 }
-        }
-        if !rhi.CmdWriter.draw(mut w, mut out, 3u32, 1u32, 0u32, 0u32) { return 0u64 }
-        pi += 1u64
-    }
-
     if !rhi.CmdWriter.end_render_pass(mut w, mut out) { return 0u64 }
     w.byte_len()
 }
 
-/// Drains queued `SimGpuVfxState` (and `bone_uploads`) on non-GL (`Renderpearl`) hosts into `CMD_MRHI_SUBMIT`.
-pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
-    if bh == 0u64 || fbw <= 0i32 || fbh <= 0i32 { return }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    let empty: bool = b.sim.vfx.vfx_draws.len() == 0u64
-        && b.sim.vfx.decals_64b.len() == 0u64
-        && b.sim.vfx.lights_32b.len() == 0u64
-        && b.sim.vfx.post_passes.len() == 0u64
-        && b.sim.bone_uploads.len() == 0u64
-    if !empty {
-        let buf: Vec<u8> = Vec.filled<u8>(MRHI_EMIT_BUF_BYTES, 0u8)
-        let n: u64 = build_mrhi_vfx_stream(b.sim.vfx, b.sim.bone_uploads.view_of(), fbw.to_u32(), fbh.to_u32(), mut buf)
-        if n >= rhi.MRHI_HEADER_BYTES {
-            let _ok: bool = mrhi_push_client_cmd(b, wire.CMD_MRHI_SUBMIT, buf[0u64..n])
+/// Convenience wrapper for `build_mrhi_world_stream` when no `Vertex32` mesh draws are queued.
+pub fn build_mrhi_vfx_stream(
+    vfx: marrow.SimGpuVfxState,
+    bones: [marrow.BoneUpload],
+    width: u32,
+    height: u32,
+    mut out: [u8],
+) -> u64 {
+    let no_md: Vec<marrow.MeshDrawCall> = Vec.new<marrow.MeshDrawCall>()
+    let no_mi: Map<u32, u32> = Map.new<u32, u32>()
+    let no_mt: Vec<marrow.MeshTexBind> = Vec.new<marrow.MeshTexBind>()
+    build_mrhi_world_stream(vfx, bones, no_md.view_of(), no_mi, no_mt.view_of(), width, height, mut out)
+}
+
+/// Encodes queued fullscreen `post_passes` sorted by ascending `priority` into a color-only `MRHI` v1 stream
+/// sampling `MRHI_HANDLE_SCENE_COLOR_COPY` at `u1` (and `MRHI_HANDLE_MAIN_DEPTH` at `u2` when `reads_depth`).
+/// Submit with `rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR`.
+pub fn build_mrhi_post_stream(passes: [marrow.SimPostPass], width: u32, height: u32, mut out: [u8]) -> u64 {
+    let n: u64 = if passes.len() > 16u64 { 16u64 } else { passes.len() }
+    if n == 0u64 || width == 0u32 || height == 0u32 { return 0u64 }
+    // Zero-alloc insertion sort of indices by ascending priority.
+    let order: [u64; 16] = [0u64; 16]
+    let i: u64 = 0u64
+    while i < n { order[i] = i; i += 1u64 }
+    let si: u64 = 1u64
+    while si < n {
+        let key: u64 = order[si]
+        let kp: i32 = passes[key].priority
+        let j: u64 = si
+        while j > 0u64 && passes[order[j - 1u64]].priority > kp {
+            order[j] = order[j - 1u64]
+            j -= 1u64
         }
-        marrow.SimGpuVfxState.clear_frame(mut b.sim.vfx)
-        b.sim.bone_uploads.clear()
+        order[j] = key
+        si += 1u64
     }
+
+    let .Some(w) = rhi.CmdWriter.begin(mut out) else { return 0u64 }
+    let rpd: rhi.RenderPassDesc = rhi.RenderPassDesc {
+        x: 0u32, y: 0u32, width: width, height: height,
+        depth: rhi.DepthAttachmentDesc.none(),
+    }
+    let col: [rhi.ColorAttachmentDesc; 1] = [rhi.ColorAttachmentDesc {
+        view: rhi.MRHI_HANDLE_MAIN_COLOR,
+        load_op: .Load,
+        store_op: .Store,
+        clear_rgba: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    }]
+    if !rhi.CmdWriter.begin_render_pass(mut w, mut out, rpd, col) { return 0u64 }
+    let frame_sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_FRAME_UBO, offset: 0u64, length: rhi.MRHI_FRAME_UBO_BYTES }
+    let k: u64 = 0u64
+    while k < n {
+        let idx: u64 = order[k]
+        if !rhi.CmdWriter.set_pipeline(mut w, mut out, passes[idx].id.to_u64()) { return 0u64 }
+        if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 0u32, frame_sl) { return 0u64 }
+        if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 1u32, rhi.MRHI_HANDLE_SCENE_COLOR_COPY, rhi.MRHI_HANDLE_SAMPLER_LINEAR) { return 0u64 }
+        if passes[idx].reads_depth {
+            if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 2u32, rhi.MRHI_HANDLE_MAIN_DEPTH, rhi.MRHI_HANDLE_SAMPLER_NEAREST) { return 0u64 }
+        }
+        if passes[idx].push_bytes.len() > 0u64 {
+            if !rhi.CmdWriter.push_constants(mut w, mut out, passes[idx].push_bytes.view_of()) { return 0u64 }
+        }
+        if !rhi.CmdWriter.draw(mut w, mut out, 3u32, 1u32, 0u32, 0u32) { return 0u64 }
+        k += 1u64
+    }
+    if !rhi.CmdWriter.end_render_pass(mut w, mut out) { return 0u64 }
+    w.byte_len()
+}
+
+/// Drains all queued 3D resources, draws, post passes, and camera impulses on non-GL (`Renderpearl`) hosts.
+pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
+    if bh == 0u64 { return }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    mrhi_step_camera(mut b)
+
+    // 1. Drain resource deletes/uploads (chunked <= 48 KiB, zero raw pointers).
+    let td: u64 = 0u64
+    while td < b.pending_tex_deletes.len() {
+        mrhi_emit_destroy(b, MRHI_RES_DESTROY_TEXTURE, rhi.MRHI_NS_TEXTURE | (b.pending_tex_deletes[td] & 0x0FFF_FFFFu32))
+        td += 1u64
+    }
+    b.pending_tex_deletes.clear()
+
+    let tu: u64 = 0u64
+    while tu < b.pending_tex_uploads.len() {
+        let _ok: bool = mrhi_emit_tex_chunked(b, b.pending_tex_uploads[tu])
+        tu += 1u64
+    }
+    b.pending_tex_uploads.clear()
+
+    let mu_d: u64 = 0u64
+    while mu_d < b.pending_mesh_unregisters.len() {
+        let mid: u32 = b.pending_mesh_unregisters[mu_d]
+        mrhi_emit_destroy(b, MRHI_RES_DESTROY_BUFFER, rhi.MRHI_NS_MESH_VBO | (mid & 0x0FFF_FFFFu32))
+        mrhi_emit_destroy(b, MRHI_RES_DESTROY_BUFFER, rhi.MRHI_NS_MESH_IBO | (mid & 0x0FFF_FFFFu32))
+        let _ = b.mrhi_mesh_indices.remove(mid)
+        mu_d += 1u64
+    }
+    b.pending_mesh_unregisters.clear()
+
+    let mu: u64 = 0u64
+    while mu < b.pending_mesh_uploads.len() {
+        let mid: u32 = b.pending_mesh_uploads[mu].mesh_id
+        let ic: u64 = b.pending_mesh_uploads[mu].indices.len()
+        let ib: Vec<u8> = Vec.filled<u8>(ic * 4u64, 0u8)
+        let ii: u64 = 0u64
+        while ii < ic { wire.put_u32_le(mut ib, ii * 4u64, b.pending_mesh_uploads[mu].indices[ii]); ii += 1u64 }
+        let ok_v: bool = mrhi_emit_buf_chunked(b, rhi.MRHI_NS_MESH_VBO | (mid & 0x0FFF_FFFFu32), rhi.BUF_USAGE_VERTEX, b.pending_mesh_uploads[mu].verts_32b.view_of())
+        let ok_i: bool = mrhi_emit_buf_chunked(b, rhi.MRHI_NS_MESH_IBO | (mid & 0x0FFF_FFFFu32), rhi.BUF_USAGE_INDEX, ib.view_of())
+        if ok_v && ok_i {
+            let _ = b.mrhi_mesh_indices.insert(mid, ic.to_u32())
+        }
+        mu += 1u64
+    }
+    b.pending_mesh_uploads.clear()
+    b.pending_mesh_tex_binds.clear()
+
+    // 2. Fold beams and particles into the single coalesced 24 B VFX stream.
+    if b.sim.beam_draws.len() > 0u64 {
+        let bd: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b.sim.beam_draws, Vec.new<marrow.BeamDrawCall>())
+        mrhi_append_beams(bd.view_of(), mut b.sim.vfx)
+    }
+    if b.sim.volumetric_beams.len() > 0u64 {
+        let vb: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b.sim.volumetric_beams, Vec.new<marrow.BeamDrawCall>())
+        mrhi_append_beams(vb.view_of(), mut b.sim.vfx)
+    }
+    if b.sim.particle_draws.len() > 0u64 {
+        let pd: Vec<marrow.ParticleDrawBatch> = std.mem.replace<Vec<marrow.ParticleDrawBatch>>(mut b.sim.particle_draws, Vec.new<marrow.ParticleDrawBatch>())
+        mrhi_append_particles(pd.view_of(), mut b.sim.vfx)
+    }
+
+    if fbw > 0i32 && fbh > 0i32 {
+        let has_world: bool = b.sim.vfx.vfx_draws.len() > 0u64
+            || b.sim.vfx.decals_64b.len() > 0u64
+            || b.sim.vfx.lights_32b.len() > 0u64
+            || b.sim.bone_uploads.len() > 0u64
+            || b.sim.mesh_draws.len() > 0u64
+        if has_world {
+            let buf: Vec<u8> = Vec.filled<u8>(MRHI_EMIT_BUF_BYTES, 0u8)
+            let n: u64 = build_mrhi_world_stream(
+                b.sim.vfx, b.sim.bone_uploads.view_of(),
+                b.sim.mesh_draws.view_of(), b.mrhi_mesh_indices, b.sim.mesh_textures.view_of(),
+                fbw.to_u32(), fbh.to_u32(), mut buf,
+            )
+            if n >= rhi.MRHI_HEADER_BYTES {
+                let _ok: bool = mrhi_push_client_cmd(b, wire.CMD_MRHI_SUBMIT, buf[0u64..n])
+            }
+        }
+        if b.sim.vfx.post_passes.len() > 0u64 {
+            let pbuf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+            let pn: u64 = build_mrhi_post_stream(b.sim.vfx.post_passes.view_of(), fbw.to_u32(), fbh.to_u32(), mut pbuf)
+            if pn >= rhi.MRHI_HEADER_BYTES {
+                let _ok: bool = mrhi_push_client_cmd_fl(b, wire.CMD_MRHI_SUBMIT, rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR, pbuf[0u64..pn])
+            }
+        }
+    }
+    marrow.SimGpuVfxState.clear_frame(mut b.sim.vfx)
+    b.sim.bone_uploads.clear()
+    b.sim.mesh_draws.clear()
     std.hot.box_put<HostBridge>(bh, move b)
 }

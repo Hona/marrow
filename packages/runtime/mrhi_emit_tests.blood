@@ -32,3 +32,36 @@ test "mrhi emitter coalesces lights decals and vfx draws into one render pass" {
     }
     assert begins == 1u32 && ends == 1u32 && draws == 3u32
 }
+
+test "mrhi post stream sorts by ascending priority and uses color-only pass with scene copy" {
+    let passes: Vec<marrow.SimPostPass> = Vec.new<marrow.SimPostPass>()
+    passes.push(marrow.SimPostPass { id: 20u32, priority: 50i32, blend: 0u8, reads_depth: false, push_bytes: Vec.new<u8>() })
+    passes.push(marrow.SimPostPass { id: 21u32, priority: -10i32, blend: 1u8, reads_depth: true, push_bytes: Vec.new<u8>() })
+    passes.push(marrow.SimPostPass { id: 22u32, priority: 0i32, blend: 0u8, reads_depth: false, push_bytes: Vec.new<u8>() })
+
+    let buf: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let n: u64 = build_mrhi_post_stream(passes.view_of(), 1280u32, 720u32, mut buf)
+    assert n > rhi.MRHI_HEADER_BYTES
+
+    let seen_pipes: [u64; 3] = [0u64; 3]
+    let sp: u64 = 0u64
+    let cur: u64 = rhi.MRHI_HEADER_BYTES
+    while cur < n {
+        let op: u16 = wire.get_u16_le(buf, cur)
+        let plen: u64 = wire.get_u32_le(buf, cur + 4u64).to_u64()
+        if op == rhi.CMD_BEGIN_PASS {
+            // Depth view handle at payload+16 must be 0 (color-only, no depth feedback hazard).
+            assert wire.get_u64_le(buf, cur + 8u64 + 16u64) == 0u64
+        } else if op == rhi.CMD_SET_PIPELINE {
+            seen_pipes[sp] = wire.get_u64_le(buf, cur + 8u64)
+            sp += 1u64
+        } else if op == rhi.CMD_SET_UNIFORM_TEXTURE {
+            let slot: u32 = wire.get_u32_le(buf, cur + 8u64)
+            let vh: u64 = wire.get_u64_le(buf, cur + 16u64)
+            if slot == 1u32 { assert vh == rhi.MRHI_HANDLE_SCENE_COLOR_COPY }
+            if slot == 2u32 { assert vh == rhi.MRHI_HANDLE_MAIN_DEPTH }
+        }
+        cur += ((8u64 + plen + 7u64) / 8u64) * 8u64
+    }
+    assert sp == 3u64 && seen_pipes[0u64] == 21u64 && seen_pipes[1u64] == 22u64 && seen_pipes[2u64] == 20u64
+}

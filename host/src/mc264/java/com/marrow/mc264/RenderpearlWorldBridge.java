@@ -74,6 +74,10 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final long HANDLE_LIGHTS_UBO = 13L;
     /** Matches {@code rhi.MRHI_HANDLE_BONES_UBO}. */
     public static final long HANDLE_BONES_UBO = 14L;
+    /** Matches {@code rhi.MRHI_HANDLE_SCENE_COLOR_COPY}. */
+    public static final long HANDLE_SCENE_COLOR_COPY = 15L;
+    /** Matches {@code rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR}. */
+    public static final int SUBMIT_FLAG_COPY_SCENE_COLOR = 1;
     /** Matches {@code rhi.MRHI_FIRST_USER_HANDLE}. */
     public static final long FIRST_USER_HANDLE = 16L;
     /** Matches {@code rhi.MRHI_FRAME_UBO_BYTES}. */
@@ -105,8 +109,34 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_CREATE_POST_PASS = 2;
     /** {@code CMD_MRHI_RESOURCE} sub-op: destroy a user-owned pipeline handle. */
     public static final int RES_DESTROY_PIPELINE = 3;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: create a user-owned GPU buffer. */
+    public static final int RES_CREATE_BUFFER = 4;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: write a chunk into a user-owned GPU buffer. */
+    public static final int RES_WRITE_BUFFER = 5;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: destroy a user-owned GPU buffer. */
+    public static final int RES_DESTROY_BUFFER = 6;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: create a user-owned RGBA8 2D texture. */
+    public static final int RES_CREATE_TEXTURE_RGBA8 = 7;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: upload contiguous RGBA8 rows into a user-owned texture. */
+    public static final int RES_WRITE_TEXTURE_ROWS = 8;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: destroy a user-owned texture. */
+    public static final int RES_DESTROY_TEXTURE = 9;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: update additive camera impulse offset (yaw/pitch/roll/FOV/pos). */
+    public static final int RES_CAMERA_OFFSET = 10;
 
-    private final ConcurrentLinkedQueue<MemorySegment> pendingStreams = new ConcurrentLinkedQueue<>();
+    /** Additive per-frame camera modifier emitted by {@code anim.CameraRig}. */
+    public record CameraOffset(
+        boolean active, boolean hitstop,
+        float yawDeg, float pitchDeg, float rollDeg, float fovScale,
+        float ox, float oy, float oz
+    ) {
+        public static final CameraOffset NEUTRAL = new CameraOffset(false, false, 0f, 0f, 0f, 1f, 0f, 0f, 0f);
+    }
+
+    private record QueuedStream(MemorySegment segment, boolean copySceneColor) {}
+
+    private final ConcurrentLinkedQueue<QueuedStream> pendingStreams = new ConcurrentLinkedQueue<>();
+    private volatile CameraOffset cameraOffset = CameraOffset.NEUTRAL;
     private final ConcurrentLinkedQueue<byte[]> pendingResources = new ConcurrentLinkedQueue<>();
     private final AtomicLong nextHandle = new AtomicLong(FIRST_USER_HANDLE);
     private final long startNanos = System.nanoTime();
@@ -128,6 +158,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private GpuSampler linearSampler;
     private GpuTexture whiteTex;
     private GpuTextureView whiteTexView;
+    private GpuTexture sceneCopyTex;
+    private GpuTextureView sceneCopyView;
+    private int sceneCopyW;
+    private int sceneCopyH;
+    private GpuFormat sceneCopyFmt;
     private GpuDevice activeDevice;
     private GpuFormat pipeColorFmt;
     private GpuFormat pipeDepthFmt;
@@ -274,19 +309,73 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         return true;
     }
 
-    /** Queues an {@code MRHI} v1 command stream to replay at the next {@link #flushWorldPost}. */
-    public void enqueueStream(MemorySegment stream) {
-        Objects.requireNonNull(stream, "stream");
-        pendingStreams.add(stream);
+    /** Returns the latest additive camera offset from {@code anim.CameraRig}. */
+    public CameraOffset cameraOffset() { return cameraOffset; }
+
+    /** Sets the additive camera offset (applied in {@link #applyCameraOffset}). */
+    public void setCameraOffset(CameraOffset offset) {
+        this.cameraOffset = offset != null ? offset : CameraOffset.NEUTRAL;
     }
 
-    /** Queues a {@code CMD_MRHI_RESOURCE} record to apply on the render thread before the next replay. */
+    /** Applies the active additive {@link CameraOffset} (including roll and FOV kick) to {@code state}. */
+    public void applyCameraOffset(net.minecraft.client.renderer.state.level.CameraRenderState state) {
+        CameraOffset co = this.cameraOffset;
+        if (state == null || !co.active()) return;
+        if (co.ox() != 0f || co.oy() != 0f || co.oz() != 0f) {
+            state.pos = state.pos.add(co.ox(), co.oy(), co.oz());
+        }
+        if (co.yawDeg() != 0f || co.pitchDeg() != 0f || co.rollDeg() != 0f) {
+            float ry = (float) Math.toRadians(-co.yawDeg());
+            float rx = (float) Math.toRadians(-co.pitchDeg());
+            float rz = (float) Math.toRadians(co.rollDeg());
+            state.orientation.rotateYXZ(ry, rx, rz);
+            state.viewRotationMatrix.rotation(new org.joml.Quaternionf(state.orientation).conjugate());
+            state.yRot += co.yawDeg();
+            state.xRot += co.pitchDeg();
+        }
+        if (co.fovScale() != 1.0f && co.fovScale() >= 0.3f && co.fovScale() <= 2.0f) {
+            float inv = 1.0f / co.fovScale();
+            state.projectionMatrix.scaleLocal(inv, inv, 1.0f);
+        }
+    }
+
+    /** Queues an {@code MRHI} v1 command stream to replay at the next {@link #flushWorldPost}. */
+    public void enqueueStream(MemorySegment stream) {
+        enqueueStream(stream, false);
+    }
+
+    /** Queues an {@code MRHI} v1 command stream, optionally copying {@code MAIN_COLOR} first for post passes. */
+    public void enqueueStream(MemorySegment stream, boolean copySceneColor) {
+        Objects.requireNonNull(stream, "stream");
+        pendingStreams.add(new QueuedStream(stream, copySceneColor));
+    }
+
+    /** Queues a {@code CMD_MRHI_RESOURCE} record (applying {@link #RES_CAMERA_OFFSET} immediately). */
     public void enqueueResourceCommand(byte[] record) {
         Objects.requireNonNull(record, "record");
+        if (record.length >= 36) {
+            ByteBuffer bb = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN);
+            if (bb.getInt(0) == RES_CAMERA_OFFSET) {
+                int fl = bb.getInt(4);
+                boolean active = (fl & 1) != 0;
+                if (!active) {
+                    cameraOffset = CameraOffset.NEUTRAL;
+                } else {
+                    float yaw = bb.getFloat(8), pitch = bb.getFloat(12), roll = bb.getFloat(16);
+                    float fov = bb.getFloat(20), ox = bb.getFloat(24), oy = bb.getFloat(28), oz = bb.getFloat(32);
+                    if (Float.isFinite(yaw) && Float.isFinite(pitch) && Float.isFinite(roll)
+                        && Float.isFinite(fov) && Float.isFinite(ox) && Float.isFinite(oy) && Float.isFinite(oz)) {
+                        cameraOffset = new CameraOffset(true, (fl & 2) != 0, yaw, pitch, roll, fov, ox, oy, oz);
+                    }
+                }
+                return;
+            }
+        }
         pendingResources.add(record);
     }
 
-    private void drainResourceCommands(GpuDevice device, HostCoreRuntime runtime) {
+    private boolean drainResourceCommands(GpuDevice device, CommandEncoder encoder, HostCoreRuntime runtime) {
+        boolean encoded = false;
         byte[] rec;
         while ((rec = pendingResources.poll()) != null) {
             if (rec.length < 16) continue;
@@ -322,11 +411,55 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     bb.get(fspv);
                     var blend = RenderpearlBuiltinPipelines.mapBlendPreset(flags & 0xFF);
                     boolean readsDepth = (flags & (1 << 8)) != 0;
+                    // Color-only layout avoids depth-attachment feedback hazards when sampling MAIN_DEPTH.
+                    RenderPassLayout colorOnly = renderPassLayout(new GpuTextureView[] { mainColorView }, 1, null);
                     CompiledRenderPipeline p = RenderpearlBuiltinPipelines.compilePostPass(
-                        device, "marrow:post_" + handle, mainLayout(), fspv, blend, pushBytes, readsDepth);
+                        device, "marrow:post_" + handle, colorOnly, fspv, blend, pushBytes, readsDepth);
                     registerPipeline(handle, p);
                 } else if (subop == RES_DESTROY_PIPELINE) {
                     destroyPipeline(handle);
+                } else if (subop == RES_CREATE_BUFFER) {
+                    int usage = bb.getInt();
+                    long size = Integer.toUnsignedLong(bb.getInt());
+                    if (size == 0L || size > 64L * 1024L * 1024L) continue;
+                    int safeUsage = (usage & (GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_INDEX | GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_SRC))
+                        | GpuBuffer.USAGE_COPY_DST;
+                    registerBuffer(handle, device.createBuffer(() -> "marrow_buf_" + handle, safeUsage, size));
+                } else if (subop == RES_WRITE_BUFFER) {
+                    long off = Integer.toUnsignedLong(bb.getInt());
+                    int len = bb.getInt();
+                    GpuBuffer dst = buffers.get(handle);
+                    if (dst == null || len <= 0 || len > rec.length - 16 || off > dst.size() || len > dst.size() - off) continue;
+                    ByteBuffer d = ByteBuffer.allocateDirect(len);
+                    d.put(rec, 16, len).flip();
+                    encoder.writeToBuffer(new com.mojang.renderpearl.api.buffers.GpuBufferSlice(dst, off, len), d);
+                    encoded = true;
+                } else if (subop == RES_DESTROY_BUFFER) {
+                    destroyBuffer(handle);
+                } else if (subop == RES_CREATE_TEXTURE_RGBA8) {
+                    int w = bb.getInt();
+                    int h = bb.getInt();
+                    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) continue;
+                    GpuTexture t = device.createTexture(
+                        "marrow_tex_" + handle,
+                        GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_DST,
+                        GpuFormat.RGBA8_UNORM, w, h, 1, 1);
+                    registerTexture(handle, t, device.createTextureView(t));
+                } else if (subop == RES_WRITE_TEXTURE_ROWS) {
+                    int y = bb.getInt();
+                    int rows = bb.getInt();
+                    GpuTexture t = textures.get(handle);
+                    if (t == null || y < 0 || rows <= 0) continue;
+                    int tw = t.getWidth(0), th = t.getHeight(0);
+                    if (y > th || rows > th - y) continue;
+                    long need = (long) tw * (long) rows * 4L;
+                    if (need != (long) (rec.length - 16)) continue;
+                    ByteBuffer d = ByteBuffer.allocateDirect((int) need);
+                    d.put(rec, 16, (int) need).flip();
+                    encoder.writeToTexture(t, d, 0, 0, 0, y, tw, rows);
+                    encoded = true;
+                } else if (subop == RES_DESTROY_TEXTURE) {
+                    destroyTexture(handle);
                 }
             } catch (ShaderCompileException | RuntimeException ex) {
                 if (runtime != null) {
@@ -334,6 +467,23 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 }
             }
         }
+        return encoded;
+    }
+
+    private void copyMainColorToSceneCopy(GpuDevice device, CommandEncoder encoder, GpuTextureView color, int w, int h) {
+        GpuTexture src = color.texture();
+        GpuFormat fmt = src.getFormat();
+        if (sceneCopyTex == null || sceneCopyW != w || sceneCopyH != h || sceneCopyFmt != fmt) {
+            if (sceneCopyView != null) { sceneCopyView.close(); sceneCopyView = null; }
+            if (sceneCopyTex != null) { sceneCopyTex.close(); sceneCopyTex = null; }
+            sceneCopyTex = device.createTexture(
+                "marrow_scene_color_copy",
+                GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_DST,
+                fmt, w, h, 1, 1);
+            sceneCopyView = device.createTextureView(sceneCopyTex);
+            sceneCopyW = w; sceneCopyH = h; sceneCopyFmt = fmt;
+        }
+        encoder.copyTextureToTexture(src, sceneCopyTex, 0, 0, 0, 0, 0, w, h);
     }
 
     /**
@@ -355,7 +505,25 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 rfs.setFovDeg(cam.getFov());
                 cam.getViewRotationMatrix(viewScratch).get(mat16Scratch);
                 rfs.setModelView(mat16Scratch);
-                cam.getViewRotationProjectionMatrix(viewProjScratch).get(mat16Scratch);
+                cam.getViewRotationProjectionMatrix(viewProjScratch);
+                CameraOffset co = this.cameraOffset;
+                if (co.active()) {
+                    if (co.rollDeg() != 0f || co.yawDeg() != 0f || co.pitchDeg() != 0f) {
+                        // Rotate in clip/view space: match applyCameraOffset's post-rotation on viewRotationMatrix.
+                        Matrix4f invView = new Matrix4f(viewScratch).transpose();
+                        Matrix4f proj = new Matrix4f(viewProjScratch).mul(invView);
+                        org.joml.Quaternionf q = new org.joml.Quaternionf(cam.rotation()).rotateYXZ(
+                            (float) Math.toRadians(-co.yawDeg()),
+                            (float) Math.toRadians(-co.pitchDeg()),
+                            (float) Math.toRadians(co.rollDeg())).conjugate();
+                        viewProjScratch.set(proj).mul(new Matrix4f().rotation(q));
+                    }
+                    if (co.fovScale() != 1.0f && co.fovScale() >= 0.3f && co.fovScale() <= 2.0f) {
+                        float inv = 1.0f / co.fovScale();
+                        viewProjScratch.scaleLocal(inv, inv, 1.0f);
+                    }
+                }
+                viewProjScratch.get(mat16Scratch);
                 rfs.setViewProj(mat16Scratch);
             }
         }
@@ -404,18 +572,25 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         int totalCmds = 0;
         try {
             ensurePipelineFormats(color, depth);
-            if (!pendingResources.isEmpty()) {
-                drainResourceCommands(device, runtime);
-            }
-            if (pendingStreams.isEmpty()) return 0;
-            ringSlot = (ringSlot + 1) % RING_FRAMES;
             CommandEncoder encoder = device.createCommandEncoder();
+            boolean resEncoded = false;
+            if (!pendingResources.isEmpty()) {
+                resEncoded = drainResourceCommands(device, encoder, runtime);
+            }
+            if (pendingStreams.isEmpty()) {
+                if (resEncoded) encoder.submit();
+                return 0;
+            }
+            ringSlot = (ringSlot + 1) % RING_FRAMES;
             ensureBuiltins(device, encoder);
             writeFrameUbo(encoder, width, height, rfs);
-            MemorySegment stream;
-            while ((stream = pendingStreams.poll()) != null) {
+            QueuedStream qs;
+            while ((qs = pendingStreams.poll()) != null) {
                 try {
-                    int n = RenderpearlMrhiReplayer.replay(stream, encoder, this);
+                    if (qs.copySceneColor()) {
+                        copyMainColorToSceneCopy(device, encoder, color, width, height);
+                    }
+                    int n = RenderpearlMrhiReplayer.replay(qs.segment(), encoder, this);
                     replayedStreams++;
                     replayedCommands += n;
                     totalCmds += n;
@@ -581,6 +756,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (handle == HANDLE_MAIN_COLOR) return mainColorView;
         if (handle == HANDLE_MAIN_DEPTH) return mainDepthView;
         if (handle == HANDLE_TEX_WHITE) return whiteTexView;
+        if (handle == HANDLE_SCENE_COLOR_COPY) return sceneCopyView;
         return views.get(handle);
     }
 
@@ -687,6 +863,10 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             if (lightsUboRing[i] != null) { lightsUboRing[i].close(); lightsUboRing[i] = null; }
         }
         if (bonesUbo != null) { bonesUbo.close(); bonesUbo = null; }
+        if (sceneCopyView != null) { sceneCopyView.close(); sceneCopyView = null; }
+        if (sceneCopyTex != null) { sceneCopyTex.close(); sceneCopyTex = null; }
+        sceneCopyW = 0; sceneCopyH = 0; sceneCopyFmt = null;
+        cameraOffset = CameraOffset.NEUTRAL;
         if (whiteTexView != null) { whiteTexView.close(); whiteTexView = null; }
         if (whiteTex != null) { whiteTex.close(); whiteTex = null; }
         if (nearestSampler != null) { nearestSampler.close(); nearestSampler = null; }

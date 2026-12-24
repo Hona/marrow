@@ -46,8 +46,16 @@ test "sdk gpu vfx validates materials impulses draws decals lights and post pass
     let lit: [u8; 32] = [0u8; 32]
     assert SimGpuVfxState.push_decals(mut s, dec)
     assert SimGpuVfxState.push_lights(mut s, lit)
-    let pid: u32 = SimGpuVfxState.push_post_pass(mut s, 10i32, 1u8, false, spv, [0u8; 16])
-    assert pid == GPU_MAT_FIRST_USER + 1u32
+    let (pid, is_new1): (u32, bool) = SimGpuVfxState.push_post_pass_cached(mut s, 10i32, 1u8, false, spv, [0u8; 16])
+    assert pid == GPU_MAT_FIRST_USER + 1u32 && is_new1
+    let (pid2, is_new2): (u32, bool) = SimGpuVfxState.push_post_pass_cached(mut s, 5i32, 1u8, false, spv, [1u8; 16])
+    assert pid2 == pid && !is_new2 // cached across calls!
+
+    let _b1: u64 = SimGpuVfxState.alloc_bones(mut s, 7u32, 4u16)
+    let _b2: u64 = SimGpuVfxState.alloc_bones(mut s, 7u32, 6u16)
+    let _b3: u64 = SimGpuVfxState.alloc_bones(mut s, 8u32, 2u16)
+    assert SimGpuVfxState.free_bones_for_owner(mut s, 7u32) == 2u32
+    assert s.bone_spans.len() == 1u64
 
     SimGpuVfxState.clear_frame(mut s)
     assert s.vfx_draws.len() == 0u64 && s.decals_64b.len() == 0u64 && s.lights_32b.len() == 0u64

@@ -58,6 +58,16 @@ pub const MRHI_HANDLE_DYN_IBO: u64 = 12u64
 pub const MRHI_HANDLE_LIGHTS_UBO: u64 = 13u64
 /// Reserved `MRHI` uniform-buffer handle for 256 `mat3x4` bone matrices (12,288 B `std140`).
 pub const MRHI_HANDLE_BONES_UBO: u64 = 14u64
+/// Reserved `MRHI` texture-view handle for the per-frame copy of `MAIN_COLOR` used by fullscreen post passes.
+pub const MRHI_HANDLE_SCENE_COLOR_COPY: u64 = 15u64
+/// `CMD_MRHI_SUBMIT` flag bit 0: copy `MAIN_COLOR` into `MRHI_HANDLE_SCENE_COLOR_COPY` before replaying this stream.
+pub const MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR: u16 = 1u16
+/// Disjoint user-handle namespace prefix for uploaded `Vertex32` mesh vertex buffers (`prefix | mesh_id`).
+pub const MRHI_NS_MESH_VBO: u32 = 0x1000_0000u32
+/// Disjoint user-handle namespace prefix for uploaded `Vertex32` mesh index buffers (`prefix | mesh_id`).
+pub const MRHI_NS_MESH_IBO: u32 = 0x2000_0000u32
+/// Disjoint user-handle namespace prefix for uploaded custom RGBA8 textures (`prefix | tex_id`).
+pub const MRHI_NS_TEXTURE: u32 = 0x3000_0000u32
 /// Byte size of `MRHI_HANDLE_LIGHTS_UBO` (16 B header + 16 * 32 B lights).
 pub const MRHI_LIGHTS_UBO_BYTES: u64 = 528u64
 /// Byte size of `MRHI_HANDLE_BONES_UBO` (256 * 48 B row-major `mat3x4`).

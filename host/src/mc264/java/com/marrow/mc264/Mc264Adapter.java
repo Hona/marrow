@@ -113,7 +113,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     }
                     java.nio.ByteBuffer direct = java.nio.ByteBuffer.allocateDirect(length);
                     direct.put(payload, offset, length).flip();
-                    worldBridge.enqueueStream(java.lang.foreign.MemorySegment.ofBuffer(direct));
+                    boolean copyScene = (flags & RenderpearlWorldBridge.SUBMIT_FLAG_COPY_SCENE_COLOR) != 0;
+                    worldBridge.enqueueStream(java.lang.foreign.MemorySegment.ofBuffer(direct), copyScene);
                     return true;
                 }
                 if (opcode == HostAbi.CMD_MRHI_RESOURCE) {
@@ -531,6 +532,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.worldBridge.close();
         ad.runtime.shutdown();
+    }
+
+    /** Applies composable additive camera impulses (shake, roll, FOV kick) to the extracted camera state. */
+    public static void onCameraExtract(net.minecraft.client.renderer.state.level.CameraRenderState state) {
+        Mc264Adapter ad = active;
+        if (ad != null) {
+            ad.worldBridge.applyCameraOffset(state);
+        }
     }
 
     public static void onFrameBegin() {
