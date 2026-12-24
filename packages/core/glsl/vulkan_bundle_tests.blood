@@ -49,11 +49,12 @@ priv fn vbt_write_cu_zero_alloc(
     write_custom_uniforms_to_ubo(prog, state, fields, mut ubo)
 }
 
-priv fn vbt_read_u32_le(raw: [u8], off: u64) -> u32 {
-    raw[off].to_u32()
-        | (raw[off + 1u64].to_u32() << 8u32)
-        | (raw[off + 2u64].to_u32() << 16u32)
-        | (raw[off + 3u64].to_u32() << 24u32)
+priv fn vbt_word_at(raw: [u8], off: u64) -> u32 {
+    let pos: u64 = off
+    match bszp_read_u32(raw, mut pos) {
+        .Ok(v) => v,
+        .Err(_) => 0u32,
+    }
 }
 
 test "vk450 zero-alloc vertex mode and wire tag round-trips" {
@@ -386,9 +387,9 @@ test "bsuv pack_custom_uniform_values and zero-alloc write_custom_uniforms_to_ub
             let pkt: Vec<u8> = pack_custom_uniform_values(prog, st)
             assert pkt.len() == 12u64 + 4u64 * 28u64
             let pv: [u8] = pkt.view_of()
-            assert vbt_read_u32_le(pv, 0u64) == BSUV_MAGIC
-            assert vbt_read_u32_le(pv, 4u64) == BSUV_VERSION
-            assert vbt_read_u32_le(pv, 8u64) == 4u32
+            assert vbt_word_at(pv, 0u64) == BSUV_MAGIC
+            assert vbt_word_at(pv, 4u64) == BSUV_VERSION
+            assert vbt_word_at(pv, 8u64) == 4u32
 
             let fs: str = "#version 450 core\nuniform float uF;\nuniform int uI;\nuniform bool uB;\nuniform vec3 uV;\nout vec4 o;\nvoid main() { o = vec4(uV, uB ? uF : float(uI)); }\n"
             let lp: VkLoweredProgram = vkt_lower_ok(vkt_min_vs(), fs, VkLowerOpts.defaults())
@@ -396,12 +397,12 @@ test "bsuv pack_custom_uniform_values and zero-alloc write_custom_uniforms_to_ub
             let n_written: u32 = vbt_write_cu_zero_alloc(prog, st, lp.layout.fields.view_of(), mut ubo.items.slice_mut(0u64, ubo.len()))
             assert n_written == 4u32
             let uv: [u8] = ubo.view_of()
-            assert std.f32.from_bits(vbt_read_u32_le(uv, 0u64)) == 2.5f32
-            assert vbt_read_u32_le(uv, 4u64) == 0xFFFF_FFF9u32 // -7 in two's complement
-            assert vbt_read_u32_le(uv, 8u64) == 1u32
-            assert std.f32.from_bits(vbt_read_u32_le(uv, 16u64)) == 1.0f32
-            assert std.f32.from_bits(vbt_read_u32_le(uv, 20u64)) == 2.0f32
-            assert std.f32.from_bits(vbt_read_u32_le(uv, 24u64)) == 3.0f32
+            assert std.f32.from_bits(vbt_word_at(uv, 0u64)) == 2.5f32
+            assert vbt_word_at(uv, 4u64) == 0xFFFF_FFF9u32 // -7 in two's complement
+            assert vbt_word_at(uv, 8u64) == 1u32
+            assert std.f32.from_bits(vbt_word_at(uv, 16u64)) == 1.0f32
+            assert std.f32.from_bits(vbt_word_at(uv, 20u64)) == 2.0f32
+            assert std.f32.from_bits(vbt_word_at(uv, 24u64)) == 3.0f32
         },
         .Err(_) => assert false,
     }
