@@ -1,5 +1,35 @@
-export type ModCategory = "tech" | "visuals" | "utility" | "library";
-export type ModSide = "Client & server" | "Client only";
+export const MOD_CATEGORIES = [
+  "tech",
+  "visuals",
+  "utility",
+  "social",
+  "world",
+  "gameplay",
+  "decoration",
+  "library",
+] as const;
+
+export type ModCategory = (typeof MOD_CATEGORIES)[number];
+
+export const MOD_CATEGORY_LABELS: Record<ModCategory, string> = {
+  tech: "Tech",
+  visuals: "Visuals",
+  utility: "Utility",
+  social: "Social",
+  world: "World",
+  gameplay: "Gameplay",
+  decoration: "Decoration",
+  library: "Library",
+};
+
+export type RegistryModSide = "both" | "client" | "server";
+export type ModSide = "Client & server" | "Client only" | "Server only";
+
+export const MOD_SIDE_LABELS: Record<RegistryModSide, ModSide> = {
+  both: "Client & server",
+  client: "Client only",
+  server: "Server only",
+};
 
 export interface CatalogMedia {
   src: string;
@@ -19,6 +49,8 @@ export interface CatalogVersion {
   released: string;
   notes: string;
   sourceUrl: string;
+  /** Declared Marrow capability names when published in the registry. */
+  caps?: readonly string[];
   /** Optional SDK schema hash for ready-built `.clot` layers attached to this version. */
   sdkSchemaHash?: string;
   /** Split into independent downloadable parts so unchanged art is never re-downloaded. */
@@ -45,6 +77,8 @@ export interface CatalogMod {
   version: string;
   mc: string;
   repoUrl: string;
+  /** Declared Marrow capability names from the latest non-yanked version, when present. */
+  caps?: readonly string[];
   /** Plain-English permissions shown to players instead of raw capability flags. */
   permissions: readonly string[];
   /** True only if the mod asks for filesystem, raw network, or OS process access. */

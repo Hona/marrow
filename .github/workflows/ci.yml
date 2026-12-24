@@ -436,6 +436,7 @@ jobs:
           bun --version
           bun site/scripts/deploy.ts --self-test
           bun site/scripts/gen_registry.ts --self-test
+          bun test site/src/lib/marrowArchive.test.ts
 
   blood-workspace:
     name: Blood workspace (${{ matrix.os }})

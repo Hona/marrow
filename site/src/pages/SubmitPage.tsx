@@ -1,27 +1,40 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
   buildGitHubNewFileUrl,
+  capPermissionLabel,
   CATALOG_MC_VERSION,
   CATALOG_MODS,
   CATALOG_SHADERS,
   clampLookParams,
   DEFAULT_LOOK_PARAMS,
+  derivePermissionsFromCaps,
   LOOK_TONEMAP_LABELS,
   LOOK_TONEMAPS,
   mediaThumb,
   MOD_BY_ID,
+  MOD_CATEGORIES,
+  MOD_CATEGORY_LABELS,
+  MOD_SIDE_LABELS,
   PACK_BANNERS,
   PACK_BY_ID,
   SHADER_BY_ID,
   slugifyId,
+  sortCapsForDisplay,
   VANILLA_SHADER_BEFORE,
   type LookCoreNumericKey,
   type LookParams,
   type ModCategory,
+  type RegistryModSide,
 } from "../data/catalogData";
 import { PxBook, PxCheck, PxCopy } from "../components/PixelIcons";
 import { SplitCompare } from "../components/SplitCompare";
-import { formatBytes, inspectModArchive, type InspectedArchive } from "../lib/blake3";
+import { formatBytes } from "../lib/blake3";
+import {
+  inspectMarrowArchive,
+  MAX_ARCHIVE_BYTES,
+  REGISTRY_ID_RE,
+  type InspectedMarrowArchive,
+} from "../lib/marrowArchive";
 import { Link, useRoute } from "../lib/router";
 import { LookApproxPane, lookParamsToQuery } from "./ShadersPage";
 
@@ -54,7 +67,7 @@ export function SubmitPage() {
   const title = mode === "mod" ? "Submit mod" : mode === "pack" ? "New pack" : "New look";
   const sub =
     mode === "mod"
-      ? "Keep your files on GitHub. Opens a single-file PR, no account needed."
+      ? "No Marrow account needed. You only need a GitHub account to open the PR."
       : mode === "pack"
         ? "Pick mods to share by link, or publish to Marrow."
         : "Tune a Bloodstream Look. Share by link or publish with zero hosting.";
@@ -97,27 +110,100 @@ export function SubmitPage() {
   );
 }
 
+const SUMMARY_MIN = 8;
+const SUMMARY_MAX = 160;
+const REGISTRY_SIDES: readonly RegistryModSide[] = ["both", "client", "server"];
+const EMPTY_CAPS: readonly string[] = [];
+
+function pickDefaultMc(versions: readonly string[]): string {
+  if (versions.includes(CATALOG_MC_VERSION)) return CATALOG_MC_VERSION;
+  const first = versions.find((v) => v.trim().length > 0);
+  return first ? first.trim() : CATALOG_MC_VERSION;
+}
+
 function SubmitModForm() {
   const [name, setName] = useState("");
+  const [idInput, setIdInput] = useState("");
+  const [idTouched, setIdTouched] = useState(false);
   const [summary, setSummary] = useState("");
   const [repoUrl, setRepoUrl] = useState("");
   const [downloadUrl, setDownloadUrl] = useState("");
+  const [notes, setNotes] = useState("");
   const [ownerOverride, setOwnerOverride] = useState("");
   const [version, setVersion] = useState("0.0.1");
+  const [mc, setMc] = useState(CATALOG_MC_VERSION);
+  const [side, setSide] = useState<RegistryModSide>("both");
   const [category, setCategory] = useState<ModCategory>("tech");
   const [license, setLicense] = useState("MIT");
   const [imageUrl, setImageUrl] = useState("");
   const [moreOpen, setMoreOpen] = useState(false);
-  const [codeFile, setCodeFile] = useState<{ name: string; info: InspectedArchive } | null>(null);
+  const [codeFile, setCodeFile] = useState<{ name: string; info: InspectedMarrowArchive } | null>(null);
+  const [readingFile, setReadingFile] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [showJson, setShowJson] = useState(false);
   const [copied, setCopied] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const dropSeqRef = useRef(0);
 
   const handleFile = async (file: File | undefined) => {
     if (!file) return;
-    const buf = new Uint8Array(await file.arrayBuffer());
-    setCodeFile({ name: file.name, info: inspectModArchive(buf, true) });
+    const seq = ++dropSeqRef.current;
+    setReadingFile(true);
+    if (file.size > MAX_ARCHIVE_BYTES) {
+      setReadingFile(false);
+      setCodeFile({
+        name: file.name,
+        info: {
+          ok: false,
+          error: "Archive exceeds the 64 MiB code layer limit.",
+          blake3: "",
+          size: file.size,
+          entries: 0,
+        },
+      });
+      return;
+    }
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const info = await inspectMarrowArchive(buf);
+      if (seq !== dropSeqRef.current) return;
+      setCodeFile({ name: file.name, info });
+      if (info.ok) {
+        const m = info.manifest;
+        setIdInput(m.id);
+        setIdTouched(true);
+        setName(m.name);
+        setVersion(m.version);
+        setSide(m.side);
+        setMc(pickDefaultMc(m.mc));
+        if (m.license.trim()) setLicense(m.license.trim());
+        if (m.repo.trim()) {
+          setRepoUrl((prev) => (prev.trim() ? prev : m.repo.trim()));
+        }
+        if (m.kind === "Library") setCategory("library");
+      }
+    } catch {
+      if (seq !== dropSeqRef.current) return;
+      setCodeFile({
+        name: file.name,
+        info: {
+          ok: false,
+          error: "Could not read this file. Try dropping the .marrow archive again.",
+          blake3: "",
+          size: file.size,
+          entries: 0,
+        },
+      });
+    } finally {
+      if (seq === dropSeqRef.current) setReadingFile(false);
+    }
+  };
+
+  const clearFile = () => {
+    dropSeqRef.current++;
+    setReadingFile(false);
+    setCodeFile(null);
+    if (fileRef.current) fileRef.current.value = "";
   };
 
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
@@ -126,59 +212,127 @@ function SubmitModForm() {
     void handleFile(e.dataTransfer.files?.[0]);
   };
 
-  const id = slugifyId(name || "my-mod");
+  const validInfo = codeFile?.info.ok ? codeFile.info : null;
+  const manifest = validInfo?.manifest ?? null;
+  const id = idTouched ? idInput.trim() : slugifyId(name || "my-mod");
+  const effectiveId = id || "my-mod";
   const owner = ownerOverride.trim() || inferOwnerFromRepo(repoUrl) || "your-github-username";
-  const filename = `mods/${id}.json`;
+  const filename = `mods/${effectiveId}.json`;
   const hasUrl = downloadUrl.trim().length > 0;
-  const needsFileCheck = hasUrl && !codeFile?.info.ok;
+  const hasBadFile = Boolean(codeFile && !codeFile.info.ok);
+  const needsFileCheck = readingFile || hasBadFile || (hasUrl && !validInfo);
+  const showReleaseFields = Boolean(validInfo || hasUrl);
 
-  const json = useMemo(
-    () =>
-      JSON.stringify(
-        {
-          schema: 1,
-          id,
-          name: name.trim() || "My Mod",
-          summary: summary.trim() || "Short description of what this mod does.",
-          category,
-          owners: [owner],
-          author: owner,
-          official: false,
-          license: license.trim() || "MIT",
-          side: "both",
-          repo: repoUrl.trim() || `https://github.com/${owner}/${id}`,
-          cover: imageUrl.trim() || null,
-          permissions: [],
-          needs_pc_access: false,
-          versions:
-            hasUrl && codeFile?.info.ok
-              ? [
-                  {
-                    version: version.trim() || "0.0.1",
-                    mc: CATALOG_MC_VERSION,
-                    released: new Date().toISOString().slice(0, 10),
-                    yanked: false,
-                    caps: [],
-                    needs_pc_access: false,
-                    layers: [
-                      {
-                        kind: "code",
-                        blake3: codeFile.info.blake3,
-                        size: codeFile.info.size,
-                        urls: [downloadUrl.trim()],
-                      },
-                    ],
-                  },
-                ]
-              : [],
-        },
-        null,
-        2
-      ),
-    [id, owner, name, summary, category, license, repoUrl, imageUrl, version, downloadUrl, hasUrl, codeFile]
+  const caps = manifest ? manifest.caps : EMPTY_CAPS;
+  const displayCaps = useMemo(() => sortCapsForDisplay(caps), [caps]);
+  const permissions = useMemo(() => derivePermissionsFromCaps(caps), [caps]);
+  const needsPcAccess = validInfo ? validInfo.needsPcAccess : false;
+  const hasPkgBloodPcReason = Boolean(
+    validInfo?.pcAccessReasons.some((r) => r.includes("package.blood"))
   );
 
-  const prUrl = buildGitHubNewFileUrl(filename, json, `Add mod: ${name.trim() || id}`);
+  const mismatches = useMemo(() => {
+    if (!manifest) return [];
+    const out: string[] = [];
+    if (id !== manifest.id) {
+      out.push(`ID "${id || "(empty)"}" does not match marrow.blood ("${manifest.id}").`);
+    }
+    const verTrim = version.trim();
+    if (verTrim !== manifest.version) {
+      out.push(`Version "${verTrim || "(empty)"}" does not match marrow.blood ("${manifest.version}").`);
+    }
+    if (side !== manifest.side) {
+      out.push(
+        `Runs on "${MOD_SIDE_LABELS[side]}" (${side}) does not match marrow.blood ("${MOD_SIDE_LABELS[manifest.side]}", ${manifest.side}).`
+      );
+    }
+    const mcTrim = mc.trim();
+    if (manifest.mc.length > 0 && !manifest.mc.includes(mcTrim)) {
+      out.push(
+        `Minecraft "${mcTrim || "(empty)"}" is not listed in marrow.blood (${manifest.mc.join(", ")}).`
+      );
+    }
+    return out;
+  }, [manifest, id, version, side, mc]);
+
+  const resetToManifest = () => {
+    if (!manifest) return;
+    setIdInput(manifest.id);
+    setIdTouched(true);
+    setVersion(manifest.version);
+    setSide(manifest.side);
+    setMc(pickDefaultMc(manifest.mc));
+  };
+
+  const summaryTooShort = summary.trim().length > 0 && summary.trim().length < SUMMARY_MIN;
+  const idInvalid = idTouched && !REGISTRY_ID_RE.test(id);
+
+  const json = useMemo(() => {
+    const trimmedNotes = notes.trim();
+    return JSON.stringify(
+      {
+        schema: 1,
+        id: effectiveId,
+        name: name.trim() || "My Mod",
+        summary: summary.trim() || "Short description of what this mod does.",
+        category,
+        owners: [owner],
+        author: owner,
+        official: false,
+        license: license.trim() || "MIT",
+        side,
+        repo: repoUrl.trim() || `https://github.com/${owner}/${effectiveId}`,
+        cover: imageUrl.trim() || null,
+        permissions,
+        needs_pc_access: needsPcAccess,
+        versions:
+          hasUrl && validInfo
+            ? [
+                {
+                  version: version.trim() || "0.0.1",
+                  mc: mc.trim() || CATALOG_MC_VERSION,
+                  released: new Date().toISOString().slice(0, 10),
+                  ...(trimmedNotes ? { notes: trimmedNotes } : {}),
+                  yanked: false,
+                  caps: [...caps],
+                  needs_pc_access: needsPcAccess,
+                  layers: [
+                    {
+                      kind: "code",
+                      blake3: validInfo.blake3,
+                      size: validInfo.size,
+                      urls: [downloadUrl.trim()],
+                    },
+                  ],
+                },
+              ]
+            : [],
+      },
+      null,
+      2
+    );
+  }, [
+    effectiveId,
+    owner,
+    name,
+    summary,
+    category,
+    license,
+    side,
+    repoUrl,
+    imageUrl,
+    permissions,
+    needsPcAccess,
+    version,
+    mc,
+    notes,
+    caps,
+    downloadUrl,
+    hasUrl,
+    validInfo,
+  ]);
+
+  const prUrl = buildGitHubNewFileUrl(filename, json, `Add mod: ${name.trim() || effectiveId}`);
 
   const copyJson = async () => {
     try {
@@ -193,63 +347,19 @@ function SubmitModForm() {
   return (
     <>
       <div className="wb-fields">
-        <div className="wb-row-2">
-          <div className="wb-field">
-            <label htmlFor="mod-name">Name</label>
-            <input
-              id="mod-name"
-              className="mc-input"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Vein"
-            />
+        <div className="wb-field">
+          <div className="wb-label-row">
+            <label htmlFor="mod-file">Release file (optional)</label>
+            {codeFile && (
+              <button type="button" className="mc-link-btn" onClick={clearFile}>
+                Clear
+              </button>
+            )}
           </div>
-          <div className="wb-field">
-            <label htmlFor="mod-cat">Category</label>
-            <select
-              id="mod-cat"
-              className="mc-select"
-              value={category}
-              onChange={(e) => setCategory(e.target.value as ModCategory)}
-            >
-              <option value="tech">Tech</option>
-              <option value="visuals">Visuals</option>
-              <option value="utility">Utility</option>
-              <option value="library">Library</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="wb-field">
-          <label htmlFor="mod-summary">Summary</label>
-          <input
-            id="mod-summary"
-            className="mc-input"
-            value={summary}
-            onChange={(e) => setSummary(e.target.value)}
-            placeholder="Mine whole ore veins while holding sneak."
-            maxLength={120}
-          />
-        </div>
-
-        <div className="wb-field">
-          <label htmlFor="mod-repo">Repo URL</label>
-          <input
-            id="mod-repo"
-            type="url"
-            className="mc-input"
-            value={repoUrl}
-            onChange={(e) => setRepoUrl(e.target.value)}
-            placeholder="https://github.com/you/vein"
-          />
-        </div>
-
-        <div className="wb-field">
-          <label htmlFor="mod-dl">Release file (optional)</label>
           <div
             className="mc-drop"
             data-dragging={dragging || undefined}
-            data-state={codeFile ? (codeFile.info.ok ? "ok" : "err") : undefined}
+            data-state={codeFile && !readingFile ? (codeFile.info.ok ? "ok" : "err") : undefined}
             role="button"
             tabIndex={0}
             onClick={() => fileRef.current?.click()}
@@ -267,50 +377,226 @@ function SubmitModForm() {
             onDrop={onDrop}
           >
             <input
+              id="mod-file"
               ref={fileRef}
               type="file"
               accept=".marrow,.zip"
               style={{ display: "none" }}
-              onChange={(e) => void handleFile(e.target.files?.[0])}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                void handleFile(file);
+              }}
             />
-            {!codeFile && (
+            {readingFile && (
               <>
-                <span className="mc-drop-title">Drop .marrow file to verify</span>
-                <span className="wb-hint">Hashed locally, never uploaded</span>
+                <span className="mc-drop-title">Reading archive...</span>
+                <span className="wb-hint">Checking marrow.blood locally</span>
               </>
             )}
-            {codeFile && codeFile.info.ok && (
+            {!readingFile && !codeFile && (
+              <>
+                <span className="mc-drop-title">Drop .marrow file to fill &amp; verify</span>
+                <span className="wb-hint">Read locally, never uploaded</span>
+              </>
+            )}
+            {!readingFile && codeFile && codeFile.info.ok && (
               <>
                 <span className="mc-drop-title" style={{ color: "var(--mc-ok)" }}>
                   <PxCheck size={12} /> {codeFile.name}
                 </span>
                 <span className="wb-hint mono">
-                  {formatBytes(codeFile.info.size)} / {codeFile.info.blake3.slice(0, 10)}...
+                  {formatBytes(codeFile.info.size)} &middot; {codeFile.info.blake3.slice(0, 10)}...
                 </span>
               </>
             )}
-            {codeFile && !codeFile.info.ok && (
-              <span className="mc-drop-title" style={{ color: "var(--mc-danger)" }}>
+            {!readingFile && codeFile && !codeFile.info.ok && (
+              <span className="mc-drop-title" role="alert" style={{ color: "var(--mc-danger)" }}>
                 {codeFile.info.error}
               </span>
             )}
           </div>
-          {(codeFile?.info.ok || hasUrl) && (
-            <input
-              id="mod-dl"
-              type="url"
-              className="mc-input"
-              value={downloadUrl}
-              onChange={(e) => setDownloadUrl(e.target.value)}
-              placeholder="https://github.com/you/vein/releases/download/v0.0.1/vein-0.0.1.marrow"
-              aria-label="Release download URL"
-            />
+
+          {validInfo && manifest && (
+            <>
+              <div className="wb-hint mono">
+                {[
+                  manifest.id,
+                  `v${manifest.version}`,
+                  manifest.mc.length > 0 ? `MC ${manifest.mc.join(", ")}` : "MC unset",
+                  MOD_SIDE_LABELS[manifest.side],
+                  ...(manifest.sdk ? [`SDK ${manifest.sdk}`] : []),
+                ].join(" · ")}
+              </div>
+
+              <div className="mc-well wb-manifest" aria-label="Permissions from marrow.blood">
+                <div className="wb-label-row">
+                  <span className="rail-safe" style={{ marginBottom: 0 }}>
+                    <span className="mc-dot" data-tone={needsPcAccess ? "warn" : undefined} />
+                    <span>{needsPcAccess ? "Asks for PC access" : "Stays inside Minecraft"}</span>
+                  </span>
+                  <span className="wb-hint">From marrow.blood (read-only)</span>
+                </div>
+                {displayCaps.length === 0 ? (
+                  <p className="wb-hint" style={{ margin: 0 }}>
+                    No extra permissions (caps: []).
+                  </p>
+                ) : (
+                  <ul className="wb-perm-list">
+                    {displayCaps.map((cap) => (
+                      <li key={cap} className="wb-perm-row">
+                        <span>{capPermissionLabel(cap)}</span>
+                        <code className="wb-perm-cap">{cap}</code>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {validInfo.pcAccessReasons.length > 0 && (
+                <div className="wb-notice" data-tone="warn" role="status">
+                  <div className="wb-notice-title">PC access detected (needs_pc_access: true)</div>
+                  <ul>
+                    {validInfo.pcAccessReasons.map((reason) => (
+                      <li key={reason}>{reason}</li>
+                    ))}
+                  </ul>
+                  <p className="wb-hint" style={{ margin: 0 }}>
+                    {hasPkgBloodPcReason
+                      ? "marrow pack blocks ffi and non-empty package.blood caps. Remove them or expect manual review."
+                      : "Host capabilities require manual review before merging."}
+                  </p>
+                </div>
+              )}
+
+              {validInfo.warnings.length > 0 && (
+                <div className="wb-notice" data-tone="warn" role="status">
+                  <ul>
+                    {validInfo.warnings.map((warn) => (
+                      <li key={warn}>{warn}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
           )}
         </div>
 
+        <div className="wb-field">
+          <label htmlFor="mod-name">Name</label>
+          <input
+            id="mod-name"
+            className="mc-input"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Vein"
+            maxLength={64}
+          />
+        </div>
+
+        <div className="wb-row-2">
+          <div className="wb-field">
+            <label htmlFor="mod-cat">Category</label>
+            <select
+              id="mod-cat"
+              className="mc-select"
+              value={category}
+              onChange={(e) => setCategory(e.target.value as ModCategory)}
+            >
+              {MOD_CATEGORIES.map((cat) => (
+                <option key={cat} value={cat}>
+                  {MOD_CATEGORY_LABELS[cat]}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="wb-field">
+            <label htmlFor="mod-side">Runs on</label>
+            <select
+              id="mod-side"
+              className="mc-select"
+              value={side}
+              onChange={(e) => setSide(e.target.value as RegistryModSide)}
+            >
+              {REGISTRY_SIDES.map((s) => (
+                <option key={s} value={s}>
+                  {MOD_SIDE_LABELS[s]}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="wb-field">
+          <div className="wb-label-row">
+            <label htmlFor="mod-summary">Summary</label>
+            <span className="wb-hint tnum">
+              {summary.length}/{SUMMARY_MAX}
+            </span>
+          </div>
+          <input
+            id="mod-summary"
+            className="mc-input"
+            value={summary}
+            onChange={(e) => setSummary(e.target.value)}
+            placeholder="Mine whole ore veins while holding sneak."
+            maxLength={SUMMARY_MAX}
+          />
+          {summaryTooShort && (
+            <span className="wb-hint" style={{ color: "var(--mc-warn)" }}>
+              Use at least {SUMMARY_MIN} characters (registry allows {SUMMARY_MIN} to {SUMMARY_MAX}).
+            </span>
+          )}
+        </div>
+
+        <div className="wb-field">
+          <label htmlFor="mod-repo">Repo URL</label>
+          <input
+            id="mod-repo"
+            type="url"
+            className="mc-input"
+            value={repoUrl}
+            onChange={(e) => setRepoUrl(e.target.value)}
+            placeholder="https://github.com/you/vein"
+          />
+        </div>
+
+        {showReleaseFields && (
+          <>
+            <div className="wb-field">
+              <label htmlFor="mod-dl">Release download URL</label>
+              <input
+                id="mod-dl"
+                type="url"
+                className="mc-input"
+                value={downloadUrl}
+                onChange={(e) => setDownloadUrl(e.target.value)}
+                placeholder="https://github.com/you/vein/releases/download/v0.0.1/vein-0.0.1.marrow"
+              />
+              {validInfo && !hasUrl && (
+                <span className="wb-hint">
+                  Paste the release download URL to include v{version.trim() || "0.0.1"} in the JSON.
+                </span>
+              )}
+            </div>
+
+            <div className="wb-field">
+              <label htmlFor="mod-notes">Release notes (optional)</label>
+              <textarea
+                id="mod-notes"
+                className="mc-input mc-textarea"
+                rows={2}
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="What is new in this release."
+              />
+            </div>
+          </>
+        )}
+
         <div>
           <button type="button" className="mc-link-btn" onClick={() => setMoreOpen((o) => !o)}>
-            {moreOpen ? "- Less options" : "+ More options (version, license, screenshot)"}
+            {moreOpen ? "- Less options" : "+ More options (ID, version, Minecraft, license, screenshot)"}
           </button>
         </div>
 
@@ -318,9 +604,34 @@ function SubmitModForm() {
           <div className="wb-fields">
             <div className="wb-row-3">
               <div className="wb-field">
+                <label htmlFor="mod-id">Mod ID</label>
+                <input
+                  id="mod-id"
+                  className="mc-input"
+                  value={idTouched ? idInput : id}
+                  onChange={(e) => {
+                    setIdInput(e.target.value);
+                    setIdTouched(true);
+                  }}
+                  placeholder="vein"
+                  maxLength={63}
+                />
+                {idInvalid && (
+                  <span className="wb-hint" style={{ color: "var(--mc-warn)" }}>
+                    Use 2 to 63 lowercase letters, digits, or hyphens, starting with a letter.
+                  </span>
+                )}
+              </div>
+              <div className="wb-field">
                 <label htmlFor="mod-ver">Version</label>
                 <input id="mod-ver" className="mc-input" value={version} onChange={(e) => setVersion(e.target.value)} />
               </div>
+              <div className="wb-field">
+                <label htmlFor="mod-mc">Minecraft</label>
+                <input id="mod-mc" className="mc-input" value={mc} onChange={(e) => setMc(e.target.value)} />
+              </div>
+            </div>
+            <div className="wb-row-2">
               <div className="wb-field">
                 <label htmlFor="mod-lic">License</label>
                 <input id="mod-lic" className="mc-input" value={license} onChange={(e) => setLicense(e.target.value)} />
@@ -347,6 +658,39 @@ function SubmitModForm() {
                 placeholder="https://..."
               />
             </div>
+            {!showReleaseFields && (
+              <div className="wb-field">
+                <label htmlFor="mod-notes">Release notes (optional)</label>
+                <textarea
+                  id="mod-notes"
+                  className="mc-input mc-textarea"
+                  rows={2}
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder="What is new in this release."
+                />
+                <span className="wb-hint">Included in the release entry after you drop a .marrow file and add its URL.</span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {mismatches.length > 0 && (
+          <div className="wb-notice" data-tone="warn" role="status">
+            <div className="wb-label-row">
+              <span className="wb-notice-title">Differs from marrow.blood</span>
+              <button type="button" className="mc-link-btn" onClick={resetToManifest}>
+                Reset to manifest
+              </button>
+            </div>
+            <ul>
+              {mismatches.map((msg) => (
+                <li key={msg}>{msg}</li>
+              ))}
+            </ul>
+            <p className="wb-hint" style={{ margin: 0 }}>
+              Registry checks reject entries whose ID, version, side, or Minecraft version disagree with marrow.blood.
+            </p>
           </div>
         )}
       </div>
@@ -355,7 +699,7 @@ function SubmitModForm() {
         <div className="wb-actions-left">
           {needsFileCheck ? (
             <button type="button" className="mc-btn mc-btn-primary" disabled>
-              Drop .marrow to verify
+              {readingFile ? "Reading .marrow..." : hasBadFile ? "Fix .marrow file" : "Drop .marrow to verify"}
             </button>
           ) : (
             <a href={prUrl} target="_blank" rel="noopener noreferrer" className="mc-btn mc-btn-primary">
@@ -494,7 +838,7 @@ function BuildPackForm({ params }: { params: URLSearchParams }) {
             value={summary}
             onChange={(e) => setSummary(e.target.value)}
             placeholder="Light tech and shaders for our server."
-            maxLength={140}
+            maxLength={SUMMARY_MAX}
           />
         </div>
 
@@ -773,7 +1117,7 @@ function BuildShaderForm({ params }: { params: URLSearchParams }) {
             value={summary}
             onChange={(e) => setSummary(e.target.value)}
             placeholder="Crisp pale sky, soft fog."
-            maxLength={140}
+            maxLength={SUMMARY_MAX}
           />
         </div>
       </div>

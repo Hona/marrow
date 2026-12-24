@@ -12,9 +12,12 @@ import {
   REGISTRY_PACKS,
   REGISTRY_SHADERS,
 } from "../generated/registry";
+import { hasHostCaps, resolveDisplayPermissions } from "../lib/capabilities";
 import {
   CATALOG_MC_VERSION,
   clampLookParams,
+  MOD_CATEGORY_LABELS,
+  MOD_SIDE_LABELS,
   PACK_BANNERS,
   SEED_MODS,
   SEED_PACKS,
@@ -25,16 +28,11 @@ import {
   type CatalogShader,
   type LookParams,
   type ModCategory,
+  type RegistryModSide,
 } from "./catalogSeed";
 
 export * from "./catalogSeed";
-
-const CATEGORY_LABELS: Record<ModCategory, string> = {
-  tech: "Tech",
-  visuals: "Visuals",
-  utility: "Utility",
-  library: "Library",
-};
+export * from "../lib/capabilities";
 
 function toLocalMedia(url: string | null | undefined): string | null {
   if (!url) return null;
@@ -60,8 +58,18 @@ function mergeMods(): CatalogMod[] {
   const out: CatalogMod[] = [];
   for (const r of REGISTRY_MODS as readonly any[]) {
     const seed = seedModMap.get(r.id);
-    const cat: ModCategory = r.category in CATEGORY_LABELS ? r.category : "utility";
+    const cat: ModCategory =
+      typeof r.category === "string" && Object.hasOwn(MOD_CATEGORY_LABELS, r.category)
+        ? (r.category as ModCategory)
+        : "utility";
     const latest = latestNonYanked(r.versions);
+    const latestCaps = Array.isArray(latest?.caps)
+      ? latest.caps.filter((c: unknown): c is string => typeof c === "string")
+      : undefined;
+    const legacyPermissions =
+      Array.isArray(r.permissions) && r.permissions.length > 0 ? r.permissions : seed?.permissions;
+    const sideKey: RegistryModSide =
+      r.side === "client" || r.side === "server" ? r.side : "both";
     const coverSrc = toLocalMedia(r.cover);
     const versions =
       Array.isArray(r.versions) && r.versions.length > 0
@@ -73,6 +81,9 @@ function mergeMods(): CatalogMod[] {
               released: String(v.released ?? ""),
               notes: String(v.notes ?? ""),
               sourceUrl: String(r.repo ?? ""),
+              ...(Array.isArray(v.caps)
+                ? { caps: v.caps.filter((c: unknown): c is string => typeof c === "string") }
+                : {}),
               ...(typeof v.sdk_schema_hash === "string" ? { sdkSchemaHash: v.sdk_schema_hash } : {}),
               parts: (v.layers ?? []).map((l: any) => {
                 const k = String(l.kind ?? "");
@@ -108,17 +119,20 @@ function mergeMods(): CatalogMod[] {
       name: r.name,
       summary: r.summary,
       category: cat,
-      categoryLabel: CATEGORY_LABELS[cat],
+      categoryLabel: MOD_CATEGORY_LABELS[cat],
       author: r.author ?? "Community",
       official: Boolean(r.official),
       upstream: r.upstream ?? seed?.upstream,
       license: r.license ?? seed?.license ?? "MIT",
-      side: r.side === "client" ? "Client only" : "Client & server",
+      side: MOD_SIDE_LABELS[sideKey],
       version: latest?.version ?? seed?.version ?? "0.0.1",
       mc: latest?.mc ?? seed?.mc ?? CATALOG_MC_VERSION,
       repoUrl: r.repo ?? seed?.repoUrl ?? `https://github.com/MarrowMC/${r.id}`,
-      permissions: Array.isArray(r.permissions) && r.permissions.length > 0 ? r.permissions : seed?.permissions ?? ["Gameplay"],
-      needsPcAccess: Boolean(r.needs_pc_access || latest?.needs_pc_access),
+      ...(latestCaps ? { caps: latestCaps } : {}),
+      permissions: resolveDisplayPermissions(latestCaps, legacyPermissions),
+      needsPcAccess: Boolean(
+        r.needs_pc_access || latest?.needs_pc_access || (latestCaps && hasHostCaps(latestCaps))
+      ),
       cover: seed?.cover ?? (coverSrc ? { src: coverSrc, alt: `${r.name} preview` } : null),
       gallery: seed?.gallery ?? (coverSrc ? [{ src: coverSrc, alt: `${r.name} preview` }] : []),
       overview: seed?.overview ?? [r.summary],

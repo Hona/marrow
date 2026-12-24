@@ -1,0 +1,674 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import {
+  CAP_DISPLAY_ORDER,
+  CAP_PERMISSION_LABELS,
+  capPermissionLabel,
+  derivePermissionsFromCaps,
+  ENGINE_CAPS,
+  hasHostCaps,
+  HOST_CAPS,
+  isHostCap,
+  isKnownCap,
+  MARROW_CAPS,
+  NO_EXTRA_PERMISSIONS_LABEL,
+  resolveDisplayPermissions,
+  resolveRegistryPermissions,
+  sortCapsForDisplay,
+} from "./capabilities";
+import {
+  hasForbiddenBinaryExt,
+  inspectMarrowArchive,
+  inspectPackageBlood,
+  MAX_ARCHIVE_ENTRIES,
+  MAX_MANIFEST_BYTES,
+  parseMarrowManifest,
+} from "./marrowArchive";
+import { MOD_CATEGORIES, MOD_CATEGORY_LABELS, MOD_SIDE_LABELS } from "../data/catalogSeed";
+
+const REPO_ROOT = resolve(import.meta.dir, "..", "..", "..");
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(buf: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+interface ZipSpec {
+  name: string;
+  data: string | Uint8Array;
+  method?: number;
+  rawComp?: Uint8Array;
+  declaredUncomp?: number;
+  declaredCrc?: number;
+  flags?: number;
+  extAttrs?: number;
+  dataDescZeroLocal?: boolean;
+  localName?: string;
+}
+
+function buildZip(
+  entries: ZipSpec[],
+  opts: { prefix?: Uint8Array; suffix?: Uint8Array; overrideCount?: number } = {}
+): Uint8Array {
+  const enc = new TextEncoder();
+  const locals: Uint8Array[] = [];
+  const centrals: Uint8Array[] = [];
+  let offset = opts.prefix ? opts.prefix.byteLength : 0;
+  if (opts.prefix) locals.push(opts.prefix);
+
+  for (const e of entries) {
+    const nameBytes = enc.encode(e.name);
+    const localNameBytes = e.localName !== undefined ? enc.encode(e.localName) : nameBytes;
+    const raw = typeof e.data === "string" ? enc.encode(e.data) : new Uint8Array(e.data);
+    const method = e.method ?? 8;
+    const comp = e.rawComp ?? (method === 8 ? Bun.deflateSync(raw) : raw);
+    const uncompSize = e.declaredUncomp ?? raw.byteLength;
+    const crc = e.declaredCrc ?? crc32(raw);
+    const flags = e.flags ?? (e.dataDescZeroLocal ? 0x0008 : 0);
+
+    const lfh = new Uint8Array(30 + localNameBytes.byteLength);
+    const ldv = new DataView(lfh.buffer);
+    ldv.setUint32(0, 0x04034b50, true);
+    ldv.setUint16(4, 20, true);
+    ldv.setUint16(6, flags, true);
+    ldv.setUint16(8, method, true);
+    ldv.setUint32(14, e.dataDescZeroLocal ? 0 : crc, true);
+    ldv.setUint32(18, e.dataDescZeroLocal ? 0 : comp.byteLength, true);
+    ldv.setUint32(22, e.dataDescZeroLocal ? 0 : uncompSize, true);
+    ldv.setUint16(26, localNameBytes.byteLength, true);
+    lfh.set(localNameBytes, 30);
+    locals.push(lfh, comp);
+
+    let ddLen = 0;
+    if (e.dataDescZeroLocal) {
+      const dd = new Uint8Array(16);
+      const ddv = new DataView(dd.buffer);
+      ddv.setUint32(0, 0x08074b50, true);
+      ddv.setUint32(4, crc, true);
+      ddv.setUint32(8, comp.byteLength, true);
+      ddv.setUint32(12, uncompSize, true);
+      locals.push(dd);
+      ddLen = dd.byteLength;
+    }
+
+    const cdh = new Uint8Array(46 + nameBytes.byteLength);
+    const cdv = new DataView(cdh.buffer);
+    cdv.setUint32(0, 0x02014b50, true);
+    cdv.setUint16(4, 0x0314, true);
+    cdv.setUint16(6, 20, true);
+    cdv.setUint16(8, flags, true);
+    cdv.setUint16(10, method, true);
+    cdv.setUint32(16, crc, true);
+    cdv.setUint32(20, comp.byteLength, true);
+    cdv.setUint32(24, uncompSize, true);
+    cdv.setUint16(28, nameBytes.byteLength, true);
+    cdv.setUint32(38, e.extAttrs ?? (e.name.endsWith("/") ? 0x41ed0000 : 0x81a40000), true);
+    cdv.setUint32(42, offset, true);
+    cdh.set(nameBytes, 46);
+    centrals.push(cdh);
+
+    offset += lfh.byteLength + comp.byteLength + ddLen;
+  }
+
+  const cdSize = centrals.reduce((s, b) => s + b.byteLength, 0);
+  const count = opts.overrideCount ?? entries.length;
+  const eocd = new Uint8Array(22);
+  const edv = new DataView(eocd.buffer);
+  edv.setUint32(0, 0x06054b50, true);
+  edv.setUint16(8, count, true);
+  edv.setUint16(10, count, true);
+  edv.setUint32(12, cdSize, true);
+  edv.setUint32(16, offset, true);
+
+  const parts = [...locals, ...centrals, eocd, ...(opts.suffix ? [opts.suffix] : [])];
+  const total = parts.reduce((s, b) => s + b.byteLength, 0);
+  const out = new Uint8Array(total);
+  let p = 0;
+  for (const part of parts) {
+    out.set(part, p);
+    p += part.byteLength;
+  }
+  return out;
+}
+
+const EARSHOT_MANIFEST = `// Proximity voice chat manifest
+Mod {
+    id: "earshot"
+    name: "Earshot"
+    version: "0.0.1"
+    side: .Both // server needs it too
+    sdk: "^0.3.6"
+    mc: ["26.4.1"]
+    license: "MIT"
+    repo: "https://github.com/G9Pedro/earshot"
+    authors: ["G9Pedro"]
+    caps: [.Hud, .Input, .Net, .WorldRead, .Save, .Audio, .Mic, .Render]
+    hooks: [.Init, .Shutdown, .ClientTick, .ServerTick, .Hud2d, .NetC2s, .NetS2c]
+    deps: []
+}
+`;
+
+const CLEAN_PKG = `Package {
+    name: "earshot"
+    caps: []
+    test_caps: [.Fs, .Net]
+    // ffi: Ffi { symbols: ["ignored"] }
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "marrow", allow_ffi: false, caps: [] },
+    ]
+}
+`;
+
+describe("CAP_PERMISSION_LABELS and categories", () => {
+  test("matches all 16 engine caps and 3 host caps in packages/core/manifest/caps.blood", () => {
+    const src = readFileSync(resolve(REPO_ROOT, "packages/core/manifest/caps.blood"), "utf8");
+    const fnStart = src.indexOf("pub fn cap_name(");
+    const fnEnd = src.indexOf("\n}", fnStart);
+    expect(fnStart).toBeGreaterThan(0);
+    const body = src.slice(fnStart, fnEnd);
+    const parsed: { bit: number; name: string }[] = [];
+    for (const m of body.matchAll(/(\d+)u32\s*=>\s*"([A-Za-z0-9_]+)"/g)) {
+      parsed.push({ bit: Number(m[1]), name: m[2] });
+    }
+    parsed.sort((a, b) => a.bit - b.bit);
+
+    const engineFromBlood = parsed.filter((x) => x.bit < 16).map((x) => x.name);
+    const hostFromBlood = parsed.filter((x) => x.bit >= 16).map((x) => x.name);
+
+    expect(ENGINE_CAPS.length).toBe(16);
+    expect(Array.from<string>(ENGINE_CAPS)).toEqual(engineFromBlood);
+    expect(Array.from<string>(HOST_CAPS)).toEqual(hostFromBlood);
+    expect(MARROW_CAPS.length).toBe(19);
+    expect(new Set(CAP_DISPLAY_ORDER).size).toBe(MARROW_CAPS.length);
+
+    const labels = new Set<string>();
+    for (const cap of MARROW_CAPS) {
+      expect(isKnownCap(cap)).toBe(true);
+      const label = CAP_PERMISSION_LABELS[cap];
+      expect(typeof label).toBe("string");
+      expect(label.trim().length).toBeGreaterThan(0);
+      expect(label.includes("\u2014")).toBe(false);
+      labels.add(label);
+    }
+    expect(labels.size).toBe(MARROW_CAPS.length);
+  });
+
+  test("maps expected player-facing labels and never hides Mic", () => {
+    expect(CAP_PERMISSION_LABELS.Mic).toBe("Use your microphone");
+    expect(CAP_PERMISSION_LABELS.Audio).toBe("Play sound");
+    expect(CAP_PERMISSION_LABELS.Files).toBe("Read mod config files");
+    expect(CAP_PERMISSION_LABELS.Net).toBe("Multiplayer sync");
+    expect(CAP_PERMISSION_LABELS.WorldRead).toBe("Read nearby world");
+    expect(CAP_PERMISSION_LABELS.WorldWrite).toBe("Change blocks & world");
+    expect(CAP_PERMISSION_LABELS.Save).toBe("Save mod data");
+    expect(CAP_PERMISSION_LABELS.Hud).toBe("On-screen UI");
+    expect(CAP_PERMISSION_LABELS.Render).toBe("Graphics & effects");
+    expect(CAP_PERMISSION_LABELS.Input).toBe("Keyboard & mouse input");
+    expect(CAP_PERMISSION_LABELS.InputWrite).toBe("Control player input");
+    expect(CAP_PERMISSION_LABELS.MenuWrite).toBe("Interact with open menus");
+    expect(CAP_PERMISSION_LABELS.Machine).toBe("Machines & automation");
+    expect(CAP_PERMISSION_LABELS.Host).toBe("Manage server & mods");
+    expect(CAP_PERMISSION_LABELS.Assets).toBe("Read mod assets");
+    expect(CAP_PERMISSION_LABELS.Gen).toBe("World generation");
+    expect(CAP_PERMISSION_LABELS.Fs).toBe("Read & write PC files");
+    expect(CAP_PERMISSION_LABELS.NetRaw).toBe("Direct internet access");
+    expect(CAP_PERMISSION_LABELS.Process).toBe("Run external programs");
+
+    const fromEmpty = resolveDisplayPermissions(["Hud", "Render", "Mic", "Audio"], []);
+    expect(fromEmpty[0]).toBe("Use your microphone");
+    expect(fromEmpty).toContain("Play sound");
+    expect(fromEmpty).toContain("On-screen UI");
+    expect(fromEmpty).toContain("Graphics & effects");
+
+    const fromOmitted = resolveDisplayPermissions(["Mic"], undefined);
+    expect(fromOmitted).toEqual(["Use your microphone"]);
+
+    // Misleading author-supplied permissions cannot hide Mic when caps is present.
+    const fromStale = resolveDisplayPermissions(["Mic", "Hud"], ["On-screen UI"]);
+    expect(fromStale).toEqual(["Use your microphone", "On-screen UI"]);
+
+    // Deduplicates and accepts a single leading dot.
+    expect(derivePermissionsFromCaps([".Mic", "Mic", "Audio"])).toEqual([
+      "Use your microphone",
+      "Play sound",
+    ]);
+    expect(sortCapsForDisplay(["Assets", "Mic", "Fs"])).toEqual(["Fs", "Mic", "Assets"]);
+  });
+
+  test("handles empty caps, legacy entries without caps, unknown caps, and host caps", () => {
+    expect(resolveDisplayPermissions([], ["Old label"])).toEqual([NO_EXTRA_PERMISSIONS_LABEL]);
+    expect(resolveRegistryPermissions([], ["Old label"])).toEqual([]);
+    expect(resolveDisplayPermissions(undefined, ["Legacy label"])).toEqual(["Legacy label"]);
+    expect(resolveRegistryPermissions(undefined, ["Legacy label"])).toEqual(["Legacy label"]);
+    expect(resolveDisplayPermissions(undefined, [])).toEqual([NO_EXTRA_PERMISSIONS_LABEL]);
+
+    // Unknown future capability stays visible.
+    expect(capPermissionLabel("Camera")).toBe("Camera");
+    expect(derivePermissionsFromCaps(["Hud", "Camera"])).toEqual(["On-screen UI", "Camera"]);
+
+    // Prototype properties are not treated as known capabilities.
+    expect(isKnownCap("toString")).toBe(false);
+    expect(isKnownCap("constructor")).toBe(false);
+
+    expect(isHostCap("Fs")).toBe(true);
+    expect(isHostCap(".NetRaw")).toBe(true);
+    expect(isHostCap("Process")).toBe(true);
+    expect(isHostCap("Mic")).toBe(false);
+    expect(hasHostCaps(["Mic", "Net"])).toBe(false);
+    expect(hasHostCaps(["Hud", "Process"])).toBe(true);
+  });
+
+  test("exposes all 8 registry categories and all 3 sides", () => {
+    for (const cat of ["tech", "visuals", "utility", "library", "social", "world", "gameplay", "decoration"]) {
+      expect((MOD_CATEGORIES as readonly string[]).includes(cat)).toBe(true);
+      expect(MOD_CATEGORY_LABELS[cat as keyof typeof MOD_CATEGORY_LABELS].length).toBeGreaterThan(0);
+    }
+    expect(MOD_CATEGORIES.length).toBe(8);
+    expect(MOD_SIDE_LABELS).toEqual({
+      both: "Client & server",
+      client: "Client only",
+      server: "Server only",
+    });
+  });
+});
+
+describe("parseMarrowManifest", () => {
+  test("parses earshot-like manifest with Mic, Audio, Net, comments, and optional fields", () => {
+    const res = parseMarrowManifest(EARSHOT_MANIFEST);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.manifest.kind).toBe("Mod");
+    expect(res.manifest.id).toBe("earshot");
+    expect(res.manifest.name).toBe("Earshot");
+    expect(res.manifest.version).toBe("0.0.1");
+    expect(res.manifest.side).toBe("both");
+    expect(res.manifest.sdk).toBe("^0.3.6");
+    expect(res.manifest.mc).toEqual(["26.4.1"]);
+    expect(res.manifest.license).toBe("MIT");
+    expect(res.manifest.repo).toBe("https://github.com/G9Pedro/earshot");
+    expect(res.manifest.authors).toEqual(["G9Pedro"]);
+    expect(res.manifest.caps).toEqual([
+      "Hud",
+      "Input",
+      "Net",
+      "WorldRead",
+      "Save",
+      "Audio",
+      "Mic",
+      "Render",
+    ]);
+  });
+
+  test("parses all repository example and kit manifests", () => {
+    const rels = [
+      "examples/ember/marrow.blood",
+      "examples/optic/marrow.blood",
+      "examples/probe/marrow.blood",
+      "examples/showcase/marrow.blood",
+      "examples/siphon/marrow.blood",
+      "examples/vitals/marrow.blood",
+      "kits/studio/marrow.blood",
+      "kits/vanilla/marrow.blood",
+    ];
+    for (const rel of rels) {
+      const src = readFileSync(resolve(REPO_ROOT, rel), "utf8");
+      const res = parseMarrowManifest(src);
+      expect(res.ok, `${rel}: ${res.ok ? "" : res.error}`).toBe(true);
+    }
+  });
+
+  test("handles BOM, CRLF, escaped strings, commas, .Client/.Server/.Both, Library, and defaults", () => {
+    const src =
+      "\uFEFF// leading comment\r\n" +
+      'Mod {\r\n' +
+      '  id: "quote-mod",\r\n' +
+      '  name: "Say \\"hi\\" // not a comment \\\\ \\t\\n\\r\\0",\r\n' +
+      '  version: "1.2.3-beta.1",\r\n' +
+      '  side: .Client,\r\n' +
+      '  mc: ["26.4.1", "26.4.2",],\r\n' +
+      '  caps: [.Files, .Mic, .Files,],\r\n' +
+      '  deps: ["echo", Dep { id: "vessel", req: "^0.1.0", },],\r\n' +
+      '  optional_deps: ["jei"],\r\n' +
+      '  keeps_state: true,\r\n' +
+      '}\r\n// trailing comment\r\n';
+    const res = parseMarrowManifest(src);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.manifest.name).toBe('Say "hi" // not a comment \\ \t\n\r\0');
+    expect(res.manifest.side).toBe("client");
+    expect(res.manifest.caps).toEqual(["Files", "Mic"]);
+    expect(res.manifest.deps).toEqual([
+      { id: "echo", req: "*" },
+      { id: "vessel", req: "^0.1.0" },
+    ]);
+    expect(res.manifest.keepsState).toBe(true);
+
+    const srv = parseMarrowManifest('Mod { id: "guard" version: "0.2.0" side: .Server }');
+    expect(srv.ok && srv.manifest.side).toBe("server");
+    expect(srv.ok && srv.manifest.name).toBe("guard");
+
+    const lib = parseMarrowManifest('Library { id: "echo" version: "0.0.1" }');
+    expect(lib.ok && lib.manifest.kind).toBe("Library");
+    expect(lib.ok && lib.manifest.side).toBe("both");
+    expect(lib.ok && lib.manifest.caps).toEqual([]);
+  });
+
+  test("rejects malformed manifests with line numbers", () => {
+    const badCases = [
+      "",
+      "Package { id: \"a\" version: \"0.1.0\" }",
+      'Mod { version: "0.1.0" }',
+      'Mod { id: "" version: "0.1.0" }',
+      'Mod { id: "bad id" version: "0.1.0" }',
+      'Mod { id: "../bad" version: "0.1.0" }',
+      'Mod { id: "ok" }',
+      'Mod { id: "ok" version: "0.1 0" }',
+      'Mod { id: "ok" version: "0.1.0" side: .Dedicated }',
+      'Mod { id: "ok" version: "0.1.0" side: "client" }',
+      'Mod { id: "ok" version: "0.1.0" caps: [.NoSuchCap] }',
+      'Mod { id: "ok" version: "0.1.0" caps: [Mic] }',
+      'Mod { id: "ok" version: "0.1.0" bogus: "x" }',
+      'Mod { id: "ok" id: "dup" version: "0.1.0" }',
+      'Mod { id: "ok" version: "0.1.0" name: "unterminated }',
+      'Mod { id: "ok" version: "0.1.0" name: "line\nbreak" }',
+      'Mod { id: "ok" version: "0.1.0" name: "bad\\xescape" }',
+      'Mod { id: "ok" version: "0.1.0" } extra',
+      'Mod { id: "ok" version: "0.1.0" deps: ["a"] optional_deps: ["a"] }',
+      'Mod { id: "ok" version: "0.1.0" deps: ["a", "a"] }',
+      'Library { id: "ok" version: "0.1.0" kind: .Mod }',
+      'Mod { id: "ok" version: "0.1.0" keeps_state: yes }',
+      'Mod { id: "ok" version: "0.1.0"',
+    ];
+    for (const src of badCases) {
+      const res = parseMarrowManifest(src);
+      expect(res.ok, `expected failure for: ${src}`).toBe(false);
+      if (!res.ok) {
+        expect(res.line).toBeGreaterThanOrEqual(1);
+        expect(res.error.length).toBeGreaterThan(0);
+      }
+    }
+  });
+});
+
+describe("inspectPackageBlood", () => {
+  test("allows clean caps: [], test_caps, comments, strings, and allow_ffi: false", () => {
+    const audit = inspectPackageBlood(
+      CLEAN_PKG.replace('"marrow.blood"', '"marrow.blood", "ffi: true, caps: [.Fs]"')
+    );
+    expect(audit.needsPcAccess).toBe(false);
+    expect(audit.reasons).toEqual([]);
+    expect(audit.warnings).toEqual([]);
+  });
+
+  test("flags non-empty caps, dep caps, ffi, allow_ffi, malformed caps, and missing root caps", () => {
+    const withCaps = inspectPackageBlood('Package { name: "x" caps: [.Fs, .Net] }');
+    expect(withCaps.needsPcAccess).toBe(true);
+    expect(withCaps.hasPrivilegedCaps).toBe(true);
+    expect(withCaps.privilegedCaps).toEqual(["Fs", "Net"]);
+
+    const withDepCaps = inspectPackageBlood(
+      'Package { name: "x" caps: [] deps: [Dep { name: "y", caps: [.Process] }] }'
+    );
+    expect(withDepCaps.needsPcAccess).toBe(true);
+    expect(withDepCaps.privilegedCaps).toEqual(["Process"]);
+
+    const withFfi = inspectPackageBlood('Package { name: "x" caps: [] ffi: Ffi { symbols: [] } }');
+    expect(withFfi.needsPcAccess).toBe(true);
+    expect(withFfi.hasFfi).toBe(true);
+
+    const withAllowFfi = inspectPackageBlood(
+      'Package { name: "x" caps: [] deps: [Dep { name: "sys", allow_ffi: true, caps: [] }] }'
+    );
+    expect(withAllowFfi.needsPcAccess).toBe(true);
+    expect(withAllowFfi.hasAllowFfi).toBe(true);
+
+    const sneakyAllowFfi = inspectPackageBlood(
+      'Package { name: "x" caps: [] deps: [Dep { name: "sys", allow_ffi: false || true, caps: [] }] }'
+    );
+    expect(sneakyAllowFfi.needsPcAccess).toBe(true);
+    expect(sneakyAllowFfi.hasAllowFfi).toBe(true);
+
+    const malformedCaps = inspectPackageBlood('Package { name: "x" caps: all }');
+    expect(malformedCaps.needsPcAccess).toBe(true);
+    expect(malformedCaps.hasPrivilegedCaps).toBe(true);
+
+    const missingCaps = inspectPackageBlood('Package { name: "x" deps: [] }');
+    expect(missingCaps.missingRootCaps).toBe(true);
+    expect(missingCaps.warnings.length).toBe(1);
+    expect(missingCaps.needsPcAccess).toBe(false);
+  });
+});
+
+describe("inspectMarrowArchive", () => {
+  test("reads deflated and stored .marrow archives and derives permissions", async () => {
+    for (const method of [0, 8]) {
+      const zip = buildZip([
+        { name: "marrow.blood", data: EARSHOT_MANIFEST, method },
+        { name: "package.blood", data: CLEAN_PKG, method },
+        { name: "src/", data: "", method: 0 },
+        { name: "src/lib.blood", data: "namespace earshot\n", method },
+      ]);
+      const res = await inspectMarrowArchive(zip);
+      expect(res.ok, res.ok ? "" : res.error).toBe(true);
+      if (!res.ok) return;
+      expect(res.blake3).toMatch(/^[0-9a-f]{64}$/);
+      expect(res.size).toBe(zip.byteLength);
+      expect(res.entries).toBe(4);
+      expect(res.manifest.id).toBe("earshot");
+      expect(res.manifest.caps).toContain("Mic");
+      expect(res.permissions[0]).toBe("Use your microphone");
+      expect(res.permissions).toContain("Play sound");
+      expect(res.permissions).toContain("Multiplayer sync");
+      expect(res.needsPcAccess).toBe(false);
+      expect(res.pcAccessReasons).toEqual([]);
+      expect(res.warnings).toEqual([]);
+    }
+  });
+
+  test("supports ZIP entries with data descriptor flag (0x0008)", async () => {
+    const zip = buildZip([
+      { name: "marrow.blood", data: EARSHOT_MANIFEST, method: 8, dataDescZeroLocal: true },
+    ]);
+    const res = await inspectMarrowArchive(zip);
+    expect(res.ok, res.ok ? "" : res.error).toBe(true);
+  });
+
+  test("detects needs_pc_access from package.blood and host caps", async () => {
+    const pkgZip = buildZip([
+      { name: "marrow.blood", data: 'Mod { id: "demo" version: "0.1.0" mc: ["26.4.1"] caps: [.Hud] }' },
+      { name: "sub/package.blood", data: 'Package { name: "sub" caps: [.Fs] ffi: Ffi { symbols: ["x"] } }' },
+    ]);
+    const pkgRes = await inspectMarrowArchive(pkgZip);
+    expect(pkgRes.ok).toBe(true);
+    if (pkgRes.ok) {
+      expect(pkgRes.needsPcAccess).toBe(true);
+      expect(pkgRes.pcAccessReasons.some((r) => r.includes("sub/package.blood") && r.includes(".Fs"))).toBe(true);
+      expect(pkgRes.pcAccessReasons.some((r) => r.includes("ffi"))).toBe(true);
+    }
+
+    const hostZip = buildZip([
+      { name: "marrow.blood", data: 'Mod { id: "demo" version: "0.1.0" mc: ["26.4.1"] caps: [.NetRaw] }' },
+    ]);
+    const hostRes = await inspectMarrowArchive(hostZip);
+    expect(hostRes.ok).toBe(true);
+    if (hostRes.ok) {
+      expect(hostRes.needsPcAccess).toBe(true);
+      expect(hostRes.permissions).toEqual(["Direct internet access"]);
+    }
+  });
+
+  test("rejects missing, malformed, non-UTF-8, and oversized marrow.blood", async () => {
+    const missing = await inspectMarrowArchive(buildZip([{ name: "lib.blood", data: "namespace x" }]));
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) expect(missing.error).toContain("marrow.blood");
+
+    const malformed = await inspectMarrowArchive(
+      buildZip([{ name: "marrow.blood", data: 'Mod { id: "x" caps: [.Nope] }' }])
+    );
+    expect(malformed.ok).toBe(false);
+    if (!malformed.ok) expect(malformed.error).toContain("Invalid marrow.blood");
+
+    const badUtf8 = await inspectMarrowArchive(
+      buildZip([{ name: "marrow.blood", data: new Uint8Array([0xff, 0xfe, 0x00]), method: 0 }])
+    );
+    expect(badUtf8.ok).toBe(false);
+    if (!badUtf8.ok) expect(badUtf8.error).toContain("UTF-8");
+
+    const huge = " ".repeat(MAX_MANIFEST_BYTES + 1);
+    const oversized = await inspectMarrowArchive(
+      buildZip([{ name: "marrow.blood", data: huge, method: 0 }])
+    );
+    expect(oversized.ok).toBe(false);
+    if (!oversized.ok) expect(oversized.error).toContain("256 KiB");
+  });
+
+  test("rejects zip bombs (declared ratio and lying-header deflate stream)", async () => {
+    const zeros = new Uint8Array(MAX_MANIFEST_BYTES + 65536);
+    const comp = Bun.deflateSync(zeros);
+    expect(zeros.byteLength).toBeGreaterThan(comp.byteLength * 100);
+
+    // Declared ratio > 100x
+    const declaredBomb = buildZip([
+      { name: "marrow.blood", data: zeros, method: 8, rawComp: comp },
+    ]);
+    const r1 = await inspectMarrowArchive(declaredBomb);
+    expect(r1.ok).toBe(false);
+    if (!r1.ok) expect(r1.error).toContain("expansion ratio");
+
+    // Lying header claims small uncompressed size, actual deflate stream expands far past it.
+    const lyingBomb = buildZip([
+      { name: "marrow.blood", data: zeros, method: 8, rawComp: comp, declaredUncomp: 64 },
+    ]);
+    const r2 = await inspectMarrowArchive(lyingBomb);
+    expect(r2.ok).toBe(false);
+    if (!r2.ok) expect(r2.error).toMatch(/limit|declared size|expansion ratio/);
+  });
+
+  test("rejects traversal, symlinks, special files, binaries, encryption, duplicates, and corrupt ZIPs", async () => {
+    for (const badPath of [
+      "../evil.blood",
+      "a/../../evil.blood",
+      "/abs.blood",
+      "a\\b.blood",
+      "a:b.blood",
+      "a/./b.blood",
+      "a//b.blood",
+      "a /b.blood",
+      "a./b.blood",
+      "bad\0.blood",
+    ]) {
+      const res = await inspectMarrowArchive(
+        buildZip([
+          { name: "marrow.blood", data: EARSHOT_MANIFEST },
+          { name: badPath, data: "x", method: 0 },
+        ])
+      );
+      expect(res.ok, `expected rejection for path ${JSON.stringify(badPath)}`).toBe(false);
+    }
+
+    const symlink = await inspectMarrowArchive(
+      buildZip([
+        { name: "marrow.blood", data: EARSHOT_MANIFEST },
+        { name: "link.blood", data: "target", method: 0, extAttrs: 0xa1ff0000 },
+      ])
+    );
+    expect(symlink.ok).toBe(false);
+    if (!symlink.ok) expect(symlink.error).toContain("Symlink");
+
+    const fifo = await inspectMarrowArchive(
+      buildZip([
+        { name: "marrow.blood", data: EARSHOT_MANIFEST },
+        { name: "pipe", data: "", method: 0, extAttrs: 0x11a40000 },
+      ])
+    );
+    expect(fifo.ok).toBe(false);
+
+    for (const bin of ["a.dll", "a.so", "libx.so.1.2", "a.dylib", "a.exe", "A.CLASS", "a.jar", "a.wasm", "a.dll."]) {
+      expect(hasForbiddenBinaryExt(bin)).toBe(true);
+      const res = await inspectMarrowArchive(
+        buildZip([
+          { name: "marrow.blood", data: EARSHOT_MANIFEST },
+          { name: bin, data: "x", method: 0 },
+        ])
+      );
+      expect(res.ok, `expected rejection for binary ${bin}`).toBe(false);
+    }
+
+    const encrypted = await inspectMarrowArchive(
+      buildZip([{ name: "marrow.blood", data: EARSHOT_MANIFEST, flags: 0x0001 }])
+    );
+    expect(encrypted.ok).toBe(false);
+
+    const badMethod = await inspectMarrowArchive(
+      buildZip([{ name: "marrow.blood", data: EARSHOT_MANIFEST, method: 12, rawComp: new Uint8Array([1, 2]) }])
+    );
+    expect(badMethod.ok).toBe(false);
+
+    const dup = await inspectMarrowArchive(
+      buildZip([
+        { name: "marrow.blood", data: EARSHOT_MANIFEST },
+        { name: "MARROW.BLOOD", data: EARSHOT_MANIFEST },
+      ])
+    );
+    expect(dup.ok).toBe(false);
+
+    const collision = await inspectMarrowArchive(
+      buildZip([
+        { name: "marrow.blood", data: EARSHOT_MANIFEST },
+        { name: "src", data: "x", method: 0 },
+        { name: "src/a.blood", data: "y", method: 0 },
+      ])
+    );
+    expect(collision.ok).toBe(false);
+
+    const badCrc = await inspectMarrowArchive(
+      buildZip([{ name: "marrow.blood", data: EARSHOT_MANIFEST, method: 0, declaredCrc: 0xdeadbeef }])
+    );
+    expect(badCrc.ok).toBe(false);
+    if (!badCrc.ok) expect(badCrc.error).toContain("CRC-32");
+
+    const polyglot = await inspectMarrowArchive(
+      buildZip([{ name: "marrow.blood", data: EARSHOT_MANIFEST }], {
+        prefix: new TextEncoder().encode("JUNK"),
+      })
+    );
+    expect(polyglot.ok).toBe(false);
+
+    const trailing = await inspectMarrowArchive(
+      buildZip([{ name: "marrow.blood", data: EARSHOT_MANIFEST }], {
+        suffix: new TextEncoder().encode("TAIL"),
+      })
+    );
+    expect(trailing.ok).toBe(false);
+
+    const tooMany = await inspectMarrowArchive(
+      buildZip([], { overrideCount: MAX_ARCHIVE_ENTRIES + 1 })
+    );
+    expect(tooMany.ok).toBe(false);
+    if (!tooMany.ok) expect(tooMany.error).toContain("Too many");
+
+    const localMismatch = await inspectMarrowArchive(
+      buildZip([{ name: "marrow.blood", localName: "other0.blood", data: EARSHOT_MANIFEST, method: 0 }])
+    );
+    expect(localMismatch.ok).toBe(false);
+
+    const notZip = await inspectMarrowArchive(new TextEncoder().encode("hello world, not a zip file at all"));
+    expect(notZip.ok).toBe(false);
+
+    const tiny = await inspectMarrowArchive(new Uint8Array([1, 2, 3]));
+    expect(tiny.ok).toBe(false);
+  });
+});

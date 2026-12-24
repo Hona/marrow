@@ -14,7 +14,18 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { CATALOG_MC_VERSION, SEED_MODS, SEED_PACKS, SEED_SHADERS } from "../src/data/catalogSeed";
+import {
+  CATALOG_MC_VERSION,
+  MOD_CATEGORIES,
+  SEED_MODS,
+  SEED_PACKS,
+  SEED_SHADERS,
+  type ModCategory,
+  type RegistryModSide,
+} from "../src/data/catalogSeed";
+import { hasHostCaps, resolveRegistryPermissions } from "../src/lib/capabilities";
+
+export { MOD_CATEGORIES, type ModCategory, type RegistryModSide };
 
 export type RegistryLayerKind =
   | "code"
@@ -41,6 +52,7 @@ export interface RegistryModVersion {
   version: string;
   mc: string;
   released: string;
+  notes?: string;
   yanked?: boolean;
   caps?: string[];
   needs_pc_access?: boolean;
@@ -100,7 +112,91 @@ if (process.argv.includes("--self-test")) {
       latest: { stable: "0.3.3" },
       releases: [{ tag: "v0.3.3", version: "0.3.3", sdk_schema_hash: "0x8609CD4896C848AF" }],
     };
+    const voiceMod = {
+      schema: 1,
+      id: "voice",
+      name: "Voice",
+      summary: "Proximity voice chat test entry.",
+      category: "social",
+      owners: ["alice"],
+      author: "Alice",
+      official: false,
+      license: "MIT",
+      side: "client",
+      repo: "https://github.com/alice/voice",
+      cover: null,
+      permissions: [],
+      needs_pc_access: false,
+      versions: [
+        {
+          version: "0.0.1",
+          mc: "26.4.1",
+          released: "2026-12-24",
+          caps: ["Hud", "Audio", "Mic"],
+          needs_pc_access: false,
+          layers: [
+            { kind: "code", blake3: "c".repeat(64), size: 120, urls: ["https://github.com/alice/voice/releases/download/v0.0.1/voice.marrow"] },
+          ],
+        },
+      ],
+    };
+    const legacyMod = {
+      schema: 1,
+      id: "legacy",
+      name: "Legacy",
+      summary: "Legacy entry without a caps array.",
+      category: "decoration",
+      owners: ["alice"],
+      author: "Alice",
+      official: false,
+      license: "MIT",
+      side: "server",
+      repo: "https://github.com/alice/legacy",
+      cover: null,
+      permissions: ["Custom legacy label"],
+      needs_pc_access: false,
+      versions: [
+        {
+          version: "0.0.1",
+          mc: "26.4.1",
+          released: "2026-12-24",
+          layers: [
+            { kind: "code", blake3: "d".repeat(64), size: 80, urls: ["https://github.com/alice/legacy/releases/download/v0.0.1/legacy.marrow"] },
+          ],
+        },
+      ],
+    };
+    const hostMod = {
+      schema: 1,
+      id: "hostmod",
+      name: "HostMod",
+      summary: "Entry declaring a host capability.",
+      category: "world",
+      owners: ["alice"],
+      author: "Alice",
+      official: false,
+      license: "MIT",
+      side: "both",
+      repo: "https://github.com/alice/hostmod",
+      cover: null,
+      needs_pc_access: false,
+      versions: [
+        {
+          version: "0.0.1",
+          mc: "26.4.1",
+          released: "2026-12-24",
+          caps: ["Fs"],
+          needs_pc_access: false,
+          layers: [
+            { kind: "code", blake3: "e".repeat(64), size: 80, urls: ["https://github.com/alice/hostmod/releases/download/v0.0.1/hostmod.marrow"] },
+          ],
+        },
+      ],
+    };
     writeFileSync(join(regIn, "mods", "demo.json"), JSON.stringify(sampleMod), "utf8");
+    writeFileSync(join(regIn, "mods", "voice.json"), JSON.stringify(voiceMod), "utf8");
+    writeFileSync(join(regIn, "mods", "legacy.json"), JSON.stringify(legacyMod), "utf8");
+    writeFileSync(join(regIn, "mods", "hostmod.json"), JSON.stringify(hostMod), "utf8");
     writeFileSync(join(regIn, "runtime.json"), JSON.stringify(sampleRt), "utf8");
     const proc = Bun.spawnSync(["bun", import.meta.path, "--out", out, "--gen-ts", genTs], {
       env: { ...process.env, REGISTRY_DIR: regIn },
@@ -131,6 +227,34 @@ if (process.argv.includes("--self-test")) {
       JSON.stringify(idxMod.sdk_schema_hashes) !== JSON.stringify(["0xCB01C6DB2DD78A1C"])
     ) {
       throw new Error(`index.json mod build summary mismatch: ${JSON.stringify(idxMod)}`);
+    }
+    const emittedVoice = JSON.parse(readFileSync(join(out, "mods", "voice.json"), "utf8"));
+    const idxVoice = emittedIdx.mods.find((m: any) => m.id === "voice");
+    const wantVoicePerms = ["Use your microphone", "Play sound", "On-screen UI"];
+    if (
+      emittedVoice.category !== "social" ||
+      JSON.stringify(emittedVoice.permissions) !== JSON.stringify(wantVoicePerms) ||
+      JSON.stringify(idxVoice?.permissions) !== JSON.stringify(wantVoicePerms) ||
+      JSON.stringify(idxVoice?.caps) !== JSON.stringify(["Hud", "Audio", "Mic"])
+    ) {
+      throw new Error(`voice permissions not derived from caps: ${JSON.stringify({ emittedVoice, idxVoice })}`);
+    }
+    const emittedLegacy = JSON.parse(readFileSync(join(out, "mods", "legacy.json"), "utf8"));
+    if (
+      emittedLegacy.category !== "decoration" ||
+      JSON.stringify(emittedLegacy.permissions) !== JSON.stringify(["Custom legacy label"])
+    ) {
+      throw new Error(`legacy permissions were not preserved: ${JSON.stringify(emittedLegacy)}`);
+    }
+    const emittedHost = JSON.parse(readFileSync(join(out, "mods", "hostmod.json"), "utf8"));
+    const idxHost = emittedIdx.mods.find((m: any) => m.id === "hostmod");
+    if (!emittedHost.needs_pc_access || !idxHost?.needs_pc_access) {
+      throw new Error("host capability Fs did not set needs_pc_access=true");
+    }
+    for (const cat of ["tech", "visuals", "utility", "library", "social", "world", "gameplay", "decoration"]) {
+      if (!(MOD_CATEGORIES as readonly string[]).includes(cat)) {
+        throw new Error(`missing category ${cat} in MOD_CATEGORIES`);
+      }
     }
     console.log("gen_registry self-test ok");
     process.exit(0);
@@ -209,26 +333,45 @@ function versionBuildSummary(verObj: any): {
 
 const useExternal = Boolean(REGISTRY_DIR && existsSync(join(REGISTRY_DIR, "mods")));
 
-const mods: any[] = useExternal
-  ? loadJsonDir(join(REGISTRY_DIR, "mods"))
-  : SEED_MODS.map((m) => ({
-      schema: 1,
-      id: m.id,
-      name: m.name,
-      summary: m.summary,
-      category: m.category,
-      owners: ["Hona"],
-      author: m.author,
-      official: m.official,
-      license: m.license === "MIT / CC0" ? "MIT / CC0-1.0" : m.license,
-      side: m.side === "Client only" ? "client" : "both",
-      repo: m.repoUrl,
-      ...(m.upstream ? { upstream: m.upstream } : {}),
-      cover: absMedia(m.cover?.src),
-      permissions: [...m.permissions],
-      needs_pc_access: m.needsPcAccess,
-      versions: [],
-    }));
+function normalizeModEntry(m: any): any {
+  const latestVer = latestNonYanked(m.versions);
+  const latestObj = (m.versions ?? []).find((v: any) => v?.version === latestVer);
+  const latestCaps = Array.isArray(latestObj?.caps)
+    ? latestObj.caps.filter((c: unknown): c is string => typeof c === "string")
+    : undefined;
+  const permissions = resolveRegistryPermissions(latestCaps, m.permissions);
+  const needsPcAccess = Boolean(
+    m.needs_pc_access || latestObj?.needs_pc_access || (latestCaps && hasHostCaps(latestCaps))
+  );
+  return {
+    ...m,
+    permissions,
+    needs_pc_access: needsPcAccess,
+  };
+}
+
+const mods: any[] = (
+  useExternal
+    ? loadJsonDir(join(REGISTRY_DIR, "mods"))
+    : SEED_MODS.map((m) => ({
+        schema: 1,
+        id: m.id,
+        name: m.name,
+        summary: m.summary,
+        category: m.category,
+        owners: ["Hona"],
+        author: m.author,
+        official: m.official,
+        license: m.license === "MIT / CC0" ? "MIT / CC0-1.0" : m.license,
+        side: m.side === "Client only" ? "client" : m.side === "Server only" ? "server" : "both",
+        repo: m.repoUrl,
+        ...(m.upstream ? { upstream: m.upstream } : {}),
+        cover: absMedia(m.cover?.src),
+        permissions: [...m.permissions],
+        needs_pc_access: m.needsPcAccess,
+        versions: [],
+      }))
+).map(normalizeModEntry);
 
 const packs: any[] = useExternal
   ? loadJsonDir(join(REGISTRY_DIR, "packs"))
@@ -574,6 +717,8 @@ const index = {
       side: m.side,
       license: m.license,
       cover: m.cover ?? null,
+      ...(Array.isArray(latestObj?.caps) ? { caps: latestObj.caps } : {}),
+      permissions: m.permissions,
       needs_pc_access: Boolean(m.needs_pc_access),
       latest: latestVer,
       builds: summary.builds,

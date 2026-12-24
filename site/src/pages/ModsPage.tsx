@@ -6,6 +6,8 @@ import {
   mediaSrcSet,
   mediaThumb,
   MOD_BY_ID,
+  MOD_CATEGORIES,
+  MOD_CATEGORY_LABELS,
   type CatalogMod,
   type ModCategory,
 } from "../data/catalogData";
@@ -17,10 +19,10 @@ import { NotFoundPage } from "./NotFoundPage";
 
 const FILTERS: readonly { id: "all" | ModCategory; label: string }[] = [
   { id: "all", label: "All" },
-  { id: "tech", label: "Tech" },
-  { id: "visuals", label: "Visuals" },
-  { id: "utility", label: "Utility" },
-  { id: "library", label: "Libraries" },
+  ...MOD_CATEGORIES.map((id) => ({
+    id,
+    label: id === "library" ? "Libraries" : MOD_CATEGORY_LABELS[id],
+  })),
 ];
 
 export function ModCard({
@@ -152,7 +154,13 @@ function ModsCatalog() {
 
           {filtered.length === 0 ? (
             <div className="mc-well cat-empty">
-              <p style={{ margin: 0 }}>No mods match &ldquo;{query}&rdquo;.</p>
+              <p style={{ margin: 0 }}>
+                {query.trim()
+                  ? <>No mods match &ldquo;{query}&rdquo;.</>
+                  : filter !== "all"
+                    ? `No ${MOD_CATEGORY_LABELS[filter].toLowerCase()} mods yet.`
+                    : "No mods yet."}
+              </p>
               <button
                 type="button"
                 className="mc-btn mc-btn-sm"
@@ -423,6 +431,8 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
                 <dd className="tnum">{mod.version}</dd>
                 <dt>Minecraft</dt>
                 <dd className="tnum">{mod.mc}</dd>
+                <dt>Category</dt>
+                <dd>{mod.categoryLabel}</dd>
                 <dt>Runs on</dt>
                 <dd>{mod.side}</dd>
                 <dt>Author</dt>

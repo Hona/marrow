@@ -13,6 +13,7 @@
     "build": "bun scripts/gen_docs.ts && bun scripts/gen_registry.ts && vite build && vite build --ssr src/entry-server.tsx --outDir dist-ssr && bun run build:docs && bun scripts/prerender.tsx",
     "preview": "vite preview",
     "check": "bun scripts/gen_docs.ts && bun scripts/gen_registry.ts && tsc --noEmit",
+    "test": "bun test src/lib",
     "media": "cd .. && marrow capture-site --all",
     "media:only": "cd .. && marrow capture-site --only",
     "trailer": "bun scripts/build_trailer.ts",
