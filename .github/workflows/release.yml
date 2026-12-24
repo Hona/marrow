@@ -203,13 +203,6 @@ jobs:
             lib_name: libmarrow.so
             default_version: "0.0.22"
             toolchain_dir: .toolchain/blood
-          - os: macos-15
-            target: macos-arm64
-            ext: tar.gz
-            cli_name: marrow
-            lib_name: libmarrow.dylib
-            default_version: "0.0.22"
-            toolchain_dir: .toolchain/blood
           - os: windows-latest
             target: windows-x86_64
             ext: zip
@@ -356,10 +349,11 @@ jobs:
           set -euo pipefail
           mkdir -p dist sdk-stage
           cp dist-in/* dist/
-          win_zip="marrow-${TAG}-windows-x86_64.zip"
-          if [ ! -f "dist/${win_zip}" ] && gh release view "$TAG" >/dev/null 2>&1; then
-            gh release download "$TAG" -p "${win_zip}" -D dist/ || true
-          fi
+          for keep in "marrow-${TAG}-windows-x86_64.zip" "marrow-${TAG}-macos-arm64.tar.gz"; do
+            if [ ! -f "dist/${keep}" ] && gh release view "$TAG" >/dev/null 2>&1; then
+              gh release download "$TAG" -p "${keep}" -D dist/ || true
+            fi
+          done
           for f in workspace.blood LICENSE; do
             [ -f "$f" ] && cp "$f" sdk-stage/
           done
@@ -441,3 +435,91 @@ jobs:
           else
             gh release create "$TAG" dist/* "${flags[@]}"
           fi
+
+  # Decoupled from `publish` so GitHub-hosted macos-15 capacity shortages never block
+  # publishing Linux, Windows, host JARs, and SDK archives. Attaches macos-arm64 and
+  # refreshes SHA256SUMS as soon as a macOS runner completes.
+  build-macos:
+    name: Build native (macos-arm64)
+    needs: verify-tag
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      ALSOFT_DRIVERS: "null"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download Blood and build macOS arm64 CLI, runtime, and Metal shim
+        shell: bash
+        env:
+          CFG_REPO: ${{ vars.BLOOD_REPO }}
+          CFG_VER_GLOBAL: ${{ vars.BLOOD_VERSION }}
+          BLOOD_RELEASE_TOKEN: ${{ secrets.BLOOD_RELEASE_TOKEN }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          repo="${CFG_REPO:-anomalyco/blood}"
+          ver="${CFG_VER_GLOBAL:-0.0.22}"
+          ver="${ver#v}"
+          asset="blood-${ver}-macos-arm64.tar.gz"
+          dl="$RUNNER_TEMP/blood-dl"
+          st="$RUNNER_TEMP/blood-stage"
+          tc=".toolchain/blood"
+          mkdir -p "$dl" "$st" "$tc"
+          curl_args=(-fsSL --retry 3 -o "$dl/$asset")
+          if [ -n "${BLOOD_RELEASE_TOKEN:-}" ]; then
+            curl_args+=(-H "Authorization: Bearer ${BLOOD_RELEASE_TOKEN}")
+          fi
+          curl "${curl_args[@]}" "https://github.com/${repo}/releases/download/v${ver}/${asset}"
+          tar -xzf "$dl/$asset" -C "$st"
+          blood_bin="$(find "$st" -maxdepth 4 -type f -name blood | head -n1)"
+          chmod +x "$blood_bin"
+          std_dir="$(find "$st" -maxdepth 4 -type d -name std-store | head -n1 || true)"
+          if [ -n "$std_dir" ]; then export BLOOD_STD_STORE="$std_dir"; fi
+          export PATH="$(dirname "$blood_bin"):$PATH"
+
+          db="$RUNNER_TEMP/marrow-rel-db"
+          pkg="$RUNNER_TEMP/pkg-macos-arm64"
+          out="$RUNNER_TEMP/rel-out"
+          mkdir -p "$pkg/bin" "$pkg/lib" "$out"
+          "$blood_bin" --no-color --db "$db" build cli.main --opt=2 -o "$pkg/bin/marrow"
+          "$blood_bin" --no-color --db "$db" build runtime --cdylib --opt=2 -o "$pkg/lib/libmarrow.dylib"
+          clang -O2 -fobjc-arc -Wall -Wextra -Wshadow -Werror -dynamiclib \
+            packages/engine/sys/c/metal_dispatch.m \
+            -framework Metal -framework QuartzCore -framework Foundation \
+            -o "$pkg/lib/libmarrow_metal.dylib"
+          chmod +x "$pkg/bin/marrow"
+          "$pkg/bin/marrow" --version
+          tar -czf "$out/marrow-${TAG}-macos-arm64.tar.gz" -C "$pkg" bin lib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-macos-arm64
+          path: ${{ runner.temp }}/rel-out/*
+          if-no-files-found: error
+
+  publish-macos:
+    name: Attach macos-arm64 and refresh SHA256SUMS
+    needs: [verify-tag, publish, build-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-macos-arm64
+          path: mac-in
+      - name: Upload macos-arm64 tarball and update SHA256SUMS
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "$TAG" --repo "$REPO" -D dist/ --clobber
+          rm -f dist/SHA256SUMS
+          cp mac-in/marrow-${TAG}-macos-arm64.tar.gz dist/
+          (cd dist && sha256sum * > SHA256SUMS)
+          cat dist/SHA256SUMS
+          gh release upload "$TAG" --repo "$REPO" "dist/marrow-${TAG}-macos-arm64.tar.gz" dist/SHA256SUMS --clobber
