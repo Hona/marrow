@@ -536,7 +536,7 @@ td > code,
 .tablist button:hover {
   color: var(--fg);
   background: var(--mc-row-hover);
-  border-color: var(--mc-hover-border);
+  border-color: var(--mc-input-border);
 }
 
 .tablist button[aria-selected="true"] {

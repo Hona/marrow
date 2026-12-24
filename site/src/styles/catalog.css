@@ -237,16 +237,14 @@
   background: var(--mc-warn);
 }
 
-/* Physically fused Creative-inventory-style tabs */
+/* Unified stone tab strip (matches TopNav, /, /api/, /playground/, and /docs/) */
 .mc-tabs {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   gap: 4px;
   flex-wrap: wrap;
-  position: relative;
-  z-index: 2;
-  margin-bottom: -2px;
-  padding-left: 8px;
+  margin-bottom: 8px;
+  padding-left: 0;
 }
 
 .mc-tab {
@@ -255,70 +253,55 @@
   align-items: center;
   justify-content: center;
   height: 32px;
-  padding: 0 14px;
+  padding: 0 12px;
   font-family: var(--mc-font);
-  font-size: 14px;
+  font-size: 13px;
+  font-weight: 400;
   line-height: 1;
-  color: var(--mc-ink-3);
+  color: var(--mc-ink-2);
   text-shadow: var(--mc-shadow-sm);
-  background: #171717;
-  border: 2px solid var(--mc-outline);
-  box-shadow:
-    inset 2px 2px 0 #2c2c2c,
-    inset -2px 0 0 #0e0e0e;
+  background: transparent;
+  border: 2px solid transparent;
+  box-shadow: none;
   border-radius: 0;
   white-space: nowrap;
   cursor: pointer;
 }
 
-.mc-tab:not([data-active="true"]):hover {
+.mc-tab:hover {
   color: var(--mc-ink);
-  background: #242424;
-  border-color: #787878 #787878 var(--mc-outline) #787878;
+  background: #222222;
+  border-color: #4a4a4a;
 }
 
 .mc-tab[data-active="true"] {
-  height: 36px;
-  color: var(--mc-ink);
+  color: #ffffff;
   text-shadow: var(--mc-shadow);
-  background: var(--mc-grain), var(--mc-panel);
-  border-bottom-color: var(--mc-panel);
+  background: var(--mc-grain), var(--mc-btn);
+  border-color: var(--mc-outline);
   box-shadow:
-    inset 2px 2px 0 var(--mc-panel-hi),
-    inset -2px 0 0 var(--mc-panel-lo);
-  padding-bottom: 2px;
+    inset 2px 2px 0 var(--mc-btn-hi),
+    inset -2px -2px 0 var(--mc-btn-lo);
+}
+
+.mc-tab[data-active="true"]:hover {
+  border-color: var(--mc-ink);
+}
+
+.mc-tab:focus-visible {
+  outline: 2px solid var(--mc-ink);
+  outline-offset: 2px;
 }
 
 @media (max-width: 520px) {
   .mc-tabs {
     gap: 2px;
-    padding-left: 4px;
-    padding-right: 4px;
-    flex-wrap: nowrap;
   }
   .mc-tab {
     height: 30px;
-    padding: 0 7px;
-    font-size: 11px;
-    min-width: 0;
+    padding: 0 8px;
+    font-size: 12px;
   }
-  .mc-tab[data-active="true"] {
-    height: 34px;
-  }
-}
-
-.mc-tab[data-active="true"]::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -4px;
-  height: 4px;
-  background: var(--mc-panel);
-  box-shadow:
-    inset 2px 0 0 var(--mc-panel-hi),
-    inset -2px 0 0 var(--mc-panel-lo);
-  pointer-events: none;
 }
 
 /* Inputs (recessed Minecraft text box) */
@@ -1006,7 +989,7 @@ a.mod-card:hover {
 
 /* Right rail: one cohesive beveled info plate */
 .detail-rail.has-tabs-offset {
-  margin-top: 34px;
+  margin-top: 40px;
 }
 
 @media (max-width: 820px) {
@@ -1704,7 +1687,7 @@ button.mc-row[aria-pressed="true"] {
   color: var(--mc-ink);
 }
 
-/* CLI & Agent quickstart (fused under .mc-tabs) */
+/* CLI & Agent quickstart */
 .dl-qs-panel {
   padding: 10px;
 }
@@ -1733,16 +1716,16 @@ button.mc-row[aria-pressed="true"] {
 .dl-inline-tab {
   display: inline-flex;
   align-items: center;
-  height: 26px;
+  height: 28px;
   padding: 0 10px;
   font-family: var(--mc-font);
   font-size: 12px;
   font-weight: 400;
   line-height: 1;
-  color: #969690;
+  color: var(--mc-ink-2);
   text-shadow: var(--mc-shadow-sm);
   background: transparent;
-  border: 0;
+  border: 2px solid transparent;
   border-radius: 0;
   cursor: pointer;
   white-space: nowrap;
@@ -1751,11 +1734,18 @@ button.mc-row[aria-pressed="true"] {
 .dl-inline-tab:hover {
   color: var(--mc-ink);
   background: #242424;
+  border-color: #4a4a4a;
 }
 
 .dl-inline-tab[data-active="true"] {
   color: #ffffff;
-  background: #2e2e2e;
+  background: var(--mc-grain), var(--mc-btn);
+  border-color: var(--mc-outline);
+  box-shadow: inset 2px 2px 0 var(--mc-btn-hi), inset -2px -2px 0 var(--mc-btn-lo);
+}
+
+.dl-inline-tab[data-active="true"]:hover {
+  border-color: var(--mc-ink);
 }
 
 .dl-inline-tab:focus-visible {

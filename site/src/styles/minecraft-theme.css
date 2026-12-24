@@ -719,25 +719,62 @@
   padding: 0 12px;
   color: var(--mc-ink-2);
   text-shadow: var(--mc-shadow-sm);
-  background: #1a1a1a;
-  border: 2px solid var(--mc-outline);
-  box-shadow: inset 2px 2px 0 #2e2e2e, inset -2px -2px 0 #0e0e0e;
+  background: transparent;
+  border: 2px solid transparent;
+  box-shadow: none;
 }
 
 .home-root .tab:hover,
 .pg-stack .tab:hover {
-  color: #ffffff;
-  background: #262626;
-  border-color: var(--mc-ink);
+  color: var(--mc-ink);
+  background: #222222;
+  border-color: #4a4a4a;
 }
 
 .home-root .tab[data-active="true"],
 .pg-stack .tab[data-active="true"] {
   color: #ffffff;
-  background: var(--mc-grain), #383838;
+  background: var(--mc-grain), var(--mc-btn);
   border-color: var(--mc-outline);
-  box-shadow: inset 2px 2px 0 #646464, inset -2px -2px 0 #181818;
+  box-shadow: inset 2px 2px 0 var(--mc-btn-hi), inset -2px -2px 0 var(--mc-btn-lo);
   text-shadow: var(--mc-shadow);
+}
+
+/* Match code-bar tabs to /docs/ .tablist and /download/ .dl-inline-tab */
+.home-root .code-bar.is-tabbed,
+.home-root .code-bar.code-compare-bar {
+  padding: 4px 10px 4px 6px;
+}
+
+.home-root .code-tabs {
+  gap: 4px;
+  align-items: center;
+}
+
+.home-root .code-tab {
+  height: 28px;
+  padding: 0 10px;
+  border: 2px solid transparent;
+  border-radius: 0;
+  color: var(--mc-ink-2);
+  background: transparent;
+}
+
+.home-root .code-tab:hover {
+  color: var(--mc-ink);
+  background: #262626;
+  border-color: #4a4a4a;
+}
+
+.home-root .code-tab[data-active="true"] {
+  color: #ffffff;
+  background: var(--mc-grain), var(--mc-btn);
+  border-color: var(--mc-outline);
+  box-shadow: inset 2px 2px 0 var(--mc-btn-hi), inset -2px -2px 0 var(--mc-btn-lo);
+}
+
+.home-root .code-tab[data-active="true"]:hover {
+  border-color: var(--mc-ink);
 }
 
 .home-root .tab[data-active="true"]:hover,
@@ -915,16 +952,20 @@
 }
 
 .pg-stack .whisper:hover {
-  background: #2a2a2a;
-  border-color: #666666;
+  background: #222222;
+  border-color: #4a4a4a;
   color: var(--mc-ink);
 }
 
 .pg-stack .whisper[data-active="true"] {
-  background: var(--mc-grain), #383838;
+  background: var(--mc-grain), var(--mc-btn);
   border-color: var(--mc-outline);
-  box-shadow: inset 2px 2px 0 #646464, inset -2px -2px 0 #181818;
+  box-shadow: inset 2px 2px 0 var(--mc-btn-hi), inset -2px -2px 0 var(--mc-btn-lo);
   color: #ffffff;
+}
+
+.pg-stack .whisper[data-active="true"]:hover {
+  border-color: var(--mc-ink);
 }
 
 .pg-stack .pg-editor-grid {
