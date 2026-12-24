@@ -482,3 +482,39 @@ test "mrhi ui48 flushes tiled unicode font pages, sprite subrects, and item icon
         rt_slot_put<ui.UiContext>(uh, move ux)
     }
 }
+
+test "mrhi_append_beams scales BEAM_PIXEL_WIDTH to pixels instead of world blocks" {
+    let seg_px: marrow.BeamSegment = marrow.BeamSegment {
+        rel_start: [-1.0f32, 0.0f32, -5.0f32],
+        width: 1.5f32,
+        rel_end: [1.0f32, 0.0f32, -5.0f32],
+        glow_or_dash: 0.0f32,
+        rgba_start: 0xFFFFFFFFu32,
+        rgba_end: 0xFFFFFFFFu32,
+        uv_flags: [marrow.BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16],
+    }
+    let seg_world: marrow.BeamSegment = marrow.BeamSegment {
+        rel_start: [-1.0f32, 0.0f32, -5.0f32],
+        width: 0.2f32,
+        rel_end: [1.0f32, 0.0f32, -5.0f32],
+        glow_or_dash: 1.0f32,
+        rgba_start: 0xFFFFFFFFu32,
+        rgba_end: 0xFFFFFFFFu32,
+        uv_flags: [marrow.BEAM_WORLD_WIDTH, 0u16, 0u16, 0u16],
+    }
+    let calls: [marrow.BeamDrawCall; 1] = [marrow.BeamDrawCall { segments: [seg_px, seg_world], additive: false }]
+    let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    mrhi_append_beams(calls, 1080i32, mut vfx)
+    assert vfx.vfx_draws.len() == 1u64
+    let vb: [u8] = vfx.vfx_draws[0u64].verts_24b.view_of()
+    // Segment 0 (1.5 px at 5 m, 1080p): full width ~= 0.0097 m (not 1.5 m!).
+    let y0: f32 = std.f32.from_bits(wire.get_u32_le(vb, 4u64))
+    let y1: f32 = std.f32.from_bits(wire.get_u32_le(vb, 28u64))
+    let w_px: f32 = std.f32.abs(y1 - y0)
+    assert w_px > 0.005f32 && w_px < 0.02f32
+    // Segment 1 (0.2 blocks): full width == 0.2 m.
+    let wy0: f32 = std.f32.from_bits(wire.get_u32_le(vb, 96u64 + 4u64))
+    let wy1: f32 = std.f32.from_bits(wire.get_u32_le(vb, 96u64 + 28u64))
+    let w_world: f32 = std.f32.abs(wy1 - wy0)
+    assert w_world > 0.19f32 && w_world < 0.21f32
+}

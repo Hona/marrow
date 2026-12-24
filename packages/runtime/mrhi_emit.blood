@@ -676,7 +676,7 @@ priv fn mrhi_pack_instance_push(inst: marrow.MeshInstance) -> [u8; 80] {
     out
 }
 
-priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], mut vfx: marrow.SimGpuVfxState) {
+priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], fbh: i32, mut vfx: marrow.SimGpuVfxState) {
     let ci: u64 = 0u64
     while ci < calls.len() {
         let n: u64 = calls[ci].segments.len()
@@ -692,7 +692,19 @@ priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], mut vfx: marrow.SimGpuVf
                 let mid: math.V3 = math.v3_scale(math.v3_add(p0, p1), -0.5f32) // toward camera at origin
                 let sr: math.V3 = math.v3_cross(dir, mid)
                 let side: math.V3 = if math.v3_len(sr) > 1.0e-5f32 { math.v3_norm(sr) } else { math.v3(0.0f32, 1.0f32, 0.0f32) }
-                let hw: f32 = if sg.width > 0.002f32 { sg.width * 0.5f32 } else { 0.015f32 }
+                let hw: f32 = if (sg.uv_flags[0u64] & marrow.BEAM_PIXEL_WIDTH) != 0u16 {
+                    // Convert screen-pixel width to camera-relative world half-width (~70 deg vFOV: tan(35 deg) ~= 0.7).
+                    let dist: f32 = math.v3_len(mid)
+                    let d: f32 = if dist > 0.1f32 { dist } else { 0.1f32 }
+                    let fh: f32 = if fbh > 0i32 { fbh.to_f32() } else { 720.0f32 }
+                    let px_w: f32 = if sg.width > 0.25f32 { sg.width } else { 1.0f32 }
+                    let w: f32 = px_w * d * 0.7f32 / fh
+                    if w > 0.0005f32 { w } else { 0.0005f32 }
+                } else if sg.width > 0.002f32 {
+                    sg.width * 0.5f32
+                } else {
+                    0.015f32
+                }
                 let off: math.V3 = math.v3_scale(side, hw)
                 let a0: math.V3 = math.v3_sub(p0, off); let a1: math.V3 = math.v3_add(p0, off)
                 let b1: math.V3 = math.v3_add(p1, off); let b0: math.V3 = math.v3_sub(p1, off)
@@ -1210,11 +1222,11 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
     // 2. Fold beams and particles into the single coalesced 24 B VFX stream.
     if b_sl3[0u64].sim.beam_draws.len() > 0u64 {
         let bd: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b_sl3[0u64].sim.beam_draws, Vec.new<marrow.BeamDrawCall>())
-        mrhi_append_beams(bd.view_of(), mut b_sl3[0u64].sim.vfx)
+        mrhi_append_beams(bd.view_of(), fbh, mut b_sl3[0u64].sim.vfx)
     }
     if b_sl3[0u64].sim.volumetric_beams.len() > 0u64 {
         let vb: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b_sl3[0u64].sim.volumetric_beams, Vec.new<marrow.BeamDrawCall>())
-        mrhi_append_beams(vb.view_of(), mut b_sl3[0u64].sim.vfx)
+        mrhi_append_beams(vb.view_of(), fbh, mut b_sl3[0u64].sim.vfx)
     }
     if b_sl3[0u64].sim.particle_draws.len() > 0u64 {
         let pd: Vec<marrow.ParticleDrawBatch> = std.mem.replace<Vec<marrow.ParticleDrawBatch>>(mut b_sl3[0u64].sim.particle_draws, Vec.new<marrow.ParticleDrawBatch>())
