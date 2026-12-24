@@ -217,6 +217,10 @@ jobs:
           done
           clang -std=c11 -Wall -Wextra -Wshadow -Wpedantic -Werror -fsyntax-only "${files[@]}"
           echo "All ${#files[@]} C11 shim files passed strict syntax check."
+          if [ "${RUNNER_OS:-}" = "macOS" ] && [ -f packages/engine/sys/c/metal_dispatch.m ]; then
+            clang -fobjc-arc -Wall -Wextra -Wshadow -Werror -fsyntax-only packages/engine/sys/c/metal_dispatch.m packages/engine/sys/c/metal_dispatch_test.m
+            echo "Metal 3 Objective-C shim passed strict syntax check."
+          fi
 
       - name: Syntax-check C11 shims (Windows)
         if: runner.os == 'Windows'

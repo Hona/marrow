@@ -1,0 +1,907 @@
+// Native macOS Metal 3 backend shim for Marrow (Renderpearl / rhi.GpuDispatch).
+// Bypasses OpenGL 4.1 and MoltenVK. Requires ARC (-fobjc-arc).
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <string.h>
+#include "metal_dispatch.h"
+
+@interface MsysMtlBufEntry : NSObject
+@property (nonatomic, strong) id<MTLBuffer> buf;
+@property (nonatomic, assign) uint32_t usage;
+@property (nonatomic, assign) uint64_t size;
+@end
+@implementation MsysMtlBufEntry @end
+
+@interface MsysMtlTexEntry : NSObject
+@property (nonatomic, strong) id<MTLTexture> tex;
+@property (nonatomic, assign) uint32_t usage;
+@property (nonatomic, assign) uint32_t format;
+@property (nonatomic, assign) uint32_t width;
+@property (nonatomic, assign) uint32_t height;
+@property (nonatomic, assign) uint32_t layers;
+@property (nonatomic, assign) uint32_t mips;
+@end
+@implementation MsysMtlTexEntry @end
+
+@interface MsysMtlPipeEntry : NSObject
+@property (nonatomic, strong) id<MTLRenderPipelineState> pso;
+@property (nonatomic, strong) id<MTLDepthStencilState> dss;
+@property (nonatomic, assign) MTLPrimitiveType prim;
+@property (nonatomic, assign) MTLTriangleFillMode fill;
+@property (nonatomic, assign) MTLCullMode cull;
+@property (nonatomic, assign) uint32_t pushConstBytes;
+@end
+@implementation MsysMtlPipeEntry @end
+
+@interface MsysMtlFenceEntry : NSObject
+@property (nonatomic, assign) uint64_t targetValue;
+@property (nonatomic, strong) id<MTLCommandBuffer> cmdBuf;
+@end
+@implementation MsysMtlFenceEntry @end
+
+static id<MTLDevice> g_dev = nil;
+static id<MTLCommandQueue> g_queue = nil;
+static id<MTLCommandBuffer> g_cmd = nil;
+static id<MTLRenderCommandEncoder> g_enc = nil;
+static id<MTLSharedEvent> g_event = nil;
+static uint64_t g_event_seq = 0;
+static uint64_t g_next_id = 1;
+static uint32_t g_pass_w = 0;
+static uint32_t g_pass_h = 0;
+static MsysMtlPipeEntry *g_bound_pipe = nil;
+static id<MTLBuffer> g_bound_ibo = nil;
+static MTLIndexType g_bound_index_type = MTLIndexTypeUInt32;
+static char g_last_err[512] = {0};
+
+static NSMutableDictionary<NSNumber *, MsysMtlBufEntry *> *g_bufs = nil;
+static NSMutableDictionary<NSNumber *, MsysMtlTexEntry *> *g_texs = nil;
+static NSMutableDictionary<NSNumber *, MsysMtlTexEntry *> *g_views = nil;
+static NSMutableDictionary<NSNumber *, id<MTLSamplerState>> *g_samplers = nil;
+static NSMutableDictionary<NSNumber *, id<MTLLibrary>> *g_libs = nil;
+static NSMutableDictionary<NSNumber *, MsysMtlPipeEntry *> *g_pipes = nil;
+static NSMutableDictionary<NSNumber *, MsysMtlFenceEntry *> *g_fences = nil;
+
+static void set_err(NSString *msg) {
+    if (!msg) { g_last_err[0] = '\0'; return; }
+    const char *utf8 = [msg UTF8String];
+    if (!utf8) { g_last_err[0] = '\0'; return; }
+    size_t n = strlen(utf8);
+    if (n >= sizeof(g_last_err)) n = sizeof(g_last_err) - 1;
+    memcpy(g_last_err, utf8, n);
+    g_last_err[n] = '\0';
+}
+
+static uint64_t alloc_id(void) {
+    return g_next_id++;
+}
+
+static id<MTLCommandBuffer> ensure_cmd(void) {
+    if (!g_cmd && g_queue) {
+        g_cmd = [g_queue commandBuffer];
+    }
+    return g_cmd;
+}
+
+static MTLPixelFormat map_format(uint32_t fmt, uint32_t *out_bpp, int *out_depth, int *out_stencil) {
+    uint32_t bpp = 0;
+    int dep = 0, stn = 0;
+    MTLPixelFormat pf = MTLPixelFormatInvalid;
+    switch (fmt) {
+        case MSYS_MTL_FMT_R8_UNORM:          pf = MTLPixelFormatR8Unorm; bpp = 1; break;
+        case MSYS_MTL_FMT_RG8_UNORM:         pf = MTLPixelFormatRG8Unorm; bpp = 2; break;
+        case MSYS_MTL_FMT_RGBA8_UNORM:       pf = MTLPixelFormatRGBA8Unorm; bpp = 4; break;
+        case MSYS_MTL_FMT_BGRA8_UNORM:       pf = MTLPixelFormatBGRA8Unorm; bpp = 4; break;
+        case MSYS_MTL_FMT_R16_FLOAT:         pf = MTLPixelFormatR16Float; bpp = 2; break;
+        case MSYS_MTL_FMT_RG16_FLOAT:        pf = MTLPixelFormatRG16Float; bpp = 4; break;
+        case MSYS_MTL_FMT_RGBA16_FLOAT:      pf = MTLPixelFormatRGBA16Float; bpp = 8; break;
+        case MSYS_MTL_FMT_R32_FLOAT:         pf = MTLPixelFormatR32Float; bpp = 4; break;
+        case MSYS_MTL_FMT_RG32_FLOAT:        pf = MTLPixelFormatRG32Float; bpp = 8; break;
+        case MSYS_MTL_FMT_RGBA32_FLOAT:      pf = MTLPixelFormatRGBA32Float; bpp = 16; break;
+        case MSYS_MTL_FMT_R32_UINT:          pf = MTLPixelFormatR32Uint; bpp = 4; break;
+        case MSYS_MTL_FMT_RGBA32_UINT:       pf = MTLPixelFormatRGBA32Uint; bpp = 16; break;
+        case MSYS_MTL_FMT_RGB10A2_UNORM:     pf = MTLPixelFormatRGB10A2Unorm; bpp = 4; break;
+        case MSYS_MTL_FMT_RG11B10_FLOAT:     pf = MTLPixelFormatRG11B10Float; bpp = 4; break;
+        case MSYS_MTL_FMT_D16_UNORM:         pf = MTLPixelFormatDepth16Unorm; bpp = 2; dep = 1; break;
+        case MSYS_MTL_FMT_D32_FLOAT:         pf = MTLPixelFormatDepth32Float; bpp = 4; dep = 1; break;
+        case MSYS_MTL_FMT_D32_FLOAT_S8_UINT: pf = MTLPixelFormatDepth32Float_Stencil8; bpp = 8; dep = 1; stn = 1; break;
+        case MSYS_MTL_FMT_D24_UNORM_S8_UINT:
+            // Unsupported on Apple Silicon and deprecated in macOS 27; callers use D32_FLOAT_S8_UINT.
+            break;
+        case MSYS_MTL_FMT_S8_UINT:           pf = MTLPixelFormatStencil8; bpp = 1; stn = 1; break;
+        default: break;
+    }
+    if (out_bpp) *out_bpp = bpp;
+    if (out_depth) *out_depth = dep;
+    if (out_stencil) *out_stencil = stn;
+    return pf;
+}
+
+static MTLLoadAction map_load(uint32_t op, int *ok) {
+    *ok = 1;
+    if (op == 0) return MTLLoadActionLoad;
+    if (op == 1) return MTLLoadActionClear;
+    if (op == 2) return MTLLoadActionDontCare;
+    *ok = 0;
+    return MTLLoadActionDontCare;
+}
+
+static MTLStoreAction map_store(uint32_t op, int *ok) {
+    *ok = 1;
+    if (op == 0) return MTLStoreActionStore;
+    if (op == 1) return MTLStoreActionDontCare;
+    *ok = 0;
+    return MTLStoreActionDontCare;
+}
+
+static MTLCompareFunction map_compare(uint32_t op, int *ok) {
+    *ok = 1;
+    switch (op) {
+        case 0: return MTLCompareFunctionAlways;
+        case 1: return MTLCompareFunctionLess;
+        case 2: return MTLCompareFunctionLessEqual;
+        case 3: return MTLCompareFunctionEqual;
+        case 4: return MTLCompareFunctionNotEqual;
+        case 5: return MTLCompareFunctionGreaterEqual;
+        case 6: return MTLCompareFunctionGreater;
+        case 7: return MTLCompareFunctionNever;
+        default: *ok = 0; return MTLCompareFunctionAlways;
+    }
+}
+
+static uint32_t mip_dim(uint32_t base, uint32_t mip) {
+    if (mip >= 31u) return 1u;
+    uint32_t d = base >> mip;
+    return d == 0u ? 1u : d;
+}
+
+int32_t msys_mtl_init(void) {
+    @autoreleasepool {
+        if (g_dev) return MSYS_MTL_OK;
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            set_err(@"MTLCreateSystemDefaultDevice returned nil");
+            return MSYS_MTL_ERR_NOT_READY;
+        }
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLSharedEvent> ev = [dev newSharedEvent];
+        if (!q || !ev) {
+            set_err(@"Failed to create Metal command queue or shared event");
+            return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        }
+        g_dev = dev;
+        g_queue = q;
+        g_event = ev;
+        g_event_seq = 0;
+        g_next_id = 1;
+        g_bufs = [NSMutableDictionary new];
+        g_texs = [NSMutableDictionary new];
+        g_views = [NSMutableDictionary new];
+        g_samplers = [NSMutableDictionary new];
+        g_libs = [NSMutableDictionary new];
+        g_pipes = [NSMutableDictionary new];
+        g_fences = [NSMutableDictionary new];
+        set_err(nil);
+        return MSYS_MTL_OK;
+    }
+}
+
+void msys_mtl_shutdown(void) {
+    @autoreleasepool {
+        if (g_enc) { [g_enc endEncoding]; g_enc = nil; }
+        g_cmd = nil;
+        g_bound_pipe = nil;
+        g_bound_ibo = nil;
+        g_fences = nil;
+        g_pipes = nil;
+        g_libs = nil;
+        g_samplers = nil;
+        g_views = nil;
+        g_texs = nil;
+        g_bufs = nil;
+        g_event = nil;
+        g_queue = nil;
+        g_dev = nil;
+        g_pass_w = g_pass_h = 0;
+    }
+}
+
+int32_t msys_mtl_ready(void) { return g_dev != nil ? 1 : 0; }
+
+int32_t msys_mtl_device_name(char *out, uint64_t cap) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    const char *s = [g_dev.name UTF8String];
+    if (!s) return 0;
+    size_t n = strlen(s);
+    if (out && cap > 0) {
+        size_t cp = n < (size_t)(cap - 1) ? n : (size_t)(cap - 1);
+        memcpy(out, s, cp);
+        out[cp] = '\0';
+    }
+    return (int32_t)n;
+}
+
+uint32_t msys_mtl_features_mask(void) {
+    if (!g_dev) return 0u;
+    uint32_t m = MSYS_MTL_FEAT_WIREFRAME
+               | MSYS_MTL_FEAT_DRAW_PARAMS
+               | MSYS_MTL_FEAT_DRAW_INDIRECT
+               | MSYS_MTL_FEAT_FIRST_INSTANCE;
+    if (g_dev.hasUnifiedMemory) m |= MSYS_MTL_FEAT_PERSISTENT_MAP;
+    return m;
+}
+
+uint32_t msys_mtl_max_texture_size(void) { return g_dev ? 16384u : 0u; }
+uint64_t msys_mtl_max_buffer_length(void) { return g_dev ? (uint64_t)g_dev.maxBufferLength : 0u; }
+uint32_t msys_mtl_min_uniform_alignment(void) { return 256u; }
+
+uint64_t msys_mtl_live_handle_count(void) {
+    if (!g_dev) return 0u;
+    return (uint64_t)(g_bufs.count + g_texs.count + g_views.count
+                    + g_samplers.count + g_libs.count + g_pipes.count + g_fences.count);
+}
+
+int32_t msys_mtl_last_error(char *out, uint64_t cap) {
+    size_t n = strlen(g_last_err);
+    if (out && cap > 0) {
+        size_t cp = n < (size_t)(cap - 1) ? n : (size_t)(cap - 1);
+        memcpy(out, g_last_err, cp);
+        out[cp] = '\0';
+    }
+    return (int32_t)n;
+}
+
+int32_t msys_mtl_create_buffer(uint32_t usage, uint64_t size, uint64_t *out_id) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (!out_id || size == 0 || usage == 0 || (usage & ~MSYS_MTL_BUF_ALL) != 0) return MSYS_MTL_ERR_INVALID_ARG;
+        if (size > (uint64_t)g_dev.maxBufferLength) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        id<MTLBuffer> b = [g_dev newBufferWithLength:(NSUInteger)size options:MTLResourceStorageModeShared];
+        if (!b) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        MsysMtlBufEntry *e = [MsysMtlBufEntry new];
+        e.buf = b; e.usage = usage; e.size = size;
+        uint64_t id = alloc_id();
+        g_bufs[@(id)] = e;
+        *out_id = id;
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_destroy_buffer(uint64_t id) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    NSNumber *k = @(id);
+    MsysMtlBufEntry *e = g_bufs[k];
+    if (!e) return MSYS_MTL_ERR_INVALID_HANDLE;
+    if (g_bound_ibo == e.buf) g_bound_ibo = nil;
+    [g_bufs removeObjectForKey:k];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_write_buffer(uint64_t id, uint64_t off, const void *data, uint64_t len) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+    if (len > 0 && !data) return MSYS_MTL_ERR_INVALID_ARG;
+    MsysMtlBufEntry *e = g_bufs[@(id)];
+    if (!e) return MSYS_MTL_ERR_INVALID_HANDLE;
+    if ((e.usage & MSYS_MTL_BUF_COPY_DST) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+    if (off > e.size || len > e.size - off) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+    if (len > 0) memcpy((uint8_t *)e.buf.contents + off, data, (size_t)len);
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_read_buffer(uint64_t id, uint64_t off, void *out, uint64_t len) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+    if (len > 0 && !out) return MSYS_MTL_ERR_INVALID_ARG;
+    MsysMtlBufEntry *e = g_bufs[@(id)];
+    if (!e) return MSYS_MTL_ERR_INVALID_HANDLE;
+    if ((e.usage & (MSYS_MTL_BUF_MAP_READ | MSYS_MTL_BUF_COPY_SRC)) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+    if (off > e.size || len > e.size - off) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+    if (len > 0) memcpy(out, (const uint8_t *)e.buf.contents + off, (size_t)len);
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_copy_buffer(uint64_t src_id, uint64_t src_off, uint64_t dst_id, uint64_t dst_off, uint64_t len) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+        MsysMtlBufEntry *s = g_bufs[@(src_id)];
+        MsysMtlBufEntry *d = g_bufs[@(dst_id)];
+        if (!s || !d) return MSYS_MTL_ERR_INVALID_HANDLE;
+        if ((s.usage & MSYS_MTL_BUF_COPY_SRC) == 0 || (d.usage & MSYS_MTL_BUF_COPY_DST) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+        if (src_off > s.size || len > s.size - src_off || dst_off > d.size || len > d.size - dst_off) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+        if (len == 0) return MSYS_MTL_OK;
+        if (src_id == dst_id && src_off < dst_off + len && dst_off < src_off + len) return MSYS_MTL_ERR_OVERLAP;
+        id<MTLCommandBuffer> cb = ensure_cmd();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        [blit copyFromBuffer:s.buf sourceOffset:(NSUInteger)src_off toBuffer:d.buf destinationOffset:(NSUInteger)dst_off size:(NSUInteger)len];
+        [blit endEncoding];
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_create_texture(const MsysMtlTextureDesc *desc, uint64_t *out_id) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (!desc || !out_id) return MSYS_MTL_ERR_INVALID_ARG;
+        if (desc->width == 0 || desc->height == 0 || desc->depth_or_layers == 0 || desc->mip_levels == 0) return MSYS_MTL_ERR_INVALID_ARG;
+        if (desc->usage == 0 || (desc->usage & ~MSYS_MTL_TEX_ALL) != 0) return MSYS_MTL_ERR_INVALID_ARG;
+        if (desc->width > 16384u || desc->height > 16384u) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+        int dep = 0, stn = 0;
+        MTLPixelFormat pf = map_format(desc->format, NULL, &dep, &stn);
+        if (pf == MTLPixelFormatInvalid) return MSYS_MTL_ERR_UNSUPPORTED;
+
+        MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+        td.pixelFormat = pf;
+        td.width = desc->width;
+        td.height = desc->height;
+        td.mipmapLevelCount = desc->mip_levels;
+        if (desc->usage & MSYS_MTL_TEX_CUBEMAP) {
+            if (desc->depth_or_layers != 6 || desc->width != desc->height) return MSYS_MTL_ERR_INVALID_ARG;
+            td.textureType = MTLTextureTypeCube;
+        } else if (desc->depth_or_layers > 1) {
+            td.textureType = MTLTextureType2DArray;
+            td.arrayLength = desc->depth_or_layers;
+        } else {
+            td.textureType = MTLTextureType2D;
+        }
+        MTLTextureUsage mu = 0;
+        if (desc->usage & MSYS_MTL_TEX_BINDING) mu |= MTLTextureUsageShaderRead;
+        if (desc->usage & MSYS_MTL_TEX_RENDER_ATTACHMENT) mu |= MTLTextureUsageRenderTarget;
+        td.usage = mu;
+        td.storageMode = (dep || stn) ? MTLStorageModePrivate : MTLStorageModeShared;
+
+        id<MTLTexture> t = [g_dev newTextureWithDescriptor:td];
+        if (!t) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        MsysMtlTexEntry *e = [MsysMtlTexEntry new];
+        e.tex = t; e.usage = desc->usage; e.format = desc->format;
+        e.width = desc->width; e.height = desc->height; e.layers = desc->depth_or_layers; e.mips = desc->mip_levels;
+        uint64_t id = alloc_id();
+        g_texs[@(id)] = e;
+        *out_id = id;
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_destroy_texture(uint64_t id) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    NSNumber *k = @(id);
+    if (!g_texs[k]) return MSYS_MTL_ERR_INVALID_HANDLE;
+    [g_texs removeObjectForKey:k];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_create_texture_view(uint64_t tex_id, uint32_t base_mip, uint32_t mip_levels, uint64_t *out_id) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (!out_id) return MSYS_MTL_ERR_INVALID_ARG;
+        MsysMtlTexEntry *te = g_texs[@(tex_id)];
+        if (!te) return MSYS_MTL_ERR_INVALID_HANDLE;
+        if (mip_levels == 0 || base_mip >= te.mips || mip_levels > te.mips - base_mip) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+        NSRange levels = NSMakeRange(base_mip, mip_levels);
+        NSRange slices = NSMakeRange(0, te.tex.textureType == MTLTextureTypeCube ? 6 : te.tex.arrayLength);
+        id<MTLTexture> v = [te.tex newTextureViewWithPixelFormat:te.tex.pixelFormat textureType:te.tex.textureType levels:levels slices:slices];
+        if (!v) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        MsysMtlTexEntry *ve = [MsysMtlTexEntry new];
+        ve.tex = v; ve.usage = te.usage; ve.format = te.format;
+        ve.width = mip_dim(te.width, base_mip); ve.height = mip_dim(te.height, base_mip);
+        ve.layers = te.layers; ve.mips = mip_levels;
+        uint64_t id = alloc_id();
+        g_views[@(id)] = ve;
+        *out_id = id;
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_destroy_texture_view(uint64_t id) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    NSNumber *k = @(id);
+    if (!g_views[k]) return MSYS_MTL_ERR_INVALID_HANDLE;
+    [g_views removeObjectForKey:k];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_write_texture(uint64_t tex_id, uint32_t mip, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void *data, uint64_t len) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+    if (!data || w == 0 || h == 0) return MSYS_MTL_ERR_INVALID_ARG;
+    MsysMtlTexEntry *te = g_texs[@(tex_id)];
+    if (!te) return MSYS_MTL_ERR_INVALID_HANDLE;
+    if ((te.usage & MSYS_MTL_TEX_COPY_DST) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+    if (te.tex.storageMode == MTLStorageModePrivate) return MSYS_MTL_ERR_UNSUPPORTED;
+    if (mip >= te.mips || layer >= te.layers) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+    uint32_t mw = mip_dim(te.width, mip), mh = mip_dim(te.height, mip), bpp = 0;
+    map_format(te.format, &bpp, NULL, NULL);
+    if (x > mw || w > mw - x || y > mh || h > mh - y) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+    uint64_t row = (uint64_t)w * bpp;
+    if (len < row * h) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+    [te.tex replaceRegion:MTLRegionMake2D(x, y, w, h) mipmapLevel:mip slice:layer withBytes:data bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)(row * h)];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_read_texture(uint64_t tex_id, uint32_t mip, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void *out, uint64_t cap) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+    if (!out || w == 0 || h == 0) return MSYS_MTL_ERR_INVALID_ARG;
+    MsysMtlTexEntry *te = g_texs[@(tex_id)];
+    if (!te) return MSYS_MTL_ERR_INVALID_HANDLE;
+    if ((te.usage & MSYS_MTL_TEX_COPY_SRC) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+    if (te.tex.storageMode == MTLStorageModePrivate) return MSYS_MTL_ERR_UNSUPPORTED;
+    if (mip >= te.mips || layer >= te.layers) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+    uint32_t mw = mip_dim(te.width, mip), mh = mip_dim(te.height, mip), bpp = 0;
+    map_format(te.format, &bpp, NULL, NULL);
+    if (x > mw || w > mw - x || y > mh || h > mh - y) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+    uint64_t row = (uint64_t)w * bpp;
+    if (cap < row * h) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+    [te.tex getBytes:out bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)(row * h) fromRegion:MTLRegionMake2D(x, y, w, h) mipmapLevel:mip slice:layer];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_create_sampler(const MsysMtlSamplerDesc *desc, uint64_t *out_id) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (!desc || !out_id || desc->max_anisotropy == 0 || desc->max_anisotropy > 16) return MSYS_MTL_ERR_INVALID_ARG;
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.sAddressMode = desc->address_u == 0 ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
+        sd.tAddressMode = desc->address_v == 0 ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
+        sd.minFilter = desc->min_filter == 0 ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
+        sd.magFilter = desc->mag_filter == 0 ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
+        sd.maxAnisotropy = desc->max_anisotropy;
+        if (desc->has_max_lod) sd.lodMaxClamp = desc->max_lod;
+        id<MTLSamplerState> ss = [g_dev newSamplerStateWithDescriptor:sd];
+        if (!ss) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        uint64_t id = alloc_id();
+        g_samplers[@(id)] = ss;
+        *out_id = id;
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_destroy_sampler(uint64_t id) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    NSNumber *k = @(id);
+    if (!g_samplers[k]) return MSYS_MTL_ERR_INVALID_HANDLE;
+    [g_samplers removeObjectForKey:k];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_create_msl_library(const char *msl_utf8, uint64_t len, uint64_t *out_id) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (!msl_utf8 || len == 0 || !out_id) return MSYS_MTL_ERR_INVALID_ARG;
+        NSString *src = [[NSString alloc] initWithBytes:msl_utf8 length:(NSUInteger)len encoding:NSUTF8StringEncoding];
+        if (!src) return MSYS_MTL_ERR_INVALID_ARG;
+        NSError *err = nil;
+        MTLCompileOptions *opts = [MTLCompileOptions new];
+        id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:opts error:&err];
+        if (!lib) {
+            set_err(err.localizedDescription ?: @"MSL compile failed");
+            return MSYS_MTL_ERR_SHADER_COMPILE;
+        }
+        uint64_t id = alloc_id();
+        g_libs[@(id)] = lib;
+        *out_id = id;
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_destroy_library(uint64_t id) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    NSNumber *k = @(id);
+    if (!g_libs[k]) return MSYS_MTL_ERR_INVALID_HANDLE;
+    [g_libs removeObjectForKey:k];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_compile_pipeline(const MsysMtlPipelineDesc *desc, uint64_t *out_id) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (!desc || !out_id || !desc->vertex_entry || !desc->fragment_entry) return MSYS_MTL_ERR_INVALID_ARG;
+        if (desc->push_const_bytes > MSYS_MTL_MAX_PUSH_CONST || (desc->push_const_bytes & 3u) != 0) return MSYS_MTL_ERR_INVALID_ARG;
+        id<MTLLibrary> lib = g_libs[@(desc->library_id)];
+        if (!lib) return MSYS_MTL_ERR_INVALID_HANDLE;
+        id<MTLFunction> vf = [lib newFunctionWithName:[NSString stringWithUTF8String:desc->vertex_entry]];
+        id<MTLFunction> ff = [lib newFunctionWithName:[NSString stringWithUTF8String:desc->fragment_entry]];
+        if (!vf || !ff) {
+            set_err(@"Missing vertex or fragment entry point in MSL library");
+            return MSYS_MTL_ERR_INVALID_ARG;
+        }
+        int cdep = 0, cstn = 0;
+        MTLPixelFormat cpf = map_format(desc->color_format, NULL, &cdep, &cstn);
+        if (cpf == MTLPixelFormatInvalid || cdep || cstn) return MSYS_MTL_ERR_INVALID_ARG;
+
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vf;
+        pd.fragmentFunction = ff;
+        MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
+        ca.pixelFormat = cpf;
+        MTLColorWriteMask wm = MTLColorWriteMaskNone;
+        if (desc->write_mask & 1u) wm |= MTLColorWriteMaskRed;
+        if (desc->write_mask & 2u) wm |= MTLColorWriteMaskGreen;
+        if (desc->write_mask & 4u) wm |= MTLColorWriteMaskBlue;
+        if (desc->write_mask & 8u) wm |= MTLColorWriteMaskAlpha;
+        ca.writeMask = wm;
+        if (desc->blend_enabled) {
+            ca.blendingEnabled = YES;
+            ca.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
+            ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        }
+        if (desc->depth_format != MSYS_MTL_FMT_NONE) {
+            int ddep = 0, dstn = 0;
+            MTLPixelFormat dpf = map_format(desc->depth_format, NULL, &ddep, &dstn);
+            if (dpf == MTLPixelFormatInvalid || (!ddep && !dstn)) return MSYS_MTL_ERR_UNSUPPORTED;
+            if (ddep) pd.depthAttachmentPixelFormat = dpf;
+            if (dstn) pd.stencilAttachmentPixelFormat = dpf;
+        }
+        int cmp_ok = 0;
+        MTLCompareFunction cmp = map_compare(desc->depth_compare, &cmp_ok);
+        if (!cmp_ok) return MSYS_MTL_ERR_INVALID_ARG;
+
+        MTLPrimitiveType prim = MTLPrimitiveTypeTriangle;
+        switch (desc->topology) {
+            case 0: prim = MTLPrimitiveTypeTriangle; break;
+            case 1: prim = MTLPrimitiveTypeTriangleStrip; break;
+            case 2: prim = MTLPrimitiveTypeLine; break;
+            case 3: prim = MTLPrimitiveTypeLineStrip; break;
+            case 4: prim = MTLPrimitiveTypePoint; break;
+            default: return MSYS_MTL_ERR_INVALID_ARG;
+        }
+
+        NSError *err = nil;
+        id<MTLRenderPipelineState> pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (!pso) {
+            set_err(err.localizedDescription ?: @"Pipeline compile failed");
+            return MSYS_MTL_ERR_SHADER_COMPILE;
+        }
+        MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+        dsd.depthCompareFunction = desc->depth_test ? cmp : MTLCompareFunctionAlways;
+        dsd.depthWriteEnabled = (desc->depth_test && desc->depth_write) ? YES : NO;
+        id<MTLDepthStencilState> dss = [g_dev newDepthStencilStateWithDescriptor:dsd];
+
+        MsysMtlPipeEntry *pe = [MsysMtlPipeEntry new];
+        pe.pso = pso;
+        pe.dss = dss;
+        pe.prim = prim;
+        pe.fill = desc->wireframe ? MTLTriangleFillModeLines : MTLTriangleFillModeFill;
+        pe.cull = desc->cull_back ? MTLCullModeBack : MTLCullModeNone;
+        pe.pushConstBytes = desc->push_const_bytes;
+        uint64_t id = alloc_id();
+        g_pipes[@(id)] = pe;
+        *out_id = id;
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_destroy_pipeline(uint64_t id) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    NSNumber *k = @(id);
+    MsysMtlPipeEntry *pe = g_pipes[k];
+    if (!pe) return MSYS_MTL_ERR_INVALID_HANDLE;
+    if (g_bound_pipe == pe) g_bound_pipe = nil;
+    [g_pipes removeObjectForKey:k];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_begin_render_pass(const MsysMtlRenderPassDesc *desc, const MsysMtlColorAtt *colors, uint32_t color_count) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+        if (!desc || desc->width == 0 || desc->height == 0 || color_count > MSYS_MTL_MAX_COLOR_ATTS) return MSYS_MTL_ERR_INVALID_ARG;
+        if (color_count > 0 && !colors) return MSYS_MTL_ERR_INVALID_ARG;
+        if (color_count == 0 && desc->depth_view_id == 0) return MSYS_MTL_ERR_INVALID_ARG;
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        for (uint32_t i = 0; i < color_count; i++) {
+            MsysMtlTexEntry *ve = g_views[@(colors[i].view_id)];
+            if (!ve) return MSYS_MTL_ERR_INVALID_HANDLE;
+            if ((ve.usage & MSYS_MTL_TEX_RENDER_ATTACHMENT) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+            int lok = 0, sok = 0;
+            rpd.colorAttachments[i].texture = ve.tex;
+            rpd.colorAttachments[i].loadAction = map_load(colors[i].load_op, &lok);
+            rpd.colorAttachments[i].storeAction = map_store(colors[i].store_op, &sok);
+            if (!lok || !sok) return MSYS_MTL_ERR_INVALID_ARG;
+            rpd.colorAttachments[i].clearColor = MTLClearColorMake(
+                colors[i].clear_rgba[0], colors[i].clear_rgba[1], colors[i].clear_rgba[2], colors[i].clear_rgba[3]);
+        }
+        if (desc->depth_view_id != 0) {
+            MsysMtlTexEntry *de = g_views[@(desc->depth_view_id)];
+            if (!de) return MSYS_MTL_ERR_INVALID_HANDLE;
+            if ((de.usage & MSYS_MTL_TEX_RENDER_ATTACHMENT) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+            int lok = 0, sok = 0;
+            rpd.depthAttachment.texture = de.tex;
+            rpd.depthAttachment.loadAction = map_load(desc->depth_load_op, &lok);
+            rpd.depthAttachment.storeAction = map_store(desc->depth_store_op, &sok);
+            if (!lok || !sok) return MSYS_MTL_ERR_INVALID_ARG;
+            rpd.depthAttachment.clearDepth = desc->clear_depth;
+        }
+        id<MTLCommandBuffer> cb = ensure_cmd();
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        if (!enc) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        g_enc = enc;
+        g_pass_w = desc->width;
+        g_pass_h = desc->height;
+        g_bound_pipe = nil;
+        g_bound_ibo = nil;
+        MTLViewport vp = { (double)desc->x, (double)desc->y, (double)desc->width, (double)desc->height, 0.0, 1.0 };
+        [enc setViewport:vp];
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_end_render_pass(void) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    [g_enc endEncoding];
+    g_enc = nil;
+    g_bound_pipe = nil;
+    g_bound_ibo = nil;
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_set_pipeline(uint64_t pipe_id) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    MsysMtlPipeEntry *pe = g_pipes[@(pipe_id)];
+    if (!pe) return MSYS_MTL_ERR_INVALID_HANDLE;
+    [g_enc setRenderPipelineState:pe.pso];
+    if (pe.dss) [g_enc setDepthStencilState:pe.dss];
+    [g_enc setTriangleFillMode:pe.fill];
+    [g_enc setCullMode:pe.cull];
+    g_bound_pipe = pe;
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_set_uniform_buffer(uint32_t slot, uint64_t buf_id, uint64_t off, uint64_t len) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    if (slot >= MSYS_MTL_PUSH_CONST_SLOT || (off & 255u) != 0) return MSYS_MTL_ERR_INVALID_ARG;
+    MsysMtlBufEntry *e = g_bufs[@(buf_id)];
+    if (!e) return MSYS_MTL_ERR_INVALID_HANDLE;
+    if ((e.usage & MSYS_MTL_BUF_UNIFORM) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+    if (off > e.size || len > e.size - off) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+    [g_enc setVertexBuffer:e.buf offset:(NSUInteger)off atIndex:slot];
+    [g_enc setFragmentBuffer:e.buf offset:(NSUInteger)off atIndex:slot];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_set_uniform_texture(uint32_t slot, uint64_t view_id, uint64_t sampler_id) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    MsysMtlTexEntry *ve = g_views[@(view_id)];
+    id<MTLSamplerState> ss = g_samplers[@(sampler_id)];
+    if (!ve || !ss) return MSYS_MTL_ERR_INVALID_HANDLE;
+    if ((ve.usage & MSYS_MTL_TEX_BINDING) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+    [g_enc setVertexTexture:ve.tex atIndex:slot];
+    [g_enc setFragmentTexture:ve.tex atIndex:slot];
+    [g_enc setVertexSamplerState:ss atIndex:slot];
+    [g_enc setFragmentSamplerState:ss atIndex:slot];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_push_constants(const void *data, uint64_t len) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    if (!data || len == 0 || len > MSYS_MTL_MAX_PUSH_CONST || (len & 3u) != 0) return MSYS_MTL_ERR_INVALID_ARG;
+    if (g_bound_pipe && len > g_bound_pipe.pushConstBytes) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+    [g_enc setVertexBytes:data length:(NSUInteger)len atIndex:MSYS_MTL_PUSH_CONST_SLOT];
+    [g_enc setFragmentBytes:data length:(NSUInteger)len atIndex:MSYS_MTL_PUSH_CONST_SLOT];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_set_viewport(int32_t x, int32_t y, uint32_t w, uint32_t h) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    if (w == 0 || h == 0) return MSYS_MTL_ERR_INVALID_ARG;
+    MTLViewport vp = { (double)x, (double)y, (double)w, (double)h, 0.0, 1.0 };
+    [g_enc setViewport:vp];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_enable_scissor(int32_t x, int32_t y, uint32_t w, uint32_t h) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    NSUInteger sx = x < 0 ? 0 : (NSUInteger)x;
+    NSUInteger sy = y < 0 ? 0 : (NSUInteger)y;
+    if (sx > g_pass_w) sx = g_pass_w;
+    if (sy > g_pass_h) sy = g_pass_h;
+    NSUInteger sw = (sx + w > g_pass_w) ? (g_pass_w - sx) : w;
+    NSUInteger sh = (sy + h > g_pass_h) ? (g_pass_h - sy) : h;
+    MTLScissorRect sr = { sx, sy, sw, sh };
+    [g_enc setScissorRect:sr];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_disable_scissor(void) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    MTLScissorRect sr = { 0, 0, g_pass_w, g_pass_h };
+    [g_enc setScissorRect:sr];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_set_vertex_buffer(uint32_t slot, uint64_t buf_id, uint64_t off, uint64_t len) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    if (slot >= MSYS_MTL_PUSH_CONST_SLOT) return MSYS_MTL_ERR_INVALID_ARG;
+    MsysMtlBufEntry *e = g_bufs[@(buf_id)];
+    if (!e) return MSYS_MTL_ERR_INVALID_HANDLE;
+    if ((e.usage & MSYS_MTL_BUF_VERTEX) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+    if (off > e.size || len > e.size - off) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+    [g_enc setVertexBuffer:e.buf offset:(NSUInteger)off atIndex:slot];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_set_index_buffer(uint64_t buf_id, uint32_t index_type) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    if (index_type > 1u) return MSYS_MTL_ERR_INVALID_ARG;
+    MsysMtlBufEntry *e = g_bufs[@(buf_id)];
+    if (!e) return MSYS_MTL_ERR_INVALID_HANDLE;
+    if ((e.usage & MSYS_MTL_BUF_INDEX) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+    g_bound_ibo = e.buf;
+    g_bound_index_type = index_type == 0u ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex, uint32_t first_instance) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    if (!g_bound_pipe) return MSYS_MTL_ERR_INVALID_ARG;
+    [g_enc drawPrimitives:g_bound_pipe.prim vertexStart:first_vertex vertexCount:vertex_count instanceCount:instance_count baseInstance:first_instance];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_draw_indexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index, int32_t vertex_offset, uint32_t first_instance) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    if (!g_bound_pipe || !g_bound_ibo) return MSYS_MTL_ERR_INVALID_ARG;
+    NSUInteger stride = g_bound_index_type == MTLIndexTypeUInt16 ? 2 : 4;
+    [g_enc drawIndexedPrimitives:g_bound_pipe.prim
+                      indexCount:index_count
+                       indexType:g_bound_index_type
+                     indexBuffer:g_bound_ibo
+               indexBufferOffset:(NSUInteger)first_index * stride
+                   instanceCount:instance_count
+                      baseVertex:vertex_offset
+                    baseInstance:first_instance];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_draw_indirect(uint64_t args_buf, uint64_t off, uint64_t len, uint32_t draw_count) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    if (!g_bound_pipe || (off & 3u) != 0) return MSYS_MTL_ERR_INVALID_ARG;
+    if (draw_count > 1u) return MSYS_MTL_ERR_UNSUPPORTED;
+    MsysMtlBufEntry *e = g_bufs[@(args_buf)];
+    if (!e) return MSYS_MTL_ERR_INVALID_HANDLE;
+    if ((e.usage & MSYS_MTL_BUF_INDIRECT) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+    if (off > e.size || len > e.size - off || (uint64_t)draw_count * 16u > len) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+    if (draw_count == 1u) {
+        [g_enc drawPrimitives:g_bound_pipe.prim indirectBuffer:e.buf indirectBufferOffset:(NSUInteger)off];
+    }
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_draw_indexed_indirect(uint64_t args_buf, uint64_t off, uint64_t len, uint32_t draw_count) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    if (!g_bound_pipe || !g_bound_ibo || (off & 3u) != 0) return MSYS_MTL_ERR_INVALID_ARG;
+    if (draw_count > 1u) return MSYS_MTL_ERR_UNSUPPORTED;
+    MsysMtlBufEntry *e = g_bufs[@(args_buf)];
+    if (!e) return MSYS_MTL_ERR_INVALID_HANDLE;
+    if ((e.usage & MSYS_MTL_BUF_INDIRECT) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+    if (off > e.size || len > e.size - off || (uint64_t)draw_count * 20u > len) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+    if (draw_count == 1u) {
+        [g_enc drawIndexedPrimitives:g_bound_pipe.prim
+                           indexType:g_bound_index_type
+                         indexBuffer:g_bound_ibo
+                   indexBufferOffset:0
+                      indirectBuffer:e.buf
+                indirectBufferOffset:(NSUInteger)off];
+    }
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_submit(void) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+        if (g_cmd) {
+            [g_cmd commit];
+            g_cmd = nil;
+        }
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_create_fence(uint64_t *out_id) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+        if (!out_id) return MSYS_MTL_ERR_INVALID_ARG;
+        id<MTLCommandBuffer> cb = ensure_cmd();
+        if (!cb) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        uint64_t val = ++g_event_seq;
+        [cb encodeSignalEvent:g_event value:val];
+        MsysMtlFenceEntry *fe = [MsysMtlFenceEntry new];
+        fe.targetValue = val;
+        fe.cmdBuf = cb;
+        uint64_t id = alloc_id();
+        g_fences[@(id)] = fe;
+        *out_id = id;
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_wait_fence(uint64_t id, uint64_t timeout_ns, int32_t *out_signaled) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (!out_signaled) return MSYS_MTL_ERR_INVALID_ARG;
+        MsysMtlFenceEntry *fe = g_fences[@(id)];
+        if (!fe) return MSYS_MTL_ERR_INVALID_HANDLE;
+        if (g_event.signaledValue >= fe.targetValue) {
+            *out_signaled = 1;
+            return MSYS_MTL_OK;
+        }
+        if (timeout_ns == 0) {
+            *out_signaled = 0;
+            return MSYS_MTL_OK;
+        }
+        if (fe.cmdBuf && fe.cmdBuf.status >= MTLCommandBufferStatusCommitted) {
+            [fe.cmdBuf waitUntilCompleted];
+        }
+        *out_signaled = (g_event.signaledValue >= fe.targetValue) ? 1 : 0;
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_destroy_fence(uint64_t id) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    NSNumber *k = @(id);
+    if (!g_fences[k]) return MSYS_MTL_ERR_INVALID_HANDLE;
+    [g_fences removeObjectForKey:k];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_configure_layer(void *ca_metal_layer, uint32_t width, uint32_t height, int32_t vsync) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (!ca_metal_layer || width == 0 || height == 0) return MSYS_MTL_ERR_INVALID_ARG;
+        CAMetalLayer *layer = (__bridge CAMetalLayer *)ca_metal_layer;
+        layer.device = g_dev;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.drawableSize = CGSizeMake((CGFloat)width, (CGFloat)height);
+        layer.framebufferOnly = NO;
+        layer.displaySyncEnabled = vsync ? YES : NO;
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_present_layer(void *ca_metal_layer, uint64_t src_tex_id) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+        if (!ca_metal_layer) return MSYS_MTL_ERR_INVALID_ARG;
+        MsysMtlTexEntry *te = g_texs[@(src_tex_id)];
+        if (!te) return MSYS_MTL_ERR_INVALID_HANDLE;
+        CAMetalLayer *layer = (__bridge CAMetalLayer *)ca_metal_layer;
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (!drawable) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        id<MTLCommandBuffer> cb = ensure_cmd();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        NSUInteger w = te.width < drawable.texture.width ? te.width : drawable.texture.width;
+        NSUInteger h = te.height < drawable.texture.height ? te.height : drawable.texture.height;
+        [blit copyFromTexture:te.tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(w, h, 1)
+                    toTexture:drawable.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        [cb presentDrawable:drawable];
+        [cb commit];
+        g_cmd = nil;
+        return MSYS_MTL_OK;
+    }
+}
