@@ -168,7 +168,7 @@ priv fn start_server_with_ipc(
         MockIpc.close()
         return new_offline(game_dir, mc_ver, "", 0u32)
     }
-    finalize_started_server(game_dir, mc_ver, token, port, pid_u64)
+    finalize_started_server(game_dir, mc_ver, token, port, pid_u64, port_hint)
 }
 
 priv fn stop_server_with_ipc(mut srv: AgentServer) needs { MockIpc, std.sys.Fs } {
@@ -1024,6 +1024,25 @@ test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bod
     }
 }
 
+test "start_server logs warning only when requested port_hint falls back" {
+    let exact: AgentServer = finalize_started_server("gd", "26.4.1", TEST_TOKEN, 3870u32, 100u64, 3870u32)
+    assert exact.ready && exact.port == 3870u32
+    assert exact.logs.len() == 0u64
+
+    let ephem: AgentServer = finalize_started_server("gd", "26.4.1", TEST_TOKEN, 41234u32, 100u64, 0u32)
+    assert ephem.ready && ephem.port == 41234u32
+    assert ephem.logs.len() == 0u64
+
+    let fb: AgentServer = finalize_started_server("gd", "26.4.1", TEST_TOKEN, 41234u32, 100u64, 3870u32)
+    assert fb.ready && fb.port == 41234u32
+    assert fb.logs.len() == 1u64
+    assert fb.logs[0u64].level == 1u8
+    assert fb.logs[0u64].mod_id == "agent"
+    assert fb.logs[0u64].msg == format_port_fallback_warning(3870u32, 41234u32)
+    assert fb.logs[0u64].msg.contains("127.0.0.1:3870")
+    assert fb.logs[0u64].msg.contains("127.0.0.1:41234")
+}
+
 test "start_server, control.json, IPC HTTP/1.1 round-trip, async wait, and stop_server" {
     let ipc_s: std.sync.Shared<std.sync.Mutex<MockIpcState>> = mock_ipc_new(41234i32, 4242u64)
     defer mock_ipc_close(move ipc_s)
@@ -1047,6 +1066,11 @@ test "start_server, control.json, IPC HTTP/1.1 round-trip, async wait, and stop_
                 st.listen_calls.len() == 2u64 && st.listen_calls[0u64] == 99999u32 && st.listen_calls[1u64] == 0u32
             })
             assert fallback_ok
+            assert srv.logs.len() == 1u64
+            assert srv.logs[0u64].level == 1u8
+            assert srv.logs[0u64].mod_id == "agent"
+            assert srv.logs[0u64].msg.contains("127.0.0.1:99999")
+            assert srv.logs[0u64].msg.contains("127.0.0.1:41234")
 
             let cpath: str = control_json_path(tmp_dir)
             let .Some(ctrl_text) = read_text_opt(cpath) else {

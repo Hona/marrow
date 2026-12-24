@@ -1458,16 +1458,26 @@ priv fn encode_control_json(
     body
 }
 
+/// Formats the warning logged when a requested loopback agent port cannot bind
+/// and the listener falls back to an OS-assigned ephemeral port.
+pub fn format_port_fallback_warning(requested_port: u32, bound_port: u32) -> str {
+    "requested agent port 127.0.0.1:${requested_port} was unavailable; bound to 127.0.0.1:${bound_port} instead"
+}
+
 priv fn finalize_started_server(
     game_dir: str,
     mc_ver: str,
     token: str,
     port: u32,
     pid_u64: u64,
+    port_hint: u32,
 ) -> AgentServer {
     let srv: AgentServer = new_offline(game_dir, mc_ver, token, port)
     srv.ready = true
     srv.pid = (pid_u64 & 0xFFFFFFFFu64).to_u32()
+    if port_hint != 0u32 && port != port_hint {
+        record_log(mut srv, 1u8, "agent", format_port_fallback_warning(port_hint, port), "")
+    }
     srv
 }
 
@@ -1492,8 +1502,9 @@ priv fn reset_server_stopped(mut srv: AgentServer) needs { std.sys.Fs } {
 }
 
 /// Generates a 256-bit CSPRNG bearer token, binds the loopback HTTP/1.1 listener on
-/// `127.0.0.1:port_hint` (falling back to an OS-assigned ephemeral port when `port_hint != 0`
-/// cannot bind), and atomically writes `<game_dir>/.marrow/control.json`.
+/// `127.0.0.1:port_hint` (falling back to an OS-assigned ephemeral port and recording a
+/// warning log when `port_hint != 0` cannot bind), and atomically writes
+/// `<game_dir>/.marrow/control.json`.
 ///
 /// Fails closed with `ready == false` if CSPRNG generation, socket binding, or writing
 /// `control.json` fails.
@@ -1525,7 +1536,7 @@ pub fn start_server(
         return new_offline(game_dir, mc_ver, "", 0u32)
     }
 
-    finalize_started_server(game_dir, mc_ver, token, port, pid_u64)
+    finalize_started_server(game_dir, mc_ver, token, port, pid_u64, port_hint)
 }
 
 /// Closes the loopback IPC listener (and all parked clients), removes `control.json`,

@@ -6756,6 +6756,17 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
 
     if (core.host_flags & wire.HOST_FLAG_AGENT) != 0u32 && core.game_dir.len() > 0u64 {
         core.agent = agent.start_server(core.game_dir, core.mc_ver_str, core.agent_port_hint)
+        if core.agent.ready && core.agent_port_hint != 0u32 && core.agent.port != core.agent_port_hint {
+            let routes: RingRoutes = ring_routes_from_frame(core.frame.bytes)
+            core.diag_ring_addr = routes.diag
+            let _d: bool = dual_ring_diag_push(
+                routes.diag,
+                DIAG_SEV_WARN,
+                DIAG_NO_MOD_SLOT,
+                "AGENT_PORT_FALLBACK",
+                agent.format_port_fallback_warning(core.agent_port_hint, core.agent.port),
+            )
+        }
     } else {
         core.agent = agent.new_offline(core.game_dir, core.mc_ver_str, "", 0u32)
     }

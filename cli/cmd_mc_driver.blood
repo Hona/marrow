@@ -48,7 +48,7 @@ pub const MC_DRIVER_DEFAULT_STACK_ARG: str = "-Xss8m"
 /// Grace window in milliseconds to wait for clean exit after sending `quit`.
 pub const MC_DRIVER_QUIT_WAIT_MS: u64 = 10_000u64
 
-priv const MC_DRIVER_USAGE: str = "usage: marrow mc-driver [--mc <26.4.1>] [--versions <list>] [--scenario <path>] [--prism <dir>] [--world <dir>] [--clot <path>] [--dll <path>] [--agent-jar <path>] [--mvmap <path>] [--mcpt <path>] [--shaderpacks <dir>] [--audio-wav <path>] [--java <path>] [--out-dir <dir>] [--width <u32>] [--height <u32>] [--timeout-sec <u32>] [--threshold <f64>] [--headless|--no-headless] [--update-snapshots] [--require-runtime] [--keep-gamedir] [--dry-run] [--json] [-h|--help]"
+priv const MC_DRIVER_USAGE: str = "usage: marrow mc-driver [--mc <26.4.1>] [--versions <list>] [--scenario <path>] [--prism <dir>] [--world <dir>] [--clot <path>] [--dll <path>] [--agent-jar <path>] [--agent-port <0..65535>] [--mvmap <path>] [--mcpt <path>] [--shaderpacks <dir>] [--audio-wav <path>] [--java <path>] [--out-dir <dir>] [--width <u32>] [--height <u32>] [--timeout-sec <u32>] [--threshold <f64>] [--headless|--no-headless] [--update-snapshots] [--require-runtime] [--keep-gamedir] [--dry-run] [--json] [-h|--help]"
 
 priv const MC_DRIVER_HTTP_TEXT_MAX: u64 = 2_097_152u64
 priv const MC_DRIVER_HTTP_SHOT_MAX: u64 = 16_777_216u64
@@ -76,6 +76,8 @@ pub struct McDriverOptions {
     pub agent_jar: str
     /// True when the caller explicitly passed `--agent-jar`.
     pub agent_jar_explicit: bool
+    /// Optional loopback agent HTTP port (`0..=65535`, `0` = ephemeral) passed via `-Dmarrow.agent.port=`.
+    pub agent_port: Option<u32>
     /// Optional version mapping table passed via `-Dmarrow.mvmap=`.
     pub mvmap_path: str
     /// Optional patch table passed via `-Dmarrow.mcpt=`.
@@ -247,6 +249,7 @@ pub fn mc_driver_default_options() -> McDriverOptions {
         dll_path: ""
         agent_jar: MC_DRIVER_DEFAULT_AGENT_JAR
         agent_jar_explicit: false
+        agent_port: .None
         mvmap_path: ""
         mcpt_path: ""
         shaderpacks_dir: ""
@@ -373,6 +376,9 @@ pub fn parse_mc_driver_args(args: [str]) -> Result<McDriverOptions, str> {
             md_reject_legacy_agent_jar(clean)?
             opts.agent_jar = move clean
             opts.agent_jar_explicit = true
+        } else if a == "--agent-port" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.agent_port = .Some(md_require_u32_range(v, 0u32, 65535u32, a)?)
         } else if a == "--mvmap" {
             let v: str = bab_next_arg(args, mut i, a)?
             opts.mvmap_path = md_require_file_path(v, a)?
@@ -527,6 +533,8 @@ pub struct McDriverJvmSpec {
     pub mvmap_path: str
     /// Optional `.mcpt` patch table path.
     pub mcpt_path: str
+    /// Optional loopback agent HTTP port (`0..=65535`) emitted as `-Dmarrow.agent.port=<n>`.
+    pub agent_port: Option<u32>
     /// True when `-Dmarrow.headless=true` should be included.
     pub headless: bool
 }
@@ -572,6 +580,9 @@ pub fn mc_driver_build_jvm_args(spec: McDriverJvmSpec) -> Vec<str> {
     }
     jvm.push("-Dmarrow.gamedir=${spec.game_dir}")
     jvm.push("-Dmarrow.agent=true")
+    if spec.agent_port is .Some(port) {
+        jvm.push("-Dmarrow.agent.port=${port}")
+    }
     jvm.push("-Dmarrow.mc=${spec.version}")
     if spec.mvmap_path.len() > 0u64 {
         jvm.push("-Dmarrow.mvmap=${spec.mvmap_path}")
@@ -1116,6 +1127,7 @@ pub fn mc_driver_resolve_launch_plan(
         clot_path: clot_path.clone()
         mvmap_path: mvmap_path.clone()
         mcpt_path: mcpt_path.clone()
+        agent_port: opts.agent_port
         headless: opts.headless
     })
 

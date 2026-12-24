@@ -27,6 +27,7 @@ test "cli_mc_driver_arg_parsing_and_rejection" {
             assert o.mc_versions[0u64] == "26.4.1"
             assert o.agent_jar == MC_DRIVER_DEFAULT_AGENT_JAR
             assert !o.agent_jar_explicit
+            assert o.agent_port is .None
             assert o.agent_jar.contains("marrow-agent-core.jar")
             assert !o.agent_jar.contains("marrow-agent.jar")
             assert o.headless
@@ -51,6 +52,7 @@ test "cli_mc_driver_arg_parsing_and_rejection" {
         "--clot", "tmp/pack.clot",
         "--dll", "tmp/marrow.dll",
         "--agent-jar", "host/build/marrow-agent-core.jar",
+        "--agent-port", "3870",
         "--mvmap", "tmp/custom.mvmap",
         "--mcpt", "tmp/custom.mcpt",
         "--shaderpacks", "tmp/shaders",
@@ -72,6 +74,7 @@ test "cli_mc_driver_arg_parsing_and_rejection" {
             assert o.dll_path == "tmp/marrow.dll"
             assert o.agent_jar == "host/build/marrow-agent-core.jar"
             assert o.agent_jar_explicit
+            assert o.agent_port == .Some(3870u32)
             assert o.mvmap_path == "tmp/custom.mvmap"
             assert o.mcpt_path == "tmp/custom.mcpt"
             assert o.shaderpacks_dir == "tmp/shaders"
@@ -136,6 +139,18 @@ test "cli_mc_driver_arg_parsing_and_rejection" {
     assert parse_mc_driver_args(["--height", "99999"]) is .Err(_)
     assert parse_mc_driver_args(["--threshold", "1.5"]) is .Err(_)
     assert parse_mc_driver_args(["--threshold", "-0.1"]) is .Err(_)
+    match parse_mc_driver_args(["--agent-port", "0"]) {
+        .Ok(o) => assert o.agent_port == .Some(0u32),
+        .Err(_) => assert false,
+    }
+    match parse_mc_driver_args(["--agent-port", "65535"]) {
+        .Ok(o) => assert o.agent_port == .Some(65535u32),
+        .Err(_) => assert false,
+    }
+    assert parse_mc_driver_args(["--agent-port"]) is .Err(_)
+    for bad_port in ["", "-1", "+80", "65536", "999999999999", "abc", "80a"] {
+        assert parse_mc_driver_args(["--agent-port", bad_port.clone()]) is .Err(_)
+    }
 }
 
 test "cli_mc_driver_defaults_options_audio_and_kill_cmd" {
@@ -204,6 +219,7 @@ test "cli_mc_driver_defaults_options_audio_and_kill_cmd" {
         clot_path: "tmp/pack.clot"
         mvmap_path: ""
         mcpt_path: ""
+        agent_port: .None
         headless: true
     })
     assert str_vec_contains(jvm26, "-Xss8m")
@@ -215,6 +231,7 @@ test "cli_mc_driver_defaults_options_audio_and_kill_cmd" {
     // Unobfuscated 26.4.1 does not require -Dmarrow.mvmap=.
     for tok in jvm26 {
         assert !tok.starts_with("-Dmarrow.mvmap=")
+        assert !tok.starts_with("-Dmarrow.agent.port=")
     }
     // Sibling bridge JAR uses manifest Boot-Class-Path, so no -Xbootclasspath/a:.
     assert !str_vec_contains(jvm26, "-Xbootclasspath/a:host/build/marrow-bridge-core.jar")
@@ -231,9 +248,11 @@ test "cli_mc_driver_defaults_options_audio_and_kill_cmd" {
         clot_path: ""
         mvmap_path: ""
         mcpt_path: ""
+        agent_port: .Some(3870u32)
         headless: false
     })
     assert str_vec_contains(jvm_custom, "-Xss8m")
+    assert str_vec_contains(jvm_custom, "-Dmarrow.agent.port=3870")
     assert str_vec_contains(jvm_custom, "-Xbootclasspath/a:other/marrow-bridge-core.jar")
     assert str_vec_contains(jvm_custom, "--enable-native-access=ALL-UNNAMED")
     assert str_vec_contains(jvm_custom, "-XstartOnFirstThread")
@@ -439,6 +458,17 @@ test "cli_mc_driver_help_dry_run_defer_and_strict_wiring" {
             let rc_ms: i32 = cmd_mc_driver(["--scenario", "nonexistent_scenario_xyz.json", "--dry-run"])
             let _ = tt_take_buf(cap)
             assert rc_ms == 2i32
+            // Invalid --agent-port exits 2 and emits a clean JSON error with --json.
+            let rc_bp: i32 = cmd_mc_driver(["--agent-port", "65536", "--json"])
+            let bp_out: str = tt_take_buf(cap)
+            assert rc_bp == 2i32
+            assert bp_out.contains("\"ok\":false")
+            assert bp_out.contains("--agent-port")
+            let rc_bp2: i32 = cmd_mc_driver(["--agent-port", "abc", "--json"])
+            let bp_out2: str = tt_take_buf(cap)
+            assert rc_bp2 == 2i32
+            assert bp_out2.contains("\"ok\":false")
+            assert bp_out2.contains("--agent-port")
         }
 
         // Verify Windows headless javaw.exe preference only activates when sibling javaw.exe exists in bin/.

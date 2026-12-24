@@ -6,6 +6,7 @@ import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PrintStream;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Array;
@@ -199,25 +200,132 @@ public final class HostCoreIntegrationTest {
         props.setProperty("marrow.bloodstream.pack", "0");
         props.setProperty("marrow.vessel.lazy_dfu", "true");
         props.setProperty("marrow.agent", "true");
+        props.setProperty("marrow.agent.port", "3870");
+        props.setProperty("marrow.agent.prot", "3871");
         props.setProperty("marrow.headless", "true");
         props.setProperty("marrow.world_dir", worldDir.toString());
         props.setProperty("marrow.untracked", "skip-me");
         props.setProperty("other.prop", "skip-me-too");
 
-        int sent = rt.forwardSystemProperties(props);
-        int expectedSent = backend.configs.containsKey("marrow_home") ? 9 : 8;
-        checkEq(expectedSent, sent, "forwarded config keys (game_dir + optional marrow_home + 7 marrow.*)");
+        PrintStream origErr = System.err;
+        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        int sent;
+        System.setErr(new PrintStream(errBuf, true, StandardCharsets.UTF_8));
+        try {
+            sent = rt.forwardSystemProperties(props);
+        } finally {
+            System.setErr(origErr);
+        }
+        String errText = errBuf.toString(StandardCharsets.UTF_8);
+        int expectedSent = backend.configs.containsKey("marrow_home") ? 10 : 9;
+        checkEq(expectedSent, sent, "forwarded config keys (game_dir + optional marrow_home + 8 marrow.*)");
         checkEq(gameDir.toAbsolutePath().toString(), backend.configs.get("game_dir"), "game_dir");
         checkEq("true", backend.configs.get("perf.enabled"), "perf.enabled");
         checkEq("false", backend.configs.get("perf.idle"), "perf.idle");
         checkEq("0", backend.configs.get("bloodstream.pack"), "bloodstream.pack");
         checkEq("true", backend.configs.get("vessel.lazy_dfu"), "vessel.lazy_dfu");
         checkEq("true", backend.configs.get("agent"), "agent");
+        checkEq("3870", backend.configs.get("agent_port"), "marrow.agent.port mapped to agent_port");
+        check(!backend.configs.containsKey("agent.port"), "agent.port not forwarded directly");
+        check(!backend.configs.containsKey("agent.prot"), "agent.prot typo not forwarded");
         checkEq("true", backend.configs.get("headless"), "headless");
         checkEq(worldDir.toString(), backend.configs.get("world_dir"), "world_dir");
         check(!backend.configs.containsKey("untracked"), "untracked not forwarded");
+        check(hasDiagCode(rt.diagnostics(), "IGNORED_PROPERTY"), "IGNORED_PROPERTY recorded");
+        check(errText.contains("[Marrow] WARN: IGNORED_PROPERTY:") && errText.contains("marrow.agent.prot"),
+            "stderr warns on marrow.agent.prot: " + errText);
+        check(errText.contains("marrow.untracked"), "stderr warns on marrow.untracked: " + errText);
+        check(!errText.contains("other.prop"), "stderr ignores non-marrow property: " + errText);
         checkEq(worldDir.toAbsolutePath(), rt.worldDir(), "runtime worldDir updated");
         rt.shutdown();
+
+        // Boundary valid agent ports: 0 (ephemeral), 65535, and trimmed whitespace.
+        String[][] validPorts = new String[][] { { "0", "0" }, { "65535", "65535" }, { " 4000 ", "4000" } };
+        for (int i = 0; i < validPorts.length; i++) {
+            MockBackend b = new MockBackend();
+            HostCoreRuntime r = new HostCoreRuntime(b, tmp.resolve("game-port-ok-" + i), HostAbi.MC_26_4_1, true, true, false);
+            Properties p = new Properties();
+            p.setProperty("marrow.agent.port", validPorts[i][0]);
+            r.forwardSystemProperties(p);
+            checkEq(validPorts[i][1], b.configs.get("agent_port"), "valid agent_port " + validPorts[i][0]);
+            check(!hasDiagCode(r.diagnostics(), "CONFIG_BAD_AGENT_PORT"), "no CONFIG_BAD_AGENT_PORT for " + validPorts[i][0]);
+            check(!hasDiagCode(r.diagnostics(), "IGNORED_PROPERTY"), "no IGNORED_PROPERTY for " + validPorts[i][0]);
+            r.shutdown();
+        }
+
+        // Invalid agent ports are rejected loudly and never forwarded.
+        String[] badPorts = new String[] { "", "   ", "-1", "+80", "65536", "999999999999", "abc", "80a" };
+        for (int i = 0; i < badPorts.length; i++) {
+            MockBackend b = new MockBackend();
+            HostCoreRuntime r = new HostCoreRuntime(b, tmp.resolve("game-port-bad-" + i), HostAbi.MC_26_4_1, true, true, false);
+            Properties p = new Properties();
+            p.setProperty("marrow.agent.port", badPorts[i]);
+            ByteArrayOutputStream badErr = new ByteArrayOutputStream();
+            System.setErr(new PrintStream(badErr, true, StandardCharsets.UTF_8));
+            try {
+                r.forwardSystemProperties(p);
+            } finally {
+                System.setErr(origErr);
+            }
+            String badText = badErr.toString(StandardCharsets.UTF_8);
+            check(!b.configs.containsKey("agent_port"), "invalid agent_port rejected: " + badPorts[i]);
+            check(!b.configs.containsKey("agent.port"), "invalid agent.port not forwarded: " + badPorts[i]);
+            check(hasDiagCode(r.diagnostics(), "CONFIG_BAD_AGENT_PORT"), "CONFIG_BAD_AGENT_PORT for " + badPorts[i]);
+            check(!hasDiagCode(r.diagnostics(), "IGNORED_PROPERTY"), "no IGNORED_PROPERTY for invalid port " + badPorts[i]);
+            check(badText.contains("[Marrow] ERROR: CONFIG_BAD_AGENT_PORT:"), "stderr error for " + badPorts[i]);
+            r.shutdown();
+        }
+
+        // Known host-only marrow.* properties must not emit IGNORED_PROPERTY warnings.
+        MockBackend hostOnlyBackend = new MockBackend();
+        HostCoreRuntime hostOnlyRt = new HostCoreRuntime(hostOnlyBackend, tmp.resolve("game-host-only"), HostAbi.MC_26_4_1, true, true, false);
+        Properties hostOnly = new Properties();
+        hostOnly.setProperty("marrow.abi.strict", "true");
+        hostOnly.setProperty("marrow.allowWorldDowngrade", "false");
+        hostOnly.setProperty("marrow.backend", "ffm");
+        hostOnly.setProperty("marrow.clot", "pack.clot");
+        hostOnly.setProperty("marrow.dll", "marrow.dll");
+        hostOnly.setProperty("marrow.gamedir", gameDir.toString());
+        hostOnly.setProperty("marrow.handshakeTimeoutTicks", "200");
+        hostOnly.setProperty("marrow.home", tmp.resolve("mh").toString());
+        hostOnly.setProperty("marrow.mc", "26.4.1");
+        hostOnly.setProperty("marrow.mcpt", "a.mcpt");
+        hostOnly.setProperty("marrow.metal", "false");
+        hostOnly.setProperty("marrow.mvmap", "a.mvmap");
+        hostOnly.setProperty("marrow.server", "false");
+        ByteArrayOutputStream hoErr = new ByteArrayOutputStream();
+        System.setErr(new PrintStream(hoErr, true, StandardCharsets.UTF_8));
+        try {
+            hostOnlyRt.forwardSystemProperties(hostOnly);
+        } finally {
+            System.setErr(origErr);
+        }
+        check(!hasDiagCode(hostOnlyRt.diagnostics(), "IGNORED_PROPERTY"), "known host-only props stay quiet");
+        check(!hoErr.toString(StandardCharsets.UTF_8).contains("[Marrow] WARN:"), "no stderr warn for known host-only props");
+        hostOnlyRt.shutdown();
+
+        // AGENT_PORT_FALLBACK pushed into the native diag ring is drained during init and echoed to stderr.
+        MockBackend fbBackend = new MockBackend();
+        HostCoreRuntime fbRt = new HostCoreRuntime(fbBackend, tmp.resolve("game-port-fb"), HostAbi.MC_26_4_1, true, true, false);
+        byte[] fbRec = HostCoreRuntime.encodeNativeDiagRecord(
+            HostDiagRing.Severity.WARN,
+            -1,
+            "AGENT_PORT_FALLBACK",
+            "requested agent port 127.0.0.1:3870 was unavailable; bound to 127.0.0.1:41234 instead"
+        );
+        check(fbRt.rings().diag.tryPush(fbRec), "push AGENT_PORT_FALLBACK diag");
+        ByteArrayOutputStream fbErr = new ByteArrayOutputStream();
+        System.setErr(new PrintStream(fbErr, true, StandardCharsets.UTF_8));
+        try {
+            check(fbRt.init(), "init drains AGENT_PORT_FALLBACK");
+        } finally {
+            System.setErr(origErr);
+        }
+        String fbText = fbErr.toString(StandardCharsets.UTF_8);
+        check(hasDiagCode(fbRt.diagnostics(), "AGENT_PORT_FALLBACK"), "AGENT_PORT_FALLBACK drained on init");
+        check(fbText.contains("[Marrow] WARN: AGENT_PORT_FALLBACK:") && fbText.contains("3870") && fbText.contains("41234"),
+            "AGENT_PORT_FALLBACK echoed to stderr: " + fbText);
+        fbRt.shutdown();
     }
 
     private static void testNativeDiagRing(Path tmp) {

@@ -1437,6 +1437,7 @@ public final class HostCoreRuntime {
             contentLoaded = false;
         }
         syncHooksMask();
+        drainNativeDiag();
         diagRing.info(
             "RUNTIME_INIT",
             "Initialized backend=" + backend.backendName()
@@ -1454,10 +1455,30 @@ public final class HostCoreRuntime {
         return true;
     }
 
+    private static final Set<String> KNOWN_HOST_ONLY_PROPERTIES = Set.of(
+        "marrow.abi.strict",
+        "marrow.allowWorldDowngrade",
+        "marrow.backend",
+        "marrow.clot",
+        "marrow.dll",
+        "marrow.gamedir",
+        "marrow.handshakeTimeoutTicks",
+        "marrow.home",
+        "marrow.mc",
+        "marrow.mcpt",
+        "marrow.metal",
+        "marrow.metal.dylib",
+        "marrow.mvmap",
+        "marrow.probe.headless",
+        "marrow.probe.terrainPending",
+        "marrow.server"
+    );
+
     /**
      * Forwards {@code game_dir} and Marrow JVM system properties ({@code marrow.perf.*},
      * {@code marrow.bloodstream.*}, {@code marrow.vessel.*}, {@code marrow.agent},
-     * {@code marrow.headless}, {@code marrow.world_dir}) to {@code backend.setConfig}.
+     * {@code marrow.agent.port} as {@code agent_port}, {@code marrow.headless},
+     * {@code marrow.world_dir}) to {@code backend.setConfig}.
      *
      * @return number of configuration entries forwarded to the backend.
      */
@@ -1479,6 +1500,35 @@ public final class HostCoreRuntime {
                 diagRing.warn("CONFIG_BAD_WORLD_DIR", "Invalid marrow.world_dir '" + wd + "': " + e.getMessage());
             }
         }
+        List<String> keys = new ArrayList<String>();
+        List<String> ignored = new ArrayList<String>();
+        for (String name : props.stringPropertyNames()) {
+            if (!name.startsWith("marrow.")) {
+                continue;
+            }
+            if (shouldForwardProperty(name)) {
+                keys.add(name);
+            } else if (!KNOWN_HOST_ONLY_PROPERTIES.contains(name)) {
+                ignored.add(name);
+            }
+        }
+        Collections.sort(ignored);
+        for (int i = 0; i < ignored.size(); i++) {
+            String propName = ignored.get(i);
+            String msg = "Ignoring unrecognized or blocked system property '" + propName + "'";
+            diagRing.warn("IGNORED_PROPERTY", msg);
+            System.err.println("[Marrow] WARN: IGNORED_PROPERTY: " + msg);
+        }
+        int validatedAgentPort = -1;
+        String rawAgentPort = props.getProperty("marrow.agent.port");
+        if (rawAgentPort != null) {
+            validatedAgentPort = parseAgentPort(rawAgentPort);
+            if (validatedAgentPort < 0) {
+                String msg = "Invalid marrow.agent.port '" + rawAgentPort + "': expected integer in 0..65535";
+                diagRing.error("CONFIG_BAD_AGENT_PORT", msg);
+                System.err.println("[Marrow] ERROR: CONFIG_BAD_AGENT_PORT: " + msg);
+            }
+        }
         if (!backend.isBound()) {
             return 0;
         }
@@ -1491,12 +1541,6 @@ public final class HostCoreRuntime {
         if (marrowHome != null && !marrowHome.isEmpty() && sendConfig(0L, "marrow_home", marrowHome)) {
             sent++;
         }
-        List<String> keys = new ArrayList<String>();
-        for (String name : props.stringPropertyNames()) {
-            if (shouldForwardProperty(name)) {
-                keys.add(name);
-            }
-        }
         Collections.sort(keys);
         for (int i = 0; i < keys.size(); i++) {
             String propName = keys.get(i);
@@ -1504,20 +1548,52 @@ public final class HostCoreRuntime {
             if (val == null) {
                 continue;
             }
-            String configKey = propName.substring("marrow.".length());
-            if (sendConfig(0L, configKey, val)) {
+            String configKey;
+            String configVal = val;
+            if ("marrow.agent.port".equals(propName)) {
+                if (validatedAgentPort < 0) {
+                    continue;
+                }
+                configKey = "agent_port";
+                configVal = Integer.toString(validatedAgentPort);
+            } else {
+                configKey = propName.substring("marrow.".length());
+            }
+            if (sendConfig(0L, configKey, configVal)) {
                 sent++;
             }
         }
         return sent;
     }
 
+    private static int parseAgentPort(String raw) {
+        String s = raw.trim();
+        if (s.isEmpty()) {
+            return -1;
+        }
+        int value = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1;
+            }
+            value = value * 10 + (c - '0');
+            if (value > 65535) {
+                return -1;
+            }
+        }
+        return value;
+    }
+
     private static boolean shouldForwardProperty(String name) {
         if (name == null || !name.startsWith("marrow.")) {
             return false;
         }
-        // Keep legacy top-level flags required by runtime/integration contract.
-        if ("marrow.agent".equals(name) || "marrow.headless".equals(name) || "marrow.world_dir".equals(name)) {
+        // Keep legacy top-level flags and explicit agent port required by runtime/integration contract.
+        if ("marrow.agent".equals(name)
+            || "marrow.agent.port".equals(name)
+            || "marrow.headless".equals(name)
+            || "marrow.world_dir".equals(name)) {
             return true;
         }
         int nsStart = "marrow.".length();
@@ -4431,6 +4507,9 @@ public final class HostCoreRuntime {
                         String code = new String(buf, NATIVE_DIAG_HEADER_BYTES, codeLen, StandardCharsets.UTF_8);
                         String msg = new String(buf, NATIVE_DIAG_HEADER_BYTES + codeLen, msgLen, StandardCharsets.UTF_8);
                         diagRing.record(sev, code, modSlot, msg);
+                        if (sev == HostDiagRing.Severity.WARN && "AGENT_PORT_FALLBACK".equals(code)) {
+                            System.err.println("[Marrow] WARN: " + code + ": " + msg);
+                        }
                         continue;
                     }
                 }

@@ -18,6 +18,8 @@ To test a HUD editor, focus it with the keyboard, type, then close it. The host 
 
 At startup the agent generates a fresh 256-bit Bearer token and writes the bound port to `<gameDir>/.marrow/control.json`. Any request missing the Bearer token, carrying an unexpected `Host` header, or sending a browser `Origin` or `Sec-Fetch-Site` header gets rejected with `403`.
 
+To request a fixed loopback port instead of an OS-assigned ephemeral port, pass `-Dmarrow.agent.port=<0..65535>` to the JVM (or `--agent-port <0..65535>` to `marrow mc-driver`, where `0` selects an ephemeral port). The listener always stays bound to `127.0.0.1`. If the requested port is busy, Marrow falls back to an ephemeral port, writes the actual port to `control.json`, and logs an `AGENT_PORT_FALLBACK` warning to `stderr`, `host_diag`, and `GET /logs`. Invalid port values are rejected with `CONFIG_BAD_AGENT_PORT` (or exit code `2` from `marrow mc-driver`), and unrecognized or blocked `marrow.*` system properties emit an `IGNORED_PROPERTY` warning.
+
 ## marrow drive verbs {#verbs}
 
 Under the hood, `marrow/bot` queues structured jobs onto a `BotController` and emits `VirtualInput` frames so your real OS cursor stays free.
