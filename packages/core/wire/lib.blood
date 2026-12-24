@@ -27,6 +27,169 @@ pub const MMET_FORMAT_VERSION: u32 = 1u32
 /// Fixed header byte size of an `MMET` v1 subtable (followed by `marrow_ver_len` UTF-8 bytes).
 pub const MMET_HEADER_BYTES: u64 = 48u64
 
+// ---------------------------------------------------------------------------
+// Additive network channel wire constants (MPS1 / MCS1 / MXR1)
+// Kept strictly outside `AbiSchema` so `ABI_SCHEMA_HASH` and `NET_ABI_VERSION`
+// remain unchanged. All multi-byte fields on the wire are little-endian.
+// ---------------------------------------------------------------------------
+
+/// Custom-payload channel identifier for `MPS1` pack synchronization.
+pub const NET_CHANNEL_PACK_SYNC: str = "marrow:pack_sync"
+/// Custom-payload channel identifier for `MCS1` server config overlay sync.
+pub const NET_CHANNEL_CFG_SYNC: str = "marrow:cfg_sync"
+/// Custom-payload channel identifier for `MXR1` port X-Ray telemetry sync.
+pub const NET_CHANNEL_XRAY: str = "marrow:xray"
+/// Maximum server-to-client custom-payload frame size in bytes (`1 MiB`).
+pub const NET_PAYLOAD_MAX_S2C_BYTES: u64 = 1048576u64
+/// Maximum client-to-server custom-payload frame size in bytes (`32,767 B`).
+pub const NET_PAYLOAD_MAX_C2S_BYTES: u64 = 32767u64
+
+/// Little-endian `"MPS1"` magic word for `marrow:pack_sync` frames.
+pub const MPS1_MAGIC: u32 = 0x3153_504Du32
+/// Protocol version for `marrow:pack_sync` (`MPS1`).
+pub const MPS1_PROTO_VER: u16 = 1u16
+/// Fixed header byte size of an `MPS1` frame (`magic:u32, proto_ver:u16, msg_type:u8, flags:u8`).
+pub const MPS1_HEADER_BYTES: u64 = 8u64
+/// `MPS1` S2C message type: server pack offer.
+pub const MPS1_MSG_OFFER: u8 = 1u8
+/// `MPS1` C2S message type: client hello and target capability flags.
+pub const MPS1_MSG_HELLO: u8 = 2u8
+/// `MPS1` C2S message type: client sync progress heartbeat.
+pub const MPS1_MSG_PROGRESS: u8 = 3u8
+/// `MPS1` C2S message type: client pack-swap ready confirmation.
+pub const MPS1_MSG_READY: u8 = 4u8
+/// `MPS1` C2S message type: client decline or sync failure reason.
+pub const MPS1_MSG_DECLINE: u8 = 5u8
+/// `MPS1` C2S message type: request next chunk of a `data_only` `.clot` entry.
+pub const MPS1_MSG_DATA_REQ: u8 = 6u8
+/// `MPS1` S2C message type: chunk payload of a `data_only` `.clot` entry.
+pub const MPS1_MSG_DATA_CHUNK: u8 = 7u8
+/// `MPS1` `HELLO.client_flags` bit 0: client supports `data_only` `.clot` entries.
+pub const MPS1_CLIENT_FLAG_DATA_ONLY: u32 = 1u32 << 0u32
+/// `MPS1` `HELLO.client_flags` bit 1: client opted in to local source-mod compilation.
+pub const MPS1_CLIENT_FLAG_ALLOW_SOURCE_MODS: u32 = 1u32 << 1u32
+/// `MPS1` `PROGRESS.phase`: awaiting user consent prompt.
+pub const MPS1_PHASE_PROMPT: u8 = 1u8
+/// `MPS1` `PROGRESS.phase`: resolving and planning manifest sync.
+pub const MPS1_PHASE_PLANNING: u8 = 2u8
+/// `MPS1` `PROGRESS.phase`: downloading missing layers or `data_only` chunks.
+pub const MPS1_PHASE_DOWNLOADING: u8 = 3u8
+/// `MPS1` `PROGRESS.phase`: verifying BLAKE3 digests and policy checks.
+pub const MPS1_PHASE_VERIFYING: u8 = 4u8
+/// `MPS1` `PROGRESS.phase`: swapping mounted `.clot`s and registries.
+pub const MPS1_PHASE_SWAPPING: u8 = 5u8
+/// `MPS1` `PROGRESS.phase`: reloading client resource packs.
+pub const MPS1_PHASE_RELOADING: u8 = 6u8
+/// `MPS1` `PROGRESS.phase`: compiling opt-in source mods.
+pub const MPS1_PHASE_COMPILING: u8 = 7u8
+/// `MPS1` `DECLINE.reason_code`: user cancelled the consent prompt.
+pub const MPS1_DECLINE_USER_CANCEL: u16 = 1u16
+/// `MPS1` `DECLINE.reason_code`: manifest or mod rejected by client security policy.
+pub const MPS1_DECLINE_POLICY_REJECT: u16 = 2u16
+/// `MPS1` `DECLINE.reason_code`: failed to fetch a required registry layer or chunk.
+pub const MPS1_DECLINE_FETCH_FAIL: u16 = 3u16
+/// `MPS1` `DECLINE.reason_code`: digest or archive verification failed.
+pub const MPS1_DECLINE_VERIFY_FAIL: u16 = 4u16
+/// `MPS1` `DECLINE.reason_code`: post-swap `registry_id_digest` mismatch.
+pub const MPS1_DECLINE_ID_MISMATCH: u16 = 5u16
+/// `MPS1` `DECLINE.reason_code`: process `cdylib` load budget exhausted (restart required).
+pub const MPS1_DECLINE_CDYLIB_BUDGET: u16 = 6u16
+/// `MPS1` `DECLINE.reason_code`: no `marrow` CLI binary available for sync.
+pub const MPS1_DECLINE_NO_CLI: u16 = 7u16
+/// `MPS1` `DECLINE.reason_code`: incompatible Minecraft, ABI, or SDK version.
+pub const MPS1_DECLINE_INCOMPATIBLE: u16 = 8u16
+/// `MPS1` `OFFER.manifest_json` schema version.
+pub const MPS1_MANIFEST_SCHEMA: u32 = 1u32
+/// Maximum UTF-8 byte length of `MPS1` `OFFER.manifest_json` (`256 KiB`).
+pub const MPS1_MAX_MANIFEST_JSON_BYTES: u64 = 262144u64
+/// Maximum UTF-8 byte length of `MPS1` `DECLINE.msg`.
+pub const MPS1_MAX_DECLINE_MSG_BYTES: u64 = 512u64
+/// Maximum number of entries allowed in `MPS1` `OFFER.manifest_json`.
+pub const MPS1_MAX_ENTRIES: u64 = 256u64
+/// Maximum payload byte length of a single `MPS1` `DATA_CHUNK` (`512 KiB`).
+pub const MPS1_MAX_DATA_CHUNK_BYTES: u64 = 524288u64
+/// Maximum total byte size of a single `data_only` `.clot` entry (`32 MiB`).
+pub const MPS1_MAX_DATA_ENTRY_BYTES: u64 = 33554432u64
+/// Maximum combined byte size of all `data_only` `.clot` entries in one offer (`64 MiB`).
+pub const MPS1_MAX_DATA_TOTAL_BYTES: u64 = 67108864u64
+/// Maximum byte size of a single registry-attested `.clot` layer (`128 MiB`).
+pub const MPS1_MAX_LAYER_BYTES: u64 = 134217728u64
+/// Maximum combined registry-attested download size in one offer (`512 MiB`).
+pub const MPS1_MAX_DOWNLOAD_TOTAL_BYTES: u64 = 536870912u64
+
+// `marrow:cfg_sync` constants use the `MCS1_CFG_` prefix so they do not collide
+// in `namespace wire` with `mcs1.blood`'s bulk chunk-column snapshot `MCS1_*`
+// constants (which share the `"MCS1"` FourCC on a separate channel/surface).
+/// Little-endian `"MCS1"` magic word for `marrow:cfg_sync` frames (distinct from `mcs1.blood` chunk snapshots).
+pub const MCS1_CFG_MAGIC: u32 = 0x3153_434Du32
+/// Protocol version for `marrow:cfg_sync` (`MCS1`).
+pub const MCS1_CFG_PROTO_VER: u16 = 1u16
+/// Fixed header byte size of a `marrow:cfg_sync` frame (`magic:u32, proto_ver:u16, msg_type:u8, flags:u8, gen:u32, set_count:u16, unset_count:u16`).
+pub const MCS1_CFG_HEADER_BYTES: u64 = 16u64
+/// `marrow:cfg_sync` S2C message type: full config overlay snapshot (during `CONFIGURATION`).
+pub const MCS1_CFG_MSG_SNAPSHOT: u8 = 1u8
+/// `marrow:cfg_sync` S2C message type: incremental config overlay delta (during `PLAY`).
+pub const MCS1_CFG_MSG_DELTA: u8 = 2u8
+/// `marrow:cfg_sync` header `flags` bit 0: fire `HOOK_CONFIG_RELOAD` after applying changes.
+pub const MCS1_CFG_FLAG_FIRE_RELOAD: u8 = 1u8 << 0u8
+/// Maximum byte size of a `marrow:cfg_sync` `SNAPSHOT` frame (`1 MiB`).
+pub const MCS1_CFG_MAX_SNAPSHOT_BYTES: u64 = 1048576u64
+/// Maximum byte size of a `marrow:cfg_sync` `DELTA` frame (`256 KiB`).
+pub const MCS1_CFG_MAX_DELTA_BYTES: u64 = 262144u64
+
+/// Little-endian `"MXR1"` magic word for `marrow:xray` frames.
+pub const MXR1_MAGIC: u32 = 0x3152_584Du32
+/// Protocol version for `marrow:xray` (`MXR1`).
+pub const MXR1_PROTO_VER: u16 = 1u16
+/// `MXR1` C2S message type: subscribe or unsubscribe to server X-Ray snapshots.
+pub const MXR1_MSG_SUBSCRIBE: u8 = 1u8
+/// `MXR1` S2C message type: bounded-radius port and edge telemetry snapshot.
+pub const MXR1_MSG_SNAPSHOT: u8 = 2u8
+/// `MXR1` S2C message type: subscription denied by server permission policy.
+pub const MXR1_MSG_DENIED: u8 = 3u8
+/// Exact byte size of an `MXR1` `SUBSCRIBE` frame.
+pub const MXR1_SUBSCRIBE_BYTES: u64 = 12u64
+/// Fixed header byte size of an `MXR1` `SNAPSHOT` frame.
+pub const MXR1_SNAPSHOT_HEADER_BYTES: u64 = 24u64
+/// Exact byte size of one `MXR1` `SNAPSHOT` port record.
+pub const MXR1_PORT_RECORD_BYTES: u64 = 32u64
+/// Exact byte size of one `MXR1` `SNAPSHOT` edge record.
+pub const MXR1_EDGE_RECORD_BYTES: u64 = 32u64
+/// Exact byte size of an `MXR1` `DENIED` frame.
+pub const MXR1_DENIED_BYTES: u64 = 8u64
+/// Maximum port records allowed in one `MXR1` `SNAPSHOT` frame.
+pub const MXR1_MAX_PORTS: u64 = 512u64
+/// Maximum edge records allowed in one `MXR1` `SNAPSHOT` frame.
+pub const MXR1_MAX_EDGES: u64 = 512u64
+/// Maximum total byte size of an `MXR1` `SNAPSHOT` frame (`24 + 512 * 32 + 512 * 32`).
+pub const MXR1_MAX_SNAPSHOT_BYTES: u64 = 32792u64
+/// Minimum X-Ray subscription radius in blocks.
+pub const MXR1_MIN_RADIUS: u16 = 8u16
+/// Maximum server-clamped X-Ray subscription radius in blocks.
+pub const MXR1_MAX_SERVER_RADIUS: u16 = 48u16
+/// Bitmask selecting all four standard `MXR1` domains (Item, Fluid, Energy, Chemical).
+pub const MXR1_DOMAIN_MASK_ALL: u16 = 0x000Fu16
+/// `MXR1` port/edge state: idle.
+pub const MXR1_STATE_IDLE: u8 = 0u8
+/// `MXR1` port/edge state: actively flowing.
+pub const MXR1_STATE_FLOWING: u8 = 1u8
+/// `MXR1` port/edge state: starved (extract attempted on empty port).
+pub const MXR1_STATE_STARVED: u8 = 2u8
+/// `MXR1` port/edge state: backstuffed (insert attempted on full port).
+pub const MXR1_STATE_BACKSTUFFED: u8 = 3u8
+/// `MXR1` port/edge state: owning mod is quarantined.
+pub const MXR1_STATE_QUARANTINED: u8 = 4u8
+/// `MXR1` port record `flags` bit 0: endpoint is a mirrored vanilla container.
+pub const MXR1_PORT_FLAG_VANILLA: u8 = 1u8 << 0u8
+/// `MXR1` port record `flags` bit shift for the 2-bit `access` field (bits `1..2`).
+pub const MXR1_PORT_FLAG_ACCESS_SHIFT: u8 = 1u8
+/// `MXR1` port record `flags` bitmask for the 2-bit `access` field (bits `1..2`).
+pub const MXR1_PORT_FLAG_ACCESS_MASK: u8 = 0x06u8
+/// Maximum `MXR1` port record `fill_permille` value (`0..=1000`).
+pub const MXR1_FILL_PERMILLE_MAX: u16 = 1000u16
+/// `MXR1` `DENIED.reason`: caller lacks required operator permission.
+pub const MXR1_DENIED_REQUIRES_OP: u8 = 1u8
+
 /// Wire ABI version returned by `marrow_abi_version` and `BMOD_OP_ABI_VER`.
 pub const ABI_VERSION: i32 = 1i32
 

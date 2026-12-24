@@ -17,6 +17,7 @@ import com.mojang.renderpearl.api.pipeline.UniformType;
 import com.mojang.renderpearl.util.ShaderCompileException;
 import java.util.Base64;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Precompiled Vulkan 1.0 SPIR-V built-in pipelines for {@link RenderpearlWorldBridge}.
@@ -771,11 +772,21 @@ public final class RenderpearlBuiltinPipelines {
             lookGradeFragSpv(), null, LOOK_GRADE_PUSH_BYTES, true);
     }
 
-    /** Compiles the 24-byte {@code RibbonVertex} VFX pipeline (ribbons, trails, beams, particles, decals). */
+    /** Compiles the 24-byte {@code RibbonVertex} VFX pipeline using reverse-Z {@link CompareOp#GREATER_THAN_OR_EQUAL}. */
     public static CompiledRenderPipeline compileVfx(
         GpuDevice device, String name, RenderPassLayout layout,
         BlendFunction blend, float depthBiasSlope, float depthBiasConst
     ) throws ShaderCompileException {
+        return compileVfx(
+            device, name, layout, blend, depthBiasSlope, depthBiasConst, CompareOp.GREATER_THAN_OR_EQUAL);
+    }
+
+    /** Compiles the 24-byte {@code RibbonVertex} VFX pipeline with an explicit depth {@link CompareOp} (depth write off, double-sided). */
+    public static CompiledRenderPipeline compileVfx(
+        GpuDevice device, String name, RenderPassLayout layout,
+        BlendFunction blend, float depthBiasSlope, float depthBiasConst, CompareOp depthCompare
+    ) throws ShaderCompileException {
+        Objects.requireNonNull(depthCompare, "depthCompare");
         try (SpvModule vs = RenderpearlWorldBridge.createSpvModule(
                  device, name + ".vert", Base64.getDecoder().decode(COLOR_VFX_VERT_B64), ShaderType.VERTEX, "main");
              SpvModule fs = RenderpearlWorldBridge.createSpvModule(
@@ -791,7 +802,7 @@ public final class RenderpearlBuiltinPipelines {
                 new CreateInfo.Uniform("u1", 0, 1, UniformType.COMBINED_IMAGE_SAMPLER, null)
             );
             DepthStencilState ds = new DepthStencilState(
-                CompareOp.GREATER_THAN_OR_EQUAL, false, depthBiasSlope, depthBiasConst);
+                depthCompare, false, depthBiasSlope, depthBiasConst);
             ColorTargetState ct = blend != null ? new ColorTargetState(blend) : ColorTargetState.DEFAULT;
             CreateInfo ci = new CreateInfo(
                 name, List.of(vs, fs), vbs, vas, unis, 0, ds,
@@ -799,6 +810,15 @@ public final class RenderpearlBuiltinPipelines {
             );
             return device.compilePipeline(ci).finishCompile();
         }
+    }
+
+    /** Compiles the 24-byte {@code RibbonVertex} depth-always X-Ray VFX pipeline ({@link CompareOp#ALWAYS_PASS}, depth write off, double-sided, {@link BlendFunction#TRANSLUCENT}). */
+    public static CompiledRenderPipeline compileVfxXray(
+        GpuDevice device, RenderPassLayout layout
+    ) throws ShaderCompileException {
+        return compileVfx(
+            device, "marrow:vfx_xray", layout,
+            BlendFunction.TRANSLUCENT, 0.0f, 0.0f, CompareOp.ALWAYS_PASS);
     }
 
     /** Compiles the 32-byte {@code Vertex32} opaque pipeline (no discard, depth write enabled, 4-bone skinning + 16 point lights). */

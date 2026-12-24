@@ -4275,3 +4275,145 @@ test "issue_338_mbf1_outlines_and_raycast_shapes" {
     assert raycast_shapes(wm, 0i32, 0.5f64, 65.5f64, 9.5f64, 0.0f64, 0.0f64, 1.0f64, 8.0f64, 4u32) is .None
     assert raycast_shapes(wm, 0i32, 0.5f64, 65.5f64, 9.5f64, 0.0f64, 0.0f64, 1.0f64, 8.0f64, 0x8000_0000u32) is .None
 }
+
+@budget(max_heap_allocs: 0)
+priv fn wmt_probe_ports_zero_alloc(arena: PortMirrorArena) -> (u64, u32, u32, i64, i64) {
+    let n: u64 = port_count(arena)
+    let occ: u32 = 0u32
+    let tot: u32 = 0u32
+    let cnt: i64 = 0i64
+    let cap: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        if port_at(arena, i) is .Some(d) {
+            let s: PortFillSummary = port_fill_summary(arena, i)
+            if s.total_slots != d.slot_count.to_u32() {
+                return (0u64, 0u32, 0u32, -1i64, -1i64)
+            }
+            occ += s.occupied_slots
+            tot += s.total_slots
+            cnt = port_sat_add_i64(cnt, s.total_count)
+            cap = port_sat_add_i64(cap, s.total_capacity)
+        } else {
+            return (0u64, 0u32, 0u32, -2i64, -2i64)
+        }
+        i += 1u64
+    }
+    if port_at(arena, n) is .Some(_) {
+        return (0u64, 0u32, 0u32, -3i64, -3i64)
+    }
+    let oob: PortFillSummary = port_fill_summary(arena, n)
+    if oob.occupied_slots != 0u32 || oob.total_slots != 0u32 || oob.total_count != 0i64 || oob.total_capacity != 0i64 {
+        return (0u64, 0u32, 0u32, -4i64, -4i64)
+    }
+    (n, occ, tot, cnt, cap)
+}
+
+test "port_at, port_fill_summary, clone_ports, and restore_ports round-trip cleanly" {
+    let arena: PortMirrorArena = PortMirrorArena.with_capacity(4u64, 16u64)
+    assert port_count(arena) == 0u64
+    assert port_at(arena, 0u64) is .None
+    let empty_sum: PortFillSummary = port_fill_summary(arena, 0u64)
+    assert empty_sum == PortFillSummary { occupied_slots: 0u32, total_slots: 0u32, total_count: 0i64, total_capacity: 0i64 }
+
+    // Empty clone preserves invariants.
+    let empty_clone: PortMirrorArena = clone_ports(arena)
+    assert port_count(empty_clone) == 0u64 && port_check_invariants(empty_clone)
+
+    // Populate three ports, including a mixed chest, a middle port to remove (fragmentation), and a saturating port.
+    let chest: [PortSlotDesc; 3] = [
+        port_slot_item(0u16, PORT_DIR_BOTH, 101u64, 16i64, 64i64, 0u32),
+        port_slot_item(1u16, PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+        port_slot_item(2u16, PORT_DIR_EXTRACT, 202u64, 48i64, 64i64, 7u32),
+    ]
+    let temp_slots: [PortSlotDesc; 2] = [
+        port_slot_item(0u16, PORT_DIR_BOTH, 303u64, 5i64, 16i64, 0u32),
+        port_slot_item(1u16, PORT_DIR_BOTH, 303u64, 5i64, 16i64, 0u32),
+    ]
+    let huge: [PortSlotDesc; 2] = [
+        port_slot_item(0u16, PORT_DIR_BOTH, 404u64, 9223372036854775800i64, 9223372036854775800i64, 0u32),
+        port_slot_item(1u16, PORT_DIR_BOTH, 405u64, 100i64, 100i64, 0u32),
+    ]
+    assert set_port(mut arena, 0i32, 1i32, 64i32, 2i32, FACE_NONE, 11u32, chest)
+    assert set_port(mut arena, 0i32, 5i32, 64i32, 2i32, FACE_UP, 12u32, temp_slots)
+    assert set_port(mut arena, -1i32, 9i32, 32i32, -4i32, FACE_NORTH, 13u32, huge)
+    assert remove_port(mut arena, 0i32, 5i32, 64i32, 2i32, FACE_UP)
+    assert port_check_invariants(arena)
+
+    let s0: PortFillSummary = port_fill_summary(arena, 0u64)
+    assert s0.occupied_slots == 2u32 && s0.total_slots == 3u32 && s0.total_count == 64i64 && s0.total_capacity == 192i64
+    let s1: PortFillSummary = port_fill_summary(arena, 1u64)
+    assert s1.occupied_slots == 2u32 && s1.total_slots == 2u32
+    assert s1.total_count == 9223372036854775807i64 && s1.total_capacity == 9223372036854775807i64
+
+    let probe: (u64, u32, u32, i64, i64) = wmt_probe_ports_zero_alloc(arena)
+    assert probe.0 == 2u64 && probe.1 == 4u32 && probe.2 == 5u32
+    assert probe.3 == 9223372036854775807i64 && probe.4 == 9223372036854775807i64
+
+    // Slot with resource_hash == 0 and positive amount is not treated as occupied.
+    let zero_hash_slot: PortSlotDesc = PortSlotDesc {
+        slot_index: 0u16,
+        kind: PORT_KIND_ITEM,
+        access: PORT_DIR_BOTH,
+        flags: 0u32,
+        resource_hash: 0u64,
+        amount: 12i64,
+        capacity: 64i64,
+        meta_id: 0u32,
+        generation: 0u32,
+    }
+    let zh: [PortSlotDesc; 1] = [zero_hash_slot]
+    assert set_port(mut arena, 1i32, 0i32, 10i32, 0i32, FACE_DOWN, 14u32, zh)
+    let s2: PortFillSummary = port_fill_summary(arena, 2u64)
+    assert s2.occupied_slots == 0u32 && s2.total_slots == 1u32 && s2.total_count == 0i64 && s2.total_capacity == 64i64
+
+    // Snapshot via clone_ports (including fragmented free span and non-zero next_gen).
+    let d0_before: PortDesc = port_at(arena, 0u64).get()?
+    let d1_before: PortDesc = port_at(arena, 1u64).get()?
+    let d2_before: PortDesc = port_at(arena, 2u64).get()?
+    let snap: PortMirrorArena = clone_ports(arena)
+    assert port_check_invariants(snap)
+    assert port_count(snap) == 3u64
+    assert port_at(snap, 0u64) == .Some(d0_before)
+    assert port_at(snap, 1u64) == .Some(d1_before)
+    assert port_at(snap, 2u64) == .Some(d2_before)
+
+    // Mutate live arena heavily; snapshot must stay completely isolated.
+    assert set_port_slot(mut arena, 0i32, 1i32, 64i32, 2i32, FACE_NONE, 0u16, port_slot_item(0u16, PORT_DIR_BOTH, 999u64, 1i64, 64i64, 0u32))
+    assert remove_port(mut arena, -1i32, 9i32, 32i32, -4i32, FACE_NORTH)
+    assert set_port(mut arena, 0i32, 77i32, 64i32, 77i32, FACE_EAST, 99u32, temp_slots)
+    assert port_count(snap) == 3u64
+    assert get_port_slot(snap, 0i32, 1i32, 64i32, 2i32, FACE_NONE, 0u16).get()?.resource_hash == 101u64
+    assert get_port(snap, 0i32, 77i32, 64i32, 77i32, FACE_EAST) is .None
+
+    // Restore twice to verify snap remains intact and reusable across rewinds.
+    restore_ports(mut arena, snap)
+    assert port_check_invariants(arena)
+    assert port_count(arena) == 3u64
+    assert port_at(arena, 0u64) == .Some(d0_before)
+    assert port_at(arena, 1u64) == .Some(d1_before)
+    assert port_at(arena, 2u64) == .Some(d2_before)
+    assert get_port_slot(arena, 0i32, 1i32, 64i32, 2i32, FACE_NONE, 2u16).get()?.meta_id == 7u32
+    assert get_port(arena, 0i32, 77i32, 64i32, 77i32, FACE_EAST) is .None
+
+    // Subsequent edits on restored arena work (including reusing free spans / growing) without touching snap.
+    let gen_before: u32 = d0_before.generation
+    assert set_port_slot(mut arena, 0i32, 1i32, 64i32, 2i32, FACE_NONE, 1u16, port_slot_item(1u16, PORT_DIR_BOTH, 555u64, 32i64, 64i64, 0u32))
+    assert get_port(arena, 0i32, 1i32, 64i32, 2i32, FACE_NONE).get()?.generation > gen_before
+    clear_ports_all(mut arena)
+    assert port_count(arena) == 0u64
+
+    restore_ports(mut arena, snap)
+    assert port_check_invariants(arena)
+    assert port_count(arena) == 3u64
+    assert port_fill_summary(arena, 0u64) == s0
+    assert get_port_slot(arena, 0i32, 1i32, 64i32, 2i32, FACE_NONE, 1u16).get()?.amount == 0i64
+
+    // Cloning an arena after removing all ports drops dead slots while keeping next_gen.
+    assert remove_port(mut arena, 0i32, 1i32, 64i32, 2i32, FACE_NONE)
+    assert remove_port(mut arena, -1i32, 9i32, 32i32, -4i32, FACE_NORTH)
+    assert remove_port(mut arena, 1i32, 0i32, 10i32, 0i32, FACE_DOWN)
+    let drained_clone: PortMirrorArena = clone_ports(arena)
+    assert port_count(drained_clone) == 0u64 && drained_clone.slots_used == 0u64 && drained_clone.dead_slots == 0u64
+    assert drained_clone.next_gen == arena.next_gen && port_check_invariants(drained_clone)
+}

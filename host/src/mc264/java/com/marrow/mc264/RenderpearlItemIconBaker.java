@@ -77,7 +77,7 @@ final class RenderpearlItemIconBaker implements AutoCloseable {
 
     /** Lazily allocates and registers the shared {@code HANDLE_TEX_UI_ITEM} atlas if absent. */
     GpuTexture ensureAtlas(GpuDevice device, CommandEncoder encoder, RenderpearlWorldBridge bridge) {
-        if (atlasTex == null) {
+        if (atlasTex == null || atlasTex.isClosed()) {
             atlasTex = device.createTexture(
                 "marrow_ui_item_atlas",
                 GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_RENDER_ATTACHMENT,
@@ -171,6 +171,34 @@ final class RenderpearlItemIconBaker implements AutoCloseable {
             RenderSystem.restoreProjectionMatrix();
         }
         return baked;
+    }
+
+    /**
+     * Clears queued icon bake requests and invalidates baked atlas contents without leaking GPU
+     * memory. Safe when the atlas has not been allocated yet.
+     *
+     * <p>When {@link RenderpearlWorldBridge#resetUserResources()} has already closed
+     * {@code HANDLE_TEX_UI_ITEM}, drops the stale reference so {@link #ensureAtlas} lazily
+     * allocates and clears a fresh atlas on next use. When called while the atlas is still open,
+     * clears it to transparent in place if a {@link GpuDevice} is active, or drops the reference
+     * otherwise so {@link #ensureAtlas} replaces and closes the old entry on next use.
+     */
+    void reset() {
+        pending.clear();
+        GpuTexture tex = this.atlasTex;
+        if (tex == null) {
+            return;
+        }
+        if (tex.isClosed()) {
+            this.atlasTex = null;
+            return;
+        }
+        GpuDevice device = RenderSystem.tryGetDevice();
+        if (device != null) {
+            device.createCommandEncoder().clearColorTexture(tex, CLEAR_TRANSPARENT);
+        } else {
+            this.atlasTex = null;
+        }
     }
 
     @Override

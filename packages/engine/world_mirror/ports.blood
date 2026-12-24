@@ -428,10 +428,160 @@ pub fn PortMirrorArena.with_capacity(port_cap: u64, slot_cap: u64) -> PortMirror
     }
 }
 
+/// Maximum signed 64-bit integer used for saturating `PortFillSummary` sums.
+priv const PORT_I64_MAX: i64 = 9223372036854775807i64
+
+/// Aggregated slot occupancy and quantity totals for one mirrored port.
+@derive(Copy, Eq)
+pub struct PortFillSummary {
+    /// Number of exposed slots holding a non-zero resource (`resource_hash != 0 && amount > 0`).
+    pub occupied_slots: u32
+    /// Total number of exposed slots on the port (`PortDesc.slot_count`).
+    pub total_slots: u32
+    /// Saturating sum of `amount` across all occupied slots.
+    pub total_count: i64
+    /// Saturating sum of positive `capacity` across all exposed slots.
+    pub total_capacity: i64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn port_sat_add_i64(acc: i64, delta: i64) -> i64 {
+    if delta <= 0i64 {
+        return acc
+    }
+    if delta > PORT_I64_MAX - acc {
+        PORT_I64_MAX
+    } else {
+        acc + delta
+    }
+}
+
 /// Returns the number of active ports in `arena`.
 @budget(max_heap_allocs: 0)
 pub fn port_count(arena: PortMirrorArena) -> u64 {
     arena.count
+}
+
+/// Returns the `PortDesc` header at dense index `idx` (`0..port_count(arena)`),
+/// or `.None` when `idx` is out of range.
+///
+/// Dense indices may shift when ports are removed (swap-remove).
+@budget(max_heap_allocs: 0)
+pub fn port_at(arena: PortMirrorArena, idx: u64) -> Option<PortDesc> {
+    if idx >= arena.count {
+        return .None
+    }
+    .Some(arena.ports[idx])
+}
+
+/// Computes the zero-allocation occupancy and saturating amount/capacity summary
+/// for the active port at dense index `idx` (`0..port_count(arena)`).
+/// Returns an all-zero `PortFillSummary` when `idx` is out of range.
+@budget(max_heap_allocs: 0)
+pub fn port_fill_summary(arena: PortMirrorArena, idx: u64) -> PortFillSummary {
+    if idx >= arena.count {
+        return PortFillSummary {
+            occupied_slots: 0u32,
+            total_slots: 0u32,
+            total_count: 0i64,
+            total_capacity: 0i64,
+        }
+    }
+    let d: PortDesc = arena.ports[idx]
+    let n: u64 = d.slot_count.to_u64()
+    let base: u64 = d.slot_offset.to_u64()
+    let occupied: u32 = 0u32
+    let total_count: i64 = 0i64
+    let total_capacity: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        let s: PortSlotDesc = arena.slots[base + i]
+        if s.resource_hash != 0u64 && s.amount > 0i64 {
+            occupied += 1u32
+            total_count = port_sat_add_i64(total_count, s.amount)
+        }
+        if s.capacity > 0i64 {
+            total_capacity = port_sat_add_i64(total_capacity, s.capacity)
+        }
+        i += 1u64
+    }
+    PortFillSummary {
+        occupied_slots: occupied,
+        total_slots: d.slot_count.to_u32(),
+        total_count: total_count,
+        total_capacity: total_capacity,
+    }
+}
+
+/// Returns an independent deep copy of `arena`, preserving all active ports,
+/// slot descriptors, dense order, slot offsets, free spans, and generation
+/// counters while trimming unused trailing capacity.
+pub fn clone_ports(arena: PortMirrorArena) -> PortMirrorArena {
+    if arena.count == 0u64 {
+        let empty: PortMirrorArena = PortMirrorArena.with_capacity(4u64, 16u64)
+        empty.next_gen = arena.next_gen
+        return empty
+    }
+    let pc: u64 = wm_clamp_u64(arena.count, 4u64, MAX_PORTS)
+    let sc: u64 = wm_clamp_u64(arena.slots_used, 16u64, MAX_TOTAL_PORT_SLOTS)
+    let ic: u64 = wm_next_pow2(pc * 2u64, 8u64, MAX_PORTS * 2u64)
+    let ports: Vec<PortDesc> = Vec.filled<PortDesc>(pc, empty_port_desc())
+    let span_caps: Vec<u16> = Vec.filled<u16>(pc, 0u16)
+    let index: Vec<PortIndexSlot> = Vec.filled<PortIndexSlot>(ic, empty_port_index_slot())
+    let mask: u64 = ic - 1u64
+    let i: u64 = 0u64
+    while i < arena.count {
+        let d: PortDesc = arena.ports[i]
+        ports[i] = d
+        span_caps[i] = arena.span_caps[i]
+        let idx: u64 = wm_hash5(d.dim, d.x, d.y, d.z, d.side) & mask
+        while index[idx].occupied != 0u8 {
+            idx = (idx + 1u64) & mask
+        }
+        index[idx] = PortIndexSlot {
+            dim: d.dim,
+            x: d.x,
+            y: d.y,
+            z: d.z,
+            side: d.side,
+            occupied: 1u8,
+            dense_idx: i.to_u32(),
+        }
+        i += 1u64
+    }
+    let slots: Vec<PortSlotDesc> = Vec.filled<PortSlotDesc>(sc, port_slot_empty())
+    let si: u64 = 0u64
+    while si < arena.slots_used {
+        slots[si] = arena.slots[si]
+        si += 1u64
+    }
+    let free_spans: Vec<FreeSlotSpan> = Vec.filled<FreeSlotSpan>(pc, empty_free_span())
+    let keep_free: u64 = if arena.free_span_len < pc { arena.free_span_len } else { pc }
+    let fi: u64 = 0u64
+    while fi < keep_free {
+        free_spans[fi] = arena.free_spans[fi]
+        fi += 1u64
+    }
+    PortMirrorArena {
+        ports: move ports,
+        span_caps: move span_caps,
+        count: arena.count,
+        slots: move slots,
+        slots_used: arena.slots_used,
+        dead_slots: arena.dead_slots,
+        free_spans: move free_spans,
+        free_span_len: keep_free,
+        index: move index,
+        index_mask: mask,
+        next_gen: arena.next_gen,
+    }
+}
+
+/// Replaces `dst` with an independent deep copy of `src`, leaving `src` intact
+/// for repeated snapshot restores.
+pub fn restore_ports(mut dst: PortMirrorArena, src: PortMirrorArena) {
+    let copied: PortMirrorArena = clone_ports(src)
+    let _old: PortMirrorArena = std.mem.replace<PortMirrorArena>(mut dst, move copied)
 }
 
 priv fn port_valid_side(side: u8) -> bool {
