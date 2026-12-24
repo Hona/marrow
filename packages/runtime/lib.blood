@@ -169,6 +169,7 @@ priv fn write_terrain_draw_pass_mask(mut core: RuntimeCore, frame_addr: u64, mas
 
 // Removes Gpu custom texture records, IDs, and their mesh bindings while preserving unrelated textures.
 priv fn rt_clear_bridge_custom_textures(mut b: HostBridge) {
+    b.mrhi_tex_flags.clear()
     if b.sim.custom_tex_ids.len() == 0u64 {
         return
     }

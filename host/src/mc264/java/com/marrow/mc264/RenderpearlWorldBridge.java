@@ -107,6 +107,10 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final long HANDLE_PIPE_LOOK_GRADE = 0x4000_0005L;
     /** Matches {@code rhi.MRHI_HANDLE_TEX_UI_SPRITE} (2x2 tiled 2048x2048 custom 2D sprite mega-atlas). */
     public static final long HANDLE_TEX_UI_SPRITE = 0x4000_0006L;
+    /** Matches {@code rhi.MRHI_HANDLE_SAMPLER_NEAREST_REPEAT} (repeating nearest filtering). */
+    public static final long HANDLE_SAMPLER_NEAREST_REPEAT = 0x4000_0007L;
+    /** Matches {@code rhi.MRHI_HANDLE_SAMPLER_LINEAR_REPEAT} (repeating linear filtering). */
+    public static final long HANDLE_SAMPLER_LINEAR_REPEAT = 0x4000_0008L;
     /** Matches {@code rhi.MRHI_FIRST_USER_HANDLE}. */
     public static final long FIRST_USER_HANDLE = 16L;
     /** Matches {@code rhi.MRHI_FRAME_UBO_BYTES}. */
@@ -204,6 +208,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private boolean activeIsUi;
     private GpuSampler nearestSampler;
     private GpuSampler linearSampler;
+    private GpuSampler nearestRepeatSampler;
+    private GpuSampler linearRepeatSampler;
     private GpuTexture whiteTex;
     private GpuTextureView whiteTexView;
     private GpuTexture sceneCopyTex;
@@ -336,14 +342,21 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         return prevV != null || prevT != null;
     }
 
+    private static boolean isBuiltinRepeatSampler(long handle) {
+        return handle == HANDLE_SAMPLER_NEAREST_REPEAT || handle == HANDLE_SAMPLER_LINEAR_REPEAT;
+    }
+
     public void registerSampler(long handle, GpuSampler sampler) {
         requireUserHandle(handle);
+        if (isBuiltinRepeatSampler(handle)) {
+            throw new IllegalArgumentException("Handle is a built-in MRHI sampler: " + handle);
+        }
         GpuSampler prev = samplers.put(handle, Objects.requireNonNull(sampler, "sampler"));
         if (prev != null && prev != sampler) prev.close();
     }
 
     public boolean destroySampler(long handle) {
-        if (Long.compareUnsigned(handle, FIRST_USER_HANDLE) < 0) return false;
+        if (Long.compareUnsigned(handle, FIRST_USER_HANDLE) < 0 || isBuiltinRepeatSampler(handle)) return false;
         GpuSampler prev = samplers.remove(handle);
         if (prev == null) return false;
         prev.close();
@@ -1006,6 +1019,18 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 FilterMode.LINEAR, FilterMode.LINEAR, 1, OptionalDouble.empty()
             );
         }
+        if (nearestRepeatSampler == null) {
+            nearestRepeatSampler = device.createSampler(
+                AddressMode.REPEAT, AddressMode.REPEAT,
+                FilterMode.NEAREST, FilterMode.NEAREST, 1, OptionalDouble.empty()
+            );
+        }
+        if (linearRepeatSampler == null) {
+            linearRepeatSampler = device.createSampler(
+                AddressMode.REPEAT, AddressMode.REPEAT,
+                FilterMode.LINEAR, FilterMode.LINEAR, 1, OptionalDouble.empty()
+            );
+        }
     }
 
     private void ensurePipelineFormats(GpuTextureView color, GpuTextureView depth) {
@@ -1121,6 +1146,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public GpuSampler sampler(long handle) {
         if (handle == HANDLE_SAMPLER_NEAREST) return nearestSampler;
         if (handle == HANDLE_SAMPLER_LINEAR) return linearSampler;
+        if (handle == HANDLE_SAMPLER_NEAREST_REPEAT) return nearestRepeatSampler;
+        if (handle == HANDLE_SAMPLER_LINEAR_REPEAT) return linearRepeatSampler;
         return samplers.get(handle);
     }
 
@@ -1247,6 +1274,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (whiteTex != null) { whiteTex.close(); whiteTex = null; }
         if (nearestSampler != null) { nearestSampler.close(); nearestSampler = null; }
         if (linearSampler != null) { linearSampler.close(); linearSampler = null; }
+        if (nearestRepeatSampler != null) { nearestRepeatSampler.close(); nearestRepeatSampler = null; }
+        if (linearRepeatSampler != null) { linearRepeatSampler.close(); linearRepeatSampler = null; }
         worldRingAdvancedThisFrame = false;
         layoutCache.clear();
     }

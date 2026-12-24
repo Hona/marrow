@@ -85,6 +85,10 @@ pub const MRHI_HANDLE_TEX_UI_ITEM: u32 = 0x4000_0004u32
 pub const MRHI_HANDLE_PIPE_LOOK_GRADE: u64 = 0x4000_0005u64
 /// Well-known `MRHI` texture handle for the 2x2 tiled `2048x2048` UI custom 2D sprite mega-atlas.
 pub const MRHI_HANDLE_TEX_UI_SPRITE: u32 = 0x4000_0006u32
+/// Built-in `MRHI` sampler handle for repeating nearest filtering (`TEX_FLAG_REPEAT`).
+pub const MRHI_HANDLE_SAMPLER_NEAREST_REPEAT: u64 = 0x4000_0007u64
+/// Built-in `MRHI` sampler handle for repeating linear filtering (`TEX_FLAG_LINEAR | TEX_FLAG_REPEAT`).
+pub const MRHI_HANDLE_SAMPLER_LINEAR_REPEAT: u64 = 0x4000_0008u64
 /// Push-constant byte size for `MRHI_HANDLE_PIPE_LOOK_GRADE` (two `vec4`s, 8 Look parameters).
 pub const MRHI_LOOK_GRADE_PUSH_BYTES: u64 = 32u64
 /// Disjoint user-handle namespace prefix for uploaded `Vertex32` mesh vertex buffers (`prefix | mesh_id`).

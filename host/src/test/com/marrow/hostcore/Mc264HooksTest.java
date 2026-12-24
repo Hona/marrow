@@ -1274,6 +1274,142 @@ public final class Mc264HooksTest {
         expectIae(() -> Msh2ShapeReader.merge(Msh2ShapeReader.empty(), hi, 1), "merge block_idx overflow");
     }
 
+    private static void testRenderpearlWorldBridgeSamplers(Path bridgeClass) throws Exception {
+        check(Files.isRegularFile(bridgeClass), "RenderpearlWorldBridge.class compiled alongside Mc264Adapter");
+        ClassModel bm = ClassFile.of().parse(Files.readAllBytes(bridgeClass));
+        String owner = "com/marrow/mc264/RenderpearlWorldBridge";
+        String addrOwner = "com/mojang/renderpearl/api/textures/AddressMode";
+        String filtOwner = "com/mojang/renderpearl/api/textures/FilterMode";
+
+        Map<String, Long> handles = new HashMap<>();
+        Map<Long, String> seenValues = new HashMap<>();
+        for (FieldModel fm : bm.fields()) {
+            String name = fm.fieldName().stringValue();
+            if (!name.startsWith("HANDLE_")) {
+                continue;
+            }
+            ConstantValueAttribute cv = fm.findAttribute(Attributes.constantValue()).orElse(null);
+            if (cv != null && cv.constant().constantValue() instanceof Long lv) {
+                handles.put(name, lv);
+                String prev = seenValues.put(lv, name);
+                check(prev == null, "RenderpearlWorldBridge handle collision between " + prev + " and " + name + ": " + lv);
+            }
+        }
+        check(Long.valueOf(4L).equals(handles.get("HANDLE_SAMPLER_NEAREST")), "HANDLE_SAMPLER_NEAREST == 4");
+        check(Long.valueOf(5L).equals(handles.get("HANDLE_SAMPLER_LINEAR")), "HANDLE_SAMPLER_LINEAR == 5");
+        check(Long.valueOf(0x4000_0007L).equals(handles.get("HANDLE_SAMPLER_NEAREST_REPEAT")),
+            "HANDLE_SAMPLER_NEAREST_REPEAT == 0x4000_0007");
+        check(Long.valueOf(0x4000_0008L).equals(handles.get("HANDLE_SAMPLER_LINEAR_REPEAT")),
+            "HANDLE_SAMPLER_LINEAR_REPEAT == 0x4000_0008");
+
+        Set<String> samplerFields = Set.of(
+            "nearestSampler", "linearSampler", "nearestRepeatSampler", "linearRepeatSampler");
+        Map<String, String> created = new HashMap<>();
+        Map<Long, String> dispatched = new HashMap<>();
+        Set<String> closedFields = new java.util.HashSet<>();
+        Set<String> clearedFields = new java.util.HashSet<>();
+        boolean regGuarded = false;
+        boolean destroyGuarded = false;
+
+        for (java.lang.classfile.MethodModel mm : bm.methods()) {
+            if (mm.code().isEmpty()) {
+                continue;
+            }
+            String mname = mm.methodName().stringValue();
+            if ("ensureBuiltins".equals(mname)) {
+                List<String> enums = new ArrayList<>();
+                String pendingSpec = null;
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.FieldInstruction fi) {
+                        String fo = fi.owner().asInternalName();
+                        String fn = fi.name().stringValue();
+                        if (fi.opcode() == java.lang.classfile.Opcode.GETSTATIC
+                            && (addrOwner.equals(fo) || filtOwner.equals(fo))) {
+                            enums.add(fn);
+                        } else if (fi.opcode() == java.lang.classfile.Opcode.PUTFIELD
+                            && owner.equals(fo) && pendingSpec != null) {
+                            created.put(fn, pendingSpec);
+                            pendingSpec = null;
+                        }
+                    } else if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                        && "createSampler".equals(ii.name().stringValue())) {
+                        check(enums.size() >= 4, "createSampler preceded by 4 AddressMode/FilterMode constants");
+                        int sz = enums.size();
+                        pendingSpec = String.join(",", enums.subList(sz - 4, sz));
+                        enums.clear();
+                    }
+                }
+            } else if ("sampler".equals(mname)) {
+                Long lastConst = null;
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.ConstantInstruction ci
+                        && ci.constantValue() instanceof Long lv) {
+                        lastConst = lv;
+                    } else if (ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                        && fi.opcode() == java.lang.classfile.Opcode.GETFIELD
+                        && owner.equals(fi.owner().asInternalName())
+                        && samplerFields.contains(fi.name().stringValue())
+                        && lastConst != null) {
+                        dispatched.put(lastConst, fi.name().stringValue());
+                        lastConst = null;
+                    }
+                }
+            } else if ("close".equals(mname)) {
+                String lastField = null;
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                        && owner.equals(fi.owner().asInternalName())
+                        && samplerFields.contains(fi.name().stringValue())) {
+                        if (fi.opcode() == java.lang.classfile.Opcode.GETFIELD) {
+                            lastField = fi.name().stringValue();
+                        } else if (fi.opcode() == java.lang.classfile.Opcode.PUTFIELD) {
+                            clearedFields.add(fi.name().stringValue());
+                            lastField = null;
+                        }
+                    } else if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                        && "close".equals(ii.name().stringValue())
+                        && "com/mojang/renderpearl/api/textures/GpuSampler".equals(ii.owner().asInternalName())
+                        && lastField != null) {
+                        closedFields.add(lastField);
+                        lastField = null;
+                    }
+                }
+            } else if ("registerSampler".equals(mname) || "destroySampler".equals(mname)) {
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                        && owner.equals(ii.owner().asInternalName())
+                        && "isBuiltinRepeatSampler".equals(ii.name().stringValue())) {
+                        if ("registerSampler".equals(mname)) {
+                            regGuarded = true;
+                        } else {
+                            destroyGuarded = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        check("CLAMP_TO_EDGE,CLAMP_TO_EDGE,NEAREST,NEAREST".equals(created.get("nearestSampler")),
+            "nearestSampler is clamp + nearest: " + created);
+        check("CLAMP_TO_EDGE,CLAMP_TO_EDGE,LINEAR,LINEAR".equals(created.get("linearSampler")),
+            "linearSampler is clamp + linear: " + created);
+        check("REPEAT,REPEAT,NEAREST,NEAREST".equals(created.get("nearestRepeatSampler")),
+            "nearestRepeatSampler is repeat + nearest: " + created);
+        check("REPEAT,REPEAT,LINEAR,LINEAR".equals(created.get("linearRepeatSampler")),
+            "linearRepeatSampler is repeat + linear: " + created);
+
+        check("nearestSampler".equals(dispatched.get(4L)), "sampler(4) -> nearestSampler");
+        check("linearSampler".equals(dispatched.get(5L)), "sampler(5) -> linearSampler");
+        check("nearestRepeatSampler".equals(dispatched.get(0x4000_0007L)),
+            "sampler(0x4000_0007) -> nearestRepeatSampler");
+        check("linearRepeatSampler".equals(dispatched.get(0x4000_0008L)),
+            "sampler(0x4000_0008) -> linearRepeatSampler");
+
+        check(closedFields.equals(samplerFields), "close() closes all 4 built-in samplers: " + closedFields);
+        check(clearedFields.equals(samplerFields), "close() clears all 4 built-in sampler fields: " + clearedFields);
+        check(regGuarded && destroyGuarded, "registerSampler and destroySampler guard built-in repeat samplers");
+    }
+
     private static void testMc264AdapterRegistrationContract(Path adapterClass, ClassModel am) throws Exception {
         // #170: onRegisterEntityRenderers must not use a deduplicated invokedynamic method reference.
         boolean foundOnReg = false;
@@ -2542,6 +2678,7 @@ public final class Mc264HooksTest {
                 }
             }
             testMc264AdapterRegistrationContract(adapterClass, am);
+            testRenderpearlWorldBridgeSamplers(adapterClass.resolveSibling("RenderpearlWorldBridge.class"));
         }
         testHostWiringMatchesSchema(adapterClass);
         int sdlVerified = testHeadlessSdl3RealJar(jarPath);

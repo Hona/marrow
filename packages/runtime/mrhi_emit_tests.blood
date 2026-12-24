@@ -518,3 +518,335 @@ test "mrhi_append_beams scales BEAM_PIXEL_WIDTH to pixels instead of world block
     let w_world: f32 = std.f32.abs(wy1 - wy0)
     assert w_world > 0.19f32 && w_world < 0.21f32
 }
+
+priv fn mrhi_test_unit_instance() -> marrow.MeshInstance {
+    marrow.MeshInstance {
+        rel_pos_sx: [0.0f32, 0.0f32, -2.0f32, 1.0f32],
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale_yz: [1.0f32, 1.0f32],
+        uv_rect: [0u16, 0u16, 65535u16, 65535u16],
+        rgba_le: 0xFFFF_FFFFu32,
+        light_mat: [15u8, 15u8, 0u8, 0u8],
+        meta: [0u16, 0u16, 0u16, 0u16],
+    }
+}
+
+priv fn mrhi_test_collect_slot1_tex_binds(buf: [u8], n: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let cur: u64 = rhi.MRHI_HEADER_BYTES
+    while cur < n {
+        let op: u16 = wire.get_u16_le(buf, cur)
+        let plen: u64 = wire.get_u32_le(buf, cur + 4u64).to_u64()
+        if op == rhi.CMD_SET_UNIFORM_TEXTURE && wire.get_u32_le(buf, cur + 8u64) == 1u32 {
+            let vh: u64 = wire.get_u64_le(buf, cur + 16u64)
+            let sh: u64 = wire.get_u64_le(buf, cur + 24u64)
+            out.push((vh, sh))
+        }
+        cur += ((8u64 + plen + 7u64) / 8u64) * 8u64
+    }
+    out
+}
+
+priv fn mrhi_test_tex_h(tex_id: u32) -> u64 {
+    (rhi.MRHI_NS_TEXTURE | (tex_id & 0x0FFF_FFFFu32)).to_u64()
+}
+
+priv fn mrhi_test_drain_submit_binds(cc: u64, mut destroyed_tex: Vec<u32>) -> Vec<(u64, u64)> needs { sys.SysC } {
+    let out: Vec<u8> = Vec.filled<u8>(16384u64, 0u8)
+    let binds: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let submits: u32 = 0u32
+    while dual_ring_cmd_pop(cc, mut out) is .Some((op, fl, len)) {
+        if op == wire.CMD_MRHI_RESOURCE && len >= 8u32 && wire.get_u32_le(out, 0u64) == MRHI_RES_DESTROY_TEXTURE {
+            destroyed_tex.push(wire.get_u32_le(out, 4u64))
+        } else if op == wire.CMD_MRHI_SUBMIT && fl == 0u16 {
+            submits += 1u32
+            binds = mrhi_test_collect_slot1_tex_binds(out.view_of(), len.to_u64())
+        }
+    }
+    assert submits == 1u32
+    binds
+}
+
+test "mrhi world stream selects sampler from TEX_FLAG_LINEAR and TEX_FLAG_REPEAT for meshes and vfx" {
+    assert mrhi_sampler_for_flags(marrow.TEX_FLAG_NEAREST) == rhi.MRHI_HANDLE_SAMPLER_NEAREST
+    assert mrhi_sampler_for_flags(marrow.TEX_FLAG_LINEAR) == rhi.MRHI_HANDLE_SAMPLER_LINEAR
+    assert mrhi_sampler_for_flags(marrow.TEX_FLAG_REPEAT) == rhi.MRHI_HANDLE_SAMPLER_NEAREST_REPEAT
+    assert mrhi_sampler_for_flags(marrow.TEX_FLAG_LINEAR | marrow.TEX_FLAG_REPEAT) == rhi.MRHI_HANDLE_SAMPLER_LINEAR_REPEAT
+    assert mrhi_sampler_for_flags(0xFFFF_FFFCu32) == rhi.MRHI_HANDLE_SAMPLER_NEAREST
+    assert mrhi_sampler_for_flags(marrow.TEX_FLAG_LINEAR | 0xFFFF_FFFCu32) == rhi.MRHI_HANDLE_SAMPLER_LINEAR
+
+    let tex_flags: Map<u32, u32> = Map.new<u32, u32>()
+    // Handle 0 is the built-in 1x1 white texture and must always stay nearest-clamp.
+    let _ = tex_flags.insert(0u32, marrow.TEX_FLAG_LINEAR | marrow.TEX_FLAG_REPEAT)
+    let _ = tex_flags.insert(1u32, marrow.TEX_FLAG_NEAREST)
+    let _ = tex_flags.insert(2u32, marrow.TEX_FLAG_LINEAR)
+    let _ = tex_flags.insert(3u32, marrow.TEX_FLAG_REPEAT)
+    let _ = tex_flags.insert(4u32, marrow.TEX_FLAG_LINEAR | marrow.TEX_FLAG_REPEAT)
+
+    let mesh_indices: Map<u32, u32> = Map.new<u32, u32>()
+    let mesh_draws: Vec<marrow.MeshDrawCall> = Vec.new<marrow.MeshDrawCall>()
+    let mi: u32 = 1u32
+    while mi <= 7u32 {
+        let _ = mesh_indices.insert(mi, 3u32)
+        let insts: Vec<marrow.MeshInstance> = Vec.new<marrow.MeshInstance>()
+        insts.push(mrhi_test_unit_instance())
+        mesh_draws.push(marrow.MeshDrawCall { mesh_id: mi, instances: move insts })
+        mi += 1u32
+    }
+    let mesh_textures: [marrow.MeshTexBind; 6] = [
+        marrow.MeshTexBind { mesh_id: 1u32, tex_id: 1u32 },
+        marrow.MeshTexBind { mesh_id: 2u32, tex_id: 2u32 },
+        marrow.MeshTexBind { mesh_id: 3u32, tex_id: 3u32 },
+        marrow.MeshTexBind { mesh_id: 4u32, tex_id: 4u32 },
+        // mesh 5 intentionally omitted (unbound)
+        marrow.MeshTexBind { mesh_id: 6u32, tex_id: 0u32 },
+        marrow.MeshTexBind { mesh_id: 7u32, tex_id: 99u32 },
+    ]
+
+    let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let verts: [u8; 72] = [0u8; 72]
+    let vfx_tids: [u32; 6] = [1u32, 2u32, 3u32, 4u32, 0u32, 99u32]
+    let vi: u64 = 0u64
+    while vi < vfx_tids.len() {
+        assert marrow.SimGpuVfxState.push_vfx(mut vfx, marrow.GPU_MAT_VFX_ALPHA, vfx_tids[vi], verts, [0u32, 1u32, 2u32])
+        vi += 1u64
+    }
+
+    let no_bones: Vec<marrow.BoneUpload> = Vec.new<marrow.BoneUpload>()
+    let buf: Vec<u8> = Vec.filled<u8>(16384u64, 0u8)
+    let n: u64 = build_mrhi_world_stream(
+        vfx, no_bones.view_of(), mesh_draws.view_of(), mesh_indices, mesh_textures, tex_flags, 1280u32, 720u32, mut buf,
+    )
+    assert n > rhi.MRHI_HEADER_BYTES && (n & 7u64) == 0u64
+
+    let binds: Vec<(u64, u64)> = mrhi_test_collect_slot1_tex_binds(buf.view_of(), n)
+    assert binds.len() == 13u64
+    // 7 mesh_draw_instanced bindings.
+    assert binds[0u64] == (mrhi_test_tex_h(1u32), rhi.MRHI_HANDLE_SAMPLER_NEAREST)
+    assert binds[1u64] == (mrhi_test_tex_h(2u32), rhi.MRHI_HANDLE_SAMPLER_LINEAR)
+    assert binds[2u64] == (mrhi_test_tex_h(3u32), rhi.MRHI_HANDLE_SAMPLER_NEAREST_REPEAT)
+    assert binds[3u64] == (mrhi_test_tex_h(4u32), rhi.MRHI_HANDLE_SAMPLER_LINEAR_REPEAT)
+    assert binds[4u64] == (rhi.MRHI_HANDLE_TEX_WHITE, rhi.MRHI_HANDLE_SAMPLER_NEAREST)
+    assert binds[5u64] == (rhi.MRHI_HANDLE_TEX_WHITE, rhi.MRHI_HANDLE_SAMPLER_NEAREST)
+    assert binds[6u64] == (mrhi_test_tex_h(99u32), rhi.MRHI_HANDLE_SAMPLER_NEAREST)
+    // 6 vfx_draw bindings.
+    assert binds[7u64] == (mrhi_test_tex_h(1u32), rhi.MRHI_HANDLE_SAMPLER_NEAREST)
+    assert binds[8u64] == (mrhi_test_tex_h(2u32), rhi.MRHI_HANDLE_SAMPLER_LINEAR)
+    assert binds[9u64] == (mrhi_test_tex_h(3u32), rhi.MRHI_HANDLE_SAMPLER_NEAREST_REPEAT)
+    assert binds[10u64] == (mrhi_test_tex_h(4u32), rhi.MRHI_HANDLE_SAMPLER_LINEAR_REPEAT)
+    assert binds[11u64] == (rhi.MRHI_HANDLE_TEX_WHITE, rhi.MRHI_HANDLE_SAMPLER_NEAREST)
+    assert binds[12u64] == (mrhi_test_tex_h(99u32), rhi.MRHI_HANDLE_SAMPLER_NEAREST)
+}
+
+test "mrhi texture sampler flags persist across frames, update on re-upload, and clear on free" {
+    provide { sys.SysC, RtC } {
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(65536u64))
+        assert cc != 0u64
+        defer RtC.mrt_free(cc)
+        dual_ring_init(cc, 65536u64)
+
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        rt_slot_put<HostBridge>(bh, move b0)
+        defer {
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+
+        let slot: u32 = BUILTIN_MOD_COUNT + 9u32
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64, host_ctx: 0u64, mod_slot: slot, granted_caps: abi_vtable.SVC_ALL_MASK,
+        }
+
+        let px: [u8; 16] = [0xFFu8; 16]
+        let v32: [u8; 96] = [0u8; 96]
+        let i3: [u32; 3] = [0u32, 1u32, 2u32]
+        let v24: [u8; 72] = [0u8; 72]
+        let inst: [marrow.MeshInstance; 1] = [mrhi_test_unit_instance()]
+        let flag_combos: [u32; 4] = [
+            marrow.TEX_FLAG_NEAREST | 0xF00u32,
+            marrow.TEX_FLAG_LINEAR | 0xF00u32,
+            marrow.TEX_FLAG_REPEAT | 0xF00u32,
+            marrow.TEX_FLAG_LINEAR | marrow.TEX_FLAG_REPEAT | 0xF00u32,
+        ]
+        let expected_samps: [u64; 4] = [
+            rhi.MRHI_HANDLE_SAMPLER_NEAREST,
+            rhi.MRHI_HANDLE_SAMPLER_LINEAR,
+            rhi.MRHI_HANDLE_SAMPLER_NEAREST_REPEAT,
+            rhi.MRHI_HANDLE_SAMPLER_LINEAR_REPEAT,
+        ]
+        let tids: [u32; 4] = [0u32; 4]
+        let mids: [u32; 4] = [0u32; 4]
+
+        // Frame 1: upload 4 textures + 4 meshes, bind, and draw both paths plus default tex_id 0.
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Gpu = marrow.BmodGpuLayer(vctx) } {
+                let k: u64 = 0u64
+                while k < 4u64 {
+                    let t: u32 = marrow.Gpu.texture_upload_rgba8(2u32, 2u32, px, flag_combos[k])
+                    let m: u32 = marrow.Gpu.mesh_upload_v32(0x2690u64 + k, v32, i3, 0u32)
+                    assert t != 0u32 && m != 0u32
+                    assert marrow.Gpu.mesh_set_texture(m, t)
+                    tids[k] = t
+                    mids[k] = m
+                    marrow.Gpu.mesh_draw_instanced(m, inst)
+                    assert marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, t, v24, i3)
+                    k += 1u64
+                }
+                assert marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ADDITIVE, 0u32, v24, i3)
+            }
+        }
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        let destroyed: Vec<u32> = Vec.new<u32>()
+        let f1: Vec<(u64, u64)> = mrhi_test_drain_submit_binds(cc, mut destroyed)
+        assert destroyed.len() == 0u64 && f1.len() == 9u64
+        let k1: u64 = 0u64
+        while k1 < 4u64 {
+            assert f1[k1] == (mrhi_test_tex_h(tids[k1]), expected_samps[k1])
+            assert f1[4u64 + k1] == (mrhi_test_tex_h(tids[k1]), expected_samps[k1])
+            k1 += 1u64
+        }
+        assert f1[8u64] == (rhi.MRHI_HANDLE_TEX_WHITE, rhi.MRHI_HANDLE_SAMPLER_NEAREST)
+
+        {
+            let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert b1.pending_tex_uploads.len() == 0u64
+            assert b1.mrhi_tex_flags.len() == 4u64
+            assert b1.mrhi_tex_flags.lookup(tids[3u64]) == .Some(marrow.TEX_FLAG_LINEAR | marrow.TEX_FLAG_REPEAT)
+            rt_slot_put<HostBridge>(bh, move b1)
+        }
+
+        // Frame 2: draw again with no new uploads; flags must persist across frames.
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Gpu = marrow.BmodGpuLayer(vctx) } {
+                let k: u64 = 0u64
+                while k < 4u64 {
+                    marrow.Gpu.mesh_draw_instanced(mids[k], inst)
+                    assert marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, tids[k], v24, i3)
+                    k += 1u64
+                }
+            }
+        }
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        let f2: Vec<(u64, u64)> = mrhi_test_drain_submit_binds(cc, mut destroyed)
+        assert f2.len() == 8u64
+        let k2: u64 = 0u64
+        while k2 < 4u64 {
+            assert f2[k2] == (mrhi_test_tex_h(tids[k2]), expected_samps[k2])
+            assert f2[4u64 + k2] == (mrhi_test_tex_h(tids[k2]), expected_samps[k2])
+            k2 += 1u64
+        }
+
+        // Frame 3: re-upload tids[0] with LINEAR|REPEAT; malformed zero-width re-upload of tids[1] must not clobber.
+        {
+            let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+            b3.pending_tex_uploads.push(marrow.TexUploadRgba8 {
+                tex_id: tids[0u64], width: 2u32, height: 2u32,
+                flags: marrow.TEX_FLAG_LINEAR | marrow.TEX_FLAG_REPEAT | 0x800u32,
+                rgba: Vec.filled<u8>(16u64, 0xAAu8),
+            })
+            b3.pending_tex_uploads.push(marrow.TexUploadRgba8 {
+                tex_id: tids[1u64], width: 0u32, height: 2u32,
+                flags: marrow.TEX_FLAG_REPEAT,
+                rgba: Vec.new<u8>(),
+            })
+            rt_slot_put<HostBridge>(bh, move b3)
+        }
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Gpu = marrow.BmodGpuLayer(vctx) } {
+                marrow.Gpu.mesh_draw_instanced(mids[0u64], inst)
+                marrow.Gpu.mesh_draw_instanced(mids[1u64], inst)
+                assert marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, tids[0u64], v24, i3)
+                assert marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, tids[1u64], v24, i3)
+            }
+        }
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        let f3: Vec<(u64, u64)> = mrhi_test_drain_submit_binds(cc, mut destroyed)
+        assert f3.len() == 4u64
+        assert f3[0u64] == (mrhi_test_tex_h(tids[0u64]), rhi.MRHI_HANDLE_SAMPLER_LINEAR_REPEAT)
+        assert f3[1u64] == (mrhi_test_tex_h(tids[1u64]), rhi.MRHI_HANDLE_SAMPLER_LINEAR)
+        assert f3[2u64] == (mrhi_test_tex_h(tids[0u64]), rhi.MRHI_HANDLE_SAMPLER_LINEAR_REPEAT)
+        assert f3[3u64] == (mrhi_test_tex_h(tids[1u64]), rhi.MRHI_HANDLE_SAMPLER_LINEAR)
+
+        // Frame 4: free tids[3] via Gpu.tex_destroy and tids[2] via direct pending_tex_deletes.
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Gpu = marrow.BmodGpuLayer(vctx) } {
+                assert marrow.Gpu.tex_destroy(tids[3u64])
+            }
+        }
+        {
+            let b4: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert b4.mrhi_tex_flags.lookup(tids[3u64]) is .None
+            b4.pending_tex_deletes.push(tids[2u64])
+            rt_slot_put<HostBridge>(bh, move b4)
+        }
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Gpu = marrow.BmodGpuLayer(vctx) } {
+                marrow.Gpu.mesh_draw_instanced(mids[3u64], inst)
+                assert marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, tids[3u64], v24, i3)
+                assert marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, tids[2u64], v24, i3)
+                assert marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, tids[0u64], v24, i3)
+            }
+        }
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        let f4: Vec<(u64, u64)> = mrhi_test_drain_submit_binds(cc, mut destroyed)
+        assert destroyed.len() == 2u64
+        assert destroyed[0u64] == (rhi.MRHI_NS_TEXTURE | tids[3u64])
+        assert destroyed[1u64] == (rhi.MRHI_NS_TEXTURE | tids[2u64])
+        assert f4.len() == 4u64
+        assert f4[0u64] == (rhi.MRHI_HANDLE_TEX_WHITE, rhi.MRHI_HANDLE_SAMPLER_NEAREST)
+        assert f4[1u64] == (mrhi_test_tex_h(tids[3u64]), rhi.MRHI_HANDLE_SAMPLER_NEAREST)
+        assert f4[2u64] == (mrhi_test_tex_h(tids[2u64]), rhi.MRHI_HANDLE_SAMPLER_NEAREST)
+        assert f4[3u64] == (mrhi_test_tex_h(tids[0u64]), rhi.MRHI_HANDLE_SAMPLER_LINEAR_REPEAT)
+
+        // Direct queue reset clears mrhi_tex_flags even when custom_tex_ids is empty.
+        let b5: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b5.mrhi_tex_flags.lookup(tids[2u64]) is .None
+        assert b5.mrhi_tex_flags.len() == 2u64
+        rt_clear_bridge_gpu_v2_queues(mut b5)
+        assert b5.mrhi_tex_flags.len() == 0u64
+        let _ = b5.mrhi_tex_flags.insert(77u32, marrow.TEX_FLAG_REPEAT)
+        assert b5.sim.custom_tex_ids.len() == 0u64
+        rt_clear_bridge_gpu_v2_queues(mut b5)
+        assert b5.mrhi_tex_flags.len() == 0u64
+        rt_slot_put<HostBridge>(bh, move b5)
+    }
+}
+
+test "mrhi texture sampler flags clear on rt_shutdown" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        test_init_offheap_frame(f_addr, 0u64, cmd_addr, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let bh: u64 = bridge_handle()
+        {
+            let b: HostBridge = rt_slot_take<HostBridge>(bh)
+            let _ = b.mrhi_tex_flags.insert(11u32, marrow.TEX_FLAG_LINEAR | marrow.TEX_FLAG_REPEAT)
+            b.sim.custom_tex_ids.insert(11u32)
+            let _ = b.mrhi_tex_flags.insert(12u32, marrow.TEX_FLAG_REPEAT)
+            rt_slot_put<HostBridge>(bh, move b)
+        }
+        rt_shutdown()
+        let b_after: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b_after.mrhi_tex_flags.len() == 0u64
+        assert b_after.sim.custom_tex_ids.len() == 0u64
+        rt_slot_put<HostBridge>(bh, move b_after)
+    }
+}

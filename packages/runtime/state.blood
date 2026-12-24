@@ -599,6 +599,8 @@ pub struct HostBridge {
     pub pending_tex_deletes: Vec<u32>
     /// Index count per uploaded `Vertex32` mesh handle on the `MRHI` (`Renderpearl`) path.
     pub mrhi_mesh_indices: Map<u32, u32>
+    /// Normalized `marrow.GPU_TEX_FLAG_MASK` sampling flags per live custom texture handle on the `MRHI` path.
+    pub mrhi_tex_flags: Map<u32, u32>
     /// Composable camera-feel rig stepped from `SimGpuVfxState.impulse`.
     pub cam_rig: anim.CameraRig
     /// Whether the last emitted `RES_CAMERA_OFFSET` packet was active (so settle sends one neutral reset).
@@ -1142,6 +1144,7 @@ pub fn HostBridge.new() -> HostBridge {
         pending_mesh_tex_binds: Vec.new<marrow.MeshTexBind>(),
         pending_tex_deletes: Vec.new<u32>(),
         mrhi_mesh_indices: Map.new<u32, u32>(),
+        mrhi_tex_flags: Map.new<u32, u32>(),
         cam_rig: anim.CameraRig.new(),
         cam_rig_was_active: false,
         mrhi_uploads: Vec.new<MrhiPendingUpload>(),

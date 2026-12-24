@@ -150,3 +150,49 @@ test "rhi cmd_buf overflow is transactional and malformed streams fail loudly" {
         assert replay_cmd_stream(bad) is .Err(.Dispatch(.NoActivePass))
     }
 }
+
+test "rhi built-in handles including repeat samplers are distinct and disjoint from user namespaces" {
+    let handles: [u64; 23] = [
+        MRHI_HANDLE_MAIN_COLOR,
+        MRHI_HANDLE_MAIN_DEPTH,
+        MRHI_HANDLE_FRAME_UBO,
+        MRHI_HANDLE_SAMPLER_NEAREST,
+        MRHI_HANDLE_SAMPLER_LINEAR,
+        MRHI_HANDLE_PIPE_VFX_ALPHA,
+        MRHI_HANDLE_PIPE_VFX_ADDITIVE,
+        MRHI_HANDLE_PIPE_V32_OPAQUE,
+        MRHI_HANDLE_PIPE_DECAL_ALPHA,
+        MRHI_HANDLE_TEX_WHITE,
+        MRHI_HANDLE_DYN_VBO,
+        MRHI_HANDLE_DYN_IBO,
+        MRHI_HANDLE_LIGHTS_UBO,
+        MRHI_HANDLE_BONES_UBO,
+        MRHI_HANDLE_SCENE_COLOR_COPY,
+        MRHI_HANDLE_PIPE_UI48,
+        MRHI_HANDLE_TEX_UI_FONT.to_u64(),
+        MRHI_HANDLE_TEX_UI_KIT.to_u64(),
+        MRHI_HANDLE_TEX_UI_ITEM.to_u64(),
+        MRHI_HANDLE_PIPE_LOOK_GRADE,
+        MRHI_HANDLE_TEX_UI_SPRITE.to_u64(),
+        MRHI_HANDLE_SAMPLER_NEAREST_REPEAT,
+        MRHI_HANDLE_SAMPLER_LINEAR_REPEAT,
+    ]
+    let i: u64 = 0u64
+    while i < handles.len() {
+        assert handles[i] != 0u64
+        let j: u64 = i + 1u64
+        while j < handles.len() {
+            assert handles[i] != handles[j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+    assert MRHI_HANDLE_SAMPLER_NEAREST == 4u64
+    assert MRHI_HANDLE_SAMPLER_LINEAR == 5u64
+    assert MRHI_HANDLE_SAMPLER_NEAREST_REPEAT == 0x4000_0007u64
+    assert MRHI_HANDLE_SAMPLER_LINEAR_REPEAT == 0x4000_0008u64
+    let nr_ns: u64 = MRHI_HANDLE_SAMPLER_NEAREST_REPEAT & 0xF000_0000u64
+    let lr_ns: u64 = MRHI_HANDLE_SAMPLER_LINEAR_REPEAT & 0xF000_0000u64
+    assert nr_ns == 0x4000_0000u64 && lr_ns == 0x4000_0000u64
+    assert nr_ns != MRHI_NS_MESH_VBO.to_u64() && nr_ns != MRHI_NS_MESH_IBO.to_u64() && nr_ns != MRHI_NS_TEXTURE.to_u64()
+}

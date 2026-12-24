@@ -5029,6 +5029,7 @@ priv fn svc_dispatch_gpu(
             }
             if ok {
                 let _dropped: Option<u32> = b_sl48[0u64].gpu_gl_textures.remove(tex_id)
+                let _dropped_flags: Option<u32> = b_sl48[0u64].mrhi_tex_flags.remove(tex_id)
             }
             if ok && b_sl48[0u64].sim.custom_tex_ids.contains(tex_id) {
                 svc_gpu_cleanup_custom_tex(mut b_sl48[0u64], tex_id)
@@ -5114,6 +5115,7 @@ priv fn svc_dispatch_gpu(
                 uploads: 1u32,
             })
             b_sl52[0u64].sim.custom_tex_ids.insert(assigned)
+            let _ = b_sl52[0u64].mrhi_tex_flags.insert(assigned, norm_flags)
             b_sl52[0u64].pending_tex_uploads.push(marrow.TexUploadRgba8 {
                 tex_id: assigned,
                 width: width,
@@ -5400,6 +5402,7 @@ priv fn svc_gpu_detach_mesh_tex(mut b: HostBridge, mesh_id: u32) {
 
 priv fn svc_gpu_cleanup_custom_tex(mut b: HostBridge, tex_id: u32) {
     let _ = b.sim.custom_tex_ids.remove(tex_id)
+    let _ = b.mrhi_tex_flags.remove(tex_id)
     let ui: u64 = 0u64
     while ui < b.pending_tex_uploads.len() {
         if b.pending_tex_uploads[ui].tex_id == tex_id {

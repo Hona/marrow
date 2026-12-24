@@ -771,15 +771,49 @@ priv fn mrhi_append_particles(batches: [marrow.ParticleDrawBatch], mut vfx: marr
     }
 }
 
-priv fn mrhi_find_mesh_tex(binds: [marrow.MeshTexBind], mesh_id: u32) -> u64 {
+@budget(max_heap_allocs: 0)
+priv fn mrhi_find_mesh_tex_id(binds: [marrow.MeshTexBind], mesh_id: u32) -> u32 {
     let i: u64 = 0u64
     while i < binds.len() {
         if binds[i].mesh_id == mesh_id && binds[i].tex_id != 0u32 {
-            return (rhi.MRHI_NS_TEXTURE | (binds[i].tex_id & 0x0FFF_FFFFu32)).to_u64()
+            return binds[i].tex_id
         }
         i += 1u64
     }
-    rhi.MRHI_HANDLE_TEX_WHITE
+    0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrhi_tex_handle(tex_id: u32) -> u64 {
+    if tex_id == 0u32 {
+        rhi.MRHI_HANDLE_TEX_WHITE
+    } else {
+        (rhi.MRHI_NS_TEXTURE | (tex_id & 0x0FFF_FFFFu32)).to_u64()
+    }
+}
+
+/// Selects the built-in `MRHI` sampler handle for `marrow.TEX_FLAG_*` bits (`LINEAR` and `REPEAT`).
+@budget(max_heap_allocs: 0)
+pub fn mrhi_sampler_for_flags(flags: u32) -> u64 {
+    let linear: bool = (flags & marrow.TEX_FLAG_LINEAR) != 0u32
+    let repeat: bool = (flags & marrow.TEX_FLAG_REPEAT) != 0u32
+    if repeat {
+        if linear { rhi.MRHI_HANDLE_SAMPLER_LINEAR_REPEAT } else { rhi.MRHI_HANDLE_SAMPLER_NEAREST_REPEAT }
+    } else {
+        if linear { rhi.MRHI_HANDLE_SAMPLER_LINEAR } else { rhi.MRHI_HANDLE_SAMPLER_NEAREST }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrhi_sampler_for_tex(tex_flags: Map<u32, u32>, tex_id: u32) -> u64 {
+    if tex_id == 0u32 {
+        return rhi.MRHI_HANDLE_SAMPLER_NEAREST
+    }
+    let flags: u32 = match tex_flags.lookup(tex_id) {
+        .Some(f) => f,
+        .None => 0u32,
+    }
+    mrhi_sampler_for_flags(flags)
 }
 
 /// Encodes queued 3D `Vertex32` meshes, decals, VFX draws, lights, and bones into one coalesced `MRHI` v1 stream.
@@ -790,6 +824,7 @@ pub fn build_mrhi_world_stream(
     mesh_draws: [marrow.MeshDrawCall],
     mesh_indices: Map<u32, u32>,
     mesh_textures: [marrow.MeshTexBind],
+    tex_flags: Map<u32, u32>,
     width: u32,
     height: u32,
     mut out: [u8],
@@ -936,10 +971,12 @@ pub fn build_mrhi_world_stream(
                     if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 3u32, lights_sl) { return 0u64 }
                     bound_v32 = true
                 }
-                let th: u64 = mrhi_find_mesh_tex(mesh_textures, mid)
+                let raw_t: u32 = mrhi_find_mesh_tex_id(mesh_textures, mid)
+                let th: u64 = mrhi_tex_handle(raw_t)
+                let sh: u64 = mrhi_sampler_for_tex(tex_flags, raw_t)
                 let vh: u64 = (rhi.MRHI_NS_MESH_VBO | (mid & 0x0FFF_FFFFu32)).to_u64()
                 let ih: u64 = (rhi.MRHI_NS_MESH_IBO | (mid & 0x0FFF_FFFFu32)).to_u64()
-                if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 1u32, th, rhi.MRHI_HANDLE_SAMPLER_NEAREST) { return 0u64 }
+                if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 1u32, th, sh) { return 0u64 }
                 // length = 0 binds the full remaining VBO (buf.size() - off) in RenderpearlMrhiReplayer.
                 let vsl: rhi.BufferSlice = rhi.BufferSlice { buffer: vh, offset: 0u64, length: 0u64 }
                 if !rhi.CmdWriter.set_vertex_buffer(mut w, mut out, 0u32, vsl) { return 0u64 }
@@ -973,10 +1010,11 @@ pub fn build_mrhi_world_stream(
     while di2 < vfx.vfx_draws.len() {
         let mid: u64 = vfx.vfx_draws[di2].material_id.to_u64()
         let raw_t: u32 = vfx.vfx_draws[di2].tex_id
-        let tid: u64 = if raw_t == 0u32 { rhi.MRHI_HANDLE_TEX_WHITE } else { (rhi.MRHI_NS_TEXTURE | (raw_t & 0x0FFF_FFFFu32)).to_u64() }
+        let tid: u64 = mrhi_tex_handle(raw_t)
+        let sh: u64 = mrhi_sampler_for_tex(tex_flags, raw_t)
         if !rhi.CmdWriter.set_pipeline(mut w, mut out, mid) { return 0u64 }
         if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 0u32, frame_sl) { return 0u64 }
-        if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 1u32, tid, rhi.MRHI_HANDLE_SAMPLER_LINEAR) { return 0u64 }
+        if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 1u32, tid, sh) { return 0u64 }
         let vsl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_DYN_VBO, offset: draw_v_offs[di2], length: vfx.vfx_draws[di2].verts_24b.len() }
         if !rhi.CmdWriter.set_vertex_buffer(mut w, mut out, 0u32, vsl) { return 0u64 }
         if !rhi.CmdWriter.draw_indexed(mut w, mut out, vfx.vfx_draws[di2].indices.len().to_u32(), 1u32, draw_i_first[di2], 0i32, 0u32) { return 0u64 }
@@ -998,7 +1036,8 @@ pub fn build_mrhi_vfx_stream(
     let no_md: Vec<marrow.MeshDrawCall> = Vec.new<marrow.MeshDrawCall>()
     let no_mi: Map<u32, u32> = Map.new<u32, u32>()
     let no_mt: Vec<marrow.MeshTexBind> = Vec.new<marrow.MeshTexBind>()
-    build_mrhi_world_stream(vfx, bones, no_md.view_of(), no_mi, no_mt.view_of(), width, height, mut out)
+    let no_tf: Map<u32, u32> = Map.new<u32, u32>()
+    build_mrhi_world_stream(vfx, bones, no_md.view_of(), no_mi, no_mt.view_of(), no_tf, width, height, mut out)
 }
 
 /// Encodes queued fullscreen `post_passes` sorted by ascending `priority` into a color-only `MRHI` v1 stream
@@ -1177,7 +1216,9 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
     // 1. Enqueue resource deletes/uploads into the resumable FIFO queue (zero drops on ring full).
     let td: u64 = 0u64
     while td < b_sl3[0u64].pending_tex_deletes.len() {
-        mrhi_emit_destroy(b_sl3[0u64], MRHI_RES_DESTROY_TEXTURE, rhi.MRHI_NS_TEXTURE | (b_sl3[0u64].pending_tex_deletes[td] & 0x0FFF_FFFFu32))
+        let tid: u32 = b_sl3[0u64].pending_tex_deletes[td]
+        mrhi_emit_destroy(b_sl3[0u64], MRHI_RES_DESTROY_TEXTURE, rhi.MRHI_NS_TEXTURE | (tid & 0x0FFF_FFFFu32))
+        let _ = b_sl3[0u64].mrhi_tex_flags.remove(tid)
         td += 1u64
     }
     b_sl3[0u64].pending_tex_deletes.clear()
@@ -1185,11 +1226,17 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
     let tex_ups: Vec<marrow.TexUploadRgba8> = std.mem.replace<Vec<marrow.TexUploadRgba8>>(mut b_sl3[0u64].pending_tex_uploads, Vec.new<marrow.TexUploadRgba8>())
     let tu: u64 = 0u64
     while tu < tex_ups.len() {
-        let h: u32 = rhi.MRHI_NS_TEXTURE | (tex_ups[tu].tex_id & 0x0FFF_FFFFu32)
+        let tid: u32 = tex_ups[tu].tex_id
+        let h: u32 = rhi.MRHI_NS_TEXTURE | (tid & 0x0FFF_FFFFu32)
         let tw: u32 = tex_ups[tu].width
         let th: u32 = tex_ups[tu].height
+        let tf: u32 = tex_ups[tu].flags & marrow.GPU_TEX_FLAG_MASK
         let px: Vec<u8> = std.mem.replace<Vec<u8>>(mut tex_ups[tu].rgba, Vec.new<u8>())
+        let before_q: u64 = b_sl3[0u64].mrhi_uploads.len()
         mrhi_queue_tex(mut b_sl3[0u64], h, tw, th, move px)
+        if tid != 0u32 && b_sl3[0u64].mrhi_uploads.len() > before_q {
+            let _ = b_sl3[0u64].mrhi_tex_flags.insert(tid, tf)
+        }
         tu += 1u64
     }
 
@@ -1249,6 +1296,7 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
                 let n: u64 = build_mrhi_world_stream(
                     b_sl3[0u64].sim.vfx, b_sl3[0u64].sim.bone_uploads.view_of(),
                     b_sl3[0u64].sim.mesh_draws.view_of(), b_sl3[0u64].mrhi_mesh_indices, b_sl3[0u64].sim.mesh_textures.view_of(),
+                    b_sl3[0u64].mrhi_tex_flags,
                     fbw.to_u32(), fbh.to_u32(), mut buf,
                 )
                 if n >= rhi.MRHI_HEADER_BYTES {
