@@ -601,6 +601,20 @@ final class BloodstreamShadowPass {
             return;
         }
         LevelRenderState lrs = mc.gameRenderer.gameRenderState().levelRenderState;
+        if (lrs == null || lrs.cameraRenderState == null || lrs.cameraRenderState.pos == null) {
+            return;
+        }
+        // LevelExtractor.extract runs before LevelRenderer.render repositions ViewArea to
+        // SectionPos.of(cameraRenderState.pos). Skip enqueueing on any frame where the camera
+        // crossed into a new section (or teleported), otherwise compileSections() calls
+        // viewArea.getRenderSection(node) after eviction and throws NullPointerException.
+        int camSx = SectionPos.blockToSectionCoord(camX);
+        int camSz = SectionPos.blockToSectionCoord(camZ);
+        int lrsSx = SectionPos.blockToSectionCoord(lrs.cameraRenderState.pos.x);
+        int lrsSz = SectionPos.blockToSectionCoord(lrs.cameraRenderState.pos.z);
+        if (center.x() != camSx || center.z() != camSz || center.x() != lrsSx || center.z() != lrsSz) {
+            return;
+        }
         List<SectionUpdateRenderState> updates = lrs.sectionUpdateRenderStates;
 
         int maxR = Math.min(storage.radius(), Math.max(2, (int) Math.ceil(Math.min(lastMaxRadius, 128.0f) / 16.0f)));
@@ -650,7 +664,7 @@ final class BloodstreamShadowPass {
                 continue;
             }
             long node = sec.getSectionNode();
-            if (containsNode(updates, node)) {
+            if (node != SectionPos.asLong(sx, sy, sz) || storage.getValue(node) != sec || containsNode(updates, node)) {
                 continue;
             }
             if (regionCache == null) {
