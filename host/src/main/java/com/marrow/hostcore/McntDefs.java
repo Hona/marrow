@@ -3,6 +3,7 @@ package com.marrow.hostcore;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -469,6 +470,12 @@ public final class McntDefs {
     public static final int CREATIVE_TAB_FIRST_MOD_COLUMN = 7;
     /** Resource ID of the default creative tab holding unassigned mod items. */
     public static final String DEFAULT_CREATIVE_TAB_ID = "marrow:mods";
+    /** {@code ItemDef.tab_id} sentinel: unassigned item, routed to {@link #DEFAULT_CREATIVE_TAB_ID}. */
+    public static final int CREATIVE_TAB_UNASSIGNED = 0xFFFF_FFFF;
+    /** {@code ItemDef.tab_id} sentinel: intentionally hidden from all creative tabs. */
+    public static final int CREATIVE_TAB_HIDDEN = 0xFFFF_FFFE;
+    /** {@code CreativeTabDef.icon_item_id} sentinel: no explicit icon item; use first tab item. */
+    public static final int CREATIVE_TAB_ICON_NONE = 0xFFFF_FFFF;
 
     /** Base Marrow wire ID for custom {@code TBL_EFFECT} entries ({@code 1000 + mcntIndex}). */
     public static final int EFFECT_WIRE_ID_BASE = 1000;
@@ -1055,6 +1062,33 @@ public final class McntDefs {
             id = id == null ? "" : id;
             title = title == null ? "" : title;
         }
+
+        /** Returns a copy of this record with {@link #iconItemId()} set to {@code newIconItemId}. */
+        public CreativeTabDef withIconItemId(int newIconItemId) {
+            if (this.iconItemId == newIconItemId) {
+                return this;
+            }
+            return new CreativeTabDef(defId, id, idHash, title, newIconItemId, sortOrder, flags);
+        }
+    }
+
+    /**
+     * Deterministic display ordering for mod creative tabs: grouped by {@code namespace}, then
+     * ascending {@link CreativeTabDef#sortOrder()}, then full {@code id} (and {@code defId} tie-break).
+     */
+    public static final Comparator<CreativeTabDef> CREATIVE_TAB_ORDER = Comparator
+        .comparing((CreativeTabDef td) -> namespaceOf(td.id()))
+        .thenComparingInt(CreativeTabDef::sortOrder)
+        .thenComparing(CreativeTabDef::id)
+        .thenComparingInt(CreativeTabDef::defId);
+
+    /** Returns the {@code namespace} prefix of a {@code namespace:path} ID, or {@code ""} if absent. */
+    public static String namespaceOf(String id) {
+        if (id == null) {
+            return "";
+        }
+        int colon = id.indexOf(':');
+        return colon > 0 ? id.substring(0, colon) : "";
     }
 
     /** Parses {@code TBL_SOUND} (table 8, stride 40) from an {@code MCNT} v1 image. */
@@ -1120,26 +1154,47 @@ public final class McntDefs {
 
     /**
      * Resolves which declared {@link CreativeTabDef} owns an item with {@code itemId} and
-     * {@code tabId}, or returns {@code null} when the item belongs in the default
-     * {@link #DEFAULT_CREATIVE_TAB_ID} tab.
+     * {@code tabId}, or returns {@code null} when {@code tabId} is {@link #CREATIVE_TAB_UNASSIGNED},
+     * {@link #CREATIVE_TAB_HIDDEN}, or does not match any declared tab.
      *
-     * <p>{@code tabId} is a zero-based {@link CreativeTabDef#defId()}. Because zero is also the
-     * default value for unassigned items, {@code tabId == 0} only matches tab {@code 0} when both
-     * IDs share the same namespace.
+     * <p>{@code tabId} is a canonical zero-based {@link CreativeTabDef#defId()} (including
+     * {@code 0} for cross-namespace items explicitly assigned to tab {@code 0}). Callers must check
+     * {@code tabId == CREATIVE_TAB_HIDDEN} before routing {@code null} into
+     * {@link #DEFAULT_CREATIVE_TAB_ID}.
      */
     public static CreativeTabDef resolveCreativeTab(
             String itemId, int tabId, Map<Integer, CreativeTabDef> tabsByDefId) {
-        if (tabsByDefId == null || tabsByDefId.isEmpty()) {
+        if (tabId < 0 || tabsByDefId == null || tabsByDefId.isEmpty()) {
             return null;
         }
-        CreativeTabDef target = tabsByDefId.get(Integer.valueOf(tabId));
-        if (target == null) {
-            return null;
+        return tabsByDefId.get(Integer.valueOf(tabId));
+    }
+
+    /**
+     * Rebases a pack-local {@code ItemDef.tab_id} into a concatenated multi-pack tab table starting
+     * at {@code baseTabIndex}, preserving {@link #CREATIVE_TAB_HIDDEN} and mapping out-of-range or
+     * unassigned values (including {@code 0} in a zero-tab pack) to {@link #CREATIVE_TAB_UNASSIGNED}.
+     */
+    public static int rebaseCreativeTabId(int tabId, int packTabCount, int baseTabIndex) {
+        if (tabId == CREATIVE_TAB_HIDDEN) {
+            return CREATIVE_TAB_HIDDEN;
         }
-        if (tabId == 0 && !sameNamespace(itemId, target.id())) {
-            return null;
+        if (tabId >= 0 && tabId < packTabCount) {
+            return baseTabIndex + tabId;
         }
-        return target;
+        return CREATIVE_TAB_UNASSIGNED;
+    }
+
+    /**
+     * Rebases a pack-local {@code CreativeTabDef.icon_item_id} into a concatenated multi-pack item
+     * table starting at {@code baseItemIndex}, mapping out-of-range or unset values to
+     * {@link #CREATIVE_TAB_ICON_NONE}.
+     */
+    public static int rebaseCreativeTabIconId(int iconItemId, int packItemCount, int baseItemIndex) {
+        if (iconItemId >= 0 && iconItemId < packItemCount) {
+            return baseItemIndex + iconItemId;
+        }
+        return CREATIVE_TAB_ICON_NONE;
     }
 
     /**
@@ -1166,18 +1221,6 @@ public final class McntDefs {
             }
         }
         throw new IllegalStateException("exhausted creative tab (row, column) slots");
-    }
-
-    private static boolean sameNamespace(String a, String b) {
-        if (a == null || b == null) {
-            return false;
-        }
-        int ca = a.indexOf(':');
-        int cb = b.indexOf(':');
-        if (ca <= 0 || ca != cb) {
-            return false;
-        }
-        return a.regionMatches(0, b, 0, ca);
     }
 
     /** Immutable 56-byte {@code MCNT} v1 {@code EntityDef} record ({@code TBL_ENTITY = 4}). */

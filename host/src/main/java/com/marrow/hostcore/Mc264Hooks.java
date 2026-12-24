@@ -13,11 +13,13 @@ import java.util.Set;
  *
  * <p>Every hook targets a verified {@code 26.4.1} signature directly with zero {@code MVMAP},
  * zero reflection, and zero manual {@code StackMapTable} rewriting. All hooks forward into the
- * typed static entrypoints on {@code com.marrow.mc264.Mc264Adapter}.
+ * typed static entrypoints on {@code com.marrow.mc264.Mc264Adapter} and client-only helpers
+ * such as {@code com.marrow.mc264.CreativeTabPages}.
  */
 public final class Mc264Hooks {
 
     public static final String ADAPTER = "com/marrow/mc264/Mc264Adapter";
+    public static final String CREATIVE_TAB_PAGES = "com/marrow/mc264/CreativeTabPages";
 
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
@@ -50,6 +52,12 @@ public final class Mc264Hooks {
     public static final String CLS_DEFAULT_ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/DefaultAttributes";
     public static final String CLS_ENTITY_RENDERERS = "net/minecraft/client/renderer/entity/EntityRenderers";
     public static final String CLS_CREATIVE_MODE_TAB = "net/minecraft/world/item/CreativeModeTab";
+    public static final String CLS_CREATIVE_MODE_TABS = "net/minecraft/world/item/CreativeModeTabs";
+    public static final String CLS_CREATIVE_SCREEN =
+        "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen";
+    public static final String CLS_TAB_NAV_BAR = "net/minecraft/client/gui/components/tabs/TabNavigationBar";
+    public static final String CLS_DYNAMIC_ATLAS_ALLOCATOR =
+        "net/minecraft/client/gui/render/DynamicAtlasAllocator";
     public static final String CLS_ABSTRACT_CONTAINER_MENU = "net/minecraft/world/inventory/AbstractContainerMenu";
     public static final String CLS_SERVER_COMMON_NET = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
     public static final String CLS_SERVER_GAME_NET = "net/minecraft/server/network/ServerGamePacketListenerImpl";
@@ -452,6 +460,80 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/inventory/DataSlot;)Lnet/minecraft/world/inventory/DataSlot;",
                 ADAPTER, "onMenuAddDataSlot",
                 "(Lnet/minecraft/world/inventory/AbstractContainerMenu;Lnet/minecraft/world/inventory/DataSlot;)V",
+                Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_CREATIVE_SCREEN, List.of(
+            Hook.redirectInvoke(
+                "init", "()V",
+                InvokeMatch.all(CLS_CREATIVE_MODE_TABS, "tabs", "()Ljava/util/List;"),
+                CREATIVE_TAB_PAGES, "visibleTabs", "()Ljava/util/List;"),
+            Hook.redirectInvoke(
+                "init", "()V",
+                InvokeMatch.all(CLS_CREATIVE_MODE_TAB, "row", "()Lnet/minecraft/world/item/CreativeModeTab$Row;"),
+                CREATIVE_TAB_PAGES, "displayRow",
+                "(Lnet/minecraft/world/item/CreativeModeTab;)Lnet/minecraft/world/item/CreativeModeTab$Row;"),
+            Hook.redirectInvoke(
+                "init", "()V",
+                InvokeMatch.all(CLS_CREATIVE_MODE_TAB, "column", "()I"),
+                CREATIVE_TAB_PAGES, "displayColumn",
+                "(Lnet/minecraft/world/item/CreativeModeTab;)I"),
+            // Fire after selectTab in init() so the early return on !hasInfiniteMaterials() is skipped.
+            Hook.afterInvoke(
+                "init", "()V",
+                InvokeMatch.first(CLS_CREATIVE_SCREEN, "selectTab", "(Lnet/minecraft/world/item/CreativeModeTab;)V"),
+                CREATIVE_TAB_PAGES, "onAfterInit",
+                "(Lnet/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen;IIILnet/minecraft/client/gui/components/tabs/TabNavigationBar;Lnet/minecraft/client/gui/components/tabs/TabNavigationBar;)V",
+                Arg.THIS,
+                Arg.field(CLS_CREATIVE_SCREEN, "leftPos", "I"),
+                Arg.field(CLS_CREATIVE_SCREEN, "topPos", "I"),
+                Arg.field(CLS_CREATIVE_SCREEN, "imageWidth", "I"),
+                Arg.field(CLS_CREATIVE_SCREEN, "tabBarTop", "Lnet/minecraft/client/gui/components/tabs/TabNavigationBar;"),
+                Arg.field(CLS_CREATIVE_SCREEN, "tabBarBottom", "Lnet/minecraft/client/gui/components/tabs/TabNavigationBar;")),
+            Hook.redirectInvoke(
+                "extractBackground", "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
+                InvokeMatch.all(CLS_CREATIVE_MODE_TAB, "row", "()Lnet/minecraft/world/item/CreativeModeTab$Row;"),
+                CREATIVE_TAB_PAGES, "displayRow",
+                "(Lnet/minecraft/world/item/CreativeModeTab;)Lnet/minecraft/world/item/CreativeModeTab$Row;"),
+            Hook.head(
+                "showTab", "(Lnet/minecraft/world/item/CreativeModeTab;)V",
+                CREATIVE_TAB_PAGES, "onShowTab",
+                "(Lnet/minecraft/world/item/CreativeModeTab;)V",
+                Arg.aload(1)),
+            Hook.head(
+                "selectTab", "(Lnet/minecraft/world/item/CreativeModeTab;)V",
+                CREATIVE_TAB_PAGES, "onSelectTab",
+                "(Lnet/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen;Lnet/minecraft/world/item/CreativeModeTab;)V",
+                Arg.THIS, Arg.aload(1)),
+            // Draw in the widget stratum (after extractBackground, before extractCarriedItem and tooltips).
+            Hook.head(
+                "extractRenderState", "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
+                CREATIVE_TAB_PAGES, "onExtractRenderState",
+                "(Lnet/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen;Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.headVeto(
+                "mouseClicked", "(Lnet/minecraft/client/input/MouseButtonEvent;Z)Z",
+                CREATIVE_TAB_PAGES, "onMouseClicked",
+                "(Lnet/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen;Lnet/minecraft/client/input/MouseButtonEvent;Z)Z",
+                false, true,
+                Arg.THIS, Arg.aload(1), Arg.iload(2)),
+            // Redirect tabBarTop.isMouseOver so vanilla's hasClickedOutside field is also cleared to false.
+            Hook.redirectInvoke(
+                "hasClickedOutside", "(DD)Z",
+                InvokeMatch.first(CLS_TAB_NAV_BAR, "isMouseOver", "(DD)Z"),
+                CREATIVE_TAB_PAGES, "isTabBarOrPageButtonOver",
+                "(Lnet/minecraft/client/gui/components/tabs/TabNavigationBar;DDLnet/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen;)Z",
+                Arg.THIS),
+            Hook.tail(
+                "removed", "()V",
+                CREATIVE_TAB_PAGES, "onRemoved",
+                "(Lnet/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen;)V",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_DYNAMIC_ATLAS_ALLOCATOR, List.of(
+            Hook.tailFilterReturn(
+                "reclaimSpaceFor", "(Ljava/util/Set;)Z",
+                CREATIVE_TAB_PAGES, "filterReclaimSpaceFor",
+                "(ZLnet/minecraft/client/gui/render/DynamicAtlasAllocator;Ljava/util/Set;)Z",
                 Arg.THIS, Arg.aload(1))
         ))
     );

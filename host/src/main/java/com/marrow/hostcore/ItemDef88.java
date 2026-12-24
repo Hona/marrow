@@ -279,6 +279,21 @@ public final class ItemDef88 {
     }
 
     /**
+     * Returns a copy of this record with {@link #tabId} set to {@code newTabId}, or {@code this}
+     * when {@code this.tabId == newTabId}.
+     */
+    public ItemDef88 withTabId(int newTabId) {
+        if (this.tabId == newTabId) {
+            return this;
+        }
+        return new ItemDef88(
+                defId, id, idHash, nameOff, nameLen, maxStack, enchantability, durability,
+                rarity, category, harvestTier, armorSlot, attackDamage, attackSpeed, miningSpeed,
+                armorDefense, armorToughness, knockbackRes, nutrition, reserved54, saturation,
+                flags, energyCap, blockId, modelId, newTabId, reserved84);
+    }
+
+    /**
      * Decodes the entire {@code TBL_ITEM} table from an {@code MCNT} v1 blob starting at
      * definition index {@code 0}.
      *

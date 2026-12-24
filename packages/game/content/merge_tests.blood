@@ -83,8 +83,10 @@ priv fn mrg_add_one_of_each(mut b: ContentPackBuilder, ns: str, n: u32) {
     })
     b.add_creative_tab(ns, "tab", "${ns}.tab_title", CreativeTabDef {
         id_hash: 0u64, name_off: 0u32, name_len: 0u32, title_off: 0u32, title_len: 0u32,
-        icon_item_id: n, sort_order: mid, flags: mid + 1u16,
+        icon_item_id: CREATIVE_TAB_ICON_NONE, sort_order: mid, flags: mid + 1u16,
     })
+    assert b.set_item_creative_tab(ns, "item", ns, "tab")
+    assert b.set_creative_tab_icon(ns, "tab", ns, "item")
     b.add_keybind(ns, "key", "${ns}.category", KeybindDef {
         id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32,
         default_key: mid, mod_mask: mid + 1u16, context: small,
@@ -154,4 +156,179 @@ test "MCNT merge refuses records whose text overlaps instead of multiplying it" 
     let blobs: Vec<Vec<u8>> = [other.finish(), move raw]
     let refused: ContentMergeError = ContentMergeError.InvalidInput { slot_idx: 1u32, error: .PoolOutOfBounds }
     assert merge_content_packs_keep_first(blobs.view_of()) is .Err { error } && error == refused
+}
+priv fn mrg_make_tab(sort_order: u16) -> CreativeTabDef {
+    CreativeTabDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, title_off: 0u32, title_len: 0u32,
+        icon_item_id: CREATIVE_TAB_ICON_NONE, sort_order: sort_order, flags: 0u16,
+    }
+}
+
+priv fn mrg_make_item_with_tab(seed: u32, tab_id: u32) -> ItemDef {
+    let d: ItemDef = make_item_def(seed)
+    d.tab_id = tab_id
+    d
+}
+
+priv fn mrg_assert_item_in_tab(raw: [u8], item_ns: str, item_path: str, tab_ns: str, tab_path: str) {
+    let .Some(it) = find_item(raw, id_hash(item_ns, item_path)) else { assert false; return }
+    let .Some(want_idx) = find_index(raw, TBL_CREATIVE_TAB, id_hash(tab_ns, tab_path)) else { assert false; return }
+    assert it.tab_id == want_idx
+    let .Some(ct) = creative_tab_at(raw, it.tab_id) else { assert false; return }
+    assert ct.id_hash == id_hash(tab_ns, tab_path)
+}
+
+priv fn mrg_assert_tab_icon(raw: [u8], tab_ns: str, tab_path: str, icon_ns: str, icon_path: str) {
+    let .Some(ct) = find_creative_tab(raw, id_hash(tab_ns, tab_path)) else { assert false; return }
+    let .Some(want_idx) = find_index(raw, TBL_ITEM, id_hash(icon_ns, icon_path)) else { assert false; return }
+    assert ct.icon_item_id == want_idx
+    let .Some(it) = item_at(raw, ct.icon_item_id) else { assert false; return }
+    assert it.id_hash == id_hash(icon_ns, icon_path)
+}
+
+test "ContentPackBuilder resolves creative tab and icon id_hash links across sorting and namespaces" {
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+
+    // Register items before tabs, and tabs before their icon items, to verify order independence.
+    b.add_item_in_tab("mekanism", "enrichment_chamber", mrg_make_item_with_tab(1u32, 99u32), "mekanism", "mekanism")
+    b.add_item("mekanismgenerators", "heat_generator", mrg_make_item_with_tab(2u32, 99u32))
+    assert b.set_item_creative_tab("mekanismgenerators", "heat_generator", "mekanismgenerators", "mekanismgenerators")
+
+    // Cross-namespace item placed in another namespace's tab via hash helper.
+    b.add_item("mekanism", "bio_fuel", mrg_make_item_with_tab(3u32, 99u32))
+    assert b.set_item_creative_tab_hash(id_hash("mekanism", "bio_fuel"), id_hash("mekanismgenerators", "mekanismgenerators"))
+
+    // Missing item / tab lookups return false without mutating existing records.
+    assert !b.set_item_creative_tab("mekanism", "does_not_exist", "mekanism", "mekanism")
+    assert !b.set_item_creative_tab_hash(id_hash("mekanism", "does_not_exist"), id_hash("mekanism", "mekanism"))
+    assert !b.set_creative_tab_icon("mekanism", "does_not_exist", "mekanism", "bio_fuel")
+    assert !b.set_creative_tab_icon_hash(id_hash("mekanism", "does_not_exist"), id_hash("mekanism", "bio_fuel"))
+
+    // Item linked to an absent tab resolves to CREATIVE_TAB_UNASSIGNED; hidden sentinel stays intact.
+    b.add_item_in_tab("mekanism", "orphan", mrg_make_item_with_tab(4u32, 0u32), "mekanism", "missing_tab")
+    b.add_item("mekanism", "tab_icon_only", mrg_make_item_with_tab(5u32, CREATIVE_TAB_HIDDEN))
+
+    // Register tabs with icons linked both via string and hash helpers (including a missing icon and a later item).
+    b.add_creative_tab_with_icon("mekanism", "mekanism", "itemGroup.mekanism", mrg_make_tab(0u16), "mekanism", "atomic_disassembler")
+    b.add_creative_tab("mekanismgenerators", "mekanismgenerators", "itemGroup.mekanismgenerators", mrg_make_tab(1u16))
+    assert b.set_creative_tab_icon_hash(id_hash("mekanismgenerators", "mekanismgenerators"), id_hash("mekanismgenerators", "heat_generator"))
+    b.add_creative_tab("mekanism", "tools", "itemGroup.mekanism.tools", mrg_make_tab(2u16))
+    assert b.set_creative_tab_icon("mekanism", "tools", "mekanism", "missing_icon")
+    b.add_creative_tab("mekanism", "hidden_icon_tab", "itemGroup.mekanism.hidden", mrg_make_tab(3u16))
+    assert b.set_creative_tab_icon("mekanism", "hidden_icon_tab", "mekanism", "tab_icon_only")
+
+    // Icon item added after its tab was already linked.
+    b.add_item_in_tab("mekanism", "atomic_disassembler", mrg_make_item_with_tab(6u32, 0u32), "mekanism", "tools")
+
+    // Re-linking updates the latest matching item.
+    b.add_item("mekanism", "robit", mrg_make_item_with_tab(7u32, 0u32))
+    assert b.set_item_creative_tab("mekanism", "robit", "mekanism", "tools")
+    assert b.set_item_creative_tab("mekanism", "robit", "mekanism", "mekanism")
+
+    let blob: Vec<u8> = b.finish()
+    let raw: [u8] = blob.view_of()
+    assert verify_digest(raw) is .Ok { .. }
+
+    mrg_assert_item_in_tab(raw, "mekanism", "enrichment_chamber", "mekanism", "mekanism")
+    mrg_assert_item_in_tab(raw, "mekanism", "robit", "mekanism", "mekanism")
+    mrg_assert_item_in_tab(raw, "mekanismgenerators", "heat_generator", "mekanismgenerators", "mekanismgenerators")
+    mrg_assert_item_in_tab(raw, "mekanism", "bio_fuel", "mekanismgenerators", "mekanismgenerators")
+    mrg_assert_item_in_tab(raw, "mekanism", "atomic_disassembler", "mekanism", "tools")
+
+    let .Some(orphan) = find_item(raw, id_hash("mekanism", "orphan")) else { assert false; return }
+    assert orphan.tab_id == CREATIVE_TAB_UNASSIGNED
+    let .Some(hidden) = find_item(raw, id_hash("mekanism", "tab_icon_only")) else { assert false; return }
+    assert hidden.tab_id == CREATIVE_TAB_HIDDEN
+
+    mrg_assert_tab_icon(raw, "mekanism", "mekanism", "mekanism", "atomic_disassembler")
+    mrg_assert_tab_icon(raw, "mekanismgenerators", "mekanismgenerators", "mekanismgenerators", "heat_generator")
+    mrg_assert_tab_icon(raw, "mekanism", "hidden_icon_tab", "mekanism", "tab_icon_only")
+    let .Some(tools_tab) = find_creative_tab(raw, id_hash("mekanism", "tools")) else { assert false; return }
+    assert tools_tab.icon_item_id == CREATIVE_TAB_ICON_NONE
+}
+
+test "MCNT keep-first merge remaps creative tab_id and icon_item_id across 4 interleaved packs" {
+    // Pack 0: enderio (3 tabs, hidden icon item, explicit unassigned item)
+    let eio: ContentPackBuilder = ContentPackBuilder.new()
+    eio.add_creative_tab_with_icon("enderio", "main", "itemGroup.enderio.main", mrg_make_tab(0u16), "enderio", "creative_tab_icon")
+    eio.add_creative_tab_with_icon("enderio", "blocks", "itemGroup.enderio.blocks", mrg_make_tab(1u16), "enderio", "alloy_smelter")
+    eio.add_creative_tab_with_icon("enderio", "gear", "itemGroup.enderio.gear", mrg_make_tab(2u16), "enderio", "yeta_wrench")
+    eio.add_item("enderio", "creative_tab_icon", mrg_make_item_with_tab(10u32, CREATIVE_TAB_HIDDEN))
+    eio.add_item_in_tab("enderio", "alloy_smelter", mrg_make_item_with_tab(11u32, 0u32), "enderio", "blocks")
+    eio.add_item_in_tab("enderio", "yeta_wrench", mrg_make_item_with_tab(12u32, 0u32), "enderio", "gear")
+    eio.add_item_in_tab("enderio", "grains_of_infinity", mrg_make_item_with_tab(13u32, 0u32), "enderio", "main")
+    eio.add_item("enderio", "debug_probe", mrg_make_item_with_tab(14u32, CREATIVE_TAB_UNASSIGNED))
+
+    // Pack 1: mekanism + mekanismgenerators (2 tabs, cross-namespace item, out-of-range legacy icon)
+    let mek: ContentPackBuilder = ContentPackBuilder.new()
+    mek.add_creative_tab_with_icon("mekanism", "mekanism", "itemGroup.mekanism", mrg_make_tab(0u16), "mekanism", "metallurgic_infuser")
+    mek.add_creative_tab_with_icon("mekanismgenerators", "mekanismgenerators", "itemGroup.mekanismgenerators", mrg_make_tab(0u16), "mekanismgenerators", "wind_generator")
+    let bad_icon_tab: CreativeTabDef = mrg_make_tab(1u16)
+    bad_icon_tab.icon_item_id = 999u32
+    mek.add_creative_tab("mekanism", "extras", "itemGroup.mekanism.extras", bad_icon_tab)
+    mek.add_item_in_tab("mekanism", "metallurgic_infuser", mrg_make_item_with_tab(20u32, 0u32), "mekanism", "mekanism")
+    mek.add_item_in_tab("mekanismgenerators", "wind_generator", mrg_make_item_with_tab(21u32, 0u32), "mekanismgenerators", "mekanismgenerators")
+    mek.add_item_in_tab("mekanism", "turbine_blade", mrg_make_item_with_tab(22u32, 0u32), "mekanismgenerators", "mekanismgenerators")
+    mek.add_item("mekanism", "stale_tab_item", mrg_make_item_with_tab(23u32, 77u32))
+
+    // Pack 2: refinedstorage + laserio-style (2 tabs, interleaved hashes)
+    let rs: ContentPackBuilder = ContentPackBuilder.new()
+    rs.add_creative_tab_with_icon("refinedstorage", "general", "itemGroup.refinedstorage", mrg_make_tab(0u16), "refinedstorage", "controller")
+    rs.add_creative_tab_with_icon("laserio", "laserio", "itemGroup.laserio", mrg_make_tab(0u16), "laserio", "laser_node")
+    rs.add_item_in_tab("refinedstorage", "controller", mrg_make_item_with_tab(30u32, 0u32), "refinedstorage", "general")
+    rs.add_item_in_tab("refinedstorage", "grid", mrg_make_item_with_tab(31u32, 0u32), "refinedstorage", "general")
+    rs.add_item_in_tab("laserio", "laser_node", mrg_make_item_with_tab(32u32, 0u32), "laserio", "laserio")
+    rs.add_item_in_tab("laserio", "card_item", mrg_make_item_with_tab(33u32, 0u32), "laserio", "laserio")
+
+    // Pack 3: 0-tab pack (default tab_id = 0 must NOT bind to merged tab 0; hidden stays hidden).
+    let no_tabs: ContentPackBuilder = ContentPackBuilder.new()
+    no_tabs.add_item("jei", "bookmark_token", mrg_make_item_with_tab(40u32, 0u32))
+    no_tabs.add_item("jei", "internal_marker", mrg_make_item_with_tab(41u32, CREATIVE_TAB_HIDDEN))
+
+    let p0: Vec<u8> = eio.finish()
+    let p1: Vec<u8> = mek.finish()
+    let p2: Vec<u8> = rs.finish()
+    let p3: Vec<u8> = no_tabs.finish()
+
+    let fwd_in: Vec<Vec<u8>> = [p0.clone(), p1.clone(), p2.clone(), p3.clone()]
+    let rev_in: Vec<Vec<u8>> = [p3, p2, p1, p0]
+    let .Ok(merged) = merge_content_packs_keep_first(fwd_in.view_of()) else { assert false; return }
+    let .Ok(merged_rev) = merge_content_packs_keep_first(rev_in.view_of()) else { assert false; return }
+    assert std.bytes.eq(merged.view_of(), merged_rev.view_of())
+
+    let raw: [u8] = merged.view_of()
+    assert count_of(raw, TBL_CREATIVE_TAB) == 8u32
+    assert count_of(raw, TBL_ITEM) == 15u32
+
+    mrg_assert_item_in_tab(raw, "enderio", "alloy_smelter", "enderio", "blocks")
+    mrg_assert_item_in_tab(raw, "enderio", "yeta_wrench", "enderio", "gear")
+    mrg_assert_item_in_tab(raw, "enderio", "grains_of_infinity", "enderio", "main")
+    mrg_assert_item_in_tab(raw, "mekanism", "metallurgic_infuser", "mekanism", "mekanism")
+    mrg_assert_item_in_tab(raw, "mekanismgenerators", "wind_generator", "mekanismgenerators", "mekanismgenerators")
+    mrg_assert_item_in_tab(raw, "mekanism", "turbine_blade", "mekanismgenerators", "mekanismgenerators")
+    mrg_assert_item_in_tab(raw, "refinedstorage", "controller", "refinedstorage", "general")
+    mrg_assert_item_in_tab(raw, "refinedstorage", "grid", "refinedstorage", "general")
+    mrg_assert_item_in_tab(raw, "laserio", "laser_node", "laserio", "laserio")
+    mrg_assert_item_in_tab(raw, "laserio", "card_item", "laserio", "laserio")
+
+    let .Some(eio_icon) = find_item(raw, id_hash("enderio", "creative_tab_icon")) else { assert false; return }
+    assert eio_icon.tab_id == CREATIVE_TAB_HIDDEN
+    let .Some(eio_dbg) = find_item(raw, id_hash("enderio", "debug_probe")) else { assert false; return }
+    assert eio_dbg.tab_id == CREATIVE_TAB_UNASSIGNED
+    let .Some(mek_stale) = find_item(raw, id_hash("mekanism", "stale_tab_item")) else { assert false; return }
+    assert mek_stale.tab_id == CREATIVE_TAB_UNASSIGNED
+    let .Some(jei_tok) = find_item(raw, id_hash("jei", "bookmark_token")) else { assert false; return }
+    assert jei_tok.tab_id == CREATIVE_TAB_UNASSIGNED
+    let .Some(jei_int) = find_item(raw, id_hash("jei", "internal_marker")) else { assert false; return }
+    assert jei_int.tab_id == CREATIVE_TAB_HIDDEN
+
+    mrg_assert_tab_icon(raw, "enderio", "main", "enderio", "creative_tab_icon")
+    mrg_assert_tab_icon(raw, "enderio", "blocks", "enderio", "alloy_smelter")
+    mrg_assert_tab_icon(raw, "enderio", "gear", "enderio", "yeta_wrench")
+    mrg_assert_tab_icon(raw, "mekanism", "mekanism", "mekanism", "metallurgic_infuser")
+    mrg_assert_tab_icon(raw, "mekanismgenerators", "mekanismgenerators", "mekanismgenerators", "wind_generator")
+    mrg_assert_tab_icon(raw, "refinedstorage", "general", "refinedstorage", "controller")
+    mrg_assert_tab_icon(raw, "laserio", "laserio", "laserio", "laser_node")
+    let .Some(extras) = find_creative_tab(raw, id_hash("mekanism", "extras")) else { assert false; return }
+    assert extras.icon_item_id == CREATIVE_TAB_ICON_NONE
 }

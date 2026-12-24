@@ -3168,15 +3168,32 @@ public final class HostCoreRuntime {
         } catch (IllegalArgumentException e) {
             diagRing.warn("MCNT_BLOCK_PARSE_FAIL", "Failed parsing MCNT block table: " + e.getMessage());
         }
+        ItemDef88[] decodedItems = null;
         try {
-            ItemDef88[] decoded = ItemDef88.decodeTableFromMcnt(mcntRaw, baseDefIndex);
-            installItemDefs(decoded, replaceExisting);
-            nextBase = baseDefIndex + decoded.length;
+            decodedItems = ItemDef88.decodeTableFromMcnt(mcntRaw, baseDefIndex);
         } catch (IllegalArgumentException e) {
             if (replaceExisting) {
                 installItemDefs(null, true);
             }
             diagRing.warn("MCNT_ITEM_PARSE_FAIL", "Failed parsing MCNT item table: " + e.getMessage());
+        }
+        McntDefs.CreativeTabDef[] prevTabs = this.creativeTabDefs;
+        McntDefs.CreativeTabDef[] decodedTabs = null;
+        try {
+            decodedTabs = McntDefs.parseCreativeTabs(mcntRaw, prevTabs.length);
+        } catch (IllegalArgumentException e) {
+            diagRing.warn("MCNT_CREATIVE_TAB_PARSE_FAIL", "Failed parsing MCNT creative tab table: " + e.getMessage());
+        }
+        int packItemCount = decodedItems != null ? decodedItems.length : 0;
+        int packTabCount = decodedTabs != null ? decodedTabs.length : 0;
+        if (decodedItems != null) {
+            for (int i = 0; i < decodedItems.length; i++) {
+                ItemDef88 it = decodedItems[i];
+                decodedItems[i] = it.withTabId(
+                    McntDefs.rebaseCreativeTabId(it.tabId, packTabCount, prevTabs.length));
+            }
+            installItemDefs(decodedItems, replaceExisting);
+            nextBase = baseDefIndex + decodedItems.length;
         }
         try {
             McntDefs.EntityDef[] prevEntities = this.entityDefs;
@@ -3217,9 +3234,12 @@ public final class HostCoreRuntime {
         } catch (IllegalArgumentException e) {
             diagRing.warn("MCNT_SOUND_PARSE_FAIL", "Failed parsing MCNT sound table: " + e.getMessage());
         }
-        try {
-            McntDefs.CreativeTabDef[] prevTabs = this.creativeTabDefs;
-            McntDefs.CreativeTabDef[] decodedTabs = McntDefs.parseCreativeTabs(mcntRaw, prevTabs.length);
+        if (decodedTabs != null) {
+            for (int i = 0; i < decodedTabs.length; i++) {
+                McntDefs.CreativeTabDef td = decodedTabs[i];
+                decodedTabs[i] = td.withIconItemId(
+                    McntDefs.rebaseCreativeTabIconId(td.iconItemId(), packItemCount, baseDefIndex));
+            }
             if (prevTabs.length == 0) {
                 this.creativeTabDefs = decodedTabs;
             } else if (decodedTabs.length > 0) {
@@ -3227,8 +3247,6 @@ public final class HostCoreRuntime {
                 System.arraycopy(decodedTabs, 0, merged, prevTabs.length, decodedTabs.length);
                 this.creativeTabDefs = merged;
             }
-        } catch (IllegalArgumentException e) {
-            diagRing.warn("MCNT_CREATIVE_TAB_PARSE_FAIL", "Failed parsing MCNT creative tab table: " + e.getMessage());
         }
         if (blocksParsed) {
             try {

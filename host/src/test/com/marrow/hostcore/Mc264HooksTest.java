@@ -1193,15 +1193,57 @@ public final class Mc264HooksTest {
             && tabs[0].iconItemId() == 0 && tabs[0].sortOrder() == 40000 && tabs[0].flags() == 3,
             "parseCreativeTabs unsigned sortOrder and fields");
 
-        // 3. Creative tab assignment & collision-free (row, column) slot allocation.
+        // 3. Creative tab assignment, sentinels, (namespace, sortOrder, id) sorting & slot allocation.
         McntDefs.CreativeTabDef t0 = new McntDefs.CreativeTabDef(0, "moda:main", 1L, "t0", 0, 0, 0);
         McntDefs.CreativeTabDef t1 = new McntDefs.CreativeTabDef(1, "modb:tools", 2L, "t1", 0, 1, 0);
         Map<Integer, McntDefs.CreativeTabDef> byDef = Map.of(0, t0, 1, t1);
         check(McntDefs.resolveCreativeTab("moda:wrench", 0, byDef) == t0, "tabId 0 matches same-namespace tab 0");
-        check(McntDefs.resolveCreativeTab("modc:gear", 0, byDef) == null, "tabId 0 other-namespace goes to default tab");
+        check(McntDefs.resolveCreativeTab("modc:gear", 0, byDef) == t0, "tabId 0 matches cross-namespace tab 0");
+        check(McntDefs.resolveCreativeTab("modc:gear", McntDefs.CREATIVE_TAB_UNASSIGNED, byDef) == null,
+            "CREATIVE_TAB_UNASSIGNED goes to default tab");
+        check(McntDefs.resolveCreativeTab("modc:icon", McntDefs.CREATIVE_TAB_HIDDEN, byDef) == null,
+            "CREATIVE_TAB_HIDDEN resolves to null");
         check(McntDefs.resolveCreativeTab("modc:hammer", 1, byDef) == t1, "explicit tabId 1 matches tab 1");
         check(McntDefs.resolveCreativeTab("moda:misc", 99, byDef) == null, "unknown tabId goes to default tab");
         check(McntDefs.resolveCreativeTab("moda:misc", 0, Map.of()) == null, "empty tab map goes to default tab");
+
+        McntDefs.CreativeTabDef[] unsortedTabs = new McntDefs.CreativeTabDef[] {
+            new McntDefs.CreativeTabDef(0, "mekanism:tools", 1L, "", 0, 0, 0),
+            new McntDefs.CreativeTabDef(1, "enderio:gear", 2L, "", 0, 2, 0),
+            new McntDefs.CreativeTabDef(2, "refinedstorage:general", 3L, "", 0, 0, 0),
+            new McntDefs.CreativeTabDef(3, "enderio:main", 4L, "", 0, 0, 0),
+            new McntDefs.CreativeTabDef(4, "enderio:blocks", 5L, "", 0, 0, 0),
+            new McntDefs.CreativeTabDef(5, "mekanism:mekanism", 6L, "", 0, 0, 0),
+            new McntDefs.CreativeTabDef(6, "laserio:laserio", 7L, "", 0, 5, 0),
+            new McntDefs.CreativeTabDef(7, "mekanismgenerators:mekanismgenerators", 8L, "", 0, 0, 0),
+        };
+        java.util.Arrays.sort(unsortedTabs, McntDefs.CREATIVE_TAB_ORDER);
+        List<String> sortedIds = java.util.Arrays.stream(unsortedTabs).map(McntDefs.CreativeTabDef::id).toList();
+        check(sortedIds.equals(List.of(
+            "enderio:blocks",
+            "enderio:main",
+            "enderio:gear",
+            "laserio:laserio",
+            "mekanism:mekanism",
+            "mekanism:tools",
+            "mekanismgenerators:mekanismgenerators",
+            "refinedstorage:general"
+        )), "CREATIVE_TAB_ORDER groups by (namespace, sortOrder, id): " + sortedIds);
+
+        check(McntDefs.rebaseCreativeTabId(0, 0, 3) == McntDefs.CREATIVE_TAB_UNASSIGNED,
+            "rebaseCreativeTabId maps 0-tab pack tabId 0 to unassigned");
+        check(McntDefs.rebaseCreativeTabId(1, 2, 3) == 4, "rebaseCreativeTabId shifts valid index");
+        check(McntDefs.rebaseCreativeTabId(2, 2, 3) == McntDefs.CREATIVE_TAB_UNASSIGNED,
+            "rebaseCreativeTabId maps out-of-range tabId to unassigned");
+        check(McntDefs.rebaseCreativeTabId(McntDefs.CREATIVE_TAB_HIDDEN, 2, 3) == McntDefs.CREATIVE_TAB_HIDDEN,
+            "rebaseCreativeTabId preserves CREATIVE_TAB_HIDDEN");
+        check(McntDefs.rebaseCreativeTabId(McntDefs.CREATIVE_TAB_HIDDEN, 0, 0) == McntDefs.CREATIVE_TAB_HIDDEN,
+            "rebaseCreativeTabId preserves CREATIVE_TAB_HIDDEN in 0-tab pack");
+        check(McntDefs.rebaseCreativeTabIconId(2, 5, 10) == 12, "rebaseCreativeTabIconId shifts valid index");
+        check(McntDefs.rebaseCreativeTabIconId(5, 5, 10) == McntDefs.CREATIVE_TAB_ICON_NONE,
+            "rebaseCreativeTabIconId maps out-of-range icon to ICON_NONE");
+        check(McntDefs.rebaseCreativeTabIconId(McntDefs.CREATIVE_TAB_ICON_NONE, 5, 10) == McntDefs.CREATIVE_TAB_ICON_NONE,
+            "rebaseCreativeTabIconId preserves ICON_NONE");
 
         Set<Long> occupied = new java.util.HashSet<>();
         for (int c = 0; c <= 6; c++) {
@@ -1279,6 +1321,226 @@ public final class Mc264HooksTest {
         expectIae(() -> Msh2ShapeReader.merge(mshpOnly, mshpOnly, -1), "negative merge offset");
         Msh2ShapeReader hi = Msh2ShapeReader.parse(buildSingleEntryMsh2(0xFFFFFFFF, 0, 0, null));
         expectIae(() -> Msh2ShapeReader.merge(Msh2ShapeReader.empty(), hi, 1), "merge block_idx overflow");
+    }
+    private static byte[] buildMcntWithItemsAndTabs(
+        String[] itemIds,
+        int[] itemTabIds,
+        String[] tabIds,
+        int[] tabIconIds
+    ) {
+        java.io.ByteArrayOutputStream pool = new java.io.ByteArrayOutputStream();
+        int[] iOff = new int[itemIds.length];
+        int[] iLen = new int[itemIds.length];
+        for (int i = 0; i < itemIds.length; i++) {
+            byte[] raw = itemIds[i].getBytes(StandardCharsets.UTF_8);
+            iOff[i] = pool.size();
+            iLen[i] = raw.length;
+            pool.writeBytes(raw);
+        }
+        int[] tOff = new int[tabIds.length];
+        int[] tLen = new int[tabIds.length];
+        for (int i = 0; i < tabIds.length; i++) {
+            byte[] raw = tabIds[i].getBytes(StandardCharsets.UTF_8);
+            tOff[i] = pool.size();
+            tLen[i] = raw.length;
+            pool.writeBytes(raw);
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int cur = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int itemOff = cur;
+        cur = align8(cur + itemIds.length * ItemDef88.STRIDE);
+        int tabOff = cur;
+        cur = align8(cur + tabIds.length * McntDefs.STRIDE_CREATIVE_TAB);
+        int poolOff = cur;
+        cur = align8(cur + poolBytes.length);
+        ByteBuffer mb = ByteBuffer.allocate(cur).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        mb.putInt(0, ItemDef88.MCNT_MAGIC);
+        mb.putInt(4, ItemDef88.MCNT_VERSION);
+        mb.putInt(8, 0);
+        mb.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+        mb.putLong(16, cur);
+        mb.putInt(24, poolOff);
+        mb.putInt(28, poolBytes.length);
+        int dItem = ItemDef88.MCNT_HEADER_BYTES + ItemDef88.TBL_ITEM * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        mb.putInt(dItem, itemIds.length > 0 ? itemOff : 0);
+        mb.putInt(dItem + 4, itemIds.length);
+        mb.putInt(dItem + 8, ItemDef88.STRIDE);
+        int dTab = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_CREATIVE_TAB * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        mb.putInt(dTab, tabIds.length > 0 ? tabOff : 0);
+        mb.putInt(dTab + 4, tabIds.length);
+        mb.putInt(dTab + 8, McntDefs.STRIDE_CREATIVE_TAB);
+        for (int i = 0; i < itemIds.length; i++) {
+            int at = itemOff + i * ItemDef88.STRIDE;
+            mb.putLong(at + ItemDef88.OFF_ID_HASH, Xxh64.hash(itemIds[i]));
+            mb.putInt(at + ItemDef88.OFF_NAME_OFF, iOff[i]);
+            mb.putInt(at + ItemDef88.OFF_NAME_LEN, iLen[i]);
+            mb.putShort(at + ItemDef88.OFF_MAX_STACK, (short) 64);
+            mb.putInt(at + ItemDef88.OFF_TAB_ID, itemTabIds[i]);
+        }
+        for (int i = 0; i < tabIds.length; i++) {
+            int at = tabOff + i * McntDefs.STRIDE_CREATIVE_TAB;
+            mb.putLong(at, Xxh64.hash(tabIds[i]));
+            mb.putInt(at + 8, tOff[i]);
+            mb.putInt(at + 12, tLen[i]);
+            mb.putInt(at + 24, tabIconIds[i]);
+            mb.putShort(at + 28, (short) i);
+        }
+        System.arraycopy(poolBytes, 0, mb.array(), poolOff, poolBytes.length);
+        return mb.array();
+    }
+
+    private static void testCreativeTabPageLayoutAndMultiClotRebase() throws Exception {
+        // 1. Page counts and clamping.
+        check(CreativeTabPageLayout.pageCount(0) == 1, "0 mod tabs -> 1 page");
+        check(CreativeTabPageLayout.pageCount(-3) == 1, "negative mod tabs -> 1 page");
+        check(CreativeTabPageLayout.pageCount(1) == 2, "1 mod tab -> 2 pages");
+        check(CreativeTabPageLayout.pageCount(9) == 2, "9 mod tabs -> 2 pages");
+        check(CreativeTabPageLayout.pageCount(10) == 2, "10 mod tabs -> 2 pages");
+        check(CreativeTabPageLayout.pageCount(11) == 3, "11 mod tabs -> 3 pages");
+        check(CreativeTabPageLayout.pageCount(20) == 3, "20 mod tabs -> 3 pages");
+        check(CreativeTabPageLayout.pageCount(21) == 4, "21 mod tabs -> 4 pages");
+        check(CreativeTabPageLayout.clampPage(-1, 2) == 0, "clampPage lower bound");
+        check(CreativeTabPageLayout.clampPage(5, 2) == 1, "clampPage upper bound");
+        check(CreativeTabPageLayout.clampPage(0, 1) == 0, "clampPage single page");
+        check("1 / 2".equals(CreativeTabPageLayout.pageLabel(0, 2)), "pageLabel 1 / 2");
+        check("2 / 2".equals(CreativeTabPageLayout.pageLabel(1, 2)), "pageLabel 2 / 2");
+        expectIae(() -> CreativeTabPageLayout.modTabPage(-1), "negative modTabPage");
+        expectIae(() -> CreativeTabPageLayout.modTabRow(-1), "negative modTabRow");
+        expectIae(() -> CreativeTabPageLayout.modTabColumn(-1), "negative modTabColumn");
+
+        // 2. Button geometry strictly inside [leftPos, leftPos + imageWidth], 2 px above tabBarTop.
+        int top240 = (240 - 136) / 2; // 52
+        int top360 = (360 - 136) / 2; // 112
+        int top180 = (180 - 136) / 2; // 22
+        check(CreativeTabPageLayout.buttonY(top240) == 2, "buttonY at height=240 is 2");
+        check(CreativeTabPageLayout.buttonY(top240) + CreativeTabPageLayout.BUTTON_SIZE + 2 == top240 - 28,
+            "2 px gap above tabBarTop at height=240");
+        check(CreativeTabPageLayout.buttonY(top360) == 62, "buttonY at height=360 is 62");
+        check(CreativeTabPageLayout.buttonY(top180) == 2, "buttonY clamps to 2 on short viewport");
+        int leftPos = 100;
+        int imageWidth = 195;
+        check(CreativeTabPageLayout.prevButtonX(leftPos) == 100, "prevButtonX flush left");
+        check(CreativeTabPageLayout.nextButtonX(leftPos, imageWidth) == 275, "nextButtonX flush right");
+        check(CreativeTabPageLayout.nextButtonX(leftPos, imageWidth) + CreativeTabPageLayout.BUTTON_SIZE == leftPos + imageWidth,
+            "nextButton stays inside imageWidth");
+        check(CreativeTabPageLayout.labelCenterX(leftPos, imageWidth) == 197, "labelCenterX centered");
+        check(CreativeTabPageLayout.containsPoint(100, 62, 20, 20, 100.0, 62.0), "containsPoint top-left inclusive");
+        check(!CreativeTabPageLayout.containsPoint(100, 62, 20, 20, 120.0, 62.0), "containsPoint right exclusive");
+        check(!CreativeTabPageLayout.containsPoint(100, 62, 20, 20, 100.0, 82.0), "containsPoint bottom exclusive");
+
+        // 3. Partitioning: 10 vanilla + 4 pinned + {0, 9, 10, 11} mod tabs.
+        record FakeTab(String id, boolean pinned, boolean vanilla, int regId) {}
+        List<FakeTab> base = new ArrayList<>();
+        List<FakeTab> pinned = List.of(
+            new FakeTab("minecraft:hotbar", true, true, 5),
+            new FakeTab("minecraft:search", true, true, 6),
+            new FakeTab("minecraft:op_blocks", true, true, 12),
+            new FakeTab("minecraft:inventory", true, true, 13)
+        );
+        for (int i = 0; i < 5; i++) {
+            base.add(new FakeTab("minecraft:top_" + i, false, true, i));
+        }
+        base.add(pinned.get(0));
+        base.add(pinned.get(1));
+        for (int i = 0; i < 5; i++) {
+            base.add(new FakeTab("minecraft:bot_" + i, false, true, 7 + i));
+        }
+        base.add(pinned.get(2));
+        base.add(pinned.get(3));
+
+        for (int modCount : new int[] { 0, 9, 10, 11 }) {
+            List<FakeTab> all = new ArrayList<>(base);
+            List<FakeTab> mods = new ArrayList<>();
+            for (int i = 0; i < modCount; i++) {
+                mods.add(new FakeTab("mod:tab_" + i, false, false, 100 + i));
+            }
+            // Insert reversed to verify modOrder restores deterministic registration order.
+            for (int i = modCount - 1; i >= 0; i--) {
+                all.add(mods.get(i));
+            }
+            CreativeTabPageLayout.Plan<FakeTab> plan = CreativeTabPageLayout.partition(
+                all, FakeTab::pinned, FakeTab::vanilla, java.util.Comparator.comparingInt(FakeTab::regId));
+            int wantPages = modCount == 0 ? 1 : (modCount <= 10 ? 2 : 3);
+            check(plan.pageCount() == wantPages, "plan pageCount for " + modCount + " mod tabs");
+            check(plan.visibleForPage(0).equals(base), "page 0 keeps exact vanilla + pinned order for " + modCount);
+            for (FakeTab p : pinned) {
+                check(plan.pageOf(p) == -1 && plan.modSlot(p) == null, "pinned tab unpaged: " + p.id());
+            }
+            for (FakeTab v : base) {
+                if (!v.pinned()) {
+                    check(plan.pageOf(v) == 0 && plan.modSlot(v) == null, "vanilla tab on page 0: " + v.id());
+                }
+            }
+            for (int pg = 1; pg < wantPages; pg++) {
+                List<FakeTab> vis = plan.visibleForPage(pg);
+                int start = (pg - 1) * 10;
+                int end = Math.min(modCount, start + 10);
+                check(vis.size() == (end - start) + pinned.size(),
+                    "page " + pg + " visible count for " + modCount);
+                check(vis.subList(0, end - start).equals(mods.subList(start, end)),
+                    "page " + pg + " mod tab order for " + modCount);
+                check(vis.subList(end - start, vis.size()).equals(pinned),
+                    "page " + pg + " contains all pinned tabs for " + modCount);
+            }
+            for (int i = 0; i < modCount; i++) {
+                CreativeTabPageLayout.Slot s = plan.modSlot(mods.get(i));
+                int wantRow = (i % 10) < 5 ? CreativeTabPageLayout.ROW_TOP : CreativeTabPageLayout.ROW_BOTTOM;
+                int wantCol = (i % 10) % 5;
+                int wantPage = 1 + (i / 10);
+                check(s != null && s.page() == wantPage && s.row() == wantRow && s.column() == wantCol,
+                    "mod slot " + i + " of " + modCount + " -> " + s);
+                check(plan.pageOf(mods.get(i)) == wantPage, "pageOf mod " + i);
+            }
+            if (modCount == 9) {
+                long topCnt = mods.stream().filter(m -> plan.modSlot(m).row() == CreativeTabPageLayout.ROW_TOP).count();
+                long botCnt = mods.stream().filter(m -> plan.modSlot(m).row() == CreativeTabPageLayout.ROW_BOTTOM).count();
+                check(topCnt == 5 && botCnt == 4, "9 mod tabs split 5 top + 4 bottom");
+            }
+        }
+
+        // 4. Multi-.clot HostCoreRuntime.loadContentDefs rebases tabId and iconItemId.
+        byte[] pack0 = buildMcntWithItemsAndTabs(
+            new String[] { "moda:icon", "moda:wrench" },
+            new int[] { McntDefs.CREATIVE_TAB_HIDDEN, 0 },
+            new String[] { "moda:main" },
+            new int[] { 0 });
+        byte[] pack1 = buildMcntWithItemsAndTabs(
+            new String[] { "modb:a", "modb:b", "modb:c", "modb:d" },
+            new int[] { 1, 0, 99, McntDefs.CREATIVE_TAB_HIDDEN },
+            new String[] { "modb:t0", "modb:t1" },
+            new int[] { 1, 42 });
+        byte[] pack2 = buildMcntWithItemsAndTabs(
+            new String[] { "modc:plain", "modc:hidden" },
+            new int[] { 0, McntDefs.CREATIVE_TAB_HIDDEN },
+            new String[0],
+            new int[0]);
+        Path tmp = Files.createTempDirectory("marrow-mc264-tab-rebase-");
+        HostCoreRuntime rt = new HostCoreRuntime(new FfmNativeBackend(), tmp, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            int baseIdx = rt.loadContentDefs(pack0, 0, true);
+            baseIdx = rt.loadContentDefs(pack1, baseIdx, false);
+            baseIdx = rt.loadContentDefs(pack2, baseIdx, false);
+            check(baseIdx == 8, "multi-clot total item count == 8");
+            ItemDef88[] items = rt.itemDefs();
+            McntDefs.CreativeTabDef[] tabs = rt.creativeTabDefs();
+            check(tabs.length == 3, "multi-clot total tab count == 3");
+            check(tabs[0].iconItemId() == 0, "pack0 tab0 iconItemId == 0");
+            check(tabs[1].iconItemId() == 3, "pack1 tab0 iconItemId rebased 1 + 2 == 3");
+            check(tabs[2].iconItemId() == McntDefs.CREATIVE_TAB_ICON_NONE, "pack1 tab1 out-of-range icon -> ICON_NONE");
+            check(items[0].tabId == McntDefs.CREATIVE_TAB_HIDDEN, "pack0 hidden item preserved");
+            check(items[1].tabId == 0, "pack0 item tabId == 0");
+            check(items[2].tabId == 2, "pack1 item0 tabId rebased 1 + 1 == 2");
+            check(items[3].tabId == 1, "pack1 item1 tabId rebased 0 + 1 == 1");
+            check(items[4].tabId == McntDefs.CREATIVE_TAB_UNASSIGNED, "pack1 out-of-range tabId -> UNASSIGNED");
+            check(items[5].tabId == McntDefs.CREATIVE_TAB_HIDDEN, "pack1 hidden item preserved");
+            check(items[6].tabId == McntDefs.CREATIVE_TAB_UNASSIGNED, "pack2 0-tab default tabId 0 -> UNASSIGNED");
+            check(items[7].tabId == McntDefs.CREATIVE_TAB_HIDDEN, "pack2 0-tab hidden item preserved");
+        } finally {
+            rt.shutdown();
+            Files.walk(tmp).sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (java.io.IOException ignored) {}
+            });
+        }
     }
 
     private static void testRenderpearlWorldBridgeSamplers(Path bridgeClass) throws Exception {
@@ -1547,6 +1809,12 @@ public final class Mc264HooksTest {
             "Mc264Adapter accesses BuiltInRegistries.CREATIVE_MODE_TAB");
         check(allRefs.contains("net/minecraft/world/item/CreativeModeTab.builder"),
             "Mc264Adapter calls CreativeModeTab.builder");
+        check(allRefs.contains("com/marrow/hostcore/McntDefs.CREATIVE_TAB_ORDER"),
+            "Mc264Adapter sorts creative tabs with McntDefs.CREATIVE_TAB_ORDER");
+        Set<String> buildTabInv = methodInvokes(Files.readAllBytes(adapterClass), "onBuildCreativeTabContents",
+            "(Lnet/minecraft/world/item/CreativeModeTab;Lnet/minecraft/world/item/CreativeModeTab$ItemDisplayParameters;)V");
+        check(buildTabInv.contains("net/minecraft/world/item/ItemStack.copy"),
+            "Mc264Adapter.onBuildCreativeTabContents copies ItemStack for search tab");
 
         // #265: non-ENT_SAVEABLE seated entities stay noSave() and fail loudly on mount rejection.
         check(allRefs.contains("net/minecraft/world/entity/EntityType$Builder.noSave"),
@@ -3369,7 +3637,7 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 20, "expected 20 dedicated-server target classes, got " + serverTargets.size());
-        check(clientTargets.size() == 38, "expected 38 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 40, "expected 40 client target classes, got " + clientTargets.size());
         for (String cls : List.of(Mc264Hooks.CLS_ENTITY, Mc264Hooks.CLS_SERVER_PLAYER, Mc264Hooks.CLS_ENTITY_STORAGE)) {
             check(Mc264Hooks.isTargetClass(cls, true), "server targets " + cls);
             check(Mc264Hooks.isTargetClass(cls, false), "client targets " + cls);
@@ -3401,6 +3669,11 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_GAME_NET, false), "client targets ServerGamePacketListenerImpl");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATIVE_MODE_TAB, true), "server targets CreativeModeTab");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATIVE_MODE_TAB, false), "client targets CreativeModeTab");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATIVE_SCREEN, false), "client targets CreativeModeInventoryScreen");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATIVE_SCREEN, true), "dedicated server skips CreativeModeInventoryScreen");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DYNAMIC_ATLAS_ALLOCATOR, false), "client targets DynamicAtlasAllocator");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DYNAMIC_ATLAS_ALLOCATOR, true), "dedicated server skips DynamicAtlasAllocator");
+        testCreativeTabPageLayoutAndMultiClotRebase();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER, true), "server targets Player");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER, false), "client targets Player");
         check(HostCoreRuntime.EV_FLAG_ENTITY_INTERACT == (1 << 5), "EV_FLAG_ENTITY_INTERACT is bit 5");
@@ -3661,6 +3934,46 @@ public final class Mc264HooksTest {
                         check(promotedCalls == 1, "patched LevelChunk ProtoChunk <init> calls onLevelChunkPromoted once, got " + promotedCalls);
                         check(otherInitPromotedCalls == 0, "other LevelChunk constructors skip onLevelChunkPromoted, got " + otherInitPromotedCalls);
                         check(unsavedCalls == 1, "patched LevelChunk.setUnsavedListener calls onLevelChunkUnsavedListenerSet once, got " + unsavedCalls);
+                    } else if (Mc264Hooks.CLS_CREATIVE_SCREEN.equals(internal)) {
+                        Set<String> initInv = methodInvokes(patched, "init", "()V");
+                        check(initInv.contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".visibleTabs")
+                                && !initInv.contains(Mc264Hooks.CLS_CREATIVE_MODE_TABS + ".tabs"),
+                            "patched 26.4.1 CreativeModeInventoryScreen.init redirects CreativeModeTabs.tabs");
+                        check(initInv.contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".displayRow")
+                                && !initInv.contains(Mc264Hooks.CLS_CREATIVE_MODE_TAB + ".row"),
+                            "patched 26.4.1 CreativeModeInventoryScreen.init redirects CreativeModeTab.row");
+                        check(initInv.contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".displayColumn")
+                                && !initInv.contains(Mc264Hooks.CLS_CREATIVE_MODE_TAB + ".column"),
+                            "patched 26.4.1 CreativeModeInventoryScreen.init redirects CreativeModeTab.column");
+                        check(initInv.contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".onAfterInit"),
+                            "patched 26.4.1 CreativeModeInventoryScreen.init calls onAfterInit");
+                        Set<String> bgInv = methodInvokes(patched, "extractBackground",
+                            "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V");
+                        check(bgInv.contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".displayRow")
+                                && !bgInv.contains(Mc264Hooks.CLS_CREATIVE_MODE_TAB + ".row"),
+                            "patched 26.4.1 CreativeModeInventoryScreen.extractBackground redirects CreativeModeTab.row");
+                        check(methodInvokes(patched, "showTab", "(Lnet/minecraft/world/item/CreativeModeTab;)V")
+                                .contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".onShowTab"),
+                            "patched 26.4.1 CreativeModeInventoryScreen.showTab calls onShowTab");
+                        check(methodInvokes(patched, "selectTab", "(Lnet/minecraft/world/item/CreativeModeTab;)V")
+                                .contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".onSelectTab"),
+                            "patched 26.4.1 CreativeModeInventoryScreen.selectTab calls onSelectTab");
+                        check(methodInvokes(patched, "extractRenderState", "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V")
+                                .contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".onExtractRenderState"),
+                            "patched 26.4.1 CreativeModeInventoryScreen.extractRenderState calls onExtractRenderState");
+                        check(methodInvokes(patched, "mouseClicked", "(Lnet/minecraft/client/input/MouseButtonEvent;Z)Z")
+                                .contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".onMouseClicked"),
+                            "patched 26.4.1 CreativeModeInventoryScreen.mouseClicked calls onMouseClicked");
+                        check(methodInvokes(patched, "hasClickedOutside", "(DD)Z")
+                                .contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".isTabBarOrPageButtonOver"),
+                            "patched 26.4.1 CreativeModeInventoryScreen.hasClickedOutside calls isTabBarOrPageButtonOver");
+                        check(methodInvokes(patched, "removed", "()V")
+                                .contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".onRemoved"),
+                            "patched 26.4.1 CreativeModeInventoryScreen.removed calls onRemoved");
+                    } else if (Mc264Hooks.CLS_DYNAMIC_ATLAS_ALLOCATOR.equals(internal)) {
+                        check(methodInvokes(patched, "reclaimSpaceFor", "(Ljava/util/Set;)Z")
+                                .contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".filterReclaimSpaceFor"),
+                            "patched 26.4.1 DynamicAtlasAllocator.reclaimSpaceFor calls filterReclaimSpaceFor");
                     }
                     if (Mc264Hooks.CLS_ENTITY.equals(internal)
                         || Mc264Hooks.CLS_SERVER_PLAYER.equals(internal)
@@ -3677,23 +3990,35 @@ public final class Mc264HooksTest {
                 }
             }
         }
-        Path adapterClass = Path.of("host", "build", "core-classes-agent", "com", "marrow", "mc264", "Mc264Adapter.class");
+        Path classesRoot = Path.of("host", "build", "core-classes-agent");
+        Path adapterClass = classesRoot.resolve("com/marrow/mc264/Mc264Adapter.class");
         if (!Files.isRegularFile(adapterClass)) {
-            adapterClass = Path.of("host", "build", "core-classes-mc264", "com", "marrow", "mc264", "Mc264Adapter.class");
+            classesRoot = Path.of("host", "build", "core-classes-mc264");
+            adapterClass = classesRoot.resolve("com/marrow/mc264/Mc264Adapter.class");
         }
         if (Files.isRegularFile(adapterClass)) {
             java.lang.classfile.ClassModel am = java.lang.classfile.ClassFile.of().parse(Files.readAllBytes(adapterClass));
-            Set<String> exported = new java.util.HashSet<>();
-            for (java.lang.classfile.MethodModel mm : am.methods()) {
-                if (mm.flags().has(java.lang.reflect.AccessFlag.PUBLIC)
-                    && mm.flags().has(java.lang.reflect.AccessFlag.STATIC)) {
-                    exported.add(mm.methodName().stringValue() + mm.methodType().stringValue());
-                }
-            }
+            Map<String, Set<String>> exportedByOwner = new HashMap<>();
             for (String internal : clientTargets) {
                 for (ClassFileHooker.Hook h : Mc264Hooks.hooksFor(internal, false)) {
+                    String owner = h.targetOwner();
+                    Set<String> exported = exportedByOwner.get(owner);
+                    if (exported == null) {
+                        Path ownerClass = classesRoot.resolve(owner + ".class");
+                        check(Files.isRegularFile(ownerClass), "compiled hook target class exists: " + owner);
+                        java.lang.classfile.ClassModel om = java.lang.classfile.ClassFile.of()
+                            .parse(Files.readAllBytes(ownerClass));
+                        exported = new java.util.HashSet<>();
+                        for (java.lang.classfile.MethodModel mm : om.methods()) {
+                            if (mm.flags().has(java.lang.reflect.AccessFlag.PUBLIC)
+                                && mm.flags().has(java.lang.reflect.AccessFlag.STATIC)) {
+                                exported.add(mm.methodName().stringValue() + mm.methodType().stringValue());
+                            }
+                        }
+                        exportedByOwner.put(owner, exported);
+                    }
                     String sig = h.targetName() + h.targetDesc();
-                    check(exported.contains(sig), "Mc264Adapter exports public static " + sig);
+                    check(exported.contains(sig), owner + " exports public static " + sig);
                 }
             }
             testMc264AdapterRegistrationContract(adapterClass, am);

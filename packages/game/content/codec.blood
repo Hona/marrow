@@ -29,7 +29,7 @@ priv struct StrSpan {
 }
 
 @derive(Copy) priv struct BlockEntry { pub seq: u64, pub def: BlockDef }
-@derive(Copy) priv struct ItemEntry { pub seq: u64, pub def: ItemDef }
+@derive(Copy) priv struct ItemEntry { pub seq: u64, pub def: ItemDef, pub tab_hash: Option<u64> }
 @derive(Copy, Eq) priv struct FluidEntry { pub seq: u64, pub def: FluidDef }
 @derive(Copy) priv struct ChemicalEntry { pub seq: u64, pub def: ChemicalDef }
 @derive(Copy) priv struct EntityEntry { pub seq: u64, pub def: EntityDef }
@@ -40,7 +40,7 @@ priv struct StrSpan {
 @derive(Copy) priv struct ParticleEntry { pub seq: u64, pub def: ParticleDef }
 @derive(Copy) priv struct BiomeEntry { pub seq: u64, pub def: BiomeDef }
 @derive(Copy) priv struct DimensionEntry { pub seq: u64, pub def: DimensionDef }
-@derive(Copy, Eq) priv struct CreativeTabEntry { pub seq: u64, pub def: CreativeTabDef }
+@derive(Copy, Eq) priv struct CreativeTabEntry { pub seq: u64, pub def: CreativeTabDef, pub icon_item_hash: Option<u64> }
 @derive(Copy, Eq) priv struct KeybindEntry { pub seq: u64, pub def: KeybindDef }
 @derive(Copy, Eq) priv struct AdvancementEntry { pub seq: u64, pub def: AdvancementDef }
 @derive(Copy, Eq) priv struct StatePropEntry { pub seq: u64, pub def: StatePropSpec }
@@ -688,7 +688,89 @@ pub fn ContentPackBuilder.add_item(mut b: ContentPackBuilder, ns: str, path: str
     d.id_hash = id_hash(ns, path)
     d.name_off = sid
     d.name_len = 0u32
-    b.items.push(ItemEntry { seq: b.items.len(), def: d })
+    b.items.push(ItemEntry { seq: b.items.len(), def: d, tab_hash: .None })
+}
+
+priv fn find_latest_item_seq(b: ContentPackBuilder, ns: str, path: str) -> Option<u64> {
+    let h: u64 = id_hash(ns, path)
+    let rem: u64 = b.items.len()
+    while rem > 0u64 {
+        rem -= 1u64
+        if b.items[rem].def.id_hash == h {
+            let sid: u64 = b.items[rem].def.name_off.to_u64()
+            if sid < b.pool_strs.len() && str_eq_full_id(b.pool_strs[sid], ns, path) {
+                return .Some(rem)
+            }
+        }
+    }
+    .None
+}
+
+priv fn stage_item_tab_hash(mut b: ContentPackBuilder, seq: u64, tab_hash: u64) {
+    if seq < b.items.len() {
+        b.items[seq].tab_hash = .Some(tab_hash)
+    }
+}
+
+/// Adds an `ItemDef` keyed by `id_hash(ns, path)` and links its `tab_id` to `tab_ns:tab_path`.
+///
+/// The target tab may be registered via `add_creative_tab` either before or after this call.
+/// `finish` and `finish_checked` resolve the link to the final sorted zero-based `TBL_CREATIVE_TAB`
+/// index, or `CREATIVE_TAB_UNASSIGNED` if no matching tab is present in the pack.
+pub fn ContentPackBuilder.add_item_in_tab(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    def: ItemDef,
+    tab_ns: str,
+    tab_path: str
+) {
+    let seq: u64 = b.items.len()
+    ContentPackBuilder.add_item(mut b, ns, path, def)
+    stage_item_tab_hash(mut b, seq, id_hash(tab_ns, tab_path))
+}
+
+/// Links the most recently added item matching `item_ns:item_path` to creative tab `tab_ns:tab_path`.
+///
+/// The target tab may be registered before or after this call. `finish` and `finish_checked`
+/// resolve the link to the final sorted zero-based `TBL_CREATIVE_TAB` index, or
+/// `CREATIVE_TAB_UNASSIGNED` if the tab is absent. Returns `true` if a matching item was updated,
+/// or `false` if no such item exists in the builder.
+pub fn ContentPackBuilder.set_item_creative_tab(
+    mut b: ContentPackBuilder,
+    item_ns: str,
+    item_path: str,
+    tab_ns: str,
+    tab_path: str
+) -> bool {
+    if find_latest_item_seq(b, item_ns, item_path) is .Some(seq) {
+        stage_item_tab_hash(mut b, seq, id_hash(tab_ns, tab_path))
+        return true
+    }
+    false
+}
+
+/// Links the most recently added item with `id_hash == item_hash` to the creative tab with
+/// `id_hash == tab_hash` without allocating strings.
+///
+/// The target tab may be registered before or after this call. `finish` and `finish_checked`
+/// resolve `tab_hash` to the final sorted zero-based `TBL_CREATIVE_TAB` index, or
+/// `CREATIVE_TAB_UNASSIGNED` if absent. Returns `true` if a matching item was updated, or `false`
+/// if no such item exists in the builder.
+pub fn ContentPackBuilder.set_item_creative_tab_hash(
+    mut b: ContentPackBuilder,
+    item_hash: u64,
+    tab_hash: u64
+) -> bool {
+    let rem: u64 = b.items.len()
+    while rem > 0u64 {
+        rem -= 1u64
+        if b.items[rem].def.id_hash == item_hash {
+            b.items[rem].tab_hash = .Some(tab_hash)
+            return true
+        }
+    }
+    false
 }
 
 /// Adds a `FluidDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
@@ -896,7 +978,126 @@ pub fn ContentPackBuilder.add_creative_tab(
     d.name_len = 0u32
     d.title_off = tid
     d.title_len = 0u32
-    b.creative_tabs.push(CreativeTabEntry { seq: b.creative_tabs.len(), def: d })
+    b.creative_tabs.push(CreativeTabEntry { seq: b.creative_tabs.len(), def: d, icon_item_hash: .None })
+}
+
+priv fn find_latest_creative_tab_seq(b: ContentPackBuilder, ns: str, path: str) -> Option<u64> {
+    let h: u64 = id_hash(ns, path)
+    let rem: u64 = b.creative_tabs.len()
+    while rem > 0u64 {
+        rem -= 1u64
+        if b.creative_tabs[rem].def.id_hash == h {
+            let sid: u64 = b.creative_tabs[rem].def.name_off.to_u64()
+            if sid < b.pool_strs.len() && str_eq_full_id(b.pool_strs[sid], ns, path) {
+                return .Some(rem)
+            }
+        }
+    }
+    .None
+}
+
+priv fn stage_creative_tab_icon_hash(mut b: ContentPackBuilder, seq: u64, icon_item_hash: u64) {
+    if seq < b.creative_tabs.len() {
+        b.creative_tabs[seq].icon_item_hash = .Some(icon_item_hash)
+    }
+}
+
+priv fn find_sorted_creative_tab_index(tabs: [CreativeTabEntry], target_hash: u64) -> u32 {
+    let lo: u64 = 0u64
+    let up: u64 = tabs.len()
+    while lo < up {
+        let mid: u64 = lo + ((up - lo) >> 1u64)
+        if tabs[mid].def.id_hash < target_hash {
+            lo = mid + 1u64
+        } else {
+            up = mid
+        }
+    }
+    if lo < tabs.len() && lo < CREATIVE_TAB_HIDDEN.to_u64() && tabs[lo].def.id_hash == target_hash {
+        return lo.to_u32()
+    }
+    CREATIVE_TAB_UNASSIGNED
+}
+
+priv fn find_sorted_item_index(items: [ItemEntry], target_hash: u64) -> u32 {
+    let lo: u64 = 0u64
+    let up: u64 = items.len()
+    while lo < up {
+        let mid: u64 = lo + ((up - lo) >> 1u64)
+        if items[mid].def.id_hash < target_hash {
+            lo = mid + 1u64
+        } else {
+            up = mid
+        }
+    }
+    if lo < items.len() && lo < CREATIVE_TAB_ICON_NONE.to_u64() && items[lo].def.id_hash == target_hash {
+        return lo.to_u32()
+    }
+    CREATIVE_TAB_ICON_NONE
+}
+
+/// Adds a `CreativeTabDef` keyed by `id_hash(ns, path)` with a deduplicated `title` key and links
+/// its `icon_item_id` to `icon_ns:icon_path`.
+///
+/// The icon item may be registered via `add_item` either before or after this call. `finish` and
+/// `finish_checked` resolve the link to the final sorted zero-based `TBL_ITEM` index, or
+/// `CREATIVE_TAB_ICON_NONE` if no matching item is present in the pack.
+pub fn ContentPackBuilder.add_creative_tab_with_icon(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    title: str,
+    def: CreativeTabDef,
+    icon_ns: str,
+    icon_path: str
+) {
+    let seq: u64 = b.creative_tabs.len()
+    ContentPackBuilder.add_creative_tab(mut b, ns, path, title, def)
+    stage_creative_tab_icon_hash(mut b, seq, id_hash(icon_ns, icon_path))
+}
+
+/// Links the most recently added creative tab matching `tab_ns:tab_path` to icon item
+/// `icon_ns:icon_path`.
+///
+/// The icon item may be registered before or after this call. `finish` and `finish_checked`
+/// resolve the link to the final sorted zero-based `TBL_ITEM` index, or `CREATIVE_TAB_ICON_NONE`
+/// if the item is absent. Returns `true` if a matching tab was updated, or `false` if no such tab
+/// exists in the builder.
+pub fn ContentPackBuilder.set_creative_tab_icon(
+    mut b: ContentPackBuilder,
+    tab_ns: str,
+    tab_path: str,
+    icon_ns: str,
+    icon_path: str
+) -> bool {
+    if find_latest_creative_tab_seq(b, tab_ns, tab_path) is .Some(seq) {
+        stage_creative_tab_icon_hash(mut b, seq, id_hash(icon_ns, icon_path))
+        return true
+    }
+    false
+}
+
+/// Links the most recently added creative tab with `id_hash == tab_hash` to the icon item with
+/// `id_hash == icon_item_hash` without allocating strings.
+///
+/// The icon item may be registered before or after this call. `finish` and `finish_checked`
+/// resolve `icon_item_hash` to the final sorted zero-based `TBL_ITEM` index, or
+/// `CREATIVE_TAB_ICON_NONE` if absent. Returns `true` if a matching tab was updated, or `false`
+/// if no such tab exists in the builder.
+pub fn ContentPackBuilder.set_creative_tab_icon_hash(
+    mut b: ContentPackBuilder,
+    tab_hash: u64,
+    icon_item_hash: u64
+) -> bool {
+    let rem: u64 = b.creative_tabs.len()
+    while rem > 0u64 {
+        rem -= 1u64
+        if b.creative_tabs[rem].def.id_hash == tab_hash {
+            b.creative_tabs[rem].icon_item_hash = .Some(icon_item_hash)
+            return true
+        }
+    }
+    false
 }
 
 /// Adds a `KeybindDef` keyed by `id_hash(ns, path)` with a non-empty deduplicated `category` key.
@@ -1049,6 +1250,26 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         i += 1u64
     }
 
+    // Resolve and sort TBL_CREATIVE_TAB ahead of TBL_ITEM emission so staged item tab_hash links
+    // resolve directly to final sorted zero-based TBL_CREATIVE_TAB indices without extra memory.
+    let tab_n: u64 = b.creative_tabs.len()
+    i = 0u64
+    while i < tab_n {
+        let sp: StrSpan = resolve_span(spans, b.creative_tabs[i].def.name_off)
+        let tp: StrSpan = resolve_span(spans, b.creative_tabs[i].def.title_off)
+        b.creative_tabs[i].def.name_off = sp.off
+        b.creative_tabs[i].def.name_len = sp.len
+        b.creative_tabs[i].def.title_off = tp.off
+        b.creative_tabs[i].def.title_len = tp.len
+        i += 1u64
+    }
+    if tab_n > 1u64 {
+        let sl = b.creative_tabs.items.slice_mut(0u64, tab_n)
+        std.slice.sort_by(mut sl, |a: CreativeTabEntry, c: CreativeTabEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+
     // Table 1: ItemDef (88 B)
     n = b.items.len()
     i = 0u64
@@ -1071,6 +1292,10 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     i = 0u64
     while i < n {
         let d: ItemDef = b.items[i].def
+        let resolved_tab_id: u32 = match b.items[i].tab_hash {
+            .Some(th) => find_sorted_creative_tab_index(b.creative_tabs.view_of(), th),
+            .None => d.tab_id,
+        }
         push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
         out.push_u16_le(d.max_stack)
         out.push_u16_le(d.enchantability)
@@ -1092,7 +1317,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         out.push_u64_le(d.energy_cap)
         out.push_u32_le(d.block_id)
         out.push_u32_le(d.model_id)
-        out.push_u32_le(d.tab_id)
+        out.push_u32_le(resolved_tab_id)
         out.push_u32_le(0u32)
         i += 1u64
     }
@@ -1447,24 +1672,8 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         i += 1u64
     }
 
-    // Table 12: CreativeTabDef (32 B)
+    // Table 12: CreativeTabDef (32 B; string spans resolved and sorted before Table 1 above)
     n = b.creative_tabs.len()
-    i = 0u64
-    while i < n {
-        let sp: StrSpan = resolve_span(spans, b.creative_tabs[i].def.name_off)
-        let tp: StrSpan = resolve_span(spans, b.creative_tabs[i].def.title_off)
-        b.creative_tabs[i].def.name_off = sp.off
-        b.creative_tabs[i].def.name_len = sp.len
-        b.creative_tabs[i].def.title_off = tp.off
-        b.creative_tabs[i].def.title_len = tp.len
-        i += 1u64
-    }
-    if n > 1u64 {
-        let sl = b.creative_tabs.items.slice_mut(0u64, n)
-        std.slice.sort_by(mut sl, |a: CreativeTabEntry, c: CreativeTabEntry| -> Ordering {
-            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
-        })
-    }
     pad_8(mut out)
     if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_CREATIVE_TAB, out.len(), n) {
         return .Err(.TableOutOfBounds)
@@ -1472,10 +1681,14 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     i = 0u64
     while i < n {
         let d: CreativeTabDef = b.creative_tabs[i].def
+        let resolved_icon_id: u32 = match b.creative_tabs[i].icon_item_hash {
+            .Some(ih) => find_sorted_item_index(b.items.view_of(), ih),
+            .None => d.icon_item_id,
+        }
         push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
         out.push_u32_le(d.title_off)
         out.push_u32_le(d.title_len)
-        out.push_u32_le(d.icon_item_id)
+        out.push_u32_le(resolved_icon_id)
         out.push_u16_le(d.sort_order)
         out.push_u16_le(d.flags)
         i += 1u64

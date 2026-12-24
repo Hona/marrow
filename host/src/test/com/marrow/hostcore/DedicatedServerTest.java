@@ -49,6 +49,7 @@ public final class DedicatedServerTest {
     /** Top-level {@code com.marrow.mc264} classes that are only ever loaded on a client. */
     private static final Set<String> CLIENT_ONLY_ADAPTER_CLASSES = Set.of(
         "AnimatedSpriteAccel",
+        "CreativeTabPages",
         "EntityCullBridge",
         "HudCacheBridge",
         "LightPass",

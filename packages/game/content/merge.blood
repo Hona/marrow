@@ -2,9 +2,9 @@ namespace content
 
 // Pure-Blood, zero-capability (`caps: []`) deterministic multi-pack `MCNT` v1 merge.
 // Merges all 16 definition tables of every input into one sorted `ContentPackBuilder`
-// (assigning strictly contiguous `0..N-1` indices per table), and remaps trailing `MSHP`,
-// `MSH2`, and `MBSP` blockstate-property indices via canonical `id_hash` lookup against the
-// merged `TBL_STATE_PROP` table.
+// (assigning strictly contiguous `0..N-1` indices per table), remaps `ItemDef.tab_id` and
+// `CreativeTabDef.icon_item_id` via canonical `id_hash` lookup against the merged tables, and
+// remaps trailing `MSHP`, `MSH2`, and `MBSP` blockstate-property indices against `TBL_STATE_PROP`.
 
 /// Errors returned by `merge_content_packs_strict` and `merge_content_packs_keep_first`.
 @derive(Copy, Eq)
@@ -106,7 +106,20 @@ priv fn copy_record(
     if table == TBL_BLOCK {
         copy_block(raw, view, idx, ns, path, decode_block(raw, at), mut b)
     } else if table == TBL_ITEM {
-        b.add_item(ns, path, decode_item(raw, at))
+        let d: ItemDef = decode_item(raw, at)
+        let src_tab_count: u32 = view.count(TBL_CREATIVE_TAB)
+        if d.tab_id < src_tab_count {
+            let tab_at: u64 = view.tab_off[TBL_CREATIVE_TAB].to_u64() + d.tab_id.to_u64() * view.tab_stride[TBL_CREATIVE_TAB].to_u64()
+            let src_tab_hash: u64 = wire.get_u64_le(raw, tab_at)
+            let seq: u64 = b.items.len()
+            b.add_item(ns, path, d)
+            stage_item_tab_hash(mut b, seq, src_tab_hash)
+        } else {
+            if d.tab_id != CREATIVE_TAB_HIDDEN {
+                d.tab_id = CREATIVE_TAB_UNASSIGNED
+            }
+            b.add_item(ns, path, d)
+        }
     } else if table == TBL_FLUID {
         b.add_fluid(ns, path, decode_fluid(raw, at))
     } else if table == TBL_CHEMICAL {
@@ -142,7 +155,18 @@ priv fn copy_record(
         b.add_dimension(ns, path, decode_dimension(raw, at))
     } else if table == TBL_CREATIVE_TAB {
         let d: CreativeTabDef = decode_creative_tab(raw, at)
-        b.add_creative_tab(ns, path, pool_text(view, raw, d.title_off, d.title_len), d)
+        let title: str = pool_text(view, raw, d.title_off, d.title_len)
+        let src_item_count: u32 = view.count(TBL_ITEM)
+        if d.icon_item_id < src_item_count {
+            let item_at: u64 = view.tab_off[TBL_ITEM].to_u64() + d.icon_item_id.to_u64() * view.tab_stride[TBL_ITEM].to_u64()
+            let src_icon_hash: u64 = wire.get_u64_le(raw, item_at)
+            let seq: u64 = b.creative_tabs.len()
+            b.add_creative_tab(ns, path, title, d)
+            stage_creative_tab_icon_hash(mut b, seq, src_icon_hash)
+        } else {
+            d.icon_item_id = CREATIVE_TAB_ICON_NONE
+            b.add_creative_tab(ns, path, title, d)
+        }
     } else if table == TBL_KEYBIND {
         if decode_keybind(raw, at, view.str_pool_off.to_u64(), view.str_pool_len.to_u64()) is .Some(d) {
             b.add_keybind(ns, path, pool_text(view, raw, d.category_off, d.category_len), d)

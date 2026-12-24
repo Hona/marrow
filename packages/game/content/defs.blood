@@ -278,6 +278,13 @@ pub const DIM_BED_WORKS: u32 = 1u32 << 4u32
 /// `DimensionDef.flags`: respawn anchors work without exploding.
 pub const DIM_ANCHOR_WORKS: u32 = 1u32 << 5u32
 
+/// `ItemDef.tab_id` sentinel: item has no assigned creative tab and falls back to `marrow:mods`.
+pub const CREATIVE_TAB_UNASSIGNED: u32 = 0xFFFF_FFFFu32
+/// `ItemDef.tab_id` sentinel: item is intentionally hidden from all creative tabs (including `marrow:mods`).
+pub const CREATIVE_TAB_HIDDEN: u32 = 0xFFFF_FFFEu32
+/// `CreativeTabDef.icon_item_id` sentinel: tab declares no explicit icon item and falls back to its first item.
+pub const CREATIVE_TAB_ICON_NONE: u32 = 0xFFFF_FFFFu32
+
 /// `KeybindDef.mod_mask`: Shift modifier required.
 pub const KEYMOD_SHIFT: u16 = 1u16 << 0u16
 /// `KeybindDef.mod_mask`: Control modifier required.
@@ -733,7 +740,7 @@ pub struct ItemDef {
     pub block_id: u32
     /// Packed model identifier.
     pub model_id: u32
-    /// Creative tab identifier.
+    /// Zero-based sorted `TBL_CREATIVE_TAB` index, `CREATIVE_TAB_UNASSIGNED`, or `CREATIVE_TAB_HIDDEN`.
     pub tab_id: u32
 }
 
@@ -1018,7 +1025,7 @@ pub struct CreativeTabDef {
     pub title_off: u32
     /// Byte length of UTF-8 title translation key in the string pool.
     pub title_len: u32
-    /// Item ID displayed as the tab icon.
+    /// Zero-based sorted `TBL_ITEM` index displayed as the tab icon, or `CREATIVE_TAB_ICON_NONE`.
     pub icon_item_id: u32
     /// Deterministic tab sort order.
     pub sort_order: u16

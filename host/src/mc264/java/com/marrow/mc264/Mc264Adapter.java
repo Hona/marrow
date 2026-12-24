@@ -700,6 +700,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (worldBridge != null) {
             worldBridge.close();
         }
+        if (!runtime.isDedicatedServer()) {
+            CreativeTabPages.reset();
+        }
         marrowScreenOpen = false;
         if (active == this) {
             active = null;
@@ -4084,9 +4087,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return 0;
         }
         McntDefs.CreativeTabDef[] sorted = tabs.clone();
-        Arrays.sort(sorted, Comparator
-            .comparingInt(McntDefs.CreativeTabDef::sortOrder)
-            .thenComparingInt(McntDefs.CreativeTabDef::defId));
+        Arrays.sort(sorted, McntDefs.CREATIVE_TAB_ORDER);
         HashMap<Integer, McntDefs.CreativeTabDef> tabsByDefId = new HashMap<>(Math.max(8, sorted.length * 2));
         McntDefs.CreativeTabDef declaredDefault = null;
         for (McntDefs.CreativeTabDef td : sorted) {
@@ -4099,6 +4100,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         LinkedHashSet<Item> unassigned = new LinkedHashSet<>();
         for (RegisteredModItem ri : modItems) {
             if (ri.item() == null || ri.item() == Items.AIR) {
+                continue;
+            }
+            if (ri.def().tabId == McntDefs.CREATIVE_TAB_HIDDEN) {
                 continue;
             }
             McntDefs.CreativeTabDef target = McntDefs.resolveCreativeTab(ri.def().id, ri.def().tabId, tabsByDefId);
@@ -4144,7 +4148,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 continue;
             }
             List<Item> contents = assigned != null ? List.copyOf(assigned) : List.of();
-            Item iconCandidate = itemsByDefId.get(td.iconItemId());
+            Item iconCandidate = td.iconItemId() == McntDefs.CREATIVE_TAB_ICON_NONE
+                ? null
+                : itemsByDefId.get(td.iconItemId());
             Item icon = (iconCandidate != null && iconCandidate != Items.AIR)
                 ? iconCandidate
                 : (!contents.isEmpty() ? contents.getFirst() : Items.CHEST);
@@ -4211,7 +4217,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (item != null && item != Items.AIR && item.isEnabled(params.enabledFeatures())) {
                 ItemStack stack = new ItemStack(item);
                 display.add(stack);
-                search.add(stack);
+                search.add(stack.copy());
             }
         }
     }
@@ -5159,6 +5165,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.clientRecipes != null) {
             ad.clientRecipes.clear(ad.runtime);
         }
+        CreativeTabPages.reset();
         ad.audio.onWorldClosed();
         ad.leaveRemoteServer();
     }
@@ -5183,6 +5190,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.clientRecipes != null) {
             ad.clientRecipes.resetLocal();
         }
+        CreativeTabPages.reset();
         ad.audio.shutdown();
         ad.worldBridge.close();
         if (ad.lightPass != null) {
