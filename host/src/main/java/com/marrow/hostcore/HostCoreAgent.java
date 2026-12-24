@@ -1307,8 +1307,9 @@ public final class HostCoreAgent {
                         }
                         boolean hitCore = Mc264Hooks.isTargetClass(className, ded);
                         boolean hitAccel = Mc264RenderAccelHooks.isTargetClass(className, ded);
+                        boolean hitTerrain = Mc264TerrainHooks.isTargetClass(className, ded);
                         boolean hitScene = Mc264SceneHooks.isTargetClass(className, ded);
-                        if (!hitCore && !hitAccel && !hitScene) {
+                        if (!hitCore && !hitAccel && !hitTerrain && !hitScene) {
                             return null;
                         }
                         try {
@@ -1325,6 +1326,13 @@ public final class HostCoreAgent {
                             }
                             if (hitAccel) {
                                 byte[] p = Mc264RenderAccelHooks.patchClass(className, cur, ded, resolver);
+                                if (p != null) {
+                                    cur = p;
+                                    changed = true;
+                                }
+                            }
+                            if (hitTerrain) {
+                                byte[] p = Mc264TerrainHooks.patchClass(className, cur, ded, resolver);
                                 if (p != null) {
                                     cur = p;
                                     changed = true;
@@ -1351,6 +1359,7 @@ public final class HostCoreAgent {
                 //    BEFORE registering tx264 to prevent re-entrant LinkageError inside transform().
                 int targetCount264 = Mc264Hooks.targetClasses(ded).size()
                     + Mc264RenderAccelHooks.targetClasses(ded).size()
+                    + Mc264TerrainHooks.targetClasses(ded).size()
                     + Mc264SceneHooks.targetClasses(ded).size();
                 Mc264RenderAccelHooks.setClotPaths(clotProp);
                 resolverCache264.put(
