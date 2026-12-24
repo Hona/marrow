@@ -2,6 +2,107 @@
 
 What changed in Marrow, newest first.
 
+## 2026-12-24 v0.3.4
+
+### Highlights
+
+- **Zero-OpenGL Core and 12 MiB Shared MRHI Arena**: The runtime, UI engine, and agent now run purely on Renderpearl (Vulkan and native Metal 3) with `gl_dispatch.c` and all OS OpenGL linking removed. A 3-frame shared-memory `MRHI` arena lifts world streams to `1 MiB`, UI batches to `16,384` instances, upload chunks to `2 MiB`, and custom SPIR-V shaders past `60 KiB`, while keeping mod rendering alive when `-Dmarrow.agent=false`. ([#129](https://github.com/MarrowMC/marrow/pull/129), [#132](https://github.com/MarrowMC/marrow/pull/132), [#144](https://github.com/MarrowMC/marrow/pull/144), [#184](https://github.com/MarrowMC/marrow/pull/184), [#196](https://github.com/MarrowMC/marrow/pull/196))
+- **Windows Default-Stack Fix and 256-Slot Packs**: You can now run fused `.clot` mods on Windows with the default `1024 KiB` JVM stack without `-Xss`, after boxing runtime hot slots cut the peak `marrow.dll` stack frame from `682 KiB` to `112 KiB`. Packs can also mount up to `256` separate `.clot` files (up from `16`) and fail closed on overflow. ([#142](https://github.com/MarrowMC/marrow/pull/142), [#180](https://github.com/MarrowMC/marrow/pull/180))
+- **Append-Only ABI v4 and Additive SDK Compatibility**: `MarrowServiceVtable` is now append-only at ABI v4 with `SDK1` per-service prefix hashing, so future additive SDK opcodes keep existing ABI v4 `.bmod` and `.clot` binaries loading without a rebuild. Pre-v4 binaries fail closed. ([#148](https://github.com/MarrowMC/marrow/pull/148))
+- **Full Minecraft 26.4.1 World, Content, and Multiplayer Wiring**: Mods now get live chunk streaming into `WorldRead`, remote-server client mirroring, real S2C/C2S `Net` packets, `MBLB` vanilla block bases, `BlockDef.stateBits`, custom block shapes, sounds, creative tabs, rideable entities with up to 16 seats, and persistent `Save.cfg_set` configs. ([#131](https://github.com/MarrowMC/marrow/pull/131), [#175](https://github.com/MarrowMC/marrow/pull/175), [#176](https://github.com/MarrowMC/marrow/pull/176), [#181](https://github.com/MarrowMC/marrow/pull/181), [#183](https://github.com/MarrowMC/marrow/pull/183), [#186](https://github.com/MarrowMC/marrow/pull/186), [#188](https://github.com/MarrowMC/marrow/pull/188), [#191](https://github.com/MarrowMC/marrow/pull/191))
+- **Bloodstream Looks and Crisp Metal 3 Item Icons**: Installed Bloodstream Looks now render on Minecraft `26.4.1` through a built-in Renderpearl fullscreen pass on Vulkan and Metal 3. Native Metal 3 also honors `RenderArea` viewport, scissor, and sub-rect clears so hotbar and toast item icons match Vulkan. ([#168](https://github.com/MarrowMC/marrow/pull/168), [#185](https://github.com/MarrowMC/marrow/pull/185))
+
+### Breaking changes
+
+- **`.bmod` vtable ABI bumped from 3 to 4 (`SDK_SCHEMA_HASH = 0xB0DCC11B2FC9317A`, 174 ops)**: `fn_log_call` and `fn_alloc_scratch` moved into a fixed 64-byte header so service slots are strictly append-only at `64 + 8 * svc_id`. Rebuild `v0.3.3` and earlier `.bmod`/`.clot` files with `marrow fuse --compile`; older ABI v3 binaries fail closed at load time. ([#148](https://github.com/MarrowMC/marrow/pull/148))
+
+### Core & Runtime
+
+#### Improvements
+
+- Raise the mounted `.clot` slot limit from `16` to `256`, fail closed on overflow, and sort `requiredPackHash` deterministically. ([#142](https://github.com/MarrowMC/marrow/pull/142))
+- Add append-only `MarrowServiceVtable` ABI v4 and `SDK1` per-service prefix-hash compatibility checks in the loader, and expose `active_mods` and `failed_mods` in `GET /state`. ([#148](https://github.com/MarrowMC/marrow/pull/148))
+- Store 8-byte `std.Box<T>` handles in `std.hot` runtime slots (`RuntimeCore`, `HostBridge`, `ui.UiContext`, `RtGlAux`) and borrow in place, cutting peak `marrow.dll` `__chkstk` frames from `682 KiB` to `112 KiB` (`113.9 KiB` at release) and removing per-call `SVC_UI` struct copies. ([#180](https://github.com/MarrowMC/marrow/pull/180))
+- Add schema-driven `26.4.1` host wiring status metadata across `wire`, `manifest`, `cli`, and `host`. ([#182](https://github.com/MarrowMC/marrow/pull/182))
+
+#### Bug fixes
+
+- Persist `marrow.Save.cfg_set` entries atomically per mod to `<game_dir>/config/<mod_id>.bcfg` and reload them before `on_init`. ([#175](https://github.com/MarrowMC/marrow/pull/175))
+- Fix Windows `EXCEPTION_STACK_OVERFLOW` (`0xc00000fd`) when loading `.clot` mods on the default `1024 KiB` JVM stack. ([#180](https://github.com/MarrowMC/marrow/pull/180))
+- Fix `ai.AStar3D` search expansion so goals across flat open ground finish within the default `max_expansions` budget (60 blocks along both x and z now finishes in 120 expansions instead of exhausting 4096). Thanks [@andresmarpz](https://github.com/andresmarpz). ([#167](https://github.com/MarrowMC/marrow/pull/167))
+- Isolate `save_blob` writes on remote multiplayer servers so they never drop or leak into the last singleplayer world. ([#188](https://github.com/MarrowMC/marrow/pull/188))
+- Keep `HOOK_FRAME_BEGIN` active for client render and HUD mods when `-Dmarrow.agent=false`, and drop retired GL shader hooks from `rt_compute_active_hooks`. ([#196](https://github.com/MarrowMC/marrow/pull/196))
+
+### SDK
+
+#### Improvements
+
+- Add `Input` logical action and local view-angle reads plus a separate client-only `.InputWrite` capability to hold, click, and turn through vanilla input. ([#130](https://github.com/MarrowMC/marrow/pull/130))
+- Add `Ui` open-menu inspection and a client-only `.MenuWrite` capability for container screens (chests, furnaces, crafting tables, enchanting tables, stonecutters, lecterns, and player inventory). ([#139](https://github.com/MarrowMC/marrow/pull/139))
+- Add `Ui.menu_offers` and `MenuWrite.menu_select_trade` for villager and wandering-trader merchant menus. ([#146](https://github.com/MarrowMC/marrow/pull/146))
+- Add additive `MBLB` vanilla block bases so a `BlockDef` can inherit stairs, slab, wall, fence, fence gate, pane, door, trapdoor, button, pressure plate, or pillar behavior. ([#176](https://github.com/MarrowMC/marrow/pull/176))
+- Add rideable mod entities with up to 16 yaw-rotated passenger seats, mount/dismount, server-sampled driver input, and smooth movement. ([#181](https://github.com/MarrowMC/marrow/pull/181))
+
+### Host
+
+#### Improvements
+
+- Wire all 9 `MCNT` `BlockDef.stateBits` flags, `LIT`-gated light levels, and placement states into `MarrowBlock`. ([#131](https://github.com/MarrowMC/marrow/pull/131))
+- Allow selecting a fixed loopback agent HTTP port with `-Dmarrow.agent.port=<0..65535>`. ([#174](https://github.com/MarrowMC/marrow/pull/174))
+- Stream live Minecraft `26.4.1` chunk loads, block edits, sky/block light, and biomes into `ChunkIngestRing` for `WorldRead`. ([#186](https://github.com/MarrowMC/marrow/pull/186))
+- Register custom `MCNT` sounds, creative tabs (with a fallback `Marrow Mods` tab for unassigned mod items), and declared `MSHP`/`MSH2` block shapes. ([#191](https://github.com/MarrowMC/marrow/pull/191))
+
+#### Bug fixes
+
+- Redirect fatal SDL message boxes to stderr during headless `26.4.1` runs so no dialog pops up on the desktop. Thanks [@andresmarpz](https://github.com/andresmarpz). ([#134](https://github.com/MarrowMC/marrow/pull/134))
+- Translate physical SDL scancodes to SDK key codes at the host boundary and scope native text input to the visible HUD. Thanks [@AdityaVG13](https://github.com/AdityaVG13). ([#140](https://github.com/MarrowMC/marrow/pull/140))
+- Deliver `Ui.send_chat` (including leading `/` commands) and clipboard writes to the live `26.4.1` client. Thanks [@andresmarpz](https://github.com/andresmarpz). ([#177](https://github.com/MarrowMC/marrow/pull/177))
+- Wire live `tag_has`, redstone, `mesh_register`, and `host_caps_mask` against real `26.4.1` host and `.clot` state. ([#178](https://github.com/MarrowMC/marrow/pull/178))
+- Decode `MOD_BLOCK_STATE_BIT` in `WorldWrite.set_block` and `fill_box` (including `MBLB` blocks) and wire remaining `26.4.1` host commands. ([#179](https://github.com/MarrowMC/marrow/pull/179))
+- Wire `CMD_NET_SEND` for live S2C/C2S `Net` messages (`send_player`, `send_all`, `send_tracking`, and `send_server`) between clients and dedicated servers. ([#183](https://github.com/MarrowMC/marrow/pull/183))
+- Mirror remote-client inventory, nearby entities, feet position, pose, player list/UUIDs, selected hotbar slot, and XP into `WorldRead` when connected to a remote server. ([#188](https://github.com/MarrowMC/marrow/pull/188))
+- Wire live `block_state` probes so agent scenarios can inspect and assert real block IDs and properties in-world. ([#189](https://github.com/MarrowMC/marrow/pull/189))
+- Register a distinct entity renderer provider per mod entity type so mods with two or more entities no longer crash on duplicate registry values. ([#191](https://github.com/MarrowMC/marrow/pull/191))
+- Guard pre-freeze `BuiltInRegistries.CREATIVE_MODE_TAB` reads with `Holder.Reference.isBound()` so content mods do not crash during `Bootstrap`. ([#196](https://github.com/MarrowMC/marrow/pull/196))
+
+### Renderer
+
+#### Improvements
+
+- Remove `gl_api` from `packages/agent/agent` and `packages/engine/ui` (now zero-FFI pure Blood), delete `gl_dispatch.c`, and drop all OS OpenGL linking (`opengl32`, `OpenGL.framework`, `libGL`). ([#129](https://github.com/MarrowMC/marrow/pull/129), [#132](https://github.com/MarrowMC/marrow/pull/132), [#144](https://github.com/MarrowMC/marrow/pull/144))
+- Add a 3-frame `12 MiB` (`3 x 4 MiB`) shared-memory `MRHI` arena using 16-byte `(slot, offset, len, reserved)` descriptors with zero raw pointers, lifting world streams to `1 MiB`, UI batches to `16,384` instances, and upload chunks to `2 MiB`. ([#184](https://github.com/MarrowMC/marrow/pull/184))
+- Render Bloodstream Looks and built-in presets on Minecraft `26.4.1` through a Renderpearl fullscreen `MRHI` post-process pass on Vulkan and native Metal 3. ([#185](https://github.com/MarrowMC/marrow/pull/185))
+- Add a 64-byte per-slab `host_drained_count[3]` watermark header, route custom SPIR-V `RES_CREATE_MATERIAL_VFX` and `RES_CREATE_POST_PASS` uploads through the shared arena, and give post-GUI UI a dedicated 3-frame `uiDynVboRing`. ([#196](https://github.com/MarrowMC/marrow/pull/196))
+
+#### Bug fixes
+
+- Honor `RenderArea` full-attachment viewport, clamped scissor, and sub-rect clears in native macOS `MetalBackend` so hotbar and recipe-toast item icons match Vulkan. ([#168](https://github.com/MarrowMC/marrow/pull/168))
+- Reuse a thread-local direct scratch buffer in `RenderpearlMrhiReplayer` instead of allocating per call. ([#180](https://github.com/MarrowMC/marrow/pull/180))
+- Rotate `MRHI` arena slabs on `frame_index` changes so mod HUDs and 3D draws no longer stop after slab 0 fills with `-Dmarrow.agent=false`, discard orphaned world streams on world exit, and count/log dropped submits instead of dropping silently. ([#196](https://github.com/MarrowMC/marrow/pull/196))
+
+### CLI & Installers
+
+#### Improvements
+
+- Select only host- and schema-matched prebuilt `clot-<target>` registry layers in `marrow add`, `marrow play`, `marrow update`, and `marrow sync`. ([#143](https://github.com/MarrowMC/marrow/pull/143))
+- Fail `marrow mc-driver` and `marrow e2e` when `failed_mods > 0`, and add `--agent-port <0..65535>` to `marrow mc-driver`. ([#148](https://github.com/MarrowMC/marrow/pull/148), [#174](https://github.com/MarrowMC/marrow/pull/174))
+- Warn in `marrow check` and `marrow fuse` when a mod declares hooks that currently run only in `SimHost`. ([#182](https://github.com/MarrowMC/marrow/pull/182))
+- Print exact filenames and reasons for skipped `SERVER_DATA` entries, check `26.4.1` recipes and tags during packing, and add `marrow fuse --timings` phase breakdowns. ([#187](https://github.com/MarrowMC/marrow/pull/187))
+
+#### Bug fixes
+
+- Target Minecraft `26.4.1` only in `mc-driver` and `test-tiers`. ([#133](https://github.com/MarrowMC/marrow/pull/133))
+
+### Site & Docs
+
+#### Improvements
+
+- Add a unified `/download/` page and standalone `/changelog/` page, and update `llms.txt` and docs for Minecraft `26.4.1`, SDK v3, ABI v4, and the patch-only `0.3.x` release policy. ([`39813f4`](https://github.com/MarrowMC/marrow/commit/39813f4d), [`b4d2b2b`](https://github.com/MarrowMC/marrow/commit/b4d2b2b2), [#147](https://github.com/MarrowMC/marrow/pull/147), [`f0e4944`](https://github.com/MarrowMC/marrow/commit/f0e49441), [`1a2919f`](https://github.com/MarrowMC/marrow/commit/1a2919fc), [`17c07ac`](https://github.com/MarrowMC/marrow/commit/17c07ac4))
+- Expose latest prebuilt `.clot` targets directly in `/registry/v1/index.json`. ([#190](https://github.com/MarrowMC/marrow/pull/190))
+- Unify the stone tab strip and improve mobile/desktop Lighthouse performance (LCP, CLS, TBT, contrast, and metric-matched Geist fallback fonts) across `marrowmc.com`. ([#135](https://github.com/MarrowMC/marrow/pull/135), [#141](https://github.com/MarrowMC/marrow/pull/141), [#145](https://github.com/MarrowMC/marrow/pull/145), [#149](https://github.com/MarrowMC/marrow/pull/149), [#166](https://github.com/MarrowMC/marrow/pull/166))
+
+**Full Changelog**: https://github.com/MarrowMC/marrow/compare/v0.3.3...v0.3.4
+
 ## 2026-12-24 v0.3.3
 
 ### Highlights
