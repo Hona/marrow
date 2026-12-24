@@ -58,6 +58,7 @@ public final class HostCoreRuntimeTest {
             testIssues172And173RemoteClientAndInventoryMirror(tmp);
             testIssue163AgentBlockStateProbes(tmp);
             testIssue193Mem1PlayerNameEncoding();
+            testIssue199PlayerInvWritesAndForceRepublish(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -1422,6 +1423,151 @@ public final class HostCoreRuntimeTest {
         }
     }
 
+    private static void testIssue199PlayerInvWritesAndForceRepublish(Path tmp) throws Exception {
+        check(HostAbi.isCmdWired(HostAbi.CMD_SET_PLAYER_SLOT), "i199: CMD_SET_PLAYER_SLOT marked Wired");
+        check(HostAbi.isCmdWired(HostAbi.CMD_SET_CARRIED), "i199: CMD_SET_CARRIED marked Wired");
+        checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i199: ABI_SCHEMA_HASH preserved");
+
+        Path gameDir = tmp.resolve("i199-game").toAbsolutePath().normalize();
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, gameDir, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            check(rt.init(0L), "i199: init succeeds");
+            long localPid = (1L << 32) | 17L;
+            long remotePid = (1L << 32) | 33L;
+            long cobbleHash = Xxh64.hash("minecraft:cobblestone");
+            long pearlHash = Xxh64.hash("minecraft:ender_pearl");
+
+            OffHeapRegion frame = rt.hostFrame();
+            frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, localPid);
+
+            check(rt.playerInvSync().registerPlayer(localPid), "i199: register local player");
+            check(rt.playerInvSync().registerPlayer(remotePid), "i199: register remote player");
+            rt.playerInvSync().syncSlot(localPid, 0, cobbleHash, 64, 64, 0);
+            rt.playerInvSync().syncSlot(localPid, PlayerInvSync.PLAYER_CARRIED_SLOT, pearlHash, 4, 16, 0);
+            rt.playerInvSync().syncSlot(remotePid, 0, cobbleHash, 32, 64, 0);
+
+            byte[] inv = new byte[PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES];
+            check(PlayerInvSync.encodeStackLe(inv, 0, cobbleHash, 64, 64, 0), "i199: encode slot 0");
+            check(rt.publishPlayerInventory(inv, 0), "i199: initial publish");
+            checkEq(1, frame.getInt(HostAbi.HF_PLAYER_INV_GEN), "i199: gen 1");
+            check(!rt.publishPlayerInventory(inv, 0), "i199: duplicate suppressed");
+
+            // Explicit force=true bypasses dedup without changing snapshot bytes.
+            check(rt.publishPlayerInventory(inv, 0, true), "i199: force publish bypasses dedup");
+            checkEq(2, frame.getInt(HostAbi.HF_PLAYER_INV_GEN), "i199: gen 2");
+            check(!rt.publishPlayerInventory(inv, 0), "i199: duplicate suppressed after force");
+
+            // invalidatePlayerInventory keeps HF_PLAYER_INV_ADDR mapped and forces next publish.
+            long addrBefore = frame.loadLongAcquire(HostAbi.HF_PLAYER_INV_ADDR);
+            rt.invalidatePlayerInventory();
+            checkEq(addrBefore, frame.loadLongAcquire(HostAbi.HF_PLAYER_INV_ADDR), "i199: addr stays mapped");
+            check(rt.publishPlayerInventory(inv, 0), "i199: publish after invalidate succeeds");
+            checkEq(3, frame.getInt(HostAbi.HF_PLAYER_INV_GEN), "i199: gen 3");
+
+            final boolean[] accept = new boolean[] { false };
+            final List<String> rejected = new ArrayList<String>();
+            final List<Integer> appliedOps = new ArrayList<Integer>();
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onApplyInventoryCommand(PlayerInvSync.ValidatedCommand command) {
+                    appliedOps.add(Integer.valueOf(command.opcode()));
+                    return accept[0];
+                }
+
+                @Override
+                public void onInventoryCommandRejected(int opcode, long playerEntityId) {
+                    rejected.add(opcode + ":" + playerEntityId);
+                }
+            });
+
+            // 1. Validation rejection (META_ID_INVALID) on local player invalidates local dedup & notifies listener.
+            byte[] badMeta = PlayerInvSync.encodeSetPlayerSlotCmd(
+                0, 32, cobbleHash, localPid, ComponentInternBridge.META_ID_INVALID);
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, badMeta, 0, badMeta.length)),
+                "i199: push badMeta");
+            rt.drainServerCommands();
+            checkEq(0, appliedOps.size(), "i199: badMeta never reached listener");
+            checkEq(1, rejected.size(), "i199: badMeta notified rejection");
+            checkEq(HostAbi.CMD_SET_PLAYER_SLOT + ":" + localPid, rejected.get(0), "i199: badMeta reject key");
+            checkEq(64, rt.playerInvSync().getSlot(localPid, 0).count(), "i199: badMeta kept mirror");
+            check(rt.publishPlayerInventory(inv, 0), "i199: badMeta invalidated local dedup");
+            checkEq(4, frame.getInt(HostAbi.HF_PLAYER_INV_GEN), "i199: gen 4");
+
+            // 2. Listener rejection for CMD_SET_PLAYER_SLOT, CMD_SET_CARRIED, and CMD_DROP_ITEM.
+            byte[] clearSlot = PlayerInvSync.encodeSetPlayerSlotCmd(0, 0, 0L, localPid, 0);
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, clearSlot, 0, clearSlot.length)),
+                "i199: push clearSlot");
+            rt.drainServerCommands();
+            checkEq(2, rejected.size(), "i199: rejected set_slot notified");
+            checkEq(64, rt.playerInvSync().getSlot(localPid, 0).count(), "i199: rejected set_slot kept mirror");
+            check(rt.publishPlayerInventory(inv, 0), "i199: rejected set_slot invalidated local dedup");
+            checkEq(5, frame.getInt(HostAbi.HF_PLAYER_INV_GEN), "i199: gen 5");
+
+            byte[] clearCarried = PlayerInvSync.encodeSetCarriedCmd(0, 0, 0L, localPid);
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_CARRIED, 0, clearCarried, 0, clearCarried.length)),
+                "i199: push clearCarried");
+            rt.drainServerCommands();
+            checkEq(3, rejected.size(), "i199: rejected set_carried notified");
+            checkEq(4, rt.playerInvSync().getCarried(localPid).count(), "i199: rejected set_carried kept mirror");
+            check(rt.publishPlayerInventory(inv, 0), "i199: rejected set_carried invalidated local dedup");
+            checkEq(6, frame.getInt(HostAbi.HF_PLAYER_INV_GEN), "i199: gen 6");
+
+            byte[] dropCmd = PlayerInvSync.encodeDropItemCmd(1, 0, cobbleHash, localPid);
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_DROP_ITEM, 0, dropCmd, 0, dropCmd.length)),
+                "i199: push dropCmd");
+            rt.drainServerCommands();
+            checkEq(4, rejected.size(), "i199: rejected drop notified");
+            check(rt.publishPlayerInventory(inv, 0), "i199: rejected drop invalidated local dedup");
+            checkEq(7, frame.getInt(HostAbi.HF_PLAYER_INV_GEN), "i199: gen 7");
+
+            // 3. Remote player rejection notifies listener without invalidating local player dedup.
+            byte[] remoteClear = PlayerInvSync.encodeSetPlayerSlotCmd(0, 0, 0L, remotePid, 0);
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, remoteClear, 0, remoteClear.length)),
+                "i199: push remoteClear");
+            rt.drainServerCommands();
+            checkEq(5, rejected.size(), "i199: remote reject notified");
+            checkEq(HostAbi.CMD_SET_PLAYER_SLOT + ":" + remotePid, rejected.get(4), "i199: remote reject key");
+            checkEq(32, rt.playerInvSync().getSlot(remotePid, 0).count(), "i199: remote mirror untouched");
+            check(!rt.publishPlayerInventory(inv, 0), "i199: remote reject did not invalidate local dedup");
+
+            // 4. Out-of-range slot 41 on CMD_SET_PLAYER_SLOT is rejected (41 is carried, not Inventory BODY).
+            byte[] badSlot = PlayerInvSync.encodeSetPlayerSlotCmd(41, 1, cobbleHash, localPid, 0);
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, badSlot, 0, badSlot.length)),
+                "i199: push badSlot 41");
+            rt.drainServerCommands();
+            checkEq(6, rejected.size(), "i199: slot 41 rejected");
+            check(rt.publishPlayerInventory(inv, 0), "i199: slot 41 reject invalidated local dedup");
+            checkEq(8, frame.getInt(HostAbi.HF_PLAYER_INV_GEN), "i199: gen 8");
+
+            // 5. Accepted CMD_SET_PLAYER_SLOT (empty & offhand slot 40) and CMD_SET_CARRIED commit cleanly.
+            accept[0] = true;
+            byte[] setOffhand = PlayerInvSync.encodeSetPlayerSlotCmd(40, 8, pearlHash, localPid, 0);
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, clearSlot, 0, clearSlot.length)),
+                "i199: push accepted clearSlot");
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, setOffhand, 0, setOffhand.length)),
+                "i199: push accepted setOffhand");
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_CARRIED, 0, clearCarried, 0, clearCarried.length)),
+                "i199: push accepted clearCarried");
+            rt.drainServerCommands();
+            checkEq(6, rejected.size(), "i199: accepted commands did not trigger rejection");
+            check(rt.playerInvSync().getSlot(localPid, 0).isEmpty(), "i199: slot 0 cleared");
+            checkEq(8, rt.playerInvSync().getSlot(localPid, 40).count(), "i199: offhand slot 40 set");
+            checkEq(pearlHash, rt.playerInvSync().getSlot(localPid, 40).itemHash(), "i199: offhand itemHash");
+            check(rt.playerInvSync().getCarried(localPid).isEmpty(), "i199: carried cleared");
+        } finally {
+            rt.shutdown();
+        }
+    }
     private static void testIssue193Mem1PlayerNameEncoding() {
         byte[] buf = new byte[128];
         checkEq(0, PlayerInvSync.encodePlayerName("Steve", null, 0), "null dst rejected");

@@ -462,6 +462,15 @@ public final class HostCoreRuntime {
         }
 
         /**
+         * Called when {@link HostAbi#CMD_SET_PLAYER_SLOT}, {@link HostAbi#CMD_SET_CARRIED}, or
+         * {@link HostAbi#CMD_DROP_ITEM} fails validation or is rejected by
+         * {@link #onApplyInventoryCommand(PlayerInvSync.ValidatedCommand)}, so the host adapter can
+         * force-republish the player's authoritative inventory mirror and snap any optimistic
+         * runtime mirror back to real game state.
+         */
+        default void onInventoryCommandRejected(int opcode, long playerEntityId) {}
+
+        /**
          * Called for other server-domain commands not handled internally by {@link HostCoreRuntime}.
          * Return {@code true} if handled.
          */
@@ -4782,6 +4791,7 @@ public final class HostCoreRuntime {
                 "CMD_INV_REJECTED",
                 "opcode=" + opcode + " player=" + cmdPlayerId + " reason=" + validated.rejectReason()
             );
+            notifyInventoryCommandRejected(opcode, cmdPlayerId);
             return;
         }
         boolean isMirrorMutation = (opcode == HostAbi.CMD_SET_PLAYER_SLOT || opcode == HostAbi.CMD_SET_CARRIED);
@@ -4793,8 +4803,31 @@ public final class HostCoreRuntime {
             return;
         }
         boolean accepted = listener.onApplyInventoryCommand(validated);
-        if (isMirrorMutation && accepted) {
-            playerInvSync.applyCommandToMirror(validated);
+        if (accepted) {
+            if (isMirrorMutation) {
+                playerInvSync.applyCommandToMirror(validated);
+            }
+        } else {
+            notifyInventoryCommandRejected(opcode, cmdPlayerId);
+        }
+    }
+
+    private void notifyInventoryCommandRejected(int opcode, long playerEntityId) {
+        if (playerEntityId == 0L) {
+            return;
+        }
+        if (!isDedicatedServer()) {
+            OffHeapRegion frame = this.hostFrame;
+            long localEid = (frame != null && frame.address() != 0L)
+                ? frame.getLong(HostAbi.HF_LOCAL_PLAYER_ENTITY)
+                : 0L;
+            if (localEid == 0L || localEid == playerEntityId) {
+                invalidatePlayerInventory();
+            }
+        }
+        ServerCommandListener listener = serverCommandListener;
+        if (listener != null) {
+            listener.onInventoryCommandRejected(opcode, playerEntityId);
         }
     }
 
@@ -6532,6 +6565,18 @@ public final class HostCoreRuntime {
      * @return {@code true} when a new snapshot was written and the generation was bumped
      */
     public boolean publishPlayerInventory(byte[] buf, int off) {
+        return publishPlayerInventory(buf, off, false);
+    }
+
+    /**
+     * Publishes a 42-slot ({@value PlayerInvSync#PLAYER_INV_SNAPSHOT_BYTES}-byte) local player
+     * inventory snapshot into the off-heap buffer referenced by {@link HostAbi#HF_PLAYER_INV_ADDR}
+     * and bumps {@link HostAbi#HF_PLAYER_INV_GEN}. When {@code force} is {@code true}, bypasses
+     * the unchanged-snapshot deduplication check so a rejected optimistic write snaps back.
+     *
+     * @return {@code true} when a snapshot was written and the generation was bumped
+     */
+    public boolean publishPlayerInventory(byte[] buf, int off, boolean force) {
         int len = PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES;
         if (shutdownDone || buf == null || off < 0 || off > buf.length - len) {
             return false;
@@ -6540,7 +6585,8 @@ public final class HostCoreRuntime {
             if (shutdownDone) {
                 return false;
             }
-            if (hasLastPlayerInv
+            if (!force
+                && hasLastPlayerInv
                 && Arrays.equals(lastPlayerInvSnapshot, 0, len, buf, off, off + len)) {
                 return false;
             }
@@ -6579,6 +6625,17 @@ public final class HostCoreRuntime {
     public int playerInvGen() {
         synchronized (playerInvLock) {
             return this.playerInvGen;
+        }
+    }
+
+    /**
+     * Clears the local player inventory deduplication flag while keeping the currently published
+     * off-heap snapshot mapped, so the next {@link #publishPlayerInventory(byte[], int)} call
+     * always writes and bumps {@link HostAbi#HF_PLAYER_INV_GEN} even when bytes are unchanged.
+     */
+    public void invalidatePlayerInventory() {
+        synchronized (playerInvLock) {
+            hasLastPlayerInv = false;
         }
     }
 

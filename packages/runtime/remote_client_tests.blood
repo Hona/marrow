@@ -260,3 +260,174 @@ test "issue_173_save_blob_sp_to_remote_isolation_restart_and_empty_world_dir" {
         assert bytes_to_str(rbuf[0u64..9u64]) == "sp-secret"
     }
 }
+
+test "issue_199_player_inv_writes_fail_closed_and_republish_snaps_back" {
+    provide { sys.SysC, RtC } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let inv_addr: u64 = RtC.mrt_alloc_zero(RT_INV_MIRROR_BYTES)
+        let em_cap: u64 = 16384u64
+        let em_total: u64 = dual_ring_total_bytes(em_cap)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_total)
+        let sc_addr: u64 = lt_alloc_ring(4096u64)
+        let cc_addr: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(inv_addr)
+        defer RtC.mrt_free(em_addr)
+        defer RtC.mrt_free(sc_addr)
+        defer RtC.mrt_free(cc_addr)
+
+        assert dual_ring_init(em_addr, em_cap)
+        let p_local: u64 = (1u64 << 32u64) | 17u64
+        let p_other: u64 = (1u64 << 32u64) | 33u64
+        let cobble: resource.ResourceKey = resource.key_new(.Item, 101u32, 0u32)
+        let sword: resource.ResourceKey = resource.key_new(.Item, 202u32, 0u32)
+        let pearl: resource.ResourceKey = resource.key_new(.Item, 303u32, 0u32)
+
+        raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc_addr)
+        raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc_addr)
+        raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, p_local)
+
+        // Slot 0: 64 plain cobblestone; slot 1: 4 component-bearing items (META_ID_INVALID);
+        // slot 2: 10 ender pearls (max_stack = 16); slot 41 (carried): 2 pearls.
+        let local_inv: [u8; 1008] = [0u8; 1008]
+        assert world_mirror.encode_stack_le(
+            mut local_inv,
+            0u64,
+            world_mirror.MirrorStack { item_hash: cobble.bits, count: 64i32, max_stack: 64i32, meta_id: 0u32 },
+        )
+        assert world_mirror.encode_stack_le(
+            mut local_inv,
+            24u64,
+            world_mirror.MirrorStack { item_hash: sword.bits, count: 4i32, max_stack: 64i32, meta_id: RT_META_ID_INVALID },
+        )
+        assert world_mirror.encode_stack_le(
+            mut local_inv,
+            48u64,
+            world_mirror.MirrorStack { item_hash: pearl.bits, count: 10i32, max_stack: 16i32, meta_id: 0u32 },
+        )
+        assert world_mirror.encode_stack_le(
+            mut local_inv,
+            41u64 * 24u64,
+            world_mirror.MirrorStack { item_hash: pearl.bits, count: 2i32, max_stack: 16i32, meta_id: 0u32 },
+        )
+        sys.SysC.msys_mem_write(inv_addr, local_inv)
+        raw_write_u64(f_addr + wire.HF_PLAYER_INV_ADDR, inv_addr)
+        raw_write_u32(f_addr + wire.HF_PLAYER_INV_GEN, 1u32)
+
+        // Non-local player inventory via MEM1_FLAG_HAS_PLAYER_INV at gen 1.
+        let other_inv: [u8; 1008] = [0u8; 1008]
+        assert world_mirror.encode_stack_le(
+            mut other_inv,
+            0u64,
+            world_mirror.MirrorStack { item_hash: cobble.bits, count: 20i32, max_stack: 64i32, meta_id: 0u32 },
+        )
+        let inv_batch: [u8; 1044] = [0u8; 1044]
+        assert world_mirror.encode_entity_mirror_header(mut inv_batch, 0u64, world_mirror.MEM1_FLAG_HAS_PLAYER_INV, 0u16, 0u32, 1u32)
+        assert world_mirror.encode_entity_mirror_player_inv_header(mut inv_batch, 16u64, 1u16)
+        assert world_mirror.encode_entity_mirror_player_inv(mut inv_batch, 20u64, p_other, 1u32, other_inv)
+        assert dual_ring_push(em_addr, inv_batch)
+
+        let core: RuntimeCore = RuntimeCore.new()
+        let b: HostBridge = HostBridge.new()
+        b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_total}")
+        assert rt_sync_live_world_from_frame(mut core, mut b, f_addr)
+
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        provide { RuntimeWorld(bh), RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            // 1. Component-bearing (META_ID_INVALID) slot rejects partial take, full take, insert, and simulate.
+            let r_sim: marrow.TransferResult = RtWorld.player_inv_transfer(17u32, 1u16, sword, -1i64, true)
+            assert r_sim.moved == 0i64 && r_sim.remaining == -1i64 && r_sim.simulated
+            let r_part: marrow.TransferResult = RtWorld.player_inv_transfer(17u32, 1u16, sword, -1i64, false)
+            assert r_part.moved == 0i64 && r_part.remaining == -1i64
+            let r_full: marrow.TransferResult = RtWorld.player_inv_transfer(17u32, 1u16, sword, -4i64, false)
+            assert r_full.moved == 0i64 && r_full.remaining == -4i64
+            let r_ins: marrow.TransferResult = RtWorld.player_inv_transfer(17u32, 1u16, sword, 2i64, false)
+            assert r_ins.moved == 0i64 && r_ins.remaining == 2i64
+            assert marrow.WorldRead.player_slot_get(17u32, 1u16).amount == 4i64
+
+            // 2. Direct set_player_slot / set_carried reject non-empty META_ID_INVALID stacks.
+            let bad_sh: marrow.StackHandle = marrow.StackHandle {
+                key: sword,
+                amount: 1i64,
+                aux_val: RT_META_ID_INVALID.to_u64(),
+            }
+            assert !marrow.WorldWrite.set_player_slot(17u32, 0u16, bad_sh)
+            assert !marrow.WorldWrite.set_carried(17u32, bad_sh)
+            assert marrow.WorldRead.player_slot_get(17u32, 0u16).amount == 64i64
+        }
+        let pop_buf: [u8; 64] = [0u8; 64]
+        assert dual_ring_cmd_pop(sc_addr, mut pop_buf) is .None
+
+        // 3. When dual-mode server_cmd push fails (server_cmd == 0), fail closed without mutating mirror.
+        let b_noring: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_noring.ring_routes.server_cmd = 0u64
+        rt_slot_put<HostBridge>(bh, move b_noring)
+        provide { RuntimeWorld(bh), RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            let r_fail: marrow.TransferResult = RtWorld.player_inv_transfer(17u32, 0u16, cobble, -64i64, false)
+            assert r_fail.moved == 0i64 && r_fail.remaining == -64i64
+            assert !marrow.WorldWrite.set_player_slot(17u32, 0u16, marrow.stack_handle_empty())
+            assert !marrow.WorldWrite.set_carried(17u32, marrow.stack_handle_empty())
+            assert marrow.WorldRead.player_slot_get(17u32, 0u16).amount == 64i64
+        }
+
+        // Restore server_cmd and verify valid writes + max_stack preservation + full-ring fail-closed.
+        let b_ok: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_ok.ring_routes.server_cmd = sc_addr
+        rt_slot_put<HostBridge>(bh, move b_ok)
+        provide { RuntimeWorld(bh), RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            // Back-to-back insert respects max_stack == 16 (10 + 4 = 14, then +10 clamps to +2 = 16).
+            let p1: marrow.TransferResult = RtWorld.player_inv_transfer(17u32, 2u16, pearl, 4i64, false)
+            assert p1.moved == 4i64 && p1.remaining == 0i64
+            let p2: marrow.TransferResult = RtWorld.player_inv_transfer(17u32, 2u16, pearl, 10i64, false)
+            assert p2.moved == 2i64 && p2.remaining == 8i64
+
+            // Take all 64 cobblestone from local player, clear carried, and take 20 from remote player.
+            let t_loc: marrow.TransferResult = RtWorld.player_inv_transfer(17u32, 0u16, cobble, -64i64, false)
+            assert t_loc.moved == -64i64 && t_loc.remaining == 0i64
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(17u32, 0u16))
+            assert marrow.WorldWrite.set_carried(17u32, marrow.stack_handle_empty())
+
+            let t_rem: marrow.TransferResult = RtWorld.player_inv_transfer(33u32, 0u16, cobble, -20i64, false)
+            assert t_rem.moved == -20i64 && t_rem.remaining == 0i64
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(33u32, 0u16))
+        }
+
+        // Verify emitted commands: 3 CMD_SET_PLAYER_SLOT, 1 CMD_SET_CARRIED, 1 CMD_SET_PLAYER_SLOT.
+        let .Some((op0, _f0, n0)) = dual_ring_cmd_pop(sc_addr, mut pop_buf) else { assert false; return }
+        assert op0 == wire.CMD_SET_PLAYER_SLOT && n0 == 28u64
+        let .Some((op1, _f1, n1)) = dual_ring_cmd_pop(sc_addr, mut pop_buf) else { assert false; return }
+        assert op1 == wire.CMD_SET_PLAYER_SLOT && n1 == 28u64
+        let .Some((op2, _f2, n2)) = dual_ring_cmd_pop(sc_addr, mut pop_buf) else { assert false; return }
+        assert op2 == wire.CMD_SET_PLAYER_SLOT && n2 == 28u64
+        assert wire.get_i32_le(pop_buf, 0u64) == 0i32 && wire.get_i32_le(pop_buf, 4u64) == 0i32
+        assert wire.get_u64_le(pop_buf, 16u64) == p_local
+        let .Some((op3, _f3, n3)) = dual_ring_cmd_pop(sc_addr, mut pop_buf) else { assert false; return }
+        assert op3 == wire.CMD_SET_CARRIED && n3 == 24u64
+        assert wire.get_i32_le(pop_buf, 0u64) == 0i32 && wire.get_u64_le(pop_buf, 16u64) == p_local
+        let .Some((op4, _f4, n4)) = dual_ring_cmd_pop(sc_addr, mut pop_buf) else { assert false; return }
+        assert op4 == wire.CMD_SET_PLAYER_SLOT && n4 == 28u64
+        assert wire.get_u64_le(pop_buf, 16u64) == p_other
+
+        // 4. Host rejects and force-republishes the unchanged snapshots at gen 2 (inv_gen + 1):
+        //    both local (HF_PLAYER_INV_GEN) and non-local (MEM1_FLAG_HAS_PLAYER_INV) must snap back!
+        let b_mid: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b_mid.inv.last_gen == 1u32
+        raw_write_u32(f_addr + wire.HF_PLAYER_INV_GEN, 2u32)
+        assert world_mirror.encode_entity_mirror_header(mut inv_batch, 0u64, world_mirror.MEM1_FLAG_HAS_PLAYER_INV, 0u16, 0u32, 2u32)
+        assert world_mirror.encode_entity_mirror_player_inv_header(mut inv_batch, 16u64, 1u16)
+        assert world_mirror.encode_entity_mirror_player_inv(mut inv_batch, 20u64, p_other, 2u32, other_inv)
+        assert dual_ring_push(em_addr, inv_batch)
+        assert rt_sync_live_world_from_frame(mut core, mut b_mid, f_addr)
+        assert b_mid.inv.last_gen == 2u32
+        assert b_mid.inv.slots[0u64].amount == 64i32
+        assert b_mid.inv.carried.amount == 2i32
+        let .Some(loc_s0) = rt_mirror_player_slot(b_mid.world_mirror, p_local, 0u8) else { assert false; return }
+        assert loc_s0.count == 64i32 && loc_s0.item_hash == cobble.bits
+        let .Some(loc_car) = world_mirror.get_player_carried(b_mid.world_mirror.players, p_local) else { assert false; return }
+        assert loc_car.count == 2i32 && loc_car.item_hash == pearl.bits
+        let .Some(rem_s0) = rt_mirror_player_slot(b_mid.world_mirror, p_other, 0u8) else { assert false; return }
+        assert rem_s0.count == 20i32 && rem_s0.item_hash == cobble.bits
+        rt_return_live_world(mut core, mut b_mid)
+        let _drop_b: HostBridge = move b_mid
+    }
+}

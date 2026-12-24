@@ -1224,6 +1224,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         for (int i = 0; i < pCount; i++) {
             ServerPlayer sp = players.get(i);
             long eid = liveEntityId(sp.getId());
+            runtime.playerInvSync().registerPlayer(eid);
             encodePlayerInventory(sp, serverInvBuf, 0);
             if (localEid != 0L && eid == localEid) {
                 runtime.publishPlayerInventory(serverInvBuf, 0);
@@ -1653,45 +1654,164 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     @Override
     public boolean onApplyInventoryCommand(PlayerInvSync.ValidatedCommand command) {
-        if (command == null || !command.isAccepted() || command.opcode() != HostAbi.CMD_DROP_ITEM) {
+        if (command == null || !command.isAccepted()) {
             return false;
         }
-        if (command.isEmptyStack()) {
+        int opcode = command.opcode();
+        String opName = switch (opcode) {
+            case HostAbi.CMD_SET_PLAYER_SLOT -> "CMD_SET_PLAYER_SLOT";
+            case HostAbi.CMD_SET_CARRIED -> "CMD_SET_CARRIED";
+            case HostAbi.CMD_DROP_ITEM -> "CMD_DROP_ITEM";
+            default -> null;
+        };
+        if (opName == null) {
             return false;
         }
         MinecraftServer srv = this.server;
         if (srv == null) {
+            runtime.diagnostics().error(opName + "_NO_SERVER", opName + " ignored: no active MinecraftServer");
             return false;
         }
         long pid = command.playerEntityId();
         Entity target = resolveTargetEntity(srv, pid, (int) pid);
         if (!(target instanceof ServerPlayer sp)) {
-            runtime.diagnostics().error("CMD_DROP_ITEM_NO_PLAYER", "CMD_DROP_ITEM unknown playerEntityId=" + pid);
+            runtime.diagnostics().error(opName + "_NO_PLAYER", opName + " unknown playerEntityId=" + pid);
             return false;
         }
+        return switch (opcode) {
+            case HostAbi.CMD_SET_PLAYER_SLOT -> {
+                Inventory inv = sp.getInventory();
+                int slot = command.slot();
+                if (inv == null || slot < 0 || slot >= PlayerInvSync.PLAYER_INV_SLOTS || slot >= inv.getContainerSize()) {
+                    runtime.diagnostics().error(
+                        "CMD_SET_PLAYER_SLOT_BAD_SLOT",
+                        "CMD_SET_PLAYER_SLOT out-of-range slot=" + slot + " player=" + pid
+                    );
+                    yield false;
+                }
+                ItemStack stack = command.isEmptyStack()
+                    ? ItemStack.EMPTY
+                    : resolveInventoryCommandStack(command, opName);
+                if (stack == null) {
+                    yield false;
+                }
+                inv.setItem(slot, stack);
+                inv.setChanged();
+                AbstractContainerMenu activeMenu = sp.containerMenu;
+                if (activeMenu != null) {
+                    activeMenu.broadcastChanges();
+                }
+                AbstractContainerMenu invMenu = sp.inventoryMenu;
+                if (invMenu != null && invMenu != activeMenu) {
+                    invMenu.broadcastChanges();
+                }
+                if (!command.isEmptyStack() && stack.getCount() != command.count()) {
+                    forceRepublishServerPlayerInventory(sp, liveEntityId(sp.getId()));
+                }
+                yield true;
+            }
+            case HostAbi.CMD_SET_CARRIED -> {
+                AbstractContainerMenu activeMenu = sp.containerMenu;
+                if (activeMenu == null) {
+                    runtime.diagnostics().error(
+                        "CMD_SET_CARRIED_NO_MENU",
+                        "CMD_SET_CARRIED missing containerMenu for player=" + pid
+                    );
+                    yield false;
+                }
+                ItemStack stack = command.isEmptyStack()
+                    ? ItemStack.EMPTY
+                    : resolveInventoryCommandStack(command, opName);
+                if (stack == null) {
+                    yield false;
+                }
+                activeMenu.setCarried(stack);
+                activeMenu.broadcastChanges();
+                if (!command.isEmptyStack() && stack.getCount() != command.count()) {
+                    forceRepublishServerPlayerInventory(sp, liveEntityId(sp.getId()));
+                }
+                yield true;
+            }
+            case HostAbi.CMD_DROP_ITEM -> {
+                if (command.isEmptyStack()) {
+                    yield false;
+                }
+                ItemStack stack = resolveInventoryCommandStack(command, opName);
+                if (stack == null) {
+                    yield false;
+                }
+                ItemEntity dropped = sp.drop(stack, false, Prediction.SERVER_ONLY);
+                if (dropped == null) {
+                    runtime.diagnostics().error(
+                        "CMD_DROP_ITEM_SPAWN_FAIL",
+                        "CMD_DROP_ITEM failed to spawn ItemEntity for player=" + pid
+                    );
+                    yield false;
+                }
+                yield true;
+            }
+            default -> false;
+        };
+    }
+
+    @Override
+    public void onInventoryCommandRejected(int opcode, long playerEntityId) {
+        if (playerEntityId == 0L) {
+            return;
+        }
+        serverPlayerInvHashes.remove(Long.valueOf(playerEntityId));
+        MinecraftServer srv = this.server;
+        if (srv == null) {
+            return;
+        }
+        Entity target = resolveTargetEntity(srv, playerEntityId, (int) playerEntityId);
+        if (target instanceof ServerPlayer sp) {
+            forceRepublishServerPlayerInventory(sp, liveEntityId(sp.getId()));
+        }
+    }
+
+    private void forceRepublishServerPlayerInventory(ServerPlayer sp, long eid) {
+        Long key = Long.valueOf(eid);
+        serverPlayerInvHashes.remove(key);
+        encodePlayerInventory(sp, serverInvBuf, 0);
+        OffHeapRegion frame = runtime.hostFrame();
+        long localEid = (!runtime.isDedicatedServer() && frame != null && frame.address() != 0L)
+            ? frame.getLong(HostAbi.HF_LOCAL_PLAYER_ENTITY)
+            : 0L;
+        if (localEid != 0L && eid == localEid) {
+            runtime.publishPlayerInventory(serverInvBuf, 0, true);
+            return;
+        }
+        long snapHash = Xxh64.hash(serverInvBuf, 0, PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES, 0L);
+        Integer prevGen = serverPlayerInvGens.get(key);
+        int nextGen = PlayerInvSync.nextInvGen(prevGen != null ? prevGen.intValue() : 0);
+        byte[] batch = serverInvBatchBuf;
+        int pos = MEM1_HEADER_BYTES + MEM1_PLAYER_INV_HEADER_BYTES;
+        putLe64(batch, pos, eid);
+        putLe32(batch, pos + 8, nextGen);
+        putLe32(batch, pos + 12, 0);
+        System.arraycopy(serverInvBuf, 0, batch, pos + 16, PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES);
+        serverPlayerInvHashes.put(key, Long.valueOf(snapHash));
+        serverPlayerInvGens.put(key, Integer.valueOf(nextGen));
+        flushServerPlayerInvBatch(batch, 1, mirrorTick);
+    }
+
+    private ItemStack resolveInventoryCommandStack(PlayerInvSync.ValidatedCommand command, String opName) {
         Item item = resolveItemByHash(command.itemHash());
         if (item == null || item == Items.AIR) {
             runtime.diagnostics().error(
-                "CMD_DROP_ITEM_UNKNOWN_ITEM",
-                "CMD_DROP_ITEM unknown itemHash=0x" + Long.toHexString(command.itemHash())
+                opName + "_UNKNOWN_ITEM",
+                opName + " unknown itemHash=0x" + Long.toHexString(command.itemHash())
             );
-            return false;
+            return null;
         }
         int maxStack = Math.max(1, item.getDefaultMaxStackSize());
         int count = Math.min(command.count(), maxStack);
-        ItemStack stack = buildItemStack(item, command.itemHash(), count, command.metaId(), "CMD_DROP_ITEM_META");
+        ItemStack stack = buildItemStack(item, command.itemHash(), count, command.metaId(), opName + "_META");
         if (stack == null || stack.isEmpty()) {
-            return false;
+            return null;
         }
-        ItemEntity dropped = sp.drop(stack, false, Prediction.SERVER_ONLY);
-        if (dropped == null) {
-            runtime.diagnostics().error(
-                "CMD_DROP_ITEM_SPAWN_FAIL",
-                "CMD_DROP_ITEM failed to spawn ItemEntity for player=" + pid
-            );
-            return false;
-        }
-        return true;
+        return stack;
     }
 
     private void ensureItemIndex() {
@@ -3236,8 +3356,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         long h = itemHash(stack.getItem());
         int count = stack.getCount();
-        int aux = stack.isDamageableItem() ? stack.getDamageValue() : 0;
-        PlayerInvSync.encodeStackLe(buf, off, h, count, stack.getMaxStackSize(), aux);
+        int metaId = stack.getComponentsPatch().isEmpty()
+            ? ComponentInternBridge.META_ID_EMPTY
+            : ComponentInternBridge.META_ID_INVALID;
+        PlayerInvSync.encodeStackLe(buf, off, h, count, stack.getMaxStackSize(), metaId);
     }
 
     private void encodePlayerInventory(Player player, byte[] dst, int off) {
@@ -3648,6 +3770,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.transientToMcId.clear();
         ad.serverPlayerInvHashes.clear();
         ad.serverPlayerInvGens.clear();
+        ad.runtime.playerInvSync().clearAll();
         ad.damageTypeByHash = null;
         Path worldDir = srv.getWorldPath(LevelResource.ROOT);
         ad.runtime.onWorldLoad(worldDir);
@@ -4377,6 +4500,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.transientToMcId.clear();
         ad.serverPlayerInvHashes.clear();
         ad.serverPlayerInvGens.clear();
+        ad.runtime.playerInvSync().clearAll();
         ad.watchedRedstone.clear();
         ad.runtime.clearEmittedRedstone();
         ad.warnedNonMarrowRedstoneSet = false;
@@ -4795,6 +4919,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 new MarrowPayload(MarrowPayload.typeFor(VersionPolicy.HANDSHAKE_CHANNEL), frame)
             ));
         }
+        ad.runtime.playerInvSync().registerPlayer(liveEntityId(player.getId()));
         ad.pushPlayerEvent(HostAbi.EV_PLAYER_JOIN, player);
         ad.runtime.dispatchIfActive(HostAbi.HOOK_PLAYER_JOIN);
     }
@@ -4805,9 +4930,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         ad.pendingHandshakes.remove(player.getUUID());
-        Long eidKey = Long.valueOf(liveEntityId(player.getId()));
+        long eid = liveEntityId(player.getId());
+        Long eidKey = Long.valueOf(eid);
         ad.serverPlayerInvHashes.remove(eidKey);
         ad.serverPlayerInvGens.remove(eidKey);
+        ad.runtime.playerInvSync().removePlayer(eid);
         ad.pushPlayerEvent(HostAbi.EV_PLAYER_LEAVE, player);
         ad.runtime.dispatchIfActive(HostAbi.HOOK_PLAYER_LEAVE);
     }

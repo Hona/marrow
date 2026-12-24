@@ -518,11 +518,6 @@ priv fn rt_next_transient_entity_id(mut b: HostBridge) -> ai.EntityId {
 }
 
 @overflow(wrap)
-priv fn rt_next_inv_gen(cur: u32) -> u32 {
-    let n: u32 = cur + 1u32
-    if n == 0u32 { 1u32 } else { n }
-}
-
 priv fn rt_clamp_i64_to_i32_pos(v: i64) -> i32 {
     if v <= 0i64 {
         0i32
@@ -2165,17 +2160,30 @@ priv fn rtw_set_player_slot(
         let .Some(player) = world_mirror.get_player(b.world_mirror.players, eid) else {
             return false
         }
-        let next_gen: u32 = rt_next_inv_gen(player.inv_gen)
-        let ms: world_mirror.MirrorStack = rt_handle_to_mirror_stack(stack, world_mirror.DEFAULT_MAX_STACK)
-        if !world_mirror.set_player_slot(mut b.world_mirror.players, eid, slot.to_u8(), ms, next_gen) {
+        let prev: world_mirror.MirrorStack = player.slots[su]
+        let max_stack: i32 = if !world_mirror.mirror_stack_is_empty(prev)
+            && prev.item_hash == stack.key.bits
+            && prev.max_stack > 0i32
+        {
+            prev.max_stack
+        } else {
+            world_mirror.DEFAULT_MAX_STACK
+        }
+        let ms: world_mirror.MirrorStack = rt_handle_to_mirror_stack(stack, max_stack)
+        if !world_mirror.mirror_stack_is_empty(ms) && ms.meta_id == RT_META_ID_INVALID {
+            return false
+        }
+        if rt_bridge_has_cmd_ring(b) {
+            if !rt_inv_set_slot_bridge(b, eid, slot.to_i32(), ms.count, ms.item_hash, ms.meta_id) {
+                return false
+            }
+        }
+        // Keep the host's last inv_gen so a subsequent host republish (inv_gen + 1) is never deduplicated.
+        if !world_mirror.set_player_slot(mut b.world_mirror.players, eid, slot.to_u8(), ms, player.inv_gen) {
             return false
         }
         if eid == b.local_player_entity_id {
             b.inv.slots[su] = rt_inv_slot_from_mirror(ms)
-            b.inv.last_gen = next_gen
-        }
-        if rt_bridge_has_cmd_ring(b) {
-            let _ok: bool = rt_inv_set_slot_bridge(b, eid, slot.to_i32(), ms.count, ms.item_hash, ms.meta_id)
         }
         true
     } else {
@@ -2185,14 +2193,16 @@ priv fn rtw_set_player_slot(
         if su >= b.sim.players[idx].inv.len() {
             return false
         }
+        if rt_bridge_has_cmd_ring(b) {
+            let amt: i32 = rt_clamp_i64_to_i32_pos(stack.amount)
+            if !rt_inv_set_slot_bridge(b, player_id.to_u64(), slot.to_i32(), amt, stack.key.bits, (stack.aux_val & 0xFFFF_FFFFu64).to_u32()) {
+                return false
+            }
+        }
         b.sim.players[idx].inv[su] = if marrow.stack_handle_is_empty(stack) {
             marrow.stack_handle_empty()
         } else {
             stack
-        }
-        if rt_bridge_has_cmd_ring(b) {
-            let amt: i32 = rt_clamp_i64_to_i32_pos(stack.amount)
-            let _ok: bool = rt_inv_set_slot_bridge(b, player_id.to_u64(), slot.to_i32(), amt, stack.key.bits, (stack.aux_val & 0xFFFF_FFFFu64).to_u32())
         }
         true
     }
@@ -2208,37 +2218,52 @@ priv fn rtw_set_carried(
         let .Some(player) = world_mirror.get_player(b.world_mirror.players, eid) else {
             return false
         }
-        let next_gen: u32 = rt_next_inv_gen(player.inv_gen)
-        let ms: world_mirror.MirrorStack = rt_handle_to_mirror_stack(stack, world_mirror.DEFAULT_MAX_STACK)
+        let prev: world_mirror.MirrorStack = player.slots[world_mirror.PLAYER_CARRIED_SLOT]
+        let max_stack: i32 = if !world_mirror.mirror_stack_is_empty(prev)
+            && prev.item_hash == stack.key.bits
+            && prev.max_stack > 0i32
+        {
+            prev.max_stack
+        } else {
+            world_mirror.DEFAULT_MAX_STACK
+        }
+        let ms: world_mirror.MirrorStack = rt_handle_to_mirror_stack(stack, max_stack)
+        if !world_mirror.mirror_stack_is_empty(ms) && ms.meta_id == RT_META_ID_INVALID {
+            return false
+        }
+        if rt_bridge_has_cmd_ring(b) {
+            if !rt_inv_set_carried_bridge(b, eid, ms.count, ms.item_hash, ms.meta_id) {
+                return false
+            }
+        }
+        // Keep the host's last inv_gen so a subsequent host republish (inv_gen + 1) is never deduplicated.
         if !world_mirror.set_player_slot(
             mut b.world_mirror.players,
             eid,
             world_mirror.PLAYER_CARRIED_SLOT.to_u8(),
             ms,
-            next_gen,
+            player.inv_gen,
         ) {
             return false
         }
         if eid == b.local_player_entity_id {
             b.inv.carried = rt_inv_slot_from_mirror(ms)
-            b.inv.last_gen = next_gen
-        }
-        if rt_bridge_has_cmd_ring(b) {
-            let _ok: bool = rt_inv_set_carried_bridge(b, eid, ms.count, ms.item_hash, ms.meta_id)
         }
         true
     } else {
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
             return false
         }
+        if rt_bridge_has_cmd_ring(b) {
+            let amt: i32 = rt_clamp_i64_to_i32_pos(stack.amount)
+            if !rt_inv_set_carried_bridge(b, player_id.to_u64(), amt, stack.key.bits, (stack.aux_val & 0xFFFF_FFFFu64).to_u32()) {
+                return false
+            }
+        }
         b.sim.players[idx].cursor = if marrow.stack_handle_is_empty(stack) {
             marrow.stack_handle_empty()
         } else {
             stack
-        }
-        if rt_bridge_has_cmd_ring(b) {
-            let amt: i32 = rt_clamp_i64_to_i32_pos(stack.amount)
-            let _ok: bool = rt_inv_set_carried_bridge(b, player_id.to_u64(), amt, stack.key.bits, (stack.aux_val & 0xFFFF_FFFFu64).to_u32())
         }
         true
     }
@@ -2754,6 +2779,9 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             let .Some(cur_ms) = rt_mirror_player_slot(b_sl24[0u64].world_mirror, eid, slot.to_u8()) else {
                 return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
             }
+            if !world_mirror.mirror_stack_is_empty(cur_ms) && cur_ms.meta_id == RT_META_ID_INVALID {
+                return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
             let limit: i64 = if cur_ms.max_stack > 0i32 {
                 cur_ms.max_stack.to_i64()
             } else {
@@ -2785,7 +2813,9 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
                 } else {
                     marrow.StackHandle { key, amount: next_amt, aux_val: cur_ms.meta_id.to_u64() }
                 }
-                let _ok: bool = rtw_set_player_slot(mut b_sl24[0u64], player_id, slot, next_sh)
+                if !rtw_set_player_slot(mut b_sl24[0u64], player_id, slot, next_sh) {
+                    return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+                }
             }
             return marrow.TransferResult { moved, remaining: resource.sat_sub_i64(signed_delta, moved), simulated: simulate }
         }
