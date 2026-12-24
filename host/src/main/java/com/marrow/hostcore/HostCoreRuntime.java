@@ -1063,6 +1063,7 @@ public final class HostCoreRuntime {
         this.inputNormalizer = new InputDpiNormalizer();
         this.renderFrameSync = new RenderFrameSync();
         this.virtualPack = new VirtualPackV2(mcVersion);
+        this.virtualPack.setGameDir(this.gameDir);
         initializeHostFrameHeader();
     }
 

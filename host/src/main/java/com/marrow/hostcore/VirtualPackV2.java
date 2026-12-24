@@ -19,6 +19,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -35,6 +36,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -105,6 +107,12 @@ public final class VirtualPackV2 {
 
     /** Maximum UTF-8 byte length decoded for a single indexed VFS path. */
     public static final int MAX_PATH_BYTES = 4096;
+
+    /** Maximum number of unloaded {@code SERVER_DATA} entries printed inline to stdout. */
+    public static final int MAX_INLINE_UNLOADED_LOG = 10;
+
+    /** Relative path under {@code gameDir} where the full unloaded {@code SERVER_DATA} list is written. */
+    public static final String UNLOADED_SERVER_DATA_REL_PATH = ".marrow/unloaded-server-data.txt";
 
     private static final String PFX_ASSETS = "assets/";
     private static final String PFX_DATA = "data/";
@@ -445,6 +453,8 @@ public final class VirtualPackV2 {
     private int lastLoggedDeferredRecipe;
     private int lastLoggedDeferredAdvancement;
     private int lastLoggedDeferredLoot;
+    private int lastLoggedDeferredHash;
+    private volatile Path gameDir;
 
     private volatile Slot[] slotsSnapshot = new Slot[MAX_SLOTS];
     private volatile PublishedSlots publishedSlots = new PublishedSlots(slotsSnapshot);
@@ -502,6 +512,16 @@ public final class VirtualPackV2 {
     /** Returns the configured fallback description embedded in synthesized {@code pack.mcmeta}. */
     public String description() {
         return description;
+    }
+
+    /**
+     * Sets the instance game directory used to write
+     * {@code <gameDir>/.marrow/unloaded-server-data.txt} when one or more
+     * {@code SERVER_DATA} entries are not loaded. Pass {@code null} to disable
+     * writing the report file.
+     */
+    public void setGameDir(Path gameDir) {
+        this.gameDir = gameDir == null ? null : gameDir.toAbsolutePath().normalize();
     }
 
     /**
@@ -1454,15 +1474,22 @@ public final class VirtualPackV2 {
     }
 
     /**
-     * Returns the number of unique {@code SERVER_DATA} entries deferred to native Marrow hooks
-     * (loader-only namespaces/paths, non-{@code minecraft:} {@code RegistryDataLoader} entries
-     * other than vanilla-compatible {@code enchantment/*.json} and validated
-     * {@code worldgen/{configured,placed}_feature/*.json}, custom-codec or schema-invalid
-     * {@code RegistryDataLoader} JSONs, and {@code placed_feature} JSONs referencing excluded or
-     * unresolved {@code configured_feature} entries).
+     * Returns the number of unique {@code SERVER_DATA} entries not loaded into vanilla Minecraft
+     * (loader-only namespaces/paths, unsupported non-{@code minecraft:} {@code RegistryDataLoader}
+     * entries, custom-codec or schema-invalid {@code RegistryDataLoader} JSONs,
+     * {@code placed_feature} JSONs referencing unloaded or unresolved {@code configured_feature}
+     * entries, and incompatible recipe, advancement, or loot table JSONs).
      */
     public int deferredServerDataCount() {
         return ensureIndex().deferredServerDataEntries;
+    }
+
+    /**
+     * Returns an unmodifiable, path-sorted map of every {@code SERVER_DATA} entry not loaded
+     * into vanilla Minecraft, mapped to the specific reason it was skipped.
+     */
+    public Map<String, String> unloadedServerData() {
+        return ensureIndex().unloadedServerDataReasons;
     }
 
     private void installSlot(int slot, Slot mounted) {
@@ -1482,6 +1509,7 @@ public final class VirtualPackV2 {
         }
         IndexSnapshot built;
         String deferredLogMsg = null;
+        Map<String, String> reportToWrite = null;
         synchronized (lock) {
             cur = indexSnapshot;
             if (cur != null) {
@@ -1499,6 +1527,7 @@ public final class VirtualPackV2 {
                 }
             }
             Set<String> excludedServerKeys = new HashSet<String>();
+            TreeMap<String, String> unloadedReasons = new TreeMap<String, String>();
             Set<String> allowedConfiguredFeatures = new HashSet<String>();
             Set<String> excludedConfiguredFeatures = new HashSet<String>();
             List<PlacedFeatureRef> keptPlacedFeatures = new ArrayList<PlacedFeatureRef>();
@@ -1596,6 +1625,7 @@ public final class VirtualPackV2 {
                         }
                         if (isUnconditionallyExcludedServerData(ns, rel)) {
                             if (excludedServerKeys.add(key)) {
+                                unloadedReasons.put(key, unconditionalExcludeReason(ns, rel));
                                 deferredLoader++;
                                 if (classifyServerDataEntry(ns, rel) == SD_KIND_ADVANCEMENT) {
                                     String advId = extractAdvancementId(ns, rel);
@@ -1608,6 +1638,7 @@ public final class VirtualPackV2 {
                         }
                         if (isNonMinecraftRegistryData(ns, rel, allowCustomEnchantments)) {
                             if (excludedServerKeys.add(key)) {
+                                unloadedReasons.put(key, "unsupported non-minecraft registry data entry");
                                 deferredRegistry++;
                                 String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
                                 if (cfgId != null) {
@@ -1653,6 +1684,7 @@ public final class VirtualPackV2 {
                         || (wgKind != WG_KIND_NONE && !isValidWorldgenFeatureJson(ns, rel))) {
                         relIt.remove();
                         excludedServerKeys.add(fullKey);
+                        unloadedReasons.put(fullKey, "invalid registry data path or identifier");
                         deferredRegistry++;
                         if (wgKind == WG_KIND_CONFIGURED) {
                             String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
@@ -1669,6 +1701,10 @@ public final class VirtualPackV2 {
                     if (scan.invalid || scan.hasCustomCodec) {
                         relIt.remove();
                         excludedServerKeys.add(fullKey);
+                        unloadedReasons.put(
+                            fullKey,
+                            scan.invalid ? "invalid JSON or unsupported registry schema" : "uses custom non-vanilla codec"
+                        );
                         deferredCodec++;
                         if (wgKind == WG_KIND_CONFIGURED) {
                             String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
@@ -1686,6 +1722,7 @@ public final class VirtualPackV2 {
                         if (targetId == null) {
                             relIt.remove();
                             excludedServerKeys.add(fullKey);
+                            unloadedReasons.put(fullKey, "missing or invalid 'feature' reference");
                             deferredCodec++;
                         } else {
                             keptPlacedFeatures.add(new PlacedFeatureRef(ns, rel, fullKey, targetId));
@@ -1712,6 +1749,12 @@ public final class VirtualPackV2 {
                             serverMap.remove(ref.namespace);
                         }
                         if (excludedServerKeys.add(ref.fullKey)) {
+                            unloadedReasons.put(
+                                ref.fullKey,
+                                excludedConfiguredFeatures.contains(ref.featureId)
+                                    ? "references unloaded configured_feature '" + ref.featureId + "'"
+                                    : "references unresolved configured_feature '" + ref.featureId + "'"
+                            );
                             deferredTransitive++;
                         }
                     }
@@ -1849,11 +1892,12 @@ public final class VirtualPackV2 {
                     String fullKey = PFX_DATA + ns + "/" + rel;
                     byte[] payload = lookupExactAcrossSlots(snap, fullKey);
                     String[] outAdvParent = kind == SD_KIND_ADVANCEMENT ? new String[1] : null;
-                    if (shouldDeferServerDataEntry(kind, payload, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, outAdvParent)) {
+                    String skipReason = serverDataSkipReason(kind, payload, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, outAdvParent);
+                    if (skipReason != null) {
                         if (kind == SD_KIND_RECIPE && allowCustomEnchantments && rel.startsWith(PFX_RECIPE)) {
                             byte[] synthesized = VanillaRecipeSynthesizer.trySynthesizeVanilla(fullKey, payload, mcVersion);
                             if (synthesized != null
-                                && !shouldDeferServerDataEntry(SD_KIND_RECIPE, synthesized, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, null)) {
+                                && serverDataSkipReason(SD_KIND_RECIPE, synthesized, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, null) == null) {
                                 if (synthesizedServerData == null) {
                                     synthesizedServerData = new HashMap<String, byte[]>();
                                 }
@@ -1863,6 +1907,7 @@ public final class VirtualPackV2 {
                         }
                         relIt.remove();
                         excludedServerKeys.add(fullKey);
+                        unloadedReasons.put(fullKey, skipReason);
                         if (kind == SD_KIND_RECIPE || kind == SD_KIND_MINECRAFT_RECIPE) {
                             deferredRecipe++;
                         } else if (kind == SD_KIND_ADVANCEMENT) {
@@ -1906,6 +1951,7 @@ public final class VirtualPackV2 {
                             serverMap.remove(ref.namespace);
                         }
                         if (excludedServerKeys.add(ref.fullKey)) {
+                            unloadedReasons.put(ref.fullKey, "parent advancement '" + ref.parentId + "' was not loaded");
                             deferredAdvancement++;
                         }
                         progressed = true;
@@ -1916,14 +1962,27 @@ public final class VirtualPackV2 {
             serverNs.addAll(serverMap.keySet());
             int deferredTotal = deferredLoader + deferredRegistry + deferredCodec + deferredTransitive
                 + deferredRecipe + deferredAdvancement + deferredLoot;
-            if (deferredTotal > 0
-                && (deferredTotal != lastLoggedDeferredTotal
+            Map<String, String> frozenUnloaded = unloadedReasons.isEmpty()
+                ? Collections.<String, String>emptyMap()
+                : Collections.unmodifiableMap(new LinkedHashMap<String, String>(unloadedReasons));
+            int reasonsHash = frozenUnloaded.hashCode();
+            if (deferredTotal == 0) {
+                lastLoggedDeferredTotal = 0;
+                lastLoggedDeferredRegistry = 0;
+                lastLoggedDeferredCodec = 0;
+                lastLoggedDeferredTransitive = 0;
+                lastLoggedDeferredRecipe = 0;
+                lastLoggedDeferredAdvancement = 0;
+                lastLoggedDeferredLoot = 0;
+                lastLoggedDeferredHash = 0;
+            } else if (deferredTotal != lastLoggedDeferredTotal
                     || deferredRegistry != lastLoggedDeferredRegistry
                     || deferredCodec != lastLoggedDeferredCodec
                     || deferredTransitive != lastLoggedDeferredTransitive
                     || deferredRecipe != lastLoggedDeferredRecipe
                     || deferredAdvancement != lastLoggedDeferredAdvancement
-                    || deferredLoot != lastLoggedDeferredLoot)) {
+                    || deferredLoot != lastLoggedDeferredLoot
+                    || reasonsHash != lastLoggedDeferredHash) {
                 lastLoggedDeferredTotal = deferredTotal;
                 lastLoggedDeferredRegistry = deferredRegistry;
                 lastLoggedDeferredCodec = deferredCodec;
@@ -1931,8 +1990,9 @@ public final class VirtualPackV2 {
                 lastLoggedDeferredRecipe = deferredRecipe;
                 lastLoggedDeferredAdvancement = deferredAdvancement;
                 lastLoggedDeferredLoot = deferredLoot;
-                deferredLogMsg = "[Marrow] [INFO] VirtualPackV2: deferred " + deferredTotal
-                    + " non-vanilla SERVER_DATA entries to native Marrow hooks"
+                lastLoggedDeferredHash = reasonsHash;
+                deferredLogMsg = "[Marrow] [WARN] VirtualPackV2: " + deferredTotal
+                    + " SERVER_DATA " + (deferredTotal == 1 ? "entry" : "entries") + " not loaded"
                     + " (loader=" + deferredLoader
                     + ", registry=" + deferredRegistry
                     + ", custom_codec=" + deferredCodec
@@ -1940,6 +2000,7 @@ public final class VirtualPackV2 {
                     + ", recipe=" + deferredRecipe
                     + ", advancement=" + deferredAdvancement
                     + ", loot=" + deferredLoot + ")";
+                reportToWrite = frozenUnloaded;
             }
 
             byte[] mergedBlocksAtlas = null;
@@ -2011,6 +2072,7 @@ public final class VirtualPackV2 {
                 excludedServerKeys.isEmpty()
                     ? Collections.<String>emptySet()
                     : Collections.unmodifiableSet(excludedServerKeys),
+                frozenUnloaded,
                 synthesizedServerData == null
                     ? Collections.<String, byte[]>emptyMap()
                     : Collections.unmodifiableMap(synthesizedServerData),
@@ -2023,10 +2085,28 @@ public final class VirtualPackV2 {
             );
             indexSnapshot = built;
         }
-        if (deferredLogMsg != null) {
+        if (deferredLogMsg != null && reportToWrite != null) {
+            Path writtenReport = writeUnloadedServerDataReport(gameDir, reportToWrite);
             PrintStream out = System.out;
             if (out != null) {
-                out.println(deferredLogMsg);
+                if (writtenReport != null) {
+                    out.println(deferredLogMsg + " [full list: " + writtenReport + "]");
+                } else {
+                    out.println(deferredLogMsg);
+                }
+                int shown = 0;
+                for (Map.Entry<String, String> e : reportToWrite.entrySet()) {
+                    if (shown >= MAX_INLINE_UNLOADED_LOG) {
+                        break;
+                    }
+                    out.println("[Marrow] [WARN]   not loaded: " + e.getKey() + ": " + e.getValue());
+                    shown++;
+                }
+                int remaining = reportToWrite.size() - shown;
+                if (remaining > 0) {
+                    String suffix = writtenReport != null ? " (see " + writtenReport + ")" : "";
+                    out.println("[Marrow] [WARN]   ... and " + remaining + " more not loaded" + suffix);
+                }
             }
         }
         return built;
@@ -2463,14 +2543,49 @@ public final class VirtualPackV2 {
     }
 
     private static boolean isUnconditionallyExcludedServerData(String namespace, String rel) {
+        return unconditionalExcludeReason(namespace, rel) != null;
+    }
+
+    private static String unconditionalExcludeReason(String namespace, String rel) {
         if (isExcludedServerNamespace(namespace)) {
-            return true;
+            return "loader-only namespace '" + namespace + "'";
         }
         if (NS_COMMON.equals(namespace) && (rel.startsWith(PFX_DATA_MAPS) || "data_maps".equals(rel))) {
-            return true;
+            return "loader-only data_maps entry";
         }
-        return rel.startsWith(PFX_NEOFORGE) || NS_NEOFORGE.equals(rel)
-            || rel.startsWith(PFX_FORGE) || NS_FORGE.equals(rel);
+        if (rel.startsWith(PFX_NEOFORGE) || NS_NEOFORGE.equals(rel)
+            || rel.startsWith(PFX_FORGE) || NS_FORGE.equals(rel)) {
+            return "loader-only path (forge/neoforge)";
+        }
+        return null;
+    }
+
+    private static Path writeUnloadedServerDataReport(Path dir, Map<String, String> entries) {
+        if (dir == null || entries == null || entries.isEmpty()) {
+            return null;
+        }
+        Path reportPath = dir.resolve(".marrow").resolve("unloaded-server-data.txt");
+        StringBuilder sb = new StringBuilder(entries.size() * 96 + 96);
+        sb.append("# Marrow VirtualPackV2: ").append(entries.size())
+            .append(" SERVER_DATA ").append(entries.size() == 1 ? "entry" : "entries")
+            .append(" not loaded\n");
+        for (Map.Entry<String, String> e : entries.entrySet()) {
+            sb.append(e.getKey()).append(": ").append(e.getValue()).append('\n');
+        }
+        try {
+            Path parent = reportPath.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            Files.write(reportPath, sb.toString().getBytes(StandardCharsets.UTF_8));
+            return reportPath;
+        } catch (IOException e) {
+            PrintStream out = System.out;
+            if (out != null) {
+                out.println("[Marrow] [WARN] VirtualPackV2: failed writing " + reportPath + ": " + e.getMessage());
+            }
+            return null;
+        }
     }
 
     private static boolean isRegistryDataLoaderDir(String rel) {
@@ -2962,10 +3077,10 @@ public final class VirtualPackV2 {
         Set<String> knownItemNamespaces,
         Set<String> vfsItemTags
     ) {
-        return shouldDeferServerDataEntry(kind, rawBytes, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, null);
+        return serverDataSkipReason(kind, rawBytes, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, null) != null;
     }
 
-    private static boolean shouldDeferServerDataEntry(
+    private static String serverDataSkipReason(
         int kind,
         byte[] rawBytes,
         int mcVersion,
@@ -2976,94 +3091,121 @@ public final class VirtualPackV2 {
     ) {
         String text = decodeStrictUtf8(rawBytes);
         if (text == null) {
-            return true;
+            return "invalid UTF-8 or empty file";
         }
         JsonVal parsed = new StrictJsonParser(text, MAX_REGISTRY_JSON_DEPTH).parse();
         if (!(parsed instanceof JsonObj)) {
-            return true;
+            return "invalid JSON (expected a JSON object)";
         }
         JsonObj root = (JsonObj) parsed;
         if (kind == SD_KIND_MINECRAFT_RECIPE) {
-            return hasRootLoadConditions(root);
+            return rootLoadConditionReason(root);
         }
         if (containsLoaderPrefixedKey(root, null, 0)) {
-            return true;
+            return "contains loader-prefixed key (forge:/neoforge:)";
         }
         if (kind == SD_KIND_RECIPE) {
-            return shouldDeferRecipe(root, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags);
+            return recipeSkipReason(root, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags);
         }
         if (kind == SD_KIND_LOOT_TABLE) {
-            return shouldDeferLootVal(root, null, knownItemIds, knownItemNamespaces, 0);
+            return lootValSkipReason(root, null, knownItemIds, knownItemNamespaces, 0);
         }
         if (kind == SD_KIND_ADVANCEMENT) {
-            if (shouldDeferAdvancement(root, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags)) {
-                return true;
+            String reason = advancementSkipReason(root, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags);
+            if (reason != null) {
+                return reason;
             }
             if (outAdvancementParent != null && outAdvancementParent.length > 0) {
                 outAdvancementParent[0] = root.getString("parent");
             }
-            return false;
+            return null;
         }
-        return false;
+        return null;
     }
 
-    private static boolean hasRootLoadConditions(JsonObj root) {
-        return root.fields.containsKey(KEY_FABRIC_LOAD_CONDITIONS)
-            || root.fields.containsKey(KEY_QUILT_LOAD_CONDITIONS);
+    private static String rootLoadConditionReason(JsonObj root) {
+        if (root.fields.containsKey(KEY_FABRIC_LOAD_CONDITIONS)) {
+            return "unsupported loader condition '" + KEY_FABRIC_LOAD_CONDITIONS + "'";
+        }
+        if (root.fields.containsKey(KEY_QUILT_LOAD_CONDITIONS)) {
+            return "unsupported loader condition '" + KEY_QUILT_LOAD_CONDITIONS + "'";
+        }
+        return null;
     }
 
-    private static boolean shouldDeferRecipe(
+    private static String recipeSkipReason(
         JsonObj root,
         int mcVersion,
         Set<String> knownItemIds,
         Set<String> knownItemNamespaces,
         Set<String> vfsItemTags
     ) {
-        if (hasRootLoadConditions(root)) {
-            return true;
+        String condReason = rootLoadConditionReason(root);
+        if (condReason != null) {
+            return condReason;
         }
-        if (isNonMinecraftNamespaced(root.getString("type"))) {
-            return true;
+        String recipeType = root.getString("type");
+        if (isNonMinecraftNamespaced(recipeType)) {
+            return "unsupported recipe type '" + recipeType + "'";
         }
-        if (isIncompatibleRecipeIngredient(root.get("ingredient"), mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0)
-            || isIncompatibleRecipeIngredient(root.get("template"), mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0)
-            || isIncompatibleRecipeIngredient(root.get("base"), mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0)
-            || isIncompatibleRecipeIngredient(root.get("addition"), mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0)) {
-            return true;
+        String[] singleFields = { "ingredient", "template", "base", "addition" };
+        for (int i = 0; i < singleFields.length; i++) {
+            String field = singleFields[i];
+            String r = recipeIngredientSkipReason(root.get(field), field, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0);
+            if (r != null) {
+                return r;
+            }
         }
         JsonArr ingredients = root.getArray("ingredients");
         if (ingredients != null) {
             for (int i = 0; i < ingredients.items.size(); i++) {
-                if (isIncompatibleRecipeIngredient(ingredients.items.get(i), mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0)) {
-                    return true;
+                String r = recipeIngredientSkipReason(
+                    ingredients.items.get(i), "ingredients[" + i + "]", mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0
+                );
+                if (r != null) {
+                    return r;
                 }
             }
         }
         JsonObj keyObj = root.getObject("key");
         if (keyObj != null) {
-            for (JsonVal v : keyObj.fields.values()) {
-                if (isIncompatibleRecipeIngredient(v, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0)) {
-                    return true;
+            for (Map.Entry<String, JsonVal> e : keyObj.fields.entrySet()) {
+                String r = recipeIngredientSkipReason(
+                    e.getValue(), "key." + e.getKey(), mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0
+                );
+                if (r != null) {
+                    return r;
                 }
             }
         }
         JsonVal result = root.get("result");
         if (result instanceof JsonStr) {
-            return isUnknownModItem(((JsonStr) result).value, knownItemIds, knownItemNamespaces);
+            String resId = ((JsonStr) result).value;
+            if (isUnknownModItem(resId, knownItemIds, knownItemNamespaces)) {
+                return "result: references unregistered item '" + resId + "'";
+            }
+            return null;
         }
         if (result instanceof JsonObj) {
             JsonObj resObj = (JsonObj) result;
-            if (isUnknownModItem(resObj.getString("id"), knownItemIds, knownItemNamespaces)
-                || isUnknownModItem(resObj.getString("item"), knownItemIds, knownItemNamespaces)
-                || hasNonMinecraftMapKey(resObj.getObject("components"))) {
-                return true;
+            String resId = resObj.getString("id");
+            if (isUnknownModItem(resId, knownItemIds, knownItemNamespaces)) {
+                return "result.id: references unregistered item '" + resId + "'";
+            }
+            String resItem = resObj.getString("item");
+            if (isUnknownModItem(resItem, knownItemIds, knownItemNamespaces)) {
+                return "result.item: references unregistered item '" + resItem + "'";
+            }
+            if (hasNonMinecraftMapKey(resObj.getObject("components"))) {
+                return "result.components: uses non-vanilla component key";
             }
         }
-        return false;
+        return null;
     }
 
-    private static boolean isIncompatibleRecipeIngredient(
+    private static String recipeIngredientSkipReason(
         JsonVal val,
+        String fieldPath,
         int mcVersion,
         Set<String> knownItemIds,
         Set<String> knownItemNamespaces,
@@ -3071,46 +3213,61 @@ public final class VirtualPackV2 {
         int depth
     ) {
         if (val == null || depth > MAX_MODEL_JSON_DEPTH) {
-            return false;
+            return null;
         }
         if (val instanceof JsonStr) {
             String s = ((JsonStr) val).value;
             if (mcVersion >= HostAbi.MC_1_21_1 && mcVersion < HostAbi.MC_26_1_2) {
-                return true;
+                return fieldPath + ": string ingredient '" + s + "' requires object format on this Minecraft version";
             }
             if (s.startsWith("#")) {
-                return mcVersion >= HostAbi.MC_26_1_2 && isMissingModItemTag(s.substring(1), vfsItemTags);
+                if (mcVersion >= HostAbi.MC_26_1_2 && isMissingModItemTag(s.substring(1), vfsItemTags)) {
+                    return fieldPath + ": references missing item tag '" + s + "'";
+                }
+                return null;
             }
-            return isUnknownModItem(s, knownItemIds, knownItemNamespaces);
+            if (isUnknownModItem(s, knownItemIds, knownItemNamespaces)) {
+                return fieldPath + ": references unregistered item '" + s + "'";
+            }
+            return null;
         }
         if (val instanceof JsonArr) {
             JsonArr arr = (JsonArr) val;
             for (int i = 0; i < arr.items.size(); i++) {
-                if (isIncompatibleRecipeIngredient(arr.items.get(i), mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, depth + 1)) {
-                    return true;
+                String r = recipeIngredientSkipReason(
+                    arr.items.get(i), fieldPath + "[" + i + "]", mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, depth + 1
+                );
+                if (r != null) {
+                    return r;
                 }
             }
-            return false;
+            return null;
         }
         if (val instanceof JsonObj) {
             JsonObj obj = (JsonObj) val;
-            if (isNonMinecraftNamespaced(obj.getString("type"))) {
-                return true;
+            String ingType = obj.getString("type");
+            if (isNonMinecraftNamespaced(ingType)) {
+                return fieldPath + ": unsupported ingredient type '" + ingType + "'";
             }
             String item = obj.getString("item");
             String tag = obj.getString("tag");
-            if (mcVersion >= HostAbi.MC_26_1_2 && (item != null || tag != null)) {
-                return true;
+            if (mcVersion >= HostAbi.MC_26_1_2) {
+                if (item != null) {
+                    return fieldPath + ": use \"" + item + "\" instead of {\"item\": ...}";
+                }
+                if (tag != null) {
+                    return fieldPath + ": use \"#" + tag + "\" instead of {\"tag\": ...}";
+                }
             }
             if (isUnknownModItem(item, knownItemIds, knownItemNamespaces)) {
-                return true;
+                return fieldPath + ": references unregistered item '" + item + "'";
             }
             if (mcVersion >= HostAbi.MC_26_1_2 && isMissingModItemTag(tag, vfsItemTags)) {
-                return true;
+                return fieldPath + ": references missing item tag '#" + tag + "'";
             }
             if (hasNonMinecraftMapKey(obj.getObject("components"))
                 || hasNonMinecraftMapKey(obj.getObject("predicates"))) {
-                return true;
+                return fieldPath + ": uses non-vanilla component or predicate key";
             }
             for (Map.Entry<String, JsonVal> e : obj.fields.entrySet()) {
                 String k = e.getKey();
@@ -3119,16 +3276,19 @@ public final class VirtualPackV2 {
                 }
                 JsonVal child = e.getValue();
                 if (child instanceof JsonObj || child instanceof JsonArr) {
-                    if (isIncompatibleRecipeIngredient(child, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, depth + 1)) {
-                        return true;
+                    String r = recipeIngredientSkipReason(
+                        child, fieldPath + "." + k, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, depth + 1
+                    );
+                    if (r != null) {
+                        return r;
                     }
                 }
             }
         }
-        return false;
+        return null;
     }
 
-    private static boolean shouldDeferLootVal(
+    private static String lootValSkipReason(
         JsonVal val,
         String parentKey,
         Set<String> knownItemIds,
@@ -3136,34 +3296,49 @@ public final class VirtualPackV2 {
         int depth
     ) {
         if (val == null || depth > MAX_REGISTRY_JSON_DEPTH) {
-            return false;
+            return null;
         }
         if (val instanceof JsonArr) {
             JsonArr arr = (JsonArr) val;
             for (int i = 0; i < arr.items.size(); i++) {
-                if (shouldDeferLootVal(arr.items.get(i), null, knownItemIds, knownItemNamespaces, depth + 1)) {
-                    return true;
+                String r = lootValSkipReason(arr.items.get(i), null, knownItemIds, knownItemNamespaces, depth + 1);
+                if (r != null) {
+                    return r;
                 }
             }
-            return false;
+            return null;
         }
         if (val instanceof JsonObj) {
             JsonObj obj = (JsonObj) val;
             String type = obj.getString("type");
-            if (isNonMinecraftNamespaced(type)
-                || isNonMinecraftNamespaced(obj.getString("condition"))
-                || isNonMinecraftNamespaced(obj.getString("function"))
-                || isNonMinecraftNamespaced(obj.getString("predicate_type"))
-                || isNonMinecraftNamespaced(obj.getString("serializer"))) {
-                return true;
+            if (isNonMinecraftNamespaced(type)) {
+                return "unsupported loot type '" + type + "'";
             }
-            if (("minecraft:item".equals(type) || "item".equals(type))
-                && isUnknownModItem(obj.getString("name"), knownItemIds, knownItemNamespaces)) {
-                return true;
+            String cond = obj.getString("condition");
+            if (isNonMinecraftNamespaced(cond)) {
+                return "unsupported loot condition '" + cond + "'";
+            }
+            String fn = obj.getString("function");
+            if (isNonMinecraftNamespaced(fn)) {
+                return "unsupported loot function '" + fn + "'";
+            }
+            String predType = obj.getString("predicate_type");
+            if (isNonMinecraftNamespaced(predType)) {
+                return "unsupported loot predicate_type '" + predType + "'";
+            }
+            String ser = obj.getString("serializer");
+            if (isNonMinecraftNamespaced(ser)) {
+                return "unsupported loot serializer '" + ser + "'";
+            }
+            if ("minecraft:item".equals(type) || "item".equals(type)) {
+                String name = obj.getString("name");
+                if (isUnknownModItem(name, knownItemIds, knownItemNamespaces)) {
+                    return "references unregistered item '" + name + "'";
+                }
             }
             if (hasNonMinecraftMapKey(obj.getObject("components"))
                 || hasNonMinecraftMapKey(obj.getObject("predicates"))) {
-                return true;
+                return "uses non-vanilla component or predicate key";
             }
             boolean inComponentMap = isComponentOrPredicateMapKey(parentKey);
             for (Map.Entry<String, JsonVal> e : obj.fields.entrySet()) {
@@ -3173,16 +3348,17 @@ public final class VirtualPackV2 {
                 }
                 JsonVal child = e.getValue();
                 if (child instanceof JsonObj || child instanceof JsonArr) {
-                    if (shouldDeferLootVal(child, k, knownItemIds, knownItemNamespaces, depth + 1)) {
-                        return true;
+                    String r = lootValSkipReason(child, k, knownItemIds, knownItemNamespaces, depth + 1);
+                    if (r != null) {
+                        return r;
                     }
                 }
             }
         }
-        return false;
+        return null;
     }
 
-    private static boolean shouldDeferAdvancement(
+    private static String advancementSkipReason(
         JsonObj root,
         int mcVersion,
         Set<String> knownItemIds,
@@ -3192,34 +3368,47 @@ public final class VirtualPackV2 {
         JsonObj display = root.getObject("display");
         if (display != null) {
             JsonObj icon = display.getObject("icon");
-            if (icon != null
-                && (isUnknownModItem(icon.getString("id"), knownItemIds, knownItemNamespaces)
-                    || isUnknownModItem(icon.getString("item"), knownItemIds, knownItemNamespaces)
-                    || hasNonMinecraftMapKey(icon.getObject("components")))) {
-                return true;
+            if (icon != null) {
+                String iconId = icon.getString("id");
+                if (isUnknownModItem(iconId, knownItemIds, knownItemNamespaces)) {
+                    return "display.icon: references unregistered item '" + iconId + "'";
+                }
+                String iconItem = icon.getString("item");
+                if (isUnknownModItem(iconItem, knownItemIds, knownItemNamespaces)) {
+                    return "display.icon: references unregistered item '" + iconItem + "'";
+                }
+                if (hasNonMinecraftMapKey(icon.getObject("components"))) {
+                    return "display.icon.components: uses non-vanilla component key";
+                }
             }
         }
         JsonObj criteria = root.getObject("criteria");
         if (criteria != null) {
-            for (JsonVal critVal : criteria.fields.values()) {
+            for (Map.Entry<String, JsonVal> e : criteria.fields.entrySet()) {
+                JsonVal critVal = e.getValue();
                 if (!(critVal instanceof JsonObj)) {
                     continue;
                 }
                 JsonObj crit = (JsonObj) critVal;
-                if (isNonMinecraftNamespaced(crit.getString("trigger"))) {
-                    return true;
+                String trigger = crit.getString("trigger");
+                if (isNonMinecraftNamespaced(trigger)) {
+                    return "criteria." + e.getKey() + ": unsupported trigger '" + trigger + "'";
                 }
                 JsonObj conditions = crit.getObject("conditions");
-                if (conditions != null
-                    && shouldDeferAdvancementCondition(conditions, "conditions", mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0)) {
-                    return true;
+                if (conditions != null) {
+                    String r = advancementConditionSkipReason(
+                        conditions, "conditions", mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0
+                    );
+                    if (r != null) {
+                        return "criteria." + e.getKey() + ": " + r;
+                    }
                 }
             }
         }
-        return false;
+        return null;
     }
 
-    private static boolean shouldDeferAdvancementCondition(
+    private static String advancementConditionSkipReason(
         JsonVal val,
         String parentKey,
         int mcVersion,
@@ -3229,13 +3418,13 @@ public final class VirtualPackV2 {
         int depth
     ) {
         if (val == null || depth > MAX_REGISTRY_JSON_DEPTH) {
-            return false;
+            return null;
         }
         if (val instanceof JsonStr) {
             if ("items".equals(parentKey)) {
-                return isInvalidAdvancementItemRef(((JsonStr) val).value, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags);
+                return advancementItemRefSkipReason(((JsonStr) val).value, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags);
             }
-            return false;
+            return null;
         }
         if (val instanceof JsonArr) {
             JsonArr arr = (JsonArr) val;
@@ -3243,27 +3432,38 @@ public final class VirtualPackV2 {
             for (int i = 0; i < arr.items.size(); i++) {
                 JsonVal item = arr.items.get(i);
                 if (isItems && item instanceof JsonStr) {
-                    if (isInvalidAdvancementItemRef(((JsonStr) item).value, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags)) {
-                        return true;
+                    String r = advancementItemRefSkipReason(((JsonStr) item).value, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags);
+                    if (r != null) {
+                        return r;
                     }
                     continue;
                 }
-                if (shouldDeferAdvancementCondition(item, isItems ? "item" : null, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, depth + 1)) {
-                    return true;
+                String r = advancementConditionSkipReason(
+                    item, isItems ? "item" : null, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, depth + 1
+                );
+                if (r != null) {
+                    return r;
                 }
             }
-            return false;
+            return null;
         }
         if (val instanceof JsonObj) {
             JsonObj obj = (JsonObj) val;
-            if (isNonMinecraftNamespaced(obj.getString("condition"))
-                || isNonMinecraftNamespaced(obj.getString("predicate_type"))
-                || isNonMinecraftNamespaced(obj.getString("type"))) {
-                return true;
+            String cond = obj.getString("condition");
+            if (isNonMinecraftNamespaced(cond)) {
+                return "unsupported condition '" + cond + "'";
+            }
+            String predType = obj.getString("predicate_type");
+            if (isNonMinecraftNamespaced(predType)) {
+                return "unsupported predicate_type '" + predType + "'";
+            }
+            String type = obj.getString("type");
+            if (isNonMinecraftNamespaced(type)) {
+                return "unsupported condition type '" + type + "'";
             }
             if (hasNonMinecraftMapKey(obj.getObject("predicates"))
                 || hasNonMinecraftMapKey(obj.getObject("components"))) {
-                return true;
+                return "uses non-vanilla component or predicate key";
             }
             boolean inComponentMap = isComponentOrPredicateMapKey(parentKey);
             for (Map.Entry<String, JsonVal> e : obj.fields.entrySet()) {
@@ -3273,16 +3473,19 @@ public final class VirtualPackV2 {
                 }
                 JsonVal child = e.getValue();
                 if (child instanceof JsonObj || child instanceof JsonArr || "items".equals(k)) {
-                    if (shouldDeferAdvancementCondition(child, k, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, depth + 1)) {
-                        return true;
+                    String r = advancementConditionSkipReason(
+                        child, k, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, depth + 1
+                    );
+                    if (r != null) {
+                        return r;
                     }
                 }
             }
         }
-        return false;
+        return null;
     }
 
-    private static boolean isInvalidAdvancementItemRef(
+    private static String advancementItemRefSkipReason(
         String ref,
         int mcVersion,
         Set<String> knownItemIds,
@@ -3290,12 +3493,18 @@ public final class VirtualPackV2 {
         Set<String> vfsItemTags
     ) {
         if (ref == null || ref.isEmpty()) {
-            return false;
+            return null;
         }
         if (ref.charAt(0) == '#') {
-            return mcVersion >= HostAbi.MC_26_1_2 && isMissingModItemTag(ref.substring(1), vfsItemTags);
+            if (mcVersion >= HostAbi.MC_26_1_2 && isMissingModItemTag(ref.substring(1), vfsItemTags)) {
+                return "references missing item tag '" + ref + "'";
+            }
+            return null;
         }
-        return isUnknownModItem(ref, knownItemIds, knownItemNamespaces);
+        if (isUnknownModItem(ref, knownItemIds, knownItemNamespaces)) {
+            return "references unregistered item '" + ref + "'";
+        }
+        return null;
     }
     private static String extractRegistryId(String namespace, String rel, String dirPrefix) {
         if (!rel.startsWith(dirPrefix) || !rel.endsWith(SFX_JSON)) {
@@ -10093,6 +10302,7 @@ public final class VirtualPackV2 {
         final Map<String, String[]> clientPaths;
         final Map<String, String[]> serverPaths;
         final Set<String> excludedServerKeys;
+        final Map<String, String> unloadedServerDataReasons;
         final Map<String, byte[]> synthesizedServerData;
         final Map<String, byte[]> synthesizedClientAssets;
         final int skippedInvalidEntries;
@@ -10106,6 +10316,7 @@ public final class VirtualPackV2 {
             Map<String, String[]> clientPaths,
             Map<String, String[]> serverPaths,
             Set<String> excludedServerKeys,
+            Map<String, String> unloadedServerDataReasons,
             Map<String, byte[]> synthesizedServerData,
             Map<String, byte[]> synthesizedClientAssets,
             int skippedInvalidEntries,
@@ -10119,6 +10330,7 @@ public final class VirtualPackV2 {
             this.clientPaths = clientPaths;
             this.serverPaths = serverPaths;
             this.excludedServerKeys = excludedServerKeys;
+            this.unloadedServerDataReasons = unloadedServerDataReasons;
             this.synthesizedServerData = synthesizedServerData;
             this.synthesizedClientAssets = synthesizedClientAssets;
             this.skippedInvalidEntries = skippedInvalidEntries;

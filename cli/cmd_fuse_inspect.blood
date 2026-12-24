@@ -650,6 +650,10 @@ priv struct FuseRunResult {
     pub auto_exported_mcnt_mods: Vec<str>
     /// Non-fatal warnings emitted while fusing (for example missing `MCNT` content definitions).
     pub warnings: Vec<str>
+    /// Per-phase elapsed durations in nanoseconds.
+    pub timings: FuseTimings
+    /// Top largest `.blood` source files and asset/data folders by byte size.
+    pub largest_inputs: FuseLargestInputs
 }
 
 priv fn empty_fuse_run_err(msg: str) -> FuseRunResult {
@@ -662,6 +666,8 @@ priv fn empty_fuse_run_err(msg: str) -> FuseRunResult {
         upstream_unmatched_jars: Vec.new<str>()
         auto_exported_mcnt_mods: Vec.new<str>()
         warnings: Vec.new<str>()
+        timings: fuse_timings_zero()
+        largest_inputs: fuse_largest_inputs_empty()
     }
 }
 
@@ -1105,6 +1111,7 @@ priv fn fuse_mods_from_dir_with_outputs(
         .Ok { .. } => (),
         .Err { error } => return empty_fuse_run_err(error),
     }
+    let initial_mod_count: u64 = mods.len()
     match fuse_resolve_sdk_manifest_deps(sdk_root, mut mods, mut mod_dirs) {
         .Ok { .. } => (),
         .Err { error } => return empty_fuse_run_err(error),
@@ -1166,7 +1173,7 @@ priv fn fuse_mods_from_dir_with_outputs(
     let ai: u64 = 0u64
     while ai < resolved_n {
         let orig_idx: u64 = solved.order[ai].to_u64()
-        match fuse_stage_ingest_mod_dir(mut stage, mut cb, mods[orig_idx].id, mod_dirs[orig_idx], excluded_keys) {
+        match fuse_stage_ingest_mod_dir(mut stage, mut cb, mods[orig_idx].id, mod_dirs[orig_idx], excluded_keys, orig_idx < initial_mod_count) {
             .Ok { .. } => (),
             .Err { error } => return empty_fuse_run_err(error),
         }
@@ -1188,9 +1195,13 @@ priv fn fuse_mods_from_dir_with_outputs(
         .Ok { value } => move value,
         .Err { error } => return empty_fuse_run_err(error),
     }
+    let t_seal0: u64 = std.sys.Clock.now()
+    let assets_data_ns: u64 = fuse_elapsed_ns(t_build0, t_seal0)
 
     let image: Vec<u8> = pack.ClotBuilder.finish(move cb)
-    let build_ns: u64 = std.sys.Clock.now() - t_build0
+    let t_build1: u64 = std.sys.Clock.now()
+    let pack_write_ns: u64 = fuse_elapsed_ns(t_seal0, t_build1)
+    let build_ns: u64 = fuse_elapsed_ns(t_build0, t_build1)
 
     let t_cg0: u64 = std.sys.Clock.now()
     let lock_text: str = manifest.encode_lockfile(mods, solved.order.view_of())
@@ -1211,6 +1222,16 @@ priv fn fuse_mods_from_dir_with_outputs(
     let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, false)
     fuse_append_warnings(mut warnings, fuse_detect_unwired_hook_warnings(mods, solved.order.view_of(), mc_code))
     fuse_append_warnings(mut warnings, fin.item_warnings)
+    let top_blood: Vec<FuseInputSize> = fuse_collect_top_blood_files(mods, mod_dirs, solved.order.view_of(), excluded_keys, FUSE_TOP_INPUTS_LIMIT)
+    let timings: FuseTimings = FuseTimings {
+        discover_solve_ns: parse_ns + solve_ns + codegen_ns
+        stage_workspace_ns: 0u64
+        compile_blood_ns: 0u64
+        export_content_ns: 0u64
+        assets_data_ns: assets_data_ns
+        pack_write_ns: pack_write_ns
+        total_ns: total_ns
+    }
 
     FuseRunResult {
         summary: FusedPackSummary {
@@ -1239,6 +1260,11 @@ priv fn fuse_mods_from_dir_with_outputs(
         upstream_unmatched_jars: move fin.upstream_unmatched_jars
         auto_exported_mcnt_mods: Vec.new<str>()
         warnings: move warnings
+        timings: timings
+        largest_inputs: FuseLargestInputs {
+            blood_files: move top_blood
+            asset_data_dirs: move fin.top_asset_data_dirs
+        }
     }
 }
 
@@ -1282,6 +1308,16 @@ priv fn build_c_tags_only_clot() -> FuseRunResult needs { std.sys.Clock } {
         upstream_unmatched_jars: Vec.new<str>()
         auto_exported_mcnt_mods: Vec.new<str>()
         warnings: Vec.new<str>()
+        timings: FuseTimings {
+            discover_solve_ns: 0u64
+            stage_workspace_ns: 0u64
+            compile_blood_ns: 0u64
+            export_content_ns: 0u64
+            assets_data_ns: 0u64
+            pack_write_ns: build_ns
+            total_ns: build_ns
+        }
+        largest_inputs: fuse_largest_inputs_empty()
     }
 }
 
@@ -2456,6 +2492,16 @@ priv struct FuseAssetStage {
     pub upstream_unmatched_jars: Vec<str>
     /// Non-fatal diagnostics gathered during datapack compilation.
     pub warnings: Vec<str>
+    /// Staged vanilla recipe JSON files awaiting 26.4.1 format checks.
+    pub staged_recipe_checks: Vec<StagedRecipeCheck>
+    /// Deduplication set of `xxh64(pack_path, 0)` for `staged_recipe_checks` (first-wins).
+    pub seen_recipe_checks: Map<u64, bool>
+    /// Staged tag JSON files awaiting `MCNT` membership checks.
+    pub staged_tag_checks: Vec<StagedTagCheck>
+    /// Deduplication set of `xxh64(pack_path, 0)` for `staged_tag_checks` (first-wins).
+    pub seen_tag_checks: Map<u64, bool>
+    /// Accumulated byte totals per `assets/<ns>/<cat>` and `data/<ns>/<cat>` folder.
+    pub folder_bytes: Map<str, u64>
 }
 
 priv struct FuseStageFinal {
@@ -2471,8 +2517,10 @@ priv struct FuseStageFinal {
     pub upstream_skipped: Vec<str>
     /// Basenames of upstream archives matched by no mod policy.
     pub upstream_unmatched_jars: Vec<str>
-    /// Non-fatal warnings for registered `MCNT` items missing client item definitions and models.
+    /// Non-fatal warnings for registered `MCNT` items, recipes, and tags.
     pub item_warnings: Vec<str>
+    /// Top asset and data folders by accumulated byte size.
+    pub top_asset_data_dirs: Vec<FuseInputSize>
 }
 
 priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
@@ -2522,6 +2570,11 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         upstream_skipped: Vec.new<str>()
         upstream_unmatched_jars: Vec.new<str>()
         warnings: Vec.new<str>()
+        staged_recipe_checks: Vec.new<StagedRecipeCheck>()
+        seen_recipe_checks: Map.new<u64, bool>()
+        staged_tag_checks: Vec.new<StagedTagCheck>()
+        seen_tag_checks: Map.new<u64, bool>()
+        folder_bytes: Map.new<str, u64>()
     }
 }
 
@@ -2792,6 +2845,7 @@ priv fn fuse_stage_add_vfs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, ns_
     }
     st.seen_assets.insert(h, true)
     fuse_stage_track_client_asset(mut st, ns_path)
+    fuse_record_vfs_folder_bytes(mut st.folder_bytes, ns_path, data.len())
     cb.add_asset(ns_path, data)
     st.asset_hashes.push(h)
     st.asset_count += 1u64
@@ -2814,7 +2868,31 @@ priv fn fuse_stage_add_c_tags_vfs(mut st: FuseAssetStage, mut cb: pack.ClotBuild
 }
 
 priv fn fuse_stage_datapack_file(mut st: FuseAssetStage, pack_path: str, raw: [u8]) {
+    fuse_stage_datapack_file_owned(mut st, pack_path, raw, false)
+}
+
+priv fn fuse_stage_datapack_file_owned(mut st: FuseAssetStage, pack_path: str, raw: [u8], is_target: bool) {
     if pack_path.starts_with("data/") {
+        if fuse_classify_recipe_pack_path(pack_path) != 0u8 {
+            let ph: u64 = std.hash.xxh64(pack_path, 0u64)
+            if !st.seen_recipe_checks.contains(ph) {
+                st.seen_recipe_checks.insert(ph, true)
+                st.staged_recipe_checks.push(StagedRecipeCheck {
+                    path: pack_path.clone()
+                    raw: fuse_clone_slice(raw)
+                    is_target: is_target
+                })
+            }
+        } else if fuse_is_tag_pack_path(pack_path) {
+            let th: u64 = std.hash.xxh64(pack_path, 0u64)
+            if !st.seen_tag_checks.contains(th) {
+                st.seen_tag_checks.insert(th, true)
+                st.staged_tag_checks.push(StagedTagCheck {
+                    path: pack_path.clone()
+                    raw: fuse_clone_slice(raw)
+                })
+            }
+        }
         if datapack.parse_tag_path(pack_path) is .Some((kind, tag_id)) {
             if st.tc.add_json(kind, tag_id, raw, mut st.warnings) {
                 st.has_dp_tags = true
@@ -3155,6 +3233,7 @@ priv fn fuse_stage_ingest_mod_dir(
     mod_id: str,
     mod_dir: str,
     excluded_keys: Vec<str>,
+    is_target: bool,
 ) -> Result<(), str> needs { std.sys.Fs } {
     let ci: bool = cli_is_case_insensitive_fs()
     let adir: str = pjoin(mod_dir, "assets")
@@ -3194,7 +3273,7 @@ priv fn fuse_stage_ingest_mod_dir(
                     .Some(data) => {
                         let pack_path: str = pjoin("data", rel)
                         let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
-                        fuse_stage_datapack_file(mut st, pack_path, data.view_of())
+                        fuse_stage_datapack_file_owned(mut st, pack_path, data.view_of(), is_target)
                     },
                     .None => return .Err("cannot read data file ${full}"),
                 }
@@ -3613,6 +3692,10 @@ priv fn fuse_stage_finalize_sections(
         Vec.new<u8>()
     }
     let item_warnings: Vec<str> = Vec.new<str>()
+    match fuse_run_staged_data_checks(st.staged_recipe_checks, st.staged_tag_checks, mc_code, mcnt_bytes.view_of(), mut item_warnings) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
     if mc_code == 0u32 || mc_code >= wire.MC_26_1_2 {
         fuse_synthesize_missing_client_items(mut st, mut cb, mcnt_bytes.view_of(), mut item_warnings)
     }
@@ -3728,6 +3811,7 @@ priv fn fuse_stage_finalize_sections(
     }
 
     let _ = warnings
+    let top_dirs: Vec<FuseInputSize> = fuse_top_folder_buckets(st.folder_bytes, FUSE_TOP_INPUTS_LIMIT)
     .Ok(FuseStageFinal {
         asset_count: st.asset_count
         asset_hashes: move st.asset_hashes
@@ -3736,6 +3820,7 @@ priv fn fuse_stage_finalize_sections(
         upstream_skipped: move st.upstream_skipped
         upstream_unmatched_jars: move st.upstream_unmatched_jars
         item_warnings: move item_warnings
+        top_asset_data_dirs: move top_dirs
     })
 }
 
@@ -3829,6 +3914,14 @@ priv struct FusedBuildOutput {
     pub exported_mods: Vec<str>
     /// Absolute paths to validated `auto-mcnt-<index>-<slug>.clot` files written under `export_dir`.
     pub exported_clot_paths: Vec<str>
+    /// Elapsed manifest discovery, solve, and dispatch codegen time in nanoseconds.
+    pub discover_solve_ns: u64
+    /// Elapsed workspace staging and shim emission time in nanoseconds.
+    pub stage_workspace_ns: u64
+    /// Elapsed `blood build fused_pack --cdylib` time in nanoseconds.
+    pub compile_blood_ns: u64
+    /// Elapsed content exporter build, execution, and verification time in nanoseconds.
+    pub export_content_ns: u64
 }
 
 priv fn fuse_mcnt_export_filename(stage_idx: u64, mod_id: str) -> str {
@@ -4441,6 +4534,7 @@ priv fn emit_and_build_fused_bmod(
     no_export_content: bool,
     db_dir: str,
 ) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let t_stage0: u64 = std.sys.Clock.now()
     fs_remove_tree_quiet(ws_dir)
     let ws_cleanup: str = ws_dir.clone()
     defer fs_remove_tree_quiet(ws_cleanup)
@@ -4578,6 +4672,8 @@ priv fn emit_and_build_fused_bmod(
     bargs.push("-o")
     bargs.push(abs_out.clone())
 
+    let t_comp0: u64 = std.sys.Clock.now()
+    let stage_workspace_ns: u64 = fuse_elapsed_ns(t_stage0, t_comp0)
     let res: CmdResult = run_cmd_capture(abs_blood, bargs, abs_ws)
     if res.code != 0u8 {
         let detail: str = if res.stderr.trim().len() > 0u64 { res.stderr.trim() } else { res.stdout.trim() }
@@ -4593,6 +4689,8 @@ priv fn emit_and_build_fused_bmod(
         .None => return .Err("failed to read compiled fused .bmod artifact: ${abs_out}"),
     }
 
+    let t_exp0: u64 = std.sys.Clock.now()
+    let compile_blood_ns: u64 = fuse_elapsed_ns(t_comp0, t_exp0)
     let exported_mods: Vec<str> = Vec.new<str>()
     let exported_clot_paths: Vec<str> = Vec.new<str>()
     if want_export {
@@ -4656,12 +4754,17 @@ priv fn emit_and_build_fused_bmod(
         mod_ids.push(mods[order[ii].to_u64()].id.clone())
         ii += 1u64
     }
+    let export_content_ns: u64 = if want_export { fuse_elapsed_ns(t_exp0, std.sys.Clock.now()) } else { 0u64 }
     .Ok(FusedBuildOutput {
         sdk_root: sdk_root.clone()
         mod_ids: move mod_ids
         bmod_bytes: move bmod_bytes
         exported_mods: move exported_mods
         exported_clot_paths: move exported_clot_paths
+        discover_solve_ns: 0u64
+        stage_workspace_ns: stage_workspace_ns
+        compile_blood_ns: compile_blood_ns
+        export_content_ns: export_content_ns
     })
 }
 
@@ -4824,6 +4927,7 @@ priv fn assemble_compiled_clot_with_outputs(
         .Ok { .. } => (),
         .Err { error } => return .Err(move error),
     }
+    let initial_mod_count: u64 = mods.len()
     match fuse_resolve_sdk_manifest_deps(sdk_root, mut mods, mut mod_dirs) {
         .Ok { .. } => (),
         .Err { error } => return .Err(move error),
@@ -4906,7 +5010,7 @@ priv fn assemble_compiled_clot_with_outputs(
     let ai: u64 = 0u64
     while ai < resolved_n {
         let orig_idx: u64 = solved.order[ai].to_u64()
-        match fuse_stage_ingest_mod_dir(mut stage, mut cb, mods[orig_idx].id, mod_dirs[orig_idx], excluded_keys) {
+        match fuse_stage_ingest_mod_dir(mut stage, mut cb, mods[orig_idx].id, mod_dirs[orig_idx], excluded_keys, orig_idx < initial_mod_count) {
             .Ok { .. } => (),
             .Err { error } => return .Err(move error),
         }
@@ -4931,6 +5035,8 @@ priv fn assemble_compiled_clot_with_outputs(
         .Ok { value } => move value,
         .Err { error } => return .Err(move error),
     }
+    let t_seal0: u64 = std.sys.Clock.now()
+    let assets_data_ns: u64 = fuse_elapsed_ns(t_build0, t_seal0)
 
     let image: Vec<u8> = pack.ClotBuilder.finish(move cb)
     let img_len: u64 = image.len()
@@ -4938,7 +5044,9 @@ priv fn assemble_compiled_clot_with_outputs(
     if img_len < min_hdr || !pack.verify_header_only(image.view_of()[0u64..min_hdr], img_len) {
         return .Err("sealed .clot image failed 320-byte header verification")
     }
-    let build_ns: u64 = std.sys.Clock.now() - t_build0
+    let t_build1: u64 = std.sys.Clock.now()
+    let pack_write_ns: u64 = fuse_elapsed_ns(t_seal0, t_build1)
+    let build_ns: u64 = fuse_elapsed_ns(t_build0, t_build1)
     let total_ns: u64 = std.sys.Clock.now() - t_start
     let b3_hex: str = fmt_hex_bytes(image.view_of()[32u64..64u64])
     let locked_entries: Vec<manifest.LockEntryV2> = Vec.with_capacity<manifest.LockEntryV2>(solved.entries.len())
@@ -4955,6 +5063,16 @@ priv fn assemble_compiled_clot_with_outputs(
     let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, true)
     fuse_append_warnings(mut warnings, fuse_detect_unwired_hook_warnings(mods, solved.order.view_of(), mc_code))
     fuse_append_warnings(mut warnings, fin.item_warnings)
+    let top_blood: Vec<FuseInputSize> = fuse_collect_top_blood_files(mods, mod_dirs, solved.order.view_of(), excluded_keys, FUSE_TOP_INPUTS_LIMIT)
+    let timings: FuseTimings = FuseTimings {
+        discover_solve_ns: parse_ns + solve_ns + codegen_ns
+        stage_workspace_ns: 0u64
+        compile_blood_ns: 0u64
+        export_content_ns: 0u64
+        assets_data_ns: assets_data_ns
+        pack_write_ns: pack_write_ns
+        total_ns: total_ns
+    }
 
     .Ok(FuseRunResult {
         summary: FusedPackSummary {
@@ -4983,6 +5101,11 @@ priv fn assemble_compiled_clot_with_outputs(
         upstream_unmatched_jars: move fin.upstream_unmatched_jars
         auto_exported_mcnt_mods: Vec.new<str>()
         warnings: move warnings
+        timings: timings
+        largest_inputs: FuseLargestInputs {
+            blood_files: move top_blood
+            asset_data_dirs: move fin.top_asset_data_dirs
+        }
     })
 }
 
@@ -5115,7 +5238,8 @@ priv fn compile_mods_to_bmod_with_db(
         .Ok { value } => move value,
         .Err { error } => return .Err(move error),
     }
-    emit_and_build_fused_bmod(
+    let ds_ns: u64 = fuse_elapsed_ns(t0, std.sys.Clock.now())
+    match emit_and_build_fused_bmod(
         fuse_workspace_dir(solved.lockfile, mc, t0),
         sdk_root,
         pack_id,
@@ -5128,7 +5252,14 @@ priv fn compile_mods_to_bmod_with_db(
         export_dir,
         export_dir.len() == 0u64,
         db_dir,
-    )
+    ) {
+        .Ok { value } => {
+            let out: FusedBuildOutput = move value
+            out.discover_solve_ns = ds_ns
+            .Ok(move out)
+        },
+        .Err { error } => .Err(move error),
+    }
 }
 
 priv fn fuse_compile_mods_dir_with_outputs(
@@ -5166,6 +5297,12 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
     match validate_fuse_extra_opts(extra) {
         .Ok { .. } => (),
         .Err { error } => return empty_fuse_run_err(error),
+    }
+    if fuse_mc_code(mc_ver) is .Some(mc_code_pre) {
+        match fuse_preflight_target_recipes(mods_dir, mc_code_pre) {
+            .Ok { .. } => (),
+            .Err { error } => return empty_fuse_run_err(error),
+        }
     }
     let export_dir: str = if extra.no_export_content {
         ""
@@ -5222,7 +5359,13 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
         .Ok { value } => {
             let out_res: FuseRunResult = move value
             out_res.summary.build_ns += compile_ns
-            out_res.summary.total_ns = std.sys.Clock.now() - t_fuse0
+            let total_ns: u64 = fuse_elapsed_ns(t_fuse0, std.sys.Clock.now())
+            out_res.summary.total_ns = total_ns
+            out_res.timings.discover_solve_ns += build_out.discover_solve_ns
+            out_res.timings.stage_workspace_ns = build_out.stage_workspace_ns
+            out_res.timings.compile_blood_ns = build_out.compile_blood_ns
+            out_res.timings.export_content_ns = build_out.export_content_ns
+            out_res.timings.total_ns = total_ns
             out_res.auto_exported_mcnt_mods = move build_out.exported_mods
             out_res
         },
@@ -5342,6 +5485,32 @@ priv fn format_fuse_json_with_upstream(
     upstream: FuseUpstreamSummary,
     warnings: Vec<str>,
 ) -> str {
+    let t: FuseTimings = FuseTimings {
+        discover_solve_ns: res.parse_ns + res.solve_ns + res.codegen_ns
+        stage_workspace_ns: 0u64
+        compile_blood_ns: 0u64
+        export_content_ns: 0u64
+        assets_data_ns: res.build_ns
+        pack_write_ns: 0u64
+        total_ns: res.total_ns
+    }
+    format_fuse_json_full(out_clot, lock_path, dispatch_path, res, c_tag_count, c_tags_only, total_us, total_ms, upstream, warnings, t, fuse_largest_inputs_empty())
+}
+
+priv fn format_fuse_json_full(
+    out_clot: str,
+    lock_path: str,
+    dispatch_path: str,
+    res: FusedPackSummary,
+    c_tag_count: u64,
+    c_tags_only: bool,
+    total_us: f64,
+    total_ms: f64,
+    upstream: FuseUpstreamSummary,
+    warnings: Vec<str>,
+    timings: FuseTimings,
+    largest_inputs: FuseLargestInputs,
+) -> str {
     let jb: std.bytes.Bytes = std.bytes.Bytes.new()
     jb.push_str("{\"ok\":true,\"out\":")
     json_push_str(mut jb, out_clot)
@@ -5405,7 +5574,13 @@ priv fn format_fuse_json_with_upstream(
     fuse_json_push_str_array(mut jb, warnings)
     jb.push_str(",\"total_ms\":")
     json_push_f64(mut jb, total_ms, 3u8)
-    jb.push_str("}")
+    jb.push_str(",\"timings_ms\":")
+    fuse_json_push_timings(mut jb, timings)
+    jb.push_str(",\"largest_inputs\":{\"blood_files\":")
+    fuse_json_push_input_sizes(mut jb, largest_inputs.blood_files)
+    jb.push_str(",\"asset_data_dirs\":")
+    fuse_json_push_input_sizes(mut jb, largest_inputs.asset_data_dirs)
+    jb.push_str("}}")
     bytes_to_str_lossy(jb)
 }
 
@@ -5434,7 +5609,7 @@ priv fn fuse_take_flag_val(args: Vec<str>, mut i: u64, flag: str) -> Result<str,
     .Ok(move v)
 }
 
-priv const FUSE_HELP_USAGE: str = "usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 26.4.1] [--sdk <dir>] [--db <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--no-vessel-patches] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--allow-host-caps] [--include-c-tags] [--json]"
+priv const FUSE_HELP_USAGE: str = "usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 26.4.1] [--sdk <dir>] [--db <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--no-vessel-patches] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--allow-host-caps] [--include-c-tags] [--timings] [--json]"
 
 priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let as_json: bool = has_flag(args, "--json")
@@ -5455,6 +5630,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let allow_host: bool = false
     let include_c_tags: bool = false
     let c_tags_only: bool = false
+    let show_timings: bool = false
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -5578,6 +5754,8 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             include_c_tags = true
         } else if a == "--c-tags-only" {
             c_tags_only = true
+        } else if a == "--timings" {
+            show_timings = true
         } else if a == "--json" {
             as_json = true
         } else if a.len() > 0u64 && a.byte(0u64) != '-' && mods_dir.len() == 0u64 {
@@ -5682,6 +5860,8 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let res: FusedPackSummary = move run.summary
     let c_tag_count: u64 = run.c_tag_count
     let warnings: Vec<str> = move run.warnings
+    let timings: FuseTimings = run.timings
+    let largest_inputs: FuseLargestInputs = move run.largest_inputs
     let upstream_summary: FuseUpstreamSummary = FuseUpstreamSummary {
         merged_clot_count: run.merged_clot_count
         imported: move run.upstream_imported
@@ -5693,6 +5873,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         cli_err_out(as_json, res.err)
         return 1u8
     }
+    let t_write0: u64 = std.sys.Clock.now()
     if !fs_write_bytes(out_clot, res.image.view_of()) {
         cli_err_out(as_json, "failed to write ${out_clot}")
         return 1u8
@@ -5707,6 +5888,10 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             return 1u8
         }
     }
+    let write_ns: u64 = fuse_elapsed_ns(t_write0, std.sys.Clock.now())
+    timings.pack_write_ns += write_ns
+    timings.total_ns += write_ns
+    res.total_ns += write_ns
 
     let total_us: f64 = res.total_ns.to_f64() / 1000.0f64
     let total_ms: f64 = total_us / 1000.0f64
@@ -5716,7 +5901,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     caps_hex.push_hex_u64(res.union_caps, 16u64)
 
     if as_json {
-        out_line(format_fuse_json_with_upstream(out_clot, lock_path, dispatch_path, res, c_tag_count, c_tags_only, total_us, total_ms, upstream_summary, warnings))
+        out_line(format_fuse_json_full(out_clot, lock_path, dispatch_path, res, c_tag_count, c_tags_only, total_us, total_ms, upstream_summary, warnings, timings, largest_inputs))
     } else {
         let short_b3: str = if res.blake3_hex.len() >= 16u64 { res.blake3_hex[0u64..16u64].clone() } else { res.blake3_hex.clone() }
         let metrics: ClotSectionMetrics = inspect_clot_metrics(res.image.view_of())
@@ -5743,6 +5928,15 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
                 out_line("  mc:       ${res.mc_ver}")
             }
             out_line("  time:     ${fmt_f64_3(total_ms)} ms (${fmt_f64_2(total_us)} us)")
+            out_line("  phases:   ${fuse_format_phases_line(timings, compile_mode || show_timings)}")
+            if show_timings || compile_mode || fuse_has_nontrivial_inputs(largest_inputs) {
+                if largest_inputs.blood_files.len() > 0u64 {
+                    out_line("  top .blood: ${fuse_format_input_list(largest_inputs.blood_files)}")
+                }
+                if largest_inputs.asset_data_dirs.len() > 0u64 {
+                    out_line("  top data:   ${fuse_format_input_list(largest_inputs.asset_data_dirs)}")
+                }
+            }
             out_line("  hooks:    ${hooks_hex}  caps: ${caps_hex}")
             if c_tag_count > 0u64 {
                 out_line("  c_tags:   ${c_tag_count}")

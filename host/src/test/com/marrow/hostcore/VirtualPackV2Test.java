@@ -70,6 +70,7 @@ public final class VirtualPackV2Test {
             testLegacy17TextureListingMcmetaIsolation();
             testMc26ClientItemDefSynthesis();
             testMc26BlockBaseSynthesis();
+            testUnloadedServerDataReasonsAndReport();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -6269,6 +6270,125 @@ public final class VirtualPackV2Test {
         check(vp.listPaths(false, "arch", "blockstates/").contains("blockstates/marble_stairs.json"), "synthesized blockstate listed");
     }
 
+    private static void testUnloadedServerDataReasonsAndReport() throws IOException {
+        Path tmpDir = Files.createTempDirectory("marrow-vp-unloaded-");
+        Path emptyDir = Files.createTempDirectory("marrow-vp-clean-");
+        java.io.PrintStream prevOut = System.out;
+        try {
+            // 1. Clean pack with gameDir set must NOT create .marrow/unloaded-server-data.txt.
+            VirtualPackV2 clean = new VirtualPackV2(HostAbi.MC_26_4_1);
+            clean.setGameDir(emptyDir);
+            VfsSection cleanVfs = buildVfs(
+                entry(
+                    "data/demo/recipe/ok.json",
+                    "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"minecraft:cobblestone\",\"count\":1}}"
+                )
+            );
+            clean.mountSlot(0, cleanVfs.vfs, cleanVfs.arena);
+            checkEq(0, clean.deferredServerDataCount(), "clean pack has 0 unloaded entries");
+            check(clean.unloadedServerData().isEmpty(), "clean pack unloaded map is empty");
+            check(!Files.exists(emptyDir.resolve(".marrow").resolve("unloaded-server-data.txt")),
+                "clean pack does not write unloaded-server-data.txt");
+
+            // 2. Pack with > MAX_INLINE_UNLOADED_LOG skipped entries logs "not loaded" (bounded) and writes full report.
+            List<RawEntry> entries = new ArrayList<RawEntry>();
+            entries.add(entry(
+                "data/demo/recipe/legacy_item.json",
+                "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"#\"],\"key\":{\"#\":{\"item\":\"minecraft:stone\"}},\"result\":{\"id\":\"minecraft:cobblestone\"}}"
+            ));
+            entries.add(entry(
+                "data/demo/recipe/legacy_tag.json",
+                "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"tag\":\"minecraft:planks\"}],\"result\":{\"id\":\"minecraft:stick\"}}"
+            ));
+            entries.add(entry(
+                "data/demo/recipe/custom_type.json",
+                "{\"type\":\"mekanism:crushing\",\"input\":{\"item\":\"minecraft:stone\"}}"
+            ));
+            entries.add(entry("data/demo/recipe/broken.json", "{not valid json"));
+            entries.add(entry("data/neoforge/data_maps/item/furnace_fuels.json", "{}"));
+            for (int i = 0; i < 8; i++) {
+                entries.add(entry(
+                    "data/demo/recipe/extra_" + i + ".json",
+                    "{\"type\":\"demo:custom_" + i + "\"}"
+                ));
+            }
+            VfsSection badVfs = buildVfs(entries.toArray(new RawEntry[0]));
+
+            ByteArrayOutputStream cap = new ByteArrayOutputStream();
+            java.io.PrintStream capOut = new java.io.PrintStream(cap, true, StandardCharsets.UTF_8.name());
+            VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            vp.setGameDir(tmpDir);
+            vp.mountSlot(0, badVfs.vfs, badVfs.arena);
+            Map<String, String> reasons;
+            System.setOut(capOut);
+            try {
+                reasons = vp.unloadedServerData();
+            } finally {
+                System.setOut(prevOut);
+            }
+            String log = new String(cap.toByteArray(), StandardCharsets.UTF_8);
+            checkEq(13, reasons.size(), "13 unloaded entries recorded");
+            check(log.contains("13 SERVER_DATA entries not loaded"), "summary says not loaded");
+            check(!log.contains("deferred"), "summary drops misleading deferred wording");
+            check(!log.contains("native Marrow hooks"), "summary drops native Marrow hooks wording");
+            check(log.contains("... and 3 more not loaded"), "inline log is bounded to MAX_INLINE_UNLOADED_LOG");
+
+            String itemReason = reasons.get("data/demo/recipe/legacy_item.json");
+            check(itemReason != null && itemReason.contains("key.#: use \"minecraft:stone\" instead of {\"item\": ...}"),
+                "legacy item ingredient reason: " + itemReason);
+            String tagReason = reasons.get("data/demo/recipe/legacy_tag.json");
+            check(tagReason != null && tagReason.contains("ingredients[0]: use \"#minecraft:planks\" instead of {\"tag\": ...}"),
+                "legacy tag ingredient reason: " + tagReason);
+            String customReason = reasons.get("data/demo/recipe/custom_type.json");
+            check(customReason != null && customReason.contains("unsupported recipe type 'mekanism:crushing'"),
+                "custom recipe type reason: " + customReason);
+            String brokenReason = reasons.get("data/demo/recipe/broken.json");
+            check(brokenReason != null && brokenReason.contains("invalid JSON"),
+                "invalid JSON reason: " + brokenReason);
+            String loaderReason = reasons.get("data/neoforge/data_maps/item/furnace_fuels.json");
+            check(loaderReason != null && loaderReason.contains("loader-only namespace 'neoforge'"),
+                "loader namespace reason: " + loaderReason);
+
+            Path report = tmpDir.resolve(".marrow").resolve("unloaded-server-data.txt");
+            check(Files.isRegularFile(report), "unloaded-server-data.txt written when gameDir set and N > 0");
+            String reportText = new String(Files.readAllBytes(report), StandardCharsets.UTF_8);
+            check(reportText.contains("data/demo/recipe/legacy_item.json: key.#: use \"minecraft:stone\" instead of {\"item\": ...}"),
+                "report lists legacy_item.json with reason");
+            check(reportText.contains("data/demo/recipe/extra_7.json: unsupported recipe type 'demo:custom_7'"),
+                "report includes entries beyond inline cap");
+            check(reportText.contains("data/neoforge/data_maps/item/furnace_fuels.json: loader-only namespace 'neoforge'"),
+                "report includes loader-only entry");
+
+            boolean unmodifiable = false;
+            try {
+                reasons.put("data/demo/recipe/x.json", "x");
+            } catch (UnsupportedOperationException expected) {
+                unmodifiable = true;
+            }
+            check(unmodifiable, "unloadedServerData() map is unmodifiable");
+        } finally {
+            System.setOut(prevOut);
+            deleteTreeQuiet(tmpDir);
+            deleteTreeQuiet(emptyDir);
+        }
+    }
+
+    private static void deleteTreeQuiet(Path root) {
+        if (root == null || !Files.exists(root)) {
+            return;
+        }
+        try (java.util.stream.Stream<Path> walk = Files.walk(root)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                    // Best-effort temp cleanup.
+                }
+            });
+        } catch (IOException ignored) {
+            // Best-effort temp cleanup.
+        }
+    }
     private static void checkEq(Object expected, Object actual, String msg) {
         if (expected == null ? actual != null : !expected.equals(actual)) {
             throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);

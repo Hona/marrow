@@ -1447,12 +1447,14 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     }
 
     let warnings: Vec<str> = Vec.new<str>()
+    let data_errors: Vec<str> = Vec.new<str>()
     let mi: u64 = 0u64
     while mi < pkg_dirs.len() {
         if fs_exists(pjoin(pkg_dirs[mi], "marrow.blood")) {
             match check_mod_dir_manifest_hooks(pkg_dirs[mi]) {
                 .Ok { .. } => {
                     check_collect_unwired_hook_warnings(pkg_dirs[mi], mut warnings)
+                    fuse_validate_mod_dir_data(pkg_dirs[mi], wire.MC_26_4_1, mut data_errors, mut warnings)
                 },
                 .Err { error } => {
                     if as_json {
@@ -1473,6 +1475,24 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
             }
         }
         mi += 1u64
+    }
+
+    if data_errors.len() > 0u64 {
+        let msg: str = fuse_format_recipe_errors(data_errors)
+        if as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":false,\"packages\":")
+            jb.push_u64(names.len())
+            jb.push_str(",\"edges\":")
+            jb.push_u64(edges.len())
+            jb.push_str(",\"cycles\":0,\"upward_deps\":0,\"error\":")
+            json_push_str(mut jb, msg)
+            jb.push_byte('}')
+            out_line(bytes_to_str_lossy(jb))
+        } else {
+            err_line("error: ${msg}")
+        }
+        return 1u8
     }
 
     let violations: Vec<WiringViolation> = if strict_wiring {
