@@ -1463,6 +1463,33 @@ test "craft stack stops at 64 batches while craft all fills the item's own stack
     }
 }
 
+test "a slot limit caps what a transfer places and never becomes the item's own stack size" {
+    let pearl_max: [(u64, i32); 1] = [(CST_ITEM_PEARL, 16i32)]
+    let required: [(u64, i32, bool); 1] = [(CST_ITEM_PEARL, 1i32, false)]
+    let no_ghosts: [u16; 0] = []
+    let pearls16: SlotStack = SlotStack.new(CST_ITEM_PEARL, 16i32, 16i32, 0u32)
+    let s: ContainerSession = cst_grid_session([SlotStack.empty()], [pearls16])
+    s.defs[0u64].max_stack_override = 4i32
+    ContainerSession.add_rule(mut s, CST_GRP_INPUT, CST_GRP_MAIN, 0u8, false)
+    let r: TransferResultExt = apply_jei_recipe_transfer_ext(
+        mut s, 0u32, required, [0u16], no_ghosts, pearl_max, TransferOptions.default(.CraftAll, true),
+    )
+    assert r.status == .Ok && r.craft_count == 4u32
+    // Shift clicking the four pearls back rejoins the stack they came from.
+    assert apply_click(mut s, 1u32, 0i32, .QuickMove, 0i32, false, true).status == .Applied
+    cst_assert_slots_from(s, 0u64, [SlotStack.empty(), pearls16])
+
+    // A ghost template in a limited slot: a creative clone of it is a full stack of the item.
+    let g: ContainerSession = cst_pattern_session()
+    g.defs[0u64].max_stack_override = 4i32
+    let rg: TransferResultExt = apply_jei_recipe_transfer_ext(
+        mut g, 0u32, required, [0u16], no_ghosts, pearl_max, TransferOptions.default(.FillGhostPattern, true),
+    )
+    assert rg.status == .Ok
+    assert apply_click(mut g, 1u32, 0i32, .CloneCreative, 0i32, true, true).status == .Applied
+    assert g.carried == pearls16
+}
+
 test "recipe transfer prefers plain items from the main inventory and returns leftovers there" {
     let s: ContainerSession = cst_grid_session([cst_n(CST_ITEM_DIRT, 1i32)], [])
     // 1: hotbar plain, 2: main named, 3: main plain, 4: hotbar empty, 5: main empty.

@@ -1787,20 +1787,11 @@ priv fn cs_slot_cap_with_defs(def: SlotDef, stack: SlotStack, item_max_stacks: [
     eff
 }
 
-priv fn cs_ghost_cap_for(
-    def: SlotDef,
-    item_hash: u64,
-    req_count: i32,
-    item_max_stacks: [(u64, i32)],
-) -> i32 {
+/// Stack size of a ghost template: the item's own, or `req_count` when a recipe asks for more.
+priv fn cs_ghost_max_stack(item_hash: u64, req_count: i32, item_max_stacks: [(u64, i32)]) -> i32 {
     let def_ms: i32 = cs_lookup_item_max_stack(item_max_stacks, item_hash)
-    let base: i32 = if def_ms > 0i32 { def_ms } else { MIRROR_DEFAULT_MAX_STACK }
-    let capped: i32 = if def.max_stack_override > 0i32 && def.max_stack_override < base {
-        def.max_stack_override
-    } else {
-        base
-    }
-    if req_count > capped { req_count } else { capped }
+    let item_max: i32 = if def_ms > 0i32 { def_ms } else { MIRROR_DEFAULT_MAX_STACK }
+    if req_count > item_max { req_count } else { item_max }
 }
 
 priv fn cs_first_tag_item(s: ContainerSession, tag_hash: u64) -> u64 {
@@ -1945,21 +1936,6 @@ priv fn cs_pull_exact_into_target_capped(
     let to_pull: i64 = to_pull_in
     let target_def: SlotDef = s.defs[tid]
     let def_ms: i32 = cs_lookup_item_max_stack(item_max_stacks, item_hash)
-    let eff_def: SlotDef = if def_ms > 0i32
-        && (target_def.max_stack_override <= 0i32 || def_ms < target_def.max_stack_override)
-    {
-        SlotDef {
-            id: target_def.id,
-            kind: target_def.kind,
-            group_id: target_def.group_id,
-            x: target_def.x,
-            y: target_def.y,
-            max_stack_override: def_ms,
-            allowed_tag_hash: target_def.allowed_tag_hash,
-        }
-    } else {
-        target_def
-    }
     let kind_pass: u8 = 0u8
     while kind_pass < 2u8 && to_pull > 0i64 {
         let want_kind: SlotKind = if kind_pass == 0u8 { .PlayerMain } else { .PlayerHotbar }
@@ -1970,7 +1946,6 @@ priv fn cs_pull_exact_into_target_capped(
                 if !SlotStack.is_empty(src) && src.item_hash == item_hash && src.meta_id == meta_id {
                     let take_i64: i64 = if src.count.to_i64() < to_pull { src.count.to_i64() } else { to_pull }
                     let take: i32 = take_i64.to_i32()
-                    let cap: i32 = cs_slot_cap_with_defs(target_def, src, item_max_stacks)
                     let chunk: SlotStack = if def_ms > 0i32 {
                         SlotStack.new(src.item_hash, take, def_ms, src.meta_id)
                     } else {
@@ -1981,13 +1956,9 @@ priv fn cs_pull_exact_into_target_capped(
                     } else {
                         work[tid]
                     }
-                    if cs_move_one_via_pim(mut inv, mut chunk, mut dst, eff_def, SlotStack.is_empty(dst)) {
+                    if cs_move_one_via_pim(mut inv, mut chunk, mut dst, target_def, SlotStack.is_empty(dst)) {
                         let moved: i32 = take - chunk.count
-                        work[tid] = if def_ms > 0i32 && cap > 0i32 {
-                            cs_with_max(dst, cap)
-                        } else {
-                            dst
-                        }
+                        work[tid] = dst
                         work[i] = cs_with_count(src, src.count - moved)
                         to_pull -= moved.to_i64()
                     }
@@ -2519,8 +2490,8 @@ priv fn cs_solve_jei_overlapping_tags(
             if target_def.kind == .GhostFilter {
                 let (_, _, is_tag): (u64, i32, bool) = required[ri]
                 let gkey: u64 = cs_resolve_ghost_key(s, req_hash, is_tag)
-                let gcap: i32 = cs_ghost_cap_for(target_def, gkey, req_count, item_max_stacks)
-                solve_work[tid] = SlotStack.new(gkey, req_count, gcap, 0u32)
+                let gmax: i32 = cs_ghost_max_stack(gkey, req_count, item_max_stacks)
+                solve_work[tid] = SlotStack.new(gkey, req_count, gmax, 0u32)
             } else {
                 let cur: SlotStack = solve_work[tid]
                 if SlotStack.is_empty(cur) {
@@ -2836,8 +2807,8 @@ priv fn cs_try_fill_jei_batch_mask(
             let target_def: SlotDef = s.defs[tid]
             if target_def.kind == .GhostFilter {
                 let gkey: u64 = cs_resolve_ghost_key(s, req_hash, is_tag)
-                let gcap: i32 = cs_ghost_cap_for(target_def, gkey, req_count, item_max_stacks)
-                trial[tid] = SlotStack.new(gkey, req_count, gcap, 0u32)
+                let gmax: i32 = cs_ghost_max_stack(gkey, req_count, item_max_stacks)
+                trial[tid] = SlotStack.new(gkey, req_count, gmax, 0u32)
             } else {
                 let cur: SlotStack = trial[tid]
                 let slot_ok: bool = true
@@ -3008,8 +2979,8 @@ priv fn cs_apply_ghost_pattern_only(
         let tid: u64 = target_slots[i].to_u64()
         if rc > 0i32 && rh != 0u64 {
             let gkey: u64 = cs_resolve_ghost_key(s, rh, is_tag)
-            let gcap: i32 = cs_ghost_cap_for(s.defs[tid], gkey, rc, item_max_stacks)
-            work[tid] = SlotStack.new(gkey, rc, gcap, 0u32)
+            let gmax: i32 = cs_ghost_max_stack(gkey, rc, item_max_stacks)
+            work[tid] = SlotStack.new(gkey, rc, gmax, 0u32)
             if i < 64u64 {
                 ghost_mask = ghost_mask | (1u64 << i)
             }
@@ -3278,8 +3249,8 @@ pub fn apply_jei_recipe_transfer_ext(
                         let gid: u64 = ghost_slots[gi].to_u64()
                         if gid < count && s.defs[gid].kind == .GhostFilter {
                             let gkey: u64 = cs_resolve_ghost_key(s, rh, is_tag)
-                            let gcap: i32 = cs_ghost_cap_for(s.defs[gid], gkey, rc, item_max_stacks)
-                            best_work[gid] = SlotStack.new(gkey, rc, gcap, 0u32)
+                            let gmax: i32 = cs_ghost_max_stack(gkey, rc, item_max_stacks)
+                            best_work[gid] = SlotStack.new(gkey, rc, gmax, 0u32)
                         }
                     }
                 }
@@ -3364,8 +3335,8 @@ pub fn apply_jei_recipe_transfer_ext(
         let tid: u64 = target_slots[gi2].to_u64()
         if s.defs[tid].kind == .GhostFilter && rc > 0i32 && rh != 0u64 {
             let gkey: u64 = cs_resolve_ghost_key(s, rh, is_tag)
-            let gcap: i32 = cs_ghost_cap_for(s.defs[tid], gkey, rc, item_max_stacks)
-            best_work[tid] = SlotStack.new(gkey, rc, gcap, 0u32)
+            let gmax: i32 = cs_ghost_max_stack(gkey, rc, item_max_stacks)
+            best_work[tid] = SlotStack.new(gkey, rc, gmax, 0u32)
             if gi2 < 64u64 {
                 ghost_mask = ghost_mask | (1u64 << gi2)
             }
