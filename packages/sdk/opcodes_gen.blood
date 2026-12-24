@@ -539,25 +539,42 @@ pub const OP_MIC_DEVICE: u32 = 0x0E05u32
 pub const OP_FILES_LIST: u32 = 0x0F01u32
 /// Generated SDK vtable opcode for `OP_FILES_READ`.
 pub const OP_FILES_READ: u32 = 0x0F02u32
+/// Generated SDK vtable opcode for `OP_CACHE_GET`.
+pub const OP_CACHE_GET: u32 = 0x1001u32
+/// Generated SDK vtable opcode for `OP_CACHE_PUT`.
+pub const OP_CACHE_PUT: u32 = 0x1002u32
+/// Generated SDK vtable opcode for `OP_CACHE_DELETE`.
+pub const OP_CACHE_DELETE: u32 = 0x1003u32
+/// Generated SDK vtable opcode for `OP_CACHE_POLL`.
+pub const OP_CACHE_POLL: u32 = 0x1004u32
+/// Generated SDK vtable opcode for `OP_CACHE_TAKE`.
+pub const OP_CACHE_TAKE: u32 = 0x1005u32
+/// Generated SDK vtable opcode for `OP_CACHE_STATS`.
+pub const OP_CACHE_STATS: u32 = 0x1006u32
+/// Generated SDK vtable opcode for `OP_CACHE_CLEAR`.
+pub const OP_CACHE_CLEAR: u32 = 0x1007u32
+/// Generated SDK vtable opcode for `OP_CACHE_FLUSH`.
+pub const OP_CACHE_FLUSH: u32 = 0x1008u32
 
 /// Total number of canonical SDK services.
-pub const SDK_SERVICE_COUNT: u32 = 16u32
+pub const SDK_SERVICE_COUNT: u32 = 17u32
 
 /// Upper-32-bit magic tag (`"SDK1"`) returned by `bmod_entry(0, 2, 0)` for additive prefix checks.
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 268u32
+pub const SDK_OP_COUNT: u32 = 276u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x4E4334C41CCFC5A3u64
+pub const SDK_SCHEMA_HASH: u64 = 0x3D717BA9B4839787u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[22,12,3,14,4,56,35,52,32,5,6,9,5,6,5,2]"
+pub const SDK_OP_COUNTS_JSON: str = "[22,12,3,14,4,56,35,52,32,5,6,9,5,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x3D717BA9B4839787u64 => true,
         0x4E4334C41CCFC5A3u64 => true,
         0x6FD2F79DE4293254u64 => true,
         0x6E2B532A79972E5Eu64 => true,
@@ -621,6 +638,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         13u32 => 6u32,
         14u32 => 5u32,
         15u32 => 2u32,
+        16u32 => 8u32,
         _ => 0u32,
     }
 }

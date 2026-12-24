@@ -1886,6 +1886,8 @@ pub struct SimState {
     pub bulk_net: SimBulkNetState
     /// Simulated client-only per-mod read-only `Files` folder state for `SimHost`.
     pub files: SimFilesState
+    /// Simulated per-mod, per-world `Cache` store for `SimHost`.
+    pub cache: SimCacheState
     /// Simulated client-only unlocked recipe book state for `SimHost`.
     pub recipes: SimRecipesState
     /// Simulated per-dimension `WorldInfo` snapshots read by `WorldRead.world_info`.
@@ -2424,6 +2426,7 @@ pub fn SimState.new() -> SimState {
         block_acks_confirmed: 0u32
         bulk_net: SimBulkNetState.new()
         files: SimFilesState.new()
+        cache: SimCacheState.new()
         recipes: SimRecipesState.new()
         world_info: Vec.new<SimWorldInfoEntry>()
         world_identity: world_identity_empty()

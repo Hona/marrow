@@ -37,7 +37,7 @@ priv fn world_reader_only() -> u32 needs { Core, WorldRead } {
 
 test "sdk_v2_capability_isolation_and_narrow_provide" {
     assert SDK_V2_SERVICE_COUNT == abi_vtable.SVC_COUNT
-    assert SDK_V2_SERVICE_COUNT == 16u32
+    assert SDK_V2_SERVICE_COUNT == 17u32
 
     let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
     defer sim_close(move s)
@@ -426,7 +426,8 @@ test "a vtable call reaches only granted services and known operations" {
     assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_AUDIO)
     assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_MIC)
     assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_FILES)
-    assert !vtable_call_ctx_allows(ctx, 16u32)
+    assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_CACHE)
+    assert !vtable_call_ctx_allows(ctx, 17u32)
 
     let null_ctx: VtableCallCtx = VtableCallCtx { vtable_addr: 0u64, host_ctx: 1u64, mod_slot: 0u32, granted_caps: abi_vtable.SVC_ALL_MASK }
     assert vtable_call_ctx_check(null_ctx, abi_vtable.SVC_CORE, OP_CORE_TICK) == abi_vtable.SVC_ERR_BAD_ARG
@@ -4093,7 +4094,11 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 268u32
+    assert SDK_OP_COUNT == 276u32
+    assert is_compatible_sdk_schema_hash(0x4E4334C41CCFC5A3u64)
+    assert is_compatible_sdk_schema_hash(0x6FD2F79DE4293254u64)
+    assert is_compatible_sdk_schema_hash(0x6E2B532A79972E5Eu64)
+    assert is_compatible_sdk_schema_hash(0xA948C1F3E0C4EE92u64)
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
     assert is_compatible_sdk_schema_hash(0x6B2EB085AE82C46Cu64)
     assert is_compatible_sdk_schema_hash(0x0169688CC992D764u64)

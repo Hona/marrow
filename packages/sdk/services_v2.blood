@@ -19,7 +19,7 @@ namespace marrow
 // remain intact during Wave 2A so existing mods, examples, and runtime layers
 // continue compiling cleanly until Wave 2B migrates them.
 
-/// Total number of capability-split SDK services (`abi_vtable.SVC_COUNT`, `16`).
+/// Total number of capability-split SDK services (`abi_vtable.SVC_COUNT`, `17`).
 pub const SDK_V2_SERVICE_COUNT: u32 = abi_vtable.SVC_COUNT
 
 /// Sentinel `player_id` selecting the local client player in `WorldRead.player_pos`,
@@ -388,7 +388,7 @@ pub fn combat_event_info_empty() -> CombatEventInfo {
 }
 
 // ---------------------------------------------------------------------------
-// 16 capability-split shareable services (abi_vtable.SVC_* 0..15)
+// 17 capability-split shareable services (abi_vtable.SVC_* 0..16; Cache lives in cache.blood)
 // ---------------------------------------------------------------------------
 
 /// Maximum UTF-8 byte length accepted by `Core.set_clipboard` (`16384` bytes).

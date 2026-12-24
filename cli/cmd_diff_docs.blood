@@ -1747,7 +1747,7 @@ pub fn doc_resolve_tier(pkg_name: str, path_hint: str) -> u32 {
 
 /// Returns the concise one-line summary for a known Marrow workspace package, or `""`.
 pub fn doc_package_summary(pkg: str) -> str {
-    if pkg == "marrow" { "Public 16-service capability-split mod SDK v3 (Core, Input, Assets, Net, Admin, Ui, Gpu, WorldRead, WorldWrite, Save, Data, InputWrite, MenuWrite, Audio, Mic, Files) and unified SimHost test layer." }
+    if pkg == "marrow" { "Public 17-service capability-split mod SDK v3 (Core, Input, Assets, Net, Admin, Ui, Gpu, WorldRead, WorldWrite, Save, Data, InputWrite, MenuWrite, Audio, Mic, Files, Cache) and unified SimHost test layer." }
     else if pkg == "wire" { "Zero-copy HostFrame (4,096 B), SPSC rings, hook bits, and little-endian codecs." }
     else if pkg == "pack" { "Deterministic .clot fused pack builder (BLAKE3-256) and zero-alloc mmap reader." }
     else if pkg == "manifest" { "marrow.blood parser (Mod/Library/Kit/Pack), SemVer validation, capability firewall, lockfile v2, and dispatch emitter." }

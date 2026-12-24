@@ -173,7 +173,7 @@ const CLEAN_PKG = `Package {
 `;
 
 describe("CAP_PERMISSION_LABELS and categories", () => {
-  test("matches all 16 engine caps and 3 host caps in packages/core/manifest/caps.blood", () => {
+  test("matches all 17 engine caps and 3 host caps in packages/core/manifest/caps.blood", () => {
     const src = readFileSync(resolve(REPO_ROOT, "packages/core/manifest/caps.blood"), "utf8");
     const fnStart = src.indexOf("pub fn cap_name(");
     const fnEnd = src.indexOf("\n}", fnStart);
@@ -185,13 +185,15 @@ describe("CAP_PERMISSION_LABELS and categories", () => {
     }
     parsed.sort((a, b) => a.bit - b.bit);
 
-    const engineFromBlood = parsed.filter((x) => x.bit < 16).map((x) => x.name);
-    const hostFromBlood = parsed.filter((x) => x.bit >= 16).map((x) => x.name);
+    const isHostBit = (bit: number) => bit >= 16 && bit <= 18;
+    const engineFromBlood = parsed.filter((x) => !isHostBit(x.bit)).map((x) => x.name);
+    const hostFromBlood = parsed.filter((x) => isHostBit(x.bit)).map((x) => x.name);
 
-    expect(ENGINE_CAPS.length).toBe(16);
+    expect(ENGINE_CAPS.length).toBe(17);
     expect(Array.from<string>(ENGINE_CAPS)).toEqual(engineFromBlood);
     expect(Array.from<string>(HOST_CAPS)).toEqual(hostFromBlood);
-    expect(MARROW_CAPS.length).toBe(19);
+    expect(MARROW_CAPS.length).toBe(20);
+    expect(CAP_DISPLAY_ORDER.indexOf("Cache")).toBe(CAP_DISPLAY_ORDER.indexOf("Save") + 1);
     expect(new Set(CAP_DISPLAY_ORDER).size).toBe(MARROW_CAPS.length);
 
     const labels = new Set<string>();
@@ -214,6 +216,7 @@ describe("CAP_PERMISSION_LABELS and categories", () => {
     expect(CAP_PERMISSION_LABELS.WorldRead).toBe("Read nearby world");
     expect(CAP_PERMISSION_LABELS.WorldWrite).toBe("Change blocks & world");
     expect(CAP_PERMISSION_LABELS.Save).toBe("Save mod data");
+    expect(CAP_PERMISSION_LABELS.Cache).toBe("Store local cache data");
     expect(CAP_PERMISSION_LABELS.Hud).toBe("On-screen UI");
     expect(CAP_PERMISSION_LABELS.Render).toBe("Graphics & effects");
     expect(CAP_PERMISSION_LABELS.Input).toBe("Keyboard & mouse input");
@@ -507,6 +510,16 @@ describe("inspectMarrowArchive", () => {
     if (hostRes.ok) {
       expect(hostRes.needsPcAccess).toBe(true);
       expect(hostRes.permissions).toEqual(["Direct internet access"]);
+    }
+
+    const cacheZip = buildZip([
+      { name: "marrow.blood", data: 'Mod { id: "lod" version: "0.1.0" mc: ["26.4.1"] caps: [.Cache, .Save] }' },
+    ]);
+    const cacheRes = await inspectMarrowArchive(cacheZip);
+    expect(cacheRes.ok).toBe(true);
+    if (cacheRes.ok) {
+      expect(cacheRes.needsPcAccess).toBe(false);
+      expect(cacheRes.permissions).toEqual(["Save mod data", "Store local cache data"]);
     }
   });
 

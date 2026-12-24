@@ -1,11 +1,11 @@
 ---
 title: Coming from Fabric
-description: Translate Fabric entrypoints, fabric.mod.json, Registry.register, HUD and tick callbacks, 81,000-droplet Transfer API math, and networking into Marrow's 16-service capability-split SDK v3.
+description: Translate Fabric entrypoints, fabric.mod.json, Registry.register, HUD and tick callbacks, 81,000-droplet Transfer API math, and networking into Marrow's 17-service capability-split SDK v3.
 ---
 
 ← **Coming from hub:** [compare all 16 ecosystems and search concepts](coming-from.md).
 
-If you like Fabric because it stays small and explicit, Marrow will feel familiar right away. Marrow even shares Fabric Transfer API's exact **81,000** fluid units per bucket. Instead of separate Fabric API modules and Loom/Mixin glue, you write against Marrow's 16-service capability-split SDK v3 (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`) and get built-in live reload without restarting Minecraft.
+If you like Fabric because it stays small and explicit, Marrow will feel familiar right away. Marrow even shares Fabric Transfer API's exact **81,000** fluid units per bucket. Instead of separate Fabric API modules and Loom/Mixin glue, you write against Marrow's 17-service capability-split SDK v3 (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, `Cache`) and get built-in live reload without restarting Minecraft.
 
 ## At a glance
 
@@ -20,9 +20,9 @@ If you like Fabric because it stays small and explicit, Marrow will feel familia
 | ServerPlayNetworking | `marrow.Net.send_server` / `recv` | Framed binary channels keyed by `marrow.channel_hash("ns:id")`. |
 | Loom + IDE hotswap | `marrow dev` (fast native reload) | Rebuilds one shadow-copied mod library on save and restores serialized state. |
 
-## 1. The 16-service capability-split SDK v3 {#sdk-v2-services}
+## 1. The 17-service capability-split SDK v3 {#sdk-v2-services}
 
-Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 16-service capability-split SDK v3 (**268 opcodes** total) imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access:
+Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 17-service capability-split SDK v3 (**276 opcodes** total) imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access:
 
 - `marrow.Core` (22 ops): timing, Minecraft version, host capabilities, logging, mod metadata, RNG seed, `cfg_get_str`, `state_handle_get`/`set`, `event_context`, and background jobs (`job_submit`, `job_cancel`, `job_poll`, `job_take`, `job_stats`).
 - `marrow.Input` (12 ops): keyboard, pointer, scroll, typed characters, active modifier keys, logical player action reads, and local player view angles.
@@ -40,6 +40,7 @@ Instead of hunting across dozens of Fabric API callback interfaces, every runtim
 - `marrow.Audio` (6 ops, client-only): streamed 48 kHz mono `i16` PCM playback (`stream_open`, `stream_write`, `stream_place`, `stream_spread`, `stream_queued`, `stream_close`), scaled by vanilla Master and Voice/Speech sliders, gated by `.Audio`.
 - `marrow.Mic` (5 ops, client-only): 48 kHz mono `i16` PCM microphone capture (`mic_open`, `mic_close`, `mic_state`, `mic_read`, `mic_device`) with per-mod holds and independent read cursors, gated by `.Mic`.
 - `marrow.Files` (2 ops, client-only): stateless read-only access to player-edited files under `<gameDir>/config/<mod_id>/` (`list`, `read`, 1 MiB file cap, 1,024-entry cap, no symlinks or junctions), gated by `.Files`.
+- `marrow.Cache` (8 ops, common): async, rebuildable, CRC-32-checked 256-shard `MCH1` per-world disk cache under `<gameDir>/.marrow/mod-cache/<mod_id>/<world_key>/` (`get`, `put`, `delete`, `poll`, `take`, `stats`, `clear`, `flush`; 4 MiB entry cap, 1 GiB per mod/world and 4 GiB total defaults, 2 GiB free-disk floor, no symlinks or junctions), gated by `.Cache`.
 
 ## 2. Manifest and entrypoints {#manifest-and-entry}
 

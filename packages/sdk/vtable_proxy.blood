@@ -2,7 +2,7 @@ namespace marrow
 
 // Cross-library vtable call context, canonical `OP_*` opcode tables, little-endian
 // request/response marshaling codecs (reusing `prim` and `wire`), and the pure-Blood
-// `SimHost` layer providing all 16 capability-split SDK v3 services for unit tests.
+// `SimHost` layer providing all 17 capability-split SDK v3 services for unit tests.
 
 // ---------------------------------------------------------------------------
 // Vtable call context and capability-checked slot routing
@@ -46,7 +46,7 @@ pub fn vtable_call_ctx_allows(ctx: VtableCallCtx, svc_id: u32) -> bool {
 }
 
 /// Returns the byte offset of the `fn_*_call` trampoline slot inside `abi_vtable.MarrowServiceVtable`
-/// for `svc_id` (`0..15`), or `.None` when `svc_id` is out of range.
+/// for `svc_id` (`0..16`), or `.None` when `svc_id` is out of range.
 pub fn vtable_call_ctx_slot_offset(svc_id: u32) -> Option<u64> {
     match svc_id {
         0u32 => .Some(abi_vtable.VTABLE_OFF_FN_CORE_CALL),
@@ -65,6 +65,7 @@ pub fn vtable_call_ctx_slot_offset(svc_id: u32) -> Option<u64> {
         13u32 => .Some(abi_vtable.VTABLE_OFF_FN_AUDIO_CALL),
         14u32 => .Some(abi_vtable.VTABLE_OFF_FN_MIC_CALL),
         15u32 => .Some(abi_vtable.VTABLE_OFF_FN_FILES_CALL),
+        16u32 => .Some(abi_vtable.VTABLE_OFF_FN_CACHE_CALL),
         _ => .None,
     }
 }
@@ -2446,11 +2447,11 @@ priv fn sim_slot_locked(mut st: SimState, id: str, stack: ItemView, r: Rect, fla
 // SimHost: deterministic pure-Blood layer providing all 13 SDK v3 services
 // ---------------------------------------------------------------------------
 
-/// Deterministic in-memory test layer providing all 16 capability-split SDK v3 services
+/// Deterministic in-memory test layer providing all 17 capability-split SDK v3 services
 /// (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`,
-/// `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, and `Files`) from one shared `SimState` handle with `caps: []` and zero JVM.
+/// `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, and `Cache`) from one shared `SimState` handle with `caps: []` and zero JVM.
 ///
-/// Provide all 16 services at once with `provide { marrow.SimHost(sim) } { ... }`.
+/// Provide all 17 services at once with `provide { marrow.SimHost(sim) } { ... }`.
 /// Functions declaring narrow `needs { ... }` (for example `needs { marrow.Core, marrow.Ui }`)
 /// remain statically restricted to only those services.
 pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
@@ -2469,7 +2470,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     MenuWrite,
     Audio,
     Mic,
-    Files
+    Files,
+    Cache
 {
     // --- 0: Core ---
     fn tick() -> u64 {
@@ -6250,6 +6252,81 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 total.to_i64()
             },
         }
+    }
+
+    // --- 16: Cache ---
+    fn get(ns: u64, key: u64) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            let wid: WorldIdentity = st.world_identity
+            sim_cache_get_locked(mut st.cache, owner, wid, ns, key)
+        })
+    }
+    fn put(ns: u64, key: u64, data: [u8]) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            let wid: WorldIdentity = st.world_identity
+            sim_cache_put_locked(mut st.cache, owner, wid, ns, key, data)
+        })
+    }
+    fn delete(ns: u64, key: u64) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            let wid: WorldIdentity = st.world_identity
+            sim_cache_delete_locked(mut st.cache, owner, wid, ns, key)
+        })
+    }
+    fn poll(mut out: [CacheDone]) -> u32 {
+        let cap: u64 = out.len()
+        if cap == 0u64 {
+            return 0u32
+        }
+        let items: Vec<CacheDone> = std.sync.Shared.with_mutex<SimState, Vec<CacheDone>>(s, |mut st: SimState| -> Vec<CacheDone> {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            sim_cache_poll_locked(mut st.cache, owner, cap)
+        })
+        let i: u64 = 0u64
+        while i < items.len() && i < out.len() {
+            out[i] = items[i]
+            i += 1u64
+        }
+        i.to_u32()
+    }
+    fn take(id: u64, mut out: [u8]) -> i64 {
+        let cap: u64 = out.len()
+        let res: Result<Vec<u8>, i64> = std.sync.Shared.with_mutex<SimState, Result<Vec<u8>, i64>>(s, |mut st: SimState| -> Result<Vec<u8>, i64> {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            sim_cache_take_locked(mut st.cache, owner, id, cap)
+        })
+        match res {
+            .Err { error } => error,
+            .Ok { value } => {
+                let n: u64 = value.len()
+                if n > 0u64 {
+                    let _: u64 = copy_bytes_into(value.view_of(), mut out[0u64..n])
+                }
+                n.to_i64()
+            },
+        }
+    }
+    fn stats() -> CacheStats {
+        std.sync.Shared.with_mutex<SimState, CacheStats>(s, |mut st: SimState| -> CacheStats {
+            sim_cache_stats_locked(st.cache, st.active_mod_slot.to_u32(), st.world_identity)
+        })
+    }
+    fn clear(ns: Option<u64>) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            let wid: WorldIdentity = st.world_identity
+            sim_cache_clear_locked(mut st.cache, owner, wid, ns)
+        })
+    }
+    fn flush() -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            let wid: WorldIdentity = st.world_identity
+            sim_cache_flush_locked(mut st.cache, owner, wid)
+        })
     }
 }
 

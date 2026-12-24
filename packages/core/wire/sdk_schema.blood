@@ -17,9 +17,9 @@ pub enum SdkSide {
     Server
 }
 
-/// Metadata for one capability-split SDK service (`0..15`).
+/// Metadata for one capability-split SDK service (`0..16`).
 pub struct SdkServiceSpec {
-    /// Dense service identifier (`0..15`).
+    /// Dense service identifier (`0..16`).
     pub id: u32
     /// Canonical service name inside `namespace marrow`.
     pub name: str
@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (16 services, 268 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 276 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
-    let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(16u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(268u64)
+    let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(276u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 22u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -339,6 +339,15 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     svcs.push(SdkServiceSpec { id: 15u32, name: "Files", side: .Client, cap_bit: 1u64 << 15u64, op_count: 2u32 })
     ops.push(SdkOpSpec { svc_id: 15u32, local_idx: 1u32, name: "OP_FILES_LIST", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 15u32, local_idx: 2u32, name: "OP_FILES_READ", wire_rev: 1u32 })
+    svcs.push(SdkServiceSpec { id: 16u32, name: "Cache", side: .Common, cap_bit: 1u64 << 16u64, op_count: 8u32 })
+    ops.push(SdkOpSpec { svc_id: 16u32, local_idx: 1u32, name: "OP_CACHE_GET", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 16u32, local_idx: 2u32, name: "OP_CACHE_PUT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 16u32, local_idx: 3u32, name: "OP_CACHE_DELETE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 16u32, local_idx: 4u32, name: "OP_CACHE_POLL", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 16u32, local_idx: 5u32, name: "OP_CACHE_TAKE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 16u32, local_idx: 6u32, name: "OP_CACHE_STATS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 16u32, local_idx: 7u32, name: "OP_CACHE_CLEAR", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 16u32, local_idx: 8u32, name: "OP_CACHE_FLUSH", wire_rev: 1u32 })
     SdkSchema { services: move svcs, ops: move ops }
 }
 
@@ -524,6 +533,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     let cur: u64 = sdk_schema_hash(schema)
     if cur != 0u64 {
         out.push(cur)
+    }
+    // 268-opcode ABI v4 snapshot (16 services, #360/#392 Gpu far-clip, atmosphere, fog, cloud, and seam mask).
+    let p268_counts: [u32; 16] = [22u32, 12u32, 3u32, 14u32, 4u32, 56u32, 35u32, 52u32, 32u32, 5u32, 6u32, 9u32, 5u32, 6u32, 5u32, 2u32]
+    if sdk_schema_hash_prefix(schema, p268_counts) is .Some(h268) {
+        if !out.contains(h268) {
+            out.push(h268)
+        }
     }
     // 263-opcode ABI v4 snapshot (16 services, #361/#388 WorldRead MCS1 chunk snapshots, events, and loaded_chunks).
     let p263_counts: [u32; 16] = [22u32, 12u32, 3u32, 14u32, 4u32, 56u32, 30u32, 52u32, 32u32, 5u32, 6u32, 9u32, 5u32, 6u32, 5u32, 2u32]
@@ -832,8 +848,8 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
-    assert schema.services.len() == 16u64
-    assert validate_sdk_schema(schema) == .Ok(268u32)
+    assert schema.services.len() == 17u64
+    assert validate_sdk_schema(schema) == .Ok(276u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -942,7 +958,16 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_GPU_SET_FOG_OVERRIDE: u32 = 0x0621u32")
     assert emitted.contains("pub const OP_GPU_SET_CLOUD_RANGE: u32 = 0x0622u32")
     assert emitted.contains("pub const OP_GPU_RENDERED_SECTIONS: u32 = 0x0623u32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 268u32")
+    assert emitted.contains("pub const OP_CACHE_GET: u32 = 0x1001u32")
+    assert emitted.contains("pub const OP_CACHE_PUT: u32 = 0x1002u32")
+    assert emitted.contains("pub const OP_CACHE_DELETE: u32 = 0x1003u32")
+    assert emitted.contains("pub const OP_CACHE_POLL: u32 = 0x1004u32")
+    assert emitted.contains("pub const OP_CACHE_TAKE: u32 = 0x1005u32")
+    assert emitted.contains("pub const OP_CACHE_STATS: u32 = 0x1006u32")
+    assert emitted.contains("pub const OP_CACHE_CLEAR: u32 = 0x1007u32")
+    assert emitted.contains("pub const OP_CACHE_FLUSH: u32 = 0x1008u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 276u32")
+    assert emitted.contains("0x4E4334C41CCFC5A3u64 => true,")
     assert emitted.contains("0x6FD2F79DE4293254u64 => true,")
     assert emitted.contains("0x6E2B532A79972E5Eu64 => true,")
     assert emitted.contains("0x04393F27529464E3u64 => true,")
@@ -973,7 +998,7 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_GPU_POST_PASS: u32 = 0x0618u32")
     assert emitted.contains("pub const OP_GPU_LIGHT_DRAW: u32 = 0x0619u32")
     assert emitted.contains("pub const SDK_SCHEMA_HASH: u64 = 0x")
-    assert emitted.contains("pub const SDK_SERVICE_COUNT: u32 = 16u32")
+    assert emitted.contains("pub const SDK_SERVICE_COUNT: u32 = 17u32")
     assert emitted.contains("pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool")
     assert emitted.contains("0xB0DCC11B2FC9317Au64 => true,")
     assert emitted.contains("0xADA51886094E9D5Du64 => true,")
@@ -1106,6 +1131,10 @@ test "sdk_schema_hash_prefix accepts additive prefixes and rejects newer or muta
     assert sdk_schema_hash_prefix(schema, p263) == .Some(0x6FD2_F79D_E429_3254u64)
     assert sdk_schema_is_compat_prefix_63(schema, p263, 0x6FD2_F79D_E429_3254u64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_abi_v4_prefix(schema, p263, 0x6FD2_F79D_E429_3254u64)
+    let p268: [u32; 16] = [22u32, 12u32, 3u32, 14u32, 4u32, 56u32, 35u32, 52u32, 32u32, 5u32, 6u32, 9u32, 5u32, 6u32, 5u32, 2u32]
+    assert sdk_schema_hash_prefix(schema, p268) == .Some(0x4E43_34C4_1CCF_C5A3u64)
+    assert sdk_schema_is_compat_prefix_63(schema, p268, 0x4E43_34C4_1CCF_C5A3u64 & 0x7FFF_FFFF_FFFF_FFFFu64)
+    assert sdk_schema_is_compat_abi_v4_prefix(schema, p268, 0x4E43_34C4_1CCF_C5A3u64)
     assert sdk_schema_is_compat_prefix_63(schema, p153, 0x8609_CD48_96C8_48AFu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p169, 0xADA5_1886_094E_9D5Du64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p174, 0xB0DC_C11B_2FC9_317Au64 & 0x7FFF_FFFF_FFFF_FFFFu64)

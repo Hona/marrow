@@ -655,6 +655,23 @@ test "cli_mod_preflight_hook_caps_and_examples" {
             },
         }
 
+        // 3b. Missing .Cache for marrow.Cache, and .Cache satisfies both client and server hooks without .Fs.
+        let d_cache: str = pjoin(base, "missing-cache")
+        mpf_write_case(d_cache, "", ".ClientTick", "namespace demo\npub fn on_client_tick() needs { marrow.Core, marrow.Cache } {}\n")
+        match check_mod_dir_manifest_hooks(d_cache) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("marrow.Cache")
+                assert error.contains("add .Cache to caps")
+            },
+        }
+        let d_cache_ok: str = pjoin(base, "has-cache")
+        mpf_write_case(d_cache_ok, ".Cache", ".ServerTick", "namespace demo\npub fn on_server_tick() needs { marrow.Core, marrow.Cache } {}\n")
+        assert check_mod_dir_manifest_hooks(d_cache_ok) is .Ok { .. }
+        let d_cache_fs: str = pjoin(base, "fs-not-cache")
+        mpf_write_case(d_cache_fs, ".Fs", ".Init", "namespace demo\npub fn on_init() needs { marrow.Cache } {}\n")
+        assert check_mod_dir_manifest_hooks(d_cache_fs) is .Err { .. }
+
         // 4. Missing cap for marrow.Data lists all four unlocking capabilities.
         let d_data: str = pjoin(base, "missing-data")
         mpf_write_case(d_data, "", ".ClientTick", "namespace demo\npub fn on_client_tick() needs { marrow.Data } {}\n")

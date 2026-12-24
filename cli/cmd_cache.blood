@@ -1,0 +1,397 @@
+namespace cli
+
+// Subcommand: `marrow cache list|clear`
+// Strictly confined to `<gameDir>/.marrow/mod-cache` via `sys.SysC.msys_cache_dir_*`,
+// refusing symlinks, junctions, reparse points, and path traversal.
+
+/// Action selected by `marrow cache`.
+@derive(Copy, Eq)
+pub enum CacheCliAction {
+    /// Print usage and exit `0`.
+    Help
+    /// List per-`(mod, world)` cache folders and byte totals.
+    List
+    /// Remove managed `MCH1` cache files matching optional `--mod` / `--world` filters.
+    Clear
+}
+
+/// Parsed options for `marrow cache list|clear`.
+pub struct CacheCliOptions {
+    /// Selected sub-action.
+    pub action: CacheCliAction
+    /// Target game directory containing `.marrow/mod-cache`.
+    pub game_dir: str
+    /// Optional `mod_id` filter for `clear` (`""` matches all mods).
+    pub mod_id: str
+    /// Optional 32-char lowercase hex `world_key` filter for `clear` (`""` matches all worlds).
+    pub world_key: str
+    /// Emit machine-readable JSON when `true`.
+    pub as_json: bool
+}
+
+/// One parsed row returned by `msys_cache_dir_list`.
+pub struct CacheListEntry {
+    /// Safe mod identifier directory name.
+    pub mod_id: str
+    /// 32-character lowercase hex world key.
+    pub world_key: str
+    /// Number of `sXX.mch` shard files present.
+    pub shard_count: u64
+    /// Sum of `sXX.mch` shard file sizes in bytes.
+    pub shard_bytes: u64
+    /// Sum of all managed files (`sXX.mch`, `*.tmp`, `meta.txt`) in bytes.
+    pub total_bytes: u64
+}
+
+priv fn cache_cli_valid_mod_id(id: str) -> bool {
+    let raw: [u8] = id
+    let n: u64 = raw.len()
+    if n == 0u64 || n > 64u64 || raw[0u64] == '-' || id == "marrow" {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    !prim.is_windows_reserved_name(raw)
+}
+
+priv fn cache_cli_valid_world_key(wk: str) -> bool {
+    let raw: [u8] = wk
+    if raw.len() != 32u64 {
+        return false
+    }
+    let any_nz: bool = false
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok {
+            return false
+        }
+        if c != '0' {
+            any_nz = true
+        }
+        i += 1u64
+    }
+    any_nz
+}
+
+/// Parses and validates `marrow cache` CLI arguments (`args[0]` is `"cache"`).
+pub fn parse_cache_args(args: Vec<str>, default_gd: str) -> Result<CacheCliOptions, str> {
+    if args.len() < 2u64 {
+        return .Ok(CacheCliOptions {
+            action: .Help
+            game_dir: ""
+            mod_id: ""
+            world_key: ""
+            as_json: false
+        })
+    }
+    let sub: str = args[1u64].clone()
+    let action: CacheCliAction = if sub == "-h" || sub == "--help" || sub == "help" {
+        return .Ok(CacheCliOptions {
+            action: .Help
+            game_dir: ""
+            mod_id: ""
+            world_key: ""
+            as_json: false
+        })
+    } else if sub == "list" {
+        .List
+    } else if sub == "clear" {
+        .Clear
+    } else {
+        return .Err("unknown cache subcommand '${sub}' (expected 'list' or 'clear')")
+    }
+
+    let game_dir: str = default_gd.clone()
+    let mod_id: str = ""
+    let world_key: str = ""
+    let as_json: bool = false
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return .Ok(CacheCliOptions {
+                action: .Help
+                game_dir: ""
+                mod_id: ""
+                world_key: ""
+                as_json: false
+            })
+        } else if a == "--game-dir" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --game-dir") }
+            i += 1u64
+            game_dir = args[i].clone()
+        } else if a == "--mod" {
+            if action != .Clear { return .Err("--mod is only valid for `marrow cache clear`") }
+            if i + 1u64 >= args.len() { return .Err("missing value for --mod") }
+            i += 1u64
+            mod_id = args[i].clone()
+            if !cache_cli_valid_mod_id(mod_id) {
+                return .Err("invalid --mod '${mod_id}' (expected 1..64 chars in [a-z0-9_-], no leading '-', no reserved name)")
+            }
+        } else if a == "--world" {
+            if action != .Clear { return .Err("--world is only valid for `marrow cache clear`") }
+            if i + 1u64 >= args.len() { return .Err("missing value for --world") }
+            i += 1u64
+            world_key = args[i].clone()
+            if !cache_cli_valid_world_key(world_key) {
+                return .Err("invalid --world '${world_key}' (expected 32-char non-zero lowercase hex)")
+            }
+        } else if a == "--json" {
+            as_json = true
+        } else {
+            return .Err("unknown argument '${a}' (run `marrow cache --help`)")
+        }
+        i += 1u64
+    }
+    if !is_safe_cli_dir_path(game_dir) {
+        return .Err("unsafe --game-dir '${game_dir}'")
+    }
+    .Ok(CacheCliOptions {
+        action: action
+        game_dir: move game_dir
+        mod_id: move mod_id
+        world_key: move world_key
+        as_json: as_json
+    })
+}
+
+priv fn cache_cli_err_msg(code: i64) -> str {
+    if code == -1i64 { "empty or missing --game-dir" }
+    else if code == -2i64 { "invalid path, --mod, or --world filter" }
+    else if code == -3i64 { "too many entries inside .marrow/mod-cache" }
+    else if code == -4i64 { "refused symlink, junction, or reparse point inside .marrow/mod-cache" }
+    else if code == -6i64 { ".marrow/mod-cache path component is not a directory" }
+    else if code == -7i64 { "encountered non-regular file inside .marrow/mod-cache" }
+    else { "I/O error while accessing .marrow/mod-cache" }
+}
+
+priv fn cache_cli_print_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow cache <list|clear> [options]")
+    out_line("  marrow cache list [--game-dir <dir>] [--json]")
+    out_line("  marrow cache clear [--game-dir <dir>] [--mod <id>] [--world <key>] [--json]")
+    out_line("  --game-dir <dir>  game directory holding .marrow/mod-cache (default: .)")
+    out_line("  --mod <id>        clear only one mod's cache ([a-z0-9_-])")
+    out_line("  --world <key>     clear only one 32-char lowercase hex world key")
+    out_line("  --json            emit machine-readable JSON output")
+}
+
+/// Parses TSV rows produced by `sys.SysC.msys_cache_dir_list`.
+pub fn parse_cache_list_tsv(tsv: str) -> Result<Vec<CacheListEntry>, str> {
+    let out: Vec<CacheListEntry> = Vec.new<CacheListEntry>()
+    let lines: Vec<str> = tsv.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        if line.len() > 0u64 {
+            let parts: Vec<str> = line.split("\t")
+            if parts.len() != 5u64 {
+                return .Err("malformed cache listing row")
+            }
+            let sc: u64 = try { std.num.parse_u64(parts[2u64])? } catch { std.Malformed { .. } => return .Err("bad shard count"), std.Overflow { .. } => return .Err("bad shard count") }
+            let sb: u64 = try { std.num.parse_u64(parts[3u64])? } catch { std.Malformed { .. } => return .Err("bad shard bytes"), std.Overflow { .. } => return .Err("bad shard bytes") }
+            let tb: u64 = try { std.num.parse_u64(parts[4u64])? } catch { std.Malformed { .. } => return .Err("bad total bytes"), std.Overflow { .. } => return .Err("bad total bytes") }
+            out.push(CacheListEntry {
+                mod_id: parts[0u64].clone()
+                world_key: parts[1u64].clone()
+                shard_count: sc
+                shard_bytes: sb
+                total_bytes: tb
+            })
+        }
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+/// Formats `marrow cache list --json` output deterministically.
+pub fn format_cache_list_json(entries: [CacheListEntry]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total_shard: u64 = 0u64
+    let total_all: u64 = 0u64
+    let i: u64 = 0u64
+    b.push_str("{\"ok\":true,\"entries\":[")
+    while i < entries.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str("{\"mod\":")
+        json_push_str(mut b, entries[i].mod_id)
+        b.push_str(",\"world\":")
+        json_push_str(mut b, entries[i].world_key)
+        b.push_str(",\"shards\":")
+        b.push_u64(entries[i].shard_count)
+        b.push_str(",\"shard_bytes\":")
+        b.push_u64(entries[i].shard_bytes)
+        b.push_str(",\"total_bytes\":")
+        b.push_u64(entries[i].total_bytes)
+        b.push_byte('}')
+        total_shard += entries[i].shard_bytes
+        total_all += entries[i].total_bytes
+        i += 1u64
+    }
+    b.push_str("],\"count\":")
+    b.push_u64(entries.len())
+    b.push_str(",\"total_shard_bytes\":")
+    b.push_u64(total_shard)
+    b.push_str(",\"total_bytes\":")
+    b.push_u64(total_all)
+    b.push_byte('}')
+    bytes_to_str_lossy(b)
+}
+
+priv fn cache_cli_read_list(game_dir: str) -> Result<Vec<CacheListEntry>, str> needs { sys.SysC } {
+    let empty: [u8; 0] = []
+    let total: i64 = sys.SysC.msys_cache_dir_list(game_dir, 0u64, mut empty)
+    if total < 0i64 {
+        return .Err(cache_cli_err_msg(total))
+    }
+    if total == 0i64 {
+        return .Ok(Vec.new<CacheListEntry>())
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = sys.SysC.msys_cache_dir_list(game_dir, 0u64, mut buf.view_of_mut())
+    if got < 0i64 {
+        return .Err(cache_cli_err_msg(got))
+    }
+    let use_n: u64 = if got.to_u64() < buf.len() { got.to_u64() } else { buf.len() }
+    let txt: str = try {
+        std.text.from_utf8_slice(buf.view_of()[0u64..use_n])?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid UTF-8 in cache listing"),
+    }
+    parse_cache_list_tsv(txt)
+}
+
+priv fn cmd_cache(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, sys.SysC } {
+    let opts: CacheCliOptions = match parse_cache_args(args, default_game_dir()) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 2u8
+        },
+    }
+    if opts.action == .Help {
+        cache_cli_print_usage()
+        return 0u8
+    }
+    if opts.action == .List {
+        let entries: Vec<CacheListEntry> = match cache_cli_read_list(opts.game_dir) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                cli_err_out(opts.as_json, error)
+                return 1u8
+            },
+        }
+        if opts.as_json {
+            out_line(format_cache_list_json(entries.view_of()))
+            return 0u8
+        }
+        if entries.len() == 0u64 {
+            out_line("mod cache is empty (0 B)")
+            return 0u8
+        }
+        let sum: u64 = 0u64
+        let i: u64 = 0u64
+        while i < entries.len() {
+            let e_mod: str = entries[i].mod_id.clone()
+            let e_wk: str = entries[i].world_key.clone()
+            out_line("${e_mod}  ${e_wk}  ${entries[i].shard_count} shards  ${entries[i].shard_bytes} B (total ${entries[i].total_bytes} B)")
+            sum += entries[i].total_bytes
+            i += 1u64
+        }
+        out_line("total: ${entries.len()} bucket(s), ${sum} B")
+        return 0u8
+    }
+
+    let rm_files: u64 = 0u64
+    let rm_bytes: u64 = 0u64
+    let rm_worlds: u64 = 0u64
+    let rc: i32 = sys.SysC.msys_cache_dir_clear(opts.game_dir, opts.mod_id, opts.world_key, mut rm_files, mut rm_bytes, mut rm_worlds)
+    if rc != 0i32 {
+        cli_err_out(opts.as_json, cache_cli_err_msg(rc.to_i64()))
+        return 1u8
+    }
+    if opts.as_json {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"removed_worlds\":")
+        b.push_u64(rm_worlds)
+        b.push_str(",\"removed_files\":")
+        b.push_u64(rm_files)
+        b.push_str(",\"removed_bytes\":")
+        b.push_u64(rm_bytes)
+        b.push_byte('}')
+        out_line(bytes_to_str_lossy(b))
+    } else {
+        out_line("cleared ${rm_worlds} bucket(s), ${rm_files} file(s), ${rm_bytes} B")
+    }
+    0u8
+}
+
+test "cli_cache_args_list_clear_and_confinement" {
+    provide { std.sys.Host, sys.SysC } {
+        let wk1: str = "0123456789abcdef0123456789abcdef"
+        let wk2: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+        assert parse_cache_args(["cache"], ".") is .Ok
+        assert parse_cache_args(["cache", "--help"], ".") is .Ok
+        assert parse_cache_args(["cache", "list", "--json"], ".") is .Ok
+        assert parse_cache_args(["cache", "clear", "--mod", "lod_mod-1", "--world", wk1.clone()], ".") is .Ok
+        assert parse_cache_args(["cache", "bogus"], ".") is .Err
+        assert parse_cache_args(["cache", "list", "--mod", "alpha"], ".") is .Err
+        assert parse_cache_args(["cache", "list", "--game-dir", "../evil"], ".") is .Err
+        assert parse_cache_args(["cache", "clear", "--mod", "../evil"], ".") is .Err
+        assert parse_cache_args(["cache", "clear", "--mod", "con"], ".") is .Err
+        assert parse_cache_args(["cache", "clear", "--mod", "marrow"], ".") is .Err
+        assert parse_cache_args(["cache", "clear", "--world", "00000000000000000000000000000000"], ".") is .Err
+        assert parse_cache_args(["cache", "clear", "--world", "../bad"], ".") is .Err
+
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cli-cache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let gd: str = tmp.path().clone()
+
+        // Empty gameDir lists 0 entries and clears cleanly.
+        assert cmd_cache(["cache", "list", "--game-dir", gd.clone(), "--json"]) == 0u8
+        assert cmd_cache(["cache", "clear", "--game-dir", gd.clone(), "--json"]) == 0u8
+
+        // Seed two mods and two worlds plus an unrelated saves/ file and an unmanaged file.
+        std.sys.Fs.make_dir_all("${gd}/saves/w1")?
+        std.sys.Fs.write("${gd}/saves/w1/level.dat", std.bytes.of_str("world"))?
+        std.sys.Fs.make_dir_all("${gd}/.marrow/mod-cache/alpha/${wk1}")?
+        std.sys.Fs.make_dir_all("${gd}/.marrow/mod-cache/alpha/${wk2}")?
+        std.sys.Fs.make_dir_all("${gd}/.marrow/mod-cache/beta/${wk1}")?
+        std.sys.Fs.write("${gd}/.marrow/mod-cache/alpha/${wk1}/s00.mch", std.bytes.of_str("1234567890"))?
+        std.sys.Fs.write("${gd}/.marrow/mod-cache/alpha/${wk1}/meta.txt", std.bytes.of_str("format=MCH1\n"))?
+        std.sys.Fs.write("${gd}/.marrow/mod-cache/alpha/${wk2}/s01.mch", std.bytes.of_str("abcd"))?
+        std.sys.Fs.write("${gd}/.marrow/mod-cache/beta/${wk1}/sff.mch", std.bytes.of_str("xyz"))?
+        std.sys.Fs.write("${gd}/.marrow/mod-cache/beta/${wk1}/user-note.txt", std.bytes.of_str("keep"))?
+
+        let .Ok(rows) = cache_cli_read_list(gd) else {
+            assert false
+            return
+        }
+        assert rows.len() == 3u64
+        let js: str = format_cache_list_json(rows.view_of())
+        assert js.contains("\"count\":3")
+        assert js.contains("\"total_shard_bytes\":17")
+
+        // Clear only alpha/wk1.
+        assert cmd_cache(["cache", "clear", "--game-dir", gd.clone(), "--mod", "alpha", "--world", wk1.clone(), "--json"]) == 0u8
+        assert !std.sys.Fs.exists("${gd}/.marrow/mod-cache/alpha/${wk1}")?
+        assert std.sys.Fs.exists("${gd}/.marrow/mod-cache/alpha/${wk2}/s01.mch")?
+        assert std.sys.Fs.exists("${gd}/.marrow/mod-cache/beta/${wk1}/sff.mch")?
+
+        // Clear remaining; unmanaged user-note.txt and saves/ stay intact.
+        assert cmd_cache(["cache", "clear", "--game-dir", gd.clone()]) == 0u8
+        assert !std.sys.Fs.exists("${gd}/.marrow/mod-cache/alpha")?
+        assert !std.sys.Fs.exists("${gd}/.marrow/mod-cache/beta/${wk1}/sff.mch")?
+        assert std.sys.Fs.read_text("${gd}/.marrow/mod-cache/beta/${wk1}/user-note.txt")? == "keep"
+        assert std.sys.Fs.read_text("${gd}/saves/w1/level.dat")? == "world"
+    }
+}

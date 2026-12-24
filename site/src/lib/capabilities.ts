@@ -1,8 +1,8 @@
 /**
  * Canonical Marrow capability names and player-facing permission labels.
  *
- * Mirrors `packages/core/manifest/caps.blood` (16 engine capabilities on bits
- * 0..15 and 3 privileged host capabilities on bits 16..18) and
+ * Mirrors `packages/core/manifest/caps.blood` (17 engine capabilities on bits
+ * 0..15 and 19, plus 3 privileged host capabilities on bits 16..18) and
  * `CAP_PERMISSIONS` in `MarrowMC/registry/scripts/validate.ts`. Keep in sync.
  */
 
@@ -23,6 +23,7 @@ export const ENGINE_CAPS = [
   "Audio",
   "Mic",
   "Files",
+  "Cache",
 ] as const;
 
 export const HOST_CAPS = ["Fs", "NetRaw", "Process"] as const;
@@ -35,7 +36,7 @@ export type MarrowCap = (typeof MARROW_CAPS)[number];
 
 /**
  * One fixed, plain-English label per Marrow capability.
- * Covers all 16 engine capabilities plus the 3 privileged host capabilities.
+ * Covers all 17 engine capabilities plus the 3 privileged host capabilities.
  */
 export const CAP_PERMISSION_LABELS: Record<MarrowCap, string> = {
   Render: "Graphics & effects",
@@ -54,6 +55,7 @@ export const CAP_PERMISSION_LABELS: Record<MarrowCap, string> = {
   Audio: "Play sound",
   Mic: "Use your microphone",
   Files: "Read mod config files",
+  Cache: "Store local cache data",
   Fs: "Read & write PC files",
   NetRaw: "Direct internet access",
   Process: "Run external programs",
@@ -78,6 +80,7 @@ export const CAP_DISPLAY_ORDER: readonly MarrowCap[] = [
   "Net",
   "Files",
   "Save",
+  "Cache",
   "Machine",
   "Gen",
   "Render",
@@ -99,7 +102,7 @@ export function normalizeCapName(raw: string): string {
   return trimmed.startsWith(".") ? trimmed.slice(1) : trimmed;
 }
 
-/** Returns true when `raw` matches one of the 19 canonical capability names. */
+/** Returns true when `raw` matches one of the 20 canonical capability names. */
 export function isKnownCap(raw: string): raw is MarrowCap {
   return Object.hasOwn(CAP_PERMISSION_LABELS, raw);
 }

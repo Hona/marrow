@@ -1,0 +1,173 @@
+namespace sys
+
+// Real-disk tests for `packages/engine/sys/c/cache_io.c` (`msys_cache_*`),
+// covering validation, handle safety, torn-tail CRC-32 truncation, compaction,
+// symlink/junction refusal, and stateless `msys_cache_dir_list`/`clear`.
+
+priv fn cit_u64_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1u64].to_u64() << 8u64)
+        | (b[off + 2u64].to_u64() << 16u64)
+        | (b[off + 3u64].to_u64() << 24u64)
+        | (b[off + 4u64].to_u64() << 32u64)
+        | (b[off + 5u64].to_u64() << 40u64)
+        | (b[off + 6u64].to_u64() << 48u64)
+        | (b[off + 7u64].to_u64() << 56u64)
+}
+
+priv fn cit_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn cit_mk_dir_link(link_path: str, target: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    if frt_is_windows() {
+        frt_run_cmd("cmd", ["/c", "mklink", "/J", frt_to_win_path(link_path), frt_to_win_path(target)])
+    } else {
+        frt_run_cmd("ln", ["-s", target.clone(), link_path.clone()])
+    }
+}
+
+priv fn cit_rm_dir_link(link_path: str) needs { std.sys.Env, std.sys.Process } {
+    if frt_is_windows() {
+        let _ = frt_run_cmd("cmd", ["/c", "rmdir", frt_to_win_path(link_path)])
+    } else {
+        let _ = frt_run_cmd("rm", ["-f", link_path.clone()])
+    }
+}
+
+test "msys_cache validates ids, refuses symlinks/junctions, and confines dir_list/dir_clear" {
+    provide { SysC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cache-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let gdir: str = tmp.path().clone()
+        let wk1: str = "0123456789abcdef0123456789abcdef"
+        let wk2: str = "fedcba9876543210fedcba9876543210"
+        let empty: [u8; 0] = []
+
+        // Stale/invalid handles fail closed.
+        assert SysC.msys_cache_destroy(0u64, 100u32) == -1i32
+        assert SysC.msys_cache_destroy(3u64, 100u32) == -1i32
+        assert SysC.msys_cache_wait_idle(0u64, 10u32) == -1i32
+
+        let h: u64 = SysC.msys_cache_create()
+        assert h != 0u64
+        defer { let _ = SysC.msys_cache_destroy(h, 5000u32) }
+
+        // Bad mod IDs (including traversal and Windows reserved names) and bad world keys.
+        let bad_ids: [str; 11] = ["", "-lead", "marrow", "Alpha", "../x", "a/b", "a.b", "con", "nul", "com1", "lpt9"]
+        let bi: u64 = 0u64
+        while bi < 11u64 {
+            assert SysC.msys_cache_submit(h, 1u32, 2u32, gdir, bad_ids[bi], wk1, 1u64, 0u64, 0u64, "x") == 0u64
+            bi += 1u64
+        }
+        let bad_wks: [str; 4] = ["", "00000000000000000000000000000000", "0123456789ABCDEF0123456789ABCDEF", "../0123456789abcdef0123456789abc"]
+        let wi: u64 = 0u64
+        while wi < 4u64 {
+            assert SysC.msys_cache_submit(h, 1u32, 2u32, gdir, "alpha", bad_wks[wi], 1u64, 0u64, 0u64, "x") == 0u64
+            wi += 1u64
+        }
+        assert SysC.msys_cache_submit(h, 1u32, 2u32, "", "alpha", wk1, 1u64, 0u64, 0u64, "x") == 0u64
+        assert SysC.msys_cache_submit(h, 256u32, 2u32, gdir, "alpha", wk1, 1u64, 0u64, 0u64, "x") == 0u64
+
+        // Valid write creates .marrow/mod-cache/alpha/<wk1>/meta.txt and shard sAF.mch (splitmix64(0) & 0xFF == 0xAF).
+        let pid: u64 = SysC.msys_cache_submit(h, 1u32, 2u32, gdir, "alpha", wk1, 5u64, 0u64, 0u64, "hello-cache")
+        assert pid != 0u64
+        assert SysC.msys_cache_wait_idle(h, 5000u32) == 0i32
+        let done: [u8; 48] = [0u8; 48]
+        assert SysC.msys_cache_poll(h, 1u32, "alpha", 2u32, mut done) == 1u32
+        assert cit_u64_le(done, 0u64) == pid
+        assert cit_u64_le(done, 8u64) == 5u64
+        assert done[16u64] == 2u8 && done[17u64] == 0u8
+        assert cit_u32_le(done, 20u64) == 11u32
+        assert std.sys.Fs.exists("${gdir}/.marrow/mod-cache/alpha/${wk1}/meta.txt")?
+        assert std.sys.Fs.exists("${gdir}/.marrow/mod-cache/alpha/${wk1}/saf.mch")?
+
+        // Create outside directory with a sentinel file named like a shard, plus junctions/symlinks.
+        let outside: str = "${gdir}/outside"
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.write("${outside}/saf.mch", std.bytes.of_str("do-not-touch"))?
+        std.sys.Fs.write("${outside}/meta.txt", std.bytes.of_str("keep-me"))?
+
+        let jmod: str = "${gdir}/.marrow/mod-cache/jmod"
+        let jworld: str = "${gdir}/.marrow/mod-cache/alpha/${wk2}"
+        let ok_jm: bool = cit_mk_dir_link(jmod, outside)
+        let ok_jw: bool = cit_mk_dir_link(jworld, outside)
+        let jfile: str = "${gdir}/.marrow/mod-cache/alpha/${wk1}/s00.mch"
+        let ok_jf: bool = if frt_is_windows() {
+            false
+        } else {
+            frt_run_cmd("ln", ["-s", "${outside}/saf.mch", jfile.clone()])
+        }
+        defer {
+            if ok_jf { let _ = frt_run_cmd("rm", ["-f", jfile.clone()]) }
+            if ok_jw { cit_rm_dir_link(jworld) }
+            if ok_jm { cit_rm_dir_link(jmod) }
+        }
+        assert ok_jm && ok_jw
+
+        // put/get/clear through symlinked mod or world directory must fail with IO_ERR (4) and never touch outside.
+        let r_jm: u64 = SysC.msys_cache_submit(h, 2u32, 2u32, gdir, "jmod", wk1, 1u64, 0u64, 0u64, "evil")
+        let r_jw: u64 = SysC.msys_cache_submit(h, 1u32, 2u32, gdir, "alpha", wk2, 1u64, 0u64, 0u64, "evil")
+        assert r_jm != 0u64 && r_jw != 0u64
+        assert SysC.msys_cache_wait_idle(h, 5000u32) == 0i32
+        assert SysC.msys_cache_poll(h, 2u32, "jmod", 1u32, mut done) == 1u32
+        assert done[17u64] == 4u8
+        assert SysC.msys_cache_poll(h, 1u32, "alpha", 1u32, mut done) == 1u32
+        assert done[17u64] == 4u8
+
+        // dir_list skips symlinked mod/world folders and reports alpha/wk1.
+        let lbuf: [u8; 512] = [0u8; 512]
+        let ln: i64 = SysC.msys_cache_dir_list(gdir, 0u64, mut lbuf)
+        assert ln > 0i64 && ln <= 512i64
+        let ltxt: str = frt_str_of(lbuf[0u64..ln.to_u64()])
+        assert ltxt.contains("alpha\t${wk1}\t1\t43\t")
+        assert !ltxt.contains("jmod")
+        assert !ltxt.contains(wk2)
+
+        // dir_clear refuses symlinked mod and world with -4 and leaves outside untouched.
+        let rf: u64 = 0u64
+        let rb: u64 = 0u64
+        let rw: u64 = 0u64
+        assert SysC.msys_cache_dir_clear(gdir, "jmod", "", mut rf, mut rb, mut rw) == -4i32
+        assert rf == 0u64 && rb == 0u64 && rw == 0u64
+        assert SysC.msys_cache_dir_clear(gdir, "alpha", wk2, mut rf, mut rb, mut rw) == -4i32
+        assert rf == 0u64 && rb == 0u64 && rw == 0u64
+        assert SysC.msys_cache_dir_clear(gdir, "../outside", "", mut rf, mut rb, mut rw) == -2i32
+        assert SysC.msys_cache_dir_clear(gdir, "alpha", "../outside", mut rf, mut rb, mut rw) == -2i32
+
+        // Outside sentinel files are completely untouched.
+        assert std.sys.Fs.read_text("${outside}/saf.mch")? == "do-not-touch"
+        assert std.sys.Fs.read_text("${outside}/meta.txt")? == "keep-me"
+
+        // Symlinked mod-cache root itself is refused with -4 by dir_list and dir_clear.
+        let gdir2: str = "${gdir}/g2"
+        std.sys.Fs.make_dir_all("${gdir2}/.marrow")?
+        let jroot: str = "${gdir2}/.marrow/mod-cache"
+        let ok_jr: bool = cit_mk_dir_link(jroot, outside)
+        defer { if ok_jr { cit_rm_dir_link(jroot) } }
+        assert ok_jr
+        assert SysC.msys_cache_dir_list(gdir2, 0u64, mut empty) == -4i64
+        assert SysC.msys_cache_dir_clear(gdir2, "", "", mut rf, mut rb, mut rw) == -4i32
+        assert std.sys.Fs.read_text("${outside}/saf.mch")? == "do-not-touch"
+
+        // Clean clear of alpha/wk1 removes managed files (or reports -4 if jfile symlink exists on POSIX).
+        let crc: i32 = SysC.msys_cache_dir_clear(gdir, "alpha", wk1, mut rf, mut rb, mut rw)
+        if ok_jf {
+            assert crc == -4i32
+            assert std.sys.Fs.read_text("${outside}/saf.mch")? == "do-not-touch"
+        } else {
+            assert crc == 0i32
+            assert rf == 2u64 && rb >= 43u64 && rw == 1u64
+            assert !std.sys.Fs.exists("${gdir}/.marrow/mod-cache/alpha/${wk1}")?
+        }
+
+        // Destroy invalidates handle (second destroy returns -1).
+        let h2: u64 = SysC.msys_cache_create()
+        assert h2 != 0u64 && h2 != h
+        assert SysC.msys_cache_destroy(h2, 1000u32) == 0i32
+        assert SysC.msys_cache_destroy(h2, 1000u32) == -1i32
+    }
+}

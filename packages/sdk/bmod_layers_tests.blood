@@ -1097,6 +1097,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                 marrow.Audio = BmodAudioLayer(ctx),
                 marrow.Mic = BmodMicLayer(ctx),
                 marrow.Files = BmodFilesLayer(ctx),
+                marrow.Cache = BmodCacheLayer(ctx),
             } {
                 match svc {
                     0u32 => {
@@ -1294,6 +1295,18 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         let out: [u8; 8] = [0u8; 8]
                         assert Files.list("", mut out) == FILES_ERR_IO
                         assert Files.read("a.txt", mut out) == FILES_ERR_IO
+                    },
+                    16u32 => {
+                        let out: [u8; 8] = [0u8; 8]
+                        let done: [CacheDone; 2] = [cache_done_empty(); 2]
+                        assert Cache.get(1u64, 2u64) == 0u64
+                        assert Cache.put(1u64, 2u64, out) == 0u64
+                        assert Cache.delete(1u64, 2u64) == 0u64
+                        assert Cache.poll(mut done) == 0u32
+                        assert Cache.take(1u64, mut out) == CACHE_TAKE_MISSING
+                        assert Cache.stats() == cache_stats_empty()
+                        assert Cache.clear(.None) == 0u64
+                        assert Cache.flush() == 0u64
                     },
                     _ => { assert false },
                 }

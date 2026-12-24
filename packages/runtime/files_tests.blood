@@ -16,10 +16,10 @@ test "svc_files enforces caps, client-only side, isolation, chunked 1 MiB read, 
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
         // Capability mask constants and dedicated-server vtable gating.
         assert (RT_SVC_DEDICATED_SERVER_MASK & abi_vtable.SVC_BIT_FILES) == 0u64
-        assert RT_SVC_DEDICATED_SERVER_MASK == 0x079Du64
+        assert RT_SVC_DEDICATED_SERVER_MASK == 0x1079Du64
         assert (RT_SVC_CLIENT_REMOTE_MASK & abi_vtable.SVC_BIT_FILES) != 0u64
-        assert RT_SVC_CLIENT_REMOTE_MASK == 0xFEEFu64
-        let tramps: [u64; 16] = [0u64; 16]
+        assert RT_SVC_CLIENT_REMOTE_MASK == 0x1FEEFu64
+        let tramps: [u64; 17] = [0u64; 17]
         let si: u32 = 0u32
         while si < abi_vtable.SVC_COUNT {
             tramps[si.to_u64()] = RtC.mrt_svc_trampoline_addr(si)

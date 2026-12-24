@@ -305,6 +305,33 @@ public final class HostCoreIntegrationTest {
         check(!hoErr.toString(StandardCharsets.UTF_8).contains("[Marrow] WARN:"), "no stderr warn for known host-only props");
         hostOnlyRt.shutdown();
 
+        // marrow.cache.max_mb and marrow.cache.mod.<id>.max_mb forward cleanly; invalid/unknown cache.* stay blocked.
+        MockBackend cacheBackend = new MockBackend();
+        HostCoreRuntime cacheRt = new HostCoreRuntime(cacheBackend, tmp.resolve("game-cache-cfg"), HostAbi.MC_26_4_1, true, true, false);
+        Properties cacheProps = new Properties();
+        cacheProps.setProperty("marrow.cache.max_mb", "8192");
+        cacheProps.setProperty("marrow.cache.mod.distant_lod-1.max_mb", "2048");
+        cacheProps.setProperty("marrow.cache.dir", "/tmp/evil");
+        cacheProps.setProperty("marrow.cache.mod.BadId.max_mb", "10");
+        cacheProps.setProperty("marrow.cache.mod.marrow.max_mb", "10");
+        ByteArrayOutputStream cErr = new ByteArrayOutputStream();
+        System.setErr(new PrintStream(cErr, true, StandardCharsets.UTF_8));
+        try {
+            cacheRt.forwardSystemProperties(cacheProps);
+        } finally {
+            System.setErr(origErr);
+        }
+        String cErrText = cErr.toString(StandardCharsets.UTF_8);
+        checkEq("8192", cacheBackend.configs.get("cache.max_mb"), "marrow.cache.max_mb forwarded");
+        checkEq("2048", cacheBackend.configs.get("cache.mod.distant_lod-1.max_mb"), "per-mod cache quota forwarded");
+        check(!cacheBackend.configs.containsKey("cache.dir"), "marrow.cache.dir blocked");
+        check(!cacheBackend.configs.containsKey("cache.mod.BadId.max_mb"), "invalid mod id blocked");
+        check(!cacheBackend.configs.containsKey("cache.mod.marrow.max_mb"), "reserved marrow mod id blocked");
+        check(!cErrText.contains("marrow.cache.max_mb"), "no warning for marrow.cache.max_mb");
+        check(!cErrText.contains("distant_lod-1"), "no warning for valid per-mod cache quota");
+        check(cErrText.contains("marrow.cache.dir"), "warning for blocked marrow.cache.dir");
+        cacheRt.shutdown();
+
         // AGENT_PORT_FALLBACK pushed into the native diag ring is drained during init and echoed to stderr.
         MockBackend fbBackend = new MockBackend();
         HostCoreRuntime fbRt = new HostCoreRuntime(fbBackend, tmp.resolve("game-port-fb"), HostAbi.MC_26_4_1, true, true, false);

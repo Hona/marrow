@@ -27,16 +27,17 @@ static SRWLOCK g_mrt_lock = SRWLOCK_INIT;
 static pthread_mutex_t g_mrt_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
-#define MRT_SLOT_COUNT 8u
+#define MRT_SLOT_COUNT 12u
 #define MRT_SCRATCH_CAP 65536u
 #define MRT_MOD_SLOTS 256u
-#define MRT_VTABLE_WORDS 24u // 24 * 8 = 192 bytes
-#define MRT_SVC_COUNT 16u
+#define MRT_VTABLE_WORDS 25u // 25 * 8 = 200 bytes
+#define MRT_SVC_COUNT 17u
 #define MRT_SVC_ERR_DENIED (-1)
 #define MRT_SLOT_FLAG_ACTIVE 1u
 #define MRT_SLOT_FLAG_QUARANTINED 2u
 #define MRT_SLOT_FLAG_HAS_JOBS 4u
 #define MRT_SLOT_IDX_JOB_POOL 2u
+#define MRT_SLOT_IDX_CACHE_STORE 8u
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #define MRT_THREAD_LOCAL __declspec(thread)
@@ -113,6 +114,7 @@ static mrt_atomic_u32 g_mrt_slot_flags[MRT_MOD_SLOTS];
 static _Thread_local int32_t g_mrt_entered = 0;
 static MRT_THREAD_LOCAL int32_t g_mrt_in_job_worker = 0;
 static mrt_atomic_u64 g_mrt_job_purge_fn;
+static mrt_atomic_u64 g_mrt_cache_drop_fn;
 
 void mrt_set_in_job_worker(int32_t active) {
     g_mrt_in_job_worker = (active != 0) ? 1 : 0;
@@ -142,6 +144,34 @@ void mrt_job_purge_slot(uint32_t slot) {
     uintptr_t addr = (uintptr_t)fn_raw;
     memcpy(&fn, &addr, sizeof(fn));
     if (fn != NULL) fn(h, slot);
+}
+
+void mrt_set_cache_drop_fn(uint64_t fn_addr) {
+    mrt_store_u64_rel(&g_mrt_cache_drop_fn, fn_addr);
+}
+
+void mrt_cache_drop_slot(uint32_t slot) {
+    if (slot >= MRT_MOD_SLOTS) return;
+    uint64_t h = mrt_load_u64_acq(&g_mrt_slots[MRT_SLOT_IDX_CACHE_STORE]);
+    uint64_t fn_raw = mrt_load_u64_acq(&g_mrt_cache_drop_fn);
+    if (h == 0u || fn_raw == 0u) return;
+    void (*fn)(uint64_t, uint32_t) = NULL;
+    uintptr_t addr = (uintptr_t)fn_raw;
+    memcpy(&fn, &addr, sizeof(fn));
+    if (fn != NULL) fn(h, slot);
+}
+
+void mrt_cache_drop_all_slots(void) {
+    uint64_t h = mrt_load_u64_acq(&g_mrt_slots[MRT_SLOT_IDX_CACHE_STORE]);
+    uint64_t fn_raw = mrt_load_u64_acq(&g_mrt_cache_drop_fn);
+    if (h == 0u || fn_raw == 0u) return;
+    void (*fn)(uint64_t, uint32_t) = NULL;
+    uintptr_t addr = (uintptr_t)fn_raw;
+    memcpy(&fn, &addr, sizeof(fn));
+    if (fn == NULL) return;
+    for (uint32_t i = 0u; i < MRT_MOD_SLOTS; i++) {
+        fn(h, i);
+    }
 }
 
 void mrt_lock(void) {
@@ -409,6 +439,7 @@ MRT_DEFINE_SVC_TRAMP(12)
 MRT_DEFINE_SVC_TRAMP(13)
 MRT_DEFINE_SVC_TRAMP(14)
 MRT_DEFINE_SVC_TRAMP(15)
+MRT_DEFINE_SVC_TRAMP(16)
 #undef MRT_DEFINE_SVC_TRAMP
 
 typedef int32_t (*mrt_svc_call_fn)(
@@ -432,6 +463,7 @@ static const mrt_svc_call_fn g_mrt_svc_tramps[MRT_SVC_COUNT] = {
     mrt_svc_tramp_13,
     mrt_svc_tramp_14,
     mrt_svc_tramp_15,
+    mrt_svc_tramp_16,
 };
 
 uint64_t mrt_svc_trampoline_addr(uint32_t svc_id) {

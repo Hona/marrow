@@ -553,6 +553,10 @@ test "every operation keeps its number" {
     check_opcodes(abi_vtable.SVC_FILES, [
         OP_FILES_LIST, OP_FILES_READ,
     ])
+    check_opcodes(abi_vtable.SVC_CACHE, [
+        OP_CACHE_GET, OP_CACHE_PUT, OP_CACHE_DELETE, OP_CACHE_POLL,
+        OP_CACHE_TAKE, OP_CACHE_STATS, OP_CACHE_CLEAR, OP_CACHE_FLUSH,
+    ])
     assert !op_is_valid(abi_vtable.SVC_COUNT, abi_vtable.SVC_COUNT * 256u32 + 1u32)
 }
 
