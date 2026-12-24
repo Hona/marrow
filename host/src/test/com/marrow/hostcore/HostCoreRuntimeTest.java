@@ -4190,7 +4190,9 @@ public final class HostCoreRuntimeTest {
             final int[] seenFace = new int[1];
             final int[] seenFlags = new int[1];
             final int[] seenStateMeta = new int[1];
+            final int[] seenLevel = new int[1];
             b.onDispatch = () -> {
+                seenLevel[0] = frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS);
                 seenHeld[0] = frame.getLong(HostAbi.HF_HELD_ITEM_HASH);
                 seenActor[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
                 seenTarget[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET);
@@ -4304,7 +4306,7 @@ public final class HostCoreRuntimeTest {
             checkEq(0L, seenTarget[0], "survival: untargeted HOOK_ITEM_ACTION clears HF_COMBAT_LOOT_TARGET");
             checkEq(0L, frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET), "survival: untargeted leaves target 0");
 
-            // dispatchCombatDamage clears ACTOR and TARGET in finally; dispatchCommandExec restores ACTOR.
+            // dispatchCombatDamage clears ACTOR and TARGET in finally; dispatchCommandExec restores ACTOR, HASH, and FLAGS.
             rt.dispatchCombatDamage(71L, 72L, wrenchHash, 5.0f, 0);
             checkEq(71L, seenActor[0], "survival: combat writes actor");
             checkEq(72L, seenTarget[0], "survival: combat writes target");
@@ -4312,9 +4314,17 @@ public final class HostCoreRuntimeTest {
             checkEq(0L, frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET), "survival: combat clears target in finally");
 
             frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0x3333L);
-            rt.dispatchCommandExec(81L, "/marrow test");
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, 0x4444L);
+            frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) 0x5A);
+            while (rt.rings().serverEvent.tryPop(evBuf, 0, evBuf.length) > 0) { }
+            rt.dispatchCommandExec(81L, 2, "/marrow test");
             checkEq(81L, seenActor[0], "survival: command writes actor");
+            checkEq(2, seenLevel[0], "survival: command writes the sender's permission level");
             checkEq(0x3333L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "survival: command restores actor in finally");
+            checkEq(0x4444L, frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH), "survival: command restores hash in finally");
+            checkEq(0x5A, frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS), "survival: command restores flags in finally");
+            check(rt.rings().serverEvent.tryPop(evBuf, 0, evBuf.length) <= 0,
+                "survival: a command leaves no record that a later one could be mistaken for");
 
             // 4. useOn -> use() same-tick / +1-tick consume-once latch.
             rt.recordHandledItemUseOn(10, 0, 100L);
@@ -4371,7 +4381,7 @@ public final class HostCoreRuntimeTest {
             checkEq(1, cmdHand[0], "survival: CMD_CONSUME_HELD hand");
             checkEq(0L, rt.activeServerCommandActor(), "survival: activeServerCommandActor restored to 0");
 
-            // 5b. Re-entrant dispatchCommandExec inside CMD_EXEC (mirroring Commands.performPrefixedCommand
+            // 5b. Re-entrant dispatchCommandExec inside CMD_EXEC (mirroring Commands.performCommand
             // HEAD hook) must not reverse FIFO order or clobber serverCmdScratch; commands emitted during
             // the nested hook drain in the same outer loop after previously queued commands.
             final List<String> execOrder = new ArrayList<>();
@@ -4395,8 +4405,8 @@ public final class HostCoreRuntimeTest {
                 public boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
                     if (opcode == HostAbi.CMD_EXEC) {
                         String cmd = new String(payload, offset, length, StandardCharsets.UTF_8);
-                        // Simulate performPrefixedCommand HEAD hook firing before the command body runs.
-                        rt.dispatchCommandExec(88L, cmd);
+                        // Simulate performCommand HEAD hook firing before the command body runs.
+                        rt.dispatchCommandExec(88L, 4, cmd);
                         nestedDrainCounts[0] += rt.drainServerCommands();
                         nestedDrainCounts[1] += rt.drainServerCommandsForActor(99L);
                         // Verify serverCmdScratch still holds this command's bytes (not overwritten by /b or /c).

@@ -1047,7 +1047,6 @@ public final class HostCoreRuntime {
             }
         };
     private final byte[] serverEventScratch = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
-    private final byte[] cmdEventScratch = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
     private final Object diagDrainLock = new Object();
     private final byte[] diagScratch = new byte[4096];
 
@@ -4663,16 +4662,19 @@ public final class HostCoreRuntime {
      * Dispatches {@link HostAbi#HOOK_COMMAND_EXEC} after stripping an optional leading {@code '/'},
      * clamping the UTF-8 payload to {@link HostAbi#STATUS_MAX_BYTES} on a complete codepoint
      * boundary, populating {@code HF_COMBAT_LOOT_ACTOR}, {@code HF_COMBAT_LOOT_HASH},
-     * {@code HF_STATUS_LEN}, and {@code HF_STATUS_DATA}, pushing {@link HostAbi#EV_COMMAND_EXEC},
-     * clearing {@code HF_STATUS_LEN} in {@code finally}, and draining server commands.
+     * {@code HF_COMBAT_LOOT_FLAGS} (the permission level), {@code HF_STATUS_LEN}, and {@code HF_STATUS_DATA},
+     * restoring the mailbox in {@code finally}, and draining server commands. Sender, level, and text share one
+     * mailbox under {@code eventContextLock}, so a command can never run with the rights of another one.
      *
+     * @param senderEntityId the sending entity, or {@code 0} for the console and command blocks
+     * @param permissionLevel the sender's vanilla permission level, {@code 0} for everyone to {@code 4} for owners
      * @return {@code true} when {@link HostAbi#OUT_CANCEL_EVENT} is set on the dispatch output
      */
-    public boolean dispatchCommandExec(long senderEntityId, String rawCommand) {
-        return (dispatchCommandExecRaw(senderEntityId, rawCommand) & HostAbi.OUT_CANCEL_EVENT) != 0;
+    public boolean dispatchCommandExec(long senderEntityId, int permissionLevel, String rawCommand) {
+        return (dispatchCommandExecRaw(senderEntityId, permissionLevel, rawCommand) & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
 
-    int dispatchCommandExecRaw(long senderEntityId, String rawCommand) {
+    int dispatchCommandExecRaw(long senderEntityId, int permissionLevel, String rawCommand) {
         if (shutdownDone) {
             return 0;
         }
@@ -4693,28 +4695,21 @@ public final class HostCoreRuntime {
                 return 0;
             }
             long prevActor = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+            long prevHash = frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH);
+            byte prevFlags = frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS);
             try {
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, senderEntityId);
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, cmdHash);
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) permissionLevel);
                 frame.putInt(HostAbi.HF_STATUS_LEN, n);
                 if (n > 0) {
                     frame.putBytes(HostAbi.HF_STATUS_DATA, utf8, 0, n);
                 }
-                encodeEventRecord(
-                    cmdEventScratch, 0,
-                    HostAbi.EV_COMMAND_EXEC, 0,
-                    (int) senderEntityId, (int) cmdHash, (int) HostAbi.HF_STATUS_DATA
-                );
-                if (!tryPushEventRing(false, cmdEventScratch, 0, cmdEventScratch.length)) {
-                    diagRing.warn(
-                        "SERVER_EVENT_RING_FULL",
-                        "Dropped server event kind=" + HostAbi.EV_COMMAND_EXEC
-                            + " dropped=" + rings.serverEvent.dropped()
-                    );
-                }
                 out = dispatchIfActive(HostAbi.HOOK_COMMAND_EXEC);
             } finally {
                 frame.putInt(HostAbi.HF_STATUS_LEN, 0);
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, prevFlags);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, prevHash);
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, prevActor);
             }
         }
@@ -5228,7 +5223,7 @@ public final class HostCoreRuntime {
      * Drains pending commands from {@code rings.serverCmd} in strict FIFO order (server thread only).
      *
      * <p>Re-entrant calls (for example from {@link #dispatchCommandExec} fired by the {@code HEAD}
-     * hook of {@code Commands.performPrefixedCommand} while handling {@link HostAbi#CMD_EXEC}, or
+     * hook of {@code Commands.performCommand} while handling {@link HostAbi#CMD_EXEC}, or
      * from {@code onWorldSave} during {@code save-all}) return {@code 0} immediately so the active
      * outer loop drains remaining and newly enqueued records in FIFO order without reversing
      * execution or overwriting {@code serverCmdScratch}.
@@ -12067,7 +12062,7 @@ public final class HostCoreRuntime {
         @Override
         public boolean onCommandExecVeto(Object source, String command) {
             ensureServerReady();
-            return rt.dispatchCommandExec(0L, command);
+            return rt.dispatchCommandExec(0L, 0, command);
         }
 
         @Override

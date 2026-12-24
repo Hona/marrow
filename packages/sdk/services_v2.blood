@@ -258,7 +258,8 @@ pub struct EventContext {
     pub face: u8
     /// Interaction hand ordinal (`0` main hand, `1` offhand).
     pub hand: u8
-    /// Interaction or event flags (bit `0` sneaking, bit `1` offhand).
+    /// Interaction or event flags (bit `0` sneaking, bit `1` offhand). In `on_command_exec` the permission level of
+    /// the sender (`0..=4`), see `CommandEvent.perm_level`.
     pub flags: u32
     /// Active dimension identifier (`0` Overworld, `-1` Nether, `1` End).
     pub dim: i32

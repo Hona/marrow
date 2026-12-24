@@ -1789,8 +1789,6 @@ priv fn rt_server_event_kind_for_hook(hook_bit: u64) -> u16 {
         wire.EV_CHUNK_LOAD
     } else if hook_bit == wire.HOOK_CHUNK_UNLOAD {
         wire.EV_CHUNK_UNLOAD
-    } else if hook_bit == wire.HOOK_COMMAND_EXEC {
-        wire.EV_COMMAND_EXEC
     } else if hook_bit == wire.HOOK_PLAYER_JOIN {
         wire.EV_PLAYER_JOIN
     } else if hook_bit == wire.HOOK_PLAYER_LEAVE {
@@ -1804,6 +1802,7 @@ priv fn rt_is_frame_event_hook(hook_bit: u64) -> bool {
     hook_bit == wire.HOOK_ENTITY_TICK
         || hook_bit == wire.HOOK_COMBAT_DAMAGE
         || hook_bit == wire.HOOK_ITEM_ACTION
+        || hook_bit == wire.HOOK_COMMAND_EXEC
 }
 
 priv fn rt_i32_pair_to_u64(lo: i32, hi: i32) -> u64 {
@@ -1817,12 +1816,6 @@ priv fn rt_u32_bits_to_i32(v: u32) -> i32 {
     let tmp: [u8; 4] = [0u8; 4]
     wire.put_u32_le(mut tmp, 0u64, v)
     wire.get_i32_le(tmp, 0u64)
-}
-
-priv fn rt_i32_bits_to_u32(v: i32) -> u32 {
-    let tmp: [u8; 4] = [0u8; 4]
-    wire.put_i32_le(mut tmp, 0u64, v)
-    wire.get_u32_le(tmp, 0u64)
 }
 
 priv fn rt_unpack_pos64(pos64: u64) -> (i32, i32, i32) {
@@ -1997,22 +1990,6 @@ priv fn rt_decode_server_event(
         ctx.z = rt_u32_bits_to_i32(ev.c)
         return (0u64, ctx)
     }
-    if ev.kind == wire.EV_COMMAND_EXEC {
-        ctx.hook_id = rt_hook_bit_to_id(wire.HOOK_COMMAND_EXEC)
-        let sender_bits: u32 = rt_i32_bits_to_u32(ev.a)
-        if sender_bits != 0u32 {
-            ctx.player_id = sender_bits
-        } else {
-            let actor: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_ACTOR)
-            if actor != 0u64 {
-                ctx.player_id = (actor & 0xFFFF_FFFFu64).to_u32()
-            }
-        }
-        ctx.flags = ev.mods.to_u32()
-        ctx.block_state_id = rt_i32_bits_to_u32(ev.b)
-        ctx.meta_id = ev.c
-        return (wire.HOOK_COMMAND_EXEC, ctx)
-    }
     if ev.kind == wire.EV_PLAYER_JOIN || ev.kind == wire.EV_PLAYER_LEAVE {
         let hook_bit: u64 = if ev.kind == wire.EV_PLAYER_JOIN {
             wire.HOOK_PLAYER_JOIN
@@ -2180,8 +2157,12 @@ priv fn rt_event_from_frame(
         ctx.x = if cx >= -134_217_728i32 && cx <= 134_217_727i32 { cx * 16i32 } else { 0i32 }
         ctx.y = 0i32
         ctx.z = if cz >= -134_217_728i32 && cz <= 134_217_727i32 { cz * 16i32 } else { 0i32 }
-    } else if hook_bit == wire.HOOK_COMMAND_EXEC
-        || hook_bit == wire.HOOK_BLOCK_PLACE
+    } else if hook_bit == wire.HOOK_COMMAND_EXEC {
+        ctx.player_id = (wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_ACTOR) & 0xFFFF_FFFFu64).to_u32()
+        ctx.flags = frame_bytes[wire.HF_COMBAT_LOOT_FLAGS].to_u32()
+        ctx.hand = 0u8
+        ctx.block_state_id = (wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_HASH) & 0xFFFF_FFFFu64).to_u32()
+    } else if hook_bit == wire.HOOK_BLOCK_PLACE
         || hook_bit == wire.HOOK_BLOCK_BREAK
         || hook_bit == wire.HOOK_BLOCK_INTERACT
         || hook_bit == wire.HOOK_PLAYER_JOIN
@@ -8997,20 +8978,10 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
                             ran_srv = true
                         }
                         rt_set_bridge_current_event(ev_ctx)
-                        if sev.kind == wire.EV_COMMAND_EXEC {
-                            rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
-                        }
                         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, ev_hook)
-                        if sev.kind == wire.EV_COMMAND_EXEC {
-                            rt_clear_command_text_state(mut core, frame_addr)
-                        }
                         rt_set_bridge_current_event(marrow.event_context_empty())
                     } else {
                         rt_set_bridge_current_event(ev_ctx)
-                        if sev.kind == wire.EV_COMMAND_EXEC {
-                            rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
-                            rt_clear_command_text_state(mut core, frame_addr)
-                        }
                         rt_set_bridge_current_event(marrow.event_context_empty())
                     }
                 }
@@ -9387,25 +9358,14 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             if core.agent.ready && (want_kind == wire.EV_BLOCK_PLACE || want_kind == wire.EV_BLOCK_BREAK) {
                 rt_push_block_update_event(mut core.agent, want_kind == wire.EV_BLOCK_PLACE, ev_ctx)
             }
-            let is_cmd_exec: bool = want_kind == wire.EV_COMMAND_EXEC
             if has_subscribed_dyn_mods_with(core, hook_bit) {
                 sync_bridge_from_core(mut core, true, false, frame_addr)
                 rt_set_bridge_current_event(ev_ctx)
-                if is_cmd_exec {
-                    rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
-                }
                 out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
-                if is_cmd_exec {
-                    rt_clear_command_text_state(mut core, frame_addr)
-                }
                 rt_set_bridge_current_event(marrow.event_context_empty())
                 out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
             } else {
                 rt_set_bridge_current_event(ev_ctx)
-                if is_cmd_exec {
-                    rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
-                    rt_clear_command_text_state(mut core, frame_addr)
-                }
                 rt_set_bridge_current_event(marrow.event_context_empty())
             }
             if want_kind == wire.EV_PLAYER_LEAVE {
@@ -9417,15 +9377,22 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         let frame_player: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
         let ev_ctx: marrow.EventContext = rt_event_from_frame(core.frame.bytes, hook_bit, frame_player)
         let is_combat_damage: bool = hook_bit == wire.HOOK_COMBAT_DAMAGE
+        let is_cmd_exec: bool = hook_bit == wire.HOOK_COMMAND_EXEC
         if has_subscribed_dyn_mods_with(core, hook_bit) {
             sync_bridge_from_core(mut core, true, false, frame_addr)
             rt_set_bridge_current_event(ev_ctx)
             if is_combat_damage {
                 rt_set_bridge_combat_info(true, rt_decode_combat_info_from_frame(core.frame.bytes))
             }
+            if is_cmd_exec {
+                rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
+            }
             out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
             if is_combat_damage {
                 rt_clear_combat_info_state()
+            }
+            if is_cmd_exec {
+                rt_clear_command_text_state(mut core, frame_addr)
             }
             rt_set_bridge_current_event(marrow.event_context_empty())
             out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
@@ -9433,6 +9400,9 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             rt_set_bridge_current_event(ev_ctx)
             if is_combat_damage {
                 rt_clear_combat_info_state()
+            }
+            if is_cmd_exec {
+                rt_clear_command_text_state(mut core, frame_addr)
             }
             rt_set_bridge_current_event(marrow.event_context_empty())
         }

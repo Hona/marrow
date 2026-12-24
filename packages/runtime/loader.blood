@@ -3634,6 +3634,12 @@ priv fn loader_fill_event_from_frame(
             }
         }
     }
+    if hook_id == loader_hook_bit_id(wire.HOOK_COMMAND_EXEC) {
+        ev.player_id = (raw_read_u64(frame_addr + wire.HF_COMBAT_LOOT_ACTOR) & BMOD_U32_MAX_U64).to_u32()
+        ev.flags = loader_mem_u8(frame_addr + wire.HF_COMBAT_LOOT_FLAGS).to_u32()
+        ev.hand = 0u8
+        return ev
+    }
     if ev.flags == 0u32 {
         ev.flags = raw_read_u32(frame_addr + wire.HF_INTERACT_FLAGS)
     }
@@ -3782,7 +3788,11 @@ priv fn svc_dispatch_core(
         let b_sl25: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx25)
         let frame_addr: u64 = b_sl25[0u64].frame_addr
         if frame_addr != 0u64 {
+            let in_command: bool = b_sl25[0u64].current_event.hook_id == loader_hook_bit_id(wire.HOOK_COMMAND_EXEC)
             rt_box_put<HostBridge>(bh, move b_bx25)
+            if !in_command {
+                return svc_reply_u8(out_ptr, out_cap, 0u8)
+            }
             let raw_len: u64 = raw_read_u32(frame_addr + wire.HF_STATUS_LEN).to_u64()
             let was_truncated: bool = raw_len > wire.STATUS_MAX_BYTES
             let n: u64 = if was_truncated { wire.STATUS_MAX_BYTES } else { raw_len }

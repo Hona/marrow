@@ -4798,6 +4798,9 @@ public final class Mc264HooksTest {
                     && hook.targetName().equals("onClientViewChanged")),
                 "client looks for lost chunks after " + method);
         }
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_COMMANDS, true).stream()
+            .map(ClassFileHooker.Hook::methodName).toList().equals(List.of("performCommand")),
+            "commands are caught once, where typed, console and command block commands meet");
         testChunkIngestEncoderAndQueue();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_MENU, false), "client targets AbstractContainerMenu");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_MENU, true), "dedicated server skips AbstractContainerMenu");

@@ -9085,9 +9085,6 @@ priv fn v41_write_m4_offheap(f_addr: u64, off: u64, m: math.M4) needs { sys.SysC
 test "v41_rt_command_exec_event_and_text_decode" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         {
-            assert rt_server_event_kind_for_hook(wire.HOOK_COMMAND_EXEC) == wire.EV_COMMAND_EXEC
-            assert wire.EV_COMMAND_EXEC == 14u16
-
             let se: u64 = test_glue_alloc_dual_ring(4096u64)
             let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
             defer RtC.mrt_free(se)
@@ -9120,23 +9117,28 @@ test "v41_rt_command_exec_event_and_text_decode" {
                 reload_count: 0u32,
             })
 
-            // 1. Ring EV_COMMAND_EXEC supplies ev.a as player_id and HF_STATUS_DATA supplies command text.
+            // 1. The mailbox supplies sender, level, and text; an older ring record and the interaction flags change nothing.
             let cmd1: [u8] = "/tp 1 2 3"
             raw_write_u32(f_addr + wire.HF_STATUS_LEN, cmd1.len().to_u32())
             sys.SysC.msys_mem_write(f_addr + wire.HF_STATUS_DATA, cmd1)
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_ACTOR, 77u64)
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_HASH, 0x1234u64)
+            raw_write_u8(f_addr + wire.HF_COMBAT_LOOT_FLAGS, 2u8)
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 3u32)
             assert dual_ring_event_push(se, wire.EventRecord {
                 kind: wire.EV_COMMAND_EXEC,
-                mods: 0u16,
-                a: 77i32,
-                b: 0x1234i32,
+                mods: 4u16,
+                a: 5i32,
+                b: 0x5678i32,
                 c: wire.HF_STATUS_DATA.to_u32(),
             })
             provide { V41MockDyn(sh) } {
                 let _r1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_COMMAND_EXEC)
             }
 
-            // 2. Fallback without ring event uses HF_COMBAT_LOOT_ACTOR when non-zero, and clamps > 764 B cleanly.
+            // 2. A level of 0 stays 0, a wide actor keeps its low 32 bits, and text over 764 B is clamped cleanly.
             raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_ACTOR, 0x0000_0005_0000_0099u64)
+            raw_write_u8(f_addr + wire.HF_COMBAT_LOOT_FLAGS, 0u8)
             let big: Vec<u8> = Vec.filled<u8>(wire.STATUS_MAX_BYTES, 'a')
             // Put a 2-byte UTF-8 lead byte at index 763 so clamping to 764 trims to 763 valid bytes.
             big[wire.STATUS_MAX_BYTES - 1u64] = 0xC3u8
@@ -9146,7 +9148,9 @@ test "v41_rt_command_exec_event_and_text_decode" {
                 let _r2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_COMMAND_EXEC)
             }
 
-            // 3. Invalid non-truncated UTF-8 yields empty string.
+            // 3. No actor is the console, never the local player. Invalid non-truncated UTF-8 yields empty string.
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_ACTOR, 0u64)
+            raw_write_u8(f_addr + wire.HF_COMBAT_LOOT_FLAGS, 4u8)
             let bad: [u8; 3] = ['/', 0xFFu8, 'x']
             raw_write_u32(f_addr + wire.HF_STATUS_LEN, 3u32)
             sys.SysC.msys_mem_write(f_addr + wire.HF_STATUS_DATA, bad)
@@ -9166,16 +9170,18 @@ test "v41_rt_command_exec_event_and_text_decode" {
             assert st.seen[0u64].ev.hook_id == 39u16
             assert st.seen[0u64].ev.player_id == 77u32
             assert st.seen[0u64].ev.block_state_id == 0x1234u32
-            assert st.seen[0u64].ev.meta_id == wire.HF_STATUS_DATA.to_u32()
+            assert st.seen[0u64].ev.flags == 2u32 && st.seen[0u64].ev.hand == 0u8
             assert st.seen[0u64].cmd_text == "/tp 1 2 3"
 
             assert st.seen[1u64].ev.hook_id == 39u16
             assert st.seen[1u64].ev.player_id == 0x99u32
+            assert st.seen[1u64].ev.flags == 0u32
             let raw2: [u8] = st.seen[1u64].cmd_text
             assert raw2.len() == wire.STATUS_MAX_BYTES - 1u64
             assert std.bytes.is_valid_utf8(raw2)
 
             assert st.seen[2u64].cmd_text.len() == 0u64
+            assert st.seen[2u64].ev.player_id == 0u32 && st.seen[2u64].ev.flags == 4u32
             std.hot.box_put<V41MockDynState>(sh, move st)
         }
     }
@@ -9552,7 +9558,7 @@ test "v52_rt_command_text_live_sdk_scoped_to_dispatch" {
                 let _r2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
             }
 
-            // 2. Server-tick ring drain isolates EV_COMMAND_EXEC from surrounding events and the tick itself.
+            // 2. A leftover EV_COMMAND_EXEC record never runs a command on the server tick; its neighbours still arrive.
             let cmd2: [u8] = "/say hello"
             raw_write_u32(f_addr + wire.HF_STATUS_LEN, cmd2.len().to_u32())
             sys.SysC.msys_mem_write(f_addr + wire.HF_STATUS_DATA, cmd2)
@@ -9561,7 +9567,7 @@ test "v52_rt_command_text_live_sdk_scoped_to_dispatch" {
             assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 0u16, a: 4i32, b: 5i32, c: 6u32 })
             provide { V52SdkCmdDyn(sh) } {
                 let _r3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
-                assert raw_read_u32(f_addr + wire.HF_STATUS_LEN) == 0u32
+                assert raw_read_u32(f_addr + wire.HF_STATUS_LEN) == cmd2.len().to_u32()
                 assert v52_read_live_sdk_command_text(slot) == ""
             }
 
@@ -9578,13 +9584,12 @@ test "v52_rt_command_text_live_sdk_scoped_to_dispatch" {
             }
 
             let st: V52SdkDynState = std.hot.box_take<V52SdkDynState>(sh)
-            assert st.seen.len() == 6u64
+            assert st.seen.len() == 5u64
             assert st.seen[0u64].hook_bit == wire.HOOK_COMMAND_EXEC && st.seen[0u64].sdk_cmd == "/secret token" && st.seen[0u64].bridge_cmd == "/secret token"
             assert st.seen[1u64].hook_bit == wire.HOOK_CLIENT_TICK && st.seen[1u64].sdk_cmd == "" && st.seen[1u64].bridge_cmd == ""
             assert st.seen[2u64].hook_bit == wire.HOOK_BLOCK_BREAK && st.seen[2u64].sdk_cmd == ""
-            assert st.seen[3u64].hook_bit == wire.HOOK_COMMAND_EXEC && st.seen[3u64].sdk_cmd == "/say hello"
-            assert st.seen[4u64].hook_bit == wire.HOOK_BLOCK_BREAK && st.seen[4u64].sdk_cmd == ""
-            assert st.seen[5u64].hook_bit == wire.HOOK_SERVER_TICK && st.seen[5u64].sdk_cmd == ""
+            assert st.seen[3u64].hook_bit == wire.HOOK_BLOCK_BREAK && st.seen[3u64].sdk_cmd == ""
+            assert st.seen[4u64].hook_bit == wire.HOOK_SERVER_TICK && st.seen[4u64].sdk_cmd == ""
             std.hot.box_put<V52SdkDynState>(sh, move st)
         }
     }

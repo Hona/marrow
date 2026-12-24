@@ -225,10 +225,11 @@ public final class Mc264Hooks {
         )),
         Map.entry(CLS_COMMANDS, List.of(
             Hook.headVeto(
-                "performPrefixedCommand", "(Lnet/minecraft/commands/CommandSourceStack;Ljava/lang/String;)V",
+                "performCommand",
+                "(Lnet/minecraft/commands/CommandSourceStack;Lnet/minecraft/commands/ParseBox$Result;Ljava/lang/String;)V",
                 ADAPTER, "onCommand",
                 "(Lnet/minecraft/commands/CommandSourceStack;Ljava/lang/String;)Z",
-                Arg.aload(1), Arg.aload(2))
+                Arg.aload(0), Arg.aload(2))
         )),
         Map.entry(CLS_LIVING_ENTITY, List.of(
             Hook.redirectInvoke(

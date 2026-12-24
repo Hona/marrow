@@ -2400,6 +2400,46 @@ test "ember_v2_failed_open_screen_leaves_progress_and_ingots_untouched" {
     assert dn_reclaimed.amount == 0i64
 }
 
+priv fn ehk_test_sent_by(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, level: u32) {
+    marrow.sim_set_event_context(sim, marrow.EventContext { flags: level, ..marrow.event_context_empty() })
+}
+
+test "ember_v2_smelt_and_reload_need_level_2" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } { on_init() }
+    defer provide { marrow.SimHost(sim) } { reset_live_state() }
+
+    let before: u32 = provide { marrow.SimHost(sim) } { v2_read_forge_smelt_ticks_cfg() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.save_dirty = false
+        let _ = s.config.insert(EMBER_COLOR_CFG_KEY.clone(), "#22C55E")
+    })
+    let color: u32 = provide { marrow.SimHost(sim) } { live_state_snapshot().slash_rgba }
+    for level in 0u32..2u32 {
+        ehk_test_sent_by(sim, level)
+        for text in ["/ember smelt 40", "/ember SMELT 40", "/ember reload"] {
+            marrow.sim_set_event_cancelled(sim, false)
+            marrow.sim_set_command_text(sim, text)
+            provide { marrow.SimHost(sim) } {
+                assert on_command_exec()
+                assert v2_read_forge_smelt_ticks_cfg() == before
+                assert live_state_snapshot().slash_rgba == color
+            }
+            assert marrow.sim_event_cancelled(sim)
+        }
+    }
+    let clean: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool { !s.save_dirty })
+    assert clean
+
+    ehk_test_sent_by(sim, 2u32)
+    marrow.sim_set_command_text(sim, "/ember smelt 40")
+    provide { marrow.SimHost(sim) } {
+        assert on_command_exec()
+        assert v2_read_forge_smelt_ticks_cfg() == 40u32
+    }
+}
+
 test "ember_v2_on_command_exec_color_smelt_reload_and_non_cancel" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
@@ -2495,6 +2535,7 @@ test "ember_v2_on_command_exec_color_smelt_reload_and_non_cancel" {
 
     // 6. `ember smelt <ticks>` persists bounded values (1..=12000) and rejects non-integers / extra tokens.
     marrow.sim_set_event_cancelled(sim, false)
+    ehk_test_sent_by(sim, 2u32)
     marrow.sim_set_command_text(sim, "/ember smelt 40")
     provide { marrow.SimHost(sim) } {
         assert on_command_exec()
@@ -2504,6 +2545,7 @@ test "ember_v2_on_command_exec_color_smelt_reload_and_non_cancel" {
     assert marrow.sim_event_cancelled(sim)
 
     marrow.sim_set_event_cancelled(sim, false)
+    ehk_test_sent_by(sim, 2u32)
     marrow.sim_set_command_text(sim, "ember smelt 0")
     provide { marrow.SimHost(sim) } {
         assert on_command_exec()
@@ -2512,6 +2554,7 @@ test "ember_v2_on_command_exec_color_smelt_reload_and_non_cancel" {
     assert marrow.sim_event_cancelled(sim)
 
     marrow.sim_set_event_cancelled(sim, false)
+    ehk_test_sent_by(sim, 2u32)
     marrow.sim_set_command_text(sim, "ember smelt 99999")
     provide { marrow.SimHost(sim) } {
         assert on_command_exec()
@@ -2523,6 +2566,7 @@ test "ember_v2_on_command_exec_color_smelt_reload_and_non_cancel" {
         s.save_dirty = false
     })
     marrow.sim_set_event_cancelled(sim, false)
+    ehk_test_sent_by(sim, 2u32)
     marrow.sim_set_command_text(sim, "ember smelt abc")
     provide { marrow.SimHost(sim) } {
         assert on_command_exec()
@@ -2541,6 +2585,7 @@ test "ember_v2_on_command_exec_color_smelt_reload_and_non_cancel" {
         let _ = s.config.insert(EMBER_FLUID_TINT_CFG_KEY.clone(), "#A855F7")
     })
     marrow.sim_set_event_cancelled(sim, false)
+    ehk_test_sent_by(sim, 2u32)
     marrow.sim_set_command_text(sim, "/ember reload")
     provide { marrow.SimHost(sim) } {
         assert on_command_exec()
@@ -2556,6 +2601,7 @@ test "ember_v2_on_command_exec_color_smelt_reload_and_non_cancel" {
         let _ = s.config.insert(EMBER_COLOR_CFG_KEY.clone(), "#EF4444")
     })
     marrow.sim_set_event_cancelled(sim, false)
+    ehk_test_sent_by(sim, 2u32)
     marrow.sim_set_command_text(sim, "ember reload extra")
     provide { marrow.SimHost(sim) } {
         assert on_command_exec()
@@ -2879,6 +2925,7 @@ test "ember_v2_command_settings_persist_in_save_blob_across_fresh_runtime" {
     provide { marrow.SimHost(sim1) } {
         assert on_command_exec()
     }
+    ehk_test_sent_by(sim1, 2u32)
     marrow.sim_set_command_text(sim1, "/ember smelt 40")
     provide { marrow.SimHost(sim1) } {
         assert on_command_exec()
@@ -2960,6 +3007,7 @@ test "ember_v2_command_settings_persist_in_save_blob_across_fresh_runtime" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| {
         let _ = s.save_blobs.insert(EMBER_CMD_SAVE_KEY, move only_color)
     })
+    ehk_test_sent_by(sim2, 2u32)
     marrow.sim_set_command_text(sim2, "/ember smelt 15")
     provide { marrow.SimHost(sim2) } {
         assert on_command_exec()
@@ -3565,6 +3613,7 @@ test "ember_v2_command_settings_ignore_stale_blob_across_world_dir_change" {
         on_init()
         assert on_world_load()
     }
+    ehk_test_sent_by(sim, 2u32)
     marrow.sim_set_command_text(sim, "/ember smelt 15")
     provide { marrow.SimHost(sim) } { assert on_command_exec() }
     marrow.sim_set_command_text(sim, "/ember color blue")
@@ -3648,6 +3697,7 @@ test "ember_v2_command_settings_ignore_stale_blob_across_world_dir_change" {
         assert on_world_load()
         assert live_state_snapshot().slash_rgba == DEFAULT_SLASH_RGBA
     }
+    ehk_test_sent_by(sim, 2u32)
     marrow.sim_set_command_text(sim, "/ember smelt 30")
     provide { marrow.SimHost(sim) } {
         assert on_command_exec()

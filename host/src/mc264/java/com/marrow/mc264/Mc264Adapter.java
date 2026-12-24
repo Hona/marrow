@@ -134,6 +134,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.server.permissions.PermissionSet;
+import net.minecraft.server.permissions.Permissions;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.damagesource.DamageType;
@@ -9070,6 +9072,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    /**
+     * Head-veto target for the static {@code Commands.performCommand}, which commands typed by players, the console,
+     * command blocks and {@code performPrefixedCommand} all pass exactly once.
+     */
     public static boolean onCommand(CommandSourceStack source, String command) {
         Mc264Adapter ad = active;
         if (ad == null || command == null) {
@@ -9088,7 +9094,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         Entity entity = source != null ? source.getEntity() : null;
-        return ad.runtime.dispatchCommandExec(entity != null ? entity.getId() : 0L, command);
+        return ad.runtime.dispatchCommandExec(entity != null ? entity.getId() : 0L, permissionLevel(source), command);
+    }
+
+    private static int permissionLevel(CommandSourceStack source) {
+        if (source == null) {
+            return 0;
+        }
+        PermissionSet permissions = source.permissions();
+        return permissions.hasPermission(Permissions.COMMANDS_OWNER) ? 4
+            : permissions.hasPermission(Permissions.COMMANDS_ADMIN) ? 3
+            : permissions.hasPermission(Permissions.COMMANDS_GAMEMASTER) ? 2
+            : permissions.hasPermission(Permissions.COMMANDS_MODERATOR) ? 1
+            : 0;
     }
 
     /**

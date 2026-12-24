@@ -255,14 +255,21 @@ pub struct CommandEvent {
     pub sender_id: u32
     /// Raw command text submitted to the server.
     pub text: str
+    /// Vanilla permission level of the sender: `0` everyone, `1` moderators, `2` game masters and command blocks,
+    /// `3` admins, `4` owners and the console. The hook runs for every player, so check it, or pass it to `cmd.parse`.
+    pub perm_level: u8 = 0u8
 }
 
-/// Reads the active `HOOK_COMMAND_EXEC` invocation as a typed `CommandEvent`.
+/// Reads the active `HOOK_COMMAND_EXEC` invocation as a typed `CommandEvent`. In any other hook `text` is empty and
+/// `perm_level` is `0`.
 pub fn current_command_event() -> CommandEvent needs { Core } {
     let ev: EventContext = Core.event_context()
+    let text: str = Core.command_text()
+    let has_level: bool = !text.is_empty() && ev.flags <= 4u32
     CommandEvent {
         sender_id: ev.player_id
-        text: Core.command_text()
+        text: move text
+        perm_level: if has_level { ev.flags.to_u8() } else { 0u8 }
     }
 }
 
@@ -333,7 +340,17 @@ test "typed_events_and_craft_output_helpers" {
         let be: BlockEvent = current_block_event()
         assert be.dim == 0i32 && !be.sneaking
         let ce: CommandEvent = current_command_event()
-        assert ce.sender_id == 0u32 && ce.text.is_empty()
+        assert ce.sender_id == 0u32 && ce.text.is_empty() && ce.perm_level == 0u8
+        sim_set_event_context(sim, EventContext { player_id: 7u32, flags: 2u32, ..event_context_empty() })
+        sim_set_command_text(sim, "warp spawn")
+        let typed: CommandEvent = current_command_event()
+        assert typed.sender_id == 7u32 && typed.text == "warp spawn" && typed.perm_level == 2u8
+        sim_set_event_context(sim, EventContext { flags: 5u32, ..event_context_empty() })
+        assert current_command_event().perm_level == 0u8
+        sim_set_event_context(sim, EventContext { flags: 2u32, ..event_context_empty() })
+        sim_set_command_text(sim, "")
+        assert current_command_event().perm_level == 0u8
+        sim_set_event_context(sim, event_context_empty())
         let dmg: CombatEvent = current_combat_event()
         assert dmg.amount == 0.0f32
     }

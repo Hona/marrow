@@ -7217,18 +7217,20 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Save } {
 priv const EHK_CMD_USAGE: str = "ember: usage /ember color <hex|name> | smelt <1..12000> | reload | info"
 priv const EHK_CMD_COLOR_USAGE: str = "ember: invalid color; use /ember color <hex|name>"
 priv const EHK_CMD_SMELT_USAGE: str = "ember: invalid smelt ticks; use /ember smelt <1..12000>"
+priv const EHK_CMD_SETTINGS_LEVEL: u8 = 2u8
 
-/// Standalone 0-argument `.CommandExec` body reading `marrow.Core.command_text()`.
+/// Standalone 0-argument `.CommandExec` body reading `marrow.current_command_event()`.
 /// Handles `/ember color <hex|name>`, `/ember smelt <ticks>` (clamped to `1..=12000`),
 /// `/ember reload`, `/ember info`, and `/ember help` (ignoring a single leading `/`
-/// and surrounding whitespace). Persists changes via `marrow.Save.cfg_set`,
+/// and surrounding whitespace). `smelt` and `reload` change the forge for everybody and need
+/// permission level `2`. Persists changes via `marrow.Save.cfg_set`,
 /// `marrow.Save.save_blob` (`EMBER_CMD_SAVE_KEY`), and `marrow.Save.mark_dirty`,
 /// logs a concise status line, and calls
 /// `marrow.Core.cancel_event()` only when the command is `ember` or starts with
 /// `ember ` (never cancelling unrelated commands). Returns `true` when matched.
 pub fn on_command_exec_v2() -> bool needs { marrow.Core, marrow.Save } {
-    let raw: str = marrow.Core.command_text()
-    let trimmed: str = raw.trim()
+    let sent: marrow.CommandEvent = marrow.current_command_event()
+    let trimmed: str = sent.text.trim()
     let b: [u8] = trimmed
     if b.len() == 0u64 {
         return false
@@ -7246,6 +7248,12 @@ pub fn on_command_exec_v2() -> bool needs { marrow.Core, marrow.Save } {
     let sub_end: u64 = v2_word_end(b, sub_start)
     let sub_bytes: [u8] = b[sub_start..sub_end]
     let arg_start: u64 = v2_skip_ws(b, sub_end)
+    if sent.perm_level < EHK_CMD_SETTINGS_LEVEL
+        && (eq_ascii_icase(sub_bytes, "smelt") || eq_ascii_icase(sub_bytes, "reload"))
+    {
+        marrow.Core.log(marrow.LogLevel.Warn, "ember: smelt and reload need permission level ${EHK_CMD_SETTINGS_LEVEL}")
+        return true
+    }
     if eq_ascii_icase(sub_bytes, "color") {
         if parse_ember_color_command(trimmed).is_none() {
             marrow.Core.log(marrow.LogLevel.Warn, EHK_CMD_COLOR_USAGE)

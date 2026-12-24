@@ -15,6 +15,7 @@ description: Build /ember give @p blade and /ember color #38BDF8 with marrow/cmd
   - `package.blood` Add `Dep { name: "cmd", caps: [] }`
   - `commands.blood` `CmdTree`, permissions, and handler IDs
   - `commands_tests.blood` Checks parsing, denial, and tab suggestions
+  - `hooks.blood` Runs the commands a player, the console, or a command block sends
 :::
 
 ## 2. Build the command tree {#code}
@@ -80,7 +81,24 @@ test "parses /ember give, enforces perm, and suggests items" {
 ```
 :::
 
-## 3. Test locally and run via marrow drive {#run}
+## 3. Run it when somebody types it {#hook}
+
+Add `.CommandExec` to `hooks` and `.WorldRead` to `caps` in `marrow.blood`. The hook runs for commands from every player, operator or not, and from the console and command blocks. That includes commands of other mods and private ones such as `/msg`. `perm_level` is the sender's vanilla permission level, so pass it on and `cmd.parse` refuses `give` for players without level `2`. Call `cancel_event` only for your own command, or Minecraft answers that it does not know it.
+
+```blood title=ember/hooks.blood
+namespace ember
+
+/// Runs `/ember ...`. A command that is refused or belongs to somebody else goes on to Minecraft.
+pub fn on_command_exec() needs { marrow.Core } {
+    let sent = marrow.current_command_event()
+    let parsed = cmd.parse(build_commands(), sent.text, sent.perm_level)
+    if !parsed.ok { return }
+    marrow.Core.cancel_event()
+    marrow.Core.log(.Info, "handler ${parsed.handler_id} for player ${sent.sender_id}")
+}
+```
+
+## 4. Test locally and run via marrow drive {#run}
 
 ```sh title=Terminal
 marrow test ember
