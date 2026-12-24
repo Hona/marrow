@@ -10,6 +10,7 @@ priv const MCNT_MSHP_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + 12u64
 priv const MCNT_MSH2_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_ITEM * MCNT_DIR_ENTRY_BYTES + 12u64
 priv const MCNT_MBSP_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_STATE_PROP * MCNT_DIR_ENTRY_BYTES + 12u64
 priv const MCNT_MBLB_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_FLUID * MCNT_DIR_ENTRY_BYTES + 12u64
+priv const MCNT_MSET_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_ENTITY * MCNT_DIR_ENTRY_BYTES + 12u64
 priv const MBSP_MAX_BLOCK_PROPS: u64 = 255u64
 priv const MBSP_INDEX_BYTES: u64 = 4u64
 priv const MCNT_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
@@ -84,6 +85,34 @@ priv struct MblbBuildEntry {
     pub of_len: u32
 }
 
+@derive(Copy, Eq)
+priv struct EntitySeatLink {
+    pub entity_seq: u64
+    pub first_seat: u64
+    pub seat_count: u64
+    pub no_sneak_dismount: bool
+}
+
+@derive(Copy, Eq)
+priv struct MsetBuildEntry {
+    pub entity_idx: u32
+    pub seat_start: u16
+    pub seat_count: u8
+    pub flags: u8
+}
+
+/// Contiguous slice `(seat_start, seat_count)` inside an `MCNT` trailing `MSET` seat pool
+/// describing the declared passenger seats and dismount flag for one sorted `TBL_ENTITY` record.
+@derive(Copy, Eq)
+pub struct EntitySeatSpan {
+    /// Zero-based start offset inside the `MSET` `EntitySeat` pool.
+    pub seat_start: u16
+    /// Number of declared seats (`0..=16`).
+    pub seat_count: u8
+    /// `true` when sneaking does not dismount players seated in this entity.
+    pub no_sneak_dismount: bool
+}
+
 /// Contiguous slice `(prop_start, prop_count)` inside an `MCNT` trailing `MBSP` index pool
 /// linking one sorted `TBL_BLOCK` record to its `TBL_STATE_PROP` entries.
 @derive(Copy, Eq)
@@ -121,6 +150,8 @@ pub struct ContentPackBuilder {
     priv block_prop_links: Vec<BlockPropLink>
     priv block_prop_hashes: Vec<u64>
     priv block_bases: Vec<BlockBaseStaged>
+    priv entity_seat_links: Vec<EntitySeatLink>
+    priv entity_seat_pool: Vec<EntitySeat>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -145,6 +176,7 @@ pub struct ContentPackView {
     priv shapes: TableSpan
     priv prop_links: MbspSpan
     priv bases: TableSpan
+    priv entity_seats: MsetSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -351,6 +383,8 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         block_prop_links: Vec.new<BlockPropLink>()
         block_prop_hashes: Vec.new<u64>()
         block_bases: Vec.new<BlockBaseStaged>()
+        entity_seat_links: Vec.new<EntitySeatLink>()
+        entity_seat_pool: Vec.new<EntitySeat>()
     }
 }
 
@@ -688,6 +722,75 @@ pub fn ContentPackBuilder.add_entity(mut b: ContentPackBuilder, ns: str, path: s
     d.name_off = sid
     d.name_len = 0u32
     b.entities.push(EntityEntry { seq: b.entities.len(), def: d })
+}
+
+priv fn stage_entity_seats(
+    mut b: ContentPackBuilder,
+    entity_seq: u64,
+    seats: [EntitySeat],
+    no_sneak_dismount: bool,
+) {
+    let first: u64 = b.entity_seat_pool.len()
+    let i: u64 = 0u64
+    while i < seats.len() {
+        b.entity_seat_pool.push(seats[i])
+        i += 1u64
+    }
+    b.entity_seat_links.push(EntitySeatLink {
+        entity_seq: entity_seq
+        first_seat: first
+        seat_count: seats.len()
+        no_sneak_dismount: no_sneak_dismount
+    })
+}
+
+/// Declares local-space passenger seats and the `no_sneak_dismount` flag on the most recently
+/// added `EntityDef` matching `(ns, path)`, emitting an optional trailing `MSET` table on build.
+///
+/// Updates `ENT_RIDEABLE` (set when `seats` is non-empty) and `ENT_NO_SNEAK_DISMOUNT` on the
+/// matched `EntityDef`. Returns `false` without mutating `b` if no matching entity exists,
+/// `seats.len() > MAX_ENTITY_SEATS`, or any seat coordinate is non-finite.
+pub fn ContentPackBuilder.set_entity_seats(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    seats: [EntitySeat],
+    no_sneak_dismount: bool,
+) -> bool {
+    if seats.len() > MAX_ENTITY_SEATS {
+        return false
+    }
+    let si: u64 = 0u64
+    while si < seats.len() {
+        let s: EntitySeat = seats[si]
+        if !std.f32.is_finite(s.x) || !std.f32.is_finite(s.y) || !std.f32.is_finite(s.z) {
+            return false
+        }
+        si += 1u64
+    }
+    let target_h: u64 = id_hash(ns, path)
+    let n: u64 = b.entities.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if b.entities[i].def.id_hash == target_h {
+            let sid: u32 = b.entities[i].def.name_off
+            if sid != EMPTY_STR_ID && sid.to_u64() < b.pool_strs.len() && str_eq_full_id(b.pool_strs[sid.to_u64()], ns, path) {
+                let flags: u32 = b.entities[i].def.flags & ((ENT_RIDEABLE | ENT_NO_SNEAK_DISMOUNT) ^ 0xFFFF_FFFFu32)
+                if seats.len() > 0u64 {
+                    flags = flags | ENT_RIDEABLE
+                }
+                if no_sneak_dismount {
+                    flags = flags | ENT_NO_SNEAK_DISMOUNT
+                }
+                b.entities[i].def.flags = flags
+                let seq: u64 = b.entities[i].seq
+                stage_entity_seats(mut b, seq, seats, no_sneak_dismount)
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// Adds an `EnchantmentDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
@@ -1826,6 +1929,77 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             }
         }
     }
+    // 3f. Append optional trailing MSET entity seat CSR table (8-byte aligned).
+    let mset_off: u32 = 0u32
+    let ent_len: u64 = b.entities.len()
+    let seat_link_n: u64 = b.entity_seat_links.len()
+    if seat_link_n > 0u64 && ent_len > 0u64 {
+        let latest_seat: Vec<u64> = Vec.filled<u64>(ent_len, 0u64)
+        let li: u64 = 0u64
+        while li < seat_link_n {
+            let sq: u64 = b.entity_seat_links[li].entity_seq
+            if sq < ent_len {
+                latest_seat[sq] = li + 1u64
+            }
+            li += 1u64
+        }
+        let mset_entries: Vec<MsetBuildEntry> = Vec.new<MsetBuildEntry>()
+        let mset_pool: Vec<EntitySeat> = Vec.new<EntitySeat>()
+        let ei: u64 = 0u64
+        while ei < ent_len {
+            let slot: u64 = latest_seat[b.entities[ei].seq]
+            if slot > 0u64 {
+                let lnk: EntitySeatLink = b.entity_seat_links[slot - 1u64]
+                if lnk.seat_count > 0u64 || lnk.no_sneak_dismount {
+                    if lnk.seat_count > MAX_ENTITY_SEATS || lnk.seat_count > ENTITY_SEAT_MAX_TOTAL - mset_pool.len() {
+                        return .Err(.TableOutOfBounds)
+                    }
+                    let start: u16 = if lnk.seat_count == 0u64 { 0u16 } else { mset_pool.len().to_u16() }
+                    let si: u64 = 0u64
+                    while si < lnk.seat_count {
+                        mset_pool.push(b.entity_seat_pool[lnk.first_seat + si])
+                        si += 1u64
+                    }
+                    let eflags: u8 = if lnk.no_sneak_dismount { ENTITY_SEAT_FLAG_NO_SNEAK_DISMOUNT } else { 0u8 }
+                    mset_entries.push(MsetBuildEntry {
+                        entity_idx: ei.to_u32()
+                        seat_start: start
+                        seat_count: lnk.seat_count.to_u8()
+                        flags: eflags
+                    })
+                }
+            }
+            ei += 1u64
+        }
+        if mset_entries.len() > 0u64 {
+            pad_8(mut out)
+            if out.len() > MCNT_U32_MAX_U64 {
+                return .Err(.TableOutOfBounds)
+            }
+            mset_off = out.len().to_u32()
+            out.push_u32_le(ENTITY_SEAT_MAGIC)
+            out.push_u32_le(mset_entries.len().to_u32())
+            out.push_u32_le(STRIDE_ENTITY_SEAT_ENTRY)
+            out.push_u32_le(mset_pool.len().to_u32())
+            let mi: u64 = 0u64
+            while mi < mset_entries.len() {
+                let me: MsetBuildEntry = mset_entries[mi]
+                out.push_u32_le(me.entity_idx)
+                out.push_u16_le(me.seat_start)
+                out.push_byte(me.seat_count)
+                out.push_byte(me.flags)
+                mi += 1u64
+            }
+            let pi: u64 = 0u64
+            while pi < mset_pool.len() {
+                let s: EntitySeat = mset_pool[pi]
+                out.push_u32_le(s.x.to_bits())
+                out.push_u32_le(s.y.to_bits())
+                out.push_u32_le(s.z.to_bits())
+                pi += 1u64
+            }
+        }
+    }
     let total: u64 = out.len()
 
     // 4. Patch MCNT v1 header (0x00..0x1F) and 16 directory entries (0x40..0x13F).
@@ -1834,6 +2008,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     if msh2_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_BLOCK_SHAPES_V2 }
     if mbsp_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_BLOCK_STATE_PROPS }
     if mblb_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_BLOCK_BASES }
+    if mset_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ENTITY_SEATS }
     out.put_u32_le(0u64, CONTENT_MAGIC)
     out.put_u32_le(4u64, CONTENT_VERSION)
     out.put_u32_le(8u64, header_flags)
@@ -1851,6 +2026,8 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             msh2_off
         } else if i == TBL_FLUID {
             mblb_off
+        } else if i == TBL_ENTITY {
+            mset_off
         } else if i == TBL_STATE_PROP {
             mbsp_off
         } else {
@@ -2050,6 +2227,16 @@ priv struct TrailingSpans {
     pub mblb_off: u64
     pub mblb_end: u64
     pub mblb: TableSpan
+    pub mset: MsetSpan
+}
+
+@derive(Copy, Eq)
+priv struct MsetSpan {
+    pub present: bool
+    pub off: u64
+    pub len: u64
+    pub entry_count: u64
+    pub seat_count: u64
 }
 
 priv fn is_minecraft_ns_id(full_id: [u8]) -> bool {
@@ -2186,6 +2373,41 @@ priv fn validate_mblb_header(raw: [u8], layout: DirLayout) -> Result<(u64, u64, 
     .Ok((ext_off, end_off, TableSpan { off: entries_off, count: entry_count, stride: s64 }))
 }
 
+priv fn validate_mset_header(raw: [u8], layout: DirLayout) -> Result<MsetSpan, ContentError> {
+    let ext_off: u64 = wire.get_u32_le(raw, MCNT_MSET_DIR_EXT_OFF).to_u64()
+    if ext_off < layout.max_end
+        || (ext_off & MCNT_ALIGN_MASK) != 0u64
+        || ext_off > layout.total
+        || ENTITY_SEAT_HEADER_BYTES > layout.total - ext_off
+    {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, ext_off) != ENTITY_SEAT_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let entry_count: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
+    let stride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
+    if stride != STRIDE_ENTITY_SEAT_ENTRY {
+        return .Err(.BadStride)
+    }
+    let seat_count: u64 = wire.get_u32_le(raw, ext_off + 12u64).to_u64()
+    if entry_count > layout.tab_cnt[TBL_ENTITY] || seat_count > ENTITY_SEAT_MAX_TOTAL {
+        return .Err(.TableOutOfBounds)
+    }
+    let body_bytes: u64 = entry_count * STRIDE_ENTITY_SEAT_ENTRY.to_u64() + seat_count * STRIDE_ENTITY_SEAT.to_u64()
+    let mset_len: u64 = ENTITY_SEAT_HEADER_BYTES + body_bytes
+    if mset_len > layout.total - ext_off {
+        return .Err(.TableOutOfBounds)
+    }
+    .Ok(MsetSpan {
+        present: true
+        off: ext_off
+        len: mset_len
+        entry_count: entry_count
+        seat_count: seat_count
+    })
+}
+
 priv fn ranges_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
     a0 < b1 && b0 < a1
 }
@@ -2195,6 +2417,7 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
     let has_msh2: bool = (layout.flags & CONTENT_FLAG_BLOCK_SHAPES_V2) != 0u32
     let has_mbsp: bool = (layout.flags & CONTENT_FLAG_BLOCK_STATE_PROPS) != 0u32
     let has_mblb: bool = (layout.flags & CONTENT_FLAG_BLOCK_BASES) != 0u32
+    let has_mset: bool = (layout.flags & CONTENT_FLAG_ENTITY_SEATS) != 0u32
     let mshp_off: u64 = 0u64
     let mshp_end: u64 = 0u64
     let mshp: TableSpan = empty_span()
@@ -2253,6 +2476,25 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
             return .Err(.TableOutOfBounds)
         }
     }
+    let mset: MsetSpan = MsetSpan { present: false, off: 0u64, len: 0u64, entry_count: 0u64, seat_count: 0u64 }
+    if has_mset {
+        mset = match validate_mset_header(raw, layout) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => value,
+        }
+        if has_mshp && ranges_overlap(mshp_off, mshp_end, mset.off, mset.off + mset.len) {
+            return .Err(.TableOutOfBounds)
+        }
+        if msh2.present && ranges_overlap(msh2.off, msh2.off + msh2.len, mset.off, mset.off + mset.len) {
+            return .Err(.TableOutOfBounds)
+        }
+        if mbsp.present && ranges_overlap(mbsp.off, mbsp.off + mbsp.len, mset.off, mset.off + mset.len) {
+            return .Err(.TableOutOfBounds)
+        }
+        if has_mblb && ranges_overlap(mblb_off, mblb_end, mset.off, mset.off + mset.len) {
+            return .Err(.TableOutOfBounds)
+        }
+    }
     .Ok(TrailingSpans {
         has_mshp: has_mshp
         mshp_off: mshp_off
@@ -2264,6 +2506,7 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
         mblb_off: mblb_off
         mblb_end: mblb_end
         mblb: mblb
+        mset: mset
     })
 }
 
@@ -2329,6 +2572,51 @@ priv fn validate_mbsp_body(
     .Ok(())
 }
 
+priv fn validate_mset_body(raw: [u8], span: MsetSpan, ent_count: u64) -> Result<(), ContentError> {
+    let entries_off: u64 = span.off + ENTITY_SEAT_HEADER_BYTES
+    let stride: u64 = STRIDE_ENTITY_SEAT_ENTRY.to_u64()
+    let prev_ent: u64 = 0u64
+    let next_seat: u64 = 0u64
+    let i: u64 = 0u64
+    while i < span.entry_count {
+        let rec: u64 = entries_off + i * stride
+        let cur_ent: u64 = wire.get_u32_le(raw, rec).to_u64()
+        if cur_ent >= ent_count || (i > 0u64 && cur_ent <= prev_ent) {
+            return .Err(.TableOutOfBounds)
+        }
+        let s_start: u64 = wire.get_u16_le(raw, rec + 4u64).to_u64()
+        let s_cnt: u64 = raw[rec + 6u64].to_u64()
+        let flags: u8 = raw[rec + 7u64]
+        if s_cnt > MAX_ENTITY_SEATS || (flags & (ENTITY_SEAT_FLAG_NO_SNEAK_DISMOUNT ^ 0xFFu8)) != 0u8 {
+            return .Err(.TableOutOfBounds)
+        }
+        let expected_start: u64 = if s_cnt == 0u64 { 0u64 } else { next_seat }
+        if s_start != expected_start || s_cnt > span.seat_count - next_seat {
+            return .Err(.TableOutOfBounds)
+        }
+        next_seat += s_cnt
+        prev_ent = cur_ent
+        i += 1u64
+    }
+    if next_seat != span.seat_count {
+        return .Err(.TableOutOfBounds)
+    }
+    let pool_off: u64 = entries_off + span.entry_count * stride
+    let seat_stride: u64 = STRIDE_ENTITY_SEAT.to_u64()
+    let si: u64 = 0u64
+    while si < span.seat_count {
+        let at: u64 = pool_off + si * seat_stride
+        let sx: f32 = f32.from_bits(wire.get_u32_le(raw, at))
+        let sy: f32 = f32.from_bits(wire.get_u32_le(raw, at + 4u64))
+        let sz: f32 = f32.from_bits(wire.get_u32_le(raw, at + 8u64))
+        if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) || !std.f32.is_finite(sz) {
+            return .Err(.TableOutOfBounds)
+        }
+        si += 1u64
+    }
+    .Ok(())
+}
+
 priv fn validate_trailing_bodies(raw: [u8], layout: DirLayout, tr: TrailingSpans) -> Result<(), ContentError> {
     if tr.has_mshp {
         match validate_mshp_indices(raw, tr.mshp, layout.blk_count) {
@@ -2350,6 +2638,12 @@ priv fn validate_trailing_bodies(raw: [u8], layout: DirLayout, tr: TrailingSpans
     }
     if tr.has_mblb {
         match validate_mblb_body(raw, layout, tr.mblb, tr.mbsp) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+    }
+    if tr.mset.present {
+        match validate_mset_body(raw, tr.mset, layout.tab_cnt[TBL_ENTITY]) {
             .Err { error } => return .Err(error),
             .Ok { value } => { let _ = value },
         }
@@ -2642,6 +2936,7 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         shapes: trailing.mshp
         prop_links: trailing.mbsp
         bases: trailing.mblb
+        entity_seats: trailing.mset
     }
 }
 
@@ -2725,6 +3020,41 @@ pub fn ContentPackView.block_base_count(v: ContentPackView) -> u32 {
 /// Returns how many block-to-state-property links the pack holds, out of `BLOCK_STATE_PROP_MAX_LINKS`.
 pub fn ContentPackView.state_prop_link_count(v: ContentPackView) -> u32 {
     v.prop_links.index_count.to_u32()
+}
+
+/// Returns the declared `EntitySeatSpan` for sorted `TBL_ENTITY` index `entity_idx` in `O(log N)`,
+/// or `.None` when the entity has no `MSET` entry.
+pub fn ContentPackView.entity_seats(v: ContentPackView, raw: [u8], entity_idx: u32) -> Option<EntitySeatSpan> {
+    if !v.entity_seats.present || raw.len() < v.total_bytes {
+        return .None
+    }
+    lookup_mset_entry(raw, v.entity_seats, entity_idx)
+}
+
+/// Decodes the `index`-th `EntitySeat` of `span` in `O(1)`, or `.None` when out of range.
+///
+/// `raw` must be the blob `v` was opened from.
+pub fn ContentPackView.entity_seat_at(
+    v: ContentPackView,
+    raw: [u8],
+    span: EntitySeatSpan,
+    index: u8,
+) -> Option<EntitySeat> {
+    if !v.entity_seats.present || raw.len() < v.total_bytes || index >= span.seat_count {
+        return .None
+    }
+    let idx: u64 = span.seat_start.to_u64() + index.to_u64()
+    if idx >= v.entity_seats.seat_count {
+        return .None
+    }
+    let pool_off: u64 = v.entity_seats.off + ENTITY_SEAT_HEADER_BYTES
+        + v.entity_seats.entry_count * STRIDE_ENTITY_SEAT_ENTRY.to_u64()
+    let at: u64 = pool_off + idx * STRIDE_ENTITY_SEAT.to_u64()
+    .Some(EntitySeat {
+        x: f32.from_bits(wire.get_u32_le(raw, at))
+        y: f32.from_bits(wire.get_u32_le(raw, at + 4u64))
+        z: f32.from_bits(wire.get_u32_le(raw, at + 8u64))
+    })
 }
 
 /// Decodes the `index`-th state property of `span` in `O(1)`, or `.None` when out of range.
@@ -3458,6 +3788,86 @@ pub fn find_chemical(raw: [u8], hash: u64) -> Option<ChemicalDef> {
         return .Some(decode_chemical(raw, sp.off + i.to_u64() * sp.stride))
     }
     .None
+}
+
+priv fn lookup_mset_entry(raw: [u8], span: MsetSpan, entity_idx: u32) -> Option<EntitySeatSpan> {
+    let entries_off: u64 = span.off + ENTITY_SEAT_HEADER_BYTES
+    let stride: u64 = STRIDE_ENTITY_SEAT_ENTRY.to_u64()
+    let lo: u64 = 0u64
+    let hi: u64 = span.entry_count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let rec: u64 = entries_off + mid * stride
+        let cur: u32 = wire.get_u32_le(raw, rec)
+        if cur < entity_idx {
+            lo = mid + 1u64
+        } else if cur > entity_idx {
+            hi = mid
+        } else {
+            return .Some(EntitySeatSpan {
+                seat_start: wire.get_u16_le(raw, rec + 4u64)
+                seat_count: raw[rec + 6u64]
+                no_sneak_dismount: (raw[rec + 7u64] & ENTITY_SEAT_FLAG_NO_SNEAK_DISMOUNT) != 0u8
+            })
+        }
+    }
+    .None
+}
+
+/// Copies up to `out.len()` declared `EntitySeat` offsets for `entity_hash` from `mcnt`'s optional
+/// trailing `MSET` table with zero heap allocations, returning `(count_written, no_sneak_dismount)`.
+///
+/// Returns `(0, false)` when the entity is absent, has no `MSET` entry, or `mcnt` is invalid.
+pub fn find_entity_seats(mcnt: [u8], entity_hash: u64, mut out: [EntitySeat]) -> (u32, bool) {
+    let layout: DirLayout = match validate_directory_layout(mcnt) {
+        .Err { .. } => return (0u32, false),
+        .Ok { value } => value,
+    }
+    let ent_cnt: u64 = layout.tab_cnt[TBL_ENTITY]
+    if ent_cnt == 0u64 {
+        return (0u32, false)
+    }
+    let ent_sp: TableSpan = TableSpan {
+        off: layout.tab_off[TBL_ENTITY]
+        count: ent_cnt
+        stride: layout.tab_stride[TBL_ENTITY]
+    }
+    let .Some(ent_idx) = lower_bound_hash(mcnt, ent_sp, entity_hash) else {
+        return (0u32, false)
+    }
+    let def: EntityDef = decode_entity(mcnt, ent_sp.off + ent_idx.to_u64() * ent_sp.stride)
+    let flag_no_sneak: bool = (def.flags & ENT_NO_SNEAK_DISMOUNT) != 0u32
+    if (layout.flags & CONTENT_FLAG_ENTITY_SEATS) == 0u32 {
+        return (0u32, flag_no_sneak)
+    }
+    let tr: TrailingSpans = match validate_trailing_headers(mcnt, layout) {
+        .Err { .. } => return (0u32, false),
+        .Ok { value } => value,
+    }
+    if !tr.mset.present {
+        return (0u32, flag_no_sneak)
+    }
+    match validate_mset_body(mcnt, tr.mset, ent_cnt) {
+        .Err { .. } => return (0u32, false),
+        .Ok { .. } => {},
+    }
+    let .Some(span) = lookup_mset_entry(mcnt, tr.mset, ent_idx) else {
+        return (0u32, flag_no_sneak)
+    }
+    let pool_off: u64 = tr.mset.off + ENTITY_SEAT_HEADER_BYTES
+        + tr.mset.entry_count * STRIDE_ENTITY_SEAT_ENTRY.to_u64()
+    let want: u64 = if span.seat_count.to_u64() < out.len() { span.seat_count.to_u64() } else { out.len() }
+    let i: u64 = 0u64
+    while i < want {
+        let at: u64 = pool_off + (span.seat_start.to_u64() + i) * STRIDE_ENTITY_SEAT.to_u64()
+        out[i] = EntitySeat {
+            x: f32.from_bits(wire.get_u32_le(mcnt, at))
+            y: f32.from_bits(wire.get_u32_le(mcnt, at + 4u64))
+            z: f32.from_bits(wire.get_u32_le(mcnt, at + 8u64))
+        }
+        i += 1u64
+    }
+    (want.to_u32(), flag_no_sneak || span.no_sneak_dismount)
 }
 
 /// Returns the `EntityDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.

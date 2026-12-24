@@ -256,6 +256,14 @@ pub struct EntityMirror {
     priv oversized_len: u64
     /// Monotonic global generation counter (never `0` once incremented).
     priv next_gen: u32
+    /// Ordered `(vehicle_id, passenger_id)` links mirrored from `MEM1` or queued locally.
+    priv passenger_links: Vec<PassengerLink>
+}
+
+@derive(Copy, Eq)
+priv struct PassengerLink {
+    pub vehicle_id: u64
+    pub passenger_id: u64
 }
 
 /// Creates an empty `EntityMirror` with default initial capacity (`256`).
@@ -283,6 +291,7 @@ pub fn EntityMirror.with_capacity(cap: u64) -> EntityMirror {
         oversized: Vec.with_capacity<u32>(8u64),
         oversized_len: 0u64,
         next_gen: 0u32,
+        passenger_links: Vec.new<PassengerLink>(),
     }
 }
 
@@ -695,6 +704,7 @@ pub fn remove_entity(mut em: EntityMirror, entity_id: u64) -> bool {
     }
     let di: u32 = em.id_table[ti].dense_idx
     entity_remove_dense(mut em, di)
+    remove_passenger_links_for(mut em, entity_id)
     true
 }
 
@@ -736,6 +746,126 @@ pub fn clear_entities_all(mut em: EntityMirror) {
     em.free_node_len = n
     em.oversized_len = 0u64
     em.count = 0u64
+    em.passenger_links.clear()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn remove_passenger_links_for(mut em: EntityMirror, entity_id: u64) {
+    let dst: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = em.passenger_links.len()
+    while i < n {
+        let lk: PassengerLink = em.passenger_links[i]
+        if lk.vehicle_id != entity_id && lk.passenger_id != entity_id {
+            if dst != i {
+                em.passenger_links[dst] = lk
+            }
+            dst += 1u64
+        }
+        i += 1u64
+    }
+    while em.passenger_links.len() > dst {
+        let _ = em.passenger_links.pop() catch { NotFound { .. } => PassengerLink { vehicle_id: 0u64, passenger_id: 0u64 } }
+    }
+}
+
+/// Records that `passenger_id` is riding `vehicle_id`, replacing any prior vehicle link for `passenger_id`.
+/// Ignores zero IDs and self-mounts.
+pub fn set_passenger_link(mut em: EntityMirror, vehicle_id: u64, passenger_id: u64) -> bool {
+    if vehicle_id == 0u64 || passenger_id == 0u64 || vehicle_id == passenger_id {
+        return false
+    }
+    let _rm: bool = remove_passenger_link(mut em, passenger_id)
+    if em.passenger_links.len() >= MAX_ENTITIES {
+        return false
+    }
+    em.passenger_links.push(PassengerLink { vehicle_id: vehicle_id, passenger_id: passenger_id })
+    true
+}
+
+/// Removes the active vehicle link for `passenger_id`, preserving passenger order.
+/// Returns `true` if `passenger_id` was riding a vehicle.
+@budget(max_heap_allocs: 0)
+pub fn remove_passenger_link(mut em: EntityMirror, passenger_id: u64) -> bool {
+    let dst: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = em.passenger_links.len()
+    let removed: bool = false
+    while i < n {
+        let lk: PassengerLink = em.passenger_links[i]
+        if lk.passenger_id == passenger_id {
+            removed = true
+        } else {
+            if dst != i {
+                em.passenger_links[dst] = lk
+            }
+            dst += 1u64
+        }
+        i += 1u64
+    }
+    while em.passenger_links.len() > dst {
+        let _ = em.passenger_links.pop() catch { NotFound { .. } => PassengerLink { vehicle_id: 0u64, passenger_id: 0u64 } }
+    }
+    removed
+}
+
+/// Copies up to `out.len()` passenger entity IDs currently riding `vehicle_id` in seat/link order,
+/// returning the number of IDs written.
+@budget(max_heap_allocs: 0)
+pub fn entity_passengers(em: EntityMirror, vehicle_id: u64, mut out: [u64]) -> u32 {
+    if vehicle_id == 0u64 || out.len() == 0u64 {
+        return 0u32
+    }
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = em.passenger_links.len()
+    while i < n && written < out.len() {
+        let lk: PassengerLink = em.passenger_links[i]
+        if lk.vehicle_id == vehicle_id {
+            out[written] = lk.passenger_id
+            written += 1u64
+        }
+        i += 1u64
+    }
+    written.to_u32()
+}
+
+/// Updates the mirrored position (shifting the bounding box by the same delta) and rotation of
+/// `entity_id` when present and all values are finite.
+pub fn set_entity_pose(
+    mut em: EntityMirror,
+    entity_id: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    if entity_id == 0u64
+        || !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z)
+        || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch)
+    {
+        return false
+    }
+    let .Some(cur) = get_entity(em, entity_id) else {
+        return false
+    }
+    let dx: f64 = x - cur.x
+    let dy: f64 = y - cur.y
+    let dz: f64 = z - cur.z
+    let next: MirroredEntity = cur
+    next.x = x
+    next.y = y
+    next.z = z
+    next.bb_min_x = cur.bb_min_x + dx
+    next.bb_min_y = cur.bb_min_y + dy
+    next.bb_min_z = cur.bb_min_z + dz
+    next.bb_max_x = cur.bb_max_x + dx
+    next.bb_max_y = cur.bb_max_y + dy
+    next.bb_max_z = cur.bb_max_z + dz
+    next.yaw = yaw
+    next.pitch = pitch
+    upsert_entity(mut em, next)
 }
 
 /// Returns the `MirroredEntity` for `entity_id`, or `.None` if absent.
@@ -960,6 +1090,13 @@ pub const MEM1_FLAG_BEGIN_TICK_CLEAR: u16 = 1u16 << 0u16
 /// `MEM1` header flag bit 1: remove mirrored players absent from this batch's player list.
 pub const MEM1_FLAG_COMMIT_PLAYERS: u16 = 1u16 << 1u16
 
+/// `MEM1` header flag bit 2: trailing passenger-link section (`link_count: u32` + `link_count * 16 B`
+/// of `(vehicle_id: u64, passenger_id: u64)`) follows the entity records.
+pub const MEM1_FLAG_HAS_PASSENGERS: u16 = 1u16 << 2u16
+
+/// Fixed little-endian byte size of one trailing `MEM1` passenger-link record (`16` bytes).
+pub const MEM1_PASSENGER_LINK_BYTES: u64 = 16u64
+
 /// Fixed little-endian byte size of a `MEM1` batch header (`16` bytes).
 ///
 /// Layout: `magic: u32 @ 0`, `flags: u16 @ 4`, `player_count: u16 @ 6`,
@@ -1112,8 +1249,21 @@ pub fn decode_entity_mirror_batch(
     if pc > MAX_PLAYERS || ec > MAX_ENTITIES {
         return .None
     }
-    let expected: u64 = MEM1_HEADER_BYTES + pc * MEM1_PLAYER_BYTES + ec * MEM1_ENTITY_BYTES
-    if raw.len() != expected {
+    let base_len: u64 = MEM1_HEADER_BYTES + pc * MEM1_PLAYER_BYTES + ec * MEM1_ENTITY_BYTES
+    let has_passengers: bool = (flags & MEM1_FLAG_HAS_PASSENGERS) != 0u16
+    let link_count: u64 = 0u64
+    if has_passengers {
+        if raw.len() < base_len + 4u64 {
+            return .None
+        }
+        link_count = wire.get_u32_le(raw, base_len).to_u64()
+        if link_count > MAX_ENTITIES {
+            return .None
+        }
+        if raw.len() - (base_len + 4u64) != link_count * MEM1_PASSENGER_LINK_BYTES {
+            return .None
+        }
+    } else if raw.len() != base_len {
         return .None
     }
     if (flags & MEM1_FLAG_BEGIN_TICK_CLEAR) != 0u16 {
@@ -1135,7 +1285,9 @@ pub fn decode_entity_mirror_batch(
         let dim: i32 = wire.get_i32_le(raw, cur + 56u64)
         let selected_slot: u8 = raw[cur + 60u64]
         let game_mode: u8 = raw[cur + 61u64]
+        let input_bits: u8 = raw[cur + 62u64] & RIDER_INPUT_MASK
         if upsert_player_pose(mut pm, eid, uuid_hi, uuid_lo, x, y, z, yaw, pitch, dim, selected_slot, game_mode) {
+            let _ib: bool = set_player_input_bits(mut pm, eid, input_bits)
             if seen_count < MAX_PLAYERS {
                 seen_players[seen_count] = eid
                 seen_count += 1u64
@@ -1192,6 +1344,17 @@ pub fn decode_entity_mirror_batch(
         let _up: bool = upsert_entity(mut em, ent)
         cur += MEM1_ENTITY_BYTES
         ki += 1u64
+    }
+    if has_passengers {
+        let lcur: u64 = base_len + 4u64
+        let li: u64 = 0u64
+        while li < link_count {
+            let vid: u64 = wire.get_u64_le(raw, lcur)
+            let pid: u64 = wire.get_u64_le(raw, lcur + 8u64)
+            let _lk: bool = set_passenger_link(mut em, vid, pid)
+            lcur += MEM1_PASSENGER_LINK_BYTES
+            li += 1u64
+        }
     }
     .Some(EntityMirrorBatchHeader { flags, player_count, entity_count, tick })
 }

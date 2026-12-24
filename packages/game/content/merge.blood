@@ -112,7 +112,19 @@ priv fn copy_record(
     } else if table == TBL_CHEMICAL {
         b.add_chemical(ns, path, decode_chemical(raw, at))
     } else if table == TBL_ENTITY {
+        let seq: u64 = b.entities.len()
         b.add_entity(ns, path, decode_entity(raw, at))
+        if view.entity_seats(raw, idx) is .Some(span) {
+            let seats: Vec<EntitySeat> = Vec.with_capacity<EntitySeat>(span.seat_count.to_u64())
+            let si: u8 = 0u8
+            while si < span.seat_count {
+                if view.entity_seat_at(raw, span, si) is .Some(seat) {
+                    seats.push(seat)
+                }
+                si += 1u8
+            }
+            stage_entity_seats(mut b, seq, seats.view_of(), span.no_sneak_dismount)
+        }
     } else if table == TBL_ENCHANTMENT {
         b.add_enchantment(ns, path, decode_enchantment(raw, at))
     } else if table == TBL_EFFECT {

@@ -1813,8 +1813,13 @@ priv fn rt_event_from_frame(
             ctx.player_id = (actor & 0xFFFF_FFFFu64).to_u32()
         }
         let mb_hash: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_HASH)
-        if hook_bit == wire.HOOK_ITEM_ACTION && mb_hash != 0u64 {
-            ctx.item_hash = mb_hash
+        if hook_bit == wire.HOOK_ITEM_ACTION {
+            if (ctx.flags & marrow.EV_FLAG_ENTITY_INTERACT) != 0u32 {
+                ctx.block_hash = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_TARGET)
+                ctx.item_hash = mb_hash
+            } else if mb_hash != 0u64 {
+                ctx.item_hash = mb_hash
+            }
         }
         if hook_bit == wire.HOOK_COMBAT_DAMAGE {
             let dmg: f32 = wire.get_f32_le(frame_bytes, wire.HF_COMBAT_LOOT_IN_AMT)

@@ -2712,6 +2712,40 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         (wire.get_i32_le(out, 0u64), f32.from_bits(wire.get_u32_le(out, 4u64)), wire.get_i32_le(out, 8u64))
     }
+    fn entity_passengers(vehicle: ai.EntityId, mut out: [ai.EntityId]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || out.len() == 0u64 {
+            return 0u32
+        }
+        let max_out: u64 = bmod_clamp_items(out.len(), 4u64, 8u64)
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, vehicle.bits)
+        wire.put_u32_le(mut req, 8u64, max_out.to_u32())
+        let need: u64 = 4u64 + max_out * 8u64
+        if max_out <= 32u64 {
+            let resp: [u8; 260] = [0u8; 260]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_PASSENGERS, req, mut resp[0u64..need]) else {
+                return 0u32
+            }
+            return bmod_decode_entity_list_slice(resp[0u64..n], max_out, mut out)
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_PASSENGERS, req, mut resp.view_of_mut()) else {
+            return 0u32
+        }
+        bmod_decode_entity_list_slice(resp.view_of()[0u64..n], max_out, mut out)
+    }
+    fn rider_input(rider: ai.EntityId) -> RiderInput {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return rider_input_empty()
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, rider.bits)
+        let out: [u8; 4] = [0u8; 4]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_RIDER_INPUT, req, mut out) else {
+            return rider_input_empty()
+        }
+        decode_rider_input(out[0u64..n]) ?? rider_input_empty()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3179,6 +3213,37 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_i32_le(mut req, 12u64, z)
         req[16u64] = power
         bmod_call_void(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_REDSTONE_SET, req)
+    }
+    fn entity_mount(rider: ai.EntityId, vehicle: ai.EntityId, seat: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return false
+        }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut req, 0u64, rider.bits)
+        wire.put_u64_le(mut req, 8u64, vehicle.bits)
+        wire.put_u32_le(mut req, 16u64, seat)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_MOUNT, req)
+    }
+    fn entity_dismount(rider: ai.EntityId) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, rider.bits)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_DISMOUNT, req)
+    }
+    fn entity_set_pose(entity: ai.EntityId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return false
+        }
+        let req: [u8; 40] = [0u8; 40]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u64_le(mut req, 8u64, x.to_bits())
+        wire.put_u64_le(mut req, 16u64, y.to_bits())
+        wire.put_u64_le(mut req, 24u64, z.to_bits())
+        wire.put_u32_le(mut req, 32u64, yaw.to_bits())
+        wire.put_u32_le(mut req, 36u64, pitch.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_POSE, req)
     }
 }
 

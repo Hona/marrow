@@ -455,6 +455,23 @@ priv fn empty_player_id_slot() -> PlayerIdSlot {
     }
 }
 
+/// Packed `MEM1` rider-input bit 0: forward held.
+pub const RIDER_INPUT_FORWARD: u8 = 1u8 << 0u8
+/// Packed `MEM1` rider-input bit 1: backward held.
+pub const RIDER_INPUT_BACKWARD: u8 = 1u8 << 1u8
+/// Packed `MEM1` rider-input bit 2: left strafe held.
+pub const RIDER_INPUT_LEFT: u8 = 1u8 << 2u8
+/// Packed `MEM1` rider-input bit 3: right strafe held.
+pub const RIDER_INPUT_RIGHT: u8 = 1u8 << 3u8
+/// Packed `MEM1` rider-input bit 4: jump held.
+pub const RIDER_INPUT_JUMP: u8 = 1u8 << 4u8
+/// Packed `MEM1` rider-input bit 5: sneak/shift held.
+pub const RIDER_INPUT_SNEAK: u8 = 1u8 << 5u8
+/// Packed `MEM1` rider-input bit 6: sprint held.
+pub const RIDER_INPUT_SPRINT: u8 = 1u8 << 6u8
+/// Bitmask of all valid packed `MEM1` rider-input bits (`0x7F`).
+pub const RIDER_INPUT_MASK: u8 = 0x7Fu8
+
 /// Pre-allocated per-`entity_id` player mirror supporting up to `MAX_PLAYERS = 256` players.
 ///
 /// Every lookup, upsert, removal, slot edit, and LE snapshot decode runs in O(1)
@@ -462,6 +479,8 @@ priv fn empty_player_id_slot() -> PlayerIdSlot {
 pub struct PlayerMirror {
     /// Pre-allocated dense storage of length `MAX_PLAYERS` (`256`); live entries are `0..count`.
     priv players: Vec<MirroredPlayer>
+    /// Parallel packed `RIDER_INPUT_*` bitmasks sampled from `ServerPlayer.getLastClientInput()`.
+    priv input_bits: Vec<u8>
     /// Number of currently mirrored players (`0..=256`).
     priv count: u64
     /// Fixed 512-slot open-addressed index table (`entity_id -> dense_idx`).
@@ -472,6 +491,7 @@ pub struct PlayerMirror {
 pub fn PlayerMirror.new() -> PlayerMirror {
     PlayerMirror {
         players: Vec.filled<MirroredPlayer>(MAX_PLAYERS, mirrored_player_empty()),
+        input_bits: Vec.filled<u8>(MAX_PLAYERS, 0u8),
         count: 0u64,
         table: Vec.filled<PlayerIdSlot>(PM_TABLE_CAP, empty_player_id_slot()),
     }
@@ -531,6 +551,7 @@ priv fn player_obtain_dense(mut pm: PlayerMirror, entity_id: u64) -> Option<(u64
         return .None
     }
     let du: u64 = pm.count
+    pm.input_bits[du] = 0u8
     pm.count += 1u64
     let idx: u64 = wm_hash_u64(entity_id) & PM_TABLE_MASK
     while pm.table[idx].occupied != 0u8 {
@@ -582,11 +603,13 @@ priv fn player_remove_dense(mut pm: PlayerMirror, du: u64) {
     if du != last_u {
         let moved: MirroredPlayer = pm.players[last_u]
         pm.players[du] = moved
+        pm.input_bits[du] = pm.input_bits[last_u]
         if player_find_table(pm, moved.entity_id) is .Some(mti) {
             pm.table[mti].dense_idx = du.to_u16()
         }
     }
     pm.players[last_u] = mirrored_player_empty()
+    pm.input_bits[last_u] = 0u8
 }
 
 /// Removes the player with `entity_id`. Returns `true` if the player was present.
@@ -626,6 +649,7 @@ pub fn clear_players_all(mut pm: PlayerMirror) {
     let p: u64 = 0u64
     while p < pm.count {
         pm.players[p] = mirrored_player_empty()
+        pm.input_bits[p] = 0u8
         p += 1u64
     }
     pm.count = 0u64
@@ -653,6 +677,26 @@ pub fn get_player(pm: PlayerMirror, entity_id: u64) -> Option<MirroredPlayer> {
         return .None
     }
     .Some(pm.players[pm.table[ti].dense_idx.to_u64()])
+}
+
+/// Updates the packed `RIDER_INPUT_*` bitmask for mirrored player `entity_id`.
+/// Returns `true` if the player is present.
+@budget(max_heap_allocs: 0)
+pub fn set_player_input_bits(mut pm: PlayerMirror, entity_id: u64, bits: u8) -> bool {
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return false
+    }
+    pm.input_bits[pm.table[ti].dense_idx.to_u64()] = bits & RIDER_INPUT_MASK
+    true
+}
+
+/// Returns the packed `RIDER_INPUT_*` bitmask for mirrored player `entity_id`, or `0` if absent.
+@budget(max_heap_allocs: 0)
+pub fn get_player_input_bits(pm: PlayerMirror, entity_id: u64) -> u8 {
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return 0u8
+    }
+    pm.input_bits[pm.table[ti].dense_idx.to_u64()]
 }
 
 /// Returns slot `slot` (`0..=40` inventory, `41` carried) for `entity_id`, or `.None` if absent/out of range.

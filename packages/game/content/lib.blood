@@ -79,6 +79,34 @@ pub const BLOCK_BASE_HEADER_BYTES: u64 = 16u64
 /// Fixed byte stride of one sparse `MBLB` block-base record (`16` bytes: `block_idx`, `kind`, `flags`, `reserved`, `of_off`, `of_len`).
 pub const STRIDE_BLOCK_BASE: u32 = 16u32
 
+/// Header flag bit indicating an optional trailing `MSET` entity seat table is present.
+///
+/// When set, the reserved `u32` at byte offset `0x8C` (`TBL_ENTITY` directory entry `+12`)
+/// holds the 8-byte-aligned byte offset of the `MSET` CSR table within `total_bytes`.
+/// When clear, no `MSET` bytes are emitted and entities have no declared seats.
+pub const CONTENT_FLAG_ENTITY_SEATS: u32 = 1u32 << 5u32
+
+/// Little-endian 4-byte magic word (`"MSET"`, `0x5445534D`) starting the optional entity seat table.
+pub const ENTITY_SEAT_MAGIC: u32 = 0x5445534Du32
+
+/// Fixed header size in bytes of the optional trailing `MSET` entity seat table (`16` bytes).
+pub const ENTITY_SEAT_HEADER_BYTES: u64 = 16u64
+
+/// Fixed byte stride of one sparse `MSET` entity entry (`8` bytes: `entity_idx`, `seat_start`, `seat_count`, `flags`).
+pub const STRIDE_ENTITY_SEAT_ENTRY: u32 = 8u32
+
+/// Fixed byte stride of one serialized `MSET` seat offset (`12` bytes: `x: f32`, `y: f32`, `z: f32`).
+pub const STRIDE_ENTITY_SEAT: u32 = 12u32
+
+/// `MSET` per-entity flag bit 0: sneaking does not dismount seated players.
+pub const ENTITY_SEAT_FLAG_NO_SNEAK_DISMOUNT: u8 = 1u8
+
+/// Maximum number of passenger seats one `EntityDef` may declare (`16`).
+pub const MAX_ENTITY_SEATS: u64 = 16u64
+
+/// Most total seat offsets one `MSET` table can hold, because `seat_start` is a `u16`.
+pub const ENTITY_SEAT_MAX_TOTAL: u64 = 65535u64
+
 /// Total number of fixed-stride definition tables in an `MCNT` v1 blob.
 pub const TABLE_COUNT: u64 = 16u64
 

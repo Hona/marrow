@@ -5508,6 +5508,35 @@ priv fn svc_dispatch_world_read(
         wire.put_u32_le(mut out_buf, 4u64, prog.to_bits())
         wire.put_i32_le(mut out_buf, 8u64, tot)
         svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_WR_ENTITY_PASSENGERS {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let vehicle: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let hard: u64 = (marrow.BMOD_MAX_RESP_BYTES - 4u64) / 8u64
+        let req_cap: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        if req_cap <= 32u64 {
+            let tmp: [ai.EntityId; 32] = [ai.ENTITY_NULL; 32]
+            let n_u32: u32 = provide { RuntimeWorldRead(bh) } {
+                marrow.WorldRead.entity_passengers(vehicle, mut tmp[0u64..req_cap])
+            }
+            return svc_reply_entity_id_slice(out_ptr, out_cap, tmp, n_u32.to_u64())
+        }
+        let tmp: Vec<ai.EntityId> = Vec.filled<ai.EntityId>(req_cap, ai.ENTITY_NULL)
+        let n_u32: u32 = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.entity_passengers(vehicle, mut tmp.view_of_mut())
+        }
+        svc_reply_entity_id_slice(out_ptr, out_cap, tmp.view_of(), n_u32.to_u64())
+    } else if op == marrow.OP_WR_RIDER_INPUT {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.RIDER_INPUT_WIRE_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let rider: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let ri: marrow.RiderInput = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.rider_input(rider)
+        }
+        let out_buf: [u8; 4] = [0u8; 4]
+        let _ok: bool = marrow.encode_rider_input(mut out_buf, ri)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -6037,6 +6066,42 @@ priv fn svc_dispatch_world_write(
             )
         }
         abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_WW_ENTITY_MOUNT {
+        if in_bytes.len() != 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let rider: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let vehicle: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 8u64) }
+        let seat: u32 = wire.get_u32_le(in_bytes, 16u64)
+        let ok: bool = provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.entity_mount(rider, vehicle, seat)
+        }
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_ENTITY_DISMOUNT {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let rider: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let ok: bool = provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.entity_dismount(rider)
+        }
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_ENTITY_SET_POSE {
+        if in_bytes.len() != 40u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let entity: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let x: f64 = f64.from_bits(wire.get_u64_le(in_bytes, 8u64))
+        let y: f64 = f64.from_bits(wire.get_u64_le(in_bytes, 16u64))
+        let z: f64 = f64.from_bits(wire.get_u64_le(in_bytes, 24u64))
+        let yaw: f32 = f32.from_bits(wire.get_u32_le(in_bytes, 32u64))
+        let pitch: f32 = f32.from_bits(wire.get_u32_le(in_bytes, 36u64))
+        if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z)
+            || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch)
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.entity_set_pose(entity, x, y, z, yaw, pitch)
+        }
+        svc_reply_bool(out_ptr, out_cap, ok)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

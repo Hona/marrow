@@ -285,6 +285,21 @@ pub struct EventContext {
     pub item_hash: u64
 }
 
+/// `EventContext.flags` bit 5: active `HOOK_ITEM_ACTION` was triggered by a player using (right-clicking)
+/// a mod entity; `event_target_entity(ev)` returns the target `ai.EntityId` and `block_state_id` holds
+/// the entity's zero-based `MCNT` `def_id`.
+pub const EV_FLAG_ENTITY_INTERACT: u32 = 1u32 << 5u32
+
+/// Returns the target `ai.EntityId` when `ev` is an entity-interact `HOOK_ITEM_ACTION`
+/// (`(ev.flags & EV_FLAG_ENTITY_INTERACT) != 0`), or `ai.ENTITY_NULL` otherwise.
+pub fn event_target_entity(ev: EventContext) -> ai.EntityId {
+    if (ev.flags & EV_FLAG_ENTITY_INTERACT) != 0u32 {
+        ai.EntityId { bits: ev.block_hash }
+    } else {
+        ai.ENTITY_NULL
+    }
+}
+
 /// Returns a zeroed `EventContext` representing no active hook event.
 pub fn event_context_empty() -> EventContext {
     EventContext {
@@ -929,6 +944,44 @@ pub shareable service WorldRead {
     fn player_uuid(_player_id: u32) -> Option<(u64, u64)>
     /// Returns `(xp_level, xp_progress, xp_total)` for `player_id` (zeros when absent).
     fn player_xp(_player_id: u32) -> (i32, f32, i32)
+    /// Copies up to `out.len()` passenger entity IDs currently riding `vehicle` in seat order
+    /// and returns the number of IDs written.
+    fn entity_passengers(vehicle: ai.EntityId, mut out: [ai.EntityId]) -> u32
+    /// Returns the latest server-sampled movement input for `rider` (`ServerPlayer.getLastClientInput()`),
+    /// or `rider_input_empty()` when `rider` is absent or not a player.
+    fn rider_input(rider: ai.EntityId) -> RiderInput
+}
+
+/// Maximum number of passenger seats a mod entity may declare (`16`, matching `content.MAX_ENTITY_SEATS`).
+pub const MAX_ENTITY_SEATS: u32 = 16u32
+
+/// Fixed little-endian vtable wire size of a serialized `RiderInput` (`4` bytes).
+pub const RIDER_INPUT_WIRE_BYTES: u64 = 4u64
+
+/// Server-sampled movement input for a riding player (`ServerPlayer.getLastClientInput()`).
+@derive(Copy, Eq)
+pub struct RiderInput {
+    /// Forward/backward axis: `1` forward, `-1` backward, `0` neutral.
+    pub forward: i8
+    /// Left/right strafe axis: `1` left, `-1` right, `0` neutral.
+    pub strafe: i8
+    /// `true` while the rider holds jump.
+    pub jump: bool
+    /// `true` while the rider holds sneak/shift.
+    pub sneak: bool
+    /// `true` while the rider holds sprint.
+    pub sprint: bool
+}
+
+/// Returns a neutral `RiderInput` with zeroed axes and all buttons released.
+pub fn rider_input_empty() -> RiderInput {
+    RiderInput {
+        forward: 0i8
+        strafe: 0i8
+        jump: false
+        sneak: false
+        sprint: false
+    }
 }
 
 /// Maximum valid player hotbar slot index (`8`, for slots `0..=8`).
@@ -1124,6 +1177,15 @@ pub shareable service WorldWrite {
     fn entity_despawn(_id: ai.EntityId) -> bool
     /// Sets the emitted redstone signal level (`0..=15`, clamped) at `(dim, x, y, z)`.
     fn redstone_set(_dim: i32, _x: i32, _y: i32, _z: i32, _power: u8)
+    /// Mounts `rider` onto `vehicle` at zero-based `seat` (`0..MAX_ENTITY_SEATS`).
+    /// Returns `false` on null IDs, self-mount, or out-of-range/occupied seat.
+    fn entity_mount(rider: ai.EntityId, vehicle: ai.EntityId, seat: u32) -> bool
+    /// Dismounts `rider` from its current vehicle (even when the vehicle sets `no_sneak_dismount`).
+    /// Returns `true` when accepted or `false` on a null ID or when not riding.
+    fn entity_dismount(rider: ai.EntityId) -> bool
+    /// Updates `entity`'s world position and rotation `(yaw, pitch)` together on the server so
+    /// clients interpolate smoothly. Rejects non-finite values (`SVC_ERR_BAD_ARG` across the vtable).
+    fn entity_set_pose(entity: ai.EntityId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

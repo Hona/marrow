@@ -49,10 +49,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (13 services, 169 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (13 services, 174 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(13u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(169u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(174u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 17u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK" })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT" })
@@ -167,7 +167,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 22u32, name: "OP_GPU_DECAL_DRAW" })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 23u32, name: "OP_GPU_LIGHT_EMIT" })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 24u32, name: "OP_GPU_POST_PASS" })
-    svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 18u32 })
+    svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 20u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 1u32, name: "OP_WR_GET_BLOCK" })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 2u32, name: "OP_WR_IS_LOADED" })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 3u32, name: "OP_WR_RAYCAST" })
@@ -186,7 +186,9 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 16u32, name: "OP_WR_PLAYER_POSE" })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 17u32, name: "OP_WR_PLAYER_UUID" })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 18u32, name: "OP_WR_PLAYER_XP" })
-    svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 27u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 19u32, name: "OP_WR_ENTITY_PASSENGERS" })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 20u32, name: "OP_WR_RIDER_INPUT" })
+    svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 30u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 1u32, name: "OP_WW_SET_BLOCK" })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 2u32, name: "OP_WW_FILL_BOX" })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 3u32, name: "OP_WW_SPAWN_ENTITY" })
@@ -214,6 +216,9 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 25u32, name: "OP_WW_PLAYER_SET_MOVE" })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 26u32, name: "OP_WW_ENTITY_DESPAWN" })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 27u32, name: "OP_WW_REDSTONE_SET" })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 28u32, name: "OP_WW_ENTITY_MOUNT" })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 29u32, name: "OP_WW_ENTITY_DISMOUNT" })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 30u32, name: "OP_WW_ENTITY_SET_POSE" })
     svcs.push(SdkServiceSpec { id: 9u32, name: "Save", side: .Common, cap_bit: 1u64 << 9u64, op_count: 5u32 })
     ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 1u32, name: "OP_SAVE_SAVE_BLOB" })
     ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 2u32, name: "OP_SAVE_LOAD_BLOB" })
@@ -491,7 +496,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 13u64
-    assert validate_sdk_schema(schema) == .Ok(169u32)
+    assert validate_sdk_schema(schema) == .Ok(174u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -507,8 +512,13 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_INPUT_WRITE_TURN_VIEW: u32 = 0x0B03u32")
     assert emitted.contains("pub const OP_MW_MENU_CLICK: u32 = 0x0C01u32")
     assert emitted.contains("pub const OP_MW_MENU_PLACE_RECIPE: u32 = 0x0C03u32")
+    assert emitted.contains("pub const OP_WR_ENTITY_PASSENGERS: u32 = 0x0713u32")
+    assert emitted.contains("pub const OP_WR_RIDER_INPUT: u32 = 0x0714u32")
+    assert emitted.contains("pub const OP_WW_ENTITY_MOUNT: u32 = 0x081Cu32")
+    assert emitted.contains("pub const OP_WW_ENTITY_DISMOUNT: u32 = 0x081Du32")
+    assert emitted.contains("pub const OP_WW_ENTITY_SET_POSE: u32 = 0x081Eu32")
     assert emitted.contains("pub const OP_MW_MENU_SELECT_TRADE: u32 = 0x0C04u32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 169u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 174u32")
     assert emitted.contains("pub const OP_GPU_POST_PASS: u32 = 0x0618u32")
     assert emitted.contains("pub const SDK_SCHEMA_HASH: u64 = 0x")
     assert emitted.contains("pub const SDK_SERVICE_COUNT: u32 = 13u32")
@@ -524,14 +534,17 @@ test "sdk_schema_hash_prefix accepts additive prefixes and rejects newer or muta
         si += 1u64
     }
     assert sdk_schema_hash_prefix(schema, full.view_of()) == .Some(sdk_schema_hash(schema))
-    // Historical 153-op (v0.3.3), 160-op (#130), and 167-op (#139) prefixes match their exact prior hashes.
+    // Historical 153-op (v0.3.3), 160-op (#130), 167-op (#139), and 169-op (#146/#148) prefixes match their exact prior hashes.
     let p153: [u32; 11] = [17u32, 8u32, 3u32, 4u32, 4u32, 38u32, 24u32, 18u32, 27u32, 5u32, 5u32]
     let p160: [u32; 12] = [17u32, 12u32, 3u32, 4u32, 4u32, 38u32, 24u32, 18u32, 27u32, 5u32, 5u32, 3u32]
     let p167: [u32; 13] = [17u32, 12u32, 3u32, 4u32, 4u32, 42u32, 24u32, 18u32, 27u32, 5u32, 5u32, 3u32, 3u32]
+    let p169: [u32; 13] = [17u32, 12u32, 3u32, 4u32, 4u32, 43u32, 24u32, 18u32, 27u32, 5u32, 5u32, 3u32, 4u32]
     assert sdk_schema_hash_prefix(schema, p153) == .Some(0x8609_CD48_96C8_48AFu64)
     assert sdk_schema_hash_prefix(schema, p160) == .Some(0xCB01_C6DB_2DD7_8A1Cu64)
     assert sdk_schema_hash_prefix(schema, p167) == .Some(0x13E4_72F0_4371_61D7u64)
+    assert sdk_schema_hash_prefix(schema, p169) == .Some(0xADA5_1886_094E_9D5Du64)
     assert sdk_schema_is_compat_prefix_63(schema, p153, 0x8609_CD48_96C8_48AFu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
+    assert sdk_schema_is_compat_prefix_63(schema, p169, 0xADA5_1886_094E_9D5Du64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     let newer_op: Vec<u32> = full.clone()
     newer_op[5u64] = newer_op[5u64] + 1u32
     let newer_svc: Vec<u32> = full.clone()

@@ -3530,6 +3530,31 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             (st.players[i].xp_level, st.players[i].xp_progress, st.players[i].xp_total)
         })
     }
+    fn entity_passengers(vehicle: ai.EntityId, mut out: [ai.EntityId]) -> u32 {
+        if vehicle.bits == 0u64 || out.len() == 0u64 {
+            return 0u32
+        }
+        let (tmp, n): ([ai.EntityId; 16], u32) = std.sync.Shared.with_mutex<SimState, ([ai.EntityId; 16], u32)>(
+            s,
+            |mut st: SimState| -> ([ai.EntityId; 16], u32) {
+                let buf: [ai.EntityId; 16] = [ai.ENTITY_NULL; 16]
+                let cnt: u32 = sim_entity_passengers_locked(st, vehicle, mut buf)
+                (buf, cnt)
+            },
+        )
+        let want: u64 = if n.to_u64() < out.len() { n.to_u64() } else { out.len() }
+        let i: u64 = 0u64
+        while i < want {
+            out[i] = tmp[i]
+            i += 1u64
+        }
+        want.to_u32()
+    }
+    fn rider_input(rider: ai.EntityId) -> RiderInput {
+        std.sync.Shared.with_mutex<SimState, RiderInput>(s, |mut st: SimState| -> RiderInput {
+            sim_rider_input_locked(st, rider)
+        })
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -4151,7 +4176,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn entity_despawn(id: ai.EntityId) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            ai.EntityWorld.despawn(mut st.entities, id)
+            let ok: bool = ai.EntityWorld.despawn(mut st.entities, id)
+            if ok {
+                sim_remove_ride_links_for_locked(mut st, id)
+            }
+            ok
         })
     }
     fn redstone_set(dim: i32, x: i32, y: i32, z: i32, power: u8) {
@@ -4164,6 +4193,21 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             } else {
                 st.dims[di].redstone.insert(key, p)
             }
+        })
+    }
+    fn entity_mount(rider: ai.EntityId, vehicle: ai.EntityId, seat: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_entity_mount_locked(mut st, rider, vehicle, seat)
+        })
+    }
+    fn entity_dismount(rider: ai.EntityId) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_entity_dismount_locked(mut st, rider)
+        })
+    }
+    fn entity_set_pose(entity: ai.EntityId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_entity_set_pose_locked(mut st, entity, x, y, z, yaw, pitch)
         })
     }
 
@@ -4922,5 +4966,44 @@ pub fn sim_action_clicks(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
 pub fn sim_pending_turn(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> (f32, f32) {
     std.sync.Shared.with_mutex<SimState, (f32, f32)>(s, |mut st: SimState| -> (f32, f32) {
         (st.pending_turn_yaw, st.pending_turn_pitch)
+    })
+}
+/// Encodes a `RiderInput` into `RIDER_INPUT_WIRE_BYTES` (`4`) little-endian bytes.
+/// Returns `false` when `dst` is shorter than `4` bytes.
+@budget(max_heap_allocs: 0)
+pub fn encode_rider_input(mut dst: [u8], input: RiderInput) -> bool {
+    if dst.len() < RIDER_INPUT_WIRE_BYTES {
+        return false
+    }
+    let fwd: u8 = if input.forward > 0i8 { 1u8 } else if input.forward < 0i8 { 0xFFu8 } else { 0u8 }
+    let strf: u8 = if input.strafe > 0i8 { 1u8 } else if input.strafe < 0i8 { 0xFFu8 } else { 0u8 }
+    let flags: u8 = (if input.jump { 1u8 } else { 0u8 })
+        | (if input.sneak { 2u8 } else { 0u8 })
+        | (if input.sprint { 4u8 } else { 0u8 })
+    dst[0u64] = fwd
+    dst[1u64] = strf
+    dst[2u64] = flags
+    dst[3u64] = 0u8
+    true
+}
+
+/// Decodes a `RiderInput` from `RIDER_INPUT_WIRE_BYTES` (`4`) little-endian bytes,
+/// returning `.None` when `src` is too short.
+@budget(max_heap_allocs: 0)
+pub fn decode_rider_input(src: [u8]) -> Option<RiderInput> {
+    if src.len() < RIDER_INPUT_WIRE_BYTES {
+        return .None
+    }
+    let fb: u8 = src[0u64]
+    let sb: u8 = src[1u64]
+    let fwd: i8 = if fb == 1u8 { 1i8 } else if fb == 0xFFu8 { -1i8 } else { 0i8 }
+    let strf: i8 = if sb == 1u8 { 1i8 } else if sb == 0xFFu8 { -1i8 } else { 0i8 }
+    let flags: u8 = src[2u64]
+    .Some(RiderInput {
+        forward: fwd
+        strafe: strf
+        jump: (flags & 1u8) != 0u8
+        sneak: (flags & 2u8) != 0u8
+        sprint: (flags & 4u8) != 0u8
     })
 }

@@ -111,6 +111,100 @@ public final class Mc264HooksTest {
             "NET_HANDSHAKE_TIMEOUT verdict");
     }
 
+    private static void testDecodeEntitySeatsFromMcnt() {
+        byte[] n0 = "ride:skiff".getBytes(StandardCharsets.UTF_8);
+        byte[] n1 = "ride:plain".getBytes(StandardCharsets.UTF_8);
+        int entOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int poolOff = entOff + 2 * McntDefs.STRIDE_ENTITY;
+        int poolLen = n0.length + n1.length;
+        int msetOff = (poolOff + poolLen + 7) & ~7;
+        int msetLen = McntDefs.MSET_HEADER_BYTES + McntDefs.STRIDE_MSET_ENTRY + 2 * McntDefs.STRIDE_MSET_SEAT;
+        int total = msetOff + msetLen;
+        ByteBuffer buf = ByteBuffer.allocate(total).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        buf.putInt(0, ItemDef88.MCNT_MAGIC);
+        buf.putInt(4, ItemDef88.MCNT_VERSION);
+        buf.putInt(8, McntDefs.MCNT_FLAG_ENTITY_SEATS);
+        buf.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+        buf.putLong(16, total);
+        buf.putInt(24, poolOff);
+        buf.putInt(28, poolLen);
+        int dEnt = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_ENTITY * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        buf.putInt(dEnt, entOff);
+        buf.putInt(dEnt + 4, 2);
+        buf.putInt(dEnt + 8, McntDefs.STRIDE_ENTITY);
+        buf.putInt(dEnt + 12, msetOff);
+        // Entity 0: ride:skiff
+        buf.putLong(entOff, Xxh64.hash("ride:skiff"));
+        buf.putInt(entOff + 8, 0);
+        buf.putInt(entOff + 12, n0.length);
+        buf.putFloat(entOff + 16, 1.4f);
+        buf.putFloat(entOff + 20, 0.8f);
+        buf.putFloat(entOff + 28, 20.0f);
+        buf.putInt(entOff + 48, McntDefs.ENT_RIDEABLE | McntDefs.ENT_SAVEABLE);
+        // Entity 1: ride:plain
+        int e1 = entOff + McntDefs.STRIDE_ENTITY;
+        buf.putLong(e1, Xxh64.hash("ride:plain"));
+        buf.putInt(e1 + 8, n0.length);
+        buf.putInt(e1 + 12, n1.length);
+        buf.putFloat(e1 + 16, 0.6f);
+        buf.putFloat(e1 + 20, 1.8f);
+        buf.putFloat(e1 + 28, 10.0f);
+        buf.position(poolOff);
+        buf.put(n0);
+        buf.put(n1);
+        // MSET header + 1 entry (entity 0, 2 seats, no_sneak_dismount) + 2 seats
+        buf.putInt(msetOff, McntDefs.MSET_MAGIC);
+        buf.putInt(msetOff + 4, 1);
+        buf.putInt(msetOff + 8, McntDefs.STRIDE_MSET_ENTRY);
+        buf.putInt(msetOff + 12, 2);
+        int rec = msetOff + McntDefs.MSET_HEADER_BYTES;
+        buf.putInt(rec, 0);
+        buf.putShort(rec + 4, (short) 0);
+        buf.put(rec + 6, (byte) 2);
+        buf.put(rec + 7, (byte) McntDefs.MSET_FLAG_NO_SNEAK_DISMOUNT);
+        int s0 = rec + McntDefs.STRIDE_MSET_ENTRY;
+        buf.putFloat(s0, 0.0f);
+        buf.putFloat(s0 + 4, 0.5f);
+        buf.putFloat(s0 + 8, 0.4f);
+        buf.putFloat(s0 + 12, 0.0f);
+        buf.putFloat(s0 + 16, 0.5f);
+        buf.putFloat(s0 + 20, -0.6f);
+
+        McntDefs.EntityDef[] defs = McntDefs.parseEntities(buf.array(), 5);
+        check(defs.length == 2, "MSET entity count");
+        check(defs[0].defId == 5 && defs[0].seats.size() == 2 && defs[0].noSneakDismount, "MSET skiff seats + noSneak");
+        check(defs[0].seats.get(0).equals(new McntDefs.EntitySeat(0.0f, 0.5f, 0.4f)), "MSET seat 0");
+        check(defs[0].seats.get(1).equals(new McntDefs.EntitySeat(0.0f, 0.5f, -0.6f)), "MSET seat 1");
+        check(defs[1].defId == 6 && defs[1].seats.isEmpty() && !defs[1].noSneakDismount, "MSET plain empty");
+
+        // Reject non-finite seat coordinate and reserved flag bit.
+        byte[] badNan = buf.array().clone();
+        Xxh64.putLe32(badNan, s0, Float.floatToRawIntBits(Float.NaN));
+        boolean threwNan = false;
+        try {
+            McntDefs.parseEntities(badNan, 0);
+        } catch (IllegalArgumentException expected) {
+            threwNan = true;
+        }
+        check(threwNan, "MSET rejects NaN seat coordinate");
+
+        byte[] badFlag = buf.array().clone();
+        badFlag[rec + 7] = (byte) 0x02;
+        boolean threwFlag = false;
+        try {
+            McntDefs.parseEntities(badFlag, 0);
+        } catch (IllegalArgumentException expected) {
+            threwFlag = true;
+        }
+        check(threwFlag, "MSET rejects reserved flag bit");
+
+        // Backward compatibility: clearing MCNT_FLAG_ENTITY_SEATS ignores trailing bytes.
+        byte[] legacy = buf.array().clone();
+        Xxh64.putLe32(legacy, 8, 0);
+        McntDefs.EntityDef[] legDefs = McntDefs.parseEntities(legacy, 0);
+        check(legDefs[0].seats.isEmpty() && !legDefs[0].noSneakDismount, "legacy MCNT without MSET flag");
+    }
+
     private static void testDecodeBlocksFromMcnt() {
         byte[] name = "ember:forge".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
@@ -1314,8 +1408,11 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 10, "expected 10 dedicated-server target classes, got " + serverTargets.size());
-        check(clientTargets.size() == 20, "expected 20 client target classes, got " + clientTargets.size());
+        check(serverTargets.size() == 11, "expected 11 dedicated-server target classes, got " + serverTargets.size());
+        check(clientTargets.size() == 21, "expected 21 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER, true), "server targets Player");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER, false), "client targets Player");
+        check(HostCoreRuntime.EV_FLAG_ENTITY_INTERACT == (1 << 5), "EV_FLAG_ENTITY_INTERACT is bit 5");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_MENU, false), "client targets AbstractContainerMenu");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_MENU, true), "dedicated server skips AbstractContainerMenu");
         check("marrow.menu_mirror_ring".equals(HostCoreRuntime.CFG_MENU_MIRROR_RING), "menu mirror config key");
@@ -1344,6 +1441,7 @@ public final class Mc264HooksTest {
         check(HostCoreAgent.parseMcVersion("26.4.1") == HostAbi.MC_26_4_1, "parseMcVersion(26.4.1) == MC_26_4_1");
         check(HostAbi.MC_26_4_1 == 260401, "MC_26_4_1 == 260401");
         testDecodeBlocksFromMcnt();
+        testDecodeEntitySeatsFromMcnt();
         testVersionPolicy();
         testHeadlessSdl3Synthetic();
         Path tmpGame = Files.createTempDirectory("marrow-mc264-test-");

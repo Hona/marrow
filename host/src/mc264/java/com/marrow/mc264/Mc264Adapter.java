@@ -57,6 +57,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.damagesource.DamageType;
 import net.minecraft.world.effect.MobEffect;
@@ -71,6 +72,7 @@ import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
 import net.minecraft.world.entity.player.Abilities;
+import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -114,6 +116,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int MEM1_MAGIC = 0x314D_454D;
     private static final int MEM1_FLAG_BEGIN_TICK_CLEAR = 1 << 0;
     private static final int MEM1_FLAG_COMMIT_PLAYERS = 1 << 1;
+    private static final int MEM1_FLAG_HAS_PASSENGERS = 1 << 2;
+    private static final int MEM1_PASSENGER_LINK_BYTES = 16;
     private static final int MEM1_HEADER_BYTES = 16;
     private static final int MEM1_PLAYER_BYTES = 64;
     private static final int MEM1_ENTITY_BYTES = 136;
@@ -140,6 +144,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int MENU_MAX_ACTIONS_PER_TICK = 256;
     private static final ContainerInput[] CONTAINER_INPUTS = ContainerInput.values();
 
+    private static final int SYNC_ENTITY_MOUNT = 0x0100;
+    private static final int SYNC_ENTITY_DISMOUNT = 0x0200;
+    private static final int SYNC_ENTITY_POSE = 0x0400;
     private static final int SYNC_PLAYER_LOCOMOTION = 0x4000;
     private static final int MOVE_ALLOW_FLIGHT = 1 << 0;
     private static final int MOVE_FLYING = 1 << 1;
@@ -158,6 +165,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final ConcurrentHashMap<Long, Integer> transientToMcId = new ConcurrentHashMap<>();
     private final HashMap<EntityType<?>, Long> entityTypeHashes = new HashMap<>();
     private final ArrayList<Entity> mirrorEntities = new ArrayList<>(256);
+    private long[] mirrorPassengerLinks = new long[64];
     private final byte[] mirrorBatchBuf = new byte[64 * 1024];
     private Map<Long, Holder.Reference<DamageType>> damageTypeByHash;
     private int mirrorTick;
@@ -731,6 +739,89 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    private static byte packRiderInput(Input in) {
+        if (in == null) {
+            return 0;
+        }
+        int bits = (in.forward() ? (1 << 0) : 0)
+            | (in.backward() ? (1 << 1) : 0)
+            | (in.left() ? (1 << 2) : 0)
+            | (in.right() ? (1 << 3) : 0)
+            | (in.jump() ? (1 << 4) : 0)
+            | (in.shift() ? (1 << 5) : 0)
+            | (in.sprint() ? (1 << 6) : 0);
+        return (byte) bits;
+    }
+
+    private void appendPassengerLink(int linkIdx, long vehicleId, long passengerId) {
+        int need = (linkIdx + 1) * 2;
+        if (need > mirrorPassengerLinks.length) {
+            mirrorPassengerLinks = java.util.Arrays.copyOf(mirrorPassengerLinks, Math.max(need, mirrorPassengerLinks.length * 2));
+        }
+        mirrorPassengerLinks[linkIdx * 2] = vehicleId;
+        mirrorPassengerLinks[linkIdx * 2 + 1] = passengerId;
+    }
+
+    private void publishPassengerLinks(byte[] buf, int tick) {
+        int linkCount = 0;
+        for (int i = 0; i < mirrorEntities.size(); i++) {
+            Entity e = mirrorEntities.get(i);
+            List<Entity> passengers = e.getPassengers();
+            if (passengers.isEmpty()) {
+                continue;
+            }
+            long vid = liveEntityId(e.getId());
+            if (e instanceof MarrowEntity me && !me.seats().isEmpty()) {
+                int seatCount = me.seats().size();
+                for (int s = 0; s < seatCount; s++) {
+                    int occ = me.seatOccupantId(s);
+                    if (occ != -1) {
+                        for (int p = 0; p < passengers.size(); p++) {
+                            Entity pe = passengers.get(p);
+                            if (pe != null && !pe.isRemoved() && pe.getId() == occ) {
+                                appendPassengerLink(linkCount++, vid, liveEntityId(occ));
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int p = 0; p < passengers.size(); p++) {
+                    Entity pe = passengers.get(p);
+                    if (pe != null && !pe.isRemoved()) {
+                        appendPassengerLink(linkCount++, vid, liveEntityId(pe.getId()));
+                    }
+                }
+            }
+        }
+        if (linkCount == 0) {
+            return;
+        }
+        int maxPerBatch = (MEM1_TARGET_BATCH_BYTES - MEM1_HEADER_BYTES - 4) / MEM1_PASSENGER_LINK_BYTES;
+        int cur = 0;
+        while (cur < linkCount) {
+            int n = Math.min(maxPerBatch, linkCount - cur);
+            int totalLen = MEM1_HEADER_BYTES + 4 + n * MEM1_PASSENGER_LINK_BYTES;
+            putLe32(buf, 0, MEM1_MAGIC);
+            putLe16(buf, 4, MEM1_FLAG_HAS_PASSENGERS);
+            putLe16(buf, 6, 0);
+            putLe32(buf, 8, 0);
+            putLe32(buf, 12, tick);
+            putLe32(buf, MEM1_HEADER_BYTES, n);
+            int pos = MEM1_HEADER_BYTES + 4;
+            for (int i = 0; i < n; i++) {
+                int idx = (cur + i) * 2;
+                putLe64(buf, pos, mirrorPassengerLinks[idx]);
+                putLe64(buf, pos + 8, mirrorPassengerLinks[idx + 1]);
+                pos += MEM1_PASSENGER_LINK_BYTES;
+            }
+            if (!runtime.publishEntityMirrorBatch(buf, 0, totalLen)) {
+                break;
+            }
+            cur += n;
+        }
+    }
+
     private long entityTypeHash(EntityType<?> type) {
         Long cached = entityTypeHashes.get(type);
         if (cached != null) {
@@ -789,7 +880,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     buf[pos + 60] = sp.getInventory() != null ? (byte) sp.getInventory().getSelectedSlot() : 0;
                     GameType gm = sp.gameMode();
                     buf[pos + 61] = gm != null ? (byte) gm.getId() : 0;
-                    putLe16(buf, pos + 62, 0);
+                    buf[pos + 62] = packRiderInput(sp.getLastClientInput());
+                    buf[pos + 63] = 0;
                     pos += MEM1_PLAYER_BYTES;
                 }
                 for (int i = 0; i < ec; i++) {
@@ -833,6 +925,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 cursor += ec;
                 first = false;
             } while (cursor < totalEntities);
+            publishPassengerLinks(buf, tick);
         } finally {
             mirrorEntities.clear();
         }
@@ -923,7 +1016,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 if (type == null) {
                     yield false;
                 }
-                MarrowEntity ent = new MarrowEntity(type, lvl, defId, transientId);
+                McntDefs.EntityDef ed = registeredEntityDefsByType.get(type);
+                MarrowEntity ent = ed != null
+                    ? new MarrowEntity(type, lvl, defId, transientId, ed.seats, ed.noSneakDismount)
+                    : new MarrowEntity(type, lvl, defId, transientId);
                 ent.setPos(x, y, z);
                 if (!lvl.addFreshEntity(ent)) {
                     yield false;
@@ -934,12 +1030,79 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 yield true;
             }
             case HostAbi.CMD_ENTITY_SYNC -> {
-                if (length < 34) {
+                if (length < 6) {
                     yield false;
                 }
                 int mcId = le32(payload, offset);
                 int mask = le16(payload, offset + 4);
-                if ((mask & SYNC_PLAYER_LOCOMOTION) == 0) {
+                if ((mask & SYNC_ENTITY_MOUNT) != 0) {
+                    if (length < 28) {
+                        yield false;
+                    }
+                    long riderBits = le64(payload, offset + 8);
+                    long vehicleBits = le64(payload, offset + 16);
+                    int seat = le32(payload, offset + 24);
+                    if (seat < 0 || seat >= McntDefs.MAX_ENTITY_SEATS || riderBits == 0L || vehicleBits == 0L || riderBits == vehicleBits) {
+                        yield false;
+                    }
+                    Entity rider = resolveTargetEntity(srv, riderBits, (int) riderBits);
+                    Entity vehicle = resolveTargetEntity(srv, vehicleBits, (int) vehicleBits);
+                    if (rider == null || vehicle == null || rider == vehicle || rider.level() != vehicle.level()) {
+                        yield false;
+                    }
+                    if (vehicle instanceof MarrowEntity me) {
+                        yield me.mountInSeat(rider, seat);
+                    }
+                    yield seat == 0 && rider.startRiding(vehicle, false, true);
+                }
+                if ((mask & SYNC_ENTITY_DISMOUNT) != 0) {
+                    if (length < 16) {
+                        yield false;
+                    }
+                    long riderBits = le64(payload, offset + 8);
+                    Entity rider = resolveTargetEntity(srv, riderBits, (int) riderBits);
+                    if (rider == null || !rider.isPassenger()) {
+                        yield false;
+                    }
+                    rider.stopRiding();
+                    yield true;
+                }
+                if ((mask & SYNC_ENTITY_POSE) != 0) {
+                    if (length < 48) {
+                        yield false;
+                    }
+                    long entityBits = le64(payload, offset + 8);
+                    double x = Double.longBitsToDouble(le64(payload, offset + 16));
+                    double y = Double.longBitsToDouble(le64(payload, offset + 24));
+                    double z = Double.longBitsToDouble(le64(payload, offset + 32));
+                    float yaw = Float.intBitsToFloat(le32(payload, offset + 40));
+                    float pitch = Float.intBitsToFloat(le32(payload, offset + 44));
+                    if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+                        || !Float.isFinite(yaw) || !Float.isFinite(pitch)) {
+                        yield false;
+                    }
+                    Entity target = resolveTargetEntity(srv, entityBits, (int) entityBits);
+                    if (target == null) {
+                        yield false;
+                    }
+                    if (target instanceof ServerPlayer sp) {
+                        yield sp.teleportTo(sp.level(), x, y, z, java.util.Set.of(), yaw, pitch, false);
+                    }
+                    target.setPos(x, y, z);
+                    target.setYRot(yaw);
+                    target.setXRot(pitch);
+                    if (target instanceof LivingEntity le) {
+                        le.setYBodyRot(yaw);
+                        le.setYHeadRot(yaw);
+                    }
+                    target.setDeltaMovement(Vec3.ZERO);
+                    target.resetFallDistance();
+                    for (Entity passenger : target.getPassengers()) {
+                        target.positionRider(passenger);
+                    }
+                    yield true;
+                }
+                if ((mask & SYNC_PLAYER_LOCOMOTION) == 0 || length < 34) {
                     yield false;
                 }
                 int moveFlags = le32(payload, offset + 6);
@@ -1323,8 +1486,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             float width = Float.isFinite(ed.width) && ed.width > 0.0f ? ed.width : 0.6f;
             float height = Float.isFinite(ed.height) && ed.height > 0.0f ? ed.height : 1.8f;
             int defId = ed.defId;
+            List<McntDefs.EntitySeat> seats = ed.seats;
+            boolean noSneak = ed.noSneakDismount;
             EntityType.Builder<MarrowEntity> builder = EntityType.Builder.<MarrowEntity>of(
-                (t, lvl) -> new MarrowEntity(t, lvl, defId, 0L), category).sized(width, height);
+                (t, lvl) -> new MarrowEntity(t, lvl, defId, 0L, seats, noSneak), category).sized(width, height);
             if (Float.isFinite(ed.eyeHeight) && ed.eyeHeight > 0.0f) {
                 builder.eyeHeight(ed.eyeHeight);
             }
@@ -2206,6 +2371,38 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         Entity entity = source != null ? source.getEntity() : null;
         return ad.runtime.dispatchCommandExec(entity != null ? entity.getId() : 0L, command);
+    }
+
+    /** Head-veto target for {@link Player#wantsToStopRiding()} honoring {@code no_sneak_dismount}. */
+    public static boolean shouldPreventSneakDismount(Player player) {
+        return player != null && player.getVehicle() instanceof MarrowEntity me && me.noSneakDismount();
+    }
+
+    /** Dispatches a cancellable server-side player interaction on a {@link MarrowEntity}. */
+    public static boolean onEntityInteract(MarrowEntity target, Player player, InteractionHand hand) {
+        Mc264Adapter ad = active;
+        if (ad == null || target == null || player == null || target.level().isClientSide()) {
+            return false;
+        }
+        InteractionHand useHand = hand != null ? hand : InteractionHand.MAIN_HAND;
+        ItemStack held = player.getItemInHand(useHand);
+        long heldHash = 0L;
+        if (held != null && !held.isEmpty()) {
+            Identifier key = BuiltInRegistries.ITEM.getKey(held.getItem());
+            if (key != null) {
+                heldHash = Xxh64.hash(key.toString());
+            }
+        }
+        return ad.runtime.dispatchEntityInteract(
+            liveEntityId(player.getId()),
+            liveEntityId(target.getId()),
+            dimensionId(target.level()),
+            target.blockPosition().asLong(),
+            useHand.ordinal(),
+            player.isShiftKeyDown(),
+            heldHash,
+            target.marrowDefId()
+        );
     }
 
     public static boolean onLivingHurt(LivingEntity victim, ServerLevel level, DamageSource source, float amount) {

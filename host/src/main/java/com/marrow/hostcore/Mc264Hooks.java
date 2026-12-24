@@ -32,6 +32,7 @@ public final class Mc264Hooks {
     public static final String CLS_PLAYER_LIST = "net/minecraft/server/players/PlayerList";
     public static final String CLS_COMMANDS = "net/minecraft/commands/Commands";
     public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
+    public static final String CLS_PLAYER = "net/minecraft/world/entity/player/Player";
     public static final String CLS_DEFAULT_ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/DefaultAttributes";
     public static final String CLS_ENTITY_RENDERERS = "net/minecraft/client/renderer/entity/EntityRenderers";
     public static final String CLS_ABSTRACT_CONTAINER_MENU = "net/minecraft/world/inventory/AbstractContainerMenu";
@@ -90,6 +91,13 @@ public final class Mc264Hooks {
                 ADAPTER, "onLivingHurt",
                 "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
                 Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3))
+        ),
+        CLS_PLAYER, List.of(
+            Hook.headVeto(
+                "wantsToStopRiding", "()Z",
+                ADAPTER, "shouldPreventSneakDismount",
+                "(Lnet/minecraft/world/entity/player/Player;)Z",
+                Arg.THIS)
         ),
         CLS_DEFAULT_ATTRIBUTES, List.of(
             Hook.headVeto(

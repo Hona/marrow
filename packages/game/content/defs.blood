@@ -223,6 +223,24 @@ pub const ENT_RIDEABLE: u32 = 1u32 << 2u32
 pub const ENT_SUMMONABLE: u32 = 1u32 << 3u32
 /// `EntityDef.flags`: entity is persisted in chunk saves.
 pub const ENT_SAVEABLE: u32 = 1u32 << 4u32
+/// `EntityDef.flags`: sneaking does not dismount players riding this entity.
+pub const ENT_NO_SNEAK_DISMOUNT: u32 = 1u32 << 5u32
+
+/// Local-space passenger seat offset in blocks, rotated by entity yaw when attaching riders.
+@derive(Copy, Eq)
+pub struct EntitySeat {
+    /// Local X offset in blocks (finite).
+    pub x: f32
+    /// Local Y offset in blocks above the entity origin (finite).
+    pub y: f32
+    /// Local Z offset in blocks (finite).
+    pub z: f32
+}
+
+/// Constructs an `EntitySeat` at local offset `(x, y, z)` in blocks.
+pub fn entity_seat(x: f32, y: f32, z: f32) -> EntitySeat {
+    EntitySeat { x: x, y: y, z: z }
+}
 
 /// `EffectDef.category`: beneficial status effect.
 pub const EFF_BENEFICIAL: u8 = 0u8

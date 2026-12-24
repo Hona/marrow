@@ -635,6 +635,8 @@ public final class HostCoreRuntime {
 
     /** EventContext.flags / HF_INTERACT_FLAGS bit 3 for committed block-break events. */
     static final int EV_FLAG_COMMITTED = 1 << 3;
+    /** {@code EventContext.flags} bit 5 marking an entity-interact {@link HostAbi#HOOK_ITEM_ACTION}. */
+    public static final int EV_FLAG_ENTITY_INTERACT = 1 << 5;
     /** EventRecord.mods bit 5 (after face:3 | hand:1 | sneaking:1) for creative-mode EV_BLOCK_BREAK. */
     static final int EV_MOD_CREATIVE = 1 << 5;
     /** EventRecord.mods bit 6 (after EV_MOD_CREATIVE) for committed EV_BLOCK_BREAK. */
@@ -3891,6 +3893,89 @@ public final class HostCoreRuntime {
             frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, safeAmount);
             frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) (flags & 0xFF));
             out = dispatchIfActive(HostAbi.HOOK_COMBAT_DAMAGE);
+        }
+        drainServerCommands();
+        return out;
+    }
+
+    /**
+     * Dispatches a cancellable player-uses-entity interaction on {@link HostAbi#HOOK_ITEM_ACTION}
+     * with {@link #EV_FLAG_ENTITY_INTERACT} set in {@code HF_INTERACT_FLAGS}, populating
+     * {@code HF_COMBAT_LOOT_ACTOR} (player), {@code HF_COMBAT_LOOT_TARGET} (entity),
+     * {@code HF_COMBAT_LOOT_HASH} (held item), {@code HF_COMBAT_LOOT_POS64} (entity block pos),
+     * {@code HF_DIMENSION_ID}, and {@code HF_TARGET_BLOCK_ID} (entity {@code defId}).
+     *
+     * @return {@code true} when {@link HostAbi#OUT_CANCEL_EVENT} or
+     *     {@link HostAbi#OUT_CANCEL_INTERACT} is set on the dispatch output
+     */
+    public boolean dispatchEntityInteract(
+        long playerEntityId,
+        long targetEntityId,
+        int dimId,
+        long pos64,
+        int handOrdinal,
+        boolean sneaking,
+        long heldItemHash,
+        int entityDefId
+    ) {
+        int out = dispatchEntityInteractRaw(
+            playerEntityId, targetEntityId, dimId, pos64, handOrdinal, sneaking, heldItemHash, entityDefId
+        );
+        return (out & (HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_CANCEL_INTERACT)) != 0;
+    }
+
+    int dispatchEntityInteractRaw(
+        long playerEntityId,
+        long targetEntityId,
+        int dimId,
+        long pos64,
+        int handOrdinal,
+        boolean sneaking,
+        long heldItemHash,
+        int entityDefId
+    ) {
+        if (shutdownDone) {
+            return 0;
+        }
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
+        if ((activeHooksMask & HostAbi.HOOK_ITEM_ACTION) == 0L) {
+            return 0;
+        }
+        int interactFlags = EV_FLAG_ENTITY_INTERACT
+            | (sneaking ? WorldEventGate.EV_FLAG_SNEAKING : 0)
+            | ((handOrdinal & 1) != 0 ? WorldEventGate.EV_FLAG_OFFHAND : 0);
+        int out;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone) {
+                return 0;
+            }
+            int prevDim = frame.getInt(HostAbi.HF_DIMENSION_ID);
+            int prevTargetBlock = frame.getInt(HostAbi.HF_TARGET_BLOCK_ID);
+            int prevFlags = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+            int prevFace = frame.getInt(HostAbi.HF_CLICKED_FACE);
+            try {
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, playerEntityId);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, targetEntityId);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, heldItemHash);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, pos64);
+                frame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
+                frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, entityDefId);
+                frame.putInt(HostAbi.HF_CLICKED_FACE, -1);
+                frame.putInt(HostAbi.HF_INTERACT_FLAGS, interactFlags);
+                out = dispatchCore(HostAbi.HOOK_ITEM_ACTION);
+            } finally {
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0L);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, 0L);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, 0L);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, 0L);
+                frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
+                frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, prevTargetBlock);
+                frame.putInt(HostAbi.HF_CLICKED_FACE, prevFace);
+                frame.putInt(HostAbi.HF_INTERACT_FLAGS, prevFlags);
+            }
         }
         drainServerCommands();
         return out;

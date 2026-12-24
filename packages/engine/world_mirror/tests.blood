@@ -2309,3 +2309,50 @@ test "entity_raycast handles hits, misses, ignore_id, and non-finite inputs" {
     assert entity_raycast(em, 0i32, 0.0f64, 65.0f64, 0.0f64, nan, 0.0f64, 0.0f64, 20.0f64, 0u64) is .None
     assert entity_raycast(em, 0i32, 0.0f64, 65.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, -1.0f64, 0u64) is .None
 }
+
+test "MEM1 decodes rider input bits, trailing passenger links, and set_entity_pose" {
+    let em: EntityMirror = EntityMirror.new()
+    let pm: PlayerMirror = PlayerMirror.new()
+    let p1: u64 = (1u64 << 32u64) | 7u64
+    let p2: u64 = (1u64 << 32u64) | 8u64
+    let veh: u64 = (1u64 << 32u64) | 50u64
+
+    // 16 header + 64 player + 136 entity + 4 link_count + 2 * 16 links = 252 bytes.
+    let buf: [u8; 252] = [0u8; 252]
+    let flags: u16 = MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_COMMIT_PLAYERS | MEM1_FLAG_HAS_PASSENGERS
+    assert encode_entity_mirror_header(mut buf, 0u64, flags, 1u16, 1u32, 99u32)
+    assert encode_entity_mirror_player(mut buf, 16u64, p1, 1u64, 2u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, GAME_MODE_SURVIVAL)
+    let want_bits: u8 = RIDER_INPUT_FORWARD | RIDER_INPUT_LEFT | RIDER_INPUT_JUMP | RIDER_INPUT_SNEAK
+    buf[16u64 + 62u64] = want_bits | 0x80u8
+    let v_ent: MirroredEntity = mirrored_entity_box(veh, 0x1234u64, 0i32, 10.0f64, 64.0f64, 20.0f64, 1.0f64, 1.5f64, 40.0f32)
+    assert encode_entity_mirror_entity(mut buf, 80u64, v_ent)
+    wire.put_u32_le(mut buf, 216u64, 2u32)
+    wire.put_u64_le(mut buf, 220u64, veh)
+    wire.put_u64_le(mut buf, 228u64, p2)
+    wire.put_u64_le(mut buf, 236u64, veh)
+    wire.put_u64_le(mut buf, 244u64, p1)
+
+    // Truncated trailing passenger section is rejected.
+    assert decode_entity_mirror_batch(mut em, mut pm, buf[0u64..251u64]) is .None
+    assert decode_entity_mirror_batch(mut em, mut pm, buf).is_some()
+    assert get_player_input_bits(pm, p1) == want_bits
+    assert get_player_input_bits(pm, p2) == 0u8
+
+    let out: [u64; 4] = [0u64; 4]
+    assert entity_passengers(em, veh, mut out) == 2u32
+    assert out[0u64] == p2 && out[1u64] == p1
+
+    // set_entity_pose updates position, shifts AABB, and rejects non-finite values.
+    assert set_entity_pose(mut em, veh, 15.0f64, 66.0f64, 18.0f64, 45.0f32, -10.0f32)
+    let .Some(moved) = get_entity(em, veh) else { assert false; return }
+    assert moved.x == 15.0f64 && moved.y == 66.0f64 && moved.z == 18.0f64
+    assert moved.bb_min_x == 14.0f64 && moved.bb_max_x == 16.0f64
+    assert moved.yaw == 45.0f32 && moved.pitch == -10.0f32
+    assert !set_entity_pose(mut em, veh, std.f64.from_bits(0x7FF8_0000_0000_0000u64), 66.0f64, 18.0f64, 0.0f32, 0.0f32)
+
+    // Dismount and remove_entity clean up passenger links.
+    assert remove_passenger_link(mut em, p2)
+    assert entity_passengers(em, veh, mut out) == 1u32 && out[0u64] == p1
+    assert remove_entity(mut em, veh)
+    assert entity_passengers(em, veh, mut out) == 0u32
+}

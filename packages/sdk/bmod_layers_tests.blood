@@ -1156,6 +1156,9 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert WorldRead.player_dim(0u32) == 0i32
                         assert !WorldRead.port_query_neighbor(0i32, 0i32, 0i32, 0i32, prim.FACE_EAST, PORT_DOMAIN_ITEM).present
                         assert WorldRead.player_selected_slot(42u64) == 0u32
+                        let ep: [ai.EntityId; 2] = [ai.ENTITY_NULL; 2]
+                        assert WorldRead.entity_passengers(ai.EntityId { bits: 9u64 }, mut ep) == 0u32
+                        assert WorldRead.rider_input(ai.EntityId { bits: 9u64 }) == rider_input_empty()
                     },
                     8u32 => {
                         WorldWrite.set_block(0i32, 0i32, 0i32, 0i32, 1u32)
@@ -1175,6 +1178,9 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert !WorldWrite.chunk_force(0i32, 0i32, 0i32, true)
                         assert !WorldWrite.component_intern(0x8000_0001u32, [1u8, 2u8])
                         WorldWrite.set_damage_out(4.0f32)
+                        assert !WorldWrite.entity_mount(ai.EntityId { bits: 1u64 }, ai.EntityId { bits: 2u64 }, 0u32)
+                        assert !WorldWrite.entity_dismount(ai.EntityId { bits: 1u64 })
+                        assert !WorldWrite.entity_set_pose(ai.EntityId { bits: 2u64 }, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32)
                     },
                     9u32 => {
                         let b: [u8; 8] = [0u8; 8]

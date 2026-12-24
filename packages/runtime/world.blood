@@ -1211,6 +1211,9 @@ priv fn rtw_player_slot_get(b: HostBridge, player_id: u32, slot: u16) -> marrow.
 
 priv const RT_PORT_MIRROR_DRAIN_MAX: u32 = 256u32
 priv const RT_ENTITY_MIRROR_DRAIN_MAX: u32 = 256u32
+priv const RT_SYNC_ENTITY_MOUNT: u16 = 0x0100u16
+priv const RT_SYNC_ENTITY_DISMOUNT: u16 = 0x0200u16
+priv const RT_SYNC_ENTITY_POSE: u16 = 0x0400u16
 priv const RT_SYNC_PLAYER_LOCOMOTION: u16 = 0x4000u16
 priv const RT_VCAT_CFG_KEY: str = "ui.vanilla_catalog_vcat_hex"
 priv const RT_VCAT_MAGIC: u32 = 0x54414356u32
@@ -3193,7 +3196,11 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             let is_transient: bool = (id.bits >> 32u64).to_u32() == RT_TRANSIENT_ENTITY_GEN
             removed || (is_transient && (id.bits & 0xFFFF_FFFFu64) != 0u64)
         } else {
-            ai.EntityWorld.despawn(mut b_sl35[0u64].sim.entities, id)
+            let rm: bool = ai.EntityWorld.despawn(mut b_sl35[0u64].sim.entities, id)
+            if rm {
+                marrow.sim_remove_ride_links_for_locked(mut b_sl35[0u64].sim, id)
+            }
+            rm
         }
         if ok && rt_bridge_has_cmd_ring(b_sl35[0u64]) {
             let payload: [u8; 8] = [0u8; 8]
@@ -3984,6 +3991,201 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
     fn player_xp(player_id: u32) -> (i32, f32, i32) {
         provide { RuntimeWorld(h) } { RtWorld.player_xp(player_id) }
     }
+    fn entity_passengers(vehicle: ai.EntityId, mut out: [ai.EntityId]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_passengers(mut b_sl[0u64], vehicle, mut out)
+    }
+    fn rider_input(rider: ai.EntityId) -> marrow.RiderInput {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_rider_input(mut b_sl[0u64], rider)
+    }
+}
+
+priv fn rtw_entity_passengers(mut b: HostBridge, vehicle: ai.EntityId, mut out: [ai.EntityId]) -> u32 needs { sys.SysC } {
+    if vehicle.bits == 0u64 || out.len() == 0u64 {
+        return 0u32
+    }
+    if rt_bridge_uses_live_world(b) {
+        let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let cap: u64 = out.len()
+        if cap <= 32u64 {
+            let raw: [u64; 32] = [0u64; 32]
+            let n: u32 = world_mirror.entity_passengers(b.world_mirror.entities, vehicle.bits, mut raw[0u64..cap])
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                out[i] = ai.EntityId { bits: raw[i] }
+                i += 1u64
+            }
+            return n
+        }
+        let raw: Vec<u64> = Vec.filled<u64>(cap, 0u64)
+        let n: u32 = world_mirror.entity_passengers(b.world_mirror.entities, vehicle.bits, mut raw.view_of_mut())
+        let i: u64 = 0u64
+        while i < n.to_u64() {
+            out[i] = ai.EntityId { bits: raw[i] }
+            i += 1u64
+        }
+        return n
+    }
+    marrow.sim_entity_passengers_locked(b.sim, vehicle, mut out)
+}
+
+priv fn rtw_rider_input_from_bits(bits: u8) -> marrow.RiderInput {
+    let fwd_b: i8 = if (bits & world_mirror.RIDER_INPUT_FORWARD) != 0u8 { 1i8 } else { 0i8 }
+    let bwd_b: i8 = if (bits & world_mirror.RIDER_INPUT_BACKWARD) != 0u8 { 1i8 } else { 0i8 }
+    let left_b: i8 = if (bits & world_mirror.RIDER_INPUT_LEFT) != 0u8 { 1i8 } else { 0i8 }
+    let right_b: i8 = if (bits & world_mirror.RIDER_INPUT_RIGHT) != 0u8 { 1i8 } else { 0i8 }
+    marrow.RiderInput {
+        forward: fwd_b - bwd_b
+        strafe: left_b - right_b
+        jump: (bits & world_mirror.RIDER_INPUT_JUMP) != 0u8
+        sneak: (bits & world_mirror.RIDER_INPUT_SNEAK) != 0u8
+        sprint: (bits & world_mirror.RIDER_INPUT_SPRINT) != 0u8
+    }
+}
+
+priv fn rtw_rider_input(mut b: HostBridge, rider: ai.EntityId) -> marrow.RiderInput needs { sys.SysC } {
+    if rider.bits == 0u64 {
+        return marrow.rider_input_empty()
+    }
+    if rt_bridge_uses_live_world(b) {
+        let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let bits: u8 = world_mirror.get_player_input_bits(b.world_mirror.players, rider.bits)
+        if bits == 0u8 && (rider.bits >> 32u64) == 0u64 {
+            let live_id: u64 = (1u64 << 32u64) | (rider.bits & 0xFFFF_FFFFu64)
+            return rtw_rider_input_from_bits(world_mirror.get_player_input_bits(b.world_mirror.players, live_id))
+        }
+        return rtw_rider_input_from_bits(bits)
+    }
+    marrow.sim_rider_input_locked(b.sim, rider)
+}
+
+priv fn rtw_entity_mount(mut b: HostBridge, rider: ai.EntityId, vehicle: ai.EntityId, seat: u32) -> bool needs { sys.SysC } {
+    if rider.bits == 0u64 || vehicle.bits == 0u64 || rider.bits == vehicle.bits || seat >= marrow.MAX_ENTITY_SEATS {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        if rt_bridge_has_cmd_ring(b) {
+            let payload: [u8; 28] = [0u8; 28]
+            wire.put_u32_le(mut payload, 0u64, (rider.bits & 0xFFFF_FFFFu64).to_u32())
+            wire.put_u16_le(mut payload, 4u64, RT_SYNC_ENTITY_MOUNT)
+            wire.put_u16_le(mut payload, 6u64, 0u16)
+            wire.put_u64_le(mut payload, 8u64, rider.bits)
+            wire.put_u64_le(mut payload, 16u64, vehicle.bits)
+            wire.put_u32_le(mut payload, 24u64, seat)
+            if !rt_bridge_cmd_push(b, wire.CMD_ENTITY_SYNC, 0u16, payload) {
+                return false
+            }
+        }
+        let _lk: bool = world_mirror.set_passenger_link(mut b.world_mirror.entities, vehicle.bits, rider.bits)
+        return true
+    }
+    let ok: bool = marrow.sim_entity_mount_locked(mut b.sim, rider, vehicle, seat)
+    if ok && rt_bridge_has_cmd_ring(b) {
+        let payload: [u8; 28] = [0u8; 28]
+        wire.put_u32_le(mut payload, 0u64, (rider.bits & 0xFFFF_FFFFu64).to_u32())
+        wire.put_u16_le(mut payload, 4u64, RT_SYNC_ENTITY_MOUNT)
+        wire.put_u16_le(mut payload, 6u64, 0u16)
+        wire.put_u64_le(mut payload, 8u64, rider.bits)
+        wire.put_u64_le(mut payload, 16u64, vehicle.bits)
+        wire.put_u32_le(mut payload, 24u64, seat)
+        let _p: bool = rt_bridge_cmd_push(b, wire.CMD_ENTITY_SYNC, 0u16, payload)
+    }
+    ok
+}
+
+priv fn rtw_entity_dismount(mut b: HostBridge, rider: ai.EntityId) -> bool needs { sys.SysC } {
+    if rider.bits == 0u64 {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        if rt_bridge_has_cmd_ring(b) {
+            let payload: [u8; 16] = [0u8; 16]
+            wire.put_u32_le(mut payload, 0u64, (rider.bits & 0xFFFF_FFFFu64).to_u32())
+            wire.put_u16_le(mut payload, 4u64, RT_SYNC_ENTITY_DISMOUNT)
+            wire.put_u16_le(mut payload, 6u64, 0u16)
+            wire.put_u64_le(mut payload, 8u64, rider.bits)
+            if !rt_bridge_cmd_push(b, wire.CMD_ENTITY_SYNC, 0u16, payload) {
+                return false
+            }
+        }
+        let _rm: bool = world_mirror.remove_passenger_link(mut b.world_mirror.entities, rider.bits)
+        return true
+    }
+    let ok: bool = marrow.sim_entity_dismount_locked(mut b.sim, rider)
+    if ok && rt_bridge_has_cmd_ring(b) {
+        let payload: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut payload, 0u64, (rider.bits & 0xFFFF_FFFFu64).to_u32())
+        wire.put_u16_le(mut payload, 4u64, RT_SYNC_ENTITY_DISMOUNT)
+        wire.put_u16_le(mut payload, 6u64, 0u16)
+        wire.put_u64_le(mut payload, 8u64, rider.bits)
+        let _p: bool = rt_bridge_cmd_push(b, wire.CMD_ENTITY_SYNC, 0u16, payload)
+    }
+    ok
+}
+
+priv fn rtw_entity_set_pose(
+    mut b: HostBridge,
+    entity: ai.EntityId,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) -> bool needs { sys.SysC } {
+    if entity.bits == 0u64
+        || !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z)
+        || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch)
+    {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let is_transient: bool = (entity.bits >> 32u64).to_u32() == RT_TRANSIENT_ENTITY_GEN
+            && (entity.bits & 0xFFFF_FFFFu64) != 0u64
+        let updated: bool = world_mirror.set_entity_pose(mut b.world_mirror.entities, entity.bits, x, y, z, yaw, pitch)
+        let is_player: bool = world_mirror.get_player(b.world_mirror.players, entity.bits).is_some()
+        if !updated && !is_transient && !is_player {
+            return false
+        }
+        if rt_bridge_has_cmd_ring(b) {
+            let payload: [u8; 48] = [0u8; 48]
+            wire.put_u32_le(mut payload, 0u64, (entity.bits & 0xFFFF_FFFFu64).to_u32())
+            wire.put_u16_le(mut payload, 4u64, RT_SYNC_ENTITY_POSE)
+            wire.put_u16_le(mut payload, 6u64, 0u16)
+            wire.put_u64_le(mut payload, 8u64, entity.bits)
+            wire.put_f64_le(mut payload, 16u64, x)
+            wire.put_f64_le(mut payload, 24u64, y)
+            wire.put_f64_le(mut payload, 32u64, z)
+            wire.put_f32_le(mut payload, 40u64, yaw)
+            wire.put_f32_le(mut payload, 44u64, pitch)
+            if !rt_bridge_cmd_push(b, wire.CMD_ENTITY_SYNC, 0u16, payload) {
+                return false
+            }
+        }
+        return true
+    }
+    let ok: bool = marrow.sim_entity_set_pose_locked(mut b.sim, entity, x, y, z, yaw, pitch)
+    if ok && rt_bridge_has_cmd_ring(b) {
+        let payload: [u8; 48] = [0u8; 48]
+        wire.put_u32_le(mut payload, 0u64, (entity.bits & 0xFFFF_FFFFu64).to_u32())
+        wire.put_u16_le(mut payload, 4u64, RT_SYNC_ENTITY_POSE)
+        wire.put_u16_le(mut payload, 6u64, 0u16)
+        wire.put_u64_le(mut payload, 8u64, entity.bits)
+        wire.put_f64_le(mut payload, 16u64, x)
+        wire.put_f64_le(mut payload, 24u64, y)
+        wire.put_f64_le(mut payload, 32u64, z)
+        wire.put_f32_le(mut payload, 40u64, yaw)
+        wire.put_f32_le(mut payload, 44u64, pitch)
+        let _p: bool = rt_bridge_cmd_push(b, wire.CMD_ENTITY_SYNC, 0u16, payload)
+    }
+    ok
 }
 
 /// Live capability-split implementation of `marrow.WorldWrite` (`SVC_WORLD_WRITE`, 19 methods).
@@ -4318,6 +4520,24 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
     }
     fn redstone_set(dim: i32, x: i32, y: i32, z: i32, power: u8) {
         provide { RuntimeWorld(h) } { RtWorld.redstone_set(dim, x, y, z, power) }
+    }
+    fn entity_mount(rider: ai.EntityId, vehicle: ai.EntityId, seat: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_mount(mut b_sl[0u64], rider, vehicle, seat)
+    }
+    fn entity_dismount(rider: ai.EntityId) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_dismount(mut b_sl[0u64], rider)
+    }
+    fn entity_set_pose(entity: ai.EntityId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_set_pose(mut b_sl[0u64], entity, x, y, z, yaw, pitch)
     }
 }
 

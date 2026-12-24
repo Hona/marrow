@@ -499,6 +499,35 @@ public final class McntDefs {
     public static final int ENT_SUMMONABLE = 1 << 3;
     /** {@code EntityDef.flags}: persisted in chunk saves. */
     public static final int ENT_SAVEABLE = 1 << 4;
+    /** {@code EntityDef.flags}: sneaking does not dismount seated players. */
+    public static final int ENT_NO_SNEAK_DISMOUNT = 1 << 5;
+
+    /** MCNT v1 header flag bit indicating an optional trailing {@code MSET} entity seat table is present. */
+    public static final int MCNT_FLAG_ENTITY_SEATS = 1 << 5;
+    /** Little-endian 4-byte magic word ({@code "MSET"}, {@code 0x5445534D}). */
+    public static final int MSET_MAGIC = 0x5445534D;
+    /** Fixed header size in bytes of the optional trailing {@code MSET} table (16 bytes). */
+    public static final int MSET_HEADER_BYTES = 16;
+    /** Fixed byte stride of one sparse {@code MSET} entity entry (8 bytes). */
+    public static final int STRIDE_MSET_ENTRY = 8;
+    /** Fixed byte stride of one {@code MSET} seat offset (12 bytes: {@code x, y, z} as {@code f32}). */
+    public static final int STRIDE_MSET_SEAT = 12;
+    /** {@code MSET} per-entity flag bit 0: sneaking does not dismount seated players. */
+    public static final int MSET_FLAG_NO_SNEAK_DISMOUNT = 1;
+    /** Maximum number of passenger seats one {@code EntityDef} may declare (16). */
+    public static final int MAX_ENTITY_SEATS = 16;
+    /** Maximum total seat offsets one {@code MSET} table can hold ({@code u16} {@code seat_start}). */
+    public static final int MSET_MAX_TOTAL_SEATS = 65535;
+
+    /** Immutable local-space passenger seat offset in blocks (rotated by entity yaw on attachment). */
+    public record EntitySeat(float x, float y, float z) {
+        /** Validates that all three seat coordinates are finite. */
+        public EntitySeat {
+            if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
+                throw new IllegalArgumentException("EntitySeat coordinates must be finite: " + x + ", " + y + ", " + z);
+            }
+        }
+    }
 
     /** {@code EffectDef.category}: beneficial status effect. */
     public static final int EFF_BENEFICIAL = 0;
@@ -774,7 +803,82 @@ public final class McntDefs {
                     le32(mcntRaw, at + 12));
             out[i] = decodeEntityRecord(mcntRaw, at, baseDefIndex + i, id);
         }
+        int headerFlags = le32(mcntRaw, 8);
+        if ((headerFlags & MCNT_FLAG_ENTITY_SEATS) != 0) {
+            applyEntitySeatsTable(mcntRaw, out);
+        }
         return out;
+    }
+
+    private static void applyEntitySeatsTable(byte[] raw, EntityDef[] entities) {
+        long total = le64(raw, 16);
+        int dirExtOff = MCNT_HEADER_BYTES + TBL_ENTITY * MCNT_DIR_ENTRY_BYTES + 12;
+        long extOff = Integer.toUnsignedLong(le32(raw, dirExtOff));
+        if (extOff < MCNT_HEADER_AND_DIR_BYTES || (extOff & 7L) != 0L
+                || extOff > total || MSET_HEADER_BYTES > total - extOff) {
+            throw new IllegalArgumentException("invalid MCNT: MSET header out of bounds or unaligned");
+        }
+        int base = (int) extOff;
+        if (le32(raw, base) != MSET_MAGIC) {
+            throw new IllegalArgumentException("invalid MCNT: bad MSET magic");
+        }
+        long entryCount = Integer.toUnsignedLong(le32(raw, base + 4));
+        int stride = le32(raw, base + 8);
+        long seatCount = Integer.toUnsignedLong(le32(raw, base + 12));
+        if (stride != STRIDE_MSET_ENTRY) {
+            throw new IllegalArgumentException("invalid MCNT: bad MSET entry stride " + stride);
+        }
+        if (entryCount > entities.length || seatCount > MSET_MAX_TOTAL_SEATS) {
+            throw new IllegalArgumentException("invalid MCNT: MSET count out of bounds");
+        }
+        long msetLen = MSET_HEADER_BYTES + entryCount * STRIDE_MSET_ENTRY + seatCount * STRIDE_MSET_SEAT;
+        if (msetLen > total - extOff) {
+            throw new IllegalArgumentException("invalid MCNT: MSET body out of bounds");
+        }
+        int entriesOff = base + MSET_HEADER_BYTES;
+        int poolOff = entriesOff + (int) (entryCount * STRIDE_MSET_ENTRY);
+        int prevEnt = -1;
+        long nextSeat = 0L;
+        for (int i = 0; i < (int) entryCount; i++) {
+            int rec = entriesOff + i * STRIDE_MSET_ENTRY;
+            long entIdxL = Integer.toUnsignedLong(le32(raw, rec));
+            if (entIdxL >= entities.length || (int) entIdxL <= prevEnt) {
+                throw new IllegalArgumentException("invalid MCNT: MSET entity index not strictly ascending");
+            }
+            int entIdx = (int) entIdxL;
+            int sStart = le16u(raw, rec + 4);
+            int sCnt = raw[rec + 6] & 0xFF;
+            int sFlags = raw[rec + 7] & 0xFF;
+            if (sCnt > MAX_ENTITY_SEATS || (sFlags & ~MSET_FLAG_NO_SNEAK_DISMOUNT) != 0) {
+                throw new IllegalArgumentException("invalid MCNT: MSET seat count or reserved flags");
+            }
+            long expectedStart = sCnt == 0 ? 0L : nextSeat;
+            if (sStart != expectedStart || sCnt > seatCount - nextSeat) {
+                throw new IllegalArgumentException("invalid MCNT: MSET seat pool span not contiguous");
+            }
+            List<EntitySeat> seats;
+            if (sCnt == 0) {
+                seats = List.of();
+            } else {
+                EntitySeat[] arr = new EntitySeat[sCnt];
+                for (int si = 0; si < sCnt; si++) {
+                    int at = poolOff + (sStart + si) * STRIDE_MSET_SEAT;
+                    float sx = Float.intBitsToFloat(le32(raw, at));
+                    float sy = Float.intBitsToFloat(le32(raw, at + 4));
+                    float sz = Float.intBitsToFloat(le32(raw, at + 8));
+                    arr[si] = new EntitySeat(sx, sy, sz);
+                }
+                seats = List.of(arr);
+            }
+            EntityDef prev = entities[entIdx];
+            boolean noSneak = prev.noSneakDismount || (sFlags & MSET_FLAG_NO_SNEAK_DISMOUNT) != 0;
+            entities[entIdx] = prev.withSeats(seats, noSneak);
+            nextSeat += sCnt;
+            prevEnt = entIdx;
+        }
+        if (nextSeat != seatCount) {
+            throw new IllegalArgumentException("invalid MCNT: MSET trailing unused seats");
+        }
     }
 
     /** Decodes one 56-byte {@code EntityDef} record with strict bounds and finite float checks. */
@@ -906,8 +1010,10 @@ public final class McntDefs {
         public final int spawnGroup;
         public final int flags;
         public final int modelId;
+        public final List<EntitySeat> seats;
+        public final boolean noSneakDismount;
 
-        /** Constructs an immutable {@code EntityDef}, rejecting non-finite or negative floats. */
+        /** Constructs an immutable {@code EntityDef} with no declared seats. */
         public EntityDef(
                 int defId,
                 String id,
@@ -926,6 +1032,32 @@ public final class McntDefs {
                 int spawnGroup,
                 int flags,
                 int modelId) {
+            this(defId, id, idHash, nameOff, nameLen, width, height, eyeHeight, maxHp, moveSpeed,
+                    attackDmg, armor, trackingRange, updateInterval, spawnGroup, flags, modelId,
+                    List.of(), (flags & ENT_NO_SNEAK_DISMOUNT) != 0);
+        }
+
+        /** Constructs an immutable {@code EntityDef} with optional declared seats and dismount policy. */
+        public EntityDef(
+                int defId,
+                String id,
+                long idHash,
+                int nameOff,
+                int nameLen,
+                float width,
+                float height,
+                float eyeHeight,
+                float maxHp,
+                float moveSpeed,
+                float attackDmg,
+                float armor,
+                int trackingRange,
+                int updateInterval,
+                int spawnGroup,
+                int flags,
+                int modelId,
+                List<EntitySeat> seats,
+                boolean noSneakDismount) {
             this.defId = defId;
             this.id = id == null ? "" : id;
             this.idHash = idHash;
@@ -943,6 +1075,20 @@ public final class McntDefs {
             this.spawnGroup = spawnGroup & 0xFF;
             this.flags = flags;
             this.modelId = modelId;
+            List<EntitySeat> copy = seats == null ? List.of() : List.copyOf(seats);
+            if (copy.size() > MAX_ENTITY_SEATS) {
+                throw new IllegalArgumentException("EntityDef exceeds MAX_ENTITY_SEATS: " + copy.size());
+            }
+            this.seats = copy;
+            this.noSneakDismount = noSneakDismount || (flags & ENT_NO_SNEAK_DISMOUNT) != 0;
+        }
+
+        /** Returns a copy of this {@code EntityDef} with {@code seats} and {@code noSneakDismount} attached. */
+        public EntityDef withSeats(List<EntitySeat> newSeats, boolean newNoSneakDismount) {
+            return new EntityDef(
+                    defId, id, idHash, nameOff, nameLen, width, height, eyeHeight, maxHp, moveSpeed,
+                    attackDmg, armor, trackingRange, updateInterval, spawnGroup, flags, modelId,
+                    newSeats, newNoSneakDismount);
         }
 
         @Override
@@ -970,7 +1116,9 @@ public final class McntDefs {
                     && updateInterval == o.updateInterval
                     && spawnGroup == o.spawnGroup
                     && flags == o.flags
-                    && modelId == o.modelId;
+                    && modelId == o.modelId
+                    && seats.equals(o.seats)
+                    && noSneakDismount == o.noSneakDismount;
         }
 
         @Override
@@ -986,7 +1134,8 @@ public final class McntDefs {
                     Integer.valueOf(Float.floatToRawIntBits(attackDmg)),
                     Integer.valueOf(Float.floatToRawIntBits(armor)),
                     Integer.valueOf(trackingRange), Integer.valueOf(updateInterval),
-                    Integer.valueOf(spawnGroup), Integer.valueOf(flags), Integer.valueOf(modelId));
+                    Integer.valueOf(spawnGroup), Integer.valueOf(flags), Integer.valueOf(modelId),
+                    seats, Boolean.valueOf(noSneakDismount));
         }
 
         @Override

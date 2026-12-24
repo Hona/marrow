@@ -2320,3 +2320,66 @@ test "issue_123_sim_host_merchant_offers_and_select_trade" {
         st.menu_offers.len() == 0u64 && st.menu_actions.len() == 0u64
     })
 }
+
+test "entity riding, seats, rider_input codec, entity_set_pose, and event_target_entity in SimHost" {
+    // RiderInput 4-byte wire codec round-trip.
+    let ri: RiderInput = RiderInput { forward: -1i8, strafe: 1i8, jump: true, sneak: false, sprint: true }
+    let wire_buf: [u8; 4] = [0u8; 4]
+    let short_buf: [u8; 3] = [0u8; 3]
+    assert !encode_rider_input(mut short_buf, ri)
+    assert decode_rider_input(short_buf) is .None
+    assert encode_rider_input(mut wire_buf, ri)
+    assert decode_rider_input(wire_buf) == .Some(ri)
+    assert rider_input_empty() == RiderInput { forward: 0i8, strafe: 0i8, jump: false, sneak: false, sprint: false }
+
+    // event_target_entity only activates when EV_FLAG_ENTITY_INTERACT is set.
+    let ev: EventContext = event_context_empty()
+    ev.block_hash = 0x0000_0001_0000_002Au64
+    assert event_target_entity(ev) == ai.ENTITY_NULL
+    ev.flags = EV_FLAG_ENTITY_INTERACT
+    assert event_target_entity(ev).bits == 0x0000_0001_0000_002Au64
+
+    let s = sim_new()
+    defer sim_close(move s)
+    let r1: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 10u64 }
+    let r2: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 11u64 }
+    sim_set_rider_input(s, r1, ri)
+
+    let veh: ai.EntityId = ai.ENTITY_NULL
+    provide { SimHost(s) } {
+        veh = WorldWrite.spawn_entity(1u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 1.0f32, 1.5f32, 20.0f32)
+        assert veh.bits != 0u64
+        // Reject null, self-mount, and out-of-range seat.
+        assert !WorldWrite.entity_mount(ai.ENTITY_NULL, veh, 0u32)
+        assert !WorldWrite.entity_mount(veh, veh, 0u32)
+        assert !WorldWrite.entity_mount(r1, veh, MAX_ENTITY_SEATS)
+
+        // Mount into seat 2 then seat 0; passengers come back in ascending seat order.
+        assert WorldWrite.entity_mount(r1, veh, 2u32)
+        assert !WorldWrite.entity_mount(r2, veh, 2u32)
+        assert WorldWrite.entity_mount(r2, veh, 0u32)
+        let out: [ai.EntityId; 4] = [ai.ENTITY_NULL; 4]
+        assert WorldRead.entity_passengers(veh, mut out) == 2u32
+        assert out[0u64] == r2 && out[1u64] == r1
+
+        assert WorldRead.rider_input(r1) == ri
+        assert WorldRead.rider_input(r2) == rider_input_empty()
+
+        // Pose updates reject non-finite values and record finite ones.
+        let nan64: f64 = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+        let inf32: f32 = std.f32.from_bits(0x7F80_0000u32)
+        assert !WorldWrite.entity_set_pose(veh, nan64, 64.0f64, 0.0f64, 0.0f32, 0.0f32)
+        assert !WorldWrite.entity_set_pose(veh, 1.0f64, 64.0f64, 2.0f64, inf32, 0.0f32)
+        assert WorldWrite.entity_set_pose(veh, 12.5f64, 65.0f64, -3.25f64, 90.0f32, -5.0f32)
+
+        assert WorldWrite.entity_dismount(r2)
+        assert !WorldWrite.entity_dismount(r2)
+        assert WorldRead.entity_passengers(veh, mut out) == 1u32 && out[0u64] == r1
+
+        // Despawning the vehicle clears remaining passenger links.
+        assert WorldWrite.entity_despawn(veh)
+        assert WorldRead.entity_passengers(veh, mut out) == 0u32
+    }
+    let .Some((pos, yaw, pitch)) = sim_entity_pose(s, veh) else { assert false; return }
+    assert pos.x == 12.5f64 && pos.y == 65.0f64 && pos.z == -3.25f64 && yaw == 90.0f32 && pitch == -5.0f32
+}

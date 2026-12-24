@@ -1814,6 +1814,12 @@ pub struct SimState {
     pub menu_actions: Vec<SimMenuAction>
     /// Last `abi_vtable.SVC_ERR_*` recorded by `SimHost` for an invalid `MenuWrite` call (`0` when none).
     pub menu_last_error: i32
+    /// Active simulated `(vehicle, rider, seat)` riding links.
+    pub ride_links: Vec<SimRideLink>
+    /// Simulated per-rider `RiderInput` snapshots read by `WorldRead.rider_input`.
+    pub rider_inputs: Vec<SimRiderInputEntry>
+    /// Simulated entity poses written by `WorldWrite.entity_set_pose`.
+    pub entity_poses: Vec<SimEntityPose>
 }
 
 /// Discriminant for a queued `MenuWrite.menu_click` action in `SimMenuAction.op`.
@@ -2006,6 +2012,9 @@ pub fn SimState.new() -> SimState {
         menu_offers: Vec.new<MenuOffer>()
         menu_actions: Vec.new<SimMenuAction>()
         menu_last_error: 0i32
+        ride_links: Vec.new<SimRideLink>()
+        rider_inputs: Vec.new<SimRiderInputEntry>()
+        entity_poses: Vec.new<SimEntityPose>()
     }
 }
 
@@ -2594,5 +2603,212 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.terrain_region_submits.clear()
         st.mouse_captured = false
         st.scroll = 0.0f32
+    })
+}
+
+/// One simulated `(vehicle, rider, seat)` riding link inside `SimState`.
+@derive(Copy, Eq)
+pub struct SimRideLink {
+    /// Vehicle entity handle.
+    pub vehicle: ai.EntityId
+    /// Seated passenger entity handle.
+    pub rider: ai.EntityId
+    /// Zero-based seat index (`0..MAX_ENTITY_SEATS`).
+    pub seat: u32
+}
+
+/// One simulated per-rider `RiderInput` entry inside `SimState`.
+@derive(Copy, Eq)
+pub struct SimRiderInputEntry {
+    /// Rider entity handle.
+    pub rider: ai.EntityId
+    /// Latest simulated movement input.
+    pub input: RiderInput
+}
+
+/// One simulated entity pose snapshot recorded by `WorldWrite.entity_set_pose`.
+@derive(Copy, Eq)
+pub struct SimEntityPose {
+    /// Entity handle.
+    pub entity: ai.EntityId
+    /// World-space X coordinate.
+    pub x: f64
+    /// World-space Y coordinate.
+    pub y: f64
+    /// World-space Z coordinate.
+    pub z: f64
+    /// Facing yaw in degrees.
+    pub yaw: f32
+    /// Facing pitch in degrees.
+    pub pitch: f32
+}
+
+/// Copies up to `out.len()` simulated passengers of `vehicle` ordered by ascending seat index.
+pub fn sim_entity_passengers_locked(st: SimState, vehicle: ai.EntityId, mut out: [ai.EntityId]) -> u32 {
+    if vehicle.bits == 0u64 || out.len() == 0u64 {
+        return 0u32
+    }
+    let written: u64 = 0u64
+    let seat: u32 = 0u32
+    while seat < MAX_ENTITY_SEATS && written < out.len() {
+        let i: u64 = 0u64
+        while i < st.ride_links.len() {
+            let lk: SimRideLink = st.ride_links[i]
+            if lk.vehicle.bits == vehicle.bits && lk.seat == seat {
+                out[written] = lk.rider
+                written += 1u64
+                break
+            }
+            i += 1u64
+        }
+        seat += 1u32
+    }
+    written.to_u32()
+}
+
+/// Returns the simulated `RiderInput` for `rider`, or `rider_input_empty()` when unset.
+pub fn sim_rider_input_locked(st: SimState, rider: ai.EntityId) -> RiderInput {
+    if rider.bits == 0u64 {
+        return rider_input_empty()
+    }
+    let i: u64 = 0u64
+    while i < st.rider_inputs.len() {
+        if st.rider_inputs[i].rider.bits == rider.bits {
+            return st.rider_inputs[i].input
+        }
+        i += 1u64
+    }
+    rider_input_empty()
+}
+
+/// Mounts `rider` onto `vehicle` at `seat` inside `st`, rejecting null IDs, self-mounts,
+/// `seat >= MAX_ENTITY_SEATS`, and seats occupied by a different rider.
+pub fn sim_entity_mount_locked(mut st: SimState, rider: ai.EntityId, vehicle: ai.EntityId, seat: u32) -> bool {
+    if rider.bits == 0u64 || vehicle.bits == 0u64 || rider.bits == vehicle.bits || seat >= MAX_ENTITY_SEATS {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.ride_links.len() {
+        let lk: SimRideLink = st.ride_links[i]
+        if lk.vehicle.bits == vehicle.bits && lk.seat == seat && lk.rider.bits != rider.bits {
+            return false
+        }
+        i += 1u64
+    }
+    let _rm: bool = sim_entity_dismount_locked(mut st, rider)
+    st.ride_links.push(SimRideLink { vehicle: vehicle, rider: rider, seat: seat })
+    true
+}
+
+/// Removes `rider`'s simulated riding link from `st`; returns `true` if `rider` was mounted.
+pub fn sim_entity_dismount_locked(mut st: SimState, rider: ai.EntityId) -> bool {
+    if rider.bits == 0u64 {
+        return false
+    }
+    let dst: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = st.ride_links.len()
+    let removed: bool = false
+    while i < n {
+        let lk: SimRideLink = st.ride_links[i]
+        if lk.rider.bits == rider.bits {
+            removed = true
+        } else {
+            if dst != i {
+                st.ride_links[dst] = lk
+            }
+            dst += 1u64
+        }
+        i += 1u64
+    }
+    while st.ride_links.len() > dst {
+        let _ = st.ride_links.pop() catch { NotFound { .. } => SimRideLink { vehicle: ai.ENTITY_NULL, rider: ai.ENTITY_NULL, seat: 0u32 } }
+    }
+    removed
+}
+
+/// Removes all simulated riding links involving `entity` as either vehicle or rider.
+pub fn sim_remove_ride_links_for_locked(mut st: SimState, entity: ai.EntityId) {
+    let dst: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = st.ride_links.len()
+    while i < n {
+        let lk: SimRideLink = st.ride_links[i]
+        if lk.vehicle.bits != entity.bits && lk.rider.bits != entity.bits {
+            if dst != i {
+                st.ride_links[dst] = lk
+            }
+            dst += 1u64
+        }
+        i += 1u64
+    }
+    while st.ride_links.len() > dst {
+        let _ = st.ride_links.pop() catch { NotFound { .. } => SimRideLink { vehicle: ai.ENTITY_NULL, rider: ai.ENTITY_NULL, seat: 0u32 } }
+    }
+}
+
+/// Updates the simulated position and rotation of `entity` in `st`, rejecting null IDs,
+/// non-finite values, and unknown entities.
+pub fn sim_entity_set_pose_locked(
+    mut st: SimState,
+    entity: ai.EntityId,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    if entity.bits == 0u64
+        || !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z)
+        || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch)
+    {
+        return false
+    }
+    if !ai.EntityWorld.set_pos(mut st.entities, entity, x, y, z) {
+        return false
+    }
+    let rec: SimEntityPose = SimEntityPose { entity: entity, x: x, y: y, z: z, yaw: yaw, pitch: pitch }
+    let i: u64 = 0u64
+    while i < st.entity_poses.len() {
+        if st.entity_poses[i].entity.bits == entity.bits {
+            st.entity_poses[i] = rec
+            return true
+        }
+        i += 1u64
+    }
+    st.entity_poses.push(rec)
+    true
+}
+
+/// Sets the simulated `RiderInput` returned by `WorldRead.rider_input(rider)`.
+pub fn sim_set_rider_input(s: std.sync.Shared<std.sync.Mutex<SimState>>, rider: ai.EntityId, input: RiderInput) {
+    if rider.bits == 0u64 {
+        return
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.rider_inputs.len() {
+            if st.rider_inputs[i].rider.bits == rider.bits {
+                st.rider_inputs[i].input = input
+                return
+            }
+            i += 1u64
+        }
+        st.rider_inputs.push(SimRiderInputEntry { rider: rider, input: input })
+    })
+}
+
+/// Returns the last pose recorded for `entity` by `WorldWrite.entity_set_pose`, or `.None`.
+pub fn sim_entity_pose(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) -> Option<(Vec3d, f32, f32)> {
+    std.sync.Shared.with_mutex<SimState, Option<(Vec3d, f32, f32)>>(s, |mut st: SimState| -> Option<(Vec3d, f32, f32)> {
+        let i: u64 = 0u64
+        while i < st.entity_poses.len() {
+            let p: SimEntityPose = st.entity_poses[i]
+            if p.entity.bits == entity.bits {
+                return .Some((Vec3d { x: p.x, y: p.y, z: p.z }, p.yaw, p.pitch))
+            }
+            i += 1u64
+        }
+        .None
     })
 }

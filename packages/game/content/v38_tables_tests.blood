@@ -386,3 +386,83 @@ test "v38_mcnt_tables_4_5_6_malformed_and_legacy_0_3_compat" {
     assert wire.get_u64_le(la, 16u64) == expected_total
     assert la.len() == expected_total
 }
+@budget(max_heap_allocs: 0)
+priv fn v38_zero_alloc_seats_probe(raw: [u8], h: u64, mut out: [EntitySeat]) -> (u32, bool) {
+    find_entity_seats(raw, h, mut out)
+}
+
+test "mcnt MSET entity seats round-trip, backward compat, validation, and merge" {
+    // Plain entity pack without seats emits no MSET flag and no trailing bytes.
+    let bp: ContentPackBuilder = ContentPackBuilder.new()
+    bp.add_entity("ride", "plain", v38_make_wisp())
+    let plain: Vec<u8> = bp.finish()
+    assert (wire.get_u32_le(plain.view_of(), 8u64) & CONTENT_FLAG_ENTITY_SEATS) == 0u32
+    let out0: [EntitySeat; 4] = [entity_seat(0.0f32, 0.0f32, 0.0f32); 4]
+    assert v38_zero_alloc_seats_probe(plain.view_of(), id_hash("ride", "plain"), mut out0) == (0u32, false)
+
+    // Builder rejects missing entity, > MAX_ENTITY_SEATS, and non-finite coordinates.
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    assert !b.set_entity_seats("ride", "missing", [entity_seat(0.0f32, 0.5f32, 0.0f32)], false)
+    b.add_entity("ride", "skiff", v38_make_wisp())
+    b.add_entity("ride", "chair", v38_make_wisp())
+    b.add_entity("ride", "statue", v38_make_wisp())
+    let too_many: [EntitySeat; 17] = [entity_seat(0.0f32, 0.5f32, 0.0f32); 17]
+    assert !b.set_entity_seats("ride", "skiff", too_many, false)
+    let nan32: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    assert !b.set_entity_seats("ride", "skiff", [entity_seat(nan32, 0.5f32, 0.0f32)], false)
+
+    let skiff_seats: [EntitySeat; 2] = [
+        entity_seat(0.0f32, 0.6f32, 0.5f32),
+        entity_seat(0.0f32, 0.6f32, -0.75f32),
+    ]
+    assert b.set_entity_seats("ride", "skiff", skiff_seats, true)
+    assert b.set_entity_seats("ride", "chair", [entity_seat(0.0f32, 0.4f32, 0.0f32)], false)
+    let blob: Vec<u8> = b.finish()
+    let raw: [u8] = blob.view_of()
+    assert (wire.get_u32_le(raw, 8u64) & CONTENT_FLAG_ENTITY_SEATS) != 0u32
+
+    let .Ok(view) = ContentPackView.open(raw) else { assert false; return }
+    let skiff_h: u64 = id_hash("ride", "skiff")
+    let chair_h: u64 = id_hash("ride", "chair")
+    let statue_h: u64 = id_hash("ride", "statue")
+
+    let .Some(skiff_def) = find_entity(raw, skiff_h) else { assert false; return }
+    assert (skiff_def.flags & ENT_RIDEABLE) != 0u32
+    assert (skiff_def.flags & ENT_NO_SNEAK_DISMOUNT) != 0u32
+
+    let got: [EntitySeat; 4] = [entity_seat(0.0f32, 0.0f32, 0.0f32); 4]
+    let (sn, s_no_sneak): (u32, bool) = v38_zero_alloc_seats_probe(raw, skiff_h, mut got)
+    assert sn == 2u32 && s_no_sneak
+    assert got[0u64] == skiff_seats[0u64] && got[1u64] == skiff_seats[1u64]
+
+    let (cn, c_no_sneak): (u32, bool) = v38_zero_alloc_seats_probe(raw, chair_h, mut got)
+    assert cn == 1u32 && !c_no_sneak
+    assert got[0u64] == entity_seat(0.0f32, 0.4f32, 0.0f32)
+
+    let .Some(statue_idx) = find_index(raw, TBL_ENTITY, statue_h) else { assert false; return }
+    assert view.entity_seats(raw, statue_idx).is_none()
+
+    // Corrupt MSET magic and reserved flag bit are rejected.
+    let mset_off: u64 = wire.get_u32_le(raw, CONTENT_HEADER_BYTES + TBL_ENTITY * 16u64 + 12u64).to_u64()
+    let bad_magic: Vec<u8> = v38_clone_vec(raw)
+    wire.put_u32_le(mut bad_magic.view_of_mut(), mset_off, 0xDEAD_BEEFu32)
+    v38_resign_mcnt(mut bad_magic)
+    assert ContentPackView.open(bad_magic.view_of()) is .Err(.BadMagic)
+
+    let bad_flag: Vec<u8> = v38_clone_vec(raw)
+    bad_flag[mset_off + ENTITY_SEAT_HEADER_BYTES + 7u64] = 0x80u8
+    v38_resign_mcnt(mut bad_flag)
+    assert ContentPackView.open(bad_flag.view_of()) is .Err(.TableOutOfBounds)
+
+    // Merging two packs preserves MSET seats and no_sneak_dismount.
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_entity("other", "cart", v38_make_wisp())
+    assert b2.set_entity_seats("other", "cart", [entity_seat(0.25f32, 0.5f32, -0.25f32)], true)
+    let blob2: Vec<u8> = b2.finish()
+    let packs: [Vec<u8>; 2] = [v38_clone_vec(raw), blob2]
+    let .Ok(merged) = merge_content_packs_strict(packs) else { assert false; return }
+    let (mn, m_ns): (u32, bool) = find_entity_seats(merged.view_of(), skiff_h, mut got)
+    assert mn == 2u32 && m_ns && got[1u64] == skiff_seats[1u64]
+    let (on, o_ns): (u32, bool) = find_entity_seats(merged.view_of(), id_hash("other", "cart"), mut got)
+    assert on == 1u32 && o_ns && got[0u64] == entity_seat(0.25f32, 0.5f32, -0.25f32)
+}

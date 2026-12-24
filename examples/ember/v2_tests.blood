@@ -3291,6 +3291,9 @@ priv layer V2tGatedCloseWorldWrite(
     }
     fn entity_despawn(id: ai.EntityId) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_despawn(id) } }
     fn redstone_set(dim: i32, x: i32, y: i32, z: i32, power: u8) { provide { marrow.SimHost(s) } { marrow.WorldWrite.redstone_set(dim, x, y, z, power) } }
+    fn entity_mount(rider: ai.EntityId, vehicle: ai.EntityId, seat: u32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_mount(rider, vehicle, seat) } }
+    fn entity_dismount(rider: ai.EntityId) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_dismount(rider) } }
+    fn entity_set_pose(entity: ai.EntityId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_set_pose(entity, x, y, z, yaw, pitch) } }
 }
 
 priv fn v2t_forge_interact_event(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> marrow.EventContext {
