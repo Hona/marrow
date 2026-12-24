@@ -3138,6 +3138,11 @@ priv fn sync_bridge_from_core(
         i += 1u64
     }
 
+    b.raw_actions = core.raw_actions & wire.ACTION_VALID_MASK
+    b.actions_tapped = if use_frame_taps { core.actions_tapped_frame } else { core.actions_tapped_tick }
+    b.view_yaw = core.view_yaw
+    b.view_pitch = core.view_pitch
+    b.has_view_angles = core.has_view_angles
     b.key_mods = core.key_mods
     b.typed_chars.clear()
     let ci: u64 = 0u64
@@ -3723,6 +3728,15 @@ priv fn drain_agent_actions(
                 core.loader.slots[slot.to_u64()].enabled = on
                 core.loader.active_hooks_mask = loader_active_hooks_mask(core.loader)
             }
+            if !on {
+                let tbh: u64 = bridge_handle()
+                if tbh != 0u64 {
+                    let tb: HostBridge = std.hot.box_take<HostBridge>(tbh)
+                    rt_input_write_clear_slot(mut tb, slot)
+                    let _iw_ok: bool = rt_flush_pending_input_write(mut tb)
+                    std.hot.box_put<HostBridge>(tbh, move tb)
+                }
+            }
             mask_dirty = true
         }
         ti += 1u64
@@ -3934,6 +3948,7 @@ priv fn flush_bridge_outputs(
     let _chat_n: u64 = rt_flush_pending_chats(mut b)
     let _intern_n: u64 = rt_flush_pending_component_interns(mut b)
     let _cf_n: u64 = rt_flush_pending_chunk_forces(mut b)
+    let _iw_ok: bool = rt_flush_pending_input_write(mut b)
     rt_commit_live_world_to_core(mut core, mut b)
     std.hot.box_put<HostBridge>(bh, move b)
 
@@ -3971,6 +3986,12 @@ priv fn flush_bridge_outputs(
             if s.to_u64() < core.loader.slots.len() && core.loader.slots[s.to_u64()].active {
                 core.loader.slots[s.to_u64()].enabled = toggles[ti].1
                 core.loader.active_hooks_mask = loader_active_hooks_mask(core.loader)
+            }
+            if !toggles[ti].1 {
+                let tb: HostBridge = std.hot.box_take<HostBridge>(bh)
+                rt_input_write_clear_slot(mut tb, s)
+                let _iw_ok: bool = rt_flush_pending_input_write(mut tb)
+                std.hot.box_put<HostBridge>(bh, move tb)
             }
         }
         ti += 1u64
@@ -7145,6 +7166,14 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     rt_pending_chats_clear(mut b)
     rt_pending_component_interns_clear(mut b)
     rt_pending_chunk_forces_clear(mut b)
+    rt_input_write_clear_all(mut b)
+    b.raw_actions = 0u32
+    b.prev_actions_down = 0u32
+    b.actions_tapped = 0u32
+    b.view_yaw = 0.0f32
+    b.view_pitch = 0.0f32
+    b.has_view_angles = false
+    b.last_sent_hold_mask = 0u32
     b.prev_keys_down = [0u64; 8]
     b.extra_content_packs.clear()
     b.block_hash_by_def_id.clear()
@@ -7400,6 +7429,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         out_flags = out_flags | rt_gl_aux_apply_agent_key_mirror(mut core, frame_addr, screen_consumed, true)
         out_flags = out_flags | rt_apply_agent_mouse_mirror(mut core, frame_addr, mouse_suppressed, true)
         core.keys_tapped_tick = [0u64; 8]
+        core.actions_tapped_tick = 0u32
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_TICK)
     } else if hook_bit == wire.HOOK_SERVER_TICK {
         let ran_srv: bool = false
@@ -8406,10 +8436,12 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     if hook_bit == wire.HOOK_FRAME_END {
         if bh != 0u64 {
             let b_k: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let _iw_ok: bool = rt_flush_pending_input_write(mut b_k)
             rt_advance_bridge_key_edges(mut b_k)
             std.hot.box_put<HostBridge>(bh, move b_k)
         }
         core.keys_tapped_frame = [0u64; 8]
+        core.actions_tapped_frame = 0u32
         core.typed_chars.clear()
         core.scroll_y = 0.0f32
     }

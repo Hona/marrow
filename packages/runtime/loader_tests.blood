@@ -275,8 +275,8 @@ test "bmod_loader_header_validation_vtable_nulling_and_quarantine" {
         assert validate_bmod_header_for_slot(bad_cap, allowed, abi_vtable.VALID_HOOKS_MASK) is .Err(e7)
             && e7 == abi_vtable.VtableErr.CapsDenied
 
-        // Build 152 B vtable and verify ungranted fn_*_call pointers are strictly nulled.
-        let tramps: [u64; 11] = [0u64; 11]
+        // Build 160 B vtable and verify ungranted fn_*_call pointers are strictly nulled.
+        let tramps: [u64; 12] = [0u64; 12]
         let si: u32 = 0u32
         while si < abi_vtable.SVC_COUNT {
             tramps[si.to_u64()] = RtC.mrt_svc_trampoline_addr(si)
@@ -313,10 +313,11 @@ test "bmod_loader_header_validation_vtable_nulling_and_quarantine" {
         assert vt.fn_world_write_call == 0u64
         assert vt.fn_save_call == 0u64
         assert vt.fn_data_call == 0u64
+        assert vt.fn_input_write_call == 0u64
         assert vt.fn_log_call == 0x9999u64
 
         // Null trampoline for a granted service fails closed.
-        let bad_tramps: [u64; 11] = tramps
+        let bad_tramps: [u64; 12] = tramps
         bad_tramps[abi_vtable.SVC_UI.to_u64()] = 0u64
         assert build_slot_vtable(3u32, granted, 0u64, abi_vtable.SVC_ALL_MASK, wire.MC_26_1_2, bad_tramps, 0u64, 0u64).is_none()
 
@@ -751,7 +752,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 153u32
+        assert total_ops == 160u32
 
         // Contiguous OP_WR_PLAYER_SELECTED_SLOT (0x070F) and bounds check at 0x0710.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -3125,7 +3126,7 @@ priv struct MockReloadState {
 }
 
 priv fn mock_reload_view(slot: u32) -> str needs { sys.SysC, RtC } {
-    let vt: [u8; 152] = [0u8; 152]
+    let vt: [u8; 160] = [0u8; 160]
     sys.SysC.msys_mem_copy(RtC.mrt_vtable_addr(slot), mut vt)
     let none: [u8; 0] = []
     let out: [u8; 8] = [0u8; 8]
@@ -6067,8 +6068,8 @@ priv fn lt_zero_alloc_chunk_force(
 
 test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
     provide { sys.SysC, RtC } {
-        assert abi_vtable.VTABLE_BYTES == 152u64
-        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 152u64
+        assert abi_vtable.VTABLE_BYTES == 160u64
+        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 160u64
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
         assert marrow.OP_WW_CHUNK_FORCE == 0x0814u32
         assert marrow.CHUNK_FORCE_REQ_WIRE_BYTES == 16u64
@@ -6420,8 +6421,8 @@ priv fn lt_make_len_prefixed(body: [u8]) -> Vec<u8> {
 
 test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
     provide { sys.SysC, RtC } {
-        assert abi_vtable.VTABLE_BYTES == 152u64
-        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 152u64
+        assert abi_vtable.VTABLE_BYTES == 160u64
+        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 160u64
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
 
         ensure_slots()
@@ -6713,8 +6714,8 @@ priv fn lt_zero_alloc_drops_and_ci_dispatch(
 
 test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
     provide { sys.SysC, RtC } {
-        assert abi_vtable.VTABLE_BYTES == 152u64
-        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 152u64
+        assert abi_vtable.VTABLE_BYTES == 160u64
+        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 160u64
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
         assert wire.OUT_SUPPRESS_VANILLA_DROPS == (1u32 << 12u32)
         assert wire.CMD_COMPONENT_INTERN == 34u16
@@ -9450,5 +9451,216 @@ test "issue_101_entity_mirror_ring_and_locomotion" {
         assert rt_sync_entity_mirror_from_bridge(mut b_done) == 0u32
         assert b_done.entity_mirror_ring_addr == 0u64 && b_done.entity_mirror_ring_len == 0u64
         std.hot.box_put<HostBridge>(bh, move b_done)
+    }
+}
+
+test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
+    provide { sys.SysC, RtC } {
+        assert wire.CMD_INPUT_WRITE == 40u16
+        assert cmd_is_client_domain(wire.CMD_INPUT_WRITE)
+        assert cmd_domain_for_opcode(wire.CMD_INPUT_WRITE, false) == CMD_DOMAIN_CLIENT
+        assert cmd_domain_for_opcode(wire.CMD_INPUT_WRITE, true) == CMD_DOMAIN_CLIENT
+
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let nb: HostBridge = HostBridge.new()
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        nb.ring_routes.is_dual = true
+        nb.ring_routes.client_cmd = cc
+        nb.ring_routes.server_cmd = sc
+        nb.view_yaw = 123.5f32
+        nb.view_pitch = -14.25f32
+        nb.has_view_angles = true
+        std.hot.box_put<HostBridge>(bh, move nb)
+        defer {
+            let _drop: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+
+        let slot_a: u32 = 2u32
+        let slot_b: u32 = 3u32
+        let rw_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_INPUT | abi_vtable.SVC_BIT_INPUT_WRITE
+        let ro_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_INPUT
+        RtC.mrt_slot_caps_set(slot_a, ro_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_b, rw_caps, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+        }
+
+        let out1: [u8; 1] = [0u8; 1]
+        let out8: [u8; 8] = [0u8; 8]
+        let empty_out: [u8; 1] = [0u8; 1]
+        let hold_fwd_on: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 1u8]
+        let hold_fwd_off: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 0u8]
+        let req_fwd: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+
+        // 1. Capability denial when mod lacks .InputWrite.
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_fwd_on, mut empty_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_CLICK, req_fwd, mut empty_out) == abi_vtable.SVC_ERR_DENIED
+
+        // 2. Grant .InputWrite to slot_a; verify .Server hook denial (both mask and is_server_hook guard).
+        RtC.mrt_slot_caps_set(slot_a, rw_caps, BMOD_SLOT_FLAG_ACTIVE)
+        assert (manifest.hook_allowed_svc_mask(manifest.HOOK_SERVER_TICK) & abi_vtable.SVC_BIT_INPUT_WRITE) == 0u64
+        assert (manifest.hook_allowed_svc_mask(manifest.HOOK_CLIENT_TICK) & abi_vtable.SVC_BIT_INPUT_WRITE) != 0u64
+        {
+            let bs: HostBridge = std.hot.box_take<HostBridge>(bh)
+            bs.is_server_hook = true
+            std.hot.box_put<HostBridge>(bh, move bs)
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_fwd_on, mut empty_out) == abi_vtable.SVC_ERR_DENIED
+        {
+            let bs: HostBridge = std.hot.box_take<HostBridge>(bh)
+            bs.is_server_hook = false
+            std.hot.box_put<HostBridge>(bh, move bs)
+        }
+
+        // 3. Invalid action IDs, bad held byte, and NaN/Inf turn deltas return SVC_ERR_BAD_ARG.
+        let bad_act: [u8; 4] = [9u8, 0u8, 0u8, 0u8]
+        let bad_hold_act: [u8; 5] = [9u8, 0u8, 0u8, 0u8, 1u8]
+        let bad_hold_bool: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 2u8]
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, slot_a, marrow.OP_INPUT_ACTION_DOWN, bad_act, mut out1) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, slot_a, marrow.OP_INPUT_ACTION_RAW_DOWN, bad_act, mut out1) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, slot_a, marrow.OP_INPUT_ACTION_JUST_PRESSED, bad_act, mut out1) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, bad_hold_act, mut empty_out) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, bad_hold_bool, mut empty_out) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_CLICK, bad_act, mut empty_out) == abi_vtable.SVC_ERR_BAD_ARG
+        let bad_turn: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut bad_turn, 0u64, 0x7FC0_0000u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_TURN_VIEW, bad_turn, mut empty_out) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_f32_le(mut bad_turn, 0u64, 1.0f32)
+        wire.put_u32_le(mut bad_turn, 4u64, 0x7F80_0000u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_TURN_VIEW, bad_turn, mut empty_out) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // 4. view_angles returns published local player (yaw, pitch).
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, slot_a, marrow.OP_INPUT_VIEW_ANGLES, "", mut out8) >= 0i32
+        assert wire.get_f32_le(out8, 0u64) == 123.5f32 && wire.get_f32_le(out8, 4u64) == -14.25f32
+
+        // 5. Per-mod hold OR-ing: releasing mod A keeps mod B's hold; raw_down ignores mod holds.
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_fwd_on, mut empty_out) == abi_vtable.SVC_ERR_OK
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_fwd_on, mut empty_out) == abi_vtable.SVC_ERR_OK
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, slot_a, marrow.OP_INPUT_ACTION_DOWN, req_fwd, mut out1) >= 0i32 && out1[0u64] == 1u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, slot_a, marrow.OP_INPUT_ACTION_RAW_DOWN, req_fwd, mut out1) >= 0i32 && out1[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, slot_a, marrow.OP_INPUT_ACTION_JUST_PRESSED, req_fwd, mut out1) >= 0i32 && out1[0u64] == 1u8
+
+        // Queue one-shot click + accumulated turn across both mods and flush to client_cmd only.
+        let req_atk: [u8; 4] = [7u8, 0u8, 0u8, 0u8]
+        let turn_a: [u8; 8] = [0u8; 8]
+        wire.put_f32_le(mut turn_a, 0u64, 10.0f32)
+        wire.put_f32_le(mut turn_a, 4u64, -3.0f32)
+        let turn_b: [u8; 8] = [0u8; 8]
+        wire.put_f32_le(mut turn_b, 0u64, 5.5f32)
+        wire.put_f32_le(mut turn_b, 4u64, 1.0f32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_CLICK, req_atk, mut empty_out) == abi_vtable.SVC_ERR_OK
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_TURN_VIEW, turn_a, mut empty_out) == abi_vtable.SVC_ERR_OK
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_TURN_VIEW, turn_b, mut empty_out) == abi_vtable.SVC_ERR_OK
+        {
+            let bf: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert rt_flush_pending_input_write(mut bf)
+            // Second flush with unchanged hold and drained clicks/turns emits nothing.
+            assert rt_flush_pending_input_write(mut bf)
+            rt_advance_bridge_key_edges(mut bf)
+            std.hot.box_put<HostBridge>(bh, move bf)
+        }
+        let cbuf: [u8; 32] = [0u8; 32]
+        let .Some((op1, _fl1, n1)) = dual_ring_cmd_pop(cc, mut cbuf) else { assert false; return }
+        assert op1 == wire.CMD_INPUT_WRITE && n1 == 16u32
+        let .Some(dec1) = wire.decode_cmd_input_write(cbuf[0u64..16u64]) else { assert false; return }
+        assert dec1.hold_mask == 1u32 && dec1.click_mask == (1u32 << 7u32)
+        assert dec1.delta_yaw == 15.5f32 && dec1.delta_pitch == -2.0f32
+        assert dual_ring_cmd_pop(cc, mut cbuf).is_none()
+        assert dual_ring_cmd_pop(sc, mut cbuf).is_none()
+
+        // Rising edge cleared after edge advance; releasing slot_a keeps slot_b's hold.
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, slot_a, marrow.OP_INPUT_ACTION_JUST_PRESSED, req_fwd, mut out1) >= 0i32 && out1[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_fwd_off, mut empty_out) == abi_vtable.SVC_ERR_OK
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, slot_a, marrow.OP_INPUT_ACTION_DOWN, req_fwd, mut out1) >= 0i32 && out1[0u64] == 1u8
+
+        // 6. GUI screen open suppresses mod hold and drops queued clicks/turns.
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_ACTION_CLICK, req_atk, mut empty_out) == abi_vtable.SVC_ERR_OK
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_TURN_VIEW, turn_b, mut empty_out) == abi_vtable.SVC_ERR_OK
+        {
+            let bf: HostBridge = std.hot.box_take<HostBridge>(bh)
+            bf.screen_open = true
+            assert rt_flush_pending_input_write(mut bf)
+            bf.screen_open = false
+            std.hot.box_put<HostBridge>(bh, move bf)
+        }
+        let .Some((op2, _fl2, n2)) = dual_ring_cmd_pop(cc, mut cbuf) else { assert false; return }
+        assert op2 == wire.CMD_INPUT_WRITE && n2 == 16u32
+        let .Some(dec2) = wire.decode_cmd_input_write(cbuf[0u64..16u64]) else { assert false; return }
+        assert dec2.hold_mask == 0u32 && dec2.click_mask == 0u32 && dec2.delta_yaw == 0.0f32 && dec2.delta_pitch == 0.0f32
+
+        // 7. Quarantine clears stuck holds, queued clicks, and queued turns for slot_b only.
+        let ldr: BmodLoader = BmodLoader.new()
+        ldr.slots[slot_a.to_u64()].active = true
+        ldr.slots[slot_a.to_u64()].enabled = true
+        ldr.slots[slot_b.to_u64()].active = true
+        ldr.slots[slot_b.to_u64()].enabled = true
+        let hold_jump_on: [u8; 5] = [4u8, 0u8, 0u8, 0u8, 1u8]
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_jump_on, mut empty_out) == abi_vtable.SVC_ERR_OK
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_ACTION_CLICK, req_atk, mut empty_out) == abi_vtable.SVC_ERR_OK
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_TURN_VIEW, turn_b, mut empty_out) == abi_vtable.SVC_ERR_OK
+        quarantine_slot(mut ldr, slot_b, "boom")
+        {
+            let bc: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert bc.mod_held_actions[slot_b.to_u64()] == 0u32
+            assert bc.mod_click_actions[slot_b.to_u64()] == 0u32
+            assert bc.mod_turn_dyaw[slot_b.to_u64()] == 0.0f32
+            assert bc.mod_turn_dpitch[slot_b.to_u64()] == 0.0f32
+            assert bc.mod_held_union == (1u32 << 4u32)
+            std.hot.box_put<HostBridge>(bh, move bc)
+        }
+
+        // 8. Reload-range helper and unload_bmod_slot clear slot_a's hold while keeping physical raw_actions.
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_CLICK, req_atk, mut empty_out) == abi_vtable.SVC_ERR_OK
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_TURN_VIEW, turn_a, mut empty_out) == abi_vtable.SVC_ERR_OK
+        clear_bridge_input_write_range(slot_a, 1u32)
+        {
+            let bc: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert bc.mod_held_union == 0u32
+            assert bc.mod_click_actions[slot_a.to_u64()] == 0u32
+            assert bc.mod_turn_dyaw[slot_a.to_u64()] == 0.0f32
+            bc.raw_actions = 1u32 << 4u32
+            std.hot.box_put<HostBridge>(bh, move bc)
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_jump_on, mut empty_out) == abi_vtable.SVC_ERR_OK
+        assert unload_bmod_slot(mut ldr, slot_a)
+        {
+            let bc: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert bc.mod_held_union == 0u32
+            assert rt_input_effective_actions(bc) == (1u32 << 4u32)
+            std.hot.box_put<HostBridge>(bh, move bc)
+        }
+
+        // 9. EV_ACTION_STATE updates RuntimeCore raw_actions, rising-edge taps, and finite view angles.
+        let core: RuntimeCore = RuntimeCore.new()
+        let yaw_bits: [u8; 4] = [0u8; 4]
+        wire.put_f32_le(mut yaw_bits, 0u64, -90.5f32)
+        apply_client_event(mut core, wire.EventRecord {
+            kind: wire.EV_ACTION_STATE,
+            mods: 0u16,
+            a: 0x0000_0205i32, // bit 9 (0x200) must be masked off by ACTION_VALID_MASK
+            b: wire.get_i32_le(yaw_bits, 0u64),
+            c: (22.25f32).to_bits(),
+        }, true)
+        assert core.raw_actions == 0x05u32
+        assert core.actions_tapped_tick == 0x05u32
+        assert core.actions_tapped_frame == 0x05u32
+        assert core.has_view_angles && core.view_yaw == -90.5f32 && core.view_pitch == 22.25f32
+        // Non-finite pitch leaves previous view angles intact.
+        apply_client_event(mut core, wire.EventRecord {
+            kind: wire.EV_ACTION_STATE,
+            mods: 0u16,
+            a: 0x01i32,
+            b: wire.get_i32_le(yaw_bits, 0u64),
+            c: 0x7FC0_0000u32,
+        }, true)
+        assert core.raw_actions == 0x01u32
+        assert core.view_yaw == -90.5f32 && core.view_pitch == 22.25f32
     }
 }

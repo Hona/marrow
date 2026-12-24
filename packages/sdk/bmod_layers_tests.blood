@@ -1040,7 +1040,7 @@ test "bmod_layers_all_11_services_118_methods_loopback" {
 test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
     let s = mock_invoker_new()
 
-    // Single-bit denial for every one of the 11 services while the other 10 are granted.
+    // Single-bit denial for every one of the 12 services while the other 11 are granted.
     let svc: u32 = 0u32
     while svc < abi_vtable.SVC_COUNT {
         mock_clear(s)
@@ -1061,6 +1061,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                 marrow.WorldWrite = BmodWorldWriteLayer(ctx),
                 marrow.Save = BmodSaveLayer(ctx),
                 marrow.Data = BmodDataLayer(ctx),
+                marrow.InputWrite = BmodInputWriteLayer(ctx),
             } {
                 match svc {
                     0u32 => {
@@ -1085,6 +1086,11 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert Input.mods_mask() == 0u8
                         assert !Input.key_just_pressed(KEY_SPACE)
                         assert !Input.key_just_released(KEY_SPACE)
+                        assert !Input.action_down(ACTION_FORWARD)
+                        assert !Input.action_raw_down(ACTION_FORWARD)
+                        assert !Input.action_just_pressed(ACTION_FORWARD)
+                        let (vy, vp): (f32, f32) = Input.view_angles()
+                        assert vy == 0.0f32 && vp == 0.0f32
                     },
                     2u32 => {
                         let b: [u8; 8] = [0u8; 8]
@@ -1174,6 +1180,11 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert Data.find_def_id(0u8, 1u64).is_none()
                         assert Data.canonical_hash(0u8, 1u32).is_none()
                         assert Data.read_clot_section(10u8, mut b) == -1i64
+                    },
+                    11u32 => {
+                        InputWrite.action_set_held(ACTION_FORWARD, true)
+                        InputWrite.action_click(ACTION_ATTACK)
+                        InputWrite.turn_view(5.0f32, -2.0f32)
                     },
                     _ => { assert false },
                 }

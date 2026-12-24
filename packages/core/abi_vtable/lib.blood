@@ -73,7 +73,7 @@ pub fn encode_per_slot_dispatch_arg(slot_offset: u32, hook_bit: u64) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Service group IDs (0..10) matching the capability-split SDK
+// Service group IDs (0..11) matching the capability-split SDK
 // ---------------------------------------------------------------------------
 
 /// Service group ID 0: core `Host` frame timing, pose, dimension, config, and logging
@@ -116,8 +116,12 @@ pub const SVC_SAVE: u32 = 9u32
 /// Service group ID 10: read-only `.clot` `Data` tables, tags, recipes, localization, and binary subtables.
 pub const SVC_DATA: u32 = 10u32
 
-/// Total number of capability-gated service groups (`SVC_CORE..=SVC_DATA`).
-pub const SVC_COUNT: u32 = 11u32
+/// Service group ID 11: client-only logical player action actuation and local view turning
+/// (`action_set_held`, `action_click`, `turn_view`).
+pub const SVC_INPUT_WRITE: u32 = 11u32
+
+/// Total number of capability-gated service groups (`SVC_CORE..=SVC_INPUT_WRITE`).
+pub const SVC_COUNT: u32 = 12u32
 
 // ---------------------------------------------------------------------------
 // Service capability bitmask constants (1 << SVC_*)
@@ -156,8 +160,11 @@ pub const SVC_BIT_SAVE: u64 = 1u64 << 9u32
 /// Capability bit granting access to `SVC_DATA`.
 pub const SVC_BIT_DATA: u64 = 1u64 << 10u32
 
-/// Bitmask covering all 11 service group capability bits (`0x07FF`).
-pub const SVC_ALL_MASK: u64 = 0x07FFu64
+/// Capability bit granting access to `SVC_INPUT_WRITE`.
+pub const SVC_BIT_INPUT_WRITE: u64 = 1u64 << 11u32
+
+/// Bitmask covering all 12 service group capability bits (`0x0FFF`).
+pub const SVC_ALL_MASK: u64 = 0x0FFFu64
 
 // ---------------------------------------------------------------------------
 // Service trampoline return codes (i32)
@@ -273,17 +280,17 @@ pub struct BmodHeader {
 }
 
 // ---------------------------------------------------------------------------
-// MarrowServiceVtable layout constants & @repr(C) struct (152 bytes)
+// MarrowServiceVtable layout constants & @repr(C) struct (160 bytes)
 // ---------------------------------------------------------------------------
 
-/// Exact byte size of `MarrowServiceVtable` (`4 * 4 + 3 * 8 + 2 * 4 + 13 * 8 = 152` bytes).
-pub const VTABLE_BYTES: u64 = 152u64
+/// Exact byte size of `MarrowServiceVtable` (`4 * 4 + 3 * 8 + 2 * 4 + 14 * 8 = 160` bytes).
+pub const VTABLE_BYTES: u64 = 160u64
 
 /// Required alignment in bytes of `MarrowServiceVtable` (`8`).
 pub const VTABLE_ALIGN: u64 = 8u64
 
-/// Total number of `u64` function-pointer slots in `MarrowServiceVtable` (`11` services + `log` + `alloc_scratch`).
-pub const VTABLE_FN_SLOT_COUNT: u32 = 13u32
+/// Total number of `u64` function-pointer slots in `MarrowServiceVtable` (`12` services + `log` + `alloc_scratch`).
+pub const VTABLE_FN_SLOT_COUNT: u32 = 14u32
 
 /// Byte offset of `MarrowServiceVtable.magic` (`u32`, `0x00`).
 pub const VTABLE_OFF_MAGIC: u64 = 0u64
@@ -345,13 +352,16 @@ pub const VTABLE_OFF_FN_SAVE_CALL: u64 = 120u64
 /// Byte offset of `MarrowServiceVtable.fn_data_call` (`u64`, `0x80`).
 pub const VTABLE_OFF_FN_DATA_CALL: u64 = 128u64
 
-/// Byte offset of `MarrowServiceVtable.fn_log_call` (`u64`, `0x88`).
-pub const VTABLE_OFF_FN_LOG_CALL: u64 = 136u64
+/// Byte offset of `MarrowServiceVtable.fn_input_write_call` (`u64`, `0x88`).
+pub const VTABLE_OFF_FN_INPUT_WRITE_CALL: u64 = 136u64
 
-/// Byte offset of `MarrowServiceVtable.fn_alloc_scratch` (`u64`, `0x90`).
-pub const VTABLE_OFF_FN_ALLOC_SCRATCH: u64 = 144u64
+/// Byte offset of `MarrowServiceVtable.fn_log_call` (`u64`, `0x90`).
+pub const VTABLE_OFF_FN_LOG_CALL: u64 = 144u64
 
-/// Host-provided `@repr(C)` service dispatch table handed to a dynamic `.bmod` (`152` bytes).
+/// Byte offset of `MarrowServiceVtable.fn_alloc_scratch` (`u64`, `0x98`).
+pub const VTABLE_OFF_FN_ALLOC_SCRATCH: u64 = 152u64
+
+/// Host-provided `@repr(C)` service dispatch table handed to a dynamic `.bmod` (`160` bytes).
 ///
 /// Each `fn_*_call` slot holds the raw address of an opcode-based typed-buffer trampoline
 /// matching `SVC_TRAMPOLINE_SIG`:
@@ -365,7 +375,7 @@ pub struct MarrowServiceVtable {
     pub magic: u32
     /// Must equal `ABI_VTABLE_VERSION` (`1`).
     pub abi_version: u32
-    /// Must equal `VTABLE_BYTES` (`152`).
+    /// Must equal `VTABLE_BYTES` (`160`).
     pub struct_size: u32
     /// Zero-based dynamic mod slot assigned by the runtime (`0..255` in `dynload.c`).
     pub mod_slot: u32
@@ -401,6 +411,8 @@ pub struct MarrowServiceVtable {
     pub fn_save_call: u64
     /// Trampoline pointer for `SVC_DATA` calls (`0` if unavailable or denied).
     pub fn_data_call: u64
+    /// Trampoline pointer for `SVC_INPUT_WRITE` calls (`0` if unavailable or denied).
+    pub fn_input_write_call: u64
     /// Direct host logging trampoline pointer for fast diagnostics (`0` if unavailable).
     pub fn_log_call: u64
     /// Direct host scratch-buffer allocator trampoline pointer (`0` if unavailable).
@@ -488,6 +500,7 @@ pub fn svc_name(svc_id: u32) -> str {
         8u32 => "world_write",
         9u32 => "save",
         10u32 => "data",
+        11u32 => "input_write",
         _ => "",
     }
 }
@@ -679,6 +692,7 @@ pub fn vtable_empty() -> MarrowServiceVtable {
         fn_world_write_call: 0u64
         fn_save_call: 0u64
         fn_data_call: 0u64
+        fn_input_write_call: 0u64
         fn_log_call: 0u64
         fn_alloc_scratch: 0u64
     }
@@ -707,6 +721,7 @@ pub fn vtable_clone(vt: MarrowServiceVtable) -> MarrowServiceVtable {
         fn_world_write_call: vt.fn_world_write_call
         fn_save_call: vt.fn_save_call
         fn_data_call: vt.fn_data_call
+        fn_input_write_call: vt.fn_input_write_call
         fn_log_call: vt.fn_log_call
         fn_alloc_scratch: vt.fn_alloc_scratch
     }
@@ -726,6 +741,7 @@ pub fn vtable_slot_fn(vt: MarrowServiceVtable, svc_id: u32) -> u64 {
         8u32 => vt.fn_world_write_call,
         9u32 => vt.fn_save_call,
         10u32 => vt.fn_data_call,
+        11u32 => vt.fn_input_write_call,
         _ => 0u64,
     }
 }
@@ -795,6 +811,7 @@ pub fn vtable_encode(vt: MarrowServiceVtable, mut out: [u8]) -> bool {
     wire.put_u64_le(mut out, VTABLE_OFF_FN_WORLD_WRITE_CALL, vt.fn_world_write_call)
     wire.put_u64_le(mut out, VTABLE_OFF_FN_SAVE_CALL, vt.fn_save_call)
     wire.put_u64_le(mut out, VTABLE_OFF_FN_DATA_CALL, vt.fn_data_call)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_INPUT_WRITE_CALL, vt.fn_input_write_call)
     wire.put_u64_le(mut out, VTABLE_OFF_FN_LOG_CALL, vt.fn_log_call)
     wire.put_u64_le(mut out, VTABLE_OFF_FN_ALLOC_SCRATCH, vt.fn_alloc_scratch)
     true
@@ -827,6 +844,7 @@ pub fn vtable_decode(src: [u8]) -> Option<MarrowServiceVtable> {
         fn_world_write_call: wire.get_u64_le(src, VTABLE_OFF_FN_WORLD_WRITE_CALL)
         fn_save_call: wire.get_u64_le(src, VTABLE_OFF_FN_SAVE_CALL)
         fn_data_call: wire.get_u64_le(src, VTABLE_OFF_FN_DATA_CALL)
+        fn_input_write_call: wire.get_u64_le(src, VTABLE_OFF_FN_INPUT_WRITE_CALL)
         fn_log_call: wire.get_u64_le(src, VTABLE_OFF_FN_LOG_CALL)
         fn_alloc_scratch: wire.get_u64_le(src, VTABLE_OFF_FN_ALLOC_SCRATCH)
     })
@@ -904,7 +922,7 @@ pub fn bmod_trampoline_doc(mod_ns: str, hooks_mask: u64, caps_required: u64) -> 
     b.push_str("//   ffi: Ffi { symbols: [\"bmod_entry\"] }\n")
     b.push_str("// ABI magic: ")
     push_hex_u32(mut b, ABI_VTABLE_MAGIC)
-    b.push_str("u32 (\"MVT1\"), version: 1u32, header bytes: 88u64, vtable bytes: 152u64.\n\n")
+    b.push_str("u32 (\"MVT1\"), version: 1u32, header bytes: 88u64, vtable bytes: 160u64.\n\n")
 
     b.push_str("priv const BMOD_HOOKS_MASK: u64 = ")
     push_hex_u64(mut b, hooks_mask)

@@ -1536,3 +1536,74 @@ test "checks ShaderPackMetaWire LE codec, unmapped zero clamping, and invalid le
 
     assert wire_test_pack_meta_zero_alloc()
 }
+
+@budget(max_heap_allocs: 0)
+priv fn wire_test_input_write_zero_alloc() -> bool {
+    let cmd: InputWriteCmd = InputWriteCmd {
+        hold_mask: 0x105u32,
+        click_mask: 0x180u32,
+        delta_yaw: 12.5f32,
+        delta_pitch: -7.25f32,
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    if encode_cmd_input_write(cmd, mut buf) != CMD_INPUT_WRITE_BYTES {
+        return false
+    }
+    decode_cmd_input_write(buf) == .Some(cmd)
+}
+
+test "CMD_INPUT_WRITE, EV_ACTION_STATE, and ABI_CAP_INPUT_WRITE preserve ABI_SCHEMA_HASH and validate strictly" {
+    let schema: AbiSchema = canonical_abi_schema()
+    assert ABI_SCHEMA_HASH == 0xDDF946659267068Cu64
+    assert compute_abi_schema_hash(schema) == ABI_SCHEMA_HASH
+    assert ABI_CAP_INPUT_WRITE == (1u64 << 10u64)
+    assert ABI_CAP_ENGINE_MASK == 0x0000_07FFu64
+    assert ABI_CAP_VALID_MASK == 0x0007_07FFu64
+    assert ACTION_COUNT == 9u32 && ACTION_VALID_MASK == 0x1FFu32
+    assert EV_ACTION_STATE == 24u16
+    assert CMD_INPUT_WRITE == 40u16 && CMD_INPUT_WRITE_BYTES == 16u64
+
+    assert wire_test_input_write_zero_alloc()
+
+    // Reject out-of-range masks and non-finite turn deltas without mutating dst.
+    let nan_f: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let inf_f: f32 = std.f32.from_bits(0x7F80_0000u32)
+    let ninf_f: f32 = std.f32.from_bits(0xFF80_0000u32)
+    let bad_cmds: [InputWriteCmd; 5] = [
+        InputWriteCmd { hold_mask: 0x200u32, click_mask: 0u32, delta_yaw: 0.0f32, delta_pitch: 0.0f32 },
+        InputWriteCmd { hold_mask: 0u32, click_mask: 0x200u32, delta_yaw: 0.0f32, delta_pitch: 0.0f32 },
+        InputWriteCmd { hold_mask: 0u32, click_mask: 0u32, delta_yaw: nan_f, delta_pitch: 0.0f32 },
+        InputWriteCmd { hold_mask: 0u32, click_mask: 0u32, delta_yaw: 0.0f32, delta_pitch: inf_f },
+        InputWriteCmd { hold_mask: 0u32, click_mask: 0u32, delta_yaw: ninf_f, delta_pitch: 0.0f32 },
+    ]
+    for i in 0u64..5u64 {
+        let dst: [u8; 16] = [0xAAu8; 16]
+        assert encode_cmd_input_write(bad_cmds[i], mut dst) == 0u64
+        assert dst[0u64] == 0xAAu8 && dst[15u64] == 0xAAu8
+    }
+
+    // Reject short/long and corrupt raw payloads on decode.
+    let short_buf: [u8; 15] = [0u8; 15]
+    let long_buf: [u8; 17] = [0u8; 17]
+    assert encode_cmd_input_write(InputWriteCmd { hold_mask: 0u32, click_mask: 0u32, delta_yaw: 0.0f32, delta_pitch: 0.0f32 }, mut short_buf) == 0u64
+    assert decode_cmd_input_write(short_buf) is .None
+    assert decode_cmd_input_write(long_buf) is .None
+    let raw_bad: [u8; 16] = [0u8; 16]
+    put_u32_le(mut raw_bad, CMD_INPUT_WRITE_OFF_HOLD_MASK, 0x200u32)
+    assert decode_cmd_input_write(raw_bad) is .None
+    put_u32_le(mut raw_bad, CMD_INPUT_WRITE_OFF_HOLD_MASK, 0u32)
+    put_u32_le(mut raw_bad, CMD_INPUT_WRITE_OFF_DELTA_PITCH, 0x7FC0_0001u32)
+    assert decode_cmd_input_write(raw_bad) is .None
+
+    // Codegen parity for Blood and Java.
+    let blood_src: str = emit_blood_abi(schema)
+    let java_src: str = emit_java_host_abi(schema)
+    assert blood_src.contains("pub const CAP_INPUT_WRITE: u64 = 1u64 << 10u64")
+    assert blood_src.contains("pub const EV_ACTION_STATE: u16 = 24u16")
+    assert blood_src.contains("pub const CMD_INPUT_WRITE: u16 = 40u16")
+    assert blood_src.contains("40u16 => CAP_INPUT_WRITE,")
+    assert java_src.contains("public static final long CAP_INPUT_WRITE = 1L << 10;")
+    assert java_src.contains("public static final int EV_ACTION_STATE = 24;")
+    assert java_src.contains("public static final int CMD_INPUT_WRITE = 40;")
+    assert java_src.contains("case 40: return CMD_INPUT_WRITE_BYTES;")
+}

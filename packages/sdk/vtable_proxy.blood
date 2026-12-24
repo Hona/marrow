@@ -46,7 +46,7 @@ pub fn vtable_call_ctx_allows(ctx: VtableCallCtx, svc_id: u32) -> bool {
 }
 
 /// Returns the byte offset of the `fn_*_call` trampoline slot inside `abi_vtable.MarrowServiceVtable`
-/// for `svc_id` (`0..10`), or `.None` when `svc_id` is out of range.
+/// for `svc_id` (`0..11`), or `.None` when `svc_id` is out of range.
 pub fn vtable_call_ctx_slot_offset(svc_id: u32) -> Option<u64> {
     match svc_id {
         0u32 => .Some(abi_vtable.VTABLE_OFF_FN_CORE_CALL),
@@ -60,6 +60,7 @@ pub fn vtable_call_ctx_slot_offset(svc_id: u32) -> Option<u64> {
         8u32 => .Some(abi_vtable.VTABLE_OFF_FN_WORLD_WRITE_CALL),
         9u32 => .Some(abi_vtable.VTABLE_OFF_FN_SAVE_CALL),
         10u32 => .Some(abi_vtable.VTABLE_OFF_FN_DATA_CALL),
+        11u32 => .Some(abi_vtable.VTABLE_OFF_FN_INPUT_WRITE_CALL),
         _ => .None,
     }
 }
@@ -2278,14 +2279,14 @@ priv fn sim_slot_locked(mut st: SimState, id: str, stack: ItemView, r: Rect, fla
 }
 
 // ---------------------------------------------------------------------------
-// SimHost: deterministic pure-Blood layer providing all 11 v2 services
+// SimHost: deterministic pure-Blood layer providing all 12 SDK v3 services
 // ---------------------------------------------------------------------------
 
-/// Deterministic in-memory test layer providing all 11 capability-split SDK v2 services
+/// Deterministic in-memory test layer providing all 12 capability-split SDK v3 services
 /// (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`,
-/// `Save`, and `Data`) from one shared `SimState` handle with `caps: []` and zero JVM.
+/// `Save`, `Data`, and `InputWrite`) from one shared `SimState` handle with `caps: []` and zero JVM.
 ///
-/// Provide all 11 services at once with `provide { marrow.SimHost(sim) } { ... }`.
+/// Provide all 12 services at once with `provide { marrow.SimHost(sim) } { ... }`.
 /// Functions declaring narrow `needs { ... }` (for example `needs { marrow.Core, marrow.Ui }`)
 /// remain statically restricted to only those services.
 pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
@@ -2299,7 +2300,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     WorldRead,
     WorldWrite,
     Save,
-    Data
+    Data,
+    InputWrite
 {
     // --- 0: Core ---
     fn tick() -> u64 {
@@ -2482,6 +2484,40 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn key_just_released(key: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             !key_bit_get(st.keys_down, key) && key_bit_get(st.prev_keys_down, key)
+        })
+    }
+    fn action_down(action: u32) -> bool {
+        if action >= ACTION_COUNT {
+            return false
+        }
+        let bit: u32 = 1u32 << action
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let eff: u32 = (st.raw_actions | st.mod_held_actions) & ACTION_VALID_MASK
+            (eff & bit) != 0u32
+        })
+    }
+    fn action_raw_down(action: u32) -> bool {
+        if action >= ACTION_COUNT {
+            return false
+        }
+        let bit: u32 = 1u32 << action
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            (st.raw_actions & bit) != 0u32
+        })
+    }
+    fn action_just_pressed(action: u32) -> bool {
+        if action >= ACTION_COUNT {
+            return false
+        }
+        let bit: u32 = 1u32 << action
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let eff: u32 = (st.raw_actions | st.mod_held_actions) & ACTION_VALID_MASK
+            (eff & bit) != 0u32 && (st.prev_actions_down & bit) == 0u32
+        })
+    }
+    fn view_angles() -> (f32, f32) {
+        std.sync.Shared.with_mutex<SimState, (f32, f32)>(s, |mut st: SimState| -> (f32, f32) {
+            (st.yaw, st.pitch)
         })
     }
 
@@ -4016,6 +4052,48 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         sim_finish_bytes_i64(move staged, mut out)
     }
+
+    // --- 11: InputWrite ---
+    fn action_set_held(action: u32, held: bool) {
+        if action >= ACTION_COUNT {
+            return
+        }
+        let bit: u32 = 1u32 << action
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            if held {
+                st.mod_held_actions = (st.mod_held_actions | bit) & ACTION_VALID_MASK
+            } else {
+                st.mod_held_actions = st.mod_held_actions & (~bit) & ACTION_VALID_MASK
+            }
+        })
+    }
+    fn action_click(action: u32) {
+        if action >= ACTION_COUNT {
+            return
+        }
+        let bit: u32 = 1u32 << action
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.action_clicks = (st.action_clicks | bit) & ACTION_VALID_MASK
+        })
+    }
+    fn turn_view(delta_yaw: f32, delta_pitch: f32) {
+        if !std.f32.is_finite(delta_yaw) || !std.f32.is_finite(delta_pitch) {
+            return
+        }
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let next_dy: f32 = st.pending_turn_yaw + delta_yaw
+            let next_dp: f32 = st.pending_turn_pitch + delta_pitch
+            let next_yaw: f32 = st.yaw + delta_yaw
+            let raw_pitch: f32 = st.pitch + delta_pitch
+            if !std.f32.is_finite(next_dy) || !std.f32.is_finite(next_dp) || !std.f32.is_finite(next_yaw) || !std.f32.is_finite(raw_pitch) {
+                return
+            }
+            st.pending_turn_yaw = next_dy
+            st.pending_turn_pitch = next_dp
+            st.yaw = next_yaw
+            st.pitch = if raw_pitch < -90.0f32 { -90.0f32 } else if raw_pitch > 90.0f32 { 90.0f32 } else { raw_pitch }
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4373,5 +4451,51 @@ pub fn sim_set_player_selected_slot(
         if find_player_idx_u64(st, player_id) is .Some(idx) {
             st.players[idx].selected_slot = clamped
         }
+    })
+}
+
+/// Sets or clears the simulated physical player hold for logical `action` (`ACTION_*`) on `SimHost`.
+/// Ignored when `action >= ACTION_COUNT`.
+pub fn sim_set_raw_action(s: std.sync.Shared<std.sync.Mutex<SimState>>, action: u32, down: bool) {
+    if action >= ACTION_COUNT {
+        return
+    }
+    let bit: u32 = 1u32 << action
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if down {
+            st.raw_actions = (st.raw_actions | bit) & ACTION_VALID_MASK
+        } else {
+            st.raw_actions = st.raw_actions & (~bit) & ACTION_VALID_MASK
+        }
+    })
+}
+
+/// Sets the simulated local player view angles `(yaw, pitch)` in degrees on `SimHost`.
+/// Ignored when either angle is non-finite; `pitch` is clamped to `[-90, 90]`.
+pub fn sim_set_view_angles(s: std.sync.Shared<std.sync.Mutex<SimState>>, yaw: f32, pitch: f32) {
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) {
+        return
+    }
+    let cp: f32 = if pitch < -90.0f32 { -90.0f32 } else if pitch > 90.0f32 { 90.0f32 } else { pitch }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.yaw = yaw
+        st.pitch = cp
+    })
+}
+
+/// Returns the bitmask of logical actions currently held by `InputWrite.action_set_held` on `SimHost`.
+pub fn sim_mod_held_actions(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 { st.mod_held_actions })
+}
+
+/// Returns the bitmask of one-shot logical action clicks queued on the current `SimHost` frame.
+pub fn sim_action_clicks(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 { st.action_clicks })
+}
+
+/// Returns the accumulated `(delta_yaw, delta_pitch)` from `InputWrite.turn_view` on the current `SimHost` frame.
+pub fn sim_pending_turn(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> (f32, f32) {
+    std.sync.Shared.with_mutex<SimState, (f32, f32)>(s, |mut st: SimState| -> (f32, f32) {
+        (st.pending_turn_yaw, st.pending_turn_pitch)
     })
 }

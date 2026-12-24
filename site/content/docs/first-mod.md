@@ -94,7 +94,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 10 SDK v3 serv
 | SDK v3 service | marrow.blood capability | What it unlocks |
 |---|---|---|
 | `marrow.Core` | Always granted | Tick/dt, version, logging, config reads, event context |
-| `marrow.Input` | `.Input` | Keys (`key_down`, `key_just_pressed`), pointer position, buttons, scroll, typed chars |
+| `marrow.Input` | `.Input` | Keys (`key_down`, `key_just_pressed`), logical actions (`action_down`, `action_raw_down`, `action_just_pressed`), `view_angles`, pointer, scroll, typed chars |
 | `marrow.Assets` | `.Assets` | Read-only packaged asset slices, localization lookups, existence probes |
 | `marrow.Net` | `.Net` | Framed custom channel packets (`send_server`, `send_player`, `send_tracking`, `recv`) |
 | `marrow.Admin` | `.Host` | Server commands (`exec_cmd`), weather, time, broadcast chat |
@@ -104,10 +104,11 @@ Every mod receives `marrow.Core` automatically. Each of the other 10 SDK v3 serv
 | `marrow.WorldWrite` | `.WorldWrite` | Mutate blocks, spawn entities, damage, sound, drops, inventories, storage ports |
 | `marrow.Save` | `.WorldWrite` | Per-world binary blobs (`save_blob`, `load_blob`), dirty mark, config writes |
 | `marrow.Data` | Any of `.WorldRead`, `.Assets`, `.Gen`, `.Machine` | Tags, recipe counts, definition IDs, canonical hashes, packed `.clot` sections |
+| `marrow.InputWrite` | `.InputWrite` | Client-only logical action holds/clicks (`action_set_held`, `action_click`) and local view turning (`turn_view`) |
 
 ## 3. Test in memory with SimHost {#test}
 
-`marrow.SimHost` implements all 153 opcodes across the 11 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
+`marrow.SimHost` implements all 160 opcodes across the 12 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
 
 ```blood title=coords/tests.blood
 namespace coords

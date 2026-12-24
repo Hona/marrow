@@ -1,6 +1,6 @@
 namespace marrow
 
-// Pure capability-checked vtable proxy layers for the 11 SDK v2 services
+// Pure capability-checked vtable proxy layers for the 12 SDK v3 services
 // (`packages/sdk`, Tier 3, `caps: []`, zero `ffi` block, zero `allow_ffi`).
 //
 // Each `Bmod*Layer` wraps a `VtableCallCtx` and delegates encoded requests to an
@@ -12,7 +12,7 @@ namespace marrow
 // Layer names match `manifest.emit_bmod_entry_shim` (`push_bmod_provide_list`)
 // verbatim: `BmodCoreLayer`, `BmodInputLayer`, `BmodAssetsLayer`, `BmodNetLayer`,
 // `BmodAdminLayer`, `BmodUiLayer`, `BmodGpuLayer`, `BmodWorldReadLayer`,
-// `BmodWorldWriteLayer`, `BmodSaveLayer`, and `BmodDataLayer`.
+// `BmodWorldWriteLayer`, `BmodSaveLayer`, `BmodDataLayer`, and `BmodInputWriteLayer`.
 // Note: during Wave 2A, `BmodUiLayer`, `BmodGpuLayer`, and `BmodDataLayer`
 // implement the capability-split `Ui`, `Gpu`, and `Data` services so the
 // legacy Wave-6 `Ui`, `Gpu`, and `Data` services remain intact until Wave 2B.
@@ -36,7 +36,7 @@ pub const SURFACE_STYLE_WIRE_BYTES: u64 = 24u64
 
 priv const ITEM_VIEW_FIXED_WIRE_BYTES: u64 = 46u64
 
-/// Pure transport service invoked by all 11 `Bmod*Layer` proxy layers.
+/// Pure transport service invoked by all 12 `Bmod*Layer` proxy layers.
 ///
 /// Keeping this boundary as a `shareable service` leaves `packages/sdk` pure
 /// (`caps: []`, no `ffi` block, no `allow_ffi`). A compiled `.bmod` shim supplies
@@ -1399,6 +1399,48 @@ pub layer BmodInputLayer(ctx: VtableCallCtx): Input needs { VtableInvoker } {
             return false
         }
         bmod_call_bool(ctx, abi_vtable.SVC_INPUT, OP_INPUT_KEY_JUST_RELEASED, req)
+    }
+    fn action_down(action: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
+            return false
+        }
+        if action >= ACTION_COUNT {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_INPUT, OP_INPUT_ACTION_DOWN, abi_vtable.SVC_ERR_BAD_ARG)
+            return false
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, action)
+        bmod_call_bool(ctx, abi_vtable.SVC_INPUT, OP_INPUT_ACTION_DOWN, req)
+    }
+    fn action_raw_down(action: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
+            return false
+        }
+        if action >= ACTION_COUNT {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_INPUT, OP_INPUT_ACTION_RAW_DOWN, abi_vtable.SVC_ERR_BAD_ARG)
+            return false
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, action)
+        bmod_call_bool(ctx, abi_vtable.SVC_INPUT, OP_INPUT_ACTION_RAW_DOWN, req)
+    }
+    fn action_just_pressed(action: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
+            return false
+        }
+        if action >= ACTION_COUNT {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_INPUT, OP_INPUT_ACTION_JUST_PRESSED, abi_vtable.SVC_ERR_BAD_ARG)
+            return false
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, action)
+        bmod_call_bool(ctx, abi_vtable.SVC_INPUT, OP_INPUT_ACTION_JUST_PRESSED, req)
+    }
+    fn view_angles() -> (f32, f32) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
+            return (0.0f32, 0.0f32)
+        }
+        bmod_call_f32_pair(ctx, abi_vtable.SVC_INPUT, OP_INPUT_VIEW_ANGLES, "")
     }
 }
 
@@ -3118,5 +3160,51 @@ pub layer BmodDataLayer(ctx: VtableCallCtx): Data needs { VtableInvoker } {
             return -1i64
         }
         bmod_decode_read_i64_slice(resp.view_of()[0u64..n], mut out, max_bytes, -1i64, max_payload)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11: BmodInputWriteLayer -> InputWrite (abi_vtable.SVC_INPUT_WRITE)
+// ---------------------------------------------------------------------------
+
+/// Capability-checked vtable proxy layer implementing `InputWrite` (`abi_vtable.SVC_INPUT_WRITE`).
+pub layer BmodInputWriteLayer(ctx: VtableCallCtx): InputWrite needs { VtableInvoker } {
+    fn action_set_held(action: u32, held: bool) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return
+        }
+        if action >= ACTION_COUNT {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_ACTION_SET_HELD, abi_vtable.SVC_ERR_BAD_ARG)
+            return
+        }
+        let req: [u8; 5] = [0u8; 5]
+        wire.put_u32_le(mut req, 0u64, action)
+        req[4u64] = if held { 1u8 } else { 0u8 }
+        bmod_call_void(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_ACTION_SET_HELD, req)
+    }
+    fn action_click(action: u32) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return
+        }
+        if action >= ACTION_COUNT {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_ACTION_CLICK, abi_vtable.SVC_ERR_BAD_ARG)
+            return
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, action)
+        bmod_call_void(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_ACTION_CLICK, req)
+    }
+    fn turn_view(delta_yaw: f32, delta_pitch: f32) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return
+        }
+        if !std.f32.is_finite(delta_yaw) || !std.f32.is_finite(delta_pitch) {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_TURN_VIEW, abi_vtable.SVC_ERR_BAD_ARG)
+            return
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_f32_le(mut req, 0u64, delta_yaw)
+        wire.put_f32_le(mut req, 4u64, delta_pitch)
+        bmod_call_void(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_TURN_VIEW, req)
     }
 }

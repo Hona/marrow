@@ -75,6 +75,7 @@ export function PlaygroundPage() {
       "marrow.WorldWrite": "marrow.BmodWorldWriteLayer",
       "marrow.Save": "marrow.BmodSaveLayer",
       "marrow.Data": "marrow.BmodDataLayer",
+      "marrow.InputWrite": "marrow.BmodInputWriteLayer",
     };
     const granted = new Set<string>(["marrow.Core"]);
     for (const c of parsed.knownCaps) {

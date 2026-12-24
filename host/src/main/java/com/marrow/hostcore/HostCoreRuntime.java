@@ -3966,6 +3966,12 @@ public final class HostCoreRuntime {
                         "Client-only CMD_MRHI_RESOURCE arrived on serverCmd ring"
                     );
                     break;
+                case HostAbi.CMD_INPUT_WRITE:
+                    diagRing.warn(
+                        "CMD_WRONG_DOMAIN",
+                        "Client-only CMD_INPUT_WRITE arrived on serverCmd ring"
+                    );
+                    break;
                 default:
                     if (isKnownCommandOpcode(opcode)) {
                         forwardToServerCommandListener(opcode, flags, buf, payloadOff, payloadLen);
@@ -4771,7 +4777,7 @@ public final class HostCoreRuntime {
     }
 
     private static boolean isKnownCommandOpcode(int opcode) {
-        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_MRHI_RESOURCE;
+        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_INPUT_WRITE;
     }
 
     /** Encodes one 8-byte {@code CmdHeader} followed by its raw payload bytes for {@link DualSpscRing}. */

@@ -47,6 +47,7 @@ public final class InputDpiSyncTest {
         testCharAndKeyEventEncoding();
         testEscapeSinglePressConsume();
         testInputHostFrameWrite();
+        testLogicalActionAndInputWriteAbi();
         testRenderFrameSyncStateAndHostFrame();
         testCameraOverrideAndFiniteGuards();
         testRejectedHostFrameClearsStaleCameraOverride();
@@ -962,6 +963,23 @@ public final class InputDpiSyncTest {
             throw new AssertionError("FAIL: " + msg);
         }
         passed++;
+    }
+
+    private static void testLogicalActionAndInputWriteAbi() {
+        eq(HostAbi.CAP_INPUT_WRITE, 1L << 10, "CAP_INPUT_WRITE bit");
+        eq(HostAbi.CAP_ENGINE_MASK, 0x0000_07FFL, "CAP_ENGINE_MASK includes CAP_INPUT_WRITE");
+        eq(HostAbi.CAP_VALID_MASK, 0x0007_07FFL, "CAP_VALID_MASK includes CAP_INPUT_WRITE");
+        eq(HostAbi.ACTION_COUNT, 9, "ACTION_COUNT");
+        eq(HostAbi.ACTION_VALID_MASK, 0x1FF, "ACTION_VALID_MASK");
+        eq(HostAbi.EV_ACTION_STATE, 24, "EV_ACTION_STATE opcode");
+        eq(HostAbi.CMD_INPUT_WRITE, 40, "CMD_INPUT_WRITE opcode");
+        eq(HostAbi.CMD_INPUT_WRITE_BYTES, 16, "CMD_INPUT_WRITE_BYTES");
+        eq(HostAbi.CMD_INPUT_WRITE_OFF_HOLD_MASK, 0, "CMD_INPUT_WRITE_OFF_HOLD_MASK");
+        eq(HostAbi.CMD_INPUT_WRITE_OFF_CLICK_MASK, 4, "CMD_INPUT_WRITE_OFF_CLICK_MASK");
+        eq(HostAbi.CMD_INPUT_WRITE_OFF_DELTA_YAW, 8, "CMD_INPUT_WRITE_OFF_DELTA_YAW");
+        eq(HostAbi.CMD_INPUT_WRITE_OFF_DELTA_PITCH, 12, "CMD_INPUT_WRITE_OFF_DELTA_PITCH");
+        eq(HostAbi.cmdMinPayloadBytes(HostAbi.CMD_INPUT_WRITE), 16, "cmdMinPayloadBytes(CMD_INPUT_WRITE)");
+        eq(HostAbi.ABI_SCHEMA_HASH, 0xDDF946659267068CL, "ABI_SCHEMA_HASH preserved");
     }
 
     private static void eq(long actual, long expected, String msg) {

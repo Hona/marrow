@@ -428,8 +428,31 @@ pub shareable service Core {
     fn suppress_vanilla_drops()
 }
 
+/// Logical player action: move forward (bound `Options.keyUp`).
+pub const ACTION_FORWARD: u32 = 0u32
+/// Logical player action: move backward (bound `Options.keyDown`).
+pub const ACTION_BACK: u32 = 1u32
+/// Logical player action: strafe left (bound `Options.keyLeft`).
+pub const ACTION_LEFT: u32 = 2u32
+/// Logical player action: strafe right (bound `Options.keyRight`).
+pub const ACTION_RIGHT: u32 = 3u32
+/// Logical player action: jump (bound `Options.keyJump`).
+pub const ACTION_JUMP: u32 = 4u32
+/// Logical player action: sneak / crouch (bound `Options.keyShift`).
+pub const ACTION_SNEAK: u32 = 5u32
+/// Logical player action: sprint (bound `Options.keySprint`).
+pub const ACTION_SPRINT: u32 = 6u32
+/// Logical player action: attack / destroy (bound `Options.keyAttack`).
+pub const ACTION_ATTACK: u32 = 7u32
+/// Logical player action: use item / place block (bound `Options.keyUse`).
+pub const ACTION_USE: u32 = 8u32
+/// Total number of canonical logical player actions (`ACTION_FORWARD..=ACTION_USE`).
+pub const ACTION_COUNT: u32 = 9u32
+/// Bitmask covering all valid logical player action bits (`0x1FF`).
+pub const ACTION_VALID_MASK: u32 = 0x1FFu32
+
 /// Service `1` (`abi_vtable.SVC_INPUT`): keyboard, pointer, scroll, typed characters,
-/// and active modifier key queries.
+/// active modifier keys, logical player action reads, and local player view angles.
 pub shareable service Input {
     /// Returns `true` while the given GLFW-compatible key code is held down.
     fn key_down(code: u32) -> bool
@@ -448,6 +471,17 @@ pub shareable service Input {
     fn key_just_pressed(_key: u32) -> bool
     /// Returns `true` on the frame key `key` transitioned from pressed to released.
     fn key_just_released(_key: u32) -> bool
+    /// Returns `true` when logical player `action` (`ACTION_*`) is effectively held down
+    /// (physical bound key OR any active mod hold). Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
+    fn action_down(action: u32) -> bool
+    /// Returns `true` only when the physical player is holding the key bound to logical `action`
+    /// (`ACTION_*`), ignoring mod holds so mods can yield control. Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
+    fn action_raw_down(action: u32) -> bool
+    /// Returns `true` on the frame or tick logical `action` (`ACTION_*`) transitioned from
+    /// released to effectively pressed. Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
+    fn action_just_pressed(action: u32) -> bool
+    /// Returns the current local player view angles `(yaw, pitch)` in degrees.
+    fn view_angles() -> (f32, f32)
 }
 
 /// Service `2` (`abi_vtable.SVC_ASSETS`): read-only pack asset reads, localization lookup,
@@ -980,4 +1014,24 @@ pub shareable service Data {
     /// an empty `out` acts as a sizing probe), `-1` on miss, unsupported `section_id`, or malformed
     /// reply, or `-2` when a tracked mapped `.clot` slot became stale.
     fn read_clot_section(section_id: u8, mut out: [u8]) -> i64
+}
+
+/// Service `11` (`abi_vtable.SVC_INPUT_WRITE`): client-only logical player action actuation
+/// and local player view turning, gated by `.InputWrite` and never provided to `.Server` hooks.
+///
+/// Holds are tracked per mod and OR'd across active, non-quarantined mods separately from the
+/// player's physical key. A mod's holds and queued clicks/turns are cleared automatically on
+/// quarantine, hot reload, disable, and unload, and suppressed while a GUI screen is open.
+pub shareable service InputWrite {
+    /// Sets or clears this mod's hold on logical player `action` (`ACTION_*`).
+    /// Releasing never clears the physical player key or another mod's hold.
+    /// Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
+    fn action_set_held(action: u32, held: bool)
+    /// Queues a single press / click impulse on logical player `action` (`ACTION_*`),
+    /// such as `ACTION_ATTACK` or `ACTION_USE`. Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
+    fn action_click(action: u32)
+    /// Accumulates a relative local player view rotation `(delta_yaw, delta_pitch)` in degrees,
+    /// applied like mouse look with pitch clamped to `[-90, 90]`.
+    /// Fails with `SVC_ERR_BAD_ARG` when either delta is non-finite.
+    fn turn_view(delta_yaw: f32, delta_pitch: f32)
 }

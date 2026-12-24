@@ -332,6 +332,30 @@ pub struct HostBridge {
     pub keys_tapped: [u64; 8]
     /// 512-bit bitmap of keys held during the previous frame (updated by `rt_advance_bridge_key_edges`).
     pub prev_keys_down: [u64; 8]
+    /// Bitmask of physical player logical actions held down (`wire.ACTION_VALID_MASK`).
+    pub raw_actions: u32
+    /// Bitmask of effective logical actions held during the previous frame (updated by `rt_advance_bridge_key_edges`).
+    pub prev_actions_down: u32
+    /// Bitmask of physical logical actions with a rising edge for the active hook (tick or frame).
+    pub actions_tapped: u32
+    /// Latest local player yaw in degrees published via `wire.EV_ACTION_STATE`.
+    pub view_yaw: f32
+    /// Latest local player pitch in degrees published via `wire.EV_ACTION_STATE`.
+    pub view_pitch: f32
+    /// `true` once at least one finite `wire.EV_ACTION_STATE` view-angle snapshot has arrived.
+    pub has_view_angles: bool
+    /// Per-mod-slot (`MAX_MOD_SLOTS`) held logical action bitmask (`InputWrite.action_set_held`).
+    pub mod_held_actions: Vec<u32>
+    /// Per-mod-slot (`MAX_MOD_SLOTS`) queued one-shot logical action click bitmask (`InputWrite.action_click`).
+    pub mod_click_actions: Vec<u32>
+    /// Per-mod-slot (`MAX_MOD_SLOTS`) queued yaw delta in degrees (`InputWrite.turn_view`).
+    pub mod_turn_dyaw: Vec<f32>
+    /// Per-mod-slot (`MAX_MOD_SLOTS`) queued pitch delta in degrees (`InputWrite.turn_view`).
+    pub mod_turn_dpitch: Vec<f32>
+    /// Cached bitwise OR of `mod_held_actions` across all `MAX_MOD_SLOTS` slots.
+    pub mod_held_union: u32
+    /// Last effective mod hold mask pushed to the host via `wire.CMD_INPUT_WRITE`.
+    pub last_sent_hold_mask: u32
     /// Active modifier key bitmask (`marrow.MOD_*`).
     pub key_mods: u8
     /// Unicode scalar values typed during the current frame.
@@ -637,6 +661,18 @@ pub struct RuntimeCore {
     pub keys_tapped_tick: [u64; 8]
     /// 512-bit bitmap of keys tapped since the last `HOOK_FRAME_END`.
     pub keys_tapped_frame: [u64; 8]
+    /// Bitmask of physical player logical actions held down (from `wire.EV_ACTION_STATE`).
+    pub raw_actions: u32
+    /// Bitmask of physical logical actions with a rising edge since the last `HOOK_CLIENT_TICK`.
+    pub actions_tapped_tick: u32
+    /// Bitmask of physical logical actions with a rising edge since the last `HOOK_FRAME_END`.
+    pub actions_tapped_frame: u32
+    /// Latest local player yaw in degrees (from `wire.EV_ACTION_STATE`).
+    pub view_yaw: f32
+    /// Latest local player pitch in degrees (from `wire.EV_ACTION_STATE`).
+    pub view_pitch: f32
+    /// `true` once at least one finite `wire.EV_ACTION_STATE` snapshot has been received.
+    pub has_view_angles: bool
     /// Previous mouse button bitmask for rising-edge click detection.
     pub prev_mouse_buttons: u32
     /// `true` when left mouse button transitioned from up to down this frame.
@@ -789,6 +825,18 @@ pub fn HostBridge.new() -> HostBridge {
         keys_down: [0u64; 8],
         keys_tapped: [0u64; 8],
         prev_keys_down: [0u64; 8],
+        raw_actions: 0u32,
+        prev_actions_down: 0u32,
+        actions_tapped: 0u32,
+        view_yaw: 0.0f32,
+        view_pitch: 0.0f32,
+        has_view_angles: false,
+        mod_held_actions: Vec.filled<u32>(MAX_MOD_SLOTS.to_u64(), 0u32),
+        mod_click_actions: Vec.filled<u32>(MAX_MOD_SLOTS.to_u64(), 0u32),
+        mod_turn_dyaw: Vec.filled<f32>(MAX_MOD_SLOTS.to_u64(), 0.0f32),
+        mod_turn_dpitch: Vec.filled<f32>(MAX_MOD_SLOTS.to_u64(), 0.0f32),
+        mod_held_union: 0u32,
+        last_sent_hold_mask: 0u32,
         key_mods: 0u8,
         typed_chars: Vec.new<u32>(),
         gl_ready: false,
@@ -1169,6 +1217,199 @@ pub fn rt_advance_bridge_key_edges(mut b: HostBridge) {
         b.keys_tapped[i] = 0u64
         i += 1u64
     }
+    b.prev_actions_down = rt_input_effective_actions(b)
+    b.actions_tapped = 0u32
+}
+
+/// Returns the effective logical action bitmask (physical keys OR active mod holds,
+/// suppressing mod holds while a GUI screen is open).
+@budget(max_heap_allocs: 0)
+pub fn rt_input_effective_actions(b: HostBridge) -> u32 {
+    let mod_mask: u32 = if b.screen_open || b.active_screen_id != 0u32 {
+        0u32
+    } else {
+        b.mod_held_union
+    }
+    (b.raw_actions | mod_mask) & wire.ACTION_VALID_MASK
+}
+
+/// Recomputes `b.mod_held_union` as the bitwise OR across all `MAX_MOD_SLOTS` slots.
+@budget(max_heap_allocs: 0)
+pub fn rt_input_write_recompute_hold_union(mut b: HostBridge) {
+    let acc: u32 = 0u32
+    let n: u64 = b.mod_held_actions.len()
+    let i: u64 = 0u64
+    while i < n {
+        acc = acc | b.mod_held_actions[i]
+        i += 1u64
+    }
+    b.mod_held_union = acc & wire.ACTION_VALID_MASK
+}
+
+/// Clears all held logical actions and queued clicks/turn deltas owned by `slot`.
+@budget(max_heap_allocs: 0)
+pub fn rt_input_write_clear_slot(mut b: HostBridge, slot: u32) {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let idx: u64 = slot.to_u64()
+    let had_hold: bool = idx < b.mod_held_actions.len() && b.mod_held_actions[idx] != 0u32
+    if idx < b.mod_held_actions.len() { b.mod_held_actions[idx] = 0u32 }
+    if idx < b.mod_click_actions.len() { b.mod_click_actions[idx] = 0u32 }
+    if idx < b.mod_turn_dyaw.len() { b.mod_turn_dyaw[idx] = 0.0f32 }
+    if idx < b.mod_turn_dpitch.len() { b.mod_turn_dpitch[idx] = 0.0f32 }
+    if had_hold {
+        rt_input_write_recompute_hold_union(mut b)
+    }
+}
+
+/// Clears all held logical actions and queued clicks/turn deltas across every mod slot.
+@budget(max_heap_allocs: 0)
+pub fn rt_input_write_clear_all(mut b: HostBridge) {
+    let i: u64 = 0u64
+    let n: u64 = MAX_MOD_SLOTS.to_u64()
+    while i < n {
+        if i < b.mod_held_actions.len() { b.mod_held_actions[i] = 0u32 }
+        if i < b.mod_click_actions.len() { b.mod_click_actions[i] = 0u32 }
+        if i < b.mod_turn_dyaw.len() { b.mod_turn_dyaw[i] = 0.0f32 }
+        if i < b.mod_turn_dpitch.len() { b.mod_turn_dpitch[i] = 0.0f32 }
+        i += 1u64
+    }
+    b.mod_held_union = 0u32
+}
+
+/// Sets or clears `slot`'s hold bit for logical `action`. Returns `false` on out-of-range arguments.
+@budget(max_heap_allocs: 0)
+pub fn rt_input_write_set_held(mut b: HostBridge, slot: u32, action: u32, held: bool) -> bool {
+    if slot >= MAX_MOD_SLOTS || action >= wire.ACTION_COUNT {
+        return false
+    }
+    let idx: u64 = slot.to_u64()
+    if idx >= b.mod_held_actions.len() {
+        return false
+    }
+    let bit: u32 = 1u32 << action
+    let prev: u32 = b.mod_held_actions[idx]
+    let next: u32 = if held { prev | bit } else { prev & (~bit) }
+    if next != prev {
+        b.mod_held_actions[idx] = next & wire.ACTION_VALID_MASK
+        if held {
+            b.mod_held_union = (b.mod_held_union | bit) & wire.ACTION_VALID_MASK
+        } else {
+            rt_input_write_recompute_hold_union(mut b)
+        }
+    }
+    true
+}
+
+/// Queues a one-shot click impulse for `slot` on logical `action`. Returns `false` on out-of-range arguments.
+@budget(max_heap_allocs: 0)
+pub fn rt_input_write_click(mut b: HostBridge, slot: u32, action: u32) -> bool {
+    if slot >= MAX_MOD_SLOTS || action >= wire.ACTION_COUNT {
+        return false
+    }
+    let idx: u64 = slot.to_u64()
+    if idx >= b.mod_click_actions.len() {
+        return false
+    }
+    let bit: u32 = 1u32 << action
+    b.mod_click_actions[idx] = (b.mod_click_actions[idx] | bit) & wire.ACTION_VALID_MASK
+    true
+}
+
+/// Accumulates a finite relative view turn `(dyaw, dpitch)` in degrees for `slot`.
+/// Returns `false` when `slot` is out of range, either delta is non-finite, or the sum overflows to non-finite.
+@budget(max_heap_allocs: 0)
+pub fn rt_input_write_turn(mut b: HostBridge, slot: u32, dyaw: f32, dpitch: f32) -> bool {
+    if slot >= MAX_MOD_SLOTS || !std.f32.is_finite(dyaw) || !std.f32.is_finite(dpitch) {
+        return false
+    }
+    let idx: u64 = slot.to_u64()
+    if idx >= b.mod_turn_dyaw.len() || idx >= b.mod_turn_dpitch.len() {
+        return false
+    }
+    let ny: f32 = b.mod_turn_dyaw[idx] + dyaw
+    let np: f32 = b.mod_turn_dpitch[idx] + dpitch
+    if !std.f32.is_finite(ny) || !std.f32.is_finite(np) {
+        return false
+    }
+    b.mod_turn_dyaw[idx] = ny
+    b.mod_turn_dpitch[idx] = np
+    true
+}
+
+/// Flushes effective mod-held logical actions, queued one-shot clicks, and accumulated view turn
+/// deltas as a single `16 B` `wire.CMD_INPUT_WRITE` on the client command ring when dirty.
+///
+/// Suppresses holds and drops queued clicks/turns while a GUI screen is open so movement never
+/// leaks across screens. Retains pending state and returns `false` if the client ring is full
+/// or unbound in dual-domain mode.
+@budget(max_heap_allocs: 0)
+pub fn rt_flush_pending_input_write(mut b: HostBridge) -> bool needs { sys.SysC } {
+    let screen_blocked: bool = b.screen_open || b.active_screen_id != 0u32
+    let eff_hold: u32 = if screen_blocked { 0u32 } else { b.mod_held_union & wire.ACTION_VALID_MASK }
+    let click_mask: u32 = 0u32
+    let dyaw: f32 = 0.0f32
+    let dpitch: f32 = 0.0f32
+    let n: u64 = MAX_MOD_SLOTS.to_u64()
+    let i: u64 = 0u64
+    if screen_blocked {
+        while i < n {
+            if i < b.mod_click_actions.len() { b.mod_click_actions[i] = 0u32 }
+            if i < b.mod_turn_dyaw.len() { b.mod_turn_dyaw[i] = 0.0f32 }
+            if i < b.mod_turn_dpitch.len() { b.mod_turn_dpitch[i] = 0.0f32 }
+            i += 1u64
+        }
+    } else {
+        while i < n {
+            if i < b.mod_click_actions.len() {
+                click_mask = click_mask | b.mod_click_actions[i]
+            }
+            if i < b.mod_turn_dyaw.len() {
+                let sy: f32 = dyaw + b.mod_turn_dyaw[i]
+                if std.f32.is_finite(sy) { dyaw = sy }
+            }
+            if i < b.mod_turn_dpitch.len() {
+                let sp: f32 = dpitch + b.mod_turn_dpitch[i]
+                if std.f32.is_finite(sp) { dpitch = sp }
+            }
+            i += 1u64
+        }
+        click_mask = click_mask & wire.ACTION_VALID_MASK
+    }
+    if eff_hold == b.last_sent_hold_mask && click_mask == 0u32 && dyaw == 0.0f32 && dpitch == 0.0f32 {
+        return true
+    }
+    if b.ring_routes.is_dual && b.ring_routes.client_cmd == 0u64 {
+        return false
+    }
+    if !b.ring_routes.is_dual && b.cmd_ring_addr == 0u64 {
+        return true
+    }
+    let cmd: wire.InputWriteCmd = wire.InputWriteCmd {
+        hold_mask: eff_hold,
+        click_mask: click_mask,
+        delta_yaw: dyaw,
+        delta_pitch: dpitch,
+    }
+    let payload: [u8; 16] = [0u8; 16]
+    if wire.encode_cmd_input_write(cmd, mut payload) != wire.CMD_INPUT_WRITE_BYTES {
+        return false
+    }
+    if !rt_bridge_cmd_push(b, wire.CMD_INPUT_WRITE, 0u16, payload) {
+        return false
+    }
+    b.last_sent_hold_mask = eff_hold
+    if !screen_blocked {
+        let j: u64 = 0u64
+        while j < n {
+            if j < b.mod_click_actions.len() { b.mod_click_actions[j] = 0u32 }
+            if j < b.mod_turn_dyaw.len() { b.mod_turn_dyaw[j] = 0.0f32 }
+            if j < b.mod_turn_dpitch.len() { b.mod_turn_dpitch[j] = 0.0f32 }
+            j += 1u64
+        }
+    }
+    true
 }
 
 /// Drains `b.pending_clipboard` and emits a `wire.CMD_CLIPBOARD` (`op = CLIPBOARD_CMD_OP_WRITE`)
@@ -1345,6 +1586,12 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         keys_down: [0u64; 8],
         keys_tapped_tick: [0u64; 8],
         keys_tapped_frame: [0u64; 8],
+        raw_actions: 0u32,
+        actions_tapped_tick: 0u32,
+        actions_tapped_frame: 0u32,
+        view_yaw: 0.0f32,
+        view_pitch: 0.0f32,
+        has_view_angles: false,
         prev_mouse_buttons: 0u32,
         mouse_clicked: false,
         mouse_right_clicked: false,
@@ -2111,6 +2358,7 @@ pub fn cmd_is_client_domain(opcode: u16) -> bool {
         || opcode == wire.CMD_MARK_SECTION_DIRTY
         || opcode == wire.CMD_PLAY_SOUND_OGG
         || opcode == wire.CMD_SYNTH_MOUSE
+        || opcode == wire.CMD_INPUT_WRITE
 }
 
 /// Returns `CMD_DOMAIN_CLIENT` or `CMD_DOMAIN_SERVER` for `opcode` (`CMD_NET_SEND` follows `is_server_hook`).
@@ -2320,6 +2568,23 @@ priv fn apply_client_event(mut core: RuntimeCore, ev: wire.EventRecord, scroll_i
         }
         if std.f32.is_finite(dy) && dy != 0.0f32 {
             core.scroll_y = add_scroll_f32_clamped(core.scroll_y, dy)
+        }
+    } else if ev.kind == wire.EV_ACTION_STATE {
+        let tmp_a: [u8; 4] = [0u8; 4]
+        wire.put_i32_le(mut tmp_a, 0u64, ev.a)
+        let next_raw: u32 = wire.get_u32_le(tmp_a, 0u64) & wire.ACTION_VALID_MASK
+        let rising: u32 = next_raw & (~core.raw_actions)
+        core.raw_actions = next_raw
+        core.actions_tapped_tick = (core.actions_tapped_tick | rising) & wire.ACTION_VALID_MASK
+        core.actions_tapped_frame = (core.actions_tapped_frame | rising) & wire.ACTION_VALID_MASK
+        let tmp_b: [u8; 4] = [0u8; 4]
+        wire.put_i32_le(mut tmp_b, 0u64, ev.b)
+        let yaw: f32 = wire.get_f32_le(tmp_b, 0u64)
+        let pitch: f32 = std.f32.from_bits(ev.c)
+        if std.f32.is_finite(yaw) && std.f32.is_finite(pitch) {
+            core.view_yaw = yaw
+            core.view_pitch = pitch
+            core.has_view_angles = true
         }
     }
 }

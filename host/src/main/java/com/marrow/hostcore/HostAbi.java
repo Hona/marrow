@@ -189,6 +189,20 @@ public final class HostAbi {
     public static final int CMD_CHUNK_FORCE_OFF_FORCE = 12;
     /** Byte offset of reserved zero pad: [u8; 3] inside a CMD_CHUNK_FORCE payload. */
     public static final int CMD_CHUNK_FORCE_OFF_PAD = 13;
+    /** Number of canonical logical player actions (0..8). */
+    public static final int ACTION_COUNT = 9;
+    /** Bitmask covering all valid logical player action bits (0x1FF). */
+    public static final int ACTION_VALID_MASK = 511;
+    /** Exact byte size of one CMD_INPUT_WRITE (opcode 40) payload. */
+    public static final int CMD_INPUT_WRITE_BYTES = 16;
+    /** Byte offset of hold_mask: u32 inside a CMD_INPUT_WRITE payload. */
+    public static final int CMD_INPUT_WRITE_OFF_HOLD_MASK = 0;
+    /** Byte offset of click_mask: u32 inside a CMD_INPUT_WRITE payload. */
+    public static final int CMD_INPUT_WRITE_OFF_CLICK_MASK = 4;
+    /** Byte offset of delta_yaw: f32 inside a CMD_INPUT_WRITE payload. */
+    public static final int CMD_INPUT_WRITE_OFF_DELTA_YAW = 8;
+    /** Byte offset of delta_pitch: f32 inside a CMD_INPUT_WRITE payload. */
+    public static final int CMD_INPUT_WRITE_OFF_DELTA_PITCH = 12;
     /** std140 binding slot for BonePaletteUbo. */
     public static final int BONE_PALETTE_UBO_BINDING = 6;
     /** std140 binding slot for BloodUbo. */
@@ -235,15 +249,16 @@ public final class HostAbi {
     public static final long CAP_GEN = 1L << 7;
     public static final long CAP_MACHINE = 1L << 8;
     public static final long CAP_HOST = 1L << 9;
+    public static final long CAP_INPUT_WRITE = 1L << 10;
     public static final long CAP_FS = 1L << 16;
     public static final long CAP_NET_RAW = 1L << 17;
     public static final long CAP_PROCESS = 1L << 18;
-    /** Bitmask covering engine capabilities (0..9). */
-    public static final long CAP_ENGINE_MASK = 0x00000000000003FFL;
+    /** Bitmask covering engine capabilities (0..10). */
+    public static final long CAP_ENGINE_MASK = 0x00000000000007FFL;
     /** Bitmask covering privileged host capabilities (16..18). */
     public static final long CAP_HOST_MASK = 0x0000000000070000L;
     /** Bitmask covering all assigned capabilities. */
-    public static final long CAP_VALID_MASK = 0x00000000000703FFL;
+    public static final long CAP_VALID_MASK = 0x00000000000707FFL;
 
     // HostCapabilityMask bits (HF_HOST_CAPS_MASK)
     /** Terrain section rebuild and draw hooks are wired. */
@@ -775,6 +790,8 @@ public final class HostAbi {
     public static final int EV_ITEM_MINE = 22;
     /** Loot roll event. */
     public static final int EV_LOOT_ROLL = 23;
+    /** Logical action and local player view-angle snapshot (a=raw_action_mask, b=yaw_f32_bits, c=pitch_f32_bits; opcode 24, additive). */
+    public static final int EV_ACTION_STATE = 24;
 
     // CmdHeader.opcode discriminants
     /** v2 (20 B + optional UTF-8 block ID): dim:i32, x:i32, y:i32, z:i32, state_id:u32. */
@@ -855,6 +872,8 @@ public final class HostAbi {
     public static final int CMD_MRHI_SUBMIT = 38;
     /** Inline MRHI resource create/destroy record (16..=CMD_MAX_PAYLOAD_BYTES, opcode 39, additive). */
     public static final int CMD_MRHI_RESOURCE = 39;
+    /** 16 B: hold_mask:u32@0, click_mask:u32@4, delta_yaw:f32@8, delta_pitch:f32@12 (opcode 40, additive). */
+    public static final int CMD_INPUT_WRITE = 40;
     /** 0 B internal wrap-pad sentinel indicating remaining tail bytes skip to offset 0. */
     public static final int CMD_WRAP = 0xFFFF;
 
@@ -1122,6 +1141,7 @@ public final class HostAbi {
             case 37: return CMD_CHUNK_FORCE_BYTES;
             case 38: return 16;
             case 39: return 16;
+            case 40: return CMD_INPUT_WRITE_BYTES;
             case 0xFFFF: return 0;
             default: return 0;
         }

@@ -448,6 +448,7 @@ test "every operation keeps its number" {
     check_opcodes(abi_vtable.SVC_INPUT, [
         OP_INPUT_KEY_DOWN, OP_INPUT_MOUSE_POS, OP_INPUT_MOUSE_BUTTONS, OP_INPUT_SCROLL_DELTA, OP_INPUT_TYPED_CHARS,
         OP_INPUT_MODS_MASK, OP_INPUT_KEY_JUST_PRESSED, OP_INPUT_KEY_JUST_RELEASED,
+        OP_INPUT_ACTION_DOWN, OP_INPUT_ACTION_RAW_DOWN, OP_INPUT_ACTION_JUST_PRESSED, OP_INPUT_VIEW_ANGLES,
     ])
     check_opcodes(abi_vtable.SVC_ASSETS, [
         OP_ASSETS_READ_ASSET, OP_ASSETS_LOCALIZE, OP_ASSETS_ASSET_EXISTS,
@@ -494,6 +495,9 @@ test "every operation keeps its number" {
     ])
     check_opcodes(abi_vtable.SVC_DATA, [
         OP_DATA_TAG_HAS, OP_DATA_RECIPE_COUNT, OP_DATA_FIND_DEF_ID, OP_DATA_CANONICAL_HASH, OP_DATA_READ_CLOT_SECTION,
+    ])
+    check_opcodes(abi_vtable.SVC_INPUT_WRITE, [
+        OP_INPUT_WRITE_ACTION_SET_HELD, OP_INPUT_WRITE_ACTION_CLICK, OP_INPUT_WRITE_TURN_VIEW,
     ])
     assert !op_is_valid(abi_vtable.SVC_COUNT, abi_vtable.SVC_COUNT * 256u32 + 1u32)
 }

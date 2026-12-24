@@ -12,7 +12,7 @@ Marrow organizes all **67** workspace members declared in `workspace.blood` (**2
 | Tier 0 | `1` | Zero-dependency bedrock (`caps: []`, `deps: []`) | `prim` (`bytes`, `json`, `math`, `mutf8`, `path`, `rng`, `sort`, `text`, `voxel`) |
 | Tier 1 | `21` | Core codecs, formats, and OS/GL leaf shims | `wire`, `pack`, `math`, `image`, `sys`, `resource`, `graph`, `thermo`, `nbt`, `text`, `cmd`, `semver`, `audio`, `font`, `zip`, `input`, `expr`, `theme`, `http`, `bcfg`, `gl_api` |
 | Tier 2 | `24` | Higher-level engines, compilers, and ABI contracts | `manifest`, `save`, `craft`, `layout`, `mesh`, `content`, `combat`, `ai`, `net`, `noise`, `anim`, `schematic`, `particle`, `diag`, `portal`, `chunk`, `video`, `launcher`, `abi_vtable`, `glsl`, `component`, `datapack` |
-| Tier 3 | `9` | Mod SDK, storage, GPU renderer, and world runtime | `marrow` (11-service capability-split mod SDK v3, 136 schema-generated opcodes across `Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, with open `u64` `PortBus` domains, fail-loud `SdkError`, `state_claim`/`state_release`/`state_drop`, pure-`Common` `Core`, `Ui.gui_screen_open/id`/`set_clipboard`/`send_chat`, `Gpu.camera_pose`, and explicit `player_id` on `player_pos`/`player_dim`/`close_screen`), `storage`, `progress`, `worldgen`, `bot`, `importer`, `gpu`, `world_mirror`, `world_pool` |
+| Tier 3 | `9` | Mod SDK, storage, GPU renderer, and world runtime | `marrow` (12-service capability-split mod SDK v3, 160 schema-generated opcodes across `Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, with open `u64` `PortBus` domains, fail-loud `SdkError`, `state_claim`/`state_release`/`state_drop`, pure-`Common` `Core`, `Ui.gui_screen_open/id`/`set_clipboard`/`send_chat`, `Gpu.camera_pose`, and explicit `player_id` on `player_pos`/`player_dim`/`close_screen`), `storage`, `progress`, `worldgen`, `bot`, `importer`, `gpu`, `world_mirror`, `world_pool` |
 | Tier 4 | `1` | Immediate-mode 2D pixel UI toolkit | `ui` |
 | Tier 5 | `4` | Kits, headless test agent, and native CLI | `agent`, `kit_studio`, `kit_vanilla`, `cli` (46 CLI commands) |
 | Tier 6 | `6` | Examples (`6`), plus all external mods | Examples `vitals`, `optic`, `probe`, `siphon`, `ember`, `showcase` |
@@ -111,6 +111,7 @@ When generating dispatch code, `manifest.emit_fused_dispatch_v2` (and `manifest.
 | `marrow.WorldWrite` | `.WorldWrite` | `marrow.BmodWorldWriteLayer(ctx)` |
 | `marrow.Save` | `.WorldWrite` | `marrow.BmodSaveLayer(ctx)` |
 | `marrow.Data` | Any of `.WorldRead`, `.Assets`, `.Gen`, `.Machine` | `marrow.BmodDataLayer(ctx)` |
+| `marrow.InputWrite` | `.InputWrite` (client-only) | `marrow.BmodInputWriteLayer(ctx)` |
 
 ## 5. The dynamic .bmod boundary (MVT1 abi_vtable) {#tiers-abi-vtable}
 
@@ -119,7 +120,7 @@ External user-compiled `.bmod` libraries cannot link directly against Tier 7 `ru
 | Struct | Size and align | Key fields | Validation helpers |
 |---|---|---|---|
 | BmodHeader | `88 B` (`BMOD_HEADER_BYTES`), 8-byte aligned, zero implicit pad | `magic`, `abi_version`, `struct_size`, `reserved`, `hooks_mask`, `caps_required`, `mod_id_hash`, plus `fn_init`, `fn_dispatch` (required non-zero), `fn_shutdown`, `fn_query`, `fn_save`, `fn_load` | `check_bmod_load`, `bmod_header_encode`, `bmod_header_decode`, `bmod_header_validate_bytes` |
-| MarrowServiceVtable | `152 B` (`VTABLE_BYTES`), 8-byte aligned, zero implicit pad | `magic`, `abi_version`, `struct_size`, `mod_slot` (`0..255`), `granted_caps`, `host_ctx`, `host_caps_mask`, `mc_code`, `reserved`, plus `VTABLE_FN_SLOT_COUNT` (`13`) `u64` trampolines (`SVC_COUNT = 11` services `SVC_CORE..=SVC_DATA`, `fn_log_call`, `fn_alloc_scratch`) | `check_service_vtable`, `vtable_caps_check`, `vtable_checked_fn`, `vtable_validate_bytes` |
+| MarrowServiceVtable | `160 B` (`VTABLE_BYTES`), 8-byte aligned, zero implicit pad | `magic`, `abi_version`, `struct_size`, `mod_slot` (`0..255`), `granted_caps`, `host_ctx`, `host_caps_mask`, `mc_code`, `reserved`, plus `VTABLE_FN_SLOT_COUNT` (`14`) `u64` trampolines (`SVC_COUNT = 12` services `SVC_CORE..=SVC_INPUT_WRITE`, `fn_log_call`, `fn_alloc_scratch`) | `check_service_vtable`, `vtable_caps_check`, `vtable_checked_fn`, `vtable_validate_bytes` |
 
 Every service trampoline shares one signature (`SVC_TRAMPOLINE_SIG`: `(host_ctx: u64, mod_slot: u32, op: u32, in_ptr: u64, in_len: u32, out_ptr: u64, out_cap: u32) -> i32`) and returns `SVC_ERR_OK` (`0`) or a negative code (`SVC_ERR_DENIED`, `SVC_ERR_UNKNOWN_OP`, `SVC_ERR_BAD_ARG`, `SVC_ERR_TOO_SMALL`, `SVC_ERR_UNSUPPORTED`, `SVC_ERR_TRAP`). Because methods dispatch by `op` code over typed buffers, Marrow can add new SDK operations without shifting vtable offsets or changing the 152-byte struct size.
 

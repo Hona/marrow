@@ -105,6 +105,17 @@ priv fn as_cg_has_out_flag(schema: AbiSchema, name: str, bit: u8) -> bool {
     false
 }
 
+priv fn as_cg_has_event(schema: AbiSchema, name: str, opcode: u16) -> bool {
+    let i: u64 = 0u64
+    while i < schema.events.len() {
+        if schema.events[i].opcode == opcode || std.bytes.eq(schema.events[i].name, name) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn as_cg_has_cmd(schema: AbiSchema, name: str, opcode: u16) -> bool {
     let i: u64 = 0u64
     while i < schema.cmds.len() {
@@ -287,19 +298,19 @@ priv fn as_cg_push_blood_cap_expr(mut out: std.bytes.Bytes, mask: u64) {
         return
     }
     let first: bool = true
-    let bits: [u64; 13] = [
+    let bits: [u64; 14] = [
         ABI_CAP_RENDER, ABI_CAP_WORLD_READ, ABI_CAP_WORLD_WRITE, ABI_CAP_INPUT,
         ABI_CAP_HUD, ABI_CAP_ASSETS, ABI_CAP_NET, ABI_CAP_GEN,
-        ABI_CAP_MACHINE, ABI_CAP_HOST, ABI_CAP_FS, ABI_CAP_NET_RAW, ABI_CAP_PROCESS
+        ABI_CAP_MACHINE, ABI_CAP_HOST, ABI_CAP_INPUT_WRITE, ABI_CAP_FS, ABI_CAP_NET_RAW, ABI_CAP_PROCESS
     ]
-    let names: [str; 13] = [
+    let names: [str; 14] = [
         "CAP_RENDER", "CAP_WORLD_READ", "CAP_WORLD_WRITE", "CAP_INPUT",
         "CAP_HUD", "CAP_ASSETS", "CAP_NET", "CAP_GEN",
-        "CAP_MACHINE", "CAP_HOST", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
+        "CAP_MACHINE", "CAP_HOST", "CAP_INPUT_WRITE", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
     ]
     let rem: u64 = mask
     let i: u64 = 0u64
-    while i < 13u64 {
+    while i < 14u64 {
         if (rem & bits[i]) != 0u64 {
             if !first {
                 out.push_str(" | ")
@@ -325,19 +336,19 @@ priv fn as_cg_push_java_cap_expr(mut out: std.bytes.Bytes, mask: u64) {
         return
     }
     let first: bool = true
-    let bits: [u64; 13] = [
+    let bits: [u64; 14] = [
         ABI_CAP_RENDER, ABI_CAP_WORLD_READ, ABI_CAP_WORLD_WRITE, ABI_CAP_INPUT,
         ABI_CAP_HUD, ABI_CAP_ASSETS, ABI_CAP_NET, ABI_CAP_GEN,
-        ABI_CAP_MACHINE, ABI_CAP_HOST, ABI_CAP_FS, ABI_CAP_NET_RAW, ABI_CAP_PROCESS
+        ABI_CAP_MACHINE, ABI_CAP_HOST, ABI_CAP_INPUT_WRITE, ABI_CAP_FS, ABI_CAP_NET_RAW, ABI_CAP_PROCESS
     ]
-    let names: [str; 13] = [
+    let names: [str; 14] = [
         "CAP_RENDER", "CAP_WORLD_READ", "CAP_WORLD_WRITE", "CAP_INPUT",
         "CAP_HUD", "CAP_ASSETS", "CAP_NET", "CAP_GEN",
-        "CAP_MACHINE", "CAP_HOST", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
+        "CAP_MACHINE", "CAP_HOST", "CAP_INPUT_WRITE", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
     ]
     let rem: u64 = mask
     let i: u64 = 0u64
-    while i < 13u64 {
+    while i < 14u64 {
         if (rem & bits[i]) != 0u64 {
             if !first {
                 out.push_str(" | ")
@@ -436,6 +447,13 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
     as_cg_blood_const_u64_dec(mut out, "Byte offset of cz: i32 inside a CMD_CHUNK_FORCE payload.", "CMD_CHUNK_FORCE_OFF_CZ", CMD_CHUNK_FORCE_OFF_CZ)
     as_cg_blood_const_u64_dec(mut out, "Byte offset of force: u8 inside a CMD_CHUNK_FORCE payload.", "CMD_CHUNK_FORCE_OFF_FORCE", CMD_CHUNK_FORCE_OFF_FORCE)
     as_cg_blood_const_u64_dec(mut out, "Byte offset of reserved zero pad: [u8; 3] inside a CMD_CHUNK_FORCE payload.", "CMD_CHUNK_FORCE_OFF_PAD", CMD_CHUNK_FORCE_OFF_PAD)
+    as_cg_blood_const_u32_dec(mut out, "Number of canonical logical player actions (0..8).", "ACTION_COUNT", ACTION_COUNT)
+    as_cg_blood_const_u32_hex(mut out, "Bitmask covering all valid logical player action bits (0x1FF).", "ACTION_VALID_MASK", ACTION_VALID_MASK, 3u64)
+    as_cg_blood_const_u64_dec(mut out, "Exact byte size of one CMD_INPUT_WRITE (opcode 40) payload.", "CMD_INPUT_WRITE_BYTES", CMD_INPUT_WRITE_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Byte offset of hold_mask: u32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_HOLD_MASK", CMD_INPUT_WRITE_OFF_HOLD_MASK)
+    as_cg_blood_const_u64_dec(mut out, "Byte offset of click_mask: u32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_CLICK_MASK", CMD_INPUT_WRITE_OFF_CLICK_MASK)
+    as_cg_blood_const_u64_dec(mut out, "Byte offset of delta_yaw: f32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_DELTA_YAW", CMD_INPUT_WRITE_OFF_DELTA_YAW)
+    as_cg_blood_const_u64_dec(mut out, "Byte offset of delta_pitch: f32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_DELTA_PITCH", CMD_INPUT_WRITE_OFF_DELTA_PITCH)
     as_cg_blood_const_u32_dec(mut out, "std140 binding slot for BonePaletteUbo.", "BONE_PALETTE_UBO_BINDING", BONE_PALETTE_UBO_BINDING)
     as_cg_blood_const_u32_dec(mut out, "std140 binding slot for BloodUbo.", "BLOOD_UBO_BINDING", BLOOD_UBO_BINDING)
     as_cg_blood_const_u64_dec(mut out, "Per-frame scissor clip table capacity.", "UI_MAX_CLIPS", UI_MAX_CLIPS)
@@ -458,14 +476,14 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
     // Capability bits
     out.push_str("\n// Engine and host capability bitmasks\n")
     as_cg_blood_const_u64_dec(mut out, "No capability bits required.", "CAP_NONE", ABI_CAP_NONE)
-    let cap_bits: [u8; 13] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 16u8, 17u8, 18u8]
-    let cap_names: [str; 13] = [
+    let cap_bits: [u8; 14] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 16u8, 17u8, 18u8]
+    let cap_names: [str; 14] = [
         "CAP_RENDER", "CAP_WORLD_READ", "CAP_WORLD_WRITE", "CAP_INPUT",
         "CAP_HUD", "CAP_ASSETS", "CAP_NET", "CAP_GEN",
-        "CAP_MACHINE", "CAP_HOST", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
+        "CAP_MACHINE", "CAP_HOST", "CAP_INPUT_WRITE", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
     ]
     let i: u64 = 0u64
-    while i < 13u64 {
+    while i < 14u64 {
         out.push_str("/// Capability bit ")
         out.push_u64(cap_bits[i].to_u64())
         out.push_str(" (")
@@ -477,7 +495,7 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
         out.push_str("u64\n")
         i += 1u64
     }
-    as_cg_blood_const_u64_hex(mut out, "Bitmask covering engine capabilities (0..9).", "CAP_ENGINE_MASK", ABI_CAP_ENGINE_MASK, 16u64)
+    as_cg_blood_const_u64_hex(mut out, "Bitmask covering engine capabilities (0..10).", "CAP_ENGINE_MASK", ABI_CAP_ENGINE_MASK, 16u64)
     as_cg_blood_const_u64_hex(mut out, "Bitmask covering privileged host capabilities (16..18).", "CAP_HOST_MASK", ABI_CAP_HOST_MASK, 16u64)
     as_cg_blood_const_u64_hex(mut out, "Bitmask covering all assigned capabilities.", "CAP_VALID_MASK", ABI_CAP_VALID_MASK, 16u64)
 
@@ -638,6 +656,12 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
         out.push_str("u16\n")
         i += 1u64
     }
+    if !as_cg_has_event(schema, "EV_ACTION_STATE", EV_ACTION_STATE) {
+        out.push_str("/// [Client, 16 B] Logical action and local player view-angle snapshot (a=raw_action_mask, b=yaw_f32_bits, c=pitch_f32_bits; opcode 24, additive).\n")
+        out.push_str("pub const EV_ACTION_STATE: u16 = ")
+        out.push_u64(EV_ACTION_STATE.to_u64())
+        out.push_str("u16\n")
+    }
 
     // Commands
     out.push_str("\n// CmdHeader.opcode discriminants\n")
@@ -665,6 +689,12 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             out.push_str("/// [Client, min 16 B] Inline MRHI resource create/destroy record (16..=CMD_MAX_PAYLOAD_BYTES, opcode 39, additive).\n")
             out.push_str("pub const CMD_MRHI_RESOURCE: u16 = ")
             out.push_u64(CMD_MRHI_RESOURCE.to_u64())
+            out.push_str("u16\n")
+        }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_INPUT_WRITE", CMD_INPUT_WRITE) {
+            out.push_str("/// [Client, min 16 B] 16 B: hold_mask:u32@0, click_mask:u32@4, delta_yaw:f32@8, delta_pitch:f32@12 (opcode 40, additive).\n")
+            out.push_str("pub const CMD_INPUT_WRITE: u16 = ")
+            out.push_u64(CMD_INPUT_WRITE.to_u64())
             out.push_str("u16\n")
         }
         out.push_str("/// [")
@@ -816,6 +846,13 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             as_cg_push_blood_cap_expr(mut out, ABI_CAP_RENDER)
             out.push_str(",\n")
         }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_INPUT_WRITE", CMD_INPUT_WRITE) {
+            out.push_str("        ")
+            out.push_u64(CMD_INPUT_WRITE.to_u64())
+            out.push_str("u16 => ")
+            as_cg_push_blood_cap_expr(mut out, ABI_CAP_INPUT_WRITE)
+            out.push_str(",\n")
+        }
         out.push_str("        ")
         if schema.cmds[i].opcode == 0xFFFFu16 {
             out.push_str("0xFFFFu16")
@@ -859,6 +896,13 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             out.push_str("        ")
             out.push_u64(CMD_MRHI_RESOURCE.to_u64())
             out.push_str("u16 => 16u16,\n")
+        }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_INPUT_WRITE", CMD_INPUT_WRITE) {
+            out.push_str("        ")
+            out.push_u64(CMD_INPUT_WRITE.to_u64())
+            out.push_str("u16 => ")
+            out.push_u64(CMD_INPUT_WRITE_BYTES)
+            out.push_str("u16,\n")
         }
         out.push_str("        ")
         if schema.cmds[i].opcode == 0xFFFFu16 {
@@ -986,6 +1030,13 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
     as_cg_java_int_dec(mut out, "Byte offset of cz: i32 inside a CMD_CHUNK_FORCE payload.", "CMD_CHUNK_FORCE_OFF_CZ", CMD_CHUNK_FORCE_OFF_CZ)
     as_cg_java_int_dec(mut out, "Byte offset of force: u8 inside a CMD_CHUNK_FORCE payload.", "CMD_CHUNK_FORCE_OFF_FORCE", CMD_CHUNK_FORCE_OFF_FORCE)
     as_cg_java_int_dec(mut out, "Byte offset of reserved zero pad: [u8; 3] inside a CMD_CHUNK_FORCE payload.", "CMD_CHUNK_FORCE_OFF_PAD", CMD_CHUNK_FORCE_OFF_PAD)
+    as_cg_java_int_dec(mut out, "Number of canonical logical player actions (0..8).", "ACTION_COUNT", ACTION_COUNT.to_u64())
+    as_cg_java_int_dec(mut out, "Bitmask covering all valid logical player action bits (0x1FF).", "ACTION_VALID_MASK", ACTION_VALID_MASK.to_u64())
+    as_cg_java_int_dec(mut out, "Exact byte size of one CMD_INPUT_WRITE (opcode 40) payload.", "CMD_INPUT_WRITE_BYTES", CMD_INPUT_WRITE_BYTES)
+    as_cg_java_int_dec(mut out, "Byte offset of hold_mask: u32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_HOLD_MASK", CMD_INPUT_WRITE_OFF_HOLD_MASK)
+    as_cg_java_int_dec(mut out, "Byte offset of click_mask: u32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_CLICK_MASK", CMD_INPUT_WRITE_OFF_CLICK_MASK)
+    as_cg_java_int_dec(mut out, "Byte offset of delta_yaw: f32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_DELTA_YAW", CMD_INPUT_WRITE_OFF_DELTA_YAW)
+    as_cg_java_int_dec(mut out, "Byte offset of delta_pitch: f32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_DELTA_PITCH", CMD_INPUT_WRITE_OFF_DELTA_PITCH)
     as_cg_java_int_dec(mut out, "std140 binding slot for BonePaletteUbo.", "BONE_PALETTE_UBO_BINDING", BONE_PALETTE_UBO_BINDING.to_u64())
     as_cg_java_int_dec(mut out, "std140 binding slot for BloodUbo.", "BLOOD_UBO_BINDING", BLOOD_UBO_BINDING.to_u64())
     as_cg_java_long_dec(mut out, "Per-frame scissor clip table capacity.", "UI_MAX_CLIPS", UI_MAX_CLIPS)
@@ -1008,14 +1059,14 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
     // Capabilities
     out.push_str("\n    // Engine and host capability bitmasks\n")
     as_cg_java_long_dec(mut out, "No capability bits required.", "CAP_NONE", ABI_CAP_NONE)
-    let cap_bits: [u8; 13] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 16u8, 17u8, 18u8]
-    let cap_names: [str; 13] = [
+    let cap_bits: [u8; 14] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 16u8, 17u8, 18u8]
+    let cap_names: [str; 14] = [
         "CAP_RENDER", "CAP_WORLD_READ", "CAP_WORLD_WRITE", "CAP_INPUT",
         "CAP_HUD", "CAP_ASSETS", "CAP_NET", "CAP_GEN",
-        "CAP_MACHINE", "CAP_HOST", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
+        "CAP_MACHINE", "CAP_HOST", "CAP_INPUT_WRITE", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
     ]
     let i: u64 = 0u64
-    while i < 13u64 {
+    while i < 14u64 {
         out.push_str("    public static final long ")
         out.push_str(cap_names[i])
         out.push_str(" = 1L << ")
@@ -1023,7 +1074,7 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
         out.push_str(";\n")
         i += 1u64
     }
-    as_cg_java_long_hex(mut out, "Bitmask covering engine capabilities (0..9).", "CAP_ENGINE_MASK", ABI_CAP_ENGINE_MASK, 16u64)
+    as_cg_java_long_hex(mut out, "Bitmask covering engine capabilities (0..10).", "CAP_ENGINE_MASK", ABI_CAP_ENGINE_MASK, 16u64)
     as_cg_java_long_hex(mut out, "Bitmask covering privileged host capabilities (16..18).", "CAP_HOST_MASK", ABI_CAP_HOST_MASK, 16u64)
     as_cg_java_long_hex(mut out, "Bitmask covering all assigned capabilities.", "CAP_VALID_MASK", ABI_CAP_VALID_MASK, 16u64)
 
@@ -1157,6 +1208,9 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
         out.push_str(";\n")
         i += 1u64
     }
+    if !as_cg_has_event(schema, "EV_ACTION_STATE", EV_ACTION_STATE) {
+        as_cg_java_int_dec(mut out, "Logical action and local player view-angle snapshot (a=raw_action_mask, b=yaw_f32_bits, c=pitch_f32_bits; opcode 24, additive).", "EV_ACTION_STATE", EV_ACTION_STATE.to_u64())
+    }
 
     // Commands
     out.push_str("\n    // CmdHeader.opcode discriminants\n")
@@ -1174,6 +1228,9 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
             }
             if !as_cg_has_cmd(schema, "CMD_MRHI_RESOURCE", CMD_MRHI_RESOURCE) {
                 as_cg_java_int_dec(mut out, "Inline MRHI resource create/destroy record (16..=CMD_MAX_PAYLOAD_BYTES, opcode 39, additive).", "CMD_MRHI_RESOURCE", CMD_MRHI_RESOURCE.to_u64())
+            }
+            if !as_cg_has_cmd(schema, "CMD_INPUT_WRITE", CMD_INPUT_WRITE) {
+                as_cg_java_int_dec(mut out, "16 B: hold_mask:u32@0, click_mask:u32@4, delta_yaw:f32@8, delta_pitch:f32@12 (opcode 40, additive).", "CMD_INPUT_WRITE", CMD_INPUT_WRITE.to_u64())
             }
         }
         as_cg_push_java_doc(mut out, schema.cmds[i].doc)
@@ -1299,6 +1356,11 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
                 out.push_str("            case ")
                 out.push_u64(CMD_MRHI_RESOURCE.to_u64())
                 out.push_str(": return 16;\n")
+            }
+            if !as_cg_has_cmd(schema, "CMD_INPUT_WRITE", CMD_INPUT_WRITE) {
+                out.push_str("            case ")
+                out.push_u64(CMD_INPUT_WRITE.to_u64())
+                out.push_str(": return CMD_INPUT_WRITE_BYTES;\n")
             }
         }
         out.push_str("            case ")

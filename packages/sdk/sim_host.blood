@@ -1540,6 +1540,18 @@ pub struct SimState {
     pub keys_tapped: [u64; 8]
     /// 512-bit bitmap of keys held during the previous frame (updated by `sim_advance_frame`).
     pub prev_keys_down: [u64; 8]
+    /// Bitmask of physical player logical actions held down (`ACTION_*`).
+    pub raw_actions: u32
+    /// Bitmask of logical actions held down via `InputWrite.action_set_held`.
+    pub mod_held_actions: u32
+    /// Bitmask of effective logical actions held during the previous frame (updated by `sim_advance_frame`).
+    pub prev_actions_down: u32
+    /// Bitmask of one-shot logical action clicks queued on the current frame (cleared by `sim_advance_frame`).
+    pub action_clicks: u32
+    /// Accumulated `InputWrite.turn_view` yaw delta in degrees on the current frame (cleared by `sim_advance_frame`).
+    pub pending_turn_yaw: f32
+    /// Accumulated `InputWrite.turn_view` pitch delta in degrees on the current frame (cleared by `sim_advance_frame`).
+    pub pending_turn_pitch: f32
     /// Active modifier key bitmask (`MOD_*`).
     pub key_mods: u8
     /// Unicode scalar values typed on the current frame (cleared by `sim_advance_frame`).
@@ -1811,6 +1823,12 @@ pub fn SimState.new() -> SimState {
         keys_down: [0u64; 8]
         keys_tapped: [0u64; 8]
         prev_keys_down: [0u64; 8]
+        raw_actions: 0u32
+        mod_held_actions: 0u32
+        prev_actions_down: 0u32
+        action_clicks: 0u32
+        pending_turn_yaw: 0.0f32
+        pending_turn_pitch: 0.0f32
         key_mods: 0u8
         typed_chars: Vec.new<u32>()
         pointer_x: 0.0f32
@@ -2485,6 +2503,10 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         }
         st.prev_keys_down = st.keys_down
         st.keys_tapped = [0u64; 8]
+        st.prev_actions_down = (st.raw_actions | st.mod_held_actions) & ACTION_VALID_MASK
+        st.action_clicks = 0u32
+        st.pending_turn_yaw = 0.0f32
+        st.pending_turn_pitch = 0.0f32
         st.ui_focused_id = 0u64
         st.typed_chars.clear()
         st.clicks = Set.new<str>()

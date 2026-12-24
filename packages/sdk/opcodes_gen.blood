@@ -53,6 +53,14 @@ pub const OP_INPUT_MODS_MASK: u32 = 0x0106u32
 pub const OP_INPUT_KEY_JUST_PRESSED: u32 = 0x0107u32
 /// Generated SDK vtable opcode for `OP_INPUT_KEY_JUST_RELEASED`.
 pub const OP_INPUT_KEY_JUST_RELEASED: u32 = 0x0108u32
+/// Generated SDK vtable opcode for `OP_INPUT_ACTION_DOWN`.
+pub const OP_INPUT_ACTION_DOWN: u32 = 0x0109u32
+/// Generated SDK vtable opcode for `OP_INPUT_ACTION_RAW_DOWN`.
+pub const OP_INPUT_ACTION_RAW_DOWN: u32 = 0x010Au32
+/// Generated SDK vtable opcode for `OP_INPUT_ACTION_JUST_PRESSED`.
+pub const OP_INPUT_ACTION_JUST_PRESSED: u32 = 0x010Bu32
+/// Generated SDK vtable opcode for `OP_INPUT_VIEW_ANGLES`.
+pub const OP_INPUT_VIEW_ANGLES: u32 = 0x010Cu32
 /// Generated SDK vtable opcode for `OP_ASSETS_READ_ASSET`.
 pub const OP_ASSETS_READ_ASSET: u32 = 0x0201u32
 /// Generated SDK vtable opcode for `OP_ASSETS_LOCALIZE`.
@@ -309,12 +317,18 @@ pub const OP_DATA_FIND_DEF_ID: u32 = 0x0A03u32
 pub const OP_DATA_CANONICAL_HASH: u32 = 0x0A04u32
 /// Generated SDK vtable opcode for `OP_DATA_READ_CLOT_SECTION`.
 pub const OP_DATA_READ_CLOT_SECTION: u32 = 0x0A05u32
+/// Generated SDK vtable opcode for `OP_INPUT_WRITE_ACTION_SET_HELD`.
+pub const OP_INPUT_WRITE_ACTION_SET_HELD: u32 = 0x0B01u32
+/// Generated SDK vtable opcode for `OP_INPUT_WRITE_ACTION_CLICK`.
+pub const OP_INPUT_WRITE_ACTION_CLICK: u32 = 0x0B02u32
+/// Generated SDK vtable opcode for `OP_INPUT_WRITE_TURN_VIEW`.
+pub const OP_INPUT_WRITE_TURN_VIEW: u32 = 0x0B03u32
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 153u32
+pub const SDK_OP_COUNT: u32 = 160u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x8609CD4896C848AFu64
+pub const SDK_SCHEMA_HASH: u64 = 0xCB01C6DB2DD78A1Cu64
 
 /// Returns the service group ID encoded in the upper bits of `op` (`op >> 8`).
 pub fn op_service_id(op: u32) -> u32 {
@@ -330,7 +344,7 @@ pub fn op_local_index(op: u32) -> u32 {
 pub fn op_count_for_service(svc_id: u32) -> u32 {
     match svc_id {
         0u32 => 17u32,
-        1u32 => 8u32,
+        1u32 => 12u32,
         2u32 => 3u32,
         3u32 => 4u32,
         4u32 => 4u32,
@@ -340,6 +354,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         8u32 => 27u32,
         9u32 => 5u32,
         10u32 => 5u32,
+        11u32 => 3u32,
         _ => 0u32,
     }
 }

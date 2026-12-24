@@ -207,6 +207,21 @@ pub const CMD_CHUNK_FORCE_OFF_FORCE: u64 = 12u64
 /// Byte offset of reserved zero `pad: [u8; 3]` inside a `CMD_CHUNK_FORCE` payload.
 pub const CMD_CHUNK_FORCE_OFF_PAD: u64 = 13u64
 
+/// Number of canonical logical player actions (`0..8`).
+pub const ACTION_COUNT: u32 = 9u32
+/// Bitmask covering all valid logical player action bits (`0x1FF`).
+pub const ACTION_VALID_MASK: u32 = 0x1FFu32
+/// Exact byte size of one `CMD_INPUT_WRITE` (`opcode = 40`) payload.
+pub const CMD_INPUT_WRITE_BYTES: u64 = 16u64
+/// Byte offset of `hold_mask: u32` inside a `CMD_INPUT_WRITE` payload.
+pub const CMD_INPUT_WRITE_OFF_HOLD_MASK: u64 = 0u64
+/// Byte offset of `click_mask: u32` inside a `CMD_INPUT_WRITE` payload.
+pub const CMD_INPUT_WRITE_OFF_CLICK_MASK: u64 = 4u64
+/// Byte offset of `delta_yaw: f32` inside a `CMD_INPUT_WRITE` payload.
+pub const CMD_INPUT_WRITE_OFF_DELTA_YAW: u64 = 8u64
+/// Byte offset of `delta_pitch: f32` inside a `CMD_INPUT_WRITE` payload.
+pub const CMD_INPUT_WRITE_OFF_DELTA_PITCH: u64 = 12u64
+
 /// Number of dense `stage_programs` slots in `ShaderStateWire` (matches `ShaderGbufferBridge.STAGE_TABLE_SIZE`).
 pub const SHADER_STATE_STAGE_COUNT: u64 = 27u64
 
@@ -1192,6 +1207,10 @@ pub const EV_ITEM_MINE: u16 = 22u16
 /// Loot roll event.
 pub const EV_LOOT_ROLL: u16 = 23u16
 
+/// Client logical action and local player view-angle snapshot (`a = raw_action_mask`, `b = yaw_f32_bits`, `c = pitch_f32_bits`).
+/// Additive constant using opcode `24` (first free after `EV_LOOT_ROLL = 23`); preserves `ABI_SCHEMA_HASH`.
+pub const EV_ACTION_STATE: u16 = 24u16
+
 // ---------------------------------------------------------------------------
 // CmdHeader.opcode discriminants (CmdRing, 1..31 + 0xFFFF sentinel)
 // ---------------------------------------------------------------------------
@@ -1304,6 +1323,10 @@ pub const CMD_MRHI_SUBMIT: u16 = 38u16
 /// Command opcode: create or destroy a Renderpearl `MRHI` pipeline resource inline (`16..=CMD_MAX_PAYLOAD_BYTES`, client-only, zero raw pointers).
 /// Additive constant using opcode `39` (first free after `CMD_MRHI_SUBMIT = 38`); preserves `ABI_SCHEMA_HASH`.
 pub const CMD_MRHI_RESOURCE: u16 = 39u16
+
+/// Command opcode: apply effective mod-held logical actions, one-shot clicks, and local view turn delta (`16 B` payload, client-only).
+/// Additive constant using opcode `40` (first free after `CMD_MRHI_RESOURCE = 39`); preserves `ABI_SCHEMA_HASH`.
+pub const CMD_INPUT_WRITE: u16 = 40u16
 
 /// Internal wrap-pad sentinel indicating remaining tail bytes are skipped to offset `0`.
 pub const CMD_WRAP: u16 = 0xFFFFu16
@@ -1644,6 +1667,19 @@ pub struct ChunkForceCmd {
     pub cz: i32
     /// Force state (`0` = release, non-zero = force-load).
     pub force: u8
+}
+
+/// Decoded `16 B` `CMD_INPUT_WRITE` payload for client-only logical action actuation and view turning.
+@derive(Copy, Eq)
+pub struct InputWriteCmd {
+    /// Effective bitwise-OR mask of logical actions held by active mods (`0..=ACTION_VALID_MASK`).
+    pub hold_mask: u32
+    /// One-shot bitwise-OR mask of logical action click impulses (`0..=ACTION_VALID_MASK`).
+    pub click_mask: u32
+    /// Accumulated local player yaw delta in degrees (must be finite).
+    pub delta_yaw: f32
+    /// Accumulated local player pitch delta in degrees (must be finite).
+    pub delta_pitch: f32
 }
 
 /// Decoded `124 B` `QUERY_SHADER_STATE` payload matching Java `HostAbi.ShaderStateWire`.
@@ -2359,6 +2395,53 @@ pub fn decode_cmd_chunk_force(raw: [u8]) -> Option<ChunkForceCmd> {
         cx: get_i32_le(raw, CMD_CHUNK_FORCE_OFF_CX),
         cz: get_i32_le(raw, CMD_CHUNK_FORCE_OFF_CZ),
         force: raw[CMD_CHUNK_FORCE_OFF_FORCE],
+    })
+}
+
+/// Encodes `cmd` as a `16 B` little-endian `CMD_INPUT_WRITE` payload into `dst`.
+/// Returns `CMD_INPUT_WRITE_BYTES` (`16`) on success, or `0` without mutating `dst` when
+/// `dst.len() < 16`, either mask has bits outside `ACTION_VALID_MASK`, or either delta is non-finite.
+@budget(max_heap_allocs: 0)
+pub fn encode_cmd_input_write(cmd: InputWriteCmd, mut dst: [u8]) -> u64 {
+    if dst.len() < CMD_INPUT_WRITE_BYTES {
+        return 0u64
+    }
+    if (cmd.hold_mask & (~ACTION_VALID_MASK)) != 0u32 || (cmd.click_mask & (~ACTION_VALID_MASK)) != 0u32 {
+        return 0u64
+    }
+    if !std.f32.is_finite(cmd.delta_yaw) || !std.f32.is_finite(cmd.delta_pitch) {
+        return 0u64
+    }
+    put_u32_le(mut dst, CMD_INPUT_WRITE_OFF_HOLD_MASK, cmd.hold_mask)
+    put_u32_le(mut dst, CMD_INPUT_WRITE_OFF_CLICK_MASK, cmd.click_mask)
+    put_f32_le(mut dst, CMD_INPUT_WRITE_OFF_DELTA_YAW, cmd.delta_yaw)
+    put_f32_le(mut dst, CMD_INPUT_WRITE_OFF_DELTA_PITCH, cmd.delta_pitch)
+    CMD_INPUT_WRITE_BYTES
+}
+
+/// Decodes an exact `16 B` little-endian `CMD_INPUT_WRITE` payload from `raw`.
+/// Returns `.None` when `raw.len() != CMD_INPUT_WRITE_BYTES`, either mask contains bits outside
+/// `ACTION_VALID_MASK`, or either turn delta is non-finite.
+@budget(max_heap_allocs: 0)
+pub fn decode_cmd_input_write(raw: [u8]) -> Option<InputWriteCmd> {
+    if raw.len() != CMD_INPUT_WRITE_BYTES {
+        return .None
+    }
+    let hold_mask: u32 = get_u32_le(raw, CMD_INPUT_WRITE_OFF_HOLD_MASK)
+    let click_mask: u32 = get_u32_le(raw, CMD_INPUT_WRITE_OFF_CLICK_MASK)
+    let delta_yaw: f32 = get_f32_le(raw, CMD_INPUT_WRITE_OFF_DELTA_YAW)
+    let delta_pitch: f32 = get_f32_le(raw, CMD_INPUT_WRITE_OFF_DELTA_PITCH)
+    if (hold_mask & (~ACTION_VALID_MASK)) != 0u32 || (click_mask & (~ACTION_VALID_MASK)) != 0u32 {
+        return .None
+    }
+    if !std.f32.is_finite(delta_yaw) || !std.f32.is_finite(delta_pitch) {
+        return .None
+    }
+    .Some(InputWriteCmd {
+        hold_mask: hold_mask,
+        click_mask: click_mask,
+        delta_yaw: delta_yaw,
+        delta_pitch: delta_pitch,
     })
 }
 

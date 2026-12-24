@@ -22,7 +22,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.Options;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
@@ -118,9 +120,25 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private Map<Long, Holder.Reference<DamageType>> damageTypeByHash;
     private int mirrorTick;
 
+    /** Vanilla {@code Entity.turn(double, double)} multiplies both inputs by {@code 0.15f}. */
+    private static final double ENTITY_TURN_DEG_PER_UNIT = 0.15d;
+    private static final int SDL_SCANCODE_LIMIT = 512;
+
     private volatile boolean marrowScreenOpen;
     private int lastFbWidth;
     private int lastFbHeight;
+    private final String[] cachedActionKeyNames = new String[HostAbi.ACTION_COUNT];
+    private final InputConstants.Key[] cachedActionKeys = new InputConstants.Key[HostAbi.ACTION_COUNT];
+    private int physicalMouseButtons;
+    private int lastSentRawActions;
+    private int lastSentYawBits;
+    private int lastSentPitchBits;
+    private boolean hasSentActionState;
+    private int desiredModHoldMask;
+    private int appliedModHoldMask;
+    private int pendingModClickMask;
+    private float pendingTurnDyaw;
+    private float pendingTurnDpitch;
     private final java.util.concurrent.ConcurrentHashMap<java.util.UUID, Long> pendingHandshakes =
         new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -188,6 +206,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     worldBridge.enqueueResourceCommand(java.util.Arrays.copyOfRange(payload, offset, offset + length));
                     return true;
                 }
+                if (opcode == HostAbi.CMD_INPUT_WRITE) {
+                    handleInputWriteCommand(payload, offset, length);
+                    return true;
+                }
                 return opcode == HostAbi.CMD_OPEN_SCREEN;
             }
         });
@@ -201,6 +223,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     public void uninstall() {
+        releaseModHolds(this.client, true);
+        desiredModHoldMask = 0;
+        physicalMouseButtons = 0;
+        hasSentActionState = false;
         runtime.setPackSourceWrapper(null);
         runtime.setServerCommandListener(null);
         runtime.setClientCommandListener(null);
@@ -218,6 +244,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private void handleOpenScreen(boolean open) {
         this.marrowScreenOpen = open;
         Minecraft mc = this.client;
+        if (open) {
+            releaseModHolds(mc, false);
+            physicalMouseButtons = 0;
+        }
         syncScreenOpenFlag(mc);
         if (mc != null && mc.mouseHandler != null) {
             if (open) {
@@ -228,11 +258,201 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    private boolean isScreenOpen(Minecraft mc) {
+        boolean vanillaOpen = mc != null && mc.gui != null && mc.gui.screen() != null;
+        return vanillaOpen || marrowScreenOpen;
+    }
+
     private void syncScreenOpenFlag(Minecraft mc) {
         OffHeapRegion frame = runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
-            boolean vanillaOpen = mc != null && mc.gui != null && mc.gui.screen() != null;
-            frame.putInt(HostAbi.HF_MC_SCREEN_OPEN, (vanillaOpen || marrowScreenOpen) ? 1 : 0);
+            frame.putInt(HostAbi.HF_MC_SCREEN_OPEN, isScreenOpen(mc) ? 1 : 0);
+        }
+    }
+
+    private static KeyMapping actionKeyMapping(Options opts, int action) {
+        return switch (action) {
+            case 0 -> opts.keyUp;
+            case 1 -> opts.keyDown;
+            case 2 -> opts.keyLeft;
+            case 3 -> opts.keyRight;
+            case 4 -> opts.keyJump;
+            case 5 -> opts.keyShift;
+            case 6 -> opts.keySprint;
+            case 7 -> opts.keyAttack;
+            case 8 -> opts.keyUse;
+            default -> null;
+        };
+    }
+
+    private InputConstants.Key resolveBoundKey(int action, KeyMapping km) {
+        if (km == null || km.isUnbound()) {
+            cachedActionKeyNames[action] = null;
+            cachedActionKeys[action] = InputConstants.UNKNOWN;
+            return InputConstants.UNKNOWN;
+        }
+        String name = km.saveString();
+        if (name != null && name.equals(cachedActionKeyNames[action]) && cachedActionKeys[action] != null) {
+            return cachedActionKeys[action];
+        }
+        InputConstants.Key resolved = name != null ? InputConstants.getKey(name) : InputConstants.UNKNOWN;
+        cachedActionKeyNames[action] = name;
+        cachedActionKeys[action] = resolved;
+        return resolved;
+    }
+
+    private int samplePhysicalActionMask(Minecraft mc) {
+        if (mc == null || mc.options == null || mc.player == null || isScreenOpen(mc)) {
+            return 0;
+        }
+        int mask = 0;
+        for (int i = 0; i < HostAbi.ACTION_COUNT; i++) {
+            KeyMapping km = actionKeyMapping(mc.options, i);
+            InputConstants.Key key = resolveBoundKey(i, km);
+            if (key == null || key == InputConstants.UNKNOWN) {
+                continue;
+            }
+            boolean down = false;
+            if (key.getType() == InputConstants.Type.KEYBOARD) {
+                int code = key.getValue();
+                down = code >= 0 && code < SDL_SCANCODE_LIMIT && InputConstants.isKeyDown(code);
+            } else if (key.getType() == InputConstants.Type.MOUSE) {
+                int btn = key.getValue();
+                down = btn >= 0 && btn < 32 && (physicalMouseButtons & (1 << btn)) != 0;
+            }
+            if (down) {
+                mask |= (1 << i);
+            }
+        }
+        return mask & HostAbi.ACTION_VALID_MASK;
+    }
+
+    private void syncLogicalInput(Minecraft mc) {
+        if (mc == null) {
+            return;
+        }
+        if (isScreenOpen(mc)) {
+            physicalMouseButtons = 0;
+        }
+        int rawMask = samplePhysicalActionMask(mc);
+        float yaw = mc.player != null ? mc.player.getYRot() : 0.0f;
+        float pitch = mc.player != null ? mc.player.getXRot() : 0.0f;
+        int yawBits = Float.floatToRawIntBits(Float.isFinite(yaw) ? yaw : 0.0f);
+        int pitchBits = Float.floatToRawIntBits(Float.isFinite(pitch) ? pitch : 0.0f);
+        if (!hasSentActionState
+            || rawMask != lastSentRawActions
+            || yawBits != lastSentYawBits
+            || pitchBits != lastSentPitchBits) {
+            if (runtime.pushClientEvent(HostAbi.EV_ACTION_STATE, 0, rawMask, yawBits, pitchBits)) {
+                lastSentRawActions = rawMask;
+                lastSentYawBits = yawBits;
+                lastSentPitchBits = pitchBits;
+                hasSentActionState = true;
+            }
+        }
+    }
+
+    private void handleInputWriteCommand(byte[] payload, int offset, int length) {
+        if (payload == null || length != HostAbi.CMD_INPUT_WRITE_BYTES
+            || offset < 0 || offset + length > payload.length) {
+            runtime.diagnostics().warn("INPUT_WRITE_BAD", "Dropped malformed CMD_INPUT_WRITE len=" + length);
+            return;
+        }
+        int hold = le32(payload, offset + HostAbi.CMD_INPUT_WRITE_OFF_HOLD_MASK);
+        int click = le32(payload, offset + HostAbi.CMD_INPUT_WRITE_OFF_CLICK_MASK);
+        float dyaw = Float.intBitsToFloat(le32(payload, offset + HostAbi.CMD_INPUT_WRITE_OFF_DELTA_YAW));
+        float dpitch = Float.intBitsToFloat(le32(payload, offset + HostAbi.CMD_INPUT_WRITE_OFF_DELTA_PITCH));
+        if ((hold & ~HostAbi.ACTION_VALID_MASK) != 0 || (click & ~HostAbi.ACTION_VALID_MASK) != 0
+            || !Float.isFinite(dyaw) || !Float.isFinite(dpitch)) {
+            runtime.diagnostics().warn("INPUT_WRITE_BAD", "Dropped out-of-range CMD_INPUT_WRITE payload");
+            return;
+        }
+        desiredModHoldMask = hold;
+        pendingModClickMask |= click;
+        float ny = pendingTurnDyaw + dyaw;
+        float np = pendingTurnDpitch + dpitch;
+        if (Float.isFinite(ny) && Float.isFinite(np)) {
+            pendingTurnDyaw = ny;
+            pendingTurnDpitch = np;
+        }
+    }
+
+    private static void setKeyMappingDown(KeyMapping km, boolean desired) {
+        if (km.isDown() != desired) {
+            km.setDown(desired);
+            if (km.isDown() != desired) {
+                // ToggleKeyMapping in toggle mode ignores setDown(false) and flips on setDown(true).
+                km.setDown(true);
+            }
+        }
+    }
+
+    private void releaseModHolds(Minecraft mc, boolean restorePhysical) {
+        if (appliedModHoldMask != 0 && mc != null && mc.options != null) {
+            int rawMask = restorePhysical ? samplePhysicalActionMask(mc) : 0;
+            for (int i = 0; i < HostAbi.ACTION_COUNT; i++) {
+                int bit = 1 << i;
+                if ((appliedModHoldMask & bit) != 0) {
+                    KeyMapping km = actionKeyMapping(mc.options, i);
+                    if (km != null) {
+                        setKeyMappingDown(km, (rawMask & bit) != 0);
+                    }
+                }
+            }
+        }
+        appliedModHoldMask = 0;
+        pendingModClickMask = 0;
+        pendingTurnDyaw = 0.0f;
+        pendingTurnDpitch = 0.0f;
+    }
+
+    private void applyModInput(Minecraft mc) {
+        if (mc == null || mc.options == null || mc.player == null || isScreenOpen(mc)) {
+            releaseModHolds(mc, false);
+            return;
+        }
+        int wantMask = desiredModHoldMask & HostAbi.ACTION_VALID_MASK;
+        int prevMask = appliedModHoldMask;
+        if (wantMask != 0 || prevMask != 0) {
+            int rawMask = (prevMask & ~wantMask) != 0 ? samplePhysicalActionMask(mc) : 0;
+            for (int i = 0; i < HostAbi.ACTION_COUNT; i++) {
+                int bit = 1 << i;
+                boolean want = (wantMask & bit) != 0;
+                boolean was = (prevMask & bit) != 0;
+                if (!want && !was) {
+                    continue;
+                }
+                KeyMapping km = actionKeyMapping(mc.options, i);
+                if (km == null) {
+                    continue;
+                }
+                if (want) {
+                    setKeyMappingDown(km, true);
+                } else {
+                    setKeyMappingDown(km, (rawMask & bit) != 0);
+                }
+            }
+            appliedModHoldMask = wantMask;
+        }
+        int clicks = pendingModClickMask & HostAbi.ACTION_VALID_MASK;
+        pendingModClickMask = 0;
+        if (clicks != 0) {
+            for (int i = 0; i < HostAbi.ACTION_COUNT; i++) {
+                if ((clicks & (1 << i)) != 0) {
+                    KeyMapping km = actionKeyMapping(mc.options, i);
+                    InputConstants.Key key = resolveBoundKey(i, km);
+                    if (key != null && key != InputConstants.UNKNOWN) {
+                        KeyMapping.click(key);
+                    }
+                }
+            }
+        }
+        float dyaw = pendingTurnDyaw;
+        float dpitch = pendingTurnDpitch;
+        pendingTurnDyaw = 0.0f;
+        pendingTurnDpitch = 0.0f;
+        if ((dyaw != 0.0f || dpitch != 0.0f) && Float.isFinite(dyaw) && Float.isFinite(dpitch)) {
+            mc.player.turn((double) dyaw / ENTITY_TURN_DEG_PER_UNIT, (double) dpitch / ENTITY_TURN_DEG_PER_UNIT);
         }
     }
 
@@ -1107,7 +1327,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (frame != null && frame.address() != 0L) {
             frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, mc.player != null ? liveEntityId(mc.player.getId()) : 0L);
         }
+        ad.syncLogicalInput(mc);
         int out = ad.runtime.onClientTick(mc, HostAbi.MC_26_4_1);
+        ad.applyModInput(mc);
         if (mc.player != null && frame != null && frame.address() != 0L
             && ((out | ad.runtime.lastOutFlags()) & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0) {
             int moveFlags = frame.getInt(HostAbi.HF_OUT_MOVE_FLAGS);
@@ -1132,6 +1354,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null) {
             return;
         }
+        ad.releaseModHolds(mc, false);
+        ad.desiredModHoldMask = 0;
         ad.worldBridge.close();
         ad.runtime.shutdown();
     }
@@ -1148,6 +1372,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264Adapter ad = active;
         if (ad != null) {
             ad.syncViewport(ad.client);
+            ad.syncScreenOpenFlag(ad.client);
+            ad.syncLogicalInput(ad.client);
             ad.worldBridge.syncCamera(ad.client, ad.runtime.renderFrameSync());
             ad.runtime.onFrameBegin(ad.client);
         }
@@ -1175,6 +1401,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.drainClientCommands();
             ad.worldBridge.flushPostGui(ad.client, ad.runtime);
             ad.runtime.onFrameEnd(ad.client);
+            ad.runtime.drainClientCommands();
+            ad.applyModInput(ad.client);
         }
     }
 
@@ -1212,6 +1440,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         int out = ad.runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
         ad.runtime.syncClientOutputs(out);
         ad.runtime.drainClientCommands();
+        ad.applyModInput(ad.client);
         return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
 
@@ -1229,7 +1458,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || info == null) {
             return false;
         }
-        ad.runtime.pushClientEvent(HostAbi.EV_MOUSE_BTN, info.modifiers(), info.button(), action, 0);
+        int btn = info.button();
+        if (btn >= 0 && btn < 32) {
+            if (action == InputConstants.PRESS && !ad.isScreenOpen(ad.client)) {
+                ad.physicalMouseButtons |= (1 << btn);
+            } else if (action == InputConstants.RELEASE) {
+                ad.physicalMouseButtons &= ~(1 << btn);
+            }
+        }
+        ad.runtime.pushClientEvent(HostAbi.EV_MOUSE_BTN, info.modifiers(), btn, action, 0);
         return false;
     }
 

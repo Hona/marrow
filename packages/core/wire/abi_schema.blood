@@ -58,6 +58,9 @@ pub const ABI_CAP_MACHINE: u64 = 1u64 << 8u64
 /// Engine capability bit 9: inspect and toggle or reload installed mods.
 pub const ABI_CAP_HOST: u64 = 1u64 << 9u64
 
+/// Engine capability bit 10: press logical player actions and turn the local player view (client-only).
+pub const ABI_CAP_INPUT_WRITE: u64 = 1u64 << 10u64
+
 /// Privileged host capability bit 16: direct filesystem access outside `.clot`.
 pub const ABI_CAP_FS: u64 = 1u64 << 16u64
 
@@ -67,8 +70,8 @@ pub const ABI_CAP_NET_RAW: u64 = 1u64 << 17u64
 /// Privileged host capability bit 18: spawn external OS processes.
 pub const ABI_CAP_PROCESS: u64 = 1u64 << 18u64
 
-/// Bitmask covering all assigned engine capability bits (`0..9`).
-pub const ABI_CAP_ENGINE_MASK: u64 = 0x0000_03FFu64
+/// Bitmask covering all assigned engine capability bits (`0..10`).
+pub const ABI_CAP_ENGINE_MASK: u64 = 0x0000_07FFu64
 
 /// Bitmask covering all assigned privileged host capability bits (`16..18`).
 pub const ABI_CAP_HOST_MASK: u64 = 0x0007_0000u64

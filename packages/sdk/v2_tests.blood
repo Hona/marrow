@@ -37,7 +37,7 @@ priv fn world_reader_only() -> u32 needs { Core, WorldRead } {
 
 test "sdk_v2_capability_isolation_and_narrow_provide" {
     assert SDK_V2_SERVICE_COUNT == abi_vtable.SVC_COUNT
-    assert SDK_V2_SERVICE_COUNT == 11u32
+    assert SDK_V2_SERVICE_COUNT == 12u32
 
     let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
     defer sim_close(move s)
@@ -421,7 +421,8 @@ test "a vtable call reaches only granted services and known operations" {
     assert vtable_call_ctx_allows(ctx, abi_vtable.SVC_UI)
     assert vtable_call_ctx_allows(ctx, abi_vtable.SVC_DATA)
     assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_ADMIN)
-    assert !vtable_call_ctx_allows(ctx, 11u32)
+    assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_INPUT_WRITE)
+    assert !vtable_call_ctx_allows(ctx, 12u32)
 
     let null_ctx: VtableCallCtx = VtableCallCtx { vtable_addr: 0u64, host_ctx: 1u64, mod_slot: 0u32, granted_caps: abi_vtable.SVC_ALL_MASK }
     assert vtable_call_ctx_check(null_ctx, abi_vtable.SVC_CORE, OP_CORE_TICK) == abi_vtable.SVC_ERR_BAD_ARG
@@ -2039,4 +2040,74 @@ test "sdk_player_movement_helpers_encode_flags_and_vectors" {
         p.move_flags == MOVE_UPDATE_FLIGHT && p.fly_speed == 0.0f32
     })
     assert ok_fly_off
+}
+
+test "SimHost Input logical actions and InputWrite actuation" {
+    assert ACTION_FORWARD == 0u32 && ACTION_BACK == 1u32 && ACTION_LEFT == 2u32
+    assert ACTION_RIGHT == 3u32 && ACTION_JUMP == 4u32 && ACTION_SNEAK == 5u32
+    assert ACTION_SPRINT == 6u32 && ACTION_ATTACK == 7u32 && ACTION_USE == 8u32
+    assert ACTION_COUNT == 9u32 && ACTION_VALID_MASK == 0x1FFu32
+
+    let s = sim_new()
+    defer sim_close(move s)
+    sim_set_view_angles(s, 30.0f32, 80.0f32)
+
+    provide { SimHost(s) } {
+        let (y0, p0): (f32, f32) = Input.view_angles()
+        assert y0 == 30.0f32 && p0 == 80.0f32
+        assert !Input.action_down(ACTION_FORWARD)
+        assert !Input.action_raw_down(ACTION_FORWARD)
+        assert !Input.action_just_pressed(ACTION_FORWARD)
+
+        // Mod hold drives effective state and rising edge without setting raw_down.
+        InputWrite.action_set_held(ACTION_FORWARD, true)
+        assert Input.action_down(ACTION_FORWARD)
+        assert !Input.action_raw_down(ACTION_FORWARD)
+        assert Input.action_just_pressed(ACTION_FORWARD)
+
+        // Click and turn_view accumulate; pitch clamps to [-90, 90].
+        InputWrite.action_click(ACTION_ATTACK)
+        InputWrite.action_click(ACTION_USE)
+        InputWrite.turn_view(15.0f32, 25.0f32)
+        let (y1, p1): (f32, f32) = Input.view_angles()
+        assert y1 == 45.0f32 && p1 == 90.0f32
+
+        // Non-finite turn deltas and out-of-range actions are ignored cleanly.
+        InputWrite.turn_view(std.f32.from_bits(0x7FC0_0000u32), 1.0f32)
+        InputWrite.turn_view(1.0f32, std.f32.from_bits(0x7F80_0000u32))
+        InputWrite.action_set_held(ACTION_COUNT, true)
+        InputWrite.action_click(99u32)
+        assert !Input.action_down(ACTION_COUNT)
+        assert !Input.action_raw_down(ACTION_COUNT)
+        assert !Input.action_just_pressed(ACTION_COUNT)
+        let (y2, p2): (f32, f32) = Input.view_angles()
+        assert y2 == 45.0f32 && p2 == 90.0f32
+    }
+    assert sim_mod_held_actions(s) == (1u32 << ACTION_FORWARD)
+    assert sim_action_clicks(s) == ((1u32 << ACTION_ATTACK) | (1u32 << ACTION_USE))
+    let (dy, dp): (f32, f32) = sim_pending_turn(s)
+    assert dy == 15.0f32 && dp == 25.0f32
+
+    // Advancing frame clears rising edge, clicks, and pending turn, keeping hold.
+    sim_advance_frame(s)
+    assert sim_action_clicks(s) == 0u32
+    let (dy2, dp2): (f32, f32) = sim_pending_turn(s)
+    assert dy2 == 0.0f32 && dp2 == 0.0f32
+
+    // Physical key stays down when mod releases its hold.
+    sim_set_raw_action(s, ACTION_FORWARD, true)
+    provide { SimHost(s) } {
+        assert !Input.action_just_pressed(ACTION_FORWARD)
+        assert Input.action_raw_down(ACTION_FORWARD)
+        InputWrite.action_set_held(ACTION_FORWARD, false)
+        assert Input.action_down(ACTION_FORWARD)
+        assert Input.action_raw_down(ACTION_FORWARD)
+        InputWrite.turn_view(-5.0f32, -250.0f32)
+        let (y3, p3): (f32, f32) = Input.view_angles()
+        assert y3 == 40.0f32 && p3 == -90.0f32
+    }
+    sim_set_raw_action(s, ACTION_FORWARD, false)
+    provide { SimHost(s) } {
+        assert !Input.action_down(ACTION_FORWARD)
+    }
 }

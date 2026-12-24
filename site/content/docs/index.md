@@ -41,7 +41,7 @@ description: Build Minecraft mods in Blood. Start with the quickstart, follow a 
 - [Coming from NeoForge](coming-from-neoforge.md)
   Map NeoForge DeferredRegister, event buses, capabilities, data components, payloads, screens, and Gradle reloads directly to their Marrow equivalents in Blood.
 - [Coming from Fabric](coming-from-fabric.md)
-  Translate Fabric entrypoints, fabric.mod.json, Registry.register, HUD and tick callbacks, 81,000-droplet Transfer API math, and networking into Marrow's 11-service capability-split SDK v3.
+  Translate Fabric entrypoints, fabric.mod.json, Registry.register, HUD and tick callbacks, 81,000-droplet Transfer API math, and networking into Marrow's 12-service capability-split SDK v3.
 - [Coming from Forge 1.7.10](coming-from-forge-1710.md)
   Leave behind Forge 1.7.10, TileEntity HashMaps, OreDictionary, GuiContainer, and RetroFuturaGradle.
 - [Coming from Mixin](coming-from-mixin.md)
@@ -133,5 +133,5 @@ description: Build Minecraft mods in Blood. Start with the quickstart, follow a 
 - [Bundling & kits](sharing-and-kits.md)
   Author mods, reusable libraries, UI kits, and modpacks with SemVer ranges, a non-transitive capability firewall, and the source-only .marrow verification format.
 - [Architecture](architecture.md)
-  How Marrow keeps startup and frame overhead tiny using a thin JDK 25 FFM host agent, the 153-opcode SDK v3, 16-slot .clot images, a 4,096-byte HostFrame with 5 SPSC rings, and flat zero-allocation arrays.
+  How Marrow keeps startup and frame overhead tiny using a thin JDK 25 FFM host agent, the 160-opcode SDK v3, 16-slot .clot images, a 4,096-byte HostFrame with 5 SPSC rings, and flat zero-allocation arrays.
 :::

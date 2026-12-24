@@ -112,17 +112,19 @@ test "hook_required_caps covers all 45 hooks and matches canonical Cap Gate" {
     // Service mask mapping checks.
     assert caps_to_svc_mask(0u64) == SVC_BIT_CORE
     assert caps_to_svc_mask(CAP_HUD) == (SVC_BIT_CORE | SVC_BIT_UI)
-    assert caps_to_svc_mask(CAP_ENGINE_MASK) == 0x07FFu64
+    assert caps_to_svc_mask(CAP_INPUT_WRITE) == (SVC_BIT_CORE | SVC_BIT_INPUT_WRITE)
+    assert caps_to_svc_mask(CAP_ENGINE_MASK) == 0x0FFFu64
     let hud_svcs: Vec<str> = cap_service_names(CAP_HUD)
     assert hud_svcs.len() == 2u64
     assert hud_svcs[0u64] == "marrow.Core"
     assert hud_svcs[1u64] == "marrow.Ui"
 
     let all_svcs: Vec<str> = cap_service_names(CAP_ENGINE_MASK)
-    assert all_svcs.len() == 11u64
+    assert all_svcs.len() == 12u64
     assert all_svcs[5u64] == "marrow.Ui"
     assert all_svcs[6u64] == "marrow.Gpu"
     assert all_svcs[10u64] == "marrow.Data"
+    assert all_svcs[11u64] == "marrow.InputWrite"
     let si: u64 = 0u64
     let round_mask: u64 = 0u64
     while si < all_svcs.len() {
@@ -134,7 +136,7 @@ test "hook_required_caps covers all 45 hooks and matches canonical Cap Gate" {
         }
         si += 1u64
     }
-    assert round_mask == 0x07FFu64
+    assert round_mask == 0x0FFFu64
 
     assert svc_bit_from_name("marrow.Host").is_none()
     assert svc_bit_from_name("marrow.UiV2").is_none()
@@ -154,6 +156,7 @@ test "hook_required_caps covers all 45 hooks and matches canonical Cap Gate" {
     assert svc_required_caps_hint(SVC_BIT_WORLD_WRITE) == ".WorldWrite"
     assert svc_required_caps_hint(SVC_BIT_SAVE) == ".WorldWrite"
     assert svc_required_caps_hint(SVC_BIT_DATA) == "one of .WorldRead, .Assets, .Gen, or .Machine"
+    assert svc_required_caps_hint(SVC_BIT_INPUT_WRITE) == ".InputWrite"
     assert svc_required_caps_hint(0u64) == ""
 
     assert legacy_service_replacement_hint("marrow.Host").is_some()
@@ -520,7 +523,7 @@ test "emit_fused_dispatch_v2 emits 0-arg calls inside strict lexical provide san
     assert !ui_block.contains("Admin")
     assert mixed_code.contains("MOD_SVC_CAPS")
 
-    // Full 11-service capability set on a .Shared hook binds every SDK v3 layer; .Client/.Server hooks are side-scoped.
+    // Full 12-service capability set on a .Shared hook binds every SDK v3 layer; .Client/.Server hooks are side-scoped.
     let all_caps_code: str = emit_fused_dispatch_v2([
         mk_v2("probe", "0.1.0", ["1.21.1"], CAP_ENGINE_MASK, HOOK_INIT, []),
     ])
@@ -535,6 +538,7 @@ test "emit_fused_dispatch_v2 emits 0-arg calls inside strict lexical provide san
     assert all_caps_code.contains("marrow.WorldWrite = marrow.BmodWorldWriteLayer(ctx)")
     assert all_caps_code.contains("marrow.Save = marrow.BmodSaveLayer(ctx)")
     assert all_caps_code.contains("marrow.Data = marrow.BmodDataLayer(ctx)")
+    assert all_caps_code.contains("marrow.InputWrite = marrow.BmodInputWriteLayer(ctx)")
     assert !all_caps_code.contains("RuntimeCoreLayer")
     assert !all_caps_code.contains("RuntimeInput")
     assert !all_caps_code.contains("RuntimeAssets")
@@ -564,7 +568,7 @@ test "emit_bmod_entry_shim matches dynload.c and abi_vtable contract" {
     assert shim.contains("pub const BMOD_ABI_VERSION: u32 = 3u32")
     assert shim.contains("    0x31u8, 0x54u8, 0x56u8, 0x4du8, 0x03u8, 0x00u8, 0x00u8, 0x00u8,")
     assert shim.contains("pub const BMOD_HEADER_SIZE: u32 = 88u32")
-    assert shim.contains("pub const BMOD_VTABLE_SIZE: u32 = 152u32")
+    assert shim.contains("pub const BMOD_VTABLE_SIZE: u32 = 160u32")
     assert shim.contains("pub const BMOD_HOOKS_MASK: u64 = 0x0000000000000044u64")
     assert shim.contains("pub const BMOD_MANIFEST_CAPS: u64 = 0x0000000000000010u64")
     assert shim.contains("pub const BMOD_CAPS_REQUIRED: u64 = 0x0000000000000021u64")
@@ -824,7 +828,7 @@ test "codegen shims block identifier and sandbox escape on hostile inputs" {
     // C11 trampoline guards against u64 pointer wraparound and null pointers with non-zero lengths.
     let tramp: str = emit_bmod_tramp_c()
     assert tramp.contains("UINT64_MAX - 32u")
-    assert tramp.contains("UINT64_MAX - 152u")
+    assert tramp.contains("UINT64_MAX - 160u")
     assert tramp.contains("in_n > 0u && in_p == NULL")
     assert tramp.contains("out_n > 0u && out_p == NULL")
 
@@ -1518,12 +1522,14 @@ test "hook side masks match canonical wire ABI and SDK schemas and scope generat
     assert !srv_shim.contains("marrow.Ui =")
     assert !srv_shim.contains("marrow.Gpu =")
     assert !srv_shim.contains("marrow.Input =")
+    assert !srv_shim.contains("marrow.InputWrite =")
 
     // A .Client hook never receives WorldWrite or Admin even with CAP_ENGINE_MASK.
     let cli_shim: str = emit_bmod_entry_shim("both", HOOK_HUD_2D, CAP_ENGINE_MASK, [])
     assert cli_shim.contains("marrow.Ui = marrow.BmodUiLayer(ctx)")
     assert cli_shim.contains("marrow.Gpu = marrow.BmodGpuLayer(ctx)")
     assert cli_shim.contains("marrow.Input = marrow.BmodInputLayer(ctx)")
+    assert cli_shim.contains("marrow.InputWrite = marrow.BmodInputWriteLayer(ctx)")
     assert !cli_shim.contains("marrow.WorldWrite =")
     assert !cli_shim.contains("marrow.Admin =")
 }
