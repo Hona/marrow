@@ -1,0 +1,1938 @@
+namespace runtime
+
+// Unit and integration tests for the unified `.clot` hot-swap engine (`pack_swap.blood`),
+// `AppendDefTable`, `ModRevRing`, `marrow.ctl.mod.quarantine`, `QUERY_*` 22..24, and
+// `server_overlay` config isolation (`cfg_overlay.blood`).
+
+priv fn pst_json_escape(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    json_push_str(mut b, s)
+    bytes_to_str(b.view_of())
+}
+
+priv fn pst_hex_u64(v: u64) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    let started: bool = false
+    loop {
+        let nib: u64 = (v >> shift) & 0xFu64
+        if nib != 0u64 || started || shift == 0u64 {
+            out.push_byte(digits[nib])
+            started = true
+        }
+        if shift == 0u64 {
+            break
+        }
+        shift -= 4u64
+    }
+    bytes_to_str(out.view_of())
+}
+
+priv fn pst_build_mmet(mc_code: u32, bmod_abi: u32, sdk_hash: u64, req_hash: u64, ver: str) -> Vec<u8> {
+    let vb: [u8] = ver
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(wire.MMET_HEADER_BYTES + vb.len())
+    b.push_u32_le(wire.FOURCC_MMET)
+    b.push_u32_le(wire.MMET_FORMAT_VERSION)
+    b.push_u32_le(mc_code)
+    b.push_u32_le(bmod_abi)
+    b.push_u32_le(1u32)
+    b.push_u32_le(1u32)
+    b.push_u64_le(sdk_hash)
+    b.push_u64_le(req_hash)
+    b.push_u32_le(5141u32)
+    b.push_u32_le(vb.len().to_u32())
+    b.push_bytes(vb)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pst_build_bin_tables(mmet: [u8], bmod_tag: u32, bmod_payload: [u8]) -> Vec<u8> {
+    let has_mmet: bool = mmet.len() > 0u64
+    let has_bmod: bool = bmod_tag != 0u32 && bmod_payload.len() > 0u64
+    let count: u32 = (if has_mmet { 1u32 } else { 0u32 }) + (if has_bmod { 1u32 } else { 0u32 })
+    let dir_end: u32 = 16u32 + count * 16u32
+    let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+    bt.push_u32_le(count)
+    bt.push_u32_le(0u32)
+    bt.push_u32_le(0u32)
+    bt.push_u32_le(0u32)
+    let cur: u32 = dir_end
+    if has_mmet {
+        bt.push_u32_le(wire.FOURCC_MMET)
+        bt.push_u32_le(cur)
+        bt.push_u32_le(mmet.len().to_u32())
+        bt.push_u32_le(0u32)
+        cur += mmet.len().to_u32()
+    }
+    if has_bmod {
+        bt.push_u32_le(bmod_tag)
+        bt.push_u32_le(cur)
+        bt.push_u32_le(bmod_payload.len().to_u32())
+        bt.push_u32_le(0u32)
+    }
+    if has_mmet {
+        bt.push_bytes(mmet)
+    }
+    if has_bmod {
+        bt.push_bytes(bmod_payload)
+    }
+    std.bytes.Bytes.into_vec(move bt)
+}
+
+priv fn pst_build_clot(
+    mods: [FusedSiblingEntry],
+    side: u8,
+    mmet: [u8],
+    bmod_tag: u32,
+    bmod_payload: [u8],
+    mcnt: [u8],
+    with_class_patch: bool,
+) -> Vec<u8> {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let i: u64 = 0u64
+    while i < mods.len() {
+        let _idx: u32 = pack.ClotBuilder.add_mod(mut cb, mods[i].id, "1.0.0", side, mods[i].caps_mask, mods[i].hooks_mask)
+        i += 1u64
+    }
+    if mmet.len() > 0u64 || (bmod_tag != 0u32 && bmod_payload.len() > 0u64) {
+        let bt: Vec<u8> = pst_build_bin_tables(mmet, bmod_tag, bmod_payload)
+        pack.ClotBuilder.set_bin_tables(mut cb, bt.view_of())
+    }
+    if mcnt.len() > 0u64 {
+        pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_CONTENT_DEFS, 1u32, mcnt)
+    }
+    if with_class_patch {
+        let cp: [u8] = "PATCH"
+        pack.ClotBuilder.add_class_patch(mut cb, "net/minecraft/Example", 0x1122u64, cp)
+    }
+    pack.ClotBuilder.finish(move cb)
+}
+
+priv fn pst_default_mmet() -> Vec<u8> {
+    pst_build_mmet(wire.MC_26_4_1, abi_vtable.ABI_VTABLE_VERSION, marrow.SDK_SCHEMA_HASH, 0u64, wire.MARROW_VERSION)
+}
+
+priv fn pst_write_file(path: str, data: [u8]) needs { std.sys.Fs } {
+    let ok: bool = try {
+        std.sys.Fs.write_atomic(path, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    assert ok
+}
+
+priv fn pst_make_dir(path: str) needs { std.sys.Fs } {
+    let ok: bool = try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    assert ok
+}
+
+priv fn pst_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn pst_read_text(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn pst_encode_mcs1(
+    msg_type: u8,
+    flags: u8,
+    gen: u32,
+    sets: [(str, str)],
+    unsets: [str],
+) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(wire.MCS1_CFG_MAGIC)
+    b.push_u16_le(wire.MCS1_CFG_PROTO_VER)
+    b.push_byte(msg_type)
+    b.push_byte(flags)
+    b.push_u32_le(gen)
+    b.push_u16_le(sets.len().to_u16())
+    b.push_u16_le(unsets.len().to_u16())
+    let i: u64 = 0u64
+    while i < sets.len() {
+        let kb: [u8] = sets[i].0
+        let vb: [u8] = sets[i].1
+        b.push_u16_le(kb.len().to_u16())
+        b.push_u16_le(vb.len().to_u16())
+        b.push_bytes(kb)
+        b.push_bytes(vb)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < unsets.len() {
+        let kb: [u8] = unsets[j]
+        b.push_u16_le(kb.len().to_u16())
+        b.push_bytes(kb)
+        j += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pst_encode_str_pair(k: str, fb: str) -> Vec<u8> {
+    let kb: [u8] = k
+    let fbb: [u8] = fb
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + kb.len() + fbb.len())
+    b.push_u32_le(kb.len().to_u32())
+    b.push_bytes(kb)
+    b.push_u32_le(fbb.len().to_u32())
+    b.push_bytes(fbb)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pst_make_header(hooks: u64, caps: u64, id_hash: u64, per_slot: bool) -> [u8; 88] {
+    let hdr: abi_vtable.BmodHeader = abi_vtable.bmod_header_empty()
+    hdr.hooks_mask = hooks
+    hdr.caps_required = caps
+    hdr.mod_id_hash = id_hash
+    hdr.fn_dispatch = if per_slot { abi_vtable.BMOD_FN_DISPATCH_PER_SLOT } else { abi_vtable.BMOD_FN_DISPATCH_VIA_ENTRY }
+    let out: [u8; 88] = [0u8; 88]
+    assert abi_vtable.bmod_header_encode(hdr, mut out)
+    out
+}
+
+priv fn pst_payload_tag(payload: str) -> str {
+    let raw: [u8] = payload
+    let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    hasher.update(raw)
+    loader_hex_prefix_16(hasher.finish())
+}
+
+// Configurable mock `.bmod` spec keyed by the 16-hex BLAKE3 prefix embedded in the extracted filename.
+priv struct PstModSpec {
+    priv tag: str
+    priv id_hash: u64
+    priv hooks: u64
+    priv caps: u64
+    priv per_slot: bool
+    priv fail_init: bool
+    priv ser_state: str
+    priv accept_state: str // "" = accept any non-empty; else must equal this exact string
+    priv reject_any_state: bool
+}
+
+priv struct PstDynState {
+    priv specs: Vec<PstModSpec>
+    priv slot_spec: Vec<i32> // -1 = empty, else index into specs
+    priv inits: Vec<str>
+    priv retires: Vec<str>
+    priv shutdown_hooks: u32
+    priv cfg_reload_hooks: u32
+    priv last_deser: str
+    priv deser_calls: Vec<str>
+}
+
+priv fn PstDynState.new() -> PstDynState {
+    PstDynState {
+        specs: Vec.new<PstModSpec>(),
+        slot_spec: Vec.filled<i32>(256u64, -1i32),
+        inits: Vec.new<str>(),
+        retires: Vec.new<str>(),
+        shutdown_hooks: 0u32,
+        cfg_reload_hooks: 0u32,
+        last_deser: "",
+        deser_calls: Vec.new<str>(),
+    }
+}
+
+priv fn pst_add_spec(h: u64, move spec: PstModSpec) {
+    let bx: std.Box<PstDynState> = rt_box_take<PstDynState>(h)
+    let sl: [PstDynState] = std.Box.view_of_mut<PstDynState>(mut bx)
+    sl[0u64].specs.push(move spec)
+    rt_box_put<PstDynState>(h, move bx)
+}
+
+priv layer PstMockDyn(h: u64): LoaderDyn needs { sys.SysC } {
+    fn load_slot(dyn_slot: u32, path_bytes: [u8], _shadow_bytes: [u8]) -> i32 {
+        let path: str = bytes_to_str(path_bytes)
+        let bx: std.Box<PstDynState> = rt_box_take<PstDynState>(h)
+        defer rt_box_put<PstDynState>(h, move bx)
+        let sl: [PstDynState] = std.Box.view_of_mut<PstDynState>(mut bx)
+        let i: u64 = 0u64
+        while i < sl[0u64].specs.len() {
+            if path.contains(sl[0u64].specs[i].tag) {
+                sl[0u64].slot_spec[dyn_slot.to_u64()] = i.to_i32()
+                return 0i32
+            }
+            i += 1u64
+        }
+        -2i32
+    }
+    fn call(dyn_slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        let bx: std.Box<PstDynState> = rt_box_take<PstDynState>(h)
+        defer rt_box_put<PstDynState>(h, move bx)
+        let sl: [PstDynState] = std.Box.view_of_mut<PstDynState>(mut bx)
+        let si_i32: i32 = sl[0u64].slot_spec[dyn_slot.to_u64()]
+        if si_i32 < 0i32 {
+            return -1i64
+        }
+        let si: u64 = si_i32.to_u64()
+        if op == wire.BMOD_OP_ABI_VER {
+            if a0 == 1u64 {
+                return (marrow.SDK_SCHEMA_HASH & 0x7FFF_FFFF_FFFF_FFFFu64).to_i64()
+            }
+            return abi_vtable.ABI_VTABLE_VERSION.to_i64()
+        }
+        if op == wire.BMOD_OP_EXPORT_VTBL {
+            let hdr: [u8; 88] = pst_make_header(
+                sl[0u64].specs[si].hooks,
+                sl[0u64].specs[si].caps,
+                sl[0u64].specs[si].id_hash,
+                sl[0u64].specs[si].per_slot,
+            )
+            sys.SysC.msys_mem_write(a0, hdr)
+            return abi_vtable.BMOD_HEADER_BYTES.to_i64()
+        }
+        if op == wire.BMOD_OP_INIT {
+            let tag: str = sl[0u64].specs[si].tag.clone()
+            sl[0u64].inits.push(move tag)
+            if sl[0u64].specs[si].fail_init {
+                mock_write_trap(mut trap_out, "mock init trap")
+                return -1i64
+            }
+            return 0i64
+        }
+        if op == wire.BMOD_OP_SERIALIZE {
+            let s: str = sl[0u64].specs[si].ser_state.clone()
+            let sb: [u8] = s
+            if sb.len() > 0u64 {
+                sys.SysC.msys_mem_write(a0, sb)
+            }
+            return sb.len().to_i64()
+        }
+        if op == wire.BMOD_OP_DESERIALIZE {
+            let buf: Vec<u8> = Vec.filled<u8>(a1, 0u8)
+            if a1 > 0u64 {
+                sys.SysC.msys_mem_copy(a0, mut buf.view_of_mut())
+            }
+            let got: str = bytes_to_str(buf.view_of())
+            sl[0u64].deser_calls.push(got.clone())
+            if sl[0u64].specs[si].reject_any_state {
+                return -9i64
+            }
+            let want: str = sl[0u64].specs[si].accept_state.clone()
+            if want.len() > 0u64 && got != want {
+                return -7i64
+            }
+            sl[0u64].last_deser = move got
+            return 0i64
+        }
+        if op == wire.BMOD_OP_DISPATCH {
+            let hook_bit: u64 = a1 & 0x0000_FFFF_FFFF_FFFFu64
+            if hook_bit == wire.HOOK_SHUTDOWN {
+                sl[0u64].shutdown_hooks += 1u32
+            } else if hook_bit == wire.HOOK_CONFIG_RELOAD {
+                sl[0u64].cfg_reload_hooks += 1u32
+            }
+            return 0i64
+        }
+        0i64
+    }
+    fn retire_slot(dyn_slot: u32) -> str {
+        let bx: std.Box<PstDynState> = rt_box_take<PstDynState>(h)
+        defer rt_box_put<PstDynState>(h, move bx)
+        let sl: [PstDynState] = std.Box.view_of_mut<PstDynState>(mut bx)
+        if dyn_slot < 256u32 {
+            let si_i32: i32 = sl[0u64].slot_spec[dyn_slot.to_u64()]
+            if si_i32 >= 0i32 {
+                let tag: str = sl[0u64].specs[si_i32.to_u64()].tag.clone()
+                sl[0u64].retires.push(move tag)
+                sl[0u64].slot_spec[dyn_slot.to_u64()] = -1i32
+            }
+        }
+        ""
+    }
+}
+
+priv fn pst_query_bytes(kind: u64, arg: u64) -> (i64, Vec<u8>) needs { sys.SysC, RtC } {
+    let need: i64 = rt_query(kind, arg, 0u64, 0u64)
+    if need <= 0i64 {
+        return (need, Vec.new<u8>())
+    }
+    let n: u64 = need.to_u64()
+    let addr: u64 = RtC.mrt_alloc_zero(n)
+    let got: i64 = rt_query(kind, arg, addr, n)
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    if got > 0i64 {
+        sys.SysC.msys_mem_copy(addr, mut out.view_of_mut())
+    }
+    RtC.mrt_free(addr)
+    (got, move out)
+}
+
+priv fn pst_reset_runtime(f_addr: u64, game_dir: str) needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    rt_shutdown()
+    sp_reset_clean_core_flags()
+    test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+    assert rt_init(f_addr, 0u64) == 0i32
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+    let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+    c_sl[0u64].game_dir = game_dir.clone()
+    c_sl[0u64].loader.shadow_dir = path_join(game_dir, ".marrow/shadow")
+    rt_box_put<RuntimeCore>(ch, move c_bx)
+    let bh: u64 = bridge_handle()
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].game_dir = game_dir.clone()
+    b_sl[0u64].mrhi_arena_addr = 0u64
+    b_sl[0u64].mrhi_arena_slab_bytes = 0u64
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pst_zero_alloc_core_cfg_get(bh: u64, req: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    svc_dispatch_cfg_get(bh, req, out_ptr, out_cap)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pst_zero_alloc_save_cfg_get(bh: u64, slot: u32, req: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    svc_dispatch_save_cfg_get(bh, slot, req, out_ptr, out_cap)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pst_zero_alloc_append_lookup(b: HostBridge, tbl: u8, id_hash: u64, def_id: u32) -> bool {
+    rt_bridge_find_def_id(b, tbl, id_hash) == .Some(def_id)
+        && rt_bridge_canonical_hash(b, tbl, def_id) == .Some(id_hash)
+}
+
+priv fn pst_read_tagged_str(addr: u64, rc: i32) -> Option<str> needs { sys.SysC } {
+    if rc <= 0i32 {
+        return .None
+    }
+    let n: u64 = rc.to_u64()
+    let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut buf.view_of_mut())
+    if buf[0u64] == 0u8 || n < 5u64 {
+        return .None
+    }
+    let slen: u64 = wire.get_u32_le(buf.view_of(), 1u64).to_u64()
+    if 5u64 + slen != n {
+        return .None
+    }
+    .Some(bytes_to_str(buf.view_of()[5u64..n]))
+}
+
+priv fn pst_ample_budget() -> CdylibBudget {
+    CdylibBudget { total_loaded: 0u32, warn_at: 100u32, hard_cap: 200u32, os_limit: 512u32 }
+}
+
+test "pack_swap_full_baseline_a_b_baseline_and_preservation" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("marrow_pst_full_")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let gdir: str = tmp.path().clone()
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let diag_addr: u64 = lt_alloc_ring(4096u64)
+        let dh: u64 = rt_slot_new<PstDynState>(PstDynState.new())
+        defer {
+            rt_shutdown()
+            let _ = rt_slot_try_drop<PstDynState>(dh)
+            RtC.mrt_free(f_addr)
+            RtC.mrt_free(diag_addr)
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // Symbolic mask sanity: RT_SVC_REMOTE_BASE_MASK includes SVC_BIT_CACHE, excludes ADMIN + sensitive.
+        assert (RT_SVC_REMOTE_BASE_MASK & abi_vtable.SVC_BIT_CACHE) != 0u64
+        assert (RT_SVC_REMOTE_BASE_MASK & abi_vtable.SVC_BIT_WORLD_WRITE) != 0u64
+        assert (RT_SVC_REMOTE_BASE_MASK & abi_vtable.SVC_BIT_ADMIN) == 0u64
+        assert (RT_SVC_REMOTE_BASE_MASK & RT_SVC_REMOTE_SENSITIVE_MASK) == 0u64
+        assert (RT_SVC_REMOTE_MAX_MASK & abi_vtable.SVC_BIT_ADMIN) == 0u64
+        assert (RT_SVC_WORKBENCH_MAX_MASK & (abi_vtable.SVC_BIT_ADMIN | abi_vtable.SVC_BIT_MIC | abi_vtable.SVC_BIT_FILES)) == 0u64
+
+        let mmet: Vec<u8> = pst_default_mmet()
+        let empty: [u8; 0] = []
+
+        // Baseline mod: local client-only `optic` (HUD + SHUTDOWN).
+        let p_base: str = path_join(gdir, "base.clot")
+        let base_caps: u64 = manifest.CAP_HUD
+        let base_svc: u64 = manifest.caps_to_svc_mask(base_caps)
+        let base_hooks: u64 = wire.HOOK_HUD_2D | wire.HOOK_SHUTDOWN
+        let base_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "optic", caps_mask: base_caps, hooks_mask: base_hooks }]
+        pst_write_file(p_base, pst_build_clot(base_mods, 0u8, mmet.view_of(), FOURCC_BMOD, "bmod-optic-v1", empty, false).view_of())
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("bmod-optic-v1"),
+            id_hash: std.hash.xxh64("optic", 0u64),
+            hooks: base_hooks,
+            caps: base_svc,
+            per_slot: false,
+            fail_init: false,
+            ser_state: "",
+            accept_state: "",
+            reject_any_state: false,
+        })
+
+        // Server A mod: `.Both` mod `alpha` declaring WORLD_WRITE + CACHE + CONFIG_RELOAD + SHUTDOWN.
+        let p_a: str = path_join(gdir, "srv_a.clot")
+        let a_caps: u64 = manifest.CAP_WORLD_WRITE | manifest.CAP_CACHE | manifest.CAP_WORLD_READ
+        let a_svc: u64 = manifest.caps_to_svc_mask(a_caps)
+        let a_hooks: u64 = wire.HOOK_CLIENT_TICK | wire.HOOK_CONFIG_RELOAD | wire.HOOK_SHUTDOWN
+        let a_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "alpha", caps_mask: a_caps, hooks_mask: a_hooks }]
+        pst_write_file(p_a, pst_build_clot(a_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "bmod-alpha-v1", empty, false).view_of())
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("bmod-alpha-v1"),
+            id_hash: std.hash.xxh64("alpha", 0u64),
+            hooks: a_hooks,
+            caps: a_svc,
+            per_slot: false,
+            fail_init: false,
+            ser_state: "",
+            accept_state: "",
+            reject_any_state: false,
+        })
+
+        // Server A data-only pack `decor`.
+        let p_decor: str = path_join(gdir, "decor.clot")
+        let d_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "decor", caps_mask: 0u64, hooks_mask: 0u64 }]
+        pst_write_file(p_decor, pst_build_clot(d_mods, 2u8, mmet.view_of(), 0u32, empty, empty, false).view_of())
+
+        // Server B mod: `beta`.
+        let p_b: str = path_join(gdir, "srv_b.clot")
+        let b_caps: u64 = manifest.CAP_NET
+        let b_svc: u64 = manifest.caps_to_svc_mask(b_caps)
+        let b_hooks: u64 = wire.HOOK_CLIENT_TICK | wire.HOOK_SHUTDOWN
+        let b_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "beta", caps_mask: b_caps, hooks_mask: b_hooks }]
+        pst_write_file(p_b, pst_build_clot(b_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "bmod-beta-v1", empty, false).view_of())
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("bmod-beta-v1"),
+            id_hash: std.hash.xxh64("beta", 0u64),
+            hooks: b_hooks,
+            caps: b_svc,
+            per_slot: false,
+            fail_init: false,
+            ser_state: "",
+            accept_state: "",
+            reject_any_state: false,
+        })
+
+        // Policy-violating packs for pre-teardown rejection checks.
+        let p_evil_host: str = path_join(gdir, "evil_host.clot")
+        let eh_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "evil", caps_mask: manifest.CAP_HOST, hooks_mask: 0u64 }]
+        pst_write_file(p_evil_host, pst_build_clot(eh_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "bmod-evil", empty, false).view_of())
+        let p_evil_cp: str = path_join(gdir, "evil_cp.clot")
+        pst_write_file(p_evil_cp, pst_build_clot(d_mods, 2u8, mmet.view_of(), 0u32, empty, empty, true).view_of())
+        let p_bad_mc: str = path_join(gdir, "bad_mc.clot")
+        let bad_mmet: Vec<u8> = pst_build_mmet(12101u32, abi_vtable.ABI_VTABLE_VERSION, marrow.SDK_SCHEMA_HASH, 0u64, wire.MARROW_VERSION)
+        pst_write_file(p_bad_mc, pst_build_clot(d_mods, 2u8, bad_mmet.view_of(), 0u32, empty, empty, false).view_of())
+
+        pst_reset_runtime(f_addr, gdir)
+        let rcfg_a: str = path_join(gdir, ".marrow/servers/srv_a/config")
+        let rcfg_b: str = path_join(gdir, ".marrow/servers/srv_b/config")
+        let base_hex: str = pst_hex_u64(RT_SVC_REMOTE_BASE_MASK)
+        let all_hex: str = pst_hex_u64(abi_vtable.SVC_ALL_MASK)
+
+        // Seed host-lifetime state AND derived pack-scoped state that must be cleared.
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].diag_ring_addr = diag_addr
+            c_sl[0u64].dev_mode = true
+            c_sl[0u64].dev_flags_locked = true
+            c_sl[0u64].agent.host_synth_input = true
+            c_sl[0u64].agent.port = 47777u32
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].mrhi_arena_addr = 0xDEAD_0000u64
+            b_sl[0u64].mrhi_arena_slab_bytes = 262144u64
+            b_sl[0u64].mrhi_arena_slot = 2u32
+            b_sl[0u64].mrhi_arena_cursor = 128u64
+            b_sl[0u64].hud_mirror_ring_addr = 0xBEEF_1000u64
+            b_sl[0u64].block_change_ring_addr = 0xBEEF_2000u64
+            b_sl[0u64].world_meta_ring_addr = 0xBEEF_3000u64
+            let _ = b_sl[0u64].mod_cfg.host_overrides.insert("optic.pinned")
+            b_sl[0u64].config.insert("optic.pinned", "host-keep")
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        let j_base: str = "{\"mode\":\"baseline\",\"remote_cfg_dir\":\"\",\"server_mod_ids\":[],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_base)},\"allowed_svc_mask_hex\":\"${all_hex}\",\"is_server\":false,\"data_only\":false}]}"
+        let j_a: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg_a)},\"server_mod_ids\":[\"alpha\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_a)},\"allowed_svc_mask_hex\":\"${base_hex}\",\"is_server\":true,\"data_only\":false},{\"slot\":1,\"path\":${pst_json_escape(p_decor)},\"allowed_svc_mask_hex\":\"0\",\"is_server\":true,\"data_only\":true},{\"slot\":2,\"path\":${pst_json_escape(p_base)},\"allowed_svc_mask_hex\":\"${all_hex}\",\"is_server\":false,\"data_only\":false}]}"
+        let j_b: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg_b)},\"server_mod_ids\":[\"beta\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_b)},\"allowed_svc_mask_hex\":\"${base_hex}\",\"is_server\":true,\"data_only\":false}]}"
+
+        provide { PstMockDyn(dh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move c_bx)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+
+            // 1. Load baseline.
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_base, pst_ample_budget()) == 0i32
+            assert c_sl[0u64].pack_swap_staging
+            assert !c_sl[0u64].loader.slots[0u64].active
+            assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":1}") == 0i32
+            assert !c_sl[0u64].pack_swap_staging
+            assert c_sl[0u64].pack_epoch == 1u64
+            assert c_sl[0u64].loader.slots[0u64].active
+
+            // Seed dirty MRHI/UI/config state and test pre-teardown policy rejections.
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].mrhi_ui_sprite_created = true
+                b_sl[0u64].mrhi_ui_icon_next_slot = 42u32
+                b_sl[0u64].mrhi_tex_flags.insert(9u32, 1u32)
+                b_sl[0u64].mrhi_mesh_indices.insert(3u32, 36u32)
+                mrhi_queue_tex_create(mut b_sl[0u64], rhi.MRHI_HANDLE_TEX_UI_SPRITE, 16u32, 16u32)
+                assert b_sl[0u64].mrhi_uploads.len() == 1u64
+                b_sl[0u64].sim.mesh_hashes.push(0x1234u64)
+                b_sl[0u64].port_telem_enabled = true
+                rtw_save_cfg_set(mut b_sl[0u64], "optic", "zoom", "2")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            let j_admin: str = "{\"mode\":\"remote\",\"server_mod_ids\":[\"alpha\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_a)},\"allowed_svc_mask_hex\":\"${all_hex}\",\"is_server\":true,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_admin, pst_ample_budget()) == PACK_SWAP_ERR_POLICY
+            let j_eh: str = "{\"mode\":\"remote\",\"server_mod_ids\":[\"evil\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_evil_host)},\"allowed_svc_mask_hex\":\"${base_hex}\",\"is_server\":true,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_eh, pst_ample_budget()) == PACK_SWAP_ERR_POLICY
+            let j_do_bmod: str = "{\"mode\":\"remote\",\"server_mod_ids\":[\"alpha\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_a)},\"is_server\":true,\"data_only\":true}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_do_bmod, pst_ample_budget()) == PACK_SWAP_ERR_POLICY
+            let j_cp: str = "{\"mode\":\"remote\",\"server_mod_ids\":[\"decor\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_evil_cp)},\"is_server\":true,\"data_only\":true}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_cp, pst_ample_budget()) == PACK_SWAP_ERR_POLICY
+            let j_mc: str = "{\"mode\":\"remote\",\"server_mod_ids\":[\"decor\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_bad_mc)},\"is_server\":true,\"data_only\":true}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_mc, pst_ample_budget()) == PACK_SWAP_ERR_VERIFY
+            // Baseline mod MUST still be alive after all 5 rejections!
+            assert c_sl[0u64].loader.slots[0u64].active
+            assert !c_sl[0u64].pack_swap_staging
+
+            // 2. Swap baseline -> Server A (remote).
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_a, pst_ample_budget()) == 0i32
+            assert c_sl[0u64].pack_swap_staging
+            // Outgoing local optic.bcfg was flushed!
+            assert pst_read_text(path_join(gdir, "config/optic.bcfg")).contains("zoom")
+            // MRHI/UI/port_telem cleared; mrhi_arena_* and mirror rings preserved!
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert !b_sl[0u64].mrhi_ui_sprite_created
+                assert b_sl[0u64].mrhi_ui_icon_next_slot == 0u32
+                assert b_sl[0u64].mrhi_tex_flags.len() == 0u64
+                assert b_sl[0u64].mrhi_mesh_indices.len() == 0u64
+                assert b_sl[0u64].mrhi_uploads.len() == 0u64
+                assert b_sl[0u64].sim.mesh_hashes.len() == 0u64
+                assert !b_sl[0u64].port_telem_enabled
+                assert b_sl[0u64].mrhi_arena_addr == 0xDEAD_0000u64
+                assert b_sl[0u64].mrhi_arena_slab_bytes == 262144u64
+                assert b_sl[0u64].mrhi_arena_slot == 2u32
+                assert b_sl[0u64].mrhi_arena_cursor == 128u64
+                assert b_sl[0u64].hud_mirror_ring_addr == 0xBEEF_1000u64
+                assert b_sl[0u64].block_change_ring_addr == 0xBEEF_2000u64
+                assert b_sl[0u64].world_meta_ring_addr == 0xBEEF_3000u64
+                assert b_sl[0u64].mod_cfg.host_overrides.contains("optic.pinned")
+                assert b_sl[0u64].config.lookup("optic.pinned") == .Some("host-keep")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            // Step 8: apply MCS1 SNAPSHOT while staging (before swap_commit).
+            let snap_sets: [(str, str); 1] = [("alpha.rate", "77")]
+            let no_unsets: [str; 0] = []
+            let snap: Vec<u8> = pst_encode_mcs1(wire.MCS1_CFG_MSG_SNAPSHOT, wire.MCS1_CFG_FLAG_FIRE_RELOAD, 1u32, snap_sets, no_unsets)
+            assert rt_cfg_server_apply_with(mut c_sl[0u64], snap.view_of()) == 1i32
+            // Retained client-only mod `optic` must be rejected by server_overlay firewall!
+            let bad_sets: [(str, str); 1] = [("optic.zoom", "999")]
+            let bad_snap: Vec<u8> = pst_encode_mcs1(wire.MCS1_CFG_MSG_DELTA, 0u8, 2u32, bad_sets, no_unsets)
+            assert rt_cfg_server_apply_with(mut c_sl[0u64], bad_snap.view_of()) == CTL_ERR_DENIED
+
+            // Step 9: commit Server A.
+            assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":2}") == 0i32
+            assert c_sl[0u64].pack_epoch == 2u64
+            assert c_sl[0u64].host_svc_caps_mask == RT_SVC_CLIENT_REMOTE_MASK
+            // `.Both` mod `alpha` loaded cleanly with CACHE granted and WORLD_WRITE denied at call time!
+            assert c_sl[0u64].loader.slots[0u64].active
+            assert (c_sl[0u64].loader.slots[0u64].granted_caps & abi_vtable.SVC_BIT_CACHE) != 0u64
+            assert (c_sl[0u64].loader.slots[0u64].granted_caps & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64
+            assert (c_sl[0u64].loader.slots[0u64].pack_caps & abi_vtable.SVC_BIT_WORLD_WRITE) != 0u64
+            // Retained local `optic` loaded into slot 1.
+            assert c_sl[0u64].loader.slots[1u64].active
+            // Overlay from Step 8 survived swap_commit without firing HOOK_CONFIG_RELOAD during staging.
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].mod_cfg.remote_session
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "alpha.rate", "0") == "77"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "optic.zoom", "0") == "2"
+                // Remote write to alpha goes to rcfg_a, NOT local config/alpha.bcfg.
+                rtw_save_cfg_set(mut b_sl[0u64], "alpha", "note", "from-a")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            // Quarantine & unquarantine `.Both` mod on remote client succeeds!
+            assert rt_mod_quarantine_ctl_with(mut c_sl[0u64], "set:alpha") == 0i32
+            assert c_sl[0u64].loader.slots[0u64].quarantined
+            assert rt_mod_quarantine_ctl_with(mut c_sl[0u64], "clear:alpha") == 0i32
+            assert c_sl[0u64].loader.slots[0u64].active
+            assert !c_sl[0u64].loader.slots[0u64].quarantined
+            assert (c_sl[0u64].loader.slots[0u64].granted_caps & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64
+
+            // 3. Swap Server A -> Server B.
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_b, pst_ample_budget()) == 0i32
+            assert pst_read_text(path_join(rcfg_a, "alpha.bcfg")).contains("from-a")
+            assert !pst_exists(path_join(gdir, "config/alpha.bcfg"))
+            assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":3}") == 0i32
+            assert c_sl[0u64].loader.slots[0u64].active
+            assert !c_sl[0u64].loader.slots[1u64].active
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].mod_cfg.server_overlay.len() == 0u64
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "alpha.rate", "none") == "none"
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 4. Test swap_abort before restoring baseline.
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_a, pst_ample_budget()) == 0i32
+            assert rt_cfg_server_apply_with(mut c_sl[0u64], snap.view_of()) == 1i32
+            assert rt_pack_swap_abort(mut c_sl[0u64], empty) == 0i32
+            assert !c_sl[0u64].pack_swap_staging
+            assert c_sl[0u64].clot_addrs[0u64] == 0u64
+            assert c_sl[0u64].host_svc_caps_mask == abi_vtable.SVC_ALL_MASK
+            assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":99}") == PACK_SWAP_ERR_STATE
+            assert rt_pack_swap_abort(mut c_sl[0u64], empty) == 0i32
+
+            // 5. Restore baseline.
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_base, pst_ample_budget()) == 0i32
+            assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":4}") == 0i32
+            assert c_sl[0u64].initialized
+            assert c_sl[0u64].frame_addr == f_addr
+            assert c_sl[0u64].diag_ring_addr == diag_addr
+            assert c_sl[0u64].game_dir == gdir
+            assert c_sl[0u64].dev_mode
+            assert c_sl[0u64].agent.host_synth_input
+            assert c_sl[0u64].agent.port == 47777u32
+            assert c_sl[0u64].host_svc_caps_mask == abi_vtable.SVC_ALL_MASK
+            assert c_sl[0u64].pack_epoch == 4u64
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert !b_sl[0u64].mod_cfg.remote_session
+                assert b_sl[0u64].mod_cfg.server_overlay.len() == 0u64
+                assert b_sl[0u64].mod_cfg.remote_cfg_dir == ""
+                assert b_sl[0u64].config.lookup("optic.pinned") == .Some("host-keep")
+                assert b_sl[0u64].config.lookup("optic.zoom") == .Some("2")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+        }
+
+        // Verify HOOK_SHUTDOWN fired for outgoing mods (optic + alpha + optic + beta = 4) and 0 staging reloads.
+        let d_bx: std.Box<PstDynState> = rt_box_take<PstDynState>(dh)
+        let d_sl: [PstDynState] = std.Box.view_of_mut<PstDynState>(mut d_bx)
+        assert d_sl[0u64].shutdown_hooks == 4u32
+        assert d_sl[0u64].cfg_reload_hooks == 0u32
+        rt_box_put<PstDynState>(dh, move d_bx)
+    }
+}
+
+test "pack_swap_bld001_budget_fail_closed_before_teardown_and_warn" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("marrow_pst_budget_")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let gdir: str = tmp.path().clone()
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let dh: u64 = rt_slot_new<PstDynState>(PstDynState.new())
+        defer {
+            rt_shutdown()
+            let _ = rt_slot_try_drop<PstDynState>(dh)
+            RtC.mrt_free(f_addr)
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let mmet: Vec<u8> = pst_default_mmet()
+        let empty: [u8; 0] = []
+        let p_a: str = path_join(gdir, "a.clot")
+        let a_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "alpha", caps_mask: manifest.CAP_HUD, hooks_mask: wire.HOOK_SHUTDOWN }]
+        pst_write_file(p_a, pst_build_clot(a_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "bmod-bgt-a", empty, false).view_of())
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("bmod-bgt-a"),
+            id_hash: std.hash.xxh64("alpha", 0u64),
+            hooks: wire.HOOK_SHUTDOWN,
+            caps: manifest.caps_to_svc_mask(manifest.CAP_HUD),
+            per_slot: false,
+            fail_init: false,
+            ser_state: "",
+            accept_state: "",
+            reject_any_state: false,
+        })
+        let p_data: str = path_join(gdir, "data.clot")
+        let d_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "decor", caps_mask: 0u64, hooks_mask: 0u64 }]
+        pst_write_file(p_data, pst_build_clot(d_mods, 2u8, mmet.view_of(), 0u32, empty, empty, false).view_of())
+
+        pst_reset_runtime(f_addr, gdir)
+        let j_a: str = "{\"mode\":\"baseline\",\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_a)}}]}"
+        let j_data: str = "{\"mode\":\"baseline\",\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_data)},\"data_only\":true}]}"
+        let j_stage: str = "{\"path\":${pst_json_escape(p_a)},\"policy\":\"workbench\",\"rev\":2}"
+
+        provide { PstMockDyn(dh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move c_bx)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+
+            // Warn threshold triggers notice while succeeding.
+            let warn_b: CdylibBudget = CdylibBudget { total_loaded: 7u32, warn_at: 8u32, hard_cap: 10u32, os_limit: 512u32 }
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_a, warn_b) == 0i32
+            assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":1}") == 0i32
+            {
+                let ph: u64 = ps_handle()
+                assert ph != 0u64
+                let p_bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(ph)
+                let p_sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut p_bx)
+                assert p_sl[0u64].notices.len() == 1u64
+                assert p_sl[0u64].notices[0u64][0u64] == CLIENT_NOTICE_WARN
+                rt_box_put<PackSwapBox>(ph, move p_bx)
+            }
+
+            let prev_addr: u64 = c_sl[0u64].clot_addrs[0u64]
+            assert prev_addr != 0u64
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].mrhi_ui_icon_next_slot = 7u32
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // Hard cap & u32::MAX overflow BOTH fail closed with -10 BEFORE teardown!
+            let full_b: CdylibBudget = CdylibBudget { total_loaded: 10u32, warn_at: 8u32, hard_cap: 10u32, os_limit: 512u32 }
+            let max_b: CdylibBudget = CdylibBudget { total_loaded: 0xFFFF_FFFFu32, warn_at: 8u32, hard_cap: 0xFFFF_FFFFu32, os_limit: 0xFFFF_FFFFu32 }
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_a, full_b) == PACK_SWAP_ERR_BUDGET
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_a, max_b) == PACK_SWAP_ERR_BUDGET
+            assert rt_pack_stage_single_with(mut c_sl[0u64], j_stage, full_b) == PACK_SWAP_ERR_BUDGET
+            assert c_sl[0u64].loader.slots[0u64].active
+            assert c_sl[0u64].clot_addrs[0u64] == prev_addr
+            assert !c_sl[0u64].pack_swap_staging
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].mrhi_ui_icon_next_slot == 7u32
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            {
+                let d_bx: std.Box<PstDynState> = rt_box_take<PstDynState>(dh)
+                let d_sl: [PstDynState] = std.Box.view_of_mut<PstDynState>(mut d_bx)
+                assert d_sl[0u64].shutdown_hooks == 0u32
+                rt_box_put<PstDynState>(dh, move d_bx)
+            }
+
+            // Data-only swap (0 incoming .bmods) still succeeds at hard_cap.
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_data, full_b) == 0i32
+            assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":2}") == 0i32
+        }
+    }
+}
+
+test "pack_swap_single_lifecycle_r1_r2_rollback_ring_and_unload" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("marrow_pst_single_")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let gdir: str = tmp.path().clone()
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let dh: u64 = rt_slot_new<PstDynState>(PstDynState.new())
+        defer {
+            rt_shutdown()
+            let _ = rt_slot_try_drop<PstDynState>(dh)
+            RtC.mrt_free(f_addr)
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let mmet: Vec<u8> = pst_default_mmet()
+        let empty: [u8; 0] = []
+        let gid: u64 = std.hash.xxh64("grapple", 0u64)
+
+        // r1: per_slot_dispatch, CAP_HUD, HOOK_CLIENT_TICK, saves "v1-state", only accepts "v1-state".
+        let r1_caps: u64 = manifest.CAP_HUD
+        let r1_hooks: u64 = wire.HOOK_CLIENT_TICK
+        let r1_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "grapple", caps_mask: r1_caps, hooks_mask: r1_hooks }]
+        let r1_bytes: Vec<u8> = pst_build_clot(r1_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "grapple-r1", empty, false)
+        let p_r1: str = path_join(gdir, "r1.clot")
+        pst_write_file(p_r1, r1_bytes.view_of())
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("grapple-r1"),
+            id_hash: gid,
+            hooks: r1_hooks,
+            caps: manifest.caps_to_svc_mask(r1_caps),
+            per_slot: true,
+            fail_init: false,
+            ser_state: "v1-state",
+            accept_state: "v1-state",
+            reject_any_state: false,
+        })
+
+        // Tampered digest, bad header, missing MMET, bad SDK hash, forbidden workbench caps.
+        let bad_dig: Vec<u8> = r1_bytes.clone()
+        let last_i: u64 = bad_dig.len() - 1u64
+        bad_dig[last_i] = bad_dig[last_i] ^ 0xFFu8
+        let p_bad_dig: str = path_join(gdir, "bad_dig.clot")
+        pst_write_file(p_bad_dig, bad_dig.view_of())
+
+        let p_bad_hdr: str = path_join(gdir, "bad_hdr.clot")
+        pst_write_file(p_bad_hdr, Vec.filled<u8>(400u64, 0xAAu8).view_of())
+
+        let p_no_mmet: str = path_join(gdir, "no_mmet.clot")
+        pst_write_file(p_no_mmet, pst_build_clot(r1_mods, 2u8, empty, FOURCC_BMOD, "grapple-r1", empty, false).view_of())
+
+        let bad_sdk_mmet: Vec<u8> = pst_build_mmet(wire.MC_26_4_1, abi_vtable.ABI_VTABLE_VERSION, 0x1234_5678u64, 0u64, wire.MARROW_VERSION)
+        let p_bad_sdk: str = path_join(gdir, "bad_sdk.clot")
+        pst_write_file(p_bad_sdk, pst_build_clot(r1_mods, 2u8, bad_sdk_mmet.view_of(), FOURCC_BMOD, "grapple-r1", empty, false).view_of())
+
+        let mic_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "grapple", caps_mask: manifest.CAP_MIC, hooks_mask: r1_hooks }]
+        let p_mic: str = path_join(gdir, "mic.clot")
+        pst_write_file(p_mic, pst_build_clot(mic_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "grapple-r1", empty, false).view_of())
+
+        let fs_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "grapple", caps_mask: manifest.CAP_FS, hooks_mask: r1_hooks }]
+        let p_fs: str = path_join(gdir, "fs.clot")
+        pst_write_file(p_fs, pst_build_clot(fs_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "grapple-r1", empty, false).view_of())
+
+        // r2_trap: fails INIT during rehearsal.
+        let r2_caps: u64 = manifest.CAP_HUD | manifest.CAP_RENDER
+        let r2_hooks: u64 = wire.HOOK_CLIENT_TICK | wire.HOOK_HUD_2D
+        let r2_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "grapple", caps_mask: r2_caps, hooks_mask: r2_hooks }]
+        let p_r2_trap: str = path_join(gdir, "r2_trap.clot")
+        pst_write_file(p_r2_trap, pst_build_clot(r2_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "grapple-r2-trap", empty, false).view_of())
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("grapple-r2-trap"),
+            id_hash: gid,
+            hooks: r2_hooks,
+            caps: manifest.caps_to_svc_mask(r2_caps),
+            per_slot: true,
+            fail_init: true,
+            ser_state: "",
+            accept_state: "",
+            reject_any_state: false,
+        })
+
+        // r2: adds CAP_RENDER + HOOK_HUD_2D, rejects v1 state (schema change), saves "v2-state".
+        let p_r2: str = path_join(gdir, "r2.clot")
+        pst_write_file(p_r2, pst_build_clot(r2_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "grapple-r2", empty, false).view_of())
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("grapple-r2"),
+            id_hash: gid,
+            hooks: r2_hooks,
+            caps: manifest.caps_to_svc_mask(r2_caps),
+            per_slot: true,
+            fail_init: false,
+            ser_state: "v2-state",
+            accept_state: "v2-state",
+            reject_any_state: false,
+        })
+
+        // Fused 2-mod boot pack to test duplicate mod_id rejection.
+        let fused_mods: [FusedSiblingEntry; 2] = [
+            FusedSiblingEntry { id: "fused_a", caps_mask: 0u64, hooks_mask: 0u64 },
+            FusedSiblingEntry { id: "fused_b", caps_mask: 0u64, hooks_mask: 0u64 },
+        ]
+        let p_fused: str = path_join(gdir, "fused.clot")
+        pst_write_file(p_fused, pst_build_clot(fused_mods, 2u8, mmet.view_of(), 0u32, empty, empty, false).view_of())
+        let fa_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "fused_a", caps_mask: 0u64, hooks_mask: 0u64 }]
+        let p_fa: str = path_join(gdir, "fused_a.clot")
+        pst_write_file(p_fa, pst_build_clot(fa_mods, 2u8, mmet.view_of(), 0u32, empty, empty, false).view_of())
+
+        pst_reset_runtime(f_addr, gdir)
+        let bgt: CdylibBudget = pst_ample_budget()
+
+        provide { PstMockDyn(dh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move c_bx)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+
+            // Mount fused 2-mod boot pack at slot 0.
+            let j_boot: str = "{\"mode\":\"baseline\",\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_fused)},\"data_only\":true}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_boot, bgt) == 0i32
+            assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":1}") == 0i32
+            // Reject duplicate mod_id owned by fused multi-mod pack.
+            assert rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_fa)},\"policy\":\"workbench\",\"rev\":1}", bgt) == PACK_SWAP_ERR_CONFLICT
+            assert rt_pack_unload_single_with(mut c_sl[0u64], "{\"mod_id\":\"fused_a\",\"keep_mcnt\":true}") == PACK_SWAP_ERR_CONFLICT
+
+            // Stage & commit r1.
+            let cs1: i32 = rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_r1)},\"mod_id_hint\":\"grapple\",\"rev\":1,\"policy\":\"workbench\",\"reset_state\":false}", bgt)
+            assert cs1 >= 1i32
+            assert c_sl[0u64].clot_addrs[cs1.to_u64()] == 0u64 // not published until commit!
+            let ms1: i32 = rt_pack_commit_single_with(mut c_sl[0u64], "{\"staged_clot_slot\":${cs1},\"append_mcnt\":false,\"reset_state\":false,\"rev\":1,\"rel_path\":\"revs/grapple/r1.clot\"}")
+            assert ms1 >= 0i32
+            let msu: u64 = ms1.to_u64()
+            let r1_dyn: u32 = c_sl[0u64].loader.slots[msu].dyn_slot
+            let r1_addr: u64 = c_sl[0u64].clot_addrs[cs1.to_u64()]
+            assert r1_addr != 0u64
+            assert c_sl[0u64].loader.slots[msu].hooks_mask == r1_hooks
+            assert (c_sl[0u64].loader.slots[msu].granted_caps & abi_vtable.SVC_BIT_GPU) == 0u64
+
+            // Bad digest / header / MMET / SDK / caps / mask all fail in spare slot without touching r1!
+            assert rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_bad_dig)},\"policy\":\"workbench\",\"rev\":2}", bgt) == PACK_SWAP_ERR_VERIFY
+            assert rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_bad_hdr)},\"policy\":\"workbench\",\"rev\":2}", bgt) == PACK_SWAP_ERR_VERIFY
+            assert rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_no_mmet)},\"policy\":\"workbench\",\"rev\":2}", bgt) == PACK_SWAP_ERR_VERIFY
+            assert rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_bad_sdk)},\"policy\":\"workbench\",\"rev\":2}", bgt) == PACK_SWAP_ERR_VERIFY
+            assert rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_mic)},\"policy\":\"workbench\",\"rev\":2}", bgt) == PACK_SWAP_ERR_POLICY
+            assert rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_fs)},\"policy\":\"workbench\",\"rev\":2}", bgt) == PACK_SWAP_ERR_POLICY
+            let mic_hex: str = pst_hex_u64(RT_SVC_REMOTE_BASE_MASK | abi_vtable.SVC_BIT_MIC)
+            assert rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_r2)},\"policy\":\"workbench\",\"allowed_svc_mask_hex\":\"${mic_hex}\",\"rev\":2}", bgt) == PACK_SWAP_ERR_POLICY
+            // abort_single on a staged slot closes it; abort_single on live cs1 does NOT close cs1!
+            let cs_ab: i32 = rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_r2)},\"policy\":\"workbench\",\"rev\":2}", bgt)
+            assert cs_ab >= 0i32 && cs_ab != cs1
+            assert rt_pack_abort_single(mut c_sl[0u64], "${cs_ab}") == 0i32
+            assert sys.SysC.msys_mmap_gen(cs_ab.to_u32()) == 0u64
+            assert rt_pack_abort_single(mut c_sl[0u64], "${cs1}") == 0i32
+            assert sys.SysC.msys_mmap_gen(cs1.to_u32()) != 0u64
+
+            // Rehearsal INIT trap leaves r1 untouched.
+            let cs_tr: i32 = rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_r2_trap)},\"policy\":\"workbench\",\"rev\":2}", bgt)
+            assert cs_tr >= 0i32
+            assert rt_pack_commit_single_with(mut c_sl[0u64], "{\"staged_clot_slot\":${cs_tr},\"rev\":2}") == PACK_SWAP_ERR_LOAD
+            assert sys.SysC.msys_mmap_gen(cs_tr.to_u32()) == 0u64
+            assert c_sl[0u64].loader.slots[msu].active
+            assert c_sl[0u64].loader.slots[msu].dyn_slot == r1_dyn
+            assert c_sl[0u64].loader.slots[msu].hooks_mask == r1_hooks
+            assert c_sl[0u64].loader.slots[msu].mods[0u64].caps_mask == r1_caps
+            assert c_sl[0u64].clot_addrs[cs1.to_u64()] == r1_addr
+
+            // r2 with reset_state: false fails DESERIALIZE on "v1-state", leaving r1 untouched.
+            let cs2_fail: i32 = rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_r2)},\"policy\":\"workbench\",\"rev\":2}", bgt)
+            assert cs2_fail >= 0i32
+            assert rt_pack_commit_single_with(mut c_sl[0u64], "{\"staged_clot_slot\":${cs2_fail},\"reset_state\":false,\"rev\":2}") == PACK_SWAP_ERR_LOAD
+            assert c_sl[0u64].loader.slots[msu].dyn_slot == r1_dyn
+            assert c_sl[0u64].loader.slots[msu].hooks_mask == r1_hooks
+
+            // r2 with reset_state: true succeeds, updates mods/pack_caps/hooks_mask, closes old cs1!
+            let cs2: i32 = rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_r2)},\"policy\":\"workbench\",\"rev\":2}", bgt)
+            assert cs2 >= 0i32 && cs2 != cs1
+            assert rt_pack_commit_single_with(mut c_sl[0u64], "{\"staged_clot_slot\":${cs2},\"reset_state\":true,\"rev\":2,\"rel_path\":\"revs/grapple/r2.clot\"}") == ms1
+            assert sys.SysC.msys_mmap_gen(cs1.to_u32()) == 0u64
+            assert c_sl[0u64].clot_addrs[cs1.to_u64()] == 0u64
+            assert c_sl[0u64].clot_addrs[cs2.to_u64()] != 0u64
+            assert c_sl[0u64].loader.slots[msu].dyn_slot != r1_dyn
+            assert c_sl[0u64].loader.slots[msu].hooks_mask == r2_hooks
+            assert c_sl[0u64].loader.slots[msu].mods[0u64].caps_mask == r2_caps
+            assert (c_sl[0u64].loader.slots[msu].pack_caps & abi_vtable.SVC_BIT_GPU) != 0u64
+            assert (c_sl[0u64].loader.slots[msu].granted_caps & abi_vtable.SVC_BIT_GPU) != 0u64
+            assert (c_sl[0u64].active_hooks_mask & wire.HOOK_HUD_2D) != 0u64
+
+            // Rollback r2 -> r1: r1 rejects "v2-state", auto-retries with saved "v1-state"!
+            assert rt_pack_rollback_single_with(mut c_sl[0u64], "{\"mod_id\":\"grapple\"}", bgt) == 1i32
+            assert c_sl[0u64].loader.slots[msu].active
+            assert c_sl[0u64].loader.slots[msu].hooks_mask == r1_hooks
+            assert (c_sl[0u64].loader.slots[msu].granted_caps & abi_vtable.SVC_BIT_GPU) == 0u64
+            {
+                let d_bx: std.Box<PstDynState> = rt_box_take<PstDynState>(dh)
+                let d_sl: [PstDynState] = std.Box.view_of_mut<PstDynState>(mut d_bx)
+                assert d_sl[0u64].last_deser == "v1-state"
+                rt_box_put<PstDynState>(dh, move d_bx)
+            }
+
+            // Implicit rollback at r1 (with r2 still in ring) must NOT roll forward to r2.
+            assert rt_pack_rollback_single_with(mut c_sl[0u64], "{\"mod_id\":\"grapple\"}", bgt) == PACK_SWAP_ERR_NOT_FOUND
+            assert c_sl[0u64].loader.slots[msu].hooks_mask == r1_hooks
+            // Explicit rev can still target r2, and then roll back to r1.
+            assert rt_pack_rollback_single_with(mut c_sl[0u64], "{\"mod_id\":\"grapple\",\"rev\":2,\"reset_state\":true}", bgt) == 2i32
+            assert c_sl[0u64].loader.slots[msu].hooks_mask == r2_hooks
+            assert rt_pack_rollback_single_with(mut c_sl[0u64], "{\"mod_id\":\"grapple\"}", bgt) == 1i32
+
+            // ModRevRing cap K = 8: commit r3..r10 -> retains 8 entries (r3..r10).
+            let rv: u32 = 3u32
+            while rv <= 10u32 {
+                let csr: i32 = rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_r1)},\"policy\":\"workbench\",\"rev\":${rv}}", bgt)
+                assert csr >= 0i32
+                assert rt_pack_commit_single_with(mut c_sl[0u64], "{\"staged_clot_slot\":${csr},\"reset_state\":true,\"rev\":${rv}}") == ms1
+                rv += 1u32
+            }
+            {
+                let ph: u64 = ps_handle()
+                let p_bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(ph)
+                let p_sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut p_bx)
+                assert p_sl[0u64].rev_rings.len() == 1u64
+                assert p_sl[0u64].rev_rings[0u64].entries.len() == MOD_REV_RING_CAP
+                assert p_sl[0u64].rev_rings[0u64].entries[0u64].rev == 3u32
+                assert p_sl[0u64].rev_rings[0u64].current_rev == 10u32
+                rt_box_put<PackSwapBox>(ph, move p_bx)
+            }
+
+            // Unload grapple: retires dyn_slot, closes clot_slot, resets ModMeta.
+            let owner_before: LiveModOwner = ps_find_live_mod_owner(c_sl[0u64], "grapple")
+            assert owner_before.found
+            assert rt_pack_unload_single_with(mut c_sl[0u64], "{\"mod_id\":\"grapple\",\"keep_mcnt\":false}") == 0i32
+            assert !c_sl[0u64].loader.slots[msu].active
+            assert c_sl[0u64].loader.slots[msu].dyn_slot == NO_DYN_SLOT
+            assert sys.SysC.msys_mmap_gen(owner_before.clot_slot) == 0u64
+            assert !ps_find_live_mod_owner(c_sl[0u64], "grapple").found
+            assert rt_pack_unload_single_with(mut c_sl[0u64], "{\"mod_id\":\"grapple\"}") == PACK_SWAP_ERR_NOT_FOUND
+        }
+    }
+}
+
+test "pack_swap_append_def_table_and_queries_q22_q23_q24" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("marrow_pst_append_")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let gdir: str = tmp.path().clone()
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let dh: u64 = rt_slot_new<PstDynState>(PstDynState.new())
+        defer {
+            rt_shutdown()
+            let _ = rt_slot_try_drop<PstDynState>(dh)
+            RtC.mrt_free(f_addr)
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // Choose two block names so `new_hash < base_hash` (sorted merge would shift base 0 -> 1!).
+        let h_a: u64 = content.id_hash("demo", "block_one")
+        let h_b: u64 = content.id_hash("demo", "block_two")
+        assert h_a != h_b
+        let base_name: str = if h_a > h_b { "block_one" } else { "block_two" }
+        let new_name: str = if h_a > h_b { "block_two" } else { "block_one" }
+        let base_hash: u64 = if h_a > h_b { h_a } else { h_b }
+        let new_hash: u64 = if h_a > h_b { h_b } else { h_a }
+        assert new_hash < base_hash
+
+        let cb0: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        cb0.add_block("demo", base_name, test_make_block_def(1.0f32, 0u32))
+        let mcnt_base: Vec<u8> = cb0.finish()
+
+        let cb1: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        cb1.add_block("demo", new_name, test_make_block_def(2.0f32, 0u32))
+        let mcnt_new: Vec<u8> = cb1.finish()
+
+        let mmet: Vec<u8> = pst_default_mmet()
+        let empty: [u8; 0] = []
+        let p_base: str = path_join(gdir, "base_mcnt.clot")
+        let bm: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "base", caps_mask: 0u64, hooks_mask: 0u64 }]
+        pst_write_file(p_base, pst_build_clot(bm, 2u8, mmet.view_of(), 0u32, empty, mcnt_base.view_of(), false).view_of())
+
+        let p_live: str = path_join(gdir, "live_mcnt.clot")
+        let lm: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "live", caps_mask: manifest.CAP_HUD, hooks_mask: wire.HOOK_CLIENT_TICK }]
+        pst_write_file(p_live, pst_build_clot(lm, 2u8, mmet.view_of(), FOURCC_BMOD, "live-ok", mcnt_new.view_of(), false).view_of())
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("live-ok"),
+            id_hash: std.hash.xxh64("live", 0u64),
+            hooks: wire.HOOK_CLIENT_TICK,
+            caps: manifest.caps_to_svc_mask(manifest.CAP_HUD),
+            per_slot: false,
+            fail_init: false,
+            ser_state: "",
+            accept_state: "",
+            reject_any_state: false,
+        })
+
+        let p_live_fail: str = path_join(gdir, "live_fail.clot")
+        pst_write_file(p_live_fail, pst_build_clot(lm, 2u8, mmet.view_of(), FOURCC_BMOD, "live-fail", mcnt_new.view_of(), false).view_of())
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("live-fail"),
+            id_hash: std.hash.xxh64("live", 0u64),
+            hooks: wire.HOOK_CLIENT_TICK,
+            caps: manifest.caps_to_svc_mask(manifest.CAP_HUD),
+            per_slot: false,
+            fail_init: true,
+            ser_state: "",
+            accept_state: "",
+            reject_any_state: false,
+        })
+
+        pst_reset_runtime(f_addr, gdir)
+
+        // Q22: exact 16-byte LE budget.
+        let (q22_rc, q22_b): (i64, Vec<u8>) = pst_query_bytes(QUERY_CDYLIB_BUDGET, 0u64)
+        assert q22_rc == 16i64
+        assert wire.get_u32_le(q22_b.view_of(), 0u64) == sys.SysC.msys_dyn_total_loaded()
+        assert wire.get_u32_le(q22_b.view_of(), 4u64) == sys.SysC.msys_dyn_warn_limit()
+        assert wire.get_u32_le(q22_b.view_of(), 8u64) == sys.SysC.msys_dyn_hard_limit()
+        assert wire.get_u32_le(q22_b.view_of(), 12u64) == sys.SysC.msys_dyn_os_limit()
+
+        // Q23 before any pack_swap call does NOT allocate SLOT_PACK_SWAP.
+        assert RtC.mrt_slot_get(SLOT_PACK_SWAP) == 0u64
+        let (q23_rc0, q23_b0): (i64, Vec<u8>) = pst_query_bytes(QUERY_PACK_SWAP_STATUS_JSON, 0u64)
+        assert q23_rc0 > 0i64
+        assert RtC.mrt_slot_get(SLOT_PACK_SWAP) == 0u64
+        let q23_s0: str = bytes_to_str(q23_b0.view_of())
+        assert q23_s0.contains("\"staging\":false")
+        assert q23_s0.contains("\"append_mode\":false")
+        assert q23_s0.contains("\"revs\":[]")
+
+        // Q24 bounds and empty slot.
+        assert rt_query(QUERY_CLOT_SLOT_MCNT, 256u64, 0u64, 0u64) == -1i64
+        assert rt_query(QUERY_CLOT_SLOT_MCNT, 0u64, 0u64, 0u64) == 0i64
+
+        // Mount base via ctl router (data_only, no .bmod needed).
+        let j_base: str = "{\"mode\":\"baseline\",\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_base)},\"data_only\":true}]}"
+        assert sp_call_c_set_config(0u64, "marrow.ctl.pack.swap_begin", j_base) == 0i32
+        assert sp_call_c_set_config(0u64, "marrow.ctl.pack.swap_commit", "{\"pack_epoch\":5}") == 0i32
+
+        // Stage failing live pack: Q24 can read its MCNT while staged; failed commit rolls back AppendDefTable!
+        let spare_fail: i32 = sp_call_c_set_config(0u64, "marrow.ctl.pack.stage_single", "{\"path\":${pst_json_escape(p_live_fail)},\"policy\":\"workbench\",\"rev\":1}")
+        assert spare_fail >= 1i32
+        let (q24_rc, q24_b): (i64, Vec<u8>) = pst_query_bytes(QUERY_CLOT_SLOT_MCNT, spare_fail.to_u64())
+        assert q24_rc == mcnt_new.len().to_i64()
+        assert std.bytes.eq(q24_b.view_of(), mcnt_new.view_of())
+        // Undersized buffer probe returns full length without mutating sentinel byte.
+        let tiny_addr: u64 = RtC.mrt_alloc_zero(4u64)
+        raw_write_u32(tiny_addr, 0xCAFE_BABEu32)
+        assert rt_query(QUERY_CLOT_SLOT_MCNT, spare_fail.to_u64(), tiny_addr, 4u64) == mcnt_new.len().to_i64()
+        assert raw_read_u32(tiny_addr) == 0xCAFE_BABEu32
+        RtC.mrt_free(tiny_addr)
+
+        provide { PstMockDyn(dh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert rt_pack_commit_single_with(mut c_sl[0u64], "{\"staged_clot_slot\":${spare_fail},\"append_mcnt\":true,\"rev\":1}") == PACK_SWAP_ERR_LOAD
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert !b_sl[0u64].def_id_append_mode
+                assert rt_bridge_find_def_id(b_sl[0u64], 0u8, base_hash) == .Some(0u32)
+                assert rt_bridge_find_def_id(b_sl[0u64], 0u8, new_hash).is_none()
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // Stage & commit valid live pack with append_mcnt: true.
+            let spare: i32 = rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_live)},\"policy\":\"workbench\",\"rev\":1}", pst_ample_budget())
+            assert spare >= 1i32
+            assert rt_pack_commit_single_with(mut c_sl[0u64], "{\"staged_clot_slot\":${spare},\"append_mcnt\":true,\"rev\":1}") >= 0i32
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].def_id_append_mode
+                assert b_sl[0u64].block_hash_by_def_id.len() == 2u64
+                assert b_sl[0u64].block_hash_by_def_id[0u64] == base_hash
+                assert b_sl[0u64].block_hash_by_def_id[1u64] == new_hash
+                assert rt_bridge_table_count(b_sl[0u64], content.TBL_BLOCK) == 2u32
+                assert pst_zero_alloc_append_lookup(b_sl[0u64], 0u8, base_hash, 0u32)
+                assert pst_zero_alloc_append_lookup(b_sl[0u64], 0u8, new_hash, 1u32)
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // Q23 reports append_mode:true, pack_epoch:5, active_slots:1, and revs entry for `live`.
+        let (q23_rc1, q23_b1): (i64, Vec<u8>) = pst_query_bytes(QUERY_PACK_SWAP_STATUS_JSON, 0u64)
+        assert q23_rc1 > 0i64
+        let q23_cur: std.json.Cursor = std.json.Cursor.new(q23_b1.view_of())
+        let q23_ok: bool = try {
+            q23_cur.field("pack_epoch")?.as_u64()? == 5u64
+                && q23_cur.field("append_mode")?.as_bool()?
+                && !q23_cur.field("staging")?.as_bool()?
+                && !q23_cur.field("remote_session")?.as_bool()?
+                && q23_cur.field("active_slots")?.as_u64()? == 1u64
+                && q23_cur.field("cdylibs_cap")?.as_u64()? == sys.SysC.msys_dyn_hard_limit().to_u64()
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert q23_ok
+        assert bytes_to_str(q23_b1.view_of()).contains("\"mod_id\":\"live\"")
+        assert bytes_to_str(q23_b1.view_of()).contains("\"available_revs\":[1]")
+
+        // Unload `live` with keep_mcnt: true -> tombstone stays at def_id 1, base stays at 0!
+        provide { PstMockDyn(dh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert rt_pack_unload_single_with(mut c_sl[0u64], "{\"mod_id\":\"live\",\"keep_mcnt\":true}") == 0i32
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].def_id_append_mode
+            assert b_sl[0u64].block_hash_by_def_id.len() == 2u64
+            assert pst_zero_alloc_append_lookup(b_sl[0u64], 0u8, base_hash, 0u32)
+            assert pst_zero_alloc_append_lookup(b_sl[0u64], 0u8, new_hash, 1u32)
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // Q24 stale gen returns -2.
+        sys.SysC.msys_mmap_close(0u32)
+        assert rt_query(QUERY_CLOT_SLOT_MCNT, 0u64, 0u64, 0u64) == CLOT_COPY_STALE
+
+        // Full swap_begin clears AppendDefTable and resets def_id_append_mode = false.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.pack.swap_begin", j_base) == 0i32
+        assert sp_call_c_set_config(0u64, "marrow.ctl.pack.swap_commit", "{\"pack_epoch\":6}") == 0i32
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].def_id_append_mode
+            assert b_sl[0u64].block_hash_by_def_id.len() == 1u64
+            assert rt_bridge_find_def_id(b_sl[0u64], 0u8, new_hash).is_none()
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // rt_shutdown drops and zeroes SLOT_PACK_SWAP.
+        rt_shutdown()
+        assert RtC.mrt_slot_get(SLOT_PACK_SWAP) == 0u64
+    }
+}
+
+test "pack_swap_quarantine_enable_restart_and_disable_cleanup" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("marrow_pst_quar_")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let gdir: str = tmp.path().clone()
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let dh: u64 = rt_slot_new<PstDynState>(PstDynState.new())
+        defer {
+            rt_shutdown()
+            let _ = rt_slot_try_drop<PstDynState>(dh)
+            RtC.mrt_free(f_addr)
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let mmet: Vec<u8> = pst_default_mmet()
+        let empty: [u8; 0] = []
+        let p_a: str = path_join(gdir, "alpha.clot")
+        let caps: u64 = manifest.CAP_HUD | manifest.CAP_AUDIO
+        let am: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "alpha", caps_mask: caps, hooks_mask: wire.HOOK_CLIENT_TICK }]
+        pst_write_file(p_a, pst_build_clot(am, 2u8, mmet.view_of(), FOURCC_BMOD, "quar-alpha", empty, false).view_of())
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("quar-alpha"),
+            id_hash: std.hash.xxh64("alpha", 0u64),
+            hooks: wire.HOOK_CLIENT_TICK,
+            caps: manifest.caps_to_svc_mask(caps),
+            per_slot: false,
+            fail_init: false,
+            ser_state: "keep-me",
+            accept_state: "",
+            reject_any_state: false,
+        })
+
+        pst_reset_runtime(f_addr, gdir)
+        provide { PstMockDyn(dh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move c_bx)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+
+            let cs: i32 = rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_a)},\"policy\":\"local\",\"rev\":1}", pst_ample_budget())
+            assert cs >= 0i32
+            let ms: i32 = rt_pack_commit_single_with(mut c_sl[0u64], "{\"staged_clot_slot\":${cs},\"rev\":1}")
+            assert ms == 0i32
+
+            // Seed input_write and audio stream on slot 0, then disable -> cleared!
+            let stream_id: u32 = {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert rt_input_write_set_held(mut b_sl[0u64], 0u32, 0u32, true)
+                let sid: u32 = rt_audio_stream_open(mut b_sl[0u64], 0u32)
+                rt_box_put<HostBridge>(bh, move b_bx)
+                sid
+            }
+            assert stream_id > 0u32
+            assert rt_mod_set_enabled_with_dyn(mut c_sl[0u64], 0u32, false) == 0i32
+            assert !c_sl[0u64].loader.slots[0u64].enabled
+            assert (c_sl[0u64].active_hooks_mask & wire.HOOK_CLIENT_TICK) == 0u64
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].mod_held_actions[0u64] == 0u32
+                assert !rt_audio_stream_close(mut b_sl[0u64], 0u32, stream_id)
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert rt_mod_set_enabled_with_dyn(mut c_sl[0u64], 0u32, true) == 0i32
+            assert c_sl[0u64].loader.slots[0u64].enabled
+
+            // Bad quarantine control payloads.
+            assert rt_mod_quarantine_ctl_with(mut c_sl[0u64], "bogus") == CTL_ERR_INVALID
+            assert rt_mod_quarantine_ctl_with(mut c_sl[0u64], "set:") == CTL_ERR_INVALID
+            assert rt_mod_quarantine_ctl_with(mut c_sl[0u64], "set:nope") == PACK_SWAP_ERR_NOT_FOUND
+
+            // Quarantine, then enable via rt_mod_set_enabled_with_dyn -> restarts via reload_slot!
+            let old_dyn: u32 = c_sl[0u64].loader.slots[0u64].dyn_slot
+            assert rt_mod_quarantine_ctl_with(mut c_sl[0u64], "set:alpha") == 0i32
+            assert !c_sl[0u64].loader.slots[0u64].active
+            assert c_sl[0u64].loader.slots[0u64].quarantined
+            assert raw_read_u32(f_addr + wire.HF_QUARANTINED_COUNT) == 1u32
+
+            assert rt_mod_set_enabled_with_dyn(mut c_sl[0u64], 0u32, true) == 0i32
+            assert c_sl[0u64].loader.slots[0u64].active
+            assert c_sl[0u64].loader.slots[0u64].enabled
+            assert !c_sl[0u64].loader.slots[0u64].quarantined
+            assert c_sl[0u64].loader.slots[0u64].dyn_slot != old_dyn
+            assert raw_read_u32(f_addr + wire.HF_QUARANTINED_COUNT) == 0u32
+        }
+    }
+}
+
+test "cfg_overlay_mcs1_decode_firewall_zero_alloc_isolation_and_delta" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("marrow_pst_cfg_")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let gdir: str = tmp.path().clone()
+        let rcfg: str = path_join(gdir, ".marrow/servers/s1/config")
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let out_addr: u64 = RtC.mrt_alloc_zero(512u64)
+        let dh: u64 = rt_slot_new<PstDynState>(PstDynState.new())
+        defer {
+            rt_shutdown()
+            let _ = rt_slot_try_drop<PstDynState>(dh)
+            RtC.mrt_free(f_addr)
+            RtC.mrt_free(out_addr)
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // 1. Strict MCS1_CFG_* decoder rejections.
+        let no_sets: [(str, str); 0] = []
+        let no_unsets: [str; 0] = []
+        let ok_empty: Vec<u8> = pst_encode_mcs1(wire.MCS1_CFG_MSG_SNAPSHOT, 0u8, 1u32, no_sets, no_unsets)
+        assert rt_cfg_decode_mcs1(ok_empty.view_of()).is_ok()
+        assert rt_cfg_decode_mcs1(ok_empty.view_of()[0u64..15u64]).is_err() // truncated
+        let bad_magic: Vec<u8> = ok_empty.clone()
+        bad_magic[0u64] = 0x00u8
+        assert rt_cfg_decode_mcs1(bad_magic.view_of()).is_err()
+        let bad_ver: Vec<u8> = ok_empty.clone()
+        bad_ver[4u64] = 2u8
+        assert rt_cfg_decode_mcs1(bad_ver.view_of()).is_err()
+        let bad_type: Vec<u8> = ok_empty.clone()
+        bad_type[6u64] = 9u8
+        assert rt_cfg_decode_mcs1(bad_type.view_of()).is_err()
+        let bad_flags: Vec<u8> = ok_empty.clone()
+        bad_flags[7u64] = 0x02u8
+        assert rt_cfg_decode_mcs1(bad_flags.view_of()).is_err()
+        let trailing: Vec<u8> = ok_empty.clone()
+        trailing.push(0u8)
+        assert rt_cfg_decode_mcs1(trailing.view_of()).is_err()
+        let bad_cnt: Vec<u8> = ok_empty.clone()
+        wire.put_u16_le(mut bad_cnt.view_of_mut(), 12u64, 4097u16)
+        assert rt_cfg_decode_mcs1(bad_cnt.view_of()).is_err()
+        // Oversized DELTA (> 256 KiB).
+        let big_delta: Vec<u8> = Vec.filled<u8>(wire.MCS1_CFG_MAX_DELTA_BYTES + 1u64, 0u8)
+        wire.put_u32_le(mut big_delta.view_of_mut(), 0u64, wire.MCS1_CFG_MAGIC)
+        wire.put_u16_le(mut big_delta.view_of_mut(), 4u64, wire.MCS1_CFG_PROTO_VER)
+        big_delta[6u64] = wire.MCS1_CFG_MSG_DELTA
+        assert rt_cfg_decode_mcs1(big_delta.view_of()).is_err()
+        // klen == 0, klen > 256, vlen > 16384, CR/LF/NUL, invalid UTF-8.
+        let s_k0: [(str, str); 1] = [("", "v")]
+        assert rt_cfg_decode_mcs1(pst_encode_mcs1(1u8, 0u8, 1u32, s_k0, no_unsets).view_of()).is_err()
+        let s_klong: [(str, str); 1] = [(cpt_repeat_ascii('a', 257u64), "v")]
+        assert rt_cfg_decode_mcs1(pst_encode_mcs1(1u8, 0u8, 1u32, s_klong, no_unsets).view_of()).is_err()
+        let s_vlong: [(str, str); 1] = [("alpha.k", cpt_repeat_ascii('v', 16385u64))]
+        assert rt_cfg_decode_mcs1(pst_encode_mcs1(1u8, 0u8, 1u32, s_vlong, no_unsets).view_of()).is_err()
+        let s_knl: [(str, str); 1] = [("alpha.k\n", "v")]
+        assert rt_cfg_decode_mcs1(pst_encode_mcs1(1u8, 0u8, 1u32, s_knl, no_unsets).view_of()).is_err()
+        let s_vnul: [(str, str); 1] = [("alpha.k", bytes_to_str(['a', 0u8, 'b']))]
+        assert rt_cfg_decode_mcs1(pst_encode_mcs1(1u8, 0u8, 1u32, s_vnul, no_unsets).view_of()).is_err()
+        let s_ok1: [(str, str); 1] = [("alpha.k", "x")]
+        let bad_utf8: Vec<u8> = pst_encode_mcs1(1u8, 0u8, 1u32, s_ok1, no_unsets)
+        let bi_last: u64 = bad_utf8.len() - 1u64
+        bad_utf8[bi_last] = 0xFFu8
+        assert rt_cfg_decode_mcs1(bad_utf8.view_of()).is_err()
+
+        // 2. Seed local config/alpha.bcfg and load a mod subscribed to HOOK_CONFIG_RELOAD.
+        pst_make_dir(path_join(gdir, "config"))
+        let local_alpha_path: str = path_join(gdir, "config/alpha.bcfg")
+        pst_write_file(local_alpha_path, "rate = \"5\"\nkeep = \"local\"\n")
+
+        let mmet: Vec<u8> = pst_default_mmet()
+        let empty: [u8; 0] = []
+        let p_a: str = path_join(gdir, "alpha.clot")
+        let am: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "alpha", caps_mask: manifest.CAP_SAVE, hooks_mask: wire.HOOK_CONFIG_RELOAD }]
+        pst_write_file(p_a, pst_build_clot(am, 2u8, mmet.view_of(), FOURCC_BMOD, "cfg-alpha", empty, false).view_of())
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("cfg-alpha"),
+            id_hash: std.hash.xxh64("alpha", 0u64),
+            hooks: wire.HOOK_CONFIG_RELOAD,
+            caps: manifest.caps_to_svc_mask(manifest.CAP_SAVE),
+            per_slot: false,
+            fail_init: false,
+            ser_state: "",
+            accept_state: "",
+            reject_any_state: false,
+        })
+
+        pst_reset_runtime(f_addr, gdir)
+        let bh: u64 = bridge_handle()
+
+        provide { PstMockDyn(dh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move c_bx)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+
+            let j_rem: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"alpha\",\"jei\",\"ui\",\"bloodstream\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_a)},\"is_server\":true,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_rem, pst_ample_budget()) == 0i32
+            assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":1}") == 0i32
+
+            // 3. Firewall rejects every blocked prefix/key atomically (even when paired with a valid key!).
+            let blocked: [str; 22] = [
+                "rate",
+                ".rate",
+                "alpha.",
+                "alpha.__secret",
+                "marrow.dev",
+                "marrow.ctl.dev_flags",
+                "ui.scale",
+                "shader.pack",
+                "hud.hidden",
+                "agent.port",
+                "bloodstream.pack",
+                "vessel.mode",
+                "dev.flag",
+                "fuzz.mask",
+                "runtime.x",
+                "host.x",
+                "game_dir",
+                "game_dir.x",
+                "world_dir",
+                "clot_path.0",
+                "clot_path2.x",
+                "jei.search",
+            ]
+            let ki: u64 = 0u64
+            while ki < 22u64 {
+                let pair: [(str, str); 2] = [("alpha.ok", "1"), (blocked[ki].clone(), "evil")]
+                let fr: Vec<u8> = pst_encode_mcs1(wire.MCS1_CFG_MSG_DELTA, wire.MCS1_CFG_FLAG_FIRE_RELOAD, 1u32, pair, no_unsets)
+                assert rt_cfg_server_apply_with(mut c_sl[0u64], fr.view_of()) == CTL_ERR_DENIED
+                ki += 1u64
+            }
+            // Also block retained client-only mod not in server_mod_ids.
+            let co_pair: [(str, str); 1] = [("clientonly.theme", "evil")]
+            assert rt_cfg_server_apply_with(mut c_sl[0u64], pst_encode_mcs1(2u8, 1u8, 1u32, co_pair, no_unsets).view_of()) == CTL_ERR_DENIED
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].mod_cfg.server_overlay.len() == 0u64
+                assert !b_sl[0u64].mod_cfg.any_dirty
+                // Seed a fallback value in b.config to test overlay > b.config > fallback precedence.
+                b_sl[0u64].config.insert("alpha.rate", "5")
+                b_sl[0u64].config.insert("alpha.only_cfg", "cfg-val")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 4. Apply SNAPSHOT with 2 keys -> 1 gen bump, 1 HOOK_CONFIG_RELOAD, any_dirty stays false.
+            let g0: u32 = raw_read_u32(f_addr + wire.HF_CFG_GENERATION)
+            let snap_s: [(str, str); 2] = [("alpha.rate", "99"), ("alpha.temp", "t1")]
+            assert rt_cfg_server_apply_with(mut c_sl[0u64], pst_encode_mcs1(1u8, 1u8, 10u32, snap_s, no_unsets).view_of()) == 2i32
+            assert raw_read_u32(f_addr + wire.HF_CFG_GENERATION) == g0 + 1u32
+
+            // 5. Zero-alloc read precedence across OP_CORE_CFG_GET_STR, OP_SAVE_CFG_GET, and RuntimeSave.cfg_get.
+            let req_rate_full: Vec<u8> = pst_encode_str_pair("alpha.rate", "fb")
+            let req_rate_short: Vec<u8> = pst_encode_str_pair("rate", "fb")
+            let req_only: Vec<u8> = pst_encode_str_pair("only_cfg", "fb")
+            let req_miss: Vec<u8> = pst_encode_str_pair("alpha.missing", "fb")
+            let rc1: i32 = pst_zero_alloc_core_cfg_get(bh, req_rate_full.view_of(), out_addr, 512u32)
+            assert pst_read_tagged_str(out_addr, rc1) == .Some("99")
+            let rc2: i32 = pst_zero_alloc_save_cfg_get(bh, 0u32, req_rate_short.view_of(), out_addr, 512u32)
+            assert pst_read_tagged_str(out_addr, rc2) == .Some("99")
+            let rc3: i32 = pst_zero_alloc_save_cfg_get(bh, 0u32, req_only.view_of(), out_addr, 512u32)
+            assert pst_read_tagged_str(out_addr, rc3) == .Some("cfg-val")
+            let rc4: i32 = pst_zero_alloc_core_cfg_get(bh, req_miss.view_of(), out_addr, 512u32)
+            assert pst_read_tagged_str(out_addr, rc4).is_none()
+            cpt_set_active(bh, "alpha", 0u32)
+            provide { RuntimeSave(bh) } {
+                assert marrow.Save.cfg_get("rate", "fb") == "99"
+                assert marrow.Save.cfg_get("only_cfg", "fb") == "cfg-val"
+                assert marrow.Save.cfg_get("missing", "fb") == "fb"
+                // Locked key write is rejected!
+                marrow.Save.cfg_set("rate", "12345")
+                assert marrow.Save.cfg_get("rate", "fb") == "99"
+                // Unlocked server-mod key write is allowed and redirected to rcfg.
+                marrow.Save.cfg_set("note", "srv-note")
+            }
+            // Retained client-only mod writes to local config/clientonly.bcfg!
+            cpt_set_active(bh, "clientonly", 5u32)
+            provide { RuntimeSave(bh) } {
+                marrow.Save.cfg_set("theme", "dark")
+            }
+            // Unscoped RuntimeSave.cfg_get observes overlay, and unscoped cfg_set cannot overwrite locked keys.
+            cpt_set_active(bh, "runtime", NO_ACTIVE_MOD_SLOT)
+            provide { RuntimeSave(bh) } {
+                assert marrow.Save.cfg_get("alpha.rate", "fb") == "99"
+                marrow.Save.cfg_set("alpha.rate", "77777")
+                assert marrow.Save.cfg_get("alpha.rate", "fb") == "99"
+            }
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].config.lookup("alpha.rate") == .Some("5")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 6. Live DELTA (3 sets + 1 unset) fires HOOK_CONFIG_RELOAD ONCE; duplicate DELTA fires 0!
+            let d_sets: [(str, str); 3] = [("alpha.rate", "120"), ("alpha.a", "1"), ("alpha.b", "2")]
+            let d_unsets: [str; 1] = ["alpha.temp"]
+            let delta: Vec<u8> = pst_encode_mcs1(2u8, 1u8, 11u32, d_sets, d_unsets)
+            assert rt_cfg_server_apply_with(mut c_sl[0u64], delta.view_of()) == 4i32
+            assert raw_read_u32(f_addr + wire.HF_CFG_GENERATION) == g0 + 2u32
+            // Identical delta -> no change -> no gen bump, no reload!
+            assert rt_cfg_server_apply_with(mut c_sl[0u64], delta.view_of()) == 4i32
+            assert raw_read_u32(f_addr + wire.HF_CFG_GENERATION) == g0 + 2u32
+            {
+                let d_bx: std.Box<PstDynState> = rt_box_take<PstDynState>(dh)
+                let d_sl: [PstDynState] = std.Box.view_of_mut<PstDynState>(mut d_bx)
+                assert d_sl[0u64].cfg_reload_hooks == 2u32 // 1 for SNAPSHOT + 1 for DELTA
+                rt_box_put<PstDynState>(dh, move d_bx)
+            }
+
+            // 7. server_clear flushes rcfg/alpha.bcfg, keeps local config/alpha.bcfg untouched,
+            //    clears overlay, restores local config/alpha.bcfg, bumps gen, fires reload once!
+            assert rt_cfg_server_clear_with(mut c_sl[0u64], empty) == 0i32
+            assert raw_read_u32(f_addr + wire.HF_CFG_GENERATION) == g0 + 3u32
+            let rem_txt: str = pst_read_text(path_join(rcfg, "alpha.bcfg"))
+            assert rem_txt.contains("srv-note")
+            assert !rem_txt.contains("12345")
+            assert !rem_txt.contains("120")
+            let loc_txt: str = pst_read_text(local_alpha_path)
+            assert loc_txt == "rate = \"5\"\nkeep = \"local\"\n"
+            assert pst_read_text(path_join(gdir, "config/clientonly.bcfg")).contains("dark")
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert !b_sl[0u64].mod_cfg.remote_session
+                assert b_sl[0u64].mod_cfg.server_overlay.len() == 0u64
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "alpha.rate", "fb") == "5"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "alpha.keep", "fb") == "local"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "alpha.note", "gone") == "gone"
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 7b. Remote session with empty remote_cfg_dir stays in-memory and never touches local .bcfg.
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].mod_cfg.remote_session = true
+                b_sl[0u64].mod_cfg.remote_cfg_dir = ""
+                let _ = b_sl[0u64].mod_cfg.server_mod_ids.insert("alpha")
+                rtw_save_cfg_set(mut b_sl[0u64], "alpha", "memonly", "yes")
+                assert flush_mod_configs(gdir, mut b_sl[0u64]) == 0u32
+                assert pst_read_text(local_alpha_path) == "rate = \"5\"\nkeep = \"local\"\n"
+                b_sl[0u64].mod_cfg.remote_session = false
+                b_sl[0u64].mod_cfg.server_mod_ids.clear()
+                let _ = b_sl[0u64].config.remove("alpha.memonly")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 8. reload_local re-reads edited local .bcfg, drops removed keys, keeps host_overrides, fires once.
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                let _ = b_sl[0u64].mod_cfg.host_overrides.insert("alpha.pinned")
+                b_sl[0u64].config.insert("alpha.pinned", "override")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            pst_write_file(local_alpha_path, "rate = \"42\"\npinned = \"disk\"\n")
+            assert rt_cfg_reload_local_with(mut c_sl[0u64], empty) == 2i32 // alpha + clientonly
+            assert raw_read_u32(f_addr + wire.HF_CFG_GENERATION) == g0 + 4u32
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].config.lookup("alpha.rate") == .Some("42")
+                assert b_sl[0u64].config.lookup("alpha.keep").is_none()
+                assert b_sl[0u64].config.lookup("alpha.pinned") == .Some("override")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            {
+                let d_bx: std.Box<PstDynState> = rt_box_take<PstDynState>(dh)
+                let d_sl: [PstDynState] = std.Box.view_of_mut<PstDynState>(mut d_bx)
+                assert d_sl[0u64].cfg_reload_hooks == 4u32 // +1 server_clear +1 reload_local
+                rt_box_put<PstDynState>(dh, move d_bx)
+            }
+        }
+    }
+}
+
+test "pack_swap_post_teardown_reset_binding_data_only_and_stale_gen" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("marrow_pst_reg_")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let gdir: str = tmp.path().clone()
+        let rcfg: str = path_join(gdir, ".marrow/servers/s_reg/config")
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let dh: u64 = rt_slot_new<PstDynState>(PstDynState.new())
+        defer {
+            rt_shutdown()
+            let _ = rt_slot_try_drop<PstDynState>(dh)
+            RtC.mrt_free(f_addr)
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let mmet: Vec<u8> = pst_default_mmet()
+        let empty: [u8; 0] = []
+        let bgt: CdylibBudget = pst_ample_budget()
+        let base_hex: str = pst_hex_u64(RT_SVC_REMOTE_BASE_MASK)
+
+        // Valid server mod `alpha` (CAP_HUD | CAP_SAVE so ghost sync would set ABI_CAP_HUD).
+        let a_caps: u64 = manifest.CAP_HUD | manifest.CAP_SAVE
+        let a_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "alpha", caps_mask: a_caps, hooks_mask: wire.HOOK_CLIENT_TICK }]
+        let p_alpha: str = path_join(gdir, "alpha.clot")
+        pst_write_file(p_alpha, pst_build_clot(a_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "reg-alpha", empty, false).view_of())
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("reg-alpha"),
+            id_hash: std.hash.xxh64("alpha", 0u64),
+            hooks: wire.HOOK_CLIENT_TICK,
+            caps: manifest.caps_to_svc_mask(a_caps),
+            per_slot: false,
+            fail_init: false,
+            ser_state: "",
+            accept_state: "",
+            reject_any_state: false,
+        })
+
+        // Valid-header/MMET `.clot` with tampered trailing byte (passes pre-probe, fails mmap BLAKE3!).
+        let d_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "decor", caps_mask: 0u64, hooks_mask: 0u64 }]
+        let cb_pad: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = pack.ClotBuilder.add_mod(mut cb_pad, "decor", "1.0.0", 2u8, 0u64, 0u64)
+        let bt_mmet: Vec<u8> = pst_build_bin_tables(mmet.view_of(), 0u32, empty)
+        pack.ClotBuilder.set_bin_tables(mut cb_pad, bt_mmet.view_of())
+        pack.ClotBuilder.add_asset(mut cb_pad, "assets/decor/pad.json", "{\"ok\":true}")
+        let bad_dig: Vec<u8> = pack.ClotBuilder.finish(move cb_pad)
+        let bi_last: u64 = bad_dig.len() - 1u64
+        bad_dig[bi_last] = bad_dig[bi_last] ^ 0x01u8
+        let p_bad_dig: str = path_join(gdir, "bad_dig.clot")
+        pst_write_file(p_bad_dig, bad_dig.view_of())
+
+        // Spoofed/unlisted, empty-mod-table, reserved, and invalid-id remote `.clot`s.
+        let sp_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "spoof", caps_mask: manifest.CAP_SAVE, hooks_mask: 0u64 }]
+        let p_spoof: str = path_join(gdir, "spoof.clot")
+        pst_write_file(p_spoof, pst_build_clot(sp_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "reg-spoof", empty, false).view_of())
+        pst_add_spec(dh, PstModSpec {
+            tag: pst_payload_tag("reg-spoof"),
+            id_hash: std.hash.xxh64("spoof", 0u64),
+            hooks: 0u64,
+            caps: manifest.caps_to_svc_mask(manifest.CAP_SAVE),
+            per_slot: false,
+            fail_init: false,
+            ser_state: "",
+            accept_state: "",
+            reject_any_state: false,
+        })
+        let no_mods: [FusedSiblingEntry; 0] = []
+        let p_empty_mt: str = path_join(gdir, "empty_mt.clot")
+        pst_write_file(p_empty_mt, pst_build_clot(no_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "reg-spoof", empty, false).view_of())
+        let res_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "bloodstream", caps_mask: manifest.CAP_SAVE, hooks_mask: 0u64 }]
+        let p_res: str = path_join(gdir, "res.clot")
+        pst_write_file(p_res, pst_build_clot(res_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "reg-spoof", empty, false).view_of())
+        let inv_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "../evil", caps_mask: manifest.CAP_SAVE, hooks_mask: 0u64 }]
+        let p_inv: str = path_join(gdir, "inv.clot")
+        pst_write_file(p_inv, pst_build_clot(inv_mods, 2u8, mmet.view_of(), FOURCC_BMOD, "reg-spoof", empty, false).view_of())
+        let p_decor: str = path_join(gdir, "decor.clot")
+        pst_write_file(p_decor, pst_build_clot(d_mods, 2u8, mmet.view_of(), 0u32, empty, empty, false).view_of())
+
+        // data_only `.clot`s with forbidden caps, unknown hooks, and SECT_SHADER_CACHE.
+        let bad_do_caps: [u64; 6] = [
+            manifest.CAP_WORLD_READ,
+            manifest.CAP_WORLD_WRITE,
+            manifest.CAP_HUD,
+            manifest.CAP_MIC,
+            manifest.CAP_HOST,
+            1u64 << 60u64,
+        ]
+        let p_do_bad_hook: str = path_join(gdir, "do_bad_hook.clot")
+        let bh_mods: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "decor", caps_mask: 0u64, hooks_mask: 1u64 << 60u64 }]
+        pst_write_file(p_do_bad_hook, pst_build_clot(bh_mods, 2u8, mmet.view_of(), 0u32, empty, empty, false).view_of())
+        let cb_sh: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = pack.ClotBuilder.add_mod(mut cb_sh, "decor", "1.0.0", 2u8, 0u64, 0u64)
+        pack.ClotBuilder.set_bin_tables(mut cb_sh, bt_mmet.view_of())
+        pack.ClotBuilder.add_shader_blob(mut cb_sh, "decor:s", "SPV0")
+        let p_do_sh: str = path_join(gdir, "do_sh.clot")
+        pst_write_file(p_do_sh, pack.ClotBuilder.finish(move cb_sh).view_of())
+
+        pst_reset_runtime(f_addr, gdir)
+
+        provide { PstMockDyn(dh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move c_bx)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+
+            // B5: data_only rejects every non-zero/sensitive/denied/unknown cap, unknown hook, and shader cache.
+            let ci: u64 = 0u64
+            while ci < 6u64 {
+                let pc: str = path_join(gdir, "do_cap_${ci}.clot")
+                let cm: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "decor", caps_mask: bad_do_caps[ci], hooks_mask: 0u64 }]
+                pst_write_file(pc, pst_build_clot(cm, 2u8, mmet.view_of(), 0u32, empty, empty, false).view_of())
+                let jc: str = "{\"mode\":\"remote\",\"server_mod_ids\":[],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(pc)},\"is_server\":true,\"data_only\":true}]}"
+                assert rt_pack_swap_begin_with(mut c_sl[0u64], jc, bgt) == PACK_SWAP_ERR_POLICY
+                assert c_sl[0u64].active_caps_mask == 0u64
+                ci += 1u64
+            }
+            let j_bh: str = "{\"mode\":\"remote\",\"server_mod_ids\":[],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_do_bad_hook)},\"is_server\":true,\"data_only\":true}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_bh, bgt) == PACK_SWAP_ERR_POLICY
+            let j_sh: str = "{\"mode\":\"remote\",\"server_mod_ids\":[],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_do_sh)},\"is_server\":true,\"data_only\":true}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_sh, bgt) == PACK_SWAP_ERR_POLICY
+
+            // B4: remote is_server mod_id binding & collision checks (all fail closed with -12).
+            let j_unlisted: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"alpha\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_spoof)},\"allowed_svc_mask_hex\":\"${base_hex}\",\"is_server\":true,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_unlisted, bgt) == PACK_SWAP_ERR_POLICY
+            assert !pst_exists(path_join(gdir, "config/spoof.bcfg"))
+            let j_empty_list: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_spoof)},\"allowed_svc_mask_hex\":\"${base_hex}\",\"is_server\":true,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_empty_list, bgt) == PACK_SWAP_ERR_POLICY
+            let j_emt: str = "{\"mode\":\"remote\",\"server_mod_ids\":[\"spoof\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_empty_mt)},\"is_server\":true,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_emt, bgt) == PACK_SWAP_ERR_POLICY
+            let j_res: str = "{\"mode\":\"remote\",\"server_mod_ids\":[\"bloodstream\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_res)},\"is_server\":true,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_res, bgt) == PACK_SWAP_ERR_POLICY
+            let j_inv: str = "{\"mode\":\"remote\",\"server_mod_ids\":[\"alpha\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_inv)},\"is_server\":true,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_inv, bgt) == PACK_SWAP_ERR_POLICY
+            // Collision between is_server `alpha` and retained !is_server `alpha`, and retained mod in server_mod_ids.
+            let j_col: str = "{\"mode\":\"remote\",\"server_mod_ids\":[\"alpha\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_alpha)},\"is_server\":true,\"data_only\":false},{\"slot\":1,\"path\":${pst_json_escape(p_alpha)},\"is_server\":false,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_col, bgt) == PACK_SWAP_ERR_POLICY
+            let j_do_col: str = "{\"mode\":\"remote\",\"server_mod_ids\":[],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_decor)},\"is_server\":true,\"data_only\":true},{\"slot\":1,\"path\":${pst_json_escape(p_decor)},\"is_server\":false,\"data_only\":true}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_do_col, bgt) == PACK_SWAP_ERR_POLICY
+
+            // B6 + A1 + A3 + B3 + C1: seed singleplayer, log level, FOV override, pending toggles/reloads, legacy MC font.
+            c_sl[0u64].local_singleplayer = true
+            c_sl[0u64].mod_log_min_level = DIAG_SEV_WARN
+            c_sl[0u64].agent.pending_toggles.push((0u32, false))
+            c_sl[0u64].agent.pending_reloads.push(agent.PendingReload { slot: 0u32, path: "", client_id: .None })
+            c_sl[0u64].mc_font_ascii_w = 128u32
+            c_sl[0u64].mc_font_ascii_h = 128u32
+            c_sl[0u64].mc_font_ascii_rgba = Vec.filled<u8>(128u64 * 128u64 * 4u64, 255u8)
+            {
+                let uh: u64 = ui_handle()
+                let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+                let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+                u_sl[0u64].use_unicode_atlas = false
+                u_sl[0u64].font_array_tex = 0u32
+                u_sl[0u64].font_dirty = false
+                u_sl[0u64].font_pixels_pending.clear()
+                rt_box_put<ui.UiContext>(uh, move u_bx)
+
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].out_fov_scale = 0.5f32
+                b_sl[0u64].fov_dirty = true
+                b_sl[0u64].lod.cam.pending_fov_frame = true
+                b_sl[0u64].pending_toggles.push((0u32, true))
+                b_sl[0u64].pending_reloads.push(0u32)
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            let j_ok: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"spoof\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_spoof)},\"allowed_svc_mask_hex\":\"${base_hex}\",\"is_server\":true,\"data_only\":false}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_ok, bgt) == 0i32
+            assert !c_sl[0u64].local_singleplayer
+            assert c_sl[0u64].mod_log_min_level == DIAG_SEV_WARN
+            assert c_sl[0u64].active_dyn_slot_pos.len() == 0u64
+            assert c_sl[0u64].active_dyn_slots_subs_gen == 0u64
+            assert c_sl[0u64].loader.hook_sub_slots.len() == 0u64
+            assert c_sl[0u64].loader.hook_subs_valid
+            assert c_sl[0u64].agent.pending_toggles.len() == 0u64
+            assert c_sl[0u64].agent.pending_reloads.len() == 0u64
+            {
+                let uh: u64 = ui_handle()
+                let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+                let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+                assert u_sl[0u64].font_dirty
+                assert u_sl[0u64].font_pixels_pending.len() > 0u64
+                rt_box_put<ui.UiContext>(uh, move u_bx)
+
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].out_fov_scale.to_bits() == 1.0f32.to_bits()
+                assert !b_sl[0u64].fov_dirty
+                assert !b_sl[0u64].lod.cam.pending_fov_frame
+                assert b_sl[0u64].pending_toggles.len() == 0u64
+                assert b_sl[0u64].pending_reloads.len() == 0u64
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            // Also verify swap_commit clears local_singleplayer if flipped before commit.
+            c_sl[0u64].local_singleplayer = true
+            assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":1}") == 0i32
+            assert !c_sl[0u64].local_singleplayer
+            assert c_sl[0u64].host_svc_caps_mask == RT_SVC_CLIENT_REMOTE_MASK
+            assert c_sl[0u64].host_svc_caps_explicit
+            // Listed server mod writes strictly to remote_cfg_dir, never local config/spoof.bcfg.
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                rtw_save_cfg_set(mut b_sl[0u64], "spoof", "k", "v")
+                assert flush_mod_configs(gdir, mut b_sl[0u64]) == 1u32
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert pst_exists(path_join(rcfg, "spoof.bcfg"))
+            assert !pst_exists(path_join(gdir, "config/spoof.bcfg"))
+
+            // B1: slot 0 valid (CAP_HUD), slot 1 bad digest -> post-teardown failure leaves ZERO ghost state!
+            let j_ghost: str = "{\"mode\":\"remote\",\"remote_cfg_dir\":${pst_json_escape(rcfg)},\"server_mod_ids\":[\"alpha\"],\"slots\":[{\"slot\":0,\"path\":${pst_json_escape(p_alpha)},\"allowed_svc_mask_hex\":\"${base_hex}\",\"is_server\":true,\"data_only\":false},{\"slot\":1,\"path\":${pst_json_escape(p_bad_dig)},\"is_server\":true,\"data_only\":true}]}"
+            assert rt_pack_swap_begin_with(mut c_sl[0u64], j_ghost, bgt) == PACK_SWAP_ERR_VERIFY
+            assert !c_sl[0u64].pack_swap_staging
+            assert c_sl[0u64].clot_addrs[0u64] == 0u64
+            assert c_sl[0u64].clot_addrs[1u64] == 0u64
+            assert c_sl[0u64].mod_count == BUILTIN_MOD_COUNT
+            assert c_sl[0u64].active_hooks_mask == 0u64
+            assert c_sl[0u64].active_caps_mask == 0u64
+            assert !c_sl[0u64].agent.mod_enabled[0u64]
+            assert c_sl[0u64].host_svc_caps_mask == abi_vtable.SVC_ALL_MASK
+            assert !c_sl[0u64].host_svc_caps_explicit
+            assert raw_read_u32(f_addr + wire.HF_MOD_COUNT) == BUILTIN_MOD_COUNT
+            assert c_sl[0u64].last_error.len() > 0u64
+            {
+                let ph: u64 = ps_handle()
+                let p_bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(ph)
+                let p_sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut p_bx)
+                assert p_sl[0u64].last_error.len() > 0u64
+                assert p_sl[0u64].staged_plan.is_none()
+                rt_box_put<PackSwapBox>(ph, move p_bx)
+
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].mods.len() == 0u64
+                assert b_sl[0u64].sim.host_caps_mask == abi_vtable.SVC_ALL_MASK
+                assert !b_sl[0u64].mod_cfg.remote_session
+                assert b_sl[0u64].mod_cfg.server_mod_ids.len() == 0u64
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // B2: stale-generation commit_single must NOT close a remapped slot occupying `spare`.
+            let spare: i32 = rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_alpha)},\"policy\":\"workbench\",\"rev\":1}", bgt)
+            assert spare >= 0i32
+            let su: u32 = spare.to_u32()
+            let old_gen: u64 = sys.SysC.msys_mmap_gen(su)
+            sys.SysC.msys_mmap_close(su)
+            let new_gen: u64 = 0u64
+            let pb_dec: [u8] = p_decor
+            assert sys.SysC.msys_mmap_open_ex(su, pb_dec, mut new_gen) > 0i64
+            assert new_gen != 0u64 && new_gen != old_gen
+            assert rt_pack_commit_single_with(mut c_sl[0u64], "{\"staged_clot_slot\":${spare},\"rev\":1}") == PACK_SWAP_ERR_VERIFY
+            assert sys.SysC.msys_mmap_gen(su) == new_gen
+            sys.SysC.msys_mmap_close(su)
+
+            // Clean up synthetic font buffer so later tests in the same process stay clean.
+            c_sl[0u64].mc_font_ascii_rgba.clear()
+            c_sl[0u64].mc_font_ascii_w = 0u32
+            c_sl[0u64].mc_font_ascii_h = 0u32
+        }
+    }
+}

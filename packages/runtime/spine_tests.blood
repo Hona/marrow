@@ -240,14 +240,14 @@ test "spine_ctl_router_binary_safe_blocking_and_queries" {
         // Binary payload with invalid UTF-8 and embedded NUL bypasses rt_set_config UTF-8/NUL checks
         // and reaches the ctl arm (returning CTL_ERR_UNSUPPORTED = -4, NOT -1).
         let bin_payload: [u8; 6] = [0xFFu8, 0x00u8, 0xFEu8, 0x4Du8, 0x00u8, 0x80u8]
-        assert sp_call_c_set_config_bytes(0x40u64, "marrow.ctl.cfg.server_apply", bin_payload) == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config_bytes(0x40u64, "marrow.ctl.cfg.server_apply", bin_payload) == CTL_ERR_INVALID
         assert sp_call_c_set_config_bytes(0u64, "marrow.ctl.xray.remote_apply", bin_payload) == CTL_ERR_INVALID
         assert sp_call_c_set_config_bytes(0u64, "marrow.ctl.xray.snap_build", bin_payload) == CTL_ERR_INVALID
-        assert sp_call_c_set_config(0u64, "marrow.ctl.pack.swap_begin", "{}") == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.pack.swap_begin", "{}") == CTL_ERR_INVALID
         assert sp_call_c_set_config(0u64, "marrow.ctl.pack.agent_result", "{}") == CTL_ERR_UNSUPPORTED
         assert sp_call_c_set_config(0u64, "marrow.ctl.sim.snapshot", "{}") == CTL_ERR_UNSUPPORTED
         assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "list") == CTL_ERR_UNSUPPORTED
-        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.quarantine", "set:foo") == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.quarantine", "set:foo") == PACK_SWAP_ERR_NOT_FOUND
         assert sp_call_c_set_config(0u64, "marrow.ctl.unknown_op", "") == CTL_ERR_UNSUPPORTED
 
         // Init non-headless: dev_flags survive rt_init; config_flags stayed 0; fuzz_fault is denied (-3).
@@ -362,9 +362,9 @@ test "spine_ctl_router_binary_safe_blocking_and_queries" {
         }
 
         // Additive QUERY_* 22..31 fail closed / return 0 for empty queues.
-        assert rt_query(QUERY_CDYLIB_BUDGET, 0u64, 0u64, 0u64) == QUERY_STATUS_UNAVAILABLE
-        assert rt_query(QUERY_PACK_SWAP_STATUS_JSON, 0u64, 0u64, 0u64) == QUERY_STATUS_UNAVAILABLE
-        assert rt_query(QUERY_CLOT_SLOT_MCNT, 0u64, 0u64, 0u64) == QUERY_STATUS_UNAVAILABLE
+        assert rt_query(QUERY_CDYLIB_BUDGET, 0u64, 0u64, 0u64) == 16i64
+        assert rt_query(QUERY_PACK_SWAP_STATUS_JSON, 0u64, 0u64, 0u64) > 0i64
+        assert rt_query(QUERY_CLOT_SLOT_MCNT, 0u64, 0u64, 0u64) == 0i64
         assert rt_query(QUERY_CLOT_SLOT_MCNT, 256u64, 0u64, 0u64) == -1i64
         assert rt_query(QUERY_XRAY_JSON, 0u64, 0u64, 0u64) > 0i64
         assert rt_query(QUERY_XRAY_SNAP, 0u64, 0u64, 0u64) == 0i64

@@ -6142,7 +6142,7 @@ priv fn rtw_scoped_cfg_key(mod_id: str, key: str) -> str {
 
 priv fn rtw_save_cfg_set(mut b: HostBridge, mod_id: str, key: str, val: str) {
     if mod_id.len() == 0u64 {
-        if rt_is_host_only_cfg_key(key) {
+        if rt_is_host_only_cfg_key(key) || rt_cfg_is_overlay_locked(b.mod_cfg, key) {
             return
         }
         if key.starts_with("bloodstream.") {
@@ -6164,6 +6164,9 @@ priv fn rtw_save_cfg_set(mut b: HostBridge, mod_id: str, key: str, val: str) {
     // stay unscoped and in-memory only so they are never persisted to any `<mod>.bcfg` file.
     if rt_is_shared_ephemeral_ui_cfg_key(scoped) {
         b.config.insert(move scoped, val.clone())
+        return
+    }
+    if rt_cfg_is_overlay_locked(b.mod_cfg, scoped) {
         return
     }
     if is_valid_mod_cfg_id(mod_id) && !rt_is_ephemeral_bs_key(scoped) {
@@ -6217,16 +6220,10 @@ pub layer RuntimeSave(h: u64): marrow.Save {
         defer rt_box_put<HostBridge>(h, move b_bx82)
         let b_sl82: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx82)
         if rtw_is_unscoped_cfg_mod_id(b_sl82[0u64].active_mod_id, b_sl82[0u64].active_mod_slot) {
-            return match b_sl82[0u64].config.lookup(key) {
-                .Some(v) => v,
-                .None => fallback.clone(),
-            }
+            return rt_cfg_lookup_with_overlay(b_sl82[0u64], key, fallback)
         }
         let scoped: str = rtw_scoped_cfg_key(b_sl82[0u64].active_mod_id, key)
-        match b_sl82[0u64].config.lookup(scoped) {
-            .Some(v) => v,
-            .None => fallback.clone(),
-        }
+        rt_cfg_lookup_with_overlay(b_sl82[0u64], scoped, fallback)
     }
     fn cfg_set(key: str, val: str) {
         let b_bx83: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

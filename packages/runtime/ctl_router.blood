@@ -416,20 +416,41 @@ priv fn rt_dispatch_ctl(
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Keys: marrow.ctl.pack.* (except agent_result), cfg.*, mod.quarantine.
     // =========================================================================
-    if key == "marrow.ctl.pack.swap_begin"
-        || key == "marrow.ctl.pack.swap_commit"
-        || key == "marrow.ctl.pack.swap_abort"
-        || key == "marrow.ctl.pack.stage_single"
-        || key == "marrow.ctl.pack.commit_single"
-        || key == "marrow.ctl.pack.abort_single"
-        || key == "marrow.ctl.pack.rollback_single"
-        || key == "marrow.ctl.pack.unload_single"
-        || key == "marrow.ctl.cfg.server_apply"
-        || key == "marrow.ctl.cfg.server_clear"
-        || key == "marrow.ctl.cfg.reload_local"
-        || key == "marrow.ctl.mod.quarantine"
-    {
-        return CTL_ERR_UNSUPPORTED
+    if key == "marrow.ctl.pack.swap_begin" {
+        return rt_pack_swap_begin(mut core, payload)
+    }
+    if key == "marrow.ctl.pack.swap_commit" {
+        return rt_pack_swap_commit(mut core, payload)
+    }
+    if key == "marrow.ctl.pack.swap_abort" {
+        return rt_pack_swap_abort(mut core, payload)
+    }
+    if key == "marrow.ctl.pack.stage_single" {
+        return rt_pack_stage_single(mut core, payload)
+    }
+    if key == "marrow.ctl.pack.commit_single" {
+        return rt_pack_commit_single(mut core, payload)
+    }
+    if key == "marrow.ctl.pack.abort_single" {
+        return rt_pack_abort_single(mut core, payload)
+    }
+    if key == "marrow.ctl.pack.rollback_single" {
+        return rt_pack_rollback_single(mut core, payload)
+    }
+    if key == "marrow.ctl.pack.unload_single" {
+        return rt_pack_unload_single(mut core, payload)
+    }
+    if key == "marrow.ctl.cfg.server_apply" {
+        return rt_cfg_server_apply(mut core, payload)
+    }
+    if key == "marrow.ctl.cfg.server_clear" {
+        return rt_cfg_server_clear(mut core, payload)
+    }
+    if key == "marrow.ctl.cfg.reload_local" {
+        return rt_cfg_reload_local(mut core, payload)
+    }
+    if key == "marrow.ctl.mod.quarantine" {
+        return rt_mod_quarantine_ctl(mut core, payload)
     }
 
     // =========================================================================
@@ -567,14 +588,14 @@ priv fn rt_query_ext(
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Returns QUERY_STATUS_UNAVAILABLE until the pack-swap provider is wired.
     // =========================================================================
-    if kind == QUERY_CDYLIB_BUDGET || kind == QUERY_PACK_SWAP_STATUS_JSON {
-        return QUERY_STATUS_UNAVAILABLE
+    if kind == QUERY_CDYLIB_BUDGET {
+        return rt_query_cdylib_budget(out_ptr, out_len)
+    }
+    if kind == QUERY_PACK_SWAP_STATUS_JSON {
+        return rt_query_pack_swap_status_json(core, out_ptr, out_len)
     }
     if kind == QUERY_CLOT_SLOT_MCNT {
-        if arg >= MAX_MMAP_SLOTS.to_u64() {
-            return -1i64
-        }
-        return QUERY_STATUS_UNAVAILABLE
+        return rt_query_clot_slot_mcnt(core, arg, out_ptr, out_len)
     }
     if kind == QUERY_CLOT_SLOT_SPANS {
         return rt_query_clot_slot_spans(core, arg, out_ptr, out_len)
@@ -723,6 +744,7 @@ priv fn rt_shutdown_ext_slots() needs { RtC } {
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Drop and zero SLOT_PACK_SWAP when allocated.
     // =========================================================================
+    rt_pack_swap_shutdown()
 
     // =========================================================================
     // [SECTION: XRAY] - Shutdown reset for SLOT_PORT_TELEM (13).
@@ -747,5 +769,41 @@ priv fn rt_shutdown_ext_slots() needs { RtC } {
     // [SECTION: WORKBENCH] - Shutdown reset for SLOT_WORKBENCH (11).
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Drop and zero SLOT_WORKBENCH when allocated.
+    // =========================================================================
+}
+
+/// Resets pack-scoped state inside extension slots (`9..13`) during `marrow.ctl.pack.swap_begin`.
+/// Each subsystem owns clearing its own typed `std.Box` handle so callers never drop unknown types.
+priv fn rt_reset_ext_for_pack_swap() needs { RtC } {
+    // =========================================================================
+    // [SECTION: PACK] - Pack-swap reset for SLOT_PACK_SWAP (10).
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Clears AppendDefTable, staged singles, and per-session revision rings.
+    // =========================================================================
+    rt_pack_swap_reset_session_state()
+
+    // =========================================================================
+    // [SECTION: XRAY] - Pack-swap reset for SLOT_PORT_TELEM (13).
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Clears PortTelemBox telemetry, remote view, and cached MXR1 snapshot.
+    // =========================================================================
+    rt_port_telem_reset()
+
+    // =========================================================================
+    // [SECTION: SIM] - Pack-swap reset for SLOT_TIMELINE (9), SLOT_SIM_SINK (12).
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Wire TimelineBox and SimCmdSink reset here.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: MOD] - Pack-swap reset for /mod command state.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Clear any transient pack-scoped command state here.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: WORKBENCH] - Pack-swap reset for SLOT_WORKBENCH (11).
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Clear any transient pack-scoped Workbench selection here.
     // =========================================================================
 }

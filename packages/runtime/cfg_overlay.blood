@@ -1,0 +1,754 @@
+namespace runtime
+
+// Server-pushed `marrow:cfg_sync` (`MCS1_CFG_*`) overlay decoder, strict
+// `<server_mod_id>.<subkey>` firewall, zero-allocation read precedence,
+// remote `Save.cfg_set` / `.bcfg` directory isolation, and batched
+// `HOOK_CONFIG_RELOAD` dispatch.
+
+/// Maximum number of keys retained in `ModCfgStore.server_overlay` or in one `MCS1` set/unset list.
+pub const CFG_OVERLAY_MAX_KEYS: u64 = 4096u64
+
+/// Maximum UTF-8 byte length of a single scoped `server_overlay` key (`<mod_id>.<subkey>`).
+pub const CFG_OVERLAY_MAX_KEY_BYTES: u64 = 256u64
+
+/// Maximum UTF-8 byte length of a single `server_overlay` value (`16 KiB`).
+pub const CFG_OVERLAY_MAX_VAL_BYTES: u64 = 16384u64
+
+/// Maximum combined UTF-8 byte length of all keys and values in one `MCS1` frame or active overlay (`1 MiB`).
+pub const CFG_OVERLAY_MAX_TOTAL_UTF8_BYTES: u64 = 1048576u64
+
+/// One decoded key/value entry inside an `MCS1` (`marrow:cfg_sync`) frame.
+pub struct Mcs1CfgEntry {
+    /// Scoped UTF-8 config key (`<mod_id>.<subkey>`).
+    pub key: str
+    /// UTF-8 config value (no embedded NUL).
+    pub val: str
+}
+
+/// Decoded and bounds-checked S2C `MCS1` (`marrow:cfg_sync`) frame.
+pub struct Mcs1CfgFrame {
+    /// `wire.MCS1_CFG_MSG_SNAPSHOT` (`1`) or `wire.MCS1_CFG_MSG_DELTA` (`2`).
+    pub msg_type: u8
+    /// Header flags (currently only `wire.MCS1_CFG_FLAG_FIRE_RELOAD`).
+    pub flags: u8
+    /// Server-supplied monotonic config generation counter.
+    pub gen: u32
+    /// Key/value pairs to insert or overwrite in `server_overlay`.
+    pub sets: Vec<Mcs1CfgEntry>
+    /// Scoped keys to remove from `server_overlay`.
+    pub unsets: Vec<str>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_has_forbidden_key_byte(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c == 0u8 || c == '\r' || c == '\n' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_has_nul_byte_raw(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Strictly decodes an S2C `marrow:cfg_sync` (`MCS1`) `SNAPSHOT` or `DELTA` binary frame.
+///
+/// Rejects truncated headers/records, wrong magic or protocol version, unknown message types or
+/// flag bits, oversized frames or key/value counts, invalid UTF-8, NUL/CR/LF in keys, NUL in
+/// values, and any trailing bytes after the declared records.
+pub fn rt_cfg_decode_mcs1(raw: [u8]) -> Result<Mcs1CfgFrame, str> {
+    if raw.len() < wire.MCS1_CFG_HEADER_BYTES {
+        return .Err("MCS1 frame truncated")
+    }
+    if raw.len() > wire.MCS1_CFG_MAX_SNAPSHOT_BYTES {
+        return .Err("MCS1 frame exceeds maximum snapshot size")
+    }
+    let magic: u32 = wire.get_u32_le(raw, 0u64)
+    if magic != wire.MCS1_CFG_MAGIC {
+        return .Err("MCS1 bad magic")
+    }
+    let ver: u16 = wire.get_u16_le(raw, 4u64)
+    if ver != wire.MCS1_CFG_PROTO_VER {
+        return .Err("MCS1 unsupported proto_ver")
+    }
+    let msg_type: u8 = raw[6u64]
+    let max_frame: u64 = if msg_type == wire.MCS1_CFG_MSG_SNAPSHOT {
+        wire.MCS1_CFG_MAX_SNAPSHOT_BYTES
+    } else if msg_type == wire.MCS1_CFG_MSG_DELTA {
+        wire.MCS1_CFG_MAX_DELTA_BYTES
+    } else {
+        return .Err("MCS1 unknown msg_type")
+    }
+    if raw.len() > max_frame {
+        return .Err("MCS1 frame exceeds maximum size for msg_type")
+    }
+    let flags: u8 = raw[7u64]
+    if (flags & (~wire.MCS1_CFG_FLAG_FIRE_RELOAD)) != 0u8 {
+        return .Err("MCS1 unknown flags")
+    }
+    let gen: u32 = wire.get_u32_le(raw, 8u64)
+    let set_count: u64 = wire.get_u16_le(raw, 12u64).to_u64()
+    let unset_count: u64 = wire.get_u16_le(raw, 14u64).to_u64()
+    if set_count > CFG_OVERLAY_MAX_KEYS || unset_count > CFG_OVERLAY_MAX_KEYS {
+        return .Err("MCS1 key count exceeds limit")
+    }
+    let min_body: u64 = set_count * 5u64 + unset_count * 3u64
+    if min_body > raw.len() - wire.MCS1_CFG_HEADER_BYTES {
+        return .Err("MCS1 frame truncated for declared record counts")
+    }
+
+    let sets: Vec<Mcs1CfgEntry> = Vec.with_capacity<Mcs1CfgEntry>(set_count)
+    let unsets: Vec<str> = Vec.with_capacity<str>(unset_count)
+    let pos: u64 = wire.MCS1_CFG_HEADER_BYTES
+    let total_utf8: u64 = 0u64
+
+    let si: u64 = 0u64
+    while si < set_count {
+        if raw.len() - pos < 4u64 {
+            return .Err("MCS1 set record truncated")
+        }
+        let klen: u64 = wire.get_u16_le(raw, pos).to_u64()
+        let vlen: u64 = wire.get_u16_le(raw, pos + 2u64).to_u64()
+        pos += 4u64
+        if klen == 0u64 || klen > CFG_OVERLAY_MAX_KEY_BYTES {
+            return .Err("MCS1 set key length out of range")
+        }
+        if vlen > CFG_OVERLAY_MAX_VAL_BYTES {
+            return .Err("MCS1 set value length out of range")
+        }
+        if klen + vlen > raw.len() - pos {
+            return .Err("MCS1 set payload truncated")
+        }
+        total_utf8 += klen + vlen
+        if total_utf8 > CFG_OVERLAY_MAX_TOTAL_UTF8_BYTES {
+            return .Err("MCS1 total UTF-8 bytes exceed limit")
+        }
+        let kb: [u8] = raw[pos..pos + klen]
+        pos += klen
+        let vb: [u8] = raw[pos..pos + vlen]
+        pos += vlen
+        if !std.bytes.is_valid_utf8(kb) || cfg_has_forbidden_key_byte(kb) {
+            return .Err("MCS1 set key is not valid UTF-8 or contains NUL/CR/LF")
+        }
+        if !std.bytes.is_valid_utf8(vb) || cfg_has_nul_byte_raw(vb) {
+            return .Err("MCS1 set value is not valid UTF-8 or contains NUL")
+        }
+        sets.push(Mcs1CfgEntry {
+            key: bytes_to_str(kb),
+            val: if vlen == 0u64 { "" } else { bytes_to_str(vb) },
+        })
+        si += 1u64
+    }
+
+    let ui: u64 = 0u64
+    while ui < unset_count {
+        if raw.len() - pos < 2u64 {
+            return .Err("MCS1 unset record truncated")
+        }
+        let klen: u64 = wire.get_u16_le(raw, pos).to_u64()
+        pos += 2u64
+        if klen == 0u64 || klen > CFG_OVERLAY_MAX_KEY_BYTES {
+            return .Err("MCS1 unset key length out of range")
+        }
+        if klen > raw.len() - pos {
+            return .Err("MCS1 unset key truncated")
+        }
+        total_utf8 += klen
+        if total_utf8 > CFG_OVERLAY_MAX_TOTAL_UTF8_BYTES {
+            return .Err("MCS1 total UTF-8 bytes exceed limit")
+        }
+        let kb: [u8] = raw[pos..pos + klen]
+        pos += klen
+        if !std.bytes.is_valid_utf8(kb) || cfg_has_forbidden_key_byte(kb) {
+            return .Err("MCS1 unset key is not valid UTF-8 or contains NUL/CR/LF")
+        }
+        unsets.push(bytes_to_str(kb))
+        ui += 1u64
+    }
+
+    if pos != raw.len() {
+        return .Err("MCS1 trailing bytes")
+    }
+    .Ok(Mcs1CfgFrame {
+        msg_type: msg_type,
+        flags: flags,
+        gen: gen,
+        sets: move sets,
+        unsets: move unsets,
+    })
+}
+
+/// Returns `true` when `mod_id` is permanently blocked from remote `server_overlay` writes,
+/// even if listed in `server_mod_ids`.
+@budget(max_heap_allocs: 0)
+pub fn rt_cfg_is_denied_overlay_mod_id(mod_id: str) -> bool {
+    mod_id == "marrow"
+        || mod_id == "ui"
+        || mod_id == "shader"
+        || mod_id == "hud"
+        || mod_id == "agent"
+        || mod_id == "bloodstream"
+        || mod_id == "vessel"
+        || mod_id == "dev"
+        || mod_id == "fuzz"
+        || mod_id == "runtime"
+        || mod_id == "host"
+        || mod_id == "game_dir"
+        || mod_id == "world_dir"
+        || mod_id == "clot_path"
+        || mod_id.starts_with("clot_path")
+}
+
+/// Returns `true` when `key` passes the strict `<server_mod_id>.<subkey>` firewall for
+/// `ModCfgStore.server_overlay`.
+pub fn rt_cfg_overlay_key_allowed(server_mod_ids: Set<str>, key: str) -> bool {
+    let raw: [u8] = key
+    let n: u64 = raw.len()
+    if n == 0u64 || n > CFG_OVERLAY_MAX_KEY_BYTES {
+        return false
+    }
+    if cfg_has_forbidden_key_byte(raw) {
+        return false
+    }
+    if rt_is_host_only_cfg_key(key) || rt_is_shared_ephemeral_ui_cfg_key(key) {
+        return false
+    }
+    let dot: u64 = 0u64
+    while dot < n && raw[dot] != '.' {
+        dot += 1u64
+    }
+    if dot == 0u64 || dot + 1u64 >= n {
+        return false
+    }
+    let mod_id: str = key[0u64..dot]
+    let subkey: str = key[dot + 1u64..n]
+    if rt_cfg_is_denied_overlay_mod_id(mod_id) {
+        return false
+    }
+    if !is_valid_mod_cfg_id(mod_id) || !server_mod_ids.contains(mod_id) {
+        return false
+    }
+    if rt_is_ephemeral_mod_cfg_subkey(subkey) || rt_is_shared_ephemeral_ui_cfg_key(subkey) {
+        return false
+    }
+    is_valid_mod_cfg_key(subkey)
+}
+
+/// Returns `true` when both `key` and `val` pass the strict `server_overlay` firewall.
+pub fn rt_cfg_overlay_entry_allowed(server_mod_ids: Set<str>, key: str, val: str) -> bool {
+    if val.len() > CFG_OVERLAY_MAX_VAL_BYTES || !is_valid_mod_cfg_val(val) {
+        return false
+    }
+    rt_cfg_overlay_key_allowed(server_mod_ids, key)
+}
+
+/// Reads `key` using `server_overlay` -> `b.config` -> `fallback` precedence.
+///
+/// Fast-skips `server_overlay` in a single length check when empty.
+pub fn rt_cfg_lookup_with_overlay(b: HostBridge, key: str, fallback: str) -> str {
+    if b.mod_cfg.server_overlay.len() > 0u64 {
+        if b.mod_cfg.server_overlay.lookup(key) is .Some(v) {
+            return v
+        }
+    }
+    match b.config.lookup(key) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+/// Returns `true` when `scoped_key` is currently locked by an active remote `server_overlay`
+/// and must not be overwritten by `Save.cfg_set`.
+@budget(max_heap_allocs: 0)
+pub fn rt_cfg_is_overlay_locked(store: ModCfgStore, scoped_key: str) -> bool {
+    store.remote_session
+        && store.server_overlay.len() > 0u64
+        && store.server_overlay.contains(scoped_key)
+}
+
+/// Resolves the effective `(dir, file_path)` for reading or flushing `<mod_id>.bcfg`.
+///
+/// While `store.remote_session` is `true`, mods in `store.server_mod_ids` are redirected
+/// strictly to `store.remote_cfg_dir/<mod_id>.bcfg` (returning `.None` when `remote_cfg_dir`
+/// is empty so local `<game_dir>/config/<mod_id>.bcfg` is never touched). Retained local
+/// client-only mods and non-remote sessions continue using `<game_dir>/config/<mod_id>.bcfg`.
+pub fn rt_cfg_effective_bcfg_dir_and_path(
+    game_dir: str,
+    store: ModCfgStore,
+    mod_id: str,
+) -> Option<(str, str)> {
+    if !is_valid_mod_cfg_id(mod_id) {
+        return .None
+    }
+    if store.remote_session && store.server_mod_ids.contains(mod_id) {
+        if store.remote_cfg_dir.len() == 0u64 {
+            return .None
+        }
+        let dir: str = store.remote_cfg_dir.clone()
+        let path: str = path_join(dir, "${mod_id}.bcfg")
+        return .Some((move dir, move path))
+    }
+    if game_dir.len() == 0u64 {
+        return .None
+    }
+    let dir: str = path_join(game_dir, "config")
+    let path: str = path_join(dir, "${mod_id}.bcfg")
+    .Some((move dir, move path))
+}
+
+/// Loads per-server `<remote_cfg_dir>/<mod_id>.bcfg` files for every mod in `server_mod_ids`
+/// while `remote_session` is active, in sorted order.
+pub fn rt_cfg_load_remote_server_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sys.Fs } {
+    if !b.mod_cfg.remote_session || b.mod_cfg.remote_cfg_dir.len() == 0u64 {
+        return 0u32
+    }
+    let ids: Vec<str> = Vec.with_capacity<str>(b.mod_cfg.server_mod_ids.len())
+    let items: [str] = b.mod_cfg.server_mod_ids.items_view()
+    let i: u64 = 0u64
+    while i < items.len() {
+        ids.push(items[i].clone())
+        i += 1u64
+    }
+    ids.sort()
+    let total: u32 = 0u32
+    let si: u64 = 0u64
+    while si < ids.len() {
+        total += load_mod_bcfg(game_dir, ids[si], mut b)
+        si += 1u64
+    }
+    total
+}
+
+/// Resets per-mod config buckets, ephemeral keys, and remote overlay state for a full pack swap
+/// while preserving `b.mod_cfg.host_overrides` and host-overridden values in `b.config`.
+pub fn rt_mod_cfg_reset_for_pack_swap(mut b: HostBridge) {
+    let i: u64 = 0u64
+    while i < b.mod_cfg.buckets.len() {
+        let mod_id: str = b.mod_cfg.buckets[i].mod_id.clone()
+        let keys: [str] = b.mod_cfg.buckets[i].entries.keys_view()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let scoped: str = "${mod_id}.${keys[ki]}"
+            if !b.mod_cfg.host_overrides.contains(scoped) {
+                let _rm: Option<str> = b.config.remove(scoped)
+            }
+            ki += 1u64
+        }
+        i += 1u64
+    }
+    let ephem_keys: Vec<str> = rt_collect_ephemeral_mod_cfg_keys(b)
+    let ei: u64 = 0u64
+    while ei < ephem_keys.len() {
+        let _rm: Option<str> = b.config.remove(ephem_keys[ei])
+        ei += 1u64
+    }
+    rt_clear_shared_ephemeral_ui_cfg(mut b)
+    b.mod_cfg.buckets.clear()
+    b.mod_cfg.server_overlay.clear()
+    b.mod_cfg.server_mod_ids.clear()
+    b.mod_cfg.remote_session = false
+    b.mod_cfg.remote_cfg_dir = ""
+    b.mod_cfg.any_dirty = false
+    b.mod_cfg.dirty_since_ns = 0u64
+}
+
+/// Increments `wire.HF_CFG_GENERATION` (wrapping `u32`) in the live `HostFrame` and cached copy.
+@overflow(wrap)
+priv fn rt_cfg_bump_generation(mut core: RuntimeCore) needs { sys.SysC } {
+    let cur: u32 = if core.frame_addr != 0u64 {
+        raw_read_u32(core.frame_addr + wire.HF_CFG_GENERATION)
+    } else {
+        wire.get_u32_le(core.frame.bytes, wire.HF_CFG_GENERATION)
+    }
+    let next: u32 = cur + 1u32
+    wire.put_u32_le(mut core.frame.bytes, wire.HF_CFG_GENERATION, next)
+    if core.frame_addr != 0u64 {
+        raw_write_u32(core.frame_addr + wire.HF_CFG_GENERATION, next)
+    }
+}
+
+priv fn cfg_overlay_total_utf8(m: Map<str, str>) -> u64 {
+    let keys: [str] = m.keys_view()
+    let vals: [str] = m.values_view()
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < keys.len() {
+        total += keys[i].len() + vals[i].len()
+        i += 1u64
+    }
+    total
+}
+
+priv fn cfg_overlay_maps_equal(a: Map<str, str>, b: Map<str, str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let keys: [str] = a.keys_view()
+    let vals: [str] = a.values_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        match b.get_view(keys[i]) {
+            .Some(bv) => {
+                if bv != vals[i] {
+                    return false
+                }
+            },
+            .None => return false,
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cfg_overlay_clone_map(src: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    let keys: [str] = src.keys_view()
+    let vals: [str] = src.values_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        out.insert(keys[i].clone(), vals[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn cfg_recompute_any_dirty(mut store: ModCfgStore) {
+    let dirty: bool = false
+    let i: u64 = 0u64
+    while i < store.buckets.len() {
+        if store.buckets[i].dirty {
+            dirty = true
+            break
+        }
+        i += 1u64
+    }
+    store.any_dirty = dirty
+    if !dirty {
+        store.dirty_since_ns = 0u64
+    }
+}
+
+priv fn cfg_remove_bucket_keys_from_config(mut b: HostBridge, bucket_idx: u64) {
+    let mod_id: str = b.mod_cfg.buckets[bucket_idx].mod_id.clone()
+    let keys: [str] = b.mod_cfg.buckets[bucket_idx].entries.keys_view()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let scoped: str = "${mod_id}.${keys[ki]}"
+        if !b.mod_cfg.host_overrides.contains(scoped) {
+            let _rm: Option<str> = b.config.remove(scoped)
+        }
+        ki += 1u64
+    }
+}
+
+/// Applies an `MCS1` `SNAPSHOT` or `DELTA` frame atomically to `b.mod_cfg.server_overlay`.
+///
+/// Never marks `mod_cfg` dirty and never touches `b.config` or `host_overrides`. Rejects the
+/// entire frame on wire errors (`CTL_ERR_INVALID`), post-apply capacity overflow (`CTL_ERR_INVALID`),
+/// or any key/value rejected by the strict firewall (`CTL_ERR_DENIED`).
+priv fn rt_cfg_server_apply_with(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, LoaderDyn } {
+    let frame: Mcs1CfgFrame = match rt_cfg_decode_mcs1(payload) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            core.last_error = move error
+            return CTL_ERR_INVALID
+        },
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return CTL_ERR_BAD_ARG
+    }
+    let changed: bool = false
+    let applied: u64 = frame.sets.len() + frame.unsets.len()
+    let fire_reload: bool = (frame.flags & wire.MCS1_CFG_FLAG_FIRE_RELOAD) != 0u8
+    let err_rc: i32 = 0i32
+    let err_msg: str = ""
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let si: u64 = 0u64
+        while si < frame.sets.len() {
+            if !rt_cfg_overlay_entry_allowed(
+                b_sl[0u64].mod_cfg.server_mod_ids,
+                frame.sets[si].key,
+                frame.sets[si].val,
+            ) {
+                err_rc = CTL_ERR_DENIED
+                err_msg = "server_overlay firewall rejected set key '${frame.sets[si].key}'"
+                break
+            }
+            si += 1u64
+        }
+        if err_rc == 0i32 {
+            let ui: u64 = 0u64
+            while ui < frame.unsets.len() {
+                if !rt_cfg_overlay_key_allowed(
+                    b_sl[0u64].mod_cfg.server_mod_ids,
+                    frame.unsets[ui],
+                ) {
+                    err_rc = CTL_ERR_DENIED
+                    err_msg = "server_overlay firewall rejected unset key '${frame.unsets[ui]}'"
+                    break
+                }
+                ui += 1u64
+            }
+        }
+        if err_rc == 0i32 {
+            let next: Map<str, str> = if frame.msg_type == wire.MCS1_CFG_MSG_SNAPSHOT {
+                Map.new<str, str>()
+            } else {
+                cfg_overlay_clone_map(b_sl[0u64].mod_cfg.server_overlay)
+            }
+            let ai: u64 = 0u64
+            while ai < frame.sets.len() {
+                next.insert(frame.sets[ai].key.clone(), frame.sets[ai].val.clone())
+                ai += 1u64
+            }
+            let ri: u64 = 0u64
+            while ri < frame.unsets.len() {
+                let _rm: Option<str> = next.remove(frame.unsets[ri])
+                ri += 1u64
+            }
+            if next.len() > CFG_OVERLAY_MAX_KEYS || cfg_overlay_total_utf8(next) > CFG_OVERLAY_MAX_TOTAL_UTF8_BYTES {
+                err_rc = CTL_ERR_INVALID
+                err_msg = "server_overlay exceeds 4096 keys or 1 MiB total UTF-8 bytes"
+            } else {
+                changed = !cfg_overlay_maps_equal(b_sl[0u64].mod_cfg.server_overlay, next)
+                if changed {
+                    b_sl[0u64].mod_cfg.server_overlay = move next
+                }
+            }
+        }
+    }
+    if err_rc != 0i32 {
+        core.last_error = err_msg.clone()
+        let _d: bool = rt_emit_diag(core, DIAG_SEV_WARN, DIAG_NO_MOD_SLOT, "CFG_OVERLAY_REJECTED", err_msg)
+        return err_rc
+    }
+    if changed {
+        rt_cfg_bump_generation(mut core)
+        if fire_reload && core.initialized && !core.pack_swap_staging {
+            rt_dispatch_config_reload_with(mut core)
+        }
+    }
+    applied.to_i32()
+}
+
+/// Handles `marrow.ctl.cfg.server_apply` using the live dynamic loader.
+priv fn rt_cfg_server_apply(mut core: RuntimeCore, payload: [u8]) -> i32 needs { sys.SysC, RtC } {
+    provide { LiveLoaderDyn } {
+        rt_cfg_server_apply_with(mut core, payload)
+    }
+}
+
+/// Flushes remote-scoped `.bcfg` edits, clears `server_overlay` and remote-session config state,
+/// optionally reloads local `.bcfg` files, bumps `HF_CFG_GENERATION`, and fires one
+/// `HOOK_CONFIG_RELOAD` when active and changed.
+///
+/// Accepts an empty payload (reloads local `.bcfg` for previously remote server mods when not
+/// staging), `"reload"` / `"reload=1"` (reloads all local `.bcfg`), or `"reload=0"` (skips reload).
+priv fn rt_cfg_server_clear_with(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, LoaderDyn } {
+    let reload_mode: u8 = 1u8 // 0 = skip, 1 = cleared server mods, 2 = all local
+    if payload.len() > 0u64 {
+        let .Some(txt) = ctl_decode_utf8(payload) else {
+            return CTL_ERR_INVALID
+        }
+        if txt == "reload=0" {
+            reload_mode = 0u8
+        } else if txt == "reload=1" || txt == "reload" {
+            reload_mode = 2u8
+        } else {
+            return CTL_ERR_INVALID
+        }
+    }
+    let bh: u64 = bridge_handle()
+    let had_change: bool = false
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let _flushed: u32 = flush_mod_configs(core.game_dir, mut b_sl[0u64])
+        let prev_ids: Vec<str> = Vec.with_capacity<str>(b_sl[0u64].mod_cfg.server_mod_ids.len())
+        let items: [str] = b_sl[0u64].mod_cfg.server_mod_ids.items_view()
+        let ii: u64 = 0u64
+        while ii < items.len() {
+            prev_ids.push(items[ii].clone())
+            ii += 1u64
+        }
+        if b_sl[0u64].mod_cfg.server_overlay.len() > 0u64 {
+            had_change = true
+        }
+        if b_sl[0u64].mod_cfg.remote_session && prev_ids.len() > 0u64 {
+            let bi: u64 = 0u64
+            while bi < b_sl[0u64].mod_cfg.buckets.len() {
+                if b_sl[0u64].mod_cfg.server_mod_ids.contains(b_sl[0u64].mod_cfg.buckets[bi].mod_id) {
+                    cfg_remove_bucket_keys_from_config(mut b_sl[0u64], bi)
+                    let _: Option<ModCfgBucket> = try {
+                        .Some(b_sl[0u64].mod_cfg.buckets.swap_remove(bi)?)
+                    } catch {
+                        std.NotFound { .. } => .None,
+                    }
+                    had_change = true
+                } else {
+                    bi += 1u64
+                }
+            }
+            cfg_recompute_any_dirty(mut b_sl[0u64].mod_cfg)
+        }
+        b_sl[0u64].mod_cfg.server_overlay.clear()
+        b_sl[0u64].mod_cfg.server_mod_ids.clear()
+        b_sl[0u64].mod_cfg.remote_session = false
+        b_sl[0u64].mod_cfg.remote_cfg_dir = ""
+        if !core.pack_swap_staging && core.game_dir.len() > 0u64 {
+            if reload_mode == 2u8 {
+                let n: u32 = load_all_mod_configs(core.game_dir, mut b_sl[0u64])
+                if n > 0u32 {
+                    had_change = true
+                }
+            } else if reload_mode == 1u8 {
+                prev_ids.sort()
+                let ri: u64 = 0u64
+                while ri < prev_ids.len() {
+                    let n: u32 = load_mod_bcfg(core.game_dir, prev_ids[ri], mut b_sl[0u64])
+                    if n > 0u32 {
+                        had_change = true
+                    }
+                    ri += 1u64
+                }
+            }
+        }
+    }
+    rt_cfg_bump_generation(mut core)
+    if had_change && core.initialized && !core.pack_swap_staging {
+        rt_dispatch_config_reload_with(mut core)
+    }
+    CTL_OK
+}
+
+/// Handles `marrow.ctl.cfg.server_clear` using the live dynamic loader.
+priv fn rt_cfg_server_clear(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs } {
+    provide { LiveLoaderDyn } {
+        rt_cfg_server_clear_with(mut core, payload)
+    }
+}
+
+/// Re-reads all valid `<game_dir>/config/<mod_id>.bcfg` files from disk, replacing previously
+/// loaded local mod-config entries (preserving `host_overrides` and skipping remote-session
+/// `server_mod_ids`), bumps `HF_CFG_GENERATION`, and fires `HOOK_CONFIG_RELOAD` once.
+priv fn rt_cfg_reload_local_with(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, LoaderDyn } {
+    if payload.len() > 0u64 {
+        return CTL_ERR_INVALID
+    }
+    if core.game_dir.len() == 0u64 {
+        return 0i32
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return 0i32
+    }
+    let cfg_dir: str = path_join(core.game_dir, "config")
+    let stems: Vec<str> = Vec.new<str>()
+    let dir_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(cfg_dir)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+    let di: u64 = 0u64
+    while di < dir_entries.len() {
+        if dir_entries[di].kind == std.sys.FileKind.File {
+            let name: str = dir_entries[di].name.clone()
+            if name.len() > 5u64 && name.ends_with(".bcfg") {
+                let stem: str = name[0u64..name.len() - 5u64].clone()
+                if is_valid_mod_cfg_id(stem) {
+                    stems.push(move stem)
+                }
+            }
+        }
+        di += 1u64
+    }
+    stems.sort()
+
+    let reloaded_files: u32 = 0u32
+    let removed_any: bool = false
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        // Drop previously loaded local buckets so deleted keys/files disappear cleanly.
+        let bi: u64 = 0u64
+        while bi < b_sl[0u64].mod_cfg.buckets.len() {
+            let is_remote_mod: bool = b_sl[0u64].mod_cfg.remote_session
+                && b_sl[0u64].mod_cfg.server_mod_ids.contains(b_sl[0u64].mod_cfg.buckets[bi].mod_id)
+            if !is_remote_mod {
+                cfg_remove_bucket_keys_from_config(mut b_sl[0u64], bi)
+                let _: Option<ModCfgBucket> = try {
+                    .Some(b_sl[0u64].mod_cfg.buckets.swap_remove(bi)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                removed_any = true
+            } else {
+                bi += 1u64
+            }
+        }
+        cfg_recompute_any_dirty(mut b_sl[0u64].mod_cfg)
+        let si: u64 = 0u64
+        while si < stems.len() {
+            let mid: str = stems[si].clone()
+            let is_remote_mod: bool = b_sl[0u64].mod_cfg.remote_session
+                && b_sl[0u64].mod_cfg.server_mod_ids.contains(mid)
+            if !is_remote_mod {
+                let _entries: u32 = load_mod_bcfg(core.game_dir, mid, mut b_sl[0u64])
+                if mod_cfg_find_bucket(b_sl[0u64].mod_cfg, mid) is .Some(idx) {
+                    if b_sl[0u64].mod_cfg.buckets[idx].loaded {
+                        reloaded_files += 1u32
+                    }
+                }
+            }
+            si += 1u64
+        }
+    }
+    if reloaded_files > 0u32 || removed_any {
+        rt_cfg_bump_generation(mut core)
+        if core.initialized && !core.pack_swap_staging {
+            rt_dispatch_config_reload_with(mut core)
+        }
+    }
+    reloaded_files.to_i32()
+}
+
+/// Handles `marrow.ctl.cfg.reload_local` using the live dynamic loader.
+priv fn rt_cfg_reload_local(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs } {
+    provide { LiveLoaderDyn } {
+        rt_cfg_reload_local_with(mut core, payload)
+    }
+}

@@ -1048,6 +1048,8 @@ pub struct HostBridge {
     pub port_telem_handle: u64
     /// `true` when mid-world `APPEND_ONLY` `MCNT` definition IDs are active in `SLOT_PACK_SWAP`.
     pub def_id_append_mode: bool
+    /// Cached `SLOT_PACK_SWAP` box handle used by pure `rt_bridge_*` `AppendDefTable` lookups (`0` when inactive).
+    pub pack_swap_handle: u64
     /// Headless-only fault-injection bitmask (`FUZZ_FAULT_*`; `0` when disabled).
     pub fuzz_fault_mask: u8
     /// Number of matching operations allowed to succeed before injecting a fault.
@@ -1668,6 +1670,7 @@ pub fn HostBridge.new() -> HostBridge {
         port_telem_enabled: false,
         port_telem_handle: 0u64,
         def_id_append_mode: false,
+        pack_swap_handle: 0u64,
         fuzz_fault_mask: 0u8,
         fuzz_fault_skip: 0u16,
         fuzz_fault_count: 0u16,
@@ -5042,6 +5045,9 @@ priv fn rt_bridge_find_def_id(b: HostBridge, table_idx: u8, id_hash: u64) -> Opt
     if t >= content.TABLE_COUNT {
         return .None
     }
+    if b.def_id_append_mode {
+        return rt_append_def_find(b.pack_swap_handle, t, id_hash)
+    }
     if b.extra_content_packs.len() == 0u64 {
         return content.find_index(b.sim.content_pack.view_of(), t, id_hash)
     }
@@ -5073,6 +5079,9 @@ priv fn rt_bridge_canonical_hash(b: HostBridge, table_idx: u8, def_id: u32) -> O
     let t: u64 = table_idx.to_u64()
     if t >= content.TABLE_COUNT {
         return .None
+    }
+    if b.def_id_append_mode {
+        return rt_append_def_hash(b.pack_swap_handle, t, def_id)
     }
     if b.extra_content_packs.len() == 0u64 {
         return svc_mcnt_id_hash(b.sim.content_pack.view_of(), table_idx, def_id)
@@ -5111,6 +5120,9 @@ priv fn rt_bridge_canonical_hash(b: HostBridge, table_idx: u8, def_id: u32) -> O
 priv fn rt_bridge_table_count(b: HostBridge, table: u64) -> u32 {
     if table >= content.TABLE_COUNT {
         return 0u32
+    }
+    if b.def_id_append_mode {
+        return rt_append_def_count(b.pack_swap_handle, table)
     }
     if b.extra_content_packs.len() == 0u64 {
         return content.count_of(b.sim.content_pack.view_of(), table)
@@ -5165,7 +5177,9 @@ pub fn sync_bridge_content_pack(mut b: HostBridge) needs { sys.SysC } {
     b.sim.content_pack = Vec.new<u8>()
     b.extra_content_packs.clear()
     b.clot_mtag_tables.clear()
-    b.block_hash_by_def_id.clear()
+    if !b.def_id_append_mode {
+        b.block_hash_by_def_id.clear()
+    }
     b.merged_def_hashes.clear()
     b.merged_def_hashes_extras = 0u64
     b.merged_def_hashes_synced = false
@@ -5240,9 +5254,11 @@ pub fn sync_bridge_content_pack(mut b: HostBridge) needs { sys.SysC } {
     b.merged_def_hashes_only_mcnt = only_mcnt
     b.merged_def_hashes_synced = true
     if valid_mcnt >= 2u32 {
-        b.block_hash_by_def_id = merged[content.TBL_BLOCK].clone()
+        if !b.def_id_append_mode {
+            b.block_hash_by_def_id = merged[content.TBL_BLOCK].clone()
+        }
         b.merged_def_hashes = move merged
-    } else if valid_mcnt == 1u32 {
+    } else if valid_mcnt == 1u32 && !b.def_id_append_mode {
         let blk_hashes: Vec<u64> = rt_collect_single_pack_block_hashes(rt_bridge_single_mcnt_slice(b, only_mcnt))
         b.block_hash_by_def_id = move blk_hashes
     }
@@ -8997,7 +9013,7 @@ priv fn mod_cfg_read_doc(path: str) -> Option<bcfg.BcfgDoc> needs { std.sys.Fs }
 /// in-session `Save.cfg_set` writes already recorded for `mod_id`. Returns the number of entries
 /// loaded into `b.mod_cfg`.
 pub fn load_mod_bcfg(game_dir: str, mod_id: str, mut b: HostBridge) -> u32 needs { std.sys.Fs } {
-    let .Some(path) = mod_bcfg_path(game_dir, mod_id) else {
+    let .Some((_dir, path)) = rt_cfg_effective_bcfg_dir_and_path(game_dir, b.mod_cfg, mod_id) else {
         return 0u32
     }
     if mod_cfg_find_bucket(b.mod_cfg, mod_id) is .Some(existing) {
@@ -9044,37 +9060,36 @@ pub fn load_mod_bcfg(game_dir: str, mod_id: str, mut b: HostBridge) -> u32 needs
 /// Loads every valid `<game_dir>/config/<mod_id>.bcfg` regular file (excluding `marrow.bcfg`)
 /// in sorted order into `b`, skipping mods already loaded this session.
 pub fn load_all_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sys.Fs } {
-    if game_dir.len() == 0u64 {
-        return 0u32
-    }
-    let cfg_dir: str = path_join(game_dir, "config")
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(cfg_dir)?
-    } catch {
-        std.sys.IoError { .. } => return 0u32,
-    }
-    let stems: Vec<str> = Vec.new<str>()
-    let i: u64 = 0u64
-    while i < entries.len() {
-        if entries[i].kind == std.sys.FileKind.File {
-            let name: str = entries[i].name.clone()
-            if name.len() > 5u64 && name.ends_with(".bcfg") {
-                let stem: str = name[0u64..name.len() - 5u64].clone()
-                if is_valid_mod_cfg_id(stem) {
-                    stems.push(move stem)
+    let total: u32 = 0u32
+    if game_dir.len() > 0u64 {
+        let cfg_dir: str = path_join(game_dir, "config")
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(cfg_dir)?
+        } catch {
+            std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+        }
+        let stems: Vec<str> = Vec.new<str>()
+        let i: u64 = 0u64
+        while i < entries.len() {
+            if entries[i].kind == std.sys.FileKind.File {
+                let name: str = entries[i].name.clone()
+                if name.len() > 5u64 && name.ends_with(".bcfg") {
+                    let stem: str = name[0u64..name.len() - 5u64].clone()
+                    if is_valid_mod_cfg_id(stem) {
+                        stems.push(move stem)
+                    }
                 }
             }
+            i += 1u64
         }
-        i += 1u64
+        stems.sort()
+        let si: u64 = 0u64
+        while si < stems.len() {
+            total += load_mod_bcfg(game_dir, stems[si], mut b)
+            si += 1u64
+        }
     }
-    stems.sort()
-    let total: u32 = 0u32
-    let si: u64 = 0u64
-    while si < stems.len() {
-        total += load_mod_bcfg(game_dir, stems[si], mut b)
-        si += 1u64
-    }
-    total
+    total + rt_cfg_load_remote_server_mod_configs(game_dir, mut b)
 }
 
 priv fn mod_cfg_encode_bucket(bucket: ModCfgBucket) -> str {
@@ -9095,17 +9110,8 @@ priv fn mod_cfg_encode_bucket(bucket: ModCfgBucket) -> str {
 /// Returns the number of files written. Does nothing and touches no filesystem when `game_dir`
 /// is empty or no bucket is dirty. Buckets whose write fails with an I/O error stay dirty for retry.
 pub fn flush_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sys.Fs } {
-    if game_dir.len() == 0u64 || !b.mod_cfg.any_dirty {
-        return 0u32
-    }
-    let cfg_dir: str = path_join(game_dir, "config")
-    let dir_ok: bool = try {
-        std.sys.Fs.make_dir_all(cfg_dir)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !dir_ok {
+    let has_remote_dir: bool = b.mod_cfg.remote_session && b.mod_cfg.remote_cfg_dir.len() > 0u64
+    if !b.mod_cfg.any_dirty || (game_dir.len() == 0u64 && !has_remote_dir) {
         return 0u32
     }
     let written: u32 = 0u32
@@ -9114,7 +9120,18 @@ pub fn flush_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sy
     while i < b.mod_cfg.buckets.len() {
         if b.mod_cfg.buckets[i].dirty {
             let mod_id: str = b.mod_cfg.buckets[i].mod_id.clone()
-            if mod_bcfg_path(game_dir, mod_id) is .Some(path) {
+            if rt_cfg_effective_bcfg_dir_and_path(game_dir, b.mod_cfg, mod_id) is .Some((target_dir, path)) {
+                let dir_ok: bool = try {
+                    std.sys.Fs.make_dir_all(target_dir)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !dir_ok {
+                    still_dirty = true
+                    i += 1u64
+                    continue
+                }
                 if !b.mod_cfg.buckets[i].loaded {
                     if mod_cfg_read_doc(path) is .Some(prev_doc) {
                         let pi: u64 = 0u64

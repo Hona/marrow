@@ -1261,6 +1261,46 @@ pub fn unload_bmod_slot(mut ldr: BmodLoader, slot: u32) -> bool needs { sys.SysC
     true
 }
 
+/// Retires a dynamic `.bmod` slot through `LoaderDyn` (running `stop_module` / `BMOD_OP_SHUTDOWN`
+/// and recording any shutdown trap), clears sibling slots and C-table grants, and resets
+/// `HostBridge` slot state and `PortBus` endpoints. Never unloads the OS library (`BLD-001`).
+priv fn unload_bmod_slot_with_dyn(mut ldr: BmodLoader, slot: u32) -> bool needs { sys.SysC, RtC, LoaderDyn } {
+    let in_idx: u64 = slot.to_u64()
+    if in_idx >= ldr.slots.len() || slot >= MAX_MOD_SLOTS {
+        return false
+    }
+    let root: u32 = loader_resolve_root_slot(ldr, slot)
+    let idx: u64 = root.to_u64()
+    if idx >= ldr.slots.len() || root >= MAX_MOD_SLOTS {
+        return false
+    }
+    let raw_sibs: u32 = ldr.sibling_count[idx].to_u32()
+    let purge_n: u32 = if raw_sibs > 0u32 { raw_sibs } else { 1u32 }
+    let pi: u32 = 0u32
+    while pi < purge_n && root + pi < MAX_MOD_SLOTS {
+        job_pool_purge_slot(root + pi)
+        job_pool_unbind_slot(root + pi)
+        pi += 1u32
+    }
+    let ds: u32 = ldr.slots[idx].dyn_slot
+    if ds != NO_DYN_SLOT {
+        stop_module(root, purge_n, ds)
+        end_port_handover(root, purge_n)
+    }
+    let (_droot, cnt): (u32, u32) = deactivate_fused_siblings_c_and_loader(mut ldr, root)
+    ldr.slots[idx] = bmod_slot_empty()
+    ldr.per_slot_dispatch[idx] = false
+    if cnt == 0u32 {
+        sync_slot_c_state(root, false, false, 0u64)
+        reset_bridge_slot_state(root)
+    } else {
+        reset_bridge_slot_range(root, cnt)
+    }
+    ldr.quarantined_count = loader_recompute_quarantined_count(ldr)
+    loader_refresh_hooks(mut ldr)
+    true
+}
+
 /// Clears quarantine and trap-window state for `slot` so it may be reloaded cleanly.
 ///
 /// For per-slot fused packs, clears only `slot` while any sibling remains active or
@@ -1402,10 +1442,40 @@ pub struct BmodInstalled {
     pub state_error: str
 }
 
+/// State-transfer mode for `install_module_ex`: keep serialized/saved state from the outgoing module.
+priv const INSTALL_STATE_KEEP: u8 = 0u8
+/// State-transfer mode for `install_module_ex`: start the incoming module with empty state.
+priv const INSTALL_STATE_RESET: u8 = 1u8
+/// State-transfer mode for `install_module_ex`: feed an explicit caller-supplied snapshot (rollback).
+priv const INSTALL_STATE_OVERRIDE: u8 = 2u8
+
+/// Extended outcome of `install_module_ex`, including the outgoing module's pre-upgrade snapshot.
+priv struct BmodInstallOutcome {
+    priv installed: BmodInstalled
+    priv pre_upgrade_state: Vec<u8>
+    priv has_pre_upgrade_state: bool
+}
+
+/// Returns `true` when `fourcc` is any embedded `.bmod` subtable tag (`BMOD`/`BWIN`/`BMAC`/`BLNX`).
+@budget(max_heap_allocs: 0)
+priv fn loader_is_bmod_fourcc(fourcc: u32) -> bool {
+    fourcc == FOURCC_BMOD
+        || fourcc == FOURCC_BWIN
+        || fourcc == FOURCC_BMAC
+        || fourcc == FOURCC_BLNX
+}
+
+/// Returns `true` when `err` came specifically from `BMOD_OP_DESERIALIZE` rejecting saved state.
+@budget(max_heap_allocs: 0)
+priv fn loader_is_deserialize_err(err: BmodLoadError) -> bool {
+    err.code == LOADER_ERR_INIT && err.msg.starts_with("bmod BMOD_OP_DESERIALIZE failed")
+}
+
 /// A module that is loaded and checked, but not bound to a mod slot yet.
 priv struct StagedModule {
     priv dyn_slot: u32
     priv hooks_mask: u64
+    priv caps_required: u64
     priv granted: u64
     priv mod_id_hash: u64
     priv vtable: [u8; 200]
@@ -1690,6 +1760,7 @@ priv fn check_staged_module(
     .Ok(StagedModule {
         dyn_slot: dyn_slot,
         hooks_mask: hdr.hooks_mask,
+        caps_required: hdr.caps_required,
         granted: granted,
         mod_id_hash: hdr.mod_id_hash,
         vtable: built.1,
@@ -1884,6 +1955,12 @@ priv fn start_module(
         return .Err(BmodLoadError { code: LOADER_ERR_INIT, msg: move msg })
     }
     if state.len() > 0u64 {
+        if state.len() > RtC.mrt_scratch_cap() {
+            return .Err(BmodLoadError {
+                code: LOADER_ERR_INIT,
+                msg: "bmod BMOD_OP_DESERIALIZE failed on ${state.len()} bytes of saved state: exceeds scratch capacity",
+            })
+        }
         sys.SysC.msys_mem_write(RtC.mrt_scratch_addr(), state)
         let rc: i64 = LoaderDyn.call(
             dyn_slot,
@@ -2034,7 +2111,8 @@ priv fn rehearse_module(
         loader_refresh_hooks(mut ldr)
     } else {
         let old_granted: u64 = ldr.slots[slot.to_u64()].granted_caps
-        let _same_run: Result<(), BmodLoadError> = bind_module(mut ldr, slot, mods, old_granted, old_vtable)
+        let old_mods: Vec<FusedSiblingEntry> = clone_fused_entries(ldr.slots[slot.to_u64()].mods.view_of())
+        let _same_run: Result<(), BmodLoadError> = bind_module(mut ldr, slot, old_mods.view_of(), old_granted, old_vtable)
         let rj: u32 = 0u32
         while rj.to_u64() < snap_jobs.len() {
             let s: u32 = slot + rj
@@ -2144,6 +2222,38 @@ priv fn install_module(
     mc_code: u32,
     mods: [FusedSiblingEntry],
 ) -> Result<BmodInstalled, BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
+    let empty_override: [u8; 0] = []
+    match install_module_ex(
+        mut ldr,
+        slot,
+        path,
+        frame_addr,
+        allowed_caps,
+        host_caps_mask,
+        mc_code,
+        mods,
+        false,
+        INSTALL_STATE_KEEP,
+        empty_override,
+    ) {
+        .Ok { value } => .Ok(move value.installed),
+        .Err { error } => .Err(move error),
+    }
+}
+
+priv fn install_module_ex(
+    mut ldr: BmodLoader,
+    slot: u32,
+    path: str,
+    frame_addr: u64,
+    allowed_caps: u64,
+    host_caps_mask: u64,
+    mc_code: u32,
+    mods: [FusedSiblingEntry],
+    update_manifest: bool,
+    state_mode: u8,
+    override_state: [u8],
+) -> Result<BmodInstallOutcome, BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
     if slot >= MAX_MOD_SLOTS || slot.to_u64() >= ldr.slots.len() || !loader_path_ok(path) {
         return .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "load_bmod_file: invalid slot or path" })
     }
@@ -2199,11 +2309,14 @@ priv fn install_module(
         ldr.per_slot_dispatch[idx] = false
         ldr.slots[idx].path = path.clone()
         ldr.slots[idx].mods = clone_fused_entries(mods)
-        ldr.slots[idx].pack_caps = fused_entries_svc_mask(mods) & allowed_caps & host_caps_mask
+        // Keep `pack_caps` as the declared-cap policy (separate from `host_caps_mask`) so `.Both`
+        // mods declaring `.WorldWrite` on remote clients can reload cleanly while `granted` stays
+        // narrowed by `host_caps_mask`.
+        ldr.slots[idx].pack_caps = fused_entries_svc_mask(mods) & allowed_caps & abi_vtable.SVC_ALL_MASK
         if checked is .Ok(ok) {
             ldr.slots[idx].mod_id_hash = ok.mod_id_hash
             if mods.len() == 0u64 {
-                ldr.slots[idx].pack_caps = ok.granted
+                ldr.slots[idx].pack_caps = ok.caps_required & allowed_caps & abi_vtable.SVC_ALL_MASK
             }
         }
     }
@@ -2218,6 +2331,8 @@ priv fn install_module(
     let prev_saved: Vec<u8> = std.mem.take<Vec<u8>>(mut ldr.slots[idx].saved_state)
     let same_mod: bool = ldr.slots[idx].mod_id_hash == next.mod_id_hash
     let state: Vec<u8> = Vec.new<u8>()
+    let pre_upgrade_state: Vec<u8> = Vec.new<u8>()
+    let has_pre_upgrade_state: bool = false
     let state_error: str = ""
     if running {
         let empty_saved: [u8; 0] = []
@@ -2228,19 +2343,58 @@ priv fn install_module(
         }
         match move save_res {
             .Ok { value } => {
-                state = move value
+                has_pre_upgrade_state = true
+                if state_mode == INSTALL_STATE_KEEP {
+                    if update_manifest {
+                        pre_upgrade_state = value.clone()
+                    }
+                    state = move value
+                } else {
+                    pre_upgrade_state = move value
+                }
             },
             .Err { error } => {
-                state_error = move error
+                if state_mode == INSTALL_STATE_KEEP {
+                    state_error = move error
+                }
+                if update_manifest && same_mod && prev_saved.len() > 0u64 {
+                    pre_upgrade_state = prev_saved.clone()
+                    has_pre_upgrade_state = true
+                }
             },
+        }
+        if state_mode == INSTALL_STATE_OVERRIDE && override_state.len() > 0u64 {
+            let ov: Vec<u8> = Vec.with_capacity<u8>(override_state.len())
+            let oi: u64 = 0u64
+            while oi < override_state.len() {
+                ov.push(override_state[oi])
+                oi += 1u64
+            }
+            state = move ov
         }
         if rehearse_module(mut ldr, slot, run_len, mods, next, frame_addr, state.view_of()) is .Err(error) {
             ldr.slots[idx].saved_state = move prev_saved
             let _trap: str = LoaderDyn.retire_slot(next.dyn_slot)
             return .Err(move error)
         }
-    } else if same_mod {
-        state = move prev_saved
+    } else {
+        if update_manifest && same_mod && prev_saved.len() > 0u64 {
+            pre_upgrade_state = prev_saved.clone()
+            has_pre_upgrade_state = true
+        }
+        if state_mode == INSTALL_STATE_OVERRIDE {
+            if override_state.len() > 0u64 {
+                let ov: Vec<u8> = Vec.with_capacity<u8>(override_state.len())
+                let oi: u64 = 0u64
+                while oi < override_state.len() {
+                    ov.push(override_state[oi])
+                    oi += 1u64
+                }
+                state = move ov
+            }
+        } else if state_mode == INSTALL_STATE_KEEP && same_mod {
+            state = move prev_saved
+        }
     }
 
     if ldr.slots[idx].dyn_slot != NO_DYN_SLOT {
@@ -2268,6 +2422,15 @@ priv fn install_module(
         return .Err(move error)
     }
     end_port_handover(slot, run_len)
+
+    if update_manifest {
+        ldr.slots[idx].mods = clone_fused_entries(mods)
+        ldr.slots[idx].pack_caps = if mods.len() > 0u64 {
+            fused_entries_svc_mask(mods) & allowed_caps & abi_vtable.SVC_ALL_MASK
+        } else {
+            next.caps_required & allowed_caps & abi_vtable.SVC_ALL_MASK
+        }
+    }
 
     if next.per_slot_dispatch && mods.len() > 0u64 {
         ldr.per_slot_dispatch[idx] = true
@@ -2321,7 +2484,11 @@ priv fn install_module(
     ldr.slots[idx].saved_state = move state
     ldr.quarantined_count = loader_recompute_quarantined_count(ldr)
     loader_refresh_hooks(mut ldr)
-    .Ok(BmodInstalled { state_bytes: state_bytes, state_error: move state_error })
+    .Ok(BmodInstallOutcome {
+        installed: BmodInstalled { state_bytes: state_bytes, state_error: move state_error },
+        pre_upgrade_state: move pre_upgrade_state,
+        has_pre_upgrade_state: has_pre_upgrade_state,
+    })
 }
 
 priv fn load_bmod_file_into_with_dyn(
@@ -2617,6 +2784,43 @@ pub fn loader_shutdown_all(mut ldr: BmodLoader) needs { sys.SysC, RtC } {
     let i: u64 = 0u64
     while i < n {
         sys.SysC.msys_dyn_retire_slot_wait(ldr.slots[i].dyn_slot, wait_ms, mut trap_buf)
+        ldr.slots[i] = bmod_slot_empty()
+        i += 1u64
+    }
+    ldr.active_hooks_mask = 0u64
+    ldr.quarantined_count = 0u32
+    ldr.hook_sub_offsets.clear()
+    ldr.hook_sub_slots.clear()
+    ldr.hook_subs_mask = 0u64
+    ldr.hook_subs_quarantined = 0u32
+    ldr.hook_subs_valid = true
+    ldr.hook_subs_gen = std.u64.saturating_add(ldr.hook_subs_gen, 1u64)
+    ldr.sibling_count = [0u16; 256]
+    ldr.parent_slot = [0u16; 256]
+    ldr.per_slot_dispatch = [false; 256]
+    RtC.mrt_slot_caps_reset_all()
+    reset_all_bridge_slot_states()
+}
+
+/// Retires every active dynamic `.bmod` slot through `LoaderDyn` (leaving mapped OS libraries
+/// loaded per `BLD-001`) and resets the 256-slot loader table and bridge slot states.
+priv fn loader_shutdown_all_with_dyn(mut ldr: BmodLoader) needs { sys.SysC, RtC, LoaderDyn } {
+    let n: u64 = ldr.slots.len()
+    let has_jp: bool = job_pool_handle() != 0u64
+    if has_jp {
+        let pi: u64 = 0u64
+        while pi < n && pi < MAX_MOD_SLOTS.to_u64() {
+            job_pool_purge_slot(pi.to_u32())
+            job_pool_unbind_slot(pi.to_u32())
+            pi += 1u64
+        }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let ds: u32 = ldr.slots[i].dyn_slot
+        if ds != NO_DYN_SLOT {
+            let _trap: str = LoaderDyn.retire_slot(ds)
+        }
         ldr.slots[i] = bmod_slot_empty()
         i += 1u64
     }
@@ -3168,6 +3372,63 @@ priv fn extract_and_load_clot_bmod_with_dyn(
     )
 }
 
+/// Extracts the embedded `.bmod` and `SECT_MOD_TABLE` from a staged `.clot` mapping and installs
+/// it into an existing (or freshly chosen) `target_slot`, updating `mods`, `pack_caps`, and
+/// `hooks_mask` from the new `SECT_MOD_TABLE` only after rehearsal and `BMOD_OP_INIT` succeed.
+priv fn reload_clot_into_slot_with_dyn(
+    mut ldr: BmodLoader,
+    target_slot: u32,
+    clot_slot: u32,
+    clot_addr: u64,
+    clot_len: u64,
+    clot_gen: u64,
+    cache_dir: str,
+    frame_addr: u64,
+    allowed_caps: u64,
+    host_caps_mask: u64,
+    mc_code: u32,
+    state_mode: u8,
+    override_state: [u8],
+) -> Result<BmodInstallOutcome, BmodLoadError> needs { sys.SysC, std.sys.Fs, RtC, LoaderDyn } {
+    if clot_slot >= MAX_MMAP_SLOTS || cache_dir.len() == 0u64 || clot_addr == 0u64 || clot_len < CLOT_HEADER_AND_DIR {
+        return .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "reload_clot_into_slot: invalid staged .clot or cache_dir" })
+    }
+    if clot_gen != 0u64 && sys.SysC.msys_mmap_gen(clot_slot) != clot_gen {
+        return .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "reload_clot_into_slot: staged .clot generation is stale" })
+    }
+    let .Some(cached_path) = extract_clot_bmod_from_region(clot_addr, clot_len, clot_slot, cache_dir) else {
+        return .Err(BmodLoadError { code: LOADER_ERR_NOT_FOUND, msg: "reload_clot_into_slot: failed to extract embedded .bmod" })
+    }
+    let .Some(mod_n) = count_clot_mod_entries(clot_slot, clot_addr, clot_len, clot_gen) else {
+        return .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "reload_clot_into_slot: invalid or oversized SECT_MOD_TABLE" })
+    }
+    let siblings: Vec<FusedSiblingEntry> = if mod_n > 0u32 {
+        read_fused_siblings_from_clot_slot(clot_slot, clot_addr, clot_len, clot_gen)
+    } else {
+        Vec.new<FusedSiblingEntry>()
+    }
+    if mod_n > 0u32 && siblings.len() != mod_n.to_u64() {
+        return .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "reload_clot_into_slot: failed to read SECT_MOD_TABLE entries" })
+    }
+    let res: Result<BmodInstallOutcome, BmodLoadError> = install_module_ex(
+        mut ldr,
+        target_slot,
+        cached_path,
+        frame_addr,
+        allowed_caps,
+        host_caps_mask,
+        mc_code,
+        siblings.view_of(),
+        true,
+        state_mode,
+        override_state,
+    )
+    if res is .Err(e) {
+        ldr.last_error = e.msg.clone()
+    }
+    res
+}
+
 // Merge-wave note (packages/runtime/lib.blood, untouched here):
 // In rt_init (around line 3436) and try_load_clot_bmod_post_init (around line 879), swap
 // `loader_find_free_slot(core.loader)` for `loader_find_free_slot_run(core.loader, b, run_len)`
@@ -3450,6 +3711,29 @@ priv fn svc_config_find_idx(cfg: Map<str, str>, key_raw: [u8]) -> Option<u64> {
     }
 }
 
+// Replies with `server_overlay` -> `b.config` -> miss without allocating.
+@budget(max_heap_allocs: 0)
+priv fn svc_reply_cfg_with_overlay(
+    b: HostBridge,
+    key_raw: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if b.mod_cfg.server_overlay.len() > 0u64 {
+        if svc_config_find_idx(b.mod_cfg.server_overlay, key_raw) is .Some(oidx) {
+            let ovals: [str] = b.mod_cfg.server_overlay.values_view()
+            return svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, ovals[oidx])
+        }
+    }
+    match svc_config_find_idx(b.config, key_raw) {
+        .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+        .Some(idx) => {
+            let vals: [str] = b.config.values_view()
+            svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, vals[idx])
+        },
+    }
+}
+
 // Dispatches `OP_CORE_CFG_GET_STR` without copying key, fallback, value, or reply.
 @budget(max_heap_allocs: 0)
 priv fn svc_dispatch_cfg_get(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
@@ -3462,13 +3746,7 @@ priv fn svc_dispatch_cfg_get(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32
     let key_raw: [u8] = in_bytes[key_start..key_end]
     let b_bx15: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl15: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx15)
-    let rc: i32 = match svc_config_find_idx(b_sl15[0u64].config, key_raw) {
-        .None => svc_reply_u8(out_ptr, out_cap, 0u8),
-        .Some(idx) => {
-            let vals: [str] = b_sl15[0u64].config.values_view()
-            svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, vals[idx])
-        },
-    }
+    let rc: i32 = svc_reply_cfg_with_overlay(b_sl15[0u64], key_raw, out_ptr, out_cap)
     rt_box_put<HostBridge>(bh, move b_bx15)
     rc
 }
@@ -3511,27 +3789,33 @@ priv fn svc_write_scoped_cfg_bytes(mut dst: [u8], mod_raw: [u8], key_raw: [u8]) 
     }
 }
 
-priv fn svc_config_find_scoped_idx(cfg: Map<str, str>, mod_raw: [u8], key_raw: [u8]) -> Option<u64> {
+priv fn svc_reply_scoped_cfg_with_overlay(
+    b: HostBridge,
+    mod_raw: [u8],
+    key_raw: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
     if mod_raw.len() == 0u64
         || rt_is_shared_ephemeral_ui_cfg_key_bytes(key_raw)
         || rtw_cfg_key_has_mod_prefix(mod_raw, key_raw)
     {
-        return svc_config_find_idx(cfg, key_raw)
+        return svc_reply_cfg_with_overlay(b, key_raw, out_ptr, out_cap)
     }
     let mlen: u64 = mod_raw.len()
     let klen: u64 = key_raw.len()
     if mlen > std.u64.MAX - 1u64 || klen > std.u64.MAX - 1u64 - mlen {
-        return .None
+        return svc_reply_u8(out_ptr, out_cap, 0u8)
     }
     let total: u64 = mlen + 1u64 + klen
     if total <= 256u64 {
         let buf: [u8; 256] = [0u8; 256]
         svc_write_scoped_cfg_bytes(mut buf, mod_raw, key_raw)
-        return svc_config_find_idx(cfg, buf[0u64..total])
+        return svc_reply_cfg_with_overlay(b, buf[0u64..total], out_ptr, out_cap)
     }
     let heap: Vec<u8> = Vec.filled<u8>(total, 0u8)
     svc_write_scoped_cfg_bytes(mut heap.view_of_mut(), mod_raw, key_raw)
-    svc_config_find_idx(cfg, heap.view_of())
+    svc_reply_cfg_with_overlay(b, heap.view_of(), out_ptr, out_cap)
 }
 
 // Dispatches `OP_SAVE_CFG_GET` scoped to `mod_slot`'s mod ID (zero-alloc up to 256 B scoped keys).
@@ -3552,24 +3836,17 @@ priv fn svc_dispatch_save_cfg_get(
     let b_bx16: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl16: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx16)
     let (owner_kind, owner_idx): (u8, u64) = svc_resolve_cfg_owner(b_sl16[0u64], mod_slot)
-    let found: Option<u64> = if owner_kind == SVC_CFG_OWNER_SLOT_ID {
+    let rc: i32 = if owner_kind == SVC_CFG_OWNER_SLOT_ID {
         let mraw: [u8] = b_sl16[0u64].mod_ids[owner_idx]
-        svc_config_find_scoped_idx(b_sl16[0u64].config, mraw, key_raw)
+        svc_reply_scoped_cfg_with_overlay(b_sl16[0u64], mraw, key_raw, out_ptr, out_cap)
     } else if owner_kind == SVC_CFG_OWNER_META_ID {
         let mraw: [u8] = b_sl16[0u64].mods[owner_idx].id
-        svc_config_find_scoped_idx(b_sl16[0u64].config, mraw, key_raw)
+        svc_reply_scoped_cfg_with_overlay(b_sl16[0u64], mraw, key_raw, out_ptr, out_cap)
     } else if owner_kind == SVC_CFG_OWNER_ACTIVE_ID {
         let mraw: [u8] = b_sl16[0u64].active_mod_id
-        svc_config_find_scoped_idx(b_sl16[0u64].config, mraw, key_raw)
+        svc_reply_scoped_cfg_with_overlay(b_sl16[0u64], mraw, key_raw, out_ptr, out_cap)
     } else {
-        svc_config_find_idx(b_sl16[0u64].config, key_raw)
-    }
-    let rc: i32 = match found {
-        .None => svc_reply_u8(out_ptr, out_cap, 0u8),
-        .Some(idx) => {
-            let vals: [str] = b_sl16[0u64].config.values_view()
-            svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, vals[idx])
-        },
+        svc_reply_cfg_with_overlay(b_sl16[0u64], key_raw, out_ptr, out_cap)
     }
     rt_box_put<HostBridge>(bh, move b_bx16)
     rc
