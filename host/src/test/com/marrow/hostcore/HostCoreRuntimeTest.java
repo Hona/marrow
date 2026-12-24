@@ -1460,8 +1460,8 @@ public final class HostCoreRuntimeTest {
         // 1. Host service capability masks for dedicated, remote client-only, and integrated hosts.
         checkEq(0x079DL, HostCoreRuntime.computeHostServiceCapsMask(true, false), "dedicated server excludes client-only SVC bits");
         checkEq(0x079DL, HostCoreRuntime.computeHostServiceCapsMask(true, true), "dedicated server ignores hasLocalServer");
-        checkEq(0x1EEFL, HostCoreRuntime.computeHostServiceCapsMask(false, false), "remote client excludes Admin and WorldWrite");
-        checkEq(0x1FFFL, HostCoreRuntime.computeHostServiceCapsMask(false, true), "integrated host advertises SVC_ALL_MASK");
+        checkEq(0x7EEFL, HostCoreRuntime.computeHostServiceCapsMask(false, false), "remote client excludes Admin and WorldWrite");
+        checkEq(0x7FFFL, HostCoreRuntime.computeHostServiceCapsMask(false, true), "integrated host advertises SVC_ALL_MASK");
 
         MockBackend srvBackend = new MockBackend();
         HostCoreRuntime srvRt = new HostCoreRuntime(srvBackend, tmp.resolve("i155-srv"), HostAbi.MC_26_4_1, true, false, true);
@@ -1492,6 +1492,74 @@ public final class HostCoreRuntimeTest {
             check(mirrorReg != null && actionReg != null, "redstone sideband rings allocated");
             check(srvBackend.configs.get(HostCoreRuntime.CFG_REDSTONE_MIRROR_RING) != null, "redstone mirror ring cfg published");
             check(srvBackend.configs.get(HostCoreRuntime.CFG_REDSTONE_ACTION_RING) != null, "redstone action ring cfg published");
+
+            // 2b. Audio/Mic MAU1/MAM1 sideband rings, codec, headless guard, and WAV fixture parser (#192).
+            check(!AudioBridgeCodec.canUseRealAudioDevice(true, false), "headless blocks real audio device");
+            check(!AudioBridgeCodec.canUseRealAudioDevice(false, true), "dedicated server blocks real audio device");
+            check(!AudioBridgeCodec.canUseRealAudioDevice(true, true), "headless dedicated blocks real audio device");
+            check(AudioBridgeCodec.canUseRealAudioDevice(false, false), "interactive client allows real audio device");
+            checkEq(0, Float.compare(2.0f, AudioBridgeCodec.effectiveGain(10.0f, 0.5f)), "effectiveGain clamps and scales by MASTER*VOICE");
+            checkEq(0, Float.compare(0.0f, AudioBridgeCodec.effectiveGain(Float.NaN, 1.0f)), "effectiveGain rejects NaN");
+
+            OffHeapRegion amReg = srvRt.audioMirrorRing();
+            OffHeapRegion acReg = srvRt.audioCmdRing();
+            check(amReg != null && acReg != null, "audio sideband rings allocated");
+            check(srvBackend.configs.get(HostCoreRuntime.CFG_AUDIO_MIRROR_RING) != null, "audio mirror ring cfg published");
+            check(srvBackend.configs.get(HostCoreRuntime.CFG_AUDIO_CMD_RING) != null, "audio cmd ring cfg published");
+
+            byte[] mbuf = new byte[AudioBridgeCodec.MAM1_MAX_RECORD_BYTES];
+            int plen = AudioBridgeCodec.encodeStreamProgress(mbuf, 7, 4800L);
+            checkEq(20, plen, "MAM1_OP_STREAM_PROGRESS len");
+            check(srvRt.publishAudioMirrorRecord(mbuf, 0, plen), "publish MAM1 stream progress");
+            int dlen = AudioBridgeCodec.encodeMicDevices(mbuf, java.util.List.of("Mic A", "Mic B"));
+            check(dlen > 12 && srvRt.publishAudioMirrorRecord(mbuf, 0, dlen), "publish MAM1 mic devices");
+            short[] samplePcm = new short[] { 100, -200, Short.MAX_VALUE, Short.MIN_VALUE };
+            int pcmLen = AudioBridgeCodec.encodeMicPcm(mbuf, samplePcm, 0, samplePcm.length);
+            checkEq(20, pcmLen, "MAM1_OP_MIC_PCM len");
+            check(srvRt.publishAudioMirrorRecord(mbuf, 0, pcmLen), "publish MAM1 mic pcm");
+            DualSpscRing amView = DualSpscRing.attach(amReg);
+            byte[] amOut = new byte[128];
+            checkEq(20, amView.tryPop(amOut), "pop MAM1 progress");
+            checkEq(AudioBridgeCodec.MAM1_MAGIC, AudioBridgeCodec.getLe32(amOut, 0), "MAM1 magic");
+            checkEq(7, AudioBridgeCodec.getLe32(amOut, 8), "MAM1 progress streamId");
+            checkEq(4800L, AudioBridgeCodec.getLe64(amOut, 12), "MAM1 progress playedTotal");
+            checkEq(dlen, amView.tryPop(amOut), "pop MAM1 devices");
+            checkEq(2, AudioBridgeCodec.getLe32(amOut, 8), "MAM1 device count");
+            checkEq(20, amView.tryPop(amOut), "pop MAM1 pcm");
+
+            DualSpscRing acView = DualSpscRing.attach(acReg);
+            byte[] wcmd = new byte[20];
+            AudioBridgeCodec.putLe32(wcmd, 0, AudioBridgeCodec.MAU1_MAGIC);
+            AudioBridgeCodec.putLe32(wcmd, 4, AudioBridgeCodec.MAU1_OP_STREAM_WRITE);
+            AudioBridgeCodec.putLe32(wcmd, 8, 9);
+            AudioBridgeCodec.putLe32(wcmd, 12, 2);
+            wcmd[16] = (byte) 0x00; wcmd[17] = (byte) 0x80; // -32768
+            wcmd[18] = (byte) 0xFF; wcmd[19] = (byte) 0x7F; // 32767
+            check(acView.tryPush(wcmd, 0, wcmd.length), "push MAU1 write");
+            byte[] acOut = new byte[AudioBridgeCodec.MAU1_MAX_RECORD_BYTES];
+            int gotCmd = srvRt.pollAudioCommand(acOut);
+            checkEq(20, gotCmd, "poll MAU1 write");
+            AudioBridgeCodec.Command dec = AudioBridgeCodec.decodeCommand(acOut, gotCmd);
+            check(dec != null && dec.op() == AudioBridgeCodec.MAU1_OP_STREAM_WRITE && dec.streamId() == 9, "decode MAU1 write");
+            check(dec.pcm().length == 2 && dec.pcm()[0] == Short.MIN_VALUE && dec.pcm()[1] == Short.MAX_VALUE, "decode MAU1 PCM16");
+
+            byte[] badPlace = new byte[44];
+            AudioBridgeCodec.putLe32(badPlace, 0, AudioBridgeCodec.MAU1_MAGIC);
+            AudioBridgeCodec.putLe32(badPlace, 4, AudioBridgeCodec.MAU1_OP_STREAM_PLACE);
+            AudioBridgeCodec.putLe32(badPlace, 8, 9);
+            AudioBridgeCodec.putLe64(badPlace, 12, Double.doubleToRawLongBits(Double.NaN));
+            check(AudioBridgeCodec.decodeCommand(badPlace, 44) == null, "MAU1 place rejects NaN");
+
+            // Minimal 48 kHz mono PCM16 WAV fixture roundtrip (no audio device touched).
+            Path wavPath = tmp.resolve("mic-fixture.wav");
+            ByteBuffer wav = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);
+            wav.putInt(0x4646_4952).putInt(40).putInt(0x4556_4157);
+            wav.putInt(0x2074_6D66).putInt(16).putShort((short) 1).putShort((short) 1)
+                .putInt(48_000).putInt(96_000).putShort((short) 2).putShort((short) 16);
+            wav.putInt(0x6174_6164).putInt(4).putShort((short) -1234).putShort((short) 5678);
+            Files.write(wavPath, wav.array());
+            short[] loadedWav = AudioBridgeCodec.readWavMono16At48k(wavPath);
+            check(loadedWav.length == 2 && loadedWav[0] == -1234 && loadedWav[1] == 5678, "WAV fixture decoded");
             check(srvRt.publishRedstoneSignal(-1, 10, 64, -5, 19), "publishRedstoneSignal pushes MRS1 record");
             DualSpscRing mirrorView = DualSpscRing.attach(mirrorReg);
             byte[] popped = new byte[HostCoreRuntime.REDSTONE_REC_BYTES];

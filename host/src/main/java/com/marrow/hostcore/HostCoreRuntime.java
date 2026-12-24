@@ -198,17 +198,35 @@ public final class HostCoreRuntime {
     public static final byte REDSTONE_OP_WATCH = 2;
 
     /**
+     * Native config key publishing the off-heap client audio/mic mirror ({@code MAM1})
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_AUDIO_MIRROR_RING = "marrow.audio_mirror_ring";
+
+    /** Circular data byte capacity of the off-heap client audio/mic mirror ring ({@code 256 KiB}). */
+    public static final long AUDIO_MIRROR_RING_CAPACITY = 256L * 1024L;
+
+    /**
+     * Native config key publishing the off-heap client audio/mic command ({@code MAU1})
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_AUDIO_CMD_RING = "marrow.audio_cmd_ring";
+
+    /** Circular data byte capacity of the off-heap client audio/mic command ring ({@code 512 KiB}). */
+    public static final long AUDIO_CMD_RING_CAPACITY = 512L * 1024L;
+
+    /**
      * Native config key carrying the unsigned decimal {@code abi_vtable.SVC_BIT_*} mask
      * advertised by {@code Core.host_caps_mask}.
      */
     public static final String CFG_HOST_SVC_CAPS_MASK = "marrow.host_svc_caps_mask";
 
-    /** Bitmask covering all 13 {@code abi_vtable.SVC_BIT_*} service groups ({@code 0x1FFF}). */
-    public static final long SVC_ALL_MASK = 0x1FFFL;
+    /** Bitmask covering all 15 {@code abi_vtable.SVC_BIT_*} service groups ({@code 0x7FFF}). */
+    public static final long SVC_ALL_MASK = 0x7FFFL;
 
-    /** Client-only {@code abi_vtable.SVC_BIT_*} bits ({@code Input|Ui|Gpu|InputWrite|MenuWrite}). */
+    /** Client-only {@code abi_vtable.SVC_BIT_*} bits ({@code Input|Ui|Gpu|InputWrite|MenuWrite|Audio|Mic}). */
     public static final long SVC_CLIENT_ONLY_BITS =
-        (1L << 1) | (1L << 5) | (1L << 6) | (1L << 11) | (1L << 12);
+        (1L << 1) | (1L << 5) | (1L << 6) | (1L << 11) | (1L << 12) | (1L << 13) | (1L << 14);
 
     /** Server-only {@code abi_vtable.SVC_BIT_*} bits ({@code Admin|WorldWrite}). */
     public static final long SVC_SERVER_ONLY_BITS = (1L << 4) | (1L << 8);
@@ -216,7 +234,7 @@ public final class HostCoreRuntime {
     /** {@code Core.host_caps_mask} advertised on a dedicated server ({@code 0x079D}). */
     public static final long SVC_DEDICATED_SERVER_MASK = SVC_ALL_MASK & ~SVC_CLIENT_ONLY_BITS;
 
-    /** {@code Core.host_caps_mask} advertised on a remote client-only session ({@code 0x1EEF}). */
+    /** {@code Core.host_caps_mask} advertised on a remote client-only session ({@code 0x7EEF}). */
     public static final long SVC_CLIENT_REMOTE_MASK = SVC_ALL_MASK & ~SVC_SERVER_ONLY_BITS;
 
     /** Maximum raw byte length accepted for {@link #CFG_VANILLA_TAGS_MTAG_HEX} before hex encoding. */
@@ -637,6 +655,10 @@ public final class HostCoreRuntime {
         new SidebandRing(CFG_REDSTONE_MIRROR_RING, "REDSTONE_MIRROR", REDSTONE_MIRROR_RING_CAPACITY);
     private final SidebandRing redstoneAction =
         new SidebandRing(CFG_REDSTONE_ACTION_RING, "REDSTONE_ACTION", REDSTONE_ACTION_RING_CAPACITY);
+    private final SidebandRing audioMirror =
+        new SidebandRing(CFG_AUDIO_MIRROR_RING, "AUDIO_MIRROR", AUDIO_MIRROR_RING_CAPACITY);
+    private final SidebandRing audioCmd =
+        new SidebandRing(CFG_AUDIO_CMD_RING, "AUDIO_CMD", AUDIO_CMD_RING_CAPACITY);
     private final ConcurrentHashMap<RedstonePos, Integer> emittedRedstone =
         new ConcurrentHashMap<RedstonePos, Integer>();
     private volatile long publishedHostSvcCapsMask = -1L;
@@ -1470,6 +1492,10 @@ public final class HostCoreRuntime {
             if (rmRb > 0) { reboundAny = true; } else if (rmRb < 0) { allNonZero = false; }
             int raRb = redstoneAction.rebindIfZeroLocked();
             if (raRb > 0) { reboundAny = true; } else if (raRb < 0) { allNonZero = false; }
+            int amRb = audioMirror.rebindIfZeroLocked();
+            if (amRb > 0) { reboundAny = true; } else if (amRb < 0) { allNonZero = false; }
+            int acRb = audioCmd.rebindIfZeroLocked();
+            if (acRb > 0) { reboundAny = true; } else if (acRb < 0) { allNonZero = false; }
         }
 
         synchronized (chunkIngestLock) {
@@ -1524,6 +1550,12 @@ public final class HostCoreRuntime {
         }
         if (initialized && redstoneAction.isAllocated()) {
             redstoneAction.publishIfNeeded();
+        }
+        if (initialized && audioMirror.isAllocated()) {
+            audioMirror.publishIfNeeded();
+        }
+        if (initialized && audioCmd.isAllocated()) {
+            audioCmd.publishIfNeeded();
         }
     }
 
@@ -1745,6 +1777,12 @@ public final class HostCoreRuntime {
         }
         if (redstoneAction.isAllocated()) {
             redstoneAction.publishIfNeeded();
+        }
+        if (audioMirror.isAllocated()) {
+            audioMirror.publishIfNeeded();
+        }
+        if (audioCmd.isAllocated()) {
+            audioCmd.publishIfNeeded();
         }
         if (!hasContentDefs) {
             contentLoaded = false;
@@ -3648,6 +3686,12 @@ public final class HostCoreRuntime {
             if (redstoneAction.isAllocated()) {
                 redstoneAction.publishIfNeeded();
             }
+            if (audioMirror.isAllocated()) {
+                audioMirror.publishIfNeeded();
+            }
+            if (audioCmd.isAllocated()) {
+                audioCmd.publishIfNeeded();
+            }
         }
         // Do not discard unread ChunkIngestRing records at loadLevel completion: spawn chunks
         // published during loadLevel must survive for the first tick (stale records from a prior
@@ -3840,6 +3884,8 @@ public final class HostCoreRuntime {
         menuAction.clear();
         redstoneMirror.clear();
         redstoneAction.clear();
+        audioMirror.clear();
+        audioCmd.clear();
         emittedRedstone.clear();
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
@@ -3903,6 +3949,8 @@ public final class HostCoreRuntime {
         menuAction.clearOnShutdown();
         redstoneMirror.clearOnShutdown();
         redstoneAction.clearOnShutdown();
+        audioMirror.clearOnShutdown();
+        audioCmd.clearOnShutdown();
         emittedRedstone.clear();
         publishedHostSvcCapsMask = -1L;
         clearShaderBlockStatesRegionOnShutdown();
@@ -4063,6 +4111,12 @@ public final class HostCoreRuntime {
         }
         if (redstoneAction.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             redstoneAction.publishIfNeeded();
+        }
+        if (audioMirror.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            audioMirror.publishIfNeeded();
+        }
+        if (audioCmd.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            audioCmd.publishIfNeeded();
         }
         if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
             worldGbufferDispatchedThisFrame = true;
@@ -6964,8 +7018,8 @@ public final class HostCoreRuntime {
     /**
      * Returns the {@code abi_vtable.SVC_BIT_*} mask supported for a host side and local-server
      * availability: dedicated servers exclude client-only services ({@code 0x079D}), remote
-     * client-only sessions exclude server-only services ({@code 0x1EEF}), and integrated hosts
-     * advertise {@link #SVC_ALL_MASK} ({@code 0x1FFF}).
+     * client-only sessions exclude server-only services ({@code 0x7EEF}), and integrated hosts
+     * advertise {@link #SVC_ALL_MASK} ({@code 0x7FFF}).
      */
     public static long computeHostServiceCapsMask(boolean dedicatedServer, boolean hasLocalServer) {
         if (dedicatedServer) {
@@ -7068,6 +7122,58 @@ public final class HostCoreRuntime {
      */
     public int pollRedstoneAction(byte[] dst) {
         return redstoneAction.poll(dst);
+    }
+
+    /**
+     * Returns the off-heap client audio/mic mirror ({@code MAM1}) {@link DualSpscRing}
+     * backing region, lazily allocating it, or {@code null} after shutdown.
+     */
+    public OffHeapRegion audioMirrorRing() {
+        DualSpscRing ring = audioMirror.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            audioMirror.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of the audio mirror ring, or {@code 0L} when unallocated. */
+    public long audioMirrorRingAddress() {
+        return audioMirror.address();
+    }
+
+    /** Pushes one raw {@code MAM1} mirror record into {@value #CFG_AUDIO_MIRROR_RING}. */
+    public boolean publishAudioMirrorRecord(byte[] buf, int off, int len) {
+        return audioMirror.push(buf, off, len);
+    }
+
+    /**
+     * Returns the off-heap client audio/mic command ({@code MAU1}) {@link DualSpscRing}
+     * backing region, lazily allocating it, or {@code null} after shutdown.
+     */
+    public OffHeapRegion audioCmdRing() {
+        DualSpscRing ring = audioCmd.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            audioCmd.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of the audio command ring, or {@code 0L} when unallocated. */
+    public long audioCmdRingAddress() {
+        return audioCmd.address();
+    }
+
+    /**
+     * Pops one raw {@code MAU1} command record from {@value #CFG_AUDIO_CMD_RING} into {@code dst}
+     * (client thread only), returning the record length or {@code -1} when empty or unallocated.
+     */
+    public int pollAudioCommand(byte[] dst) {
+        return audioCmd.poll(dst);
+    }
+
+    /** Discards all unread {@code MAU1} records from {@value #CFG_AUDIO_CMD_RING}. */
+    public void clearAudioCmdRing() {
+        audioCmd.clear();
     }
 
     /**

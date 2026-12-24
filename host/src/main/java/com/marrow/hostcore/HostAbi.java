@@ -260,15 +260,17 @@ public final class HostAbi {
     public static final long CAP_INPUT_WRITE = 1L << 10;
     public static final long CAP_MENU_WRITE = 1L << 11;
     public static final long CAP_SAVE = 1L << 12;
+    public static final long CAP_AUDIO = 1L << 13;
+    public static final long CAP_MIC = 1L << 14;
     public static final long CAP_FS = 1L << 16;
     public static final long CAP_NET_RAW = 1L << 17;
     public static final long CAP_PROCESS = 1L << 18;
-    /** Bitmask covering engine capabilities (0..12). */
-    public static final long CAP_ENGINE_MASK = 0x0000000000001FFFL;
+    /** Bitmask covering engine capabilities (0..14). */
+    public static final long CAP_ENGINE_MASK = 0x0000000000007FFFL;
     /** Bitmask covering privileged host capabilities (16..18). */
     public static final long CAP_HOST_MASK = 0x0000000000070000L;
     /** Bitmask covering all assigned capabilities. */
-    public static final long CAP_VALID_MASK = 0x0000000000071FFFL;
+    public static final long CAP_VALID_MASK = 0x0000000000077FFFL;
 
     // HostCapabilityMask bits (HF_HOST_CAPS_MASK)
     /** Terrain section rebuild and draw hooks are wired. */

@@ -1825,6 +1825,64 @@ pub struct SimState {
     pub rider_inputs: Vec<SimRiderInputEntry>
     /// Simulated entity poses written by `WorldWrite.entity_set_pose`.
     pub entity_poses: Vec<SimEntityPose>
+    /// Simulated client-only `Audio` and `Mic` state for `SimHost`.
+    pub audio: SimAudioState
+}
+
+/// One simulated `marrow.Audio` playback stream tracked by `SimHost`.
+pub struct SimAudioStream {
+    /// Non-zero stream handle returned by `Audio.stream_open`.
+    pub id: u32
+    /// Owning mod slot captured from `SimState.active_mod_slot`.
+    pub owner_slot: u32
+    /// Last position passed to `Audio.stream_place`.
+    pub pos: Vec3d
+    /// Last clamped linear gain (`[0.0, AUDIO_MAX_GAIN]`) passed to `Audio.stream_place`.
+    pub gain: f32
+    /// Whether `pos` is listener-relative.
+    pub relative: bool
+    /// Queued, unplayed 48 kHz mono `i16` PCM samples (bounded by `AUDIO_MAX_QUEUED_SAMPLES`).
+    pub queued: Vec<i16>
+}
+
+/// Simulated `marrow.Audio` and `marrow.Mic` state stored on `SimState`.
+pub struct SimAudioState {
+    /// Next stream handle allocated by `Audio.stream_open` (starts at `1`).
+    pub next_stream_id: u32
+    /// Currently open simulated playback streams.
+    pub streams: Vec<SimAudioStream>
+    /// Last `abi_vtable.SVC_ERR_*` recorded for an invalid `Audio` or `Mic` call (`0` when none).
+    pub last_error: i32
+    /// When `true`, `Mic.mic_open` fails with `MIC_FAILED` and `Mic.mic_device` returns `""`.
+    pub headless: bool
+    /// Current simulated microphone state (`MIC_CLOSED`, `MIC_OPENING`, `MIC_LIVE`, or `MIC_FAILED`).
+    pub mic_state: u32
+    /// Device name passed to the opening `Mic.mic_open` call.
+    pub mic_device: str
+    /// Simulated capture device names returned by `Mic.mic_device`.
+    pub mic_devices: Vec<str>
+    /// Active per-mod-slot microphone holds (`mod_slot -> read_cursor`).
+    pub mic_holders: Map<u32, u64>
+    /// Bounded circular buffer of injected 48 kHz mono `i16` microphone samples.
+    pub mic_ring: Vec<i16>
+    /// Monotonic total number of microphone samples pushed into `mic_ring`.
+    pub mic_write_pos: u64
+}
+
+/// Creates a fresh, closed `SimAudioState` with zero heap allocations.
+pub fn SimAudioState.new() -> SimAudioState {
+    SimAudioState {
+        next_stream_id: 1u32
+        streams: Vec.new<SimAudioStream>()
+        last_error: 0i32
+        headless: false
+        mic_state: MIC_CLOSED
+        mic_device: ""
+        mic_devices: Vec.new<str>()
+        mic_holders: Map.new<u32, u64>()
+        mic_ring: Vec.new<i16>()
+        mic_write_pos: 0u64
+    }
 }
 
 /// Discriminant for a queued `MenuWrite.menu_click` action in `SimMenuAction.op`.
@@ -2021,6 +2079,7 @@ pub fn SimState.new() -> SimState {
         ride_links: Vec.new<SimRideLink>()
         rider_inputs: Vec.new<SimRiderInputEntry>()
         entity_poses: Vec.new<SimEntityPose>()
+        audio: SimAudioState.new()
     }
 }
 

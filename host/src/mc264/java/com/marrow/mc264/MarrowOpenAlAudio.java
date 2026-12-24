@@ -1,0 +1,607 @@
+package com.marrow.mc264;
+
+import com.marrow.hostcore.AudioBridgeCodec;
+import com.marrow.hostcore.HostCoreRuntime;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import net.minecraft.client.Minecraft;
+import net.minecraft.sounds.SoundSource;
+import org.lwjgl.openal.AL10;
+import org.lwjgl.openal.AL11;
+import org.lwjgl.openal.ALC10;
+import org.lwjgl.openal.ALC11;
+import org.lwjgl.openal.ALUtil;
+
+/**
+ * Direct-typed OpenAL/ALC11 host bridge for client-only {@code marrow.Audio} and
+ * {@code marrow.Mic} on Minecraft 26.4.1. Zero reflection, zero extra native libraries.
+ *
+ * <p>In headless mode (or on a dedicated server), this class never calls into OpenAL or ALC11,
+ * never opens a real microphone, and never plays audio through speakers. An optional
+ * {@code -Dmarrow.mic.wav=<file>} property feeds a 48 kHz mono PCM16 WAV file in headless runs.
+ */
+final class MarrowOpenAlAudio {
+    private static final int DEVICE_POLL_INTERVAL_TICKS = 40;
+    private static final int MAX_CMDS_PER_DRAIN = 256;
+    private static final int CAPTURE_RING_SAMPLES = AudioBridgeCodec.SAMPLE_RATE;
+    private static final int CAPTURE_CHUNK_SAMPLES = 1024;
+    private static final long NANOS_PER_SECOND = 1_000_000_000L;
+
+    private static final class QueuedBuf {
+        final int alBuffer;
+        final int samples;
+
+        QueuedBuf(int alBuffer, int samples) {
+            this.alBuffer = alBuffer;
+            this.samples = samples;
+        }
+    }
+
+    private static final class StreamState {
+        final int id;
+        int alSource;
+        double x;
+        double y;
+        double z;
+        float gain = 1.0f;
+        boolean relative = true;
+        long receivedTotal;
+        long retiredTotal;
+        long lastReportedPlayed;
+        long silentLastNanos;
+        final ArrayDeque<QueuedBuf> queued = new ArrayDeque<>();
+
+        StreamState(int id) {
+            this.id = id;
+        }
+    }
+
+    private final HostCoreRuntime runtime;
+    private final HashMap<Integer, StreamState> streams = new HashMap<>();
+    private final byte[] cmdBuf = new byte[AudioBridgeCodec.MAU1_MAX_RECORD_BYTES];
+    private final byte[] mirrorBuf = new byte[AudioBridgeCodec.MAM1_MAX_RECORD_BYTES];
+    private final short[] captureScratch = new short[CAPTURE_CHUNK_SAMPLES];
+
+    private long boundAlContext;
+    private float lastVanillaVoiceVol = -1.0f;
+    private boolean hadWorld;
+    private int devicePollTicks;
+    private List<String> lastDevices = Collections.emptyList();
+    private boolean devicesPublished;
+
+    private long captureDevice;
+    private String captureDeviceLabel = "";
+    private int micState = AudioBridgeCodec.MIC_CLOSED;
+
+    private short[] wavFixture;
+    private int wavCursor;
+    private long wavLastNanos;
+    private long wavCarryNanos;
+
+    MarrowOpenAlAudio(HostCoreRuntime runtime) {
+        this.runtime = runtime;
+    }
+
+    private boolean allowRealAudio() {
+        return AudioBridgeCodec.canUseRealAudioDevice(runtime.isHeadless(), runtime.isDedicatedServer());
+    }
+
+    /**
+     * Runs on the client thread before {@code runtime.onClientTick}: ensures the sideband rings
+     * are published, detects world close, refreshes capture devices, polls microphone samples,
+     * and publishes monotonic stream playback progress.
+     */
+    void syncBeforeTick(Minecraft mc) {
+        if (mc == null || !runtime.isInitialized() || runtime.isDedicatedServer()) {
+            return;
+        }
+        runtime.audioCmdRing();
+        runtime.audioMirrorRing();
+
+        boolean inWorld = mc.level != null;
+        if (hadWorld && !inWorld) {
+            onWorldClosed();
+        }
+        hadWorld = inWorld;
+
+        if (!allowRealAudio()) {
+            if (!devicesPublished) {
+                publishDevices(Collections.emptyList());
+                devicesPublished = true;
+            }
+            pollWavFixture();
+            advanceSilentStreams();
+            return;
+        }
+
+        long ctx = currentAlContext();
+        handleContextChange(ctx);
+        if (ctx != 0L) {
+            if (!devicesPublished || ++devicePollTicks >= DEVICE_POLL_INTERVAL_TICKS) {
+                devicePollTicks = 0;
+                refreshCaptureDevices();
+            }
+            float voiceVol = readVanillaVoiceVolume(mc);
+            boolean volChanged = Math.abs(voiceVol - lastVanillaVoiceVol) > 1.0e-4f;
+            if (volChanged) {
+                lastVanillaVoiceVol = voiceVol;
+            }
+            pollOpenAlStreams(voiceVol, volChanged);
+        }
+        pollOpenAlCapture();
+    }
+
+    /**
+     * Runs on the client thread after {@code runtime.onClientTick} (and on frame end) to drain
+     * queued {@code MAU1} commands from the native runtime.
+     */
+    void drainAfterTick(Minecraft mc) {
+        if (mc == null || !runtime.isInitialized() || runtime.isDedicatedServer()) {
+            return;
+        }
+        if (runtime.audioCmdRingAddress() == 0L) {
+            return;
+        }
+        boolean real = allowRealAudio();
+        long ctx = 0L;
+        boolean ctxChecked = false;
+        float voiceVol = -1.0f;
+
+        for (int i = 0; i < MAX_CMDS_PER_DRAIN; i++) {
+            int n = runtime.pollAudioCommand(cmdBuf);
+            if (n < 0) {
+                break;
+            }
+            AudioBridgeCodec.Command cmd = AudioBridgeCodec.decodeCommand(cmdBuf, n);
+            if (cmd == null) {
+                runtime.diagnostics().warn("AUDIO_CMD_BAD", "Dropped malformed MAU1 record len=" + n);
+                continue;
+            }
+            if (real && !ctxChecked) {
+                ctx = currentAlContext();
+                handleContextChange(ctx);
+                voiceVol = readVanillaVoiceVolume(mc);
+                lastVanillaVoiceVol = voiceVol;
+                ctxChecked = true;
+            }
+            switch (cmd.op()) {
+                case AudioBridgeCodec.MAU1_OP_STREAM_OPEN -> handleStreamOpen(cmd.streamId(), real && ctx != 0L, voiceVol);
+                case AudioBridgeCodec.MAU1_OP_STREAM_WRITE -> handleStreamWrite(cmd.streamId(), cmd.pcm(), real, ctx != 0L, voiceVol);
+                case AudioBridgeCodec.MAU1_OP_STREAM_PLACE -> handleStreamPlace(cmd, real && ctx != 0L, voiceVol);
+                case AudioBridgeCodec.MAU1_OP_STREAM_CLOSE -> handleStreamClose(cmd.streamId(), real && ctx != 0L);
+                case AudioBridgeCodec.MAU1_OP_MIC_OPEN -> handleMicOpen(cmd.device(), real);
+                case AudioBridgeCodec.MAU1_OP_MIC_CLOSE -> closeCapture("mod release");
+                case AudioBridgeCodec.MAU1_OP_CLOSE_ALL -> closeAll(real && ctx != 0L, "runtime close_all");
+                default -> runtime.diagnostics().warn("AUDIO_CMD_BAD", "Unknown MAU1 op=" + cmd.op());
+            }
+        }
+    }
+
+    /** Closes all playback streams and microphone capture when the client leaves a world. */
+    void onWorldClosed() {
+        boolean hasCtx = allowRealAudio() && currentAlContext() != 0L;
+        closeAll(hasCtx, "world closed");
+        runtime.clearAudioCmdRing();
+        int len = AudioBridgeCodec.encodeResetAll(mirrorBuf);
+        if (len > 0) {
+            runtime.publishAudioMirrorRecord(mirrorBuf, 0, len);
+        }
+    }
+
+    /** Closes all playback streams and microphone capture on adapter teardown or client shutdown. */
+    void shutdown() {
+        boolean hasCtx = allowRealAudio() && currentAlContext() != 0L;
+        closeAll(hasCtx, "shutdown");
+        runtime.clearAudioCmdRing();
+        boundAlContext = 0L;
+        hadWorld = false;
+        devicesPublished = false;
+        lastDevices = Collections.emptyList();
+    }
+
+    private static long currentAlContext() {
+        try {
+            return ALC10.alcGetCurrentContext();
+        } catch (Throwable t) {
+            // OpenAL native library may not be loaded yet during early boot.
+            return 0L;
+        }
+    }
+
+    private static float readVanillaVoiceVolume(Minecraft mc) {
+        if (mc == null || mc.options == null) {
+            return 0.0f;
+        }
+        return mc.options.getFinalSoundSourceVolume(SoundSource.VOICE);
+    }
+
+    private void handleContextChange(long ctx) {
+        if (ctx == boundAlContext) {
+            return;
+        }
+        // Previous OpenAL context was destroyed/replaced (for example SoundEngine.reload);
+        // discard stale source and buffer names without calling alDelete* on the dead context.
+        for (StreamState st : streams.values()) {
+            st.alSource = 0;
+            for (QueuedBuf qb : st.queued) {
+                st.retiredTotal += qb.samples;
+            }
+            st.queued.clear();
+            reportProgressIfChanged(st, st.retiredTotal);
+        }
+        boundAlContext = ctx;
+        lastVanillaVoiceVol = -1.0f;
+    }
+
+    private void handleStreamOpen(int streamId, boolean hasCtx, float voiceVol) {
+        if (streams.containsKey(streamId) || streams.size() >= AudioBridgeCodec.MAX_STREAMS) {
+            return;
+        }
+        StreamState st = new StreamState(streamId);
+        st.silentLastNanos = System.nanoTime();
+        if (hasCtx) {
+            ensureAlSource(st, voiceVol);
+        }
+        streams.put(streamId, st);
+    }
+
+    private void ensureAlSource(StreamState st, float voiceVol) {
+        if (st.alSource != 0) {
+            return;
+        }
+        AL10.alGetError();
+        int src = AL10.alGenSources();
+        if (src == 0 || AL10.alGetError() != AL10.AL_NO_ERROR) {
+            return;
+        }
+        st.alSource = src;
+        AL10.alSourcei(src, AL10.AL_LOOPING, AL10.AL_FALSE);
+        AL10.alSourcef(src, AL10.AL_PITCH, 1.0f);
+        // Distance falloff is controlled by the mod through gain; OpenAL still pans via Listener.
+        AL10.alSourcef(src, AL10.AL_ROLLOFF_FACTOR, 0.0f);
+        applyPlacement(st, voiceVol);
+    }
+
+    private static void applyPlacement(StreamState st, float voiceVol) {
+        if (st.alSource == 0) {
+            return;
+        }
+        AL10.alSourcei(st.alSource, AL10.AL_SOURCE_RELATIVE, st.relative ? AL10.AL_TRUE : AL10.AL_FALSE);
+        AL10.alSource3f(st.alSource, AL10.AL_POSITION, (float) st.x, (float) st.y, (float) st.z);
+        AL10.alSourcef(st.alSource, AL10.AL_GAIN, AudioBridgeCodec.effectiveGain(st.gain, voiceVol));
+    }
+
+    private void handleStreamPlace(AudioBridgeCodec.Command cmd, boolean hasCtx, float voiceVol) {
+        StreamState st = streams.get(cmd.streamId());
+        if (st == null) {
+            return;
+        }
+        st.x = cmd.x();
+        st.y = cmd.y();
+        st.z = cmd.z();
+        st.gain = cmd.gain();
+        st.relative = cmd.relative();
+        if (hasCtx) {
+            ensureAlSource(st, voiceVol);
+            applyPlacement(st, voiceVol);
+        }
+    }
+
+    private void handleStreamWrite(int streamId, short[] pcm, boolean real, boolean hasCtx, float voiceVol) {
+        if (pcm == null || pcm.length == 0) {
+            return;
+        }
+        StreamState st = streams.get(streamId);
+        if (st == null) {
+            return;
+        }
+        st.receivedTotal += pcm.length;
+        if (!real) {
+            if (st.silentLastNanos == 0L) {
+                st.silentLastNanos = System.nanoTime();
+            }
+            return;
+        }
+        if (!hasCtx) {
+            // No current OpenAL context yet; retire silently so mod queues do not deadlock.
+            st.retiredTotal = st.receivedTotal;
+            reportProgressIfChanged(st, st.retiredTotal);
+            return;
+        }
+        ensureAlSource(st, voiceVol);
+        if (st.alSource == 0) {
+            st.retiredTotal = st.receivedTotal;
+            reportProgressIfChanged(st, st.retiredTotal);
+            return;
+        }
+        unqueueProcessed(st);
+        AL10.alGetError();
+        int buf = AL10.alGenBuffers();
+        if (buf == 0 || AL10.alGetError() != AL10.AL_NO_ERROR) {
+            st.retiredTotal += pcm.length;
+            reportProgressIfChanged(st, st.retiredTotal);
+            return;
+        }
+        AL10.alBufferData(buf, AL10.AL_FORMAT_MONO16, pcm, AudioBridgeCodec.SAMPLE_RATE);
+        if (AL10.alGetError() != AL10.AL_NO_ERROR) {
+            AL10.alDeleteBuffers(buf);
+            st.retiredTotal += pcm.length;
+            reportProgressIfChanged(st, st.retiredTotal);
+            return;
+        }
+        AL10.alSourceQueueBuffers(st.alSource, buf);
+        if (AL10.alGetError() != AL10.AL_NO_ERROR) {
+            AL10.alDeleteBuffers(buf);
+            st.retiredTotal += pcm.length;
+            reportProgressIfChanged(st, st.retiredTotal);
+            return;
+        }
+        st.queued.addLast(new QueuedBuf(buf, pcm.length));
+        int state = AL10.alGetSourcei(st.alSource, AL10.AL_SOURCE_STATE);
+        if (state != AL10.AL_PLAYING) {
+            AL10.alSourcePlay(st.alSource);
+        }
+    }
+
+    private void handleStreamClose(int streamId, boolean hasCtx) {
+        StreamState st = streams.remove(streamId);
+        if (st != null) {
+            destroyStreamAl(st, hasCtx);
+        }
+    }
+
+    private static void destroyStreamAl(StreamState st, boolean hasCtx) {
+        if (hasCtx && st.alSource != 0) {
+            AL10.alSourceStop(st.alSource);
+            int queuedCount = AL10.alGetSourcei(st.alSource, AL10.AL_BUFFERS_QUEUED);
+            for (int i = 0; i < queuedCount; i++) {
+                AL10.alSourceUnqueueBuffers(st.alSource);
+            }
+            AL10.alSourcei(st.alSource, AL10.AL_BUFFER, 0);
+            AL10.alDeleteSources(st.alSource);
+            for (QueuedBuf qb : st.queued) {
+                AL10.alDeleteBuffers(qb.alBuffer);
+            }
+        }
+        st.alSource = 0;
+        st.queued.clear();
+    }
+
+    private static void unqueueProcessed(StreamState st) {
+        if (st.alSource == 0 || st.queued.isEmpty()) {
+            return;
+        }
+        int processed = AL10.alGetSourcei(st.alSource, AL10.AL_BUFFERS_PROCESSED);
+        while (processed-- > 0 && !st.queued.isEmpty()) {
+            int buf = AL10.alSourceUnqueueBuffers(st.alSource);
+            QueuedBuf head = st.queued.pollFirst();
+            if (head != null) {
+                st.retiredTotal += head.samples;
+                AL10.alDeleteBuffers(buf != 0 ? buf : head.alBuffer);
+            } else if (buf != 0) {
+                AL10.alDeleteBuffers(buf);
+            }
+        }
+    }
+
+    private void pollOpenAlStreams(float voiceVol, boolean volChanged) {
+        for (StreamState st : streams.values()) {
+            if (st.alSource == 0) {
+                continue;
+            }
+            if (volChanged) {
+                AL10.alSourcef(st.alSource, AL10.AL_GAIN, AudioBridgeCodec.effectiveGain(st.gain, voiceVol));
+            }
+            unqueueProcessed(st);
+            long played = st.retiredTotal;
+            QueuedBuf head = st.queued.peekFirst();
+            if (head != null && AL10.alGetSourcei(st.alSource, AL10.AL_SOURCE_STATE) == AL10.AL_PLAYING) {
+                int sampleOff = AL10.alGetSourcei(st.alSource, AL11.AL_SAMPLE_OFFSET);
+                if (sampleOff > 0) {
+                    played += Math.min(sampleOff, head.samples);
+                }
+            }
+            reportProgressIfChanged(st, Math.min(played, st.receivedTotal));
+        }
+    }
+
+    private void advanceSilentStreams() {
+        if (streams.isEmpty()) {
+            return;
+        }
+        long now = System.nanoTime();
+        for (StreamState st : streams.values()) {
+            if (st.retiredTotal >= st.receivedTotal) {
+                st.silentLastNanos = now;
+                continue;
+            }
+            long dt = Math.max(0L, now - st.silentLastNanos);
+            long step = (dt * AudioBridgeCodec.SAMPLE_RATE) / NANOS_PER_SECOND;
+            if (step > 0L) {
+                st.retiredTotal = Math.min(st.receivedTotal, st.retiredTotal + step);
+                st.silentLastNanos = now;
+                reportProgressIfChanged(st, st.retiredTotal);
+            }
+        }
+    }
+
+    private void reportProgressIfChanged(StreamState st, long played) {
+        if (played <= st.lastReportedPlayed) {
+            return;
+        }
+        int len = AudioBridgeCodec.encodeStreamProgress(mirrorBuf, st.id, played);
+        if (len > 0 && runtime.publishAudioMirrorRecord(mirrorBuf, 0, len)) {
+            st.lastReportedPlayed = played;
+        }
+    }
+
+    private void refreshCaptureDevices() {
+        List<String> raw;
+        try {
+            raw = ALUtil.getStringList(0L, ALC11.ALC_CAPTURE_DEVICE_SPECIFIER);
+        } catch (Throwable t) {
+            runtime.diagnostics().warn("MIC_ENUM_FAIL", "Failed to enumerate capture devices: " + t.getMessage());
+            return;
+        }
+        List<String> clean = new ArrayList<>();
+        if (raw != null) {
+            for (String s : raw) {
+                if (s != null && !s.isEmpty() && clean.size() < AudioBridgeCodec.MAX_DEVICES) {
+                    clean.add(s);
+                }
+            }
+        }
+        if (!devicesPublished || !clean.equals(lastDevices)) {
+            if (publishDevices(clean)) {
+                lastDevices = clean;
+                devicesPublished = true;
+            }
+        }
+    }
+
+    private boolean publishDevices(List<String> devices) {
+        int len = AudioBridgeCodec.encodeMicDevices(mirrorBuf, devices);
+        return len > 0 && runtime.publishAudioMirrorRecord(mirrorBuf, 0, len);
+    }
+
+    private void handleMicOpen(String device, boolean real) {
+        closeCapture("reopen");
+        if (!real) {
+            String wavProp = System.getProperty(AudioBridgeCodec.PROP_MIC_WAV, "").trim();
+            if (wavProp.isEmpty()) {
+                setMicState(AudioBridgeCodec.MIC_FAILED);
+                return;
+            }
+            try {
+                wavFixture = AudioBridgeCodec.readWavMono16At48k(Path.of(wavProp));
+                wavCursor = 0;
+                wavLastNanos = System.nanoTime();
+                wavCarryNanos = 0L;
+                captureDeviceLabel = "wav-fixture";
+                runtime.diagnostics().info("MIC_OPEN", "Microphone opened (headless WAV fixture, " + wavFixture.length + " samples)");
+                setMicState(AudioBridgeCodec.MIC_LIVE);
+            } catch (IOException e) {
+                wavFixture = null;
+                runtime.diagnostics().warn("MIC_OPEN_FAIL", "Failed to open headless WAV fixture: " + e.getMessage());
+                setMicState(AudioBridgeCodec.MIC_FAILED);
+            }
+            return;
+        }
+        String label = (device == null || device.isEmpty()) ? "<default>" : device;
+        long dev;
+        try {
+            dev = ALC11.alcCaptureOpenDevice(
+                (device == null || device.isEmpty()) ? null : device,
+                AudioBridgeCodec.SAMPLE_RATE,
+                AL10.AL_FORMAT_MONO16,
+                CAPTURE_RING_SAMPLES
+            );
+        } catch (Throwable t) {
+            runtime.diagnostics().warn("MIC_OPEN_FAIL", "Microphone open failed for " + label + ": " + t.getMessage());
+            setMicState(AudioBridgeCodec.MIC_FAILED);
+            return;
+        }
+        if (dev == 0L) {
+            runtime.diagnostics().warn("MIC_OPEN_FAIL", "Microphone open returned null device for " + label);
+            setMicState(AudioBridgeCodec.MIC_FAILED);
+            return;
+        }
+        ALC11.alcCaptureStart(dev);
+        captureDevice = dev;
+        captureDeviceLabel = label;
+        runtime.diagnostics().info("MIC_OPEN", "Microphone opened: " + label + " (48000 Hz mono PCM16)");
+        setMicState(AudioBridgeCodec.MIC_LIVE);
+    }
+
+    private void pollOpenAlCapture() {
+        if (captureDevice == 0L) {
+            return;
+        }
+        int avail = ALC10.alcGetInteger(captureDevice, ALC11.ALC_CAPTURE_SAMPLES);
+        int loops = 0;
+        while (avail > 0 && loops < 16) {
+            int take = Math.min(avail, captureScratch.length);
+            ALC11.alcCaptureSamples(captureDevice, captureScratch, take);
+            int len = AudioBridgeCodec.encodeMicPcm(mirrorBuf, captureScratch, 0, take);
+            if (len > 0) {
+                runtime.publishAudioMirrorRecord(mirrorBuf, 0, len);
+            }
+            avail -= take;
+            loops++;
+        }
+    }
+
+    private void pollWavFixture() {
+        if (wavFixture == null || wavFixture.length == 0) {
+            return;
+        }
+        long now = System.nanoTime();
+        long dt = Math.max(0L, now - wavLastNanos) + wavCarryNanos;
+        wavLastNanos = now;
+        long totalSamples = (dt * AudioBridgeCodec.SAMPLE_RATE) / NANOS_PER_SECOND;
+        if (totalSamples <= 0L) {
+            wavCarryNanos = dt;
+            return;
+        }
+        wavCarryNanos = dt - (totalSamples * NANOS_PER_SECOND) / AudioBridgeCodec.SAMPLE_RATE;
+        int want = (int) Math.min(totalSamples, CAPTURE_CHUNK_SAMPLES * 8L);
+        while (want > 0) {
+            int take = Math.min(want, captureScratch.length);
+            for (int i = 0; i < take; i++) {
+                captureScratch[i] = wavFixture[wavCursor];
+                wavCursor = (wavCursor + 1) % wavFixture.length;
+            }
+            int len = AudioBridgeCodec.encodeMicPcm(mirrorBuf, captureScratch, 0, take);
+            if (len > 0 && !runtime.publishAudioMirrorRecord(mirrorBuf, 0, len)) {
+                break;
+            }
+            want -= take;
+        }
+    }
+
+    private void closeCapture(String reason) {
+        if (captureDevice != 0L) {
+            long dev = captureDevice;
+            String label = captureDeviceLabel;
+            captureDevice = 0L;
+            captureDeviceLabel = "";
+            try {
+                ALC11.alcCaptureStop(dev);
+                ALC11.alcCaptureCloseDevice(dev);
+            } catch (Throwable t) {
+                runtime.diagnostics().warn("MIC_CLOSE_WARN", "Error closing microphone " + label + ": " + t.getMessage());
+            }
+            runtime.diagnostics().info("MIC_CLOSE", "Microphone closed: " + label + " (" + reason + ")");
+        } else if (wavFixture != null) {
+            wavFixture = null;
+            wavCursor = 0;
+            wavCarryNanos = 0L;
+            captureDeviceLabel = "";
+            runtime.diagnostics().info("MIC_CLOSE", "Microphone closed: wav-fixture (" + reason + ")");
+        }
+        if (micState != AudioBridgeCodec.MIC_CLOSED) {
+            setMicState(AudioBridgeCodec.MIC_CLOSED);
+        }
+    }
+
+    private void setMicState(int state) {
+        micState = state;
+        int len = AudioBridgeCodec.encodeMicState(mirrorBuf, state);
+        if (len > 0) {
+            runtime.publishAudioMirrorRecord(mirrorBuf, 0, len);
+        }
+    }
+
+    private void closeAll(boolean hasCtx, String reason) {
+        for (StreamState st : streams.values()) {
+            destroyStreamAl(st, hasCtx);
+        }
+        streams.clear();
+        closeCapture(reason);
+    }
+}

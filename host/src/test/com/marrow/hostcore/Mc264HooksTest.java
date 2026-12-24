@@ -2112,6 +2112,12 @@ public final class Mc264HooksTest {
         check(HostCoreRuntime.MENU_ACTION_RING_CAPACITY == 16L * 1024L, "menu action ring capacity is 16 KiB");
         check(HostAbi.CAP_MENU_WRITE == (1L << 11), "CAP_MENU_WRITE is bit 11");
         check((HostAbi.CAP_ENGINE_MASK & HostAbi.CAP_MENU_WRITE) != 0L, "CAP_ENGINE_MASK includes CAP_MENU_WRITE");
+        check(HostAbi.CAP_AUDIO == (1L << 13), "CAP_AUDIO is bit 13");
+        check(HostAbi.CAP_MIC == (1L << 14), "CAP_MIC is bit 14");
+        check((HostAbi.CAP_ENGINE_MASK & HostAbi.CAP_AUDIO) != 0L, "CAP_ENGINE_MASK includes CAP_AUDIO");
+        check((HostAbi.CAP_ENGINE_MASK & HostAbi.CAP_MIC) != 0L, "CAP_ENGINE_MASK includes CAP_MIC");
+        check("marrow.audio_mirror_ring".equals(HostCoreRuntime.CFG_AUDIO_MIRROR_RING), "audio mirror config key");
+        check("marrow.audio_cmd_ring".equals(HostCoreRuntime.CFG_AUDIO_CMD_RING), "audio cmd config key");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WINDOW, false), "client targets Window");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WINDOW, true), "dedicated server skips Window");
         check(clientTargets.containsAll(serverTargets), "client targets include all server targets");

@@ -166,6 +166,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private final HostCoreRuntime runtime;
     private final RenderpearlWorldBridge worldBridge = new RenderpearlWorldBridge();
+    private final MarrowOpenAlAudio audio;
     private volatile Minecraft client;
     private boolean textInputOwned;
     private volatile MinecraftServer server;
@@ -312,6 +313,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public Mc264Adapter(HostCoreRuntime runtime) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
+        this.audio = new MarrowOpenAlAudio(this.runtime);
     }
 
     public static Mc264Adapter active() {
@@ -463,6 +465,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setPackSourceWrapper(null);
         runtime.setServerCommandListener(null);
         runtime.setClientCommandListener(null);
+        audio.shutdown();
         worldBridge.close();
         marrowScreenOpen = false;
         if (active == this) {
@@ -3079,6 +3082,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.syncScreenOpenFlag(mc);
         ad.syncMenuMirror(mc);
+        ad.audio.syncBeforeTick(mc);
         OffHeapRegion frame = ad.runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
             frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, mc.player != null ? liveEntityId(mc.player.getId()) : 0L);
@@ -3113,6 +3117,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.applyModInput(mc);
         ad.drainMenuActions(mc);
+        ad.audio.drainAfterTick(mc);
         if (ad.runtime.isInitialized()
             && ad.server == null
             && mc.level != null
@@ -3439,6 +3444,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (frame != null && frame.address() != 0L) {
             frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 0L);
         }
+        ad.audio.onWorldClosed();
         ad.leaveRemoteServer();
     }
 
@@ -3455,6 +3461,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.syncTextInput(mc, false);
         ad.chunkIngestQueue.reset();
         ad.lastClientLevel = null;
+        ad.audio.shutdown();
         ad.worldBridge.close();
         ad.runtime.shutdown();
     }
@@ -3502,6 +3509,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.onFrameEnd(ad.client);
             ad.runtime.drainClientCommands();
             ad.applyModInput(ad.client);
+            ad.audio.drainAfterTick(ad.client);
         }
     }
 

@@ -260,7 +260,7 @@ test "issue_155_mesh_register_uploads_mmdl_to_mrhi_and_rejects_missing" {
 test "issue_155_host_caps_mask_respects_server_flag_and_config" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live } {
         assert RT_SVC_DEDICATED_SERVER_MASK == 0x079Du64
-        assert RT_SVC_CLIENT_REMOTE_MASK == 0x1EEFu64
+        assert RT_SVC_CLIENT_REMOTE_MASK == 0x7EEFu64
         assert rt_default_host_svc_caps(wire.HOST_FLAG_SERVER) == 0x079Du64
         assert rt_default_host_svc_caps(0u32) == abi_vtable.SVC_ALL_MASK
 

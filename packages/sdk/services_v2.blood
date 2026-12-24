@@ -19,7 +19,7 @@ namespace marrow
 // remain intact during Wave 2A so existing mods, examples, and runtime layers
 // continue compiling cleanly until Wave 2B migrates them.
 
-/// Total number of capability-split SDK services (`abi_vtable.SVC_COUNT`, `13`).
+/// Total number of capability-split SDK services (`abi_vtable.SVC_COUNT`, `15`).
 pub const SDK_V2_SERVICE_COUNT: u32 = abi_vtable.SVC_COUNT
 
 /// Sentinel `player_id` selecting the local client player in `WorldRead.player_pos`,
@@ -386,7 +386,7 @@ pub fn combat_event_info_empty() -> CombatEventInfo {
 }
 
 // ---------------------------------------------------------------------------
-// 13 capability-split shareable services (abi_vtable.SVC_* 0..12)
+// 15 capability-split shareable services (abi_vtable.SVC_* 0..14)
 // ---------------------------------------------------------------------------
 
 /// Maximum UTF-8 byte length accepted by `Core.set_clipboard` (`16384` bytes).
@@ -1311,4 +1311,101 @@ pub shareable service MenuWrite {
     /// or the bounded action queue is full. Fails loudly (`SVC_ERR_BAD_ARG`) when the open menu has
     /// no merchant offers or `offer_index >= offer_count`.
     fn menu_select_trade(container_id: i32, offer_index: u32) -> bool
+}
+
+/// Fixed PCM sample rate in Hz for `marrow.Audio` and `marrow.Mic` (48 kHz mono signed 16-bit).
+pub const AUDIO_SAMPLE_RATE: u32 = 48000u32
+/// Maximum number of simultaneously open `marrow.Audio` streams across all loaded mods.
+pub const AUDIO_MAX_STREAMS: u32 = 32u32
+/// Maximum number of simultaneously open `marrow.Audio` streams owned by a single mod slot.
+pub const AUDIO_MAX_STREAMS_PER_MOD: u32 = 16u32
+/// Maximum number of unplayed 48 kHz mono `i16` samples buffered per `marrow.Audio` stream (2 s).
+pub const AUDIO_MAX_QUEUED_SAMPLES: u32 = 96000u32
+/// Upper clamp bound for `Audio.stream_place` `gain` (lower bound is `0.0`).
+pub const AUDIO_MAX_GAIN: f32 = 4.0f32
+
+/// `Mic.mic_state` value: no capture device is open.
+pub const MIC_CLOSED: u32 = 0u32
+/// `Mic.mic_state` value: capture open has been requested and is awaiting the host.
+pub const MIC_OPENING: u32 = 1u32
+/// `Mic.mic_state` value: capture device is open and producing samples.
+pub const MIC_LIVE: u32 = 2u32
+/// `Mic.mic_state` value: capture failed to open (or was blocked in headless mode without a WAV fixture).
+pub const MIC_FAILED: u32 = 3u32
+/// Capacity in 48 kHz mono `i16` samples of the shared bounded microphone capture ring (1 s).
+pub const MIC_RING_SAMPLES: u32 = 48000u32
+/// Maximum number of enumerated microphone capture device names retained from the host.
+pub const MIC_MAX_DEVICES: u32 = 32u32
+/// Maximum UTF-8 byte length of a microphone capture device name.
+pub const MIC_MAX_DEVICE_NAME_BYTES: u32 = 256u32
+
+/// Converts a signed 16-bit PCM sample to its two's-complement `u16` bit pattern without trapping.
+@budget(max_heap_allocs: 0)
+pub fn pcm_i16_to_u16(sample: i16) -> u16 {
+    if sample < 0i16 {
+        (sample.to_i32() + 65536i32).to_u16()
+    } else {
+        sample.to_u16()
+    }
+}
+
+/// Converts a two's-complement `u16` bit pattern to a signed 16-bit PCM sample without trapping.
+@budget(max_heap_allocs: 0)
+pub fn pcm_u16_to_i16(bits: u16) -> i16 {
+    if bits >= 32768u16 {
+        (bits.to_i32() - 65536i32).to_i16()
+    } else {
+        bits.to_i16()
+    }
+}
+
+/// Service `13` (`abi_vtable.SVC_AUDIO`, client-only, `.Audio`): streamed 48 kHz mono signed 16-bit
+/// PCM playback on the client's OpenAL context, scaled by the vanilla Master and Voice/Speech sliders.
+///
+/// Never provided to `.Server` hooks. Every stream is owned by the calling mod slot and is
+/// automatically stopped and freed when the mod is quarantined, hot-reloaded, disabled, or unloaded,
+/// and when the world closes or the client shuts down.
+pub shareable service Audio {
+    /// Opens a new 48 kHz mono signed 16-bit PCM playback stream owned by the calling mod.
+    /// Returns a non-zero stream handle, or `0` when the per-mod or global stream limit is reached.
+    fn stream_open() -> u32
+    /// Appends 48 kHz mono signed 16-bit PCM samples to `stream` and returns the number of samples
+    /// accepted. Bounded by `AUDIO_MAX_QUEUED_SAMPLES`. Returns `0` for unknown, closed, or
+    /// another mod's stream handle.
+    fn stream_write(stream: u32, pcm: [i16]) -> u32
+    /// Sets the position and linear `gain` of `stream`. When `relative` is `true`, `pos` is relative
+    /// to the listener; otherwise `pos` is in world coordinates. Distance falloff is controlled by
+    /// the mod through `gain`, which is clamped to `[0.0, AUDIO_MAX_GAIN]` and scaled by the vanilla
+    /// Master and Voice/Speech sliders. Fails with `SVC_ERR_BAD_ARG` if any coordinate or `gain` is
+    /// non-finite. Returns `false` for unknown, closed, or another mod's stream handle.
+    fn stream_place(stream: u32, pos: Vec3d, gain: f32, relative: bool) -> bool
+    /// Returns the number of samples written to `stream` that have not yet finished playing,
+    /// or `0` for unknown, closed, or another mod's stream handle.
+    fn stream_queued(stream: u32) -> u32
+    /// Stops and frees `stream`. Ignored for unknown, closed, or another mod's stream handle.
+    fn stream_close(stream: u32)
+}
+
+/// Service `14` (`abi_vtable.SVC_MIC`, client-only, `.Mic`): 48 kHz mono signed 16-bit PCM
+/// microphone capture backed by OpenAL `ALC11`.
+///
+/// Never provided to `.Server` hooks. Holds are reference-counted per mod slot with independent
+/// per-mod read cursors over a bounded ring buffer (`MIC_RING_SAMPLES`). A mod's hold is released
+/// automatically on quarantine, hot reload, disable, unload, world close, and shutdown. Headless
+/// runs never open a real microphone device.
+pub shareable service Mic {
+    /// Acquires this mod's capture hold and starts 48 kHz mono `i16` capture on `device`
+    /// (`""` selects the system default). Returns `false` in headless mode when no
+    /// `-Dmarrow.mic.wav` fixture is configured.
+    fn mic_open(device: str) -> bool
+    /// Releases this mod's capture hold. The host closes the capture device once no mod holds it.
+    fn mic_close()
+    /// Returns the current capture state (`MIC_CLOSED`, `MIC_OPENING`, `MIC_LIVE`, or `MIC_FAILED`).
+    fn mic_state() -> u32
+    /// Copies up to `out.len()` unread 48 kHz mono `i16` samples into `out` and returns the count
+    /// read. Each mod slot keeps its own read cursor and does not consume samples for other mods.
+    fn mic_read(mut out: [i16]) -> u32
+    /// Returns the capture device name at `index`, or `""` when `index` is past the end
+    /// (always `""` in headless mode).
+    fn mic_device(index: u32) -> str
 }

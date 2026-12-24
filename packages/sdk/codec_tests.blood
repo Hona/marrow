@@ -505,6 +505,13 @@ test "every operation keeps its number" {
     check_opcodes(abi_vtable.SVC_MENU_WRITE, [
         OP_MW_MENU_CLICK, OP_MW_MENU_BUTTON, OP_MW_MENU_PLACE_RECIPE, OP_MW_MENU_SELECT_TRADE,
     ])
+    check_opcodes(abi_vtable.SVC_AUDIO, [
+        OP_AUDIO_STREAM_OPEN, OP_AUDIO_STREAM_WRITE, OP_AUDIO_STREAM_PLACE,
+        OP_AUDIO_STREAM_QUEUED, OP_AUDIO_STREAM_CLOSE,
+    ])
+    check_opcodes(abi_vtable.SVC_MIC, [
+        OP_MIC_OPEN, OP_MIC_CLOSE, OP_MIC_STATE, OP_MIC_READ, OP_MIC_DEVICE,
+    ])
     assert !op_is_valid(abi_vtable.SVC_COUNT, abi_vtable.SVC_COUNT * 256u32 + 1u32)
 }
 

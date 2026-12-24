@@ -1,0 +1,925 @@
+namespace runtime
+
+// Off-heap client-only streamed audio playback and microphone capture bridge:
+// - `MAU1` (Blood -> Java): stream open/write/place/close, mic open/close, close-all.
+// - `MAM1` (Java -> Blood): monotonic stream playback progress, mic state, mic PCM,
+//   enumerated capture device names, and world-close reset.
+//
+// Format is fixed at 48 kHz mono signed 16-bit little-endian PCM.
+
+/// Four-byte little-endian magic `"MAU1"` (`0x3155414D`) for native-to-host audio command records.
+pub const MAU1_MAGIC: u32 = 0x3155_414Du32
+/// `MAU1` opcode: open a playback stream (`12 B`: magic, op, stream_id).
+pub const MAU1_OP_STREAM_OPEN: u32 = 1u32
+/// `MAU1` opcode: append PCM16 samples to a playback stream (`16 + count * 2 B`).
+pub const MAU1_OP_STREAM_WRITE: u32 = 2u32
+/// `MAU1` opcode: update playback stream position, gain, and relative flag (`44 B`).
+pub const MAU1_OP_STREAM_PLACE: u32 = 3u32
+/// `MAU1` opcode: stop and free a playback stream (`12 B`: magic, op, stream_id).
+pub const MAU1_OP_STREAM_CLOSE: u32 = 4u32
+/// `MAU1` opcode: open microphone capture (`12 + name_len B`).
+pub const MAU1_OP_MIC_OPEN: u32 = 5u32
+/// `MAU1` opcode: close microphone capture (`8 B`).
+pub const MAU1_OP_MIC_CLOSE: u32 = 6u32
+/// `MAU1` opcode: close all playback streams and microphone capture (`8 B`).
+pub const MAU1_OP_CLOSE_ALL: u32 = 7u32
+/// Maximum samples written in one `MAU1_OP_STREAM_WRITE` record (or `MAM1_OP_MIC_PCM` record).
+pub const AUDIO_RING_MAX_PCM_SAMPLES: u32 = 4096u32
+/// Maximum byte size of a single `MAU1` command record (`16 + 4096 * 2`).
+pub const MAU1_MAX_RECORD_BYTES: u64 = 8208u64
+
+/// Four-byte little-endian magic `"MAM1"` (`0x314D414D`) for host-to-native audio mirror records.
+pub const MAM1_MAGIC: u32 = 0x314D_414Du32
+/// `MAM1` opcode: monotonic played sample count for a stream (`20 B`: magic, op, stream_id, played_total).
+pub const MAM1_OP_STREAM_PROGRESS: u32 = 1u32
+/// `MAM1` opcode: microphone capture state (`12 B`: magic, op, state).
+pub const MAM1_OP_MIC_STATE: u32 = 2u32
+/// `MAM1` opcode: captured 48 kHz mono `i16` PCM samples (`12 + count * 2 B`).
+pub const MAM1_OP_MIC_PCM: u32 = 3u32
+/// `MAM1` opcode: enumerated capture device names (`12 + sum(2 + len) B`).
+pub const MAM1_OP_MIC_DEVICES: u32 = 4u32
+/// `MAM1` opcode: host closed all streams and microphone capture (for example on world disconnect, `8 B`).
+pub const MAM1_OP_RESET_ALL: u32 = 5u32
+/// Minimum byte size of any `MAM1` record (magic + op).
+pub const MAM1_MIN_RECORD_BYTES: u64 = 8u64
+/// Maximum byte size of a single `MAM1` mirror record (`12 + 32 * (2 + 256)`).
+pub const MAM1_MAX_RECORD_BYTES: u64 = 8268u64
+
+priv const RT_AUDIO_FLUSH_CHUNK_SAMPLES: u64 = 1024u64
+priv const RT_AUDIO_MIRROR_DRAIN_MAX: u32 = 256u32
+priv const RT_MIC_CMD_NONE: u8 = 0u8
+priv const RT_MIC_CMD_OPEN: u8 = 1u8
+priv const RT_MIC_CMD_CLOSE: u8 = 2u8
+priv const RT_AUDIO_MAX_PENDING_CLOSES: u64 = 256u64
+
+/// One active `marrow.Audio` playback stream tracked by the native runtime.
+pub struct AudioStreamEntry {
+    /// Non-zero monotonic stream handle returned to the owning mod.
+    pub id: u32
+    /// Owning dynamic mod slot (`0..MAX_MOD_SLOTS`).
+    pub owner_slot: u32
+    /// `true` once `MAU1_OP_STREAM_OPEN` has been pushed to `CFG_AUDIO_CMD_RING`.
+    pub open_sent: bool
+    /// `true` when `pos`, `gain`, or `relative` changed since the last flush.
+    pub place_dirty: bool
+    /// Last position passed to `Audio.stream_place`.
+    pub pos: marrow.Vec3d
+    /// Last clamped linear gain (`[0.0, marrow.AUDIO_MAX_GAIN]`).
+    pub gain: f32
+    /// Whether `pos` is relative to the listener.
+    pub relative: bool
+    /// Monotonic total samples accepted by `Audio.stream_write`.
+    pub written_total: u64
+    /// Monotonic total samples reported as played by the host (`<= written_total`).
+    pub played_total: u64
+    /// Accepted PCM samples not yet pushed to `CFG_AUDIO_CMD_RING`.
+    pub unsent_pcm: Vec<i16>
+    /// Read offset inside `unsent_pcm` for partial ring flushes.
+    pub unsent_off: u64
+}
+
+/// Native runtime state for client-only `marrow.Audio` and `marrow.Mic`.
+pub struct AudioBridgeState {
+    /// Next stream handle candidate (starts at `1`, skips `0` and active handles).
+    pub next_stream_id: u32
+    /// Currently open playback streams (capped at `marrow.AUDIO_MAX_STREAMS`).
+    pub streams: Vec<AudioStreamEntry>
+    /// Closed stream IDs whose `MAU1_OP_STREAM_OPEN` was already sent and need `MAU1_OP_STREAM_CLOSE`.
+    pub pending_closes: Vec<u32>
+    /// `true` when a `MAU1_OP_CLOSE_ALL` record must be pushed before any new commands.
+    pub pending_close_all: bool
+    /// Per-mod-slot microphone capture hold flags.
+    pub mic_holds: [bool; 256]
+    /// Number of mod slots currently holding the microphone.
+    pub mic_hold_count: u32
+    /// Per-mod-slot monotonic read cursor into `mic_ring`.
+    pub mic_read_pos: [u64; 256]
+    /// Current microphone capture state (`marrow.MIC_*`).
+    pub mic_state: u32
+    /// Requested capture device name (`""` for system default).
+    pub mic_device: str
+    /// Pending coalesced microphone command (`0` none, `1` open, `2` close).
+    pub mic_cmd_pending: u8
+    /// `true` once `MAU1_OP_MIC_OPEN` was sent without a matching `MAU1_OP_MIC_CLOSE`.
+    pub mic_open_sent: bool
+    /// Enumerated capture device names mirrored from the host.
+    pub mic_devices: Vec<str>
+    /// Lazily allocated bounded circular buffer (`marrow.MIC_RING_SAMPLES`) of captured PCM16 samples.
+    pub mic_ring: Vec<i16>
+    /// Monotonic total number of captured samples pushed into `mic_ring`.
+    pub mic_write_pos: u64
+}
+
+/// Returns a fresh, closed `AudioBridgeState` with zero heap allocations.
+pub fn rt_audio_state_new() -> AudioBridgeState {
+    AudioBridgeState {
+        next_stream_id: 1u32,
+        streams: Vec.new<AudioStreamEntry>(),
+        pending_closes: Vec.new<u32>(),
+        pending_close_all: false,
+        mic_holds: [false; 256],
+        mic_hold_count: 0u32,
+        mic_read_pos: [0u64; 256],
+        mic_state: marrow.MIC_CLOSED,
+        mic_device: "",
+        mic_cmd_pending: RT_MIC_CMD_NONE,
+        mic_open_sent: false,
+        mic_devices: Vec.new<str>(),
+        mic_ring: Vec.new<i16>(),
+        mic_write_pos: 0u64,
+    }
+}
+
+priv fn rt_audio_empty_entry() -> AudioStreamEntry {
+    AudioStreamEntry {
+        id: 0u32,
+        owner_slot: 0u32,
+        open_sent: false,
+        place_dirty: false,
+        pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+        gain: 1.0f32,
+        relative: true,
+        written_total: 0u64,
+        played_total: 0u64,
+        unsent_pcm: Vec.new<i16>(),
+        unsent_off: 0u64,
+    }
+}
+
+priv fn rt_audio_find_stream(st: AudioBridgeState, id: u32) -> Option<u64> {
+    if id == 0u32 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < st.streams.len() {
+        if st.streams[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rt_audio_is_headless(b: HostBridge) -> bool {
+    match b.config.lookup("headless") {
+        .Some(v) => if v == "true" || v == "1" { return true },
+        .None => {},
+    }
+    match b.config.lookup("marrow.headless") {
+        .Some(v) => v == "true" || v == "1",
+        .None => false,
+    }
+}
+
+priv fn rt_audio_is_headless_no_wav(b: HostBridge) -> bool {
+    if !rt_audio_is_headless(b) {
+        return false
+    }
+    match b.config.lookup("mic.wav") {
+        .Some(v) => if v.len() > 0u64 { return false },
+        .None => {},
+    }
+    match b.config.lookup("marrow.mic.wav") {
+        .Some(v) => v.len() == 0u64,
+        .None => true,
+    }
+}
+
+priv fn rt_audio_queue_close(mut st: AudioBridgeState, id: u32) {
+    if id == 0u32 || st.pending_close_all {
+        return
+    }
+    if st.pending_closes.len() < RT_AUDIO_MAX_PENDING_CLOSES {
+        st.pending_closes.push(id)
+    }
+}
+
+/// Opens a new playback stream owned by `mod_slot`, returning its non-zero handle or `0` when full.
+pub fn rt_audio_stream_open(mut b: HostBridge, mod_slot: u32) -> u32 {
+    if mod_slot >= MAX_MOD_SLOTS {
+        return 0u32
+    }
+    if b.audio.streams.len() >= marrow.AUDIO_MAX_STREAMS.to_u64() {
+        return 0u32
+    }
+    let owned: u32 = 0u32
+    let i: u64 = 0u64
+    while i < b.audio.streams.len() {
+        if b.audio.streams[i].owner_slot == mod_slot {
+            owned += 1u32
+        }
+        i += 1u64
+    }
+    if owned >= marrow.AUDIO_MAX_STREAMS_PER_MOD {
+        return 0u32
+    }
+    let id: u32 = if b.audio.next_stream_id == 0u32 { 1u32 } else { b.audio.next_stream_id }
+    while rt_audio_find_stream(b.audio, id).is_some() {
+        id = if id == 0xFFFF_FFFFu32 { 1u32 } else { id + 1u32 }
+    }
+    b.audio.next_stream_id = if id == 0xFFFF_FFFFu32 { 1u32 } else { id + 1u32 }
+    let entry: AudioStreamEntry = rt_audio_empty_entry()
+    entry.id = id
+    entry.owner_slot = mod_slot
+    b.audio.streams.push(move entry)
+    id
+}
+
+/// Returns the number of unplayed samples currently queued on `stream` for `mod_slot`, or `0`
+/// if `stream` is unknown, closed, or owned by another mod slot.
+@budget(max_heap_allocs: 0)
+pub fn rt_audio_stream_queued(b: HostBridge, mod_slot: u32, stream: u32) -> u32 {
+    let .Some(idx) = rt_audio_find_stream(b.audio, stream) else {
+        return 0u32
+    }
+    if b.audio.streams[idx].owner_slot != mod_slot {
+        return 0u32
+    }
+    let w: u64 = b.audio.streams[idx].written_total
+    let p: u64 = b.audio.streams[idx].played_total
+    if w <= p {
+        return 0u32
+    }
+    let rem: u64 = w - p
+    if rem > marrow.AUDIO_MAX_QUEUED_SAMPLES.to_u64() {
+        marrow.AUDIO_MAX_QUEUED_SAMPLES
+    } else {
+        rem.to_u32()
+    }
+}
+
+/// Appends little-endian PCM16 bytes (`sample_count * 2` bytes) to `stream` owned by `mod_slot`.
+/// Returns the number of samples accepted (`0` for unknown, closed, full, or foreign streams).
+pub fn rt_audio_stream_write_le(
+    mut b: HostBridge,
+    mod_slot: u32,
+    stream: u32,
+    pcm_le: [u8],
+    sample_count: u64,
+) -> u32 {
+    if sample_count == 0u64 || pcm_le.len() < sample_count * 2u64 {
+        return 0u32
+    }
+    let .Some(idx) = rt_audio_find_stream(b.audio, stream) else {
+        return 0u32
+    }
+    if b.audio.streams[idx].owner_slot != mod_slot {
+        return 0u32
+    }
+    let w: u64 = b.audio.streams[idx].written_total
+    let p: u64 = b.audio.streams[idx].played_total
+    let queued: u64 = if w > p { w - p } else { 0u64 }
+    let cap: u64 = marrow.AUDIO_MAX_QUEUED_SAMPLES.to_u64()
+    if queued >= cap {
+        return 0u32
+    }
+    let room: u64 = cap - queued
+    let take: u64 = if sample_count > room { room } else { sample_count }
+    // Compact partially drained unsent_pcm before appending when it would grow past cap.
+    let uoff: u64 = b.audio.streams[idx].unsent_off
+    if uoff > 0u64 && b.audio.streams[idx].unsent_pcm.len() + take > cap {
+        let rem: u64 = b.audio.streams[idx].unsent_pcm.len() - uoff
+        let k: u64 = 0u64
+        while k < rem {
+            b.audio.streams[idx].unsent_pcm[k] = b.audio.streams[idx].unsent_pcm[uoff + k]
+            k += 1u64
+        }
+        while b.audio.streams[idx].unsent_pcm.len() > rem {
+            let _ = try { b.audio.streams[idx].unsent_pcm.pop()? } catch { NotFound { .. } => 0i16 }
+        }
+        b.audio.streams[idx].unsent_off = 0u64
+    }
+    let i: u64 = 0u64
+    while i < take {
+        let s: i16 = marrow.pcm_u16_to_i16(wire.get_u16_le(pcm_le, i * 2u64))
+        b.audio.streams[idx].unsent_pcm.push(s)
+        i += 1u64
+    }
+    b.audio.streams[idx].written_total = w + take
+    take.to_u32()
+}
+
+/// Updates placement and clamped gain (`[0.0, AUDIO_MAX_GAIN]`) on `stream` owned by `mod_slot`.
+/// Rejects non-finite coordinates or gain with `.Err(abi_vtable.SVC_ERR_BAD_ARG)`.
+pub fn rt_audio_stream_place(
+    mut b: HostBridge,
+    mod_slot: u32,
+    stream: u32,
+    pos: marrow.Vec3d,
+    gain: f32,
+    relative: bool,
+) -> Result<bool, i32> {
+    if !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
+        || !std.f32.is_finite(gain)
+    {
+        return .Err(abi_vtable.SVC_ERR_BAD_ARG)
+    }
+    let .Some(idx) = rt_audio_find_stream(b.audio, stream) else {
+        return .Ok(false)
+    }
+    if b.audio.streams[idx].owner_slot != mod_slot {
+        return .Ok(false)
+    }
+    let clamped: f32 = if gain < 0.0f32 {
+        0.0f32
+    } else if gain > marrow.AUDIO_MAX_GAIN {
+        marrow.AUDIO_MAX_GAIN
+    } else {
+        gain
+    }
+    b.audio.streams[idx].pos = pos
+    b.audio.streams[idx].gain = clamped
+    b.audio.streams[idx].relative = relative
+    b.audio.streams[idx].place_dirty = true
+    .Ok(true)
+}
+
+/// Stops and frees `stream` if and only if it is owned by `mod_slot`.
+pub fn rt_audio_stream_close(mut b: HostBridge, mod_slot: u32, stream: u32) -> bool {
+    let .Some(idx) = rt_audio_find_stream(b.audio, stream) else {
+        return false
+    }
+    if b.audio.streams[idx].owner_slot != mod_slot {
+        return false
+    }
+    let was_sent: bool = b.audio.streams[idx].open_sent
+    let id: u32 = b.audio.streams[idx].id
+    let _ = try { b.audio.streams.swap_remove(idx)? } catch { NotFound { .. } => rt_audio_empty_entry() }
+    if was_sent {
+        rt_audio_queue_close(mut b.audio, id)
+    }
+    true
+}
+
+/// Acquires `mod_slot`'s microphone capture hold and requests capture on `device` (`""` = default).
+/// Returns `false` (and sets `MIC_FAILED`) in headless mode when no `marrow.mic.wav` fixture is set.
+pub fn rt_mic_open(mut b: HostBridge, mod_slot: u32, device: str) -> bool {
+    if mod_slot >= MAX_MOD_SLOTS {
+        return false
+    }
+    if rt_audio_is_headless_no_wav(b) {
+        b.audio.mic_state = marrow.MIC_FAILED
+        return false
+    }
+    let su: u64 = mod_slot.to_u64()
+    let already: bool = b.audio.mic_holds[su]
+    if !already {
+        b.audio.mic_holds[su] = true
+        b.audio.mic_hold_count += 1u32
+        b.audio.mic_read_pos[su] = b.audio.mic_write_pos
+    }
+    if b.audio.mic_hold_count == 1u32 {
+        if !already || b.audio.mic_device != device || b.audio.mic_state == marrow.MIC_FAILED || b.audio.mic_state == marrow.MIC_CLOSED {
+            b.audio.mic_device = device.clone()
+            b.audio.mic_state = marrow.MIC_OPENING
+            b.audio.mic_cmd_pending = RT_MIC_CMD_OPEN
+        }
+    } else if b.audio.mic_state == marrow.MIC_FAILED {
+        b.audio.mic_device = device.clone()
+        b.audio.mic_state = marrow.MIC_OPENING
+        b.audio.mic_cmd_pending = RT_MIC_CMD_OPEN
+    }
+    true
+}
+
+/// Releases `mod_slot`'s microphone capture hold, requesting host close when the last hold drops.
+pub fn rt_mic_close_slot(mut b: HostBridge, mod_slot: u32) {
+    if mod_slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let su: u64 = mod_slot.to_u64()
+    if !b.audio.mic_holds[su] {
+        return
+    }
+    b.audio.mic_holds[su] = false
+    b.audio.mic_read_pos[su] = b.audio.mic_write_pos
+    if b.audio.mic_hold_count > 0u32 {
+        b.audio.mic_hold_count -= 1u32
+    }
+    if b.audio.mic_hold_count == 0u32 {
+        b.audio.mic_state = marrow.MIC_CLOSED
+        b.audio.mic_device = ""
+        if b.audio.mic_open_sent {
+            b.audio.mic_cmd_pending = RT_MIC_CMD_CLOSE
+        } else {
+            b.audio.mic_cmd_pending = RT_MIC_CMD_NONE
+        }
+    }
+}
+
+/// Returns the current microphone capture state (`marrow.MIC_*`).
+@budget(max_heap_allocs: 0)
+pub fn rt_mic_state(b: HostBridge) -> u32 {
+    b.audio.mic_state
+}
+
+/// Appends captured 48 kHz mono `i16` samples into the shared bounded `mic_ring`.
+pub fn rt_mic_push_pcm(mut st: AudioBridgeState, pcm: [i16]) {
+    if pcm.len() == 0u64 {
+        return
+    }
+    let cap: u64 = marrow.MIC_RING_SAMPLES.to_u64()
+    if st.mic_ring.len() != cap {
+        st.mic_ring = Vec.filled<i16>(cap, 0i16)
+    }
+    let i: u64 = 0u64
+    while i < pcm.len() {
+        let pos: u64 = st.mic_write_pos % cap
+        st.mic_ring[pos] = pcm[i]
+        st.mic_write_pos += 1u64
+        i += 1u64
+    }
+}
+
+/// Copies up to `max_samples` unread captured samples for `mod_slot` as little-endian PCM16 into
+/// `out_le` (must hold at least `max_samples * 2` bytes), advancing only `mod_slot`'s read cursor.
+@budget(max_heap_allocs: 0)
+pub fn rt_mic_read_le(mut b: HostBridge, mod_slot: u32, max_samples: u64, mut out_le: [u8]) -> u32 {
+    if mod_slot >= MAX_MOD_SLOTS || max_samples == 0u64 || out_le.len() < 2u64 {
+        return 0u32
+    }
+    let su: u64 = mod_slot.to_u64()
+    if !b.audio.mic_holds[su] {
+        return 0u32
+    }
+    let cap: u64 = b.audio.mic_ring.len()
+    if cap == 0u64 {
+        return 0u32
+    }
+    let wp: u64 = b.audio.mic_write_pos
+    let oldest: u64 = if wp > cap { wp - cap } else { 0u64 }
+    let cur_raw: u64 = b.audio.mic_read_pos[su]
+    let cur: u64 = if cur_raw < oldest { oldest } else { cur_raw }
+    let avail: u64 = if wp > cur { wp - cur } else { 0u64 }
+    let fit: u64 = out_le.len() / 2u64
+    let want: u64 = if max_samples > fit { fit } else { max_samples }
+    let take: u64 = if avail > want { want } else { avail }
+    let i: u64 = 0u64
+    while i < take {
+        let s: i16 = b.audio.mic_ring[(cur + i) % cap]
+        wire.put_u16_le(mut out_le, i * 2u64, marrow.pcm_i16_to_u16(s))
+        i += 1u64
+    }
+    b.audio.mic_read_pos[su] = cur + take
+    take.to_u32()
+}
+
+/// Returns the enumerated capture device name at `index`, or `""` when past the end or headless.
+pub fn rt_mic_device(b: HostBridge, index: u32) -> str {
+    if rt_audio_is_headless(b) {
+        return ""
+    }
+    let idx: u64 = index.to_u64()
+    if idx >= b.audio.mic_devices.len() {
+        return ""
+    }
+    b.audio.mic_devices[idx].clone()
+}
+
+/// Closes every audio stream and releases any microphone hold owned by `slot`.
+/// Returns the number of playback streams closed.
+pub fn rt_audio_close_slot(mut b: HostBridge, slot: u32) -> u32 {
+    if slot >= MAX_MOD_SLOTS {
+        return 0u32
+    }
+    let closed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < b.audio.streams.len() {
+        if b.audio.streams[i].owner_slot == slot {
+            let was_sent: bool = b.audio.streams[i].open_sent
+            let id: u32 = b.audio.streams[i].id
+            let _ = try { b.audio.streams.swap_remove(i)? } catch { NotFound { .. } => rt_audio_empty_entry() }
+            if was_sent {
+                rt_audio_queue_close(mut b.audio, id)
+            }
+            closed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    rt_mic_close_slot(mut b, slot)
+    closed
+}
+
+/// Closes every audio stream and releases any microphone hold owned by slots in `base_slot .. base_slot + count`.
+pub fn rt_audio_close_range(mut b: HostBridge, base_slot: u32, count: u32) -> u32 {
+    if base_slot >= MAX_MOD_SLOTS || count == 0u32 {
+        return 0u32
+    }
+    let max_n: u32 = MAX_MOD_SLOTS - base_slot
+    let lim: u32 = if count < max_n { count } else { max_n }
+    let total: u32 = 0u32
+    let i: u32 = 0u32
+    while i < lim {
+        total += rt_audio_close_slot(mut b, base_slot + i)
+        i += 1u32
+    }
+    total
+}
+
+/// Closes all playback streams and all microphone holds on `st`.
+/// When `emit_host_close` is `true`, queues a `MAU1_OP_CLOSE_ALL` record for the host.
+pub fn rt_audio_reset_state(mut st: AudioBridgeState, emit_host_close: bool) {
+    let had_sent: bool = st.mic_open_sent || st.pending_closes.len() > 0u64
+    let i: u64 = 0u64
+    while i < st.streams.len() {
+        if st.streams[i].open_sent {
+            had_sent = true
+        }
+        i += 1u64
+    }
+    st.streams.clear()
+    st.pending_closes.clear()
+    st.mic_holds = [false; 256]
+    st.mic_hold_count = 0u32
+    let s: u64 = 0u64
+    while s < 256u64 {
+        st.mic_read_pos[s] = st.mic_write_pos
+        s += 1u64
+    }
+    st.mic_state = marrow.MIC_CLOSED
+    st.mic_device = ""
+    st.mic_cmd_pending = RT_MIC_CMD_NONE
+    st.mic_open_sent = false
+    if emit_host_close && had_sent {
+        st.pending_close_all = true
+    } else if !emit_host_close {
+        st.pending_close_all = false
+    }
+}
+
+/// Closes all playback streams and all microphone holds on `b`.
+pub fn rt_audio_close_all(mut b: HostBridge, emit_host_close: bool) {
+    rt_audio_reset_state(mut b.audio, emit_host_close)
+}
+
+/// Applies one validated `MAM1` host-to-native mirror record to `st`. Returns `false` if malformed.
+pub fn rt_audio_apply_mirror_record(mut st: AudioBridgeState, rec: [u8]) -> bool {
+    if rec.len() < MAM1_MIN_RECORD_BYTES || wire.get_u32_le(rec, 0u64) != MAM1_MAGIC {
+        return false
+    }
+    let op: u32 = wire.get_u32_le(rec, 4u64)
+    if op == MAM1_OP_STREAM_PROGRESS {
+        if rec.len() != 20u64 {
+            return false
+        }
+        let sid: u32 = wire.get_u32_le(rec, 8u64)
+        let played: u64 = wire.get_u64_le(rec, 12u64)
+        if rt_audio_find_stream(st, sid) is .Some(idx) {
+            let w: u64 = st.streams[idx].written_total
+            let clamped: u64 = if played > w { w } else { played }
+            if clamped > st.streams[idx].played_total {
+                st.streams[idx].played_total = clamped
+            }
+        }
+        true
+    } else if op == MAM1_OP_MIC_STATE {
+        if rec.len() != 12u64 {
+            return false
+        }
+        let state: u32 = wire.get_u32_le(rec, 8u64)
+        if state > marrow.MIC_FAILED {
+            return false
+        }
+        if st.mic_hold_count > 0u32 || state == marrow.MIC_CLOSED || state == marrow.MIC_FAILED {
+            st.mic_state = state
+        }
+        true
+    } else if op == MAM1_OP_MIC_PCM {
+        if rec.len() < 12u64 {
+            return false
+        }
+        let count: u64 = wire.get_u32_le(rec, 8u64).to_u64()
+        if count > AUDIO_RING_MAX_PCM_SAMPLES.to_u64() || 12u64 + count * 2u64 != rec.len() {
+            return false
+        }
+        if count == 0u64 || st.mic_hold_count == 0u32 {
+            return true
+        }
+        let cap: u64 = marrow.MIC_RING_SAMPLES.to_u64()
+        if st.mic_ring.len() != cap {
+            st.mic_ring = Vec.filled<i16>(cap, 0i16)
+        }
+        let i: u64 = 0u64
+        while i < count {
+            let s: i16 = marrow.pcm_u16_to_i16(wire.get_u16_le(rec, 12u64 + i * 2u64))
+            st.mic_ring[st.mic_write_pos % cap] = s
+            st.mic_write_pos += 1u64
+            i += 1u64
+        }
+        true
+    } else if op == MAM1_OP_MIC_DEVICES {
+        if rec.len() < 12u64 {
+            return false
+        }
+        let count: u64 = wire.get_u32_le(rec, 8u64).to_u64()
+        if count > marrow.MIC_MAX_DEVICES.to_u64() {
+            return false
+        }
+        let parsed: Vec<str> = Vec.with_capacity<str>(count)
+        let off: u64 = 12u64
+        let i: u64 = 0u64
+        while i < count {
+            if off + 2u64 > rec.len() {
+                return false
+            }
+            let nlen: u64 = wire.get_u16_le(rec, off).to_u64()
+            off += 2u64
+            if nlen > marrow.MIC_MAX_DEVICE_NAME_BYTES.to_u64() || off + nlen > rec.len() {
+                return false
+            }
+            let name_opt: Option<str> = try {
+                .Some(std.text.from_utf8_slice(rec[off..(off + nlen)])?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            let .Some(name) = name_opt else {
+                return false
+            }
+            parsed.push(move name)
+            off += nlen
+            i += 1u64
+        }
+        if off != rec.len() {
+            return false
+        }
+        st.mic_devices = move parsed
+        true
+    } else if op == MAM1_OP_RESET_ALL {
+        if rec.len() != 8u64 {
+            return false
+        }
+        rt_audio_reset_state(mut st, false)
+        true
+    } else {
+        false
+    }
+}
+
+/// Drains up to `max_records` `MAM1` records from `ring_addr` into `st`.
+pub fn rt_drain_audio_mirror_ring(
+    mut st: AudioBridgeState,
+    ring_addr: u64,
+    ring_len: u64,
+    max_records: u32,
+) -> u32 needs { sys.SysC } {
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || max_records == 0u32
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u32
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u32
+    }
+    let first_len: i64 = dual_ring_peek_len(ring_addr)
+    if first_len == DUAL_RING_EMPTY || first_len == DUAL_RING_CORRUPT {
+        return 0u32
+    }
+    let buf: Vec<u8> = Vec.new<u8>()
+    let applied: u32 = 0u32
+    let seen: u32 = 0u32
+    let cur_len: i64 = first_len
+    while seen < max_records && cur_len >= 0i64 {
+        seen += 1u32
+        let rec_len: u64 = cur_len.to_u64()
+        if rec_len < MAM1_MIN_RECORD_BYTES || rec_len > MAM1_MAX_RECORD_BYTES {
+            let drop_buf: [u8; 0] = []
+            let _d: i64 = dual_ring_pop(ring_addr, mut drop_buf)
+        } else {
+            while buf.len() < rec_len {
+                buf.push(0u8)
+            }
+            let bv = buf.view_of_mut()
+            let got: i64 = dual_ring_pop(ring_addr, mut bv[0u64..rec_len])
+            if got == cur_len {
+                if rt_audio_apply_mirror_record(mut st, buf.view_of()[0u64..rec_len]) {
+                    applied += 1u32
+                }
+            } else if got == DUAL_RING_CORRUPT {
+                break
+            }
+        }
+        cur_len = dual_ring_peek_len(ring_addr)
+    }
+    applied
+}
+
+/// Synchronizes `b.audio` from the host-published `CFG_AUDIO_MIRROR_RING` `DualSpscRing`.
+pub fn rt_sync_audio_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    let cfg_opt: Option<str> = b.config.lookup(CFG_AUDIO_MIRROR_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.audio_mirror_ring_cfg,
+        mut b.audio_mirror_ring_addr,
+        mut b.audio_mirror_ring_len,
+    )
+    if b.audio_mirror_ring_addr == 0u64 {
+        return 0u32
+    }
+    let applied: u32 = rt_drain_audio_mirror_ring(
+        mut b.audio,
+        b.audio_mirror_ring_addr,
+        b.audio_mirror_ring_len,
+        RT_AUDIO_MIRROR_DRAIN_MAX,
+    )
+    if applied == 0u32
+        && b.diag_ring_addr != 0u64
+        && dual_ring_peek_len(b.audio_mirror_ring_addr) == DUAL_RING_CORRUPT
+    {
+        let _d: bool = dual_ring_diag_push(
+            b.diag_ring_addr,
+            DIAG_SEV_WARN,
+            DIAG_NO_MOD_SLOT,
+            "AUDIO_MIRROR_RING_CORRUPT",
+            "corrupt header or record framing in marrow.audio_mirror_ring",
+        )
+    }
+    applied
+}
+
+priv fn rt_audio_has_pending(st: AudioBridgeState) -> bool {
+    if st.pending_close_all || st.pending_closes.len() > 0u64 || st.mic_cmd_pending != RT_MIC_CMD_NONE {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < st.streams.len() {
+        if !st.streams[i].open_sent
+            || st.streams[i].place_dirty
+            || st.streams[i].unsent_off < st.streams[i].unsent_pcm.len()
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Flushes pending `MAU1` audio and microphone commands into `CFG_AUDIO_CMD_RING`.
+/// Retains unsent commands and PCM samples when the ring is unbound or full.
+/// Returns the number of `MAU1` records pushed.
+pub fn rt_flush_pending_audio(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if !rt_audio_has_pending(b.audio) {
+        return 0u64
+    }
+    let cfg_opt: Option<str> = b.config.lookup(CFG_AUDIO_CMD_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.audio_cmd_ring_cfg,
+        mut b.audio_cmd_ring_addr,
+        mut b.audio_cmd_ring_len,
+    )
+    let ring_addr: u64 = b.audio_cmd_ring_addr
+    let ring_len: u64 = b.audio_cmd_ring_len
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u64
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u64
+    }
+    let sent: u64 = 0u64
+    if b.audio.pending_close_all {
+        let rec8: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut rec8, 0u64, MAU1_MAGIC)
+        wire.put_u32_le(mut rec8, 4u64, MAU1_OP_CLOSE_ALL)
+        if !dual_ring_push(ring_addr, rec8) {
+            return 0u64
+        }
+        b.audio.pending_close_all = false
+        b.audio.pending_closes.clear()
+        sent += 1u64
+    }
+    // 1. Stream closes first so host frees OpenAL sources before new opens.
+    if b.audio.pending_closes.len() > 0u64 {
+        let rec12: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut rec12, 0u64, MAU1_MAGIC)
+        wire.put_u32_le(mut rec12, 4u64, MAU1_OP_STREAM_CLOSE)
+        let ci: u64 = 0u64
+        let cn: u64 = b.audio.pending_closes.len()
+        while ci < cn {
+            wire.put_u32_le(mut rec12, 8u64, b.audio.pending_closes[ci])
+            if !dual_ring_push(ring_addr, rec12) {
+                break
+            }
+            sent += 1u64
+            ci += 1u64
+        }
+        if ci >= cn {
+            b.audio.pending_closes.clear()
+        } else {
+            if ci > 0u64 {
+                let rem: u64 = cn - ci
+                let k: u64 = 0u64
+                while k < rem {
+                    b.audio.pending_closes[k] = b.audio.pending_closes[ci + k]
+                    k += 1u64
+                }
+                while b.audio.pending_closes.len() > rem {
+                    let _ = try { b.audio.pending_closes.pop()? } catch { NotFound { .. } => 0u32 }
+                }
+            }
+            return sent
+        }
+    }
+    // 2. Coalesced microphone open/close.
+    if b.audio.mic_cmd_pending == RT_MIC_CMD_CLOSE {
+        let rec8: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut rec8, 0u64, MAU1_MAGIC)
+        wire.put_u32_le(mut rec8, 4u64, MAU1_OP_MIC_CLOSE)
+        if !dual_ring_push(ring_addr, rec8) {
+            return sent
+        }
+        b.audio.mic_cmd_pending = RT_MIC_CMD_NONE
+        b.audio.mic_open_sent = false
+        sent += 1u64
+    } else if b.audio.mic_cmd_pending == RT_MIC_CMD_OPEN {
+        let raw: [u8] = b.audio.mic_device
+        let nlen: u64 = if raw.len() > marrow.MIC_MAX_DEVICE_NAME_BYTES.to_u64() {
+            marrow.MIC_MAX_DEVICE_NAME_BYTES.to_u64()
+        } else {
+            raw.len()
+        }
+        let mrec: [u8; 268] = [0u8; 268]
+        wire.put_u32_le(mut mrec, 0u64, MAU1_MAGIC)
+        wire.put_u32_le(mut mrec, 4u64, MAU1_OP_MIC_OPEN)
+        wire.put_u32_le(mut mrec, 8u64, nlen.to_u32())
+        let bi: u64 = 0u64
+        while bi < nlen {
+            mrec[12u64 + bi] = raw[bi]
+            bi += 1u64
+        }
+        if !dual_ring_push(ring_addr, mrec[0u64..(12u64 + nlen)]) {
+            return sent
+        }
+        b.audio.mic_cmd_pending = RT_MIC_CMD_NONE
+        b.audio.mic_open_sent = true
+        sent += 1u64
+    }
+    // 3. Active stream opens, placements, and chunked PCM writes.
+    let wrec: [u8; 2064] = [0u8; 2064]
+    let si: u64 = 0u64
+    while si < b.audio.streams.len() {
+        let sid: u32 = b.audio.streams[si].id
+        if !b.audio.streams[si].open_sent {
+            let orec: [u8; 12] = [0u8; 12]
+            wire.put_u32_le(mut orec, 0u64, MAU1_MAGIC)
+            wire.put_u32_le(mut orec, 4u64, MAU1_OP_STREAM_OPEN)
+            wire.put_u32_le(mut orec, 8u64, sid)
+            if !dual_ring_push(ring_addr, orec) {
+                return sent
+            }
+            b.audio.streams[si].open_sent = true
+            sent += 1u64
+        }
+        if b.audio.streams[si].place_dirty {
+            let prec: [u8; 44] = [0u8; 44]
+            wire.put_u32_le(mut prec, 0u64, MAU1_MAGIC)
+            wire.put_u32_le(mut prec, 4u64, MAU1_OP_STREAM_PLACE)
+            wire.put_u32_le(mut prec, 8u64, sid)
+            wire.put_f64_le(mut prec, 12u64, b.audio.streams[si].pos.x)
+            wire.put_f64_le(mut prec, 20u64, b.audio.streams[si].pos.y)
+            wire.put_f64_le(mut prec, 28u64, b.audio.streams[si].pos.z)
+            wire.put_f32_le(mut prec, 36u64, b.audio.streams[si].gain)
+            wire.put_u32_le(mut prec, 40u64, if b.audio.streams[si].relative { 1u32 } else { 0u32 })
+            if !dual_ring_push(ring_addr, prec) {
+                return sent
+            }
+            b.audio.streams[si].place_dirty = false
+            sent += 1u64
+        }
+        let plen: u64 = b.audio.streams[si].unsent_pcm.len()
+        while b.audio.streams[si].unsent_off < plen {
+            let off: u64 = b.audio.streams[si].unsent_off
+            let rem: u64 = plen - off
+            let chunk: u64 = if rem > RT_AUDIO_FLUSH_CHUNK_SAMPLES { RT_AUDIO_FLUSH_CHUNK_SAMPLES } else { rem }
+            wire.put_u32_le(mut wrec, 0u64, MAU1_MAGIC)
+            wire.put_u32_le(mut wrec, 4u64, MAU1_OP_STREAM_WRITE)
+            wire.put_u32_le(mut wrec, 8u64, sid)
+            wire.put_u32_le(mut wrec, 12u64, chunk.to_u32())
+            let k: u64 = 0u64
+            while k < chunk {
+                wire.put_u16_le(mut wrec, 16u64 + k * 2u64, marrow.pcm_i16_to_u16(b.audio.streams[si].unsent_pcm[off + k]))
+                k += 1u64
+            }
+            if !dual_ring_push(ring_addr, wrec[0u64..(16u64 + chunk * 2u64)]) {
+                return sent
+            }
+            b.audio.streams[si].unsent_off = off + chunk
+            sent += 1u64
+        }
+        if b.audio.streams[si].unsent_off >= plen && plen > 0u64 {
+            b.audio.streams[si].unsent_pcm.clear()
+            b.audio.streams[si].unsent_off = 0u64
+        }
+        si += 1u64
+    }
+    sent
+}

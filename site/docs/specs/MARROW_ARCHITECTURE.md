@@ -111,7 +111,7 @@ Every mod crosses two capability firewalls:
 
 ## 4. SDK v3 & Append-Only `.bmod` Vtable ABI v4
 
-`packages/sdk` (`namespace marrow`, `SDK_VERSION = 3`) exposes **13** capability-split, side-scoped services and **175** opcodes generated from `packages/core/wire/sdk_schema.blood` into `packages/sdk/opcodes_gen.blood` (`SDK_SCHEMA_HASH = 0xD4CB3CDF305D6FB0`):
+`packages/sdk` (`namespace marrow`, `SDK_VERSION = 3`) exposes **15** capability-split, side-scoped services and **185** opcodes generated from `packages/core/wire/sdk_schema.blood` into `packages/sdk/opcodes_gen.blood` (`SDK_SCHEMA_HASH = 0x0E35FF827C5260FD`):
 
 | ID | Service | Ops | Capability | Side |
 |---:|---|---:|---|---|
@@ -128,11 +128,13 @@ Every mod crosses two capability firewalls:
 | `10` | `Data` | 5 | `.WorldRead`, `.Assets`, `.Gen`, or `.Machine` | Common |
 | `11` | `InputWrite` | 3 | `.InputWrite` | Client |
 | `12` | `MenuWrite` | 4 | `.MenuWrite` | Client |
+| `13` | `Audio` | 5 | `.Audio` | Client |
+| `14` | `Mic` | 5 | `.Mic` | Client |
 
 - **No silent defaults:** Service traits have no silent fallback bodies; denied or broken `.bmod` calls fail loudly via `VtableInvoker.on_error`.
-- **In-memory testing:** `marrow.SimHost` implements all 13 services with zero JVM or GPU.
+- **In-memory testing:** `marrow.SimHost` implements all 15 services with zero JVM or GPU.
 - **State, events, and interop:** Typed `StateLease<T>`, `BlockEvent`, `CommandEvent`, `CombatEvent`, `EventOutcome`, `DamageOutcome`, and `CraftInput`/`CraftOutput` live in `packages/sdk/state.blood`. `PortBus` uses open namespaced `u64` domains (`marrow.port_domain_id`). Item metadata uses `packages/game/component` (`ComponentInternTable`, `MCP1`).
-- **`.bmod` vtable ABI v4 (`packages/core/abi_vtable`):** `ABI_VTABLE_MAGIC = 0x4D56_5431` (`"MVT1"`), `ABI_VTABLE_VERSION = 4`, `BmodHeader = 88 B`, `MarrowServiceVtable = 168 B`. `fn_log_call` (`48`) and `fn_alloc_scratch` (`56`) sit in the fixed 64-byte header; service trampolines append at `64 + 8 * svc_id`. `loader.blood` validates `SDK_SCHEMA_HASH` with append-only `SDK1` prefix compatibility (see `VERSIONING.md` Section 2.4).
+- **`.bmod` vtable ABI v4 (`packages/core/abi_vtable`):** `ABI_VTABLE_MAGIC = 0x4D56_5431` (`"MVT1"`), `ABI_VTABLE_VERSION = 4`, `BmodHeader = 88 B`, `MarrowServiceVtable = 184 B`. `fn_log_call` (`48`) and `fn_alloc_scratch` (`56`) sit in the fixed 64-byte header; service trampolines append at `64 + 8 * svc_id`. `loader.blood` validates `SDK_SCHEMA_HASH` with append-only `SDK1` prefix compatibility (see `VERSIONING.md` Section 2.4).
 
 ---
 

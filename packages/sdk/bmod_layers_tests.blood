@@ -1063,6 +1063,8 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                 marrow.Data = BmodDataLayer(ctx),
                 marrow.InputWrite = BmodInputWriteLayer(ctx),
                 marrow.MenuWrite = BmodMenuWriteLayer(ctx),
+                marrow.Audio = BmodAudioLayer(ctx),
+                marrow.Mic = BmodMicLayer(ctx),
             } {
                 match svc {
                     0u32 => {
@@ -1207,6 +1209,22 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert !MenuWrite.menu_button(1i32, 0i32)
                         assert !MenuWrite.menu_place_recipe(1i32, 1u32, false)
                         assert !MenuWrite.menu_select_trade(1i32, 0u32)
+                    },
+                    13u32 => {
+                        assert Audio.stream_open() == 0u32
+                        let pcm: [i16; 2] = [100i16, -100i16]
+                        assert Audio.stream_write(1u32, pcm) == 0u32
+                        assert !Audio.stream_place(1u32, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 1.0f32, true)
+                        assert Audio.stream_queued(1u32) == 0u32
+                        Audio.stream_close(1u32)
+                    },
+                    14u32 => {
+                        assert !Mic.mic_open("")
+                        Mic.mic_close()
+                        assert Mic.mic_state() == MIC_CLOSED
+                        let out: [i16; 4] = [0i16; 4]
+                        assert Mic.mic_read(mut out) == 0u32
+                        assert Mic.mic_device(0u32) == ""
                     },
                     _ => { assert false },
                 }

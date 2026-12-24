@@ -353,25 +353,46 @@ pub const OP_MW_MENU_BUTTON: u32 = 0x0C02u32
 pub const OP_MW_MENU_PLACE_RECIPE: u32 = 0x0C03u32
 /// Generated SDK vtable opcode for `OP_MW_MENU_SELECT_TRADE`.
 pub const OP_MW_MENU_SELECT_TRADE: u32 = 0x0C04u32
+/// Generated SDK vtable opcode for `OP_AUDIO_STREAM_OPEN`.
+pub const OP_AUDIO_STREAM_OPEN: u32 = 0x0D01u32
+/// Generated SDK vtable opcode for `OP_AUDIO_STREAM_WRITE`.
+pub const OP_AUDIO_STREAM_WRITE: u32 = 0x0D02u32
+/// Generated SDK vtable opcode for `OP_AUDIO_STREAM_PLACE`.
+pub const OP_AUDIO_STREAM_PLACE: u32 = 0x0D03u32
+/// Generated SDK vtable opcode for `OP_AUDIO_STREAM_QUEUED`.
+pub const OP_AUDIO_STREAM_QUEUED: u32 = 0x0D04u32
+/// Generated SDK vtable opcode for `OP_AUDIO_STREAM_CLOSE`.
+pub const OP_AUDIO_STREAM_CLOSE: u32 = 0x0D05u32
+/// Generated SDK vtable opcode for `OP_MIC_OPEN`.
+pub const OP_MIC_OPEN: u32 = 0x0E01u32
+/// Generated SDK vtable opcode for `OP_MIC_CLOSE`.
+pub const OP_MIC_CLOSE: u32 = 0x0E02u32
+/// Generated SDK vtable opcode for `OP_MIC_STATE`.
+pub const OP_MIC_STATE: u32 = 0x0E03u32
+/// Generated SDK vtable opcode for `OP_MIC_READ`.
+pub const OP_MIC_READ: u32 = 0x0E04u32
+/// Generated SDK vtable opcode for `OP_MIC_DEVICE`.
+pub const OP_MIC_DEVICE: u32 = 0x0E05u32
 
 /// Total number of canonical SDK services.
-pub const SDK_SERVICE_COUNT: u32 = 13u32
+pub const SDK_SERVICE_COUNT: u32 = 15u32
 
 /// Upper-32-bit magic tag (`"SDK1"`) returned by `bmod_entry(0, 2, 0)` for additive prefix checks.
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 175u32
+pub const SDK_OP_COUNT: u32 = 185u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xD4CB3CDF305D6FB0u64
+pub const SDK_SCHEMA_HASH: u64 = 0x0E35FF827C5260FDu64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[17,12,3,4,4,43,24,21,30,5,5,3,4]"
+pub const SDK_OP_COUNTS_JSON: str = "[17,12,3,4,4,43,24,21,30,5,5,3,4,5,5]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x0E35FF827C5260FDu64 => true,
         0xD4CB3CDF305D6FB0u64 => true,
         0xB0DCC11B2FC9317Au64 => true,
         0xADA51886094E9D5Du64 => true,
@@ -405,6 +426,8 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         10u32 => 5u32,
         11u32 => 3u32,
         12u32 => 4u32,
+        13u32 => 5u32,
+        14u32 => 5u32,
         _ => 0u32,
     }
 }

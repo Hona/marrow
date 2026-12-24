@@ -37,7 +37,7 @@ priv fn world_reader_only() -> u32 needs { Core, WorldRead } {
 
 test "sdk_v2_capability_isolation_and_narrow_provide" {
     assert SDK_V2_SERVICE_COUNT == abi_vtable.SVC_COUNT
-    assert SDK_V2_SERVICE_COUNT == 13u32
+    assert SDK_V2_SERVICE_COUNT == 15u32
 
     let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
     defer sim_close(move s)
@@ -423,7 +423,9 @@ test "a vtable call reaches only granted services and known operations" {
     assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_ADMIN)
     assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_INPUT_WRITE)
     assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_MENU_WRITE)
-    assert !vtable_call_ctx_allows(ctx, 13u32)
+    assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_AUDIO)
+    assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_MIC)
+    assert !vtable_call_ctx_allows(ctx, 15u32)
 
     let null_ctx: VtableCallCtx = VtableCallCtx { vtable_addr: 0u64, host_ctx: 1u64, mod_slot: 0u32, granted_caps: abi_vtable.SVC_ALL_MASK }
     assert vtable_call_ctx_check(null_ctx, abi_vtable.SVC_CORE, OP_CORE_TICK) == abi_vtable.SVC_ERR_BAD_ARG
@@ -2413,7 +2415,83 @@ test "sim_host_world_read_player_name_local_explicit_and_missing" {
     }
     // Prefix schema hashes remain accepted.
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0xD4CB3CDF305D6FB0u64)
     assert is_compatible_sdk_schema_hash(0xB0DCC11B2FC9317Au64)
     assert is_compatible_sdk_schema_hash(0xADA51886094E9D5Du64)
     assert !is_compatible_sdk_schema_hash(0u64)
+}
+
+test "sim_host audio streams and mic capture enforce ownership, bounds, and independent cursors" {
+    assert AUDIO_SAMPLE_RATE == 48000u32
+    assert pcm_u16_to_i16(pcm_i16_to_u16(-32768i16)) == -32768i16
+    assert pcm_u16_to_i16(pcm_i16_to_u16(-1i16)) == -1i16
+    assert pcm_u16_to_i16(pcm_i16_to_u16(0i16)) == 0i16
+    assert pcm_u16_to_i16(pcm_i16_to_u16(32767i16)) == 32767i16
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    sim_mic_set_devices(s, ["Default Mic", "USB Headset"])
+    let s1: u32 = 0u32
+    provide { SimHost(s) } {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 1u16 })
+        s1 = Audio.stream_open()
+        assert s1 != 0u32
+        let pcm: [i16; 4] = [100i16, -200i16, 32767i16, -32768i16]
+        assert Audio.stream_write(s1, pcm) == 4u32
+        assert Audio.stream_queued(s1) == 4u32
+        assert Audio.stream_place(s1, Vec3d { x: 1.5f64, y: 64.0f64, z: -2.0f64 }, 9.0f32, false)
+        let nan64: f64 = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+        let inf32: f32 = std.f32.from_bits(0x7F80_0000u32)
+        assert !Audio.stream_place(s1, Vec3d { x: nan64, y: 0.0f64, z: 0.0f64 }, 1.0f32, true)
+        assert !Audio.stream_place(s1, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, inf32, true)
+
+        // Another mod cannot write, place, query, or close s1.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 2u16 })
+        assert Audio.stream_write(s1, pcm) == 0u32
+        assert !Audio.stream_place(s1, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 0.5f32, true)
+        assert Audio.stream_queued(s1) == 0u32
+        Audio.stream_close(s1)
+
+        // Two mods holding the mic keep independent read cursors and refcount.
+        assert Mic.mic_device(0u32) == "Default Mic"
+        assert Mic.mic_device(1u32) == "USB Headset"
+        assert Mic.mic_device(2u32) == ""
+        assert Mic.mic_open("")
+        assert Mic.mic_state() == MIC_LIVE
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 1u16 })
+        assert Mic.mic_open("")
+        sim_mic_push_pcm(s, [10i16, -20i16, 30i16])
+
+        let out1: [i16; 2] = [0i16; 2]
+        assert Mic.mic_read(mut out1) == 2u32
+        assert out1[0u64] == 10i16 && out1[1u64] == -20i16
+
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 2u16 })
+        let out2: [i16; 4] = [0i16; 4]
+        assert Mic.mic_read(mut out2) == 3u32
+        assert out2[0u64] == 10i16 && out2[1u64] == -20i16 && out2[2u64] == 30i16
+        Mic.mic_close()
+        assert Mic.mic_state() == MIC_LIVE
+
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 1u16 })
+        assert Mic.mic_read(mut out1) == 1u32 && out1[0u64] == 30i16
+        assert Audio.stream_queued(s1) == 4u32
+        assert sim_audio_drain_stream(s, s1, 3u32) == 3u32
+        assert Audio.stream_queued(s1) == 1u32
+        let rem: Vec<i16> = sim_audio_stream_pcm(s, s1)
+        assert rem.len() == 1u64 && rem[0u64] == -32768i16
+        let .Some((p, g, rel)) = sim_audio_stream_placement(s, s1) else { assert false; return }
+        assert p.x == 1.5f64 && g == AUDIO_MAX_GAIN && !rel
+
+        sim_audio_close_slot(s, 1u32)
+        assert Audio.stream_queued(s1) == 0u32
+        assert Mic.mic_state() == MIC_CLOSED
+
+        // Headless mode refuses capture and hides devices.
+        sim_audio_set_headless(s, true)
+        assert Mic.mic_device(0u32) == ""
+        assert !Mic.mic_open("")
+        assert Mic.mic_state() == MIC_FAILED
+    }
 }

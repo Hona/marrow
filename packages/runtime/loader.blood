@@ -103,7 +103,7 @@ pub struct BmodSlot {
     /// it if the running build fails to start or traps into quarantine.
     pub saved_state: Vec<u8>
     /// Little-endian encoded 168-byte `abi_vtable.MarrowServiceVtable` snapshot for this slot.
-    pub vtable_bytes: [u8; 168]
+    pub vtable_bytes: [u8; 184]
     /// Duration of the most recent hook dispatch in microseconds (saturated to `u32.MAX`).
     pub last_us: u32
     /// Monotonic timestamps (nanoseconds) of recent traps inside `BMOD_TRAP_WINDOW_NS`.
@@ -163,7 +163,7 @@ pub fn bmod_slot_empty() -> BmodSlot {
         mods: Vec.new<FusedSiblingEntry>(),
         pack_caps: 0u64,
         saved_state: Vec.new<u8>(),
-        vtable_bytes: [0u8; 168],
+        vtable_bytes: [0u8; 184],
         last_us: 0u32,
         trap_window_ns: [0u64; 3],
         trap_window_len: 0u32,
@@ -599,10 +599,10 @@ pub fn build_slot_vtable(
     host_ctx: u64,
     host_caps_mask: u64,
     mc_code: u32,
-    trampolines: [u64; 13],
+    trampolines: [u64; 15],
     fn_log_call: u64,
     fn_alloc_scratch: u64,
-) -> Option<(abi_vtable.MarrowServiceVtable, [u8; 168])> {
+) -> Option<(abi_vtable.MarrowServiceVtable, [u8; 184])> {
     if mod_slot >= MAX_MOD_SLOTS {
         return .None
     }
@@ -627,13 +627,15 @@ pub fn build_slot_vtable(
     vt.fn_data_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_DATA, eff) { trampolines[10u64] } else { 0u64 }
     vt.fn_input_write_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_INPUT_WRITE, eff) { trampolines[11u64] } else { 0u64 }
     vt.fn_menu_write_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_MENU_WRITE, eff) { trampolines[12u64] } else { 0u64 }
+    vt.fn_audio_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_AUDIO, eff) { trampolines[13u64] } else { 0u64 }
+    vt.fn_mic_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_MIC, eff) { trampolines[14u64] } else { 0u64 }
     vt.fn_log_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_CORE, eff) { fn_log_call } else { 0u64 }
     vt.fn_alloc_scratch = fn_alloc_scratch
 
     if abi_vtable.check_service_vtable(vt) != abi_vtable.VtableErr.Ok {
         return .None
     }
-    let encoded: [u8; 168] = [0u8; 168]
+    let encoded: [u8; 184] = [0u8; 184]
     if !abi_vtable.vtable_encode(vt, mut encoded) {
         return .None
     }
@@ -661,6 +663,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     let _bones: u32 = marrow.SimGpuVfxState.free_bones_for_owner(mut b.sim.vfx, slot)
     rt_input_write_clear_slot(mut b, slot)
     let _menu_drop: u32 = rt_menu_actions_drop_slot(mut b, slot)
+    let _audio_drop: u32 = rt_audio_close_slot(mut b, slot)
     rt_slot_mod_id_clear(mut b, slot)
 }
 
@@ -711,6 +714,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     let _bones: u32 = marrow.SimGpuVfxState.free_bones_for_owner(mut b_sl5[0u64].sim.vfx, slot)
     rt_input_write_clear_slot(mut b_sl5[0u64], slot)
     let _menu_drop: u32 = rt_menu_actions_drop_slot(mut b_sl5[0u64], slot)
+    let _audio_drop: u32 = rt_audio_close_slot(mut b_sl5[0u64], slot)
 }
 
 priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC } {
@@ -730,6 +734,7 @@ priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC }
     while i < lim {
         rt_input_write_clear_slot(mut b_sl6[0u64], base_slot + i)
         let _mdrop: u32 = rt_menu_actions_drop_slot(mut b_sl6[0u64], base_slot + i)
+        let _adrop: u32 = rt_audio_close_slot(mut b_sl6[0u64], base_slot + i)
         i += 1u32
     }
 }
@@ -756,6 +761,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_pending_clipboard_clear(mut b_sl7[0u64])
     rt_pending_chats_clear(mut b_sl7[0u64])
     rt_menu_actions_clear(mut b_sl7[0u64])
+    rt_audio_close_all(mut b_sl7[0u64], true)
     rt_pending_component_interns_clear(mut b_sl7[0u64])
     b_sl7[0u64].sim.interned_components.clear()
     b_sl7[0u64].sim.interned_component_bytes = 0u64
@@ -830,7 +836,7 @@ priv fn quarantine_fused_siblings_c_and_loader(mut ldr: BmodLoader, base_slot: u
             ldr.slots[su].quarantined = false
             ldr.slots[su].hooks_mask = 0u64
             ldr.slots[su].granted_caps = 0u64
-            ldr.slots[su].vtable_bytes = [0u8; 168]
+            ldr.slots[su].vtable_bytes = [0u8; 184]
         }
         i += 1u32
     }
@@ -970,7 +976,7 @@ priv fn quarantine_pack_slots(mut ldr: BmodLoader, slot: u32, reason: str) needs
     ldr.slots[idx].quarantined = true
     ldr.slots[idx].hooks_mask = 0u64
     ldr.slots[idx].granted_caps = 0u64
-    ldr.slots[idx].vtable_bytes = [0u8; 168]
+    ldr.slots[idx].vtable_bytes = [0u8; 184]
     ldr.last_error = reason.clone()
     let (_qroot, cnt): (u32, u32) = quarantine_fused_siblings_c_and_loader(mut ldr, root)
     if cnt == 0u32 {
@@ -1010,7 +1016,7 @@ pub fn quarantine_slot(mut ldr: BmodLoader, slot: u32, reason: str) needs { RtC 
     ldr.slots[in_idx].hooks_mask = 0u64
     ldr.slots[in_idx].granted_caps = 0u64
     if slot != root {
-        ldr.slots[in_idx].vtable_bytes = [0u8; 168]
+        ldr.slots[in_idx].vtable_bytes = [0u8; 184]
     }
     ldr.last_error = reason.clone()
     sync_slot_c_state(slot, false, true, 0u64)
@@ -1195,7 +1201,7 @@ priv struct StagedModule {
     priv hooks_mask: u64
     priv granted: u64
     priv mod_id_hash: u64
-    priv vtable: [u8; 168]
+    priv vtable: [u8; 184]
     priv per_slot_dispatch: bool
 }
 
@@ -1452,7 +1458,7 @@ priv fn check_staged_module(
     }
 
     let granted: u64 = hdr.caps_required & allowed_caps & host_caps_mask & abi_vtable.SVC_ALL_MASK
-    let tramps: [u64; 13] = [0u64; 13]
+    let tramps: [u64; 15] = [0u64; 15]
     let si: u32 = 0u32
     while si < abi_vtable.SVC_COUNT {
         tramps[si.to_u64()] = RtC.mrt_svc_trampoline_addr(si)
@@ -1530,7 +1536,7 @@ priv fn bind_module(
     slot: u32,
     mods: [FusedSiblingEntry],
     granted: u64,
-    vtable: [u8; 168],
+    vtable: [u8; 184],
 ) -> Result<(), BmodLoadError> needs { sys.SysC, RtC } {
     sys.SysC.msys_mem_write(RtC.mrt_vtable_addr(slot), vtable)
     if grant_slot_run(mut ldr, slot, mods, granted) {
@@ -1762,7 +1768,7 @@ priv fn rehearse_module(
         .Ok { .. } => start_module(slot, run_len, next.dyn_slot, frame_addr, state),
         .Err { error } => .Err(move error),
     }
-    let old_vtable: [u8; 168] = ldr.slots[slot.to_u64()].vtable_bytes
+    let old_vtable: [u8; 184] = ldr.slots[slot.to_u64()].vtable_bytes
     if was_per_slot {
         sys.SysC.msys_mem_write(RtC.mrt_vtable_addr(slot), old_vtable)
         let rk: u32 = 0u32
@@ -1992,7 +1998,7 @@ priv fn install_module(
             if k > 0u64 {
                 ldr.slots[su].dyn_slot = NO_DYN_SLOT
                 ldr.slots[su].path = ""
-                ldr.slots[su].vtable_bytes = [0u8; 168]
+                ldr.slots[su].vtable_bytes = [0u8; 184]
             }
             k += 1u64
         }
@@ -6594,6 +6600,10 @@ priv fn svc_dispatch_decoded(
         svc_dispatch_input_write(bh, mod_slot, op, in_bytes)
     } else if svc_id == abi_vtable.SVC_MENU_WRITE {
         svc_dispatch_menu_write(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if svc_id == abi_vtable.SVC_AUDIO {
+        svc_dispatch_audio(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if svc_id == abi_vtable.SVC_MIC {
+        svc_dispatch_mic(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -6841,6 +6851,222 @@ priv fn svc_dispatch_menu_write(
         match res {
             .Ok { value } => svc_reply_bool(out_ptr, out_cap, value),
             .Err { error } => error,
+        }
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_audio(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_AUDIO_STREAM_OPEN {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_audio_mirror_from_bridge(mut b_sl[0u64])
+        let id: u32 = rt_audio_stream_open(mut b_sl[0u64], mod_slot)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_u32(out_ptr, out_cap, id)
+    } else if op == marrow.OP_AUDIO_STREAM_WRITE {
+        if in_bytes.len() < 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let stream: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let count: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        if count > (in_bytes.len() - 8u64) / 2u64 || 8u64 + count * 2u64 != in_bytes.len() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_audio_mirror_from_bridge(mut b_sl[0u64])
+        let accepted: u32 = rt_audio_stream_write_le(mut b_sl[0u64], mod_slot, stream, in_bytes[8u64..in_bytes.len()], count)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_u32(out_ptr, out_cap, accepted)
+    } else if op == marrow.OP_AUDIO_STREAM_PLACE {
+        if in_bytes.len() != 36u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let stream: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let x: f64 = wire.get_f64_le(in_bytes, 4u64)
+        let y: f64 = wire.get_f64_le(in_bytes, 12u64)
+        let z: f64 = wire.get_f64_le(in_bytes, 20u64)
+        let gain: f32 = wire.get_f32_le(in_bytes, 28u64)
+        let rel_raw: u32 = wire.get_u32_le(in_bytes, 32u64)
+        if rel_raw > 1u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_audio_mirror_from_bridge(mut b_sl[0u64])
+        let res: Result<bool, i32> = rt_audio_stream_place(
+            mut b_sl[0u64],
+            mod_slot,
+            stream,
+            marrow.Vec3d { x, y, z },
+            gain,
+            rel_raw == 1u32,
+        )
+        rt_box_put<HostBridge>(bh, move b_bx)
+        match res {
+            .Ok { value } => svc_reply_bool(out_ptr, out_cap, value),
+            .Err { error } => error,
+        }
+    } else if op == marrow.OP_AUDIO_STREAM_QUEUED {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let stream: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_audio_mirror_from_bridge(mut b_sl[0u64])
+        let q: u32 = rt_audio_stream_queued(b_sl[0u64], mod_slot, stream)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_u32(out_ptr, out_cap, q)
+    } else if op == marrow.OP_AUDIO_STREAM_CLOSE {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let stream: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_audio_mirror_from_bridge(mut b_sl[0u64])
+        let _c: bool = rt_audio_stream_close(mut b_sl[0u64], mod_slot, stream)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        abi_vtable.SVC_ERR_OK
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_mic(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_MIC_OPEN {
+        if in_bytes.len() < 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let nlen: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+        if nlen > marrow.MIC_MAX_DEVICE_NAME_BYTES.to_u64() || 4u64 + nlen != in_bytes.len() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let dev_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(in_bytes[4u64..(4u64 + nlen)])?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        let .Some(dev) = dev_opt else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_audio_mirror_from_bridge(mut b_sl[0u64])
+        let ok: bool = rt_mic_open(mut b_sl[0u64], mod_slot, dev)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_MIC_CLOSE {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_audio_mirror_from_bridge(mut b_sl[0u64])
+        rt_mic_close_slot(mut b_sl[0u64], mod_slot)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_MIC_STATE {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_audio_mirror_from_bridge(mut b_sl[0u64])
+        let st: u32 = rt_mic_state(b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_u32(out_ptr, out_cap, st)
+    } else if op == marrow.OP_MIC_READ {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req_max: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+        let fit: u64 = (out_cap.to_u64() - 4u64) / 2u64
+        let ring_max: u64 = marrow.MIC_RING_SAMPLES.to_u64()
+        let want0: u64 = if req_max > fit { fit } else { req_max }
+        let want: u64 = if want0 > ring_max { ring_max } else { want0 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_audio_mirror_from_bridge(mut b_sl[0u64])
+        if want <= 1024u64 {
+            let stack_out: [u8; 2052] = [0u8; 2052]
+            let got: u32 = rt_mic_read_le(mut b_sl[0u64], mod_slot, want, mut stack_out[4u64..(4u64 + want * 2u64)])
+            rt_box_put<HostBridge>(bh, move b_bx)
+            wire.put_u32_le(mut stack_out, 0u64, got)
+            return svc_reply_bytes(out_ptr, out_cap, stack_out[0u64..(4u64 + got.to_u64() * 2u64)])
+        }
+        let out_vec: Vec<u8> = Vec.filled<u8>(4u64 + want * 2u64, 0u8)
+        let ov = out_vec.view_of_mut()
+        let got: u32 = rt_mic_read_le(mut b_sl[0u64], mod_slot, want, mut ov[4u64..(4u64 + want * 2u64)])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        wire.put_u32_le(mut ov, 0u64, got)
+        svc_reply_bytes(out_ptr, out_cap, out_vec.view_of()[0u64..(4u64 + got.to_u64() * 2u64)])
+    } else if op == marrow.OP_MIC_DEVICE {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let idx: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_audio_mirror_from_bridge(mut b_sl[0u64])
+        let name: str = rt_mic_device(b_sl[0u64], idx)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if name.len() == 0u64 {
+            svc_reply_u8(out_ptr, out_cap, 0u8)
+        } else {
+            svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, name)
         }
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP

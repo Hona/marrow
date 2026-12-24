@@ -158,6 +158,7 @@ jobs:
           fetch_jar fastutil.jar "https://libraries.minecraft.net/it/unimi/dsi/fastutil/8.5.19/fastutil-8.5.19.jar" "34847c23d75288da05c8027eb4475dfffdef1600"
           fetch_jar joml.jar "https://libraries.minecraft.net/org/joml/joml/1.10.9/joml-1.10.9.jar" "438e036486bad66b189bff385dd07dea4f74a146"
           fetch_jar lwjgl.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang.jar" "bf4235b75bf1925989f832cd6953d001aff8dd86"
+          fetch_jar lwjgl-openal.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-openal/3.4.3-mojang/lwjgl-openal-3.4.3-mojang.jar" "d854a5d9fe6fd46dc5a0b5ab983600aace583986"
           fetch_jar lwjgl-sdl.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-sdl/3.4.3-mojang/lwjgl-sdl-3.4.3-mojang.jar" "aabafe0964d7cc00ee316640c5bed52b3e630760"
           fetch_jar lwjgl-spvc.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-spvc/3.4.3-mojang/lwjgl-spvc-3.4.3-mojang.jar" "4b81afdf569715e1e9a089b376960c77de292f4e"
           fetch_jar lwjgl-shaderc.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-shaderc/3.4.3-mojang/lwjgl-shaderc-3.4.3-mojang.jar" "f6ee5cf5ecc748953ab4fbe68701e748e4c6d884"

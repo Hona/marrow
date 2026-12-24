@@ -116,7 +116,9 @@ test "hook_required_caps covers all 45 hooks and matches canonical Cap Gate" {
     assert caps_to_svc_mask(CAP_MENU_WRITE) == (SVC_BIT_CORE | SVC_BIT_MENU_WRITE)
     assert caps_to_svc_mask(CAP_SAVE) == (SVC_BIT_CORE | SVC_BIT_SAVE)
     assert caps_to_svc_mask(CAP_WORLD_WRITE) == (SVC_BIT_CORE | SVC_BIT_WORLD_WRITE | SVC_BIT_SAVE)
-    assert caps_to_svc_mask(CAP_ENGINE_MASK) == 0x1FFFu64
+    assert caps_to_svc_mask(CAP_AUDIO) == (SVC_BIT_CORE | SVC_BIT_AUDIO)
+    assert caps_to_svc_mask(CAP_MIC) == (SVC_BIT_CORE | SVC_BIT_MIC)
+    assert caps_to_svc_mask(CAP_ENGINE_MASK) == 0x7FFFu64
     let save_svcs: Vec<str> = cap_service_names(CAP_SAVE)
     assert save_svcs.len() == 2u64
     assert save_svcs[0u64] == "marrow.Core"
@@ -127,12 +129,14 @@ test "hook_required_caps covers all 45 hooks and matches canonical Cap Gate" {
     assert hud_svcs[1u64] == "marrow.Ui"
 
     let all_svcs: Vec<str> = cap_service_names(CAP_ENGINE_MASK)
-    assert all_svcs.len() == 13u64
+    assert all_svcs.len() == 15u64
     assert all_svcs[5u64] == "marrow.Ui"
     assert all_svcs[6u64] == "marrow.Gpu"
     assert all_svcs[10u64] == "marrow.Data"
     assert all_svcs[11u64] == "marrow.InputWrite"
     assert all_svcs[12u64] == "marrow.MenuWrite"
+    assert all_svcs[13u64] == "marrow.Audio"
+    assert all_svcs[14u64] == "marrow.Mic"
     let si: u64 = 0u64
     let round_mask: u64 = 0u64
     while si < all_svcs.len() {
@@ -144,7 +148,7 @@ test "hook_required_caps covers all 45 hooks and matches canonical Cap Gate" {
         }
         si += 1u64
     }
-    assert round_mask == 0x1FFFu64
+    assert round_mask == 0x7FFFu64
 
     assert svc_bit_from_name("marrow.Host").is_none()
     assert svc_bit_from_name("marrow.UiV2").is_none()
@@ -580,7 +584,7 @@ test "emit_bmod_entry_shim matches dynload.c and abi_vtable contract" {
     assert shim.contains("pub const BMOD_ABI_VERSION: u32 = 4u32")
     assert shim.contains("    0x31u8, 0x54u8, 0x56u8, 0x4du8, 0x04u8, 0x00u8, 0x00u8, 0x00u8,")
     assert shim.contains("pub const BMOD_HEADER_SIZE: u32 = 88u32")
-    assert shim.contains("pub const BMOD_VTABLE_SIZE: u32 = 168u32")
+    assert shim.contains("pub const BMOD_VTABLE_SIZE: u32 = 184u32")
     assert shim.contains("pub const BMOD_HOOKS_MASK: u64 = 0x0000000000000044u64")
     assert shim.contains("pub const BMOD_MANIFEST_CAPS: u64 = 0x0000000000000010u64")
     assert shim.contains("pub const BMOD_CAPS_REQUIRED: u64 = 0x0000000000000021u64")
@@ -841,7 +845,7 @@ test "codegen shims block identifier and sandbox escape on hostile inputs" {
     // C11 trampoline guards against u64 pointer wraparound and null pointers with non-zero lengths.
     let tramp: str = emit_bmod_tramp_c()
     assert tramp.contains("UINT64_MAX - 32u")
-    assert tramp.contains("UINT64_MAX - 168u")
+    assert tramp.contains("UINT64_MAX - 184u")
     assert tramp.contains("in_n > 0u && in_p == NULL")
     assert tramp.contains("out_n > 0u && out_p == NULL")
 
@@ -1555,6 +1559,8 @@ test "hook side masks match canonical wire ABI and SDK schemas and scope generat
     assert !srv_shim.contains("marrow.Input =")
     assert !srv_shim.contains("marrow.InputWrite =")
     assert !srv_shim.contains("marrow.MenuWrite =")
+    assert !srv_shim.contains("marrow.Audio =")
+    assert !srv_shim.contains("marrow.Mic =")
 
     // A .Client hook never receives WorldWrite or Admin even with CAP_ENGINE_MASK.
     let cli_shim: str = emit_bmod_entry_shim("both", HOOK_HUD_2D, CAP_ENGINE_MASK, [])
@@ -1563,6 +1569,8 @@ test "hook side masks match canonical wire ABI and SDK schemas and scope generat
     assert cli_shim.contains("marrow.Input = marrow.BmodInputLayer(ctx)")
     assert cli_shim.contains("marrow.InputWrite = marrow.BmodInputWriteLayer(ctx)")
     assert cli_shim.contains("marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx)")
+    assert cli_shim.contains("marrow.Audio = marrow.BmodAudioLayer(ctx)")
+    assert cli_shim.contains("marrow.Mic = marrow.BmodMicLayer(ctx)")
     assert !cli_shim.contains("marrow.WorldWrite =")
     assert !cli_shim.contains("marrow.Admin =")
 

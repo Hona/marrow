@@ -990,8 +990,10 @@ public final class InputDpiSyncTest {
     private static void testLogicalActionAndInputWriteAbi() {
         eq(HostAbi.CAP_INPUT_WRITE, 1L << 10, "CAP_INPUT_WRITE bit");
         eq(HostAbi.CAP_SAVE, 1L << 12, "CAP_SAVE bit");
-        eq(HostAbi.CAP_ENGINE_MASK, 0x0000_1FFFL, "CAP_ENGINE_MASK includes CAP_INPUT_WRITE, CAP_MENU_WRITE, and CAP_SAVE");
-        eq(HostAbi.CAP_VALID_MASK, 0x0007_1FFFL, "CAP_VALID_MASK includes CAP_INPUT_WRITE, CAP_MENU_WRITE, and CAP_SAVE");
+        eq(HostAbi.CAP_AUDIO, 1L << 13, "CAP_AUDIO bit");
+        eq(HostAbi.CAP_MIC, 1L << 14, "CAP_MIC bit");
+        eq(HostAbi.CAP_ENGINE_MASK, 0x0000_7FFFL, "CAP_ENGINE_MASK includes bits 0..14");
+        eq(HostAbi.CAP_VALID_MASK, 0x0007_7FFFL, "CAP_VALID_MASK includes bits 0..14 and 16..18");
         eq(HostAbi.ACTION_COUNT, 9, "ACTION_COUNT");
         eq(HostAbi.ACTION_VALID_MASK, 0x1FF, "ACTION_VALID_MASK");
         eq(HostAbi.EV_ACTION_STATE, 24, "EV_ACTION_STATE opcode");

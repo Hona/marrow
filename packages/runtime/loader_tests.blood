@@ -184,7 +184,7 @@ test "bmod_loader_header_validation_vtable_nulling_and_quarantine" {
             && e7 == abi_vtable.VtableErr.CapsDenied
 
         // Build 168 B vtable and verify ungranted fn_*_call pointers are strictly nulled.
-        let tramps: [u64; 13] = [0u64; 13]
+        let tramps: [u64; 15] = [0u64; 15]
         let si: u32 = 0u32
         while si < abi_vtable.SVC_COUNT {
             tramps[si.to_u64()] = RtC.mrt_svc_trampoline_addr(si)
@@ -226,7 +226,7 @@ test "bmod_loader_header_validation_vtable_nulling_and_quarantine" {
         assert vt.fn_log_call == 0x9999u64
 
         // Null trampoline for a granted service fails closed.
-        let bad_tramps: [u64; 13] = tramps
+        let bad_tramps: [u64; 15] = tramps
         bad_tramps[abi_vtable.SVC_UI.to_u64()] = 0u64
         assert build_slot_vtable(3u32, granted, 0u64, abi_vtable.SVC_ALL_MASK, wire.MC_26_1_2, bad_tramps, 0u64, 0u64).is_none()
 
@@ -661,7 +661,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 175u32
+        assert total_ops == 185u32
 
         // Contiguous WorldRead opcodes through OP_WR_PLAYER_NAME (0x0715) and bounds check at 0x0716.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -3046,7 +3046,7 @@ priv struct MockReloadState {
 }
 
 priv fn mock_reload_view(slot: u32) -> str needs { sys.SysC, RtC } {
-    let vt: [u8; 168] = [0u8; 168]
+    let vt: [u8; 184] = [0u8; 184]
     sys.SysC.msys_mem_copy(RtC.mrt_vtable_addr(slot), mut vt)
     let none: [u8; 0] = []
     let out: [u8; 8] = [0u8; 8]
@@ -5992,8 +5992,8 @@ priv fn lt_zero_alloc_chunk_force(
 
 test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
     provide { sys.SysC, RtC } {
-        assert abi_vtable.VTABLE_BYTES == 168u64
-        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 168u64
+        assert abi_vtable.VTABLE_BYTES == 184u64
+        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 184u64
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
         assert marrow.OP_WW_CHUNK_FORCE == 0x0814u32
         assert marrow.CHUNK_FORCE_REQ_WIRE_BYTES == 16u64
@@ -6345,8 +6345,8 @@ priv fn lt_make_len_prefixed(body: [u8]) -> Vec<u8> {
 
 test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
     provide { sys.SysC, RtC } {
-        assert abi_vtable.VTABLE_BYTES == 168u64
-        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 168u64
+        assert abi_vtable.VTABLE_BYTES == 184u64
+        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 184u64
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
 
         ensure_slots()
@@ -6644,8 +6644,8 @@ priv fn lt_zero_alloc_drops_and_ci_dispatch(
 
 test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
     provide { sys.SysC, RtC } {
-        assert abi_vtable.VTABLE_BYTES == 168u64
-        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 168u64
+        assert abi_vtable.VTABLE_BYTES == 184u64
+        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 184u64
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
         assert wire.OUT_SUPPRESS_VANILLA_DROPS == (1u32 << 12u32)
         assert wire.CMD_COMPONENT_INTERN == 34u16
@@ -10423,9 +10423,9 @@ test "cap_save_grants_save_only_and_denies_world_write" {
 
         // Vtable for a .Save-only mod exposes fn_save_call and nulls fn_world_write_call and fn_menu_write_call
         // (CAP_SAVE is bit 12, which must not alias SVC_BIT_MENU_WRITE at bit 12).
-        let tramps: [u64; 13] = [
+        let tramps: [u64; 15] = [
             0x100u64, 0x101u64, 0x102u64, 0x103u64, 0x104u64, 0x105u64, 0x106u64,
-            0x107u64, 0x108u64, 0x109u64, 0x10Au64, 0x10Bu64, 0x10Cu64,
+            0x107u64, 0x108u64, 0x109u64, 0x10Au64, 0x10Bu64, 0x10Cu64, 0x10Du64, 0x10Eu64,
         ]
         let .Some((vt_save, _enc_save)) = build_slot_vtable(
             s_save, caps_save, 0u64, abi_vtable.SVC_ALL_MASK, wire.MC_26_4_1, tramps, 0x200u64, 0x201u64,
@@ -10579,5 +10579,213 @@ test "world_read_player_name_mem1_and_vtable_round_trip" {
             assert marrow.WorldRead.player_name(12u32) == ""
             assert marrow.WorldRead.player_name(999u32) == ""
         }
+    }
+}
+
+test "issue_192_audio_and_mic_vtable_ownership_bounds_and_lifecycle" {
+    provide { sys.SysC, RtC } {
+        let am_len: u64 = dual_ring_total_bytes(16384u64)
+        let am_addr: u64 = RtC.mrt_alloc_zero(am_len)
+        let ac_len: u64 = dual_ring_total_bytes(16384u64)
+        let ac_addr: u64 = RtC.mrt_alloc_zero(ac_len)
+        assert am_addr != 0u64 && ac_addr != 0u64
+        defer RtC.mrt_free(am_addr)
+        defer RtC.mrt_free(ac_addr)
+        assert dual_ring_init(am_addr, 16384u64)
+        assert dual_ring_init(ac_addr, 16384u64)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.config.insert(CFG_AUDIO_MIRROR_RING.clone(), "${am_addr}:${am_len}")
+        b0.config.insert(CFG_AUDIO_CMD_RING.clone(), "${ac_addr}:${ac_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_a: u32 = 8u32
+        let slot_b: u32 = 9u32
+        let slot_nocap: u32 = 10u32
+        let full_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_AUDIO | abi_vtable.SVC_BIT_MIC
+        RtC.mrt_slot_caps_set(slot_a, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_b, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+
+        let ctx_a: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_a, granted_caps: full_caps,
+        }
+        let ctx_b: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_b, granted_caps: full_caps,
+        }
+
+        // 1. Missing-cap and .Server hook calls return SVC_ERR_DENIED.
+        let empty: [u8; 0] = []
+        let u32_out: [u8; 4] = [0u8; 4]
+        let bool_out: [u8; 1] = [0u8; 1]
+        assert lt_raw_mrt_call(abi_vtable.SVC_AUDIO, slot_nocap, marrow.OP_AUDIO_STREAM_OPEN, empty, mut u32_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_MIC, slot_nocap, marrow.OP_MIC_STATE, empty, mut u32_out) == abi_vtable.SVC_ERR_DENIED
+
+        let b_srv: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_srv.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move b_srv)
+        assert lt_raw_mrt_call(abi_vtable.SVC_AUDIO, slot_a, marrow.OP_AUDIO_STREAM_OPEN, empty, mut u32_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_MIC, slot_a, marrow.OP_MIC_STATE, empty, mut u32_out) == abi_vtable.SVC_ERR_DENIED
+        let b_cli: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_cli.is_server_hook = false
+        rt_slot_put<HostBridge>(bh, move b_cli)
+
+        // 2. Non-finite stream_place returns SVC_ERR_BAD_ARG.
+        let bad_place: [u8; 36] = [0u8; 36]
+        wire.put_u32_le(mut bad_place, 0u64, 1u32)
+        wire.put_f64_le(mut bad_place, 4u64, std.f64.from_bits(0x7FF8_0000_0000_0000u64))
+        assert lt_raw_mrt_call(abi_vtable.SVC_AUDIO, slot_a, marrow.OP_AUDIO_STREAM_PLACE, bad_place, mut bool_out) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_f64_le(mut bad_place, 4u64, 0.0f64)
+        wire.put_f32_le(mut bad_place, 28u64, std.f32.from_bits(0x7F80_0000u32))
+        assert lt_raw_mrt_call(abi_vtable.SVC_AUDIO, slot_a, marrow.OP_AUDIO_STREAM_PLACE, bad_place, mut bool_out) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // 3. Stream ownership, gain clamping, MAU1 flush, and MAM1 monotonic progress.
+        let sa: u32 = 0u32
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Audio = marrow.BmodAudioLayer(ctx_a), marrow.Mic = marrow.BmodMicLayer(ctx_a) } {
+                sa = marrow.Audio.stream_open()
+                assert sa != 0u32
+                let pcm: [i16; 4] = [100i16, -200i16, 32767i16, -32768i16]
+                assert marrow.Audio.stream_write(sa, pcm) == 4u32
+                assert marrow.Audio.stream_queued(sa) == 4u32
+                assert marrow.Audio.stream_place(sa, marrow.Vec3d { x: 3.0f64, y: 65.0f64, z: -4.0f64 }, 10.0f32, false)
+            }
+            // slot_b cannot write, place, query, or close slot_a's stream.
+            provide { marrow.Audio = marrow.BmodAudioLayer(ctx_b) } {
+                let pcm: [i16; 2] = [1i16, 2i16]
+                assert marrow.Audio.stream_write(sa, pcm) == 0u32
+                assert !marrow.Audio.stream_place(sa, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 1.0f32, true)
+                assert marrow.Audio.stream_queued(sa) == 0u32
+                marrow.Audio.stream_close(sa)
+            }
+        }
+
+        // Flush MAU1 and verify OPEN, PLACE (gain clamped to 4.0), WRITE.
+        let b_fl: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_flush_pending_audio(mut b_fl) == 3u64
+        rt_slot_put<HostBridge>(bh, move b_fl)
+        let rbuf: [u8; 256] = [0u8; 256]
+        assert dual_ring_pop(ac_addr, mut rbuf) == 12i64
+        assert wire.get_u32_le(rbuf, 0u64) == MAU1_MAGIC && wire.get_u32_le(rbuf, 4u64) == MAU1_OP_STREAM_OPEN && wire.get_u32_le(rbuf, 8u64) == sa
+        assert dual_ring_pop(ac_addr, mut rbuf) == 44i64
+        assert wire.get_u32_le(rbuf, 4u64) == MAU1_OP_STREAM_PLACE && wire.get_f32_le(rbuf, 36u64) == marrow.AUDIO_MAX_GAIN
+        assert dual_ring_pop(ac_addr, mut rbuf) == 24i64
+        assert wire.get_u32_le(rbuf, 4u64) == MAU1_OP_STREAM_WRITE && wire.get_u32_le(rbuf, 12u64) == 4u32
+        assert marrow.pcm_u16_to_i16(wire.get_u16_le(rbuf, 22u64)) == -32768i16
+
+        // Push MAM1_OP_STREAM_PROGRESS (3 of 4 played) and MAM1_OP_MIC_DEVICES.
+        let prog: [u8; 20] = [0u8; 20]
+        wire.put_u32_le(mut prog, 0u64, MAM1_MAGIC)
+        wire.put_u32_le(mut prog, 4u64, MAM1_OP_STREAM_PROGRESS)
+        wire.put_u32_le(mut prog, 8u64, sa)
+        wire.put_u64_le(mut prog, 12u64, 3u64)
+        assert dual_ring_push(am_addr, prog)
+
+        let dev_rec: [u8; 18] = [0u8; 18]
+        wire.put_u32_le(mut dev_rec, 0u64, MAM1_MAGIC)
+        wire.put_u32_le(mut dev_rec, 4u64, MAM1_OP_MIC_DEVICES)
+        wire.put_u32_le(mut dev_rec, 8u64, 1u32)
+        wire.put_u16_le(mut dev_rec, 12u64, 4u16)
+        dev_rec[14u64] = 'M'
+        dev_rec[15u64] = 'i'
+        dev_rec[16u64] = 'c'
+        dev_rec[17u64] = '1'
+        assert dual_ring_push(am_addr, dev_rec)
+
+        // 4. Bounded queue cap (96000) and multi-mod mic refcount + independent read cursors.
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Audio = marrow.BmodAudioLayer(ctx_a), marrow.Mic = marrow.BmodMicLayer(ctx_a) } {
+                assert marrow.Audio.stream_queued(sa) == 1u32
+                assert marrow.Mic.mic_device(0u32) == "Mic1"
+                assert marrow.Mic.mic_device(1u32) == ""
+                assert marrow.Mic.mic_open("Mic1")
+                assert marrow.Mic.mic_state() == marrow.MIC_OPENING
+            }
+            provide { marrow.Mic = marrow.BmodMicLayer(ctx_b) } {
+                assert marrow.Mic.mic_open("")
+            }
+        }
+        // Only one MAU1_OP_MIC_OPEN emitted for both holds.
+        let b_mf: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_flush_pending_audio(mut b_mf) == 1u64
+        // Verify bounded queue rejects past AUDIO_MAX_QUEUED_SAMPLES.
+        let big: Vec<u8> = Vec.filled<u8>(4000u64, 0u8)
+        let pushed_total: u32 = 0u32
+        let iter: u32 = 0u32
+        while iter < 60u32 {
+            pushed_total += rt_audio_stream_write_le(mut b_mf, slot_a, sa, big.view_of(), 2000u64)
+            iter += 1u32
+        }
+        assert pushed_total == marrow.AUDIO_MAX_QUEUED_SAMPLES - 1u32
+        assert rt_audio_stream_queued(b_mf, slot_a, sa) == marrow.AUDIO_MAX_QUEUED_SAMPLES
+        rt_slot_put<HostBridge>(bh, move b_mf)
+        assert dual_ring_pop(ac_addr, mut rbuf) == 16i64
+        assert wire.get_u32_le(rbuf, 4u64) == MAU1_OP_MIC_OPEN
+
+        // Push MAM1_OP_MIC_STATE(LIVE) + MAM1_OP_MIC_PCM([11, -22, 33]).
+        let mst: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut mst, 0u64, MAM1_MAGIC)
+        wire.put_u32_le(mut mst, 4u64, MAM1_OP_MIC_STATE)
+        wire.put_u32_le(mut mst, 8u64, marrow.MIC_LIVE)
+        assert dual_ring_push(am_addr, mst)
+        let mpcm: [u8; 18] = [0u8; 18]
+        wire.put_u32_le(mut mpcm, 0u64, MAM1_MAGIC)
+        wire.put_u32_le(mut mpcm, 4u64, MAM1_OP_MIC_PCM)
+        wire.put_u32_le(mut mpcm, 8u64, 3u32)
+        wire.put_u16_le(mut mpcm, 12u64, marrow.pcm_i16_to_u16(11i16))
+        wire.put_u16_le(mut mpcm, 14u64, marrow.pcm_i16_to_u16(-22i16))
+        wire.put_u16_le(mut mpcm, 16u64, marrow.pcm_i16_to_u16(33i16))
+        assert dual_ring_push(am_addr, mpcm)
+
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Mic = marrow.BmodMicLayer(ctx_a) } {
+                assert marrow.Mic.mic_state() == marrow.MIC_LIVE
+                let oa: [i16; 2] = [0i16; 2]
+                assert marrow.Mic.mic_read(mut oa) == 2u32
+                assert oa[0u64] == 11i16 && oa[1u64] == -22i16
+            }
+            provide { marrow.Mic = marrow.BmodMicLayer(ctx_b) } {
+                let ob: [i16; 4] = [0i16; 4]
+                assert marrow.Mic.mic_read(mut ob) == 3u32
+                assert ob[0u64] == 11i16 && ob[1u64] == -22i16 && ob[2u64] == 33i16
+            }
+        }
+
+        // 5. Quarantine/reload cleanup of slot_a closes sa, drops slot_a's mic hold, keeps mic open for slot_b.
+        clear_bridge_input_write_range(slot_a, 1u32)
+        let b_qa: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b_qa.audio.streams.len() == 0u64
+        assert b_qa.audio.mic_hold_count == 1u32
+        assert b_qa.audio.mic_state == marrow.MIC_LIVE
+        assert rt_flush_pending_audio(mut b_qa) == 1u64
+        rt_slot_put<HostBridge>(bh, move b_qa)
+        assert dual_ring_pop(ac_addr, mut rbuf) == 12i64
+        assert wire.get_u32_le(rbuf, 4u64) == MAU1_OP_STREAM_CLOSE && wire.get_u32_le(rbuf, 8u64) == sa
+
+        // Unload cleanup of slot_b releases the last mic hold and emits MAU1_OP_MIC_CLOSE.
+        reset_bridge_slot_state(slot_b)
+        let b_ub: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b_ub.audio.mic_hold_count == 0u32
+        assert b_ub.audio.mic_state == marrow.MIC_CLOSED
+        assert rt_flush_pending_audio(mut b_ub) == 1u64
+        // Headless without marrow.mic.wav refuses mic_open and hides devices.
+        b_ub.config.insert("marrow.headless".clone(), "true".clone())
+        assert !rt_mic_open(mut b_ub, slot_a, "")
+        assert rt_mic_state(b_ub) == marrow.MIC_FAILED
+        assert rt_mic_device(b_ub, 0u32) == ""
+        rt_slot_put<HostBridge>(bh, move b_ub)
+        assert dual_ring_pop(ac_addr, mut rbuf) == 8i64
+        assert wire.get_u32_le(rbuf, 4u64) == MAU1_OP_MIC_CLOSE
     }
 }

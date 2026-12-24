@@ -60,6 +60,14 @@ pub const CFG_REDSTONE_MIRROR_RING: str = "marrow.redstone_mirror_ring"
 /// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_REDSTONE_ACTION_RING: str = "marrow.redstone_action_ring"
 
+/// Config key carrying the host-published off-heap client audio/mic mirror (`MAM1`)
+/// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_AUDIO_MIRROR_RING: str = "marrow.audio_mirror_ring"
+
+/// Config key carrying the host-published off-heap client audio/mic command (`MAU1`)
+/// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_AUDIO_CMD_RING: str = "marrow.audio_cmd_ring"
+
 /// Config key carrying the unsigned decimal `abi_vtable.SVC_BIT_*` mask advertised by the
 /// active host adapter for `Core.host_caps_mask` (empty resets to the `host_flags` default).
 pub const CFG_HOST_SVC_CAPS_MASK: str = "marrow.host_svc_caps_mask"
@@ -73,6 +81,8 @@ pub const RT_SVC_CLIENT_ONLY_MASK: u64 = abi_vtable.SVC_BIT_INPUT
     | abi_vtable.SVC_BIT_GPU
     | abi_vtable.SVC_BIT_INPUT_WRITE
     | abi_vtable.SVC_BIT_MENU_WRITE
+    | abi_vtable.SVC_BIT_AUDIO
+    | abi_vtable.SVC_BIT_MIC
 
 /// Bitmask of server-only `abi_vtable.SVC_BIT_*` services excluded on remote client-only sessions.
 pub const RT_SVC_SERVER_ONLY_MASK: u64 = abi_vtable.SVC_BIT_ADMIN | abi_vtable.SVC_BIT_WORLD_WRITE
@@ -80,7 +90,7 @@ pub const RT_SVC_SERVER_ONLY_MASK: u64 = abi_vtable.SVC_BIT_ADMIN | abi_vtable.S
 /// `abi_vtable.SVC_BIT_*` mask advertised by a dedicated server host (`0x079D`).
 pub const RT_SVC_DEDICATED_SERVER_MASK: u64 = abi_vtable.SVC_ALL_MASK & (~RT_SVC_CLIENT_ONLY_MASK)
 
-/// `abi_vtable.SVC_BIT_*` mask advertised by a remote client-only host (`0x1EEF`).
+/// `abi_vtable.SVC_BIT_*` mask advertised by a remote client-only host (`0x7EEF`).
 pub const RT_SVC_CLIENT_REMOTE_MASK: u64 = abi_vtable.SVC_ALL_MASK & (~RT_SVC_SERVER_ONLY_MASK)
 
 /// Returns the default `abi_vtable.SVC_BIT_*` host capability mask for `host_flags`.
@@ -295,7 +305,7 @@ pub shareable extern service RtC {
     fn mrt_free(addr: u64) = "mrt_free"
     /// Copies `len` bytes from raw address `src_addr` to `dst_addr` (null-checked).
     fn mrt_mem_copy_raw(dst_addr: u64, src_addr: u64, len: u64) = "mrt_mem_copy_raw"
-    /// Returns the 8-byte-aligned off-heap base address of the 168-byte vtable for `slot` (`0..255`).
+    /// Returns the 8-byte-aligned off-heap base address of the 184-byte vtable for `slot` (`0..255`).
     fn mrt_vtable_addr(slot: u32) -> u64 = "mrt_vtable_addr"
     /// Updates the lock-free capability bitmask and active/quarantine flags for `slot` (`0..255`).
     fn mrt_slot_caps_set(slot: u32, caps: u64, flags: u32) = "mrt_slot_caps_set"
@@ -679,6 +689,20 @@ pub struct HostBridge {
     pub pending_redstone_actions: Vec<PendingRedstoneAction>
     /// Distinct `(dim, x, y, z)` positions already sent an `RT_REDSTONE_OP_WATCH` subscription.
     pub redstone_watched: world_mirror.RedstoneOverrides
+    /// Cached off-heap `DualSpscRing` address parsed from `CFG_AUDIO_MIRROR_RING` (`0` when unset).
+    pub audio_mirror_ring_addr: u64
+    /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_AUDIO_MIRROR_RING`.
+    pub audio_mirror_ring_len: u64
+    /// Cached raw `CFG_AUDIO_MIRROR_RING` descriptor matching `(audio_mirror_ring_addr, audio_mirror_ring_len)`.
+    pub audio_mirror_ring_cfg: str
+    /// Cached off-heap `DualSpscRing` address parsed from `CFG_AUDIO_CMD_RING` (`0` when unset).
+    pub audio_cmd_ring_addr: u64
+    /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_AUDIO_CMD_RING`.
+    pub audio_cmd_ring_len: u64
+    /// Cached raw `CFG_AUDIO_CMD_RING` descriptor matching `(audio_cmd_ring_addr, audio_cmd_ring_len)`.
+    pub audio_cmd_ring_cfg: str
+    /// Client-only `marrow.Audio` playback streams and `marrow.Mic` capture state.
+    pub audio: AudioBridgeState
 }
 
 /// Active in-memory `.mvid` (`MVID1`) lossless stream accumulator flushed atomically on stop.
@@ -1098,6 +1122,13 @@ pub fn HostBridge.new() -> HostBridge {
         redstone_action_ring_cfg: "",
         pending_redstone_actions: Vec.new<PendingRedstoneAction>(),
         redstone_watched: world_mirror.RedstoneOverrides.with_capacity(4u64),
+        audio_mirror_ring_addr: 0u64,
+        audio_mirror_ring_len: 0u64,
+        audio_mirror_ring_cfg: "",
+        audio_cmd_ring_addr: 0u64,
+        audio_cmd_ring_len: 0u64,
+        audio_cmd_ring_cfg: "",
+        audio: rt_audio_state_new(),
     }
 }
 
