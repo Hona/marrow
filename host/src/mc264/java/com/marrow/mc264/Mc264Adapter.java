@@ -377,6 +377,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final WorldActs acts;
     /** Server-safe {@code marrow:bulk} ({@code MBL1}) bridge with isolated server/client schedulers. */
     private final Mc264BulkNet bulkNet;
+    /** Server-safe {@code MWQ1} async saved-chunk and ephemeral terrain-preview executor (#363, #364). */
+    private final Mc264WorldQuery worldQuery;
     /** What is around the local player on another's server; client thread only. */
     private final SenseFeed clientSenses = new SenseFeed();
     private final byte[] serverInvBuf = new byte[PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES];
@@ -637,6 +639,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.clientRecipes = this.runtime.isDedicatedServer() ? null : new Mc264ClientRecipes();
         this.acts = new WorldActs(this.runtime);
         this.bulkNet = new Mc264BulkNet(this.runtime);
+        this.worldQuery = new Mc264WorldQuery(this.runtime);
         this.stackSerializer = new Mc264StackSerializer(
             this::resolveRegistryAccess,
             this::resolveItemByHash,
@@ -654,6 +657,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public Mc264BulkNet bulkNet() {
         return bulkNet;
+    }
+
+    public Mc264WorldQuery worldQuery() {
+        return worldQuery;
     }
 
     /** Returns the canonical {@code Renderpearl} / {@code MRHI} world-render bridge, or null on a dedicated server. */
@@ -882,6 +889,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setClientCommandListener(null);
         audio.shutdown();
         bulkNet.shutdown();
+        worldQuery.shutdown();
         if (!runtime.isDedicatedServer() && runtime.isAgentEnabled()) {
             Mc264AgentDriver.reset(true);
             runtime.inputNormalizer().setKeyModsMask(0);
@@ -7490,6 +7498,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         Path worldDir = srv.getWorldPath(LevelResource.ROOT);
         ad.worldIdentity.onServerLoadLevel(srv, ad.runtime);
+        ad.worldQuery.onServerLoadLevel(srv);
         boolean worldLoaded = false;
         try {
             ad.runtime.onWorldLoad(worldDir);
@@ -9568,6 +9577,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             ad.drainServerChunkIngest(srv);
             ad.bulkNet.onServerTickBefore(srv);
+            ad.worldQuery.onServerTickBefore(srv);
         }
         ad.runtime.onServerTick(srv);
         if (ad.runtime.isInitialized()) {
@@ -9587,6 +9597,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.drainRedstoneActions();
             }
             ad.bulkNet.onServerTickAfter(srv);
+            ad.worldQuery.onServerTickAfter(srv);
             ad.syncServerWorldProbes();
             if (ad.runtime.isAgentEnabled()) {
                 Mc264ServerState.publish(srv, ad.runtime);
@@ -9633,6 +9644,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         ad.acts.stop(srv);
+        ad.worldQuery.onServerStop();
     }
 
     /**
@@ -9691,6 +9703,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.transientToMcId.clear();
             ad.acts.stop(srv);
             ad.bulkNet.onServerStop();
+            ad.worldQuery.onServerStop();
             EntityMoves.stop(srv);
             ad.serverPlayerInvHashes.clear();
             ad.serverPlayerInvGens.clear();

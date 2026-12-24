@@ -1,0 +1,319 @@
+namespace wire
+
+// Canonical `MTS1` v1 terrain-sample grid wire format (little-endian) and
+// shared `MWQ1` v1 async world-query sideband ring constants (#363, #364, #365).
+//
+// `MTS1` 32-byte header:
+//   0x00 magic: u32 (`0x3153_544D`, ASCII "MTS1")
+//   0x04 version: u16 (`1`)
+//   0x06 flags: u16 (`MCS1_FLAG_PREVIEW_*` bits: 8, 16, 32, 64; all others 0)
+//   0x08 dim: i32
+//   0x0C origin_x: i32 (block X of sample `(0, 0)`)
+//   0x10 origin_z: i32 (block Z of sample `(0, 0)`)
+//   0x14 step: u16 (`1 | 2 | 4 | 8 | 16`)
+//   0x16 count_x: u16 (`>= 1`)
+//   0x18 count_z: u16 (`>= 1`, `count_x * count_z <= 1024`)
+//   0x1A accuracy: u8 (`1 = BASE_NOISE`)
+//   0x1B reserved: u8 (must be `0`)
+//   0x1C sea_level: i16
+//   0x1E min_y: i16
+//
+// Followed by `count_x * count_z` 16-byte records in row-major order `z * count_x + x`:
+//   0x00 surface_y: i16 (top non-air including fluid; `min_y - 1` clamped if empty)
+//   0x02 floor_y: i16 (top solid/non-fluid; `min_y - 1` clamped if none)
+//   0x04 top_state: u32 (global BlockState ID at `floor_y`, or `0` if none/unresolved)
+//   0x08 fluid_state: u32 (global BlockState ID at `surface_y` when fluid, else `0`)
+//   0x0C biome_id: u32 (numeric ID in `minecraft:worldgen/biome`)
+
+/// Little-endian FourCC magic for canonical `MTS1` terrain-sample grids (`"MTS1"`).
+pub const MTS1_MAGIC: u32 = 0x3153_544Du32
+
+/// Current `MTS1` wire format version (`1`).
+pub const MTS1_VERSION: u16 = 1u16
+
+/// Fixed byte length of the `MTS1` header (`32`).
+pub const MTS1_HEADER_BYTES: u64 = 32u64
+
+/// Fixed byte length of one `MTS1` column sample record (`16`).
+pub const MTS1_RECORD_BYTES: u64 = 16u64
+
+/// Maximum total samples (`count_x * count_z`) permitted in one `MTS1` grid (`1,024`).
+pub const MTS1_MAX_SAMPLES: u64 = 1024u64
+
+/// Maximum total byte length of one `MTS1` payload (`32 + 1024 * 16 = 16,416`).
+pub const MTS1_MAX_BYTES: u64 = MTS1_HEADER_BYTES + MTS1_MAX_SAMPLES * MTS1_RECORD_BYTES
+
+/// `MTS1` header flag: ephemeral preview data, not persisted to the save (`8`).
+pub const MTS1_FLAG_PREVIEW_ONLY: u16 = MCS1_FLAG_PREVIEW_ONLY
+
+/// `MTS1` header flag: at least one mod `on_terrain_preview` provider contributed (`16`).
+pub const MTS1_FLAG_HAS_MOD_PREVIEW: u16 = MCS1_FLAG_HAS_MOD_PREVIEW
+
+/// `MTS1` header flag: an active worldgen mod lacks a terrain-preview provider (`32`).
+pub const MTS1_FLAG_UNPREVIEWED_GEN_MOD: u16 = MCS1_FLAG_UNPREVIEWED_GEN_MOD
+
+/// `MTS1` header flag: a terrain-preview provider skipped, timed out, or failed (`64`).
+pub const MTS1_FLAG_PREVIEW_PARTIAL: u16 = MCS1_FLAG_PREVIEW_PARTIAL
+
+/// Bitmask of all defined `MTS1` v1 header flags (`0x0078`).
+pub const MTS1_FLAG_VALID_MASK: u16 =
+    MTS1_FLAG_PREVIEW_ONLY
+    | MTS1_FLAG_HAS_MOD_PREVIEW
+    | MTS1_FLAG_UNPREVIEWED_GEN_MOD
+    | MTS1_FLAG_PREVIEW_PARTIAL
+
+/// `MTS1` accuracy: base noise column and noise biome sample (`1`).
+pub const MTS1_ACCURACY_BASE_NOISE: u8 = MCS1_ACCURACY_BASE_NOISE
+
+/// Little-endian FourCC magic for `MWQ1` async world-query sideband rings (`"MWQ1"`).
+pub const MWQ1_MAGIC: u32 = 0x3151_574Du32
+
+/// Current `MWQ1` sideband ring record version (`1`).
+pub const MWQ1_VERSION: u8 = 1u8
+
+/// `MWQ1` request op: list saved region coordinates `(rx, rz)` in a dimension.
+pub const MWQ1_REQ_REGIONS: u8 = 1u8
+
+/// `MWQ1` request op: read the 128-byte chunk presence bitmask of region `(rx, rz)`.
+pub const MWQ1_REQ_REGION_MASK: u8 = 2u8
+
+/// `MWQ1` request op: read one saved (or currently loaded) chunk column as `MCS1`.
+pub const MWQ1_REQ_SAVED_CHUNK: u8 = 3u8
+
+/// `MWQ1` request op: sample ephemeral ungenerated terrain (`MTS1` or `MCS1`).
+pub const MWQ1_REQ_TERRAIN_SAMPLE: u8 = 4u8
+
+/// `MWQ1` request op: cancel one query (`id != 0`) or all queries for `mod_slot` (`id == 0`).
+pub const MWQ1_REQ_CANCEL: u8 = 5u8
+
+/// `MWQ1` request op: cancel all queries across all mod slots (world reset / shutdown).
+pub const MWQ1_REQ_CANCEL_ALL: u8 = 6u8
+
+/// `MWQ1` response op: completed query record (`48`-byte header + payload).
+pub const MWQ1_RESP_DONE: u8 = 1u8
+
+/// `MWQ1` response op: host-side ring/world reset marker (`8` bytes).
+pub const MWQ1_RESP_RESET: u8 = 2u8
+
+/// Fixed byte length of `MWQ1_REQ_CANCEL_ALL` and `MWQ1_RESP_RESET` (`8`).
+pub const MWQ1_CTRL_HDR_BYTES: u64 = 8u64
+
+/// Fixed byte length of `MWQ1_REQ_CANCEL` (`20`).
+pub const MWQ1_REQ_CANCEL_BYTES: u64 = 20u64
+
+/// Fixed byte length of `MWQ1_REQ_REGIONS` (`24`).
+pub const MWQ1_REQ_REGIONS_BYTES: u64 = 24u64
+
+/// Fixed byte length of `MWQ1_REQ_REGION_MASK` (`32`).
+pub const MWQ1_REQ_REGION_MASK_BYTES: u64 = 32u64
+
+/// Fixed byte length of `MWQ1_REQ_SAVED_CHUNK` (`44`).
+pub const MWQ1_REQ_SAVED_CHUNK_BYTES: u64 = 44u64
+
+/// Fixed byte length of `MWQ1_REQ_TERRAIN_SAMPLE` (`44`).
+pub const MWQ1_REQ_TERRAIN_SAMPLE_BYTES: u64 = 44u64
+
+/// Fixed byte length of the `MWQ1_RESP_DONE` header (`48`, including server-only preview metadata).
+pub const MWQ1_RESP_DONE_HDR_BYTES: u64 = 48u64
+
+/// Maximum payload byte length carried by a single `MWQ1_RESP_DONE` record (`8 MiB`).
+pub const MWQ1_MAX_PAYLOAD_BYTES: u64 = MCS1_MAX_SNAPSHOT_BYTES
+
+/// Byte length of a `saved_region_mask_req` presence bitmask (`128` bytes = `1,024` chunks).
+pub const MWQ1_REGION_MASK_BYTES: u64 = 128u64
+
+/// Returns `true` when `step` is one of the canonical `MTS1` sample strides (`1, 2, 4, 8, 16`).
+@budget(max_heap_allocs: 0)
+pub fn mts1_is_valid_step(step: u16) -> bool {
+    step == 1u16 || step == 2u16 || step == 4u16 || step == 8u16 || step == 16u16
+}
+
+/// Returns `true` when `(count_x, count_z)` is non-empty and within `MTS1_MAX_SAMPLES` (`1,024`).
+@budget(max_heap_allocs: 0)
+pub fn mts1_is_valid_dims(count_x: u16, count_z: u16) -> bool {
+    if count_x == 0u16 || count_z == 0u16 {
+        return false
+    }
+    let total: u64 = count_x.to_u64() * count_z.to_u64()
+    total <= MTS1_MAX_SAMPLES
+}
+
+/// Returns `true` when `origin + (count - 1) * step` fits in signed 32-bit `i32` without overflow.
+@budget(max_heap_allocs: 0)
+pub fn mts1_axis_fits_i32(origin: i32, count: u16, step: u16) -> bool {
+    if count == 0u16 || !mts1_is_valid_step(step) {
+        return false
+    }
+    let span: i64 = (count.to_i64() - 1i64) * step.to_i64()
+    let end: i64 = origin.to_i64() + span
+    end >= -2147483648i64 && end <= 2147483647i64
+}
+
+/// Returns the exact total byte length of an `MTS1` buffer for `(count_x, count_z)`, or `.None` if invalid.
+@budget(max_heap_allocs: 0)
+pub fn mts1_total_bytes(count_x: u16, count_z: u16) -> Option<u64> {
+    if !mts1_is_valid_dims(count_x, count_z) {
+        return .None
+    }
+    .Some(MTS1_HEADER_BYTES + count_x.to_u64() * count_z.to_u64() * MTS1_RECORD_BYTES)
+}
+
+/// Writes a validated 32-byte `MTS1` v1 header into `dst[0..32]`. Returns `false` on invalid arguments
+/// or when `dst.len() < 32`.
+@budget(max_heap_allocs: 0)
+pub fn mts1_write_header(
+    mut dst: [u8],
+    flags: u16,
+    dim: i32,
+    origin_x: i32,
+    origin_z: i32,
+    step: u16,
+    count_x: u16,
+    count_z: u16,
+    accuracy: u8,
+    sea_level: i16,
+    min_y: i16,
+) -> bool {
+    if dst.len() < MTS1_HEADER_BYTES {
+        return false
+    }
+    if (flags & (~MTS1_FLAG_VALID_MASK)) != 0u16 {
+        return false
+    }
+    if !mts1_is_valid_step(step) || !mts1_is_valid_dims(count_x, count_z) {
+        return false
+    }
+    if !mts1_axis_fits_i32(origin_x, count_x, step) || !mts1_axis_fits_i32(origin_z, count_z, step) {
+        return false
+    }
+    if accuracy != MTS1_ACCURACY_BASE_NOISE {
+        return false
+    }
+    put_u32_le(mut dst, 0u64, MTS1_MAGIC)
+    put_u16_le(mut dst, 4u64, MTS1_VERSION)
+    put_u16_le(mut dst, 6u64, flags)
+    put_i32_le(mut dst, 8u64, dim)
+    put_i32_le(mut dst, 12u64, origin_x)
+    put_i32_le(mut dst, 16u64, origin_z)
+    put_u16_le(mut dst, 20u64, step)
+    put_u16_le(mut dst, 22u64, count_x)
+    put_u16_le(mut dst, 24u64, count_z)
+    dst[26u64] = accuracy
+    dst[27u64] = 0u8
+    put_u16_le(mut dst, 28u64, mcs1_i16_to_u16(sea_level))
+    put_u16_le(mut dst, 30u64, mcs1_i16_to_u16(min_y))
+    true
+}
+
+/// Writes one 16-byte `MTS1` sample record at byte offset `off` in `dst`. Returns `false` if out of bounds.
+@budget(max_heap_allocs: 0)
+pub fn mts1_write_record(
+    mut dst: [u8],
+    off: u64,
+    surface_y: i16,
+    floor_y: i16,
+    top_state: u32,
+    fluid_state: u32,
+    biome_id: u32,
+) -> bool {
+    if off > dst.len() || dst.len() - off < MTS1_RECORD_BYTES {
+        return false
+    }
+    put_u16_le(mut dst, off, mcs1_i16_to_u16(surface_y))
+    put_u16_le(mut dst, off + 2u64, mcs1_i16_to_u16(floor_y))
+    put_u32_le(mut dst, off + 4u64, top_state)
+    put_u32_le(mut dst, off + 8u64, fluid_state)
+    put_u32_le(mut dst, off + 12u64, biome_id)
+    true
+}
+
+/// Validates a complete `MTS1` v1 buffer (header fields, coordinate span, and exact byte length).
+@budget(max_heap_allocs: 0)
+pub fn mts1_is_valid(buf: [u8]) -> bool {
+    if buf.len() < MTS1_HEADER_BYTES || buf.len() > MTS1_MAX_BYTES {
+        return false
+    }
+    if get_u32_le(buf, 0u64) != MTS1_MAGIC {
+        return false
+    }
+    if get_u16_le(buf, 4u64) != MTS1_VERSION {
+        return false
+    }
+    let flags: u16 = get_u16_le(buf, 6u64)
+    if (flags & (~MTS1_FLAG_VALID_MASK)) != 0u16 {
+        return false
+    }
+    let origin_x: i32 = get_i32_le(buf, 12u64)
+    let origin_z: i32 = get_i32_le(buf, 16u64)
+    let step: u16 = get_u16_le(buf, 20u64)
+    let count_x: u16 = get_u16_le(buf, 22u64)
+    let count_z: u16 = get_u16_le(buf, 24u64)
+    if !mts1_is_valid_step(step) || !mts1_is_valid_dims(count_x, count_z) {
+        return false
+    }
+    if !mts1_axis_fits_i32(origin_x, count_x, step) || !mts1_axis_fits_i32(origin_z, count_z, step) {
+        return false
+    }
+    if buf[26u64] != MTS1_ACCURACY_BASE_NOISE || buf[27u64] != 0u8 {
+        return false
+    }
+    let .Some(need) = mts1_total_bytes(count_x, count_z) else {
+        return false
+    }
+    buf.len() == need
+}
+
+test "mts1_wire_header_record_and_validation" {
+    assert MTS1_MAGIC == 0x3153_544Du32
+    assert MWQ1_MAGIC == 0x3151_574Du32
+    assert MTS1_FLAG_VALID_MASK == 0x0078u16
+    assert mts1_is_valid_step(1u16)
+    assert mts1_is_valid_step(2u16)
+    assert mts1_is_valid_step(4u16)
+    assert mts1_is_valid_step(8u16)
+    assert mts1_is_valid_step(16u16)
+    assert !mts1_is_valid_step(0u16)
+    assert !mts1_is_valid_step(3u16)
+    assert !mts1_is_valid_step(32u16)
+    assert mts1_is_valid_dims(32u16, 32u16)
+    assert !mts1_is_valid_dims(33u16, 32u16)
+    assert !mts1_is_valid_dims(0u16, 16u16)
+    assert mts1_total_bytes(32u16, 32u16) == .Some(MTS1_MAX_BYTES)
+    assert mts1_total_bytes(32u16, 33u16) is .None
+    assert !mts1_axis_fits_i32(2147483647i32, 2u16, 1u16)
+    assert mts1_axis_fits_i32(2147483647i32, 1u16, 16u16)
+
+    let buf: [u8; 64] = [0u8; 64]
+    assert mts1_write_header(
+        mut buf,
+        MTS1_FLAG_PREVIEW_ONLY | MTS1_FLAG_UNPREVIEWED_GEN_MOD,
+        -1i32,
+        -128i32,
+        256i32,
+        4u16,
+        2u16,
+        1u16,
+        MTS1_ACCURACY_BASE_NOISE,
+        32i16,
+        -64i16,
+    )
+    assert mts1_write_record(mut buf, 32u64, 63i16, 48i16, 10u32, 80u32, 7u32)
+    assert mts1_write_record(mut buf, 48u64, -65i16, -65i16, 0u32, 0u32, 3u32)
+    assert !mts1_write_record(mut buf, 49u64, 0i16, 0i16, 0u32, 0u32, 0u32)
+    assert mts1_is_valid(buf)
+    assert !mts1_is_valid(buf[0u64..63u64])
+    assert mcs1_u16_to_i16(get_u16_le(buf, 30u64)) == -64i16
+    assert mcs1_u16_to_i16(get_u16_le(buf, 48u64)) == -65i16
+
+    // Reject non-zero reserved byte, bad flags, and bad accuracy.
+    buf[27u64] = 1u8
+    assert !mts1_is_valid(buf)
+    buf[27u64] = 0u8
+    buf[26u64] = 2u8
+    assert !mts1_is_valid(buf)
+    buf[26u64] = 1u8
+    put_u16_le(mut buf, 6u64, MCS1_FLAG_FROM_LOADED)
+    assert !mts1_is_valid(buf)
+    assert !mts1_write_header(mut buf, 1u16, 0i32, 0i32, 0i32, 1u16, 1u16, 1u16, 1u8, 63i16, -64i16)
+    assert !mts1_write_header(mut buf, MTS1_FLAG_PREVIEW_ONLY, 0i32, 2147483640i32, 0i32, 8u16, 2u16, 1u16, 1u8, 63i16, -64i16)
+}

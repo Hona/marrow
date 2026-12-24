@@ -1,0 +1,1480 @@
+namespace runtime
+
+// Server-only `MWQ1` v1 async world-query bridge (#363 saved unloaded chunks
+// and region discovery, #364 ephemeral ungenerated terrain sampling).
+// Stored as `Option<std.Box<WorldQueryState>>` on `HostBridge` for BLD-042
+// stack hygiene and zero allocation when unused.
+//
+// `MWQ1` request records (native -> JVM, `marrow.world_query_req_ring`, 1 MiB):
+//   0x00 magic: u32 (`0x3151_574D`), 0x04 version: u8 (`1`), 0x05 op: u8, 0x06 reserved: u16 (`0`)
+//   op 1 REQ_REGIONS (24 B):        id:u64(8), mod_slot:u32(16), dim:i32(20)
+//   op 2 REQ_REGION_MASK (32 B):    id:u64(8), mod_slot:u32(16), dim:i32(20), rx:i32(24), rz:i32(28)
+//   op 3 REQ_SAVED_CHUNK (44 B):    id:u64(8), mod_slot:u32(16), dim:i32(20), cx:i32(24), cz:i32(28),
+//                                   min_status:u8(32), pad:[u8;3](33), flags:u32(36), priority:u32(40)
+//   op 4 REQ_TERRAIN_SAMPLE (44 B): id:u64(8), mod_slot:u32(16), dim:i32(20), origin_x:i32(24), origin_z:i32(28),
+//                                   detail:u8(32), step:u8(33), count_x:u8(34), count_z:u8(35),
+//                                   flags:u32(36), priority:u32(40)
+//   op 5 REQ_CANCEL (20 B):         id:u64(8; 0=all for slot), mod_slot:u32(16)
+//   op 6 REQ_CANCEL_ALL (8 B):      header only
+//
+// `MWQ1` response records (JVM -> native, `marrow.world_query_resp_ring`, 16 MiB):
+//   op 1 RESP_DONE (48 B + payload[len]):
+//        id:u64(8), kind:u8(16), status:u8(17), chunk_status:u8(18), accuracy:u8(19),
+//        len:u32(20), aux:u32(24), flags:u32(28),
+//        dim:i32(32), sea_level:i16(36), min_y:i16(38), seed:u64(40) [server-only, NEVER exposed to callers!]
+//   op 2 RESP_RESET (8 B):          header only
+
+/// Native config key carrying `"<addr>:<len>"` of the lazy `1 MiB` `MWQ1` request ring (native to JVM).
+pub const CFG_WORLD_QUERY_REQ_RING: str = "marrow.world_query_req_ring"
+
+/// Native config key carrying `"<addr>:<len>"` of the lazy `16 MiB` `MWQ1` response ring (JVM to native).
+pub const CFG_WORLD_QUERY_RESP_RING: str = "marrow.world_query_resp_ring"
+
+priv const WQ_REQ_RING_CTRL_RESERVE: u64 = 16u64 * 1024u64
+priv const WQ_MAX_RESP_DRAIN_PER_CALL: u32 = 256u32
+priv const WQ_MAX_RESP_REC_BYTES: u64 = wire.MWQ1_RESP_DONE_HDR_BYTES + wire.MWQ1_MAX_PAYLOAD_BYTES
+priv const WQ_MAX_PENDING_CTRL: u64 = 1024u64
+priv const WQ_MAX_DONE_PER_MOD: u32 = 1024u32
+
+/// Fixed-size queued `MWQ1` control record (`REQ_CANCEL` or `REQ_CANCEL_ALL`, `<= 20` bytes).
+@derive(Copy, Eq)
+pub struct WqCtrlCmd {
+    /// Valid prefix length inside `bytes` (`8` or `20`).
+    pub len: u8
+    /// Encoded little-endian `MWQ1` control record.
+    pub bytes: [u8; 20]
+}
+
+/// Fixed-size queued `MWQ1` query request (`<= 44` bytes) awaiting flush to `req_ring`.
+@derive(Copy, Eq)
+pub struct WqReqCmd {
+    /// Assigned non-zero query ID.
+    pub id: u64
+    /// Owning mod slot.
+    pub mod_slot: u32
+    /// Valid prefix length inside `bytes` (`24`, `32`, or `44`).
+    pub len: u8
+    /// Encoded little-endian `MWQ1` request record.
+    pub bytes: [u8; 44]
+}
+
+/// One active (queued or host-in-flight) world query tracked by the runtime.
+@derive(Copy, Eq)
+pub struct WqInFlight {
+    /// Assigned non-zero query ID.
+    pub id: u64
+    /// Owning mod slot.
+    pub mod_slot: u32
+    /// Query kind (`marrow.WQ_KIND_*`, `1..=4`).
+    pub kind: u8
+    /// `TerrainSampleReq.detail` for `WQ_KIND_TERRAIN_SAMPLE` (`0` otherwise).
+    pub detail: u8
+    /// `true` once the `MWQ1` request record has been pushed into `req_ring`.
+    pub sent: bool
+    /// Target dimension ID.
+    pub dim: i32
+}
+
+/// Server-only metadata attached to a completed `WQ_KIND_TERRAIN_SAMPLE` response
+/// for the `#365` `BMOD_OP_TERRAIN_PREVIEW = 9` composition hook.
+///
+/// `seed` is strictly internal to the server runtime and must never be copied into
+/// `WorldQueryDone`, `world_query_take`, or any caller-visible buffer.
+@derive(Copy, Eq)
+pub struct WqTerrainPreviewMeta {
+    /// Originating query ID.
+    pub id: u64
+    /// Requesting mod slot.
+    pub mod_slot: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// Requested detail level (`0 = FAST_GRID` / `MTS1`, `1 = TERRAIN` / `MCS1`).
+    pub detail: u8
+    /// Base generator accuracy (`1 = BASE_NOISE`, `2 = TERRAIN_NO_FEATURES`).
+    pub accuracy: u8
+    /// Generator sea level in blocks.
+    pub sea_level: i16
+    /// Dimension minimum Y in blocks.
+    pub min_y: i16
+    /// Server-side-only world seed (never exposed to `WorldQueryDone` or callers).
+    pub seed: u64
+    /// Base payload header flags (for example `MCS1_FLAG_PREVIEW_ONLY`).
+    pub flags: u32
+}
+
+/// One completed world query awaiting `world_query_poll` or `world_query_take`.
+pub struct WqDoneEntry {
+    /// Owning mod slot.
+    pub mod_slot: u32
+    /// Caller-visible completion summary (contains no world seed).
+    pub meta: marrow.WorldQueryDone
+    /// Retained payload bytes (empty when `status != WQ_STATUS_OK` or `len == 0`).
+    pub payload: Vec<u8>
+}
+
+/// Per-mod retained payload byte accounting entry.
+@derive(Copy, Eq)
+pub struct WqModBytes {
+    /// Mod slot index.
+    pub mod_slot: u32
+    /// Total retained payload bytes across `done` and `unclaimed`.
+    pub bytes: u64
+}
+
+/// Boxed runtime state for `MWQ1` async world queries.
+pub struct WorldQueryState {
+    /// Cached `marrow.world_query_req_ring` config string.
+    pub req_ring_cfg: str
+    /// Cached `marrow.world_query_req_ring` native address (`0` when unbound).
+    pub req_ring_addr: u64
+    /// Cached `marrow.world_query_req_ring` total byte length.
+    pub req_ring_len: u64
+    /// Cached `marrow.world_query_resp_ring` config string.
+    pub resp_ring_cfg: str
+    /// Cached `marrow.world_query_resp_ring` native address (`0` when unbound).
+    pub resp_ring_addr: u64
+    /// Cached `marrow.world_query_resp_ring` total byte length.
+    pub resp_ring_len: u64
+    /// Strictly monotonic next query ID (never reset to `1` on world change).
+    pub next_id: u64
+    /// Per-mod queued/in-flight cap (defaults to `marrow.WQ_MAX_QUEUED_PER_MOD`, `256`).
+    pub max_queued_per_mod: u32
+    /// Global queued/in-flight cap (defaults to `marrow.WQ_MAX_QUEUED_GLOBAL`, `512`).
+    pub max_queued_global: u32
+    /// Per-mod unclaimed completed payload byte cap (defaults to `64 MiB`).
+    pub max_unclaimed_bytes_per_mod: u64
+    /// Cancel/reset control records awaiting flush to `req_ring` (flushed before `pending_reqs`).
+    pub pending_ctrl: Vec<WqCtrlCmd>
+    /// Unsent query requests awaiting flush to `req_ring`.
+    pub pending_reqs: Vec<WqReqCmd>
+    /// Active (unsent or sent) queries awaiting completion or cancellation.
+    pub in_flight: Vec<WqInFlight>
+    /// Completed queries awaiting `world_query_poll` (FIFO).
+    pub done: Vec<WqDoneEntry>
+    /// Polled `WQ_STATUS_OK` queries with non-empty payloads awaiting `world_query_take`.
+    pub unclaimed: Vec<WqDoneEntry>
+    /// Per-mod retained payload bytes across `done` and `unclaimed`.
+    pub mod_bytes: Vec<WqModBytes>
+}
+
+/// Allocates a fresh, empty `WorldQueryState` with production limits.
+pub fn rt_world_query_state_new() -> WorldQueryState {
+    WorldQueryState {
+        req_ring_cfg: ""
+        req_ring_addr: 0u64
+        req_ring_len: 0u64
+        resp_ring_cfg: ""
+        resp_ring_addr: 0u64
+        resp_ring_len: 0u64
+        next_id: 1u64
+        max_queued_per_mod: marrow.WQ_MAX_QUEUED_PER_MOD
+        max_queued_global: marrow.WQ_MAX_QUEUED_GLOBAL
+        max_unclaimed_bytes_per_mod: marrow.WQ_MAX_UNCLAIMED_BYTES_PER_MOD
+        pending_ctrl: Vec.new<WqCtrlCmd>()
+        pending_reqs: Vec.new<WqReqCmd>()
+        in_flight: Vec.new<WqInFlight>()
+        done: Vec.new<WqDoneEntry>()
+        unclaimed: Vec.new<WqDoneEntry>()
+        mod_bytes: Vec.new<WqModBytes>()
+    }
+}
+
+priv fn wq_is_server_allowed(b: HostBridge) -> bool needs { sys.SysC } {
+    if (b.sim.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+        return false
+    }
+    b.is_server_hook || bn_is_dedicated_server(b)
+}
+
+priv fn wq_put_hdr(mut dst: [u8], op: u8) {
+    wire.put_u32_le(mut dst, 0u64, wire.MWQ1_MAGIC)
+    dst[4u64] = wire.MWQ1_VERSION
+    dst[5u64] = op
+    wire.put_u16_le(mut dst, 6u64, 0u16)
+}
+
+priv fn wq_mod_bytes_get(st: WorldQueryState, mod_slot: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < st.mod_bytes.len() {
+        if st.mod_bytes[i].mod_slot == mod_slot {
+            return st.mod_bytes[i].bytes
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn wq_mod_bytes_add(mut st: WorldQueryState, mod_slot: u32, delta: u64) {
+    if delta == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < st.mod_bytes.len() {
+        if st.mod_bytes[i].mod_slot == mod_slot {
+            st.mod_bytes[i].bytes = std.u64.saturating_add(st.mod_bytes[i].bytes, delta)
+            return
+        }
+        i += 1u64
+    }
+    st.mod_bytes.push(WqModBytes { mod_slot: mod_slot, bytes: delta })
+}
+
+priv fn wq_mod_bytes_sub(mut st: WorldQueryState, mod_slot: u32, delta: u64) {
+    if delta == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < st.mod_bytes.len() {
+        if st.mod_bytes[i].mod_slot == mod_slot {
+            let cur: u64 = st.mod_bytes[i].bytes
+            if delta >= cur {
+                let last: u64 = st.mod_bytes.len() - 1u64
+                if i != last {
+                    st.mod_bytes[i] = st.mod_bytes[last]
+                }
+                let _d: WqModBytes = st.mod_bytes.pop() ?? WqModBytes { mod_slot: 0u32, bytes: 0u64 }
+            } else {
+                st.mod_bytes[i].bytes = cur - delta
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn wq_mod_bytes_clear(mut st: WorldQueryState, mod_slot: u32) {
+    let i: u64 = 0u64
+    while i < st.mod_bytes.len() {
+        if st.mod_bytes[i].mod_slot == mod_slot {
+            let last: u64 = st.mod_bytes.len() - 1u64
+            if i != last {
+                st.mod_bytes[i] = st.mod_bytes[last]
+            }
+            let _d: WqModBytes = st.mod_bytes.pop() ?? WqModBytes { mod_slot: 0u32, bytes: 0u64 }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn wq_mod_in_flight_count(st: WorldQueryState, mod_slot: u32) -> u32 {
+    let c: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.in_flight.len() {
+        if st.in_flight[i].mod_slot == mod_slot {
+            c += 1u32
+        }
+        i += 1u64
+    }
+    c
+}
+
+priv fn wq_mod_done_count(st: WorldQueryState, mod_slot: u32) -> u32 {
+    let c: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.done.len() {
+        if st.done[i].mod_slot == mod_slot {
+            c += 1u32
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < st.unclaimed.len() {
+        if st.unclaimed[j].mod_slot == mod_slot {
+            c += 1u32
+        }
+        j += 1u64
+    }
+    c
+}
+
+priv fn wq_queue_cancel(mut st: WorldQueryState, mod_slot: u32, id: u64) {
+    if st.pending_ctrl.len() >= WQ_MAX_PENDING_CTRL {
+        // Coalesce overflow into a single slot-wide cancel (or global cancel if still full).
+        let buf: [u8; 20] = [0u8; 20]
+        wq_put_hdr(mut buf, wire.MWQ1_REQ_CANCEL)
+        wire.put_u64_le(mut buf, 8u64, 0u64)
+        wire.put_u32_le(mut buf, 16u64, mod_slot)
+        let last: u64 = st.pending_ctrl.len() - 1u64
+        st.pending_ctrl[last] = WqCtrlCmd { len: 20u8, bytes: buf }
+        return
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    wq_put_hdr(mut buf, wire.MWQ1_REQ_CANCEL)
+    wire.put_u64_le(mut buf, 8u64, id)
+    wire.put_u32_le(mut buf, 16u64, mod_slot)
+    st.pending_ctrl.push(WqCtrlCmd { len: 20u8, bytes: buf })
+}
+
+priv fn wq_queue_cancel_all(mut st: WorldQueryState) {
+    st.pending_ctrl.clear()
+    let buf: [u8; 20] = [0u8; 20]
+    wq_put_hdr(mut buf, wire.MWQ1_REQ_CANCEL_ALL)
+    st.pending_ctrl.push(WqCtrlCmd { len: 8u8, bytes: buf })
+}
+
+priv fn wq_mark_sent(mut st: WorldQueryState, id: u64) {
+    let i: u64 = 0u64
+    while i < st.in_flight.len() {
+        if st.in_flight[i].id == id {
+            st.in_flight[i].sent = true
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn wq_drop_pending_req(mut st: WorldQueryState, id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < st.pending_reqs.len() {
+        if st.pending_reqs[i].id == id {
+            let last: u64 = st.pending_reqs.len() - 1u64
+            let j: u64 = i
+            while j < last {
+                st.pending_reqs[j] = st.pending_reqs[j + 1u64]
+                j += 1u64
+            }
+            let _d: WqReqCmd = st.pending_reqs.pop() ?? WqReqCmd { id: 0u64, mod_slot: 0u32, len: 0u8, bytes: [0u8; 44] }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn wq_drop_pending_reqs_for_slot(mut st: WorldQueryState, mod_slot: u32) {
+    let w: u64 = 0u64
+    let r: u64 = 0u64
+    let n: u64 = st.pending_reqs.len()
+    while r < n {
+        if st.pending_reqs[r].mod_slot != mod_slot {
+            if w != r {
+                st.pending_reqs[w] = st.pending_reqs[r]
+            }
+            w += 1u64
+        }
+        r += 1u64
+    }
+    while st.pending_reqs.len() > w {
+        let _d: WqReqCmd = st.pending_reqs.pop() ?? WqReqCmd { id: 0u64, mod_slot: 0u32, len: 0u8, bytes: [0u8; 44] }
+    }
+}
+
+priv fn wq_flush_in(mut st: WorldQueryState) -> u64 needs { sys.SysC } {
+    if st.pending_ctrl.is_empty() && st.pending_reqs.is_empty() {
+        return 0u64
+    }
+    let addr: u64 = st.req_ring_addr
+    let rlen: u64 = st.req_ring_len
+    if !bn_ring_valid(addr, rlen) {
+        return 0u64
+    }
+    let total_sent: u64 = 0u64
+
+    // 1. Flush cancel/reset control records first (no reserve).
+    let cn: u64 = st.pending_ctrl.len()
+    let cs: u64 = 0u64
+    while cs < cn {
+        let cmd: WqCtrlCmd = st.pending_ctrl[cs]
+        let clen: u64 = cmd.len.to_u64()
+        if !bn_ring_has_space(addr, rlen, clen, 0u64) {
+            break
+        }
+        if !dual_ring_push(addr, cmd.bytes[0u64..clen]) {
+            break
+        }
+        cs += 1u64
+    }
+    if cs > 0u64 {
+        let rem: u64 = cn - cs
+        let i: u64 = 0u64
+        while i < rem {
+            st.pending_ctrl[i] = st.pending_ctrl[i + cs]
+            i += 1u64
+        }
+        let k: u64 = 0u64
+        while k < cs {
+            let _d: WqCtrlCmd = st.pending_ctrl.pop() ?? WqCtrlCmd { len: 0u8, bytes: [0u8; 20] }
+            k += 1u64
+        }
+        total_sent += cs
+    }
+    if !st.pending_ctrl.is_empty() {
+        return total_sent
+    }
+
+    // 2. Flush queued query requests while preserving the control reserve.
+    let rn: u64 = st.pending_reqs.len()
+    let rs: u64 = 0u64
+    let cap: u64 = dual_ring_cap(addr)
+    let reserve: u64 = if cap > WQ_REQ_RING_CTRL_RESERVE * 2u64 { WQ_REQ_RING_CTRL_RESERVE } else { 0u64 }
+    while rs < rn {
+        let req: WqReqCmd = st.pending_reqs[rs]
+        let qlen: u64 = req.len.to_u64()
+        if !bn_ring_has_space(addr, rlen, qlen, reserve) {
+            break
+        }
+        if !dual_ring_push(addr, req.bytes[0u64..qlen]) {
+            break
+        }
+        wq_mark_sent(mut st, req.id)
+        rs += 1u64
+    }
+    if rs > 0u64 {
+        let rem: u64 = rn - rs
+        let i: u64 = 0u64
+        while i < rem {
+            st.pending_reqs[i] = st.pending_reqs[i + rs]
+            i += 1u64
+        }
+        let k: u64 = 0u64
+        while k < rs {
+            let _d: WqReqCmd = st.pending_reqs.pop() ?? WqReqCmd { id: 0u64, mod_slot: 0u32, len: 0u8, bytes: [0u8; 44] }
+            k += 1u64
+        }
+        total_sent += rs
+    }
+    total_sent
+}
+
+priv fn wq_alloc_id(mut st: WorldQueryState, mod_slot: u32) -> u64 {
+    if st.in_flight.len() >= st.max_queued_global.to_u64() {
+        return 0u64
+    }
+    if wq_mod_in_flight_count(st, mod_slot) >= st.max_queued_per_mod {
+        return 0u64
+    }
+    if wq_mod_bytes_get(st, mod_slot) >= st.max_unclaimed_bytes_per_mod {
+        return 0u64
+    }
+    if wq_mod_done_count(st, mod_slot) >= WQ_MAX_DONE_PER_MOD {
+        return 0u64
+    }
+    if st.next_id == 0u64 {
+        st.next_id = 1u64
+    }
+    let id: u64 = st.next_id
+    if id == std.u64.MAX {
+        return 0u64
+    }
+    st.next_id = id + 1u64
+    id
+}
+
+priv fn wq_submit_cmd(
+    mut st: WorldQueryState,
+    mod_slot: u32,
+    id: u64,
+    kind: u8,
+    detail: u8,
+    dim: i32,
+    len: u8,
+    bytes: [u8; 44],
+) -> u64 needs { sys.SysC } {
+    st.in_flight.push(WqInFlight {
+        id: id
+        mod_slot: mod_slot
+        kind: kind
+        detail: detail
+        sent: false
+        dim: dim
+    })
+    st.pending_reqs.push(WqReqCmd {
+        id: id
+        mod_slot: mod_slot
+        len: len
+        bytes: bytes
+    })
+    let _fl: u64 = wq_flush_in(mut st)
+    id
+}
+
+priv fn wq_submit_regions_in(mut st: WorldQueryState, mod_slot: u32, dim: i32) -> u64 needs { sys.SysC } {
+    let id: u64 = wq_alloc_id(mut st, mod_slot)
+    if id == 0u64 {
+        return 0u64
+    }
+    let buf: [u8; 44] = [0u8; 44]
+    wq_put_hdr(mut buf, wire.MWQ1_REQ_REGIONS)
+    wire.put_u64_le(mut buf, 8u64, id)
+    wire.put_u32_le(mut buf, 16u64, mod_slot)
+    wire.put_i32_le(mut buf, 20u64, dim)
+    wq_submit_cmd(mut st, mod_slot, id, marrow.WQ_KIND_REGIONS, 0u8, dim, 24u8, buf)
+}
+
+priv fn wq_submit_region_mask_in(mut st: WorldQueryState, mod_slot: u32, dim: i32, rx: i32, rz: i32) -> u64 needs { sys.SysC } {
+    let id: u64 = wq_alloc_id(mut st, mod_slot)
+    if id == 0u64 {
+        return 0u64
+    }
+    let buf: [u8; 44] = [0u8; 44]
+    wq_put_hdr(mut buf, wire.MWQ1_REQ_REGION_MASK)
+    wire.put_u64_le(mut buf, 8u64, id)
+    wire.put_u32_le(mut buf, 16u64, mod_slot)
+    wire.put_i32_le(mut buf, 20u64, dim)
+    wire.put_i32_le(mut buf, 24u64, rx)
+    wire.put_i32_le(mut buf, 28u64, rz)
+    wq_submit_cmd(mut st, mod_slot, id, marrow.WQ_KIND_REGION_MASK, 0u8, dim, 32u8, buf)
+}
+
+priv fn wq_submit_saved_chunk_in(
+    mut st: WorldQueryState,
+    mod_slot: u32,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    min_status: u8,
+    flags: u32,
+    priority: u32,
+) -> u64 needs { sys.SysC } {
+    if (flags & (~marrow.SAVED_FLAG_VALID_MASK)) != 0u32 {
+        return 0u64
+    }
+    let id: u64 = wq_alloc_id(mut st, mod_slot)
+    if id == 0u64 {
+        return 0u64
+    }
+    let buf: [u8; 44] = [0u8; 44]
+    wq_put_hdr(mut buf, wire.MWQ1_REQ_SAVED_CHUNK)
+    wire.put_u64_le(mut buf, 8u64, id)
+    wire.put_u32_le(mut buf, 16u64, mod_slot)
+    wire.put_i32_le(mut buf, 20u64, dim)
+    wire.put_i32_le(mut buf, 24u64, cx)
+    wire.put_i32_le(mut buf, 28u64, cz)
+    buf[32u64] = min_status
+    wire.put_u32_le(mut buf, 36u64, flags)
+    wire.put_u32_le(mut buf, 40u64, priority)
+    wq_submit_cmd(mut st, mod_slot, id, marrow.WQ_KIND_SAVED_CHUNK, 0u8, dim, 44u8, buf)
+}
+
+priv fn wq_submit_terrain_sample_in(
+    mut st: WorldQueryState,
+    mod_slot: u32,
+    req: marrow.TerrainSampleReq,
+) -> u64 needs { sys.SysC } {
+    if !marrow.terrain_sample_req_is_valid(req) {
+        return 0u64
+    }
+    let id: u64 = wq_alloc_id(mut st, mod_slot)
+    if id == 0u64 {
+        return 0u64
+    }
+    let buf: [u8; 44] = [0u8; 44]
+    wq_put_hdr(mut buf, wire.MWQ1_REQ_TERRAIN_SAMPLE)
+    wire.put_u64_le(mut buf, 8u64, id)
+    wire.put_u32_le(mut buf, 16u64, mod_slot)
+    wire.put_i32_le(mut buf, 20u64, req.dim)
+    wire.put_i32_le(mut buf, 24u64, req.origin_x)
+    wire.put_i32_le(mut buf, 28u64, req.origin_z)
+    buf[32u64] = req.detail
+    buf[33u64] = req.step
+    buf[34u64] = req.count_x
+    buf[35u64] = req.count_z
+    wire.put_u32_le(mut buf, 36u64, req.flags)
+    wire.put_u32_le(mut buf, 40u64, req.priority)
+    wq_submit_cmd(mut st, mod_slot, id, marrow.WQ_KIND_TERRAIN_SAMPLE, req.detail, req.dim, 44u8, buf)
+}
+
+priv fn wq_remove_done_ordered(mut v: Vec<WqDoneEntry>, idx: u64) -> Option<WqDoneEntry> {
+    if idx >= v.len() {
+        return .None
+    }
+    let dummy: WqDoneEntry = WqDoneEntry { mod_slot: 0u32, meta: marrow.world_query_done_empty(), payload: Vec.new<u8>() }
+    let taken: WqDoneEntry = std.mem.replace<WqDoneEntry>(mut v[idx], move dummy)
+    let i: u64 = idx
+    let last: u64 = v.len() - 1u64
+    while i < last {
+        let hole: WqDoneEntry = WqDoneEntry { mod_slot: 0u32, meta: marrow.world_query_done_empty(), payload: Vec.new<u8>() }
+        let next: WqDoneEntry = std.mem.replace<WqDoneEntry>(mut v[i + 1u64], move hole)
+        v[i] = move next
+        i += 1u64
+    }
+    let _p: WqDoneEntry = v.pop() ?? WqDoneEntry { mod_slot: 0u32, meta: marrow.world_query_done_empty(), payload: Vec.new<u8>() }
+    .Some(move taken)
+}
+
+priv fn wq_remove_unclaimed_swap(mut v: Vec<WqDoneEntry>, idx: u64) -> Option<WqDoneEntry> {
+    if idx >= v.len() {
+        return .None
+    }
+    let last: u64 = v.len() - 1u64
+    let dummy: WqDoneEntry = WqDoneEntry { mod_slot: 0u32, meta: marrow.world_query_done_empty(), payload: Vec.new<u8>() }
+    let taken: WqDoneEntry = std.mem.replace<WqDoneEntry>(mut v[idx], move dummy)
+    if idx != last {
+        let hole: WqDoneEntry = WqDoneEntry { mod_slot: 0u32, meta: marrow.world_query_done_empty(), payload: Vec.new<u8>() }
+        let tail: WqDoneEntry = std.mem.replace<WqDoneEntry>(mut v[last], move hole)
+        v[idx] = move tail
+    }
+    let _p: WqDoneEntry = v.pop() ?? WqDoneEntry { mod_slot: 0u32, meta: marrow.world_query_done_empty(), payload: Vec.new<u8>() }
+    .Some(move taken)
+}
+
+priv fn wq_clear_slot_in(mut st: WorldQueryState, mod_slot: u32, notify_host: bool) -> bool {
+    let any: bool = false
+    let any_sent: bool = false
+    wq_drop_pending_reqs_for_slot(mut st, mod_slot)
+
+    let i: u64 = 0u64
+    while i < st.in_flight.len() {
+        if st.in_flight[i].mod_slot == mod_slot {
+            any = true
+            if st.in_flight[i].sent {
+                any_sent = true
+            }
+            let last: u64 = st.in_flight.len() - 1u64
+            if i != last {
+                st.in_flight[i] = st.in_flight[last]
+            }
+            let _d: WqInFlight = st.in_flight.pop() ?? WqInFlight { id: 0u64, mod_slot: 0u32, kind: 0u8, detail: 0u8, sent: false, dim: 0i32 }
+        } else {
+            i += 1u64
+        }
+    }
+
+    let di: u64 = 0u64
+    while di < st.done.len() {
+        if st.done[di].mod_slot == mod_slot {
+            any = true
+            let _d: Option<WqDoneEntry> = wq_remove_done_ordered(mut st.done, di)
+        } else {
+            di += 1u64
+        }
+    }
+
+    let ui: u64 = 0u64
+    while ui < st.unclaimed.len() {
+        if st.unclaimed[ui].mod_slot == mod_slot {
+            any = true
+            let _d: Option<WqDoneEntry> = wq_remove_unclaimed_swap(mut st.unclaimed, ui)
+        } else {
+            ui += 1u64
+        }
+    }
+
+    wq_mod_bytes_clear(mut st, mod_slot)
+    if notify_host && any_sent {
+        wq_queue_cancel(mut st, mod_slot, 0u64)
+    }
+    any
+}
+
+priv fn wq_cancel_in(mut st: WorldQueryState, mod_slot: u32, id: u64) -> bool {
+    if id == 0u64 {
+        return wq_clear_slot_in(mut st, mod_slot, true)
+    }
+    let i: u64 = 0u64
+    while i < st.in_flight.len() {
+        if st.in_flight[i].id == id && st.in_flight[i].mod_slot == mod_slot {
+            let entry: WqInFlight = st.in_flight[i]
+            let last: u64 = st.in_flight.len() - 1u64
+            if i != last {
+                st.in_flight[i] = st.in_flight[last]
+            }
+            let _d: WqInFlight = st.in_flight.pop() ?? WqInFlight { id: 0u64, mod_slot: 0u32, kind: 0u8, detail: 0u8, sent: false, dim: 0i32 }
+            if entry.sent {
+                wq_queue_cancel(mut st, mod_slot, id)
+            } else {
+                let _dropped: bool = wq_drop_pending_req(mut st, id)
+            }
+            st.done.push(WqDoneEntry {
+                mod_slot: mod_slot
+                meta: marrow.WorldQueryDone {
+                    id: entry.id
+                    kind: entry.kind
+                    status: marrow.WQ_STATUS_CANCELLED
+                    chunk_status: 0u8
+                    accuracy: 0u8
+                    len: 0u32
+                    aux: 0u32
+                    flags: 0u32
+                }
+                payload: Vec.new<u8>()
+            })
+            return true
+        }
+        i += 1u64
+    }
+    let di: u64 = 0u64
+    while di < st.done.len() {
+        if st.done[di].meta.id == id && st.done[di].mod_slot == mod_slot {
+            if wq_remove_done_ordered(mut st.done, di) is .Some(d) {
+                wq_mod_bytes_sub(mut st, mod_slot, d.payload.len())
+                return true
+            }
+        }
+        di += 1u64
+    }
+    let ui: u64 = 0u64
+    while ui < st.unclaimed.len() {
+        if st.unclaimed[ui].meta.id == id && st.unclaimed[ui].mod_slot == mod_slot {
+            if wq_remove_unclaimed_swap(mut st.unclaimed, ui) is .Some(d) {
+                wq_mod_bytes_sub(mut st, mod_slot, d.payload.len())
+                return true
+            }
+        }
+        ui += 1u64
+    }
+    false
+}
+
+/// Publishes a finalized world-query completion (including `#365` composed terrain previews)
+/// into `st.done`, enforcing the per-mod `max_unclaimed_bytes_per_mod` (`64 MiB`) cap.
+pub fn rt_world_query_publish_preview_result(
+    mut st: WorldQueryState,
+    mod_slot: u32,
+    done: marrow.WorldQueryDone,
+    move payload: Vec<u8>,
+) {
+    wq_publish_completed(mut st, mod_slot, done, move payload)
+}
+
+priv fn wq_publish_completed(
+    mut st: WorldQueryState,
+    mod_slot: u32,
+    done: marrow.WorldQueryDone,
+    move payload: Vec<u8>,
+) {
+    let meta: marrow.WorldQueryDone = done
+    let keep: Vec<u8> = Vec.new<u8>()
+    if meta.status == marrow.WQ_STATUS_OK && payload.len() > 0u64 {
+        let plen: u64 = payload.len()
+        let cur: u64 = wq_mod_bytes_get(st, mod_slot)
+        let cap: u64 = st.max_unclaimed_bytes_per_mod
+        if plen > wire.MWQ1_MAX_PAYLOAD_BYTES || plen > cap || cur > cap - plen {
+            meta.status = marrow.WQ_STATUS_ERR
+            meta.len = 0u32
+        } else {
+            wq_mod_bytes_add(mut st, mod_slot, plen)
+            meta.len = plen.to_u32()
+            keep = move payload
+        }
+    } else {
+        meta.len = 0u32
+    }
+    st.done.push(WqDoneEntry {
+        mod_slot: mod_slot
+        meta: meta
+        payload: move keep
+    })
+}
+
+/// Internal `#365` hook point for completed `WQ_KIND_TERRAIN_SAMPLE` (`kind == 4`) responses.
+///
+/// `#365` will intercept `(meta, done, payload)` here to pipe `MTS1`/`MCS1` previews through
+/// active `BMOD_OP_TERRAIN_PREVIEW = 9` providers in `SECT_TOPO_ORDER` (using server-only
+/// `meta.dim`, `meta.seed`, `meta.sea_level`, and `meta.min_y`), then finalize via
+/// `rt_world_query_publish_preview_result`. `meta.seed` is intentionally discarded here and
+/// never reaches `WorldQueryDone` or callers.
+priv fn wq_on_terrain_sample_ready(
+    mut st: WorldQueryState,
+    meta: WqTerrainPreviewMeta,
+    done: marrow.WorldQueryDone,
+    move payload: Vec<u8>,
+) {
+    let _dim: i32 = meta.dim
+    let _seed: u64 = meta.seed
+    let _sea: i16 = meta.sea_level
+    let _min_y: i16 = meta.min_y
+    wq_publish_completed(mut st, meta.mod_slot, done, move payload)
+}
+
+priv fn wq_clear_all_local(mut st: WorldQueryState) {
+    st.pending_reqs.clear()
+    st.in_flight.clear()
+    st.done.clear()
+    st.unclaimed.clear()
+    st.mod_bytes.clear()
+}
+
+priv fn wq_copy_payload(src: [u8]) -> Vec<u8> {
+    if src.is_empty() {
+        return Vec.new<u8>()
+    }
+    let out: Vec<u8> = Vec.filled<u8>(src.len(), 0u8)
+    let i: u64 = 0u64
+    while i < src.len() {
+        out[i] = src[i]
+        i += 1u64
+    }
+    out
+}
+
+/// Applies one decoded `MWQ1` response record to `st`. Returns `false` if malformed.
+pub fn rt_world_query_apply_resp_record(mut st: WorldQueryState, src: [u8]) -> bool {
+    if src.len() < wire.MWQ1_CTRL_HDR_BYTES {
+        return false
+    }
+    if wire.get_u32_le(src, 0u64) != wire.MWQ1_MAGIC {
+        return false
+    }
+    if src[4u64] != wire.MWQ1_VERSION || wire.get_u16_le(src, 6u64) != 0u16 {
+        return false
+    }
+    let op: u8 = src[5u64]
+    if op == wire.MWQ1_RESP_RESET {
+        if src.len() != wire.MWQ1_CTRL_HDR_BYTES {
+            return false
+        }
+        wq_clear_all_local(mut st)
+        return true
+    }
+    if op != wire.MWQ1_RESP_DONE || src.len() < wire.MWQ1_RESP_DONE_HDR_BYTES {
+        return false
+    }
+    let id: u64 = wire.get_u64_le(src, 8u64)
+    let kind: u8 = src[16u64]
+    let status: u8 = src[17u64]
+    let chunk_status: u8 = src[18u64]
+    let accuracy: u8 = src[19u64]
+    let plen_u32: u32 = wire.get_u32_le(src, 20u64)
+    let plen: u64 = plen_u32.to_u64()
+    let aux: u32 = wire.get_u32_le(src, 24u64)
+    let flags: u32 = wire.get_u32_le(src, 28u64)
+    let dim: i32 = wire.get_i32_le(src, 32u64)
+    let sea_level: i16 = wire.mcs1_u16_to_i16(wire.get_u16_le(src, 36u64))
+    let min_y: i16 = wire.mcs1_u16_to_i16(wire.get_u16_le(src, 38u64))
+    let seed: u64 = wire.get_u64_le(src, 40u64)
+    if id == 0u64
+        || kind < marrow.WQ_KIND_REGIONS
+        || kind > marrow.WQ_KIND_TERRAIN_SAMPLE
+        || status > marrow.WQ_STATUS_ERR
+        || plen > wire.MWQ1_MAX_PAYLOAD_BYTES
+        || src.len() - wire.MWQ1_RESP_DONE_HDR_BYTES != plen
+    {
+        return false
+    }
+    if status != marrow.WQ_STATUS_OK && plen != 0u64 {
+        return false
+    }
+
+    // Match against active in-flight queries; drop late responses for cancelled/reset IDs.
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < st.in_flight.len() {
+        if st.in_flight[i].id == id {
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(idx) = found else {
+        return true
+    }
+    let entry: WqInFlight = st.in_flight[idx]
+    if entry.kind != kind {
+        return false
+    }
+    let last: u64 = st.in_flight.len() - 1u64
+    if idx != last {
+        st.in_flight[idx] = st.in_flight[last]
+    }
+    let _d: WqInFlight = st.in_flight.pop() ?? WqInFlight { id: 0u64, mod_slot: 0u32, kind: 0u8, detail: 0u8, sent: false, dim: 0i32 }
+    if !entry.sent {
+        let _dp: bool = wq_drop_pending_req(mut st, id)
+    }
+
+    let done: marrow.WorldQueryDone = marrow.WorldQueryDone {
+        id: id
+        kind: kind
+        status: status
+        chunk_status: chunk_status
+        accuracy: accuracy
+        len: plen_u32
+        aux: aux
+        flags: flags
+    }
+    let payload: Vec<u8> = if status == marrow.WQ_STATUS_OK && plen > 0u64 {
+        let cur: u64 = wq_mod_bytes_get(st, entry.mod_slot)
+        let cap: u64 = st.max_unclaimed_bytes_per_mod
+        if plen > cap || cur > cap - plen {
+            // Avoid copying a payload that exceeds the per-mod unclaimed cap.
+            done.status = marrow.WQ_STATUS_ERR
+            done.len = 0u32
+            Vec.new<u8>()
+        } else {
+            wq_copy_payload(src[wire.MWQ1_RESP_DONE_HDR_BYTES..src.len()])
+        }
+    } else {
+        Vec.new<u8>()
+    }
+
+    if kind == marrow.WQ_KIND_TERRAIN_SAMPLE && done.status == marrow.WQ_STATUS_OK {
+        let meta: WqTerrainPreviewMeta = WqTerrainPreviewMeta {
+            id: id
+            mod_slot: entry.mod_slot
+            dim: dim
+            detail: entry.detail
+            accuracy: accuracy
+            sea_level: sea_level
+            min_y: min_y
+            seed: seed
+            flags: flags
+        }
+        wq_on_terrain_sample_ready(mut st, meta, done, move payload)
+    } else {
+        wq_publish_completed(mut st, entry.mod_slot, done, move payload)
+    }
+    true
+}
+
+priv fn wq_drain_resp_in(mut st: WorldQueryState, diag_ring_addr: u64) -> u32 needs { sys.SysC } {
+    let addr: u64 = st.resp_ring_addr
+    let rlen: u64 = st.resp_ring_len
+    if !bn_ring_valid(addr, rlen) {
+        return 0u32
+    }
+    let applied: u32 = 0u32
+    let steps: u32 = 0u32
+    let small: [u8; 256] = [0u8; 256]
+    let empty: [u8; 0] = []
+    while steps < WQ_MAX_RESP_DRAIN_PER_CALL {
+        let peek: i64 = dual_ring_peek_len(addr)
+        if peek == DUAL_RING_EMPTY {
+            break
+        }
+        if peek < 0i64 {
+            if diag_ring_addr != 0u64 {
+                let _d: bool = dual_ring_diag_push(
+                    diag_ring_addr,
+                    DIAG_SEV_WARN,
+                    DIAG_NO_MOD_SLOT,
+                    "WORLD_QUERY_RESP_RING_CORRUPT",
+                    "corrupt header or record framing in marrow.world_query_resp_ring",
+                )
+            }
+            break
+        }
+        let rec_len: u64 = peek.to_u64()
+        if rec_len <= 256u64 {
+            let got: i64 = dual_ring_pop(addr, mut small[0u64..rec_len])
+            if got == peek && rt_world_query_apply_resp_record(mut st, small[0u64..rec_len]) {
+                applied += 1u32
+            }
+        } else if rec_len <= WQ_MAX_RESP_REC_BYTES {
+            let buf: Vec<u8> = Vec.filled<u8>(rec_len, 0u8)
+            let got: i64 = dual_ring_pop(addr, mut buf.view_of_mut())
+            if got == peek && rt_world_query_apply_resp_record(mut st, buf.view_of()[0u64..rec_len]) {
+                applied += 1u32
+            }
+        } else {
+            let _skip: i64 = dual_ring_pop(addr, mut empty)
+        }
+        steps += 1u32
+    }
+    applied
+}
+
+priv fn wq_poll_slice_in(mut st: WorldQueryState, mod_slot: u32, mut out: [marrow.WorldQueryDone]) -> u32 {
+    let cap: u64 = out.len()
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    while written < cap && i < st.done.len() {
+        if st.done[i].mod_slot == mod_slot {
+            let .Some(d) = wq_remove_done_ordered(mut st.done, i) else {
+                break
+            }
+            out[written] = d.meta
+            written += 1u64
+            if d.meta.status == marrow.WQ_STATUS_OK && d.payload.len() > 0u64 {
+                st.unclaimed.push(move d)
+            } else {
+                wq_mod_bytes_sub(mut st, mod_slot, d.payload.len())
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    written.to_u32()
+}
+
+priv fn wq_take_slice_in(mut st: WorldQueryState, mod_slot: u32, id: u64, mut out: [u8]) -> i64 {
+    if id == 0u64 {
+        return marrow.WQ_TAKE_ERR_MISSING
+    }
+    let i: u64 = 0u64
+    while i < st.unclaimed.len() {
+        if st.unclaimed[i].meta.id == id && st.unclaimed[i].mod_slot == mod_slot {
+            let need: u64 = st.unclaimed[i].payload.len()
+            if out.len() < need {
+                return marrow.WQ_TAKE_ERR_TOO_SMALL
+            }
+            let .Some(d) = wq_remove_unclaimed_swap(mut st.unclaimed, i) else {
+                return marrow.WQ_TAKE_ERR_MISSING
+            }
+            let k: u64 = 0u64
+            while k < need {
+                out[k] = d.payload[k]
+                k += 1u64
+            }
+            wq_mod_bytes_sub(mut st, mod_slot, need)
+            return need.to_i64()
+        }
+        i += 1u64
+    }
+    marrow.WQ_TAKE_ERR_MISSING
+}
+
+priv fn wq_reply_take_status(out_ptr: u64, out_cap: u32, status: i64, hint: u32) -> i32 needs { sys.SysC } {
+    let hdr: [u8; 12] = [0u8; 12]
+    let _ok: bool = marrow.encode_wq_take_resp_hdr(mut hdr, status, hint)
+    svc_reply_bytes(out_ptr, out_cap, hdr)
+}
+
+priv fn wq_poll_into(
+    mut st: WorldQueryState,
+    mod_slot: u32,
+    max_n: u64,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if out_cap < 4u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let want: u64 = if max_n > marrow.WQ_POLL_MAX_BATCH { marrow.WQ_POLL_MAX_BATCH } else { max_n }
+    let avail_items: u64 = (out_cap.to_u64() - 4u64) / marrow.WORLD_QUERY_DONE_WIRE_BYTES
+    if want > avail_items {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if want == 0u64 {
+        let hdr: [u8; 4] = [0u8; 4]
+        return svc_reply_bytes(out_ptr, out_cap, hdr)
+    }
+    if want <= 16u64 {
+        let items: [marrow.WorldQueryDone; 16] = [marrow.world_query_done_empty(); 16]
+        let cnt: u32 = wq_poll_slice_in(mut st, mod_slot, mut items[0u64..want])
+        let buf: [u8; 388] = [0u8; 388]
+        wire.put_u32_le(mut buf, 0u64, cnt)
+        let i: u64 = 0u64
+        while i < cnt.to_u64() {
+            let off: u64 = 4u64 + i * marrow.WORLD_QUERY_DONE_WIRE_BYTES
+            let _ok: bool = marrow.encode_world_query_done(mut buf[off..(off + marrow.WORLD_QUERY_DONE_WIRE_BYTES)], items[i])
+            i += 1u64
+        }
+        let used: u64 = 4u64 + cnt.to_u64() * marrow.WORLD_QUERY_DONE_WIRE_BYTES
+        return svc_reply_bytes(out_ptr, out_cap, buf[0u64..used])
+    }
+    let items: Vec<marrow.WorldQueryDone> = Vec.filled<marrow.WorldQueryDone>(want, marrow.world_query_done_empty())
+    let cnt: u32 = wq_poll_slice_in(mut st, mod_slot, mut items.view_of_mut())
+    let used: u64 = 4u64 + cnt.to_u64() * marrow.WORLD_QUERY_DONE_WIRE_BYTES
+    let buf: Vec<u8> = Vec.filled<u8>(used, 0u8)
+    wire.put_u32_le(mut buf.view_of_mut(), 0u64, cnt)
+    let tmp: [u8; 24] = [0u8; 24]
+    let i: u64 = 0u64
+    while i < cnt.to_u64() {
+        let off: u64 = 4u64 + i * marrow.WORLD_QUERY_DONE_WIRE_BYTES
+        let _ok: bool = marrow.encode_world_query_done(mut tmp, items[i])
+        let k: u64 = 0u64
+        while k < marrow.WORLD_QUERY_DONE_WIRE_BYTES {
+            buf[off + k] = tmp[k]
+            k += 1u64
+        }
+        i += 1u64
+    }
+    svc_reply_bytes(out_ptr, out_cap, buf.view_of())
+}
+
+priv fn wq_take_into(
+    mut st: WorldQueryState,
+    mod_slot: u32,
+    id: u64,
+    max_bytes: u64,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if out_cap < 12u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if id == 0u64 {
+        return wq_reply_take_status(out_ptr, out_cap, marrow.WQ_TAKE_ERR_MISSING, 0u32)
+    }
+    let i: u64 = 0u64
+    while i < st.unclaimed.len() {
+        if st.unclaimed[i].meta.id == id && st.unclaimed[i].mod_slot == mod_slot {
+            let need: u64 = st.unclaimed[i].payload.len()
+            let out_avail: u64 = out_cap.to_u64() - 12u64
+            if need > max_bytes || need > out_avail {
+                return wq_reply_take_status(out_ptr, out_cap, marrow.WQ_TAKE_ERR_TOO_SMALL, need.to_u32())
+            }
+            let hdr: [u8; 12] = [0u8; 12]
+            let _ok: bool = marrow.encode_wq_take_resp_hdr(mut hdr, need.to_i64(), need.to_u32())
+            let rc: i32 = svc_reply_hdr_payload(out_ptr, out_cap, hdr, st.unclaimed[i].payload.view_of())
+            if rc < 0i32 {
+                return rc
+            }
+            let _d: Option<WqDoneEntry> = wq_remove_unclaimed_swap(mut st.unclaimed, i)
+            wq_mod_bytes_sub(mut st, mod_slot, need)
+            return rc
+        }
+        i += 1u64
+    }
+    wq_reply_take_status(out_ptr, out_cap, marrow.WQ_TAKE_ERR_MISSING, 0u32)
+}
+
+// --- HostBridge boxed lifecycle helpers ---
+
+priv fn wq_ensure_box(mut b: HostBridge) -> std.Box<WorldQueryState> {
+    if std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) is .Some(bx) {
+        return move bx
+    }
+    std.Box.new<WorldQueryState>(rt_world_query_state_new())
+}
+
+/// Refreshes cached `MWQ1` ring descriptors when `marrow_set_config` updates either world-query key.
+pub fn rt_world_query_refresh_cfg_key(mut b: HostBridge, key: str, val: str) {
+    if key != CFG_WORLD_QUERY_REQ_RING && key != CFG_WORLD_QUERY_RESP_RING {
+        return
+    }
+    if val.len() == 0u64 && b.world_query is .None {
+        return
+    }
+    let bx: std.Box<WorldQueryState> = wq_ensure_box(mut b)
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    wq_refresh_cfg_in(mut sl[0u64], key, val)
+    b.world_query = .Some(move bx)
+}
+
+priv fn wq_refresh_cfg_in(mut st: WorldQueryState, key: str, val: str) {
+    if key == CFG_WORLD_QUERY_REQ_RING {
+        rt_refresh_menu_ring_cfg(
+            .Some(val.clone()),
+            mut st.req_ring_cfg,
+            mut st.req_ring_addr,
+            mut st.req_ring_len,
+        )
+    } else if key == CFG_WORLD_QUERY_RESP_RING {
+        rt_refresh_menu_ring_cfg(
+            .Some(val.clone()),
+            mut st.resp_ring_cfg,
+            mut st.resp_ring_addr,
+            mut st.resp_ring_len,
+        )
+    }
+}
+
+/// Drains `marrow.world_query_resp_ring` when allocated and bound (zero-alloc when unused).
+pub fn rt_drain_world_query_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
+        return 0u32
+    }
+    let diag: u64 = b.diag_ring_addr
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    let n: u32 = if sl[0u64].resp_ring_addr != 0u64 {
+        wq_drain_resp_in(mut sl[0u64], diag)
+    } else {
+        0u32
+    }
+    b.world_query = .Some(move bx)
+    n
+}
+
+/// Flushes queued `MWQ1` control and query records into `marrow.world_query_req_ring` (zero-alloc when unused).
+pub fn rt_flush_pending_world_query(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
+        return 0u64
+    }
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    let n: u64 = wq_flush_in(mut sl[0u64])
+    b.world_query = .Some(move bx)
+    n
+}
+
+/// Cancels and frees all world queries and unclaimed results owned by `slot` (disable/reload/quarantine/unload).
+pub fn rt_world_query_close_slot(mut b: HostBridge, slot: u32) {
+    let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
+        return
+    }
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    let _any: bool = wq_clear_slot_in(mut sl[0u64], slot, true)
+    b.world_query = .Some(move bx)
+}
+
+/// Cancels and frees all world queries owned by `[base_slot, base_slot + count)`.
+pub fn rt_world_query_close_range(mut b: HostBridge, base_slot: u32, count: u32) {
+    if b.world_query is .None || base_slot >= MAX_MOD_SLOTS || count == 0u32 {
+        return
+    }
+    let max_n: u32 = MAX_MOD_SLOTS - base_slot
+    let lim: u32 = if count < max_n { count } else { max_n }
+    let i: u32 = 0u32
+    while i < lim {
+        rt_world_query_close_slot(mut b, base_slot + i)
+        i += 1u32
+    }
+}
+
+/// Cancels and frees all world queries across all mod slots, optionally queueing `MWQ1_REQ_CANCEL_ALL`.
+pub fn rt_world_query_close_all(mut b: HostBridge, notify_host: bool) {
+    let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
+        return
+    }
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    let had_any: bool = !sl[0u64].in_flight.is_empty() || sl[0u64].req_ring_addr != 0u64
+    wq_clear_all_local(mut sl[0u64])
+    if notify_host && had_any {
+        wq_queue_cancel_all(mut sl[0u64])
+    } else {
+        sl[0u64].pending_ctrl.clear()
+    }
+    b.world_query = .Some(move bx)
+}
+
+/// Clears all active and unclaimed world queries on world unload/change and notifies the host.
+pub fn rt_world_query_reset_world(mut b: HostBridge) {
+    let _sim: bool = marrow.sim_wq_cancel_in(mut b.sim.world_queries, 0u64)
+    rt_world_query_close_all(mut b, true)
+}
+
+/// Drops the boxed `WorldQueryState` on `rt_shutdown` after flushing `MWQ1_REQ_CANCEL_ALL`.
+pub fn rt_world_query_reset_shutdown(mut b: HostBridge) {
+    let _sim: bool = marrow.sim_wq_cancel_in(mut b.sim.world_queries, 0u64)
+    b.world_query = .None
+}
+
+// --- Direct RuntimeWorldRead helpers ---
+
+priv fn rtw_wq_saved_regions_req(mut b: HostBridge, dim: i32) -> u64 needs { sys.SysC } {
+    if !wq_is_server_allowed(b) {
+        return 0u64
+    }
+    let slot: u32 = b.active_mod_slot
+    let bx: std.Box<WorldQueryState> = wq_ensure_box(mut b)
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    let id: u64 = wq_submit_regions_in(mut sl[0u64], slot, dim)
+    b.world_query = .Some(move bx)
+    id
+}
+
+priv fn rtw_wq_saved_region_mask_req(mut b: HostBridge, dim: i32, rx: i32, rz: i32) -> u64 needs { sys.SysC } {
+    if !wq_is_server_allowed(b) {
+        return 0u64
+    }
+    let slot: u32 = b.active_mod_slot
+    let bx: std.Box<WorldQueryState> = wq_ensure_box(mut b)
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    let id: u64 = wq_submit_region_mask_in(mut sl[0u64], slot, dim, rx, rz)
+    b.world_query = .Some(move bx)
+    id
+}
+
+priv fn rtw_wq_saved_chunk_req(
+    mut b: HostBridge,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    min_status: u8,
+    flags: u32,
+    priority: u32,
+) -> u64 needs { sys.SysC } {
+    if !wq_is_server_allowed(b) {
+        return 0u64
+    }
+    let slot: u32 = b.active_mod_slot
+    let bx: std.Box<WorldQueryState> = wq_ensure_box(mut b)
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    let id: u64 = wq_submit_saved_chunk_in(mut sl[0u64], slot, dim, cx, cz, min_status, flags, priority)
+    b.world_query = .Some(move bx)
+    id
+}
+
+priv fn rtw_wq_cancel(mut b: HostBridge, id: u64) -> bool needs { sys.SysC } {
+    if !wq_is_server_allowed(b) {
+        return false
+    }
+    let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
+        return false
+    }
+    let slot: u32 = b.active_mod_slot
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    let ok: bool = wq_cancel_in(mut sl[0u64], slot, id)
+    if ok {
+        let _fl: u64 = wq_flush_in(mut sl[0u64])
+    }
+    b.world_query = .Some(move bx)
+    ok
+}
+
+priv fn rtw_wq_poll(mut b: HostBridge, mut out: [marrow.WorldQueryDone]) -> u32 needs { sys.SysC } {
+    if !wq_is_server_allowed(b) || out.is_empty() {
+        return 0u32
+    }
+    let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
+        return 0u32
+    }
+    let slot: u32 = b.active_mod_slot
+    let diag: u64 = b.diag_ring_addr
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    let _dr: u32 = wq_drain_resp_in(mut sl[0u64], diag)
+    let n: u32 = wq_poll_slice_in(mut sl[0u64], slot, mut out)
+    b.world_query = .Some(move bx)
+    n
+}
+
+priv fn rtw_wq_take(mut b: HostBridge, id: u64, mut out: [u8]) -> i64 needs { sys.SysC } {
+    if !wq_is_server_allowed(b) {
+        return marrow.WQ_TAKE_ERR_MISSING
+    }
+    let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
+        return marrow.WQ_TAKE_ERR_MISSING
+    }
+    let slot: u32 = b.active_mod_slot
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    let rc: i64 = wq_take_slice_in(mut sl[0u64], slot, id, mut out)
+    b.world_query = .Some(move bx)
+    rc
+}
+
+priv fn rtw_wq_terrain_sample_req(mut b: HostBridge, req: marrow.TerrainSampleReq) -> u64 needs { sys.SysC } {
+    if !wq_is_server_allowed(b) {
+        return 0u64
+    }
+    let slot: u32 = b.active_mod_slot
+    let bx: std.Box<WorldQueryState> = wq_ensure_box(mut b)
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    let id: u64 = wq_submit_terrain_sample_in(mut sl[0u64], slot, req)
+    b.world_query = .Some(move bx)
+    id
+}
+
+// --- Vtable dispatch (WorldRead 53..59, server-only) ---
+
+priv fn wq_validate_req(op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 {
+    if op == marrow.OP_WR_SAVED_REGIONS_REQ {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_WR_SAVED_REGION_MASK_REQ {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_WR_SAVED_CHUNK_REQ {
+        if in_bytes.len() != marrow.SAVED_CHUNK_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if marrow.decode_saved_chunk_req(in_bytes) is .None { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_WR_WORLD_QUERY_CANCEL {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_WR_WORLD_QUERY_POLL {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_WR_WORLD_QUERY_TAKE {
+        if in_bytes.len() != marrow.WQ_TAKE_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.WQ_TAKE_RESP_HDR_WIRE_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_WR_TERRAIN_SAMPLE_REQ {
+        if in_bytes.len() != marrow.TERRAIN_SAMPLE_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        return abi_vtable.SVC_ERR_OK
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn svc_wr_world_query(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    let vrc: i32 = wq_validate_req(op, in_bytes, out_ptr, out_cap)
+    if vrc != abi_vtable.SVC_ERR_OK {
+        return vrc
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if !wq_is_server_allowed(b_sl[0u64]) {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let diag: u64 = b_sl[0u64].diag_ring_addr
+    if op == marrow.OP_WR_WORLD_QUERY_CANCEL {
+        let id: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b_sl[0u64].world_query) else {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+        let ok: bool = wq_cancel_in(mut sl[0u64], mod_slot, id)
+        if ok {
+            let _fl: u64 = wq_flush_in(mut sl[0u64])
+        }
+        b_sl[0u64].world_query = .Some(move bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WR_WORLD_QUERY_POLL {
+        let max_n: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+        let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b_sl[0u64].world_query) else {
+            let want: u64 = if max_n > marrow.WQ_POLL_MAX_BATCH { marrow.WQ_POLL_MAX_BATCH } else { max_n }
+            let avail_items: u64 = (out_cap.to_u64() - 4u64) / marrow.WORLD_QUERY_DONE_WIRE_BYTES
+            if want > avail_items {
+                return abi_vtable.SVC_ERR_TOO_SMALL
+            }
+            let hdr: [u8; 4] = [0u8; 4]
+            return svc_reply_bytes(out_ptr, out_cap, hdr)
+        }
+        let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+        let _dr: u32 = wq_drain_resp_in(mut sl[0u64], diag)
+        let rc: i32 = wq_poll_into(mut sl[0u64], mod_slot, max_n, out_ptr, out_cap)
+        b_sl[0u64].world_query = .Some(move bx)
+        return rc
+    }
+    if op == marrow.OP_WR_WORLD_QUERY_TAKE {
+        let id: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let max_bytes: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b_sl[0u64].world_query) else {
+            return wq_reply_take_status(out_ptr, out_cap, marrow.WQ_TAKE_ERR_MISSING, 0u32)
+        }
+        let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+        let rc: i32 = wq_take_into(mut sl[0u64], mod_slot, id, max_bytes, out_ptr, out_cap)
+        b_sl[0u64].world_query = .Some(move bx)
+        return rc
+    }
+    let bx: std.Box<WorldQueryState> = wq_ensure_box(mut b_sl[0u64])
+    let sl: [WorldQueryState] = std.Box.view_of_mut<WorldQueryState>(mut bx)
+    let id: u64 = if op == marrow.OP_WR_SAVED_REGIONS_REQ {
+        wq_submit_regions_in(mut sl[0u64], mod_slot, wire.get_i32_le(in_bytes, 0u64))
+    } else if op == marrow.OP_WR_SAVED_REGION_MASK_REQ {
+        wq_submit_region_mask_in(
+            mut sl[0u64],
+            mod_slot,
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+        )
+    } else if op == marrow.OP_WR_SAVED_CHUNK_REQ {
+        let .Some((dim, cx, cz, min_status, flags, priority)) = marrow.decode_saved_chunk_req(in_bytes) else {
+            b_sl[0u64].world_query = .Some(move bx)
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        wq_submit_saved_chunk_in(mut sl[0u64], mod_slot, dim, cx, cz, min_status, flags, priority)
+    } else {
+        let .Some(req) = marrow.decode_terrain_sample_req(in_bytes) else {
+            b_sl[0u64].world_query = .Some(move bx)
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        wq_submit_terrain_sample_in(mut sl[0u64], mod_slot, req)
+    }
+    b_sl[0u64].world_query = .Some(move bx)
+    svc_reply_u64(out_ptr, out_cap, id)
+}

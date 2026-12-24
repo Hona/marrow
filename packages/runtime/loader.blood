@@ -683,6 +683,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     let _lod_drop: u32 = rt_lod_clear_slot(mut b, slot)
     rt_acts_cancel_slot(mut b, slot)
     rt_bulk_net_close_slot(mut b, slot)
+    rt_world_query_close_slot(mut b, slot)
     rt_slot_mod_id_clear(mut b, slot)
 }
 
@@ -739,6 +740,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     let _lod_drop: u32 = rt_lod_clear_slot(mut b_sl5[0u64], slot)
     rt_acts_cancel_slot(mut b_sl5[0u64], slot)
     rt_bulk_net_close_slot(mut b_sl5[0u64], slot)
+    rt_world_query_close_slot(mut b_sl5[0u64], slot)
     rt_cache_drop_slot(slot)
 }
 
@@ -764,6 +766,7 @@ priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC }
         let _loddrop: u32 = rt_lod_clear_slot(mut b_sl6[0u64], base_slot + i)
         rt_acts_cancel_slot(mut b_sl6[0u64], base_slot + i)
         rt_bulk_net_close_slot(mut b_sl6[0u64], base_slot + i)
+        rt_world_query_close_slot(mut b_sl6[0u64], base_slot + i)
         i += 1u32
     }
     rt_cache_drop_slot_range(base_slot, lim)
@@ -796,6 +799,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_lod_clear_all(mut b_sl7[0u64], true)
     rt_acts_cancel_all(mut b_sl7[0u64], true)
     rt_bulk_net_close_all(mut b_sl7[0u64], true)
+    rt_world_query_close_all(mut b_sl7[0u64], true)
     rt_pending_component_interns_clear(mut b_sl7[0u64])
     rt_clear_bridge_terrain_state(mut b_sl7[0u64])
     b_sl7[0u64].sim.interned_components.clear()
@@ -5763,6 +5767,7 @@ priv fn svc_wr_player_selected_slot(b: HostBridge, player_id: u64) -> u32 {
 
 priv fn svc_dispatch_world_read(
     bh: u64,
+    mod_slot: u32,
     op: u32,
     in_bytes: [u8],
     out_ptr: u64,
@@ -6286,6 +6291,8 @@ priv fn svc_dispatch_world_read(
         svc_wr_chunk_events(bh, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WR_LOADED_CHUNKS {
         svc_wr_loaded_chunks(bh, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_WR_SAVED_REGIONS_REQ && op <= marrow.OP_WR_TERRAIN_SAMPLE_REQ {
+        svc_wr_world_query(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -7778,7 +7785,7 @@ priv fn svc_dispatch_decoded(
     } else if svc_id == abi_vtable.SVC_GPU {
         svc_dispatch_gpu(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_WORLD_READ {
-        svc_dispatch_world_read(bh, op, in_bytes, out_ptr, out_cap)
+        svc_dispatch_world_read(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_WORLD_WRITE {
         svc_dispatch_world_write(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_SAVE {

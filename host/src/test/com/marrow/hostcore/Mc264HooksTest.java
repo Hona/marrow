@@ -5630,6 +5630,13 @@ public final class Mc264HooksTest {
                 && hook.point() == ClassFileHooker.Point.TAIL
                 && hook.targetName().equals("onServerBiomesChanged")),
             "server hooks ChunkMap.resendBiomesForChunks tail");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CHUNK_MAP, true).stream().anyMatch(hook ->
+            hook.methodName().equals("<init>")
+                && hook.methodDesc().equals("(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;Lcom/mojang/datafixers/DataFixer;Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager;Ljava/util/concurrent/Executor;Lnet/minecraft/util/thread/BlockableEventLoop;Lnet/minecraft/world/level/chunk/LightChunkGetter;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/world/level/entity/ChunkStatusUpdateListener;Lnet/minecraft/world/level/TicketStorage;IZ)V")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetOwner().equals(Mc264Hooks.WORLD_QUERY)
+                && hook.targetName().equals("onChunkMapInit")),
+            "server hooks ChunkMap.<init> tail with Mc264WorldQuery.onChunkMapInit");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_COMMANDS, true).stream()
             .map(ClassFileHooker.Hook::methodName).toList().equals(List.of("performCommand")),
             "commands are caught once, where typed, console and command block commands meet");
@@ -5882,6 +5889,28 @@ public final class Mc264HooksTest {
                                     .contains(Mc264Hooks.ENTITY_MOVES + "." + name),
                                 "patched 26.4.1 ServerLevel.EntityCallbacks." + name + " calls EntityMoves");
                         }
+                    } else if (Mc264Hooks.CLS_CHUNK_MAP.equals(internal)) {
+                        String cmDesc = "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;Lcom/mojang/datafixers/DataFixer;Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager;Ljava/util/concurrent/Executor;Lnet/minecraft/util/thread/BlockableEventLoop;Lnet/minecraft/world/level/chunk/LightChunkGetter;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/world/level/entity/ChunkStatusUpdateListener;Lnet/minecraft/world/level/TicketStorage;IZ)V";
+                        java.util.List<String> cmOrder = new java.util.ArrayList<>();
+                        for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(patched).methods()) {
+                            if ("<init>".equals(mm.methodName().stringValue())
+                                && cmDesc.equals(mm.methodType().stringValue())
+                                && mm.code().isPresent()) {
+                                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                        cmOrder.add(inv.owner().asInternalName() + "." + inv.name().stringValue());
+                                    }
+                                }
+                            }
+                        }
+                        int superIdx = cmOrder.indexOf("net/minecraft/world/level/chunk/storage/SimpleRegionStorage.<init>");
+                        int hookIdx = cmOrder.lastIndexOf(Mc264Hooks.WORLD_QUERY + ".onChunkMapInit");
+                        check(superIdx >= 0 && hookIdx > superIdx,
+                            "patched 26.4.1 ChunkMap.<init> calls Mc264WorldQuery.onChunkMapInit after super.<init>");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null
+                            && methodInvokes(srvPatched, "<init>", cmDesc).contains(Mc264Hooks.WORLD_QUERY + ".onChunkMapInit"),
+                            "dedicated server patches 26.4.1 ChunkMap.<init> with onChunkMapInit");
                     } else if (Mc264Hooks.CLS_CONNECTION.equals(internal)) {
                         check(methodInvokes(patched, "channelActive", "(Lio/netty/channel/ChannelHandlerContext;)V")
                                 .contains(Mc264Hooks.BULK_NET + ".onChannelActive"),

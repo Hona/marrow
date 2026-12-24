@@ -1,0 +1,333 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn wq_test_mts1_zero_alloc_roundtrip(mut buf: [u8]) -> bool {
+    let hdr: Mts1Header = Mts1Header {
+        version: MTS1_VERSION
+        flags: MTS1_FLAG_PREVIEW_ONLY | MTS1_FLAG_HAS_MOD_PREVIEW
+        dim: -1i32
+        origin_x: -64i32
+        origin_z: 128i32
+        step: 8u16
+        count_x: 2u16
+        count_z: 2u16
+        accuracy: MTS1_ACCURACY_BASE_NOISE
+        sea_level: 32i16
+        min_y: -64i16
+    }
+    let samples: [Mts1Sample; 4] = [
+        Mts1Sample { surface_y: 70i16, floor_y: 70i16, top_state: 9u32, fluid_state: 0u32, biome_id: 1u32 },
+        Mts1Sample { surface_y: 31i16, floor_y: 12i16, top_state: 10u32, fluid_state: 80u32, biome_id: 2u32 },
+        Mts1Sample { surface_y: -65i16, floor_y: -65i16, top_state: 0u32, fluid_state: 0u32, biome_id: 3u32 },
+        Mts1Sample { surface_y: 319i16, floor_y: 300i16, top_state: 0x0001_0005u32, fluid_state: 0x0002_0007u32, biome_id: 42u32 },
+    ]
+    let written: u64 = mts1_encode_into(mut buf, hdr, samples)
+    if written != 96u64 {
+        return false
+    }
+    let .Ok(r) = Mts1Reader.open(buf[0u64..written]) else {
+        return false
+    }
+    if r.header != hdr || r.sample_count != 4u32 || r.total_bytes != 96u64 {
+        return false
+    }
+    if Mts1Reader.world_x(r, 0u16) != .Some(-64i32) || Mts1Reader.world_x(r, 1u16) != .Some(-56i32) {
+        return false
+    }
+    if Mts1Reader.world_x(r, 2u16) is .Some(_) {
+        return false
+    }
+    if Mts1Reader.world_z(r, 0u16) != .Some(128i32) || Mts1Reader.world_z(r, 1u16) != .Some(136i32) {
+        return false
+    }
+    if Mts1Reader.sample(r, buf[0u64..written], 0u16, 0u16) != .Some(samples[0u64]) {
+        return false
+    }
+    if Mts1Reader.sample(r, buf[0u64..written], 1u16, 0u16) != .Some(samples[1u64]) {
+        return false
+    }
+    if Mts1Reader.sample(r, buf[0u64..written], 0u16, 1u16) != .Some(samples[2u64]) {
+        return false
+    }
+    if Mts1Reader.sample(r, buf[0u64..written], 1u16, 1u16) != .Some(samples[3u64]) {
+        return false
+    }
+    if Mts1Reader.sample(r, buf[0u64..written], 2u16, 0u16) is .Some(_) {
+        return false
+    }
+    if Mts1Reader.sample_at_index(r, buf[0u64..written], 4u32) is .Some(_) {
+        return false
+    }
+    // Shortened slice passed to sample_at_index must fail closed without trapping.
+    if Mts1Reader.sample_at_index(r, buf[0u64..64u64], 0u32) is .Some(_) {
+        return false
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wq_test_codecs_zero_alloc() -> bool {
+    let done: WorldQueryDone = WorldQueryDone {
+        id: 0x0123_4567_89AB_CDEFu64
+        kind: WQ_KIND_SAVED_CHUNK
+        status: WQ_STATUS_OLD_VERSION
+        chunk_status: 10u8
+        accuracy: MCS1_ACCURACY_SAVED_DISK
+        len: 0u32
+        aux: 3955u32
+        flags: MCS1_FLAG_UPGRADED_DFU.to_u32()
+    }
+    let dbuf: [u8; 24] = [0u8; 24]
+    if !encode_world_query_done(mut dbuf, done) {
+        return false
+    }
+    if decode_world_query_done(dbuf) != .Some(done) {
+        return false
+    }
+    if decode_world_query_done(dbuf[0u64..23u64]) is .Some(_) {
+        return false
+    }
+    dbuf[8u64] = 0u8
+    if decode_world_query_done(dbuf) is .Some(_) {
+        return false
+    }
+    dbuf[8u64] = WQ_KIND_TERRAIN_SAMPLE
+    dbuf[9u64] = 7u8
+    if decode_world_query_done(dbuf) is .Some(_) {
+        return false
+    }
+
+    let req: TerrainSampleReq = TerrainSampleReq {
+        dim: 1i32
+        origin_x: -1024i32
+        origin_z: 2048i32
+        detail: TERRAIN_DETAIL_FAST_GRID
+        step: 16u8
+        count_x: 32u8
+        count_z: 32u8
+        flags: 0u32
+        priority: 77u32
+    }
+    let rbuf: [u8; 24] = [0u8; 24]
+    if !encode_terrain_sample_req(mut rbuf, req) {
+        return false
+    }
+    if decode_terrain_sample_req(rbuf) != .Some(req) {
+        return false
+    }
+    if !terrain_sample_req_is_valid(req) {
+        return false
+    }
+
+    let sbuf: [u8; 24] = [0u8; 24]
+    if !encode_saved_chunk_req(mut sbuf, -1i32, -5i32, 9i32, 10u8, SAVED_FLAG_ALLOW_UPGRADE | SAVED_FLAG_NO_LIGHT, 12u32) {
+        return false
+    }
+    let .Some((sd, scx, scz, sms, sfl, spr)) = decode_saved_chunk_req(sbuf) else {
+        return false
+    }
+    if sd != -1i32 || scx != -5i32 || scz != 9i32 || sms != 10u8 || sfl != 3u32 || spr != 12u32 {
+        return false
+    }
+    sbuf[13u64] = 1u8
+    if decode_saved_chunk_req(sbuf) is .Some(_) {
+        return false
+    }
+
+    let tbuf: [u8; 12] = [0u8; 12]
+    if !encode_wq_take_req(mut tbuf, 99u64, 4096u32) || decode_wq_take_req(tbuf) != .Some((99u64, 4096u32)) {
+        return false
+    }
+    if !encode_wq_take_resp_hdr(mut tbuf, WQ_TAKE_ERR_TOO_SMALL, 8192u32)
+        || decode_wq_take_resp_hdr(tbuf) != .Some((WQ_TAKE_ERR_TOO_SMALL, 8192u32))
+    {
+        return false
+    }
+    true
+}
+
+test "mts1_reader_strict_validation_and_zero_alloc" {
+    let buf: [u8; 100] = [0u8; 100]
+    assert wq_test_mts1_zero_alloc_roundtrip(mut buf)
+    assert Mts1Reader.open(buf[0u64..95u64]) == .Err(.Truncated)
+    assert Mts1Reader.open(buf[0u64..97u64]) == .Err(.TrailingBytes)
+    assert Mts1Reader.open(buf[0u64..31u64]) == .Err(.Truncated)
+
+    let bad: [u8; 96] = [0u8; 96]
+    let i: u64 = 0u64
+    while i < 96u64 {
+        bad[i] = buf[i]
+        i += 1u64
+    }
+    wire.put_u32_le(mut bad, 0u64, 0x3153_434Du32)
+    assert Mts1Reader.open(bad) == .Err(.BadMagic)
+    wire.put_u32_le(mut bad, 0u64, MTS1_MAGIC)
+
+    wire.put_u16_le(mut bad, 4u64, 2u16)
+    assert Mts1Reader.open(bad) == .Err(.UnsupportedVersion)
+    wire.put_u16_le(mut bad, 4u64, 1u16)
+
+    wire.put_u16_le(mut bad, 6u64, 0x0080u16)
+    assert Mts1Reader.open(bad) == .Err(.InvalidFlags)
+    wire.put_u16_le(mut bad, 6u64, MTS1_FLAG_PREVIEW_ONLY)
+
+    wire.put_u16_le(mut bad, 20u64, 3u16)
+    assert Mts1Reader.open(bad) == .Err(.InvalidStep)
+    wire.put_u16_le(mut bad, 20u64, 8u16)
+
+    wire.put_u16_le(mut bad, 22u64, 0u16)
+    assert Mts1Reader.open(bad) == .Err(.InvalidDims)
+    wire.put_u16_le(mut bad, 22u64, 33u16)
+    wire.put_u16_le(mut bad, 24u64, 32u16)
+    assert Mts1Reader.open(bad) == .Err(.InvalidDims)
+    wire.put_u16_le(mut bad, 22u64, 2u16)
+    wire.put_u16_le(mut bad, 24u64, 2u16)
+
+    wire.put_i32_le(mut bad, 12u64, 2147483644i32)
+    assert Mts1Reader.open(bad) == .Err(.CoordOverflow)
+    wire.put_i32_le(mut bad, 12u64, -64i32)
+
+    bad[26u64] = 0u8
+    assert Mts1Reader.open(bad) == .Err(.InvalidAccuracy)
+    bad[26u64] = MTS1_ACCURACY_BASE_NOISE
+
+    bad[27u64] = 1u8
+    assert Mts1Reader.open(bad) == .Err(.InvalidReserved)
+    bad[27u64] = 0u8
+    assert Mts1Reader.open(bad) is .Ok(_)
+}
+
+test "world_query_codecs_helpers_and_terrain_req_validation" {
+    assert wq_test_codecs_zero_alloc()
+
+    // DETAIL_TERRAIN requires step=1, 16x16, flags=0, in-range chunk coords.
+    let tr: TerrainSampleReq = TerrainSampleReq {
+        dim: 0i32, origin_x: 3i32, origin_z: -7i32,
+        detail: TERRAIN_DETAIL_TERRAIN, step: 1u8, count_x: 16u8, count_z: 16u8,
+        flags: 0u32, priority: 5u32,
+    }
+    assert terrain_sample_req_is_valid(tr)
+    let bad_step: TerrainSampleReq = tr
+    bad_step.step = 2u8
+    assert !terrain_sample_req_is_valid(bad_step)
+    let bad_cnt: TerrainSampleReq = tr
+    bad_cnt.count_x = 8u8
+    assert !terrain_sample_req_is_valid(bad_cnt)
+    let bad_detail: TerrainSampleReq = tr
+    bad_detail.detail = 2u8
+    assert !terrain_sample_req_is_valid(bad_detail)
+    let bad_flags: TerrainSampleReq = tr
+    bad_flags.flags = 1u32
+    assert !terrain_sample_req_is_valid(bad_flags)
+    let bad_coord: TerrainSampleReq = tr
+    bad_coord.origin_x = TERRAIN_MAX_CHUNK_COORD + 1i32
+    assert !terrain_sample_req_is_valid(bad_coord)
+
+    // Region mask and packed region list helpers.
+    let mask: [u8; 128] = [0u8; 128]
+    mask[0u64] = 1u8 // (0, 0)
+    mask[127u64] = 0x80u8 // (31, 31)
+    mask[4u64] = 0x04u8 // bit 34 = lz=1, lx=2
+    assert region_mask_has(mask, 0u32, 0u32)
+    assert region_mask_has(mask, 31u32, 31u32)
+    assert region_mask_has(mask, 2u32, 1u32)
+    assert !region_mask_has(mask, 1u32, 2u32)
+    assert !region_mask_has(mask, 32u32, 0u32)
+    assert !region_mask_has(mask[0u64..127u64], 0u32, 0u32)
+
+    let regs: [u8; 16] = [0u8; 16]
+    wire.put_i32_le(mut regs, 0u64, -2i32)
+    wire.put_i32_le(mut regs, 4u64, 5i32)
+    wire.put_i32_le(mut regs, 8u64, 0i32)
+    wire.put_i32_le(mut regs, 12u64, -1i32)
+    assert saved_regions_count(regs) == .Some(2u64)
+    assert saved_regions_count(regs[0u64..15u64]) is .None
+    assert saved_regions_get(regs, 0u64) == .Some(RegionCoord { rx: -2i32, rz: 5i32 })
+    assert saved_regions_get(regs, 1u64) == .Some(RegionCoord { rx: 0i32, rz: -1i32 })
+    assert saved_regions_get(regs, 2u64) is .None
+}
+
+test "sim_host_world_query_queue_priority_cancel_poll_take_and_limits" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let id_low: u64 = 0u64
+    let id_hi: u64 = 0u64
+    let id_reg: u64 = 0u64
+    let id_mask: u64 = 0u64
+    let id_ts: u64 = 0u64
+    provide { SimHost(s) } {
+        id_low = WorldRead.saved_chunk_req(0i32, 1i32, 2i32, 10u8, SAVED_FLAG_ALLOW_UPGRADE, 50u32)
+        id_hi = WorldRead.saved_chunk_req(0i32, 3i32, 4i32, 5u8, 0u32, 10u32)
+        // Invalid flags and detail > 1 are rejected with 0.
+        assert WorldRead.saved_chunk_req(0i32, 0i32, 0i32, 0u8, 8u32, 0u32) == 0u64
+        let bad_ts: TerrainSampleReq = TerrainSampleReq {
+            dim: 0i32, origin_x: 0i32, origin_z: 0i32,
+            detail: 2u8, step: 1u8, count_x: 16u8, count_z: 16u8,
+            flags: 0u32, priority: 0u32,
+        }
+        assert WorldRead.terrain_sample_req(bad_ts) == 0u64
+    }
+    assert id_low == 1u64 && id_hi == 2u64
+    assert sim_world_query_queued_len(s) == 2u64
+    let .Some(next) = sim_world_query_peek_next(s) else { assert false; return }
+    assert next.id == id_hi
+
+    provide { SimHost(s) } {
+        id_reg = WorldRead.saved_regions_req(0i32)
+        id_mask = WorldRead.saved_region_mask_req(0i32, -1i32, 2i32)
+        id_ts = WorldRead.terrain_sample_req(TerrainSampleReq {
+            dim: 0i32, origin_x: 0i32, origin_z: 0i32,
+            detail: TERRAIN_DETAIL_FAST_GRID, step: 4u8, count_x: 2u8, count_z: 2u8,
+            flags: 0u32, priority: 20u32,
+        })
+        assert WorldRead.world_query_cancel(id_low)
+        assert !WorldRead.world_query_cancel(999u64)
+    }
+    assert id_reg > 0u64 && id_mask > 0u64 && id_ts > 0u64
+
+    let payload: [u8; 6] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8]
+    assert sim_world_query_complete(s, id_hi, WQ_STATUS_OK, 10u8, MCS1_ACCURACY_SAVED_DISK, 0u32, MCS1_FLAG_LIGHT_CORRECT.to_u32(), payload)
+    assert !sim_world_query_complete(s, id_hi, WQ_STATUS_OK, 10u8, 0u8, 0u32, 0u32, payload)
+    assert sim_world_query_complete(s, id_reg, WQ_STATUS_OK, 0u8, 0u8, 0u32, 0u32, [])
+    assert sim_world_query_complete(s, id_mask, WQ_STATUS_MISSING, 0u8, 0u8, 0u32, 0u32, [])
+
+    provide { SimHost(s) } {
+        let out: [WorldQueryDone; 8] = [world_query_done_empty(); 8]
+        let n: u32 = WorldRead.world_query_poll(mut out)
+        assert n == 4u32
+        assert out[0u64].id == id_low && out[0u64].status == WQ_STATUS_CANCELLED && out[0u64].len == 0u32
+        assert out[1u64].id == id_hi && out[1u64].status == WQ_STATUS_OK && out[1u64].len == 6u32
+        assert out[2u64].id == id_reg && out[2u64].status == WQ_STATUS_OK && out[2u64].len == 0u32
+        assert out[3u64].id == id_mask && out[3u64].status == WQ_STATUS_MISSING
+
+        let tiny: [u8; 5] = [0u8; 5]
+        assert WorldRead.world_query_take(id_hi, mut tiny) == WQ_TAKE_ERR_TOO_SMALL
+        let exact: [u8; 6] = [0u8; 6]
+        assert WorldRead.world_query_take(id_hi, mut exact) == 6i64
+        assert exact[0u64] == 10u8 && exact[5u64] == 60u8
+        assert WorldRead.world_query_take(id_hi, mut exact) == WQ_TAKE_ERR_MISSING
+        assert WorldRead.world_query_take(id_reg, mut exact) == WQ_TAKE_ERR_MISSING
+
+        // cancel(0) clears remaining queued id_ts.
+        assert WorldRead.world_query_cancel(0u64)
+        assert !WorldRead.world_query_cancel(0u64)
+    }
+
+    // Queue cap and byte budget enforcement.
+    sim_world_query_set_limits(s, 1u32, 4u64)
+    let id_cap: u64 = 0u64
+    provide { SimHost(s) } {
+        id_cap = WorldRead.saved_regions_req(0i32)
+        assert id_cap > 0u64
+        assert WorldRead.saved_regions_req(0i32) == 0u64
+    }
+    assert sim_world_query_complete(s, id_cap, WQ_STATUS_OK, 0u8, 0u8, 0u32, 0u32, payload)
+    provide { SimHost(s) } {
+        let out: [WorldQueryDone; 2] = [world_query_done_empty(); 2]
+        assert WorldRead.world_query_poll(mut out) == 1u32
+        assert out[0u64].status == WQ_STATUS_ERR && out[0u64].len == 0u32
+    }
+    sim_world_query_reset(s)
+    assert sim_world_query_queued_len(s) == 0u64
+}

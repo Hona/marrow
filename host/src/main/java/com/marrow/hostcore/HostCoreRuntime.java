@@ -309,6 +309,24 @@ public final class HostCoreRuntime {
     public static final String CFG_RENDERED_SECTIONS_REGION = "marrow.rendered_sections_region";
 
     /**
+     * Native config key publishing the lazy off-heap async world-query request ({@code MWQ1},
+     * native to JVM) {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_WORLD_QUERY_REQ_RING = "marrow.world_query_req_ring";
+
+    /**
+     * Native config key publishing the lazy off-heap async world-query response ({@code MWQ1},
+     * JVM to native) {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_WORLD_QUERY_RESP_RING = "marrow.world_query_resp_ring";
+
+    /** Circular data byte capacity of the lazy off-heap {@code MWQ1} request ring ({@code 1 MiB}). */
+    public static final long WORLD_QUERY_REQ_RING_CAPACITY = 1L * 1024L * 1024L;
+
+    /** Circular data byte capacity of the lazy off-heap {@code MWQ1} response ring ({@code 16 MiB}). */
+    public static final long WORLD_QUERY_RESP_RING_CAPACITY = 16L * 1024L * 1024L;
+
+    /**
      * Native config key carrying the unsigned decimal {@code abi_vtable.SVC_BIT_*} mask
      * advertised by {@code Core.host_caps_mask}.
      */
@@ -889,6 +907,13 @@ public final class HostCoreRuntime {
     private final AtomicLong bulkNetResetEpoch = new AtomicLong();
     private volatile BulkNetScheduler.Policy bulkNetPolicy =
         BulkNetScheduler.Policy.fromProperties(System.getProperties(), null);
+    private final SidebandRing worldQueryReq =
+        new SidebandRing(CFG_WORLD_QUERY_REQ_RING, "WORLD_QUERY_REQ", WORLD_QUERY_REQ_RING_CAPACITY);
+    private final SidebandRing worldQueryResp =
+        new SidebandRing(CFG_WORLD_QUERY_RESP_RING, "WORLD_QUERY_RESP", WORLD_QUERY_RESP_RING_CAPACITY);
+    private final AtomicLong worldQueryResetEpoch = new AtomicLong();
+    private volatile WorldQueryCodec.Policy worldQueryPolicy =
+        WorldQueryCodec.Policy.fromProperties(System.getProperties(), null);
     private final Object worldMetaLock = new Object();
     private volatile long worldMetaClearSeq;
     private final byte[] blockAcksScratch = new byte[WorldMetaCodec.BLOCK_ACKS_SET_BYTES];
@@ -2042,6 +2067,10 @@ public final class HostCoreRuntime {
             if (bntRb > 0) { reboundAny = true; } else if (bntRb < 0) { allNonZero = false; }
             int bnrRb = bulkNetRx.rebindIfZeroLocked();
             if (bnrRb > 0) { reboundAny = true; } else if (bnrRb < 0) { allNonZero = false; }
+            int wqqRb = worldQueryReq.rebindIfZeroLocked();
+            if (wqqRb > 0) { reboundAny = true; } else if (wqqRb < 0) { allNonZero = false; }
+            int wqrRb = worldQueryResp.rebindIfZeroLocked();
+            if (wqrRb > 0) { reboundAny = true; } else if (wqrRb < 0) { allNonZero = false; }
         }
 
         synchronized (chunkIngestLock) {
@@ -2123,6 +2152,12 @@ public final class HostCoreRuntime {
         }
         if (initialized && bulkNetRx.isAllocated()) {
             bulkNetRx.publishIfNeeded();
+        }
+        if (initialized && worldQueryReq.isAllocated()) {
+            worldQueryReq.publishIfNeeded();
+        }
+        if (initialized && worldQueryResp.isAllocated()) {
+            worldQueryResp.publishIfNeeded();
         }
     }
 
@@ -2379,6 +2414,12 @@ public final class HostCoreRuntime {
         if (bulkNetRx.isAllocated()) {
             bulkNetRx.publishIfNeeded();
         }
+        if (worldQueryReq.isAllocated()) {
+            worldQueryReq.publishIfNeeded();
+        }
+        if (worldQueryResp.isAllocated()) {
+            worldQueryResp.publishIfNeeded();
+        }
         if (!hasContentDefs) {
             contentLoaded = false;
         }
@@ -2467,12 +2508,15 @@ public final class HostCoreRuntime {
             if (shouldForwardProperty(name)) {
                 keys.add(name);
             } else if (!KNOWN_HOST_ONLY_PROPERTIES.contains(name)
-                    && !BulkNetScheduler.isKnownProperty(name)) {
+                    && !BulkNetScheduler.isKnownProperty(name)
+                    && !WorldQueryCodec.isKnownProperty(name)) {
                 ignored.add(name);
             }
         }
         this.bulkNetPolicy = BulkNetScheduler.Policy.fromProperties(
             props, msg -> diagRing.warn("BULK_NET_POLICY", msg));
+        this.worldQueryPolicy = WorldQueryCodec.Policy.fromProperties(
+            props, msg -> diagRing.warn("WORLD_QUERY_POLICY", msg));
         Collections.sort(ignored);
         for (int i = 0; i < ignored.size(); i++) {
             String propName = ignored.get(i);
@@ -2571,7 +2615,8 @@ public final class HostCoreRuntime {
                 return false;
             }
         }
-        if (name.startsWith("marrow.net.bulk.") || name.startsWith("marrow.share.")) {
+        if (name.startsWith("marrow.net.bulk.") || name.startsWith("marrow.share.")
+                || name.startsWith(WorldQueryCodec.PROP_PREFIX)) {
             return false;
         }
         String ns = name.substring(nsStart, dot);
@@ -4715,6 +4760,12 @@ public final class HostCoreRuntime {
             if (bulkNetRx.isAllocated()) {
                 bulkNetRx.publishIfNeeded();
             }
+            if (worldQueryReq.isAllocated()) {
+                worldQueryReq.publishIfNeeded();
+            }
+            if (worldQueryResp.isAllocated()) {
+                worldQueryResp.publishIfNeeded();
+            }
         }
         // Do not discard unread ChunkIngestRing records at loadLevel completion: spawn chunks
         // published during loadLevel must survive for the first tick (stale records from a prior
@@ -4936,6 +4987,7 @@ public final class HostCoreRuntime {
         gpuMetaMirror.clear();
         clearBulkNetRings();
         clearRenderedSectionsRegion();
+        clearWorldQueryRings();
         emittedRedstone.clear();
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
@@ -5026,6 +5078,8 @@ public final class HostCoreRuntime {
         bulkNetTx.clearOnShutdown();
         bulkNetRx.clearOnShutdown();
         renderedSectionsRegion.clearOnShutdown();
+        worldQueryReq.clearOnShutdown();
+        worldQueryResp.clearOnShutdown();
         emittedRedstone.clear();
         publishedHostSvcCapsMask = -1L;
         blockFactsRegion.clearOnShutdown();
@@ -5234,6 +5288,12 @@ public final class HostCoreRuntime {
         }
         if (bulkNetRx.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             bulkNetRx.publishIfNeeded();
+        }
+        if (worldQueryReq.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            worldQueryReq.publishIfNeeded();
+        }
+        if (worldQueryResp.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            worldQueryResp.publishIfNeeded();
         }
         if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
             worldGbufferDispatchedThisFrame = true;
@@ -10905,6 +10965,93 @@ public final class HostCoreRuntime {
             }
         }
         bulkNetResetEpoch.incrementAndGet();
+    }
+
+    /** Returns the active operator {@link WorldQueryCodec.Policy} parsed from system properties. */
+    public WorldQueryCodec.Policy worldQueryPolicy() {
+        return worldQueryPolicy;
+    }
+
+    /** Replaces the active operator {@link WorldQueryCodec.Policy}. */
+    public void setWorldQueryPolicy(WorldQueryCodec.Policy policy) {
+        this.worldQueryPolicy = Objects.requireNonNull(policy, "policy");
+    }
+
+    /** Returns the monotonic epoch incremented whenever the {@code MWQ1} rings are cleared. */
+    public long worldQueryResetEpoch() {
+        return worldQueryResetEpoch.get();
+    }
+
+    /** Returns {@code true} when either lazy {@code MWQ1} world-query ring has been allocated. */
+    public boolean isWorldQueryAllocated() {
+        return worldQueryReq.isAllocated() || worldQueryResp.isAllocated();
+    }
+
+    /** Lazily allocates and publishes the {@code 1 MiB} req and {@code 16 MiB} resp {@code MWQ1} rings. */
+    public void ensureWorldQueryRings() {
+        worldQueryReqRing();
+        worldQueryRespRing();
+    }
+
+    /** Returns the lazy {@code 1 MiB} {@value #CFG_WORLD_QUERY_REQ_RING} region, or {@code null} after shutdown. */
+    public OffHeapRegion worldQueryReqRing() {
+        DualSpscRing ring = worldQueryReq.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            worldQueryReq.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the lazy {@code 16 MiB} {@value #CFG_WORLD_QUERY_RESP_RING} region, or {@code null} after shutdown. */
+    public OffHeapRegion worldQueryRespRing() {
+        DualSpscRing ring = worldQueryResp.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            worldQueryResp.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of {@value #CFG_WORLD_QUERY_REQ_RING}, or {@code 0L} when unallocated. */
+    public long worldQueryReqRingAddress() {
+        return worldQueryReq.address();
+    }
+
+    /** Returns the native address of {@value #CFG_WORLD_QUERY_RESP_RING}, or {@code 0L} when unallocated. */
+    public long worldQueryRespRingAddress() {
+        return worldQueryResp.address();
+    }
+
+    /** Pops the next exact-sized {@code MWQ1} request record from {@value #CFG_WORLD_QUERY_REQ_RING}, or {@code null}. */
+    public byte[] pollWorldQueryReq() {
+        return worldQueryReq.pollAlloc(WorldQueryCodec.MAX_REQ_RECORD_BYTES);
+    }
+
+    /**
+     * Attempts to push one {@code MWQ1} response record into {@value #CFG_WORLD_QUERY_RESP_RING}
+     * without dropping on full; payload-bearing records preserve
+     * {@link WorldQueryCodec#RESP_RING_CONTROL_RESERVE_BYTES} for status/reset records.
+     */
+    public boolean tryPushWorldQueryResp(byte[] rec, boolean hasPayload) {
+        if (rec == null || rec.length == 0) {
+            return false;
+        }
+        long reserve = hasPayload ? WorldQueryCodec.RESP_RING_CONTROL_RESERVE_BYTES : 0L;
+        return worldQueryResp.tryPush(rec, 0, rec.length, reserve);
+    }
+
+    /** Clears unread {@code MWQ1} ring records when allocated and emits a {@code RESP_RESET} marker. */
+    public void clearWorldQueryRings() {
+        if (worldQueryReq.isAllocated()) {
+            worldQueryReq.clear();
+        }
+        if (worldQueryResp.isAllocated()) {
+            worldQueryResp.clear();
+            if (!shutdownDone) {
+                byte[] rst = WorldQueryCodec.encodeRespReset();
+                worldQueryResp.push(rst, 0, rst.length);
+            }
+        }
+        worldQueryResetEpoch.incrementAndGet();
     }
 
     /**

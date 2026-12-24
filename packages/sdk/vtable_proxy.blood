@@ -4589,6 +4589,78 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         cn.to_u32()
     }
 
+    fn saved_regions_req(dim: i32) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return 0u64
+            }
+            sim_wq_saved_regions_in(mut st.world_queries, dim)
+        })
+    }
+    fn saved_region_mask_req(dim: i32, rx: i32, rz: i32) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return 0u64
+            }
+            sim_wq_saved_region_mask_in(mut st.world_queries, dim, rx, rz)
+        })
+    }
+    fn saved_chunk_req(dim: i32, cx: i32, cz: i32, min_status: u8, flags: u32, priority: u32) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return 0u64
+            }
+            sim_wq_saved_chunk_in(mut st.world_queries, dim, cx, cz, min_status, flags, priority)
+        })
+    }
+    fn world_query_cancel(id: u64) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return false
+            }
+            sim_wq_cancel_in(mut st.world_queries, id)
+        })
+    }
+    fn world_query_poll(mut out: [WorldQueryDone]) -> u32 {
+        let cap: u64 = out.len()
+        if cap == 0u64 {
+            return 0u32
+        }
+        let popped: Vec<WorldQueryDone> = std.sync.Shared.with_mutex<SimState, Vec<WorldQueryDone>>(s, |mut st: SimState| -> Vec<WorldQueryDone> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return []
+            }
+            sim_wq_poll_vec(mut st.world_queries, cap)
+        })
+        let i: u64 = 0u64
+        while i < popped.len() && i < cap {
+            out[i] = popped[i]
+            i += 1u64
+        }
+        i.to_u32()
+    }
+    fn world_query_take(id: u64, mut out: [u8]) -> i64 {
+        let cap: u64 = out.len()
+        let (rc, data): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(s, |mut st: SimState| -> (i64, Vec<u8>) {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return (WQ_TAKE_ERR_MISSING, [])
+            }
+            sim_wq_take_vec(mut st.world_queries, id, cap)
+        })
+        if rc > 0i64 {
+            let _w: u64 = copy_bytes_into(data.view_of(), mut out)
+        }
+        rc
+    }
+    fn terrain_sample_req(req: TerrainSampleReq) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return 0u64
+            }
+            sim_wq_terrain_sample_in(mut st.world_queries, req)
+        })
+    }
+
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {

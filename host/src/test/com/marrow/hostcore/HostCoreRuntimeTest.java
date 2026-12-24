@@ -81,6 +81,7 @@ public final class HostCoreRuntimeTest {
             testIssue362BlockAppearanceCodecAndGating(tmp);
             testIssue361ChunkSnapshotCodecAndIngestFlags();
             testIssue360AtmosphereMrs2AndSeamMask(tmp);
+            testIssue363And364WorldQueryCodecMcaAndQueue(tmp);
             testIssue336ClientCommandHookAndIsolation(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
@@ -7406,6 +7407,260 @@ public final class HostCoreRuntimeTest {
         }
         check(fs.onInboundFrame(6, BulkNetScheduler.encodeHello(0, List.of(new BulkNetScheduler.SubKey(9999L, 0)), 0, 1), ft, false)
             == BulkNetScheduler.InboundResult.REJECTED_LIMIT, "i369: HELLO >4096/peer rejected");
+    }
+
+    private static void testIssue363And364WorldQueryCodecMcaAndQueue(Path tmp) throws Exception {
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i363: ABI_SCHEMA_HASH preserved");
+        checkEq(0x3151_574D, WorldQueryCodec.MWQ1_MAGIC, "i363: MWQ1 magic");
+        checkEq(0x3153_544D, WorldQueryCodec.MTS1_MAGIC, "i364: MTS1 magic");
+        checkEq(32, WorldQueryCodec.MTS1_HEADER_BYTES, "i364: MTS1 header bytes");
+        checkEq(16, WorldQueryCodec.MTS1_RECORD_BYTES, "i364: MTS1 record bytes");
+        checkEq(1024, WorldQueryCodec.MTS1_MAX_SAMPLES, "i364: MTS1 max samples");
+        checkEq("marrow.world_query_req_ring", HostCoreRuntime.CFG_WORLD_QUERY_REQ_RING, "i363: req cfg key");
+        checkEq("marrow.world_query_resp_ring", HostCoreRuntime.CFG_WORLD_QUERY_RESP_RING, "i363: resp cfg key");
+        checkEq(1L * 1024L * 1024L, HostCoreRuntime.WORLD_QUERY_REQ_RING_CAPACITY, "i363: 1 MiB req ring");
+        checkEq(16L * 1024L * 1024L, HostCoreRuntime.WORLD_QUERY_RESP_RING_CAPACITY, "i363: 16 MiB resp ring");
+
+        // 1. Default concurrency clamp(cpus/4, 1, 2) and policy parsing.
+        checkEq(1, WorldQueryCodec.defaultMaxConcurrent(1), "i364: 1 cpu -> 1");
+        checkEq(1, WorldQueryCodec.defaultMaxConcurrent(4), "i364: 4 cpu -> 1");
+        checkEq(1, WorldQueryCodec.defaultMaxConcurrent(7), "i364: 7 cpu -> 1");
+        checkEq(2, WorldQueryCodec.defaultMaxConcurrent(8), "i364: 8 cpu -> 2");
+        checkEq(2, WorldQueryCodec.defaultMaxConcurrent(64), "i364: 64 cpu -> 2");
+
+        // 2. HostCoreRuntime lazy rings, known marrow.worldgen_preview.* properties, reserve, and reset.
+        MockBackend be = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(be, tmp.resolve("i363-rt"), HostAbi.MC_26_4_1, true, false, true);
+        try {
+            check(!rt.isWorldQueryAllocated(), "i363: MWQ1 rings are lazy");
+            checkEq(0L, rt.worldQueryReqRingAddress(), "i363: req addr 0 before ensure");
+            checkEq(0L, rt.worldQueryRespRingAddress(), "i363: resp addr 0 before ensure");
+
+            java.util.Properties props = new java.util.Properties();
+            props.setProperty("marrow.worldgen_preview.max_concurrent", "2");
+            props.setProperty("marrow.worldgen_preview.max_mspt", "35.0");
+            props.setProperty("marrow.worldgen_preview.enabled", "true");
+            props.setProperty("marrow.worldgen_preview.bogus_typo", "1");
+            rt.forwardSystemProperties(props);
+            int ignored = 0;
+            boolean sawTypo = false;
+            for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                if ("IGNORED_PROPERTY".equals(e.code())) {
+                    ignored++;
+                    if (e.message().contains("bogus_typo")) {
+                        sawTypo = true;
+                    }
+                }
+            }
+            checkEq(1, ignored, "i364: only typo property triggers IGNORED_PROPERTY");
+            check(sawTypo, "i364: typo property flagged");
+            WorldQueryCodec.Policy pol = rt.worldQueryPolicy();
+            checkEq(2, pol.maxConcurrent(), "i364: max_concurrent=2");
+            check(pol.maxMspt() == 35.0 && pol.enabled(), "i364: max_mspt=35 enabled=true");
+            check(!WorldQueryCodec.shouldPauseTerrain(35.0, pol), "i364: 35.0 ms not paused");
+            check(WorldQueryCodec.shouldPauseTerrain(35.01, pol), "i364: >35 ms paused");
+            check(WorldQueryCodec.shouldPauseTerrain(Double.NaN, pol), "i364: NaN paused");
+
+            rt.ensureWorldQueryRings();
+            check(rt.isWorldQueryAllocated(), "i363: MWQ1 rings allocated after ensure");
+            DualSpscRing reqRing = DualSpscRing.attach(rt.worldQueryReqRing());
+            DualSpscRing respRing = DualSpscRing.attach(rt.worldQueryRespRing());
+            checkEq(HostCoreRuntime.WORLD_QUERY_REQ_RING_CAPACITY, reqRing.capacity(), "i363: req 1 MiB");
+            checkEq(HostCoreRuntime.WORLD_QUERY_RESP_RING_CAPACITY, respRing.capacity(), "i363: resp 16 MiB");
+            check(rt.pollWorldQueryReq() == null, "i363: empty req returns null");
+
+            byte[] scReq = WorldQueryCodec.encodeReqSavedChunk(
+                42L, 3, -1, -7, 9, 10, WorldQueryCodec.SAVED_FLAG_ALLOW_UPGRADE | WorldQueryCodec.SAVED_FLAG_NO_LIGHT, 15
+            );
+            check(reqRing.tryPush(scReq), "i363: push saved chunk req");
+            WorldQueryCodec.Request dec = WorldQueryCodec.decodeRequest(rt.pollWorldQueryReq());
+            check(dec != null && dec.op() == WorldQueryCodec.REQ_SAVED_CHUNK && dec.id() == 42L
+                && dec.modSlot() == 3 && dec.dim() == -1 && dec.x() == -7 && dec.z() == 9
+                && dec.param0() == 10 && dec.flags() == 3 && dec.priority() == 15,
+                "i363: decoded saved chunk req matches");
+
+            // Non-zero padding or unknown flag rejected.
+            byte[] badSc = scReq.clone();
+            badSc[33] = 1;
+            check(WorldQueryCodec.decodeRequest(badSc) == null, "i363: non-zero pad rejected");
+            check(WorldQueryCodec.decodeRequest(
+                WorldQueryCodec.encodeReqSavedChunk(1L, 0, 0, 0, 0, 0, 8, 0)) == null,
+                "i363: unknown saved chunk flag rejected");
+
+            // Two 8 MiB payload records cannot both fit because of 64 KiB control reserve.
+            byte[] eightMib = new byte[8 * 1024 * 1024];
+            check(rt.tryPushWorldQueryResp(eightMib, true), "i363: first 8 MiB resp fits");
+            check(!rt.tryPushWorldQueryResp(eightMib, true), "i363: second 8 MiB blocked by reserve");
+            byte[] smallDone = WorldQueryCodec.encodeRespDone(
+                42L, WorldQueryCodec.KIND_SAVED_CHUNK, WorldQueryCodec.STATUS_MISSING,
+                0, 0, 0, 0, -1, (short) 0, (short) 0, 0x1234L, null
+            );
+            check(rt.tryPushWorldQueryResp(smallDone, false), "i363: status record fits in reserve");
+            WorldQueryCodec.ResponseHeader sh = WorldQueryCodec.decodeResponseHeader(smallDone);
+            check(sh != null && sh.seed() == 0L, "i363: seed stripped for non-terrain response");
+
+            byte[] tsDone = WorldQueryCodec.encodeRespDone(
+                43L, WorldQueryCodec.KIND_TERRAIN_SAMPLE, WorldQueryCodec.STATUS_OK,
+                0, WorldQueryCodec.MTS1_ACCURACY_BASE_NOISE, 0, WorldQueryCodec.MTS1_FLAG_PREVIEW_ONLY,
+                0, (short) 63, (short) -64, 0xCAFE_BABE_1234_5678L, new byte[] { 1, 2, 3 }
+            );
+            WorldQueryCodec.ResponseHeader th = WorldQueryCodec.decodeResponseHeader(tsDone);
+            check(th != null && th.seed() == 0xCAFE_BABE_1234_5678L && th.seaLevel() == 63
+                && th.minY() == -64 && th.payloadLen() == 3,
+                "i364: terrain response header preserves server-only metadata");
+
+            long epBefore = rt.worldQueryResetEpoch();
+            rt.clearWorldQueryRings();
+            checkEq(epBefore + 1L, rt.worldQueryResetEpoch(), "i363: reset epoch incremented");
+            byte[] rstBuf = new byte[16];
+            int rstLen = respRing.tryPop(rstBuf);
+            checkEq(WorldQueryCodec.CTRL_HDR_BYTES, rstLen, "i363: RESP_RESET emitted");
+            WorldQueryCodec.ResponseHeader rh = WorldQueryCodec.decodeResponseHeader(Arrays.copyOf(rstBuf, rstLen));
+            check(rh != null && rh.op() == WorldQueryCodec.RESP_RESET, "i363: RESP_RESET decoded");
+        } finally {
+            rt.shutdown();
+        }
+
+        // 3. MTS1 codec and TerrainSampleReq validation.
+        check(WorldQueryCodec.isValidTerrainSampleReq(0, 0, 0, 16, 32, 32, 0), "i364: 32x32 step 16 valid");
+        check(!WorldQueryCodec.isValidTerrainSampleReq(0, 0, 0, 16, 33, 32, 0), "i364: >1024 rejected");
+        check(!WorldQueryCodec.isValidTerrainSampleReq(0, 0, 0, 3, 4, 4, 0), "i364: step 3 rejected");
+        check(!WorldQueryCodec.isValidTerrainSampleReq(Integer.MAX_VALUE, 0, 0, 1, 2, 1, 0), "i364: x overflow rejected");
+        check(WorldQueryCodec.isValidTerrainSampleReq(-5, 7, 1, 1, 16, 16, 0), "i364: detail=1 16x16 valid");
+        check(!WorldQueryCodec.isValidTerrainSampleReq(0, 0, 1, 2, 16, 16, 0), "i364: detail=1 step 2 rejected");
+        check(!WorldQueryCodec.isValidTerrainSampleReq(0, 0, 2, 1, 16, 16, 0), "i364: detail=2 rejected");
+
+        byte[] mts = new byte[WorldQueryCodec.MTS1_HEADER_BYTES + 2 * WorldQueryCodec.MTS1_RECORD_BYTES];
+        WorldQueryCodec.writeMts1Header(
+            mts, 0, WorldQueryCodec.MTS1_FLAG_PREVIEW_ONLY, -1, -32, 64, 4, 2, 1,
+            WorldQueryCodec.MTS1_ACCURACY_BASE_NOISE, (short) 32, (short) -64
+        );
+        WorldQueryCodec.writeMts1Record(mts, 32, (short) 63, (short) 40, 10, 80, 5);
+        WorldQueryCodec.writeMts1Record(mts, 48, (short) -65, (short) -65, 0, 0, 9);
+        WorldQueryCodec.Mts1Header mh = WorldQueryCodec.validateMts1(mts, 0, mts.length);
+        checkEq(-1, mh.dim(), "i364: MTS1 dim");
+        checkEq(-64, mh.minY(), "i364: MTS1 minY");
+        WorldQueryCodec.Mts1Sample s0 = WorldQueryCodec.readMts1Sample(mts, 0, 0);
+        WorldQueryCodec.Mts1Sample s1 = WorldQueryCodec.readMts1Sample(mts, 0, 1);
+        check(s0.surfaceY() == 63 && s0.floorY() == 40 && s0.topState() == 10 && s0.fluidState() == 80 && s0.biomeId() == 5,
+            "i364: MTS1 sample 0");
+        check(s1.surfaceY() == -65 && s1.floorY() == -65 && s1.biomeId() == 9, "i364: MTS1 sample 1");
+        boolean rejectedBadMts = false;
+        mts[27] = 1;
+        try {
+            WorldQueryCodec.validateMts1(mts, 0, mts.length);
+        } catch (IllegalArgumentException expected) {
+            rejectedBadMts = true;
+        }
+        check(rejectedBadMts, "i364: MTS1 non-zero reserved rejected");
+
+        // 4. DataVersion classification.
+        check(WorldQueryCodec.classifyDataVersion(4800, 4800, 0) == WorldQueryCodec.DataVersionAction.CURRENT,
+            "i363: dv current");
+        check(WorldQueryCodec.classifyDataVersion(3955, 4800, 0) == WorldQueryCodec.DataVersionAction.OLD_VERSION,
+            "i363: dv old without flag");
+        check(WorldQueryCodec.classifyDataVersion(3955, 4800, WorldQueryCodec.SAVED_FLAG_ALLOW_UPGRADE)
+                == WorldQueryCodec.DataVersionAction.UPGRADE,
+            "i363: dv old with ALLOW_UPGRADE");
+        check(WorldQueryCodec.classifyDataVersion(-1, 4800, 0) == WorldQueryCodec.DataVersionAction.OLD_VERSION,
+            "i363: missing dv treated as old");
+        checkEq(0, WorldQueryCodec.sanitizeDataVersionAux(-1), "i363: missing dv aux sanitized to 0");
+        check(WorldQueryCodec.classifyDataVersion(9999, 4800, WorldQueryCodec.SAVED_FLAG_ALLOW_UPGRADE)
+                == WorldQueryCodec.DataVersionAction.NEWER_VERSION,
+            "i363: dv newer rejected even with ALLOW_UPGRADE");
+
+        // 5. Strict r.<rx>.<rz>.mca listing, bad-name/dir/symlink rejection, and 4 KiB header bitmask.
+        Path regDir = tmp.resolve("i363-region");
+        Files.createDirectories(regDir);
+        byte[] mca = new byte[WorldQueryCodec.MCA_HEADER_BYTES];
+        // (lx=0, lz=0) -> idx 0, offset=2, count=1
+        mca[2] = 2;
+        mca[3] = 1;
+        // (lx=2, lz=1) -> idx 34, byte off 136, offset=5, count=2
+        mca[136 + 2] = 5;
+        mca[136 + 3] = 2;
+        // (lx=3, lz=1) -> idx 35, offset=5, count=0 (must be ignored)
+        mca[140 + 2] = 5;
+        mca[140 + 3] = 0;
+        // (lx=31, lz=31) -> idx 1023, byte off 4092, offset=10, count=1
+        mca[4092 + 2] = 10;
+        mca[4092 + 3] = 1;
+        Path r00 = regDir.resolve("r.0.0.mca");
+        Files.write(r00, mca);
+        Files.write(regDir.resolve("r.-2.5.mca"), new byte[0]);
+        Files.write(regDir.resolve("r.-2.-1.mca"), new byte[0]);
+        Files.write(regDir.resolve("r.10.0.mca"), new byte[0]);
+        // Bad names and directory must all be ignored.
+        Files.write(regDir.resolve("r.00.0.mca"), new byte[0]);
+        Files.write(regDir.resolve("r.-0.0.mca"), new byte[0]);
+        Files.write(regDir.resolve("r.+1.0.mca"), new byte[0]);
+        Files.write(regDir.resolve("r.9999999999.0.mca"), new byte[0]);
+        Files.write(regDir.resolve("r.1.1.mca.tmp"), new byte[0]);
+        Files.write(regDir.resolve("r.1.2.mcr"), new byte[0]);
+        Files.createDirectories(regDir.resolve("r.3.3.mca"));
+        // Symlink (when OS privileges allow creating one) must be rejected.
+        boolean createdSymlink = false;
+        try {
+            Files.createSymbolicLink(regDir.resolve("r.7.7.mca"), r00);
+            createdSymlink = true;
+        } catch (java.io.IOException | UnsupportedOperationException | SecurityException ignoredSymlink) {
+            createdSymlink = false;
+        }
+        List<WorldQueryCodec.RegionCoord> listed = WorldQueryCodec.listRegionFiles(regDir);
+        checkEq(4, listed.size(), "i363: exact 4 valid regular .mca files");
+        check(listed.get(0).equals(new WorldQueryCodec.RegionCoord(-2, -1))
+            && listed.get(1).equals(new WorldQueryCodec.RegionCoord(-2, 5))
+            && listed.get(2).equals(new WorldQueryCodec.RegionCoord(0, 0))
+            && listed.get(3).equals(new WorldQueryCodec.RegionCoord(10, 0)),
+            "i363: regions sorted ascending (rx, rz)");
+        checkEq(32, WorldQueryCodec.encodeRegionList(listed).length, "i363: packed 8 B per region");
+        if (createdSymlink) {
+            WorldQueryCodec.RegionMaskResult symRes = WorldQueryCodec.readRegionMask(regDir, 7, 7, null);
+            check(!symRes.exists(), "i363: symlink .mca not followed");
+        }
+
+        byte[] loadedMask = new byte[WorldQueryCodec.REGION_MASK_BYTES];
+        WorldQueryCodec.setRegionMaskBit(loadedMask, 5, 6);
+        WorldQueryCodec.setRegionMaskBit(loadedMask, 0, 0); // overlaps disk bit
+        WorldQueryCodec.RegionMaskResult mr = WorldQueryCodec.readRegionMask(regDir, 0, 0, loadedMask);
+        check(mr.exists() && mr.mask128().length == 128 && mr.presentCount() == 4,
+            "i363: 4 KiB header OR loaded mask count=4");
+        check(WorldQueryCodec.hasRegionMaskBit(mr.mask128(), 0, 0), "i363: bit (0,0)");
+        check(WorldQueryCodec.hasRegionMaskBit(mr.mask128(), 2, 1), "i363: bit (2,1)");
+        check(!WorldQueryCodec.hasRegionMaskBit(mr.mask128(), 3, 1), "i363: 0-sector ignored");
+        check(WorldQueryCodec.hasRegionMaskBit(mr.mask128(), 5, 6), "i363: loaded bit (5,6)");
+        check(WorldQueryCodec.hasRegionMaskBit(mr.mask128(), 31, 31), "i363: bit (31,31)");
+
+        // Missing .mca with loaded chunks -> exists; missing .mca without loaded chunks -> missing (and never created!).
+        WorldQueryCodec.RegionMaskResult missLoaded = WorldQueryCodec.readRegionMask(regDir, 99, 99, loadedMask);
+        check(missLoaded.exists() && missLoaded.presentCount() == 2, "i363: missing .mca returns loaded chunks");
+        check(!Files.exists(regDir.resolve("r.99.99.mca")), "i363: readRegionMask never creates .mca");
+        WorldQueryCodec.RegionMaskResult missEmpty = WorldQueryCodec.readRegionMask(regDir, 99, 99, null);
+        check(!missEmpty.exists() && missEmpty.presentCount() == 0, "i363: missing .mca with no loaded -> missing");
+
+        // 6. QueryQueue: unsigned priority min-heap, id tie-break, eager cancel, caps, and MSPT terrain pause.
+        WorldQueryCodec.QueryQueue<String> q = new WorldQueryCodec.QueryQueue<>(2, 3);
+        check(q.offer(10L, 1, WorldQueryCodec.KIND_TERRAIN_SAMPLE, 1, "tr-hi") != null, "i364: offer tr-hi");
+        check(q.offer(11L, 1, WorldQueryCodec.KIND_SAVED_CHUNK, 50, "io-low") != null, "i363: offer io-low");
+        check(q.offer(12L, 1, WorldQueryCodec.KIND_SAVED_CHUNK, 0, "over-mod") == null, "i363: per-mod cap");
+        check(q.offer(13L, 2, WorldQueryCodec.KIND_SAVED_CHUNK, 50, "io-low-2") != null, "i363: offer io-low-2");
+        check(q.offer(14L, 3, WorldQueryCodec.KIND_SAVED_CHUNK, 0, "over-global") == null, "i363: global cap");
+
+        // While terrain is paused (MSPT > 35 ms), io-low (id 11) beats io-low-2 (id 13) and tr-hi (prio 1) waits!
+        WorldQueryCodec.QueuedTask<String> p1 = q.pollNext(true, false);
+        check(p1 != null && p1.id() == 11L, "i364: MSPT pause skips terrain and picks lowest id tie-break");
+        // Cancel running task 11 marks it cancelled.
+        check(q.cancel(11L, 1) && p1.isCancelled(), "i363: cancel marks running task");
+        q.finish(p1);
+        // Eager cancel of queued task 13.
+        check(!q.cancel(13L, 1), "i363: wrong modSlot cannot cancel");
+        check(q.cancel(13L, 2), "i363: eager cancel queued task");
+        check(q.pollNext(true, false) == null, "i364: only terrain left while paused -> null");
+        WorldQueryCodec.QueuedTask<String> p2 = q.pollNext(false, false);
+        check(p2 != null && p2.id() == 10L, "i364: terrain dequeues once MSPT drops");
+        q.finish(p2);
+        checkEq(0, q.queuedSize(), "i363: queue empty");
+        checkEq(0, q.runningSize(), "i363: running empty");
     }
 
     private static void testIssue361ChunkSnapshotCodecAndIngestFlags() {

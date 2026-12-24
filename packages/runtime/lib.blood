@@ -4484,10 +4484,12 @@ priv fn reload_slot_with_dyn(
             let _loddrop: u32 = rt_lod_clear_range(mut b_sl32[0u64], root, reload_drop_len)
             rt_acts_cancel_range(mut b_sl32[0u64], root, reload_drop_len)
             rt_bulk_net_close_range(mut b_sl32[0u64], root, reload_drop_len)
+            rt_world_query_close_range(mut b_sl32[0u64], root, reload_drop_len)
             let _af: u64 = rt_flush_pending_audio(mut b_sl32[0u64])
             let _lodf: u64 = rt_flush_pending_lod(mut b_sl32[0u64])
             let _acf: u64 = rt_flush_pending_act_cancels(mut b_sl32[0u64])
             let _bnf: u64 = rt_flush_pending_bulk_net(mut b_sl32[0u64])
+            let _wqf: u64 = rt_flush_pending_world_query(mut b_sl32[0u64])
         }
         sync_loader_mods_into_tables(mut core, mut b_sl32[0u64])
         sync_clot_mod_tables(mut core, mut b_sl32[0u64])
@@ -5032,12 +5034,14 @@ priv fn drain_agent_actions(
                     let _lodd: u32 = rt_lod_clear_slot(mut tb_sl35[0u64], slot)
                     rt_acts_cancel_slot(mut tb_sl35[0u64], slot)
                     rt_bulk_net_close_slot(mut tb_sl35[0u64], slot)
+                    rt_world_query_close_slot(mut tb_sl35[0u64], slot)
                     rt_cache_drop_slot(slot)
                     let _iw_ok: bool = rt_flush_pending_input_write(mut tb_sl35[0u64])
                     let _af: u64 = rt_flush_pending_audio(mut tb_sl35[0u64])
                     let _lodf: u64 = rt_flush_pending_lod(mut tb_sl35[0u64])
                     let _acf: u64 = rt_flush_pending_act_cancels(mut tb_sl35[0u64])
                     let _bnf: u64 = rt_flush_pending_bulk_net(mut tb_sl35[0u64])
+                    let _wqf: u64 = rt_flush_pending_world_query(mut tb_sl35[0u64])
                     if !rt_shader_host_active(core)
                         && (core.shader_host.drawer_open || core.shader_host.peek_vanilla)
                     {
@@ -5272,6 +5276,7 @@ priv fn flush_bridge_outputs(
             let _lodd: u32 = rt_lod_clear_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_acts_cancel_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_bulk_net_close_slot(mut b_sl37[0u64], toggles[mti].0)
+            rt_world_query_close_slot(mut b_sl37[0u64], toggles[mti].0)
             job_pool_purge_slot(toggles[mti].0)
             rt_cache_drop_slot(toggles[mti].0)
         }
@@ -5287,6 +5292,8 @@ priv fn flush_bridge_outputs(
     let _act_cancel_n: u64 = rt_flush_pending_act_cancels(mut b_sl37[0u64])
     let _bn_fl: u64 = rt_flush_pending_bulk_net(mut b_sl37[0u64])
     let _bn_dr: u32 = rt_drain_bulk_net_if_bound(mut b_sl37[0u64])
+    let _wq_fl: u64 = rt_flush_pending_world_query(mut b_sl37[0u64])
+    let _wq_dr: u32 = rt_drain_world_query_if_bound(mut b_sl37[0u64])
     let _hud_n: u32 = rt_drain_hud_mirror_if_bound(mut b_sl37[0u64])
     let _st_n: u64 = rt_flush_pending_screen_text(mut b_sl37[0u64])
     let _bc_n: u32 = rt_drain_block_change_if_bound(mut b_sl37[0u64])
@@ -5349,12 +5356,14 @@ priv fn flush_bridge_outputs(
                 let _lodd: u32 = rt_lod_clear_slot(mut tb_sl38[0u64], s)
                 rt_acts_cancel_slot(mut tb_sl38[0u64], s)
                 rt_bulk_net_close_slot(mut tb_sl38[0u64], s)
+                rt_world_query_close_slot(mut tb_sl38[0u64], s)
                 rt_cache_drop_slot(s)
                 let _iw_ok: bool = rt_flush_pending_input_write(mut tb_sl38[0u64])
                 let _af: u64 = rt_flush_pending_audio(mut tb_sl38[0u64])
                 let _lodf: u64 = rt_flush_pending_lod(mut tb_sl38[0u64])
                 let _acf: u64 = rt_flush_pending_act_cancels(mut tb_sl38[0u64])
                 let _bnf: u64 = rt_flush_pending_bulk_net(mut tb_sl38[0u64])
+                let _wqf: u64 = rt_flush_pending_world_query(mut tb_sl38[0u64])
                 if !rt_shader_host_active(core)
                     && (core.shader_host.drawer_open || core.shader_host.peek_vanilla)
                 {
@@ -9026,6 +9035,9 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_bulk_net_close_all(mut b_sl62[0u64], true)
     let _bn_shut: u64 = rt_flush_pending_bulk_net(mut b_sl62[0u64])
     rt_bulk_net_reset_shutdown(mut b_sl62[0u64])
+    rt_world_query_close_all(mut b_sl62[0u64], true)
+    let _wq_shut: u64 = rt_flush_pending_world_query(mut b_sl62[0u64])
+    rt_world_query_reset_shutdown(mut b_sl62[0u64])
     rt_cache_shutdown()
     rt_pending_component_interns_clear(mut b_sl62[0u64])
     rt_pending_chunk_forces_clear(mut b_sl62[0u64])
@@ -9336,6 +9348,16 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         let _bn_fl0: u64 = rt_flush_pending_bulk_net(mut b_bn_sl[0u64])
         let _bn_dr0: u32 = rt_drain_bulk_net_if_bound(mut b_bn_sl[0u64])
         rt_box_put<HostBridge>(bh, move b_bn_bx)
+    }
+    if hook_bit == wire.HOOK_SERVER_TICK
+        && (core.active_caps_mask & wire.ABI_CAP_WORLD_READ) != 0u64
+        && bh != 0u64
+    {
+        let b_wq_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_wq_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_wq_bx)
+        let _wq_fl0: u64 = rt_flush_pending_world_query(mut b_wq_sl[0u64])
+        let _wq_dr0: u32 = rt_drain_world_query_if_bound(mut b_wq_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_wq_bx)
     }
     if hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_FRAME_BEGIN {
         if (hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_FRAME_BEGIN)
@@ -10005,6 +10027,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             let b_wl_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_wl_bx)
             rt_world_meta_clear_local(mut b_wl_sl[0u64])
             rt_bulk_net_reset_world(mut b_wl_sl[0u64])
+            rt_world_query_reset_world(mut b_wl_sl[0u64])
             let was_open_wl: bool = rt_clear_bs_transient_ui(mut core, mut b_wl_sl[0u64])
             if was_open_wl || had_prev_drawer || had_builtin_wl {
                 let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_wl_sl[0u64])
@@ -10137,6 +10160,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             flush_pending_logs_from_bridge(mut core, mut b_log_sl[0u64])
         }
         let _bn_idle: u64 = rt_flush_pending_bulk_net(mut b_log_sl[0u64])
+        let _wq_idle: u64 = rt_flush_pending_world_query(mut b_log_sl[0u64])
         rt_box_put<HostBridge>(bh, move b_log_bx)
     }
     if hook_bit == wire.HOOK_SERVER_TICK {
@@ -11655,6 +11679,8 @@ priv fn apply_config_inner(
             let _ac_wd: u64 = rt_flush_pending_act_cancels(mut b_sl87[0u64])
             rt_bulk_net_reset_world(mut b_sl87[0u64])
             let _bn_wd: u64 = rt_flush_pending_bulk_net(mut b_sl87[0u64])
+            rt_world_query_reset_world(mut b_sl87[0u64])
+            let _wq_wd: u64 = rt_flush_pending_world_query(mut b_sl87[0u64])
             let had_prev_wd: bool = core.shader_prev_drawer_open
             core.shader_prev_drawer_open = false
             let was_open_wd: bool = rt_clear_bs_transient_ui(mut core, mut b_sl87[0u64])
@@ -11676,6 +11702,7 @@ priv fn apply_config_inner(
     rt_world_meta_refresh_cfg_key(mut b_sl87[0u64], key, val)
     rt_lod_refresh_cfg_key(mut b_sl87[0u64], key, val)
     rt_bulk_net_refresh_cfg_key(mut b_sl87[0u64], key, val)
+    rt_world_query_refresh_cfg_key(mut b_sl87[0u64], key, val)
     b_sl87[0u64].config.insert(key, val)
     if clear_stale_look {
         b_sl87[0u64].config.insert("bloodstream.look", "")
