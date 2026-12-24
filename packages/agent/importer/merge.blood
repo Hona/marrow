@@ -582,6 +582,141 @@ priv fn merge_json_value_additive_ordered(old_raw: str, new_raw: str, depth: u64
     new_raw.clone()
 }
 
+/// Parses a canonical Minecraft tag `"values"` entry into `(id, required)` when it is either
+/// a bare string or an object containing only `"id"` (string) and optional `"required"` (bool).
+/// Returns `.None` for entries with extra fields or non-standard shapes so they stay intact.
+priv fn parse_tag_entry_key(canon: str) -> Option<(str, bool)> {
+    let cur: std.json.Cursor = std.json.Cursor.new(canon)
+    let kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if kind is .Str {
+        let s: str = try {
+            cur.as_str()?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        return .Some((move s, true))
+    }
+    if !(kind is .Object) {
+        return .None
+    }
+    let it: std.json.Cursor = cur
+    let id: str = ""
+    let saw_id: bool = false
+    let required: bool = true
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .None,
+                }
+                if std.bytes.eq(k, "id") {
+                    let fk: std.json.Kind = try {
+                        f.value.kind()?
+                    } catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                    if !(fk is .Str) {
+                        return .None
+                    }
+                    let v: str = try {
+                        f.value.as_str()?
+                    } catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                    id = move v
+                    saw_id = true
+                } else if std.bytes.eq(k, "required") {
+                    let fk: std.json.Kind = try {
+                        f.value.kind()?
+                    } catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                    if !(fk is .Bool) {
+                        return .None
+                    }
+                    let b: bool = try {
+                        f.value.as_bool()?
+                    } catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                    required = b
+                } else {
+                    return .None
+                }
+            },
+        }
+    }
+    if saw_id {
+        .Some((move id, required))
+    } else {
+        .None
+    }
+}
+
+priv fn push_unique_tag_entry(
+    mut items: Vec<str>,
+    mut hashes: Vec<u64>,
+    mut id_keys: Vec<str>,
+    mut id_hashes: Vec<u64>,
+    mut id_slots: Vec<u64>,
+    mut id_reqs: Vec<bool>,
+    move canon: str,
+) {
+    match parse_tag_entry_key(canon) {
+        .Some((id, req)) => {
+            let ih: u64 = std.hash.xxh64(id, 0u64)
+            match kv_find(id_keys.view_of(), id_hashes.view_of(), id, ih) {
+                .Some(ki) => {
+                    if req && !id_reqs[ki] {
+                        let slot: u64 = id_slots[ki]
+                        hashes[slot] = std.hash.xxh64(canon, 0u64)
+                        items[slot] = move canon
+                        id_reqs[ki] = true
+                    }
+                },
+                .None => {
+                    let slot: u64 = items.len()
+                    let ch: u64 = std.hash.xxh64(canon, 0u64)
+                    items.push(move canon)
+                    hashes.push(ch)
+                    id_keys.push(move id)
+                    id_hashes.push(ih)
+                    id_slots.push(slot)
+                    id_reqs.push(req)
+                },
+            }
+        },
+        .None => push_unique_str(mut items, mut hashes, move canon),
+    }
+}
+
+/// Merges one or more Minecraft tag JSON payloads in precedence order (lowest to highest).
+///
+/// Honors `"replace": true` by clearing earlier entries and keeping `"replace": true` in the
+/// output. Deduplicates `"values"` entries by ID in deterministic first-seen order, preferring
+/// `required: true` (including bare string entries) over `{"id": "...", "required": false}`
+/// when both appear. Malformed inputs are skipped with a diagnostic appended to `warnings`;
+/// if every input is malformed, the last input's bytes are returned unchanged.
+pub fn merge_tag_json(
+    files: [Vec<u8>],
+    paths: [str],
+    mut warnings: Vec<str>,
+) -> Vec<u8> {
+    merge_tag_or_datamap_json_ordered(files, paths, false, false, mut warnings)
+}
+
 priv fn merge_tag_or_datamap_json(
     files: [Vec<u8>],
     paths: [str],
@@ -600,6 +735,10 @@ priv fn merge_tag_or_datamap_json_ordered(
 ) -> Vec<u8> {
     let arr_items: Vec<str> = Vec.new<str>()
     let arr_hashes: Vec<u64> = Vec.new<u64>()
+    let arr_id_keys: Vec<str> = Vec.new<str>()
+    let arr_id_hashes: Vec<u64> = Vec.new<u64>()
+    let arr_id_slots: Vec<u64> = Vec.new<u64>()
+    let arr_id_reqs: Vec<bool> = Vec.new<bool>()
     let obj_keys: Vec<str> = Vec.new<str>()
     let obj_hashes: Vec<u64> = Vec.new<u64>()
     let obj_vals: Vec<str> = Vec.new<str>()
@@ -614,9 +753,10 @@ priv fn merge_tag_or_datamap_json_ordered(
 
     let fi: u64 = 0u64
     while fi < files.len() {
+        let src_path: str = if fi < paths.len() { paths[fi] } else { "" }
         let body: [u8] = strip_utf8_bom(files[fi].view_of())
         if !std.bytes.is_valid_utf8(body) || !json_within_depth(body, MAX_JSON_MERGE_DEPTH) {
-            warnings.push(concat_two("skipped malformed duplicate JSON: ", paths[fi]))
+            warnings.push(concat_two("skipped malformed duplicate JSON: ", src_path))
             fi += 1u64
             continue
         }
@@ -627,7 +767,7 @@ priv fn merge_tag_or_datamap_json_ordered(
             std.json.Bad { .. } => false,
         }
         if !root_ok {
-            warnings.push(concat_two("skipped malformed duplicate JSON: ", paths[fi]))
+            warnings.push(concat_two("skipped malformed duplicate JSON: ", src_path))
             fi += 1u64
             continue
         }
@@ -713,7 +853,7 @@ priv fn merge_tag_or_datamap_json_ordered(
                                         break
                                     }
                                     f_has_arr = true
-                                } else if vk is .Object {
+                                } else if is_data_map && (vk is .Object) {
                                     let vit: std.json.Cursor = f.value
                                     loop {
                                         let vf_opt: Option<std.json.Field> = try {
@@ -778,7 +918,7 @@ priv fn merge_tag_or_datamap_json_ordered(
             file_ok = false
         }
         if !file_ok {
-            warnings.push(concat_two("skipped malformed duplicate JSON: ", paths[fi]))
+            warnings.push(concat_two("skipped malformed duplicate JSON: ", src_path))
             fi += 1u64
             continue
         }
@@ -787,6 +927,10 @@ priv fn merge_tag_or_datamap_json_ordered(
         if file_replace {
             arr_items.clear()
             arr_hashes.clear()
+            arr_id_keys.clear()
+            arr_id_hashes.clear()
+            arr_id_slots.clear()
+            arr_id_reqs.clear()
             obj_keys.clear()
             obj_hashes.clear()
             obj_vals.clear()
@@ -802,7 +946,19 @@ priv fn merge_tag_or_datamap_json_ordered(
             let ai: u64 = 0u64
             while ai < f_arr_items.len() {
                 let a_tmp: str = f_arr_items[ai].clone()
-                push_unique_str(mut arr_items, mut arr_hashes, move a_tmp)
+                if is_data_map {
+                    push_unique_str(mut arr_items, mut arr_hashes, move a_tmp)
+                } else {
+                    push_unique_tag_entry(
+                        mut arr_items,
+                        mut arr_hashes,
+                        mut arr_id_keys,
+                        mut arr_id_hashes,
+                        mut arr_id_slots,
+                        mut arr_id_reqs,
+                        move a_tmp,
+                    )
+                }
                 ai += 1u64
             }
         }
@@ -865,7 +1021,7 @@ priv fn merge_tag_or_datamap_json_ordered(
         out.push_byte(',')
     }
     out.push_str("\"values\":")
-    if saw_obj || (is_data_map && !saw_arr) {
+    if is_data_map && (saw_obj || !saw_arr) {
         emit_kv_object_json(obj_keys.view_of(), obj_vals.view_of(), mut out)
     } else {
         emit_str_array_json_ordered(arr_items.view_of(), sort_arrays, mut out)

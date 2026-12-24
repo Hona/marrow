@@ -1299,9 +1299,9 @@ test "tag replace true ordering edge cases and shape reset" {
     w.add_file("src/main/resources/data/mekanism/tags/item/t4.json", "{\"values\":[\"a:old\"],\"remove\":[\"a:stale\"]}", false)?
     w.add_file("src/generated/resources/data/mekanism/tags/item/t4.json", "{\"replace\":true,\"values\":[\"a:new\"]}", false)?
 
-    // 5. replace:true switching values from object to array resets saw_obj and keeps new array.
-    w.add_file("src/main/resources/data/mekanism/tags/item/t5.json", "{\"values\":{\"a:1\":10}}", false)?
-    w.add_file("src/generated/resources/data/mekanism/tags/item/t5.json", "{\"replace\":true,\"values\":[\"a:2\"]}", false)?
+    // 5. replace:true switching data_map values from object to array resets saw_obj and keeps new array.
+    w.add_file("src/main/resources/data/mekanism/data_maps/item/t5.json", "{\"values\":{\"a:1\":10}}", false)?
+    w.add_file("src/generated/resources/data/mekanism/data_maps/item/t5.json", "{\"replace\":true,\"values\":[\"a:2\"]}", false)?
 
     // 6. replace:true with empty values and missing values.
     w.add_file("src/main/resources/data/mekanism/tags/item/t6.json", "{\"values\":[\"a:1\"]}", false)?
@@ -1330,10 +1330,11 @@ test "tag replace true ordering edge cases and shape reset" {
         .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[{\"id\":\"a:new\",\"required\":false}]}"),
         .None => assert false,
     }
-    match pack.lookup_asset(raw, "data/mekanism/tags/item/t5.json") {
-        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[{\"id\":\"a:2\",\"required\":false}]}"),
+    match pack.lookup_asset(raw, "data/mekanism/data_maps/item/t5.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[\"a:2\"]}"),
         .None => assert false,
     }
+    assert !has_warning_containing(out.report.warnings.view_of(), "skipped malformed duplicate JSON: src/main/resources/data/mekanism/data_maps/item/t5.json")
     match pack.lookup_asset(raw, "data/mekanism/tags/item/t6.json") {
         .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[]}"),
         .None => assert false,
@@ -2258,4 +2259,72 @@ test "scoped_atlas_gpu_dim_cap_multipage_and_non_collision" {
     assert pack.lookup_asset(raw, "marrow/beta/atlas_manifest.json") is .Some(bm)
         && contains_bytes(bm, "assets/beta/textures/block/core.png")
         && !contains_bytes(bm, "assets/alpha/")
+}
+
+test "merge_tag_json deduplicates by id, prefers required true, honors replace, and skips bad json" {
+    let f1: Vec<u8> = std.bytes.of_str("{\"replace\":false,\"values\":[{\"id\":\"demo:opt_then_req\",\"required\":false},\"demo:req_then_opt\",{\"required\":false,\"id\":\"demo:stay_opt\"}]}")
+    let f2: Vec<u8> = std.bytes.of_str("{\"replace\":false,\"values\":[\"demo:opt_then_req\",{\"id\":\"demo:req_then_opt\",\"required\":false},{\"id\":\"demo:stay_opt\",\"required\":false},\"demo:tail\"]}")
+    let f3: Vec<u8> = std.bytes.of_str("{not valid json")
+    let files: Vec<Vec<u8>> = [move f1, move f2, move f3]
+    let paths: [str; 3] = ["a.json", "b.json", "bad.json"]
+    let warns: Vec<str> = Vec.new<str>()
+    let merged: Vec<u8> = merge_tag_json(files.view_of(), paths, mut warns)
+    assert warns.len() == 1u64
+    assert warns[0u64].contains("bad.json")
+    assert std.bytes.eq(
+        merged.view_of(),
+        "{\"values\":[\"demo:opt_then_req\",\"demo:req_then_opt\",{\"id\":\"demo:stay_opt\",\"required\":false},\"demo:tail\"]}",
+    )
+
+    // `replace: true` resets both entries and ID tracking so a previously required ID can become optional.
+    let r1: Vec<u8> = std.bytes.of_str("{\"replace\":false,\"values\":[\"demo:x\",\"demo:old\"]}")
+    let r2: Vec<u8> = std.bytes.of_str("{\"replace\":true,\"values\":[{\"id\":\"demo:x\",\"required\":false}]}")
+    let r3: Vec<u8> = std.bytes.of_str("{\"replace\":false,\"values\":[\"demo:y\"]}")
+    let rfiles: Vec<Vec<u8>> = [move r1, move r2, move r3]
+    let rpaths: [str; 3] = ["base.json", "override.json", "extra.json"]
+    let rwarns: Vec<str> = Vec.new<str>()
+    let rmerged: Vec<u8> = merge_tag_json(rfiles.view_of(), rpaths, mut rwarns)
+    assert rwarns.len() == 0u64
+    assert std.bytes.eq(
+        rmerged.view_of(),
+        "{\"replace\":true,\"values\":[{\"id\":\"demo:x\",\"required\":false},\"demo:y\"]}",
+    )
+
+    // Object `{"id":"...","required":true}` also upgrades an earlier `required: false` entry,
+    // and entries carrying extra fields are preserved without collapsing.
+    let o1: Vec<u8> = std.bytes.of_str("{\"values\":[{\"id\":\"demo:z\",\"required\":false},{\"id\":\"demo:z\",\"extra\":1}]}")
+    let o2: Vec<u8> = std.bytes.of_str("{\"values\":[{\"id\":\"demo:z\",\"required\":true}]}")
+    let ofiles: Vec<Vec<u8>> = [move o1, move o2]
+    let opaths: [str; 2] = ["o1.json", "o2.json"]
+    let owarns: Vec<str> = Vec.new<str>()
+    let omerged: Vec<u8> = merge_tag_json(ofiles.view_of(), opaths, mut owarns)
+    assert owarns.len() == 0u64
+    assert std.bytes.eq(
+        omerged.view_of(),
+        "{\"values\":[{\"id\":\"demo:z\",\"required\":true},{\"extra\":1,\"id\":\"demo:z\"}]}",
+    )
+
+    // When every input is malformed, return the last input unchanged and warn for each.
+    let b1: Vec<u8> = std.bytes.of_str("{bad1")
+    let b2: Vec<u8> = std.bytes.of_str("{bad2")
+    let bfiles: Vec<Vec<u8>> = [move b1, move b2]
+    let bpaths: [str; 1] = ["b1.json"]
+    let bwarns: Vec<str> = Vec.new<str>()
+    let bmerged: Vec<u8> = merge_tag_json(bfiles.view_of(), bpaths, mut bwarns)
+    assert bwarns.len() == 2u64
+    assert std.bytes.eq(bmerged.view_of(), "{bad2")
+
+    // Object `"values"` is only valid for data maps; on tags it is skipped with a warning
+    // without clobbering valid array entries (even when paired with `"replace": true`).
+    let v1: Vec<u8> = std.bytes.of_str("{\"values\":[\"a:x\"]}")
+    let v2: Vec<u8> = std.bytes.of_str("{\"values\":{\"bad\":1}}")
+    let v3: Vec<u8> = std.bytes.of_str("{\"replace\":true,\"values\":{\"bad\":2}}")
+    let vfiles: Vec<Vec<u8>> = [move v1, move v2, move v3]
+    let vpaths: [str; 3] = ["ok.json", "obj.json", "obj_rep.json"]
+    let vwarns: Vec<str> = Vec.new<str>()
+    let vmerged: Vec<u8> = merge_tag_json(vfiles.view_of(), vpaths, mut vwarns)
+    assert vwarns.len() == 2u64
+    assert vwarns[0u64].contains("obj.json")
+    assert vwarns[1u64].contains("obj_rep.json")
+    assert std.bytes.eq(vmerged.view_of(), "{\"values\":[\"a:x\"]}")
 }

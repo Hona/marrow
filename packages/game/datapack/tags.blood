@@ -568,7 +568,7 @@ pub fn TagCompiler.new() -> TagCompiler {
     }
 }
 
-/// Creates a `TagCompiler` pre-seeded with the 296 verified conventional `c:*` tags.
+/// Creates a `TagCompiler` pre-seeded with the 314 verified conventional `c:*` tags.
 pub fn TagCompiler.with_conventional() -> TagCompiler {
     let c: TagCompiler = TagCompiler.new()
     let _ = seed_conventional_c_tags(mut c)

@@ -544,7 +544,33 @@ priv fn fuse_validate_tag_json(
     }
 }
 
-/// Evaluates staged recipe and tag checks against `mc_code` and the merged `mcnt_bytes`.
+/// Warns on registered `MCNT` items that declare both `durability > 0` and `max_stack > 1`,
+/// because Minecraft forces damageable items to `max_stack_size = 1`.
+priv fn fuse_validate_mcnt_items(mcnt_bytes: [u8], mut warnings: Vec<str>) {
+    if mcnt_bytes.len() == 0u64 {
+        return
+    }
+    let .Ok { value: view } = content.ContentPackView.open(mcnt_bytes) else {
+        return
+    }
+    let i: u32 = 0u32
+    let n_itm: u32 = content.ContentPackView.count(view, content.TBL_ITEM)
+    while i < n_itm {
+        if content.item_at(mcnt_bytes, i) is .Some(d) {
+            if d.durability > 0u32 && d.max_stack > 1u16 {
+                let raw: [u8] = content.ContentPackView.read_str(view, mcnt_bytes, d.name_off, d.name_len)
+                let label: str = match fuse_try_utf8_str(raw) {
+                    .Some(s) => if s.len() > 0u64 { move s } else { "item#${i}" },
+                    .None => "item#${i}",
+                }
+                warnings.push("item '${label}': declares durability=${d.durability} and max_stack=${d.max_stack}; Minecraft forces damageable items to max_stack_size = 1")
+            }
+        }
+        i += 1u32
+    }
+}
+
+/// Evaluates staged recipe, tag, and `MCNT` item checks against `mc_code` and the merged `mcnt_bytes`.
 /// Returns `.Err(message)` listing all target-mod recipe errors when any are present.
 priv fn fuse_run_staged_data_checks(
     recipes: Vec<StagedRecipeCheck>,
@@ -553,6 +579,7 @@ priv fn fuse_run_staged_data_checks(
     mcnt_bytes: [u8],
     mut warnings: Vec<str>,
 ) -> Result<(), str> {
+    fuse_validate_mcnt_items(mcnt_bytes, mut warnings)
     let errors: Vec<str> = Vec.new<str>()
     let ri: u64 = 0u64
     while ri < recipes.len() {
@@ -958,6 +985,24 @@ test "cli_fuse_recipe_and_tag_validation_164" {
     assert tw.len() == 2u64
     assert tw[0u64].contains("demo:missing_gem") && tw[0u64].contains("\"required\": false")
     assert tw[1u64].contains("other:req") && tw[1u64].contains("\"required\": false")
+
+    // ItemDef with both durability > 0 and max_stack > 1 emits a preflight warning.
+    let cp2: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    let bad_ball: content.ItemDef = fuse_test_item_def(64u16)
+    bad_ball.durability = 24000u32
+    let ok_tool: content.ItemDef = fuse_test_item_def(1u16)
+    ok_tool.durability = 250u32
+    cp2.add_item("demo", "grinding_ball", bad_ball)
+    cp2.add_item("demo", "wrench", ok_tool)
+    cp2.add_item("demo", "ingot", fuse_test_item_def(64u16))
+    let mcnt2: Vec<u8> = content.ContentPackBuilder.finish(move cp2)
+    let iw: Vec<str> = Vec.new<str>()
+    assert fuse_run_staged_data_checks(Vec.new<StagedRecipeCheck>(), Vec.new<StagedTagCheck>(), wire.MC_26_4_1, mcnt2.view_of(), mut iw) is .Ok { .. }
+    assert iw.len() == 1u64
+    assert iw[0u64].contains("demo:grinding_ball")
+    assert iw[0u64].contains("durability=24000")
+    assert iw[0u64].contains("max_stack=64")
+    assert iw[0u64].contains("max_stack_size = 1")
 }
 
 test "cli_fuse_and_check_data_diag_and_timings_164_165" {

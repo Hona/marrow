@@ -81,7 +81,7 @@ priv fn make_asset_ns_path(mod_id: str, rel_path: str) -> str {
 }
 
 priv const C_TAGS_MOD_ID: str = "marrow_c_tags"
-priv const C_TAGS_PACK_MCMETA: str = "{\"pack\":{\"pack_format\":48,\"supported_formats\":[48,120],\"min_format\":48,\"max_format\":120,\"description\":\"Marrow conventional c:* tags\"}}"
+priv const C_TAGS_PACK_MCMETA: str = "{\"pack\":{\"pack_format\":48,\"supported_formats\":[48,129],\"min_format\":48,\"max_format\":129,\"description\":\"Marrow conventional c:* tags\"}}"
 
 /// Little-endian FourCC for the embedded `MVMAP` v1 symbol table in `SECT_BIN_TABLES` (`"MMAP"`).
 pub const FOURCC_MMAP: u32 = 0x5041_4D4Du32
@@ -1167,7 +1167,7 @@ priv fn fuse_mods_from_dir_with_outputs(
         hbit += 1u32
     }
 
-    let policy_c_tags: bool = fuse_any_mod_policy_wants_c_tags(mod_dirs, solved.order.view_of(), extra.upstream_dirs)
+    let policy_c_tags: bool = fuse_any_mod_policy_wants_c_tags(mod_dirs, solved.order.view_of(), extra)
     let stage: FuseAssetStage = fuse_stage_new(include_c_tags || policy_c_tags)
 
     let ai: u64 = 0u64
@@ -1185,8 +1185,8 @@ priv fn fuse_mods_from_dir_with_outputs(
     }
 
     let c_tag_count: u64 = 0u64
-    if include_c_tags {
-        c_tag_count = fuse_stage_add_c_tags_vfs(mut stage, mut cb)
+    if include_c_tags || policy_c_tags || stage.saw_c_tag_ref {
+        c_tag_count = fuse_stage_add_c_tags_vfs(mut stage)
     }
 
     let loaded_mods: Vec<u64> = fuse_collect_loaded_mods(mods, solved.order.view_of(), stage.extra_loaded_mods.view_of())
@@ -2414,6 +2414,15 @@ priv struct FuseBlockPngBucket {
     pub inputs: Vec<importer.AtlasPngInput>
 }
 
+/// Buffered sources for one canonical `data/<ns>/tags/**/*.json` VFS path.
+/// `base_c_tag` (when present) is always merged first at lowest precedence so
+/// mod-supplied `replace: false` tags union with it and `replace: true` overrides it.
+priv struct StagedTagVfs {
+    pub path: str
+    pub base_c_tag: Option<Vec<u8>>
+    pub sources: Vec<Vec<u8>>
+}
+
 priv struct FuseAssetStage {
     /// Total unique asset entries written to `SECT_ASSET_VFS`.
     pub asset_count: u64
@@ -2501,10 +2510,18 @@ priv struct FuseAssetStage {
     pub staged_recipe_checks: Vec<StagedRecipeCheck>
     /// Deduplication set of `xxh64(pack_path, 0)` for `staged_recipe_checks` (first-wins).
     pub seen_recipe_checks: Map<u64, bool>
-    /// Staged tag JSON files awaiting `MCNT` membership checks.
+    /// Buffered `data/<ns>/tags/**/*.json` entries merged deterministically at finalize time.
+    pub staged_tags: Vec<StagedTagVfs>
+    /// Maps `xxh64(pack_path, 0)` to its bucket index in `staged_tags`.
+    pub staged_tag_index: Map<u64, u64>
+    /// `(bucket_idx, source_idx)` pairs recording exact ingestion order for `TagCompiler` replay.
+    pub staged_tag_order: Vec<(u64, u64)>
+    /// `true` once any staged `data/` entry defines `data/c/tags/` or references a `c:*` tag.
+    pub saw_c_tag_ref: bool
+    /// `true` when built-in conventional `c:*` tags must be seeded into `MTAG` and `SECT_ASSET_VFS`.
+    pub emit_c_tags: bool
+    /// Staged tag JSON files awaiting `MCNT` membership checks (populated after tag merging).
     pub staged_tag_checks: Vec<StagedTagCheck>
-    /// Deduplication set of `xxh64(pack_path, 0)` for `staged_tag_checks` (first-wins).
-    pub seen_tag_checks: Map<u64, bool>
     /// Accumulated byte totals per `assets/<ns>/<cat>` and `data/<ns>/<cat>` folder.
     pub folder_bytes: Map<str, u64>
     /// Staged non-`minecraft` block texture PNGs grouped by namespace for scoped atlas packing.
@@ -2540,9 +2557,6 @@ priv struct FuseStageFinal {
 priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
     let tc: datapack.TagCompiler = datapack.TagCompiler.new()
     tc.set_oredict_aliases(true)
-    if seed_c_tags {
-        let _seeded: u64 = datapack.seed_conventional_c_tags(mut tc)
-    }
     FuseAssetStage {
         asset_count: 0u64
         asset_hashes: Vec.new<u64>()
@@ -2586,8 +2600,12 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         warnings: Vec.new<str>()
         staged_recipe_checks: Vec.new<StagedRecipeCheck>()
         seen_recipe_checks: Map.new<u64, bool>()
+        staged_tags: Vec.new<StagedTagVfs>()
+        staged_tag_index: Map.new<u64, u64>()
+        staged_tag_order: Vec.new<(u64, u64)>()
+        saw_c_tag_ref: false
+        emit_c_tags: seed_c_tags
         staged_tag_checks: Vec.new<StagedTagCheck>()
-        seen_tag_checks: Map.new<u64, bool>()
         folder_bytes: Map.new<str, u64>()
         block_png_buckets: Vec.new<FuseBlockPngBucket>()
         block_png_ns_idx: Map.new<str, u64>()
@@ -3020,7 +3038,85 @@ priv fn fuse_stage_build_namespace_atlases(mut st: FuseAssetStage, mut cb: pack.
     }
 }
 
-priv fn fuse_stage_add_vfs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, ns_path: str, data: [u8]) -> bool {
+priv fn fuse_is_json_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+/// Zero-allocation byte scan for conventional `c:*` tag references inside a `data/` JSON payload.
+/// Matches `"#c:` (26.4.1 recipe, advancement, and tag references) and `"tag"\s*:\s*"c:`
+/// (`marrow_recipe/` and legacy ingredient objects).
+@budget(max_heap_allocs: 0)
+priv fn fuse_bytes_ref_c_tag(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n < 4u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    let limit: u64 = n - 4u64
+    while i <= limit {
+        if raw[i] == '"' {
+            if raw[i + 1u64] == '#' && raw[i + 2u64] == 'c' && raw[i + 3u64] == ':' {
+                return true
+            }
+            if i + 9u64 <= n
+                && raw[i + 1u64] == 't'
+                && raw[i + 2u64] == 'a'
+                && raw[i + 3u64] == 'g'
+                && raw[i + 4u64] == '"'
+            {
+                let j: u64 = i + 5u64
+                while j < n && fuse_is_json_ws(raw[j]) {
+                    j += 1u64
+                }
+                if j < n && raw[j] == ':' {
+                    j += 1u64
+                    while j < n && fuse_is_json_ws(raw[j]) {
+                        j += 1u64
+                    }
+                    if j + 3u64 <= n && raw[j] == '"' && raw[j + 1u64] == 'c' && raw[j + 2u64] == ':' {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `pack_path` is a `.json` file under `data/c/tags/` or is a recipe,
+/// `marrow_recipe`, advancement, or tag JSON referencing a `c:*` tag.
+@budget(max_heap_allocs: 0)
+priv fn fuse_data_path_refs_c_tag(pack_path: str, raw: [u8]) -> bool {
+    let pb: [u8] = pack_path
+    let n: u64 = pb.len()
+    if n < 12u64 || !std.bytes.starts_with(pb, "data/") || !std.bytes.ends_with(pb, ".json") {
+        return false
+    }
+    if std.bytes.starts_with(pb, "data/c/tags/") && n > 17u64 {
+        return true
+    }
+    let sep: u64 = 5u64
+    while sep < n && pb[sep] != '/' {
+        sep += 1u64
+    }
+    if sep <= 5u64 || sep + 1u64 >= n - 5u64 {
+        return false
+    }
+    let tail: [u8] = pb[(sep + 1u64)..(n - 5u64)]
+    let relevant: bool = std.bytes.starts_with(tail, "recipe/")
+        || std.bytes.starts_with(tail, "recipes/")
+        || std.bytes.starts_with(tail, "marrow_recipe/")
+        || std.bytes.starts_with(tail, "advancement/")
+        || std.bytes.starts_with(tail, "advancements/")
+        || std.bytes.starts_with(tail, "tags/")
+    if !relevant {
+        return false
+    }
+    fuse_bytes_ref_c_tag(raw)
+}
+
+priv fn fuse_stage_emit_vfs_raw(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, ns_path: str, data: [u8]) -> bool {
     let h: u64 = std.hash.xxh64(ns_path, 0u64)
     if st.seen_assets.contains(h) {
         return false
@@ -3035,19 +3131,137 @@ priv fn fuse_stage_add_vfs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, ns_
     true
 }
 
-priv fn fuse_stage_add_c_tags_vfs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder) -> u64 {
+priv fn fuse_stage_buffer_tag(mut st: FuseAssetStage, ns_path: str, data: [u8]) -> bool {
+    let h: u64 = std.hash.xxh64(ns_path, 0u64)
+    let copy: Vec<u8> = fuse_clone_slice(data)
+    match st.staged_tag_index.lookup(h) {
+        .Some(idx) => {
+            let src_idx: u64 = st.staged_tags[idx].sources.len()
+            st.staged_tags[idx].sources.push(move copy)
+            st.staged_tag_order.push((idx, src_idx))
+            false
+        },
+        .None => {
+            let idx: u64 = st.staged_tags.len()
+            let srcs: Vec<Vec<u8>> = [move copy]
+            st.staged_tag_index.insert(h, idx)
+            st.staged_tags.push(StagedTagVfs {
+                path: ns_path.clone()
+                base_c_tag: .None
+                sources: move srcs
+            })
+            st.staged_tag_order.push((idx, 0u64))
+            true
+        },
+    }
+}
+
+priv fn fuse_stage_add_vfs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, ns_path: str, data: [u8]) -> bool {
+    if !st.saw_c_tag_ref && fuse_data_path_refs_c_tag(ns_path, data) {
+        st.saw_c_tag_ref = true
+    }
+    if fuse_is_tag_pack_path(ns_path) {
+        return fuse_stage_buffer_tag(mut st, ns_path, data)
+    }
+    fuse_stage_emit_vfs_raw(mut st, mut cb, ns_path, data)
+}
+
+priv fn fuse_stage_add_c_tags_vfs(mut st: FuseAssetStage) -> u64 {
+    st.emit_c_tags = true
     let entries: Vec<datapack.CTagEntry> = datapack.build_conventional_c_tags()
-    let added: u64 = 0u64
+    let total: u64 = entries.len()
     let i: u64 = 0u64
-    while i < entries.len() {
+    while i < total {
         if entries.get_view(i) is .Some(entry) {
-            if fuse_stage_add_vfs(mut st, mut cb, entry.path, entry.json) {
-                added += 1u64
+            let h: u64 = std.hash.xxh64(entry.path, 0u64)
+            let copy: Vec<u8> = fuse_clone_slice(entry.json)
+            match st.staged_tag_index.lookup(h) {
+                .Some(idx) => {
+                    st.staged_tags[idx].base_c_tag = .Some(move copy)
+                },
+                .None => {
+                    let idx: u64 = st.staged_tags.len()
+                    st.staged_tag_index.insert(h, idx)
+                    st.staged_tags.push(StagedTagVfs {
+                        path: entry.path.clone()
+                        base_c_tag: .Some(move copy)
+                        sources: Vec.new<Vec<u8>>()
+                    })
+                },
             }
         }
         i += 1u64
     }
-    added
+    total
+}
+
+/// Seeds `TagCompiler` (with built-in `c:*` tags first when enabled), replays all staged
+/// mod tag sources in exact ingestion order, and emits each unique `data/<ns>/tags/**/*.json`
+/// path once into `SECT_ASSET_VFS` (byte-identical for single-source tags, merged via
+/// `importer.merge_tag_json` with `c_tags` first when two or more sources collide).
+priv fn fuse_stage_flush_tags(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, mut item_warnings: Vec<str>) {
+    let buckets: Vec<StagedTagVfs> = std.mem.replace(mut st.staged_tags, Vec.new<StagedTagVfs>())
+    let order: Vec<(u64, u64)> = std.mem.replace(mut st.staged_tag_order, Vec.new<(u64, u64)>())
+    st.staged_tag_index.clear()
+
+    if st.emit_c_tags {
+        let _seeded: u64 = datapack.seed_conventional_c_tags(mut st.tc)
+        st.has_dp_tags = true
+    }
+
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let (bidx, sidx) = order[oi]
+        if buckets.get_view(bidx) is .Some(b) {
+            if datapack.parse_tag_path(b.path) is .Some((kind, tag_id)) {
+                if st.tc.add_json(kind, tag_id, b.sources[sidx].view_of(), mut st.warnings) {
+                    st.has_dp_tags = true
+                }
+            }
+        }
+        oi += 1u64
+    }
+
+    let bi: u64 = 0u64
+    while bi < buckets.len() {
+        if buckets.get_view(bi) is .Some(b) {
+            let src_n: u64 = b.sources.len()
+            let has_base: bool = b.base_c_tag.is_some()
+            let total_n: u64 = src_n + (if has_base { 1u64 } else { 0u64 })
+            if total_n == 1u64 {
+                if b.base_c_tag is .Some(base_bytes) {
+                    let _ = fuse_stage_emit_vfs_raw(mut st, mut cb, b.path, base_bytes.view_of())
+                } else {
+                    let only_raw: [u8] = b.sources[0u64].view_of()
+                    let _ = fuse_stage_emit_vfs_raw(mut st, mut cb, b.path, only_raw)
+                    st.staged_tag_checks.push(StagedTagCheck {
+                        path: b.path.clone()
+                        raw: fuse_clone_slice(only_raw)
+                    })
+                }
+            } else if total_n >= 2u64 {
+                let files: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(total_n)
+                let paths: Vec<str> = Vec.with_capacity<str>(total_n)
+                if b.base_c_tag is .Some(base_bytes) {
+                    files.push(fuse_clone_slice(base_bytes.view_of()))
+                    paths.push(b.path.clone())
+                }
+                let si: u64 = 0u64
+                while si < src_n {
+                    files.push(fuse_clone_slice(b.sources[si].view_of()))
+                    paths.push(b.path.clone())
+                    si += 1u64
+                }
+                let merged: Vec<u8> = importer.merge_tag_json(files.view_of(), paths.view_of(), mut item_warnings)
+                let _ = fuse_stage_emit_vfs_raw(mut st, mut cb, b.path, merged.view_of())
+                st.staged_tag_checks.push(StagedTagCheck {
+                    path: b.path.clone()
+                    raw: move merged
+                })
+            }
+        }
+        bi += 1u64
+    }
 }
 
 priv fn fuse_stage_datapack_file(mut st: FuseAssetStage, pack_path: str, raw: [u8]) {
@@ -3056,6 +3270,9 @@ priv fn fuse_stage_datapack_file(mut st: FuseAssetStage, pack_path: str, raw: [u
 
 priv fn fuse_stage_datapack_file_owned(mut st: FuseAssetStage, pack_path: str, raw: [u8], is_target: bool) {
     if pack_path.starts_with("data/") {
+        if !st.saw_c_tag_ref && fuse_data_path_refs_c_tag(pack_path, raw) {
+            st.saw_c_tag_ref = true
+        }
         if fuse_classify_recipe_pack_path(pack_path) != 0u8 {
             let ph: u64 = std.hash.xxh64(pack_path, 0u64)
             if !st.seen_recipe_checks.contains(ph) {
@@ -3066,21 +3283,8 @@ priv fn fuse_stage_datapack_file_owned(mut st: FuseAssetStage, pack_path: str, r
                     is_target: is_target
                 })
             }
-        } else if fuse_is_tag_pack_path(pack_path) {
-            let th: u64 = std.hash.xxh64(pack_path, 0u64)
-            if !st.seen_tag_checks.contains(th) {
-                st.seen_tag_checks.insert(th, true)
-                st.staged_tag_checks.push(StagedTagCheck {
-                    path: pack_path.clone()
-                    raw: fuse_clone_slice(raw)
-                })
-            }
         }
-        if datapack.parse_tag_path(pack_path) is .Some((kind, tag_id)) {
-            if st.tc.add_json(kind, tag_id, raw, mut st.warnings) {
-                st.has_dp_tags = true
-            }
-        } else if datapack.parse_recipe_path(pack_path) is .Some(recipe_id) {
+        if !fuse_is_tag_pack_path(pack_path) && datapack.parse_recipe_path(pack_path) is .Some(recipe_id) {
             let rh: u64 = datapack.id_hash(recipe_id)
             if !st.seen_recipes.contains(rh) {
                 st.seen_recipes.insert(rh, true)
@@ -3584,9 +3788,22 @@ priv fn fuse_jar_stem_matches_token(stem_lower: str, raw_tok: str) -> bool {
 priv fn fuse_any_mod_policy_wants_c_tags(
     mod_dirs: Vec<str>,
     order: [u32],
-    upstream_dirs: Vec<str>,
+    extra: FuseExtraOptions,
 ) -> bool needs { std.sys.Fs } {
-    if upstream_dirs.len() == 0u64 {
+    let has_data_source: bool = extra.upstream_dirs.len() > 0u64
+        || extra.assets_dirs.len() > 0u64
+        || extra.merge_clots.len() > 0u64
+    if !has_data_source {
+        let di: u64 = 0u64
+        while di < order.len() {
+            if fs_is_dir(pjoin(mod_dirs[order[di].to_u64()], "data")) {
+                has_data_source = true
+                break
+            }
+            di += 1u64
+        }
+    }
+    if !has_data_source {
         return false
     }
     let oi: u64 = 0u64
@@ -3877,6 +4094,7 @@ priv fn fuse_stage_finalize_sections(
     }
     let item_warnings: Vec<str> = Vec.new<str>()
     fuse_append_warnings(mut item_warnings, st.atlas_warnings)
+    fuse_stage_flush_tags(mut st, mut cb, mut item_warnings)
     match fuse_run_staged_data_checks(st.staged_recipe_checks, st.staged_tag_checks, mc_code, mcnt_bytes.view_of(), mut item_warnings) {
         .Ok { .. } => (),
         .Err { error } => return .Err(move error),
@@ -5206,7 +5424,7 @@ priv fn assemble_compiled_clot_with_outputs(
         hbit += 1u32
     }
 
-    let policy_c_tags: bool = fuse_any_mod_policy_wants_c_tags(mod_dirs, solved.order.view_of(), extra.upstream_dirs)
+    let policy_c_tags: bool = fuse_any_mod_policy_wants_c_tags(mod_dirs, solved.order.view_of(), extra)
     let stage: FuseAssetStage = fuse_stage_new(include_c_tags || policy_c_tags)
 
     // Seed SECT_BIN_TABLES (5) first so freshly compiled MMAP + host .bmod (+ BMOD alias)
@@ -5231,8 +5449,8 @@ priv fn assemble_compiled_clot_with_outputs(
     }
 
     let c_tag_count: u64 = 0u64
-    if include_c_tags {
-        c_tag_count = fuse_stage_add_c_tags_vfs(mut stage, mut cb)
+    if include_c_tags || policy_c_tags || stage.saw_c_tag_ref {
+        c_tag_count = fuse_stage_add_c_tags_vfs(mut stage)
     }
 
     // SECT_CLASS_PATCHES (6): Vessel MCPT1 AOT patch table.
@@ -6631,7 +6849,7 @@ test "cli_fuse_include_and_only_c_tags" {
     let expected_plus_one: u64 = 1u64 + expected_count
     let count_str: str = fmt_u64(expected_count)
     let plus_one_str: str = fmt_u64(expected_plus_one)
-    assert expected_count == 296u64
+    assert expected_count == 314u64
     assert expected_tags.len() == expected_count
 
     provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
@@ -6707,6 +6925,8 @@ test "cli_fuse_include_and_only_c_tags" {
         let meta_str: str = slice_to_str_lossy(meta_raw)
         assert_valid_json_str(meta_str)
         assert meta_str.contains("\"pack_format\":48")
+        assert meta_str.contains("\"supported_formats\":[48,129]")
+        assert meta_str.contains("\"max_format\":129")
         assert meta_str.contains("Marrow conventional c:* tags")
 
         let found_only_tags: u64 = 0u64
@@ -6787,6 +7007,243 @@ test "cli_fuse_include_and_only_c_tags" {
             tj += 1u64
         }
         assert found_inc_tags == expected_count
+    }
+}
+
+test "cli_fuse_merges_overlapping_tags_and_preserves_single_source" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-tag-merge-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mods_dir: str = pjoin(base, "mods")
+        let alpha_dir: str = pjoin(mods_dir, "alpha")
+        let beta_dir: str = pjoin(mods_dir, "beta")
+        let gamma_dir: str = pjoin(mods_dir, "gamma")
+        assert fs_mkdir_all(pjoin(alpha_dir, "data/minecraft/tags/block/mineable"))
+        assert fs_mkdir_all(pjoin(alpha_dir, "data/alpha/tags/item"))
+        assert fs_mkdir_all(pjoin(alpha_dir, "data/c/tags/item"))
+        assert fs_mkdir_all(pjoin(beta_dir, "data/minecraft/tags/block/mineable"))
+        assert fs_mkdir_all(pjoin(beta_dir, "data/c/tags/item"))
+        assert fs_mkdir_all(pjoin(gamma_dir, "data/minecraft/tags/block/mineable"))
+
+        assert fs_write_text(pjoin(alpha_dir, "marrow.blood"), "Mod {\n    id: \"alpha\"\n    name: \"Alpha\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
+        assert fs_write_text(pjoin(beta_dir, "marrow.blood"), "Mod {\n    id: \"beta\"\n    name: \"Beta\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
+        assert fs_write_text(pjoin(gamma_dir, "marrow.blood"), "Mod {\n    id: \"gamma\"\n    name: \"Gamma\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
+
+        // 3 mods + --merge-clot + --assets-dir contributing to mineable/pickaxe.json,
+        // exercising dedup and required:true over required:false precedence.
+        assert fs_write_text(
+            pjoin(alpha_dir, "data/minecraft/tags/block/mineable/pickaxe.json"),
+            "{\"replace\":false,\"values\":[\"alpha:node\",{\"id\":\"shared:upgrade\",\"required\":false},\"shared:keep_req\"]}",
+        )
+        assert fs_write_text(
+            pjoin(beta_dir, "data/minecraft/tags/block/mineable/pickaxe.json"),
+            "{\"replace\":false,\"values\":[\"alpha:node\",\"beta:smelter\",\"shared:upgrade\"]}",
+        )
+        assert fs_write_text(
+            pjoin(gamma_dir, "data/minecraft/tags/block/mineable/pickaxe.json"),
+            "{\"replace\":false,\"values\":[{\"id\":\"shared:keep_req\",\"required\":false},\"gamma:grid\"]}",
+        )
+
+        // Single-source tag with custom formatting must remain byte-identical.
+        let solo_raw_json: str = "{\n  \"replace\": false,\n  \"values\": [\n    \"alpha:solo_item\"\n  ]\n}\n"
+        assert fs_write_text(pjoin(alpha_dir, "data/alpha/tags/item/solo.json"), solo_raw_json)
+
+        // Overlapping `c:ingots` must union with built-in `c_tags` (seeded first).
+        assert fs_write_text(
+            pjoin(alpha_dir, "data/c/tags/item/ingots.json"),
+            "{\"replace\":false,\"values\":[\"alpha:alloy_ingot\",\"#c:ingots/iron\"]}",
+        )
+        assert fs_write_text(
+            pjoin(beta_dir, "data/c/tags/item/ingots.json"),
+            "{\"replace\":false,\"values\":[\"beta:osmium_ingot\"]}",
+        )
+
+        // `replace: true` on `c:gems` must clear built-in `c_tags` base, while later additive mod appends.
+        assert fs_write_text(
+            pjoin(alpha_dir, "data/c/tags/item/gems.json"),
+            "{\"replace\":true,\"values\":[\"alpha:only_gem\"]}",
+        )
+        assert fs_write_text(
+            pjoin(beta_dir, "data/c/tags/item/gems.json"),
+            "{\"replace\":false,\"values\":[\"beta:extra_gem\"]}",
+        )
+
+        let ext_clot_b: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = ext_clot_b.add_mod("ext_clot", "0.1.0", 2u8, 0u64, 0u64)
+        ext_clot_b.add_asset("data/minecraft/tags/block/mineable/pickaxe.json", "{\"values\":[\"ext:from_clot\"]}")
+        let ext_clot_path: str = pjoin(base, "ext.clot")
+        assert fs_write_bytes(ext_clot_path, pack.ClotBuilder.finish(move ext_clot_b).view_of())
+
+        let ext_dir: str = pjoin(base, "ext_assets")
+        assert fs_mkdir_all(pjoin(ext_dir, "data/minecraft/tags/block/mineable"))
+        assert fs_write_text(
+            pjoin(ext_dir, "data/minecraft/tags/block/mineable/pickaxe.json"),
+            "{\"values\":[\"ext:from_dir\",\"beta:smelter\"]}",
+        )
+
+        let extra: FuseExtraOptions = fuse_extra_opts_empty()
+        extra.merge_clots.push(ext_clot_path.clone())
+        extra.assets_dirs.push(ext_dir.clone())
+
+        // Run without `--include-c-tags`: staging `data/c/tags/` triggers auto-emission.
+        let run: FuseRunResult = fuse_mods_from_dir_with_outputs(
+            mods_dir, "", "26.4.1", false, false, extra, Vec.new<str>(),
+        )
+        assert run.summary.err.len() == 0u64
+        assert run.c_tag_count == datapack.C_TAG_COUNT
+        let raw: [u8] = run.summary.image.view_of()
+        assert pack.verify_digest(raw) is .Ok { .. }
+        assert_vfs_hashes_strictly_sorted(raw)
+
+        // Single-source tag stays byte-identical.
+        let .Some(got_solo) = pack.lookup_asset(raw, "data/alpha/tags/item/solo.json") else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(got_solo, solo_raw_json)
+
+        // Multi-source pickaxe.json preserves all 7 unique blocks in deterministic order.
+        let want_pickaxe: str = "{\"values\":[\"alpha:node\",\"shared:upgrade\",\"shared:keep_req\",\"beta:smelter\",\"gamma:grid\",\"ext:from_clot\",\"ext:from_dir\"]}"
+        let .Some(got_pick) = pack.lookup_asset(raw, "data/minecraft/tags/block/mineable/pickaxe.json") else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(got_pick, want_pickaxe)
+
+        // `c:ingots` merges built-in `c_tags` first, then alpha and beta (deduping `#c:ingots/iron`).
+        let want_ingots: str = "{\"values\":[\"#c:ingots/copper\",\"#c:ingots/gold\",\"#c:ingots/iron\",\"#c:ingots/netherite\",\"alpha:alloy_ingot\",\"beta:osmium_ingot\"]}"
+        let .Some(got_ingots) = pack.lookup_asset(raw, "data/c/tags/item/ingots.json") else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(got_ingots, want_ingots)
+
+        // `c:gems` honors `replace: true` over built-in `c_tags` and keeps later additive entry.
+        let want_gems: str = "{\"replace\":true,\"values\":[\"alpha:only_gem\",\"beta:extra_gem\"]}"
+        let .Some(got_gems) = pack.lookup_asset(raw, "data/c/tags/item/gems.json") else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(got_gems, want_gems)
+
+        // `MTAG` reflects the exact same merged sets and `replace: true` precedence.
+        let mtag: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
+        assert datapack.verify_mtag(mtag)
+        let pick_h: u64 = datapack.id_hash("minecraft:mineable/pickaxe")
+        assert datapack.tag_member_count(mtag, .Block, pick_h) == 7u32
+        assert datapack.tag_has(mtag, .Block, pick_h, datapack.id_hash("alpha:node"))
+        assert datapack.tag_has(mtag, .Block, pick_h, datapack.id_hash("beta:smelter"))
+        assert datapack.tag_has(mtag, .Block, pick_h, datapack.id_hash("gamma:grid"))
+        assert datapack.tag_has(mtag, .Block, pick_h, datapack.id_hash("ext:from_clot"))
+        assert datapack.tag_has(mtag, .Block, pick_h, datapack.id_hash("ext:from_dir"))
+        let ingots_h: u64 = datapack.id_hash("c:ingots")
+        assert datapack.tag_has(mtag, .Item, ingots_h, datapack.id_hash("minecraft:iron_ingot"))
+        assert datapack.tag_has(mtag, .Item, ingots_h, datapack.id_hash("alpha:alloy_ingot"))
+        assert datapack.tag_has(mtag, .Item, ingots_h, datapack.id_hash("beta:osmium_ingot"))
+        let gems_h: u64 = datapack.id_hash("c:gems")
+        assert !datapack.tag_has(mtag, .Item, gems_h, datapack.id_hash("minecraft:diamond"))
+        assert datapack.tag_has(mtag, .Item, gems_h, datapack.id_hash("alpha:only_gem"))
+        assert datapack.tag_has(mtag, .Item, gems_h, datapack.id_hash("beta:extra_gem"))
+
+        // Compiled fuse entrypoint produces identical merged tag payloads.
+        let extra2: FuseExtraOptions = fuse_extra_opts_empty()
+        extra2.merge_clots.push(ext_clot_path)
+        extra2.assets_dirs.push(ext_dir)
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x90u8, 0x00u8]
+        let .Ok { value: crun } = assemble_compiled_clot_with_opts(mods_dir, "26.4.1", "", false, false, fake_bmod, extra2) else {
+            assert false
+            return
+        }
+        assert crun.c_tag_count == datapack.C_TAG_COUNT
+        let craw: [u8] = crun.summary.image.view_of()
+        assert pack.lookup_asset(craw, "data/minecraft/tags/block/mineable/pickaxe.json") is .Some(cp) && std.bytes.eq(cp, want_pickaxe)
+        assert pack.lookup_asset(craw, "data/c/tags/item/ingots.json") is .Some(ci) && std.bytes.eq(ci, want_ingots)
+        assert pack.lookup_asset(craw, "data/c/tags/item/gems.json") is .Some(cg) && std.bytes.eq(cg, want_gems)
+        assert pack.lookup_asset(craw, "data/alpha/tags/item/solo.json") is .Some(cs) && std.bytes.eq(cs, solo_raw_json)
+    }
+}
+
+test "cli_fuse_auto_emits_c_tags_on_ref_and_policy_only" {
+    // Zero-allocation scanner checks.
+    assert fuse_data_path_refs_c_tag("data/c/tags/item/silicon.json", "{\"values\":[]}")
+    assert fuse_data_path_refs_c_tag("data/demo/recipe/wrench.json", "{\"key\":{\"i\":\"#c:ingots/iron\"}}")
+    assert fuse_data_path_refs_c_tag("data/demo/marrow_recipe/dye.json", "{\"input\":{\"tag\": \"c:dyed/red\"}}")
+    assert fuse_data_path_refs_c_tag("data/demo/advancement/root.json", "{\"items\":\"#c:gems/diamond\"}")
+    assert !fuse_data_path_refs_c_tag("data/c/tags/README.txt", "")
+    assert !fuse_data_path_refs_c_tag("data/custom/tags/item/x.json", "{\"values\":[\"custom:bar\"]}")
+    assert !fuse_data_path_refs_c_tag("data/demo/recipe/custom.json", "{\"key\":{\"i\":\"#custom:foo\"}}")
+    assert !fuse_data_path_refs_c_tag("data/demo/marrow_recipe/custom.json", "{\"input\":{\"tag\": \"custom:foo\"}}")
+    assert !fuse_data_path_refs_c_tag("data/demo/recipe/plain.json", "{\"key\":{\"i\":\"minecraft:iron_ingot\"}}")
+    assert !fuse_data_path_refs_c_tag("data/demo/notes/readme.json", "{\"text\":\"#c:ingots/iron\"}")
+    assert !fuse_data_path_refs_c_tag("assets/demo/lang/en_us.json", "{\"k\":\"#c:ingots/iron\"}")
+
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-auto-ctags-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mf: str = "Mod {\n    id: \"demo\"\n    name: \"Demo\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n"
+
+        // 1. Mod with vanilla-only recipe and no import.bcfg omits c:* tags.
+        let plain_mod: str = pjoin(base, "plain")
+        assert fs_mkdir_all(pjoin(plain_mod, "data/demo/recipe"))
+        assert fs_write_text(pjoin(plain_mod, "marrow.blood"), mf)
+        assert fs_write_text(
+            pjoin(plain_mod, "data/demo/recipe/cobble.json"),
+            "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"minecraft:cobblestone\",\"count\":1}}",
+        )
+        let plain_run: FuseRunResult = fuse_mods_from_dir_with_outputs(plain_mod, "", "26.4.1", false, false, fuse_extra_opts_empty(), Vec.new<str>())
+        assert plain_run.summary.err.len() == 0u64
+        assert plain_run.c_tag_count == 0u64
+        assert pack.lookup_asset(plain_run.summary.image.view_of(), "data/c/tags/item/ingots/iron.json") is .None
+
+        // 2. Mod with recipe referencing `#c:ingots/iron` auto-emits c:* tags into VFS and MTAG.
+        let ref_mod: str = pjoin(base, "ref")
+        assert fs_mkdir_all(pjoin(ref_mod, "data/demo/recipe"))
+        assert fs_write_text(pjoin(ref_mod, "marrow.blood"), mf)
+        assert fs_write_text(
+            pjoin(ref_mod, "data/demo/recipe/wrench.json"),
+            "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"#c:ingots/iron\"],\"result\":{\"id\":\"minecraft:iron_nugget\",\"count\":9}}",
+        )
+        let ref_run: FuseRunResult = fuse_mods_from_dir_with_outputs(ref_mod, "", "26.4.1", false, false, fuse_extra_opts_empty(), Vec.new<str>())
+        assert ref_run.summary.err.len() == 0u64
+        assert ref_run.c_tag_count == datapack.C_TAG_COUNT
+        let rraw: [u8] = ref_run.summary.image.view_of()
+        assert pack.lookup_asset(rraw, "data/c/tags/item/ingots/iron.json").is_some()
+        assert pack.lookup_asset(rraw, "data/c/tags/block/concrete_powders.json") is .Some(cp)
+            && std.bytes.eq(cp, "{\"replace\":false,\"values\":[\"#minecraft:concrete_powders\"]}")
+        let rmtag: [u8] = pack.section_slice(rraw, pack.SECT_CONTENT_DEFS)
+        assert datapack.verify_mtag(rmtag)
+        assert datapack.tag_has(rmtag, .Item, datapack.id_hash("c:ingots/iron"), datapack.id_hash("minecraft:iron_ingot"))
+
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x90u8, 0x00u8]
+        let .Ok { value: ref_crun } = assemble_compiled_clot(ref_mod, "26.4.1", false, false, fake_bmod) else {
+            assert false
+            return
+        }
+        assert ref_crun.c_tag_count == datapack.C_TAG_COUNT
+        assert pack.lookup_asset(ref_crun.summary.image.view_of(), "data/c/tags/item/ingots/iron.json").is_some()
+
+        // 3. Mod with `import.bcfg` `include_c_tags = true` and `--assets-dir` (no upstream_dirs) auto-emits c:* tags.
+        let pol_mod: str = pjoin(base, "pol")
+        let pol_assets: str = pjoin(base, "pol_assets")
+        assert fs_mkdir_all(pol_mod)
+        assert fs_mkdir_all(pjoin(pol_assets, "assets/demo"))
+        assert fs_write_text(pjoin(pol_mod, "marrow.blood"), mf)
+        assert fs_write_text(
+            pjoin(pol_mod, "import.bcfg"),
+            "mod_id = demo\nlicense = MIT\nallowed_asset_ns = demo\nallowed_data_ns = demo\ninclude_c_tags = true\n",
+        )
+        assert fs_write_text(pjoin(pol_assets, "assets/demo/note.txt"), "ok")
+        let pol_extra: FuseExtraOptions = fuse_extra_opts_empty()
+        pol_extra.assets_dirs.push(pol_assets)
+        let pol_run: FuseRunResult = fuse_mods_from_dir_with_outputs(pol_mod, "", "26.4.1", false, false, pol_extra, Vec.new<str>())
+        assert pol_run.summary.err.len() == 0u64
+        assert pol_run.c_tag_count == datapack.C_TAG_COUNT
+        assert pack.lookup_asset(pol_run.summary.image.view_of(), "data/c/tags/item/dyes/orange.json").is_some()
+        assert datapack.verify_mtag(pack.section_slice(pol_run.summary.image.view_of(), pack.SECT_CONTENT_DEFS))
     }
 }
 

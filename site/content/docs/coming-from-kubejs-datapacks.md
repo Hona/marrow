@@ -235,7 +235,7 @@ pub fn build_ore_loot() -> content.LootTable {
 
 ## 5. Skip /reload stalls with marrow dev and marrow test {#reload-and-test}
 
-On a large modpack, `/reload` can freeze the server for several seconds while re-parsing thousands of JSON files and JS scripts. In Marrow, `marrow dev` provides fast native reload on save (live E2E timing benchmark in progress), and `marrow test` checks your tags, recipes, and deterministic loot tables in memory before you ever open Minecraft. Pass `--include-c-tags` to `marrow fuse` to embed the built-in `#c:` conventional tags (`284` block and item tags via `content`; `datapack` also provides `296` conventional tags across block, item, entity type, fluid, and biome registries).
+On a large modpack, `/reload` can freeze the server for several seconds while re-parsing thousands of JSON files and JS scripts. In Marrow, `marrow dev` provides fast native reload on save (live E2E timing benchmark in progress), and `marrow test` checks your tags, recipes, and deterministic loot tables in memory before you ever open Minecraft. `marrow fuse` merges overlapping `data/<ns>/tags/**/*.json` files additively and automatically embeds the `314` built-in `#c:` conventional tags from `datapack` (across block, item, entity type, fluid, and biome registries) when a mod's `import.bcfg` sets `include_c_tags = true` or staged `data/` files reference `c:*` tags. Pass `--include-c-tags` to embed them even when no `c:*` reference is present.
 
 ```blood title="In Marrow: pack/tests.blood"
 namespace mypack

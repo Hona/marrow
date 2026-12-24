@@ -42,7 +42,7 @@ export const SITE_COUNTS = {
   clotSections: 16,
   gradingPresets: 30,
   modPorts: 5,
-  conventionalTags: 296,
+  conventionalTags: 314,
 } as const;
 
 export interface ComingFromLink {

@@ -57,10 +57,10 @@ priv fn t_contains_u32(xs: [u32], len: u32, want: u32) -> bool {
     false
 }
 
-test "conventional_c_tags_296_coverage_and_no_hardcoded_mods" {
-    assert C_TAG_COUNT == 296u64
+test "conventional_c_tags_314_coverage_and_no_hardcoded_mods" {
+    assert C_TAG_COUNT == 314u64
     let entries: Vec<CTagEntry> = build_conventional_c_tags()
-    assert entries.len() == 296u64
+    assert entries.len() == 314u64
 
     // Strictly ascending paths, valid JSON objects, and exact lookup round-trip.
     let i: u64 = 0u64
@@ -110,6 +110,56 @@ test "conventional_c_tags_296_coverage_and_no_hardcoded_mods" {
     assert (mtag_flags(mtag.view_of()) & MTAG_FLAG_OPTIONAL) != 0u32
     assert tag_has(mtag.view_of(), .Item, id_hash("ingotIron"), id_hash("minecraft:iron_ingot"))
     assert tag_has(mtag.view_of(), .Block, id_hash("blockIron"), id_hash("minecraft:iron_block"))
+
+    // 26.4.1 renamed block tag `#minecraft:concrete_powder` to `#minecraft:concrete_powders`.
+    match lookup_conventional_c_tag("data/c/tags/block/concrete_powders.json") {
+        .Some(j) => assert std.bytes.eq(j, "{\"replace\":false,\"values\":[\"#minecraft:concrete_powders\"]}"),
+        .None => assert false,
+    }
+
+    // `c:foods/berry` and all 16 `c:dyed/<color>` tags (plus `c:dyed` parent) exist and parse cleanly.
+    match lookup_conventional_c_tag("data/c/tags/item/foods/berry.json") {
+        .Some(j) => assert std.bytes.eq(j, "{\"replace\":false,\"values\":[\"minecraft:sweet_berries\",\"minecraft:glow_berries\"]}"),
+        .None => assert false,
+    }
+    assert tag_has(mtag.view_of(), .Item, id_hash("c:foods/berry"), id_hash("minecraft:sweet_berries"))
+    assert tag_has(mtag.view_of(), .Item, id_hash("c:foods/berry"), id_hash("minecraft:glow_berries"))
+    assert tag_member_count(mtag.view_of(), .Item, id_hash("c:foods/berry")) == 2u32
+
+    let dyed_colors: [str; 16] = [
+        "black", "blue", "brown", "cyan", "gray", "green",
+        "light_blue", "light_gray", "lime", "magenta", "orange", "pink",
+        "purple", "red", "white", "yellow",
+    ]
+    let ci: u64 = 0u64
+    while ci < 16u64 {
+        let col: str = dyed_colors[ci]
+        let path: str = "data/c/tags/item/dyed/${col}.json"
+        let .Some(j) = lookup_conventional_c_tag(path) else {
+            assert false
+            return
+        }
+        let parsed_ok: bool = try {
+            let doc: std.json.Doc = std.json.Doc.parse_bytes(j)?
+            doc.root().is_object()
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert parsed_ok
+        let tid: u64 = id_hash("c:dyed/${col}")
+        assert tag_member_count(mtag.view_of(), .Item, tid) == 19u32
+        assert tag_has(mtag.view_of(), .Item, tid, id_hash("minecraft:${col}_wool"))
+        assert tag_has(mtag.view_of(), .Item, tid, id_hash("minecraft:${col}_wool_slab"))
+        assert tag_has(mtag.view_of(), .Item, tid, id_hash("minecraft:${col}_wool_stairs"))
+        assert tag_has(mtag.view_of(), .Item, tid, id_hash("minecraft:${col}_cushion"))
+        assert tag_has(mtag.view_of(), .Item, tid, id_hash("minecraft:${col}_concrete_slab"))
+        assert tag_has(mtag.view_of(), .Item, tid, id_hash("minecraft:${col}_concrete_stairs"))
+        assert tag_has(mtag.view_of(), .Item, tid, id_hash("minecraft:${col}_harness"))
+        assert tag_has(mtag.view_of(), .Item, tid, id_hash("minecraft:${col}_bundle"))
+        assert tag_has(mtag.view_of(), .Item, id_hash("c:dyed"), id_hash("minecraft:${col}_shulker_box"))
+        ci += 1u64
+    }
+    assert tag_member_count(mtag.view_of(), .Item, id_hash("c:dyed")) == 304u32
 }
 
 test "tags_paths_replace_cycles_optional_and_oredict" {
@@ -685,7 +735,7 @@ test "compile_pack_zip_end_to_end_determinism_and_zero_alloc_budget" {
     assert std.bytes.eq(r1.mloc.view_of(), r2.mloc.view_of())
 
     assert r1.stats.zip_entries == 8u32
-    assert r1.stats.conventional_tags_seeded == 296u32
+    assert r1.stats.conventional_tags_seeded == 314u32
     assert r1.stats.tag_files == 1u32
     assert r1.stats.recipe_files == 3u32
     assert r1.stats.recipes_filtered == 1u32
