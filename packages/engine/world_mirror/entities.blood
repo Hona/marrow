@@ -1118,6 +1118,9 @@ pub const MEM1_FLAG_HAS_PLAYER_EFFECTS: u16 = 1u16 << 7u16
 
 /// `MEM1` header flag bit 8: trailing per-player mining attribute section follows effects.
 pub const MEM1_FLAG_HAS_PLAYER_MINING: u16 = 1u16 << 8u16
+/// The batch holds the local player as the client has it (one player record, or one vitals record), sent
+/// by a host that runs the server too. It goes to `OwnPlayer` and changes nothing that is mirrored.
+pub const MEM1_FLAG_OWN_PLAYER: u16 = 1u16 << 9u16
 
 /// Byte size of the `MEM1` player-mining section header (`player_count: u16`, `pad: u16`).
 pub const MEM1_PLAYER_MINING_HEADER_BYTES: u64 = 4u64
@@ -1504,6 +1507,36 @@ pub fn encode_entity_mirror_player_mining_entry(
     need
 }
 
+/// Reads the vitals record that begins at `at` with the player's entity id; the caller checked its length.
+priv fn decode_vitals_record(raw: [u8], at: u64) -> MirroredPlayerVitals {
+    let p: u64 = at + 8u64
+    MirroredPlayerVitals {
+        health: wire.get_f32_le(raw, p + 0u64),
+        max_health: wire.get_f32_le(raw, p + 4u64),
+        absorption: wire.get_f32_le(raw, p + 8u64),
+        food: wire.get_u32_le(raw, p + 12u64),
+        saturation: wire.get_f32_le(raw, p + 16u64),
+        air: wire.get_i32_le(raw, p + 20u64),
+        max_air: wire.get_i32_le(raw, p + 24u64),
+        armor: wire.get_u32_le(raw, p + 28u64),
+        vx: wire.get_f64_le(raw, p + 32u64),
+        vy: wire.get_f64_le(raw, p + 40u64),
+        vz: wire.get_f64_le(raw, p + 48u64),
+        flags: wire.get_u32_le(raw, p + 56u64),
+        game_mode: raw[p + 60u64],
+        vehicle: wire.get_u64_le(raw, p + 64u64),
+        target_kind: raw[p + 61u64],
+        target_x: wire.get_f64_le(raw, p + 72u64),
+        target_y: wire.get_f64_le(raw, p + 80u64),
+        target_z: wire.get_f64_le(raw, p + 88u64),
+        target_bx: wire.get_i32_le(raw, p + 96u64),
+        target_by: wire.get_i32_le(raw, p + 100u64),
+        target_bz: wire.get_i32_le(raw, p + 104u64),
+        target_face: raw[p + 62u64],
+        target_entity: wire.get_u64_le(raw, p + 112u64),
+    }
+}
+
 /// Validates and decodes one `MEM1` batch frame into `em` and `pm`.
 ///
 /// Rejects malformed magic, truncated/trailing bytes, or counts exceeding `MAX_PLAYERS` /
@@ -1583,6 +1616,7 @@ pub fn decode_entity_mirror_batch(
         }
     }
     let vitals_count: u64 = 0u64
+    let vitals_at: u64 = 0u64
     if has_vitals {
         if expected > raw.len() || raw.len() - expected < MEM1_PLAYER_VITALS_HEADER_BYTES {
             return .None
@@ -1595,6 +1629,7 @@ pub fn decode_entity_mirror_batch(
         if raw.len() - expected < v_bytes {
             return .None
         }
+        vitals_at = expected + MEM1_PLAYER_VITALS_HEADER_BYTES
         expected += v_bytes
     }
     let eff_player_count: u64 = 0u64
@@ -1653,6 +1688,28 @@ pub fn decode_entity_mirror_batch(
     }
     if raw.len() != expected {
         return .None
+    }
+    if (flags & MEM1_FLAG_OWN_PLAYER) != 0u16 {
+        if pc == 1u64 {
+            let at: u64 = MEM1_HEADER_BYTES
+            let _own_ok: bool = set_own_player_pose(
+                mut pm,
+                wire.get_u64_le(raw, at + 0u64),
+                wire.get_f64_le(raw, at + 24u64),
+                wire.get_f64_le(raw, at + 32u64),
+                wire.get_f64_le(raw, at + 40u64),
+                wire.get_f32_le(raw, at + 48u64),
+                wire.get_f32_le(raw, at + 52u64),
+            )
+        }
+        if vitals_count == 1u64 {
+            let _own_v: bool = set_own_player_vitals(
+                mut pm,
+                wire.get_u64_le(raw, vitals_at),
+                decode_vitals_record(raw, vitals_at),
+            )
+        }
+        return .Some(EntityMirrorBatchHeader { flags, player_count, entity_count, tick })
     }
     if (flags & MEM1_FLAG_BEGIN_TICK_CLEAR) != 0u16 {
         clear_entities_all(mut em)
@@ -1796,33 +1853,7 @@ pub fn decode_entity_mirror_batch(
         while vi < vitals_count {
             let eid: u64 = wire.get_u64_le(raw, cur + 0u64)
             if eid != 0u64 {
-                let p: u64 = cur + 8u64
-                let v: MirroredPlayerVitals = MirroredPlayerVitals {
-                    health: wire.get_f32_le(raw, p + 0u64),
-                    max_health: wire.get_f32_le(raw, p + 4u64),
-                    absorption: wire.get_f32_le(raw, p + 8u64),
-                    food: wire.get_u32_le(raw, p + 12u64),
-                    saturation: wire.get_f32_le(raw, p + 16u64),
-                    air: wire.get_i32_le(raw, p + 20u64),
-                    max_air: wire.get_i32_le(raw, p + 24u64),
-                    armor: wire.get_u32_le(raw, p + 28u64),
-                    vx: wire.get_f64_le(raw, p + 32u64),
-                    vy: wire.get_f64_le(raw, p + 40u64),
-                    vz: wire.get_f64_le(raw, p + 48u64),
-                    flags: wire.get_u32_le(raw, p + 56u64),
-                    game_mode: raw[p + 60u64],
-                    vehicle: wire.get_u64_le(raw, p + 64u64),
-                    target_kind: raw[p + 61u64],
-                    target_x: wire.get_f64_le(raw, p + 72u64),
-                    target_y: wire.get_f64_le(raw, p + 80u64),
-                    target_z: wire.get_f64_le(raw, p + 88u64),
-                    target_bx: wire.get_i32_le(raw, p + 96u64),
-                    target_by: wire.get_i32_le(raw, p + 100u64),
-                    target_bz: wire.get_i32_le(raw, p + 104u64),
-                    target_face: raw[p + 62u64],
-                    target_entity: wire.get_u64_le(raw, p + 112u64),
-                }
-                let _v_ok: bool = set_player_vitals(mut pm, eid, v)
+                let _v_ok: bool = set_player_vitals(mut pm, eid, decode_vitals_record(raw, cur))
             }
             cur += MEM1_PLAYER_VITALS_RECORD_BYTES
             vi += 1u64

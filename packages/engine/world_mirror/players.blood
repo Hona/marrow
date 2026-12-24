@@ -182,6 +182,36 @@ pub fn mirrored_player_vitals_empty() -> MirroredPlayerVitals {
     }
 }
 
+/// The local player as the client itself has it at the end of its tick, kept apart from the mirrored
+/// players, which in single player and on a LAN host are the integrated server's copies. Client hooks
+/// read this one; server hooks never do. `entity_id == 0` means there is none.
+@derive(Copy, Eq)
+pub struct OwnPlayer {
+    pub entity_id: u64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub has_vitals: bool
+    pub vitals: MirroredPlayerVitals
+}
+
+/// Returns the absent `OwnPlayer`.
+@budget(max_heap_allocs: 0)
+pub fn own_player_empty() -> OwnPlayer {
+    OwnPlayer {
+        entity_id: 0u64,
+        x: 0.0f64,
+        y: 0.0f64,
+        z: 0.0f64,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        has_vitals: false,
+        vitals: mirrored_player_vitals_empty(),
+    }
+}
+
 /// One mirrored active status effect on a player.
 @derive(Copy, Eq)
 pub struct MirroredActiveEffect {
@@ -649,6 +679,8 @@ pub const RIDER_INPUT_MASK: u8 = 0x7Fu8
 pub struct PlayerMirror {
     /// Pre-allocated dense storage of length `MAX_PLAYERS` (`256`); live entries are `0..count`.
     priv players: Vec<MirroredPlayer>
+    /// The local player's own view of itself; snapshots of the players above never touch it.
+    priv own: OwnPlayer
     /// Parallel packed `RIDER_INPUT_*` bitmasks sampled from `ServerPlayer.getLastClientInput()`.
     priv input_bits: Vec<u8>
     /// Parallel presence flags (`0` absent, `1` present) for `vitals`.
@@ -678,6 +710,7 @@ pub fn PlayerMirror.new() -> PlayerMirror {
     PlayerMirror {
         players: Vec.filled<MirroredPlayer>(MAX_PLAYERS, mirrored_player_empty()),
         input_bits: Vec.filled<u8>(MAX_PLAYERS, 0u8),
+        own: own_player_empty(),
         has_vitals: Vec.filled<u8>(MAX_PLAYERS, 0u8),
         vitals: Vec.filled<MirroredPlayerVitals>(MAX_PLAYERS, mirrored_player_vitals_empty()),
         effect_counts: Vec.filled<u8>(MAX_PLAYERS, 0u8),
@@ -867,6 +900,7 @@ pub fn clear_players_dim(mut pm: PlayerMirror, dim: i32) -> u32 {
 /// Clears all mirrored players across all dimensions while retaining pre-allocated storage.
 @budget(max_heap_allocs: 0)
 pub fn clear_players_all(mut pm: PlayerMirror) {
+    pm.own = own_player_empty()
     let i: u64 = 0u64
     while i < PM_TABLE_CAP {
         pm.table[i] = empty_player_id_slot()
@@ -1303,6 +1337,12 @@ pub fn set_player_vitals(mut pm: PlayerMirror, entity_id: u64, v: MirroredPlayer
     if du >= pm.count {
         return false
     }
+    pm.vitals[du] = player_vitals_normalized(v)
+    pm.has_vitals[du] = 1u8
+    true
+}
+
+priv fn player_vitals_normalized(v: MirroredPlayerVitals) -> MirroredPlayerVitals {
     let norm: MirroredPlayerVitals = v
     if norm.game_mode > GAME_MODE_SPECTATOR {
         norm.game_mode = GAME_MODE_UNKNOWN
@@ -1313,9 +1353,66 @@ pub fn set_player_vitals(mut pm: PlayerMirror, entity_id: u64, v: MirroredPlayer
     if norm.target_face >= prim.FACE_COUNT {
         norm.target_face = prim.FACE_NONE
     }
-    pm.vitals[du] = norm
-    pm.has_vitals[du] = 1u8
+    norm
+}
+
+/// Stores the local player's own position and look. A new `entity_id` drops the vitals of the old one.
+@budget(max_heap_allocs: 0)
+pub fn set_own_player_pose(
+    mut pm: PlayerMirror,
+    entity_id: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    if entity_id == 0u64
+        || !std.f64.is_finite(x)
+        || !std.f64.is_finite(y)
+        || !std.f64.is_finite(z)
+        || !std.f32.is_finite(yaw)
+        || !std.f32.is_finite(pitch)
+    {
+        return false
+    }
+    let own: OwnPlayer = if pm.own.entity_id == entity_id { pm.own } else { own_player_empty() }
+    own.entity_id = entity_id
+    own.x = x
+    own.y = y
+    own.z = z
+    own.yaw = yaw
+    own.pitch = pitch
+    pm.own = own
     true
+}
+
+/// Stores the local player's own vitals; refused before its pose.
+@budget(max_heap_allocs: 0)
+pub fn set_own_player_vitals(mut pm: PlayerMirror, entity_id: u64, v: MirroredPlayerVitals) -> bool {
+    if entity_id == 0u64 || pm.own.entity_id != entity_id || !player_vitals_finite(v) {
+        return false
+    }
+    let own: OwnPlayer = pm.own
+    own.vitals = player_vitals_normalized(v)
+    own.has_vitals = true
+    pm.own = own
+    true
+}
+
+/// Returns the local player's own view if it is the one of `entity_id`.
+@budget(max_heap_allocs: 0)
+pub fn get_own_player(pm: PlayerMirror, entity_id: u64) -> Option<OwnPlayer> {
+    if entity_id == 0u64 || pm.own.entity_id != entity_id {
+        return .None
+    }
+    .Some(pm.own)
+}
+
+/// Forgets the local player's own view, until the client publishes it again.
+@budget(max_heap_allocs: 0)
+pub fn clear_own_player(mut pm: PlayerMirror) {
+    pm.own = own_player_empty()
 }
 
 /// Returns the mirrored vitals for `entity_id`, or `.None` when the player is absent or has

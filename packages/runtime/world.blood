@@ -2895,6 +2895,9 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         if rt_bridge_uses_live_world(b_sl20[0u64]) {
             let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b_sl20[0u64])
             let eid: u64 = rt_resolve_player_entity_id(b_sl20[0u64], player_id)
+            if rt_own_player(b_sl20[0u64], eid) is .Some(own) {
+                return .Some((marrow.Vec3d { x: own.x, y: own.y, z: own.z }, own.yaw, own.pitch))
+            }
             let .Some(p) = world_mirror.get_player(b_sl20[0u64].world_mirror.players, eid) else {
                 return .None
             }
@@ -3152,6 +3155,9 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         }
         if live {
             let eid: u64 = rt_resolve_player_entity_id(b_sl28[0u64], player_id)
+            if eid == b_sl28[0u64].local_player_entity_id {
+                world_mirror.clear_own_player(mut b_sl28[0u64].world_mirror.players)
+            }
             if world_mirror.get_player(b_sl28[0u64].world_mirror.players, eid) is .Some(p) {
                 if p.has_pose {
                     let updated: world_mirror.MirroredPlayer = p
@@ -3541,9 +3547,21 @@ priv fn rtw_port_view_from_mirror(v: world_mirror.PortEndpointView) -> marrow.Po
     }
 }
 
+/// The local player as the client has it, for a client hook that asks about that player. Server hooks keep
+/// the server's copy, which in single player and on a LAN host lags and moves in jumps.
+priv fn rt_own_player(b: HostBridge, entity_id: u64) -> Option<world_mirror.OwnPlayer> {
+    if b.is_server_hook || entity_id != b.local_player_entity_id {
+        return .None
+    }
+    world_mirror.get_own_player(b.world_mirror.players, entity_id)
+}
+
 /// Returns the local player's world-space position from `HostBridge` (live `WorldMirror` player when mirrored with an authoritative pose, else `cam_x/y/z`).
 pub fn rtw_player_pos(b: HostBridge) -> marrow.Vec3d {
     if rt_bridge_uses_live_world(b) && b.local_player_entity_id != 0u64 {
+        if rt_own_player(b, b.local_player_entity_id) is .Some(own) {
+            return marrow.Vec3d { x: own.x, y: own.y, z: own.z }
+        }
         if world_mirror.get_player(b.world_mirror.players, b.local_player_entity_id) is .Some(p) {
             if p.has_pose {
                 return marrow.Vec3d { x: p.x, y: p.y, z: p.z }
@@ -4267,6 +4285,9 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         }
         if rt_bridge_uses_live_world(b_sl53[0u64]) {
             let eid: u64 = rt_resolve_player_entity_id(b_sl53[0u64], player_id)
+            if rt_own_player(b_sl53[0u64], eid) is .Some(own) {
+                return marrow.Vec3d { x: own.x, y: own.y, z: own.z }
+            }
             if world_mirror.get_player(b_sl53[0u64].world_mirror.players, eid) is .Some(p) && p.has_pose {
                 return marrow.Vec3d { x: p.x, y: p.y, z: p.z }
             }
@@ -4610,8 +4631,12 @@ priv fn rtw_player_vitals(mut b: HostBridge, player_id: u32) -> Option<marrow.Pl
     if rt_bridge_uses_live_world(b) {
         let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
         let eid: u64 = rt_resolve_player_entity_id(b, player_id)
-        let .Some(v) = world_mirror.get_player_vitals(b.world_mirror.players, eid) else {
-            return .None
+        let v: world_mirror.MirroredPlayerVitals = match rt_own_player(b, eid) {
+            .Some(own) if own.has_vitals => own.vitals,
+            _ => match world_mirror.get_player_vitals(b.world_mirror.players, eid) {
+                .Some(mirrored) => mirrored,
+                .None => return .None,
+            },
         }
         return .Some(marrow.PlayerVitals {
             health: v.health

@@ -1,0 +1,124 @@
+namespace runtime
+
+// In single player and on a LAN host the players are mirrored from the integrated server, whose copy of
+// the local player lags. Client hooks read the client's own, server hooks the server's.
+
+priv fn opt_vitals(vx: f64, flags: u32) -> world_mirror.MirroredPlayerVitals {
+    let v: world_mirror.MirroredPlayerVitals = world_mirror.mirrored_player_vitals_empty()
+    v.health = 20.0f32
+    v.max_health = 20.0f32
+    v.vx = vx
+    v.flags = flags
+    v
+}
+
+/// Pushes what the server (`own == false`) or the client says about one player: a pose and a vitals batch.
+priv fn opt_push(ring: u64, eid: u64, x: f64, vx: f64, own: bool) -> bool needs { sys.SysC } {
+    let extra: u16 = if own { world_mirror.MEM1_FLAG_OWN_PLAYER } else { 0u16 }
+    let replace: u16 = if own { 0u16 } else { world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR | world_mirror.MEM1_FLAG_COMMIT_PLAYERS }
+    let pose: [u8; 80] = [0u8; 80]
+    let ok: bool = world_mirror.encode_entity_mirror_header(mut pose, 0u64, extra | replace, 1u16, 0u32, 1u32)
+        && world_mirror.encode_entity_mirror_player(
+            mut pose, 16u64, eid, 0x11u64, 0x22u64,
+            x, 64.0f64, 8.5f64, (x * 2.0f64).to_f32(), 5.0f32, 0i32, 0u8, world_mirror.GAME_MODE_SURVIVAL,
+        )
+    let vit: [u8; 148] = [0u8; 148]
+    ok && dual_ring_push(ring, pose)
+        && world_mirror.encode_entity_mirror_header(
+            mut vit, 0u64, extra | world_mirror.MEM1_FLAG_HAS_PLAYER_VITALS, 0u16, 0u32, 1u32,
+        )
+        && world_mirror.encode_entity_mirror_player_vitals_header(mut vit, 16u64, 1u16)
+        && world_mirror.encode_entity_mirror_player_vitals(mut vit, 20u64, eid, opt_vitals(vx, 1u32))
+        && dual_ring_push(ring, vit)
+}
+
+test "client_hooks_see_the_clients_own_player_and_server_hooks_the_servers" {
+    provide { sys.SysC, RtC } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let em_cap: u64 = 16384u64
+        let em_total: u64 = dual_ring_total_bytes(em_cap)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_total)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(em_addr)
+        let sc_addr: u64 = lt_alloc_ring(4096u64)
+        let cc_addr: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(sc_addr)
+        defer RtC.mrt_free(cc_addr)
+        assert dual_ring_init(em_addr, em_cap)
+        raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc_addr)
+        raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc_addr)
+        let local: u64 = (1u64 << 32u64) | 17u64
+        raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, local)
+
+        // The server is behind: it has the player at 10 and at rest, the client at 11.5 and walking.
+        assert opt_push(em_addr, local, 10.0f64, 0.0f64, false)
+        assert opt_push(em_addr, local, 11.5f64, 0.25f64, true)
+
+        let core: RuntimeCore = RuntimeCore.new()
+        let b: HostBridge = HostBridge.new()
+        b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_total}")
+        let _inv: bool = rt_sync_live_world_from_frame(mut core, mut b, f_addr)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+
+        provide { RuntimeWorld(bh), RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID).x == 11.5f64
+            assert marrow.WorldRead.player_pos(17u32).x == 11.5f64
+            let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(marrow.LOCAL_PLAYER_ID) else {
+                assert false
+                return
+            }
+            assert pos.x == 11.5f64 && yaw == 23.0f32 && pitch == 5.0f32
+            let .Some(v) = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) else {
+                assert false
+                return
+            }
+            assert v.vx == 0.25f64
+        }
+
+        // A later snapshot of the server's replaces its players, not the client's own view.
+        assert opt_push(em_addr, local, 10.2f64, 0.0f64, false)
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID).x == 11.5f64
+        }
+
+        let server: HostBridge = rt_slot_take<HostBridge>(bh)
+        server.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move server)
+        provide { RuntimeWorld(bh), RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID).x == 10.2f64
+            assert marrow.WorldRead.player_pos(17u32).x == 10.2f64
+            let .Some((pos, yaw, _pitch)) = marrow.WorldRead.player_pose(marrow.LOCAL_PLAYER_ID) else {
+                assert false
+                return
+            }
+            assert pos.x == 10.2f64 && yaw == 20.4f32
+            let .Some(v) = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) else {
+                assert false
+                return
+            }
+            assert v.vx == 0.0f64
+        }
+
+        // On a remote server the host sends a snapshot and then the client's own batch. With the id that the
+        // player had in an earlier world, what was stored then must not stay.
+        let remote: HostBridge = rt_slot_take<HostBridge>(bh)
+        remote.is_server_hook = false
+        rt_slot_put<HostBridge>(bh, move remote)
+        assert opt_push(em_addr, local, 50.0f64, 0.125f64, false)
+        assert opt_push(em_addr, local, 50.0f64, 0.125f64, true)
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID).x == 50.0f64
+            let .Some(v) = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) else {
+                assert false
+                return
+            }
+            assert v.vx == 0.125f64
+        }
+
+        let done: HostBridge = rt_slot_take<HostBridge>(bh)
+        world_mirror.clear_players_all(mut done.world_mirror.players)
+        assert world_mirror.get_own_player(done.world_mirror.players, local) is .None
+        rt_commit_live_world_to_core(mut core, mut done)
+        let _drop: HostBridge = move done
+    }
+}
