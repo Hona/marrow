@@ -85,6 +85,17 @@
   --mc-code-inline-bd: #2e2e2e;
   --mc-dialog-shadow: 6px 6px 0 rgba(0, 0, 0, 0.55);
   --mc-backdrop: rgba(0, 0, 0, 0.74);
+  --mc-sb: #282828;
+  --mc-sb-bd: #060606;
+  --mc-sb-hi: #464646;
+  --mc-sb-lo: #141414;
+  --mc-sb-hover: #3d3d3d;
+  --mc-sb-hover-bd: #060606;
+  --mc-sb-hover-hi: #666666;
+  --mc-sb-hover-lo: #1c1c1c;
+  --mc-sb-active: #525252;
+  --mc-sb-active-hi: #7c7c7c;
+  --mc-sb-active-lo: #242424;
 }
 
 /* Light theme: classic Minecraft warm light stone (crisp flat dark ink, no drop shadow) */
@@ -136,6 +147,17 @@
   --mc-dialog-shadow: 6px 6px 0 rgba(0, 0, 0, 0.22);
   --mc-backdrop: rgba(0, 0, 0, 0.48);
   --mc-grain: repeating-conic-gradient(rgba(0, 0, 0, 0.015) 0% 25%, transparent 0% 50%) 0 0 / 4px 4px;
+  --mc-sb: #cfcdc6;
+  --mc-sb-bd: #8f8d86;
+  --mc-sb-hi: #f4f3ef;
+  --mc-sb-lo: #9b9992;
+  --mc-sb-hover: #bebcb4;
+  --mc-sb-hover-bd: #55544f;
+  --mc-sb-hover-hi: #ffffff;
+  --mc-sb-hover-lo: #7a7872;
+  --mc-sb-active: #a8a69e;
+  --mc-sb-active-hi: #e8e6e0;
+  --mc-sb-active-lo: #63625c;
 }
 
 /* ---------- Base canvas & pixel focus ---------- */
@@ -850,7 +872,46 @@ dialog.search::backdrop {
   border-color: var(--mc-hover-border);
 }
 
-/* ---------- Square beveled pixel scrollbars ---------- */
+/* ---------- Global & inner square beveled pixel scrollbars (dark + light) ---------- */
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--mc-sb);
+  border: 1px solid var(--mc-sb-bd);
+  box-shadow: inset 1px 1px 0 var(--mc-sb-hi), inset -1px -1px 0 var(--mc-sb-lo);
+  border-radius: 0;
+  min-height: 36px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--mc-sb-hover);
+  border-color: var(--mc-sb-hover-bd);
+  box-shadow: inset 1px 1px 0 var(--mc-sb-hover-hi), inset -1px -1px 0 var(--mc-sb-hover-lo);
+}
+
+::-webkit-scrollbar-thumb:active {
+  background: var(--mc-sb-active);
+  border-color: var(--mc-sb-hover-bd);
+  box-shadow: inset 1px 1px 0 var(--mc-sb-active-hi), inset -1px -1px 0 var(--mc-sb-active-lo);
+}
+
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+::-webkit-scrollbar-corner {
+  background: var(--bg);
+}
 
 .table,
 pre,
@@ -861,25 +922,28 @@ pre,
 }
 
 :is(.table, pre, .search ul, .toc-mini ul)::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
 }
 
 :is(.table, pre, .search ul, .toc-mini ul)::-webkit-scrollbar-track {
   background: var(--mc-well);
 }
 
-:is(.table, pre, .search ul, .toc-mini ul)::-webkit-scrollbar-thumb {
-  background: var(--mc-btn);
-  border: 1px solid var(--mc-outline);
-  box-shadow: inset 1px 1px 0 var(--mc-btn-hi), inset -1px -1px 0 var(--mc-btn-lo);
-  border-radius: 0;
+:is(.tree, .tablist, .toc)::-webkit-scrollbar {
+  display: none;
 }
 
-:is(.table, pre, .search ul, .toc-mini ul)::-webkit-scrollbar-button {
-  display: none;
-  width: 0;
-  height: 0;
+@supports not selector(::-webkit-scrollbar) {
+  html,
+  body,
+  .table,
+  pre,
+  .search ul,
+  .toc-mini ul {
+    scrollbar-width: thin;
+    scrollbar-color: var(--mc-btn) var(--bg);
+  }
 }
 
 /* ---------- Responsive (tablet TOC-mini & mobile top bar) ---------- */

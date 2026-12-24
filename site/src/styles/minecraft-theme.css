@@ -821,59 +821,81 @@
   box-shadow: none;
 }
 
-/* Chunky 10px square beveled Minecraft scrollbars inside wells & code panes */
-.home-root .agent-stage-nodes,
-.pg-stack .code-pre,
-.pg-stack .pg-textarea,
-.mc-modal-list,
-.cmd-list {
-  scrollbar-width: auto;
-  scrollbar-color: auto;
-}
+/* ---------- Global & inner Minecraft pixel scrollbars (DESIGN_BIBLE v1.5) ---------- */
+/* Quiet at rest so the page edge never distracts; crisp 0px beveled stone on hover/drag. */
 
-.cat-page *::-webkit-scrollbar,
-.mc-modal *::-webkit-scrollbar,
-.cmd-list::-webkit-scrollbar,
-.home-root *::-webkit-scrollbar,
-.pg-stack *::-webkit-scrollbar {
+::-webkit-scrollbar {
   width: 10px;
   height: 10px;
 }
 
-.cat-page *::-webkit-scrollbar-track,
-.mc-modal *::-webkit-scrollbar-track,
-.cmd-list::-webkit-scrollbar-track,
-.home-root *::-webkit-scrollbar-track,
-.pg-stack *::-webkit-scrollbar-track {
+::-webkit-scrollbar-track {
   background: #0c0c0c;
-  border-left: 1px solid #060606;
 }
 
-.cat-page *::-webkit-scrollbar-thumb,
-.mc-modal *::-webkit-scrollbar-thumb,
-.cmd-list::-webkit-scrollbar-thumb,
-.home-root *::-webkit-scrollbar-thumb,
-.pg-stack *::-webkit-scrollbar-thumb {
-  background: #383838;
+::-webkit-scrollbar-thumb {
+  background: #282828;
   border: 1px solid #060606;
-  box-shadow: inset 1px 1px 0 #606060, inset -1px -1px 0 #1a1a1a;
+  box-shadow: inset 1px 1px 0 #464646, inset -1px -1px 0 #141414;
   border-radius: 0;
+  min-height: 36px;
 }
 
-.cat-page *::-webkit-scrollbar-thumb:hover,
-.mc-modal *::-webkit-scrollbar-thumb:hover,
-.cmd-list::-webkit-scrollbar-thumb:hover,
-.home-root *::-webkit-scrollbar-thumb:hover,
-.pg-stack *::-webkit-scrollbar-thumb:hover {
-  background: #4a4a4a;
+::-webkit-scrollbar-thumb:hover {
+  background: #3d3d3d;
+  box-shadow: inset 1px 1px 0 #666666, inset -1px -1px 0 #1c1c1c;
 }
 
-.cat-page *::-webkit-scrollbar-button,
-.mc-modal *::-webkit-scrollbar-button,
-.cmd-list::-webkit-scrollbar-button,
-.home-root *::-webkit-scrollbar-button,
-.pg-stack *::-webkit-scrollbar-button {
+::-webkit-scrollbar-thumb:active {
+  background: #525252;
+  box-shadow: inset 1px 1px 0 #7c7c7c, inset -1px -1px 0 #242424;
+}
+
+::-webkit-scrollbar-button {
   display: none;
   width: 0;
   height: 0;
+}
+
+::-webkit-scrollbar-corner {
+  background: #0c0c0c;
+}
+
+/* Slightly slimmer 8px scrollbars inside nested wells & code panes */
+.cat-page *::-webkit-scrollbar,
+.mc-modal *::-webkit-scrollbar,
+.cmd-list::-webkit-scrollbar,
+.home-root *::-webkit-scrollbar,
+.pg-stack *::-webkit-scrollbar,
+.api-rail::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+/* Reset any scrollbar-width: thin in Chromium so ::-webkit-scrollbar always wins */
+.home-root .agent-stage-nodes,
+.pg-stack .code-pre,
+.pg-stack .pg-textarea,
+.mc-modal-list,
+.cmd-list,
+.code-pre,
+pre {
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+}
+
+/* Firefox fallback only (Chromium ignores this block) */
+@supports not selector(::-webkit-scrollbar) {
+  html,
+  body,
+  .agent-stage-nodes,
+  .code-pre,
+  .pg-textarea,
+  .mc-modal-list,
+  .cmd-list,
+  .api-rail,
+  pre {
+    scrollbar-width: thin;
+    scrollbar-color: #343434 #0c0c0c;
+  }
 }

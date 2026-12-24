@@ -713,7 +713,6 @@
   flex: 1 1 auto;
   min-height: 0;
   max-height: 460px;
-  scrollbar-width: thin;
 }
 
 .agent-stage-node {
@@ -825,8 +824,6 @@ html[data-api-pending="1"] .footer {
   max-height: calc(100vh - var(--nav-h) - 48px);
   padding-right: 10px;
   overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--line) transparent;
 }
 
 .api-pkg-list {
