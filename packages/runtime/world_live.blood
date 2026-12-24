@@ -729,11 +729,35 @@ pub fn rt_commit_live_world_to_core(mut core: RuntimeCore, mut b: HostBridge) {
     core.inv = rt_inv_state_clone(b.inv)
 }
 
-priv fn wsave_exists(path: str) -> bool needs { std.sys.Fs } {
+@derive(Copy, Eq)
+priv enum WsavePathState {
+    Present,
+    Missing,
+    IoFailed,
+}
+
+priv enum WsaveReadOutcome {
+    Missing,
+    Data { bytes: Vec<u8> },
+    Oversized,
+    IoFailed,
+}
+
+priv fn wsave_probe_path(path: str) -> WsavePathState needs { std.sys.Fs } {
     try {
-        std.sys.Fs.exists(path)?
+        if std.sys.Fs.exists(path)? {
+            WsavePathState.Present
+        } else {
+            WsavePathState.Missing
+        }
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                WsavePathState.Missing
+            } else {
+                WsavePathState.IoFailed
+            }
+        },
     }
 }
 
@@ -746,22 +770,72 @@ priv fn wsave_remove_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn wsave_rename_replace(from: str, to: str) -> bool needs { std.sys.Fs } {
-    let direct: bool = try {
-        std.sys.Fs.rename(from, to)?
+priv fn wsave_remove_stale(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
         true
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { kind, .. } => kind == std.sys.IoKind.NotFound,
     }
-    if direct {
-        return true
-    }
-    wsave_remove_quiet(to)
+}
+
+// Caller must have confirmed `from` is `WsavePathState.Present` immediately before calling.
+priv fn wsave_try_rename_once(from: str, to: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.rename(from, to)?
         true
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { kind, .. } => {
+            kind != std.sys.IoKind.NotFound
+                && wsave_probe_path(from) == WsavePathState.Missing
+                && wsave_probe_path(to) == WsavePathState.Present
+        },
+    }
+}
+
+priv fn wsave_rename_replace(from: str, to: str) -> bool needs { std.sys.Fs } {
+    if wsave_probe_path(from) != WsavePathState.Present {
+        return false
+    }
+    if wsave_try_rename_once(from, to) {
+        return true
+    }
+    let from_st: WsavePathState = wsave_probe_path(from)
+    let to_st: WsavePathState = wsave_probe_path(to)
+    if from_st != WsavePathState.Present || to_st == WsavePathState.IoFailed {
+        return false
+    }
+    if to_st == WsavePathState.Missing {
+        return wsave_try_rename_once(from, to)
+    }
+    let aside: str = "${to}.old"
+    let aside_st: WsavePathState = wsave_probe_path(aside)
+    if aside_st == WsavePathState.IoFailed {
+        return false
+    }
+    if aside_st == WsavePathState.Present && !wsave_remove_stale(aside) {
+        return false
+    }
+    if !wsave_try_rename_once(to, aside) {
+        return false
+    }
+    if wsave_try_rename_once(from, to) {
+        wsave_remove_quiet(aside)
+        return true
+    }
+    if wsave_probe_path(to) == WsavePathState.Missing
+        && wsave_probe_path(aside) == WsavePathState.Present
+    {
+        let _restored: bool = wsave_try_rename_once(aside, to)
+    }
+    false
+}
+
+priv fn wsave_cleanup_temp_if_safe(paths: save.WorldSaveJournalPaths) needs { std.sys.Fs } {
+    if wsave_probe_path(paths.primary) == WsavePathState.Present
+        || wsave_probe_path(paths.backup) == WsavePathState.Present
+    {
+        wsave_remove_quiet(paths.temp)
     }
 }
 
@@ -774,15 +848,36 @@ priv fn wsave_write_temp_durable(path: str, data: [u8]) -> bool needs { std.sys.
     }
 }
 
-priv fn wsave_read_bounded_opt(path: str) -> Vec<u8> needs { std.sys.Fs } {
-    if !wsave_exists(path) {
-        return Vec.new<u8>()
+priv fn wsave_is_oversized_regular(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.kind == std.sys.FileKind.File && st.len > WORLD_SAVE_MAX_BYTES
+    } catch {
+        std.sys.IoError { .. } => false,
     }
+}
+
+priv fn wsave_read_candidate(path: str) -> WsaveReadOutcome needs { std.sys.Fs } {
     try {
         let b: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, WORLD_SAVE_MAX_BYTES)?
-        std.bytes.Bytes.into_vec(move b)
+        WsaveReadOutcome.Data { bytes: std.bytes.Bytes.into_vec(move b) }
     } catch {
-        std.sys.IoError { .. } => Vec.new<u8>(),
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                WsaveReadOutcome.Missing
+            } else if kind == std.sys.IoKind.Invalid && wsave_is_oversized_regular(path) {
+                WsaveReadOutcome.Oversized
+            } else {
+                WsaveReadOutcome.IoFailed
+            }
+        },
+    }
+}
+
+priv fn wsave_read_bounded_opt(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    match wsave_read_candidate(path) {
+        WsaveReadOutcome.Data { bytes } => move bytes,
+        _ => Vec.new<u8>(),
     }
 }
 
@@ -893,20 +988,30 @@ priv fn wsave_encode_and_commit_bucket(
         wsave_remove_quiet(paths.temp)
         return false
     }
-    let had_primary: bool = wsave_exists(paths.primary)
-    if had_primary {
-        if !wsave_rename_replace(paths.primary, paths.backup) {
-            wsave_remove_quiet(paths.temp)
+    let had_primary: bool = match wsave_probe_path(paths.primary) {
+        WsavePathState.IoFailed => {
+            wsave_cleanup_temp_if_safe(paths)
             return false
-        }
+        },
+        WsavePathState.Present => {
+            if !wsave_rename_replace(paths.primary, paths.backup) {
+                wsave_cleanup_temp_if_safe(paths)
+                return false
+            }
+            true
+        },
+        WsavePathState.Missing => false,
     }
     if wsave_rename_replace(paths.temp, paths.primary) {
         true
     } else {
-        if had_primary && wsave_exists(paths.backup) && !wsave_exists(paths.primary) {
+        if had_primary
+            && wsave_probe_path(paths.backup) == WsavePathState.Present
+            && wsave_probe_path(paths.primary) == WsavePathState.Missing
+        {
             let _restored: bool = wsave_rename_replace(paths.backup, paths.primary)
         }
-        wsave_remove_quiet(paths.temp)
+        wsave_cleanup_temp_if_safe(paths)
         false
     }
 }
@@ -1127,7 +1232,7 @@ priv fn wsave_flush_bound_for_transition(mut core: RuntimeCore) -> bool needs { 
         return true
     }
     let prev_dir: str = core.save_blobs.bound_world_dir.clone()
-    if wsave_exists(prev_dir) {
+    if wsave_probe_path(prev_dir) == WsavePathState.Present {
         let wt: i64 = core.world_mirror.world_time
         let wt_u: u64 = if wt > 0i64 {
             wt.to_u64()
@@ -1271,7 +1376,9 @@ priv fn wsave_install_loaded_slot(
 
 /// Loads `mod_id`'s persisted blobs into `slot` from `<world_dir>/data/marrow/<mod_id>.msav`,
 /// preferring the latest valid committed primary `.msav` and falling back to `.msav.bak` only
-/// when the primary is missing, corrupt, or fails verification.
+/// when the primary is missing, oversized, corrupt, or fails verification. A read I/O failure
+/// on the primary never falls back to `.msav.bak`; instead, it marks `world_dir` load-blocked
+/// until a subsequent `rt_load_world_blobs` retry succeeds.
 ///
 /// Flushes pending writes and resets the store when switching away from a different bound
 /// world directory or when `world_dir` is empty, aborting without clearing if any dirty
@@ -1325,11 +1432,12 @@ pub fn rt_load_world_blob_slot(
     {
         core.save_blobs.bound_from_core_cfg = true
     }
-    wsave_load_bound_slot(mut core, paths, slot, mod_id)
+    wsave_load_bound_slot(mut core, norm_target, paths, slot, mod_id)
 }
 
 priv fn wsave_load_bound_slot(
     mut core: RuntimeCore,
+    norm_target: str,
     paths: save.WorldSaveJournalPaths,
     slot: u32,
     mod_id: str,
@@ -1342,17 +1450,50 @@ priv fn wsave_load_bound_slot(
         return WORLD_LOAD_NONE
     }
     let bucket: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
-    let primary: Vec<u8> = wsave_read_bounded_opt(paths.primary)
-    if primary.len() > 0u64 && wsave_try_apply_candidate(primary.view_of(), mod_id, mut bucket) {
-        wsave_install_loaded_slot(mut core.save_blobs, mut core.dirty_saves, idx, mod_id, move bucket)
-        return WORLD_LOAD_PRIMARY
+    let primary_corrupt: bool = false
+    match wsave_read_candidate(paths.primary) {
+        WsaveReadOutcome.IoFailed => {
+            wsave_mark_load_blocked(mut core.save_blobs, norm_target)
+            return WORLD_LOAD_NONE
+        },
+        WsaveReadOutcome.Data { bytes } => {
+            if bytes.len() > 0u64 && wsave_try_apply_candidate(bytes.view_of(), mod_id, mut bucket) {
+                wsave_install_loaded_slot(mut core.save_blobs, mut core.dirty_saves, idx, mod_id, move bucket)
+                return WORLD_LOAD_PRIMARY
+            }
+            primary_corrupt = true
+        },
+        WsaveReadOutcome.Oversized => {
+            primary_corrupt = true
+        },
+        WsaveReadOutcome.Missing => {
+            primary_corrupt = false
+        },
     }
-    let backup: Vec<u8> = wsave_read_bounded_opt(paths.backup)
-    if backup.len() > 0u64 && wsave_try_apply_candidate(backup.view_of(), mod_id, mut bucket) {
-        wsave_install_loaded_slot(mut core.save_blobs, mut core.dirty_saves, idx, mod_id, move bucket)
-        return WORLD_LOAD_BACKUP
+    match wsave_read_candidate(paths.backup) {
+        WsaveReadOutcome.Data { bytes } => {
+            if bytes.len() > 0u64 && wsave_try_apply_candidate(bytes.view_of(), mod_id, mut bucket) {
+                wsave_install_loaded_slot(mut core.save_blobs, mut core.dirty_saves, idx, mod_id, move bucket)
+                return WORLD_LOAD_BACKUP
+            }
+            wsave_mark_load_blocked(mut core.save_blobs, norm_target)
+            WORLD_LOAD_NONE
+        },
+        WsaveReadOutcome.Oversized => {
+            wsave_mark_load_blocked(mut core.save_blobs, norm_target)
+            WORLD_LOAD_NONE
+        },
+        WsaveReadOutcome.IoFailed => {
+            wsave_mark_load_blocked(mut core.save_blobs, norm_target)
+            WORLD_LOAD_NONE
+        },
+        WsaveReadOutcome.Missing => {
+            if primary_corrupt {
+                wsave_mark_load_blocked(mut core.save_blobs, norm_target)
+            }
+            WORLD_LOAD_NONE
+        },
     }
-    WORLD_LOAD_NONE
 }
 
 priv fn wsave_load_discovered_slot(
@@ -1368,7 +1509,7 @@ priv fn wsave_load_discovered_slot(
     let .Some(paths) = save.build_world_save_journal_paths(norm_target, mod_id) else {
         return WORLD_LOAD_NONE
     }
-    wsave_load_bound_slot(mut core, paths, slot, mod_id)
+    wsave_load_bound_slot(mut core, norm_target, paths, slot, mod_id)
 }
 
 priv fn wsave_strip_mod_id(name: str) -> Option<str> {

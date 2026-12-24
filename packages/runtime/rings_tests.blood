@@ -2578,6 +2578,542 @@ test "msav partial or empty reload keeps world blocked until every mod loads" {
     }
 }
 
+priv const WSAVE_REN_PASS: u8 = 0u8
+priv const WSAVE_REN_FAIL: u8 = 1u8
+priv const WSAVE_REN_LOST_REPLY: u8 = 2u8
+
+priv struct WsaveFaultFsState {
+    pub fail_read_path: str
+    pub fail_read_kind: std.sys.IoKind
+    pub fail_read_active: bool
+    pub oversized_path: str
+    pub oversized_active: bool
+    pub count_read_path: str
+    pub count_read_hits: u32
+    pub fail_exists_path: str
+    pub fail_exists_active: bool
+    pub fail_rename_from: str
+    pub fail_rename_to: str
+    pub fail_rename_kind: std.sys.IoKind
+    pub fail_rename_active: bool
+    pub lost_reply_from: str
+    pub lost_reply_to: str
+    pub lost_reply_kind: std.sys.IoKind
+    pub lost_reply_active: bool
+    pub refuse_overwrite: bool
+    pub rename_aside_seen: bool
+}
+
+priv fn wsave_fault_fs_new() -> std.sync.Shared<std.sync.Mutex<WsaveFaultFsState>> {
+    std.sync.Shared.new_mutex<WsaveFaultFsState>(WsaveFaultFsState {
+        fail_read_path: "",
+        fail_read_kind: std.sys.IoKind.Denied,
+        fail_read_active: false,
+        oversized_path: "",
+        oversized_active: false,
+        count_read_path: "",
+        count_read_hits: 0u32,
+        fail_exists_path: "",
+        fail_exists_active: false,
+        fail_rename_from: "",
+        fail_rename_to: "",
+        fail_rename_kind: std.sys.IoKind.Denied,
+        fail_rename_active: false,
+        lost_reply_from: "",
+        lost_reply_to: "",
+        lost_reply_kind: std.sys.IoKind.Other { code: 5i32 },
+        lost_reply_active: false,
+        refuse_overwrite: false,
+        rename_aside_seen: false,
+    })
+}
+
+priv fn wsave_fault_fs_clear(st: std.sync.Shared<std.sync.Mutex<WsaveFaultFsState>>) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.fail_read_path = ""
+        s.fail_read_active = false
+        s.oversized_path = ""
+        s.oversized_active = false
+        s.count_read_path = ""
+        s.count_read_hits = 0u32
+        s.fail_exists_path = ""
+        s.fail_exists_active = false
+        s.fail_rename_from = ""
+        s.fail_rename_to = ""
+        s.fail_rename_active = false
+        s.lost_reply_from = ""
+        s.lost_reply_to = ""
+        s.lost_reply_active = false
+        s.refuse_overwrite = false
+        s.rename_aside_seen = false
+    }
+}
+
+priv fn wsave_fault_check_read(
+    st: std.sync.Shared<std.sync.Mutex<WsaveFaultFsState>>,
+    path: str,
+) -> Option<std.sys.IoKind> {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        if s.count_read_path.len() > 0u64 && s.count_read_path == path {
+            s.count_read_hits += 1u32
+        }
+        if s.oversized_active && s.oversized_path == path {
+            .Some(std.sys.IoKind.Invalid)
+        } else if s.fail_read_active && s.fail_read_path == path {
+            .Some(s.fail_read_kind)
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn wsave_fault_is_oversized(
+    st: std.sync.Shared<std.sync.Mutex<WsaveFaultFsState>>,
+    path: str,
+) -> bool {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.oversized_active && s.oversized_path == path
+    }
+}
+
+priv fn wsave_fault_fail_exists(
+    st: std.sync.Shared<std.sync.Mutex<WsaveFaultFsState>>,
+    path: str,
+) -> bool {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.fail_exists_active && s.fail_exists_path == path
+    }
+}
+
+priv fn wsave_fault_rename_plan(
+    st: std.sync.Shared<std.sync.Mutex<WsaveFaultFsState>>,
+    from: str,
+    to: str,
+) -> (u8, std.sys.IoKind, bool) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        if to.ends_with(".old") || from.ends_with(".old") {
+            s.rename_aside_seen = true
+        }
+        let refuse: bool = s.refuse_overwrite
+        let fail_match: bool = s.fail_rename_active
+            && (s.fail_rename_from.len() == 0u64 || s.fail_rename_from == from)
+            && (s.fail_rename_to.len() == 0u64 || s.fail_rename_to == to)
+        if fail_match {
+            (WSAVE_REN_FAIL, s.fail_rename_kind, refuse)
+        } else if s.lost_reply_active
+            && (s.lost_reply_from.len() == 0u64 || s.lost_reply_from == from)
+            && (s.lost_reply_to.len() == 0u64 || s.lost_reply_to == to)
+        {
+            (WSAVE_REN_LOST_REPLY, s.lost_reply_kind, refuse)
+        } else {
+            (WSAVE_REN_PASS, std.sys.IoKind.Denied, refuse)
+        }
+    }
+}
+
+priv layer WsaveFaultFs(
+    st: std.sync.Shared<std.sync.Mutex<WsaveFaultFsState>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if wsave_fault_check_read(st, path) is .Some(k) {
+            fail std.sys.IoError { kind: k, path: path.clone() }
+        }
+        std.sys.Fs.read(path)?
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if wsave_fault_check_read(st, path) is .Some(k) {
+            fail std.sys.IoError { kind: k, path: path.clone() }
+        }
+        std.sys.Fs.read_into(path, mut into)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let info: std.sys.Stat = std.sys.Fs.stat(path)?
+        if wsave_fault_is_oversized(st, path) {
+            info.kind = std.sys.FileKind.File
+            info.len = WORLD_SAVE_MAX_BYTES + 1u64
+        }
+        info
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let (mode, kind, refuse) = wsave_fault_rename_plan(st, from, to)
+        if mode == WSAVE_REN_FAIL {
+            fail std.sys.IoError { kind: kind, path: from.clone() }
+        }
+        if refuse && std.sys.Fs.exists(to)? {
+            fail std.sys.IoError { kind: std.sys.IoKind.Exists, path: to.clone() }
+        }
+        std.sys.Fs.rename(from, to)?
+        if mode == WSAVE_REN_LOST_REPLY {
+            fail std.sys.IoError { kind: kind, path: from.clone() }
+        }
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        if wsave_fault_fail_exists(st, path) {
+            fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: path.clone() }
+        }
+        std.sys.Fs.exists(path)?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if wsave_fault_check_read(st, path) is .Some(k) {
+            fail std.sys.IoError { kind: k, path: path.clone() }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let disp: str = path.display_safe()
+        if wsave_fault_check_read(st, disp) is .Some(k) {
+            fail std.sys.IoError { kind: k, path: move disp }
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        let disp: str = path.display_safe()
+        if wsave_fault_check_read(st, disp) is .Some(k) {
+            fail std.sys.IoError { kind: k, path: move disp }
+        }
+        std.sys.Fs.read_into_os(path, mut into)?
+    }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(from, to)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+test "msav read io failure blocks world without falling back to older backup" {
+    let ffs: std.sync.Shared<std.sync.Mutex<WsaveFaultFsState>> = wsave_fault_fs_new()
+    defer std.sync.Shared.release_mutex(move ffs)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let wdir: str = rt_test_temp_dir("msav_io_fail_load")
+        defer lt_rm_tree_quiet(wdir)
+        let buf: [u8; 64] = [0u8; 64]
+
+        // Seed v1 (backup) and v2 (primary).
+        let seed: RuntimeCore = RuntimeCore.new()
+        assert rt_save_blob_put(mut seed, 0u32, "enderio", 1u64, "v1-older-backup")
+        assert rt_save_world_blobs(mut seed, wdir, 100u64) == 1u32
+        assert rt_save_blob_put(mut seed, 0u32, "enderio", 1u64, "v2-newer-primary")
+        assert rt_save_world_blobs(mut seed, wdir, 200u64) == 1u32
+
+        let .Some(paths) = save.build_world_save_journal_paths(wdir, "enderio") else {
+            assert false
+            return
+        }
+        let orig_primary: Vec<u8> = std.sys.Fs.read(paths.primary)?
+        let orig_backup: Vec<u8> = std.sys.Fs.read(paths.backup)?
+
+        // 1. Transient Denied on primary via rt_load_world_blobs and rt_load_world_blob_slot.
+        std.sync.Shared.with_mutex(ffs) { mut s =>
+            s.fail_read_path = paths.primary.clone()
+            s.fail_read_kind = std.sys.IoKind.Denied
+            s.fail_read_active = true
+            s.count_read_path = paths.backup.clone()
+            s.count_read_hits = 0u32
+        }
+        provide { WsaveFaultFs(ffs) } {
+            let bulk: RuntimeCore = RuntimeCore.new()
+            bulk.world_dir = wdir.clone()
+            assert rt_load_world_blobs(mut bulk, wdir) == 0u32
+            assert rt_save_world_load_blocked(bulk, wdir)
+            assert rt_save_blob_get(bulk, 0u32, 1u64, mut buf) == -1i64
+            assert !rt_save_blob_put(mut bulk, 0u32, "enderio", 1u64, "must-not-erase-v2")
+            assert rt_save_world_blobs(mut bulk, wdir, 300u64) == 0u32
+
+            let direct: RuntimeCore = RuntimeCore.new()
+            direct.world_dir = wdir.clone()
+            assert rt_load_world_blob_slot(mut direct, wdir, 0u32, "enderio") == WORLD_LOAD_NONE
+            assert rt_save_world_load_blocked(direct, wdir)
+            assert rt_save_blob_get(direct, 0u32, 1u64, mut buf) == -1i64
+            assert !rt_save_blob_put(mut direct, 0u32, "enderio", 1u64, "must-not-erase-v2")
+            assert rt_save_world_blobs(mut direct, wdir, 301u64) == 0u32
+
+            let bak_hits: u32 = std.sync.Shared.with_mutex(ffs) { mut s => s.count_read_hits }
+            assert bak_hits == 0u32
+
+            // Clear fault and verify retry loads v2 from primary and unblocks.
+            wsave_fault_fs_clear(ffs)
+            assert rt_load_world_blobs(mut bulk, wdir) == 1u32
+            assert !rt_save_world_load_blocked(bulk, wdir)
+            assert rt_save_blob_get(bulk, 0u32, 1u64, mut buf) == 16i64
+            assert bytes_to_str(buf[0u64..16u64]) == "v2-newer-primary"
+
+            assert rt_load_world_blobs(mut direct, wdir) == 1u32
+            assert !rt_save_world_load_blocked(direct, wdir)
+            assert rt_save_blob_get(direct, 0u32, 1u64, mut buf) == 16i64
+            assert bytes_to_str(buf[0u64..16u64]) == "v2-newer-primary"
+        }
+        assert std.bytes.eq(std.sys.Fs.read(paths.primary)?.view_of(), orig_primary.view_of())
+        assert std.bytes.eq(std.sys.Fs.read(paths.backup)?.view_of(), orig_backup.view_of())
+
+        // 2. Transient Other and non-oversized Invalid on primary also block without reading backup.
+        std.sync.Shared.with_mutex(ffs) { mut s =>
+            s.fail_read_path = paths.primary.clone()
+            s.fail_read_kind = std.sys.IoKind.Other { code: 5i32 }
+            s.fail_read_active = true
+            s.count_read_path = paths.backup.clone()
+            s.count_read_hits = 0u32
+        }
+        provide { WsaveFaultFs(ffs) } {
+            let c_other: RuntimeCore = RuntimeCore.new()
+            assert rt_load_world_blob_slot(mut c_other, wdir, 0u32, "enderio") == WORLD_LOAD_NONE
+            assert rt_save_world_load_blocked(c_other, wdir)
+
+            std.sync.Shared.with_mutex(ffs) { mut s =>
+                s.fail_read_kind = std.sys.IoKind.Invalid
+            }
+            let c_inv: RuntimeCore = RuntimeCore.new()
+            assert rt_load_world_blob_slot(mut c_inv, wdir, 0u32, "enderio") == WORLD_LOAD_NONE
+            assert rt_save_world_load_blocked(c_inv, wdir)
+
+            let bak_hits: u32 = std.sync.Shared.with_mutex(ffs) { mut s => s.count_read_hits }
+            assert bak_hits == 0u32
+        }
+        wsave_fault_fs_clear(ffs)
+
+        // 3. Oversized regular primary falls back to valid backup without blocking.
+        std.sync.Shared.with_mutex(ffs) { mut s =>
+            s.oversized_path = paths.primary.clone()
+            s.oversized_active = true
+        }
+        provide { WsaveFaultFs(ffs) } {
+            let c_ov: RuntimeCore = RuntimeCore.new()
+            assert rt_load_world_blob_slot(mut c_ov, wdir, 0u32, "enderio") == WORLD_LOAD_BACKUP
+            assert !rt_save_world_load_blocked(c_ov, wdir)
+            assert rt_save_blob_get(c_ov, 0u32, 1u64, mut buf) == 15i64
+            assert bytes_to_str(buf[0u64..15u64]) == "v1-older-backup"
+        }
+        wsave_fault_fs_clear(ffs)
+
+        // 4. 0-byte and bad-payload primary still recover valid backup.
+        std.sys.Fs.write_atomic(paths.primary, "")?
+        let c_zero: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blob_slot(mut c_zero, wdir, 0u32, "enderio") == WORLD_LOAD_BACKUP
+        assert !rt_save_world_load_blocked(c_zero, wdir)
+        assert rt_save_blob_get(c_zero, 0u32, 1u64, mut buf) == 15i64
+        assert bytes_to_str(buf[0u64..15u64]) == "v1-older-backup"
+
+        std.sys.Fs.write_atomic(paths.primary, "corrupt-bytes")?
+        let c_bad: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blob_slot(mut c_bad, wdir, 0u32, "enderio") == WORLD_LOAD_BACKUP
+        assert !rt_save_world_load_blocked(c_bad, wdir)
+
+        // 5. Missing primary with transient IoError on backup marks world blocked.
+        std.sys.Fs.remove(paths.primary)?
+        std.sync.Shared.with_mutex(ffs) { mut s =>
+            s.fail_read_path = paths.backup.clone()
+            s.fail_read_kind = std.sys.IoKind.Denied
+            s.fail_read_active = true
+        }
+        provide { WsaveFaultFs(ffs) } {
+            let c_bak_io: RuntimeCore = RuntimeCore.new()
+            assert rt_load_world_blob_slot(mut c_bak_io, wdir, 0u32, "enderio") == WORLD_LOAD_NONE
+            assert rt_save_world_load_blocked(c_bak_io, wdir)
+
+            wsave_fault_fs_clear(ffs)
+            assert rt_load_world_blobs(mut c_bak_io, wdir) == 1u32
+            assert !rt_save_world_load_blocked(c_bak_io, wdir)
+            assert rt_save_blob_get(c_bak_io, 0u32, 1u64, mut buf) == 15i64
+            assert bytes_to_str(buf[0u64..15u64]) == "v1-older-backup"
+        }
+
+        // 6. Fresh world where both primary and backup are missing does not block.
+        let empty_dir: str = rt_test_temp_dir("msav_io_fail_empty")
+        defer lt_rm_tree_quiet(empty_dir)
+        let c_empty: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blob_slot(mut c_empty, empty_dir, 0u32, "enderio") == WORLD_LOAD_NONE
+        assert !rt_save_world_load_blocked(c_empty, empty_dir)
+    }
+}
+
+test "msav rename replace preserves primary backup and temp across faults" {
+    let ffs: std.sync.Shared<std.sync.Mutex<WsaveFaultFsState>> = wsave_fault_fs_new()
+    defer std.sync.Shared.release_mutex(move ffs)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let wdir: str = rt_test_temp_dir("msav_rename_faults")
+        defer lt_rm_tree_quiet(wdir)
+        let buf: [u8; 64] = [0u8; 64]
+        let .Some(paths) = save.build_world_save_journal_paths(wdir, "enderio") else {
+            assert false
+            return
+        }
+
+        // 1. First-save rename(temp, primary) failure keeps .msav.tmp with valid save bytes.
+        std.sync.Shared.with_mutex(ffs) { mut s =>
+            s.fail_rename_from = paths.temp.clone()
+            s.fail_rename_to = paths.primary.clone()
+            s.fail_rename_kind = std.sys.IoKind.Denied
+            s.fail_rename_active = true
+        }
+        let writer: RuntimeCore = RuntimeCore.new()
+        assert rt_save_blob_put(mut writer, 0u32, "enderio", 1u64, "v1-first-save")
+        provide { WsaveFaultFs(ffs) } {
+            assert rt_save_world_blobs(mut writer, wdir, 10u64) == 0u32
+        }
+        assert save.DirtySaveTracker.is_dirty(writer.dirty_saves, 0u64)
+        assert !rt_test_path_exists(paths.primary)
+        assert !rt_test_path_exists(paths.backup)
+        assert rt_test_path_exists(paths.temp)
+        let tmp_raw: Vec<u8> = std.sys.Fs.read(paths.temp)?
+        let tmp_bucket: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
+        assert wsave_try_apply_candidate(tmp_raw.view_of(), "enderio", mut tmp_bucket)
+        wsave_fault_fs_clear(ffs)
+
+        // Commit v1 (primary) then v2 (primary=v2, backup=v1).
+        assert rt_save_world_blobs(mut writer, wdir, 20u64) == 1u32
+        assert rt_save_blob_put(mut writer, 0u32, "enderio", 1u64, "v2-second-save")
+        assert rt_save_world_blobs(mut writer, wdir, 30u64) == 1u32
+        let v1_bytes: Vec<u8> = std.sys.Fs.read(paths.backup)?
+        let v2_bytes: Vec<u8> = std.sys.Fs.read(paths.primary)?
+
+        // 2. Permanent Denied on rename(primary, backup) preserves both files and stays dirty.
+        std.sync.Shared.with_mutex(ffs) { mut s =>
+            s.fail_rename_from = paths.primary.clone()
+            s.fail_rename_to = paths.backup.clone()
+            s.fail_rename_kind = std.sys.IoKind.Denied
+            s.fail_rename_active = true
+        }
+        assert rt_save_blob_put(mut writer, 0u32, "enderio", 1u64, "v3-blocked")
+        provide { WsaveFaultFs(ffs) } {
+            assert rt_save_world_blobs(mut writer, wdir, 40u64) == 0u32
+        }
+        assert save.DirtySaveTracker.is_dirty(writer.dirty_saves, 0u64)
+        assert std.bytes.eq(std.sys.Fs.read(paths.primary)?.view_of(), v2_bytes.view_of())
+        assert std.bytes.eq(std.sys.Fs.read(paths.backup)?.view_of(), v1_bytes.view_of())
+        assert !rt_test_path_exists("${paths.backup}.old")
+        wsave_fault_fs_clear(ffs)
+
+        // 3. Denied on exists(primary) preserves both files and stays dirty.
+        std.sync.Shared.with_mutex(ffs) { mut s =>
+            s.fail_exists_path = paths.primary.clone()
+            s.fail_exists_active = true
+        }
+        provide { WsaveFaultFs(ffs) } {
+            assert rt_save_world_blobs(mut writer, wdir, 45u64) == 0u32
+        }
+        assert save.DirtySaveTracker.is_dirty(writer.dirty_saves, 0u64)
+        assert std.bytes.eq(std.sys.Fs.read(paths.primary)?.view_of(), v2_bytes.view_of())
+        assert std.bytes.eq(std.sys.Fs.read(paths.backup)?.view_of(), v1_bytes.view_of())
+        wsave_fault_fs_clear(ffs)
+
+        // 4. Lost-reply on primary -> backup commits v3 cleanly without deleting either file.
+        std.sync.Shared.with_mutex(ffs) { mut s =>
+            s.lost_reply_from = paths.primary.clone()
+            s.lost_reply_to = paths.backup.clone()
+            s.lost_reply_kind = std.sys.IoKind.Other { code: 5i32 }
+            s.lost_reply_active = true
+        }
+        assert rt_save_blob_put(mut writer, 0u32, "enderio", 1u64, "v3-lost-pb")
+        provide { WsaveFaultFs(ffs) } {
+            assert rt_save_world_blobs(mut writer, wdir, 50u64) == 1u32
+        }
+        assert !save.DirtySaveTracker.any_dirty(writer.dirty_saves)
+        assert std.bytes.eq(std.sys.Fs.read(paths.backup)?.view_of(), v2_bytes.view_of())
+        let chk3: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blob_slot(mut chk3, wdir, 0u32, "enderio") == WORLD_LOAD_PRIMARY
+        assert rt_save_blob_get(chk3, 0u32, 1u64, mut buf) == 10i64
+        assert bytes_to_str(buf[0u64..10u64]) == "v3-lost-pb"
+        let v3_bytes: Vec<u8> = std.sys.Fs.read(paths.primary)?
+        wsave_fault_fs_clear(ffs)
+
+        // 5. Lost-reply on temp -> primary commits v4 cleanly.
+        std.sync.Shared.with_mutex(ffs) { mut s =>
+            s.lost_reply_from = paths.temp.clone()
+            s.lost_reply_to = paths.primary.clone()
+            s.lost_reply_kind = std.sys.IoKind.TimedOut
+            s.lost_reply_active = true
+        }
+        assert rt_save_blob_put(mut writer, 0u32, "enderio", 1u64, "v4-lost-tp")
+        provide { WsaveFaultFs(ffs) } {
+            assert rt_save_world_blobs(mut writer, wdir, 60u64) == 1u32
+        }
+        assert !save.DirtySaveTracker.any_dirty(writer.dirty_saves)
+        assert std.bytes.eq(std.sys.Fs.read(paths.backup)?.view_of(), v3_bytes.view_of())
+        let chk4: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blob_slot(mut chk4, wdir, 0u32, "enderio") == WORLD_LOAD_PRIMARY
+        assert rt_save_blob_get(chk4, 0u32, 1u64, mut buf) == 10i64
+        assert bytes_to_str(buf[0u64..10u64]) == "v4-lost-tp"
+        let v4_bytes: Vec<u8> = std.sys.Fs.read(paths.primary)?
+        wsave_fault_fs_clear(ffs)
+
+        // 6. Target-exists rename refusal uses .old move-aside and removes .old on success.
+        std.sync.Shared.with_mutex(ffs) { mut s =>
+            s.refuse_overwrite = true
+            s.rename_aside_seen = false
+        }
+        assert rt_save_blob_put(mut writer, 0u32, "enderio", 1u64, "v5-move-aside")
+        provide { WsaveFaultFs(ffs) } {
+            assert rt_save_world_blobs(mut writer, wdir, 70u64) == 1u32
+        }
+        let saw_aside: bool = std.sync.Shared.with_mutex(ffs) { mut s => s.rename_aside_seen }
+        assert saw_aside
+        assert !rt_test_path_exists("${paths.backup}.old")
+        assert !rt_test_path_exists("${paths.primary}.old")
+        assert std.bytes.eq(std.sys.Fs.read(paths.backup)?.view_of(), v4_bytes.view_of())
+        let chk5: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blob_slot(mut chk5, wdir, 0u32, "enderio") == WORLD_LOAD_PRIMARY
+        assert rt_save_blob_get(chk5, 0u32, 1u64, mut buf) == 13i64
+        assert bytes_to_str(buf[0u64..13u64]) == "v5-move-aside"
+        wsave_fault_fs_clear(ffs)
+
+        // 7. Move-aside restores to.old -> to when from -> to fails.
+        let src: str = path_join(wdir, "src.bin")
+        let dst: str = path_join(wdir, "dst.bin")
+        let aside: str = "${dst}.old"
+        std.sys.Fs.write_atomic(src, "new-src")?
+        std.sys.Fs.write_atomic(dst, "keep-dst")?
+        std.sync.Shared.with_mutex(ffs) { mut s =>
+            s.refuse_overwrite = true
+            s.fail_rename_from = src.clone()
+            s.fail_rename_to = dst.clone()
+            s.fail_rename_kind = std.sys.IoKind.Denied
+            s.fail_rename_active = true
+            s.rename_aside_seen = false
+        }
+        provide { WsaveFaultFs(ffs) } {
+            assert !wsave_rename_replace(src, dst)
+        }
+        assert std.sync.Shared.with_mutex(ffs) { mut s => s.rename_aside_seen }
+        assert !rt_test_path_exists(aside)
+        assert bytes_to_str(std.sys.Fs.read(dst)?.view_of()) == "keep-dst"
+        assert bytes_to_str(std.sys.Fs.read(src)?.view_of()) == "new-src"
+        wsave_fault_fs_clear(ffs)
+
+        // 8. Missing from with existing to returns false and leaves to untouched.
+        let missing_src: str = path_join(wdir, "missing.bin")
+        assert !wsave_rename_replace(missing_src, dst)
+        assert bytes_to_str(std.sys.Fs.read(dst)?.view_of()) == "keep-dst"
+    }
+}
+
 priv fn rgt_build_cube_pack() -> Vec<u8> {
     let state_count: u32 = 4u32
     let total: u64 = 32u64 + state_count.to_u64() * 16u64
