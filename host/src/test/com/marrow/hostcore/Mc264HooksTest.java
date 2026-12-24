@@ -1441,6 +1441,10 @@ public final class Mc264HooksTest {
         Set<String> v32Cleared = new java.util.HashSet<>();
         boolean pipeRegGuarded = false;
         boolean pipeDestroyGuarded = false;
+        boolean reservedCallsV32 = false;
+        Set<Long> reservedConsts = new java.util.HashSet<>();
+        boolean vfxGuardedBeforeCompile = false;
+        boolean postGuardedBeforeCompile = false;
         for (java.lang.classfile.MethodModel mm : bm.methods()) {
             if (mm.code().isEmpty()) {
                 continue;
@@ -1481,15 +1485,45 @@ public final class Mc264HooksTest {
                         lastField = null;
                     }
                 }
+            } else if ("isReservedBuiltinPipeline".equals(mname)) {
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.ConstantInstruction ci
+                        && ci.constantValue() instanceof Long lv) {
+                        reservedConsts.add(lv);
+                    } else if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                        && owner.equals(ii.owner().asInternalName())
+                        && "isBuiltinV32Pipeline".equals(ii.name().stringValue())) {
+                        reservedCallsV32 = true;
+                    }
+                }
             } else if ("registerPipeline".equals(mname) || "destroyPipeline".equals(mname)) {
                 for (java.lang.classfile.CodeElement ce : mm.code().get()) {
                     if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii
                         && owner.equals(ii.owner().asInternalName())
-                        && "isBuiltinV32Pipeline".equals(ii.name().stringValue())) {
+                        && "isReservedBuiltinPipeline".equals(ii.name().stringValue())) {
                         if ("registerPipeline".equals(mname)) {
                             pipeRegGuarded = true;
                         } else {
                             pipeDestroyGuarded = true;
+                        }
+                    }
+                }
+            } else if ("drainResourceCommands".equals(mname)) {
+                int guardsSinceCompile = 0;
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                        String iname = ii.name().stringValue();
+                        String iowner = ii.owner().asInternalName();
+                        if (owner.equals(iowner) && "isReservedBuiltinPipeline".equals(iname)) {
+                            guardsSinceCompile++;
+                        } else if ("com/marrow/mc264/RenderpearlBuiltinPipelines".equals(iowner)) {
+                            if ("compileCustomVfx".equals(iname)) {
+                                vfxGuardedBeforeCompile = guardsSinceCompile > 0;
+                                guardsSinceCompile = 0;
+                            } else if ("compilePostPass".equals(iname)) {
+                                postGuardedBeforeCompile = guardsSinceCompile > 0;
+                                guardsSinceCompile = 0;
+                            }
                         }
                     }
                 }
@@ -1502,7 +1536,124 @@ public final class Mc264HooksTest {
             "pipeline(0x4000_000A) -> pipeV32Translucent");
         check(v32Closed.equals(v32PipeFields), "closeBuiltinPipelines() closes all 3 V32 pipelines: " + v32Closed);
         check(v32Cleared.equals(v32PipeFields), "closeBuiltinPipelines() clears all 3 V32 pipelines: " + v32Cleared);
-        check(pipeRegGuarded && pipeDestroyGuarded, "registerPipeline and destroyPipeline guard built-in V32 pipelines");
+        check(reservedCallsV32 && reservedConsts.containsAll(Set.of(16L, 0x4000_0001L, 0x4000_0005L)),
+            "isReservedBuiltinPipeline checks FIRST_USER_HANDLE, V32, UI48, and LOOK_GRADE: " + reservedConsts);
+        check(pipeRegGuarded && pipeDestroyGuarded, "registerPipeline and destroyPipeline guard reserved built-in pipelines");
+        check(vfxGuardedBeforeCompile && postGuardedBeforeCompile,
+            "drainResourceCommands checks isReservedBuiltinPipeline before compileCustomVfx and compilePostPass");
+
+        Path bakerClass = bridgeClass.resolveSibling("RenderpearlItemIconBaker.class");
+        check(Files.isRegularFile(bakerClass), "RenderpearlItemIconBaker.class compiled alongside bridge");
+        ClassModel icm = ClassFile.of().parse(Files.readAllBytes(bakerClass));
+        Integer maxSlots = null;
+        Integer maxBakes = null;
+        boolean usesPendingBakeQueue = false;
+        boolean usesUnboundedClq = false;
+        for (FieldModel fm : icm.fields()) {
+            String fn = fm.fieldName().stringValue();
+            String desc = fm.fieldTypeSymbol().descriptorString();
+            if ("pending".equals(fn) && "Lcom/marrow/hostcore/PendingBakeQueue;".equals(desc)) {
+                usesPendingBakeQueue = true;
+            }
+            if (desc.contains("ConcurrentLinkedQueue")) {
+                usesUnboundedClq = true;
+            }
+            ConstantValueAttribute cv = fm.findAttribute(Attributes.constantValue()).orElse(null);
+            if (cv != null && cv.constant().constantValue() instanceof Integer iv) {
+                if ("MAX_SLOTS".equals(fn)) maxSlots = iv;
+                if ("MAX_BAKES_PER_FRAME".equals(fn)) maxBakes = iv;
+            }
+        }
+        check(Integer.valueOf(4096).equals(maxSlots), "RenderpearlItemIconBaker.MAX_SLOTS == 4096 (got " + maxSlots + ")");
+        check(Integer.valueOf(64).equals(maxBakes), "RenderpearlItemIconBaker.MAX_BAKES_PER_FRAME == 64 (got " + maxBakes + ")");
+        check(usesPendingBakeQueue && !usesUnboundedClq, "RenderpearlItemIconBaker uses bounded PendingBakeQueue");
+    }
+
+    private static void testPendingBakeQueue() throws Exception {
+        expectIae(() -> new PendingBakeQueue(0), "PendingBakeQueue(0)");
+        expectIae(() -> new PendingBakeQueue(-4), "PendingBakeQueue(-4)");
+
+        PendingBakeQueue q = new PendingBakeQueue(4096);
+        check(q.maxSlots() == 4096 && q.isEmpty() && q.size() == 0 && q.poll() == null,
+            "fresh PendingBakeQueue is empty");
+
+        // Reject out-of-range slots and zero item keys.
+        check(!q.enqueue(-1, 10L), "reject negative slot");
+        check(!q.enqueue(4096, 10L), "reject slot == maxSlots");
+        check(!q.enqueue(Integer.MAX_VALUE, 10L), "reject slot == MAX_VALUE");
+        check(!q.enqueue(0, 0L), "reject zero itemKey");
+        check(q.isEmpty() && q.size() == 0, "rejected enqueues leave queue empty");
+
+        // Coalescing replaces stale itemKey in place while preserving FIFO order.
+        check(q.enqueue(5, 0xA1L), "enqueue slot 5");
+        check(q.enqueue(2, 0xB1L), "enqueue slot 2");
+        check(q.enqueue(9, 0xC1L), "enqueue slot 9");
+        check(q.enqueue(5, 0xA2L), "coalesce slot 5");
+        check(q.enqueue(2, 0xB2L), "coalesce slot 2");
+        check(q.size() == 3 && !q.isEmpty(), "coalesced queue keeps 3 distinct slots");
+
+        check(new PendingBakeQueue.BakeReq(5, 0xA2L).equals(q.poll()), "slot 5 stays first with latest key");
+        // Re-enqueueing a polled slot appends it to the tail.
+        check(q.enqueue(5, 0xA3L), "re-enqueue polled slot 5");
+        check(new PendingBakeQueue.BakeReq(2, 0xB2L).equals(q.poll()), "slot 2 second with latest key");
+        check(new PendingBakeQueue.BakeReq(9, 0xC1L).equals(q.poll()), "slot 9 third");
+        check(new PendingBakeQueue.BakeReq(5, 0xA3L).equals(q.poll()), "re-enqueued slot 5 at tail");
+        check(q.isEmpty() && q.poll() == null, "queue drained");
+
+        // Rapid scrolling across 20,000 requests stays strictly bounded at 4,096 and retains latest key per slot.
+        long[] expected = new long[4096];
+        for (int i = 0; i < 20_000; i++) {
+            int slot = i & 4095;
+            long key = 0x1_0000L + i;
+            expected[slot] = key;
+            if (!q.enqueue(slot, key)) {
+                throw new AssertionError("scroll enqueue rejected at " + i);
+            }
+            if (q.size() > 4096) {
+                throw new AssertionError("PendingBakeQueue exceeded cap: " + q.size());
+            }
+        }
+        check(q.size() == 4096, "20,000 wrapping enqueues coalesce to exactly 4,096");
+        for (int s = 0; s < 4096; s++) {
+            PendingBakeQueue.BakeReq req = q.poll();
+            if (req == null || req.slot() != s || req.itemKey() != expected[s]) {
+                throw new AssertionError("unexpected poll at " + s + ": " + req + " want key=" + expected[s]);
+            }
+        }
+        check(q.isEmpty() && q.size() == 0, "all 4,096 coalesced entries drained in FIFO order");
+
+        // clear() resets entries and volatile size.
+        check(q.enqueue(1, 7L) && q.enqueue(4095, 8L), "enqueue before clear");
+        q.clear();
+        check(q.isEmpty() && q.size() == 0 && q.poll() == null, "clear empties queue");
+
+        // Concurrent producer/consumer preserves cap and terminates cleanly with no corrupt entries.
+        PendingBakeQueue cq = new PendingBakeQueue(64);
+        java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicInteger maxSeen = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicInteger bad = new java.util.concurrent.atomic.AtomicInteger(0);
+        Thread producer = new Thread(() -> {
+            for (int i = 1; i <= 10_000; i++) {
+                cq.enqueue(i & 63, i);
+                maxSeen.accumulateAndGet(cq.size(), Math::max);
+            }
+            done.set(true);
+        });
+        Thread consumer = new Thread(() -> {
+            while (!done.get() || !cq.isEmpty()) {
+                PendingBakeQueue.BakeReq r = cq.poll();
+                if (r != null && (r.slot() < 0 || r.slot() >= 64 || r.itemKey() == 0L)) {
+                    bad.incrementAndGet();
+                }
+            }
+        });
+        producer.start();
+        consumer.start();
+        producer.join(10_000L);
+        consumer.join(10_000L);
+        check(!producer.isAlive() && !consumer.isAlive(), "concurrent PendingBakeQueue threads finished");
+        check(maxSeen.get() <= 64 && bad.get() == 0 && cq.isEmpty(),
+            "concurrent PendingBakeQueue stayed bounded (maxSeen=" + maxSeen.get() + ", bad=" + bad.get() + ")");
     }
 
     private static void testMc264AdapterRegistrationContract(Path adapterClass, ClassModel am) throws Exception {
@@ -3612,6 +3763,7 @@ public final class Mc264HooksTest {
             testMc264AdapterRegistrationContract(adapterClass, am);
             testRenderpearlWorldBridgeSamplers(adapterClass.resolveSibling("RenderpearlWorldBridge.class"));
         }
+        testPendingBakeQueue();
         testHostWiringMatchesSchema(adapterClass);
         int sdlVerified = testHeadlessSdl3RealJar(jarPath);
         System.out.println("[Mc264HooksTest] PASS (" + checks + " checks, real264ClassesVerified=" + verified + ", realSdlClassesVerified=" + sdlVerified + ")");

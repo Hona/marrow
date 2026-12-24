@@ -642,7 +642,7 @@ pub struct HostBridge {
     pub mrhi_ui_font_is_unicode: bool
     /// `true` once the `4096x4096` (`2x2` of `2048x2048`) `MRHI_HANDLE_TEX_UI_SPRITE` mega-atlas has been created.
     pub mrhi_ui_sprite_created: bool
-    /// Next rotating `0..4095` slot index assigned for host-baked `RES_BAKE_ITEM_ICON` requests.
+    /// Fast-path bump cursor (`0..=4096`) for free host-baked `RES_BAKE_ITEM_ICON` slots before LRU eviction.
     pub mrhi_ui_icon_next_slot: u32
     /// Reusable scratch buffer for `MRHI` v1 frame/UI stream encoding (lazily allocated once; 1 MiB with arena, 60 KiB inline).
     pub mrhi_scratch: Vec<u8>

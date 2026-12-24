@@ -731,6 +731,8 @@ pub struct UiContext {
     priv icon_uv_slot_owner: Map<u16, u64>
     priv icon_uv_slot_gen: Map<u16, u64>
     priv icon_uv_slot_keys: Map<u16, Vec<u64>>
+    priv icon_uv_slot_last_used: Vec<u64>
+    priv icon_uv_frame: u64
     priv has_item_draws: bool
     priv item_icon_mutation_seq: u64
     /// Deduplicated `item_key` cache misses queued this frame for icon baking.
@@ -991,6 +993,8 @@ pub fn UiContext.new() -> UiContext {
         icon_uv_slot_owner: Map.new<u16, u64>()
         icon_uv_slot_gen: Map.new<u16, u64>()
         icon_uv_slot_keys: Map.new<u16, Vec<u64>>()
+        icon_uv_slot_last_used: Vec.new<u64>()
+        icon_uv_frame: 1u64
         has_item_draws: false
         item_icon_mutation_seq: 0u64
         missing_icons: Vec.new<u64>()
@@ -1169,6 +1173,26 @@ priv fn clear_icon_uv_slot_tracking(mut ctx: UiContext) {
     ctx.icon_uv_slot_owner.clear()
     ctx.icon_uv_slot_gen.clear()
     ctx.icon_uv_slot_keys.clear()
+    let i: u64 = 0u64
+    let n: u64 = ctx.icon_uv_slot_last_used.len()
+    while i < n {
+        ctx.icon_uv_slot_last_used[i] = 0u64
+        i += 1u64
+    }
+}
+
+priv fn touch_icon_uv_slot_alloc(mut ctx: UiContext, slot: u16) {
+    let su: u64 = slot.to_u64()
+    if ctx.icon_uv_slot_last_used.len() == 0u64 {
+        let base: u64 = ITEM_ATLAS_SLOTS.to_u64()
+        let init_len: u64 = if su + 1u64 > base { su + 1u64 } else { base }
+        ctx.icon_uv_slot_last_used = Vec.filled<u64>(init_len, 0u64)
+    } else {
+        while ctx.icon_uv_slot_last_used.len() <= su {
+            ctx.icon_uv_slot_last_used.push(0u64)
+        }
+    }
+    ctx.icon_uv_slot_last_used[su] = ctx.icon_uv_frame
 }
 
 priv fn sync_icon_uv_gen(mut ctx: UiContext) {
@@ -1239,6 +1263,13 @@ pub fn drain_missing_icons(mut ctx: UiContext) -> Vec<u64> {
     std.mem.replace<Vec<u64>>(mut ctx.missing_icons, Vec.new<u64>())
 }
 
+/// Queues `key` in `ctx.missing_icons` when non-zero and not already queued this frame.
+pub fn queue_missing_icon(mut ctx: UiContext, key: u64) {
+    if key != 0u64 && ctx.missing_icon_set.insert(key) {
+        ctx.missing_icons.push(key)
+    }
+}
+
 /// Registers a baked item icon at `GL_TEXTURE_2D_ARRAY` slice `layer` with normalized
 /// `[0..=65535]` UV bounds `(u0, v0, u1, v1)` for canonical `key` (`0` is ignored).
 /// Automatically clears stale entries if `ctx.item_sheet_gen` advanced since the last write.
@@ -1276,6 +1307,10 @@ pub fn invalidate_item_icon_uv_slot(mut ctx: UiContext, slot: u16) {
     let prev_gen: u64 = ctx.icon_uv_slot_gen.lookup(slot) ?? 0u64
     ctx.icon_uv_slot_gen.insert(slot, std.u64.saturating_add(prev_gen, 1u64))
     let _: Option<u64> = ctx.icon_uv_slot_owner.remove(slot)
+    let su: u64 = slot.to_u64()
+    if su < ctx.icon_uv_slot_last_used.len() {
+        ctx.icon_uv_slot_last_used[su] = 0u64
+    }
     if ctx.icon_uv_slot_keys.remove(slot) is .Some(keys) {
         let i: u64 = 0u64
         while i < keys.len() {
@@ -1296,6 +1331,61 @@ pub fn item_icon_uv_slot_gen(ctx: UiContext, slot: u16) -> u64 {
         return 0u64
     }
     ctx.icon_uv_slot_gen.lookup(slot) ?? 0u64
+}
+
+/// Returns the monotonic UI frame stamp (starting at `1`, incremented by `begin_frame`)
+/// used to track `ItemIconUv` atlas slot recency.
+@budget(max_heap_allocs: 0)
+pub fn item_icon_uv_frame(ctx: UiContext) -> u64 {
+    ctx.icon_uv_frame
+}
+
+/// Returns the `item_icon_uv_frame` stamp when atlas `slot` was last registered or drawn
+/// (`0` when free, invalidated, or cleared by an un-synced `item_sheet_gen` bump).
+@budget(max_heap_allocs: 0)
+pub fn item_icon_uv_slot_last_used(ctx: UiContext, slot: u16) -> u64 {
+    if ctx.icon_uv_gen != ctx.item_sheet_gen {
+        return 0u64
+    }
+    let su: u64 = slot.to_u64()
+    if su < ctx.icon_uv_slot_last_used.len() {
+        ctx.icon_uv_slot_last_used[su]
+    } else {
+        0u64
+    }
+}
+
+/// Selects a free or least-recently-used item-icon atlas slot in `0..max_slots`,
+/// strictly skipping slots registered or drawn on the current UI frame (`item_icon_uv_frame`).
+/// Returns `.None` when `max_slots == 0` or every slot in range was used on the current frame.
+@budget(max_heap_allocs: 0)
+pub fn pick_item_icon_uv_lru_slot(ctx: UiContext, max_slots: u16) -> Option<u16> {
+    if max_slots == 0u16 {
+        return .None
+    }
+    if ctx.icon_uv_gen != ctx.item_sheet_gen {
+        return .Some(0u16)
+    }
+    let cur_frame: u64 = ctx.icon_uv_frame
+    let len: u64 = ctx.icon_uv_slot_last_used.len()
+    let limit: u64 = max_slots.to_u64()
+    let found: bool = false
+    let best_slot: u16 = 0u16
+    let best_used: u64 = std.u64.MAX
+    let s: u64 = 0u64
+    while s < limit {
+        let used: u64 = if s < len { ctx.icon_uv_slot_last_used[s] } else { 0u64 }
+        if used == 0u64 {
+            return .Some(s.to_u16())
+        }
+        if used != cur_frame && (!found || used < best_used) {
+            found = true
+            best_used = used
+            best_slot = s.to_u16()
+        }
+        s += 1u64
+    }
+    if found { .Some(best_slot) } else { .None }
 }
 
 /// Registers a baked item icon at atlas `slot` owned by `owner_key` (defaulting to `key`
@@ -1323,6 +1413,7 @@ pub fn register_item_icon_uv_slot(
         invalidate_item_icon_uv_slot(mut ctx, slot)
     }
     ctx.icon_uv_slot_owner.insert(slot, eff_owner)
+    touch_icon_uv_slot_alloc(mut ctx, slot)
     let already_here: bool = ctx.icon_uv_slot_of_key.lookup(key) is .Some(prev_s) && prev_s == slot
     if !already_here {
         ctx.icon_uv_slot_of_key.insert(key, slot)
@@ -1381,6 +1472,12 @@ pub fn draw_item_icon_uv_layer(mut ctx: UiContext, key: u64, tint: u32, dst: mar
         return false
     }
     if lookup_item_icon_uv_layer(ctx, key) is .Some(uv) {
+        if ctx.icon_uv_slot_of_key.lookup(key) is .Some(slot) {
+            let su: u64 = slot.to_u64()
+            if su < ctx.icon_uv_slot_last_used.len() {
+                ctx.icon_uv_slot_last_used[su] = ctx.icon_uv_frame
+            }
+        }
         emit_inst_layer(
             mut ctx,
             UiInstance {
@@ -1550,6 +1647,17 @@ pub fn begin_frame(
     ctx.hovered_ingredient = 0u64
     ctx.hovered_item = .None
     ctx.has_item_draws = false
+    if ctx.icon_uv_frame == std.u64.MAX {
+        let iu: u64 = 0u64
+        let in_len: u64 = ctx.icon_uv_slot_last_used.len()
+        while iu < in_len {
+            ctx.icon_uv_slot_last_used[iu] = 0u64
+            iu += 1u64
+        }
+        ctx.icon_uv_frame = 1u64
+    } else {
+        ctx.icon_uv_frame += 1u64
+    }
     ctx.missing_icons.clear()
     ctx.missing_icon_set.clear()
     ctx.last_tooltip_rect = marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }

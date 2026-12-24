@@ -31,6 +31,7 @@ priv const MRHI_UI_ITEM_ATLAS_DIM: u32 = 4096u32
 priv const MRHI_UI_ITEM_CELL_PX: u32 = 64u32
 priv const MRHI_UI_ITEM_COLS: u32 = 64u32
 priv const MRHI_UI_ITEM_MAX_SLOTS: u32 = 4096u32
+priv const MRHI_UI_ITEM_MAX_BAKES_PER_FRAME: u32 = 64u32 // Matches RenderpearlItemIconBaker.MAX_BAKES_PER_FRAME
 priv const MRHI_UPLOAD_RESERVE_BYTES: u64 = 4096u64
 
 priv const MRHI_CHUNK_BYTES: u64 = 16384u64 // 16 KiB inline fallback when no shared arena is registered
@@ -471,7 +472,7 @@ priv fn mrhi_pick_arena_rows(mut b: HostBridge, slab_res: u64, hdr_bytes: u64, r
     if rem_rows > max_rows { max_rows } else { rem_rows }
 }
 
-/// Resets the rotating `MRHI` item-icon slot cursor and returns `true` when a live `MRHI` shared arena is attached.
+/// Resets the `MRHI` item-icon free-slot bump cursor and returns `true` when a live `MRHI` shared arena is attached.
 pub fn rt_mrhi_reset_ui_icon_slots_if_live(bh: u64) -> bool {
     if bh == 0u64 { return false }
     let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
@@ -1603,6 +1604,83 @@ pub fn build_mrhi_ui_stream(
     w.byte_len()
 }
 
+@budget(max_heap_allocs: 0)
+priv fn mrhi_pick_ui_icon_slot(mut b: HostBridge, ctx: ui.UiContext) -> Option<u32> {
+    let cur: u32 = b.mrhi_ui_icon_next_slot
+    if cur < MRHI_UI_ITEM_MAX_SLOTS {
+        if ui.item_icon_uv_slot_last_used(ctx, cur.to_u16()) == 0u64 {
+            return .Some(cur)
+        }
+        let scan: u32 = cur + 1u32
+        while scan < MRHI_UI_ITEM_MAX_SLOTS {
+            if ui.item_icon_uv_slot_last_used(ctx, scan.to_u16()) == 0u64 {
+                b.mrhi_ui_icon_next_slot = scan
+                return .Some(scan)
+            }
+            scan += 1u32
+        }
+        b.mrhi_ui_icon_next_slot = MRHI_UI_ITEM_MAX_SLOTS
+    }
+    match ui.pick_item_icon_uv_lru_slot(ctx, MRHI_UI_ITEM_MAX_SLOTS.to_u16()) {
+        .Some(s) => .Some(s.to_u32()),
+        .None => .None,
+    }
+}
+
+priv fn mrhi_emit_missing_ui_icons(mut b: HostBridge, mut ctx: ui.UiContext) needs { sys.SysC } {
+    if b.mrhi_arena_addr == 0u64 || ctx.missing_icons.len() == 0u64 {
+        return
+    }
+    let miss: Vec<u64> = ui.drain_missing_icons(mut ctx)
+    let emitted: u32 = 0u32
+    let mi: u64 = 0u64
+    while mi < miss.len() {
+        let key: u64 = miss[mi]
+        if key != 0u64 && ui.lookup_item_icon_uv_layer(ctx, key) is .None {
+            if emitted >= MRHI_UI_ITEM_MAX_BAKES_PER_FRAME {
+                break
+            }
+            let .Some(slot) = mrhi_pick_ui_icon_slot(mut b, ctx) else {
+                break
+            }
+            let rec: [u8; 24] = [0u8; 24]
+            wire.put_u32_le(mut rec, 0u64, MRHI_RES_BAKE_ITEM_ICON)
+            wire.put_u32_le(mut rec, 4u64, rhi.MRHI_HANDLE_TEX_UI_ITEM)
+            wire.put_u32_le(mut rec, 8u64, slot)
+            wire.put_u32_le(mut rec, 12u64, 0u32)
+            wire.put_u64_le(mut rec, 16u64, key)
+            if !mrhi_try_push_upload(b, rec) {
+                break
+            }
+            if b.mrhi_ui_icon_next_slot < MRHI_UI_ITEM_MAX_SLOTS
+                && slot == b.mrhi_ui_icon_next_slot
+            {
+                b.mrhi_ui_icon_next_slot = slot + 1u32
+            }
+            let x0: u64 = ((slot % MRHI_UI_ITEM_COLS) * MRHI_UI_ITEM_CELL_PX).to_u64()
+            let y0: u64 = ((slot / MRHI_UI_ITEM_COLS) * MRHI_UI_ITEM_CELL_PX).to_u64()
+            let dim: u64 = MRHI_UI_ITEM_ATLAS_DIM.to_u64()
+            let u0: u16 = ((x0 * 65535u64 + dim / 2u64) / dim).to_u16()
+            let u1: u16 = (((x0 + MRHI_UI_ITEM_CELL_PX.to_u64()) * 65535u64 + dim / 2u64) / dim).to_u16()
+            // Renderpearl item-icon scratch render target is bottom-up, so v0 > v1 maps top->bottom.
+            let v_bot: u16 = ((y0 * 65535u64 + dim / 2u64) / dim).to_u16()
+            let v_top: u16 = (((y0 + MRHI_UI_ITEM_CELL_PX.to_u64()) * 65535u64 + dim / 2u64) / dim).to_u16()
+            ui.register_item_icon_uv_slot(mut ctx, key, slot.to_u16(), key, 0u8, u0, v_top, u1, v_bot)
+            emitted += 1u32
+        }
+        mi += 1u64
+    }
+    // Leave un-emitted misses queued for a retry within the same frame; the next begin_frame
+    // clears them so fast scrolling only re-requests icons still visible on screen.
+    while mi < miss.len() {
+        let key: u64 = miss[mi]
+        if key != 0u64 && ui.lookup_item_icon_uv_layer(ctx, key) is .None {
+            ui.queue_missing_icon(mut ctx, key)
+        }
+        mi += 1u64
+    }
+}
+
 /// Flushes `ui.UiContext` (kit/font atlases + assembled `UiInstance48` quads) via `MRHI` on non-GL hosts.
 pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sys.SysC } {
     if bh == 0u64 || uh == 0u64 || fbw <= 0i32 || fbh <= 0i32 { return false }
@@ -1685,36 +1763,7 @@ pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sy
             si += 1u64
         }
     }
-    if b_sl5[0u64].mrhi_arena_addr != 0u64 && ctx_sl4[0u64].missing_icons.len() > 0u64 {
-        let miss: Vec<u64> = ui.drain_missing_icons(mut ctx_sl4[0u64])
-        let mi: u64 = 0u64
-        while mi < miss.len() {
-            let key: u64 = miss[mi]
-            if key != 0u64 && ctx_sl4[0u64].icon_uv_layers.lookup(key) is .None {
-                let slot: u32 = b_sl5[0u64].mrhi_ui_icon_next_slot % MRHI_UI_ITEM_MAX_SLOTS
-                let rec: [u8; 24] = [0u8; 24]
-                wire.put_u32_le(mut rec, 0u64, MRHI_RES_BAKE_ITEM_ICON)
-                wire.put_u32_le(mut rec, 4u64, rhi.MRHI_HANDLE_TEX_UI_ITEM)
-                wire.put_u32_le(mut rec, 8u64, slot)
-                wire.put_u32_le(mut rec, 12u64, 0u32)
-                wire.put_u64_le(mut rec, 16u64, key)
-                if !mrhi_try_push_upload(b_sl5[0u64], rec) {
-                    break
-                }
-                b_sl5[0u64].mrhi_ui_icon_next_slot = (slot + 1u32) % MRHI_UI_ITEM_MAX_SLOTS
-                let x0: u64 = ((slot % MRHI_UI_ITEM_COLS) * MRHI_UI_ITEM_CELL_PX).to_u64()
-                let y0: u64 = ((slot / MRHI_UI_ITEM_COLS) * MRHI_UI_ITEM_CELL_PX).to_u64()
-                let dim: u64 = MRHI_UI_ITEM_ATLAS_DIM.to_u64()
-                let u0: u16 = ((x0 * 65535u64 + dim / 2u64) / dim).to_u16()
-                let u1: u16 = (((x0 + MRHI_UI_ITEM_CELL_PX.to_u64()) * 65535u64 + dim / 2u64) / dim).to_u16()
-                // Renderpearl item-icon scratch render target is bottom-up, so v0 > v1 maps top->bottom.
-                let v_bot: u16 = ((y0 * 65535u64 + dim / 2u64) / dim).to_u16()
-                let v_top: u16 = (((y0 + MRHI_UI_ITEM_CELL_PX.to_u64()) * 65535u64 + dim / 2u64) / dim).to_u16()
-                ui.register_item_icon_uv_slot(mut ctx_sl4[0u64], key, slot.to_u16(), key, 0u8, u0, v_top, u1, v_bot)
-            }
-            mi += 1u64
-        }
-    }
+    mrhi_emit_missing_ui_icons(mut b_sl5[0u64], mut ctx_sl4[0u64])
     mrhi_drain_uploads(mut b_sl5[0u64])
 
     let drew: bool = false

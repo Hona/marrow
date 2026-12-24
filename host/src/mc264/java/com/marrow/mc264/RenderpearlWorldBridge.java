@@ -373,9 +373,16 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         return handle == HANDLE_PIPE_V32_CUTOUT || handle == HANDLE_PIPE_V32_TRANSLUCENT;
     }
 
+    private static boolean isReservedBuiltinPipeline(long handle) {
+        return Long.compareUnsigned(handle, FIRST_USER_HANDLE) < 0
+            || isBuiltinV32Pipeline(handle)
+            || handle == HANDLE_PIPE_UI48
+            || handle == HANDLE_PIPE_LOOK_GRADE;
+    }
+
     public void registerPipeline(long handle, CompiledRenderPipeline pipeline) {
         requireUserHandle(handle);
-        if (isBuiltinV32Pipeline(handle)) {
+        if (isReservedBuiltinPipeline(handle)) {
             throw new IllegalArgumentException("Handle is a built-in MRHI pipeline: " + handle);
         }
         CompiledRenderPipeline prev = pipelines.put(handle, Objects.requireNonNull(pipeline, "pipeline"));
@@ -383,7 +390,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     }
 
     public boolean destroyPipeline(long handle) {
-        if (Long.compareUnsigned(handle, FIRST_USER_HANDLE) < 0 || isBuiltinV32Pipeline(handle)) return false;
+        if (isReservedBuiltinPipeline(handle)) return false;
         CompiledRenderPipeline prev = pipelines.remove(handle);
         if (prev == null) return false;
         prev.close();
@@ -686,6 +693,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             if (handle < FIRST_USER_HANDLE) continue;
             try {
                 if (subop == RES_CREATE_MATERIAL_VFX && recLen >= 24) {
+                    if (isReservedBuiltinPipeline(handle)) continue;
                     int flags = bb.getInt();
                     int pushBytes = bb.getInt();
                     int vlen = bb.getInt();
@@ -703,6 +711,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                         device, "marrow:mat_" + handle, mainLayout(), vspv, fspv, blend, cmp, depthWrite, doubleSided, pushBytes);
                     registerPipeline(handle, p);
                 } else if (subop == RES_CREATE_POST_PASS && recLen >= 24) {
+                    if (isReservedBuiltinPipeline(handle)) continue;
                     bb.getInt(); // priority (ordered by runtime emitter)
                     int flags = bb.getInt();
                     int pushBytes = bb.getInt();

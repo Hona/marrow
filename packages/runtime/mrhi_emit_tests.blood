@@ -1322,3 +1322,421 @@ test "mrhi cancels queued texture and mesh uploads on destroy before and after C
         rt_box_put<HostBridge>(bh, move bx_end)
     }
 }
+
+priv fn test_pop_mrhi_icon_bakes(cc: u64, mut scratch: Vec<u8>) -> Vec<(u32, u64)> needs { sys.SysC } {
+    let bakes: Vec<(u32, u64)> = Vec.new<(u32, u64)>()
+    while dual_ring_cmd_pop(cc, mut scratch) is .Some((op, fl, len)) {
+        if op == wire.CMD_MRHI_RESOURCE && (fl & rhi.MRHI_SUBMIT_FLAG_ARENA) == 0u16 && len >= 24u64 {
+            let sub: u32 = wire.get_u32_le(scratch, 0u64)
+            let h: u32 = wire.get_u32_le(scratch, 4u64)
+            if sub == MRHI_RES_BAKE_ITEM_ICON && h == rhi.MRHI_HANDLE_TEX_UI_ITEM {
+                bakes.push((wire.get_u32_le(scratch, 8u64), wire.get_u64_le(scratch, 16u64)))
+            }
+        }
+    }
+    bakes
+}
+
+test "mrhi item icon bakes cap at 64 per frame and defer UV registration for 65+" {
+    provide { sys.SysC, RtC } {
+        let slab: u64 = 1024u64 * 1024u64
+        let total: u64 = rhi.MRHI_ARENA_HEADER_BYTES + slab * 3u64
+        let arena: u64 = RtC.mrt_alloc_zero(total)
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(65536u64))
+        assert arena != 0u64 && cc != 0u64
+        defer RtC.mrt_free(arena)
+        defer RtC.mrt_free(cc)
+        assert dual_ring_init(cc, 65536u64)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        b0.mrhi_ui_kit_sent = true
+        b0.mrhi_ui_font_sent = true
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+        assert rt_set_mrhi_arena(bh, arena, total)
+
+        // Simulate one 150-icon JEI page (plus a 0 and duplicate key that must not consume budget).
+        let u0: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame_logical(mut u0, 640i32, 360i32, 3.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        u0.missing_icons.push(0u64)
+        let r: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32)
+        let i: u64 = 0u64
+        while i < 150u64 {
+            assert !ui.draw_item_icon_uv_layer(mut u0, 0x10_000u64 + i, 0xFFFF_FFFFu32, r)
+            i += 1u64
+        }
+        u0.missing_icons.push(0x10_000u64)
+        let uh: u64 = rt_slot_new<ui.UiContext>(move u0)
+        defer { let _ = rt_slot_try_drop<ui.UiContext>(uh) }
+
+        let scratch: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+        let _d1: bool = rt_flush_mrhi_ui(bh, uh, 1920i32, 1080i32)
+        let bakes1: Vec<(u32, u64)> = test_pop_mrhi_icon_bakes(cc, mut scratch)
+        assert bakes1.len() == 64u64
+        let k: u64 = 0u64
+        while k < 64u64 {
+            assert bakes1[k].0 == k.to_u32()
+            assert bakes1[k].1 == 0x10_000u64 + k
+            k += 1u64
+        }
+
+        // Icons 0..64 have UVs; icons 64..150 must NOT be registered early and stay queued.
+        {
+            let ux: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ux)
+            let ci: u64 = 0u64
+            while ci < 150u64 {
+                let hit: bool = ui.lookup_item_icon_uv_layer(sl[0u64], 0x10_000u64 + ci) is .Some(_)
+                assert hit == (ci < 64u64)
+                ci += 1u64
+            }
+            assert sl[0u64].missing_icons.len() == 86u64
+
+            // Frame 2: begin_frame clears stale misses; redrawing the same page hits 0..64 and requests 64..150.
+            ui.begin_frame_logical(mut sl[0u64], 640i32, 360i32, 3.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            assert sl[0u64].missing_icons.len() == 0u64
+            let di: u64 = 0u64
+            while di < 150u64 {
+                let drew_hit: bool = ui.draw_item_icon_uv_layer(mut sl[0u64], 0x10_000u64 + di, 0xFFFF_FFFFu32, r)
+                assert drew_hit == (di < 64u64)
+                di += 1u64
+            }
+            rt_box_put<ui.UiContext>(uh, move ux)
+        }
+
+        let _d2: bool = rt_flush_mrhi_ui(bh, uh, 1920i32, 1080i32)
+        let bakes2: Vec<(u32, u64)> = test_pop_mrhi_icon_bakes(cc, mut scratch)
+        assert bakes2.len() == 64u64
+        assert bakes2[0u64].0 == 64u32 && bakes2[0u64].1 == 0x10_000u64 + 64u64
+        assert bakes2[63u64].0 == 127u32 && bakes2[63u64].1 == 0x10_000u64 + 127u64
+
+        // Frame 3: flush the remaining 22 directly from the preserved missing_icons tail.
+        let _d3: bool = rt_flush_mrhi_ui(bh, uh, 1920i32, 1080i32)
+        let bakes3: Vec<(u32, u64)> = test_pop_mrhi_icon_bakes(cc, mut scratch)
+        assert bakes3.len() == 22u64
+        assert bakes3[0u64].0 == 128u32 && bakes3[0u64].1 == 0x10_000u64 + 128u64
+        assert bakes3[21u64].0 == 149u32 && bakes3[21u64].1 == 0x10_000u64 + 149u64
+
+        let ux_end: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+        let sl_end: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ux_end)
+        assert ui.item_icon_uv_count(sl_end[0u64]) == 150u64
+        assert sl_end[0u64].missing_icons.len() == 0u64
+        rt_box_put<ui.UiContext>(uh, move ux_end)
+    }
+}
+
+test "mrhi item icon bakes stop cleanly on full ring without registering un-pushed UVs" {
+    provide { sys.SysC, RtC } {
+        let slab: u64 = 512u64 * 1024u64
+        let total: u64 = rhi.MRHI_ARENA_HEADER_BYTES + slab * 3u64
+        let arena: u64 = RtC.mrt_alloc_zero(total)
+        let ring_cap: u64 = 8192u64
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(ring_cap))
+        assert arena != 0u64 && cc != 0u64
+        defer RtC.mrt_free(arena)
+        defer RtC.mrt_free(cc)
+        assert dual_ring_init(cc, ring_cap)
+
+        // Leave room above MRHI_UPLOAD_RESERVE_BYTES (4096) for exactly 2 bake records (24 B payload each).
+        let framing: u64 = DUAL_RING_PREFIX_BYTES + wire.CMD_HEADER_BYTES
+        let bake_wire: u64 = framing + 24u64
+        let usable: u64 = ring_cap - MRHI_UPLOAD_RESERVE_BYTES
+        let pad_len: u64 = usable - 2u64 * bake_wire - framing
+        let pad: Vec<u8> = Vec.filled<u8>(pad_len, 0u8)
+        assert dual_ring_cmd_push(cc, wire.CMD_MRHI_RESOURCE, 0u16, pad.view_of())
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        b0.mrhi_ui_kit_sent = true
+        b0.mrhi_ui_font_sent = true
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+        assert rt_set_mrhi_arena(bh, arena, total)
+
+        let u0: ui.UiContext = ui.UiContext.new()
+        let i: u64 = 0u64
+        while i < 5u64 {
+            ui.queue_missing_icon(mut u0, 0x2000u64 + i)
+            i += 1u64
+        }
+        let uh: u64 = rt_slot_new<ui.UiContext>(move u0)
+        defer { let _ = rt_slot_try_drop<ui.UiContext>(uh) }
+
+        let _d1: bool = rt_flush_mrhi_ui(bh, uh, 640i32, 480i32)
+        let scratch: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+        let bakes1: Vec<(u32, u64)> = test_pop_mrhi_icon_bakes(cc, mut scratch)
+        assert bakes1.len() == 2u64
+        assert bakes1[0u64].0 == 0u32 && bakes1[0u64].1 == 0x2000u64
+        assert bakes1[1u64].0 == 1u32 && bakes1[1u64].1 == 0x2001u64
+
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let bsl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert bsl[0u64].mrhi_ui_icon_next_slot == 2u32
+            rt_box_put<HostBridge>(bh, move bx)
+
+            let ux: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let usl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ux)
+            assert ui.lookup_item_icon_uv_layer(usl[0u64], 0x2000u64) is .Some(_)
+            assert ui.lookup_item_icon_uv_layer(usl[0u64], 0x2001u64) is .Some(_)
+            assert ui.lookup_item_icon_uv_layer(usl[0u64], 0x2002u64) is .None
+            assert ui.lookup_item_icon_uv_layer(usl[0u64], 0x2003u64) is .None
+            assert ui.lookup_item_icon_uv_layer(usl[0u64], 0x2004u64) is .None
+            assert usl[0u64].missing_icons.len() == 3u64
+            rt_box_put<ui.UiContext>(uh, move ux)
+        }
+
+        // Ring is now drained; flushing again emits slots 2, 3, 4 cleanly with no skipped slot.
+        let _d2: bool = rt_flush_mrhi_ui(bh, uh, 640i32, 480i32)
+        let bakes2: Vec<(u32, u64)> = test_pop_mrhi_icon_bakes(cc, mut scratch)
+        assert bakes2.len() == 3u64
+        assert bakes2[0u64].0 == 2u32 && bakes2[0u64].1 == 0x2002u64
+        assert bakes2[1u64].0 == 3u32 && bakes2[1u64].1 == 0x2003u64
+        assert bakes2[2u64].0 == 4u32 && bakes2[2u64].1 == 0x2004u64
+    }
+}
+
+test "mrhi item icon LRU skips current-frame slots, evicts oldest, and defers when all 4096 are visible" {
+    provide { sys.SysC, RtC } {
+        let slab: u64 = 4u64 * 1024u64 * 1024u64
+        let total: u64 = rhi.MRHI_ARENA_HEADER_BYTES + slab * 3u64
+        let arena: u64 = RtC.mrt_alloc_zero(total)
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(65536u64))
+        assert arena != 0u64 && cc != 0u64
+        defer RtC.mrt_free(arena)
+        defer RtC.mrt_free(cc)
+        assert dual_ring_init(cc, 65536u64)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        b0.mrhi_ui_kit_sent = true
+        b0.mrhi_ui_font_sent = true
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+        assert rt_set_mrhi_arena(bh, arena, total)
+
+        let u0: ui.UiContext = ui.UiContext.new()
+        let uh: u64 = rt_slot_new<ui.UiContext>(move u0)
+        defer { let _ = rt_slot_try_drop<ui.UiContext>(uh) }
+
+        // Fill all 4,096 slots via 64 frames of 64 icons (fast-path O(1) cursor 0..4095).
+        // Batch 0 (slots 0..63) has the oldest stamp; batch 1 (slots 64..127) is next oldest, etc.
+        let scratch: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+        let batch: u64 = 0u64
+        while batch < 64u64 {
+            {
+                let ux: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+                let sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ux)
+                ui.begin_frame_logical(mut sl[0u64], 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+                let j: u64 = 0u64
+                while j < 64u64 {
+                    ui.queue_missing_icon(mut sl[0u64], 0x100_000u64 + batch * 64u64 + j)
+                    j += 1u64
+                }
+                rt_box_put<ui.UiContext>(uh, move ux)
+            }
+            let _df: bool = rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+            let got: Vec<(u32, u64)> = test_pop_mrhi_icon_bakes(cc, mut scratch)
+            assert got.len() == 64u64
+            assert got[0u64].0 == (batch * 64u64).to_u32()
+            assert got[63u64].0 == (batch * 64u64 + 63u64).to_u32()
+            batch += 1u64
+        }
+
+        // Next frame: keep slots 0..63 visible (hotbar/bookmarks) EXCEPT slot 17, and also draw
+        // slot 64..65 from batch 1; request 3 new icons.
+        // Expected victims: slot 17 (sole untouched slot from batch 0), then slots 66 and 67 (oldest in batch 1).
+        let r: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32)
+        {
+            let ux: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ux)
+            ui.begin_frame_logical(mut sl[0u64], 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            let s: u64 = 0u64
+            while s < 64u64 {
+                if s != 17u64 {
+                    assert ui.draw_item_icon_uv_layer(mut sl[0u64], 0x100_000u64 + s, 0xFFFF_FFFFu32, r)
+                }
+                s += 1u64
+            }
+            assert ui.draw_item_icon_uv_layer(mut sl[0u64], 0x100_000u64 + 64u64, 0xFFFF_FFFFu32, r)
+            assert ui.draw_item_icon_uv_layer(mut sl[0u64], 0x100_000u64 + 65u64, 0xFFFF_FFFFu32, r)
+            assert !ui.draw_item_icon_uv_layer(mut sl[0u64], 0x200_001u64, 0xFFFF_FFFFu32, r)
+            assert !ui.draw_item_icon_uv_layer(mut sl[0u64], 0x200_002u64, 0xFFFF_FFFFu32, r)
+            assert !ui.draw_item_icon_uv_layer(mut sl[0u64], 0x200_003u64, 0xFFFF_FFFFu32, r)
+            rt_box_put<ui.UiContext>(uh, move ux)
+        }
+
+        let _dw: bool = rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+        let ev: Vec<(u32, u64)> = test_pop_mrhi_icon_bakes(cc, mut scratch)
+        assert ev.len() == 3u64
+        assert ev[0u64].0 == 17u32 && ev[0u64].1 == 0x200_001u64
+        assert ev[1u64].0 == 66u32 && ev[1u64].1 == 0x200_002u64
+        assert ev[2u64].0 == 67u32 && ev[2u64].1 == 0x200_003u64
+
+        // Verify visible slot 0 was preserved, evicted victims were invalidated, and new keys registered.
+        {
+            let ux: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ux)
+            assert ui.lookup_item_icon_uv_layer(sl[0u64], 0x100_000u64) is .Some(_)
+            assert ui.lookup_item_icon_uv_layer(sl[0u64], 0x100_000u64 + 64u64) is .Some(_)
+            assert ui.lookup_item_icon_uv_layer(sl[0u64], 0x100_000u64 + 17u64) is .None
+            assert ui.lookup_item_icon_uv_layer(sl[0u64], 0x100_000u64 + 66u64) is .None
+            assert ui.lookup_item_icon_uv_layer(sl[0u64], 0x100_000u64 + 67u64) is .None
+            assert ui.lookup_item_icon_uv_layer(sl[0u64], 0x200_001u64) is .Some(_)
+            assert ui.lookup_item_icon_uv_layer(sl[0u64], 0x200_002u64) is .Some(_)
+            assert ui.lookup_item_icon_uv_layer(sl[0u64], 0x200_003u64) is .Some(_)
+
+            // Draw ALL 4,096 live slots in one frame, then request 1 more: must defer (0 bakes).
+            ui.begin_frame_logical(mut sl[0u64], 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            let a: u64 = 0u64
+            while a < 4096u64 {
+                let key: u64 = if a == 17u64 {
+                    0x200_001u64
+                } else if a == 66u64 {
+                    0x200_002u64
+                } else if a == 67u64 {
+                    0x200_003u64
+                } else {
+                    0x100_000u64 + a
+                }
+                assert ui.draw_item_icon_uv_layer(mut sl[0u64], key, 0xFFFF_FFFFu32, r)
+                a += 1u64
+            }
+            assert !ui.draw_item_icon_uv_layer(mut sl[0u64], 0x300_000u64, 0xFFFF_FFFFu32, r)
+            rt_box_put<ui.UiContext>(uh, move ux)
+        }
+
+        let _da: bool = rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+        let ev_none: Vec<(u32, u64)> = test_pop_mrhi_icon_bakes(cc, mut scratch)
+        assert ev_none.len() == 0u64
+        let ux_end: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+        let sl_end: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ux_end)
+        assert ui.lookup_item_icon_uv_layer(sl_end[0u64], 0x300_000u64) is .None
+        assert sl_end[0u64].missing_icons.len() == 1u64
+        assert ui.item_icon_uv_count(sl_end[0u64]) == 4096u64
+        rt_box_put<ui.UiContext>(uh, move ux_end)
+    }
+}
+
+test "mrhi gui sprite preload sorts deterministically by height desc and packs tighter than alternating" {
+    // 1. IHDR header peek edge cases.
+    let short_hdr: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    assert png_peek_ihdr_dims(short_hdr) is .None
+    let valid_hdr: [u8; 24] = [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0u8, 0u8, 0u8, 13u8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0u8, 0u8, 0x01u8, 0x20u8, 0u8, 0u8, 0x00u8, 0x40u8,
+    ]
+    assert png_peek_ihdr_dims(valid_hdr) == .Some((288u32, 64u32))
+    let bad_tag: [u8; 24] = valid_hdr
+    bad_tag[12u64] = 0x58u8
+    assert png_peek_ihdr_dims(bad_tag) is .None
+    let zero_h: [u8; 24] = valid_hdr
+    zero_h[23u64] = 0u8
+    assert png_peek_ihdr_dims(zero_h) is .None
+
+    // 2. Deterministic tie-breaking: height desc, width desc, path asc.
+    let e_a: Vec<GuiSpritePreloadEntry> = [
+        GuiSpritePreloadEntry { path: "assets/m/textures/gui/b.png", width: 32u32, height: 64u32 },
+        GuiSpritePreloadEntry { path: "assets/m/textures/gui/a.png", width: 32u32, height: 64u32 },
+        GuiSpritePreloadEntry { path: "assets/m/textures/gui/wide.png", width: 128u32, height: 64u32 },
+        GuiSpritePreloadEntry { path: "assets/m/textures/gui/tall.png", width: 16u32, height: 256u32 },
+        GuiSpritePreloadEntry { path: "assets/m/textures/gui/tiny.png", width: 512u32, height: 8u32 },
+    ]
+    let e_b: Vec<GuiSpritePreloadEntry> = [
+        GuiSpritePreloadEntry { path: "assets/m/textures/gui/tiny.png", width: 512u32, height: 8u32 },
+        GuiSpritePreloadEntry { path: "assets/m/textures/gui/tall.png", width: 16u32, height: 256u32 },
+        GuiSpritePreloadEntry { path: "assets/m/textures/gui/a.png", width: 32u32, height: 64u32 },
+        GuiSpritePreloadEntry { path: "assets/m/textures/gui/wide.png", width: 128u32, height: 64u32 },
+        GuiSpritePreloadEntry { path: "assets/m/textures/gui/b.png", width: 32u32, height: 64u32 },
+    ]
+    let ord_a: Vec<u64> = sort_gui_sprite_preload_order(e_a.view_of())
+    let ord_b: Vec<u64> = sort_gui_sprite_preload_order(e_b.view_of())
+    let want: [str; 5] = [
+        "assets/m/textures/gui/tall.png",
+        "assets/m/textures/gui/wide.png",
+        "assets/m/textures/gui/a.png",
+        "assets/m/textures/gui/b.png",
+        "assets/m/textures/gui/tiny.png",
+    ]
+    let wi: u64 = 0u64
+    while wi < 5u64 {
+        assert e_a[ord_a[wi]].path == want[wi]
+        assert e_b[ord_b[wi]].path == want[wi]
+        wi += 1u64
+    }
+
+    // 3. Real .clot preload: 6 alternating (1024x16, 1024x512) pairs.
+    // Unsorted alphabetical order puts 1 short + 1 tall per 2048-wide shelf -> 6 * 512 = 3072 px (2 layers).
+    // Height-sorted preload packs 6 tall (3 * 512 = 1536) + 6 short (3 * 16 = 48) = 1584 px (1 layer).
+    provide { sys.SysC, RtC } {
+        let px_short: Vec<u8> = Vec.filled<u8>(1024u64 * 16u64 * 4u64, 0x33u8)
+        let px_tall: Vec<u8> = Vec.filled<u8>(1024u64 * 512u64 * 4u64, 0x77u8)
+        let png_short: Vec<u8> = image.encode_png_rgba8_compressed(1024u32, 16u32, px_short.view_of(), false)
+        let png_tall: Vec<u8> = image.encode_png_rgba8_compressed(1024u32, 512u32, px_tall.view_of(), false)
+        assert png_short.len() <= UI_PRELOAD_MAX_PNG_BYTES
+        assert png_tall.len() <= UI_PRELOAD_MAX_PNG_BYTES
+
+        let ctx_unsorted: ui.UiContext = ui.UiContext.new()
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let p: u64 = 0u64
+        while p < 6u64 {
+            let ps: str = "assets/packtest/textures/gui/p${p}_a_short.png"
+            let pt: str = "assets/packtest/textures/gui/p${p}_b_tall.png"
+            assert ui.queue_sprite_rgba8(mut ctx_unsorted, content.id_hash_full(ps), px_short.view_of(), 1024u32, 16u32)
+            assert ui.queue_sprite_rgba8(mut ctx_unsorted, content.id_hash_full(pt), px_tall.view_of(), 1024u32, 512u32)
+            cb.add_asset(ps, png_short.view_of())
+            cb.add_asset(pt, png_tall.view_of())
+            p += 1u64
+        }
+        let ups_unsorted: Vec<ui.UiSpriteUpload> = ui.drain_pending_sprite_uploads(mut ctx_unsorted)
+        let max_layer_unsorted: u8 = 0u8
+        let ui_i: u64 = 0u64
+        while ui_i < ups_unsorted.len() {
+            if ups_unsorted[ui_i].layer > max_layer_unsorted {
+                max_layer_unsorted = ups_unsorted[ui_i].layer
+            }
+            ui_i += 1u64
+        }
+        assert max_layer_unsorted == 1u8
+
+        let clot_bytes: Vec<u8> = cb.finish()
+        let addr: u64 = test_alloc_copy(clot_bytes.view_of())
+        defer RtC.mrt_free(addr)
+        let addrs: [u64; 256] = [0u64; 256]
+        let lens: [u64; 256] = [0u64; 256]
+        addrs[0u64] = addr
+        lens[0u64] = clot_bytes.len()
+
+        let ctx_sorted: ui.UiContext = ui.UiContext.new()
+        let cache: SlotAtlasCache = slot_atlas_cache_new()
+        let count: u32 = 0u32
+        preload_clot_gui_sprites(mut ctx_sorted, addrs, lens, mut cache, mut count)
+        assert count == 12u32
+
+        let ups_sorted: Vec<ui.UiSpriteUpload> = ui.drain_pending_sprite_uploads(mut ctx_sorted)
+        assert ups_sorted.len() == 12u64
+        let max_layer_sorted: u8 = 0u8
+        let max_bottom_sorted: u32 = 0u32
+        let si: u64 = 0u64
+        while si < ups_sorted.len() {
+            if ups_sorted[si].layer > max_layer_sorted {
+                max_layer_sorted = ups_sorted[si].layer
+            }
+            let bot: u32 = ups_sorted[si].y + ups_sorted[si].h
+            if bot > max_bottom_sorted {
+                max_bottom_sorted = bot
+            }
+            // First 6 uploads are the 512px-tall sprites; last 6 are the 16px-tall sprites.
+            assert ups_sorted[si].h == (if si < 6u64 { 512u32 } else { 16u32 })
+            si += 1u64
+        }
+        assert max_layer_sorted == 0u8
+        assert max_bottom_sorted == 1584u32
+        assert max_layer_sorted < max_layer_unsorted
+    }
+}

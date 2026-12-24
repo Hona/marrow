@@ -6604,25 +6604,114 @@ priv fn parse_asset_icon_path_bytes(raw: [u8]) -> Option<(u64, u64, u64, u64, u8
     .Some((7u64, ns_end, sub_start, end_no_ext, kind))
 }
 
-priv fn preload_clot_gui_sprite(
-    mut ctx: ui.UiContext,
+priv struct GuiSpritePreloadEntry {
+    priv path: str
+    priv width: u32
+    priv height: u32
+}
+
+priv fn png_peek_ihdr_dims(hdr: [u8]) -> Option<(u32, u32)> {
+    if hdr.len() < 24u64 {
+        return .None
+    }
+    if hdr[0u64] != 0x89u8 || hdr[1u64] != 0x50u8 || hdr[2u64] != 0x4Eu8 || hdr[3u64] != 0x47u8
+        || hdr[4u64] != 0x0Du8 || hdr[5u64] != 0x0Au8 || hdr[6u64] != 0x1Au8 || hdr[7u64] != 0x0Au8
+    {
+        return .None
+    }
+    if hdr[8u64] != 0u8 || hdr[9u64] != 0u8 || hdr[10u64] != 0u8 || hdr[11u64] != 13u8
+        || hdr[12u64] != 0x49u8 || hdr[13u64] != 0x48u8 || hdr[14u64] != 0x44u8 || hdr[15u64] != 0x52u8
+    {
+        return .None
+    }
+    let w: u32 = (hdr[16u64].to_u32() << 24u32)
+        | (hdr[17u64].to_u32() << 16u32)
+        | (hdr[18u64].to_u32() << 8u32)
+        | hdr[19u64].to_u32()
+    let h: u32 = (hdr[20u64].to_u32() << 24u32)
+        | (hdr[21u64].to_u32() << 16u32)
+        | (hdr[22u64].to_u32() << 8u32)
+        | hdr[23u64].to_u32()
+    if w == 0u32 || h == 0u32 {
+        return .None
+    }
+    .Some((w, h))
+}
+
+priv fn clot_peek_sprite_dims(
+    addrs: [u64; 256],
+    lens: [u64; 256],
+    mut cache: SlotAtlasCache,
+    vfs_path: str,
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    if clot_slots_locate_asset(addrs, lens, std.hash.xxh64(vfs_path, 0u64)) is .Some((addr, byte_len)) {
+        if byte_len < 24u64 || byte_len > UI_PRELOAD_MAX_PNG_BYTES {
+            return .None
+        }
+        let hdr: [u8; 24] = [0u8; 24]
+        sys.SysC.msys_mem_copy(addr, mut hdr)
+        return png_peek_ihdr_dims(hdr)
+    }
+    atlas_cache_ensure_slots(mut cache)
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        let addr: u64 = addrs[s]
+        let len: u64 = lens[s]
+        if addr != 0u64 && len != 0u64 {
+            atlas_load_manifest(mut cache.slots[s], addr, len)
+            if cache.slots[s].sprite_index.lookup_str(vfs_path) is .Some(ridx) {
+                let rect: AtlasSpriteRect = cache.slots[s].sprite_rects[ridx]
+                if rect.w > 0u32 && rect.h > 0u32 {
+                    return .Some((rect.w, rect.h))
+                }
+            }
+        }
+        s += 1u64
+    }
+    .None
+}
+
+priv fn collect_clot_gui_sprite(
     addrs: [u64; 256],
     lens: [u64; 256],
     mut cache: SlotAtlasCache,
     move p: str,
     mut seen_paths: Map<str, bool>,
-    mut sprite_count: u32,
+    mut out: Vec<GuiSpritePreloadEntry>,
 ) needs { sys.SysC } {
     if !is_extra_gui_sprite_path(p) || seen_paths.contains_str(p) {
         return
     }
-    let _ok: bool = try_register_clot_sprite(mut ctx, addrs, lens, mut cache, p, mut sprite_count)
-    seen_paths.insert(move p, true)
+    let (w, h): (u32, u32) = clot_peek_sprite_dims(addrs, lens, mut cache, p) ?? (0u32, 0u32)
+    seen_paths.insert(p.clone(), true)
+    out.push(GuiSpritePreloadEntry { path: move p, width: w, height: h })
 }
 
-/// Uploads the GUI sprites of every mounted `.clot`. Item icons are not looked up here:
-/// `preload_clot_priority_icons` takes the ones in the content table, and `gpu.IconVfsIndex` bakes
-/// any other the first time it is drawn.
+priv fn sort_gui_sprite_preload_order(entries: [GuiSpritePreloadEntry]) -> Vec<u64> {
+    let n: u64 = entries.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl: [u64] = order.view_of_mut()
+        std.slice.sort_by(mut sl, |a: u64, b: u64| -> Ordering {
+            if entries[a].height > entries[b].height { return Ordering.Less }
+            if entries[a].height < entries[b].height { return Ordering.Greater }
+            if entries[a].width > entries[b].width { return Ordering.Less }
+            if entries[a].width < entries[b].width { return Ordering.Greater }
+            std.text.cmp(entries[a].path, entries[b].path)
+        })
+    }
+    order
+}
+
+/// Uploads the GUI sprites of every mounted `.clot`, sorted descending by height (then descending
+/// by width, then ascending by path) so shelf packing into `uSpriteArray` minimizes wasted row
+/// height deterministically. Item icons are not looked up here: `preload_clot_priority_icons`
+/// takes the ones in the content table, and `gpu.IconVfsIndex` bakes any other on first draw.
 priv fn preload_clot_gui_sprites(
     mut ctx: ui.UiContext,
     addrs: [u64; 256],
@@ -6631,6 +6720,7 @@ priv fn preload_clot_gui_sprites(
     mut sprite_count: u32,
 ) needs { sys.SysC } {
     let seen_paths: Map<str, bool> = Map.new<str, bool>()
+    let entries: Vec<GuiSpritePreloadEntry> = Vec.new<GuiSpritePreloadEntry>()
     let list_vec: Vec<u8> = clot_slots_build_asset_list(addrs, lens, 0u64)
     let raw: [u8] = list_vec.view_of()
     if raw.len() > 0u64 {
@@ -6640,7 +6730,7 @@ priv fn preload_clot_gui_sprites(
             if i == raw.len() || raw[i] == 0u8 {
                 if i > s + 4u64 {
                     let p: str = bytes_to_str(raw[s..i])
-                    preload_clot_gui_sprite(mut ctx, addrs, lens, mut cache, move p, mut seen_paths, mut sprite_count)
+                    collect_clot_gui_sprite(addrs, lens, mut cache, move p, mut seen_paths, mut entries)
                 }
                 s = i + 1u64
             }
@@ -6658,11 +6748,18 @@ priv fn preload_clot_gui_sprites(
             let pi: u64 = 0u64
             while pi < pn {
                 let p: str = cache.slots[slot_i].sprite_paths[pi].clone()
-                preload_clot_gui_sprite(mut ctx, addrs, lens, mut cache, move p, mut seen_paths, mut sprite_count)
+                collect_clot_gui_sprite(addrs, lens, mut cache, move p, mut seen_paths, mut entries)
                 pi += 1u64
             }
         }
         slot_i += 1u64
+    }
+    let order: Vec<u64> = sort_gui_sprite_preload_order(entries.view_of())
+    let oi: u64 = 0u64
+    while oi < order.len() && sprite_count < UI_PRELOAD_MAX_SPRITES {
+        let idx: u64 = order[oi]
+        let _ok: bool = try_register_clot_sprite(mut ctx, addrs, lens, mut cache, entries[idx].path, mut sprite_count)
+        oi += 1u64
     }
 }
 

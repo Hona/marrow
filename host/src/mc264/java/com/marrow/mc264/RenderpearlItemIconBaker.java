@@ -1,6 +1,7 @@
 package com.marrow.mc264;
 
 import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.PendingBakeQueue;
 import com.mojang.blaze3d.ProjectionType;
 import com.mojang.blaze3d.platform.Lighting;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -13,7 +14,6 @@ import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import java.util.Optional;
 import java.util.OptionalDouble;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.LongFunction;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.Projection;
@@ -47,9 +47,7 @@ final class RenderpearlItemIconBaker implements AutoCloseable {
     private static final int FULL_BRIGHT = 0x00F0_00F0;
     private static final Vector4fc CLEAR_TRANSPARENT = new Vector4f(0f, 0f, 0f, 0f);
 
-    private record BakeReq(int slot, long itemKey) {}
-
-    private final ConcurrentLinkedQueue<BakeReq> pending = new ConcurrentLinkedQueue<>();
+    private final PendingBakeQueue pending = new PendingBakeQueue(MAX_SLOTS);
     private final SubmitNodeStorage submitNodes = new SubmitNodeStorage();
     private final PoseStack poseStack = new PoseStack();
     private final Projection projection = new Projection();
@@ -66,8 +64,7 @@ final class RenderpearlItemIconBaker implements AutoCloseable {
     }
 
     void enqueue(int slot, long itemKey) {
-        if (slot < 0 || slot >= MAX_SLOTS || itemKey == 0L) return;
-        pending.add(new BakeReq(slot, itemKey));
+        pending.enqueue(slot, itemKey);
     }
 
     boolean hasPending() {
@@ -116,7 +113,7 @@ final class RenderpearlItemIconBaker implements AutoCloseable {
             projection.setupOrtho(-1000f, 1000f, (float) CELL_PX, (float) CELL_PX, true);
             RenderSystem.setProjectionMatrix(projBuf.getBuffer(projection), ProjectionType.ORTHOGRAPHIC);
             CommandEncoder encoder = device.createCommandEncoder();
-            BakeReq req;
+            PendingBakeQueue.BakeReq req;
             while (baked < MAX_BAKES_PER_FRAME && (req = pending.poll()) != null) {
                 int dx = (req.slot() & (COLS - 1)) * CELL_PX;
                 int dy = (req.slot() / COLS) * CELL_PX;

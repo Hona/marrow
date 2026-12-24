@@ -1710,6 +1710,66 @@ test "register_item_icon_uv_slot invalidates victims and aliases on reuse and tr
     assert item_icon_uv_slot_gen(ctx, 7u16) == 0u64
 }
 
+@budget(max_heap_allocs: 0)
+priv fn u48_hot_draw_icon_hit(mut ctx: UiContext, key: u64, r: marrow.Rect) -> bool {
+    draw_item_icon_uv_layer(mut ctx, key, 0xFFFF_FFFFu32, r)
+}
+
+test "item icon uv slot last_used tracks draws, aliases, LRU, invalidation, and zero-alloc hits" {
+    let ctx: UiContext = UiContext.new()
+    assert item_icon_uv_frame(ctx) == 1u64
+    assert item_icon_uv_slot_last_used(ctx, 0u16) == 0u64
+    assert pick_item_icon_uv_lru_slot(ctx, 0u16) is .None
+    assert pick_item_icon_uv_lru_slot(ctx, 4u16) == .Some(0u16)
+
+    // Register 4 slots across frames 1..=4, plus an alias sharing slot 0.
+    register_item_icon_uv_slot(mut ctx, 0x100u64, 0u16, 0x100u64, 0u8, 0u16, 1024u16, 1024u16, 0u16)
+    register_item_icon_uv_slot(mut ctx, 0x10Au64, 0u16, 0x100u64, 0u8, 0u16, 1024u16, 1024u16, 0u16)
+    let f1: u64 = item_icon_uv_frame(ctx)
+    assert item_icon_uv_slot_last_used(ctx, 0u16) == f1
+    assert pick_item_icon_uv_lru_slot(ctx, 4u16) == .Some(1u16)
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let f2: u64 = item_icon_uv_frame(ctx)
+    assert f2 == f1 + 1u64
+    register_item_icon_uv_slot(mut ctx, 0x101u64, 1u16, 0x101u64, 0u8, 0u16, 1024u16, 1024u16, 0u16)
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    register_item_icon_uv_slot(mut ctx, 0x102u64, 2u16, 0x102u64, 0u8, 0u16, 1024u16, 1024u16, 0u16)
+    register_item_icon_uv_slot(mut ctx, 0x103u64, 3u16, 0x103u64, 0u8, 0u16, 1024u16, 1024u16, 0u16)
+
+    // Frame 4: draw slot 0 via its alias with zero heap allocations; slot 1 is now oldest.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let f4: u64 = item_icon_uv_frame(ctx)
+    let r: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32)
+    assert draw_item_icon_uv_layer(mut ctx, 0x10Au64, 0xFFFF_FFFFu32, r)
+    assert u48_hot_draw_icon_hit(mut ctx, 0x10Au64, r)
+    assert item_icon_uv_slot_last_used(ctx, 0u16) == f4
+    assert pick_item_icon_uv_lru_slot(ctx, 4u16) == .Some(1u16)
+
+    // Drawing all remaining slots on frame 4 forces pick_item_icon_uv_lru_slot to return .None.
+    assert draw_item_icon_uv_layer(mut ctx, 0x101u64, 0xFFFF_FFFFu32, r)
+    assert draw_item_icon_uv_layer(mut ctx, 0x102u64, 0xFFFF_FFFFu32, r)
+    assert draw_item_icon_uv_layer(mut ctx, 0x103u64, 0xFFFF_FFFFu32, r)
+    assert pick_item_icon_uv_lru_slot(ctx, 4u16) is .None
+
+    // Invalidating slot 2 marks it free (last_used == 0) so it is chosen immediately.
+    invalidate_item_icon_uv_slot(mut ctx, 2u16)
+    assert item_icon_uv_slot_last_used(ctx, 2u16) == 0u64
+    assert pick_item_icon_uv_lru_slot(ctx, 4u16) == .Some(2u16)
+
+    // queue_missing_icon ignores 0 and deduplicates against draw misses.
+    queue_missing_icon(mut ctx, 0u64)
+    queue_missing_icon(mut ctx, 0x999u64)
+    queue_missing_icon(mut ctx, 0x999u64)
+    assert !draw_item_icon_uv_layer(mut ctx, 0x999u64, 0xFFFF_FFFFu32, r)
+    assert ctx.missing_icons.len() == 1u64 && ctx.missing_icons[0u64] == 0x999u64
+
+    // Clearing or bumping item_sheet_gen resets recency tracking to 0.
+    clear_item_icon_uv_layers(mut ctx)
+    assert item_icon_uv_slot_last_used(ctx, 0u16) == 0u64
+    assert pick_item_icon_uv_lru_slot(ctx, 4u16) == .Some(0u16)
+}
 test "text field ctrl word delete jump and utf8 boundary stepping" {
     let ctx: UiContext = UiContext.new()
     let r: marrow.Rect = marrow.rect(10.0f32, 20.0f32, 180.0f32, 16.0f32)
