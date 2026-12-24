@@ -8,11 +8,9 @@ Package {
         Dep { name: "math", caps: [] },
         Dep { name: "font", caps: [] },
         Dep { name: "input", caps: [] },
-        Dep { name: "gl_api", caps: [] },
         Dep { name: "layout", caps: [] },
         Dep { name: "text", caps: [] },
         Dep { name: "theme", caps: [] },
         Dep { name: "marrow", caps: [] },
-        Dep { name: "sys", allow_ffi: true, caps: [] },
     ]
 }

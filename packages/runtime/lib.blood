@@ -4067,12 +4067,6 @@ priv fn maybe_init_gl(mut core: RuntimeCore, final_attempt: bool) needs { gl_api
                 apply_pending_mc_fonts(core)
             }
         }
-        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-        defer std.hot.box_put<ui.UiContext>(uh, move ctx)
-        ui.init_gpu_gl(mut ctx)
-        if !ctx.gpu_ready {
-            agent.record_log(mut core.agent, 2u8, "runtime", "ui.init_gpu failed", "")
-        }
         let prev_add: gpu.BeamRenderer = std.mem.replace<gpu.BeamRenderer>(mut core.beams, gpu.BeamRenderer.new())
         core.beams = init_beam_renderer_preserving(move prev_add)
         if !core.beams.ready {
@@ -6400,9 +6394,6 @@ pub fn preload_ui_icons(mut core: RuntimeCore, mut ctx: ui.UiContext) needs { sy
         preload_vanilla_jar_scan(mut ctx, jar_raw, arch, mut icon_count, max_icons)
     }
     let _preloaded_sprites: u32 = sprite_count
-    if core.gl_ready && !ctx.use_48b_gpu && icon_count > 0u32 {
-        let _atlas_ok: bool = ui.ensure_owned_item_atlas(mut ctx)
-    }
 }
 /// Streams `[320..total)` of an off-heap `.clot` mapping at `addr` in 64 KiB stack
 /// scratch chunks into `pack.DigestStream` with zero heap allocation and no size cap.
@@ -7053,7 +7044,6 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
             std.hot.box_put<HostBridge>(bh_bs, move b_bs)
         }
         rt_gl_aux_destroy_gpu()
-        ui.destroy_gpu_gl(mut ctx)
         gpu.BeamRenderer.destroy(mut core.beams)
         gpu.BeamRenderer.destroy(mut core.beams_alpha)
         gpu.MeshRenderer.destroy(mut core.meshes)
@@ -8170,15 +8160,11 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     if (ctx_end.gpu_ready && ui.has_pending_draws(ctx_end)) || need_video {
                         gl_api.GlDispatch.bind_fbo(0u32, fbw, fbh)
                     }
-                    if need_ui_gl || (!hud_hidden && ui.has_pending_gpu_work(ctx_end)) {
-                        ui.flush_gpu_gl(mut ctx_end)
-                    } else {
-                        if ui.has_pending_draws(ctx_end) {
-                            ui.assemble_layers_48(mut ctx_end)
-                            ctx_end.inst_count = ctx_end.inst_count_48
-                        }
-                        ctx_end.last_uploaded_bytes_48 = 0u64
+                    if ui.has_pending_draws(ctx_end) {
+                        ui.assemble_layers_48(mut ctx_end)
+                        ctx_end.inst_count = ctx_end.inst_count_48
                     }
+                    ctx_end.last_uploaded_bytes_48 = 0u64
                     ui_drew = ctx_end.gpu_ready && ctx_end.inst_count > 0u32
                     std.hot.box_put<ui.UiContext>(uh, move ctx_end)
                     if need_video {
