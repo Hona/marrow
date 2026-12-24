@@ -44,9 +44,10 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 6, "expected 6 dedicated-server target classes, got " + serverTargets.size());
-        check(clientTargets.size() == 12, "expected 12 client target classes, got " + clientTargets.size());
+        check(serverTargets.size() == 7, "expected 7 dedicated-server target classes, got " + serverTargets.size());
+        check(clientTargets.size() == 13, "expected 13 client target classes, got " + clientTargets.size());
         check(clientTargets.containsAll(serverTargets), "client targets include all server targets");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER_LIST, true), "server targets PlayerList");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MINECRAFT, true), "dedicated server skips Minecraft client");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MINECRAFT, false), "client targets Minecraft");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REGISTRY_BUILDER, true), "server targets BuiltinRegistryBuilder");
@@ -80,7 +81,10 @@ public final class Mc264HooksTest {
                 }
             }
         }
-        Path adapterClass = Path.of("host", "build", "core-classes-mc264", "com", "marrow", "mc264", "Mc264Adapter.class");
+        Path adapterClass = Path.of("host", "build", "core-classes-agent", "com", "marrow", "mc264", "Mc264Adapter.class");
+        if (!Files.isRegularFile(adapterClass)) {
+            adapterClass = Path.of("host", "build", "core-classes-mc264", "com", "marrow", "mc264", "Mc264Adapter.class");
+        }
         if (Files.isRegularFile(adapterClass)) {
             java.lang.classfile.ClassModel am = java.lang.classfile.ClassFile.of().parse(Files.readAllBytes(adapterClass));
             Set<String> exported = new java.util.HashSet<>();

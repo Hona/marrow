@@ -27,6 +27,7 @@ public final class Mc264Hooks {
     public static final String CLS_KEYBOARD = "net/minecraft/client/KeyboardHandler";
     public static final String CLS_MOUSE = "net/minecraft/client/MouseHandler";
     public static final String CLS_SERVER = "net/minecraft/server/MinecraftServer";
+    public static final String CLS_PLAYER_LIST = "net/minecraft/server/players/PlayerList";
     public static final String CLS_COMMANDS = "net/minecraft/commands/Commands";
     public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
     public static final String CLS_SERVER_COMMON_NET = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
@@ -74,6 +75,20 @@ public final class Mc264Hooks {
                 ADAPTER, "onServerCustomPayload",
                 "(Lnet/minecraft/server/network/ServerCommonPacketListenerImpl;Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)Z",
                 Arg.THIS, Arg.aload(1))
+        ),
+        CLS_PLAYER_LIST, List.of(
+            Hook.tail(
+                "placeNewPlayer",
+                "(Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/network/CommonListenerCookie;)V",
+                ADAPTER, "onPlayerJoin",
+                "(Lnet/minecraft/server/level/ServerPlayer;)V",
+                Arg.aload(2)),
+            Hook.head(
+                "remove",
+                "(Lnet/minecraft/server/level/ServerPlayer;)V",
+                ADAPTER, "onPlayerLeave",
+                "(Lnet/minecraft/server/level/ServerPlayer;)V",
+                Arg.aload(1))
         )
     );
 

@@ -10954,6 +10954,199 @@ test "v41_rt_command_exec_event_and_text_decode" {
     }
 }
 
+priv struct Issue57Seen {
+    pub hook_bit: u64
+    pub ev: marrow.EventContext
+    pub player_count: u32
+    pub first_player: u32
+    pub has_pose: bool
+    pub inv_gen: u32
+}
+
+priv struct Issue57DynState {
+    pub slot: u32
+    pub seen: Vec<Issue57Seen>
+}
+
+priv layer Issue57MockDyn(sh: u64): LoaderDyn needs { RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let bh: u64 = bridge_handle()
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ev: marrow.EventContext = b.current_event
+        let ids: [u32; 8] = [0u32; 8]
+        let n: u32 = rtw_player_list(b, mut ids)
+        let first: u32 = if n > 0u32 { ids[0u64] } else { 0u32 }
+        let hp: bool = false
+        let ig: u32 = 0u32
+        if world_mirror.get_player(b.world_mirror.players, ev.player_id.to_u64()) is .Some(p) {
+            hp = p.has_pose
+            ig = p.inv_gen
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+
+        let st: Issue57DynState = std.hot.box_take<Issue57DynState>(sh)
+        if slot == st.slot {
+            st.seen.push(Issue57Seen {
+                hook_bit: a1,
+                ev: ev,
+                player_count: n,
+                first_player: first,
+                has_pose: hp,
+                inv_gen: ig,
+            })
+        }
+        std.hot.box_put<Issue57DynState>(sh, move st)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "issue_57_player_join_leave_event_context_and_mirror" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        provide { LiveGlDispatch } {
+            assert rt_server_event_kind_for_hook(wire.HOOK_PLAYER_JOIN) == wire.EV_PLAYER_JOIN
+            assert rt_server_event_kind_for_hook(wire.HOOK_PLAYER_LEAVE) == wire.EV_PLAYER_LEAVE
+
+            let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+            let se: u64 = test_glue_alloc_dual_ring(4096u64)
+            let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+            let inv_addr: u64 = RtC.mrt_alloc_zero(RT_INV_MIRROR_BYTES)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(ce)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            defer RtC.mrt_free(dg)
+            defer RtC.mrt_free(inv_addr)
+            defer RtC.mrt_free(f_addr)
+
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+            raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+            raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+            raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+            raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+            raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, 0u64)
+            raw_write_u64(f_addr + wire.HF_PLAYER_INV_ADDR, inv_addr)
+            raw_write_u32(f_addr + wire.HF_PLAYER_INV_GEN, 3u32)
+
+            rt_shutdown()
+            assert test_set_cfg(0u64, "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let slot: u32 = BUILTIN_MOD_COUNT
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
+            c0.mod_count = slot + 1u32
+            test_mount_module(mut c0, slot, wire.HOOK_PLAYER_JOIN | wire.HOOK_PLAYER_LEAVE)
+            c0.agent.mod_enabled[slot.to_u64()] = true
+            sync_mod_tables(mut c0, mut b0)
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let sh: u64 = std.hot.box_new<Issue57DynState>(Issue57DynState {
+                slot: slot,
+                seen: Vec.new<Issue57Seen>(),
+            })
+            defer {
+                let _drop: Issue57DynState = std.hot.box_take<Issue57DynState>(sh)
+            }
+
+            // 1. Direct HOOK_PLAYER_JOIN with HF_LOCAL_PLAYER_ENTITY == 0 hydrates player 42 without pose.
+            assert dual_ring_event_push(se, wire.EventRecord {
+                kind: wire.EV_PLAYER_JOIN,
+                mods: 0u16,
+                a: 42i32,
+                b: 0i32,
+                c: 0xFFFF_FFFFu32,
+            })
+            provide { Issue57MockDyn(sh) } {
+                let _rj: u32 = rt_dispatch_inner(f_addr, wire.HOOK_PLAYER_JOIN)
+            }
+
+            // 2. Direct HOOK_PLAYER_LEAVE keeps player 42 visible during hook, then removes afterward.
+            assert dual_ring_event_push(se, wire.EventRecord {
+                kind: wire.EV_PLAYER_LEAVE,
+                mods: 0u16,
+                a: 42i32,
+                b: 0i32,
+                c: 0xFFFF_FFFFu32,
+            })
+            provide { Issue57MockDyn(sh) } {
+                let _rl: u32 = rt_dispatch_inner(f_addr, wire.HOOK_PLAYER_LEAVE)
+            }
+
+            let c_after: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert world_mirror.player_count(c_after.world_mirror.players) == 0u64
+            assert !world_mirror.player_exists(c_after.world_mirror.players, 42u64)
+            std.hot.box_put<RuntimeCore>(ch, move c_after)
+
+            // 3. HOOK_SERVER_TICK ring drain path with inv_gen == 0 uses ensure_player_inv_entry (has_pose == false).
+            raw_write_u32(f_addr + wire.HF_PLAYER_INV_GEN, 0u32)
+            assert dual_ring_event_push(se, wire.EventRecord {
+                kind: wire.EV_PLAYER_JOIN,
+                mods: 0u16,
+                a: 99i32,
+                b: 0i32,
+                c: 0u32,
+            })
+            assert dual_ring_event_push(se, wire.EventRecord {
+                kind: wire.EV_PLAYER_LEAVE,
+                mods: 0u16,
+                a: 99i32,
+                b: 0i32,
+                c: 0u32,
+            })
+            provide { Issue57MockDyn(sh) } {
+                let _rt: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
+            }
+
+            let c_end: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert world_mirror.player_count(c_end.world_mirror.players) == 0u64
+            std.hot.box_put<RuntimeCore>(ch, move c_end)
+
+            let st: Issue57DynState = std.hot.box_take<Issue57DynState>(sh)
+            assert st.seen.len() == 4u64
+            assert st.seen[0u64].hook_bit == wire.HOOK_PLAYER_JOIN
+            assert st.seen[0u64].ev.hook_id == 11u16
+            assert st.seen[0u64].ev.player_id == 42u32
+            assert st.seen[0u64].ev.dim == -1i32
+            assert st.seen[0u64].player_count == 1u32 && st.seen[0u64].first_player == 42u32
+            assert !st.seen[0u64].has_pose
+            assert st.seen[0u64].inv_gen == 3u32
+
+            assert st.seen[1u64].hook_bit == wire.HOOK_PLAYER_LEAVE
+            assert st.seen[1u64].ev.hook_id == 12u16
+            assert st.seen[1u64].ev.player_id == 42u32
+            assert st.seen[1u64].player_count == 1u32 && st.seen[1u64].first_player == 42u32
+
+            assert st.seen[2u64].hook_bit == wire.HOOK_PLAYER_JOIN
+            assert st.seen[2u64].ev.hook_id == 11u16
+            assert st.seen[2u64].ev.player_id == 99u32
+            assert st.seen[2u64].player_count == 1u32 && st.seen[2u64].first_player == 99u32
+            assert !st.seen[2u64].has_pose
+            assert st.seen[2u64].inv_gen == 0u32
+
+            assert st.seen[3u64].hook_bit == wire.HOOK_PLAYER_LEAVE
+            assert st.seen[3u64].ev.hook_id == 12u16
+            assert st.seen[3u64].ev.player_id == 99u32
+            assert st.seen[3u64].player_count == 1u32 && st.seen[3u64].first_player == 99u32
+            std.hot.box_put<Issue57DynState>(sh, move st)
+        }
+    }
+}
+
 test "v41_rt_gbuffer_geom_drawn_and_msfu_identity_camera_merge" {
     let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
     defer gl_api.mock_gl_close(move mock)
@@ -14906,6 +15099,7 @@ test "active_screen_id_consumes_keys_and_suppresses_escape_mirror" {
             let out_open: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
             assert (out_open & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
             assert (raw_read_u64(f_addr + esc_off) & esc_bit) == 0u64
+            assert rt_bridge_active_screen_id() == 0u32
 
             // 3. Clearing active_screen_id mid-tick (a mod closing its screen on Escape) still suppresses mirroring.
             let slot: u32 = BUILTIN_MOD_COUNT
@@ -14913,6 +15107,8 @@ test "active_screen_id_consumes_keys_and_suppresses_escape_mirror" {
             defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
             let c_dyn: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
             let b_dyn: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b_dyn.active_screen_id = 17u32
+            b_dyn.screen_open = true
             ensure_mod_meta_len(mut c_dyn, mut b_dyn, (slot + 1u32).to_u64())
             c_dyn.mod_count = slot + 1u32
             test_mount_module(mut c_dyn, slot, wire.HOOK_CLIENT_TICK)
@@ -14954,6 +15150,266 @@ test "active_screen_id_consumes_keys_and_suppresses_escape_mirror" {
             let out_clear: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
             assert (out_clear & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
             assert (raw_read_u64(f_addr + esc_off) & esc_bit) == 0u64
+        }
+    }
+}
+
+priv struct Issue56DynState {
+    pub slot: u32
+    pub mode: u8
+    pub input_calls: u32
+    pub tick_calls: u32
+    pub input_before_tick: bool
+    pub saw_esc_in_input: bool
+    pub saw_esc_in_tick: bool
+}
+
+priv layer Issue56MockDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st: Issue56DynState = std.hot.box_take<Issue56DynState>(sh)
+        if slot == st.slot {
+            let bh: u64 = bridge_handle()
+            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let esc_tap: bool = bitmap_get(b.keys_tapped, marrow.KEY_ESCAPE)
+            if a1 == wire.HOOK_INPUT {
+                if st.tick_calls == 0u32 {
+                    st.input_before_tick = true
+                }
+                st.input_calls += 1u32
+                st.saw_esc_in_input = st.saw_esc_in_input || esc_tap
+                if st.mode == 1u8 && esc_tap {
+                    b.out_flags = b.out_flags | wire.OUT_CANCEL_EVENT
+                }
+            } else if a1 == wire.HOOK_CLIENT_TICK {
+                st.tick_calls += 1u32
+                st.saw_esc_in_tick = st.saw_esc_in_tick || esc_tap
+                if st.mode == 2u8 && esc_tap && b.active_screen_id != 0u32 {
+                    let _closed: bool = rtw_close_screen(mut b)
+                }
+            }
+            std.hot.box_put<HostBridge>(bh, move b)
+        }
+        std.hot.box_put<Issue56DynState>(sh, move st)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv fn issue_56_post_act_key(
+    ch: u64,
+    uh: u64,
+    tok: str,
+    port: u32,
+    key: str,
+) needs { sys.SysC, std.sys.Fs, std.sys.Clock, gl_api.GlDispatch, RtC } {
+    let body: str = "{\"type\":\"key\",\"key\":\"${key}\"}"
+    let req: Vec<u8> = test_http_req("POST", "/act", tok, port, body)
+    let c: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    let resp: Option<Vec<u8>> = dispatch_agent_http(mut c, mut ctx, 1i32, req.view_of())
+    std.hot.box_put<ui.UiContext>(uh, move ctx)
+    std.hot.box_put<RuntimeCore>(ch, move c)
+    assert test_http_status(resp.unwrap_or(Vec.new<u8>())) == 200u16
+}
+
+priv fn issue_56_get_state_body(
+    ch: u64,
+    uh: u64,
+    tok: str,
+    port: u32,
+) -> str needs { sys.SysC, std.sys.Fs, std.sys.Clock, gl_api.GlDispatch, RtC } {
+    let req: Vec<u8> = test_http_req("GET", "/state", tok, port, "")
+    let c: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    let resp: Option<Vec<u8>> = dispatch_agent_http(mut c, mut ctx, 2i32, req.view_of())
+    std.hot.box_put<ui.UiContext>(uh, move ctx)
+    std.hot.box_put<RuntimeCore>(ch, move c)
+    let (_h, body): (str, str) = test_w6_split_http(resp.unwrap_or(Vec.new<u8>()).view_of())
+    body
+}
+
+test "issue_56_escape_closes_active_screen_and_respects_cancel_and_focus" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+            let se: u64 = test_glue_alloc_dual_ring(4096u64)
+            let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(ce)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            defer RtC.mrt_free(dg)
+            defer RtC.mrt_free(f_addr)
+
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+            raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+            raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+            raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+            raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+
+            rt_shutdown()
+            assert test_set_cfg(0u64, "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let tok: str = "tok-issue-56"
+            let port: u32 = 43256u32
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let uh: u64 = ui_handle()
+            let esc_u64: u64 = marrow.KEY_ESCAPE.to_u64()
+            let esc_off: u64 = wire.HF_KEY_BITMAP + (esc_u64 >> 6u64) * 8u64
+            let esc_bit: u64 = 1u64 << (esc_u64 & 63u64)
+            let pop_buf: [u8; 64] = [0u8; 64]
+
+            let c_init: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_init.agent = agent.new_offline("", "26.1.2", tok, port)
+            assert world_mirror.ensure_player_inv_entry(mut c_init.world_mirror.players, 42u64)
+            sync_bridge_from_core(mut c_init, false, false, f_addr)
+            let b_open: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert rtw_open_screen(mut b_open, 42u32, 17u16, 0i32, 1i32, 64i32, 2i32)
+            std.hot.box_put<HostBridge>(bh, move b_open)
+            let _fl0: u32 = flush_bridge_outputs(mut c_init, f_addr)
+            rt_sync_agent_state_telemetry(mut c_init)
+            std.hot.box_put<RuntimeCore>(ch, move c_init)
+
+            let .Some((op0, fl0, _l0)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+            assert op0 == wire.CMD_OPEN_SCREEN && fl0 == 1u16
+            assert rt_bridge_active_screen_id() == 17u32
+            assert issue_56_get_state_body(ch, uh, tok, port).contains("\"mc_screen_open\":true")
+
+            // (a1) KEY_E does not close an active mod screen.
+            issue_56_post_act_key(ch, uh, tok, port, "e")
+            let _out_e: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert rt_bridge_active_screen_id() == 17u32
+            assert dual_ring_cmd_pop(cc, mut pop_buf) is .None
+
+            // (a2) Focused text input consumes the first Escape to clear focus without closing the screen.
+            let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            ctx_f.focused_id = "demo:search"
+            std.hot.box_put<ui.UiContext>(uh, move ctx_f)
+            issue_56_post_act_key(ch, uh, tok, port, "escape")
+            let out_f: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (out_f & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
+            assert !ui_has_focused_input()
+            assert rt_bridge_active_screen_id() == 17u32
+            assert dual_ring_cmd_pop(cc, mut pop_buf) is .None
+            assert (raw_read_u64(f_addr + esc_off) & esc_bit) == 0u64
+
+            // (a3) Without .Input/.ClientTick hooks, POST /act escape closes the screen and keeps Escape out of HF_KEY_BITMAP.
+            issue_56_post_act_key(ch, uh, tok, port, "escape")
+            let out_close: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (out_close & wire.OUT_GRAB_CURSOR) != 0u32
+            assert (out_close & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
+            assert rt_bridge_active_screen_id() == 0u32
+            assert issue_56_get_state_body(ch, uh, tok, port).contains("\"mc_screen_open\":false")
+            let .Some((op_c, fl_c, _lc)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+            assert op_c == wire.CMD_OPEN_SCREEN && fl_c == 0u16
+            assert dual_ring_cmd_pop(cc, mut pop_buf) is .None
+            assert (raw_read_u64(f_addr + esc_off) & esc_bit) == 0u64
+
+            // (b) Mod cancelling Escape via OUT_CANCEL_EVENT in on_input keeps the screen open.
+            let slot: u32 = BUILTIN_MOD_COUNT
+            RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+            defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+            let c_m: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b_m: HostBridge = std.hot.box_take<HostBridge>(bh)
+            ensure_mod_meta_len(mut c_m, mut b_m, (slot + 1u32).to_u64())
+            c_m.mod_count = slot + 1u32
+            test_mount_module(mut c_m, slot, wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK)
+            c_m.agent.mod_enabled[slot.to_u64()] = true
+            sync_mod_tables(mut c_m, mut b_m)
+            b_m.active_screen_id = 17u32
+            b_m.screen_open = true
+            std.hot.box_put<HostBridge>(bh, move b_m)
+            std.hot.box_put<RuntimeCore>(ch, move c_m)
+
+            let sh: u64 = std.hot.box_new<Issue56DynState>(Issue56DynState {
+                slot: slot,
+                mode: 1u8,
+                input_calls: 0u32,
+                tick_calls: 0u32,
+                input_before_tick: false,
+                saw_esc_in_input: false,
+                saw_esc_in_tick: false,
+            })
+            defer {
+                let _drop: Issue56DynState = std.hot.box_take<Issue56DynState>(sh)
+            }
+
+            issue_56_post_act_key(ch, uh, tok, port, "escape")
+            provide { Issue56MockDyn(sh) } {
+                let out_cancel: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+                assert (out_cancel & wire.OUT_CANCEL_EVENT) != 0u32
+                assert (out_cancel & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
+            }
+            assert rt_bridge_active_screen_id() == 17u32
+            assert dual_ring_cmd_pop(cc, mut pop_buf) is .None
+            assert (raw_read_u64(f_addr + esc_off) & esc_bit) == 0u64
+
+            let st_b: Issue56DynState = std.hot.box_take<Issue56DynState>(sh)
+            assert st_b.input_calls == 1u32 && st_b.tick_calls == 1u32
+            assert st_b.input_before_tick
+            assert st_b.saw_esc_in_input
+            assert !st_b.saw_esc_in_tick
+            st_b.mode = 2u8
+            st_b.input_calls = 0u32
+            st_b.tick_calls = 0u32
+            st_b.saw_esc_in_input = false
+            st_b.saw_esc_in_tick = false
+            std.hot.box_put<Issue56DynState>(sh, move st_b)
+
+            // (c) Mod closing the screen itself on Escape in on_client_tick emits only one CMD_OPEN_SCREEN close.
+            issue_56_post_act_key(ch, uh, tok, port, "escape")
+            provide { Issue56MockDyn(sh) } {
+                let out_self: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+                assert (out_self & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
+            }
+            assert rt_bridge_active_screen_id() == 0u32
+            let .Some((op_s, fl_s, _ls)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+            assert op_s == wire.CMD_OPEN_SCREEN && fl_s == 0u16
+            assert dual_ring_cmd_pop(cc, mut pop_buf) is .None
+            assert (raw_read_u64(f_addr + esc_off) & esc_bit) == 0u64
+
+            let st_c: Issue56DynState = std.hot.box_take<Issue56DynState>(sh)
+            assert st_c.saw_esc_in_tick
+            std.hot.box_put<Issue56DynState>(sh, move st_c)
+
+            // (d) Physical Escape on HOOK_INPUT closes an open screen and returns OUT_CANCEL_EVENT.
+            let c_p: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            test_mount_module(mut c_p, slot, 0u64)
+            let b_p: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b_p.active_screen_id = 17u32
+            b_p.screen_open = true
+            std.hot.box_put<HostBridge>(bh, move b_p)
+            std.hot.box_put<RuntimeCore>(ch, move c_p)
+
+            assert dual_ring_event_push(ce, wire.EventRecord {
+                kind: wire.EV_KEY,
+                mods: 0u16,
+                a: marrow.KEY_ESCAPE.to_i32(),
+                b: 1i32,
+                c: 0u32,
+            })
+            let out_phys: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+            assert (out_phys & wire.OUT_CANCEL_EVENT) != 0u32
+            assert (out_phys & wire.OUT_GRAB_CURSOR) != 0u32
+            assert rt_bridge_active_screen_id() == 0u32
+            let .Some((op_p, fl_p, _lp)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+            assert op_p == wire.CMD_OPEN_SCREEN && fl_p == 0u16
+            assert dual_ring_cmd_pop(cc, mut pop_buf) is .None
         }
     }
 }

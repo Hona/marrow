@@ -1439,6 +1439,10 @@ priv fn rt_server_event_kind_for_hook(hook_bit: u64) -> u16 {
         wire.EV_CHUNK_UNLOAD
     } else if hook_bit == wire.HOOK_COMMAND_EXEC {
         wire.EV_COMMAND_EXEC
+    } else if hook_bit == wire.HOOK_PLAYER_JOIN {
+        wire.EV_PLAYER_JOIN
+    } else if hook_bit == wire.HOOK_PLAYER_LEAVE {
+        wire.EV_PLAYER_LEAVE
     } else {
         0u16
     }
@@ -1650,7 +1654,79 @@ priv fn rt_decode_server_event(
         ctx.meta_id = ev.c
         return (wire.HOOK_COMMAND_EXEC, ctx)
     }
+    if ev.kind == wire.EV_PLAYER_JOIN || ev.kind == wire.EV_PLAYER_LEAVE {
+        let hook_bit: u64 = if ev.kind == wire.EV_PLAYER_JOIN {
+            wire.HOOK_PLAYER_JOIN
+        } else {
+            wire.HOOK_PLAYER_LEAVE
+        }
+        let ev_eid: u64 = rt_i32_pair_to_u64(ev.a, ev.b)
+        let actor_eid: u64 = if ev_eid != 0u64 { ev_eid } else { ent }
+        ctx.hook_id = rt_hook_bit_to_id(hook_bit)
+        ctx.player_id = (actor_eid & 0xFFFF_FFFFu64).to_u32()
+        if ev.c != 0u32 {
+            ctx.dim = rt_u32_bits_to_i32(ev.c)
+        }
+        return (hook_bit, ctx)
+    }
     (0u64, marrow.event_context_empty())
+}
+
+priv fn rt_mirror_ensure_joined_in(
+    frame_bytes: [u8],
+    mut players: world_mirror.PlayerMirror,
+    joined_eid: u64,
+    frame_player: u64,
+) needs { sys.SysC } {
+    let inv_addr: u64 = wire.get_u64_le(frame_bytes, wire.HF_PLAYER_INV_ADDR)
+    let inv_gen: u32 = wire.get_u32_le(frame_bytes, wire.HF_PLAYER_INV_GEN)
+    if world_mirror.player_count(players) == 0u64
+        && (frame_player == 0u64 || frame_player == joined_eid)
+        && inv_addr != 0u64
+        && inv_gen != 0u32
+    {
+        let raw: [u8; 1008] = [0u8; 1008]
+        sys.SysC.msys_mem_copy(inv_addr, mut raw)
+        let _ok: bool = world_mirror.decode_player_inv_snapshot(mut players, joined_eid, inv_gen, raw)
+    } else {
+        let _ok: bool = world_mirror.ensure_player_inv_entry(mut players, joined_eid)
+    }
+}
+
+priv fn rt_mirror_register_joined_player(
+    mut core: RuntimeCore,
+    joined_eid: u64,
+    frame_player: u64,
+) needs { sys.SysC, RtC } {
+    if joined_eid == 0u64 {
+        return
+    }
+    if core.world_borrowed_to_bridge {
+        let bh: u64 = bridge_handle()
+        if bh != 0u64 {
+            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            defer std.hot.box_put<HostBridge>(bh, move b)
+            rt_mirror_ensure_joined_in(core.frame.bytes, mut b.world_mirror.players, joined_eid, frame_player)
+            return
+        }
+    }
+    rt_mirror_ensure_joined_in(core.frame.bytes, mut core.world_mirror.players, joined_eid, frame_player)
+}
+
+priv fn rt_mirror_remove_left_player(mut core: RuntimeCore, left_eid: u64) needs { RtC } {
+    if left_eid == 0u64 {
+        return
+    }
+    if core.world_borrowed_to_bridge {
+        let bh: u64 = bridge_handle()
+        if bh != 0u64 {
+            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            defer std.hot.box_put<HostBridge>(bh, move b)
+            let _rm: bool = world_mirror.remove_player(mut b.world_mirror.players, left_eid)
+            return
+        }
+    }
+    let _rm: bool = world_mirror.remove_player(mut core.world_mirror.players, left_eid)
 }
 
 priv fn rt_event_from_frame(
@@ -3425,6 +3501,51 @@ priv fn rt_apply_agent_mouse_mirror(
         RtC.mrt_slot_set(SLOT_AGENT_MOUSE_MIRROR, next_raw)
     }
     if next_owned != 0u32 { wire.OUT_MOVEMENT_OVERRIDE } else { 0u32 }
+}
+
+priv fn rt_finish_escape_press(
+    mut core: RuntimeCore,
+    active_screen_before: u32,
+    out_flags: u32,
+    emit_cancel: bool,
+) -> u32 needs { sys.SysC, RtC } {
+    if (out_flags & wire.OUT_CANCEL_EVENT) != 0u32 {
+        rt_gl_aux_clear_agent_key(marrow.KEY_ESCAPE)
+        return 0u32
+    }
+    let cancel_bit: u32 = if emit_cancel { wire.OUT_CANCEL_EVENT } else { 0u32 }
+    if ui_has_focused_input() {
+        let uh: u64 = ui_handle()
+        if uh != 0u64 {
+            let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            ui.clear_focus(mut ctx)
+            std.hot.box_put<ui.UiContext>(uh, move ctx)
+        }
+        rt_clear_consumed_escape_keys(mut core)
+        rt_gl_aux_clear_agent_key(marrow.KEY_ESCAPE)
+        return cancel_bit
+    }
+    if active_screen_before == 0u32 {
+        return 0u32
+    }
+    let extra_flags: u32 = 0u32
+    let closed: bool = false
+    if rt_bridge_active_screen_id() != 0u32 {
+        let bh: u64 = bridge_handle()
+        if bh != 0u64 {
+            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            closed = rtw_close_screen(mut b)
+            extra_flags = b.out_flags
+            b.out_flags = 0u32
+            std.hot.box_put<HostBridge>(bh, move b)
+        }
+    }
+    rt_clear_consumed_escape_keys(mut core)
+    rt_gl_aux_clear_agent_key(marrow.KEY_ESCAPE)
+    if closed || rt_bridge_active_screen_id() == 0u32 {
+        rt_sync_agent_state_telemetry(mut core)
+    }
+    extra_flags | cancel_bit
 }
 
 priv fn drain_agent_actions(
@@ -6943,10 +7064,15 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     let prev_mouse_clicked: bool = core.mouse_clicked
     let prev_mouse_rclicked: bool = core.mouse_right_clicked
     let prev_scroll_y: f32 = core.scroll_y
+    let esc_tapped_before: bool = hook_bit == wire.HOOK_INPUT && bitmap_get(core.keys_tapped_tick, marrow.KEY_ESCAPE)
+    let esc_down_before: bool = hook_bit == wire.HOOK_INPUT && bitmap_get(core.keys_down, marrow.KEY_ESCAPE)
     if hook_bit == wire.HOOK_INPUT || hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_FRAME_BEGIN {
         drain_event_ring(mut core)
         sync_frame_keys(mut core)
     }
+    let input_escape_pressed: bool = hook_bit == wire.HOOK_INPUT
+        && ((!esc_tapped_before && bitmap_get(core.keys_tapped_tick, marrow.KEY_ESCAPE))
+            || (!esc_down_before && bitmap_get(core.keys_down, marrow.KEY_ESCAPE)))
     let fb_ring_ns: u64 = 0u64
     let fb_rebuild_ns: u64 = 0u64
     if hook_bit == wire.HOOK_FRAME_BEGIN {
@@ -7086,11 +7212,18 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
         let screen_consumed_before: bool = marrow_screen_consuming_keys(core, 0u32)
         let panel_open_before: bool = rt_has_open_marrow_panel(core)
+        let active_screen_before: u32 = rt_bridge_active_screen_id()
         let _cmds_ok: bool = drain_agent_actions(mut core)
+        let (had_agent_key_down, had_agent_escape): (bool, bool) = rt_gl_aux_take_agent_key_pending()
         write_fog_override(mut core, frame_addr)
         let _world_ok: bool = drain_world_actions(mut core)
         out_flags = out_flags | step_bot_controller(mut core, frame_addr)
         sync_bridge_from_core(mut core, false, false, frame_addr)
+        if had_agent_key_down && has_subscribed_dyn_mods_with(core, wire.HOOK_INPUT) {
+            out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, wire.HOOK_INPUT)
+            out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
+            sync_bridge_from_core(mut core, false, false, frame_addr)
+        }
 
         if rt_shader_host_active(core) && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
             rt_sync_shader_host_tick(mut core, bh)
@@ -7099,6 +7232,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
         out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
+        if had_agent_escape {
+            out_flags = out_flags | rt_finish_escape_press(mut core, active_screen_before, out_flags, false)
+        }
         let screen_consumed: bool = screen_consumed_before || marrow_screen_consuming_keys(core, out_flags)
         let mouse_suppressed: bool = screen_consumed || panel_open_before || rt_has_open_marrow_panel(core)
         out_flags = out_flags | rt_gl_aux_apply_agent_key_mirror(mut core, frame_addr, screen_consumed, true)
@@ -7124,6 +7260,11 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 }
                 let (ev_hook, ev_ctx): (u64, marrow.EventContext) =
                     rt_decode_server_event(sev, core.frame.bytes, frame_player, core.clot_addrs, core.clot_lens, core.clot_gens)
+                if sev.kind == wire.EV_PLAYER_JOIN {
+                    let ev_eid: u64 = rt_i32_pair_to_u64(sev.a, sev.b)
+                    let joined_eid: u64 = if ev_eid != 0u64 { ev_eid } else { frame_player }
+                    rt_mirror_register_joined_player(mut core, joined_eid, frame_player)
+                }
                 if sev.kind == wire.EV_CHUNK_UNLOAD {
                     let _tp_act: Option<bool> = rt_gl_aux_terrain_on_chunk_unload(
                         false,
@@ -7162,6 +7303,11 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                         }
                         rt_set_bridge_current_event(marrow.event_context_empty())
                     }
+                }
+                if sev.kind == wire.EV_PLAYER_LEAVE {
+                    let ev_eid: u64 = rt_i32_pair_to_u64(sev.a, sev.b)
+                    let left_eid: u64 = if ev_eid != 0u64 { ev_eid } else { frame_player }
+                    rt_mirror_remove_left_player(mut core, left_eid)
                 }
                 sei += 1u64
             }
@@ -7909,6 +8055,20 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 },
                 .None => rt_event_from_frame(core.frame.bytes, hook_bit, frame_player),
             }
+            let player_actor_eid: u64 = if want_kind == wire.EV_PLAYER_JOIN || want_kind == wire.EV_PLAYER_LEAVE {
+                match matched {
+                    .Some(ev) => {
+                        let ev_eid: u64 = rt_i32_pair_to_u64(ev.a, ev.b)
+                        if ev_eid != 0u64 { ev_eid } else { frame_player }
+                    },
+                    .None => frame_player,
+                }
+            } else {
+                0u64
+            }
+            if want_kind == wire.EV_PLAYER_JOIN {
+                rt_mirror_register_joined_player(mut core, player_actor_eid, frame_player)
+            }
             if want_kind == wire.EV_CHUNK_UNLOAD {
                 let _tp_act: Option<bool> = rt_gl_aux_terrain_on_chunk_unload(
                     false,
@@ -7940,6 +8100,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     rt_clear_command_text_state(mut core, frame_addr)
                 }
                 rt_set_bridge_current_event(marrow.event_context_empty())
+            }
+            if want_kind == wire.EV_PLAYER_LEAVE {
+                rt_mirror_remove_left_player(mut core, player_actor_eid)
             }
         }
         dyn_dispatched = true
@@ -8028,6 +8191,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             }
         }
     } else if hook_bit == wire.HOOK_INPUT {
+        let active_screen_before: u32 = rt_bridge_active_screen_id()
         sync_bridge_from_core(mut core, false, false, frame_addr)
         let bs_consumed: bool = false
         if !bs_consumed {
@@ -8035,6 +8199,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
         dyn_dispatched = true
         out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
+        if input_escape_pressed {
+            out_flags = out_flags | rt_finish_escape_press(mut core, active_screen_before, out_flags, true)
+        }
     } else if hook_bit == wire.HOOK_FRAME_END {
         if core.agent.quit_requested {
             out_flags = out_flags | wire.OUT_QUIT

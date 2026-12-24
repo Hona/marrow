@@ -1231,6 +1231,10 @@ priv struct RtGlAux {
     pub agent_key_tap: [u64; 8]
     pub agent_key_last_mirrored: [u64; 8]
     pub agent_key_mirror_active: bool
+    /// True when a synthetic agent key press arrived since the previous `HOOK_CLIENT_TICK`.
+    pub agent_key_down_pending: bool
+    /// True when a synthetic agent Escape key press arrived since the previous `HOOK_CLIENT_TICK`.
+    pub agent_escape_pending: bool
     /// Bitmask of built-in mod slots (`0..BUILTIN_MOD_COUNT`) shadowed by mounted `.clot` entries.
     pub builtin_shadowed_mask: u8
     /// Maps 1-based `HostBridge` `Gpu.mesh_upload_v32` handles to `batch3d` mesh slot IDs.
@@ -1365,6 +1369,8 @@ priv fn RtGlAux.new() -> RtGlAux {
         agent_key_tap: [0u64; 8],
         agent_key_last_mirrored: [0u64; 8],
         agent_key_mirror_active: false,
+        agent_key_down_pending: false,
+        agent_escape_pending: false,
         builtin_shadowed_mask: 0u8,
         batch3d_mesh_map: Map.new<u32, u32>(),
         batch3d_tex_map: Map.new<u32, u32>(),
@@ -1612,6 +1618,8 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     aux.agent_key_tap = [0u64; 8]
     aux.agent_key_last_mirrored = [0u64; 8]
     aux.agent_key_mirror_active = false
+    aux.agent_key_down_pending = false
+    aux.agent_escape_pending = false
     aux.builtin_shadowed_mask = 0u8
     aux.batch3d_mesh_map.clear()
     aux.batch3d_tex_map.clear()
@@ -5407,18 +5415,54 @@ priv fn rt_is_mirrorable_agent_key(code: u32) -> bool {
 }
 
 priv fn rt_gl_aux_record_agent_key(code: u32, down: bool) needs { RtC } {
-    if !rt_is_mirrorable_agent_key(code) {
+    let mirrorable: bool = rt_is_mirrorable_agent_key(code)
+    if !down && !mirrorable {
         return
     }
     let h: u64 = rt_gl_aux_ensure_slot()
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
     if down {
-        aux.agent_key_held = bitmap_set(mut aux.agent_key_held, code, true)
-        aux.agent_key_tap = bitmap_set(mut aux.agent_key_tap, code, true)
-    } else {
-        aux.agent_key_held = bitmap_set(mut aux.agent_key_held, code, false)
+        aux.agent_key_down_pending = true
+        if code == marrow.KEY_ESCAPE {
+            aux.agent_escape_pending = true
+        }
     }
+    if mirrorable {
+        if down {
+            aux.agent_key_held = bitmap_set(mut aux.agent_key_held, code, true)
+            aux.agent_key_tap = bitmap_set(mut aux.agent_key_tap, code, true)
+        } else {
+            aux.agent_key_held = bitmap_set(mut aux.agent_key_held, code, false)
+        }
+    }
+}
+
+priv fn rt_gl_aux_take_agent_key_pending() -> (bool, bool) needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return (false, false)
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    let out: (bool, bool) = (aux.agent_key_down_pending, aux.agent_escape_pending)
+    aux.agent_key_down_pending = false
+    aux.agent_escape_pending = false
+    std.hot.box_put<RtGlAux>(h, move aux)
+    out
+}
+
+priv fn rt_gl_aux_clear_agent_key(code: u32) needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    aux.agent_key_held = bitmap_set(mut aux.agent_key_held, code, false)
+    aux.agent_key_tap = bitmap_set(mut aux.agent_key_tap, code, false)
+    if code == marrow.KEY_ESCAPE {
+        aux.agent_escape_pending = false
+    }
+    std.hot.box_put<RtGlAux>(h, move aux)
 }
 
 priv fn rt_gl_aux_record_agent_mouse(events: [agent.PendingMouse]) needs { RtC } {
