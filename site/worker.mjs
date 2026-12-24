@@ -1,7 +1,7 @@
 const VIDEO_PATH_RE = /^\/media\/.*\.(?:webm|mp4)$/i;
 const IMMUTABLE_TRAILER_RE = /^\/media\/trailer\/trailer-[a-z0-9-]+\.[0-9a-f]{8}\.(?:webm|mp4)$/i;
 const SINGLE_BYTE_RANGE_RE = /^(\d*)-(\d*)$/;
-const VIDEO_CACHE_CONTROL = "public, max-age=86400";
+const VIDEO_CACHE_CONTROL = "public, max-age=2592000, stale-while-revalidate=2592000";
 const IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
 
 function defaultVideoContentType(pathname) {

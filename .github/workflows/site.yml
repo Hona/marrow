@@ -248,11 +248,20 @@ jobs:
         shell: bash
         run: bun install --frozen-lockfile
 
+      - name: Install WebP encoder for registry covers
+        if: steps.blood-cfg.outputs.available == 'true'
+        shell: bash
+        run: |
+          if ! command -v cwebp >/dev/null 2>&1 && ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends webp
+          fi
+
       - name: Generate API docs, receipts, and registry
         if: steps.blood-cfg.outputs.available == 'true'
         working-directory: site
         env:
           REGISTRY_DIR: ${{ github.workspace }}/.registry
+          REQUIRE_MEDIA_MIRROR: "1"
         shell: bash
         run: bun run gen:docs && bun run gen:registry
 
@@ -267,6 +276,7 @@ jobs:
         working-directory: site
         env:
           REGISTRY_DIR: ${{ github.workspace }}/.registry
+          REQUIRE_MEDIA_MIRROR: "1"
         shell: bash
         run: bun run build
 

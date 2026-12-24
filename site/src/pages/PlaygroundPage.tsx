@@ -42,6 +42,9 @@ function parseManifestClient(src: string) {
   return { id, side, knownCaps, unknownCaps, mask: mask >>> 0, hasHost };
 }
 
+/** Replaced on the client by vite.config.ts to preload the lazy chunk. */
+export function preloadPlaygroundPage(): void {}
+
 export function PlaygroundPage() {
   const [sectId, setSectId] = useState<number>(4);
   const [manifest, setManifest] = useState(INITIAL_MANIFEST);

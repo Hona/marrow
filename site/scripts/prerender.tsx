@@ -8,6 +8,7 @@
  */
 import { readdir, rm, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import { transform as transformCss } from "lightningcss";
 import { CATALOG_MODS, CATALOG_PACKS, CATALOG_SHADERS, SIGNATURE_SHADERS } from "../src/data/catalogData";
 import { SITE_COUNTS } from "../src/data/siteData";
 import { HERO_TRAILER } from "../src/data/trailer.generated";
@@ -555,7 +556,47 @@ async function verifyApiDataIntegrity(): Promise<{ pkgJsonCount: number; searchI
   return { pkgJsonCount: entries.length, searchIndexBytes: searchFile.size };
 }
 
-async function findApiRouteHeadTags(template: string): Promise<string> {
+function minifyCss(filename: string, raw: string): string {
+  const res = transformCss({
+    filename,
+    code: Buffer.from(raw, "utf8"),
+    minify: true,
+    errorRecovery: true,
+  });
+  return Buffer.from(res.code).toString("utf8");
+}
+
+const APP_SPECULATION_RULES =
+  '<script type="speculationrules">' +
+  JSON.stringify({
+    prerender: [{ where: { href_matches: "/docs/*" }, eagerness: "moderate" }],
+  }) +
+  "</script>";
+
+const DOCS_SPECULATION_RULES =
+  '<script type="speculationrules">' +
+  JSON.stringify({
+    prerender: [
+      {
+        where: {
+          and: [
+            { href_matches: "/*" },
+            { not: { href_matches: "/docs/*" } },
+            { not: { href_matches: "/*.md" } },
+            { not: { href_matches: "/*.txt" } },
+            { not: { href_matches: "/*.json" } },
+            { not: { href_matches: "/*.xml" } },
+            { not: { href_matches: "/*.sh" } },
+            { not: { href_matches: "/*.ps1" } },
+          ],
+        },
+        eagerness: "moderate",
+      },
+    ],
+  }) +
+  "</script>";
+
+async function findLazyRouteHeadTags(template: string, jsPattern: RegExp, cssPattern: RegExp): Promise<string> {
   const assetsDir = join(DIST_DIR, "assets");
   if (!(await dirExists(assetsDir))) return "";
   const files = await readdir(assetsDir);
@@ -563,18 +604,26 @@ async function findApiRouteHeadTags(template: string): Promise<string> {
   for (const f of files.sort()) {
     const href = `/assets/${escapeAttr(f)}`;
     if (template.includes(href)) continue;
-    if (/^ApiPage-[^/]+\.css$/.test(f)) {
-      const apiCss = await Bun.file(join(assetsDir, f)).text();
-      if (!/<\/style/i.test(apiCss)) {
-        tags.push(`<style>${apiCss}</style>`);
+    if (cssPattern.test(f)) {
+      const css = await Bun.file(join(assetsDir, f)).text();
+      if (!/<\/style/i.test(css)) {
+        tags.push(`<style>${css}</style>`);
       } else {
         tags.push(`<link rel="stylesheet" crossorigin href="${href}" />`);
       }
-    } else if (/^(ApiPage|apiLoader|data-api-manifest)-[^/]+\.js$/.test(f)) {
-      tags.push(`<link rel="modulepreload" crossorigin href="${href}" />`);
+    } else if (jsPattern.test(f)) {
+      tags.push(`<link fetchpriority="low" rel="modulepreload" crossorigin href="${href}" />`);
     }
   }
   return tags.join("\n    ");
+}
+
+function findApiRouteHeadTags(template: string): Promise<string> {
+  return findLazyRouteHeadTags(
+    template,
+    /^(ApiPage|apiLoader|data-api-manifest|data-marrow-seed)-[^/]+\.js$/,
+    /^ApiPage-[^/]+\.css$/
+  );
 }
 
 async function findDocsRouteHeadTags(template: string): Promise<string> {
@@ -615,14 +664,34 @@ const DOCS_SIDE_COLLAPSE_BTN =
   '<svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="0"/><path d="M9 4v16"/></svg>' +
   "</button>";
 
-// Wires the shared TopNav mobile drawer and Mac shortcut label on static Bloodline pages.
-// Bloodline's SPA router only swaps .page, so this header and listener stay mounted.
+// Wires the shared TopNav mobile drawer, Mac shortcut label, bfcache guard, and instant
+// outbound prefetch/prerender on static Bloodline pages. Bloodline's SPA router only swaps
+// .page, so this header and its listeners stay mounted across /docs/* navigations.
 const DOCS_TOPNAV_SCRIPT =
   "<script>(function(){" +
+  // Bloodline calls history.replaceState inside pagehide, which makes Chromium evict /docs/
+  // from bfcache (IgnoreEventAndEvict). scrollend and pushState already persist scrollY.
+  "var hiding=false,origRS=history.replaceState;" +
+  "addEventListener('pagehide',function(){hiding=true;setTimeout(function(){hiding=false;},0);},true);" +
+  "addEventListener('pageshow',function(){hiding=false;},true);" +
+  "history.replaceState=function(){if(hiding)return;return origRS.apply(this,arguments);};" +
   "var h=document.querySelector('.topnav');if(!h)return;" +
   "var k=h.querySelector('.nav-search-key'),sb=h.querySelector('.nav-search');" +
   "if(/Mac|iPhone|iPad|iPod/i.test(navigator.platform||navigator.userAgent)){" +
   "if(k)k.textContent='\\u2318 K';if(sb)sb.title='Search (\\u2318 K)';}" +
+  // Prefetch/prerender main-site routes when leaving /docs/ so TopNav feels like one SPA.
+  "var hasSR=typeof HTMLScriptElement!=='undefined'&&HTMLScriptElement.supports&&HTMLScriptElement.supports('speculationrules');" +
+  "var pf=new Map(),inf=new Map(),pr=new Map(),warmedAt=0,ht=0,TTL=50000;" +
+  "function okNet(strict){if(document.prerendering)return false;var c=navigator.connection;if(!c)return true;if(c.saveData)return false;var e=c.effectiveType;if(e==='slow-2g'||e==='2g')return false;return !strict||e!=='3g';}" +
+  "function addPR(u){if(!hasSR||pr.has(u))return;if(pr.size>=2){var o=pr.keys().next().value,oe=pr.get(o);if(oe)oe.remove();pr.delete(o);}var s=document.createElement('script');s.type='speculationrules';s.textContent=JSON.stringify({prerender:[{urls:[u],eagerness:'immediate'}]});document.head.appendChild(s);pr.set(u,s);}" +
+  "function outUrl(a){if(!a||a.target==='_blank'||a.origin!==location.origin)return null;var p=a.pathname;if(p.startsWith('/docs'))return null;return p+a.search;}" +
+  "function warmFetch(u){var t=pf.get(u);if(t&&Date.now()-t<TTL)return Promise.resolve();var x=inf.get(u);if(x)return x;" +
+  "var q=fetch(u,{credentials:'same-origin',priority:'low'}).then(function(r){return r.ok?r.arrayBuffer().then(function(){pf.set(u,Date.now());}):0;}).catch(function(){}).finally(function(){inf.delete(u);});inf.set(u,q);return q;}" +
+  "function warmUrl(u,render){if(!u||!okNet(render))return;var q=warmFetch(u);if(render&&hasSR)q.then(function(){if(okNet(true))addPR(u);});}" +
+  "h.addEventListener('pointerenter',function(){if(Date.now()-warmedAt<TTL||!okNet(true))return;warmedAt=Date.now();['/','/mods/','/packs/','/shaders/','/api/','/download/'].forEach(function(u){warmFetch(u);});},{passive:true});" +
+  "h.addEventListener('pointerover',function(e){var a=e.target.closest&&e.target.closest('a'),u=outUrl(a);if(!u)return;warmUrl(u,false);if(ht)clearTimeout(ht);ht=setTimeout(function(){ht=0;warmUrl(u,true);},50);},{passive:true});" +
+  "h.addEventListener('pointerout',function(e){if(ht&&e.target.closest&&e.target.closest('a')){clearTimeout(ht);ht=0;}},{passive:true});" +
+  "['pointerdown','touchstart','focusin'].forEach(function(t){h.addEventListener(t,function(e){var a=e.target.closest&&e.target.closest('a'),u=outUrl(a);if(u)warmUrl(u,true);},{passive:true});});" +
   "var btn=h.querySelector('.nav-menu-btn'),nav=h.querySelector('#primary-nav');" +
   "if(!btn||!nav)return;" +
   "var openSvg=btn.innerHTML;" +
@@ -663,6 +732,39 @@ async function injectDocsTopNav(docsDir: string, renderTopNav: (url: string) => 
       thumbs.add(rel.replace(/\\/g, "/"));
     }
   }
+  // Prepare minified inline CSS for Bloodline's app.*.css and marrow.css so /docs/* has
+  // zero render-blocking stylesheet round trips (and zero max-age=0 revalidation on marrow.css).
+  // A disabled marker <link rel="stylesheet"> keeps Bloodline's SPA version check intact without fetching.
+  const marrowCssFile = Bun.file(join(docsDir, "marrow.css"));
+  const marrowCssMin = (await marrowCssFile.exists())
+    ? minifyCss("marrow.css", await marrowCssFile.text())
+    : "";
+  const appCssCache = new Map<string, { markerHref: string; inlineHtml: string }>();
+  const getInlineDocsCss = async (appHref: string): Promise<{ markerHref: string; inlineHtml: string } | null> => {
+    const cached = appCssCache.get(appHref);
+    if (cached) return cached;
+    if (!appHref.startsWith("/docs/") || appHref.includes("..")) return null;
+    const appFile = Bun.file(join(DIST_DIR, appHref.slice(1)));
+    if (!(await appFile.exists())) return null;
+    const appCssMin = minifyCss(basename(appHref), await appFile.text());
+    if (/<\/style/i.test(appCssMin) || /<\/style/i.test(marrowCssMin)) return null;
+    const hasher = new Bun.CryptoHasher("sha256");
+    hasher.update(appCssMin);
+    hasher.update("\0");
+    hasher.update(marrowCssMin);
+    const v = hasher.digest("hex").slice(0, 8);
+    const markerHref = `${appHref}?v=${v}`;
+    const inlineHtml =
+      `<link rel="stylesheet" href="${escapeAttr(markerHref)}" disabled>` +
+      `<style>${appCssMin}</style>` +
+      (marrowCssMin ? `<style>${marrowCssMin}</style>` : "");
+    const entry = { markerHref, inlineHtml };
+    appCssCache.set(appHref, entry);
+    return entry;
+  };
+  const appCssLinkRe = /<link rel="stylesheet" href="(\/docs\/_bl\/app\.[^"]+\.css)">/;
+  const marrowCssLinkRe = /<link rel="stylesheet" href="\/docs\/marrow\.css">/;
+
   const glob = new Bun.Glob("**/*.html");
   let count = 0;
   let already = 0;
@@ -705,10 +807,22 @@ async function injectDocsTopNav(docsDir: string, renderTopNav: (url: string) => 
         return open + updated + close;
       }
     );
-    if (lcpCardPreload) headExtra += lcpCardPreload;
+    if (lcpCardPreload) headExtra = lcpCardPreload + headExtra;
 
-    let next = withThumbs
-      .replace("</head>", () => `${headExtra}</head>`)
+    let styled = withThumbs;
+    const appCssMatch = appCssLinkRe.exec(styled);
+    const inlined = appCssMatch ? await getInlineDocsCss(appCssMatch[1]) : null;
+    if (appCssMatch && inlined) {
+      // Place LCP image and font preloads ahead of inlined CSS/scripts for earliest discovery.
+      styled = styled
+        .replace(marrowCssLinkRe, "")
+        .replace(appCssMatch[0], () => `${headExtra}${inlined.inlineHtml}`)
+        .replace("</head>", () => `${DOCS_SPECULATION_RULES}</head>`);
+    } else {
+      styled = styled.replace("</head>", () => `${headExtra}${DOCS_SPECULATION_RULES}</head>`);
+    }
+
+    let next = styled
       .replace("<body>", '<body class="has-topnav">')
       .replace(barRe, () => `${navHtml}${DOCS_BAR_HTML}`)
       .replace(/<div class="side-head">[\s\S]*?<\/div>/, "")
@@ -749,8 +863,13 @@ async function main() {
   const ssrEntry = await import(join(SSR_DIR, "entry-server.js"));
   const render: (url: string) => string = ssrEntry.render;
   const renderTopNav: (url: string) => string = ssrEntry.renderTopNav;
-  const apiHeadTags = await findApiRouteHeadTags(template);
-  const docsHeadTags = await findDocsRouteHeadTags(template);
+  const [apiHeadTags, changelogHeadTags, submitHeadTags, playgroundHeadTags, docsHeadTags] = await Promise.all([
+    findApiRouteHeadTags(template),
+    findLazyRouteHeadTags(template, /^ChangelogPage-[^/]+\.js$/, /^ChangelogPage-[^/]+\.css$/),
+    findLazyRouteHeadTags(template, /^SubmitPage-[^/]+\.js$/, /^SubmitPage-[^/]+\.css$/),
+    findLazyRouteHeadTags(template, /^PlaygroundPage-[^/]+\.js$/, /^PlaygroundPage-[^/]+\.css$/),
+    findDocsRouteHeadTags(template),
+  ]);
 
   const ssrErrors: string[] = [];
   let activeRoute = "<init>";
@@ -812,11 +931,11 @@ async function main() {
         .replace("<!--meta-->", () => metaTags)
         .replace(ROOT_PLACEHOLDER, () => `<div id="root" data-ssr-path="${escapeAttr(ssrPath)}">${appHtml}</div>`);
 
+      // Every route is fully SSR-prerendered, so let fonts and any LCP image finish before hydration JS.
+      html = html
+        .replace(/<script\b(?=[^>]*\btype=["']module["'])(?![^>]*\bfetchpriority=)/gi, '<script fetchpriority="low"')
+        .replace(/<link\b(?=[^>]*\brel=["']modulepreload["'])(?![^>]*\bfetchpriority=)/gi, '<link fetchpriority="low"');
       if (hoistedLcpPreload) {
-        // Pages are fully SSR-prerendered, so let CSS, fonts, and the LCP image finish before hydration JS.
-        html = html
-          .replace(/<script\b(?=[^>]*\btype=["']module["'])(?![^>]*\bfetchpriority=)/gi, '<script fetchpriority="low"')
-          .replace(/<link\b(?=[^>]*\brel=["']modulepreload["'])(?![^>]*\bfetchpriority=)/gi, '<link fetchpriority="low"');
         const anchorIdx = html.search(/<link\b[^>]*\bas=["']font["']|<script\b[^>]*\btype=["']module["']/i);
         if (anchorIdx >= 0) {
           html = html.slice(0, anchorIdx) + `${hoistedLcpPreload}\n    ` + html.slice(anchorIdx);
@@ -854,9 +973,16 @@ async function main() {
         if (monoAnchor >= 0) {
           html = html.slice(0, monoAnchor) + `${DOCS_MONO_PRELOAD}\n    ` + html.slice(monoAnchor);
         }
+        const extra = route.url === "/changelog" ? changelogHeadTags : playgroundHeadTags;
+        if (extra) {
+          html = html.replace("</head>", () => `    ${extra}\n  </head>`);
+        }
+      } else if (route.url === "/submit" && submitHeadTags) {
+        html = html.replace("</head>", () => `    ${submitHeadTags}\n  </head>`);
       } else if ((route.url === "/docs" || route.url.startsWith("/docs/")) && docsHeadTags) {
         html = html.replace("</head>", () => `    ${docsHeadTags}\n  </head>`);
       }
+      html = html.replace("</head>", () => `    ${APP_SPECULATION_RULES}\n  </head>`);
 
       await Bun.write(join(DIST_DIR, route.outFile), html);
     }

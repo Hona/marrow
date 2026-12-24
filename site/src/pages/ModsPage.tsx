@@ -3,6 +3,8 @@ import {
   CATALOG_MC_VERSION,
   CATALOG_MODS,
   CATALOG_PACKS,
+  DETAIL_MEDIA_SIZES,
+  mediaMiniThumb,
   mediaSrcSet,
   mediaThumb,
   MOD_BY_ID,
@@ -11,6 +13,7 @@ import {
   type CatalogMod,
   type ModCategory,
 } from "../data/catalogData";
+import { DetailStageVideo } from "../components/DetailStageVideo";
 import { IconGitHub } from "../components/Icons";
 import { InstallModal, type InstallTarget } from "../components/InstallModal";
 import { PxBook, PxCheck, PxCopy, PxPlay, PxSearch } from "../components/PixelIcons";
@@ -261,27 +264,32 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
           <div className="mc-panel detail-media-panel">
             <div className="detail-stage">
               {activeMedia.videoWebm || activeMedia.videoMp4 ? (
-                <video
+                <DetailStageVideo
                   key={activeMedia.src}
                   poster={activeMedia.src}
-                  autoPlay
-                  loop
-                  muted
-                  playsInline
-                  preload="metadata"
-                  aria-label={activeMedia.alt}
-                >
-                  {activeMedia.videoWebm && <source src={activeMedia.videoWebm} type="video/webm" />}
-                  {activeMedia.videoMp4 && <source src={activeMedia.videoMp4} type="video/mp4" />}
-                </video>
+                  alt={activeMedia.alt}
+                  videoWebm={activeMedia.videoWebm}
+                  videoMp4={activeMedia.videoMp4}
+                  priority={mediaIdx === 0}
+                />
               ) : (
-                <img src={activeMedia.src} alt={activeMedia.alt} width={1280} height={720} fetchPriority="high" />
+                <img
+                  src={mediaThumb(activeMedia.src)}
+                  srcSet={mediaSrcSet(activeMedia.src)}
+                  sizes={DETAIL_MEDIA_SIZES}
+                  alt={activeMedia.alt}
+                  width={1280}
+                  height={720}
+                  loading="eager"
+                  decoding="sync"
+                  fetchPriority="high"
+                />
               )}
             </div>
             {(mod.gallery.length > 1 || activeMedia.caption) && (
               <div className="detail-media-bar">
                 {mod.gallery.length > 1 && (
-                  <div className="detail-thumbs" aria-label="Screenshots">
+                  <div className="detail-thumbs" role="group" aria-label="Screenshots">
                     {mod.gallery.map((item, i) => (
                       <button
                         key={item.src}
@@ -291,7 +299,7 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
                         onClick={() => setMediaIdx(i)}
                         aria-label={`View ${i + 1}: ${item.alt}`}
                       >
-                        <img src={mediaThumb(item.src)} alt="" width={640} height={360} loading="lazy" decoding="async" />
+                        <img src={mediaMiniThumb(item.src)} alt="" width={240} height={135} loading="lazy" fetchPriority="low" decoding="async" />
                         {(item.videoWebm || item.videoMp4) && (
                           <span className="detail-thumb-play" aria-hidden="true">
                             <PxPlay size={12} />
@@ -355,7 +363,7 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
                         {inPacks.map((pack) => (
                           <Link key={pack.id} href={`/packs/${pack.id}/`} className="mc-row">
                             <div className="mc-row-thumb">
-                              <img src={mediaThumb(pack.banner.src)} alt="" width={640} height={360} loading="lazy" decoding="async" />
+                              <img src={mediaMiniThumb(pack.banner.src)} alt="" width={240} height={135} loading="lazy" fetchPriority="low" decoding="async" />
                             </div>
                             <div className="mc-row-copy">
                               <div className="mc-row-name">{pack.name}</div>

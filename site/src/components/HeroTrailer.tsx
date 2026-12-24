@@ -42,17 +42,23 @@ export function HeroTrailer() {
       setHoldPoster(true);
       return;
     }
+    const doc = document as Document & { prerendering?: boolean };
     let raf = 0;
     const start = () => {
+      if (doc.prerendering) {
+        doc.addEventListener("prerenderingchange", start, { once: true });
+        return;
+      }
       raf = window.requestAnimationFrame(() => setVideoReady(true));
     };
-    if (document.readyState === "complete") {
+    if (doc.readyState === "complete") {
       start();
     } else {
       window.addEventListener("load", start, { once: true });
     }
     return () => {
       window.removeEventListener("load", start);
+      doc.removeEventListener("prerenderingchange", start);
       if (raf) window.cancelAnimationFrame(raf);
     };
   }, []);

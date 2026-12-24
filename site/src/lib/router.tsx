@@ -1,4 +1,5 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type AnchorHTMLAttributes, type MouseEvent, type ReactNode, type Ref } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type AnchorHTMLAttributes, type FocusEvent, type MouseEvent, type PointerEvent, type ReactNode, type Ref, type TouchEvent } from "react";
+import { prefetchRoute } from "./prefetch";
 
 export interface NavigateOptions {
   replace?: boolean;
@@ -124,9 +125,16 @@ export function useRoute() {
   return useContext(RouterCtx);
 }
 
+let hoverPrerenderTimer = 0;
+
 export function Link({
   href,
   onClick,
+  onPointerEnter,
+  onPointerLeave,
+  onPointerDown,
+  onTouchStart,
+  onFocus,
   children,
   ref,
   ...rest
@@ -150,8 +158,52 @@ export function Link({
     e.preventDefault();
     navigate(href);
   };
+  const handlePointerEnter = (e: PointerEvent<HTMLAnchorElement>) => {
+    onPointerEnter?.(e);
+    if (rest.target === "_blank") return;
+    prefetchRoute(href);
+    if (isDocs(href)) {
+      if (hoverPrerenderTimer) window.clearTimeout(hoverPrerenderTimer);
+      hoverPrerenderTimer = window.setTimeout(() => {
+        hoverPrerenderTimer = 0;
+        prefetchRoute(href, { prerender: true });
+      }, 60);
+    }
+  };
+  const handlePointerLeave = (e: PointerEvent<HTMLAnchorElement>) => {
+    onPointerLeave?.(e);
+    if (hoverPrerenderTimer) {
+      window.clearTimeout(hoverPrerenderTimer);
+      hoverPrerenderTimer = 0;
+    }
+  };
+  const handlePointerDown = (e: PointerEvent<HTMLAnchorElement>) => {
+    onPointerDown?.(e);
+    if (rest.target === "_blank") return;
+    prefetchRoute(href, { prerender: true });
+  };
+  const handleTouchStart = (e: TouchEvent<HTMLAnchorElement>) => {
+    onTouchStart?.(e);
+    if (rest.target === "_blank") return;
+    prefetchRoute(href, { prerender: true });
+  };
+  const handleFocus = (e: FocusEvent<HTMLAnchorElement>) => {
+    onFocus?.(e);
+    if (rest.target === "_blank") return;
+    prefetchRoute(href, { prerender: true });
+  };
   return (
-    <a ref={ref} href={href} onClick={handleClick} {...rest}>
+    <a
+      ref={ref}
+      href={href}
+      onClick={handleClick}
+      onPointerEnter={handlePointerEnter}
+      onPointerLeave={handlePointerLeave}
+      onPointerDown={handlePointerDown}
+      onTouchStart={handleTouchStart}
+      onFocus={handleFocus}
+      {...rest}
+    >
       {children}
     </a>
   );

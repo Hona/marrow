@@ -256,6 +256,14 @@ if (process.argv.includes("--self-test")) {
         throw new Error(`missing category ${cat} in MOD_CATEGORIES`);
       }
     }
+    const emittedGen = readFileSync(genTs, "utf8");
+    const emittedCl = readFileSync(join(tmp, "changelog.ts"), "utf8");
+    if (!emittedGen.includes("CHANGELOG_TAGS") || emittedGen.includes("CHANGELOG_ENTRIES")) {
+      throw new Error("registry.ts must export CHANGELOG_TAGS without embedding CHANGELOG_ENTRIES");
+    }
+    if (!emittedCl.includes("CHANGELOG_ENTRIES")) {
+      throw new Error("changelog.ts missing CHANGELOG_ENTRIES");
+    }
     console.log("gen_registry self-test ok");
     process.exit(0);
   } finally {
@@ -776,19 +784,379 @@ for (const m of mods) writeMin(join("mods", `${m.id}.json`), m);
 for (const p of packs) writeMin(join("packs", `${p.id}.json`), p);
 for (const s of shaders) writeMin(join("shaders", `${s.id}.json`), s);
 
-mkdirSync(resolve(GEN_TS_PATH, ".."), { recursive: true });
+const ALLOWED_IMAGE_HOSTS = new Set([
+  "raw.githubusercontent.com",
+  "github.com",
+  "codeberg.org",
+  "gitlab.com",
+]);
+const MAX_MIRROR_BYTES = 5 * 1024 * 1024;
+const MAX_MIRROR_DIM = 4096;
+const MAX_MIRROR_REDIRECTS = 3;
+const MEDIA_ROOT = join(SITE_DIR, "public", "media");
+const REQUIRE_MEDIA_MIRROR = process.env.REQUIRE_MEDIA_MIRROR === "1";
+
+function isAllowedImageUrl(raw: string): URL | null {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:") return null;
+  if (u.username || u.password || (u.port && u.port !== "443")) return null;
+  if (!ALLOWED_IMAGE_HOSTS.has(u.hostname.toLowerCase())) return null;
+  return u;
+}
+
+function sniffImage(buf: Uint8Array): { ext: "png" | "jpg" | "webp"; width: number; height: number } | null {
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+    buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) {
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    return { ext: "png", width: dv.getUint32(16, false), height: dv.getUint32(20, false) };
+  }
+  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) { i++; continue; }
+      const marker = buf[i + 1];
+      if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
+        i += 2;
+        continue;
+      }
+      const len = (buf[i + 2] << 8) | buf[i + 3];
+      if (len < 2 || i + 2 + len > buf.length) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        const height = (buf[i + 5] << 8) | buf[i + 6];
+        const width = (buf[i + 7] << 8) | buf[i + 8];
+        return { ext: "jpg", width, height };
+      }
+      i += 2 + len;
+    }
+    return null;
+  }
+  if (
+    buf.length >= 30 &&
+    buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
+    buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50
+  ) {
+    const tag = String.fromCharCode(buf[12], buf[13], buf[14], buf[15]);
+    if (tag === "VP8 " && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      return {
+        ext: "webp",
+        width: (buf[26] | (buf[27] << 8)) & 0x3fff,
+        height: (buf[28] | (buf[29] << 8)) & 0x3fff,
+      };
+    }
+    if (tag === "VP8L" && buf[20] === 0x2f) {
+      const b0 = buf[21], b1 = buf[22], b2 = buf[23], b3 = buf[24];
+      return {
+        ext: "webp",
+        width: 1 + (((b1 & 0x3f) << 8) | b0),
+        height: 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6)),
+      };
+    }
+    if (tag === "VP8X") {
+      return {
+        ext: "webp",
+        width: 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16)),
+        height: 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16)),
+      };
+    }
+  }
+  return null;
+}
+
+function detectWebpEncoder(): "cwebp" | "ffmpeg" | null {
+  if (Bun.which("cwebp")) return "cwebp";
+  if (Bun.which("ffmpeg")) return "ffmpeg";
+  return null;
+}
+
+function encodeWebpVariant(
+  encoder: "cwebp" | "ffmpeg",
+  inPath: string,
+  outPath: string,
+  srcWidth: number,
+  maxWidth: number
+): void {
+  const args =
+    encoder === "cwebp"
+      ? [
+          "cwebp",
+          "-quiet",
+          "-q",
+          "86",
+          "-m",
+          "6",
+          "-metadata",
+          "none",
+          ...(srcWidth > maxWidth ? ["-resize", String(maxWidth), "0"] : []),
+          inPath,
+          "-o",
+          outPath,
+        ]
+      : [
+          "ffmpeg",
+          "-y",
+          "-loglevel",
+          "error",
+          "-protocol_whitelist",
+          "file",
+          "-i",
+          inPath,
+          "-frames:v",
+          "1",
+          "-vf",
+          `scale='min(${maxWidth},iw)':-2:flags=lanczos`,
+          "-c:v",
+          "libwebp",
+          "-q:v",
+          "86",
+          "-compression_level",
+          "6",
+          "-map_metadata",
+          "-1",
+          outPath,
+        ];
+  const proc = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe" });
+  if (proc.exitCode !== 0 || !existsSync(outPath)) {
+    throw new Error(`${encoder} failed (${proc.exitCode}): ${proc.stderr.toString().trim()}`);
+  }
+}
+
+async function fetchBoundedImage(startUrl: string): Promise<Uint8Array> {
+  let current = startUrl;
+  for (let hop = 0; hop <= MAX_MIRROR_REDIRECTS; hop++) {
+    const parsed = isAllowedImageUrl(current);
+    if (!parsed) throw new Error(`disallowed image URL: ${current}`);
+    const res = await fetch(parsed.href, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(15000),
+      headers: { accept: "image/webp,image/png,image/jpeg" },
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      await res.body?.cancel().catch(() => {});
+      if (!loc) throw new Error(`redirect without location from ${current}`);
+      current = new URL(loc, parsed).href;
+      continue;
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`HTTP ${res.status} for ${current}`);
+    }
+    const cl = Number(res.headers.get("content-length") ?? "0");
+    if (Number.isFinite(cl) && cl > MAX_MIRROR_BYTES) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`image exceeds ${MAX_MIRROR_BYTES} bytes (${cl})`);
+    }
+    const reader = res.body?.getReader();
+    if (!reader) throw new Error(`empty body for ${current}`);
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_MIRROR_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`image exceeds ${MAX_MIRROR_BYTES} bytes`);
+      }
+      chunks.push(value);
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return out;
+  }
+  throw new Error(`too many redirects for ${startUrl}`);
+}
+
+const mirroredCache = new Map<string, string>();
+let mirroredCount = 0;
+const webpEncoder = detectWebpEncoder();
+
+/**
+ * Mirrors an allowlisted external registry cover/banner into same-origin responsive WebP
+ * variants (1280w, 640w, 240w) for the website only. public/registry/v1/*.json keeps the
+ * author's original URL untouched.
+ */
+async function mirrorDisplayImage(raw: unknown, slug: string): Promise<string | null> {
+  if (typeof raw !== "string" || !raw) return null;
+  if (!raw.startsWith("https://") || raw.startsWith(`${ORIGIN}/`)) return raw;
+  if (genTsArgIdx >= 0 && process.env.MIRROR_REGISTRY_MEDIA !== "1") return raw;
+  const cached = mirroredCache.get(raw);
+  if (cached) return cached;
+
+  if (!isAllowedImageUrl(raw)) {
+    console.warn(`[gen_registry] skipping non-allowlisted external image: ${raw}`);
+    return raw;
+  }
+
+  const hasher = new Bun.CryptoHasher("sha256");
+  hasher.update(raw);
+  const hash12 = hasher.digest("hex").slice(0, 12);
+  const safeSlug = slug.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "item";
+  const fileName = `${safeSlug}-${hash12}.webp`;
+  const fullOut = join(MEDIA_ROOT, "registry", fileName);
+  const thumbOut = join(MEDIA_ROOT, "thumbs", "registry", fileName);
+  const miniOut = join(MEDIA_ROOT, "thumbs-sm", "registry", fileName);
+  const publicUrl = `/media/registry/${fileName}`;
+
+  if (existsSync(fullOut) && existsSync(thumbOut) && existsSync(miniOut)) {
+    mirroredCache.set(raw, publicUrl);
+    return publicUrl;
+  }
+
+  if (!webpEncoder) {
+    const msg = `[gen_registry] cannot mirror ${raw}: neither cwebp nor ffmpeg is installed.`;
+    if (REQUIRE_MEDIA_MIRROR) throw new Error(msg);
+    console.warn(msg);
+    return raw;
+  }
+
+  const tmp = mkdtempSync(join(tmpdir(), "marrow-reg-img-"));
+  try {
+    const bytes = await fetchBoundedImage(raw);
+    const info = sniffImage(bytes);
+    if (!info || info.width <= 0 || info.height <= 0 || info.width > MAX_MIRROR_DIM || info.height > MAX_MIRROR_DIM) {
+      throw new Error(`unsupported or oversized image header (${info ? `${info.width}x${info.height}` : "unknown"})`);
+    }
+    const inPath = join(tmp, `src.${info.ext}`);
+    writeFileSync(inPath, bytes);
+    mkdirSync(join(MEDIA_ROOT, "registry"), { recursive: true });
+    mkdirSync(join(MEDIA_ROOT, "thumbs", "registry"), { recursive: true });
+    mkdirSync(join(MEDIA_ROOT, "thumbs-sm", "registry"), { recursive: true });
+    encodeWebpVariant(webpEncoder, inPath, fullOut, info.width, 1280);
+    encodeWebpVariant(webpEncoder, inPath, thumbOut, info.width, 640);
+    encodeWebpVariant(webpEncoder, inPath, miniOut, info.width, 240);
+    mirroredCache.set(raw, publicUrl);
+    mirroredCount++;
+    return publicUrl;
+  } catch (err) {
+    rmSync(fullOut, { force: true });
+    rmSync(thumbOut, { force: true });
+    rmSync(miniOut, { force: true });
+    const msg = `[gen_registry] failed to mirror ${raw}: ${err instanceof Error ? err.message : String(err)}`;
+    if (REQUIRE_MEDIA_MIRROR) throw new Error(msg);
+    console.warn(msg);
+    return raw;
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// Slim site-bundle copies of registry entries (public/registry/v1/*.json stays untouched and complete).
+const siteMods = await Promise.all(
+  mods.map(async (m) => ({
+    id: m.id,
+    name: m.name,
+    summary: m.summary,
+    category: m.category,
+    author: m.author,
+    official: Boolean(m.official),
+    ...(m.upstream ? { upstream: m.upstream } : {}),
+    license: m.license,
+    side: m.side,
+    repo: m.repo,
+    cover: await mirrorDisplayImage(m.cover, String(m.id ?? "mod")),
+    permissions: m.permissions,
+    needs_pc_access: Boolean(m.needs_pc_access),
+    versions: Array.isArray(m.versions)
+      ? m.versions.map((v: any) => ({
+          version: v.version,
+          mc: v.mc,
+          released: v.released,
+          ...(v.notes ? { notes: v.notes } : {}),
+          ...(v.yanked ? { yanked: true } : {}),
+          ...(Array.isArray(v.caps) ? { caps: v.caps } : {}),
+          ...(v.needs_pc_access ? { needs_pc_access: true } : {}),
+          ...(typeof v.sdk_schema_hash === "string" ? { sdk_schema_hash: v.sdk_schema_hash } : {}),
+          layers: Array.isArray(v.layers)
+            ? v.layers.map((l: any) => ({
+                kind: l.kind,
+                ...(typeof l.marrow_version === "string" && l.marrow_version
+                  ? { marrow_version: l.marrow_version }
+                  : {}),
+              }))
+            : [],
+        }))
+      : [],
+  }))
+);
+
+const sitePacks = await Promise.all(
+  packs.map(async (p) => ({
+    ...p,
+    banner: await mirrorDisplayImage(p.banner, String(p.id ?? "pack")),
+  }))
+);
+
+const siteShaders = await Promise.all(
+  shaders.map(async (s) => ({
+    ...s,
+    before: await mirrorDisplayImage(s.before, `${String(s.id ?? "shader")}-before`),
+    after: await mirrorDisplayImage(s.after, `${String(s.id ?? "shader")}-after`),
+  }))
+);
+
+const siteRuntime = {
+  mc: runtime.mc,
+  jdk: runtime.jdk,
+  blood: runtime.blood,
+  marrow_abi: runtime.marrow_abi,
+  latest: runtime.latest,
+  tracks: runtime.tracks,
+  releases: Array.isArray(runtime.releases)
+    ? runtime.releases.map((r: any) => ({
+        tag: r.tag,
+        version: r.version,
+        channel: r.channel,
+        mc: r.mc,
+        host: r.host,
+        blood: r.blood,
+        jdk: r.jdk,
+        marrow_abi: r.marrow_abi,
+        released: r.released,
+        url: r.url,
+      }))
+    : [],
+};
+
+const changelogTags = changelogEntries.map((e) => e.tag).filter((t): t is string => Boolean(t));
+const genDir = resolve(GEN_TS_PATH, "..");
+mkdirSync(genDir, { recursive: true });
 const genTs = [
   "// Auto-generated by site/scripts/gen_registry.ts. Do not edit by hand.",
-  `export const REGISTRY_MODS = ${JSON.stringify(mods)} as const;`,
-  `export const REGISTRY_PACKS = ${JSON.stringify(packs)} as const;`,
-  `export const REGISTRY_SHADERS = ${JSON.stringify(shaders)} as const;`,
-  `export const REGISTRY_RUNTIME = ${JSON.stringify(runtime)} as const;`,
-  `export const CHANGELOG_ENTRIES = ${JSON.stringify(changelogEntries)} as const;`,
+  `export const REGISTRY_MODS = ${JSON.stringify(siteMods)} as const;`,
+  `export const REGISTRY_PACKS = ${JSON.stringify(sitePacks)} as const;`,
+  `export const REGISTRY_SHADERS = ${JSON.stringify(siteShaders)} as const;`,
+  `export const REGISTRY_RUNTIME = ${JSON.stringify(siteRuntime)} as const;`,
+  `export const CHANGELOG_TAGS = ${JSON.stringify(changelogTags)} as const;`,
   "",
 ].join("\n");
 writeFileSync(GEN_TS_PATH, genTs, "utf8");
 
+const changelogTs = [
+  "// Auto-generated by site/scripts/gen_registry.ts. Do not edit by hand.",
+  `export const CHANGELOG_ENTRIES = ${JSON.stringify(changelogEntries)} as const;`,
+  "",
+].join("\n");
+writeFileSync(join(genDir, "changelog.ts"), changelogTs, "utf8");
+
 const indexBytes = Buffer.byteLength(JSON.stringify(index), "utf8");
 console.log(
-  `[gen_registry] source=${useExternal ? REGISTRY_DIR : "catalogSeed.ts"} mods=${mods.length} packs=${packs.length} shaders=${shaders.length} index=${indexBytes}B total=${totalBytes}B`
+  `[gen_registry] source=${useExternal ? REGISTRY_DIR : "catalogSeed.ts"} mods=${mods.length} packs=${packs.length} shaders=${shaders.length} mirrored=${mirroredCount} index=${indexBytes}B total=${totalBytes}B`
 );
