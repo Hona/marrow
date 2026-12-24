@@ -1,0 +1,43 @@
+name: Other
+description: CI/build infra, mod-port parity, packaging, or anything that does not fit the other forms.
+title: "[other] "
+labels: ["needs-triage"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Build / CI / Release
+        - Mod-port parity (LaserIO, Ender IO, Refined Storage, Mekanism, JEI)
+        - Refactor / Architecture / Cleanup
+        - Registry / Ecosystem
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Details
+      description: Explain the context, what you observed or propose, and what a good outcome looks like.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Versions and environment (if relevant)
+      description: Include Marrow version/commit, OS/arch, CPU/GPU/RAM, JDK, Blood version, and `marrow doctor --json` when environment-dependent.
+      placeholder: "Marrow version/SHA, OS/arch, hardware, or N/A"
+
+  - type: dropdown
+    id: working-on-pr
+    attributes:
+      label: Are you planning to open a PR?
+      options:
+        - "No"
+        - "Yes, planning to open a PR"
+        - "Maybe, waiting for maintainer feedback first"
+    validations:
+      required: true

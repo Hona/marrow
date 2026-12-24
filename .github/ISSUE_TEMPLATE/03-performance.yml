@@ -1,0 +1,89 @@
+name: Performance report
+description: Report a frame-time, tick-time, memory, allocation, startup, or build-speed regression.
+title: "[perf] "
+labels: ["performance", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please include **real measured numbers only** (never estimates or guesses). Include both baseline and current numbers when reporting a regression.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Frame time / FPS / Rendering
+        - Tick time / TPS / Simulation
+        - Memory / Heap allocations
+        - Startup / Load / Hot-reload time
+        - Compile / Fuse / CLI speed
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      value: |
+        - Marrow version & commit SHA:
+        - Last known good version/SHA (if regression, else `N/A`):
+        - Minecraft version: 26.4.1
+        - JDK vendor, version, & JVM flags:
+        - Blood version:
+        - Build mode (`--dev` / `--release` / `--opt=2`):
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: OS, hardware, and settings
+      value: |
+        - OS, version, and arch:
+        - CPU (model, cores):
+        - GPU and driver version:
+        - RAM (total, speed if known, JVM `-Xmx`):
+        - Storage (SSD / NVMe / HDD, for load/build issues):
+        - Graphics backend (Vulkan / Metal / OpenGL):
+        - Resolution, GUI scale, render distance, VSync, windowed vs. headless:
+        - Installed mods / shaderpack:
+    validations:
+      required: true
+
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Measured numbers
+      description: Include units, sample count or warmup, and p50/p95/p99 (or 1% low) where available.
+      value: |
+        | Metric | Baseline | Observed | Delta |
+        | --- | --- | --- | --- |
+        | | | | |
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Exact reproduction or benchmark command
+      description: Include world seed, exact `marrow bench` / `bench-probe` / launch command, and warmup steps.
+    validations:
+      required: true
+
+  - type: textarea
+    id: artifacts
+    attributes:
+      label: "`marrow doctor --json`, traces, or profiler notes"
+      description: Paste `marrow doctor --json` and any flamegraph/trace summary (redact personal paths and tokens).
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: Every number above was measured on real hardware (nothing estimated or fabricated).
+          required: true
+        - label: I removed tokens, secrets, and private personal paths.
+          required: true

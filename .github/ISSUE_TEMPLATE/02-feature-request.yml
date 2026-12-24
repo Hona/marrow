@@ -1,0 +1,97 @@
+name: Feature request / SDK proposal
+description: Propose a new feature, SDK service/method, CLI command, or workflow improvement.
+title: "[feat] "
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Marrow stays **100% standalone** on the latest stable vanilla Minecraft (`26.4.1`), Blood-first, with explicit capabilities and no silent fallbacks.
+        **Submitting with `gh` or a coding agent?** Keep every `### <label>` heading below and see [CONTRIBUTING.md](../../CONTRIBUTING.md).
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - SDK / API / Capabilities
+        - Host / MC 26.4.1
+        - Runtime / Loader / Hot reload
+        - CLI / Installer / Pack & Fuse
+        - Rendering / RHI / Shaders / In-game UI
+        - Headless / marrow drive / MCP
+        - Site / Docs / Registry
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Marrow version or commit checked
+      description: So we know which revision of `main` and `plan.md` you inspected.
+      placeholder: "v0.3.2 or commit 9c360965"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and use case
+      description: What mod, player, or tooling workflow is blocked, and why do existing APIs or commands not cover it?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Describe the smallest clean API, CLI flag, or behavior. For SDK changes, include suggested signatures, error/quarantine behavior, and side (`Common`, `Client`, or `Server`).
+    validations:
+      required: true
+
+  - type: dropdown
+    id: abi-impact
+    attributes:
+      label: Capability / ABI impact
+      options:
+        - None (no new capability or schema change)
+        - Adds or changes SDK opcodes (`SDK_SCHEMA_HASH`)
+        - Adds a new capability bit or service
+        - Changes host/wire ABI (`ABI_SCHEMA_HASH`)
+        - Unsure
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: What other designs or workarounds did you weigh, and why do you prefer this one?
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Related issues, `plan.md` milestones, or open questions
+      description: Link relevant issues/PRs or list specific design questions you want answered before writing code.
+
+  - type: dropdown
+    id: working-on-pr
+    attributes:
+      label: Are you planning to open a PR?
+      options:
+        - "No"
+        - "Yes, once the design is agreed"
+        - "Yes, already working on it"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues, PRs, and `plan.md` for duplicates.
+          required: true
+        - label: This fits standalone vanilla Minecraft 26.4.1 (no Forge, NeoForge, Fabric, Quilt, Mixin, or ASM shims).
+          required: true

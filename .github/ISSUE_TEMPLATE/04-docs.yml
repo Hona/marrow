@@ -1,0 +1,41 @@
+name: Documentation or site issue
+description: Report a stale API, wrong command, broken link, typo, or missing guide on marrowmc.com.
+title: "[docs] "
+labels: ["documentation", "needs-triage"]
+body:
+  - type: input
+    id: location
+    attributes:
+      label: Page URL or file path
+      placeholder: "https://marrowmc.com/docs/quickstart/ or site/content/docs/quickstart.md"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Marrow version or commit (if applicable)
+      placeholder: "v0.3.2 or commit 9c360965"
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is wrong or missing?
+      description: Quote the stale/broken line or describe the gap. For site layout bugs, include browser, OS, viewport size, and a screenshot.
+    validations:
+      required: true
+
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Suggested fix (optional)
+
+  - type: dropdown
+    id: working-on-pr
+    attributes:
+      label: Are you planning to open a PR?
+      options:
+        - "No"
+        - "Yes"
+    validations:
+      required: true

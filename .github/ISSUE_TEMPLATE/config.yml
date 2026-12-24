@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Submit a mod, pack, or shader
+    url: https://marrowmc.com/submit/
+    about: Generate a single-file PR to list your project in MarrowMC/registry.
+  - name: Questions and mod-dev help (Discord)
+    url: https://discord.gg/Pjcg2AEC5M
+    about: Ask usage questions or debug your mod in the #dev forum on Discord.
+  - name: Documentation and quickstart
+    url: https://marrowmc.com/docs/quickstart/
+    about: Install steps, first-mod walkthrough, headless agent docs, and API reference.
+  - name: Report a security vulnerability
+    url: https://github.com/MarrowMC/marrow/security/advisories/new
+    about: Privately report security issues (do not open a public issue).

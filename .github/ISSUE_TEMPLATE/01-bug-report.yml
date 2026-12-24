@@ -1,0 +1,171 @@
+name: Bug report
+description: Report a crash, broken behavior, rendering glitch, or build/install failure.
+title: "[bug] "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for filing a bug report! Marrow targets **unmodified vanilla Minecraft 26.4.1** (JDK 25, standalone, no other mod loaders).
+        **Submitting with `gh` or a coding agent?** See [CONTRIBUTING.md](../../CONTRIBUTING.md) for the one-shot environment snippet and keep every `### <label>` heading below. Never fabricate output or claim a bug was reproduced live if you only read the source.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of Marrow is affected?
+      options:
+        - Host / MC 26.4.1 (Java, FFM, hooks)
+        - Runtime / Loader / Hot reload
+        - SDK / API / SimHost
+        - CLI / Installer / Pack & Fuse
+        - Rendering / RHI / Shaders / In-game UI
+        - Headless / marrow drive / MCP
+        - Site / Docs / Registry
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options:
+        - Crash, data loss, or cannot launch
+        - Broken feature (no workaround)
+        - Broken feature (has workaround)
+        - Minor or cosmetic
+    validations:
+      required: true
+
+  - type: dropdown
+    id: verification
+    attributes:
+      label: Verification status
+      description: Be exact. Source-only findings are welcome when clearly labeled.
+      options:
+        - Reproduced live on Minecraft 26.4.1
+        - Reproduced via CLI or unit test (no Minecraft launch)
+        - Found by reading source or bytecode only (not yet run)
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: One or two plain sentences describing what went wrong.
+      placeholder: "`-Dmarrow.headless=true` still opens a visible window on Minecraft 26.4.1."
+    validations:
+      required: true
+
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      description: Include exact version strings and commit SHA (if built from source or nightly).
+      value: |
+        - Marrow version (`marrow --version`):
+        - Channel (`stable` / `nightly` / source):
+        - Git commit SHA (if source/nightly):
+        - Minecraft version: 26.4.1
+        - JDK vendor & version (`java -version`):
+        - Blood version (`blood --version`, if applicable):
+        - Launcher & version (e.g. PrismLauncher, CLI):
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: OS and hardware
+      description: Fill in every line you can. See CONTRIBUTING.md for a one-shot command to collect this.
+      value: |
+        - OS, version, and arch (e.g. Windows 11 24H2 x86_64, macOS 15.3 arm64, Ubuntu 24.04 x86_64):
+        - CPU:
+        - GPU and driver version:
+        - RAM (total / JVM `-Xmx`):
+        - Display / windowing (Win32 / macOS / X11 / Wayland, resolution, display scale):
+        - Graphics backend (Vulkan / Metal / OpenGL / unknown):
+        - Run mode (windowed / fullscreen / headless `--headless` / dedicated server):
+    validations:
+      required: true
+
+  - type: textarea
+    id: mods
+    attributes:
+      label: Installed mods and pack
+      description: List every loaded Marrow mod ID and version (and shaderpack, if any), or write `none (vanilla + Marrow only)`.
+      placeholder: |
+        - none (vanilla + Marrow only)
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal, exact steps or commands. Note whether the issue happens every time or intermittently.
+      placeholder: |
+        1. Run `...`
+        2. ...
+        Frequency: always / intermittent (X of Y runs)
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected vs. actual behavior
+      value: |
+        **Expected:**
+
+        **Actual:**
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`marrow doctor --json` output"
+      description: Paste the output of `marrow doctor --json` (redact personal usernames/paths and any tokens). Write `N/A` only if `marrow` cannot run or this is a source-only report, and say why.
+      render: json
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, crash output, or screenshots
+      description: Paste the relevant error lines or stack trace, and attach screenshots/video for visual or UI bugs. Never paste `.marrow/control.json` Bearer tokens or account tokens.
+      placeholder: "Paste trimmed logs or drag and drop screenshots here."
+
+  - type: textarea
+    id: cause
+    attributes:
+      label: Suspected cause or code pointers (optional)
+      description: File paths, line numbers, symbols, or bytecode observations. Clearly label hypotheses vs. verified facts.
+
+  - type: dropdown
+    id: working-on-fix
+    attributes:
+      label: Are you working on a fix?
+      description: Helps avoid duplicate PRs.
+      options:
+        - "No"
+        - "Yes, planning to open a PR"
+        - "Maybe, waiting for maintainer feedback first"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing open and closed issues for duplicates.
+          required: true
+        - label: This targets unmodified vanilla Minecraft 26.4.1 (no Forge, NeoForge, Fabric, Quilt, or archived MC versions).
+          required: true
+        - label: I removed tokens, secrets, and private personal paths, and every log/output above is real (not fabricated).
+          required: true
