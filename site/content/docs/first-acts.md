@@ -49,7 +49,7 @@ pub fn on_net_c2s() needs { marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
     let buf: [u8; 1] = [0u8; 1]
     while marrow.Net.recv(channel(), mut buf) is .Some((sender, _len)) {
         let .Some(v) = marrow.WorldRead.player_vitals(sender) else { continue }
-        if v.food < 6i32 { continue }
+        if v.food < 6u32 { continue }
         let p: marrow.Vec3d = marrow.WorldRead.player_pos(sender)
         let _reply: marrow.ActReply = marrow.WorldWrite.act(sender, marrow.Act.strike(marrow.Strike {
             id: 1u32

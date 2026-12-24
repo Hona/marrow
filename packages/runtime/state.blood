@@ -651,6 +651,14 @@ pub struct HostBridge {
     pub pending_terrain_regions: Vec<marrow.TerrainRegionSubmit>
     /// Coalesced chunk force-load requests staged by `WorldWrite.chunk_force` (bounded by `marrow.WORLD_MAX_FORCED_CHUNKS`).
     pub pending_chunk_forces: Vec<PendingChunkForce>
+    /// 256-bit mask of mod slots that have queued at least one live `wire.CMD_ACT`.
+    pub act_slots_seen: [u64; 4]
+    /// 256-bit mask of mod slots awaiting a host-side `wire.CMD_ACT` cancel frame.
+    pub pending_act_cancels: [u64; 4]
+    /// Whether an unscoped caller (no active mod slot) has queued a live `wire.CMD_ACT`.
+    pub act_unscoped_seen: bool
+    /// Whether a host-side cancel-all `wire.CMD_ACT` frame is awaiting flush.
+    pub pending_act_cancel_all: bool
     /// Pending numeric widget focus ID staged by `Ui.set_focus` (`0` when unset or cleared).
     pub pending_ui_focus_id: u64
     /// Most recent UTF-8 clipboard write staged by `Core.set_clipboard` (awaiting `wire.CMD_CLIPBOARD` `op = 1` flush).
@@ -1177,6 +1185,10 @@ pub fn HostBridge.new() -> HostBridge {
         last_terrain_host_pass: 0xFFu8,
         pending_terrain_regions: Vec.new<marrow.TerrainRegionSubmit>(),
         pending_chunk_forces: Vec.new<PendingChunkForce>(),
+        act_slots_seen: [0u64; 4],
+        pending_act_cancels: [0u64; 4],
+        act_unscoped_seen: false,
+        pending_act_cancel_all: false,
         pending_ui_focus_id: 0u64,
         pending_clipboard: .None,
         pending_chats: Vec.new<str>(),

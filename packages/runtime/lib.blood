@@ -3747,7 +3747,9 @@ priv fn reload_slot_with_dyn(
         if reload_drop_len > 0u32 {
             let _mdrop: u32 = rt_menu_actions_drop_range(mut b_sl32[0u64], root, reload_drop_len)
             let _adrop: u32 = rt_audio_close_range(mut b_sl32[0u64], root, reload_drop_len)
+            rt_acts_cancel_range(mut b_sl32[0u64], root, reload_drop_len)
             let _af: u64 = rt_flush_pending_audio(mut b_sl32[0u64])
+            let _acf: u64 = rt_flush_pending_act_cancels(mut b_sl32[0u64])
         }
         sync_loader_mods_into_tables(mut core, mut b_sl32[0u64])
         sync_clot_mod_tables(mut core, mut b_sl32[0u64])
@@ -4092,8 +4094,10 @@ priv fn drain_agent_actions(
                     let _md: u32 = rt_menu_actions_drop_slot(mut tb_sl35[0u64], slot)
                     let _ld: u32 = rt_lights_drop_slot(mut tb_sl35[0u64], slot)
                     let _ad: u32 = rt_audio_close_slot(mut tb_sl35[0u64], slot)
+                    rt_acts_cancel_slot(mut tb_sl35[0u64], slot)
                     let _iw_ok: bool = rt_flush_pending_input_write(mut tb_sl35[0u64])
                     let _af: u64 = rt_flush_pending_audio(mut tb_sl35[0u64])
+                    let _acf: u64 = rt_flush_pending_act_cancels(mut tb_sl35[0u64])
                     rt_box_put<HostBridge>(tbh, move tb_bx35)
                 }
             }
@@ -4291,6 +4295,7 @@ priv fn flush_bridge_outputs(
             let _md: u32 = rt_menu_actions_drop_slot(mut b_sl37[0u64], toggles[mti].0)
             let _ld: u32 = rt_lights_drop_slot(mut b_sl37[0u64], toggles[mti].0)
             let _ad: u32 = rt_audio_close_slot(mut b_sl37[0u64], toggles[mti].0)
+            rt_acts_cancel_slot(mut b_sl37[0u64], toggles[mti].0)
         }
         mti += 1u64
     }
@@ -4299,6 +4304,7 @@ priv fn flush_bridge_outputs(
     }
     let _menu_n: u64 = rt_flush_pending_menu_actions(mut b_sl37[0u64])
     let _audio_n: u64 = rt_flush_pending_audio(mut b_sl37[0u64])
+    let _act_cancel_n: u64 = rt_flush_pending_act_cancels(mut b_sl37[0u64])
     let _hud_n: u32 = rt_drain_hud_mirror_if_bound(mut b_sl37[0u64])
     let _bc_n: u32 = rt_drain_block_change_if_bound(mut b_sl37[0u64])
     rt_commit_live_world_to_core(mut core, mut b_sl37[0u64])
@@ -4346,8 +4352,10 @@ priv fn flush_bridge_outputs(
                 rt_input_write_clear_slot(mut tb_sl38[0u64], s)
                 let _ld: u32 = rt_lights_drop_slot(mut tb_sl38[0u64], s)
                 let _ad: u32 = rt_audio_close_slot(mut tb_sl38[0u64], s)
+                rt_acts_cancel_slot(mut tb_sl38[0u64], s)
                 let _iw_ok: bool = rt_flush_pending_input_write(mut tb_sl38[0u64])
                 let _af: u64 = rt_flush_pending_audio(mut tb_sl38[0u64])
+                let _acf: u64 = rt_flush_pending_act_cancels(mut tb_sl38[0u64])
                 rt_box_put<HostBridge>(bh, move tb_bx38)
             }
         }
@@ -7658,6 +7666,11 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].cached_clot_addrs = [0u64; 256]
     b_sl62[0u64].cached_clot_lens = [0u64; 256]
     b_sl62[0u64].cached_clot_gens = [0u64; 256]
+    rt_acts_cancel_all(mut b_sl62[0u64], true)
+    let _ac_shut: u64 = rt_flush_pending_act_cancels(mut b_sl62[0u64])
+    rt_acts_cancel_all(mut b_sl62[0u64], false)
+    world_mirror.sense_clear(mut b_sl62[0u64].world_mirror.senses)
+    world_mirror.sense_clear(mut core_sl59[0u64].world_mirror.senses)
     b_sl62[0u64].frame_addr = 0u64
     b_sl62[0u64].is_headless_sim = true
     b_sl62[0u64].ring_routes = ring_routes_empty()
@@ -9597,12 +9610,14 @@ priv fn apply_config_inner(
             if cleared_world_dir {
                 world_mirror.clear_entities_all(mut b_sl87[0u64].world_mirror.entities)
                 world_mirror.clear_players_all(mut b_sl87[0u64].world_mirror.players)
+                world_mirror.sense_clear(mut b_sl87[0u64].world_mirror.senses)
             }
         } else if !core.world_borrowed_to_bridge && !b_sl87[0u64].world_borrowed {
             let _aligned: bool = wsave_sync_store_to_core_dir(mut core.save_blobs, mut core.dirty_saves, core.world_dir)
             if cleared_world_dir {
                 world_mirror.clear_entities_all(mut core.world_mirror.entities)
                 world_mirror.clear_players_all(mut core.world_mirror.players)
+                world_mirror.sense_clear(mut core.world_mirror.senses)
             }
         }
         if cleared_world_dir {
@@ -9611,6 +9626,8 @@ priv fn apply_config_inner(
             world_mirror.item_details_clear_all(mut b_sl87[0u64].menu.item_details)
             rt_audio_close_all(mut b_sl87[0u64], true)
             let _af_wd: u64 = rt_flush_pending_audio(mut b_sl87[0u64])
+            rt_acts_cancel_all(mut b_sl87[0u64], true)
+            let _ac_wd: u64 = rt_flush_pending_act_cancels(mut b_sl87[0u64])
         }
     }
     rt_hud_refresh_cfg_key(mut b_sl87[0u64], key, val)

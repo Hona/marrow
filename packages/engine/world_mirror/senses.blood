@@ -96,6 +96,9 @@ pub fn SenseLog.new() -> SenseLog {
 }
 
 priv fn sense_find(log: SenseLog, entity_id: u64) -> Option<u64> {
+    if entity_id == 0u64 {
+        return .None
+    }
     for i in 0u64..log.heads.len() {
         if log.heads[i].entity_id == entity_id {
             return .Some(i)
@@ -108,10 +111,16 @@ priv fn sense_around_of(entity_id: u64) -> MirroredAround {
     MirroredAround { entity_id, known: false, day: 0.0f32, rain: 0.0f32, guard: 0.0f32, news: 0u32, stamp: 0u64 }
 }
 
-/// The slot of `entity_id`: its own, a new one, or that of whom nothing was heard for longest.
+/// The slot of `entity_id`: its own, a cleared one, a new one, or that of whom nothing was heard for longest.
 priv fn sense_slot(mut log: SenseLog, entity_id: u64) -> u64 {
     if sense_find(log, entity_id) is .Some(i) {
         return i
+    }
+    for i in 0u64..log.heads.len() {
+        if log.heads[i].entity_id == 0u64 {
+            log.heads[i] = sense_around_of(entity_id)
+            return i
+        }
     }
     if log.heads.len() < MAX_PLAYERS {
         log.heads.push(sense_around_of(entity_id))
@@ -185,16 +194,21 @@ pub fn decode_sense_batch(mut log: SenseLog, raw: [u8]) -> Option<u32> {
         }
         let slot: u64 = sense_slot(mut log, eid)
         log.clock += 1u64
+        let safe_guard: f32 = if guard > 0.0f32 { guard } else { 0.0f32 }
         if kind == SNS1_KIND_RESET {
             log.heads[slot] = sense_around_of(eid)
+            log.heads[slot].guard = 0.0f32
         } else if kind == SNS1_KIND_AROUND {
+            let rain64: f64 = n.at[0u64]
+            let rain: f32 = if rain64 <= 0.0 { 0.0f32 } else if rain64 >= 1.0 { 1.0f32 } else { rain64.to_f32() }
             log.heads[slot].known = true
             log.heads[slot].day = math.clamp01(n.amount)
-            log.heads[slot].rain = math.clamp01(n.at[0u64].to_f32())
+            log.heads[slot].rain = rain
+            log.heads[slot].guard = safe_guard
         } else {
             sense_add(mut log, slot, n)
+            log.heads[slot].guard = safe_guard
         }
-        log.heads[slot].guard = guard
         log.heads[slot].stamp = log.clock
         good += 1u32
     }
@@ -337,4 +351,22 @@ test "bad sense batches change nothing" {
         assert decode_sense_batch(mut log, one.view_of()) == .Some(1u32)
     }
     assert sense_news(log, 1u64, mut out) == 0u32 && sense_news(log, 2u64, mut out) == 1u32 && sense_news(log, 257u64, mut out) == 1u32
+    // Negative guard clamps to 0, huge finite f64 rain clamps to 1, and cleared slots never match entity 0.
+    let clamp_rec: MirroredNews = sense_test_news(0u32, 0u32, SNS1_KIND_AROUND)
+    clamp_rec.amount = -2.0f32
+    clamp_rec.at = [1.0e300, 0.0, 0.0]
+    let clamp_raw: Vec<u8> = sense_test_batch([(257u64, clamp_rec, -5.0f32)])
+    assert decode_sense_batch(mut log, clamp_raw.view_of()) == .Some(1u32)
+    let .Some(ca) = sense_around(log, 257u64) else { assert false; return }
+    assert ca.day == 0.0f32 && ca.rain == 1.0f32 && ca.guard == 0.0f32
+    let rst_raw: Vec<u8> = sense_test_batch([(257u64, sense_test_news(0u32, 0u32, SNS1_KIND_RESET), 9.0f32)])
+    assert decode_sense_batch(mut log, rst_raw.view_of()) == .Some(1u32)
+    assert sense_around(log, 257u64) is .None && sense_news(log, 257u64, mut out) == 0u32
+    sense_clear(mut log)
+    assert sense_around(log, 0u64) is .None && sense_news(log, 0u64, mut out) == 0u32
+    // New ENTITY_FLAG_* bits stay above bits 0..7 without overlapping.
+    let legacy_mask: u32 = ENTITY_FLAG_ON_GROUND | ENTITY_FLAG_SNEAKING | ENTITY_FLAG_SPRINTING
+        | ENTITY_FLAG_SWIMMING | ENTITY_FLAG_INVISIBLE | ENTITY_FLAG_GLOWING | ENTITY_FLAG_ON_FIRE | ENTITY_FLAG_DEAD
+    let added_mask: u32 = ENTITY_FLAG_HOSTILE | ENTITY_FLAG_TAMED | ENTITY_FLAG_HURT
+    assert legacy_mask == 0xFFu32 && (legacy_mask & added_mask) == 0u32 && added_mask == 0x700u32
 }

@@ -41,13 +41,17 @@ final class Digging {
     private static final int MOST_STACKS = 48;
     private static final int MOST_FLOWS = 600;
     /** Clients only, no neighbor updates, no side effects of block entities, no {@code onPlace}. */
-    private static final int SET_FLAGS = 2 | 16 | 256 | 512;
+    private static final int SET_FLAGS = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE
+        | Block.UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS | Block.UPDATE_SKIP_ON_PLACE;
+    private static final int MOST_DROPS_PER_ITEM = MOST_STACKS * 64;
     private static final BlockState AIR = Blocks.AIR.defaultBlockState();
     private static final Map<Block, Boolean> ORES = new IdentityHashMap<>();
 
     final int id;
+    final int owner;
     final ServerPlayer player;
-    private final ServerLevel level;
+    final ServerLevel level;
+    boolean cancelled;
     private final RandomSource random = RandomSource.create();
     private final Vec3 at;
     private final Vec3 dir;
@@ -81,18 +85,22 @@ final class Digging {
     private int gone;
     private int changes;
 
-    Digging(WorldActs.Act a, ServerPlayer player, ServerLevel level) {
+    Digging(WorldActs.Act a, int owner, ServerPlayer player, ServerLevel level) {
         this.id = a.id();
+        this.owner = owner;
         this.player = player;
         this.level = level;
         at = a.at();
-        length = Math.min((float) a.to().length(), 256.0f);
-        dir = length > 1.0e-3f ? a.to().normalize() : new Vec3(0.0, 1.0, 0.0);
         shape = a.ints()[0];
         flags = a.ints()[1];
         crust = Math.clamp(a.ints()[2], 0, 3);
-        radius = Math.clamp(a.num()[0], 0.3f, shape == 1 ? 12.0f : 72.0f);
-        // Bedrock, barriers and the like are far above this.
+        double rawLen = a.to().length();
+        length = (float) Math.min(rawLen, shape == 2 ? 128.0 : 256.0);
+        dir = rawLen > 1.0e-3 ? a.to().scale(1.0 / rawLen) : new Vec3(0.0, 1.0, 0.0);
+        radius = shape == 2
+            ? Math.clamp(a.num()[0], 0.05f, (float) Math.PI)
+            : Math.clamp(a.num()[0], 0.3f, shape == 1 ? 12.0f : 72.0f);
+        // Bedrock, barriers and the like are far above this, and gives() also rejects destroySpeed < 0.
         force = Math.clamp(a.num()[1], 0.0f, 1200.0f);
         dropsBlocks = level.getGameRules().get(GameRules.BLOCK_DROPS);
         pace = Math.clamp(a.num()[2], 0.25f, 64.0f);
@@ -101,6 +109,9 @@ final class Digging {
         spared = (flags & 8) != 0 ? player.position() : null;
         throwsLeft = Math.clamp(a.ints()[3], 0, 256);
         throwsPerTick = Math.max(1, (int) Math.ceil(throwsLeft * pace / extent()));
+        if ((flags & 4) != 0 && shape != 2) {
+            finishing = true;
+        }
     }
 
     int gone() {
@@ -121,12 +132,20 @@ final class Digging {
 
     /** Goes on until {@code end} or until this tick's share is done. Returns {@code true} when finished. */
     boolean tick(long end) {
+        if (cancelled) {
+            drops.clear();
+            return true;
+        }
         changes = 0;
         throwsNow = Math.min(throwsPerTick, throwsLeft);
         chunkX = Integer.MIN_VALUE;
         if (!finishing) {
             float last = shape == 0 ? radius * (1.0f + rough) : extent();
             if (!run(Math.min(front + pace, last), 1.0f, end) || front < last) {
+                if (cancelled) {
+                    drops.clear();
+                    return true;
+                }
                 return false;
             }
             finishing = true;
@@ -140,6 +159,9 @@ final class Digging {
 
     private boolean run(float goal, float stride, long end) {
         while (front < goal) {
+            if (cancelled) {
+                return true;
+            }
             float next = Math.min(front + stride, goal);
             switch (shape) {
                 case 0 -> shell(front, next);
@@ -147,7 +169,7 @@ final class Digging {
                 default -> arc(front, next);
             }
             front = next;
-            if (changes >= CHANGES_PER_TICK || System.nanoTime() > end) {
+            if (changes >= CHANGES_PER_TICK || System.nanoTime() >= end) {
                 return front >= goal;
             }
         }
@@ -227,16 +249,19 @@ final class Digging {
             return;
         }
         BlockState state = stateAt(x, y, z);
-        if (state.isAir() || !gives(state) || !may(x, y, z)) {
+        if (state.isAir() || !gives(state, x, y, z) || !may(x, y, z)) {
             return;
         }
         pos.set(x, y, z);
-        if (dropsBlocks && ((flags & 1) != 0 || (flags & 2) != 0 && isOre(state)) && drops.size() < MOST_KINDS) {
+        if (dropsBlocks && ((flags & 1) != 0 || (flags & 2) != 0 && isOre(state))) {
             for (ItemStack s : Block.getDrops(state, level, pos, null, player, tool)) {
-                drops.merge(s.getItem(), s.getCount(), Integer::sum);
+                if (!s.isEmpty() && (drops.size() < MOST_KINDS || drops.containsKey(s.getItem()))) {
+                    drops.merge(s.getItem(), Math.min(s.getCount(), MOST_DROPS_PER_ITEM),
+                        (prev, add) -> (int) Math.min((long) prev + add, MOST_DROPS_PER_ITEM));
+                }
             }
         }
-        if (throwsNow > 0 && random.nextInt(6) == 0 && state.isSolidRender() && isAir(x, y + 1, z)) {
+        if (throwsNow > 0 && random.nextInt(6) == 0 && state.isSolidRender() && isAir(x, y + 1, z) && neighborsLoaded(x, z)) {
             fling(state);
         } else {
             set(x, y, z, state, AIR);
@@ -259,20 +284,26 @@ final class Digging {
         return level.mayInteract(player, side.set(x, y, z));
     }
 
-    private boolean gives(BlockState state) {
+    private boolean gives(BlockState state, int x, int y, int z) {
         if (state.hasBlockEntity()) {
             return false;
         }
         if (state.getBlock() instanceof LiquidBlock) {
             return force >= 20.0f;
         }
+        if (state.getBlock().defaultDestroyTime() < 0.0f || state.getDestroySpeed(chunk, side.set(x, y, z)) < 0.0f) {
+            return false;
+        }
         return state.getBlock().getExplosionResistance() <= force;
     }
 
     private void set(int x, int y, int z, BlockState old, BlockState now) {
+        if (level.isOutsideBuildHeight(y)) {
+            return;
+        }
         pos.set(x, y, z);
-        if (PoiTypes.hasPoi(old)) {
-            level.setBlock(pos, now, 2 | 16);
+        if (PoiTypes.hasPoi(old) || PoiTypes.hasPoi(now)) {
+            level.setBlock(pos, now, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
         } else {
             chunk.setBlockState(pos, now, SET_FLAGS);
             level.getChunkSource().blockChanged(pos);
@@ -304,23 +335,23 @@ final class Digging {
             return;
         }
         if (!state.getFluidState().isEmpty()) {
-            if (flows < MOST_FLOWS && touchesAir(x, y, z)) {
+            if (flows < MOST_FLOWS && touchesAir(x, y, z) && may(x, y, z)) {
                 flows++;
                 level.scheduleTick(new BlockPos(x, y, z), state.getFluidState().getType(), 2 + random.nextInt(12));
             }
             return;
         }
-        if (state.getBlock() instanceof FallingBlock && flows < MOST_FLOWS && isAir(x, y - 1, z)) {
+        if (state.getBlock() instanceof FallingBlock && flows < MOST_FLOWS && isAir(x, y - 1, z) && may(x, y, z)) {
             flows++;
             level.scheduleTick(new BlockPos(x, y, z), state.getBlock(), 2 + random.nextInt(8));
         }
         if (!state.isSolidRender()) {
-            if (!state.hasBlockEntity() && !state.canSurvive(level, pos.set(x, y, z)) && may(x, y, z)) {
+            if (gives(state, x, y, z) && neighborsLoaded(x, z) && may(x, y, z) && !state.canSurvive(level, pos.set(x, y, z))) {
                 set(x, y, z, state, AIR);
             }
             return;
         }
-        if (crust != 0 && gives(state) && touchesAir(x, y, z) && may(x, y, z)) {
+        if (crust != 0 && gives(state, x, y, z) && touchesAir(x, y, z) && may(x, y, z)) {
             burn(x, y, z, state, 1.0f);
         }
     }
@@ -330,7 +361,7 @@ final class Digging {
         if (to != null) {
             set(x, y, z, state, to);
         }
-        if (crust == 1 && random.nextFloat() < 0.07f + (shape == 2 ? 0.08f * much : 0.0f) && isAir(x, y + 1, z)) {
+        if (crust == 1 && y < level.getMaxY() && random.nextFloat() < 0.07f + (shape == 2 ? 0.08f * much : 0.0f) && isAir(x, y + 1, z)) {
             set(x, y + 1, z, AIR, Blocks.FIRE.defaultBlockState());
         }
     }
@@ -352,11 +383,25 @@ final class Digging {
     /** Burns the surface between two distances, inside the cone's angle. */
     private void arc(float from, float to) {
         double yaw = Math.atan2(dir.z, dir.x);
-        for (int x = Mth.floor(at.x - to); x <= Mth.floor(at.x + to); x++) {
-            for (int z = Mth.floor(at.z - to); z <= Mth.floor(at.z + to); z++) {
-                double dx = x + 0.5 - at.x;
-                double dz = z + 0.5 - at.z;
-                double d = Math.sqrt(dx * dx + dz * dz);
+        double cx = at.x - 0.5;
+        double cz = at.z - 0.5;
+        double out2 = to * to;
+        double in2 = from * from;
+        for (int x = Mth.ceil(cx - to); x <= Mth.floor(cx + to); x++) {
+            double dx = x - cx;
+            double dx2 = dx * dx;
+            if (dx2 >= out2) {
+                continue;
+            }
+            double wide = Math.sqrt(out2 - dx2);
+            double hole = in2 > dx2 ? Math.sqrt(in2 - dx2) : -1.0;
+            for (int z = Mth.ceil(cz - wide); z < cz + wide; z++) {
+                double dz = z - cz;
+                if (Math.abs(dz) < hole) {
+                    z = Math.max(z, Mth.ceil(cz + hole) - 1);
+                    continue;
+                }
+                double d = Math.sqrt(dx2 + dz * dz);
                 // A fire that spares its caster begins a few steps away from them.
                 if (d < from || d >= to || (spared != null && d < 3.6)) {
                     continue;
@@ -377,7 +422,7 @@ final class Digging {
                 continue;
             }
             if (state.isSolidRender()) {
-                if (crust != 0 && gives(state) && may(x, y, z)) {
+                if (crust != 0 && gives(state, x, y, z) && may(x, y, z)) {
                     burn(x, y, z, state, much);
                 }
                 return;
@@ -385,7 +430,7 @@ final class Digging {
             if (!state.getFluidState().isEmpty()) {
                 return;
             }
-            if (gives(state) && may(x, y, z)) {
+            if ((flags & 4) == 0 && gives(state, x, y, z) && may(x, y, z)) {
                 set(x, y, z, state, AIR);
                 gone++;
             }
@@ -394,16 +439,19 @@ final class Digging {
 
     /** Gives out what was gathered, as few stacks that jump up in the middle. */
     private boolean finish() {
-        int stacks = 0;
-        for (Map.Entry<Item, Integer> e : drops.entrySet()) {
-            int left = e.getValue();
-            while (left > 0 && stacks++ < MOST_STACKS) {
-                int n = Math.min(left, e.getKey().getDefaultMaxStackSize());
-                left -= n;
-                ItemEntity item = new ItemEntity(level, at.x, at.y + 0.5, at.z, new ItemStack(e.getKey(), n),
-                    random.nextGaussian() * 0.14, 0.35 + random.nextDouble() * 0.25, random.nextGaussian() * 0.14);
-                item.setDefaultPickUpDelay();
-                level.addFreshEntity(item);
+        if (!cancelled && !drops.isEmpty() && level.getWorldBorder().isWithinBounds(at)
+            && level.getChunkSource().getChunkNow(Mth.floor(at.x) >> 4, Mth.floor(at.z) >> 4) != null) {
+            int stacks = 0;
+            for (Map.Entry<Item, Integer> e : drops.entrySet()) {
+                int left = e.getValue();
+                while (left > 0 && stacks++ < MOST_STACKS) {
+                    int n = Math.min(left, e.getKey().getDefaultMaxStackSize());
+                    left -= n;
+                    ItemEntity item = new ItemEntity(level, at.x, at.y + 0.5, at.z, new ItemStack(e.getKey(), n),
+                        random.nextGaussian() * 0.14, 0.35 + random.nextDouble() * 0.25, random.nextGaussian() * 0.14);
+                    item.setDefaultPickUpDelay();
+                    level.addFreshEntity(item);
+                }
             }
         }
         drops.clear();
@@ -434,7 +482,31 @@ final class Digging {
         return section.hasOnlyAir() ? AIR : section.getBlockState(x & 15, y & 15, z & 15);
     }
 
+    /** Returns {@code true} when every cardinal horizontal neighbor of {@code (x, z)} is in a loaded chunk. */
+    private boolean neighborsLoaded(int x, int z) {
+        int lx = x & 15;
+        int lz = z & 15;
+        if (lx != 0 && lx != 15 && lz != 0 && lz != 15) {
+            return true;
+        }
+        int cx = x >> 4;
+        int cz = z >> 4;
+        if (lx == 0 && level.getChunkSource().getChunkNow(cx - 1, cz) == null) {
+            return false;
+        }
+        if (lx == 15 && level.getChunkSource().getChunkNow(cx + 1, cz) == null) {
+            return false;
+        }
+        if (lz == 0 && level.getChunkSource().getChunkNow(cx, cz - 1) == null) {
+            return false;
+        }
+        return lz != 15 || level.getChunkSource().getChunkNow(cx, cz + 1) != null;
+    }
+
     private boolean isAir(int x, int y, int z) {
+        if (level.isOutsideBuildHeight(y)) {
+            return true;
+        }
         if (x >> 4 == chunkX && z >> 4 == chunkZ) {
             return stateAt(x, y, z).isAir();
         }

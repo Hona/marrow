@@ -12905,10 +12905,54 @@ test "world_write_act_and_world_read_senses_in_a_live_world" {
         ub.is_server_hook = false
         rt_slot_put<HostBridge>(bh, move ub)
         provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
-            // A client hook feels the surroundings, but hears no news and may not act.
+            // A client hook feels the surroundings, but hears no news and may not act (even for missing players).
             let .Some(s) = marrow.WorldRead.senses(7u32) else { assert false; return }
             assert s.day == 1.0f32 && s.guard == 0.0f32 && s.news.len() == 0u64
             assert marrow.WorldWrite.act(7u32, guard) == .Denied
+            assert marrow.WorldWrite.act(999u32, guard) == .Denied
         }
+
+        // Owner slot tagging and cancel frames on quarantine/disable/unload (including ring-full retention).
+        let cb: HostBridge = rt_slot_take<HostBridge>(bh)
+        // Slot 19 never acted: cancelling it queues nothing.
+        reset_bridge_slot_in(mut cb, 19u32)
+        assert rt_flush_pending_act_cancels(mut cb) == 0u64
+        // Slot 0 acted via svc_dispatch_with_handles above; while ring is full, cancel stays pending.
+        reset_bridge_slot_in(mut cb, 0u32)
+        assert rt_flush_pending_act_cancels(mut cb) == 0u64
+        // Drain the queued acts; verify the vtable-dispatched act carried owner = slot + 1 (1).
+        let .Some((vop, vfl, _vlen)) = dual_ring_cmd_pop(sc, mut got) else { assert false; return }
+        assert vop == wire.CMD_ACT && vfl == 1u16
+        while dual_ring_cmd_pop(sc, mut got).is_some() {}
+        // Now the retained cancel for slot 0 flushes with ACT_CMD_FLAG_CANCEL | 1.
+        assert rt_flush_pending_act_cancels(mut cb) == 1u64
+        let .Some((cop, cfl, clen)) = dual_ring_cmd_pop(sc, mut got) else { assert false; return }
+        assert cop == wire.CMD_ACT && cfl == (ACT_CMD_FLAG_CANCEL | 1u16) && clen.to_u64() == wire.CMD_ACT_BYTES
+        // Cancelling slot 0 a second time emits nothing.
+        rt_acts_cancel_slot(mut cb, 0u32)
+        assert rt_flush_pending_act_cancels(mut cb) == 0u64
+        // Unscoped act was also queued earlier, so cancel_all emits one ACT_CMD_FLAG_CANCEL (owner 0).
+        rt_acts_cancel_all(mut cb, true)
+        assert rt_flush_pending_act_cancels(mut cb) == 1u64
+        let .Some((aop, afl, _alen)) = dual_ring_cmd_pop(sc, mut got) else { assert false; return }
+        assert aop == wire.CMD_ACT && afl == ACT_CMD_FLAG_CANCEL
+        assert rt_flush_pending_act_cancels(mut cb) == 0u64
+        // High slot (255) fits in ACT_CMD_OWNER_MASK as 256.
+        cb.is_server_hook = true
+        cb.active_mod_slot = 255u32
+        rt_slot_put<HostBridge>(bh, move cb)
+        provide { RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.act(7u32, guard) == .Queued
+        }
+        let .Some((hop, hfl, _hlen)) = dual_ring_cmd_pop(sc, mut got) else { assert false; return }
+        assert hop == wire.CMD_ACT && hfl == 256u16
+        let cb2: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_acts_cancel_slot(mut cb2, 255u32)
+        assert rt_flush_pending_act_cancels(mut cb2) == 1u64
+        let .Some((hcop, hcfl, _hclen)) = dual_ring_cmd_pop(sc, mut got) else { assert false; return }
+        assert hcop == wire.CMD_ACT && hcfl == (ACT_CMD_FLAG_CANCEL | 256u16)
+        world_mirror.clear_all(mut cb2.world_mirror)
+        assert world_mirror.sense_around(cb2.world_mirror.senses, me) is .None
+        rt_slot_put<HostBridge>(bh, move cb2)
     }
 }

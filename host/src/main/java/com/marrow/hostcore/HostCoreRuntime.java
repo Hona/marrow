@@ -5353,6 +5353,7 @@ public final class HostCoreRuntime {
                 case HostAbi.CMD_DROP_ITEM:
                 case HostAbi.CMD_COMPONENT_INTERN:
                 case HostAbi.CMD_PORT_MIRROR_SYNC:
+                case HostAbi.CMD_ACT:
                     diagRing.warn(
                         "CMD_WRONG_DOMAIN",
                         "Server-only opcode=" + opcode + " arrived on clientCmd ring"

@@ -3083,4 +3083,9 @@ test "SimHost keeps acts and answers senses" {
     provide { SimHost(s) } {
         assert WorldRead.senses(7u32) is .None
     }
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x664D7325EBF454C9u64)
+    assert is_compatible_sdk_schema_hash(0xFC0840D14B39C34Du64)
+    assert is_compatible_sdk_schema_hash(0xF774DC41F9F40B9Du64)
+    assert ENTITY_FLAG_HOSTILE == (1u32 << 8u32) && ENTITY_FLAG_TAMED == (1u32 << 9u32) && ENTITY_FLAG_HURT == (1u32 << 10u32)
 }

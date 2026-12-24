@@ -2,6 +2,122 @@ namespace runtime
 
 // `WorldWrite.act` and `WorldRead.senses`. An act goes to the host as one `wire.CMD_ACT`, and the
 // host (`com.marrow.mc264.WorldActs`) does it. What comes back is in `world_mirror.SenseLog`.
+//
+// `CmdHeader.flags` carries the originating mod slot (`0` = unscoped, `1..=256` = `slot + 1`) in
+// `ACT_CMD_OWNER_MASK`, and `ACT_CMD_FLAG_CANCEL` cancels active host-side acts (digs, strikes,
+// guards, soft landings, and `Act.slow`) for that owner, or for all owners when the owner is `0`.
+
+/// `CmdHeader.flags` bit on `wire.CMD_ACT` requesting cancellation of active host-side acts.
+pub const ACT_CMD_FLAG_CANCEL: u16 = 0x8000u16
+
+/// `CmdHeader.flags` mask on `wire.CMD_ACT` holding `0` (unscoped / all) or `mod_slot + 1` (`1..=256`).
+pub const ACT_CMD_OWNER_MASK: u16 = 0x01FFu16
+
+priv fn rt_acts_has_server_ring(b: HostBridge) -> bool {
+    if b.ring_routes.is_dual {
+        b.ring_routes.server_cmd != 0u64
+    } else {
+        b.ring_routes.legacy_cmd != 0u64 || b.cmd_ring_addr != 0u64
+    }
+}
+
+priv fn rt_acts_any_seen(b: HostBridge) -> bool {
+    b.act_unscoped_seen
+        || b.act_slots_seen[0u64] != 0u64
+        || b.act_slots_seen[1u64] != 0u64
+        || b.act_slots_seen[2u64] != 0u64
+        || b.act_slots_seen[3u64] != 0u64
+}
+
+priv fn rt_acts_any_pending(b: HostBridge) -> bool {
+    b.pending_act_cancel_all
+        || b.pending_act_cancels[0u64] != 0u64
+        || b.pending_act_cancels[1u64] != 0u64
+        || b.pending_act_cancels[2u64] != 0u64
+        || b.pending_act_cancels[3u64] != 0u64
+}
+
+/// Stages a host-side cancellation of active `WorldWrite.act` state owned by `slot` when `slot`
+/// has previously queued a live `wire.CMD_ACT`. No-op for slots that never called `act`.
+@budget(max_heap_allocs: 0)
+pub fn rt_acts_cancel_slot(mut b: HostBridge, slot: u32) {
+    if slot >= 256u32 || slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let word: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    if (b.act_slots_seen[word] & bit) != 0u64 {
+        b.act_slots_seen[word] = b.act_slots_seen[word] & (~bit)
+        if !b.pending_act_cancel_all {
+            b.pending_act_cancels[word] = b.pending_act_cancels[word] | bit
+        }
+    }
+}
+
+/// Stages host-side `WorldWrite.act` cancellation for `count` contiguous slots starting at `base_slot`.
+@budget(max_heap_allocs: 0)
+pub fn rt_acts_cancel_range(mut b: HostBridge, base_slot: u32, count: u32) {
+    if base_slot >= MAX_MOD_SLOTS || count == 0u32 {
+        return
+    }
+    let max_n: u32 = MAX_MOD_SLOTS - base_slot
+    let lim: u32 = if count < max_n { count } else { max_n }
+    let i: u32 = 0u32
+    while i < lim {
+        rt_acts_cancel_slot(mut b, base_slot + i)
+        i += 1u32
+    }
+}
+
+/// Clears tracked `WorldWrite.act` owner bits and, when `emit_host_cancel` is `true` and any live
+/// act was queued (or a cancel was already pending), stages one cancel-all `wire.CMD_ACT` frame.
+@budget(max_heap_allocs: 0)
+pub fn rt_acts_cancel_all(mut b: HostBridge, emit_host_cancel: bool) {
+    let had: bool = rt_acts_any_seen(b) || rt_acts_any_pending(b)
+    b.act_slots_seen = [0u64; 4]
+    b.act_unscoped_seen = false
+    b.pending_act_cancels = [0u64; 4]
+    b.pending_act_cancel_all = emit_host_cancel && had
+}
+
+/// Flushes pending `wire.CMD_ACT` cancel control frames to the server command ring, retaining any
+/// unsent cancels when no server ring is bound or the ring is full. Returns the number pushed.
+pub fn rt_flush_pending_act_cancels(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if !rt_acts_any_pending(b) || !rt_acts_has_server_ring(b) {
+        return 0u64
+    }
+    let empty: [u8; 96] = [0u8; 96]
+    if b.pending_act_cancel_all {
+        if rt_bridge_cmd_push(b, wire.CMD_ACT, ACT_CMD_FLAG_CANCEL, empty) {
+            b.pending_act_cancel_all = false
+            b.pending_act_cancels = [0u64; 4]
+            return 1u64
+        }
+        return 0u64
+    }
+    let sent: u64 = 0u64
+    let w: u64 = 0u64
+    while w < 4u64 {
+        let mask: u64 = b.pending_act_cancels[w]
+        if mask != 0u64 {
+            let bit_i: u64 = 0u64
+            while bit_i < 64u64 {
+                let bit: u64 = 1u64 << bit_i
+                if (mask & bit) != 0u64 {
+                    let owner: u16 = (w * 64u64 + bit_i + 1u64).to_u16()
+                    if !rt_bridge_cmd_push(b, wire.CMD_ACT, ACT_CMD_FLAG_CANCEL | owner, empty) {
+                        return sent
+                    }
+                    b.pending_act_cancels[w] = b.pending_act_cancels[w] & (~bit)
+                    sent += 1u64
+                }
+                bit_i += 1u64
+            }
+        }
+        w += 1u64
+    }
+    sent
+}
 
 /// Hands a checked act to the host. Allocates only for the `CMD_RING_FULL` diagnostic.
 priv fn rtw_act_live(mut b: HostBridge, player_id: u32, a: marrow.Act) -> marrow.ActReply needs { sys.SysC } {
@@ -11,12 +127,32 @@ priv fn rtw_act_live(mut b: HostBridge, player_id: u32, a: marrow.Act) -> marrow
     if player_id == marrow.LOCAL_PLAYER_ID {
         return .NoPlayer
     }
+    // Flush any pending cancel for this slot before starting a new act (for example after reload).
+    if rt_acts_any_pending(b) {
+        let _flushed: u64 = rt_flush_pending_act_cancels(mut b)
+        if rt_acts_any_pending(b) {
+            return .Full
+        }
+    }
     let payload: [u8; 96] = [0u8; 96]
     wire.put_u32_le(mut payload, 0u64, player_id)
     if !marrow.encode_act(mut payload[4u64..96u64], a) || !rt_bridge_has_cmd_ring(b) {
         return .Full
     }
-    if rt_bridge_cmd_push(b, wire.CMD_ACT, 0u16, payload) { .Queued } else { .Full }
+    let slot: u32 = b.active_mod_slot
+    let scoped: bool = slot < 256u32 && slot < MAX_MOD_SLOTS
+    let owner: u16 = if scoped { (slot + 1u32).to_u16() } else { 0u16 }
+    if !rt_bridge_cmd_push(b, wire.CMD_ACT, owner, payload) {
+        return .Full
+    }
+    if scoped {
+        let word: u64 = (slot >> 6u32).to_u64()
+        let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+        b.act_slots_seen[word] = b.act_slots_seen[word] | bit
+    } else {
+        b.act_unscoped_seen = true
+    }
+    .Queued
 }
 
 /// Backs `WorldWrite.act`.
@@ -24,8 +160,14 @@ priv fn rtw_act(mut b: HostBridge, player_id: u32, a: marrow.Act) -> marrow.ActR
     if !rt_bridge_uses_live_world(b) {
         return marrow.sim_act_locked(mut b.sim, player_id, a)
     }
+    if !b.is_server_hook {
+        return .Denied
+    }
     if !marrow.act_is_valid(a) {
         return .Invalid
+    }
+    if player_id == marrow.LOCAL_PLAYER_ID {
+        return .NoPlayer
     }
     let _synced: u32 = rt_sync_entity_mirror_from_bridge(mut b)
     let eid: u64 = rt_resolve_player_entity_id(b, player_id)

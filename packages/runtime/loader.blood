@@ -666,6 +666,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     let _menu_drop: u32 = rt_menu_actions_drop_slot(mut b, slot)
     let _light_drop: u32 = rt_lights_drop_slot(mut b, slot)
     let _audio_drop: u32 = rt_audio_close_slot(mut b, slot)
+    rt_acts_cancel_slot(mut b, slot)
     rt_slot_mod_id_clear(mut b, slot)
 }
 
@@ -718,6 +719,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     let _menu_drop: u32 = rt_menu_actions_drop_slot(mut b_sl5[0u64], slot)
     let _light_drop: u32 = rt_lights_drop_slot(mut b_sl5[0u64], slot)
     let _audio_drop: u32 = rt_audio_close_slot(mut b_sl5[0u64], slot)
+    rt_acts_cancel_slot(mut b_sl5[0u64], slot)
 }
 
 priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC } {
@@ -739,6 +741,7 @@ priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC }
         let _mdrop: u32 = rt_menu_actions_drop_slot(mut b_sl6[0u64], base_slot + i)
         let _ldrop: u32 = rt_lights_drop_slot(mut b_sl6[0u64], base_slot + i)
         let _adrop: u32 = rt_audio_close_slot(mut b_sl6[0u64], base_slot + i)
+        rt_acts_cancel_slot(mut b_sl6[0u64], base_slot + i)
         i += 1u32
     }
 }
@@ -766,6 +769,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_pending_chats_clear(mut b_sl7[0u64])
     rt_menu_actions_clear(mut b_sl7[0u64])
     rt_audio_close_all(mut b_sl7[0u64], true)
+    rt_acts_cancel_all(mut b_sl7[0u64], true)
     rt_pending_component_interns_clear(mut b_sl7[0u64])
     b_sl7[0u64].sim.interned_components.clear()
     b_sl7[0u64].sim.interned_component_bytes = 0u64
@@ -7093,7 +7097,7 @@ priv fn svc_op_uses_active_mod(svc_id: u32, op: u32) -> bool {
             || op == marrow.OP_SAVE_LOAD_BLOB
             || op == marrow.OP_SAVE_MARK_DIRTY
     } else if svc_id == abi_vtable.SVC_WORLD_WRITE {
-        op == marrow.OP_WW_STORAGE_TRANSFER
+        op == marrow.OP_WW_STORAGE_TRANSFER || op == marrow.OP_WW_ACT
     } else {
         false
     }

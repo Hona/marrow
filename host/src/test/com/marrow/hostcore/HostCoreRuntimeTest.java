@@ -1021,6 +1021,12 @@ public final class HostCoreRuntimeTest {
         check("CMD_SOUND".equals(HostCoreRuntime.commandName(HostAbi.CMD_SOUND)), "i152: CMD_SOUND");
         check("CMD_PARTICLE_BATCH".equals(HostCoreRuntime.commandName(HostAbi.CMD_PARTICLE_BATCH)), "i152: CMD_PARTICLE_BATCH");
         check("CMD_CLIPBOARD".equals(HostCoreRuntime.commandName(HostAbi.CMD_CLIPBOARD)), "i152: CMD_CLIPBOARD");
+        check("CMD_ACT".equals(HostCoreRuntime.commandName(HostAbi.CMD_ACT)), "i152: CMD_ACT");
+        check(HostAbi.CMD_ACT == 41 && HostAbi.CMD_ACT_BYTES == 96, "CMD_ACT opcode and size");
+        check(HostAbi.cmdMinPayloadBytes(HostAbi.CMD_ACT) == HostAbi.CMD_ACT_BYTES, "CMD_ACT min payload bytes");
+        check((HostAbi.CMD_WIRED_MASK & (1L << HostAbi.CMD_ACT)) != 0L, "CMD_ACT is wired");
+        check((HostAbi.CMD_DOMAIN_SERVER_MASK & (1L << HostAbi.CMD_ACT)) != 0L, "CMD_ACT is server domain");
+        check((HostAbi.CMD_DOMAIN_CLIENT_MASK & (1L << HostAbi.CMD_ACT)) == 0L, "CMD_ACT is not client domain");
         check("CMD_WRAP".equals(HostCoreRuntime.commandName(HostAbi.CMD_WRAP)), "i152: CMD_WRAP");
         check("CMD_UNKNOWN".equals(HostCoreRuntime.commandName(0)), "i152: opcode 0 unknown");
         check("CMD_UNKNOWN".equals(HostCoreRuntime.commandName(999)), "i152: opcode 999 unknown");

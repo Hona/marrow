@@ -26,16 +26,29 @@ final class SenseFeed {
 
     /** Adds a piece of news. It stays until the runtime has it. */
     void news(long entity, int number, int id, int kind, int refusal, int hits, int kills, float amount, Vec3 at, float guard) {
-        add(entity, number, id, kind, refusal, hits, kills, amount, at.x, at.y, at.z, guard);
+        Vec3 where = at != null ? at : Vec3.ZERO;
+        float safeGuard = Float.isFinite(guard) && guard > 0.0f ? guard : 0.0f;
+        add(entity, number, id, kind, refusal, hits, kills, amount, where.x, where.y, where.z, safeGuard);
         kept = records;
     }
 
     /** Adds the time of day and the rain around {@code player}. */
     void around(long entity, Player player, float guard) {
+        if (player == null) {
+            return;
+        }
         Level level = player.level();
+        if (level == null) {
+            return;
+        }
         boolean sky = level.dimensionType().hasSkyLight();
+        float safeGuard = Float.isFinite(guard) && guard > 0.0f ? guard : 0.0f;
         add(entity, 0, 0, KIND_AROUND, 0, 0, 0,
-            sky ? day(level.getDefaultClockTime()) : 0.0f, sky ? level.getRainLevel(1.0f) : 0.0f, 0.0, 0.0, guard);
+            sky ? day(level.getDefaultClockTime()) : 0.0f, sky ? level.getRainLevel(1.0f) : 0.0f, 0.0, 0.0, safeGuard);
+    }
+
+    boolean isEmpty() {
+        return records == 0 && kept == 0;
     }
 
     private void add(long entity, int number, int id, int kind, int refusal, int hits, int kills, float amount, double x, double y, double z, float guard) {

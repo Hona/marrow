@@ -3032,7 +3032,7 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_SENSES, req, mut resp.view_of_mut()) else {
             return .None
         }
-        if n < 1u64 + SENSES_HEAD_BYTES || resp[0u64] == 0u8 {
+        if n < 1u64 + SENSES_HEAD_BYTES || resp[0u64] != 1u8 {
             return .None
         }
         // The host may answer with a bare OK, so the length comes from the count of news.

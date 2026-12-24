@@ -284,7 +284,10 @@ pub fn Act.slow(id: u32, rate: f32, seconds: f32) -> Act {
     a
 }
 
-/// Whether `a` is of a known kind and all its numbers are finite.
+priv const STRIKE_FLAGS_MASK: u32 = STRIKE_SELF | STRIKE_FOES | STRIKE_FAST | STRIKE_ITEMS | STRIKE_SET | STRIKE_LOOSE
+priv const DIG_FLAGS_MASK: u32 = DIG_DROPS | DIG_ORES | DIG_CRUST_ONLY | DIG_SPARE
+
+/// Whether `a` is of a known kind, has valid shape/flag/count fields, and all its numbers are finite.
 @budget(max_heap_allocs: 0)
 pub fn act_is_valid(a: Act) -> bool {
     if a.kind < ACT_STRIKE || a.kind > ACT_SLOW {
@@ -299,6 +302,15 @@ pub fn act_is_valid(a: Act) -> bool {
         if !std.f32.is_finite(a.num[i]) {
             return false
         }
+    }
+    if a.kind == ACT_STRIKE {
+        return a.int[0u64] <= 2u32 && (a.int[1u64] & (~STRIKE_FLAGS_MASK)) == 0u32
+    }
+    if a.kind == ACT_DIG {
+        return a.int[0u64] <= 2u32 && (a.int[1u64] & (~DIG_FLAGS_MASK)) == 0u32 && a.int[2u64] <= 3u32
+    }
+    if a.kind == ACT_TAKE {
+        return a.int[2u64] > 0u32
     }
     true
 }
@@ -434,10 +446,13 @@ pub fn senses_empty() -> Senses {
     Senses { day: 0.0f32, rain: 0.0f32, guard: 0.0f32, news: Vec.new<News>() }
 }
 
-/// How bright the sky is at `ticks` of the day: `1` for most of the day, `0` at night, and a dusk
-/// between them.
+/// How bright the sky is at fraction `day01` (`0..1`) of the day: `1` for most of the day, `0` at
+/// night, and a dusk between them. Returns `0` when `day01` is not finite.
 @budget(max_heap_allocs: 0)
 pub fn senses_day(day01: f32) -> f32 {
+    if !std.f32.is_finite(day01) {
+        return 0.0f32
+    }
     let v: f32 = std.f32.cos((day01 - 0.25f32) * 6.2831853f32) * 2.0f32 + 0.3f32
     if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
 }
@@ -534,10 +549,23 @@ pub fn decode_senses(src: [u8]) -> Option<Senses> {
     if nn > SENSES_MAX_NEWS || src.len() != SENSES_HEAD_BYTES + nn * NEWS_WIRE_BYTES {
         return .None
     }
+    let day: f32 = wire.get_f32_le(src, 0u64)
+    let rain: f32 = wire.get_f32_le(src, 4u64)
+    let guard: f32 = wire.get_f32_le(src, 8u64)
+    if !std.f32.is_finite(day) || !std.f32.is_finite(rain) || !std.f32.is_finite(guard) {
+        return .None
+    }
     let at: u64 = SENSES_HEAD_BYTES
     let news: Vec<News> = Vec.with_capacity<News>(nn)
     for _i in 0u64..nn {
         let .Some(kind) = news_kind_of(wire.get_u32_le(src, at + 8u64)) else { return .None }
+        let amount: f32 = wire.get_f32_le(src, at + 24u64)
+        let ax: f64 = wire.get_f64_le(src, at + 32u64)
+        let ay: f64 = wire.get_f64_le(src, at + 40u64)
+        let az: f64 = wire.get_f64_le(src, at + 48u64)
+        if !std.f32.is_finite(amount) || !std.f64.is_finite(ax) || !std.f64.is_finite(ay) || !std.f64.is_finite(az) {
+            return .None
+        }
         news.push(News {
             number: wire.get_u32_le(src, at)
             id: wire.get_u32_le(src, at + 4u64)
@@ -545,15 +573,15 @@ pub fn decode_senses(src: [u8]) -> Option<Senses> {
             refusal: refusal_of(wire.get_u32_le(src, at + 12u64))
             hits: wire.get_u32_le(src, at + 16u64)
             kills: wire.get_u32_le(src, at + 20u64)
-            amount: wire.get_f32_le(src, at + 24u64)
-            at: [wire.get_f64_le(src, at + 32u64), wire.get_f64_le(src, at + 40u64), wire.get_f64_le(src, at + 48u64)]
+            amount: amount
+            at: [ax, ay, az]
         })
         at += NEWS_WIRE_BYTES
     }
     .Some(Senses {
-        day: wire.get_f32_le(src, 0u64)
-        rain: wire.get_f32_le(src, 4u64)
-        guard: wire.get_f32_le(src, 8u64)
+        day: day
+        rain: rain
+        guard: guard
         news: move news
     })
 }
@@ -575,6 +603,17 @@ test "acts round trip and bad ones are refused" {
     wire.put_u64_le(mut raw, 8u64, std.f64.INFINITY.to_bits())
     assert decode_act(raw) is .None
     assert !act_is_valid(act_of(0u32)) && !act_is_valid(act_of(9u32)) && act_is_valid(act_of(8u32))
+    assert !act_is_valid(Act.take(1u32, 42u64, 0u32)) && act_is_valid(Act.take(1u32, 42u64, 1u32))
+    let bad_strike: Act = act_of(ACT_STRIKE)
+    bad_strike.int[0u64] = 3u32
+    assert !act_is_valid(bad_strike)
+    bad_strike.int = [0u32, 1u32 << 6u32, 0u32, 0u32]
+    assert !act_is_valid(bad_strike)
+    let bad_dig: Act = act_of(ACT_DIG)
+    bad_dig.int[2u64] = 4u32
+    assert !act_is_valid(bad_dig)
+    bad_dig.int = [0u32, 1u32 << 4u32, 0u32, 0u32]
+    assert !act_is_valid(bad_dig)
     assert Act.take(1u32, 0x1234_5678_9ABC_DEF0u64, 3u32).int == [0x9ABC_DEF0u32, 0x1234_5678u32, 3u32, 0u32]
     for id in 0u8..5u8 {
         assert act_reply_id(act_reply_of(id)) == id
@@ -607,4 +646,11 @@ test "senses round trip and stay in their limits" {
     }
     assert u.news.len() == SENSES_MAX_NEWS && u.news[31u64].number == 99u32
     assert senses_day(0.25f32) == 1.0f32 && senses_day(0.75f32) == 0.0f32
+    assert senses_day(std.f32.NAN) == 0.0f32 && senses_day(std.f32.INFINITY) == 0.0f32
+    let bad_s: Vec<u8> = raw.clone()
+    wire.put_u32_le(mut bad_s.view_of_mut(), 0u64, std.f32.NAN.to_bits())
+    assert decode_senses(bad_s.view_of()) is .None
+    let bad_n: Vec<u8> = raw.clone()
+    wire.put_u64_le(mut bad_n.view_of_mut(), SENSES_HEAD_BYTES + 32u64, std.f64.INFINITY.to_bits())
+    assert decode_senses(bad_n.view_of()) is .None
 }
