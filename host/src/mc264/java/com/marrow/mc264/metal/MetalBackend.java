@@ -722,7 +722,8 @@ public final class MetalBackend implements GpuBackend {
             DepthStencilState ds = ci.depthStencilState();
             ColorTargetState ct = ci.colorTargetStates().isEmpty() ? ColorTargetState.DEFAULT : ci.colorTargetStates().get(0);
             int topo = switch (ci.primitiveTopology()) {
-                case TRIANGLES, QUADS, TRIANGLE_FAN -> 0;
+                case TRIANGLES, QUADS -> 0;
+                case TRIANGLE_FAN -> 5;
                 case TRIANGLE_STRIP -> 1;
                 case LINES, DEBUG_LINES -> 2;
                 case DEBUG_LINE_STRIP -> 3;

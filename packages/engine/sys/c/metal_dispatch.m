@@ -34,6 +34,7 @@
 @property (nonatomic, strong) id<MTLRenderPipelineState> pso;
 @property (nonatomic, strong) id<MTLDepthStencilState> dss;
 @property (nonatomic, assign) MTLPrimitiveType prim;
+@property (nonatomic, assign) BOOL isFan;
 @property (nonatomic, assign) MTLTriangleFillMode fill;
 @property (nonatomic, assign) MTLCullMode cull;
 @property (nonatomic, assign) uint32_t pushConstBytes;
@@ -741,12 +742,14 @@ int32_t msys_mtl_compile_pipeline_ex(
         if (!cmp_ok) return MSYS_MTL_ERR_INVALID_ARG;
 
         MTLPrimitiveType prim = MTLPrimitiveTypeTriangle;
+        BOOL is_fan = NO;
         switch (desc->topology) {
             case 0: prim = MTLPrimitiveTypeTriangle; break;
             case 1: prim = MTLPrimitiveTypeTriangleStrip; break;
             case 2: prim = MTLPrimitiveTypeLine; break;
             case 3: prim = MTLPrimitiveTypeLineStrip; break;
             case 4: prim = MTLPrimitiveTypePoint; break;
+            case 5: prim = MTLPrimitiveTypeTriangle; is_fan = YES; break;
             default: return MSYS_MTL_ERR_INVALID_ARG;
         }
 
@@ -765,6 +768,7 @@ int32_t msys_mtl_compile_pipeline_ex(
         pe.pso = pso;
         pe.dss = dss;
         pe.prim = prim;
+        pe.isFan = is_fan;
         pe.fill = desc->wireframe ? MTLTriangleFillModeLines : MTLTriangleFillModeFill;
         pe.cull = desc->cull_back ? MTLCullModeBack : MTLCullModeNone;
         pe.pushConstBytes = desc->push_const_bytes;
@@ -1000,6 +1004,25 @@ int32_t msys_mtl_draw(uint32_t vertex_count, uint32_t instance_count, uint32_t f
     if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
     if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
     if (!g_bound_pipe) return MSYS_MTL_ERR_INVALID_ARG;
+    if (g_bound_pipe.isFan) {
+        if (vertex_count < 3u) return MSYS_MTL_OK;
+        @autoreleasepool {
+            uint32_t tris = vertex_count - 2u;
+            uint32_t out_cnt = tris * 3u;
+            id<MTLBuffer> fib = [g_dev newBufferWithLength:(NSUInteger)out_cnt * 4u options:MTLResourceStorageModeShared];
+            if (!fib) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+            uint32_t *dst = (uint32_t *)fib.contents;
+            for (uint32_t t = 0; t < tris; t++) {
+                dst[t * 3u + 0u] = first_vertex;
+                dst[t * 3u + 1u] = first_vertex + t + 1u;
+                dst[t * 3u + 2u] = first_vertex + t + 2u;
+            }
+            [g_enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:out_cnt indexType:MTLIndexTypeUInt32
+                             indexBuffer:fib indexBufferOffset:0 instanceCount:instance_count
+                              baseVertex:0 baseInstance:first_instance];
+        }
+        return MSYS_MTL_OK;
+    }
     [g_enc drawPrimitives:g_bound_pipe.prim vertexStart:first_vertex vertexCount:vertex_count instanceCount:instance_count baseInstance:first_instance];
     return MSYS_MTL_OK;
 }
@@ -1009,6 +1032,36 @@ int32_t msys_mtl_draw_indexed(uint32_t index_count, uint32_t instance_count, uin
     if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
     if (!g_bound_pipe || !g_bound_ibo) return MSYS_MTL_ERR_INVALID_ARG;
     NSUInteger stride = g_bound_index_type == MTLIndexTypeUInt16 ? 2 : 4;
+    if (g_bound_pipe.isFan) {
+        if (index_count < 3u) return MSYS_MTL_OK;
+        @autoreleasepool {
+            uint32_t tris = index_count - 2u;
+            uint32_t out_cnt = tris * 3u;
+            id<MTLBuffer> fib = [g_dev newBufferWithLength:(NSUInteger)out_cnt * 4u options:MTLResourceStorageModeShared];
+            if (!fib) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+            uint32_t *dst = (uint32_t *)fib.contents;
+            const uint8_t *base = (const uint8_t *)g_bound_ibo.contents + (NSUInteger)first_index * stride;
+            if (stride == 2) {
+                const uint16_t *src = (const uint16_t *)base;
+                for (uint32_t t = 0; t < tris; t++) {
+                    dst[t * 3u + 0u] = src[0];
+                    dst[t * 3u + 1u] = src[t + 1u];
+                    dst[t * 3u + 2u] = src[t + 2u];
+                }
+            } else {
+                const uint32_t *src = (const uint32_t *)base;
+                for (uint32_t t = 0; t < tris; t++) {
+                    dst[t * 3u + 0u] = src[0];
+                    dst[t * 3u + 1u] = src[t + 1u];
+                    dst[t * 3u + 2u] = src[t + 2u];
+                }
+            }
+            [g_enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:out_cnt indexType:MTLIndexTypeUInt32
+                             indexBuffer:fib indexBufferOffset:0 instanceCount:instance_count
+                              baseVertex:vertex_offset baseInstance:first_instance];
+        }
+        return MSYS_MTL_OK;
+    }
     [g_enc drawIndexedPrimitives:g_bound_pipe.prim
                       indexCount:index_count
                        indexType:g_bound_index_type

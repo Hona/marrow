@@ -125,7 +125,7 @@ typedef struct MsysMtlPipelineDesc {
     const char *fragment_entry;
     uint32_t color_format;    // MsysMtlFormat
     uint32_t depth_format;    // MsysMtlFormat (0 = none)
-    uint32_t topology;        // 0 = Triangles, 1 = TriangleStrip, 2 = Lines, 3 = LineStrip, 4 = Points
+    uint32_t topology;        // 0 = Triangles, 1 = TriangleStrip, 2 = Lines, 3 = LineStrip, 4 = Points, 5 = TriangleFan
     uint32_t wireframe;       // 0 = Fill, 1 = Wireframe
     uint32_t cull_back;       // 0 = None, 1 = Back
     uint32_t depth_test;      // 0/1
