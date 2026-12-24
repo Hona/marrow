@@ -22,7 +22,7 @@ tools/render_slides
 *.metallib
 *.log
 *.png
-!assets/brand/*.png
+!assets/brand/**/*.png
 !site/public/favicon-*.png
 !site/public/apple-touch-icon.png
 !site/public/icon-*.png

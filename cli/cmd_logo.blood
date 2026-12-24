@@ -1,0 +1,724 @@
+namespace cli
+
+// Subcommand: `marrow logo` - deterministic, agent-friendly Marrow mod-logo generator.
+
+priv const LOGO_USAGE: str = "usage: marrow logo [--name <mod>] [--seed <str>] [trait flags] [-o <path>] [--format svg|png] [--size <px>] [--json]\n       marrow logo --sheet <id1,id2,...> -o <path> [--size <px>] [--cols <n>] [--json]\n       marrow logo --sheet-core -o <path> [--size <px>] [--cols <n>] [--json]\n       marrow logo --list-traits [--json]"
+
+/// Parsed CLI options for `marrow logo`.
+pub struct LogoCliOpts {
+    /// Print usage help and exit 0.
+    pub help: bool,
+    /// Print all available trait values and exit 0.
+    pub list_traits: bool,
+    /// Emit structured JSON output (and JSON errors via `cli_err_out`).
+    pub as_json: bool,
+    /// Render the curated Marrow + 8 core org mods contact sheet.
+    pub sheet_core: bool,
+    /// Optional comma-separated list of mod names/seeds for a contact sheet.
+    pub sheet_ids: Vec<str>,
+    /// Optional explicit seed string (defaults to `name`).
+    pub seed: Option<str>,
+    /// Optional mod name/ID (used for keyword symbol inference and default seed).
+    pub name: Option<str>,
+    /// Per-trait overrides forwarded to `image.logo_resolve`.
+    pub overrides: image.LogoOverrides,
+    /// Output pixel size (clamped to `16..=1024`; default `256`).
+    pub size: u32,
+    /// Contact sheet column count (`0` = automatic balanced grid).
+    pub cols: u32,
+    /// Output format: `"png"` or `"svg"`.
+    pub format: str,
+    /// Output file path (empty means stdout, allowed only for SVG).
+    pub out_path: str,
+}
+
+priv fn logo_args_want_json(args: [str]) -> bool {
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--json" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn logo_print_help() needs { std.sys.Stdio } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(LOGO_USAGE)
+    b.push_str("\n\noptions:\n")
+    b.push_str("  --name <mod-name>          mod name or ID (also infers a default symbol)\n")
+    b.push_str("  --seed <str>               deterministic FNV-1a 64-bit seed (defaults to --name)\n")
+    b.push_str("  --symbol <name>            center emblem (see --list-traits)\n")
+    b.push_str("  --palette <name>           curated Marrow-harmonized palette\n")
+    b.push_str("  --primary <#rrggbb>        override primary wall/frame color\n")
+    b.push_str("  --secondary <#rrggbb>      override deep shadow/frame color\n")
+    b.push_str("  --accent <#rrggbb>         override lit floor/inlay accent color\n")
+    b.push_str("  --symbol-color <#rrggbb>   override center symbol face color\n")
+    b.push_str("  --bg <#rrggbb|transparent> background fill (default: transparent)\n")
+    b.push_str("  --plate <style>            recessed, bevel, double, facet, riveted, flat\n")
+    b.push_str("  --pattern <name>           none, grid, stripes, dots, hex, chevron, radial, scanlines\n")
+    b.push_str("  --style <crisp|pixel>      supersampled vector (default) or 64x64 pixel grid\n")
+    b.push_str("  --pixel                    shorthand for --style pixel\n")
+    b.push_str("  --tilt <deg>               symbol tilt angle, clamped to -30..30\n")
+    b.push_str("  --depth <0..100>           3D extrusion depth, clamped to 0..100\n")
+    b.push_str("  --3d                       shorthand for --depth 75\n")
+    b.push_str("  --flat                     shorthand for --depth 0 --plate flat\n")
+    b.push_str("  --size <px>                output size in pixels, 16..1024 (default: 256)\n")
+    b.push_str("  --format <svg|png>         output format (inferred from -o, default: png)\n")
+    b.push_str("  -o, --out <path>           output file path (required unless --list-traits or SVG stdout)\n")
+    b.push_str("  --sheet <id1,id2,...>      render a labeled deepslate contact sheet\n")
+    b.push_str("  --sheet-core               render marrow + all 8 core MarrowMC mods contact sheet\n")
+    b.push_str("  --cols <n>                 contact sheet column count (default: auto)\n")
+    b.push_str("  --list-traits              list all symbols, palettes, plates, patterns, and styles\n")
+    b.push_str("  --json                     print resolved traits, FNV-1a hash, and rerun_cmd as JSON\n")
+    out_bytes(b.view_of())
+}
+
+priv fn logo_split_csv(raw: str) -> Vec<str> {
+    let parts: Vec<str> = raw.split(",")
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let t: str = parts[i].trim()
+        if t.len() > 0u64 {
+            out.push(move t)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn logo_infer_format(out_path: str) -> str {
+    let lo: str = prim.ascii_to_lower(out_path)
+    if lo.ends_with(".svg") {
+        "svg"
+    } else {
+        "png"
+    }
+}
+
+/// Parses and validates `marrow logo` command-line arguments (`args[0]` is `"logo"`).
+pub fn parse_logo_args(args: [str]) -> Result<LogoCliOpts, str> {
+    let opts: LogoCliOpts = LogoCliOpts {
+        help: false,
+        list_traits: false,
+        as_json: false,
+        sheet_core: false,
+        sheet_ids: Vec.new<str>(),
+        seed: .None,
+        name: .None,
+        overrides: image.logo_overrides_none(),
+        size: 256u32,
+        cols: 0u32,
+        format: "",
+        out_path: "",
+    }
+    let has_sheet: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            opts.help = true
+            return .Ok(move opts)
+        } else if a == "--list-traits" {
+            opts.list_traits = true
+        } else if a == "--json" {
+            opts.as_json = true
+        } else if a == "--pixel" {
+            opts.overrides.style = .Some("pixel")
+        } else if a == "--3d" {
+            opts.overrides.depth = .Some(75u32)
+        } else if a == "--flat" {
+            opts.overrides.depth = .Some(0u32)
+            opts.overrides.plate = .Some("flat")
+        } else if a == "--sheet-core" {
+            opts.sheet_core = true
+        } else if a == "--seed"
+            || a == "--name"
+            || a == "--symbol"
+            || a == "--palette"
+            || a == "--primary"
+            || a == "--secondary"
+            || a == "--accent"
+            || a == "--symbol-color"
+            || a == "--bg"
+            || a == "--plate"
+            || a == "--pattern"
+            || a == "--style"
+            || a == "--tilt"
+            || a == "--depth"
+            || a == "--size"
+            || a == "--cols"
+            || a == "--format"
+            || a == "--sheet"
+            || a == "-o"
+            || a == "--out"
+        {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for ${a}")
+            }
+            let val: str = args[i + 1u64].clone()
+            i += 1u64
+            if a == "--seed" {
+                opts.seed = .Some(val)
+            } else if a == "--name" {
+                opts.name = .Some(val.clone())
+                opts.overrides.name = .Some(val)
+            } else if a == "--symbol" {
+                let lo: str = prim.ascii_to_lower(val.trim())
+                if !image.logo_is_valid_symbol(lo) {
+                    return .Err("unknown --symbol '${val}' (run `marrow logo --list-traits`)")
+                }
+                opts.overrides.symbol = .Some(lo)
+            } else if a == "--palette" {
+                let lo: str = prim.ascii_to_lower(val.trim())
+                if !image.logo_is_valid_palette(lo) {
+                    return .Err("unknown --palette '${val}' (run `marrow logo --list-traits`)")
+                }
+                opts.overrides.palette = .Some(lo)
+            } else if a == "--primary" {
+                let .Some(c) = image.logo_parse_rgb(val) else {
+                    return .Err("invalid --primary color '${val}' (expected #rrggbb)")
+                }
+                opts.overrides.primary = .Some(c)
+            } else if a == "--secondary" {
+                let .Some(c) = image.logo_parse_rgb(val) else {
+                    return .Err("invalid --secondary color '${val}' (expected #rrggbb)")
+                }
+                opts.overrides.secondary = .Some(c)
+            } else if a == "--accent" {
+                let .Some(c) = image.logo_parse_rgb(val) else {
+                    return .Err("invalid --accent color '${val}' (expected #rrggbb)")
+                }
+                opts.overrides.accent = .Some(c)
+            } else if a == "--symbol-color" {
+                let .Some(c) = image.logo_parse_rgb(val) else {
+                    return .Err("invalid --symbol-color '${val}' (expected #rrggbb)")
+                }
+                opts.overrides.symbol_color = .Some(c)
+            } else if a == "--bg" {
+                let .Some(c) = image.logo_parse_bg(val) else {
+                    return .Err("invalid --bg '${val}' (expected #rrggbb, #rrggbbaa, or transparent)")
+                }
+                opts.overrides.bg = .Some(c)
+            } else if a == "--plate" {
+                let lo: str = prim.ascii_to_lower(val.trim())
+                if !image.logo_is_valid_plate(lo) {
+                    return .Err("unknown --plate '${val}' (run `marrow logo --list-traits`)")
+                }
+                opts.overrides.plate = .Some(lo)
+            } else if a == "--pattern" {
+                let lo: str = prim.ascii_to_lower(val.trim())
+                if !image.logo_is_valid_pattern(lo) {
+                    return .Err("unknown --pattern '${val}' (run `marrow logo --list-traits`)")
+                }
+                opts.overrides.pattern = .Some(lo)
+            } else if a == "--style" {
+                let lo: str = prim.ascii_to_lower(val.trim())
+                if !image.logo_is_valid_style(lo) {
+                    return .Err("unknown --style '${val}' (expected crisp or pixel)")
+                }
+                opts.overrides.style = .Some(lo)
+            } else if a == "--tilt" {
+                let parsed: i64 = try {
+                    std.num.parse_i64(val.trim())?
+                } catch {
+                    std.Malformed { .. } => return .Err("invalid --tilt '${val}' (expected integer degrees)"),
+                    std.Overflow { .. } => return .Err("invalid --tilt '${val}' (out of range)"),
+                }
+                let clamped: i32 = if parsed < -30i64 { -30i32 } else if parsed > 30i64 { 30i32 } else { parsed.to_i32() }
+                opts.overrides.tilt_deg = .Some(clamped)
+            } else if a == "--depth" {
+                let parsed: u64 = try {
+                    std.num.parse_u64(val.trim())?
+                } catch {
+                    std.Malformed { .. } => return .Err("invalid --depth '${val}' (expected 0..100)"),
+                    std.Overflow { .. } => return .Err("invalid --depth '${val}' (out of range)"),
+                }
+                let clamped: u32 = if parsed > 100u64 { 100u32 } else { parsed.to_u32() }
+                opts.overrides.depth = .Some(clamped)
+            } else if a == "--size" {
+                let parsed: u64 = try {
+                    std.num.parse_u64(val.trim())?
+                } catch {
+                    std.Malformed { .. } => return .Err("invalid --size '${val}' (expected 16..1024)"),
+                    std.Overflow { .. } => return .Err("invalid --size '${val}' (out of range)"),
+                }
+                if parsed < 16u64 || parsed > 1024u64 {
+                    return .Err("invalid --size '${val}' (expected 16..1024)")
+                }
+                opts.size = parsed.to_u32()
+            } else if a == "--cols" {
+                let parsed: u64 = try {
+                    std.num.parse_u64(val.trim())?
+                } catch {
+                    std.Malformed { .. } => return .Err("invalid --cols '${val}' (expected 1..16)"),
+                    std.Overflow { .. } => return .Err("invalid --cols '${val}' (out of range)"),
+                }
+                if parsed == 0u64 || parsed > 16u64 {
+                    return .Err("invalid --cols '${val}' (expected 1..16)")
+                }
+                opts.cols = parsed.to_u32()
+            } else if a == "--format" {
+                let lo: str = prim.ascii_to_lower(val.trim())
+                if lo != "png" && lo != "svg" {
+                    return .Err("invalid --format '${val}' (expected svg or png)")
+                }
+                opts.format = lo
+            } else if a == "--sheet" {
+                has_sheet = true
+                opts.sheet_ids = logo_split_csv(val)
+                if opts.sheet_ids.len() == 0u64 {
+                    return .Err("--sheet requires at least one comma-separated mod name or seed")
+                }
+            } else if a == "-o" || a == "--out" {
+                opts.out_path = val
+            }
+        } else {
+            return .Err("unknown flag '${a}' (run `marrow logo --help`)")
+        }
+        i += 1u64
+    }
+
+    if opts.list_traits {
+        return .Ok(move opts)
+    }
+
+    if opts.format.len() == 0u64 {
+        opts.format = logo_infer_format(opts.out_path)
+    }
+
+    if opts.sheet_core && has_sheet {
+        return .Err("pass either --sheet or --sheet-core, not both")
+    }
+
+    if !opts.sheet_core && !has_sheet {
+        if opts.seed is .None && opts.name is .None {
+            return .Err("provide --name <mod> or --seed <str> (or --sheet / --list-traits)")
+        }
+    }
+
+    if opts.out_path.len() == 0u64 && opts.format != "svg" {
+        return .Err("-o <path> is required for PNG output (or pass --format svg for stdout)")
+    }
+    if opts.out_path.len() == 0u64 && opts.as_json {
+        return .Err("-o <path> is required when --json is set")
+    }
+
+    .Ok(move opts)
+}
+
+priv fn logo_push_json_str_list(mut b: std.bytes.Bytes, xs: Vec<str>) {
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        json_push_str(mut b, xs[i])
+        i += 1u64
+    }
+    b.push_byte(']')
+}
+
+priv fn logo_format_traits_json() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"symbols\":")
+    logo_push_json_str_list(mut b, image.logo_symbols())
+    b.push_str(",\"palettes\":")
+    logo_push_json_str_list(mut b, image.logo_palettes())
+    b.push_str(",\"plates\":")
+    logo_push_json_str_list(mut b, image.logo_plates())
+    b.push_str(",\"patterns\":")
+    logo_push_json_str_list(mut b, image.logo_patterns())
+    b.push_str(",\"styles\":")
+    logo_push_json_str_list(mut b, image.logo_styles())
+    b.push_str(",\"tilt_range\":[-30,30],\"depth_range\":[0,100],\"size_range\":[16,1024]}")
+    bytes_to_str_lossy(b)
+}
+
+priv fn logo_format_traits_text() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("symbols:  ")
+    b.push_str(std.text.join(image.logo_symbols(), ", "))
+    b.push_str("\npalettes: ")
+    b.push_str(std.text.join(image.logo_palettes(), ", "))
+    b.push_str("\nplates:   ")
+    b.push_str(std.text.join(image.logo_plates(), ", "))
+    b.push_str("\npatterns: ")
+    b.push_str(std.text.join(image.logo_patterns(), ", "))
+    b.push_str("\nstyles:   ")
+    b.push_str(std.text.join(image.logo_styles(), ", "))
+    b.push_str("\ntilt:     -30..30 (degrees)\ndepth:    0..100\nsize:     16..1024 (px)")
+    bytes_to_str_lossy(b)
+}
+
+priv fn logo_shell_quote_if_needed(s: str) -> str {
+    let needs_q: bool = s.len() == 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        let safe: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '/' || c == '#' || c == ':'
+        if !safe {
+            needs_q = true
+            break
+        }
+        i += 1u64
+    }
+    if !needs_q {
+        return s.clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    b.push_byte('"')
+    let j: u64 = 0u64
+    while j < s.len() {
+        let c: u8 = s.byte(j)
+        if c == '"' || c == '\\' {
+            b.push_byte('\\')
+        }
+        b.push_byte(c)
+        j += 1u64
+    }
+    b.push_byte('"')
+    bytes_to_str_lossy(b)
+}
+
+priv fn logo_build_rerun_cmd(spec: image.LogoSpec, size: u32, format: str, out_path: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("marrow logo --name ")
+    b.push_str(logo_shell_quote_if_needed(spec.name))
+    b.push_str(" --seed ")
+    b.push_str(logo_shell_quote_if_needed(spec.seed))
+    b.push_str(" --symbol ")
+    b.push_str(spec.symbol)
+    b.push_str(" --palette ")
+    b.push_str(spec.palette)
+    b.push_str(" --primary ")
+    b.push_str(image.logo_format_rgb(spec.primary))
+    b.push_str(" --secondary ")
+    b.push_str(image.logo_format_rgb(spec.secondary))
+    b.push_str(" --accent ")
+    b.push_str(image.logo_format_rgb(spec.accent))
+    b.push_str(" --symbol-color ")
+    b.push_str(image.logo_format_rgb(spec.symbol_color))
+    b.push_str(" --bg ")
+    b.push_str(image.logo_format_bg(spec.bg))
+    b.push_str(" --plate ")
+    b.push_str(spec.plate)
+    b.push_str(" --pattern ")
+    b.push_str(spec.pattern)
+    b.push_str(" --style ")
+    b.push_str(spec.style)
+    b.push_str(" --tilt ")
+    b.push_i64(spec.tilt_deg.to_i64())
+    b.push_str(" --depth ")
+    b.push_u64(spec.depth.to_u64())
+    b.push_str(" --size ")
+    b.push_u64(size.to_u64())
+    b.push_str(" --format ")
+    b.push_str(format)
+    if out_path.len() > 0u64 {
+        b.push_str(" -o ")
+        b.push_str(logo_shell_quote_if_needed(out_path))
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn logo_format_spec_json(spec: image.LogoSpec, size: u32, format: str, out_path: str, byte_len: u64) -> str {
+    let rerun: str = logo_build_rerun_cmd(spec, size, format, out_path)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"seed\":")
+    json_push_str(mut b, spec.seed)
+    b.push_str(",\"name\":")
+    json_push_str(mut b, spec.name)
+    b.push_str(",\"fnv1a64\":")
+    json_push_str(mut b, image.logo_hash_hex(spec.hash))
+    b.push_str(",\"symbol\":")
+    json_push_str(mut b, spec.symbol)
+    b.push_str(",\"palette\":")
+    json_push_str(mut b, spec.palette)
+    b.push_str(",\"primary\":")
+    json_push_str(mut b, image.logo_format_rgb(spec.primary))
+    b.push_str(",\"secondary\":")
+    json_push_str(mut b, image.logo_format_rgb(spec.secondary))
+    b.push_str(",\"accent\":")
+    json_push_str(mut b, image.logo_format_rgb(spec.accent))
+    b.push_str(",\"symbol_color\":")
+    json_push_str(mut b, image.logo_format_rgb(spec.symbol_color))
+    b.push_str(",\"bg\":")
+    json_push_str(mut b, image.logo_format_bg(spec.bg))
+    b.push_str(",\"plate\":")
+    json_push_str(mut b, spec.plate)
+    b.push_str(",\"pattern\":")
+    json_push_str(mut b, spec.pattern)
+    b.push_str(",\"style\":")
+    json_push_str(mut b, spec.style)
+    b.push_str(",\"tilt\":")
+    b.push_i64(spec.tilt_deg.to_i64())
+    b.push_str(",\"depth\":")
+    b.push_u64(spec.depth.to_u64())
+    b.push_str(",\"size\":")
+    b.push_u64(size.to_u64())
+    b.push_str(",\"format\":")
+    json_push_str(mut b, format)
+    b.push_str(",\"bytes\":")
+    b.push_u64(byte_len)
+    b.push_str(",\"output\":")
+    json_push_str(mut b, out_path)
+    b.push_str(",\"rerun_cmd\":")
+    json_push_str(mut b, rerun)
+    b.push_byte('}')
+    bytes_to_str_lossy(b)
+}
+
+priv fn logo_core_spec(name: str, symbol: str, palette: str, plate: str, pattern: str, tilt: i32, depth: u32, style: Option<str>) -> image.LogoSpec {
+    let ov: image.LogoOverrides = image.logo_overrides_none()
+    ov.name = .Some(name.clone())
+    ov.symbol = .Some(symbol.clone())
+    ov.palette = .Some(palette.clone())
+    ov.plate = .Some(plate.clone())
+    ov.pattern = .Some(pattern.clone())
+    ov.tilt_deg = .Some(tilt)
+    ov.depth = .Some(depth)
+    ov.style = style.clone()
+    image.logo_resolve(name, ov)
+}
+
+priv fn logo_core_specs(style: Option<str>) -> Vec<image.LogoSpec> {
+    [
+        logo_core_spec("marrow", "bone", "marrow", "recessed", "grid", 0i32, 75u32, style.clone()),
+        logo_core_spec("bloodstream", "drop", "crimson-laser", "facet", "radial", 0i32, 72u32, style.clone()),
+        logo_core_spec("echo", "wave", "violet-prism", "recessed", "scanlines", 0i32, 70u32, style.clone()),
+        logo_core_spec("enderio", "conduit", "emerald-ender", "riveted", "grid", 0i32, 72u32, style.clone()),
+        logo_core_spec("jei", "book", "amber-forge", "recessed", "dots", -5i32, 70u32, style.clone()),
+        logo_core_spec("laserio", "laser", "copper-ember", "double", "grid", 0i32, 72u32, style.clone()),
+        logo_core_spec("mekanism", "gear", "slate-steel", "riveted", "stripes", 8i32, 78u32, style.clone()),
+        logo_core_spec("refinedstorage", "grid", "cobalt-grid", "double", "grid", -4i32, 70u32, style.clone()),
+        logo_core_spec("vessel", "bolt", "obsidian-cyan", "bevel", "chevron", 4i32, 76u32, style),
+    ]
+}
+
+priv fn logo_clone_overrides_for(base: image.LogoOverrides, id: str) -> image.LogoOverrides {
+    image.LogoOverrides {
+        name: .Some(id.clone()),
+        symbol: base.symbol.clone(),
+        palette: base.palette.clone(),
+        primary: base.primary,
+        secondary: base.secondary,
+        accent: base.accent,
+        symbol_color: base.symbol_color,
+        bg: base.bg,
+        plate: base.plate.clone(),
+        pattern: base.pattern.clone(),
+        style: base.style.clone(),
+        tilt_deg: base.tilt_deg,
+        depth: base.depth,
+    }
+}
+
+/// Runs `marrow logo` with the full CLI argument vector (`args[0]` is `"logo"`).
+pub fn cmd_logo(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let want_json: bool = logo_args_want_json(args.view_of())
+    let opts: LogoCliOpts = match parse_logo_args(args.view_of()) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            cli_err_out(want_json, msg)
+            return 2u8
+        },
+    }
+
+    if opts.help {
+        logo_print_help()
+        return 0u8
+    }
+
+    if opts.list_traits {
+        if opts.as_json {
+            out_line(logo_format_traits_json())
+        } else {
+            out_line(logo_format_traits_text())
+        }
+        return 0u8
+    }
+
+    if opts.sheet_core || opts.sheet_ids.len() > 0u64 {
+        let specs: Vec<image.LogoSpec> = if opts.sheet_core {
+            logo_core_specs(opts.overrides.style.clone())
+        } else {
+            let out: Vec<image.LogoSpec> = Vec.with_capacity<image.LogoSpec>(opts.sheet_ids.len())
+            let i: u64 = 0u64
+            while i < opts.sheet_ids.len() {
+                let id: str = opts.sheet_ids[i].clone()
+                let ov: image.LogoOverrides = logo_clone_overrides_for(opts.overrides, id)
+                out.push(image.logo_resolve(id, ov))
+                i += 1u64
+            }
+            out
+        }
+        let tile: u32 = if opts.size < 96u32 { 96u32 } else if opts.size > 256u32 { 256u32 } else { opts.size }
+        let count: u64 = specs.len()
+        if opts.format == "svg" {
+            let svg: str = image.logo_render_sheet_svg(specs.view_of(), tile, opts.cols)
+            if opts.out_path.len() == 0u64 {
+                out_str(svg)
+                return 0u8
+            }
+            if !fs_write_text(opts.out_path, svg) {
+                cli_err_out(opts.as_json, "failed to write '${opts.out_path}'")
+                return 1u8
+            }
+            if opts.as_json {
+                let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+                jb.push_str("{\"ok\":true,\"count\":")
+                jb.push_u64(count)
+                jb.push_str(",\"format\":\"svg\",\"bytes\":")
+                jb.push_u64(svg.len())
+                jb.push_str(",\"output\":")
+                json_push_str(mut jb, opts.out_path)
+                jb.push_byte('}')
+                out_line(bytes_to_str_lossy(jb))
+            } else {
+                out_line("ok: wrote ${count}-logo sheet to ${opts.out_path} (${svg.len()} bytes)")
+            }
+            return 0u8
+        }
+        let png: Vec<u8> = image.logo_render_sheet_png(specs.view_of(), tile, opts.cols)
+        if !fs_write_bytes(opts.out_path, png.view_of()) {
+            cli_err_out(opts.as_json, "failed to write '${opts.out_path}'")
+            return 1u8
+        }
+        if opts.as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":true,\"count\":")
+            jb.push_u64(count)
+            jb.push_str(",\"format\":\"png\",\"bytes\":")
+            jb.push_u64(png.len())
+            jb.push_str(",\"output\":")
+            json_push_str(mut jb, opts.out_path)
+            jb.push_byte('}')
+            out_line(bytes_to_str_lossy(jb))
+        } else {
+            out_line("ok: wrote ${count}-logo sheet to ${opts.out_path} (${png.len()} bytes)")
+        }
+        return 0u8
+    }
+
+    let seed: str = match opts.seed {
+        .Some(s) => s.clone(),
+        .None => match opts.name {
+            .Some(n) => n.clone(),
+            .None => "",
+        },
+    }
+    let spec: image.LogoSpec = image.logo_resolve(seed, opts.overrides)
+
+    if opts.format == "svg" {
+        let svg: str = image.logo_render_svg(spec, opts.size)
+        if opts.out_path.len() == 0u64 {
+            out_str(svg)
+            return 0u8
+        }
+        if !fs_write_text(opts.out_path, svg) {
+            cli_err_out(opts.as_json, "failed to write '${opts.out_path}'")
+            return 1u8
+        }
+        if opts.as_json {
+            out_line(logo_format_spec_json(spec, opts.size, "svg", opts.out_path, svg.len()))
+        } else {
+            out_line("ok: wrote ${opts.out_path} (${spec.symbol}, ${spec.palette}, ${spec.plate}, fnv1a64=${image.logo_hash_hex(spec.hash)})")
+        }
+        return 0u8
+    }
+
+    let png: Vec<u8> = image.logo_render_png(spec, opts.size)
+    if !fs_write_bytes(opts.out_path, png.view_of()) {
+        cli_err_out(opts.as_json, "failed to write '${opts.out_path}'")
+        return 1u8
+    }
+    if opts.as_json {
+        out_line(logo_format_spec_json(spec, opts.size, "png", opts.out_path, png.len()))
+    } else {
+        out_line("ok: wrote ${opts.out_path} (${spec.symbol}, ${spec.palette}, ${spec.plate}, fnv1a64=${image.logo_hash_hex(spec.hash)})")
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+test "cli_logo_parse_args_and_validation" {
+    let ok1: Result<LogoCliOpts, str> = parse_logo_args([
+        "logo", "--name", "laserio", "--palette", "copper-ember",
+        "--tilt", "-45", "--depth", "150", "--size", "128", "-o", "out/laser.svg",
+    ])
+    match ok1 {
+        .Ok(o) => {
+            assert o.format == "svg"
+            assert o.size == 128u32
+            assert o.out_path == "out/laser.svg"
+            assert o.overrides.tilt_deg == .Some(-30i32)
+            assert o.overrides.depth == .Some(100u32)
+            assert o.overrides.palette == .Some("copper-ember")
+        },
+        .Err(_) => assert false,
+    }
+
+    // SVG to stdout is allowed without -o; PNG without -o is rejected.
+    assert parse_logo_args(["logo", "--seed", "abc", "--format", "svg"]) is .Ok(_)
+    assert parse_logo_args(["logo", "--seed", "abc"]) is .Err(_)
+    assert parse_logo_args(["logo", "--seed", "abc", "--format", "svg", "--json"]) is .Err(_)
+    assert parse_logo_args(["logo", "--seed", "abc", "--symbol", "nope", "-o", "x.png"]) is .Err(_)
+    assert parse_logo_args(["logo", "--seed", "abc", "--primary", "bad", "-o", "x.png"]) is .Err(_)
+    assert parse_logo_args(["logo", "--seed", "abc", "--bogus"]) is .Err(_)
+    assert parse_logo_args(["logo", "--list-traits", "--json"]) is .Ok(_)
+    assert parse_logo_args(["logo", "--sheet", "a,b,c", "-o", "s.png"]) is .Ok(_)
+    assert parse_logo_args(["logo", "--sheet", "a", "--sheet-core", "-o", "s.png"]) is .Err(_)
+}
+
+test "cli_logo_list_traits_json_and_errors" {
+    let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move cap) }
+    provide {
+        E2eCaptureStdio(cap),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+    } {
+        assert cmd_logo(["logo", "--list-traits", "--json"]) == 0u8
+        let traits_out: str = e2e_test_take(cap)
+        assert traits_out.contains("\"ok\":true")
+        assert traits_out.contains("\"symbols\":[")
+        assert traits_out.contains("\"bone\"")
+        assert traits_out.contains("\"palettes\":[")
+        assert traits_out.contains("\"plates\":[")
+        assert traits_out.contains("\"patterns\":[")
+        assert traits_out.contains("\"styles\":[\"crisp\",\"pixel\"]")
+
+        // Bad flag & bad symbol with --json emit structured JSON error via cli_err_out.
+        assert cmd_logo(["logo", "--json", "--unknown-flag"]) == 2u8
+        let err1: str = e2e_test_take(cap)
+        assert err1.contains("\"ok\":false")
+        assert err1.contains("unknown flag")
+
+        assert cmd_logo(["logo", "--name", "echo", "--symbol", "unicorn", "-o", "x.png", "--json"]) == 2u8
+        let err2: str = e2e_test_take(cap)
+        assert err2.contains("\"ok\":false")
+        assert err2.contains("unknown --symbol")
+
+        // Render SVG to temp file with --json and inspect rerun_cmd.
+        let td: str = temp_stage_dir("logo-test", 0x1060u64)
+        let out_svg: str = pjoin(td, "echo.svg")
+        assert cmd_logo(["logo", "--name", "echo", "--size", "64", "-o", out_svg.clone(), "--json"]) == 0u8
+        let res: str = e2e_test_take(cap)
+        assert res.contains("\"ok\":true")
+        assert res.contains("\"symbol\":\"wave\"")
+        assert res.contains("\"fnv1a64\":\"")
+        assert res.contains("\"rerun_cmd\":\"marrow logo --name echo")
+        assert fs_exists(out_svg)
+        fs_remove_tree_quiet(td)
+    }
+}

@@ -70,7 +70,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  sync [--instance <d>] [--plan] [--json]       fetch missing layers pinned in marrow.lock.json\n")
     b.push_str("  update [id...] [--instance <d>] [--apply]     check for mod updates (never auto-updates)\n")
     b.push_str("  gc [--apply] [--instance <d>]... [--json]     list or remove unused layers from shared store\n")
-    b.push_str("  tree [mods-dir] [--json]                      print resolved mod dependency tree\n\n")
+    b.push_str("  tree [mods-dir] [--json]                      print resolved mod dependency tree\n")
+    b.push_str("  logo [--name <m>] [--seed <s>] [-o <p>] [opts] generate deterministic Marrow hex mod logo\n\n")
     b.push_str("flags: -V, --version, -h, --help\n")
     out_bytes(b.view_of())
 }
@@ -120,6 +121,7 @@ pub fn registered_cli_subcommands() -> Vec<str> {
         "update",
         "gc",
         "tree",
+        "logo",
     ]
 }
 
@@ -239,6 +241,8 @@ priv fn run_cli() -> u8 needs {
         return cmd_gc(args)
     } else if cmd == "tree" {
         return cmd_tree(args)
+    } else if cmd == "logo" {
+        return cmd_logo(args)
     }
     err_line("error: unknown command '${cmd}' (run `marrow --help`)")
     2u8
@@ -2456,7 +2460,8 @@ priv fn main_test_has_cmd(list: [str], name: str) -> bool {
 
 test "cli_blk006_subcommands_registered_and_help" {
     let reg: Vec<str> = registered_cli_subcommands()
-    assert reg.len() == 46u64
+    assert reg.len() == 47u64
+    assert main_test_has_cmd(reg.view_of(), "logo")
     assert main_test_has_cmd(reg.view_of(), "bench-ab")
     assert main_test_has_cmd(reg.view_of(), "bench-all")
     assert main_test_has_cmd(reg.view_of(), "mod-parity")
