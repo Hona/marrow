@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.ClientText;
 import com.marrow.hostcore.DualSpscRing;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreAgent;
@@ -48,6 +49,7 @@ import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.util.StringUtil;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
@@ -211,6 +213,31 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return server;
     }
 
+    /** Chat, commands and clipboard as the game's own chat box and text fields do them; signing is the game's. */
+    private final ClientText.Game clientText = new ClientText.Game() {
+        @Override
+        public boolean connected() {
+            return client != null && client.player != null && client.player.connection != null;
+        }
+
+        @Override
+        public void chat(String message) {
+            client.player.connection.sendChat(StringUtil.trimChatMessage(message));
+        }
+
+        @Override
+        public void command(String command) {
+            client.player.connection.sendCommand(StringUtil.trimChatMessage(command));
+        }
+
+        @Override
+        public void clipboard(String text) {
+            if (client != null) {
+                client.keyboardHandler.setClipboard(text);
+            }
+        }
+    };
+
     public void install() {
         runtime.setBlockDefIdResolver(obj -> {
             if (obj instanceof MarrowBlock mb) {
@@ -252,6 +279,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 if (opcode == HostAbi.CMD_INPUT_WRITE) {
                     handleInputWriteCommand(payload, offset, length);
+                    return true;
+                }
+                if (ClientText.deliver(opcode, flags, payload, offset, length, clientText, runtime.diagnostics())) {
                     return true;
                 }
                 return opcode == HostAbi.CMD_OPEN_SCREEN;

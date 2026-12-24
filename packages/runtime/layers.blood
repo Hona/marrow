@@ -393,7 +393,9 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         }
         let op: u16 = if is_exec { wire.CMD_EXEC } else { wire.CMD_CHAT }
         let raw: [u8] = text
-        let _ok: bool = rt_bridge_cmd_push(b, op, 0u16, raw)
+        // A client hands an unflagged chat line to the server as the player's own; flag 1, as `Admin.broadcast` uses,
+        // keeps a line from `exec_cmd` from being said in the player's name.
+        let _ok: bool = rt_bridge_cmd_push(b, op, if is_exec { 0u16 } else { 1u16 }, raw)
     }
     fn send_to(player_id: u32, channel: u64, payload: [u8]) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)

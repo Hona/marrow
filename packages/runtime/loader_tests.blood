@@ -6465,6 +6465,12 @@ test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SEND_CHAT, ctrl_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SEND_CHAT, del_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SEND_CHAT, bad_u_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
+        let blank_req: Vec<u8> = lt_make_len_prefixed("   ")
+        let slash_req: Vec<u8> = lt_make_len_prefixed(" / ")
+        let section_req: Vec<u8> = lt_make_len_prefixed(['a', 0xC2u8, 0xA7u8])
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SEND_CHAT, blank_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SEND_CHAT, slash_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SEND_CHAT, section_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
         let exact_chat: Vec<u8> = lt_make_len_prefixed(Vec.filled<u8>(marrow.CHAT_MAX_BYTES, 'm').view_of())
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SEND_CHAT, exact_chat.view_of(), mut out1) == 1i32 && out1[0u64] == 1u8
         let bch: HostBridge = std.hot.box_take<HostBridge>(bh)

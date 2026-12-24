@@ -408,8 +408,8 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
             RtHost.cmd("hello chat")
             RtHost.cmd("/time set day")
             match test_pop_cmd(cmd_addr) {
-                .Some((op, _fl, txt)) => {
-                    assert op == wire.CMD_CHAT
+                .Some((op, fl, txt)) => {
+                    assert op == wire.CMD_CHAT && fl == 1u16
                     assert txt == "hello chat"
                 },
                 .None => assert false,
@@ -5120,11 +5120,11 @@ test "w5_rt_glue_dual_rings_live_world_carried_and_save_hooks" {
                 return
             }
             assert op1 == wire.CMD_CURSOR && fl1 == 1u16
-            let .Some((op2, _fl2, l2)) = dual_ring_cmd_pop(cc, mut out) else {
+            let .Some((op2, fl2, l2)) = dual_ring_cmd_pop(cc, mut out) else {
                 assert false
                 return
             }
-            assert op2 == wire.CMD_CHAT && bytes_to_str(out[0u64..l2.to_u64()]) == "layer-chat"
+            assert op2 == wire.CMD_CHAT && fl2 == 1u16 && bytes_to_str(out[0u64..l2.to_u64()]) == "layer-chat"
             let .Some((op3, _fl3, l3)) = dual_ring_cmd_pop(cc, mut out) else {
                 assert false
                 return

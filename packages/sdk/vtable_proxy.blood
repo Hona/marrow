@@ -2518,8 +2518,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
     fn send_chat(text: str) -> bool {
-        let raw: [u8] = text
-        if raw.len() == 0u64 || raw.len() > CHAT_MAX_BYTES || sdk_has_ctrl_byte(raw) || !std.bytes.is_valid_utf8(raw) {
+        if !chat_sendable(text) {
             return false
         }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {

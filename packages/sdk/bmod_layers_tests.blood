@@ -2888,6 +2888,10 @@ priv fn bmod_zero_alloc_v93_probe(over_clip: str, exact_chat: str, over_chat: st
             if Ui.send_chat(over_chat) { ok = false }
             if Ui.send_chat("hi\nthere") { ok = false }
             if Ui.send_chat("hi\x7F") { ok = false }
+            if Ui.send_chat("   ") { ok = false }
+            if Ui.send_chat(" / ") { ok = false }
+            if Ui.send_chat("§cred") { ok = false }
+            if !chat_sendable("/help") || !chat_sendable("a /") || !chat_sendable("café") { ok = false }
         }
         provide {
             marrow.Core = BmodCoreLayer(denied),

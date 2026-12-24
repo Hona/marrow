@@ -2145,8 +2145,7 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
             return false
         }
-        let raw: [u8] = text
-        if raw.len() == 0u64 || raw.len() > CHAT_MAX_BYTES || sdk_has_ctrl_byte(raw) || !std.bytes.is_valid_utf8(raw) {
+        if !chat_sendable(text) {
             return false
         }
         bmod_call_bool_str(ctx, abi_vtable.SVC_UI, OP_UI_SEND_CHAT, text)

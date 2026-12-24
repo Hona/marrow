@@ -1757,10 +1757,12 @@ test "sdk_v2_focus_clipboard_chat_and_key_edges" {
         assert !Ui.send_chat("a\x7Fb")
         assert !Ui.send_chat(s_chat_big)
         assert Ui.send_chat(s_chat_ok)
-        assert Ui.send_chat("\u{00A7}aIron Ingot")
+        // The server disconnects a player who sends the section sign.
+        assert !Ui.send_chat("\u{00A7}aIron Ingot")
+        assert Ui.send_chat("/help")
     }
     assert sim_pending_chat_count(s) == 2u64
-    assert sim_pending_chat_at(s, 1u64) == .Some("\u{00A7}aIron Ingot")
+    assert sim_pending_chat_at(s, 1u64) == .Some("/help")
     assert sim_pending_chat_at(s, 2u64).is_none()
     provide { SimHost(s) } {
         let q: u64 = 2u64

@@ -6330,7 +6330,8 @@ priv fn svc_dispatch_decoded(
                 let .Some(raw) = svc_decode_raw_bytes_only(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
                 if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
                 let n: u64 = raw.len()
-                if n == 0u64 || n > marrow.CHAT_MAX_BYTES || svc_has_ctrl_byte(raw) || svc_utf8_clamped_len(raw, false) != n {
+                // Length and UTF-8 first: `bytes_to_str` takes only valid text.
+                if n > marrow.CHAT_MAX_BYTES || svc_utf8_clamped_len(raw, false) != n || !marrow.chat_sendable(bytes_to_str(raw)) {
                     return svc_reply_bool(out_ptr, out_cap, false)
                 }
                 let b: HostBridge = std.hot.box_take<HostBridge>(bh)

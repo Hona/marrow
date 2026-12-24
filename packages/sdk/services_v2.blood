@@ -381,6 +381,34 @@ pub const CHAT_MAX_BYTES: u64 = 256u64
 /// Maximum number of queued chat messages retained before host flush (`64`).
 pub const CHAT_MAX_PENDING: u64 = 64u64
 
+/// Returns `false` for a line that `Ui.send_chat` can never send: empty or over `CHAT_MAX_BYTES` bytes, not UTF-8,
+/// only spaces, a `/` with no command, or holding an ASCII control byte or the section sign, for which the server
+/// disconnects the player.
+pub fn chat_sendable(text: str) -> bool {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    if n == 0u64 || n > CHAT_MAX_BYTES || !std.bytes.is_valid_utf8(raw) {
+        return false
+    }
+    let words: u64 = 0u64
+    let slashes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 || (c == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] == 0xA7u8) {
+            return false
+        }
+        if c != ' ' {
+            if words == 0u64 && c == '/' {
+                slashes = 1u64
+            }
+            words += 1u64
+        }
+        i += 1u64
+    }
+    words > slashes
+}
+
 /// Service `0` (`abi_vtable.SVC_CORE`): always-granted timing, version, host capabilities,
 /// logging, mod metadata, RNG seed, active event context, GUI screen state, and camera pose queries.
 pub shareable service Core {
@@ -619,7 +647,10 @@ pub shareable service Ui {
     fn gui_screen_id() -> u32
     /// Copies `text` (up to `CLIPBOARD_MAX_BYTES` valid UTF-8 bytes) to the system clipboard.
     fn set_clipboard(_text: str) -> bool
-    /// Queues a client chat message `text` (`1..=CHAT_MAX_BYTES` valid UTF-8 bytes, no ASCII control bytes).
+    /// Sends `text` as the local player, as if typed into the chat box: spaces are collapsed, and a leading `/` runs
+    /// the rest as a command with the player's own permissions. The game signs it.
+    /// Returns `false` for a line `chat_sendable` rejects or when `CHAT_MAX_PENDING` lines are waiting. `true` means
+    /// queued: the line is dropped with a diagnostic if the client has no server connection by then.
     fn send_chat(_text: str) -> bool
     /// Closes the local client's currently open Marrow or vanilla GUI screen and restores cursor grab.
     /// Use `WorldWrite.close_screen(player_id)` from `.Server` hooks to close a specific player's screen.
