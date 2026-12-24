@@ -122,7 +122,8 @@ pub const HOOK_PORTAL_IGNITE: u64 = 1u64 << 32u64
 pub const HOOK_ENTITY_TICK: u64 = 1u64 << 33u64
 /// Hook bit: five-stage combat damage pipeline callback.
 pub const HOOK_COMBAT_DAMAGE: u64 = 1u64 << 34u64
-/// Hook bit: tool, bow, or item action callback.
+/// Hook bit: a player uses (right-clicks with) an item that a mod registered, or uses a mod entity.
+/// Vanilla items do not trigger it.
 pub const HOOK_ITEM_ACTION: u64 = 1u64 << 35u64
 /// Hook bit: status effect tick callback.
 pub const HOOK_EFFECT_TICK: u64 = 1u64 << 36u64

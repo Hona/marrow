@@ -1424,6 +1424,9 @@ pub shareable service WorldRead {
     /// Returns the `StackHandle` in `slot` of `player_id`'s inventory, or `stack_handle_empty()` if invalid.
     fn player_slot_get(player_id: u32, slot: u16) -> StackHandle
     /// Returns the `StackHandle` in `slot` of the storage port at `(dim, x, y, z, face)`.
+    /// A vanilla container with sided access (a furnace, brewing stand, or shulker box) needs a real
+    /// side `0..=5`, and `slot` counts within the slots of that side. With `prim.FACE_NONE` it reads as
+    /// empty. Other containers, such as a chest, accept `prim.FACE_NONE` and every side.
     fn port_slot_get(dim: i32, x: i32, y: i32, z: i32, face: u8, slot: u16) -> StackHandle
     /// Returns the local player's world-space position in blocks.
     /// In live client and integrated-server sessions (until an authoritative `PlayerSnapshot` pose
@@ -2208,6 +2211,8 @@ pub shareable service WorldWrite {
     /// Spawns a dropped item entity carrying `stack` at `(dim, pos)` and returns its entity handle.
     fn drop_item(dim: i32, pos: Vec3d, stack: resource.ResourceStack) -> ai.EntityId
     /// Inserts (`signed_delta > 0`) or extracts (`signed_delta < 0`) `key` through `face` at `(dim, x, y, z)`.
+    /// A vanilla container with sided access (a furnace, brewing stand, or shulker box) needs a real
+    /// side `0..=5`; with `prim.FACE_NONE` nothing moves.
     fn storage_transfer(
         dim: i32,
         x: i32,

@@ -34,6 +34,8 @@ Marrow reserves a 64-bit `active_hooks_mask` in the shared 4,096-byte `HostFrame
 | Gameplay & I/O | `.EntityTick`, `.CombatDamage`, `.ItemAction`, `.EffectTick`, `.LootModify`, `.NetC2s`, `.NetS2c`, `.ConfigReload`, `.CommandExec`, `.ClientCommand` | `.EntityTick`, `.CombatDamage`, `.ItemAction`, `.NetC2s`, `.NetS2c`, `.ConfigReload`, `.CommandExec`, `.ClientCommand` dispatched; `.EffectTick`, `.LootModify` are `SimHost`-only today |
 | Performance | `.TerrainRebuild`, `.TerrainDraw`, `.EntityCull`, `.HudCache`, `.StateDedup` (legacy `.Vessel*` aliases supported) | All 5 dispatched (activate 26.4.1 Renderpearl accelerators when subscribed) |
 
+`.ItemAction` is sent on the server when a player uses an item that a mod registered, or uses a mod entity. Vanilla items, such as a snowball, do not trigger it. A use on a block that no mod handles is sent a second time as a use in the air, with `face` `255`, `block_state_id` `0`, and position `(0, 0, 0)`.
+
 > [!WARNING] SimHost-only hooks on 26.4.1
 > When a manifest declares a hook that its target host does not dispatch yet, `marrow fuse` and `marrow check` emit a non-fatal warning naming the mod, hook list, and Minecraft version. Offline `SimHost` tests keep working, and all new live host-hook wiring targets the `latest` track (`26.4.1`).
 
