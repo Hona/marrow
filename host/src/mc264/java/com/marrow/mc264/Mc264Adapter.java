@@ -13171,6 +13171,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.lastToolsServer = null;
             ad.lastRecipesManager = null;
             ad.lastServerResourceManager = null;
+            ad.runtime.clearVanillaRecipesMrc2();
             ad.clearDynamicRegistryIds();
             ad.damageTypeByHash = null;
             ad.server = null;

@@ -5390,6 +5390,14 @@ public final class HostCoreRuntimeTest {
             String hex = srvBackend.configs.get(HostCoreRuntime.CFG_VANILLA_TAGS_MTAG_HEX);
             check(hex != null && hex.length() == mtag.length * 2, "published MTAG hex length matches");
             check(!srvRt.publishVanillaTagsMtag(new byte[8]), "truncated MTAG rejected");
+
+            // 4. Recipes are those of one world: stopping the local server empties the setting.
+            byte[] mrc2 = new byte[72];
+            check(srvRt.publishVanillaRecipesMrc2(mrc2), "publishVanillaRecipesMrc2 succeeds");
+            checkEq(2 * mrc2.length, srvBackend.configs.get(HostCoreRuntime.CFG_VANILLA_RECIPES_MRC2_HEX).length(),
+                "published MRC2 hex length matches");
+            srvRt.clearVanillaRecipesMrc2();
+            checkEq("", srvBackend.configs.get(HostCoreRuntime.CFG_VANILLA_RECIPES_MRC2_HEX), "recipes emptied");
         } finally {
             srvRt.shutdown();
         }
