@@ -4563,3 +4563,97 @@ test "issue_329_bmod_entity_extras_wire_and_zero_alloc" {
     }
     assert std.sync.Shared.with_mutex<Eex329MockState, u32>(ms, |mut st: Eex329MockState| -> u32 { st.denied }) == 4u32
 }
+
+priv struct Rc338MockState {
+    priv calls: u32
+    priv denied: u32
+    priv mode: u32
+    priv last_flags: u32
+}
+
+priv layer Rc338MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Rc338MockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        if code == abi_vtable.SVC_ERR_DENIED {
+            std.sync.Shared.with_mutex<Rc338MockState, ()>(ms, |mut st: Rc338MockState| {
+                st.denied += 1u32
+            })
+        }
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_WORLD_READ
+        assert op == OP_WR_RAYCAST_SHAPES
+        assert in_bytes.len() == RAYCAST_SHAPES_REQ_WIRE_BYTES && out_buf.len() == 53u64
+        let .Some((dim, _orig, _dir, max_d, flags)) = decode_raycast_shapes_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        assert dim == 0i32 && max_d == 8.0f32
+        let mode: u32 = std.sync.Shared.with_mutex<Rc338MockState, u32>(ms, |mut st: Rc338MockState| -> u32 {
+            st.calls += 1u32
+            st.last_flags = flags
+            st.mode
+        })
+        if mode == 1u32 {
+            out_buf[0u64] = 0u8
+            return 1i32
+        }
+        if mode == 2u32 {
+            out_buf[0u64] = 1u8
+            return 12i32
+        }
+        out_buf[0u64] = 1u8
+        assert encode_block_hit(mut out_buf[1u64..53u64], BlockHit {
+            dim: 0i32,
+            x: 0i32,
+            y: 65i32,
+            z: 12i32,
+            face: prim.FACE_NORTH,
+            block_id: 4u32,
+            hit_pos: Vec3d { x: 0.5f64, y: 65.62f64, z: 12.125f64 },
+            dist: 2.625f32,
+        })
+        53i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rc338_zero_alloc_probe(ctx: VtableCallCtx) -> bool needs { VtableInvoker } {
+    provide { WorldRead = BmodWorldReadLayer(ctx) } {
+        let eye: Vec3d = Vec3d { x: 0.5f64, y: 65.62f64, z: 9.5f64 }
+        let fwd: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0f64 }
+        let h: Option<BlockHit> = WorldRead.raycast_shapes(0i32, eye, fwd, 8.0f32, RAYCAST_OUTLINE)
+        h is .Some(bh) && bh.z == 12i32 && bh.block_id == 4u32 && bh.dist == 2.625f32
+    }
+}
+
+test "issue_338_bmod_raycast_shapes_wire_and_zero_alloc" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let ms: std.sync.Shared<std.sync.Mutex<Rc338MockState>> = std.sync.Shared.new_mutex<Rc338MockState>(
+        Rc338MockState { calls: 0u32, denied: 0u32, mode: 0u32, last_flags: 0u32 }
+    )
+    defer std.sync.Shared.release_mutex<Rc338MockState>(move ms)
+    let eye: Vec3d = Vec3d { x: 0.5f64, y: 65.62f64, z: 9.5f64 }
+    let fwd: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0f64 }
+    provide { VtableInvoker = Rc338MockInvoker(ms) } {
+        assert rc338_zero_alloc_probe(ctx)
+        assert std.sync.Shared.with_mutex<Rc338MockState, u32>(ms, |mut st: Rc338MockState| -> u32 { st.last_flags }) == RAYCAST_OUTLINE
+        provide { WorldRead = BmodWorldReadLayer(ctx) } {
+            // Invalid flags short-circuit without calling host.
+            assert WorldRead.raycast_shapes(0i32, eye, fwd, 8.0f32, 4u32) is .None
+            assert WorldRead.raycast_shapes(0i32, eye, fwd, 8.0f32, 0x8000_0000u32) is .None
+            assert std.sync.Shared.with_mutex<Rc338MockState, u32>(ms, |mut st: Rc338MockState| -> u32 { st.calls }) == 1u32
+            // Miss (1 byte) and truncated hit (12 bytes) both return .None.
+            std.sync.Shared.with_mutex<Rc338MockState, ()>(ms, |mut st: Rc338MockState| { st.mode = 1u32 })
+            assert WorldRead.raycast_shapes(0i32, eye, fwd, 8.0f32, RAYCAST_OUTLINE | RAYCAST_HIT_FLUIDS) is .None
+            std.sync.Shared.with_mutex<Rc338MockState, ()>(ms, |mut st: Rc338MockState| { st.mode = 2u32 })
+            assert WorldRead.raycast_shapes(0i32, eye, fwd, 8.0f32, RAYCAST_COLLISION) is .None
+        }
+        let before: u32 = std.sync.Shared.with_mutex<Rc338MockState, u32>(ms, |mut st: Rc338MockState| -> u32 { st.calls })
+        provide { WorldRead = BmodWorldReadLayer(ctx_no) } {
+            assert WorldRead.raycast_shapes(0i32, eye, fwd, 8.0f32, RAYCAST_OUTLINE) is .None
+        }
+        let after: u32 = std.sync.Shared.with_mutex<Rc338MockState, u32>(ms, |mut st: Rc338MockState| -> u32 { st.calls })
+        assert before == after
+    }
+    assert std.sync.Shared.with_mutex<Rc338MockState, u32>(ms, |mut st: Rc338MockState| -> u32 { st.denied }) == 1u32
+}

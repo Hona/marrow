@@ -23,6 +23,18 @@ pub const SUB_BOX_FULL_CUBE: u32 = 0u32
 /// Sentinel return value from a `raycast_with_fn` callback indicating an empty/pass-through voxel.
 pub const SUB_BOX_PASS_THROUGH: u32 = 0xFFFF_FFFFu32
 
+/// `raycast_shapes` flag selecting collision shapes (`ClipContext.Block.COLLIDER`, default `0`).
+pub const RAYCAST_COLLISION: u32 = 0u32
+
+/// `raycast_shapes` flag bit 0 selecting outline shapes (`ClipContext.Block.OUTLINE`).
+pub const RAYCAST_OUTLINE: u32 = 1u32
+
+/// `raycast_shapes` flag bit 1 allowing hits on fluid states (`BLOCK_FLUID_WATER | BLOCK_FLUID_LAVA`).
+pub const RAYCAST_HIT_FLUIDS: u32 = 2u32
+
+/// Bitmask of all valid `raycast_shapes` flag bits (`RAYCAST_OUTLINE | RAYCAST_HIT_FLUIDS`).
+pub const RAYCAST_VALID_MASK: u32 = 3u32
+
 priv const RAY_INF: f64 = 1.0e300f64
 
 /// Result of a voxel or sub-voxel ray intersection.
@@ -383,11 +395,218 @@ priv fn compute_ray_limit_steps(max_dist: f64) -> (f64, u32) {
     (limit, steps)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn ray_safe_t_delta(step: i32, nd: f64) -> f64 {
+    if step == 0i32 {
+        return RAY_INF
+    }
+    let td: f64 = std.f64.abs(1.0f64 / nd)
+    if std.f64.is_finite(td) && td < RAY_INF { td } else { RAY_INF }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn test_voxel_block_facts(
+    cm: ChunkMirror,
+    tbl: BlockFactsTable,
+    st: u32,
+    use_outline: bool,
+    hit_fluids: bool,
+    lox: f64,
+    loy: f64,
+    loz: f64,
+    ndx: f64,
+    ndy: f64,
+    ndz: f64,
+    max_t: f64,
+    default_t: f64,
+    default_face: u8,
+) -> Option<SubHit> {
+    let (fl, first_box, box_cnt) = get_block_shape_span_and_flags(tbl, st, use_outline)
+    if (fl & BLOCK_KNOWN) == 0u32 {
+        if !hit_fluids && is_state_fluid(cm, st) {
+            return .None
+        }
+        return .Some(SubHit { t: default_t, face: default_face })
+    }
+    let best_found: bool = false
+    let best_t: f64 = RAY_INF
+    let best_face: u8 = FACE_NONE
+    let i: u32 = 0u32
+    while i < box_cnt {
+        let b: SubBox = read_block_box_sub(tbl, first_box + i)
+        if intersect_ray_aabb(lox, loy, loz, ndx, ndy, ndz, max_t, b) is .Some(sh) {
+            if !best_found || sh.t < best_t {
+                best_found = true
+                best_t = sh.t
+                best_face = sh.face
+            }
+        }
+        i += 1u32
+    }
+    if hit_fluids && (fl & (BLOCK_FLUID_WATER | BLOCK_FLUID_LAVA)) != 0u32 {
+        if !best_found || default_t < best_t {
+            return .Some(SubHit { t: default_t, face: default_face })
+        }
+    }
+    if best_found {
+        .Some(SubHit { t: best_t, face: best_face })
+    } else {
+        .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raycast_chunks_with_facts(
+    cm: ChunkMirror,
+    tbl: BlockFactsTable,
+    dim: i32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_dist: f64,
+    use_outline: bool,
+    hit_fluids: bool,
+) -> Option<WorldHit> {
+    if block_facts_state_count(tbl) == 0u32 {
+        let empty: [StateSubBox; 0] = []
+        return raycast_chunks_with_boxes(cm, dim, ox, oy, oz, dx, dy, dz, max_dist, hit_fluids, empty)
+    }
+    if !(max_dist >= 0.0f64) || !std.f64.is_finite(max_dist) {
+        return .None
+    }
+    if !std.f64.is_finite(ox) || !std.f64.is_finite(oy) || !std.f64.is_finite(oz) {
+        return .None
+    }
+    if std.f64.abs(ox) >= MAX_RAYCAST_ORIGIN
+        || std.f64.abs(oy) >= MAX_RAYCAST_ORIGIN
+        || std.f64.abs(oz) >= MAX_RAYCAST_ORIGIN
+    {
+        return .None
+    }
+    let .Some(nd) = normalize_dir_f64(dx, dy, dz) else {
+        return .None
+    }
+    let ndx: f64 = nd.0
+    let ndy: f64 = nd.1
+    let ndz: f64 = nd.2
+    let ls: (f64, u32) = compute_ray_limit_steps(max_dist)
+    let limit: f64 = ls.0
+    let max_steps: u32 = ls.1
+
+    let bx: i32 = std.f64.floor(ox).to_i32()
+    let by: i32 = std.f64.floor(oy).to_i32()
+    let bz: i32 = std.f64.floor(oz).to_i32()
+
+    let csx: i32 = coord_to_section(bx)
+    let csy: i32 = coord_to_section(by)
+    let csz: i32 = coord_to_section(bz)
+    let cslot: u32 = chunk_find_slot(cm, dim, csx, csy, csz)
+    let cnon_air: u16 = if cslot != WM_NONE_U32 { chunk_slot_non_air(cm, cslot) } else { 0u16 }
+
+    if cslot != WM_NONE_U32 && cnon_air > 0u16 {
+        let st0: u32 = chunk_read_slot_state(cm, cslot, coord_to_local(bx), coord_to_local(by), coord_to_local(bz))
+        if st0 != 0u32 {
+            let lox: f64 = ox - bx.to_f64()
+            let loy: f64 = oy - by.to_f64()
+            let loz: f64 = oz - bz.to_f64()
+            let f0: u8 = start_voxel_face(lox, loy, loz, ndx, ndy, ndz)
+            if test_voxel_block_facts(cm, tbl, st0, use_outline, hit_fluids, lox, loy, loz, ndx, ndy, ndz, limit, 0.0f64, f0) is .Some(sh) {
+                return .Some(make_world_hit(bx, by, bz, sh.face, st0, ox, oy, oz, ndx, ndy, ndz, sh.t))
+            }
+        }
+    }
+
+    let step_x: i32 = if ndx > 0.0f64 { 1i32 } else if ndx < 0.0f64 { -1i32 } else { 0i32 }
+    let step_y: i32 = if ndy > 0.0f64 { 1i32 } else if ndy < 0.0f64 { -1i32 } else { 0i32 }
+    let step_z: i32 = if ndz > 0.0f64 { 1i32 } else if ndz < 0.0f64 { -1i32 } else { 0i32 }
+
+    let t_delta_x: f64 = ray_safe_t_delta(step_x, ndx)
+    let t_delta_y: f64 = ray_safe_t_delta(step_y, ndy)
+    let t_delta_z: f64 = ray_safe_t_delta(step_z, ndz)
+
+    let t_max_x: f64 = if step_x > 0i32 {
+        ((bx.to_f64() + 1.0f64) - ox) * t_delta_x
+    } else if step_x < 0i32 {
+        (ox - bx.to_f64()) * t_delta_x
+    } else {
+        RAY_INF
+    }
+    let t_max_y: f64 = if step_y > 0i32 {
+        ((by.to_f64() + 1.0f64) - oy) * t_delta_y
+    } else if step_y < 0i32 {
+        (oy - by.to_f64()) * t_delta_y
+    } else {
+        RAY_INF
+    }
+    let t_max_z: f64 = if step_z > 0i32 {
+        ((bz.to_f64() + 1.0f64) - oz) * t_delta_z
+    } else if step_z < 0i32 {
+        (oz - bz.to_f64()) * t_delta_z
+    } else {
+        RAY_INF
+    }
+
+    let steps: u32 = 0u32
+    while steps < max_steps {
+        let t: f64 = 0.0f64
+        let face: u8 = FACE_NONE
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            t = t_max_x
+            t_max_x += t_delta_x
+            bx += step_x
+            face = if step_x > 0i32 { FACE_WEST } else { FACE_EAST }
+        } else if t_max_y <= t_max_z {
+            t = t_max_y
+            t_max_y += t_delta_y
+            by += step_y
+            face = if step_y > 0i32 { FACE_DOWN } else { FACE_UP }
+        } else {
+            t = t_max_z
+            t_max_z += t_delta_z
+            bz += step_z
+            face = if step_z > 0i32 { FACE_NORTH } else { FACE_SOUTH }
+        }
+        if t > limit {
+            return .None
+        }
+        let nsx: i32 = coord_to_section(bx)
+        let nsy: i32 = coord_to_section(by)
+        let nsz: i32 = coord_to_section(bz)
+        if nsx != csx || nsy != csy || nsz != csz {
+            csx = nsx
+            csy = nsy
+            csz = nsz
+            cslot = chunk_find_slot(cm, dim, csx, csy, csz)
+            cnon_air = if cslot != WM_NONE_U32 { chunk_slot_non_air(cm, cslot) } else { 0u16 }
+        }
+        if cslot != WM_NONE_U32 && cnon_air > 0u16 {
+            let st: u32 = chunk_read_slot_state(cm, cslot, coord_to_local(bx), coord_to_local(by), coord_to_local(bz))
+            if st != 0u32 {
+                let lox: f64 = ox - bx.to_f64()
+                let loy: f64 = oy - by.to_f64()
+                let loz: f64 = oz - bz.to_f64()
+                if test_voxel_block_facts(cm, tbl, st, use_outline, hit_fluids, lox, loy, loz, ndx, ndy, ndz, limit, t, face) is .Some(sh) {
+                    return .Some(make_world_hit(bx, by, bz, sh.face, st, ox, oy, oz, ndx, ndy, ndz, sh.t))
+                }
+            }
+        }
+        steps += 1u32
+    }
+    .None
+}
+
 /// Casts an exact Amanatides-Woo 3D DDA voxel ray through `mirror.chunks` in dimension `dim`.
 ///
 /// The direction `(dx, dy, dz)` is normalized in `f64`, so `hit_t` is exact Euclidean
 /// distance in blocks (`0.0..=max_dist`). Unloaded sections are traversed as air.
-/// States flagged with `set_state_fluid` are skipped when `hit_fluids` is `false`.
+/// When `mirror.block_facts` is loaded, known states (including `MOD_BLOCK_STATE_BIT`) are
+/// intersected against their `MBF1` collision boxes (zero-box states pass through unless
+/// `hit_fluids` is `true` and the state carries `BLOCK_FLUID_WATER | BLOCK_FLUID_LAVA`).
+/// Unknown states keep full-cube `[0, 1]^3` bounds, skipping states flagged with
+/// `set_state_fluid` when `hit_fluids` is `false`.
 @budget(max_heap_allocs: 0)
 pub fn raycast(
     mirror: WorldMirror,
@@ -401,8 +620,40 @@ pub fn raycast(
     max_dist: f64,
     hit_fluids: bool,
 ) -> Option<WorldHit> {
-    let empty: [StateSubBox; 0] = []
-    raycast_chunks_with_boxes(mirror.chunks, dim, ox, oy, oz, dx, dy, dz, max_dist, hit_fluids, empty)
+    raycast_chunks_with_facts(mirror.chunks, mirror.block_facts, dim, ox, oy, oz, dx, dy, dz, max_dist, false, hit_fluids)
+}
+
+/// Casts an exact 3D DDA voxel ray through `mirror.chunks` against `mirror.block_facts`
+/// collision or outline shapes selected by `flags` (`RAYCAST_COLLISION`, `RAYCAST_OUTLINE`,
+/// `RAYCAST_HIT_FLUIDS`).
+///
+/// Returns `.None` when `flags` contains bits outside `RAYCAST_VALID_MASK`, when
+/// `max_dist <= 0.0`, or when `origin`, `dir`, or `max_dist` is non-finite or `dir` is zero.
+/// Matches vanilla `BlockGetter.clip` by testing only voxels visited along the DDA walk
+/// (so a horizontal ray through `(x, y + 1, z)` passes above a `1.5`-tall fence at `(x, y, z)`).
+/// States with `BLOCK_SHAPE_VARIES` use the default shape sampled at `BlockPos.ZERO`.
+@budget(max_heap_allocs: 0)
+pub fn raycast_shapes(
+    mirror: WorldMirror,
+    dim: i32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_dist: f64,
+    flags: u32,
+) -> Option<WorldHit> {
+    if (flags & (~RAYCAST_VALID_MASK)) != 0u32 {
+        return .None
+    }
+    if !(max_dist > 0.0f64) || !std.f64.is_finite(max_dist) {
+        return .None
+    }
+    let use_outline: bool = (flags & RAYCAST_OUTLINE) != 0u32
+    let hit_fluids: bool = (flags & RAYCAST_HIT_FLUIDS) != 0u32
+    raycast_chunks_with_facts(mirror.chunks, mirror.block_facts, dim, ox, oy, oz, dx, dy, dz, max_dist, use_outline, hit_fluids)
 }
 
 /// Casts an exact 3D DDA voxel ray directly against a `ChunkMirror` without sub-voxel boxes.

@@ -28,6 +28,11 @@ pub const MBF1_INDEX_DEFAULT_BIT: u32 = 0x8000_0000u32
 /// Empty slot sentinel inside `MBF1` `name_index`.
 pub const MBF1_INDEX_EMPTY: u32 = 0xFFFF_FFFFu32
 
+/// `MBF1` header `flags` (offset `40`) bit 0: a per-state `(outline_first_box: u32, outline_box_count: u32)`
+/// section (`8 * state_count` bytes) sits immediately after `name_index` and before `names`,
+/// indexing the same deduplicated `6 * f32` box pool as collision boxes.
+pub const MBF1_FLAG_HAS_OUTLINES: u32 = 1u32
+
 /// Bit 30 tag on wire state IDs selecting a 0-based `MCNT` mod block definition index.
 pub const MOD_BLOCK_STATE_BIT: u32 = 0x4000_0000u32
 
@@ -50,7 +55,7 @@ pub const BLOCK_FALLS: u32 = 32u32
 pub const BLOCK_ENTITY: u32 = 64u32
 /// `MirroredBlockFacts.flags` bit 7: state requires a matching tool for drops.
 pub const BLOCK_NEEDS_TOOL: u32 = 128u32
-/// `MirroredBlockFacts.flags` bit 8: collision shape varies by position, neighbors, or context.
+/// `MirroredBlockFacts.flags` bit 8: collision or outline shape varies by position, neighbors, or context.
 pub const BLOCK_SHAPE_VARIES: u32 = 256u32
 
 /// Sentinel block-state ID written by `get_blocks` for unloaded sections or coordinates outside build height.
@@ -128,6 +133,8 @@ pub struct BlockFactsTable {
     priv defaults_off: u64
     priv mod_map_off: u64
     priv index_off: u64
+    priv outlines_off: u64
+    priv has_outlines: bool
     priv names_off: u64
     priv names_len: u64
 }
@@ -149,6 +156,8 @@ pub fn BlockFactsTable.new() -> BlockFactsTable {
         defaults_off: 0u64,
         mod_map_off: 0u64,
         index_off: 0u64,
+        outlines_off: 0u64,
+        has_outlines: false,
         names_off: 0u64,
         names_len: 0u64,
     }
@@ -170,6 +179,8 @@ pub fn block_facts_clear(mut tbl: BlockFactsTable) {
     tbl.defaults_off = 0u64
     tbl.mod_map_off = 0u64
     tbl.index_off = 0u64
+    tbl.outlines_off = 0u64
+    tbl.has_outlines = false
     tbl.names_off = 0u64
     tbl.names_len = 0u64
 }
@@ -190,6 +201,12 @@ pub fn block_facts_box_count(tbl: BlockFactsTable) -> u32 {
 @budget(max_heap_allocs: 0)
 pub fn block_facts_block_count(tbl: BlockFactsTable) -> u32 {
     tbl.block_count
+}
+
+/// Returns `true` when `tbl` carries a dedicated `MBF1_FLAG_HAS_OUTLINES` outline-shape span table.
+@budget(max_heap_allocs: 0)
+pub fn block_facts_has_outlines(tbl: BlockFactsTable) -> bool {
+    tbl.has_outlines
 }
 
 @budget(max_heap_allocs: 0)
@@ -277,9 +294,10 @@ pub fn parse_block_facts_mbf1(move raw: Vec<u8>) -> Option<BlockFactsTable> {
     let index_cap: u32 = wire.get_u32_le(view, 36u64)
     let hdr_flags: u32 = wire.get_u32_le(view, 40u64)
     let hdr_reserved: u32 = wire.get_u32_le(view, 44u64)
-    if hdr_flags != 0u32 || hdr_reserved != 0u32 {
+    if (hdr_flags & (~MBF1_FLAG_HAS_OUTLINES)) != 0u32 || hdr_reserved != 0u32 {
         return .None
     }
+    let has_outlines: bool = (hdr_flags & MBF1_FLAG_HAS_OUTLINES) != 0u32
     let sc: u64 = state_count.to_u64()
     let bc: u64 = box_count.to_u64()
     let dc: u64 = default_count.to_u64()
@@ -299,7 +317,9 @@ pub fn parse_block_facts_mbf1(move raw: Vec<u8>) -> Option<BlockFactsTable> {
     let .Some(defaults_off) = mbf_checked_add_mul(spans_off, sc, MBF1_SPAN_BYTES, total_len) else { return .None }
     let .Some(mod_map_off) = mbf_checked_add_mul(defaults_off, dc, MBF1_DEFAULT_BYTES, total_len) else { return .None }
     let .Some(index_off) = mbf_checked_add_mul(mod_map_off, mc, MBF1_MOD_MAP_BYTES, total_len) else { return .None }
-    let .Some(names_off) = mbf_checked_add_mul(index_off, ic, 4u64, total_len) else { return .None }
+    let .Some(outlines_off) = mbf_checked_add_mul(index_off, ic, 4u64, total_len) else { return .None }
+    let outline_cnt: u64 = if has_outlines { sc } else { 0u64 }
+    let .Some(names_off) = mbf_checked_add_mul(outlines_off, outline_cnt, MBF1_SPAN_BYTES, total_len) else { return .None }
     let .Some(end_off) = mbf_checked_add_mul(names_off, nl, 1u64, total_len) else { return .None }
     if end_off != total_len {
         return .None
@@ -324,6 +344,18 @@ pub fn parse_block_facts_mbf1(move raw: Vec<u8>) -> Option<BlockFactsTable> {
             }
         } else if fl != 0u32 {
             return .None
+        }
+        if has_outlines {
+            let oo: u64 = outlines_off + si * MBF1_SPAN_BYTES
+            let ofb: u32 = wire.get_u32_le(view, oo)
+            let obcnt: u32 = wire.get_u32_le(view, oo + 4u64)
+            if (fl & BLOCK_KNOWN) != 0u32 {
+                if obcnt > 0u32 && (ofb > box_count || obcnt > box_count - ofb) {
+                    return .None
+                }
+            } else if ofb != 0u32 || obcnt != 0u32 {
+                return .None
+            }
         }
         let bid: u32 = wire.get_u32_le(view, block_ids_off + si * 4u64)
         if bid != WM_NONE_U32 && bid >= block_count {
@@ -412,6 +444,8 @@ pub fn parse_block_facts_mbf1(move raw: Vec<u8>) -> Option<BlockFactsTable> {
         defaults_off,
         mod_map_off,
         index_off,
+        outlines_off: if has_outlines { outlines_off } else { 0u64 },
+        has_outlines,
         names_off,
         names_len: nl,
     })
@@ -471,6 +505,50 @@ pub fn get_block_facts(tbl: BlockFactsTable, state: u32) -> MirroredBlockFacts {
         hardness: wire.get_f32_le(view, fo + 4u64),
         first_box: wire.get_u32_le(view, fo + 8u64),
         box_count: wire.get_u32_le(view, fo + 12u64),
+    }
+}
+
+/// Returns `(outline_first_box, outline_box_count)` in `tbl`'s shared box pool for `state`
+/// (resolving `MOD_BLOCK_STATE_BIT`), or `(0, 0)` when `state` is unknown.
+///
+/// For `MBF1` v1 snapshots without `MBF1_FLAG_HAS_OUTLINES`, returns the state's collision
+/// `(first_box, box_count)` span.
+@budget(max_heap_allocs: 0)
+pub fn get_block_outline_span(tbl: BlockFactsTable, state: u32) -> (u32, u32) {
+    let (_fl, fb, bc) = get_block_shape_span_and_flags(tbl, state, true)
+    (fb, bc)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn get_block_shape_span_and_flags(tbl: BlockFactsTable, state: u32, use_outline: bool) -> (u32, u32, u32) {
+    let .Some(sid) = resolve_block_state_id(tbl, state) else {
+        return (0u32, 0u32, 0u32)
+    }
+    let view: [u8] = tbl.raw.view_of()
+    let sid_u: u64 = sid.to_u64()
+    let fo: u64 = tbl.facts_off + sid_u * MBF1_FACT_BYTES
+    let fl: u32 = wire.get_u32_le(view, fo)
+    if (fl & BLOCK_KNOWN) == 0u32 {
+        return (0u32, 0u32, 0u32)
+    }
+    if use_outline && tbl.has_outlines {
+        let oo: u64 = tbl.outlines_off + sid_u * MBF1_SPAN_BYTES
+        return (fl, wire.get_u32_le(view, oo), wire.get_u32_le(view, oo + 4u64))
+    }
+    (fl, wire.get_u32_le(view, fo + 8u64), wire.get_u32_le(view, fo + 12u64))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_block_box_sub(tbl: BlockFactsTable, box_idx: u32) -> SubBox {
+    let view: [u8] = tbl.raw.view_of()
+    let base: u64 = tbl.boxes_off + box_idx.to_u64() * MBF1_BOX_BYTES
+    SubBox {
+        min_x: wire.get_f32_le(view, base).to_f64(),
+        min_y: wire.get_f32_le(view, base + 4u64).to_f64(),
+        min_z: wire.get_f32_le(view, base + 8u64).to_f64(),
+        max_x: wire.get_f32_le(view, base + 12u64).to_f64(),
+        max_y: wire.get_f32_le(view, base + 16u64).to_f64(),
+        max_z: wire.get_f32_le(view, base + 20u64).to_f64(),
     }
 }
 

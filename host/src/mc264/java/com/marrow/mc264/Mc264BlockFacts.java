@@ -326,13 +326,38 @@ final class Mc264BlockFacts {
                 varies = true;
                 boxes = EMPTY_BOXES;
             }
+
+            probeGetter.touched = false;
+            probeCtx.touched = false;
+            float[] outlineBoxes = EMPTY_BOXES;
+            try {
+                VoxelShape outline = state.getShape(probeGetter, BlockPos.ZERO, probeCtx);
+                if (probeGetter.touched || probeCtx.touched) {
+                    varies = true;
+                }
+                outlineBoxes = shapeToBoxes(outline, shapeCache);
+                if (!varies) {
+                    VoxelShape altOutline = state.getShape(probeGetter, PROBE_POS_ALT, probeCtx);
+                    if (probeGetter.touched || probeCtx.touched) {
+                        varies = true;
+                    } else if (altOutline != outline) {
+                        float[] altBoxes = shapeToBoxes(altOutline, shapeCache);
+                        if (!Arrays.equals(outlineBoxes, altBoxes)) {
+                            varies = true;
+                        }
+                    }
+                }
+            } catch (RuntimeException ex) {
+                varies = true;
+                outlineBoxes = EMPTY_BOXES;
+            }
             if (varies) {
                 flags |= BlockFactsCodec.BLOCK_SHAPE_VARIES;
             }
 
             String name = baseName.isEmpty() ? "" : formatStateName(baseName, state, sortedProps, sb);
             boolean isDefault = state == block.defaultBlockState();
-            entries.add(new StateEntry(flags, hardness, blockId, boxes, name, isDefault));
+            entries.add(new StateEntry(flags, hardness, blockId, boxes, outlineBoxes, name, isDefault));
         }
 
         Map<Integer, Integer> modMap = new HashMap<>();

@@ -147,6 +147,8 @@ pub const COMPONENT_BLOOD_META_ID_MIN: u32 = 0x8000_0000u32
 pub const COMPONENT_BLOOD_META_ID_MAX: u32 = 0xFFFF_FFFEu32
 /// Encoded byte length of a `raycast` request (`56` bytes).
 pub const RAYCAST_REQ_WIRE_BYTES: u64 = 56u64
+/// Encoded byte length of a `WorldRead.raycast_shapes` request (`60` bytes: `raycast` request plus `flags: u32`).
+pub const RAYCAST_SHAPES_REQ_WIRE_BYTES: u64 = 60u64
 /// Encoded byte length of a `storage_transfer` request (`36` bytes).
 pub const STORAGE_TRANSFER_REQ_WIRE_BYTES: u64 = 36u64
 /// Encoded byte length of an `open_screen` request (`24` bytes).
@@ -1296,6 +1298,31 @@ pub fn decode_raycast_req(src: [u8]) -> Option<(i32, Vec3d, Vec3d, f32)> {
     let .Some(origin) = rd_vec3d_at(src, 4u64) else { return .None }
     let .Some(dir) = rd_vec3d_at(src, 28u64) else { return .None }
     .Some((wire.get_i32_le(src, 0u64), origin, dir, wire.get_f32_le(src, 52u64)))
+}
+
+/// Encodes a `WorldRead.raycast_shapes` request into `out` (`60` bytes).
+@budget(max_heap_allocs: 0)
+pub fn encode_raycast_shapes_req(mut out: [u8], dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32, flags: u32) -> bool {
+    if !prim.has_range(out.len(), 0u64, RAYCAST_SHAPES_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    let _o1: bool = wr_vec3d_at(mut out, 4u64, origin)
+    let _o2: bool = wr_vec3d_at(mut out, 28u64, dir)
+    wire.put_f32_le(mut out, 52u64, max_dist)
+    wire.put_u32_le(mut out, 56u64, flags)
+    true
+}
+
+/// Decodes a `WorldRead.raycast_shapes` request `(dim, origin, dir, max_dist, flags)` from `src` (`60` bytes).
+@budget(max_heap_allocs: 0)
+pub fn decode_raycast_shapes_req(src: [u8]) -> Option<(i32, Vec3d, Vec3d, f32, u32)> {
+    if !prim.has_range(src.len(), 0u64, RAYCAST_SHAPES_REQ_WIRE_BYTES) {
+        return .None
+    }
+    let .Some(origin) = rd_vec3d_at(src, 4u64) else { return .None }
+    let .Some(dir) = rd_vec3d_at(src, 28u64) else { return .None }
+    .Some((wire.get_i32_le(src, 0u64), origin, dir, wire.get_f32_le(src, 52u64), wire.get_u32_le(src, 56u64)))
 }
 
 /// Decoded `WorldWrite.storage_transfer` request payload.
@@ -4033,6 +4060,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         std.sync.Shared.with_mutex<SimState, Option<ItemDetails>>(s, |mut st: SimState| -> Option<ItemDetails> {
             sim_entity_item_details_locked(st, entity, hand)
+        })
+    }
+    fn raycast_shapes(dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32, flags: u32) -> Option<BlockHit> {
+        if (flags & (~RAYCAST_VALID_MASK)) != 0u32 {
+            return .None
+        }
+        std.sync.Shared.with_mutex<SimState, Option<BlockHit>>(s, |mut st: SimState| -> Option<BlockHit> {
+            sim_raycast_shapes_locked(st, dim, origin, dir, max_dist, flags)
         })
     }
 

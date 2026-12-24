@@ -3663,3 +3663,128 @@ test "issue_329_sim_host_entity_extras_and_compat_hash" {
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
     assert is_compatible_sdk_schema_hash(0xA4A286F2EE2BEE32u64)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn i338_sim_zero_alloc_probe(st: SimState) -> bool {
+    let eye: Vec3d = Vec3d { x: 0.5f64, y: 65.62f64, z: 9.5f64 }
+    let fwd: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0f64 }
+    let c: Option<BlockHit> = sim_raycast_shapes_locked(st, 0i32, eye, fwd, 8.0f32, RAYCAST_COLLISION)
+    let o: Option<BlockHit> = sim_raycast_shapes_locked(st, 0i32, eye, fwd, 8.0f32, RAYCAST_OUTLINE)
+    let bad: Option<BlockHit> = sim_raycast_shapes_locked(st, 0i32, eye, fwd, 8.0f32, 4u32)
+    (c is .Some(hc) && hc.z == 13i32) && (o is .Some(ho) && ho.z == 12i32) && bad.is_none()
+}
+
+test "issue_338_sim_host_raycast_shapes" {
+    assert RAYCAST_COLLISION == 0u32
+    assert RAYCAST_OUTLINE == 1u32
+    assert RAYCAST_HIT_FLUIDS == 2u32
+    assert RAYCAST_VALID_MASK == 3u32
+    assert RAYCAST_SHAPES_REQ_WIRE_BYTES == 60u64
+
+    let s = sim_new()
+    defer sim_close(move s)
+    let empty: [f32; 0] = []
+    let cube: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let slab: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32, 1.0f32]
+    let fence_col: [f32; 6] = [0.375f32, 0.0f32, 0.375f32, 0.625f32, 1.5f32, 0.625f32]
+    let fence_out: [f32; 6] = [0.375f32, 0.0f32, 0.375f32, 0.625f32, 1.0f32, 0.625f32]
+    let grass_out: [f32; 6] = [0.125f32, 0.0f32, 0.125f32, 0.875f32, 0.8125f32, 0.875f32]
+    let stairs: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32, 1.0f32,
+        0.0f32, 0.5f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32,
+    ]
+    sim_register_block_state(s, 1u32, "minecraft:stone", true, BLOCK_NEEDS_TOOL, 1.5f32, cube)
+    sim_register_block_state(s, 2u32, "minecraft:stone_slab[type=bottom]", true, BLOCK_NEEDS_TOOL, 2.0f32, slab)
+    sim_register_block_state(s, 3u32, "minecraft:oak_fence", true, 0u32, 2.0f32, fence_col)
+    sim_set_block_outline_boxes(s, 3u32, fence_out)
+    sim_register_block_state(s, 4u32, "minecraft:short_grass", true, BLOCK_REPLACEABLE | BLOCK_SHAPE_VARIES, 0.0f32, empty)
+    sim_set_block_outline_boxes(s, 4u32, grass_out)
+    sim_register_block_state(s, 5u32, "minecraft:oak_stairs[facing=south,half=bottom]", true, 0u32, 2.0f32, stairs)
+    sim_register_block_state(s, 6u32, "minecraft:stone_slab[type=bottom,waterlogged=true]", false, BLOCK_FLUID_WATER | BLOCK_FLUID_SOURCE, 2.0f32, slab)
+    sim_register_block_state(s, 7u32, "minecraft:water", true, BLOCK_FLUID_WATER | BLOCK_FLUID_SOURCE, 100.0f32, empty)
+    sim_set_mod_block_state(s, 9u32, 4u32)
+
+    let fwd: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0f64 }
+    provide { SimHost(s) } {
+        WorldWrite.set_block(0i32, 0i32, 65i32, 13i32, 1u32)
+
+        // 1. Bottom stone_slab.
+        WorldWrite.set_block(0i32, 0i32, 65i32, 12i32, 2u32)
+        assert WorldRead.raycast(0i32, Vec3d { x: 0.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32).get()?.z == 13i32
+        let sh: BlockHit = WorldRead.raycast(0i32, Vec3d { x: 0.5f64, y: 65.25f64, z: 9.5f64 }, fwd, 8.0f32).get()?
+        assert sh.z == 12i32 && sh.face == prim.FACE_NORTH && sh.dist == 2.5f32
+        // Starting above slab in same cell misses slab along +z; starting inside hits at dist 0.
+        assert WorldRead.raycast(0i32, Vec3d { x: 0.5f64, y: 65.75f64, z: 12.5f64 }, fwd, 8.0f32).get()?.z == 13i32
+        let si: BlockHit = WorldRead.raycast(0i32, Vec3d { x: 0.5f64, y: 65.25f64, z: 12.5f64 }, fwd, 8.0f32).get()?
+        assert si.z == 12i32 && si.face == prim.FACE_NONE && si.dist == 0.0f32
+
+        // 2. Lone oak_fence.
+        WorldWrite.set_block(0i32, 0i32, 65i32, 12i32, 3u32)
+        assert WorldRead.raycast(0i32, Vec3d { x: 0.15f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32).get()?.z == 13i32
+        let fh: BlockHit = WorldRead.raycast(0i32, Vec3d { x: 0.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32).get()?
+        assert fh.z == 12i32 && fh.face == prim.FACE_NORTH && fh.dist == 2.875f32
+        let f_dn_c: BlockHit = WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 67.0f64, z: 12.5f64 }, Vec3d { x: 0.0f64, y: -1.0f64, z: 0.0f64 }, 4.0f32, RAYCAST_COLLISION).get()?
+        let f_dn_o: BlockHit = WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 67.0f64, z: 12.5f64 }, Vec3d { x: 0.0f64, y: -1.0f64, z: 0.0f64 }, 4.0f32, RAYCAST_OUTLINE).get()?
+        assert f_dn_c.dist == 0.5f32 && f_dn_o.dist == 1.0f32
+
+        // 3. short_grass.
+        WorldWrite.set_block(0i32, 0i32, 65i32, 12i32, 4u32)
+        assert WorldRead.raycast(0i32, Vec3d { x: 0.06f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32).get()?.z == 13i32
+        assert WorldRead.raycast_shapes(0i32, Vec3d { x: 0.06f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, RAYCAST_OUTLINE).get()?.z == 13i32
+        assert WorldRead.raycast(0i32, Vec3d { x: 0.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32).get()?.z == 13i32
+        let gh: BlockHit = WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, RAYCAST_OUTLINE).get()?
+        assert gh.z == 12i32 && gh.block_id == 4u32 && gh.dist == 2.625f32
+    }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool { i338_sim_zero_alloc_probe(st) })
+
+    provide { SimHost(s) } {
+        // Multi-box stairs, waterlogged slab, water, MOD_BLOCK_STATE_BIT, unknown state.
+        WorldWrite.set_block(0i32, 0i32, 65i32, 12i32, 5u32)
+        assert WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 65.25f64, z: 9.5f64 }, fwd, 8.0f32, RAYCAST_COLLISION).get()?.dist == 2.5f32
+        assert WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 65.75f64, z: 9.5f64 }, fwd, 8.0f32, RAYCAST_OUTLINE).get()?.dist == 3.0f32
+
+        WorldWrite.set_block(0i32, 0i32, 65i32, 12i32, 6u32)
+        assert WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, RAYCAST_COLLISION).get()?.z == 13i32
+        assert WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, RAYCAST_HIT_FLUIDS).get()?.z == 12i32
+
+        WorldWrite.set_block(0i32, 0i32, 65i32, 12i32, 7u32)
+        assert WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 65.5f64, z: 9.5f64 }, fwd, 8.0f32, RAYCAST_COLLISION).get()?.z == 13i32
+        assert WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 65.5f64, z: 9.5f64 }, fwd, 8.0f32, RAYCAST_HIT_FLUIDS).get()?.z == 12i32
+
+        let mg: u32 = mod_block_state(9u32)
+        WorldWrite.set_block(0i32, 0i32, 65i32, 12i32, mg)
+        assert WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, RAYCAST_COLLISION).get()?.z == 13i32
+        let mgh: BlockHit = WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, RAYCAST_OUTLINE).get()?
+        assert mgh.z == 12i32 && mgh.block_id == mg
+
+        WorldWrite.set_block(0i32, 0i32, 65i32, 12i32, 99u32)
+        assert WorldRead.raycast_shapes(0i32, Vec3d { x: 0.06f64, y: 65.9f64, z: 9.5f64 }, fwd, 8.0f32, RAYCAST_COLLISION).get()?.z == 12i32
+
+        // Invalid flags, NaN, zero dir, max_dist <= 0.
+        let eye: Vec3d = Vec3d { x: 0.5f64, y: 65.5f64, z: 9.5f64 }
+        let z0: f64 = 0.0f64
+        let nand: f64 = z0 / z0
+        let zf: f32 = 0.0f32
+        let nanf: f32 = zf / zf
+        assert WorldRead.raycast_shapes(0i32, eye, fwd, 8.0f32, 4u32) is .None
+        assert WorldRead.raycast_shapes(0i32, eye, fwd, 0.0f32, RAYCAST_COLLISION) is .None
+        assert WorldRead.raycast_shapes(0i32, eye, fwd, -1.0f32, RAYCAST_COLLISION) is .None
+        assert WorldRead.raycast_shapes(0i32, eye, fwd, nanf, RAYCAST_COLLISION) is .None
+        assert WorldRead.raycast_shapes(0i32, eye, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 8.0f32, RAYCAST_COLLISION) is .None
+        assert WorldRead.raycast_shapes(0i32, eye, Vec3d { x: nand, y: 0.0f64, z: 1.0f64 }, 8.0f32, RAYCAST_COLLISION) is .None
+    }
+
+    // Explicit empty outline override clears outline hit while keeping collision.
+    sim_set_block_outline_boxes(s, 2u32, empty)
+    provide { SimHost(s) } {
+        WorldWrite.set_block(0i32, 0i32, 65i32, 12i32, 2u32)
+        assert WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 65.25f64, z: 9.5f64 }, fwd, 8.0f32, RAYCAST_COLLISION).get()?.z == 12i32
+        assert WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 65.25f64, z: 9.5f64 }, fwd, 8.0f32, RAYCAST_OUTLINE).get()?.z == 13i32
+    }
+    sim_clear_block_registry(s)
+    provide { SimHost(s) } {
+        assert WorldRead.raycast_shapes(0i32, Vec3d { x: 0.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, RAYCAST_OUTLINE).get()?.z == 12i32
+    }
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x50A7C72DFA9E73EAu64)
+}

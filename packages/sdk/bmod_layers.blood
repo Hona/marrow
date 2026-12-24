@@ -3623,6 +3623,26 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         req[8u64] = hand
         bmod_call_item_details(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_ITEM_DETAILS, req)
     }
+    fn raycast_shapes(dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32, flags: u32) -> Option<BlockHit> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return .None
+        }
+        if (flags & (~RAYCAST_VALID_MASK)) != 0u32 {
+            return .None
+        }
+        let req: [u8; 60] = [0u8; 60]
+        if !encode_raycast_shapes_req(mut req, dim, origin, dir, max_dist, flags) {
+            return .None
+        }
+        let out: [u8; 53] = [0u8; 53]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_RAYCAST_SHAPES, req, mut out) else {
+            return .None
+        }
+        if n < 1u64 || out[0u64] != 1u8 || n < 53u64 {
+            return .None
+        }
+        decode_block_hit(out[1u64..53u64])
+    }
 }
 
 @budget(max_heap_allocs: 0)

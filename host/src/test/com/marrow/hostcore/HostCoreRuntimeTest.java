@@ -67,6 +67,7 @@ public final class HostCoreRuntimeTest {
             testIssue199PlayerInvWritesAndForceRepublish(tmp);
             testIssue200Mem1PlayerVitalsAndEffectsEncoding();
             testIssue228BlockFactsAndToolTableRegions(tmp);
+            testIssue338BlockFactsOutlineShapes();
             testIssue255ItemDetailsCodecAndRings(tmp);
             testIssue329EntityExtrasCodecAndSummary(tmp);
             testIssue286ClientRecipesCodecAndRegion(tmp);
@@ -2744,6 +2745,103 @@ public final class HostCoreRuntimeTest {
         checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i286: ABI_SCHEMA_HASH preserved");
     }
 
+    private static void testIssue338BlockFactsOutlineShapes() {
+        float[] cubeA = new float[] { 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f };
+        float[] cubeB = new float[] { -0.0f, 0.0f, -0.0f, 1.0f, 1.0f, 1.0f };
+        float[] slab = new float[] { 0.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f };
+        float[] fenceCol = new float[] { 0.375f, 0.0f, 0.375f, 0.625f, 1.5f, 0.625f };
+        float[] fenceOut = new float[] { 0.375f, 0.0f, 0.375f, 0.625f, 1.0f, 0.625f };
+        float[] grassOut = new float[] { 0.125f, 0.0f, 0.125f, 0.875f, 0.8125f, 0.875f };
+        float[] nanOut = new float[] { 0.0f, 0.0f, Float.NaN, 1.0f, 1.0f, 1.0f };
+        float[] empty = new float[0];
+        List<BlockFactsCodec.StateEntry> states = Arrays.asList(
+            new BlockFactsCodec.StateEntry(BlockFactsCodec.BLOCK_KNOWN, 1.5f, 0, cubeA, cubeB, "minecraft:stone", true),
+            new BlockFactsCodec.StateEntry(BlockFactsCodec.BLOCK_KNOWN, 2.0f, 1, slab, slab, "minecraft:stone_slab[type=bottom]", true),
+            new BlockFactsCodec.StateEntry(BlockFactsCodec.BLOCK_KNOWN, 2.0f, 2, fenceCol, fenceOut, "minecraft:oak_fence", true),
+            new BlockFactsCodec.StateEntry(BlockFactsCodec.BLOCK_KNOWN | BlockFactsCodec.BLOCK_SHAPE_VARIES, 0.0f, 3, empty, grassOut, "minecraft:short_grass", true),
+            new BlockFactsCodec.StateEntry(BlockFactsCodec.BLOCK_KNOWN | BlockFactsCodec.BLOCK_FLUID_WATER, 100.0f, 4, null, null, "minecraft:water", true),
+            new BlockFactsCodec.StateEntry(BlockFactsCodec.BLOCK_KNOWN, 1.0f, 5, cubeA, nanOut, "minecraft:custom_nan_outline", true),
+            null
+        );
+        byte[] mbf1 = BlockFactsCodec.encodeMbf1(6, states, Map.of(Integer.valueOf(2), Integer.valueOf(3)));
+        check(mbf1 != null, "i338: MBF1 encoded");
+        int sc = Xxh64.le32(mbf1, 12);
+        int totalBoxes = Xxh64.le32(mbf1, 20);
+        int defCount = Xxh64.le32(mbf1, 24);
+        int modCount = Xxh64.le32(mbf1, 28);
+        int nameBytes = Xxh64.le32(mbf1, 32);
+        int indexCap = Xxh64.le32(mbf1, 36);
+        checkEq(7, sc, "i338: state_count");
+        checkEq(5, totalBoxes, "i338: shared pool deduplicates cube/slab and stores fenceCol/fenceOut/grassOut");
+        checkEq(1, defCount, "i338: default_count for stone_slab");
+        checkEq(1, modCount, "i338: mod_count");
+        checkEq(BlockFactsCodec.MBF1_FLAG_HAS_OUTLINES, Xxh64.le32(mbf1, 40), "i338: MBF1_FLAG_HAS_OUTLINES");
+        checkEq(0, Xxh64.le32(mbf1, 44), "i338: reserved=0");
+
+        int factsOff = BlockFactsCodec.MBF1_HEADER_BYTES;
+        int boxesOff = factsOff + sc * 16 + sc * 4;
+        int spansOff = boxesOff + totalBoxes * 24;
+        int defaultsOff = spansOff + sc * 8;
+        int modOff = defaultsOff + defCount * 12;
+        int indexOff = modOff + modCount * 8;
+        int outlinesOff = indexOff + indexCap * 4;
+        int namesOff = outlinesOff + sc * 8;
+        checkEq(mbf1.length, namesOff + nameBytes, "i338: exact MBF1 total length with outlines");
+        checkEq(0, outlinesOff & 3, "i338: outlines section 4-byte aligned");
+
+        // stone: outline shares box 0 with collision (cubeB -0.0f normalized to cubeA).
+        checkEq(0, Xxh64.le32(mbf1, factsOff + 8), "i338: stone col first_box");
+        checkEq(1, Xxh64.le32(mbf1, factsOff + 12), "i338: stone col box_count");
+        checkEq(0, Xxh64.le32(mbf1, outlinesOff), "i338: stone outline shares box 0");
+        checkEq(1, Xxh64.le32(mbf1, outlinesOff + 4), "i338: stone outline box_count");
+        // stone_slab: outline shares box 1 with collision.
+        checkEq(1, Xxh64.le32(mbf1, outlinesOff + 1 * 8), "i338: slab outline first_box");
+        checkEq(1, Xxh64.le32(mbf1, outlinesOff + 1 * 8 + 4), "i338: slab outline box_count");
+        // oak_fence: collision box 2 (maxY=1.5), outline box 3 (maxY=1.0).
+        checkEq(2, Xxh64.le32(mbf1, factsOff + 2 * 16 + 8), "i338: fence col first_box");
+        checkEq(3, Xxh64.le32(mbf1, outlinesOff + 2 * 8), "i338: fence outline first_box");
+        checkEq(1, Xxh64.le32(mbf1, outlinesOff + 2 * 8 + 4), "i338: fence outline box_count");
+        checkEq(Float.floatToRawIntBits(1.5f), Xxh64.le32(mbf1, boxesOff + 2 * 24 + 16), "i338: fence col maxY=1.5");
+        checkEq(Float.floatToRawIntBits(1.0f), Xxh64.le32(mbf1, boxesOff + 3 * 24 + 16), "i338: fence outline maxY=1.0");
+        // short_grass: collision empty, outline box 4.
+        checkEq(0, Xxh64.le32(mbf1, factsOff + 3 * 16 + 12), "i338: grass col empty");
+        checkEq(4, Xxh64.le32(mbf1, outlinesOff + 3 * 8), "i338: grass outline first_box");
+        checkEq(1, Xxh64.le32(mbf1, outlinesOff + 3 * 8 + 4), "i338: grass outline box_count");
+        // water: both empty.
+        checkEq(0, Xxh64.le32(mbf1, outlinesOff + 4 * 8 + 4), "i338: water outline empty");
+        // NaN outline: sets BLOCK_SHAPE_VARIES, preserves valid collision box 0, drops outline.
+        checkEq(BlockFactsCodec.BLOCK_KNOWN | BlockFactsCodec.BLOCK_SHAPE_VARIES,
+            Xxh64.le32(mbf1, factsOff + 5 * 16), "i338: NaN outline sets BLOCK_SHAPE_VARIES");
+        checkEq(0, Xxh64.le32(mbf1, factsOff + 5 * 16 + 8), "i338: NaN outline keeps col first_box");
+        checkEq(1, Xxh64.le32(mbf1, factsOff + 5 * 16 + 12), "i338: NaN outline keeps col box_count");
+        checkEq(0, Xxh64.le32(mbf1, outlinesOff + 5 * 8 + 4), "i338: NaN outline dropped");
+        // null state: zero outline span.
+        checkEq(0, Xxh64.le32(mbf1, outlinesOff + 6 * 8), "i338: null outline first_box=0");
+        checkEq(0, Xxh64.le32(mbf1, outlinesOff + 6 * 8 + 4), "i338: null outline box_count=0");
+
+        // Name pool and Xxh64 name_index remain aligned after outlines section.
+        int gOff = Xxh64.le32(mbf1, spansOff + 3 * 8);
+        int gLen = Xxh64.le32(mbf1, spansOff + 3 * 8 + 4);
+        String gName = new String(mbf1, namesOff + gOff, gLen, java.nio.charset.StandardCharsets.UTF_8);
+        checkEq("minecraft:short_grass", gName, "i338: grass name after outlines section");
+        long gh = Xxh64.hash(mbf1, namesOff + gOff, gLen, 0L);
+        int mask = indexCap - 1;
+        int slot = (int) (gh & mask);
+        boolean found = false;
+        for (int probe = 0; probe < indexCap; probe++) {
+            int v = Xxh64.le32(mbf1, indexOff + slot * 4);
+            if (v == BlockFactsCodec.MBF1_INDEX_EMPTY) {
+                break;
+            }
+            if (v == 3) {
+                found = true;
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        check(found, "i338: name_index locates short_grass after outlines section");
+    }
+
     private static void testIssue228BlockFactsAndToolTableRegions(Path tmp) throws Exception {
         // 1. MBF1 encoding: box dedup (including -0.0f normalization), non-finite guards,
         // shared-prefix default entries, sorted mod_map filtering, and Xxh64 name index.
@@ -2774,6 +2872,8 @@ public final class HostCoreRuntimeTest {
         checkEq(2, Xxh64.le32(mbf1, 28), "i228: MBF1 mod_map filters invalid entries");
         int indexCap = Xxh64.le32(mbf1, 36);
         check(indexCap >= 10 && (indexCap & (indexCap - 1)) == 0, "i228: MBF1 index_cap power of two");
+        checkEq(BlockFactsCodec.MBF1_FLAG_HAS_OUTLINES, Xxh64.le32(mbf1, 40), "i228: MBF1 outline flag set");
+        checkEq(0, Xxh64.le32(mbf1, 44), "i228: MBF1 reserved zero");
         // State 2 (+Inf hardness -> -1.0f, shares first_box=0).
         checkEq(Float.floatToRawIntBits(-1.0f), Xxh64.le32(mbf1, 48 + 2 * 16 + 4), "i228: +Inf hardness -> -1.0f");
         checkEq(0, Xxh64.le32(mbf1, 48 + 2 * 16 + 8), "i228: bedrock shares box 0");

@@ -11,8 +11,6 @@ priv const RT_WORLD_MIN_Y: i32 = -2048i32
 priv const RT_WORLD_MAX_Y: i32 = 319i32
 priv const RT_MAX_FILL_BLOCKS: i64 = 262144i64
 priv const RT_MAX_RAYCAST_DIST: f64 = 512.0f64
-priv const RT_RAY_MAX_ORIGIN: f64 = 1.0e9f64
-priv const RT_RAY_INF: f64 = 1.0e30f64
 priv const RT_ENTITY_DROPPED_ITEM: u32 = 0x7FFF_FFFFu32
 priv const RT_I32_MAX_I64: i64 = 2147483647i64
 priv const RT_META_ID_INVALID: u32 = 0xFFFF_FFFFu32
@@ -146,102 +144,9 @@ priv fn rt_sees_sky(st: marrow.SimState, dim: i32, x: i32, y: i32, z: i32) -> bo
     true
 }
 
+@budget(max_heap_allocs: 0)
 priv fn rt_raycast(st: marrow.SimState, dim: i32, origin: marrow.Vec3d, dir: marrow.Vec3d, max_dist: f32) -> Option<marrow.BlockHit> {
-    if !(max_dist > 0.0f32) || !std.f32.is_finite(max_dist) {
-        return .None
-    }
-    if !std.f64.is_finite(origin.x) || !std.f64.is_finite(origin.y) || !std.f64.is_finite(origin.z) {
-        return .None
-    }
-    if std.f64.abs(origin.x) >= RT_RAY_MAX_ORIGIN
-        || std.f64.abs(origin.y) >= RT_RAY_MAX_ORIGIN
-        || std.f64.abs(origin.z) >= RT_RAY_MAX_ORIGIN
-    {
-        return .None
-    }
-    if !std.f64.is_finite(dir.x) || !std.f64.is_finite(dir.y) || !std.f64.is_finite(dir.z) {
-        return .None
-    }
-    let len_sq: f64 = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z
-    if !(len_sq > 0.0f64) || !std.f64.is_finite(len_sq) {
-        return .None
-    }
-    let inv_len: f64 = 1.0f64 / std.f64.sqrt(len_sq)
-    let dx: f64 = dir.x * inv_len
-    let dy: f64 = dir.y * inv_len
-    let dz: f64 = dir.z * inv_len
-    let limit: f64 = if max_dist.to_f64() > RT_MAX_RAYCAST_DIST { RT_MAX_RAYCAST_DIST } else { max_dist.to_f64() }
-
-    let bx: i32 = std.f64.floor(origin.x).to_i32()
-    let by: i32 = std.f64.floor(origin.y).to_i32()
-    let bz: i32 = std.f64.floor(origin.z).to_i32()
-
-    let start_blk: u32 = rt_get_block(st, dim, bx, by, bz)
-    if start_blk != 0u32 {
-        return .Some(marrow.BlockHit { dim, x: bx, y: by, z: bz, face: mesh.FACE_NONE, block_id: start_blk, hit_pos: origin, dist: 0.0f32 })
-    }
-
-    let step_x: i32 = if dx > 0.0f64 { 1i32 } else if dx < 0.0f64 { -1i32 } else { 0i32 }
-    let step_y: i32 = if dy > 0.0f64 { 1i32 } else if dy < 0.0f64 { -1i32 } else { 0i32 }
-    let step_z: i32 = if dz > 0.0f64 { 1i32 } else if dz < 0.0f64 { -1i32 } else { 0i32 }
-
-    let t_delta_x: f64 = if step_x != 0i32 { std.f64.abs(1.0f64 / dx) } else { RT_RAY_INF }
-    let t_delta_y: f64 = if step_y != 0i32 { std.f64.abs(1.0f64 / dy) } else { RT_RAY_INF }
-    let t_delta_z: f64 = if step_z != 0i32 { std.f64.abs(1.0f64 / dz) } else { RT_RAY_INF }
-
-    let t_max_x: f64 = if step_x > 0i32 {
-        ((bx.to_f64() + 1.0f64) - origin.x) * t_delta_x
-    } else if step_x < 0i32 {
-        (origin.x - bx.to_f64()) * t_delta_x
-    } else {
-        RT_RAY_INF
-    }
-    let t_max_y: f64 = if step_y > 0i32 {
-        ((by.to_f64() + 1.0f64) - origin.y) * t_delta_y
-    } else if step_y < 0i32 {
-        (origin.y - by.to_f64()) * t_delta_y
-    } else {
-        RT_RAY_INF
-    }
-    let t_max_z: f64 = if step_z > 0i32 {
-        ((bz.to_f64() + 1.0f64) - origin.z) * t_delta_z
-    } else if step_z < 0i32 {
-        (origin.z - bz.to_f64()) * t_delta_z
-    } else {
-        RT_RAY_INF
-    }
-
-    let steps: u32 = 0u32
-    while steps < 2048u32 {
-        let t: f64 = 0.0f64
-        let face: u8 = mesh.FACE_NONE
-        if t_max_x <= t_max_y && t_max_x <= t_max_z {
-            t = t_max_x
-            t_max_x += t_delta_x
-            bx += step_x
-            face = if step_x > 0i32 { mesh.FACE_WEST } else { mesh.FACE_EAST }
-        } else if t_max_y <= t_max_z {
-            t = t_max_y
-            t_max_y += t_delta_y
-            by += step_y
-            face = if step_y > 0i32 { mesh.FACE_DOWN } else { mesh.FACE_UP }
-        } else {
-            t = t_max_z
-            t_max_z += t_delta_z
-            bz += step_z
-            face = if step_z > 0i32 { mesh.FACE_NORTH } else { mesh.FACE_SOUTH }
-        }
-        if t > limit {
-            return .None
-        }
-        let blk: u32 = rt_get_block(st, dim, bx, by, bz)
-        if blk != 0u32 {
-            let hp: marrow.Vec3d = marrow.Vec3d { x: origin.x + dx * t, y: origin.y + dy * t, z: origin.z + dz * t }
-            return .Some(marrow.BlockHit { dim, x: bx, y: by, z: bz, face, block_id: blk, hit_pos: hp, dist: t.to_f32() })
-        }
-        steps += 1u32
-    }
-    .None
+    marrow.sim_raycast_shapes_locked(st, dim, origin, dir, max_dist, marrow.RAYCAST_COLLISION)
 }
 
 priv fn rt_find_port_idx(st: marrow.SimState, dim: i32, x: i32, y: i32, z: i32, face: u8) -> Option<u64> {
@@ -796,13 +701,18 @@ priv fn rtw_fill_box(
     flush_block_batch_bridge(b, dim, mut batch)
 }
 
-priv fn rtw_raycast(
+@budget(max_heap_allocs: 0)
+priv fn rtw_raycast_shapes(
     b: HostBridge,
     dim: i32,
     origin: marrow.Vec3d,
     dir: marrow.Vec3d,
     max_dist: f32,
+    flags: u32,
 ) -> Option<marrow.BlockHit> {
+    if (flags & (~marrow.RAYCAST_VALID_MASK)) != 0u32 {
+        return .None
+    }
     if rt_bridge_uses_live_world(b) {
         if !(max_dist > 0.0f32) || !std.f32.is_finite(max_dist) {
             return .None
@@ -812,7 +722,7 @@ priv fn rtw_raycast(
         } else {
             max_dist.to_f64()
         }
-        match rt_mirror_raycast(b.world_mirror, dim, origin.x, origin.y, origin.z, dir.x, dir.y, dir.z, lim, false) {
+        match rt_mirror_raycast_shapes(b.world_mirror, dim, origin.x, origin.y, origin.z, dir.x, dir.y, dir.z, lim, flags) {
             .Some(wh) => .Some(marrow.BlockHit {
                 dim: dim,
                 x: wh.x,
@@ -826,8 +736,19 @@ priv fn rtw_raycast(
             .None => .None,
         }
     } else {
-        rt_raycast(b.sim, dim, origin, dir, max_dist)
+        marrow.sim_raycast_shapes_locked(b.sim, dim, origin, dir, max_dist, flags)
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtw_raycast(
+    b: HostBridge,
+    dim: i32,
+    origin: marrow.Vec3d,
+    dir: marrow.Vec3d,
+    max_dist: f32,
+) -> Option<marrow.BlockHit> {
+    rtw_raycast_shapes(b, dim, origin, dir, max_dist, marrow.RAYCAST_COLLISION)
 }
 
 priv const RT_REDSTONE_DRAIN_MAX: u32 = 1024u32
@@ -4455,6 +4376,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_entity_item_details(mut b_sl[0u64], entity, hand)
+    }
+    fn raycast_shapes(dim: i32, origin: marrow.Vec3d, dir: marrow.Vec3d, max_dist: f32, flags: u32) -> Option<marrow.BlockHit> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_raycast_shapes(b_sl[0u64], dim, origin, dir, max_dist, flags)
     }
 }
 

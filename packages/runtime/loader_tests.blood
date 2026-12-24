@@ -664,7 +664,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 225u32
+        assert total_ops == 226u32
 
         // Contiguous Data opcodes through OP_DATA_REGISTRY_IDS (0x0A06) and bounds check at 0x0A07.
         let data_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_DATA)
@@ -696,7 +696,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SERVER_ADDRESS) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, 0x0537u32) == 0u64
 
-        // Contiguous WorldRead opcodes through OP_WR_ENTITY_ITEM_DETAILS (0x0729) and bounds check at 0x072A.
+        // Contiguous WorldRead opcodes through OP_WR_RAYCAST_SHAPES (0x072A) and bounds check at 0x072B.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_SELECTED_SLOT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_XP) == wr_bit
@@ -723,7 +723,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_CUSTOM_NAME) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_ITEM) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_ITEM_DETAILS) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x072Au32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_RAYCAST_SHAPES) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x072Bu32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_ENTITY_SET_VELOCITY (0x0820) and bounds check at 0x0821.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -14853,5 +14854,158 @@ test "issue_329_entity_extras_ring_and_vtable" {
         assert world_mirror.entity_extras_len(bx.world_mirror.entities) == 0u64
         rt_slot_put<HostBridge>(bh, move bx)
         assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+    }
+}
+
+priv fn lt_build_issue_338_mbf1() -> Vec<u8> {
+    // 6 states: 0=air, 1=stone, 2=stone_slab(bottom), 3=oak_fence, 4=short_grass, 5=water
+    // 5 boxes: 0=cube, 1=slab, 2=fence_col(1.5), 3=fence_out(1.0), 4=grass_out
+    // mod_map: def 2 -> 4 (short_grass)
+    let sc: u64 = 6u64
+    let bc: u64 = 5u64
+    let mc: u64 = 1u64
+    let total: u64 = world_mirror.MBF1_HEADER_BYTES + sc * 16u64 + sc * 4u64 + bc * 24u64 + sc * 8u64 + mc * 8u64 + sc * 8u64
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let sl: [u8] = out.view_of_mut()
+    wire.put_u32_le(mut sl, 0u64, world_mirror.MBF1_MAGIC)
+    wire.put_u32_le(mut sl, 4u64, world_mirror.MBF1_VERSION)
+    wire.put_u32_le(mut sl, 8u64, total.to_u32())
+    wire.put_u32_le(mut sl, 12u64, sc.to_u32())
+    wire.put_u32_le(mut sl, 16u64, sc.to_u32())
+    wire.put_u32_le(mut sl, 20u64, bc.to_u32())
+    wire.put_u32_le(mut sl, 28u64, mc.to_u32())
+    wire.put_u32_le(mut sl, 40u64, world_mirror.MBF1_FLAG_HAS_OUTLINES)
+    let fls: [u32; 6] = [
+        marrow.BLOCK_KNOWN,
+        marrow.BLOCK_KNOWN,
+        marrow.BLOCK_KNOWN,
+        marrow.BLOCK_KNOWN,
+        marrow.BLOCK_KNOWN | marrow.BLOCK_SHAPE_VARIES,
+        marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE,
+    ]
+    let cfb: [u32; 6] = [0u32, 0u32, 1u32, 2u32, 0u32, 0u32]
+    let cbc: [u32; 6] = [0u32, 1u32, 1u32, 1u32, 0u32, 0u32]
+    let ofb: [u32; 6] = [0u32, 0u32, 1u32, 3u32, 4u32, 0u32]
+    let obc: [u32; 6] = [0u32, 1u32, 1u32, 1u32, 1u32, 0u32]
+    let boxes: [f32; 30] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32, 1.0f32,
+        0.375f32, 0.0f32, 0.375f32, 0.625f32, 1.5f32, 0.625f32,
+        0.375f32, 0.0f32, 0.375f32, 0.625f32, 1.0f32, 0.625f32,
+        0.125f32, 0.0f32, 0.125f32, 0.875f32, 0.8125f32, 0.875f32,
+    ]
+    let p: u64 = world_mirror.MBF1_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < sc {
+        wire.put_u32_le(mut sl, p, fls[i])
+        wire.put_u32_le(mut sl, p + 8u64, cfb[i])
+        wire.put_u32_le(mut sl, p + 12u64, cbc[i])
+        p += 16u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < sc { wire.put_u32_le(mut sl, p, i.to_u32()); p += 4u64; i += 1u64 }
+    i = 0u64
+    while i < 30u64 { wire.put_f32_le(mut sl, p, boxes[i]); p += 4u64; i += 1u64 }
+    p += sc * 8u64
+    wire.put_u32_le(mut sl, p, 2u32)
+    wire.put_u32_le(mut sl, p + 4u64, 4u32)
+    p += mc * 8u64
+    i = 0u64
+    while i < sc {
+        wire.put_u32_le(mut sl, p, ofb[i])
+        wire.put_u32_le(mut sl, p + 4u64, obc[i])
+        p += 8u64
+        i += 1u64
+    }
+    out
+}
+
+test "issue_338_runtime_raycast_shapes_mbf1_and_vtable" {
+    provide { sys.SysC, RtC } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let in_addr: u64 = RtC.mrt_alloc_zero(128u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(128u64)
+        assert f_addr != 0u64 && in_addr != 0u64 && out_addr != 0u64
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.frame_addr = f_addr
+        assert world_mirror.apply_block_facts_mbf1(mut b.world_mirror, lt_build_issue_338_mbf1())
+        assert world_mirror.load_section_empty(mut b.world_mirror.chunks, 0i32, 0i32, 4i32, 0i32, 15u8)
+        world_mirror.ensure_spare_pages(mut b.world_mirror.chunks, 2u64)
+        // Wall at z=13 across x=0..4; 0=slab, 1=fence, 2=grass, 3=water, 4=mod_grass at z=12.
+        let xi: i32 = 0i32
+        while xi < 5i32 {
+            assert world_mirror.set_block(mut b.world_mirror.chunks, 0i32, xi, 65i32, 13i32, 1u32)
+            xi += 1i32
+        }
+        assert world_mirror.set_block(mut b.world_mirror.chunks, 0i32, 0i32, 65i32, 12i32, 2u32)
+        assert world_mirror.set_block(mut b.world_mirror.chunks, 0i32, 1i32, 65i32, 12i32, 3u32)
+        assert world_mirror.set_block(mut b.world_mirror.chunks, 0i32, 2i32, 65i32, 12i32, 4u32)
+        assert world_mirror.set_block(mut b.world_mirror.chunks, 0i32, 3i32, 65i32, 12i32, 5u32)
+        assert world_mirror.set_block(mut b.world_mirror.chunks, 0i32, 4i32, 65i32, 12i32, marrow.mod_block_state(2u32))
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        defer { let _d: bool = rt_slot_try_drop<HostBridge>(bh) }
+
+        let fwd: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0f64 }
+        provide { RuntimeWorldRead(bh) } {
+            // Slab: over -> 13, into -> 12.
+            assert marrow.WorldRead.raycast(0i32, marrow.Vec3d { x: 0.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32).get()?.z == 13i32
+            assert marrow.WorldRead.raycast(0i32, marrow.Vec3d { x: 0.5f64, y: 65.25f64, z: 9.5f64 }, fwd, 8.0f32).get()?.z == 12i32
+            // Fence: beside -> 13, center -> 12.
+            assert marrow.WorldRead.raycast(0i32, marrow.Vec3d { x: 1.15f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32).get()?.z == 13i32
+            assert marrow.WorldRead.raycast(0i32, marrow.Vec3d { x: 1.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32).get()?.z == 12i32
+            // Grass: edge -> 13 in both; center -> 13 collision, 12 outline.
+            assert marrow.WorldRead.raycast(0i32, marrow.Vec3d { x: 2.06f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32).get()?.z == 13i32
+            assert marrow.WorldRead.raycast_shapes(0i32, marrow.Vec3d { x: 2.06f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, marrow.RAYCAST_OUTLINE).get()?.z == 13i32
+            assert marrow.WorldRead.raycast(0i32, marrow.Vec3d { x: 2.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32).get()?.z == 13i32
+            assert marrow.WorldRead.raycast_shapes(0i32, marrow.Vec3d { x: 2.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, marrow.RAYCAST_OUTLINE).get()?.z == 12i32
+            // Water: skipped vs RAYCAST_HIT_FLUIDS.
+            assert marrow.WorldRead.raycast_shapes(0i32, marrow.Vec3d { x: 3.5f64, y: 65.5f64, z: 9.5f64 }, fwd, 8.0f32, marrow.RAYCAST_COLLISION).get()?.z == 13i32
+            assert marrow.WorldRead.raycast_shapes(0i32, marrow.Vec3d { x: 3.5f64, y: 65.5f64, z: 9.5f64 }, fwd, 8.0f32, marrow.RAYCAST_HIT_FLUIDS).get()?.z == 12i32
+            // MOD_BLOCK_STATE_BIT grass.
+            assert marrow.WorldRead.raycast_shapes(0i32, marrow.Vec3d { x: 4.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, marrow.RAYCAST_COLLISION).get()?.z == 13i32
+            assert marrow.WorldRead.raycast_shapes(0i32, marrow.Vec3d { x: 4.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, marrow.RAYCAST_OUTLINE).get()?.z == 12i32
+            // Invalid flags / non-positive dist.
+            assert marrow.WorldRead.raycast_shapes(0i32, marrow.Vec3d { x: 0.5f64, y: 65.25f64, z: 9.5f64 }, fwd, 8.0f32, 4u32) is .None
+            assert marrow.WorldRead.raycast_shapes(0i32, marrow.Vec3d { x: 0.5f64, y: 65.25f64, z: 9.5f64 }, fwd, 0.0f32, marrow.RAYCAST_COLLISION) is .None
+        }
+
+        // Raw vtable dispatch for OP_WR_RAYCAST_SHAPES: hit, miss, denied, bad arg, bad flags, too small.
+        let caps: u64 = abi_vtable.SVC_BIT_WORLD_READ
+        let sflags: u32 = BMOD_SLOT_FLAG_ACTIVE
+        let req: [u8; 60] = [0u8; 60]
+        let got: [u8; 64] = [0u8; 64]
+        assert marrow.encode_raycast_shapes_req(mut req, 0i32, marrow.Vec3d { x: 2.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, marrow.RAYCAST_OUTLINE)
+        sys.SysC.msys_mem_write(in_addr, req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, 0u64, sflags, 0u64, 0u32, marrow.OP_WR_RAYCAST_SHAPES, in_addr, 60u32, out_addr, 53u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, sflags, 0u64, 0u32, marrow.OP_WR_RAYCAST_SHAPES, in_addr, 56u32, out_addr, 53u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, sflags, 0u64, 0u32, marrow.OP_WR_RAYCAST_SHAPES, in_addr, 60u32, out_addr, 52u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, sflags, 0u64, 0u32, marrow.OP_WR_RAYCAST_SHAPES, in_addr, 60u32, out_addr, 53u32, 0u64, bh) == 53i32
+        sys.SysC.msys_mem_copy(out_addr, mut got[0u64..53u64])
+        assert got[0u64] == 1u8
+        let dh: marrow.BlockHit = marrow.decode_block_hit(got[1u64..53u64]).get()?
+        assert dh.x == 2i32 && dh.z == 12i32 && dh.block_id == 4u32 && dh.face == prim.FACE_NORTH && dh.dist == 2.625f32
+
+        // Invalid flag bits rejected with SVC_ERR_BAD_ARG.
+        assert marrow.encode_raycast_shapes_req(mut req, 0i32, marrow.Vec3d { x: 2.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, 4u32)
+        sys.SysC.msys_mem_write(in_addr, req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, sflags, 0u64, 0u32, marrow.OP_WR_RAYCAST_SHAPES, in_addr, 60u32, out_addr, 53u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert marrow.encode_raycast_shapes_req(mut req, 0i32, marrow.Vec3d { x: 2.5f64, y: 65.62f64, z: 9.5f64 }, fwd, 8.0f32, 0x8000_0000u32)
+        sys.SysC.msys_mem_write(in_addr, req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, sflags, 0u64, 0u32, marrow.OP_WR_RAYCAST_SHAPES, in_addr, 60u32, out_addr, 53u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Miss (zero dir) replies 1 byte (0), and 0-byte out_cap returns SVC_ERR_TOO_SMALL.
+        assert marrow.encode_raycast_shapes_req(mut req, 0i32, marrow.Vec3d { x: 2.5f64, y: 65.62f64, z: 9.5f64 }, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 8.0f32, marrow.RAYCAST_COLLISION)
+        sys.SysC.msys_mem_write(in_addr, req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, sflags, 0u64, 0u32, marrow.OP_WR_RAYCAST_SHAPES, in_addr, 60u32, out_addr, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, sflags, 0u64, 0u32, marrow.OP_WR_RAYCAST_SHAPES, in_addr, 60u32, out_addr, 53u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut got[0u64..1u64])
+        assert got[0u64] == 0u8
     }
 }

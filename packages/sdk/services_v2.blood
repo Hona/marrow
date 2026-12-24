@@ -1168,7 +1168,14 @@ pub shareable service WorldRead {
     fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32
     /// Returns `true` when chunk `(cx, cz)` in `dim` is currently loaded or force-loaded.
     fn is_loaded(dim: i32, cx: i32, cz: i32) -> bool
-    /// Casts a voxel ray from `origin` along `dir` up to `max_dist` blocks in `dim`.
+    /// Casts a voxel ray from `origin` along `dir` up to `max_dist` blocks in `dim` against
+    /// mirrored collision shapes (equivalent to `raycast_shapes(..., RAYCAST_COLLISION)`).
+    ///
+    /// Known states (including `MOD_BLOCK_STATE_BIT`) are tested against their `block_boxes`
+    /// collision boxes, so rays pass over bottom slabs, beside fence posts, and through zero-box
+    /// states such as grass, torches, and non-colliding fluids. Unknown states (or `SimHost`
+    /// states without registered facts) are treated as full `[0, 1]^3` cubes. Returns `.None`
+    /// when `max_dist <= 0.0`, `dir` is zero, or any input is non-finite.
     fn raycast(dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32) -> Option<BlockHit>
     /// Returns `(block_light, sky_light)` (each `0..=15`) at `(x, y, z)` in `dim`.
     fn light_at(dim: i32, x: i32, y: i32, z: i32) -> (u8, u8)
@@ -1334,7 +1341,37 @@ pub shareable service WorldRead {
     /// (`ENTITY_HAND_MAIN` or `ENTITY_HAND_OFF`, matching `entity_item`), or `.None` when
     /// `entity` is unknown, `hand >= ENTITY_HAND_COUNT`, or the stack is empty.
     fn entity_item_details(entity: ai.EntityId, hand: u8) -> Option<ItemDetails>
+    /// Casts a voxel ray from `origin` along `dir` up to `max_dist` blocks in `dim` against
+    /// mirrored block shapes selected by `flags` (`RAYCAST_COLLISION`, `RAYCAST_OUTLINE`,
+    /// `RAYCAST_HIT_FLUIDS`).
+    ///
+    /// With `RAYCAST_COLLISION` (`0`), tests collision boxes (`ClipContext.Block.COLLIDER`).
+    /// With `RAYCAST_OUTLINE` (`1`), tests outline boxes (`ClipContext.Block.OUTLINE`) so
+    /// non-colliding blocks such as torches, grass, and buttons hit their outline while rays
+    /// past them continue through. With `RAYCAST_HIT_FLUIDS` (`2`), also hits states carrying
+    /// `BLOCK_FLUID_WATER` or `BLOCK_FLUID_LAVA` (including the fluid portion of waterlogged
+    /// blocks, taking the closer of the block-shape and voxel-entry hit).
+    ///
+    /// Resolves `MOD_BLOCK_STATE_BIT`-tagged states; unknown states (without `BLOCK_KNOWN`)
+    /// stay full `[0, 1]^3` cubes. States flagged `BLOCK_SHAPE_VARIES` (for example randomly
+    /// offset plants, flowers, `short_grass`, or context-dependent blocks) use the default
+    /// shape sampled at `BlockPos.ZERO` with an empty `CollisionContext` (no per-position
+    /// offset). Like vanilla `BlockGetter.clip`, only voxels visited by the DDA walk are
+    /// tested, so a horizontal ray through `(x, y + 1, z)` passes over a `1.5`-tall fence at
+    /// `(x, y, z)`. Returns `.None` (and rejects with `SVC_ERR_BAD_ARG` on the raw vtable)
+    /// when `flags` sets bits outside `RAYCAST_VALID_MASK`, or `.None` when `max_dist <= 0.0`,
+    /// `dir` is zero, or any input is non-finite.
+    fn raycast_shapes(dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32, flags: u32) -> Option<BlockHit>
 }
+
+/// `WorldRead.raycast_shapes` flag selecting collision boxes (`ClipContext.Block.COLLIDER`, default `0`).
+pub const RAYCAST_COLLISION: u32 = 0u32
+/// `WorldRead.raycast_shapes` flag bit 0 selecting outline boxes (`ClipContext.Block.OUTLINE`).
+pub const RAYCAST_OUTLINE: u32 = 1u32
+/// `WorldRead.raycast_shapes` flag bit 1 enabling hits on fluid states (`BLOCK_FLUID_WATER | BLOCK_FLUID_LAVA`).
+pub const RAYCAST_HIT_FLUIDS: u32 = 2u32
+/// Bitmask of all valid `WorldRead.raycast_shapes` flag bits (`RAYCAST_OUTLINE | RAYCAST_HIT_FLUIDS`).
+pub const RAYCAST_VALID_MASK: u32 = 3u32
 
 /// `ItemDetails.flags` bit 0: stack has an explicit custom name (`DataComponents.CUSTOM_NAME`).
 pub const ITEM_FLAG_CUSTOM_NAME: u32 = 1u32
@@ -1450,7 +1487,7 @@ pub const BLOCK_FALLS: u32 = 32u32
 pub const BLOCK_ENTITY: u32 = 64u32
 /// `BlockFacts.flags` bit 7: state requires a matching tool for drops (`requiresCorrectToolForDrops`).
 pub const BLOCK_NEEDS_TOOL: u32 = 128u32
-/// `BlockFacts.flags` bit 8: collision shape depends on position, neighbors, or context; `block_boxes` holds a default sample.
+/// `BlockFacts.flags` bit 8: collision or outline shape depends on position, neighbors, or context; mirrored boxes hold a default sample at `BlockPos.ZERO`.
 pub const BLOCK_SHAPE_VARIES: u32 = 256u32
 
 /// Sentinel block-state ID written by `WorldRead.get_blocks` for unloaded sections or coordinates outside build height.

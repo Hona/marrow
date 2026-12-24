@@ -30,6 +30,13 @@ public final class BlockFactsCodec {
     public static final int MBF1_INDEX_DEFAULT_BIT = 0x8000_0000;
     /** Empty slot sentinel in {@code MBF1} {@code name_index}. */
     public static final int MBF1_INDEX_EMPTY = 0xFFFF_FFFF;
+    /**
+     * {@code MBF1} header {@code flags} (offset 40) bit 0: a per-state
+     * {@code (outline_first_box: u32, outline_box_count: u32)} table ({@code 8 * state_count}
+     * bytes) sits immediately after {@code name_index} and before {@code names}, indexing the
+     * same deduplicated {@code 6 * f32} box pool as collision boxes.
+     */
+    public static final int MBF1_FLAG_HAS_OUTLINES = 1;
 
     /** {@code BlockFacts.flags} bit 0: state exists in the block-state registry. */
     public static final int BLOCK_KNOWN = 1;
@@ -47,7 +54,7 @@ public final class BlockFactsCodec {
     public static final int BLOCK_ENTITY = 64;
     /** {@code BlockFacts.flags} bit 7: state requires a matching tool for drops. */
     public static final int BLOCK_NEEDS_TOOL = 128;
-    /** {@code BlockFacts.flags} bit 8: collision shape varies by position, neighbors, or context. */
+    /** {@code BlockFacts.flags} bit 8: collision or outline shape varies by position, neighbors, or context. */
     public static final int BLOCK_SHAPE_VARIES = 256;
     /** Sentinel block-state ID for unloaded sections or coordinates outside build height. */
     public static final int BLOCK_UNLOADED = 0xFFFF_FFFF;
@@ -85,7 +92,8 @@ public final class BlockFactsCodec {
      * @param flags {@code BLOCK_*} bitmask ({@code 0} for an unknown/null slot)
      * @param hardness vanilla destroy speed (negative when unbreakable)
      * @param blockId dense {@code BuiltInRegistries.BLOCK} index, or {@code -1} when unknown
-     * @param boxes flat {@code 6 * k} floats ({@code minX, minY, minZ, maxX, maxY, maxZ})
+     * @param boxes flat {@code 6 * k} collision-box floats ({@code minX, minY, minZ, maxX, maxY, maxZ})
+     * @param outlineBoxes flat {@code 6 * k} outline-box floats ({@code minX, minY, minZ, maxX, maxY, maxZ})
      * @param name canonical UTF-8 state name ({@code ns:path} or sorted {@code ns:path[k=v,...]})
      * @param isDefault {@code true} when this state is its block's {@code defaultBlockState()}
      */
@@ -94,9 +102,31 @@ public final class BlockFactsCodec {
         float hardness,
         int blockId,
         float[] boxes,
+        float[] outlineBoxes,
         String name,
         boolean isDefault
-    ) {}
+    ) {
+        /**
+         * Creates a state entry whose outline shape equals its collision {@code boxes}.
+         *
+         * @param flags {@code BLOCK_*} bitmask ({@code 0} for an unknown/null slot)
+         * @param hardness vanilla destroy speed (negative when unbreakable)
+         * @param blockId dense {@code BuiltInRegistries.BLOCK} index, or {@code -1} when unknown
+         * @param boxes flat {@code 6 * k} collision and outline floats
+         * @param name canonical UTF-8 state name ({@code ns:path} or sorted {@code ns:path[k=v,...]})
+         * @param isDefault {@code true} when this state is its block's {@code defaultBlockState()}
+         */
+        public StateEntry(
+            int flags,
+            float hardness,
+            int blockId,
+            float[] boxes,
+            String name,
+            boolean isDefault
+        ) {
+            this(flags, hardness, blockId, boxes, boxes, name, isDefault);
+        }
+    }
 
     /**
      * One {@code DataComponents.TOOL} rule against a dense {@code blockId} bitset.
@@ -170,6 +200,43 @@ public final class BlockFactsCodec {
         }
     }
 
+    private static final class BoxPool {
+        static final int NON_FINITE = -1;
+        static final int OVERFLOW = -2;
+
+        private final Map<BoxSliceKey, Integer> dedup = new HashMap<>();
+        int[] bits = new int[256 * 6];
+        int totalBoxes;
+
+        int intern(float[] bx, int boxCount) {
+            int[] keyBits = new int[boxCount * 6];
+            for (int k = 0; k < keyBits.length; k++) {
+                if (!Float.isFinite(bx[k])) {
+                    return NON_FINITE;
+                }
+                keyBits[k] = canonicalFloatBits(bx[k]);
+            }
+            BoxSliceKey bk = new BoxSliceKey(keyBits);
+            Integer existing = dedup.get(bk);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            long needInts = ((long) totalBoxes + boxCount) * 6L;
+            if (needInts * 4L > MBF1_MAX_BYTES) {
+                return OVERFLOW;
+            }
+            if (needInts > bits.length) {
+                int nextCap = Math.max((int) needInts, bits.length * 2);
+                bits = Arrays.copyOf(bits, nextCap);
+            }
+            System.arraycopy(keyBits, 0, bits, totalBoxes * 6, keyBits.length);
+            int first = totalBoxes;
+            dedup.put(bk, Integer.valueOf(first));
+            totalBoxes += boxCount;
+            return first;
+        }
+    }
+
     private static int canonicalFloatBits(float v) {
         if (!Float.isFinite(v) || v == 0.0f) {
             return 0;
@@ -187,8 +254,9 @@ public final class BlockFactsCodec {
 
     /**
      * Encodes {@code states} and {@code modDefToStateId} into a deterministic {@code MBF1} v1
-     * byte array, deduplicating identical collision-box slices and sharing bare {@code ns:path}
-     * default-name prefixes inside the UTF-8 string pool.
+     * byte array with {@link #MBF1_FLAG_HAS_OUTLINES} set, deduplicating identical collision-box
+     * and outline-box slices in one shared box pool and sharing bare {@code ns:path} default-name
+     * prefixes inside the UTF-8 string pool.
      *
      * @return encoded {@code MBF1} bytes, or {@code null} if limits are exceeded
      */
@@ -205,14 +273,14 @@ public final class BlockFactsCodec {
         int[] outHardBits = new int[stateCount];
         int[] outFirstBox = new int[stateCount];
         int[] outBoxCount = new int[stateCount];
+        int[] outOutlineFirstBox = new int[stateCount];
+        int[] outOutlineBoxCount = new int[stateCount];
         int[] outBlockId = new int[stateCount];
         int[] nameOff = new int[stateCount];
         int[] nameLen = new int[stateCount];
         byte[][] nameSlices = new byte[stateCount][];
 
-        Map<BoxSliceKey, Integer> boxDedup = new HashMap<>();
-        int[] boxPoolBits = new int[256 * 6];
-        int totalBoxes = 0;
+        BoxPool boxPool = new BoxPool();
 
         List<int[]> defaults = new ArrayList<>();
         Map<String, Integer> seenDefaults = new HashMap<>();
@@ -233,37 +301,35 @@ public final class BlockFactsCodec {
             float[] bx = e.boxes() != null ? e.boxes() : EMPTY_FLOATS;
             int bc = bx.length / 6;
             if (bc > 0) {
-                int[] keyBits = new int[bc * 6];
-                boolean allFinite = true;
-                for (int k = 0; k < keyBits.length; k++) {
-                    if (!Float.isFinite(bx[k])) {
-                        allFinite = false;
-                        break;
-                    }
-                    keyBits[k] = canonicalFloatBits(bx[k]);
+                int first = boxPool.intern(bx, bc);
+                if (first == BoxPool.OVERFLOW) {
+                    return null;
                 }
-                if (allFinite) {
-                    BoxSliceKey bk = new BoxSliceKey(keyBits);
-                    Integer existing = boxDedup.get(bk);
-                    if (existing != null) {
-                        outFirstBox[i] = existing.intValue();
-                    } else {
-                        long needInts = ((long) totalBoxes + bc) * 6L;
-                        if (needInts * 4L > MBF1_MAX_BYTES) {
-                            return null;
-                        }
-                        if (needInts > boxPoolBits.length) {
-                            int nextCap = Math.max((int) needInts, boxPoolBits.length * 2);
-                            boxPoolBits = Arrays.copyOf(boxPoolBits, nextCap);
-                        }
-                        System.arraycopy(keyBits, 0, boxPoolBits, totalBoxes * 6, keyBits.length);
-                        outFirstBox[i] = totalBoxes;
-                        boxDedup.put(bk, Integer.valueOf(totalBoxes));
-                        totalBoxes += bc;
-                    }
-                    outBoxCount[i] = bc;
-                } else {
+                if (first == BoxPool.NON_FINITE) {
                     outFlags[i] |= BLOCK_SHAPE_VARIES;
+                } else {
+                    outFirstBox[i] = first;
+                    outBoxCount[i] = bc;
+                }
+            }
+
+            float[] obx = e.outlineBoxes() != null ? e.outlineBoxes() : EMPTY_FLOATS;
+            if (obx == bx) {
+                outOutlineFirstBox[i] = outFirstBox[i];
+                outOutlineBoxCount[i] = outBoxCount[i];
+            } else {
+                int obc = obx.length / 6;
+                if (obc > 0) {
+                    int first = boxPool.intern(obx, obc);
+                    if (first == BoxPool.OVERFLOW) {
+                        return null;
+                    }
+                    if (first == BoxPool.NON_FINITE) {
+                        outFlags[i] |= BLOCK_SHAPE_VARIES;
+                    } else {
+                        outOutlineFirstBox[i] = first;
+                        outOutlineBoxCount[i] = obc;
+                    }
                 }
             }
 
@@ -335,6 +401,8 @@ public final class BlockFactsCodec {
             }
         }
 
+        int totalBoxes = boxPool.totalBoxes;
+        int[] boxPoolBits = boxPool.bits;
         long total = MBF1_HEADER_BYTES
             + (long) stateCount * MBF1_FACT_BYTES
             + (long) stateCount * 4L
@@ -343,6 +411,7 @@ public final class BlockFactsCodec {
             + (long) defaultCount * MBF1_DEFAULT_BYTES
             + (long) modCount * MBF1_MOD_MAP_BYTES
             + (long) indexCap * 4L
+            + (long) stateCount * MBF1_SPAN_BYTES
             + totalNameBytes;
         if (total > MBF1_MAX_BYTES) {
             return null;
@@ -360,7 +429,7 @@ public final class BlockFactsCodec {
         Xxh64.putLe32(out, 28, modCount);
         Xxh64.putLe32(out, 32, (int) totalNameBytes);
         Xxh64.putLe32(out, 36, indexCap);
-        Xxh64.putLe32(out, 40, 0);
+        Xxh64.putLe32(out, 40, MBF1_FLAG_HAS_OUTLINES);
         Xxh64.putLe32(out, 44, 0);
 
         int p = MBF1_HEADER_BYTES;
@@ -400,7 +469,14 @@ public final class BlockFactsCodec {
         }
 
         int indexOff = p;
-        int namesOff = indexOff + indexCap * 4;
+        int outlinesOff = indexOff + indexCap * 4;
+        int op = outlinesOff;
+        for (int i = 0; i < stateCount; i++) {
+            Xxh64.putLe32(out, op, outOutlineFirstBox[i]);
+            Xxh64.putLe32(out, op + 4, outOutlineBoxCount[i]);
+            op += MBF1_SPAN_BYTES;
+        }
+        int namesOff = op;
         for (int i = 0; i < stateCount; i++) {
             byte[] nb = nameSlices[i];
             if (nb != null) {

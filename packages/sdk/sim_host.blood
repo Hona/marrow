@@ -1693,6 +1693,10 @@ pub struct SimState {
     pub block_facts: Map<u32, BlockFacts>
     /// Simulated flat collision-box pool (`6` floats per box).
     pub block_boxes: Vec<f32>
+    /// Simulated per-state outline-box `(first_box, box_count)` spans into `block_outline_boxes`.
+    pub block_outline_spans: Map<u32, (u32, u32)>
+    /// Simulated flat outline-box pool (`6` floats per box).
+    pub block_outline_boxes: Vec<f32>
     /// Simulated canonical block-state names keyed by global block-state ID.
     pub block_state_names: Map<u32, str>
     /// Simulated canonical (and default bare `ns:path`) name-to-state-ID lookup table.
@@ -2261,6 +2265,8 @@ pub fn SimState.new() -> SimState {
         dims: move dims
         block_facts: Map.new<u32, BlockFacts>()
         block_boxes: Vec.new<f32>()
+        block_outline_spans: Map.new<u32, (u32, u32)>()
+        block_outline_boxes: Vec.new<f32>()
         block_state_names: Map.new<u32, str>()
         block_state_ids: Map.new<str, u32>()
         mod_block_states: Map.new<u32, u32>()
@@ -2625,7 +2631,196 @@ priv fn sees_sky_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> bool 
     true
 }
 
-priv fn raycast_locked(st: SimState, dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32) -> Option<BlockHit> {
+@budget(max_heap_allocs: 0)
+priv fn sim_intersect_ray_aabb(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    ndx: f64,
+    ndy: f64,
+    ndz: f64,
+    max_t: f64,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+) -> Option<(f64, u8)> {
+    if !std.f64.is_finite(min_x) || !std.f64.is_finite(max_x)
+        || !std.f64.is_finite(min_y) || !std.f64.is_finite(max_y)
+        || !std.f64.is_finite(min_z) || !std.f64.is_finite(max_z)
+        || min_x >= max_x || min_y >= max_y || min_z >= max_z
+    {
+        return .None
+    }
+    let t_near: f64 = -SIM_RAY_INF
+    let t_far: f64 = max_t
+    let face: u8 = prim.FACE_NONE
+
+    if ndx == 0.0f64 {
+        if ox < min_x || ox > max_x { return .None }
+    } else if ndx > 0.0f64 {
+        let tn: f64 = (min_x - ox) / ndx
+        let tf: f64 = (max_x - ox) / ndx
+        if tn > t_near { t_near = tn; face = prim.FACE_WEST }
+        if tf < t_far { t_far = tf }
+    } else {
+        let tn: f64 = (max_x - ox) / ndx
+        let tf: f64 = (min_x - ox) / ndx
+        if tn > t_near { t_near = tn; face = prim.FACE_EAST }
+        if tf < t_far { t_far = tf }
+    }
+
+    if ndy == 0.0f64 {
+        if oy < min_y || oy > max_y { return .None }
+    } else if ndy > 0.0f64 {
+        let tn: f64 = (min_y - oy) / ndy
+        let tf: f64 = (max_y - oy) / ndy
+        if tn > t_near { t_near = tn; face = prim.FACE_DOWN }
+        if tf < t_far { t_far = tf }
+    } else {
+        let tn: f64 = (max_y - oy) / ndy
+        let tf: f64 = (min_y - oy) / ndy
+        if tn > t_near { t_near = tn; face = prim.FACE_UP }
+        if tf < t_far { t_far = tf }
+    }
+
+    if ndz == 0.0f64 {
+        if oz < min_z || oz > max_z { return .None }
+    } else if ndz > 0.0f64 {
+        let tn: f64 = (min_z - oz) / ndz
+        let tf: f64 = (max_z - oz) / ndz
+        if tn > t_near { t_near = tn; face = prim.FACE_NORTH }
+        if tf < t_far { t_far = tf }
+    } else {
+        let tn: f64 = (max_z - oz) / ndz
+        let tf: f64 = (min_z - oz) / ndz
+        if tn > t_near { t_near = tn; face = prim.FACE_SOUTH }
+        if tf < t_far { t_far = tf }
+    }
+
+    if t_near > t_far || t_far < 0.0f64 || t_near > max_t {
+        return .None
+    }
+    if t_near < 0.0f64 {
+        .Some((0.0f64, prim.FACE_NONE))
+    } else {
+        let out_t: f64 = if t_near == 0.0f64 { 0.0f64 } else { t_near }
+        .Some((out_t, face))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_test_box_pool(
+    pool: [f32],
+    first_box: u32,
+    box_count: u32,
+    lox: f64,
+    loy: f64,
+    loz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_t: f64,
+) -> Option<(f64, u8)> {
+    let total: u64 = pool.len() / BLOCK_BOX_FLOATS
+    let fb: u64 = first_box.to_u64()
+    let bc: u64 = box_count.to_u64()
+    if bc == 0u64 || fb > total || bc > total - fb {
+        return .None
+    }
+    let best_found: bool = false
+    let best_t: f64 = SIM_RAY_INF
+    let best_face: u8 = prim.FACE_NONE
+    let i: u64 = 0u64
+    while i < bc {
+        let base: u64 = (fb + i) * BLOCK_BOX_FLOATS
+        if sim_intersect_ray_aabb(
+            lox, loy, loz, dx, dy, dz, max_t,
+            pool[base].to_f64(),
+            pool[base + 1u64].to_f64(),
+            pool[base + 2u64].to_f64(),
+            pool[base + 3u64].to_f64(),
+            pool[base + 4u64].to_f64(),
+            pool[base + 5u64].to_f64(),
+        ) is .Some((ht, hf)) {
+            if !best_found || ht < best_t {
+                best_found = true
+                best_t = ht
+                best_face = hf
+            }
+        }
+        i += 1u64
+    }
+    if best_found { .Some((best_t, best_face)) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_test_voxel_shape(
+    st: SimState,
+    blk: u32,
+    use_outline: bool,
+    hit_fluids: bool,
+    lox: f64,
+    loy: f64,
+    loz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_t: f64,
+    default_t: f64,
+    default_face: u8,
+) -> Option<(f64, u8)> {
+    let .Some(sid) = sim_resolve_block_state_locked(st, blk) else {
+        return .Some((default_t, default_face))
+    }
+    let .Some(facts) = st.block_facts.lookup(sid) else {
+        return .Some((default_t, default_face))
+    }
+    if (facts.flags & BLOCK_KNOWN) == 0u32 {
+        return .Some((default_t, default_face))
+    }
+    let shape_hit: Option<(f64, u8)> = if use_outline {
+        match st.block_outline_spans.lookup(sid) {
+            .Some((ofb, obc)) => sim_test_box_pool(st.block_outline_boxes.view_of(), ofb, obc, lox, loy, loz, dx, dy, dz, max_t),
+            .None => sim_test_box_pool(st.block_boxes.view_of(), facts.first_box, facts.box_count, lox, loy, loz, dx, dy, dz, max_t),
+        }
+    } else {
+        sim_test_box_pool(st.block_boxes.view_of(), facts.first_box, facts.box_count, lox, loy, loz, dx, dy, dz, max_t)
+    }
+    if hit_fluids && (facts.flags & (BLOCK_FLUID_WATER | BLOCK_FLUID_LAVA)) != 0u32 {
+        match shape_hit {
+            .Some((ht, hf)) => if default_t < ht { .Some((default_t, default_face)) } else { .Some((ht, hf)) },
+            .None => .Some((default_t, default_face)),
+        }
+    } else {
+        shape_hit
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_ray_safe_t_delta(step: i32, nd: f64) -> f64 {
+    if step == 0i32 {
+        return SIM_RAY_INF
+    }
+    let td: f64 = std.f64.abs(1.0f64 / nd)
+    if std.f64.is_finite(td) && td < SIM_RAY_INF { td } else { SIM_RAY_INF }
+}
+
+/// Casts a shape-aware 3D DDA ray directly against an already-locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_raycast_shapes_locked(
+    st: SimState,
+    dim: i32,
+    origin: Vec3d,
+    dir: Vec3d,
+    max_dist: f32,
+    flags: u32,
+) -> Option<BlockHit> {
+    if (flags & (~RAYCAST_VALID_MASK)) != 0u32 {
+        return .None
+    }
     if !(max_dist > 0.0f32) || !std.f32.is_finite(max_dist) {
         return .None
     }
@@ -2649,7 +2844,12 @@ priv fn raycast_locked(st: SimState, dim: i32, origin: Vec3d, dir: Vec3d, max_di
     let dx: f64 = dir.x * inv_len
     let dy: f64 = dir.y * inv_len
     let dz: f64 = dir.z * inv_len
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) || !std.f64.is_finite(dz) {
+        return .None
+    }
     let limit: f64 = if max_dist.to_f64() > SIM_MAX_RAYCAST_DIST { SIM_MAX_RAYCAST_DIST } else { max_dist.to_f64() }
+    let use_outline: bool = (flags & RAYCAST_OUTLINE) != 0u32
+    let hit_fluids: bool = (flags & RAYCAST_HIT_FLUIDS) != 0u32
 
     let bx: i32 = std.f64.floor(origin.x).to_i32()
     let by: i32 = std.f64.floor(origin.y).to_i32()
@@ -2657,16 +2857,22 @@ priv fn raycast_locked(st: SimState, dim: i32, origin: Vec3d, dir: Vec3d, max_di
 
     let start_blk: u32 = get_block_locked(st, dim, bx, by, bz)
     if start_blk != 0u32 {
-        return .Some(BlockHit { dim, x: bx, y: by, z: bz, face: prim.FACE_NONE, block_id: start_blk, hit_pos: origin, dist: 0.0f32 })
+        let lox: f64 = origin.x - bx.to_f64()
+        let loy: f64 = origin.y - by.to_f64()
+        let loz: f64 = origin.z - bz.to_f64()
+        if sim_test_voxel_shape(st, start_blk, use_outline, hit_fluids, lox, loy, loz, dx, dy, dz, limit, 0.0f64, prim.FACE_NONE) is .Some((ht, hf)) {
+            let hp: Vec3d = Vec3d { x: origin.x + dx * ht, y: origin.y + dy * ht, z: origin.z + dz * ht }
+            return .Some(BlockHit { dim, x: bx, y: by, z: bz, face: hf, block_id: start_blk, hit_pos: hp, dist: ht.to_f32() })
+        }
     }
 
     let step_x: i32 = if dx > 0.0f64 { 1i32 } else if dx < 0.0f64 { -1i32 } else { 0i32 }
     let step_y: i32 = if dy > 0.0f64 { 1i32 } else if dy < 0.0f64 { -1i32 } else { 0i32 }
     let step_z: i32 = if dz > 0.0f64 { 1i32 } else if dz < 0.0f64 { -1i32 } else { 0i32 }
 
-    let t_delta_x: f64 = if step_x != 0i32 { std.f64.abs(1.0f64 / dx) } else { SIM_RAY_INF }
-    let t_delta_y: f64 = if step_y != 0i32 { std.f64.abs(1.0f64 / dy) } else { SIM_RAY_INF }
-    let t_delta_z: f64 = if step_z != 0i32 { std.f64.abs(1.0f64 / dz) } else { SIM_RAY_INF }
+    let t_delta_x: f64 = sim_ray_safe_t_delta(step_x, dx)
+    let t_delta_y: f64 = sim_ray_safe_t_delta(step_y, dy)
+    let t_delta_z: f64 = sim_ray_safe_t_delta(step_z, dz)
 
     let t_max_x: f64 = if step_x > 0i32 {
         ((bx.to_f64() + 1.0f64) - origin.x) * t_delta_x
@@ -2715,12 +2921,22 @@ priv fn raycast_locked(st: SimState, dim: i32, origin: Vec3d, dir: Vec3d, max_di
         }
         let blk: u32 = get_block_locked(st, dim, bx, by, bz)
         if blk != 0u32 {
-            let hp: Vec3d = Vec3d { x: origin.x + dx * t, y: origin.y + dy * t, z: origin.z + dz * t }
-            return .Some(BlockHit { dim, x: bx, y: by, z: bz, face, block_id: blk, hit_pos: hp, dist: t.to_f32() })
+            let lox: f64 = origin.x - bx.to_f64()
+            let loy: f64 = origin.y - by.to_f64()
+            let loz: f64 = origin.z - bz.to_f64()
+            if sim_test_voxel_shape(st, blk, use_outline, hit_fluids, lox, loy, loz, dx, dy, dz, limit, t, face) is .Some((ht, hf)) {
+                let hp: Vec3d = Vec3d { x: origin.x + dx * ht, y: origin.y + dy * ht, z: origin.z + dz * ht }
+                return .Some(BlockHit { dim, x: bx, y: by, z: bz, face: hf, block_id: blk, hit_pos: hp, dist: ht.to_f32() })
+            }
         }
         steps += 1u32
     }
     .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raycast_locked(st: SimState, dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32) -> Option<BlockHit> {
+    sim_raycast_shapes_locked(st, dim, origin, dir, max_dist, RAYCAST_COLLISION)
 }
 
 priv fn find_port_idx(st: SimState, dim: i32, x: i32, y: i32, z: i32, face: u8) -> Option<u64> {
@@ -3338,6 +3554,7 @@ pub fn sim_register_block_state(
             first_box
             box_count: box_cnt.to_u32()
         })
+        let _old_outline: Option<(u32, u32)> = st.block_outline_spans.remove(state)
         if owned_name.len() > 0u64 {
             st.block_state_names.insert(state, owned_name.clone())
             st.block_state_ids.insert(owned_name.clone(), state)
@@ -3368,9 +3585,46 @@ pub fn sim_set_block_facts(
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         if (facts.flags & BLOCK_KNOWN) == 0u32 {
             let _r: Option<BlockFacts> = st.block_facts.remove(state)
+            let _ro: Option<(u32, u32)> = st.block_outline_spans.remove(state)
         } else {
             st.block_facts.insert(state, facts)
         }
+    })
+}
+
+/// Sets the simulated outline-shape boxes used by `WorldRead.raycast_shapes` with
+/// `RAYCAST_OUTLINE` for global block-state ID `state` on `SimHost`.
+///
+/// `boxes` holds `6 * k` floats (`min_x, min_y, min_z, max_x, max_y, max_z` per box;
+/// trailing floats beyond a multiple of 6 are ignored). Pass an empty slice for a state
+/// with no outline shape. Known states without an explicit outline override reuse their
+/// registered collision boxes. Ignores IDs with bit 30 or 31 set.
+pub fn sim_set_block_outline_boxes(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    state: u32,
+    boxes: [f32],
+) {
+    let box_cnt: u64 = boxes.len() / BLOCK_BOX_FLOATS
+    let box_copy: Vec<f32> = Vec.with_capacity<f32>(box_cnt * BLOCK_BOX_FLOATS)
+    let bi: u64 = 0u64
+    while bi < box_cnt * BLOCK_BOX_FLOATS {
+        box_copy.push(boxes[bi])
+        bi += 1u64
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if (state & 0xC000_0000u32) != 0u32 {
+            return
+        }
+        let first_box: u32 = 0u32
+        if box_cnt > 0u64 {
+            first_box = (st.block_outline_boxes.len() / BLOCK_BOX_FLOATS).to_u32()
+            let i: u64 = 0u64
+            while i < box_copy.len() {
+                st.block_outline_boxes.push(box_copy[i])
+                i += 1u64
+            }
+        }
+        st.block_outline_spans.insert(state, (first_box, box_cnt.to_u32()))
     })
 }
 
@@ -3415,6 +3669,8 @@ pub fn sim_clear_block_registry(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.block_facts = Map.new<u32, BlockFacts>()
         st.block_boxes.clear()
+        st.block_outline_spans = Map.new<u32, (u32, u32)>()
+        st.block_outline_boxes.clear()
         st.block_state_names = Map.new<u32, str>()
         st.block_state_ids = Map.new<str, u32>()
         st.mod_block_states = Map.new<u32, u32>()

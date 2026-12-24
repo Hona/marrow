@@ -402,6 +402,23 @@ pub fn rt_mirror_raycast(
     world_mirror.raycast(wm, dim, ox, oy, oz, dx, dy, dz, max_dist, hit_fluids)
 }
 
+/// Casts an exact shape-aware 3D DDA voxel ray directly against `wm` using `RAYCAST_*` `flags`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mirror_raycast_shapes(
+    wm: world_mirror.WorldMirror,
+    dim: i32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_dist: f64,
+    flags: u32,
+) -> Option<world_mirror.WorldHit> {
+    world_mirror.raycast_shapes(wm, dim, ox, oy, oz, dx, dy, dz, max_dist, flags)
+}
+
 /// Returns `(block_light, sky_light)` at `(dim, x, y, z)` directly from `wm`.
 pub fn rt_mirror_light_at(wm: world_mirror.WorldMirror, dim: i32, x: i32, y: i32, z: i32) -> (u8, u8) {
     let bl: u8 = world_mirror.block_light_at(wm.chunks, dim, x, y, z)

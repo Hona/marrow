@@ -6041,6 +6041,26 @@ priv fn svc_dispatch_world_read(
             provide { RuntimeWorldRead(bh) } { marrow.WorldRead.entity_item_details(eid, hand) }
         }
         svc_reply_item_details(out_ptr, out_cap, det_opt)
+    } else if op == marrow.OP_WR_RAYCAST_SHAPES {
+        if in_bytes.len() != marrow.RAYCAST_SHAPES_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((dim, origin, dir, max_dist, flags)) = marrow.decode_raycast_shapes_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if (flags & (~marrow.RAYCAST_VALID_MASK)) != 0u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let hit: Option<marrow.BlockHit> = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.raycast_shapes(dim, origin, dir, max_dist, flags)
+        }
+        match hit {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some(bhit) => {
+                let out_buf: [u8; 53] = [0u8; 53]
+                out_buf[0u64] = 1u8
+                let _ok: bool = marrow.encode_block_hit(mut out_buf[1u64..53u64], bhit)
+                svc_reply_bytes(out_ptr, out_cap, out_buf)
+            },
+        }
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

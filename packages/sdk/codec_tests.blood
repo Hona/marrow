@@ -172,6 +172,11 @@ test "world, save and data requests keep their byte layout" {
         { src, mut out => decode_raycast_req(src) is .Some(v) && encode_raycast_req(mut out, v.0, v.1, v.2, v.3) },
     )
     check_fixed(
+        "ffffffff 000000000000f8bf 0000000000005040 0000000000000a40 000000000000d03f 000000000000f0bf 000000000000e03f 00008041 03000000",
+        { mut out => encode_raycast_shapes_req(mut out, -1i32, Vec3d { x: -1.5f64, y: 64.0f64, z: 3.25f64 }, Vec3d { x: 0.25f64, y: -1.0f64, z: 0.5f64 }, 16.0f32, RAYCAST_OUTLINE | RAYCAST_HIT_FLUIDS) },
+        { src, mut out => decode_raycast_shapes_req(src) is .Some(v) && encode_raycast_shapes_req(mut out, v.0, v.1, v.2, v.3, v.4) },
+    )
+    check_fixed(
         "ffffffff 01000000 02000000 03000000 04 01 0000 8877665544332211 c0ffffffffffffff",
         { mut out => encode_storage_transfer_req(mut out, StorageTransferReq {
                 dim: -1i32, x: 1i32, y: 2i32, z: 3i32, face: 4u8, simulate: true,
@@ -501,6 +506,7 @@ test "every operation keeps its number" {
         OP_WR_PLAYER_ITEM_DETAILS, OP_WR_PLAYER_ITEM_ENCHANTMENTS, OP_WR_PLAYER_ITEM_TEXT,
         OP_WR_SENSES, OP_WR_WORLD_INFO, OP_WR_SIGN_TEXT,
         OP_WR_ENTITY_UUID, OP_WR_ENTITY_CUSTOM_NAME, OP_WR_ENTITY_ITEM, OP_WR_ENTITY_ITEM_DETAILS,
+        OP_WR_RAYCAST_SHAPES,
     ])
     check_opcodes(abi_vtable.SVC_WORLD_WRITE, [
         OP_WW_SET_BLOCK, OP_WW_FILL_BOX, OP_WW_SPAWN_ENTITY, OP_WW_APPLY_DAMAGE, OP_WW_PLAY_SOUND,

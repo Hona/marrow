@@ -338,7 +338,7 @@ function buildLlmsTxt(): string {
 - Runtime metadata & release list: ${ORIGIN}/registry/v1/runtime.json
 
 ## Public SDK v3 (\`packages/sdk\`, package \`marrow\`)
-16-service capability-split, side-scoped mod SDK v3 (225 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
+16-service capability-split, side-scoped mod SDK v3 (226 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
 1. \`marrow.Core\`: timing, Minecraft version, host capabilities, logging, mod metadata, and deterministic RNG seed queries.
 2. \`marrow.Input\`: keyboard, pointer, buttons, scroll, typed characters, and active modifier keys.
 3. \`marrow.Assets\`: read-only pack assets, localization lookup, and asset existence probes.
@@ -346,7 +346,7 @@ function buildLlmsTxt(): string {
 5. \`marrow.Admin\`: privileged host commands, weather, world time, and server broadcasts.
 6. \`marrow.Ui\`: immediate-mode kit primitives, clipping, layers, tooltips, local screen close, clipboard, chat, connected server address, and composition for Minecraft-native, integer-snapped UIs emitting a semantic UI tree.
 7. \`marrow.Gpu\`: meshes, skeletal bones, particles, VFX, camera overrides, FOV, textures, lines, and volumetric beams.
-8. \`marrow.WorldRead\`: read-only dimension-aware blocks, world info (time, weather, difficulty, height), sign text, chunk load state, raycasts, lighting, biomes, redstone, entities (including UUID, custom name, and held or dropped items), players, and inventory slot reads.
+8. \`marrow.WorldRead\`: read-only dimension-aware blocks, world info (time, weather, difficulty, height), sign text, chunk load state, shape-aware raycasts (\`raycast\`, \`raycast_shapes\`), lighting, biomes, redstone, entities (including UUID, custom name, and held or dropped items), players, and inventory slot reads.
 9. \`marrow.WorldWrite\`: mutating blocks, fills, entities, entity velocity, damage, audio, player inventory, storage transfers, dirty chunk sections, and screens.
 10. \`marrow.Save\`: per-world opaque blob persistence, dirty flags, and string config key/value storage.
 11. \`marrow.Data\`: tag checks, recipe counts, definition IDs, canonical hashes, packed \`.clot\` sections, and registry ID listings.
