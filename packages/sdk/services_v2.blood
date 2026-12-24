@@ -2822,7 +2822,8 @@ pub shareable service WorldWrite {
     /// staging queue (`COMPONENT_INTERN_MAX_PENDING` = `4096`, `COMPONENT_INTERN_MAX_PENDING_BYTES`
     /// = `16 MiB`) rejects the entry, or when unimplemented or denied by capability checks.
     fn component_intern(_meta_id: u32, _payload: [u8]) -> bool
-    /// Adds signed `delta_points` to `player_id`'s total XP (clamped to `>= 0`) and returns the new total.
+    /// Adds signed `delta_points` to `player_id`'s total XP (clamped to `>= 0`) and returns the new total,
+    /// or `-1` on a live world when `player_id` is unknown or the server command ring is unbound or full.
     fn player_add_xp(_player_id: u32, _delta_points: i32) -> i32
     /// Teleports `player_id` to `(dim, pos, yaw, pitch)`; returns `false` for non-finite coords or unknown player.
     fn player_teleport(_player_id: u32, _dim: i32, _pos: Vec3d, _yaw: f32, _pitch: f32) -> bool

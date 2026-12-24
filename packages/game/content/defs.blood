@@ -192,6 +192,12 @@ pub const ITEM_FIREPROOF: u32 = 1u32 << 0u32
 pub const ITEM_GLINT: u32 = 1u32 << 1u32
 /// `ItemDef.flags`: stacks merge when metadata/components match.
 pub const ITEM_STACKABLE_META: u32 = 1u32 << 2u32
+/// Item flag: client-side `useOn` returns `CONSUME` (still sending the server packet) so `use()` and offhand items do not fall through.
+pub const ITEM_CONSUME_USE_ON_CLIENT: u32 = 1u32 << 3u32
+/// Item flag: client-side in-air `use` returns `CONSUME` (still sending the server packet) so offhand items do not fall through.
+pub const ITEM_CONSUME_USE_CLIENT: u32 = 1u32 << 4u32
+/// Item flag: `MarrowBlockItem.useOn` dispatches `HOOK_ITEM_ACTION` before placement on all blocks (not only Marrow blocks).
+pub const ITEM_USE_ON_HOOK: u32 = 1u32 << 5u32
 
 // ---------------------------------------------------------------------------
 // Chemical, entity, effect, damage, dimension, keybind, advancement constants

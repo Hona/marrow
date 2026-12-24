@@ -2421,7 +2421,7 @@ public final class Mc264HooksTest {
             for (java.lang.classfile.MethodModel mm : bim.methods()) {
                 names.add(mm.methodName().stringValue());
             }
-            check(names.contains("place") && names.contains("consumePendingClickedFace"),
+            check(names.contains("place") && names.contains("useOn") && names.contains("consumePendingClickedFace"),
                 "MarrowBlockItem captures clicked face in place()");
         }
 
@@ -5922,6 +5922,14 @@ public final class Mc264HooksTest {
                             }
                         }
                         check(hasCatchAll, "patched 26.4.1 destroyBlock installs catch-all FINALLY handler");
+                        Set<String> uioInv = methodInvokes(patched, "useItemOn",
+                            "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;");
+                        check(uioInv.contains(Mc264Hooks.ADAPTER + ".onBeforeUseItemOn"),
+                            "patched 26.4.1 ServerPlayerGameMode.useItemOn calls onBeforeUseItemOn");
+                        Set<String> uiInv = methodInvokes(patched, "useItem",
+                            "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;");
+                        check(uiInv.contains(Mc264Hooks.ADAPTER + ".onBeforeUseItem"),
+                            "patched 26.4.1 ServerPlayerGameMode.useItem calls onBeforeUseItem");
                     } else if (Mc264Hooks.CLS_SERVER.equals(internal)) {
                         ClassModel sm = ClassFile.of().parse(patched);
                         int iBefore = -1, iSave = -1, iStop = -1, stopCalls = 0;

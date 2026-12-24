@@ -116,6 +116,12 @@ public final class ItemDef88 {
     public static final int ITEM_FIREPROOF = 1 << 0;
     public static final int ITEM_GLINT = 1 << 1;
     public static final int ITEM_STACKABLE_META = 1 << 2;
+    /** Client-side {@code useOn} returns {@code CONSUME} to stop {@code use()} and offhand fallthrough while still sending the packet. */
+    public static final int ITEM_CONSUME_USE_ON_CLIENT = 1 << 3;
+    /** Client-side in-air {@code use} returns {@code CONSUME} to stop offhand fallthrough while still sending the packet. */
+    public static final int ITEM_CONSUME_USE_CLIENT = 1 << 4;
+    /** {@code MarrowBlockItem.useOn} dispatches {@code HOOK_ITEM_ACTION} before placement on all blocks, not only Marrow blocks. */
+    public static final int ITEM_USE_ON_HOOK = 1 << 5;
 
     private static final int MAX_ITEMS = 1_000_000;
 

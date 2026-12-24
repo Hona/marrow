@@ -536,7 +536,13 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
             ItemStack.EMPTY,
             flags
         );
-        return (rc & INTERACT_CANCEL_MASK) != 0 ? InteractionResult.SUCCESS : InteractionResult.PASS;
+        if ((rc & INTERACT_CANCEL_MASK) != 0) {
+            if (!level.isClientSide() && player != null) {
+                runtime.recordSuppressedOffhandUse(player.getId(), level.getGameTime());
+            }
+            return level.isClientSide() ? InteractionResult.SUCCESS : InteractionResult.SUCCESS_SERVER;
+        }
+        return InteractionResult.PASS;
     }
 
     @Override
@@ -572,10 +578,14 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
             flags
         );
         if ((rc & INTERACT_CANCEL_MASK) != 0) {
-            if (!level.isClientSide() && player != null && stack.getItem() instanceof MarrowItem) {
-                runtime.recordHandledItemUseOn(player.getId(), handOrdinal, level.getGameTime());
+            if (!level.isClientSide() && player != null) {
+                long gt = level.getGameTime();
+                runtime.recordHandledItemUseOn(player.getId(), handOrdinal, gt);
+                if (hand == InteractionHand.MAIN_HAND) {
+                    runtime.recordSuppressedOffhandUse(player.getId(), gt);
+                }
             }
-            return InteractionResult.SUCCESS;
+            return level.isClientSide() ? InteractionResult.SUCCESS : InteractionResult.SUCCESS_SERVER;
         }
         return InteractionResult.PASS;
     }

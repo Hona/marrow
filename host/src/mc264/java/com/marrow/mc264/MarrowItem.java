@@ -1,6 +1,7 @@
 package com.marrow.mc264;
 
 import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.Xxh64;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -18,18 +19,29 @@ import net.minecraft.world.level.block.state.BlockState;
 /** Typed Minecraft {@code 26.4.1} item subclass backing a Marrow-registered item definition. */
 public class MarrowItem extends Item {
     private final int defId;
+    private final int itemFlags;
     private final HostCoreRuntime runtime;
     private long cachedItemHash;
 
     public MarrowItem(int defId, Item.Properties properties, HostCoreRuntime runtime) {
+        this(defId, 0, properties, runtime);
+    }
+
+    public MarrowItem(int defId, int itemFlags, Item.Properties properties, HostCoreRuntime runtime) {
         super(properties);
         this.defId = defId;
+        this.itemFlags = itemFlags;
         this.runtime = runtime;
     }
 
     /** Zero-based Marrow content definition ID. */
     public int defId() {
         return defId;
+    }
+
+    /** {@code MCNT} {@link ItemDef88#flags} bitmask declared by this item. */
+    public int itemFlags() {
+        return itemFlags;
     }
 
     private long itemHash() {
@@ -51,7 +63,12 @@ public class MarrowItem extends Item {
         }
         Level level = ctx.getLevel();
         if (level.isClientSide()) {
-            return InteractionResult.PASS;
+            // CONSUME is InteractionResult.Success(SwingSource.NONE): MultiPlayerGameMode.useItemOn
+            // still transmits ServerboundUseItemOnPacket, while Minecraft.startUseItem stops before
+            // swinging prematurely, calling useItem(MAIN_HAND), or falling through to OFF_HAND.
+            return (itemFlags & ItemDef88.ITEM_CONSUME_USE_ON_CLIENT) != 0
+                ? InteractionResult.CONSUME
+                : InteractionResult.PASS;
         }
         Player player = ctx.getPlayer();
         BlockPos pos = ctx.getClickedPos();
@@ -76,18 +93,31 @@ public class MarrowItem extends Item {
             blockHash
         );
         if (handled && player != null) {
-            runtime.recordHandledItemUseOn(player.getId(), handOrdinal, level.getGameTime());
+            long gt = level.getGameTime();
+            runtime.recordHandledItemUseOn(player.getId(), handOrdinal, gt);
+            if (ctx.getHand() == InteractionHand.MAIN_HAND) {
+                runtime.recordSuppressedOffhandUse(player.getId(), gt);
+            }
         }
-        return handled ? InteractionResult.SUCCESS : InteractionResult.PASS;
+        return handled ? InteractionResult.SUCCESS_SERVER : InteractionResult.PASS;
     }
 
     @Override
     public InteractionResult use(Level level, Player player, InteractionHand hand) {
-        if (runtime == null || level.isClientSide()) {
+        if (runtime == null) {
+            return super.use(level, player, hand);
+        }
+        if (level.isClientSide()) {
+            if ((itemFlags & ItemDef88.ITEM_CONSUME_USE_CLIENT) != 0) {
+                return InteractionResult.CONSUME;
+            }
             return super.use(level, player, hand);
         }
         if (player != null && runtime.consumeHandledItemUseOn(player.getId(), hand.ordinal(), level.getGameTime())) {
             return InteractionResult.PASS;
+        }
+        if (player == null) {
+            return super.use(level, null, hand);
         }
         BlockPos pos = player.blockPosition();
         ItemStack stack = player.getItemInHand(hand);
@@ -105,6 +135,12 @@ public class MarrowItem extends Item {
             true,
             player.isCreative()
         );
-        return handled ? InteractionResult.SUCCESS : super.use(level, player, hand);
+        if (handled) {
+            if (hand == InteractionHand.MAIN_HAND) {
+                runtime.recordSuppressedOffhandUse(player.getId(), level.getGameTime());
+            }
+            return InteractionResult.SUCCESS_SERVER;
+        }
+        return super.use(level, player, hand);
     }
 }

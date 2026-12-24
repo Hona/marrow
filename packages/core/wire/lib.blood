@@ -318,6 +318,9 @@ pub const SOUND_STOP: u16 = 1u16 << 2u16
 /// `CmdHeader.flags` bit for `CMD_SOUND`: play as a non-positional 2D UI sound.
 pub const SOUND_UI_2D: u16 = 1u16 << 3u16
 
+/// `CmdHeader.flags` bit for `CMD_SOUND` / `CMD_SERVER_SOUND`: route through `SoundSource.PLAYERS` instead of `BLOCKS`.
+pub const SOUND_SRC_PLAYERS: u16 = 1u16 << 4u16
+
 /// Exact byte size of one `CMD_SYNTH_MOUSE` (`opcode = 36`) payload.
 pub const CMD_SYNTH_MOUSE_BYTES: u64 = 16u64
 
@@ -433,6 +436,16 @@ pub const SYNTH_KEY_ACTION_DOWN: u8 = 1u8
 pub const SYNTH_KEY_ACTION_REPEAT: u8 = 2u8
 /// Bitmask covering valid GLFW modifier bits (`shift=1, ctrl=2, alt=4, super=8`) in `CMD_SYNTH_KEY.mods`.
 pub const SYNTH_KEY_MODS_MASK: u8 = 0x0Fu8
+
+/// Exact byte size of one `CMD_PLAYER_XP` (`opcode = 43`) payload: `player_id:u32@0, delta:i32@4, mode:u32@8`.
+pub const CMD_PLAYER_XP_BYTES: u64 = 12u64
+/// `CMD_PLAYER_XP` mode `0`: add signed raw experience points (`ServerPlayer.giveExperiencePoints`).
+pub const PLAYER_XP_MODE_POINTS: u32 = 0u32
+/// `CMD_PLAYER_XP` mode `1`: add signed experience levels (`ServerPlayer.giveExperienceLevels`).
+pub const PLAYER_XP_MODE_LEVELS: u32 = 1u32
+
+/// Exact byte size of one `CMD_SERVER_SOUND` (`opcode = 44`) payload: `sound_hash:u64@0, dim:i32@8, reserved:u32@12, pos:[f32;3]@16, vol_q8:u16@28, pitch_q8:u16@30`.
+pub const CMD_SERVER_SOUND_BYTES: u64 = 32u64
 
 /// Number of dense `stage_programs` slots in `ShaderStateWire` (matches `ShaderGbufferBridge.STAGE_TABLE_SIZE`).
 pub const SHADER_STATE_STAGE_COUNT: u64 = 27u64
@@ -1553,6 +1566,14 @@ pub const CMD_ACT: u16 = 41u16
 /// Command opcode: synthesize a vanilla host keyboard event (`16 B` payload, client-only).
 /// Additive constant using opcode `42` (first free after `CMD_ACT = 41`); preserves `ABI_SCHEMA_HASH`.
 pub const CMD_SYNTH_KEY: u16 = 42u16
+
+/// Command opcode: add signed experience points or levels to a server player (`12 B` payload, server-only).
+/// Additive constant using opcode `43` (first free after `CMD_SYNTH_KEY = 42`); preserves `ABI_SCHEMA_HASH`.
+pub const CMD_PLAYER_XP: u16 = 43u16
+
+/// Command opcode: broadcast a one-shot positional sound in `dim` via `ServerLevel.playSound` (`32 B` payload, server-only).
+/// Additive constant using opcode `44` (first free after `CMD_PLAYER_XP = 43`); preserves `ABI_SCHEMA_HASH`.
+pub const CMD_SERVER_SOUND: u16 = 44u16
 
 /// Internal wrap-pad sentinel indicating remaining tail bytes are skipped to offset `0`.
 pub const CMD_WRAP: u16 = 0xFFFFu16

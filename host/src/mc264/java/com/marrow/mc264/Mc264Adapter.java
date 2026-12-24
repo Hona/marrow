@@ -141,6 +141,7 @@ import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.server.permissions.Permissions;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.damagesource.DamageType;
 import net.minecraft.world.effect.MobEffect;
@@ -396,8 +397,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile Map<Long, Item> itemByHash;
     private volatile Map<Integer, Item> itemById28;
     private volatile int itemIndexRegistrySize = -1;
-    private Map<Long, SoundEvent> soundByHash;
-    private int soundIndexRegistrySize = -1;
+    private volatile Map<Long, SoundEvent> soundByHash;
+    private volatile int soundIndexRegistrySize = -1;
     private Map<Integer, ParticleType<?>> particleByHash32;
     private int particleIndexRegistrySize = -1;
     private final HashMap<Long, SoundInstance> activeSoundVoices = new HashMap<>();
@@ -926,6 +927,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         lastTagsServer = null;
         lastTagsClientLevel = null;
         lastToolsServer = null;
+        lastServerResourceManager = null;
         lastToolsClientLevel = null;
         resetClientBlockAcksAndPublish(null);
         clientBlockAcks.resetAll();
@@ -2814,7 +2816,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 for (ServerPlayer sp : srv.getPlayerList().getPlayers()) {
                     if (playerId == 0 || sp.getId() == playerId) {
-                        yield sp.teleportTo(dst, x, y, z, java.util.Set.of(), yaw, pitch, false);
+                        boolean ok = sp.teleportTo(dst, x, y, z, java.util.Set.of(), yaw, pitch, false);
+                        if (ok) {
+                            sp.resetFallDistance();
+                        }
+                        yield ok;
                     }
                 }
                 yield false;
@@ -2838,6 +2844,36 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 yield false;
             }
             case HostAbi.CMD_ACT -> acts.accept(srv, flags, payload, offset, length);
+            case HostAbi.CMD_PLAYER_XP -> {
+                if (length != HostAbi.CMD_PLAYER_XP_BYTES) {
+                    runtime.diagnostics().warn("CMD_PLAYER_XP_BAD", "Dropped malformed CMD_PLAYER_XP len=" + length);
+                    yield false;
+                }
+                int playerId = le32(payload, offset);
+                int delta = le32(payload, offset + 4);
+                int mode = le32(payload, offset + 8);
+                if (mode != HostAbi.PLAYER_XP_MODE_POINTS && mode != HostAbi.PLAYER_XP_MODE_LEVELS) {
+                    runtime.diagnostics().warn("CMD_PLAYER_XP_BAD", "Dropped CMD_PLAYER_XP with unknown mode=" + mode);
+                    yield false;
+                }
+                for (ServerPlayer sp : srv.getPlayerList().getPlayers()) {
+                    if (playerId == 0 || sp.getId() == playerId) {
+                        if (mode == HostAbi.PLAYER_XP_MODE_POINTS) {
+                            // Guard vanilla Player.giveExperiencePoints 32-bit totalExperience + delta overflow.
+                            int safeDelta = delta;
+                            if (safeDelta > 0 && sp.totalExperience > 0 && sp.totalExperience > Integer.MAX_VALUE - safeDelta) {
+                                safeDelta = Integer.MAX_VALUE - sp.totalExperience;
+                            }
+                            sp.giveExperiencePoints(safeDelta);
+                        } else {
+                            sp.giveExperienceLevels(delta);
+                        }
+                        yield true;
+                    }
+                }
+                yield false;
+            }
+            case HostAbi.CMD_SERVER_SOUND -> handleServerSoundCommand(flags, payload, offset, length);
             case HostAbi.CMD_CHUNK_FORCE -> {
                 if (length < HostAbi.CMD_CHUNK_FORCE_BYTES) {
                     yield false;
@@ -4488,7 +4524,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return null;
         }
         int size = BuiltInRegistries.SOUND_EVENT.size();
-        if (soundByHash == null || soundIndexRegistrySize != size) {
+        Map<Long, SoundEvent> map = this.soundByHash;
+        if (map == null || soundIndexRegistrySize != size) {
             HashMap<Long, SoundEvent> built = new HashMap<>(Math.max(64, size * 2));
             for (SoundEvent ev : BuiltInRegistries.SOUND_EVENT) {
                 Identifier key = BuiltInRegistries.SOUND_EVENT.getKey(ev);
@@ -4498,8 +4535,49 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             this.soundByHash = built;
             this.soundIndexRegistrySize = size;
+            map = built;
         }
-        return soundByHash.get(soundHash);
+        return map.get(soundHash);
+    }
+
+    private boolean handleServerSoundCommand(int flags, byte[] payload, int offset, int length) {
+        if (payload == null || length != HostAbi.CMD_SERVER_SOUND_BYTES
+            || offset < 0 || offset > payload.length - length) {
+            runtime.diagnostics().warn("CMD_SOUND_BAD", "Dropped malformed CMD_SERVER_SOUND len=" + length);
+            return false;
+        }
+        long soundHash = le64(payload, offset);
+        int dim = le32(payload, offset + 8);
+        int reserved = le32(payload, offset + 12);
+        if (reserved != 0) {
+            runtime.diagnostics().warn("CMD_SOUND_BAD", "Dropped CMD_SERVER_SOUND with non-zero reserved=" + reserved);
+            return false;
+        }
+        float x = Float.intBitsToFloat(le32(payload, offset + 16));
+        float y = Float.intBitsToFloat(le32(payload, offset + 20));
+        float z = Float.intBitsToFloat(le32(payload, offset + 24));
+        float volume = le16(payload, offset + 28) / 256.0f;
+        float pitch = le16(payload, offset + 30) / 256.0f;
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
+            runtime.diagnostics().warn("CMD_SOUND_BAD", "Dropped CMD_SERVER_SOUND with non-finite position");
+            return false;
+        }
+        ServerLevel lvl = levelForDim(dim);
+        if (lvl == null) {
+            runtime.diagnostics().warn("CMD_SOUND_NO_LEVEL", "CMD_SERVER_SOUND skipped: unknown dim=" + dim);
+            return false;
+        }
+        SoundEvent event = resolveSoundByHash(soundHash);
+        if (event == null) {
+            runtime.diagnostics().warn(
+                "CMD_SOUND_UNKNOWN",
+                "CMD_SERVER_SOUND unknown soundHash=0x" + Long.toHexString(soundHash)
+            );
+            return false;
+        }
+        SoundSource source = (flags & HostAbi.SOUND_SRC_PLAYERS) != 0 ? SoundSource.PLAYERS : SoundSource.BLOCKS;
+        lvl.playSound(null, x, y, z, event, source, volume, pitch);
+        return true;
     }
 
     private void handleSoundCommand(int flags, byte[] payload, int offset, int length) {
@@ -4565,7 +4643,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         boolean ui2d = (flags & HostAbi.SOUND_UI_2D) != 0;
-        SoundSource source = ui2d ? SoundSource.UI : SoundSource.BLOCKS;
+        SoundSource source = ui2d
+            ? SoundSource.UI
+            : ((flags & HostAbi.SOUND_SRC_PLAYERS) != 0 ? SoundSource.PLAYERS : SoundSource.BLOCKS);
         SoundInstance.Attenuation atten = ui2d ? SoundInstance.Attenuation.NONE : SoundInstance.Attenuation.LINEAR;
         // Held as Object so that verifying this method on a dedicated server does not load SoundInstance.
         Object voice;
@@ -4945,8 +5025,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     /** Registers a typed {@link MarrowItem}. */
     public MarrowItem registerItem(int defId, String id, Item.Properties props) {
+        return registerItem(defId, 0, id, props);
+    }
+
+    /** Registers a typed {@link MarrowItem} with its {@code MCNT} {@link ItemDef88#flags}. */
+    public MarrowItem registerItem(int defId, int itemFlags, String id, Item.Properties props) {
         ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, Identifier.parse(id));
-        MarrowItem item = new MarrowItem(defId, props.setId(key), runtime);
+        MarrowItem item = new MarrowItem(defId, itemFlags, props.setId(key), runtime);
         MarrowItem reg = Registry.register(BuiltInRegistries.ITEM, key, item);
         registeredItemsByDefId.put(defId, reg);
         return reg;
@@ -4954,8 +5039,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     /** Registers a typed {@link MarrowBlockItem} paired with an already-registered {@link Block}. */
     public MarrowBlockItem registerBlockItem(int defId, String id, Block block, Item.Properties props) {
+        return registerBlockItem(defId, 0, id, block, props);
+    }
+
+    /** Registers a typed {@link MarrowBlockItem} with its {@code MCNT} {@link ItemDef88#flags}. */
+    public MarrowBlockItem registerBlockItem(int defId, int itemFlags, String id, Block block, Item.Properties props) {
         ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, Identifier.parse(id));
-        MarrowBlockItem item = new MarrowBlockItem(defId, block, props.setId(key).useBlockDescriptionPrefix());
+        MarrowBlockItem item = new MarrowBlockItem(defId, itemFlags, block, props.setId(key).useBlockDescriptionPrefix(), runtime);
         MarrowBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, item);
         reg.registerBlocks(Item.BY_BLOCK, reg);
         registeredItemsByDefId.put(defId, reg);
@@ -5113,9 +5203,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 registeredItemsByDefId.put(it.defId, reg);
                 regItem = reg;
             } else if (paired != null) {
-                regItem = registerBlockItem(it.defId, it.id, paired, props);
+                regItem = registerBlockItem(it.defId, it.flags, it.id, paired, props);
             } else {
-                regItem = registerItem(it.defId, it.id, props);
+                regItem = registerItem(it.defId, it.flags, it.id, props);
             }
             itemsByDefId.put(it.defId, regItem);
             registeredModItems.add(new RegisteredModItem(it, regItem));
@@ -9158,6 +9248,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile boolean publishedDynamicHasRegion;
     private volatile boolean dynamicRegistryIdsDirty;
     private Object lastDynamicRecipesManager;
+    private Object lastServerResourceManager;
 
     private void resetDynamicRegistryIdsLocal() {
         synchronized (registryIdsPublishLock) {
@@ -9533,8 +9624,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.publishServerDefaultLocaleIfNeeded();
             if (srv != null) {
                 Object rm = srv.getRecipeManager();
-                if (rm != ad.lastDynamicRecipesManager) {
+                Object resMgr = srv.getResourceManager();
+                if (rm != ad.lastDynamicRecipesManager || resMgr != ad.lastServerResourceManager) {
+                    if (ad.lastServerResourceManager != null) {
+                        // Datapack /reload swapped ReloadableResources and rebound static registry tags.
+                        ad.lastTagsServer = null;
+                        ad.lastToolsServer = null;
+                        ad.lastRecipesManager = null;
+                    }
                     ad.lastDynamicRecipesManager = rm;
+                    ad.lastServerResourceManager = resMgr;
                     ad.dynamicRegistryIdsDirty = true;
                 }
                 ad.publishDynamicRegistryIdsIfNeeded(srv.registryAccess(), true);
@@ -9705,6 +9804,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.lastTagsServer = null;
             ad.lastToolsServer = null;
             ad.lastRecipesManager = null;
+            ad.lastServerResourceManager = null;
             ad.clearDynamicRegistryIds();
             ad.damageTypeByHash = null;
             ad.server = null;
@@ -10408,6 +10508,122 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.pushPlayerEvent(HostAbi.EV_PLAYER_JOIN, player);
         ad.runtime.dispatchIfActive(HostAbi.HOOK_PLAYER_JOIN);
+    }
+
+    static void resendInteractState(ServerPlayer player, ServerLevel level, BlockPos pos, Direction face) {
+        if (player == null || level == null || pos == null) {
+            return;
+        }
+        if (player.connection != null) {
+            player.connection.send(new ClientboundBlockUpdatePacket(pos, level.getBlockState(pos)));
+            if (face != null) {
+                BlockPos adj = pos.relative(face);
+                player.connection.send(new ClientboundBlockUpdatePacket(adj, level.getBlockState(adj)));
+            }
+        }
+        if (player.inventoryMenu != null) {
+            player.inventoryMenu.sendAllDataToRemote();
+        }
+    }
+
+    /**
+     * Head override hook on {@code ServerPlayerGameMode.useItemOn}: suppresses same-tick
+     * client-predicted offhand fallthrough after a handled main-hand interaction, and fires
+     * {@link HostAbi#HOOK_BLOCK_INTERACT} for vanilla (non-{@code MarrowBlockRef}) blocks.
+     * Returns {@code null} to let vanilla {@code useItemOn} proceed.
+     */
+    public static InteractionResult onBeforeUseItemOn(
+        ServerPlayer player,
+        Level level,
+        ItemStack stack,
+        InteractionHand hand,
+        BlockHitResult hit,
+        GameType gameType
+    ) {
+        Mc264Adapter ad = active;
+        if (ad == null || player == null || !(level instanceof ServerLevel sl) || hand == null || hit == null) {
+            return null;
+        }
+        BlockPos pos = hit.getBlockPos();
+        Direction face = hit.getDirection();
+        long gameTime = sl.getGameTime();
+        if (hand == InteractionHand.OFF_HAND
+            && ad.runtime.consumeSuppressedOffhandUseOn(player.getId(), gameTime)) {
+            resendInteractState(player, sl, pos, face);
+            return InteractionResult.PASS;
+        }
+        if ((ad.runtime.activeHooksMask() & HostAbi.HOOK_BLOCK_INTERACT) == 0L) {
+            return null;
+        }
+        if (gameType == GameType.SPECTATOR) {
+            return null;
+        }
+        BlockState state = sl.getBlockState(pos);
+        Block block = state.getBlock();
+        if (!block.isEnabled(sl.enabledFeatures())) {
+            return null;
+        }
+        if (block instanceof MarrowBlockBases.MarrowBlockRef) {
+            return null;
+        }
+        if (ad.runtime.isEntityMirrorActive()) {
+            ad.streamJoinedPlayer(player);
+        }
+        Identifier blockId = BuiltInRegistries.BLOCK.getKey(block);
+        long blockHash = blockId != null ? Xxh64.hash(blockId.toString()) : 0L;
+        int flags = player.isCreative() ? WorldEventGate.EV_FLAG_CREATIVE : 0;
+        boolean sneaking = player.isCrouching() || player.isShiftKeyDown();
+        int handOrdinal = hand.ordinal();
+        int rc = ad.runtime.onBlockEvent(
+            false,
+            false,
+            HostAbi.EV_BLOCK_INTERACT,
+            player.getId(),
+            dimensionId(sl),
+            pos.getX(), pos.getY(), pos.getZ(),
+            face != null ? face.get3DDataValue() : 0,
+            state,
+            handOrdinal,
+            sneaking,
+            stack != null ? stack : ItemStack.EMPTY,
+            flags,
+            blockHash
+        );
+        if ((rc & MarrowBlock.INTERACT_CANCEL_MASK) != 0) {
+            ad.runtime.recordHandledItemUseOn(player.getId(), handOrdinal, gameTime);
+            if (hand == InteractionHand.MAIN_HAND) {
+                ad.runtime.recordSuppressedOffhandUse(player.getId(), gameTime);
+            }
+            resendInteractState(player, sl, pos, face);
+            return InteractionResult.SUCCESS_SERVER;
+        }
+        return null;
+    }
+
+    /**
+     * Head override hook on {@code ServerPlayerGameMode.useItem}: suppresses back-to-back
+     * client-predicted {@code ServerboundUseItemPacket} fallthrough immediately after a
+     * server-handled block {@code useItemOn} or main-hand {@code MarrowItem} use.
+     */
+    public static InteractionResult onBeforeUseItem(
+        ServerPlayer player,
+        Level level,
+        ItemStack stack,
+        InteractionHand hand
+    ) {
+        Mc264Adapter ad = active;
+        if (ad == null || player == null || !(level instanceof ServerLevel sl) || hand == null) {
+            return null;
+        }
+        long gameTime = sl.getGameTime();
+        if (hand == InteractionHand.OFF_HAND
+            && ad.runtime.consumeSuppressedOffhandUseItem(player.getId(), gameTime)) {
+            return InteractionResult.PASS;
+        }
+        if (ad.runtime.consumeHandledItemUseOn(player.getId(), hand.ordinal(), gameTime)) {
+            return InteractionResult.PASS;
+        }
+        return null;
     }
 
     /**
