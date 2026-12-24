@@ -1135,6 +1135,42 @@ priv fn bmod_call_stack_handle_list(ctx: VtableCallCtx, svc_id: u32, op: u32, mu
     bmod_decode_stack_handle_list_slice(resp.view_of()[0u64..n], max_out, mut out)
 }
 
+priv fn bmod_decode_menu_offer_list_slice(src: [u8], max_out: u64, mut out: [MenuOffer]) -> u32 {
+    let .Some(raw_count) = decode_u32_resp(src) else { return 0u32 }
+    let count: u64 = raw_count.to_u64()
+    let lim: u64 = if max_out < out.len() { max_out } else { out.len() }
+    let avail: u64 = if src.len() >= 4u64 { (src.len() - 4u64) / MENU_OFFER_WIRE_BYTES } else { 0u64 }
+    let n: u64 = if count < lim { count } else { lim }
+    let m: u64 = if n < avail { n } else { avail }
+    let i: u64 = 0u64
+    while i < m {
+        let off: u64 = 4u64 + i * MENU_OFFER_WIRE_BYTES
+        out[i] = decode_menu_offer(src[off..(off + MENU_OFFER_WIRE_BYTES)]) ?? menu_offer_empty()
+        i += 1u64
+    }
+    m.to_u32()
+}
+
+priv fn bmod_call_menu_offer_list(ctx: VtableCallCtx, svc_id: u32, op: u32, mut out: [MenuOffer]) -> u32 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, svc_id) || out.len() == 0u64 {
+        return 0u32
+    }
+    let max_out: u64 = bmod_clamp_items(out.len(), 4u64, MENU_OFFER_WIRE_BYTES)
+    let req: [u8; 4] = [0u8; 4]
+    if !encode_u32_resp(mut req, max_out.to_u32()) {
+        return 0u32
+    }
+    if max_out <= 16u64 {
+        let resp: [u8; 1668] = [0u8; 1668]
+        let need: u64 = 4u64 + max_out * MENU_OFFER_WIRE_BYTES
+        let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp[0u64..need]) else { return 0u32 }
+        return bmod_decode_menu_offer_list_slice(resp[0u64..n], max_out, mut out)
+    }
+    let resp: Vec<u8> = Vec.filled<u8>(4u64 + max_out * MENU_OFFER_WIRE_BYTES, 0u8)
+    let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp.view_of_mut()) else { return 0u32 }
+    bmod_decode_menu_offer_list_slice(resp.view_of()[0u64..n], max_out, mut out)
+}
+
 // Poisons the 12-byte `(total: i64, copied: u32)` reply header with `0xFF` bytes before invoking
 // `VtableInvoker` so a truncated status-only (`SVC_ERR_OK = 0`) reply cannot leave a zero-filled
 // `copied = 0` that mimics a confirmed-absent `(-1, 0)` or empty `(0, 0)` header. Reliable payload
@@ -2125,14 +2161,14 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
             return .None
         }
-        let out: [u8; 29] = [0u8; 29]
+        let out: [u8; 33] = [0u8; 33]
         let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_MENU_INFO, "", mut out) else {
             return .None
         }
-        if n < 29u64 || out[0u64] != 1u8 {
+        if n < 33u64 || out[0u64] != 1u8 {
             return .None
         }
-        decode_menu_info(out[1u64..29u64])
+        decode_menu_info(out[1u64..33u64])
     }
     fn menu_slots(mut out: [StackHandle]) -> u32 {
         bmod_call_stack_handle_list(ctx, abi_vtable.SVC_UI, OP_UI_MENU_SLOTS, mut out)
@@ -2145,6 +2181,9 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
     }
     fn menu_data(mut out: [i32]) -> u32 {
         bmod_call_i32_list(ctx, abi_vtable.SVC_UI, OP_UI_MENU_DATA, mut out)
+    }
+    fn menu_offers(mut out: [MenuOffer]) -> u32 {
+        bmod_call_menu_offer_list(ctx, abi_vtable.SVC_UI, OP_UI_MENU_OFFERS, mut out)
     }
 }
 
@@ -3346,5 +3385,14 @@ pub layer BmodMenuWriteLayer(ctx: VtableCallCtx): MenuWrite needs { VtableInvoke
         wire.put_u32_le(mut req, 4u64, recipe_id)
         wire.put_u32_le(mut req, 8u64, if use_max_items { 1u32 } else { 0u32 })
         bmod_call_bool(ctx, abi_vtable.SVC_MENU_WRITE, OP_MW_MENU_PLACE_RECIPE, req)
+    }
+    fn menu_select_trade(container_id: i32, offer_index: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_MENU_WRITE) {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_i32_le(mut req, 0u64, container_id)
+        wire.put_u32_le(mut req, 4u64, offer_index)
+        bmod_call_bool(ctx, abi_vtable.SVC_MENU_WRITE, OP_MW_MENU_SELECT_TRADE, req)
     }
 }

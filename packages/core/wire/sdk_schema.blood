@@ -49,10 +49,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (13 services, 167 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (13 services, 169 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(13u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(167u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(169u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 17u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK" })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT" })
@@ -98,7 +98,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 2u32, name: "OP_ADMIN_SET_WEATHER" })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 3u32, name: "OP_ADMIN_SET_TIME" })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 4u32, name: "OP_ADMIN_BROADCAST" })
-    svcs.push(SdkServiceSpec { id: 5u32, name: "Ui", side: .Client, cap_bit: 1u64 << 5u64, op_count: 42u32 })
+    svcs.push(SdkServiceSpec { id: 5u32, name: "Ui", side: .Client, cap_bit: 1u64 << 5u64, op_count: 43u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 1u32, name: "OP_UI_VIEWPORT" })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 2u32, name: "OP_UI_TOKENS" })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 3u32, name: "OP_UI_MEASURE_TEXT" })
@@ -141,6 +141,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 40u32, name: "OP_UI_MENU_SLOTS" })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 41u32, name: "OP_UI_MENU_CARRIED" })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 42u32, name: "OP_UI_MENU_DATA" })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 43u32, name: "OP_UI_MENU_OFFERS" })
     svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 24u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 1u32, name: "OP_GPU_MESH_REGISTER" })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 2u32, name: "OP_GPU_MESH_DRAW_INSTANCED" })
@@ -229,10 +230,11 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 1u32, name: "OP_INPUT_WRITE_ACTION_SET_HELD" })
     ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 2u32, name: "OP_INPUT_WRITE_ACTION_CLICK" })
     ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 3u32, name: "OP_INPUT_WRITE_TURN_VIEW" })
-    svcs.push(SdkServiceSpec { id: 12u32, name: "MenuWrite", side: .Client, cap_bit: 1u64 << 12u64, op_count: 3u32 })
+    svcs.push(SdkServiceSpec { id: 12u32, name: "MenuWrite", side: .Client, cap_bit: 1u64 << 12u64, op_count: 4u32 })
     ops.push(SdkOpSpec { svc_id: 12u32, local_idx: 1u32, name: "OP_MW_MENU_CLICK" })
     ops.push(SdkOpSpec { svc_id: 12u32, local_idx: 2u32, name: "OP_MW_MENU_BUTTON" })
     ops.push(SdkOpSpec { svc_id: 12u32, local_idx: 3u32, name: "OP_MW_MENU_PLACE_RECIPE" })
+    ops.push(SdkOpSpec { svc_id: 12u32, local_idx: 4u32, name: "OP_MW_MENU_SELECT_TRADE" })
     SdkSchema { services: move svcs, ops: move ops }
 }
 
@@ -405,7 +407,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 13u64
-    assert validate_sdk_schema(schema) == .Ok(167u32)
+    assert validate_sdk_schema(schema) == .Ok(169u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -413,6 +415,7 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_INPUT_VIEW_ANGLES: u32 = 0x010Cu32")
     assert emitted.contains("pub const OP_UI_MENU_INFO: u32 = 0x0527u32")
     assert emitted.contains("pub const OP_UI_MENU_DATA: u32 = 0x052Au32")
+    assert emitted.contains("pub const OP_UI_MENU_OFFERS: u32 = 0x052Bu32")
     assert emitted.contains("pub const OP_GPU_MESH_BIND_TEX: u32 = 0x060Fu32")
     assert emitted.contains("pub const OP_DATA_READ_CLOT_SECTION: u32 = 0x0A05u32")
     assert emitted.contains("pub const OP_INPUT_WRITE_ACTION_SET_HELD: u32 = 0x0B01u32")
@@ -420,7 +423,8 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_INPUT_WRITE_TURN_VIEW: u32 = 0x0B03u32")
     assert emitted.contains("pub const OP_MW_MENU_CLICK: u32 = 0x0C01u32")
     assert emitted.contains("pub const OP_MW_MENU_PLACE_RECIPE: u32 = 0x0C03u32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 167u32")
+    assert emitted.contains("pub const OP_MW_MENU_SELECT_TRADE: u32 = 0x0C04u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 169u32")
     assert emitted.contains("pub const OP_GPU_POST_PASS: u32 = 0x0618u32")
     assert emitted.contains("pub const SDK_SCHEMA_HASH: u64 = 0x")
 }

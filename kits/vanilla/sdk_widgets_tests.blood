@@ -889,6 +889,7 @@ priv layer VtestFracUi(
     fn menu_slots(mut out: [marrow.StackHandle]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_slots(mut out) } }
     fn menu_carried() -> marrow.StackHandle { provide { marrow.SimHost(s) } { marrow.Ui.menu_carried() } }
     fn menu_data(mut out: [i32]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_data(mut out) } }
+    fn menu_offers(mut out: [marrow.MenuOffer]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_offers(mut out) } }
 }
 
 priv fn vtest_assert_sharp_nine_slices(st: marrow.SimState, max_x: f32, max_y: f32) {
@@ -1192,6 +1193,7 @@ priv layer VtestClipUi(
     fn menu_slots(mut out: [marrow.StackHandle]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_slots(mut out) } }
     fn menu_carried() -> marrow.StackHandle { provide { marrow.SimHost(s) } { marrow.Ui.menu_carried() } }
     fn menu_data(mut out: [i32]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_data(mut out) } }
+    fn menu_offers(mut out: [marrow.MenuOffer]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_offers(mut out) } }
 }
 
 priv fn vtest_assert_tooltip_clipped_before_pop(tr: std.sync.Shared<std.sync.Mutex<VtestClipTrace>>, expected: marrow.Rect) {

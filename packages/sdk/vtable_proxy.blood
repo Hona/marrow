@@ -100,8 +100,10 @@ pub const RECT_WIRE_BYTES: u64 = 16u64
 pub const VEC3D_WIRE_BYTES: u64 = 24u64
 /// Encoded byte length of `ModInfo` (`32` bytes).
 pub const MOD_INFO_WIRE_BYTES: u64 = 32u64
-/// Encoded byte length of `MenuInfo` (`28` bytes).
-pub const MENU_INFO_WIRE_BYTES: u64 = 28u64
+/// Encoded byte length of `MenuInfo` (`32` bytes).
+pub const MENU_INFO_WIRE_BYTES: u64 = 32u64
+/// Encoded byte length of `MenuOffer` (`104` bytes).
+pub const MENU_OFFER_WIRE_BYTES: u64 = 104u64
 /// Encoded byte length of `EventContext` (`64` bytes).
 pub const EVENT_CONTEXT_WIRE_BYTES: u64 = 64u64
 /// Encoded byte length of `CameraPose` (`48` bytes).
@@ -654,7 +656,7 @@ pub fn decode_stack_handle(src: [u8]) -> Option<StackHandle> {
     })
 }
 
-/// Encodes `info` into `out` (`MENU_INFO_WIRE_BYTES` = `28` bytes).
+/// Encodes `info` into `out` (`MENU_INFO_WIRE_BYTES` = `32` bytes).
 @budget(max_heap_allocs: 0)
 pub fn encode_menu_info(mut out: [u8], info: MenuInfo) -> bool {
     if !prim.has_range(out.len(), 0u64, MENU_INFO_WIRE_BYTES) {
@@ -666,10 +668,11 @@ pub fn encode_menu_info(mut out: [u8], info: MenuInfo) -> bool {
     wire.put_u32_le(mut out, 16u64, info.slot_count)
     wire.put_u32_le(mut out, 20u64, info.player_slot_count)
     wire.put_u32_le(mut out, 24u64, info.data_count)
+    wire.put_u32_le(mut out, 28u64, info.offer_count)
     true
 }
 
-/// Decodes a `MenuInfo` from `src` (`MENU_INFO_WIRE_BYTES` = `28` bytes).
+/// Decodes a `MenuInfo` from `src` (`MENU_INFO_WIRE_BYTES` = `32` bytes).
 @budget(max_heap_allocs: 0)
 pub fn decode_menu_info(src: [u8]) -> Option<MenuInfo> {
     if !prim.has_range(src.len(), 0u64, MENU_INFO_WIRE_BYTES) {
@@ -682,6 +685,61 @@ pub fn decode_menu_info(src: [u8]) -> Option<MenuInfo> {
         slot_count: wire.get_u32_le(src, 16u64)
         player_slot_count: wire.get_u32_le(src, 20u64)
         data_count: wire.get_u32_le(src, 24u64)
+        offer_count: wire.get_u32_le(src, 28u64)
+    })
+}
+
+/// Encodes `offer` into `out` (`MENU_OFFER_WIRE_BYTES` = `104` bytes).
+///
+/// Layout: `cost_a` (`0..24`), `cost_b` (`24..48`), `result` (`48..72`),
+/// `base_cost_a_count: u32 @ 72`, `uses: u32 @ 76`, `max_uses: u32 @ 80`, `xp: u32 @ 84`,
+/// `special_price_diff: i32 @ 88`, `demand: i32 @ 92`, `price_multiplier: f32 @ 96`,
+/// `flags: u32 @ 100` (bit `0` = `out_of_stock`).
+@budget(max_heap_allocs: 0)
+pub fn encode_menu_offer(mut out: [u8], offer: MenuOffer) -> bool {
+    if !prim.has_range(out.len(), 0u64, MENU_OFFER_WIRE_BYTES) {
+        return false
+    }
+    let _a: bool = encode_stack_handle(mut out[0u64..24u64], offer.cost_a)
+    let _b: bool = encode_stack_handle(mut out[24u64..48u64], offer.cost_b)
+    let _r: bool = encode_stack_handle(mut out[48u64..72u64], offer.result)
+    wire.put_u32_le(mut out, 72u64, offer.base_cost_a_count)
+    wire.put_u32_le(mut out, 76u64, offer.uses)
+    wire.put_u32_le(mut out, 80u64, offer.max_uses)
+    wire.put_u32_le(mut out, 84u64, offer.xp)
+    wire.put_i32_le(mut out, 88u64, offer.special_price_diff)
+    wire.put_i32_le(mut out, 92u64, offer.demand)
+    wire.put_f32_le(mut out, 96u64, offer.price_multiplier)
+    wire.put_u32_le(mut out, 100u64, if offer.out_of_stock { 1u32 } else { 0u32 })
+    true
+}
+
+/// Decodes a `MenuOffer` from `src` (`MENU_OFFER_WIRE_BYTES` = `104` bytes).
+/// Returns `.None` when `src` is shorter than `104` bytes or carries unknown flag bits.
+@budget(max_heap_allocs: 0)
+pub fn decode_menu_offer(src: [u8]) -> Option<MenuOffer> {
+    if !prim.has_range(src.len(), 0u64, MENU_OFFER_WIRE_BYTES) {
+        return .None
+    }
+    let flags: u32 = wire.get_u32_le(src, 100u64)
+    if flags > 1u32 {
+        return .None
+    }
+    let .Some(cost_a) = decode_stack_handle(src[0u64..24u64]) else { return .None }
+    let .Some(cost_b) = decode_stack_handle(src[24u64..48u64]) else { return .None }
+    let .Some(result) = decode_stack_handle(src[48u64..72u64]) else { return .None }
+    .Some(MenuOffer {
+        cost_a
+        cost_b
+        result
+        base_cost_a_count: wire.get_u32_le(src, 72u64)
+        uses: wire.get_u32_le(src, 76u64)
+        max_uses: wire.get_u32_le(src, 80u64)
+        xp: wire.get_u32_le(src, 84u64)
+        special_price_diff: wire.get_i32_le(src, 88u64)
+        demand: wire.get_i32_le(src, 92u64)
+        price_multiplier: wire.get_f32_le(src, 96u64)
+        out_of_stock: flags == 1u32
     })
 }
 
@@ -3878,6 +3936,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.menu_slots.clear()
             st.menu_carried = stack_handle_empty()
             st.menu_data.clear()
+            st.menu_offers.clear()
             st.menu_actions.clear()
             true
         })
@@ -3943,6 +4002,36 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 let i: u64 = 0u64
                 while i < n {
                     tmp.push(st.menu_data[i])
+                    i += 1u64
+                }
+                tmp
+            },
+        )
+        let n: u64 = staged.len()
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = staged[i]
+            i += 1u64
+        }
+        n.to_u32()
+    }
+    fn menu_offers(mut out: [MenuOffer]) -> u32 {
+        let cap: u64 = out.len()
+        if cap == 0u64 {
+            return 0u32
+        }
+        let staged: Vec<MenuOffer> = std.sync.Shared.with_mutex<SimState, Vec<MenuOffer>>(
+            s,
+            |mut st: SimState| -> Vec<MenuOffer> {
+                if st.menu_info.is_none() {
+                    return Vec.new<MenuOffer>()
+                }
+                let avail: u64 = st.menu_offers.len()
+                let n: u64 = if avail < cap { avail } else { cap }
+                let tmp: Vec<MenuOffer> = Vec.with_capacity<MenuOffer>(n)
+                let i: u64 = 0u64
+                while i < n {
+                    tmp.push(st.menu_offers[i])
                     i += 1u64
                 }
                 tmp
@@ -4238,6 +4327,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 kind
                 recipe_id: 0u32
                 use_max_items: false
+                offer_index: 0u32
             })
             true
         })
@@ -4259,6 +4349,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 kind: 0u32
                 recipe_id: 0u32
                 use_max_items: false
+                offer_index: 0u32
             })
             true
         })
@@ -4280,6 +4371,36 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 kind: 0u32
                 recipe_id
                 use_max_items
+                offer_index: 0u32
+            })
+            true
+        })
+    }
+    fn menu_select_trade(container_id: i32, offer_index: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let .Some(info) = st.menu_info else {
+                return false
+            }
+            if info.container_id != container_id {
+                return false
+            }
+            if offer_index >= info.offer_count {
+                st.menu_last_error = abi_vtable.SVC_ERR_BAD_ARG
+                return false
+            }
+            if st.menu_actions.len() >= MENU_MAX_PENDING_ACTIONS {
+                return false
+            }
+            st.menu_actions.push(SimMenuAction {
+                op: SIM_MENU_ACT_SELECT_TRADE
+                mod_slot: st.active_mod_slot.to_u32()
+                container_id
+                slot: 0i32
+                button: 0i32
+                kind: 0u32
+                recipe_id: 0u32
+                use_max_items: false
+                offer_index
             })
             true
         })
@@ -4322,6 +4443,7 @@ pub fn sim_set_menu(
         slot_count: sc.to_u32()
         player_slot_count: psc
         data_count: dc.to_u32()
+        offer_count: 0u32
     }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         let same_cid: bool = match st.menu_info {
@@ -4335,7 +4457,37 @@ pub fn sim_set_menu(
         st.menu_slots = move s_copy
         st.menu_carried = carried
         st.menu_data = move d_copy
+        st.menu_offers.clear()
         st.gui_screen_open = true
+    })
+}
+
+/// Replaces the merchant trade offers on the currently open simulated client menu (clamped to
+/// `MENU_MAX_OFFERS`) and updates `MenuInfo.offer_count`. Does nothing when no menu is open.
+pub fn sim_set_menu_offers(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    offers: [MenuOffer],
+) {
+    let oc: u64 = if offers.len() > MENU_MAX_OFFERS.to_u64() { MENU_MAX_OFFERS.to_u64() } else { offers.len() }
+    let o_copy: Vec<MenuOffer> = Vec.with_capacity<MenuOffer>(oc)
+    let i: u64 = 0u64
+    while i < oc {
+        o_copy.push(offers[i])
+        i += 1u64
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if st.menu_info is .Some(prev) {
+            st.menu_info = .Some(MenuInfo {
+                menu_type_hash: prev.menu_type_hash
+                container_id: prev.container_id
+                state_id: prev.state_id
+                slot_count: prev.slot_count
+                player_slot_count: prev.player_slot_count
+                data_count: prev.data_count
+                offer_count: oc.to_u32()
+            })
+            st.menu_offers = move o_copy
+        }
     })
 }
 
@@ -4346,6 +4498,7 @@ pub fn sim_close_menu(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.menu_slots.clear()
         st.menu_carried = stack_handle_empty()
         st.menu_data.clear()
+        st.menu_offers.clear()
         st.menu_actions.clear()
         st.gui_screen_open = false
     })

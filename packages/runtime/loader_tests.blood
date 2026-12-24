@@ -661,7 +661,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 167u32
+        assert total_ops == 169u32
 
         // Contiguous OP_WR_PLAYER_SELECTED_SLOT (0x070F) and bounds check at 0x0710.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -9634,8 +9634,8 @@ test "issue_123_menu_mirror_and_menu_write_vtable" {
 
         // 1. Closed menu defaults (even with uh == 0).
         let none_in: [u8; 0] = []
-        let info_out: [u8; 29] = [0u8; 29]
-        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_MENU_INFO, none_in, mut info_out) == 29i32
+        let info_out: [u8; 33] = [0u8; 33]
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_MENU_INFO, none_in, mut info_out) == 33i32
         assert info_out[0u64] == 0u8
 
         // 2. Malformed MMN1 record is discarded without blocking the following valid snapshot.
@@ -9663,6 +9663,7 @@ test "issue_123_menu_mirror_and_menu_write_vtable" {
         }
         let slots: [marrow.StackHandle; 3] = [ore, coal, pick]
         let data: [i32; 4] = [100i32, 1600i32, 50i32, 200i32]
+        let no_offers: [marrow.MenuOffer; 0] = []
         let exp_info: marrow.MenuInfo = marrow.MenuInfo {
             menu_type_hash: furnace_hash,
             container_id: 12i32,
@@ -9670,10 +9671,11 @@ test "issue_123_menu_mirror_and_menu_write_vtable" {
             slot_count: 3u32,
             player_slot_count: 1u32,
             data_count: 4u32,
+            offer_count: 0u32,
         }
         let snap_buf: [u8; 256] = [0u8; 256]
-        let snap_n: u64 = rt_menu_encode_open(mut snap_buf, exp_info, carried, slots, data)
-        assert snap_n == 60u64 + 3u64 * 24u64 + 4u64 * 4u64
+        let snap_n: u64 = rt_menu_encode_open(mut snap_buf, exp_info, carried, slots, data, no_offers)
+        assert snap_n == 64u64 + 3u64 * 24u64 + 4u64 * 4u64
         assert dual_ring_push(mm_addr, snap_buf[0u64..snap_n])
 
         // 3. Read snapshot through BmodUiLayer (info, truncated/full slots, carried, data).
@@ -9795,14 +9797,15 @@ test "issue_123_menu_mirror_and_menu_write_vtable" {
             slot_count: 3u32,
             player_slot_count: 1u32,
             data_count: 4u32,
+            offer_count: 0u32,
         }
-        let next_n: u64 = rt_menu_encode_open(mut snap_buf, next_info, marrow.stack_handle_empty(), slots, data)
+        let next_n: u64 = rt_menu_encode_open(mut snap_buf, next_info, marrow.stack_handle_empty(), slots, data, no_offers)
         assert dual_ring_push(mm_addr, snap_buf[0u64..next_n])
         assert rt_sync_menu_mirror_from_bridge(mut b_u) == 1u32
         assert b_u.menu.pending.len() == 0u64
 
         assert rt_menu_enqueue_button(mut b_u, slot_b, 13i32, 31i32)
-        let closed_buf: [u8; 36] = [0u8; 36]
+        let closed_buf: [u8; 40] = [0u8; 40]
         assert rt_menu_encode_closed(mut closed_buf)
         assert dual_ring_push(mm_addr, closed_buf)
         assert rt_flush_pending_menu_actions(mut b_u) == 0u64
@@ -9820,5 +9823,238 @@ test "issue_123_menu_mirror_and_menu_write_vtable" {
         assert rt_sync_menu_mirror_from_bridge(mut b_u) == 0u32
         assert b_u.menu_mirror_ring_addr == 0u64
         std.hot.box_put<HostBridge>(bh, move b_u)
+    }
+}
+
+test "issue_123_merchant_offers_and_select_trade_vtable" {
+    provide { sys.SysC, RtC } {
+        assert MMN1_MAX_RECORD_BYTES == 64u64 + 512u64 * 24u64 + 256u64 * 4u64 + 128u64 * 104u64
+        assert MMN1_MAX_RECORD_BYTES == 26688u64
+
+        let mm_len: u64 = dual_ring_total_bytes(8192u64)
+        let mm_addr: u64 = RtC.mrt_alloc_zero(mm_len)
+        let ma_len: u64 = dual_ring_total_bytes(1024u64)
+        let ma_addr: u64 = RtC.mrt_alloc_zero(ma_len)
+        assert mm_addr != 0u64 && ma_addr != 0u64
+        defer RtC.mrt_free(mm_addr)
+        defer RtC.mrt_free(ma_addr)
+        assert dual_ring_init(mm_addr, 8192u64)
+        assert dual_ring_init(ma_addr, 1024u64)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.config.insert(CFG_MENU_MIRROR_RING.clone(), "${mm_addr}:${mm_len}")
+        b0.config.insert(CFG_MENU_ACTION_RING.clone(), "${ma_addr}:${ma_len}")
+        let bh: u64 = std.hot.box_new<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        }
+
+        let slot_a: u32 = 6u32
+        let slot_b: u32 = 7u32
+        let full_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_MENU_WRITE
+        RtC.mrt_slot_caps_set(slot_a, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_b, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+        }
+
+        let ctx_a: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64,
+            host_ctx: 0u64,
+            mod_slot: slot_a,
+            granted_caps: full_caps,
+        }
+        let ctx_b: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64,
+            host_ctx: 0u64,
+            mod_slot: slot_b,
+            granted_caps: full_caps,
+        }
+
+        // 1. Non-merchant menu: menu_offers returns 0; menu_select_trade fails with SVC_ERR_BAD_ARG.
+        let no_slots: [marrow.StackHandle; 0] = []
+        let no_data: [i32; 0] = []
+        let no_offers: [marrow.MenuOffer; 0] = []
+        let chest_info: marrow.MenuInfo = marrow.MenuInfo {
+            menu_type_hash: std.hash.xxh64("minecraft:generic_9x3", 0u64),
+            container_id: 20i32,
+            state_id: 1i32,
+            slot_count: 0u32,
+            player_slot_count: 0u32,
+            data_count: 0u32,
+            offer_count: 0u32,
+        }
+        let small_buf: [u8; 512] = [0u8; 512]
+        let cn: u64 = rt_menu_encode_open(mut small_buf, chest_info, marrow.stack_handle_empty(), no_slots, no_data, no_offers)
+        assert cn == 64u64
+        assert dual_ring_push(mm_addr, small_buf[0u64..cn])
+
+        let sel_req: [u8; 8] = [0u8; 8]
+        let bool_out: [u8; 1] = [0u8; 1]
+        wire.put_i32_le(mut sel_req, 0u64, 20i32)
+        wire.put_u32_le(mut sel_req, 4u64, 0u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_SELECT_TRADE, sel_req, mut bool_out) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // 2. Merchant menu with 2 offers (discounted 2-cost + out-of-stock 1-cost).
+        let emerald: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(std.hash.xxh64("minecraft:emerald", 0u64)),
+            amount: 14i64,
+            aux_val: 0u64,
+        }
+        let book: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(std.hash.xxh64("minecraft:book", 0u64)),
+            amount: 1i64,
+            aux_val: 0u64,
+        }
+        let e_book: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(std.hash.xxh64("minecraft:enchanted_book", 0u64)),
+            amount: 1i64,
+            aux_val: 0u64,
+        }
+        let o0: marrow.MenuOffer = marrow.MenuOffer {
+            cost_a: emerald,
+            cost_b: book,
+            result: e_book,
+            base_cost_a_count: 22u32,
+            uses: 1u32,
+            max_uses: 12u32,
+            xp: 5u32,
+            special_price_diff: -8i32,
+            demand: 2i32,
+            price_multiplier: 0.2f32,
+            out_of_stock: false,
+        }
+        let o1: marrow.MenuOffer = marrow.MenuOffer {
+            cost_a: book,
+            cost_b: marrow.stack_handle_empty(),
+            result: emerald,
+            base_cost_a_count: 4u32,
+            uses: 12u32,
+            max_uses: 12u32,
+            xp: 10u32,
+            special_price_diff: 0i32,
+            demand: -3i32,
+            price_multiplier: 0.05f32,
+            out_of_stock: true,
+        }
+        let offers: [marrow.MenuOffer; 2] = [o0, o1]
+        let merch_info: marrow.MenuInfo = marrow.MenuInfo {
+            menu_type_hash: std.hash.xxh64("minecraft:merchant", 0u64),
+            container_id: 21i32,
+            state_id: 7i32,
+            slot_count: 0u32,
+            player_slot_count: 0u32,
+            data_count: 0u32,
+            offer_count: 2u32,
+        }
+        let mn: u64 = rt_menu_encode_open(mut small_buf, merch_info, marrow.stack_handle_empty(), no_slots, no_data, offers)
+        assert mn == 64u64 + 2u64 * 104u64
+
+        // Corrupt offer flags bit must be rejected without mutating existing state.
+        let bad_buf: [u8; 512] = small_buf
+        wire.put_u32_le(mut bad_buf, 64u64 + 100u64, 0x2u32)
+        let b_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert !rt_menu_apply_snapshot(mut b_chk.menu, bad_buf[0u64..mn])
+        assert b_chk.menu.info == .Some(chest_info)
+        std.hot.box_put<HostBridge>(bh, move b_chk)
+
+        assert dual_ring_push(mm_addr, small_buf[0u64..mn])
+
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide {
+                marrow.Ui = marrow.BmodUiLayer(ctx_a),
+                marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx_a),
+            } {
+                assert marrow.Ui.menu_info() == .Some(merch_info)
+                let trunc: [marrow.MenuOffer; 1] = [marrow.menu_offer_empty(); 1]
+                assert marrow.Ui.menu_offers(mut trunc) == 1u32
+                assert trunc[0u64] == o0
+                let full: [marrow.MenuOffer; 4] = [marrow.menu_offer_empty(); 4]
+                assert marrow.Ui.menu_offers(mut full) == 2u32
+                assert full[0u64] == o0 && full[1u64] == o1
+
+                // Stale container_id returns false cleanly even when offer_index is out of range.
+                assert !marrow.MenuWrite.menu_select_trade(20i32, 99u32)
+                assert marrow.MenuWrite.menu_select_trade(21i32, 1u32)
+            }
+        }
+
+        // 3. Out-of-range offer_index -> SVC_ERR_BAD_ARG; missing cap and .Server hook -> SVC_ERR_DENIED.
+        wire.put_i32_le(mut sel_req, 0u64, 21i32)
+        wire.put_u32_le(mut sel_req, 4u64, 2u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_SELECT_TRADE, sel_req, mut bool_out) == abi_vtable.SVC_ERR_BAD_ARG
+
+        wire.put_u32_le(mut sel_req, 4u64, 0u32)
+        RtC.mrt_slot_caps_set(slot_a, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_SELECT_TRADE, sel_req, mut bool_out) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_slot_caps_set(slot_a, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+
+        let b_srv: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b_srv.is_server_hook = true
+        std.hot.box_put<HostBridge>(bh, move b_srv)
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_SELECT_TRADE, sel_req, mut bool_out) == abi_vtable.SVC_ERR_DENIED
+
+        let b_fl: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b_fl.is_server_hook = false
+        assert rt_flush_pending_menu_actions(mut b_fl) == 1u64
+        std.hot.box_put<HostBridge>(bh, move b_fl)
+
+        let act_buf: [u8; 24] = [0u8; 24]
+        assert dual_ring_pop(ma_addr, mut act_buf) == 24i64
+        assert wire.get_u32_le(act_buf, 0u64) == MMA1_MAGIC
+        assert wire.get_u32_le(act_buf, 4u64) == MMA1_OP_SELECT_TRADE
+        assert wire.get_i32_le(act_buf, 8u64) == 21i32
+        assert wire.get_i32_le(act_buf, 12u64) == 0i32
+        assert wire.get_i32_le(act_buf, 16u64) == 0i32
+        assert wire.get_u32_le(act_buf, 20u64) == 1u32
+
+        // 4. >16 offers exercises the heap-backed vtable reply path in both loader and BmodUiLayer.
+        let many: [marrow.MenuOffer; 20] = [o0; 20]
+        many[19u64] = o1
+        let many_info: marrow.MenuInfo = marrow.MenuInfo {
+            menu_type_hash: merch_info.menu_type_hash,
+            container_id: 22i32,
+            state_id: 1i32,
+            slot_count: 0u32,
+            player_slot_count: 0u32,
+            data_count: 0u32,
+            offer_count: 20u32,
+        }
+        let big_buf: Vec<u8> = Vec.filled<u8>(64u64 + 20u64 * 104u64, 0u8)
+        let bn: u64 = rt_menu_encode_open(mut big_buf.view_of_mut(), many_info, marrow.stack_handle_empty(), no_slots, no_data, many)
+        assert bn == 64u64 + 20u64 * 104u64
+        assert dual_ring_push(mm_addr, big_buf.view_of()[0u64..bn])
+
+        let ldr: BmodLoader = BmodLoader.new()
+        ldr.slots[slot_a.to_u64()].active = true
+        ldr.slots[slot_a.to_u64()].enabled = true
+        ldr.slots[slot_b.to_u64()].active = true
+        ldr.slots[slot_b.to_u64()].enabled = true
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide {
+                marrow.Ui = marrow.BmodUiLayer(ctx_a),
+                marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx_a),
+            } {
+                let got: [marrow.MenuOffer; 20] = [marrow.menu_offer_empty(); 20]
+                assert marrow.Ui.menu_offers(mut got) == 20u32
+                assert got[0u64] == o0 && got[19u64] == o1
+                assert marrow.MenuWrite.menu_select_trade(22i32, 19u32)
+            }
+            provide { marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx_b) } {
+                assert marrow.MenuWrite.menu_select_trade(22i32, 0u32)
+            }
+        }
+        quarantine_slot(mut ldr, slot_a, "merchant trap")
+        let b_q: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b_q.menu.pending.len() == 1u64
+            && b_q.menu.pending[0u64].mod_slot == slot_b
+            && b_q.menu.pending[0u64].op == MMA1_OP_SELECT_TRADE
+        assert rtw_close_screen(mut b_q)
+        assert b_q.menu.offers.len() == 0u64 && b_q.menu.pending.len() == 0u64
+        std.hot.box_put<HostBridge>(bh, move b_q)
     }
 }

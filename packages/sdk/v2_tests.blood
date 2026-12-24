@@ -2125,9 +2125,12 @@ test "issue_123_sim_host_menu_read_and_write" {
         assert stack_handle_is_empty(Ui.menu_carried())
         let empty_data: [i32; 4] = [0i32; 4]
         assert Ui.menu_data(mut empty_data) == 0u32
+        let empty_offers: [MenuOffer; 2] = [menu_offer_empty(); 2]
+        assert Ui.menu_offers(mut empty_offers) == 0u32
         assert !MenuWrite.menu_click(1i32, 0i32, 0i32, MENU_CLICK_PICKUP)
         assert !MenuWrite.menu_button(1i32, 0i32)
         assert !MenuWrite.menu_place_recipe(1i32, 5u32, false)
+        assert !MenuWrite.menu_select_trade(1i32, 0u32)
     }
 
     let chest_hash: u64 = std.hash.xxh64("minecraft:generic_9x3", 0u64)
@@ -2139,7 +2142,7 @@ test "issue_123_sim_host_menu_read_and_write" {
     sim_set_menu(s, chest_hash, 7i32, 42i32, 1u32, slots, coal, data)
 
     // MenuInfo wire round-trip.
-    let raw_info: [u8; 28] = [0u8; 28]
+    let raw_info: [u8; 32] = [0u8; 32]
     let exp_info: MenuInfo = MenuInfo {
         menu_type_hash: chest_hash
         container_id: 7i32
@@ -2147,10 +2150,11 @@ test "issue_123_sim_host_menu_read_and_write" {
         slot_count: 3u32
         player_slot_count: 1u32
         data_count: 2u32
+        offer_count: 0u32
     }
     assert encode_menu_info(mut raw_info, exp_info)
     assert decode_menu_info(raw_info) == .Some(exp_info)
-    assert decode_menu_info(raw_info[0u64..27u64]).is_none()
+    assert decode_menu_info(raw_info[0u64..31u64]).is_none()
 
     provide { SimHost(s) } {
         assert Ui.menu_info() == .Some(exp_info)
@@ -2208,6 +2212,109 @@ test "issue_123_sim_host_menu_read_and_write" {
     }
     sim_close_menu(s)
     assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-        st.menu_info.is_none() && st.menu_actions.len() == 0u64
+        st.menu_info.is_none() && st.menu_actions.len() == 0u64 && st.menu_offers.len() == 0u64
+    })
+}
+
+test "issue_123_sim_host_merchant_offers_and_select_trade" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let emerald: StackHandle = StackHandle { key: resource.key_from_bits(std.hash.xxh64("minecraft:emerald", 0u64)), amount: 12i64, aux_val: 0u64 }
+    let book: StackHandle = StackHandle { key: resource.key_from_bits(std.hash.xxh64("minecraft:book", 0u64)), amount: 1i64, aux_val: 0u64 }
+    let e_book: StackHandle = StackHandle { key: resource.key_from_bits(std.hash.xxh64("minecraft:enchanted_book", 0u64)), amount: 1i64, aux_val: 0u64 }
+    let paper: StackHandle = StackHandle { key: resource.key_from_bits(std.hash.xxh64("minecraft:paper", 0u64)), amount: 24i64, aux_val: 0u64 }
+    let one_em: StackHandle = StackHandle { key: resource.key_from_bits(std.hash.xxh64("minecraft:emerald", 0u64)), amount: 1i64, aux_val: 0u64 }
+
+    let o0: MenuOffer = MenuOffer {
+        cost_a: emerald
+        cost_b: book
+        result: e_book
+        base_cost_a_count: 20u32
+        uses: 2u32
+        max_uses: 12u32
+        xp: 5u32
+        special_price_diff: -8i32
+        demand: 3i32
+        price_multiplier: 0.2f32
+        out_of_stock: false
+    }
+    let o1: MenuOffer = MenuOffer {
+        cost_a: paper
+        cost_b: stack_handle_empty()
+        result: one_em
+        base_cost_a_count: 24u32
+        uses: 16u32
+        max_uses: 16u32
+        xp: 2u32
+        special_price_diff: 0i32
+        demand: -1i32
+        price_multiplier: 0.05f32
+        out_of_stock: true
+    }
+
+    // MenuOffer 104-byte wire round-trip and strict flag validation.
+    let raw_offer: [u8; 104] = [0u8; 104]
+    assert encode_menu_offer(mut raw_offer, o0)
+    assert decode_menu_offer(raw_offer) == .Some(o0)
+    assert decode_menu_offer(raw_offer[0u64..103u64]).is_none()
+    assert encode_menu_offer(mut raw_offer, o1)
+    assert decode_menu_offer(raw_offer) == .Some(o1)
+    wire.put_u32_le(mut raw_offer, 100u64, 2u32)
+    assert decode_menu_offer(raw_offer).is_none()
+
+    // Non-merchant menu: menu_offers returns 0 and menu_select_trade fails with SVC_ERR_BAD_ARG.
+    let no_slots: [StackHandle; 0] = []
+    let no_data: [i32; 0] = []
+    sim_set_menu(s, std.hash.xxh64("minecraft:generic_9x3", 0u64), 3i32, 1i32, 0u32, no_slots, stack_handle_empty(), no_data)
+    provide { SimHost(s) } {
+        let buf: [MenuOffer; 4] = [menu_offer_empty(); 4]
+        assert Ui.menu_offers(mut buf) == 0u32
+        assert !MenuWrite.menu_select_trade(99i32, 0u32)
+    }
+    assert std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 { st.menu_last_error }) == 0i32
+    provide { SimHost(s) } {
+        assert !MenuWrite.menu_select_trade(3i32, 0u32)
+    }
+    assert std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 {
+        let e: i32 = st.menu_last_error
+        st.menu_last_error = 0i32
+        e
+    }) == abi_vtable.SVC_ERR_BAD_ARG
+
+    // Merchant menu: attach 2 offers, read truncated/full, and queue select_trade.
+    let merch_hash: u64 = std.hash.xxh64("minecraft:merchant", 0u64)
+    sim_set_menu(s, merch_hash, 10i32, 4i32, 0u32, no_slots, stack_handle_empty(), no_data)
+    let offers: [MenuOffer; 2] = [o0, o1]
+    sim_set_menu_offers(s, offers)
+    provide { SimHost(s) } {
+        let .Some(info) = Ui.menu_info() else { assert false; return }
+        assert info.offer_count == 2u32
+        let trunc: [MenuOffer; 1] = [menu_offer_empty(); 1]
+        assert Ui.menu_offers(mut trunc) == 1u32
+        assert trunc[0u64] == o0
+        let full: [MenuOffer; 4] = [menu_offer_empty(); 4]
+        assert Ui.menu_offers(mut full) == 2u32
+        assert full[0u64] == o0 && full[1u64] == o1
+        assert !MenuWrite.menu_select_trade(9i32, 5u32)
+        assert MenuWrite.menu_select_trade(10i32, 1u32)
+        assert !MenuWrite.menu_select_trade(10i32, 2u32)
+    }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.menu_actions.len() == 1u64
+            && st.menu_actions[0u64].op == SIM_MENU_ACT_SELECT_TRADE
+            && st.menu_actions[0u64].container_id == 10i32
+            && st.menu_actions[0u64].offer_index == 1u32
+            && st.menu_last_error == abi_vtable.SVC_ERR_BAD_ARG
+    })
+
+    // close_local_screen clears offers and drops queued select_trade.
+    provide { SimHost(s) } {
+        assert Ui.close_local_screen()
+        let buf: [MenuOffer; 2] = [menu_offer_empty(); 2]
+        assert Ui.menu_offers(mut buf) == 0u32
+    }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.menu_offers.len() == 0u64 && st.menu_actions.len() == 0u64
     })
 }

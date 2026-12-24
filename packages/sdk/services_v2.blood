@@ -637,6 +637,10 @@ pub shareable service Ui {
     /// open client container menu into `out` and returns the number of values written
     /// (`0` when no menu is open or `out` is empty).
     fn menu_data(mut out: [i32]) -> u32
+    /// Copies up to `out.len()` merchant trade offers from the open client `MerchantMenu`
+    /// into `out` and returns the number of offers written (`0` when no menu is open, when
+    /// the open menu is not a merchant menu, or when `out` is empty).
+    fn menu_offers(mut out: [MenuOffer]) -> u32
 }
 
 /// Menu click kind matching Minecraft `ContainerInput.PICKUP` (left/right click pickup or place).
@@ -661,6 +665,8 @@ pub const MENU_SLOT_OUTSIDE: i32 = -999i32
 pub const MENU_MAX_SLOTS: u32 = 512u32
 /// Maximum number of `DataSlot` integer values mirrored in a single open-menu snapshot.
 pub const MENU_MAX_DATA_SLOTS: u32 = 256u32
+/// Maximum number of merchant trade offers mirrored in a single open-menu snapshot.
+pub const MENU_MAX_OFFERS: u32 = 128u32
 /// Maximum number of queued `MenuWrite` actions retained before new calls return `false`.
 pub const MENU_MAX_PENDING_ACTIONS: u64 = 256u64
 
@@ -680,6 +686,8 @@ pub struct MenuInfo {
     pub player_slot_count: u32
     /// Number of `DataSlot` integer values exposed by the menu (clamped to `MENU_MAX_DATA_SLOTS`).
     pub data_count: u32
+    /// Number of merchant trade offers exposed by the menu (`0` for non-merchant menus; clamped to `MENU_MAX_OFFERS`).
+    pub offer_count: u32
 }
 
 /// Returns a zeroed `MenuInfo` value.
@@ -692,6 +700,52 @@ pub fn menu_info_empty() -> MenuInfo {
         slot_count: 0u32
         player_slot_count: 0u32
         data_count: 0u32
+        offer_count: 0u32
+    }
+}
+
+/// One mirrored villager or wandering-trader offer from an open `MerchantMenu`.
+@derive(Copy, Eq)
+pub struct MenuOffer {
+    /// Effective first payment stack after discounts and demand (`MerchantOffer.getCostA()`).
+    pub cost_a: StackHandle
+    /// Optional second payment stack (`MerchantOffer.getCostB()`, or `stack_handle_empty()` when absent).
+    pub cost_b: StackHandle
+    /// Output item stack (`MerchantOffer.getResult()`).
+    pub result: StackHandle
+    /// Unmodified first payment count before discounts or markups (`MerchantOffer.getBaseCostA().getCount()`).
+    pub base_cost_a_count: u32
+    /// Number of times this offer has been used since the last restock (`MerchantOffer.getUses()`).
+    pub uses: u32
+    /// Maximum uses allowed before the offer goes out of stock (`MerchantOffer.getMaxUses()`).
+    pub max_uses: u32
+    /// Merchant XP granted per completed trade (`MerchantOffer.getXp()`).
+    pub xp: u32
+    /// Reputation, curing, or Hero of the Village price adjustment (`MerchantOffer.getSpecialPriceDiff()`).
+    pub special_price_diff: i32
+    /// Current demand modifier (`MerchantOffer.getDemand()`).
+    pub demand: i32
+    /// Multiplier applied to `demand` when computing the effective cost (`MerchantOffer.getPriceMultiplier()`).
+    pub price_multiplier: f32
+    /// `true` when the offer cannot currently be traded (`MerchantOffer.isOutOfStock()`).
+    pub out_of_stock: bool
+}
+
+/// Returns a zeroed `MenuOffer` value with empty item stacks.
+@budget(max_heap_allocs: 0)
+pub fn menu_offer_empty() -> MenuOffer {
+    MenuOffer {
+        cost_a: stack_handle_empty()
+        cost_b: stack_handle_empty()
+        result: stack_handle_empty()
+        base_cost_a_count: 0u32
+        uses: 0u32
+        max_uses: 0u32
+        xp: 0u32
+        special_price_diff: 0i32
+        demand: 0i32
+        price_multiplier: 0.0f32
+        out_of_stock: false
     }
 }
 
@@ -1126,7 +1180,6 @@ pub shareable service InputWrite {
 /// Never provided to `.Server` hooks. Actions are validated, tagged with the calling mod slot,
 /// executed in FIFO order on the client thread, and dropped if the menu closes, `container_id`
 /// changes, or the owning mod is quarantined, hot-reloaded, disabled, or unloaded.
-/// Villager trades and merchant offers are not part of this service yet.
 pub shareable service MenuWrite {
     /// Queues a `MultiPlayerGameMode.handleContainerInput` click against `container_id`.
     ///
@@ -1142,4 +1195,11 @@ pub shareable service MenuWrite {
     /// against `container_id`. Returns `false` when no menu is open, `container_id` does not
     /// match, or the bounded action queue is full.
     fn menu_place_recipe(container_id: i32, recipe_id: u32, use_max_items: bool) -> bool
+    /// Queues a merchant trade selection (`MerchantMenu.setSelectionHint`, `tryMoveItems`, and
+    /// `ServerboundSelectTradePacket`) for `offer_index` against `container_id`.
+    ///
+    /// Returns `false` cleanly when no menu is open, `container_id` no longer matches the open menu,
+    /// or the bounded action queue is full. Fails loudly (`SVC_ERR_BAD_ARG`) when the open menu has
+    /// no merchant offers or `offer_index >= offer_count`.
+    fn menu_select_trade(container_id: i32, offer_index: u32) -> bool
 }

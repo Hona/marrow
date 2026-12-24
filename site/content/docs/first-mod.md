@@ -105,11 +105,11 @@ Every mod receives `marrow.Core` automatically. Each of the other 10 SDK v3 serv
 | `marrow.Save` | `.WorldWrite` | Per-world binary blobs (`save_blob`, `load_blob`), dirty mark, config writes |
 | `marrow.Data` | Any of `.WorldRead`, `.Assets`, `.Gen`, `.Machine` | Tags, recipe counts, definition IDs, canonical hashes, packed `.clot` sections |
 | `marrow.InputWrite` | `.InputWrite` | Client-only logical action holds/clicks (`action_set_held`, `action_click`) and local view turning (`turn_view`) |
-| `marrow.MenuWrite` | `.MenuWrite` | Client-only open container menu clicks, buttons, and recipe placement (`menu_click`, `menu_button`, `menu_place_recipe`) |
+| `marrow.MenuWrite` | `.MenuWrite` | Client-only open container menu clicks, buttons, recipe placement, and merchant trade selection (`menu_click`, `menu_button`, `menu_place_recipe`, `menu_select_trade`) |
 
 ## 3. Test in memory with SimHost {#test}
 
-`marrow.SimHost` implements all 167 opcodes across the 13 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
+`marrow.SimHost` implements all 169 opcodes across the 13 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
 
 ```blood title=coords/tests.blood
 namespace coords

@@ -8,11 +8,11 @@ pub const MMN1_MAGIC: u32 = 0x314E_4D4Du32
 /// `MMN1` header flag bit 0: `1` when a container menu screen is open, `0` when closed.
 pub const MMN1_FLAG_OPEN: u32 = 1u32 << 0u32
 /// Fixed byte size of the `MMN1` header (also the exact size of a closed-menu record).
-pub const MMN1_HEADER_BYTES: u64 = 36u64
+pub const MMN1_HEADER_BYTES: u64 = 40u64
 /// Byte size of the `MMN1` header plus the 24-byte carried `StackHandle` for an open menu.
-pub const MMN1_OPEN_PREFIX_BYTES: u64 = 60u64
-/// Maximum byte size of a single `MMN1` snapshot record (`60 + 512 * 24 + 256 * 4`).
-pub const MMN1_MAX_RECORD_BYTES: u64 = 13372u64
+pub const MMN1_OPEN_PREFIX_BYTES: u64 = 64u64
+/// Maximum byte size of a single `MMN1` snapshot record (`64 + 512 * 24 + 256 * 4 + 128 * 104`).
+pub const MMN1_MAX_RECORD_BYTES: u64 = 26688u64
 
 /// Four-byte little-endian magic `"MMA1"` (`0x31414D4D`) for queued menu action records.
 pub const MMA1_MAGIC: u32 = 0x3141_4D4Du32
@@ -24,6 +24,8 @@ pub const MMA1_OP_CLICK: u32 = 1u32
 pub const MMA1_OP_BUTTON: u32 = 2u32
 /// `MMA1` action opcode for `MenuWrite.menu_place_recipe`.
 pub const MMA1_OP_PLACE_RECIPE: u32 = 3u32
+/// `MMA1` action opcode for `MenuWrite.menu_select_trade`.
+pub const MMA1_OP_SELECT_TRADE: u32 = 4u32
 
 priv const RT_MENU_MIRROR_DRAIN_MAX: u32 = 64u32
 
@@ -32,15 +34,15 @@ priv const RT_MENU_MIRROR_DRAIN_MAX: u32 = 64u32
 pub struct PendingMenuAction {
     /// Owning dynamic mod slot (`0..MAX_MOD_SLOTS`).
     pub mod_slot: u32
-    /// Action opcode (`MMA1_OP_CLICK`, `MMA1_OP_BUTTON`, or `MMA1_OP_PLACE_RECIPE`).
+    /// Action opcode (`MMA1_OP_CLICK`, `MMA1_OP_BUTTON`, `MMA1_OP_PLACE_RECIPE`, or `MMA1_OP_SELECT_TRADE`).
     pub op: u32
     /// Target `AbstractContainerMenu.containerId`.
     pub container_id: i32
-    /// First argument (`slot` for click, `button` for button, `0` for place-recipe).
+    /// First argument (`slot` for click, `button` for button, `0` otherwise).
     pub arg0: i32
-    /// Second argument (`button` for click, `0` for button, `use_max_items` `0/1` for place-recipe).
+    /// Second argument (`button` for click, `use_max_items` `0/1` for place-recipe, `0` otherwise).
     pub arg1: i32
-    /// Third unsigned argument (`kind` for click, `recipe_id` for place-recipe, `0` for button).
+    /// Third unsigned argument (`kind` for click, `recipe_id` for place-recipe, `offer_index` for select-trade, `0` for button).
     pub arg2: u32
 }
 
@@ -54,6 +56,8 @@ pub struct MenuMirrorState {
     pub slots: Vec<marrow.StackHandle>
     /// Mirrored `DataSlot` integer values (`0..=marrow.MENU_MAX_DATA_SLOTS`).
     pub data: Vec<i32>
+    /// Mirrored merchant trade offers (`0..=marrow.MENU_MAX_OFFERS`).
+    pub offers: Vec<marrow.MenuOffer>
     /// Bounded FIFO queue of pending client menu actions (capped at `marrow.MENU_MAX_PENDING_ACTIONS`).
     pub pending: Vec<PendingMenuAction>
 }
@@ -65,6 +69,7 @@ pub fn rt_menu_state_new() -> MenuMirrorState {
         carried: marrow.stack_handle_empty(),
         slots: Vec.new<marrow.StackHandle>(),
         data: Vec.new<i32>(),
+        offers: Vec.new<marrow.MenuOffer>(),
         pending: Vec.new<PendingMenuAction>(),
     }
 }
@@ -80,6 +85,7 @@ pub fn rt_menu_close_local(mut b: HostBridge) {
     b.menu.carried = marrow.stack_handle_empty()
     b.menu.slots.clear()
     b.menu.data.clear()
+    b.menu.offers.clear()
     b.menu.pending.clear()
 }
 
@@ -143,7 +149,7 @@ pub fn rt_menu_actions_drop_slot_boxed(slot: u32) needs { RtC } {
     let _d: u32 = rt_menu_actions_drop_slot(mut b, slot)
 }
 
-/// Encodes one `MMN1` closed-menu snapshot (`36` bytes) into `out`.
+/// Encodes one `MMN1` closed-menu snapshot (`40` bytes) into `out`.
 @budget(max_heap_allocs: 0)
 pub fn rt_menu_encode_closed(mut out: [u8]) -> bool {
     if out.len() < MMN1_HEADER_BYTES {
@@ -159,23 +165,29 @@ pub fn rt_menu_encode_closed(mut out: [u8]) -> bool {
 }
 
 /// Encodes one `MMN1` open-menu snapshot into `out`, returning the exact byte count written or `0`
-/// if `out` is too small or counts exceed `MENU_MAX_SLOTS` / `MENU_MAX_DATA_SLOTS`.
+/// if `out` is too small or counts exceed `MENU_MAX_SLOTS`, `MENU_MAX_DATA_SLOTS`, or `MENU_MAX_OFFERS`.
 pub fn rt_menu_encode_open(
     mut out: [u8],
     info: marrow.MenuInfo,
     carried: marrow.StackHandle,
     slots: [marrow.StackHandle],
     data: [i32],
+    offers: [marrow.MenuOffer],
 ) -> u64 {
     let sc: u64 = slots.len()
     let dc: u64 = data.len()
+    let oc: u64 = offers.len()
     if sc > marrow.MENU_MAX_SLOTS.to_u64()
         || dc > marrow.MENU_MAX_DATA_SLOTS.to_u64()
+        || oc > marrow.MENU_MAX_OFFERS.to_u64()
         || info.player_slot_count > sc.to_u32()
     {
         return 0u64
     }
-    let total: u64 = MMN1_OPEN_PREFIX_BYTES + sc * marrow.STACK_HANDLE_WIRE_BYTES + dc * 4u64
+    let total: u64 = MMN1_OPEN_PREFIX_BYTES
+        + sc * marrow.STACK_HANDLE_WIRE_BYTES
+        + dc * 4u64
+        + oc * marrow.MENU_OFFER_WIRE_BYTES
     if out.len() < total {
         return 0u64
     }
@@ -187,7 +199,8 @@ pub fn rt_menu_encode_open(
     wire.put_u32_le(mut out, 24u64, sc.to_u32())
     wire.put_u32_le(mut out, 28u64, info.player_slot_count)
     wire.put_u32_le(mut out, 32u64, dc.to_u32())
-    let _c: bool = marrow.encode_stack_handle(mut out[36u64..60u64], carried)
+    wire.put_u32_le(mut out, 36u64, oc.to_u32())
+    let _c: bool = marrow.encode_stack_handle(mut out[40u64..64u64], carried)
     let i: u64 = 0u64
     while i < sc {
         let off: u64 = MMN1_OPEN_PREFIX_BYTES + i * marrow.STACK_HANDLE_WIRE_BYTES
@@ -199,6 +212,13 @@ pub fn rt_menu_encode_open(
     while j < dc {
         wire.put_i32_le(mut out, data_base + j * 4u64, data[j])
         j += 1u64
+    }
+    let offer_base: u64 = data_base + dc * 4u64
+    let k: u64 = 0u64
+    while k < oc {
+        let off: u64 = offer_base + k * marrow.MENU_OFFER_WIRE_BYTES
+        let _o: bool = marrow.encode_menu_offer(mut out[off..(off + marrow.MENU_OFFER_WIRE_BYTES)], offers[k])
+        k += 1u64
     }
     total
 }
@@ -226,6 +246,7 @@ pub fn rt_menu_apply_snapshot(mut st: MenuMirrorState, src: [u8]) -> bool {
         st.carried = marrow.stack_handle_empty()
         st.slots.clear()
         st.data.clear()
+        st.offers.clear()
         st.pending.clear()
         return true
     }
@@ -235,20 +256,33 @@ pub fn rt_menu_apply_snapshot(mut st: MenuMirrorState, src: [u8]) -> bool {
     let slot_count: u32 = wire.get_u32_le(src, 24u64)
     let player_slot_count: u32 = wire.get_u32_le(src, 28u64)
     let data_count: u32 = wire.get_u32_le(src, 32u64)
+    let offer_count: u32 = wire.get_u32_le(src, 36u64)
     if slot_count > marrow.MENU_MAX_SLOTS
         || data_count > marrow.MENU_MAX_DATA_SLOTS
+        || offer_count > marrow.MENU_MAX_OFFERS
         || player_slot_count > slot_count
     {
         return false
     }
     let sc: u64 = slot_count.to_u64()
     let dc: u64 = data_count.to_u64()
-    let expected: u64 = MMN1_OPEN_PREFIX_BYTES + sc * marrow.STACK_HANDLE_WIRE_BYTES + dc * 4u64
+    let oc: u64 = offer_count.to_u64()
+    let data_base: u64 = MMN1_OPEN_PREFIX_BYTES + sc * marrow.STACK_HANDLE_WIRE_BYTES
+    let offer_base: u64 = data_base + dc * 4u64
+    let expected: u64 = offer_base + oc * marrow.MENU_OFFER_WIRE_BYTES
     if src.len() != expected {
         return false
     }
-    let .Some(carried) = marrow.decode_stack_handle(src[36u64..60u64]) else {
+    let .Some(carried) = marrow.decode_stack_handle(src[40u64..64u64]) else {
         return false
+    }
+    let vk: u64 = 0u64
+    while vk < oc {
+        let off: u64 = offer_base + vk * marrow.MENU_OFFER_WIRE_BYTES
+        if marrow.decode_menu_offer(src[off..(off + marrow.MENU_OFFER_WIRE_BYTES)]).is_none() {
+            return false
+        }
+        vk += 1u64
     }
     let same_cid: bool = match st.info {
         .Some(prev) => prev.container_id == container_id,
@@ -264,6 +298,7 @@ pub fn rt_menu_apply_snapshot(mut st: MenuMirrorState, src: [u8]) -> bool {
         slot_count,
         player_slot_count,
         data_count,
+        offer_count,
     })
     st.carried = carried
     st.slots.clear()
@@ -276,12 +311,21 @@ pub fn rt_menu_apply_snapshot(mut st: MenuMirrorState, src: [u8]) -> bool {
         st.slots.push(sh)
         i += 1u64
     }
-    let data_base: u64 = MMN1_OPEN_PREFIX_BYTES + sc * marrow.STACK_HANDLE_WIRE_BYTES
     st.data.clear()
     let j: u64 = 0u64
     while j < dc {
         st.data.push(wire.get_i32_le(src, data_base + j * 4u64))
         j += 1u64
+    }
+    st.offers.clear()
+    let k: u64 = 0u64
+    while k < oc {
+        let off: u64 = offer_base + k * marrow.MENU_OFFER_WIRE_BYTES
+        let mo: marrow.MenuOffer = marrow.decode_menu_offer(
+            src[off..(off + marrow.MENU_OFFER_WIRE_BYTES)],
+        ) ?? marrow.menu_offer_empty()
+        st.offers.push(mo)
+        k += 1u64
     }
     true
 }
@@ -390,6 +434,41 @@ pub fn rt_menu_enqueue_place_recipe(
         arg2: recipe_id,
     })
     true
+}
+
+/// Validates and enqueues a `MenuWrite.menu_select_trade` action owned by `mod_slot`.
+///
+/// Returns `.Err(abi_vtable.SVC_ERR_BAD_ARG)` when `container_id` matches the open menu and
+/// `offer_index >= info.offer_count` (including non-merchant menus where `offer_count == 0`).
+/// Returns `.Ok(false)` cleanly when no menu is open, `container_id` does not match, or the
+/// bounded queue is full.
+pub fn rt_menu_enqueue_select_trade(
+    mut b: HostBridge,
+    mod_slot: u32,
+    container_id: i32,
+    offer_index: u32,
+) -> Result<bool, i32> {
+    let .Some(info) = b.menu.info else {
+        return .Ok(false)
+    }
+    if info.container_id != container_id {
+        return .Ok(false)
+    }
+    if offer_index >= info.offer_count {
+        return .Err(abi_vtable.SVC_ERR_BAD_ARG)
+    }
+    if b.menu.pending.len() >= marrow.MENU_MAX_PENDING_ACTIONS {
+        return .Ok(false)
+    }
+    b.menu.pending.push(PendingMenuAction {
+        mod_slot,
+        op: MMA1_OP_SELECT_TRADE,
+        container_id,
+        arg0: 0i32,
+        arg1: 0i32,
+        arg2: offer_index,
+    })
+    .Ok(true)
 }
 
 priv fn rt_refresh_menu_ring_cfg(

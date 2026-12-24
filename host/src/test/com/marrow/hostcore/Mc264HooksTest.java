@@ -800,10 +800,24 @@ public final class Mc264HooksTest {
             mem1[0] = 'M'; mem1[1] = 'E'; mem1[2] = 'M'; mem1[3] = '1';
             check(rt.publishEntityMirrorBatch(mem1, 0, mem1.length), "publishEntityMirrorBatch enqueued");
             check(rt.entityMirrorRing() != null, "entityMirrorRing allocated");
-            byte[] mmn1 = new byte[36];
+            byte[] mmn1 = new byte[40];
             mmn1[0] = 'M'; mmn1[1] = 'M'; mmn1[2] = 'N'; mmn1[3] = '1';
             check(rt.publishMenuMirrorSnapshot(mmn1, 0, mmn1.length), "publishMenuMirrorSnapshot enqueued");
-            check(rt.menuMirrorRing() != null, "menuMirrorRing allocated");
+            OffHeapRegion mmRegion = rt.menuMirrorRing();
+            check(mmRegion != null, "menuMirrorRing allocated");
+            int mmn1MaxBytes = 64 + 512 * 24 + 256 * 4 + 128 * 104;
+            check(mmn1MaxBytes == 26688 && mmn1MaxBytes * 2L < HostCoreRuntime.MENU_MIRROR_RING_CAPACITY,
+                "max MMN1 snapshot (with 128 offers) fits twice inside 64 KiB ring");
+            byte[] mmn1Max = new byte[mmn1MaxBytes];
+            mmn1Max[0] = 'M'; mmn1Max[1] = 'M'; mmn1Max[2] = 'N'; mmn1Max[3] = '1';
+            mmn1Max[4] = 1; // MMN1_FLAG_OPEN
+            mmn1Max[36] = (byte) 128; // offer_count = 128
+            check(rt.publishMenuMirrorSnapshot(mmn1Max, 0, mmn1Max.length), "publishMenuMirrorSnapshot max-size enqueued");
+            DualSpscRing mmRing = DualSpscRing.attach(mmRegion);
+            byte[] mmPop = new byte[mmn1MaxBytes];
+            check(mmRing.tryPop(mmPop) == 40, "menuMirrorRing pops 40 B closed MMN1");
+            check(mmRing.tryPop(mmPop) == mmn1MaxBytes && (mmPop[36] & 0xFF) == 128,
+                "menuMirrorRing pops 26688 B max MMN1 with offer_count=128");
             OffHeapRegion maRegion = rt.menuActionRing();
             check(maRegion != null, "menuActionRing allocated");
             DualSpscRing maRing = DualSpscRing.attach(maRegion);
@@ -813,8 +827,15 @@ public final class Mc264HooksTest {
             mma1[8] = 7; // container_id
             mma1[12] = 3; // button
             check(maRing.tryPush(mma1), "menuActionRing push");
+            byte[] mma1Trade = new byte[24];
+            mma1Trade[0] = 'M'; mma1Trade[1] = 'M'; mma1Trade[2] = 'A'; mma1Trade[3] = '1';
+            mma1Trade[4] = 4; // MMA1_OP_SELECT_TRADE
+            mma1Trade[8] = 9; // container_id
+            mma1Trade[20] = 5; // offer_index
+            check(maRing.tryPush(mma1Trade), "menuActionRing push select_trade");
             byte[] popped = new byte[24];
             check(rt.pollMenuAction(popped) == 24 && popped[4] == 2 && popped[8] == 7 && popped[12] == 3, "pollMenuAction FIFO");
+            check(rt.pollMenuAction(popped) == 24 && popped[4] == 4 && popped[8] == 9 && popped[20] == 5, "pollMenuAction FIFO select_trade");
             check(rt.pollMenuAction(popped) == -1, "pollMenuAction empty");
             check(maRing.tryPush(mma1), "menuActionRing push before clear");
             rt.clearMenuActionRing();

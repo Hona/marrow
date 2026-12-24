@@ -1808,6 +1808,8 @@ pub struct SimState {
     pub menu_carried: StackHandle
     /// `DataSlot` integer values of the currently open simulated client container menu.
     pub menu_data: Vec<i32>
+    /// Merchant trade offers of the currently open simulated client container menu.
+    pub menu_offers: Vec<MenuOffer>
     /// Ordered FIFO queue of accepted `MenuWrite` actions recorded by `SimHost`.
     pub menu_actions: Vec<SimMenuAction>
     /// Last `abi_vtable.SVC_ERR_*` recorded by `SimHost` for an invalid `MenuWrite` call (`0` when none).
@@ -1820,11 +1822,13 @@ pub const SIM_MENU_ACT_CLICK: u32 = 1u32
 pub const SIM_MENU_ACT_BUTTON: u32 = 2u32
 /// Discriminant for a queued `MenuWrite.menu_place_recipe` action in `SimMenuAction.op`.
 pub const SIM_MENU_ACT_PLACE_RECIPE: u32 = 3u32
+/// Discriminant for a queued `MenuWrite.menu_select_trade` action in `SimMenuAction.op`.
+pub const SIM_MENU_ACT_SELECT_TRADE: u32 = 4u32
 
 /// One queued `MenuWrite` action recorded by `SimHost`.
 @derive(Copy, Eq)
 pub struct SimMenuAction {
-    /// Action discriminant (`SIM_MENU_ACT_CLICK`, `SIM_MENU_ACT_BUTTON`, or `SIM_MENU_ACT_PLACE_RECIPE`).
+    /// Action discriminant (`SIM_MENU_ACT_CLICK`, `SIM_MENU_ACT_BUTTON`, `SIM_MENU_ACT_PLACE_RECIPE`, or `SIM_MENU_ACT_SELECT_TRADE`).
     pub op: u32
     /// Owning mod slot captured from `SimState.active_mod_slot`.
     pub mod_slot: u32
@@ -1840,6 +1844,8 @@ pub struct SimMenuAction {
     pub recipe_id: u32
     /// Whether to place the maximum craftable count for `SIM_MENU_ACT_PLACE_RECIPE`.
     pub use_max_items: bool
+    /// Merchant offer index for `SIM_MENU_ACT_SELECT_TRADE` (otherwise `0`).
+    pub offer_index: u32
 }
 
 /// Creates a fresh `SimState` with clean defaults (`mc_version = 12101`, `dt = 1/60`,
@@ -1997,6 +2003,7 @@ pub fn SimState.new() -> SimState {
         menu_slots: Vec.new<StackHandle>()
         menu_carried: stack_handle_empty()
         menu_data: Vec.new<i32>()
+        menu_offers: Vec.new<MenuOffer>()
         menu_actions: Vec.new<SimMenuAction>()
         menu_last_error: 0i32
     }

@@ -32,6 +32,7 @@ import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
 import net.minecraft.client.renderer.entity.NoopRenderer;
@@ -43,6 +44,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
+import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -70,10 +72,13 @@ import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.DataSlot;
 import net.minecraft.world.inventory.MenuType;
+import net.minecraft.world.inventory.MerchantMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.display.RecipeDisplayId;
+import net.minecraft.world.item.trading.MerchantOffer;
+import net.minecraft.world.item.trading.MerchantOffers;
 import net.minecraft.world.item.Rarity;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
@@ -113,16 +118,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private static final int MMN1_MAGIC = 0x314E_4D4D;
     private static final int MMN1_FLAG_OPEN = 1 << 0;
-    private static final int MMN1_HEADER_BYTES = 36;
-    private static final int MMN1_OPEN_PREFIX_BYTES = 60;
+    private static final int MMN1_HEADER_BYTES = 40;
+    private static final int MMN1_OPEN_PREFIX_BYTES = 64;
     private static final int MENU_MAX_SLOTS = 512;
     private static final int MENU_MAX_DATA_SLOTS = 256;
-    private static final int MMN1_MAX_RECORD_BYTES = MMN1_OPEN_PREFIX_BYTES + MENU_MAX_SLOTS * 24 + MENU_MAX_DATA_SLOTS * 4;
+    private static final int MENU_MAX_OFFERS = 128;
+    private static final int MENU_OFFER_BYTES = 104;
+    private static final int MMN1_MAX_RECORD_BYTES =
+        MMN1_OPEN_PREFIX_BYTES + MENU_MAX_SLOTS * 24 + MENU_MAX_DATA_SLOTS * 4 + MENU_MAX_OFFERS * MENU_OFFER_BYTES;
     private static final int MMA1_MAGIC = 0x3141_4D4D;
     private static final int MMA1_RECORD_BYTES = 24;
     private static final int MMA1_OP_CLICK = 1;
     private static final int MMA1_OP_BUTTON = 2;
     private static final int MMA1_OP_PLACE_RECIPE = 3;
+    private static final int MMA1_OP_SELECT_TRADE = 4;
     private static final int MENU_MAX_ACTIONS_PER_TICK = 256;
     private static final ContainerInput[] CONTAINER_INPUTS = ContainerInput.values();
 
@@ -1500,6 +1509,25 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         putLe64(buf, off + 16, aux);
     }
 
+    private void putMenuOffer(byte[] buf, int off, MerchantOffer offer) {
+        if (offer == null) {
+            java.util.Arrays.fill(buf, off, off + MENU_OFFER_BYTES, (byte) 0);
+            return;
+        }
+        ItemStack baseCostA = offer.getBaseCostA();
+        putStackHandle(buf, off, offer.getCostA());
+        putStackHandle(buf, off + 24, offer.getCostB());
+        putStackHandle(buf, off + 48, offer.getResult());
+        putLe32(buf, off + 72, (baseCostA != null && !baseCostA.isEmpty()) ? Math.max(0, baseCostA.getCount()) : 0);
+        putLe32(buf, off + 76, Math.max(0, offer.getUses()));
+        putLe32(buf, off + 80, Math.max(0, offer.getMaxUses()));
+        putLe32(buf, off + 84, Math.max(0, offer.getXp()));
+        putLe32(buf, off + 88, offer.getSpecialPriceDiff());
+        putLe32(buf, off + 92, offer.getDemand());
+        putLe32(buf, off + 96, Float.floatToRawIntBits(offer.getPriceMultiplier()));
+        putLe32(buf, off + 100, offer.isOutOfStock() ? 1 : 0);
+    }
+
     private void pruneMenuDataSlots(AbstractContainerMenu activeMenu, AbstractContainerMenu invMenu) {
         if (menuDataSlots.isEmpty()) {
             return;
@@ -1540,7 +1568,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ArrayList<DataSlot> dataList = menuDataSlots.get(menu);
         int dataCount = dataList != null ? Math.min(dataList.size(), MENU_MAX_DATA_SLOTS) : 0;
-        int total = MMN1_OPEN_PREFIX_BYTES + slotCount * 24 + dataCount * 4;
+        MerchantOffers offers = (menu instanceof MerchantMenu merchantMenu) ? merchantMenu.getOffers() : null;
+        int offerCount = offers != null ? Math.min(offers.size(), MENU_MAX_OFFERS) : 0;
+        int dataBase = MMN1_OPEN_PREFIX_BYTES + slotCount * 24;
+        int offerBase = dataBase + dataCount * 4;
+        int total = offerBase + offerCount * MENU_OFFER_BYTES;
         byte[] buf = menuSnapBuf;
         putLe32(buf, 0, MMN1_MAGIC);
         putLe32(buf, 4, MMN1_FLAG_OPEN);
@@ -1550,14 +1582,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         putLe32(buf, 24, slotCount);
         putLe32(buf, 28, playerSlotCount);
         putLe32(buf, 32, dataCount);
-        putStackHandle(buf, 36, menu.getCarried());
+        putLe32(buf, 36, offerCount);
+        putStackHandle(buf, 40, menu.getCarried());
         for (int i = 0; i < slotCount; i++) {
             Slot s = menu.slots.get(i);
             putStackHandle(buf, MMN1_OPEN_PREFIX_BYTES + i * 24, s != null ? s.getItem() : null);
         }
-        int dataBase = MMN1_OPEN_PREFIX_BYTES + slotCount * 24;
         for (int i = 0; i < dataCount; i++) {
             putLe32(buf, dataBase + i * 4, dataList.get(i).get());
+        }
+        for (int i = 0; i < offerCount; i++) {
+            putMenuOffer(buf, offerBase + i * MENU_OFFER_BYTES, offers.get(i));
         }
         long snapHash = Xxh64.hash(buf, 0, total, 0L);
         if (!lastMenuOpen || total != lastMenuSnapLen || snapHash != lastMenuSnapHash) {
@@ -1619,6 +1654,29 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 case MMA1_OP_PLACE_RECIPE -> {
                     gm.handlePlaceRecipe(containerId, new RecipeDisplayId(arg2), arg1 != 0);
+                    executed++;
+                }
+                case MMA1_OP_SELECT_TRADE -> {
+                    if (!(menu instanceof MerchantMenu merchantMenu)) {
+                        runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped menu_select_trade on non-merchant menu");
+                        continue;
+                    }
+                    MerchantOffers offers = merchantMenu.getOffers();
+                    int offerCount = offers != null ? offers.size() : 0;
+                    if (arg2 < 0 || arg2 >= offerCount) {
+                        runtime.diagnostics().warn(
+                            "MENU_ACTION_BAD",
+                            "Dropped menu_select_trade with out-of-range offer=" + Integer.toUnsignedString(arg2));
+                        continue;
+                    }
+                    ClientPacketListener conn = mc.getConnection();
+                    if (conn == null) {
+                        runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped menu_select_trade with no active connection");
+                        continue;
+                    }
+                    merchantMenu.setSelectionHint(arg2);
+                    merchantMenu.tryMoveItems(arg2);
+                    conn.send(new ServerboundSelectTradePacket(arg2));
                     executed++;
                 }
                 default -> runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped unknown MMA1 op=" + op);

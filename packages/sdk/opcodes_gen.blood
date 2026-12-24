@@ -167,6 +167,8 @@ pub const OP_UI_MENU_SLOTS: u32 = 0x0528u32
 pub const OP_UI_MENU_CARRIED: u32 = 0x0529u32
 /// Generated SDK vtable opcode for `OP_UI_MENU_DATA`.
 pub const OP_UI_MENU_DATA: u32 = 0x052Au32
+/// Generated SDK vtable opcode for `OP_UI_MENU_OFFERS`.
+pub const OP_UI_MENU_OFFERS: u32 = 0x052Bu32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -337,12 +339,14 @@ pub const OP_MW_MENU_CLICK: u32 = 0x0C01u32
 pub const OP_MW_MENU_BUTTON: u32 = 0x0C02u32
 /// Generated SDK vtable opcode for `OP_MW_MENU_PLACE_RECIPE`.
 pub const OP_MW_MENU_PLACE_RECIPE: u32 = 0x0C03u32
+/// Generated SDK vtable opcode for `OP_MW_MENU_SELECT_TRADE`.
+pub const OP_MW_MENU_SELECT_TRADE: u32 = 0x0C04u32
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 167u32
+pub const SDK_OP_COUNT: u32 = 169u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x13E472F0437161D7u64
+pub const SDK_SCHEMA_HASH: u64 = 0xADA51886094E9D5Du64
 
 /// Returns the service group ID encoded in the upper bits of `op` (`op >> 8`).
 pub fn op_service_id(op: u32) -> u32 {
@@ -362,14 +366,14 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 3u32,
         3u32 => 4u32,
         4u32 => 4u32,
-        5u32 => 42u32,
+        5u32 => 43u32,
         6u32 => 24u32,
         7u32 => 18u32,
         8u32 => 27u32,
         9u32 => 5u32,
         10u32 => 5u32,
         11u32 => 3u32,
-        12u32 => 3u32,
+        12u32 => 4u32,
         _ => 0u32,
     }
 }
