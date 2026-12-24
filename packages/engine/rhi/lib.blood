@@ -1,3 +1,5 @@
+namespace rhi
+
 // Pure-Blood Renderpearl-aligned RHI service contract (Tier 1, zero deps, zero caps).
 //
 // Grounded against Minecraft Java Edition 26.4.1 (`com.mojang.renderpearl.api.*`

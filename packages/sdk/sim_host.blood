@@ -1730,6 +1730,8 @@ pub struct SimState {
     pub particle_draws: Vec<ParticleDrawBatch>
     /// Recorded volumetric beam draw batches emitted via `Gpu.beam_draw` (cleared on frame advance).
     pub volumetric_beams: Vec<BeamDrawCall>
+    /// Scoped bone palettes, composable camera impulses, custom SPIR-V materials, and queued VFX draws.
+    pub vfx: SimGpuVfxState
     /// Set to `true` by `Save.mark_dirty` and `Save.save_blob`.
     pub save_dirty: bool
     /// Optional definition ID overrides populated via `sim_register_def`.
@@ -1904,6 +1906,7 @@ pub fn SimState.new() -> SimState {
         bone_uploads: Vec.new<BoneUpload>()
         particle_draws: Vec.new<ParticleDrawBatch>()
         volumetric_beams: Vec.new<BeamDrawCall>()
+        vfx: SimGpuVfxState.new()
         save_dirty: false
         def_ids: Map.new<u64, u32>()
         canonical_hashes: Map.new<u64, u64>()
@@ -2509,6 +2512,7 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.bone_uploads.clear()
         st.particle_draws.clear()
         st.volumetric_beams.clear()
+        SimGpuVfxState.clear_frame(mut st.vfx)
         st.terrain_host_pass_mask = 0u8
         st.terrain_host_pass_calls = 0u32
         st.last_terrain_host_pass = 0xFFu8

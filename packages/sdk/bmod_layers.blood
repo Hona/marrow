@@ -2213,6 +2213,80 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         }
         decode_camera_pose(out[0u64..n]) ?? camera_pose_empty()
     }
+    fn bone_palette_alloc(count: u16) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return 0u64 }
+        let req: [u8; 2] = [0u8; 2]
+        wire.put_u16_le(mut req, 0u64, count)
+        bmod_call_u64(ctx, abi_vtable.SVC_GPU, OP_GPU_BONE_PALETTE_ALLOC, req)
+    }
+    fn bone_palette_free(handle: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, handle)
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_BONE_PALETTE_FREE, req)
+    }
+    fn camera_impulse(trauma: f32, fov_kick: f32, roll_kick_deg_s: f32, hitstop_s: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut req, 0u64, trauma.to_bits())
+        wire.put_u32_le(mut req, 4u64, fov_kick.to_bits())
+        wire.put_u32_le(mut req, 8u64, roll_kick_deg_s.to_bits())
+        wire.put_u32_le(mut req, 12u64, hitstop_s.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_CAMERA_IMPULSE, req)
+    }
+    fn material_create(desc_16b: [u8], vert_spv: [u8], frag_spv: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return 0u32 }
+        if !gpu_material_desc_ok(desc_16b) || !gpu_spirv_header_ok(vert_spv) || !gpu_spirv_header_ok(frag_spv) { return 0u32 }
+        let total: u64 = 24u64 + vert_spv.len() + frag_spv.len()
+        let req: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        let _d: u64 = copy_bytes_into(desc_16b, mut req[0u64..16u64])
+        wire.put_u32_le(mut req, 16u64, vert_spv.len().to_u32())
+        wire.put_u32_le(mut req, 20u64, frag_spv.len().to_u32())
+        let _v: u64 = copy_bytes_into(vert_spv, mut req[24u64..(24u64 + vert_spv.len())])
+        let _f: u64 = copy_bytes_into(frag_spv, mut req[(24u64 + vert_spv.len())..total])
+        bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_MATERIAL_CREATE, req.view_of())
+    }
+    fn vfx_draw(material_id: u32, tex_id: u32, verts_24b: [u8], indices: [u32]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        let ib: u64 = indices.len() * 4u64
+        let total: u64 = 16u64 + verts_24b.len() + ib
+        let req: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        wire.put_u32_le(mut req, 0u64, material_id)
+        wire.put_u32_le(mut req, 4u64, tex_id)
+        wire.put_u32_le(mut req, 8u64, verts_24b.len().to_u32())
+        wire.put_u32_le(mut req, 12u64, indices.len().to_u32())
+        let _v: u64 = copy_bytes_into(verts_24b, mut req[16u64..(16u64 + verts_24b.len())])
+        let base: u64 = 16u64 + verts_24b.len()
+        let i: u64 = 0u64
+        while i < indices.len() { wire.put_u32_le(mut req, base + i * 4u64, indices[i]); i += 1u64 }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_VFX_DRAW, req.view_of())
+    }
+    fn decal_draw(material_id: u32, decals_64b: [u8]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        let total: u64 = 4u64 + decals_64b.len()
+        let req: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        wire.put_u32_le(mut req, 0u64, material_id)
+        let _c: u64 = copy_bytes_into(decals_64b, mut req[4u64..total])
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_DECAL_DRAW, req.view_of())
+    }
+    fn light_emit(lights_32b: [u8]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_LIGHT_EMIT, lights_32b)
+    }
+    fn post_pass(priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return 0u32 }
+        if !gpu_spirv_header_ok(frag_spv) || push_bytes.len() > GPU_MAX_PUSH_BYTES.to_u64() { return 0u32 }
+        let total: u64 = 16u64 + frag_spv.len() + push_bytes.len()
+        let req: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        wire.put_i32_le(mut req, 0u64, priority)
+        req[4u64] = blend
+        req[5u64] = if reads_depth { 1u8 } else { 0u8 }
+        wire.put_u32_le(mut req, 8u64, frag_spv.len().to_u32())
+        wire.put_u32_le(mut req, 12u64, push_bytes.len().to_u32())
+        let _f: u64 = copy_bytes_into(frag_spv, mut req[16u64..(16u64 + frag_spv.len())])
+        let _p: u64 = copy_bytes_into(push_bytes, mut req[(16u64 + frag_spv.len())..total])
+        bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_POST_PASS, req.view_of())
+    }
 }
 
 // ---------------------------------------------------------------------------

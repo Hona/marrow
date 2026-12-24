@@ -13408,7 +13408,7 @@ test "v99_rt_shutdown_clears_256_custom_textures_preserves_unrelated" {
 
             let px: [u8; 4] = [10u8, 20u8, 30u8, 255u8]
             let req: Vec<u8> = marrow.encode_tex_upload_rgba8_req(1u32, 1u32, px, 0u32)
-            assert svc_dispatch_gpu(bh, marrow.OP_GPU_TEX_UPLOAD_RGBA8, req.view_of(), out_addr, 4u32) == 4i32
+            assert svc_dispatch_gpu(bh, 0u32, marrow.OP_GPU_TEX_UPLOAD_RGBA8, req.view_of(), out_addr, 4u32) == 4i32
             assert raw_read_u32(out_addr) == 0u32
 
             rt_shutdown()
@@ -13420,7 +13420,7 @@ test "v99_rt_shutdown_clears_256_custom_textures_preserves_unrelated" {
 
             // Re-init in the same process succeeds on the first custom texture upload.
             assert rt_init(f_addr, 0u64) == 0i32
-            assert svc_dispatch_gpu(bh, marrow.OP_GPU_TEX_UPLOAD_RGBA8, req.view_of(), out_addr, 4u32) == 4i32
+            assert svc_dispatch_gpu(bh, 0u32, marrow.OP_GPU_TEX_UPLOAD_RGBA8, req.view_of(), out_addr, 4u32) == 4i32
             assert raw_read_u32(out_addr) != 0u32
 
             rt_shutdown()

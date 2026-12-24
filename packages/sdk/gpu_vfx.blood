@@ -1,0 +1,379 @@
+namespace marrow
+
+// Minimal, orthogonal SDK v3 GPU VFX, scoped bone-palette, composable camera-impulse,
+// and custom SPIR-V material / post-pass types and validators (zero new SDK deps).
+
+/// Built-in material handle: 24 B `RibbonVertex` alpha-blended VFX (matches `rhi.MRHI_HANDLE_PIPE_VFX_ALPHA`).
+pub const GPU_MAT_VFX_ALPHA: u32 = 6u32
+/// Built-in material handle: 24 B `RibbonVertex` additive VFX (matches `rhi.MRHI_HANDLE_PIPE_VFX_ADDITIVE`).
+pub const GPU_MAT_VFX_ADDITIVE: u32 = 7u32
+/// Built-in material handle: 32 B `Vertex32` opaque skinned/lit mesh (matches `rhi.MRHI_HANDLE_PIPE_V32_OPAQUE`).
+pub const GPU_MAT_V32_OPAQUE: u32 = 8u32
+/// Built-in material handle: 24 B depth-biased alpha-blended decal (matches `rhi.MRHI_HANDLE_PIPE_DECAL_ALPHA`).
+pub const GPU_MAT_DECAL_ALPHA: u32 = 9u32
+/// First handle ID allocated for custom mod materials and post passes (matches `rhi.MRHI_FIRST_USER_HANDLE`).
+pub const GPU_MAT_FIRST_USER: u32 = 16u32
+
+/// Byte stride of one camera-relative `RibbonVertex` (`pos:f32x3, uv:f32x2, color:rgba8`).
+pub const GPU_VFX_VERTEX_BYTES: u64 = 24u64
+/// Byte stride of one `std140` `DecalDesc`.
+pub const GPU_DECAL_BYTES: u64 = 64u64
+/// Byte stride of one `std140` `DynamicLight`.
+pub const GPU_LIGHT_BYTES: u64 = 32u64
+/// Maximum dynamic point lights uploaded into `HANDLE_LIGHTS_UBO` per frame.
+pub const GPU_MAX_FRAME_LIGHTS: u64 = 16u64
+/// Exact byte size of the encoded `MaterialDesc` passed to `Gpu.material_create`:
+/// `queue:u8@0, blend:u8@1, depth_cmp:u8@2, flags:u8@3 (bit0=depth_write, bit1=double_sided, bit2=reads_depth),
+///  tex_count:u8@4, pad:[u8;3]@5, push_bytes:u32@8, reserved:u32@12`.
+pub const GPU_MATERIAL_DESC_BYTES: u64 = 16u64
+/// Maximum push-constant bytes for a custom material or post pass.
+pub const GPU_MAX_PUSH_BYTES: u32 = 128u32
+/// Maximum SPIR-V byte length accepted per shader stage over `CMD_MRHI_RESOURCE` (`28 KiB`).
+pub const GPU_MAX_SPIRV_BYTES: u64 = 28u64 * 1024u64
+/// Total GPU bone-palette capacity (`0` is permanently pinned to identity for rigid meshes; `1..=255` are allocatable).
+pub const GPU_BONE_PALETTE_CAP: u16 = 256u16
+/// Maximum concurrent `bone_palette_alloc` spans.
+pub const GPU_MAX_BONE_SPANS: u64 = 128u64
+/// Maximum custom materials + post passes live simultaneously.
+pub const GPU_MAX_CUSTOM_MATERIALS: u64 = 256u64
+/// Maximum queued `vfx_draw` calls per frame.
+pub const GPU_MAX_VFX_DRAWS: u64 = 256u64
+/// Maximum queued `DecalDesc` records per frame.
+pub const GPU_MAX_FRAME_DECALS: u64 = 128u64
+/// SPIR-V little-endian magic word (`0x07230203`).
+pub const GPU_SPIRV_MAGIC: u32 = 0x0723_0203u32
+
+/// Packs `(offset, count, gen)` into a 64-bit generational bone-palette handle (`0` is invalid).
+@budget(max_heap_allocs: 0)
+pub fn bone_palette_pack(offset: u16, count: u16, gen: u32) -> u64 {
+    (gen.to_u64() << 32u64) | (count.to_u64() << 16u64) | offset.to_u64()
+}
+
+/// Extracts the starting bone index (`1..=255`) from a packed bone-palette handle.
+@budget(max_heap_allocs: 0)
+pub fn bone_palette_offset(handle: u64) -> u16 { (handle & 0xFFFFu64).to_u16() }
+
+/// Extracts the reserved bone count from a packed bone-palette handle.
+@budget(max_heap_allocs: 0)
+pub fn bone_palette_count(handle: u64) -> u16 { ((handle >> 16u64) & 0xFFFFu64).to_u16() }
+
+/// Extracts the non-zero generation counter from a packed bone-palette handle.
+@budget(max_heap_allocs: 0)
+pub fn bone_palette_gen(handle: u64) -> u32 { ((handle >> 32u64) & 0xFFFF_FFFFu64).to_u32() }
+
+/// Validates a 20-byte SPIR-V module header and size cap with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn gpu_spirv_header_ok(spv: [u8]) -> bool {
+    if spv.len() < 20u64 || spv.len() > GPU_MAX_SPIRV_BYTES || (spv.len() & 3u64) != 0u64 {
+        return false
+    }
+    let magic: u32 = wire.get_u32_le(spv, 0u64)
+    let ver: u32 = wire.get_u32_le(spv, 4u64)
+    let bound: u32 = wire.get_u32_le(spv, 12u64)
+    let schema: u32 = wire.get_u32_le(spv, 16u64)
+    magic == GPU_SPIRV_MAGIC && ver != 0u32 && bound != 0u32 && schema == 0u32
+}
+
+/// Validates a 16-byte encoded `MaterialDesc`, rejecting depth read/write hazards and bad limits.
+@budget(max_heap_allocs: 0)
+pub fn gpu_material_desc_ok(desc: [u8]) -> bool {
+    if desc.len() != GPU_MATERIAL_DESC_BYTES { return false }
+    let blend: u8 = desc[1u64]
+    let depth_cmp: u8 = desc[2u64]
+    let flags: u8 = desc[3u64]
+    let tex_count: u8 = desc[4u64]
+    let push_bytes: u32 = wire.get_u32_le(desc, 8u64)
+    let depth_write: bool = (flags & 1u8) != 0u8
+    let reads_depth: bool = (flags & 4u8) != 0u8
+    if blend > 4u8 || depth_cmp > 7u8 || tex_count > 8u8 { return false }
+    if push_bytes > GPU_MAX_PUSH_BYTES || (push_bytes & 3u32) != 0u32 { return false }
+    if depth_write && reads_depth { return false }
+    true
+}
+
+/// Encodes a 16-byte `MaterialDesc` for `Gpu.material_create`.
+@budget(max_heap_allocs: 0)
+pub fn encode_material_desc(
+    queue: u8, blend: u8, depth_cmp: u8,
+    depth_write: bool, double_sided: bool, reads_depth: bool,
+    tex_count: u8, push_bytes: u32,
+) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    out[0u64] = queue
+    out[1u64] = blend
+    out[2u64] = depth_cmp
+    let fl: u8 = (if depth_write { 1u8 } else { 0u8 })
+        | (if double_sided { 2u8 } else { 0u8 })
+        | (if reads_depth { 4u8 } else { 0u8 })
+    out[3u64] = fl
+    out[4u64] = tex_count
+    wire.put_u32_le(mut out, 8u64, push_bytes)
+    out
+}
+
+/// One live, mod-owned bone-palette allocation inside `1..=255`.
+@derive(Copy, Eq)
+pub struct SimBoneSpan {
+    /// Owning mod slot.
+    pub owner_slot: u32,
+    /// Starting bone index (`>= 1`).
+    pub offset: u16,
+    /// Reserved bone count (`>= 1`).
+    pub count: u16,
+    /// Non-zero generation counter.
+    pub gen: u32,
+}
+
+/// Accumulated additive camera impulses for the current frame (composable across mods).
+@derive(Copy, Eq)
+pub struct SimCameraImpulse {
+    /// Accumulated shake trauma in `[0, 1]`.
+    pub trauma: f32,
+    /// Summed FOV spring velocity impulse.
+    pub fov_kick: f32,
+    /// Summed roll spring velocity impulse (deg/s).
+    pub roll_kick_deg_s: f32,
+    /// Maximum requested hitstop duration in seconds (`0..=0.5`).
+    pub hitstop_s: f32,
+}
+
+/// One registered custom SPIR-V material metadata entry.
+@derive(Copy, Eq)
+pub struct SimMaterial {
+    /// Assigned `MRHI` pipeline handle (`>= 16`).
+    pub id: u32,
+    /// Packed descriptor flags (`blend | depth_write<<8 | double_sided<<9 | reads_depth<<10 | depth_cmp<<16`).
+    pub flags: u32,
+    /// Push-constant byte size.
+    pub push_bytes: u32,
+}
+
+/// One queued 24-byte `RibbonVertex` indexed draw call.
+pub struct SimVfxDraw {
+    /// Built-in (`6`, `7`, `9`) or custom (`>= 16`) material handle.
+    pub material_id: u32,
+    /// Custom texture handle (`0` selects built-in 1x1 white).
+    pub tex_id: u32,
+    /// Packed camera-relative 24-byte `RibbonVertex` records.
+    pub verts_24b: Vec<u8>,
+    /// Packed `u32` triangle indices (multiple of 3).
+    pub indices: Vec<u32>,
+}
+
+/// One queued fullscreen SPIR-V post-processing pass.
+pub struct SimPostPass {
+    /// Assigned `MRHI` pipeline handle (`>= 16`).
+    pub id: u32,
+    /// Execution order (lower runs first).
+    pub priority: i32,
+    /// Blend preset (`0..=4`).
+    pub blend: u8,
+    /// Whether the pass samples scene depth.
+    pub reads_depth: bool,
+    /// Push-constant bytes (`0..=128`, multiple of 4).
+    pub push_bytes: Vec<u8>,
+}
+
+/// Shared SDK v3 VFX, bone-palette, and camera-impulse state stored on `SimState`.
+pub struct SimGpuVfxState {
+    /// Live mod-owned bone-palette spans (`1..=255`; bone `0` stays identity).
+    pub bone_spans: Vec<SimBoneSpan>,
+    /// Next generation counter for `bone_palette_alloc`.
+    pub next_bone_gen: u32,
+    /// Next user `MRHI` pipeline handle (`>= 16`).
+    pub next_mat_id: u32,
+    /// Registered custom SPIR-V materials.
+    pub materials: Vec<SimMaterial>,
+    /// Accumulated additive camera impulse for the active frame.
+    pub impulse: SimCameraImpulse,
+    /// Queued `Gpu.vfx_draw` calls (cleared on frame advance / MRHI flush).
+    pub vfx_draws: Vec<SimVfxDraw>,
+    /// Queued 64-byte `std140` `DecalDesc` payloads (cleared on frame advance / MRHI flush).
+    pub decals_64b: Vec<u8>,
+    /// Queued 32-byte `std140` `DynamicLight` payloads, capped at `16` lights (cleared on frame advance / MRHI flush).
+    pub lights_32b: Vec<u8>,
+    /// Queued fullscreen post passes for the active frame.
+    pub post_passes: Vec<SimPostPass>,
+}
+
+/// Creates an empty `SimGpuVfxState`.
+pub fn SimGpuVfxState.new() -> SimGpuVfxState {
+    SimGpuVfxState {
+        bone_spans: Vec.new<SimBoneSpan>(),
+        next_bone_gen: 1u32,
+        next_mat_id: GPU_MAT_FIRST_USER,
+        materials: Vec.new<SimMaterial>(),
+        impulse: SimCameraImpulse { trauma: 0.0f32, fov_kick: 0.0f32, roll_kick_deg_s: 0.0f32, hitstop_s: 0.0f32 },
+        vfx_draws: Vec.new<SimVfxDraw>(),
+        decals_64b: Vec.new<u8>(),
+        lights_32b: Vec.new<u8>(),
+        post_passes: Vec.new<SimPostPass>(),
+    }
+}
+
+/// Clears per-frame transient queues while preserving live bone palettes and registered materials.
+pub fn SimGpuVfxState.clear_frame(mut s: SimGpuVfxState) {
+    s.impulse = SimCameraImpulse { trauma: 0.0f32, fov_kick: 0.0f32, roll_kick_deg_s: 0.0f32, hitstop_s: 0.0f32 }
+    s.vfx_draws.clear()
+    s.decals_64b.clear()
+    s.lights_32b.clear()
+    s.post_passes.clear()
+}
+
+/// Allocates a disjoint, mod-owned slice of `count` bones in `1..=255` (returns `0` on failure).
+pub fn SimGpuVfxState.alloc_bones(mut s: SimGpuVfxState, owner_slot: u32, count: u16) -> u64 {
+    if count == 0u16 || count >= GPU_BONE_PALETTE_CAP || s.bone_spans.len() >= GPU_MAX_BONE_SPANS {
+        return 0u64
+    }
+    let cand: u32 = 1u32
+    let cap: u32 = GPU_BONE_PALETTE_CAP.to_u32()
+    let cnt: u32 = count.to_u32()
+    let moved: bool = true
+    while moved {
+        if cand + cnt > cap { return 0u64 }
+        moved = false
+        let i: u64 = 0u64
+        while i < s.bone_spans.len() {
+            let sp: SimBoneSpan = s.bone_spans[i]
+            let s0: u32 = sp.offset.to_u32()
+            let s1: u32 = s0 + sp.count.to_u32()
+            if cand < s1 && s0 < cand + cnt {
+                cand = s1
+                moved = true
+                break
+            }
+            i += 1u64
+        }
+    }
+    let g: u32 = if s.next_bone_gen == 0u32 { 1u32 } else { s.next_bone_gen }
+    s.next_bone_gen = if g == 0xFFFF_FFFFu32 { 1u32 } else { g + 1u32 }
+    let off: u16 = cand.to_u16()
+    s.bone_spans.push(SimBoneSpan { owner_slot: owner_slot, offset: off, count: count, gen: g })
+    bone_palette_pack(off, count, g)
+}
+
+/// Frees a bone-palette handle iff it is live, matches generation, and is owned by `owner_slot`.
+pub fn SimGpuVfxState.free_bones(mut s: SimGpuVfxState, owner_slot: u32, handle: u64) -> bool {
+    let off: u16 = bone_palette_offset(handle)
+    let cnt: u16 = bone_palette_count(handle)
+    let g: u32 = bone_palette_gen(handle)
+    if g == 0u32 || cnt == 0u16 || off == 0u16 { return false }
+    let i: u64 = 0u64
+    while i < s.bone_spans.len() {
+        let sp: SimBoneSpan = s.bone_spans[i]
+        if sp.owner_slot == owner_slot && sp.offset == off && sp.count == cnt && sp.gen == g {
+            let last: u64 = s.bone_spans.len() - 1u64
+            if i != last { s.bone_spans[i] = s.bone_spans[last] }
+            try { let _ = s.bone_spans.pop()? } catch { std.NotFound { .. } => () }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Accumulates an additive camera impulse (rejecting non-finite inputs).
+pub fn SimGpuVfxState.add_impulse(mut s: SimGpuVfxState, trauma: f32, fov_kick: f32, roll_kick: f32, hitstop_s: f32) -> bool {
+    if !std.f32.is_finite(trauma) || !std.f32.is_finite(fov_kick) || !std.f32.is_finite(roll_kick) || !std.f32.is_finite(hitstop_s) {
+        return false
+    }
+    if trauma > 0.0f32 {
+        let nt: f32 = s.impulse.trauma + trauma
+        s.impulse.trauma = if nt > 1.0f32 { 1.0f32 } else { nt }
+    }
+    s.impulse.fov_kick += fov_kick
+    s.impulse.roll_kick_deg_s += roll_kick
+    if hitstop_s > 0.0f32 {
+        let hs: f32 = if hitstop_s > 0.5f32 { 0.5f32 } else { hitstop_s }
+        if hs > s.impulse.hitstop_s { s.impulse.hitstop_s = hs }
+    }
+    true
+}
+
+/// Returns `true` when `mat_id` is a valid built-in VFX/decal material or a registered custom material.
+pub fn SimGpuVfxState.material_is_valid(s: SimGpuVfxState, mat_id: u32) -> bool {
+    if mat_id == GPU_MAT_VFX_ALPHA || mat_id == GPU_MAT_VFX_ADDITIVE || mat_id == GPU_MAT_DECAL_ALPHA {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < s.materials.len() {
+        if s.materials[i].id == mat_id { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates and allocates a custom material handle (`>= 16`, or `0` on failure).
+pub fn SimGpuVfxState.create_material(mut s: SimGpuVfxState, desc: [u8], vert_spv: [u8], frag_spv: [u8]) -> (u32, u32, u32) {
+    if !gpu_material_desc_ok(desc) || !gpu_spirv_header_ok(vert_spv) || !gpu_spirv_header_ok(frag_spv) {
+        return (0u32, 0u32, 0u32)
+    }
+    if s.materials.len() >= GPU_MAX_CUSTOM_MATERIALS || s.next_mat_id < GPU_MAT_FIRST_USER {
+        return (0u32, 0u32, 0u32)
+    }
+    let id: u32 = s.next_mat_id
+    s.next_mat_id = if id == 0xFFFF_FFFFu32 { 0u32 } else { id + 1u32 }
+    let flags: u32 = desc[1u64].to_u32()
+        | (desc[3u64].to_u32() << 8u32)
+        | (desc[2u64].to_u32() << 16u32)
+    let pb: u32 = wire.get_u32_le(desc, 8u64)
+    s.materials.push(SimMaterial { id: id, flags: flags, push_bytes: pb })
+    (id, flags, pb)
+}
+
+/// Validates and queues a 24-byte `RibbonVertex` indexed draw call.
+pub fn SimGpuVfxState.push_vfx(mut s: SimGpuVfxState, mat_id: u32, tex_id: u32, verts_24b: [u8], indices: [u32]) -> bool {
+    if !s.material_is_valid(mat_id) || s.vfx_draws.len() >= GPU_MAX_VFX_DRAWS { return false }
+    if verts_24b.len() == 0u64 || (verts_24b.len() % GPU_VFX_VERTEX_BYTES) != 0u64 { return false }
+    if indices.len() == 0u64 || (indices.len() % 3u64) != 0u64 { return false }
+    let vc: u64 = verts_24b.len() / GPU_VFX_VERTEX_BYTES
+    let ii: u64 = 0u64
+    while ii < indices.len() {
+        if indices[ii].to_u64() >= vc { return false }
+        ii += 1u64
+    }
+    let vv: Vec<u8> = Vec.with_capacity<u8>(verts_24b.len())
+    let vi: u64 = 0u64
+    while vi < verts_24b.len() { vv.push(verts_24b[vi]); vi += 1u64 }
+    let iv: Vec<u32> = Vec.with_capacity<u32>(indices.len())
+    let k: u64 = 0u64
+    while k < indices.len() { iv.push(indices[k]); k += 1u64 }
+    s.vfx_draws.push(SimVfxDraw { material_id: mat_id, tex_id: tex_id, verts_24b: move vv, indices: move iv })
+    true
+}
+
+/// Validates and queues packed 64-byte `std140` `DecalDesc` records.
+pub fn SimGpuVfxState.push_decals(mut s: SimGpuVfxState, decals_64b: [u8]) -> bool {
+    if decals_64b.len() == 0u64 || (decals_64b.len() % GPU_DECAL_BYTES) != 0u64 { return false }
+    let cur: u64 = s.decals_64b.len() / GPU_DECAL_BYTES
+    let add: u64 = decals_64b.len() / GPU_DECAL_BYTES
+    if add > GPU_MAX_FRAME_DECALS || cur > GPU_MAX_FRAME_DECALS - add { return false }
+    let i: u64 = 0u64
+    while i < decals_64b.len() { s.decals_64b.push(decals_64b[i]); i += 1u64 }
+    true
+}
+
+/// Validates and queues packed 32-byte `std140` `DynamicLight` records (up to `16` per frame).
+pub fn SimGpuVfxState.push_lights(mut s: SimGpuVfxState, lights_32b: [u8]) -> bool {
+    if lights_32b.len() == 0u64 || (lights_32b.len() % GPU_LIGHT_BYTES) != 0u64 { return false }
+    let cur: u64 = s.lights_32b.len() / GPU_LIGHT_BYTES
+    let add: u64 = lights_32b.len() / GPU_LIGHT_BYTES
+    if add > GPU_MAX_FRAME_LIGHTS || cur > GPU_MAX_FRAME_LIGHTS - add { return false }
+    let i: u64 = 0u64
+    while i < lights_32b.len() { s.lights_32b.push(lights_32b[i]); i += 1u64 }
+    true
+}
+
+/// Validates and allocates/queues a fullscreen SPIR-V post pass (returns handle `>= 16`, or `0`).
+pub fn SimGpuVfxState.push_post_pass(mut s: SimGpuVfxState, priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8]) -> u32 {
+    if blend > 4u8 || !gpu_spirv_header_ok(frag_spv) { return 0u32 }
+    if push_bytes.len() > GPU_MAX_PUSH_BYTES.to_u64() || (push_bytes.len() & 3u64) != 0u64 { return 0u32 }
+    if s.post_passes.len() >= 16u64 || s.next_mat_id < GPU_MAT_FIRST_USER { return 0u32 }
+    let id: u32 = s.next_mat_id
+    s.next_mat_id = if id == 0xFFFF_FFFFu32 { 0u32 } else { id + 1u32 }
+    let pb: Vec<u8> = Vec.with_capacity<u8>(push_bytes.len())
+    let i: u64 = 0u64
+    while i < push_bytes.len() { pb.push(push_bytes[i]); i += 1u64 }
+    s.post_passes.push(SimPostPass { id: id, priority: priority, blend: blend, reads_depth: reads_depth, push_bytes: move pb })
+    id
+}

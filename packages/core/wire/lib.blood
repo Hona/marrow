@@ -1286,6 +1286,10 @@ pub const CMD_CHUNK_FORCE: u16 = 37u16
 /// Additive constant using opcode `38` (first free after `CMD_CHUNK_FORCE = 37`); preserves `ABI_SCHEMA_HASH`.
 pub const CMD_MRHI_SUBMIT: u16 = 38u16
 
+/// Command opcode: create or destroy a Renderpearl `MRHI` pipeline resource inline (`16..=CMD_MAX_PAYLOAD_BYTES`, client-only, zero raw pointers).
+/// Additive constant using opcode `39` (first free after `CMD_MRHI_SUBMIT = 38`); preserves `ABI_SCHEMA_HASH`.
+pub const CMD_MRHI_RESOURCE: u16 = 39u16
+
 /// Internal wrap-pad sentinel indicating remaining tail bytes are skipped to offset `0`.
 pub const CMD_WRAP: u16 = 0xFFFFu16
 

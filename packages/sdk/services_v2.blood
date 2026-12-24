@@ -657,6 +657,23 @@ pub shareable service Gpu {
     fn terrain_host_pass(_pass_id: u8) -> u32 { 0u32 }
     /// Returns the live camera pose snapshot for the active frame.
     fn camera_pose() -> CameraPose { camera_pose_empty() }
+    /// Allocates a disjoint, mod-owned slice of `count` bones in `1..=255` (bone `0` stays identity).
+    /// Returns a packed generational handle (`0` on failure); unpack with `bone_palette_offset`/`count`/`gen`.
+    fn bone_palette_alloc(_count: u16) -> u64 { 0u64 }
+    /// Releases a live bone-palette handle owned by the calling mod; rejects stale, duplicate, or foreign handles.
+    fn bone_palette_free(_handle: u64) -> bool { false }
+    /// Adds a composable camera impulse (trauma shake, FOV kick, roll kick deg/s, hitstop seconds).
+    fn camera_impulse(_trauma: f32, _fov_kick: f32, _roll_kick_deg_s: f32, _hitstop_s: f32) -> bool { false }
+    /// Validates and registers a custom SPIR-V 24-byte VFX material (returns handle `>= 16`, or `0`).
+    fn material_create(_desc_16b: [u8], _vert_spv: [u8], _frag_spv: [u8]) -> u32 { 0u32 }
+    /// Queues a camera-relative 24-byte `RibbonVertex` indexed draw (ribbons, trails, slashes, shockwaves, custom VFX).
+    fn vfx_draw(_material_id: u32, _tex_id: u32, _verts_24b: [u8], _indices: [u32]) -> bool { false }
+    /// Queues packed 64-byte `std140` camera-relative `DecalDesc` records.
+    fn decal_draw(_material_id: u32, _decals_64b: [u8]) -> bool { false }
+    /// Queues packed 32-byte `std140` camera-relative `DynamicLight` records (up to 16 per frame).
+    fn light_emit(_lights_32b: [u8]) -> bool { false }
+    /// Validates and queues a fullscreen SPIR-V post-processing pass (returns handle `>= 16`, or `0`).
+    fn post_pass(_priority: i32, _blend: u8, _reads_depth: bool, _frag_spv: [u8], _push_bytes: [u8]) -> u32 { 0u32 }
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

@@ -49,10 +49,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (11 services, 145 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (11 services, 153 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(11u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(145u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(153u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 17u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK" })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT" })
@@ -133,7 +133,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 36u32, name: "OP_UI_SET_CLIPBOARD" })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 37u32, name: "OP_UI_SEND_CHAT" })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 38u32, name: "OP_UI_CLOSE_LOCAL_SCREEN" })
-    svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 16u32 })
+    svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 24u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 1u32, name: "OP_GPU_MESH_REGISTER" })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 2u32, name: "OP_GPU_MESH_DRAW_INSTANCED" })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 3u32, name: "OP_GPU_BONES_UPLOAD" })
@@ -150,6 +150,14 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 14u32, name: "OP_GPU_TEX_UPLOAD_RGBA8" })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 15u32, name: "OP_GPU_MESH_BIND_TEX" })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 16u32, name: "OP_GPU_CAMERA_POSE" })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 17u32, name: "OP_GPU_BONE_PALETTE_ALLOC" })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 18u32, name: "OP_GPU_BONE_PALETTE_FREE" })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 19u32, name: "OP_GPU_CAMERA_IMPULSE" })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 20u32, name: "OP_GPU_MATERIAL_CREATE" })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 21u32, name: "OP_GPU_VFX_DRAW" })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 22u32, name: "OP_GPU_DECAL_DRAW" })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 23u32, name: "OP_GPU_LIGHT_EMIT" })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 24u32, name: "OP_GPU_POST_PASS" })
     svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 18u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 1u32, name: "OP_WR_GET_BLOCK" })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 2u32, name: "OP_WR_IS_LOADED" })
@@ -381,12 +389,13 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 11u64
-    assert validate_sdk_schema(schema) == .Ok(145u32)
+    assert validate_sdk_schema(schema) == .Ok(153u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
     assert emitted.contains("pub const OP_GPU_MESH_BIND_TEX: u32 = 0x060Fu32")
     assert emitted.contains("pub const OP_DATA_READ_CLOT_SECTION: u32 = 0x0A05u32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 145u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 153u32")
+    assert emitted.contains("pub const OP_GPU_POST_PASS: u32 = 0x0618u32")
     assert emitted.contains("pub const SDK_SCHEMA_HASH: u64 = 0x")
 }

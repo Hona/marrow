@@ -116,6 +116,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     worldBridge.enqueueStream(java.lang.foreign.MemorySegment.ofBuffer(direct));
                     return true;
                 }
+                if (opcode == HostAbi.CMD_MRHI_RESOURCE) {
+                    if (payload == null || length < 16 || offset < 0 || offset + length > payload.length) {
+                        runtime.diagnostics().warn("MRHI_RES_BAD", "Dropped malformed CMD_MRHI_RESOURCE len=" + length);
+                        return true;
+                    }
+                    worldBridge.enqueueResourceCommand(java.util.Arrays.copyOfRange(payload, offset, offset + length));
+                    return true;
+                }
                 return opcode == HostAbi.CMD_OPEN_SCREEN;
             }
         });

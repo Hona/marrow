@@ -1,3 +1,5 @@
+namespace rhi
+
 // Strict, validating headless mock implementation of `rhi.GpuDispatch`.
 
 priv const MOCK_RHI_MAX_TRACKED_BYTES: u64 = 16_777_216u64

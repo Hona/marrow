@@ -4493,6 +4493,7 @@ priv fn svc_dispatch_ui_bytes_aux(
 
 priv fn svc_dispatch_gpu(
     bh: u64,
+    mod_slot: u32,
     op: u32,
     in_bytes: [u8],
     out_ptr: u64,
@@ -4765,6 +4766,103 @@ priv fn svc_dispatch_gpu(
         }
         std.hot.box_put<HostBridge>(bh, move b)
         svc_reply_u32(out_ptr, out_cap, accepted)
+    } else if op == marrow.OP_GPU_BONE_PALETTE_ALLOC {
+        if in_bytes.len() != 2u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let cnt: u16 = wire.get_u16_le(in_bytes, 0u64)
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let h: u64 = marrow.SimGpuVfxState.alloc_bones(mut b.sim.vfx, mod_slot, cnt)
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_u64(out_ptr, out_cap, h)
+    } else if op == marrow.OP_GPU_BONE_PALETTE_FREE {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let h: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ok: bool = marrow.SimGpuVfxState.free_bones(mut b.sim.vfx, mod_slot, h)
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_CAMERA_IMPULSE {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let tr: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, 0u64))
+        let fk: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, 4u64))
+        let rk: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, 8u64))
+        let hs: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, 12u64))
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ok: bool = marrow.SimGpuVfxState.add_impulse(mut b.sim.vfx, tr, fk, rk, hs)
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_MATERIAL_CREATE {
+        if in_bytes.len() < 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let vlen: u64 = wire.get_u32_le(in_bytes, 16u64).to_u64()
+        let flen: u64 = wire.get_u32_le(in_bytes, 20u64).to_u64()
+        if vlen > in_bytes.len() - 24u64 || flen != in_bytes.len() - 24u64 - vlen {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let desc: [u8] = in_bytes[0u64..16u64]
+        let vspv: [u8] = in_bytes[24u64..(24u64 + vlen)]
+        let fspv: [u8] = in_bytes[(24u64 + vlen)..in_bytes.len()]
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let (id, fl, pb): (u32, u32, u32) = marrow.SimGpuVfxState.create_material(mut b.sim.vfx, desc, vspv, fspv)
+        if id != 0u32 {
+            let _em: bool = rt_emit_mrhi_material(b, id, fl, pb, vspv, fspv)
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_u32(out_ptr, out_cap, id)
+    } else if op == marrow.OP_GPU_VFX_DRAW {
+        if in_bytes.len() < 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let mid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let tid: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let vlen: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        let icnt: u64 = wire.get_u32_le(in_bytes, 12u64).to_u64()
+        if vlen > in_bytes.len() - 16u64 || icnt > (in_bytes.len() - 16u64 - vlen) / 4u64 || icnt * 4u64 != in_bytes.len() - 16u64 - vlen {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let verts: [u8] = in_bytes[16u64..(16u64 + vlen)]
+        let idxs: Vec<u32> = Vec.with_capacity<u32>(icnt)
+        let ibase: u64 = 16u64 + vlen
+        let ii: u64 = 0u64
+        while ii < icnt { idxs.push(wire.get_u32_le(in_bytes, ibase + ii * 4u64)); ii += 1u64 }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ok: bool = marrow.SimGpuVfxState.push_vfx(mut b.sim.vfx, mid, tid, verts, idxs.view_of())
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_DECAL_DRAW {
+        if in_bytes.len() < 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ok: bool = marrow.SimGpuVfxState.push_decals(mut b.sim.vfx, in_bytes[4u64..in_bytes.len()])
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_LIGHT_EMIT {
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ok: bool = marrow.SimGpuVfxState.push_lights(mut b.sim.vfx, in_bytes)
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_POST_PASS {
+        if in_bytes.len() < 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let prio: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let blend: u8 = in_bytes[4u64]
+        let rd: bool = in_bytes[5u64] != 0u8
+        let flen: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        let plen: u64 = wire.get_u32_le(in_bytes, 12u64).to_u64()
+        if flen > in_bytes.len() - 16u64 || plen != in_bytes.len() - 16u64 - flen {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let fspv: [u8] = in_bytes[16u64..(16u64 + flen)]
+        let pbytes: [u8] = in_bytes[(16u64 + flen)..in_bytes.len()]
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let id: u32 = marrow.SimGpuVfxState.push_post_pass(mut b.sim.vfx, prio, blend, rd, fspv, pbytes)
+        if id != 0u32 {
+            let _em: bool = rt_emit_mrhi_post_pass(b, id, prio, blend, rd, plen.to_u32(), fspv)
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_u32(out_ptr, out_cap, id)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -6095,7 +6193,7 @@ priv fn svc_dispatch_decoded(
         }
         svc_dispatch_ui_bytes_aux(mut ctx, bh, ah, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_GPU {
-        svc_dispatch_gpu(bh, op, in_bytes, out_ptr, out_cap)
+        svc_dispatch_gpu(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_WORLD_READ {
         svc_dispatch_world_read(bh, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_WORLD_WRITE {

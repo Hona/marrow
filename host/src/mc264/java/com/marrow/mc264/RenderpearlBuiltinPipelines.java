@@ -258,6 +258,44 @@ public final class RenderpearlBuiltinPipelines {
         }
     }
 
+    /** Maps an {@code rhi.BlendPreset} ordinal ({@code 0..4}) to a Renderpearl {@link BlendFunction} ({@code null} = opaque). */
+    public static BlendFunction mapBlendPreset(int preset) {
+        return switch (preset) {
+            case 1 -> BlendFunction.TRANSLUCENT;
+            case 2 -> BlendFunction.TRANSLUCENT_PREMULTIPLIED_ALPHA;
+            case 3 -> BlendFunction.ADDITIVE;
+            default -> null;
+        };
+    }
+
+    /** Compiles a custom mod-supplied SPIR-V 24-byte {@code RibbonVertex} material pipeline. */
+    public static CompiledRenderPipeline compileCustomVfx(
+        GpuDevice device, String name, RenderPassLayout layout,
+        byte[] vertSpv, byte[] fragSpv, BlendFunction blend,
+        CompareOp depthCompare, boolean depthWrite, boolean doubleSided, int pushConstBytes
+    ) throws ShaderCompileException {
+        try (SpvModule vs = RenderpearlWorldBridge.createSpvModule(device, name + ".vert", vertSpv, ShaderType.VERTEX, "main");
+             SpvModule fs = RenderpearlWorldBridge.createSpvModule(device, name + ".frag", fragSpv, ShaderType.FRAGMENT, "main")) {
+            List<CreateInfo.VertexBuffer> vbs = List.of(new CreateInfo.VertexBuffer(0, VFX_VERTEX_STRIDE, 0));
+            List<CreateInfo.AttribBinding> vas = List.of(
+                new CreateInfo.AttribBinding(0, 0, 0, GpuFormat.RGB32_FLOAT),
+                new CreateInfo.AttribBinding(0, 1, 12, GpuFormat.RG32_FLOAT),
+                new CreateInfo.AttribBinding(0, 2, 20, GpuFormat.RGBA8_UNORM)
+            );
+            List<CreateInfo.Uniform> unis = List.of(
+                new CreateInfo.Uniform("u0", 0, 0, UniformType.UNIFORM_BUFFER, null),
+                new CreateInfo.Uniform("u1", 0, 1, UniformType.COMBINED_IMAGE_SAMPLER, null)
+            );
+            DepthStencilState ds = new DepthStencilState(depthCompare, depthWrite);
+            ColorTargetState ct = blend != null ? new ColorTargetState(blend) : ColorTargetState.DEFAULT;
+            CreateInfo ci = new CreateInfo(
+                name, List.of(vs, fs), vbs, vas, unis, pushConstBytes, ds,
+                PolygonMode.FILL, !doubleSided, List.of(ct), PrimitiveTopology.TRIANGLES, layout.subpass(0)
+            );
+            return device.compilePipeline(ci).finishCompile();
+        }
+    }
+
     /** Compiles a custom mod-supplied fullscreen post-processing pass using {@code fullscreen.vert}. */
     public static CompiledRenderPipeline compilePostPass(
         GpuDevice device, String name, RenderPassLayout layout,

@@ -1,3 +1,5 @@
+namespace rhi
+
 // Tests for `MRHI` v1 zero-allocation command-stream encoder and replayer.
 
 @budget(max_heap_allocs: 0)

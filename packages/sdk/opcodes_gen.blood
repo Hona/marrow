@@ -183,6 +183,22 @@ pub const OP_GPU_TEX_UPLOAD_RGBA8: u32 = 0x060Eu32
 pub const OP_GPU_MESH_BIND_TEX: u32 = 0x060Fu32
 /// Generated SDK vtable opcode for `OP_GPU_CAMERA_POSE`.
 pub const OP_GPU_CAMERA_POSE: u32 = 0x0610u32
+/// Generated SDK vtable opcode for `OP_GPU_BONE_PALETTE_ALLOC`.
+pub const OP_GPU_BONE_PALETTE_ALLOC: u32 = 0x0611u32
+/// Generated SDK vtable opcode for `OP_GPU_BONE_PALETTE_FREE`.
+pub const OP_GPU_BONE_PALETTE_FREE: u32 = 0x0612u32
+/// Generated SDK vtable opcode for `OP_GPU_CAMERA_IMPULSE`.
+pub const OP_GPU_CAMERA_IMPULSE: u32 = 0x0613u32
+/// Generated SDK vtable opcode for `OP_GPU_MATERIAL_CREATE`.
+pub const OP_GPU_MATERIAL_CREATE: u32 = 0x0614u32
+/// Generated SDK vtable opcode for `OP_GPU_VFX_DRAW`.
+pub const OP_GPU_VFX_DRAW: u32 = 0x0615u32
+/// Generated SDK vtable opcode for `OP_GPU_DECAL_DRAW`.
+pub const OP_GPU_DECAL_DRAW: u32 = 0x0616u32
+/// Generated SDK vtable opcode for `OP_GPU_LIGHT_EMIT`.
+pub const OP_GPU_LIGHT_EMIT: u32 = 0x0617u32
+/// Generated SDK vtable opcode for `OP_GPU_POST_PASS`.
+pub const OP_GPU_POST_PASS: u32 = 0x0618u32
 /// Generated SDK vtable opcode for `OP_WR_GET_BLOCK`.
 pub const OP_WR_GET_BLOCK: u32 = 0x0701u32
 /// Generated SDK vtable opcode for `OP_WR_IS_LOADED`.
@@ -295,10 +311,10 @@ pub const OP_DATA_CANONICAL_HASH: u32 = 0x0A04u32
 pub const OP_DATA_READ_CLOT_SECTION: u32 = 0x0A05u32
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 145u32
+pub const SDK_OP_COUNT: u32 = 153u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x7B63D32D936F3EDDu64
+pub const SDK_SCHEMA_HASH: u64 = 0x8609CD4896C848AFu64
 
 /// Returns the service group ID encoded in the upper bits of `op` (`op >> 8`).
 pub fn op_service_id(op: u32) -> u32 {
@@ -319,7 +335,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         3u32 => 4u32,
         4u32 => 4u32,
         5u32 => 38u32,
-        6u32 => 16u32,
+        6u32 => 24u32,
         7u32 => 18u32,
         8u32 => 27u32,
         9u32 => 5u32,

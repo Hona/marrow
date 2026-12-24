@@ -3206,6 +3206,49 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             1u32
         })
     }
+    fn bone_palette_alloc(count: u16) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            SimGpuVfxState.alloc_bones(mut st.vfx, owner, count)
+        })
+    }
+    fn bone_palette_free(handle: u64) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            SimGpuVfxState.free_bones(mut st.vfx, owner, handle)
+        })
+    }
+    fn camera_impulse(trauma: f32, fov_kick: f32, roll_kick_deg_s: f32, hitstop_s: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            SimGpuVfxState.add_impulse(mut st.vfx, trauma, fov_kick, roll_kick_deg_s, hitstop_s)
+        })
+    }
+    fn material_create(desc_16b: [u8], vert_spv: [u8], frag_spv: [u8]) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            let (id, _, _): (u32, u32, u32) = SimGpuVfxState.create_material(mut st.vfx, desc_16b, vert_spv, frag_spv)
+            id
+        })
+    }
+    fn vfx_draw(material_id: u32, tex_id: u32, verts_24b: [u8], indices: [u32]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            SimGpuVfxState.push_vfx(mut st.vfx, material_id, tex_id, verts_24b, indices)
+        })
+    }
+    fn decal_draw(_material_id: u32, decals_64b: [u8]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            SimGpuVfxState.push_decals(mut st.vfx, decals_64b)
+        })
+    }
+    fn light_emit(lights_32b: [u8]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            SimGpuVfxState.push_lights(mut st.vfx, lights_32b)
+        })
+    }
+    fn post_pass(priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8]) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            SimGpuVfxState.push_post_pass(mut st.vfx, priority, blend, reads_depth, frag_spv, push_bytes)
+        })
+    }
 
     // --- 7: WorldRead ---
     fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32 {

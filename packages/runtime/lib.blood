@@ -7429,6 +7429,11 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         sync_bridge_from_core(mut core, false, false, frame_addr)
         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
+        if !core.gl_ready {
+            let m_fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
+            let m_fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
+            rt_flush_mrhi_vfx(bh, m_fbw, m_fbh)
+        }
         rt_gl_aux_drain_bridge_3d(bh, core.gl_ready)
         out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
         let has_beams: bool = gpu.BeamRenderer.count(core.beams) > 0u32

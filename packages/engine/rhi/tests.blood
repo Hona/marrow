@@ -1,3 +1,5 @@
+namespace rhi
+
 // Unit, edge-case, and zero-allocation budget tests for `rhi`.
 
 priv fn rhi_test_valid_spv() -> [u8; 20] {

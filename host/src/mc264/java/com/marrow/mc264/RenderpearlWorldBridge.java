@@ -99,7 +99,15 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private final Long2ObjectOpenHashMap<CompiledRenderPipeline> pipelines = new Long2ObjectOpenHashMap<>();
     private final Map<List<GpuFormat>, RenderPassLayout> layoutCache = new HashMap<>();
     private final String[] uniformNames = new String[MAX_UNIFORM_SLOTS];
+    /** {@code CMD_MRHI_RESOURCE} sub-op: compile custom 24 B VFX SPIR-V material pipeline. */
+    public static final int RES_CREATE_MATERIAL_VFX = 1;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: compile custom fullscreen SPIR-V post pass. */
+    public static final int RES_CREATE_POST_PASS = 2;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: destroy a user-owned pipeline handle. */
+    public static final int RES_DESTROY_PIPELINE = 3;
+
     private final ConcurrentLinkedQueue<MemorySegment> pendingStreams = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<byte[]> pendingResources = new ConcurrentLinkedQueue<>();
     private final AtomicLong nextHandle = new AtomicLong(FIRST_USER_HANDLE);
     private final long startNanos = System.nanoTime();
 
@@ -272,6 +280,62 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         pendingStreams.add(stream);
     }
 
+    /** Queues a {@code CMD_MRHI_RESOURCE} record to apply on the render thread before the next replay. */
+    public void enqueueResourceCommand(byte[] record) {
+        Objects.requireNonNull(record, "record");
+        pendingResources.add(record);
+    }
+
+    private void drainResourceCommands(GpuDevice device, HostCoreRuntime runtime) {
+        byte[] rec;
+        while ((rec = pendingResources.poll()) != null) {
+            if (rec.length < 16) continue;
+            ByteBuffer bb = ByteBuffer.wrap(rec).order(ByteOrder.LITTLE_ENDIAN);
+            int subop = bb.getInt();
+            long handle = Integer.toUnsignedLong(bb.getInt());
+            if (handle < FIRST_USER_HANDLE) continue;
+            try {
+                if (subop == RES_CREATE_MATERIAL_VFX && rec.length >= 24) {
+                    int flags = bb.getInt();
+                    int pushBytes = bb.getInt();
+                    int vlen = bb.getInt();
+                    int flen = bb.getInt();
+                    if (vlen < 20 || flen < 20 || vlen > rec.length - 24 || flen > rec.length - 24 - vlen) continue;
+                    byte[] vspv = new byte[vlen];
+                    byte[] fspv = new byte[flen];
+                    bb.get(vspv).get(fspv);
+                    var blend = RenderpearlBuiltinPipelines.mapBlendPreset(flags & 0xFF);
+                    boolean depthWrite = (flags & (1 << 8)) != 0;
+                    boolean doubleSided = (flags & (1 << 9)) != 0;
+                    int cmpOrd = (flags >>> 16) & 0x7;
+                    var cmp = com.mojang.renderpearl.api.pipeline.CompareOp.values()[cmpOrd];
+                    CompiledRenderPipeline p = RenderpearlBuiltinPipelines.compileCustomVfx(
+                        device, "marrow:mat_" + handle, mainLayout(), vspv, fspv, blend, cmp, depthWrite, doubleSided, pushBytes);
+                    registerPipeline(handle, p);
+                } else if (subop == RES_CREATE_POST_PASS && rec.length >= 24) {
+                    bb.getInt(); // priority (ordered by runtime emitter)
+                    int flags = bb.getInt();
+                    int pushBytes = bb.getInt();
+                    int flen = bb.getInt();
+                    if (flen < 20 || flen > rec.length - 24) continue;
+                    byte[] fspv = new byte[flen];
+                    bb.get(fspv);
+                    var blend = RenderpearlBuiltinPipelines.mapBlendPreset(flags & 0xFF);
+                    boolean readsDepth = (flags & (1 << 8)) != 0;
+                    CompiledRenderPipeline p = RenderpearlBuiltinPipelines.compilePostPass(
+                        device, "marrow:post_" + handle, mainLayout(), fspv, blend, pushBytes, readsDepth);
+                    registerPipeline(handle, p);
+                } else if (subop == RES_DESTROY_PIPELINE) {
+                    destroyPipeline(handle);
+                }
+            } catch (ShaderCompileException | RuntimeException ex) {
+                if (runtime != null) {
+                    runtime.diagnostics().warn("MRHI_RES_FAIL", "Failed CMD_MRHI_RESOURCE subop=" + subop + " handle=" + handle + ": " + ex.getMessage());
+                }
+            }
+        }
+    }
+
     /**
      * Copies Minecraft's live {@link Camera} pose, FOV, view/view-projection matrices,
      * {@code partialTick}, and render distance into {@code rfs} with zero heap allocations.
@@ -304,7 +368,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
      * to {@code runtime.diagnostics()} without crashing the render loop.
      */
     public int flushWorldPost(Minecraft mc, HostCoreRuntime runtime) {
-        if (pendingStreams.isEmpty() || mc == null) return 0;
+        if ((pendingStreams.isEmpty() && pendingResources.isEmpty()) || mc == null) return 0;
         GpuDevice device = RenderSystem.tryGetDevice();
         RenderTarget rt = mc.gameRenderer != null ? mc.gameRenderer.mainRenderTarget() : null;
         if (device == null || rt == null) {
@@ -333,16 +397,20 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         RenderFrameSync rfs,
         HostCoreRuntime runtime
     ) {
-        if (pendingStreams.isEmpty()) return 0;
-        ringSlot = (ringSlot + 1) % RING_FRAMES;
+        if (pendingStreams.isEmpty() && pendingResources.isEmpty()) return 0;
         activeDevice = device;
         mainColorView = color;
         mainDepthView = depth;
         int totalCmds = 0;
         try {
+            ensurePipelineFormats(color, depth);
+            if (!pendingResources.isEmpty()) {
+                drainResourceCommands(device, runtime);
+            }
+            if (pendingStreams.isEmpty()) return 0;
+            ringSlot = (ringSlot + 1) % RING_FRAMES;
             CommandEncoder encoder = device.createCommandEncoder();
             ensureBuiltins(device, encoder);
-            ensurePipelineFormats(color, depth);
             writeFrameUbo(encoder, width, height, rfs);
             MemorySegment stream;
             while ((stream = pendingStreams.poll()) != null) {
@@ -596,6 +664,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     @Override
     public void close() {
         pendingStreams.clear();
+        pendingResources.clear();
         mainColorView = null;
         mainDepthView = null;
         for (CompiledRenderPipeline p : pipelines.values()) p.close();

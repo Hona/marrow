@@ -1,0 +1,55 @@
+namespace marrow
+
+priv fn gv_spv() -> [u8; 20] {
+    [
+        0x03u8, 0x02u8, 0x23u8, 0x07u8,
+        0x00u8, 0x00u8, 0x01u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+}
+
+test "sdk gpu vfx bone palette enforces mod ownership and reserves bone 0" {
+    let s: SimGpuVfxState = SimGpuVfxState.new()
+    let h1: u64 = SimGpuVfxState.alloc_bones(mut s, 1u32, 8u16)
+    let h2: u64 = SimGpuVfxState.alloc_bones(mut s, 2u32, 12u16)
+    assert bone_palette_offset(h1) == 1u16 && bone_palette_count(h1) == 8u16
+    assert bone_palette_offset(h2) == 9u16 && bone_palette_count(h2) == 12u16
+    assert !SimGpuVfxState.free_bones(mut s, 2u32, h1)
+    assert SimGpuVfxState.free_bones(mut s, 1u32, h1)
+    assert !SimGpuVfxState.free_bones(mut s, 1u32, h1)
+    let h3: u64 = SimGpuVfxState.alloc_bones(mut s, 3u32, 4u16)
+    assert bone_palette_offset(h3) == 1u16 && bone_palette_gen(h3) != bone_palette_gen(h1)
+}
+
+test "sdk gpu vfx validates materials impulses draws decals lights and post passes" {
+    let s: SimGpuVfxState = SimGpuVfxState.new()
+    let spv: [u8; 20] = gv_spv()
+    let ok_desc: [u8; 16] = encode_material_desc(4u8, 3u8, 5u8, false, true, false, 1u8, 64u32)
+    let bad_desc: [u8; 16] = encode_material_desc(0u8, 0u8, 5u8, true, false, true, 1u8, 0u32)
+    let (mid, _fl, _pb): (u32, u32, u32) = SimGpuVfxState.create_material(mut s, ok_desc, spv, spv)
+    assert mid == GPU_MAT_FIRST_USER
+    let (bad_id, _, _): (u32, u32, u32) = SimGpuVfxState.create_material(mut s, bad_desc, spv, spv)
+    assert bad_id == 0u32
+
+    assert SimGpuVfxState.add_impulse(mut s, 0.6f32, 1.0f32, 5.0f32, 0.1f32)
+    assert SimGpuVfxState.add_impulse(mut s, 0.7f32, 0.5f32, -2.0f32, 0.05f32)
+    assert s.impulse.trauma == 1.0f32 && s.impulse.fov_kick == 1.5f32 && s.impulse.hitstop_s == 0.1f32
+
+    let verts: [u8; 72] = [0u8; 72]
+    assert SimGpuVfxState.push_vfx(mut s, GPU_MAT_VFX_ADDITIVE, 0u32, verts, [0u32, 1u32, 2u32])
+    assert !SimGpuVfxState.push_vfx(mut s, GPU_MAT_VFX_ADDITIVE, 0u32, verts, [0u32, 1u32, 9u32])
+    assert !SimGpuVfxState.push_vfx(mut s, 999u32, 0u32, verts, [0u32, 1u32, 2u32])
+
+    let dec: [u8; 64] = [0u8; 64]
+    let lit: [u8; 32] = [0u8; 32]
+    assert SimGpuVfxState.push_decals(mut s, dec)
+    assert SimGpuVfxState.push_lights(mut s, lit)
+    let pid: u32 = SimGpuVfxState.push_post_pass(mut s, 10i32, 1u8, false, spv, [0u8; 16])
+    assert pid == GPU_MAT_FIRST_USER + 1u32
+
+    SimGpuVfxState.clear_frame(mut s)
+    assert s.vfx_draws.len() == 0u64 && s.decals_64b.len() == 0u64 && s.lights_32b.len() == 0u64
+    assert s.materials.len() == 1u64
+}

@@ -1,0 +1,280 @@
+namespace runtime
+
+// Single-pass coalesced MRHI v1 frame emitter for Renderpearl (Vulkan & native Metal 3).
+// Emits all CMD_WRITE_BUFFER uploads first (bones, lights, dynamic VBO/IBO), then opens
+// ONE CMD_BEGIN_PASS(LOAD, STORE) so Apple Silicon TBDR never pays extra tile load/stores.
+
+priv const MRHI_RES_CREATE_MATERIAL_VFX: u32 = 1u32
+priv const MRHI_RES_CREATE_POST_PASS: u32 = 2u32
+priv const MRHI_EMIT_BUF_BYTES: u64 = 61440u64
+
+priv fn mrhi_push_client_cmd(b: HostBridge, opcode: u16, payload: [u8]) -> bool needs { sys.SysC } {
+    if b.ring_routes.is_dual {
+        let target: u64 = b.ring_routes.client_cmd
+        if target == 0u64 { return false }
+        dual_ring_cmd_push(target, opcode, 0u16, payload)
+    } else {
+        let ring: u64 = if b.ring_routes.legacy_cmd != 0u64 { b.ring_routes.legacy_cmd } else { b.cmd_ring_addr }
+        if ring == 0u64 { return false }
+        legacy_cmd_push(ring, opcode, 0u16, payload)
+    }
+}
+
+/// Pushes a `CMD_MRHI_RESOURCE` record creating a custom 24-byte VFX SPIR-V material pipeline.
+pub fn rt_emit_mrhi_material(b: HostBridge, handle: u32, flags: u32, push_bytes: u32, vert_spv: [u8], frag_spv: [u8]) -> bool needs { sys.SysC } {
+    let total: u64 = 24u64 + vert_spv.len() + frag_spv.len()
+    if total > wire.CMD_MAX_PAYLOAD_BYTES { return false }
+    let rec: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    wire.put_u32_le(mut rec, 0u64, MRHI_RES_CREATE_MATERIAL_VFX)
+    wire.put_u32_le(mut rec, 4u64, handle)
+    wire.put_u32_le(mut rec, 8u64, flags)
+    wire.put_u32_le(mut rec, 12u64, push_bytes)
+    wire.put_u32_le(mut rec, 16u64, vert_spv.len().to_u32())
+    wire.put_u32_le(mut rec, 20u64, frag_spv.len().to_u32())
+    let i: u64 = 0u64
+    while i < vert_spv.len() { rec[24u64 + i] = vert_spv[i]; i += 1u64 }
+    let j: u64 = 0u64
+    while j < frag_spv.len() { rec[24u64 + vert_spv.len() + j] = frag_spv[j]; j += 1u64 }
+    mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec.view_of())
+}
+
+/// Pushes a `CMD_MRHI_RESOURCE` record creating a custom fullscreen SPIR-V post pass.
+pub fn rt_emit_mrhi_post_pass(b: HostBridge, handle: u32, priority: i32, blend: u8, reads_depth: bool, push_bytes: u32, frag_spv: [u8]) -> bool needs { sys.SysC } {
+    let total: u64 = 24u64 + frag_spv.len()
+    if total > wire.CMD_MAX_PAYLOAD_BYTES { return false }
+    let rec: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    wire.put_u32_le(mut rec, 0u64, MRHI_RES_CREATE_POST_PASS)
+    wire.put_u32_le(mut rec, 4u64, handle)
+    wire.put_i32_le(mut rec, 8u64, priority)
+    let fl: u32 = blend.to_u32() | (if reads_depth { 1u32 << 8u32 } else { 0u32 })
+    wire.put_u32_le(mut rec, 12u64, fl)
+    wire.put_u32_le(mut rec, 16u64, push_bytes)
+    wire.put_u32_le(mut rec, 20u64, frag_spv.len().to_u32())
+    let i: u64 = 0u64
+    while i < frag_spv.len() { rec[24u64 + i] = frag_spv[i]; i += 1u64 }
+    mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec.view_of())
+}
+
+priv fn mrhi_put_vfx_vert(mut out: Vec<u8>, x: f32, y: f32, z: f32, u: f32, v: f32, rgba: u32) {
+    let base: u64 = out.len()
+    let k: u64 = 0u64
+    while k < 24u64 { out.push(0u8); k += 1u64 }
+    wire.put_u32_le(mut out, base, x.to_bits())
+    wire.put_u32_le(mut out, base + 4u64, y.to_bits())
+    wire.put_u32_le(mut out, base + 8u64, z.to_bits())
+    wire.put_u32_le(mut out, base + 12u64, u.to_bits())
+    wire.put_u32_le(mut out, base + 16u64, v.to_bits())
+    wire.put_u32_le(mut out, base + 20u64, rgba)
+}
+
+priv fn mrhi_clamp_u8(v: f32) -> u32 {
+    let c: f32 = if !std.f32.is_finite(v) || v <= 0.0f32 { 0.0f32 } else if v >= 1.0f32 { 1.0f32 } else { v }
+    (c * 255.0f32 + 0.5f32).to_u32()
+}
+
+priv fn mrhi_align256(v: u64) -> u64 { ((v + 255u64) / 256u64) * 256u64 }
+
+/// Encodes queued `SimGpuVfxState` (plus `bone_uploads`) into one coalesced `MRHI` v1 stream in `out`.
+/// Returns the byte length written (`0` if nothing is queued or `out` is too small).
+pub fn build_mrhi_vfx_stream(
+    vfx: marrow.SimGpuVfxState,
+    bones: [marrow.BoneUpload],
+    width: u32,
+    height: u32,
+    mut out: [u8],
+) -> u64 {
+    let has_draws: bool = vfx.vfx_draws.len() > 0u64 || vfx.decals_64b.len() > 0u64 || vfx.post_passes.len() > 0u64
+    let has_lights: bool = vfx.lights_32b.len() > 0u64
+    let has_bones: bool = bones.len() > 0u64
+    if !has_draws && !has_lights && !has_bones { return 0u64 }
+    let .Some(w) = rhi.CmdWriter.begin(mut out) else { return 0u64 }
+
+    let bi: u64 = 0u64
+    while bi < bones.len() {
+        let fb: u64 = bones[bi].first_bone.to_u64()
+        let fc: u64 = bones[bi].mats_3x4.len() / 12u64
+        if fb < 256u64 && fc > 0u64 {
+            let cnt: u64 = if fb + fc > 256u64 { 256u64 - fb } else { fc }
+            let raw: Vec<u8> = Vec.filled<u8>(cnt * 48u64, 0u8)
+            let fi: u64 = 0u64
+            while fi < cnt * 12u64 {
+                wire.put_u32_le(mut raw, fi * 4u64, bones[bi].mats_3x4[fi].to_bits())
+                fi += 1u64
+            }
+            let sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_BONES_UBO, offset: fb * 48u64, length: raw.len() }
+            if !rhi.CmdWriter.write_buffer(mut w, mut out, sl, raw.view_of()) { return 0u64 }
+        }
+        bi += 1u64
+    }
+
+    if has_lights {
+        let lcnt: u64 = vfx.lights_32b.len() / 32u64
+        let luse: u64 = if lcnt > 16u64 { 16u64 } else { lcnt }
+        let lbuf: [u8; 528] = [0u8; 528]
+        wire.put_u32_le(mut lbuf, 0u64, luse.to_u32())
+        let li: u64 = 0u64
+        while li < luse * 32u64 { lbuf[16u64 + li] = vfx.lights_32b[li]; li += 1u64 }
+        let sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_LIGHTS_UBO, offset: 0u64, length: 528u64 }
+        if !rhi.CmdWriter.write_buffer(mut w, mut out, sl, lbuf) { return 0u64 }
+    }
+
+    if !has_draws || width == 0u32 || height == 0u32 {
+        return w.byte_len()
+    }
+
+    let vbo_off: u64 = 0u64
+    let ibo_bytes: Vec<u8> = Vec.new<u8>()
+    let dec_count: u64 = vfx.decals_64b.len() / 64u64
+    let dec_v_off: u64 = 0u64
+    let dec_v_len: u64 = 0u64
+    if dec_count > 0u64 {
+        let dv: Vec<u8> = Vec.with_capacity<u8>(dec_count * 96u64)
+        let di: u64 = 0u64
+        while di < dec_count {
+            let o: u64 = di * 64u64
+            let cx: f32 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o))
+            let cy: f32 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o + 4u64))
+            let cz: f32 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o + 8u64))
+            let yaw: f64 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o + 12u64)).to_f64()
+            let hx: f32 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o + 16u64))
+            let hz: f32 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o + 24u64))
+            let fade: f32 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o + 28u64))
+            let u0: f32 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o + 32u64))
+            let v0: f32 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o + 36u64))
+            let u1: f32 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o + 40u64))
+            let v1: f32 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o + 44u64))
+            let tr: f32 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o + 48u64))
+            let tg: f32 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o + 52u64))
+            let tb: f32 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o + 56u64))
+            let ta: f32 = std.f32.from_bits(wire.get_u32_le(vfx.decals_64b, o + 60u64)) * fade
+            let rgba: u32 = mrhi_clamp_u8(tr) | (mrhi_clamp_u8(tg) << 8u32) | (mrhi_clamp_u8(tb) << 16u32) | (mrhi_clamp_u8(ta) << 24u32)
+            let cs: f32 = std.f64.cos(yaw).to_f32()
+            let sn: f32 = std.f64.sin(yaw).to_f32()
+            let rx: f32 = hx * cs; let rz: f32 = hx * sn
+            let fx: f32 = -hz * sn; let fz: f32 = hz * cs
+            mrhi_put_vfx_vert(mut dv, cx - rx - fx, cy, cz - rz - fz, u0, v0, rgba)
+            mrhi_put_vfx_vert(mut dv, cx + rx - fx, cy, cz + rz - fz, u1, v0, rgba)
+            mrhi_put_vfx_vert(mut dv, cx + rx + fx, cy, cz + rz + fz, u1, v1, rgba)
+            mrhi_put_vfx_vert(mut dv, cx - rx + fx, cy, cz - rz + fz, u0, v1, rgba)
+            let bv: u32 = (di * 4u64).to_u32()
+            let q: [u32; 6] = [bv, bv + 1u32, bv + 2u32, bv, bv + 2u32, bv + 3u32]
+            let qi: u64 = 0u64
+            while qi < 6u64 {
+                let io: u64 = ibo_bytes.len()
+                ibo_bytes.push(0u8); ibo_bytes.push(0u8); ibo_bytes.push(0u8); ibo_bytes.push(0u8)
+                wire.put_u32_le(mut ibo_bytes, io, q[qi])
+                qi += 1u64
+            }
+            di += 1u64
+        }
+        dec_v_len = dv.len()
+        let sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_DYN_VBO, offset: dec_v_off, length: dec_v_len }
+        if !rhi.CmdWriter.write_buffer(mut w, mut out, sl, dv.view_of()) { return 0u64 }
+        vbo_off = mrhi_align256(dec_v_len)
+    }
+
+    let draw_v_offs: Vec<u64> = Vec.with_capacity<u64>(vfx.vfx_draws.len())
+    let draw_i_first: Vec<u32> = Vec.with_capacity<u32>(vfx.vfx_draws.len())
+    let vi: u64 = 0u64
+    while vi < vfx.vfx_draws.len() {
+        let vl: u64 = vfx.vfx_draws[vi].verts_24b.len()
+        let sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_DYN_VBO, offset: vbo_off, length: vl }
+        if !rhi.CmdWriter.write_buffer(mut w, mut out, sl, vfx.vfx_draws[vi].verts_24b.view_of()) { return 0u64 }
+        draw_v_offs.push(vbo_off)
+        draw_i_first.push((ibo_bytes.len() / 4u64).to_u32())
+        let ii: u64 = 0u64
+        while ii < vfx.vfx_draws[vi].indices.len() {
+            let io: u64 = ibo_bytes.len()
+            ibo_bytes.push(0u8); ibo_bytes.push(0u8); ibo_bytes.push(0u8); ibo_bytes.push(0u8)
+            wire.put_u32_le(mut ibo_bytes, io, vfx.vfx_draws[vi].indices[ii])
+            ii += 1u64
+        }
+        vbo_off = mrhi_align256(vbo_off + vl)
+        vi += 1u64
+    }
+
+    if ibo_bytes.len() > 0u64 {
+        let isl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_DYN_IBO, offset: 0u64, length: ibo_bytes.len() }
+        if !rhi.CmdWriter.write_buffer(mut w, mut out, isl, ibo_bytes.view_of()) { return 0u64 }
+    }
+
+    let rpd: rhi.RenderPassDesc = rhi.RenderPassDesc {
+        x: 0u32, y: 0u32, width: width, height: height,
+        depth: rhi.DepthAttachmentDesc {
+            view: rhi.MRHI_HANDLE_MAIN_DEPTH,
+            depth_load: .Load,
+            depth_store: .Store,
+            clear_depth: 0.0f64,
+            clear_stencil: 0u8,
+        },
+    }
+    let col: [rhi.ColorAttachmentDesc; 1] = [rhi.ColorAttachmentDesc {
+        view: rhi.MRHI_HANDLE_MAIN_COLOR,
+        load_op: .Load,
+        store_op: .Store,
+        clear_rgba: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    }]
+    if !rhi.CmdWriter.begin_render_pass(mut w, mut out, rpd, col) { return 0u64 }
+    let frame_sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_FRAME_UBO, offset: 0u64, length: rhi.MRHI_FRAME_UBO_BYTES }
+    if ibo_bytes.len() > 0u64 {
+        if !rhi.CmdWriter.set_index_buffer(mut w, mut out, rhi.MRHI_HANDLE_DYN_IBO, .Int) { return 0u64 }
+    }
+
+    if dec_count > 0u64 {
+        if !rhi.CmdWriter.set_pipeline(mut w, mut out, rhi.MRHI_HANDLE_PIPE_DECAL_ALPHA) { return 0u64 }
+        if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 0u32, frame_sl) { return 0u64 }
+        if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 1u32, rhi.MRHI_HANDLE_TEX_WHITE, rhi.MRHI_HANDLE_SAMPLER_LINEAR) { return 0u64 }
+        let vsl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_DYN_VBO, offset: dec_v_off, length: dec_v_len }
+        if !rhi.CmdWriter.set_vertex_buffer(mut w, mut out, 0u32, vsl) { return 0u64 }
+        if !rhi.CmdWriter.draw_indexed(mut w, mut out, (dec_count * 6u64).to_u32(), 1u32, 0u32, 0i32, 0u32) { return 0u64 }
+    }
+
+    let di2: u64 = 0u64
+    while di2 < vfx.vfx_draws.len() {
+        let mid: u64 = vfx.vfx_draws[di2].material_id.to_u64()
+        let tid: u64 = if vfx.vfx_draws[di2].tex_id == 0u32 { rhi.MRHI_HANDLE_TEX_WHITE } else { vfx.vfx_draws[di2].tex_id.to_u64() }
+        if !rhi.CmdWriter.set_pipeline(mut w, mut out, mid) { return 0u64 }
+        if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 0u32, frame_sl) { return 0u64 }
+        if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 1u32, tid, rhi.MRHI_HANDLE_SAMPLER_LINEAR) { return 0u64 }
+        let vsl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_DYN_VBO, offset: draw_v_offs[di2], length: vfx.vfx_draws[di2].verts_24b.len() }
+        if !rhi.CmdWriter.set_vertex_buffer(mut w, mut out, 0u32, vsl) { return 0u64 }
+        if !rhi.CmdWriter.draw_indexed(mut w, mut out, vfx.vfx_draws[di2].indices.len().to_u32(), 1u32, draw_i_first[di2], 0i32, 0u32) { return 0u64 }
+        di2 += 1u64
+    }
+
+    let pi: u64 = 0u64
+    while pi < vfx.post_passes.len() {
+        if !rhi.CmdWriter.set_pipeline(mut w, mut out, vfx.post_passes[pi].id.to_u64()) { return 0u64 }
+        if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 0u32, frame_sl) { return 0u64 }
+        if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 1u32, rhi.MRHI_HANDLE_TEX_WHITE, rhi.MRHI_HANDLE_SAMPLER_LINEAR) { return 0u64 }
+        if vfx.post_passes[pi].push_bytes.len() > 0u64 {
+            if !rhi.CmdWriter.push_constants(mut w, mut out, vfx.post_passes[pi].push_bytes.view_of()) { return 0u64 }
+        }
+        if !rhi.CmdWriter.draw(mut w, mut out, 3u32, 1u32, 0u32, 0u32) { return 0u64 }
+        pi += 1u64
+    }
+
+    if !rhi.CmdWriter.end_render_pass(mut w, mut out) { return 0u64 }
+    w.byte_len()
+}
+
+/// Drains queued `SimGpuVfxState` (and `bone_uploads`) on non-GL (`Renderpearl`) hosts into `CMD_MRHI_SUBMIT`.
+pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
+    if bh == 0u64 || fbw <= 0i32 || fbh <= 0i32 { return }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let empty: bool = b.sim.vfx.vfx_draws.len() == 0u64
+        && b.sim.vfx.decals_64b.len() == 0u64
+        && b.sim.vfx.lights_32b.len() == 0u64
+        && b.sim.vfx.post_passes.len() == 0u64
+        && b.sim.bone_uploads.len() == 0u64
+    if !empty {
+        let buf: Vec<u8> = Vec.filled<u8>(MRHI_EMIT_BUF_BYTES, 0u8)
+        let n: u64 = build_mrhi_vfx_stream(b.sim.vfx, b.sim.bone_uploads.view_of(), fbw.to_u32(), fbh.to_u32(), mut buf)
+        if n >= rhi.MRHI_HEADER_BYTES {
+            let _ok: bool = mrhi_push_client_cmd(b, wire.CMD_MRHI_SUBMIT, buf[0u64..n])
+        }
+        marrow.SimGpuVfxState.clear_frame(mut b.sim.vfx)
+        b.sim.bone_uploads.clear()
+    }
+    std.hot.box_put<HostBridge>(bh, move b)
+}

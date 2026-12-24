@@ -1,0 +1,34 @@
+namespace runtime
+
+test "mrhi emitter coalesces lights decals and vfx draws into one render pass" {
+    let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let lit: [u8; 32] = [0u8; 32]
+    let dec: [u8; 64] = [0u8; 64]
+    let verts: [u8; 72] = [0u8; 72]
+    assert marrow.SimGpuVfxState.push_lights(mut vfx, lit)
+    assert marrow.SimGpuVfxState.push_decals(mut vfx, dec)
+    assert marrow.SimGpuVfxState.push_vfx(mut vfx, marrow.GPU_MAT_VFX_ALPHA, 0u32, verts, [0u32, 1u32, 2u32])
+    assert marrow.SimGpuVfxState.push_vfx(mut vfx, marrow.GPU_MAT_VFX_ADDITIVE, 0u32, verts, [0u32, 1u32, 2u32])
+
+    let buf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    let no_bones: Vec<marrow.BoneUpload> = Vec.new<marrow.BoneUpload>()
+    let n: u64 = build_mrhi_vfx_stream(vfx, no_bones.view_of(), 1280u32, 720u32, mut buf)
+    assert n > rhi.MRHI_HEADER_BYTES && (n & 7u64) == 0u64
+    assert wire.get_u32_le(buf, 0u64) == rhi.MRHI_MAGIC
+    assert wire.get_u32_le(buf, 12u64).to_u64() == n
+
+    let cur: u64 = rhi.MRHI_HEADER_BYTES
+    let begins: u32 = 0u32
+    let ends: u32 = 0u32
+    let draws: u32 = 0u32
+    while cur < n {
+        let op: u16 = wire.get_u16_le(buf, cur)
+        let plen: u64 = wire.get_u32_le(buf, cur + 4u64).to_u64()
+        if op == rhi.CMD_WRITE_BUFFER { assert begins == 0u32 }
+        if op == rhi.CMD_BEGIN_PASS { begins += 1u32 }
+        if op == rhi.CMD_END_PASS { ends += 1u32 }
+        if op == rhi.CMD_DRAW_INDEXED { draws += 1u32 }
+        cur += ((8u64 + plen + 7u64) / 8u64) * 8u64
+    }
+    assert begins == 1u32 && ends == 1u32 && draws == 3u32
+}

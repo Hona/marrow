@@ -1,3 +1,5 @@
+namespace rhi
+
 // Zero-allocation, 8-byte-aligned little-endian binary command stream (`MRHI` v1).
 //
 // Lets Blood record an entire frame of `rhi.GpuDispatch` commands into a
