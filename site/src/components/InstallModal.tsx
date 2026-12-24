@@ -94,7 +94,7 @@ export function InstallModal({
           className="mc-btn mc-btn-primary"
           onClick={() => setLaunched(true)}
         >
-          {launched ? "Open Marrow again" : "Open in Marrow (launcher preview)"}
+          {launched ? "Open Marrow again" : "Open in Marrow (preview)"}
         </a>
 
         <div className="mc-cmd-slot">

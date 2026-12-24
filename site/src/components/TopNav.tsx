@@ -1,19 +1,34 @@
 import { useEffect, useState } from "react";
 import { Link, useRoute } from "../lib/router";
 import { useStore } from "../lib/store";
-import { IconDiscord, IconGitHub, IconSearch, IconX } from "./Icons";
+import { IconDiscord, IconGitHub, IconX } from "./Icons";
 import { LogoMark } from "./LogoMark";
+import { PxClose, PxMenu, PxSearch } from "./PixelIcons";
 
 export function TopNav() {
   const { path } = useRoute();
   const { paletteOpen, setPaletteOpen } = useStore();
   const [shortcut, setShortcut] = useState("Ctrl K");
+  const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {
     if (typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)) {
       setShortcut("⌘ K");
     }
   }, []);
+
+  useEffect(() => {
+    setMenuOpen(false);
+  }, [path]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [menuOpen]);
 
   const cleanPath = path.split("?", 1)[0];
   const isHome = cleanPath === "/";
@@ -23,7 +38,7 @@ export function TopNav() {
   const isApi = cleanPath === "/api";
 
   return (
-    <header className="topnav">
+    <header className="topnav" data-menu-open={menuOpen || undefined}>
       <div className="wrap topnav-inner">
         <Link
           href="/"
@@ -36,7 +51,13 @@ export function TopNav() {
         </Link>
 
         <div className="nav-right" style={{ minWidth: 0 }}>
-          <nav className="nav-links" aria-label="Primary" style={{ minWidth: 0 }}>
+          <nav
+            id="primary-nav"
+            className="nav-links"
+            aria-label="Primary"
+            data-open={menuOpen || undefined}
+            style={{ minWidth: 0 }}
+          >
             <Link
               href="/mods/"
               className="nav-link"
@@ -72,42 +93,47 @@ export function TopNav() {
             >
               API
             </Link>
-            <a
-              href="https://discord.gg/HCqhJH6BFN"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="nav-link nav-icon-link"
-              aria-label="Discord"
-              data-tooltip="Discord"
-            >
-              <IconDiscord size={15} />
-            </a>
-            <a
-              href="https://x.com/usemarrow"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="nav-link nav-icon-link"
-              aria-label="X"
-              data-tooltip="X"
-            >
-              <IconX size={14} />
-            </a>
-            <a
-              href="https://github.com/MarrowMC/marrow"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="nav-link nav-icon-link"
-              aria-label="GitHub"
-              data-tooltip="GitHub"
-            >
-              <IconGitHub size={15} />
-            </a>
+            <div className="nav-social">
+              <a
+                href="https://discord.gg/HCqhJH6BFN"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="nav-link nav-icon-link"
+                aria-label="Discord"
+                data-tooltip="Discord"
+              >
+                <IconDiscord size={15} />
+              </a>
+              <a
+                href="https://x.com/usemarrow"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="nav-link nav-icon-link"
+                aria-label="X"
+                data-tooltip="X"
+              >
+                <IconX size={14} />
+              </a>
+              <a
+                href="https://github.com/MarrowMC/marrow"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="nav-link nav-icon-link"
+                aria-label="GitHub"
+                data-tooltip="GitHub"
+              >
+                <IconGitHub size={15} />
+              </a>
+            </div>
           </nav>
 
           <button
             type="button"
             className="nav-search"
-            onClick={() => setPaletteOpen(true)}
+            onClick={() => {
+              setMenuOpen(false);
+              setPaletteOpen(true);
+            }}
             aria-label="Search"
             aria-keyshortcuts="Control+K Meta+K"
             aria-haspopup="dialog"
@@ -115,12 +141,31 @@ export function TopNav() {
             title={`Search (${shortcut})`}
             style={{ flexShrink: 0 }}
           >
-            <IconSearch size={14} />
+            <PxSearch size={12} />
             <span className="nav-search-label">Search</span>
             <span className="nav-search-key" aria-hidden="true">{shortcut}</span>
           </button>
+
+          <button
+            type="button"
+            className="nav-menu-btn"
+            onClick={() => setMenuOpen((v) => !v)}
+            aria-label={menuOpen ? "Close menu" : "Open menu"}
+            aria-expanded={menuOpen}
+            aria-controls="primary-nav"
+          >
+            {menuOpen ? <PxClose size={10} /> : <PxMenu size={12} />}
+          </button>
         </div>
       </div>
+
+      {menuOpen && (
+        <div
+          className="nav-menu-scrim"
+          role="presentation"
+          onClick={() => setMenuOpen(false)}
+        />
+      )}
     </header>
   );
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { IconChevron, IconMenu, IconSearch } from "../components/Icons";
+import { PxChevronRight, PxClose, PxMenu, PxSearch } from "../components/PixelIcons";
 import { CopyButton, Keycap, StatusTag } from "../components/Primitives";
 import {
   API_MANIFEST,
@@ -245,6 +245,7 @@ function SymbolCard({
   isTarget,
   isExpanded,
   showAllMethods,
+  showPkg = false,
   onToggleExpand,
   onAnchor,
 }: {
@@ -252,6 +253,7 @@ function SymbolCard({
   isTarget: boolean;
   isExpanded: boolean;
   showAllMethods: boolean;
+  showPkg?: boolean;
   onToggleExpand: (id: string) => void;
   onAnchor: (id: string) => void;
 }) {
@@ -282,8 +284,8 @@ function SymbolCard({
               {location}
             </span>
           )}
-          <StatusTag>{item.pkg}</StatusTag>
-          <StatusTag tone={item.kind === "service" ? "ink" : "neutral"}>{item.kind}</StatusTag>
+          {showPkg && <StatusTag>{item.pkg}</StatusTag>}
+          <StatusTag>{item.kind}</StatusTag>
           {item.needs.map((n) => (
             <StatusTag key={n} tone="info">
               needs {n}
@@ -294,7 +296,7 @@ function SymbolCard({
               fails {f}
             </StatusTag>
           ))}
-          <CopyButton text={item.signature} label="Copy" ariaLabel={`Copy ${item.name} signature`} />
+          <CopyButton text={item.signature} iconOnly ariaLabel={`Copy ${item.name} signature`} />
           <a
             href={`#${item.id}`}
             className="api-card-anchor mono"
@@ -324,7 +326,7 @@ function SymbolCard({
               </div>
               <CopyButton
                 text={`${item.namespace}.${item.name}.${m.name}()`}
-                label="Copy"
+                iconOnly
                 ariaLabel={`Copy ${item.name}.${m.name} call`}
               />
               {m.doc && (
@@ -979,8 +981,9 @@ export function ApiPage() {
 
   const hasActiveFilter = kind !== "all" || hasQuery;
 
+  const canFoldUsedBy = activePkgMeta ? activePkgMeta.usedBy.length > INITIAL_USED_BY_LIMIT + 2 : false;
   const visibleUsedBy = activePkgMeta
-    ? showAllUsedBy
+    ? showAllUsedBy || !canFoldUsedBy
       ? activePkgMeta.usedBy
       : activePkgMeta.usedBy.slice(0, INITIAL_USED_BY_LIMIT)
     : [];
@@ -1007,12 +1010,13 @@ export function ApiPage() {
   const pkgCountShown = isPackageLoading ? Math.min(visibleLimit, expectedPkgCount) : visiblePkgItems.length;
 
   return (
-    <div className="wrap">
+    <div className="cat-shell">
+    <div className="wrap api-page">
       <div className="api-head">
         <h1 className="docs-h1">API reference</h1>
         <p className="sec-sub">
-          {API_METADATA.itemCount.toLocaleString("en-US")} symbols across {WORKSPACE_PACKAGE_COUNT} workspace packages
-          in Tiers 0-7, parsed directly from <span className="mono">.blood</span> source.
+          {API_METADATA.itemCount.toLocaleString("en-US")} symbols across {WORKSPACE_PACKAGE_COUNT} packages, parsed from{" "}
+          <span className="mono">.blood</span> source.
         </p>
       </div>
 
@@ -1046,8 +1050,16 @@ export function ApiPage() {
           {activeTierMeta ? (
             <>
               <span className="api-tier-caption-text">
-                <strong className="mono tnum">T{activeTierMeta.tier}</strong> {activeTierMeta.label}:{" "}
-                <span className="api-tier-caption-desc">{activeTierMeta.desc}</span>
+                {pkg === "all" && !hasQuery ? (
+                  <>
+                    Filtering by <strong className="mono tnum">T{activeTierMeta.tier}</strong> · {activeTierMeta.short}
+                  </>
+                ) : (
+                  <>
+                    <strong className="mono tnum">T{activeTierMeta.tier}</strong> {activeTierMeta.label}:{" "}
+                    <span className="api-tier-caption-desc">{activeTierMeta.desc}</span>
+                  </>
+                )}
               </span>
               <button
                 type="button"
@@ -1059,8 +1071,7 @@ export function ApiPage() {
             </>
           ) : (
             <span className="api-tier-caption-text api-tier-caption-desc">
-              Strict package DAG: <code className="inline-code">Tier(dep) &lt; Tier(pkg)</code> across{" "}
-              {WORKSPACE_PACKAGE_COUNT} packages. Click a tier to filter.
+              Strict DAG: <code className="inline-code">Tier(dep) &lt; Tier(pkg)</code>. Select a tier to filter.
             </span>
           )}
         </div>
@@ -1068,14 +1079,14 @@ export function ApiPage() {
 
       <div ref={toolbarRef} className="api-toolbar">
         <div className="api-search-wrap">
-          <IconSearch size={13} className="api-search-icon" />
+          <PxSearch size={12} className="api-search-icon" />
           <input
             ref={inputRef}
             className="api-search-input"
             placeholder={
               selectedTier !== null
                 ? `Search symbols in Tier ${selectedTier}...`
-                : `Search ${API_METADATA.itemCount.toLocaleString("en-US")} symbols across ${WORKSPACE_PACKAGE_COUNT} packages...`
+                : `Search ${API_METADATA.itemCount.toLocaleString("en-US")} symbols...`
             }
             value={query}
             onChange={(e) => {
@@ -1146,9 +1157,9 @@ export function ApiPage() {
           aria-label={`Package menu, selected ${mobileLabel}`}
           onClick={() => setPkgOpen((v) => !v)}
         >
-          <IconMenu size={14} />
-          <span className="api-mobile-label mono">{mobileLabel}</span>
-          <IconChevron size={12} className="api-mobile-chev" />
+          <PxMenu size={12} />
+          <span className="api-mobile-label">{mobileLabel}</span>
+          <PxChevronRight size={10} className="api-mobile-chev" />
         </button>
         <span className="api-mobile-divider" aria-hidden="true" />
         <button
@@ -1162,7 +1173,7 @@ export function ApiPage() {
             requestAnimationFrame(() => inputRef.current?.focus());
           }}
         >
-          <IconSearch size={13} />
+          <PxSearch size={12} />
           <span>{kind !== "all" ? KINDS.find((k) => k.id === kind)?.label ?? "Filter" : "Filter"}</span>
         </button>
       </div>
@@ -1185,7 +1196,7 @@ export function ApiPage() {
           aria-label="Packages"
         >
           <div className="api-rail-filter-wrap">
-            <IconSearch size={12} className="api-rail-filter-icon" />
+            <PxSearch size={11} className="api-rail-filter-icon" />
             <input
               type="text"
               className="api-rail-filter"
@@ -1201,7 +1212,7 @@ export function ApiPage() {
                 aria-label="Clear package filter"
                 onClick={() => setPkgFilter("")}
               >
-                x
+                <PxClose size={8} />
               </button>
             )}
           </div>
@@ -1209,7 +1220,7 @@ export function ApiPage() {
           <div id="api-pkg-nav" className="api-pkg-list" role="group" aria-label="Filter by package">
             <button
               type="button"
-              className="api-pkg-btn"
+              className="api-pkg-btn is-all"
               data-active={pkg === "all" && !hasQuery}
               aria-pressed={pkg === "all" && !hasQuery}
               onClick={() => selectPackage("all")}
@@ -1217,7 +1228,7 @@ export function ApiPage() {
               <span className="api-pkg-name">
                 {selectedTier !== null ? `All in Tier ${selectedTier}` : "All packages"}
               </span>
-              <span className="mono tnum api-pkg-count">{railScopeSymbolCount}</span>
+              <span className="mono tnum api-pkg-count">{railScopeSymbolCount.toLocaleString("en-US")}</span>
             </button>
 
             {railGroups.length === 0 ? (
@@ -1237,7 +1248,7 @@ export function ApiPage() {
                       onClick={() => toggleTierGroup(tier)}
                     >
                       <span className="api-tier-group-left">
-                        <IconChevron size={11} className="api-tier-group-chev" />
+                        <PxChevronRight size={9} className="api-tier-group-chev" />
                         <span className="api-tier-group-title">
                           Tier {tier} · {tm.short}
                         </span>
@@ -1259,7 +1270,7 @@ export function ApiPage() {
                               onClick={() => selectPackage(p.pkg)}
                             >
                               <span className="api-pkg-name mono">{p.pkg}</span>
-                              <span className="mono tnum api-pkg-count">{p.itemCount}</span>
+                              <span className="mono tnum api-pkg-count">{p.itemCount.toLocaleString("en-US")}</span>
                             </button>
                           );
                         })}
@@ -1315,7 +1326,7 @@ export function ApiPage() {
                   <div className="api-pkg-banner-main">
                     <div className="api-pkg-banner-row">
                       <strong className="mono" style={{ overflowWrap: "anywhere" }}>{activePkgMeta.path}</strong>
-                      <StatusTag tone="ink">Tier {activePkgMeta.tier}</StatusTag>
+                      <StatusTag>Tier {activePkgMeta.tier}</StatusTag>
                       <span className="api-pkg-kinds mono tnum">{formatKindBreakdown(activePkgMeta)}</span>
                     </div>
                     <div className="api-pkg-banner-desc">
@@ -1413,7 +1424,7 @@ export function ApiPage() {
                               +{hiddenUsedByCount} more
                             </button>
                           )}
-                          {showAllUsedBy && activePkgMeta.usedBy.length > INITIAL_USED_BY_LIMIT && (
+                          {showAllUsedBy && canFoldUsedBy && (
                             <button
                               type="button"
                               className="whisper api-dag-more"
@@ -1433,14 +1444,14 @@ export function ApiPage() {
                 <div className="api-pkg-banner-main">
                   <div className="api-pkg-banner-row">
                     <strong>
-                      {activeTierMeta ? `Tier ${activeTierMeta.tier} · ${activeTierMeta.label}` : "All workspace packages"}
+                      {activeTierMeta ? `Tier ${activeTierMeta.tier} · ${activeTierMeta.label}` : "All packages"}
                     </strong>
                     <StatusTag>{pkgCountLabel(overviewPackages.length)}</StatusTag>
                   </div>
                   <div className="api-pkg-banner-desc">
                     {activeTierMeta
                       ? activeTierMeta.desc
-                      : `Browse all ${WORKSPACE_PACKAGE_COUNT} packages (${API_METADATA.itemCount.toLocaleString("en-US")} symbols). Pick a package to load its symbols on demand.`}
+                      : "Select a package to load its public symbols."}
                   </div>
                 </div>
                 <span className="mono tnum api-pkg-count">{railScopeSymbolCount.toLocaleString("en-US")} symbols</span>
@@ -1481,6 +1492,7 @@ export function ApiPage() {
                         isTarget={highlightedId === entry.id}
                         isExpanded={expanded[entry.id] ?? false}
                         showAllMethods={true}
+                        showPkg={true}
                         onToggleExpand={handleToggleExpand}
                         onAnchor={handleAnchor}
                       />
@@ -1500,7 +1512,7 @@ export function ApiPage() {
                           >
                             {entry.pkg}
                           </button>
-                          <StatusTag tone={entry.kind === "service" ? "ink" : "neutral"}>{entry.kind}</StatusTag>
+                          <StatusTag>{entry.kind}</StatusTag>
                           <button
                             type="button"
                             className="whisper"
@@ -1542,16 +1554,16 @@ export function ApiPage() {
                     <div className="api-overview-top">
                       <strong className="mono">{p.pkg}</strong>
                       <span className="api-overview-badges">
-                        <StatusTag tone={p.tier === 3 && p.pkg === "marrow" ? "ink" : "neutral"}>T{p.tier}</StatusTag>
+                        <StatusTag>T{p.tier}</StatusTag>
                         <span className="mono tnum api-pkg-count">
-                          {kind === "all" ? `${p.itemCount}` : `${p.kinds[kind] ?? 0} ${kind}`}
+                          {kind === "all" ? p.itemCount.toLocaleString("en-US") : `${(p.kinds[kind] ?? 0).toLocaleString("en-US")} ${kind}`}
                         </span>
                       </span>
                     </div>
                     <div className="api-overview-path mono" style={{ overflowWrap: "anywhere" }}>{p.path}</div>
                     <p className="api-overview-desc"><InlineDoc text={formatPkgSummary(p)} /></p>
                     <div className="api-overview-foot mono tnum">
-                      <span>{p.deps.length} deps</span>
+                      <span>{p.deps.length} {p.deps.length === 1 ? "dep" : "deps"}</span>
                       <span>·</span>
                       <span>{p.usedBy.length} used by</span>
                     </div>
@@ -1620,6 +1632,7 @@ export function ApiPage() {
           )}
         </div>
       </div>
+    </div>
     </div>
   );
 }

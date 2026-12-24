@@ -20,10 +20,12 @@ const LazyCommandPalette = lazy(() =>
 
 function ApiPageFallback() {
   return (
-    <div className="wrap">
-      <div className="api-head">
-        <h1 className="docs-h1">API reference</h1>
-        <p className="sec-sub">Loading package index...</p>
+    <div className="cat-shell">
+      <div className="wrap api-page">
+        <div className="api-head">
+          <h1 className="docs-h1">API reference</h1>
+          <p className="sec-sub">Loading package index...</p>
+        </div>
       </div>
     </div>
   );

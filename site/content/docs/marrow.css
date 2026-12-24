@@ -767,6 +767,10 @@ tbody tr:hover {
   border-left: 2px solid var(--line);
 }
 
+.prose .entry > div > h3 {
+  font-weight: 400;
+}
+
 .entry:first-of-type > div::before {
   width: 8px;
   height: 8px;

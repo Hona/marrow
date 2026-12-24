@@ -178,6 +178,7 @@
 .mc-btn-icon {
   width: 36px;
   padding: 0;
+  flex-shrink: 0;
 }
 
 .mc-btn-sm.mc-btn-icon {
@@ -286,6 +287,24 @@
     inset 2px 2px 0 var(--mc-panel-hi),
     inset -2px 0 0 var(--mc-panel-lo);
   padding-bottom: 2px;
+}
+
+@media (max-width: 520px) {
+  .mc-tabs {
+    gap: 2px;
+    padding-left: 4px;
+    padding-right: 4px;
+    flex-wrap: nowrap;
+  }
+  .mc-tab {
+    height: 30px;
+    padding: 0 7px;
+    font-size: 11px;
+    min-width: 0;
+  }
+  .mc-tab[data-active="true"] {
+    height: 34px;
+  }
 }
 
 .mc-tab[data-active="true"]::after {
@@ -1523,11 +1542,24 @@ button.mc-row[aria-pressed="true"] {
     6px 6px 0 rgba(0, 0, 0, 0.55);
 }
 
+.mc-modal .mc-btn-primary {
+  font-size: 14px;
+  height: auto;
+  min-height: 38px;
+  padding: 8px 14px;
+  white-space: normal;
+  text-align: center;
+}
+
 .mc-modal-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+}
+
+.mc-modal-head > div {
+  min-width: 0;
 }
 
 .mc-modal-title {

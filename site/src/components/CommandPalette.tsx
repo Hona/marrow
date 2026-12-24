@@ -4,7 +4,7 @@ import { API_MANIFEST } from "../generated/apiManifest";
 import { getCachedSearchIndex, loadSearchIndex, type ApiSearchEntry } from "../lib/apiLoader";
 import { useRoute } from "../lib/router";
 import { useStore } from "../lib/store";
-import { IconSearch } from "./Icons";
+import { PxSearch } from "./PixelIcons";
 import { Keycap, StatusTag } from "./Primitives";
 
 const DEFAULT_LIMIT = 10;
@@ -452,7 +452,7 @@ export function CommandPalette() {
         onKeyDown={onKeyDown}
       >
         <div className="cmd-input-row" style={{ flexShrink: 0 }}>
-          <IconSearch size={14} className="cmd-search-icon" />
+          <PxSearch size={12} className="cmd-search-icon" />
           <input
             ref={inputRef}
             type="text"

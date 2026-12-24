@@ -39,10 +39,12 @@ export function CopyButton({
   text,
   label = "Copy",
   ariaLabel,
+  iconOnly = false,
 }: {
   text: string;
   label?: string;
   ariaLabel?: string;
+  iconOnly?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
@@ -101,18 +103,21 @@ export function CopyButton({
   return (
     <button
       type="button"
-      className="copy-btn"
+      className={iconOnly ? "copy-btn is-icon" : "copy-btn"}
       data-copied={copied}
       onClick={onCopy}
       aria-label={copied ? "Copied" : buttonLabel}
+      title={copied ? "Copied" : buttonLabel}
     >
       {copied ? <PxCheck size={10} /> : <PxCopy size={11} />}
-      <span className="copy-btn-lbl">
-        <span className={copied ? "is-hidden" : undefined}>{label}</span>
-        <span className={copied ? undefined : "is-hidden"} aria-hidden={!copied}>
-          Copied
+      {!iconOnly && (
+        <span className="copy-btn-lbl">
+          <span className={copied ? "is-hidden" : undefined}>{label}</span>
+          <span className={copied ? undefined : "is-hidden"} aria-hidden={!copied}>
+            Copied
+          </span>
         </span>
-      </span>
+      )}
       <span role="status" aria-live="polite" style={SR_ONLY_STYLE}>
         {copied ? "Copied to clipboard" : ""}
       </span>
@@ -359,7 +364,7 @@ export function CodeCompareBlock({
               >
                 <div className="code-compare-pane-head">
                   <div className="code-compare-pane-meta" title={meta.title}>
-                    {meta.badge && <span className="code-compare-badge">{meta.badge}</span>}
+                    {meta.badge && meta.badge !== meta.title && <span className="code-compare-badge">{meta.badge}</span>}
                     <span className="code-compare-file mono">{meta.title}</span>
                   </div>
                   <CopyButton text={pane.code} ariaLabel={meta.copyAria} />

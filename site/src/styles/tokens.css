@@ -18,10 +18,10 @@
   --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
   /* Obsidian canvas & stepped neutral surfaces */
-  --bg: #070707;
-  --code-bg: #121214;
+  --bg: #0c0c0c;
+  --code-bg: #121212;
   --panel: #161616;
-  --tray: #1c1c1e;
+  --tray: #1a1a1a;
   --surface-1: #242424;
   --surface-2: #2e2e2e;
   --surface-3: #3a3a3a;
@@ -65,11 +65,11 @@
   --tk-c: rgba(242, 242, 239, 0.42);
   --tk-p: rgba(242, 242, 239, 0.54);
 
-  /* Sharp-editorial radii */
-  --r-1: 2px;
-  --r-2: 4px;
-  --r-3: 6px;
-  --r-4: 8px;
+  /* Pixel-grid radii (DESIGN_BIBLE.md: 0px everywhere) */
+  --r-1: 0px;
+  --r-2: 0px;
+  --r-3: 0px;
+  --r-4: 0px;
 
   /* Layout */
   --max-w: 1120px;
@@ -79,10 +79,6 @@
   /* Motion */
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
 
-  /* Raised dialog elevation */
-  --shadow-raised:
-    0 1px 2px rgba(0, 0, 0, 0.5),
-    0 20px 48px rgba(0, 0, 0, 0.6),
-    inset 0 0 0 1px var(--line),
-    var(--lit-top);
+  /* Raised dialog elevation (directional hard pixel shadow, top-left light) */
+  --shadow-raised: 6px 6px 0 rgba(0, 0, 0, 0.55);
 }

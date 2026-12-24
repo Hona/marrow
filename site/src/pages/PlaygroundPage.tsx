@@ -138,7 +138,7 @@ ${arms}
             <div className="pg-bar-tags">
               <StatusTag>CLOTIMG1</StatusTag>
               <StatusTag>BLAKE3-256</StatusTag>
-              <StatusTag tone="ink">64 B aligned</StatusTag>
+              <StatusTag>64 B aligned</StatusTag>
             </div>
           </div>
 
@@ -194,7 +194,7 @@ ${arms}
                       <div className="pg-bar-tags">
                         <strong className="mono">SECT_{s.name}</strong>
                         <StatusTag>{s.offsetHex}</StatusTag>
-                        <StatusTag tone="ink">{s.elems}</StatusTag>
+                        <StatusTag>{s.elems}</StatusTag>
                       </div>
                       <span className="mono tnum pg-bar-meta">
                         {s.bytes.toLocaleString("en-US")} B ({((s.bytes / totalBytes) * 100).toFixed(1)}%)
