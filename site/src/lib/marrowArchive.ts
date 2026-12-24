@@ -648,6 +648,16 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
           keepsState = word === "true";
           break;
         }
+        case "has_jobs": {
+          const word = cur.readIdent();
+          if (word !== "true" && word !== "false") {
+            throw new ParseError(
+              `invalid has_jobs value at line ${fieldLine} (expected true or false)`,
+              fieldLine
+            );
+          }
+          break;
+        }
         default:
           throw new ParseError(`unknown ${head} field '${key}' at line ${fieldLine}`, fieldLine);
       }
