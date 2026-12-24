@@ -763,6 +763,95 @@ pub shareable service Ui {
     /// when `out` is smaller (`0` when closed, absent, or out of range). Pass an empty `out` to
     /// query the required length.
     fn menu_item_text(slot: u32, kind: u8, index: u32, mut out: [u8]) -> u32
+    /// Returns a monotonic revision counter for the local player's mirrored client recipe book
+    /// (`0` when never populated or on a dedicated server).
+    ///
+    /// Increments whenever the player's `ClientRecipeBook` or its resolved tag ingredients change,
+    /// and also when a non-empty snapshot is cleared on disconnect, level change, or loss of `.Hud`,
+    /// so a mod caching the last seen revision always detects changes across servers.
+    fn recipes_revision() -> u64
+    /// Copies up to `out.len()` unlocked `RecipeInfo` entries from the local player's
+    /// `ClientRecipeBook`, sorted strictly ascending by unsigned `id`, starting at zero-based
+    /// sorted position `start`.
+    ///
+    /// Returns the number of entries written (`0` when empty, `start` is at or past the end, `out`
+    /// is empty, or on a dedicated server). Never exposes recipes outside the player's own recipe
+    /// book.
+    fn recipes(start: u32, mut out: [RecipeInfo]) -> u32
+    /// Copies up to `out.len()` deduplicated matching item `xxh64("ns:path")` hashes for ingredient
+    /// slot `index` of unlocked recipe `id` (matching `RecipeInfo.id` and
+    /// `MenuWrite.menu_place_recipe`).
+    ///
+    /// For `RECIPE_KIND_SHAPED`, `index` is the row-major cell `0..(width * height)` and an empty
+    /// cell returns `0`. For `RECIPE_KIND_SMITHING`, indices `0`, `1`, and `2` are template, base,
+    /// and addition. For `RECIPE_KIND_FURNACE` and `RECIPE_KIND_STONECUTTER`, index `0` is the
+    /// input item. Returns the full matching item count even when `out` is smaller (pass an empty
+    /// `out` to query the length), or `0` for an empty cell, unknown `id`, out-of-range `index`,
+    /// or dedicated server.
+    fn recipe_ingredient(id: u32, index: u32, mut out: [u64]) -> u32
+}
+
+/// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
+pub const RECIPE_KIND_SHAPED: u8 = 0u8
+/// `RecipeInfo.kind`: shapeless crafting recipe (`width == 0`, `height == 0`).
+pub const RECIPE_KIND_SHAPELESS: u8 = 1u8
+/// `RecipeInfo.kind`: cooking recipe (`FurnaceRecipeDisplay`: furnace, blast furnace, smoker, and campfire via `station_hash`; `1` input ingredient).
+pub const RECIPE_KIND_FURNACE: u8 = 2u8
+/// `RecipeInfo.kind`: stonecutter recipe (`1` input ingredient).
+pub const RECIPE_KIND_STONECUTTER: u8 = 3u8
+/// `RecipeInfo.kind`: smithing recipe (`3` ingredients: `0` template, `1` base, `2` addition).
+pub const RECIPE_KIND_SMITHING: u8 = 4u8
+/// Total number of valid `RECIPE_KIND_*` constants (`0..RECIPE_KIND_COUNT`).
+pub const RECIPE_KIND_COUNT: u8 = 5u8
+/// Fixed little-endian wire size of one encoded `RecipeInfo` record (`32` bytes).
+pub const RECIPE_INFO_WIRE_BYTES: u64 = 32u64
+/// Maximum number of unlocked client recipes retained in one mirrored snapshot.
+pub const RECIPE_MAX_COUNT: u32 = 32_768u32
+/// Maximum number of ingredient slots retained per mirrored client recipe.
+pub const RECIPE_MAX_INGREDIENTS: u32 = 64u32
+/// Maximum number of deduplicated matching item hashes retained per ingredient slot.
+pub const RECIPE_MAX_INGREDIENT_ITEMS: u32 = 16_384u32
+
+/// Summary of one unlocked recipe from the local player's `ClientRecipeBook`.
+@derive(Copy, Eq)
+pub struct RecipeInfo {
+    /// Recipe display ID (`RecipeDisplayId.index()`), passed directly to `MenuWrite.menu_place_recipe`.
+    pub id: u32
+    /// Recipe display kind (`RECIPE_KIND_SHAPED`, `RECIPE_KIND_SHAPELESS`, `RECIPE_KIND_FURNACE`, `RECIPE_KIND_STONECUTTER`, or `RECIPE_KIND_SMITHING`).
+    pub kind: u8
+    /// Grid width for `RECIPE_KIND_SHAPED`, or `0` for all other kinds.
+    pub width: u8
+    /// Grid height for `RECIPE_KIND_SHAPED`, or `0` for all other kinds.
+    pub height: u8
+    /// `xxh64("ns:path")` of the first resolved result item, or `0` if empty or unresolved.
+    pub result_hash: u64
+    /// Stack count of the first resolved result item, or `0` if empty or unresolved.
+    pub result_count: u32
+    /// `xxh64("ns:path")` of the crafting station item (for example furnace, blast furnace, smoker, campfire, crafting table, stonecutter, or smithing table), or `0` if unresolved.
+    pub station_hash: u64
+    /// Number of ingredient slots queryable via `Ui.recipe_ingredient(id, 0..ingredient_count, ...)`.
+    pub ingredient_count: u32
+}
+
+/// Returns a zeroed `RecipeInfo` value.
+@budget(max_heap_allocs: 0)
+pub fn recipe_info_empty() -> RecipeInfo {
+    RecipeInfo {
+        id: 0u32
+        kind: RECIPE_KIND_SHAPED
+        width: 0u8
+        height: 0u8
+        result_hash: 0u64
+        result_count: 0u32
+        station_hash: 0u64
+        ingredient_count: 0u32
+    }
+}
+
+/// Returns `true` when `kind` is a valid `RECIPE_KIND_*` discriminant (`0..RECIPE_KIND_COUNT`).
+@budget(max_heap_allocs: 0)
+pub fn recipe_kind_valid(kind: u8) -> bool {
+    kind < RECIPE_KIND_COUNT
 }
 
 /// `ClientMessage.kind`: player chat message (including disguised chat, where sender UUID is zero).

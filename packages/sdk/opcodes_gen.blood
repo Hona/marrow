@@ -183,6 +183,12 @@ pub const OP_UI_MENU_ITEM_DETAILS: u32 = 0x0530u32
 pub const OP_UI_MENU_ITEM_ENCHANTMENTS: u32 = 0x0531u32
 /// Generated SDK vtable opcode for `OP_UI_MENU_ITEM_TEXT`.
 pub const OP_UI_MENU_ITEM_TEXT: u32 = 0x0532u32
+/// Generated SDK vtable opcode for `OP_UI_RECIPES_REVISION`.
+pub const OP_UI_RECIPES_REVISION: u32 = 0x0533u32
+/// Generated SDK vtable opcode for `OP_UI_RECIPES`.
+pub const OP_UI_RECIPES: u32 = 0x0534u32
+/// Generated SDK vtable opcode for `OP_UI_RECIPE_INGREDIENT`.
+pub const OP_UI_RECIPE_INGREDIENT: u32 = 0x0535u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -433,17 +439,18 @@ pub const SDK_SERVICE_COUNT: u32 = 16u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 211u32
+pub const SDK_OP_COUNT: u32 = 214u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x73FD4470146AB7CDu64
+pub const SDK_SCHEMA_HASH: u64 = 0xF500312FC3B2E8B3u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[17,12,3,4,4,50,25,35,31,5,5,3,4,6,5,2]"
+pub const SDK_OP_COUNTS_JSON: str = "[17,12,3,4,4,53,25,35,31,5,5,3,4,6,5,2]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0xF500312FC3B2E8B3u64 => true,
         0x73FD4470146AB7CDu64 => true,
         0x664D7325EBF454C9u64 => true,
         0xFC0840D14B39C34Du64 => true,
@@ -480,7 +487,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 3u32,
         3u32 => 4u32,
         4u32 => 4u32,
-        5u32 => 50u32,
+        5u32 => 53u32,
         6u32 => 25u32,
         7u32 => 35u32,
         8u32 => 31u32,

@@ -67,6 +67,7 @@ public final class HostCoreRuntimeTest {
             testIssue200Mem1PlayerVitalsAndEffectsEncoding();
             testIssue228BlockFactsAndToolTableRegions(tmp);
             testIssue255ItemDetailsCodecAndRings(tmp);
+            testIssue286ClientRecipesCodecAndRegion(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
             testChunkGenEntityTickAndWorldSeed(tmp);
@@ -2010,6 +2011,128 @@ public final class HostCoreRuntimeTest {
             check(rt.playerItemDetailsRingForTest() == null && rt.menuItemDetailsRingForTest() == null, "i255: rings released");
         }
         checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i255: ABI_SCHEMA_HASH preserved");
+    }
+
+    private static void testIssue286ClientRecipesCodecAndRegion(Path tmp) throws Exception {
+        checkEq("marrow.client_recipes_region", HostCoreRuntime.CFG_CLIENT_RECIPES_REGION, "i286: cfg key");
+        checkEq(0x3142_524D, RecipeBookCodec.MRB1_MAGIC, "i286: MRB1 magic");
+        checkEq(24, RecipeBookCodec.MRB1_HEADER_BYTES, "i286: MRB1 header bytes");
+        checkEq(32, RecipeBookCodec.RECIPE_INFO_BYTES, "i286: RecipeInfo wire bytes");
+
+        // 1. Empty snapshot encodes a valid 24-byte header.
+        byte[] empty = RecipeBookCodec.encode(List.of());
+        checkEq(24, empty.length, "i286: empty MRB1 length");
+        check(RecipeBookCodec.hasValidHeader(empty), "i286: empty MRB1 header valid");
+        check(!RecipeBookCodec.hasValidHeader(new byte[23]), "i286: short header rejected");
+        byte[] badMagic = empty.clone();
+        badMagic[0] ^= 1;
+        check(!RecipeBookCodec.hasValidHeader(badMagic), "i286: bad magic rejected");
+        byte[] badLen = new byte[25];
+        System.arraycopy(empty, 0, badLen, 0, 24);
+        check(!RecipeBookCodec.hasValidHeader(badLen), "i286: trailing byte rejected");
+
+        // 2. Large dedup (> 32 entries) skips 0L, preserves first-seen order, and caps cleanly.
+        long[] many = new long[100];
+        for (int i = 0; i < 100; i++) {
+            many[i] = (i % 10 == 0) ? 0L : (long) ((i % 45) + 1);
+        }
+        long[] dedup = RecipeBookCodec.dedupHashes(many);
+        check(dedup.length > 32 && dedup.length <= 45, "i286: large dedup size=" + dedup.length);
+        for (int i = 0; i < dedup.length; i++) {
+            check(dedup[i] != 0L, "i286: dedup skips 0L");
+            for (int j = i + 1; j < dedup.length; j++) {
+                check(dedup[i] != dedup[j], "i286: dedup unique");
+            }
+        }
+        checkEq(2L, dedup[0], "i286: dedup first-seen order (i=1 -> 2)");
+
+        // 3. Unsigned ID sorting, duplicate ID drop, invalid entry skip, non-shaped w/h zeroing,
+        //    and interning of identical deduplicated ingredient slices.
+        long[] planksA = new long[] { 0L, 11L, 22L, 11L };
+        long[] planksB = new long[] { 11L, 22L };
+        long[] stick = new long[] { 33L };
+        byte[] mrb1 = RecipeBookCodec.encode(List.of(
+            // Negative signed int -> 0xFFFF_FFFEu32, must sort LAST.
+            new RecipeBookCodec.RecipeEntry(-2, RecipeBookCodec.KIND_SMITHING, 9, 9, 900L, 1, 800L,
+                new long[][] { new long[] { 44L }, planksB, new long[0] }),
+            // Shaped 2x2 with empty cell and duplicate planks.
+            new RecipeBookCodec.RecipeEntry(5, RecipeBookCodec.KIND_SHAPED, 2, 2, 500L, 4, 700L,
+                new long[][] { planksA, new long[0], stick, planksB }),
+            // Duplicate ID 5 (must be ignored).
+            new RecipeBookCodec.RecipeEntry(5, RecipeBookCodec.KIND_SHAPELESS, 0, 0, 999L, 1, 700L,
+                new long[][] { stick }),
+            // Invalid shaped grid mismatch (2x2 != 3) and invalid kind (must be ignored).
+            new RecipeBookCodec.RecipeEntry(6, RecipeBookCodec.KIND_SHAPED, 2, 2, 600L, 1, 700L,
+                new long[][] { stick, stick, stick }),
+            new RecipeBookCodec.RecipeEntry(7, RecipeBookCodec.KIND_COUNT, 0, 0, 600L, 1, 700L,
+                new long[][] { stick }),
+            // Furnace recipe with ID 2 (must sort FIRST).
+            new RecipeBookCodec.RecipeEntry(2, RecipeBookCodec.KIND_FURNACE, 3, 3, 200L, 1, 701L,
+                new long[][] { stick })
+        ));
+        check(RecipeBookCodec.hasValidHeader(mrb1), "i286: encoded MRB1 valid header");
+        int rc = Xxh64.le32(mrb1, 8);
+        int ic = Xxh64.le32(mrb1, 12);
+        int kc = Xxh64.le32(mrb1, 16);
+        checkEq(3, rc, "i286: 3 valid unique recipes");
+        checkEq(1 + 4 + 3, ic, "i286: 8 total ingredient slots");
+        // Interned unique slices: [33] (1) + [11, 22] (2) + [44] (1) = 4 pooled u64s!
+        checkEq(4, kc, "i286: identical ingredient slices interned to 4 items");
+        checkEq(2, Xxh64.le32(mrb1, 24), "i286: sorted[0].id == 2");
+        checkEq(0, mrb1[24 + 5] & 0xFF, "i286: furnace width zeroed");
+        checkEq(0, mrb1[24 + 6] & 0xFF, "i286: furnace height zeroed");
+        checkEq(5, Xxh64.le32(mrb1, 24 + 32), "i286: sorted[1].id == 5");
+        checkEq(500L, Xxh64.le64(mrb1, 24 + 32 + 8), "i286: duplicate id kept first");
+        checkEq(2, mrb1[24 + 32 + 5] & 0xFF, "i286: shaped width == 2");
+        checkEq(2, mrb1[24 + 32 + 6] & 0xFF, "i286: shaped height == 2");
+        checkEq(-2, Xxh64.le32(mrb1, 24 + 64), "i286: sorted[2].id == 0xFFFFFFFE (unsigned last)");
+        checkEq(0, mrb1[24 + 64 + 5] & 0xFF, "i286: smithing width zeroed");
+        int ingsOff = 24 + rc * 36;
+        // Recipe 5 (ing_start=1): slot 0 (planksA) and slot 3 (planksB) and recipe -2 slot 1 share exact item_start!
+        int p0Start = Xxh64.le32(mrb1, ingsOff + 1 * 8);
+        int p0Len = Xxh64.le32(mrb1, ingsOff + 1 * 8 + 4);
+        int p3Start = Xxh64.le32(mrb1, ingsOff + 4 * 8);
+        int sm1Start = Xxh64.le32(mrb1, ingsOff + 6 * 8);
+        checkEq(2, p0Len, "i286: planks dedup len 2");
+        checkEq(p0Start, p3Start, "i286: planks interned within recipe");
+        checkEq(p0Start, sm1Start, "i286: planks interned across recipes");
+        checkEq(0, Xxh64.le32(mrb1, ingsOff + 2 * 8 + 4), "i286: shaped empty cell len 0");
+
+        // 4. CAP_HUD gating, dedicated-server rejection, disconnect clear, republish, and shutdown clear.
+        for (boolean dedicated : new boolean[] { true, false }) {
+            MockBackend be = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(
+                be, tmp.resolve(dedicated ? "i286-srv" : "i286-cli"), HostAbi.MC_26_4_1, true, false, dedicated
+            );
+            check(rt.init(0L), "i286: init dedicated=" + dedicated);
+            check(!rt.hasClientRecipesRegion(), "i286: unallocated before publish");
+            check(!rt.publishClientRecipesRegion(mrb1), "i286: rejected without CAP_HUD");
+            rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_HUD);
+            rt.syncHooksMask();
+            if (dedicated) {
+                check(!rt.publishClientRecipesRegion(mrb1), "i286: rejected on dedicated server");
+                check(!rt.hasClientRecipesRegion(), "i286: dedicated server retains nothing");
+            } else {
+                check(!rt.publishClientRecipesRegion(badMagic), "i286: bad magic rejected");
+                check(rt.publishClientRecipesRegion(mrb1), "i286: client publishes MRB1 with CAP_HUD");
+                OffHeapRegion reg = rt.clientRecipesRegionForTest();
+                check(reg != null && rt.hasClientRecipesRegion(), "i286: region retained");
+                checkEq(Long.toUnsignedString(reg.address()) + ":" + mrb1.length,
+                    be.configs.get(HostCoreRuntime.CFG_CLIENT_RECIPES_REGION), "i286: descriptor");
+                rt.onDisconnect();
+                check(!rt.hasClientRecipesRegion(), "i286: cleared on disconnect");
+                checkEq("", be.configs.get(HostCoreRuntime.CFG_CLIENT_RECIPES_REGION), "i286: empty cfg on disconnect");
+                // Republish after reconnect, then verify shutdown clears cleanly.
+                check(rt.publishClientRecipesRegion(mrb1), "i286: republish after reconnect");
+                check(rt.hasClientRecipesRegion(), "i286: retained after republish");
+            }
+            rt.shutdown();
+            check(!rt.hasClientRecipesRegion(), "i286: released on shutdown");
+            if (!dedicated) {
+                checkEq("", be.configs.get(HostCoreRuntime.CFG_CLIENT_RECIPES_REGION), "i286: empty cfg on shutdown");
+            }
+        }
+        checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i286: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue228BlockFactsAndToolTableRegions(Path tmp) throws Exception {

@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (16 services, 211 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (16 services, 214 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(16u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(211u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(214u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 17u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -100,7 +100,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 2u32, name: "OP_ADMIN_SET_WEATHER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 3u32, name: "OP_ADMIN_SET_TIME", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 4u32, name: "OP_ADMIN_BROADCAST", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 5u32, name: "Ui", side: .Client, cap_bit: 1u64 << 5u64, op_count: 50u32 })
+    svcs.push(SdkServiceSpec { id: 5u32, name: "Ui", side: .Client, cap_bit: 1u64 << 5u64, op_count: 53u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 1u32, name: "OP_UI_VIEWPORT", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 2u32, name: "OP_UI_TOKENS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 3u32, name: "OP_UI_MEASURE_TEXT", wire_rev: 1u32 })
@@ -151,6 +151,9 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 48u32, name: "OP_UI_MENU_ITEM_DETAILS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 49u32, name: "OP_UI_MENU_ITEM_ENCHANTMENTS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 50u32, name: "OP_UI_MENU_ITEM_TEXT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 51u32, name: "OP_UI_RECIPES_REVISION", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 52u32, name: "OP_UI_RECIPES", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 53u32, name: "OP_UI_RECIPE_INGREDIENT", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 25u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 1u32, name: "OP_GPU_MESH_REGISTER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 2u32, name: "OP_GPU_MESH_DRAW_INSTANCED", wire_rev: 1u32 })
@@ -468,6 +471,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     if cur != 0u64 {
         out.push(cur)
     }
+    // 211-opcode ABI v4 snapshot (16 services, #272 WorldWrite.act and WorldRead.senses).
+    let p211_counts: [u32; 16] = [17u32, 12u32, 3u32, 4u32, 4u32, 50u32, 25u32, 35u32, 31u32, 5u32, 5u32, 3u32, 4u32, 6u32, 5u32, 2u32]
+    if sdk_schema_hash_prefix(schema, p211_counts) is .Some(h211) {
+        if !out.contains(h211) {
+            out.push(h211)
+        }
+    }
     // 209-opcode ABI v4 snapshot (16 services, #262/#279 client-only read-only Files service).
     let p209_counts: [u32; 16] = [17u32, 12u32, 3u32, 4u32, 4u32, 50u32, 25u32, 34u32, 30u32, 5u32, 5u32, 3u32, 4u32, 6u32, 5u32, 2u32]
     if sdk_schema_hash_prefix(schema, p209_counts) is .Some(h209) {
@@ -664,7 +674,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 16u64
-    assert validate_sdk_schema(schema) == .Ok(211u32)
+    assert validate_sdk_schema(schema) == .Ok(214u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -680,6 +690,9 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_UI_MENU_ITEM_DETAILS: u32 = 0x0530u32")
     assert emitted.contains("pub const OP_UI_MENU_ITEM_ENCHANTMENTS: u32 = 0x0531u32")
     assert emitted.contains("pub const OP_UI_MENU_ITEM_TEXT: u32 = 0x0532u32")
+    assert emitted.contains("pub const OP_UI_RECIPES_REVISION: u32 = 0x0533u32")
+    assert emitted.contains("pub const OP_UI_RECIPES: u32 = 0x0534u32")
+    assert emitted.contains("pub const OP_UI_RECIPE_INGREDIENT: u32 = 0x0535u32")
     assert emitted.contains("pub const OP_GPU_MESH_BIND_TEX: u32 = 0x060Fu32")
     assert emitted.contains("pub const OP_DATA_READ_CLOT_SECTION: u32 = 0x0A05u32")
     assert emitted.contains("pub const OP_INPUT_WRITE_ACTION_SET_HELD: u32 = 0x0B01u32")
@@ -716,7 +729,8 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_MIC_DEVICE: u32 = 0x0E05u32")
     assert emitted.contains("pub const OP_FILES_LIST: u32 = 0x0F01u32")
     assert emitted.contains("pub const OP_FILES_READ: u32 = 0x0F02u32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 211u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 214u32")
+    assert emitted.contains("0x73FD4470146AB7CDu64 => true,")
     assert emitted.contains("0x664D7325EBF454C9u64 => true,")
     assert emitted.contains("0xFC0840D14B39C34Du64 => true,")
     assert emitted.contains("0xF774DC41F9F40B9Du64 => true,")
@@ -800,6 +814,10 @@ test "sdk_schema_hash_prefix accepts additive prefixes and rejects newer or muta
     assert sdk_schema_hash_prefix(schema, p209) == .Some(0x664D_7325_EBF4_54C9u64)
     assert sdk_schema_is_compat_prefix_63(schema, p209, 0x664D_7325_EBF4_54C9u64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_abi_v4_prefix(schema, p209, 0x664D_7325_EBF4_54C9u64)
+    let p211: [u32; 16] = [17u32, 12u32, 3u32, 4u32, 4u32, 50u32, 25u32, 35u32, 31u32, 5u32, 5u32, 3u32, 4u32, 6u32, 5u32, 2u32]
+    assert sdk_schema_hash_prefix(schema, p211) == .Some(0x73FD_4470_146A_B7CDu64)
+    assert sdk_schema_is_compat_prefix_63(schema, p211, 0x73FD_4470_146A_B7CDu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
+    assert sdk_schema_is_compat_abi_v4_prefix(schema, p211, 0x73FD_4470_146A_B7CDu64)
     assert sdk_schema_is_compat_prefix_63(schema, p153, 0x8609_CD48_96C8_48AFu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p169, 0xADA5_1886_094E_9D5Du64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p174, 0xB0DC_C11B_2FC9_317Au64 & 0x7FFF_FFFF_FFFF_FFFFu64)

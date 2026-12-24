@@ -4653,6 +4653,97 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         total
     }
+    fn recipes_revision() -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            sim_recipes_revision_locked(st)
+        })
+    }
+    fn recipes(start: u32, mut out: [RecipeInfo]) -> u32 {
+        let cap: u64 = out.len()
+        if cap == 0u64 {
+            return 0u32
+        }
+        if cap <= 64u64 {
+            let (tmp, cnt): ([RecipeInfo; 64], u32) = std.sync.Shared.with_mutex<SimState, ([RecipeInfo; 64], u32)>(
+                s,
+                |mut st: SimState| -> ([RecipeInfo; 64], u32) {
+                    let buf: [RecipeInfo; 64] = [recipe_info_empty(); 64]
+                    let c: u32 = sim_recipes_locked(st, start, mut buf[0u64..cap])
+                    (buf, c)
+                },
+            )
+            let n: u64 = cnt.to_u64()
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+            return cnt
+        }
+        let (tmp, cnt): (Vec<RecipeInfo>, u32) = std.sync.Shared.with_mutex<SimState, (Vec<RecipeInfo>, u32)>(
+            s,
+            |mut st: SimState| -> (Vec<RecipeInfo>, u32) {
+                let s0: u64 = start.to_u64()
+                let total: u64 = st.recipes.entries.len()
+                let avail: u64 = if s0 < total { total - s0 } else { 0u64 }
+                let want: u64 = if avail < cap { avail } else { cap }
+                let buf: Vec<RecipeInfo> = Vec.filled<RecipeInfo>(want, recipe_info_empty())
+                let c: u32 = sim_recipes_locked(st, start, mut buf.view_of_mut())
+                (buf, c)
+            },
+        )
+        let n: u64 = cnt.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = tmp[i]
+            i += 1u64
+        }
+        cnt
+    }
+    fn recipe_ingredient(id: u32, index: u32, mut out: [u64]) -> u32 {
+        let cap: u64 = out.len()
+        if cap == 0u64 {
+            return std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+                let empty: [u64; 0] = []
+                sim_recipe_ingredient_locked(st, id, index, mut empty)
+            })
+        }
+        if cap <= 256u64 {
+            let (tmp, total): ([u64; 256], u32) = std.sync.Shared.with_mutex<SimState, ([u64; 256], u32)>(
+                s,
+                |mut st: SimState| -> ([u64; 256], u32) {
+                    let buf: [u64; 256] = [0u64; 256]
+                    let t: u32 = sim_recipe_ingredient_locked(st, id, index, mut buf[0u64..cap])
+                    (buf, t)
+                },
+            )
+            let cn: u64 = if total.to_u64() < cap { total.to_u64() } else { cap }
+            let i: u64 = 0u64
+            while i < cn {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+            return total
+        }
+        let (tmp, total): (Vec<u64>, u32) = std.sync.Shared.with_mutex<SimState, (Vec<u64>, u32)>(
+            s,
+            |mut st: SimState| -> (Vec<u64>, u32) {
+                let empty: [u64; 0] = []
+                let full: u32 = sim_recipe_ingredient_locked(st, id, index, mut empty)
+                let want: u64 = if full.to_u64() < cap { full.to_u64() } else { cap }
+                let buf: Vec<u64> = Vec.filled<u64>(want, 0u64)
+                let t: u32 = sim_recipe_ingredient_locked(st, id, index, mut buf.view_of_mut())
+                (buf, t)
+            },
+        )
+        let cn: u64 = if total.to_u64() < cap { total.to_u64() } else { cap }
+        let i: u64 = 0u64
+        while i < cn {
+            out[i] = tmp[i]
+            i += 1u64
+        }
+        total
+    }
     fn close_screen(_player_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             st.gui_screen_open = false
@@ -6543,6 +6634,48 @@ pub fn decode_active_effect(src: [u8]) -> Option<ActiveEffect> {
         effect_hash: wire.get_u64_le(src, 0u64)
         amplifier: wire.get_u32_le(src, 8u64)
         duration_ticks: wire.get_i32_le(src, 12u64)
+    })
+}
+
+/// Encodes a `RecipeInfo` record into `RECIPE_INFO_WIRE_BYTES` (`32`) little-endian bytes.
+/// Returns `false` when `dst` is shorter than `32` bytes or `r.kind` is invalid.
+@budget(max_heap_allocs: 0)
+pub fn encode_recipe_info(mut dst: [u8], r: RecipeInfo) -> bool {
+    if dst.len() < RECIPE_INFO_WIRE_BYTES || !recipe_kind_valid(r.kind) {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, r.id)
+    dst[4u64] = r.kind
+    dst[5u64] = r.width
+    dst[6u64] = r.height
+    dst[7u64] = 0u8
+    wire.put_u64_le(mut dst, 8u64, r.result_hash)
+    wire.put_u64_le(mut dst, 16u64, r.station_hash)
+    wire.put_u32_le(mut dst, 24u64, r.result_count)
+    wire.put_u32_le(mut dst, 28u64, r.ingredient_count)
+    true
+}
+
+/// Decodes a `RecipeInfo` record from `RECIPE_INFO_WIRE_BYTES` (`32`) little-endian bytes,
+/// returning `.None` when `src` is too short, `kind` is invalid, or the reserved byte is non-zero.
+@budget(max_heap_allocs: 0)
+pub fn decode_recipe_info(src: [u8]) -> Option<RecipeInfo> {
+    if src.len() < RECIPE_INFO_WIRE_BYTES {
+        return .None
+    }
+    let kind: u8 = src[4u64]
+    if !recipe_kind_valid(kind) || src[7u64] != 0u8 {
+        return .None
+    }
+    .Some(RecipeInfo {
+        id: wire.get_u32_le(src, 0u64)
+        kind: kind
+        width: src[5u64]
+        height: src[6u64]
+        result_hash: wire.get_u64_le(src, 8u64)
+        result_count: wire.get_u32_le(src, 24u64)
+        station_hash: wire.get_u64_le(src, 16u64)
+        ingredient_count: wire.get_u32_le(src, 28u64)
     })
 }
 

@@ -3734,3 +3734,165 @@ test "issue_255_bmod_item_details_layers_fast_and_heap_paths" {
     assert got_denied == 6u32
     std.sync.Shared.release_mutex<u32>(move denied_cnt)
 }
+
+priv struct RecipesMockStats {
+    priv recipe_calls: u32
+    priv ing_calls: u32
+    priv max_out_bytes: u64
+    priv denied: u32
+}
+
+priv layer RecipesMockInvoker(stats_ref: std.sync.Shared<std.sync.Mutex<RecipesMockStats>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        assert code == abi_vtable.SVC_ERR_DENIED
+        std.sync.Shared.with_mutex<RecipesMockStats, ()>(stats_ref, |mut st: RecipesMockStats| {
+            st.denied += 1u32
+        })
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_UI
+        assert out_buf.len() <= 65_536u64
+        let ob_len: u64 = out_buf.len()
+        std.sync.Shared.with_mutex<RecipesMockStats, ()>(stats_ref, |mut st: RecipesMockStats| {
+            if ob_len > st.max_out_bytes {
+                st.max_out_bytes = ob_len
+            }
+            if op == OP_UI_RECIPES {
+                st.recipe_calls += 1u32
+            } else if op == OP_UI_RECIPE_INGREDIENT {
+                st.ing_calls += 1u32
+            }
+        })
+        if op == OP_UI_RECIPES_REVISION {
+            assert in_bytes.len() == 0u64 && out_buf.len() >= 8u64
+            wire.put_u64_le(mut out_buf, 0u64, 42u64)
+            return 8i32
+        }
+        if op == OP_UI_RECIPES {
+            assert in_bytes.len() == 8u64 && out_buf.len() >= 4u64
+            let start: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+            let max_n: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+            assert max_n <= BMOD_RECIPES_CHUNK
+            let total: u64 = 2500u64
+            if start == 0xDEADu64 {
+                // Malformed count larger than requested.
+                wire.put_u32_le(mut out_buf, 0u64, 9999u32)
+                return 4i32
+            }
+            if start >= total {
+                wire.put_u32_le(mut out_buf, 0u64, 0u32)
+                return 4i32
+            }
+            let avail: u64 = total - start
+            let n: u64 = if avail < max_n { avail } else { max_n }
+            wire.put_u32_le(mut out_buf, 0u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                let id: u32 = (start + i).to_u32()
+                let info: RecipeInfo = RecipeInfo {
+                    id: id, kind: RECIPE_KIND_SHAPELESS, width: 0u8, height: 0u8,
+                    result_hash: 1000u64 + id.to_u64(), result_count: 1u32,
+                    station_hash: 77u64, ingredient_count: 1u32,
+                }
+                let off: u64 = 4u64 + i * RECIPE_INFO_WIRE_BYTES
+                let _ok: bool = encode_recipe_info(mut out_buf[off..(off + RECIPE_INFO_WIRE_BYTES)], info)
+                i += 1u64
+            }
+            return (4u64 + n * RECIPE_INFO_WIRE_BYTES).to_i32()
+        }
+        if op == OP_UI_RECIPE_INGREDIENT {
+            assert in_bytes.len() == 16u64 && out_buf.len() >= 8u64
+            let id: u32 = wire.get_u32_le(in_bytes, 0u64)
+            let _idx: u32 = wire.get_u32_le(in_bytes, 4u64)
+            let offset: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+            let max_n: u64 = wire.get_u32_le(in_bytes, 12u64).to_u64()
+            assert max_n <= BMOD_RECIPE_INGREDIENT_CHUNK
+            if id == 99u32 {
+                // Simulate total changing on the second chunk.
+                let t: u32 = if offset == 0u64 { 9000u32 } else { 9001u32 }
+                let n: u64 = if max_n < 10u64 { max_n } else { 10u64 }
+                wire.put_u32_le(mut out_buf, 0u64, t)
+                wire.put_u32_le(mut out_buf, 4u64, n.to_u32())
+                return (8u64 + n * 8u64).to_i32()
+            }
+            if id != 7u32 {
+                wire.put_u32_le(mut out_buf, 0u64, 0u32)
+                wire.put_u32_le(mut out_buf, 4u64, 0u32)
+                return 8i32
+            }
+            let total: u64 = 9000u64
+            let avail: u64 = if offset < total { total - offset } else { 0u64 }
+            let n: u64 = if avail < max_n { avail } else { max_n }
+            wire.put_u32_le(mut out_buf, 0u64, total.to_u32())
+            wire.put_u32_le(mut out_buf, 4u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                wire.put_u64_le(mut out_buf, 8u64 + i * 8u64, 0x10_0000u64 + offset + i)
+                i += 1u64
+            }
+            return (8u64 + n * 8u64).to_i32()
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+test "issue_286_bmod_ui_recipes_chunked_and_denied" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_UI)
+    let denied: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let stats: std.sync.Shared<std.sync.Mutex<RecipesMockStats>> = std.sync.Shared.new_mutex<RecipesMockStats>(
+        RecipesMockStats { recipe_calls: 0u32, ing_calls: 0u32, max_out_bytes: 0u64, denied: 0u32 }
+    )
+    provide { VtableInvoker = RecipesMockInvoker(stats) } {
+        provide { Ui = BmodUiLayer(ctx) } {
+            assert Ui.recipes_revision() == 42u64
+
+            // Stack fast path (<= 64).
+            let small: [RecipeInfo; 8] = [recipe_info_empty(); 8]
+            assert Ui.recipes(5u32, mut small) == 8u32
+            assert small[0u64].id == 5u32 && small[7u64].id == 12u32
+
+            // Malformed reply returns 0 cleanly.
+            assert Ui.recipes(0xDEADu32, mut small) == 0u32
+
+            // Chunked path (> BMOD_RECIPES_CHUNK = 2046, stays <= 64 KiB per call).
+            let big: Vec<RecipeInfo> = Vec.filled<RecipeInfo>(3000u64, recipe_info_empty())
+            assert Ui.recipes(0u32, mut big.view_of_mut()) == 2500u32
+            assert big[0u64].id == 0u32 && big[2045u64].id == 2045u32
+            assert big[2046u64].id == 2046u32 && big[2499u64].id == 2499u32
+
+            // start near u32::MAX does not overflow.
+            assert Ui.recipes(0xFFFF_FFFFu32, mut big.view_of_mut()) == 0u32
+
+            // recipe_ingredient: empty probe, stack path, and > 64 KiB chunked path (9000 > 8184).
+            let probe: [u64; 0] = []
+            assert Ui.recipe_ingredient(7u32, 0u32, mut probe) == 9000u32
+            let head: [u64; 4] = [0u64; 4]
+            assert Ui.recipe_ingredient(7u32, 0u32, mut head) == 9000u32
+            assert head[0u64] == 0x10_0000u64 && head[3u64] == 0x10_0003u64
+            let all: Vec<u64> = Vec.filled<u64>(9500u64, 0u64)
+            assert Ui.recipe_ingredient(7u32, 0u32, mut all.view_of_mut()) == 9000u32
+            assert all[0u64] == 0x10_0000u64 && all[8183u64] == 0x10_0000u64 + 8183u64
+            assert all[8184u64] == 0x10_0000u64 + 8184u64 && all[8999u64] == 0x10_0000u64 + 8999u64
+            // Mid-call total mismatch fails closed to 0.
+            assert Ui.recipe_ingredient(99u32, 0u32, mut all.view_of_mut()) == 0u32
+            assert Ui.recipe_ingredient(404u32, 0u32, mut head) == 0u32
+        }
+        provide { Ui = BmodUiLayer(denied) } {
+            let r: [RecipeInfo; 2] = [recipe_info_empty(); 2]
+            let i: [u64; 2] = [0u64; 2]
+            assert Ui.recipes_revision() == 0u64
+            assert Ui.recipes(0u32, mut r) == 0u32
+            assert Ui.recipe_ingredient(7u32, 0u32, mut i) == 0u32
+        }
+    }
+    let (rc, ic, max_b, den): (u32, u32, u64, u32) = std.sync.Shared.with_mutex<RecipesMockStats, (u32, u32, u64, u32)>(
+        stats,
+        |mut st: RecipesMockStats| -> (u32, u32, u64, u32) {
+            (st.recipe_calls, st.ing_calls, st.max_out_bytes, st.denied)
+        },
+    )
+    assert rc >= 5u32 && ic >= 6u32
+    assert max_b <= 65_536u64
+    assert den == 3u32
+    std.sync.Shared.release_mutex<RecipesMockStats>(move stats)
+}

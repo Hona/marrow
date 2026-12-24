@@ -54,6 +54,8 @@ public final class Mc264Hooks {
     public static final String CLS_SERVER_COMMON_NET = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
     public static final String CLS_SERVER_GAME_NET = "net/minecraft/server/network/ServerGamePacketListenerImpl";
     public static final String CLS_CLIENT_COMMON_NET = "net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl";
+    public static final String CLS_CLIENT_PACKET_LISTENER = "net/minecraft/client/multiplayer/ClientPacketListener";
+    public static final String CLS_CLIENT_RECIPE_BOOK = "net/minecraft/client/ClientRecipeBook";
     public static final String CLS_CLIENTBOUND_CUSTOM_PAYLOAD =
         "net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket";
     public static final String CLS_SERVERBOUND_CUSTOM_PAYLOAD =
@@ -415,6 +417,17 @@ public final class Mc264Hooks {
                 ADAPTER, "onClientCustomPayload",
                 "(Lnet/minecraft/client/multiplayer/ClientCommonPacketListenerImpl;Lnet/minecraft/network/protocol/common/ClientboundCustomPayloadPacket;)Z",
                 Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_CLIENT_PACKET_LISTENER, List.of(
+            Hook.tail(
+                "handleUpdateTags",
+                "(Lnet/minecraft/network/protocol/common/ClientboundUpdateTagsPacket;)V",
+                ADAPTER, "onClientTagsUpdated", "()V")
+        )),
+        Map.entry(CLS_CLIENT_RECIPE_BOOK, List.of(
+            Hook.tail(
+                "rebuildCollections", "()V",
+                ADAPTER, "onClientRecipeBookChanged", "()V")
         )),
         Map.entry(CLS_ENTITY_RENDERERS, List.of(
             Hook.tail(

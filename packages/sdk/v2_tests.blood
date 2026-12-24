@@ -3089,3 +3089,188 @@ test "SimHost keeps acts and answers senses" {
     assert is_compatible_sdk_schema_hash(0xF774DC41F9F40B9Du64)
     assert ENTITY_FLAG_HOSTILE == (1u32 << 8u32) && ENTITY_FLAG_TAMED == (1u32 << 9u32) && ENTITY_FLAG_HURT == (1u32 << 10u32)
 }
+
+test "issue_286_recipe_info_codec_and_sim_client_recipes" {
+    // 1. RecipeInfo 32-byte wire round-trip and validation.
+    let sample: RecipeInfo = RecipeInfo {
+        id: 0xFFFF_FFFEu32
+        kind: RECIPE_KIND_SHAPED
+        width: 3u8
+        height: 2u8
+        result_hash: std.hash.xxh64("minecraft:oak_slab", 0u64)
+        result_count: 6u32
+        station_hash: std.hash.xxh64("minecraft:crafting_table", 0u64)
+        ingredient_count: 6u32
+    }
+    let buf: [u8; 32] = [0u8; 32]
+    assert encode_recipe_info(mut buf, sample)
+    assert decode_recipe_info(buf) == .Some(sample)
+    let short_buf: [u8; 31] = [0u8; 31]
+    assert !encode_recipe_info(mut short_buf, sample)
+    assert decode_recipe_info(short_buf) is .None
+    let bad_rsv: [u8; 32] = buf
+    bad_rsv[7u64] = 1u8
+    assert decode_recipe_info(bad_rsv) is .None
+    let bad_kind: [u8; 32] = buf
+    bad_kind[4u64] = RECIPE_KIND_COUNT
+    assert decode_recipe_info(bad_kind) is .None
+    let bad_info: RecipeInfo = sample
+    bad_info.kind = RECIPE_KIND_COUNT
+    assert !encode_recipe_info(mut buf, bad_info)
+
+    // 2. SimHost lifecycle: 0 when never populated, sorted by unsigned id, dedup, empty cell,
+    //    length probe, heap paths (>64 recipes / >256 items), remove, clear, dedicated server.
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let oak: u64 = std.hash.xxh64("minecraft:oak_planks", 0u64)
+    let birch: u64 = std.hash.xxh64("minecraft:birch_planks", 0u64)
+    let stick: u64 = std.hash.xxh64("minecraft:stick", 0u64)
+    let table: u64 = std.hash.xxh64("minecraft:crafting_table", 0u64)
+    let furnace: u64 = std.hash.xxh64("minecraft:blast_furnace", 0u64)
+    let smith: u64 = std.hash.xxh64("minecraft:smithing_table", 0u64)
+
+    provide { SimHost(s) } {
+        assert Ui.recipes_revision() == 0u64
+        let out: [RecipeInfo; 4] = [recipe_info_empty(); 4]
+        assert Ui.recipes(0u32, mut out) == 0u32
+        let empty_u64: [u64; 0] = []
+        assert Ui.recipe_ingredient(1u32, 0u32, mut empty_u64) == 0u32
+    }
+    // Clearing a never-populated book keeps revision at 0.
+    sim_clear_recipes(s)
+    provide { SimHost(s) } {
+        assert Ui.recipes_revision() == 0u64
+    }
+
+    // Invalid kind and mismatched shaped grid are rejected without bumping revision.
+    let empty_ings: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    assert !sim_put_recipe(s, bad_info, empty_ings.view_of())
+    assert !sim_put_recipe(s, sample, empty_ings.view_of())
+    provide { SimHost(s) } {
+        assert Ui.recipes_revision() == 0u64
+    }
+
+    // Insert out of order: 0xFFFF_FFFE (smithing), 10 (shaped 2x2), 3 (furnace/blast_furnace).
+    let sm_ings: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let sm0: Vec<u64> = Vec.new<u64>()
+    sm0.push(101u64)
+    let sm1: Vec<u64> = Vec.new<u64>()
+    sm1.push(102u64)
+    let sm2: Vec<u64> = Vec.new<u64>()
+    sm2.push(103u64)
+    sm_ings.push(move sm0)
+    sm_ings.push(move sm1)
+    sm_ings.push(move sm2)
+    assert sim_put_recipe(s, RecipeInfo {
+        id: 0xFFFF_FFFEu32, kind: RECIPE_KIND_SMITHING, width: 9u8, height: 9u8,
+        result_hash: 900u64, result_count: 1u32, station_hash: smith, ingredient_count: 0u32,
+    }, sm_ings.view_of())
+
+    let sh_ings: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let c0: Vec<u64> = Vec.new<u64>()
+    c0.push(0u64)
+    c0.push(oak)
+    c0.push(birch)
+    c0.push(oak)
+    let c1: Vec<u64> = Vec.new<u64>()
+    let c2: Vec<u64> = Vec.new<u64>()
+    c2.push(stick)
+    let c3: Vec<u64> = Vec.new<u64>()
+    sh_ings.push(move c0)
+    sh_ings.push(move c1)
+    sh_ings.push(move c2)
+    sh_ings.push(move c3)
+    assert sim_put_recipe(s, RecipeInfo {
+        id: 10u32, kind: RECIPE_KIND_SHAPED, width: 2u8, height: 2u8,
+        result_hash: 500u64, result_count: 4u32, station_hash: table, ingredient_count: 4u32,
+    }, sh_ings.view_of())
+
+    let fu_ings: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let f0: Vec<u64> = Vec.new<u64>()
+    let fi: u64 = 0u64
+    while fi < 300u64 {
+        f0.push(10_000u64 + fi)
+        fi += 1u64
+    }
+    fu_ings.push(move f0)
+    assert sim_put_recipe(s, RecipeInfo {
+        id: 3u32, kind: RECIPE_KIND_FURNACE, width: 0u8, height: 0u8,
+        result_hash: 300u64, result_count: 1u32, station_hash: furnace, ingredient_count: 1u32,
+    }, fu_ings.view_of())
+
+    provide { SimHost(s) } {
+        assert Ui.recipes_revision() == 3u64
+        let page: [RecipeInfo; 2] = [recipe_info_empty(); 2]
+        assert Ui.recipes(0u32, mut page) == 2u32
+        assert page[0u64].id == 3u32 && page[0u64].station_hash == furnace
+        assert page[1u64].id == 10u32 && page[1u64].width == 2u8 && page[1u64].height == 2u8
+        assert Ui.recipes(2u32, mut page) == 1u32
+        assert page[0u64].id == 0xFFFF_FFFEu32 && page[0u64].width == 0u8 && page[0u64].height == 0u8
+        assert page[0u64].ingredient_count == 3u32
+        assert Ui.recipes(3u32, mut page) == 0u32
+
+        // Heap path for > 64 output buffer.
+        let big_r: Vec<RecipeInfo> = Vec.filled<RecipeInfo>(80u64, recipe_info_empty())
+        assert Ui.recipes(0u32, mut big_r.view_of_mut()) == 3u32
+
+        // Shaped ingredients: dedup, empty probe, truncated copy, empty cell, OOB, unknown id.
+        let probe: [u64; 0] = []
+        assert Ui.recipe_ingredient(10u32, 0u32, mut probe) == 2u32
+        let one: [u64; 1] = [0u64; 1]
+        assert Ui.recipe_ingredient(10u32, 0u32, mut one) == 2u32
+        assert one[0u64] == oak
+        let two: [u64; 4] = [0u64; 4]
+        assert Ui.recipe_ingredient(10u32, 0u32, mut two) == 2u32
+        assert two[0u64] == oak && two[1u64] == birch
+        assert Ui.recipe_ingredient(10u32, 1u32, mut two) == 0u32
+        assert Ui.recipe_ingredient(10u32, 2u32, mut two) == 1u32 && two[0u64] == stick
+        assert Ui.recipe_ingredient(10u32, 4u32, mut two) == 0u32
+        assert Ui.recipe_ingredient(999u32, 0u32, mut two) == 0u32
+
+        // Heap path for > 256 ingredient items.
+        let big_i: Vec<u64> = Vec.filled<u64>(320u64, 0u64)
+        assert Ui.recipe_ingredient(3u32, 0u32, mut big_i.view_of_mut()) == 300u32
+        assert big_i[0u64] == 10_000u64 && big_i[299u64] == 10_299u64
+    }
+
+    // Replace existing recipe, remove, and clear (monotonic revision).
+    assert sim_put_recipe(s, RecipeInfo {
+        id: 10u32, kind: RECIPE_KIND_STONECUTTER, width: 0u8, height: 0u8,
+        result_hash: 501u64, result_count: 2u32, station_hash: table, ingredient_count: 0u32,
+    }, empty_ings.view_of())
+    assert sim_remove_recipe(s, 3u32)
+    assert !sim_remove_recipe(s, 3u32)
+    provide { SimHost(s) } {
+        assert Ui.recipes_revision() == 5u64
+        let out: [RecipeInfo; 4] = [recipe_info_empty(); 4]
+        assert Ui.recipes(0u32, mut out) == 2u32
+        assert out[0u64].id == 10u32 && out[0u64].kind == RECIPE_KIND_STONECUTTER && out[0u64].result_hash == 501u64
+    }
+
+    // Dedicated-server mask (without SVC_BIT_UI) returns empty.
+    let saved_mask: u64 = std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        let prev: u64 = st.host_caps_mask
+        st.host_caps_mask = prev & ~abi_vtable.SVC_BIT_UI
+        prev
+    })
+    provide { SimHost(s) } {
+        assert Ui.recipes_revision() == 0u64
+        let out: [RecipeInfo; 4] = [recipe_info_empty(); 4]
+        assert Ui.recipes(0u32, mut out) == 0u32
+        let probe: [u64; 0] = []
+        assert Ui.recipe_ingredient(10u32, 0u32, mut probe) == 0u32
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = saved_mask
+    })
+
+    sim_clear_recipes(s)
+    sim_clear_recipes(s)
+    provide { SimHost(s) } {
+        assert Ui.recipes_revision() == 6u64
+        let out: [RecipeInfo; 4] = [recipe_info_empty(); 4]
+        assert Ui.recipes(0u32, mut out) == 0u32
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x73FD4470146AB7CDu64)
+}

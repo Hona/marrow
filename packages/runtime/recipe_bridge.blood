@@ -1,0 +1,253 @@
+namespace runtime
+
+// Off-heap client recipe book snapshot (`MRB1` v1, Java -> Blood) backing
+// `Ui.recipes_revision`, `Ui.recipes`, and `Ui.recipe_ingredient`.
+// Published via the retained off-heap region config key `marrow.client_recipes_region`
+// so `ABI_SCHEMA_HASH` stays unchanged.
+//
+// Little-endian SoA/CSR layout:
+//   Header (24 B):
+//     0..4   magic: u32 = 0x3142_524D ("MRB1")
+//     4..8   version: u32 = 1
+//     8..12  recipe_count: u32 (0..=MRB1_MAX_RECIPES)
+//     12..16 ingredient_count: u32 (0..=MRB1_MAX_INGREDIENTS)
+//     16..20 item_count: u32 (0..=MRB1_MAX_ITEMS)
+//     20..24 reserved: u32 = 0
+//   Section 1: recipes[recipe_count]            (32 B each, exact `marrow.RecipeInfo` wire layout,
+//                                                strictly ascending by unsigned `id`)
+//   Section 2: recipe_ing_starts[recipe_count]  (4 B `u32` each, start index into Section 3)
+//   Section 3: ingredients[ingredient_count]    (8 B each: `item_start: u32`, `item_len: u32` into Section 4;
+//                                                slices may be shared/interned across slots)
+//   Section 4: items[item_count]                (8 B `u64` LE each, `xxh64("ns:path")`)
+
+/// Four-byte little-endian magic `"MRB1"` (`0x3142524D`) for client recipe book snapshots.
+pub const MRB1_MAGIC: u32 = 0x3142_524Du32
+/// Current `MRB1` snapshot format version.
+pub const MRB1_VERSION: u32 = 1u32
+/// Fixed byte size of the `MRB1` v1 header (`24` bytes).
+pub const MRB1_HEADER_BYTES: u64 = 24u64
+/// Maximum recipe entries accepted in one `MRB1` v1 snapshot.
+pub const MRB1_MAX_RECIPES: u64 = 32_768u64
+/// Maximum total ingredient slot descriptors accepted in one `MRB1` v1 snapshot.
+pub const MRB1_MAX_INGREDIENTS: u64 = 262_144u64
+/// Maximum total pooled `u64` item hashes accepted in one `MRB1` v1 snapshot.
+pub const MRB1_MAX_ITEMS: u64 = 1_048_576u64
+/// Maximum total byte size accepted for one `MRB1` v1 snapshot (`16 MiB`).
+pub const MRB1_MAX_BYTES: u64 = 16_777_216u64
+
+/// Mirrored local player `ClientRecipeBook` snapshot stored on `HostBridge`.
+pub struct ClientRecipesState {
+    /// Monotonic revision counter (`0` when never populated; bumped on apply and non-empty clear).
+    pub revision: u64
+    /// Number of validated recipes in `raw` (sorted strictly ascending by unsigned `id`).
+    pub recipe_count: u64
+    /// Number of validated ingredient slot descriptors in `raw`.
+    pub ingredient_count: u64
+    /// Number of pooled `u64` item hashes in `raw`.
+    pub item_count: u64
+    /// Validated `MRB1` v1 byte buffer (empty when cleared or never populated).
+    pub raw: Vec<u8>
+}
+
+/// Returns an empty `ClientRecipesState` with `revision = 0`.
+pub fn rt_recipes_state_new() -> ClientRecipesState {
+    ClientRecipesState {
+        revision: 0u64,
+        recipe_count: 0u64,
+        ingredient_count: 0u64,
+        item_count: 0u64,
+        raw: Vec.new<u8>(),
+    }
+}
+
+/// Clears the mirrored client recipe book on `b`, bumping `revision` monotonically when it was
+/// non-empty so mods caching `Ui.recipes_revision()` detect disconnects and server changes.
+pub fn rt_recipes_clear_local(mut b: HostBridge) {
+    if b.recipes.recipe_count > 0u64 || b.recipes.raw.len() > 0u64 {
+        b.recipes.recipe_count = 0u64
+        b.recipes.ingredient_count = 0u64
+        b.recipes.item_count = 0u64
+        b.recipes.raw = Vec.new<u8>()
+        b.recipes.revision += 1u64
+    }
+}
+
+/// Releases the mirrored client recipe book and resets `revision` to `0` during runtime shutdown.
+pub fn rt_recipes_reset_shutdown(mut b: HostBridge) {
+    b.recipes = rt_recipes_state_new()
+}
+
+/// Validates an `MRB1` v1 snapshot buffer without allocating.
+/// Returns `.Some((recipe_count, ingredient_count, item_count))` when valid, or `.None` otherwise.
+@budget(max_heap_allocs: 0)
+pub fn rt_recipes_validate_mrb1(raw: [u8]) -> Option<(u64, u64, u64)> {
+    if raw.len() < MRB1_HEADER_BYTES || raw.len() > MRB1_MAX_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != MRB1_MAGIC {
+        return .None
+    }
+    if wire.get_u32_le(raw, 4u64) != MRB1_VERSION {
+        return .None
+    }
+    if wire.get_u32_le(raw, 20u64) != 0u32 {
+        return .None
+    }
+    let rc: u64 = wire.get_u32_le(raw, 8u64).to_u64()
+    let ic: u64 = wire.get_u32_le(raw, 12u64).to_u64()
+    let kc: u64 = wire.get_u32_le(raw, 16u64).to_u64()
+    if rc > MRB1_MAX_RECIPES || ic > MRB1_MAX_INGREDIENTS || kc > MRB1_MAX_ITEMS {
+        return .None
+    }
+    let rec_bytes: u64 = rc * marrow.RECIPE_INFO_WIRE_BYTES
+    let starts_off: u64 = MRB1_HEADER_BYTES + rec_bytes
+    let ings_off: u64 = starts_off + rc * 4u64
+    let items_off: u64 = ings_off + ic * 8u64
+    let expected: u64 = items_off + kc * 8u64
+    if expected > MRB1_MAX_BYTES || raw.len() != expected {
+        return .None
+    }
+    let max_ings: u64 = marrow.RECIPE_MAX_INGREDIENTS.to_u64()
+    let prev_id: u32 = 0u32
+    let i: u64 = 0u64
+    while i < rc {
+        let off: u64 = MRB1_HEADER_BYTES + i * marrow.RECIPE_INFO_WIRE_BYTES
+        let id: u32 = wire.get_u32_le(raw, off)
+        if i > 0u64 && id <= prev_id {
+            return .None
+        }
+        prev_id = id
+        let kind: u8 = raw[off + 4u64]
+        let width: u8 = raw[off + 5u64]
+        let height: u8 = raw[off + 6u64]
+        let rsv: u8 = raw[off + 7u64]
+        if !marrow.recipe_kind_valid(kind) || rsv != 0u8 {
+            return .None
+        }
+        let ing_cnt: u64 = wire.get_u32_le(raw, off + 28u64).to_u64()
+        if ing_cnt > max_ings {
+            return .None
+        }
+        if kind == marrow.RECIPE_KIND_SHAPED {
+            if width.to_u64() * height.to_u64() != ing_cnt {
+                return .None
+            }
+        } else if width != 0u8 || height != 0u8 {
+            return .None
+        }
+        let ing_start: u64 = wire.get_u32_le(raw, starts_off + i * 4u64).to_u64()
+        if ing_start > ic || ing_cnt > ic - ing_start {
+            return .None
+        }
+        i += 1u64
+    }
+    let max_items_per: u64 = marrow.RECIPE_MAX_INGREDIENT_ITEMS.to_u64()
+    let j: u64 = 0u64
+    while j < ic {
+        let off: u64 = ings_off + j * 8u64
+        let item_start: u64 = wire.get_u32_le(raw, off).to_u64()
+        let item_len: u64 = wire.get_u32_le(raw, off + 4u64).to_u64()
+        if item_len > max_items_per || item_start > kc || item_len > kc - item_start {
+            return .None
+        }
+        j += 1u64
+    }
+    .Some((rc, ic, kc))
+}
+
+/// Validates and installs an `MRB1` v1 snapshot into `st`, bumping `st.revision` monotonically.
+/// Leaves `st` untouched and returns `false` when `raw` fails validation.
+pub fn rt_recipes_apply_mrb1(mut st: ClientRecipesState, move raw: Vec<u8>) -> bool {
+    let .Some((rc, ic, kc)) = rt_recipes_validate_mrb1(raw.view_of()) else {
+        return false
+    }
+    if rc == 0u64 {
+        if st.recipe_count > 0u64 || st.raw.len() > 0u64 {
+            st.recipe_count = 0u64
+            st.ingredient_count = 0u64
+            st.item_count = 0u64
+            st.raw = Vec.new<u8>()
+            st.revision += 1u64
+        }
+        return true
+    }
+    st.recipe_count = rc
+    st.ingredient_count = ic
+    st.item_count = kc
+    st.raw = move raw
+    st.revision += 1u64
+    true
+}
+
+/// Computes `(count, byte_off, byte_end)` inside `st.raw` for `Ui.recipes(start, ...)` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn rt_recipes_slice_range(st: ClientRecipesState, start: u32, max_count: u64) -> (u64, u64, u64) {
+    let s0: u64 = start.to_u64()
+    if max_count == 0u64 || s0 >= st.recipe_count {
+        return (0u64, 0u64, 0u64)
+    }
+    let avail: u64 = st.recipe_count - s0
+    let n: u64 = if avail < max_count { avail } else { max_count }
+    let off: u64 = MRB1_HEADER_BYTES + s0 * marrow.RECIPE_INFO_WIRE_BYTES
+    let end: u64 = off + n * marrow.RECIPE_INFO_WIRE_BYTES
+    (n, off, end)
+}
+
+/// Binary-searches `st` for the recipe with unsigned display `id` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn rt_recipes_find_index(st: ClientRecipesState, id: u32) -> Option<u64> {
+    let raw: [u8] = st.raw.view_of()
+    let lo: u64 = 0u64
+    let hi: u64 = st.recipe_count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let cur: u32 = wire.get_u32_le(raw, MRB1_HEADER_BYTES + mid * marrow.RECIPE_INFO_WIRE_BYTES)
+        if cur == id {
+            return .Some(mid)
+        }
+        if cur < id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Computes `(total, copied, byte_off, byte_end)` inside `st.raw` for `Ui.recipe_ingredient`
+/// starting at item `offset` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn rt_recipes_ingredient_range(
+    st: ClientRecipesState,
+    id: u32,
+    index: u32,
+    offset: u32,
+    max_count: u64,
+) -> (u32, u32, u64, u64) {
+    let .Some(ridx) = rt_recipes_find_index(st, id) else {
+        return (0u32, 0u32, 0u64, 0u64)
+    }
+    let raw: [u8] = st.raw.view_of()
+    let rec_off: u64 = MRB1_HEADER_BYTES + ridx * marrow.RECIPE_INFO_WIRE_BYTES
+    let ing_cnt: u64 = wire.get_u32_le(raw, rec_off + 28u64).to_u64()
+    let ii: u64 = index.to_u64()
+    if ii >= ing_cnt {
+        return (0u32, 0u32, 0u64, 0u64)
+    }
+    let starts_off: u64 = MRB1_HEADER_BYTES + st.recipe_count * marrow.RECIPE_INFO_WIRE_BYTES
+    let ings_off: u64 = starts_off + st.recipe_count * 4u64
+    let items_off: u64 = ings_off + st.ingredient_count * 8u64
+    let ing_start: u64 = wire.get_u32_le(raw, starts_off + ridx * 4u64).to_u64()
+    let slot_off: u64 = ings_off + (ing_start + ii) * 8u64
+    let item_start: u64 = wire.get_u32_le(raw, slot_off).to_u64()
+    let item_len: u64 = wire.get_u32_le(raw, slot_off + 4u64).to_u64()
+    let off0: u64 = offset.to_u64()
+    if max_count == 0u64 || off0 >= item_len {
+        return (item_len.to_u32(), 0u32, 0u64, 0u64)
+    }
+    let avail: u64 = item_len - off0
+    let copied: u64 = if avail < max_count { avail } else { max_count }
+    let byte_off: u64 = items_off + (item_start + off0) * 8u64
+    let byte_end: u64 = byte_off + copied * 8u64
+    (item_len.to_u32(), copied.to_u32(), byte_off, byte_end)
+}

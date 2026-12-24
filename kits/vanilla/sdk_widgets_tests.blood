@@ -897,6 +897,9 @@ priv layer VtestFracUi(
     fn menu_item_details(slot: u32) -> Option<marrow.ItemDetails> { provide { marrow.SimHost(s) } { marrow.Ui.menu_item_details(slot) } }
     fn menu_item_enchantments(slot: u32, mut out: [marrow.ItemEnchantment]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_item_enchantments(slot, mut out) } }
     fn menu_item_text(slot: u32, kind: u8, index: u32, mut out: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_item_text(slot, kind, index, mut out) } }
+    fn recipes_revision() -> u64 { provide { marrow.SimHost(s) } { marrow.Ui.recipes_revision() } }
+    fn recipes(start: u32, mut out: [marrow.RecipeInfo]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.recipes(start, mut out) } }
+    fn recipe_ingredient(id: u32, index: u32, mut out: [u64]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.recipe_ingredient(id, index, mut out) } }
 }
 
 priv fn vtest_assert_sharp_nine_slices(st: marrow.SimState, max_x: f32, max_y: f32) {
@@ -1208,6 +1211,9 @@ priv layer VtestClipUi(
     fn menu_item_details(slot: u32) -> Option<marrow.ItemDetails> { provide { marrow.SimHost(s) } { marrow.Ui.menu_item_details(slot) } }
     fn menu_item_enchantments(slot: u32, mut out: [marrow.ItemEnchantment]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_item_enchantments(slot, mut out) } }
     fn menu_item_text(slot: u32, kind: u8, index: u32, mut out: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_item_text(slot, kind, index, mut out) } }
+    fn recipes_revision() -> u64 { provide { marrow.SimHost(s) } { marrow.Ui.recipes_revision() } }
+    fn recipes(start: u32, mut out: [marrow.RecipeInfo]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.recipes(start, mut out) } }
+    fn recipe_ingredient(id: u32, index: u32, mut out: [u64]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.recipe_ingredient(id, index, mut out) } }
 }
 
 priv fn vtest_assert_tooltip_clipped_before_pop(tr: std.sync.Shared<std.sync.Mutex<VtestClipTrace>>, expected: marrow.Rect) {

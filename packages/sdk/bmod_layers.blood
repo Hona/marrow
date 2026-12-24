@@ -2340,6 +2340,208 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         wire.put_u32_le(mut req, 12u64, max_bytes.to_u32())
         bmod_call_item_text(ctx, abi_vtable.SVC_UI, OP_UI_MENU_ITEM_TEXT, req, max_bytes, mut out)
     }
+    fn recipes_revision() -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return 0u64
+        }
+        let empty: [u8; 0] = []
+        bmod_call_u64(ctx, abi_vtable.SVC_UI, OP_UI_RECIPES_REVISION, empty)
+    }
+    fn recipes(start: u32, mut out: [RecipeInfo]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) || out.len() == 0u64 {
+            return 0u32
+        }
+        bmod_call_recipes_chunked(ctx, start, mut out)
+    }
+    fn recipe_ingredient(id: u32, index: u32, mut out: [u64]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return 0u32
+        }
+        bmod_call_recipe_ingredient_chunked(ctx, id, index, mut out)
+    }
+}
+
+/// Per-call entry cap for `BmodUiLayer.recipes` (`4 + 2046 * 32 = 65476 B <= 64 KiB`).
+pub const BMOD_RECIPES_CHUNK: u64 = 2046u64
+/// Per-call item-hash cap for `BmodUiLayer.recipe_ingredient` (`8 + 8184 * 8 = 65480 B <= 64 KiB`).
+pub const BMOD_RECIPE_INGREDIENT_CHUNK: u64 = 8184u64
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_decode_recipes_slice(src: [u8], max_out: u64, mut out: [RecipeInfo]) -> Option<u64> {
+    if src.len() < 4u64 {
+        return .None
+    }
+    let cnt: u64 = wire.get_u32_le(src, 0u64).to_u64()
+    if cnt > max_out || cnt > out.len() || cnt > (src.len() - 4u64) / RECIPE_INFO_WIRE_BYTES {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < cnt {
+        let off: u64 = 4u64 + i * RECIPE_INFO_WIRE_BYTES
+        let .Some(info) = decode_recipe_info(src[off..(off + RECIPE_INFO_WIRE_BYTES)]) else {
+            return .None
+        }
+        out[i] = info
+        i += 1u64
+    }
+    .Some(cnt)
+}
+
+priv fn bmod_call_recipes_chunked(
+    ctx: VtableCallCtx,
+    start: u32,
+    mut out: [RecipeInfo],
+) -> u32 needs { VtableInvoker } {
+    let req: [u8; 8] = [0u8; 8]
+    if out.len() <= 64u64 {
+        let want: u64 = out.len()
+        wire.put_u32_le(mut req, 0u64, start)
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        let need: u64 = 4u64 + want * RECIPE_INFO_WIRE_BYTES
+        let resp: [u8; 2052] = [0u8; 2052]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_RECIPES, req, mut resp[0u64..need]) else {
+            return 0u32
+        }
+        let .Some(got) = bmod_decode_recipes_slice(resp[0u64..n], want, mut out) else {
+            return 0u32
+        }
+        return got.to_u32()
+    }
+    let max_chunk: u64 = if out.len() < BMOD_RECIPES_CHUNK { out.len() } else { BMOD_RECIPES_CHUNK }
+    let resp_vec: Vec<u8> = Vec.filled<u8>(4u64 + max_chunk * RECIPE_INFO_WIRE_BYTES, 0u8)
+    let written: u64 = 0u64
+    let u32_end: u64 = 0x1_0000_0000u64
+    while written < out.len() {
+        let cur_start: u64 = start.to_u64() + written
+        if cur_start >= u32_end {
+            break
+        }
+        let rem: u64 = out.len() - written
+        let id_rem: u64 = u32_end - cur_start
+        let w0: u64 = if rem < max_chunk { rem } else { max_chunk }
+        let want: u64 = if w0 < id_rem { w0 } else { id_rem }
+        wire.put_u32_le(mut req, 0u64, cur_start.to_u32())
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        let need: u64 = 4u64 + want * RECIPE_INFO_WIRE_BYTES
+        let rv = resp_vec.view_of_mut()
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_RECIPES, req, mut rv[0u64..need]) else {
+            break
+        }
+        let .Some(got) = bmod_decode_recipes_slice(rv[0u64..n], want, mut out[written..(written + want)]) else {
+            break
+        }
+        written += got
+        if got < want {
+            break
+        }
+    }
+    written.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_decode_recipe_ingredient_slice(
+    src: [u8],
+    offset: u64,
+    max_out: u64,
+    mut out: [u64],
+) -> Option<(u32, u64)> {
+    if src.len() < 8u64 {
+        return .None
+    }
+    let total: u32 = wire.get_u32_le(src, 0u64)
+    let copied: u64 = wire.get_u32_le(src, 4u64).to_u64()
+    if copied > max_out || copied > out.len() || copied > (src.len() - 8u64) / 8u64 {
+        return .None
+    }
+    if copied > 0u64 && (offset > total.to_u64() || copied > total.to_u64() - offset) {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < copied {
+        out[i] = wire.get_u64_le(src, 8u64 + i * 8u64)
+        i += 1u64
+    }
+    .Some((total, copied))
+}
+
+priv fn bmod_call_recipe_ingredient_chunked(
+    ctx: VtableCallCtx,
+    id: u32,
+    index: u32,
+    mut out: [u64],
+) -> u32 needs { VtableInvoker } {
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u32_le(mut req, 0u64, id)
+    wire.put_u32_le(mut req, 4u64, index)
+    if out.len() == 0u64 {
+        wire.put_u32_le(mut req, 8u64, 0u32)
+        wire.put_u32_le(mut req, 12u64, 0u32)
+        let resp: [u8; 8] = [0u8; 8]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_RECIPE_INGREDIENT, req, mut resp) else {
+            return 0u32
+        }
+        let .Some((total, _copied)) = bmod_decode_recipe_ingredient_slice(resp[0u64..n], 0u64, 0u64, mut out) else {
+            return 0u32
+        }
+        return total
+    }
+    if out.len() <= 256u64 {
+        let want: u64 = out.len()
+        wire.put_u32_le(mut req, 8u64, 0u32)
+        wire.put_u32_le(mut req, 12u64, want.to_u32())
+        let need: u64 = 8u64 + want * 8u64
+        let resp: [u8; 2056] = [0u8; 2056]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_RECIPE_INGREDIENT, req, mut resp[0u64..need]) else {
+            return 0u32
+        }
+        let .Some((total, _copied)) = bmod_decode_recipe_ingredient_slice(resp[0u64..n], 0u64, want, mut out) else {
+            return 0u32
+        }
+        return total
+    }
+    let max_chunk: u64 = if out.len() < BMOD_RECIPE_INGREDIENT_CHUNK { out.len() } else { BMOD_RECIPE_INGREDIENT_CHUNK }
+    let resp_vec: Vec<u8> = Vec.filled<u8>(8u64 + max_chunk * 8u64, 0u8)
+    let written: u64 = 0u64
+    let expected_total: u32 = 0u32
+    let have_total: bool = false
+    while written < out.len() {
+        let target: u64 = if have_total {
+            if expected_total.to_u64() < out.len() { expected_total.to_u64() } else { out.len() }
+        } else {
+            out.len()
+        }
+        if written >= target || written > 0xFFFF_FFFFu64 {
+            break
+        }
+        let rem: u64 = target - written
+        let want: u64 = if rem < max_chunk { rem } else { max_chunk }
+        wire.put_u32_le(mut req, 8u64, written.to_u32())
+        wire.put_u32_le(mut req, 12u64, want.to_u32())
+        let need: u64 = 8u64 + want * 8u64
+        let rv = resp_vec.view_of_mut()
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_RECIPE_INGREDIENT, req, mut rv[0u64..need]) else {
+            return 0u32
+        }
+        let .Some((total, copied)) = bmod_decode_recipe_ingredient_slice(
+            rv[0u64..n],
+            written,
+            want,
+            mut out[written..(written + want)],
+        ) else {
+            return 0u32
+        }
+        if !have_total {
+            expected_total = total
+            have_total = true
+        } else if total != expected_total {
+            return 0u32
+        }
+        written += copied
+        if copied == 0u64 || written >= expected_total.to_u64() {
+            break
+        }
+    }
+    expected_total
 }
 
 // ---------------------------------------------------------------------------

@@ -198,6 +198,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final HostCoreRuntime runtime;
     /** Null on a dedicated server, whose jar has no renderer to link against. */
     private final RenderpearlWorldBridge worldBridge;
+    private final Mc264ClientRecipes clientRecipes;
     private final MarrowOpenAlAudio audio;
     private byte[] lightBytes;
     private LightPass lightPass;
@@ -528,6 +529,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         this.audio = new MarrowOpenAlAudio(this.runtime);
         this.worldBridge = this.runtime.isDedicatedServer() ? null : new RenderpearlWorldBridge();
+        this.clientRecipes = this.runtime.isDedicatedServer() ? null : new Mc264ClientRecipes();
         this.acts = new WorldActs(this.runtime);
     }
 
@@ -710,6 +712,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         serverItemDetails.resetLocal();
         clientItemDetails.resetLocal();
         menuItemDetails.resetLocal();
+        if (clientRecipes != null) {
+            clientRecipes.resetLocal();
+        }
         watchedRedstone.clear();
         runtime.clearEmittedRedstone();
         warnedNonMarrowRedstoneSet = false;
@@ -2056,6 +2061,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.lastToolsClientLevel = null;
         this.clientItemDetails.resetLocal();
         this.menuItemDetails.resetLocal();
+        if (this.clientRecipes != null) {
+            this.clientRecipes.resetLocal();
+        }
         runtime.onDisconnect();
     }
 
@@ -4429,6 +4437,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.syncScreenOpenFlag(mc);
         ad.syncMenuMirror(mc);
         ad.syncHudMirror(mc);
+        if (ad.clientRecipes != null) {
+            ad.clientRecipes.sync(mc, ad.runtime, ad::itemHash);
+        }
         ad.audio.syncBeforeHooks(mc);
         OffHeapRegion frame = ad.runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
@@ -4775,6 +4786,25 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.resetHudMirrorLocal();
         ad.runtime.clearHudMirror();
+        if (ad.clientRecipes != null) {
+            ad.clientRecipes.clear(ad.runtime);
+        }
+    }
+
+    /** Tail hook on {@code ClientRecipeBook.rebuildCollections()}; marks the recipe snapshot dirty. */
+    public static void onClientRecipeBookChanged() {
+        Mc264Adapter ad = active;
+        if (ad != null && ad.clientRecipes != null) {
+            ad.clientRecipes.markDirty();
+        }
+    }
+
+    /** Tail hook on {@code ClientPacketListener.handleUpdateTags}; re-resolves tag-backed recipe ingredients. */
+    public static void onClientTagsUpdated() {
+        Mc264Adapter ad = active;
+        if (ad != null && ad.clientRecipes != null) {
+            ad.clientRecipes.markDirty();
+        }
     }
 
     /** Tail hook on {@code BossHealthOverlay.update(ClientboundBossEventPacket)}. */
@@ -5126,6 +5156,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.localCrosshair = CrosshairSnapshot.NONE;
         ad.clientSenses.clear();
         ad.resetHudMirrorLocal();
+        if (ad.clientRecipes != null) {
+            ad.clientRecipes.clear(ad.runtime);
+        }
         ad.audio.onWorldClosed();
         ad.leaveRemoteServer();
     }
@@ -5147,6 +5180,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.lastClientLevel = null;
         ad.clientSenses.clear();
         ad.resetHudMirrorLocal();
+        if (ad.clientRecipes != null) {
+            ad.clientRecipes.resetLocal();
+        }
         ad.audio.shutdown();
         ad.worldBridge.close();
         if (ad.lightPass != null) {
@@ -6135,11 +6171,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (ad.lightPass != null) {
                 ad.lightPass.clearLevel();
             }
+            if (ad.clientRecipes != null) {
+                ad.clientRecipes.clear(ad.runtime);
+            }
             ad.clientSenses.clear();
             ad.lastTagsClientLevel = null;
             ad.lastToolsClientLevel = null;
         }
         if (newLevel == null) {
+            if (ad.clientRecipes != null) {
+                ad.clientRecipes.clear(ad.runtime);
+            }
             ad.clientItemDetails.resetLocal();
             ad.menuItemDetails.onClosedOrInactive(ad.runtime);
             if (ad.isClientChunkOwner()

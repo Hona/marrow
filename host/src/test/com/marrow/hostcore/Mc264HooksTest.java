@@ -3369,7 +3369,7 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 20, "expected 20 dedicated-server target classes, got " + serverTargets.size());
-        check(clientTargets.size() == 36, "expected 36 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 38, "expected 38 client target classes, got " + clientTargets.size());
         for (String cls : List.of(Mc264Hooks.CLS_ENTITY, Mc264Hooks.CLS_SERVER_PLAYER, Mc264Hooks.CLS_ENTITY_STORAGE)) {
             check(Mc264Hooks.isTargetClass(cls, true), "server targets " + cls);
             check(Mc264Hooks.isTargetClass(cls, false), "client targets " + cls);
@@ -3382,6 +3382,20 @@ public final class Mc264HooksTest {
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHAT_LISTENER, true), "dedicated server skips ChatListener");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BOSS_HEALTH_OVERLAY, false), "client targets BossHealthOverlay");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BOSS_HEALTH_OVERLAY, true), "dedicated server skips BossHealthOverlay");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_RECIPE_BOOK, false), "client targets ClientRecipeBook");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_RECIPE_BOOK, true), "dedicated server skips ClientRecipeBook");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, false), "client targets ClientPacketListener");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, true), "dedicated server skips ClientPacketListener");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_RECIPE_BOOK, false).stream().anyMatch(hook ->
+            hook.methodName().equals("rebuildCollections")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetName().equals("onClientRecipeBookChanged")),
+            "client hooks ClientRecipeBook.rebuildCollections tail");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, false).stream().anyMatch(hook ->
+            hook.methodName().equals("handleUpdateTags")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetName().equals("onClientTagsUpdated")),
+            "client hooks ClientPacketListener.handleUpdateTags tail");
         testHudAndBlockChangeMirrors();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_GAME_NET, true), "server targets ServerGamePacketListenerImpl");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_GAME_NET, false), "client targets ServerGamePacketListenerImpl");

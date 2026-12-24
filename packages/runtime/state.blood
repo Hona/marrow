@@ -80,6 +80,10 @@ pub const CFG_AUDIO_CMD_RING: str = "marrow.audio_cmd_ring"
 /// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_HUD_MIRROR_RING: str = "marrow.hud_mirror_ring"
 
+/// Config key carrying the host-published retained off-heap client recipe book (`MRB1` v1)
+/// region descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_CLIENT_RECIPES_REGION: str = "marrow.client_recipes_region"
+
 /// Config key carrying the host-published off-heap mirrored block-change (`MBC1`)
 /// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_BLOCK_CHANGE_RING: str = "marrow.block_change_ring"
@@ -803,6 +807,8 @@ pub struct HostBridge {
     pub hud_mirror_ring_cfg: str
     /// Mirrored client HUD text state (messages, boss bars, and scoreboard sidebar).
     pub hud: HudMirrorState
+    /// Mirrored local player `ClientRecipeBook` snapshot (`MRB1` v1) for `Ui.recipes*`.
+    pub recipes: ClientRecipesState
     /// Cached off-heap `DualSpscRing` address parsed from `CFG_BLOCK_CHANGE_RING` (`0` when unset).
     pub block_change_ring_addr: u64
     /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_BLOCK_CHANGE_RING`.
@@ -1288,6 +1294,7 @@ pub fn HostBridge.new() -> HostBridge {
         hud_mirror_ring_len: 0u64,
         hud_mirror_ring_cfg: "",
         hud: rt_hud_state_new(),
+        recipes: rt_recipes_state_new(),
         block_change_ring_addr: 0u64,
         block_change_ring_len: 0u64,
         block_change_ring_cfg: "",

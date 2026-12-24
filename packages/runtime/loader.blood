@@ -7122,6 +7122,9 @@ priv fn svc_dispatch_decoded(
             || op == marrow.OP_UI_MENU_ITEM_DETAILS
             || op == marrow.OP_UI_MENU_ITEM_ENCHANTMENTS
             || op == marrow.OP_UI_MENU_ITEM_TEXT
+            || op == marrow.OP_UI_RECIPES_REVISION
+            || op == marrow.OP_UI_RECIPES
+            || op == marrow.OP_UI_RECIPE_INGREDIENT
         {
             if bh == 0u64 {
                 return abi_vtable.SVC_ERR_UNSUPPORTED
@@ -7143,6 +7146,11 @@ priv fn svc_dispatch_decoded(
                 || op == marrow.OP_UI_SIDEBAR_LINE
             {
                 svc_dispatch_ui_hud(bh, op, in_bytes, out_ptr, out_cap)
+            } else if op == marrow.OP_UI_RECIPES_REVISION
+                || op == marrow.OP_UI_RECIPES
+                || op == marrow.OP_UI_RECIPE_INGREDIENT
+            {
+                svc_dispatch_ui_recipes(bh, op, in_bytes, out_ptr, out_cap)
             } else if op == marrow.OP_UI_OPEN_LOCAL_SCREEN {
                 if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
                 if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
@@ -7337,6 +7345,97 @@ priv fn svc_reply_hdr_payload(out_ptr: u64, out_cap: u32, hdr: [u8], payload: [u
         sys.SysC.msys_mem_write(out_ptr + hdr.len(), payload)
     }
     total.to_i32()
+}
+
+priv fn svc_recipes_is_dedicated_server(b: HostBridge) -> bool needs { sys.SysC } {
+    if (b.sim.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+        return true
+    }
+    if (b.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return true
+    }
+    b.frame_addr != 0u64 && (raw_read_u32(b.frame_addr + wire.HF_HOST_FLAGS) & wire.HOST_FLAG_SERVER) != 0u32
+}
+
+priv fn svc_dispatch_ui_recipes(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_UI_RECIPES_REVISION {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if svc_recipes_is_dedicated_server(b_sl[0u64]) {
+            return svc_reply_u64(out_ptr, out_cap, 0u64)
+        }
+        svc_reply_u64(out_ptr, out_cap, b_sl[0u64].recipes.revision)
+    } else if op == marrow.OP_UI_RECIPES {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let start: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if svc_recipes_is_dedicated_server(b_sl[0u64]) {
+            return svc_reply_u32(out_ptr, out_cap, 0u32)
+        }
+        let fit: u64 = (out_cap.to_u64() - 4u64) / marrow.RECIPE_INFO_WIRE_BYTES
+        let req_n: u64 = if max_u32.to_u64() < fit { max_u32.to_u64() } else { fit }
+        let (cnt, off, end): (u64, u64, u64) = rt_recipes_slice_range(b_sl[0u64].recipes, start, req_n)
+        let hdr: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut hdr, 0u64, cnt.to_u32())
+        if cnt == 0u64 {
+            return svc_reply_bytes(out_ptr, out_cap, hdr)
+        }
+        svc_reply_hdr_payload(out_ptr, out_cap, hdr, b_sl[0u64].recipes.raw.view_of()[off..end])
+    } else if op == marrow.OP_UI_RECIPE_INGREDIENT {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let index: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let offset: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 12u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let hdr: [u8; 8] = [0u8; 8]
+        if svc_recipes_is_dedicated_server(b_sl[0u64]) {
+            return svc_reply_bytes(out_ptr, out_cap, hdr)
+        }
+        let fit: u64 = (out_cap.to_u64() - 8u64) / 8u64
+        let req_n: u64 = if max_u32.to_u64() < fit { max_u32.to_u64() } else { fit }
+        let (total, copied, off, end): (u32, u32, u64, u64) =
+            rt_recipes_ingredient_range(b_sl[0u64].recipes, id, index, offset, req_n)
+        wire.put_u32_le(mut hdr, 0u64, total)
+        wire.put_u32_le(mut hdr, 4u64, copied)
+        if copied == 0u32 {
+            return svc_reply_bytes(out_ptr, out_cap, hdr)
+        }
+        svc_reply_hdr_payload(out_ptr, out_cap, hdr, b_sl[0u64].recipes.raw.view_of()[off..end])
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
 }
 
 priv fn svc_dispatch_ui_hud(

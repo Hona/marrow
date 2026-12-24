@@ -305,6 +305,9 @@ public final class HostCoreRuntime {
     /** Native config key carrying {@code "<addr>:<len>"} of the retained {@code MTL1} v1 item tool-rule region. */
     public static final String CFG_TOOL_TABLE_REGION = "marrow.tool_table_region";
 
+    /** Native config key carrying {@code "<addr>:<len>"} of the retained {@code MRB1} v1 client recipe book region. */
+    public static final String CFG_CLIENT_RECIPES_REGION = "marrow.client_recipes_region";
+
     /** Native config key carrying lowercase hex of the host-exported vanilla {@code VCAT} v1 registry catalog. */
     public static final String CFG_VANILLA_CATALOG_VCAT_HEX = "ui.vanilla_catalog_vcat_hex";
 
@@ -788,6 +791,7 @@ public final class HostCoreRuntime {
     private boolean blockStatesPublished;
     private final RetainedRegion blockFactsRegion = new RetainedRegion(CFG_BLOCK_FACTS_REGION, "BLOCK_FACTS");
     private final RetainedRegion toolTableRegion = new RetainedRegion(CFG_TOOL_TABLE_REGION, "TOOL_TABLE");
+    private final RetainedRegion clientRecipesRegion = new RetainedRegion(CFG_CLIENT_RECIPES_REGION, "CLIENT_RECIPES");
     private final ComponentInternBridge.DeltaSink componentDeltaSink =
         new ComponentInternBridge.DeltaSink() {
             @Override
@@ -4122,6 +4126,7 @@ public final class HostCoreRuntime {
         audioMirror.clear();
         audioCmd.clear();
         clearHudMirror();
+        clearClientRecipesRegion();
         clearBlockChangeMirror();
         emittedRedstone.clear();
         if (this.batchMetaPoisonCarryOver) {
@@ -4197,6 +4202,7 @@ public final class HostCoreRuntime {
         publishedHostSvcCapsMask = -1L;
         blockFactsRegion.clearOnShutdown();
         toolTableRegion.clearOnShutdown();
+        clientRecipesRegion.clearOnShutdown();
         clearShaderBlockStatesRegionOnShutdown();
         clearShaderMsfuRegionOnShutdown();
         synchronized (chunkIngestConsumerLock) {
@@ -8466,6 +8472,36 @@ public final class HostCoreRuntime {
      */
     public boolean publishToolTableRegion(byte[] mtl1Bytes) {
         return toolTableRegion.publish(mtl1Bytes, BlockFactsCodec.MTL1_HEADER_BYTES, BlockFactsCodec.MTL1_MAX_BYTES);
+    }
+
+    /**
+     * Copies a validated {@code MRB1} v1 client recipe book snapshot into a retained off-heap
+     * region and publishes {@code "<addr>:<len>"} under {@value #CFG_CLIENT_RECIPES_REGION}.
+     * Returns {@code false} on a dedicated server, after shutdown, when no active mod holds
+     * {@link HostAbi#CAP_HUD}, or when the {@code MRB1} header is invalid.
+     */
+    public boolean publishClientRecipesRegion(byte[] mrb1Bytes) {
+        if (shutdownDone || !isHudMirrorActive() || !RecipeBookCodec.hasValidHeader(mrb1Bytes)) {
+            return false;
+        }
+        return clientRecipesRegion.publish(mrb1Bytes, RecipeBookCodec.MRB1_HEADER_BYTES, RecipeBookCodec.MRB1_MAX_BYTES);
+    }
+
+    /**
+     * Clears and retires any published {@code MRB1} v1 client recipe book region, notifying the
+     * native runtime with an empty {@value #CFG_CLIENT_RECIPES_REGION} descriptor when bound.
+     */
+    public void clearClientRecipesRegion() {
+        clientRecipesRegion.clearOnShutdown();
+    }
+
+    /** Returns {@code true} while a client recipe book ({@code MRB1}) region is currently retained. */
+    public boolean hasClientRecipesRegion() {
+        return clientRecipesRegion.current() != null;
+    }
+
+    OffHeapRegion clientRecipesRegionForTest() {
+        return clientRecipesRegion.current();
     }
 
     OffHeapRegion blockFactsRegionForTest() {

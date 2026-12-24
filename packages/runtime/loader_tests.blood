@@ -664,14 +664,14 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 211u32
+        assert total_ops == 214u32
 
         // Contiguous Audio opcodes through OP_AUDIO_STREAM_SPREAD (0x0D06) and bounds check at 0x0D07.
         let au_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_AUDIO)
         assert required_cap_for_op(abi_vtable.SVC_AUDIO, marrow.OP_AUDIO_STREAM_SPREAD) == au_bit
         assert required_cap_for_op(abi_vtable.SVC_AUDIO, 0x0D07u32) == 0u64
 
-        // Contiguous Ui opcodes through OP_UI_MENU_ITEM_TEXT (0x0532) and bounds check at 0x0533.
+        // Contiguous Ui opcodes through OP_UI_RECIPE_INGREDIENT (0x0535) and bounds check at 0x0536.
         let ui_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_UI)
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_CLIENT_MESSAGE_NEXT) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOSS_BAR) == ui_bit
@@ -679,7 +679,10 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_ITEM_DETAILS) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_ITEM_ENCHANTMENTS) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_ITEM_TEXT) == ui_bit
-        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0533u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_RECIPES_REVISION) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_RECIPES) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_RECIPE_INGREDIENT) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0536u32) == 0u64
 
         // Contiguous WorldRead opcodes through OP_WR_SENSES (0x0723) and bounds check at 0x0724.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -13346,5 +13349,251 @@ test "world_write_act_and_world_read_senses_in_a_live_world" {
         world_mirror.clear_all(mut cb2.world_mirror)
         assert world_mirror.sense_around(cb2.world_mirror.senses, me) is .None
         rt_slot_put<HostBridge>(bh, move cb2)
+    }
+}
+
+priv fn lt_build_mrb1_sample() -> Vec<u8> {
+    // 2 recipes:
+    //   id=2: SHAPED 2x1 (2 slots: slot 0 -> [11, 22], slot 1 -> empty)
+    //   id=0xFFFF_FFFE: SMITHING (3 slots: slot 0 -> [33], slot 1 -> [11, 22] interned!, slot 2 -> empty)
+    // Total: rc=2, ic=5, kc=3 (items: [11, 22, 33]).
+    let rc: u64 = 2u64
+    let ic: u64 = 5u64
+    let kc: u64 = 3u64
+    let total: u64 = MRB1_HEADER_BYTES + rc * 36u64 + ic * 8u64 + kc * 8u64
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let v = buf.view_of_mut()
+    wire.put_u32_le(mut v, 0u64, MRB1_MAGIC)
+    wire.put_u32_le(mut v, 4u64, MRB1_VERSION)
+    wire.put_u32_le(mut v, 8u64, rc.to_u32())
+    wire.put_u32_le(mut v, 12u64, ic.to_u32())
+    wire.put_u32_le(mut v, 16u64, kc.to_u32())
+    wire.put_u32_le(mut v, 20u64, 0u32)
+
+    let r0: marrow.RecipeInfo = marrow.RecipeInfo {
+        id: 2u32, kind: marrow.RECIPE_KIND_SHAPED, width: 2u8, height: 1u8,
+        result_hash: 500u64, result_count: 4u32, station_hash: 700u64, ingredient_count: 2u32,
+    }
+    let r1: marrow.RecipeInfo = marrow.RecipeInfo {
+        id: 0xFFFF_FFFEu32, kind: marrow.RECIPE_KIND_SMITHING, width: 0u8, height: 0u8,
+        result_hash: 900u64, result_count: 1u32, station_hash: 800u64, ingredient_count: 3u32,
+    }
+    assert marrow.encode_recipe_info(mut v[24u64..56u64], r0)
+    assert marrow.encode_recipe_info(mut v[56u64..88u64], r1)
+
+    let starts_off: u64 = 88u64
+    wire.put_u32_le(mut v, starts_off, 0u32)
+    wire.put_u32_le(mut v, starts_off + 4u64, 2u32)
+
+    let ings_off: u64 = starts_off + 8u64
+    // r0 slot 0: [11, 22]
+    wire.put_u32_le(mut v, ings_off + 0u64, 0u32)
+    wire.put_u32_le(mut v, ings_off + 4u64, 2u32)
+    // r0 slot 1: empty
+    wire.put_u32_le(mut v, ings_off + 8u64, 0u32)
+    wire.put_u32_le(mut v, ings_off + 12u64, 0u32)
+    // r1 slot 0: [33]
+    wire.put_u32_le(mut v, ings_off + 16u64, 2u32)
+    wire.put_u32_le(mut v, ings_off + 20u64, 1u32)
+    // r1 slot 1: [11, 22] (interned slice shared with r0 slot 0)
+    wire.put_u32_le(mut v, ings_off + 24u64, 0u32)
+    wire.put_u32_le(mut v, ings_off + 28u64, 2u32)
+    // r1 slot 2: empty
+    wire.put_u32_le(mut v, ings_off + 32u64, 0u32)
+    wire.put_u32_le(mut v, ings_off + 36u64, 0u32)
+
+    let items_off: u64 = ings_off + 40u64
+    wire.put_u64_le(mut v, items_off + 0u64, 11u64)
+    wire.put_u64_le(mut v, items_off + 8u64, 22u64)
+    wire.put_u64_le(mut v, items_off + 16u64, 33u64)
+    buf
+}
+
+test "issue_286_client_recipes_mrb1_and_vtable" {
+    // 1. MRB1 validation rejects malformed buffers without allocating.
+    let good: Vec<u8> = lt_build_mrb1_sample()
+    assert rt_recipes_validate_mrb1(good.view_of()) == .Some((2u64, 5u64, 3u64))
+
+    let bad_magic: Vec<u8> = good.clone()
+    bad_magic[0u64] = 0u8
+    assert rt_recipes_validate_mrb1(bad_magic.view_of()) is .None
+
+    let bad_ver: Vec<u8> = good.clone()
+    bad_ver[4u64] = 2u8
+    assert rt_recipes_validate_mrb1(bad_ver.view_of()) is .None
+
+    let bad_rsv: Vec<u8> = good.clone()
+    bad_rsv[20u64] = 1u8
+    assert rt_recipes_validate_mrb1(bad_rsv.view_of()) is .None
+
+    // Duplicate / non-ascending ID rejected.
+    let bad_order: Vec<u8> = good.clone()
+    wire.put_u32_le(mut bad_order.view_of_mut(), 56u64, 2u32)
+    assert rt_recipes_validate_mrb1(bad_order.view_of()) is .None
+
+    // Non-shaped recipe with non-zero width rejected.
+    let bad_wh: Vec<u8> = good.clone()
+    bad_wh[56u64 + 5u64] = 1u8
+    assert rt_recipes_validate_mrb1(bad_wh.view_of()) is .None
+
+    // Shaped recipe with width * height != ingredient_count rejected.
+    let bad_shaped: Vec<u8> = good.clone()
+    bad_shaped[24u64 + 6u64] = 2u8
+    assert rt_recipes_validate_mrb1(bad_shaped.view_of()) is .None
+
+    // Out-of-bounds ingredient item slice rejected.
+    let bad_slice: Vec<u8> = good.clone()
+    wire.put_u32_le(mut bad_slice.view_of_mut(), 96u64 + 4u64, 4u32)
+    assert rt_recipes_validate_mrb1(bad_slice.view_of()) is .None
+
+    // Trailing byte rejected.
+    let bad_len: Vec<u8> = good.clone()
+    bad_len.push(0u8)
+    assert rt_recipes_validate_mrb1(bad_len.view_of()) is .None
+
+    // 2. Off-heap region apply, BmodUiLayer round-trip, chunking, server-hook denial, dedicated server.
+    provide { sys.SysC, RtC } {
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_ok: u32 = 8u32
+        let slot_no: u32 = 9u32
+        let caps_ok: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI
+        RtC.mrt_slot_caps_set(slot_ok, caps_ok, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_no, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_ok, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_no, 0u64, 0u32)
+        }
+        let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64,
+            host_ctx: 0u64,
+            mod_slot: slot_ok,
+            granted_caps: caps_ok,
+        }
+
+        // Empty clear before first publish keeps revision at 0.
+        assert rt_apply_client_recipes_region("")
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Ui = marrow.BmodUiLayer(ctx) } {
+                assert marrow.Ui.recipes_revision() == 0u64
+            }
+        }
+
+        let reg_len: u64 = good.len()
+        let reg_addr: u64 = RtC.mrt_alloc_zero(reg_len)
+        assert reg_addr != 0u64
+        defer RtC.mrt_free(reg_addr)
+        sys.SysC.msys_mem_write(reg_addr, good.view_of())
+
+        // Invalid descriptor rejected.
+        assert !rt_apply_client_recipes_region("not_a_desc")
+        assert !rt_apply_client_recipes_region("0:${reg_len}")
+        assert rt_apply_client_recipes_region("${reg_addr}:${reg_len}")
+
+        // Bad snapshot leaves prior valid snapshot and revision untouched.
+        let bad_addr: u64 = RtC.mrt_alloc_zero(bad_magic.len())
+        assert bad_addr != 0u64
+        defer RtC.mrt_free(bad_addr)
+        sys.SysC.msys_mem_write(bad_addr, bad_magic.view_of())
+        assert !rt_apply_client_recipes_region("${bad_addr}:${bad_magic.len()}")
+
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Ui = marrow.BmodUiLayer(ctx) } {
+                assert marrow.Ui.recipes_revision() == 1u64
+                let recs: [marrow.RecipeInfo; 4] = [marrow.recipe_info_empty(); 4]
+                assert marrow.Ui.recipes(0u32, mut recs) == 2u32
+                assert recs[0u64].id == 2u32 && recs[0u64].kind == marrow.RECIPE_KIND_SHAPED
+                assert recs[0u64].width == 2u8 && recs[0u64].height == 1u8 && recs[0u64].result_count == 4u32
+                assert recs[1u64].id == 0xFFFF_FFFEu32 && recs[1u64].kind == marrow.RECIPE_KIND_SMITHING
+                assert recs[1u64].ingredient_count == 3u32
+
+                let probe: [u64; 0] = []
+                assert marrow.Ui.recipe_ingredient(2u32, 0u32, mut probe) == 2u32
+                let items: [u64; 4] = [0u64; 4]
+                assert marrow.Ui.recipe_ingredient(2u32, 0u32, mut items) == 2u32
+                assert items[0u64] == 11u64 && items[1u64] == 22u64
+                assert marrow.Ui.recipe_ingredient(2u32, 1u32, mut items) == 0u32
+                assert marrow.Ui.recipe_ingredient(0xFFFF_FFFEu32, 0u32, mut items) == 1u32 && items[0u64] == 33u64
+                assert marrow.Ui.recipe_ingredient(0xFFFF_FFFEu32, 1u32, mut items) == 2u32
+                assert items[0u64] == 11u64 && items[1u64] == 22u64
+                assert marrow.Ui.recipe_ingredient(0xFFFF_FFFEu32, 2u32, mut items) == 0u32
+                assert marrow.Ui.recipe_ingredient(0xFFFF_FFFEu32, 3u32, mut items) == 0u32
+                assert marrow.Ui.recipe_ingredient(999u32, 0u32, mut items) == 0u32
+            }
+        }
+
+        // Raw arg validation and missing-cap denial.
+        let empty_in: [u8; 0] = []
+        let rec_req: [u8; 8] = [0u8; 8]
+        let ing_req: [u8; 16] = [0u8; 16]
+        let out2: [u8; 2] = [0u8; 2]
+        let out16: [u8; 16] = [0u8; 16]
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_RECIPES_REVISION, [0u8; 1], mut out16) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_RECIPES_REVISION, empty_in, mut out2) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_RECIPES, [0u8; 4], mut out16) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_RECIPES, rec_req, mut out2) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_RECIPE_INGREDIENT, [0u8; 8], mut out16) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_RECIPE_INGREDIENT, ing_req, mut out2) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_no, marrow.OP_UI_RECIPES_REVISION, empty_in, mut out16) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_no, marrow.OP_UI_RECIPES, rec_req, mut out16) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_no, marrow.OP_UI_RECIPE_INGREDIENT, ing_req, mut out16) == abi_vtable.SVC_ERR_DENIED
+
+        // Server hook returns SVC_ERR_DENIED even when the mod holds SVC_BIT_UI.
+        let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+        bs.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move bs)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_RECIPES_REVISION, empty_in, mut out16) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_RECIPES, rec_req, mut out16) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_ok, marrow.OP_UI_RECIPE_INGREDIENT, ing_req, mut out16) == abi_vtable.SVC_ERR_DENIED
+
+        // Dedicated server returns empty and rejects region publish.
+        let bd: HostBridge = rt_slot_take<HostBridge>(bh)
+        bd.is_server_hook = false
+        bd.host_flags = wire.HOST_FLAG_SERVER
+        rt_slot_put<HostBridge>(bh, move bd)
+        assert !rt_apply_client_recipes_region("${reg_addr}:${reg_len}")
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Ui = marrow.BmodUiLayer(ctx) } {
+                assert marrow.Ui.recipes_revision() == 0u64
+                let recs: [marrow.RecipeInfo; 4] = [marrow.recipe_info_empty(); 4]
+                assert marrow.Ui.recipes(0u32, mut recs) == 0u32
+                let probe: [u64; 0] = []
+                assert marrow.Ui.recipe_ingredient(2u32, 0u32, mut probe) == 0u32
+            }
+        }
+
+        // Restore client flag; clear bumps revision 1 -> 2, repeated clear stays 2, re-apply -> 3.
+        let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+        bc.host_flags = 0u32
+        rt_slot_put<HostBridge>(bh, move bc)
+        assert rt_apply_client_recipes_region("")
+        assert rt_apply_client_recipes_region("")
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Ui = marrow.BmodUiLayer(ctx) } {
+                assert marrow.Ui.recipes_revision() == 2u64
+                let recs: [marrow.RecipeInfo; 4] = [marrow.recipe_info_empty(); 4]
+                assert marrow.Ui.recipes(0u32, mut recs) == 0u32
+            }
+        }
+        assert rt_apply_client_recipes_region("${reg_addr}:${reg_len}")
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Ui = marrow.BmodUiLayer(ctx) } {
+                assert marrow.Ui.recipes_revision() == 3u64
+            }
+        }
+
+        // Shutdown reset clears snapshot and resets revision to 0.
+        let br: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_recipes_reset_shutdown(mut br)
+        assert br.recipes.revision == 0u64 && br.recipes.recipe_count == 0u64 && br.recipes.raw.len() == 0u64
+        rt_slot_put<HostBridge>(bh, move br)
+        assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
     }
 }
