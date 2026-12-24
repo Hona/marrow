@@ -1,25 +1,63 @@
+/* Full non-Latin fallback faces (only downloaded when a glyph outside the Latin subset appears). */
 @font-face {
   font-family: "Geist";
   src: url("/fonts/geist.woff2") format("woff2");
   font-weight: 100 900;
   font-style: normal;
-  font-display: swap;
+  font-display: optional;
+  unicode-range: U+0100-0130, U+0132-0151, U+0154-02BA, U+02BD-02C5, U+02C7-02D9, U+02DB, U+02DD-0303, U+0305-0307, U+0309-0328, U+032A-1FFF, U+2070-20AB, U+20AD-2121, U+2123-218F, U+219A-2211, U+2213-2214, U+2216-225F, U+2261-2263, U+2266-2317, U+2319-FEFE, U+FF00-FFFC;
+}
+@font-face {
+  font-family: "Geist";
+  src: url("/fonts/geist-latin-v1.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: optional;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2190-2199, U+2212, U+2215, U+2260, U+2264-2265, U+2318, U+FEFF, U+FFFD;
 }
 @font-face {
   font-family: "Geist Mono";
   src: url("/fonts/geist-mono.woff2") format("woff2");
   font-weight: 100 900;
   font-style: normal;
-  font-display: swap;
+  font-display: optional;
+  unicode-range: U+0100-0130, U+0132-0151, U+0154-02BA, U+02BD-02C5, U+02C7-02D9, U+02DB, U+02DD-0303, U+0305-0307, U+0309-0328, U+032A-1FFF, U+2070-20AB, U+20AD-2121, U+2123-218F, U+219A-2211, U+2213-2214, U+2216-225F, U+2261-2263, U+2266-2317, U+2319-FEFE, U+FF00-FFFC;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("/fonts/geist-mono-latin-v1.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: optional;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2190-2199, U+2212, U+2215, U+2260, U+2264-2265, U+2318, U+FEFF, U+FFFD;
 }
 
 /* Metric-matched local fallbacks prevent line-wrap CLS when web fonts finish after the 100ms swap window. */
 @font-face {
   font-family: "Geist Fallback";
   src: local("Arial"), local("Liberation Sans");
-  size-adjust: 101.2%;
-  ascent-override: 99.8%;
-  descent-override: 29.6%;
+  font-weight: 100 400;
+  size-adjust: 102.9%;
+  ascent-override: 98.2%;
+  descent-override: 29.1%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Geist Fallback";
+  src: local("Arial"), local("Liberation Sans");
+  font-weight: 500;
+  size-adjust: 103.9%;
+  ascent-override: 97.2%;
+  descent-override: 28.9%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Geist Fallback";
+  src: local("Arial Bold"), local("Liberation Sans Bold");
+  font-weight: 600 900;
+  size-adjust: 100.2%;
+  ascent-override: 100.8%;
+  descent-override: 29.9%;
   line-gap-override: 0%;
 }
 @font-face {
@@ -28,6 +66,15 @@
   size-adjust: 100%;
   ascent-override: 101%;
   descent-override: 30%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Mojangles Fallback";
+  src: local("Courier New"), local("Liberation Mono"), local("Menlo");
+  font-weight: 400;
+  size-adjust: 109.3%;
+  ascent-override: 80%;
+  descent-override: 11.4%;
   line-gap-override: 0%;
 }
 

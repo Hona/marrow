@@ -645,9 +645,9 @@ async function findDocsRouteHeadTags(template: string): Promise<string> {
 
 const DOCS_FONT_PRELOADS =
   '<link rel="preload" href="/fonts/minecraft.otf" as="font" type="font/otf" crossorigin>' +
-  '<link rel="preload" href="/fonts/geist.woff2" as="font" type="font/woff2" crossorigin>';
+  '<link rel="preload" href="/fonts/geist-latin-v1.woff2" as="font" type="font/woff2" crossorigin>';
 const DOCS_MONO_PRELOAD =
-  '<link rel="preload" href="/fonts/geist-mono.woff2" as="font" type="font/woff2" crossorigin>';
+  '<link rel="preload" href="/fonts/geist-mono-latin-v1.woff2" as="font" type="font/woff2" crossorigin>';
 const DOCS_CARD_SIZES = "(min-width: 768px) 300px, calc(100vw - 68px)";
 
 const DOCS_BAR_HTML =
@@ -959,7 +959,7 @@ async function main() {
         } else {
           html = html.replace("</head>", () => `    ${apiScriptTag}\n  </head>`);
         }
-        const monoAnchor = html.search(/<link\b[^>]*\bhref=["']\/fonts\/geist\.woff2["'][^>]*>/i);
+        const monoAnchor = html.search(/<link\b[^>]*\bhref=["']\/fonts\/geist-latin-v1\.woff2["'][^>]*>/i);
         if (monoAnchor >= 0) {
           html = html.slice(0, monoAnchor) + `${DOCS_MONO_PRELOAD}\n    ` + html.slice(monoAnchor);
         } else {
@@ -969,7 +969,7 @@ async function main() {
           html = html.replace("</head>", () => `    ${apiHeadTags}\n  </head>`);
         }
       } else if (route.url === "/playground" || route.url === "/changelog") {
-        const monoAnchor = html.search(/<link\b[^>]*\bhref=["']\/fonts\/geist\.woff2["'][^>]*>/i);
+        const monoAnchor = html.search(/<link\b[^>]*\bhref=["']\/fonts\/geist-latin-v1\.woff2["'][^>]*>/i);
         if (monoAnchor >= 0) {
           html = html.slice(0, monoAnchor) + `${DOCS_MONO_PRELOAD}\n    ` + html.slice(monoAnchor);
         }

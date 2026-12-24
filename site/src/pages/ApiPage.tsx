@@ -705,7 +705,10 @@ export function ApiPage() {
   // Quietly upgrade the inline marrow preview seed after the user first interacts on /api/.
   useEffect(() => {
     if (pkg !== "marrow" || isPackageApiComplete("marrow")) return;
-    const onInteract = () => {
+    const onInteract = (e: Event) => {
+      if (e.type === "pointerdown" && e.target instanceof Element && e.target.closest(".topnav")) {
+        return;
+      }
       cleanup();
       warmPackage("marrow");
     };
