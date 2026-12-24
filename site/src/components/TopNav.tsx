@@ -35,6 +35,7 @@ export function TopNav() {
   const isMods = cleanPath === "/mods" || cleanPath.startsWith("/mods/");
   const isPacks = cleanPath === "/packs" || cleanPath.startsWith("/packs/");
   const isShaders = cleanPath === "/shaders" || cleanPath.startsWith("/shaders/");
+  const isDocs = cleanPath === "/docs" || cleanPath.startsWith("/docs/");
   const isApi = cleanPath === "/api";
 
   return (
@@ -82,7 +83,12 @@ export function TopNav() {
             >
               Shaders
             </Link>
-            <Link href="/docs/" className="nav-link">
+            <Link
+              href="/docs/"
+              className="nav-link"
+              data-active={isDocs || undefined}
+              aria-current={cleanPath === "/docs" ? "page" : isDocs ? "location" : undefined}
+            >
               Docs
             </Link>
             <Link
@@ -130,6 +136,7 @@ export function TopNav() {
           <button
             type="button"
             className="nav-search"
+            data-do={isDocs ? "search" : undefined}
             onClick={() => {
               setMenuOpen(false);
               setPaletteOpen(true);

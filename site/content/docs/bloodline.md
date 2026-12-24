@@ -10,13 +10,6 @@ image: /media/standalone-sunset-comp.webp
 src: ../../..
 public: ../../public
 css: /docs/marrow.css
-link: Home | /
-link: Mods | /mods/
-link: Packs | /packs/
-link: Shaders | /shaders/
-link: API | /api/
-link: Discord | https://discord.gg/Pjcg2AEC5M
-link: X | https://x.com/usemarrow
 ---
 
 - [Overview](index.md)

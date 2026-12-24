@@ -551,6 +551,97 @@ async function findDocsRouteHeadTags(template: string): Promise<string> {
   return tags.join("\n    ");
 }
 
+const DOCS_FONT_PRELOADS =
+  '<link rel="preload" href="/fonts/minecraft.otf" as="font" type="font/otf" crossorigin>' +
+  '<link rel="preload" href="/fonts/geist.woff2" as="font" type="font/woff2" crossorigin>';
+
+const DOCS_BAR_HTML =
+  '<div class="bar">' +
+  '<button class="bar-guides" type="button" data-do="menu" aria-label="Toggle docs menu" aria-expanded="false">' +
+  '<svg class="mc-px-icon bar-guides-open" width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><path d="M1 1h10v2H1zm0 4h10v2H1zm0 4h10v2H1z"/></svg>' +
+  '<svg class="mc-px-icon bar-guides-close" width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><path d="M1 1h2v2H1zm6 0h2v2H7zM3 3h4v4H3zM1 7h2v2H1zm6 0h2v2H7z"/></svg>' +
+  "<span>Guides</span>" +
+  "</button>" +
+  "</div>";
+
+const DOCS_SIDE_COLLAPSE_BTN =
+  '<button class="icon side-collapse" type="button" data-do="side" aria-label="Hide sidebar" title="Hide sidebar">' +
+  '<svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="0"/><path d="M9 4v16"/></svg>' +
+  "</button>";
+
+// Wires the shared TopNav mobile drawer and Mac shortcut label on static Bloodline pages.
+// Bloodline's SPA router only swaps .page, so this header and listener stay mounted.
+const DOCS_TOPNAV_SCRIPT =
+  "<script>(function(){" +
+  "var h=document.querySelector('.topnav');if(!h)return;" +
+  "var k=h.querySelector('.nav-search-key'),sb=h.querySelector('.nav-search');" +
+  "if(/Mac|iPhone|iPad|iPod/i.test(navigator.platform||navigator.userAgent)){" +
+  "if(k)k.textContent='\\u2318 K';if(sb)sb.title='Search (\\u2318 K)';}" +
+  "var btn=h.querySelector('.nav-menu-btn'),nav=h.querySelector('#primary-nav');" +
+  "if(!btn||!nav)return;" +
+  "var openSvg=btn.innerHTML;" +
+  "var closeSvg='<svg class=\"mc-px-icon\" width=\"10\" height=\"10\" viewBox=\"0 0 10 10\" fill=\"currentColor\" aria-hidden=\"true\"><path d=\"M1 1h2v2H1zm6 0h2v2H7zM3 3h4v4H3zM1 7h2v2H1zm6 0h2v2H7z\"/></svg>';" +
+  "var scrim=null;" +
+  "function set(on){" +
+  "if(on){document.documentElement.classList.remove('nav-open');" +
+  "var gm=document.querySelector('.bar [data-do=menu]');if(gm)gm.setAttribute('aria-expanded','false');" +
+  "nav.setAttribute('data-open','true');h.setAttribute('data-menu-open','true');" +
+  "if(!scrim){scrim=document.createElement('div');scrim.className='nav-menu-scrim';scrim.setAttribute('role','presentation');scrim.onclick=function(){set(false)};}" +
+  "if(!scrim.isConnected)h.appendChild(scrim);" +
+  "}else{nav.removeAttribute('data-open');h.removeAttribute('data-menu-open');if(scrim&&scrim.isConnected)scrim.remove();}" +
+  "btn.setAttribute('aria-expanded',on?'true':'false');" +
+  "btn.setAttribute('aria-label',on?'Close menu':'Open menu');" +
+  "btn.innerHTML=on?closeSvg:openSvg;}" +
+  "btn.addEventListener('click',function(){set(!nav.hasAttribute('data-open'));});" +
+  "nav.addEventListener('click',function(e){if(e.target.closest('a'))set(false);});" +
+  "if(sb)sb.addEventListener('click',function(){set(false);});" +
+  "var gm=document.querySelector('.bar [data-do=menu]');if(gm)gm.addEventListener('click',function(){set(false);});" +
+  "document.addEventListener('keydown',function(e){if(e.key==='Escape')set(false);});" +
+  "})();</script>";
+
+/**
+ * Injects the site's exact SSR-rendered TopNav into every Bloodline-built /docs/ HTML page
+ * so navigation links, logo, search, and mobile drawer stay identical across marrowmc.com.
+ */
+async function injectDocsTopNav(docsDir: string, renderTopNav: (url: string) => string): Promise<number> {
+  if (!(await dirExists(docsDir))) return 0;
+  const rootNav = renderTopNav("/docs/").replace(IMAGE_PRELOAD_LINK_RE, "");
+  const subNav = renderTopNav("/docs/page/").replace(IMAGE_PRELOAD_LINK_RE, "");
+  const barRe = /<header class="bar">[\s\S]*?<\/header>/;
+  const themeBtn = '<button class="icon" type="button" data-do="theme" aria-label="Toggle theme">';
+  const glob = new Bun.Glob("**/*.html");
+  let count = 0;
+
+  for await (const rel of glob.scan({ cwd: docsDir })) {
+    const filePath = join(docsDir, rel);
+    const raw = await Bun.file(filePath).text();
+    if (raw.includes('class="topnav"') || !barRe.test(raw)) continue;
+
+    const norm = rel.replace(/\\/g, "/");
+    const navHtml = norm === "index.html" ? rootNav : subNav;
+    let next = raw
+      .replace("</head>", () => `${DOCS_FONT_PRELOADS}</head>`)
+      .replace("<body>", '<body class="has-topnav">')
+      .replace(barRe, () => `${navHtml}${DOCS_BAR_HTML}`)
+      .replace("</body>", () => `${DOCS_TOPNAV_SCRIPT}</body>`);
+
+    if (next.includes(themeBtn)) {
+      next = next.replace(
+        themeBtn,
+        `${DOCS_SIDE_COLLAPSE_BTN}<button class="icon" type="button" data-do="theme" aria-label="Toggle theme" title="Toggle theme">`
+      );
+    }
+
+    await Bun.write(filePath, next);
+    count++;
+  }
+
+  if (count === 0) {
+    throw new Error(`injectDocsTopNav found 0 Bloodline pages with <header class="bar"> in ${docsDir}.`);
+  }
+  return count;
+}
+
 async function main() {
   const template = await Bun.file(join(DIST_DIR, "index.html")).text();
   if (!template.includes(ROOT_PLACEHOLDER)) {
@@ -558,6 +649,7 @@ async function main() {
   }
   const ssrEntry = await import(join(SSR_DIR, "entry-server.js"));
   const render: (url: string) => string = ssrEntry.render;
+  const renderTopNav: (url: string) => string = ssrEntry.renderTopNav;
   const apiHeadTags = await findApiRouteHeadTags(template);
   const docsHeadTags = await findDocsRouteHeadTags(template);
 
@@ -651,6 +743,7 @@ async function main() {
 
   await Bun.write(join(DIST_DIR, "llms.txt"), buildLlmsTxt());
   await Bun.write(join(DIST_DIR, "sitemap.xml"), buildSitemap());
+  const injectedDocs = await injectDocsTopNav(join(DIST_DIR, "docs"), renderTopNav);
   for (const [alias, slug] of Object.entries(DOC_ALIASES)) {
     const to = `/docs/${slug}/`;
     await Bun.write(
@@ -681,7 +774,7 @@ async function main() {
     throw new Error(`Cloudflare Workers Assets 25 MiB limit exceeded: ${oversized.join(", ")}`);
   }
 
-  console.log(`[prerender] rendered ${ROUTES.length} routes + llms.txt (${WORKSPACE_PACKAGE_COUNT} pkgs) + sitemap.xml.`);
+  console.log(`[prerender] rendered ${ROUTES.length} routes + injected TopNav into ${injectedDocs} docs pages + llms.txt (${WORKSPACE_PACKAGE_COUNT} pkgs) + sitemap.xml.`);
   console.log(
     `[prerender] api data check passed: ${apiStats.pkgJsonCount} package chunks + search-index.json (${(apiStats.searchIndexBytes / 1024).toFixed(1)} KiB).`
   );
