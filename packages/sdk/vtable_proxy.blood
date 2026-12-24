@@ -4107,6 +4107,55 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_block_acks_locked(st)
         })
     }
+    fn world_identity() -> WorldIdentity {
+        std.sync.Shared.with_mutex<SimState, WorldIdentity>(s, |mut st: SimState| -> WorldIdentity {
+            sim_world_identity_locked(st)
+        })
+    }
+    fn dimension_name(dim: i32, mut out: [u8]) -> i64 {
+        let hard: u64 = DIMENSION_NAME_MAX_BYTES.to_u64()
+        let want: u64 = if out.len() < hard { out.len() } else { hard }
+        let (total, buf): (i64, [u8; 512]) = std.sync.Shared.with_mutex<SimState, (i64, [u8; 512])>(
+            s,
+            |mut st: SimState| -> (i64, [u8; 512]) {
+                let tmp: [u8; 512] = [0u8; 512]
+                let n: i64 = sim_dimension_name_locked(st, dim, mut tmp[0u64..want])
+                (n, tmp)
+            },
+        )
+        if total <= 0i64 {
+            return total
+        }
+        let cn: u64 = if total.to_u64() < want { total.to_u64() } else { want }
+        let i: u64 = 0u64
+        while i < cn {
+            out[i] = buf[i]
+            i += 1u64
+        }
+        total
+    }
+    fn dimension_list(mut out: [i32]) -> u32 {
+        if out.len() == 0u64 {
+            return 0u32
+        }
+        let hard: u64 = DIMENSION_LIST_MAX_DIMS.to_u64()
+        let want: u64 = if out.len() < hard { out.len() } else { hard }
+        let (cnt, buf): (u32, [i32; 256]) = std.sync.Shared.with_mutex<SimState, (u32, [i32; 256])>(
+            s,
+            |mut st: SimState| -> (u32, [i32; 256]) {
+                let tmp: [i32; 256] = [0i32; 256]
+                let n: u32 = sim_dimension_list_locked(st, mut tmp[0u64..want])
+                (n, tmp)
+            },
+        )
+        let cn: u64 = if cnt.to_u64() < want { cnt.to_u64() } else { want }
+        let i: u64 = 0u64
+        while i < cn {
+            out[i] = buf[i]
+            i += 1u64
+        }
+        cn.to_u32()
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -6509,6 +6558,39 @@ pub fn sim_set_block_acks(s: std.sync.Shared<std.sync.Mutex<SimState>>, sent: u3
     })
 }
 
+/// Sets the simulated `WorldIdentity` returned by `WorldRead.world_identity` (sanitizing invalid fields).
+pub fn sim_set_world_identity(s: std.sync.Shared<std.sync.Mutex<SimState>>, id: WorldIdentity) {
+    let clean: WorldIdentity = world_identity_sanitize(id)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.world_identity = clean
+    })
+}
+
+/// Resets the simulated `WorldIdentity` to `world_identity_empty()`.
+pub fn sim_clear_world_identity(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.world_identity = world_identity_empty()
+    })
+}
+
+/// Inserts or replaces a simulated canonical dimension name (such as `"minecraft:overworld"`) for
+/// `dim`, kept sorted in ascending `dim` order for `WorldRead.dimension_list`. Returns `false` when
+/// `name` is empty, exceeds `DIMENSION_NAME_MAX_BYTES`, contains control characters, or exceeds
+/// `DIMENSION_LIST_MAX_DIMS`.
+pub fn sim_set_dimension_name(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, name: str) -> bool {
+    let raw: [u8] = name
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        sim_set_dimension_name_locked(mut st, dim, raw)
+    })
+}
+
+/// Removes all simulated dimension names from `s`.
+pub fn sim_clear_dimension_names(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.dim_names.clear()
+    })
+}
+
 /// Sets one line (`0..SIGN_LINES`) of a simulated sign at `(dim, x, y, z)`, creating the sign
 /// with 8 empty lines if absent. Lines are clamped on a UTF-8 boundary to `SIGN_LINE_MAX_BYTES`.
 /// Does nothing when `line >= SIGN_LINES`.
@@ -7407,6 +7489,68 @@ pub fn decode_world_info(src: [u8]) -> Option<WorldInfo> {
         hardcore: hc == 1u8
         min_y: wire.get_i32_le(src, 24u64)
         height: wire.get_i32_le(src, 28u64)
+    })
+}
+
+/// Encodes a `WorldIdentity` into `WORLD_IDENTITY_WIRE_BYTES` (`56`) little-endian bytes.
+/// Returns `false` when `dst` is too short or `source`, `confidence`, or `flags` is invalid.
+@budget(max_heap_allocs: 0)
+pub fn encode_world_identity(mut dst: [u8], id: WorldIdentity) -> bool {
+    if !prim.has_range(dst.len(), 0u64, WORLD_IDENTITY_WIRE_BYTES)
+        || !world_source_valid(id.source)
+        || !world_confidence_valid(id.confidence)
+        || (id.flags & (~WORLD_ID_FLAG_MASK)) != 0u16
+    {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < WORLD_ID_BYTES {
+        dst[i] = id.world_id[i]
+        i += 1u64
+    }
+    wire.put_u64_le(mut dst, 16u64, id.dim_key_hash)
+    wire.put_u64_le(mut dst, 24u64, id.dim_type_hash)
+    wire.put_u64_le(mut dst, 32u64, id.world_epoch)
+    wire.put_u64_le(mut dst, 40u64, id.dim_epoch)
+    wire.put_i32_le(mut dst, 48u64, id.dim)
+    dst[52u64] = id.source
+    dst[53u64] = id.confidence
+    wire.put_u16_le(mut dst, 54u64, id.flags)
+    true
+}
+
+/// Decodes a `WorldIdentity` from `WORLD_IDENTITY_WIRE_BYTES` (`56`) little-endian bytes.
+/// Returns `.None` when `src` is too short or `source`, `confidence`, or reserved `flags` bits are invalid.
+@budget(max_heap_allocs: 0)
+pub fn decode_world_identity(src: [u8]) -> Option<WorldIdentity> {
+    if !prim.has_range(src.len(), 0u64, WORLD_IDENTITY_WIRE_BYTES) {
+        return .None
+    }
+    let source: u8 = src[52u64]
+    let confidence: u8 = src[53u64]
+    let flags: u16 = wire.get_u16_le(src, 54u64)
+    if !world_source_valid(source)
+        || !world_confidence_valid(confidence)
+        || (flags & (~WORLD_ID_FLAG_MASK)) != 0u16
+    {
+        return .None
+    }
+    let wid: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < WORLD_ID_BYTES {
+        wid[i] = src[i]
+        i += 1u64
+    }
+    .Some(WorldIdentity {
+        world_id: wid
+        dim_key_hash: wire.get_u64_le(src, 16u64)
+        dim_type_hash: wire.get_u64_le(src, 24u64)
+        world_epoch: wire.get_u64_le(src, 32u64)
+        dim_epoch: wire.get_u64_le(src, 40u64)
+        dim: wire.get_i32_le(src, 48u64)
+        source: source
+        confidence: confidence
+        flags: flags
     })
 }
 

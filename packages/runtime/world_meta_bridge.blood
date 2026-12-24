@@ -9,7 +9,7 @@ namespace runtime
 pub const MWM1_MAGIC: u32 = 0x314D_574Du32
 /// Fixed byte size of the common `MWM1` record header (`magic: u32`, `op: u32`).
 pub const MWM1_HEADER_BYTES: u64 = 8u64
-/// `MWM1` opcode: clear all mirrored `WorldInfo` entries, signs, and block acks (`8 B`).
+/// `MWM1` opcode: clear all mirrored `WorldInfo` entries, signs, block acks, world identity, and dimension names (`8 B`).
 pub const MWM1_OP_CLEAR_ALL: u32 = 0u32
 /// `MWM1` opcode: insert or replace one dimension's `WorldInfo` (`48 B`).
 pub const MWM1_OP_WORLD_INFO_SET: u32 = 1u32
@@ -25,6 +25,12 @@ pub const MWM1_OP_SIGN_CLEAR_CHUNK: u32 = 5u32
 pub const MWM1_OP_SIGN_CLEAR_ALL: u32 = 6u32
 /// `MWM1` opcode: replace the client's `(sent, confirmed)` block-action ack pair (`16 B`).
 pub const MWM1_OP_BLOCK_ACKS_SET: u32 = 7u32
+/// `MWM1` opcode: replace the active 56-byte `WorldIdentity` snapshot (`64 B`).
+pub const MWM1_OP_WORLD_IDENTITY_SET: u32 = 8u32
+/// `MWM1` opcode: insert or replace one dimension's canonical UTF-8 name (`16 + len B`).
+pub const MWM1_OP_DIM_NAME_SET: u32 = 9u32
+/// `MWM1` opcode: clear all mirrored dimension names while keeping other metadata (`8 B`).
+pub const MWM1_OP_DIM_NAME_CLEAR: u32 = 10u32
 
 /// Exact byte size of one `MWM1_OP_WORLD_INFO_SET` record (`8 + 4 + 36`).
 pub const MWM1_WORLD_INFO_SET_BYTES: u64 = 48u64
@@ -38,6 +44,10 @@ pub const MWM1_SIGN_REMOVE_BYTES: u64 = 24u64
 pub const MWM1_SIGN_CLEAR_CHUNK_BYTES: u64 = 20u64
 /// Exact byte size of one `MWM1_OP_BLOCK_ACKS_SET` record (`8 + 4 + 4`).
 pub const MWM1_BLOCK_ACKS_SET_BYTES: u64 = 16u64
+/// Exact byte size of one `MWM1_OP_WORLD_IDENTITY_SET` record (`8 + 56`).
+pub const MWM1_WORLD_IDENTITY_SET_BYTES: u64 = 64u64
+/// Fixed header byte size of one `MWM1_OP_DIM_NAME_SET` record (`8 + dim:i32 + len:u32`).
+pub const MWM1_DIM_NAME_SET_HEADER_BYTES: u64 = 16u64
 /// Total number of lines stored per sign (`4` front + `4` back).
 pub const MWM1_SIGN_TOTAL_LINES: u64 = 8u64
 /// Maximum byte size of a single `MWM1` record (`40 + 8 * 512 = 4136`).
@@ -56,6 +66,14 @@ pub struct WorldInfoEntry {
     pub dim: i32
     /// Sanitized `WorldInfo` snapshot.
     pub info: marrow.WorldInfo
+}
+
+/// One mirrored canonical dimension name inside `WorldMetaState` (kept sorted by ascending `dim`).
+pub struct DimNameEntry {
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Valid UTF-8 canonical dimension identifier (`1..=DIMENSION_NAME_MAX_BYTES` bytes).
+    pub name: Vec<u8>
 }
 
 /// One mirrored sign inside `WorldMetaState` with flat concatenated UTF-8 line storage and
@@ -101,6 +119,10 @@ pub struct WorldMetaState {
     pub block_acks_sent: u32
     /// Highest mirrored server-confirmed block-action sequence (`WorldRead.block_acks`).
     pub block_acks_confirmed: u32
+    /// Latest mirrored `WorldIdentity` snapshot (`WorldRead.world_identity` and internal runtime consumers).
+    pub world_identity: marrow.WorldIdentity
+    /// Mirrored canonical dimension names sorted by ascending `dim` (capped at `WORLD_INFO_MAX_DIMS`).
+    pub dim_names: Vec<DimNameEntry>
     /// `true` once at least one `MWM1` record has been applied (cleared on local reset).
     pub touched: bool
 }
@@ -116,6 +138,8 @@ pub fn rt_world_meta_state_new() -> WorldMetaState {
         total_text_bytes: 0u64,
         block_acks_sent: 0u32,
         block_acks_confirmed: 0u32,
+        world_identity: marrow.world_identity_empty(),
+        dim_names: Vec.new<DimNameEntry>(),
         touched: false,
     }
 }
@@ -135,6 +159,8 @@ pub fn rt_world_meta_clear_local(mut b: HostBridge) {
     rt_world_meta_clear_signs(mut b.world_meta)
     b.world_meta.block_acks_sent = 0u32
     b.world_meta.block_acks_confirmed = 0u32
+    b.world_meta.world_identity = marrow.world_identity_empty()
+    b.world_meta.dim_names.clear()
     b.world_meta.touched = false
 }
 
@@ -589,6 +615,105 @@ pub fn rt_world_meta_encode_block_acks_set(mut out: [u8], sent: u32, confirmed: 
     true
 }
 
+/// Encodes a 64-byte `MWM1_OP_WORLD_IDENTITY_SET` record into `out`.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_encode_world_identity_set(mut out: [u8], id: marrow.WorldIdentity) -> bool {
+    if out.len() < MWM1_WORLD_IDENTITY_SET_BYTES {
+        return false
+    }
+    if !marrow.encode_world_identity(mut out[8u64..MWM1_WORLD_IDENTITY_SET_BYTES], id) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MWM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MWM1_OP_WORLD_IDENTITY_SET)
+    true
+}
+
+/// Encodes an `MWM1_OP_DIM_NAME_SET` record (`16 + name.len()` bytes) into `out`, returning the
+/// written byte length or `0` when `name` is invalid or `out` is too small.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_encode_dim_name_set(mut out: [u8], dim: i32, name: [u8]) -> u64 {
+    if name.len() == 0u64
+        || name.len() > marrow.DIMENSION_NAME_MAX_BYTES.to_u64()
+        || !std.bytes.is_valid_utf8(name)
+        || marrow.server_address_has_control(name)
+    {
+        return 0u64
+    }
+    let total: u64 = MWM1_DIM_NAME_SET_HEADER_BYTES + name.len()
+    if out.len() < total {
+        return 0u64
+    }
+    wire.put_u32_le(mut out, 0u64, MWM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MWM1_OP_DIM_NAME_SET)
+    wire.put_i32_le(mut out, 8u64, dim)
+    wire.put_u32_le(mut out, 12u64, name.len().to_u32())
+    let i: u64 = 0u64
+    while i < name.len() {
+        out[MWM1_DIM_NAME_SET_HEADER_BYTES + i] = name[i]
+        i += 1u64
+    }
+    total
+}
+
+/// Encodes an 8-byte `MWM1_OP_DIM_NAME_CLEAR` record into `out`.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_encode_dim_name_clear(mut out: [u8]) -> bool {
+    if out.len() < MWM1_HEADER_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MWM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MWM1_OP_DIM_NAME_CLEAR)
+    true
+}
+
+priv fn wmb_set_dim_name(mut st: WorldMetaState, dim: i32, raw: [u8]) -> bool {
+    if raw.len() == 0u64
+        || raw.len() > marrow.DIMENSION_NAME_MAX_BYTES.to_u64()
+        || !std.bytes.is_valid_utf8(raw)
+        || marrow.server_address_has_control(raw)
+    {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.dim_names.len() {
+        if st.dim_names[i].dim == dim {
+            let bytes: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+            let k: u64 = 0u64
+            while k < raw.len() {
+                bytes.push(raw[k])
+                k += 1u64
+            }
+            st.dim_names[i].name = move bytes
+            return true
+        }
+        if st.dim_names[i].dim > dim {
+            break
+        }
+        i += 1u64
+    }
+    if st.dim_names.len() >= WORLD_INFO_MAX_DIMS {
+        return false
+    }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let k: u64 = 0u64
+    while k < raw.len() {
+        bytes.push(raw[k])
+        k += 1u64
+    }
+    let tail: Vec<DimNameEntry> = Vec.new<DimNameEntry>()
+    while st.dim_names.len() > 0u64 && st.dim_names[st.dim_names.len() - 1u64].dim > dim {
+        let moved: DimNameEntry = st.dim_names.pop() catch { NotFound { .. } => break }
+        tail.push(move moved)
+    }
+    st.dim_names.push(DimNameEntry { dim: dim, name: move bytes })
+    while tail.len() > 0u64 {
+        let back: DimNameEntry = tail.pop() catch { NotFound { .. } => break }
+        st.dim_names.push(move back)
+    }
+    true
+}
+
 /// Validates and applies one `MWM1` record to `st`, enforcing `WORLD_INFO_MAX_DIMS`,
 /// `SIGN_LINE_MAX_BYTES`, `SIGN_MIRROR_MAX_SIGNS`, `SIGN_MIRROR_MAX_BYTES`, and valid UTF-8.
 /// Returns `false` when malformed or rejected by a capacity cap.
@@ -605,6 +730,8 @@ pub fn rt_world_meta_apply_record(mut st: WorldMetaState, src: [u8]) -> bool {
         rt_world_meta_clear_signs(mut st)
         st.block_acks_sent = 0u32
         st.block_acks_confirmed = 0u32
+        st.world_identity = marrow.world_identity_empty()
+        st.dim_names.clear()
         st.touched = true
         return true
     }
@@ -622,6 +749,43 @@ pub fn rt_world_meta_apply_record(mut st: WorldMetaState, src: [u8]) -> bool {
         }
         st.block_acks_sent = wire.get_u32_le(src, 8u64)
         st.block_acks_confirmed = wire.get_u32_le(src, 12u64)
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_WORLD_IDENTITY_SET {
+        if src.len() != MWM1_WORLD_IDENTITY_SET_BYTES {
+            return false
+        }
+        let .Some(id) = marrow.decode_world_identity(src[8u64..MWM1_WORLD_IDENTITY_SET_BYTES]) else {
+            return false
+        }
+        st.world_identity = id
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_DIM_NAME_SET {
+        if src.len() < MWM1_DIM_NAME_SET_HEADER_BYTES {
+            return false
+        }
+        let dim: i32 = wire.get_i32_le(src, 8u64)
+        let nlen: u64 = wire.get_u32_le(src, 12u64).to_u64()
+        if nlen == 0u64
+            || nlen > marrow.DIMENSION_NAME_MAX_BYTES.to_u64()
+            || src.len() != MWM1_DIM_NAME_SET_HEADER_BYTES + nlen
+        {
+            return false
+        }
+        if !wmb_set_dim_name(mut st, dim, src[MWM1_DIM_NAME_SET_HEADER_BYTES..src.len()]) {
+            return false
+        }
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_DIM_NAME_CLEAR {
+        if src.len() != MWM1_HEADER_BYTES {
+            return false
+        }
+        st.dim_names.clear()
         st.touched = true
         return true
     }
@@ -800,6 +964,163 @@ pub fn rt_world_meta_apply_record(mut st: WorldMetaState, src: [u8]) -> bool {
 @budget(max_heap_allocs: 0)
 pub fn rt_world_meta_block_acks(st: WorldMetaState) -> (u32, u32) {
     (st.block_acks_sent, st.block_acks_confirmed)
+}
+
+/// Returns the mirrored `WorldIdentity` snapshot from `st` (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_world_identity(st: WorldMetaState) -> marrow.WorldIdentity {
+    st.world_identity
+}
+
+/// Copies up to `out.len()` UTF-8 bytes of the mirrored canonical name for `dim` into `out`,
+/// returning the full byte length or `-1` when unknown.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_dimension_name(st: WorldMetaState, dim: i32, mut out: [u8]) -> i64 {
+    let i: u64 = 0u64
+    while i < st.dim_names.len() {
+        let d: i32 = st.dim_names[i].dim
+        if d == dim {
+            let full: u64 = st.dim_names[i].name.len()
+            let n: u64 = if full < out.len() { full } else { out.len() }
+            let j: u64 = 0u64
+            while j < n {
+                out[j] = st.dim_names[i].name[j]
+                j += 1u64
+            }
+            return full.to_i64()
+        }
+        if d > dim {
+            break
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// Copies up to `out.len()` mirrored dimension IDs in ascending sorted `i32` order into `out`.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_dimension_list(st: WorldMetaState, mut out: [i32]) -> u32 {
+    let total: u64 = st.dim_names.len()
+    let n: u64 = if total < out.len() { total } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = st.dim_names[i].dim
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+priv fn rt_world_meta_drain_for_read(mut b: HostBridge) needs { sys.SysC } {
+    if b.world_meta_ring_addr != 0u64 {
+        let _drained: u32 = rt_drain_world_meta_if_bound(mut b)
+    } else {
+        let _synced: u32 = rt_sync_world_meta_from_bridge(mut b)
+    }
+}
+
+/// Drains `marrow.world_meta_ring` if bound and returns the active `WorldIdentity`.
+/// Available internally to runtime services (such as world-scoped `Cache`) without requiring the
+/// calling mod to hold `CAP_WORLD_READ`; `WorldRead` callers are gated by `SVC_WORLD_READ`.
+pub fn rt_current_world_identity(mut b: HostBridge) -> marrow.WorldIdentity needs { sys.SysC } {
+    rt_world_meta_drain_for_read(mut b)
+    if rt_bridge_uses_live_world(b) || b.world_meta_ring_addr != 0u64 || b.world_meta.touched {
+        return rt_world_meta_world_identity(b.world_meta)
+    }
+    marrow.sim_world_identity_locked(b.sim)
+}
+
+/// Drains `marrow.world_meta_ring` if bound and reads the canonical name for `dim` into `out`.
+pub fn rt_current_dimension_name(mut b: HostBridge, dim: i32, mut out: [u8]) -> i64 needs { sys.SysC } {
+    rt_world_meta_drain_for_read(mut b)
+    if rt_bridge_uses_live_world(b) || b.world_meta_ring_addr != 0u64 || b.world_meta.touched {
+        return rt_world_meta_dimension_name(b.world_meta, dim, mut out)
+    }
+    marrow.sim_dimension_name_locked(b.sim, dim, mut out)
+}
+
+/// Drains `marrow.world_meta_ring` if bound and copies sorted known dimension IDs into `out`.
+pub fn rt_current_dimension_list(mut b: HostBridge, mut out: [i32]) -> u32 needs { sys.SysC } {
+    rt_world_meta_drain_for_read(mut b)
+    if rt_bridge_uses_live_world(b) || b.world_meta_ring_addr != 0u64 || b.world_meta.touched {
+        return rt_world_meta_dimension_list(b.world_meta, mut out)
+    }
+    marrow.sim_dimension_list_locked(b.sim, mut out)
+}
+
+priv fn svc_wr_world_identity(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap < marrow.WORLD_IDENTITY_WIRE_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let id: marrow.WorldIdentity = provide { RuntimeWorldRead(bh) } {
+        marrow.WorldRead.world_identity()
+    }
+    let out_buf: [u8; 56] = [0u8; 56]
+    let _ok: bool = marrow.encode_world_identity(mut out_buf, marrow.world_identity_sanitize(id))
+    svc_reply_bytes(out_ptr, out_cap, out_buf)
+}
+
+priv fn svc_wr_dimension_name(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+    let max_u32: u32 = wire.get_u32_le(in_bytes, 4u64)
+    let hard: u64 = marrow.DIMENSION_NAME_MAX_BYTES.to_u64()
+    let rm: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+    let cap: u64 = svc_clamp_resp_cap(rm.to_u32(), 12u64, 1u64, out_cap)
+    let tmp: [u8; 512] = [0u8; 512]
+    let total: i64 = provide { RuntimeWorldRead(bh) } {
+        marrow.WorldRead.dimension_name(dim, mut tmp[0u64..cap])
+    }
+    let want: u64 = if total <= 0i64 { 0u64 } else { let tu: u64 = total.to_u64(); if tu < rm { tu } else { rm } }
+    if out_cap.to_u64() < 12u64 + want { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let copy_n: u64 = if total <= 0i64 { 0u64 } else { let tu: u64 = total.to_u64(); if tu < cap { tu } else { cap } }
+    let hdr: [u8; 12] = [0u8; 12]
+    wire.put_i64_le(mut hdr, 0u64, total)
+    wire.put_u32_le(mut hdr, 8u64, copy_n.to_u32())
+    svc_reply_hdr_payload(out_ptr, out_cap, hdr, tmp[0u64..copy_n])
+}
+
+priv fn svc_wr_dimension_list(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let .Some(max_u32) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let hard: u64 = marrow.DIMENSION_LIST_MAX_DIMS.to_u64()
+    let req_cap: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+    let tmp: [i32; 256] = [0i32; 256]
+    let n_u32: u32 = if req_cap == 0u64 {
+        0u32
+    } else {
+        provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.dimension_list(mut tmp[0u64..req_cap])
+        }
+    }
+    let count: u64 = n_u32.to_u64()
+    let need: u64 = 4u64 + count * 4u64
+    if out_cap.to_u64() < need {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let hdr: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut hdr, 0u64, n_u32)
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    if count > 0u64 {
+        let chunk: [u8; 256] = [0u8; 256]
+        let i: u64 = 0u64
+        while i < count {
+            let rem: u64 = count - i
+            let batch: u64 = if rem < 64u64 { rem } else { 64u64 }
+            let j: u64 = 0u64
+            while j < batch {
+                wire.put_i32_le(mut chunk, j * 4u64, tmp[i + j])
+                j += 1u64
+            }
+            let bytes_n: u64 = batch * 4u64
+            sys.SysC.msys_mem_write(out_ptr + 4u64 + i * 4u64, chunk[0u64..bytes_n])
+            i += batch
+        }
+    }
+    need.to_i32()
 }
 
 /// Returns the mirrored `WorldInfo` for `dim`, or `.None` when absent.

@@ -4859,3 +4859,126 @@ test "issue_351_bmod_block_acks_wire_and_zero_alloc" {
     }
     assert std.sync.Shared.with_mutex<Ba351MockState, u32>(ms, |mut st: Ba351MockState| -> u32 { st.denied }) == 2u32
 }
+
+priv struct Wi368MockState {
+    priv calls: u32
+    priv denied: u32
+    priv mode: u32
+}
+
+priv layer Wi368MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Wi368MockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        if code == abi_vtable.SVC_ERR_DENIED {
+            std.sync.Shared.with_mutex<Wi368MockState, ()>(ms, |mut st: Wi368MockState| {
+                st.denied += 1u32
+            })
+        }
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_WORLD_READ
+        let mode: u32 = std.sync.Shared.with_mutex<Wi368MockState, u32>(ms, |mut st: Wi368MockState| -> u32 {
+            st.calls += 1u32
+            st.mode
+        })
+        if op == OP_WR_WORLD_IDENTITY {
+            assert in_bytes.len() == 0u64 && out_buf.len() == WORLD_IDENTITY_WIRE_BYTES
+            if mode == 1u32 { return 55i32 }
+            let id: WorldIdentity = WorldIdentity {
+                world_id: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+                dim_key_hash: 0xAAAAu64
+                dim_type_hash: 0xBBBBu64
+                world_epoch: 3u64
+                dim_epoch: 5u64
+                dim: 0i32
+                source: WORLD_SOURCE_LOCAL
+                confidence: WORLD_CONFIDENCE_AUTHORITATIVE
+                flags: WORLD_ID_FLAG_HARDCORE
+            }
+            assert encode_world_identity(mut out_buf, id)
+            return 56i32
+        }
+        if op == OP_WR_DIMENSION_NAME {
+            assert in_bytes.len() == 8u64
+            let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+            let max_b: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+            if dim != 0i32 {
+                wire.put_i64_le(mut out_buf, 0u64, -1i64)
+                wire.put_u32_le(mut out_buf, 8u64, 0u32)
+                return 12i32
+            }
+            let name: [u8] = "minecraft:overworld"
+            let cn: u64 = if name.len() < max_b { name.len() } else { max_b }
+            wire.put_i64_le(mut out_buf, 0u64, name.len().to_i64())
+            wire.put_u32_le(mut out_buf, 8u64, cn.to_u32())
+            let i: u64 = 0u64
+            while i < cn {
+                out_buf[12u64 + i] = name[i]
+                i += 1u64
+            }
+            return (12u64 + cn).to_i32()
+        }
+        assert op == OP_WR_DIMENSION_LIST
+        assert in_bytes.len() == 4u64
+        let max_n: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let vals: [i32; 3] = [-1i32, 0i32, 1i32]
+        let n: u64 = if max_n < 3u32 { max_n.to_u64() } else { 3u64 }
+        wire.put_u32_le(mut out_buf, 0u64, n.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            wire.put_i32_le(mut out_buf, 4u64 + i * 4u64, vals[i])
+            i += 1u64
+        }
+        (4u64 + n * 4u64).to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wi368_bmod_zero_alloc_probe(ctx: VtableCallCtx) -> bool needs { VtableInvoker } {
+    provide { WorldRead = BmodWorldReadLayer(ctx) } {
+        let id: WorldIdentity = WorldRead.world_identity()
+        let nb: [u8; 32] = [0u8; 32]
+        let nl: i64 = WorldRead.dimension_name(0i32, mut nb)
+        let db: [i32; 4] = [0i32; 4]
+        let dc: u32 = WorldRead.dimension_list(mut db)
+        id.world_epoch == 3u64 && id.dim_epoch == 5u64 && id.source == WORLD_SOURCE_LOCAL
+            && id.confidence == WORLD_CONFIDENCE_AUTHORITATIVE && id.flags == WORLD_ID_FLAG_HARDCORE
+            && nl == 19i64 && std.bytes.eq(nb[0u64..19u64], "minecraft:overworld")
+            && dc == 3u32 && db[0u64] == -1i32 && db[1u64] == 0i32 && db[2u64] == 1i32
+    }
+}
+
+test "issue_368_bmod_world_identity_wire_and_zero_alloc" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let ms: std.sync.Shared<std.sync.Mutex<Wi368MockState>> = std.sync.Shared.new_mutex<Wi368MockState>(
+        Wi368MockState { calls: 0u32, denied: 0u32, mode: 0u32 }
+    )
+    defer std.sync.Shared.release_mutex<Wi368MockState>(move ms)
+    provide { VtableInvoker = Wi368MockInvoker(ms) } {
+        assert wi368_bmod_zero_alloc_probe(ctx)
+        provide { WorldRead = BmodWorldReadLayer(ctx) } {
+            let e0: [u8; 0] = []
+            assert WorldRead.dimension_name(0i32, mut e0) == 19i64
+            assert WorldRead.dimension_name(99i32, mut e0) == -1i64
+            let short_n: [u8; 5] = [0u8; 5]
+            assert WorldRead.dimension_name(0i32, mut short_n) == 19i64
+            assert std.bytes.eq(short_n, "minec")
+            let d0: [i32; 0] = []
+            assert WorldRead.dimension_list(mut d0) == 0u32
+            // Truncated 55 B reply returns empty.
+            std.sync.Shared.with_mutex<Wi368MockState, ()>(ms, |mut st: Wi368MockState| { st.mode = 1u32 })
+            assert WorldRead.world_identity() == world_identity_empty()
+        }
+        let before: u32 = std.sync.Shared.with_mutex<Wi368MockState, u32>(ms, |mut st: Wi368MockState| -> u32 { st.calls })
+        provide { WorldRead = BmodWorldReadLayer(ctx_no) } {
+            let nb: [u8; 16] = [0u8; 16]
+            let db: [i32; 4] = [0i32; 4]
+            assert WorldRead.world_identity() == world_identity_empty()
+            assert WorldRead.dimension_name(0i32, mut nb) == -1i64
+            assert WorldRead.dimension_list(mut db) == 0u32
+        }
+        let after: u32 = std.sync.Shared.with_mutex<Wi368MockState, u32>(ms, |mut st: Wi368MockState| -> u32 { st.calls })
+        assert before == after
+    }
+    assert std.sync.Shared.with_mutex<Wi368MockState, u32>(ms, |mut st: Wi368MockState| -> u32 { st.denied }) == 3u32
+}

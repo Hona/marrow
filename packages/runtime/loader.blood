@@ -6162,6 +6162,12 @@ priv fn svc_dispatch_world_read(
         let out_buf: [u8; 8] = [0u8; 8]
         let _ok: bool = marrow.encode_block_acks(mut out_buf, sent, confirmed)
         svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_WR_WORLD_IDENTITY {
+        svc_wr_world_identity(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_DIMENSION_NAME {
+        svc_wr_dimension_name(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_DIMENSION_LIST {
+        svc_wr_dimension_list(bh, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

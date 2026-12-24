@@ -375,7 +375,8 @@ public final class McntDefs {
     public static final List<String> DEFAULT_CHANNELS = List.of(
         CHANNEL_MARROW_RAW,
         ContainerTransfer.CHANNEL,
-        VersionPolicy.HANDSHAKE_CHANNEL
+        VersionPolicy.HANDSHAKE_CHANNEL,
+        WorldIdentity.CHANNEL
     );
 
     private static final ConcurrentHashMap<Integer, ItemDef88> ITEM_DEFS = new ConcurrentHashMap<>();

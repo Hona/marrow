@@ -1599,10 +1599,166 @@ pub shareable service WorldRead {
     /// to a new `ClientLevel` (join, dimension change, or cross-dimension respawn; same-dimension
     /// respawn reuses the same `ClientLevel` and keeps its sequence).
     fn block_acks() -> (u32, u32)
+    /// Returns the active world and dimension identity (`WorldIdentity`, 56 B wire).
+    ///
+    /// Available on both `.Client` and `.Server` hooks (`SdkSide.Common`). Returns
+    /// `world_identity_empty()` (all-zero `world_id`, `WORLD_SOURCE_NONE`,
+    /// `WORLD_CONFIDENCE_UNKNOWN`, epochs `0`) when disconnected. Never exposes a world's raw
+    /// generation seed.
+    ///
+    /// Local, integrated, and dedicated worlds persist a random UUIDv4 in
+    /// `<worldDir>/.marrow/world_id` with copy-vs-rename detection. Remote and LAN Marrow servers
+    /// send an optional 24-byte `marrow:world_id` (`MWI1`) S2C frame that the client
+    /// domain-separates with BLAKE3 (`"marrow-remote-world-v1"`) and the server key, bumping
+    /// `world_epoch` and upgrading `confidence` to `WORLD_CONFIDENCE_AUTHORITATIVE`. Remote and
+    /// LAN vanilla servers start with a BLAKE3 (`"marrow-vanilla-world-v1"`) heuristic ID and
+    /// `WORLD_ID_FLAG_HANDSHAKE_PENDING` set for up to `WORLD_ID_HANDSHAKE_TIMEOUT_TICKS` (40)
+    /// client ticks.
+    fn world_identity() -> WorldIdentity
+    /// Copies up to `out.len()` UTF-8 bytes of the canonical identifier for numeric dimension `dim`
+    /// (for example `"minecraft:overworld"`) into `out` and returns the full byte length (up to
+    /// `DIMENSION_NAME_MAX_BYTES`), or `-1` when `dim` is unknown or disconnected.
+    ///
+    /// Pass an empty `out` to query the required byte length. When `out` is shorter than the
+    /// returned length, `out` receives the leading `out.len()` bytes (matching `block_state_name`
+    /// and `entity_custom_name`); raw vtable callers with an undersized response buffer receive
+    /// `SVC_ERR_TOO_SMALL` (`-4`).
+    fn dimension_name(dim: i32, mut out: [u8]) -> i64
+    /// Copies up to `out.len()` known numeric dimension IDs into `out` in ascending sorted `i32`
+    /// order and returns the count written (`0` when disconnected, none are known, or `out` is
+    /// empty). At most `DIMENSION_LIST_MAX_DIMS` (`256`) dimensions are retained.
+    fn dimension_list(mut out: [i32]) -> u32
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).
 pub const BLOCK_ACKS_WIRE_BYTES: u64 = 8u64
+
+/// Byte length of `WorldIdentity.world_id`.
+pub const WORLD_ID_BYTES: u64 = 16u64
+/// Fixed wire size in bytes of a `WorldIdentity` record (little-endian multi-byte fields).
+pub const WORLD_IDENTITY_WIRE_BYTES: u64 = 56u64
+/// `WorldIdentity.source`: disconnected or no active world.
+pub const WORLD_SOURCE_NONE: u8 = 0u8
+/// `WorldIdentity.source`: local singleplayer, integrated server, or dedicated server.
+pub const WORLD_SOURCE_LOCAL: u8 = 1u8
+/// `WorldIdentity.source`: remote server verified via `marrow:world_id` (`MWI1`).
+pub const WORLD_SOURCE_REMOTE_MARROW: u8 = 2u8
+/// `WorldIdentity.source`: remote server without `MWI1` (or awaiting handshake).
+pub const WORLD_SOURCE_REMOTE_VANILLA: u8 = 3u8
+/// `WorldIdentity.source`: LAN server verified via `marrow:world_id` (`MWI1`).
+pub const WORLD_SOURCE_LAN_MARROW: u8 = 4u8
+/// `WorldIdentity.source`: LAN server without `MWI1` (or awaiting handshake).
+pub const WORLD_SOURCE_LAN_VANILLA: u8 = 5u8
+/// `WorldIdentity.source`: Minecraft Realm.
+pub const WORLD_SOURCE_REALM: u8 = 6u8
+/// Total number of defined `WORLD_SOURCE_*` values (`0..=6`).
+pub const WORLD_SOURCE_COUNT: u8 = 7u8
+/// `WorldIdentity.confidence`: disconnected or unknown.
+pub const WORLD_CONFIDENCE_UNKNOWN: u8 = 0u8
+/// `WorldIdentity.confidence`: derived heuristically from login metadata without `MWI1`.
+pub const WORLD_CONFIDENCE_HEURISTIC: u8 = 1u8
+/// `WorldIdentity.confidence`: backed by a persisted local UUIDv4 or server `MWI1`.
+pub const WORLD_CONFIDENCE_AUTHORITATIVE: u8 = 2u8
+/// Total number of defined `WORLD_CONFIDENCE_*` values (`0..=2`).
+pub const WORLD_CONFIDENCE_COUNT: u8 = 3u8
+/// `WorldIdentity.flags` bit 0: waiting up to `WORLD_ID_HANDSHAKE_TIMEOUT_TICKS` for `MWI1`.
+pub const WORLD_ID_FLAG_HANDSHAKE_PENDING: u16 = 1u16
+/// `WorldIdentity.flags` bit 1: active dimension is a flat world.
+pub const WORLD_ID_FLAG_IS_FLAT: u16 = 2u16
+/// `WorldIdentity.flags` bit 2: active world is in hardcore mode.
+pub const WORLD_ID_FLAG_HARDCORE: u16 = 4u16
+/// Bitmask of all defined `WORLD_ID_FLAG_*` bits.
+pub const WORLD_ID_FLAG_MASK: u16 = 7u16
+/// Maximum UTF-8 byte length of a canonical dimension name returned by `WorldRead.dimension_name`.
+pub const DIMENSION_NAME_MAX_BYTES: u32 = 512u32
+/// Maximum number of distinct dimensions retained for `WorldRead.dimension_list`.
+pub const DIMENSION_LIST_MAX_DIMS: u32 = 256u32
+/// Client ticks after a remote or LAN login before `WORLD_ID_FLAG_HANDSHAKE_PENDING` clears.
+pub const WORLD_ID_HANDSHAKE_TIMEOUT_TICKS: u32 = 40u32
+
+/// Stable, seed-free snapshot identifying the active world and dimension (`56` bytes on the wire).
+@derive(Copy, Eq)
+pub struct WorldIdentity {
+    /// 16-byte world identifier (all `0` when disconnected; RFC 4122 UUIDv4 bytes for local worlds,
+    /// or domain-separated BLAKE3-256 prefix for remote/LAN/Realm worlds).
+    pub world_id: [u8; 16]
+    /// `xxh64(canonical_dim_id, 0)` for the active dimension (`0` when disconnected).
+    pub dim_key_hash: u64
+    /// `xxh64(canonical_dim_type_id, 0)` for the active dimension type (`0` when unknown).
+    pub dim_type_hash: u64
+    /// Monotonic counter bumped on login, world swap, and `MWI1` upgrade (`0` when disconnected).
+    pub world_epoch: u64
+    /// Monotonic counter bumped on every dimension or `ClientLevel` swap (`0` when disconnected).
+    pub dim_epoch: u64
+    /// Compact numeric ID of the active dimension (`0` overworld, `-1` nether, `1` end; custom
+    /// dimensions use `hashCode()` with `^ 0x4000_0000` on `-1`/`0`/`1` collisions).
+    pub dim: i32
+    /// Connection/origin kind (`WORLD_SOURCE_*`).
+    pub source: u8
+    /// Reliability of `world_id` (`WORLD_CONFIDENCE_*`).
+    pub confidence: u8
+    /// Bitmask of `WORLD_ID_FLAG_*` flags.
+    pub flags: u16
+}
+
+/// Returns a zeroed, disconnected `WorldIdentity`.
+@budget(max_heap_allocs: 0)
+pub fn world_identity_empty() -> WorldIdentity {
+    WorldIdentity {
+        world_id: [0u8; 16]
+        dim_key_hash: 0u64
+        dim_type_hash: 0u64
+        world_epoch: 0u64
+        dim_epoch: 0u64
+        dim: 0i32
+        source: WORLD_SOURCE_NONE
+        confidence: WORLD_CONFIDENCE_UNKNOWN
+        flags: 0u16
+    }
+}
+
+/// Returns `true` when `source` is a defined `WORLD_SOURCE_*` constant (`0..=6`).
+@budget(max_heap_allocs: 0)
+pub fn world_source_valid(source: u8) -> bool {
+    source < WORLD_SOURCE_COUNT
+}
+
+/// Returns `true` when `confidence` is a defined `WORLD_CONFIDENCE_*` constant (`0..=2`).
+@budget(max_heap_allocs: 0)
+pub fn world_confidence_valid(confidence: u8) -> bool {
+    confidence < WORLD_CONFIDENCE_COUNT
+}
+
+/// Returns `true` when `id` has a non-`WORLD_SOURCE_NONE` source and a non-zero `world_id`.
+@budget(max_heap_allocs: 0)
+pub fn world_identity_is_connected(id: WorldIdentity) -> bool {
+    if id.source == WORLD_SOURCE_NONE {
+        return false
+    }
+    let acc: u8 = 0u8
+    let i: u64 = 0u64
+    while i < WORLD_ID_BYTES {
+        acc = acc | id.world_id[i]
+        i += 1u64
+    }
+    acc != 0u8
+}
+
+/// Sanitizes out-of-range `source`, `confidence`, and reserved `flags` bits on `id`.
+@budget(max_heap_allocs: 0)
+pub fn world_identity_sanitize(id: WorldIdentity) -> WorldIdentity {
+    WorldIdentity {
+        world_id: id.world_id
+        dim_key_hash: id.dim_key_hash
+        dim_type_hash: id.dim_type_hash
+        world_epoch: id.world_epoch
+        dim_epoch: id.dim_epoch
+        dim: id.dim
+        source: if world_source_valid(id.source) { id.source } else { WORLD_SOURCE_NONE }
+        confidence: if world_confidence_valid(id.confidence) { id.confidence } else { WORLD_CONFIDENCE_UNKNOWN }
+        flags: id.flags & WORLD_ID_FLAG_MASK
+    }
+}
 
 /// `WorldRead.raycast_shapes` flag selecting collision boxes (`ClipContext.Block.COLLIDER`, default `0`).
 pub const RAYCAST_COLLISION: u32 = 0u32

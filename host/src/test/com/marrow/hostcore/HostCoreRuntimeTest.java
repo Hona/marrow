@@ -75,6 +75,7 @@ public final class HostCoreRuntimeTest {
             testIssue306RegistryIdsCodecAndRegions(tmp);
             testIssue314WorldMetaAndServerAddress(tmp);
             testIssue351BlockAcksCodecTrackerAndGating(tmp);
+            testIssue368WorldIdentityCodecPersistenceAndSpoofBlock(tmp);
             testIssue336ClientCommandHookAndIsolation(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
@@ -6222,6 +6223,342 @@ public final class HostCoreRuntimeTest {
                 rt.shutdown();
             }
         }
+    }
+
+    private static void testIssue368WorldIdentityCodecPersistenceAndSpoofBlock(Path tmp) throws Exception {
+        // 1. ABI invariant, MWM1 ops 8..10, and dimensionId collision guard.
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i368: ABI_SCHEMA_HASH preserved");
+        checkEq(8, WorldMetaCodec.OP_WORLD_IDENTITY_SET, "i368: OP_WORLD_IDENTITY_SET == 8");
+        checkEq(9, WorldMetaCodec.OP_DIM_NAME_SET, "i368: OP_DIM_NAME_SET == 9");
+        checkEq(10, WorldMetaCodec.OP_DIM_NAME_CLEAR, "i368: OP_DIM_NAME_CLEAR == 10");
+        checkEq(56, WorldMetaCodec.WORLD_IDENTITY_WIRE_BYTES, "i368: WorldIdentity wire 56 B");
+        checkEq(64, WorldMetaCodec.WORLD_IDENTITY_SET_BYTES, "i368: OP_WORLD_IDENTITY_SET 64 B");
+        checkEq(4136, WorldMetaCodec.MAX_RECORD_BYTES, "i368: MAX_RECORD_BYTES unchanged");
+        check(McntDefs.DEFAULT_CHANNELS.contains(WorldIdentity.CHANNEL), "i368: marrow:world_id in DEFAULT_CHANNELS");
+        checkEq(24, VersionPolicy.HANDSHAKE_BYTES, "i368: MHS1 remains strictly 24 B");
+
+        checkEq(0, WorldIdentity.dimensionIdForKey("minecraft:overworld"), "i368: overworld == 0");
+        checkEq(-1, WorldIdentity.dimensionIdForKey("minecraft:the_nether"), "i368: nether == -1");
+        checkEq(1, WorldIdentity.dimensionIdForKey("minecraft:the_end"), "i368: end == 1");
+        checkEq(-1 ^ 0x4000_0000, WorldIdentity.guardCustomDimensionId(-1), "i368: guard -1");
+        checkEq(0x4000_0000, WorldIdentity.guardCustomDimensionId(0), "i368: guard 0");
+        checkEq(0x4000_0001, WorldIdentity.guardCustomDimensionId(1), "i368: guard 1");
+        checkEq(42, WorldIdentity.guardCustomDimensionId(42), "i368: guard passthrough");
+        // "polygenelubricants".hashCode() == Integer.MIN_VALUE; verify non-colliding custom IDs stay exact,
+        // and verify a real String whose hashCode() == 0 ("ARcZGUv" or computed) gets XOR-guarded.
+        String zeroHashStr = findStringWithHash(0);
+        checkEq(0, zeroHashStr.hashCode(), "i368: zeroHashStr.hashCode() == 0");
+        checkEq(0x4000_0000, WorldIdentity.dimensionIdForKey(zeroHashStr), "i368: custom hash 0 guarded");
+        String oneHashStr = findStringWithHash(1);
+        checkEq(0x4000_0001, WorldIdentity.dimensionIdForKey(oneHashStr), "i368: custom hash 1 guarded");
+        String negOneHashStr = findStringWithHash(-1);
+        checkEq(-1 ^ 0x4000_0000, WorldIdentity.dimensionIdForKey(negOneHashStr), "i368: custom hash -1 guarded");
+        checkEq("mymod:aether".hashCode(), WorldIdentity.dimensionIdForKey("mymod:aether"), "i368: custom dim hash");
+
+        // 2. MWM1 encodeWorldIdentitySet, encodeDimNameSet, encodeDimNameClear + bounds/validation.
+        byte[] sampleId = new byte[16];
+        for (int i = 0; i < 16; i++) sampleId[i] = (byte) (0xA0 + i);
+        byte[] rec = new byte[600];
+        checkEq(0, WorldMetaCodec.encodeWorldIdentitySet(null, 0, sampleId, 1L, 2L, 3L, 4L, 0, 1, 2, 0), "i368: null dst");
+        checkEq(0, WorldMetaCodec.encodeWorldIdentitySet(new byte[63], 0, sampleId, 1L, 2L, 3L, 4L, 0, 1, 2, 0), "i368: short dst");
+        checkEq(0, WorldMetaCodec.encodeWorldIdentitySet(rec, 0, new byte[15], 1L, 2L, 3L, 4L, 0, 1, 2, 0), "i368: short id");
+        checkEq(0, WorldMetaCodec.encodeWorldIdentitySet(rec, 0, sampleId, 1L, 2L, 3L, 4L, 0, 7, 2, 0), "i368: bad source");
+        checkEq(0, WorldMetaCodec.encodeWorldIdentitySet(rec, 0, sampleId, 1L, 2L, 3L, 4L, 0, 1, 3, 0), "i368: bad conf");
+        checkEq(0, WorldMetaCodec.encodeWorldIdentitySet(rec, 0, sampleId, 1L, 2L, 3L, 4L, 0, 1, 2, 8), "i368: bad flags");
+        long dkh = Xxh64.hash("minecraft:the_nether");
+        long dth = Xxh64.hash("minecraft:the_nether");
+        checkEq(64, WorldMetaCodec.encodeWorldIdentitySet(rec, 4, sampleId, dkh, dth, 11L, 22L, -1,
+            WorldIdentity.SOURCE_REMOTE_MARROW, WorldIdentity.CONFIDENCE_AUTHORITATIVE,
+            WorldIdentity.FLAG_IS_FLAT | WorldIdentity.FLAG_HARDCORE), "i368: encode 64 B at off 4");
+        checkEq(WorldMetaCodec.MWM1_MAGIC, Xxh64.le32(rec, 4), "i368: MWM1 magic");
+        checkEq(WorldMetaCodec.OP_WORLD_IDENTITY_SET, Xxh64.le32(rec, 8), "i368: op 8");
+        check(Arrays.equals(sampleId, Arrays.copyOfRange(rec, 12, 28)), "i368: world_id bytes");
+        checkEq(dkh, Xxh64.le64(rec, 28), "i368: dim_key_hash");
+        checkEq(dth, Xxh64.le64(rec, 36), "i368: dim_type_hash");
+        checkEq(11L, Xxh64.le64(rec, 44), "i368: world_epoch");
+        checkEq(22L, Xxh64.le64(rec, 52), "i368: dim_epoch");
+        checkEq(-1, Xxh64.le32(rec, 60), "i368: dim");
+        checkEq(WorldIdentity.SOURCE_REMOTE_MARROW, rec[64] & 0xFF, "i368: source");
+        checkEq(WorldIdentity.CONFIDENCE_AUTHORITATIVE, rec[65] & 0xFF, "i368: confidence");
+        checkEq(WorldIdentity.FLAG_IS_FLAT | WorldIdentity.FLAG_HARDCORE,
+            (rec[66] & 0xFF) | ((rec[67] & 0xFF) << 8), "i368: flags");
+
+        checkEq(0, WorldMetaCodec.encodeDimNameSet(rec, 0, 0, ""), "i368: empty dim name rejected");
+        checkEq(0, WorldMetaCodec.encodeDimNameSet(rec, 0, 0, "bad\nname"), "i368: ctrl dim name rejected");
+        checkEq(0, WorldMetaCodec.encodeDimNameSet(rec, 0, 0, "a".repeat(513)), "i368: >512 dim name rejected");
+        int dnLen = WorldMetaCodec.encodeDimNameSet(rec, 0, -1, "minecraft:the_nether");
+        checkEq(16 + "minecraft:the_nether".length(), dnLen, "i368: dim name len");
+        checkEq(WorldMetaCodec.OP_DIM_NAME_SET, Xxh64.le32(rec, 4), "i368: op 9");
+        checkEq(-1, Xxh64.le32(rec, 8), "i368: dim name dim");
+        checkEq("minecraft:the_nether".length(), Xxh64.le32(rec, 12), "i368: dim name u32 len");
+        checkEq(8, WorldMetaCodec.encodeDimNameClear(rec, 0), "i368: dim name clear len");
+        checkEq(WorldMetaCodec.OP_DIM_NAME_CLEAR, Xxh64.le32(rec, 4), "i368: op 10");
+
+        // 3. MWI1 encode/decode and strict validation.
+        java.util.UUID u1 = java.util.UUID.fromString("12345678-9abc-4def-8123-456789abcdef");
+        java.util.UUID u2 = java.util.UUID.fromString("fedcba98-7654-4321-8fed-cba987654321");
+        check(WorldIdentity.encodeMwi1(null, 0) == null, "i368: MWI1 null rejected");
+        check(WorldIdentity.encodeMwi1(new java.util.UUID(0L, 0L), 0) == null, "i368: MWI1 nil rejected");
+        check(WorldIdentity.encodeMwi1(u1, 1) == null, "i368: MWI1 nonzero flags rejected");
+        byte[] mwi = WorldIdentity.encodeMwi1(u1, 0);
+        checkEq(24, mwi.length, "i368: MWI1 24 B");
+        checkEq(0x3149_574D, Xxh64.le32(mwi, 0), "i368: MWI1 magic");
+        WorldIdentity.Mwi1Frame dec = WorldIdentity.decodeMwi1(mwi);
+        check(dec != null && dec.version() == 1 && dec.flags() == 0 && u1.equals(dec.uuid()), "i368: MWI1 roundtrip");
+        check(WorldIdentity.decodeMwi1(Arrays.copyOf(mwi, 23)) == null, "i368: MWI1 short rejected");
+        check(WorldIdentity.decodeMwi1(Arrays.copyOf(mwi, 25)) == null, "i368: MWI1 long rejected");
+        byte[] badVer = mwi.clone(); badVer[4] = 2;
+        check(WorldIdentity.decodeMwi1(badVer) == null, "i368: MWI1 bad ver rejected");
+        byte[] badFlags = mwi.clone(); badFlags[6] = 1;
+        check(WorldIdentity.decodeMwi1(badFlags) == null, "i368: MWI1 bad flags rejected");
+        byte[] badMagic = mwi.clone(); badMagic[0] ^= 1;
+        check(WorldIdentity.decodeMwi1(badMagic) == null, "i368: MWI1 bad magic rejected");
+        byte[] nilFrame = mwi.clone(); Arrays.fill(nilFrame, 8, 24, (byte) 0);
+        check(WorldIdentity.decodeMwi1(nilFrame) == null, "i368: MWI1 nil decode rejected");
+
+        // 4. Domain-separated BLAKE3 derivation (no spoofing, proxy backends distinct, vanilla order-independent).
+        String keyA = HostCoreRuntime.remoteServerDirKey("play.alpha.example:25565", "Alpha", false, false);
+        String keyB = HostCoreRuntime.remoteServerDirKey("play.beta.example:25565", "Beta", false, false);
+        byte[] rawLocal = WorldIdentity.uuidToBytes(u1);
+        byte[] remA1 = WorldIdentity.deriveRemoteMarrowId(keyA, u1);
+        byte[] remB1 = WorldIdentity.deriveRemoteMarrowId(keyB, u1);
+        byte[] remA2 = WorldIdentity.deriveRemoteMarrowId(keyA, u2);
+        check(!Arrays.equals(rawLocal, remA1), "i368: remote cannot spoof local UUID");
+        check(!Arrays.equals(remA1, remB1), "i368: server B cannot spoof server A with same UUID");
+        check(!Arrays.equals(remA1, remA2), "i368: proxy backend / reset behind same address differs");
+        check(Arrays.equals(remA1, WorldIdentity.deriveRemoteMarrowId(keyA, u1)), "i368: remote derivation deterministic");
+
+        byte[] van1 = WorldIdentity.deriveRemoteVanillaId(
+            keyA, List.of("minecraft:the_end", "minecraft:overworld", "minecraft:the_nether"), false, false, 63);
+        byte[] van1Reordered = WorldIdentity.deriveRemoteVanillaId(
+            keyA, List.of("minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"), false, false, 63);
+        byte[] vanHc = WorldIdentity.deriveRemoteVanillaId(
+            keyA, List.of("minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"), true, false, 63);
+        byte[] vanFlat = WorldIdentity.deriveRemoteVanillaId(
+            keyA, List.of("minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"), false, true, 63);
+        byte[] vanSea = WorldIdentity.deriveRemoteVanillaId(
+            keyA, List.of("minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"), false, false, -60);
+        byte[] vanB = WorldIdentity.deriveRemoteVanillaId(
+            keyB, List.of("minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"), false, false, 63);
+        check(Arrays.equals(van1, van1Reordered), "i368: vanilla derivation sorts levels");
+        check(!Arrays.equals(van1, vanHc), "i368: vanilla differs on hardcore");
+        check(!Arrays.equals(van1, vanFlat), "i368: vanilla differs on isFlat");
+        check(!Arrays.equals(van1, vanSea), "i368: vanilla differs on seaLevel");
+        check(!Arrays.equals(van1, vanB), "i368: vanilla differs on server key");
+        check(!Arrays.equals(van1, remA1), "i368: vanilla vs marrow domain separated");
+
+        // 5. Local .marrow/world_id persistence: trailing '.', copy vs rename, path traversal, non-regular file.
+        Path saves = tmp.resolve("i368-saves");
+        Path orig = saves.resolve("Alpha");
+        Files.createDirectories(orig);
+        // Simulate Minecraft's LevelResource.ROOT returning "<dir>/.".
+        java.util.UUID origId = WorldIdentity.loadOrCreateLocalId(orig.resolve("."), null);
+        checkEq(4, origId.version(), "i368: minted UUIDv4");
+        check(origId.equals(WorldIdentity.loadOrCreateLocalId(orig, null)), "i368: reopen keeps UUID");
+        String persisted = Files.readString(orig.resolve(".marrow").resolve("world_id"), StandardCharsets.UTF_8);
+        check(persisted.contains("last_folder=Alpha\n"), "i368: last_folder normalized without dot");
+
+        // Copy Alpha -> AlphaCopy while Alpha still exists with same UUID => mints fresh UUID!
+        Path copy = saves.resolve("AlphaCopy");
+        Files.createDirectories(copy.resolve(".marrow"));
+        Files.copy(orig.resolve(".marrow").resolve("world_id"), copy.resolve(".marrow").resolve("world_id"));
+        java.util.UUID copyId = WorldIdentity.loadOrCreateLocalId(copy, null);
+        check(!copyId.equals(origId), "i368: copied world mints new UUID");
+        check(origId.equals(WorldIdentity.loadOrCreateLocalId(orig, null)), "i368: original keeps UUID after copy");
+        check(copyId.equals(WorldIdentity.loadOrCreateLocalId(copy, null)), "i368: copy keeps its new UUID on reopen");
+
+        // Rename Alpha -> AlphaRenamed (sibling Alpha gone) => keeps UUID and updates last_folder!
+        Path renamed = saves.resolve("AlphaRenamed");
+        Files.move(orig, renamed);
+        java.util.UUID renamedId = WorldIdentity.loadOrCreateLocalId(renamed, null);
+        check(renamedId.equals(origId), "i368: renamed world keeps UUID");
+        String renamedText = Files.readString(renamed.resolve(".marrow").resolve("world_id"), StandardCharsets.UTF_8);
+        check(renamedText.contains("last_folder=AlphaRenamed\n"), "i368: rename updates last_folder");
+
+        // Copy into a folder whose last_folder tries path traversal ("../AlphaRenamed") => ignored, not traversed.
+        Path trav = saves.resolve("Trav");
+        Files.createDirectories(trav.resolve(".marrow"));
+        Files.writeString(trav.resolve(".marrow").resolve("world_id"),
+            "version=1\nuuid=" + origId + "\nlast_folder=../AlphaRenamed\n", StandardCharsets.UTF_8);
+        check(origId.equals(WorldIdentity.loadOrCreateLocalId(trav, null)), "i368: traversal last_folder ignored");
+        check(!WorldIdentity.isSafeSingleFolderName(".."), "i368: .. rejected");
+        check(!WorldIdentity.isSafeSingleFolderName("a/b"), "i368: slash rejected");
+        check(!WorldIdentity.isSafeSingleFolderName("a\\b"), "i368: backslash rejected");
+        check(!WorldIdentity.isSafeSingleFolderName("C:foo"), "i368: colon rejected");
+
+        // Non-regular world_id (directory) is refused without crashing or deleting it.
+        Path dirTrap = saves.resolve("DirTrap");
+        Files.createDirectories(dirTrap.resolve(".marrow").resolve("world_id"));
+        java.util.UUID trapId = WorldIdentity.loadOrCreateLocalId(dirTrap, null);
+        check(trapId != null && Files.isDirectory(dirTrap.resolve(".marrow").resolve("world_id")),
+            "i368: non-regular world_id left untouched");
+
+        // 6. Tracker lifecycle: HANDSHAKE_PENDING 40-tick timeout, MWI1 upgrade, respawn, singleplayer, monotonic epochs.
+        WorldIdentity.Tracker tr = new WorldIdentity.Tracker();
+        check(!tr.snapshot().isConnected(), "i368: initially disconnected");
+        Object lis1 = new Object();
+        Object lvl1 = new Object();
+        Object lvl2 = new Object();
+        WorldIdentity.Snapshot s1 = tr.onRemoteClientLogin(
+            lis1, lvl1, keyA, false, false,
+            "minecraft:overworld", "minecraft:overworld",
+            List.of("minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"),
+            false, false, 63);
+        checkEq(WorldIdentity.SOURCE_REMOTE_VANILLA, s1.source(), "i368: remote vanilla before MWI1");
+        checkEq(WorldIdentity.CONFIDENCE_HEURISTIC, s1.confidence(), "i368: heuristic before MWI1");
+        checkEq(WorldIdentity.FLAG_HANDSHAKE_PENDING, s1.flags(), "i368: HANDSHAKE_PENDING set");
+        checkEq(1L, s1.worldEpoch(), "i368: world_epoch 1");
+        checkEq(1L, s1.dimEpoch(), "i368: dim_epoch 1");
+        for (int t = 1; t < WorldIdentity.HANDSHAKE_TIMEOUT_TICKS; t++) {
+            check(!tr.tickClientHandshake(), "i368: still pending at tick " + t);
+            check((tr.snapshot().flags() & WorldIdentity.FLAG_HANDSHAKE_PENDING) != 0, "i368: flag set at tick " + t);
+        }
+        check(tr.tickClientHandshake(), "i368: expires at tick 40");
+        WorldIdentity.Snapshot s1Timeout = tr.snapshot();
+        checkEq(0, s1Timeout.flags() & WorldIdentity.FLAG_HANDSHAKE_PENDING, "i368: flag cleared at tick 40");
+        checkEq(WorldIdentity.CONFIDENCE_HEURISTIC, s1Timeout.confidence(), "i368: still heuristic after timeout");
+        checkEq(1L, s1Timeout.worldEpoch(), "i368: timeout does not bump world_epoch");
+        check(!tr.tickClientHandshake(), "i368: tick 41 is no-op");
+
+        // Same-dim same-level respawn does not bump dim_epoch; cross-dim / new ClientLevel does.
+        check(!tr.onClientRespawn(lvl1, "minecraft:overworld", "minecraft:overworld", false), "i368: same-level respawn noop");
+        check(tr.onClientRespawn(lvl2, "minecraft:the_nether", "minecraft:the_nether", false), "i368: cross-dim respawn");
+        checkEq(-1, tr.snapshot().dim(), "i368: respawn dim -1");
+        checkEq(2L, tr.snapshot().dimEpoch(), "i368: dim_epoch bumped to 2");
+        checkEq(1L, tr.snapshot().worldEpoch(), "i368: world_epoch unchanged on respawn");
+
+        // LAN login + MWI1 upgrade (before timeout) + duplicate ignore + proxy backend swap.
+        Object lis2 = new Object();
+        WorldIdentity.Snapshot s2 = tr.onRemoteClientLogin(
+            lis2, new Object(), keyA, true, false,
+            "minecraft:overworld", "minecraft:overworld",
+            List.of("minecraft:overworld"), true, true, 0);
+        checkEq(WorldIdentity.SOURCE_LAN_VANILLA, s2.source(), "i368: LAN vanilla");
+        checkEq(2L, s2.worldEpoch(), "i368: world_epoch 2");
+        checkEq(WorldIdentity.FLAG_HANDSHAKE_PENDING | WorldIdentity.FLAG_IS_FLAT | WorldIdentity.FLAG_HARDCORE,
+            s2.flags(), "i368: LAN flags");
+        check(!tr.onClientMwi1(lis2, badVer), "i368: malformed MWI1 ignored");
+        check(tr.onClientMwi1(lis2, WorldIdentity.encodeMwi1(u1, 0)), "i368: MWI1 upgrades");
+        WorldIdentity.Snapshot s2Up = tr.snapshot();
+        checkEq(WorldIdentity.SOURCE_LAN_MARROW, s2Up.source(), "i368: upgraded to LAN_MARROW");
+        checkEq(WorldIdentity.CONFIDENCE_AUTHORITATIVE, s2Up.confidence(), "i368: upgraded to AUTHORITATIVE");
+        checkEq(WorldIdentity.FLAG_IS_FLAT | WorldIdentity.FLAG_HARDCORE, s2Up.flags(), "i368: pending cleared, other flags kept");
+        checkEq(3L, s2Up.worldEpoch(), "i368: MWI1 bumped world_epoch to 3");
+        check(Arrays.equals(remA1, s2Up.worldId()), "i368: MWI1 domain-separated ID");
+        check(!tr.onClientMwi1(lis2, WorldIdentity.encodeMwi1(u1, 0)), "i368: duplicate MWI1 ignored");
+        checkEq(3L, tr.snapshot().worldEpoch(), "i368: duplicate does not bump epoch");
+        check(tr.onClientMwi1(lis2, WorldIdentity.encodeMwi1(u2, 0)), "i368: proxy swap MWI1 applied");
+        checkEq(4L, tr.snapshot().worldEpoch(), "i368: proxy swap bumped world_epoch to 4");
+        check(Arrays.equals(remA2, tr.snapshot().worldId()), "i368: proxy swap new ID");
+
+        // Early MWI1 arriving before handleLogin for a new listener is buffered and applied on login.
+        Object lis3 = new Object();
+        check(!tr.onClientMwi1(lis3, WorldIdentity.encodeMwi1(u1, 0)), "i368: early MWI1 buffered");
+        WorldIdentity.Snapshot s3 = tr.onRemoteClientLogin(
+            lis3, new Object(), keyB, false, false,
+            "minecraft:overworld", "minecraft:overworld", List.of("minecraft:overworld"), false, false, 63);
+        checkEq(WorldIdentity.SOURCE_REMOTE_MARROW, s3.source(), "i368: buffered MWI1 -> REMOTE_MARROW");
+        checkEq(WorldIdentity.CONFIDENCE_AUTHORITATIVE, s3.confidence(), "i368: buffered MWI1 -> AUTHORITATIVE");
+        checkEq(0, s3.flags(), "i368: buffered MWI1 has no pending flag");
+        check(Arrays.equals(remB1, s3.worldId()), "i368: buffered MWI1 uses keyB");
+
+        // Local server + integrated client login does not double-bump world_epoch, and ignores MWI1.
+        tr.clear();
+        check(!tr.snapshot().isConnected(), "i368: cleared");
+        WorldIdentity.Snapshot sl = tr.onLocalServerLoad(
+            u1, "minecraft:overworld", "minecraft:overworld",
+            List.of("minecraft:overworld", "minecraft:the_nether"), false, false);
+        checkEq(WorldIdentity.SOURCE_LOCAL, sl.source(), "i368: local source");
+        check(sl.worldEpoch() > s3.worldEpoch(), "i368: epoch monotonic across disconnect");
+        WorldIdentity.Snapshot slc = tr.onLocalClientLogin(
+            new Object(), new Object(), null, "minecraft:the_nether", "minecraft:the_nether",
+            List.of("minecraft:overworld", "minecraft:the_nether"), false, false);
+        checkEq(sl.worldEpoch(), slc.worldEpoch(), "i368: integrated login keeps world_epoch");
+        checkEq(sl.dimEpoch() + 1L, slc.dimEpoch(), "i368: integrated login in nether bumps dim_epoch");
+        check(!tr.onClientMwi1(new Object(), WorldIdentity.encodeMwi1(u2, 0)), "i368: local ignores MWI1");
+
+        // 7. HostCoreRuntime: publishWorldIdentityRecord (works without CAP_WORLD_READ, rejects other ops),
+        //    auto-republish after clearWorldMetaMirror, and marrow:world_id spoof blocking.
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("i368-rt"), HostAbi.MC_26_4_1, true, false, false);
+        try {
+            rt.init(1L);
+            // Spoof prevention on reserved channel marrow:world_id.
+            check(!rt.registerNetChannel(WorldIdentity.CHANNEL), "i368: registerNetChannel blocks marrow:world_id");
+            check(!rt.isNetChannelAllowed(WorldIdentity.CHANNEL), "i368: isNetChannelAllowed blocks marrow:world_id");
+            check(!rt.sendNetS2c(0L, WorldIdentity.CHANNEL, mwi), "i368: sendNetS2c blocks marrow:world_id");
+            check(!rt.decodeAndEnqueueRemotePayload(true, 0L, WorldIdentity.CHANNEL, mwi),
+                "i368: direct S2C marrow:world_id blocked from PacketArena");
+            check(!rt.decodeAndEnqueueRemotePayload(false, 1L, WorldIdentity.CHANNEL, mwi),
+                "i368: direct C2S marrow:world_id blocked from PacketArena");
+            byte[] rawSpoof = HostCoreRuntime.encodeMarrowRawFrame(WorldIdentity.CHANNEL_HASH, 0, mwi);
+            check(!rt.decodeAndEnqueueRemotePayload(true, 0L, HostCoreRuntime.CHANNEL_MARROW_RAW, rawSpoof),
+                "i368: marrow:raw spoofed S2C marrow:world_id hash blocked");
+            check(!rt.decodeAndEnqueueRemotePayload(false, 1L, HostCoreRuntime.CHANNEL_MARROW_RAW, rawSpoof),
+                "i368: marrow:raw spoofed C2S marrow:world_id hash blocked");
+            checkEq(HostCoreRuntime.CHANNEL_MARROW_RAW,
+                HostCoreRuntime.resolvePacketChannelName(WorldIdentity.CHANNEL_HASH),
+                "i368: resolvePacketChannelName never maps to marrow:world_id");
+
+            // publishWorldIdentityRecord rejects non-identity MWM1 ops (e.g. OP_WORLD_INFO_SET).
+            byte[] wiRec = new byte[WorldMetaCodec.WORLD_INFO_SET_BYTES];
+            WorldMetaCodec.encodeWorldInfoSet(wiRec, 0, 0, 1L, 2L, 0f, 0f, 1, false, -64, 384);
+            check(!rt.publishWorldIdentityRecord(wiRec, 0, wiRec.length), "i368: rejects OP_WORLD_INFO_SET");
+            checkEq(0L, rt.worldMetaRingAddress(), "i368: rejected push does not allocate ring");
+
+            // Publishes even with activeCapsMask == 0 so runtime keeps world_identity internally (for Cache).
+            check(tr.flush(rt), "i368: tracker flushes without CAP_WORLD_READ");
+            check(!tr.isDirty(), "i368: tracker clean after flush");
+            DualSpscRing ring = DualSpscRing.attach(rt.worldMetaRing());
+            byte[] pop = new byte[128];
+            checkEq(8, ring.tryPop(pop), "i368: pop OP_DIM_NAME_CLEAR");
+            checkEq(WorldMetaCodec.OP_DIM_NAME_CLEAR, Xxh64.le32(pop, 4), "i368: op 10 popped");
+            check(ring.tryPop(pop) > 16 && Xxh64.le32(pop, 4) == WorldMetaCodec.OP_DIM_NAME_SET
+                && Xxh64.le32(pop, 8) == -1, "i368: sorted dim -1 first");
+            check(ring.tryPop(pop) > 16 && Xxh64.le32(pop, 4) == WorldMetaCodec.OP_DIM_NAME_SET
+                && Xxh64.le32(pop, 8) == 0, "i368: sorted dim 0 second");
+            checkEq(64, ring.tryPop(pop), "i368: pop OP_WORLD_IDENTITY_SET");
+            checkEq(WorldMetaCodec.OP_WORLD_IDENTITY_SET, Xxh64.le32(pop, 4), "i368: op 8 popped");
+            check(ring.tryPop(pop) < 0, "i368: ring drained");
+
+            // clearWorldMetaMirror advances worldMetaClearSeq -> next flush auto-republishes.
+            long seq0 = rt.worldMetaClearSeq();
+            rt.clearWorldMetaMirror();
+            check(rt.worldMetaClearSeq() == seq0 + 1L, "i368: clearSeq incremented");
+            checkEq(8, ring.tryPop(pop), "i368: pop OP_CLEAR_ALL");
+            check(tr.flush(rt), "i368: auto-republish after clear");
+            checkEq(8, ring.tryPop(pop), "i368: republished OP_DIM_NAME_CLEAR");
+            while (ring.tryPop(pop) >= 0) {
+                // drain remaining republished records
+            }
+
+            // clearAndPublish pushes OP_DIM_NAME_CLEAR + zeroed OP_WORLD_IDENTITY_SET.
+            tr.clearAndPublish(rt);
+            checkEq(8, ring.tryPop(pop), "i368: clearAndPublish dim clear");
+            checkEq(WorldMetaCodec.OP_DIM_NAME_CLEAR, Xxh64.le32(pop, 4), "i368: clear op 10");
+            checkEq(64, ring.tryPop(pop), "i368: clearAndPublish zero id");
+            checkEq(WorldIdentity.SOURCE_NONE, pop[60] & 0xFF, "i368: cleared source NONE");
+            check(WorldIdentity.isAllZero(Arrays.copyOfRange(pop, 8, 24)), "i368: cleared world_id zero");
+        } finally {
+            rt.shutdown();
+        }
+    }
+
+    /** Constructs a 7-char ASCII String whose {@link String#hashCode()} equals {@code target} (31^7 > 2^32). */
+    private static String findStringWithHash(int target) {
+        long base = 0L;
+        for (int i = 0; i < 7; i++) base = (base * 31L + '0') & 0xFFFF_FFFFL;
+        long rem = (Integer.toUnsignedLong(target) - base) & 0xFFFF_FFFFL;
+        char[] chars = new char[7];
+        for (int i = 6; i >= 0; i--) {
+            chars[i] = (char) ('0' + (int) (rem % 31L));
+            rem /= 31L;
+        }
+        String s = new String(chars);
+        if (s.hashCode() != target) {
+            throw new AssertionError("findStringWithHash failed for " + target + ": got " + s.hashCode());
+        }
+        return s;
     }
 
     private static void deleteRecursive(Path root) throws IOException {

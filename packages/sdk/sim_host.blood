@@ -1884,6 +1884,10 @@ pub struct SimState {
     pub recipes: SimRecipesState
     /// Simulated per-dimension `WorldInfo` snapshots read by `WorldRead.world_info`.
     pub world_info: Vec<SimWorldInfoEntry>
+    /// Simulated active `WorldIdentity` read by `WorldRead.world_identity`.
+    pub world_identity: WorldIdentity
+    /// Simulated canonical dimension names sorted by ascending `dim` for `WorldRead.dimension_name`/`dimension_list`.
+    pub dim_names: Vec<SimDimNameEntry>
     /// Simulated standing, wall, and hanging signs read by `WorldRead.sign_text`.
     pub signs: Vec<SimSignEntry>
     /// Simulated per-entity UUID, custom name, and held/dropped item extras keyed by `EntityId.bits`.
@@ -1927,6 +1931,14 @@ pub struct SimWorldInfoEntry {
     pub dim: i32
     /// Sanitized `WorldInfo` snapshot for `dim`.
     pub info: WorldInfo
+}
+
+/// One simulated canonical dimension name stored in `SimState`.
+pub struct SimDimNameEntry {
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Canonical UTF-8 dimension identifier (for example `"minecraft:overworld"`).
+    pub name: Vec<u8>
 }
 
 /// One simulated sign (8 lines: `0..4` front, `4..8` back) stored in `SimState`.
@@ -2391,6 +2403,8 @@ pub fn SimState.new() -> SimState {
         files: SimFilesState.new()
         recipes: SimRecipesState.new()
         world_info: Vec.new<SimWorldInfoEntry>()
+        world_identity: world_identity_empty()
+        dim_names: Vec.new<SimDimNameEntry>()
         signs: Vec.new<SimSignEntry>()
         entity_extras: Map.new<u64, SimEntityExtras>()
     }
@@ -2431,6 +2445,94 @@ priv fn get_block_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> u32 
 @budget(max_heap_allocs: 0)
 pub fn sim_block_acks_locked(st: SimState) -> (u32, u32) {
     (st.block_acks_sent, st.block_acks_confirmed)
+}
+
+/// Reads the simulated `WorldIdentity` from an already-locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_world_identity_locked(st: SimState) -> WorldIdentity {
+    st.world_identity
+}
+
+/// Copies up to `out.len()` UTF-8 bytes of the simulated canonical name for `dim`, returning the
+/// full byte length or `-1` when unknown.
+@budget(max_heap_allocs: 0)
+pub fn sim_dimension_name_locked(st: SimState, dim: i32, mut out: [u8]) -> i64 {
+    let i: u64 = 0u64
+    while i < st.dim_names.len() {
+        let d: i32 = st.dim_names[i].dim
+        if d == dim {
+            let full: u64 = st.dim_names[i].name.len()
+            let n: u64 = if full < out.len() { full } else { out.len() }
+            let j: u64 = 0u64
+            while j < n {
+                out[j] = st.dim_names[i].name[j]
+                j += 1u64
+            }
+            return full.to_i64()
+        }
+        if d > dim {
+            break
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// Copies up to `out.len()` simulated dimension IDs in ascending sorted `i32` order into `out`.
+@budget(max_heap_allocs: 0)
+pub fn sim_dimension_list_locked(st: SimState, mut out: [i32]) -> u32 {
+    let total: u64 = st.dim_names.len()
+    let n: u64 = if total < out.len() { total } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = st.dim_names[i].dim
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Inserts or replaces a simulated canonical dimension name in ascending `dim` order.
+/// Returns `false` when `raw` is empty, exceeds `DIMENSION_NAME_MAX_BYTES`, is invalid UTF-8,
+/// contains control characters, or would exceed `DIMENSION_LIST_MAX_DIMS`.
+pub fn sim_set_dimension_name_locked(mut st: SimState, dim: i32, raw: [u8]) -> bool {
+    if raw.len() == 0u64
+        || raw.len() > DIMENSION_NAME_MAX_BYTES.to_u64()
+        || !std.bytes.is_valid_utf8(raw)
+        || server_address_has_control(raw)
+    {
+        return false
+    }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let k: u64 = 0u64
+    while k < raw.len() {
+        bytes.push(raw[k])
+        k += 1u64
+    }
+    let i: u64 = 0u64
+    while i < st.dim_names.len() {
+        if st.dim_names[i].dim == dim {
+            st.dim_names[i].name = move bytes
+            return true
+        }
+        if st.dim_names[i].dim > dim {
+            break
+        }
+        i += 1u64
+    }
+    if st.dim_names.len() >= DIMENSION_LIST_MAX_DIMS.to_u64() {
+        return false
+    }
+    let tail: Vec<SimDimNameEntry> = Vec.new<SimDimNameEntry>()
+    while st.dim_names.len() > 0u64 && st.dim_names[st.dim_names.len() - 1u64].dim > dim {
+        let moved: SimDimNameEntry = st.dim_names.pop() catch { NotFound { .. } => break }
+        tail.push(move moved)
+    }
+    st.dim_names.push(SimDimNameEntry { dim: dim, name: move bytes })
+    while tail.len() > 0u64 {
+        let back: SimDimNameEntry = tail.pop() catch { NotFound { .. } => break }
+        st.dim_names.push(move back)
+    }
+    true
 }
 
 /// Reads the simulated `WorldInfo` for `dim` from an already-locked `SimState`.

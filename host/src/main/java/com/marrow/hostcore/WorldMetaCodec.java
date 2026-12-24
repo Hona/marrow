@@ -24,7 +24,7 @@ public final class WorldMetaCodec {
     /** Common {@code MWM1} header size ({@code magic: u32, op: u32}). */
     public static final int MWM1_HEADER_BYTES = 8;
 
-    /** {@code MWM1} opcode: clear all mirrored {@code WorldInfo} entries, signs, and block acks ({@code 8 B}). */
+    /** {@code MWM1} opcode: clear all mirrored {@code WorldInfo} entries, signs, block acks, world identity, and dimension names ({@code 8 B}). */
     public static final int OP_CLEAR_ALL = 0;
     /** {@code MWM1} opcode: insert or replace one dimension's {@code WorldInfo} ({@code 48 B}). */
     public static final int OP_WORLD_INFO_SET = 1;
@@ -40,6 +40,12 @@ public final class WorldMetaCodec {
     public static final int OP_SIGN_CLEAR_ALL = 6;
     /** {@code MWM1} opcode: replace the client's {@code (sent, confirmed)} block-action ack pair ({@code 16 B}). */
     public static final int OP_BLOCK_ACKS_SET = 7;
+    /** {@code MWM1} opcode: replace the active 56-byte {@code WorldIdentity} snapshot ({@code 64 B}). */
+    public static final int OP_WORLD_IDENTITY_SET = 8;
+    /** {@code MWM1} opcode: insert or replace one dimension's canonical UTF-8 name ({@code 16 + len B}). */
+    public static final int OP_DIM_NAME_SET = 9;
+    /** {@code MWM1} opcode: clear all mirrored dimension names while keeping other metadata ({@code 8 B}). */
+    public static final int OP_DIM_NAME_CLEAR = 10;
 
     /** Fixed wire size of one {@code WorldInfo} payload ({@code 36 B}). */
     public static final int WORLD_INFO_WIRE_BYTES = 36;
@@ -55,6 +61,14 @@ public final class WorldMetaCodec {
     public static final int SIGN_CLEAR_CHUNK_BYTES = 20;
     /** Exact byte size of one {@link #OP_BLOCK_ACKS_SET} record ({@code 8 + 4 + 4}). */
     public static final int BLOCK_ACKS_SET_BYTES = 16;
+    /** Fixed wire size of one {@code WorldIdentity} payload ({@code 56 B}). */
+    public static final int WORLD_IDENTITY_WIRE_BYTES = 56;
+    /** Exact byte size of one {@link #OP_WORLD_IDENTITY_SET} record ({@code 8 + 56}). */
+    public static final int WORLD_IDENTITY_SET_BYTES = MWM1_HEADER_BYTES + WORLD_IDENTITY_WIRE_BYTES;
+    /** Fixed header byte size of one {@link #OP_DIM_NAME_SET} record ({@code 8 + dim:i32 + len:u32}). */
+    public static final int DIM_NAME_SET_HEADER_BYTES = 16;
+    /** Maximum UTF-8 byte length of a canonical dimension name in {@link #OP_DIM_NAME_SET}. */
+    public static final int DIM_NAME_MAX_BYTES = 512;
 
     /** {@code WorldInfo.difficulty}: Peaceful ({@code 0}). */
     public static final int DIFFICULTY_PEACEFUL = 0;
@@ -187,6 +201,93 @@ public final class WorldMetaCodec {
         putLe32(dst, off + 8, Math.max(0, sent));
         putLe32(dst, off + 12, Math.max(0, confirmed));
         return BLOCK_ACKS_SET_BYTES;
+    }
+
+    /**
+     * Returns {@code true} when {@code name} is a non-empty UTF-8 string of at most
+     * {@link #DIM_NAME_MAX_BYTES} bytes containing no ASCII or C1 control characters.
+     */
+    public static boolean isValidDimName(String name) {
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c < 0x20 || (c >= 0x7F && c <= 0x9F)) {
+                return false;
+            }
+        }
+        byte[] raw = name.getBytes(StandardCharsets.UTF_8);
+        return raw.length > 0 && raw.length <= DIM_NAME_MAX_BYTES;
+    }
+
+    /**
+     * Encodes a 64-byte {@link #OP_WORLD_IDENTITY_SET} record ({@code 8 B} header plus {@code 56 B}
+     * {@code WorldIdentity}) into {@code dst} at {@code off}. Returns {@code 0} when arguments are
+     * out of bounds or {@code source}/{@code confidence}/{@code flags} are outside defined ranges.
+     */
+    public static int encodeWorldIdentitySet(
+        byte[] dst,
+        int off,
+        byte[] worldId,
+        long dimKeyHash,
+        long dimTypeHash,
+        long worldEpoch,
+        long dimEpoch,
+        int dim,
+        int source,
+        int confidence,
+        int flags
+    ) {
+        if (dst == null || off < 0 || dst.length - off < WORLD_IDENTITY_SET_BYTES) {
+            return 0;
+        }
+        if (worldId == null || worldId.length != WorldIdentity.WORLD_ID_BYTES) {
+            return 0;
+        }
+        if (source < 0 || source >= WorldIdentity.SOURCE_COUNT
+            || confidence < 0 || confidence >= WorldIdentity.CONFIDENCE_COUNT
+            || (flags & ~WorldIdentity.FLAG_MASK) != 0) {
+            return 0;
+        }
+        putLe32(dst, off, MWM1_MAGIC);
+        putLe32(dst, off + 4, OP_WORLD_IDENTITY_SET);
+        System.arraycopy(worldId, 0, dst, off + 8, WorldIdentity.WORLD_ID_BYTES);
+        putLe64(dst, off + 24, dimKeyHash);
+        putLe64(dst, off + 32, dimTypeHash);
+        putLe64(dst, off + 40, worldEpoch);
+        putLe64(dst, off + 48, dimEpoch);
+        putLe32(dst, off + 56, dim);
+        dst[off + 60] = (byte) source;
+        dst[off + 61] = (byte) confidence;
+        putLe16(dst, off + 62, flags);
+        return WORLD_IDENTITY_SET_BYTES;
+    }
+
+    /**
+     * Encodes an {@link #OP_DIM_NAME_SET} record ({@code 16 + utf8Len} bytes) into {@code dst} at
+     * {@code off}. Returns {@code 0} when {@code name} is invalid or {@code dst} is too small.
+     */
+    public static int encodeDimNameSet(byte[] dst, int off, int dim, String name) {
+        if (dst == null || off < 0 || !isValidDimName(name)) {
+            return 0;
+        }
+        byte[] raw = name.getBytes(StandardCharsets.UTF_8);
+        int total = DIM_NAME_SET_HEADER_BYTES + raw.length;
+        if (dst.length - off < total) {
+            return 0;
+        }
+        putLe32(dst, off, MWM1_MAGIC);
+        putLe32(dst, off + 4, OP_DIM_NAME_SET);
+        putLe32(dst, off + 8, dim);
+        putLe32(dst, off + 12, raw.length);
+        System.arraycopy(raw, 0, dst, off + DIM_NAME_SET_HEADER_BYTES, raw.length);
+        return total;
+    }
+
+    /** Encodes an 8-byte {@link #OP_DIM_NAME_CLEAR} record into {@code dst} at {@code off}. */
+    public static int encodeDimNameClear(byte[] dst, int off) {
+        return encodeHeaderOnly(dst, off, OP_DIM_NAME_CLEAR);
     }
 
     /**

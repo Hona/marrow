@@ -21,6 +21,7 @@ import com.marrow.hostcore.PortMirrorContainer;
 import com.marrow.hostcore.RenderFrameSync;
 import com.marrow.hostcore.VersionPolicy;
 import com.marrow.hostcore.WorldEventGate;
+import com.marrow.hostcore.WorldIdentity;
 import com.marrow.hostcore.WorldMetaCodec;
 import com.marrow.hostcore.Xxh64;
 import com.mojang.blaze3d.platform.InputConstants;
@@ -404,6 +405,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final WorldMetaCodec.SignSyncTracker serverSignSync = new WorldMetaCodec.SignSyncTracker();
     private final WorldMetaCodec.SignSyncTracker clientSignSync = new WorldMetaCodec.SignSyncTracker();
     private final WorldMetaCodec.BlockAckTracker clientBlockAcks = new WorldMetaCodec.BlockAckTracker();
+    final Mc264WorldIdentity worldIdentity = new Mc264WorldIdentity();
+    static Mc264Adapter activeAdapter() { return active; }
+    HostCoreRuntime hostRuntime() { return runtime; }
+    MinecraftServer activeServer() { return server; }
     private final HashMap<Integer, Long> serverWorldInfoHashes = new HashMap<>();
     private final HashSet<Integer> serverWorldInfoSeen = new HashSet<>();
     private boolean serverWorldMetaWasActive;
@@ -902,6 +907,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         lastToolsClientLevel = null;
         resetClientBlockAcksAndPublish(null);
         clientBlockAcks.resetAll();
+        worldIdentity.clear(runtime);
         lastRecipesManager = null;
         clientVcatPublished = false;
         synchronized (blockFactsPublishLock) {
@@ -2379,6 +2385,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.activeRemoteServerKey = key;
         this.activeRemoteServerDir = dir;
         this.remoteSaveTickCounter = 0;
+        worldIdentity.republish(runtime);
         runtime.onWorldLoad(dir);
         this.clientEntityExtras.resetLocal();
         this.lastClientWorldInfoSet = false;
@@ -4790,20 +4797,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     /** Maps a {@link Level}'s dimension key to Marrow's compact integer dimension ID. */
     public static int dimensionId(Level level) {
-        if (level == null) {
-            return 0;
-        }
-        ResourceKey<Level> key = level.dimension();
-        if (Level.OVERWORLD.equals(key)) {
-            return 0;
-        }
-        if (Level.NETHER.equals(key)) {
-            return -1;
-        }
-        if (Level.END.equals(key)) {
-            return 1;
-        }
-        return key.identifier().toString().hashCode();
+        return Mc264WorldIdentity.dimensionId(level);
     }
 
     /** Registers a typed {@link MarrowBlock} and initializes its {@link BlockState} caches. */
@@ -5637,6 +5631,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
             }
         }
+        ad.worldIdentity.onClientTick(ad.runtime);
         if (ad.isClientChunkOwner()) {
             if (mc.level != null) {
                 ad.drainClientChunkIngest(asLevel(mc.level));
@@ -6586,6 +6581,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
         ad.resetClientWorldMetaLocal();
+        ad.worldIdentity.onClientDisconnect(ad.runtime, ad.server != null);
         if (ad.server == null) {
             ad.clientBlockAcks.resetAll();
             ad.runtime.clearWorldMetaMirror();
@@ -6635,6 +6631,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.resetHudMirrorLocal();
         ad.resetClientWorldMetaLocal();
         ad.clientBlockAcks.resetAll();
+        ad.worldIdentity.clear(ad.runtime);
         if (ad.clientRecipes != null) {
             ad.clientRecipes.resetLocal();
         }
@@ -7217,6 +7214,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.syncServerWorldInfo(srv);
         }
         Path worldDir = srv.getWorldPath(LevelResource.ROOT);
+        ad.worldIdentity.onServerLoadLevel(srv, ad.runtime);
         boolean worldLoaded = false;
         try {
             ad.runtime.onWorldLoad(worldDir);
@@ -8142,6 +8140,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 || ad.clientSignSync.hasPublished() || ad.clientSignSync.hasPending();
             ad.resetClientWorldMetaLocal();
             ad.resetClientBlockAcksAndPublish(null);
+            ad.worldIdentity.onClientDisconnect(ad.runtime, ad.server != null);
             if (ad.isClientChunkOwner()
                 && (prev != null
                     || hadClientMeta
@@ -9125,6 +9124,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.publishVanillaCatalogAndRecipesIfNeeded(srv);
             ad.drainDirtyContainerPorts(srv);
             ad.syncServerWorldMeta(srv);
+            ad.worldIdentity.flushIfDirty(ad.runtime);
             ad.syncWatchedRedstone();
             long actCaps = ad.runtime.activeCapsMask();
             boolean hasWorldRead = (actCaps & HostAbi.CAP_WORLD_READ) != 0L;
@@ -9258,6 +9258,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.serverStopping = false;
             ad.serverSavedDuringStop = false;
             ad.clearContainerPortsOnStop();
+            ad.worldIdentity.clear(ad.runtime);
             ad.clearServerWorldMetaOnStop();
             ad.chunkIngestQueue.unloadAllTracked();
             ad.pendingHandshakes.clear();
@@ -9483,6 +9484,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         String channel = mp.type().id().toString();
         byte[] data = mp.data();
         ServerPlayer player = listener instanceof ServerGamePacketListenerImpl game ? game.player : null;
+        if (WorldIdentity.isReservedChannel(channel)) {
+            // S2C-only host channel; drop any C2S attempt without exposing it to mods.
+            return true;
+        }
         if (VersionPolicy.HANDSHAKE_CHANNEL.equals(channel)) {
             VersionPolicy.Handshake hs = VersionPolicy.decodeHandshake(data);
             VersionPolicy.Verdict v = VersionPolicy.verifyHandshake(
@@ -9596,6 +9601,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private boolean validateS2cSlice(String channel, byte[] payload, int off, int len) {
+        if (WorldIdentity.isReservedChannel(channel)) {
+            return false;
+        }
         if (channel == null || channel.isEmpty() || payload == null
             || off < 0 || len < 0 || off > payload.length - len) {
             runtime.diagnostics().error(
@@ -9734,6 +9742,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private boolean sendC2sWire(String channel, byte[] payload, int off, int len) {
+        if (WorldIdentity.isReservedChannel(channel)) {
+            return false;
+        }
         if (channel == null || channel.isEmpty() || payload == null
             || off < 0 || len < 0 || off > payload.length - len) {
             runtime.diagnostics().error(
@@ -9803,6 +9814,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         String channel = mp.type().id().toString();
         byte[] data = mp.data();
+        if (WorldIdentity.isReservedChannel(channel)) {
+            return Mc264WorldIdentityClient.onClientWorldIdPayload(ad, listener, data);
+        }
         if (VersionPolicy.HANDSHAKE_CHANNEL.equals(channel)) {
             VersionPolicy.Handshake srvHs = VersionPolicy.decodeHandshake(data);
             if (srvHs != null) {
@@ -9863,6 +9877,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             player.connection.send(new ClientboundCustomPayloadPacket(
                 new MarrowPayload(MarrowPayload.typeFor(VersionPolicy.HANDSHAKE_CHANNEL), frame)
             ));
+            ad.worldIdentity.sendWorldIdOnJoin(ad.server, player, ad.runtime);
         }
         ad.acts.join(player, ad.server != null ? ad.server : player.level().getServer());
         ad.runtime.playerInvSync().registerPlayer(liveEntityId(player.getId()));

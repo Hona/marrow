@@ -59,6 +59,7 @@ public final class DedicatedServerTest {
         "Mc264ClientRecipes",
         "Mc264ScreenFlags",
         "Mc264ScreenText",
+        "Mc264WorldIdentityClient",
         "Passes",
         "RenderpearlBuiltinPipelines",
         "RenderpearlFrameAccel",
@@ -237,6 +238,11 @@ public final class DedicatedServerTest {
             rtCtor.setAccessible(true);
             Object rt = rtCtor.newInstance(backend, tmpDir, HostAbi.MC_26_4_1, false, false, true);
             try {
+                Class<?> wiCls = Class.forName("com.marrow.mc264.Mc264WorldIdentity", true, serverLoader);
+                Object wi = wiCls.getConstructor().newInstance();
+                if (wiCls.getMethod("tracker").invoke(wi) == null) {
+                    throw new AssertionError("Mc264WorldIdentity.tracker must be non-null on dedicated server");
+                }
                 Class<?> adCls = Class.forName("com.marrow.mc264.Mc264Adapter", true, serverLoader);
                 Object adapter = adCls.getConstructor(rtCls).newInstance(rt);
                 Class<?> iface = Class.forName("com.marrow.hostcore.HostAdapter", true, serverLoader);

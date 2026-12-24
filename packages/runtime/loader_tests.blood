@@ -664,7 +664,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 234u32
+        assert total_ops == 237u32
 
         // Contiguous Data opcodes through OP_DATA_REGISTRY_IDS (0x0A06) and bounds check at 0x0A07.
         let data_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_DATA)
@@ -707,7 +707,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOOK_EDITOR) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, 0x0539u32) == 0u64
 
-        // Contiguous WorldRead opcodes through OP_WR_BLOCK_ACKS (0x072B) and bounds check at 0x072C.
+        // Contiguous WorldRead opcodes through OP_WR_DIMENSION_LIST (0x072E) and bounds check at 0x072F.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_SELECTED_SLOT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_XP) == wr_bit
@@ -736,7 +736,10 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_ITEM_DETAILS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_RAYCAST_SHAPES) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_ACKS) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x072Cu32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_WORLD_IDENTITY) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_DIMENSION_NAME) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_DIMENSION_LIST) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x072Fu32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_ENTITY_SET_VELOCITY (0x0820) and bounds check at 0x0821.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -15830,6 +15833,261 @@ test "issue_351_block_acks_reset_on_world_load_disconnect_and_shutdown" {
             let b4: HostBridge = rt_slot_take<HostBridge>(bh_after)
             assert rt_world_meta_block_acks(b4.world_meta) == (0u32, 0u32)
             assert b4.sim.block_acks_sent == 0u32 && b4.sim.block_acks_confirmed == 0u32
+            rt_slot_put<HostBridge>(bh_after, move b4)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt368_encode_id_zero_alloc(mut out: [u8], id: marrow.WorldIdentity) -> bool {
+    rt_world_meta_encode_world_identity_set(mut out, id)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt368_read_id_zero_alloc(st: WorldMetaState) -> marrow.WorldIdentity {
+    rt_world_meta_world_identity(st)
+}
+
+test "issue_368_world_identity_mwm1_and_vtable" {
+    provide { sys.SysC, RtC } {
+        let wm_cap: u64 = 16384u64
+        let wm_len: u64 = dual_ring_total_bytes(wm_cap)
+        let wm_addr: u64 = RtC.mrt_alloc_zero(wm_len)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert wm_addr != 0u64 && f_addr != 0u64
+        defer RtC.mrt_free(wm_addr)
+        defer RtC.mrt_free(f_addr)
+        assert dual_ring_init(wm_addr, wm_cap)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.frame_addr = f_addr
+        b0.config.insert(CFG_WORLD_META_RING.clone(), "${wm_addr}:${wm_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_wr: u32 = 19u32
+        let slot_nocap: u32 = 20u32
+        let wr_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_wr, wr_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_wr, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+        let ctx_wr: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_wr, granted_caps: wr_caps,
+        }
+
+        // 1. Capability gating, bad arg lengths, and undersized output buffers (SVC_ERR_TOO_SMALL = -4).
+        let req0: [u8; 0] = []
+        let req1: [u8; 1] = [0u8]
+        let req4: [u8; 4] = [0u8; 4]
+        let req8: [u8; 8] = [0u8; 8]
+        let out3: [u8; 3] = [0u8; 3]
+        let out11: [u8; 11] = [0u8; 11]
+        let out55: [u8; 55] = [0u8; 55]
+        let out64: [u8; 64] = [0u8; 64]
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_WORLD_IDENTITY, req0, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_DIMENSION_NAME, req8, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_DIMENSION_LIST, req4, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_WORLD_IDENTITY, req1, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_WORLD_IDENTITY, req0, mut out55) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_DIMENSION_NAME, req4, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_DIMENSION_NAME, req8, mut out11) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_DIMENSION_LIST, req1, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_DIMENSION_LIST, req4, mut out3) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // 2. Push MWM1 ops 8..10 (including out-of-order dims and malformed records).
+        let id1: marrow.WorldIdentity = marrow.WorldIdentity {
+            world_id: [0xA0u8, 0xA1u8, 0xA2u8, 0xA3u8, 0xA4u8, 0xA5u8, 0xA6u8, 0xA7u8, 0xA8u8, 0xA9u8, 0xAAu8, 0xABu8, 0xACu8, 0xADu8, 0xAEu8, 0xAFu8]
+            dim_key_hash: 0x0102_0304_0506_0708u64
+            dim_type_hash: 0x1112_1314_1516_1718u64
+            world_epoch: 2u64
+            dim_epoch: 4u64
+            dim: -1i32
+            source: marrow.WORLD_SOURCE_REMOTE_VANILLA
+            confidence: marrow.WORLD_CONFIDENCE_HEURISTIC
+            flags: marrow.WORLD_ID_FLAG_HANDSHAKE_PENDING | marrow.WORLD_ID_FLAG_IS_FLAT
+        }
+        let id_rec: [u8; 64] = [0u8; 64]
+        let id_short: [u8; 63] = [0u8; 63]
+        assert !lt368_encode_id_zero_alloc(mut id_short, id1)
+        assert lt368_encode_id_zero_alloc(mut id_rec, id1)
+        assert dual_ring_push(wm_addr, id_rec)
+
+        let dn_rec: [u8; 128] = [0u8; 128]
+        let n_end: u64 = rt_world_meta_encode_dim_name_set(mut dn_rec, 1i32, "minecraft:the_end")
+        assert n_end == 33u64 && dual_ring_push(wm_addr, dn_rec[0u64..n_end])
+        let n_ow: u64 = rt_world_meta_encode_dim_name_set(mut dn_rec, 0i32, "minecraft:overworld")
+        assert n_ow == 35u64 && dual_ring_push(wm_addr, dn_rec[0u64..n_ow])
+        let n_ne: u64 = rt_world_meta_encode_dim_name_set(mut dn_rec, -1i32, "minecraft:the_nether")
+        assert n_ne == 36u64 && dual_ring_push(wm_addr, dn_rec[0u64..n_ne])
+
+        // Malformed records: bad source, wrong len, invalid UTF-8, control char, empty name.
+        let bad_id: [u8; 64] = id_rec
+        bad_id[60u64] = 99u8
+        assert dual_ring_push(wm_addr, bad_id)
+        let bad_dn: [u8; 18] = [0u8; 18]
+        wire.put_u32_le(mut bad_dn, 0u64, MWM1_MAGIC)
+        wire.put_u32_le(mut bad_dn, 4u64, MWM1_OP_DIM_NAME_SET)
+        wire.put_i32_le(mut bad_dn, 8u64, 7i32)
+        wire.put_u32_le(mut bad_dn, 12u64, 2u32)
+        bad_dn[16u64] = 0xFFu8
+        bad_dn[17u64] = 0xFEu8
+        assert dual_ring_push(wm_addr, bad_dn)
+        assert rt_world_meta_encode_dim_name_set(mut dn_rec, 8i32, "") == 0u64
+        assert rt_world_meta_encode_dim_name_set(mut dn_rec, 8i32, "a\tb") == 0u64
+
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                assert marrow.WorldRead.world_identity() == id1
+                let dims: [i32; 8] = [0i32; 8]
+                assert marrow.WorldRead.dimension_list(mut dims) == 3u32
+                assert dims[0u64] == -1i32 && dims[1u64] == 0i32 && dims[2u64] == 1i32
+
+                let nb: [u8; 64] = [0u8; 64]
+                assert marrow.WorldRead.dimension_name(0i32, mut nb) == 19i64
+                assert std.bytes.eq(nb[0u64..19u64], "minecraft:overworld")
+                assert marrow.WorldRead.dimension_name(7i32, mut nb) == -1i64
+                let e0: [u8; 0] = []
+                assert marrow.WorldRead.dimension_name(-1i32, mut e0) == 20i64
+
+                // Raw vtable dimension_name returns SVC_ERR_TOO_SMALL when out_cap < 12 + min(total, max_bytes).
+                let dn_req: [u8; 8] = [0u8; 8]
+                wire.put_i32_le(mut dn_req, 0u64, 0i32)
+                wire.put_u32_le(mut dn_req, 4u64, 19u32)
+                let out20: [u8; 20] = [0u8; 20]
+                assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_DIMENSION_NAME, dn_req, mut out20) == abi_vtable.SVC_ERR_TOO_SMALL
+
+                // SdkSide.Common: allowed on .Server hooks (unlike client-only block_acks).
+                {
+                    let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+                    bs.is_server_hook = true
+                    assert lt368_read_id_zero_alloc(bs.world_meta) == id1
+                    rt_slot_put<HostBridge>(bh, move bs)
+                }
+                assert marrow.WorldRead.world_identity() == id1
+                assert marrow.WorldRead.dimension_list(mut dims) == 3u32
+                {
+                    let bs2: HostBridge = rt_slot_take<HostBridge>(bh)
+                    bs2.is_server_hook = false
+                    // Internal runtime accessor also works without SVC_WORLD_READ (for Wave 2 Cache).
+                    assert rt_current_world_identity(mut bs2) == id1
+                    rt_slot_put<HostBridge>(bh, move bs2)
+                }
+
+                // OP_DIM_NAME_CLEAR clears dim names while keeping world_identity.
+                let clr: [u8; 8] = [0u8; 8]
+                assert rt_world_meta_encode_dim_name_clear(mut clr) && dual_ring_push(wm_addr, clr)
+                assert marrow.WorldRead.dimension_list(mut dims) == 0u32
+                assert marrow.WorldRead.world_identity() == id1
+
+                // OP_CLEAR_ALL clears world_identity and dim names.
+                assert rt_world_meta_encode_clear_all(mut clr) && dual_ring_push(wm_addr, clr)
+                assert marrow.WorldRead.world_identity() == marrow.world_identity_empty()
+            }
+        }
+
+        // 3. Capacity cap of 256 distinct dimensions in WorldMetaState.
+        let st: WorldMetaState = rt_world_meta_state_new()
+        let di: i32 = 0i32
+        while di < 256i32 {
+            let ln: u64 = rt_world_meta_encode_dim_name_set(mut dn_rec, di, "m:d")
+            assert ln == 19u64 && rt_world_meta_apply_record(mut st, dn_rec[0u64..ln])
+            di += 1i32
+        }
+        let over_ln: u64 = rt_world_meta_encode_dim_name_set(mut dn_rec, 999i32, "m:over")
+        assert !rt_world_meta_apply_record(mut st, dn_rec[0u64..over_ln])
+        // Updating an existing dim at cap still succeeds.
+        let upd_ln: u64 = rt_world_meta_encode_dim_name_set(mut dn_rec, 0i32, "m:d0")
+        assert rt_world_meta_apply_record(mut st, dn_rec[0u64..upd_ln])
+
+        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+    }
+}
+
+test "issue_368_world_identity_reset_on_world_load_disconnect_and_shutdown" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("lt-368-wid")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        let world_dir: str = path_join(dir, "world")
+        std.sys.Fs.make_dir_all(world_dir)?
+
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        raw_write_u32(f_addr + wire.HF_MAGIC, wire.FRAME_MAGIC)
+        raw_write_u32(f_addr + wire.HF_ABI_VERSION, wire.ABI_VERSION.to_u32())
+        raw_write_u32(f_addr + wire.HF_MC_VERSION_ID, wire.MC_26_4_1)
+
+        rt_shutdown()
+        assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+        assert test_set_cfg(0u64, "world_dir", world_dir) == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        assert bh != 0u64
+        let id: marrow.WorldIdentity = marrow.WorldIdentity {
+            world_id: [1u8; 16]
+            dim_key_hash: 10u64
+            dim_type_hash: 20u64
+            world_epoch: 1u64
+            dim_epoch: 1u64
+            dim: 0i32
+            source: marrow.WORLD_SOURCE_LOCAL
+            confidence: marrow.WORLD_CONFIDENCE_AUTHORITATIVE
+            flags: 0u16
+        }
+        let id_rec: [u8; 64] = [0u8; 64]
+        let dn_rec: [u8; 64] = [0u8; 64]
+        assert rt_world_meta_encode_world_identity_set(mut id_rec, id)
+        let dn_len: u64 = rt_world_meta_encode_dim_name_set(mut dn_rec, 0i32, "minecraft:overworld")
+        let dims: [i32; 4] = [0i32; 4]
+
+        // HOOK_WORLD_LOAD clears prior in-memory world identity & dim names.
+        {
+            let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert rt_world_meta_apply_record(mut b1.world_meta, id_rec)
+            assert rt_world_meta_apply_record(mut b1.world_meta, dn_rec[0u64..dn_len])
+            rt_slot_put<HostBridge>(bh, move b1)
+        }
+        let _wl: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD)
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.world_identity() }) == marrow.world_identity_empty()
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.dimension_list(mut dims) }) == 0u32
+
+        // Clearing world_dir (disconnect) clears world identity & dim names.
+        {
+            let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert rt_world_meta_apply_record(mut b2.world_meta, id_rec)
+            assert rt_world_meta_apply_record(mut b2.world_meta, dn_rec[0u64..dn_len])
+            rt_slot_put<HostBridge>(bh, move b2)
+        }
+        assert test_set_cfg(0u64, "world_dir", "") == 0i32
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.world_identity() }) == marrow.world_identity_empty()
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.dimension_list(mut dims) }) == 0u32
+
+        // rt_shutdown clears both mirrored and sim world identity & dim names.
+        {
+            let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert rt_world_meta_apply_record(mut b3.world_meta, id_rec)
+            b3.sim.world_identity = id
+            assert marrow.sim_set_dimension_name_locked(mut b3.sim, 0i32, "minecraft:overworld")
+            rt_slot_put<HostBridge>(bh, move b3)
+        }
+        rt_shutdown()
+        let bh_after: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        if bh_after != 0u64 {
+            let b4: HostBridge = rt_slot_take<HostBridge>(bh_after)
+            assert rt_world_meta_world_identity(b4.world_meta) == marrow.world_identity_empty()
+            assert b4.world_meta.dim_names.len() == 0u64
+            assert b4.sim.world_identity == marrow.world_identity_empty()
+            assert b4.sim.dim_names.len() == 0u64
             rt_slot_put<HostBridge>(bh_after, move b4)
         }
     }

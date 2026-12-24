@@ -8533,8 +8533,12 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         let b_init_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_init_bx)
         b_init_sl[0u64].world_meta.block_acks_sent = 0u32
         b_init_sl[0u64].world_meta.block_acks_confirmed = 0u32
+        b_init_sl[0u64].world_meta.world_identity = marrow.world_identity_empty()
+        b_init_sl[0u64].world_meta.dim_names.clear()
         b_init_sl[0u64].sim.block_acks_sent = 0u32
         b_init_sl[0u64].sim.block_acks_confirmed = 0u32
+        b_init_sl[0u64].sim.world_identity = marrow.world_identity_empty()
+        b_init_sl[0u64].sim.dim_names.clear()
         rt_box_put<HostBridge>(init_bh, move b_init_bx)
     }
     sync_bridge_for_bmod_init(core_sl56[0u64])
@@ -8884,6 +8888,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_world_meta_clear_local(mut b_sl62[0u64])
     b_sl62[0u64].sim.block_acks_sent = 0u32
     b_sl62[0u64].sim.block_acks_confirmed = 0u32
+    b_sl62[0u64].sim.world_identity = marrow.world_identity_empty()
+    b_sl62[0u64].sim.dim_names.clear()
     b_sl62[0u64].hud_mirror_ring_addr = 0u64
     b_sl62[0u64].hud_mirror_ring_len = 0u64
     b_sl62[0u64].hud_mirror_ring_cfg = ""

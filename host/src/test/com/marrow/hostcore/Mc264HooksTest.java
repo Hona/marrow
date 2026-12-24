@@ -5310,6 +5310,20 @@ public final class Mc264HooksTest {
                 && hook.point() == ClassFileHooker.Point.TAIL
                 && hook.targetName().equals("onClientTagsUpdated")),
             "client hooks ClientPacketListener.handleUpdateTags tail");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, false).stream().anyMatch(hook ->
+            hook.methodName().equals("handleLogin")
+                && hook.methodDesc().equals("(Lnet/minecraft/network/protocol/game/ClientboundLoginPacket;)V")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetOwner().equals(Mc264Hooks.WORLD_IDENTITY_CLIENT)
+                && hook.targetName().equals("onClientLogin")),
+            "client hooks ClientPacketListener.handleLogin tail");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, false).stream().anyMatch(hook ->
+            hook.methodName().equals("handleRespawn")
+                && hook.methodDesc().equals("(Lnet/minecraft/network/protocol/game/ClientboundRespawnPacket;)V")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetOwner().equals(Mc264Hooks.WORLD_IDENTITY_CLIENT)
+                && hook.targetName().equals("onClientRespawn")),
+            "client hooks ClientPacketListener.handleRespawn tail");
         testHudAndBlockChangeMirrors();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LEVEL_RENDERER, false), "client targets LevelRenderer");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LEVEL_RENDERER, true), "dedicated server skips LevelRenderer");
@@ -5850,6 +5864,31 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "removed", "()V")
                                 .contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".onRemoved"),
                             "patched 26.4.1 CreativeModeInventoryScreen.removed calls onRemoved");
+                    } else if (Mc264Hooks.CLS_CLIENT_PACKET_LISTENER.equals(internal)) {
+                        for (String[] spec : new String[][] {
+                            { "handleLogin", "(Lnet/minecraft/network/protocol/game/ClientboundLoginPacket;)V", "onClientLogin" },
+                            { "handleRespawn", "(Lnet/minecraft/network/protocol/game/ClientboundRespawnPacket;)V", "onClientRespawn" },
+                        }) {
+                            java.util.List<String> order = new java.util.ArrayList<>();
+                            for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(patched).methods()) {
+                                if (spec[0].equals(mm.methodName().stringValue())
+                                    && spec[1].equals(mm.methodType().stringValue())
+                                    && mm.code().isPresent()) {
+                                    for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                        if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                            order.add(inv.owner().asInternalName() + "." + inv.name().stringValue());
+                                        }
+                                    }
+                                }
+                            }
+                            int setLvlIdx = order.indexOf("net/minecraft/client/Minecraft.setLevel");
+                            int hookIdx = order.indexOf(Mc264Hooks.WORLD_IDENTITY_CLIENT + "." + spec[2]);
+                            check(setLvlIdx >= 0 && hookIdx > setLvlIdx,
+                                "patched 26.4.1 ClientPacketListener." + spec[0] + " calls " + spec[2]
+                                    + " after Minecraft.setLevel: " + order);
+                        }
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ClientPacketListener");
                     } else if (Mc264Hooks.CLS_CLIENT_LEVEL.equals(internal)) {
                         check(methodInvokes(patched, "getBlockStatePredictionHandler",
                                 "()Lnet/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler;")

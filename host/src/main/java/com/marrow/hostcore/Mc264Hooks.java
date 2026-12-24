@@ -23,6 +23,7 @@ public final class Mc264Hooks {
     public static final String ADAPTER = "com/marrow/mc264/Mc264Adapter";
     public static final String CREATIVE_TAB_PAGES = "com/marrow/mc264/CreativeTabPages";
     public static final String SCREEN_TEXT = "com/marrow/mc264/Mc264ScreenText";
+    public static final String WORLD_IDENTITY_CLIENT = "com/marrow/mc264/Mc264WorldIdentityClient";
     public static final String BRIDGE = "com/marrow/bridge/MarrowBridge";
     public static final String ENTITY_MOVES = "com/marrow/mc264/EntityMoves";
 
@@ -688,7 +689,19 @@ public final class Mc264Hooks {
             Hook.tail(
                 "handleUpdateTags",
                 "(Lnet/minecraft/network/protocol/common/ClientboundUpdateTagsPacket;)V",
-                ADAPTER, "onClientTagsUpdated", "()V")
+                ADAPTER, "onClientTagsUpdated", "()V"),
+            Hook.tail(
+                "handleLogin",
+                "(Lnet/minecraft/network/protocol/game/ClientboundLoginPacket;)V",
+                WORLD_IDENTITY_CLIENT, "onClientLogin",
+                "(Lnet/minecraft/client/multiplayer/ClientPacketListener;Lnet/minecraft/network/protocol/game/ClientboundLoginPacket;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tail(
+                "handleRespawn",
+                "(Lnet/minecraft/network/protocol/game/ClientboundRespawnPacket;)V",
+                WORLD_IDENTITY_CLIENT, "onClientRespawn",
+                "(Lnet/minecraft/client/multiplayer/ClientPacketListener;Lnet/minecraft/network/protocol/game/ClientboundRespawnPacket;)V",
+                Arg.THIS, Arg.aload(1))
         )),
         Map.entry(CLS_CLIENT_RECIPE_BOOK, List.of(
             Hook.tail(

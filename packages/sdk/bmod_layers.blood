@@ -3698,6 +3698,47 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         decode_block_acks(out[0u64..BLOCK_ACKS_WIRE_BYTES]) ?? (0u32, 0u32)
     }
+    fn world_identity() -> WorldIdentity {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return world_identity_empty()
+        }
+        let req: [u8; 0] = []
+        let out: [u8; 56] = [0u8; 56]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_WORLD_IDENTITY, req, mut out) else {
+            return world_identity_empty()
+        }
+        if n < WORLD_IDENTITY_WIRE_BYTES {
+            return world_identity_empty()
+        }
+        decode_world_identity(out[0u64..WORLD_IDENTITY_WIRE_BYTES]) ?? world_identity_empty()
+    }
+    fn dimension_name(dim: i32, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return -1i64
+        }
+        let hard: u64 = DIMENSION_NAME_MAX_BYTES.to_u64()
+        let capped: u64 = if out.len() < hard { out.len() } else { hard }
+        let max_bytes: u64 = bmod_clamp_items(capped, 12u64, 1u64)
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_u32_le(mut req, 4u64, max_bytes.to_u32())
+        let need: u64 = 12u64 + max_bytes
+        let resp: [u8; 524] = [0u8; 524]
+        bmod_poison_read_i64_hdr(mut resp[0u64..12u64])
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_DIMENSION_NAME, req, mut resp[0u64..need]) else {
+            return -1i64
+        }
+        if n >= 8u64 {
+            let raw_total: i64 = wire.get_i64_le(resp, 0u64)
+            if raw_total > hard.to_i64() || raw_total < -1i64 {
+                return -1i64
+            }
+        }
+        bmod_decode_read_i64_slice(resp[0u64..n], mut out, max_bytes, -1i64, 0u64)
+    }
+    fn dimension_list(mut out: [i32]) -> u32 {
+        bmod_call_i32_list(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_DIMENSION_LIST, mut out)
+    }
 }
 
 @budget(max_heap_allocs: 0)

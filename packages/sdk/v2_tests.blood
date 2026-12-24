@@ -4083,8 +4083,140 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 234u32
+    assert SDK_OP_COUNT == 237u32
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
     assert is_compatible_sdk_schema_hash(0xF8D420A21541E146u64)
     assert is_compatible_sdk_schema_hash(0x67E8573C303F5493u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wi368_codec_zero_alloc(id: WorldIdentity) -> Option<WorldIdentity> {
+    let buf: [u8; 56] = [0u8; 56]
+    if !encode_world_identity(mut buf, id) {
+        return .None
+    }
+    decode_world_identity(buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wi368_sim_zero_alloc_probe(mut name_buf: [u8], mut dims_buf: [i32]) -> (WorldIdentity, i64, u32) needs { WorldRead } {
+    let id: WorldIdentity = WorldRead.world_identity()
+    let nl: i64 = WorldRead.dimension_name(-1i32, mut name_buf)
+    let dc: u32 = WorldRead.dimension_list(mut dims_buf)
+    (id, nl, dc)
+}
+
+test "issue_368_sim_host_world_identity_and_codec" {
+    let empty: WorldIdentity = world_identity_empty()
+    assert !world_identity_is_connected(empty)
+    assert wi368_codec_zero_alloc(empty) == .Some(empty)
+
+    let wid: [u8; 16] = [
+        0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8, 0xBCu8, 0x4Du8, 0xEFu8,
+        0x81u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8,
+    ]
+    let sample: WorldIdentity = WorldIdentity {
+        world_id: wid
+        dim_key_hash: 0x1122_3344_5566_7788u64
+        dim_type_hash: 0x99AA_BBCC_DDEE_FF00u64
+        world_epoch: 7u64
+        dim_epoch: 13u64
+        dim: -1i32
+        source: WORLD_SOURCE_REMOTE_MARROW
+        confidence: WORLD_CONFIDENCE_AUTHORITATIVE
+        flags: WORLD_ID_FLAG_IS_FLAT | WORLD_ID_FLAG_HARDCORE
+    }
+    assert world_identity_is_connected(sample)
+    assert wi368_codec_zero_alloc(sample) == .Some(sample)
+
+    // Short buffers and invalid source/confidence/flags fail closed.
+    let short_buf: [u8; 55] = [0u8; 55]
+    assert !encode_world_identity(mut short_buf, sample)
+    assert decode_world_identity(short_buf) is .None
+    let raw: [u8; 56] = [0u8; 56]
+    assert encode_world_identity(mut raw, sample)
+    raw[52u64] = WORLD_SOURCE_COUNT
+    assert decode_world_identity(raw) is .None
+    raw[52u64] = WORLD_SOURCE_LOCAL
+    raw[53u64] = WORLD_CONFIDENCE_COUNT
+    assert decode_world_identity(raw) is .None
+    raw[53u64] = WORLD_CONFIDENCE_HEURISTIC
+    wire.put_u16_le(mut raw, 54u64, 8u16)
+    assert decode_world_identity(raw) is .None
+
+    let bad_src: WorldIdentity = sample
+    bad_src.source = 99u8
+    assert !encode_world_identity(mut raw, bad_src)
+    let bad_san: WorldIdentity = world_identity_sanitize(bad_src)
+    assert bad_san.source == WORLD_SOURCE_NONE
+    assert !world_identity_is_connected(bad_san)
+
+    // SimHost round-trip, sorted dimension_list, buffer-out dimension_name, and server-side access.
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    let nbuf: [u8; 64] = [0u8; 64]
+    let dbuf: [i32; 8] = [0i32; 8]
+    provide { SimHost(s) } {
+        let (id0, nl0, dc0) = wi368_sim_zero_alloc_probe(mut nbuf, mut dbuf)
+        assert id0 == empty && nl0 == -1i64 && dc0 == 0u32
+    }
+
+    sim_set_world_identity(s, sample)
+    // Insert out of order and verify deterministic ascending i32 order.
+    assert sim_set_dimension_name(s, 1i32, "minecraft:the_end")
+    assert sim_set_dimension_name(s, -1i32, "minecraft:the_nether")
+    assert sim_set_dimension_name(s, 0i32, "minecraft:overworld")
+    assert sim_set_dimension_name(s, 0x4000_0000i32, "mymod:custom")
+    assert !sim_set_dimension_name(s, 5i32, "")
+    assert !sim_set_dimension_name(s, 5i32, "bad\nname")
+    // Overwrite existing dim keeps list length 4.
+    assert sim_set_dimension_name(s, 0x4000_0000i32, "mymod:custom_v2")
+
+    provide { SimHost(s) } {
+        let (id1, nl1, dc1) = wi368_sim_zero_alloc_probe(mut nbuf, mut dbuf)
+        assert id1 == sample
+        assert nl1 == 20i64
+        assert std.bytes.eq(nbuf[0u64..20u64], "minecraft:the_nether")
+        assert dc1 == 4u32
+        assert dbuf[0u64] == -1i32 && dbuf[1u64] == 0i32 && dbuf[2u64] == 1i32 && dbuf[3u64] == 0x4000_0000i32
+
+        // Empty out returns required byte length; short out copies leading prefix and returns full len.
+        let empty_out: [u8; 0] = []
+        assert WorldRead.dimension_name(0i32, mut empty_out) == 19i64
+        let tiny: [u8; 9] = [0u8; 9]
+        assert WorldRead.dimension_name(0i32, mut tiny) == 19i64
+        assert std.bytes.eq(tiny, "minecraft")
+        assert WorldRead.dimension_name(999i32, mut nbuf) == -1i64
+        assert WorldRead.dimension_name(0x4000_0000i32, mut nbuf) == 15i64
+        assert std.bytes.eq(nbuf[0u64..15u64], "mymod:custom_v2")
+
+        // Truncated and empty dimension_list.
+        let d2: [i32; 2] = [0i32; 2]
+        assert WorldRead.dimension_list(mut d2) == 2u32
+        assert d2[0u64] == -1i32 && d2[1u64] == 0i32
+        let d0: [i32; 0] = []
+        assert WorldRead.dimension_list(mut d0) == 0u32
+    }
+
+    // SdkSide.Common: still works on dedicated-server host_caps_mask (no SVC_BIT_UI).
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+    })
+    provide { SimHost(s) } {
+        assert WorldRead.world_identity() == sample
+        assert WorldRead.dimension_list(mut dbuf) == 4u32
+    }
+
+    sim_clear_dimension_names(s)
+    sim_clear_world_identity(s)
+    provide { SimHost(s) } {
+        assert WorldRead.world_identity() == empty
+        assert WorldRead.dimension_list(mut dbuf) == 0u32
+        assert WorldRead.dimension_name(0i32, mut nbuf) == -1i64
+    }
+
+    assert OP_WR_WORLD_IDENTITY == 0x072Cu32
+    assert OP_WR_DIMENSION_NAME == 0x072Du32
+    assert OP_WR_DIMENSION_LIST == 0x072Eu32
+    assert is_compatible_sdk_schema_hash(0xE9C0C37F0C3634E2u64)
 }

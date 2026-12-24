@@ -828,6 +828,7 @@ public final class HostCoreRuntime {
     private final SidebandRing worldMetaMirror =
         new SidebandRing(CFG_WORLD_META_RING, "WORLD_META", WORLD_META_RING_CAPACITY);
     private final Object worldMetaLock = new Object();
+    private volatile long worldMetaClearSeq;
     private final byte[] blockAcksScratch = new byte[WorldMetaCodec.BLOCK_ACKS_SET_BYTES];
     private final Object hudMsgSeqLock = new Object();
     private long hudMsgSeq;
@@ -10102,6 +10103,34 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Pushes one {@code MWM1} world-identity or dimension-name record (ops {@code 8..10}) into
+     * {@value #CFG_WORLD_META_RING} without requiring {@link HostAbi#CAP_WORLD_READ}, so the
+     * native runtime can keep {@code WorldIdentity} available internally (for example to
+     * world-scoped caches) while {@code WorldRead} still enforces {@link HostAbi#CAP_WORLD_READ}.
+     */
+    public boolean publishWorldIdentityRecord(byte[] buf, int off, int len) {
+        if (shutdownDone || buf == null || off < 0 || len < WorldMetaCodec.MWM1_HEADER_BYTES
+            || len > buf.length - off) {
+            return false;
+        }
+        int op = Xxh64.le32(buf, off + 4);
+        if (Xxh64.le32(buf, off) != WorldMetaCodec.MWM1_MAGIC
+            || (op != WorldMetaCodec.OP_WORLD_IDENTITY_SET
+                && op != WorldMetaCodec.OP_DIM_NAME_SET
+                && op != WorldMetaCodec.OP_DIM_NAME_CLEAR)) {
+            return false;
+        }
+        synchronized (worldMetaLock) {
+            return worldMetaMirror.push(buf, off, len);
+        }
+    }
+
+    /** Returns the monotonic count of {@link #clearWorldMetaMirror()} calls on this runtime. */
+    public long worldMetaClearSeq() {
+        return worldMetaClearSeq;
+    }
+
+    /**
      * Pushes one 16-byte {@link WorldMetaCodec#OP_BLOCK_ACKS_SET} record into
      * {@value #CFG_WORLD_META_RING} without touching {@value #CFG_HUD_MIRROR_RING}.
      * Returns {@code false} after shutdown, on a dedicated server, or when no active mod holds
@@ -10156,6 +10185,7 @@ public final class HostCoreRuntime {
      */
     public void clearWorldMetaMirror() {
         synchronized (worldMetaLock) {
+            worldMetaClearSeq++;
             if (!worldMetaMirror.isAllocated()) {
                 return;
             }
@@ -11465,6 +11495,10 @@ public final class HostCoreRuntime {
         if (shutdownDone || channel == null || channel.isEmpty() || payload == null) {
             return false;
         }
+        if (WorldIdentity.isReservedChannel(channel)) {
+            diagRing.warn("NET_RESERVED_CHANNEL", "Rejected mod S2C send on reserved channel='" + channel + "'");
+            return false;
+        }
         if (off < 0 || len < 0 || off > payload.length - len || (long) len > HostAbi.PACKET_MAX_PAYLOAD_BYTES) {
             diagRing.warn("NET_S2C_BAD_SLICE", "Rejected S2C slice channel='" + channel + "' len=" + len);
             return false;
@@ -11595,6 +11629,12 @@ public final class HostCoreRuntime {
             drained++;
             target = (int) meta[0];
             long chanHash = meta[2];
+            if (WorldIdentity.isReservedChannelHash(chanHash)) {
+                diagRing.warn("NET_RESERVED_CHANNEL", "Dropped mod S2C packet targeting reserved channel marrow:world_id");
+                allOk = false;
+                if (target == NET_TARGET_TRACKING) { sentTracking = true; break; }
+                continue;
+            }
             String wireChannel = resolvePacketChannelName(chanHash);
             boolean pktTracking = (target == NET_TARGET_TRACKING);
             int wirePeer = (pktTracking || target == NET_TARGET_BROADCAST) ? 0 : target;
@@ -11713,6 +11753,11 @@ public final class HostCoreRuntime {
             drained++;
             int senderId = (int) meta[0];
             long chanHash = meta[2];
+            if (WorldIdentity.isReservedChannelHash(chanHash)) {
+                diagRing.warn("NET_RESERVED_CHANNEL", "Dropped mod C2S packet targeting reserved channel marrow:world_id");
+                allOk = false;
+                continue;
+            }
             String wireChannel = resolvePacketChannelName(chanHash);
             byte[] wireBytes = CHANNEL_MARROW_RAW.equals(wireChannel)
                 ? encodeMarrowRawFrame(chanHash, senderId, body)
@@ -11903,7 +11948,7 @@ public final class HostCoreRuntime {
 
     /** Registers a validated {@code namespace:path} custom network channel for codec synthesis. */
     public boolean registerNetChannel(String channelId) {
-        if (shutdownDone || !McntDefs.isValidChannelId(channelId)) {
+        if (shutdownDone || !McntDefs.isValidChannelId(channelId) || WorldIdentity.isReservedChannel(channelId)) {
             return false;
         }
         if (McntDefs.DEFAULT_CHANNELS.contains(channelId)
@@ -11928,7 +11973,7 @@ public final class HostCoreRuntime {
 
     /** Returns {@code true} when {@code channelId} is a built-in or registered custom channel. */
     public boolean isNetChannelAllowed(String channelId) {
-        if (channelId == null || !McntDefs.isValidChannelId(channelId)) {
+        if (channelId == null || !McntDefs.isValidChannelId(channelId) || WorldIdentity.isReservedChannel(channelId)) {
             return false;
         }
         return McntDefs.DEFAULT_CHANNELS.contains(channelId)
@@ -11969,6 +12014,10 @@ public final class HostCoreRuntime {
                 return false;
             }
             chanHash = Xxh64.le64(wireData, 0);
+            if (WorldIdentity.isReservedChannelHash(chanHash)) {
+                diagRing.warn("NET_RESERVED_CHANNEL", "Rejected inbound marrow:raw frame for reserved channel marrow:world_id");
+                return false;
+            }
             int wirePeer = Xxh64.le32(wireData, 8);
             bodyLen = Xxh64.le32(wireData, 12);
             if (bodyLen < 0 || bodyLen != wireData.length - hdr
