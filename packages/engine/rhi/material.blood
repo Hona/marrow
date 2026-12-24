@@ -1,0 +1,182 @@
+namespace rhi
+
+// Backend-neutral SPIR-V material and fullscreen post-pass descriptors.
+// Validated once at creation time so Vulkan (Renderpearl) and native Metal 3 (via SPIRV-Cross)
+// share one canonical contract for custom mod shaders, ribbons, decals, and post effects.
+
+/// Maximum shader parameter bytes carried by a `MaterialDesc` or `PostPassDesc` push-constant block.
+pub const MAX_MATERIAL_PUSH_BYTES: u32 = 128u32
+
+/// Maximum combined-image-sampler bindings per custom material.
+pub const MAX_MATERIAL_TEXTURES: u8 = 8u8
+
+/// High-level blend preset mapped onto `BlendState`.
+@derive(Copy, Eq)
+pub enum BlendPreset {
+    Opaque,
+    AlphaBlend,
+    PremultipliedAlpha,
+    Additive,
+    Multiply,
+}
+
+/// Converts a `BlendPreset` into its exact `BlendState`.
+@budget(max_heap_allocs: 0)
+pub fn blend_preset_state(preset: BlendPreset) -> BlendState {
+    match preset {
+        .Opaque => BlendState.opaque(),
+        .AlphaBlend => BlendState {
+            enabled: true,
+            src_color: .SrcAlpha,
+            dst_color: .OneMinusSrcAlpha,
+            color_op: .Add,
+            src_alpha: .One,
+            dst_alpha: .OneMinusSrcAlpha,
+            alpha_op: .Add,
+            write_mask: 0x0Fu8,
+        },
+        .PremultipliedAlpha => BlendState {
+            enabled: true,
+            src_color: .One,
+            dst_color: .OneMinusSrcAlpha,
+            color_op: .Add,
+            src_alpha: .One,
+            dst_alpha: .OneMinusSrcAlpha,
+            alpha_op: .Add,
+            write_mask: 0x0Fu8,
+        },
+        .Additive => BlendState {
+            enabled: true,
+            src_color: .SrcAlpha,
+            dst_color: .One,
+            color_op: .Add,
+            src_alpha: .Zero,
+            dst_alpha: .One,
+            alpha_op: .Add,
+            write_mask: 0x0Fu8,
+        },
+        .Multiply => BlendState {
+            enabled: true,
+            src_color: .DstColor,
+            dst_color: .Zero,
+            color_op: .Add,
+            src_alpha: .Zero,
+            dst_alpha: .One,
+            alpha_op: .Add,
+            write_mask: 0x0Fu8,
+        },
+    }
+}
+
+/// Render queue bucket controlling draw order for custom materials.
+@derive(Copy, Eq)
+pub enum MaterialQueue {
+    Opaque,
+    Cutout,
+    Decal,
+    Translucent,
+    Additive,
+    Overlay,
+}
+
+/// Declarative SPIR-V material descriptor for custom mod geometry, ribbons, and decals.
+@derive(Copy, Eq)
+pub struct MaterialDesc {
+    /// Draw-order bucket.
+    pub queue: MaterialQueue,
+    /// Blend preset applied to color attachment 0.
+    pub blend: BlendPreset,
+    /// Primitive topology (`Triangles` or `TriangleStrip` for standard meshes/ribbons).
+    pub topology: PrimitiveTopology,
+    /// Depth comparison function.
+    pub depth_compare: CompareOp,
+    /// Whether passing fragments write depth.
+    pub depth_write: bool,
+    /// Whether back-face culling is disabled (common for ribbons, foliage, and slashes).
+    pub double_sided: bool,
+    /// Whether the fragment shader reads the scene depth texture (soft particles, decals).
+    pub reads_scene_depth: bool,
+    /// Number of sampled texture bindings (`0..=MAX_MATERIAL_TEXTURES`).
+    pub texture_count: u8,
+    /// Push-constant block size in bytes (multiple of 4, `0..=MAX_MATERIAL_PUSH_BYTES`).
+    pub push_constant_bytes: u32,
+}
+
+/// Returns a sensible default opaque `MaterialDesc`.
+@budget(max_heap_allocs: 0)
+pub fn MaterialDesc.opaque() -> MaterialDesc {
+    MaterialDesc {
+        queue: .Opaque,
+        blend: .Opaque,
+        topology: .Triangles,
+        depth_compare: .LessThanOrEqual,
+        depth_write: true,
+        double_sided: false,
+        reads_scene_depth: false,
+        texture_count: 1u8,
+        push_constant_bytes: 0u32,
+    }
+}
+
+/// Returns a default additive VFX `MaterialDesc` (double-sided, depth-tested, no depth write).
+@budget(max_heap_allocs: 0)
+pub fn MaterialDesc.additive_vfx() -> MaterialDesc {
+    MaterialDesc {
+        queue: .Additive,
+        blend: .Additive,
+        topology: .Triangles,
+        depth_compare: .LessThanOrEqual,
+        depth_write: false,
+        double_sided: true,
+        reads_scene_depth: false,
+        texture_count: 1u8,
+        push_constant_bytes: 64u32,
+    }
+}
+
+/// Validates `desc` and its vertex/fragment SPIR-V module headers with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn validate_material(desc: MaterialDesc, vert_spv: [u8], frag_spv: [u8]) -> Result<(), RhiError> {
+    if desc.texture_count > MAX_MATERIAL_TEXTURES { return .Err(.InvalidArgument) }
+    if desc.push_constant_bytes > MAX_MATERIAL_PUSH_BYTES || (desc.push_constant_bytes & 3u32) != 0u32 {
+        return .Err(.InvalidArgument)
+    }
+    if desc.reads_scene_depth && desc.depth_write {
+        // Reading and writing the same scene depth attachment simultaneously is a hazard.
+        return .Err(.InvalidArgument)
+    }
+    match validate_spirv_header(vert_spv) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match validate_spirv_header(frag_spv) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    .Ok(())
+}
+
+/// Fullscreen post-processing pass descriptor ordered by `priority` (lower runs first).
+@derive(Copy, Eq)
+pub struct PostPassDesc {
+    /// Execution order relative to other mod post passes.
+    pub priority: i32,
+    /// Blend preset when compositing onto the main color target.
+    pub blend: BlendPreset,
+    /// Whether the pass samples the scene depth buffer.
+    pub reads_scene_depth: bool,
+    /// Push-constant block size in bytes (multiple of 4, `0..=MAX_MATERIAL_PUSH_BYTES`).
+    pub push_constant_bytes: u32,
+}
+
+/// Validates a fullscreen `PostPassDesc` and its fragment SPIR-V header.
+@budget(max_heap_allocs: 0)
+pub fn validate_post_pass(desc: PostPassDesc, frag_spv: [u8]) -> Result<(), RhiError> {
+    if desc.push_constant_bytes > MAX_MATERIAL_PUSH_BYTES || (desc.push_constant_bytes & 3u32) != 0u32 {
+        return .Err(.InvalidArgument)
+    }
+    match validate_spirv_header(frag_spv) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}

@@ -1,0 +1,620 @@
+namespace mesh
+
+// Blockbench `.bbmodel` (v4+) JSON importer.
+// Converts cubes (with `from`, `to`, `inflate`, `origin`, XYZ Euler `rotation`, and 6 faces),
+// recursive `outliner` bone groups (topologically ordered with `parent: i16`), `locator`
+// elements, texture metadata, and `animations` keyframes into block units (`1/16` px) and
+// a GPU-ready `Vertex32Builder` tagged with each cube's owning `bone_id` and `mat_id`.
+
+/// Maximum number of bones imported from one `.bbmodel` (matches `Vertex32` `u8` bone index).
+pub const BB_MAX_BONES: u64 = 255u64
+
+/// Maximum number of elements imported from one `.bbmodel`.
+pub const BB_MAX_ELEMENTS: u64 = 16384u64
+
+/// Maximum outliner recursion depth (guards against deeply nested untrusted JSON).
+pub const BB_MAX_DEPTH: u32 = 64u32
+
+/// Keyframe channel in a Blockbench animation.
+@derive(Copy, Eq)
+pub enum BbChannel {
+    Position,
+    Rotation,
+    Scale,
+}
+
+/// Keyframe interpolation mode in a Blockbench animation.
+@derive(Copy, Eq)
+pub enum BbInterp {
+    Linear,
+    Step,
+    CatmullRom,
+}
+
+/// One topologically ordered bone group from a `.bbmodel` `outliner`.
+pub struct BbBone {
+    /// Bone group name.
+    pub name: str,
+    /// Blockbench UUID string (used to match `animations[].animators`).
+    pub uuid: str,
+    /// Parent bone index (`-1` for roots; strictly less than this bone's index otherwise).
+    pub parent: i16,
+    /// Pivot in block units (`origin / 16.0`).
+    pub pivot: [f32; 3],
+    /// Bind-pose XYZ Euler rotation in degrees.
+    pub rotation_deg: [f32; 3],
+}
+
+/// Named attachment socket imported from a `.bbmodel` `locator` element.
+pub struct BbLocator {
+    /// Locator name.
+    pub name: str,
+    /// Owning bone index (`0` when unparented).
+    pub bone: u8,
+    /// Position in block units (`position / 16.0`).
+    pub pos: [f32; 3],
+}
+
+/// Texture entry metadata imported from `.bbmodel` `textures`.
+pub struct BbTexture {
+    /// Texture display name.
+    pub name: str,
+    /// Texture width in pixels (`0` when omitted).
+    pub width: u32,
+    /// Texture height in pixels (`0` when omitted).
+    pub height: u32,
+}
+
+/// One keyframe inside a `BbClip`.
+@derive(Copy, Eq)
+pub struct BbKeyframe {
+    /// Target bone index in `BbModel.bones`.
+    pub bone: u8,
+    /// Animated transform channel.
+    pub channel: BbChannel,
+    /// Interpolation mode.
+    pub interp: BbInterp,
+    /// Timestamp in seconds (`>= 0`).
+    pub time_s: f32,
+    /// Value: block units for `Position`, degrees for `Rotation`, factor for `Scale`.
+    pub value: [f32; 3],
+}
+
+/// One animation clip imported from `.bbmodel` `animations`.
+pub struct BbClip {
+    /// Clip name.
+    pub name: str,
+    /// Total duration in seconds.
+    pub length_s: f32,
+    /// `true` when `loop == "loop"`.
+    pub looping: bool,
+    /// Imported bone keyframes (unresolved/non-bone animators are skipped).
+    pub keyframes: Vec<BbKeyframe>,
+}
+
+/// Parsed Blockbench `.bbmodel` asset ready for `Vertex32` upload and `anim.Skeleton` conversion.
+pub struct BbModel {
+    /// Model name (empty if omitted).
+    pub name: str,
+    /// UV resolution width in pixels (`>= 1`).
+    pub tex_width: u32,
+    /// UV resolution height in pixels (`>= 1`).
+    pub tex_height: u32,
+    /// Topologically ordered bone hierarchy.
+    pub bones: Vec<BbBone>,
+    /// Named attachment locators.
+    pub locators: Vec<BbLocator>,
+    /// Declared texture metadata in index order.
+    pub textures: Vec<BbTexture>,
+    /// Imported animation clips.
+    pub clips: Vec<BbClip>,
+    /// Baked cube geometry in block units (`joints[0] = bone_id`, `joints[1] = texture_idx`).
+    pub mesh: Vertex32Builder,
+}
+
+@derive(Copy, Eq)
+priv struct BbFace {
+    pub present: bool,
+    pub uv: [f32; 4],
+    pub tex: u8,
+}
+
+priv struct BbRawElem {
+    pub is_locator: bool,
+    pub is_cube: bool,
+    pub visible: bool,
+    pub name: str,
+    pub uuid: str,
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+    pub origin: [f32; 3],
+    pub rot_deg: [f32; 3],
+    pub inflate: f32,
+    pub faces: [BbFace; 6],
+}
+
+priv struct BbElemBone {
+    pub uuid: str,
+    pub bone: u8,
+}
+
+priv fn bb_next_field(mut it: std.json.Cursor) -> Option<std.json.Field> fails { MeshError } {
+    try { it.next_field()? } catch { std.json.Bad { .. } => fail MeshError.InvalidJson }
+}
+
+priv fn bb_next_elem(mut it: std.json.Cursor) -> Option<std.json.Cursor> fails { MeshError } {
+    try { it.next_elem()? } catch { std.json.Bad { .. } => fail MeshError.InvalidJson }
+}
+
+priv fn bb_f32_or_str(c: std.json.Cursor) -> f32 fails { MeshError } {
+    match cursor_kind(c)? {
+        .Number => cursor_f32(c)?,
+        .Str => {
+            let s: str = cursor_str(c)?
+            let raw: [u8] = s
+            let nc: std.json.Cursor = std.json.Cursor.new(raw)
+            try {
+                let .Some(d) = nc.next_doc()? else { return 0.0f32 }
+                let f: f32 = d.as_f64()?.to_f32()
+                if std.f32.is_finite(f) { f } else { 0.0f32 }
+            } catch {
+                std.json.Bad { .. } => 0.0f32,
+            }
+        },
+        _ => 0.0f32,
+    }
+}
+
+priv fn bb_parse_face(c: std.json.Cursor) -> BbFace fails { MeshError } {
+    match cursor_kind(c)? {
+        .Object => (),
+        _ => fail MeshError.InvalidModel,
+    }
+    let uv: [f32; 4] = [0.0f32, 0.0f32, 16.0f32, 16.0f32]
+    let has_uv: bool = false
+    let has_tex: bool = true
+    let tex: u8 = 0u8
+    let it: std.json.Cursor = c
+    while true {
+        let .Some(fld) = bb_next_field(mut it)? else { break }
+        if fld.key_eq("uv") {
+            uv = parse_vec4(fld.value)?
+            has_uv = true
+        } else if fld.key_eq("texture") {
+            match cursor_kind(fld.value)? {
+                .Null => { has_tex = false },
+                .Number => {
+                    let ti: i64 = cursor_i64(fld.value)?
+                    if ti >= 0i64 && ti <= 255i64 { tex = ti.to_u8() } else { has_tex = false }
+                },
+                _ => (),
+            }
+        }
+    }
+    BbFace { present: has_uv && has_tex, uv: uv, tex: tex }
+}
+
+priv fn bb_parse_element(c: std.json.Cursor) -> BbRawElem fails { MeshError } {
+    match cursor_kind(c)? {
+        .Object => (),
+        _ => fail MeshError.InvalidModel,
+    }
+    let empty_f: BbFace = BbFace { present: false, uv: [0.0f32; 4], tex: 0u8 }
+    let e: BbRawElem = BbRawElem {
+        is_locator: false,
+        is_cube: true,
+        visible: true,
+        name: "",
+        uuid: "",
+        from: [0.0f32; 3],
+        to: [0.0f32; 3],
+        origin: [0.0f32; 3],
+        rot_deg: [0.0f32; 3],
+        inflate: 0.0f32,
+        faces: [empty_f; 6],
+    }
+    let it: std.json.Cursor = c
+    while true {
+        let .Some(fld) = bb_next_field(mut it)? else { break }
+        if fld.key_eq("type") {
+            let ty: str = cursor_str(fld.value)?
+            if ty == "locator" {
+                e.is_locator = true
+                e.is_cube = false
+            } else if ty == "cube" {
+                e.is_cube = true
+            } else {
+                e.is_cube = false
+            }
+        } else if fld.key_eq("name") {
+            e.name = cursor_str(fld.value)?
+        } else if fld.key_eq("uuid") {
+            e.uuid = cursor_str(fld.value)?
+        } else if fld.key_eq("visibility") {
+            e.visible = cursor_bool(fld.value)?
+        } else if fld.key_eq("from") {
+            e.from = parse_vec3(fld.value)?
+        } else if fld.key_eq("to") {
+            e.to = parse_vec3(fld.value)?
+        } else if fld.key_eq("position") {
+            e.from = parse_vec3(fld.value)?
+        } else if fld.key_eq("origin") {
+            e.origin = parse_vec3(fld.value)?
+        } else if fld.key_eq("rotation") {
+            e.rot_deg = parse_vec3(fld.value)?
+        } else if fld.key_eq("inflate") {
+            e.inflate = cursor_f32(fld.value)?
+        } else if fld.key_eq("faces") {
+            match cursor_kind(fld.value)? {
+                .Object => (),
+                _ => fail MeshError.InvalidModel,
+            }
+            let fit: std.json.Cursor = fld.value
+            while true {
+                let .Some(ff) = bb_next_field(mut fit)? else { break }
+                if ff.key_eq("down") { e.faces[0u64] = bb_parse_face(ff.value)? }
+                else if ff.key_eq("up") { e.faces[1u64] = bb_parse_face(ff.value)? }
+                else if ff.key_eq("north") { e.faces[2u64] = bb_parse_face(ff.value)? }
+                else if ff.key_eq("south") { e.faces[3u64] = bb_parse_face(ff.value)? }
+                else if ff.key_eq("west") { e.faces[4u64] = bb_parse_face(ff.value)? }
+                else if ff.key_eq("east") { e.faces[5u64] = bb_parse_face(ff.value)? }
+            }
+        }
+    }
+    e
+}
+
+priv fn bb_walk_outliner(
+    c: std.json.Cursor,
+    parent: i16,
+    depth: u32,
+    mut bones: Vec<BbBone>,
+    mut links: Vec<BbElemBone>,
+) fails { MeshError } {
+    if depth > BB_MAX_DEPTH { fail MeshError.InvalidModel }
+    match cursor_kind(c)? {
+        .Array => (),
+        _ => fail MeshError.InvalidModel,
+    }
+    let it: std.json.Cursor = c
+    while true {
+        let .Some(node) = bb_next_elem(mut it)? else { break }
+        match cursor_kind(node)? {
+            .Str => {
+                let uid: str = cursor_str(node)?
+                let bi: u8 = if parent >= 0i16 { parent.to_u8() } else { 0u8 }
+                links.push(BbElemBone { uuid: uid, bone: bi })
+            },
+            .Object => {
+                if bones.len() >= BB_MAX_BONES { fail MeshError.InvalidModel }
+                let name: str = ""
+                let uuid: str = ""
+                let origin: [f32; 3] = [0.0f32; 3]
+                let rot: [f32; 3] = [0.0f32; 3]
+                let has_children: bool = false
+                let nit: std.json.Cursor = node
+                while true {
+                    let .Some(fld) = bb_next_field(mut nit)? else { break }
+                    if fld.key_eq("name") { name = cursor_str(fld.value)? }
+                    else if fld.key_eq("uuid") { uuid = cursor_str(fld.value)? }
+                    else if fld.key_eq("origin") { origin = parse_vec3(fld.value)? }
+                    else if fld.key_eq("rotation") { rot = parse_vec3(fld.value)? }
+                    else if fld.key_eq("children") { has_children = true }
+                }
+                let my_idx: i16 = bones.len().to_i16()
+                let s: f32 = 1.0f32 / 16.0f32
+                bones.push(BbBone {
+                    name: name,
+                    uuid: uuid,
+                    parent: parent,
+                    pivot: [origin[0u64] * s, origin[1u64] * s, origin[2u64] * s],
+                    rotation_deg: rot,
+                })
+                if has_children {
+                    let nit2: std.json.Cursor = node
+                    while true {
+                        let .Some(fld2) = bb_next_field(mut nit2)? else { break }
+                        if fld2.key_eq("children") {
+                            bb_walk_outliner(fld2.value, my_idx, depth + 1u32, mut bones, mut links)?
+                            break
+                        }
+                    }
+                }
+            },
+            _ => fail MeshError.InvalidModel,
+        }
+    }
+}
+
+priv fn bb_find_elem_bone(links: [BbElemBone], uuid: str) -> u8 {
+    if uuid == "" { return 0u8 }
+    let i: u64 = 0u64
+    while i < links.len() {
+        if links[i].uuid == uuid { return links[i].bone }
+        i += 1u64
+    }
+    0u8
+}
+
+priv fn bb_rot_xyz(p: [f32; 3], origin: [f32; 3], deg: [f32; 3]) -> [f32; 3] {
+    if deg[0u64] == 0.0f32 && deg[1u64] == 0.0f32 && deg[2u64] == 0.0f32 { return p }
+    let k: f64 = 0.017453292519943295f64
+    let x: f64 = (p[0u64] - origin[0u64]).to_f64()
+    let y: f64 = (p[1u64] - origin[1u64]).to_f64()
+    let z: f64 = (p[2u64] - origin[2u64]).to_f64()
+    let cx: f64 = std.f64.cos(deg[0u64].to_f64() * k)
+    let sx: f64 = std.f64.sin(deg[0u64].to_f64() * k)
+    let y1: f64 = y * cx - z * sx
+    let z1: f64 = y * sx + z * cx
+    let cy: f64 = std.f64.cos(deg[1u64].to_f64() * k)
+    let sy: f64 = std.f64.sin(deg[1u64].to_f64() * k)
+    let x2: f64 = x * cy + z1 * sy
+    let z2: f64 = -x * sy + z1 * cy
+    let cz: f64 = std.f64.cos(deg[2u64].to_f64() * k)
+    let sz: f64 = std.f64.sin(deg[2u64].to_f64() * k)
+    let x3: f64 = x2 * cz - y1 * sz
+    let y3: f64 = x2 * sz + y1 * cz
+    [x3.to_f32() + origin[0u64], y3.to_f32() + origin[1u64], z2.to_f32() + origin[2u64]]
+}
+
+priv fn bb_emit_face(
+    mut b: Vertex32Builder,
+    f: BbFace,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    p3: [f32; 3],
+    n: [f32; 3],
+    origin: [f32; 3],
+    rot_deg: [f32; 3],
+    inv_w: f32,
+    inv_h: f32,
+    bone: u8,
+) {
+    if !f.present { return }
+    let z: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let uv: SpriteUv = SpriteUv {
+        u0: math.clamp01(f.uv[0u64] * inv_w),
+        v0: math.clamp01(f.uv[1u64] * inv_h),
+        u1: math.clamp01(f.uv[2u64] * inv_w),
+        v1: math.clamp01(f.uv[3u64] * inv_h),
+    }
+    let _: u32 = Vertex32Builder.emit_quad(
+        mut b,
+        bb_rot_xyz(p0, origin, rot_deg),
+        bb_rot_xyz(p1, origin, rot_deg),
+        bb_rot_xyz(p2, origin, rot_deg),
+        bb_rot_xyz(p3, origin, rot_deg),
+        bb_rot_xyz(n, z, rot_deg),
+        uv,
+        f.tex,
+        bone,
+    )
+}
+
+priv fn bb_parse_animations(c: std.json.Cursor, bones: [BbBone]) -> Vec<BbClip> fails { MeshError } {
+    let out: Vec<BbClip> = Vec.new<BbClip>()
+    match cursor_kind(c)? {
+        .Array => (),
+        _ => return out,
+    }
+    let it: std.json.Cursor = c
+    while true {
+        let .Some(ac) = bb_next_elem(mut it)? else { break }
+        match cursor_kind(ac)? {
+            .Object => (),
+            _ => continue,
+        }
+        let name: str = ""
+        let length_s: f32 = 0.0f32
+        let looping: bool = false
+        let kfs: Vec<BbKeyframe> = Vec.new<BbKeyframe>()
+        let ait: std.json.Cursor = ac
+        while true {
+            let .Some(fld) = bb_next_field(mut ait)? else { break }
+            if fld.key_eq("name") { name = cursor_str(fld.value)? }
+            else if fld.key_eq("length") { length_s = math.clamp_f32(cursor_f32(fld.value)?, 0.0f32, 3600.0f32) }
+            else if fld.key_eq("loop") {
+                if cursor_kind(fld.value)? is .Str { looping = cursor_str(fld.value)? == "loop" }
+            } else if fld.key_eq("animators") && (cursor_kind(fld.value)? is .Object) {
+                let mit: std.json.Cursor = fld.value
+                while true {
+                    let .Some(mf) = bb_next_field(mut mit)? else { break }
+                    let bi_opt: Option<u8> = .None
+                    let bsi: u64 = 0u64
+                    while bsi < bones.len() {
+                        if bones[bsi].uuid != "" && mf.key_eq(bones[bsi].uuid) {
+                            bi_opt = .Some(bsi.to_u8())
+                            break
+                        }
+                        bsi += 1u64
+                    }
+                    let .Some(bi) = bi_opt else { continue }
+                    if !(cursor_kind(mf.value)? is .Object) { continue }
+                    let bit: std.json.Cursor = mf.value
+                    while true {
+                        let .Some(bf) = bb_next_field(mut bit)? else { break }
+                        if !bf.key_eq("keyframes") || !(cursor_kind(bf.value)? is .Array) { continue }
+                        let kit: std.json.Cursor = bf.value
+                        while true {
+                            let .Some(kc) = bb_next_elem(mut kit)? else { break }
+                            if !(cursor_kind(kc)? is .Object) { continue }
+                            let ch_opt: Option<BbChannel> = .None
+                            let interp: BbInterp = .Linear
+                            let time_s: f32 = 0.0f32
+                            let val: [f32; 3] = [0.0f32; 3]
+                            let kfit: std.json.Cursor = kc
+                            while true {
+                                let .Some(kf) = bb_next_field(mut kfit)? else { break }
+                                if kf.key_eq("channel") {
+                                    let cs: str = cursor_str(kf.value)?
+                                    if cs == "position" { ch_opt = .Some(.Position) }
+                                    else if cs == "rotation" { ch_opt = .Some(.Rotation) }
+                                    else if cs == "scale" { ch_opt = .Some(.Scale) }
+                                } else if kf.key_eq("interpolation") {
+                                    let is_: str = cursor_str(kf.value)?
+                                    if is_ == "step" { interp = .Step }
+                                    else if is_ == "catmullrom" { interp = .CatmullRom }
+                                } else if kf.key_eq("time") {
+                                    time_s = math.clamp_f32(cursor_f32(kf.value)?, 0.0f32, 3600.0f32)
+                                } else if kf.key_eq("data_points") && (cursor_kind(kf.value)? is .Array) {
+                                    let dit: std.json.Cursor = kf.value
+                                    if bb_next_elem(mut dit)? is .Some(dp) {
+                                        if cursor_kind(dp)? is .Object {
+                                            let dpit: std.json.Cursor = dp
+                                            while true {
+                                                let .Some(df) = bb_next_field(mut dpit)? else { break }
+                                                if df.key_eq("x") { val[0u64] = bb_f32_or_str(df.value)? }
+                                                else if df.key_eq("y") { val[1u64] = bb_f32_or_str(df.value)? }
+                                                else if df.key_eq("z") { val[2u64] = bb_f32_or_str(df.value)? }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if ch_opt is .Some(ch) {
+                                let scaled: [f32; 3] = match ch {
+                                    .Position => [val[0u64] / 16.0f32, val[1u64] / 16.0f32, val[2u64] / 16.0f32],
+                                    _ => val,
+                                }
+                                kfs.push(BbKeyframe { bone: bi, channel: ch, interp: interp, time_s: time_s, value: scaled })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(BbClip { name: name, length_s: length_s, looping: looping, keyframes: kfs })
+    }
+    out
+}
+
+/// Parses a Blockbench `.bbmodel` JSON document into bones, locators, clips, and `Vertex32` geometry.
+pub fn parse_bbmodel(src: str) -> BbModel fails { MeshError } {
+    let root: std.json.Cursor = open_single_json_object(src)?
+    let name: str = ""
+    let tw: u32 = 16u32
+    let th: u32 = 16u32
+    let elems: Vec<BbRawElem> = Vec.new<BbRawElem>()
+    let bones: Vec<BbBone> = Vec.new<BbBone>()
+    let links: Vec<BbElemBone> = Vec.new<BbElemBone>()
+    let textures: Vec<BbTexture> = Vec.new<BbTexture>()
+    let has_anims: bool = false
+
+    let it: std.json.Cursor = root
+    while true {
+        let .Some(fld) = bb_next_field(mut it)? else { break }
+        if fld.key_eq("name") && (cursor_kind(fld.value)? is .Str) {
+            name = cursor_str(fld.value)?
+        } else if fld.key_eq("resolution") && (cursor_kind(fld.value)? is .Object) {
+            let rit: std.json.Cursor = fld.value
+            while true {
+                let .Some(rf) = bb_next_field(mut rit)? else { break }
+                if rf.key_eq("width") {
+                    let w: i64 = cursor_i64(rf.value)?
+                    if w <= 0i64 || w > 16384i64 { fail MeshError.InvalidModel }
+                    tw = w.to_u32()
+                } else if rf.key_eq("height") {
+                    let h: i64 = cursor_i64(rf.value)?
+                    if h <= 0i64 || h > 16384i64 { fail MeshError.InvalidModel }
+                    th = h.to_u32()
+                }
+            }
+        } else if fld.key_eq("elements") {
+            match cursor_kind(fld.value)? {
+                .Array => (),
+                _ => fail MeshError.InvalidModel,
+            }
+            let eit: std.json.Cursor = fld.value
+            while true {
+                let .Some(ec) = bb_next_elem(mut eit)? else { break }
+                if elems.len() >= BB_MAX_ELEMENTS { fail MeshError.InvalidModel }
+                elems.push(bb_parse_element(ec)?)
+            }
+        } else if fld.key_eq("outliner") {
+            bb_walk_outliner(fld.value, -1i16, 0u32, mut bones, mut links)?
+        } else if fld.key_eq("textures") && (cursor_kind(fld.value)? is .Array) {
+            let tit: std.json.Cursor = fld.value
+            while true {
+                let .Some(tc) = bb_next_elem(mut tit)? else { break }
+                if !(cursor_kind(tc)? is .Object) { continue }
+                let tn: str = ""
+                let w: u32 = 0u32
+                let h: u32 = 0u32
+                let tfit: std.json.Cursor = tc
+                while true {
+                    let .Some(tf) = bb_next_field(mut tfit)? else { break }
+                    if tf.key_eq("name") && (cursor_kind(tf.value)? is .Str) { tn = cursor_str(tf.value)? }
+                    else if tf.key_eq("width") && (cursor_kind(tf.value)? is .Number) {
+                        let v: i64 = cursor_i64(tf.value)?
+                        if v > 0i64 && v <= 16384i64 { w = v.to_u32() }
+                    } else if tf.key_eq("height") && (cursor_kind(tf.value)? is .Number) {
+                        let v: i64 = cursor_i64(tf.value)?
+                        if v > 0i64 && v <= 16384i64 { h = v.to_u32() }
+                    }
+                }
+                textures.push(BbTexture { name: tn, width: w, height: h })
+            }
+        } else if fld.key_eq("animations") {
+            has_anims = true
+        }
+    }
+
+    let clips: Vec<BbClip> = Vec.new<BbClip>()
+    if has_anims {
+        let it2: std.json.Cursor = root
+        while true {
+            let .Some(fld2) = bb_next_field(mut it2)? else { break }
+            if fld2.key_eq("animations") {
+                clips = bb_parse_animations(fld2.value, bones)?
+                break
+            }
+        }
+    }
+
+    let s: f32 = 1.0f32 / 16.0f32
+    let inv_w: f32 = 1.0f32 / tw.to_f32()
+    let inv_h: f32 = 1.0f32 / th.to_f32()
+    let locators: Vec<BbLocator> = Vec.new<BbLocator>()
+    let builder: Vertex32Builder = Vertex32Builder.with_capacity(elems.len() * 24u64, elems.len() * 36u64)
+
+    let i: u64 = 0u64
+    while i < elems.len() {
+        let e: BbRawElem = elems[i]
+        let bone: u8 = bb_find_elem_bone(links, e.uuid)
+        if e.is_locator {
+            locators.push(BbLocator {
+                name: e.name,
+                bone: bone,
+                pos: [e.from[0u64] * s, e.from[1u64] * s, e.from[2u64] * s],
+            })
+        } else if e.is_cube && e.visible {
+            let x0: f32 = (e.from[0u64] - e.inflate) * s
+            let y0: f32 = (e.from[1u64] - e.inflate) * s
+            let z0: f32 = (e.from[2u64] - e.inflate) * s
+            let x1: f32 = (e.to[0u64] + e.inflate) * s
+            let y1: f32 = (e.to[1u64] + e.inflate) * s
+            let z1: f32 = (e.to[2u64] + e.inflate) * s
+            let orig: [f32; 3] = [e.origin[0u64] * s, e.origin[1u64] * s, e.origin[2u64] * s]
+            // Down (-Y), Up (+Y), North (-Z), South (+Z), West (-X), East (+X), CCW [TL, BL, BR, TR].
+            bb_emit_face(mut builder, e.faces[0u64], [x0, y0, z1], [x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [0.0f32, -1.0f32, 0.0f32], orig, e.rot_deg, inv_w, inv_h, bone)
+            bb_emit_face(mut builder, e.faces[1u64], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [0.0f32, 1.0f32, 0.0f32], orig, e.rot_deg, inv_w, inv_h, bone)
+            bb_emit_face(mut builder, e.faces[2u64], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [0.0f32, 0.0f32, -1.0f32], orig, e.rot_deg, inv_w, inv_h, bone)
+            bb_emit_face(mut builder, e.faces[3u64], [x0, y1, z1], [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [0.0f32, 0.0f32, 1.0f32], orig, e.rot_deg, inv_w, inv_h, bone)
+            bb_emit_face(mut builder, e.faces[4u64], [x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [-1.0f32, 0.0f32, 0.0f32], orig, e.rot_deg, inv_w, inv_h, bone)
+            bb_emit_face(mut builder, e.faces[5u64], [x1, y1, z1], [x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [1.0f32, 0.0f32, 0.0f32], orig, e.rot_deg, inv_w, inv_h, bone)
+        }
+        i += 1u64
+    }
+
+    BbModel {
+        name: name,
+        tex_width: tw,
+        tex_height: th,
+        bones: bones,
+        locators: locators,
+        textures: textures,
+        clips: clips,
+        mesh: builder,
+    }
+}

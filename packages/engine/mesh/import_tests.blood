@@ -1,0 +1,94 @@
+namespace mesh
+
+priv fn imp_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn imp_push_f32(mut out: Vec<u8>, v: f32) {
+    imp_push_u32(mut out, v.to_bits())
+}
+
+priv fn imp_build_glb(json_s: str, bin: [u8]) -> Vec<u8> {
+    let jb: [u8] = json_s
+    let j_pad: u64 = (4u64 - (jb.len() & 3u64)) & 3u64
+    let b_pad: u64 = (4u64 - (bin.len() & 3u64)) & 3u64
+    let j_len: u64 = jb.len() + j_pad
+    let b_len: u64 = bin.len() + b_pad
+    let total: u64 = 12u64 + 8u64 + j_len + 8u64 + b_len
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    imp_push_u32(mut out, GLB_MAGIC)
+    imp_push_u32(mut out, 2u32)
+    imp_push_u32(mut out, total.to_u32())
+    imp_push_u32(mut out, j_len.to_u32())
+    imp_push_u32(mut out, GLB_CHUNK_JSON)
+    let i: u64 = 0u64
+    while i < jb.len() { out.push(jb[i]); i += 1u64 }
+    let p: u64 = 0u64
+    while p < j_pad { out.push(0x20u8); p += 1u64 }
+    imp_push_u32(mut out, b_len.to_u32())
+    imp_push_u32(mut out, GLB_CHUNK_BIN)
+    let k: u64 = 0u64
+    while k < bin.len() { out.push(bin[k]); k += 1u64 }
+    let q: u64 = 0u64
+    while q < b_pad { out.push(0u8); q += 1u64 }
+    out
+}
+
+test "bbmodel imports bones locators cubes and animation keyframes" {
+    let src: str = "{\"name\":\"turret\",\"resolution\":{\"width\":32,\"height\":32},\"textures\":[{\"name\":\"turret.png\",\"width\":32,\"height\":32}],\"elements\":[{\"type\":\"cube\",\"name\":\"head_box\",\"uuid\":\"e1\",\"from\":[0,0,0],\"to\":[16,16,16],\"origin\":[8,8,8],\"rotation\":[0,90,0],\"faces\":{\"north\":{\"uv\":[0,0,16,16],\"texture\":0},\"up\":{\"uv\":[0,0,16,16],\"texture\":0},\"down\":{\"uv\":[0,0,16,16],\"texture\":null}}},{\"type\":\"locator\",\"name\":\"muzzle\",\"uuid\":\"loc1\",\"position\":[8,12,0]}],\"outliner\":[{\"name\":\"root\",\"uuid\":\"b0\",\"origin\":[0,0,0],\"children\":[{\"name\":\"head\",\"uuid\":\"b1\",\"origin\":[8,8,8],\"children\":[\"e1\",\"loc1\"]}]}],\"animations\":[{\"name\":\"idle\",\"length\":1.0,\"loop\":\"loop\",\"animators\":{\"b1\":{\"keyframes\":[{\"channel\":\"position\",\"interpolation\":\"catmullrom\",\"time\":0.5,\"data_points\":[{\"x\":\"0\",\"y\":8,\"z\":0}]}]}}}]}"
+    let m: BbModel = try { parse_bbmodel(src)? } catch { _ => { assert false; return } }
+    assert m.name == "turret" && m.tex_width == 32u32 && m.tex_height == 32u32
+    assert m.bones.len() == 2u64
+    assert m.bones[0u64].parent == -1i16 && m.bones[1u64].parent == 0i16
+    assert m.bones[1u64].pivot[0u64] == 0.5f32
+    assert m.locators.len() == 1u64 && m.locators[0u64].bone == 1u8 && m.locators[0u64].pos[1u64] == 0.75f32
+    // 2 visible faces (north + up; down has texture:null) => 8 verts, 12 indices.
+    assert m.mesh.vertex_count() == 8u64 && m.mesh.index_count() == 12u64
+    // Vertex 0 joints[0] (offset 24) is bone 1 (head).
+    assert m.mesh.verts[24u64] == 1u8
+    assert m.clips.len() == 1u64 && m.clips[0u64].looping && m.clips[0u64].keyframes.len() == 1u64
+    let kf: BbKeyframe = m.clips[0u64].keyframes[0u64]
+    assert kf.bone == 1u8 && kf.interp == .CatmullRom && kf.value[1u64] == 0.5f32
+}
+
+test "bbmodel rejects invalid resolution and malformed json" {
+    let bad1: bool = try { let _: BbModel = parse_bbmodel("{\"resolution\":{\"width\":0,\"height\":16}}")?; false } catch { _ => true }
+    let bad2: bool = try { let _: BbModel = parse_bbmodel("{not json")?; false } catch { _ => true }
+    assert bad1 && bad2
+}
+
+test "glb imports skinned indexed triangle and rejects out-of-bounds payloads" {
+    // 3 positions (36 B) + 3 u8x4 joints (12 B) + 3 f32x4 weights (48 B) + 3 u16 indices (6 B)
+    let bin: Vec<u8> = Vec.new<u8>()
+    imp_push_f32(mut bin, 0.0f32); imp_push_f32(mut bin, 0.0f32); imp_push_f32(mut bin, 0.0f32)
+    imp_push_f32(mut bin, 1.0f32); imp_push_f32(mut bin, 0.0f32); imp_push_f32(mut bin, 0.0f32)
+    imp_push_f32(mut bin, 0.0f32); imp_push_f32(mut bin, 1.0f32); imp_push_f32(mut bin, 0.0f32)
+    let j: u32 = 0u32
+    while j < 3u32 { bin.push(2u8); bin.push(3u8); bin.push(0u8); bin.push(0u8); j += 1u32 }
+    let w: u32 = 0u32
+    while w < 3u32 { imp_push_f32(mut bin, 0.5f32); imp_push_f32(mut bin, 0.5f32); imp_push_f32(mut bin, 0.0f32); imp_push_f32(mut bin, 0.0f32); w += 1u32 }
+    bin.push(0u8); bin.push(0u8); bin.push(1u8); bin.push(0u8); bin.push(2u8); bin.push(0u8)
+
+    let js: str = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{}],\"materials\":[{}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":12},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":6}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":3,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2},\"indices\":3,\"material\":0}]}]}"
+    let glb: Vec<u8> = imp_build_glb(js, bin)
+    let sc: GlbScene = try { parse_glb(glb)? } catch { _ => { assert false; return } }
+    assert sc.node_count == 1u32 && sc.material_count == 1u32
+    assert sc.primitives.len() == 1u64 && sc.primitives[0u64].skinned && sc.primitives[0u64].index_count == 3u32
+    assert sc.mesh.vertex_count() == 3u64 && sc.mesh.index_count() == 3u64
+    // Weights sum to exactly 255 (128 + 127).
+    let ws: u32 = sc.mesh.verts[28u64].to_u32() + sc.mesh.verts[29u64].to_u32() + sc.mesh.verts[30u64].to_u32() + sc.mesh.verts[31u64].to_u32()
+    assert ws == 255u32 && sc.mesh.verts[24u64] == 2u8 && sc.mesh.verts[25u64] == 3u8
+
+    // Out-of-bounds index (99 >= 3) must fail.
+    bin[100u64] = 99u8
+    let bad_glb: Vec<u8> = imp_build_glb(js, bin)
+    let rej_idx: bool = try { let _: GlbScene = parse_glb(bad_glb)?; false } catch { _ => true }
+    assert rej_idx
+
+    // Truncated buffer must fail.
+    let rej_trunc: bool = try { let _: GlbScene = parse_glb(glb[0u64..16u64])?; false } catch { _ => true }
+    assert rej_trunc
+}

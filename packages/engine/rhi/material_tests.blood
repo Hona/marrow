@@ -1,0 +1,37 @@
+namespace rhi
+
+priv fn mat_valid_spv() -> [u8; 20] {
+    [
+        0x03u8, 0x02u8, 0x23u8, 0x07u8, // magic
+        0x00u8, 0x00u8, 0x01u8, 0x00u8, // version 1.0
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, // generator
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, // bound = 1
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, // schema = 0
+    ]
+}
+
+test "rhi material and post-pass validation catches hazards and bad spirv" {
+    let spv: [u8; 20] = mat_valid_spv()
+    let m: MaterialDesc = MaterialDesc.additive_vfx()
+    assert validate_material(m, spv, spv) is .Ok(_)
+    let bs: BlendState = blend_preset_state(.Additive)
+    assert bs.enabled && bs.src_color == .SrcAlpha && bs.dst_color == .One
+
+    // Depth read+write hazard rejected.
+    let haz: MaterialDesc = MaterialDesc.opaque()
+    haz.reads_scene_depth = true
+    assert validate_material(haz, spv, spv) is .Err(.InvalidArgument)
+
+    // Unaligned push constants rejected.
+    let bad_pc: MaterialDesc = MaterialDesc.opaque()
+    bad_pc.push_constant_bytes = 6u32
+    assert validate_material(bad_pc, spv, spv) is .Err(.InvalidArgument)
+
+    // Bad SPIR-V rejected.
+    let bad_spv: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert validate_material(m, bad_spv, spv) is .Err(.InvalidSpirv)
+
+    let pp: PostPassDesc = PostPassDesc { priority: 100i32, blend: .Opaque, reads_scene_depth: true, push_constant_bytes: 32u32 }
+    assert validate_post_pass(pp, spv) is .Ok(_)
+    assert validate_post_pass(pp, bad_spv) is .Err(.InvalidSpirv)
+}

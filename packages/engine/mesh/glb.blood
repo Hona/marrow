@@ -1,0 +1,463 @@
+namespace mesh
+
+// Strict, bounds-checked glTF 2.0 binary (`.glb`) importer.
+// Decodes `POSITION`, optional `NORMAL`, `TEXCOORD_0`, `JOINTS_0` (u8/u16), and `WEIGHTS_0`
+// (f32/u8/u16, renormalized to sum to 255), plus `u8`/`u16`/`u32` triangle indices into
+// Marrow's packed 32-byte `Vertex32Builder`. Rejects truncated, misaligned, or out-of-bounds
+// chunks, bufferViews, accessors, and indices.
+
+/// glTF 2.0 binary magic (`"glTF"` little-endian).
+pub const GLB_MAGIC: u32 = 0x4654_6C67u32
+
+/// glTF 2.0 JSON chunk type (`"JSON"` little-endian).
+pub const GLB_CHUNK_JSON: u32 = 0x4E4F_534Au32
+
+/// glTF 2.0 binary buffer chunk type (`"BIN\0"` little-endian).
+pub const GLB_CHUNK_BIN: u32 = 0x004E_4942u32
+
+/// Maximum total vertices accepted from one `.glb` payload.
+pub const GLB_MAX_VERTICES: u64 = 1_048_576u64
+
+/// Maximum total indices accepted from one `.glb` payload.
+pub const GLB_MAX_INDICES: u64 = 3_145_728u64
+
+/// One imported triangle-list primitive range inside `GlbScene.mesh`.
+@derive(Copy, Eq)
+pub struct GlbPrimitive {
+    /// Source glTF mesh index.
+    pub mesh_index: u32,
+    /// Source glTF material index (`0` when omitted, clamped to `u8`).
+    pub material_index: u8,
+    /// First index inside `GlbScene.mesh.indices`.
+    pub first_index: u32,
+    /// Number of triangle indices (multiple of 3).
+    pub index_count: u32,
+    /// `true` when the primitive carries `JOINTS_0` and `WEIGHTS_0`.
+    pub skinned: bool,
+}
+
+/// Parsed glTF 2.0 binary scene packed into `Vertex32Builder`.
+pub struct GlbScene {
+    /// Combined packed `Vertex32` vertices and `u32` triangle indices.
+    pub mesh: Vertex32Builder,
+    /// Per-primitive draw ranges.
+    pub primitives: Vec<GlbPrimitive>,
+    /// Number of `nodes` declared in the JSON chunk.
+    pub node_count: u32,
+    /// Number of `materials` declared in the JSON chunk.
+    pub material_count: u32,
+}
+
+@derive(Copy, Eq)
+priv struct GlbView {
+    pub buffer: u32,
+    pub offset: u64,
+    pub length: u64,
+    pub stride: u64,
+}
+
+@derive(Copy, Eq)
+priv struct GlbAccessor {
+    pub view: i64,
+    pub offset: u64,
+    pub count: u64,
+    pub comp_type: u32,
+    pub comps: u32,
+}
+
+@derive(Copy, Eq)
+priv struct GlbRawPrim {
+    pub mesh_index: u32,
+    pub mode: u32,
+    pub material: u8,
+    pub pos: i64,
+    pub norm: i64,
+    pub uv: i64,
+    pub joints: i64,
+    pub weights: i64,
+    pub indices: i64,
+}
+
+priv fn glb_comp_bytes(ct: u32) -> u64 {
+    match ct {
+        5120u32 => 1u64, // BYTE
+        5121u32 => 1u64, // UNSIGNED_BYTE
+        5122u32 => 2u64, // SHORT
+        5123u32 => 2u64, // UNSIGNED_SHORT
+        5125u32 => 4u64, // UNSIGNED_INT
+        5126u32 => 4u64, // FLOAT
+        _ => 0u64,
+    }
+}
+
+priv fn glb_type_comps(s: str) -> u32 {
+    if s == "SCALAR" { 1u32 }
+    else if s == "VEC2" { 2u32 }
+    else if s == "VEC3" { 3u32 }
+    else if s == "VEC4" { 4u32 }
+    else { 0u32 }
+}
+
+priv fn glb_u16_le(raw: [u8], at: u64) -> u32 {
+    raw[at].to_u32() | (raw[at + 1u64].to_u32() << 8u32)
+}
+
+priv fn glb_f32_le(raw: [u8], at: u64) -> f32 {
+    let f: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, at))
+    if std.f32.is_finite(f) { f } else { 0.0f32 }
+}
+
+// Returns (base_offset_in_bin, effective_stride, accessor) after strict overflow-safe bounds checks.
+priv fn glb_resolve(
+    accessors: [GlbAccessor],
+    views: [GlbView],
+    bin_len: u64,
+    acc_idx: i64,
+    expect_comps: u32,
+) -> (u64, u64, GlbAccessor) fails { MeshError } {
+    if acc_idx < 0i64 || acc_idx.to_u64() >= accessors.len() { fail MeshError.InvalidBinary }
+    let a: GlbAccessor = accessors[acc_idx.to_u64()]
+    if a.comps != expect_comps || a.view < 0i64 || a.view.to_u64() >= views.len() {
+        fail MeshError.InvalidBinary
+    }
+    let cb: u64 = glb_comp_bytes(a.comp_type)
+    if cb == 0u64 { fail MeshError.InvalidBinary }
+    let elem_bytes: u64 = cb * a.comps.to_u64()
+    let v: GlbView = views[a.view.to_u64()]
+    if v.buffer != 0u32 { fail MeshError.InvalidBinary }
+    if v.offset > bin_len || v.length > bin_len - v.offset { fail MeshError.InvalidBinary }
+    if a.offset > v.length { fail MeshError.InvalidBinary }
+    let stride: u64 = if v.stride == 0u64 { elem_bytes } else { v.stride }
+    if stride < elem_bytes || stride > 256u64 { fail MeshError.InvalidBinary }
+    if a.count > 0u64 {
+        let rem: u64 = v.length - a.offset
+        if rem < elem_bytes { fail MeshError.InvalidBinary }
+        if (a.count - 1u64) > (rem - elem_bytes) / stride { fail MeshError.InvalidBinary }
+    }
+    (v.offset + a.offset, stride, a)
+}
+
+priv fn glb_norm_weights(w: [f32; 4]) -> [u8; 4] {
+    let w0: f32 = if w[0u64] > 0.0f32 { w[0u64] } else { 0.0f32 }
+    let w1: f32 = if w[1u64] > 0.0f32 { w[1u64] } else { 0.0f32 }
+    let w2: f32 = if w[2u64] > 0.0f32 { w[2u64] } else { 0.0f32 }
+    let w3: f32 = if w[3u64] > 0.0f32 { w[3u64] } else { 0.0f32 }
+    let sum: f32 = w0 + w1 + w2 + w3
+    if sum <= 1.0e-6f32 { return [255u8, 0u8, 0u8, 0u8] }
+    let inv: f32 = 255.0f32 / sum
+    let b0: u32 = (w0 * inv).to_u32()
+    let b1: u32 = (w1 * inv).to_u32()
+    let b2: u32 = (w2 * inv).to_u32()
+    let b3: u32 = (w3 * inv).to_u32()
+    let used: u32 = b0 + b1 + b2 + b3
+    let rem: u32 = if used <= 255u32 { 255u32 - used } else { 0u32 }
+    [(b0 + rem).to_u8(), b1.to_u8(), b2.to_u8(), b3.to_u8()]
+}
+
+priv fn glb_count_array(c: std.json.Cursor) -> u32 fails { MeshError } {
+    if !(cursor_kind(c)? is .Array) { return 0u32 }
+    let it: std.json.Cursor = c
+    let n: u32 = 0u32
+    while true {
+        let .Some(_) = bb_next_elem(mut it)? else { break }
+        n += 1u32
+    }
+    n
+}
+
+/// Parses a glTF 2.0 binary `.glb` buffer into packed `Vertex32` geometry and primitive ranges.
+pub fn parse_glb(raw: [u8]) -> GlbScene fails { MeshError } {
+    if raw.len() < 20u64 { fail MeshError.InvalidBinary }
+    let magic: u32 = std.bytes.load_u32_le(raw, 0u64)
+    let version: u32 = std.bytes.load_u32_le(raw, 4u64)
+    let total_len: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    if magic != GLB_MAGIC || version != 2u32 || total_len < 20u64 || total_len > raw.len() {
+        fail MeshError.InvalidBinary
+    }
+
+    let j_len: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
+    let j_type: u32 = std.bytes.load_u32_le(raw, 16u64)
+    if j_type != GLB_CHUNK_JSON || j_len == 0u64 || j_len > total_len - 20u64 {
+        fail MeshError.InvalidBinary
+    }
+    let json_bytes: [u8] = raw[20u64..20u64 + j_len]
+
+    let bin_off: u64 = 20u64 + j_len
+    let bin_start: u64 = 0u64
+    let bin_len: u64 = 0u64
+    if bin_off < total_len {
+        if total_len - bin_off < 8u64 { fail MeshError.InvalidBinary }
+        let b_len: u64 = std.bytes.load_u32_le(raw, bin_off).to_u64()
+        let b_type: u32 = std.bytes.load_u32_le(raw, bin_off + 4u64)
+        if b_len > total_len - bin_off - 8u64 { fail MeshError.InvalidBinary }
+        if b_type == GLB_CHUNK_BIN {
+            bin_start = bin_off + 8u64
+            bin_len = b_len
+        }
+    }
+    let bin: [u8] = raw[bin_start..bin_start + bin_len]
+
+    let doc: std.json.Cursor = std.json.Cursor.new(json_bytes)
+    if !advance_doc(mut doc)? { fail MeshError.InvalidJson }
+    let root: std.json.Cursor = std.json.Cursor.new(json_bytes)
+    let .Some(rc) = (try { root.next_doc()? } catch { std.json.Bad { .. } => fail MeshError.InvalidJson }) else {
+        fail MeshError.InvalidJson
+    }
+    if !(cursor_kind(rc)? is .Object) { fail MeshError.InvalidJson }
+
+    let views: Vec<GlbView> = Vec.new<GlbView>()
+    let accessors: Vec<GlbAccessor> = Vec.new<GlbAccessor>()
+    let raw_prims: Vec<GlbRawPrim> = Vec.new<GlbRawPrim>()
+    let node_count: u32 = 0u32
+    let mat_count: u32 = 0u32
+
+    let it: std.json.Cursor = rc
+    while true {
+        let .Some(fld) = bb_next_field(mut it)? else { break }
+        if fld.key_eq("nodes") {
+            node_count = glb_count_array(fld.value)?
+        } else if fld.key_eq("materials") {
+            mat_count = glb_count_array(fld.value)?
+        } else if fld.key_eq("bufferViews") && (cursor_kind(fld.value)? is .Array) {
+            let vit: std.json.Cursor = fld.value
+            while true {
+                let .Some(vc) = bb_next_elem(mut vit)? else { break }
+                if !(cursor_kind(vc)? is .Object) { fail MeshError.InvalidModel }
+                let gv: GlbView = GlbView { buffer: 0u32, offset: 0u64, length: 0u64, stride: 0u64 }
+                let vfit: std.json.Cursor = vc
+                while true {
+                    let .Some(vf) = bb_next_field(mut vfit)? else { break }
+                    let n: i64 = if cursor_kind(vf.value)? is .Number { cursor_i64(vf.value)? } else { 0i64 }
+                    if vf.key_eq("buffer") {
+                        if n < 0i64 { fail MeshError.InvalidBinary }
+                        gv.buffer = n.to_u32()
+                    } else if vf.key_eq("byteOffset") {
+                        if n < 0i64 { fail MeshError.InvalidBinary }
+                        gv.offset = n.to_u64()
+                    } else if vf.key_eq("byteLength") {
+                        if n < 0i64 { fail MeshError.InvalidBinary }
+                        gv.length = n.to_u64()
+                    } else if vf.key_eq("byteStride") {
+                        if n < 0i64 { fail MeshError.InvalidBinary }
+                        gv.stride = n.to_u64()
+                    }
+                }
+                views.push(gv)
+            }
+        } else if fld.key_eq("accessors") && (cursor_kind(fld.value)? is .Array) {
+            let ait: std.json.Cursor = fld.value
+            while true {
+                let .Some(ac) = bb_next_elem(mut ait)? else { break }
+                if !(cursor_kind(ac)? is .Object) { fail MeshError.InvalidModel }
+                let ga: GlbAccessor = GlbAccessor { view: -1i64, offset: 0u64, count: 0u64, comp_type: 0u32, comps: 0u32 }
+                let afit: std.json.Cursor = ac
+                while true {
+                    let .Some(af) = bb_next_field(mut afit)? else { break }
+                    if af.key_eq("bufferView") { ga.view = cursor_i64(af.value)? }
+                    else if af.key_eq("byteOffset") {
+                        let n: i64 = cursor_i64(af.value)?
+                        if n < 0i64 { fail MeshError.InvalidBinary }
+                        ga.offset = n.to_u64()
+                    } else if af.key_eq("count") {
+                        let n: i64 = cursor_i64(af.value)?
+                        if n < 0i64 { fail MeshError.InvalidBinary }
+                        ga.count = n.to_u64()
+                    } else if af.key_eq("componentType") {
+                        let n: i64 = cursor_i64(af.value)?
+                        if n < 0i64 { fail MeshError.InvalidBinary }
+                        ga.comp_type = n.to_u32()
+                    } else if af.key_eq("type") {
+                        ga.comps = glb_type_comps(cursor_str(af.value)?)
+                    }
+                }
+                accessors.push(ga)
+            }
+        } else if fld.key_eq("meshes") && (cursor_kind(fld.value)? is .Array) {
+            let mit: std.json.Cursor = fld.value
+            let mi: u32 = 0u32
+            while true {
+                let .Some(mc) = bb_next_elem(mut mit)? else { break }
+                if !(cursor_kind(mc)? is .Object) { fail MeshError.InvalidModel }
+                let mfit: std.json.Cursor = mc
+                while true {
+                    let .Some(mf) = bb_next_field(mut mfit)? else { break }
+                    if !mf.key_eq("primitives") || !(cursor_kind(mf.value)? is .Array) { continue }
+                    let pit: std.json.Cursor = mf.value
+                    while true {
+                        let .Some(pc) = bb_next_elem(mut pit)? else { break }
+                        if !(cursor_kind(pc)? is .Object) { fail MeshError.InvalidModel }
+                        let rp: GlbRawPrim = GlbRawPrim {
+                            mesh_index: mi, mode: 4u32, material: 0u8,
+                            pos: -1i64, norm: -1i64, uv: -1i64, joints: -1i64, weights: -1i64, indices: -1i64,
+                        }
+                        let pfit: std.json.Cursor = pc
+                        while true {
+                            let .Some(pf) = bb_next_field(mut pfit)? else { break }
+                            if pf.key_eq("mode") {
+                                let n: i64 = cursor_i64(pf.value)?
+                                if n < 0i64 { fail MeshError.InvalidModel }
+                                rp.mode = n.to_u32()
+                            } else if pf.key_eq("material") {
+                                let n: i64 = cursor_i64(pf.value)?
+                                if n >= 0i64 && n <= 255i64 { rp.material = n.to_u8() }
+                            } else if pf.key_eq("indices") {
+                                rp.indices = cursor_i64(pf.value)?
+                            } else if pf.key_eq("attributes") && (cursor_kind(pf.value)? is .Object) {
+                                let atit: std.json.Cursor = pf.value
+                                while true {
+                                    let .Some(atf) = bb_next_field(mut atit)? else { break }
+                                    if atf.key_eq("POSITION") { rp.pos = cursor_i64(atf.value)? }
+                                    else if atf.key_eq("NORMAL") { rp.norm = cursor_i64(atf.value)? }
+                                    else if atf.key_eq("TEXCOORD_0") { rp.uv = cursor_i64(atf.value)? }
+                                    else if atf.key_eq("JOINTS_0") { rp.joints = cursor_i64(atf.value)? }
+                                    else if atf.key_eq("WEIGHTS_0") { rp.weights = cursor_i64(atf.value)? }
+                                }
+                            }
+                        }
+                        raw_prims.push(rp)
+                    }
+                }
+                mi += 1u32
+            }
+        }
+    }
+
+    let builder: Vertex32Builder = Vertex32Builder.new()
+    let prims: Vec<GlbPrimitive> = Vec.new<GlbPrimitive>()
+    let pi: u64 = 0u64
+    while pi < raw_prims.len() {
+        let rp: GlbRawPrim = raw_prims[pi]
+        if rp.mode != 4u32 { pi += 1u64; continue } // Only TRIANGLES (4)
+        let (p_off, p_str, p_acc): (u64, u64, GlbAccessor) = glb_resolve(accessors, views, bin_len, rp.pos, 3u32)?
+        if p_acc.comp_type != 5126u32 { fail MeshError.InvalidBinary }
+        let vc: u64 = p_acc.count
+        let base_v: u64 = builder.vertex_count()
+        if vc > GLB_MAX_VERTICES || base_v > GLB_MAX_VERTICES - vc { fail MeshError.InvalidBinary }
+
+        let has_n: bool = rp.norm >= 0i64
+        let (n_off, n_str): (u64, u64) = if has_n {
+            let (o, st, a): (u64, u64, GlbAccessor) = glb_resolve(accessors, views, bin_len, rp.norm, 3u32)?
+            if a.comp_type != 5126u32 || a.count < vc { fail MeshError.InvalidBinary }
+            (o, st)
+        } else { (0u64, 0u64) }
+
+        let has_uv: bool = rp.uv >= 0i64
+        let (u_off, u_str): (u64, u64) = if has_uv {
+            let (o, st, a): (u64, u64, GlbAccessor) = glb_resolve(accessors, views, bin_len, rp.uv, 2u32)?
+            if a.comp_type != 5126u32 || a.count < vc { fail MeshError.InvalidBinary }
+            (o, st)
+        } else { (0u64, 0u64) }
+
+        let skinned: bool = rp.joints >= 0i64 && rp.weights >= 0i64
+        let (j_off, j_str, j_ct): (u64, u64, u32) = if skinned {
+            let (o, st, a): (u64, u64, GlbAccessor) = glb_resolve(accessors, views, bin_len, rp.joints, 4u32)?
+            if (a.comp_type != 5121u32 && a.comp_type != 5123u32) || a.count < vc { fail MeshError.InvalidBinary }
+            (o, st, a.comp_type)
+        } else { (0u64, 0u64, 0u32) }
+
+        let (w_off, w_str, w_ct): (u64, u64, u32) = if skinned {
+            let (o, st, a): (u64, u64, GlbAccessor) = glb_resolve(accessors, views, bin_len, rp.weights, 4u32)?
+            if (a.comp_type != 5126u32 && a.comp_type != 5121u32 && a.comp_type != 5123u32) || a.count < vc { fail MeshError.InvalidBinary }
+            (o, st, a.comp_type)
+        } else { (0u64, 0u64, 0u32) }
+
+        let vi: u64 = 0u64
+        while vi < vc {
+            let pa: u64 = p_off + vi * p_str
+            let pos: [f32; 3] = [glb_f32_le(bin, pa), glb_f32_le(bin, pa + 4u64), glb_f32_le(bin, pa + 8u64)]
+            let (nx, ny, nz): (f32, f32, f32) = if has_n {
+                let na: u64 = n_off + vi * n_str
+                (glb_f32_le(bin, na), glb_f32_le(bin, na + 4u64), glb_f32_le(bin, na + 8u64))
+            } else { (0.0f32, 1.0f32, 0.0f32) }
+            let (uu, vv): (f32, f32) = if has_uv {
+                let ua: u64 = u_off + vi * u_str
+                (glb_f32_le(bin, ua), glb_f32_le(bin, ua + 4u64))
+            } else { (0.0f32, 0.0f32) }
+            let on: (i16, i16) = oct_encode_snorm16(nx, ny, nz)
+            let ot: (i16, i16) = oct_encode_snorm16(1.0f32, 0.0f32, 0.0f32)
+            let (joints, weights): ([u8; 4], [u8; 4]) = if skinned {
+                let ja: u64 = j_off + vi * j_str
+                let js: [u8; 4] = if j_ct == 5121u32 {
+                    [bin[ja], bin[ja + 1u64], bin[ja + 2u64], bin[ja + 3u64]]
+                } else {
+                    let j0: u32 = glb_u16_le(bin, ja)
+                    let j1: u32 = glb_u16_le(bin, ja + 2u64)
+                    let j2: u32 = glb_u16_le(bin, ja + 4u64)
+                    let j3: u32 = glb_u16_le(bin, ja + 6u64)
+                    if j0 > 255u32 || j1 > 255u32 || j2 > 255u32 || j3 > 255u32 { fail MeshError.InvalidBinary }
+                    [j0.to_u8(), j1.to_u8(), j2.to_u8(), j3.to_u8()]
+                }
+                let wa: u64 = w_off + vi * w_str
+                let wf: [f32; 4] = if w_ct == 5126u32 {
+                    [glb_f32_le(bin, wa), glb_f32_le(bin, wa + 4u64), glb_f32_le(bin, wa + 8u64), glb_f32_le(bin, wa + 12u64)]
+                } else if w_ct == 5121u32 {
+                    [bin[wa].to_f32(), bin[wa + 1u64].to_f32(), bin[wa + 2u64].to_f32(), bin[wa + 3u64].to_f32()]
+                } else {
+                    [glb_u16_le(bin, wa).to_f32(), glb_u16_le(bin, wa + 2u64).to_f32(), glb_u16_le(bin, wa + 4u64).to_f32(), glb_u16_le(bin, wa + 6u64).to_f32()]
+                }
+                (js, glb_norm_weights(wf))
+            } else {
+                ([0u8, rp.material, 0u8, 0u8], [255u8, 0u8, 0u8, 0u8])
+            }
+            let vtx: Vertex32 = Vertex32 {
+                pos: pos,
+                oct_norm_tan: [on.0, on.1, ot.0, ot.1],
+                uv: [v32_f32_to_unorm16(uu), v32_f32_to_unorm16(vv)],
+                joints: joints,
+                weights: weights,
+            }
+            if Vertex32Builder.push_vertex32(mut builder, vtx) is .None { fail MeshError.InvalidBinary }
+            vi += 1u64
+        }
+
+        let first_idx: u64 = builder.index_count()
+        let base_u32: u32 = base_v.to_u32()
+        let added_idx: u64 = if rp.indices >= 0i64 {
+            let (i_off, i_str, i_acc): (u64, u64, GlbAccessor) = glb_resolve(accessors, views, bin_len, rp.indices, 1u32)?
+            if i_acc.comp_type != 5121u32 && i_acc.comp_type != 5123u32 && i_acc.comp_type != 5125u32 {
+                fail MeshError.InvalidBinary
+            }
+            let ic: u64 = i_acc.count
+            if (ic % 3u64) != 0u64 || ic > GLB_MAX_INDICES || first_idx > GLB_MAX_INDICES - ic {
+                fail MeshError.InvalidBinary
+            }
+            let ii: u64 = 0u64
+            while ii < ic {
+                let ia: u64 = i_off + ii * i_str
+                let idx: u32 = if i_acc.comp_type == 5121u32 { bin[ia].to_u32() }
+                    else if i_acc.comp_type == 5123u32 { glb_u16_le(bin, ia) }
+                    else { std.bytes.load_u32_le(bin, ia) }
+                if idx.to_u64() >= vc { fail MeshError.InvalidBinary }
+                builder.indices.push(base_u32 + idx)
+                ii += 1u64
+            }
+            ic
+        } else {
+            if (vc % 3u64) != 0u64 || vc > GLB_MAX_INDICES || first_idx > GLB_MAX_INDICES - vc {
+                fail MeshError.InvalidBinary
+            }
+            let ii: u64 = 0u64
+            while ii < vc {
+                builder.indices.push(base_u32 + ii.to_u32())
+                ii += 1u64
+            }
+            vc
+        }
+
+        prims.push(GlbPrimitive {
+            mesh_index: rp.mesh_index,
+            material_index: rp.material,
+            first_index: first_idx.to_u32(),
+            index_count: added_idx.to_u32(),
+            skinned: skinned,
+        })
+        pi += 1u64
+    }
+
+    GlbScene {
+        mesh: builder,
+        primitives: prims,
+        node_count: node_count,
+        material_count: mat_count,
+    }
+}
