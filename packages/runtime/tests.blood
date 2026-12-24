@@ -4741,6 +4741,125 @@ test "chunk_ingest_ring_drains_all_modes_wraps_and_bounds_batch" {
     }
 }
 
+test "world_read_mod_without_terrain_draw_publishes_caps_and_drains_ingest" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        provide { LiveGlDispatch } {
+            let dir: str = test_temp_subdir("rt-wr-ing")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            std.sys.Fs.make_dir_all(dir)?
+
+            let cap: u64 = 65_536u64
+            let ring_addr: u64 = RtC.mrt_alloc_zero(wire.RING_HEADER_BYTES + cap)
+            defer RtC.mrt_free(ring_addr)
+            raw_write_u64(ring_addr + wire.RING_OFF_CAP, cap)
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_MAIN_CHUNK_BUF_ADDR, ring_addr)
+
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            // No loaded mods: HF_ACTIVE_CAPS_MASK stays 0.
+            assert raw_read_u32(f_addr + HF_ACTIVE_CAPS_MASK) == 0u32
+            let empty_metas: Vec<ModMeta> = Vec.new<ModMeta>()
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert compute_active_caps(c0, empty_metas) == 0u64
+
+            // Bit-space guard: SVC_BIT_INPUT (1 << 1) on an active .bmod must NOT set ABI_CAP_WORLD_READ (1 << 1).
+            test_mount_module(mut c0, 0u32, wire.HOOK_COMMAND_EXEC)
+            c0.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_INPUT
+            assert compute_active_caps(c0, empty_metas) == 0u64
+
+            // Fused sibling (parent_slot != 0) mirroring SVC_BIT_INPUT in mods_meta must NOT set ABI_CAP_WORLD_READ.
+            c0.loader.parent_slot[1u64] = 1u16
+            c0.agent.mod_enabled[1u64] = true
+            let sib_metas: Vec<ModMeta> = Vec.new<ModMeta>()
+            sib_metas.push(ModMeta { slot: 0u32, id: "root", caps_mask: abi_vtable.SVC_BIT_INPUT, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 0u32 })
+            sib_metas.push(ModMeta { slot: 1u32, id: "sib", caps_mask: abi_vtable.SVC_BIT_INPUT, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 0u32 })
+            assert compute_active_caps(c0, sib_metas) == 0u64
+            c0.loader.parent_slot[1u64] = 0u16
+            c0.agent.mod_enabled[1u64] = false
+
+            // Metadata-only enabled non-quarantined slot with manifest.CAP_WORLD_READ sets ABI_CAP_WORLD_READ.
+            let meta_only: Vec<ModMeta> = Vec.new<ModMeta>()
+            meta_only.push(ModMeta { slot: 0u32, id: "root", caps_mask: abi_vtable.SVC_BIT_INPUT, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 0u32 })
+            meta_only.push(ModMeta { slot: 1u32, id: "meta", caps_mask: manifest.CAP_WORLD_READ, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 0u32 })
+            c0.agent.mod_enabled[1u64] = true
+            assert compute_active_caps(c0, meta_only) == wire.ABI_CAP_WORLD_READ
+            c0.agent.mod_enabled[1u64] = false
+            assert compute_active_caps(c0, meta_only) == 0u64
+
+            // Active .bmod with SVC_BIT_WORLD_READ and only HOOK_COMMAND_EXEC (no TerrainDraw).
+            c0.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_WORLD_READ
+            assert compute_active_caps(c0, empty_metas) == wire.ABI_CAP_WORLD_READ
+            c0.loader.slots[0u64].enabled = false
+            assert compute_active_caps(c0, empty_metas) == 0u64
+            c0.loader.slots[0u64].enabled = true
+            c0.loader.slots[0u64].quarantined = true
+            assert compute_active_caps(c0, empty_metas) == 0u64
+            c0.loader.slots[0u64].quarantined = false
+
+            // compute_active_hooks adds HOOK_CLIENT_TICK on client and HOOK_SERVER_TICK on server.
+            c0.host_flags = wire.HOST_FLAG_HEADLESS
+            let h_cli: u64 = compute_active_hooks(c0, empty_metas)
+            assert (h_cli & wire.HOOK_CLIENT_TICK) != 0u64
+            assert (h_cli & wire.HOOK_VESSEL_TERRAIN_DRAW) == 0u64
+            c0.host_flags = wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_SERVER
+            let h_srv: u64 = compute_active_hooks(c0, empty_metas)
+            assert (h_srv & wire.HOOK_SERVER_TICK) != 0u64
+            c0.host_flags = wire.HOST_FLAG_HEADLESS
+
+            // Publish masks without setting HOOK_VESSEL_TERRAIN_DRAW.
+            c0.active_hooks_mask = h_cli
+            c0.active_caps_mask = compute_active_caps(c0, empty_metas)
+            write_active_masks(f_addr, c0.active_hooks_mask, c0.active_caps_mask)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+            assert raw_read_u32(f_addr + HF_ACTIVE_CAPS_MASK) == wire.ABI_CAP_WORLD_READ.to_u32()
+
+            // Stage pending MMDL2 so rt_gl_aux_terrain_ingest_ready() is true; terrain queue must stay empty.
+            let ah: u64 = rt_gl_aux_handle()
+            if ah != 0u64 {
+                let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+                aux.pending_mmdl2_bytes = [1u8]
+                aux.pending_terrain_ops.clear()
+                std.hot.box_put<RtGlAux>(ah, move aux)
+                assert rt_gl_aux_terrain_ingest_ready()
+            }
+
+            // Push 70 uniform sections; a single non-tick HOOK_COMMAND_EXEC drains up to 64 (not forwarded to Vessel).
+            let i: i32 = 0i32
+            while i < 70i32 {
+                let rec: Vec<u8> = test_build_uniform_ingest_rec(0i32, i, 0i32, 0i32, (i + 1i32).to_u16(), 15u8, 0u8)
+                assert test_push_ingest_rec(ring_addr, rec.view_of())
+                i += 1i32
+            }
+            let _of0: u32 = rt_dispatch(f_addr, wire.HOOK_COMMAND_EXEC)
+            assert rt_terrain_pending_count() == 0u64
+            assert raw_read_u32(f_addr + HF_ACTIVE_CAPS_MASK) == wire.ABI_CAP_WORLD_READ.to_u32()
+
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert world_mirror.get_block(c1.world_mirror.chunks, 0i32, 0i32, 0i32, 0i32) == 1u32
+            assert world_mirror.get_block(c1.world_mirror.chunks, 0i32, 63i32 * 16i32, 0i32, 0i32) == 64u32
+            assert !world_mirror.is_section_loaded(c1.world_mirror.chunks, 0i32, 64i32, 0i32, 0i32)
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            // Remaining 6 sections drain on HOOK_CLIENT_TICK; Vessel terrain queue stays empty.
+            let _of1: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert rt_terrain_pending_count() == 0u64
+            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert world_mirror.get_block(c2.world_mirror.chunks, 0i32, 69i32 * 16i32, 0i32, 0i32) == 70u32
+            std.hot.box_put<RuntimeCore>(ch, move c2)
+        }
+    }
+}
+
 priv fn test_glue_alloc_dual_ring(cap: u64) -> u64 needs { sys.SysC, RtC } {
     let addr: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(cap))
     assert addr != 0u64

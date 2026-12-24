@@ -6285,6 +6285,12 @@ public final class HostCoreRuntimeTest {
         try {
             rt.init(1L);
             check(!rt.isVesselTerrainDrawActive(), "isVesselTerrainDrawActive false when bit 41 clear");
+            check(!rt.isTerrainIngestActive(), "isTerrainIngestActive false when hooks and caps clear");
+            rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+            rt.syncHooksMask();
+            check(rt.isTerrainIngestActive(), "isTerrainIngestActive true when CAP_WORLD_READ set");
+            check(!rt.isVesselTerrainDrawActive(), "isVesselTerrainDrawActive stays false with only CAP_WORLD_READ");
+            rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, 0);
             rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_VESSEL_TERRAIN_DRAW);
             rt.syncHooksMask();
             check(rt.isVesselTerrainDrawActive(), "isVesselTerrainDrawActive true when bit 41 set");

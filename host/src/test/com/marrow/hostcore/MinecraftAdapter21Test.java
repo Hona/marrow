@@ -2380,6 +2380,56 @@ public final class MinecraftAdapter21Test {
                 checkEq(1, end.removes.size(), "end received 1 batch removeBlock");
                 checkEq("11,61,-11", end.removes.get(0), "end batch removeBlock coords");
 
+                // Issue #23: tagged mod block IDs never collide with vanilla global BlockState IDs.
+                {
+                    FakeBlock modBlk = new FakeBlock("test:custom_ore", 2);
+                    @SuppressWarnings("unchecked")
+                    java.util.concurrent.ConcurrentHashMap<Integer, Object> byDef =
+                        (java.util.concurrent.ConcurrentHashMap<Integer, Object>)
+                            HostSuite.privateField(MinecraftAdapter21.class, "registeredBlocksByDef").get(ad);
+                    byDef.put(Integer.valueOf(0), modBlk);
+                    FakeBlock.BY_STATE_ID.put(Integer.valueOf(1), stone.states.get(0));
+                    int owSetsBefore = ow.sets.size();
+                    int endSetsBefore = end.sets.size();
+                    int missWarnsBefore = 0;
+                    for (HostDiagRing.Entry de : rt.diagnostics().snapshot()) {
+                        if ("MC21_MOD_BLOCK_DEF_MISS".equals(de.code())) {
+                            missWarnsBefore++;
+                        }
+                    }
+                    pushCmd(rt.rings().serverCmd, HostAbi.CMD_SET_BLOCK, 0, encodeSetBlock(0, 20, 64, 20, 1, null));
+                    pushCmd(rt.rings().serverCmd, HostAbi.CMD_SET_BLOCK, 0,
+                        encodeSetBlock(0, 21, 64, 20, HostCoreRuntime.MOD_BLOCK_STATE_BIT | 0, null));
+                    pushCmd(rt.rings().serverCmd, HostAbi.CMD_SET_BLOCK, 0,
+                        encodeSetBlock(0, 22, 64, 20, HostCoreRuntime.MOD_BLOCK_STATE_BIT | 99, null));
+                    pushCmd(rt.rings().serverCmd, HostAbi.CMD_SET_BLOCK, 0,
+                        encodeSetBlock(0, 23, 64, 20, 0x80000001, null));
+                    pushCmd(rt.rings().serverCmd, HostAbi.CMD_SET_BLOCK, 0,
+                        encodeSetBlock(0, 24, 64, 20, 99999, null));
+                    byte[] mixBatch = encodeBlockBatch(1, 0, new long[][] {
+                        { WorldEventGate.packBlockPos(30, 60, 30), 1, 0, 0 },
+                        { WorldEventGate.packBlockPos(31, 60, 30), HostCoreRuntime.MOD_BLOCK_STATE_BIT | 0, 0, 0 },
+                        { WorldEventGate.packBlockPos(32, 60, 30), HostCoreRuntime.MOD_BLOCK_STATE_BIT | 100, 0, 0 }
+                    });
+                    pushCmd(rt.rings().serverCmd, HostAbi.CMD_BLOCK_BATCH, 0, mixBatch);
+                    rt.drainServerCommands();
+                    checkEq(owSetsBefore + 2, ow.sets.size(), "21 #23: CMD_SET_BLOCK places vanilla + mod only (skips missing/neg/oob)");
+                    checkEq("20,64,20:minecraft:stone#0:f3", ow.sets.get(owSetsBefore), "21 #23: untagged stateId=1 places vanilla stone");
+                    checkEq("21,64,20:test:custom_ore#0:f3", ow.sets.get(owSetsBefore + 1), "21 #23: tagged def 0 places mod block");
+                    checkEq(endSetsBefore + 2, end.sets.size(), "21 #23: CMD_BLOCK_BATCH places vanilla + mod only");
+                    checkEq("30,60,30:minecraft:stone#0:f3", end.sets.get(endSetsBefore), "21 #23: batch stateId=1 places vanilla stone");
+                    checkEq("31,60,30:test:custom_ore#0:f3", end.sets.get(endSetsBefore + 1), "21 #23: batch tagged def 0 places mod block");
+                    int missWarnsAfter = 0;
+                    for (HostDiagRing.Entry de : rt.diagnostics().snapshot()) {
+                        if ("MC21_MOD_BLOCK_DEF_MISS".equals(de.code())) {
+                            missWarnsAfter++;
+                        }
+                    }
+                    checkEq(missWarnsBefore + 2, missWarnsAfter, "21 #23: missing mod defIds 99 and 100 logged MC21_MOD_BLOCK_DEF_MISS");
+                    byDef.remove(Integer.valueOf(0));
+                    FakeBlock.BY_STATE_ID.remove(Integer.valueOf(1));
+                }
+
                 // CMD_MARK_SECTION_DIRTY (12 B) & CMD_DIRTY_CHUNK (16 B).
                 pushCmd(rt.rings().clientCmd, HostAbi.CMD_MARK_SECTION_DIRTY, 0, leInts(2, -1, 7));
                 pushCmd(rt.rings().clientCmd, HostAbi.CMD_DIRTY_CHUNK, 0, leInts(0, 32, -16, 48));
@@ -7743,7 +7793,7 @@ public final class MinecraftAdapter21Test {
             checkEq("0", b.configs.get("ui.mc_creative_screen"), "V4 21 init resets ui.mc_creative_screen=0");
             checkEq("0", b.configs.get("ui.mc_creative_search"), "V4 21 init resets ui.mc_creative_search=0");
 
-            // Arm B gate: HOOK_VESSEL_TERRAIN_DRAW == 0 skips onChunkEvent ingest and MMDL2 modelManager lookup.
+            // Arm B gate: HOOK_VESSEL_TERRAIN_DRAW == 0 and CAP_WORLD_READ == 0 skip ingest and MMDL2 lookup.
             V4Level21 cliLvl = new V4Level21(true);
             V4Level21 srvLvl = new V4Level21(false);
             ad.onChunkEvent(HostAbi.EV_CHUNK_LOAD, cliLvl, new V4ChunkPos21(1, 2), HostAbi.MC_1_21_1);
@@ -7751,8 +7801,22 @@ public final class MinecraftAdapter21Test {
             MinecraftAdapter21.onModelApplyTail(null, null);
             checkEq(0, mc.modelManagerCalls, "V4 21 Arm B skips exportVesselMmdl2IfReady");
 
-            // Enable HOOK_VESSEL_TERRAIN_DRAW + HOOK_TERRAIN_REBUILD + HOOK_INPUT.
+            // Issue #18: CAP_WORLD_READ alone ingests client chunks without enabling Vessel draw/MMDL2, skips integrated server.
             OffHeapRegion hf = rt.hostFrame();
+            hf.putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+            rt.syncHooksMask();
+            check(rt.isTerrainIngestActive() && !rt.isVesselTerrainDrawActive(),
+                "V4 21 CAP_WORLD_READ enables ingest only");
+            ad.onChunkEvent(HostAbi.EV_CHUNK_LOAD, srvLvl, new V4ChunkPos21(9, 10), HostAbi.MC_1_21_1);
+            checkEq(0, srvLvl.chunkLookups, "V4 21 CAP_WORLD_READ skips integrated-server double ingest");
+            ad.onChunkEvent(HostAbi.EV_CHUNK_LOAD, cliLvl, new V4ChunkPos21(9, 10), HostAbi.MC_1_21_1);
+            checkEq(1, cliLvl.chunkLookups, "V4 21 CAP_WORLD_READ ingests client chunk");
+            MinecraftAdapter21.onModelApplyTail(null, null);
+            checkEq(0, mc.modelManagerCalls, "V4 21 CAP_WORLD_READ skips exportVesselMmdl2IfReady");
+            cliLvl.chunkLookups = 0;
+            hf.putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, 0);
+
+            // Enable HOOK_VESSEL_TERRAIN_DRAW + HOOK_TERRAIN_REBUILD + HOOK_INPUT.
             hf.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK,
                 HostAbi.HOOK_VESSEL_TERRAIN_DRAW | HostAbi.HOOK_TERRAIN_REBUILD | HostAbi.HOOK_INPUT);
             rt.syncHooksMask();
@@ -7895,6 +7959,31 @@ public final class MinecraftAdapter21Test {
             checkEq("0", b.configs.get("ui.mc_container_screen"), "V4 21 shutdown resets container=0");
             checkEq("0", b.configs.get("ui.mc_creative_screen"), "V4 21 shutdown resets creative=0");
             checkEq("0", b.configs.get("ui.mc_creative_search"), "V4 21 shutdown resets search=0");
+            ad.uninstall();
+            rt.shutdown();
+            check(!rt.isTerrainIngestActive(), "V4 21 shutdown resets activeCapsMask/activeHooksMask");
+
+            // Issue #18 dedicated server: CAP_WORLD_READ ingests server chunks immediately without Vessel draw.
+            MockBackend bDed = new MockBackend();
+            bDed.hooksMask = 0L;
+            HostCoreRuntime rtDed = new HostCoreRuntime(bDed, tmp.resolve("ded"), HostAbi.MC_1_21_1, true, false, true);
+            MinecraftAdapter21 adDed = new MinecraftAdapter21(rtDed);
+            try {
+                rtDed.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, e));
+                rtDed.init(0L);
+                V4Level21 dedSrv = new V4Level21(false);
+                adDed.onChunkEvent(HostAbi.EV_CHUNK_LOAD, dedSrv, new V4ChunkPos21(5, 6), HostAbi.MC_1_21_1);
+                checkEq(0, dedSrv.chunkLookups, "V4 21 ded server skips chunk ingest when CAP_WORLD_READ clear");
+                rtDed.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+                rtDed.syncHooksMask();
+                adDed.onChunkEvent(HostAbi.EV_CHUNK_LOAD, dedSrv, new V4ChunkPos21(5, 6), HostAbi.MC_1_21_1);
+                checkEq(1, dedSrv.chunkLookups, "V4 21 ded server ingests server chunk immediately when CAP_WORLD_READ set");
+                check(!rtDed.isVesselTerrainDrawActive(), "V4 21 ded server keeps Vessel draw inactive");
+            } finally {
+                adDed.uninstall();
+                rtDed.shutdown();
+                check(!rtDed.isTerrainIngestActive(), "V4 21 ded server shutdown clears activeCapsMask");
+            }
         } finally {
             ad.uninstall();
             rt.shutdown();

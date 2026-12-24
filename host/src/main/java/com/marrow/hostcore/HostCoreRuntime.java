@@ -190,6 +190,15 @@ public final class HostCoreRuntime {
     /** {@code .clot} combined header + directory byte size ({@code 0x000..0x13F}). */
     public static final int CLOT_HEADER_AND_DIR_BYTES = 320;
 
+    /** Additive {@code HostFrame} offset ({@code 0x1FC..0x1FF}) publishing active {@code HostAbi.CAP_*} bits. */
+    static final long HF_ACTIVE_CAPS_MASK = 0x1FCL;
+
+    /** Bit 30 tag on {@code CMD_SET_BLOCK}/{@code CMD_BLOCK_BATCH} state IDs targeting a 0-based {@code MCNT} block def index. */
+    public static final int MOD_BLOCK_STATE_BIT = 0x40000000;
+
+    /** Low 30-bit mask extracting the 0-based {@code MCNT} block definition index when {@link #MOD_BLOCK_STATE_BIT} is set. */
+    public static final int MOD_BLOCK_STATE_MASK = 0x3FFFFFFF;
+
     /** {@code .clot} section index for tagged binary registry subtables. */
     public static final int SECT_BIN_TABLES = 5;
 
@@ -652,6 +661,7 @@ public final class HostCoreRuntime {
     private volatile boolean hasContentDefs;
 
     private volatile long activeHooksMask;
+    private volatile long activeCapsMask;
     private volatile boolean initialized;
     private volatile boolean shutdownDone;
     private volatile boolean strictSchemaHash;
@@ -4707,6 +4717,7 @@ public final class HostCoreRuntime {
             initialized = false;
         }
         activeHooksMask = 0L;
+        activeCapsMask = 0L;
         hudActive = false;
         lastHudPollNanos = 0L;
         framebufferMinimized = false;
@@ -4841,7 +4852,17 @@ public final class HostCoreRuntime {
     }
 
     private int dispatchCore(long hookBit) {
-        if ((hookBit & CHUNK_INGEST_DRAIN_HOOKS) != 0L) {
+        boolean serializeIngest = (hookBit & CHUNK_INGEST_DRAIN_HOOKS) != 0L
+            || ((activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L
+                && !isVesselTerrainDrawActive()
+                && chunkIngestRing != null
+                && (hookBit & RENDER_GL_HOOKS_MASK) == 0L
+                && hookBit != HostAbi.HOOK_FRAME_END
+                && hookBit != HostAbi.HOOK_SHUTDOWN
+                && hookBit != HostAbi.HOOK_INIT
+                && hookBit != HostAbi.HOOK_RESIZE
+                && hookBit != HostAbi.HOOK_WORLD_SAVE);
+        if (serializeIngest) {
             synchronized (chunkIngestConsumerLock) {
                 return dispatchCoreLocked(hookBit);
             }
@@ -5889,10 +5910,12 @@ public final class HostCoreRuntime {
         }
     }
 
-    /** Synchronizes {@code activeHooksMask} from {@code hostFrame} into this runtime and {@code MarrowBridge}. */
+    /** Synchronizes {@code activeHooksMask} and {@code activeCapsMask} from {@code hostFrame} into this runtime and {@code MarrowBridge}. */
     public void syncHooksMask() {
         long mask = hostFrame.getLong(HostAbi.HF_ACTIVE_HOOKS_MASK);
+        long caps = Integer.toUnsignedLong(hostFrame.getInt(HF_ACTIVE_CAPS_MASK));
         this.activeHooksMask = mask;
+        this.activeCapsMask = caps;
         if (bridgeInstalled) {
             BridgeAdapter.syncMask(mask);
         }
@@ -7295,10 +7318,11 @@ public final class HostCoreRuntime {
         return (activeHooksMask & HostAbi.HOOK_VESSEL_TERRAIN_DRAW) != 0L;
     }
 
-    /** Returns {@code true} when a mod subscribes to a hook that reads chunk sections, so changed ones must be ingested. */
+    /** Returns {@code true} when a mod reads chunk sections (terrain hook or {@link HostAbi#CAP_WORLD_READ}), so changed ones must be ingested. */
     boolean isTerrainIngestActive() {
         return (activeHooksMask
-            & (HostAbi.HOOK_TERRAIN_REBUILD | HostAbi.HOOK_TERRAIN_DRAW | HostAbi.HOOK_ENTITY_CULL)) != 0L;
+            & (HostAbi.HOOK_TERRAIN_REBUILD | HostAbi.HOOK_TERRAIN_DRAW | HostAbi.HOOK_ENTITY_CULL)) != 0L
+            || (activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L;
     }
 
     /** Returns whether terrain keeps its native draw path while a shader pack is active ({@value #CFG_VESSEL_SHADED_MDI}, on by default). */

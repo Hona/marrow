@@ -3309,6 +3309,60 @@ public final class MinecraftAdapter26Test {
             check(diag.totalRecorded() > diagBefore, "malformed CMD_BLOCK_BATCH logged to HostDiagRing");
             checkEq(3, ((Integer) getField(ow, "setBlockCalls")).intValue(), "air CMD_SET_BLOCK invoked removeBlock");
 
+            // Issue #23: tagged mod block IDs never collide with vanilla global BlockState IDs.
+            {
+                ad.setBlockStateResolver(null);
+                Object modBlk = stubCl.loadClass("net.minecraft.world.level.block.Block")
+                    .getConstructor(int.class).newInstance(Integer.valueOf(900));
+                @SuppressWarnings("unchecked")
+                java.util.concurrent.ConcurrentHashMap<Integer, Object> byDef =
+                    (java.util.concurrent.ConcurrentHashMap<Integer, Object>)
+                        HostSuite.privateField(MinecraftAdapter26.class, "registeredBlocksByDef").get(ad);
+                byDef.put(Integer.valueOf(0), modBlk);
+                @SuppressWarnings("unchecked")
+                List<Integer> codes = (List<Integer>) getField(ow, "placedCodes");
+                codes.clear();
+                int missBefore = 0;
+                for (HostDiagRing.Entry de : diag.snapshot()) {
+                    if ("AD26_MOD_BLOCK_DEF_MISS".equals(de.code())) {
+                        missBefore++;
+                    }
+                }
+                int[] singleIds = new int[] {
+                    1,
+                    HostCoreRuntime.MOD_BLOCK_STATE_BIT | 0,
+                    HostCoreRuntime.MOD_BLOCK_STATE_BIT | 99,
+                    0x80000001
+                };
+                for (int si = 0; si < singleIds.length; si++) {
+                    ByteBuffer buf = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN);
+                    buf.putInt(0).putInt(10 + si).putInt(64).putInt(10).putInt(singleIds[si]);
+                    byte[] rec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, buf.array(), 0, 20);
+                    check(rt.rings().serverCmd.tryPush(rec, 0, rec.length), "push #23 CMD_SET_BLOCK " + si);
+                }
+                ByteBuffer mix = ByteBuffer.allocate(16 + 48).order(ByteOrder.LITTLE_ENDIAN);
+                mix.putInt(0).putInt(3).putInt(0).putInt(0);
+                mix.putLong(WorldEventGate.packBlockPos(20, 64, 20)).putInt(1).putShort((short) 0).putShort((short) 0);
+                mix.putLong(WorldEventGate.packBlockPos(21, 64, 20)).putInt(HostCoreRuntime.MOD_BLOCK_STATE_BIT | 0).putShort((short) 0).putShort((short) 0);
+                mix.putLong(WorldEventGate.packBlockPos(22, 64, 20)).putInt(HostCoreRuntime.MOD_BLOCK_STATE_BIT | 100).putShort((short) 0).putShort((short) 0);
+                byte[] mixRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_BLOCK_BATCH, 0, mix.array(), 0, mix.capacity());
+                check(rt.rings().serverCmd.tryPush(mixRec, 0, mixRec.length), "push #23 CMD_BLOCK_BATCH");
+                rt.drainServerCommands();
+                checkEq(4, codes.size(), "26 #23: only valid vanilla + mod placements ran");
+                checkEq(1, codes.get(0).intValue(), "26 #23: CMD_SET_BLOCK stateId=1 -> vanilla 1");
+                checkEq(900, codes.get(1).intValue(), "26 #23: CMD_SET_BLOCK tagged def 0 -> mod 900");
+                checkEq(1, codes.get(2).intValue(), "26 #23: CMD_BLOCK_BATCH stateId=1 -> vanilla 1");
+                checkEq(900, codes.get(3).intValue(), "26 #23: CMD_BLOCK_BATCH tagged def 0 -> mod 900");
+                int missAfter = 0;
+                for (HostDiagRing.Entry de : diag.snapshot()) {
+                    if ("AD26_MOD_BLOCK_DEF_MISS".equals(de.code())) {
+                        missAfter++;
+                    }
+                }
+                checkEq(missBefore + 2, missAfter, "26 #23: missing mod defIds 99 and 100 logged AD26_MOD_BLOCK_DEF_MISS");
+                byDef.remove(Integer.valueOf(0));
+            }
+
             // Escape latch: consumed press suppresses repeat and clears on release.
             Object escEv = stubCl.loadClass("net.minecraft.client.input.KeyEvent")
                 .getConstructor(int.class, int.class, int.class)
@@ -3543,8 +3597,11 @@ public final class MinecraftAdapter26Test {
         srcs.put("net.minecraft.world.level.block.Block",
             "package net.minecraft.world.level.block; import net.minecraft.world.level.block.state.*;\n"
                 + "public class Block {\n"
-                + "  public static BlockState stateById(int id) { return new BlockState(id); }\n"
-                + "  public BlockState defaultBlockState() { return new BlockState(1); }\n"
+                + "  private final int defaultCode;\n"
+                + "  public Block() { this(1); }\n"
+                + "  public Block(int c) { this.defaultCode = c; }\n"
+                + "  public static BlockState stateById(int id) { return id > 0 && id < 1000 ? new BlockState(id) : null; }\n"
+                + "  public BlockState defaultBlockState() { return new BlockState(defaultCode); }\n"
                 + "  public StateDefinition getStateDefinition() { return null; }\n"
                 + "}");
         srcs.put("net.minecraft.world.level.ChunkPos",
@@ -3561,12 +3618,12 @@ public final class MinecraftAdapter26Test {
                 + "  public static final ResourceKey<Level> NETHER = new ResourceKey<>(new Identifier(\"minecraft:the_nether\"));\n"
                 + "  public static final ResourceKey<Level> END = new ResourceKey<>(new Identifier(\"minecraft:the_end\"));\n"
                 + "  private final boolean client; private final ResourceKey<Level> dim;\n"
-                + "  public int setBlockCalls; public int lastFlags;\n"
+                + "  public int setBlockCalls; public int lastFlags; public final java.util.List<Integer> placedCodes = new java.util.ArrayList<Integer>();\n"
                 + "  public Level(boolean c, ResourceKey<Level> d) { this.client=c; this.dim=d; }\n"
                 + "  public boolean isClientSide() { return client; }\n"
                 + "  public ResourceKey<Level> dimension() { return dim; }\n"
                 + "  public BlockState getBlockState(BlockPos p) { return new BlockState(1); }\n"
-                + "  public boolean setBlock(BlockPos p, BlockState s, int f) { setBlockCalls++; lastFlags=f; return true; }\n"
+                + "  public boolean setBlock(BlockPos p, BlockState s, int f) { setBlockCalls++; lastFlags=f; placedCodes.add(Integer.valueOf(s != null ? s.code : -1)); return true; }\n"
                 + "  public boolean removeBlock(BlockPos p, boolean m) { setBlockCalls++; return true; }\n"
                 + "  public long getDefaultClockTime() { return 1200L; }\n"
                 + "  public float getRainLevel(float pt) { return 0.25f; }\n"
@@ -6666,7 +6723,7 @@ public final class MinecraftAdapter26Test {
             check("0".equals(b.configs.get("ui.mc_creative_screen")), "V4 26 init resets creative=0");
             check("0".equals(b.configs.get("ui.mc_creative_search")), "V4 26 init resets search=0");
 
-            // Arm B gate: HOOK_VESSEL_TERRAIN_DRAW == 0 skips client chunk ingest & MMDL2 export.
+            // Arm B gate: HOOK_VESSEL_TERRAIN_DRAW == 0 and CAP_WORLD_READ == 0 skip ingest & MMDL2 export.
             V4Level26 cliLvl = new V4Level26(true);
             V4Level26 srvLvl = new V4Level26(false);
             MinecraftAdapter26.onChunkLoad(cliLvl, new V4ChunkPos26(1, 2));
@@ -6674,8 +6731,22 @@ public final class MinecraftAdapter26Test {
             MinecraftAdapter26.onModelApplyTail(null, null);
             checkEq(0L, mc.modelManagerCalls, "V4 26 Arm B skips exportVesselMmdl2IfReady");
 
-            // Enable HOOK_VESSEL_TERRAIN_DRAW + HOOK_INPUT.
+            // Issue #18: CAP_WORLD_READ alone ingests client chunks without enabling Vessel draw/MMDL2, skips integrated server.
             OffHeapRegion hf = rt.hostFrame();
+            hf.putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+            rt.syncHooksMask();
+            check(rt.isTerrainIngestActive() && !rt.isVesselTerrainDrawActive(),
+                "V4 26 CAP_WORLD_READ enables ingest only");
+            MinecraftAdapter26.onChunkLoad(srvLvl, new V4ChunkPos26(9, 10));
+            checkEq(0L, srvLvl.chunkLookups, "V4 26 CAP_WORLD_READ skips integrated-server double ingest");
+            MinecraftAdapter26.onChunkLoad(cliLvl, new V4ChunkPos26(9, 10));
+            checkEq(1L, cliLvl.chunkLookups, "V4 26 CAP_WORLD_READ ingests client chunk");
+            MinecraftAdapter26.onModelApplyTail(null, null);
+            checkEq(0L, mc.modelManagerCalls, "V4 26 CAP_WORLD_READ skips exportVesselMmdl2IfReady");
+            cliLvl.chunkLookups = 0;
+            hf.putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, 0);
+
+            // Enable HOOK_VESSEL_TERRAIN_DRAW + HOOK_INPUT.
             hf.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_VESSEL_TERRAIN_DRAW | HostAbi.HOOK_INPUT);
             rt.syncHooksMask();
             MinecraftAdapter26.onChunkLoad(srvLvl, new V4ChunkPos26(2, 3));
@@ -6779,6 +6850,31 @@ public final class MinecraftAdapter26Test {
             check("0".equals(b.configs.get("ui.mc_container_screen")), "V4 26 shutdown resets container=0");
             check("0".equals(b.configs.get("ui.mc_creative_screen")), "V4 26 shutdown resets creative=0");
             check("0".equals(b.configs.get("ui.mc_creative_search")), "V4 26 shutdown resets search=0");
+            ad.uninstall();
+            rt.shutdown();
+
+            // Issue #18 dedicated server: CAP_WORLD_READ ingests server chunks immediately without Vessel draw.
+            MockBackend bDed = new MockBackend();
+            bDed.hooksMask = 0L;
+            HostCoreRuntime rtDed = new HostCoreRuntime(bDed, tmp.resolve("v4-26-ded"), HostAbi.MC_26_1_2, true, false, true);
+            MinecraftAdapter26 adDed = new MinecraftAdapter26(rtDed);
+            try {
+                rtDed.loadMappings(mv);
+                rtDed.init(0L);
+                adDed.install();
+                V4Level26 dedSrv = new V4Level26(false);
+                MinecraftAdapter26.onChunkLoad(dedSrv, new V4ChunkPos26(5, 6));
+                checkEq(0L, dedSrv.chunkLookups, "V4 26 ded server skips ingest when CAP_WORLD_READ clear");
+                rtDed.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+                rtDed.syncHooksMask();
+                MinecraftAdapter26.onChunkLoad(dedSrv, new V4ChunkPos26(5, 6));
+                checkEq(1L, dedSrv.chunkLookups, "V4 26 ded server ingests server chunk when CAP_WORLD_READ set");
+                check(!rtDed.isVesselTerrainDrawActive(), "V4 26 ded server keeps Vessel draw inactive");
+            } finally {
+                adDed.uninstall();
+                rtDed.shutdown();
+                check(!rtDed.isTerrainIngestActive(), "V4 26 ded server shutdown clears activeCapsMask");
+            }
         } finally {
             ad.uninstall();
             rt.shutdown();

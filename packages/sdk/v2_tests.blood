@@ -314,7 +314,13 @@ test "sdk_v2_ui_kit_primitives_and_gpu_world" {
         GpuV2.line_draw(seg, false)
         GpuV2.beam_draw(seg, true)
 
-        // WorldWrite + WorldRead
+        // WorldWrite + WorldRead (including mod_block_state bit-30 tagging and masking)
+        assert MOD_BLOCK_STATE_BIT == 0x4000_0000u32
+        assert mod_block_state(0u32) == 0x4000_0000u32
+        assert mod_block_state(5u32) == 0x4000_0005u32
+        assert mod_block_state(0x3FFF_FFFFu32) == 0x7FFF_FFFFu32
+        assert mod_block_state(0xFFFF_FFFFu32) == 0x7FFF_FFFFu32
+        assert mod_block_state(0x8000_0007u32) == 0x4000_0007u32
         WorldWrite.set_block(0i32, 2i32, 64i32, 0i32, 12u32)
         assert WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == 12u32
         WorldWrite.fill_box(0i32, 0i32, 10i32, 0i32, 1i32, 10i32, 1i32, 3u32)

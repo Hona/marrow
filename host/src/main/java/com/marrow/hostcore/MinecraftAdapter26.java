@@ -3755,8 +3755,12 @@ public final class MinecraftAdapter26
         ServerHandles sh = ensureServerHandles(serverLevel);
         boolean clientSide = isClientSideLevel(sh, serverLevel)
             || (sh != null && sh.clsClientLevel != null && sh.clsClientLevel.isInstance(serverLevel));
-        boolean terrainDrawActive = runtime.isVesselTerrainDrawActive();
-        if (clientSide && !terrainDrawActive) {
+        boolean dedicatedServer = runtime.isDedicatedServer();
+        if (!clientSide && dedicatedServer) {
+            ensureServerRuntimeInit();
+        }
+        boolean worldIngestActive = runtime.isTerrainIngestActive();
+        if (clientSide && !worldIngestActive) {
             return;
         }
         int dim = resolveDimensionId(sh, serverLevel);
@@ -3771,7 +3775,7 @@ public final class MinecraftAdapter26
                 cz = (int) sh.chunkPosZ.invokeExact(cp);
             }
         }
-        boolean allowIngest = terrainDrawActive && !runtime.isDedicatedServer() && clientSide;
+        boolean allowIngest = worldIngestActive && (dedicatedServer ? !clientSide : clientSide);
         if (eventKind == HostAbi.EV_CHUNK_LOAD) {
             if (allowIngest) {
                 ingestChunk(sh, serverLevel, chunk, dim, cx, cz);
@@ -6942,7 +6946,10 @@ public final class MinecraftAdapter26
             return true;
         }
         ServerHandles sh = ensureServerHandles(level);
-        applySingleBlock(sh, level, dim, x, y, z, stateId, stateMeta, blockId, SET_BLOCK_UPDATE_ALL);
+        boolean modified = applySingleBlock(sh, level, dim, x, y, z, stateId, stateMeta, blockId, SET_BLOCK_UPDATE_ALL);
+        if (modified && runtime.isDedicatedServer() && runtime.isTerrainIngestActive()) {
+            ingestLevelSection(sh, level, dim, x >> 4, y >> 4, z >> 4, true);
+        }
         return true;
     }
 
@@ -6971,6 +6978,8 @@ public final class MinecraftAdapter26
         }
         ServerHandles sh = ensureServerHandles(level);
         int updateFlags = ((batchFlags & 1) != 0) ? SET_BLOCK_UPDATE_CLIENTS : SET_BLOCK_UPDATE_ALL;
+        java.util.HashSet<Long> dirtySections = (runtime.isDedicatedServer() && runtime.isTerrainIngestActive())
+            ? new java.util.HashSet<Long>() : null;
         for (int i = 0; i < count; i++) {
             int entryOff = offset + CMD_BLOCK_BATCH_HEADER_BYTES + i * CMD_BLOCK_BATCH_ENTRY_BYTES;
             long pos64 = Xxh64.le64(payload, entryOff);
@@ -6979,12 +6988,30 @@ public final class MinecraftAdapter26
             int x = WorldEventGate.unpackX(pos64);
             int y = WorldEventGate.unpackY(pos64);
             int z = WorldEventGate.unpackZ(pos64);
-            applySingleBlock(sh, level, dim, x, y, z, defId, stateMeta, null, updateFlags);
+            boolean modified = applySingleBlock(sh, level, dim, x, y, z, defId, stateMeta, null, updateFlags);
+            if (modified && dirtySections != null) {
+                int sx = x >> 4;
+                int sy = y >> 4;
+                int sz = z >> 4;
+                long sk = (((long) sx & 0x3FFFFFL) << 42)
+                    | (((long) sz & 0x3FFFFFL) << 20)
+                    | ((long) sy & 0xFFFFFL);
+                dirtySections.add(Long.valueOf(sk));
+            }
+        }
+        if (dirtySections != null && !dirtySections.isEmpty()) {
+            for (Long skObj : dirtySections) {
+                long sk = skObj.longValue();
+                int sx = (int) (sk >> 42);
+                int sz = (int) ((sk << 22) >> 42);
+                int sy = (int) ((sk << 44) >> 44);
+                ingestLevelSection(sh, level, dim, sx, sy, sz, true);
+            }
         }
         return true;
     }
 
-    private void applySingleBlock(
+    private boolean applySingleBlock(
         ServerHandles sh,
         Object level,
         int dim,
@@ -6998,7 +7025,7 @@ public final class MinecraftAdapter26
     ) throws Throwable {
         if (sh == null || sh.blockPosCtor == null) {
             diag.warn("AD26_SET_BLOCK_UNBOUND", "BlockPos handle unbound");
-            return;
+            return false;
         }
         Object pos = sh.blockPosCtor.invokeExact(x, y, z);
         String normId = normalizeId(blockId);
@@ -7008,21 +7035,24 @@ public final class MinecraftAdapter26
                 if (!removed) {
                     diag.info("AD26_REMOVE_BLOCK_NOOP", "removeBlock returned false at " + x + "," + y + "," + z);
                 }
+                return removed;
             }
-            return;
+            return false;
         }
         Object state = resolveTargetBlockState(sh, dim, defId, stateMeta, normId);
         if (state == null) {
             diag.warn("AD26_BLOCK_STATE_UNKNOWN",
                 "Could not resolve BlockState dim=" + dim + " defId=" + defId + " meta=" + stateMeta + " id=" + normId);
-            return;
+            return false;
         }
         if (sh.levelSetBlock3 != null) {
             boolean applied = (boolean) sh.levelSetBlock3.invokeExact(level, pos, state, updateFlags);
             if (!applied) {
                 diag.info("AD26_SET_BLOCK_NOOP", "setBlock returned false at " + x + "," + y + "," + z);
             }
+            return applied;
         }
+        return false;
     }
 
     private Object resolveTargetBlockState(ServerHandles sh, int dim, int defId, int stateMeta, String normId)
@@ -7051,17 +7081,22 @@ public final class MinecraftAdapter26
             if (block != null && sh.blockDefaultState != null) {
                 baseState = sh.blockDefaultState.invokeExact(block);
             }
+        } else if (defId < 0) {
+            return null;
+        } else if ((defId & HostCoreRuntime.MOD_BLOCK_STATE_BIT) != 0) {
+            int rawDefId = defId & HostCoreRuntime.MOD_BLOCK_STATE_MASK;
+            block = registeredBlocksByDef.get(Integer.valueOf(rawDefId));
+            if (block == null || sh.blockDefaultState == null) {
+                diag.warn("AD26_MOD_BLOCK_DEF_MISS", "Unknown mod block defId: " + rawDefId);
+                return null;
+            }
+            baseState = sh.blockDefaultState.invokeExact(block);
         } else {
-            block = defId > 0 ? registeredBlocksByDef.get(Integer.valueOf(defId - 1)) : null;
-            if (block != null && sh.blockDefaultState != null) {
-                baseState = sh.blockDefaultState.invokeExact(block);
-            } else {
-                if (sh.blockStateById != null) {
-                    baseState = sh.blockStateById.invokeExact(defId);
-                }
-                if (baseState != null && sh.blockStateGetBlock != null) {
-                    block = sh.blockStateGetBlock.invokeExact(baseState);
-                }
+            if (sh.blockStateById != null) {
+                baseState = sh.blockStateById.invokeExact(defId);
+            }
+            if (baseState != null && sh.blockStateGetBlock != null) {
+                block = sh.blockStateGetBlock.invokeExact(baseState);
             }
         }
         if (baseState != null && stateMeta != 0 && block != null) {
@@ -11587,40 +11622,46 @@ public final class MinecraftAdapter26
             int dim = (sh != null)
                 ? resolveDimensionId(sh, level)
                 : runtime.hostFrame().getInt(HostAbi.HF_DIMENSION_ID);
-            if (sh == null || sh.chunkGetSections == null) {
-                return;
-            }
-            Object chunk = getChunkNow(sh, level, sx, sz);
-            if (chunk == null) {
-                return;
-            }
-            Object sectionsObj = sh.chunkGetSections.invokeExact(chunk);
-            if (!(sectionsObj instanceof Object[])) {
-                return;
-            }
-            Object[] sections = (Object[]) sectionsObj;
-            int minSection = readMinSection(sh, chunk, level);
-            int idx = sy - minSection;
-            if (idx < 0 || idx >= sections.length) {
-                return;
-            }
-            Object section = sections[idx];
-            if (section == null) {
-                emitUnloadSection(dim, sx, sy, sz);
-                return;
-            }
-            Object lightEngine = sh.levelGetLightEngine != null ? sh.levelGetLightEngine.invokeExact(level) : null;
-            Object skyListener = (lightEngine != null && sh.lightEngineGetLayerListener != null && sh.lightLayerSky != null)
-                ? sh.lightEngineGetLayerListener.invokeExact(lightEngine, sh.lightLayerSky) : null;
-            Object blkListener = (lightEngine != null && sh.lightEngineGetLayerListener != null && sh.lightLayerBlock != null)
-                ? sh.lightEngineGetLayerListener.invokeExact(lightEngine, sh.lightLayerBlock) : null;
-            ingestSection(sh, dim, sx, sy, sz, section, skyListener, blkListener, true);
+            ingestLevelSection(sh, level, dim, sx, sy, sz, true);
         } catch (Throwable t) {
             if (t instanceof VirtualMachineError) {
                 throw (VirtualMachineError) t;
             }
             logOnceInfo("AD26_INGEST_DIRTY_ERR", "ingestDirtySection failed: " + t.getMessage());
         }
+    }
+
+    private void ingestLevelSection(
+        ServerHandles sh, Object level, int dim, int sx, int sy, int sz, boolean playerEdit
+    ) throws Throwable {
+        if (sh == null || level == null || sh.chunkGetSections == null) {
+            return;
+        }
+        Object chunk = getChunkNow(sh, level, sx, sz);
+        if (chunk == null) {
+            return;
+        }
+        Object sectionsObj = sh.chunkGetSections.invokeExact(chunk);
+        if (!(sectionsObj instanceof Object[])) {
+            return;
+        }
+        Object[] sections = (Object[]) sectionsObj;
+        int minSection = readMinSection(sh, chunk, level);
+        int idx = sy - minSection;
+        if (idx < 0 || idx >= sections.length) {
+            return;
+        }
+        Object section = sections[idx];
+        if (section == null) {
+            emitUnloadSection(dim, sx, sy, sz);
+            return;
+        }
+        Object lightEngine = sh.levelGetLightEngine != null ? sh.levelGetLightEngine.invokeExact(level) : null;
+        Object skyListener = (lightEngine != null && sh.lightEngineGetLayerListener != null && sh.lightLayerSky != null)
+            ? sh.lightEngineGetLayerListener.invokeExact(lightEngine, sh.lightLayerSky) : null;
+        Object blkListener = (lightEngine != null && sh.lightEngineGetLayerListener != null && sh.lightLayerBlock != null)
+            ? sh.lightEngineGetLayerListener.invokeExact(lightEngine, sh.lightLayerBlock) : null;
+        ingestSection(sh, dim, sx, sy, sz, section, skyListener, blkListener, playerEdit);
     }
 
     private void ingestChunk(ServerHandles sh, Object level, Object chunk, int dim, int cx, int cz) {

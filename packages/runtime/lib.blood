@@ -110,9 +110,20 @@ priv fn default_shadow_dir(game_dir: str) -> str {
     }
 }
 
+/// Additive `HostFrame` offset (`0x1FC..0x1FF`) publishing active `wire.ABI_CAP_*` bits
+/// (matches `HostCoreRuntime.HF_ACTIVE_CAPS_MASK`; preserves `wire.ABI_SCHEMA_HASH`).
+priv const HF_ACTIVE_CAPS_MASK: u64 = 0x1FCu64
+
 priv fn write_active_mask(frame_addr: u64, mask: u64) needs { sys.SysC } {
     if frame_addr != 0u64 {
         raw_write_u64(frame_addr + wire.HF_ACTIVE_HOOKS_MASK, mask)
+    }
+}
+
+priv fn write_active_masks(frame_addr: u64, hooks_mask: u64, caps_mask: u64) needs { sys.SysC } {
+    if frame_addr != 0u64 {
+        raw_write_u64(frame_addr + wire.HF_ACTIVE_HOOKS_MASK, hooks_mask)
+        raw_write_u32(frame_addr + HF_ACTIVE_CAPS_MASK, caps_mask.to_u32())
     }
 }
 
@@ -219,6 +230,8 @@ priv fn rt_set_bridge_terrain_host_pass_active(bh: u64, active: bool) needs { Rt
 
 /// Maximum number of `ChunkIngestRecord`s drained from `HF_MAIN_CHUNK_BUF_ADDR` per hook tick.
 pub const CHUNK_INGEST_MAX_BATCH: u32 = 16u32
+/// Maximum `ChunkIngestRecord`s drained per hook when `WorldRead` is active without terrain draw.
+priv const RT_WORLD_READ_INGEST_MAX_BATCH: u32 = 64u32
 /// Maximum `ChunkIngestRecord`s drained per hook when the terrain draw hook is active.
 priv const RT_TERRAIN_INGEST_MAX_BATCH: u32 = 256u32
 /// Slots reserved in `pending_terrain_ops` for unload records before pausing ring drains.
@@ -1041,10 +1054,11 @@ priv fn sync_clot_mod_tables_locked(mut core: RuntimeCore) needs { sys.SysC, RtC
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
         sync_clot_mod_tables(mut core, mut b)
         core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
+        core.active_caps_mask = compute_active_caps(core, b.mods)
         std.hot.box_put<HostBridge>(bh, move b)
     }
     if core.frame_addr != 0u64 {
-        write_active_mask(core.frame_addr, core.active_hooks_mask)
+        write_active_masks(core.frame_addr, core.active_hooks_mask, core.active_caps_mask)
         raw_write_u32(core.frame_addr + wire.HF_MOD_COUNT, core.mod_count)
     }
 }
@@ -1203,9 +1217,10 @@ priv fn try_load_clot_bmod_post_init_with_dyn(
             sync_clot_mod_tables(mut core, mut b)
             flush_pending_logs_from_bridge(mut core, mut b)
             core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
+            core.active_caps_mask = compute_active_caps(core, b.mods)
             std.hot.box_put<HostBridge>(bh, move b)
         }
-        write_active_mask(core.frame_addr, core.active_hooks_mask)
+        write_active_masks(core.frame_addr, core.active_hooks_mask, core.active_caps_mask)
         if core.frame_addr != 0u64 {
             raw_write_u32(core.frame_addr + wire.HF_MOD_COUNT, core.mod_count)
         }
@@ -1278,6 +1293,7 @@ priv fn write_telemetry_fields(
         return
     }
     raw_write_u64(frame_addr + wire.HF_ACTIVE_HOOKS_MASK, core.active_hooks_mask)
+    raw_write_u32(frame_addr + HF_ACTIVE_CAPS_MASK, core.active_caps_mask.to_u32())
     raw_write_u32(frame_addr + wire.HF_OUT_FLAGS, out_flags)
     raw_write_u32(frame_addr + wire.HF_TRAP_COUNT, core.agent.traps.total_traps)
     raw_write_u32(frame_addr + wire.HF_MOD_COUNT, core.mod_count)
@@ -3327,7 +3343,8 @@ priv fn reload_slot_with_dyn(
         sync_clot_mod_tables(mut core, mut b)
         flush_pending_logs_from_bridge(mut core, mut b)
         core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
-        write_active_mask(core.frame_addr, core.active_hooks_mask)
+        core.active_caps_mask = compute_active_caps(core, b.mods)
+        write_active_masks(core.frame_addr, core.active_hooks_mask, core.active_caps_mask)
     }
     match move res {
         .Ok { value } => {
@@ -3666,7 +3683,8 @@ priv fn drain_agent_actions(
         defer std.hot.box_put<HostBridge>(bh, move b)
         sync_mod_tables(mut core, mut b)
         core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
-        write_active_mask(core.frame_addr, core.active_hooks_mask)
+        core.active_caps_mask = compute_active_caps(core, b.mods)
+        write_active_masks(core.frame_addr, core.active_hooks_mask, core.active_caps_mask)
     }
     if any_cfg_reload {
         rt_dispatch_config_reload(mut core)
@@ -4256,8 +4274,9 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
         if mask_dirty {
             sync_loader_mods_into_tables(mut core, mut b)
             core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
+            core.active_caps_mask = compute_active_caps(core, b.mods)
             if frame_addr != 0u64 {
-                write_active_mask(frame_addr, core.active_hooks_mask)
+                write_active_masks(frame_addr, core.active_hooks_mask, core.active_caps_mask)
             }
         }
         std.hot.box_put<HostBridge>(bh, move b)
@@ -4429,6 +4448,7 @@ priv fn dispatch_dynamic_mods_with(
         defer std.hot.box_put<HostBridge>(bh, move b)
         sync_loader_mods_into_tables(mut core, mut b)
         core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
+        core.active_caps_mask = compute_active_caps(core, b.mods)
     }
     rt_slow_frame_add_dyn(dyn_ns)
     out_flags
@@ -6540,7 +6560,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     }
     core.frame_addr = frame_addr
     if core.initialized {
-        write_active_mask(frame_addr, core.active_hooks_mask)
+        write_active_masks(frame_addr, core.active_hooks_mask, core.active_caps_mask)
         return 0i32
     }
 
@@ -6691,6 +6711,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     }
     let _wp_ok: bool = worker_pool_init(wp_threads)
     core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
+    core.active_caps_mask = compute_active_caps(core, b.mods)
     let shader_host_on: bool = rt_shader_host_active(core)
     rt_sync_bloodstream_host_drawer_cfg(core, mut b)
     if core.game_dir.len() > 0u64
@@ -6816,6 +6837,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     core.clot_lens = [0u64; 16]
     core.clot_gens = [0u64; 16]
     core.active_hooks_mask = 0u64
+    core.active_caps_mask = 0u64
     core.mod_count = BUILTIN_MOD_COUNT
     core.bot_driving = false
     core.bot_hotbar_key = 0u32
@@ -6975,9 +6997,40 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         rt_slow_frame_on_begin(mut core, t_start, wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX))
     }
     let terrain_hook_on: bool = (core.active_hooks_mask & wire.HOOK_VESSEL_TERRAIN_DRAW) != 0u64
-    if hook_bit == wire.HOOK_FRAME_BEGIN || hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_SERVER_TICK {
+    let world_read_on: bool = (core.active_caps_mask & wire.ABI_CAP_WORLD_READ) != 0u64
+    let is_ingest_tick_hook: bool = hook_bit == wire.HOOK_FRAME_BEGIN
+        || hook_bit == wire.HOOK_CLIENT_TICK
+        || hook_bit == wire.HOOK_SERVER_TICK
+    let is_ingest_render_hook: bool = hook_bit == wire.HOOK_WORLD_SHADOW
+        || hook_bit == wire.HOOK_WORLD_GBUFFER
+        || hook_bit == wire.HOOK_WORLD_DEFERRED
+        || hook_bit == wire.HOOK_WORLD_TRANSLUCENT
+        || hook_bit == wire.HOOK_WORLD_RENDER_INSTANCED
+        || hook_bit == wire.HOOK_WORLD_POST
+        || hook_bit == wire.HOOK_HUD_2D
+        || hook_bit == wire.HOOK_HUD_CACHE
+        || hook_bit == wire.HOOK_TERRAIN_DRAW
+        || hook_bit == wire.HOOK_FRAME_END
+    let allow_non_tick_ingest: bool = !terrain_hook_on
+        && world_read_on
+        && !is_ingest_tick_hook
+        && !is_ingest_render_hook
+        && hook_bit != wire.HOOK_SHUTDOWN
+        && hook_bit != wire.HOOK_WORLD_LOAD
+        && hook_bit != wire.HOOK_WORLD_SAVE
+        && hook_bit != wire.HOOK_INIT
+        && hook_bit != wire.HOOK_RESIZE
+    if is_ingest_tick_hook || allow_non_tick_ingest {
         let ingest_addr: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_MAIN_CHUNK_BUF_ADDR)
-        if ingest_addr != 0u64 {
+        let should_drain_ingest: bool = if ingest_addr == 0u64 {
+            false
+        } else if is_ingest_tick_hook {
+            true
+        } else {
+            let (has_ing, _ic, _ih, _it): (bool, u64, u64, u64) = ing_ring_bounds(ingest_addr, 1u32)
+            has_ing
+        }
+        if should_drain_ingest {
             if hook_bit == wire.HOOK_FRAME_BEGIN
                 && !core.gl_ready
                 && !core.gl_attempted
@@ -6989,6 +7042,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let unloaded_terrain: bool = false
             let ingest_batch: u32 = if terrain_hook_on {
                 rt_terrain_ingest_batch_budget()
+            } else if world_read_on {
+                RT_WORLD_READ_INGEST_MAX_BATCH
             } else {
                 CHUNK_INGEST_MAX_BATCH
             }
@@ -8200,7 +8255,7 @@ pub fn rt_on_resize(frame_addr: u64, w: i32, h: i32) needs { sys.SysC, gl_api.Gl
             gpu.ensure_targets(mut core.gpu, w, h, mfbo, mcol, mdep, drbo)
         }
         let _of: u32 = dispatch_dynamic_mods(mut core, frame_addr, wire.HOOK_RESIZE)
-        write_active_mask(frame_addr, core.active_hooks_mask)
+        write_active_masks(frame_addr, core.active_hooks_mask, core.active_caps_mask)
     }
 }
 

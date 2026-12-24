@@ -595,6 +595,8 @@ pub struct RuntimeCore {
     pub frame: wire.HostFrame
     /// Cached union of active hook bits written to `HF_ACTIVE_HOOKS_MASK`.
     pub active_hooks_mask: u64
+    /// Cached union of active engine capability bits (`wire.ABI_CAP_*`) written to `HF_ACTIVE_CAPS_MASK`.
+    pub active_caps_mask: u64
     /// Total loaded mod count (`>= BUILTIN_MOD_COUNT`).
     pub mod_count: u32
     /// 512-bit bitmap of currently held keys.
@@ -1293,6 +1295,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         frame_addr: 0u64,
         frame: zero_host_frame(),
         active_hooks_mask: 0u64,
+        active_caps_mask: 0u64,
         mod_count: BUILTIN_MOD_COUNT,
         keys_down: [0u64; 8],
         keys_tapped_tick: [0u64; 8],
@@ -6420,6 +6423,41 @@ pub fn json_push_str(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
 }
 
+/// Computes the union of enabled, non-quarantined engine capability bits (`wire.ABI_CAP_*`)
+/// across loaded dynamic `.bmod` slots and metadata-only `.clot` entries.
+///
+/// Translates `.bmod` `granted_caps` from `abi_vtable.SVC_BIT_*` into `wire.ABI_CAP_*`
+/// and skips fused sibling slots (whose parent owns the unioned pack grant and whose
+/// `mods_meta.caps_mask` mirrors `SVC_BIT_*` rather than `manifest.CAP_*`).
+pub fn compute_active_caps(
+    core: RuntimeCore,
+    mods_meta: Vec<ModMeta>,
+) -> u64 {
+    let caps: u64 = 0u64
+    let i: u32 = 0u32
+    while i < MAX_MOD_SLOTS {
+        let idx: u64 = i.to_u64()
+        if idx < core.loader.slots.len() && loader_slot_active_or_quarantined(core.loader, i) {
+            if core.loader.slots[idx].active
+                && core.loader.slots[idx].enabled
+                && !core.loader.slots[idx].quarantined
+                && (core.loader.slots[idx].granted_caps & abi_vtable.SVC_BIT_WORLD_READ) != 0u64
+            {
+                caps = caps | wire.ABI_CAP_WORLD_READ
+            }
+        } else if loader_slot_parent(core.loader, i).is_none()
+            && core.agent.mod_enabled[idx]
+            && !agent.is_mod_quarantined(core.agent, i)
+            && idx < mods_meta.len()
+            && (mods_meta[idx].caps_mask & manifest.CAP_WORLD_READ) != 0u64
+        {
+            caps = caps | wire.ABI_CAP_WORLD_READ
+        }
+        i += 1u32
+    }
+    caps
+}
+
 /// Computes the union of enabled, non-quarantined hook bits across built-in and dynamic mods.
 pub fn compute_active_hooks(
     core: RuntimeCore,
@@ -6435,6 +6473,13 @@ pub fn compute_active_hooks(
             mask = mask | mods_meta[idx].hooks_mask
         }
         i += 1u32
+    }
+    if (compute_active_caps(core, mods_meta) & wire.ABI_CAP_WORLD_READ) != 0u64 {
+        if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+            mask = mask | wire.HOOK_SERVER_TICK
+        } else {
+            mask = mask | wire.HOOK_CLIENT_TICK
+        }
     }
     if core.agent.ready {
         mask = mask | wire.HOOK_CLIENT_TICK | wire.HOOK_FRAME_BEGIN | wire.HOOK_HUD_2D
