@@ -942,6 +942,98 @@ priv fn fuse_json_push_timings(mut jb: std.bytes.Bytes, t: FuseTimings) {
 // Tests (#164 & #165)
 // ---------------------------------------------------------------------------
 
+test "cli_fuse_content_hash_cache_keys_artifacts_and_lru" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-cache-${std.sys.Clock.now()}")
+        defer fs_remove_tree_quiet(base)
+        let stage: str = pjoin(base, "stage")
+        assert fs_mkdir_all(pjoin(stage, "mods/demo/tables/data"))
+        assert fs_mkdir_all(pjoin(stage, "sdk/packages/x/target"))
+        assert fs_write_text(pjoin(stage, "mods/demo/lib.blood"), "namespace demo\n")
+        assert fs_write_text(pjoin(stage, "mods/demo/package.blood"), "Package { name: \"demo\" }\n")
+        assert fs_write_text(pjoin(stage, "mods/demo/tables/data/rows.blood"), "namespace demo\n// row\n")
+        assert fs_write_text(pjoin(stage, "mods/demo/data/tables.blood"), "namespace demo\n// data blood\n")
+        assert fs_write_text(pjoin(stage, "mods/demo/assets/script.blood"), "namespace demo\n// asset blood\n")
+        assert fs_write_text(pjoin(stage, "sdk/packages/x/target/y.blood"), "namespace x\n")
+        assert fs_write_text(pjoin(stage, "fused_pack/c/bmod_tramp.c"), "int x(void) { return 0; }\n")
+        assert fuse_stage_skip_mod_rel("assets/demo/a.json")
+        assert fuse_stage_skip_mod_rel("data/demo/r.json")
+        assert !fuse_stage_skip_mod_rel("data/tables.blood")
+        assert !fuse_stage_skip_mod_rel("assets/demo/script.blood")
+        assert !fuse_stage_skip_mod_rel("tables/data/rows.blood")
+
+        let args: Vec<str> = ["--db", "/tmp/one", "build", "fused_pack", "--cdylib", "--rt-prefix", "bmod", "--release", "-o", "/tmp/out.dll"]
+        let args_other_paths: Vec<str> = ["--db", "/tmp/two", "build", "fused_pack", "--cdylib", "--rt-prefix", "bmod", "--release", "-o", "/tmp/other.dll"]
+        let k0: str = fuse_cache_key(stage, "compile", "26.4.1", args)
+        assert k0.len() == 64u64
+        assert fuse_cache_key(stage, "compile", "26.4.1", args_other_paths) == k0
+        assert fuse_cache_key(stage, "compile", "26.4.2", args) != k0
+        let args_dev: Vec<str> = ["--db", "/tmp/one", "build", "fused_pack", "--cdylib", "--rt-prefix", "bmod", "--dev", "-o", "/tmp/out.dll"]
+        assert fuse_cache_key(stage, "compile", "26.4.1", args_dev) != k0
+        assert fuse_cache_key(stage, "export", "26.4.1", args) != k0
+        assert fs_write_text(pjoin(stage, "mods/demo/tables/data/rows.blood"), "namespace demo\n// row2\n")
+        let k1: str = fuse_cache_key(stage, "compile", "26.4.1", args)
+        assert k1 != k0
+        assert fs_write_text(pjoin(stage, "sdk/packages/x/target/y.blood"), "namespace x\n// edit\n")
+        let k2: str = fuse_cache_key(stage, "compile", "26.4.1", args)
+        assert k2 != k1
+        assert fs_write_text(pjoin(stage, "fused_pack/c/bmod_tramp.c"), "int x(void) { return 1; }\n")
+        let k3: str = fuse_cache_key(stage, "compile", "26.4.1", args)
+        assert k3 != k2
+        assert fs_write_text(pjoin(stage, "mods/demo/data/extra.blood"), "namespace demo\n// extra\n")
+        let k4: str = fuse_cache_key(stage, "compile", "26.4.1", args)
+        assert k4 != k3
+        assert fs_write_text(pjoin(stage, "mods/demo/data/tables.blood"), "namespace demo\n// data blood edit\n")
+        let k5: str = fuse_cache_key(stage, "compile", "26.4.1", args)
+        assert k5 != k4
+        assert fs_write_text(pjoin(stage, "mods/demo/assets/script.blood"), "namespace demo\n// asset blood edit\n")
+        assert fuse_cache_key(stage, "compile", "26.4.1", args) != k5
+        let gone_rels: Vec<str> = ["mods/demo/package.blood", "mods/demo/gone.blood"]
+        assert fuse_cache_workspace_digest_from_rels(stage, gone_rels) == ""
+        let real_rels: Vec<str> = ["mods/demo/package.blood"]
+        assert fuse_cache_workspace_digest_from_rels(stage, real_rels).len() == 64u64
+        assert fuse_cache_key_from_digest("", "compile", "26.4.1", args) == ""
+
+        let root: str = pjoin(base, "cache")
+        let data: Vec<u8> = Vec.filled<u8>(100u64, 7u8)
+        assert !fuse_cache_store_blob("", k0, "bmod.", data.view_of())
+        assert fuse_cache_store_blob(root, k0, "bmod.", data.view_of())
+        match fuse_cache_read_blob(root, k0, "bmod.") {
+            .Some(got) => assert got.len() == 100u64 && got[0u64] == 7u8,
+            .None => assert false,
+        }
+        // A corrupt entry named with the expected digest is rejected and removed.
+        let digest: str = fuse_cache_hash_hex(data.view_of())
+        let entry: str = fuse_cache_entry_dir(root, k0)
+        assert fs_write_text(pjoin_os(entry, "bmod.${digest}"), "truncated")
+        assert fuse_cache_read_blob(root, k0, "bmod.") is .None
+        assert !fs_exists(pjoin_os(entry, "bmod.${digest}"))
+        assert fuse_cache_store_blob(root, k0, "bmod.", data.view_of())
+
+        // LRU eviction removes the least recently touched entry.
+        assert fuse_cache_store_blob(root, k1, "bmod.", data.view_of())
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        assert fuse_cache_store_blob(root, k2, "bmod.", data.view_of())
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        assert fuse_cache_store_blob(root, k3, "bmod.", data.view_of())
+        assert fuse_cache_read_blob(root, k0, "bmod.") is .Some(_)
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        fuse_cache_evict(root, 400u64)
+        assert fuse_cache_read_blob(root, k0, "bmod.") is .Some(_)
+        assert fuse_cache_read_blob(root, k1, "bmod.") is .None
+        assert fuse_cache_read_blob(root, k2, "bmod.") is .Some(_)
+        assert fuse_cache_read_blob(root, k3, "bmod.") is .Some(_)
+        let protect: Vec<str> = [k2.clone()]
+        fuse_cache_evict_protected(root, 1u64, protect)
+        assert fuse_cache_read_blob(root, k2, "bmod.") is .Some(_)
+        assert fuse_cache_read_blob(root, k0, "bmod.") is .None
+        assert fuse_cache_read_blob(root, k3, "bmod.") is .None
+        fuse_cache_evict(root, 1u64)
+        let left: Vec<str> = fs_list_sorted_names(fuse_cache_entries_dir(root))
+        assert left.len() == 0u64
+    }
+}
+
 test "cli_fuse_recipe_and_tag_validation_164" {
     // Valid 26.4.1 vanilla recipe passes cleanly.
     let ok_r: str = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"#\"],\"key\":{\"#\":\"minecraft:stone\"},\"result\":{\"id\":\"minecraft:cobblestone\",\"count\":1}}"

@@ -5030,8 +5030,427 @@ priv fn gen_content_exporter_source(
     bytes_to_str_lossy(b)
 }
 
+priv const FUSE_CACHE_SCHEMA: str = "marrow-fuse-cache-v2"
+priv const FUSE_CACHE_DEFAULT_MAX_BYTES: u64 = 1_073_741_824u64
+
+priv fn fuse_cache_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("MARROW_FUSE_CACHE") is .Some(flag) {
+        if flag == "0" || flag == "off" || flag == "false" {
+            return ""
+        }
+    }
+    if std.sys.Env.var("MARROW_CACHE_DIR") is .Some(v) {
+        if v.len() > 0u64 {
+            return v
+        }
+    }
+    if is_win() {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+            if la.len() > 0u64 {
+                return pjoin_os(pjoin_os(la, "marrow"), "cache")
+            }
+        }
+    }
+    let home: str = std.sys.home_dir() ?? ""
+    if is_macos() {
+        if home.len() > 0u64 {
+            return pjoin_os(pjoin_os(pjoin_os(home, "Library"), "Caches"), "marrow")
+        }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if xdg.len() > 0u64 {
+            return pjoin_os(xdg, "marrow")
+        }
+    }
+    if home.len() > 0u64 {
+        return pjoin_os(pjoin_os(home, ".cache"), "marrow")
+    }
+    ""
+}
+
+priv fn fuse_cache_entries_dir(root: str) -> str {
+    if root.len() == 0u64 {
+        return ""
+    }
+    pjoin_os(pjoin_os(root, "fuse"), "v1")
+}
+
+priv fn fuse_cache_entry_dir(root: str, key: str) -> str {
+    if root.len() == 0u64 || key.len() != 64u64 {
+        return ""
+    }
+    pjoin_os(fuse_cache_entries_dir(root), key)
+}
+
+priv fn fuse_cache_hash_hex(data: [u8]) -> str {
+    fmt_hex_bytes(std.hash.blake3(data))
+}
+
+priv fn fuse_cache_bytes_vec(data: [u8]) -> Vec<u8> {
+    std.slice.to_vec(data)
+}
+
+priv fn fuse_cache_write_atomic(dir: str, name: str, data: [u8]) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if dir.len() == 0u64 || name.len() == 0u64 || data.len() == 0u64 {
+        return false
+    }
+    if !fs_mkdir_all(dir) {
+        return false
+    }
+    let target: str = pjoin_os(dir, name)
+    let tmp: str = pjoin_os(dir, "tmp-${fmt_u64(std.sys.Process.pid().to_u64())}-${fmt_u64(std.sys.Clock.now())}")
+    let v: Vec<u8> = fuse_cache_bytes_vec(data)
+    let wrote: bool = try {
+        std.sys.Fs.write(tmp, v)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        fs_remove_quiet(tmp)
+        return false
+    }
+    let moved: bool = try {
+        std.sys.Fs.rename(tmp, target)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if moved {
+        return true
+    }
+    if fs_exists(target) {
+        fs_remove_quiet(target)
+        let moved2: bool = try {
+            std.sys.Fs.rename(tmp, target)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if moved2 {
+            return true
+        }
+    }
+    fs_remove_quiet(tmp)
+    false
+}
+
+priv fn fuse_cache_touch(root: str, key: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let dir: str = fuse_cache_entry_dir(root, key)
+    if dir.len() == 0u64 {
+        return
+    }
+    let now: str = fmt_u64(std.sys.Clock.now())
+    let raw: [u8] = now
+    let _ = fuse_cache_write_atomic(dir, "used", raw)
+}
+
+priv fn fuse_cache_dir_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    let rels: Vec<str> = Vec.new<str>()
+    collect_files_rec(dir, "", mut rels)
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rels.len() {
+        let full: str = pjoin_os(dir, rels[i])
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(full)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if st_opt is .Some(st) {
+            total += st.len
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn fuse_cache_used_ns(dir: str) -> u64 needs { std.sys.Fs } {
+    if fs_read_text(pjoin_os(dir, "used")) is .Some(raw) {
+        let v: u64 = parse_u64_or(raw.trim(), 0u64)
+        if v > 0u64 {
+            return v
+        }
+    }
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match st_opt {
+        .Some(st) => st.modified.ns.to_u64(),
+        .None => 0u64,
+    }
+}
+
+priv fn fuse_cache_max_bytes() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("MARROW_FUSE_CACHE_MAX_BYTES") {
+        .Some(raw) => {
+            let v: u64 = parse_u64_or(raw.trim(), 0u64)
+            if v > 0u64 { v } else { FUSE_CACHE_DEFAULT_MAX_BYTES }
+        },
+        .None => FUSE_CACHE_DEFAULT_MAX_BYTES,
+    }
+}
+
+priv fn fuse_cache_evict_protected(root: str, max_bytes: u64, protected_keys: Vec<str>) needs { std.sys.Fs } {
+    let base: str = fuse_cache_entries_dir(root)
+    if base.len() == 0u64 || !fs_is_dir(base) {
+        return
+    }
+    let names: Vec<str> = fs_list_sorted_names(base)
+    let dirs: Vec<str> = Vec.new<str>()
+    let sizes: Vec<u64> = Vec.new<u64>()
+    let stamps: Vec<u64> = Vec.new<u64>()
+    let dead: Vec<bool> = Vec.new<bool>()
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < names.len() {
+        let name: str = names[i].clone()
+        if !protected_keys.contains(name) {
+            let full: str = pjoin_os(base, names[i])
+            if fs_is_dir(full) {
+                let sz: u64 = fuse_cache_dir_bytes(full)
+                dirs.push(name)
+                sizes.push(sz)
+                stamps.push(fuse_cache_used_ns(full))
+                dead.push(false)
+                total += sz
+            }
+        }
+        i += 1u64
+    }
+    while total > max_bytes {
+        let best: u64 = 0u64
+        let found: bool = false
+        let j: u64 = 0u64
+        while j < dirs.len() {
+            if !dead[j] {
+                if !found || stamps[j] < stamps[best] || (stamps[j] == stamps[best] && dirs[j] < dirs[best]) {
+                    best = j
+                    found = true
+                }
+            }
+            j += 1u64
+        }
+        if !found {
+            break
+        }
+        dead[best] = true
+        let sz: u64 = sizes[best]
+        if sz <= total {
+            total -= sz
+        } else {
+            total = 0u64
+        }
+        fs_remove_tree_quiet(pjoin_os(base, dirs[best]))
+    }
+}
+
+priv fn fuse_cache_evict(root: str, max_bytes: u64) needs { std.sys.Fs } {
+    fuse_cache_evict_protected(root, max_bytes, Vec.new<str>())
+}
+
+priv fn fuse_cache_read_blob(root: str, key: str, prefix: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let dir: str = fuse_cache_entry_dir(root, key)
+    if dir.len() == 0u64 || !fs_is_dir(dir) {
+        return .None
+    }
+    let names: Vec<str> = fs_list_sorted_names(dir)
+    let i: u64 = 0u64
+    while i < names.len() {
+        let name: str = names[i]
+        if name.starts_with(prefix) {
+            let full: str = pjoin_os(dir, name)
+            if !fs_is_dir(full) {
+                if name.len() == prefix.len() + 64u64 {
+                    if fs_read_bytes(full) is .Some(data) {
+                        if data.len() > 0u64 && fuse_cache_hash_hex(data.view_of()) == name[prefix.len()..name.len()] {
+                            fuse_cache_touch(root, key)
+                            return .Some(move data)
+                        }
+                    }
+                }
+                fs_remove_quiet(full)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn fuse_cache_store_blob_protected(root: str, key: str, prefix: str, data: [u8], protect_keys: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let dir: str = fuse_cache_entry_dir(root, key)
+    if dir.len() == 0u64 || data.len() == 0u64 {
+        return false
+    }
+    if !fs_mkdir_all(dir) {
+        return false
+    }
+    let digest: str = fuse_cache_hash_hex(data)
+    let name: str = "${prefix}${digest}"
+    let ok: bool = fuse_cache_write_atomic(dir, name, data)
+    if ok {
+        fuse_cache_touch(root, key)
+        let protect: Vec<str> = Vec.with_capacity<str>(protect_keys.len() + 1u64)
+        let pi: u64 = 0u64
+        while pi < protect_keys.len() {
+            protect.push(protect_keys[pi].clone())
+            pi += 1u64
+        }
+        if !protect.contains(key) {
+            protect.push(key.clone())
+        }
+        fuse_cache_evict_protected(root, fuse_cache_max_bytes(), protect)
+    }
+    ok
+}
+
+priv fn fuse_cache_store_blob(root: str, key: str, prefix: str, data: [u8]) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    fuse_cache_store_blob_protected(root, key, prefix, data, Vec.new<str>())
+}
+
+priv fn fuse_cache_stat_identity(mut b: std.bytes.Bytes, label: str, path: str) needs { std.sys.Fs } {
+    b.push_str(label)
+    b.push_byte('=')
+    b.push_str(path)
+    b.push_byte('|')
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match st_opt {
+        .Some(st) => {
+            b.push_u64_le(st.len)
+            b.push_u64_le(st.modified.ns.to_u64())
+        },
+        .None => b.push_str("missing"),
+    }
+    b.push_byte('\n')
+}
+
+priv fn fuse_cache_env_identity(mut b: std.bytes.Bytes, key: str) needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var(key) {
+        .Some(v) => {
+            b.push_str(key)
+            b.push_byte('=')
+            b.push_str(v)
+            b.push_byte('\n')
+            if v.len() > 0u64 && fs_exists(v) {
+                fuse_cache_stat_identity(mut b, "tool", v)
+            }
+        },
+        .None => {
+            b.push_str(key)
+            b.push_str("=<unset>\n")
+        },
+    }
+}
+
+priv fn fuse_cache_args_identity(mut b: std.bytes.Bytes, args: Vec<str>) {
+    b.push_str("args:")
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        b.push_byte('|')
+        if (a == "--db" || a == "-o") && i + 1u64 < args.len() {
+            b.push_str(a)
+            b.push_str("=<path>")
+            i += 2u64
+            continue
+        } else if a.starts_with("--db=") {
+            b.push_str("--db=<path>")
+        } else {
+            b.push_str(a)
+        }
+        i += 1u64
+    }
+    b.push_byte('\n')
+}
+
+priv fn fuse_cache_workspace_digest_from_rels(ws_dir: str, rels: Vec<str>) -> str needs { std.sys.Fs } {
+    let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    let zero: [u8] = [0u8]
+    let i: u64 = 0u64
+    while i < rels.len() {
+        let rel: str = rels[i]
+        let data: Vec<u8> = match fs_read_bytes(pjoin_os(ws_dir, rel)) {
+            .Some(bytes) => move bytes,
+            .None => return "".clone(),
+        }
+        let rel_raw: [u8] = rel
+        hasher.update(rel_raw)
+        hasher.update(zero)
+        let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+        lb.push_u64_le(data.len())
+        hasher.update(lb.view_of())
+        hasher.update(data.view_of())
+        hasher.update(zero)
+        i += 1u64
+    }
+    let digest: [u8; 32] = hasher.finish()
+    fmt_hex_bytes(digest)
+}
+
+priv fn fuse_cache_workspace_digest(ws_dir: str) -> str needs { std.sys.Fs } {
+    let rels: Vec<str> = Vec.new<str>()
+    collect_files_rec(ws_dir, "", mut rels)
+    rels.sort()
+    fuse_cache_workspace_digest_from_rels(ws_dir, rels)
+}
+
+priv fn fuse_cache_key_from_digest(tree_digest: str, kind: str, mc_ver: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    if tree_digest.len() == 0u64 {
+        return "".clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(FUSE_CACHE_SCHEMA)
+    b.push_byte('|')
+    b.push_str(kind)
+    b.push_byte('|')
+    b.push_str("wire=")
+    b.push_str(wire.MARROW_VERSION)
+    b.push_str("|cli=")
+    b.push_str(CLI_VERSION)
+    b.push_str("|mc=")
+    b.push_str(mc_ver)
+    b.push_str("|os=")
+    b.push_str(platform_name())
+    b.push_str("|arch=")
+    b.push_str(host_cpu().receipt_name())
+    b.push_str("|dll=")
+    b.push_str(std.os.DLL_PREFIX)
+    b.push_str(std.os.DLL_SUFFIX)
+    b.push_byte('\n')
+    fuse_cache_args_identity(mut b, args)
+    let abs_blood: str = resolve_abs_path(find_blood_exe())
+    fuse_cache_stat_identity(mut b, "blood", abs_blood)
+    fuse_cache_env_identity(mut b, "BLOOD_CC")
+    fuse_cache_env_identity(mut b, "CC")
+    fuse_cache_env_identity(mut b, "BLOOD_STD_STORE")
+    let probes: [str; 4] = ["clang", "clang.exe", "gcc", "cc"]
+    let pi: u64 = 0u64
+    while pi < probes.len() {
+        if std.sys.which(probes[pi], std.sys.WhichMode.BinaryOnly) is .Some(p) {
+            fuse_cache_stat_identity(mut b, "cc", p)
+        }
+        pi += 1u64
+    }
+    b.push_str("tree=")
+    b.push_str(tree_digest)
+    b.push_byte('\n')
+    fmt_hex_bytes(std.hash.blake3(b.view_of()))
+}
+
+priv fn fuse_cache_key(ws_dir: str, kind: str, mc_ver: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let digest: str = fuse_cache_workspace_digest(ws_dir)
+    fuse_cache_key_from_digest(digest, kind, mc_ver, args)
+}
+
 priv fn emit_and_build_fused_bmod(
     ws_dir: str,
+    mc_ver: str,
     sdk_root: str,
     pack_id: str,
     mods: Vec<manifest.ModManifest>,
@@ -5148,6 +5567,7 @@ priv fn emit_and_build_fused_bmod(
     let out_name: str = "fused_pack.bmod"
     out_name.push(cdylib_ext())
     let abs_out: str = pjoin_os(abs_ws, out_name)
+    let cache_root: str = fuse_cache_root()
 
     let abs_blood: str = resolve_abs_path(find_blood_exe())
     let owns_db: bool = db_dir.len() == 0u64
@@ -5182,21 +5602,70 @@ priv fn emit_and_build_fused_bmod(
     bargs.push("-o")
     bargs.push(abs_out.clone())
 
+    let exp_bin_name: str = if is_win() { "content_exporter.exe" } else { "content_exporter" }
+    let abs_exp_bin: str = pjoin_os(abs_ws, exp_bin_name)
+    let eargs: Vec<str> = Vec.new<str>()
+    if want_export {
+        eargs.push("--no-color")
+        eargs.push("--db")
+        eargs.push(db.clone())
+        eargs.push("build")
+        eargs.push("${FUSE_CONTENT_EXPORTER_PKG}.main")
+        eargs.push("--dev")
+        eargs.push("-o")
+        eargs.push(abs_exp_bin.clone())
+    }
+
+    let tree_digest: str = if cache_root.len() > 0u64 {
+        fuse_cache_workspace_digest(ws_dir)
+    } else {
+        "".clone()
+    }
+    let cache_on: bool = cache_root.len() > 0u64 && tree_digest.len() > 0u64
+    let compile_key: str = if cache_on {
+        fuse_cache_key_from_digest(tree_digest.clone(), "compile", mc_ver, bargs)
+    } else {
+        "".clone()
+    }
+    let export_key: str = if cache_on && want_export {
+        fuse_cache_key_from_digest(tree_digest.clone(), "export", mc_ver, eargs)
+    } else {
+        "".clone()
+    }
+    let protect_keys: Vec<str> = Vec.with_capacity<str>(2u64)
+    if compile_key.len() > 0u64 {
+        protect_keys.push(compile_key.clone())
+    }
+    if export_key.len() > 0u64 {
+        protect_keys.push(export_key.clone())
+    }
+
     let t_comp0: u64 = std.sys.Clock.now()
     let stage_workspace_ns: u64 = fuse_elapsed_ns(t_stage0, t_comp0)
-    let res: CmdResult = run_cmd_capture(abs_blood, bargs, abs_ws)
-    if res.code != 0u8 {
-        let detail: str = if res.stderr.trim().len() > 0u64 { res.stderr.trim() } else { res.stdout.trim() }
-        return .Err("blood build fused_pack --cdylib failed (exit ${res.code}): ${detail}")
+    let cached_bmod: Option<Vec<u8>> = if compile_key.len() > 0u64 {
+        fuse_cache_read_blob(cache_root, compile_key, "bmod.")
+    } else {
+        .None
     }
-    let bmod_bytes: Vec<u8> = match fs_read_bytes(abs_out) {
-        .Some(bytes) => {
-            if bytes.len() == 0u64 {
-                return .Err("compiled fused .bmod artifact is empty: ${abs_out}")
+    let bmod_bytes: Vec<u8> = match cached_bmod {
+        .Some(bytes) => move bytes,
+        .None => {
+            let res: CmdResult = run_cmd_capture(abs_blood, bargs, abs_ws)
+            if res.code != 0u8 {
+                let detail: str = if res.stderr.trim().len() > 0u64 { res.stderr.trim() } else { res.stdout.trim() }
+                return .Err("blood build fused_pack --cdylib failed (exit ${res.code}): ${detail}")
             }
-            move bytes
+            match fs_read_bytes(abs_out) {
+                .Some(bytes) => {
+                    if bytes.len() == 0u64 {
+                        return .Err("compiled fused .bmod artifact is empty: ${abs_out}")
+                    }
+                    let _ = fuse_cache_store_blob_protected(cache_root, compile_key, "bmod.", bytes.view_of(), protect_keys)
+                    move bytes
+                },
+                .None => return .Err("failed to read compiled fused .bmod artifact: ${abs_out}"),
+            }
         },
-        .None => return .Err("failed to read compiled fused .bmod artifact: ${abs_out}"),
     }
 
     let t_exp0: u64 = std.sys.Clock.now()
@@ -5204,57 +5673,90 @@ priv fn emit_and_build_fused_bmod(
     let exported_mods: Vec<str> = Vec.new<str>()
     let exported_clot_paths: Vec<str> = Vec.new<str>()
     if want_export {
-        let exp_bin_name: str = if is_win() { "content_exporter.exe" } else { "content_exporter" }
-        let abs_exp_bin: str = pjoin_os(abs_ws, exp_bin_name)
-        let eargs: Vec<str> = Vec.new<str>()
-        eargs.push("--no-color")
-        eargs.push("--db")
-        eargs.push(move db)
-        eargs.push("build")
-        eargs.push("${FUSE_CONTENT_EXPORTER_PKG}.main")
-        eargs.push("--dev")
-        eargs.push("-o")
-        eargs.push(abs_exp_bin.clone())
-
-        let eres: CmdResult = run_cmd_capture(abs_blood, eargs, abs_ws)
-        if eres.code != 0u8 {
-            let detail: str = if eres.stderr.trim().len() > 0u64 { eres.stderr.trim() } else { eres.stdout.trim() }
-            return .Err("blood build ${FUSE_CONTENT_EXPORTER_PKG}.main failed (exit ${eres.code}): ${detail}")
+        let export_hit: bool = false
+        if export_key.len() > 0u64 {
+            let cached: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(builders.len())
+            let all: bool = true
+            let hi: u64 = 0u64
+            while hi < builders.len() {
+                match fuse_cache_read_blob(cache_root, export_key, "exp-${hi}.") {
+                    .Some(bytes) => cached.push(move bytes),
+                    .None => {
+                        all = false
+                        break
+                    },
+                }
+                hi += 1u64
+            }
+            if all && cached.len() == builders.len() {
+                fs_remove_tree_quiet(export_dir)
+                if !fs_mkdir_all(export_dir) {
+                    return .Err("failed to create content export output directory '${export_dir}'")
+                }
+                let abs_exp_dir: str = resolve_abs_path(export_dir)
+                let wrote_all: bool = true
+                let ci: u64 = 0u64
+                while ci < builders.len() {
+                    let cpath: str = pjoin_os(abs_exp_dir, out_files[ci])
+                    if !fs_write_bytes(cpath, cached[ci].view_of()) {
+                        wrote_all = false
+                        break
+                    }
+                    ci += 1u64
+                }
+                if wrote_all {
+                    export_hit = true
+                    let mi: u64 = 0u64
+                    while mi < builders.len() {
+                        exported_mods.push(builders[mi].mod_id.clone())
+                        exported_clot_paths.push(pjoin_os(abs_exp_dir, out_files[mi]))
+                        mi += 1u64
+                    }
+                }
+            }
         }
+        if !export_hit {
+            let eres: CmdResult = run_cmd_capture(abs_blood, eargs, abs_ws)
+            if eres.code != 0u8 {
+                let detail: str = if eres.stderr.trim().len() > 0u64 { eres.stderr.trim() } else { eres.stdout.trim() }
+                return .Err("blood build ${FUSE_CONTENT_EXPORTER_PKG}.main failed (exit ${eres.code}): ${detail}")
+            }
 
-        fs_remove_tree_quiet(export_dir)
-        if !fs_mkdir_all(export_dir) {
-            return .Err("failed to create content export output directory '${export_dir}'")
-        }
-        let abs_exp_dir: str = resolve_abs_path(export_dir)
-        let xres: CmdResult = run_cmd_capture(abs_exp_bin, Vec.new<str>(), abs_exp_dir)
-        if xres.code != 0u8 {
-            let detail: str = if xres.stderr.trim().len() > 0u64 { xres.stderr.trim() } else { xres.stdout.trim() }
-            return .Err("content_exporter failed (exit ${xres.code}): ${detail}")
-        }
+            fs_remove_tree_quiet(export_dir)
+            if !fs_mkdir_all(export_dir) {
+                return .Err("failed to create content export output directory '${export_dir}'")
+            }
+            let abs_exp_dir: str = resolve_abs_path(export_dir)
+            let xres: CmdResult = run_cmd_capture(abs_exp_bin, Vec.new<str>(), abs_exp_dir)
+            if xres.code != 0u8 {
+                let detail: str = if xres.stderr.trim().len() > 0u64 { xres.stderr.trim() } else { xres.stdout.trim() }
+                return .Err("content_exporter failed (exit ${xres.code}): ${detail}")
+            }
 
-        let vi: u64 = 0u64
-        while vi < builders.len() {
-            let cpath: str = pjoin_os(abs_exp_dir, out_files[vi])
-            let mid: str = builders[vi].mod_id
-            let .Some(cbytes) = fs_read_bytes(cpath) else {
-                return .Err("content_exporter did not produce '${out_files[vi]}' for mod '${mid}'")
+            let vi: u64 = 0u64
+            while vi < builders.len() {
+                let cpath: str = pjoin_os(abs_exp_dir, out_files[vi])
+                let mid: str = builders[vi].mod_id
+                let .Some(cbytes) = fs_read_bytes(cpath) else {
+                    return .Err("content_exporter did not produce '${out_files[vi]}' for mod '${mid}'")
+                }
+                let craw: [u8] = cbytes.view_of()
+                if craw.len() == 0u64 {
+                    return .Err("auto-exported content .clot for mod '${mid}' is empty")
+                }
+                match pack.verify_header(craw) {
+                    .Ok { .. } => (),
+                    .Err { error } => return .Err("auto-exported content .clot for mod '${mid}' failed header verification: ${format_clot_err(error)}"),
+                }
+                match pack.verify_digest(craw) {
+                    .Ok { .. } => (),
+                    .Err { error } => return .Err("auto-exported content .clot for mod '${mid}' failed digest verification: ${format_clot_err(error)}"),
+                }
+                let _ = fuse_cache_store_blob_protected(cache_root, export_key, "exp-${vi}.", craw, protect_keys)
+                exported_mods.push(mid.clone())
+                exported_clot_paths.push(move cpath)
+                vi += 1u64
             }
-            let craw: [u8] = cbytes.view_of()
-            if craw.len() == 0u64 {
-                return .Err("auto-exported content .clot for mod '${mid}' is empty")
-            }
-            match pack.verify_header(craw) {
-                .Ok { .. } => (),
-                .Err { error } => return .Err("auto-exported content .clot for mod '${mid}' failed header verification: ${format_clot_err(error)}"),
-            }
-            match pack.verify_digest(craw) {
-                .Ok { .. } => (),
-                .Err { error } => return .Err("auto-exported content .clot for mod '${mid}' failed digest verification: ${format_clot_err(error)}"),
-            }
-            exported_mods.push(mid.clone())
-            exported_clot_paths.push(move cpath)
-            vi += 1u64
         }
     }
 
@@ -5751,6 +6253,7 @@ priv fn compile_mods_to_bmod_with_db(
     let ds_ns: u64 = fuse_elapsed_ns(t0, std.sys.Clock.now())
     match emit_and_build_fused_bmod(
         fuse_workspace_dir(solved.lockfile, mc, t0),
+        mc,
         sdk_root,
         pack_id,
         mods,

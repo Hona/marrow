@@ -566,6 +566,16 @@ pub fn sdk_stage_rel_dirs() -> Vec<str> {
     ]
 }
 
+/// Returns `true` when fuse staging omits `rel` from a mod's root `assets/` or `data/` trees.
+/// Blood sources under those folders are always kept because `package.blood` may list them.
+pub fn fuse_stage_skip_mod_rel(rel: str) -> bool {
+    if !(rel.starts_with("assets/") || rel.starts_with("data/")) {
+        return false
+    }
+    let raw: [u8] = rel
+    !prim.has_ext_ci(raw, ".blood")
+}
+
 priv fn is_sdk_test_file(rel: str) -> bool {
     let base: str = pbase(rel)
     base == "tests.blood"
@@ -1128,10 +1138,11 @@ priv fn stage_copy_package_dir(
 ) -> Result<(), str> needs { std.sys.Fs } {
     let files: Vec<str> = Vec.new<str>()
     collect_files_rec(src_pkg_dir, "", mut files)
+    let fuse_mod: bool = skip_tests && dst_member_rel.starts_with("mods/")
     let fi: u64 = 0u64
     while fi < files.len() {
         let frel: str = files[fi]
-        let skip: bool = frel.starts_with("build/")
+        let skip: bool = (fuse_mod && fuse_stage_skip_mod_rel(frel)) || frel.starts_with("build/")
             || frel.starts_with("target/")
             || (skip_tests && is_sdk_test_file(frel))
         if !skip {
@@ -2656,6 +2667,12 @@ test "util_stage_transitive_bfs_cycles_and_skip_mod_tests" {
         assert fs_write_text(pjoin(mod_dir, "assets_tests.blood"), "namespace demo_mod\n")
         assert fs_write_text(pjoin(mod_dir, "unit_test.blood"), "namespace demo_mod\n")
         assert fs_write_text(pjoin(mod_dir, "old_spec.blood"), "namespace demo_mod\n")
+        assert fs_mkdir_all(pjoin(mod_dir, "data/tables"))
+        assert fs_write_text(pjoin(mod_dir, "data/tables.blood"), "namespace demo_mod\n")
+        assert fs_write_text(pjoin(mod_dir, "data/tables/rows.json"), "{}")
+        assert fs_mkdir_all(pjoin(mod_dir, "assets/demo"))
+        assert fs_write_text(pjoin(mod_dir, "assets/demo/a.json"), "{}")
+        assert fs_write_text(pjoin(mod_dir, "assets/demo/script.blood"), "namespace demo_mod\n")
 
         ws_members.push("packages/extra/unused")
         ws_members.push("packages/extra/d")
@@ -2686,6 +2703,10 @@ test "util_stage_transitive_bfs_cycles_and_skip_mod_tests" {
                 assert !fs_exists(pjoin(fuse_stage, "mods/demo_mod/assets_tests.blood"))
                 assert !fs_exists(pjoin(fuse_stage, "mods/demo_mod/unit_test.blood"))
                 assert !fs_exists(pjoin(fuse_stage, "mods/demo_mod/old_spec.blood"))
+                assert fs_exists(pjoin(fuse_stage, "mods/demo_mod/data/tables.blood"))
+                assert fs_exists(pjoin(fuse_stage, "mods/demo_mod/assets/demo/script.blood"))
+                assert !fs_exists(pjoin(fuse_stage, "mods/demo_mod/data/tables/rows.json"))
+                assert !fs_exists(pjoin(fuse_stage, "mods/demo_mod/assets/demo/a.json"))
                 let apkg: str = fs_read_text(pjoin(fuse_stage, "sdk/packages/extra/a/package.blood")) ?? ""
                 assert apkg.contains("\"sdk/packages/extra/a/marrow.blood\"")
                 assert apkg.contains("\"sdk/packages/extra/a/sub/note.blood\"")
@@ -2702,6 +2723,10 @@ test "util_stage_transitive_bfs_cycles_and_skip_mod_tests" {
                 assert value.members.len() == 18u64
                 assert fs_exists(pjoin(test_stage, "mods/demo_mod/tests.blood"))
                 assert fs_exists(pjoin(test_stage, "mods/demo_mod/assets_tests.blood"))
+                assert fs_exists(pjoin(test_stage, "mods/demo_mod/data/tables.blood"))
+                assert fs_exists(pjoin(test_stage, "mods/demo_mod/assets/demo/script.blood"))
+                assert fs_exists(pjoin(test_stage, "mods/demo_mod/data/tables/rows.json"))
+                assert fs_exists(pjoin(test_stage, "mods/demo_mod/assets/demo/a.json"))
                 assert !fs_exists(pjoin(test_stage, "sdk/packages/extra/a/extra_tests.blood"))
             },
             .Err { .. } => assert false,
