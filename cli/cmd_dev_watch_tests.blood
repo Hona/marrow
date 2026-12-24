@@ -1,0 +1,607 @@
+namespace cli
+
+priv fn dwt_push_utf16le_ascii(mut b: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        b.push_u16_le(raw[i].to_u16())
+        i += 1u64
+    }
+}
+
+priv fn dwt_push_win_notify_rec(mut b: std.bytes.Bytes, action: u32, rel: str, is_last: bool) {
+    let name_bytes: u64 = rel.len() * 2u64
+    let rec_len: u64 = 12u64 + name_bytes
+    let padded: u64 = (rec_len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let next_off: u32 = if is_last { 0u32 } else { padded.to_u32() }
+    b.push_u32_le(next_off)
+    b.push_u32_le(action)
+    b.push_u32_le(name_bytes.to_u32())
+    dwt_push_utf16le_ascii(mut b, rel)
+    let pad: u64 = padded - rec_len
+    let i: u64 = 0u64
+    while i < pad {
+        b.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+priv fn dwt_push_inotify_rec(mut b: std.bytes.Bytes, wd_bits: u32, mask: u32, name: str) {
+    let name_len: u64 = if name.len() == 0u64 {
+        0u64
+    } else {
+        (name.len() + 1u64 + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    }
+    b.push_u32_le(wd_bits)
+    b.push_u32_le(mask)
+    b.push_u32_le(0u32)
+    b.push_u32_le(name_len.to_u32())
+    if name_len > 0u64 {
+        b.push_str(name)
+        let rem: u64 = name_len - name.len()
+        let i: u64 = 0u64
+        while i < rem {
+            b.push_byte(0u8)
+            i += 1u64
+        }
+    }
+}
+
+priv fn dwt_write_in_place(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        let res: bool = try {
+            let raw: [u8] = text
+            std.sys.Fs.write_all(fd, raw)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Fs.close_quiet(move fd)
+        res
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn dwt_drain(mut w: DevWatcher, quiet_ms: u32) needs { std.sys.Fs, std.sys.Clock } {
+    let i: u32 = 0u32
+    while i < 16u32 {
+        let ev: DevWatchEvent = dev_watch_wait(mut w, quiet_ms)
+        if ev == .Timeout || ev == .Error {
+            break
+        }
+        i += 1u32
+    }
+}
+
+priv fn dwt_expect_change(mut w: DevWatcher, timeout_ms: u32) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let ev: DevWatchEvent = dev_watch_wait(mut w, timeout_ms)
+    ev == .Changed || ev == .Overflow
+}
+
+priv fn dwt_run_link_cmd(prog: str, argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let full: Vec<str> = Vec.with_capacity<str>(argv.len() + 1u64)
+    full.push(prog.clone())
+    let i: u64 = 0u64
+    while i < argv.len() {
+        full.push(argv[i].clone())
+        i += 1u64
+    }
+    let cmd: std.sys.Command = std.sys.argv_command(full)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+priv fn dwt_to_win_path(p: str) -> str {
+    p.replace("/", "\\")
+}
+
+test "issue_412_dev_watch_filters_and_wire_parsers" {
+    // Verify combined Linux inotify bitmasks match the individual UAPI flags.
+    let expected_change: u32 = DEV_IN_MODIFY
+        | DEV_IN_ATTRIB
+        | DEV_IN_CLOSE_WRITE
+        | DEV_IN_MOVED_FROM
+        | DEV_IN_MOVED_TO
+        | DEV_IN_CREATE
+        | DEV_IN_DELETE
+        | DEV_IN_DELETE_SELF
+        | DEV_IN_MOVE_SELF
+    assert DEV_IN_CHANGE_MASK == expected_change
+    assert DEV_IN_WATCH_MASK == (expected_change | DEV_IN_ONLYDIR | DEV_IN_DONT_FOLLOW | DEV_IN_EXCL_UNLINK)
+
+    // Relative-path noise filtering (UTF-8 and UTF-16LE parity).
+    let ignored: [str; 10] = [
+        ".git",
+        ".git/index.lock",
+        ".marrow/dev/ember.dll",
+        ".blood/store/main",
+        "run/.marrow/dev/ember.dll",
+        "build/out.o",
+        "target/debug/x",
+        "alpha/build/tmp",
+        "assets/ember/.hidden/a.png",
+        ".lib.blood.swp",
+    ]
+    let i: u64 = 0u64
+    while i < ignored.len() {
+        assert dev_watch_is_ignored_rel_bytes(ignored[i])
+        let u16b: std.bytes.Bytes = std.bytes.Bytes.new()
+        dwt_push_utf16le_ascii(mut u16b, ignored[i].replace("/", "\\"))
+        assert dev_watch_is_ignored_rel_utf16le(u16b.view_of())
+        i += 1u64
+    }
+
+    let kept: [str; 8] = [
+        "lib.blood",
+        "marrow.blood",
+        "src/sub/mod.blood",
+        "builder.blood",
+        "assets/ember/textures/block/ember.png",
+        "assets/ember/models/target/foo.json",
+        "assets/ember/textures/build/bar.png",
+        "data/ember/target/rule.json",
+    ]
+    let j: u64 = 0u64
+    while j < kept.len() {
+        assert !dev_watch_is_ignored_rel_bytes(kept[j])
+        let u16b: std.bytes.Bytes = std.bytes.Bytes.new()
+        dwt_push_utf16le_ascii(mut u16b, kept[j].replace("/", "\\"))
+        assert !dev_watch_is_ignored_rel_utf16le(u16b.view_of())
+        j += 1u64
+    }
+    let odd: [u8; 3] = [0x2Eu8, 0u8, 0x61u8]
+    assert !dev_watch_is_ignored_rel_utf16le(odd)
+
+    // Win32 FILE_NOTIFY_INFORMATION parser (empty, malformed, ignored-only, mixed, valid).
+    let empty: [u8; 0] = []
+    assert dev_watch_parse_win_notify(empty) == .Overflow
+    let short_hdr: [u8; 8] = [0u8; 8]
+    assert dev_watch_parse_win_notify(short_hdr) == .Overflow
+
+    let bad_len: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_len.push_u32_le(0u32)
+    bad_len.push_u32_le(1u32)
+    bad_len.push_u32_le(99u32)
+    assert dev_watch_parse_win_notify(bad_len.view_of()) == .Overflow
+
+    let bad_odd: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_odd.push_u32_le(0u32)
+    bad_odd.push_u32_le(1u32)
+    bad_odd.push_u32_le(3u32)
+    bad_odd.push_str("abc")
+    assert dev_watch_parse_win_notify(bad_odd.view_of()) == .Overflow
+
+    let bad_next: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_next.push_u32_le(4u32)
+    bad_next.push_u32_le(1u32)
+    bad_next.push_u32_le(2u32)
+    bad_next.push_u16_le(0x0061u16)
+    assert dev_watch_parse_win_notify(bad_next.view_of()) == .Overflow
+
+    let only_noise: std.bytes.Bytes = std.bytes.Bytes.new()
+    dwt_push_win_notify_rec(mut only_noise, 1u32, ".git\\index.lock", false)
+    dwt_push_win_notify_rec(mut only_noise, 3u32, "build\\out.o", true)
+    assert dev_watch_parse_win_notify(only_noise.view_of()) == .Timeout
+
+    let mixed: std.bytes.Bytes = std.bytes.Bytes.new()
+    dwt_push_win_notify_rec(mut mixed, 4u32, ".lib.blood.tmp", false)
+    dwt_push_win_notify_rec(mut mixed, 5u32, "src\\lib.blood", true)
+    assert dev_watch_parse_win_notify(mixed.view_of()) == .Changed
+
+    // Linux inotify_event parser (normal, NUL-padded, overflow, truncated, OOB len).
+    let ib: std.bytes.Bytes = std.bytes.Bytes.new()
+    dwt_push_inotify_rec(mut ib, 3u32, DEV_IN_CREATE | DEV_IN_ISDIR, "sub")
+    dwt_push_inotify_rec(mut ib, 0xFFFF_FFFFu32, DEV_IN_Q_OVERFLOW, "")
+    dwt_push_inotify_rec(mut ib, 3u32, DEV_IN_MODIFY, "lib.blood")
+    let recs: Vec<DevInotifyRecord> = Vec.new<DevInotifyRecord>()
+    assert !dev_watch_parse_inotify_buf(ib.view_of(), mut recs)
+    assert recs.len() == 3u64
+    assert recs[0u64].wd == 3i32 && (recs[0u64].mask & DEV_IN_ISDIR) != 0u32
+    assert dev_watch_bytes_eq(recs[0u64].name.view_of(), "sub")
+    assert recs[1u64].wd == -1i32 && (recs[1u64].mask & DEV_IN_Q_OVERFLOW) != 0u32
+    assert recs[1u64].name.is_empty()
+    assert dev_watch_bytes_eq(recs[2u64].name.view_of(), "lib.blood")
+
+    let itrun: [u8; 10] = [0u8; 10]
+    assert dev_watch_parse_inotify_buf(itrun, mut recs)
+    let ioob: std.bytes.Bytes = std.bytes.Bytes.new()
+    ioob.push_u32_le(1u32)
+    ioob.push_u32_le(DEV_IN_MODIFY)
+    ioob.push_u32_le(0u32)
+    ioob.push_u32_le(64u32)
+    assert dev_watch_parse_inotify_buf(ioob.view_of(), mut recs)
+
+    // macOS FSEvents classifier.
+    let root: str = "/private/tmp/mod"
+    assert dev_watch_darwin_classify(root, "/private/tmp/mod/lib.blood", std.sys.PAL_WATCH_DARWIN_ITEM_MODIFIED) == .Changed
+    assert dev_watch_darwin_classify(root, "/private/tmp/mod/assets/m/target/a.png", std.sys.PAL_WATCH_DARWIN_ITEM_CREATED) == .Changed
+    assert dev_watch_darwin_classify(root, "/private/tmp/mod/.git/HEAD", std.sys.PAL_WATCH_DARWIN_ITEM_MODIFIED) == .Timeout
+    assert dev_watch_darwin_classify(root, "/private/tmp/mod/build/x", std.sys.PAL_WATCH_DARWIN_ITEM_CREATED) == .Timeout
+    assert dev_watch_darwin_classify(root, "/private/tmp/mod2/lib.blood", std.sys.PAL_WATCH_DARWIN_ITEM_MODIFIED) == .Timeout
+    assert dev_watch_darwin_classify(root, "/private/tmp/mod", std.sys.PAL_WATCH_DARWIN_ITEM_CREATED | std.sys.PAL_WATCH_DARWIN_ITEM_IS_DIR) == .Timeout
+    assert dev_watch_darwin_classify(root, "/private/tmp/mod", std.sys.PAL_WATCH_DARWIN_ITEM_MODIFIED) == .Changed
+    assert dev_watch_darwin_classify(root, "/private/tmp/mod", DEV_WATCH_DARWIN_HISTORY_DONE) == .Timeout
+    assert dev_watch_darwin_classify(root, "/private/tmp/mod", std.sys.PAL_WATCH_DARWIN_MUST_SCAN_SUBDIRS) == .Overflow
+    assert dev_watch_darwin_classify(root, "/private/tmp/mod", std.sys.PAL_WATCH_DARWIN_ROOT_CHANGED) == .Overflow
+    assert dev_watch_darwin_classify("/", "/lib.blood", std.sys.PAL_WATCH_DARWIN_ITEM_MODIFIED) == .Changed
+    assert dev_watch_darwin_classify("/", "/.git/HEAD", std.sys.PAL_WATCH_DARWIN_ITEM_MODIFIED) == .Timeout
+}
+
+test "issue_412_dev_watch_live_os_events_and_close" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("dev-watch-412")
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-dev-watch-412-${pid}-${nonce}")
+        let root: str = pjoin(base, "mod")
+        let sub: str = pjoin(root, "src/nested")
+        let res_target: str = pjoin(root, "assets/probe/target")
+        let git_dir: str = pjoin(root, ".git")
+        let marrow_dir: str = pjoin(root, ".marrow/dev")
+        let build_dir: str = pjoin(root, "build")
+        let target_dir: str = pjoin(root, "target")
+        defer { fs_remove_tree_quiet(base) }
+
+        assert fs_mkdir_all(sub)
+        assert fs_mkdir_all(res_target)
+        assert fs_mkdir_all(git_dir)
+        assert fs_mkdir_all(marrow_dir)
+        assert fs_mkdir_all(build_dir)
+        assert fs_mkdir_all(target_dir)
+
+        let reg_file: str = pjoin(base, "plain.txt")
+        assert fs_write_text(reg_file, "hello")
+
+        // Invalid paths fail closed.
+        assert dev_watch_open("") is .Err
+        assert dev_watch_open(pjoin(base, "does-not-exist")) is .Err
+        assert dev_watch_open(reg_file) is .Err
+        let nul_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        nul_b.push_str(root)
+        nul_b.push_byte(0u8)
+        assert dev_watch_open(bytes_to_str_lossy(nul_b)) is .Err
+
+        // Symlink / junction root is refused (including with a trailing slash).
+        let link_root: str = pjoin(base, "mod-link")
+        let linked: bool = if is_win() {
+            dwt_run_link_cmd("cmd", ["/c", "mklink", "/J", dwt_to_win_path(link_root), dwt_to_win_path(root)])
+        } else {
+            dwt_run_link_cmd("ln", ["-s", root.clone(), link_root.clone()])
+        }
+        assert linked
+        assert dev_watch_open(link_root) is .Err
+        let link_slash: str = "${link_root}/"
+        assert dev_watch_open(link_slash) is .Err
+        if is_win() {
+            let _ = dwt_run_link_cmd("cmd", ["/c", "rmdir", dwt_to_win_path(link_root)])
+        } else {
+            let _ = dwt_run_link_cmd("rm", ["-f", link_root.clone()])
+        }
+
+        // Symlink / junction subdir inside root pointing outside must never be followed.
+        let outside: str = pjoin(base, "outside")
+        assert fs_mkdir_all(outside)
+        let sub_link: str = pjoin(root, "ext_link")
+        let sub_linked: bool = if is_win() {
+            dwt_run_link_cmd("cmd", ["/c", "mklink", "/J", dwt_to_win_path(sub_link), dwt_to_win_path(outside)])
+        } else {
+            dwt_run_link_cmd("ln", ["-s", outside.clone(), sub_link.clone()])
+        }
+        assert sub_linked
+        defer {
+            if is_win() {
+                let _ = dwt_run_link_cmd("cmd", ["/c", "rmdir", dwt_to_win_path(sub_link)])
+            } else {
+                let _ = dwt_run_link_cmd("rm", ["-f", sub_link.clone()])
+            }
+        }
+
+        // Open real watcher.
+        let .Ok { value: w0 } = dev_watch_open(root) else {
+            assert false
+            return
+        }
+        let w: DevWatcher = move w0
+        defer { dev_watch_close(mut w) }
+        assert dev_watch_is_open(w)
+        assert dev_watch_backend_name(w) != "closed"
+
+        // Drain any startup noise (e.g. macOS FSEvents) and verify idle timeout returns .Timeout.
+        dwt_drain(mut w, 40u32)
+        assert dev_watch_wait(mut w, 60u32) == .Timeout
+
+        // Edits in an outside directory referenced by a symlink/junction subdir do not wake the watcher.
+        assert dwt_write_in_place(pjoin(outside, "secret.blood"), "outside")
+        assert dev_watch_wait(mut w, 80u32) == .Timeout
+
+        // Ignored noise directories do not wake the watcher.
+        assert dwt_write_in_place(pjoin(git_dir, "index.lock"), "1")
+        assert dwt_write_in_place(pjoin(marrow_dir, "mod.dll"), "2")
+        assert dwt_write_in_place(pjoin(build_dir, "out.o"), "3")
+        assert dwt_write_in_place(pjoin(target_dir, "out.o"), "4")
+        assert dev_watch_wait(mut w, 80u32) == .Timeout
+
+        // Root: create, in-place modify (no rename), atomic modify, rename, delete.
+        let f_root: str = pjoin(root, "lib.blood")
+        let f_root2: str = pjoin(root, "lib2.blood")
+        assert dwt_write_in_place(f_root, "namespace m\n")
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        assert dwt_write_in_place(f_root, "namespace m // in-place edit\n")
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        std.sys.Fs.write_atomic(f_root, "namespace m // atomic edit\n")?
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        std.sys.Fs.rename(f_root, f_root2)?
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        std.sys.Fs.remove(f_root2)?
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        // Pre-existing nested subdir: create, modify, rename, delete.
+        let f_sub: str = pjoin(sub, "item.blood")
+        let f_sub2: str = pjoin(sub, "item2.blood")
+        assert dwt_write_in_place(f_sub, "v1")
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        assert dwt_write_in_place(f_sub, "v2-longer")
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        std.sys.Fs.rename(f_sub, f_sub2)?
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        std.sys.Fs.remove(f_sub2)?
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        // `target` inside `assets/` is NOT ignored.
+        assert dwt_write_in_place(pjoin(res_target, "icon.png"), "png")
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        // Dynamically created subdir after open is watched too.
+        let dyn_dir: str = pjoin(root, "src/created_later")
+        assert fs_mkdir_all(dyn_dir)
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        assert dwt_write_in_place(pjoin(dyn_dir, "late.blood"), "late")
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        // In-tree subdir rename keeps watching the new path; moving out stops watching it.
+        let dyn_dir2: str = pjoin(root, "src/renamed_later")
+        let dyn_out: str = pjoin(base, "moved_out")
+        std.sys.Fs.rename(dyn_dir, dyn_dir2)?
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        assert dwt_write_in_place(pjoin(dyn_dir2, "after_rename.blood"), "ok")
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        std.sys.Fs.rename(dyn_dir2, dyn_out)?
+        assert dwt_expect_change(mut w, 2000u32)
+        dwt_drain(mut w, 30u32)
+
+        assert dwt_write_in_place(pjoin(dyn_out, "outside_after_move.blood"), "ignored")
+        assert dev_watch_wait(mut w, 80u32) == .Timeout
+
+        // Debounce coalesces a rapid burst of writes into one event with nothing left queued.
+        assert dwt_write_in_place(pjoin(root, "b1.blood"), "1")
+        assert dwt_write_in_place(pjoin(root, "b2.blood"), "2")
+        assert dwt_write_in_place(pjoin(root, "b3.blood"), "3")
+        let deb_ev: DevWatchEvent = dev_watch_wait_debounced(mut w, 2000u32, 30u32, 250u32)
+        assert deb_ev == .Changed || deb_ev == .Overflow
+        assert dev_watch_wait(mut w, 40u32) == .Timeout
+
+        // Close is fast and idempotent; wait after close returns .Error.
+        let tc0: u64 = std.sys.Clock.now()
+        dev_watch_close(mut w)
+        let tc1: u64 = std.sys.Clock.now()
+        assert (tc1 - tc0) < 1_000_000_000u64
+        assert !dev_watch_is_open(w)
+        assert dev_watch_backend_name(w) == "closed"
+        dev_watch_close(mut w)
+        assert dev_watch_wait(mut w, 10u32) == .Error
+        assert dev_watch_last_error(w).contains("closed")
+    }
+}
+
+test "issue_412_dev_args_json_and_fallback_warning" {
+    // Flag parsing.
+    assert parse_dev_args(["dev"], "./run") is .Err
+    assert parse_dev_args(["dev", "--poll"], "./run") is .Err
+    assert parse_dev_args(["dev", "ember", "--bogus"], "./run") is .Err
+    assert parse_dev_args(["dev", "ember", "--slot", "abc"], "./run") is .Err
+    assert parse_dev_args(["dev", "ember", "--db="], "./run") is .Err
+
+    match parse_dev_args(["dev", "--help"], "./run") {
+        .Ok { value } => assert value.show_help,
+        .Err { .. } => assert false,
+    }
+    match parse_dev_args(["dev", "examples/ember"], "./run") {
+        .Ok { value } => {
+            assert value.mod_dir == "examples/ember"
+            assert value.game_dir == "./run"
+            assert !value.force_poll
+            assert value.poll_ms == 200i64
+            assert !value.once
+            assert !value.as_json
+            assert value.slot is .None
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_dev_args([
+        "dev", "examples/ember", "--poll", "--poll-ms", "50",
+        "--game-dir", "g", "--sdk", "s", "--db=d", "--slot", "2", "--once", "--json",
+    ], "./run") {
+        .Ok { value } => {
+            assert value.force_poll
+            assert value.poll_ms == 50i64
+            assert value.game_dir == "g"
+            assert value.sdk_dir == "s"
+            assert value.db_dir == "d"
+            assert value.slot == .Some(2u32)
+            assert value.once
+            assert value.as_json
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_dev_args(["dev", "ember", "--poll-ms", "1"], "./run") {
+        .Ok { value } => {
+            assert !value.force_poll
+            assert value.poll_ms == 20i64
+        },
+        .Err { .. } => assert false,
+    }
+    assert DEV_USAGE.contains("--poll") && DEV_USAGE.contains("--poll-ms 200")
+
+    // `watching` JSON keeps `event`, `dir`, `poll_ms` and stays strictly valid JSON.
+    let jw: str = dev_format_watching_json("mods/ember", 200i64, true, 25i64)
+    assert_valid_json_str(jw)
+    assert jw == "{\"event\":\"watching\",\"dir\":\"mods/ember\",\"poll_ms\":200,\"mode\":\"watch\",\"debounce_ms\":25}"
+    let jp: str = dev_format_watching_json("mods/ember", 150i64, false, 25i64)
+    assert_valid_json_str(jp)
+    assert jp == "{\"event\":\"watching\",\"dir\":\"mods/ember\",\"poll_ms\":150,\"mode\":\"poll\"}"
+
+    let pw: str = dev_format_watching_plain("mods/ember", 200i64, true, "inotify", 25i64)
+    assert pw.contains("via inotify") && pw.contains("debounce 25 ms")
+    let pp: str = dev_format_watching_plain("mods/ember", 200i64, false, "closed", 25i64)
+    assert pp == "dev: watching mods/ember (.blood, assets/, data/) every 200 ms (Ctrl+C to stop)"
+
+    // Non-native Fs layer (MemFs) refuses native watch cleanly instead of silently pretending.
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/mod")?
+        match dev_watch_open("/mod") {
+            .Ok { value } => {
+                let bad: DevWatcher = move value
+                dev_watch_close(mut bad)
+                assert false
+            },
+            .Err { error } => assert error.contains("does not support native file watching"),
+        }
+    }
+
+    // `dev_wait_next_cycle`: idle timeout skips scan, edit triggers scan, error warns ONCE on stderr only.
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("dev-cycle-412")
+        let root: str = pjoin(std.sys.temp_dir(), "marrow-dev-cycle-412-${pid}-${nonce}")
+        defer { fs_remove_tree_quiet(root) }
+        assert fs_mkdir_all(root)
+
+        let .Ok { value: w0 } = dev_watch_open(root) else {
+            assert false
+            return
+        }
+        let w: DevWatcher = move w0
+        defer { dev_watch_close(mut w) }
+        dwt_drain(mut w, 40u32)
+
+        let use_poll: bool = false
+        let warned: bool = false
+        // Idle timeout -> should_scan == false (zero directory stat walk).
+        assert !dev_wait_next_cycle(mut w, mut use_poll, mut warned, 20i64, 50u32, 20u32, 100u32)
+        assert !use_poll && !warned
+        assert install_capture_take(out_cap).is_empty()
+        assert install_capture_take(err_cap).is_empty()
+
+        // File edit -> should_scan == true.
+        assert dwt_write_in_place(pjoin(root, "lib.blood"), "namespace x\n")
+        assert dev_wait_next_cycle(mut w, mut use_poll, mut warned, 20i64, 2000u32, 20u32, 100u32)
+        assert !use_poll && !warned
+        assert install_capture_take(out_cap).is_empty()
+        assert install_capture_take(err_cap).is_empty()
+
+        // Watcher error -> one-time warning on stderr, ZERO bytes on stdout, switches to poll mode.
+        dev_watch_close(mut w)
+        assert dev_wait_next_cycle(mut w, mut use_poll, mut warned, 20i64, 50u32, 20u32, 100u32)
+        assert use_poll && warned
+        assert install_capture_take(out_cap).is_empty()
+        let warn1: str = install_capture_take(err_cap)
+        assert warn1.contains("warning: native file watch failed") && warn1.contains("falling back to polling every 20 ms")
+
+        // Subsequent poll cycle does not repeat the warning.
+        assert dev_wait_next_cycle(mut w, mut use_poll, mut warned, 20i64, 50u32, 20u32, 100u32)
+        assert install_capture_take(out_cap).is_empty()
+        assert install_capture_take(err_cap).is_empty()
+    }
+}
+
+test "issue_412_bench_watch_args_and_json_smoke" {
+    match parse_bench_args(["bench", "--watch", "--watch-iters", "5", "--json"]) {
+        .Ok { value } => {
+            assert value.watch
+            assert value.watch_iters == 5u32
+            assert value.as_json
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_bench_args(["bench"]) {
+        .Ok { value } => {
+            assert !value.watch
+            assert value.watch_iters == BENCH_WATCH_DEFAULT_ITERS
+        },
+        .Err { .. } => assert false,
+    }
+    assert parse_bench_args(["bench", "--watch-iters"]) is .Err
+    assert parse_bench_args(["bench", "--watch-iters", "0"]) is .Err
+    assert parse_bench_args(["bench", "--watch-iters", "201"]) is .Err
+    assert parse_bench_args(["bench", "--watch-iters", "abc"]) is .Err
+
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let rc: u8 = cmd_bench(["bench", "--watch", "--watch-iters", "2", "--json"])
+        let err_txt: str = install_capture_take(err_cap)
+        assert rc == 0u8
+        assert err_txt.is_empty()
+        let out_txt: str = install_capture_take(out_cap).trim()
+        assert_valid_json_str(out_txt)
+        assert out_txt.contains("\"receipt_type\": \"dev_watch_latency\"")
+        assert out_txt.contains("\"status\": \"pending\"")
+        assert out_txt.contains("\"ms\": null")
+        assert out_txt.contains("\"watch_raw\":")
+        assert out_txt.contains("\"watch_debounced\":")
+        assert out_txt.contains("\"poll_200ms\":")
+    }
+}

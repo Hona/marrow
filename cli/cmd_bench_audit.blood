@@ -607,6 +607,10 @@ pub struct BenchOptions {
     pub pack_dir: str
     /// Optional output path to write the JSON benchmark receipt.
     pub out_path: str
+    /// Run the `marrow dev` save-to-detect watcher latency benchmark instead of the pack/SoA suite.
+    pub watch: bool
+    /// Number of save-to-detect trials when `--watch` is set (default `20`, range `1..=200`).
+    pub watch_iters: u32
     /// Emit machine-readable JSON output.
     pub as_json: bool
     /// True when `-h` or `--help` was requested.
@@ -624,6 +628,8 @@ pub fn parse_bench_args(args: Vec<str>) -> Result<BenchOptions, str> {
     let has_pack_dir: bool = false
     let out_path: str = ""
     let has_out: bool = false
+    let watch: bool = false
+    let watch_iters: u32 = BENCH_WATCH_DEFAULT_ITERS
     let as_json: bool = false
 
     let i: u64 = 1u64
@@ -638,6 +644,8 @@ pub fn parse_bench_args(args: Vec<str>) -> Result<BenchOptions, str> {
                 seed: DEFAULT_BENCH_SEED,
                 pack_dir: "",
                 out_path: "",
+                watch: false,
+                watch_iters: BENCH_WATCH_DEFAULT_ITERS,
                 as_json: false,
                 show_help: true,
             })
@@ -695,6 +703,20 @@ pub fn parse_bench_args(args: Vec<str>) -> Result<BenchOptions, str> {
             i += 1u64
             out_path = args[i].clone()
             has_out = true
+        } else if a == "--watch" {
+            watch = true
+        } else if a == "--watch-iters" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --watch-iters") }
+            i += 1u64
+            match parse_u32_dec_opt(args[i]) {
+                .Some(v) => {
+                    if v == 0u32 || v > BENCH_WATCH_MAX_ITERS {
+                        return .Err("invalid --watch-iters '${args[i]}' (must be in 1..=${BENCH_WATCH_MAX_ITERS})")
+                    }
+                    watch_iters = v
+                },
+                .None => return .Err("invalid --watch-iters '${args[i]}' (expected unsigned integer in 1..=${BENCH_WATCH_MAX_ITERS})"),
+            }
         } else if a == "--json" {
             as_json = true
         } else {
@@ -716,22 +738,376 @@ pub fn parse_bench_args(args: Vec<str>) -> Result<BenchOptions, str> {
         seed: bench_seed,
         pack_dir: move pack_dir,
         out_path: move out_path,
+        watch: watch,
+        watch_iters: watch_iters,
         as_json: as_json,
         show_help: false,
     })
 }
 
+priv const BENCH_WATCH_DEFAULT_ITERS: u32 = 20u32
+priv const BENCH_WATCH_MAX_ITERS: u32 = 200u32
+priv const BENCH_WATCH_POLL_MS: u64 = 200u64
+priv const BENCH_WATCH_TIMEOUT_MS: u32 = 5000u32
+
+@derive(Copy)
+priv struct BenchLatencyStats {
+    priv min_ms: f64
+    priv p50_ms: f64
+    priv p95_ms: f64
+    priv max_ms: f64
+    priv avg_ms: f64
+}
+
+priv fn bench_summarize_ns_as_ms(mut samples: Vec<u64>) -> BenchLatencyStats {
+    if samples.is_empty() {
+        return BenchLatencyStats { min_ms: 0.0f64, p50_ms: 0.0f64, p95_ms: 0.0f64, max_ms: 0.0f64, avg_ms: 0.0f64 }
+    }
+    samples.sort()
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < samples.len() {
+        sum += samples[i]
+        i += 1u64
+    }
+    let sv: [u64] = samples.view_of()
+    let min_ns: u64 = sv[0u64]
+    let max_ns: u64 = sv[sv.len() - 1u64]
+    let p50_ns: u64 = percentile_sorted_u64(sv, 50u64)
+    let p95_ns: u64 = percentile_sorted_u64(sv, 95u64)
+    let avg_ns: f64 = sum.to_f64() / sv.len().to_f64()
+    BenchLatencyStats {
+        min_ms: min_ns.to_f64() / 1_000_000.0f64,
+        p50_ms: p50_ns.to_f64() / 1_000_000.0f64,
+        p95_ms: p95_ns.to_f64() / 1_000_000.0f64,
+        max_ms: max_ns.to_f64() / 1_000_000.0f64,
+        avg_ms: avg_ns / 1_000_000.0f64,
+    }
+}
+
+priv fn bench_push_latency_json(mut jb: std.bytes.Bytes, st: BenchLatencyStats) {
+    jb.push_str("{\"min_ms\": ")
+    json_push_f64(mut jb, st.min_ms, 3u8)
+    jb.push_str(", \"p50_ms\": ")
+    json_push_f64(mut jb, st.p50_ms, 3u8)
+    jb.push_str(", \"p95_ms\": ")
+    json_push_f64(mut jb, st.p95_ms, 3u8)
+    jb.push_str(", \"max_ms\": ")
+    json_push_f64(mut jb, st.max_ms, 3u8)
+    jb.push_str(", \"avg_ms\": ")
+    json_push_f64(mut jb, st.avg_ms, 3u8)
+    jb.push_byte('}')
+}
+
+priv fn bench_watch_write_atomic(path: str, seq: u64) -> bool needs { std.sys.Fs } {
+    // Vary payload length on every save so coarse filesystem mtime granularity never masks a change.
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + (seq % 16u64))
+    b.push_str("namespace probe\npriv const REV: u64 = ")
+    b.push_u64(seq)
+    b.push_str("u64 // ")
+    let pad: u64 = seq % 16u64
+    let i: u64 = 0u64
+    while i <= pad {
+        b.push_byte('x')
+        i += 1u64
+    }
+    b.push_byte('\n')
+    try {
+        std.sys.Fs.write_atomic(path, b.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn bench_watch_drain_quiet(mut watcher: DevWatcher, quiet_ms: u32) needs { std.sys.Fs, std.sys.Clock } {
+    let round: u32 = 0u32
+    while round < 16u32 {
+        let ev: DevWatchEvent = dev_watch_wait(mut watcher, quiet_ms)
+        if ev == .Timeout || ev == .Error {
+            break
+        }
+        round += 1u32
+    }
+}
+
+priv fn bench_run_watch(iters: u32, out_path: str, as_json: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("bench-watch")
+    let root: str = pjoin(std.sys.temp_dir(), "marrow-bench-watch-${pid}-${nonce}")
+    defer { fs_remove_tree_quiet(root) }
+
+    let sub_dir: str = pjoin(root, "src/sub")
+    let lang_dir: str = pjoin(root, "assets/probe/lang")
+    let model_dir: str = pjoin(root, "assets/probe/models/block")
+    if !fs_mkdir_all(sub_dir) || !fs_mkdir_all(lang_dir) || !fs_mkdir_all(model_dir) {
+        err_line("error: failed to create temporary benchmark directory")
+        return 1u8
+    }
+    if !fs_write_text(pjoin(root, "marrow.blood"), "Mod { id: \"probe\" }\n")
+        || !fs_write_text(pjoin(root, "lib.blood"), "namespace probe\n")
+        || !fs_write_text(pjoin(lang_dir, "en_us.json"), "{}\n")
+    {
+        err_line("error: failed to seed temporary benchmark mod")
+        return 1u8
+    }
+    let fi: u32 = 0u32
+    while fi < 12u32 {
+        if !fs_write_text(pjoin(root, "src/part_${fi}.blood"), "namespace probe\npriv const P${fi}: u32 = ${fi}u32\n") {
+            err_line("error: failed to seed temporary benchmark source file")
+            return 1u8
+        }
+        fi += 1u32
+    }
+    let ai: u32 = 0u32
+    while ai < 8u32 {
+        if !fs_write_text(pjoin(model_dir, "b_${ai}.json"), "{\"parent\":\"minecraft:block/cube_all\"}\n") {
+            err_line("error: failed to seed temporary benchmark asset file")
+            return 1u8
+        }
+        ai += 1u32
+    }
+    let target: str = pjoin(sub_dir, "mod.blood")
+    let seq: u64 = 0u64
+    if !bench_watch_write_atomic(target, seq) {
+        err_line("error: failed to write benchmark target file")
+        return 1u8
+    }
+    let file_count: u64 = 24u64
+
+    let watcher: DevWatcher = match dev_watch_open(root) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: native file watch unavailable: ${error}")
+            return 1u8
+        },
+    }
+    defer { dev_watch_close(mut watcher) }
+    let backend: str = dev_watch_backend_name(watcher)
+    bench_watch_drain_quiet(mut watcher, 30u32)
+
+    let last_fp: u64 = fingerprint_blood_sources(root, "", 0u64)
+    let _init_res: Vec<DevResourceEntry> = dev_scan_resources(root)
+
+    // 1. Single snapshot walk cost (fingerprint_blood_sources + dev_scan_resources).
+    let scan_ns: Vec<u64> = Vec.with_capacity<u64>(iters.to_u64())
+    let k: u32 = 0u32
+    while k < iters {
+        let t0: u64 = std.sys.Clock.now()
+        let _fp: u64 = fingerprint_blood_sources(root, "", 0u64)
+        let _rs: Vec<DevResourceEntry> = dev_scan_resources(root)
+        let t1: u64 = std.sys.Clock.now()
+        scan_ns.push(t1 - t0)
+        k += 1u32
+    }
+
+    // 2. Native OS watch raw save-to-detect (write_atomic + OS event + snapshot diff, no debounce).
+    let raw_ns: Vec<u64> = Vec.with_capacity<u64>(iters.to_u64())
+    k = 0u32
+    while k < iters {
+        seq += 1u64
+        let t0: u64 = std.sys.Clock.now()
+        if !bench_watch_write_atomic(target, seq) {
+            err_line("error: benchmark write failed (raw trial ${k})")
+            return 1u8
+        }
+        let detected: bool = false
+        let deadline: u64 = t0 + BENCH_WATCH_TIMEOUT_MS.to_u64() * 1_000_000u64
+        while !detected {
+            let now: u64 = std.sys.Clock.now()
+            if now >= deadline {
+                break
+            }
+            let rem_ms: u32 = ((deadline - now + 999_999u64) / 1_000_000u64).to_u32()
+            let ev: DevWatchEvent = dev_watch_wait(mut watcher, rem_ms)
+            if ev == .Error {
+                err_line("error: watcher failed during raw trial ${k}: ${dev_watch_last_error(watcher)}")
+                return 1u8
+            }
+            if ev == .Timeout {
+                break
+            }
+            let fp: u64 = fingerprint_blood_sources(root, "", 0u64)
+            let _rs: Vec<DevResourceEntry> = dev_scan_resources(root)
+            if fp != last_fp {
+                last_fp = fp
+                detected = true
+            }
+        }
+        let t1: u64 = std.sys.Clock.now()
+        if !detected {
+            err_line("error: timed out waiting for native watch event (raw trial ${k})")
+            return 1u8
+        }
+        raw_ns.push(t1 - t0)
+        bench_watch_drain_quiet(mut watcher, 15u32)
+        k += 1u32
+    }
+
+    // 3. Native OS watch debounced save-to-detect (default 25 ms quiet window, 250 ms cap).
+    let deb_ms: u32 = DEV_WATCH_DEFAULT_DEBOUNCE_MS.to_u32()
+    let max_deb_ms: u32 = DEV_WATCH_MAX_DEBOUNCE_MS.to_u32()
+    let deb_ns: Vec<u64> = Vec.with_capacity<u64>(iters.to_u64())
+    k = 0u32
+    while k < iters {
+        seq += 1u64
+        let t0: u64 = std.sys.Clock.now()
+        if !bench_watch_write_atomic(target, seq) {
+            err_line("error: benchmark write failed (debounced trial ${k})")
+            return 1u8
+        }
+        let detected: bool = false
+        let deadline: u64 = t0 + BENCH_WATCH_TIMEOUT_MS.to_u64() * 1_000_000u64
+        while !detected {
+            let now: u64 = std.sys.Clock.now()
+            if now >= deadline {
+                break
+            }
+            let rem_ms: u32 = ((deadline - now + 999_999u64) / 1_000_000u64).to_u32()
+            let ev: DevWatchEvent = dev_watch_wait_debounced(mut watcher, rem_ms, deb_ms, max_deb_ms)
+            if ev == .Error {
+                err_line("error: watcher failed during debounced trial ${k}: ${dev_watch_last_error(watcher)}")
+                return 1u8
+            }
+            if ev == .Timeout {
+                break
+            }
+            let fp: u64 = fingerprint_blood_sources(root, "", 0u64)
+            let _rs: Vec<DevResourceEntry> = dev_scan_resources(root)
+            if fp != last_fp {
+                last_fp = fp
+                detected = true
+            }
+        }
+        let t1: u64 = std.sys.Clock.now()
+        if !detected {
+            err_line("error: timed out waiting for native watch event (debounced trial ${k})")
+            return 1u8
+        }
+        deb_ns.push(t1 - t0)
+        bench_watch_drain_quiet(mut watcher, 15u32)
+        k += 1u32
+    }
+
+    // 4. Idle 1000 ms directory-scan count in native watch mode (0 expected).
+    let idle_ev: DevWatchEvent = dev_watch_wait(mut watcher, DEV_WATCH_IDLE_WAKE_MS)
+    let watch_idle_scans_1s: u64 = if idle_ev == .Timeout { 0u64 } else { 1u64 }
+    let poll_idle_scans_1s: u64 = 1000u64 / BENCH_WATCH_POLL_MS
+
+    // 5. 200 ms polling baseline across deterministic uniform save phases in [0, 200) ms.
+    let poll_ns: Vec<u64> = Vec.with_capacity<u64>(iters.to_u64())
+    k = 0u32
+    while k < iters {
+        let cycle_start: u64 = std.sys.Clock.now()
+        let next_poll: u64 = cycle_start + BENCH_WATCH_POLL_MS * 1_000_000u64
+        let phase_ms: i64 = ((k.to_u64() * BENCH_WATCH_POLL_MS) / iters.to_u64()).to_i64()
+        if phase_ms > 0i64 {
+            std.sys.Clock.sleep(std.time.millis(phase_ms))
+        }
+        seq += 1u64
+        let t0: u64 = std.sys.Clock.now()
+        if !bench_watch_write_atomic(target, seq) {
+            err_line("error: benchmark write failed (poll trial ${k})")
+            return 1u8
+        }
+        let after_w: u64 = std.sys.Clock.now()
+        if next_poll > after_w {
+            let rem_ms: i64 = ((next_poll - after_w + 999_999u64) / 1_000_000u64).to_i64()
+            std.sys.Clock.sleep(std.time.millis(rem_ms))
+        }
+        let fp: u64 = fingerprint_blood_sources(root, "", 0u64)
+        let _rs: Vec<DevResourceEntry> = dev_scan_resources(root)
+        let t1: u64 = std.sys.Clock.now()
+        if fp == last_fp {
+            err_line("error: poll scan did not detect benchmark edit (trial ${k})")
+            return 1u8
+        }
+        last_fp = fp
+        poll_ns.push(t1 - t0)
+        k += 1u32
+    }
+
+    let scan_st: BenchLatencyStats = bench_summarize_ns_as_ms(mut scan_ns)
+    let raw_st: BenchLatencyStats = bench_summarize_ns_as_ms(mut raw_ns)
+    let deb_st: BenchLatencyStats = bench_summarize_ns_as_ms(mut deb_ns)
+    let poll_st: BenchLatencyStats = bench_summarize_ns_as_ms(mut poll_ns)
+
+    let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    jb.push_str("{\n")
+    jb.push_str("  \"schema_version\": \"marrow.receipt/1\",\n")
+    jb.push_str("  \"receipt_type\": \"dev_watch_latency\",\n")
+    jb.push_str("  \"generator\": \"marrow bench --watch\",\n")
+    jb.push_str("  \"host\": {\n")
+    jb.push_str("    \"platform\": ")
+    json_push_str(mut jb, platform_name())
+    jb.push_str(",\n    \"cli_version\": \"")
+    jb.push_str(CLI_VERSION)
+    jb.push_str("\"\n  },\n")
+    jb.push_str("  \"backend\": ")
+    json_push_str(mut jb, backend)
+    jb.push_str(",\n  \"iters\": ")
+    jb.push_u64(iters.to_u64())
+    jb.push_str(",\n  \"tree_files\": ")
+    jb.push_u64(file_count)
+    jb.push_str(",\n  \"debounce_ms\": ")
+    jb.push_u64(DEV_WATCH_DEFAULT_DEBOUNCE_MS.to_u64())
+    jb.push_str(",\n  \"poll_ms\": ")
+    jb.push_u64(BENCH_WATCH_POLL_MS)
+    jb.push_str(",\n  \"snapshot_scan\": ")
+    bench_push_latency_json(mut jb, scan_st)
+    jb.push_str(",\n  \"watch_raw\": ")
+    bench_push_latency_json(mut jb, raw_st)
+    jb.push_str(",\n  \"watch_debounced\": ")
+    bench_push_latency_json(mut jb, deb_st)
+    jb.push_str(",\n  \"poll_200ms\": ")
+    bench_push_latency_json(mut jb, poll_st)
+    jb.push_str(",\n  \"idle_scans_per_sec\": {\"watch\": ")
+    jb.push_u64(watch_idle_scans_1s)
+    jb.push_str(", \"poll_200ms\": ")
+    jb.push_u64(poll_idle_scans_1s)
+    jb.push_str("},\n")
+    jb.push_str("  \"end_to_end_reload\": {\"status\": \"pending\", \"ms\": null, \"note\": \"save-to-detect only; live Minecraft 26.4.1 reload is not measured here\"}\n")
+    jb.push_str("}")
+    let json_text: str = bytes_to_str_lossy(jb)
+
+    if out_path.len() > 0u64 {
+        let with_nl: str = json_text.clone()
+        with_nl.push("\n")
+        if !fs_write_text(out_path, with_nl) {
+            err_line("error: failed to write benchmark receipt to ${out_path}")
+            return 1u8
+        }
+    }
+
+    if as_json {
+        out_line(json_text)
+    } else {
+        out_line("marrow bench --watch (backend=${backend}, iters=${iters}, files=${file_count})")
+        out_line("  scan only:        p50=${fmt_f64_3(scan_st.p50_ms)} ms  p95=${fmt_f64_3(scan_st.p95_ms)} ms  avg=${fmt_f64_3(scan_st.avg_ms)} ms")
+        out_line("  watch (raw):      p50=${fmt_f64_3(raw_st.p50_ms)} ms  p95=${fmt_f64_3(raw_st.p95_ms)} ms  avg=${fmt_f64_3(raw_st.avg_ms)} ms  min=${fmt_f64_3(raw_st.min_ms)}  max=${fmt_f64_3(raw_st.max_ms)}")
+        out_line("  watch (25ms deb): p50=${fmt_f64_3(deb_st.p50_ms)} ms  p95=${fmt_f64_3(deb_st.p95_ms)} ms  avg=${fmt_f64_3(deb_st.avg_ms)} ms  min=${fmt_f64_3(deb_st.min_ms)}  max=${fmt_f64_3(deb_st.max_ms)}")
+        out_line("  poll (200ms):     p50=${fmt_f64_3(poll_st.p50_ms)} ms  p95=${fmt_f64_3(poll_st.p95_ms)} ms  avg=${fmt_f64_3(poll_st.avg_ms)} ms  min=${fmt_f64_3(poll_st.min_ms)}  max=${fmt_f64_3(poll_st.max_ms)}")
+        out_line("  idle scans/s:     watch=${watch_idle_scans_1s}  poll_200ms=${poll_idle_scans_1s}")
+        out_line("  e2e reload:       pending (live Minecraft 26.4.1 reload not measured)")
+        if out_path.len() > 0u64 {
+            out_line("  wrote:            ${out_path}")
+        }
+    }
+    0u8
+}
+
 priv fn bench_print_usage() needs { std.sys.Stdio } {
-    out_line("usage: marrow bench [--mods <N>] [--nodes <N>] [--ticks <N>] [--warmup <N>] [--seed <N|0xHEX>] [--pack-dir <dir>] [--out <file>] [--json]")
-    out_line("  --mods <N>        synthetic mod count >= 1 (default: 200)")
-    out_line("  --nodes <N>       CSR resource-graph node count >= 4 (default: 10000)")
-    out_line("  --ticks <N>       measured ticks >= 1 (default: 1000)")
-    out_line("  --warmup <N>      warmup ticks (default: 200)")
-    out_line("  --seed <N|0xHEX>  64-bit seed recorded in receipt (default: 0x6D6172726F77)")
-    out_line("  --pack-dir <dir>  fuse an existing mods directory instead of a synthetic pack")
-    out_line("  --out <file>      write JSON receipt to file")
-    out_line("  --json            emit JSON receipt to stdout")
-    out_line("  -h, --help        show this help message")
+    out_line("usage: marrow bench [--mods <N>] [--nodes <N>] [--ticks <N>] [--warmup <N>] [--seed <N|0xHEX>] [--pack-dir <dir>] [--watch] [--watch-iters <N>] [--out <file>] [--json]")
+    out_line("  --mods <N>         synthetic mod count >= 1 (default: 200)")
+    out_line("  --nodes <N>        CSR resource-graph node count >= 4 (default: 10000)")
+    out_line("  --ticks <N>        measured ticks >= 1 (default: 1000)")
+    out_line("  --warmup <N>       warmup ticks (default: 200)")
+    out_line("  --seed <N|0xHEX>   64-bit seed recorded in receipt (default: 0x6D6172726F77)")
+    out_line("  --pack-dir <dir>   fuse an existing mods directory instead of a synthetic pack")
+    out_line("  --watch            measure marrow dev save-to-detect latency (OS watch vs 200 ms poll)")
+    out_line("  --watch-iters <N>  trials per mode for --watch, 1..=200 (default: 20)")
+    out_line("  --out <file>       write JSON receipt to file")
+    out_line("  --json             emit JSON receipt to stdout")
+    out_line("  -h, --help         show this help message")
 }
 
 priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, sys.SysC } {
@@ -745,6 +1121,9 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     if opts.show_help {
         bench_print_usage()
         return 0u8
+    }
+    if opts.watch {
+        return bench_run_watch(opts.watch_iters, opts.out_path, opts.as_json)
     }
     let mod_count: u32 = opts.mod_count
     let node_count: u32 = opts.node_count

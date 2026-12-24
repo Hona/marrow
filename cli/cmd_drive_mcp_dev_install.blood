@@ -842,7 +842,7 @@ priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
 // 8. `marrow dev <mod-dir> [--game-dir <dir>] [--sdk <dir>] [--slot <n>] [--once]`
 // ---------------------------------------------------------------------------
 
-priv const DEV_USAGE: str = "usage: marrow dev <mod-or-mods-dir> [--game-dir <dir>] [--sdk <dir>] [--db <dir>] [--slot <n>] [--once] [--poll-ms 200] [--json]"
+priv const DEV_USAGE: str = "usage: marrow dev <mod-or-mods-dir> [--game-dir <dir>] [--sdk <dir>] [--db <dir>] [--slot <n>] [--once] [--poll] [--poll-ms 200] [--json]"
 
 priv fn fingerprint_blood_sources(dir: str, rel: str, seed: u64) -> u64 needs { std.sys.Fs } {
     let cur: str = if rel.len() == 0u64 { dir.clone() } else { pjoin(dir, rel) }
@@ -1189,26 +1189,61 @@ priv fn clamp_poll_ms(p: u64) -> i64 {
     }
 }
 
-priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
-    let as_json: bool = has_flag(args, "--json")
+/// Parsed CLI options for `marrow dev`.
+pub struct DevOptions {
+    /// Target mod directory (or parent folder of mods).
+    pub mod_dir: str
+    /// Optional explicit Marrow SDK directory.
+    pub sdk_dir: str
+    /// Optional explicit Blood `--db` directory.
+    pub db_dir: str
+    /// Minecraft game directory containing `.marrow/control.json`.
+    pub game_dir: str
+    /// Optional explicit mod slot override.
+    pub slot: Option<u32>
+    /// Build and reload once, then exit without watching.
+    pub once: bool
+    /// Force directory polling instead of native OS file-watch events.
+    pub force_poll: bool
+    /// Polling interval in milliseconds (used with `--poll` or on watcher fallback).
+    pub poll_ms: i64
+    /// Emit one JSON object per line on stdout.
+    pub as_json: bool
+    /// True when `-h` or `--help` was requested.
+    pub show_help: bool
+}
+
+/// Parses and validates `marrow dev` CLI arguments (`args[0]` is `"dev"`).
+pub fn parse_dev_args(args: Vec<str>, default_gdir: str) -> Result<DevOptions, str> {
     if args.len() < 2u64 {
-        cli_err_out(as_json, DEV_USAGE)
-        return 2u8
+        return .Err(DEV_USAGE)
     }
     let mod_dir: str = ""
     let sdk_dir: str = ""
     let db_dir: str = ""
-    let game_dir: str = default_game_dir()
+    let game_dir: str = default_gdir.clone()
     let slot: Option<u32> = .None
     let once: bool = false
+    let force_poll: bool = false
     let poll_ms: i64 = 200i64
+    let as_json: bool = false
 
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "-h" || a == "--help" {
-            out_line(DEV_USAGE)
-            return 0u8
+            return .Ok(DevOptions {
+                mod_dir: "",
+                sdk_dir: "",
+                db_dir: "",
+                game_dir: default_gdir.clone(),
+                slot: .None,
+                once: false,
+                force_poll: false,
+                poll_ms: 200i64,
+                as_json: false,
+                show_help: true,
+            })
         } else if a == "--game-dir" && i + 1u64 < args.len() {
             i += 1u64
             game_dir = args[i].clone()
@@ -1218,25 +1253,22 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
         } else if a == "--db" {
             match fuse_take_flag_val(args, mut i, "--db") {
                 .Ok { value } => db_dir = move value,
-                .Err { error } => {
-                    cli_err_out(as_json, error)
-                    return 2u8
-                },
+                .Err { error } => return .Err(move error),
             }
         } else if a.starts_with("--db=") {
             let v: str = a[5u64..a.len()].clone()
             if v.len() == 0u64 || fuse_has_control_chars(v) {
-                cli_err_out(as_json, "--db received an invalid path")
-                return 2u8
+                return .Err("--db received an invalid path")
             }
             db_dir = move v
         } else if a == "--slot" && i + 1u64 < args.len() {
             i += 1u64
             slot = parse_u32_dec_opt(args[i])
             if slot is .None {
-                cli_err_out(as_json, "--slot expects a number, got '${args[i]}'")
-                return 2u8
+                return .Err("--slot expects a number, got '${args[i]}'")
             }
+        } else if a == "--poll" {
+            force_poll = true
         } else if a == "--poll-ms" && i + 1u64 < args.len() {
             i += 1u64
             poll_ms = clamp_poll_ms(parse_u64_or(args[i], 200u64))
@@ -1247,15 +1279,120 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
         } else if a.len() > 0u64 && a.byte(0u64) != '-' && mod_dir.len() == 0u64 {
             mod_dir = a
         } else {
-            cli_err_out(as_json, "unknown argument: ${a}")
-            return 2u8
+            return .Err("unknown argument: ${a}")
         }
         i += 1u64
     }
     if mod_dir.len() == 0u64 {
-        cli_err_out(as_json, "missing <mod-dir>")
-        return 2u8
+        return .Err("missing <mod-dir>")
     }
+    .Ok(DevOptions {
+        mod_dir: move mod_dir,
+        sdk_dir: move sdk_dir,
+        db_dir: move db_dir,
+        game_dir: move game_dir,
+        slot: slot,
+        once: once,
+        force_poll: force_poll,
+        poll_ms: poll_ms,
+        as_json: as_json,
+        show_help: false,
+    })
+}
+
+priv fn dev_format_watching_json(mod_dir: str, poll_ms: i64, use_watch: bool, debounce_ms: i64) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"event\":\"watching\",\"dir\":")
+    json_push_str(mut jb, mod_dir)
+    jb.push_str(",\"poll_ms\":")
+    jb.push_u64(poll_ms.to_u64())
+    jb.push_str(",\"mode\":")
+    if use_watch {
+        jb.push_str("\"watch\",\"debounce_ms\":")
+        jb.push_u64(debounce_ms.to_u64())
+    } else {
+        jb.push_str("\"poll\"")
+    }
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+priv fn dev_format_watching_plain(
+    mod_dir: str,
+    poll_ms: i64,
+    use_watch: bool,
+    backend: str,
+    debounce_ms: i64,
+) -> str {
+    if use_watch {
+        "dev: watching ${mod_dir} (.blood, assets/, data/) via ${backend} (debounce ${debounce_ms} ms, Ctrl+C to stop)"
+    } else {
+        "dev: watching ${mod_dir} (.blood, assets/, data/) every ${poll_ms} ms (Ctrl+C to stop)"
+    }
+}
+
+priv fn dev_format_watch_fallback_warn(reason: str, poll_ms: i64, is_open_failure: bool) -> str {
+    let verb: str = if is_open_failure { "unavailable" } else { "failed" }
+    let detail: str = if reason.len() > 0u64 { reason.clone() } else { "unknown error" }
+    "dev: warning: native file watch ${verb} (${detail}); falling back to polling every ${poll_ms} ms"
+}
+
+/// Waits for the next `marrow dev` cycle. Returns `true` when the caller should run the
+/// deterministic directory snapshot diff, or `false` on an idle native-watch wake (zero
+/// directory `stat` walk). On watcher failure, prints a single warning to stderr and
+/// switches `use_poll` to `true` so `--json` stdout stays strictly valid JSON.
+priv fn dev_wait_next_cycle(
+    mut watcher: DevWatcher,
+    mut use_poll: bool,
+    mut warned_fallback: bool,
+    poll_ms: i64,
+    idle_wake_ms: u32,
+    debounce_ms: u32,
+    max_debounce_ms: u32,
+) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if use_poll {
+        std.sys.Clock.sleep(std.time.millis(poll_ms))
+        return true
+    }
+    match dev_watch_wait_debounced(mut watcher, idle_wake_ms, debounce_ms, max_debounce_ms) {
+        .Timeout => false,
+        .Changed | .Overflow => true,
+        .Error => {
+            let reason: str = dev_watch_last_error(watcher)
+            dev_watch_close(mut watcher)
+            if !warned_fallback {
+                err_line(dev_format_watch_fallback_warn(reason, poll_ms, false))
+                warned_fallback = true
+            }
+            use_poll = true
+            true
+        },
+    }
+}
+
+priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    let pre_json: bool = has_flag(args, "--json")
+    let opts: DevOptions = match parse_dev_args(args, default_game_dir()) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            cli_err_out(pre_json, error)
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        out_line(DEV_USAGE)
+        return 0u8
+    }
+    let mod_dir: str = move opts.mod_dir
+    let sdk_dir: str = move opts.sdk_dir
+    let db_dir: str = move opts.db_dir
+    let game_dir: str = move opts.game_dir
+    let slot: Option<u32> = opts.slot
+    let once: bool = opts.once
+    let force_poll: bool = opts.force_poll
+    let poll_ms: i64 = opts.poll_ms
+    let as_json: bool = opts.as_json
+
     if !fs_is_dir(mod_dir) {
         cli_err_out(as_json, "mod folder not found: ${mod_dir}")
         return 1u8
@@ -1265,6 +1402,22 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     if !is_safe_dev_rel_path(lib_name) {
         cli_err_out(as_json, "'${lib_name}' is not a safe library name under .marrow/dev")
         return 1u8
+    }
+
+    // Open the native watcher BEFORE taking the baseline snapshot so saves made
+    // during the initial build are queued by the OS instead of being missed.
+    let watcher: DevWatcher = dev_watch_closed()
+    defer { dev_watch_close(mut watcher) }
+    let use_poll: bool = force_poll
+    let open_err: str = ""
+    if !once && !force_poll {
+        match dev_watch_open(mod_dir) {
+            .Ok { value } => watcher = move value,
+            .Err { error } => {
+                open_err = move error
+                use_poll = true
+            },
+        }
     }
 
     let watched_mods: Vec<str> = Vec.new<str>()
@@ -1293,47 +1446,59 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
         return if outcome.ok { 0u8 } else { 1u8 }
     }
 
+    let warned_fallback: bool = false
+    if open_err.len() > 0u64 {
+        err_line(dev_format_watch_fallback_warn(open_err, poll_ms, true))
+        warned_fallback = true
+    }
+    let debounce_ms: i64 = DEV_WATCH_DEFAULT_DEBOUNCE_MS
+    let max_debounce_ms: i64 = DEV_WATCH_MAX_DEBOUNCE_MS
     if as_json {
-        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
-        jb.push_str("{\"event\":\"watching\",\"dir\":")
-        json_push_str(mut jb, mod_dir)
-        jb.push_str(",\"poll_ms\":")
-        jb.push_u64(poll_ms.to_u64())
-        jb.push_byte('}')
-        out_line(bytes_to_str_lossy(jb))
+        out_line(dev_format_watching_json(mod_dir, poll_ms, !use_poll, debounce_ms))
     } else {
-        out_line("dev: watching ${mod_dir} (.blood, assets/, data/) every ${poll_ms} ms (Ctrl+C to stop)")
+        out_line(dev_format_watching_plain(mod_dir, poll_ms, !use_poll, dev_watch_backend_name(watcher), debounce_ms))
     }
     let watching: bool = true
     while watching {
-        std.sys.Clock.sleep(std.time.millis(poll_ms))
+        let should_scan: bool = dev_wait_next_cycle(
+            mut watcher,
+            mut use_poll,
+            mut warned_fallback,
+            poll_ms,
+            DEV_WATCH_IDLE_WAKE_MS,
+            debounce_ms.to_u32(),
+            max_debounce_ms.to_u32(),
+        )
         let did_work: bool = false
-        let fp: u64 = fingerprint_blood_sources(mod_dir, "", 0u64)
-        if fp != last_fp {
-            last_fp = fp
-            did_work = true
-            let _ = dev_rebuild_once(
-                mod_dir,
-                sdk_dir,
-                db_dir,
-                game_dir,
-                slot,
-                lib_name,
-                as_json,
-                false,
-                mut watched_mods,
-                mut log_seq,
-            )
-        }
-        let cur_res: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
-        let res_diff: DevResourceDiff = dev_diff_resources(last_res, cur_res)
-        if !dev_resource_diff_is_empty(res_diff) {
-            let settled: Vec<DevResourceEntry> = dev_settle_resources(mod_dir, move cur_res, poll_ms)
-            let final_diff: DevResourceDiff = dev_diff_resources(last_res, settled)
-            last_res = move settled
-            if !dev_resource_diff_is_empty(final_diff) {
+        if should_scan {
+            let fp: u64 = fingerprint_blood_sources(mod_dir, "", 0u64)
+            if fp != last_fp {
+                last_fp = fp
                 did_work = true
-                let _ = dev_handle_resource_diff(final_diff, game_dir, as_json)
+                let _ = dev_rebuild_once(
+                    mod_dir,
+                    sdk_dir,
+                    db_dir,
+                    game_dir,
+                    slot,
+                    lib_name,
+                    as_json,
+                    false,
+                    mut watched_mods,
+                    mut log_seq,
+                )
+            }
+            let cur_res: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+            let res_diff: DevResourceDiff = dev_diff_resources(last_res, cur_res)
+            if !dev_resource_diff_is_empty(res_diff) {
+                let settle_budget_ms: i64 = if use_poll { poll_ms } else { debounce_ms }
+                let settled: Vec<DevResourceEntry> = dev_settle_resources(mod_dir, move cur_res, settle_budget_ms)
+                let final_diff: DevResourceDiff = dev_diff_resources(last_res, settled)
+                last_res = move settled
+                if !dev_resource_diff_is_empty(final_diff) {
+                    did_work = true
+                    let _ = dev_handle_resource_diff(final_diff, game_dir, as_json)
+                }
             }
         }
         if !did_work && watched_mods.len() > 0u64 {
