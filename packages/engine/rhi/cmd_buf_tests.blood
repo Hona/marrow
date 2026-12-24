@@ -151,8 +151,8 @@ test "rhi cmd_buf overflow is transactional and malformed streams fail loudly" {
     }
 }
 
-test "rhi built-in handles including repeat samplers and v32 pipelines are distinct and disjoint" {
-    let handles: [u64; 27] = [
+test "rhi built-in handles including repeat samplers, v32, and vfx xray pipelines are distinct and disjoint" {
+    let handles: [u64; 28] = [
         MRHI_HANDLE_MAIN_COLOR,
         MRHI_HANDLE_MAIN_DEPTH,
         MRHI_HANDLE_FRAME_UBO,
@@ -178,6 +178,7 @@ test "rhi built-in handles including repeat samplers and v32 pipelines are disti
         MRHI_HANDLE_SAMPLER_LINEAR_REPEAT,
         MRHI_HANDLE_PIPE_V32_CUTOUT,
         MRHI_HANDLE_PIPE_V32_TRANSLUCENT,
+        MRHI_HANDLE_PIPE_VFX_XRAY,
         MRHI_HANDLE_BLOODSTREAM_STATE,
         MRHI_HANDLE_BLOODSTREAM_ZIP,
     ]
@@ -200,13 +201,16 @@ test "rhi built-in handles including repeat samplers and v32 pipelines are disti
     assert MRHI_HANDLE_SAMPLER_LINEAR_REPEAT == 0x4000_0008u64
     assert MRHI_HANDLE_PIPE_V32_CUTOUT == 0x4000_0009u64
     assert MRHI_HANDLE_PIPE_V32_TRANSLUCENT == 0x4000_000Au64
+    assert MRHI_HANDLE_PIPE_VFX_XRAY == 0x4000_000Bu64
     assert !is_reserved_mrhi_handle(MRHI_HANDLE_PIPE_V32_CUTOUT)
     assert !is_reserved_mrhi_handle(MRHI_HANDLE_PIPE_V32_TRANSLUCENT)
+    assert !is_reserved_mrhi_handle(MRHI_HANDLE_PIPE_VFX_XRAY)
     let nr_ns: u64 = MRHI_HANDLE_SAMPLER_NEAREST_REPEAT & 0xF000_0000u64
     let lr_ns: u64 = MRHI_HANDLE_SAMPLER_LINEAR_REPEAT & 0xF000_0000u64
     let vc_ns: u64 = MRHI_HANDLE_PIPE_V32_CUTOUT & 0xF000_0000u64
     let vt_ns: u64 = MRHI_HANDLE_PIPE_V32_TRANSLUCENT & 0xF000_0000u64
-    assert nr_ns == 0x4000_0000u64 && lr_ns == 0x4000_0000u64 && vc_ns == 0x4000_0000u64 && vt_ns == 0x4000_0000u64
+    let vx_ns: u64 = MRHI_HANDLE_PIPE_VFX_XRAY & 0xF000_0000u64
+    assert nr_ns == 0x4000_0000u64 && lr_ns == 0x4000_0000u64 && vc_ns == 0x4000_0000u64 && vt_ns == 0x4000_0000u64 && vx_ns == 0x4000_0000u64
     assert nr_ns != MRHI_NS_MESH_VBO.to_u64() && nr_ns != MRHI_NS_MESH_IBO.to_u64() && nr_ns != MRHI_NS_TEXTURE.to_u64()
 
     assert MRHI_V32_PUSH_BYTES == 112u64

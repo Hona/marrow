@@ -1702,3 +1702,59 @@ test "CMD_SYNTH_KEY and extended CMD_SYNTH_MOUSE constants preserve ABI_SCHEMA_H
     assert java_src.contains("public static final int SYNTH_MOUSE_ACTION_WAIT_TICKS = 4;")
     assert java_src.contains("public static final int SYNTH_MOUSE_FLAG_RELATIVE = 2;")
 }
+
+test "MPS1, MCS1, and MXR1 wire constants match LE FourCCs, bounds, and frozen ABI_SCHEMA_HASH" {
+    let b: [u8; 4] = [0u8; 4]
+    put_u32_le(mut b, 0u64, MPS1_MAGIC)
+    assert b[0u64] == 0x4Du8 && b[1u64] == 0x50u8 && b[2u64] == 0x53u8 && b[3u64] == 0x31u8
+    put_u32_le(mut b, 0u64, MCS1_CFG_MAGIC)
+    assert b[0u64] == 0x4Du8 && b[1u64] == 0x43u8 && b[2u64] == 0x53u8 && b[3u64] == 0x31u8
+    put_u32_le(mut b, 0u64, MXR1_MAGIC)
+    assert b[0u64] == 0x4Du8 && b[1u64] == 0x58u8 && b[2u64] == 0x52u8 && b[3u64] == 0x31u8
+
+    assert MPS1_MAGIC != MCS1_CFG_MAGIC && MPS1_MAGIC != MXR1_MAGIC && MCS1_CFG_MAGIC != MXR1_MAGIC
+    assert MPS1_PROTO_VER == 1u16 && MCS1_CFG_PROTO_VER == 1u16 && MXR1_PROTO_VER == 1u16
+    assert NET_ABI_VERSION == 1u32
+    assert NET_CHANNEL_PACK_SYNC == "marrow:pack_sync"
+    assert NET_CHANNEL_CFG_SYNC == "marrow:cfg_sync"
+    assert NET_CHANNEL_XRAY == "marrow:xray"
+
+    // MPS1 framing and bounds fit inside custom-payload caps.
+    assert MPS1_HEADER_BYTES == 8u64
+    assert MPS1_MSG_OFFER == 1u8 && MPS1_MSG_HELLO == 2u8 && MPS1_MSG_PROGRESS == 3u8
+    assert MPS1_MSG_READY == 4u8 && MPS1_MSG_DECLINE == 5u8 && MPS1_MSG_DATA_REQ == 6u8 && MPS1_MSG_DATA_CHUNK == 7u8
+    assert MPS1_CLIENT_FLAG_DATA_ONLY == 1u32 && MPS1_CLIENT_FLAG_ALLOW_SOURCE_MODS == 2u32
+    assert MPS1_PHASE_PROMPT == 1u8 && MPS1_PHASE_COMPILING == 7u8
+    assert MPS1_DECLINE_USER_CANCEL == 1u16 && MPS1_DECLINE_INCOMPATIBLE == 8u16
+    assert MPS1_MANIFEST_SCHEMA == 1u32 && MPS1_MAX_ENTRIES == 256u64
+    assert MPS1_HEADER_BYTES + 48u64 + MPS1_MAX_MANIFEST_JSON_BYTES <= NET_PAYLOAD_MAX_S2C_BYTES
+    assert MPS1_HEADER_BYTES + 18u64 + MPS1_MAX_DATA_CHUNK_BYTES <= NET_PAYLOAD_MAX_S2C_BYTES
+    assert MPS1_HEADER_BYTES + 8u64 + MPS1_MAX_DECLINE_MSG_BYTES <= NET_PAYLOAD_MAX_C2S_BYTES
+    assert MPS1_MAX_DATA_ENTRY_BYTES == 33554432u64 && MPS1_MAX_DATA_TOTAL_BYTES == 67108864u64
+    assert MPS1_MAX_LAYER_BYTES == 134217728u64 && MPS1_MAX_DOWNLOAD_TOTAL_BYTES == 536870912u64
+
+    // MCS1_CFG (marrow:cfg_sync) framing and bounds (distinct from mcs1.blood chunk snapshots).
+    assert MCS1_CFG_HEADER_BYTES == 16u64
+    assert MCS1_CFG_MSG_SNAPSHOT == 1u8 && MCS1_CFG_MSG_DELTA == 2u8 && MCS1_CFG_FLAG_FIRE_RELOAD == 1u8
+    assert MCS1_CFG_MAX_SNAPSHOT_BYTES == NET_PAYLOAD_MAX_S2C_BYTES
+    assert MCS1_CFG_MAX_DELTA_BYTES == 262144u64 && MCS1_CFG_MAX_DELTA_BYTES <= MCS1_CFG_MAX_SNAPSHOT_BYTES
+    assert MCS1_HEADER_BYTES == 32u64 && MCS1_CFG_HEADER_BYTES != MCS1_HEADER_BYTES
+
+    // MXR1 framing and exact max snapshot size.
+    assert MXR1_MSG_SUBSCRIBE == 1u8 && MXR1_MSG_SNAPSHOT == 2u8 && MXR1_MSG_DENIED == 3u8
+    assert MXR1_SUBSCRIBE_BYTES == 12u64 && MXR1_SUBSCRIBE_BYTES <= NET_PAYLOAD_MAX_C2S_BYTES
+    assert MXR1_DENIED_BYTES == 8u64 && MXR1_DENIED_REQUIRES_OP == 1u8
+    assert MXR1_SNAPSHOT_HEADER_BYTES + MXR1_MAX_PORTS * MXR1_PORT_RECORD_BYTES + MXR1_MAX_EDGES * MXR1_EDGE_RECORD_BYTES == MXR1_MAX_SNAPSHOT_BYTES
+    assert MXR1_MAX_SNAPSHOT_BYTES == 32792u64 && MXR1_MAX_SNAPSHOT_BYTES <= NET_PAYLOAD_MAX_S2C_BYTES
+    assert MXR1_MIN_RADIUS == 8u16 && MXR1_MAX_SERVER_RADIUS == 48u16
+    assert MXR1_DOMAIN_MASK_ALL == 0x000Fu16 && MXR1_FILL_PERMILLE_MAX == 1000u16
+    assert MXR1_STATE_IDLE == 0u8 && MXR1_STATE_FLOWING == 1u8 && MXR1_STATE_STARVED == 2u8
+    assert MXR1_STATE_BACKSTUFFED == 3u8 && MXR1_STATE_QUARANTINED == 4u8
+    assert (MXR1_PORT_FLAG_VANILLA & MXR1_PORT_FLAG_ACCESS_MASK) == 0u8
+    assert (3u8 << MXR1_PORT_FLAG_ACCESS_SHIFT) == MXR1_PORT_FLAG_ACCESS_MASK
+
+    // Strictly outside AbiSchema: ABI_SCHEMA_HASH stays frozen.
+    let s: AbiSchema = canonical_abi_schema()
+    assert compute_abi_schema_hash(s) == 0x743CD49B553E7CC0u64
+    assert ABI_SCHEMA_HASH == 0x743CD49B553E7CC0u64
+}

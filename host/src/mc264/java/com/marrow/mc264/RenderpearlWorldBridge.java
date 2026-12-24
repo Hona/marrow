@@ -115,6 +115,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final long HANDLE_PIPE_V32_CUTOUT = 0x4000_0009L;
     /** Matches {@code rhi.MRHI_HANDLE_PIPE_V32_TRANSLUCENT}. */
     public static final long HANDLE_PIPE_V32_TRANSLUCENT = 0x4000_000AL;
+    /** Matches {@code rhi.MRHI_HANDLE_PIPE_VFX_XRAY}. */
+    public static final long HANDLE_PIPE_VFX_XRAY = 0x4000_000BL;
     /** Matches {@code rhi.MRHI_FIRST_USER_HANDLE}. */
     public static final long FIRST_USER_HANDLE = 16L;
     /** Matches {@code rhi.MRHI_FRAME_UBO_BYTES}. */
@@ -251,6 +253,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private GpuFormat pipeDepthFmt;
     private CompiledRenderPipeline pipeVfxAlpha;
     private CompiledRenderPipeline pipeVfxAdditive;
+    private CompiledRenderPipeline pipeVfxXray;
     private CompiledRenderPipeline pipeV32Opaque;
     private CompiledRenderPipeline pipeV32Cutout;
     private CompiledRenderPipeline pipeV32Translucent;
@@ -443,6 +446,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private static boolean isReservedBuiltinPipeline(long handle) {
         return Long.compareUnsigned(handle, FIRST_USER_HANDLE) < 0
             || isBuiltinV32Pipeline(handle)
+            || handle == HANDLE_PIPE_VFX_XRAY
             || handle == HANDLE_PIPE_UI48
             || handle == HANDLE_PIPE_LOOK_GRADE;
     }
@@ -688,6 +692,13 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         QueuedStream qs;
         while ((qs = q.poll()) != null) {
             markArenaConsumed(qs.segment());
+        }
+    }
+
+    private void discardResources() {
+        MemorySegment rec;
+        while ((rec = pendingResources.poll()) != null) {
+            markArenaConsumed(rec);
         }
     }
 
@@ -1271,6 +1282,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private void closeBuiltinPipelines() {
         if (pipeVfxAlpha != null) { pipeVfxAlpha.close(); pipeVfxAlpha = null; }
         if (pipeVfxAdditive != null) { pipeVfxAdditive.close(); pipeVfxAdditive = null; }
+        if (pipeVfxXray != null) { pipeVfxXray.close(); pipeVfxXray = null; }
         if (pipeV32Opaque != null) { pipeV32Opaque.close(); pipeV32Opaque = null; }
         if (pipeV32Cutout != null) { pipeV32Cutout.close(); pipeV32Cutout = null; }
         if (pipeV32Translucent != null) { pipeV32Translucent.close(); pipeV32Translucent = null; }
@@ -1398,6 +1410,12 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     }
                     return pipeVfxAdditive;
                 }
+                if (handle == HANDLE_PIPE_VFX_XRAY) {
+                    if (pipeVfxXray == null) {
+                        pipeVfxXray = RenderpearlBuiltinPipelines.compileVfxXray(activeDevice, mainLayout());
+                    }
+                    return pipeVfxXray;
+                }
                 if (handle == HANDLE_PIPE_V32_OPAQUE) {
                     if (pipeV32Opaque == null) {
                         pipeV32Opaque = RenderpearlBuiltinPipelines.compileV32Opaque(activeDevice, mainLayout());
@@ -1474,12 +1492,70 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         return created;
     }
 
+    /**
+     * Closes and removes all mod-owned GPU resources and discards queued {@code MRHI} streams and
+     * resource commands during a live pack swap. Must run on the render thread in lockstep with
+     * the native runtime's MRHI queue reset.
+     *
+     * <p>Every discarded arena-backed stream or resource record advances its slab's
+     * {@code host_drained_count} watermark so the shared 3-frame {@code MRHI} arena never stalls.
+     * Preserves built-in pipelines, host-owned ring buffers ({@code FRAME_UBO}, {@code DYN_VBO},
+     * {@code DYN_IBO}, {@code LIGHTS_UBO}), built-in samplers, {@code TEX_WHITE},
+     * {@code SCENE_COLOR_COPY}, {@code layoutCache}, pending {@code /screenshot} requests, the
+     * shared {@code MRHI} arena binding, and the {@code ui48} font and kit atlases
+     * ({@link #HANDLE_TEX_UI_FONT}, {@link #HANDLE_TEX_UI_KIT}, which {@link #registerTexture}
+     * cleanly replaces and closes when the runtime re-uploads them). Closes
+     * {@link #HANDLE_TEX_UI_SPRITE} and {@link #HANDLE_TEX_UI_ITEM}, resets the item-icon baker,
+     * and drops {@code BONES_UBO} (lazily recreated as identity matrices) so outgoing pack sprites,
+     * icons, and bone transforms never leak into the next pack.
+     */
+    public void resetUserResources() {
+        discardStreams(pendingStreams);
+        discardStreams(pendingUiStreams);
+        discardResources();
+        for (CompiledRenderPipeline p : pipelines.values()) p.close();
+        pipelines.clear();
+        GpuTextureView keepFontView = views.remove(HANDLE_TEX_UI_FONT);
+        GpuTexture keepFontTex = textures.remove(HANDLE_TEX_UI_FONT);
+        GpuTextureView keepKitView = views.remove(HANDLE_TEX_UI_KIT);
+        GpuTexture keepKitTex = textures.remove(HANDLE_TEX_UI_KIT);
+        for (GpuTextureView v : views.values()) v.close();
+        views.clear();
+        for (GpuTexture t : textures.values()) t.close();
+        textures.clear();
+        restorePreservedTexture(HANDLE_TEX_UI_FONT, keepFontTex, keepFontView);
+        restorePreservedTexture(HANDLE_TEX_UI_KIT, keepKitTex, keepKitView);
+        // Run after closing HANDLE_TEX_UI_ITEM so iconBaker drops its closed atlas reference.
+        iconBaker.reset();
+        for (GpuSampler s : samplers.values()) s.close();
+        samplers.clear();
+        for (GpuBuffer b : buffers.values()) b.close();
+        buffers.clear();
+        if (bonesUbo != null) {
+            bonesUbo.close();
+            bonesUbo = null;
+        }
+        // Keep lightsSlotNonZero intact so the next 3D frame zeroes stale GPU LIGHTS_UBO headers.
+        modLightsCount = 0;
+        sawLightsWriteThisFrame = false;
+        cameraOffset = CameraOffset.NEUTRAL;
+    }
+
+    private void restorePreservedTexture(long handle, GpuTexture tex, GpuTextureView view) {
+        if (tex != null && view != null && !tex.isClosed() && !view.isClosed()) {
+            textures.put(handle, tex);
+            views.put(handle, view);
+        } else {
+            if (view != null && !view.isClosed()) view.close();
+            if (tex != null && !tex.isClosed()) tex.close();
+        }
+    }
+
     @Override
     public void close() {
         discardStreams(pendingStreams);
         discardStreams(pendingUiStreams);
-        MemorySegment remRec;
-        while ((remRec = pendingResources.poll()) != null) markArenaConsumed(remRec);
+        discardResources();
         pendingScreenshots.clear();
         iconBaker.close();
         mainColorView = null;

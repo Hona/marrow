@@ -828,3 +828,124 @@ test "a wire generation is never zero once the 64 bit counter passes 2^32" {
     let view: PortEndpointView = PortEndpointView { generation: 0x1_0000_0000u64, ..pbt_expect_view(bus, key) }
     assert PortEndpointView.to_slot_desc(view, 0u16).generation == 1u32
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pbt_sum_amounts_zero_alloc(bus: PortBus) -> (u64, u64, i64) {
+    let n: u64 = PortBus.len(bus)
+    let c: u64 = PortBus.cap(bus)
+    let g: u64 = PortBus.generation(bus)
+    if c < n {
+        return (0u64, 0u64, -1i64)
+    }
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        if PortBus.get_at(bus, i) is .Some(v) {
+            total += v.amount
+        } else {
+            return (0u64, 0u64, -2i64)
+        }
+        i += 1u64
+    }
+    if PortBus.get_at(bus, n) is .Some(_) {
+        return (0u64, 0u64, -3i64)
+    }
+    (n, g, total)
+}
+
+test "PortBus get_at, cap, and monotonic generation track every mutation with zero allocs" {
+    let bus: PortBus = PortBus.with_capacity(8u64)
+    assert PortBus.len(bus) == 0u64
+    assert PortBus.cap(bus) == 8u64
+    assert PortBus.generation(bus) == 0u64
+    assert PortBus.get_at(bus, 0u64) is .None
+
+    // Clearing an already-empty bus with no dirty state is a no-op.
+    PortBus.clear(mut bus)
+    assert PortBus.generation(bus) == 0u64
+
+    let k0: PortEndpointKey = PortEndpointKey.new(0i32, 1i32, 64i32, 0i32, FACE_EAST, PortDomain.Energy)
+    let k1: PortEndpointKey = PortEndpointKey.new(0i32, 2i32, 64i32, 0i32, FACE_WEST, PortDomain.Energy)
+    let k2: PortEndpointKey = PortEndpointKey.new(-1i32, 3i32, 64i32, 0i32, FACE_NONE, PortDomain.Item)
+
+    // Register bumps generation; failed register does not.
+    assert PortBus.register_port(mut bus, k0, 1u16, PortAccess.Both, PBT_RES_FE, 0u32, 100i64, 1000i64, PORT_SLOT_FILTERED)
+    let g1: u64 = PortBus.generation(bus)
+    assert g1 > 0u64
+    assert !PortBus.register_port(mut bus, k0, 2u16, PortAccess.Both, 0u64, 0u32, 0i64, 1000i64, 0u32)
+    assert PortBus.generation(bus) == g1
+
+    // In-place sync_state (register_port by same owner) bumps generation.
+    assert PortBus.register_port(mut bus, k0, 1u16, PortAccess.Both, PBT_RES_FE, 0u32, 200i64, 1000i64, PORT_SLOT_FILTERED)
+    let g2: u64 = PortBus.generation(bus)
+    assert g2 > g1
+
+    // Internal dirty/handover flags never leak through get_at.
+    PortBus.begin_handover(mut bus, 1u16)
+    let v0: PortEndpointView = PortBus.get_at(bus, 0u64).get()?
+    assert v0.key == k0 && v0.amount == 200i64 && v0.flags == PORT_SLOT_FILTERED
+    assert PortBus.declare_port(mut bus, k0, 1u16, PortAccess.Both, 1000i64)
+    let g3: u64 = PortBus.generation(bus)
+    assert g3 > g2
+    assert PortBus.end_handover(mut bus, 1u16) == 0u64
+    assert PortBus.generation(bus) == g3
+
+    assert PortBus.register_port(mut bus, k1, 2u16, PortAccess.Both, 0u64, 0u32, 0i64, 500i64, 0u32)
+    assert PortBus.register_port(mut bus, k2, 3u16, PortAccess.Both, 42u64, 0u32, 10i64, 64i64, 0u32)
+    let g4: u64 = PortBus.generation(bus)
+    assert g4 > g3
+
+    // Simulated insert/extract do not bump generation; committed ones do.
+    assert PortBus.insert(mut bus, k0, PBT_RES_FE, 0u32, 50i64, true) == 50i64
+    assert PortBus.extract(mut bus, k0, PBT_RES_FE, 0u32, 50i64, true) == 50i64
+    assert PortBus.generation(bus) == g4
+
+    assert PortBus.insert(mut bus, k0, PBT_RES_FE, 0u32, 50i64, false) == 50i64
+    let g5: u64 = PortBus.generation(bus)
+    assert g5 > g4
+
+    assert PortBus.extract(mut bus, k0, PBT_RES_FE, 0u32, 25i64, false) == 25i64
+    let g6: u64 = PortBus.generation(bus)
+    assert g6 > g5
+
+    assert PortBus.transfer(mut bus, k0, k1, PBT_RES_FE, 0u32, 75i64) == 75i64
+    let g7: u64 = PortBus.generation(bus)
+    assert g7 > g6
+
+    let snap: (u64, u64, i64) = pbt_sum_amounts_zero_alloc(bus)
+    assert snap.0 == 3u64 && snap.1 == g7 && snap.2 == 235i64
+
+    // Unregister absent is a no-op; unregister live bumps generation and compacts dense range.
+    let missing: PortEndpointKey = PortEndpointKey.new(0i32, 99i32, 64i32, 0i32, FACE_UP, PortDomain.Item)
+    assert !PortBus.unregister_port(mut bus, missing)
+    assert PortBus.generation(bus) == g7
+    assert PortBus.unregister_port(mut bus, k0)
+    let g8: u64 = PortBus.generation(bus)
+    assert g8 > g7
+    assert PortBus.len(bus) == 2u64
+    assert PortBus.get_at(bus, 2u64) is .None
+    let a0: PortEndpointView = PortBus.get_at(bus, 0u64).get()?
+    let a1: PortEndpointView = PortBus.get_at(bus, 1u64).get()?
+    assert (a0.key == k1 && a1.key == k2) || (a0.key == k2 && a1.key == k1)
+
+    // clear_dimension and clear both bump generation when removing entries.
+    assert PortBus.clear_dimension(mut bus, 99i32) == 0u64
+    assert PortBus.generation(bus) == g8
+    assert PortBus.clear_dimension(mut bus, -1i32) == 1u64
+    let g9: u64 = PortBus.generation(bus)
+    assert g9 > g8
+
+    // end_handover eviction and unregister_mod also bump generation.
+    assert PortBus.register_port(mut bus, k2, 3u16, PortAccess.Both, 42u64, 0u32, 5i64, 64i64, 0u32)
+    let g10: u64 = PortBus.generation(bus)
+    assert PortBus.unregister_mod(mut bus, 3u16) == 1u64
+    let g11: u64 = PortBus.generation(bus)
+    assert g11 > g10
+
+    PortBus.clear(mut bus)
+    let g12: u64 = PortBus.generation(bus)
+    assert g12 > g11
+    assert PortBus.len(bus) == 0u64
+    assert PortBus.get_at(bus, 0u64) is .None
+    assert pb_check_invariants(bus)
+}

@@ -573,6 +573,32 @@ pub fn PortBus.len(bus: PortBus) -> u64 {
     bus.count
 }
 
+/// Returns the allocated endpoint slot capacity of `bus` before its next growth.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.cap(bus: PortBus) -> u64 {
+    bus.endpoints.len()
+}
+
+/// Returns the monotonic global mutation generation of `bus` (`0` before the first
+/// committed change, then strictly non-zero across register, update, unregister,
+/// insert, extract, transfer, and non-empty clear operations).
+@budget(max_heap_allocs: 0)
+pub fn PortBus.generation(bus: PortBus) -> u64 {
+    bus.next_gen
+}
+
+/// Returns a read-only `PortEndpointView` for the active endpoint at dense slot
+/// index `idx` (`0..PortBus.len(bus)`), or `.None` when `idx` is out of range.
+///
+/// Dense indices may shift when endpoints are removed (swap-remove).
+@budget(max_heap_allocs: 0)
+pub fn PortBus.get_at(bus: PortBus, idx: u64) -> Option<PortEndpointView> {
+    if idx >= bus.count {
+        return .None
+    }
+    .Some(pb_record_to_view(bus.endpoints[idx]))
+}
+
 /// Returns the number of queued dirty endpoint entries currently pending in `bus`.
 @budget(max_heap_allocs: 0)
 pub fn PortBus.dirty_len(bus: PortBus) -> u64 {
@@ -838,6 +864,7 @@ priv fn pb_remove_dense(mut bus: PortBus, du: u64) {
         }
     }
     bus.endpoints[last_u] = pb_empty_record()
+    bus.next_gen = pb_next_gen(bus.next_gen)
     pb_mark_dirty_removed(mut bus, victim.key, was_dirty)
 }
 
@@ -1316,9 +1343,11 @@ pub fn PortBus.clear_dimension(mut bus: PortBus, dim: i32) -> u64 {
 }
 
 /// Removes all registered endpoints and resets dirty-queue state while preserving
-/// allocated backing storage.
+/// allocated backing storage. Advances `PortBus.generation` when any endpoint or
+/// pending dirty state was cleared.
 @budget(max_heap_allocs: 0)
 pub fn PortBus.clear(mut bus: PortBus) {
+    let had_state: bool = bus.count > 0u64 || bus.dirty_len > 0u64 || bus.dirty_overflowed
     let i: u64 = 0u64
     while i < bus.index.len() {
         bus.index[i] = pb_empty_index_slot()
@@ -1338,6 +1367,9 @@ pub fn PortBus.clear(mut bus: PortBus) {
     bus.dirty_head = 0u64
     bus.dirty_len = 0u64
     bus.dirty_overflowed = false
+    if had_state {
+        bus.next_gen = pb_next_gen(bus.next_gen)
+    }
 }
 
 /// Internal invariant checker used by unit and property tests.
