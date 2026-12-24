@@ -3162,7 +3162,7 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             if !world_mirror.player_exists(b_sl33[0u64].world_mirror.players, eid) {
                 return false
             }
-            if !rtw_push_close_screen_cmd(b_sl33[0u64], player_id) {
+            if !rtw_push_close_screen_cmd(b_sl33[0u64], player_id, 0u16) {
                 return false
             }
             b_sl33[0u64].active_screen_id = 0u32
@@ -3174,7 +3174,7 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         }
         let prev: Option<(u16, i32, i32, i32, i32)> = b_sl33[0u64].sim.players[idx].open_screen
         if prev is .Some((screen_id, dim, x, y, z)) {
-            if !rtw_push_close_screen_cmd(b_sl33[0u64], player_id) {
+            if !rtw_push_close_screen_cmd(b_sl33[0u64], player_id, 0u16) {
                 return false
             }
             b_sl33[0u64].sim.players[idx].open_screen = .None
@@ -3352,14 +3352,20 @@ pub fn rtw_port_query_neighbor(
     rtw_port_view_from_mirror(v)
 }
 
-priv fn rtw_push_close_screen_cmd(b: HostBridge, player_id: u32) -> bool needs { sys.SysC } {
+/// `CMD_OPEN_SCREEN` flag: also close the container screen the game itself has open.
+priv const RT_SCREEN_CMD_CLOSE_CONTAINER: u16 = 2u16
+/// `HF_MC_SCREEN_OPEN` bits set by the host beside bit 0 (any screen).
+priv const RT_MC_SCREEN_CONTAINER: u32 = 2u32
+priv const RT_MC_SCREEN_MARROW: u32 = 4u32
+
+priv fn rtw_push_close_screen_cmd(b: HostBridge, player_id: u32, flags: u16) -> bool needs { sys.SysC } {
     if !rt_bridge_has_cmd_ring(b) {
         return true
     }
     let payload: [u8; 16] = [0u8; 16]
     wire.put_u16_le(mut payload, 0u64, player_id.to_u16())
     wire.put_u16_le(mut payload, 2u64, 0u16)
-    rt_bridge_cmd_push(b, wire.CMD_OPEN_SCREEN, 0u16, payload)
+    rt_bridge_cmd_push(b, wire.CMD_OPEN_SCREEN, flags, payload)
 }
 
 /// Closes the active local GUI screen on `b`, emitting `wire.CMD_OPEN_SCREEN` (`flags = 0`,
@@ -3367,16 +3373,47 @@ priv fn rtw_push_close_screen_cmd(b: HostBridge, player_id: u32) -> bool needs {
 /// without modifying screen state or cursor flags; otherwise clears `screen_open`,
 /// `active_screen_id`, and simulation GUI fields and re-grabs the cursor.
 pub fn rtw_close_screen(mut b: HostBridge) -> bool needs { sys.SysC } {
-    if !rtw_push_close_screen_cmd(b, 0u32) {
+    if !rtw_push_close_screen_cmd(b, 0u32, 0u16) {
         return false
     }
+    rtw_forget_screen(mut b)
+    true
+}
+
+/// `Ui.close_local_screen`: closes a Marrow screen as `rtw_close_screen` does, and asks the host to
+/// close a vanilla container screen. Returns `false`, changing nothing, when neither is open or the
+/// command ring rejects the command.
+pub fn rtw_close_local_screen(mut b: HostBridge) -> bool needs { sys.SysC } {
+    let shown: u32 = if b.frame_addr != 0u64 {
+        raw_read_u32(b.frame_addr + wire.HF_MC_SCREEN_OPEN)
+    } else {
+        0u32
+    }
+    let container: bool = (shown & RT_MC_SCREEN_CONTAINER) != 0u32
+    let own: bool = b.active_screen_id != 0u32 || b.sim.gui_screen_open || (shown & RT_MC_SCREEN_MARROW) != 0u32
+    if !container && !own {
+        return false
+    }
+    let flags: u16 = if container { RT_SCREEN_CMD_CLOSE_CONTAINER } else { 0u16 }
+    if !rtw_push_close_screen_cmd(b, 0u32, flags) {
+        return false
+    }
+    if own {
+        rtw_forget_screen(mut b)
+    } else {
+        // The game takes the cursor back itself when its own screen closes.
+        rt_menu_close_local(mut b)
+    }
+    true
+}
+
+priv fn rtw_forget_screen(mut b: HostBridge) {
     b.active_screen_id = 0u32
     b.screen_open = false
     b.sim.gui_screen_open = false
     b.sim.gui_screen_id = 0u32
     rt_menu_close_local(mut b)
     b.out_flags = (b.out_flags & (~wire.OUT_UNGRAB_CURSOR)) | wire.OUT_GRAB_CURSOR
-    true
 }
 
 /// Copies compiled `.clot` section `section_id` (`10..=13`) from mounted `.clot` slots into `out`,
@@ -4505,7 +4542,7 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         if player_id == marrow.LOCAL_PLAYER_ID {
             rtw_close_screen(mut b_sl75[0u64])
         } else {
-            rtw_push_close_screen_cmd(b_sl75[0u64], player_id)
+            rtw_push_close_screen_cmd(b_sl75[0u64], player_id, 0u16)
         }
     }
     fn set_damage_out(amount: f32) {

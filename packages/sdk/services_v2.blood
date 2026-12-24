@@ -667,7 +667,11 @@ pub shareable service Ui {
     /// Returns `false` for a line `chat_sendable` rejects or when `CHAT_MAX_PENDING` lines are waiting. `true` means
     /// queued: the line is dropped with a diagnostic if the client has no server connection by then.
     fn send_chat(_text: str) -> bool
-    /// Closes the local client's currently open Marrow or vanilla GUI screen and restores cursor grab.
+    /// Closes the Marrow screen the local client has open, or its vanilla container screen (inventory,
+    /// chest, furnace, villager, lectern and the like) as the Escape key does, so that the server is told.
+    /// Other vanilla screens (pause, chat, death, sleeping, sign or book editing) are left alone: this never
+    /// respawns, leaves a bed or disconnects. Returns `true` when such a screen was open and the close was
+    /// queued; the game closes it on the next client tick. `MenuWrite` actions still queued are dropped.
     /// Use `WorldWrite.close_screen(player_id)` from `.Server` hooks to close a specific player's screen.
     fn close_local_screen() -> bool
     /// Returns metadata for the local client's currently open container menu screen,
@@ -1141,7 +1145,8 @@ pub shareable service WorldWrite {
         amount: i64,
     ) -> bool
     /// Closes the active Marrow UI screen for the local client, clearing screen state,
-    /// re-grabbing the cursor, and emitting `wire.CMD_OPEN_SCREEN` with `flags = 0`.
+    /// re-grabbing the cursor, and emitting `wire.CMD_OPEN_SCREEN` with `flags = 0`. A vanilla screen
+    /// stays open; `Ui.close_local_screen` closes the local player's container screen.
     /// Returns `true` when accepted or `false` when the command ring rejected the command.
     fn close_screen(player_id: u32) -> bool
     /// Sets the outgoing damage override amount for the active `HOOK_COMBAT_DAMAGE` event (`HF_COMBAT_LOOT_OUT_AMT`).

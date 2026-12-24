@@ -950,6 +950,13 @@ public final class HostCoreIntegrationTest {
         MockBackend backend = new MockBackend();
         HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("screen"), HostAbi.MC_26_1_2, true, false, false);
         try {
+            check(HostCoreRuntime.closesContainerScreen(2), "a close with bit 1 closes the container screen");
+            check(!HostCoreRuntime.closesContainerScreen(0), "a plain close leaves vanilla screens");
+            check(!HostCoreRuntime.closesContainerScreen(3), "an open never closes a screen");
+            checkEq(0, HostCoreRuntime.screenOpenWord(false, false, false), "no screen");
+            checkEq(1, HostCoreRuntime.screenOpenWord(true, false, false), "pause, chat or death screen");
+            checkEq(3, HostCoreRuntime.screenOpenWord(true, true, false), "container screen");
+            checkEq(5, HostCoreRuntime.screenOpenWord(false, false, true), "Marrow screen");
             check(!rt.isActiveScreenOpen(), "initial activeScreenOpen false");
             checkEq(0, rt.activeScreenPlayer(), "initial activeScreenPlayer 0");
             checkEq(0, rt.activeScreenId(), "initial activeScreenId 0");

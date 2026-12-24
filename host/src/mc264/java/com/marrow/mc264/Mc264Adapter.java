@@ -46,6 +46,7 @@ import java.nio.charset.StandardCharsets;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.client.gui.screens.inventory.MenuAccess;
 import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonInfo;
@@ -285,6 +286,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int SDL_SCANCODE_LIMIT = 512;
 
     private volatile boolean marrowScreenOpen;
+    /** A mod asked to close the container screen; done on the next client tick, outside rendering. */
+    private volatile boolean closeContainerPending;
     private int lastFbWidth;
     private int lastFbHeight;
     private final String[] cachedActionKeyNames = new String[HostAbi.ACTION_COUNT];
@@ -439,7 +442,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     handleParticleBatchCommand(flags, payload, offset, length);
                     return true;
                 }
-                return opcode == HostAbi.CMD_OPEN_SCREEN;
+                if (opcode == HostAbi.CMD_OPEN_SCREEN) {
+                    if (HostCoreRuntime.closesContainerScreen(flags)) {
+                        closeContainerPending = true;
+                    }
+                    return true;
+                }
+                return false;
             }
         });
         runtime.setServerCommandListener(this);
@@ -530,7 +539,21 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private void syncScreenOpenFlag(Minecraft mc) {
         OffHeapRegion frame = runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
-            frame.putInt(HostAbi.HF_MC_SCREEN_OPEN, isScreenOpen(mc) ? 1 : 0);
+            Screen screen = mc != null && mc.gui != null ? mc.gui.screen() : null;
+            frame.putInt(HostAbi.HF_MC_SCREEN_OPEN,
+                HostCoreRuntime.screenOpenWord(screen != null, screen instanceof MenuAccess<?>, marrowScreenOpen));
+        }
+    }
+
+    /** Closes an open container screen as Escape does: `onClose` tells the server. */
+    private void closeContainerScreen(Minecraft mc) {
+        if (!closeContainerPending) {
+            return;
+        }
+        closeContainerPending = false;
+        Screen screen = mc.gui != null ? mc.gui.screen() : null;
+        if (mc.player != null && screen instanceof MenuAccess<?>) {
+            screen.onClose();
         }
     }
 
@@ -3080,6 +3103,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.leaveRemoteServer();
             }
         }
+        ad.closeContainerScreen(mc);
         ad.syncScreenOpenFlag(mc);
         ad.syncMenuMirror(mc);
         ad.audio.syncBeforeTick(mc);

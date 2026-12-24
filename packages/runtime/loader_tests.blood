@@ -7328,6 +7328,110 @@ test "rtw_open_screen_updates_active_screen_and_fails_closed_on_ring_full" {
     }
 }
 
+test "close_local_screen closes only a container or Marrow screen and says whether it did" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let tiny_cc: u64 = lt_alloc_ring(16u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(tiny_cc)
+
+        let nb: HostBridge = HostBridge.new()
+        nb.is_headless_sim = false
+        nb.frame_addr = f_addr
+        nb.ring_routes.is_dual = true
+        nb.ring_routes.client_cmd = cc
+        rt_slot_put<HostBridge>(bh, move nb)
+        defer {
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+
+        let slot: u32 = BUILTIN_MOD_COUNT
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_WORLD_WRITE
+        RtC.mrt_slot_caps_set(slot, caps, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64,
+            host_ctx: 0u64,
+            mod_slot: slot,
+            granted_caps: caps,
+        }
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let buf: [u8; 32] = [0u8; 32]
+
+        // Nothing open, then a vanilla screen that is no container (pause, chat, death, sleeping).
+        let others: [u32; 2] = [0u32, 1u32]
+        let i: u64 = 0u64
+        while i < 2u64 {
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, others[i])
+            provide { LiveMrtInvoker(seen) } {
+                provide { marrow.BmodUiLayer(vctx) } {
+                    assert !marrow.Ui.close_local_screen()
+                }
+            }
+            assert dual_ring_cmd_pop(cc, mut buf).is_none()
+            i += 1u64
+        }
+
+        // A container screen: asked to close, and the cursor is left to the game.
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 3u32)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodUiLayer(vctx) } {
+                assert marrow.Ui.close_local_screen()
+            }
+        }
+        let .Some((op1, fl1, _len1)) = dual_ring_cmd_pop(cc, mut buf) else { assert false; return }
+        assert op1 == wire.CMD_OPEN_SCREEN && fl1 == 2u16
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert (b1.out_flags & wire.OUT_GRAB_CURSOR) == 0u32
+
+        // A full ring: nothing was queued, so the answer is false.
+        b1.ring_routes.client_cmd = tiny_cc
+        rt_slot_put<HostBridge>(bh, move b1)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodUiLayer(vctx) } {
+                assert !marrow.Ui.close_local_screen()
+            }
+        }
+
+        // A Marrow screen closes as before.
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        b2.ring_routes.client_cmd = cc
+        b2.active_screen_id = 42u32
+        b2.screen_open = true
+        b2.out_flags = wire.OUT_UNGRAB_CURSOR
+        rt_slot_put<HostBridge>(bh, move b2)
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 5u32)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodUiLayer(vctx) } {
+                assert marrow.Ui.close_local_screen()
+            }
+        }
+        let .Some((op2, fl2, _len2)) = dual_ring_cmd_pop(cc, mut buf) else { assert false; return }
+        assert op2 == wire.CMD_OPEN_SCREEN && fl2 == 0u16
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert !b3.screen_open && b3.active_screen_id == 0u32
+        assert (b3.out_flags & wire.OUT_GRAB_CURSOR) != 0u32
+        rt_slot_put<HostBridge>(bh, move b3)
+
+        // WorldWrite.close_screen never asks for the container screen.
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 3u32)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodWorldWriteLayer(vctx) } {
+                assert marrow.WorldWrite.close_screen(0u32)
+            }
+        }
+        let .Some((op3, fl3, _len3)) = dual_ring_cmd_pop(cc, mut buf) else { assert false; return }
+        assert op3 == wire.CMD_OPEN_SCREEN && fl3 == 0u16
+    }
+}
+
 test "close_screen_preserves_state_on_rejected_command_ring" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
         ensure_slots()

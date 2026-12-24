@@ -414,6 +414,18 @@ public final class HostCoreRuntime {
 
     /** Flag bit on {@link HostAbi#CMD_OPEN_SCREEN} selecting open ({@code 1}) vs close ({@code 0}). */
     public static final int OPEN_SCREEN_FLAG_OPEN = 1 << 0;
+    /** Flag bit on a closing {@link HostAbi#CMD_OPEN_SCREEN}: also close the vanilla container screen. */
+    public static final int OPEN_SCREEN_FLAG_CLOSE_CONTAINER = 1 << 1;
+
+    /** Whether a {@link HostAbi#CMD_OPEN_SCREEN} with these flags asks to close the vanilla container screen. */
+    public static boolean closesContainerScreen(int flags) {
+        return (flags & (OPEN_SCREEN_FLAG_OPEN | OPEN_SCREEN_FLAG_CLOSE_CONTAINER)) == OPEN_SCREEN_FLAG_CLOSE_CONTAINER;
+    }
+
+    /** The {@link HostAbi#HF_MC_SCREEN_OPEN} word: bit 0 any screen, bit 1 vanilla container, bit 2 Marrow screen. */
+    public static int screenOpenWord(boolean vanillaScreen, boolean vanillaContainer, boolean marrowScreen) {
+        return (vanillaScreen || marrowScreen ? 1 : 0) | (vanillaContainer ? 2 : 0) | (marrowScreen ? 4 : 0);
+    }
 
     /** Flag bit on {@link HostAbi#CMD_PORT_MIRROR_SYNC} requesting removal when {@code slot_count == 0}. */
     public static final int PORT_SYNC_FLAG_REMOVE = 1 << 0;
