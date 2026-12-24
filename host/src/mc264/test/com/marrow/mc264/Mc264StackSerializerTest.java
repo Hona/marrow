@@ -9,6 +9,7 @@ import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.ItemDetailsCodec;
 import com.marrow.hostcore.JavaNbtMutf8;
+import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.PlayerInvSync;
 import com.marrow.hostcore.Xxh64;
@@ -173,6 +174,7 @@ public final class Mc264StackSerializerTest {
             testItemProperties(reloadableLookup);
             testItemDetailsGlint(worldLookup);
             testAdapterLifecycleMirrorDropsAndMaxStack();
+            testRefusedMountIsNotUnhandled();
             return checks;
         }
 
@@ -946,6 +948,74 @@ public final class Mc264StackSerializerTest {
             lodestone.set(DataComponents.LODESTONE_TRACKER, new LodestoneTracker(Optional.empty(), false));
             checkEq(ItemDetailsCodec.FLAG_GLINT | ItemDetailsCodec.FLAG_HAS_OTHER, detailFlags(lodestone),
                 "glint: lodestone compass");
+        }
+
+        /** A mount the host understood but refused says why, and is not called an unhandled command. */
+        private static void testRefusedMountIsNotUnhandled() throws Exception {
+            Path tmp = Files.createTempDirectory("marrow-mc264-mount-test-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                Mc264Adapter adapter = new Mc264Adapter(rt);
+                Class<?> unsafe = Class.forName("sun.misc.Unsafe");
+                java.lang.reflect.Field unsafeField = unsafe.getDeclaredField("theUnsafe");
+                unsafeField.setAccessible(true);
+                // A server without worlds: enough to look for entities and find none.
+                Object server = unsafe.getMethod("allocateInstance", Class.class)
+                    .invoke(unsafeField.get(null), net.minecraft.server.dedicated.DedicatedServer.class);
+                java.lang.reflect.Field levels = net.minecraft.server.MinecraftServer.class.getDeclaredField("levels");
+                levels.setAccessible(true);
+                levels.set(server, new LinkedHashMap<>());
+                java.lang.reflect.Field serverField = Mc264Adapter.class.getDeclaredField("server");
+                serverField.setAccessible(true);
+                serverField.set(adapter, server);
+                rt.setServerCommandListener(adapter);
+
+                byte[] missing = mountPayload(7L, 8L, 0);
+                byte[][] refusals = {
+                    missing,
+                    mountPayload(7L, 8L, -1),
+                    mountPayload(7L, 8L, McntDefs.MAX_ENTITY_SEATS),
+                    mountPayload(0L, 8L, 0),
+                    mountPayload(7L, 7L, 0),
+                };
+                for (byte[] refusal : refusals) {
+                    pushEntitySync(rt, refusal);
+                }
+                rt.drainServerCommands();
+                int refused = 0;
+                for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                    if ("ENTITY_MOUNT_FAIL".equals(e.code())) {
+                        refused++;
+                    }
+                }
+                checkEq(refusals.length, refused, "every refused mount says why");
+                check(!hasDiagCode(rt.diagnostics(), "CMD_SERVER_UNHANDLED"), "refused mount is not unhandled");
+
+                // A command the host cannot read is still reported.
+                pushEntitySync(rt, Arrays.copyOf(missing, 27));
+                rt.drainServerCommands();
+                check(hasDiagCode(rt.diagnostics(), "CMD_SERVER_UNHANDLED"), "cut off mount is unhandled");
+                serverField.set(adapter, null);
+            } finally {
+                rt.setServerCommandListener(null);
+                rt.shutdown();
+                deleteRecursive(tmp);
+            }
+        }
+
+        private static byte[] mountPayload(long rider, long vehicle, int seat) {
+            ByteBuffer b = ByteBuffer.allocate(28).order(ByteOrder.LITTLE_ENDIAN);
+            b.putShort(4, (short) 0x0100);  // SYNC_ENTITY_MOUNT
+            b.putLong(8, rider);
+            b.putLong(16, vehicle);
+            b.putInt(24, seat);
+            return b.array();
+        }
+
+        private static void pushEntitySync(HostCoreRuntime rt, byte[] payload) {
+            byte[] rec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_ENTITY_SYNC, 0, payload, 0, payload.length);
+            check(rt.rings().serverCmd.tryPush(rec, 0, rec.length), "push CMD_ENTITY_SYNC");
         }
 
         private static void testAdapterLifecycleMirrorDropsAndMaxStack() throws Exception {

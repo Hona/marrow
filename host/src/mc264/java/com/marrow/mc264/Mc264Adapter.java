@@ -2647,12 +2647,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     long riderBits = le64(payload, offset + 8);
                     long vehicleBits = le64(payload, offset + 16);
                     int seat = le32(payload, offset + 24);
+                    // A refused mount says why and is handled; `false` would report the opcode as unhandled.
                     if (seat < 0 || seat >= McntDefs.MAX_ENTITY_SEATS || riderBits == 0L || vehicleBits == 0L || riderBits == vehicleBits) {
                         runtime.diagnostics().warn("ENTITY_MOUNT_FAIL",
                             "Rejected entity_mount(rider=0x" + Long.toHexString(riderBits)
                                 + ", vehicle=0x" + Long.toHexString(vehicleBits)
                                 + ", seat=" + seat + "): invalid arguments");
-                        yield false;
+                        yield true;
                     }
                     Entity rider = resolveTargetEntity(srv, riderBits, (int) riderBits);
                     Entity vehicle = resolveTargetEntity(srv, vehicleBits, (int) vehicleBits);
@@ -2665,7 +2666,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                             "Rejected entity_mount(rider=0x" + Long.toHexString(riderBits)
                                 + ", vehicle=0x" + Long.toHexString(vehicleBits)
                                 + ", seat=" + seat + "): " + reason);
-                        yield false;
+                        yield true;
                     }
                     if (vehicle instanceof MarrowEntity me) {
                         boolean mounted = me.mountInSeat(rider, seat);
@@ -2678,7 +2679,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                                     + " saveable=" + me.isSaveable()
                                     + " (" + me.describeMountFailure(rider, seat) + ")");
                         }
-                        yield mounted;
+                        yield true;
                     }
                     boolean mounted = seat == 0 && rider.startRiding(vehicle, false, true);
                     if (!mounted) {
@@ -2688,7 +2689,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                                 + " seat=" + seat
                                 + " canSerialize=" + vehicle.getType().canSerialize());
                     }
-                    yield mounted;
+                    yield true;
                 }
                 if ((mask & SYNC_ENTITY_DISMOUNT) != 0) {
                     if (length < 16) {
