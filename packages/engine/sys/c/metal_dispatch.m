@@ -81,6 +81,10 @@ static uint64_t g_event_seq = 0;
 static uint64_t g_next_id = 1;
 static uint32_t g_pass_w = 0;
 static uint32_t g_pass_h = 0;
+static MTLScissorRect g_pass_area = { 0, 0, 0, 0 };
+static id<MTLLibrary> g_clear_lib = nil;
+static NSMutableDictionary<NSString *, id<MTLRenderPipelineState>> *g_clear_psos = nil;
+static id<MTLDepthStencilState> g_clear_dss[4] = { nil, nil, nil, nil };
 static MsysMtlPipeEntry *g_bound_pipe = nil;
 static id<MTLBuffer> g_bound_ibo = nil;
 static id<MTLRenderPipelineState> g_blit_pso = nil;
@@ -283,6 +287,10 @@ void msys_mtl_shutdown(void) {
         g_queue = nil;
         g_dev = nil;
         g_pass_w = g_pass_h = 0;
+    g_pass_area = (MTLScissorRect){ 0, 0, 0, 0 };
+    g_clear_psos = nil;
+    g_clear_lib = nil;
+    for (int i = 0; i < 4; i++) g_clear_dss[i] = nil;
     }
 }
 
@@ -847,6 +855,121 @@ int32_t msys_mtl_destroy_pipeline(uint64_t id) {
     return MSYS_MTL_OK;
 }
 
+// Metal's MTLLoadActionClear always clears the entire attachment texture, ignoring
+// Renderpearl's sub-rect RenderArea (used by GuiItemAtlas to clear a single item slot).
+// For sub-rect passes that request CLEAR, we load the attachment and draw a single
+// scissored fullscreen triangle inside the same render encoder.
+static void emit_subrect_clear(
+    id<MTLRenderCommandEncoder> enc,
+    const MTLPixelFormat *color_fmts,
+    const MsysMtlColorAtt *colors,
+    uint32_t color_count,
+    uint32_t color_clear_mask,
+    MTLPixelFormat depth_fmt,
+    int clear_depth,
+    double clear_depth_val,
+    int clear_stencil,
+    uint32_t clear_stencil_val
+) {
+    if (color_clear_mask == 0 && !clear_depth && !clear_stencil) return;
+    if (!g_clear_lib) {
+        static NSString *const kSrc =
+            @"#include <metal_stdlib>\n"
+            @"using namespace metal;\n"
+            @"struct ClearIn { float4 pos [[position]]; };\n"
+            @"struct ClearColor { float4 c[8]; };\n"
+            @"vertex ClearIn msys_clear_vs(uint vid [[vertex_id]], constant float &z [[buffer(0)]]) {\n"
+            @"    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
+            @"    return { float4(p, z, 1.0) };\n"
+            @"}\n"
+            @"fragment float4 msys_clear_fs1(constant ClearColor &u [[buffer(0)]]) { return u.c[0]; }\n"
+            @"struct ClearOut8 {\n"
+            @"    float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; float4 c2 [[color(2)]]; float4 c3 [[color(3)]];\n"
+            @"    float4 c4 [[color(4)]]; float4 c5 [[color(5)]]; float4 c6 [[color(6)]]; float4 c7 [[color(7)]];\n"
+            @"};\n"
+            @"fragment ClearOut8 msys_clear_fs8(constant ClearColor &u [[buffer(0)]]) {\n"
+            @"    return { u.c[0], u.c[1], u.c[2], u.c[3], u.c[4], u.c[5], u.c[6], u.c[7] };\n"
+            @"}\n";
+        NSError *err = nil;
+        g_clear_lib = [g_dev newLibraryWithSource:kSrc options:nil error:&err];
+        if (!g_clear_lib) return;
+        g_clear_psos = [NSMutableDictionary new];
+    }
+    NSMutableString *key = [NSMutableString stringWithFormat:@"%u:%u:%lu",
+        color_count, color_clear_mask, (unsigned long)depth_fmt];
+    for (uint32_t i = 0; i < color_count; i++) {
+        [key appendFormat:@":%lu", (unsigned long)color_fmts[i]];
+    }
+    id<MTLRenderPipelineState> pso = g_clear_psos[key];
+    if (!pso) {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [g_clear_lib newFunctionWithName:@"msys_clear_vs"];
+        if (color_clear_mask != 0) {
+            pd.fragmentFunction = [g_clear_lib newFunctionWithName:(color_count <= 1 ? @"msys_clear_fs1" : @"msys_clear_fs8")];
+        }
+        for (uint32_t i = 0; i < color_count; i++) {
+            pd.colorAttachments[i].pixelFormat = color_fmts[i];
+            pd.colorAttachments[i].writeMask = (color_clear_mask & (1u << i)) ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+        }
+        if (depth_fmt != MTLPixelFormatInvalid && depth_fmt != MTLPixelFormatStencil8) {
+            pd.depthAttachmentPixelFormat = depth_fmt;
+        }
+        if (depth_fmt == MTLPixelFormatDepth32Float_Stencil8 || depth_fmt == MTLPixelFormatStencil8) {
+            pd.stencilAttachmentPixelFormat = depth_fmt;
+        }
+        NSError *err = nil;
+        pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (!pso) return;
+        g_clear_psos[key] = pso;
+    }
+    int dss_idx = (clear_depth ? 1 : 0) | (clear_stencil ? 2 : 0);
+    if (!g_clear_dss[dss_idx]) {
+        MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+        dd.depthCompareFunction = MTLCompareFunctionAlways;
+        dd.depthWriteEnabled = clear_depth ? YES : NO;
+        if (clear_stencil) {
+            MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+            sd.stencilCompareFunction = MTLCompareFunctionAlways;
+            sd.stencilFailureOperation = MTLStencilOperationReplace;
+            sd.depthFailureOperation = MTLStencilOperationReplace;
+            sd.depthStencilPassOperation = MTLStencilOperationReplace;
+            sd.readMask = 0xFFu;
+            sd.writeMask = 0xFFu;
+            dd.frontFaceStencil = sd;
+            dd.backFaceStencil = sd;
+        }
+        g_clear_dss[dss_idx] = [g_dev newDepthStencilStateWithDescriptor:dd];
+    }
+    float zf = (float)clear_depth_val;
+    float rgba[32] = { 0 };
+    for (uint32_t i = 0; i < color_count && i < 8; i++) {
+        rgba[i * 4 + 0] = colors[i].clear_rgba[0];
+        rgba[i * 4 + 1] = colors[i].clear_rgba[1];
+        rgba[i * 4 + 2] = colors[i].clear_rgba[2];
+        rgba[i * 4 + 3] = colors[i].clear_rgba[3];
+    }
+    [enc setRenderPipelineState:pso];
+    [enc setDepthStencilState:g_clear_dss[dss_idx]];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setTriangleFillMode:MTLTriangleFillModeFill];
+    [enc setDepthBias:0.0f slopeScale:0.0f clamp:0.0f];
+    if (clear_stencil) [enc setStencilReferenceValue:(clear_stencil_val & 0xFFu)];
+    [enc setVertexBytes:&zf length:sizeof(zf) atIndex:0];
+    if (color_clear_mask != 0) {
+        [enc setFragmentBytes:rgba length:sizeof(rgba) atIndex:0];
+    }
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (dss_idx != 0) {
+        if (!g_clear_dss[0]) {
+            MTLDepthStencilDescriptor *nd = [MTLDepthStencilDescriptor new];
+            nd.depthCompareFunction = MTLCompareFunctionAlways;
+            nd.depthWriteEnabled = NO;
+            g_clear_dss[0] = [g_dev newDepthStencilStateWithDescriptor:nd];
+        }
+        [enc setDepthStencilState:g_clear_dss[0]];
+        if (clear_stencil) [enc setStencilReferenceValue:0];
+    }
+}
 int32_t msys_mtl_begin_render_pass(const MsysMtlRenderPassDesc *desc, const MsysMtlColorAtt *colors, uint32_t color_count) {
     @autoreleasepool {
         if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
@@ -856,10 +979,18 @@ int32_t msys_mtl_begin_render_pass(const MsysMtlRenderPassDesc *desc, const Msys
         if (color_count == 0 && desc->depth_view_id == 0) return MSYS_MTL_ERR_INVALID_ARG;
 
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        MTLPixelFormat color_fmts[MSYS_MTL_MAX_COLOR_ATTS] = { MTLPixelFormatInvalid };
+        MTLPixelFormat depth_fmt = MTLPixelFormatInvalid;
+        uint32_t att_w = 0, att_h = 0;
         for (uint32_t i = 0; i < color_count; i++) {
             MsysMtlTexEntry *ve = dict_get(g_views, colors[i].view_id);
             if (!ve) return MSYS_MTL_ERR_INVALID_HANDLE;
             if ((ve.usage & MSYS_MTL_TEX_RENDER_ATTACHMENT) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+            uint32_t tw = (uint32_t)ve.tex.width;
+            uint32_t th = (uint32_t)ve.tex.height;
+            if (att_w == 0 || tw < att_w) att_w = tw;
+            if (att_h == 0 || th < att_h) att_h = th;
+            color_fmts[i] = ve.tex.pixelFormat;
             int lok = 0, sok = 0;
             rpd.colorAttachments[i].texture = ve.tex;
             rpd.colorAttachments[i].loadAction = map_load(colors[i].load_op, &lok);
@@ -868,38 +999,86 @@ int32_t msys_mtl_begin_render_pass(const MsysMtlRenderPassDesc *desc, const Msys
             rpd.colorAttachments[i].clearColor = MTLClearColorMake(
                 colors[i].clear_rgba[0], colors[i].clear_rgba[1], colors[i].clear_rgba[2], colors[i].clear_rgba[3]);
         }
+        int has_depth = 0, has_stencil = 0;
         if (desc->depth_view_id != 0) {
             MsysMtlTexEntry *de = dict_get(g_views, desc->depth_view_id);
             if (!de) return MSYS_MTL_ERR_INVALID_HANDLE;
             if ((de.usage & MSYS_MTL_TEX_RENDER_ATTACHMENT) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+            uint32_t tw = (uint32_t)de.tex.width;
+            uint32_t th = (uint32_t)de.tex.height;
+            if (att_w == 0 || tw < att_w) att_w = tw;
+            if (att_h == 0 || th < att_h) att_h = th;
             int lok = 0, sok = 0;
             MTLLoadAction la = map_load(desc->depth_load_op, &lok);
             MTLStoreAction sa = map_store(desc->depth_store_op, &sok);
             if (!lok || !sok) return MSYS_MTL_ERR_INVALID_ARG;
-            MTLPixelFormat dpf = de.tex.pixelFormat;
-            if (dpf != MTLPixelFormatStencil8) {
+            depth_fmt = de.tex.pixelFormat;
+            if (depth_fmt != MTLPixelFormatStencil8) {
+                has_depth = 1;
                 rpd.depthAttachment.texture = de.tex;
                 rpd.depthAttachment.loadAction = la;
                 rpd.depthAttachment.storeAction = sa;
                 rpd.depthAttachment.clearDepth = desc->clear_depth;
             }
-            if (dpf == MTLPixelFormatDepth32Float_Stencil8 || dpf == MTLPixelFormatStencil8) {
+            if (depth_fmt == MTLPixelFormatDepth32Float_Stencil8 || depth_fmt == MTLPixelFormatStencil8) {
+                has_stencil = 1;
                 rpd.stencilAttachment.texture = de.tex;
                 rpd.stencilAttachment.loadAction = la;
                 rpd.stencilAttachment.storeAction = sa;
                 rpd.stencilAttachment.clearStencil = desc->clear_stencil & 0xFFu;
             }
         }
+        NSUInteger ax = desc->x > att_w ? att_w : (NSUInteger)desc->x;
+        NSUInteger ay = desc->y > att_h ? att_h : (NSUInteger)desc->y;
+        NSUInteger aw = (desc->width > att_w - ax) ? (att_w - ax) : (NSUInteger)desc->width;
+        NSUInteger ah = (desc->height > att_h - ay) ? (att_h - ay) : (NSUInteger)desc->height;
+        int is_subrect = (ax != 0 || ay != 0 || aw != att_w || ah != att_h);
+        uint32_t color_clear_mask = 0;
+        int sub_clear_depth = 0, sub_clear_stencil = 0;
+        if (is_subrect) {
+            for (uint32_t i = 0; i < color_count; i++) {
+                if (rpd.colorAttachments[i].loadAction == MTLLoadActionClear) {
+                    rpd.colorAttachments[i].loadAction = MTLLoadActionLoad;
+                    color_clear_mask |= (1u << i);
+                } else if (rpd.colorAttachments[i].loadAction == MTLLoadActionDontCare) {
+                    rpd.colorAttachments[i].loadAction = MTLLoadActionLoad;
+                }
+            }
+            if (has_depth) {
+                if (rpd.depthAttachment.loadAction == MTLLoadActionClear) {
+                    rpd.depthAttachment.loadAction = MTLLoadActionLoad;
+                    sub_clear_depth = 1;
+                } else if (rpd.depthAttachment.loadAction == MTLLoadActionDontCare) {
+                    rpd.depthAttachment.loadAction = MTLLoadActionLoad;
+                }
+            }
+            if (has_stencil) {
+                if (rpd.stencilAttachment.loadAction == MTLLoadActionClear) {
+                    rpd.stencilAttachment.loadAction = MTLLoadActionLoad;
+                    sub_clear_stencil = 1;
+                } else if (rpd.stencilAttachment.loadAction == MTLLoadActionDontCare) {
+                    rpd.stencilAttachment.loadAction = MTLLoadActionLoad;
+                }
+            }
+        }
         id<MTLCommandBuffer> cb = ensure_cmd();
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
         if (!enc) return MSYS_MTL_ERR_OUT_OF_MEMORY;
         g_enc = enc;
-        g_pass_w = desc->width;
-        g_pass_h = desc->height;
+        g_pass_w = att_w;
+        g_pass_h = att_h;
+        g_pass_area = (MTLScissorRect){ ax, ay, aw, ah };
         g_bound_pipe = nil;
         g_bound_ibo = nil;
-        MTLViewport vp = { (double)desc->x, (double)desc->y, (double)desc->width, (double)desc->height, 0.0, 1.0 };
+        // Match Renderpearl (VulkanRenderPass): default viewport covers the full attachment,
+        // while RenderArea constrains the initial scissor (and sub-rect clears).
+        MTLViewport vp = { 0.0, 0.0, (double)att_w, (double)att_h, 0.0, 1.0 };
         [enc setViewport:vp];
+        [enc setScissorRect:g_pass_area];
+        if (is_subrect && (color_clear_mask != 0 || sub_clear_depth || sub_clear_stencil)) {
+            emit_subrect_clear(enc, color_fmts, colors, color_count, color_clear_mask,
+                depth_fmt, sub_clear_depth, desc->clear_depth, sub_clear_stencil, desc->clear_stencil);
+        }
         return MSYS_MTL_OK;
     }
 }
@@ -1023,13 +1202,17 @@ int32_t msys_mtl_set_viewport(int32_t x, int32_t y, uint32_t w, uint32_t h) {
 int32_t msys_mtl_enable_scissor(int32_t x, int32_t y, uint32_t w, uint32_t h) {
     if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
     if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
-    NSUInteger sx = x < 0 ? 0 : (NSUInteger)x;
-    NSUInteger sy = y < 0 ? 0 : (NSUInteger)y;
-    if (sx > g_pass_w) sx = g_pass_w;
-    if (sy > g_pass_h) sy = g_pass_h;
-    NSUInteger sw = (sx + w > g_pass_w) ? (g_pass_w - sx) : w;
-    NSUInteger sh = (sy + h > g_pass_h) ? (g_pass_h - sy) : h;
-    MTLScissorRect sr = { sx, sy, sw, sh };
+    int64_t x0 = (int64_t)x, y0 = (int64_t)y;
+    int64_t x1 = x0 + (int64_t)w, y1 = y0 + (int64_t)h;
+    int64_t ax0 = (int64_t)g_pass_area.x, ay0 = (int64_t)g_pass_area.y;
+    int64_t ax1 = ax0 + (int64_t)g_pass_area.width, ay1 = ay0 + (int64_t)g_pass_area.height;
+    if (x0 < ax0) x0 = ax0;
+    if (y0 < ay0) y0 = ay0;
+    if (x1 > ax1) x1 = ax1;
+    if (y1 > ay1) y1 = ay1;
+    if (x1 < x0) x1 = x0;
+    if (y1 < y0) y1 = y0;
+    MTLScissorRect sr = { (NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0) };
     [g_enc setScissorRect:sr];
     return MSYS_MTL_OK;
 }
@@ -1037,8 +1220,7 @@ int32_t msys_mtl_enable_scissor(int32_t x, int32_t y, uint32_t w, uint32_t h) {
 int32_t msys_mtl_disable_scissor(void) {
     if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
     if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
-    MTLScissorRect sr = { 0, 0, g_pass_w, g_pass_h };
-    [g_enc setScissorRect:sr];
+    [g_enc setScissorRect:g_pass_area];
     return MSYS_MTL_OK;
 }
 

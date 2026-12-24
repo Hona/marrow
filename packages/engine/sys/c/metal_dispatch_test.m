@@ -168,6 +168,27 @@ int main(void) {
         #undef BEG_REC
     }
 
+    // 2b. Sub-rect RenderArea clear preserves pixels outside RenderArea and disableScissor stays clamped.
+    {
+        MsysMtlColorAtt sca = { view, 1, 0, { 0.0f, 1.0f, 0.0f, 1.0f } };
+        MsysMtlRenderPassDesc srpd = { 0, 0, 8, 16, 0, 2, 1, 1.0, 0 };
+        assert(msys_mtl_begin_render_pass(&srpd, &sca, 1) == MSYS_MTL_OK);
+        assert(msys_mtl_disable_scissor() == MSYS_MTL_OK);
+        assert(msys_mtl_end_render_pass() == MSYS_MTL_OK);
+        uint64_t f3 = 0;
+        assert(msys_mtl_create_fence(&f3) == MSYS_MTL_OK);
+        assert(msys_mtl_submit() == MSYS_MTL_OK);
+        sig = 0;
+        assert(msys_mtl_wait_fence(f3, 5000000000ULL, &sig) == MSYS_MTL_OK && sig == 1);
+        assert(msys_mtl_destroy_fence(f3) == MSYS_MTL_OK);
+        memset(px, 0, sizeof(px));
+        assert(msys_mtl_read_texture(tex, 0, 0, 0, 0, 16, 16, px, sizeof(px)) == MSYS_MTL_OK);
+        printf("[metal_test] subrect clear: left=(%u,%u,%u,%u) right=(%u,%u,%u,%u)\n",
+               left[0], left[1], left[2], left[3], right[0], right[1], right[2], right[3]);
+        assert(left[0] == 0 && left[1] == 255 && left[2] == 0 && left[3] == 255);
+        assert(right[0] == 255 && right[1] == 0 && right[2] == 0 && right[3] == 255);
+    }
+
     // 3. Clean teardown & zero-leak check.
     assert(msys_mtl_destroy_fence(f1) == MSYS_MTL_OK);
     assert(msys_mtl_destroy_fence(f0) == MSYS_MTL_OK);

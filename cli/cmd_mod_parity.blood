@@ -614,6 +614,8 @@ priv fn mp_valid_state_fields() -> Vec<str> {
     v.push("active_pack")
     v.push("dim")
     v.push("mod_count")
+    v.push("active_mods")
+    v.push("failed_mods")
     v.push("quarantined_count")
     v.push("trap_count")
     v.push("frame")

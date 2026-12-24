@@ -1016,17 +1016,15 @@ jobs:
           $actualJni = @($symbols | Where-Object { $_.StartsWith('Java_com_marrow_bridge_MarrowNative_') } | Sort-Object)
           $actualMarrow = @($symbols | Where-Object { $_.StartsWith('marrow_') } | Sort-Object)
 
-          $missingJni = @($expectedJni | Where-Object { $_ -notin $actualJni })
-          $extraJni = @($actualJni | Where-Object { $_ -notin $expectedJni })
           $missingMarrow = @($expectedMarrow | Where-Object { $_ -notin $actualMarrow })
           $extraMarrow = @($actualMarrow | Where-Object { $_ -notin $expectedMarrow })
 
-          Write-Host "Exported JNI symbols: $($actualJni.Count)/14"
+          Write-Host "Exported legacy JNI symbols: $($actualJni.Count) (expected 0; JDK 25 FFM only)"
           Write-Host "Exported marrow_* symbols: $($actualMarrow.Count)/10"
 
           $ok = $true
-          if ($missingJni.Count -gt 0 -or $extraJni.Count -gt 0 -or $actualJni.Count -ne 15) {
-            Write-Host "::error::JNI export mismatch (found $($actualJni.Count)/14). Missing: [$($missingJni -join ', ')] Extra: [$($extraJni -join ', ')]"
+          if ($actualJni.Count -ne 0) {
+            Write-Host "::error::Unexpected legacy JNI exports found ($($actualJni.Count)): [$($actualJni -join ', ')]"
             $ok = $false
           }
           if ($missingMarrow.Count -gt 0 -or $extraMarrow.Count -gt 0 -or $actualMarrow.Count -ne 10) {
@@ -1034,7 +1032,7 @@ jobs:
             $ok = $false
           }
           if (-not $ok) { exit 1 }
-          Write-Host "All 14 JNI + 10 marrow_* exported symbols verified."
+          Write-Host "Verified 0 legacy JNI exports and all 10 marrow_* FFM exports."
 
       - name: Run pure-Blood CLI harness self-tests
         if: steps.blood-cfg.outputs.available == 'true'
