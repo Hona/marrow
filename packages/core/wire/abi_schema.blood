@@ -762,11 +762,11 @@ pub fn canonical_hook_wired_mask() -> u64 {
     mask
 }
 
-/// Returns the live host wiring status for additive command opcodes (`36..=41`)
+/// Returns the live host wiring status for additive command opcodes (`36..=42`)
 /// kept outside `AbiSchema.cmds` to preserve `ABI_SCHEMA_HASH`.
 pub fn additive_cmd_host_status(opcode: u16) -> Option<HostStatus> {
     if opcode == CMD_SYNTH_MOUSE {
-        .Some(.SimOnly)
+        .Some(.Wired)
     } else if opcode == CMD_CHUNK_FORCE {
         .Some(.Wired)
     } else if opcode == CMD_MRHI_SUBMIT {
@@ -776,6 +776,8 @@ pub fn additive_cmd_host_status(opcode: u16) -> Option<HostStatus> {
     } else if opcode == CMD_INPUT_WRITE {
         .Some(.Wired)
     } else if opcode == CMD_ACT {
+        .Some(.Wired)
+    } else if opcode == CMD_SYNTH_KEY {
         .Some(.Wired)
     } else {
         .None
@@ -2059,7 +2061,7 @@ priv fn as_build_cmds() -> Vec<AbiCmdSpec> {
     as_push_c(mut c, 22u16, "CMD_GRANT_ADVANCEMENT", 24u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "24 B: player_entity_id:u64, adv_hash:u64, criterion_hash:u64.")
     as_push_c(mut c, 23u16, "CMD_ADD_STAT", 24u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "24 B: player_entity_id:u64, stat_hash:u64, delta:i64.")
     as_push_c(mut c, 24u16, "CMD_STORAGE_TRANSFER", 40u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "v2 header (40 B + UTF-8 item ID): dim:i32, x:i32, y:i32, z:i32, face:u8, mode_flags:u8, id_len:u16, meta_id:u32, delta:i64, player_entity_id:u64.")
-    as_push_c(mut c, 25u16, "CMD_SELECT_HOTBAR", 4u16, .Client, ABI_CAP_INPUT, .SimOnly, "4 B: slot:u32 (0..8).")
+    as_push_c(mut c, 25u16, "CMD_SELECT_HOTBAR", 4u16, .Client, ABI_CAP_INPUT, .Wired, "4 B: slot:u32 (0..8).")
     as_push_c(mut c, 26u16, "CMD_SET_PLAYER_SLOT", 28u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "v2 (28 B): slot_id:i32, amount:i32, item_hash:u64, player_entity_id:u64, meta_id:u32.")
     as_push_c(mut c, 27u16, "CMD_SET_CARRIED", 24u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "v2 (24 B): amount:i32, meta_id:u32, item_hash:u64, player_entity_id:u64.")
     as_push_c(mut c, 28u16, "CMD_CONSUME_HELD", 8u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "8 B: count:i32, hand:i32 (0 main, 1 offhand).")

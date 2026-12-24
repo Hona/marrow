@@ -659,6 +659,22 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     handleInputWriteCommand(payload, offset, length);
                     return true;
                 }
+                if (opcode == HostAbi.CMD_SYNTH_MOUSE) {
+                    if (runtime.isAgentEnabled()) {
+                        Mc264AgentDriver.enqueueMouse(runtime, payload, offset, length);
+                    }
+                    return true;
+                }
+                if (opcode == HostAbi.CMD_SYNTH_KEY) {
+                    if (runtime.isAgentEnabled()) {
+                        Mc264AgentDriver.enqueueKey(runtime, payload, offset, length);
+                    }
+                    return true;
+                }
+                if (opcode == HostAbi.CMD_SELECT_HOTBAR) {
+                    handleSelectHotbarCommand(payload, offset, length);
+                    return true;
+                }
                 if (ClientText.deliver(opcode, flags, payload, offset, length, clientText, runtime.diagnostics())) {
                     return true;
                 }
@@ -697,6 +713,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setServerCommandListener(null);
         runtime.setClientCommandListener(null);
         audio.shutdown();
+        if (!runtime.isDedicatedServer() && runtime.isAgentEnabled()) {
+            Mc264AgentDriver.reset(true);
+            runtime.inputNormalizer().setKeyModsMask(0);
+        }
         if (worldBridge != null) {
             worldBridge.close();
         }
@@ -935,6 +955,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return 0;
         }
         int mask = 0;
+        boolean synthKeys = runtime.isAgentEnabled() && runtime.isHeadless();
         MemorySegment keyState = null;
         boolean keyStateFetched = false;
         for (int i = 0; i < HostAbi.ACTION_COUNT; i++) {
@@ -947,12 +968,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (key.getType() == InputConstants.Type.KEYBOARD) {
                 int code = key.getValue();
                 if (code >= 0 && code < SDL_SCANCODE_LIMIT) {
-                    if (!keyStateFetched) {
-                        keyState = acquireSdlKeyboardState();
-                        keyStateFetched = true;
+                    if (synthKeys && Mc264AgentDriver.isSynthKeyDown(code)) {
+                        down = true;
+                    } else {
+                        if (!keyStateFetched) {
+                            keyState = acquireSdlKeyboardState();
+                            keyStateFetched = true;
+                        }
+                        down = keyState != null && code < sdlKeyStateLen
+                            && keyState.get(ValueLayout.JAVA_BYTE, code) != 0;
                     }
-                    down = keyState != null && code < sdlKeyStateLen
-                        && keyState.get(ValueLayout.JAVA_BYTE, code) != 0;
                 }
             } else if (key.getType() == InputConstants.Type.MOUSE) {
                 int btn = key.getValue();
@@ -3705,17 +3730,27 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             runtime.diagnostics().warn("CMD_CLIPBOARD_BAD_OP", "CMD_CLIPBOARD unsupported op=" + op);
             return;
         }
-        Minecraft mc = this.client;
-        Screen screen = (mc != null && mc.gui != null) ? mc.gui.screen() : null;
-        if (screen == null) {
+        if (!runtime.isAgentEnabled()) {
             return;
         }
         String text = new String(payload, offset + CMD_CLIPBOARD_HEADER_BYTES, length - CMD_CLIPBOARD_HEADER_BYTES, StandardCharsets.UTF_8);
-        int i = 0;
-        while (i < text.length()) {
-            int cp = text.codePointAt(i);
-            screen.charTyped(new CharacterEvent(cp));
-            i += Character.charCount(cp);
+        Mc264AgentDriver.enqueueTypeText(runtime, text);
+    }
+
+    /** Handles {@code CMD_SELECT_HOTBAR} (4 B {@code slot: u32} in {@code 0..8}). */
+    private void handleSelectHotbarCommand(byte[] payload, int offset, int length) {
+        if (payload == null || length < 4 || offset < 0 || offset > payload.length - length) {
+            runtime.diagnostics().warn("CMD_SELECT_HOTBAR_BAD", "Dropped malformed CMD_SELECT_HOTBAR len=" + length);
+            return;
+        }
+        int slot = le32(payload, offset);
+        if (slot < 0 || slot > 8) {
+            runtime.diagnostics().warn("CMD_SELECT_HOTBAR_BAD", "Dropped out-of-range CMD_SELECT_HOTBAR slot=" + slot);
+            return;
+        }
+        Minecraft mc = this.client;
+        if (mc != null && mc.player != null) {
+            asPlayer(mc.player).getInventory().setSelectedSlot(slot);
         }
     }
 
@@ -4340,6 +4375,42 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         verifyHeadlessWindowing();
     }
 
+    /** Head-veto for {@code Window.isFocused()} when {@code headless && agentEnabled}. */
+    public static boolean shouldSimulateWindowFocused() {
+        Mc264Adapter ad = active;
+        if (ad == null || !ad.runtime.isAgentEnabled() || !ad.runtime.isHeadless()) {
+            return false;
+        }
+        return Mc264AgentDriver.isSimFocused();
+    }
+
+    /** Head-veto for {@code InputConstants.isKeyDown(int)} when {@code headless && agentEnabled}. */
+    public static boolean isSynthKeyDown(int scancode) {
+        Mc264Adapter ad = active;
+        if (ad == null || !ad.runtime.isAgentEnabled() || !ad.runtime.isHeadless()) {
+            return false;
+        }
+        return Mc264AgentDriver.isSynthKeyDown(scancode);
+    }
+
+    /** Tail hook for {@code TextInputManager.startTextInput(Object)} when {@code agentEnabled}. */
+    public static void onTextInputStarted() {
+        Mc264Adapter ad = active;
+        if (ad == null || !ad.runtime.isAgentEnabled()) {
+            return;
+        }
+        Mc264AgentDriver.onTextInputStarted();
+    }
+
+    /** Tail hook for {@code TextInputManager.stopTextInput()} when {@code agentEnabled}. */
+    public static void onTextInputStopped() {
+        Mc264Adapter ad = active;
+        if (ad == null || !ad.runtime.isAgentEnabled()) {
+            return;
+        }
+        Mc264AgentDriver.onTextInputStopped();
+    }
+
     private static void verifyHeadlessWindowing() {
         Mc264Adapter ad = active;
         if (ad != null) {
@@ -4376,6 +4447,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (ad.runtime.isInitialized()) {
             ad.publishBlockFactsIfNeeded();
+        }
+        if (ad.runtime.isAgentEnabled()) {
+            Mc264AgentDriver.init(ad.runtime);
         }
     }
 
@@ -4537,6 +4611,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 frame.putFloat(HostAbi.HF_OUT_MOVE_FLY_SPEED, 0.0f);
                 frame.putFloat(HostAbi.HF_OUT_MOVE_WALK_MULT, 0.0f);
                 frame.putFloat(HostAbi.HF_OUT_MOVE_STEP_H, 0.0f);
+            }
+        }
+        if (ad.runtime.isAgentEnabled()) {
+            Mc264AgentDriver.flush(mc, ad.runtime);
+            if (ad.runtime.isInitialized()) {
+                Mc264AgentDriver.publishClientState(mc, ad.runtime, ad.marrowScreenOpen);
             }
         }
     }
@@ -5167,6 +5247,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         CreativeTabPages.reset();
         ad.audio.onWorldClosed();
+        if (ad.runtime.isAgentEnabled()) {
+            Mc264AgentDriver.reset(false);
+            ad.runtime.inputNormalizer().setKeyModsMask(0);
+        }
         ad.leaveRemoteServer();
     }
 
@@ -5177,6 +5261,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (ad.activeRemoteServerDir != null) {
             ad.leaveRemoteServer();
+        }
+        if (ad.runtime.isAgentEnabled()) {
+            Mc264AgentDriver.reset(true);
+            ad.runtime.inputNormalizer().setKeyModsMask(0);
         }
         ad.releaseModHolds(mc, false);
         ad.desiredModHoldMask = 0;
@@ -6982,6 +7070,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.drainRedstoneActions();
             }
             ad.syncServerWorldProbes();
+            if (ad.runtime.isAgentEnabled()) {
+                Mc264ServerState.publish(srv, ad.runtime);
+            }
         }
     }
 
@@ -7023,6 +7114,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.resetChunkGenState();
         ad.serverWorldLoaded = false;
+        if (ad.runtime.isAgentEnabled() && ad.runtime.isInitialized()) {
+            ad.runtime.publishServerStateJson("");
+        }
         ad.runtime.onServerStop(srv != null ? srv.getWorldPath(LevelResource.ROOT) : null);
         ad.clearContainerPortsOnStop();
         ad.chunkIngestQueue.unloadAllTracked();

@@ -1017,14 +1017,51 @@ public final class HostCoreRuntimeTest {
             checkEq(1, srvChatWarn, "i21: server CMD_CHAT unhandled warned once");
             checkEq(1, srvExecWarn, "i21: server CMD_EXEC unhandled warned once");
             checkEq(1, cliChatWarn, "i21: client CMD_CHAT unhandled warned once");
+
+            // Client-only CMD_SYNTH_KEY is rejected on serverCmd with CMD_WRONG_DOMAIN and forwarded on clientCmd.
+            final int[] srvSynthKeySeen = { 0 };
+            final int[] cliSynthKeySeen = { 0 };
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int op, int fl, byte[] p, int off, int len) {
+                    if (op == HostAbi.CMD_SYNTH_KEY) {
+                        srvSynthKeySeen[0]++;
+                    }
+                    return true;
+                }
+            });
+            rt.setClientCommandListener((op, fl, p, off, len) -> {
+                if (op == HostAbi.CMD_SYNTH_KEY && len == HostAbi.CMD_SYNTH_KEY_BYTES) {
+                    cliSynthKeySeen[0]++;
+                    return true;
+                }
+                return false;
+            });
+            byte[] skPayload = new byte[HostAbi.CMD_SYNTH_KEY_BYTES];
+            skPayload[0] = 69; // 'E'
+            skPayload[4] = (byte) HostAbi.SYNTH_KEY_ACTION_DOWN;
+            byte[] skRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SYNTH_KEY, 0, skPayload, 0, skPayload.length);
+            check(rt.rings().serverCmd.tryPush(skRec, 0, skRec.length), "push CMD_SYNTH_KEY to serverCmd");
+            rt.drainServerCommands();
+            checkEq(0, srvSynthKeySeen[0], "CMD_SYNTH_KEY never forwarded to server listener");
+            boolean sawWrongDomain = false;
+            for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                if ("CMD_WRONG_DOMAIN".equals(e.code()) && e.message().contains("CMD_SYNTH_KEY")) {
+                    sawWrongDomain = true;
+                }
+            }
+            check(sawWrongDomain, "CMD_SYNTH_KEY on serverCmd logs CMD_WRONG_DOMAIN");
+            check(rt.rings().clientCmd.tryPush(skRec, 0, skRec.length), "push CMD_SYNTH_KEY to clientCmd");
+            rt.drainClientCommands();
+            checkEq(1, cliSynthKeySeen[0], "CMD_SYNTH_KEY forwarded to client listener");
         } finally {
             rt.shutdown();
         }
     }
 
     private static void testIssues151And152BlockStateResolverAndCommandNames() {
-        // Every known opcode in 1..CMD_ACT and CMD_WRAP maps to a distinct CMD_* name.
-        for (int op = HostAbi.CMD_SET_BLOCK; op <= HostAbi.CMD_ACT; op++) {
+        // Every known opcode in 1..CMD_SYNTH_KEY and CMD_WRAP maps to a distinct CMD_* name.
+        for (int op = HostAbi.CMD_SET_BLOCK; op <= HostAbi.CMD_SYNTH_KEY; op++) {
             String name = HostCoreRuntime.commandName(op);
             check(name.startsWith("CMD_") && !"CMD_UNKNOWN".equals(name), "i152: commandName(" + op + ")=" + name);
         }
@@ -1041,6 +1078,12 @@ public final class HostCoreRuntimeTest {
         check((HostAbi.CMD_WIRED_MASK & (1L << HostAbi.CMD_ACT)) != 0L, "CMD_ACT is wired");
         check((HostAbi.CMD_DOMAIN_SERVER_MASK & (1L << HostAbi.CMD_ACT)) != 0L, "CMD_ACT is server domain");
         check((HostAbi.CMD_DOMAIN_CLIENT_MASK & (1L << HostAbi.CMD_ACT)) == 0L, "CMD_ACT is not client domain");
+        check("CMD_SYNTH_KEY".equals(HostCoreRuntime.commandName(HostAbi.CMD_SYNTH_KEY)), "CMD_SYNTH_KEY name");
+        check(HostAbi.CMD_SYNTH_KEY == 42 && HostAbi.CMD_SYNTH_KEY_BYTES == 16, "CMD_SYNTH_KEY opcode and size");
+        check(HostAbi.isCmdWired(HostAbi.CMD_SYNTH_KEY), "CMD_SYNTH_KEY marked Wired");
+        check(HostAbi.isCmdWired(HostAbi.CMD_SYNTH_MOUSE), "CMD_SYNTH_MOUSE marked Wired");
+        check(HostAbi.isCmdWired(HostAbi.CMD_SELECT_HOTBAR), "CMD_SELECT_HOTBAR marked Wired");
+        checkEq(16, HostAbi.cmdMinPayloadBytes(HostAbi.CMD_SYNTH_KEY), "CMD_SYNTH_KEY min payload 16 B");
         check("CMD_WRAP".equals(HostCoreRuntime.commandName(HostAbi.CMD_WRAP)), "i152: CMD_WRAP");
         check("CMD_UNKNOWN".equals(HostCoreRuntime.commandName(0)), "i152: opcode 0 unknown");
         check("CMD_UNKNOWN".equals(HostCoreRuntime.commandName(999)), "i152: opcode 999 unknown");
@@ -3080,6 +3123,10 @@ public final class HostCoreRuntimeTest {
             check(offRt.init(0L), "i163 agent-off init succeeds");
             check(offRt.pollAgentProbeBlocks() == null, "agent-off poll returns null");
             checkEq(0, offBackend.agentProbeBlocksQueries.get(), "agent-off issues zero probe queries");
+            int offCfg = offBackend.setConfigCalls.get();
+            check(!offRt.publishClientStateJson("{\"ready\":true}"), "agent-off skips client state publish");
+            check(!offRt.publishServerStateJson("{\"tick\":1}"), "agent-off skips server state publish");
+            checkEq(offCfg, offBackend.setConfigCalls.get(), "agent-off issues zero state setConfig calls");
         } finally {
             offRt.shutdown();
         }
@@ -3128,6 +3175,25 @@ public final class HostCoreRuntimeTest {
             int beforeDisc = onBackend.setConfigCalls.get();
             check(onRt.publishWorldProbeJson(snap2), "publish after onDisconnect succeeds");
             checkEq(beforeDisc + 1, onBackend.setConfigCalls.get(), "onDisconnect clears dedup cache");
+
+            // 4b. publishClientStateJson and publishServerStateJson deduplicate and respect rejection / stop.
+            String cSnap = "{\"ready\":true,\"synth_queue_len\":0}";
+            check(onRt.publishClientStateJson(cSnap), "first client state publish succeeds");
+            checkEq(cSnap, onBackend.configs.get(HostCoreRuntime.CFG_AGENT_CLIENT_STATE_JSON), "client state stored");
+            int cCalls = onBackend.setConfigCalls.get();
+            check(onRt.publishClientStateJson(cSnap), "duplicate client state returns true");
+            checkEq(cCalls, onBackend.setConfigCalls.get(), "duplicate client state skips setConfig");
+
+            String sSnap = "{\"level_id\":\"bench264\",\"tick\":1,\"player_count\":0,\"player\":null,\"dropped_items\":[]}";
+            check(onRt.publishServerStateJson(sSnap), "first server state publish succeeds");
+            checkEq(sSnap, onBackend.configs.get(HostCoreRuntime.CFG_AGENT_SERVER_STATE_JSON), "server state stored");
+            int sCalls = onBackend.setConfigCalls.get();
+            check(onRt.publishServerStateJson(sSnap), "duplicate server state returns true");
+            checkEq(sCalls, onBackend.setConfigCalls.get(), "duplicate server state skips setConfig");
+            onRt.onServerStop();
+            int afterSrvStop = onBackend.setConfigCalls.get();
+            check(onRt.publishServerStateJson(sSnap), "server state republishes after onServerStop");
+            checkEq(afterSrvStop + 1, onBackend.setConfigCalls.get(), "onServerStop clears server state dedup cache");
         } finally {
             onRt.shutdown();
         }

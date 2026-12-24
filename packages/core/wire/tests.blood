@@ -1630,3 +1630,72 @@ test "CMD_ACT is a server command that preserves ABI_SCHEMA_HASH" {
     assert blood_src.contains("pub const CMD_ACT: u16 = 41u16") && blood_src.contains("41u16 => CAP_WORLD_WRITE,") && blood_src.contains("41u16 => 96u16,")
     assert java_src.contains("public static final int CMD_ACT = 41;") && java_src.contains("case 41: return CMD_ACT_BYTES;")
 }
+
+@budget(max_heap_allocs: 0)
+priv fn wire_test_synth_key_zero_alloc() -> bool {
+    let cmd: SynthKeyCmd = SynthKeyCmd {
+        key: 69u32,
+        action: SYNTH_KEY_ACTION_DOWN,
+        mods: 0x05u8,
+        flags: 0u16,
+        hold_ticks: 12u32,
+    }
+    let buf: [u8; 16] = [0xFFu8; 16]
+    if encode_cmd_synth_key(cmd, mut buf) != CMD_SYNTH_KEY_BYTES {
+        return false
+    }
+    if get_u32_le(buf, CMD_SYNTH_KEY_OFF_RESERVED) != 0u32 {
+        return false
+    }
+    decode_cmd_synth_key(buf) == .Some(cmd)
+}
+
+test "CMD_SYNTH_KEY and extended CMD_SYNTH_MOUSE constants preserve ABI_SCHEMA_HASH and validate strictly" {
+    let schema: AbiSchema = canonical_abi_schema()
+    assert ABI_SCHEMA_HASH == 0xDDF946659267068Cu64
+    assert compute_abi_schema_hash(schema) == ABI_SCHEMA_HASH
+    assert CMD_SYNTH_KEY == 42u16 && CMD_SYNTH_KEY_BYTES == 16u64
+    assert SYNTH_MOUSE_ACTION_SCROLL == 3u8
+    assert SYNTH_MOUSE_ACTION_WAIT_TICKS == 4u8
+    assert SYNTH_MOUSE_FLAG_RELATIVE == 2u32
+    assert SYNTH_MOUSE_MODS_SHIFT == 8u32
+    assert SYNTH_MOUSE_MODS_MASK == 0x0F00u32
+    assert SYNTH_KEY_ACTION_UP == 0u8
+    assert SYNTH_KEY_ACTION_DOWN == 1u8
+    assert SYNTH_KEY_ACTION_REPEAT == 2u8
+    assert SYNTH_KEY_MODS_MASK == 0x0Fu8
+
+    assert wire_test_synth_key_zero_alloc()
+
+    // Reject invalid action / mods without mutating dst.
+    let bad_act: SynthKeyCmd = SynthKeyCmd { key: 65u32, action: 3u8, mods: 0u8, flags: 0u16, hold_ticks: 0u32 }
+    let bad_mod: SynthKeyCmd = SynthKeyCmd { key: 65u32, action: 1u8, mods: 0x10u8, flags: 0u16, hold_ticks: 0u32 }
+    let dst: [u8; 16] = [0xAAu8; 16]
+    assert encode_cmd_synth_key(bad_act, mut dst) == 0u64
+    assert encode_cmd_synth_key(bad_mod, mut dst) == 0u64
+    assert dst[0u64] == 0xAAu8 && dst[15u64] == 0xAAu8
+
+    let short_buf: [u8; 15] = [0u8; 15]
+    let long_buf: [u8; 17] = [0u8; 17]
+    assert encode_cmd_synth_key(SynthKeyCmd { key: 65u32, action: 0u8, mods: 0u8, flags: 0u16, hold_ticks: 0u32 }, mut short_buf) == 0u64
+    assert decode_cmd_synth_key(short_buf) is .None
+    assert decode_cmd_synth_key(long_buf) is .None
+
+    let raw_bad: [u8; 16] = [0u8; 16]
+    raw_bad[CMD_SYNTH_KEY_OFF_ACTION] = 3u8
+    assert decode_cmd_synth_key(raw_bad) is .None
+    raw_bad[CMD_SYNTH_KEY_OFF_ACTION] = 2u8
+    raw_bad[CMD_SYNTH_KEY_OFF_MODS] = 0x80u8
+    assert decode_cmd_synth_key(raw_bad) is .None
+
+    // Codegen parity for Blood and Java.
+    let blood_src: str = emit_blood_abi(schema)
+    let java_src: str = emit_java_host_abi(schema)
+    assert blood_src.contains("pub const CMD_SYNTH_KEY: u16 = 42u16")
+    assert blood_src.contains("42u16 => 16u16,")
+    assert java_src.contains("public static final int CMD_SYNTH_KEY = 42;")
+    assert java_src.contains("case 42: return CMD_SYNTH_KEY_BYTES;")
+    assert java_src.contains("public static final int SYNTH_MOUSE_ACTION_SCROLL = 3;")
+    assert java_src.contains("public static final int SYNTH_MOUSE_ACTION_WAIT_TICKS = 4;")
+    assert java_src.contains("public static final int SYNTH_MOUSE_FLAG_RELATIVE = 2;")
+}

@@ -143,8 +143,18 @@ public final class HostAbi {
     public static final int SYNTH_MOUSE_ACTION_DOWN = 1;
     /** CMD_SYNTH_MOUSE action code for cursor movement. */
     public static final int SYNTH_MOUSE_ACTION_MOVE = 2;
+    /** CMD_SYNTH_MOUSE action code for a mouse wheel scroll (x = dx, y = dy). */
+    public static final int SYNTH_MOUSE_ACTION_SCROLL = 3;
+    /** CMD_SYNTH_MOUSE action code pausing the host synth queue for flags client ticks. */
+    public static final int SYNTH_MOUSE_ACTION_WAIT_TICKS = 4;
     /** CMD_SYNTH_MOUSE flag bit 0: 0 = logical GUI pixels, 1 = framebuffer pixels. */
     public static final int SYNTH_MOUSE_FLAG_FRAMEBUFFER = 1;
+    /** CMD_SYNTH_MOUSE flag bit 1: x and y carry an explicit relative delta (dx, dy). */
+    public static final int SYNTH_MOUSE_FLAG_RELATIVE = 2;
+    /** Bit shift of the 4-bit GLFW modifier mask inside CMD_SYNTH_MOUSE flags (bits 8..11). */
+    public static final int SYNTH_MOUSE_MODS_SHIFT = 8;
+    /** Bitmask of the 4-bit GLFW modifier mask inside CMD_SYNTH_MOUSE flags (bits 8..11). */
+    public static final int SYNTH_MOUSE_MODS_MASK = 3840;
     /** Number of dense stage_programs entries in ShaderStateWire. */
     public static final int SHADER_STATE_STAGE_COUNT = 27;
     /** Exact byte size of one QUERY_SHADER_STATE payload (16 + 27 * 4 = 124). */
@@ -215,6 +225,28 @@ public final class HostAbi {
     public static final int CMD_INPUT_WRITE_OFF_DELTA_PITCH = 12;
     /** Exact byte size of one CMD_ACT (opcode 41) payload. */
     public static final int CMD_ACT_BYTES = 96;
+    /** Exact byte size of one CMD_SYNTH_KEY (opcode 42) payload. */
+    public static final int CMD_SYNTH_KEY_BYTES = 16;
+    /** Byte offset of key: u32 inside a CMD_SYNTH_KEY payload. */
+    public static final int CMD_SYNTH_KEY_OFF_KEY = 0;
+    /** Byte offset of action: u8 inside a CMD_SYNTH_KEY payload. */
+    public static final int CMD_SYNTH_KEY_OFF_ACTION = 4;
+    /** Byte offset of mods: u8 inside a CMD_SYNTH_KEY payload. */
+    public static final int CMD_SYNTH_KEY_OFF_MODS = 5;
+    /** Byte offset of flags: u16 inside a CMD_SYNTH_KEY payload. */
+    public static final int CMD_SYNTH_KEY_OFF_FLAGS = 6;
+    /** Byte offset of hold_ticks: u32 inside a CMD_SYNTH_KEY payload. */
+    public static final int CMD_SYNTH_KEY_OFF_HOLD_TICKS = 8;
+    /** Byte offset of reserved zero reserved: u32 inside a CMD_SYNTH_KEY payload. */
+    public static final int CMD_SYNTH_KEY_OFF_RESERVED = 12;
+    /** CMD_SYNTH_KEY action code for a key release. */
+    public static final int SYNTH_KEY_ACTION_UP = 0;
+    /** CMD_SYNTH_KEY action code for a key press. */
+    public static final int SYNTH_KEY_ACTION_DOWN = 1;
+    /** CMD_SYNTH_KEY action code for a key repeat. */
+    public static final int SYNTH_KEY_ACTION_REPEAT = 2;
+    /** Bitmask of valid GLFW modifier bits in CMD_SYNTH_KEY mods. */
+    public static final int SYNTH_KEY_MODS_MASK = 15;
     /** std140 binding slot for BonePaletteUbo. */
     public static final int BONE_PALETTE_UBO_BINDING = 6;
     /** std140 binding slot for BloodUbo. */
@@ -816,11 +848,11 @@ public final class HostAbi {
 
     // CmdHeader.opcode discriminants
     /** Bitmask of command opcodes (< 64) marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
-    public static final long CMD_WIRED_MASK = 0x000003EC2D1F9DBEL;
+    public static final long CMD_WIRED_MASK = 0x000007FC2F1F9DBEL;
     /** Bitmask of command opcodes (< 64) owned by the Shared domain. */
     public static final long CMD_DOMAIN_SHARED_MASK = 0x0000000000000080L;
     /** Bitmask of command opcodes (< 64) owned by the Client domain. */
-    public static final long CMD_DOMAIN_CLIENT_MASK = 0x000001D18200F84CL;
+    public static final long CMD_DOMAIN_CLIENT_MASK = 0x000005D18200F84CL;
     /** Bitmask of command opcodes (< 64) owned by the Server domain. */
     public static final long CMD_DOMAIN_SERVER_MASK = 0x0000022E7DFF0732L;
     /** v2 (20 B + optional UTF-8 block ID): dim:i32, x:i32, y:i32, z:i32, state_id:u32. */
@@ -905,6 +937,8 @@ public final class HostAbi {
     public static final int CMD_INPUT_WRITE = 40;
     /** 96 B: player_id:u32@0, act:92B@4 (opcode 41, additive). */
     public static final int CMD_ACT = 41;
+    /** 16 B: key:u32@0, action:u8@4, mods:u8@5, flags:u16@6, hold_ticks:u32@8, reserved:u32@12 (opcode 42, additive). */
+    public static final int CMD_SYNTH_KEY = 42;
     /** 0 B internal wrap-pad sentinel indicating remaining tail bytes skip to offset 0. */
     public static final int CMD_WRAP = 0xFFFF;
 
@@ -1192,6 +1226,7 @@ public final class HostAbi {
             case 39: return 16;
             case 40: return CMD_INPUT_WRITE_BYTES;
             case 41: return CMD_ACT_BYTES;
+            case 42: return CMD_SYNTH_KEY_BYTES;
             case 0xFFFF: return 0;
             default: return 0;
         }

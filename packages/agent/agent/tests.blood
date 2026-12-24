@@ -3288,3 +3288,156 @@ test "GET /logs emits structured quarantined flag and non-empty trap_msg for tra
     }
     assert ok
 }
+
+test "act_real_input_parsing_and_state_client_server_json" {
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, 41499u32)
+    srv.host_synth_input = true
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // 1. Click with string button, gui space, mods, and hold_ticks.
+    assert send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64,
+        "{\"type\":\"click\",\"x\":320,\"y\":180,\"button\":\"right\",\"space\":\"gui\",\"mods\":[\"shift\",\"ctrl\"],\"hold_ticks\":5}",
+    ).0 == 200u16
+    // Default tap holds 1 client tick and defaults to fb space.
+    assert send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64,
+        "{\"type\":\"click\",\"x\":640,\"y\":360,\"button\":\"left\"}",
+    ).0 == 200u16
+    // Explicit down with middle button and hold_ticks=0 emits a single DOWN.
+    assert send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64,
+        "{\"type\":\"click\",\"x\":10,\"y\":20,\"button\":\"middle\",\"action\":\"down\",\"space\":\"fb\"}",
+    ).0 == 200u16
+    // Relative mouse_move (explicit relative:true and implicit dx/dy without x/y).
+    assert send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64,
+        "{\"type\":\"mouse_move\",\"dx\":-45.5,\"dy\":12.25,\"relative\":true}",
+    ).0 == 200u16
+    assert send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64,
+        "{\"type\":\"mouse_move\",\"dx\":8,\"space\":\"gui\"}",
+    ).0 == 200u16
+    // Scroll with optional x/y moves first then scrolls; scroll without x/y only scrolls.
+    assert send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64,
+        "{\"type\":\"scroll\",\"x\":100,\"y\":200,\"dy\":-3,\"dx\":1.5,\"space\":\"gui\",\"mods\":[\"alt\"]}",
+    ).0 == 200u16
+    assert send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64,
+        "{\"type\":\"scroll\",\"dy\":2}",
+    ).0 == 200u16
+    // Key with press alias, mods, and hold_ticks; plus default tap (1 tick) and repeat.
+    assert send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64,
+        "{\"type\":\"key\",\"key\":\"KeyE\",\"action\":\"press\",\"mods\":[\"super\"],\"hold_ticks\":4}",
+    ).0 == 200u16
+    assert send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64,
+        "{\"type\":\"key\",\"key\":\"w\"}",
+    ).0 == 200u16
+    assert send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64,
+        "{\"type\":\"key\",\"key\":\"Backspace\",\"action\":\"repeat\"}",
+    ).0 == 200u16
+
+    // pending_input blocks /wait idle and does not populate legacy pending_keys/pending_mouse.
+    assert srv.pending_keys.is_empty() && srv.pending_mouse.is_empty()
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 10u64, "{\"idle\":true}").0 == 0u16
+    srv.waits.clear()
+    srv.active_wait_count = 0u32
+
+    let evs: Vec<PendingInput> = take_pending_input(mut srv)
+    assert evs.len() == 17u64
+    let sc_flags: u32 = ((MOD_SHIFT | MOD_CTRL).to_u32()) << wire.SYNTH_MOUSE_MODS_SHIFT
+    assert evs[0u64] == .Mouse { x: 320.0f32, y: 180.0f32, button: 1u8, action: MOUSE_ACTION_DOWN, flags: sc_flags }
+    assert evs[1u64] == .WaitTicks { ticks: 5u32 }
+    assert evs[2u64] == .Mouse { x: 320.0f32, y: 180.0f32, button: 1u8, action: MOUSE_ACTION_UP, flags: sc_flags }
+    assert evs[3u64] == .Mouse { x: 640.0f32, y: 360.0f32, button: 0u8, action: MOUSE_ACTION_DOWN, flags: wire.SYNTH_MOUSE_FLAG_FRAMEBUFFER }
+    assert evs[4u64] == .WaitTicks { ticks: 1u32 }
+    assert evs[5u64] == .Mouse { x: 640.0f32, y: 360.0f32, button: 0u8, action: MOUSE_ACTION_UP, flags: wire.SYNTH_MOUSE_FLAG_FRAMEBUFFER }
+    assert evs[6u64] == .Mouse { x: 10.0f32, y: 20.0f32, button: 2u8, action: MOUSE_ACTION_DOWN, flags: wire.SYNTH_MOUSE_FLAG_FRAMEBUFFER }
+    assert evs[7u64] == .Mouse { x: -45.5f32, y: 12.25f32, button: 0u8, action: MOUSE_ACTION_MOVE, flags: wire.SYNTH_MOUSE_FLAG_FRAMEBUFFER | wire.SYNTH_MOUSE_FLAG_RELATIVE }
+    assert evs[8u64] == .Mouse { x: 8.0f32, y: 0.0f32, button: 0u8, action: MOUSE_ACTION_MOVE, flags: wire.SYNTH_MOUSE_FLAG_RELATIVE }
+    assert evs[9u64] == .Mouse { x: 100.0f32, y: 200.0f32, button: 0u8, action: MOUSE_ACTION_MOVE, flags: 0u32 }
+    assert evs[10u64] == .Mouse { x: 1.5f32, y: -3.0f32, button: 0u8, action: MOUSE_ACTION_SCROLL, flags: (MOD_ALT.to_u32()) << wire.SYNTH_MOUSE_MODS_SHIFT }
+    assert evs[11u64] == .Mouse { x: 0.0f32, y: 2.0f32, button: 0u8, action: MOUSE_ACTION_SCROLL, flags: wire.SYNTH_MOUSE_FLAG_FRAMEBUFFER }
+    assert evs[12u64] == .Key { code: 69u32, action: KEY_ACTION_DOWN, mods: MOD_SUPER, hold_ticks: 4u32 }
+    assert evs[13u64] == .Key { code: 69u32, action: KEY_ACTION_UP, mods: MOD_SUPER, hold_ticks: 0u32 }
+    assert evs[14u64] == .Key { code: 87u32, action: KEY_ACTION_DOWN, mods: 0u8, hold_ticks: 1u32 }
+    assert evs[15u64] == .Key { code: 87u32, action: KEY_ACTION_UP, mods: 0u8, hold_ticks: 0u32 }
+    assert evs[16u64] == .Key { code: 259u32, action: KEY_ACTION_REPEAT, mods: 0u8, hold_ticks: 0u32 }
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 20u64, "{\"idle\":true}").0 == 200u16
+
+    // 1b. type_text/type without id stays in pending_input FIFO ahead of following key; with id stays on ui.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 21u64, "{\"type\":\"type_text\",\"text\":\"iron\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 22u64, "{\"type\":\"key\",\"key\":\"Enter\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 23u64, "{\"type\":\"type\",\"id\":\"mod:box\",\"text\":\"hi\"}").0 == 200u16
+    assert srv.pending_world_actions.is_empty()
+    let fifo: Vec<PendingInput> = take_pending_input(mut srv)
+    assert fifo.len() == 3u64
+    assert fifo[0u64] == .TypeText { text: "iron" }
+    assert fifo[1u64] == .Key { code: 257u32, action: KEY_ACTION_DOWN, mods: 0u8, hold_ticks: 1u32 }
+    assert fifo[2u64] == .Key { code: 257u32, action: KEY_ACTION_UP, mods: 0u8, hold_ticks: 0u32 }
+
+    // 1c. Offline relative mouse_move is not queued as an absolute PendingMouse.
+    let srv_off: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, 41498u32)
+    assert send_pure(mut srv_off, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 24u64, "{\"type\":\"mouse_move\",\"dx\":-10,\"dy\":5}").0 == 200u16
+    assert srv_off.pending_mouse.is_empty()
+
+    // 2. Reject malformed space, mods, button, hold_ticks, relative, and scroll payloads.
+    let bad: [str; 12] = [
+        "{\"type\":\"click\",\"x\":1,\"y\":2,\"space\":\"screen\"}",
+        "{\"type\":\"click\",\"x\":1,\"y\":2,\"button\":\"back\"}",
+        "{\"type\":\"click\",\"x\":1,\"y\":2,\"mods\":[\"hyper\"]}",
+        "{\"type\":\"click\",\"x\":1,\"y\":2,\"mods\":\"shift\"}",
+        "{\"type\":\"click\",\"x\":1,\"y\":2,\"mods\":[1]}",
+        "{\"type\":\"click\",\"x\":1,\"y\":2,\"hold_ticks\":-1}",
+        "{\"type\":\"click\",\"x\":1,\"y\":2,\"hold_ticks\":1000001}",
+        "{\"type\":\"mouse_move\",\"relative\":true}",
+        "{\"type\":\"mouse_move\",\"dx\":5,\"relative\":false}",
+        "{\"type\":\"mouse_move\",\"dx\":20000}",
+        "{\"type\":\"scroll\",\"dx\":1}",
+        "{\"type\":\"scroll\",\"dy\":1,\"x\":10}",
+    ]
+    for b in bad {
+        let (st, body) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 30u64, b)
+        assert st == 400u16 && body == "{\"error\":\"bad_action\"}"
+    }
+    assert srv.pending_input.is_empty()
+
+    // 3. GET /state client and server JSON encoding, validation, clearing, and reserved-key guard.
+    let (_, s0) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 40u64, "")
+    assert !s0.contains("\"client\":") && !s0.contains("\"server\":")
+    assert set_client_state_json(mut srv, " {\"ready\":true,\"screen_class\":null,\"synth_queue_len\":0} ")
+    assert set_server_state_json(mut srv, "{\"level_id\":\"bench264\",\"tick\":12,\"player_count\":0,\"player\":null,\"dropped_items\":[]}")
+    for bad_json in ["[]", "{", "{} trailing", "{\"a\":}", "not-json", "null", "123"] {
+        assert !set_client_state_json(mut srv, bad_json)
+        assert !set_server_state_json(mut srv, bad_json)
+    }
+    assert !set_extra_state_json(mut srv, "{\"client\":{}}")
+    assert !set_extra_state_json(mut srv, "{\"server\":{}}")
+    let huge: str = repeat_ascii('x', MAX_EXTRA_STATE_BYTES)
+    assert !set_client_state_json(mut srv, "{\"k\":\"${huge}\"}")
+    assert !set_server_state_json(mut srv, "{\"k\":\"${huge}\"}")
+
+    let (ss, s1) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 50u64, "")
+    assert ss == 200u16
+    let ok_state: bool = try {
+        let cs: std.json.Cursor = std.json.Cursor.new(s1)
+        cs.field("client")?.field("ready")?.as_bool()?
+            && cs.field("client")?.field("synth_queue_len")?.as_u64()? == 0u64
+            && cs.field("server")?.field("level_id")?.as_str()? == "bench264"
+            && cs.field("server")?.field("tick")?.as_u64()? == 12u64
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok_state
+
+    assert set_client_state_json(mut srv, "  ")
+    assert set_server_state_json(mut srv, "")
+    let (_, s2) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 60u64, "")
+    assert !s2.contains("\"client\":") && !s2.contains("\"server\":")
+}

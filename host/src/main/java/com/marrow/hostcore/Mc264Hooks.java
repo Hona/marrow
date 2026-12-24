@@ -25,6 +25,8 @@ public final class Mc264Hooks {
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
     public static final String CLS_MINECRAFT = "net/minecraft/client/Minecraft";
     public static final String CLS_WINDOW = "com/mojang/blaze3d/platform/Window";
+    public static final String CLS_INPUT_CONSTANTS = "com/mojang/blaze3d/platform/InputConstants";
+    public static final String CLS_TEXT_INPUT_MANAGER = "com/mojang/blaze3d/platform/TextInputManager";
     public static final String CLS_CAMERA = "net/minecraft/client/Camera";
     public static final String CLS_GAME_RENDERER = "net/minecraft/client/renderer/GameRenderer";
     public static final String CLS_GUI = "net/minecraft/client/gui/Gui";
@@ -540,8 +542,37 @@ public final class Mc264Hooks {
         ))
     );
 
+    /** Client-only hooks installed strictly when the HTTP agent is enabled (zero overhead when {@code agent=false}). */
+    private static final Map<String, List<Hook>> AGENT_CLIENT_HOOKS = Map.ofEntries(
+        Map.entry(CLS_TEXT_INPUT_MANAGER, List.of(
+            // stopTextInput(Object) delegates to stopTextInput() only when owner matches,
+            // so hooking startTextInput(Object) and stopTextInput() tracks textInputEnabled exactly.
+            Hook.tail("startTextInput", "(Ljava/lang/Object;)V",
+                ADAPTER, "onTextInputStarted", "()V"),
+            Hook.tail("stopTextInput", "()V",
+                ADAPTER, "onTextInputStopped", "()V")
+        ))
+    );
+
+    /** Client-only hooks installed strictly when both {@code headless} and {@code agentEnabled} are {@code true}. */
+    private static final Map<String, List<Hook>> HEADLESS_AGENT_CLIENT_HOOKS = Map.ofEntries(
+        Map.entry(CLS_WINDOW, List.of(
+            Hook.headVeto("isFocused", "()Z",
+                ADAPTER, "shouldSimulateWindowFocused", "()Z",
+                false, true)
+        )),
+        Map.entry(CLS_INPUT_CONSTANTS, List.of(
+            Hook.headVeto("isKeyDown", "(I)Z",
+                ADAPTER, "isSynthKeyDown", "(I)Z",
+                false, true,
+                Arg.iload(0))
+        ))
+    );
+
     private static final Set<String> SERVER_TARGETS;
-    private static final Set<String> CLIENT_TARGETS;
+    private static final Set<String> CLIENT_BASE_TARGETS;
+    private static final Set<String> CLIENT_AGENT_TARGETS;
+    private static final Set<String> CLIENT_HEADLESS_AGENT_TARGETS;
 
     static {
         java.util.Set<String> srv = new java.util.LinkedHashSet<>(COMMON_HOOKS.keySet());
@@ -550,23 +581,65 @@ public final class Mc264Hooks {
 
         java.util.Set<String> cli = new java.util.LinkedHashSet<>(srv);
         cli.addAll(CLIENT_HOOKS.keySet());
-        CLIENT_TARGETS = Set.copyOf(cli);
+        CLIENT_BASE_TARGETS = Set.copyOf(cli);
+
+        java.util.Set<String> cliAgent = new java.util.LinkedHashSet<>(cli);
+        cliAgent.addAll(AGENT_CLIENT_HOOKS.keySet());
+        CLIENT_AGENT_TARGETS = Set.copyOf(cliAgent);
+
+        java.util.Set<String> cliHeadlessAgent = new java.util.LinkedHashSet<>(cliAgent);
+        cliHeadlessAgent.addAll(HEADLESS_AGENT_CLIENT_HOOKS.keySet());
+        CLIENT_HEADLESS_AGENT_TARGETS = Set.copyOf(cliHeadlessAgent);
     }
 
     private Mc264Hooks() {}
 
-    /** Returns the immutable set of internal class names targeted for the given side. */
+    /**
+     * Returns the full immutable set of internal class names targeted for the given side
+     * (including agent and headless-agent client hooks, for verification and compatibility).
+     */
     public static Set<String> targetClasses(boolean dedicatedServer) {
-        return dedicatedServer ? SERVER_TARGETS : CLIENT_TARGETS;
+        return targetClasses(dedicatedServer, true, true);
     }
 
-    /** Returns {@code true} when {@code internalName} is patched on the given side. */
+    /** Returns the immutable set of internal class names targeted for the given side and agent/headless mode. */
+    public static Set<String> targetClasses(boolean dedicatedServer, boolean agentEnabled, boolean headless) {
+        if (dedicatedServer) {
+            return SERVER_TARGETS;
+        }
+        if (!agentEnabled) {
+            return CLIENT_BASE_TARGETS;
+        }
+        return headless ? CLIENT_HEADLESS_AGENT_TARGETS : CLIENT_AGENT_TARGETS;
+    }
+
+    /** Returns {@code true} when {@code internalName} is in the full target set for the given side. */
     public static boolean isTargetClass(String internalName, boolean dedicatedServer) {
-        return internalName != null && targetClasses(dedicatedServer).contains(internalName);
+        return isTargetClass(internalName, dedicatedServer, true, true);
     }
 
-    /** Returns the declarative hooks for {@code internalName}, or an empty list. */
+    /** Returns {@code true} when {@code internalName} is patched for the given side and agent/headless mode. */
+    public static boolean isTargetClass(
+        String internalName,
+        boolean dedicatedServer,
+        boolean agentEnabled,
+        boolean headless
+    ) {
+        return internalName != null && targetClasses(dedicatedServer, agentEnabled, headless).contains(internalName);
+    }
+
+    /** Returns all declarative hooks for {@code internalName} on the given side (including agent/headless hooks). */
     public static List<Hook> hooksFor(String internalName, boolean dedicatedServer) {
+        return hooksFor(internalName, dedicatedServer, true, true);
+    }
+
+    /** Returns the declarative hooks for {@code internalName} gated by side, {@code agentEnabled}, and {@code headless}. */
+    public static List<Hook> hooksFor(
+        String internalName,
+        boolean dedicatedServer,
+        boolean agentEnabled,
+        boolean headless
+    ) {
         if (internalName == null) {
             return List.of();
         }
@@ -574,17 +647,36 @@ public final class Mc264Hooks {
         if (common != null) {
             return common;
         }
-        if (!dedicatedServer) {
-            List<Hook> client = CLIENT_HOOKS.get(internalName);
-            if (client != null) {
-                return client;
-            }
+        if (dedicatedServer) {
+            return List.of();
         }
-        return List.of();
+        List<Hook> base = CLIENT_HOOKS.get(internalName);
+        List<Hook> agent = agentEnabled ? AGENT_CLIENT_HOOKS.get(internalName) : null;
+        List<Hook> hlAgent = (agentEnabled && headless) ? HEADLESS_AGENT_CLIENT_HOOKS.get(internalName) : null;
+        if (agent == null && hlAgent == null) {
+            return base != null ? base : List.of();
+        }
+        if (base == null && hlAgent == null) {
+            return agent;
+        }
+        if (base == null && agent == null) {
+            return hlAgent;
+        }
+        java.util.List<Hook> merged = new java.util.ArrayList<>();
+        if (base != null) {
+            merged.addAll(base);
+        }
+        if (agent != null) {
+            merged.addAll(agent);
+        }
+        if (hlAgent != null) {
+            merged.addAll(hlAgent);
+        }
+        return List.copyOf(merged);
     }
 
     /**
-     * Patches a single Minecraft {@code 26.4.1} classfile using {@link ClassFileHooker}.
+     * Patches a single Minecraft {@code 26.4.1} classfile using the full hook set for the given side.
      *
      * @return patched bytes, or {@code null} if {@code internalName} is not targeted or unchanged.
      */
@@ -594,13 +686,29 @@ public final class Mc264Hooks {
         boolean dedicatedServer,
         ClassHierarchyResolver resolver
     ) {
+        return patchClass(internalName, classBytes, dedicatedServer, true, true, resolver);
+    }
+
+    /**
+     * Patches a single Minecraft {@code 26.4.1} classfile using hooks gated by {@code agentEnabled} and {@code headless}.
+     *
+     * @return patched bytes, or {@code null} if {@code internalName} is not targeted or unchanged.
+     */
+    public static byte[] patchClass(
+        String internalName,
+        byte[] classBytes,
+        boolean dedicatedServer,
+        boolean agentEnabled,
+        boolean headless,
+        ClassHierarchyResolver resolver
+    ) {
         if (internalName == null || classBytes == null) {
             return null;
         }
         if (CLS_PACK_REPOSITORY.equals(internalName)) {
             return patchPackRepositoryInit(classBytes, DESC_PACK_REPO_INIT, HostAbi.MC_26_4_1, resolver);
         }
-        List<Hook> hooks = hooksFor(internalName, dedicatedServer);
+        List<Hook> hooks = hooksFor(internalName, dedicatedServer, agentEnabled, headless);
         if (hooks.isEmpty()) {
             return null;
         }

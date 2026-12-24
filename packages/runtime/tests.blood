@@ -194,6 +194,7 @@ test "abi_version_and_bitmap_zero_alloc" {
     assert format_mc_version(wire.MC_1_7_10) == "1.7.10"
     assert format_mc_version(wire.MC_1_21_1) == "1.21.1"
     assert format_mc_version(wire.MC_26_1_2) == "26.1.2"
+    assert format_mc_version(wire.MC_26_4_1) == "26.4.1"
 }
 
 test "headless_lifecycle_clot_rings_bcfg_and_agent" {
@@ -809,7 +810,7 @@ test "world_actions_drain_all_16_variants_to_cmd_ring" {
             .None => assert false,
         }
         match test_pop_cmd(cmd_addr) {
-            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "gamerule doDaylightCycle false",
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "gamerule minecraft:advance_time false",
             .None => assert false,
         }
         // 11. SetWeather -> CMD_EXEC
@@ -13036,6 +13037,181 @@ test "chunk_gen_drains_full_ingest_backlog_even_with_terrain_draw_active" {
             assert world_mirror.get_block(c1.world_mirror.chunks, 0i32, 512i32 * 16i32, 0i32, 0i32) == 513u32
             assert world_mirror.get_block(c1.world_mirror.chunks, 0i32, 599i32 * 16i32, 0i32, 0i32) == 600u32
             rt_slot_put<RuntimeCore>(ch, move c1)
+        }
+    }
+}
+
+test "mc264_agent_host_synth_input_and_state_telemetry" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        {
+            assert cmd_is_client_domain(wire.CMD_SYNTH_KEY)
+            assert cmd_domain_for_opcode(wire.CMD_SYNTH_KEY, false) == CMD_DOMAIN_CLIENT
+            assert cmd_domain_for_opcode(wire.CMD_SYNTH_KEY, true) == CMD_DOMAIN_CLIENT
+
+            let cc: u64 = test_glue_alloc_dual_ring(2048u64)
+            let sc: u64 = test_glue_alloc_dual_ring(2048u64)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+            raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            // Default is false; telemetry and synth config keys never trigger mod config reload.
+            assert !rt_cfg_would_change(CFG_AGENT_CLIENT_STATE_JSON, "{\"ready\":true}")
+            assert !rt_cfg_would_change(CFG_AGENT_SERVER_STATE_JSON, "{\"tick\":1}")
+            assert !rt_cfg_would_change(CFG_AGENT_HOST_SYNTH_INPUT, "true")
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            assert c0.mc_ver_str == "26.4.1"
+            assert !c0.agent.host_synth_input
+            c0.agent = agent.new_offline("", "26.4.1", "tok-cs", 43299u32)
+            assert apply_config_inner(mut c0, 0u64, CFG_AGENT_HOST_SYNTH_INPUT.clone(), "maybe") == -2i32
+            assert apply_config_inner(mut c0, 0u64, CFG_AGENT_HOST_SYNTH_INPUT.clone(), "true") == 0i32
+            assert c0.agent.host_synth_input
+
+            // Even with mc_screen_open == 0 and a Marrow panel open, events emit ONLY to client_cmd in FIFO order
+            // without mutating core.keys_down or core.typed_chars.
+            wire.put_u32_le(mut c0.frame.bytes, wire.HF_MC_SCREEN_OPEN, 0u32)
+            c0.shader_host.drawer_open = true
+            let ui_ctx: ui.UiContext = ui.UiContext.new()
+            let .Some(a_key) = agent.parse_action_json("{\"type\":\"key\",\"key\":\"e\",\"mods\":[\"shift\"],\"hold_ticks\":3}") else { assert false; return }
+            let .Some(a_clk) = agent.parse_action_json("{\"type\":\"click\",\"x\":100,\"y\":50,\"button\":\"right\",\"space\":\"gui\",\"hold_ticks\":2}") else { assert false; return }
+            let .Some(a_scr) = agent.parse_action_json("{\"type\":\"scroll\",\"dy\":-1}") else { assert false; return }
+            agent.apply_action(mut c0.agent, mut c0.frame, mut ui_ctx, move a_key)
+            agent.apply_action(mut c0.agent, mut c0.frame, mut ui_ctx, move a_clk)
+            agent.apply_action(mut c0.agent, mut c0.frame, mut ui_ctx, move a_scr)
+            assert rt_agent_has_pending_work(c0.agent)
+            assert drain_agent_actions(mut c0)
+            assert !bitmap_get(c0.keys_down, marrow.KEY_E)
+            assert !bitmap_get(c0.keys_tapped_tick, marrow.KEY_E)
+            assert !bitmap_get(c0.keys_tapped_frame, marrow.KEY_E)
+
+            let scratch: [u8; 64] = [0u8; 64]
+            let .Some((op0, _, l0)) = dual_ring_cmd_pop(cc, mut scratch) else { assert false; return }
+            assert op0 == wire.CMD_SYNTH_KEY && l0 == 16u32
+            let .Some(k0) = wire.decode_cmd_synth_key(scratch[0u64..16u64]) else { assert false; return }
+            assert k0.key == 69u32 && k0.action == wire.SYNTH_KEY_ACTION_DOWN && k0.mods == 1u8 && k0.hold_ticks == 3u32
+
+            let .Some((op1, _, l1)) = dual_ring_cmd_pop(cc, mut scratch) else { assert false; return }
+            assert op1 == wire.CMD_SYNTH_KEY && l1 == 16u32
+            let .Some(k1) = wire.decode_cmd_synth_key(scratch[0u64..16u64]) else { assert false; return }
+            assert k1.key == 69u32 && k1.action == wire.SYNTH_KEY_ACTION_UP && k1.hold_ticks == 0u32
+
+            let .Some((op2, _, _)) = dual_ring_cmd_pop(cc, mut scratch) else { assert false; return }
+            assert op2 == wire.CMD_SYNTH_MOUSE
+            let .Some(m2) = wire.decode_cmd_synth_mouse(scratch[0u64..16u64]) else { assert false; return }
+            assert m2.x == 100.0f32 && m2.y == 50.0f32 && m2.button == 1u8 && m2.action == wire.SYNTH_MOUSE_ACTION_DOWN && m2.flags == 0u32
+
+            let .Some((op3, _, _)) = dual_ring_cmd_pop(cc, mut scratch) else { assert false; return }
+            assert op3 == wire.CMD_SYNTH_MOUSE
+            let .Some(m3) = wire.decode_cmd_synth_mouse(scratch[0u64..16u64]) else { assert false; return }
+            assert m3.action == wire.SYNTH_MOUSE_ACTION_WAIT_TICKS && m3.flags == 2u32
+
+            let .Some((op4, _, _)) = dual_ring_cmd_pop(cc, mut scratch) else { assert false; return }
+            assert op4 == wire.CMD_SYNTH_MOUSE
+            let .Some(m4) = wire.decode_cmd_synth_mouse(scratch[0u64..16u64]) else { assert false; return }
+            assert m4.action == wire.SYNTH_MOUSE_ACTION_UP
+
+            let .Some((op5, _, _)) = dual_ring_cmd_pop(cc, mut scratch) else { assert false; return }
+            assert op5 == wire.CMD_SYNTH_MOUSE
+            let .Some(m5) = wire.decode_cmd_synth_mouse(scratch[0u64..16u64]) else { assert false; return }
+            assert m5.action == wire.SYNTH_MOUSE_ACTION_SCROLL && m5.y == -1.0f32
+
+            assert dual_ring_cmd_pop(cc, mut scratch) is .None
+            assert dual_ring_cmd_pop(sc, mut scratch) is .None
+
+            // POST /act type_text("iron") followed by key("Enter") in the same tick preserves strict FIFO order.
+            let req_type: Vec<u8> = test_http_req("POST", "/act", "tok-cs", 43299u32, "{\"type\":\"type_text\",\"text\":\"iron\"}")
+            let req_enter: Vec<u8> = test_http_req("POST", "/act", "tok-cs", 43299u32, "{\"type\":\"key\",\"key\":\"Enter\"}")
+            let .Some(r_type) = dispatch_agent_http(mut c0, mut ui_ctx, 2i32, req_type.view_of()) else { assert false; return }
+            let .Some(r_enter) = dispatch_agent_http(mut c0, mut ui_ctx, 3i32, req_enter.view_of()) else { assert false; return }
+            assert test_w6_split_http(r_type.view_of()).1 == "{\"ok\":true}"
+            assert test_w6_split_http(r_enter.view_of()).1 == "{\"ok\":true}"
+            assert c0.agent.pending_world_actions.is_empty()
+            assert drain_agent_actions(mut c0)
+            assert drain_world_actions(mut c0)
+            assert c0.typed_chars.is_empty()
+
+            let .Some((opt0, _, lt0)) = dual_ring_cmd_pop(cc, mut scratch) else { assert false; return }
+            assert opt0 == wire.CMD_CLIPBOARD && lt0 == 8u32 && scratch[0u64] == 2u8
+            assert scratch[4u64] == 'i' && scratch[5u64] == 'r' && scratch[6u64] == 'o' && scratch[7u64] == 'n'
+            let .Some((opt1, _, lt1)) = dual_ring_cmd_pop(cc, mut scratch) else { assert false; return }
+            assert opt1 == wire.CMD_SYNTH_KEY && lt1 == 16u32
+            let .Some(ke0) = wire.decode_cmd_synth_key(scratch[0u64..16u64]) else { assert false; return }
+            assert ke0.key == 257u32 && ke0.action == wire.SYNTH_KEY_ACTION_DOWN && ke0.hold_ticks == 1u32
+            let .Some((opt2, _, lt2)) = dual_ring_cmd_pop(cc, mut scratch) else { assert false; return }
+            assert opt2 == wire.CMD_SYNTH_KEY && lt2 == 16u32
+            let .Some(ke1) = wire.decode_cmd_synth_key(scratch[0u64..16u64]) else { assert false; return }
+            assert ke1.key == 257u32 && ke1.action == wire.SYNTH_KEY_ACTION_UP && ke1.hold_ticks == 0u32
+            assert dual_ring_cmd_pop(cc, mut scratch) is .None
+
+            // Direct WorldAction.TypeText callers also skip push_utf8_typed_chars when host_synth_input is true.
+            c0.agent.pending_world_actions.push(.TypeText { text: "iron" })
+            assert drain_world_actions(mut c0)
+            assert c0.typed_chars.is_empty()
+            let .Some((opc, _, lc)) = dual_ring_cmd_pop(cc, mut scratch) else { assert false; return }
+            assert opc == wire.CMD_CLIPBOARD && lc == 8u32 && scratch[0u64] == 2u8 && scratch[4u64] == 'i'
+
+            // Toggling back to false restores offline TypeText and keys_down behavior, and offline
+            // scroll / relative mouse_move do not overwrite the virtual cursor position.
+            assert apply_config_inner(mut c0, 0u64, CFG_AGENT_HOST_SYNTH_INPUT.clone(), "false") == 0i32
+            let .Some(a_off) = agent.parse_action_json("{\"type\":\"key\",\"key\":\"w\",\"action\":\"down\"}") else { assert false; return }
+            let .Some(a_mv) = agent.parse_action_json("{\"type\":\"mouse_move\",\"x\":200,\"y\":150}") else { assert false; return }
+            let .Some(a_rel) = agent.parse_action_json("{\"type\":\"mouse_move\",\"dx\":-10,\"dy\":5,\"relative\":true}") else { assert false; return }
+            let .Some(a_oscr) = agent.parse_action_json("{\"type\":\"scroll\",\"dx\":1,\"dy\":-3}") else { assert false; return }
+            agent.apply_action(mut c0.agent, mut c0.frame, mut ui_ctx, move a_off)
+            agent.apply_action(mut c0.agent, mut c0.frame, mut ui_ctx, move a_mv)
+            agent.apply_action(mut c0.agent, mut c0.frame, mut ui_ctx, move a_rel)
+            agent.apply_action(mut c0.agent, mut c0.frame, mut ui_ctx, move a_oscr)
+            assert drain_agent_actions(mut c0)
+            assert bitmap_get(c0.keys_down, marrow.KEY_W)
+            assert dual_ring_cmd_pop(cc, mut scratch) is .None
+            let .Some(vm1) = rt_gl_aux_step_agent_mouse(0.0f32, 0.0f32) else { assert false; return }
+            assert vm1.x == 200.0f32 && vm1.y == 150.0f32
+            let .Some(vm2) = rt_gl_aux_step_agent_mouse(0.0f32, 0.0f32) else { assert false; return }
+            assert vm2.x == 200.0f32 && vm2.y == 150.0f32
+
+            c0.agent.pending_world_actions.push(.TypeText { text: "ok" })
+            assert drain_world_actions(mut c0)
+            assert c0.typed_chars.len() == 2u64
+
+            // client/server telemetry config keys validate JSON and surface in GET /state.
+            assert apply_config_inner(mut c0, 0u64, CFG_AGENT_CLIENT_STATE_JSON.clone(), "bad") == -2i32
+            assert apply_config_inner(mut c0, 0u64, CFG_AGENT_SERVER_STATE_JSON.clone(), "[]") == -2i32
+            assert apply_config_inner(mut c0, 0u64, CFG_AGENT_CLIENT_STATE_JSON.clone(), "{\"ready\":true}") == 0i32
+            assert apply_config_inner(mut c0, 0u64, CFG_AGENT_SERVER_STATE_JSON.clone(), "{\"tick\":7}") == 0i32
+            let req: Vec<u8> = test_http_req("GET", "/state", "tok-cs", 43299u32, "")
+            let .Some(resp) = dispatch_agent_http(mut c0, mut ui_ctx, 1i32, req.view_of()) else { assert false; return }
+            let (_hdr, body): (str, str) = test_w6_split_http(resp.view_of())
+            assert body.contains("\"client\":{\"ready\":true}")
+            assert body.contains("\"server\":{\"tick\":7}")
+
+            // rt_shutdown resets host_synth_input to false so a later rt_init does not inherit it,
+            // while pre-init set_config after shutdown is still preserved across rt_init.
+            assert apply_config_inner(mut c0, 0u64, CFG_AGENT_HOST_SYNTH_INPUT.clone(), "true") == 0i32
+            assert c0.agent.host_synth_input
+            rt_slot_put<RuntimeCore>(ch, move c0)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            let c1: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            assert !c1.agent.host_synth_input
+            rt_slot_put<RuntimeCore>(ch, move c1)
+
+            rt_shutdown()
+            assert test_set_cfg(0u64, "agent.host_synth_input", "true") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            let c2: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            assert c2.agent.host_synth_input
+            rt_slot_put<RuntimeCore>(ch, move c2)
         }
     }
 }

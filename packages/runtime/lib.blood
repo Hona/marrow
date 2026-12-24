@@ -19,6 +19,9 @@ priv const CFG_BLOCK_FACTS_REGION: str = "marrow.block_facts_region"
 priv const CFG_TOOL_TABLE_REGION: str = "marrow.tool_table_region"
 priv const CFG_BLOODSTREAM_GEOM_DRAWN: str = "bloodstream.geom_drawn"
 priv const CFG_HOST_DIAG: str = "host.diag"
+priv const CFG_AGENT_CLIENT_STATE_JSON: str = "agent.client_state_json"
+priv const CFG_AGENT_SERVER_STATE_JSON: str = "agent.server_state_json"
+priv const CFG_AGENT_HOST_SYNTH_INPUT: str = "agent.host_synth_input"
 priv const CFG_GL_HOST_SHADOW_ADDR: str = "gl.host_shadow_addr"
 priv const CFG_MRHI_ARENA_REGION: str = "mrhi.arena_region"
 priv const RT_POLL_CONTROL_IDLE_INTERVAL_NS: u64 = 50_000_000u64
@@ -4046,87 +4049,215 @@ priv fn rt_finish_escape_press(
     extra_flags | cancel_bit
 }
 
+priv fn rt_push_synth_mouse_cmd(
+    mut core: RuntimeCore,
+    routes: RingRoutes,
+    x: f32,
+    y: f32,
+    button: u8,
+    action: u8,
+    flags: u32,
+) -> bool needs { sys.SysC } {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        return true
+    }
+    let btn: u8 = if button == 1u8 {
+        wire.SYNTH_MOUSE_BUTTON_RIGHT
+    } else if button == 2u8 {
+        wire.SYNTH_MOUSE_BUTTON_MIDDLE
+    } else {
+        wire.SYNTH_MOUSE_BUTTON_LEFT
+    }
+    let cmd: wire.SynthMouseCmd = wire.SynthMouseCmd {
+        x: x,
+        y: y,
+        button: btn,
+        action: action,
+        flags: flags,
+    }
+    let payload: [u8; 16] = [0u8; 16]
+    if wire.encode_cmd_synth_mouse(cmd, mut payload) != wire.CMD_SYNTH_MOUSE_BYTES {
+        return true
+    }
+    if rt_cmd_push_routed(routes, false, wire.CMD_SYNTH_MOUSE, 0u16, payload) {
+        return true
+    }
+    record_cmd_ring_drop(mut core, "pending synth mouse")
+    let _d: bool = rt_emit_diag(
+        core,
+        DIAG_SEV_ERROR,
+        DIAG_NO_MOD_SLOT,
+        "CMD_RING_FULL",
+        "command ring full: dropped pending synth mouse",
+    )
+    false
+}
+
+priv fn rt_push_synth_key_cmd(
+    mut core: RuntimeCore,
+    routes: RingRoutes,
+    code: u32,
+    action: u8,
+    mods: u8,
+    hold_ticks: u32,
+) -> bool needs { sys.SysC } {
+    let wire_act: u8 = if action == agent.KEY_ACTION_DOWN {
+        wire.SYNTH_KEY_ACTION_DOWN
+    } else if action == agent.KEY_ACTION_REPEAT {
+        wire.SYNTH_KEY_ACTION_REPEAT
+    } else {
+        wire.SYNTH_KEY_ACTION_UP
+    }
+    let cmd: wire.SynthKeyCmd = wire.SynthKeyCmd {
+        key: code,
+        action: wire_act,
+        mods: mods & wire.SYNTH_KEY_MODS_MASK,
+        flags: 0u16,
+        hold_ticks: hold_ticks,
+    }
+    let payload: [u8; 16] = [0u8; 16]
+    if wire.encode_cmd_synth_key(cmd, mut payload) != wire.CMD_SYNTH_KEY_BYTES {
+        return true
+    }
+    if rt_cmd_push_routed(routes, false, wire.CMD_SYNTH_KEY, 0u16, payload) {
+        return true
+    }
+    record_cmd_ring_drop(mut core, "pending synth key")
+    let _d: bool = rt_emit_diag(
+        core,
+        DIAG_SEV_ERROR,
+        DIAG_NO_MOD_SLOT,
+        "CMD_RING_FULL",
+        "command ring full: dropped pending synth key",
+    )
+    false
+}
+
+priv fn rt_map_agent_mouse_action(action: u8) -> u8 {
+    if action == agent.MOUSE_ACTION_DOWN {
+        wire.SYNTH_MOUSE_ACTION_DOWN
+    } else if action == agent.MOUSE_ACTION_MOVE {
+        wire.SYNTH_MOUSE_ACTION_MOVE
+    } else if action == agent.MOUSE_ACTION_SCROLL {
+        wire.SYNTH_MOUSE_ACTION_SCROLL
+    } else {
+        wire.SYNTH_MOUSE_ACTION_UP
+    }
+}
+
+priv fn drain_agent_host_synth_input(
+    mut core: RuntimeCore,
+    routes: RingRoutes,
+    has_client_cmd_ring: bool,
+) -> bool needs { sys.SysC } {
+    let ok: bool = true
+    let ordered: Vec<agent.PendingInput> = agent.take_pending_input(mut core.agent)
+    let keys: Vec<(u32, u8)> = agent.take_pending_keys(mut core.agent)
+    let mouse_events: Vec<agent.PendingMouse> = agent.take_pending_mouse(mut core.agent)
+    if !has_client_cmd_ring {
+        return true
+    }
+    let oi: u64 = 0u64
+    while oi < ordered.len() {
+        match ordered[oi] {
+            .Key { code, action, mods, hold_ticks } => {
+                if !rt_push_synth_key_cmd(mut core, routes, code, action, mods, hold_ticks) {
+                    ok = false
+                }
+            },
+            .Mouse { x, y, button, action, flags } => {
+                let wire_act: u8 = rt_map_agent_mouse_action(action)
+                if !rt_push_synth_mouse_cmd(mut core, routes, x, y, button, wire_act, flags) {
+                    ok = false
+                }
+            },
+            .WaitTicks { ticks } => {
+                if ticks > 0u32 {
+                    if !rt_push_synth_mouse_cmd(mut core, routes, 0.0f32, 0.0f32, 0u8, wire.SYNTH_MOUSE_ACTION_WAIT_TICKS, ticks) {
+                        ok = false
+                    }
+                }
+            },
+            .TypeText { text } => {
+                if !push_type_text_cmd(mut core, routes, text) {
+                    ok = false
+                }
+            },
+        }
+        oi += 1u64
+    }
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        if !rt_push_synth_key_cmd(mut core, routes, keys[ki].0, keys[ki].1, 0u8, 0u32) {
+            ok = false
+        }
+        ki += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < mouse_events.len() {
+        let ev: agent.PendingMouse = mouse_events[mi]
+        let wire_act: u8 = rt_map_agent_mouse_action(ev.action)
+        if !rt_push_synth_mouse_cmd(mut core, routes, ev.x, ev.y, ev.button, wire_act, wire.SYNTH_MOUSE_FLAG_FRAMEBUFFER) {
+            ok = false
+        }
+        mi += 1u64
+    }
+    ok
+}
+
 priv fn drain_agent_actions(
     mut core: RuntimeCore,
 ) -> bool needs { sys.SysC, RtC } {
     let all_cmds_ok: bool = true
-    let keys: Vec<(u32, u8)> = agent.take_pending_keys(mut core.agent)
-    let ki: u64 = 0u64
-    while ki < keys.len() {
-        let code: u32 = keys[ki].0
-        let act: u8 = keys[ki].1
-        let is_down: bool = act == agent.KEY_ACTION_DOWN
-        if is_down {
-            core.keys_down = bitmap_set(mut core.keys_down, code, true)
-            core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, code, true)
-            core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, code, true)
-        } else {
-            core.keys_down = bitmap_set(mut core.keys_down, code, false)
-        }
-        rt_gl_aux_record_agent_key(code, is_down)
-        ki += 1u64
-    }
-
     let routes: RingRoutes = ring_routes_from_frame(core.frame.bytes)
     core.ring_routes = routes
     core.diag_ring_addr = routes.diag
     let has_cmd_ring: bool = routes.is_dual || routes.legacy_cmd != 0u64
+    let has_client_cmd_ring: bool = if routes.is_dual {
+        routes.client_cmd != 0u64
+    } else {
+        routes.legacy_cmd != 0u64
+    }
 
-    let mouse_events: Vec<agent.PendingMouse> = agent.take_pending_mouse(mut core.agent)
-    if mouse_events.len() > 0u64 {
-        rt_gl_aux_record_agent_mouse(mouse_events.view_of())
-        let has_client_cmd_ring: bool = if routes.is_dual {
-            routes.client_cmd != 0u64
-        } else {
-            routes.legacy_cmd != 0u64
+    if core.agent.host_synth_input {
+        if !drain_agent_host_synth_input(mut core, routes, has_client_cmd_ring) {
+            all_cmds_ok = false
         }
-        let mc_screen_open: bool = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN) != 0u32
-        let panel_open: bool = rt_has_open_marrow_panel(core)
-        rt_record_agent_mouse_mirror(mouse_events.view_of(), !mc_screen_open && !panel_open)
-        if has_client_cmd_ring && mc_screen_open && !panel_open {
-            let payload: [u8; 16] = [0u8; 16]
-            let mi: u64 = 0u64
-            while mi < mouse_events.len() {
-                let ev: agent.PendingMouse = mouse_events[mi]
-                if !std.f32.is_finite(ev.x) || !std.f32.is_finite(ev.y) {
-                    mi += 1u64
-                    continue
-                }
-                let btn: u8 = if ev.button == 1u8 {
-                    wire.SYNTH_MOUSE_BUTTON_RIGHT
-                } else if ev.button == 2u8 {
-                    wire.SYNTH_MOUSE_BUTTON_MIDDLE
-                } else {
-                    wire.SYNTH_MOUSE_BUTTON_LEFT
-                }
-                let act: u8 = if ev.action == agent.MOUSE_ACTION_DOWN {
-                    wire.SYNTH_MOUSE_ACTION_DOWN
-                } else if ev.action == agent.MOUSE_ACTION_MOVE {
-                    wire.SYNTH_MOUSE_ACTION_MOVE
-                } else {
-                    wire.SYNTH_MOUSE_ACTION_UP
-                }
-                let cmd: wire.SynthMouseCmd = wire.SynthMouseCmd {
-                    x: ev.x,
-                    y: ev.y,
-                    button: btn,
-                    action: act,
-                    flags: wire.SYNTH_MOUSE_FLAG_FRAMEBUFFER,
-                }
-                if wire.encode_cmd_synth_mouse(cmd, mut payload) == wire.CMD_SYNTH_MOUSE_BYTES {
-                    if !rt_cmd_push_routed(routes, false, wire.CMD_SYNTH_MOUSE, 0u16, payload) {
-                        record_cmd_ring_drop(mut core, "pending synth mouse")
-                        let _d: bool = rt_emit_diag(
-                            core,
-                            DIAG_SEV_ERROR,
-                            DIAG_NO_MOD_SLOT,
-                            "CMD_RING_FULL",
-                            "command ring full: dropped pending synth mouse",
-                        )
+    } else {
+        let _unused_ordered: Vec<agent.PendingInput> = agent.take_pending_input(mut core.agent)
+        let keys: Vec<(u32, u8)> = agent.take_pending_keys(mut core.agent)
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let code: u32 = keys[ki].0
+            let act: u8 = keys[ki].1
+            let is_down: bool = act == agent.KEY_ACTION_DOWN
+            if is_down {
+                core.keys_down = bitmap_set(mut core.keys_down, code, true)
+                core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, code, true)
+                core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, code, true)
+            } else {
+                core.keys_down = bitmap_set(mut core.keys_down, code, false)
+            }
+            rt_gl_aux_record_agent_key(code, is_down)
+            ki += 1u64
+        }
+
+        let mouse_events: Vec<agent.PendingMouse> = agent.take_pending_mouse(mut core.agent)
+        if mouse_events.len() > 0u64 {
+            rt_gl_aux_record_agent_mouse(mouse_events.view_of())
+            let mc_screen_open: bool = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN) != 0u32
+            let panel_open: bool = rt_has_open_marrow_panel(core)
+            rt_record_agent_mouse_mirror(mouse_events.view_of(), !mc_screen_open && !panel_open)
+            if has_client_cmd_ring && mc_screen_open && !panel_open {
+                let mi: u64 = 0u64
+                while mi < mouse_events.len() {
+                    let ev: agent.PendingMouse = mouse_events[mi]
+                    let act: u8 = rt_map_agent_mouse_action(ev.action)
+                    if !rt_push_synth_mouse_cmd(mut core, routes, ev.x, ev.y, ev.button, act, wire.SYNTH_MOUSE_FLAG_FRAMEBUFFER) {
                         all_cmds_ok = false
                     }
+                    mi += 1u64
                 }
-                mi += 1u64
             }
         }
     }
@@ -4923,7 +5054,13 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
 
 priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
     // Host diagnostics are for GET /state readers, not a setting mods should reload for.
-    if key == CFG_HOST_DIAG || key == CFG_HOST_SVC_CAPS_MASK || key == CFG_WORLD_SEED {
+    if key == CFG_HOST_DIAG
+        || key == CFG_HOST_SVC_CAPS_MASK
+        || key == CFG_WORLD_SEED
+        || key == CFG_AGENT_CLIENT_STATE_JSON
+        || key == CFG_AGENT_SERVER_STATE_JSON
+        || key == CFG_AGENT_HOST_SYNTH_INPUT
+    {
         return false
     }
     if key == "bloodstream.zip_pack" && !rt_is_valid_zip_pack_cfg(val) {
@@ -7297,6 +7434,7 @@ priv fn rt_agent_has_pending_work(a: agent.AgentServer) -> bool {
     if a.pending_cmds.len() > 0u64
         || a.pending_keys.len() > 0u64
         || a.pending_mouse.len() > 0u64
+        || a.pending_input.len() > 0u64
         || a.pending_reloads.len() > 0u64
         || a.pending_shots.len() > 0u64
         || a.pending_knobs.len() > 0u64
@@ -7499,7 +7637,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
 
     let mc_ver: u32 = wire.get_u32_le(core_sl56[0u64].frame.bytes, wire.HF_MC_VERSION_ID)
     let hflags: u32 = wire.get_u32_le(core_sl56[0u64].frame.bytes, wire.HF_HOST_FLAGS)
-    core_sl56[0u64].mc_version = if mc_ver != 0u32 { mc_ver } else { wire.MC_26_1_2 }
+    core_sl56[0u64].mc_version = if mc_ver != 0u32 { mc_ver } else { wire.MC_26_4_1 }
     core_sl56[0u64].mc_ver_str = format_mc_version(core_sl56[0u64].mc_version)
     core_sl56[0u64].host_flags = hflags | core_sl56[0u64].config_flags
     if !core_sl56[0u64].host_svc_caps_explicit {
@@ -7636,6 +7774,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         apply_pack_and_knobs(mut core_sl56[0u64], p, true, ks)
     }
 
+    let prev_host_synth_input: bool = core_sl56[0u64].agent.host_synth_input
     if (core_sl56[0u64].host_flags & wire.HOST_FLAG_AGENT) != 0u32 && core_sl56[0u64].game_dir.len() > 0u64 {
         core_sl56[0u64].agent = agent.start_server(core_sl56[0u64].game_dir, core_sl56[0u64].mc_ver_str, core_sl56[0u64].agent_port_hint)
         if core_sl56[0u64].agent.ready && core_sl56[0u64].agent_port_hint != 0u32 && core_sl56[0u64].agent.port != core_sl56[0u64].agent_port_hint {
@@ -7652,6 +7791,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     } else {
         core_sl56[0u64].agent = agent.new_offline(core_sl56[0u64].game_dir, core_sl56[0u64].mc_ver_str, "", 0u32)
     }
+    core_sl56[0u64].agent.host_synth_input = prev_host_synth_input
 
     if core_sl56[0u64].mod_count < BUILTIN_MOD_COUNT {
         core_sl56[0u64].mod_count = BUILTIN_MOD_COUNT
@@ -7815,6 +7955,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].active_dyn_slots_valid = false
     core_sl59[0u64].agent.active_mods = 0u32
     core_sl59[0u64].agent.failed_mods = 0u32
+    core_sl59[0u64].agent.host_synth_input = false
+    core_sl59[0u64].agent.pending_input.clear()
     core_sl59[0u64].bot_driving = false
     core_sl59[0u64].bot_hotbar_key = 0u32
     rt_reset_agent_mouse_mirror()
@@ -9660,6 +9802,16 @@ priv fn apply_config_inner(
         return 0i32
     } else if key == CFG_HOST_DIAG {
         return if agent.set_host_diag_json(mut core.agent, val) { 0i32 } else { -2i32 }
+    } else if key == CFG_AGENT_CLIENT_STATE_JSON {
+        return if agent.set_client_state_json(mut core.agent, val) { 0i32 } else { -2i32 }
+    } else if key == CFG_AGENT_SERVER_STATE_JSON {
+        return if agent.set_server_state_json(mut core.agent, val) { 0i32 } else { -2i32 }
+    } else if key == CFG_AGENT_HOST_SYNTH_INPUT {
+        let .Some(enabled) = parse_bool_cfg(val) else {
+            return -2i32
+        }
+        core.agent.host_synth_input = enabled
+        return 0i32
     } else if key == "agent.world_probe_json" {
         return if agent.set_world_probe_json(mut core.agent, val) { 0i32 } else { -2i32 }
     } else if key == "fog.rgba" {

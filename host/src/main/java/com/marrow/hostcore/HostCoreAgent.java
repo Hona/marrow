@@ -981,6 +981,7 @@ public final class HostCoreAgent {
         private final AtomicLong skippedCount = new AtomicLong();
         private final AtomicLong errorCount = new AtomicLong();
         private final AtomicBoolean windowingPatched = new AtomicBoolean();
+        private final AtomicBoolean mousePatched = new AtomicBoolean();
         private final AtomicReference<String> headlessPatchFailure = new AtomicReference<>();
 
         public CoreClassTransformer(boolean headless, boolean dedicatedServer, HostDiagRing diag) {
@@ -997,6 +998,9 @@ public final class HostCoreAgent {
 
         /** Returns {@code true} once {@code SDLVideo} or {@code GLFW} has been patched for headless mode. */
         public boolean isWindowingPatched() { return windowingPatched.get(); }
+
+        /** Returns {@code true} once {@code SDLMouse} has been patched for headless mode. */
+        public boolean isMousePatched() { return mousePatched.get(); }
 
         /** Returns the first recorded headless SDL3 patch failure message, or {@code null} if none occurred. */
         public String headlessPatchFailure() { return headlessPatchFailure.get(); }
@@ -1020,6 +1024,27 @@ public final class HostCoreAgent {
                     "[Marrow] Headless client startup aborted because no windowing class ("
                         + SDL_VIDEO_INTERNAL_NAME + " or " + GLFW_INTERNAL_NAME
                         + ") was patched; refusing to open a visible window.");
+            }
+        }
+
+        /**
+         * Fails closed with {@link IllegalStateException} when {@code headless && !dedicatedServer}
+         * and either a headless SDL3 patch failed or {@code SDLMouse} has not been patched yet.
+         * No-op on dedicated servers and non-headless runs.
+         */
+        public void requireHeadlessMousePatched() {
+            if (!headless || dedicatedServer) {
+                return;
+            }
+            String failure = headlessPatchFailure.get();
+            if (failure != null) {
+                throw new IllegalStateException(
+                    "[Marrow] Headless simulated focus refused because headless patching failed: " + failure);
+            }
+            if (!mousePatched.get()) {
+                throw new IllegalStateException(
+                    "[Marrow] Headless simulated focus refused because " + SDL_MOUSE_INTERNAL_NAME
+                        + " was not patched; refusing to risk grabbing or warping the desktop mouse.");
             }
         }
 
@@ -1063,6 +1088,8 @@ public final class HostCoreAgent {
                 }
                 if (SDL_VIDEO_INTERNAL_NAME.equals(className)) {
                     windowingPatched.set(true);
+                } else if (SDL_MOUSE_INTERNAL_NAME.equals(className)) {
+                    mousePatched.set(true);
                 }
                 transformedCount.incrementAndGet();
                 return patched;
@@ -1149,6 +1176,23 @@ public final class HostCoreAgent {
                         + "refusing to open a visible window.");
             }
             tx.requireHeadlessWindowingPatched();
+        }
+
+        /**
+         * Verifies that headless {@code SDLMouse} was patched before enabling simulated window focus
+         * (which permits vanilla {@code MouseHandler.grabMouse()}). No-op when {@code !headless || dedicatedServer}.
+         */
+        public static void requireHeadlessMousePatched(boolean headless, boolean dedicatedServer) {
+            if (!headless || dedicatedServer) {
+                return;
+            }
+            CoreClassTransformer tx = activeTransformer;
+            if (tx == null) {
+                throw new IllegalStateException(
+                    "[Marrow] Headless simulated focus refused because CoreClassTransformer is not installed; "
+                        + "refusing to risk grabbing or warping the desktop mouse.");
+            }
+            tx.requireHeadlessMousePatched();
         }
 
         static void retransformLoadedHeadlessClasses(
@@ -1288,6 +1332,8 @@ public final class HostCoreAgent {
 
             if (mcVersion == HostAbi.MC_26_4_1) {
                 final boolean ded = server;
+                final boolean agent264 = agent;
+                final boolean headless264 = headless;
                 final HostDiagRing diag264 = runtime.diagnostics();
                 final Map<ClassLoader, ClassHierarchyResolver> resolverCache264 =
                     java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
@@ -1307,7 +1353,7 @@ public final class HostCoreAgent {
                             || className.startsWith("sun/")) {
                             return null;
                         }
-                        boolean hitCore = Mc264Hooks.isTargetClass(className, ded);
+                        boolean hitCore = Mc264Hooks.isTargetClass(className, ded, agent264, headless264);
                         boolean hitAccel = Mc264RenderAccelHooks.isTargetClass(className, ded);
                         boolean hitTerrain = Mc264TerrainHooks.isTargetClass(className, ded);
                         boolean hitScene = Mc264SceneHooks.isTargetClass(className, ded);
@@ -1320,7 +1366,7 @@ public final class HostCoreAgent {
                             byte[] cur = classfileBuffer;
                             boolean changed = false;
                             if (hitCore) {
-                                byte[] p = Mc264Hooks.patchClass(className, cur, ded, resolver);
+                                byte[] p = Mc264Hooks.patchClass(className, cur, ded, agent264, headless264, resolver);
                                 if (p != null) {
                                     cur = p;
                                     changed = true;
@@ -1359,7 +1405,7 @@ public final class HostCoreAgent {
                 };
                 // 1. Eagerly initialize Mc264Hooks, Mc264RenderAccelHooks, and ClassFileHooker (none references net.minecraft.*)
                 //    BEFORE registering tx264 to prevent re-entrant LinkageError inside transform().
-                int targetCount264 = Mc264Hooks.targetClasses(ded).size()
+                int targetCount264 = Mc264Hooks.targetClasses(ded, agent264, headless264).size()
                     + Mc264RenderAccelHooks.targetClasses(ded).size()
                     + Mc264TerrainHooks.targetClasses(ded).size()
                     + Mc264SceneHooks.targetClasses(ded).size();

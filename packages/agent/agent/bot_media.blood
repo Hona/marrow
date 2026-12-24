@@ -879,6 +879,13 @@ priv fn dispatch_world_act(
                 return ok_resp()
             }
         }
+        if srv.host_synth_input {
+            if srv.pending_input.len() >= MAX_PENDING_WORLD_ACTIONS * 4u64 {
+                return build_json_response(503u16, "{\"error\":\"queue_full\"}")
+            }
+            srv.pending_input.push(.TypeText { text: move text })
+            return ok_resp()
+        }
         return push_world_action(mut srv, .TypeText { text: move text })
     }
     if kind == "set_pack" {

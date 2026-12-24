@@ -74,6 +74,50 @@ public final class InputDpiSyncTest {
         eq(InputDpiNormalizer.sdlButton(2), 2, "SDL middle button");
         eq(InputDpiNormalizer.sdlButton(3), 1, "SDL right button");
         eq(InputDpiNormalizer.sdlButton(0), -1, "invalid SDL button");
+
+        // Exact GLFW <-> SDL3 round-trip across every mapped scancode, modifier bitmask, and button.
+        int mappedScans = 0;
+        for (int scan = 0; scan < 512; scan++) {
+            int glfw = InputDpiNormalizer.sdlKey(scan);
+            if (glfw != -1) {
+                mappedScans++;
+                eq(InputDpiNormalizer.glfwToSdlScancode(glfw), scan, "round-trip scan " + scan + " -> glfw " + glfw);
+            }
+        }
+        int mappedGlfw = 0;
+        for (int glfw = 0; glfw < 512; glfw++) {
+            int scan = InputDpiNormalizer.glfwToSdlScancode(glfw);
+            if (scan != -1) {
+                mappedGlfw++;
+                eq(InputDpiNormalizer.sdlKey(scan), glfw, "round-trip glfw " + glfw + " -> scan " + scan);
+            }
+        }
+        eq(mappedGlfw, mappedScans, "sdlKey and glfwToSdlScancode are a strict bijection");
+        eq(InputDpiNormalizer.glfwToSdlScancode(-1), -1, "negative GLFW key");
+        eq(InputDpiNormalizer.glfwToSdlScancode(999), -1, "unknown GLFW key");
+
+        eq(InputDpiNormalizer.glfwToSdlMods(InputDpiNormalizer.MOD_SHIFT), 0x0001, "GLFW shift -> SDL LSHIFT");
+        eq(InputDpiNormalizer.glfwToSdlMods(InputDpiNormalizer.MOD_CTRL), 0x0040, "GLFW ctrl -> SDL LCTRL");
+        eq(InputDpiNormalizer.glfwToSdlMods(InputDpiNormalizer.MOD_ALT), 0x0100, "GLFW alt -> SDL LALT");
+        eq(InputDpiNormalizer.glfwToSdlMods(InputDpiNormalizer.MOD_SUPER), 0x0400, "GLFW super -> SDL LGUI");
+        for (int m = 0; m <= InputDpiNormalizer.MOD_MASK; m++) {
+            int sdlM = InputDpiNormalizer.glfwToSdlMods(m);
+            eq(InputDpiNormalizer.sdlMods(sdlM), m, "round-trip mods " + m);
+        }
+
+        eq(InputDpiNormalizer.glfwToSdlButton(0), 1, "GLFW left -> SDL 1");
+        eq(InputDpiNormalizer.glfwToSdlButton(1), 3, "GLFW right -> SDL 3");
+        eq(InputDpiNormalizer.glfwToSdlButton(2), 2, "GLFW middle -> SDL 2");
+        for (int b = 0; b < 32; b++) {
+            int sdlB = InputDpiNormalizer.glfwToSdlButton(b);
+            eq(InputDpiNormalizer.sdlButton(sdlB), b, "round-trip GLFW button " + b);
+        }
+        for (int sb = 1; sb <= 32; sb++) {
+            int b = InputDpiNormalizer.sdlButton(sb);
+            eq(InputDpiNormalizer.glfwToSdlButton(b), sb, "round-trip SDL button " + sb);
+        }
+        eq(InputDpiNormalizer.glfwToSdlButton(-1), -1, "negative GLFW button");
+        eq(InputDpiNormalizer.glfwToSdlButton(32), -1, "out-of-range GLFW button");
     }
 
     private static void testRetinaViewportAndMouse() {

@@ -602,15 +602,24 @@ public final class Mc264HooksTest {
 
         // Fail-closed before any windowing class is patched.
         check(!tx.isWindowingPatched(), "windowing initially unpatched");
+        check(!tx.isMousePatched(), "mouse initially unpatched");
         checkThrowsIse(tx::requireHeadlessWindowingPatched, "unpatched headless client fails closed");
+        checkThrowsIse(tx::requireHeadlessMousePatched, "unpatched headless mouse fails closed");
         dedServer.requireHeadlessWindowingPatched();
+        dedServer.requireHeadlessMousePatched();
         nonHeadless.requireHeadlessWindowingPatched();
+        nonHeadless.requireHeadlessMousePatched();
         HostCoreAgent.Boot.shutdown();
         checkThrowsIse(
             () -> HostCoreAgent.Boot.requireHeadlessWindowingPatched(true, false),
             "Boot.requireHeadlessWindowingPatched fails closed without active transformer");
+        checkThrowsIse(
+            () -> HostCoreAgent.Boot.requireHeadlessMousePatched(true, false),
+            "Boot.requireHeadlessMousePatched fails closed without active transformer");
         HostCoreAgent.Boot.requireHeadlessWindowingPatched(true, true);
         HostCoreAgent.Boot.requireHeadlessWindowingPatched(false, false);
+        HostCoreAgent.Boot.requireHeadlessMousePatched(true, true);
+        HostCoreAgent.Boot.requireHeadlessMousePatched(false, false);
 
         byte[] rawVideo = buildSyntheticSdlVideo(true);
         byte[] rawMouse = buildSyntheticSdlMouse(true);
@@ -625,8 +634,10 @@ public final class Mc264HooksTest {
         byte[] patMisc = tx.transform(null, HostCoreAgent.SDL_MISC_INTERNAL_NAME, null, null, rawMisc);
         check(patVideo != null && patMouse != null && patClip != null && patMisc != null, "all 4 SDL3 stubs patched");
         check(tx.isWindowingPatched(), "windowingPatched set after SDLVideo transform");
+        check(tx.isMousePatched(), "mousePatched set after SDLMouse transform");
         check(tx.headlessPatchFailure() == null, "no headlessPatchFailure after valid SDL3 transforms");
         tx.requireHeadlessWindowingPatched();
+        tx.requireHeadlessMousePatched();
 
         ClassHierarchyResolver resolver = ClassFileHooker.offlineResolver(null);
         check(ClassFileHooker.verify(patVideo, resolver).isEmpty(), "synthetic SDLVideo verifies with 0 errors");
@@ -788,6 +799,7 @@ public final class Mc264HooksTest {
             () -> tx.transform(null, HostCoreAgent.SDL_MOUSE_INTERNAL_NAME, null, null, incompleteMouse),
             "incomplete SDLMouse throws IllegalStateException");
         checkThrowsIse(tx::requireHeadlessWindowingPatched, "requireHeadlessWindowingPatched fails after bad SDLMouse");
+        checkThrowsIse(tx::requireHeadlessMousePatched, "requireHeadlessMousePatched fails after bad SDLMouse");
 
         // Already-loaded SDLVideo: fails closed if retransform unsupported, retransforms if supported.
         HostCoreAgent.CoreClassTransformer rtTx = new HostCoreAgent.CoreClassTransformer(true, false, new HostDiagRing(16, 0L));
@@ -914,8 +926,9 @@ public final class Mc264HooksTest {
                 verified++;
             }
         }
-        check(tx.isWindowingPatched() && tx.headlessPatchFailure() == null, "real SDL3 patch state healthy");
+        check(tx.isWindowingPatched() && tx.isMousePatched() && tx.headlessPatchFailure() == null, "real SDL3 patch state healthy");
         tx.requireHeadlessWindowingPatched();
+        tx.requireHeadlessMousePatched();
         return verified;
     }
 
@@ -3816,7 +3829,11 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 20, "expected 20 dedicated-server target classes, got " + serverTargets.size());
-        check(clientTargets.size() == 40, "expected 40 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 40,
+            "expected 40 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 41,
+            "expected 41 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 42, "expected 42 client target classes, got " + clientTargets.size());
         for (String cls : List.of(Mc264Hooks.CLS_ENTITY, Mc264Hooks.CLS_SERVER_PLAYER, Mc264Hooks.CLS_ENTITY_STORAGE)) {
             check(Mc264Hooks.isTargetClass(cls, true), "server targets " + cls);
             check(Mc264Hooks.isTargetClass(cls, false), "client targets " + cls);
@@ -3931,6 +3948,30 @@ public final class Mc264HooksTest {
         check("marrow.audio_cmd_ring".equals(HostCoreRuntime.CFG_AUDIO_CMD_RING), "audio cmd config key");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WINDOW, false), "client targets Window");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WINDOW, true), "dedicated server skips Window");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_INPUT_CONSTANTS, false), "client full set targets InputConstants");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_INPUT_CONSTANTS, true), "dedicated server skips InputConstants");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TEXT_INPUT_MANAGER, false), "client full set targets TextInputManager");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TEXT_INPUT_MANAGER, true), "dedicated server skips TextInputManager");
+        // Agent-off runs must not install any agent-only or headless-agent hooks (zero overhead).
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TEXT_INPUT_MANAGER, false, false, false), "agent=false skips TextInputManager");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TEXT_INPUT_MANAGER, false, false, true), "agent=false headless=true skips TextInputManager");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_INPUT_CONSTANTS, false, false, true), "agent=false skips InputConstants");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_WINDOW, false, false, true).stream()
+            .noneMatch(h -> "isFocused".equals(h.methodName())), "agent=false skips Window.isFocused");
+        // Non-headless agent runs track TextInputManager only, never faking focus or isKeyDown.
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TEXT_INPUT_MANAGER, false, true, false), "agent=true targets TextInputManager");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_INPUT_CONSTANTS, false, true, false), "headless=false skips InputConstants");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_WINDOW, false, true, false).stream()
+            .noneMatch(h -> "isFocused".equals(h.methodName())), "headless=false skips Window.isFocused");
+        // Headless agent runs install Window.isFocused (vetoReturnTrue), InputConstants.isKeyDown (vetoReturnTrue), and TextInputManager.
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_WINDOW, false, true, true).stream()
+            .anyMatch(h -> "isFocused".equals(h.methodName()) && h.vetoReturnTrue() && !h.invertVeto()),
+            "headless+agent hooks Window.isFocused returning true");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_INPUT_CONSTANTS, false, true, true).stream()
+            .anyMatch(h -> "isKeyDown".equals(h.methodName()) && h.vetoReturnTrue() && !h.invertVeto()),
+            "headless+agent hooks InputConstants.isKeyDown returning true");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TEXT_INPUT_MANAGER, false, true, true).size() == 2,
+            "agent hooks TextInputManager startTextInput(Object) and stopTextInput()");
         check(clientTargets.containsAll(serverTargets), "client targets include all server targets");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DEFAULT_ATTRIBUTES, true), "server targets DefaultAttributes");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ENTITY_RENDERERS, false), "client targets EntityRenderers");

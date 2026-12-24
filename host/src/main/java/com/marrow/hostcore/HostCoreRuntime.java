@@ -830,7 +830,15 @@ public final class HostCoreRuntime {
     public static final int PROBE_MAX_Y = 2047;
     /** Config key used to publish live sampled world-probe JSON into the agent's {@code GET /state}. */
     public static final String CFG_AGENT_WORLD_PROBE_JSON = "agent.world_probe_json";
+    /** Config key used to publish live client telemetry JSON into the agent's {@code GET /state}. */
+    public static final String CFG_AGENT_CLIENT_STATE_JSON = "agent.client_state_json";
+    /** Config key used to publish live server telemetry JSON into the agent's {@code GET /state}. */
+    public static final String CFG_AGENT_SERVER_STATE_JSON = "agent.server_state_json";
+    /** Config key enabling host-driven synthetic input routing for {@code POST /act}. */
+    public static final String CFG_AGENT_HOST_SYNTH_INPUT = "agent.host_synth_input";
     private volatile String lastPublishedWorldProbeJson;
+    private volatile String lastPublishedClientStateJson;
+    private volatile String lastPublishedServerStateJson;
 
     /** One requested {@code (dim, x, y, z)} block position sampled for the agent's {@code GET /state}. */
     public record ProbeBlockPos(int dim, int x, int y, int z) {}
@@ -4095,6 +4103,7 @@ public final class HostCoreRuntime {
         resetNetC2sDrainSchedule();
         flushAndClearWorldDir(targetWorldDir);
         lastPublishedWorldProbeJson = null;
+        lastPublishedServerStateJson = null;
         lastBlockBreakSuppressVanillaDrops.set(false);
         resetPlayerDestroyScopesOnTick();
         synchronized (packetArenaLock) {
@@ -4171,6 +4180,8 @@ public final class HostCoreRuntime {
         shutdownDone = true;
         resetNetC2sDrainSchedule();
         this.lastPublishedWorldProbeJson = null;
+        this.lastPublishedClientStateJson = null;
+        this.lastPublishedServerStateJson = null;
         this.blockEntityLutListener = null;
         this.blockEntityLutBytesScratch = null;
         this.blockEntityLutScratch = null;
@@ -5177,6 +5188,12 @@ public final class HostCoreRuntime {
                         "Client-only CMD_INPUT_WRITE arrived on serverCmd ring"
                     );
                     break;
+                case HostAbi.CMD_SYNTH_KEY:
+                    diagRing.warn(
+                        "CMD_WRONG_DOMAIN",
+                        "Client-only CMD_SYNTH_KEY arrived on serverCmd ring"
+                    );
+                    break;
                 default:
                     if (isKnownCommandOpcode(opcode)) {
                         forwardToServerCommandListener(opcode, flags, buf, payloadOff, payloadLen);
@@ -5874,6 +5891,44 @@ public final class HostCoreRuntime {
         return false;
     }
 
+    /**
+     * Publishes a client telemetry JSON object (or {@code ""} to clear) via
+     * {@value #CFG_AGENT_CLIENT_STATE_JSON}, gated on {@link #isAgentEnabled()} and deduplicated.
+     */
+    public boolean publishClientStateJson(String json) {
+        if (!agentEnabled || !backend.isBound()) {
+            return false;
+        }
+        String safe = json != null ? json : "";
+        if (safe.equals(lastPublishedClientStateJson)) {
+            return true;
+        }
+        if (setConfig(CFG_AGENT_CLIENT_STATE_JSON, safe) == 0) {
+            lastPublishedClientStateJson = safe;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Publishes a server telemetry JSON object (or {@code ""} to clear) via
+     * {@value #CFG_AGENT_SERVER_STATE_JSON}, gated on {@link #isAgentEnabled()} and deduplicated.
+     */
+    public boolean publishServerStateJson(String json) {
+        if (!agentEnabled || !backend.isBound()) {
+            return false;
+        }
+        String safe = json != null ? json : "";
+        if (safe.equals(lastPublishedServerStateJson)) {
+            return true;
+        }
+        if (setConfig(CFG_AGENT_SERVER_STATE_JSON, safe) == 0) {
+            lastPublishedServerStateJson = safe;
+            return true;
+        }
+        return false;
+    }
+
     /** Appends {@code value} as a properly escaped JSON string literal (including quotes). */
     public static void appendJsonString(StringBuilder sb, String value) {
         sb.append('"');
@@ -6280,7 +6335,7 @@ public final class HostCoreRuntime {
     }
 
     private static boolean isKnownCommandOpcode(int opcode) {
-        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_ACT;
+        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_SYNTH_KEY;
     }
 
     /** Returns the canonical {@code CMD_*} name for a {@link HostAbi} command opcode, or {@code "CMD_UNKNOWN"}. */
@@ -6327,6 +6382,7 @@ public final class HostCoreRuntime {
             case HostAbi.CMD_MRHI_RESOURCE -> "CMD_MRHI_RESOURCE";
             case HostAbi.CMD_INPUT_WRITE -> "CMD_INPUT_WRITE";
             case HostAbi.CMD_ACT -> "CMD_ACT";
+            case HostAbi.CMD_SYNTH_KEY -> "CMD_SYNTH_KEY";
             case HostAbi.CMD_WRAP -> "CMD_WRAP";
             default -> "CMD_UNKNOWN";
         };

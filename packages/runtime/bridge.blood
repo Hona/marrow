@@ -1613,6 +1613,27 @@ priv fn push_utf8_typed_chars(mut core: RuntimeCore, text: str) {
     }
 }
 
+priv fn push_type_text_cmd(mut core: RuntimeCore, cmd_ring: RingRoutes, text: str) -> bool needs { sys.SysC } {
+    if has_nul_byte(text) || text.len() == 0u64 {
+        return true
+    }
+    let raw: [u8] = text
+    let ring_cap: u64 = wire.CMD_MAX_PAYLOAD_BYTES - 4u64
+    let max_n: u64 = if MAX_ACT_TEXT_BYTES < ring_cap { MAX_ACT_TEXT_BYTES } else { ring_cap }
+    let n: u64 = utf8_floor_boundary(raw, max_n)
+    if n == 0u64 {
+        return true
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + n)
+    // op = 2 distinguishes typed-text injection from op = 1 OS clipboard write.
+    buf.push_byte(2u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_bytes(raw[0u64..n])
+    try_push_cmd(mut core, cmd_ring, wire.CMD_CLIPBOARD, 0u16, buf.view_of(), "TypeText")
+}
+
 priv fn reject_world_action(mut core: RuntimeCore, action: str, reason: str) {
     let msg: str = "world action ${action} rejected: ${reason}"
     core.last_error = msg.clone()
@@ -1829,7 +1850,7 @@ pub fn drain_world_actions(mut core: RuntimeCore) -> bool needs { sys.SysC } {
                         cmd_ring,
                         wire.CMD_EXEC,
                         0u16,
-                        "gamerule doDaylightCycle false",
+                        "gamerule minecraft:advance_time false",
                         "SetTime",
                     ) {
                         all_ok = false
@@ -1898,9 +1919,11 @@ pub fn drain_world_actions(mut core: RuntimeCore) -> bool needs { sys.SysC } {
             },
             .SelectHotbar { slot } => {
                 if slot <= 8u8 {
-                    let key_code: u32 = marrow.KEY_1 + slot.to_u32()
-                    core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, key_code, true)
-                    core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, key_code, true)
+                    if !core.agent.host_synth_input {
+                        let key_code: u32 = marrow.KEY_1 + slot.to_u32()
+                        core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, key_code, true)
+                        core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, key_code, true)
+                    }
                     let payload: [u8; 4] = [slot, 0u8, 0u8, 0u8]
                     if !try_push_cmd(mut core, cmd_ring, wire.CMD_SELECT_HOTBAR, slot.to_u16(), payload, "SelectHotbar") {
                         all_ok = false
@@ -1909,24 +1932,11 @@ pub fn drain_world_actions(mut core: RuntimeCore) -> bool needs { sys.SysC } {
             },
             .TypeText { text } => {
                 if !has_nul_byte(text) {
-                    push_utf8_typed_chars(mut core, text)
-                    if has_cmd_ring && text.len() > 0u64 {
-                        let raw: [u8] = text
-                        let ring_cap: u64 = wire.CMD_MAX_PAYLOAD_BYTES - 4u64
-                        let max_n: u64 = if MAX_ACT_TEXT_BYTES < ring_cap { MAX_ACT_TEXT_BYTES } else { ring_cap }
-                        let n: u64 = utf8_floor_boundary(raw, max_n)
-                        if n > 0u64 {
-                            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + n)
-                            // op = 2 distinguishes typed-text injection from op = 1 OS clipboard write.
-                            buf.push_byte(2u8)
-                            buf.push_byte(0u8)
-                            buf.push_byte(0u8)
-                            buf.push_byte(0u8)
-                            buf.push_bytes(raw[0u64..n])
-                            if !try_push_cmd(mut core, cmd_ring, wire.CMD_CLIPBOARD, 0u16, buf.view_of(), "TypeText") {
-                                all_ok = false
-                            }
-                        }
+                    if !core.agent.host_synth_input {
+                        push_utf8_typed_chars(mut core, text)
+                    }
+                    if has_cmd_ring && !push_type_text_cmd(mut core, cmd_ring, text) {
+                        all_ok = false
                     }
                 }
             },

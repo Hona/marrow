@@ -55,6 +55,7 @@ public final class DedicatedServerTest {
         "LightPass",
         "LightShaders",
         "MarrowScreen",
+        "Mc264AgentDriver",
         "Mc264ClientRecipes",
         "Passes",
         "RenderpearlBuiltinPipelines",

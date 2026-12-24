@@ -116,6 +116,73 @@ public final class InputDpiNormalizer {
         };
     }
 
+    /** Exact inverse of {@link #sdlKey(int)}: maps a GLFW key number to its SDL3 USB scancode, or {@code -1}. */
+    public static int glfwToSdlScancode(int key) {
+        if (key >= 'A' && key <= 'Z') return 4 + key - 'A';
+        if (key >= '1' && key <= '9') return 30 + key - '1';
+        if (key >= 290 && key <= 301) return 58 + key - 290;   // F1..F12
+        if (key >= 302 && key <= 313) return 104 + key - 302;  // F13..F24
+        if (key >= 321 && key <= 329) return 89 + key - 321;   // keypad 1..9
+        return switch (key) {
+            case '0' -> 39;
+            case 257 -> 40; // Return
+            case KEY_ESCAPE -> 41;
+            case 259 -> 42; // Backspace
+            case 258 -> 43; // Tab
+            case ' ' -> 44;
+            case '-' -> 45;
+            case '=' -> 46;
+            case '[' -> 47;
+            case ']' -> 48;
+            case '\\' -> 49;
+            case ';' -> 51;
+            case '\'' -> 52;
+            case '`' -> 53;
+            case ',' -> 54;
+            case '.' -> 55;
+            case '/' -> 56;
+            case 280 -> 57; // Caps Lock
+            case 283 -> 70; // Print Screen
+            case 281 -> 71; // Scroll Lock
+            case 284 -> 72; // Pause
+            case 260 -> 73; // Insert
+            case 268 -> 74; // Home
+            case 266 -> 75; // Page Up
+            case 261 -> 76; // Delete
+            case 269 -> 77; // End
+            case 267 -> 78; // Page Down
+            case 262, 263, 264, 265 -> 79 + key - 262; // right, left, down, up
+            case 282 -> 83; // Num Lock
+            case 331, 332, 333, 334, 335 -> 84 + key - 331; // keypad operators and Enter
+            case 320 -> 98;
+            case 330 -> 99;
+            case 348 -> 101; // Menu
+            case 336 -> 103;
+            case 341, 345 -> 224 + key - 341; // Control
+            case 340, 344 -> 225 + key - 340; // Shift
+            case 342, 343, 346, 347 -> 226 + key - 342; // Alt and Super
+            default -> -1;
+        };
+    }
+
+    /** Maps the SDK's four GLFW modifier flags to SDL3 left-side {@code SDL_Keymod} bits. */
+    public static int glfwToSdlMods(int mods) {
+        return ((mods & MOD_SHIFT) != 0 ? 0x0001 : 0)
+            | ((mods & MOD_CTRL) != 0 ? 0x0040 : 0)
+            | ((mods & MOD_ALT) != 0 ? 0x0100 : 0)
+            | ((mods & MOD_SUPER) != 0 ? 0x0400 : 0);
+    }
+
+    /** Exact inverse of {@link #sdlButton(int)}: maps a GLFW mouse button ({@code 0..31}) to SDL3, or {@code -1}. */
+    public static int glfwToSdlButton(int button) {
+        return switch (button) {
+            case 0 -> 1;
+            case 1 -> 3;
+            case 2 -> 2;
+            default -> button >= 3 && button <= 31 ? button + 1 : -1;
+        };
+    }
+
     // Minecraft GUI scale bounds and minimum logical viewport (0 = Auto, 1..6 explicit).
     public static final int GUI_SCALE_AUTO = 0;
     public static final int MIN_GUI_SCALE = 1;

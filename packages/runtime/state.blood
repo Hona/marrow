@@ -1956,8 +1956,8 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         clot_gens: [0u64; 256],
         clot_mmap_us: 0u64,
         boot_us: 0u64,
-        mc_version: wire.MC_26_1_2,
-        mc_ver_str: "26.1.2",
+        mc_version: wire.MC_26_4_1,
+        mc_ver_str: "26.4.1",
         gl_loader: 0u64,
         gl_attempted: false,
         gl_ready: false,
@@ -2021,7 +2021,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         active_dyn_slots_mask: 0u64,
         active_dyn_slots_quarantined: 0u32,
         active_dyn_slots_valid: false,
-        agent: agent.new_offline("", "26.1.2", "", 0u32),
+        agent: agent.new_offline("", "26.4.1", "", 0u32),
         ring_routes: ring_routes_empty(),
         diag_ring_addr: 0u64,
         local_player_entity_id: 0u64,
@@ -2162,6 +2162,8 @@ pub fn format_mc_version(mc_ver: u32) -> str {
         "1.21.1"
     } else if mc_ver == wire.MC_26_1_2 {
         "26.1.2"
+    } else if mc_ver == wire.MC_26_4_1 {
+        "26.4.1"
     } else if mc_ver == 0u32 {
         "unknown"
     } else {
@@ -2793,6 +2795,7 @@ pub fn cmd_is_client_domain(opcode: u16) -> bool {
         || opcode == wire.CMD_PLAY_SOUND_OGG
         || opcode == wire.CMD_SYNTH_MOUSE
         || opcode == wire.CMD_INPUT_WRITE
+        || opcode == wire.CMD_SYNTH_KEY
 }
 
 /// Returns `CMD_DOMAIN_CLIENT` or `CMD_DOMAIN_SERVER` for `opcode` (`CMD_NET_SEND` follows `is_server_hook`).

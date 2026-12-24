@@ -194,8 +194,23 @@ pub const SYNTH_MOUSE_ACTION_DOWN: u8 = 1u8
 /// `CMD_SYNTH_MOUSE` action code for cursor movement without a button transition.
 pub const SYNTH_MOUSE_ACTION_MOVE: u8 = 2u8
 
+/// `CMD_SYNTH_MOUSE` action code for a mouse wheel scroll (`x = dx`, `y = dy`).
+pub const SYNTH_MOUSE_ACTION_SCROLL: u8 = 3u8
+
+/// `CMD_SYNTH_MOUSE` action code pausing the host synthetic input queue for `flags` client ticks.
+pub const SYNTH_MOUSE_ACTION_WAIT_TICKS: u8 = 4u8
+
 /// `CMD_SYNTH_MOUSE` flag bit 0: `0` = logical GUI pixels, `1` = framebuffer pixels.
 pub const SYNTH_MOUSE_FLAG_FRAMEBUFFER: u32 = 1u32 << 0u32
+
+/// `CMD_SYNTH_MOUSE` flag bit 1: `x` and `y` carry an explicit relative delta `(dx, dy)`.
+pub const SYNTH_MOUSE_FLAG_RELATIVE: u32 = 1u32 << 1u32
+
+/// Bit shift of the 4-bit GLFW modifier mask inside `CMD_SYNTH_MOUSE.flags` (bits `8..11`).
+pub const SYNTH_MOUSE_MODS_SHIFT: u32 = 8u32
+
+/// Bitmask covering the 4-bit GLFW modifier mask inside `CMD_SYNTH_MOUSE.flags` (bits `8..11`).
+pub const SYNTH_MOUSE_MODS_MASK: u32 = 0x0Fu32 << 8u32
 
 /// Exact byte size of one `CMD_CHUNK_FORCE` (`opcode = 37`) payload.
 pub const CMD_CHUNK_FORCE_BYTES: u64 = 16u64
@@ -232,6 +247,29 @@ pub const CMD_INPUT_WRITE_OFF_DELTA_PITCH: u64 = 12u64
 
 /// Exact byte size of one `CMD_ACT` (`opcode = 41`) payload: `player_id: u32 @ 0` and the 92 bytes of a `marrow.Act`.
 pub const CMD_ACT_BYTES: u64 = 96u64
+
+/// Exact byte size of one `CMD_SYNTH_KEY` (`opcode = 42`) payload.
+pub const CMD_SYNTH_KEY_BYTES: u64 = 16u64
+/// Byte offset of `key: u32` (GLFW key code) inside a `CMD_SYNTH_KEY` payload.
+pub const CMD_SYNTH_KEY_OFF_KEY: u64 = 0u64
+/// Byte offset of `action: u8` (`0` = up, `1` = down, `2` = repeat) inside a `CMD_SYNTH_KEY` payload.
+pub const CMD_SYNTH_KEY_OFF_ACTION: u64 = 4u64
+/// Byte offset of `mods: u8` (GLFW modifier bits `0..3`) inside a `CMD_SYNTH_KEY` payload.
+pub const CMD_SYNTH_KEY_OFF_MODS: u64 = 5u64
+/// Byte offset of `flags: u16` inside a `CMD_SYNTH_KEY` payload.
+pub const CMD_SYNTH_KEY_OFF_FLAGS: u64 = 6u64
+/// Byte offset of `hold_ticks: u32` inside a `CMD_SYNTH_KEY` payload.
+pub const CMD_SYNTH_KEY_OFF_HOLD_TICKS: u64 = 8u64
+/// Byte offset of reserved zero `reserved: u32` inside a `CMD_SYNTH_KEY` payload.
+pub const CMD_SYNTH_KEY_OFF_RESERVED: u64 = 12u64
+/// `CMD_SYNTH_KEY` action code for a key release.
+pub const SYNTH_KEY_ACTION_UP: u8 = 0u8
+/// `CMD_SYNTH_KEY` action code for a key press.
+pub const SYNTH_KEY_ACTION_DOWN: u8 = 1u8
+/// `CMD_SYNTH_KEY` action code for a key repeat.
+pub const SYNTH_KEY_ACTION_REPEAT: u8 = 2u8
+/// Bitmask covering valid GLFW modifier bits (`shift=1, ctrl=2, alt=4, super=8`) in `CMD_SYNTH_KEY.mods`.
+pub const SYNTH_KEY_MODS_MASK: u8 = 0x0Fu8
 
 /// Number of dense `stage_programs` slots in `ShaderStateWire` (matches `ShaderGbufferBridge.STAGE_TABLE_SIZE`).
 pub const SHADER_STATE_STAGE_COUNT: u64 = 27u64
@@ -1346,6 +1384,10 @@ pub const CMD_INPUT_WRITE: u16 = 40u16
 /// Additive constant using opcode `41` (first free after `CMD_INPUT_WRITE = 40`); preserves `ABI_SCHEMA_HASH`.
 pub const CMD_ACT: u16 = 41u16
 
+/// Command opcode: synthesize a vanilla host keyboard event (`16 B` payload, client-only).
+/// Additive constant using opcode `42` (first free after `CMD_ACT = 41`); preserves `ABI_SCHEMA_HASH`.
+pub const CMD_SYNTH_KEY: u16 = 42u16
+
 /// Internal wrap-pad sentinel indicating remaining tail bytes are skipped to offset `0`.
 pub const CMD_WRAP: u16 = 0xFFFFu16
 
@@ -1698,6 +1740,21 @@ pub struct InputWriteCmd {
     pub delta_yaw: f32
     /// Accumulated local player pitch delta in degrees (must be finite).
     pub delta_pitch: f32
+}
+
+/// Decoded `16 B` `CMD_SYNTH_KEY` payload for synthesizing vanilla host keyboard input.
+@derive(Copy, Eq)
+pub struct SynthKeyCmd {
+    /// GLFW key code.
+    pub key: u32
+    /// Key action (`0` = up, `1` = down, `2` = repeat).
+    pub action: u8
+    /// GLFW modifier bitmask (`shift=1, ctrl=2, alt=4, super=8`).
+    pub mods: u8
+    /// Auxiliary flags (reserved, `0`).
+    pub flags: u16
+    /// Client ticks to pause draining subsequent synthetic input events after this event.
+    pub hold_ticks: u32
 }
 
 /// Decoded `124 B` `QUERY_SHADER_STATE` payload matching Java `HostAbi.ShaderStateWire`.
@@ -2460,6 +2517,50 @@ pub fn decode_cmd_input_write(raw: [u8]) -> Option<InputWriteCmd> {
         click_mask: click_mask,
         delta_yaw: delta_yaw,
         delta_pitch: delta_pitch,
+    })
+}
+
+/// Encodes `cmd` as a `16 B` little-endian `CMD_SYNTH_KEY` payload into `dst`.
+/// Writes `0` into the reserved `u32` at bytes `12..16`.
+/// Returns `CMD_SYNTH_KEY_BYTES` (`16`) on success, or `0` without mutating `dst` when
+/// `dst.len() < 16`, `action > SYNTH_KEY_ACTION_REPEAT`, or `mods` has bits outside `SYNTH_KEY_MODS_MASK`.
+@budget(max_heap_allocs: 0)
+pub fn encode_cmd_synth_key(cmd: SynthKeyCmd, mut dst: [u8]) -> u64 {
+    if dst.len() < CMD_SYNTH_KEY_BYTES {
+        return 0u64
+    }
+    if cmd.action > SYNTH_KEY_ACTION_REPEAT || (cmd.mods & (~SYNTH_KEY_MODS_MASK)) != 0u8 {
+        return 0u64
+    }
+    put_u32_le(mut dst, CMD_SYNTH_KEY_OFF_KEY, cmd.key)
+    dst[CMD_SYNTH_KEY_OFF_ACTION] = cmd.action
+    dst[CMD_SYNTH_KEY_OFF_MODS] = cmd.mods
+    put_u16_le(mut dst, CMD_SYNTH_KEY_OFF_FLAGS, cmd.flags)
+    put_u32_le(mut dst, CMD_SYNTH_KEY_OFF_HOLD_TICKS, cmd.hold_ticks)
+    put_u32_le(mut dst, CMD_SYNTH_KEY_OFF_RESERVED, 0u32)
+    CMD_SYNTH_KEY_BYTES
+}
+
+/// Decodes an exact `16 B` little-endian `CMD_SYNTH_KEY` payload from `raw`.
+/// Ignores the reserved `u32` at bytes `12..16`.
+/// Returns `.None` when `raw.len() != CMD_SYNTH_KEY_BYTES`, `action > SYNTH_KEY_ACTION_REPEAT`,
+/// or `mods` contains bits outside `SYNTH_KEY_MODS_MASK`.
+@budget(max_heap_allocs: 0)
+pub fn decode_cmd_synth_key(raw: [u8]) -> Option<SynthKeyCmd> {
+    if raw.len() != CMD_SYNTH_KEY_BYTES {
+        return .None
+    }
+    let action: u8 = raw[CMD_SYNTH_KEY_OFF_ACTION]
+    let mods: u8 = raw[CMD_SYNTH_KEY_OFF_MODS]
+    if action > SYNTH_KEY_ACTION_REPEAT || (mods & (~SYNTH_KEY_MODS_MASK)) != 0u8 {
+        return .None
+    }
+    .Some(SynthKeyCmd {
+        key: get_u32_le(raw, CMD_SYNTH_KEY_OFF_KEY),
+        action: action,
+        mods: mods,
+        flags: get_u16_le(raw, CMD_SYNTH_KEY_OFF_FLAGS),
+        hold_ticks: get_u32_le(raw, CMD_SYNTH_KEY_OFF_HOLD_TICKS),
     })
 }
 

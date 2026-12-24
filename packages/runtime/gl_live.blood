@@ -2881,16 +2881,25 @@ priv fn rt_gl_aux_record_agent_mouse(events: [agent.PendingMouse]) needs { RtC }
         aux_sl34[0u64].agent_mouse.queue.truncate(rem)
         aux_sl34[0u64].agent_mouse.q_head = 0u64
     }
+    let pushed: bool = false
     let i: u64 = 0u64
     while i < events.len() {
+        let ev: agent.PendingMouse = events[i]
+        if ev.action == agent.MOUSE_ACTION_SCROLL {
+            i += 1u64
+            continue
+        }
         let pending: u64 = aux_sl34[0u64].agent_mouse.queue.len() - aux_sl34[0u64].agent_mouse.q_head
         if pending >= RT_AGENT_MOUSE_QUEUE_CAP {
             break
         }
-        aux_sl34[0u64].agent_mouse.queue.push(events[i])
+        aux_sl34[0u64].agent_mouse.queue.push(ev)
+        pushed = true
         i += 1u64
     }
-    aux_sl34[0u64].agent_mouse.has_host_pos = false
+    if pushed {
+        aux_sl34[0u64].agent_mouse.has_host_pos = false
+    }
 }
 
 priv fn rt_gl_aux_step_agent_mouse(raw_host_x: f32, raw_host_y: f32) -> Option<RtAgentMouseSample> needs { RtC } {
@@ -2929,9 +2938,11 @@ priv fn rt_gl_aux_step_agent_mouse(raw_host_x: f32, raw_host_y: f32) -> Option<R
             aux_sl35[0u64].agent_mouse.queue.clear()
             aux_sl35[0u64].agent_mouse.q_head = 0u64
         }
-        aux_sl35[0u64].agent_mouse.active = true
-        aux_sl35[0u64].agent_mouse.x = if std.f32.is_finite(ev.x) { ev.x } else { 0.0f32 }
-        aux_sl35[0u64].agent_mouse.y = if std.f32.is_finite(ev.y) { ev.y } else { 0.0f32 }
+        if ev.action != agent.MOUSE_ACTION_SCROLL {
+            aux_sl35[0u64].agent_mouse.active = true
+            aux_sl35[0u64].agent_mouse.x = if std.f32.is_finite(ev.x) { ev.x } else { 0.0f32 }
+            aux_sl35[0u64].agent_mouse.y = if std.f32.is_finite(ev.y) { ev.y } else { 0.0f32 }
+        }
         if ev.action == agent.MOUSE_ACTION_DOWN {
             if ev.button == 0u8 {
                 if !aux_sl35[0u64].agent_mouse.left_down {

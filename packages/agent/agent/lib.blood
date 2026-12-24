@@ -53,6 +53,9 @@ pub const KEY_ACTION_UP: u8 = 0u8
 /// Virtual key action code representing key press in `pending_keys`.
 pub const KEY_ACTION_DOWN: u8 = 1u8
 
+/// Virtual key action code representing key repeat in `pending_input`.
+pub const KEY_ACTION_REPEAT: u8 = 2u8
+
 /// Virtual mouse action code representing button release in `pending_mouse`.
 pub const MOUSE_ACTION_UP: u8 = 0u8
 
@@ -61,6 +64,21 @@ pub const MOUSE_ACTION_DOWN: u8 = 1u8
 
 /// Virtual mouse action code representing cursor movement without a button transition in `pending_mouse`.
 pub const MOUSE_ACTION_MOVE: u8 = 2u8
+
+/// Virtual mouse action code representing a mouse wheel scroll (`x = dx`, `y = dy`).
+pub const MOUSE_ACTION_SCROLL: u8 = 3u8
+
+/// GLFW modifier bit for Shift in `POST /act` `mods`.
+pub const MOD_SHIFT: u8 = 1u8
+
+/// GLFW modifier bit for Control in `POST /act` `mods`.
+pub const MOD_CTRL: u8 = 2u8
+
+/// GLFW modifier bit for Alt in `POST /act` `mods`.
+pub const MOD_ALT: u8 = 4u8
+
+/// GLFW modifier bit for Super in `POST /act` `mods`.
+pub const MOD_SUPER: u8 = 8u8
 
 /// Maximum number of queued `POST /config` updates retained in `pending_configs`.
 pub const MAX_PENDING_CONFIGS: u64 = 256u64
@@ -143,7 +161,7 @@ priv const MAX_MOUSE_COORD: f64 = 16384.0f64
 priv const MAX_MOUSE_BUTTON: u64 = 2u64
 
 /// Internal action tag requesting a paired down-then-up tap for `key` or coordinate `click`.
-priv const INPUT_ACTION_TAP: u8 = 2u8
+priv const INPUT_ACTION_TAP: u8 = 3u8
 
 /// Simulation clock progression policy exposed to `runtime` and `GET /state`.
 @derive(Copy, Eq)
@@ -240,6 +258,46 @@ pub struct PendingMouse {
     pub action: u8
 }
 
+/// Ordered synthetic input event queued by `POST /act` when `AgentServer.host_synth_input` is `true`.
+/// Preserves exact FIFO interleaving across keyboard, mouse, scroll, and hold-tick delays.
+@derive(Eq)
+pub enum PendingInput {
+    /// Synthetic keyboard event (`action`: `KEY_ACTION_UP`, `KEY_ACTION_DOWN`, or `KEY_ACTION_REPEAT`).
+    Key {
+        /// GLFW key code.
+        code: u32,
+        /// Key transition action code.
+        action: u8,
+        /// GLFW modifier bitmask (`MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER`).
+        mods: u8,
+        /// Client ticks to pause subsequent synthetic input events after dispatching this key.
+        hold_ticks: u32,
+    },
+    /// Synthetic mouse move, button, or scroll event (`flags` encodes `wire.SYNTH_MOUSE_FLAG_*` and `SYNTH_MOUSE_MODS_*`).
+    Mouse {
+        /// Horizontal coordinate or delta (`dx` for relative move and scroll).
+        x: f32,
+        /// Vertical coordinate or delta (`dy` for relative move and scroll).
+        y: f32,
+        /// Mouse button index (`0` = left, `1` = right, `2` = middle).
+        button: u8,
+        /// Mouse action (`MOUSE_ACTION_UP`, `MOUSE_ACTION_DOWN`, `MOUSE_ACTION_MOVE`, or `MOUSE_ACTION_SCROLL`).
+        action: u8,
+        /// Packed `wire.CMD_SYNTH_MOUSE` flags (space, relative, and GLFW mods in bits `8..11`).
+        flags: u32,
+    },
+    /// Pause draining subsequent synthetic host input events for `ticks` client ticks.
+    WaitTicks {
+        /// Number of client ticks to wait.
+        ticks: u32,
+    },
+    /// Synthetic typed-text injection routed as `CMD_CLIPBOARD` `op = 2` in arrival order.
+    TypeText {
+        /// UTF-8 text without NUL bytes.
+        text: str,
+    },
+}
+
 /// Queued runtime configuration update emitted by `POST /config` and drained by `runtime`.
 pub struct ConfigUpdate {
     /// Config key.
@@ -288,14 +346,16 @@ pub struct PendingWait {
 
 /// Parsed virtual action decoded from a `POST /act` JSON payload.
 pub enum AgentAction {
-    /// Virtual key input (`action`: `0` = up, `1` = down, `2` = tap).
-    Key(u32, u8),
+    /// Virtual key input `(glfw_code, action, mods, hold_ticks)`.
+    Key(u32, u8, u8, u32),
     /// Virtual UI click routed to `ui.inject_click`.
     Click(str),
-    /// Virtual pointer click at `(x, y)` for `button` (`0..=2`) and `action` (`0` = up, `1` = down, `2` = tap).
-    ClickPos(f32, f32, u8, u8),
-    /// Virtual pointer move to `(x, y)`.
-    MouseMove(f32, f32),
+    /// Virtual pointer click `(x, y, button, action, flags, hold_ticks)`.
+    ClickPos(f32, f32, u8, u8, u32, u32),
+    /// Virtual pointer move `(x_or_dx, y_or_dy, flags)`.
+    MouseMove(f32, f32, u32),
+    /// Virtual mouse wheel scroll `(optional_pos, dx, dy, flags)`.
+    Scroll(Option<(f32, f32)>, f32, f32, u32),
     /// Virtual UI slider update routed to `ui.inject_slider`.
     Slider(str, f32),
     /// Virtual UI text input update routed to `ui.inject_text`.
@@ -332,6 +392,8 @@ pub struct AgentServer {
     pub mc_ver: str
     /// `true` when the host services `GET /screenshot` via `Renderpearl` readback (no `gl_api`).
     pub host_screenshot_enabled: bool
+    /// `true` when the host drives `POST /act` key, mouse, scroll, and typed text through real vanilla input handlers.
+    pub host_synth_input: bool
     /// Parked `GET /screenshot` requests awaiting host-side `Renderpearl` PNG readback (max 4).
     pub pending_shots: Vec<PendingScreenshot>
     /// Next monotonic sequence number for `PendingScreenshot`.
@@ -370,6 +432,8 @@ pub struct AgentServer {
     pub pending_keys: Vec<(u32, u8)>
     /// Queued virtual mouse events drained by `runtime` via `take_pending_mouse`.
     pub pending_mouse: Vec<PendingMouse>
+    /// Ordered synthetic input events queued when `host_synth_input` is `true`, drained via `take_pending_input`.
+    pub pending_input: Vec<PendingInput>
     /// Queued host console commands drained by `runtime`.
     pub pending_cmds: Vec<str>
     /// `true` once `POST /act` `{"type":"quit"}` has been accepted.
@@ -436,6 +500,10 @@ pub struct AgentServer {
     priv persistence_json: str
     /// Validated JSON array emitted under `"host_diag"` in `GET /state` (empty when unset).
     priv host_diag_json: str
+    /// Validated JSON object emitted under `"client"` in `GET /state` (empty when unset).
+    priv client_state_json: str
+    /// Validated JSON object emitted under `"server"` in `GET /state` (empty when unset).
+    priv server_state_json: str
     /// Validated inner JSON object members for world-probe fields merged into `GET /state`.
     priv world_probe_body: str
     /// Deduplicated `(dim, x, y, z)` block positions requested via `POST /probe` (capped at `MAX_PROBE_BLOCKS`).
@@ -1403,6 +1471,7 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         pending_reloads: Vec.new<PendingReload>(),
         pending_keys: Vec.new<(u32, u8)>(),
         pending_mouse: Vec.new<PendingMouse>(),
+        pending_input: Vec.new<PendingInput>(),
         pending_cmds: Vec.new<str>(),
         quit_requested: false,
         waits: Vec.with_capacity<PendingWait>(MAX_WAITS),
@@ -1436,7 +1505,10 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         extra_state_body: "",
         persistence_json: "",
         host_diag_json: "",
+        client_state_json: "",
+        server_state_json: "",
         host_screenshot_enabled: false,
+        host_synth_input: false,
         pending_shots: Vec.new<PendingScreenshot>(),
         next_shot_seq: 1u32,
         world_probe_body: "",
@@ -1782,6 +1854,8 @@ priv fn is_reserved_state_key(key: str) -> bool {
         || key == "abi_schema_hash"
         || key == "dropped_commands"
         || key == "host_diag"
+        || key == "client"
+        || key == "server"
 }
 
 priv fn optional_state_key_bit(key: str) -> u16 {
@@ -1867,6 +1941,40 @@ pub fn set_host_diag_json(mut srv: AgentServer, json_arr: str) -> bool {
         return false
     }
     srv.host_diag_json = copy_slice_to_str(raw)
+    true
+}
+
+/// Sets the host adapter's live client telemetry JSON object emitted as `"client"` in `GET /state`.
+/// Passing an empty or whitespace-only string clears it without allocating.
+/// Returns `false` (leaving existing state unchanged) on invalid JSON, non-object input,
+/// trailing bytes, or size exceeding `MAX_EXTRA_STATE_BYTES`.
+pub fn set_client_state_json(mut srv: AgentServer, json_obj: str) -> bool {
+    let raw: [u8] = trim_json_ws_slice(json_obj)
+    if raw.len() == 0u64 {
+        srv.client_state_json = ""
+        return true
+    }
+    if raw.len() > MAX_EXTRA_STATE_BYTES || !json_object_is_complete(raw) {
+        return false
+    }
+    srv.client_state_json = copy_slice_to_str(raw)
+    true
+}
+
+/// Sets the host adapter's live server telemetry JSON object emitted as `"server"` in `GET /state`.
+/// Passing an empty or whitespace-only string clears it without allocating.
+/// Returns `false` (leaving existing state unchanged) on invalid JSON, non-object input,
+/// trailing bytes, or size exceeding `MAX_EXTRA_STATE_BYTES`.
+pub fn set_server_state_json(mut srv: AgentServer, json_obj: str) -> bool {
+    let raw: [u8] = trim_json_ws_slice(json_obj)
+    if raw.len() == 0u64 {
+        srv.server_state_json = ""
+        return true
+    }
+    if raw.len() > MAX_EXTRA_STATE_BYTES || !json_object_is_complete(raw) {
+        return false
+    }
+    srv.server_state_json = copy_slice_to_str(raw)
     true
 }
 
@@ -1990,6 +2098,8 @@ pub fn clear_extra_state(mut srv: AgentServer) {
     srv.extra_state_body = ""
     srv.persistence_json = ""
     srv.host_diag_json = ""
+    srv.client_state_json = ""
+    srv.server_state_json = ""
     srv.world_probe_body = ""
     srv.extra_state_mask = 0u16
 }
@@ -2196,6 +2306,13 @@ pub fn take_pending_keys(mut srv: AgentServer) -> Vec<(u32, u8)> {
 pub fn take_pending_mouse(mut srv: AgentServer) -> Vec<PendingMouse> {
     let out: Vec<PendingMouse> = move srv.pending_mouse
     srv.pending_mouse = Vec.new<PendingMouse>()
+    out
+}
+
+/// Drains and returns all queued ordered `PendingInput` events.
+pub fn take_pending_input(mut srv: AgentServer) -> Vec<PendingInput> {
+    let out: Vec<PendingInput> = move srv.pending_input
+    srv.pending_input = Vec.new<PendingInput>()
     out
 }
 
@@ -2558,7 +2675,118 @@ priv fn parse_mouse_coord(c: std.json.Cursor, field: str) -> Option<f32> {
     if val == 0.0f32 { .Some(0.0f32) } else { .Some(val) }
 }
 
-priv fn parse_press_action(c: std.json.Cursor) -> Option<u8> {
+priv fn parse_mouse_delta_cursor(dc: std.json.Cursor) -> Option<f32> {
+    let raw: f64 = try { dc.as_f64()? } catch { std.json.Bad { .. } => return .None }
+    if !std.f64.is_finite(raw) || raw < -MAX_MOUSE_COORD || raw > MAX_MOUSE_COORD {
+        return .None
+    }
+    let .Some(val) = f64_to_finite_f32(raw) else {
+        return .None
+    }
+    if val == 0.0f32 { .Some(0.0f32) } else { .Some(val) }
+}
+
+priv fn parse_mouse_space_flag(c: std.json.Cursor) -> Option<u32> {
+    let sp_opt: Option<std.json.Cursor> = try {
+        c.opt_field("space")?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    match sp_opt {
+        .None => .Some(wire.SYNTH_MOUSE_FLAG_FRAMEBUFFER),
+        .Some(sc) => {
+            let s: str = try { sc.as_str()? } catch { std.json.Bad { .. } => return .None }
+            if s == "fb" {
+                .Some(wire.SYNTH_MOUSE_FLAG_FRAMEBUFFER)
+            } else if s == "gui" {
+                .Some(0u32)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn parse_mods_mask(c: std.json.Cursor) -> Option<u8> {
+    let m_opt: Option<std.json.Cursor> = try {
+        c.opt_field("mods")?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(mc) = m_opt else {
+        return .Some(0u8)
+    }
+    let is_arr: bool = try { mc.kind()? == .Array } catch { std.json.Bad { .. } => false }
+    if !is_arr {
+        return .None
+    }
+    let mask: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let elem_opt: Option<std.json.Cursor> = try {
+            .Some(mc.index(i)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(ec) = elem_opt else {
+            return .Some(mask)
+        }
+        let name: str = try { ec.as_str()? } catch { std.json.Bad { .. } => return .None }
+        if name == "shift" {
+            mask = mask | MOD_SHIFT
+        } else if name == "ctrl" {
+            mask = mask | MOD_CTRL
+        } else if name == "alt" {
+            mask = mask | MOD_ALT
+        } else if name == "super" {
+            mask = mask | MOD_SUPER
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    let has_more: bool = try { let _ = mc.index(16u64)?; true } catch { std.json.Bad { .. } => false }
+    if has_more { .None } else { .Some(mask) }
+}
+
+priv fn parse_opt_hold_ticks(c: std.json.Cursor) -> Option<u32> {
+    let h_opt: Option<std.json.Cursor> = try {
+        c.opt_field("hold_ticks")?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    match h_opt {
+        .None => .Some(0u32),
+        .Some(hc) => {
+            let hv: u64 = try { hc.as_u64()? } catch { std.json.Bad { .. } => return .None }
+            if hv > MAX_HOLD_TICKS { return .None }
+            .Some(hv.to_u32())
+        },
+    }
+}
+
+priv fn parse_mouse_button(c: std.json.Cursor) -> Option<u8> {
+    let btn_opt: Option<std.json.Cursor> = try {
+        c.opt_field("button")?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(bc) = btn_opt else {
+        return .Some(0u8)
+    }
+    let str_opt: Option<str> = try { .Some(bc.as_str()?) } catch { std.json.Bad { .. } => .None }
+    if str_opt is .Some(bname) {
+        if bname == "left" { return .Some(0u8) }
+        if bname == "right" { return .Some(1u8) }
+        if bname == "middle" { return .Some(2u8) }
+        return .None
+    }
+    let bv: u64 = try { bc.as_u64()? } catch { std.json.Bad { .. } => return .None }
+    if bv > MAX_MOUSE_BUTTON { return .None }
+    .Some(bv.to_u8())
+}
+
+priv fn parse_press_action(c: std.json.Cursor, allow_key_extras: bool) -> Option<u8> {
     let act_opt: Option<std.json.Cursor> = try {
         c.opt_field("action")?
     } catch {
@@ -2568,17 +2796,23 @@ priv fn parse_press_action(c: std.json.Cursor) -> Option<u8> {
         .None => .Some(INPUT_ACTION_TAP),
         .Some(ac) => {
             let aname: str = try { ac.as_str()? } catch { std.json.Bad { .. } => return .None }
-            if aname == "tap" {
+            if aname == "tap" || (allow_key_extras && aname == "press") {
                 .Some(INPUT_ACTION_TAP)
             } else if aname == "down" {
                 .Some(KEY_ACTION_DOWN)
             } else if aname == "up" {
                 .Some(KEY_ACTION_UP)
+            } else if allow_key_extras && aname == "repeat" {
+                .Some(KEY_ACTION_REPEAT)
             } else {
                 .None
             }
         },
     }
+}
+
+priv fn pack_mouse_mods(mods: u8) -> u32 {
+    (mods.to_u32() << wire.SYNTH_MOUSE_MODS_SHIFT) & wire.SYNTH_MOUSE_MODS_MASK
 }
 
 priv fn parse_action_bytes(raw: [u8]) -> ActionParse {
@@ -2618,8 +2852,10 @@ priv fn parse_action_bytes(raw: [u8]) -> ActionParse {
                 mapped
             },
         }
-        let .Some(act_code) = parse_press_action(c) else { return .NotCore }
-        return .Parsed(.Key(code, act_code))
+        let .Some(act_code) = parse_press_action(c, true) else { return .NotCore }
+        let .Some(mods) = parse_mods_mask(c) else { return .NotCore }
+        let .Some(hold_ticks) = parse_opt_hold_ticks(c) else { return .NotCore }
+        return .Parsed(.Key(code, act_code, mods, hold_ticks))
     }
 
     if kind == "click" {
@@ -2637,29 +2873,83 @@ priv fn parse_action_bytes(raw: [u8]) -> ActionParse {
             .None => {
                 let .Some(x) = parse_mouse_coord(c, "x") else { return .NotCore }
                 let .Some(y) = parse_mouse_coord(c, "y") else { return .NotCore }
-                let btn_opt: Option<std.json.Cursor> = try {
-                    c.opt_field("button")?
-                } catch {
-                    std.json.Bad { .. } => return .NotCore,
-                }
-                let button: u8 = match btn_opt {
-                    .None => 0u8,
-                    .Some(bc) => {
-                        let bv: u64 = try { bc.as_u64()? } catch { std.json.Bad { .. } => return .NotCore }
-                        if bv > MAX_MOUSE_BUTTON { return .NotCore }
-                        bv.to_u8()
-                    },
-                }
-                let .Some(act_code) = parse_press_action(c) else { return .NotCore }
-                return .Parsed(.ClickPos(x, y, button, act_code))
+                let .Some(button) = parse_mouse_button(c) else { return .NotCore }
+                let .Some(act_code) = parse_press_action(c, false) else { return .NotCore }
+                let .Some(space_flag) = parse_mouse_space_flag(c) else { return .NotCore }
+                let .Some(mods) = parse_mods_mask(c) else { return .NotCore }
+                let .Some(hold_ticks) = parse_opt_hold_ticks(c) else { return .NotCore }
+                let flags: u32 = space_flag | pack_mouse_mods(mods)
+                return .Parsed(.ClickPos(x, y, button, act_code, flags, hold_ticks))
             },
         }
     }
 
     if kind == "mouse_move" {
+        let .Some(space_flag) = parse_mouse_space_flag(c) else { return .NotCore }
+        let rel_opt: Option<std.json.Cursor> = try { c.opt_field("relative")? } catch { std.json.Bad { .. } => return .NotCore }
+        let rel_explicit: Option<bool> = match rel_opt {
+            .None => .None,
+            .Some(rc) => {
+                let rv: bool = try { rc.as_bool()? } catch { std.json.Bad { .. } => return .NotCore }
+                .Some(rv)
+            },
+        }
+        let x_opt: Option<std.json.Cursor> = try { c.opt_field("x")? } catch { std.json.Bad { .. } => return .NotCore }
+        let y_opt: Option<std.json.Cursor> = try { c.opt_field("y")? } catch { std.json.Bad { .. } => return .NotCore }
+        let dx_opt: Option<std.json.Cursor> = try { c.opt_field("dx")? } catch { std.json.Bad { .. } => return .NotCore }
+        let dy_opt: Option<std.json.Cursor> = try { c.opt_field("dy")? } catch { std.json.Bad { .. } => return .NotCore }
+        let has_xy: bool = x_opt is .Some || y_opt is .Some
+        let has_dxy: bool = dx_opt is .Some || dy_opt is .Some
+        let is_rel: bool = match rel_explicit {
+            .Some(rv) => rv,
+            .None => !has_xy && has_dxy,
+        }
+        if is_rel {
+            if !has_dxy { return .NotCore }
+            let dx: f32 = match dx_opt {
+                .None => 0.0f32,
+                .Some(dc) => {
+                    let .Some(v) = parse_mouse_delta_cursor(dc) else { return .NotCore }
+                    v
+                },
+            }
+            let dy: f32 = match dy_opt {
+                .None => 0.0f32,
+                .Some(dc) => {
+                    let .Some(v) = parse_mouse_delta_cursor(dc) else { return .NotCore }
+                    v
+                },
+            }
+            return .Parsed(.MouseMove(dx, dy, space_flag | wire.SYNTH_MOUSE_FLAG_RELATIVE))
+        }
         let .Some(x) = parse_mouse_coord(c, "x") else { return .NotCore }
         let .Some(y) = parse_mouse_coord(c, "y") else { return .NotCore }
-        return .Parsed(.MouseMove(x, y))
+        return .Parsed(.MouseMove(x, y, space_flag))
+    }
+
+    if kind == "scroll" {
+        let .Some(space_flag) = parse_mouse_space_flag(c) else { return .NotCore }
+        let .Some(mods) = parse_mods_mask(c) else { return .NotCore }
+        let dy_cur: std.json.Cursor = try { c.field("dy")? } catch { std.json.Bad { .. } => return .NotCore }
+        let .Some(dy) = parse_mouse_delta_cursor(dy_cur) else { return .NotCore }
+        let dx_opt: Option<std.json.Cursor> = try { c.opt_field("dx")? } catch { std.json.Bad { .. } => return .NotCore }
+        let dx: f32 = match dx_opt {
+            .None => 0.0f32,
+            .Some(dc) => {
+                let .Some(v) = parse_mouse_delta_cursor(dc) else { return .NotCore }
+                v
+            },
+        }
+        let x_opt: Option<std.json.Cursor> = try { c.opt_field("x")? } catch { std.json.Bad { .. } => return .NotCore }
+        let y_opt: Option<std.json.Cursor> = try { c.opt_field("y")? } catch { std.json.Bad { .. } => return .NotCore }
+        let pos: Option<(f32, f32)> = if x_opt is .Some || y_opt is .Some {
+            let .Some(x) = parse_mouse_coord(c, "x") else { return .NotCore }
+            let .Some(y) = parse_mouse_coord(c, "y") else { return .NotCore }
+            .Some((x, y))
+        } else {
+            .None
+        }
+        return .Parsed(.Scroll(pos, dx, dy, space_flag | pack_mouse_mods(mods)))
     }
 
     if kind == "slider" {
@@ -2818,10 +3108,20 @@ pub fn apply_action(
     move act: AgentAction,
 ) {
     match act {
-        .Key(code, act_code) => {
-            if act_code == INPUT_ACTION_TAP {
+        .Key(code, act_code, mods, hold_ticks) => {
+            if srv.host_synth_input {
+                if act_code == INPUT_ACTION_TAP {
+                    let wait: u32 = if hold_ticks > 0u32 { hold_ticks } else { 1u32 }
+                    srv.pending_input.push(.Key { code: code, action: KEY_ACTION_DOWN, mods: mods, hold_ticks: wait })
+                    srv.pending_input.push(.Key { code: code, action: KEY_ACTION_UP, mods: mods, hold_ticks: 0u32 })
+                } else {
+                    srv.pending_input.push(.Key { code: code, action: act_code, mods: mods, hold_ticks: hold_ticks })
+                }
+            } else if act_code == INPUT_ACTION_TAP {
                 srv.pending_keys.push((code, KEY_ACTION_DOWN))
                 srv.pending_keys.push((code, KEY_ACTION_UP))
+            } else if act_code == KEY_ACTION_REPEAT {
+                srv.pending_keys.push((code, KEY_ACTION_DOWN))
             } else {
                 srv.pending_keys.push((code, act_code))
             }
@@ -2829,8 +3129,21 @@ pub fn apply_action(
         .Click(id) => {
             ui.inject_click(mut ui_ctx, id)
         },
-        .ClickPos(x, y, button, act_code) => {
-            if act_code == INPUT_ACTION_TAP {
+        .ClickPos(x, y, button, act_code, flags, hold_ticks) => {
+            if srv.host_synth_input {
+                if act_code == INPUT_ACTION_TAP {
+                    let wait: u32 = if hold_ticks > 0u32 { hold_ticks } else { 1u32 }
+                    srv.pending_input.push(.Mouse { x: x, y: y, button: button, action: MOUSE_ACTION_DOWN, flags: flags })
+                    srv.pending_input.push(.WaitTicks { ticks: wait })
+                    srv.pending_input.push(.Mouse { x: x, y: y, button: button, action: MOUSE_ACTION_UP, flags: flags })
+                } else {
+                    let mouse_act: u8 = if act_code == KEY_ACTION_DOWN { MOUSE_ACTION_DOWN } else { MOUSE_ACTION_UP }
+                    srv.pending_input.push(.Mouse { x: x, y: y, button: button, action: mouse_act, flags: flags })
+                    if mouse_act == MOUSE_ACTION_DOWN && hold_ticks > 0u32 {
+                        srv.pending_input.push(.WaitTicks { ticks: hold_ticks })
+                    }
+                }
+            } else if act_code == INPUT_ACTION_TAP {
                 srv.pending_mouse.push(PendingMouse { x: x, y: y, button: button, action: MOUSE_ACTION_DOWN })
                 srv.pending_mouse.push(PendingMouse { x: x, y: y, button: button, action: MOUSE_ACTION_UP })
             } else {
@@ -2838,8 +3151,26 @@ pub fn apply_action(
                 srv.pending_mouse.push(PendingMouse { x: x, y: y, button: button, action: mouse_act })
             }
         },
-        .MouseMove(x, y) => {
-            srv.pending_mouse.push(PendingMouse { x: x, y: y, button: 0u8, action: MOUSE_ACTION_MOVE })
+        .MouseMove(x, y, flags) => {
+            if srv.host_synth_input {
+                srv.pending_input.push(.Mouse { x: x, y: y, button: 0u8, action: MOUSE_ACTION_MOVE, flags: flags })
+            } else if (flags & wire.SYNTH_MOUSE_FLAG_RELATIVE) == 0u32 {
+                srv.pending_mouse.push(PendingMouse { x: x, y: y, button: 0u8, action: MOUSE_ACTION_MOVE })
+            }
+        },
+        .Scroll(pos, dx, dy, flags) => {
+            if srv.host_synth_input {
+                if pos is .Some((px, py)) {
+                    let move_flags: u32 = flags & wire.SYNTH_MOUSE_FLAG_FRAMEBUFFER
+                    srv.pending_input.push(.Mouse { x: px, y: py, button: 0u8, action: MOUSE_ACTION_MOVE, flags: move_flags })
+                }
+                srv.pending_input.push(.Mouse { x: dx, y: dy, button: 0u8, action: MOUSE_ACTION_SCROLL, flags: flags })
+            } else {
+                if pos is .Some((px, py)) {
+                    srv.pending_mouse.push(PendingMouse { x: px, y: py, button: 0u8, action: MOUSE_ACTION_MOVE })
+                }
+                srv.pending_mouse.push(PendingMouse { x: dx, y: dy, button: 0u8, action: MOUSE_ACTION_SCROLL })
+            }
         },
         .Slider(id, val) => {
             ui.inject_slider(mut ui_ctx, id, val)
@@ -3067,6 +3398,14 @@ priv fn encode_state_json(
     if srv.host_diag_json.len() > 0u64 {
         out.push_str(",\"host_diag\":")
         out.push_str(srv.host_diag_json)
+    }
+    if srv.client_state_json.len() > 0u64 {
+        out.push_str(",\"client\":")
+        out.push_str(srv.client_state_json)
+    }
+    if srv.server_state_json.len() > 0u64 {
+        out.push_str(",\"server\":")
+        out.push_str(srv.server_state_json)
     }
     if srv.world_probe_body.len() > 0u64 {
         out.push_byte(',')
@@ -3466,6 +3805,7 @@ priv fn is_server_idle(srv: AgentServer, ui_ctx: ui.UiContext) -> bool {
         && srv.pending_toggles.is_empty()
         && srv.pending_keys.is_empty()
         && srv.pending_mouse.is_empty()
+        && srv.pending_input.is_empty()
         && srv.pending_cmds.is_empty()
         && srv.pending_knobs.is_empty()
         && srv.pending_world_actions.is_empty()
