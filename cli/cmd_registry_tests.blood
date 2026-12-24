@@ -193,3 +193,182 @@ test "registry_pack_install_reuse_update_and_gc" {
         let _sl: str = e2e_test_take(cap)
     }
 }
+
+test "registry_clot_url_schema_and_selection" {
+    assert is_clot_layer_kind("clot-windows-x86_64")
+    assert is_clot_layer_kind("clot-linux-x86_64")
+    assert is_clot_layer_kind("clot-macos-arm64")
+    assert is_clot_layer_kind("clot-linux-arm64")
+    assert !is_clot_layer_kind("code")
+    assert !is_clot_layer_kind("assets")
+
+    assert host_clot_layer_kind_for(.Windows, .X64) == .Some("clot-windows-x86_64")
+    assert host_clot_layer_kind_for(.Linux, .X64) == .Some("clot-linux-x86_64")
+    assert host_clot_layer_kind_for(.Macos, .Arm64) == .Some("clot-macos-arm64")
+    assert host_clot_layer_kind_for(.Windows, .Arm64) is .None
+    assert host_clot_layer_kind_for(.Linux, .Arm64) is .None
+    assert host_clot_layer_kind_for(.Macos, .X64) is .None
+
+    assert is_trusted_clot_url("https://github.com/MarrowMC/registry/releases/download/clots-demo-0.0.1-8609cd4896c8/demo-0.0.1-linux-x86_64.clot")
+    assert !is_trusted_clot_url("https://github.com/MarrowMC/laserio/releases/download/v0.0.1/a.clot")
+    assert !is_trusted_clot_url("https://github.com/evil/registry/releases/download/v0.0.1/a.clot")
+    assert !is_trusted_clot_url("http://github.com/MarrowMC/registry/releases/download/v0.0.1/a.clot")
+    assert !is_trusted_clot_url("https://github.com/MarrowMC/registry/releases/download/v0.0.1/../evil/a.clot")
+    assert !is_trusted_clot_url("https://github.com/MarrowMC/registry/releases/download/v0.0.1/%2e%2e/a.clot")
+    assert !is_trusted_clot_url("https://github.com/MarrowMC/registry/releases/download/v0.0.1/a.clot?x=1")
+    assert !is_trusted_clot_url("https://github.com/MarrowMC/registry/releases/download/v0.0.1/a.clot#frag")
+    assert !is_trusted_clot_url("https://github.com/MarrowMC/registry/releases/download/v0.0.1/sub/a.clot")
+    assert !is_trusted_clot_url("https://github.com/MarrowMC/registry/releases/download/v0.0.1/a.zip")
+    assert !is_trusted_clot_url("https://github.com/MarrowMC/registry/releases/download/v0.0.1/.clot")
+
+    assert parse_sdk_schema_hash("0x8609CD4896C848AF") == .Some(0x8609_CD48_96C8_48AFu64)
+    assert parse_sdk_schema_hash("0x8609cd4896c848af") == .Some(0x8609_CD48_96C8_48AFu64)
+    assert parse_sdk_schema_hash("0X8609CD4896C848AF") is .None
+    assert parse_sdk_schema_hash("8609CD4896C848AF") is .None
+    assert parse_sdk_schema_hash("0x8609CD48") is .None
+    assert parse_sdk_schema_hash("0x8609CD4896C848AG") is .None
+    assert format_sdk_schema_hash(0x0000_0000_0000_00ABu64) == "0x00000000000000AB"
+    assert parse_sdk_schema_hash(format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH)) == .Some(marrow.SDK_SCHEMA_HASH)
+
+    let h_code: str = "1111111111111111111111111111111111111111111111111111111111111111"
+    let h_art: str = "2222222222222222222222222222222222222222222222222222222222222222"
+    let h_win_old: str = "3333333333333333333333333333333333333333333333333333333333333333"
+    let h_win_new: str = "4444444444444444444444444444444444444444444444444444444444444444"
+    let h_lin: str = "5555555555555555555555555555555555555555555555555555555555555555"
+    let h_arm: str = "6666666666666666666666666666666666666666666666666666666666666666"
+    let layers: Vec<RegLayer> = [
+        RegLayer { kind: "code", blake3: h_code.clone(), size: 100u64, sdk_schema_hash: "", marrow_version: "", urls: ["https://github.com/a/b/releases/download/v1/a.marrow"] },
+        RegLayer { kind: "assets", blake3: h_art.clone(), size: 200u64, sdk_schema_hash: "", marrow_version: "", urls: ["https://github.com/a/b/releases/download/v1/a.zip"] },
+        RegLayer { kind: "clot-windows-x86_64", blake3: h_win_old.clone(), size: 320u64, sdk_schema_hash: "", marrow_version: "0.3.3", urls: ["https://github.com/MarrowMC/registry/releases/download/t1/w.clot"] },
+        RegLayer { kind: "clot-windows-x86_64", blake3: h_win_new.clone(), size: 384u64, sdk_schema_hash: "0xcb01c6db2dd78a1c", marrow_version: "0.3.4", urls: ["https://github.com/MarrowMC/registry/releases/download/t2/w.clot"] },
+        RegLayer { kind: "clot-linux-x86_64", blake3: h_lin.clone(), size: 320u64, sdk_schema_hash: "0xCB01C6DB2DD78A1C", marrow_version: "0.3.4", urls: ["https://github.com/MarrowMC/registry/releases/download/t2/l.clot"] },
+        RegLayer { kind: "clot-linux-arm64", blake3: h_arm.clone(), size: 320u64, sdk_schema_hash: "0xCB01C6DB2DD78A1C", marrow_version: "0.3.4", urls: ["https://github.com/MarrowMC/registry/releases/download/t2/la.clot"] },
+    ]
+
+    // Per-layer override matches new schema (case-insensitive); other OS & old schema skipped.
+    let sel_new: Vec<RegLayer> = select_layers_for_host(layers.view_of(), "0x8609CD4896C848AF", .Some("clot-windows-x86_64"), 0xCB01_C6DB_2DD7_8A1Cu64)
+    assert sel_new.len() == 3u64
+    assert sel_new[0u64].kind == "code"
+    assert sel_new[1u64].kind == "assets"
+    assert sel_new[2u64].blake3 == h_win_new
+    assert sel_new[2u64].sdk_schema_hash == "0xcb01c6db2dd78a1c"
+    assert sel_new[2u64].marrow_version == "0.3.4"
+
+    // Version-level sdk_schema_hash fallback matches old schema and gets persisted onto selected layer.
+    let sel_old: Vec<RegLayer> = select_layers_for_host(layers.view_of(), "0x8609cd4896c848af", .Some("clot-windows-x86_64"), 0x8609_CD48_96C8_48AFu64)
+    assert sel_old.len() == 3u64
+    assert sel_old[2u64].blake3 == h_win_old
+    assert sel_old[2u64].sdk_schema_hash == "0x8609cd4896c848af"
+
+    // Mismatched schema and unsupported host both keep only source/asset layers.
+    let sel_miss: Vec<RegLayer> = select_layers_for_host(layers.view_of(), "0x8609CD4896C848AF", .Some("clot-windows-x86_64"), 0xDEAD_BEEF_0000_0001u64)
+    assert sel_miss.len() == 2u64
+    let sel_none: Vec<RegLayer> = select_layers_for_host(layers.view_of(), "0x8609CD4896C848AF", .None, 0x8609_CD48_96C8_48AFu64)
+    assert sel_none.len() == 2u64
+
+    // Lockfile round-trip preserves sdk_schema_hash & marrow_version only on layers that set them.
+    let lock: StoreLock = StoreLock {
+        mc: "26.4.1",
+        mods: [LockedStoreMod { id: "demo", version: "0.0.1", needs_pc_access: false, layers: move sel_new }],
+    }
+    let enc: str = encode_store_lock(lock)
+    assert enc.contains("\"sdk_schema_hash\":\"0xcb01c6db2dd78a1c\"")
+    assert enc.contains("\"marrow_version\":\"0.3.4\"")
+    match parse_store_lock(enc) {
+        .Ok { value } => {
+            assert value.mods.len() == 1u64
+            assert value.mods[0u64].layers.len() == 3u64
+            assert value.mods[0u64].layers[0u64].sdk_schema_hash == ""
+            assert value.mods[0u64].layers[2u64].sdk_schema_hash == "0xcb01c6db2dd78a1c"
+            assert value.mods[0u64].layers[2u64].marrow_version == "0.3.4"
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+test "registry_add_clot_layer_e2e_local" {
+    let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move cap) }
+    provide {
+        E2eCaptureStdio(cap),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+    } {
+        let .Some(host_kind) = host_clot_layer_kind_for(host_os(), host_cpu()) else {
+            return
+        }
+        let other_kind: str = if host_kind == "clot-linux-x86_64" { "clot-windows-x86_64" } else { "clot-linux-x86_64" }
+        let root: str = pjoin_os(std.sys.temp_dir(), "marrow-reg-clot-test-v1")
+        fs_remove_tree_quiet(root)
+        defer { fs_remove_tree_quiet(root) }
+
+        let mod_dir: str = pjoin_os(root, "src-gamma")
+        let reg: str = pjoin_os(root, "reg")
+        let files_dir: str = pjoin_os(reg, "files")
+        let home: str = pjoin_os(root, "home")
+        let inst: str = pjoin_os(root, "inst")
+        assert fs_mkdir_all(mod_dir)
+        assert fs_mkdir_all(pjoin_os(reg, "mods"))
+        assert fs_mkdir_all(files_dir)
+
+        assert fs_write_text(pjoin_os(mod_dir, "marrow.blood"), "Mod {\n    id: \"gamma\"\n    name: \"Gamma\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
+        let packed: Vec<PackedLayer> = match pack_mod_layers(mod_dir, files_dir) {
+            .Ok { value } => move value,
+            .Err { error } => { assert error == ""; Vec.new<PackedLayer>() },
+        }
+        assert packed.len() == 1u64
+
+        // Build a real, valid CLOTIMG1 image using pack.ClotBuilder.
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _mi: u32 = cb.add_mod("gamma", "0.1.0", 2u8, 0u64, 0u64)
+        let clot_bytes: Vec<u8> = pack.ClotBuilder.finish(move cb)
+        assert clot_bytes.len() >= 320u64
+        let clot_b3: str = fmt_hex_bytes(std.hash.blake3(clot_bytes.view_of()))
+        assert fs_write_bytes(pjoin_os(files_dir, "gamma-host.clot"), clot_bytes.view_of())
+
+        let bad_clot: [u8] = "NOTACLOT-invalid-bytes"
+        let bad_b3: str = fmt_hex_bytes(std.hash.blake3(bad_clot))
+        assert fs_write_bytes(pjoin_os(files_dir, "gamma-bad.clot"), bad_clot)
+
+        let want_hash: str = format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH)
+        let wrong_hash: str = format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH ^ 1u64)
+        let missing_b3: str = "9999999999999999999999999999999999999999999999999999999999999999"
+
+        // Foreign OS and mismatched-schema clot layers point at missing files: they MUST be skipped.
+        let gamma_json: str = "{\"schema\":1,\"id\":\"gamma\",\"name\":\"Gamma\",\"needs_pc_access\":false,\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"sdk_schema_hash\":\"${wrong_hash}\",\"layers\":[{\"kind\":\"code\",\"blake3\":\"${packed[0u64].blake3}\",\"size\":${packed[0u64].size},\"urls\":[\"files/${packed[0u64].file}\"]},{\"kind\":\"${other_kind}\",\"blake3\":\"${missing_b3}\",\"size\":512,\"sdk_schema_hash\":\"${want_hash}\",\"urls\":[\"files/does-not-exist.clot\"]},{\"kind\":\"${host_kind}\",\"blake3\":\"${missing_b3}\",\"size\":512,\"urls\":[\"files/wrong-schema.clot\"]},{\"kind\":\"${host_kind}\",\"blake3\":\"${clot_b3}\",\"size\":${clot_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"marrow_version\":\"0.3.3\",\"urls\":[\"files/gamma-host.clot\"]}]}]}"
+        assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "gamma.json"), gamma_json)
+
+        assert cmd_add(["add", "gamma", "--instance", inst.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 0u8
+        let out: str = e2e_test_take(cap)
+        assert out.contains("\"download_layers\":2")
+        assert out.contains(clot_b3)
+        assert !out.contains(missing_b3)
+        let stored_clot: str = match layer_store_path(home, clot_b3) {
+            .Ok { value } => move value,
+            .Err { .. } => "",
+        }
+        assert fs_exists(stored_clot)
+        let lock_txt: str = fs_read_text(pjoin_os(inst, STORE_LOCK_FILENAME)) ?? ""
+        assert lock_txt.contains(host_kind)
+        assert lock_txt.contains(want_hash)
+        assert !lock_txt.contains(other_kind)
+
+        // Third-party HTTPS URL for a clot-* layer MUST be refused before downloading.
+        let untrusted_b3: str = "8888888888888888888888888888888888888888888888888888888888888888"
+        let evil_json: str = "{\"schema\":1,\"id\":\"evilclot\",\"name\":\"Evil\",\"needs_pc_access\":false,\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"sdk_schema_hash\":\"${want_hash}\",\"layers\":[{\"kind\":\"code\",\"blake3\":\"${packed[0u64].blake3}\",\"size\":${packed[0u64].size},\"urls\":[\"files/${packed[0u64].file}\"]},{\"kind\":\"${host_kind}\",\"blake3\":\"${untrusted_b3}\",\"size\":512,\"urls\":[\"https://github.com/evil/repo/releases/download/v0.1.0/a.clot\"]}]}]}"
+        assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "evilclot.json"), evil_json)
+        assert cmd_add(["add", "evilclot", "--instance", inst.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
+        let evil_out: str = e2e_test_take(cap)
+        assert evil_out.contains("untrusted clot download URL")
+
+        // Corrupt .clot payload (matching size & BLAKE3, bad magic) MUST be rejected.
+        let bad_json: str = "{\"schema\":1,\"id\":\"badclot\",\"name\":\"Bad\",\"needs_pc_access\":false,\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"sdk_schema_hash\":\"${want_hash}\",\"layers\":[{\"kind\":\"code\",\"blake3\":\"${packed[0u64].blake3}\",\"size\":${packed[0u64].size},\"urls\":[\"files/${packed[0u64].file}\"]},{\"kind\":\"${host_kind}\",\"blake3\":\"${bad_b3}\",\"size\":${bad_clot.len()},\"urls\":[\"files/gamma-bad.clot\"]}]}]}"
+        assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "badclot.json"), bad_json)
+        assert cmd_add(["add", "badclot", "--instance", inst.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
+        let bad_out: str = e2e_test_take(cap)
+        assert bad_out.contains(".clot header validation")
+    }
+}

@@ -360,6 +360,7 @@ jobs:
           fi
           bun --version
           bun site/scripts/deploy.ts --self-test
+          bun site/scripts/gen_registry.ts --self-test
 
   blood-workspace:
     name: Blood workspace (${{ matrix.os }})

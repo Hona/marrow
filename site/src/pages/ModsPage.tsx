@@ -387,8 +387,8 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
                       {v.notes && <p className="ver-notes">{v.notes}</p>}
                       {showParts && (
                         <div className="ver-parts">
-                          {v.parts.map((part) => (
-                            <div key={part.label} className="ver-part-row">
+                          {v.parts.map((part, idx) => (
+                            <div key={`${part.label}-${idx}`} className="ver-part-row">
                               <span style={{ color: "var(--mc-ink)" }}>{part.label}</span>
                               <span style={{ color: "var(--mc-ink-3)" }}>{part.note}</span>
                             </div>

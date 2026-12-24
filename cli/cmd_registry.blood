@@ -25,19 +25,26 @@ pub const REG_MAX_LAYER_BYTES: u64 = 134_217_728u64
 /// Lockfile name stored inside each instance directory.
 pub const STORE_LOCK_FILENAME: str = "marrow.lock.json"
 
+/// Only trusted HTTPS URL prefix for ready-built `clot-*` layers (built by registry CI).
+pub const TRUSTED_CLOT_URL_PREFIX: str = "https://github.com/MarrowMC/registry/releases/download/"
+
 priv const REG_MAX_VERSIONS: u64 = 1024u64
-priv const REG_MAX_LAYERS: u64 = 16u64
+priv const REG_MAX_LAYERS: u64 = 64u64
 priv const REG_MAX_URLS: u64 = 8u64
 priv const REG_MAX_PACK_MODS: u64 = 1024u64
 
 /// Single content-addressed layer belonging to a mod version.
 pub struct RegLayer {
-    /// Layer kind (`"code"`, `"assets"`, `"lang"`, `"audio"`, or `"overrides"`).
+    /// Layer kind (`"code"`, `"assets"`, `"lang"`, `"audio"`, `"overrides"`, or `"clot-<target>"`).
     pub kind: str
     /// Canonical 64-character lowercase hex BLAKE3-256 digest.
     pub blake3: str
-    /// Exact archive size in bytes.
+    /// Exact archive or `.clot` size in bytes.
     pub size: u64
+    /// Optional per-layer `0x`-prefixed 16-hex `SDK_SCHEMA_HASH` (empty when omitted).
+    pub sdk_schema_hash: str
+    /// Optional Marrow release SemVer that built a `clot-*` layer (empty when omitted).
+    pub marrow_version: str
     /// Ordered mirror URLs (HTTPS on allowlisted hosts, or relative path in local-dir mode).
     pub urls: Vec<str>
 }
@@ -52,6 +59,8 @@ pub struct RegModVersion {
     pub yanked: bool
     /// True when this version asks for filesystem, raw network, or OS process access.
     pub needs_pc_access: bool
+    /// Optional version-level `0x`-prefixed 16-hex `SDK_SCHEMA_HASH` (empty when omitted).
+    pub sdk_schema_hash: str
     /// Independent downloadable layers for this version.
     pub layers: Vec<RegLayer>
 }
@@ -175,6 +184,8 @@ priv fn clone_reg_layer(l: RegLayer) -> RegLayer {
         kind: l.kind.clone()
         blake3: l.blake3.clone()
         size: l.size
+        sdk_schema_hash: l.sdk_schema_hash.clone()
+        marrow_version: l.marrow_version.clone()
         urls: move urls
     }
 }
@@ -276,6 +287,149 @@ pub fn is_allowed_registry_url(url: str) -> bool {
         || prim.ascii_eq_ignore_case(host, "github.com")
         || prim.ascii_eq_ignore_case(host, "codeberg.org")
         || prim.ascii_eq_ignore_case(host, "gitlab.com")
+}
+
+/// Returns `true` when `kind` names a ready-built `clot-*` binary layer.
+pub fn is_clot_layer_kind(kind: str) -> bool {
+    kind.starts_with("clot-")
+}
+
+/// Returns the registry `clot-<target>` layer kind for `os` and `cpu`, or `.None` when unsupported.
+pub fn host_clot_layer_kind_for(os: launcher.OsKind, cpu: HostCpu) -> Option<str> {
+    match os {
+        .Windows => if cpu is .X64 { .Some("clot-windows-x86_64") } else { .None },
+        .Linux => if cpu is .X64 { .Some("clot-linux-x86_64") } else { .None },
+        .Macos => if cpu is .Arm64 { .Some("clot-macos-arm64") } else { .None },
+    }
+}
+
+/// Returns `true` when `url` is a strict registry-CI release asset URL for a `.clot` layer
+/// under `TRUSTED_CLOT_URL_PREFIX` with `<tag>/<file>.clot` and no `..`, `%`, query, or fragment.
+pub fn is_trusted_clot_url(url: str) -> bool {
+    if !is_allowed_registry_url(url) {
+        return false
+    }
+    if !url.starts_with(TRUSTED_CLOT_URL_PREFIX) {
+        return false
+    }
+    if url.contains("?") || url.contains("#") || url.contains("..") || url.contains("%") || url.contains("\\") {
+        return false
+    }
+    let prefix_len: u64 = TRUSTED_CLOT_URL_PREFIX.len()
+    let raw: [u8] = url
+    let slash_count: u64 = 0u64
+    let slash_pos: u64 = 0u64
+    let i: u64 = prefix_len
+    while i < raw.len() {
+        if raw[i] == '/' {
+            slash_count += 1u64
+            slash_pos = i
+        }
+        i += 1u64
+    }
+    if slash_count != 1u64 {
+        return false
+    }
+    if slash_pos == prefix_len || slash_pos + 1u64 >= raw.len() {
+        return false
+    }
+    let tag: [u8] = raw[prefix_len..slash_pos]
+    let file: [u8] = raw[(slash_pos + 1u64)..raw.len()]
+    if (tag.len() == 1u64 && tag[0u64] == '.') || (file.len() == 1u64 && file[0u64] == '.') {
+        return false
+    }
+    url.ends_with(".clot") && file.len() > 5u64
+}
+
+/// Parses a `0x`-prefixed 16-digit hexadecimal `SDK_SCHEMA_HASH` string (case-insensitive digits).
+pub fn parse_sdk_schema_hash(raw_str: str) -> Option<u64> {
+    let raw: [u8] = raw_str
+    if raw.len() != 18u64 || raw[0u64] != '0' || raw[1u64] != 'x' {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 2u64
+    while i < 18u64 {
+        let c: u8 = raw[i]
+        let nib: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10u64
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | nib
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Formats a `u64` `SDK_SCHEMA_HASH` as `0x` followed by 16 uppercase hexadecimal digits.
+pub fn format_sdk_schema_hash(val: u64) -> str {
+    let digits: [u8] = "0123456789ABCDEF"
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(18u64)
+    b.push_str("0x")
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        let nib: u64 = (val >> shift) & 0xFu64
+        b.push_byte(digits[nib])
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+/// Selects the layers of a mod version applicable to the current host and runtime schema.
+///
+/// Keeps all non-`clot-*` layers (`code`, `assets`, `lang`, `audio`, `overrides`) in order.
+/// For `clot-*` layers, keeps at most one layer matching `host_clot_kind` whose effective
+/// `sdk_schema_hash` (layer override, else `version_sdk_hash`) equals `want_sdk_hash`.
+pub fn select_layers_for_host(
+    layers: [RegLayer],
+    version_sdk_hash: str,
+    host_clot_kind: Option<str>,
+    want_sdk_hash: u64,
+) -> Vec<RegLayer> {
+    let out: Vec<RegLayer> = Vec.with_capacity<RegLayer>(layers.len())
+    let picked_clot: bool = false
+    let i: u64 = 0u64
+    while i < layers.len() {
+        let kind: str = layers[i].kind.clone()
+        if !is_clot_layer_kind(kind) {
+            out.push(clone_reg_layer(layers[i]))
+            i += 1u64
+            continue
+        }
+        if picked_clot {
+            i += 1u64
+            continue
+        }
+        let matches_host: bool = match host_clot_kind {
+            .Some(hk) => kind == hk,
+            .None => false,
+        }
+        if !matches_host {
+            i += 1u64
+            continue
+        }
+        let eff: str = if layers[i].sdk_schema_hash.len() > 0u64 {
+            layers[i].sdk_schema_hash.clone()
+        } else {
+            version_sdk_hash.clone()
+        }
+        if parse_sdk_schema_hash(eff) is .Some(got) {
+            if got == want_sdk_hash {
+                let chosen: RegLayer = clone_reg_layer(layers[i])
+                chosen.sdk_schema_hash = move eff
+                out.push(move chosen)
+                picked_clot = true
+            }
+        }
+        i += 1u64
+    }
+    out
 }
 
 /// Returns `true` when `id` is a safe registry identifier (`[a-z][a-z0-9-]{1,62}`).
@@ -435,7 +589,19 @@ priv fn reg_parse_layer(c: std.json.Cursor) -> Result<RegLayer, str> {
     if urls.is_empty() {
         return .Err("layer 'urls' must not be empty")
     }
-    .Ok(RegLayer { kind: move kind, blake3: move blake3, size, urls: move urls })
+    let sdk_schema_hash: str = try { c.str_or("sdk_schema_hash", "")? } catch { std.json.Bad { .. } => "" }
+    if sdk_schema_hash.len() > 0u64 && parse_sdk_schema_hash(sdk_schema_hash) is .None {
+        return .Err("layer has invalid sdk_schema_hash '${sdk_schema_hash}'")
+    }
+    let marrow_version: str = try { c.str_or("marrow_version", "")? } catch { std.json.Bad { .. } => "" }
+    .Ok(RegLayer {
+        kind: move kind
+        blake3: move blake3
+        size
+        sdk_schema_hash: move sdk_schema_hash
+        marrow_version: move marrow_version
+        urls: move urls
+    })
 }
 
 priv fn reg_parse_layers_field(c: std.json.Cursor) -> Result<Vec<RegLayer>, str> {
@@ -502,6 +668,10 @@ pub fn parse_registry_mod_json(raw: [u8]) -> Result<RegMod, str> {
                 let mc: str = try { el.str_or("mc", "26.4.1")? } catch { std.json.Bad { .. } => "26.4.1" }
                 let yanked: bool = reg_opt_bool(el, "yanked", false)
                 let vpc: bool = mod_pc || reg_opt_bool(el, "needs_pc_access", false)
+                let vsdk: str = try { el.str_or("sdk_schema_hash", "")? } catch { std.json.Bad { .. } => "" }
+                if vsdk.len() > 0u64 && parse_sdk_schema_hash(vsdk) is .None {
+                    return .Err("mod '${id}@${ver}' has invalid sdk_schema_hash '${vsdk}'")
+                }
                 let layers: Vec<RegLayer> = match reg_parse_layers_field(el) {
                     .Ok { value } => move value,
                     .Err { error } => return .Err("mod '${id}@${ver}': ${error}"),
@@ -514,6 +684,7 @@ pub fn parse_registry_mod_json(raw: [u8]) -> Result<RegMod, str> {
                     mc: move mc
                     yanked
                     needs_pc_access: vpc
+                    sdk_schema_hash: move vsdk
                     layers: move layers
                 })
             },
@@ -619,6 +790,14 @@ pub fn encode_store_lock(lock: StoreLock) -> str {
             json_push_str(mut b, l.blake3)
             b.push_str(",\"size\":")
             b.push_u64(l.size)
+            if l.sdk_schema_hash.len() > 0u64 {
+                b.push_str(",\"sdk_schema_hash\":")
+                json_push_str(mut b, l.sdk_schema_hash)
+            }
+            if l.marrow_version.len() > 0u64 {
+                b.push_str(",\"marrow_version\":")
+                json_push_str(mut b, l.marrow_version)
+            }
             b.push_str(",\"urls\":[")
             let k: u64 = 0u64
             while k < l.urls.len() {
@@ -722,6 +901,7 @@ priv fn pick_mod_version(m: RegMod, wanted: str) -> Result<RegModVersion, str> {
                     mc: m.versions[i].mc.clone()
                     yanked: m.versions[i].yanked
                     needs_pc_access: m.versions[i].needs_pc_access
+                    sdk_schema_hash: m.versions[i].sdk_schema_hash.clone()
                     layers: clone_reg_layers(m.versions[i].layers.view_of())
                 })
             }
@@ -738,6 +918,7 @@ priv fn pick_mod_version(m: RegMod, wanted: str) -> Result<RegModVersion, str> {
                 mc: m.versions[idx].mc.clone()
                 yanked: false
                 needs_pc_access: m.versions[idx].needs_pc_access
+                sdk_schema_hash: m.versions[idx].sdk_schema_hash.clone()
                 layers: clone_reg_layers(m.versions[idx].layers.view_of())
             })
         }
@@ -903,6 +1084,13 @@ priv fn verify_layer_bytes(layer: RegLayer, data: [u8]) -> Result<(), str> {
         } catch {
             _ => return .Err("code layer failed source-only archive validation"),
         }
+    } else if is_clot_layer_kind(layer.kind) {
+        if pack.verify_header(data) is .Err { .. } {
+            return .Err("${layer.kind} layer failed .clot header validation")
+        }
+        if pack.verify_digest(data) is .Err { .. } {
+            return .Err("${layer.kind} layer failed .clot embedded digest validation")
+        }
     }
     .Ok(())
 }
@@ -966,7 +1154,13 @@ priv fn ensure_layer_in_store(
             continue
         }
 
-        if !is_allowed_registry_url(url) {
+        if is_clot_layer_kind(layer.kind) {
+            if !is_trusted_clot_url(url) {
+                last_err = "refusing untrusted clot download URL '${url}' (must start with ${TRUSTED_CLOT_URL_PREFIX})"
+                i += 1u64
+                continue
+            }
+        } else if !is_allowed_registry_url(url) {
             last_err = "refusing non-allowlisted download URL '${url}'"
             i += 1u64
             continue
@@ -1183,7 +1377,7 @@ priv fn resolve_mod_spec(
     id: str,
     wanted_ver: str,
     offline: bool,
-) -> Result<LockedStoreMod, str> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<LockedStoreMod, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let raw: Vec<u8> = match fetch_registry_json(home, registry, "mods", id, offline) {
         .Ok { value } => move value,
         .Err { error } => return .Err(error),
@@ -1196,11 +1390,18 @@ priv fn resolve_mod_spec(
         .Ok { value } => move value,
         .Err { error } => return .Err(error),
     }
+    let host_kind: Option<str> = host_clot_layer_kind_for(host_os(), host_cpu())
+    let selected: Vec<RegLayer> = select_layers_for_host(
+        v.layers.view_of(),
+        v.sdk_schema_hash,
+        host_kind,
+        marrow.SDK_SCHEMA_HASH,
+    )
     .Ok(LockedStoreMod {
         id: m.id.clone()
         version: v.version.clone()
         needs_pc_access: v.needs_pc_access
-        layers: clone_reg_layers(v.layers.view_of())
+        layers: move selected
     })
 }
 
@@ -1725,7 +1926,19 @@ priv fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         .Ok { value } => move value,
         .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
     }
-    let plan: InstallPlan = build_install_plan(home, lock.mods.view_of())
+    let host_kind: Option<str> = host_clot_layer_kind_for(host_os(), host_cpu())
+    let sync_mods: Vec<LockedStoreMod> = Vec.with_capacity<LockedStoreMod>(lock.mods.len())
+    let si: u64 = 0u64
+    while si < lock.mods.len() {
+        sync_mods.push(LockedStoreMod {
+            id: lock.mods[si].id.clone()
+            version: lock.mods[si].version.clone()
+            needs_pc_access: lock.mods[si].needs_pc_access
+            layers: select_layers_for_host(lock.mods[si].layers.view_of(), "", host_kind.clone(), marrow.SDK_SCHEMA_HASH)
+        })
+        si += 1u64
+    }
+    let plan: InstallPlan = build_install_plan(home, sync_mods.view_of())
     if opts.plan_only {
         print_plan_result(opts.as_json, "sync", inst, true, plan)
         return 0u8

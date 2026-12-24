@@ -73,11 +73,32 @@ function mergeMods(): CatalogMod[] {
               released: String(v.released ?? ""),
               notes: String(v.notes ?? ""),
               sourceUrl: String(r.repo ?? ""),
-              parts: (v.layers ?? []).map((l: any) => ({
-                label: l.kind === "code" ? "Mod code" : l.kind === "assets" ? "Textures & models" : String(l.kind),
-                kind: l.kind === "code" ? ("code" as const) : ("assets" as const),
-                note: l.kind === "code" ? "Updated on bugfixes" : "Reused when unchanged",
-              })),
+              ...(typeof v.sdk_schema_hash === "string" ? { sdkSchemaHash: v.sdk_schema_hash } : {}),
+              parts: (v.layers ?? []).map((l: any) => {
+                const k = String(l.kind ?? "");
+                if (k === "code") {
+                  return { label: "Mod code", kind: "code" as const, note: "Updated on bugfixes" };
+                }
+                if (k === "assets") {
+                  return { label: "Textures & models", kind: "assets" as const, note: "Reused when unchanged" };
+                }
+                if (k.startsWith("clot-")) {
+                  const targetLabel =
+                    k === "clot-windows-x86_64"
+                      ? "Ready-built (Windows x64)"
+                      : k === "clot-linux-x86_64"
+                        ? "Ready-built (Linux x64)"
+                        : k === "clot-macos-arm64"
+                          ? "Ready-built (macOS ARM64)"
+                          : `Ready-built (${k.slice(5)})`;
+                  const note =
+                    typeof l.marrow_version === "string" && l.marrow_version
+                      ? `Built by registry CI (Marrow ${l.marrow_version})`
+                      : "Built by registry CI";
+                  return { label: targetLabel, kind: "clot" as const, note };
+                }
+                return { label: k, kind: "assets" as const, note: "Reused when unchanged" };
+              }),
             }))
             .reverse()
         : seed?.versions ?? [];

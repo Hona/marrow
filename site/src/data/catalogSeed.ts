@@ -19,8 +19,10 @@ export interface CatalogVersion {
   released: string;
   notes: string;
   sourceUrl: string;
+  /** Optional SDK schema hash for ready-built `.clot` layers attached to this version. */
+  sdkSchemaHash?: string;
   /** Split into independent downloadable parts so unchanged art is never re-downloaded. */
-  parts: readonly { label: string; kind: "code" | "assets"; note: string }[];
+  parts: readonly { label: string; kind: "code" | "assets" | "clot"; note: string }[];
 }
 
 export interface CatalogMod {

@@ -11,16 +11,129 @@
  *   2. site/src/generated/registry.ts (consumed by the React site & SSR prerender
  *      so every merged registry PR shows up on /mods, /packs, and /shaders).
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CATALOG_MC_VERSION, SEED_MODS, SEED_PACKS, SEED_SHADERS } from "../src/data/catalogSeed";
 
+export type RegistryLayerKind =
+  | "code"
+  | "assets"
+  | "lang"
+  | "audio"
+  | "overrides"
+  | "clot-windows-x86_64"
+  | "clot-linux-x86_64"
+  | "clot-macos-arm64";
+
+export interface RegistryModLayer {
+  kind: RegistryLayerKind;
+  blake3: string;
+  size: number;
+  sdk_schema_hash?: string;
+  marrow_version?: string;
+  urls: string[];
+}
+
+export interface RegistryModVersion {
+  version: string;
+  mc: string;
+  released: string;
+  yanked?: boolean;
+  caps?: string[];
+  needs_pc_access?: boolean;
+  sdk_schema_hash?: string;
+  layers: RegistryModLayer[];
+}
+
 const SITE_DIR = resolve(import.meta.dir, "..");
+
+if (process.argv.includes("--self-test")) {
+  const tmp = mkdtempSync(join(tmpdir(), "marrow-gen-reg-test-"));
+  try {
+    const regIn = join(tmp, "reg");
+    const out = join(tmp, "out");
+    const genTs = join(tmp, "registry.ts");
+    mkdirSync(join(regIn, "mods"), { recursive: true });
+    const sampleMod = {
+      schema: 1,
+      id: "demo",
+      name: "Demo",
+      summary: "Demo mod preserving clot layers.",
+      category: "utility",
+      owners: ["Hona"],
+      author: "MarrowMC",
+      official: true,
+      license: "MIT",
+      side: "both",
+      repo: "https://github.com/MarrowMC/demo",
+      cover: null,
+      needs_pc_access: false,
+      versions: [
+        {
+          version: "0.0.1",
+          mc: "26.4.1",
+          released: "2026-12-24",
+          sdk_schema_hash: "0x8609CD4896C848AF",
+          caps: [],
+          needs_pc_access: false,
+          layers: [
+            { kind: "code", blake3: "a".repeat(64), size: 100, urls: ["https://github.com/MarrowMC/demo/releases/download/v0.0.1/demo.marrow"] },
+            {
+              kind: "clot-linux-x86_64",
+              blake3: "b".repeat(64),
+              size: 512,
+              sdk_schema_hash: "0xCB01C6DB2DD78A1C",
+              marrow_version: "0.3.4",
+              urls: ["https://github.com/MarrowMC/registry/releases/download/clots-demo-0.0.1-cb01c6db2dd7/demo-0.0.1-linux-x86_64.clot"],
+            },
+          ],
+        },
+      ],
+    };
+    const sampleRt = {
+      schema: 1,
+      mc: "26.4.1",
+      sdk_schema_hash: "0x8609CD4896C848AF",
+      latest: { stable: "0.3.3" },
+      releases: [{ tag: "v0.3.3", version: "0.3.3", sdk_schema_hash: "0x8609CD4896C848AF" }],
+    };
+    writeFileSync(join(regIn, "mods", "demo.json"), JSON.stringify(sampleMod), "utf8");
+    writeFileSync(join(regIn, "runtime.json"), JSON.stringify(sampleRt), "utf8");
+    const proc = Bun.spawnSync(["bun", import.meta.path, "--out", out, "--gen-ts", genTs], {
+      env: { ...process.env, REGISTRY_DIR: regIn },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (proc.exitCode !== 0) {
+      throw new Error(`gen_registry failed: ${proc.stderr.toString()}`);
+    }
+    const emittedMod = JSON.parse(readFileSync(join(out, "mods", "demo.json"), "utf8"));
+    const emittedRt = JSON.parse(readFileSync(join(out, "runtime.json"), "utf8"));
+    if (emittedMod.versions[0].sdk_schema_hash !== "0x8609CD4896C848AF") {
+      throw new Error("version sdk_schema_hash was not preserved");
+    }
+    const clot = emittedMod.versions[0].layers[1];
+    if (clot.kind !== "clot-linux-x86_64" || clot.sdk_schema_hash !== "0xCB01C6DB2DD78A1C" || clot.marrow_version !== "0.3.4") {
+      throw new Error("clot-* layer metadata was not preserved");
+    }
+    if (emittedRt.sdk_schema_hash !== "0x8609CD4896C848AF" || emittedRt.releases[0].sdk_schema_hash !== "0x8609CD4896C848AF") {
+      throw new Error("runtime.json sdk_schema_hash was not preserved");
+    }
+    console.log("gen_registry self-test ok");
+    process.exit(0);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
 const outArgIdx = process.argv.indexOf("--out");
 const OUT_DIR = outArgIdx >= 0 && process.argv[outArgIdx + 1]
   ? resolve(process.argv[outArgIdx + 1])
   : join(SITE_DIR, "public", "registry", "v1");
-const GEN_TS_PATH = join(SITE_DIR, "src", "generated", "registry.ts");
+const genTsArgIdx = process.argv.indexOf("--gen-ts");
+const GEN_TS_PATH = genTsArgIdx >= 0 && process.argv[genTsArgIdx + 1]
+  ? resolve(process.argv[genTsArgIdx + 1])
+  : join(SITE_DIR, "src", "generated", "registry.ts");
 
 const REGISTRY_DIR = process.env.REGISTRY_DIR ? resolve(process.env.REGISTRY_DIR) : "";
 const ORIGIN = "https://marrowmc.com";
@@ -296,7 +409,7 @@ for (const m of mods) writeMin(join("mods", `${m.id}.json`), m);
 for (const p of packs) writeMin(join("packs", `${p.id}.json`), p);
 for (const s of shaders) writeMin(join("shaders", `${s.id}.json`), s);
 
-mkdirSync(join(SITE_DIR, "src", "generated"), { recursive: true });
+mkdirSync(resolve(GEN_TS_PATH, ".."), { recursive: true });
 const genTs = [
   "// Auto-generated by site/scripts/gen_registry.ts. Do not edit by hand.",
   `export const REGISTRY_MODS = ${JSON.stringify(mods)} as const;`,
