@@ -3067,6 +3067,41 @@ public final class Mc264HooksTest {
         check(idxMirrorGate >= 0 && idxStreamJoined > idxMirrorGate
                 && joinCalls.indexOf("dispatchIfActive") > idxStreamJoined,
             "Mc264Adapter.onPlayerJoin mirrors the joining player before HOOK_PLAYER_JOIN when a mod reads the world");
+        List<String> chunkGenCalls = new ArrayList<>();
+        List<String> flushCalls = new ArrayList<>();
+        List<String> finishCalls = new ArrayList<>();
+        List<String> saveCalls = new ArrayList<>();
+        for (java.lang.classfile.MethodModel mm : am.methods()) {
+            List<String> calls = switch (mm.methodName().stringValue()) {
+                case "runChunkGen" -> chunkGenCalls;
+                case "flushPendingChunkGen" -> flushCalls;
+                case "finishServerCommands" -> finishCalls;
+                case "onServerSave" -> saveCalls;
+                default -> null;
+            };
+            if (calls != null && mm.code().isPresent()) {
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                        calls.add(ii.name().stringValue());
+                    }
+                }
+            }
+        }
+        int idxAskDraining = chunkGenCalls.indexOf("isDrainingServerCommands");
+        check(idxAskDraining >= 0 && chunkGenCalls.indexOf("dispatchChunkGen") > idxAskDraining,
+            "Mc264Adapter.runChunkGen waits while server commands are applied, so its writes go straight into the new chunk");
+        int idxFlushDrain = flushCalls.indexOf("drainServerCommands");
+        int idxFlushWaiting = flushCalls.indexOf("hasPendingServerCommands");
+        check(idxFlushDrain >= 0 && idxFlushWaiting > idxFlushDrain && flushCalls.indexOf("runChunkGen") > idxFlushWaiting,
+            "Mc264Adapter.flushPendingChunkGen applies all older commands before each chunk-gen hook");
+        int idxFinishDrain = finishCalls.indexOf("drainServerCommands");
+        check(finishCalls.contains("hasPendingServerCommands") && idxFinishDrain >= 0
+                && finishCalls.lastIndexOf("flushPendingChunkGen") > idxFinishDrain,
+            "Mc264Adapter.finishServerCommands applies waiting commands and then runs the chunk-gen hooks they caused");
+        int idxSaveHook = saveCalls.indexOf("onWorldSave");
+        int idxSaveNested = saveCalls.indexOf("isDrainingServerCommands");
+        check(idxSaveNested >= 0 && idxSaveHook > idxSaveNested && saveCalls.indexOf("finishServerCommands") > idxSaveHook,
+            "Mc264Adapter.onServerSave finishes the commands of the last save hook, and a waiting /save-all does not count as that save");
 
         // Verify #283 chunk-gen flush runs in onBeforeServerStop (pre-save) while drop warnings/reset run in onServerStop,
         // onBeforeDestroyBlock discards the shared suppress latch (no nested-break poisoning), and onServerPlayerDie syncs.
@@ -3105,9 +3140,9 @@ public final class Mc264HooksTest {
                 }
             }
         }
-        check(beforeStopInv.contains("flushPendingChunkGen") && beforeStopInv.contains("drainDeferredChunkGenWrites"),
+        check(beforeStopInv.contains("finishServerCommands") && beforeStopInv.contains("drainDeferredChunkGenWrites"),
             "Mc264Adapter.onBeforeServerStop flushes deferred chunk-gen before saveAllChunks");
-        check(!stopInv.contains("flushPendingChunkGen") && !stopInv.contains("drainDeferredChunkGenWrites")
+        check(!stopInv.contains("finishServerCommands") && !stopInv.contains("drainDeferredChunkGenWrites")
                 && stopInv.contains("resetChunkGenState")
                 && stopConsts.contains("CHUNK_GEN_DROPPED") && stopConsts.contains("CHUNK_GEN_WRITES_DROPPED"),
             "Mc264Adapter.onServerStop warns and resets chunk-gen state at exit");

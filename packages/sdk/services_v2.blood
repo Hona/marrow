@@ -3926,10 +3926,17 @@ pub shareable service WorldWrite {
     /// Sets the block at `(x, y, z)` in `dim`: `0` = air (removes the block), untagged
     /// `1..=0x3FFF_FFFF` = global `BlockState` ID (matching `WorldRead.get_block`), and
     /// `marrow.mod_block_state(def_idx)` = 0-based `MCNT` mod block definition index.
+    /// Block writes of all mods stop once about 4 MiB of server commands wait. That is `133,120` calls of
+    /// `set_block` when nothing else waits. The log says how many more were lost.
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32)
     /// Fills the inclusive box `[x0..=x1] x [y0..=y1] x [z0..=z1]` in `dim` using the same
     /// `state_id` encoding as `set_block` (`0` = air, untagged `1..=0x3FFF_FFFF` = global
     /// `BlockState` ID, `marrow.mod_block_state(def_idx)` = 0-based `MCNT` mod block definition index).
+    /// One call places up to `262,144` blocks, layer by layer from the bottom, and fewer when other commands
+    /// wait already (see `set_block`). The log says how many more were lost. Outside a `ChunkGen` hook, the server
+    /// loads or generates every chunk of the box in one tick. Over new land a wide box can take longer than the
+    /// 30 seconds after which players lose their connection, or the 60 seconds after which the vanilla watchdog
+    /// ends a dedicated server, so split it and place the parts in different ticks.
     fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32)
     /// Spawns an entity of archetype `def_id` at `pos` in `dim` with bounds `(half_w, height)` and `max_hp`.
     /// On a live host, returns a transient handle (generation `0x8000_0000`) immediately. Queued

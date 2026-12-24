@@ -805,6 +805,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile long lastWarnedMirrorBudgetEvents;
     private static final int MAX_PENDING_CHUNK_GEN = 8_192;
     private static final int MAX_DEFERRED_CHUNK_GEN_WRITES = 65_536;
+    private static final int MAX_STOP_COMMANDS = 65_536;
     private record DeferredBlockWrite(int x, int y, int z, BlockState state) {}
     // Server-thread-only state for HOOK_CHUNK_GEN promotion tracking and deadlock-free writes.
     // WeakHashMap avoids retaining a LevelChunk if runPostLoad() throws before setUnsavedListener
@@ -10671,7 +10672,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if ((runtime.activeHooksMask() & HostAbi.HOOK_CHUNK_GEN) == 0L) {
             return true;
         }
-        if (this.activeChunkGenTarget != null) {
+        if (this.activeChunkGenTarget != null || runtime.isDrainingServerCommands()) {
             return false;
         }
         publishBlockFactsIfNeeded();
@@ -10712,6 +10713,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private void flushPendingChunkGen(MinecraftServer srv, ArrayList<LevelChunk> queue, boolean notifyClients) {
+        flushPendingChunkGen(srv, queue, notifyClients, true);
+    }
+
+    private void flushPendingChunkGen(
+        MinecraftServer srv, ArrayList<LevelChunk> queue, boolean notifyClients, boolean waitForCommands
+    ) {
         if (queue.isEmpty()) {
             return;
         }
@@ -10730,7 +10737,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (sl.getServer() != srv) {
                 continue;
             }
-            if (!runChunkGen(sl, chunk, notifyClients)) {
+            runtime.drainServerCommands();
+            if ((waitForCommands && runtime.hasPendingServerCommands()) || !runChunkGen(sl, chunk, notifyClients)) {
                 enqueuePendingChunkGen(this.deferredChunkGen, chunk);
                 for (int j = i + 1; j < batch.size(); j++) {
                     enqueuePendingChunkGen(this.deferredChunkGen, batch.get(j));
@@ -10738,6 +10746,21 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 break;
             }
         }
+    }
+
+    private void finishServerCommands(MinecraftServer srv) {
+        long before = runtime.appliedServerCommands();
+        long end = before + MAX_STOP_COMMANDS;
+        while (before < end) {
+            runtime.drainServerCommands();
+            flushPendingChunkGen(srv, this.deferredChunkGen, false);
+            long applied = runtime.appliedServerCommands();
+            if (applied == before || (!runtime.hasPendingServerCommands() && this.deferredChunkGen.isEmpty())) {
+                return;
+            }
+            before = applied;
+        }
+        flushPendingChunkGen(srv, this.deferredChunkGen, false, false);
     }
 
     /** Tail hook on {@code LevelChunk(ServerLevel, ProtoChunk, PostLoadProcessor)}. */
@@ -12743,7 +12766,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (!ad.serverWorldLoaded && ad.runtime.worldDir() == null) {
             return;
         }
-        if (ad.serverStopping && ad.serverSavedDuringStop) {
+        if (ad.serverStopping && (ad.serverSavedDuringStop || ad.runtime.isDrainingServerCommands())) {
             return;
         }
         if (!ad.serverStopping && (ad.timelineSidecar.isJobActive() || ad.timelineSidecar.isFlushPending())) {
@@ -12753,6 +12776,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.onWorldSave(srv.getWorldPath(LevelResource.ROOT));
         ad.timelineSidecar.onServerSave(srv, ad.runtime);
         if (ad.serverStopping) {
+            ad.finishServerCommands(srv);
             ad.serverSavedDuringStop = true;
         }
     }
@@ -12772,9 +12796,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverSavedDuringStop = false;
         if (srv != null && ad.runtime.isInitialized() && Thread.currentThread() == srv.getRunningThread()) {
             ad.timelineSidecar.onBeforeServerStop(ad.runtime);
-            if (!ad.deferredChunkGen.isEmpty()) {
-                ad.flushPendingChunkGen(srv, ad.deferredChunkGen, false);
-            }
+            ad.finishServerCommands(srv);
             if (ad.deferredChunkGenWriteCount > 0) {
                 ad.drainDeferredChunkGenWrites(false);
             }

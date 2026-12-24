@@ -352,6 +352,8 @@ public final class DualSpscRing {
     public static final class DualDomainRings {
         public static final long DEFAULT_EVENT_CAP = 65536L;
         public static final long DEFAULT_CMD_CAP = 65536L;
+        /** Room for the largest {@code fill_box} ({@code 262,144} blocks take about 4 MiB) and as much again for the rest. */
+        public static final long DEFAULT_SERVER_CMD_CAP = 8L * 1024L * 1024L;
         public static final long DEFAULT_DIAG_CAP = 16384L;
 
         public final DualSpscRing clientEvent;
@@ -377,20 +379,27 @@ public final class DualSpscRing {
             this.diag = diag;
         }
 
-        /** Allocates all five rings with default power-of-two capacities (64 KiB event/cmd, 16 KiB diag). */
+        /** Allocates all five rings with default power-of-two capacities (64 KiB event/client cmd, 8 MiB server cmd, 16 KiB diag). */
         public static DualDomainRings allocate(NativeBackend backend) {
-            return allocate(backend, DEFAULT_EVENT_CAP, DEFAULT_CMD_CAP, DEFAULT_DIAG_CAP);
+            return allocate(backend, DEFAULT_EVENT_CAP, DEFAULT_CMD_CAP, DEFAULT_SERVER_CMD_CAP, DEFAULT_DIAG_CAP);
+        }
+
+        /** Allocates all five rings with caller-specified power-of-two capacities, {@code cmdCap} for both command rings. */
+        public static DualDomainRings allocate(
+            NativeBackend backend, long eventCap, long cmdCap, long diagCap
+        ) {
+            return allocate(backend, eventCap, cmdCap, cmdCap, diagCap);
         }
 
         /** Allocates all five rings with caller-specified power-of-two capacities. */
         public static DualDomainRings allocate(
-            NativeBackend backend, long eventCap, long cmdCap, long diagCap
+            NativeBackend backend, long eventCap, long cmdCap, long serverCmdCap, long diagCap
         ) {
             return new DualDomainRings(
                 DualSpscRing.allocate(backend, eventCap),
                 DualSpscRing.allocate(backend, eventCap),
                 DualSpscRing.allocate(backend, cmdCap),
-                DualSpscRing.allocate(backend, cmdCap),
+                DualSpscRing.allocate(backend, serverCmdCap),
                 DualSpscRing.allocate(backend, diagCap)
             );
         }

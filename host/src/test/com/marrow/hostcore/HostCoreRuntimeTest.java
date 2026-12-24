@@ -110,6 +110,7 @@ public final class HostCoreRuntimeTest {
             testIssue411ReentrantDispatchSkipsEventContextLock(tmp);
             testDevClotConfinementSingleSlotMountAndNotices(tmp);
             testStreamMinecraftFontsIncludesAccentedSheet(tmp);
+            testServerCommandsOfOneHook(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -3144,6 +3145,22 @@ public final class HostCoreRuntimeTest {
             checkEq(1016, damagedTargets.get(15).intValue(), "i476: FIFO 16th damage");
             checkEq(diagBefore + 4L, countDiagCode(rt, HostCoreRuntime.DIAG_ENTITY_EVENT_DAMAGE_LIMIT),
                 "i476: 4 excess burst damages logged ENTITY_EVENT_DAMAGE_LIMIT");
+
+            damagedTargets.clear();
+            be.onDispatch = () -> {
+                byte[] rec = encodeApplyDamageCmd(1, 1.0f, dtHash, eid);
+                check(rt.rings().serverCmd.tryPush(rec, 0, rec.length), "i476: push event dmg");
+            };
+            check(rt.beginEntityEventHit(), "i476: enter hit scope with other commands");
+            check(rt.isDrainingServerCommands(), "i476: a hit scope holds commands back");
+            for (int i = 0; i < 1500; i++) {
+                rt.dispatchEntityEvent(HostCoreRuntime.ENTITY_EVENT_HURT, eid, 0, 0, pos64, playerEid, 17, dtHash, 4.0f, 1);
+                byte[] rec = encodeApplyDamageCmd(3000 + i, 1.0f, dtHash, eid);
+                check(rt.rings().serverCmd.tryPush(rec, 0, rec.length), "i476: push ordinary dmg " + i);
+            }
+            rt.endEntityEventHit(playerEid);
+            checkEq(1500 + 16, damagedTargets.size(), "i476: the limit counts only damages of the events");
+            checkEq(4499, damagedTargets.get(1515).intValue(), "i476: ordinary damage stays the last");
 
             // 6. Recursive chain (HURT -> CMD_APPLY_DAMAGE -> HURT -> ...) stops at 16 in the enclosing drain.
             damagedTargets.clear();
@@ -7014,6 +7031,106 @@ public final class HostCoreRuntimeTest {
         }
     }
 
+    private static void testServerCommandsOfOneHook(Path tmp) throws Exception {
+        HostCoreRuntime rt = new HostCoreRuntime(
+            new MockBackend(), tmp.resolve("server-cmds"), HostAbi.MC_26_4_1, true, false, true
+        );
+        try {
+            check(rt.init(0L), "server cmds init");
+            final DualSpscRing ring = rt.rings().serverCmd;
+            final List<Integer> applied = new ArrayList<Integer>();
+            final int[] batches = new int[1];
+            final boolean[] draining = new boolean[1];
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
+                    draining[0] = rt.isDrainingServerCommands();
+                    if (opcode == HostAbi.CMD_BLOCK_BATCH) {
+                        batches[0]++;
+                        return true;
+                    }
+                    int number = Xxh64.le32(payload, offset);
+                    applied.add(Integer.valueOf(number));
+                    if (number < 3000 || number == 9000) {
+                        pushNumberedCommand(ring, number == 9000 ? 9000 : number + 3000);
+                    }
+                    return true;
+                }
+            });
+
+            byte[] batch = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_BLOCK_BATCH, 0, new byte[4112], 0, 4112);
+            for (int i = 0; i < 1024; i++) {
+                check(ring.tryPush(batch), "server cmds hold the largest fill box, batch " + i);
+            }
+            List<Integer> issued = new ArrayList<Integer>();
+            for (int i = 0; i < 6000; i++) {
+                if (i < 3000) {
+                    pushNumberedCommand(ring, i);
+                }
+                issued.add(Integer.valueOf(i));
+            }
+            checkEq(1024 + 3000 + 1024, rt.drainServerCommands(), "server cmds apply all of a hook and 1,024 answers");
+            checkEq(1024, batches[0], "server cmds apply every batch");
+            check(issued.subList(0, 4024).equals(applied), "server cmds keep their order");
+            checkEq(1976, rt.drainServerCommands(), "server cmds apply the other answers in the next drain");
+            check(issued.equals(applied), "server cmds lose nothing");
+            check(ring.isEmpty(), "server cmds leave nothing");
+            check(draining[0] && !rt.isDrainingServerCommands(), "server cmds draining is visible only meanwhile");
+
+            pushNumberedCommand(ring, 9000);
+            checkEq(1025, rt.drainServerCommands(), "server cmds that answer each other stop");
+            check(rt.hasPendingServerCommands(), "server cmds that wait are visible");
+            checkEq(1024L + 6000L + 1025L, rt.appliedServerCommands(), "server cmds applied are counted");
+
+            applied.clear();
+            rt.onServerStop();
+            check(ring.isEmpty() && applied.isEmpty(), "server cmds of a stopped server are dropped, not applied");
+            checkEq(1L, countDiagCode(rt, "SERVER_CMDS_DROPPED"), "server cmds dropped at the stop are in the log");
+            rt.onServerStop();
+            checkEq(1L, countDiagCode(rt, "SERVER_CMDS_DROPPED"), "server cmds: nothing to drop, nothing in the log");
+            pushNumberedCommand(ring, 7000);
+            checkEq(1, rt.drainServerCommands(), "server cmds of the next world are applied");
+            checkEq(7000, applied.get(0).intValue(), "server cmds of the next world come first");
+
+            applied.clear();
+            final int[] inTime = new int[1];
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
+                    int number = Xxh64.le32(payload, offset);
+                    applied.add(Integer.valueOf(number));
+                    if (number == 1) {
+                        long preHead = rt.serverCmdHead();
+                        for (int i = 0; i < 1500; i++) {
+                            pushNumberedCommand(ring, 100 + i);
+                        }
+                        inTime[0] = rt.drainDeathCommandsForActor(0L, preHead);
+                    }
+                    return true;
+                }
+            });
+            pushNumberedCommand(ring, 1);
+            pushNumberedCommand(ring, 2);
+            rt.drainServerCommands();
+            checkEq(1500, inTime[0], "server cmds of a death hook are all applied before the loot drops");
+            checkEq(1502, applied.size(), "server cmds of a death hook lose nothing");
+            checkEq(1599, applied.get(1500).intValue(), "server cmds of a death hook keep their order");
+            checkEq(2, applied.get(1501).intValue(), "server cmds that waited come after those of the death hook");
+        } finally {
+            rt.shutdown();
+        }
+    }
+
+    private static void pushNumberedCommand(DualSpscRing ring, int number) {
+        byte[] payload = new byte[20];
+        payload[0] = (byte) number;
+        payload[1] = (byte) (number >>> 8);
+        check(
+            ring.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, payload, 0, payload.length)),
+            "push server cmd " + number
+        );
+    }
+
     private static void testChunkGenEntityTickAndWorldSeed(Path tmp) throws Exception {
         Path dir = tmp.resolve("chunkgen-entitytick");
         Files.createDirectories(dir);
@@ -7748,10 +7865,17 @@ public final class HostCoreRuntimeTest {
             long swordHash = Xxh64.hash("minecraft:diamond_sword");
             rt.playerInvSync().registerPlayer(pid);
             final ArrayList<PlayerInvSync.ValidatedCommand> appliedCmds = new ArrayList<PlayerInvSync.ValidatedCommand>();
+            final ArrayList<byte[]> issueWhileDraining = new ArrayList<byte[]>();
             rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
                 @Override
                 public boolean onApplyInventoryCommand(PlayerInvSync.ValidatedCommand command) {
                     appliedCmds.add(command);
+                    for (byte[] rec : issueWhileDraining) {
+                        if (!rt.rings().serverCmd.tryPush(rec)) {
+                            throw new AssertionError("i489: failed pushing backlog cmd");
+                        }
+                    }
+                    issueWhileDraining.clear();
                     return true;
                 }
             });
@@ -7859,17 +7983,17 @@ public final class HostCoreRuntimeTest {
             checkEq(inFlightId, appliedCmds.get(0).metaId(), "i489: in-flight command preserved meta_id");
             check(Arrays.equals(inFlightBytes, bridge.lookupBytes(inFlightId)), "i489: in-flight bytes intact");
 
-            // 5. Command-ring backlog (> 1024 records) holds drainEpoch until serverCmd drains to empty.
+            // 5. Command-ring backlog (> 1024 records issued while draining) holds drainEpoch until serverCmd drains to empty.
             long epBeforeBacklog = bridge.drainEpoch();
             byte[] noopSet = PlayerInvSync.encodeSetPlayerSlotCmd(3, 0, 0L, pid, 0);
             byte[] noopRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, noopSet, 0, noopSet.length);
             for (int i = 0; i < 1025; i++) {
-                if (!rt.rings().serverCmd.tryPush(noopRec)) {
-                    throw new AssertionError("i489: failed pushing backlog cmd " + i);
-                }
+                issueWhileDraining.add(noopRec);
             }
+            check(rt.rings().serverCmd.tryPush(noopRec), "i489: push the command that issues the backlog");
+            long oneCommand = rt.rings().serverCmd.usedBytes();
             rt.onServerTick();
-            check(rt.rings().serverCmd.peekLength() >= 0, "i489: 1 backlog command remains after tick 1");
+            checkEq(oneCommand, rt.rings().serverCmd.usedBytes(), "i489: 1 backlog command remains after tick 1");
             checkEq(epBeforeBacklog, bridge.drainEpoch(), "i489: drainEpoch held while serverCmd non-empty");
             rt.onServerTick();
             check(rt.rings().serverCmd.peekLength() < 0, "i489: backlog drained to empty on tick 2");

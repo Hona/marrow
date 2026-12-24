@@ -3602,3 +3602,83 @@ test "msav autosave coalesces on frozen world time and backs off on fault" {
         }
     }
 }
+
+test "blocks past the room of one hook stay out of the mirror and in the log, and other commands still fit" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev)
+        }
+        let sc: u64 = rt_alloc_dual_ring(8u64 * 1024u64 * 1024u64)
+        defer RtC.mrt_free(sc)
+        let b: HostBridge = HostBridge.new()
+        b.is_headless_sim = false
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc
+        b.is_server_hook = true
+        b.active_mod_id = "builder"
+        b.world_mirror = world_mirror.WorldMirror.with_section_capacity(64u64)
+        for i in 0i32..64i32 {
+            assert world_mirror.load_section_empty(mut b.world_mirror.chunks, 0i32, i & 3i32, i >> 4i32, (i >> 2i32) & 3i32, 15u8)
+        }
+        let routes: RingRoutes = b.ring_routes
+        rt_slot_put<HostBridge>(bh, move b)
+
+        let gold: u32 = 7u32
+        let iron: u32 = 8u32
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh), RuntimeHost(bh) } {
+            marrow.WorldWrite.fill_box(0i32, 0i32, 0i32, 0i32, 63i32, 63i32, 63i32, gold)
+            assert rt_cmd_push_routed(routes, false, wire.CMD_EXEC, 0u16, "/agent")
+            marrow.WorldWrite.fill_box(0i32, 0i32, 0i32, 0i32, 15i32, 15i32, 15i32, iron)
+            marrow.WorldWrite.set_block(0i32, 20i32, 0i32, 0i32, iron)
+            marrow.WorldWrite.set_block(0i32, 21i32, 0i32, 0i32, iron)
+            RtHost.cmd("/mod")
+            assert marrow.WorldRead.get_block(0i32, 14i32, 8i32, 14i32) == iron
+            assert marrow.WorldRead.get_block(0i32, 15i32, 8i32, 14i32) == gold
+            assert marrow.WorldRead.get_block(0i32, 20i32, 0i32, 0i32) == gold
+        }
+
+        let modes: [u8; 2] = [SIM_CMD_FORECAST, SIM_CMD_COALESCE]
+        for m in 0u64..2u64 {
+            let state: u32 = 20u32 + m.to_u32()
+            let live: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_sim_sink_enter(mut live, modes[m])
+            rt_slot_put<HostBridge>(bh, move live)
+            provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+                marrow.WorldWrite.set_block(0i32, 20i32, 0i32, 0i32, state)
+                assert marrow.WorldRead.get_block(0i32, 20i32, 0i32, 0i32) == state
+                marrow.WorldWrite.fill_box(0i32, 0i32, 0i32, 0i32, 63i32, 64i32, 63i32, state)
+                assert marrow.WorldRead.get_block(0i32, 63i32, 63i32, 63i32) == state
+            }
+            let simulated: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_sim_sink_leave(mut simulated)
+            rt_slot_put<HostBridge>(bh, move simulated)
+            rt_sim_sink_reset()
+        }
+
+        let core: RuntimeCore = RuntimeCore.new()
+        let _of: u32 = flush_bridge_outputs(mut core, 0u64)
+        let n: u64 = core.agent.logs.len()
+        assert n >= 2u64 && core.agent.logs[n - 1u64].mod_id == "builder"
+        assert core.agent.logs[n - 2u64].msg.starts_with("fill_box lost 1809 blocks.")
+        assert core.agent.logs[n - 1u64].msg.starts_with("set_block lost 2 blocks.")
+
+        let out: [u8; 4112] = [0u8; 4112]
+        let blocks: u64 = 0u64
+        let seen: Vec<u64> = Vec.new<u64>()
+        while dual_ring_cmd_pop(sc, mut out) is .Some((op, _fl, _len)) {
+            if op == wire.CMD_BLOCK_BATCH {
+                blocks += wire.get_u32_le(out, 4u64).to_u64()
+            } else {
+                assert op == wire.CMD_EXEC
+                seen.push(blocks)
+            }
+        }
+        assert seen.len() == 2u64 && seen[0u64] == 262144u64 && seen[1u64] == 264431u64
+        assert blocks == 264431u64
+        assert dual_ring_dropped(sc) == 3u64
+    }
+}
