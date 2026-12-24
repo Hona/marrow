@@ -22,12 +22,24 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.LayeredRegistryAccess;
+import net.minecraft.core.Registry;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
@@ -35,6 +47,17 @@ import net.minecraft.network.protocol.common.custom.DiscardedPayload;
 import net.minecraft.client.gui.screens.ChatScreen;
 import net.minecraft.client.gui.screens.InBedChatScreen;
 import net.minecraft.resources.Identifier;
+import net.minecraft.resources.RegistryDataLoader;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.RegistryLayer;
+import net.minecraft.server.packs.PackLocationInfo;
+import net.minecraft.server.packs.PackType;
+import net.minecraft.server.packs.repository.KnownPack;
+import net.minecraft.server.packs.repository.PackSource;
+import net.minecraft.server.packs.repository.ServerPacksSource;
+import net.minecraft.server.packs.resources.MultiPackResourceManager;
+import net.minecraft.tags.TagLoader;
+import net.minecraft.world.level.dimension.DimensionType;
 
 /**
  * Direct-typed Minecraft {@code 26.4.1} unit tests for {@link MarrowPayload} pre-allocation caps,
@@ -51,6 +74,12 @@ public final class Mc264HostSpineTest {
         "io/netty/handler/codec/DecoderException.class",
         "org/slf4j/LoggerFactory.class",
         "com/mojang/logging/LogUtils.class"
+    };
+
+    private static final String[] REQUIRED_BOOTSTRAP_RESOURCES = {
+        "org/apache/logging/log4j/LogManager.class",
+        "org/apache/commons/lang3/StringUtils.class",
+        "com/mojang/authlib/GameProfile.class"
     };
 
     private static int passed;
@@ -92,7 +121,270 @@ public final class Mc264HostSpineTest {
             return;
         }
         Runner.runAll();
+        if (hasRuntimeResources(REQUIRED_BOOTSTRAP_RESOURCES)) {
+            BootstrapRunner.runAll();
+        }
         System.out.println("[Mc264HostSpineTest] PASS (" + passed + " checks)");
+    }
+
+    /** Isolated holder exercising real Minecraft 26.4.1 Bootstrap and RegistryDataLoader (no window). */
+    private static final class BootstrapRunner {
+        private BootstrapRunner() {}
+
+        static void runAll() throws Exception {
+            SharedConstants.tryDetectVersion();
+            Bootstrap.bootStrap();
+
+            // 1. Verify VirtualPackV2 standalone 26.4.1 defaults match live 26.4.1 registries 1:1.
+            Set<String> expectedDirs = new LinkedHashSet<>();
+            for (List<RegistryDataLoader.RegistryData<?>> list : List.of(
+                RegistryDataLoader.WORLD_REGISTRIES,
+                RegistryDataLoader.DIMENSION_REGISTRIES,
+                RegistryDataLoader.RELOADABLE_REGISTRIES
+            )) {
+                for (RegistryDataLoader.RegistryData<?> rd : list) {
+                    String p = rd.key().identifier().getPath();
+                    if (!"recipe".equals(p) && !"advancement".equals(p) && !"loot_table".equals(p)) {
+                        expectedDirs.add(p + "/");
+                    }
+                }
+            }
+            check(expectedDirs.equals(VirtualPackV2.defaultRegistryDataDirs264()),
+                "defaultRegistryDataDirs264 matches live RegistryDataLoader (" + expectedDirs.size() + ")");
+
+            Set<String> expectedFeatures = new LinkedHashSet<>();
+            for (Identifier id : BuiltInRegistries.FEATURE_TYPE.keySet()) {
+                expectedFeatures.add(id.getPath());
+            }
+            check(expectedFeatures.equals(VirtualPackV2.defaultFeatureTypes264()),
+                "defaultFeatureTypes264 matches live BuiltInRegistries.FEATURE_TYPE (" + expectedFeatures.size() + ")");
+
+            Set<String> expectedPlacements = new LinkedHashSet<>();
+            for (Identifier id : BuiltInRegistries.PLACEMENT_MODIFIER_TYPE.keySet()) {
+                expectedPlacements.add(id.getPath());
+            }
+            check(expectedPlacements.equals(VirtualPackV2.defaultPlacementModifierTypes264()),
+                "defaultPlacementModifierTypes264 matches live BuiltInRegistries.PLACEMENT_MODIFIER_TYPE ("
+                    + expectedPlacements.size() + ")");
+
+            check(DimensionType.MIN_Y == -2032 && DimensionType.MAX_Y == 2031,
+                "DimensionType MIN_Y/MAX_Y match VirtualPackV2 bounds (" + DimensionType.MIN_Y + ".." + DimensionType.MAX_Y + ")");
+
+            // 2. Load a synthetic 26.4.1 worldgen datapack through MarrowPackResources + real RegistryDataLoader.
+            String vanillaOverworldSettings;
+            String vanillaOverworldDimType;
+            try (var in1 = Mc264HostSpineTest.class.getClassLoader()
+                    .getResourceAsStream("data/minecraft/worldgen/noise_settings/overworld.json");
+                 var in2 = Mc264HostSpineTest.class.getClassLoader()
+                    .getResourceAsStream("data/minecraft/dimension_type/overworld.json")) {
+                vanillaOverworldSettings = new String(in1.readAllBytes(), StandardCharsets.UTF_8);
+                vanillaOverworldDimType = new String(in2.readAllBytes(), StandardCharsets.UTF_8);
+            }
+            String patchedOverworldSettings = vanillaOverworldSettings.replace(
+                "\"function\": \"minecraft:overworld/erosion\"",
+                "\"function\": \"testgen:overworld/base_erosion\""
+            ).replace(
+                "\"material_rule\": \"minecraft:overworld\"",
+                "\"material_rule\": \"testgen:surface\""
+            );
+
+            VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            Runner.mountEntries(vp, 0, List.of(
+                new String[] {
+                    "data/testgen/worldgen/density_function/overworld/base_erosion.json",
+                    "{\"type\":\"minecraft:abs\",\"input\":\"minecraft:overworld/erosion\"}"
+                },
+                new String[] {
+                    "data/testgen/worldgen/material_condition/is_floor.json",
+                    "{\"type\":\"minecraft:stone_depth\",\"add_surface_depth\":true,\"offset\":0,"
+                        + "\"secondary_depth_range\":0,\"surface_type\":\"floor\"}"
+                },
+                new String[] {
+                    "data/testgen/worldgen/material_rule/surface.json",
+                    "{\"type\":\"minecraft:condition\",\"if_true\":\"testgen:is_floor\","
+                        + "\"then_run\":{\"type\":\"minecraft:block\",\"result_state\":\"minecraft:stone\"}}"
+                },
+                new String[] {
+                    "data/minecraft/worldgen/noise_settings/overworld.json",
+                    patchedOverworldSettings
+                },
+                new String[] {
+                    "data/testgen/worldgen/feature/marker.json",
+                    "{\"type\":\"minecraft:no_op\"}"
+                },
+                new String[] {
+                    "data/testgen/worldgen/configured_feature/legacy_ore.json",
+                    "{\"type\":\"minecraft:ore\",\"config\":{\"size\":6,\"discard_chance_on_air_exposure\":0.0,"
+                        + "\"targets\":[{\"target\":{\"predicate_type\":\"minecraft:tag_match\","
+                        + "\"tag\":\"minecraft:stone_ore_replaceables\"},\"state\":{\"Name\":\"minecraft:iron_ore\"}}]}}"
+                },
+                new String[] {
+                    "data/testgen/worldgen/placed_feature/marker_placed.json",
+                    "{\"feature\":\"testgen:marker\",\"placement\":[]}"
+                },
+                new String[] {
+                    "data/testgen/worldgen/placed_feature/inline_placed.json",
+                    "{\"feature\":{\"type\":\"minecraft:no_op\"},\"placement\":["
+                        + "{\"type\":\"minecraft:random_chance\",\"chance\":0.25},"
+                        + "{\"type\":\"minecraft:offset\",\"x\":1,\"y\":0,\"z\":-1},"
+                        + "{\"type\":\"minecraft:height_range\",\"height\":{\"relative_to_sea_level\":-10}}]}"
+                },
+                new String[] {
+                    "data/testgen/worldgen/placed_feature/clay_ref.json",
+                    "{\"feature\":\"minecraft:disk_clay\",\"placement\":[{\"type\":\"minecraft:in_square\"}]}"
+                },
+                new String[] {
+                    "data/testgen/worldgen/placed_feature/legacy_ore_placed.json",
+                    "{\"feature\":\"testgen:legacy_ore\",\"placement\":[{\"type\":\"minecraft:in_square\"}]}"
+                },
+                new String[] {
+                    "data/testgen/worldgen/biome/skylands.json",
+                    "{\"carvers\":[],\"downfall\":0.5,\"effects\":{\"water_color\":\"#3f76e4\"},"
+                        + "\"features\":[[],[],[],[],[],[],[],[],[],[],[\"testgen:marker_placed\","
+                        + "\"testgen:inline_placed\",\"testgen:clay_ref\",\"testgen:legacy_ore_placed\"]],"
+                        + "\"has_precipitation\":false,\"temperature\":0.6}"
+                },
+                new String[] {
+                    "data/testgen/tags/worldgen/biome/has_camp.json",
+                    "{\"values\":[\"testgen:skylands\"]}"
+                },
+                new String[] {
+                    "data/testgen/worldgen/processor_list/empty_proc.json",
+                    "{\"processors\":[]}"
+                },
+                new String[] {
+                    "data/testgen/worldgen/template_pool/camp_pool.json",
+                    "{\"fallback\":\"minecraft:empty\",\"elements\":[{\"weight\":1,"
+                        + "\"element\":{\"element_type\":\"minecraft:empty_pool_element\"}}]}"
+                },
+                new String[] {
+                    "data/testgen/worldgen/structure/camp.json",
+                    "{\"type\":\"minecraft:jigsaw\",\"biomes\":\"#testgen:has_camp\",\"step\":\"surface_structures\","
+                        + "\"spawn_overrides\":{},\"start_pool\":\"testgen:camp_pool\",\"size\":1,"
+                        + "\"start_height\":{\"absolute\":0},\"max_distance_from_center\":64,"
+                        + "\"use_expansion_hack\":false}"
+                },
+                new String[] {
+                    "data/testgen/worldgen/structure_set/camps.json",
+                    "{\"structures\":[{\"structure\":\"testgen:camp\",\"weight\":1}],"
+                        + "\"placement\":{\"type\":\"minecraft:random_spread\",\"salt\":4242,\"spacing\":24,\"separation\":8}}"
+                },
+                new String[] {
+                    "data/testgen/dimension_type/sky_type.json",
+                    vanillaOverworldDimType
+                },
+                new String[] {
+                    "data/testgen/worldgen/world_preset/all_skylands.json",
+                    "{\"dimensions\":{\"minecraft:overworld\":{\"type\":\"testgen:sky_type\","
+                        + "\"generator\":{\"type\":\"minecraft:noise\",\"biome_source\":{\"type\":\"minecraft:fixed\","
+                        + "\"biome\":\"testgen:skylands\"},\"settings\":\"minecraft:overworld\"}}}}"
+                },
+                new String[] {
+                    "data/testgen/dimension/sky_dim.json",
+                    "{\"type\":\"testgen:sky_type\",\"generator\":{\"type\":\"minecraft:noise\","
+                        + "\"biome_source\":{\"type\":\"minecraft:fixed\",\"biome\":\"testgen:skylands\"},"
+                        + "\"settings\":\"minecraft:overworld\"}}"
+                },
+                new String[] {
+                    "data/testgen/predicate/always_ok.json",
+                    "{\"type\":\"minecraft:random_chance\",\"chance\":1.0}"
+                },
+                new String[] {
+                    "data/testgen/loot_table/chests/camp.json",
+                    "{\"type\":\"minecraft:chest\",\"pools\":[{\"rolls\":1,\"condition\":\"testgen:always_ok\","
+                        + "\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"minecraft:diamond\","
+                        + "\"modifier\":{\"type\":\"minecraft:set_custom_data\",\"tag\":{\"type\":\"testgen:relic\"}}}]}]}"
+                },
+                new String[] {
+                    "data/c/worldgen/biome_colors.json",
+                    "{\"testgen:skylands\":\"#88ccff\"}"
+                },
+                new String[] {
+                    "data/c/worldgen/structure_icons.json",
+                    "{\"testgen:camp\":\"testgen:icon\"}"
+                },
+                new String[] {
+                    "data/mekanism/worldgen/feature/bad_ore.json",
+                    "{\"type\":\"mekanism:ore\"}"
+                }
+            ));
+            MarrowPackResources.syncRuntimeRegistries(vp);
+            check(vp.unloadedServerData().size() == 1
+                    && vp.unloadedServerData().containsKey("data/mekanism/worldgen/feature/bad_ore.json"),
+                "only mekanism:ore is excluded before RegistryDataLoader, got: " + vp.unloadedServerData());
+
+            PackLocationInfo loc = new PackLocationInfo(
+                MarrowPackResources.PACK_ID,
+                Component.literal("Marrow Virtual Pack"),
+                PackSource.BUILT_IN,
+                Optional.of(new KnownPack(
+                    McntDefs.KNOWN_PACK_NAMESPACE, McntDefs.KNOWN_PACK_ID, MarrowPackResources.knownPackVersion(vp)
+                ))
+            );
+            try (MultiPackResourceManager rm = new MultiPackResourceManager(
+                PackType.SERVER_DATA,
+                List.of(ServerPacksSource.createVanillaPackSource().fullResources(), new MarrowPackResources(loc, vp))
+            )) {
+                LayeredRegistryAccess<RegistryLayer> layers = RegistryLayer.createRegistryAccess();
+                RegistryAccess.Frozen staticAccess = layers.getLayer(RegistryLayer.STATIC);
+                List<Registry.PendingTags<?>> staticTags = TagLoader.loadTagsForExistingRegistries(rm, staticAccess);
+                List<HolderLookup.RegistryLookup<?>> worldLookups =
+                    TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLD), staticTags);
+                RegistryAccess.Frozen worldRegs = RegistryDataLoader
+                    .load(rm, worldLookups, RegistryDataLoader.WORLD_REGISTRIES, Runnable::run)
+                    .join();
+                layers = layers.replaceFrom(RegistryLayer.WORLD, worldRegs);
+
+                check(worldRegs.lookupOrThrow(Registries.BIOME).containsKey(Identifier.fromNamespaceAndPath("testgen", "skylands")),
+                    "RegistryDataLoader froze testgen:skylands biome");
+                check(worldRegs.lookupOrThrow(Registries.DENSITY_FUNCTION)
+                        .containsKey(Identifier.fromNamespaceAndPath("testgen", "overworld/base_erosion")),
+                    "RegistryDataLoader froze testgen:overworld/base_erosion density_function");
+                check(worldRegs.lookupOrThrow(Registries.MATERIAL_RULE)
+                        .containsKey(Identifier.fromNamespaceAndPath("testgen", "surface")),
+                    "RegistryDataLoader froze testgen:surface material_rule");
+                check(worldRegs.lookupOrThrow(Registries.FEATURE)
+                        .containsKey(Identifier.fromNamespaceAndPath("testgen", "marker")),
+                    "RegistryDataLoader froze testgen:marker native feature");
+                check(worldRegs.lookupOrThrow(Registries.FEATURE)
+                        .containsKey(Identifier.fromNamespaceAndPath("testgen", "legacy_ore")),
+                    "RegistryDataLoader froze translated testgen:legacy_ore feature");
+                check(!worldRegs.lookupOrThrow(Registries.FEATURE)
+                        .containsKey(Identifier.fromNamespaceAndPath("mekanism", "bad_ore")),
+                    "RegistryDataLoader omitted filtered mekanism:bad_ore");
+                check(worldRegs.lookupOrThrow(Registries.PLACED_FEATURE)
+                        .containsKey(Identifier.fromNamespaceAndPath("testgen", "inline_placed")),
+                    "RegistryDataLoader froze testgen:inline_placed");
+                check(worldRegs.lookupOrThrow(Registries.STRUCTURE)
+                        .containsKey(Identifier.fromNamespaceAndPath("testgen", "camp")),
+                    "RegistryDataLoader froze testgen:camp structure");
+                check(worldRegs.lookupOrThrow(Registries.WORLD_PRESET)
+                        .containsKey(Identifier.fromNamespaceAndPath("testgen", "all_skylands")),
+                    "RegistryDataLoader froze testgen:all_skylands world_preset");
+
+                List<HolderLookup.RegistryLookup<?>> dimLookups =
+                    TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.DIMENSIONS), staticTags);
+                RegistryAccess.Frozen dimRegs = RegistryDataLoader
+                    .load(rm, dimLookups, RegistryDataLoader.DIMENSION_REGISTRIES, Runnable::run)
+                    .join();
+                check(dimRegs.lookupOrThrow(Registries.LEVEL_STEM)
+                        .containsKey(Identifier.fromNamespaceAndPath("testgen", "sky_dim")),
+                    "RegistryDataLoader froze testgen:sky_dim dimension");
+                layers = layers.replaceFrom(RegistryLayer.DIMENSIONS, dimRegs);
+
+                List<HolderLookup.RegistryLookup<?>> reloadLookups =
+                    TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.RELOADABLE), staticTags);
+                RegistryAccess.Frozen reloadRegs = RegistryDataLoader
+                    .load(rm, reloadLookups, RegistryDataLoader.RELOADABLE_REGISTRIES, Runnable::run)
+                    .join();
+                check(reloadRegs.lookupOrThrow(Registries.PREDICATE)
+                        .containsKey(Identifier.fromNamespaceAndPath("testgen", "always_ok")),
+                    "RegistryDataLoader froze testgen:always_ok predicate");
+                check(reloadRegs.lookupOrThrow(Registries.LOOT_TABLE)
+                        .containsKey(Identifier.fromNamespaceAndPath("testgen", "chests/camp")),
+                    "RegistryDataLoader froze testgen:chests/camp loot_table");
+            }
+        }
     }
 
     /** Isolated holder so {@code main} can skip before verifying/initializing Minecraft classes. */
@@ -282,22 +574,38 @@ public final class Mc264HostSpineTest {
         }
 
         private static void mountSingleEntry(VirtualPackV2 vp, int slot, String path, String content) {
-            byte[] p = path.getBytes(StandardCharsets.UTF_8);
-            byte[] d = content.getBytes(StandardCharsets.UTF_8);
+            mountEntries(vp, slot, java.util.Collections.singletonList(new String[] { path, content }));
+        }
+
+        static void mountEntries(VirtualPackV2 vp, int slot, List<String[]> pairs) {
+            record Item(byte[] path, byte[] data, long hash) {}
+            List<Item> items = new ArrayList<>(pairs.size());
+            for (String[] pair : pairs) {
+                byte[] p = pair[0].getBytes(StandardCharsets.UTF_8);
+                byte[] d = pair[1].getBytes(StandardCharsets.UTF_8);
+                items.add(new Item(p, d, Xxh64.hash(p, 0, p.length, 0L)));
+            }
+            items.sort((a, b) -> Long.compareUnsigned(a.hash(), b.hash()));
+            int n = items.size();
             ByteArrayOutputStream arenaOut = new ByteArrayOutputStream();
-            arenaOut.write(p, 0, p.length);
-            arenaOut.write(d, 0, d.length);
+            byte[] vfs = new byte[n * VirtualPackV2.ASSET_ENTRY_STRIDE];
+            ByteBuffer bb = ByteBuffer.wrap(vfs).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0; i < n; i++) {
+                Item it = items.get(i);
+                int pOff = arenaOut.size();
+                arenaOut.write(it.path(), 0, it.path().length);
+                long dOff = arenaOut.size();
+                arenaOut.write(it.data(), 0, it.data().length);
+                bb.putLong(i * 8, it.hash());
+                bb.putInt(8 * n + i * 4, pOff);
+                bb.putInt(12 * n + i * 4, it.path().length);
+                bb.putLong(16 * n + i * 8, dOff);
+                bb.putInt(24 * n + i * 4, it.data().length);
+                bb.putInt(28 * n + i * 4, 0);
+            }
             while ((arenaOut.size() & 63) != 0) {
                 arenaOut.write(0);
             }
-            byte[] vfs = new byte[VirtualPackV2.ASSET_ENTRY_STRIDE];
-            ByteBuffer bb = ByteBuffer.wrap(vfs).order(ByteOrder.LITTLE_ENDIAN);
-            bb.putLong(0, Xxh64.hash(p, 0, p.length, 0L));
-            bb.putInt(8, 0);
-            bb.putInt(12, p.length);
-            bb.putLong(16, p.length);
-            bb.putInt(24, d.length);
-            bb.putInt(28, 0);
             vp.mountSlot(slot, vfs, arenaOut.toByteArray());
         }
 

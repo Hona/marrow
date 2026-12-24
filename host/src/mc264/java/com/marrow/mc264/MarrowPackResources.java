@@ -6,12 +6,16 @@ import com.marrow.hostcore.VirtualPackV2;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Stream;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
+import net.minecraft.resources.RegistryDataLoader;
 import net.minecraft.server.packs.AbstractPackMetadataResources;
 import net.minecraft.server.packs.PackLocationInfo;
 import net.minecraft.server.packs.PackMetadataResources;
@@ -150,11 +154,60 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
         return vpack.serverDataDigestHex();
     }
 
+    /**
+     * Populates {@code vpack}'s {@code 26.4+} {@code RegistryDataLoader} directory prefixes and
+     * built-in {@code feature_type} / {@code placement_modifier_type} sets directly from the live
+     * Minecraft registries (zero reflection, dedicated-server-safe).
+     */
+    public static void syncRuntimeRegistries(VirtualPackV2 vpack) {
+        Objects.requireNonNull(vpack, "vpack");
+        if (vpack.mcVersion() < HostAbi.MC_26_4_1) {
+            return;
+        }
+        LinkedHashSet<String> dirs = new LinkedHashSet<>();
+        collectRegistryDirs(RegistryDataLoader.WORLD_REGISTRIES, dirs);
+        collectRegistryDirs(RegistryDataLoader.DIMENSION_REGISTRIES, dirs);
+        collectRegistryDirs(RegistryDataLoader.RELOADABLE_REGISTRIES, dirs);
+        LinkedHashSet<String> featureTypes = new LinkedHashSet<>();
+        for (Identifier id : BuiltInRegistries.FEATURE_TYPE.keySet()) {
+            if ("minecraft".equals(id.getNamespace())) {
+                featureTypes.add(id.getPath());
+            }
+        }
+        LinkedHashSet<String> placementTypes = new LinkedHashSet<>();
+        for (Identifier id : BuiltInRegistries.PLACEMENT_MODIFIER_TYPE.keySet()) {
+            if ("minecraft".equals(id.getNamespace())) {
+                placementTypes.add(id.getPath());
+            }
+        }
+        vpack.configureRuntimeRegistries(dirs, featureTypes, placementTypes);
+    }
+
+    private static void collectRegistryDirs(
+        List<RegistryDataLoader.RegistryData<?>> registries,
+        Set<String> out
+    ) {
+        for (RegistryDataLoader.RegistryData<?> rd : registries) {
+            Identifier id = rd.key().identifier();
+            if (!"minecraft".equals(id.getNamespace())) {
+                continue;
+            }
+            String path = id.getPath();
+            if ("recipe".equals(path) || "advancement".equals(path) || "loot_table".equals(path)) {
+                continue;
+            }
+            out.add(path + "/");
+        }
+    }
+
     /** Creates a required, top-positioned {@link RepositorySource} for {@code type}. */
     public static RepositorySource repositorySource(VirtualPackV2 vpack, PackType type) {
         Objects.requireNonNull(vpack, "vpack");
         Objects.requireNonNull(type, "type");
         return consumer -> {
+            if (type == PackType.SERVER_DATA) {
+                syncRuntimeRegistries(vpack);
+            }
             Optional<KnownPack> known = type == PackType.SERVER_DATA
                 ? Optional.of(new KnownPack(McntDefs.KNOWN_PACK_NAMESPACE, McntDefs.KNOWN_PACK_ID, knownPackVersion(vpack)))
                 : Optional.empty();
