@@ -1029,8 +1029,10 @@ test "HostStatus metadata tracks MC_LATEST and is excluded from ABI_SCHEMA_HASH"
     assert (wired_mask & HOOK_INIT) != 0u64
     assert (wired_mask & HOOK_CONFIG_RELOAD) != 0u64
     assert (wired_mask & HOOK_RESIZE) != 0u64
-    assert (wired_mask & HOOK_CHUNK_GEN) == 0u64
-    assert (wired_mask & HOOK_ENTITY_TICK) == 0u64
+    assert (wired_mask & HOOK_CHUNK_GEN) != 0u64
+    assert (wired_mask & HOOK_ENTITY_TICK) != 0u64
+    assert (wired_mask & HOOK_CHUNK_DECORATE) == 0u64
+    assert (wired_mask & HOOK_EFFECT_TICK) == 0u64
     assert (wired_mask & HOOK_CHUNK_LOAD) != 0u64
     assert (wired_mask & HOOK_CHUNK_UNLOAD) != 0u64
     assert (wired_mask & HOOK_ITEM_ACTION) != 0u64
@@ -1060,7 +1062,7 @@ test "HostStatus metadata tracks MC_LATEST and is excluded from ABI_SCHEMA_HASH"
     // Flipping host_status on a hook and a command must not alter ABI_SCHEMA_HASH.
     let flipped: AbiSchema = canonical_abi_schema()
     flipped.hooks[0u64].host_status = .SimOnly
-    flipped.hooks[10u64].host_status = .Wired
+    flipped.hooks[31u64].host_status = .Wired
     flipped.cmds[0u64].host_status = .SimOnly
     assert compute_abi_schema_hash(flipped) == 0xDDF946659267068Cu64
     assert as_t_expect_ok(check_abi_schema_hash(flipped)) == 0xDDF946659267068Cu64

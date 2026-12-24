@@ -69,6 +69,7 @@ public final class HostCoreRuntimeTest {
             testIssue255ItemDetailsCodecAndRings(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
+            testChunkGenEntityTickAndWorldSeed(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -3510,6 +3511,150 @@ public final class HostCoreRuntimeTest {
         } finally {
             System.setErr(prevErr);
             rtSrv.shutdown();
+        }
+    }
+
+    private static void testChunkGenEntityTickAndWorldSeed(Path tmp) throws Exception {
+        Path dir = tmp.resolve("chunkgen-entitytick");
+        Files.createDirectories(dir);
+
+        // 1. dispatchChunkGen packs (cx, cz) into HF_COMBAT_LOOT_POS64, sets HF_DIMENSION_ID,
+        //    restores both on exit, and drains server commands outside eventContextLock.
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_CHUNK_GEN | HostAbi.HOOK_SERVER_TICK | HostAbi.HOOK_ENTITY_TICK;
+        HostCoreRuntime rt = new HostCoreRuntime(b, dir.resolve("srv"), HostAbi.MC_26_4_1, true, false, true);
+        try {
+            // Skipped before init.
+            checkEq(0, rt.dispatchChunkGen(0, 0, 0), "chunkgen skipped before init");
+            checkEq(0, countHook(b, HostAbi.HOOK_CHUNK_GEN), "no HOOK_CHUNK_GEN before init");
+
+            check(rt.init(0L), "chunkgen init");
+            b.dispatchedHooks.clear();
+
+            final AtomicInteger seenDim = new AtomicInteger();
+            final long[] seenPos64 = new long[1];
+            final AtomicInteger drainedCmds = new AtomicInteger();
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
+                    if (opcode == HostAbi.CMD_SET_BLOCK) {
+                        drainedCmds.incrementAndGet();
+                        return true;
+                    }
+                    return false;
+                }
+            });
+
+            OffHeapRegion frame = rt.hostFrame();
+            frame.putInt(HostAbi.HF_DIMENSION_ID, 77);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, 0x1122_3344_5566_7788L);
+            b.onDispatch = () -> {
+                seenDim.set(frame.getInt(HostAbi.HF_DIMENSION_ID));
+                seenPos64[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                byte[] cmd = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, new byte[20], 0, 20);
+                rt.rings().serverCmd.tryPush(cmd);
+            };
+
+            // Chunk (0, 0) in Nether (-1).
+            rt.dispatchChunkGen(-1, 0, 0);
+            checkEq(1, countHook(b, HostAbi.HOOK_CHUNK_GEN), "HOOK_CHUNK_GEN fired for (0, 0)");
+            checkEq(-1, seenDim.get(), "HOOK_CHUNK_GEN (0, 0) dim");
+            checkEq(0L, seenPos64[0], "HOOK_CHUNK_GEN (0, 0) packed pos64 is 0");
+            checkEq(77, frame.getInt(HostAbi.HF_DIMENSION_ID), "HF_DIMENSION_ID restored after (0, 0)");
+            checkEq(0x1122_3344_5566_7788L, frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64),
+                "HF_COMBAT_LOOT_POS64 restored after (0, 0)");
+            checkEq(1, drainedCmds.get(), "dispatchChunkGen drained server command for (0, 0)");
+
+            // Negative cx, positive cz: (-3, 7).
+            rt.dispatchChunkGen(0, -3, 7);
+            long wantNegPos = (-3 & 0xFFFF_FFFFL) | ((7 & 0xFFFF_FFFFL) << 32);
+            checkEq(0, seenDim.get(), "HOOK_CHUNK_GEN (-3, 7) dim");
+            checkEq(wantNegPos, seenPos64[0], "HOOK_CHUNK_GEN (-3, 7) packed pos64");
+            checkEq(-3, (int) seenPos64[0], "HOOK_CHUNK_GEN (-3, 7) low i32 cx");
+            checkEq(7, (int) (seenPos64[0] >>> 32), "HOOK_CHUNK_GEN (-3, 7) high i32 cz");
+            checkEq(77, frame.getInt(HostAbi.HF_DIMENSION_ID), "HF_DIMENSION_ID restored after (-3, 7)");
+            checkEq(0x1122_3344_5566_7788L, frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64),
+                "HF_COMBAT_LOOT_POS64 restored after (-3, 7)");
+            checkEq(2, drainedCmds.get(), "dispatchChunkGen drained server command for (-3, 7)");
+
+            // Both negative: (-1, -2) in End (1).
+            rt.dispatchChunkGen(1, -1, -2);
+            checkEq(-1, (int) seenPos64[0], "HOOK_CHUNK_GEN (-1, -2) low i32 cx");
+            checkEq(-2, (int) (seenPos64[0] >>> 32), "HOOK_CHUNK_GEN (-1, -2) high i32 cz");
+            checkEq(1, seenDim.get(), "HOOK_CHUNK_GEN (-1, -2) dim");
+
+            // 2. HOOK_ENTITY_TICK fires once per onServerTick strictly after HOOK_SERVER_TICK,
+            //    with stale HF_COMBAT_LOOT_* cleared during dispatch and restored afterward.
+            b.dispatchedHooks.clear();
+            drainedCmds.set(0);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 999L);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, 888L);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, 777L);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, 666L);
+            frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) 0x5A);
+            final long[] etMailbox = new long[5];
+            final AtomicInteger srvTickDrainedBeforeEt = new AtomicInteger(-1);
+            b.onDispatch = () -> {
+                long last = b.dispatchedHooks.get(b.dispatchedHooks.size() - 1).longValue();
+                if (last == HostAbi.HOOK_ENTITY_TICK) {
+                    srvTickDrainedBeforeEt.set(drainedCmds.get());
+                    etMailbox[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                    etMailbox[1] = frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET);
+                    etMailbox[2] = frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH);
+                    etMailbox[3] = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                    etMailbox[4] = frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS) & 0xFFL;
+                }
+                byte[] cmd = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, new byte[20], 0, 20);
+                rt.rings().serverCmd.tryPush(cmd);
+            };
+            rt.onServerTick();
+            checkEq(2, b.dispatchedHooks.size(), "onServerTick dispatches SERVER_TICK then ENTITY_TICK");
+            checkEq(HostAbi.HOOK_SERVER_TICK, b.dispatchedHooks.get(0).longValue(), "first hook is HOOK_SERVER_TICK");
+            checkEq(HostAbi.HOOK_ENTITY_TICK, b.dispatchedHooks.get(1).longValue(), "second hook is HOOK_ENTITY_TICK");
+            checkEq(1, srvTickDrainedBeforeEt.get(), "SERVER_TICK commands drained before ENTITY_TICK");
+            checkEq(2, drainedCmds.get(), "ENTITY_TICK commands drained after ENTITY_TICK");
+            for (int i = 0; i < etMailbox.length; i++) {
+                checkEq(0L, etMailbox[i], "HOOK_ENTITY_TICK sees cleared combat/loot mailbox slot " + i);
+            }
+            checkEq(999L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "ACTOR restored after ENTITY_TICK");
+            checkEq(888L, frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET), "TARGET restored after ENTITY_TICK");
+            checkEq(777L, frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH), "HASH restored after ENTITY_TICK");
+            checkEq(666L, frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64), "POS64 restored after ENTITY_TICK");
+            checkEq(0x5A, frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS) & 0xFF, "FLAGS restored after ENTITY_TICK");
+
+            // 3. publishWorldSeed works with agentEnabled=false and encodes unsigned decimal u64.
+            check(!rt.isAgentEnabled(), "agentEnabled is false");
+            check(rt.publishWorldSeed(0L), "publishWorldSeed(0)");
+            checkEq("0", b.configs.get(HostCoreRuntime.CFG_WORLD_SEED), "seed 0 encoded as \"0\"");
+            check(rt.publishWorldSeed(-1L), "publishWorldSeed(-1L)");
+            checkEq("18446744073709551615", b.configs.get(HostCoreRuntime.CFG_WORLD_SEED),
+                "seed -1L encoded as unsigned u64 max");
+            b.rejectConfigKey = HostCoreRuntime.CFG_WORLD_SEED;
+            check(!rt.publishWorldSeed(123L), "publishWorldSeed returns false on rejection");
+            b.rejectConfigKey = null;
+        } finally {
+            rt.shutdown();
+        }
+        // Skipped after shutdown.
+        int afterCount = countHook(b, HostAbi.HOOK_CHUNK_GEN);
+        checkEq(0, rt.dispatchChunkGen(0, 1, 2), "dispatchChunkGen skipped after shutdown");
+        checkEq(afterCount, countHook(b, HostAbi.HOOK_CHUNK_GEN), "no HOOK_CHUNK_GEN after shutdown");
+        check(!rt.publishWorldSeed(42L), "publishWorldSeed returns false after shutdown");
+
+        // 4. Both hooks stay silent when not in activeHooksMask.
+        MockBackend bOff = new MockBackend();
+        bOff.hooksMask = HostAbi.HOOK_SERVER_TICK;
+        HostCoreRuntime rtOff = new HostCoreRuntime(bOff, dir.resolve("srv-off"), HostAbi.MC_26_4_1, true, false, true);
+        try {
+            check(rtOff.init(0L), "inactive init");
+            bOff.dispatchedHooks.clear();
+            checkEq(0, rtOff.dispatchChunkGen(0, 0, 0), "dispatchChunkGen skipped when inactive");
+            rtOff.onServerTick();
+            checkEq(0, countHook(bOff, HostAbi.HOOK_CHUNK_GEN), "no HOOK_CHUNK_GEN when inactive");
+            checkEq(0, countHook(bOff, HostAbi.HOOK_ENTITY_TICK), "no HOOK_ENTITY_TICK when inactive");
+            checkEq(1, countHook(bOff, HostAbi.HOOK_SERVER_TICK), "HOOK_SERVER_TICK still fires");
+        } finally {
+            rtOff.shutdown();
         }
     }
 

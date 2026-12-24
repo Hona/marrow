@@ -265,6 +265,12 @@ public final class HostCoreRuntime {
      */
     public static final String CFG_HOST_SVC_CAPS_MASK = "marrow.host_svc_caps_mask";
 
+    /**
+     * Native config key carrying the unsigned decimal server world seed returned by
+     * {@code Core.rng_seed()} (empty resets to the canonical default seed).
+     */
+    public static final String CFG_WORLD_SEED = "marrow.world_seed";
+
     /** Bitmask covering all 16 {@code abi_vtable.SVC_BIT_*} service groups ({@code 0xFFFF}). */
     public static final long SVC_ALL_MASK = 0xFFFFL;
 
@@ -3559,6 +3565,33 @@ public final class HostCoreRuntime {
         syncS2cReadLimitForServer();
         int out = dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
         drainServerCommands();
+        if ((activeHooksMask & HostAbi.HOOK_ENTITY_TICK) != 0L) {
+            synchronized (eventContextLock) {
+                OffHeapRegion frame = this.hostFrame;
+                if (frame != null && !shutdownDone) {
+                    long prevActor = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                    long prevTarget = frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET);
+                    long prevHash = frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH);
+                    long prevPos64 = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                    byte prevFlags = frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS);
+                    try {
+                        frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0L);
+                        frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, 0L);
+                        frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, 0L);
+                        frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, 0L);
+                        frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) 0);
+                        out |= dispatchIfActive(HostAbi.HOOK_ENTITY_TICK);
+                    } finally {
+                        frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, prevActor);
+                        frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, prevTarget);
+                        frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, prevHash);
+                        frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, prevPos64);
+                        frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, prevFlags);
+                    }
+                }
+            }
+            drainServerCommands();
+        }
         drainPendingNetC2s();
         if (dedicatedServer) {
             drainNativeDiag();
@@ -4283,7 +4316,7 @@ public final class HostCoreRuntime {
         boolean serializeIngest = ((hookBit & CHUNK_INGEST_DRAIN_HOOKS) != 0L
                 && (chunkIngestRing != null || isTerrainIngestActive()))
             || ((activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L
-                && !isTerrainDrawActive()
+                && (!isTerrainDrawActive() || hookBit == HostAbi.HOOK_CHUNK_GEN)
                 && chunkIngestRing != null
                 && (hookBit & RENDER_GL_HOOKS_MASK) == 0L
                 && hookBit != HostAbi.HOOK_FRAME_END
@@ -4625,6 +4658,43 @@ public final class HostCoreRuntime {
             }
         }
         drainServerCommands();
+    }
+
+    /**
+     * Dispatches an authoritative server-side {@link HostAbi#HOOK_CHUNK_GEN} event for a newly
+     * promoted chunk column, packing {@code (cx, cz)} into the low and high 32-bit halves of
+     * {@link HostAbi#HF_COMBAT_LOOT_POS64} and setting {@link HostAbi#HF_DIMENSION_ID}.
+     *
+     * @return {@code HostAbi.OUT_*} flags returned by native dispatch, or {@code 0} when skipped.
+     */
+    public int dispatchChunkGen(int dimId, int cx, int cz) {
+        if (shutdownDone || !initialized || (activeHooksMask & HostAbi.HOOK_CHUNK_GEN) == 0L) {
+            return 0;
+        }
+        long packedChunkPos = (cx & 0xFFFF_FFFFL) | ((cz & 0xFFFF_FFFFL) << 32);
+        int out;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone) {
+                return 0;
+            }
+            int prevDim = frame.getInt(HostAbi.HF_DIMENSION_ID);
+            long prevPos64 = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+            boolean prevActive = serverDimensionDispatchActive;
+            serverDimensionId = dimId;
+            serverDimensionDispatchActive = true;
+            try {
+                frame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, packedChunkPos);
+                out = dispatchIfActive(HostAbi.HOOK_CHUNK_GEN);
+            } finally {
+                serverDimensionDispatchActive = prevActive;
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, prevPos64);
+                frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
+            }
+        }
+        drainServerCommands();
+        return out;
     }
 
     /**
@@ -7692,6 +7762,25 @@ public final class HostCoreRuntime {
     /** Returns the last {@code abi_vtable.SVC_BIT_*} mask published to native, or {@code -1L} if none. */
     public long publishedHostServiceCapsMask() {
         return publishedHostSvcCapsMask;
+    }
+
+    /**
+     * Publishes the active server level seed to native runtime via {@value #CFG_WORLD_SEED} as an
+     * unsigned decimal {@code u64} (for {@code Core.rng_seed()}). Works regardless of whether the
+     * control agent is enabled.
+     *
+     * @return {@code true} when accepted by the native backend.
+     */
+    public boolean publishWorldSeed(long seed) {
+        if (shutdownDone || !backend.isBound()) {
+            return false;
+        }
+        int rc = backend.setConfig(0L, CFG_WORLD_SEED, Long.toUnsignedString(seed));
+        if (rc == 0) {
+            return true;
+        }
+        diagRing.warn("WORLD_SEED_REJECTED", "setConfig rejected " + CFG_WORLD_SEED + " rc=" + rc);
+        return false;
     }
 
     /**

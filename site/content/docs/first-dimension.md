@@ -6,8 +6,8 @@ description: Define the Cinder Wastes floating-isles dimension with custom sky a
 > [!IMPORTANT] Status
 > Targets Minecraft 26.4.1 (JDK 25, SDK v3).
 
-> [!WARNING] ChunkGen and PortalIgnite are SimHost-only on 26.4.1
-> The `portal` frame-matching, coordinate-scaling, and `worldgen` helpers run today in `blood test` and `SimHost`. Live `.ChunkGen` and `.PortalIgnite` hook dispatch is not wired on the `26.4.1` host yet, and `marrow fuse` / `marrow check` warn when unwired hooks are declared.
+> [!WARNING] PortalIgnite is SimHost-only on 26.4.1
+> The `portal` frame-matching, coordinate-scaling, and `worldgen` helpers run today in `blood test` and `SimHost`, and `.ChunkGen` is dispatched on the live `26.4.1` host for newly generated chunks. Live `.PortalIgnite` dispatch is not wired on the `26.4.1` host yet, and `marrow fuse` / `marrow check` warn when unwired hooks are declared.
 
 **Goal:** Define the **Cinder Wastes** (`ember:cinder_wastes`) floating-isles dimension with custom sky and fog colors, then link it to the Overworld with an ignitable `marrow/portal` frame. Ignite and step through headlessly, tweak the fog tint on save, and compare both transition clips.
 
@@ -132,7 +132,6 @@ Mod {
     side: .Both
     mc: ["26.4.1"]
     caps: [.Assets, .Gen, .WorldRead, .WorldWrite]
-    // .ChunkGen currently runs in SimHost only (not yet wired on the 26.4.1 host).
     hooks: [.Init, .ChunkGen, .ServerTick]
     deps: []
 }

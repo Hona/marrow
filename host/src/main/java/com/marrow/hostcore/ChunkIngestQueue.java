@@ -512,6 +512,89 @@ public final class ChunkIngestQueue {
         deferredEvents = 0L;
     }
 
+    /**
+     * Synchronously writes every section of column {@code (dim, cx, cz)} in {@code [minSy, maxSy]}
+     * directly into {@code ring} under {@code drainLock}, draining pending column unloads first so
+     * a stale {@code OP_UNLOAD_COLUMN} for the same column cannot overtake the new sections.
+     *
+     * <p>Sections written or skipped here are removed from the pending load and priority queues so
+     * the next {@link #drain} does not re-encode them. If {@code ring} lacks space for a pending
+     * unload of this column or for any section in {@code [minSy, maxSy]}, writing stops immediately
+     * and returns {@code false} so the caller can defer dispatch until the ring has room.
+     *
+     * @return {@code true} if every section in {@code [minSy, maxSy]} was written or skipped,
+     *     {@code false} if the ring was full.
+     */
+    public boolean writeColumnNow(
+        OffHeapRegion ring,
+        int dim,
+        int cx,
+        int cz,
+        int minSy,
+        int maxSy,
+        SectionWriter writer
+    ) {
+        Objects.requireNonNull(ring, "ring");
+        Objects.requireNonNull(writer, "writer");
+        if (maxSy < minSy) {
+            return true;
+        }
+        ColumnKey col = new ColumnKey(dim, cx, cz);
+        long range = packRange(minSy, maxSy);
+        int colSecs = sectionCount(range);
+        synchronized (drainLock) {
+            boolean needUnloadDrain;
+            synchronized (this) {
+                needUnloadDrain = pendingUnloads.contains(col);
+            }
+            if (needUnloadDrain) {
+                drainUnloadsLocked(ring, DEFAULT_MAX_UNLOADS_PER_DRAIN);
+                synchronized (this) {
+                    if (pendingUnloads.contains(col)) {
+                        return false;
+                    }
+                }
+            }
+            synchronized (this) {
+                Long prevRange = loadedColumns.putIfAbsent(col, range);
+                if (prevRange == null) {
+                    loadedSections += colSecs;
+                }
+            }
+            for (int sy = minSy; sy <= maxSy; sy++) {
+                int gen;
+                long startEpoch;
+                synchronized (this) {
+                    gen = allocGenerationLocked();
+                    startEpoch = this.epoch;
+                }
+                WriteOutcome outcome = writer.write(ring, dim, cx, sy, cz, gen, false);
+                synchronized (this) {
+                    if (outcome == WriteOutcome.RING_FULL) {
+                        return false;
+                    }
+                    if (this.epoch == startEpoch) {
+                        SectionKey key = new SectionKey(dim, cx, sy, cz);
+                        pendingPriority.remove(key);
+                        pendingLoads.remove(key);
+                    }
+                    if (outcome == WriteOutcome.WRITTEN) {
+                        Long curRange = this.epoch == startEpoch ? loadedColumns.get(col) : null;
+                        if (curRange != null) {
+                            int curSecs = sectionCount(curRange);
+                            Integer prev = emittedColumns.put(col, curSecs);
+                            emittedSections += prev == null ? curSecs : (curSecs - prev);
+                            deferredColumns.remove(col);
+                        } else {
+                            addPendingUnloadLocked(col);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+    }
+
     /** Drains up to {@code maxUnloads} pending {@code OP_UNLOAD_COLUMN} records into {@code ring}. */
     public int drainUnloadsOnly(OffHeapRegion ring, int maxUnloads) {
         Objects.requireNonNull(ring, "ring");

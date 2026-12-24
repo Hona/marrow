@@ -1476,9 +1476,12 @@ test "host_dispatched_and_unwired_hooks_masks" {
     assert m264 != HOOK_VALID_MASK
     assert (m264 & HOOK_INIT) == HOOK_INIT
     assert (m264 & HOOK_CONFIG_RELOAD) == HOOK_CONFIG_RELOAD
-    assert (m264 & HOOK_CHUNK_GEN) == 0u64
-    assert (m264 & HOOK_ENTITY_TICK) == 0u64
-    assert format_hooks(unwired_host_hooks(HOOK_INIT | HOOK_CHUNK_GEN | HOOK_ENTITY_TICK, wire.MC_26_4_1)) == "[.ChunkGen, .EntityTick]"
+    assert (m264 & HOOK_CHUNK_GEN) == HOOK_CHUNK_GEN
+    assert (m264 & HOOK_ENTITY_TICK) == HOOK_ENTITY_TICK
+    assert (m264 & HOOK_CHUNK_DECORATE) == 0u64
+    assert (m264 & HOOK_EFFECT_TICK) == 0u64
+    assert unwired_host_hooks(HOOK_INIT | HOOK_CHUNK_GEN | HOOK_ENTITY_TICK, wire.MC_26_4_1) == 0u64
+    assert format_hooks(unwired_host_hooks(HOOK_INIT | HOOK_CHUNK_GEN | HOOK_CHUNK_DECORATE | HOOK_ENTITY_TICK | HOOK_EFFECT_TICK, wire.MC_26_4_1)) == "[.ChunkDecorate, .EffectTick]"
 
     // Unassigned high bits are masked off, and unknown/future MC codes fail closed.
     let high_bits: u64 = (1u64 << 45u64) | (1u64 << 63u64)

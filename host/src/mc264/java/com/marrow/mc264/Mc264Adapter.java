@@ -34,6 +34,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -501,6 +502,27 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile boolean warnedChunkStateOverflow;
     private volatile boolean warnedChunkQueueOverflow;
     private volatile long lastWarnedMirrorBudgetEvents;
+    private static final int MAX_PENDING_CHUNK_GEN = 8_192;
+    private static final int MAX_DEFERRED_CHUNK_GEN_WRITES = 65_536;
+    private record DeferredBlockWrite(int x, int y, int z, BlockState state) {}
+    // Server-thread-only state for HOOK_CHUNK_GEN promotion tracking and deadlock-free writes.
+    // WeakHashMap avoids retaining a LevelChunk if runPostLoad() throws before setUnsavedListener
+    // (LevelChunk inherits Object identity equals/hashCode).
+    private final Set<LevelChunk> newlyPromotedChunks = Collections.newSetFromMap(new WeakHashMap<>());
+    private final ArrayList<LevelChunk> pendingSpawnChunkGen = new ArrayList<>();
+    private final ArrayList<LevelChunk> deferredChunkGen = new ArrayList<>();
+    private final java.util.LinkedHashMap<ChunkIngestQueue.ColumnKey, java.util.ArrayDeque<DeferredBlockWrite>>
+        deferredChunkGenWrites = new java.util.LinkedHashMap<>();
+    private int deferredChunkGenWriteCount;
+    private volatile boolean serverLevelLoading;
+    private volatile boolean hasTrackedChunkGen;
+    private LevelChunk activeChunkGenTarget;
+    private boolean activeChunkGenNotifyClients;
+    private boolean hasPublishedWorldSeed;
+    private long lastPublishedWorldSeed;
+    private boolean warnedChunkGenQueueOverflow;
+    private boolean warnedDeferredChunkGenWriteOverflow;
+    private boolean warnedDeferredChunkGenDropped;
 
     public Mc264Adapter(HostCoreRuntime runtime) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
@@ -723,6 +745,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         soundIndexRegistrySize = -1;
         particleByHash32 = null;
         particleIndexRegistrySize = -1;
+        resetChunkGenState();
         client = null;
         server = null;
         runtime.resetNetC2sDrainSchedule();
@@ -2091,7 +2114,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 if (state == null) {
                     yield true;
                 }
-                lvl.setBlock(new BlockPos(x, y, z), state, 3, 512);
+                applyServerBlockWrite(lvl, x, y, z, state);
                 yield true;
             }
             case HostAbi.CMD_BLOCK_BATCH -> {
@@ -2712,7 +2735,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             int x = WorldEventGate.unpackX(pos64);
             int y = WorldEventGate.unpackY(pos64);
             int z = WorldEventGate.unpackZ(pos64);
-            lvl.setBlock(new BlockPos(x, y, z), state, 3, 512);
+            applyServerBlockWrite(lvl, x, y, z, state);
         }
     }
 
@@ -4270,6 +4293,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.registerLoadedContent();
         if (ad.runtime.isDedicatedServer()) {
             ad.runtime.ensureServerInitialized();
+            ad.publishBlockFactsIfNeeded();
         }
     }
 
@@ -5410,10 +5434,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverWorldLoaded = false;
         ad.warnedPortSyncOverflow = false;
         ad.portSync.reset();
+        ad.resetChunkGenState();
+        ad.serverLevelLoading = true;
         ad.chunkIngestQueue.reset();
         ad.chunkIngestTouched = false;
         ad.lastWarnedMirrorBudgetEvents = 0L;
         ad.runtime.onBeforeWorldLoad();
+        if (ad.runtime.isInitialized()) {
+            ad.publishBlockFactsIfNeeded();
+        }
     }
 
     public static void onServerLoadLevel(MinecraftServer srv) {
@@ -5434,11 +5463,28 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.damageTypeByHash = null;
         if (ad.runtime.isInitialized()) {
             ad.publishBlockFactsIfNeeded();
+            ad.publishWorldSeedIfNeeded(srv.overworld());
         }
         Path worldDir = srv.getWorldPath(LevelResource.ROOT);
-        ad.runtime.onWorldLoad(worldDir);
+        boolean worldLoaded = false;
+        try {
+            ad.runtime.onWorldLoad(worldDir);
+            worldLoaded = true;
+        } finally {
+            ad.serverLevelLoading = false;
+            if (!worldLoaded) {
+                ad.pendingSpawnChunkGen.clear();
+            }
+        }
         ad.portSync.requestFullScanAfterWorldLoad();
         ad.serverWorldLoaded = true;
+        if (ad.runtime.isInitialized()) {
+            ad.publishBlockFactsIfNeeded();
+            ad.publishWorldSeedIfNeeded(srv.overworld());
+            ad.flushPendingChunkGen(srv, ad.pendingSpawnChunkGen, false);
+        } else {
+            ad.pendingSpawnChunkGen.clear();
+        }
     }
 
     private boolean hadPublishedWorldProbe;
@@ -5507,10 +5553,343 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             || (!runtime.isInitialized() && !runtime.isShutdown() && runtime.backend().isBound());
     }
 
+    private void resetChunkGenState() {
+        serverLevelLoading = false;
+        hasTrackedChunkGen = false;
+        newlyPromotedChunks.clear();
+        pendingSpawnChunkGen.clear();
+        deferredChunkGen.clear();
+        deferredChunkGenWrites.clear();
+        deferredChunkGenWriteCount = 0;
+        activeChunkGenTarget = null;
+        activeChunkGenNotifyClients = false;
+        hasPublishedWorldSeed = false;
+        lastPublishedWorldSeed = 0L;
+        warnedChunkGenQueueOverflow = false;
+        warnedDeferredChunkGenWriteOverflow = false;
+        warnedDeferredChunkGenDropped = false;
+    }
+
+    private boolean shouldTrackChunkGen() {
+        if (runtime.isShutdown()) {
+            return false;
+        }
+        if (runtime.isInitialized()) {
+            return (runtime.activeHooksMask() & HostAbi.HOOK_CHUNK_GEN) != 0L;
+        }
+        return serverLevelLoading && runtime.backend().isBound();
+    }
+
+    private void publishWorldSeedIfNeeded(ServerLevel level) {
+        if (level == null || !runtime.isInitialized() || runtime.isShutdown()) {
+            return;
+        }
+        long seed = level.getSeed();
+        if (hasPublishedWorldSeed && lastPublishedWorldSeed == seed) {
+            return;
+        }
+        if (runtime.publishWorldSeed(seed)) {
+            hasPublishedWorldSeed = true;
+            lastPublishedWorldSeed = seed;
+        }
+    }
+
+    private void enqueuePendingChunkGen(ArrayList<LevelChunk> queue, LevelChunk chunk) {
+        if (chunk == null || chunk.isEmpty()) {
+            return;
+        }
+        if (queue.size() >= MAX_PENDING_CHUNK_GEN) {
+            if (!warnedChunkGenQueueOverflow) {
+                warnedChunkGenQueueOverflow = true;
+                runtime.diagnostics().warn(
+                    "CHUNK_GEN_QUEUE_OVERFLOW",
+                    "Pending HOOK_CHUNK_GEN queue reached cap " + MAX_PENDING_CHUNK_GEN + "; dropping extra chunks"
+                );
+            }
+            return;
+        }
+        queue.add(chunk);
+        hasTrackedChunkGen = true;
+    }
+
+    private void enqueueDeferredChunkGenWrite(int dim, int x, int y, int z, BlockState state) {
+        // FIFO-evict the oldest queued write when full so never-loaded edge chunks cannot starve new writes.
+        while (deferredChunkGenWriteCount >= MAX_DEFERRED_CHUNK_GEN_WRITES && !deferredChunkGenWrites.isEmpty()) {
+            java.util.Iterator<Map.Entry<ChunkIngestQueue.ColumnKey, java.util.ArrayDeque<DeferredBlockWrite>>> it =
+                deferredChunkGenWrites.entrySet().iterator();
+            java.util.ArrayDeque<DeferredBlockWrite> oldest = it.next().getValue();
+            if (oldest.pollFirst() != null) {
+                deferredChunkGenWriteCount--;
+            }
+            if (oldest.isEmpty()) {
+                it.remove();
+            }
+            if (!warnedDeferredChunkGenWriteOverflow) {
+                warnedDeferredChunkGenWriteOverflow = true;
+                runtime.diagnostics().warn(
+                    "CHUNK_GEN_WRITE_OVERFLOW",
+                    "Deferred HOOK_CHUNK_GEN neighbor-write queue reached cap "
+                        + MAX_DEFERRED_CHUNK_GEN_WRITES + "; evicting oldest queued writes"
+                );
+            }
+        }
+        ChunkIngestQueue.ColumnKey key = new ChunkIngestQueue.ColumnKey(dim, x >> 4, z >> 4);
+        deferredChunkGenWrites.computeIfAbsent(key, ignored -> new java.util.ArrayDeque<>(4))
+            .addLast(new DeferredBlockWrite(x, y, z, state));
+        deferredChunkGenWriteCount++;
+        hasTrackedChunkGen = true;
+    }
+
+    private void applyServerBlockWrite(ServerLevel lvl, int x, int y, int z, BlockState state) {
+        LevelChunk target = this.activeChunkGenTarget;
+        if (target != null) {
+            BlockPos pos = new BlockPos(x, y, z);
+            if (!lvl.isInValidBounds(pos)) {
+                return;
+            }
+            int cx = x >> 4;
+            int cz = z >> 4;
+            if (lvl == target.getLevel()) {
+                ChunkPos targetPos = target.getPos();
+                if (cx == targetPos.x() && cz == targetPos.z()) {
+                    // Write straight to the promoting LevelChunk; lvl.setBlock calls getChunkAt and
+                    // would deadlock before ChunkStatusTasks.full completes.
+                    BlockState prev = target.setBlockState(pos, state, Block.UPDATE_SKIP_ALL_SIDEEFFECTS);
+                    if (prev != null && this.activeChunkGenNotifyClients) {
+                        lvl.getChunkSource().blockChanged(pos);
+                    }
+                    return;
+                }
+            }
+            LevelChunk loaded = lvl.getChunkSource().getChunkNow(cx, cz);
+            if (loaded != null && !loaded.isEmpty()) {
+                // Skip neighbor-update side effects so a border write cannot query target or
+                // unloaded neighbors via getChunkAt (covers cross-dimension writes too).
+                BlockState prev = loaded.setBlockState(pos, state, Block.UPDATE_SKIP_ALL_SIDEEFFECTS);
+                if (prev != null) {
+                    lvl.getChunkSource().blockChanged(pos);
+                }
+                return;
+            }
+            enqueueDeferredChunkGenWrite(dimensionId(lvl), x, y, z, state);
+            return;
+        }
+        lvl.setBlock(new BlockPos(x, y, z), state, 3, 512);
+    }
+
+    private void applyDeferredWritesToChunk(
+        ServerLevel sl,
+        LevelChunk chunk,
+        java.util.ArrayDeque<DeferredBlockWrite> writes,
+        boolean notifyClients
+    ) {
+        if (sl == null || chunk == null || chunk.isEmpty() || writes == null || writes.isEmpty()) {
+            return;
+        }
+        while (!writes.isEmpty()) {
+            DeferredBlockWrite w = writes.pollFirst();
+            BlockPos pos = new BlockPos(w.x(), w.y(), w.z());
+            if (!sl.isInValidBounds(pos)) {
+                continue;
+            }
+            // Never call ServerLevel.setBlock here: it can load/generate chunks via getChunkAt or
+            // push UPDATE_NEIGHBORS into unloaded neighbors and cascade worldgen.
+            BlockState prev = chunk.setBlockState(pos, w.state(), Block.UPDATE_SKIP_ALL_SIDEEFFECTS);
+            if (prev != null && notifyClients) {
+                sl.getChunkSource().blockChanged(pos);
+            }
+        }
+    }
+
+    private void flushDeferredChunkGenWritesForChunk(ServerLevel sl, LevelChunk chunk, boolean notifyClients) {
+        if (deferredChunkGenWriteCount == 0 || sl == null || chunk == null || chunk.isEmpty()) {
+            return;
+        }
+        ChunkPos pos = chunk.getPos();
+        ChunkIngestQueue.ColumnKey key = new ChunkIngestQueue.ColumnKey(dimensionId(sl), pos.x(), pos.z());
+        java.util.ArrayDeque<DeferredBlockWrite> writes = deferredChunkGenWrites.remove(key);
+        if (writes == null) {
+            return;
+        }
+        deferredChunkGenWriteCount -= writes.size();
+        applyDeferredWritesToChunk(sl, chunk, writes, notifyClients);
+    }
+
+    private void drainDeferredChunkGenWrites(boolean notifyClients) {
+        if (deferredChunkGenWriteCount == 0 || deferredChunkGenWrites.isEmpty()) {
+            return;
+        }
+        // Snapshot keys so setBlockState hooks cannot cause ConcurrentModificationException;
+        // retain entries whose target column is still unloaded until it loads or the server stops.
+        ArrayList<ChunkIngestQueue.ColumnKey> keys = new ArrayList<>(deferredChunkGenWrites.keySet());
+        for (int i = 0; i < keys.size(); i++) {
+            ChunkIngestQueue.ColumnKey key = keys.get(i);
+            ServerLevel lvl = levelForDim(key.dim());
+            if (lvl == null) {
+                continue;
+            }
+            LevelChunk chunk = lvl.getChunkSource().getChunkNow(key.cx(), key.cz());
+            if (chunk == null || chunk.isEmpty()) {
+                continue;
+            }
+            java.util.ArrayDeque<DeferredBlockWrite> writes = deferredChunkGenWrites.remove(key);
+            if (writes == null) {
+                continue;
+            }
+            deferredChunkGenWriteCount -= writes.size();
+            applyDeferredWritesToChunk(lvl, chunk, writes, notifyClients);
+        }
+    }
+
+    /**
+     * Synchronously ingests {@code chunk} without {@code getChunkNow} (when {@code WorldRead} is
+     * active) and dispatches {@link HostAbi#HOOK_CHUNK_GEN} with direct deadlock-free writes.
+     *
+     * @return {@code true} if dispatched or skipped, {@code false} if deferred because of
+     *     re-entrancy or a temporarily full {@code ChunkIngestRing}.
+     */
+    private boolean runChunkGen(ServerLevel sl, LevelChunk chunk, boolean notifyClients) {
+        if (sl == null || chunk == null || chunk.isEmpty() || runtime.isShutdown() || !runtime.isInitialized()) {
+            return true;
+        }
+        if ((runtime.activeHooksMask() & HostAbi.HOOK_CHUNK_GEN) == 0L) {
+            return true;
+        }
+        if (this.activeChunkGenTarget != null) {
+            return false;
+        }
+        publishBlockFactsIfNeeded();
+        publishWorldSeedIfNeeded(sl);
+        ChunkPos pos = chunk.getPos();
+        int dim = dimensionId(sl);
+        int cx = pos.x();
+        int cz = pos.z();
+        if (runtime.isWorldReadActive()) {
+            OffHeapRegion ring = chunkIngestRingForDrain(true);
+            if (ring == null) {
+                return true;
+            }
+            this.chunkIngestTouched = true;
+            boolean ingested = chunkIngestQueue.writeColumnNow(
+                ring,
+                dim,
+                cx,
+                cz,
+                chunk.getMinSectionY(),
+                chunk.getMaxSectionY(),
+                (r, d, sx, sy, sz, gen, playerEdit) -> writeChunkSection(r, sl, chunk, d, sx, sy, sz, gen, playerEdit)
+            );
+            if (!ingested) {
+                return false;
+            }
+        }
+        this.activeChunkGenTarget = chunk;
+        this.activeChunkGenNotifyClients = notifyClients;
+        try {
+            runtime.dispatchChunkGen(dim, cx, cz);
+        } finally {
+            this.activeChunkGenTarget = null;
+            this.activeChunkGenNotifyClients = false;
+        }
+        return true;
+    }
+
+    private void flushPendingChunkGen(MinecraftServer srv, ArrayList<LevelChunk> queue, boolean notifyClients) {
+        if (queue.isEmpty()) {
+            return;
+        }
+        if (srv == null || runtime.isShutdown() || !runtime.isInitialized()
+            || (runtime.activeHooksMask() & HostAbi.HOOK_CHUNK_GEN) == 0L) {
+            queue.clear();
+            return;
+        }
+        ArrayList<LevelChunk> batch = new ArrayList<>(queue);
+        queue.clear();
+        for (int i = 0; i < batch.size(); i++) {
+            LevelChunk chunk = batch.get(i);
+            if (chunk == null || chunk.isEmpty() || !(chunk.getLevel() instanceof ServerLevel sl)) {
+                continue;
+            }
+            if (sl.getServer() != srv) {
+                continue;
+            }
+            if (!runChunkGen(sl, chunk, notifyClients)) {
+                enqueuePendingChunkGen(this.deferredChunkGen, chunk);
+                for (int j = i + 1; j < batch.size(); j++) {
+                    enqueuePendingChunkGen(this.deferredChunkGen, batch.get(j));
+                }
+                break;
+            }
+        }
+    }
+
+    /** Tail hook on {@code LevelChunk(ServerLevel, ProtoChunk, PostLoadProcessor)}. */
+    public static void onLevelChunkPromoted(LevelChunk chunk) {
+        Mc264Adapter ad = active;
+        if (ad == null || chunk == null || chunk.isEmpty() || !ad.shouldTrackChunkGen()) {
+            return;
+        }
+        if (!(chunk.getLevel() instanceof ServerLevel sl)) {
+            return;
+        }
+        MinecraftServer srv = sl.getServer();
+        if (srv == null || Thread.currentThread() != srv.getRunningThread()) {
+            return;
+        }
+        ad.newlyPromotedChunks.add(chunk);
+        ad.hasTrackedChunkGen = true;
+    }
+
+    /** Tail hook on {@code LevelChunk.setUnsavedListener} (final step of {@code ChunkStatusTasks.full}). */
+    public static void onLevelChunkUnsavedListenerSet(LevelChunk chunk) {
+        Mc264Adapter ad = active;
+        if (ad == null || chunk == null || !ad.hasTrackedChunkGen) {
+            return;
+        }
+        if (!(chunk.getLevel() instanceof ServerLevel sl)) {
+            return;
+        }
+        MinecraftServer srv = sl.getServer();
+        if (srv == null || Thread.currentThread() != srv.getRunningThread()) {
+            return;
+        }
+        if (ad.deferredChunkGenWriteCount > 0) {
+            ad.flushDeferredChunkGenWritesForChunk(sl, chunk, false);
+        }
+        if (!ad.newlyPromotedChunks.remove(chunk)) {
+            return;
+        }
+        if (ad.serverLevelLoading) {
+            ad.enqueuePendingChunkGen(ad.pendingSpawnChunkGen, chunk);
+        } else if (!ad.runChunkGen(sl, chunk, false)) {
+            ad.enqueuePendingChunkGen(ad.deferredChunkGen, chunk);
+        }
+    }
+
     public static void onLevelChunkSetLoaded(LevelChunk chunk, boolean loaded) {
         Mc264Adapter ad = active;
         if (ad == null || chunk == null || chunk.isEmpty()) {
             return;
+        }
+        if (!loaded && ad.hasTrackedChunkGen && chunk.getLevel() instanceof ServerLevel sl) {
+            MinecraftServer srv = sl.getServer();
+            if (srv != null && Thread.currentThread() == srv.getRunningThread()) {
+                ad.newlyPromotedChunks.remove(chunk);
+                if (!ad.pendingSpawnChunkGen.isEmpty()) {
+                    ad.pendingSpawnChunkGen.remove(chunk);
+                }
+                if (!ad.deferredChunkGen.isEmpty() && ad.deferredChunkGen.remove(chunk)) {
+                    if (!ad.runChunkGen(sl, chunk, false) && !ad.warnedDeferredChunkGenDropped) {
+                        ad.warnedDeferredChunkGenDropped = true;
+                        ChunkPos cp = chunk.getPos();
+                        ad.runtime.diagnostics().warn(
+                            "CHUNK_GEN_DROPPED",
+                            "Dropped deferred HOOK_CHUNK_GEN chunk (" + cp.x() + ", " + cp.z()
+                                + ") on unload because dispatch could not run (ingest ring full or re-entrant)"
+                        );
+                    }
+                }
+            }
         }
         boolean wantIngest = loaded
             ? ad.shouldEnqueueChunkIngest()
@@ -5521,7 +5900,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean wantPorts = loaded
             ? ad.shouldTrackContainerPorts()
             : (ad.portSync.hasPublished() || ad.runtime.isPortMirrorActive());
-        if (!wantIngest && !wantHook && !wantPortTrack && !wantPorts) {
+        boolean wantDeferredWrites = loaded && ad.hasTrackedChunkGen;
+        if (!wantIngest && !wantHook && !wantPortTrack && !wantPorts && !wantDeferredWrites) {
             return;
         }
         Level level = chunk.getLevel();
@@ -5555,6 +5935,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             } else {
                 ad.chunkIngestQueue.enqueueColumnUnload(dim, pos.x(), pos.z());
                 ad.warnIfChunkQueueOverflowed();
+            }
+        }
+        if (wantDeferredWrites && level instanceof ServerLevel sl) {
+            MinecraftServer srv = sl.getServer();
+            if (srv != null && Thread.currentThread() == srv.getRunningThread()
+                && ad.deferredChunkGenWriteCount > 0) {
+                ad.flushDeferredChunkGenWritesForChunk(sl, chunk, false);
             }
         }
         if (wantHook) {
@@ -5965,6 +6352,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean playerEdit
     ) {
         LevelChunk chunk = level.getChunkSource().getChunkNow(sx, sz);
+        return writeChunkSection(ring, level, chunk, dim, sx, sy, sz, generation, playerEdit);
+    }
+
+    private ChunkIngestQueue.WriteOutcome writeChunkSection(
+        OffHeapRegion ring,
+        Level level,
+        LevelChunk chunk,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        int generation,
+        boolean playerEdit
+    ) {
         if (chunk == null || chunk.isEmpty()) {
             return ChunkIngestQueue.WriteOutcome.SKIP;
         }
@@ -6299,6 +6700,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    private static boolean areFluidTagsBound() {
+        try {
+            return BuiltInRegistries.FLUID.getTags().findAny().isPresent();
+        } catch (IllegalStateException unbound) {
+            // MappedRegistry throws "Tags not bound" when queried before BuiltinRegistryBuilder.freeze().
+            return false;
+        }
+    }
+
     private void publishBlockFactsIfNeeded() {
         if (!runtime.isInitialized()) {
             return;
@@ -6310,7 +6720,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         int modCount = registeredBlocksByDefId.size();
         // Vanilla 26.4.1 has 3 fluids (EMPTY, WATER, LAVA); only re-check fluid tags when extra fluids exist.
         boolean needFluidTags = BuiltInRegistries.FLUID.size() > 3
-            && BuiltInRegistries.FLUID.getTags().findAny().isPresent();
+            && areFluidTagsBound();
         if (stateCount == publishedBlockFactsStates
             && modCount == publishedBlockFactsMods
             && (!needFluidTags || publishedBlockFactsFluidTags)) {
@@ -6319,7 +6729,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         synchronized (blockFactsPublishLock) {
             stateCount = Block.BLOCK_STATE_REGISTRY.size();
             modCount = registeredBlocksByDefId.size();
-            boolean fluidTagsBound = BuiltInRegistries.FLUID.getTags().findAny().isPresent();
+            boolean fluidTagsBound = areFluidTagsBound();
             boolean needRefresh = stateCount != publishedBlockFactsStates
                 || modCount != publishedBlockFactsMods
                 || (BuiltInRegistries.FLUID.size() > 3 && fluidTagsBound && !publishedBlockFactsFluidTags);
@@ -6509,6 +6919,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.runtime.onServerTick(srv);
         if (ad.runtime.isInitialized()) {
+            if (!ad.deferredChunkGen.isEmpty()) {
+                ad.flushPendingChunkGen(srv, ad.deferredChunkGen, true);
+            }
+            if (ad.deferredChunkGenWriteCount > 0) {
+                ad.drainDeferredChunkGenWrites(true);
+            }
             if (ad.portSync.hasPending()) {
                 ad.drainDirtyContainerPorts(srv);
             }
@@ -6532,6 +6948,30 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null) {
             return;
         }
+        if (srv != null && ad.runtime.isInitialized() && Thread.currentThread() == srv.getRunningThread()) {
+            if (!ad.deferredChunkGen.isEmpty()) {
+                ad.flushPendingChunkGen(srv, ad.deferredChunkGen, false);
+            }
+            if (ad.deferredChunkGenWriteCount > 0) {
+                ad.drainDeferredChunkGenWrites(false);
+            }
+        }
+        if (!ad.deferredChunkGen.isEmpty()) {
+            ad.runtime.diagnostics().warn(
+                "CHUNK_GEN_DROPPED",
+                "Dropping " + ad.deferredChunkGen.size()
+                    + " deferred HOOK_CHUNK_GEN chunk(s) on server stop because dispatch could not run"
+            );
+        }
+        if (ad.deferredChunkGenWriteCount > 0) {
+            ad.runtime.diagnostics().warn(
+                "CHUNK_GEN_WRITES_DROPPED",
+                "Dropping " + ad.deferredChunkGenWriteCount
+                    + " deferred HOOK_CHUNK_GEN write(s) across " + ad.deferredChunkGenWrites.size()
+                    + " unloaded chunk(s) on server stop"
+            );
+        }
+        ad.resetChunkGenState();
         ad.serverWorldLoaded = false;
         ad.runtime.onServerStop(srv != null ? srv.getWorldPath(LevelResource.ROOT) : null);
         ad.clearContainerPortsOnStop();

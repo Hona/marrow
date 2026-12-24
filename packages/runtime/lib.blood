@@ -259,6 +259,8 @@ pub const CHUNK_INGEST_MAX_BATCH: u32 = 16u32
 /// The host sends up to 512 sections per tick (`ChunkIngestQueue.DEFAULT_MAX_SECTIONS_PER_DRAIN`), and a pack
 /// that draws nothing may have no other regular hook than the client tick.
 priv const RT_WORLD_READ_INGEST_MAX_BATCH: u32 = 512u32
+/// Safety cap on `RT_WORLD_READ_INGEST_MAX_BATCH` passes when draining the ring on `HOOK_CHUNK_GEN`.
+priv const RT_CHUNK_GEN_INGEST_MAX_ITERS: u32 = 64u32
 /// Maximum `ChunkIngestRecord`s drained per hook when the terrain draw hook is active.
 priv const RT_TERRAIN_INGEST_MAX_BATCH: u32 = 256u32
 /// Slots reserved in `pending_terrain_ops` for unload records before pausing ring drains.
@@ -1369,6 +1371,10 @@ priv fn sync_bridge_for_bmod_init(core: RuntimeCore) needs { sys.SysC, RtC } {
     b_sl6[0u64].mc_version = core.mc_version
     b_sl6[0u64].host_flags = core.host_flags
     b_sl6[0u64].sim.host_caps_mask = core.host_svc_caps_mask
+    b_sl6[0u64].sim.rng_seed = core.world_seed
+    if core.world_seed_explicit {
+        b_sl6[0u64].sim.seed = core.world_seed
+    }
     b_sl6[0u64].clot_addr = core.clot_addr
     b_sl6[0u64].clot_len = core.clot_len
     b_sl6[0u64].clot_addrs = core.clot_addrs
@@ -2133,6 +2139,16 @@ priv fn rt_event_from_frame(
         if ctx.flags == 0u32 && mb_flags != 0u32 {
             ctx.flags = mb_flags
         }
+    } else if hook_bit == wire.HOOK_CHUNK_GEN {
+        // Unconditionally unpack (cx, cz) so chunk (0, 0) never falls back to HF_PLAYER_BLOCK_POS.
+        let packed_chunk: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_POS64)
+        let cx: i32 = rt_u32_bits_to_i32((packed_chunk & 0xFFFF_FFFFu64).to_u32())
+        let cz: i32 = rt_u32_bits_to_i32(((packed_chunk >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+        ctx.cx = cx
+        ctx.cz = cz
+        ctx.x = if cx >= -134_217_728i32 && cx <= 134_217_727i32 { cx * 16i32 } else { 0i32 }
+        ctx.y = 0i32
+        ctx.z = if cz >= -134_217_728i32 && cz <= 134_217_727i32 { cz * 16i32 } else { 0i32 }
     } else if hook_bit == wire.HOOK_COMMAND_EXEC {
         let actor: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_ACTOR)
         if actor != 0u64 {
@@ -3334,6 +3350,10 @@ priv fn sync_bridge_from_core(
     }
     b_sl21[0u64].host_flags = core.host_flags
     b_sl21[0u64].sim.host_caps_mask = core.host_svc_caps_mask
+    b_sl21[0u64].sim.rng_seed = core.world_seed
+    if core.world_seed_explicit {
+        b_sl21[0u64].sim.seed = core.world_seed
+    }
     b_sl21[0u64].frame_index = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
     let dt: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
     b_sl21[0u64].dt_sec = if dt > 0.0f32 && std.f32.is_finite(dt) { dt } else { 1.0f32 / 60.0f32 }
@@ -4894,7 +4914,7 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
 
 priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
     // Host diagnostics are for GET /state readers, not a setting mods should reload for.
-    if key == CFG_HOST_DIAG || key == CFG_HOST_SVC_CAPS_MASK {
+    if key == CFG_HOST_DIAG || key == CFG_HOST_SVC_CAPS_MASK || key == CFG_WORLD_SEED {
         return false
     }
     if key == "bloodstream.zip_pack" && !rt_is_valid_zip_pack_cfg(val) {
@@ -7704,6 +7724,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].pending_server_events.clear()
     core_sl59[0u64].host_svc_caps_mask = abi_vtable.SVC_ALL_MASK
     core_sl59[0u64].host_svc_caps_explicit = false
+    core_sl59[0u64].world_seed = prim.CANONICAL_SEED
+    core_sl59[0u64].world_seed_explicit = false
     core_sl59[0u64].last_control_poll_ns = 0u64
     core_sl59[0u64].has_polled_control = false
     core_sl59[0u64].shader_host_enabled = true
@@ -7798,6 +7820,9 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].vanilla_mtag_len = 0u64
     b_sl62[0u64].vanilla_mtag_hash = 0u64
     b_sl62[0u64].sim.host_caps_mask = abi_vtable.SVC_ALL_MASK
+    b_sl62[0u64].sim.rng_seed = prim.CANONICAL_SEED
+    b_sl62[0u64].sim.seed = 0u64
+    let _rm_seed_sd: Option<str> = b_sl62[0u64].config.remove(CFG_WORLD_SEED)
     b_sl62[0u64].block_hash_by_def_id.clear()
     b_sl62[0u64].merged_def_hashes.clear()
     b_sl62[0u64].merged_def_hashes_extras = 0u64
@@ -7930,6 +7955,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         || hook_bit == wire.HOOK_ENTITY_CULL
         || hook_bit == wire.HOOK_STATE_DEDUP
         || hook_bit == wire.HOOK_FRAME_END
+    let is_chunk_gen_ingest: bool = hook_bit == wire.HOOK_CHUNK_GEN && world_read_on
     let allow_non_tick_ingest: bool = !terrain_hook_on
         && world_read_on
         && !is_ingest_tick_hook
@@ -7939,7 +7965,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         && hook_bit != wire.HOOK_WORLD_SAVE
         && hook_bit != wire.HOOK_INIT
         && hook_bit != wire.HOOK_RESIZE
-    if is_ingest_tick_hook || allow_non_tick_ingest {
+    if is_ingest_tick_hook || is_chunk_gen_ingest || allow_non_tick_ingest {
         let ingest_addr: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_MAIN_CHUNK_BUF_ADDR)
         let should_drain_ingest: bool = if ingest_addr == 0u64 {
             false
@@ -7959,7 +7985,9 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
                 maybe_init_gl(mut core, false)
             }
             let unloaded_terrain: bool = false
-            let ingest_batch: u32 = if terrain_hook_on {
+            let ingest_batch: u32 = if is_chunk_gen_ingest {
+                RT_WORLD_READ_INGEST_MAX_BATCH
+            } else if terrain_hook_on {
                 rt_terrain_ingest_batch_budget()
             } else if world_read_on {
                 RT_WORLD_READ_INGEST_MAX_BATCH
@@ -7969,12 +7997,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             if ingest_batch > 0u32 {
                 let t_ring0: u64 = if hook_bit == wire.HOOK_FRAME_BEGIN { std.sys.Clock.now() } else { 0u64 }
                 let anchors: Vec<world_mirror.SectionKey> = Vec.new<world_mirror.SectionKey>()
-                let cur_secs: u64 = world_mirror.section_count(core.world_mirror.chunks)
-                let max_secs: u64 = world_mirror.section_max_capacity(core.world_mirror.chunks)
-                if cur_secs >= max_secs || max_secs - cur_secs < ingest_batch.to_u64() {
-                    rt_refresh_players_for_eviction(mut core)
-                    anchors = rt_collect_eviction_anchors(core.world_mirror.players, core.frame.bytes)
-                }
+                let anchors_loaded: bool = false
                 let diag_addr: u64 = if core.diag_ring_addr != 0u64 {
                     core.diag_ring_addr
                 } else if core.frame.bytes.len() >= wire.HF_DIAG_RING_ADDR + 8u64 {
@@ -7983,16 +8006,44 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
                     0u64
                 }
                 let warn_logs: Vec<str> = Vec.new<str>()
-                let _drained_chunks: u32 = drain_chunk_ingest_ring_inner(
-                    mut core.world_mirror.chunks,
-                    ingest_addr,
-                    ingest_batch,
-                    terrain_hook_on,
-                    mut unloaded_terrain,
-                    anchors.view_of(),
-                    diag_addr,
-                    mut warn_logs,
-                )
+                let max_iters: u32 = if is_chunk_gen_ingest { RT_CHUNK_GEN_INGEST_MAX_ITERS } else { 1u32 }
+                let iter: u32 = 0u32
+                while iter < max_iters {
+                    let tail_before: u64 = 0u64
+                    if max_iters > 1u32 {
+                        let (has_more, _bc, _bh, tb): (bool, u64, u64, u64) = ing_ring_bounds(ingest_addr, 1u32)
+                        if !has_more {
+                            break
+                        }
+                        tail_before = tb
+                    }
+                    if !anchors_loaded {
+                        let cur_secs: u64 = world_mirror.section_count(core.world_mirror.chunks)
+                        let max_secs: u64 = world_mirror.section_max_capacity(core.world_mirror.chunks)
+                        if cur_secs >= max_secs || max_secs - cur_secs < ingest_batch.to_u64() {
+                            rt_refresh_players_for_eviction(mut core)
+                            anchors = rt_collect_eviction_anchors(core.world_mirror.players, core.frame.bytes)
+                            anchors_loaded = true
+                        }
+                    }
+                    let _drained_chunks: u32 = drain_chunk_ingest_ring_inner(
+                        mut core.world_mirror.chunks,
+                        ingest_addr,
+                        ingest_batch,
+                        terrain_hook_on,
+                        mut unloaded_terrain,
+                        anchors.view_of(),
+                        diag_addr,
+                        mut warn_logs,
+                    )
+                    iter += 1u32
+                    if max_iters > 1u32 {
+                        let (still_more, _ac, _ah, tail_after): (bool, u64, u64, u64) = ing_ring_bounds(ingest_addr, 1u32)
+                        if !still_more || tail_after <= tail_before {
+                            break
+                        }
+                    }
+                }
                 let wli: u64 = 0u64
                 while wli < warn_logs.len() {
                     agent.record_log(mut core.agent, DIAG_SEV_WARN, "runtime", warn_logs[wli].clone(), "")
@@ -9621,6 +9672,18 @@ priv fn apply_config_inner(
             core.host_svc_caps_explicit = true
             core.host_svc_caps_mask = mask
         }
+    } else if key == CFG_WORLD_SEED {
+        if val.len() == 0u64 {
+            core.world_seed = prim.CANONICAL_SEED
+            core.world_seed_explicit = false
+        } else {
+            let seed_raw: [u8] = val
+            let .Some(seed) = rt_parse_u64_decimal(seed_raw) else {
+                return -2i32
+            }
+            core.world_seed = seed
+            core.world_seed_explicit = true
+        }
     } else if key == CFG_VESSEL_WORKER_THREADS {
         let .Some(clamped) = worker_pool_parse_threads(val) else {
             return -2i32
@@ -9684,6 +9747,7 @@ priv fn apply_config_inner(
         || key == "bloodstream.look"
         || key == "pack"
     let is_svc_caps_key: bool = key == CFG_HOST_SVC_CAPS_MASK
+    let is_world_seed_key: bool = key == CFG_WORLD_SEED
     let is_game_dir_key: bool = key == "game_dir"
     let is_world_dir_key: bool = key == "world_dir"
     let cleared_world_dir: bool = is_world_dir_key && val.len() == 0u64
@@ -9693,6 +9757,10 @@ priv fn apply_config_inner(
     let _ov: bool = b_sl87[0u64].mod_cfg.host_overrides.insert(key.clone())
     if is_svc_caps_key {
         b_sl87[0u64].sim.host_caps_mask = core.host_svc_caps_mask
+    }
+    if is_world_seed_key {
+        b_sl87[0u64].sim.rng_seed = core.world_seed
+        b_sl87[0u64].sim.seed = if core.world_seed_explicit { core.world_seed } else { 0u64 }
     }
     if is_game_dir_key {
         b_sl87[0u64].has_game_dir = core.game_dir.len() > 0u64
@@ -9717,6 +9785,11 @@ priv fn apply_config_inner(
             }
         }
         if cleared_world_dir {
+            core.world_seed = prim.CANONICAL_SEED
+            core.world_seed_explicit = false
+            b_sl87[0u64].sim.rng_seed = prim.CANONICAL_SEED
+            b_sl87[0u64].sim.seed = 0u64
+            let _rm_seed: Option<str> = b_sl87[0u64].config.remove(CFG_WORLD_SEED)
             rt_hud_clear_local(mut b_sl87[0u64])
             rt_block_changes_clear_local(mut b_sl87[0u64])
             world_mirror.item_details_clear_all(mut b_sl87[0u64].menu.item_details)

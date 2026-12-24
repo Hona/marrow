@@ -176,24 +176,24 @@ test "cli_check_standalone_mod_from_new" {
         let _ = install_capture_take(err_cap)
         assert fs_write_text(
             pjoin(unwired, "marrow.blood"),
-            "Mod {\n    id: \"oregen\"\n    name: \"oregen\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: [.Gen]\n    hooks: [.ChunkGen]\n    deps: []\n}\n",
+            "Mod {\n    id: \"oregen\"\n    name: \"oregen\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: [.Gen]\n    hooks: [.ChunkDecorate]\n    deps: []\n}\n",
         )
         assert fs_write_text(
             pjoin(unwired, "lib.blood"),
-            "namespace oregen\n\npub fn on_chunk_gen() needs { marrow.Core } {}\n",
+            "namespace oregen\n\npub fn on_chunk_decorate() needs { marrow.Core } {}\n",
         )
         assert cmd_check(["check", unwired.clone()]) == 0u8
         assert install_capture_take(out_cap).contains("ok: DAG verified")
         let uw_err: str = install_capture_take(err_cap)
         assert uw_err.contains("warning:")
-        assert uw_err.contains("[.ChunkGen]")
+        assert uw_err.contains("[.ChunkDecorate]")
         assert uw_err.contains("not dispatched by the 26.4.1 host")
 
         assert cmd_check(["check", unwired.clone(), "--json"]) == 0u8
         let uw_json: str = install_capture_take(out_cap)
         assert is_valid_json_text(uw_json.trim())
         assert uw_json.contains("\"ok\":true")
-        assert uw_json.contains("[.ChunkGen]")
+        assert uw_json.contains("[.ChunkDecorate]")
         assert uw_json.contains("not dispatched by the 26.4.1 host")
         assert install_capture_take(err_cap).len() == 0u64
 

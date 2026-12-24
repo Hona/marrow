@@ -88,6 +88,10 @@ pub const CFG_BLOCK_CHANGE_RING: str = "marrow.block_change_ring"
 /// active host adapter for `Core.host_caps_mask` (empty resets to the `host_flags` default).
 pub const CFG_HOST_SVC_CAPS_MASK: str = "marrow.host_svc_caps_mask"
 
+/// Config key carrying the unsigned decimal server world seed for `Core.rng_seed()`
+/// (empty resets to `prim.CANONICAL_SEED`; never written to mod `.bcfg` files).
+pub const CFG_WORLD_SEED: str = "marrow.world_seed"
+
 /// Config key carrying lowercase hex of host-exported vanilla `MTAG` v1 tag tables.
 pub const CFG_VANILLA_TAGS_MTAG_HEX: str = "ui.vanilla_tags_mtag_hex"
 
@@ -884,6 +888,10 @@ pub struct RuntimeCore {
     pub game_dir: str
     /// Absolute path to the active Minecraft world save directory (for `.msav` persistence).
     pub world_dir: str
+    /// Active server world seed published via `CFG_WORLD_SEED` (defaults to `prim.CANONICAL_SEED`).
+    pub world_seed: u64
+    /// `true` when `CFG_WORLD_SEED` was explicitly set by the host adapter (distinguishes seed `0` from unset).
+    pub world_seed_explicit: bool
     /// Configured `.clot` path for slot 0 (may be set before `marrow_init`).
     pub clot_path: str
     /// Configured `.clot` paths across slots `0..255` (slot `0` mirrors `clot_path`).
@@ -1928,6 +1936,8 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         host_svc_caps_explicit: false,
         game_dir: "",
         world_dir: "",
+        world_seed: prim.CANONICAL_SEED,
+        world_seed_explicit: false,
         clot_path: "",
         clot_paths: empty_clot_paths(),
         agent_port_hint: 0u32,

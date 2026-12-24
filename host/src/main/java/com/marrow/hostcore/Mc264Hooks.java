@@ -87,6 +87,20 @@ public final class Mc264Hooks {
                 ADAPTER, "onServerStop", "(Lnet/minecraft/server/MinecraftServer;)V", Arg.THIS)
         )),
         Map.entry(CLS_LEVEL_CHUNK, List.of(
+            // Only called when promoting a newly generated ProtoChunk; saved FULL chunks reload
+            // through the 9-arg constructor wrapped in ImposterProtoChunk.
+            Hook.tail(
+                "<init>",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/chunk/ProtoChunk;Lnet/minecraft/world/level/chunk/LevelChunk$PostLoadProcessor;)V",
+                ADAPTER, "onLevelChunkPromoted",
+                "(Lnet/minecraft/world/level/chunk/LevelChunk;)V",
+                Arg.THIS),
+            Hook.tail(
+                "setUnsavedListener",
+                "(Lnet/minecraft/world/level/chunk/LevelChunk$UnsavedListener;)V",
+                ADAPTER, "onLevelChunkUnsavedListenerSet",
+                "(Lnet/minecraft/world/level/chunk/LevelChunk;)V",
+                Arg.THIS),
             Hook.tail("setLoaded", "(Z)V",
                 ADAPTER, "onLevelChunkSetLoaded", "(Lnet/minecraft/world/level/chunk/LevelChunk;Z)V",
                 Arg.THIS, Arg.iload(1)),

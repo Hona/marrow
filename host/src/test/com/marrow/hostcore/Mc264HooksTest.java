@@ -3195,6 +3195,29 @@ public final class Mc264HooksTest {
         check(burst.drain(budgetRing, 8, 8, uniformWriter) == 2, "burst re-admits and drains overflowed col 1");
         check(burst.deferredColumnCount() == 0 && burst.emittedColumnCount() == 2, "burst both columns emitted");
 
+        // writeColumnNow writes directly under drainLock, flushes a pending unload for the same
+        // column first, drops written sections from pending queues, and returns false on RING_FULL.
+        ChunkIngestQueue syncQ = new ChunkIngestQueue(64, 16, 64);
+        OffHeapRegion syncRing = ChunkIngestBridge.allocateRing(backend, 4096L);
+        check(syncQ.enqueueColumnLoad(0, -3, 7, 0, 1), "syncQ enqueue (-3, 7)");
+        check(syncQ.writeColumnNow(syncRing, 0, -3, 7, 0, 1, uniformWriter), "writeColumnNow succeeds");
+        check(syncQ.pendingSectionCount() == 0 && syncQ.emittedColumnCount() == 1,
+            "writeColumnNow clears pending sections and marks column emitted");
+        syncQ.enqueueColumnUnload(0, -3, 7);
+        check(syncQ.pendingUnloadCount() == 1, "syncQ queues unload for (-3, 7)");
+        check(syncQ.enqueueColumnLoad(0, -3, 7, 0, 1), "syncQ re-enqueues (-3, 7)");
+        check(syncQ.writeColumnNow(syncRing, 0, -3, 7, 0, 1, uniformWriter),
+            "writeColumnNow drains prior unload before writing sections");
+        check(syncQ.pendingUnloadCount() == 0 && syncQ.pendingSectionCount() == 0,
+            "syncQ unload and pending sections both cleared");
+        // Return false immediately when the ring refuses a section, leaving unwritten section queued.
+        check(syncQ.enqueueColumnLoad(0, 0, 0, 0, 2), "syncQ enqueue (0, 0)");
+        ChunkIngestQueue.SectionWriter failAtSy1 = (r, d, sx, sy, sz, gen, pe) ->
+            sy == 1 ? ChunkIngestQueue.WriteOutcome.RING_FULL : uniformWriter.write(r, d, sx, sy, sz, gen, pe);
+        check(!syncQ.writeColumnNow(syncRing, 0, 0, 0, 0, 2, failAtSy1),
+            "writeColumnNow returns false on RING_FULL");
+        check(syncQ.pendingSectionCount() == 2, "writeColumnNow keeps unwritten sections queued on RING_FULL");
+
         // HostCoreRuntime publishes HF_MAIN_CHUNK_BUF_ADDR and reads queued records back.
         Path tmp = Files.createTempDirectory("marrow-chunk-ingest-test-");
         HostCoreRuntime rt = new HostCoreRuntime(backend, tmp, HostAbi.MC_26_4_1, true, false, false);
@@ -3368,6 +3391,24 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER, false), "client targets Player");
         check(HostCoreRuntime.EV_FLAG_ENTITY_INTERACT == (1 << 5), "EV_FLAG_ENTITY_INTERACT is bit 5");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LEVEL_CHUNK, true), "server targets LevelChunk");
+        for (boolean dedi : new boolean[] { true, false }) {
+            List<ClassFileHooker.Hook> lcHooks = Mc264Hooks.hooksFor(Mc264Hooks.CLS_LEVEL_CHUNK, dedi);
+            check(lcHooks.stream().anyMatch(h ->
+                h.methodName().equals("<init>")
+                    && h.methodDesc().equals("(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/chunk/ProtoChunk;Lnet/minecraft/world/level/chunk/LevelChunk$PostLoadProcessor;)V")
+                    && h.point() == ClassFileHooker.Point.TAIL
+                    && h.targetName().equals("onLevelChunkPromoted")),
+                "LevelChunk ProtoChunk <init> tail hook present (dedi=" + dedi + ")");
+            check(lcHooks.stream().anyMatch(h ->
+                h.methodName().equals("setUnsavedListener")
+                    && h.methodDesc().equals("(Lnet/minecraft/world/level/chunk/LevelChunk$UnsavedListener;)V")
+                    && h.point() == ClassFileHooker.Point.TAIL
+                    && h.targetName().equals("onLevelChunkUnsavedListenerSet")),
+                "LevelChunk.setUnsavedListener tail hook present (dedi=" + dedi + ")");
+        }
+        check(HostAbi.isHookWired(Long.numberOfTrailingZeros(HostAbi.HOOK_CHUNK_GEN)), "HOOK_CHUNK_GEN marked wired");
+        check(HostAbi.isHookWired(Long.numberOfTrailingZeros(HostAbi.HOOK_ENTITY_TICK)), "HOOK_ENTITY_TICK marked wired");
+        check("marrow.world_seed".equals(HostCoreRuntime.CFG_WORLD_SEED), "world seed config key");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_ENTITY, true), "server targets BlockEntity");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_ENTITY, false), "client targets BlockEntity");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_LEVEL_CHUNK, true).stream().anyMatch(hook ->
@@ -3575,10 +3616,42 @@ public final class Mc264HooksTest {
                         check(inv.contains(Mc264Hooks.ADAPTER + ".onStoreChunkEntities")
                                 && !inv.contains("net/minecraft/nbt/CompoundTag.put"),
                             "patched 26.4.1 EntityStorage.storeEntities redirects CompoundTag.put");
+                    } else if (Mc264Hooks.CLS_LEVEL_CHUNK.equals(internal)) {
+                        java.lang.classfile.ClassModel lcm = java.lang.classfile.ClassFile.of().parse(patched);
+                        int promotedCalls = 0;
+                        int unsavedCalls = 0;
+                        int otherInitPromotedCalls = 0;
+                        String promoDesc = "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/chunk/ProtoChunk;Lnet/minecraft/world/level/chunk/LevelChunk$PostLoadProcessor;)V";
+                        for (java.lang.classfile.MethodModel mm : lcm.methods()) {
+                            if (mm.code().isEmpty()) {
+                                continue;
+                            }
+                            String mn = mm.methodName().stringValue();
+                            String md = mm.methodType().stringValue();
+                            for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                                if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                    && "com/marrow/mc264/Mc264Adapter".equals(inv.owner().asInternalName())) {
+                                    if ("onLevelChunkPromoted".equals(inv.name().stringValue())) {
+                                        if ("<init>".equals(mn) && promoDesc.equals(md)) {
+                                            promotedCalls++;
+                                        } else {
+                                            otherInitPromotedCalls++;
+                                        }
+                                    } else if ("onLevelChunkUnsavedListenerSet".equals(inv.name().stringValue())
+                                        && "setUnsavedListener".equals(mn)) {
+                                        unsavedCalls++;
+                                    }
+                                }
+                            }
+                        }
+                        check(promotedCalls == 1, "patched LevelChunk ProtoChunk <init> calls onLevelChunkPromoted once, got " + promotedCalls);
+                        check(otherInitPromotedCalls == 0, "other LevelChunk constructors skip onLevelChunkPromoted, got " + otherInitPromotedCalls);
+                        check(unsavedCalls == 1, "patched LevelChunk.setUnsavedListener calls onLevelChunkUnsavedListenerSet once, got " + unsavedCalls);
                     }
                     if (Mc264Hooks.CLS_ENTITY.equals(internal)
                         || Mc264Hooks.CLS_SERVER_PLAYER.equals(internal)
-                        || Mc264Hooks.CLS_ENTITY_STORAGE.equals(internal)) {
+                        || Mc264Hooks.CLS_ENTITY_STORAGE.equals(internal)
+                        || Mc264Hooks.CLS_LEVEL_CHUNK.equals(internal)) {
                         byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
                         check(srvPatched != null && srvPatched.length > 0, "server-patched " + internal);
                         List<VerifyError> srvErrs = ClassFileHooker.verify(srvPatched, resolver).stream()
@@ -3610,6 +3683,49 @@ public final class Mc264HooksTest {
                 }
             }
             testMc264AdapterRegistrationContract(adapterClass, am);
+            // Deferred HOOK_CHUNK_GEN writes must never invoke Level/ServerLevel.setBlock (cascading worldgen).
+            boolean sawDeferredApply = false;
+            boolean sawDeferredSetBlockState = false;
+            boolean sawDeferredBoundsCheck = false;
+            boolean sawApplyBoundsCheck = false;
+            for (java.lang.classfile.MethodModel mm : am.methods()) {
+                if (mm.code().isEmpty()) {
+                    continue;
+                }
+                String mn = mm.methodName().stringValue();
+                boolean isDeferred = "drainDeferredChunkGenWrites".equals(mn)
+                    || "flushDeferredChunkGenWritesForChunk".equals(mn)
+                    || "applyDeferredWritesToChunk".equals(mn);
+                if (!isDeferred && !"applyServerBlockWrite".equals(mn)) {
+                    continue;
+                }
+                if ("applyDeferredWritesToChunk".equals(mn)) {
+                    sawDeferredApply = true;
+                }
+                for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                    if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                        String owner = inv.owner().asInternalName();
+                        String name = inv.name().stringValue();
+                        if (isDeferred) {
+                            check(!"setBlock".equals(name),
+                                "Mc264Adapter." + mn + " must not call " + owner + ".setBlock");
+                            if ("applyDeferredWritesToChunk".equals(mn)) {
+                                if (Mc264Hooks.CLS_LEVEL_CHUNK.equals(owner) && "setBlockState".equals(name)) {
+                                    sawDeferredSetBlockState = true;
+                                }
+                                if ("isInValidBounds".equals(name)) {
+                                    sawDeferredBoundsCheck = true;
+                                }
+                            }
+                        } else if ("isInValidBounds".equals(name)) {
+                            sawApplyBoundsCheck = true;
+                        }
+                    }
+                }
+            }
+            check(sawDeferredApply && sawDeferredSetBlockState && sawDeferredBoundsCheck,
+                "applyDeferredWritesToChunk checks isInValidBounds and writes via LevelChunk.setBlockState");
+            check(sawApplyBoundsCheck, "applyServerBlockWrite checks isInValidBounds during HOOK_CHUNK_GEN");
             testRenderpearlWorldBridgeSamplers(adapterClass.resolveSibling("RenderpearlWorldBridge.class"));
         }
         testHostWiringMatchesSchema(adapterClass);

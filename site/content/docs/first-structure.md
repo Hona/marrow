@@ -6,8 +6,8 @@ description: Load a ruined Ember Shrine from .schem or .nbt with marrow/schemati
 > [!IMPORTANT] Status
 > Targets Minecraft 26.4.1 (JDK 25, SDK v3).
 
-> [!WARNING] ChunkGen is SimHost-only on 26.4.1
-> The `schematic` and `worldgen` placement helpers run today in `blood test` and `SimHost`, and structures can be placed via commands or `WorldWrite`. Live `.ChunkGen` dispatch is not wired on the `26.4.1` host yet, so `marrow fuse` and `marrow check` warn when unwired hooks are declared.
+> [!NOTE] Live ChunkGen on 26.4.1
+> The `schematic` and `worldgen` placement helpers run in `blood test`, `SimHost`, and on the live `26.4.1` host inside `.ChunkGen` (dispatched once per newly generated chunk) or via commands and `WorldWrite`. Staged hooks such as `.ChunkDecorate` remain `SimHost`-only and trigger a non-fatal warning in `marrow fuse` and `marrow check`.
 
 **Goal:** Place a ruined **Ember Shrine** (`ember:ember_shrine`) from a `.schem` or `.nbt` file on top of terrain with a deterministic loot chest. Capture an aerial shot headlessly, then rotate the shrine 90 degrees and swap its lanterns to soul lanterns using `--seed 0x6D6172726F77`.
 
@@ -17,7 +17,7 @@ Keep the shrine loader, palette map, and loot table in `ember/shrine.blood`. Sto
 
 :::files
 - `ember/`
-  - `marrow.blood` Mod manifest (`caps: [.Assets, .Gen]`, `hooks: [.Init, .ChunkGen]`; `.ChunkGen` is `SimHost`-only on `26.4.1`)
+  - `marrow.blood` Mod manifest (`caps: [.Assets, .Gen]`, `hooks: [.Init, .ChunkGen]`)
   - `package.blood` Depends on `schematic`, `worldgen`, and `content`
   - `shrine.blood` Decodes `.schem`/`.nbt`, rotates, anchors to terrain, and rolls loot
   - `shrine_tests.blood` Tests round-trip decode, 90-degree rotation, halo overflow, and loot
@@ -158,7 +158,6 @@ Mod {
     side: .Both
     mc: ["26.4.1"]
     caps: [.Assets, .Gen]
-    // .ChunkGen currently runs in SimHost only (not yet wired on the 26.4.1 host).
     hooks: [.Init, .ChunkGen]
     deps: []
 }

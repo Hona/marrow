@@ -12868,3 +12868,174 @@ test "v312_gl_host_shadow_addr_config_validation" {
 test "v22_agent_key_mirror_allows_f1" {
     assert rt_is_mirrorable_agent_key(290u32)
 }
+
+test "chunk_gen_event_decodes_origin_and_negative_coords_unconditionally" {
+    let fb: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut fb, wire.HF_DIMENSION_ID, -1i32)
+    wire.put_i32_le(mut fb, wire.HF_PLAYER_BLOCK_POS, 160i32)
+    wire.put_i32_le(mut fb, wire.HF_PLAYER_BLOCK_POS + 4u64, 72i32)
+    wire.put_i32_le(mut fb, wire.HF_PLAYER_BLOCK_POS + 8u64, -320i32)
+
+    // Chunk (0, 0) packs to 0 and must not fall back to HF_PLAYER_BLOCK_POS.
+    wire.put_u64_le(mut fb, wire.HF_COMBAT_LOOT_POS64, rt_i32_pair_to_u64(0i32, 0i32))
+    let c0: marrow.EventContext = rt_event_from_frame(fb, wire.HOOK_CHUNK_GEN, 0u64)
+    assert c0.hook_id == 10u16
+    assert c0.dim == -1i32
+    assert c0.cx == 0i32 && c0.cz == 0i32
+    assert c0.x == 0i32 && c0.y == 0i32 && c0.z == 0i32
+
+    // Negative and positive chunk coordinates unpack as signed i32 low/high halves.
+    wire.put_i32_le(mut fb, wire.HF_DIMENSION_ID, 0i32)
+    wire.put_u64_le(mut fb, wire.HF_COMBAT_LOOT_POS64, rt_i32_pair_to_u64(-3i32, 7i32))
+    let c1: marrow.EventContext = rt_event_from_frame(fb, wire.HOOK_CHUNK_GEN, 0u64)
+    assert c1.dim == 0i32
+    assert c1.cx == -3i32 && c1.cz == 7i32
+    assert c1.x == -48i32 && c1.y == 0i32 && c1.z == 112i32
+
+    // Both negative.
+    wire.put_i32_le(mut fb, wire.HF_DIMENSION_ID, 1i32)
+    wire.put_u64_le(mut fb, wire.HF_COMBAT_LOOT_POS64, rt_i32_pair_to_u64(-1i32, -2i32))
+    let c2: marrow.EventContext = rt_event_from_frame(fb, wire.HOOK_CHUNK_GEN, 0u64)
+    assert c2.dim == 1i32
+    assert c2.cx == -1i32 && c2.cz == -2i32
+    assert c2.x == -16i32 && c2.y == 0i32 && c2.z == -32i32
+
+    // Out-of-range i32 chunk coordinates do not overflow x/z (matches EV_CHUNK_LOAD).
+    wire.put_u64_le(mut fb, wire.HF_COMBAT_LOOT_POS64, rt_i32_pair_to_u64(std.i32.MIN, std.i32.MAX))
+    let c3: marrow.EventContext = rt_event_from_frame(fb, wire.HOOK_CHUNK_GEN, 0u64)
+    assert c3.cx == std.i32.MIN && c3.cz == std.i32.MAX
+    assert c3.x == 0i32 && c3.y == 0i32 && c3.z == 0i32
+}
+
+test "world_seed_config_updates_core_rng_seed_and_preserves_zero" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        {
+            let dir: str = test_temp_subdir("rt-world-seed")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            std.sys.Fs.make_dir_all(dir)?
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            let out_addr: u64 = RtC.mrt_alloc_zero(16u64)
+            defer RtC.mrt_free(out_addr)
+            // No HOST_FLAG_AGENT: world seed publishing must work when agent=false.
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let bh: u64 = bridge_handle()
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            assert !rt_cfg_would_change(CFG_WORLD_SEED, "42")
+
+            // Default before publish is prim.CANONICAL_SEED.
+            assert svc_dispatch_with_handles(abi_vtable.SVC_CORE, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 8u32, 0u64, bh) == 8i32
+            assert raw_read_u64(out_addr) == prim.CANONICAL_SEED
+
+            // Invalid values are rejected without changing the seed.
+            assert test_set_cfg(0u64, CFG_WORLD_SEED, "-1") == -2i32
+            assert test_set_cfg(0u64, CFG_WORLD_SEED, "abc") == -2i32
+            assert test_set_cfg(0u64, CFG_WORLD_SEED, "18446744073709551616") == -2i32
+            assert svc_dispatch_with_handles(abi_vtable.SVC_CORE, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 8u32, 0u64, bh) == 8i32
+            assert raw_read_u64(out_addr) == prim.CANONICAL_SEED
+
+            // Full unsigned u64 (Java negative seed -1L) updates bridge immediately and survives sync_bridge_from_core.
+            assert test_set_cfg(0u64, CFG_WORLD_SEED, "18446744073709551615") == 0i32
+            assert svc_dispatch_with_handles(abi_vtable.SVC_CORE, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 8u32, 0u64, bh) == 8i32
+            assert raw_read_u64(out_addr) == std.u64.MAX
+
+            let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            assert c0.world_seed == std.u64.MAX && c0.world_seed_explicit
+            sync_bridge_from_core(mut c0, true, false, f_addr)
+            rt_slot_put<RuntimeCore>(ch, move c0)
+            assert svc_dispatch_with_handles(abi_vtable.SVC_CORE, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 8u32, 0u64, bh) == 8i32
+            assert raw_read_u64(out_addr) == std.u64.MAX
+
+            // Explicit seed 0 stays 0 (distinct from unset) even when sim.seed held a prior non-zero value.
+            assert test_set_cfg(0u64, CFG_WORLD_SEED, "0") == 0i32
+            assert svc_dispatch_with_handles(abi_vtable.SVC_CORE, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 8u32, 0u64, bh) == 8i32
+            assert raw_read_u64(out_addr) == 0u64
+
+            let c1: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            assert c1.world_seed == 0u64 && c1.world_seed_explicit
+            sync_bridge_from_core(mut c1, true, false, f_addr)
+            rt_slot_put<RuntimeCore>(ch, move c1)
+            assert svc_dispatch_with_handles(abi_vtable.SVC_CORE, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 8u32, 0u64, bh) == 8i32
+            assert raw_read_u64(out_addr) == 0u64
+
+            // Never marks any per-mod .bcfg bucket dirty.
+            let b_chk: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert !b_chk.mod_cfg.any_dirty
+            assert b_chk.mod_cfg.host_overrides.contains(CFG_WORLD_SEED)
+            rt_slot_put<HostBridge>(bh, move b_chk)
+
+            // Empty value resets to prim.CANONICAL_SEED; clearing world_dir also resets.
+            assert test_set_cfg(0u64, CFG_WORLD_SEED, "") == 0i32
+            assert svc_dispatch_with_handles(abi_vtable.SVC_CORE, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 8u32, 0u64, bh) == 8i32
+            assert raw_read_u64(out_addr) == prim.CANONICAL_SEED
+
+            assert test_set_cfg(0u64, CFG_WORLD_SEED, "987654321") == 0i32
+            assert test_set_cfg(0u64, "world_dir", "") == 0i32
+            assert svc_dispatch_with_handles(abi_vtable.SVC_CORE, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_CORE_RNG_SEED, 0u64, 0u32, out_addr, 8u32, 0u64, bh) == 8i32
+            assert raw_read_u64(out_addr) == prim.CANONICAL_SEED
+            let b_clr: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert b_clr.config.lookup(CFG_WORLD_SEED) is .None
+            rt_slot_put<HostBridge>(bh, move b_clr)
+        }
+    }
+}
+
+test "chunk_gen_drains_full_ingest_backlog_even_with_terrain_draw_active" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        {
+            let dir: str = test_temp_subdir("rt-cg-drain")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            std.sys.Fs.make_dir_all(dir)?
+
+            let cap: u64 = 131_072u64
+            let ring_addr: u64 = RtC.mrt_alloc_zero(wire.RING_HEADER_BYTES + cap)
+            defer RtC.mrt_free(ring_addr)
+            raw_write_u64(ring_addr + wire.RING_OFF_CAP, cap)
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_MAIN_CHUNK_BUF_ADDR, ring_addr)
+
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            c0.active_hooks_mask = wire.HOOK_CHUNK_GEN | wire.HOOK_VESSEL_TERRAIN_DRAW
+            c0.active_caps_mask = wire.ABI_CAP_WORLD_READ | wire.ABI_CAP_GEN
+            write_active_masks(f_addr, c0.active_hooks_mask, c0.active_caps_mask)
+            rt_slot_put<RuntimeCore>(ch, move c0)
+
+            // Push 600 uniform sections (> RT_WORLD_READ_INGEST_MAX_BATCH = 512 and > RT_TERRAIN_INGEST_MAX_BATCH = 256).
+            let i: i32 = 0i32
+            while i < 600i32 {
+                let rec: Vec<u8> = test_build_uniform_ingest_rec(0i32, i, 0i32, 0i32, (i + 1i32).to_u16(), 15u8, 0u8)
+                assert test_push_ingest_rec(ring_addr, rec.view_of())
+                i += 1i32
+            }
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_POS64, rt_i32_pair_to_u64(599i32, 0i32))
+            let _of: u32 = rt_dispatch(f_addr, wire.HOOK_CHUNK_GEN)
+
+            // Ring must be completely drained so the trailing newly generated chunk (599, 0) is visible.
+            let (still_has, _rc, _rh, _rt): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, 1u32)
+            assert !still_has
+            let c1: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            assert world_mirror.get_block(c1.world_mirror.chunks, 0i32, 0i32, 0i32, 0i32) == 1u32
+            assert world_mirror.get_block(c1.world_mirror.chunks, 0i32, 512i32 * 16i32, 0i32, 0i32) == 513u32
+            assert world_mirror.get_block(c1.world_mirror.chunks, 0i32, 599i32 * 16i32, 0i32, 0i32) == 600u32
+            rt_slot_put<RuntimeCore>(ch, move c1)
+        }
+    }
+}
