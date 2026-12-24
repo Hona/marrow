@@ -144,6 +144,7 @@ jobs:
           fetch_jar dfu.jar "https://libraries.minecraft.net/com/mojang/datafixerupper/11.0.22/datafixerupper-11.0.22.jar" "3c61a2e1ccacac02467cf86fbba804af62588b6b"
           fetch_jar netty-buffer.jar "https://libraries.minecraft.net/io/netty/netty-buffer/4.2.19.Final/netty-buffer-4.2.19.Final.jar" "c00e1256ce4f9c4ed44947bd8596be01d58141db"
           fetch_jar netty-common.jar "https://libraries.minecraft.net/io/netty/netty-common/4.2.19.Final/netty-common-4.2.19.Final.jar" "aae16e793dd13a63fc9a9935ff11fa19d0de7885"
+          fetch_jar netty-transport.jar "https://libraries.minecraft.net/io/netty/netty-transport/4.2.19.Final/netty-transport-4.2.19.Final.jar" "52c2306d4b71cfbfc8a6ab9de1d083d2978c3b83"
           fetch_jar fastutil.jar "https://libraries.minecraft.net/it/unimi/dsi/fastutil/8.5.19/fastutil-8.5.19.jar" "34847c23d75288da05c8027eb4475dfffdef1600"
           fetch_jar joml.jar "https://libraries.minecraft.net/org/joml/joml/1.10.9/joml-1.10.9.jar" "438e036486bad66b189bff385dd07dea4f74a146"
           fetch_jar lwjgl.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang.jar" "bf4235b75bf1925989f832cd6953d001aff8dd86"

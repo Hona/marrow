@@ -120,6 +120,16 @@ if (process.argv.includes("--self-test")) {
     if (emittedRt.sdk_schema_hash !== "0x8609CD4896C848AF" || emittedRt.releases[0].sdk_schema_hash !== "0x8609CD4896C848AF") {
       throw new Error("runtime.json sdk_schema_hash was not preserved");
     }
+    const emittedIdx = JSON.parse(readFileSync(join(out, "index.json"), "utf8"));
+    const idxMod = emittedIdx.mods.find((m: any) => m.id === "demo");
+    if (
+      !idxMod ||
+      JSON.stringify(idxMod.builds) !== JSON.stringify(["linux-x86_64"]) ||
+      idxMod.sdk_schema_hash !== "0x8609CD4896C848AF" ||
+      JSON.stringify(idxMod.sdk_schema_hashes) !== JSON.stringify(["0xCB01C6DB2DD78A1C"])
+    ) {
+      throw new Error(`index.json mod build summary mismatch: ${JSON.stringify(idxMod)}`);
+    }
     console.log("gen_registry self-test ok");
     process.exit(0);
   } finally {
@@ -160,6 +170,39 @@ function latestNonYanked(versions: any[]): string | null {
     }
   }
   return null;
+}
+
+const CLOT_PREFIX = "clot-";
+
+function versionBuildSummary(verObj: any): {
+  builds: string[];
+  sdk_schema_hash: string | null;
+  sdk_schema_hashes: string[];
+} {
+  if (!verObj || !Array.isArray(verObj.layers)) {
+    return { builds: [], sdk_schema_hash: null, sdk_schema_hashes: [] };
+  }
+  const targets = new Set<string>();
+  const hashes = new Set<string>();
+  const verHash = typeof verObj.sdk_schema_hash === "string" && verObj.sdk_schema_hash.length > 0
+    ? verObj.sdk_schema_hash
+    : null;
+  for (const layer of verObj.layers) {
+    if (typeof layer?.kind === "string" && layer.kind.startsWith(CLOT_PREFIX)) {
+      const target = layer.kind.slice(CLOT_PREFIX.length);
+      if (target.length > 0) targets.add(target);
+      const eff = typeof layer.sdk_schema_hash === "string" && layer.sdk_schema_hash.length > 0
+        ? layer.sdk_schema_hash
+        : verHash;
+      if (eff) hashes.add(eff);
+    }
+  }
+  const sortedHashes = [...hashes].sort();
+  return {
+    builds: [...targets].sort(),
+    sdk_schema_hash: verHash ?? sortedHashes[0] ?? null,
+    sdk_schema_hashes: sortedHashes,
+  };
 }
 
 const useExternal = Boolean(REGISTRY_DIR && existsSync(join(REGISTRY_DIR, "mods")));
@@ -390,22 +433,52 @@ function parseChangelog(changelogPath: string): ChangelogEntry[] {
 
 const changelogEntries = parseChangelog(resolve(SITE_DIR, "..", "CHANGELOG.md"));
 
+const modById = new Map<string, any>(mods.map((m) => [m.id, m]));
+
+function packBuilds(latestObj: any): string[] {
+  const refs = Array.isArray(latestObj?.mods) ? latestObj.mods : [];
+  if (refs.length === 0) return [];
+  let common: Set<string> | null = null;
+  for (const ref of refs) {
+    const mod = modById.get(ref?.id);
+    const verObj = (mod?.versions ?? []).find((v: any) => v?.version === ref?.version);
+    const b = new Set(versionBuildSummary(verObj).builds);
+    if (common === null) {
+      common = b;
+    } else {
+      for (const t of [...common]) {
+        if (!b.has(t)) common.delete(t);
+      }
+    }
+    if (common.size === 0) return [];
+  }
+  return common ? [...common].sort() : [];
+}
+
 const index = {
   schema: 1,
   mc: runtime.mc ?? CATALOG_MC_VERSION,
-  mods: mods.map((m) => ({
-    id: m.id,
-    name: m.name,
-    summary: m.summary,
-    category: m.category,
-    author: m.author,
-    official: Boolean(m.official),
-    side: m.side,
-    license: m.license,
-    cover: m.cover ?? null,
-    needs_pc_access: Boolean(m.needs_pc_access),
-    latest: latestNonYanked(m.versions),
-  })),
+  mods: mods.map((m) => {
+    const latestVer = latestNonYanked(m.versions);
+    const latestObj = (m.versions ?? []).find((v: any) => v.version === latestVer);
+    const summary = versionBuildSummary(latestObj);
+    return {
+      id: m.id,
+      name: m.name,
+      summary: m.summary,
+      category: m.category,
+      author: m.author,
+      official: Boolean(m.official),
+      side: m.side,
+      license: m.license,
+      cover: m.cover ?? null,
+      needs_pc_access: Boolean(m.needs_pc_access),
+      latest: latestVer,
+      builds: summary.builds,
+      sdk_schema_hash: summary.sdk_schema_hash,
+      sdk_schema_hashes: summary.sdk_schema_hashes,
+    };
+  }),
   packs: packs.map((p) => {
     const latestVer = latestNonYanked(p.versions);
     const latestObj = (p.versions ?? []).find((v: any) => v.version === latestVer);
@@ -420,6 +493,7 @@ const index = {
       recommended_shader: p.recommended_shader ?? null,
       latest: latestVer,
       mod_count: Array.isArray(latestObj?.mods) ? latestObj.mods.length : 0,
+      builds: packBuilds(latestObj),
     };
   }),
   shaders: shaders.map((s) => ({
