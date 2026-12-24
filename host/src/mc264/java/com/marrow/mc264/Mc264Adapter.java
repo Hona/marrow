@@ -339,8 +339,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final byte[] chunkSkyScratch = new byte[ChunkIngestBridge.LIGHT_ARRAY_BYTES];
     private final int[] chunkBiomesScratch = new int[ChunkIngestBridge.BIOME_COUNT];
     private volatile ClientLevel lastClientLevel;
+    private static final long CHUNK_MIRROR_WARN_COLUMN_INTERVAL = 64L;
     private volatile boolean warnedChunkStateOverflow;
     private volatile boolean warnedChunkQueueOverflow;
+    private volatile long lastWarnedMirrorBudgetEvents;
 
     public Mc264Adapter(HostCoreRuntime runtime) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
@@ -3944,6 +3946,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.desiredModHoldMask = 0;
         ad.syncTextInput(mc, false);
         ad.chunkIngestQueue.reset();
+        ad.lastWarnedMirrorBudgetEvents = 0L;
         ad.lastClientLevel = null;
         ad.audio.shutdown();
         ad.worldBridge.close();
@@ -4118,6 +4121,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.server = srv;
         ad.chunkIngestQueue.reset();
+        ad.lastWarnedMirrorBudgetEvents = 0L;
         ad.runtime.onBeforeWorldLoad();
     }
 
@@ -4362,8 +4366,26 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         chunkIngestQueue.drainUnloadsOnly(ring, ChunkIngestQueue.DEFAULT_MAX_UNLOADS_PER_DRAIN);
     }
 
+    private void warnIfChunkMirrorBudgetHit() {
+        long evicted = chunkIngestQueue.evictedColumns();
+        long deferred = chunkIngestQueue.deferredEvents();
+        long total = evicted + deferred;
+        long prev = this.lastWarnedMirrorBudgetEvents;
+        if (total > 0L && (prev == 0L || total - prev >= CHUNK_MIRROR_WARN_COLUMN_INTERVAL)) {
+            this.lastWarnedMirrorBudgetEvents = total;
+            String msg = "Chunk mirror reached its "
+                + ChunkIngestQueue.DEFAULT_MAX_MIRROR_SECTIONS
+                + "-section budget (resident=" + chunkIngestQueue.emittedSectionCount()
+                + ", evictedColumns=" + evicted
+                + ", deferredColumns=" + chunkIngestQueue.deferredColumnCount()
+                + "); farthest columns are held and re-sent when room opens or a player returns";
+            runtime.diagnostics().warn("CHUNK_MIRROR_FULL", msg);
+            System.err.println("[Marrow] WARN: CHUNK_MIRROR_FULL: " + msg);
+        }
+    }
+
     private void drainServerChunkIngest(MinecraftServer srv) {
-        if (srv == null || chunkIngestQueue.isIdle()) {
+        if (srv == null || (chunkIngestQueue.isIdle() && chunkIngestQueue.deferredColumnCount() == 0)) {
             return;
         }
         if (runtime.activeHooksMask() == 0L) {
@@ -4374,10 +4396,25 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ring == null) {
             return;
         }
+        List<ChunkIngestQueue.Anchor> anchors = List.of();
+        if (chunkIngestQueue.needsAnchors()) {
+            List<ServerPlayer> players = srv.getPlayerList().getPlayers();
+            if (!players.isEmpty()) {
+                java.util.ArrayList<ChunkIngestQueue.Anchor> list = new java.util.ArrayList<>(players.size());
+                for (ServerPlayer p : players) {
+                    if (p != null && p.level() != null) {
+                        BlockPos bp = p.blockPosition();
+                        list.add(new ChunkIngestQueue.Anchor(dimensionId(p.level()), bp.getX() >> 4, bp.getZ() >> 4));
+                    }
+                }
+                anchors = list;
+            }
+        }
         chunkIngestQueue.drain(
             ring,
             ChunkIngestQueue.DEFAULT_MAX_UNLOADS_PER_DRAIN,
             ChunkIngestQueue.DEFAULT_MAX_SECTIONS_PER_DRAIN,
+            anchors,
             (r, dim, sx, sy, sz, gen, playerEdit) -> {
                 ServerLevel level = levelForDim(dim);
                 if (level == null) {
@@ -4386,10 +4423,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 return writeLevelSection(r, level, dim, sx, sy, sz, gen, playerEdit);
             }
         );
+        warnIfChunkMirrorBudgetHit();
     }
 
     private void drainClientChunkIngest(ClientLevel level) {
-        if (level == null || chunkIngestQueue.isIdle()) {
+        if (level == null || (chunkIngestQueue.isIdle() && chunkIngestQueue.deferredColumnCount() == 0)) {
             return;
         }
         if (runtime.activeHooksMask() == 0L) {
@@ -4401,10 +4439,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         int activeDim = dimensionId(level);
+        List<ChunkIngestQueue.Anchor> anchors = List.of();
+        Minecraft mc = this.client;
+        if (chunkIngestQueue.needsAnchors() && mc != null && mc.player != null) {
+            BlockPos bp = mc.player.blockPosition();
+            anchors = List.of(new ChunkIngestQueue.Anchor(activeDim, bp.getX() >> 4, bp.getZ() >> 4));
+        }
         chunkIngestQueue.drain(
             ring,
             ChunkIngestQueue.DEFAULT_MAX_UNLOADS_PER_DRAIN,
             ChunkIngestQueue.DEFAULT_MAX_SECTIONS_PER_DRAIN,
+            anchors,
             (r, dim, sx, sy, sz, gen, playerEdit) -> {
                 if (dim != activeDim) {
                     return ChunkIngestQueue.WriteOutcome.SKIP;
@@ -4412,6 +4457,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 return writeLevelSection(r, level, dim, sx, sy, sz, gen, playerEdit);
             }
         );
+        warnIfChunkMirrorBudgetHit();
     }
 
     private ChunkIngestQueue.WriteOutcome writeLevelSection(

@@ -1,13 +1,17 @@
 namespace world_mirror
 
 // Dimension-aware `(dim, sx, sy, sz)` open-addressed chunk-section mirror with
-// flat Structure-of-Arrays (SoA) storage up to `MAX_SECTIONS = 16,384` sections
+// flat Structure-of-Arrays (SoA) storage up to `MAX_SECTIONS = 131,072` sections
 // and tombstone-free backward-shift deletion on unload.
 //
-// Each `MirroredSection` stores:
-// - `4,096` `u32` block-state IDs indexed by `chunk.section_idx(lx, ly, lz)`
-// - `2,048` packed `u8` nibble block-light bytes (low nibble even, high odd)
-// - `2,048` packed `u8` nibble sky-light bytes (low nibble even, high odd)
+// Each loaded section stores:
+// - Block states in one of four compact tiers indexed by `chunk.section_idx(lx, ly, lz)`:
+//   - Uniform (1 distinct state): 1 `u32` scalar, 0 block-page bytes
+//   - 4-bit palette (`<= 16` distinct states): `2,048` packed nibble bytes + `16` `u32` palette
+//   - 8-bit palette (`<= 256` distinct states): `4,096` `u8` index bytes + `256` `u32` palette
+//   - Dense (`> 256` distinct states): `4,096` `u32` block-state IDs
+// - `2,048` packed `u8` nibble block-light bytes (or 1 uniform byte)
+// - `2,048` packed `u8` nibble sky-light bytes (or 1 uniform byte)
 // - `64` `u32` biome IDs (`4x4x4` quart cells in YZX order)
 // - `64` `u64` opaque bitset words (`4,096` bits matching `chunk.section_idx`)
 // - `generation: u32` (monotonic non-zero revision counter)
@@ -28,8 +32,25 @@ pub const SECTION_BIOME_COUNT: u64 = 64u64
 /// Number of `u64` words in one section's packed opaque bitset (`64`).
 pub const SECTION_OPAQUE_WORDS: u64 = chunk.SNAPSHOT_OPAQUE_WORDS
 
-/// Hard upper bound on resident sections inside a `ChunkMirror` (`16,384`).
-pub const MAX_SECTIONS: u64 = 16384u64
+/// Hard upper bound on resident sections inside a `ChunkMirror` (`131,072`).
+///
+/// Covers full vanilla render distance 32 (`65 * 65 * 24 = 101,400` Overworld
+/// sections) with headroom for server border chunks and multi-dimension overlap.
+pub const MAX_SECTIONS: u64 = 131072u64
+
+/// Maximum distinct block-state entries in one 4-bit paletted section page (`16`).
+pub const SECTION_PAL4_CAP: u64 = 16u64
+
+/// Byte count of one packed 4-bit paletted index array (`4,096 / 2 = 2,048`).
+pub const SECTION_PAL4_BYTES: u64 = 2048u64
+
+/// Maximum distinct block-state entries in one 8-bit paletted section page (`256`).
+pub const SECTION_PAL8_CAP: u64 = 256u64
+
+priv const STATE_KIND_UNIFORM: u8 = 0u8
+priv const STATE_KIND_PAL4: u8 = 1u8
+priv const STATE_KIND_PAL8: u8 = 2u8
+priv const STATE_KIND_DENSE: u8 = 3u8
 
 /// Default initial section pool capacity used by `ChunkMirror.new()` (`64`).
 pub const DEFAULT_SECTION_CAP: u64 = 64u64
@@ -175,21 +196,72 @@ priv fn empty_section_index_slot() -> SectionIndexSlot {
 
 priv const WM_SPARE_PAGES: u64 = 16u64
 
+/// Snapshot of `ChunkMirror` block-state tier counts and backing-buffer byte usage.
+@derive(Copy, Eq)
+pub struct ChunkStorageStats {
+    /// Number of loaded sections stored as a single uniform scalar (0 block-page bytes).
+    pub uniform_sections: u64
+    /// Number of loaded sections stored in 4-bit palette pages (`2,113` B payload each).
+    pub pal4_sections: u64
+    /// Number of loaded sections stored in 8-bit palette pages (`5,122` B payload each).
+    pub pal8_sections: u64
+    /// Number of loaded sections stored in dense `u32` pages (`16,384` B payload each).
+    pub dense_sections: u64
+    /// Block-state page bytes occupied by currently live non-uniform sections.
+    pub state_bytes_used: u64
+    /// Block-state page bytes currently allocated across all three pools (including spares and free lists).
+    pub state_bytes_allocated: u64
+    /// Total backing-buffer bytes currently allocated by `ChunkMirror` (excluding `Vec` struct headers).
+    pub total_bytes_allocated: u64
+}
+
 /// Dimension-aware open-addressed chunk-section mirror backed by flat SoA storage.
 ///
 /// The compact index table maps `(dim, sx, sy, sz) -> pool_slot` using linear
 /// probing and tombstone-free backward-shift deletion, so unloading shifts only
-/// 24-byte index records rather than 21 KiB section payloads.
-/// Uniform block-state and light planes store a single scalar per slot and consume zero dense pages.
+/// 24-byte index records rather than section payloads.
+/// Uniform block-state and light planes store a single scalar per slot and consume zero pages.
+/// Non-uniform block-state planes use 4-bit (`<= 16` states), 8-bit (`<= 256` states), or dense
+/// `u32` (`> 256` states) pooled pages.
 pub struct ChunkMirror {
     /// Open-addressed index table (`len` is always a power of two, `>= 2 * slot_cap`).
     priv table: Vec<SectionIndexSlot>
     /// Bitmask `table.len() - 1`.
     priv table_mask: u64
-    /// Per-slot dense page index into `states`, or `WM_NONE_U32` when uniform.
+    /// Per-slot block-state encoding tier (`STATE_KIND_*`).
+    priv state_kind: Vec<u8>
+    /// Per-slot page index into the pool selected by `state_kind`, or `WM_NONE_U32` when uniform.
     priv state_page: Vec<u32>
-    /// Per-slot uniform block-state ID when `state_page[slot] == WM_NONE_U32`.
+    /// Per-slot uniform block-state ID when `state_kind[slot] == STATE_KIND_UNIFORM`.
     priv uniform_state: Vec<u32>
+    /// Pooled 4-bit packed palette indices (`len == p4_page_cap * 2,048`).
+    priv p4_data: Vec<u8>
+    /// Pooled 4-bit palette tables (`len == p4_page_cap * 16`).
+    priv p4_pal: Vec<u32>
+    /// Active palette entry count per 4-bit page (`len == p4_page_cap`, values `0..=16`).
+    priv p4_len: Vec<u8>
+    /// Free-list stack of recycled 4-bit page indices (`len == p4_page_cap`).
+    priv free_p4_pages: Vec<u32>
+    /// Number of valid recycled indices in `free_p4_pages[0..free_p4_len]`.
+    priv free_p4_len: u64
+    /// Bump watermark of never-yet-used 4-bit pages (`0..=p4_page_cap`).
+    priv p4_page_alloc: u64
+    /// Currently allocated 4-bit page capacity.
+    priv p4_page_cap: u64
+    /// Pooled 8-bit palette indices (`len == p8_page_cap * 4,096`).
+    priv p8_data: Vec<u8>
+    /// Pooled 8-bit palette tables (`len == p8_page_cap * 256`).
+    priv p8_pal: Vec<u32>
+    /// Active palette entry count per 8-bit page (`len == p8_page_cap`, values `0..=256`).
+    priv p8_len: Vec<u16>
+    /// Free-list stack of recycled 8-bit page indices (`len == p8_page_cap`).
+    priv free_p8_pages: Vec<u32>
+    /// Number of valid recycled indices in `free_p8_pages[0..free_p8_len]`.
+    priv free_p8_len: u64
+    /// Bump watermark of never-yet-used 8-bit pages (`0..=p8_page_cap`).
+    priv p8_page_alloc: u64
+    /// Currently allocated 8-bit page capacity.
+    priv p8_page_cap: u64
     /// Pooled dense block-state IDs (`len == state_page_cap * 4,096`).
     priv states: Vec<u32>
     /// Free-list stack of recycled `states` page indices (`len == state_page_cap`).
@@ -250,6 +322,10 @@ pub struct ChunkMirror {
     priv count: u64
     /// Monotonic global revision counter (never `0` once incremented).
     priv next_gen: u32
+    /// Cumulative sections evicted via `evict_farthest_for` since creation or `clear_all_chunks`.
+    priv evicted_count: u64
+    /// Cumulative incoming sections recorded as dropped via `record_section_dropped` since creation or `clear_all_chunks`.
+    priv dropped_count: u64
     /// Optional 1-bit-per-state fluid classification bitset (lazily grown on `set_state_fluid`).
     priv fluid_bits: Vec<u64>
 }
@@ -260,8 +336,23 @@ priv fn chunk_mirror_alloc(initial_cap: u64, initial_pages: u64, max_cap: u64) -
     ChunkMirror {
         table: Vec.filled<SectionIndexSlot>(table_cap, empty_section_index_slot()),
         table_mask: table_cap - 1u64,
+        state_kind: Vec.filled<u8>(initial_cap, STATE_KIND_UNIFORM),
         state_page: Vec.filled<u32>(initial_cap, WM_NONE_U32),
         uniform_state: Vec.filled<u32>(initial_cap, 0u32),
+        p4_data: Vec.filled<u8>(p_cap * SECTION_PAL4_BYTES, 0u8),
+        p4_pal: Vec.filled<u32>(p_cap * SECTION_PAL4_CAP, 0u32),
+        p4_len: Vec.filled<u8>(p_cap, 0u8),
+        free_p4_pages: Vec.filled<u32>(p_cap, 0u32),
+        free_p4_len: 0u64,
+        p4_page_alloc: 0u64,
+        p4_page_cap: p_cap,
+        p8_data: Vec.filled<u8>(p_cap * SECTION_VOL, 0u8),
+        p8_pal: Vec.filled<u32>(p_cap * SECTION_PAL8_CAP, 0u32),
+        p8_len: Vec.filled<u16>(p_cap, 0u16),
+        free_p8_pages: Vec.filled<u32>(p_cap, 0u32),
+        free_p8_len: 0u64,
+        p8_page_alloc: 0u64,
+        p8_page_cap: p_cap,
         states: Vec.filled<u32>(p_cap * SECTION_VOL, 0u32),
         free_state_pages: Vec.filled<u32>(p_cap, 0u32),
         free_state_len: 0u64,
@@ -292,12 +383,14 @@ priv fn chunk_mirror_alloc(initial_cap: u64, initial_pages: u64, max_cap: u64) -
         max_sections: max_cap,
         count: 0u64,
         next_gen: 0u32,
+        evicted_count: 0u64,
+        dropped_count: 0u64,
         fluid_bits: Vec.new<u64>(),
     }
 }
 
 /// Creates a `ChunkMirror` pre-allocated for `DEFAULT_SECTION_CAP` (`64`) section slots
-/// that grows slot headers and non-uniform dense pages lazily up to `MAX_SECTIONS` (`16,384`).
+/// that grows slot headers and non-uniform paletted/dense pages lazily up to `MAX_SECTIONS` (`131,072`).
 pub fn ChunkMirror.new() -> ChunkMirror {
     chunk_mirror_alloc(DEFAULT_SECTION_CAP, WM_SPARE_PAGES, MAX_SECTIONS)
 }
@@ -326,6 +419,64 @@ pub fn section_capacity(cm: ChunkMirror) -> u64 {
 @budget(max_heap_allocs: 0)
 pub fn section_max_capacity(cm: ChunkMirror) -> u64 {
     cm.max_sections
+}
+
+/// Returns the cumulative number of sections evicted via `evict_farthest_for`
+/// since `cm` was created or last cleared by `clear_all_chunks`.
+@budget(max_heap_allocs: 0)
+pub fn section_evicted_count(cm: ChunkMirror) -> u64 {
+    cm.evicted_count
+}
+
+/// Returns the cumulative number of incoming sections recorded via `record_section_dropped`
+/// since `cm` was created or last cleared by `clear_all_chunks`.
+@budget(max_heap_allocs: 0)
+pub fn section_dropped_count(cm: ChunkMirror) -> u64 {
+    cm.dropped_count
+}
+
+/// Increments the dropped-section counter on `cm` (saturating at `u64.MAX`).
+@budget(max_heap_allocs: 0)
+pub fn record_section_dropped(mut cm: ChunkMirror) {
+    if cm.dropped_count < std.u64.MAX {
+        cm.dropped_count += 1u64
+    }
+}
+
+/// Returns live block-state tier counts and backing-buffer byte totals for `cm`.
+@budget(max_heap_allocs: 0)
+pub fn chunk_storage_stats(cm: ChunkMirror) -> ChunkStorageStats {
+    let p4_live: u64 = cm.p4_page_alloc - cm.free_p4_len
+    let p8_live: u64 = cm.p8_page_alloc - cm.free_p8_len
+    let dense_live: u64 = cm.state_page_alloc - cm.free_state_len
+    let non_uni: u64 = p4_live + p8_live + dense_live
+    let uni_live: u64 = if cm.count >= non_uni { cm.count - non_uni } else { 0u64 }
+    let p4_payload: u64 = SECTION_PAL4_BYTES + SECTION_PAL4_CAP * 4u64 + 1u64
+    let p8_payload: u64 = SECTION_VOL + SECTION_PAL8_CAP * 4u64 + 2u64
+    let dense_payload: u64 = SECTION_VOL * 4u64
+    let state_used: u64 = p4_live * p4_payload + p8_live * p8_payload + dense_live * dense_payload
+    let state_alloc: u64 = cm.p4_page_cap * (p4_payload + 4u64)
+        + cm.p8_page_cap * (p8_payload + 4u64)
+        + cm.state_page_cap * (dense_payload + 4u64)
+    let light_alloc: u64 = (cm.bl_page_cap + cm.sl_page_cap) * (SECTION_LIGHT_BYTES + 4u64)
+    let slot_bytes: u64 = 1u64 + 4u64 + 4u64 + 4u64 + 1u64 + 4u64 + 1u64
+        + SECTION_BIOME_COUNT * 4u64
+        + SECTION_OPAQUE_WORDS * 8u64
+        + 4u64 + 2u64 + 4u64
+    let total_alloc: u64 = cm.table.len() * 24u64
+        + cm.slot_cap * slot_bytes
+        + state_alloc
+        + light_alloc
+        + cm.fluid_bits.len() * 8u64
+    ChunkStorageStats {
+        uniform_sections: uni_live,
+        pal4_sections: p4_live,
+        pal8_sections: p8_live,
+        dense_sections: dense_live,
+        state_bytes_used: state_used,
+        state_bytes_allocated: state_alloc,
+        total_bytes_allocated: total_alloc,
+    }
 }
 
 /// Returns the number of index-table slots to scan with `section_key_at`.
@@ -403,6 +554,42 @@ priv fn wm_next_page_cap(cur: u64, need: u64, max_cap: u64) -> u64 {
     if target > max_cap { max_cap } else { target }
 }
 
+priv fn chunk_ensure_p4_pages(mut cm: ChunkMirror, min_spare: u64) {
+    let spare: u64 = cm.free_p4_len + (cm.p4_page_cap - cm.p4_page_alloc)
+    if spare >= min_spare || cm.p4_page_cap >= cm.max_sections {
+        return
+    }
+    let need: u64 = cm.p4_page_cap + (min_spare - spare)
+    let new_cap: u64 = wm_next_page_cap(cm.p4_page_cap, need, cm.max_sections)
+    let add: u64 = new_cap - cm.p4_page_cap
+    if add == 0u64 {
+        return
+    }
+    extend_u8(mut cm.p4_data, add * SECTION_PAL4_BYTES, 0u8)
+    extend_u32(mut cm.p4_pal, add * SECTION_PAL4_CAP, 0u32)
+    extend_u8(mut cm.p4_len, add, 0u8)
+    extend_u32(mut cm.free_p4_pages, add, 0u32)
+    cm.p4_page_cap = new_cap
+}
+
+priv fn chunk_ensure_p8_pages(mut cm: ChunkMirror, min_spare: u64) {
+    let spare: u64 = cm.free_p8_len + (cm.p8_page_cap - cm.p8_page_alloc)
+    if spare >= min_spare || cm.p8_page_cap >= cm.max_sections {
+        return
+    }
+    let need: u64 = cm.p8_page_cap + (min_spare - spare)
+    let new_cap: u64 = wm_next_page_cap(cm.p8_page_cap, need, cm.max_sections)
+    let add: u64 = new_cap - cm.p8_page_cap
+    if add == 0u64 {
+        return
+    }
+    extend_u8(mut cm.p8_data, add * SECTION_VOL, 0u8)
+    extend_u32(mut cm.p8_pal, add * SECTION_PAL8_CAP, 0u32)
+    extend_u16(mut cm.p8_len, add, 0u16)
+    extend_u32(mut cm.free_p8_pages, add, 0u32)
+    cm.p8_page_cap = new_cap
+}
+
 priv fn chunk_ensure_state_pages(mut cm: ChunkMirror, min_spare: u64) {
     let spare: u64 = cm.free_state_len + (cm.state_page_cap - cm.state_page_alloc)
     if spare >= min_spare || cm.state_page_cap >= cm.max_sections {
@@ -451,12 +638,43 @@ priv fn chunk_ensure_sl_pages(mut cm: ChunkMirror, min_spare: u64) {
     cm.sl_page_cap = new_cap
 }
 
-/// Ensures at least `min_spare` free dense state and light pages are ready (capped at `max_sections`)
-/// so subsequent `@budget(max_heap_allocs: 0)` `set_block` and light writes can promote uniform sections.
+/// Ensures at least `min_spare` free 4-bit, 8-bit, dense state, and light pages are ready
+/// (capped at `max_sections`) so subsequent `@budget(max_heap_allocs: 0)` `set_block` and
+/// light writes can promote uniform and paletted sections without allocating.
 pub fn ensure_spare_pages(mut cm: ChunkMirror, min_spare: u64) {
+    chunk_ensure_p4_pages(mut cm, min_spare)
+    chunk_ensure_p8_pages(mut cm, min_spare)
     chunk_ensure_state_pages(mut cm, min_spare)
     chunk_ensure_bl_pages(mut cm, min_spare)
     chunk_ensure_sl_pages(mut cm, min_spare)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chunk_try_pop_p4_page(mut cm: ChunkMirror) -> u32 {
+    if cm.free_p4_len > 0u64 {
+        cm.free_p4_len -= 1u64
+        return cm.free_p4_pages[cm.free_p4_len]
+    }
+    if cm.p4_page_alloc < cm.p4_page_cap {
+        let p: u32 = cm.p4_page_alloc.to_u32()
+        cm.p4_page_alloc += 1u64
+        return p
+    }
+    WM_NONE_U32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chunk_try_pop_p8_page(mut cm: ChunkMirror) -> u32 {
+    if cm.free_p8_len > 0u64 {
+        cm.free_p8_len -= 1u64
+        return cm.free_p8_pages[cm.free_p8_len]
+    }
+    if cm.p8_page_alloc < cm.p8_page_cap {
+        let p: u32 = cm.p8_page_alloc.to_u32()
+        cm.p8_page_alloc += 1u64
+        return p
+    }
+    WM_NONE_U32
 }
 
 @budget(max_heap_allocs: 0)
@@ -503,12 +721,345 @@ priv fn chunk_try_pop_sl_page(mut cm: ChunkMirror) -> u32 {
 
 @budget(max_heap_allocs: 0)
 priv fn chunk_release_state_page(mut cm: ChunkMirror, slot_u: u64) {
+    let kind: u8 = cm.state_kind[slot_u]
     let p: u32 = cm.state_page[slot_u]
     if p != WM_NONE_U32 {
-        cm.free_state_pages[cm.free_state_len] = p
-        cm.free_state_len += 1u64
+        if kind == STATE_KIND_PAL4 {
+            cm.p4_len[p.to_u64()] = 0u8
+            cm.free_p4_pages[cm.free_p4_len] = p
+            cm.free_p4_len += 1u64
+        } else if kind == STATE_KIND_PAL8 {
+            cm.p8_len[p.to_u64()] = 0u16
+            cm.free_p8_pages[cm.free_p8_len] = p
+            cm.free_p8_len += 1u64
+        } else if kind == STATE_KIND_DENSE {
+            cm.free_state_pages[cm.free_state_len] = p
+            cm.free_state_len += 1u64
+        }
         cm.state_page[slot_u] = WM_NONE_U32
     }
+    cm.state_kind[slot_u] = STATE_KIND_UNIFORM
+}
+
+priv fn chunk_acquire_p4_page(mut cm: ChunkMirror, slot_u: u64) -> u32 {
+    if cm.state_kind[slot_u] == STATE_KIND_PAL4 && cm.state_page[slot_u] != WM_NONE_U32 {
+        return cm.state_page[slot_u]
+    }
+    chunk_release_state_page(mut cm, slot_u)
+    chunk_ensure_p4_pages(mut cm, 1u64)
+    let p: u32 = chunk_try_pop_p4_page(mut cm)
+    cm.state_kind[slot_u] = STATE_KIND_PAL4
+    cm.state_page[slot_u] = p
+    p
+}
+
+priv fn chunk_acquire_p8_page(mut cm: ChunkMirror, slot_u: u64) -> u32 {
+    if cm.state_kind[slot_u] == STATE_KIND_PAL8 && cm.state_page[slot_u] != WM_NONE_U32 {
+        return cm.state_page[slot_u]
+    }
+    chunk_release_state_page(mut cm, slot_u)
+    chunk_ensure_p8_pages(mut cm, 1u64)
+    let p: u32 = chunk_try_pop_p8_page(mut cm)
+    cm.state_kind[slot_u] = STATE_KIND_PAL8
+    cm.state_page[slot_u] = p
+    p
+}
+
+priv fn chunk_acquire_dense_page(mut cm: ChunkMirror, slot_u: u64) -> u32 {
+    if cm.state_kind[slot_u] == STATE_KIND_DENSE && cm.state_page[slot_u] != WM_NONE_U32 {
+        return cm.state_page[slot_u]
+    }
+    chunk_release_state_page(mut cm, slot_u)
+    chunk_ensure_state_pages(mut cm, 1u64)
+    let p: u32 = chunk_try_pop_state_page(mut cm)
+    cm.state_kind[slot_u] = STATE_KIND_DENSE
+    cm.state_page[slot_u] = p
+    p
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wm_pal_hash(st: u32) -> u64 {
+    ((st.to_u64() * 0x9E37_79B1u64) >> 23u64) & 511u64
+}
+
+priv fn chunk_commit_paletted(mut cm: ChunkMirror, slot_u: u64, pal: [u32], pal_len: u64, indices: [u8]) {
+    if pal_len <= SECTION_PAL4_CAP {
+        let p: u32 = chunk_acquire_p4_page(mut cm, slot_u)
+        let pu: u64 = p.to_u64()
+        let p_base: u64 = pu * SECTION_PAL4_CAP
+        let pi: u64 = 0u64
+        while pi < pal_len {
+            cm.p4_pal[p_base + pi] = pal[pi]
+            pi += 1u64
+        }
+        cm.p4_len[pu] = pal_len.to_u8()
+        let d_base: u64 = pu * SECTION_PAL4_BYTES
+        let k: u64 = 0u64
+        while k < SECTION_PAL4_BYTES {
+            let lo: u8 = indices[k << 1u64] & 0x0Fu8
+            let hi: u8 = indices[(k << 1u64) + 1u64] & 0x0Fu8
+            cm.p4_data[d_base + k] = lo | (hi << 4u8)
+            k += 1u64
+        }
+        return
+    }
+    let p: u32 = chunk_acquire_p8_page(mut cm, slot_u)
+    let pu: u64 = p.to_u64()
+    let p_base: u64 = pu * SECTION_PAL8_CAP
+    let pi: u64 = 0u64
+    while pi < pal_len {
+        cm.p8_pal[p_base + pi] = pal[pi]
+        pi += 1u64
+    }
+    cm.p8_len[pu] = pal_len.to_u16()
+    let d_base: u64 = pu * SECTION_VOL
+    let i: u64 = 0u64
+    while i < SECTION_VOL {
+        cm.p8_data[d_base + i] = indices[i]
+        i += 1u64
+    }
+}
+
+priv fn chunk_store_states_non_uniform_u32(
+    mut cm: ChunkMirror,
+    slot_u: u64,
+    states: [u32],
+    derive_opaque: bool,
+) -> u16 {
+    let pal: [u32; 256] = [0u32; 256]
+    let ht: [u16; 512] = [0xFFFFu16; 512]
+    let idx_buf: [u8; 4096] = [0u8; 4096]
+    let first: u32 = states[0u64]
+    pal[0u64] = first
+    ht[wm_pal_hash(first)] = 0u16
+    let pal_len: u64 = 1u64
+    let last_st: u32 = first
+    let last_idx: u8 = 0u8
+    let overflow: bool = false
+    let non_air: u16 = 0u16
+    let o_base: u64 = slot_u * SECTION_OPAQUE_WORDS
+
+    let w: u64 = 0u64
+    while w < SECTION_OPAQUE_WORDS && !overflow {
+        let row: u64 = w << 6u64
+        let word: u64 = 0u64
+        let b: u64 = 0u64
+        while b < 64u64 {
+            let vi: u64 = row + b
+            let st: u32 = states[vi]
+            if st != 0u32 {
+                non_air += 1u16
+                if derive_opaque {
+                    word = word | (1u64 << b)
+                }
+            }
+            if st == last_st {
+                idx_buf[vi] = last_idx
+            } else {
+                let h: u64 = wm_pal_hash(st)
+                let found: u16 = 0xFFFFu16
+                while true {
+                    let slot_v: u16 = ht[h]
+                    if slot_v == 0xFFFFu16 {
+                        break
+                    }
+                    if pal[slot_v.to_u64()] == st {
+                        found = slot_v
+                        break
+                    }
+                    h = (h + 1u64) & 511u64
+                }
+                if found != 0xFFFFu16 {
+                    let fi: u8 = found.to_u8()
+                    idx_buf[vi] = fi
+                    last_st = st
+                    last_idx = fi
+                } else if pal_len < SECTION_PAL8_CAP {
+                    let ni: u8 = pal_len.to_u8()
+                    pal[pal_len] = st
+                    ht[h] = pal_len.to_u16()
+                    pal_len += 1u64
+                    idx_buf[vi] = ni
+                    last_st = st
+                    last_idx = ni
+                } else {
+                    overflow = true
+                    break
+                }
+            }
+            b += 1u64
+        }
+        if derive_opaque && !overflow {
+            cm.opaque[o_base + w] = word
+        }
+        w += 1u64
+    }
+
+    if !overflow {
+        chunk_commit_paletted(mut cm, slot_u, pal, pal_len, idx_buf)
+        return non_air
+    }
+
+    let p: u32 = chunk_acquire_dense_page(mut cm, slot_u)
+    let s_base: u64 = p.to_u64() * SECTION_VOL
+    let d_non_air: u16 = 0u16
+    if derive_opaque {
+        let dw: u64 = 0u64
+        while dw < SECTION_OPAQUE_WORDS {
+            let row: u64 = dw << 6u64
+            let word: u64 = 0u64
+            let b: u64 = 0u64
+            while b < 64u64 {
+                let st: u32 = states[row + b]
+                cm.states[s_base + row + b] = st
+                if st != 0u32 {
+                    word = word | (1u64 << b)
+                    d_non_air += 1u16
+                }
+                b += 1u64
+            }
+            cm.opaque[o_base + dw] = word
+            dw += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < SECTION_VOL {
+            let st: u32 = states[i]
+            cm.states[s_base + i] = st
+            if st != 0u32 {
+                d_non_air += 1u16
+            }
+            i += 1u64
+        }
+    }
+    d_non_air
+}
+
+priv fn chunk_store_states_non_uniform_u16(mut cm: ChunkMirror, slot_u: u64, states_u16: [u16]) -> u16 {
+    let pal: [u32; 256] = [0u32; 256]
+    let ht: [u16; 512] = [0xFFFFu16; 512]
+    let idx_buf: [u8; 4096] = [0u8; 4096]
+    let first: u32 = states_u16[0u64].to_u32()
+    pal[0u64] = first
+    ht[wm_pal_hash(first)] = 0u16
+    let pal_len: u64 = 1u64
+    let last_st: u32 = first
+    let last_idx: u8 = 0u8
+    let overflow: bool = false
+    let non_air: u16 = 0u16
+    let i: u64 = 0u64
+    while i < SECTION_VOL {
+        let st: u32 = states_u16[i].to_u32()
+        if st != 0u32 {
+            non_air += 1u16
+        }
+        if st == last_st {
+            idx_buf[i] = last_idx
+        } else {
+            let h: u64 = wm_pal_hash(st)
+            let found: u16 = 0xFFFFu16
+            while true {
+                let slot_v: u16 = ht[h]
+                if slot_v == 0xFFFFu16 {
+                    break
+                }
+                if pal[slot_v.to_u64()] == st {
+                    found = slot_v
+                    break
+                }
+                h = (h + 1u64) & 511u64
+            }
+            if found != 0xFFFFu16 {
+                let fi: u8 = found.to_u8()
+                idx_buf[i] = fi
+                last_st = st
+                last_idx = fi
+            } else if pal_len < SECTION_PAL8_CAP {
+                let ni: u8 = pal_len.to_u8()
+                pal[pal_len] = st
+                ht[h] = pal_len.to_u16()
+                pal_len += 1u64
+                idx_buf[i] = ni
+                last_st = st
+                last_idx = ni
+            } else {
+                overflow = true
+                break
+            }
+        }
+        i += 1u64
+    }
+    if !overflow {
+        chunk_commit_paletted(mut cm, slot_u, pal, pal_len, idx_buf)
+        return non_air
+    }
+    let p: u32 = chunk_acquire_dense_page(mut cm, slot_u)
+    let s_base: u64 = p.to_u64() * SECTION_VOL
+    let d_non_air: u16 = 0u16
+    let di: u64 = 0u64
+    while di < SECTION_VOL {
+        let st: u32 = states_u16[di].to_u32()
+        cm.states[s_base + di] = st
+        if st != 0u32 {
+            d_non_air += 1u16
+        }
+        di += 1u64
+    }
+    d_non_air
+}
+
+priv fn chunk_store_uniform_state(mut cm: ChunkMirror, slot_u: u64, uni_st: u32, derive_opaque: bool) -> u16 {
+    chunk_release_state_page(mut cm, slot_u)
+    cm.uniform_state[slot_u] = uni_st
+    if derive_opaque {
+        let o_base: u64 = slot_u * SECTION_OPAQUE_WORDS
+        let fill_w: u64 = if uni_st == 0u32 { 0u64 } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
+        let w: u64 = 0u64
+        while w < SECTION_OPAQUE_WORDS {
+            cm.opaque[o_base + w] = fill_w
+            w += 1u64
+        }
+    }
+    if uni_st == 0u32 { 0u16 } else { SECTION_VOL.to_u16() }
+}
+
+priv fn chunk_store_aux_and_finish(
+    mut cm: ChunkMirror,
+    slot_u: u64,
+    non_air: u16,
+    block_light: [u8],
+    sky_light: [u8],
+    biomes: [u32],
+    opaque: [u64],
+) {
+    if opaque.len() > 0u64 {
+        let o_base: u64 = slot_u * SECTION_OPAQUE_WORDS
+        let w: u64 = 0u64
+        while w < SECTION_OPAQUE_WORDS {
+            cm.opaque[o_base + w] = opaque[w]
+            w += 1u64
+        }
+    }
+    chunk_store_block_light(mut cm, slot_u, block_light)
+    chunk_store_sky_light(mut cm, slot_u, sky_light)
+    let b_base: u64 = slot_u * SECTION_BIOME_COUNT
+    if biomes.len() == 0u64 {
+        let i: u64 = 0u64
+        while i < SECTION_BIOME_COUNT {
+            cm.biomes[b_base + i] = 0u32
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < SECTION_BIOME_COUNT {
+            cm.biomes[b_base + i] = biomes[i]
+            i += 1u64
+        }
+    }
+    cm.next_gen = wm_next_gen(cm.next_gen)
+    cm.generation[slot_u] = cm.next_gen
+    cm.non_air_count[slot_u] = non_air
+    ensure_spare_pages(mut cm, WM_SPARE_PAGES)
 }
 
 @budget(max_heap_allocs: 0)
@@ -596,6 +1147,7 @@ priv fn chunk_grow(mut cm: ChunkMirror) -> bool {
     let doubled: u64 = cm.slot_cap * 2u64
     let new_cap: u64 = if doubled > cm.max_sections { cm.max_sections } else { doubled }
     let add: u64 = new_cap - cm.slot_cap
+    extend_u8(mut cm.state_kind, add, STATE_KIND_UNIFORM)
     extend_u32(mut cm.state_page, add, WM_NONE_U32)
     extend_u32(mut cm.uniform_state, add, 0u32)
     extend_u32(mut cm.bl_page, add, WM_NONE_U32)
@@ -663,13 +1215,28 @@ priv fn chunk_slot_non_air(cm: ChunkMirror, slot: u32) -> u16 {
     cm.non_air_count[slot.to_u64()]
 }
 
-priv fn chunk_read_slot_state(cm: ChunkMirror, slot: u32, lx: u32, ly: u32, lz: u32) -> u32 {
-    let su: u64 = slot.to_u64()
-    let p: u32 = cm.state_page[su]
-    if p == WM_NONE_U32 {
+@budget(max_heap_allocs: 0)
+priv fn chunk_read_slot_state_idx(cm: ChunkMirror, su: u64, vidx: u32) -> u32 {
+    let kind: u8 = cm.state_kind[su]
+    if kind == STATE_KIND_UNIFORM {
         return cm.uniform_state[su]
     }
-    cm.states[p.to_u64() * SECTION_VOL + chunk.section_idx(lx, ly, lz).to_u64()]
+    let pu: u64 = cm.state_page[su].to_u64()
+    if kind == STATE_KIND_PAL4 {
+        let b: u8 = cm.p4_data[pu * SECTION_PAL4_BYTES + (vidx >> 1u32).to_u64()]
+        let pi: u8 = if (vidx & 1u32) == 0u32 { b & 0x0Fu8 } else { (b >> 4u8) & 0x0Fu8 }
+        return cm.p4_pal[pu * SECTION_PAL4_CAP + pi.to_u64()]
+    }
+    if kind == STATE_KIND_PAL8 {
+        let pi: u8 = cm.p8_data[pu * SECTION_VOL + vidx.to_u64()]
+        return cm.p8_pal[pu * SECTION_PAL8_CAP + pi.to_u64()]
+    }
+    cm.states[pu * SECTION_VOL + vidx.to_u64()]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chunk_read_slot_state(cm: ChunkMirror, slot: u32, lx: u32, ly: u32, lz: u32) -> u32 {
+    chunk_read_slot_state_idx(cm, slot.to_u64(), chunk.section_idx(lx, ly, lz))
 }
 
 priv fn chunk_set_opaque_bit(mut cm: ChunkMirror, slot_u: u64, vidx: u32, is_opaque: bool) {
@@ -793,8 +1360,6 @@ pub fn load_section(
         return false
     }
     let slot_u: u64 = slot.to_u64()
-    let o_base: u64 = slot_u * SECTION_OPAQUE_WORDS
-    let non_air: u16 = 0u16
     let derive_opaque: bool = opaque.len() == 0u64
 
     let is_uni: bool = true
@@ -810,87 +1375,133 @@ pub fn load_section(
         }
     }
 
+    let non_air: u16 = if is_uni {
+        chunk_store_uniform_state(mut cm, slot_u, uni_st, derive_opaque)
+    } else {
+        chunk_store_states_non_uniform_u32(mut cm, slot_u, states, derive_opaque)
+    }
+    chunk_store_aux_and_finish(mut cm, slot_u, non_air, block_light, sky_light, biomes, opaque)
+    true
+}
+
+/// Loads or replaces `(dim, sx, sy, sz)` with a single uniform `state_id` across all `4,096` voxels
+/// without scanning or allocating a block-state page.
+///
+/// Optional `block_light`, `sky_light`, `biomes`, and `opaque` slices follow the same length rules
+/// as `load_section`. Returns `false` on truncated slices or when `cm` is at `max_sections`.
+pub fn load_section_uniform(
+    mut cm: ChunkMirror,
+    dim: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    state_id: u32,
+    block_light: [u8],
+    sky_light: [u8],
+    biomes: [u32],
+    opaque: [u64],
+) -> bool {
+    if !validate_opt_len(block_light.len(), SECTION_LIGHT_BYTES)
+        || !validate_opt_len(sky_light.len(), SECTION_LIGHT_BYTES)
+        || !validate_opt_len(biomes.len(), SECTION_BIOME_COUNT)
+        || !validate_opt_len(opaque.len(), SECTION_OPAQUE_WORDS)
+    {
+        return false
+    }
+    let .Some(slot) = chunk_obtain_slot(mut cm, dim, sx, sy, sz) else {
+        return false
+    }
+    let slot_u: u64 = slot.to_u64()
+    let non_air: u16 = chunk_store_uniform_state(mut cm, slot_u, state_id, opaque.len() == 0u64)
+    chunk_store_aux_and_finish(mut cm, slot_u, non_air, block_light, sky_light, biomes, opaque)
+    true
+}
+
+/// Loads or replaces `(dim, sx, sy, sz)` directly from a `1..=256` entry `palette` and `4,096`
+/// `u8` voxel `indices` without expanding to a `4,096 * u32` array or rebuilding the palette.
+///
+/// Collapses to uniform storage when every voxel resolves to the same block-state ID, uses a
+/// 4-bit page when `palette.len() <= 16`, and uses an 8-bit page otherwise. Rejects empty or
+/// oversized palettes, truncated slices, and any index `>= palette.len()` with `false` without
+/// mutating `cm`. Returns `false` when `cm` is at `max_sections`.
+pub fn load_section_paletted(
+    mut cm: ChunkMirror,
+    dim: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    palette: [u32],
+    indices: [u8],
+    block_light: [u8],
+    sky_light: [u8],
+    biomes: [u32],
+    opaque: [u64],
+) -> bool {
+    let pal_len: u64 = palette.len()
+    if pal_len == 0u64
+        || pal_len > SECTION_PAL8_CAP
+        || indices.len() < SECTION_VOL
+        || !validate_opt_len(block_light.len(), SECTION_LIGHT_BYTES)
+        || !validate_opt_len(sky_light.len(), SECTION_LIGHT_BYTES)
+        || !validate_opt_len(biomes.len(), SECTION_BIOME_COUNT)
+        || !validate_opt_len(opaque.len(), SECTION_OPAQUE_WORDS)
+    {
+        return false
+    }
+    let first_idx: u64 = indices[0u64].to_u64()
+    if first_idx >= pal_len {
+        return false
+    }
+    let first_st: u32 = palette[first_idx]
+    let is_uni: bool = true
+    let derive_opaque: bool = opaque.len() == 0u64
+    let tmp_opaque: [u64; 64] = [0u64; 64]
+    let non_air: u16 = 0u16
+    let w: u64 = 0u64
+    while w < SECTION_OPAQUE_WORDS {
+        let row: u64 = w << 6u64
+        let word: u64 = 0u64
+        let b: u64 = 0u64
+        while b < 64u64 {
+            let pi: u64 = indices[row + b].to_u64()
+            if pi >= pal_len {
+                return false
+            }
+            let st: u32 = palette[pi]
+            if st != first_st {
+                is_uni = false
+            }
+            if st != 0u32 {
+                non_air += 1u16
+                if derive_opaque {
+                    word = word | (1u64 << b)
+                }
+            }
+            b += 1u64
+        }
+        if derive_opaque {
+            tmp_opaque[w] = word
+        }
+        w += 1u64
+    }
+    let .Some(slot) = chunk_obtain_slot(mut cm, dim, sx, sy, sz) else {
+        return false
+    }
+    let slot_u: u64 = slot.to_u64()
     if is_uni {
-        chunk_release_state_page(mut cm, slot_u)
-        cm.uniform_state[slot_u] = uni_st
-        non_air = if uni_st == 0u32 { 0u16 } else { SECTION_VOL.to_u16() }
-        if derive_opaque {
-            let fill_w: u64 = if uni_st == 0u32 { 0u64 } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
-            let w: u64 = 0u64
-            while w < SECTION_OPAQUE_WORDS {
-                cm.opaque[o_base + w] = fill_w
-                w += 1u64
-            }
-        }
+        let _na: u16 = chunk_store_uniform_state(mut cm, slot_u, first_st, false)
     } else {
-        let p: u32 = cm.state_page[slot_u]
-        if p == WM_NONE_U32 {
-            chunk_ensure_state_pages(mut cm, 1u64)
-            p = chunk_try_pop_state_page(mut cm)
-            cm.state_page[slot_u] = p
-        }
-        let s_base: u64 = p.to_u64() * SECTION_VOL
-        if derive_opaque {
-            let w: u64 = 0u64
-            while w < SECTION_OPAQUE_WORDS {
-                let row: u64 = w << 6u64
-                let word: u64 = 0u64
-                let b: u64 = 0u64
-                while b < 64u64 {
-                    let st: u32 = states[row + b]
-                    cm.states[s_base + row + b] = st
-                    if st != 0u32 {
-                        word = word | (1u64 << b)
-                        non_air += 1u16
-                    }
-                    b += 1u64
-                }
-                cm.opaque[o_base + w] = word
-                w += 1u64
-            }
-        } else {
-            let i: u64 = 0u64
-            while i < SECTION_VOL {
-                let st: u32 = states[i]
-                cm.states[s_base + i] = st
-                if st != 0u32 {
-                    non_air += 1u16
-                }
-                i += 1u64
-            }
+        chunk_commit_paletted(mut cm, slot_u, palette, pal_len, indices)
+    }
+    if derive_opaque {
+        let o_base: u64 = slot_u * SECTION_OPAQUE_WORDS
+        let ow: u64 = 0u64
+        while ow < SECTION_OPAQUE_WORDS {
+            cm.opaque[o_base + ow] = tmp_opaque[ow]
+            ow += 1u64
         }
     }
-
-    if !derive_opaque {
-        let w: u64 = 0u64
-        while w < SECTION_OPAQUE_WORDS {
-            cm.opaque[o_base + w] = opaque[w]
-            w += 1u64
-        }
-    }
-
-    chunk_store_block_light(mut cm, slot_u, block_light)
-    chunk_store_sky_light(mut cm, slot_u, sky_light)
-
-    let b_base: u64 = slot_u * SECTION_BIOME_COUNT
-    if biomes.len() == 0u64 {
-        let i: u64 = 0u64
-        while i < SECTION_BIOME_COUNT {
-            cm.biomes[b_base + i] = 0u32
-            i += 1u64
-        }
-    } else {
-        let i: u64 = 0u64
-        while i < SECTION_BIOME_COUNT {
-            cm.biomes[b_base + i] = biomes[i]
-            i += 1u64
-        }
-    }
-
-    cm.next_gen = wm_next_gen(cm.next_gen)
-    cm.generation[slot_u] = cm.next_gen
-    cm.non_air_count[slot_u] = non_air
-    ensure_spare_pages(mut cm, WM_SPARE_PAGES)
+    chunk_store_aux_and_finish(mut cm, slot_u, non_air, block_light, sky_light, biomes, opaque)
     true
 }
 
@@ -947,28 +1558,10 @@ pub fn load_section_u16(
         }
         ui += 1u64
     }
-    let non_air: u16 = 0u16
-    if is_uni {
-        chunk_release_state_page(mut cm, slot_u)
-        cm.uniform_state[slot_u] = first_u16.to_u32()
-        non_air = if first_u16 == 0u16 { 0u16 } else { SECTION_VOL.to_u16() }
+    let non_air: u16 = if is_uni {
+        chunk_store_uniform_state(mut cm, slot_u, first_u16.to_u32(), false)
     } else {
-        let p: u32 = cm.state_page[slot_u]
-        if p == WM_NONE_U32 {
-            chunk_ensure_state_pages(mut cm, 1u64)
-            p = chunk_try_pop_state_page(mut cm)
-            cm.state_page[slot_u] = p
-        }
-        let s_base: u64 = p.to_u64() * SECTION_VOL
-        let i: u64 = 0u64
-        while i < SECTION_VOL {
-            let st: u32 = states_u16[i].to_u32()
-            cm.states[s_base + i] = st
-            if st != 0u32 {
-                non_air += 1u16
-            }
-            i += 1u64
-        }
+        chunk_store_states_non_uniform_u16(mut cm, slot_u, states_u16)
     }
 
     let o_base: u64 = slot_u * SECTION_OPAQUE_WORDS
@@ -1066,6 +1659,7 @@ pub fn clear_all_chunks(mut cm: ChunkMirror) {
     }
     let s: u64 = 0u64
     while s < cm.allocated {
+        cm.state_kind[s] = STATE_KIND_UNIFORM
         cm.state_page[s] = WM_NONE_U32
         cm.uniform_state[s] = 0u32
         cm.bl_page[s] = WM_NONE_U32
@@ -1076,15 +1670,156 @@ pub fn clear_all_chunks(mut cm: ChunkMirror) {
         cm.non_air_count[s] = 0u16
         s += 1u64
     }
+    let p4i: u64 = 0u64
+    while p4i < cm.p4_page_alloc {
+        cm.p4_len[p4i] = 0u8
+        p4i += 1u64
+    }
+    let p8i: u64 = 0u64
+    while p8i < cm.p8_page_alloc {
+        cm.p8_len[p8i] = 0u16
+        p8i += 1u64
+    }
     cm.count = 0u64
     cm.allocated = 0u64
     cm.free_len = 0u64
+    cm.p4_page_alloc = 0u64
+    cm.free_p4_len = 0u64
+    cm.p8_page_alloc = 0u64
+    cm.free_p8_len = 0u64
     cm.state_page_alloc = 0u64
     cm.free_state_len = 0u64
     cm.bl_page_alloc = 0u64
     cm.free_bl_len = 0u64
     cm.sl_page_alloc = 0u64
     cm.free_sl_len = 0u64
+    cm.evicted_count = 0u64
+    cm.dropped_count = 0u64
+}
+
+@derive(Copy, Eq)
+priv struct EvictScore {
+    pub no_player_dim: bool
+    pub horiz_sq: u64
+    pub vert_sq: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wm_sq_diff_sat(a: i32, b: i32) -> u64 {
+    let d: i64 = a.to_i64() - b.to_i64()
+    let ad: u64 = if d < 0i64 { (-d).to_u64() } else { d.to_u64() }
+    if ad > 0xFFFF_FFFFu64 {
+        std.u64.MAX
+    } else {
+        ad * ad
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wm_add_sat_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wm_evict_score_farther(a: EvictScore, b: EvictScore) -> bool {
+    if a.no_player_dim != b.no_player_dim {
+        return a.no_player_dim
+    }
+    if a.no_player_dim {
+        return false
+    }
+    if a.horiz_sq != b.horiz_sq {
+        return a.horiz_sq > b.horiz_sq
+    }
+    a.vert_sq > b.vert_sq
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wm_section_evict_score(dim: i32, sx: i32, sy: i32, sz: i32, anchors: [SectionKey]) -> EvictScore {
+    let best: EvictScore = EvictScore { no_player_dim: true, horiz_sq: 0u64, vert_sq: 0u64 }
+    let i: u64 = 0u64
+    let n: u64 = anchors.len()
+    while i < n {
+        let a: SectionKey = anchors[i]
+        if a.dim == dim {
+            let h: u64 = wm_add_sat_u64(wm_sq_diff_sat(sx, a.sx), wm_sq_diff_sat(sz, a.sz))
+            let v: u64 = wm_sq_diff_sat(sy, a.sy)
+            let cand: EvictScore = EvictScore { no_player_dim: false, horiz_sq: h, vert_sq: v }
+            if best.no_player_dim || wm_evict_score_farther(best, cand) {
+                best = cand
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Returns `true` when section `a` is at least as far from `anchors` as section `b`
+/// under the eviction ordering used by `evict_farthest_for` (dimensions with no anchor
+/// rank farthest, then squared horizontal section distance, then squared vertical distance).
+@budget(max_heap_allocs: 0)
+pub fn section_is_at_least_as_far(a: SectionKey, b: SectionKey, anchors: [SectionKey]) -> bool {
+    let sa: EvictScore = wm_section_evict_score(a.dim, a.sx, a.sy, a.sz, anchors)
+    let sb: EvictScore = wm_section_evict_score(b.dim, b.sx, b.sy, b.sz, anchors)
+    !wm_evict_score_farther(sb, sa)
+}
+
+/// Evicts the single loaded section farthest from all `anchors` (active player section
+/// coordinates) if and only if that section is strictly farther than `incoming`.
+///
+/// Sections in dimensions with no anchor are evicted first, then sections with the largest
+/// squared horizontal distance to their nearest same-dimension anchor, then largest squared
+/// vertical distance (keeping a player's own column intact), breaking exact ties by oldest
+/// `generation`. Returns `.None` without mutating `cm` when `cm` is empty, `anchors` is empty,
+/// or `incoming` is at least as far as every loaded section (preventing eviction thrashing).
+@budget(max_heap_allocs: 0)
+pub fn evict_farthest_for(
+    mut cm: ChunkMirror,
+    incoming: SectionKey,
+    anchors: [SectionKey],
+) -> Option<SectionKey> {
+    if cm.count == 0u64 || anchors.len() == 0u64 {
+        return .None
+    }
+    let inc_score: EvictScore = wm_section_evict_score(incoming.dim, incoming.sx, incoming.sy, incoming.sz, anchors)
+    if inc_score.no_player_dim {
+        return .None
+    }
+    let cap: u64 = cm.table.len()
+    let has_best: bool = false
+    let best_ti: u64 = 0u64
+    let best_score: EvictScore = EvictScore { no_player_dim: false, horiz_sq: 0u64, vert_sq: 0u64 }
+    let best_gen: u32 = 0u32
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cap && seen < cm.count {
+        let e: SectionIndexSlot = cm.table[i]
+        if e.occupied != 0u8 {
+            seen += 1u64
+            let sc: EvictScore = wm_section_evict_score(e.dim, e.sx, e.sy, e.sz, anchors)
+            let gen: u32 = cm.generation[e.pool_slot.to_u64()]
+            if !has_best
+                || wm_evict_score_farther(sc, best_score)
+                || (!wm_evict_score_farther(best_score, sc) && gen < best_gen)
+            {
+                has_best = true
+                best_ti = i
+                best_score = sc
+                best_gen = gen
+            }
+        }
+        i += 1u64
+    }
+    if !has_best || !wm_evict_score_farther(best_score, inc_score) {
+        return .None
+    }
+    let ve: SectionIndexSlot = cm.table[best_ti]
+    let victim: SectionKey = SectionKey { dim: ve.dim, sx: ve.sx, sy: ve.sy, sz: ve.sz }
+    chunk_remove_table_at(mut cm, best_ti)
+    if cm.evicted_count < std.u64.MAX {
+        cm.evicted_count += 1u64
+    }
+    .Some(victim)
 }
 
 /// Returns `true` when the section covering world block `(dim, x, y, z)` is loaded.
@@ -1123,6 +1858,175 @@ pub fn get_block(cm: ChunkMirror, dim: i32, x: i32, y: i32, z: i32) -> u32 {
     chunk_read_slot_state(cm, slot, coord_to_local(x), coord_to_local(y), coord_to_local(z))
 }
 
+@budget(max_heap_allocs: 0)
+priv fn chunk_p4_set_nibble(mut cm: ChunkMirror, d_base: u64, vidx: u32, idx: u8) {
+    let bi: u64 = d_base + (vidx >> 1u32).to_u64()
+    let cur: u8 = cm.p4_data[bi]
+    let nib: u8 = idx & 0x0Fu8
+    cm.p4_data[bi] = if (vidx & 1u32) == 0u32 { (cur & 0xF0u8) | nib } else { (cur & 0x0Fu8) | (nib << 4u8) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chunk_p4_idx_used_elsewhere(cm: ChunkMirror, d_base: u64, skip_vidx: u32, target: u8) -> bool {
+    let skip_b: u64 = (skip_vidx >> 1u32).to_u64()
+    let skip_odd: bool = (skip_vidx & 1u32) != 0u32
+    let k: u64 = 0u64
+    while k < SECTION_PAL4_BYTES {
+        let b: u8 = cm.p4_data[d_base + k]
+        let lo: u8 = b & 0x0Fu8
+        let hi: u8 = (b >> 4u8) & 0x0Fu8
+        if k == skip_b {
+            if skip_odd && lo == target { return true }
+            if !skip_odd && hi == target { return true }
+        } else if lo == target || hi == target {
+            return true
+        }
+        k += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chunk_p8_idx_used_elsewhere(cm: ChunkMirror, d_base: u64, skip_vidx: u32, target: u8) -> bool {
+    let skip_u: u64 = skip_vidx.to_u64()
+    let i: u64 = 0u64
+    while i < SECTION_VOL {
+        if i != skip_u && cm.p8_data[d_base + i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chunk_write_slot_state(mut cm: ChunkMirror, slot_u: u64, vidx: u32, prev: u32, state_id: u32) -> bool {
+    let kind: u8 = cm.state_kind[slot_u]
+    if kind == STATE_KIND_UNIFORM {
+        let np: u32 = chunk_try_pop_p4_page(mut cm)
+        if np == WM_NONE_U32 {
+            return false
+        }
+        let npu: u64 = np.to_u64()
+        let d_base: u64 = npu * SECTION_PAL4_BYTES
+        let k: u64 = 0u64
+        while k < SECTION_PAL4_BYTES {
+            cm.p4_data[d_base + k] = 0u8
+            k += 1u64
+        }
+        let p_base: u64 = npu * SECTION_PAL4_CAP
+        cm.p4_pal[p_base] = prev
+        cm.p4_pal[p_base + 1u64] = state_id
+        cm.p4_len[npu] = 2u8
+        chunk_p4_set_nibble(mut cm, d_base, vidx, 1u8)
+        cm.state_kind[slot_u] = STATE_KIND_PAL4
+        cm.state_page[slot_u] = np
+        return true
+    }
+    if kind == STATE_KIND_PAL4 {
+        let p: u32 = cm.state_page[slot_u]
+        let pu: u64 = p.to_u64()
+        let p_base: u64 = pu * SECTION_PAL4_CAP
+        let d_base: u64 = pu * SECTION_PAL4_BYTES
+        let plen: u64 = cm.p4_len[pu].to_u64()
+        let pi: u64 = 0u64
+        while pi < plen {
+            if cm.p4_pal[p_base + pi] == state_id {
+                chunk_p4_set_nibble(mut cm, d_base, vidx, pi.to_u8())
+                return true
+            }
+            pi += 1u64
+        }
+        if plen < SECTION_PAL4_CAP {
+            cm.p4_pal[p_base + plen] = state_id
+            cm.p4_len[pu] = (plen + 1u64).to_u8()
+            chunk_p4_set_nibble(mut cm, d_base, vidx, plen.to_u8())
+            return true
+        }
+        let cur_b: u8 = cm.p4_data[d_base + (vidx >> 1u32).to_u64()]
+        let prev_idx: u8 = if (vidx & 1u32) == 0u32 { cur_b & 0x0Fu8 } else { (cur_b >> 4u8) & 0x0Fu8 }
+        if !chunk_p4_idx_used_elsewhere(cm, d_base, vidx, prev_idx) {
+            cm.p4_pal[p_base + prev_idx.to_u64()] = state_id
+            return true
+        }
+        let np: u32 = chunk_try_pop_p8_page(mut cm)
+        if np == WM_NONE_U32 {
+            return false
+        }
+        let npu: u64 = np.to_u64()
+        let np_base: u64 = npu * SECTION_PAL8_CAP
+        let ci: u64 = 0u64
+        while ci < SECTION_PAL4_CAP {
+            cm.p8_pal[np_base + ci] = cm.p4_pal[p_base + ci]
+            ci += 1u64
+        }
+        cm.p8_pal[np_base + SECTION_PAL4_CAP] = state_id
+        cm.p8_len[npu] = (SECTION_PAL4_CAP + 1u64).to_u16()
+        let nd_base: u64 = npu * SECTION_VOL
+        let k: u64 = 0u64
+        while k < SECTION_PAL4_BYTES {
+            let b: u8 = cm.p4_data[d_base + k]
+            cm.p8_data[nd_base + (k << 1u64)] = b & 0x0Fu8
+            cm.p8_data[nd_base + (k << 1u64) + 1u64] = (b >> 4u8) & 0x0Fu8
+            k += 1u64
+        }
+        cm.p8_data[nd_base + vidx.to_u64()] = SECTION_PAL4_CAP.to_u8()
+        cm.p4_len[pu] = 0u8
+        cm.free_p4_pages[cm.free_p4_len] = p
+        cm.free_p4_len += 1u64
+        cm.state_kind[slot_u] = STATE_KIND_PAL8
+        cm.state_page[slot_u] = np
+        return true
+    }
+    if kind == STATE_KIND_PAL8 {
+        let p: u32 = cm.state_page[slot_u]
+        let pu: u64 = p.to_u64()
+        let p_base: u64 = pu * SECTION_PAL8_CAP
+        let d_base: u64 = pu * SECTION_VOL
+        let plen: u64 = cm.p8_len[pu].to_u64()
+        let pi: u64 = 0u64
+        while pi < plen {
+            if cm.p8_pal[p_base + pi] == state_id {
+                cm.p8_data[d_base + vidx.to_u64()] = pi.to_u8()
+                return true
+            }
+            pi += 1u64
+        }
+        if plen < SECTION_PAL8_CAP {
+            cm.p8_pal[p_base + plen] = state_id
+            cm.p8_len[pu] = (plen + 1u64).to_u16()
+            cm.p8_data[d_base + vidx.to_u64()] = plen.to_u8()
+            return true
+        }
+        let prev_idx: u8 = cm.p8_data[d_base + vidx.to_u64()]
+        if !chunk_p8_idx_used_elsewhere(cm, d_base, vidx, prev_idx) {
+            cm.p8_pal[p_base + prev_idx.to_u64()] = state_id
+            return true
+        }
+        let np: u32 = chunk_try_pop_state_page(mut cm)
+        if np == WM_NONE_U32 {
+            return false
+        }
+        let ns_base: u64 = np.to_u64() * SECTION_VOL
+        let i: u64 = 0u64
+        while i < SECTION_VOL {
+            let idx: u64 = cm.p8_data[d_base + i].to_u64()
+            cm.states[ns_base + i] = cm.p8_pal[p_base + idx]
+            i += 1u64
+        }
+        cm.states[ns_base + vidx.to_u64()] = state_id
+        cm.p8_len[pu] = 0u16
+        cm.free_p8_pages[cm.free_p8_len] = p
+        cm.free_p8_len += 1u64
+        cm.state_kind[slot_u] = STATE_KIND_DENSE
+        cm.state_page[slot_u] = np
+        return true
+    }
+    let p: u32 = cm.state_page[slot_u]
+    cm.states[p.to_u64() * SECTION_VOL + vidx.to_u64()] = state_id
+    true
+}
+
 /// Writes `state_id` at world coordinates `(dim, x, y, z)` when its section is loaded.
 ///
 /// Updates `non_air_count`, sets the opaque bit to `state_id != 0`, and bumps the
@@ -1151,32 +2055,15 @@ pub fn set_block_with_opacity(
     }
     let slot_u: u64 = slot.to_u64()
     let vidx: u32 = chunk.section_idx(coord_to_local(x), coord_to_local(y), coord_to_local(z))
-    let p: u32 = cm.state_page[slot_u]
-    let prev: u32 = if p == WM_NONE_U32 {
-        cm.uniform_state[slot_u]
-    } else {
-        cm.states[p.to_u64() * SECTION_VOL + vidx.to_u64()]
-    }
+    let prev: u32 = chunk_read_slot_state_idx(cm, slot_u, vidx)
     let prev_op: bool = chunk_get_opaque_bit(cm, slot_u, vidx)
     if prev == state_id && prev_op == is_opaque {
         return true
     }
     if prev != state_id {
-        if p == WM_NONE_U32 {
-            let np: u32 = chunk_try_pop_state_page(mut cm)
-            if np == WM_NONE_U32 {
-                return false
-            }
-            let base: u64 = np.to_u64() * SECTION_VOL
-            let fi: u64 = 0u64
-            while fi < SECTION_VOL {
-                cm.states[base + fi] = prev
-                fi += 1u64
-            }
-            cm.state_page[slot_u] = np
-            p = np
+        if !chunk_write_slot_state(mut cm, slot_u, vidx, prev, state_id) {
+            return false
         }
-        cm.states[p.to_u64() * SECTION_VOL + vidx.to_u64()] = state_id
     }
     chunk_set_opaque_bit(mut cm, slot_u, vidx, is_opaque)
     if prev == 0u32 && state_id != 0u32 && cm.non_air_count[slot_u] < SECTION_VOL.to_u16() {
@@ -1363,12 +2250,33 @@ pub fn copy_section(cm: ChunkMirror, dim: i32, sx: i32, sy: i32, sz: i32) -> Opt
     }
     let u: u64 = slot.to_u64()
     let out: MirroredSection = MirroredSection.new()
+    let sk: u8 = cm.state_kind[u]
     let sp: u32 = cm.state_page[u]
-    if sp == WM_NONE_U32 {
+    if sk == STATE_KIND_UNIFORM || sp == WM_NONE_U32 {
         let us: u32 = cm.uniform_state[u]
         let i: u64 = 0u64
         while i < SECTION_VOL {
             out.states[i] = us
+            i += 1u64
+        }
+    } else if sk == STATE_KIND_PAL4 {
+        let pu: u64 = sp.to_u64()
+        let d_base: u64 = pu * SECTION_PAL4_BYTES
+        let p_base: u64 = pu * SECTION_PAL4_CAP
+        let k: u64 = 0u64
+        while k < SECTION_PAL4_BYTES {
+            let b: u8 = cm.p4_data[d_base + k]
+            out.states[k << 1u64] = cm.p4_pal[p_base + (b & 0x0Fu8).to_u64()]
+            out.states[(k << 1u64) + 1u64] = cm.p4_pal[p_base + ((b >> 4u8) & 0x0Fu8).to_u64()]
+            k += 1u64
+        }
+    } else if sk == STATE_KIND_PAL8 {
+        let pu: u64 = sp.to_u64()
+        let d_base: u64 = pu * SECTION_VOL
+        let p_base: u64 = pu * SECTION_PAL8_CAP
+        let i: u64 = 0u64
+        while i < SECTION_VOL {
+            out.states[i] = cm.p8_pal[p_base + cm.p8_data[d_base + i].to_u64()]
             i += 1u64
         }
     } else {
@@ -1492,8 +2400,20 @@ priv fn chunk_check_invariants(cm: ChunkMirror) -> bool {
     if cm.count + cm.free_len != cm.allocated || cm.allocated > cm.slot_cap {
         return false
     }
+    if cm.p4_page_alloc > cm.p4_page_cap || cm.p8_page_alloc > cm.p8_page_cap || cm.state_page_alloc > cm.state_page_cap {
+        return false
+    }
+    if cm.free_p4_len > cm.p4_page_alloc || cm.free_p8_len > cm.p8_page_alloc || cm.free_state_len > cm.state_page_alloc {
+        return false
+    }
     let seen: u64 = 0u64
+    let live_p4: u64 = 0u64
+    let live_p8: u64 = 0u64
+    let live_dense: u64 = 0u64
     let used: Vec<u8> = Vec.filled<u8>(cm.slot_cap, 0u8)
+    let used_p4: Vec<u8> = Vec.filled<u8>(cm.p4_page_cap, 0u8)
+    let used_p8: Vec<u8> = Vec.filled<u8>(cm.p8_page_cap, 0u8)
+    let used_dense: Vec<u8> = Vec.filled<u8>(cm.state_page_cap, 0u8)
     let i: u64 = 0u64
     while i < cap {
         let e: SectionIndexSlot = cm.table[i]
@@ -1506,6 +2426,32 @@ priv fn chunk_check_invariants(cm: ChunkMirror) -> bool {
                 return false
             }
             used[ps] = 1u8
+            let sk: u8 = cm.state_kind[ps]
+            let sp: u32 = cm.state_page[ps]
+            if sk == STATE_KIND_UNIFORM {
+                if sp != WM_NONE_U32 { return false }
+            } else if sk == STATE_KIND_PAL4 {
+                let pu: u64 = sp.to_u64()
+                if pu >= cm.p4_page_alloc || used_p4[pu] != 0u8 { return false }
+                let pl: u8 = cm.p4_len[pu]
+                if pl == 0u8 || pl.to_u64() > SECTION_PAL4_CAP { return false }
+                used_p4[pu] = 1u8
+                live_p4 += 1u64
+            } else if sk == STATE_KIND_PAL8 {
+                let pu: u64 = sp.to_u64()
+                if pu >= cm.p8_page_alloc || used_p8[pu] != 0u8 { return false }
+                let pl: u16 = cm.p8_len[pu]
+                if pl == 0u16 || pl.to_u64() > SECTION_PAL8_CAP { return false }
+                used_p8[pu] = 1u8
+                live_p8 += 1u64
+            } else if sk == STATE_KIND_DENSE {
+                let pu: u64 = sp.to_u64()
+                if pu >= cm.state_page_alloc || used_dense[pu] != 0u8 { return false }
+                used_dense[pu] = 1u8
+                live_dense += 1u64
+            } else {
+                return false
+            }
             let .Some(found) = chunk_find_table_idx(cm, e.dim, e.sx, e.sy, e.sz) else {
                 return false
             }
@@ -1525,8 +2471,38 @@ priv fn chunk_check_invariants(cm: ChunkMirror) -> bool {
         if fs >= cm.allocated || used[fs] != 0u8 {
             return false
         }
+        if cm.state_kind[fs] != STATE_KIND_UNIFORM || cm.state_page[fs] != WM_NONE_U32 {
+            return false
+        }
         used[fs] = 2u8
         fi += 1u64
+    }
+    if live_p4 + cm.free_p4_len != cm.p4_page_alloc
+        || live_p8 + cm.free_p8_len != cm.p8_page_alloc
+        || live_dense + cm.free_state_len != cm.state_page_alloc
+    {
+        return false
+    }
+    let f4: u64 = 0u64
+    while f4 < cm.free_p4_len {
+        let fp: u64 = cm.free_p4_pages[f4].to_u64()
+        if fp >= cm.p4_page_alloc || used_p4[fp] != 0u8 { return false }
+        used_p4[fp] = 2u8
+        f4 += 1u64
+    }
+    let f8: u64 = 0u64
+    while f8 < cm.free_p8_len {
+        let fp: u64 = cm.free_p8_pages[f8].to_u64()
+        if fp >= cm.p8_page_alloc || used_p8[fp] != 0u8 { return false }
+        used_p8[fp] = 2u8
+        f8 += 1u64
+    }
+    let fd: u64 = 0u64
+    while fd < cm.free_state_len {
+        let fp: u64 = cm.free_state_pages[fd].to_u64()
+        if fp >= cm.state_page_alloc || used_dense[fp] != 0u8 { return false }
+        used_dense[fp] = 2u8
+        fd += 1u64
     }
     true
 }

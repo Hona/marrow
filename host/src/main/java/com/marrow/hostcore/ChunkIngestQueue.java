@@ -19,11 +19,21 @@ import java.util.Objects;
  */
 public final class ChunkIngestQueue {
 
-    /** Default cap on queued section coordinates (priority + bulk combined). */
-    public static final int DEFAULT_MAX_PENDING_SECTIONS = 65_536;
+    /**
+     * Default cap on queued section coordinates (priority + bulk combined). Covers a full vanilla
+     * render distance 32 burst ({@code 65 * 65 * 24 = 101,400} Overworld sections) plus headroom.
+     */
+    public static final int DEFAULT_MAX_PENDING_SECTIONS = 131_072;
 
     /** Default cap on queued column-unload coordinates. */
     public static final int DEFAULT_MAX_PENDING_UNLOADS = 16_384;
+
+    /**
+     * Default resident section budget matching native {@code world_mirror.MAX_SECTIONS}. Columns
+     * beyond this budget are evicted farthest-from-player and kept in a deferred set so they are
+     * re-sent automatically when room opens or a player returns.
+     */
+    public static final int DEFAULT_MAX_MIRROR_SECTIONS = 131_072;
 
     /** Default maximum section records encoded and pushed per tick drain. */
     public static final int DEFAULT_MAX_SECTIONS_PER_DRAIN = 512;
@@ -31,11 +41,16 @@ public final class ChunkIngestQueue {
     /** Default maximum 32-byte column-unload records pushed per tick drain. */
     public static final int DEFAULT_MAX_UNLOADS_PER_DRAIN = 4_096;
 
+    private static final long MAX_SAFE_CHUNK_DELTA = 2_000_000_000L;
+
     /** Dimension-qualified chunk column coordinate. */
     public record ColumnKey(int dim, int cx, int cz) {}
 
     /** Dimension-qualified 16x16x16 chunk section coordinate. */
     public record SectionKey(int dim, int sx, int sy, int sz) {}
+
+    /** Active player chunk-column anchor used for farthest-first mirror eviction. */
+    public record Anchor(int dim, int cx, int cz) {}
 
     /** Outcome returned by {@link SectionWriter#write}. */
     public enum WriteOutcome {
@@ -61,34 +76,49 @@ public final class ChunkIngestQueue {
 
     private final int maxPendingSections;
     private final int maxPendingUnloads;
+    private final int maxMirrorSections;
     private final Object drainLock = new Object();
 
     // Guarded by `this`.
     private final HashMap<ColumnKey, Long> loadedColumns = new HashMap<>();
-    private final HashSet<ColumnKey> emittedColumns = new HashSet<>();
+    private final HashMap<ColumnKey, Integer> emittedColumns = new HashMap<>();
+    private final LinkedHashSet<ColumnKey> deferredColumns = new LinkedHashSet<>();
     private final LinkedHashSet<ColumnKey> pendingUnloads = new LinkedHashSet<>();
     private final LinkedHashSet<SectionKey> pendingPriority = new LinkedHashSet<>();
     private final LinkedHashSet<SectionKey> pendingLoads = new LinkedHashSet<>();
+    private long loadedSections;
+    private int emittedSections;
     private int nextGeneration = 1;
     private long epoch;
     private long overflowedSections;
     private long overflowedUnloads;
+    private long evictedColumns;
+    private long deferredEvents;
 
     /** Creates a queue with default bounds. */
     public ChunkIngestQueue() {
-        this(DEFAULT_MAX_PENDING_SECTIONS, DEFAULT_MAX_PENDING_UNLOADS);
+        this(DEFAULT_MAX_PENDING_SECTIONS, DEFAULT_MAX_PENDING_UNLOADS, DEFAULT_MAX_MIRROR_SECTIONS);
     }
 
-    /** Creates a queue with explicit positive bounds. */
+    /** Creates a queue with explicit positive pending bounds and the default mirror section budget. */
     public ChunkIngestQueue(int maxPendingSections, int maxPendingUnloads) {
+        this(maxPendingSections, maxPendingUnloads, DEFAULT_MAX_MIRROR_SECTIONS);
+    }
+
+    /** Creates a queue with explicit positive pending bounds and resident mirror section budget. */
+    public ChunkIngestQueue(int maxPendingSections, int maxPendingUnloads, int maxMirrorSections) {
         if (maxPendingSections <= 0) {
             throw new IllegalArgumentException("maxPendingSections must be > 0: " + maxPendingSections);
         }
         if (maxPendingUnloads <= 0) {
             throw new IllegalArgumentException("maxPendingUnloads must be > 0: " + maxPendingUnloads);
         }
+        if (maxMirrorSections <= 0) {
+            throw new IllegalArgumentException("maxMirrorSections must be > 0: " + maxMirrorSections);
+        }
         this.maxPendingSections = maxPendingSections;
         this.maxPendingUnloads = maxPendingUnloads;
+        this.maxMirrorSections = maxMirrorSections;
     }
 
     private static long packRange(int minSy, int maxSy) {
@@ -101,6 +131,195 @@ public final class ChunkIngestQueue {
 
     private static int unpackMaxSy(long packed) {
         return (int) packed;
+    }
+
+    private static int sectionCount(long packed) {
+        long count = (long) unpackMaxSy(packed) - unpackMinSy(packed) + 1L;
+        if (count <= 0L) {
+            return 0;
+        }
+        return count > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) count;
+    }
+
+    private static long columnDistanceSq(ColumnKey col, List<Anchor> anchors) {
+        long best = Long.MAX_VALUE;
+        for (int i = 0, n = anchors.size(); i < n; i++) {
+            Anchor a = anchors.get(i);
+            if (a.dim() != col.dim()) {
+                continue;
+            }
+            long dx = (long) col.cx() - a.cx();
+            long dz = (long) col.cz() - a.cz();
+            long adx = dx < 0L ? -dx : dx;
+            long adz = dz < 0L ? -dz : dz;
+            long d = (adx > MAX_SAFE_CHUNK_DELTA || adz > MAX_SAFE_CHUNK_DELTA)
+                ? (Long.MAX_VALUE - 1L)
+                : (adx * adx + adz * adz);
+            if (d < best) {
+                best = d;
+            }
+        }
+        return best;
+    }
+
+    private void cancelPendingSectionsLocked(ColumnKey col, long range) {
+        int minSy = unpackMinSy(range);
+        int maxSy = unpackMaxSy(range);
+        for (int sy = minSy; sy <= maxSy; sy++) {
+            SectionKey key = new SectionKey(col.dim(), col.cx(), sy, col.cz());
+            pendingPriority.remove(key);
+            pendingLoads.remove(key);
+        }
+    }
+
+    private void deferColumnLocked(ColumnKey col, long range) {
+        cancelPendingSectionsLocked(col, range);
+        if (deferredColumns.add(col)) {
+            deferredEvents++;
+        }
+    }
+
+    private void queueColumnSectionsLocked(ColumnKey col, long range) {
+        int minSy = unpackMinSy(range);
+        int maxSy = unpackMaxSy(range);
+        for (int sy = minSy; sy <= maxSy; sy++) {
+            SectionKey key = new SectionKey(col.dim(), col.cx(), sy, col.cz());
+            if (!pendingPriority.contains(key)) {
+                pendingLoads.add(key);
+            }
+        }
+    }
+
+    private List<ColumnKey> selectVictimsLocked(int neededSecs, long incomingDist, List<Anchor> anchors) {
+        if (anchors.isEmpty() || incomingDist == Long.MAX_VALUE || emittedColumns.isEmpty()) {
+            return null;
+        }
+        List<ColumnKey> victims = new ArrayList<>(2);
+        long freed = 0L;
+        while (freed < neededSecs) {
+            ColumnKey best = null;
+            long bestDist = incomingDist;
+            for (ColumnKey cand : emittedColumns.keySet()) {
+                if (victims.contains(cand)) {
+                    continue;
+                }
+                long d = columnDistanceSq(cand, anchors);
+                if (d > bestDist) {
+                    bestDist = d;
+                    best = cand;
+                }
+            }
+            if (best == null) {
+                return null;
+            }
+            victims.add(best);
+            freed += emittedColumns.get(best);
+        }
+        return victims;
+    }
+
+    private void reconcileDeferredLocked(List<Anchor> anchors, int maxSections) {
+        if (deferredColumns.isEmpty()
+            || pendingLoads.size() >= maxSections
+            || pendingPriority.size() >= maxSections) {
+            return;
+        }
+        HashSet<ColumnKey> seenNew = new HashSet<>();
+        long inFlightNewSecs = 0L;
+        for (SectionKey sk : pendingPriority) {
+            ColumnKey ck = new ColumnKey(sk.dim(), sk.sx(), sk.sz());
+            if (!emittedColumns.containsKey(ck) && seenNew.add(ck)) {
+                Long r = loadedColumns.get(ck);
+                if (r != null) {
+                    inFlightNewSecs += sectionCount(r);
+                }
+            }
+        }
+        for (SectionKey sk : pendingLoads) {
+            ColumnKey ck = new ColumnKey(sk.dim(), sk.sx(), sk.sz());
+            if (!emittedColumns.containsKey(ck) && seenNew.add(ck)) {
+                Long r = loadedColumns.get(ck);
+                if (r != null) {
+                    inFlightNewSecs += sectionCount(r);
+                }
+            }
+        }
+        final long priorInFlight = inFlightNewSecs;
+        int admittedSecs = 0;
+        while (!deferredColumns.isEmpty() && admittedSecs < maxSections) {
+            ColumnKey best = null;
+            long bestDist = Long.MAX_VALUE;
+            if (anchors.isEmpty()) {
+                best = deferredColumns.getFirst();
+            } else {
+                for (ColumnKey cand : deferredColumns) {
+                    long d = columnDistanceSq(cand, anchors);
+                    if (best == null || d < bestDist) {
+                        best = cand;
+                        bestDist = d;
+                    }
+                }
+            }
+            if (best == null) {
+                break;
+            }
+            Long range = loadedColumns.get(best);
+            if (range == null) {
+                deferredColumns.remove(best);
+                continue;
+            }
+            int dSecs = sectionCount(range);
+            if (dSecs > maxMirrorSections
+                || (long) pendingPriority.size() + pendingLoads.size() + dSecs > maxPendingSections) {
+                break;
+            }
+            long projected = (long) emittedSections + inFlightNewSecs + dSecs;
+            if (projected <= maxMirrorSections) {
+                deferredColumns.remove(best);
+                queueColumnSectionsLocked(best, range);
+                inFlightNewSecs += dSecs;
+                admittedSecs += dSecs;
+            } else if (priorInFlight == 0L && !anchors.isEmpty() && bestDist < Long.MAX_VALUE) {
+                long needLong = projected - maxMirrorSections;
+                if (needLong > Integer.MAX_VALUE) {
+                    break;
+                }
+                List<ColumnKey> victims = selectVictimsLocked((int) needLong, bestDist, anchors);
+                if (victims == null || (long) pendingUnloads.size() + victims.size() > maxPendingUnloads) {
+                    break;
+                }
+                for (ColumnKey v : victims) {
+                    Integer vSecs = emittedColumns.remove(v);
+                    if (vSecs != null) {
+                        emittedSections -= vSecs;
+                        Long vRange = loadedColumns.get(v);
+                        if (vRange != null) {
+                            cancelPendingSectionsLocked(v, vRange);
+                            deferredColumns.add(v);
+                        }
+                        pendingUnloads.add(v);
+                        evictedColumns++;
+                    }
+                }
+                deferredColumns.remove(best);
+                queueColumnSectionsLocked(best, range);
+                inFlightNewSecs += dSecs;
+                admittedSecs += dSecs;
+            } else {
+                break;
+            }
+        }
+    }
+
+    private void requeueHeadLocked(SectionKey key, ColumnKey col, boolean playerEdit, long startEpoch) {
+        if (this.epoch == startEpoch && loadedColumns.containsKey(col) && !deferredColumns.contains(col)) {
+            if (playerEdit) {
+                pendingLoads.remove(key);
+                pendingPriority.addFirst(key);
+            } else if (!pendingPriority.contains(key)) {
+                pendingLoads.addFirst(key);
+            }
+        }
     }
 
     private int allocGenerationLocked() {
@@ -134,7 +353,18 @@ public final class ChunkIngestQueue {
             return true;
         }
         ColumnKey col = new ColumnKey(dim, cx, cz);
-        loadedColumns.put(col, packRange(minSy, maxSy));
+        long range = packRange(minSy, maxSy);
+        int newSecs = sectionCount(range);
+        Long prevRange = loadedColumns.put(col, range);
+        loadedSections += newSecs - (prevRange != null ? sectionCount(prevRange) : 0);
+        Integer prevEmitted = emittedColumns.get(col);
+        if (prevEmitted != null && prevEmitted != newSecs) {
+            emittedColumns.put(col, newSecs);
+            emittedSections += newSecs - prevEmitted;
+        }
+        if (deferredColumns.contains(col)) {
+            return true;
+        }
         boolean allQueued = true;
         for (int sy = minSy; sy <= maxSy; sy++) {
             SectionKey key = new SectionKey(dim, cx, sy, cz);
@@ -148,6 +378,12 @@ public final class ChunkIngestQueue {
             }
             pendingLoads.add(key);
         }
+        if (!allQueued && !emittedColumns.containsKey(col)
+            && newSecs <= maxPendingSections && newSecs <= maxMirrorSections) {
+            // Keep overflowed new columns in the deferred set so they are re-queued once the burst
+            // drains (for example when teleporting at RD 32 before the prior view finishes).
+            deferredColumns.add(col);
+        }
         return allQueued;
     }
 
@@ -160,9 +396,13 @@ public final class ChunkIngestQueue {
      * block edits drain ahead of bulk initial loads.
      */
     public synchronized boolean enqueueSection(int dim, int sx, int sy, int sz, boolean playerEdit) {
-        Long range = loadedColumns.get(new ColumnKey(dim, sx, sz));
+        ColumnKey col = new ColumnKey(dim, sx, sz);
+        Long range = loadedColumns.get(col);
         if (range == null || sy < unpackMinSy(range) || sy > unpackMaxSy(range)) {
             return false;
+        }
+        if (deferredColumns.contains(col)) {
+            return true;
         }
         SectionKey key = new SectionKey(dim, sx, sy, sz);
         if (playerEdit) {
@@ -198,16 +438,14 @@ public final class ChunkIngestQueue {
     public synchronized void enqueueColumnUnload(int dim, int cx, int cz) {
         ColumnKey col = new ColumnKey(dim, cx, cz);
         Long range = loadedColumns.remove(col);
+        deferredColumns.remove(col);
         if (range != null) {
-            int minSy = unpackMinSy(range);
-            int maxSy = unpackMaxSy(range);
-            for (int sy = minSy; sy <= maxSy; sy++) {
-                SectionKey key = new SectionKey(dim, cx, sy, cz);
-                pendingPriority.remove(key);
-                pendingLoads.remove(key);
-            }
+            loadedSections -= sectionCount(range);
+            cancelPendingSectionsLocked(col, range);
         }
-        if (emittedColumns.remove(col)) {
+        Integer prevEmitted = emittedColumns.remove(col);
+        if (prevEmitted != null) {
+            emittedSections -= prevEmitted;
             addPendingUnloadLocked(col);
         }
     }
@@ -244,12 +482,15 @@ public final class ChunkIngestQueue {
     public synchronized void unloadAllTracked() {
         epoch++;
         loadedColumns.clear();
+        deferredColumns.clear();
+        loadedSections = 0L;
         pendingPriority.clear();
         pendingLoads.clear();
-        for (ColumnKey col : emittedColumns) {
+        for (ColumnKey col : emittedColumns.keySet()) {
             addPendingUnloadLocked(col);
         }
         emittedColumns.clear();
+        emittedSections = 0;
     }
 
     /**
@@ -261,9 +502,14 @@ public final class ChunkIngestQueue {
         epoch++;
         loadedColumns.clear();
         emittedColumns.clear();
+        deferredColumns.clear();
         pendingUnloads.clear();
         pendingPriority.clear();
         pendingLoads.clear();
+        loadedSections = 0L;
+        emittedSections = 0;
+        evictedColumns = 0L;
+        deferredEvents = 0L;
     }
 
     /** Drains up to {@code maxUnloads} pending {@code OP_UNLOAD_COLUMN} records into {@code ring}. */
@@ -284,9 +530,40 @@ public final class ChunkIngestQueue {
      * @return total number of records (unloads + sections) written into {@code ring}.
      */
     public int drain(OffHeapRegion ring, int maxUnloads, int maxSections, SectionWriter writer) {
+        return drain(ring, maxUnloads, maxSections, List.of(), writer);
+    }
+
+    /**
+     * Drains pending column unloads first, then priority (block-edit) sections, then bulk load
+     * sections into {@code ring}, keeping emitted columns within the configured mirror section
+     * budget.
+     *
+     * <p>When emitting a new column would exceed the budget, columns farthest from {@code anchors}
+     * (preferring dimensions with no anchor) are unloaded ahead of the new section and moved to the
+     * deferred set. Columns that are not strictly closer than the emitted set are deferred without
+     * evicting. Deferred columns are automatically re-queued when room opens or an anchor moves
+     * closer, even if no block inside them changed.
+     *
+     * @return total number of records (unloads + sections) written into {@code ring}.
+     */
+    public int drain(
+        OffHeapRegion ring,
+        int maxUnloads,
+        int maxSections,
+        List<Anchor> anchors,
+        SectionWriter writer
+    ) {
         Objects.requireNonNull(ring, "ring");
+        Objects.requireNonNull(anchors, "anchors");
         Objects.requireNonNull(writer, "writer");
         synchronized (drainLock) {
+            if (maxSections > 0) {
+                synchronized (this) {
+                    if (!deferredColumns.isEmpty()) {
+                        reconcileDeferredLocked(anchors, maxSections);
+                    }
+                }
+            }
             int written = 0;
             if (maxUnloads > 0) {
                 written += drainUnloadsLocked(ring, maxUnloads);
@@ -297,11 +574,17 @@ public final class ChunkIngestQueue {
                 }
             }
             int sectionsWritten = 0;
+            boolean hasRejectedFloor = false;
+            long rejectedDistFloor = Long.MAX_VALUE;
+            int rejectedColSecs = 0;
             while (sectionsWritten < maxSections) {
                 SectionKey key;
+                ColumnKey col;
                 boolean playerEdit;
                 int gen;
                 long startEpoch;
+                List<ColumnKey> victims = null;
+                int[] victimGens = null;
                 synchronized (this) {
                     if (!pendingUnloads.isEmpty()) {
                         break;
@@ -315,16 +598,84 @@ public final class ChunkIngestQueue {
                     } else {
                         break;
                     }
+                    col = new ColumnKey(key.dim(), key.sx(), key.sz());
+                    Long range = loadedColumns.get(col);
+                    if (range == null || deferredColumns.contains(col)) {
+                        continue;
+                    }
+                    int colSecs = sectionCount(range);
+                    if (!emittedColumns.containsKey(col) && (long) emittedSections + colSecs > maxMirrorSections) {
+                        if (colSecs > maxMirrorSections || anchors.isEmpty()) {
+                            deferColumnLocked(col, range);
+                            continue;
+                        }
+                        long incDist = columnDistanceSq(col, anchors);
+                        if (incDist == Long.MAX_VALUE
+                            || (hasRejectedFloor && incDist >= rejectedDistFloor && colSecs >= rejectedColSecs)) {
+                            deferColumnLocked(col, range);
+                            continue;
+                        }
+                        int need = (int) ((long) emittedSections + colSecs - maxMirrorSections);
+                        victims = selectVictimsLocked(need, incDist, anchors);
+                        if (victims == null) {
+                            if (!hasRejectedFloor || incDist < rejectedDistFloor || colSecs < rejectedColSecs) {
+                                hasRejectedFloor = true;
+                                rejectedDistFloor = incDist;
+                                rejectedColSecs = colSecs;
+                            }
+                            deferColumnLocked(col, range);
+                            continue;
+                        }
+                        victimGens = new int[victims.size()];
+                        for (int i = 0; i < victims.size(); i++) {
+                            victimGens[i] = allocGenerationLocked();
+                        }
+                    }
                     gen = allocGenerationLocked();
                     startEpoch = this.epoch;
                 }
 
+                if (victims != null) {
+                    boolean ringFull = false;
+                    for (int i = 0; i < victims.size(); i++) {
+                        ColumnKey v = victims.get(i);
+                        if (!ChunkIngestBridge.writeUnloadColumnIfFits(ring, v.dim(), v.cx(), v.cz(), victimGens[i])) {
+                            ringFull = true;
+                            break;
+                        }
+                        written++;
+                        synchronized (this) {
+                            if (this.epoch == startEpoch) {
+                                Integer vSecs = emittedColumns.remove(v);
+                                if (vSecs != null) {
+                                    emittedSections -= vSecs;
+                                    Long vRange = loadedColumns.get(v);
+                                    if (vRange != null) {
+                                        cancelPendingSectionsLocked(v, vRange);
+                                        deferredColumns.add(v);
+                                    }
+                                    evictedColumns++;
+                                }
+                            }
+                        }
+                    }
+                    if (ringFull) {
+                        synchronized (this) {
+                            requeueHeadLocked(key, col, playerEdit, startEpoch);
+                        }
+                        break;
+                    }
+                }
+
                 WriteOutcome outcome = writer.write(ring, key.dim(), key.sx(), key.sy(), key.sz(), gen, playerEdit);
-                ColumnKey col = new ColumnKey(key.dim(), key.sx(), key.sz());
                 synchronized (this) {
                     if (outcome == WriteOutcome.WRITTEN) {
-                        if (this.epoch == startEpoch && loadedColumns.containsKey(col)) {
-                            emittedColumns.add(col);
+                        Long curRange = this.epoch == startEpoch ? loadedColumns.get(col) : null;
+                        if (curRange != null) {
+                            int curSecs = sectionCount(curRange);
+                            Integer prev = emittedColumns.put(col, curSecs);
+                            emittedSections += prev == null ? curSecs : (curSecs - prev);
+                            deferredColumns.remove(col);
                         } else {
                             // Column was unloaded or cleared while this section was being written.
                             addPendingUnloadLocked(col);
@@ -332,14 +683,7 @@ public final class ChunkIngestQueue {
                         sectionsWritten++;
                         written++;
                     } else if (outcome == WriteOutcome.RING_FULL) {
-                        if (this.epoch == startEpoch && loadedColumns.containsKey(col)) {
-                            if (playerEdit) {
-                                pendingLoads.remove(key);
-                                pendingPriority.addFirst(key);
-                            } else if (!pendingPriority.contains(key)) {
-                                pendingLoads.addFirst(key);
-                            }
-                        }
+                        requeueHeadLocked(key, col, playerEdit, startEpoch);
                         break;
                     }
                 }
@@ -399,6 +743,34 @@ public final class ChunkIngestQueue {
     /** Returns the cumulative count of unload enqueues rejected because the queue was full. */
     public synchronized long overflowedUnloads() {
         return overflowedUnloads;
+    }
+
+    /** Returns the total section count reserved by currently emitted columns. */
+    public synchronized int emittedSectionCount() {
+        return emittedSections;
+    }
+
+    /** Returns the number of loaded columns currently deferred because the mirror budget was full. */
+    public synchronized int deferredColumnCount() {
+        return deferredColumns.size();
+    }
+
+    /** Returns the cumulative count of columns evicted to stay within the mirror section budget. */
+    public synchronized long evictedColumns() {
+        return evictedColumns;
+    }
+
+    /** Returns the cumulative count of incoming columns deferred because the mirror budget was full. */
+    public synchronized long deferredEvents() {
+        return deferredEvents;
+    }
+
+    /**
+     * Returns {@code true} when the next {@link #drain} may need active player {@link Anchor}s to
+     * evict, defer, or re-admit columns against the mirror section budget.
+     */
+    public synchronized boolean needsAnchors() {
+        return !deferredColumns.isEmpty() || loadedSections > maxMirrorSections;
     }
 
     /** Returns {@code true} when there are no pending unloads and no pending sections. */

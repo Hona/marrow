@@ -5127,7 +5127,8 @@ public final class HostCoreRuntime {
                         String code = new String(buf, NATIVE_DIAG_HEADER_BYTES, codeLen, StandardCharsets.UTF_8);
                         String msg = new String(buf, NATIVE_DIAG_HEADER_BYTES + codeLen, msgLen, StandardCharsets.UTF_8);
                         diagRing.record(sev, code, modSlot, msg);
-                        if (sev == HostDiagRing.Severity.WARN && "AGENT_PORT_FALLBACK".equals(code)) {
+                        if (sev == HostDiagRing.Severity.WARN
+                            && ("AGENT_PORT_FALLBACK".equals(code) || "CHUNK_MIRROR_FULL".equals(code))) {
                             System.err.println("[Marrow] WARN: " + code + ": " + msg);
                         }
                         continue;

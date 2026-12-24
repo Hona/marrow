@@ -2067,6 +2067,118 @@ public final class Mc264HooksTest {
         bounded.reset();
         check(bounded.isIdle() && bounded.loadedColumnCount() == 0 && bounded.emittedColumnCount() == 0, "reset clears all");
 
+        // Default caps cover full vanilla RD 32 (65 * 65 * 24 = 101,400 sections) and match world_mirror.MAX_SECTIONS.
+        check(ChunkIngestQueue.DEFAULT_MAX_PENDING_SECTIONS == 131_072, "default max pending sections == 131,072");
+        check(ChunkIngestQueue.DEFAULT_MAX_MIRROR_SECTIONS == 131_072, "default max mirror sections == 131,072");
+
+        // Mirror budget: fill to cap, move away until start area is evicted, move back with NO block edits,
+        // and verify every start-area section is re-sent and readable again without ever exceeding the cap.
+        OffHeapRegion budgetRing = ChunkIngestBridge.allocateRing(backend, 65_536L);
+        ChunkIngestQueue bq = new ChunkIngestQueue(128, 32, 4); // 2 columns of 2 sections each
+        ChunkIngestQueue.SectionWriter stateByCoordWriter = (r, dim, sx, sy, sz, gen, edit) -> {
+            int stateId = 1000 + (dim == -1 ? 5000 : 0) + sx * 10 + sy;
+            return enc.writeUniformIfFits(r, dim, sx, sy, sz, gen, edit, stateId, 15, 0, null, null, null)
+                ? ChunkIngestQueue.WriteOutcome.WRITTEN
+                : ChunkIngestQueue.WriteOutcome.RING_FULL;
+        };
+        java.util.HashMap<ChunkIngestQueue.SectionKey, Integer> mirrorView = new java.util.HashMap<>();
+        Runnable applyBudgetRing = () -> {
+            while (ChunkIngestBridge.readSection(budgetRing, rec)) {
+                if (rec.opMode == ChunkIngestBridge.OP_UNLOAD_COLUMN) {
+                    int ud = rec.dim;
+                    int ux = rec.sx;
+                    int uz = rec.sz;
+                    mirrorView.keySet().removeIf(k -> k.dim() == ud && k.sx() == ux && k.sz() == uz);
+                } else {
+                    check(rec.opMode == ChunkIngestBridge.OP_UNIFORM, "budget record is uniform");
+                    mirrorView.put(
+                        new ChunkIngestQueue.SectionKey(rec.dim, rec.sx, rec.sy, rec.sz),
+                        rec.palette[0] & 0xFFFF
+                    );
+                    check(mirrorView.size() <= 4, "mirror never exceeds 4-section cap (got " + mirrorView.size() + ")");
+                }
+            }
+        };
+
+        check(bq.enqueueColumnLoad(0, 0, 0, 0, 1), "budget enqueue A(0,0)");
+        check(bq.enqueueColumnLoad(0, 1, 0, 0, 1), "budget enqueue B(1,0)");
+        check(!bq.needsAnchors(), "below/at budget needs no anchors");
+        check(bq.drain(budgetRing, 32, 32, java.util.List.of(new ChunkIngestQueue.Anchor(0, 0, 0)), stateByCoordWriter) == 4,
+            "budget drains A and B");
+        applyBudgetRing.run();
+        check(bq.emittedColumnCount() == 2 && bq.emittedSectionCount() == 4 && bq.deferredColumnCount() == 0,
+            "budget holds A and B (4 sections)");
+        check(Integer.valueOf(1000).equals(mirrorView.get(new ChunkIngestQueue.SectionKey(0, 0, 0, 0)))
+            && Integer.valueOf(1011).equals(mirrorView.get(new ChunkIngestQueue.SectionKey(0, 1, 1, 0))),
+            "start area A and B readable");
+
+        // Farther incoming column E(500,0) is deferred without evicting A or B.
+        check(bq.enqueueColumnLoad(0, 500, 0, 0, 1), "budget enqueue far E(500,0)");
+        check(bq.needsAnchors(), "over budget requests anchors");
+        check(bq.drain(budgetRing, 32, 32, java.util.List.of(new ChunkIngestQueue.Anchor(0, 0, 0)), stateByCoordWriter) == 0,
+            "far column E deferred without writes");
+        check(bq.deferredColumnCount() == 1 && bq.evictedColumns() == 0L && bq.deferredEvents() == 1L,
+            "far column E tracked as deferred");
+        check(bq.enqueueSection(0, 500, 0, 0, true) && bq.pendingSectionCount() == 0,
+            "edit on deferred column stays coalesced until re-admission");
+
+        // Player moves to (100,0) and loads C(100,0) and D(101,0): A and B are unloaded ahead of C and D.
+        check(bq.enqueueColumnLoad(0, 100, 0, 0, 1), "budget enqueue C(100,0)");
+        check(bq.enqueueColumnLoad(0, 101, 0, 0, 1), "budget enqueue D(101,0)");
+        check(bq.drain(budgetRing, 32, 32, java.util.List.of(new ChunkIngestQueue.Anchor(0, 100, 0)), stateByCoordWriter) == 6,
+            "budget writes 2 unloads + 4 sections for C and D");
+        applyBudgetRing.run();
+        check(bq.evictedColumns() == 2L && bq.deferredColumnCount() == 3 && bq.emittedSectionCount() == 4,
+            "A and B evicted to deferred alongside E");
+        check(!mirrorView.containsKey(new ChunkIngestQueue.SectionKey(0, 0, 0, 0))
+            && !mirrorView.containsKey(new ChunkIngestQueue.SectionKey(0, 1, 0, 0)),
+            "start area A and B evicted after moving away");
+        check(Integer.valueOf(2000).equals(mirrorView.get(new ChunkIngestQueue.SectionKey(0, 100, 0, 0)))
+            && Integer.valueOf(2011).equals(mirrorView.get(new ChunkIngestQueue.SectionKey(0, 101, 1, 0))),
+            "destination C and D readable");
+
+        // Player moves back to (0,0) with NO block changes and NO new enqueueColumnLoad: A and B are re-sent.
+        check(bq.drain(budgetRing, 32, 32, java.util.List.of(new ChunkIngestQueue.Anchor(0, 0, 0)), stateByCoordWriter) == 6,
+            "returning player re-sends A and B after unloading C and D");
+        applyBudgetRing.run();
+        check(Integer.valueOf(1000).equals(mirrorView.get(new ChunkIngestQueue.SectionKey(0, 0, 0, 0)))
+            && Integer.valueOf(1001).equals(mirrorView.get(new ChunkIngestQueue.SectionKey(0, 0, 1, 0)))
+            && Integer.valueOf(1010).equals(mirrorView.get(new ChunkIngestQueue.SectionKey(0, 1, 0, 0)))
+            && Integer.valueOf(1011).equals(mirrorView.get(new ChunkIngestQueue.SectionKey(0, 1, 1, 0))),
+            "start area A and B readable again on return with zero block changes");
+        check(!mirrorView.containsKey(new ChunkIngestQueue.SectionKey(0, 100, 0, 0))
+            && !mirrorView.containsKey(new ChunkIngestQueue.SectionKey(0, 101, 0, 0)),
+            "far C and D evicted on return");
+
+        // Cross-dimension teleport to Nether (-1, 0, 0) evicts Overworld column first.
+        check(bq.enqueueColumnLoad(-1, 0, 0, 0, 1), "budget enqueue Nether N(0,0)");
+        check(bq.drain(budgetRing, 32, 32, java.util.List.of(new ChunkIngestQueue.Anchor(-1, 0, 0)), stateByCoordWriter) == 3,
+            "Nether load evicts 1 Overworld column and writes 2 sections");
+        applyBudgetRing.run();
+        check(Integer.valueOf(6000).equals(mirrorView.get(new ChunkIngestQueue.SectionKey(-1, 0, 0, 0)))
+            && Integer.valueOf(6001).equals(mirrorView.get(new ChunkIngestQueue.SectionKey(-1, 0, 1, 0))),
+            "Nether section readable after cross-dim eviction");
+
+        // Unloading Nether frees room so the evicted start-area column is re-admitted without evicting.
+        long evBefore = bq.evictedColumns();
+        bq.enqueueColumnUnload(-1, 0, 0);
+        check(bq.drain(budgetRing, 32, 32, java.util.List.of(new ChunkIngestQueue.Anchor(0, 0, 0)), stateByCoordWriter) == 3,
+            "unloading Nether frees room and re-admits closest deferred Overworld column");
+        applyBudgetRing.run();
+        check(bq.evictedColumns() == evBefore && bq.emittedSectionCount() == 4, "no extra eviction when room freed");
+        check(mirrorView.containsKey(new ChunkIngestQueue.SectionKey(0, 0, 0, 0))
+            && mirrorView.containsKey(new ChunkIngestQueue.SectionKey(0, 1, 0, 0)),
+            "both A and B restored once Nether unloads");
+
+        // Pending-queue burst overflow of a new column still reports overflow and re-queues once drained.
+        ChunkIngestQueue burst = new ChunkIngestQueue(2, 8, 8);
+        check(burst.enqueueColumnLoad(0, 0, 0, 0, 1), "burst enqueue col 0");
+        check(!burst.enqueueColumnLoad(0, 1, 0, 0, 1), "burst col 1 reports pending overflow");
+        check(burst.overflowedSections() == 2L && burst.deferredColumnCount() == 1, "overflowed col 1 held in deferred");
+        check(burst.drain(budgetRing, 8, 8, uniformWriter) == 2, "burst drains col 0");
+        check(burst.drain(budgetRing, 8, 8, uniformWriter) == 2, "burst re-admits and drains overflowed col 1");
+        check(burst.deferredColumnCount() == 0 && burst.emittedColumnCount() == 2, "burst both columns emitted");
+
         // HostCoreRuntime publishes HF_MAIN_CHUNK_BUF_ADDR and reads queued records back.
         Path tmp = Files.createTempDirectory("marrow-chunk-ingest-test-");
         HostCoreRuntime rt = new HostCoreRuntime(backend, tmp, HostAbi.MC_26_4_1, true, false, false);

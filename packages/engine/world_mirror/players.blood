@@ -1285,3 +1285,34 @@ pub fn list_player_ids(pm: PlayerMirror, mut out_ids: [u64]) -> u32 {
     }
     take.to_u32()
 }
+
+@budget(max_heap_allocs: 0)
+priv fn wm_f64_to_section(v: f64) -> Option<i32> {
+    if !std.f64.is_finite(v) || v < -2147483648.0f64 || v >= 2147483648.0f64 {
+        return .None
+    }
+    .Some(coord_to_section(std.f64.floor(v).to_i32()))
+}
+
+/// Copies the enclosing `SectionKey` of each active mirrored player with `has_pose == true`
+/// and finite in-range coordinates into `out`, returning the number of keys written.
+@budget(max_heap_allocs: 0)
+pub fn copy_player_section_keys(pm: PlayerMirror, mut out: [SectionKey]) -> u64 {
+    let written: u64 = 0u64
+    let cap: u64 = out.len()
+    let i: u64 = 0u64
+    while i < pm.count && written < cap {
+        let p: MirroredPlayer = pm.players[i]
+        if p.has_pose {
+            if wm_f64_to_section(p.x) is .Some(sx)
+                && wm_f64_to_section(p.y) is .Some(sy)
+                && wm_f64_to_section(p.z) is .Some(sz)
+            {
+                out[written] = SectionKey { dim: p.dim, sx: sx, sy: sy, sz: sz }
+                written += 1u64
+            }
+        }
+        i += 1u64
+    }
+    written
+}

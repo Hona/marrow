@@ -352,20 +352,157 @@ priv fn ing_expected_record_len(op_mode: u8, bpe: u8, flags: u16, pal_len: u16, 
     ING_HDR_BYTES + body + extra
 }
 
+priv const ING_OUT_INVALID: u8 = 0u8
+priv const ING_OUT_APPLIED: u8 = 1u8
+priv const ING_OUT_EVICTED: u8 = 2u8
+priv const ING_OUT_DROPPED: u8 = 3u8
+priv const CHUNK_MIRROR_FULL_WARN_INTERVAL: u64 = 1024u64
+
+@derive(Copy, Eq)
+priv struct IngApplyResult {
+    pub outcome: u8
+    pub dim: i32
+    pub sx: i32
+    pub sy: i32
+    pub sz: i32
+    pub victim: world_mirror.SectionKey
+}
+
+priv fn ing_result(outcome: u8, dim: i32, sx: i32, sy: i32, sz: i32, victim: world_mirror.SectionKey) -> IngApplyResult {
+    IngApplyResult { outcome: outcome, dim: dim, sx: sx, sy: sy, sz: sz, victim: victim }
+}
+
+priv fn ing_zero_key() -> world_mirror.SectionKey {
+    world_mirror.SectionKey { dim: 0i32, sx: 0i32, sy: 0i32, sz: 0i32 }
+}
+
+priv fn ing_should_warn_full(evicted: u64, dropped: u64, was_evicted: bool) -> bool {
+    if was_evicted && evicted == 1u64 {
+        return true
+    }
+    if !was_evicted && dropped == 1u64 {
+        return true
+    }
+    let total: u64 = if evicted > std.u64.MAX - dropped { std.u64.MAX } else { evicted + dropped }
+    total > 0u64 && (total % CHUNK_MIRROR_FULL_WARN_INTERVAL) == 0u64
+}
+
+priv fn ing_format_full_warning(cm: world_mirror.ChunkMirror, res: IngApplyResult) -> str {
+    let count: u64 = world_mirror.section_count(cm)
+    let max_cap: u64 = world_mirror.section_max_capacity(cm)
+    let evicted: u64 = world_mirror.section_evicted_count(cm)
+    let dropped: u64 = world_mirror.section_dropped_count(cm)
+    if res.outcome == ING_OUT_EVICTED {
+        let v: world_mirror.SectionKey = res.victim
+        "ChunkMirror is full (${count}/${max_cap} sections, MAX_SECTIONS=${world_mirror.MAX_SECTIONS}); evicted farthest section (${v.dim},${v.sx},${v.sy},${v.sz}) for (${res.dim},${res.sx},${res.sy},${res.sz}) (evicted=${evicted}, dropped=${dropped})"
+    } else {
+        "ChunkMirror is full (${count}/${max_cap} sections, MAX_SECTIONS=${world_mirror.MAX_SECTIONS}); dropped incoming section (${res.dim},${res.sx},${res.sy},${res.sz}) (evicted=${evicted}, dropped=${dropped})"
+    }
+}
+
+priv fn ing_f64_to_section(v: f64) -> Option<i32> {
+    if !std.f64.is_finite(v) || v < -2147483648.0f64 || v >= 2147483648.0f64 {
+        return .None
+    }
+    .Some(world_mirror.coord_to_section(std.f64.floor(v).to_i32()))
+}
+
+priv fn rt_collect_eviction_anchors(pm: world_mirror.PlayerMirror, frame_bytes: [u8]) -> Vec<world_mirror.SectionKey> {
+    let out: Vec<world_mirror.SectionKey> = Vec.new<world_mirror.SectionKey>()
+    let pc: u64 = world_mirror.player_count(pm)
+    if pc > 0u64 {
+        let buf: Vec<world_mirror.SectionKey> = Vec.filled<world_mirror.SectionKey>(pc, ing_zero_key())
+        let n: u64 = world_mirror.copy_player_section_keys(pm, mut buf.view_of_mut())
+        let i: u64 = 0u64
+        while i < n {
+            out.push(buf[i])
+            i += 1u64
+        }
+    }
+    if out.len() == 0u64 && frame_bytes.len() >= wire.HF_LOCAL_PLAYER_ENTITY + 8u64 {
+        let dim: i32 = wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID)
+        let px: i32 = wire.get_i32_le(frame_bytes, wire.HF_PLAYER_BLOCK_POS)
+        let py: i32 = wire.get_i32_le(frame_bytes, wire.HF_PLAYER_BLOCK_POS + 4u64)
+        let pz: i32 = wire.get_i32_le(frame_bytes, wire.HF_PLAYER_BLOCK_POS + 8u64)
+        if px != 0i32 || py != 0i32 || pz != 0i32 {
+            out.push(world_mirror.SectionKey {
+                dim: dim,
+                sx: world_mirror.coord_to_section(px),
+                sy: world_mirror.coord_to_section(py),
+                sz: world_mirror.coord_to_section(pz),
+            })
+        } else {
+            let cx: f64 = wire.get_f64_le(frame_bytes, wire.HF_CAM_POS)
+            let cy: f64 = wire.get_f64_le(frame_bytes, wire.HF_CAM_POS + 8u64)
+            let cz: f64 = wire.get_f64_le(frame_bytes, wire.HF_CAM_POS + 16u64)
+            if (cx != 0.0f64 || cy != 0.0f64 || cz != 0.0f64)
+                && ing_f64_to_section(cx) is .Some(csx)
+                && ing_f64_to_section(cy) is .Some(csy)
+                && ing_f64_to_section(cz) is .Some(csz)
+            {
+                out.push(world_mirror.SectionKey { dim: dim, sx: csx, sy: csy, sz: csz })
+            } else if wire.get_u64_le(frame_bytes, wire.HF_LOCAL_PLAYER_ENTITY) != 0u64 {
+                out.push(world_mirror.SectionKey { dim: dim, sx: 0i32, sy: 0i32, sz: 0i32 })
+            }
+        }
+    }
+    out
+}
+
+priv fn rt_refresh_players_for_eviction(mut core: RuntimeCore) needs { sys.SysC, RtC } {
+    if core.world_borrowed_to_bridge {
+        return
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let em_addr: u64 = 0u64
+    let em_len: u64 = 0u64
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].config.lookup(CFG_ENTITY_MIRROR_RING) is .Some(raw_cfg) {
+            if raw_cfg.len() > 0u64 {
+                if raw_cfg == b_sl[0u64].entity_mirror_ring_cfg && b_sl[0u64].entity_mirror_ring_addr != 0u64 {
+                    em_addr = b_sl[0u64].entity_mirror_ring_addr
+                    em_len = b_sl[0u64].entity_mirror_ring_len
+                } else if rt_parse_ring_desc(raw_cfg) is .Some((a, l)) {
+                    em_addr = a
+                    em_len = l
+                }
+            }
+        }
+    }
+    if em_addr != 0u64 && em_len != 0u64 {
+        let _applied: u32 = rt_drain_entity_mirror_ring(
+            mut core.world_mirror,
+            em_addr,
+            em_len,
+            RT_ENTITY_MIRROR_DRAIN_MAX,
+        )
+    }
+}
+
 priv fn ing_apply_record(
     mut cm: world_mirror.ChunkMirror,
     buf: [u8],
+    anchors: [world_mirror.SectionKey],
+    mut last_dropped: Option<world_mirror.SectionKey>,
     mut states: [u32],
+    mut pal_indices: [u8],
     mut sky: [u8],
     mut blk: [u8],
     mut biomes: [u32],
-) -> bool {
+) -> IngApplyResult {
+    let zk: world_mirror.SectionKey = ing_zero_key()
     if buf.len() < ING_HDR_BYTES {
-        return false
+        return ing_result(ING_OUT_INVALID, 0i32, 0i32, 0i32, 0i32, zk)
     }
     let total: u64 = wire.get_u32_le(buf, 0u64).to_u64()
     if total != buf.len() {
-        return false
+        return ing_result(ING_OUT_INVALID, 0i32, 0i32, 0i32, 0i32, zk)
     }
     let op_mode: u8 = buf[4u64]
     let bpe: u8 = buf[5u64]
@@ -378,11 +515,13 @@ priv fn ing_apply_record(
     let long_cnt: u16 = wire.get_u16_le(buf, 26u64)
     let expected: u64 = ing_expected_record_len(op_mode, bpe, flags, pal_len, long_cnt)
     if expected == 0u64 || expected != total {
-        return false
+        return ing_result(ING_OUT_INVALID, dim, sx, sy, sz, zk)
     }
     if op_mode == ING_OP_UNLOAD_SEC {
-        let _: bool = world_mirror.unload_section(mut cm, dim, sx, sy, sz)
-        return true
+        if world_mirror.unload_section(mut cm, dim, sx, sy, sz) {
+            last_dropped = .None
+        }
+        return ing_result(ING_OUT_APPLIED, dim, sx, sy, sz, zk)
     }
     if op_mode == ING_OP_UNLOAD_COL {
         let cy: i32 = -64i32
@@ -390,23 +529,45 @@ priv fn ing_apply_record(
             if world_mirror.section_count(cm) == 0u64 {
                 break
             }
-            let _: bool = world_mirror.unload_section(mut cm, dim, sx, cy, sz)
+            if world_mirror.unload_section(mut cm, dim, sx, cy, sz) {
+                last_dropped = .None
+            }
             cy += 1i32
         }
-        return true
+        return ing_result(ING_OUT_APPLIED, dim, sx, sy, sz, zk)
+    }
+    let evicted: bool = false
+    let victim: world_mirror.SectionKey = zk
+    if !world_mirror.is_section_loaded(cm, dim, sx, sy, sz)
+        && world_mirror.section_count(cm) >= world_mirror.section_max_capacity(cm)
+    {
+        let incoming: world_mirror.SectionKey = world_mirror.SectionKey { dim: dim, sx: sx, sy: sy, sz: sz }
+        let skip_scan: bool = if last_dropped is .Some(prev_d) {
+            world_mirror.section_is_at_least_as_far(incoming, prev_d, anchors)
+        } else {
+            false
+        }
+        if skip_scan {
+            world_mirror.record_section_dropped(mut cm)
+            return ing_result(ING_OUT_DROPPED, dim, sx, sy, sz, zk)
+        }
+        let .Some(v) = world_mirror.evict_farthest_for(mut cm, incoming, anchors) else {
+            last_dropped = .Some(incoming)
+            world_mirror.record_section_dropped(mut cm)
+            return ing_result(ING_OUT_DROPPED, dim, sx, sy, sz, zk)
+        }
+        evicted = true
+        victim = v
     }
     let cur: u64 = ING_HDR_BYTES
+    let uni_st: u32 = 0u32
+    let lut: [u32; 256] = [0u32; 256]
+    let use_paletted: bool = false
+    let pn: u64 = pal_len.to_u64()
     if op_mode == ING_OP_UNIFORM {
-        let st: u32 = wire.get_u16_le(buf, cur).to_u32()
-        let i: u64 = 0u64
-        while i < 4096u64 {
-            states[i] = st
-            i += 1u64
-        }
+        uni_st = wire.get_u16_le(buf, cur).to_u32()
         cur += 8u64
     } else if op_mode == ING_OP_INDIRECT {
-        let lut: [u32; 256] = [0u32; 256]
-        let pn: u64 = pal_len.to_u64()
         let pi: u64 = 0u64
         while pi < pn {
             lut[pi] = wire.get_u16_le(buf, cur + (pi << 1u64)).to_u32()
@@ -418,16 +579,30 @@ priv fn ing_apply_record(
         let mask: u64 = (1u64 << bpe_u) - 1u64
         let idx: u64 = 0u64
         let wi: u64 = 0u64
+        let has_oob: bool = false
         while wi < long_cnt.to_u64() && idx < 4096u64 {
             let word: u64 = wire.get_u64_le(buf, cur + (wi << 3u64))
             let lane: u64 = 0u64
             while lane < epl && idx < 4096u64 {
-                states[idx] = lut[word & mask]
+                let raw_i: u64 = word & mask
+                if raw_i >= pn {
+                    has_oob = true
+                }
+                pal_indices[idx] = raw_i.to_u8()
                 word = word >> bpe_u
                 idx += 1u64
                 lane += 1u64
             }
             wi += 1u64
+        }
+        if has_oob {
+            let ei: u64 = 0u64
+            while ei < 4096u64 {
+                states[ei] = lut[pal_indices[ei].to_u64()]
+                ei += 1u64
+            }
+        } else {
+            use_paletted = true
         }
         cur += long_cnt.to_u64() * 8u64
     } else if op_mode == ING_OP_DIRECT {
@@ -506,13 +681,29 @@ priv fn ing_apply_record(
         }
     }
     let empty_opaque: [u64; 0] = []
-    if has_biomes {
-        let _: bool = world_mirror.load_section(mut cm, dim, sx, sy, sz, states, blk, sky, biomes, empty_opaque)
+    let empty_biomes: [u32; 0] = []
+    let loaded: bool = if op_mode == ING_OP_UNIFORM {
+        if has_biomes {
+            world_mirror.load_section_uniform(mut cm, dim, sx, sy, sz, uni_st, blk, sky, biomes, empty_opaque)
+        } else {
+            world_mirror.load_section_uniform(mut cm, dim, sx, sy, sz, uni_st, blk, sky, empty_biomes, empty_opaque)
+        }
+    } else if use_paletted {
+        if has_biomes {
+            world_mirror.load_section_paletted(mut cm, dim, sx, sy, sz, lut[0u64..pn], pal_indices, blk, sky, biomes, empty_opaque)
+        } else {
+            world_mirror.load_section_paletted(mut cm, dim, sx, sy, sz, lut[0u64..pn], pal_indices, blk, sky, empty_biomes, empty_opaque)
+        }
+    } else if has_biomes {
+        world_mirror.load_section(mut cm, dim, sx, sy, sz, states, blk, sky, biomes, empty_opaque)
     } else {
-        let empty_biomes: [u32; 0] = []
-        let _: bool = world_mirror.load_section(mut cm, dim, sx, sy, sz, states, blk, sky, empty_biomes, empty_opaque)
+        world_mirror.load_section(mut cm, dim, sx, sy, sz, states, blk, sky, empty_biomes, empty_opaque)
     }
-    true
+    if !loaded {
+        world_mirror.record_section_dropped(mut cm)
+        return ing_result(ING_OUT_DROPPED, dim, sx, sy, sz, zk)
+    }
+    ing_result(if evicted { ING_OUT_EVICTED } else { ING_OUT_APPLIED }, dim, sx, sy, sz, victim)
 }
 
 priv fn ing_ring_bounds(ring_addr: u64, max_records: u32) -> (bool, u64, u64, u64) needs { sys.SysC } {
@@ -585,6 +776,9 @@ priv fn drain_chunk_ingest_ring_inner(
     max_records: u32,
     forward_terrain: bool,
     mut unloaded_terrain: bool,
+    anchors: [world_mirror.SectionKey],
+    diag_ring_addr: u64,
+    mut warn_logs: Vec<str>,
 ) -> u32 needs { sys.SysC, RtC } {
     unloaded_terrain = false
     let (ok, cap, head, tail): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, max_records)
@@ -594,42 +788,72 @@ priv fn drain_chunk_ingest_ring_inner(
     let queue_terrain: bool = forward_terrain && rt_gl_aux_terrain_ingest_ready()
     let rec_buf: [u8; 16384] = [0u8; 16384]
     let states: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let pal_indices: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
     let sky: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
     let blk: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
     let biomes: Vec<u32> = Vec.filled<u32>(64u64, 0u32)
-    let drained: u32 = 0u32
+    let consumed: u32 = 0u32
+    let applied: u32 = 0u32
     let wrapped: bool = false
-    while drained < max_records && tail < head {
+    let last_dropped: Option<world_mirror.SectionKey> = .None
+    while consumed < max_records && tail < head {
         let rec_len: u64 = ing_ring_read_next_record(ring_addr, cap, head, mut tail, mut wrapped, mut rec_buf)
         if rec_len == 0u64 {
             break
         }
-        if !ing_apply_record(
+        let res: IngApplyResult = ing_apply_record(
             mut cm,
             rec_buf[0u64..rec_len],
+            anchors,
+            mut last_dropped,
             mut states.view_of_mut(),
+            mut pal_indices.view_of_mut(),
             mut sky.view_of_mut(),
             mut blk.view_of_mut(),
             mut biomes.view_of_mut(),
-        ) {
+        )
+        if res.outcome == ING_OUT_INVALID {
             break
         }
-        if queue_terrain {
-            rt_gl_aux_terrain_enqueue_record(rec_buf[0u64..rec_len])
+        if res.outcome == ING_OUT_EVICTED || res.outcome == ING_OUT_DROPPED {
+            let was_ev: bool = res.outcome == ING_OUT_EVICTED
+            let ev_cnt: u64 = world_mirror.section_evicted_count(cm)
+            let dr_cnt: u64 = world_mirror.section_dropped_count(cm)
+            if ing_should_warn_full(ev_cnt, dr_cnt, was_ev) {
+                let msg: str = ing_format_full_warning(cm, res)
+                if diag_ring_addr != 0u64 {
+                    let _d: bool = dual_ring_diag_push(
+                        diag_ring_addr,
+                        DIAG_SEV_WARN,
+                        DIAG_NO_MOD_SLOT,
+                        "CHUNK_MIRROR_FULL",
+                        msg,
+                    )
+                }
+                warn_logs.push(move msg)
+            }
+        }
+        if res.outcome != ING_OUT_DROPPED {
+            if queue_terrain {
+                rt_gl_aux_terrain_enqueue_record(rec_buf[0u64..rec_len])
+            }
+            applied += 1u32
         }
         tail += rec_len
         sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, tail)
-        drained += 1u32
+        consumed += 1u32
     }
-    drained
+    applied
 }
 
 /// Drains up to `max_records` canonical `ChunkIngestRecord`s from the off-heap
 /// `ChunkIngestRing` at `ring_addr` (`wire.HF_MAIN_CHUNK_BUF_ADDR`) into `cm`.
 ///
 /// Validates the 192-byte `DualRingHeader` (`head`, `tail`, `cap`), handles wrap markers
-/// (`0xFFFFFFFF`), advances `tail` after each committed section, and stops cleanly on an
-/// empty, malformed, or legacy (`"MCHK"`) buffer. Returns the number of records drained.
+/// (`0xFFFFFFFF`), advances `tail` after each valid record, and stops cleanly on an
+/// empty, malformed, or legacy (`"MCHK"`) buffer. Returns the number of records applied;
+/// sections dropped because `cm` is full (with no player anchors to evict against) still
+/// advance `tail` and increment `world_mirror.section_dropped_count`, without counting as applied.
 pub fn drain_chunk_ingest_ring(
     mut cm: world_mirror.ChunkMirror,
     ring_addr: u64,
@@ -641,31 +865,42 @@ pub fn drain_chunk_ingest_ring(
     }
     let rec_buf: [u8; 16384] = [0u8; 16384]
     let states: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let pal_indices: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
     let sky: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
     let blk: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
     let biomes: Vec<u32> = Vec.filled<u32>(64u64, 0u32)
-    let drained: u32 = 0u32
+    let no_anchors: [world_mirror.SectionKey; 0] = []
+    let consumed: u32 = 0u32
+    let applied: u32 = 0u32
     let wrapped: bool = false
-    while drained < max_records && tail < head {
+    let last_dropped: Option<world_mirror.SectionKey> = .None
+    while consumed < max_records && tail < head {
         let rec_len: u64 = ing_ring_read_next_record(ring_addr, cap, head, mut tail, mut wrapped, mut rec_buf)
         if rec_len == 0u64 {
             break
         }
-        if !ing_apply_record(
+        let res: IngApplyResult = ing_apply_record(
             mut cm,
             rec_buf[0u64..rec_len],
+            no_anchors,
+            mut last_dropped,
             mut states.view_of_mut(),
+            mut pal_indices.view_of_mut(),
             mut sky.view_of_mut(),
             mut blk.view_of_mut(),
             mut biomes.view_of_mut(),
-        ) {
+        )
+        if res.outcome == ING_OUT_INVALID {
             break
+        }
+        if res.outcome != ING_OUT_DROPPED {
+            applied += 1u32
         }
         tail += rec_len
         sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, tail)
-        drained += 1u32
+        consumed += 1u32
     }
-    drained
+    applied
 }
 
 /// Synchronizes all active or quarantined `core.loader.slots` entries into `core.mod_count`,
@@ -7443,13 +7678,36 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             }
             if ingest_batch > 0u32 {
                 let t_ring0: u64 = if hook_bit == wire.HOOK_FRAME_BEGIN { std.sys.Clock.now() } else { 0u64 }
+                let anchors: Vec<world_mirror.SectionKey> = Vec.new<world_mirror.SectionKey>()
+                let cur_secs: u64 = world_mirror.section_count(core.world_mirror.chunks)
+                let max_secs: u64 = world_mirror.section_max_capacity(core.world_mirror.chunks)
+                if cur_secs >= max_secs || max_secs - cur_secs < ingest_batch.to_u64() {
+                    rt_refresh_players_for_eviction(mut core)
+                    anchors = rt_collect_eviction_anchors(core.world_mirror.players, core.frame.bytes)
+                }
+                let diag_addr: u64 = if core.diag_ring_addr != 0u64 {
+                    core.diag_ring_addr
+                } else if core.frame.bytes.len() >= wire.HF_DIAG_RING_ADDR + 8u64 {
+                    wire.get_u64_le(core.frame.bytes, wire.HF_DIAG_RING_ADDR)
+                } else {
+                    0u64
+                }
+                let warn_logs: Vec<str> = Vec.new<str>()
                 let _drained_chunks: u32 = drain_chunk_ingest_ring_inner(
                     mut core.world_mirror.chunks,
                     ingest_addr,
                     ingest_batch,
                     terrain_hook_on,
                     mut unloaded_terrain,
+                    anchors.view_of(),
+                    diag_addr,
+                    mut warn_logs,
                 )
+                let wli: u64 = 0u64
+                while wli < warn_logs.len() {
+                    agent.record_log(mut core.agent, DIAG_SEV_WARN, "runtime", warn_logs[wli].clone(), "")
+                    wli += 1u64
+                }
                 if hook_bit == wire.HOOK_FRAME_BEGIN {
                     let t_ring1: u64 = std.sys.Clock.now()
                     if t_ring1 > t_ring0 {
