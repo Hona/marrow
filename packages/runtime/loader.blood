@@ -5197,6 +5197,12 @@ priv fn svc_dispatch_gpu(
         }
         rt_box_put<HostBridge>(bh, move b_bx64)
         svc_reply_u32(out_ptr, out_cap, id)
+    } else if op == marrow.OP_GPU_LIGHT_DRAW {
+        let b_bx65: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl65: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx65)
+        let ok: bool = marrow.queue_light_batch(mut b_sl65[0u64].sim.light_draws, in_bytes)
+        rt_box_put<HostBridge>(bh, move b_bx65)
+        if ok { abi_vtable.SVC_ERR_OK } else { abi_vtable.SVC_ERR_BAD_ARG }
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

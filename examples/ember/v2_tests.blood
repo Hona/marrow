@@ -4915,6 +4915,7 @@ priv layer V2tCountingGpu(
         provide { marrow.SimHost(s) } { marrow.Gpu.decal_draw(material_id, decals_64b) }
     }
     fn light_emit(lights_32b: [u8]) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.light_emit(lights_32b) } }
+    fn light_draw(lights: [marrow.Light]) { provide { marrow.SimHost(s) } { marrow.Gpu.light_draw(lights) } }
     fn post_pass(priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8]) -> u32 {
         provide { marrow.SimHost(s) } { marrow.Gpu.post_pass(priority, blend, reads_depth, frag_spv, push_bytes) }
     }

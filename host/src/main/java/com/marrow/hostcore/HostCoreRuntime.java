@@ -732,6 +732,8 @@ public final class HostCoreRuntime {
     static final int SHADER_SHADOW_CFG_BYTES = 12;
     /** Additive {@code marrow_query} opcode returning requested agent block-probe positions. */
     public static final long QUERY_AGENT_PROBE_BLOCKS = 19L;
+    /** Additive {@code marrow_query} opcode returning the frame's {@code Gpu.light_draw} lights ({@code runtime.QUERY_LIGHTS}). */
+    public static final long QUERY_LIGHTS = 20L;
     /** Maximum unique block positions accepted by {@code POST /probe} and decoded by the host. */
     public static final int MAX_AGENT_PROBE_BLOCKS = 256;
     /** Byte size of one packed little-endian {@link ProbeBlockPos} ({@code dim, x, y, z} as {@code i32}). */
@@ -5388,6 +5390,31 @@ public final class HostCoreRuntime {
             byte[] out = new byte[(int) need];
             queryBuf.getBytes(0L, out, 0, out.length);
             return out;
+        }
+    }
+
+    /**
+     * Copies the answer to a {@code marrow_query} into {@code out} with one native call and no
+     * allocation, for queries of every frame. Returns its length, or {@code 0} when there is none or
+     * {@code out} is too small for it.
+     */
+    public int queryInto(long kind, long arg, byte[] out) {
+        if (!initialized || !backend.isBound()) {
+            return 0;
+        }
+        synchronized (queryLock) {
+            if (queryBuf.byteSize() < out.length) {
+                queryBuf = backend.allocAligned(out.length, HostAbi.ALIGNMENT);
+            }
+            if (queryBuf.address() == 0L) {
+                return 0;
+            }
+            long got = backend.query(kind, arg, queryBuf.address(), out.length);
+            if (got <= 0L || got > out.length) {
+                return 0;
+            }
+            queryBuf.getBytes(0L, out, 0, (int) got);
+            return (int) got;
         }
     }
 

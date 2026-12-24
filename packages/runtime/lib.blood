@@ -73,6 +73,10 @@ pub const QUERY_SHADER_SHADOW_CFG_BYTES: u64 = 12u64
 /// positions (`16` bytes each: `dim: i32`, `x: i32`, `y: i32`, `z: i32`), or `0` when empty.
 pub const QUERY_AGENT_PROBE_BLOCKS: u64 = 19u64
 
+/// Additive `marrow_query` kind (`HostCoreRuntime.QUERY_LIGHTS`) returning the lights that mods drew
+/// with `Gpu.light_draw`, `LIGHT_PACKED_BYTES` each. Read it after `HOOK_WORLD_RENDER_INSTANCED`.
+pub const QUERY_LIGHTS: u64 = 20u64
+
 priv fn clamp_viewport_dim(px: i32, scale: f32) -> i32 {
     let base: i32 = if px > 0i32 { px } else { 1i32 }
     if !std.f32.is_finite(scale) || !(scale > 0.0f32) {
@@ -7980,6 +7984,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         let m_fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
         let m_fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
         rt_flush_mrhi_vfx(bh, m_fbw, m_fbh)
+        rt_lights_take(mut core, bh)
         out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
         let _bones_drop: bool = drain_bridge_bones(bh)
         if gpu.BeamRenderer.count(core.beams) > 0u32 || gpu.BeamRenderer.count(core.beams_alpha) > 0u32 {
@@ -8915,6 +8920,8 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
                 write_query_bytes(buf.view_of()[0u64..written], out_ptr, out_len)
             }
         }
+    } else if kind == QUERY_LIGHTS {
+        write_query_bytes(core_sl79[0u64].lights.view_of(), out_ptr, out_len)
     } else if kind == QUERY_AGENT_PROBE_BLOCKS {
         let need: u64 = agent.probe_blocks_byte_len(core_sl79[0u64].agent)
         if need == 0u64 {

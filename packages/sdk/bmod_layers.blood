@@ -2457,6 +2457,19 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_LIGHT_EMIT, lights_32b)
     }
+    fn light_draw(lights: [Light]) {
+        if lights.len() == 0u64 || !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return }
+        // 16 lights to a call keep the request on the stack.
+        let req: [u8; 1732] = [0u8; 1732]
+        let end: u64 = std.num.min<u64>(lights.len(), LIGHTS_MAX.to_u64())
+        let i: u64 = 0u64
+        while i < end {
+            let next: u64 = std.num.min<u64>(i + 16u64, end)
+            let n: u64 = encode_light_batch_into(lights[i..next], mut req)
+            bmod_call_void(ctx, abi_vtable.SVC_GPU, OP_GPU_LIGHT_DRAW, req[0u64..n])
+            i = next
+        }
+    }
     fn post_pass(priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8]) -> u32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return 0u32 }
         if !gpu_spirv_header_ok(frag_spv) || push_bytes.len() > GPU_MAX_PUSH_BYTES.to_u64() { return 0u32 }

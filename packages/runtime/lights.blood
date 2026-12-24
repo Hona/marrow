@@ -1,0 +1,42 @@
+namespace runtime
+
+// Hands the lights of `Gpu.light_draw` to the host, which draws them with the game's own
+// renderer (`com.marrow.mc264.LightPass`). `QUERY_LIGHTS` reads what this packs.
+
+/// Bytes of one light in a `QUERY_LIGHTS` payload (`24` little-endian `f32`).
+pub const LIGHT_PACKED_BYTES: u64 = 96u64
+
+/// Packs `lights` into `out` for the light shader: 24 numbers each, the six `vec4` of its `uL`, with
+/// positions relative to the camera at `cam`. Replaces what `out` holds and keeps its memory.
+pub fn rt_lights_pack(lights: [marrow.Light], cam: [f64; 3], mut out: Vec<u8>) {
+    out.clear()
+    for l in lights {
+        let v: [f32; 24] = [
+            (l.pos[0u64] - cam[0u64]).to_f32(), (l.pos[1u64] - cam[1u64]).to_f32(), (l.pos[2u64] - cam[2u64]).to_f32(), std.f32.max(l.width, 0.0f32),
+            l.right[0u64], l.right[1u64], l.right[2u64], std.f32.max(l.reach, 0.0f32),
+            l.normal[0u64], l.normal[1u64], l.normal[2u64], std.f32.max(l.haze, 0.0f32),
+            l.path[0u64], l.path[1u64], l.path[2u64], l.path[3u64],
+            l.color[0u64], l.color[1u64], l.color[2u64], l.power,
+            // Shape and flags together stay below 2^24, so an f32 holds them exactly.
+            l.glow, std.f32.max(l.soft, 0.0f32), l.fade, (marrow.light_shape_id(l.shape) | (l.flags & 0x00FF_FF00u32)).to_f32(),
+        ]
+        for x in v { prim.push_f32_le(mut out, x) }
+    }
+}
+
+/// Packs the lights that mods queued since the last frame for the host and empties their queue.
+pub fn rt_lights_take(mut core: RuntimeCore, bh: u64) {
+    core.lights.clear()
+    let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+    if b[0u64].sim.light_draws.len() > 0u64 {
+        let cam: [f64; 3] = [
+            wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS),
+            wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64),
+            wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64),
+        ]
+        rt_lights_pack(b[0u64].sim.light_draws.view_of(), cam, mut core.lights)
+        b[0u64].sim.light_draws.clear()
+    }
+    rt_box_put<HostBridge>(bh, move bx)
+}

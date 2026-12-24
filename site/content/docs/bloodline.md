@@ -65,6 +65,7 @@ css: /docs/marrow.css
 - [Dimensions & portals](first-dimension.md)
 - [Animations](first-animation.md)
 - [Particles & sound](first-effects.md)
+- [Lights](first-lights.md)
 
 ## Systems
 

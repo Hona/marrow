@@ -1394,6 +1394,7 @@ priv layer MinimalGpuV2Compat: Gpu {
     fn vfx_draw(_material_id: u32, _tex_id: u32, _verts_24b: [u8], _indices: [u32]) -> bool { false }
     fn decal_draw(_material_id: u32, _decals_64b: [u8]) -> bool { false }
     fn light_emit(_lights_32b: [u8]) -> bool { false }
+    fn light_draw(_lights: [Light]) {}
     fn post_pass(_priority: i32, _blend: u8, _reads_depth: bool, _frag_spv: [u8], _push_bytes: [u8]) -> u32 { 0u32 }
 }
 
@@ -2465,6 +2466,7 @@ test "sim_host_world_read_player_name_local_explicit_and_missing" {
     }
     // Prefix schema hashes remain accepted.
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x0E35FF827C5260FDu64)
     assert is_compatible_sdk_schema_hash(0xD4CB3CDF305D6FB0u64)
     assert is_compatible_sdk_schema_hash(0xB0DCC11B2FC9317Au64)
     assert is_compatible_sdk_schema_hash(0xADA51886094E9D5Du64)

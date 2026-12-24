@@ -3376,6 +3376,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             SimGpuVfxState.push_lights(mut st.vfx, lights_32b)
         })
     }
+    fn light_draw(lights: [Light]) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            queue_lights(mut st.light_draws, lights)
+        })
+    }
     fn post_pass(priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8]) -> u32 {
         std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
             SimGpuVfxState.push_post_pass(mut st.vfx, priority, blend, reads_depth, frag_spv, push_bytes)

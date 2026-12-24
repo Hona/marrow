@@ -17,6 +17,7 @@ import com.marrow.hostcore.Msh2ShapeReader;
 import com.marrow.hostcore.OffHeapRegion;
 import com.marrow.hostcore.PlayerInvSync;
 import com.marrow.hostcore.PortMirrorContainer;
+import com.marrow.hostcore.RenderFrameSync;
 import com.marrow.hostcore.VersionPolicy;
 import com.marrow.hostcore.WorldEventGate;
 import com.marrow.hostcore.Xxh64;
@@ -61,6 +62,7 @@ import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
 import net.minecraft.client.renderer.entity.NoopRenderer;
+import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.resources.sounds.AbstractTickableSoundInstance;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.client.resources.sounds.SoundInstance;
@@ -97,6 +99,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.util.StringUtil;
+import net.minecraft.util.Util;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -159,6 +162,7 @@ import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
+import org.joml.Matrix4f;
 
 /**
  * Direct-compiled, zero-reflection Minecraft {@code 26.4.1} host adapter.
@@ -173,6 +177,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final HostCoreRuntime runtime;
     private final RenderpearlWorldBridge worldBridge = new RenderpearlWorldBridge();
     private final MarrowOpenAlAudio audio;
+    private final byte[] lightBytes = new byte[LightPass.MAX_LIGHTS * LightPass.LIGHT_BYTES];
+    private LightPass lightPass;
+    private boolean lightsFailed;
     private volatile Minecraft client;
     private boolean textInputOwned;
     private volatile MinecraftServer server;
@@ -3962,11 +3969,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.lastClientLevel = null;
         ad.audio.shutdown();
         ad.worldBridge.close();
+        if (ad.lightPass != null) {
+            ad.lightPass.close();
+            ad.lightPass = null;
+        }
         ad.runtime.shutdown();
     }
 
     /** Applies composable additive camera impulses (shake, roll, FOV kick) to the extracted camera state. */
-    public static void onCameraExtract(net.minecraft.client.renderer.state.level.CameraRenderState state) {
+    public static void onCameraExtract(CameraRenderState state) {
         Mc264Adapter ad = active;
         if (ad != null) {
             ad.worldBridge.applyCameraOffset(state);
@@ -3990,7 +4001,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    public static void onWorldPost() {
+    /** The world is drawn and its depth is still there: mods draw into it now. */
+    public static void onWorldPost(CameraRenderState camera, Matrix4f projection) {
         Mc264Adapter ad = active;
         if (ad != null) {
             Minecraft mc = ad.client;
@@ -4005,6 +4017,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     if (instOut != 0) {
                         ad.runtime.syncClientOutputs(instOut);
                     }
+                    if (mc != null && mc.level != null) {
+                        ad.drawLights(camera, projection);
+                    }
                 }
                 if (wantPost) {
                     ad.runtime.onWorldPost(!wantInst);
@@ -4012,6 +4027,37 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.runtime.drainClientCommands();
             }
             ad.worldBridge.flushWorldPost(mc, ad.runtime);
+        }
+    }
+
+    /** Draws the lights of {@code Gpu.light_draw} over what mods drew and before a Look grades the picture. */
+    private void drawLights(CameraRenderState camera, Matrix4f projection) {
+        if (lightsFailed) {
+            return;
+        }
+        int length = runtime.queryInto(HostCoreRuntime.QUERY_LIGHTS, 0L, lightBytes);
+        if (length < LightPass.LIGHT_BYTES) {
+            if (lightPass != null) {
+                lightPass.skip();
+            }
+            return;
+        }
+        runtime.drainClientCommands();
+        worldBridge.flushWorldPost(client, runtime);
+        try {
+            if (lightPass == null) {
+                lightPass = new LightPass(lightBytes);
+            }
+            // The lights are relative to the frame's camera; an impulse can have moved the one that drew.
+            RenderFrameSync from = runtime.renderFrameSync();
+            Vec3 eye = camera.pos;
+            lightPass.draw(length / LightPass.LIGHT_BYTES, client.gameRenderer.mainRenderTarget(), client.level, eye,
+                (float) (from.getCamX() - eye.x), (float) (from.getCamY() - eye.y), (float) (from.getCamZ() - eye.z),
+                camera.viewRotationMatrix, projection, (Util.getMillis() % 3_600_000L) * 0.001f);
+        } catch (RuntimeException e) {
+            // A mod's lights must not take the game down: go on without them and say so once.
+            lightsFailed = true;
+            runtime.diagnostics().warn("AD264_LIGHTS_OFF", "Gpu.light_draw is off: " + e);
         }
     }
 

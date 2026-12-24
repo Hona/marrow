@@ -430,6 +430,7 @@ priv fn mock_dispatch(
         0x060Du32 => { let _ = encode_u32_resp(mut out, 1u32); mock_finish(lm, 4u64) },
         0x060Eu32 => { let _ = encode_u32_resp(mut out, 101u32); mock_finish(lm, 4u64) },
         0x060Fu32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0619u32 => abi_vtable.SVC_ERR_OK,
 
         // 7: WorldRead
         0x0701u32 => { let _ = encode_u32_resp(mut out, 17u32); mock_finish(lm, 4u64) },
@@ -904,6 +905,9 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
             assert decode_terrain_region_submit_hdr(mock_last_req(s).view_of()) == .Some((2u8, 4u64))
             assert Gpu.terrain_host_pass(3u8) == 1u32
             assert decode_terrain_host_pass_req(mock_last_req(s).view_of()) == .Some(3u8)
+            Gpu.light_draw([Light.orb([1.0, 2.0, 3.0], 0.25f32, [1.0f32, 0.5f32, 0.25f32])])
+            let lit: Vec<Light> = Vec.new<Light>()
+            assert queue_light_batch(mut lit, mock_last_req(s).view_of()) && lit.len() == 1u64
 
             // 7: WorldRead (15)
             assert WorldRead.get_block(0i32, 1i32, 2i32, 3i32) == 17u32
@@ -996,9 +1000,9 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
         }
     }
 
-    // Verify all 137 distinct opcodes ran and every call forwarded `ctx` + valid `(svc_id, op)`.
+    // Verify all 137 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
     let ok: bool = std.sync.Shared.with_mutex<MockInvokerState, bool>(s, |mut st: MockInvokerState| -> bool {
-        if st.calls.len() != 136u64 {
+        if st.calls.len() != 137u64 {
             return false
         }
         let i: u64 = 0u64

@@ -1,0 +1,290 @@
+namespace marrow
+
+// Lights that a mod draws for one frame: `Gpu.light_draw`.
+//
+// One `Light` is both the thing that glows and the light it gives. The renderer lights the
+// surfaces around it, lets the air glow, and traces shadows through the blocks between them,
+// so nothing here needs a texture, a mesh or a shader.
+
+/// Most lights drawn in one frame; `Gpu.light_draw` drops what comes after.
+pub const LIGHTS_MAX: u32 = 256u32
+
+/// Encoded byte length of one `Light` (`108` bytes).
+pub const LIGHT_WIRE_BYTES: u64 = 108u64
+
+/// Draws the core from whole `1/16` block pixels, like a Minecraft texture.
+pub const LIGHT_PIXEL: u32 = 1u32 << 8u32
+/// Lets the light through blocks. Cheaper: use it for small lights near a shadowed one.
+pub const LIGHT_NO_SHADOW: u32 = 1u32 << 9u32
+
+/// What a `Light` looks like.
+@derive(Copy)
+pub enum LightShape {
+    /// A ball.
+    Orb,
+    /// A straight line through the air, round like a rod.
+    Beam,
+    /// A straight line painted on a plane.
+    Stroke,
+    /// A circle, or a part of one, painted on a plane.
+    Ring,
+    /// No light at all: a shell of air that bends the picture behind it.
+    Lens,
+}
+
+/// A light for one frame. Start from `Light.orb`, `Light.beam`, `Light.stroke` or `Light.ring`
+/// and change the fields that matter. Colors are linear, not sRGB.
+@derive(Copy)
+pub struct Light {
+    /// What it looks like.
+    pub shape: LightShape
+    /// World position: the middle of an orb or a plane, or the start of a beam.
+    pub pos: [f64; 3]
+    /// From the start to the end of a beam, or the plane's right (unit length).
+    pub right: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    /// The plane's normal (unit length). Its up is `cross(normal, right)`.
+    pub normal: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    /// A stroke's two ends in the plane `(x0, y0, x1, y1)`, or a ring's
+    /// `(radius, first angle, sweep, 0)` in blocks and radians.
+    pub path: [f32; 4] = [0.0f32; 4]
+    /// Linear color.
+    pub color: [f32; 3] = [1.0f32; 3]
+    /// Light it throws on surfaces. Below zero it takes light away instead.
+    pub power: f32 = 1.0f32
+    /// How bright the thing itself looks. Above `1` the middle goes white.
+    pub glow: f32 = 4.0f32
+    /// Half of its thickness in blocks (`0` hides it and keeps its light).
+    pub width: f32 = 0.0625f32
+    /// How far its light gets, in blocks.
+    pub reach: f32 = 8.0f32
+    /// How much the air around it glows.
+    pub haze: f32 = 0.05f32
+    /// Size of the source for its shadows: bigger is softer.
+    pub soft: f32 = 0.15f32
+    /// How much of it is gone, from `0` to `1`, one pixel after another.
+    pub fade: f32 = 0.0f32
+    /// `LIGHT_*` flags.
+    pub flags: u32 = LIGHT_PIXEL
+}
+
+/// A ball of light of radius `width` around `pos`.
+pub fn Light.orb(pos: [f64; 3], width: f32, color: [f32; 3]) -> Light {
+    Light { shape: .Orb, pos, width, color }
+}
+
+/// A rod of light from `from` to `to`.
+pub fn Light.beam(from: [f64; 3], to: [f64; 3], width: f32, color: [f32; 3]) -> Light {
+    let right: [f32; 3] = [
+        (to[0u64] - from[0u64]).to_f32(),
+        (to[1u64] - from[1u64]).to_f32(),
+        (to[2u64] - from[2u64]).to_f32(),
+    ]
+    Light { shape: .Beam, pos: from, right, width, color }
+}
+
+/// A line of light painted on the plane at `pos`, between the plane points `a` and `b`.
+pub fn Light.stroke(
+    pos: [f64; 3],
+    right: [f32; 3],
+    normal: [f32; 3],
+    a: [f32; 2],
+    b: [f32; 2],
+    width: f32,
+    color: [f32; 3],
+) -> Light {
+    Light { shape: .Stroke, pos, right, normal, path: [a[0u64], a[1u64], b[0u64], b[1u64]], width, color }
+}
+
+/// A circle of light painted on the plane at `pos`. `sweep` in radians draws a part of it,
+/// from the angle `start` on; `6.2831855` is all of it.
+pub fn Light.ring(
+    pos: [f64; 3],
+    right: [f32; 3],
+    normal: [f32; 3],
+    radius: f32,
+    start: f32,
+    sweep: f32,
+    width: f32,
+    color: [f32; 3],
+) -> Light {
+    Light { shape: .Ring, pos, right, normal, path: [radius, start, sweep, 0.0f32], width, color }
+}
+
+/// A shell of air of radius `radius` and thickness `thick` around `pos` that bends what is behind
+/// it by up to `bend` blocks: outwards like the front of a blast, or inwards when below zero, like
+/// something very heavy (with a small `radius`). Up to four in one frame.
+pub fn Light.lens(pos: [f64; 3], radius: f32, thick: f32, bend: f32) -> Light {
+    Light { shape: .Lens, pos, width: radius, soft: thick, glow: bend, color: [0.0f32; 3], power: 0.0f32, reach: 0.0f32, haze: 0.0f32 }
+}
+
+/// Returns the number of a shape in the low byte of an encoded light.
+pub fn light_shape_id(s: LightShape) -> u32 {
+    match s {
+        .Orb => 0u32,
+        .Beam => 1u32,
+        .Stroke => 2u32,
+        .Ring => 3u32,
+        .Lens => 4u32,
+    }
+}
+
+priv fn light_shape_of(id: u32) -> Option<LightShape> {
+    match id {
+        0u32 => .Some(.Orb),
+        1u32 => .Some(.Beam),
+        2u32 => .Some(.Stroke),
+        3u32 => .Some(.Ring),
+        4u32 => .Some(.Lens),
+        _ => .None,
+    }
+}
+
+/// Appends `lights` to `queue` until it holds `LIGHTS_MAX`.
+pub fn queue_lights(mut queue: Vec<Light>, lights: [Light]) {
+    let i: u64 = 0u64
+    while i < lights.len() && queue.len() < LIGHTS_MAX.to_u64() {
+        queue.push(lights[i])
+        i += 1u64
+    }
+}
+
+/// Encodes a `Gpu.light_draw` request into `out` (`u32 count`, then `LIGHT_WIRE_BYTES` for each)
+/// and returns its length, or `0` when `out` is too small or `lights` holds over `LIGHTS_MAX`.
+@budget(max_heap_allocs: 0)
+pub fn encode_light_batch_into(lights: [Light], mut out: [u8]) -> u64 {
+    let n: u64 = lights.len()
+    let total: u64 = 4u64 + n * LIGHT_WIRE_BYTES
+    if n > LIGHTS_MAX.to_u64() || out.len() < total {
+        return 0u64
+    }
+    wire.put_u32_le(mut out, 0u64, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let l: Light = lights[i]
+        let at: u64 = 4u64 + i * LIGHT_WIRE_BYTES
+        for k in 0u64..3u64 {
+            wire.put_f64_le(mut out, at + k * 8u64, l.pos[k])
+            wire.put_f32_le(mut out, at + 24u64 + k * 4u64, l.right[k])
+            wire.put_f32_le(mut out, at + 36u64 + k * 4u64, l.normal[k])
+            wire.put_f32_le(mut out, at + 64u64 + k * 4u64, l.color[k])
+        }
+        for k in 0u64..4u64 { wire.put_f32_le(mut out, at + 48u64 + k * 4u64, l.path[k]) }
+        wire.put_f32_le(mut out, at + 76u64, l.power)
+        wire.put_f32_le(mut out, at + 80u64, l.glow)
+        wire.put_f32_le(mut out, at + 84u64, l.width)
+        wire.put_f32_le(mut out, at + 88u64, l.reach)
+        wire.put_f32_le(mut out, at + 92u64, l.haze)
+        wire.put_f32_le(mut out, at + 96u64, l.soft)
+        wire.put_f32_le(mut out, at + 100u64, l.fade)
+        wire.put_u32_le(mut out, at + 104u64, light_shape_id(l.shape) | (l.flags & 0xFFFF_FF00u32))
+        i += 1u64
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_light(src: [u8]) -> Option<Light> {
+    let i: u64 = 0u64
+    while i < 3u64 {
+        if !std.f64.is_finite(wire.get_f64_le(src, i * 8u64)) { return .None }
+        i += 1u64
+    }
+    i = 24u64
+    while i < 104u64 {
+        if !std.f32.is_finite(wire.get_f32_le(src, i)) { return .None }
+        i += 4u64
+    }
+    let bits: u32 = wire.get_u32_le(src, 104u64)
+    let .Some(shape) = light_shape_of(bits & 0xFFu32) else { return .None }
+    let l: Light = Light.orb([0.0f64; 3], 0.0f32, [0.0f32; 3])
+    for k in 0u64..3u64 {
+        l.pos[k] = wire.get_f64_le(src, k * 8u64)
+        l.right[k] = wire.get_f32_le(src, 24u64 + k * 4u64)
+        l.normal[k] = wire.get_f32_le(src, 36u64 + k * 4u64)
+        l.color[k] = wire.get_f32_le(src, 64u64 + k * 4u64)
+    }
+    for k in 0u64..4u64 { l.path[k] = wire.get_f32_le(src, 48u64 + k * 4u64) }
+    l.power = wire.get_f32_le(src, 76u64)
+    l.glow = wire.get_f32_le(src, 80u64)
+    l.width = wire.get_f32_le(src, 84u64)
+    l.reach = wire.get_f32_le(src, 88u64)
+    l.haze = wire.get_f32_le(src, 92u64)
+    l.soft = wire.get_f32_le(src, 96u64)
+    l.fade = wire.get_f32_le(src, 100u64)
+    l.shape = shape
+    l.flags = bits & 0xFFFF_FF00u32
+    .Some(l)
+}
+
+/// Decodes a `Gpu.light_draw` request onto `queue`, which keeps at most `LIGHTS_MAX` lights.
+/// Returns `false` and leaves `queue` as it was when the request is cut short, has too many
+/// lights, or holds an unknown shape or a number that is not finite.
+pub fn queue_light_batch(mut queue: Vec<Light>, req: [u8]) -> bool {
+    if req.len() < 4u64 { return false }
+    let n_u32: u32 = wire.get_u32_le(req, 0u64)
+    let n: u64 = n_u32.to_u64()
+    if n_u32 > LIGHTS_MAX || req.len() != 4u64 + n * LIGHT_WIRE_BYTES {
+        return false
+    }
+    let start: u64 = queue.len()
+    let i: u64 = 0u64
+    while i < n {
+        let at: u64 = 4u64 + i * LIGHT_WIRE_BYTES
+        let .Some(l) = decode_light(req[at..(at + LIGHT_WIRE_BYTES)]) else {
+            queue.truncate(start)
+            return false
+        }
+        if queue.len() < LIGHTS_MAX.to_u64() { queue.push(l) }
+        i += 1u64
+    }
+    true
+}
+
+test "light_batch_round_trips_and_rejects_bad_input" {
+    let ring: Light = Light.ring([1.5, 64.0, -2.25], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], 2.0f32, 0.5f32, 3.0f32, 0.125f32, [1.0f32, 0.5f32, 0.25f32])
+    ring.power = -3.0f32
+    ring.flags = LIGHT_NO_SHADOW
+    let beam: Light = Light.beam([0.0, 1.0, 2.0], [4.0, 1.0, 2.0], 0.1f32, [0.2f32, 0.4f32, 0.8f32])
+    let req: Vec<u8> = Vec.filled<u8>(4u64 + 2u64 * LIGHT_WIRE_BYTES, 0u8)
+    assert encode_light_batch_into([ring, beam], mut req.view_of_mut()) == req.len()
+    let short: [u8; 219] = [0u8; 219]
+    assert encode_light_batch_into([ring, beam], mut short) == 0u64
+
+    let got: Vec<Light> = Vec.new<Light>()
+    assert queue_light_batch(mut got, req.view_of())
+    assert got.len() == 2u64
+    assert got[0u64].pos[2u64] == -2.25 && got[0u64].path[2u64] == 3.0f32 && got[0u64].power == -3.0f32
+    assert light_shape_id(got[0u64].shape) == 3u32 && got[0u64].flags == LIGHT_NO_SHADOW
+    assert light_shape_id(got[1u64].shape) == 1u32 && got[1u64].right[0u64] == 4.0f32 && got[1u64].flags == LIGHT_PIXEL
+    let again: Vec<u8> = Vec.filled<u8>(req.len(), 0u8)
+    assert encode_light_batch_into(got.view_of(), mut again.view_of_mut()) == req.len()
+    assert again.view_of() == req.view_of()
+
+    // A bad second light must not leave the first one behind.
+    assert !queue_light_batch(mut got, req.view_of()[0u64..(req.len() - 1u64)])
+    assert !queue_light_batch(mut got, req.view_of()[0u64..3u64])
+    let nan: Vec<u8> = req.clone()
+    wire.put_u32_le(mut nan.view_of_mut(), 4u64 + LIGHT_WIRE_BYTES + 24u64, std.f32.NAN.to_bits())
+    assert !queue_light_batch(mut got, nan.view_of())
+    let shape: Vec<u8> = req.clone()
+    shape[req.len() - 4u64] = 9u8
+    assert !queue_light_batch(mut got, shape.view_of())
+    let many: [u8; 4] = [1u8, 1u8, 0u8, 0u8]
+    assert !queue_light_batch(mut got, many)
+    assert got.len() == 2u64
+}
+
+test "the light queue stops at LIGHTS_MAX" {
+    let one: Light = Light.orb([0.0f64; 3], 0.1f32, [1.0f32; 3])
+    let queue: Vec<Light> = Vec.new<Light>()
+    let i: u64 = 0u64
+    while i < 100u64 {
+        queue_lights(mut queue, [one, one, one])
+        i += 1u64
+    }
+    assert queue.len() == LIGHTS_MAX.to_u64()
+    let req: [u8; 112] = [0u8; 112]
+    assert encode_light_batch_into([one], mut req) == 112u64
+    assert queue_light_batch(mut queue, req)
+    assert queue.len() == LIGHTS_MAX.to_u64()
+}

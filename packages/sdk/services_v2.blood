@@ -925,9 +925,15 @@ pub shareable service Gpu {
     /// Queues packed 64-byte `std140` camera-relative `DecalDesc` records.
     fn decal_draw(_material_id: u32, _decals_64b: [u8]) -> bool
     /// Queues packed 32-byte `std140` camera-relative `DynamicLight` records (up to 16 per frame).
+    /// They light only the meshes of `mesh_draw_instanced`; `light_draw` lights the vanilla world.
     fn light_emit(_lights_32b: [u8]) -> bool
     /// Validates and queues a fullscreen SPIR-V post-processing pass (returns handle `>= 16`, or `0`).
-    fn post_pass(_priority: i32, _blend: u8, _reads_depth: bool, _frag_spv: [u8], _push_bytes: [u8]) -> u32}
+    fn post_pass(_priority: i32, _blend: u8, _reads_depth: bool, _frag_spv: [u8], _push_bytes: [u8]) -> u32
+    /// Draws `lights` for this frame (up to `LIGHTS_MAX`): the glowing shapes, the light they throw
+    /// on surfaces and air, and their shadows from blocks and from what is on the screen. Call it
+    /// every frame from `on_world_render_instanced`.
+    fn light_draw(_lights: [Light])
+}
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
 /// raycasts, lighting, entity bounds, player lists, and inventory slot reads.

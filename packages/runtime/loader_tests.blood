@@ -661,7 +661,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 189u32
+        assert total_ops == 190u32
 
         // Contiguous WorldRead opcodes through OP_WR_ENTITY_GET (0x0718) and bounds check at 0x0719.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -972,6 +972,7 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
                 assert marrow.Gpu.tex_destroy(tid)
                 marrow.Gpu.line_draw([lt_sample_beam_seg()], false)
                 marrow.Gpu.beam_draw([lt_sample_beam_seg()], true)
+                marrow.Gpu.light_draw([marrow.Light.orb([1.0, 2.0, 3.0], 0.25f32, [1.0f32, 0.5f32, 0.25f32])])
                 let mv32: [u8; 32] = [0x22u8; 32]
                 let mi3: [u32; 3] = [0u32, 0u32, 0u32]
                 let mid2: u32 = marrow.Gpu.mesh_upload_v32(0xC0DEu64, mv32, mi3, 0x03u32)
@@ -1074,7 +1075,7 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
         }
 
         let distinct: u64 = std.sync.Shared.with_mutex<Vec<u32>, u64>(seen, |mut v: Vec<u32>| -> u64 { v.len() })
-        assert distinct == 128u64
+        assert distinct == 129u64
     }
 }
 
