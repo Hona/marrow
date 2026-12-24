@@ -41,18 +41,18 @@ Every Blood file in this repository must compile cleanly on **`blood 0.0.22`** a
 ## 1. Public Vocabulary & Strict-DAG Workspace
 
 ### 1.1 Public Names
-- **Marrow:** The mod loader, native CLI (`marrow`), public Blood SDK (`namespace marrow`), and 10-function C ABI (`marrow_*`).
+- **Marrow:** The mod loader, native CLI (`marrow`), public Blood SDK (`namespace marrow`), and 17-function C ABI (`marrow_*`).
 - **Bloodstream:** The first-party shader mod ([MarrowMC/bloodstream](https://github.com/MarrowMC/bloodstream)), backed by `packages/core/glsl` and `packages/engine/gpu`.
 - **`.clot`:** Immutable, BLAKE3-256-verified, `mmap`-mounted fused pack image (`pack.clot`). Single-mod source archive: `.marrow`; manifest: `marrow.blood` (listed in `package.blood` `unloaded`); lockfiles: `marrow.lock` / `marrow.lock.json` and `<world>/.marrow/pack.lock.json`.
 
-### 1.2 Workspace DAG (`66` Packages, `256` Edges, `Tier 0..7`)
+### 1.2 Workspace DAG (`67` Packages, `258` Edges, `Tier 0..7`)
 Enforced by `marrow check . --strict-wiring` (`package_tier` in `cli/cmd_new_check.blood`). `Tier(dep) < Tier(pkg)` holds across Tiers `0..5` and `7`; acyclic `Tier 6 -> Tier 6` mod dependencies are permitted.
 
 | Tier | Count | Packages |
 |---:|---:|---|
 | `0` | 1 | `prim` (`caps: []`, `deps: []`, includes `FACE_*`) |
 | `1` | 22 | `audio`, `bcfg`, `cmd`, `expr`, `font`, `gl_api`, `graph`, `http`, `image`, `input`, `math`, `nbt`, `pack`, `resource`, `rhi`, `semver`, `sys`, `text`, `theme`, `thermo`, `wire`, `zip` |
-| `2` | 22 | `abi_vtable`, `ai`, `anim`, `chunk`, `combat`, `component`, `content`, `craft`, `datapack`, `diag`, `glsl`, `launcher`, `layout`, `manifest`, `mesh`, `net`, `noise`, `particle`, `portal`, `save`, `schematic`, `video` |
+| `2` | 23 | `abi_vtable`, `ai`, `anim`, `chunk`, `collide`, `combat`, `component`, `content`, `craft`, `datapack`, `diag`, `glsl`, `launcher`, `layout`, `manifest`, `mesh`, `net`, `noise`, `particle`, `portal`, `save`, `schematic`, `video` |
 | `3` | 9 | `bot`, `gpu`, `importer`, `marrow` (`packages/sdk`), `progress`, `storage`, `world_mirror`, `world_pool`, `worldgen` |
 | `4` | 1 | `ui` (pure Blood, no `gl_api` or `sys` FFI) |
 | `5` | 4 | `agent`, `cli`, `kit_studio`, `kit_vanilla` |
@@ -74,7 +74,7 @@ External `MarrowMC/*` mod repositories live outside this repo: `bloodstream`, `v
 - `wire.CHUNK_BUF_MAGIC = 0x4D43484B` (`"MCHK"`)
 - `HOOK_*`: 46 canonical hooks (bits `0..45`) in the 64-bit `active_hooks_mask` at `HostFrame` `0x010`. When a bit is `0`, Java skips the FFM crossing.
 - **5 disjoint `192 B` cache-line-padded SPSC rings** (`DualRingHeader`: `head` at `0`, `tail` at `64`, `cap` at `128`, `dropped` at `136`), anchored at `HostFrame` `0x3D0..0x3F0`: `clientEventRingAddr`, `serverEventRingAddr`, `clientCmdRingAddr`, `serverCmdRingAddr`, and `diagRingAddr`.
-- **10 exported C ABI entrypoints** (`packages/runtime/lib.blood`): `marrow_abi_version`, `marrow_init`, `marrow_shutdown`, `marrow_dispatch`, `marrow_on_resize`, `marrow_poll_control`, `marrow_reload_mod`, `marrow_mmap_clot`, `marrow_query`, and `marrow_set_config`. (Internal runtime callbacks `mrt_svc_dispatch` and `mrt_vtp_mesh_worker` are also exported for `.bmod` vtables and worker threads.)
+- **17 exported C ABI entrypoints** (`packages/runtime/lib.blood` and `packages/runtime/moves.blood`): `marrow_abi_version`, `marrow_init`, `marrow_shutdown`, `marrow_dispatch`, `marrow_on_resize`, `marrow_poll_control`, `marrow_reload_mod`, `marrow_mmap_clot`, `marrow_query`, `marrow_set_config`, and the entity move world (`marrow_move_new`, `marrow_move_free`, `marrow_move_shape`, `marrow_move_section`, `marrow_move_block`, `marrow_move_drop`, `marrow_move`). (Internal runtime callbacks `mrt_svc_dispatch` and `mrt_vtp_mesh_worker` are also exported for `.bmod` vtables and worker threads.)
 
 ---
 

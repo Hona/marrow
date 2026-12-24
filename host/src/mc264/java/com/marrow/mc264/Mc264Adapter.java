@@ -7468,6 +7468,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || chunk == null || chunk.isEmpty()) {
             return;
         }
+        EntityMoves.onChunkSetLoaded(chunk);
         if (!loaded && ad.hasTrackedChunkGen && chunk.getLevel() instanceof ServerLevel sl) {
             MinecraftServer srv = sl.getServer();
             if (srv != null && Thread.currentThread() == srv.getRunningThread()) {
@@ -9058,6 +9059,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.pendingHandshakes.clear();
             ad.transientToMcId.clear();
             ad.acts.stop(srv);
+            EntityMoves.stop(srv);
             ad.serverPlayerInvHashes.clear();
             ad.serverPlayerInvGens.clear();
             ad.serverItemDetails.resetLocal();

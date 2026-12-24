@@ -23,6 +23,7 @@ public final class Mc264Hooks {
     public static final String ADAPTER = "com/marrow/mc264/Mc264Adapter";
     public static final String CREATIVE_TAB_PAGES = "com/marrow/mc264/CreativeTabPages";
     public static final String BRIDGE = "com/marrow/bridge/MarrowBridge";
+    public static final String ENTITY_MOVES = "com/marrow/mc264/EntityMoves";
 
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
@@ -55,6 +56,9 @@ public final class Mc264Hooks {
     public static final String CLS_SERVER_PLAYER_GAME_MODE = "net/minecraft/server/level/ServerPlayerGameMode";
     public static final String CLS_COMMANDS = "net/minecraft/commands/Commands";
     public static final String CLS_ENTITY = "net/minecraft/world/entity/Entity";
+    public static final String CLS_SERVER_ENTITY_CALLBACKS =
+        "net/minecraft/server/level/ServerLevel$EntityCallbacks";
+    public static final String CLS_ORE_FEATURE = "net/minecraft/world/level/levelgen/feature/OreFeature";
     public static final String CLS_ENTITY_TYPE = "net/minecraft/world/entity/EntityType";
     public static final String CLS_ENTITY_STORAGE = "net/minecraft/world/level/chunk/storage/EntityStorage";
     public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
@@ -159,6 +163,17 @@ public final class Mc264Hooks {
             Hook.tail("setLoaded", "(Z)V",
                 ADAPTER, "onLevelChunkSetLoaded", "(Lnet/minecraft/world/level/chunk/LevelChunk;Z)V",
                 Arg.THIS, Arg.iload(1)),
+            // Right after the section itself changed, before neighbours and entities can react to it.
+            Hook.afterInvoke(
+                "setBlockState",
+                "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Lnet/minecraft/world/level/block/state/BlockState;",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/chunk/LevelChunkSection",
+                    "setBlockState",
+                    "(IIILnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/world/level/block/state/BlockState;"),
+                ENTITY_MOVES, "onBlockSet",
+                "(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V",
+                Arg.THIS, Arg.aload(1), Arg.aload(2)),
             // Fire after markUnsaved so no-op setBlockState calls (air->air or identical state) are skipped.
             Hook.afterInvoke(
                 "setBlockState",
@@ -248,7 +263,28 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
                 Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3))
         )),
+        // Ore features write straight into the sections; "/place feature" runs one in a live level.
+        Map.entry(CLS_ORE_FEATURE, List.of(
+            Hook.head("place",
+                "(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z",
+                ENTITY_MOVES, "onOrePlace",
+                "(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;)V",
+                Arg.aload(1), Arg.aload(4))
+        )),
+        Map.entry(CLS_SERVER_ENTITY_CALLBACKS, List.of(
+            Hook.head("onTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V",
+                ENTITY_MOVES, "onTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1)),
+            Hook.head("onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V",
+                ENTITY_MOVES, "onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1))
+        )),
         Map.entry(CLS_ENTITY, List.of(
+            // A null answer means "not mine": the game's own code runs as if the hook were not there.
+            Hook.headOverrideRef(
+                "collide",
+                "(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;",
+                ENTITY_MOVES, "collide",
+                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;",
+                Arg.THIS, Arg.aload(1)),
             // Allow seated non-ENT_SAVEABLE MarrowEntity vehicles to accept riders on the server
             // while keeping EntityType.canSerialize() == false (builder.noSave()).
             Hook.redirectInvoke(

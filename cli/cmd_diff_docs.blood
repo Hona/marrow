@@ -1758,6 +1758,7 @@ pub fn doc_package_summary(pkg: str) -> str {
     else if pkg == "craft" { "TagStore, RecipeIndex, iterative flat-DAG AutocraftSolver, and fixed-point EmcSolver." }
     else if pkg == "content" { "Declarative binary definitions for blocks, items, tools, armor, fluids, chemicals, entities, loot, and configs." }
     else if pkg == "combat" { "Mining, weapon, armor, energy-shield, durability, enchantments, status effects, and modular tool math." }
+    else if pkg == "collide" { "Live copy of block collision shapes per section and the vanilla-exact mob movement solver." }
     else if pkg == "ai" { "Generational SoA EntityWorld, SpatialGrid3D, swept AABB physics, bounded A* pathfinding, and GoalRunner." }
     else if pkg == "noise" { "Xoroshiro128++, Perlin/Normal/Worley noise, iterative DensityGraph, 6D biomes, surface rules, and structures." }
     else if pkg == "chunk" { "Standalone native 16x16x16 culled & greedy chunk mesher, smooth AO, 47-tile CTM LUT, and frustum culler." }
@@ -1792,7 +1793,7 @@ pub fn doc_package_summary(pkg: str) -> str {
     else if pkg == "gpu" { "3D mesh/beam batching, icon atlas helpers, and frozen Bloodstream shader/FBO helpers." }
     else if pkg == "ui" { "Pure-Blood integer-snapped immediate-mode UI with live semantic tree emission." }
     else if pkg == "agent" { "Loopback HTTP/1.1 control server, VirtualClock, and 3-in-60 trap quarantine." }
-    else if pkg == "runtime" { "Single fused native library exporting the 10-function marrow_* C ABI." }
+    else if pkg == "runtime" { "Single fused native library exporting the 17-function marrow_* C ABI." }
     else if pkg == "sys" { "Thin cross-platform C11 shim for dynload, mmap, IPC, and worker pool (plus native Metal 3 on macOS)." }
     else if pkg == "worldgen" { "Deterministic bare-metal world generation pipeline, chunk buffer, and feature placement." }
     else if pkg == "cli" { "Single native marrow CLI for scaffolding, DAG checks, building, fusing, testing, and docs." }
@@ -3697,7 +3698,7 @@ test "docs_all_workspace_packages_have_summaries" {
             .None => { assert false; return },
         }
         let members: Vec<str> = doc_parse_workspace_members(ws_src)
-        assert members.len() == 66u64
+        assert members.len() == 67u64
         let i: u64 = 0u64
         while i < members.len() {
             let m: str = members[i].clone()

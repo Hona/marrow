@@ -1,0 +1,208 @@
+namespace runtime
+
+// C ABI for entity movement against blocks (`collide.MoveWorld`).
+//
+// A move world is independent of the runtime started by `marrow_init`: the host makes one for a
+// server and uses it from that server's thread only. Using one handle from two threads at once is
+// a caller error and stops the process, as for every shared `std.hot` box.
+
+/// Length of the `f64` array `marrow_move` reads and writes.
+///
+/// `0..6` bounding box (lowest corner, highest corner), `6..9` movement, `9` step height,
+/// `10` non-zero when on the ground, `11` dimension, `12..15` result: the movement left, or the
+/// section coordinates of the section to add.
+pub const MOVE_WORDS: u64 = 15u64
+
+/// `marrow_move` wrote the movement left.
+pub const MOVE_DONE: i32 = 0i32
+
+/// `marrow_move` wrote which section it needs.
+pub const MOVE_MISSING: i32 = 1i32
+
+/// `marrow_move` cannot answer; use the game's own code.
+pub const MOVE_DECLINED: i32 = 2i32
+
+/// C ABI: makes an empty move world and returns its handle.
+@export("marrow_move_new")
+pub fn c_move_new() -> u64 {
+    rt_slot_new<collide.MoveWorld>(collide.MoveWorld.new())
+}
+
+/// C ABI: frees a move world. `world` must not be used again. Zero is ignored.
+@export("marrow_move_free")
+pub fn c_move_free(world: u64) {
+    if world != 0u64 {
+        let _: bool = rt_slot_try_drop<collide.MoveWorld>(world)
+    }
+}
+
+/// C ABI: adds a collision shape and returns its id, or `-1` when it is not usable.
+/// `xs`, `ys` and `zs` are the cuts along each axis; `cells` is non-zero where solid, ordered as
+/// `collide.ShapeTable.add` wants it.
+@export("marrow_move_shape")
+pub fn c_move_shape(world: u64, xs: [f64], ys: [f64], zs: [f64], cells: [u8]) -> i32 {
+    if world == 0u64 {
+        return -1i32
+    }
+    let solid: Vec<bool> = Vec.new<bool>()
+    for c in cells {
+        solid.push(c != 0u8)
+    }
+    let bx: std.Box<collide.MoveWorld> = rt_box_take<collide.MoveWorld>(world)
+    let id: i32 = {
+        let view: [collide.MoveWorld] = std.Box.view_of_mut<collide.MoveWorld>(mut bx)
+        match collide.ShapeTable.add(mut view[0].shapes, xs, ys, zs, solid) {
+            .Some(v) => v.to_i32(),
+            .None => -1i32,
+        }
+    }
+    rt_box_put<collide.MoveWorld>(world, move bx)
+    id
+}
+
+/// C ABI: stores the shape ids of one section, or a section of only air when `ids` is empty.
+/// Returns `0`, or `-1` when it cannot be stored.
+@export("marrow_move_section")
+pub fn c_move_section(world: u64, dim: i32, x: i32, y: i32, z: i32, ids: [u16]) -> i32 {
+    if world == 0u64 || dim < 0i32 {
+        return -1i32
+    }
+    let bx: std.Box<collide.MoveWorld> = rt_box_take<collide.MoveWorld>(world)
+    let ok: bool = {
+        let view: [collide.MoveWorld] = std.Box.view_of_mut<collide.MoveWorld>(mut bx)
+        collide.SectionStore.put(mut view[0].sections, dim.to_u32(), x.to_i64(), y.to_i64(), z.to_i64(), ids)
+    }
+    rt_box_put<collide.MoveWorld>(world, move bx)
+    if ok { 0i32 } else { -1i32 }
+}
+
+/// C ABI: records that the block at a world position now has collision shape `shape`.
+@export("marrow_move_block")
+pub fn c_move_block(world: u64, dim: i32, x: i32, y: i32, z: i32, shape: i32) {
+    if world == 0u64 || dim < 0i32 {
+        return
+    }
+    let bx: std.Box<collide.MoveWorld> = rt_box_take<collide.MoveWorld>(world)
+    {
+        let view: [collide.MoveWorld] = std.Box.view_of_mut<collide.MoveWorld>(mut bx)
+        collide.SectionStore.set_block(
+            mut view[0].sections, dim.to_u32(), x.to_i64(), y.to_i64(), z.to_i64(),
+            (shape & 0xFFFFi32).to_u16(),
+        )
+    }
+    rt_box_put<collide.MoveWorld>(world, move bx)
+}
+
+/// C ABI: forgets the sections `min_y..=max_y` of one chunk.
+@export("marrow_move_drop")
+pub fn c_move_drop(world: u64, dim: i32, x: i32, z: i32, min_y: i32, max_y: i32) {
+    if world == 0u64 || dim < 0i32 || min_y < -512i32 || max_y > 511i32 {
+        return
+    }
+    let bx: std.Box<collide.MoveWorld> = rt_box_take<collide.MoveWorld>(world)
+    {
+        let view: [collide.MoveWorld] = std.Box.view_of_mut<collide.MoveWorld>(mut bx)
+        let y: i64 = min_y.to_i64()
+        while y <= max_y.to_i64() {
+            collide.SectionStore.remove(mut view[0].sections, dim.to_u32(), x.to_i64(), y, z.to_i64())
+            y += 1i64
+        }
+    }
+    rt_box_put<collide.MoveWorld>(world, move bx)
+}
+
+/// C ABI: works out one move. `m` holds `MOVE_WORDS` values.
+/// Returns `MOVE_DONE`, `MOVE_MISSING` or `MOVE_DECLINED`.
+@export("marrow_move")
+pub fn c_move(world: u64, mut m: [f64]) -> i32 {
+    if world == 0u64 || m.len() < MOVE_WORDS || !(m[11] >= 0.0f64 && m[11] < 1024.0f64) {
+        return MOVE_DECLINED
+    }
+    let bx: std.Box<collide.MoveWorld> = rt_box_take<collide.MoveWorld>(world)
+    let out: collide.MoveOutcome = {
+        let view: [collide.MoveWorld] = std.Box.view_of_mut<collide.MoveWorld>(mut bx)
+        collide.MoveWorld.resolve(
+            mut view[0],
+            m[11].to_u32(),
+            collide.Aabb.new(m[0], m[1], m[2], m[3], m[4], m[5]),
+            m[6],
+            m[7],
+            m[8],
+            m[9].to_f32(),
+            m[10] != 0.0f64,
+        )
+    }
+    rt_box_put<collide.MoveWorld>(world, move bx)
+    match out {
+        .Moved(x, y, z) => {
+            m[12] = x
+            m[13] = y
+            m[14] = z
+            MOVE_DONE
+        }
+        .Missing(x, y, z) => {
+            m[12] = x.to_f64()
+            m[13] = y.to_f64()
+            m[14] = z.to_f64()
+            MOVE_MISSING
+        }
+        .Declined => MOVE_DECLINED,
+    }
+}
+
+test "move world: shapes, missing sections, block changes and bad handles" {
+    let w: u64 = c_move_new()
+    let unit: [f64; 2] = [0.0f64, 1.0f64]
+    let half: [f64; 2] = [0.0f64, 0.5f64]
+    let one: [u8; 1] = [1u8]
+    let slab: i32 = c_move_shape(w, unit, half, unit, one)
+    assert slab == 2i32
+    assert c_move_shape(w, half, unit, one_cut(), one) == -1i32
+    let m: [f64; 15] = [0.0f64; 15]
+    move_input(mut m)
+    let filled: u64 = 0u64
+    while c_move(w, mut m) == MOVE_MISSING {
+        let none: [u16; 0] = []
+        assert c_move_section(w, 0i32, m[12].to_i32(), m[13].to_i32(), m[14].to_i32(), none) == 0i32
+        filled += 1u64
+        assert filled < 9u64
+    }
+    // Nothing below: it falls the whole way.
+    assert m[12] == 0.0f64 && m[13] == -1.0f64 && m[14] == 0.0f64
+    // A slab one block down in a section that was only air: the section is asked for again.
+    c_move_block(w, 0i32, 5i32, 4i32, 5i32, slab)
+    assert c_move(w, mut m) == MOVE_MISSING
+    let ids: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+    ids[4u64 * 256u64 + 5u64 * 16u64 + 5u64] = slab.to_u16()
+    assert c_move_section(w, 0i32, 0i32, 0i32, 0i32, ids) == 0i32
+    assert c_move(w, mut m) == MOVE_DONE && m[13] == -0.5f64
+    // Now a change in place, then a dropped chunk.
+    c_move_block(w, 0i32, 5i32, 4i32, 5i32, 1i32)
+    assert c_move(w, mut m) == MOVE_DONE && m[13] == 0.0f64
+    c_move_block(w, 0i32, 5i32, 4i32, 5i32, 0xFFFFi32)
+    assert c_move(w, mut m) == MOVE_DECLINED
+    c_move_drop(w, 0i32, 0i32, 0i32, -5i32, 20i32)
+    assert c_move(w, mut m) == MOVE_MISSING
+    m[11] = -1.0f64
+    assert c_move(w, mut m) == MOVE_DECLINED
+    assert c_move(0u64, mut m) == MOVE_DECLINED
+    c_move_free(w)
+    c_move_free(0u64)
+}
+
+priv fn one_cut() -> [f64; 1] {
+    [0.0f64]
+}
+
+/// A 0.6 wide box standing on y = 5 at the middle of block (5, 5), falling one block.
+priv fn move_input(mut m: [f64]) {
+    m[0] = 5.2f64
+    m[1] = 5.0f64
+    m[2] = 5.2f64
+    m[3] = 5.8f64
+    m[4] = 6.8f64
+    m[5] = 5.8f64
+    m[7] = -1.0f64
+    m[9] = 0.6f64
+    m[10] = 1.0f64
+}

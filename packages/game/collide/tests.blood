@@ -1,0 +1,318 @@
+namespace collide
+
+// Boxes are a player's: 0.6 wide, 1.8 high, 0.6 step height.
+
+priv fn st_table() -> (ShapeTable, u16, u16, u16) {
+    let t: ShapeTable = ShapeTable.new()
+    let unit: [f64; 2] = [0.0f64, 1.0f64]
+    let half: [f64; 2] = [0.0f64, 0.5f64]
+    let halves: [f64; 3] = [0.0f64, 0.5f64, 1.0f64]
+    let post: [f64; 2] = [0.375f64, 0.625f64]
+    let high: [f64; 2] = [0.0f64, 1.5f64]
+    let one: [bool; 1] = [true]
+    // Stairs going up towards +X: low half everywhere, high half only at the back.
+    let steps: [bool; 4] = [true, false, true, true]
+    let slab: u16 = ShapeTable.add(mut t, unit, half, unit, one) ?? SHAPE_AIR
+    let stairs: u16 = ShapeTable.add(mut t, halves, halves, unit, steps) ?? SHAPE_AIR
+    let fence: u16 = ShapeTable.add(mut t, post, high, post, one) ?? SHAPE_AIR
+    (move t, slab, stairs, fence)
+}
+
+/// A world whose sections around the origin are filled in: a floor of cubes with its top at y = 0.
+priv fn st_floor() -> SectionStore {
+    let w: SectionStore = SectionStore.new()
+    let ids: Vec<u16> = Vec.filled<u16>(SECTION_BLOCKS, SHAPE_AIR)
+    let i: u64 = 15u64 * 256u64
+    while i < SECTION_BLOCKS {
+        ids[i] = SHAPE_CUBE
+        i += 1u64
+    }
+    let none: [u16; 0] = []
+    let z: i64 = -1i64
+    while z < 2i64 {
+        let x: i64 = -1i64
+        while x < 2i64 {
+            assert SectionStore.put(mut w, 0u32, x, -1i64, z, ids)
+            assert SectionStore.put(mut w, 0u32, x, 0i64, z, none)
+            x += 1i64
+        }
+        z += 1i64
+    }
+    w
+}
+
+/// Sets one block the way a host does: change it, and add the section in full if it was dropped.
+priv fn st_set(mut w: SectionStore, x: i64, y: i64, z: i64, id: u16) {
+    SectionStore.set_block(mut w, 0u32, x, y, z, id)
+    let (sx, sy, sz) = (x >> 4i64, y >> 4i64, z >> 4i64)
+    if (w.index.get(section_key(0u32, sx, sy, sz)) ?? SLOT_NONE) == SLOT_NONE {
+        let ids: Vec<u16> = Vec.filled<u16>(SECTION_BLOCKS, SHAPE_AIR)
+        ids[(((y & 15i64) << 8i64) | ((z & 15i64) << 4i64) | (x & 15i64)).to_u64()] = id
+        assert SectionStore.put(mut w, 0u32, sx, sy, sz, ids)
+    }
+}
+
+/// The movement of a `.Moved` outcome, or a value no test expects.
+priv fn st_moved(o: MoveOutcome) -> (f64, f64, f64) {
+    match o {
+        .Moved(x, y, z) => (x, y, z),
+        _ => (99.0f64, 99.0f64, 99.0f64),
+    }
+}
+
+priv fn st_player(x: f64, y: f64, z: f64) -> Aabb {
+    Aabb.new(x - 0.3f64, y, z - 0.3f64, x + 0.3f64, y + 1.8f64, z + 0.3f64)
+}
+
+priv fn st_near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 1.0e-9f64
+}
+
+priv fn st_walk(g: SectionStore, t: ShapeTable, y: f64, step: f32, ground: bool, mut m: MoveScratch) -> (f64, f64, f64) {
+    // One block towards +X, with the pull of gravity a standing entity has.
+    st_moved(move_with_step(st_player(2.5f64, y, 2.5f64), g, 0u32, t, 1.0f64, -0.0784f64, 0.0f64, step, ground, mut m))
+}
+
+test "walking into a slab steps up onto it" {
+    let (t, slab, _, _) = st_table()
+    let g: SectionStore = st_floor()
+    let m: MoveScratch = MoveScratch.new()
+    st_set(mut g, 3i64, 0i64, 2i64, slab)
+    let (x, y, z) = st_walk(g, t, 0.0f64, 0.6f32, true, mut m)
+    assert x == 1.0f64 && y == 0.5f64 && z == 0.0f64
+    // Without a step height the slab is a wall, 0.2 away.
+    let (x2, y2, _) = st_walk(g, t, 0.0f64, 0.0f32, true, mut m)
+    assert st_near(x2, 0.2f64) && y2 == 0.0f64
+}
+
+test "a full block is too high to step onto, a tall step height clears it" {
+    let (t, _, _, _) = st_table()
+    let g: SectionStore = st_floor()
+    let m: MoveScratch = MoveScratch.new()
+    st_set(mut g, 3i64, 0i64, 2i64, SHAPE_CUBE)
+    let (x, y, _) = st_walk(g, t, 0.0f64, 0.6f32, true, mut m)
+    assert st_near(x, 0.2f64) && y == 0.0f64
+    let (x2, y2, _) = st_walk(g, t, 0.0f64, 1.0f32, true, mut m)
+    assert x2 == 1.0f64 && y2 == 1.0f64
+}
+
+test "stairs stop at the first tread and are climbed one tread at a time" {
+    let (t, _, stairs, _) = st_table()
+    let g: SectionStore = st_floor()
+    let m: MoveScratch = MoveScratch.new()
+    st_set(mut g, 3i64, 0i64, 2i64, stairs)
+    let (x, y, _) = st_walk(g, t, 0.0f64, 0.6f32, true, mut m)
+    // Up half a block, then stopped by the riser at x = 3.5.
+    assert st_near(x, 0.7f64) && y == 0.5f64
+}
+
+test "a fence blocks from the block below, its narrow post lets you pass beside it" {
+    let (t, _, _, fence) = st_table()
+    let g: SectionStore = st_floor()
+    let m: MoveScratch = MoveScratch.new()
+    st_set(mut g, 3i64, 0i64, 2i64, fence)
+    // Feet at 1.2 are above the fence's own block but below its 1.5 top.
+    let (x, _, _) = st_walk(g, t, 1.2f64, 0.0f32, false, mut m)
+    assert st_near(x, 0.575f64)
+    let beside: Aabb = st_player(2.5f64, 0.0f64, 1.9f64)
+    assert st_moved(move_with_step(beside, g, 0u32, t, 1.0f64, 0.0f64, 0.0f64, 0.6f32, true, mut m)) == (1.0f64, 0.0f64, 0.0f64)
+}
+
+test "no stepping in mid air, but landing counts as ground" {
+    let (t, slab, _, _) = st_table()
+    let g: SectionStore = st_floor()
+    let m: MoveScratch = MoveScratch.new()
+    st_set(mut g, 3i64, 0i64, 2i64, slab)
+    let (x, y, _) = st_walk(g, t, 0.2f64, 0.6f32, false, mut m)
+    assert st_near(x, 0.2f64) && y == -0.0784f64
+    let falling: Aabb = st_player(2.5f64, 0.2f64, 2.5f64)
+    let (fx, fy, _) = st_moved(move_with_step(falling, g, 0u32, t, 1.0f64, -1.0f64, 0.0f64, 0.6f32, false, mut m))
+    assert fx == 1.0f64 && st_near(fy, 0.3f64)
+}
+
+test "a move it cannot answer is declined, a section it lacks is named" {
+    let (t, _, _, _) = st_table()
+    let g: SectionStore = st_floor()
+    let m: MoveScratch = MoveScratch.new()
+    let p: Aabb = st_player(2.5f64, 0.0f64, 2.5f64)
+    assert move_with_step(p, g, 0u32, t, 60.0f64, 0.0f64, 0.0f64, 0.6f32, true, mut m) is .Declined
+    assert move_with_step(p, g, 0u32, t, std.f64.NAN, 0.0f64, 0.0f64, 0.6f32, true, mut m) is .Declined
+    assert move_with_step(p, g, 0u32, t, 1.0e300f64, 0.0f64, 0.0f64, 0.6f32, true, mut m) is .Declined
+    assert move_with_step(p, g, MAX_DIMS, t, 1.0f64, 0.0f64, 0.0f64, 0.6f32, true, mut m) is .Declined
+    assert st_moved(move_with_step(p, g, 0u32, t, 0.0f64, 0.0f64, 0.0f64, 0.6f32, true, mut m)) == (0.0f64, 0.0f64, 0.0f64)
+    match move_with_step(p.offset(28.0f64, 0.0f64, 0.0f64), g, 0u32, t, 1.0f64, 0.0f64, 0.0f64, 0.6f32, true, mut m) {
+        .Missing(x, y, z) => { assert x == 2i64 && y == -1i64 && z == 0i64 }
+        _ => assert false,
+    }
+    // Another dimension has its own sections.
+    assert move_with_step(p, g, 1u32, t, 1.0f64, 0.0f64, 0.0f64, 0.6f32, true, mut m) is .Missing(_, _, _)
+    st_set(mut g, 3i64, 0i64, 2i64, 0xFFFFu16)
+    assert move_with_step(p, g, 0u32, t, 1.0f64, 0.0f64, 0.0f64, 0.6f32, true, mut m) is .Declined
+}
+
+test "malformed shapes are refused" {
+    let t: ShapeTable = ShapeTable.new()
+    let unit: [f64; 2] = [0.0f64, 1.0f64]
+    let back: [f64; 2] = [1.0f64, 0.0f64]
+    let far: [f64; 2] = [0.0f64, 3.0f64]
+    let lone: [f64; 1] = [0.0f64]
+    let one: [bool; 1] = [true]
+    let two: [bool; 2] = [true, true]
+    assert ShapeTable.add(mut t, back, unit, unit, one) is .None
+    assert ShapeTable.add(mut t, unit, far, unit, one) is .None
+    assert ShapeTable.add(mut t, unit, unit, lone, one) is .None
+    assert ShapeTable.add(mut t, unit, unit, unit, two) is .None
+    assert ShapeTable.len(t) == 2u64
+}
+
+test "sections reuse pages, air takes none, bad input is refused" {
+    let s: SectionStore = SectionStore.new()
+    let air: Vec<u16> = Vec.filled<u16>(SECTION_BLOCKS, SHAPE_AIR)
+    let full: Vec<u16> = Vec.filled<u16>(SECTION_BLOCKS, SHAPE_CUBE)
+    let short: [u16; 3] = [1u16, 1u16, 1u16]
+    assert SectionStore.put(mut s, 0u32, 0i64, 0i64, 0i64, air)
+    assert SectionStore.len(s) == 1u64 && SectionStore.page_count(s) == 0u64
+    assert SectionStore.put(mut s, 0u32, 0i64, 0i64, 0i64, full)
+    assert SectionStore.put(mut s, 3u32, -1i64, -4i64, -1i64, full)
+    assert SectionStore.len(s) == 2u64 && SectionStore.page_count(s) == 2u64
+    SectionStore.remove(mut s, 0u32, 0i64, 0i64, 0i64)
+    SectionStore.remove(mut s, 0u32, 0i64, 0i64, 0i64)
+    assert SectionStore.len(s) == 1u64
+    assert SectionStore.put(mut s, 1u32, 5i64, 5i64, 5i64, full)
+    assert SectionStore.put(mut s, 1u32, 5i64, 5i64, 5i64, full)
+    assert SectionStore.len(s) == 2u64 && SectionStore.page_count(s) == 2u64
+    assert !SectionStore.put(mut s, 0u32, 0i64, 0i64, 0i64, short)
+    assert !SectionStore.put(mut s, MAX_DIMS, 0i64, 0i64, 0i64, air)
+    assert !SectionStore.put(mut s, 0u32, 2_097_152i64, 0i64, 0i64, air)
+    assert !SectionStore.put(mut s, 0u32, 0i64, 512i64, 0i64, air)
+}
+
+priv fn st_next(mut r: u64) -> u64 {
+    r = r.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    r >> 33u64
+}
+
+priv fn st_unit(mut r: u64) -> f64 {
+    (st_next(mut r) & 0xFFFFu64).to_f64() / 32768.0f64 - 1.0f64
+}
+
+/// Plain copy of a 32x32x32 world from (-16, -16, -16), to check the store against.
+priv fn st_index(x: i64, y: i64, z: i64) -> u64 {
+    (((y + 16i64) * 32i64 + (z + 16i64)) * 32i64 + (x + 16i64)).to_u64()
+}
+
+/// Moves along one axis among full cubes the slow way: every block of the world, no shortcuts.
+priv fn st_slow_axis(all: [u16], b: Aabb, axis: u32, delta: f64) -> f64 {
+    let d: f64 = delta
+    let y: i64 = -16i64
+    while y < 16i64 {
+        let z: i64 = -16i64
+        while z < 16i64 {
+            let x: i64 = -16i64
+            while x < 16i64 {
+                if all[st_index(x, y, z)] == SHAPE_CUBE {
+                    let (cx, cy, cz) = (x.to_f64(), y.to_f64(), z.to_f64())
+                    let ox: bool = b.max_x - COLLIDE_EPS > cx && b.min_x + COLLIDE_EPS < cx + 1.0f64
+                    let oy: bool = b.max_y - COLLIDE_EPS > cy && b.min_y + COLLIDE_EPS < cy + 1.0f64
+                    let oz: bool = b.max_z - COLLIDE_EPS > cz && b.min_z + COLLIDE_EPS < cz + 1.0f64
+                    let (side, lo, hi, c) = if axis == 0u32 {
+                        (oy && oz, b.min_x, b.max_x, cx)
+                    } else if axis == 1u32 {
+                        (ox && oz, b.min_y, b.max_y, cy)
+                    } else {
+                        (ox && oy, b.min_z, b.max_z, cz)
+                    }
+                    if side && d > 0.0f64 && c - hi >= -COLLIDE_EPS && c - hi < d {
+                        d = c - hi
+                    }
+                    if side && d < 0.0f64 && c + 1.0f64 - lo <= COLLIDE_EPS && c + 1.0f64 - lo > d {
+                        d = c + 1.0f64 - lo
+                    }
+                }
+                x += 1i64
+            }
+            z += 1i64
+        }
+        y += 1i64
+    }
+    if std.f64.abs(d) < COLLIDE_EPS { 0.0f64 } else { d }
+}
+
+test "a changing world gives the same moves as a slow check of every block" {
+    let r: u64 = 0x5EED_2026u64
+    let t: ShapeTable = ShapeTable.new()
+    let m: MoveScratch = MoveScratch.new()
+    let w: SectionStore = SectionStore.new()
+    let all: Vec<u16> = Vec.filled<u16>(32768u64, SHAPE_AIR)
+    let stopped: u64 = 0u64
+    let filled: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 400u64 {
+        // Between moves: blocks come and go, and now and then a section is dropped.
+        let i: u64 = 0u64
+        while i < 40u64 {
+            let x: i64 = (st_next(mut r) % 32u64).to_i64() - 16i64
+            let y: i64 = (st_next(mut r) % 32u64).to_i64() - 16i64
+            let z: i64 = (st_next(mut r) % 32u64).to_i64() - 16i64
+            let id: u16 = if st_next(mut r) % 4u64 == 0u64 { SHAPE_AIR } else { SHAPE_CUBE }
+            all[st_index(x, y, z)] = id
+            SectionStore.set_block(mut w, 0u32, x, y, z, id)
+            i += 1u64
+        }
+        if k % 7u64 == 0u64 {
+            SectionStore.remove(mut w, 0u32, -1i64, 0i64, 0i64)
+        }
+        let b: Aabb = st_player(st_unit(mut r) * 6.0f64, st_unit(mut r) * 6.0f64, st_unit(mut r) * 6.0f64)
+        let (dx, dy, dz) = (st_unit(mut r), st_unit(mut r), st_unit(mut r))
+        let got: Option<(f64, f64, f64)> = .None
+        while got is .None {
+            match move_with_step(b, w, 0u32, t, dx, dy, dz, 0.0f32, true, mut m) {
+                .Moved(x, y, z) => { got = .Some((x, y, z)) }
+                .Missing(sx, sy, sz) => {
+                    let ids: Vec<u16> = Vec.filled<u16>(SECTION_BLOCKS, SHAPE_AIR)
+                    let n: u64 = 0u64
+                    while n < SECTION_BLOCKS {
+                        let v: i64 = n.to_i64()
+                        ids[n] = all[st_index(sx * 16i64 + (v & 15i64), sy * 16i64 + (v >> 8i64), sz * 16i64 + ((v >> 4i64) & 15i64))]
+                        n += 1u64
+                    }
+                    assert SectionStore.put(mut w, 0u32, sx, sy, sz, ids)
+                    filled += 1u64
+                }
+                .Declined => assert false,
+            }
+        }
+        let (gx, gy, gz) = got ?? (99.0f64, 99.0f64, 99.0f64)
+        // Y first, then the longer of X and Z, as the game does.
+        let ey: f64 = st_slow_axis(all, b, 1u32, dy)
+        let at: Aabb = b.offset(0.0f64, ey, 0.0f64)
+        let (ex, ez) = if std.f64.abs(dx) < std.f64.abs(dz) {
+            let z1: f64 = st_slow_axis(all, at, 2u32, dz)
+            (st_slow_axis(all, at.offset(0.0f64, 0.0f64, z1), 0u32, dx), z1)
+        } else {
+            let x1: f64 = st_slow_axis(all, at, 0u32, dx)
+            (x1, st_slow_axis(all, at.offset(x1, 0.0f64, 0.0f64), 2u32, dz))
+        }
+        assert std.f64.abs(gx - ex) <= COLLIDE_EPS
+        assert std.f64.abs(gy - ey) <= COLLIDE_EPS
+        assert std.f64.abs(gz - ez) <= COLLIDE_EPS
+        if gx != dx || gy != dy || gz != dz { stopped += 1u64 }
+        k += 1u64
+    }
+    // Guard against a world so empty that the test proves nothing.
+    assert stopped > 100u64 && filled > 20u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn st_no_alloc(w: SectionStore, t: ShapeTable, mut m: MoveScratch) -> bool {
+    st_moved(move_with_step(st_player(2.5f64, 0.0f64, 2.5f64), w, 0u32, t, 1.0f64, -0.08f64, 0.3f64, 0.6f32, true, mut m)).1
+        == 0.0f64
+}
+
+test "a move allocates nothing" {
+    let (t, slab, _, _) = st_table()
+    let g: SectionStore = st_floor()
+    let m: MoveScratch = MoveScratch.new()
+    st_set(mut g, 9i64, 0i64, 9i64, slab)
+    assert st_no_alloc(g, t, mut m)
+}

@@ -1004,7 +1004,14 @@ jobs:
             'marrow_reload_mod',
             'marrow_mmap_clot',
             'marrow_query',
-            'marrow_set_config'
+            'marrow_set_config',
+            'marrow_move_new',
+            'marrow_move_free',
+            'marrow_move_shape',
+            'marrow_move_section',
+            'marrow_move_block',
+            'marrow_move_drop',
+            'marrow_move'
           )
 
           $symbols = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
@@ -1084,19 +1091,19 @@ jobs:
           $extraMarrow = @($actualMarrow | Where-Object { $_ -notin $expectedMarrow })
 
           Write-Host "Exported legacy JNI symbols: $($actualJni.Count) (expected 0; JDK 25 FFM only)"
-          Write-Host "Exported marrow_* symbols: $($actualMarrow.Count)/10"
+          Write-Host "Exported marrow_* symbols: $($actualMarrow.Count)/$($expectedMarrow.Count)"
 
           $ok = $true
           if ($actualJni.Count -ne 0) {
             Write-Host "::error::Unexpected legacy JNI exports found ($($actualJni.Count)): [$($actualJni -join ', ')]"
             $ok = $false
           }
-          if ($missingMarrow.Count -gt 0 -or $extraMarrow.Count -gt 0 -or $actualMarrow.Count -ne 10) {
-            Write-Host "::error::marrow_* export mismatch (found $($actualMarrow.Count)/10). Missing: [$($missingMarrow -join ', ')] Extra: [$($extraMarrow -join ', ')]"
+          if ($missingMarrow.Count -gt 0 -or $extraMarrow.Count -gt 0 -or $actualMarrow.Count -ne $expectedMarrow.Count) {
+            Write-Host "::error::marrow_* export mismatch (found $($actualMarrow.Count)/$($expectedMarrow.Count)). Missing: [$($missingMarrow -join ', ')] Extra: [$($extraMarrow -join ', ')]"
             $ok = $false
           }
           if (-not $ok) { exit 1 }
-          Write-Host "Verified 0 legacy JNI exports and all 10 marrow_* FFM exports."
+          Write-Host "Verified 0 legacy JNI exports and all $($expectedMarrow.Count) marrow_* FFM exports."
 
           # Guard against Windows 1024 KiB JVM Render thread stack overflows (BLD-042 / PR #180).
           if ($IsWindows) {

@@ -1,0 +1,135 @@
+namespace collide
+
+/// Blocks in one 16x16x16 world section.
+pub const SECTION_BLOCKS: u64 = 4096u64
+
+/// Dimension ids must be below this.
+pub const MAX_DIMS: u32 = 1024u32
+
+/// Slot of a section that holds only air and so needs no page.
+priv const SLOT_AIR: u32 = 0xFFFF_FFFFu32
+
+/// Slot of a section that is not in the store.
+priv const SLOT_NONE: u32 = 0xFFFF_FFFEu32
+
+/// Sentinel for an unused entry in a thread's section lookup cache.
+priv const SLOT_UNCACHED: u32 = 0xFFFF_FFFDu32
+
+/// Collision shape ids of the world sections seen so far. Sections of only air take no page.
+pub struct SectionStore {
+    priv index: std.Map<u64, u32>
+    /// One page per section, ordered `y`, `z`, `x` with `x` fastest.
+    priv pages: Vec<Vec<u16>>
+    /// Pages that no section uses at the moment.
+    priv free: Vec<u32>
+    /// Incremented whenever the `index` mapping changes, so per-thread caches can invalidate.
+    priv generation: u64
+}
+
+/// Returns an empty store.
+pub fn SectionStore.new() -> SectionStore {
+    SectionStore {
+        index: std.Map.new<u64, u32>()
+        pages: Vec.new<Vec<u16>>()
+        free: Vec.new<u32>()
+        generation: 1u64
+    }
+}
+
+/// Packs a dimension (10 bits) and section coordinates (22, 22 and 10 bits) into one key.
+@inline(always)
+priv fn section_key(dim: u32, x: i64, y: i64, z: i64) -> u64 {
+    (dim.to_u64() << 54u64)
+        | ((x & 0x3F_FFFFi64).to_u64() << 32u64)
+        | ((z & 0x3F_FFFFi64).to_u64() << 10u64)
+        | (y & 0x3FFi64).to_u64()
+}
+
+/// Returns `true` when section coordinates fit the key without wrapping.
+priv fn section_ok(dim: u32, x: i64, y: i64, z: i64) -> bool {
+    dim < MAX_DIMS && x >= -2_097_152i64 && x < 2_097_152i64 && z >= -2_097_152i64 && z < 2_097_152i64
+        && y >= -512i64 && y < 512i64
+}
+
+/// Stores a section, replacing what was there. `ids` holds one shape id per block, ordered
+/// `y`, `z`, `x` with `x` fastest, or nothing for a section of only air.
+/// Returns `false` when `ids` has another length or the position is out of range.
+pub fn SectionStore.put(mut s: SectionStore, dim: u32, x: i64, y: i64, z: i64, ids: [u16]) -> bool {
+    if !section_ok(dim, x, y, z) || (ids.len() != 0u64 && ids.len() != SECTION_BLOCKS) {
+        return false
+    }
+    SectionStore.remove(mut s, dim, x, y, z)
+    let key: u64 = section_key(dim, x, y, z)
+    let solid: bool = false
+    for id in ids {
+        if id != SHAPE_AIR {
+            solid = true
+            break
+        }
+    }
+    if !solid {
+        s.index.insert(key, SLOT_AIR)
+        s.generation += 1u64
+        return true
+    }
+    let slot: u32 = if s.free.is_empty() {
+        s.pages.push(Vec.filled<u16>(SECTION_BLOCKS, SHAPE_AIR))
+        (s.pages.len() - 1u64).to_u32()
+    } else {
+        s.free.pop() ?? SLOT_AIR
+    }
+    let i: u64 = 0u64
+    while i < SECTION_BLOCKS {
+        s.pages[slot.to_u64()][i] = ids[i]
+        i += 1u64
+    }
+    s.index.insert(key, slot)
+    s.generation += 1u64
+    true
+}
+
+/// Records that the block at world position `(x, y, z)` now has shape `id`.
+/// Sections that are not in the store are left alone; they are read in full when first needed.
+pub fn SectionStore.set_block(mut s: SectionStore, dim: u32, x: i64, y: i64, z: i64, id: u16) {
+    let sx: i64 = x >> 4i64
+    let sy: i64 = y >> 4i64
+    let sz: i64 = z >> 4i64
+    if !section_ok(dim, sx, sy, sz) {
+        return
+    }
+    let key: u64 = section_key(dim, sx, sy, sz)
+    let slot: u32 = s.index.get(key) ?? SLOT_NONE
+    if slot < SLOT_NONE {
+        let at: u64 = (((y & 15i64) << 8i64) | ((z & 15i64) << 4i64) | (x & 15i64)).to_u64()
+        s.pages[slot.to_u64()][at] = id
+    } else if slot == SLOT_AIR && id != SHAPE_AIR {
+        // No longer only air: forget it, so the next move asks for it.
+        SectionStore.remove(mut s, dim, sx, sy, sz)
+    }
+}
+
+/// Forgets one section.
+pub fn SectionStore.remove(mut s: SectionStore, dim: u32, x: i64, y: i64, z: i64) {
+    if !section_ok(dim, x, y, z) {
+        return
+    }
+    match s.index.remove(section_key(dim, x, y, z)) {
+        .Some(slot) => {
+            s.generation += 1u64
+            if slot != SLOT_AIR {
+                s.free.push(slot)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Number of sections held, sections of only air included.
+pub fn SectionStore.len(s: SectionStore) -> u64 {
+    s.index.len()
+}
+
+/// Number of section pages allocated, `SECTION_BLOCKS * 2` bytes each.
+pub fn SectionStore.page_count(s: SectionStore) -> u64 {
+    s.pages.len()
+}

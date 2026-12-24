@@ -1,6 +1,6 @@
 namespace runtime
 
-// Unit and integration tests exercising the live 10-function `marrow_*` lifecycle,
+// Unit and integration tests exercising the live 17-function `marrow_*` lifecycle,
 // SDK layers, shared rings, `.clot` mmap lookup, `marrow.bcfg` persistence,
 // `control.json` creation/cleanup, and error/quarantine paths.
 //

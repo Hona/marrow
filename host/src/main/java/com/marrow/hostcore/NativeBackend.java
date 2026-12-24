@@ -53,6 +53,45 @@ public interface NativeBackend {
     void threadLeave();
     int lastTrap();
 
+    /** Makes an empty move world (`marrow_move_new`), or returns {@code 0} when unsupported. */
+    default long moveNew() {
+        return 0L;
+    }
+
+    /** Frees a move world. */
+    default void moveFree(long world) {
+    }
+
+    /**
+     * Adds a collision shape and returns its id, or {@code -1}. {@code cutsAddr} holds the X, Y and
+     * Z cuts one after the other; {@code cellsAddr} holds one byte per cell.
+     */
+    default int moveShape(long world, long cutsAddr, int nx, int ny, int nz, long cellsAddr, int cells) {
+        return -1;
+    }
+
+    /** Stores {@code count} (4096, or 0 for only air) 16-bit shape ids as one section. */
+    default boolean moveSection(long world, int dim, int x, int y, int z, long idsAddr, int count) {
+        return false;
+    }
+
+    /** Records that one block now has collision shape {@code shape}. */
+    default void moveBlock(long world, int dim, int x, int y, int z, int shape) {
+    }
+
+    /** Forgets the sections {@code minY..=maxY} of one chunk. */
+    default void moveDrop(long world, int dim, int x, int z, int minY, int maxY) {
+    }
+
+    /**
+     * Works out one move from the {@code 15} doubles at {@code addr}; see
+     * {@code packages/runtime/moves.blood}. Returns {@code 0} done, {@code 1} section missing,
+     * {@code 2} declined.
+     */
+    default int move(long world, long addr) {
+        return 2;
+    }
+
     default int takeLastTrap() {
         return lastTrap();
     }

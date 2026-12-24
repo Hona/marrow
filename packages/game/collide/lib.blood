@@ -1,0 +1,82 @@
+namespace collide
+
+/// Entity movement against blocks, kept entirely in native memory (`caps: []`).
+///
+/// `MoveWorld` owns the collision shape table, a copy of the world sections that entities have
+/// moved through, and the working memory for one thread. The host keeps the copy current: it
+/// fills a section when a move first asks for it, and reports each later block change.
+pub struct MoveWorld {
+    /// Collision shapes by id.
+    pub shapes: ShapeTable
+    /// Block shapes by world section.
+    pub sections: SectionStore
+    priv scratch: MoveScratch
+}
+
+/// What a move came to.
+pub enum MoveOutcome {
+    /// The movement left after collisions, as `(x, y, z)`.
+    Moved(f64, f64, f64)
+    /// The section at these section coordinates is not in the store yet. Add it and ask again.
+    Missing(i64, i64, i64)
+    /// Not something this package answers. Use the game's own code.
+    Declined
+}
+
+/// Returns an empty world that knows only air and full cubes.
+pub fn MoveWorld.new() -> MoveWorld {
+    MoveWorld {
+        shapes: ShapeTable.new()
+        sections: SectionStore.new()
+        scratch: MoveScratch.new()
+    }
+}
+
+/// How far an entity with bounding box `b` gets when it wants to move by `(dx, dy, dz)`.
+pub fn MoveWorld.resolve(
+    mut w: MoveWorld,
+    dim: u32,
+    b: Aabb,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    step_height: f32,
+    on_ground: bool,
+) -> MoveOutcome {
+    move_with_step(b, w.sections, dim, w.shapes, dx, dy, dz, step_height, on_ground, mut w.scratch)
+}
+
+/// Overlap ignored between a box and a shape, as in the game's `Shapes.collide`.
+pub const COLLIDE_EPS: f64 = 1.0e-7f64
+
+/// Axis-aligned box in world coordinates.
+@derive(Copy)
+pub struct Aabb {
+    /// Lowest X.
+    pub min_x: f64
+    /// Lowest Y.
+    pub min_y: f64
+    /// Lowest Z.
+    pub min_z: f64
+    /// Highest X.
+    pub max_x: f64
+    /// Highest Y.
+    pub max_y: f64
+    /// Highest Z.
+    pub max_z: f64
+}
+
+/// Builds a box from its lowest and highest corner.
+pub fn Aabb.new(min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> Aabb {
+    Aabb { min_x: min_x, min_y: min_y, min_z: min_z, max_x: max_x, max_y: max_y, max_z: max_z }
+}
+
+/// Returns `true` when no side is inverted or NaN.
+pub fn Aabb.is_valid(b: Aabb) -> bool {
+    b.min_x <= b.max_x && b.min_y <= b.max_y && b.min_z <= b.max_z
+}
+
+/// The box moved by `(dx, dy, dz)`.
+pub fn Aabb.offset(b: Aabb, dx: f64, dy: f64, dz: f64) -> Aabb {
+    Aabb.new(b.min_x + dx, b.min_y + dy, b.min_z + dz, b.max_x + dx, b.max_y + dy, b.max_z + dz)
+}

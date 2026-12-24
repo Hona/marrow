@@ -1,7 +1,7 @@
 namespace runtime
 
 // Single fused native library (`marrow.dll` / `libmarrow.dylib` / `libmarrow.so`)
-// exporting the exact 10-function `marrow_*` C ABI and wiring together the
+// exporting the exact 17-function `marrow_*` C ABI and wiring together the
 // wire protocol, `.clot` mmap reader, GPU pipeline, SDF UI, loopback agent
 // control server, 256-slot hot-reload loader, and all 5 first-party mods.
 
@@ -8088,7 +8088,7 @@ priv fn poll_control_inner(
 }
 
 // ---------------------------------------------------------------------------
-// Internal implementation helpers invoked by the 10 `@export` C ABI entrypoints
+// Internal implementation helpers invoked by the main `@export` C ABI entrypoints
 // ---------------------------------------------------------------------------
 
 /// Initializes the Marrow runtime against off-heap `HostFrame` at `frame_addr`.
@@ -11224,7 +11224,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
 }
 
 // ---------------------------------------------------------------------------
-// Exact 10 exported `marrow_*` C ABI functions (MARROW_ARCHITECTURE.md §2.3)
+// Exact 17 exported `marrow_*` C ABI functions (MARROW_ARCHITECTURE.md §2.3)
 // ---------------------------------------------------------------------------
 
 /// C ABI #1: Returns the Marrow binary wire ABI version (`wire.ABI_VERSION == 1`).

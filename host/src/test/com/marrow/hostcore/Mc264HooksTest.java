@@ -2690,6 +2690,9 @@ public final class Mc264HooksTest {
                 c.labelBinding(yes).iconst_1().ireturn();
                 c.labelBinding(no).iconst_0().ireturn();
             });
+            ClassDesc cdVec3 = ClassDesc.of("net.minecraft.world.phys.Vec3");
+            cb.withMethodBody("collide", MethodTypeDesc.of(cdVec3, cdVec3), ClassFile.ACC_PRIVATE, c ->
+                c.aload(1).areturn());
         }));
 
         map.put("net.minecraft.world.entity.PathfinderMob", cf.build(cdPathfinder, cb -> {
@@ -4611,17 +4614,19 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 21, "expected 21 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 48,
-            "expected 48 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 49,
-            "expected 49 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 50, "expected 50 client target classes, got " + clientTargets.size());
+        check(serverTargets.size() == 23, "expected 23 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 50,
+            "expected 50 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 51,
+            "expected 51 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 52, "expected 52 client target classes, got " + clientTargets.size());
         for (String cls : List.of(
             Mc264Hooks.CLS_ENTITY,
             Mc264Hooks.CLS_SERVER_PLAYER,
             Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE,
-            Mc264Hooks.CLS_ENTITY_STORAGE
+            Mc264Hooks.CLS_ENTITY_STORAGE,
+            Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS,
+            Mc264Hooks.CLS_ORE_FEATURE
         )) {
             check(Mc264Hooks.isTargetClass(cls, true), "server targets " + cls);
             check(Mc264Hooks.isTargetClass(cls, false), "client targets " + cls);
@@ -4735,6 +4740,11 @@ public final class Mc264HooksTest {
                     && h.point() == ClassFileHooker.Point.TAIL
                     && h.targetName().equals("onLevelChunkUnsavedListenerSet")),
                 "LevelChunk.setUnsavedListener tail hook present (dedi=" + dedi + ")");
+            check(lcHooks.stream().anyMatch(h ->
+                h.methodName().equals("setBlockState")
+                    && h.point() == ClassFileHooker.Point.AFTER_INVOKE
+                    && h.targetName().equals("onBlockSet")),
+                "LevelChunk.setBlockState reports the block right after the section (dedi=" + dedi + ")");
         }
         check(HostAbi.isHookWired(Long.numberOfTrailingZeros(HostAbi.HOOK_CHUNK_GEN)), "HOOK_CHUNK_GEN marked wired");
         check(HostAbi.isHookWired(Long.numberOfTrailingZeros(HostAbi.HOOK_ENTITY_TICK)), "HOOK_ENTITY_TICK marked wired");
@@ -5002,6 +5012,21 @@ public final class Mc264HooksTest {
                         check(inv.contains(Mc264Hooks.ADAPTER + ".canEntityAcceptServerRider")
                                 && !inv.contains(Mc264Hooks.CLS_ENTITY_TYPE + ".canSerialize"),
                             "patched 26.4.1 Entity.startRiding redirects EntityType.canSerialize");
+                        check(methodInvokes(patched, "collide",
+                                "(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;")
+                                .contains(Mc264Hooks.ENTITY_MOVES + ".collide"),
+                            "patched 26.4.1 Entity.collide asks EntityMoves first");
+                    } else if (Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS.equals(internal)) {
+                        for (String name : List.of("onTrackingStart", "onTrackingEnd")) {
+                            check(methodInvokes(patched, name, "(Lnet/minecraft/world/entity/Entity;)V")
+                                    .contains(Mc264Hooks.ENTITY_MOVES + "." + name),
+                                "patched 26.4.1 ServerLevel.EntityCallbacks." + name + " calls EntityMoves");
+                        }
+                    } else if (Mc264Hooks.CLS_ORE_FEATURE.equals(internal)) {
+                        check(methodInvokes(patched, "place",
+                                "(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z")
+                                .contains(Mc264Hooks.ENTITY_MOVES + ".onOrePlace"),
+                            "patched 26.4.1 OreFeature.place calls EntityMoves");
                     } else if (Mc264Hooks.CLS_SERVER_PLAYER.equals(internal)) {
                         Set<String> inv = methodInvokes(patched, "saveParentVehicle",
                             "(Lnet/minecraft/world/level/storage/ValueOutput;)V");
@@ -5188,7 +5213,9 @@ public final class Mc264HooksTest {
                         || Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE.equals(internal)
                         || Mc264Hooks.CLS_SERVER.equals(internal)
                         || Mc264Hooks.CLS_ENTITY_STORAGE.equals(internal)
-                        || Mc264Hooks.CLS_LEVEL_CHUNK.equals(internal)) {
+                        || Mc264Hooks.CLS_LEVEL_CHUNK.equals(internal)
+                        || Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS.equals(internal)
+                        || Mc264Hooks.CLS_ORE_FEATURE.equals(internal)) {
                         byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
                         check(srvPatched != null && srvPatched.length > 0, "server-patched " + internal);
                         List<VerifyError> srvErrs = ClassFileHooker.verify(srvPatched, resolver).stream()

@@ -25,7 +25,7 @@ This guide translates Forge `1.7.10` concepts to Marrow on unmodified vanilla Mi
 
 ## 1. Targeting Minecraft 26.4.1 {#one-codebase}
 
-Instead of `@Mod` annotations and a separate `1.7.10` fork, declare `sdk:` and `mc: ["26.4.1"]` in `marrow.blood`. Because Minecraft `26.4.1` is unobfuscated, `marrow-agent-core.jar` needs no mapping table and bridges the 10-function native C ABI over JDK 25 FFM.
+Instead of `@Mod` annotations and a separate `1.7.10` fork, declare `sdk:` and `mc: ["26.4.1"]` in `marrow.blood`. Because Minecraft `26.4.1` is unobfuscated, `marrow-agent-core.jar` needs no mapping table and bridges the 17-function native C ABI over JDK 25 FFM.
 
 :::compare
 ```java label="Forge 1.7.10" title="Java 8"

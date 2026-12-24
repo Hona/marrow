@@ -118,7 +118,7 @@ description: Build Minecraft mods in Blood. Start with the quickstart, follow a 
 - [Multiplayer sync](first-multiplayer-sync.md)
   Sync a kiln counter and container clicks between server and client with BitWriter/BitReader, ChunkTracker, and ScreenTable anti-dupe checks, and reject spoofed out-of-range clicks.
 - [Multi-tier packages](multi-tier-packages.md)
-  How Marrow's 66-package strict DAG (256 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.
+  How Marrow's 67-package strict DAG (258 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.
 :::
 
 ## Test & ship

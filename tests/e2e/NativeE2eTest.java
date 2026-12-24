@@ -21,7 +21,7 @@ import static java.lang.foreign.ValueLayout.*;
  *
  * Binds `marrow.dll` (or `libmarrow.dylib` / `libmarrow.so`) in `Arena.global()`
  * so the native library is never unloaded on Windows (avoiding the `FlsAlloc`
- * TLS teardown crash). Verifies the 10-function `marrow_*` C ABI, `.clot`
+ * TLS teardown crash). Verifies the 17-function `marrow_*` C ABI, `.clot`
  * mounting, `EventRing` / `CmdRing` / `PacketArena` round-trips, live
  * `--cdylib --rt-prefix bmod` hot-reload state preservation (`v1` -> `v2`),
  * 3-in-60 trap firewall quarantine (`crashy`), and the live `packages/agent/agent`
@@ -115,7 +115,14 @@ public final class NativeE2eTest {
         "marrow_reload_mod",
         "marrow_mmap_clot",
         "marrow_query",
-        "marrow_set_config"
+        "marrow_set_config",
+        "marrow_move_new",
+        "marrow_move_free",
+        "marrow_move_shape",
+        "marrow_move_section",
+        "marrow_move_block",
+        "marrow_move_drop",
+        "marrow_move"
     );
 
     private static final ValueLayout.OfShort SHORT_LE = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
@@ -1505,7 +1512,7 @@ public final class NativeE2eTest {
 
     private static Check checkAbiSymbols(Path dll, SymbolLookup lib) {
         return runCheck("abi_symbol_surface", () -> {
-            req(EXPECTED_MARROW_SYMBOLS.size() == 10, "expected symbol table must contain 10 entries");
+            req(EXPECTED_MARROW_SYMBOLS.size() == 17, "expected symbol table must contain 17 entries");
             Set<Long> addrs = new HashSet<>();
             for (String sym : EXPECTED_MARROW_SYMBOLS) {
                 Optional<MemorySegment> seg = lib.find(sym);
@@ -1523,11 +1530,11 @@ public final class NativeE2eTest {
                 extra.removeAll(expected);
                 Set<String> missing = new TreeSet<>(expected);
                 missing.removeAll(peExports);
-                req(extra.isEmpty() && missing.isEmpty() && peExports.size() == 10,
+                req(extra.isEmpty() && missing.isEmpty() && peExports.size() == expected.size(),
                     "PE marrow_* export mismatch: count=" + peExports.size() + " extra=" + extra + " missing=" + missing);
-                return "verified exact 10 marrow_* exports via Arena.global() and PE export table";
+                return "verified exact 17 marrow_* exports via Arena.global() and PE export table";
             }
-            return "verified 10 distinct marrow_* symbols via Arena.global() (non-PE binary)";
+            return "verified 17 distinct marrow_* symbols via Arena.global() (non-PE binary)";
         });
     }
 

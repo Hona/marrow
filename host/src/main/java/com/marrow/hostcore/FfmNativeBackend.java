@@ -90,9 +90,21 @@ final class FfmNativeBackend implements NativeBackend {
         MethodHandle lastTrap
     ) {}
 
+    // Bound together or not at all, so a runtime without them reads as "no move worlds".
+    private record MoveHandles(
+        MethodHandle create,
+        MethodHandle free,
+        MethodHandle shape,
+        MethodHandle section,
+        MethodHandle block,
+        MethodHandle drop,
+        MethodHandle move
+    ) {}
+
     private final AtomicBoolean bound = new AtomicBoolean();
     private final AtomicBoolean warnedMissingTls = new AtomicBoolean();
     private volatile Handles handles;
+    private volatile MoveHandles moves;
 
     FfmNativeBackend() {}
 
@@ -223,6 +235,7 @@ final class FfmNativeBackend implements NativeBackend {
                 fnAbi, fnInit, fnShutdown, fnDispatch, fnResize, fnPoll,
                 fnReload, fnMmap, fnQuery, fnSetCfg, fnThreadEnter, fnThreadLeave, fnLastTrap
             );
+            this.moves = bindMoves(linker, lib);
             this.bound.set(true);
             return true;
         } catch (Throwable t) {
@@ -236,6 +249,129 @@ final class FfmNativeBackend implements NativeBackend {
         Linker linker, Optional<MemorySegment> sym, FunctionDescriptor desc
     ) {
         return sym.map(s -> linker.downcallHandle(s, desc)).orElse(null);
+    }
+
+    @SuppressWarnings("restricted")
+    private static MoveHandles bindMoves(Linker linker, SymbolLookup lib) {
+        if (lib.find("marrow_move").isEmpty()) {
+            return null;
+        }
+        // One move, or one block, is a short leaf call: no locks, I/O or upcalls. Those two run many
+        // thousands of times a tick, so they skip the thread state change. The others may allocate.
+        Linker.Option leaf = Linker.Option.critical(false);
+        return new MoveHandles(
+            linker.downcallHandle(lib.findOrThrow("marrow_move_new"), FunctionDescriptor.of(JAVA_LONG)),
+            linker.downcallHandle(lib.findOrThrow("marrow_move_free"), FunctionDescriptor.ofVoid(JAVA_LONG)),
+            linker.downcallHandle(lib.findOrThrow("marrow_move_shape"), FunctionDescriptor.of(
+                JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG,
+                JAVA_LONG, JAVA_LONG)),
+            linker.downcallHandle(lib.findOrThrow("marrow_move_section"), FunctionDescriptor.of(
+                JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_LONG)),
+            linker.downcallHandle(lib.findOrThrow("marrow_move_block"), FunctionDescriptor.ofVoid(
+                JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT), leaf),
+            linker.downcallHandle(lib.findOrThrow("marrow_move_drop"), FunctionDescriptor.ofVoid(
+                JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT)),
+            linker.downcallHandle(lib.findOrThrow("marrow_move"), FunctionDescriptor.of(
+                JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG), leaf)
+        );
+    }
+
+    @Override
+    public long moveNew() {
+        MoveHandles h = this.moves;
+        if (h == null) {
+            return 0L;
+        }
+        try {
+            return (long) h.create.invokeExact();
+        } catch (Throwable t) {
+            handleError("moveNew", t);
+            return 0L;
+        }
+    }
+
+    @Override
+    public void moveFree(long world) {
+        MoveHandles h = this.moves;
+        if (h == null) {
+            return;
+        }
+        try {
+            h.free.invokeExact(world);
+        } catch (Throwable t) {
+            handleError("moveFree", t);
+        }
+    }
+
+    @Override
+    public int moveShape(long world, long cutsAddr, int nx, int ny, int nz, long cellsAddr, int cells) {
+        MoveHandles h = this.moves;
+        if (h == null) {
+            return -1;
+        }
+        long ys = cutsAddr + 8L * nx;
+        long zs = ys + 8L * ny;
+        try {
+            return (int) h.shape.invokeExact(
+                world, cutsAddr, (long) nx, ys, (long) ny, zs, (long) nz, cellsAddr, (long) cells);
+        } catch (Throwable t) {
+            handleError("moveShape", t);
+            return -1;
+        }
+    }
+
+    @Override
+    public boolean moveSection(long world, int dim, int x, int y, int z, long idsAddr, int count) {
+        MoveHandles h = this.moves;
+        if (h == null) {
+            return false;
+        }
+        try {
+            return (int) h.section.invokeExact(world, dim, x, y, z, idsAddr, (long) count) == 0;
+        } catch (Throwable t) {
+            handleError("moveSection", t);
+            return false;
+        }
+    }
+
+    @Override
+    public void moveBlock(long world, int dim, int x, int y, int z, int shape) {
+        MoveHandles h = this.moves;
+        if (h == null) {
+            return;
+        }
+        try {
+            h.block.invokeExact(world, dim, x, y, z, shape);
+        } catch (Throwable t) {
+            handleError("moveBlock", t);
+        }
+    }
+
+    @Override
+    public void moveDrop(long world, int dim, int x, int z, int minY, int maxY) {
+        MoveHandles h = this.moves;
+        if (h == null) {
+            return;
+        }
+        try {
+            h.drop.invokeExact(world, dim, x, z, minY, maxY);
+        } catch (Throwable t) {
+            handleError("moveDrop", t);
+        }
+    }
+
+    @Override
+    public int move(long world, long addr) {
+        MoveHandles h = this.moves;
+        if (h == null) {
+            return 2;
+        }
+        try {
+            return (int) h.move.invokeExact(world, addr, 15L);
+        } catch (Throwable t) {
+            handleError("move", t);
+            return 2;
+        }
     }
 
     @Override
@@ -292,6 +428,7 @@ final class FfmNativeBackend implements NativeBackend {
         }
         Handles h = this.handles;
         this.handles = null;
+        this.moves = null;
         if (h == null || h.shutdown == null) {
             return;
         }

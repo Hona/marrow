@@ -113,20 +113,20 @@ All figures below come directly from recorded receipts in [`tests/bench/receipts
 
 ## How it works & packages
 
-Marrow packs manifests, `MMET` v1 version metadata, hook tables, compiled mod code, and assets into a single `.clot` image verified with BLAKE3-256 and mapped directly with `mmap`. The JDK 25 Java host (`host/src/`) bridges unobfuscated vanilla Minecraft `26.4.1` over the 10-function `marrow_*` C ABI via FFM (`Arena.global()`, zero JNI, ASM, or Mixin), using `java.lang.classfile` (`ClassFileHooker` + `Mc264Hooks`) and 46 typed hooks (bits `0..45`). Mods declare `caps: []` by default and are quarantined automatically after 3 traps in 60 seconds.
+Marrow packs manifests, `MMET` v1 version metadata, hook tables, compiled mod code, and assets into a single `.clot` image verified with BLAKE3-256 and mapped directly with `mmap`. The JDK 25 Java host (`host/src/`) bridges unobfuscated vanilla Minecraft `26.4.1` over the 17-function `marrow_*` C ABI via FFM (`Arena.global()`, zero JNI, ASM, or Mixin), using `java.lang.classfile` (`ClassFileHooker` + `Mc264Hooks`) and 46 typed hooks (bits `0..45`). Mods declare `caps: []` by default and are quarantined automatically after 3 traps in 60 seconds.
 
-All **66** active Blood packages live in [`workspace.blood`](workspace.blood) under a strict dependency DAG (`Tier 0..7`, **256** edges, `0` cycles, `0` upward deps, `0` strict-wiring violations; `Tier(dep) < Tier(pkg)` across Tiers `0..5` and `7`, with acyclic intra-Tier-6 mod dependencies allowed):
+All **67** active Blood packages live in [`workspace.blood`](workspace.blood) under a strict dependency DAG (`Tier 0..7`, **258** edges, `0` cycles, `0` upward deps, `0` strict-wiring violations; `Tier(dep) < Tier(pkg)` across Tiers `0..5` and `7`, with acyclic intra-Tier-6 mod dependencies allowed):
 
 | Tier | Count | Packages | Responsibility |
 |---:|---:|---|---|
 | **0** | 1 | `prim` | Zero-dependency primitives, `FACE_*` constants, and zero-allocation helpers (`caps: []`, `deps: []`) |
 | **1** | 22 | `audio`, `bcfg`, `cmd`, `expr`, `font`, `gl_api`, `graph`, `http`, `image`, `input`, `math`, `nbt`, `pack`, `resource`, `rhi`, `semver`, `sys`, `text`, `theme`, `thermo`, `wire`, `zip` | Wire ABI, `.clot` codec/BLAKE3, `MRHI` v1 RHI contract, C11/ObjC OS & Metal shim, math, PNG/logo renderer, NBT, text, commands, semver, audio, fonts, ZIP, input, expressions, themes, graphs, thermo, HTTP, config |
-| **2** | 22 | `abi_vtable`, `ai`, `anim`, `chunk`, `combat`, `component`, `content`, `craft`, `datapack`, `diag`, `glsl`, `launcher`, `layout`, `manifest`, `mesh`, `net`, `noise`, `particle`, `portal`, `save`, `schematic`, `video` | Manifests & `sdk:` solver, append-only `abi_vtable` v4, GLSL compiler, `MCP1` components, datapacks, saves, crafting, layout, meshes (`.bbmodel`/`.glb`), content, combat, AI, net, noise, anim, schematics, particles, diag, portals, chunks, video, launcher |
+| **2** | 23 | `abi_vtable`, `ai`, `anim`, `chunk`, `collide`, `combat`, `component`, `content`, `craft`, `datapack`, `diag`, `glsl`, `launcher`, `layout`, `manifest`, `mesh`, `net`, `noise`, `particle`, `portal`, `save`, `schematic`, `video` | Manifests & `sdk:` solver, append-only `abi_vtable` v4, GLSL compiler, `MCP1` components, datapacks, saves, crafting, layout, meshes (`.bbmodel`/`.glb`), content, combat, AI, net, noise, anim, schematics, particles, diag, portals, chunks, video, launcher |
 | **3** | 9 | `bot`, `gpu`, `importer`, `marrow` (`packages/sdk`), `progress`, `storage`, `world_mirror`, `world_pool`, `worldgen` | Public SDK v3 (`16` capability-scoped services, `226` opcodes, and `SimHost`), GPU/shader helpers, `world_mirror`, `world_pool`, storage, progression, worldgen, bot, upstream asset importer |
 | **4** | 1 | `ui` | Immediate-mode 2D HUD and semantic UI tree (integer-snapped pixel rendering, pure Blood) |
 | **5** | 4 | `agent`, `cli`, `kit_studio`, `kit_vanilla` | Loopback HTTP/1.1 headless driver and quarantine, dark/light Minecraft-native UI kits, 47-command native `marrow` CLI |
 | **6** | 6 | `examples/*` (6): `ember`, `optic`, `probe`, `showcase`, `siphon`, `vitals` | Example mods targeting `26.4.1` and SDK v3 |
-| **7** | 1 | `runtime` (`packages/runtime`) | Native shared library (`marrow.dll`/`.dylib`/`.so`), `.clot` mount, 256-slot loader, `MRHI` emitter, 10-function `marrow_*` C ABI |
+| **7** | 1 | `runtime` (`packages/runtime`) | Native shared library (`marrow.dll`/`.dylib`/`.so`), `.clot` mount, 256-slot loader, `MRHI` emitter, 17-function `marrow_*` C ABI |
 
 The Java host (`host/src/` and `host/probe/`) sits outside the Blood workspace DAG and binds only the `marrow_*` C ABI over JDK 25 FFM.
 

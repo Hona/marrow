@@ -1,0 +1,660 @@
+namespace collide
+
+// How far an entity really moves among the blocks of a `SectionStore`, stepping up included.
+// Same results as the game's own `Entity.collide`, bit for bit, for blocks.
+//
+// Other entities, the world border and moving pistons are the caller's job. Anything this file
+// cannot answer is `.Declined`, so the caller can use the game's own code.
+
+/// Shape id of air. Always present in a `ShapeTable`.
+pub const SHAPE_AIR: u16 = 0u16
+
+/// Shape id of a full cube. Always present in a `ShapeTable`.
+pub const SHAPE_CUBE: u16 = 1u16
+
+/// Most cells a shape may have along one axis (blocks are modelled in sixteenths).
+pub const MAX_SHAPE_CELLS: u64 = 32u64
+
+/// Most blocks one move may touch before `move_with_step` declines.
+pub const MAX_MOVE_HITS: u64 = 256u64
+
+/// Most different step heights one move may try before `move_with_step` declines.
+pub const MAX_STEP_HEIGHTS: u64 = 64u64
+
+/// Largest coordinate or movement accepted, well past the world border.
+priv const MOVE_LIMIT: f64 = 33_000_000.0f64
+
+/// How far below its feet an entity that is already standing looks for steps.
+priv const STEP_FLOOR_MARGIN: f64 = 9.999999747378752e-6f64
+
+/// One shape: a box of cells cut at the given coordinates, each cell solid or empty.
+@derive(Copy)
+priv struct ShapeInfo {
+    /// Cells along X.
+    pub nx: u64
+    /// Cells along Y.
+    pub ny: u64
+    /// Cells along Z.
+    pub nz: u64
+    /// First X cut in `ShapeTable.cuts`; the Y cuts follow, then the Z cuts.
+    pub cuts: u64
+    /// First cell in `ShapeTable.cells`, ordered `(x * ny + y) * nz + z`.
+    pub cells: u64
+    /// Whether the shape reaches outside its own block, as a fence does.
+    pub tall: bool
+}
+
+/// The different collision shapes in a world, addressed by a small id.
+pub struct ShapeTable {
+    priv infos: Vec<ShapeInfo>
+    priv cuts: Vec<f64>
+    priv cells: Vec<bool>
+}
+
+/// Returns a table holding only `SHAPE_AIR` and `SHAPE_CUBE`.
+pub fn ShapeTable.new() -> ShapeTable {
+    let t: ShapeTable = ShapeTable {
+        infos: Vec.new<ShapeInfo>()
+        cuts: Vec.new<f64>()
+        cells: Vec.new<bool>()
+    }
+    t.infos.push(ShapeInfo { nx: 0u64, ny: 0u64, nz: 0u64, cuts: 0u64, cells: 0u64, tall: false })
+    let unit: [f64; 2] = [0.0f64, 1.0f64]
+    let one: [bool; 1] = [true]
+    let _: Option<u16> = ShapeTable.add(mut t, unit, unit, unit, one)
+    t
+}
+
+/// Returns `true` when `c` holds 2 to `MAX_SHAPE_CELLS + 1` rising cuts within one block of the origin block.
+priv fn cuts_ok(c: [f64]) -> bool {
+    if c.len() < 2u64 || c.len() > MAX_SHAPE_CELLS + 1u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < c.len() {
+        if !std.f64.is_finite(c[i]) || c[i] < -1.0f64 || c[i] > 2.0f64 {
+            return false
+        }
+        if i > 0u64 && c[i] <= c[i - 1u64] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Adds a shape cut at `xs`, `ys` and `zs` (rising, relative to the block) and returns its id.
+/// `solid` holds one flag per cell, ordered `(x * ny + y) * nz + z`. Returns `.None` on malformed input.
+pub fn ShapeTable.add(mut t: ShapeTable, xs: [f64], ys: [f64], zs: [f64], solid: [bool]) -> Option<u16> {
+    if !cuts_ok(xs) || !cuts_ok(ys) || !cuts_ok(zs) || t.infos.len() > 65_535u64 {
+        return .None
+    }
+    let nx: u64 = xs.len() - 1u64
+    let ny: u64 = ys.len() - 1u64
+    let nz: u64 = zs.len() - 1u64
+    if solid.len() != nx * ny * nz {
+        return .None
+    }
+    let id: u16 = t.infos.len().to_u16()
+    let tall: bool = xs[0] < 0.0f64 || ys[0] < 0.0f64 || zs[0] < 0.0f64
+        || xs[nx] > 1.0f64 || ys[ny] > 1.0f64 || zs[nz] > 1.0f64
+    t.infos.push(ShapeInfo { nx: nx, ny: ny, nz: nz, cuts: t.cuts.len(), cells: t.cells.len(), tall: tall })
+    for v in xs { t.cuts.push(v) }
+    for v in ys { t.cuts.push(v) }
+    for v in zs { t.cuts.push(v) }
+    for v in solid { t.cells.push(v) }
+    .Some(id)
+}
+
+/// Number of shapes in the table, including air and the full cube.
+pub fn ShapeTable.len(t: ShapeTable) -> u64 {
+    t.infos.len()
+}
+
+/// A block touched by a move: its shape and position.
+@derive(Copy)
+priv struct MoveHit {
+    pub shape: u16
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// Number of entries in `MoveScratch`'s direct-mapped section cache (power of two).
+priv const SECTION_CACHE_SIZE: u64 = 64u64
+
+/// Reusable working memory for `move_with_step`, so that moves allocate nothing. One per thread.
+pub struct MoveScratch {
+    priv hits: Vec<MoveHit>
+    priv hit_count: u64
+    priv heights: Vec<f64>
+    priv height_count: u64
+    priv cache_gen: u64
+    priv cache_keys: Vec<u64>
+    priv cache_slots: Vec<u32>
+}
+
+/// Allocates working memory for `move_with_step`.
+pub fn MoveScratch.new() -> MoveScratch {
+    MoveScratch {
+        hits: Vec.filled<MoveHit>(MAX_MOVE_HITS, MoveHit { shape: SHAPE_AIR, x: 0.0f64, y: 0.0f64, z: 0.0f64 })
+        hit_count: 0u64
+        heights: Vec.filled<f64>(MAX_STEP_HEIGHTS, 0.0f64)
+        height_count: 0u64
+        cache_gen: 0u64
+        cache_keys: Vec.filled<u64>(SECTION_CACHE_SIZE, 0u64)
+        cache_slots: Vec.filled<u32>(SECTION_CACHE_SIZE, SLOT_UNCACHED)
+    }
+}
+
+/// Looks up a section slot via `m`'s direct-mapped cache, falling back to `w.index`.
+@inline(always)
+priv fn cached_slot(w: SectionStore, key: u64, mut m: MoveScratch) -> u32 {
+    if m.cache_gen != w.generation {
+        let i: u64 = 0u64
+        while i < SECTION_CACHE_SIZE {
+            m.cache_slots[i] = SLOT_UNCACHED
+            i += 1u64
+        }
+        m.cache_gen = w.generation
+    }
+    let ci: u64 = (key ^ (key >> 10u64) ^ (key >> 32u64)) & (SECTION_CACHE_SIZE - 1u64)
+    let cached: u32 = m.cache_slots[ci]
+    if cached != SLOT_UNCACHED && m.cache_keys[ci] == key {
+        return cached
+    }
+    let slot: u32 = w.index.get(key) ?? SLOT_NONE
+    if slot != SLOT_NONE {
+        m.cache_keys[ci] = key
+        m.cache_slots[ci] = slot
+    }
+    slot
+}
+
+/// Result of a block search.
+priv enum Collected {
+    /// `MoveScratch.hits` holds every touching block.
+    Ready
+    /// This section has to be added first.
+    Missing(i64, i64, i64)
+    /// Too large, too many blocks, or a block without a usable shape.
+    Declined
+}
+
+/// Index of the last of `n + 1` cuts at or below `v`, or `-1` when all lie above it.
+/// `base` is the block coordinate the cuts are relative to.
+@inline(always)
+priv fn cut_at(cuts: [f64], first: u64, n: u64, base: f64, v: f64) -> i64 {
+    let i: u64 = 0u64
+    while i <= n && cuts[first + i] + base <= v {
+        i += 1u64
+    }
+    i.to_i64() - 1i64
+}
+
+/// Clamps `v` to `[lo, hi]`.
+@inline(always)
+priv fn clamp_cell(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Returns `true` when a solid cell of `s` at block `(x, y, z)` overlaps `b` by more than `COLLIDE_EPS`.
+priv fn shape_touches(t: ShapeTable, s: ShapeInfo, x: f64, y: f64, z: f64, b: Aabb) -> bool {
+    let cy: u64 = s.cuts + s.nx + 1u64
+    let cz: u64 = cy + s.ny + 1u64
+    let x1: i64 = clamp_cell(cut_at(t.cuts, s.cuts, s.nx, x, b.max_x - COLLIDE_EPS), -1i64, s.nx.to_i64() - 1i64)
+    let y1: i64 = clamp_cell(cut_at(t.cuts, cy, s.ny, y, b.max_y - COLLIDE_EPS), -1i64, s.ny.to_i64() - 1i64)
+    let z1: i64 = clamp_cell(cut_at(t.cuts, cz, s.nz, z, b.max_z - COLLIDE_EPS), -1i64, s.nz.to_i64() - 1i64)
+    let y0: i64 = clamp_cell(cut_at(t.cuts, cy, s.ny, y, b.min_y + COLLIDE_EPS), 0i64, s.ny.to_i64())
+    let z0: i64 = clamp_cell(cut_at(t.cuts, cz, s.nz, z, b.min_z + COLLIDE_EPS), 0i64, s.nz.to_i64())
+    let i: i64 = clamp_cell(cut_at(t.cuts, s.cuts, s.nx, x, b.min_x + COLLIDE_EPS), 0i64, s.nx.to_i64())
+    while i <= x1 {
+        let j: i64 = y0
+        while j <= y1 {
+            let k: i64 = z0
+            while k <= z1 {
+                if t.cells[s.cells + (i.to_u64() * s.ny + j.to_u64()) * s.nz + k.to_u64()] {
+                    return true
+                }
+                k += 1i64
+            }
+            j += 1i64
+        }
+        i += 1i64
+    }
+    false
+}
+
+/// Fills `m.hits` with every block shape touching `b`, X fastest, then Y, then Z.
+/// The order matters: `sweep_hits` stops early once the way is blocked, as the game does.
+priv fn collect_hits(w: SectionStore, t: ShapeTable, dim: u32, b: Aabb, mut m: MoveScratch) -> Collected {
+    m.hit_count = 0u64
+    // One block further out than the box, because a neighbour may reach into it.
+    let x0: i64 = std.f64.floor(b.min_x - COLLIDE_EPS).to_i64() - 1i64
+    let y0: i64 = std.f64.floor(b.min_y - COLLIDE_EPS).to_i64() - 1i64
+    let z0: i64 = std.f64.floor(b.min_z - COLLIDE_EPS).to_i64() - 1i64
+    let x1: i64 = std.f64.floor(b.max_x + COLLIDE_EPS).to_i64() + 1i64
+    let y1: i64 = std.f64.floor(b.max_y + COLLIDE_EPS).to_i64() + 1i64
+    let z1: i64 = std.f64.floor(b.max_z + COLLIDE_EPS).to_i64() + 1i64
+    let sx0: i64 = x0 >> 4i64
+    let sy0: i64 = y0 >> 4i64
+    let sz0: i64 = z0 >> 4i64
+    let sx1: i64 = x1 >> 4i64
+    let sy1: i64 = y1 >> 4i64
+    let sz1: i64 = z1 >> 4i64
+    if sx1 - sx0 > 2i64 || sy1 - sy0 > 2i64 || sz1 - sz0 > 2i64 {
+        return .Declined
+    }
+    // Fast path: move stays inside a single section.
+    if sx0 == sx1 && sy0 == sy1 && sz0 == sz1 {
+        let slot: u32 = cached_slot(w, section_key(dim, sx0, sy0, sz0), mut m)
+        if slot == SLOT_NONE {
+            return .Missing(sx0, sy0, sz0)
+        }
+        if slot == SLOT_AIR {
+            return .Ready
+        }
+        let page: [u16] = w.pages[slot.to_u64()]
+        let n: u64 = 0u64
+        let z: i64 = z0
+        while z <= z1 {
+            let z_rim: u32 = if z == z0 || z == z1 { 1u32 } else { 0u32 }
+            let y: i64 = y0
+            while y <= y1 {
+                let rim: u32 = z_rim + if y == y0 || y == y1 { 1u32 } else { 0u32 }
+                let row: u64 = (((y & 15i64) << 8i64) | ((z & 15i64) << 4i64)).to_u64()
+                let x: i64 = x0
+                while x <= x1 {
+                    let id: u16 = page[row + (x & 15i64).to_u64()]
+                    let out: u32 = rim + if x == x0 || x == x1 { 1u32 } else { 0u32 }
+                    if id == SHAPE_AIR || out > 1u32 {
+                        x += 1i64
+                        continue
+                    }
+                    if id.to_u64() >= t.infos.len() {
+                        return .Declined
+                    }
+                    let s: ShapeInfo = t.infos[id.to_u64()]
+                    if out == 1u32 && !s.tall {
+                        x += 1i64
+                        continue
+                    }
+                    let wx: f64 = x.to_f64()
+                    let wy: f64 = y.to_f64()
+                    let wz: f64 = z.to_f64()
+                    let hit: bool = if id == SHAPE_CUBE {
+                        b.min_x < wx + 1.0f64 && b.max_x > wx && b.min_y < wy + 1.0f64 && b.max_y > wy
+                            && b.min_z < wz + 1.0f64 && b.max_z > wz
+                    } else {
+                        shape_touches(t, s, wx, wy, wz, b)
+                    }
+                    if hit {
+                        if n == MAX_MOVE_HITS {
+                            return .Declined
+                        }
+                        m.hits[n] = MoveHit { shape: id, x: wx, y: wy, z: wz }
+                        n += 1u64
+                    }
+                    x += 1i64
+                }
+                y += 1i64
+            }
+            z += 1i64
+        }
+        m.hit_count = n
+        return .Ready
+    }
+    // Look up each section once, then read blocks straight from its page.
+    let slots: [u32; 27] = [SLOT_AIR; 27]
+    let any: bool = false
+    let sy: i64 = sy0
+    while sy <= sy1 {
+        let sz: i64 = sz0
+        while sz <= sz1 {
+            let sx: i64 = sx0
+            while sx <= sx1 {
+                let slot: u32 = cached_slot(w, section_key(dim, sx, sy, sz), mut m)
+                if slot == SLOT_NONE {
+                    return .Missing(sx, sy, sz)
+                }
+                if slot != SLOT_AIR {
+                    any = true
+                    slots[(((sy - sy0) * 3i64 + (sz - sz0)) * 3i64 + (sx - sx0)).to_u64()] = slot
+                }
+                sx += 1i64
+            }
+            sz += 1i64
+        }
+        sy += 1i64
+    }
+    if !any {
+        return .Ready
+    }
+    let n: u64 = 0u64
+    let z: i64 = z0
+    while z <= z1 {
+        let z_rim: u32 = if z == z0 || z == z1 { 1u32 } else { 0u32 }
+        let y: i64 = y0
+        while y <= y1 {
+            let rim: u32 = z_rim + if y == y0 || y == y1 { 1u32 } else { 0u32 }
+            let sec_row: i64 = (((y >> 4i64) - sy0) * 3i64 + ((z >> 4i64) - sz0)) * 3i64
+            let row: u64 = (((y & 15i64) << 8i64) | ((z & 15i64) << 4i64)).to_u64()
+            let x: i64 = x0
+            while x <= x1 {
+                let sec: i64 = x >> 4i64
+                let slot: u32 = slots[(sec_row + sec - sx0).to_u64()]
+                // Last block of this row inside the same section.
+                let sec_end: i64 = (sec << 4i64) + 15i64
+                let end: i64 = if sec_end < x1 { sec_end } else { x1 }
+                if slot == SLOT_AIR {
+                    x = end + 1i64
+                    continue
+                }
+                let page: [u16] = w.pages[slot.to_u64()]
+                while x <= end {
+                    let id: u16 = page[row + (x & 15i64).to_u64()]
+                    let out: u32 = rim + if x == x0 || x == x1 { 1u32 } else { 0u32 }
+                    // On two or more rims at once the game never looks.
+                    if id == SHAPE_AIR || out > 1u32 {
+                        x += 1i64
+                        continue
+                    }
+                    if id.to_u64() >= t.infos.len() {
+                        return .Declined
+                    }
+                    let s: ShapeInfo = t.infos[id.to_u64()]
+                    // Outside the box on one axis only tall shapes can reach in.
+                    if out == 1u32 && !s.tall {
+                        x += 1i64
+                        continue
+                    }
+                    let wx: f64 = x.to_f64()
+                    let wy: f64 = y.to_f64()
+                    let wz: f64 = z.to_f64()
+                    let hit: bool = if id == SHAPE_CUBE {
+                        b.min_x < wx + 1.0f64 && b.max_x > wx && b.min_y < wy + 1.0f64 && b.max_y > wy
+                            && b.min_z < wz + 1.0f64 && b.max_z > wz
+                    } else {
+                        shape_touches(t, s, wx, wy, wz, b)
+                    }
+                    if hit {
+                        if n == MAX_MOVE_HITS {
+                            return .Declined
+                        }
+                        m.hits[n] = MoveHit { shape: id, x: wx, y: wy, z: wz }
+                        n += 1u64
+                    }
+                    x += 1i64
+                }
+            }
+            y += 1i64
+        }
+        z += 1i64
+    }
+    m.hit_count = n
+    .Ready
+}
+
+/// How far `b` can move by `delta` along `axis` (0 X, 1 Y, 2 Z) before one shape stops it.
+priv fn sweep_shape(t: ShapeTable, h: MoveHit, b: Aabb, axis: u32, delta: f64) -> f64 {
+    if h.shape == SHAPE_CUBE {
+        if axis == 0u32 {
+            if b.max_y - COLLIDE_EPS < h.y || b.min_y + COLLIDE_EPS >= h.y + 1.0f64
+                || b.max_z - COLLIDE_EPS < h.z || b.min_z + COLLIDE_EPS >= h.z + 1.0f64
+            {
+                return delta
+            }
+            if delta > 0.0f64 {
+                if b.max_x - COLLIDE_EPS < h.x {
+                    let gap: f64 = h.x - b.max_x
+                    return if gap >= -COLLIDE_EPS && gap < delta { gap } else { delta }
+                }
+            } else if b.min_x + COLLIDE_EPS >= h.x + 1.0f64 {
+                let gap: f64 = h.x + 1.0f64 - b.min_x
+                return if gap <= COLLIDE_EPS && gap > delta { gap } else { delta }
+            }
+            return delta
+        } else if axis == 1u32 {
+            if b.max_x - COLLIDE_EPS < h.x || b.min_x + COLLIDE_EPS >= h.x + 1.0f64
+                || b.max_z - COLLIDE_EPS < h.z || b.min_z + COLLIDE_EPS >= h.z + 1.0f64
+            {
+                return delta
+            }
+            if delta > 0.0f64 {
+                if b.max_y - COLLIDE_EPS < h.y {
+                    let gap: f64 = h.y - b.max_y
+                    return if gap >= -COLLIDE_EPS && gap < delta { gap } else { delta }
+                }
+            } else if b.min_y + COLLIDE_EPS >= h.y + 1.0f64 {
+                let gap: f64 = h.y + 1.0f64 - b.min_y
+                return if gap <= COLLIDE_EPS && gap > delta { gap } else { delta }
+            }
+            return delta
+        } else {
+            if b.max_x - COLLIDE_EPS < h.x || b.min_x + COLLIDE_EPS >= h.x + 1.0f64
+                || b.max_y - COLLIDE_EPS < h.y || b.min_y + COLLIDE_EPS >= h.y + 1.0f64
+            {
+                return delta
+            }
+            if delta > 0.0f64 {
+                if b.max_z - COLLIDE_EPS < h.z {
+                    let gap: f64 = h.z - b.max_z
+                    return if gap >= -COLLIDE_EPS && gap < delta { gap } else { delta }
+                }
+            } else if b.min_z + COLLIDE_EPS >= h.z + 1.0f64 {
+                let gap: f64 = h.z + 1.0f64 - b.min_z
+                return if gap <= COLLIDE_EPS && gap > delta { gap } else { delta }
+            }
+            return delta
+        }
+    }
+    let s: ShapeInfo = t.infos[h.shape.to_u64()]
+    let cx: u64 = s.cuts
+    let cy: u64 = cx + s.nx + 1u64
+    let cz: u64 = cy + s.ny + 1u64
+    // (cuts, cells, block, box) along the moving axis `a` and the two others `p` and `q`.
+    // `step_*` is how far one cell along that axis is in `cells`.
+    let (ca, na, ba, lo, hi, step_a): (u64, u64, f64, f64, f64, u64) = if axis == 0u32 {
+        (cx, s.nx, h.x, b.min_x, b.max_x, s.ny * s.nz)
+    } else if axis == 1u32 {
+        (cy, s.ny, h.y, b.min_y, b.max_y, s.nz)
+    } else {
+        (cz, s.nz, h.z, b.min_z, b.max_z, 1u64)
+    }
+    let (cp, np, bp, p_lo, p_hi, step_p): (u64, u64, f64, f64, f64, u64) = if axis == 0u32 {
+        (cy, s.ny, h.y, b.min_y, b.max_y, s.nz)
+    } else {
+        (cx, s.nx, h.x, b.min_x, b.max_x, s.ny * s.nz)
+    }
+    let (cq, nq, bq, q_lo, q_hi, step_q): (u64, u64, f64, f64, f64, u64) = if axis == 2u32 {
+        (cy, s.ny, h.y, b.min_y, b.max_y, s.nz)
+    } else {
+        (cz, s.nz, h.z, b.min_z, b.max_z, 1u64)
+    }
+    let p0: i64 = clamp_cell(cut_at(t.cuts, cp, np, bp, p_lo + COLLIDE_EPS), 0i64, np.to_i64())
+    let p1: i64 = clamp_cell(cut_at(t.cuts, cp, np, bp, p_hi - COLLIDE_EPS) + 1i64, 0i64, np.to_i64())
+    let q0: i64 = clamp_cell(cut_at(t.cuts, cq, nq, bq, q_lo + COLLIDE_EPS), 0i64, nq.to_i64())
+    let q1: i64 = clamp_cell(cut_at(t.cuts, cq, nq, bq, q_hi - COLLIDE_EPS) + 1i64, 0i64, nq.to_i64())
+    let up: bool = delta > 0.0f64
+    let a: i64 = if up {
+        cut_at(t.cuts, ca, na, ba, hi - COLLIDE_EPS) + 1i64
+    } else {
+        cut_at(t.cuts, ca, na, ba, lo + COLLIDE_EPS) - 1i64
+    }
+    while a >= 0i64 && a < na.to_i64() {
+        let p: i64 = p0
+        while p < p1 {
+            let q: i64 = q0
+            while q < q1 {
+                if t.cells[s.cells + a.to_u64() * step_a + p.to_u64() * step_p + q.to_u64() * step_q] {
+                    // The first solid layer decides.
+                    if up {
+                        let gap: f64 = t.cuts[ca + a.to_u64()] + ba - hi
+                        return if gap >= -COLLIDE_EPS && gap < delta { gap } else { delta }
+                    }
+                    let gap: f64 = t.cuts[ca + a.to_u64() + 1u64] + ba - lo
+                    return if gap <= COLLIDE_EPS && gap > delta { gap } else { delta }
+                }
+                q += 1i64
+            }
+            p += 1i64
+        }
+        a = if up { a + 1i64 } else { a - 1i64 }
+    }
+    delta
+}
+
+/// How far `b` can move by `delta` along `axis` before any collected shape stops it.
+priv fn sweep_hits(t: ShapeTable, m: MoveScratch, b: Aabb, axis: u32, delta: f64) -> f64 {
+    let left: f64 = delta
+    let i: u64 = 0u64
+    while i < m.hit_count {
+        if std.f64.abs(left) < COLLIDE_EPS {
+            return 0.0f64
+        }
+        left = sweep_shape(t, m.hits[i], b, axis, left)
+        i += 1u64
+    }
+    left
+}
+
+/// Moves `b` through the collected shapes: Y first, then the longer of X and Z, X on a tie.
+priv fn move_through_hits(t: ShapeTable, m: MoveScratch, b: Aabb, dx: f64, dy: f64, dz: f64) -> (f64, f64, f64) {
+    if m.hit_count == 0u64 {
+        return (dx, dy, dz)
+    }
+    let ry: f64 = if dy == 0.0f64 { dy } else { sweep_hits(t, m, b, 1u32, dy) }
+    let cur: Aabb = Aabb.offset(b, 0.0f64, ry, 0.0f64)
+    if std.f64.abs(dx) < std.f64.abs(dz) {
+        let rz: f64 = sweep_hits(t, m, cur, 2u32, dz)
+        let rx: f64 = if dx == 0.0f64 { dx } else { sweep_hits(t, m, Aabb.offset(cur, 0.0f64, 0.0f64, rz), 0u32, dx) }
+        (rx, ry, rz)
+    } else {
+        let rx: f64 = if dx == 0.0f64 { dx } else { sweep_hits(t, m, cur, 0u32, dx) }
+        let rz: f64 = if dz == 0.0f64 { dz } else { sweep_hits(t, m, Aabb.offset(cur, rx, 0.0f64, 0.0f64), 2u32, dz) }
+        (rx, ry, rz)
+    }
+}
+
+/// Fills `m.heights` with every different height worth stepping to above `floor_y`, lowest first.
+/// Heights are compared as `f32`, as the game does. Returns `false` when there are too many.
+priv fn collect_step_heights(t: ShapeTable, mut m: MoveScratch, floor_y: f64, step: f32, skip: f32) -> bool {
+    m.height_count = 0u64
+    let i: u64 = 0u64
+    while i < m.hit_count {
+        let h: MoveHit = m.hits[i]
+        let s: ShapeInfo = t.infos[h.shape.to_u64()]
+        let c: u64 = s.cuts + s.nx + 1u64
+        let end: u64 = c + s.ny
+        while c <= end {
+            let v32: f32 = (t.cuts[c] + h.y - floor_y).to_f32()
+            c += 1u64
+            if v32 < 0.0f32 || v32 == skip {
+                continue
+            }
+            if v32 > step {
+                break
+            }
+            let v: f64 = v32.to_f64()
+            let at: u64 = 0u64
+            while at < m.height_count && m.heights[at] < v {
+                at += 1u64
+            }
+            if at < m.height_count && m.heights[at] == v {
+                continue
+            }
+            if m.height_count == MAX_STEP_HEIGHTS {
+                return false
+            }
+            let e: u64 = m.height_count
+            while e > at {
+                m.heights[e] = m.heights[e - 1u64]
+                e -= 1u64
+            }
+            m.heights[at] = v
+            m.height_count = m.height_count + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// `b` grown by the movement `(dx, dy, dz)`.
+priv fn swept_box(b: Aabb, dx: f64, dy: f64, dz: f64) -> Aabb {
+    Aabb.new(
+        if dx < 0.0f64 { b.min_x + dx } else { b.min_x },
+        if dy < 0.0f64 { b.min_y + dy } else { b.min_y },
+        if dz < 0.0f64 { b.min_z + dz } else { b.min_z },
+        if dx > 0.0f64 { b.max_x + dx } else { b.max_x },
+        if dy > 0.0f64 { b.max_y + dy } else { b.max_y },
+        if dz > 0.0f64 { b.max_z + dz } else { b.max_z },
+    )
+}
+
+/// Returns `true` when `v` is a number small enough to turn into block coordinates.
+priv fn move_input_ok(v: f64) -> bool {
+    std.f64.abs(v) <= MOVE_LIMIT
+}
+
+/// How far an entity with bounding box `b` really moves when it wants to move by `(dx, dy, dz)`
+/// among the blocks of `w` in dimension `dim`, stepping up to `step_height` when it stands on or
+/// lands on something. Allocates nothing.
+@budget(max_heap_allocs: 0)
+pub fn move_with_step(
+    b: Aabb,
+    w: SectionStore,
+    dim: u32,
+    t: ShapeTable,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    step_height: f32,
+    on_ground: bool,
+    mut m: MoveScratch,
+) -> MoveOutcome {
+    if !Aabb.is_valid(b) || !move_input_ok(b.min_x) || !move_input_ok(b.min_y) || !move_input_ok(b.min_z)
+        || dim >= MAX_DIMS || !move_input_ok(b.max_x) || !move_input_ok(b.max_y) || !move_input_ok(b.max_z)
+        || !move_input_ok(dx) || !move_input_ok(dy) || !move_input_ok(dz) || !(step_height <= 1024.0f32)
+    {
+        return .Declined
+    }
+    if dx == 0.0f64 && dy == 0.0f64 && dz == 0.0f64 {
+        return .Moved(dx, dy, dz)
+    }
+    match collect_hits(w, t, dim, swept_box(b, dx, dy, dz), mut m) {
+        .Ready => {}
+        .Missing(x, y, z) => { return .Missing(x, y, z) }
+        .Declined => { return .Declined }
+    }
+    let (rx, ry, rz): (f64, f64, f64) = move_through_hits(t, m, b, dx, dy, dz)
+    let landed: bool = dy < 0.0f64 && ry != dy
+    let blocked: bool = rx != dx || rz != dz
+    if !(step_height > 0.0f32) || !(landed || on_ground) || !blocked {
+        return .Moved(rx, ry, rz)
+    }
+
+    // Blocked sideways with ground underfoot: try each height from the lowest, take the first that gets further.
+    let from: Aabb = if landed { Aabb.offset(b, 0.0f64, ry, 0.0f64) } else { b }
+    let reach: Aabb = swept_box(from, dx, step_height.to_f64(), dz)
+    if !landed {
+        reach = swept_box(reach, 0.0f64, -STEP_FLOOR_MARGIN, 0.0f64)
+    }
+    match collect_hits(w, t, dim, reach, mut m) {
+        .Ready => {}
+        .Missing(x, y, z) => { return .Missing(x, y, z) }
+        .Declined => { return .Declined }
+    }
+    if !collect_step_heights(t, mut m, from.min_y, step_height, ry.to_f32()) {
+        return .Declined
+    }
+    let walked: f64 = rx * rx + rz * rz
+    let i: u64 = 0u64
+    while i < m.height_count {
+        let (sx, sy, sz): (f64, f64, f64) = move_through_hits(t, m, from, dx, m.heights[i], dz)
+        if sx * sx + sz * sz > walked {
+            return .Moved(sx, sy - (b.min_y - from.min_y), sz)
+        }
+        i += 1u64
+    }
+    .Moved(rx, ry, rz)
+}

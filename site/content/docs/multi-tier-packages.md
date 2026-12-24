@@ -1,17 +1,17 @@
 ---
 title: Multi-tier packages (Tier 0 to 7)
-description: How Marrow's 66-package strict DAG (256 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.
+description: How Marrow's 67-package strict DAG (258 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.
 ---
 
-Marrow organizes all **66** workspace members declared in `workspace.blood` (**256** dependency edges, **0** cycles, **0** upward deps, **0** strict-wiring violations) into **8** numbered tiers (`0` through `7`), enforced by `package_tier` and `find_workspace_dag_violation` in `cli/cmd_new_check.blood`. A strict upward-only graph stops circular imports, keeps OS and GPU symbols out of pure game math, and prevents every package from reinventing endian or hashing helpers.
+Marrow organizes all **67** workspace members declared in `workspace.blood` (**258** dependency edges, **0** cycles, **0** upward deps, **0** strict-wiring violations) into **8** numbered tiers (`0` through `7`), enforced by `package_tier` and `find_workspace_dag_violation` in `cli/cmd_new_check.blood`. A strict upward-only graph stops circular imports, keeps OS and GPU symbols out of pure game math, and prevents every package from reinventing endian or hashing helpers.
 
-## 1. The 66-package tier map (Tier 0 to 7) {#tiers-map}
+## 1. The 67-package tier map (Tier 0 to 7) {#tiers-map}
 
 | Tier | Count | Role | Packages |
 |---|---|---|---|
 | Tier 0 | `1` | Zero-dependency bedrock (`caps: []`, `deps: []`) | `prim` (`bytes`, `json`, `math`, `mutf8`, `path`, `rng`, `sort`, `text`, `voxel`) |
 | Tier 1 | `22` | Core codecs, formats, RHI, and OS/Metal leaf shims | `wire`, `pack`, `math`, `image`, `sys`, `resource`, `graph`, `thermo`, `nbt`, `text`, `cmd`, `semver`, `audio`, `font`, `zip`, `input`, `expr`, `theme`, `http`, `bcfg`, `gl_api`, `rhi` |
-| Tier 2 | `22` | Higher-level engines, compilers, and ABI contracts | `manifest`, `save`, `craft`, `layout`, `mesh`, `content`, `combat`, `ai`, `net`, `noise`, `anim`, `schematic`, `particle`, `diag`, `portal`, `chunk`, `video`, `launcher`, `abi_vtable`, `glsl`, `component`, `datapack` |
+| Tier 2 | `23` | Higher-level engines, compilers, and ABI contracts | `manifest`, `save`, `craft`, `layout`, `mesh`, `content`, `combat`, `collide`, `ai`, `net`, `noise`, `anim`, `schematic`, `particle`, `diag`, `portal`, `chunk`, `video`, `launcher`, `abi_vtable`, `glsl`, `component`, `datapack` |
 | Tier 3 | `9` | Mod SDK, storage, GPU renderer, and world runtime | `marrow` (16-service capability-split mod SDK v3, 226 schema-generated opcodes across `Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, with open `u64` `PortBus` domains, fail-loud `SdkError`, `state_claim`/`state_release`/`state_drop`, pure-`Common` `Core`, `Ui.gui_screen_open/id`/`set_clipboard`/`send_chat`, `Gpu.camera_pose`, and explicit `player_id` on `player_pos`/`player_dim`/`close_screen`), `storage`, `progress`, `worldgen`, `bot`, `importer`, `gpu`, `world_mirror`, `world_pool` |
 | Tier 4 | `1` | Immediate-mode 2D pixel UI toolkit | `ui` |
 | Tier 5 | `4` | Kits, headless test agent, and native CLI | `agent`, `kit_studio`, `kit_vanilla`, `cli` (47 CLI commands) |
@@ -44,7 +44,7 @@ marrow check --strict-wiring --json
 
 | Area | Summary |
 |---|---|
-| Workspace DAG | `66` packages (`Tier 0..7`), `256` edges, `0` cycles, `0` upward deps |
+| Workspace DAG | `67` packages (`Tier 0..7`), `258` edges, `0` cycles, `0` upward deps |
 | Single native CLI | `47` CLI commands covering scaffolding, tests, fusion, registry, driving, MCP, logos, and benchmarks |
 | Rendering & shaders | `MRHI` v1 over `Renderpearl` (Vulkan and native Metal 3) plus `glsl` shaderpack compiler |
 | Bytecode hooks | Direct-compiled `com.marrow.mc264` and JDK 25 `java.lang.classfile` (`ClassFileHooker`) on unobfuscated `26.4.1` |

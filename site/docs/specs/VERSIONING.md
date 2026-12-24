@@ -15,7 +15,7 @@ Marrow therefore separates three things that change at different speeds:
 | **MC Host Adapter** | `com.marrow.mc<ver>` (`~2,800` LOC typed Java 25, `java.lang.classfile`) | `<mc>+<rev>` (for example `26.4.1+1`, `27.1+1`) | Mojang releases or host-hook fixes |
 | **Instance / Modpack** | `marrow.lock.json` and `<world>/.marrow/pack.lock.json` | Exact pinned tuple (`mc`, `marrow`, `host`, `blood`, mod BLAKE3 digests) | Only an explicit user or pack-author update |
 
-**Rule:** Never fork the 66-package Blood engine per Minecraft drop, and never silently upgrade an existing instance's Minecraft version or Marrow major/minor version.
+**Rule:** Never fork the 67-package Blood engine per Minecraft drop, and never silently upgrade an existing instance's Minecraft version or Marrow major/minor version.
 
 ## 2. Version Numbers and Immutability
 
