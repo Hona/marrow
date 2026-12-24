@@ -8871,9 +8871,8 @@ pub fn compute_active_hooks(
         mask = mask & (~wire.HOOK_CLIENT_COMMAND)
     }
     if (compute_active_caps(core, mods_meta) & (wire.ABI_CAP_WORLD_READ | wire.ABI_CAP_WORLD_WRITE)) != 0u64 {
-        if !is_client {
-            mask = mask | wire.HOOK_SERVER_TICK
-        } else {
+        mask = mask | wire.HOOK_SERVER_TICK
+        if is_client {
             mask = mask | wire.HOOK_CLIENT_TICK
         }
     }

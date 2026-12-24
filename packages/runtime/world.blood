@@ -2891,6 +2891,9 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             let .Some(p) = world_mirror.get_player(b_sl22[0u64].world_mirror.players, eid) else {
                 return .None
             }
+            if !p.has_pose {
+                return .None
+            }
             return .Some((p.uuid_hi, p.uuid_lo))
         }
         let .Some(idx) = rt_find_player_idx(b_sl22[0u64].sim, player_id) else {

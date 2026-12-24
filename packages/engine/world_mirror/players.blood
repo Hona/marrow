@@ -355,7 +355,7 @@ pub struct MirroredPlayer {
     pub selected_slot: u8
     /// Current game mode (`GAME_MODE_*`).
     pub game_mode: u8
-    /// Whether `(dim, x, y, z, yaw, pitch)` holds an authoritative player pose (`false` for inventory-only entries).
+    /// Whether the UUID and `(dim, x, y, z, yaw, pitch)` came from an authoritative player record (`false` for inventory-only entries).
     pub has_pose: bool
     /// Current experience level (`>= 0`).
     pub xp_level: i32
