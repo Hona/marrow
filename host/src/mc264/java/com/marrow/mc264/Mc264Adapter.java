@@ -115,7 +115,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     java.nio.ByteBuffer direct = java.nio.ByteBuffer.allocateDirect(length);
                     direct.put(payload, offset, length).flip();
                     boolean copyScene = (flags & RenderpearlWorldBridge.SUBMIT_FLAG_COPY_SCENE_COLOR) != 0;
-                    worldBridge.enqueueStream(java.lang.foreign.MemorySegment.ofBuffer(direct), copyScene);
+                    boolean postGui = (flags & RenderpearlWorldBridge.SUBMIT_FLAG_POST_GUI) != 0;
+                    worldBridge.enqueueStream(java.lang.foreign.MemorySegment.ofBuffer(direct), copyScene, postGui);
                     return true;
                 }
                 if (opcode == HostAbi.CMD_MRHI_RESOURCE) {
@@ -570,6 +571,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public static void onFrameEnd() {
         Mc264Adapter ad = active;
         if (ad != null) {
+            ad.runtime.drainClientCommands();
+            ad.worldBridge.flushPostGui(ad.client, ad.runtime);
             ad.runtime.onFrameEnd(ad.client);
         }
     }

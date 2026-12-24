@@ -7180,6 +7180,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     let fb_rebuild_ns: u64 = 0u64
     if hook_bit == wire.HOOK_FRAME_BEGIN {
         rt_slow_frame_on_begin(mut core, t_start, wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX))
+        if !core.gl_ready {
+            rt_step_mrhi_camera(bridge_handle())
+        }
     }
     let terrain_hook_on: bool = (core.active_hooks_mask & wire.HOOK_VESSEL_TERRAIN_DRAW) != 0u64
     let world_read_on: bool = (core.active_caps_mask & wire.ABI_CAP_WORLD_READ) != 0u64
@@ -8118,8 +8121,13 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 if ui_drew {
                     agent.record_draw_calls(mut core.agent, 1u32)
                 }
-            } else if core.mvid.active && core.agent.rec.state != video.RecordState.Recording {
-                mvid_finalize(mut core)
+            } else {
+                if rt_flush_mrhi_ui(bh, uh, fbw, fbh) {
+                    agent.record_draw_calls(mut core.agent, 1u32)
+                }
+                if core.mvid.active && core.agent.rec.state != video.RecordState.Recording {
+                    mvid_finalize(mut core)
+                }
             }
         }
         if vmouse_active {

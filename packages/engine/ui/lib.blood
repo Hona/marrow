@@ -7158,3 +7158,15 @@ pub fn begin_tooltip_rect(mut ctx: UiContext, id: str, w: f32, h: f32) -> marrow
 // ---------------------------------------------------------------------------
 // Live `marrow.Ui` Service Layer
 // ---------------------------------------------------------------------------
+
+/// Builds the default built-in bitmap font atlas as `(width, height, rgba8)` for non-GL (`MRHI`) backends.
+pub fn default_font_atlas_rgba8() -> (u32, u32, Vec<u8>) {
+    (FONT_ATLAS_W.to_u32(), FONT_ATLAS_H.to_u32(), build_font_atlas_rgba8())
+}
+
+/// Builds the 9-slice pixel-art UI kit atlas as `(dim, rgba8)` for non-GL (`MRHI`) backends.
+pub fn kit_atlas_rgba8() -> (u32, Vec<u8>) {
+    let d: i32 = theme.ATLAS_DIM.to_i32()
+    (d.to_u32(), theme.build_kit_atlas_rgba8())
+}
+

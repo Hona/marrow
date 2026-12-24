@@ -455,6 +455,12 @@ pub struct HostBridge {
     pub cam_rig: anim.CameraRig
     /// Whether the last emitted `RES_CAMERA_OFFSET` packet was active (so settle sends one neutral reset).
     pub cam_rig_was_active: bool
+    /// FIFO queue of resumable chunked `CMD_MRHI_RESOURCE` uploads (drained across frames on ring backpressure).
+    pub mrhi_uploads: Vec<MrhiPendingUpload>
+    /// `true` once the UI 9-slice kit atlas has been queued for `MRHI` upload.
+    pub mrhi_ui_kit_sent: bool
+    /// `true` once an initial UI bitmap font atlas has been queued for `MRHI` upload.
+    pub mrhi_ui_font_sent: bool
     /// `true` when `RuntimeCore`'s canonical `VesselTerrainPipeline` is active for `Gpu.terrain_host_pass` requests.
     pub terrain_host_pass_active: bool
     /// Bitmask of `pass_id` (`0..=4`) values requested via `Gpu.terrain_host_pass` (bit `i` = pass `i`).
@@ -833,6 +839,9 @@ pub fn HostBridge.new() -> HostBridge {
         mrhi_mesh_indices: Map.new<u32, u32>(),
         cam_rig: anim.CameraRig.new(),
         cam_rig_was_active: false,
+        mrhi_uploads: Vec.new<MrhiPendingUpload>(),
+        mrhi_ui_kit_sent: false,
+        mrhi_ui_font_sent: false,
         terrain_host_pass_active: false,
         pending_terrain_host_pass_mask: 0u8,
         last_terrain_host_pass: 0xFFu8,
@@ -6624,3 +6633,25 @@ test "dual_ring_init_and_dropped_atomic_ordering_and_wrap" {
         assert dual_ring_peek_len(r) == DUAL_RING_EMPTY
     }
 }
+/// Resumable, multi-frame chunked `CMD_MRHI_RESOURCE` upload job (prevents drops when the 64 KiB `clientCmd` ring fills).
+pub struct MrhiPendingUpload {
+    /// `0` = GPU buffer, `1` = RGBA8 2D texture.
+    pub kind: u8,
+    /// Target `MRHI` resource handle.
+    pub handle: u32,
+    /// Buffer usage mask (`kind == 0`) or texture width (`kind == 1`).
+    pub aux0: u32,
+    /// Unused (`kind == 0`) or texture height (`kind == 1`).
+    pub aux1: u32,
+    /// `true` once the `RES_CREATE_*` header record has been pushed.
+    pub created: bool,
+    /// Next byte offset (`kind == 0`) or row index (`kind == 1`) to push.
+    pub cursor: u64,
+    /// Non-zero when finishing this upload publishes `mesh_id -> mesh_ic` into `mrhi_mesh_indices`.
+    pub mesh_id: u32,
+    /// Triangle index count published when `mesh_id != 0`.
+    pub mesh_ic: u32,
+    /// Raw payload bytes.
+    pub data: Vec<u8>,
+}
+

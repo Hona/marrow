@@ -78,6 +78,16 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final long HANDLE_SCENE_COLOR_COPY = 15L;
     /** Matches {@code rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR}. */
     public static final int SUBMIT_FLAG_COPY_SCENE_COLOR = 1;
+    /** Matches {@code rhi.MRHI_SUBMIT_FLAG_POST_GUI}. */
+    public static final int SUBMIT_FLAG_POST_GUI = 2;
+    /** Matches {@code rhi.MRHI_HANDLE_PIPE_UI48}. */
+    public static final long HANDLE_PIPE_UI48 = 0x4000_0001L;
+    /** Matches {@code rhi.MRHI_HANDLE_TEX_UI_FONT}. */
+    public static final long HANDLE_TEX_UI_FONT = 0x4000_0002L;
+    /** Matches {@code rhi.MRHI_HANDLE_TEX_UI_KIT}. */
+    public static final long HANDLE_TEX_UI_KIT = 0x4000_0003L;
+    /** Matches {@code rhi.MRHI_HANDLE_TEX_UI_ITEM}. */
+    public static final long HANDLE_TEX_UI_ITEM = 0x4000_0004L;
     /** Matches {@code rhi.MRHI_FIRST_USER_HANDLE}. */
     public static final long FIRST_USER_HANDLE = 16L;
     /** Matches {@code rhi.MRHI_FRAME_UBO_BYTES}. */
@@ -136,6 +146,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private record QueuedStream(MemorySegment segment, boolean copySceneColor) {}
 
     private final ConcurrentLinkedQueue<QueuedStream> pendingStreams = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<QueuedStream> pendingUiStreams = new ConcurrentLinkedQueue<>();
     private volatile CameraOffset cameraOffset = CameraOffset.NEUTRAL;
     private final ConcurrentLinkedQueue<byte[]> pendingResources = new ConcurrentLinkedQueue<>();
     private final AtomicLong nextHandle = new AtomicLong(FIRST_USER_HANDLE);
@@ -170,6 +181,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private CompiledRenderPipeline pipeVfxAdditive;
     private CompiledRenderPipeline pipeV32Opaque;
     private CompiledRenderPipeline pipeDecalAlpha;
+    private CompiledRenderPipeline pipeUi48;
 
     // Borrowed per-frame views from Minecraft's mainRenderTarget (never closed here).
     private GpuTextureView mainColorView;
@@ -346,8 +358,26 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
 
     /** Queues an {@code MRHI} v1 command stream, optionally copying {@code MAIN_COLOR} first for post passes. */
     public void enqueueStream(MemorySegment stream, boolean copySceneColor) {
+        enqueueStream(stream, copySceneColor, false);
+    }
+
+    /** Queues an {@code MRHI} v1 stream for either post-world (3D) or post-GUI (2D UI) replay. */
+    public void enqueueStream(MemorySegment stream, boolean copySceneColor, boolean postGui) {
         Objects.requireNonNull(stream, "stream");
-        pendingStreams.add(new QueuedStream(stream, copySceneColor));
+        (postGui ? pendingUiStreams : pendingStreams).add(new QueuedStream(stream, copySceneColor));
+    }
+
+    /** Replays queued post-GUI 2D UI {@code MRHI} streams after vanilla {@code GuiRenderer.render()}. */
+    public int flushPostGui(Minecraft mc, HostCoreRuntime runtime) {
+        if ((pendingUiStreams.isEmpty() && pendingResources.isEmpty()) || mc == null) return 0;
+        GpuDevice device = RenderSystem.tryGetDevice();
+        RenderTarget rt = mc.gameRenderer != null ? mc.gameRenderer.mainRenderTarget() : null;
+        if (device == null || rt == null || rt.getColorTextureView() == null) {
+            pendingUiStreams.clear();
+            return 0;
+        }
+        RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
+        return flushQueue(pendingUiStreams, device, rt.getColorTextureView(), rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime);
     }
 
     /** Queues a {@code CMD_MRHI_RESOURCE} record (applying {@link #RES_CAMERA_OFFSET} immediately). */
@@ -565,7 +595,15 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         RenderFrameSync rfs,
         HostCoreRuntime runtime
     ) {
-        if (pendingStreams.isEmpty() && pendingResources.isEmpty()) return 0;
+        return flushQueue(pendingStreams, device, color, depth, width, height, rfs, runtime);
+    }
+
+    private int flushQueue(
+        ConcurrentLinkedQueue<QueuedStream> queue,
+        GpuDevice device, GpuTextureView color, GpuTextureView depth,
+        int width, int height, RenderFrameSync rfs, HostCoreRuntime runtime
+    ) {
+        if (queue.isEmpty() && pendingResources.isEmpty()) return 0;
         activeDevice = device;
         mainColorView = color;
         mainDepthView = depth;
@@ -577,7 +615,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             if (!pendingResources.isEmpty()) {
                 resEncoded = drainResourceCommands(device, encoder, runtime);
             }
-            if (pendingStreams.isEmpty()) {
+            if (queue.isEmpty()) {
                 if (resEncoded) encoder.submit();
                 return 0;
             }
@@ -585,7 +623,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             ensureBuiltins(device, encoder);
             writeFrameUbo(encoder, width, height, rfs);
             QueuedStream qs;
-            while ((qs = pendingStreams.poll()) != null) {
+            while ((qs = queue.poll()) != null) {
                 try {
                     if (qs.copySceneColor()) {
                         copyMainColorToSceneCopy(device, encoder, color, width, height);
@@ -684,6 +722,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (pipeVfxAdditive != null) { pipeVfxAdditive.close(); pipeVfxAdditive = null; }
         if (pipeV32Opaque != null) { pipeV32Opaque.close(); pipeV32Opaque = null; }
         if (pipeDecalAlpha != null) { pipeDecalAlpha.close(); pipeDecalAlpha = null; }
+        if (pipeUi48 != null) { pipeUi48.close(); pipeUi48 = null; }
     }
 
     private RenderPassLayout mainLayout() {
@@ -757,7 +796,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (handle == HANDLE_MAIN_DEPTH) return mainDepthView;
         if (handle == HANDLE_TEX_WHITE) return whiteTexView;
         if (handle == HANDLE_SCENE_COLOR_COPY) return sceneCopyView;
-        return views.get(handle);
+        GpuTextureView v = views.get(handle);
+        if (v == null && (handle == HANDLE_TEX_UI_FONT || handle == HANDLE_TEX_UI_KIT || handle == HANDLE_TEX_UI_ITEM)) {
+            return whiteTexView;
+        }
+        return v;
     }
 
     @Override
@@ -792,6 +835,13 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                         pipeV32Opaque = RenderpearlBuiltinPipelines.compileV32Opaque(activeDevice, mainLayout());
                     }
                     return pipeV32Opaque;
+                }
+                if (handle == HANDLE_PIPE_UI48) {
+                    if (pipeUi48 == null) {
+                        RenderPassLayout colorOnly = renderPassLayout(new GpuTextureView[] { mainColorView }, 1, null);
+                        pipeUi48 = RenderpearlBuiltinPipelines.compileUi48(activeDevice, colorOnly);
+                    }
+                    return pipeUi48;
                 }
                 if (handle == HANDLE_PIPE_DECAL_ALPHA) {
                     if (pipeDecalAlpha == null) {
@@ -840,6 +890,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     @Override
     public void close() {
         pendingStreams.clear();
+        pendingUiStreams.clear();
         pendingResources.clear();
         mainColorView = null;
         mainDepthView = null;

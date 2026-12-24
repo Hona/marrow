@@ -62,6 +62,16 @@ pub const MRHI_HANDLE_BONES_UBO: u64 = 14u64
 pub const MRHI_HANDLE_SCENE_COLOR_COPY: u64 = 15u64
 /// `CMD_MRHI_SUBMIT` flag bit 0: copy `MAIN_COLOR` into `MRHI_HANDLE_SCENE_COLOR_COPY` before replaying this stream.
 pub const MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR: u16 = 1u16
+/// `CMD_MRHI_SUBMIT` flag bit 1: defer replay until after vanilla `GuiRenderer.render()` (for 2D HUD/UI).
+pub const MRHI_SUBMIT_FLAG_POST_GUI: u16 = 2u16
+/// Built-in `MRHI` pipeline handle for single-draw-call instanced 48-byte `UiInstance48` 2D UI.
+pub const MRHI_HANDLE_PIPE_UI48: u64 = 0x4000_0001u64
+/// Well-known `MRHI` texture handle for the UI bitmap font atlas (uploaded via `CMD_MRHI_RESOURCE`).
+pub const MRHI_HANDLE_TEX_UI_FONT: u32 = 0x4000_0002u32
+/// Well-known `MRHI` texture handle for the UI 9-slice pixel-art kit atlas.
+pub const MRHI_HANDLE_TEX_UI_KIT: u32 = 0x4000_0003u32
+/// Well-known `MRHI` texture handle for the UI item-icon atlas.
+pub const MRHI_HANDLE_TEX_UI_ITEM: u32 = 0x4000_0004u32
 /// Disjoint user-handle namespace prefix for uploaded `Vertex32` mesh vertex buffers (`prefix | mesh_id`).
 pub const MRHI_NS_MESH_VBO: u32 = 0x1000_0000u32
 /// Disjoint user-handle namespace prefix for uploaded `Vertex32` mesh index buffers (`prefix | mesh_id`).
