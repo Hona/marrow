@@ -59,8 +59,26 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Gpu } {
 | `width` | Half of its thickness. `0` hides the shape and keeps its light |
 | `haze` | How much the air around it glows |
 | `soft` | Size of the source for its shadows. Bigger is softer |
-| `fade` | How much of the shape is gone, from `0` to `1`, one pixel after another |
-| `flags` | `LIGHT_PIXEL` draws it in 1/16 block pixels. `LIGHT_NO_SHADOW` lets its light through blocks |
+| `fade` | How much of the shape is gone, from `0` to `1` (pixel by pixel, or evenly with `LIGHT_EVEN_FADE`) |
+| `flags` | Bitmask of `LIGHT_*` flags below (defaults to `LIGHT_PIXEL`) |
+
+### Flags and taper {#flags}
+
+All new shape flags are off by default, and `LIGHT_PIXEL` works with each of them.
+
+| Flag or helper | Effect |
+|---|---|
+| `LIGHT_PIXEL` | Draws the shape on a 1/16 block pixel grid (on by default) |
+| `LIGHT_NO_SHADOW` | Lets the light pass through blocks |
+| `LIGHT_EVEN_FADE` | Makes `fade` dim the whole shape evenly instead of dissolving and flaring pixel by pixel |
+| `LIGHT_CALM` | Turns off boiling on wide orbs and beams, pixel grain, and the near-eye width jump, with round and stable beam ends |
+| `LIGHT_SOFT_EDGE` | Uses a smooth brightness falloff from center to edge instead of three hard steps |
+| `LIGHT_CONTACT` | Softens where a shape meets terrain using the existing depth read; marks lying flat on a surface keep their brightness |
+| `LIGHT_JOIN` | Continues the previous light from the same mod as one shape, with round bends and no double-counted overlaps |
+| `LIGHT_NATURAL` | Preset for `LIGHT_EVEN_FADE \| LIGHT_CALM \| LIGHT_CONTACT` |
+| `Light.tapered(l, end)` | Narrows a beam, stroke, or ring linearly to `end` times `width` at its far end (`0.0` to `1.0`, `NaN` treated as `1.0`, stored in `flags` bits `16..23` via `LIGHT_TAPER_SHIFT` and `LIGHT_TAPER_MASK`) |
+
+`LIGHT_JOIN` never joins across two different mods, across a `Lens`, or onto a missing light.
 
 ## 3. Test it without the game {#test}
 
