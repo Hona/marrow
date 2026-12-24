@@ -554,7 +554,7 @@ jobs:
           mkdir -p "$pkg/bin" "$pkg/lib" "$out"
           "$blood_bin" --no-color --db "$db" build cli.main --opt=2 -o "$pkg/bin/marrow"
           "$blood_bin" --no-color --db "$db" build runtime --cdylib --opt=2 -o "$pkg/lib/libmarrow.dylib"
-          clang -O2 -fobjc-arc -Wall -Wextra -Wshadow -Werror -dynamiclib \
+          clang -O3 -flto -fobjc-arc -Wall -Wextra -Wshadow -Werror -dynamiclib \
             packages/engine/sys/c/metal_dispatch.m \
             -framework Metal -framework QuartzCore -framework Foundation \
             -o "$pkg/lib/libmarrow_metal.dylib"

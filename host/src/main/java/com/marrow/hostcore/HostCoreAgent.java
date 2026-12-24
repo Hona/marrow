@@ -1434,14 +1434,31 @@ public final class HostCoreAgent {
                     retransformLoadedHeadlessClasses(inst, transformer, canRetransform, diag264);
                 }
                 String osName = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
-                boolean wantMetal = !ded && osName.contains("mac")
-                    && !"false".equalsIgnoreCase(System.getProperty("marrow.metal"))
-                    && (Boolean.getBoolean("marrow.metal") || System.getProperty("marrow.metal.dylib") != null);
+                String metalProp = System.getProperty("marrow.metal");
+                String metalDylibProp = System.getProperty("marrow.metal.dylib");
+                boolean hasExplicitMetalDylib = metalDylibProp != null && !metalDylibProp.isBlank();
+                boolean wantMetal = false;
+                if (!ded && osName.contains("mac") && !"false".equalsIgnoreCase(metalProp)) {
+                    Path siblingMetal = null;
+                    if (!hasExplicitMetalDylib) {
+                        Path dllDir = dll != null ? dll.getParent() : null;
+                        if (dllDir != null && Files.isRegularFile(dllDir.resolve("libmarrow_metal.dylib"))) {
+                            siblingMetal = dllDir.resolve("libmarrow_metal.dylib").toAbsolutePath();
+                        } else if (agentDir != null && Files.isRegularFile(agentDir.resolve("libmarrow_metal.dylib"))) {
+                            siblingMetal = agentDir.resolve("libmarrow_metal.dylib").toAbsolutePath();
+                        }
+                        if (siblingMetal != null) {
+                            System.setProperty("marrow.metal.dylib", siblingMetal.toString());
+                        }
+                    }
+                    wantMetal = "true".equalsIgnoreCase(metalProp) || hasExplicitMetalDylib || siblingMetal != null;
+                }
                 if (wantMetal) {
                     try {
                         Class<?> mba = Class.forName("com.marrow.mc264.metal.MetalBackendAgent");
-                        mba.getMethod("premain", String.class, Instrumentation.class).invoke(null, null, inst);
-                        diag264.info("MC264_METAL_READY", "Registered native MetalBackendAgent (no fallback)");
+                        String mode = "true".equalsIgnoreCase(metalProp) ? "force" : "auto";
+                        mba.getMethod("premain", String.class, Instrumentation.class).invoke(null, mode, inst);
+                        diag264.info("MC264_METAL_READY", "Registered native MetalBackendAgent (mode=" + mode + ", no fallback)");
                     } catch (ReflectiveOperationException e) {
                         throw new IllegalStateException("Failed to register MetalBackendAgent on macOS", e);
                     }

@@ -51,11 +51,13 @@ extern "C" {
 #define MSYS_MTL_TEX_ALL              31u
 
 // Exact rhi.FEAT_* bits.
-#define MSYS_MTL_FEAT_WIREFRAME        (1u << 1)
-#define MSYS_MTL_FEAT_DRAW_PARAMS      (1u << 2)
-#define MSYS_MTL_FEAT_DRAW_INDIRECT    (1u << 6)
-#define MSYS_MTL_FEAT_FIRST_INSTANCE   (1u << 7)
-#define MSYS_MTL_FEAT_PERSISTENT_MAP   (1u << 8)
+#define MSYS_MTL_FEAT_WIREFRAME           (1u << 1)
+#define MSYS_MTL_FEAT_DRAW_PARAMS         (1u << 2)
+#define MSYS_MTL_FEAT_MULTI_DRAW_DIRECT   (1u << 3)
+#define MSYS_MTL_FEAT_MULTI_DRAW_INDIRECT (1u << 5)
+#define MSYS_MTL_FEAT_DRAW_INDIRECT       (1u << 6)
+#define MSYS_MTL_FEAT_FIRST_INSTANCE      (1u << 7)
+#define MSYS_MTL_FEAT_PERSISTENT_MAP      (1u << 8)
 
 // Reserved Metal buffer index for push constants (up to 128 bytes via set*Bytes).
 #define MSYS_MTL_VBO_SLOT_BASE   16u
@@ -98,7 +100,19 @@ typedef enum MsysMtlFormat {
     MSYS_MTL_FMT_RG16_UINT = 30,
     MSYS_MTL_FMT_RG16_SINT = 31,
     MSYS_MTL_FMT_R8_UINT = 32,
-    MSYS_MTL_FMT_R8_SINT = 33
+    MSYS_MTL_FMT_R8_SINT = 33,
+    MSYS_MTL_FMT_R8_SNORM = 34,
+    MSYS_MTL_FMT_RG8_SNORM = 35,
+    MSYS_MTL_FMT_RGBA8_SNORM = 36,
+    MSYS_MTL_FMT_R16_UNORM = 37,
+    MSYS_MTL_FMT_R16_SNORM = 38,
+    MSYS_MTL_FMT_RG16_UNORM = 39,
+    MSYS_MTL_FMT_RG16_SNORM = 40,
+    MSYS_MTL_FMT_RGBA16_UNORM = 41,
+    MSYS_MTL_FMT_RGBA16_SNORM = 42,
+    MSYS_MTL_FMT_RG8_UINT = 43,
+    MSYS_MTL_FMT_RG8_SINT = 44,
+    MSYS_MTL_FMT_RGB10A2_UINT = 45
 } MsysMtlFormat;
 
 typedef struct MsysMtlTextureDesc {
@@ -188,6 +202,7 @@ int32_t msys_mtl_create_sampler(const MsysMtlSamplerDesc *desc, uint64_t *out_id
 int32_t msys_mtl_destroy_sampler(uint64_t id);
 int32_t msys_mtl_clear_color_texture(uint64_t tex_id, float r, float g, float b, float a);
 int32_t msys_mtl_clear_depth_texture(uint64_t tex_id, double depth);
+int32_t msys_mtl_clear_color_and_depth_textures(uint64_t color_tex_id, float r, float g, float b, float a, uint64_t depth_tex_id, double depth);
 int32_t msys_mtl_clear_stencil_texture(uint64_t tex_id, uint32_t stencil);
 int32_t msys_mtl_copy_texture_to_buffer(uint64_t tex_id, uint64_t buf_id, uint64_t buf_off, uint32_t mip, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 int32_t msys_mtl_copy_buffer_to_texture(uint64_t buf_id, uint64_t buf_off, uint32_t row_bytes, uint64_t tex_id, uint32_t mip, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
@@ -320,14 +335,25 @@ int32_t msys_mtl_set_vertex_buffer(uint32_t slot, uint64_t buf_id, uint64_t off,
 int32_t msys_mtl_set_index_buffer(uint64_t buf_id, uint32_t index_type); // 0 = u16, 1 = u32
 int32_t msys_mtl_draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex, uint32_t first_instance);
 int32_t msys_mtl_draw_indexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index, int32_t vertex_offset, uint32_t first_instance);
+// Interleaved direct multi-draw matching VkMultiDrawInfoEXT (2x u32: firstVertex, vertexCount)
+// and VkMultiDrawIndexedInfoEXT (3x u32/i32: firstIndex, indexCount, vertexOffset).
+int32_t msys_mtl_multi_draw(const uint32_t *cmds, uint32_t instance_count, uint32_t first_instance, uint32_t draw_count);
+int32_t msys_mtl_multi_draw_indexed(const uint32_t *cmds, uint32_t instance_count, uint32_t first_instance, uint32_t draw_count);
 int32_t msys_mtl_draw_indirect(uint64_t args_buf, uint64_t off, uint64_t len, uint32_t draw_count);
 int32_t msys_mtl_draw_indexed_indirect(uint64_t args_buf, uint64_t off, uint64_t len, uint32_t draw_count);
 
-// Submission, fences, and CAMetalLayer presentation.
-int32_t msys_mtl_submit(void);
-int32_t msys_mtl_create_fence(uint64_t *out_id);
-int32_t msys_mtl_wait_fence(uint64_t id, uint64_t timeout_ns, int32_t *out_signaled);
-int32_t msys_mtl_destroy_fence(uint64_t id);
+// Submission, coalesced submit-index fences, GPU stats, and CAMetalLayer presentation.
+// Fences are coalesced to one MTLSharedEvent signal per msys_mtl_submit(); fence IDs are submit indices (>= 1).
+int32_t  msys_mtl_submit(void);
+uint64_t msys_mtl_current_submit_index(void);
+uint64_t msys_mtl_acquire_fence(void);
+uint64_t msys_mtl_signaled_value(void);
+int32_t  msys_mtl_create_fence(uint64_t *out_id);
+int32_t  msys_mtl_wait_fence(uint64_t id, uint64_t timeout_ns, int32_t *out_signaled);
+int32_t  msys_mtl_destroy_fence(uint64_t id);
+void     msys_mtl_reset_gpu_stats(void);
+void     msys_mtl_get_gpu_stats(uint64_t *out_n, double *out_avg_ms, double *out_min_ms, double *out_max_ms);
+void     msys_mtl_debug_counters(uint64_t *out_blit_encs, uint64_t *out_clear_encs, uint64_t *out_clears_absorbed);
 int32_t msys_mtl_configure_layer(void *ca_metal_layer, uint32_t width, uint32_t height, int32_t vsync);
 int32_t msys_mtl_present_layer(void *ca_metal_layer, uint64_t src_tex_id);
 
