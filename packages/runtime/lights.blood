@@ -7,28 +7,55 @@ namespace runtime
 pub const LIGHT_PACKED_BYTES: u64 = 96u64
 
 priv const LIGHT_OWNER_NONE: u32 = 0xFFFF_FFFFu32
+priv const LIGHT_SHAPE_LENS: u32 = 4u32
 priv const LIGHT_SCALAR_MAX: f32 = 65000.0f32
 priv const LIGHT_TWO_PI: f32 = 6.2831855f32
 
 /// Packs `lights` into `out` for the light shader: 24 numbers each, the six `vec4` of its `uL`, with
 /// positions relative to the camera at `cam`. Skips non-finite lights and offsets that overflow
-/// `f32`, and clamps shader-sensitive ranges. Replaces what `out` holds and keeps its memory.
+/// `f32`, clamps shader-sensitive ranges, and clears `LIGHT_JOIN` on the first light, after a
+/// skipped light, and on or after a `Lens`. Replaces what `out` holds and keeps its memory.
 pub fn rt_lights_pack(lights: [marrow.Light], cam: [f64; 3], mut out: Vec<u8>) {
+    rt_lights_pack_owned(lights, [], cam, mut out)
+}
+
+/// Packs `lights` into `out` like `rt_lights_pack`, also clearing `LIGHT_JOIN` whenever the owning
+/// mod slot in `owners` changes so one mod's light never joins onto another mod's light.
+pub fn rt_lights_pack_owned(lights: [marrow.Light], owners: [u32], cam: [f64; 3], mut out: Vec<u8>) {
     out.clear()
     if !std.f64.is_finite(cam[0u64]) || !std.f64.is_finite(cam[1u64]) || !std.f64.is_finite(cam[2u64]) {
         return
     }
-    for l in lights {
+    let has_prev: bool = false
+    let prev_owner: u32 = LIGHT_OWNER_NONE
+    let prev_shape: u32 = LIGHT_SHAPE_LENS
+    let idx: u64 = 0u64
+    let n: u64 = lights.len()
+    while idx < n {
+        let l: marrow.Light = lights[idx]
+        let owner: u32 = if idx < owners.len() { owners[idx] } else { LIGHT_OWNER_NONE }
+        idx += 1u64
         if !marrow.light_is_finite(l) {
+            has_prev = false
             continue
         }
         let dx: f32 = (l.pos[0u64] - cam[0u64]).to_f32()
         let dy: f32 = (l.pos[1u64] - cam[1u64]).to_f32()
         let dz: f32 = (l.pos[2u64] - cam[2u64]).to_f32()
         if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) || !std.f32.is_finite(dz) {
+            has_prev = false
             continue
         }
         let shape_id: u32 = marrow.light_shape_id(l.shape)
+        let raw_flags: u32 = l.flags & 0x00FF_FF00u32
+        let can_join: bool = has_prev
+            && owner == prev_owner
+            && shape_id != LIGHT_SHAPE_LENS
+            && prev_shape != LIGHT_SHAPE_LENS
+        let flags: u32 = if can_join { raw_flags } else { raw_flags & ~marrow.LIGHT_JOIN }
+        has_prev = true
+        prev_owner = owner
+        prev_shape = shape_id
         let p0: f32 = if shape_id == 3u32 { math.clamp_f32(l.path[0u64], 0.0f32, LIGHT_SCALAR_MAX) } else { l.path[0u64] }
         let p2: f32 = if shape_id == 3u32 { math.clamp_f32(l.path[2u64], 0.0f32, LIGHT_TWO_PI) } else { l.path[2u64] }
         let v: [f32; 24] = [
@@ -44,13 +71,16 @@ pub fn rt_lights_pack(lights: [marrow.Light], cam: [f64; 3], mut out: Vec<u8>) {
             math.clamp_f32(l.glow, -LIGHT_SCALAR_MAX, LIGHT_SCALAR_MAX),
             math.clamp_f32(l.soft, 0.0f32, LIGHT_SCALAR_MAX),
             math.clamp_f32(l.fade, 0.0f32, 1.0f32),
-            (shape_id | (l.flags & 0x00FF_FF00u32)).to_f32(),
+            (shape_id | flags).to_f32(),
         ]
         for x in v { prim.push_f32_le(mut out, x) }
     }
 }
 
 /// Decodes a `Gpu.light_draw` batch onto `b.sim.light_draws` and tags appended entries with `owner_slot`.
+/// Clears `LIGHT_JOIN` on the first appended light unless the immediately preceding queued light
+/// belongs to the same valid `owner_slot` (so 16-light chunks from one mod stay joined, while two
+/// different mods never join).
 pub fn rt_lights_queue_batch(mut b: HostBridge, owner_slot: u32, req: [u8]) -> bool {
     let before: u64 = b.sim.light_draws.len()
     if !marrow.queue_light_batch(mut b.sim.light_draws, req) {
@@ -61,6 +91,14 @@ pub fn rt_lights_queue_batch(mut b: HostBridge, owner_slot: u32, req: [u8]) -> b
         while b.light_draw_owners.len() < before {
             b.light_draw_owners.push(LIGHT_OWNER_NONE)
         }
+        let same_prev: bool = before > 0u64
+            && owner_slot != LIGHT_OWNER_NONE
+            && b.light_draw_owners[before - 1u64] == owner_slot
+        if !same_prev {
+            let first: marrow.Light = b.sim.light_draws[before]
+            first.flags = first.flags & ~marrow.LIGHT_JOIN
+            b.sim.light_draws[before] = first
+        }
         while b.light_draw_owners.len() < after {
             b.light_draw_owners.push(owner_slot)
         }
@@ -68,7 +106,8 @@ pub fn rt_lights_queue_batch(mut b: HostBridge, owner_slot: u32, req: [u8]) -> b
     true
 }
 
-/// Drops queued `Gpu.light_draw` lights owned by `slot`, preserving the order of remaining lights.
+/// Drops queued `Gpu.light_draw` lights owned by `slot`, preserving the order of remaining lights
+/// and clearing `LIGHT_JOIN` on any light that immediately followed a dropped entry.
 pub fn rt_lights_drop_slot(mut b: HostBridge, slot: u32) -> u32 {
     let n: u64 = b.sim.light_draws.len()
     if n == 0u64 || b.light_draw_owners.len() == 0u64 {
@@ -79,18 +118,25 @@ pub fn rt_lights_drop_slot(mut b: HostBridge, slot: u32) -> u32 {
     let write_idx: u64 = 0u64
     let read_idx: u64 = 0u64
     let dropped: u32 = 0u32
+    let prev_dropped: bool = false
     while read_idx < n {
         let owner: u32 = if read_idx < own_len { b.light_draw_owners[read_idx] } else { LIGHT_OWNER_NONE }
         if owner == slot {
             dropped += 1u32
+            prev_dropped = true
         } else {
-            if write_idx != read_idx {
-                b.sim.light_draws[write_idx] = b.sim.light_draws[read_idx]
-                if write_idx < own_len {
-                    b.light_draw_owners[write_idx] = owner
-                }
+            let kept: marrow.Light = b.sim.light_draws[read_idx]
+            if prev_dropped {
+                kept.flags = kept.flags & ~marrow.LIGHT_JOIN
+            }
+            if write_idx != read_idx || prev_dropped {
+                b.sim.light_draws[write_idx] = kept
+            }
+            if write_idx != read_idx && write_idx < own_len {
+                b.light_draw_owners[write_idx] = owner
             }
             write_idx += 1u64
+            prev_dropped = false
         }
         read_idx += 1u64
     }
@@ -117,7 +163,12 @@ pub fn rt_lights_take(mut core: RuntimeCore, bh: u64) {
             wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64),
             wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64),
         ]
-        rt_lights_pack(b[0u64].sim.light_draws.view_of(), cam, mut core.lights)
+        rt_lights_pack_owned(
+            b[0u64].sim.light_draws.view_of(),
+            b[0u64].light_draw_owners.view_of(),
+            cam,
+            mut core.lights,
+        )
         b[0u64].sim.light_draws.clear()
     }
     b[0u64].light_draw_owners.clear()

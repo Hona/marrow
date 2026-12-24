@@ -12,8 +12,14 @@ import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.OptionalDouble;
 
 /**
@@ -264,10 +270,279 @@ public final class RenderpearlWorldBridgeTest {
         }
     }
 
-    public static void main(String[] args) {
+    private static String stripLineComments(String glsl) {
+        StringBuilder sb = new StringBuilder(glsl.length());
+        for (String line : glsl.split("\n", -1)) {
+            int c = line.indexOf("//");
+            sb.append(c >= 0 ? line.substring(0, c) : line).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static int countOccurrences(String text, String needle) {
+        String code = stripLineComments(text);
+        int count = 0;
+        int idx = 0;
+        while ((idx = code.indexOf(needle, idx)) >= 0) {
+            count++;
+            idx += needle.length();
+        }
+        return count;
+    }
+
+    private static void putLightTag(ByteBuffer buf, int index, float tag) {
+        buf.putFloat((index + 1) * LightPass.LIGHT_BYTES - 4, tag);
+    }
+
+    private static int getLightTag(ByteBuffer buf, int index) {
+        return (int) buf.getFloat((index + 1) * LightPass.LIGHT_BYTES - 4);
+    }
+
+    private static void testLightPassFlagsAndJoinSanitization() {
+        int[] flags = {
+            LightPass.FLAG_PIXEL,
+            LightPass.FLAG_NO_SHADOW,
+            LightPass.FLAG_EVEN_FADE,
+            LightPass.FLAG_CALM,
+            LightPass.FLAG_SOFT_EDGE,
+            LightPass.FLAG_CONTACT,
+            LightPass.FLAG_JOIN,
+        };
+        int seen = 0;
+        for (int f : flags) {
+            check(Integer.bitCount(f) == 1, "light flag is a single bit: " + f);
+            check((f & 0xFF) == 0, "light flag avoids shape byte: " + f);
+            check((f & LightPass.TAPER_MASK) == 0, "light flag avoids taper byte: " + f);
+            check((seen & f) == 0, "light flags are disjoint: " + f);
+            seen |= f;
+        }
+        check(LightPass.FLAG_EVEN_FADE == (1 << 10), "FLAG_EVEN_FADE bit 10");
+        check(LightPass.FLAG_CALM == (1 << 11), "FLAG_CALM bit 11");
+        check(LightPass.FLAG_SOFT_EDGE == (1 << 12), "FLAG_SOFT_EDGE bit 12");
+        check(LightPass.FLAG_CONTACT == (1 << 13), "FLAG_CONTACT bit 13");
+        check(LightPass.FLAG_JOIN == (1 << 14), "FLAG_JOIN bit 14");
+        check(LightPass.FLAG_NATURAL
+            == (LightPass.FLAG_EVEN_FADE | LightPass.FLAG_CALM | LightPass.FLAG_CONTACT),
+            "FLAG_NATURAL matches EVEN_FADE | CALM | CONTACT");
+        check(LightPass.TAPER_SHIFT == 16 && LightPass.TAPER_MASK == 0x00FF_0000, "taper bits 16..23");
+
+        // Every 8-bit taper value combined with all flags and shape fits in float with zero loss.
+        for (int q = 0; q <= 255; q++) {
+            int packed = 3 | seen | (q << LightPass.TAPER_SHIFT);
+            check(packed <= LightPass.PACKED_BITS_MASK, "packed tag fits in 24 bits");
+            check((int) (float) packed == packed, "packed tag exact in float for taper=" + q);
+        }
+
+        ByteBuffer buf = ByteBuffer.allocate(9 * LightPass.LIGHT_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        int style = LightPass.FLAG_PIXEL | LightPass.FLAG_NATURAL | LightPass.FLAG_SOFT_EDGE;
+        // 0: beam with JOIN at index 0 -> stripped (run 1)
+        putLightTag(buf, 0, 1 | style | LightPass.FLAG_JOIN | (128 << LightPass.TAPER_SHIFT));
+        // 1: beam with JOIN -> kept (run 1)
+        putLightTag(buf, 1, 1 | style | LightPass.FLAG_JOIN | (255 << LightPass.TAPER_SHIFT));
+        // 2: stroke without JOIN (e.g. second mod after runtime strips JOIN) -> run 2
+        putLightTag(buf, 2, 2 | LightPass.FLAG_CALM);
+        // 3: ring with JOIN -> kept (run 2)
+        putLightTag(buf, 3, 3 | LightPass.FLAG_CALM | LightPass.FLAG_JOIN);
+        // 4: lens with JOIN -> stripped, not a run
+        putLightTag(buf, 4, LightPass.LENS | LightPass.FLAG_JOIN);
+        // 5: orb with JOIN after lens -> stripped (run 3)
+        putLightTag(buf, 5, 0 | LightPass.FLAG_JOIN | LightPass.FLAG_CONTACT);
+        // 6: NaN tag -> zeroed to inert orb (does not consume a lens slot)
+        buf.putFloat(6 * LightPass.LIGHT_BYTES + 12, 2.0f);
+        buf.putFloat(6 * LightPass.LIGHT_BYTES + 28, 8.0f);
+        buf.putFloat(6 * LightPass.LIGHT_BYTES + 76, 4.0f);
+        buf.putFloat(6 * LightPass.LIGHT_BYTES + 80, 5.0f);
+        putLightTag(buf, 6, Float.NaN);
+        // 7: beam with JOIN after NaN tag -> stripped (run 4)
+        putLightTag(buf, 7, 1 | LightPass.FLAG_JOIN);
+        // 8: out-of-range tag (> 0x00FFFFFF) -> zeroed to inert orb
+        buf.putFloat(8 * LightPass.LIGHT_BYTES + 80, 3.0f);
+        putLightTag(buf, 8, (float) (1 << 24));
+
+        int runs = LightPass.sanitizeJoinFlags(buf, 9);
+        check(runs == 4, "sanitizeJoinFlags counts 4 joined runs (got " + runs + ")");
+        check(getLightTag(buf, 0) == (1 | style | (128 << LightPass.TAPER_SHIFT)), "index 0 JOIN stripped, taper kept");
+        check(getLightTag(buf, 1) == (1 | style | LightPass.FLAG_JOIN | (255 << LightPass.TAPER_SHIFT)), "index 1 JOIN + taper 255 kept");
+        check(getLightTag(buf, 2) == (2 | LightPass.FLAG_CALM), "index 2 unchanged");
+        check(getLightTag(buf, 3) == (3 | LightPass.FLAG_CALM | LightPass.FLAG_JOIN), "index 3 JOIN kept");
+        check(getLightTag(buf, 4) == LightPass.LENS, "lens JOIN stripped");
+        check(getLightTag(buf, 5) == LightPass.FLAG_CONTACT, "post-lens JOIN stripped");
+        check(getLightTag(buf, 6) == 0
+            && buf.getFloat(6 * LightPass.LIGHT_BYTES + 12) == 0.0f
+            && buf.getFloat(6 * LightPass.LIGHT_BYTES + 28) == 0.0f
+            && buf.getFloat(6 * LightPass.LIGHT_BYTES + 76) == 0.0f
+            && buf.getFloat(6 * LightPass.LIGHT_BYTES + 80) == 0.0f,
+            "NaN tag zeroed to inert non-lens record");
+        check(getLightTag(buf, 7) == 1, "post-NaN JOIN stripped");
+        check(getLightTag(buf, 8) == 0 && buf.getFloat(8 * LightPass.LIGHT_BYTES + 80) == 0.0f,
+            "out-of-range tag zeroed to inert non-lens record");
+
+        // Safe on empty / oversized count and keeps valid tags unchanged on re-run.
+        byte[] snap = buf.array().clone();
+        check(LightPass.sanitizeJoinFlags(buf, 0) == 0, "sanitizeJoinFlags handles count 0");
+        LightPass.sanitizeJoinFlags(buf, 999);
+        check(java.util.Arrays.equals(snap, buf.array()), "sanitizeJoinFlags is idempotent on buffer bytes");
+    }
+
+    private static Path findShaderTool(String name) {
+        boolean win = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win");
+        String exe = win ? name + ".exe" : name;
+        String sdk = System.getenv("VULKAN_SDK");
+        if (sdk != null && !sdk.isBlank()) {
+            Path p = Path.of(sdk, win ? "Bin" : "bin", exe);
+            if (Files.isExecutable(p)) {
+                return p;
+            }
+        }
+        String pathEnv = System.getenv("PATH");
+        if (pathEnv != null) {
+            for (String dir : pathEnv.split(java.io.File.pathSeparator)) {
+                if (dir.isBlank()) continue;
+                Path p = Path.of(dir, exe);
+                if (Files.isExecutable(p)) {
+                    return p;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static void runTool(List<String> cmd, String label) throws IOException, InterruptedException {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        Process proc = pb.start();
+        String out = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        int rc = proc.waitFor();
+        check(rc == 0, label + " exited " + rc + (out.isBlank() ? "" : ": " + out.trim()));
+    }
+
+    private static void testLightShadersInvariantsAndCompile() throws IOException, InterruptedException {
+        // Zero new descriptor bindings, textures, implicit-LOD samples, or depth reads in DRAW.
+        check(countOccurrences(LightShaders.UBO, "uniform ") == 1, "UBO has 1 uniform block");
+        check(countOccurrences(LightShaders.SCENE, "uniform ") == 1, "SCENE has only uDepth");
+        check(countOccurrences(LightShaders.LAMP, "uniform ") == 0, "LAMP adds no uniforms");
+        check(countOccurrences(LightShaders.GLARE, "uniform ") == 0, "GLARE adds no uniforms");
+        check(countOccurrences(LightShaders.DRAW, "uniform ") == 0, "DRAW adds no uniforms");
+        check(countOccurrences(LightShaders.DRAW, "depthAt(") == 1, "DRAW keeps single depthAt call");
+        check(countOccurrences(LightShaders.DRAW, "placeAt(") == 1, "DRAW keeps single placeAt call");
+        check(countOccurrences(LightShaders.DRAW, "faceAt(") == 1, "DRAW keeps single faceAt call");
+        check(countOccurrences(LightShaders.DRAW, "texelFetch(") == 0, "DRAW adds no direct texelFetch");
+        check(countOccurrences(LightShaders.DRAW, "texture(") == 0, "DRAW adds no implicit-LOD texture()");
+        check(countOccurrences(LightShaders.LAMP, "depthAt(") == 0, "LAMP adds no depthAt");
+
+        // Flag bit decoding matches SDK constants, and default-off paths remain guarded.
+        check(LightShaders.LAMP.contains("bits & 1024"), "LAMP decodes LIGHT_EVEN_FADE");
+        check(LightShaders.LAMP.contains("bits & 2048"), "LAMP decodes LIGHT_CALM");
+        check(LightShaders.LAMP.contains("bits & 4096"), "LAMP decodes LIGHT_SOFT_EDGE");
+        check(LightShaders.LAMP.contains("bits & 8192"), "LAMP decodes LIGHT_CONTACT");
+        check(LightShaders.LAMP.contains("bits & 16384"), "LAMP decodes LIGHT_JOIN");
+        check(LightShaders.LAMP.contains("(bits >> 16) & 255"), "LAMP decodes taper bits 16..23");
+        check(LightShaders.DRAW.contains("l.evenFade"), "DRAW checks l.evenFade");
+        check(LightShaders.DRAW.contains("l.calm"), "DRAW checks l.calm");
+        check(LightShaders.DRAW.contains("l.softEdge"), "DRAW checks l.softEdge");
+        check(LightShaders.DRAW.contains("l.contact"), "DRAW checks l.contact");
+        check(LightShaders.DRAW.contains("l.join"), "DRAW checks l.join");
+        check(LightShaders.DRAW.contains("l.taper"), "DRAW checks l.taper");
+        // Default 3-band falloff, pixel dissolve, and #333 orb guard stay intact when flags are off.
+        check(LightShaders.DRAW.contains("x < 0.45 ? 1.0 : (x < 0.8 ? 0.5 : 0.22)"), "default bands preserved");
+        check(LightShaders.DRAW.contains("dot(q, q) > 2.0 * edge * edge"), "#333 orb guard preserved");
+
+        Path glslc = findShaderTool("glslc");
+        Path spirvVal = findShaderTool("spirv-val");
+        Path spirvCross = findShaderTool("spirv-cross");
+        boolean require = "1".equals(System.getenv("MARROW_REQUIRE_GLSLC"));
+        if (glslc == null || spirvVal == null || spirvCross == null) {
+            if (require) {
+                throw new AssertionError("FAIL: MARROW_REQUIRE_GLSLC=1 but glslc/spirv-val/spirv-cross missing");
+            }
+            System.out.println("[RenderpearlWorldBridgeTest] NOTE: glslc/spirv-val/spirv-cross not found; skipped SPIR-V/MSL compile");
+            return;
+        }
+
+        String lamp = LightShaders.UBO + LightShaders.SCENE + LightShaders.LAMP;
+        String scene = LightShaders.UBO + LightShaders.SCENE;
+        String lightVertex = LightShaders.GLARE + LightShaders.LIGHT_VERTEX;
+        String screenVertex = LightShaders.UBO + LightShaders.SCREEN_VERTEX;
+        String[][] variants = {
+            {"trace_v", "vert", LightShaders.UBO + "const bool ONLY_LIT = true;\n" + lightVertex, ""},
+            {"draw_v", "vert", LightShaders.UBO + "const bool ONLY_LIT = false;\n" + lightVertex, ""},
+            {"screen_v", "vert", screenVertex, ""},
+            {"trace_f", "frag", lamp + LightShaders.TRACE, ""},
+            {"draw_f", "frag", lamp + LightShaders.GLARE + LightShaders.DRAW, ""},
+            {"history_f", "frag", scene + LightShaders.HISTORY, ""},
+            {"smooth1_f", "frag", scene + LightShaders.SMOOTH, "STEP=1"},
+            {"smooth2_f", "frag", scene + LightShaders.SMOOTH, "STEP=2"},
+            {"blend_f", "frag", scene + LightShaders.BLEND, ""},
+        };
+
+        Path tmp = Files.createTempDirectory("marrow-light-shaders-");
+        try {
+            String[][] modes = {
+                {"vk10", "vulkan1.0", "-O", ""},
+                {"vk10_z01", "vulkan1.0", "-O", "RENDERPEARL_DEPTH_IS_ZERO_TO_ONE=1"},
+                {"vk12_dbg", "vulkan1.2", "-O0", "RENDERPEARL_DEPTH_IS_ZERO_TO_ONE=1"},
+            };
+            for (String[] v : variants) {
+                String name = v[0];
+                String stage = v[1];
+                String src = v[2];
+                String def = v[3];
+                Path srcFile = tmp.resolve(name + "." + stage);
+                Files.writeString(srcFile, src, StandardCharsets.UTF_8);
+                for (String[] m : modes) {
+                    Path spv = tmp.resolve(name + "." + m[0] + ".spv");
+                    List<String> cmd = new ArrayList<>();
+                    cmd.add(glslc.toString());
+                    cmd.add("--target-env=" + m[1]);
+                    cmd.add("-fauto-bind-uniforms");
+                    cmd.add("-fauto-map-locations");
+                    cmd.add(m[2]);
+                    if ("-O0".equals(m[2])) cmd.add("-g");
+                    cmd.add("-Werror");
+                    if (!def.isEmpty()) cmd.add("-D" + def);
+                    if (!m[3].isEmpty()) cmd.add("-D" + m[3]);
+                    cmd.add(srcFile.toString());
+                    cmd.add("-o");
+                    cmd.add(spv.toString());
+                    runTool(cmd, "glslc " + name + " " + m[0]);
+
+                    runTool(List.of(spirvVal.toString(), "--target-env", m[1], spv.toString()),
+                        "spirv-val " + name + " " + m[0]);
+
+                    if ("vk10_z01".equals(m[0])) {
+                        Path msl = tmp.resolve(name + ".metal");
+                        List<String> mslCmd = new ArrayList<>();
+                        mslCmd.add(spirvCross.toString());
+                        mslCmd.add("--msl");
+                        mslCmd.add("--msl-version");
+                        mslCmd.add("30000");
+                        mslCmd.add("--msl-decoration-binding");
+                        mslCmd.add("--msl-texture-buffer-native");
+                        if ("vert".equals(stage)) mslCmd.add("--flip-vert-y");
+                        mslCmd.add(spv.toString());
+                        mslCmd.add("--output");
+                        mslCmd.add(msl.toString());
+                        runTool(mslCmd, "spirv-cross MSL 3.0 " + name);
+                        check(Files.size(msl) > 0L, "MSL output non-empty for " + name);
+                    }
+                }
+            }
+        } finally {
+            try (var stream = Files.list(tmp)) {
+                for (Path p : stream.toList()) {
+                    Files.deleteIfExists(p);
+                }
+            }
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
         testXrayPipelineReservation();
         testResetUserResourcesAndArenaWatermarks();
         testItemIconBakerReset();
+        testLightPassFlagsAndJoinSanitization();
+        testLightShadersInvariantsAndCompile();
         System.out.println("[RenderpearlWorldBridgeTest] PASS (" + checks + " checks)");
     }
 }

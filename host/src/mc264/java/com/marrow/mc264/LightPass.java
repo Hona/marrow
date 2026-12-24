@@ -55,8 +55,22 @@ final class LightPass implements AutoCloseable {
     /** Frames without lights after which the textures are freed. */
     private static final int IDLE_FRAMES = 1200;
     /** Lights of the SDK's shape {@code Lens}, and how many of them bend one picture. */
-    private static final int LENS = 4;
+    static final int LENS = 4;
     private static final int MAX_LENSES = 4;
+
+    /** {@code marrow.LIGHT_*} flag bits packed with the shape byte into word 23 ({@code v5.w}). */
+    static final int FLAG_PIXEL = 1 << 8;
+    static final int FLAG_NO_SHADOW = 1 << 9;
+    static final int FLAG_EVEN_FADE = 1 << 10;
+    static final int FLAG_CALM = 1 << 11;
+    static final int FLAG_SOFT_EDGE = 1 << 12;
+    static final int FLAG_CONTACT = 1 << 13;
+    static final int FLAG_JOIN = 1 << 14;
+    static final int FLAG_NATURAL = FLAG_EVEN_FADE | FLAG_CALM | FLAG_CONTACT;
+    static final int TAPER_SHIFT = 16;
+    static final int TAPER_MASK = 0xFF << TAPER_SHIFT;
+    /** Maximum packed {@code shape | flags} value representable exactly in an IEEE-754 {@code float}. */
+    static final int PACKED_BITS_MASK = 0x00FF_FFFF;
 
     private static final int HEAD_BYTES = 288;
     private static final int UBO_BYTES = HEAD_BYTES + MAX_LIGHTS * LIGHT_BYTES;
@@ -194,6 +208,7 @@ final class LightPass implements AutoCloseable {
             skip();
             return;
         }
+        count = Math.min(count, MAX_LIGHTS);
         idle = 0;
         if (dx != 0.0f || dy != 0.0f || dz != 0.0f) {
             for (int at = 0; at < count * LIGHT_BYTES; at += LIGHT_BYTES) {
@@ -304,6 +319,7 @@ final class LightPass implements AutoCloseable {
                 pxPerBlock = 1.0e-3f;
             }
             put(out, frame & 63, seconds, count, pxPerBlock);
+            sanitizeJoinFlags(lightData, count);
             findLenses(count);
             put(out, lenses[0], lenses[1], lenses[2], lenses[3]);
             out.put(lights, 0, count * LIGHT_BYTES);
@@ -321,6 +337,52 @@ final class LightPass implements AutoCloseable {
                 lenses[n++] = i;
             }
         }
+    }
+
+    /**
+     * Defense-in-depth host pass over packed {@code QUERY_LIGHTS} records before upload.
+     *
+     * <p>Cross-mod {@link #FLAG_JOIN} isolation is enforced in {@code runtime.lights} (which tracks
+     * owning mod slots). This pass additionally clears {@link #FLAG_JOIN} on index 0, on or
+     * immediately after a {@link #LENS} or unknown shape, and clamps non-finite or out-of-range
+     * {@code v5.w} tag words so shader indexing stays bounded.
+     *
+     * @return the number of distinct joined runs among non-lens lights in {@code 0..n}
+     */
+    static int sanitizeJoinFlags(ByteBuffer data, int count) {
+        int n = Math.max(0, Math.min(count, Math.min(MAX_LIGHTS, data.capacity() / LIGHT_BYTES)));
+        boolean prevJoinable = false;
+        int runs = 0;
+        for (int i = 0; i < n; i++) {
+            int off = (i + 1) * LIGHT_BYTES - 4;
+            float raw = data.getFloat(off);
+            int base = i * LIGHT_BYTES;
+            if (!Float.isFinite(raw) || raw < 0.0f || raw > PACKED_BITS_MASK || (((int) raw) & 0xFF) > LENS) {
+                // Make corrupt records inert without consuming one of the four lens slots.
+                data.putFloat(base + 12, 0.0f); // width
+                data.putFloat(base + 28, 0.0f); // reach
+                data.putFloat(base + 76, 0.0f); // power
+                data.putFloat(base + 80, 0.0f); // glow
+                data.putFloat(off, 0.0f);
+                prevJoinable = false;
+                continue;
+            }
+            int bits = (int) raw;
+            int kind = bits & 0xFF;
+            boolean joinable = kind < LENS;
+            int clean = bits;
+            if ((!joinable || !prevJoinable) && (clean & FLAG_JOIN) != 0) {
+                clean &= ~FLAG_JOIN;
+            }
+            if (clean != bits || raw != (float) bits) {
+                data.putFloat(off, clean);
+            }
+            if (joinable && (clean & FLAG_JOIN) == 0) {
+                runs++;
+            }
+            prevJoinable = joinable;
+        }
+        return runs;
     }
 
     private static void put(ByteBuffer out, float x, float y, float z, float w) {

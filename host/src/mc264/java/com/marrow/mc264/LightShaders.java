@@ -116,11 +116,12 @@ final class LightShaders {
         struct Lamp {
             int kind;
             bool pixel, shadow;
+            bool evenFade, calm, softEdge, contact, join;
             vec3 pos, right, up, normal;
             vec3 a, b;          // ends of a line
             vec4 path;
             vec3 color;
-            float power, glow, width, reach, haze, soft, fade;
+            float power, glow, width, reach, haze, soft, fade, taper;
         };
 
         Lamp lampOf(int id) {
@@ -131,6 +132,11 @@ final class LightShaders {
             l.kind = bits & 255;
             l.pixel = (bits & 256) != 0;
             l.shadow = (bits & 512) == 0;
+            l.evenFade = (bits & 1024) != 0;
+            l.calm = (bits & 2048) != 0;
+            l.softEdge = (bits & 4096) != 0;
+            l.contact = (bits & 8192) != 0;
+            l.join = (bits & 16384) != 0;
             l.pos = v0.xyz;
             l.right = v1.xyz;
             l.normal = v2.xyz;
@@ -148,6 +154,7 @@ final class LightShaders {
             l.haze = clamp(v2.w, 0.0, 65000.0);
             l.soft = clamp(v5.y, 0.0, 65000.0);
             l.fade = clamp(v5.z, 0.0, 1.0);
+            l.taper = 1.0 - float((bits >> 16) & 255) / 255.0;
             l.a = l.pos;
             l.b = l.pos;
             if (l.kind == 1) {
@@ -477,9 +484,17 @@ final class LightShaders {
         layout(location = 1) out vec4 oAir;     // rgb: light in the air, a: light taken from it
         layout(location = 2) out vec4 oCore;    // rgb: the shapes themselves, a: light taken by them
 
+        const float PER_LIGHT_MAX = 240.0;
+
         // Three steps from the hot middle to the edge.
         float bands(float x) {
             return x < 0.45 ? 1.0 : (x < 0.8 ? 0.5 : 0.22);
+        }
+
+        // Smooth C1 falloff from 1 at the middle to 0 at the edge (LIGHT_SOFT_EDGE).
+        float softBands(float x) {
+            float u = clamp(1.0 - x * x, 0.0, 1.0);
+            return u * u;
         }
 
         // How much of a pixel `fw` blocks wide is within `w` of a shape at distance `d`.
@@ -510,6 +525,417 @@ final class LightShaders {
             return length(p - a - d * clamp(dot(p - a, d) / max(dot(d, d), 1e-8), 0.0, 1.0));
         }
 
+        // Exact parameter in [0, 1] minimizing |p0 + s * pd| / mix(r0, r1, s) for r0 >= r1 >= 0.
+        // The quadratic terms in the derivative cancel, leaving one linear root (round cone).
+        float taperParam(float A, float B, float C, float C1, float dd, float r0, float r1) {
+            float k = r0 - r1;
+            float denom = A * r0 + B * k;
+            if (denom > max(1e-8 * dd * r0, 1e-20)) {
+                return clamp(-(B * r0 + C * k) / denom, 0.0, 1.0);
+            }
+            return C * r1 * r1 <= C1 * r0 * r0 ? 0.0 : 1.0;
+        }
+
+        // Closest parameter s in [0, 1] along a calm or joined beam, plus the frontmost ray
+        // entry into the swept-sphere capsule so end-on beams stay solid in front of terrain.
+        float beamParam(
+            Lamp l, vec3 rd, out bool tClamped, out bool hasEntry, out float tEntry, out float tFront
+        ) {
+            vec3 d = l.b - l.a;
+            float dd = max(dot(d, d), 1e-8);
+            float ta = dot(l.a, rd);
+            float dr = dot(d, rd);
+            float tb = ta + dr;
+            vec3 p0 = l.a - rd * ta;
+            vec3 pd = d - rd * dr;
+            float A = dot(pd, pd);
+            float B = dot(p0, pd);
+            float C = dot(p0, p0);
+            float r0 = l.width;
+            float r1 = l.taper < 1.0 ? l.width * l.taper : r0;
+            float k = r0 - r1;
+
+            float s;
+            if (k > 0.0) {
+                vec3 p1 = p0 + pd;
+                s = taperParam(A, B, C, dot(p1, p1), dd, r0, r1);
+            } else {
+                float sPar = abs(dr) > 1e-6 ? clamp((0.05 - ta) / dr, 0.0, 1.0) : 0.0;
+                float sRaw = A > 1e-8 * dd ? clamp(-B / A, 0.0, 1.0) : sPar;
+                s = mix(sPar, sRaw, smoothstep(1e-6 * dd, 1e-4 * dd, A));
+            }
+            tClamped = false;
+            if (ta + s * dr < 0.05 && max(ta, tb) > 0.05 && abs(dr) > 1e-6) {
+                s = clamp((0.05 - ta) / dr, 0.0, 1.0);
+                tClamped = true;
+            }
+
+            hasEntry = false;
+            tEntry = 0.0;
+            tFront = 0.0;
+            float qa = A - k * k;
+            float qb = B + r0 * k;
+            float qc = C - r0 * r0;
+            float lo = 1.0;
+            float hi = 0.0;
+            if (qa > 1e-12) {
+                float disc = qb * qb - qa * qc;
+                if (disc >= 0.0) {
+                    float rt = sqrt(disc);
+                    lo = max((-qb - rt) / qa, 0.0);
+                    hi = min((-qb + rt) / qa, 1.0);
+                }
+            } else if (qa < -1e-12) {
+                float disc = qb * qb - qa * qc;
+                if (disc <= 0.0) {
+                    lo = 0.0;
+                    hi = 1.0;
+                } else {
+                    // Since r0 - k * s >= 0 on [0, 1], the upper root is >= r0 / k >= 1.
+                    lo = 0.0;
+                    hi = min((-qb + sqrt(disc)) / qa, 1.0);
+                }
+            } else if (qb > 1e-12) {
+                lo = 0.0;
+                hi = min(-qc / (2.0 * qb), 1.0);
+            } else if (qb < -1e-12) {
+                lo = max(-qc / (2.0 * qb), 0.0);
+                hi = 1.0;
+            } else if (qc <= 0.0) {
+                lo = 0.0;
+                hi = 1.0;
+            }
+            if (lo <= hi) {
+                float sNear = dr >= 0.0 ? lo : hi;
+                float sFar = dr >= 0.0 ? hi : lo;
+                float tNear = ta + sNear * dr;
+                float tFar = ta + sFar * dr;
+                if (tFar > 0.0) {
+                    if (tNear < 0.05 && tFar > 0.05 && abs(dr) > 1e-6) {
+                        sNear = clamp((0.05 - ta) / dr, lo, hi);
+                        tNear = ta + sNear * dr;
+                    }
+                    if (tNear > 0.0) {
+                        vec3 qNear = p0 + pd * sNear;
+                        float wNear = r0 - k * sNear;
+                        float rNear = sqrt(max(wNear * wNear - dot(qNear, qNear), 0.0));
+                        hasEntry = true;
+                        tFront = tNear;
+                        tEntry = tNear - rNear;
+                    }
+                }
+            }
+            return s;
+        }
+
+        // Conservative bounding-sphere test to skip distant earlier segments in a LIGHT_JOIN run.
+        bool mayTouchRay(int k, int kKind, vec4 v0, vec4 v1, vec3 rd) {
+            float kw = clamp(v0.w, 0.0, 65000.0);
+            float rad = glareEnd(kw);
+            vec3 sc = v0.xyz;
+            if (kKind == 1) {
+                sc += v1.xyz * 0.5;
+                rad += length(v1.xyz) * 0.5;
+            } else if (kKind == 2) {
+                vec3 kn = uL[k * 6 + 2].xyz;
+                vec4 ks = uL[k * 6 + 3];
+                vec3 kup = cross(kn, v1.xyz);
+                vec3 ka = v0.xyz + v1.xyz * ks.x + kup * ks.y;
+                vec3 kb = v0.xyz + v1.xyz * ks.z + kup * ks.w;
+                sc = (ka + kb) * 0.5;
+                rad += length(kb - ka) * 0.5;
+            } else if (kKind == 3) {
+                vec3 kn = uL[k * 6 + 2].xyz;
+                float kr = max(uL[k * 6 + 3].x, 0.0);
+                rad += kr * max(length(v1.xyz), length(cross(kn, v1.xyz)));
+            }
+            float tc = dot(sc, rd);
+            float sr = rad + 0.5 * max(tc + rad, 0.05) / uInfo.w + 0.0625;
+            if (tc + sr <= 0.0) return false;
+            vec3 perp = sc - rd * tc;
+            return dot(perp, perp) <= sr * sr;
+        }
+
+        vec4 evalCore(Lamp l, vec3 c, bool inJoin, vec3 rd, float z, float far, vec3 surfN) {
+            bool hasTaper = l.taper < 1.0 && l.kind >= 1 && l.kind <= 3;
+            bool roundEnds = l.kind == 1 && (l.calm || inJoin);
+            vec3 cCore = c;
+            float sBeam = 0.0;
+            bool tClamped = false;
+            bool hasEntry = false;
+            float tEntry = 0.0;
+            float tFront = 0.0;
+            float w = l.width;
+            float wGlare = l.width;
+            if (roundEnds) {
+                sBeam = beamParam(l, rd, tClamped, hasEntry, tEntry, tFront);
+                cCore = l.a + (l.b - l.a) * sBeam;
+                if (hasTaper) {
+                    wGlare = l.width * mix(1.0, l.taper, sBeam);
+                }
+            } else if (hasTaper) {
+                if (l.kind == 3) {
+                    vec3 cq = cCore - l.pos;
+                    float ca = arcAngle(vec2(dot(cq, l.right), dot(cq, l.up)), l.path);
+                    float ug = l.path.z > 1e-5 ? clamp((ca - l.path.y) / l.path.z, 0.0, 1.0) : 0.0;
+                    wGlare = l.width * mix(1.0, l.taper, ug);
+                } else {
+                    vec3 ba = l.b - l.a;
+                    float ug = clamp(dot(cCore - l.a, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
+                    wGlare = l.width * mix(1.0, l.taper, ug);
+                }
+            }
+
+            float t = dot(cCore, rd);       // where the ray passes it
+            bool inside = (l.kind == 0 && dot(cCore, cCore) < l.width * l.width)
+                || (roundEnds && dot(cCore, cCore) < wGlare * wGlare);
+            if (inside) t = max(t, 0.05);   // the eye is in it: it is on all sides
+            float d = 1e3;                  // distance to its middle line, on whole pixels
+            vec3 cell = vec3(0.0);          // which of its own pixels this is
+            float fw;
+            vec3 skin = vec3(0.0);          // place on the surface of a big body, one across
+            float contact = 1.0;
+            float tight = 0.02 + 0.002 * far;
+            float tMin = hasEntry ? min(t - l.width, tEntry) : (t - l.width);
+            if (l.kind >= 2) {
+                float den = dot(rd, l.normal);
+                float h = abs(den) > 1e-4 ? dot(l.pos, l.normal) / den : -1.0;
+                if (h > 0.0 && h < far + tight) {
+                    fw = h / uInfo.w;
+                    float lod = l.pixel ? smoothstep(0.4, 0.9, fw * 16.0) : 1.0;
+                    vec3 q = rd * h - l.pos;
+                    vec2 xy = vec2(dot(q, l.right), dot(q, l.up));
+                    cell = vec3(floor(xy * 16.0), 3.0);
+                    xy = mix((cell.xy + 0.5) / 16.0, xy, lod);
+                    if (l.kind == 2) {
+                        if (hasTaper) {
+                            vec2 p0 = l.path.xy - xy;
+                            vec2 pd = l.path.zw - l.path.xy;
+                            vec2 p1 = p0 + pd;
+                            float A = dot(pd, pd);
+                            float r0 = l.width;
+                            float r1 = l.width * l.taper;
+                            float u = taperParam(A, dot(p0, pd), dot(p0, p0), dot(p1, p1), max(A, 1e-8), r0, r1);
+                            d = length(p0 + pd * u);
+                            w = mix(r0, r1, u);
+                        } else {
+                            d = sdLine(xy, l.path.xy, l.path.zw);
+                        }
+                    } else {
+                        float a = arcAngle(xy, l.path);
+                        d = length(xy - l.path.x * vec2(cos(a), sin(a)));
+                        if (hasTaper) {
+                            float u = l.path.z > 1e-5 ? clamp((a - l.path.y) / l.path.z, 0.0, 1.0) : 0.0;
+                            w = l.width * mix(1.0, l.taper, u);
+                        }
+                    }
+                    if (l.contact && z > 0.0) {
+                        // Marks lying flat on a surface keep full brightness; planar shapes
+                        // slicing across terrain soften using the existing depth read.
+                        float nlen = length(l.normal);
+                        if (nlen > 1e-5 && dot(surfN, surfN) > 0.25) {
+                            float aligned = abs(dot(surfN, l.normal / nlen));
+                            float cut = 1.0 - smoothstep(0.5, 0.85, aligned);
+                            float soft = smoothstep(-tight, max(w, 0.125), far - h);
+                            contact = mix(1.0, soft, cut);
+                        }
+                    }
+                }
+                fw = max(h, 0.05) / uInfo.w;
+            } else if (inside || (t > 0.0 && tMin < far)) {
+                float tFw = hasEntry ? min(t, tFront) : t;
+                fw = tFw / uInfo.w;
+                float lod = l.pixel ? smoothstep(0.4, 0.9, fw * 16.0) : 1.0;
+                vec3 q = rd * t - cCore;
+                if (l.kind == 0) {
+                    // A flat sprite that faces the eye.
+                    float plen = length(l.pos);
+                    vec3 f = plen > 1e-5 ? l.pos / plen : rd;
+                    vec3 r = normalize(cross(f, abs(f.y) > 0.99 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
+                    vec2 xy = vec2(dot(q, r), dot(q, cross(r, f)));
+                    cell = vec3(floor(xy * 16.0), 5.0);
+                    vec2 on = (floor(xy * 16.0 / max(1.0, l.width)) + 0.5) / 16.0 * max(1.0, l.width) / l.width;
+                    skin = r * on.x + cross(r, f) * on.y - f * sqrt(max(1.0 - dot(on, on), 0.0));
+                    d = length(mix((cell.xy + 0.5) / 16.0, xy, lod));
+                    // Seen flat, a ray at a right angle to the orb looks like one through its middle.
+                    float edge = l.width + 0.05 + fw;
+                    if (dot(q, q) > 2.0 * edge * edge) d = 1e3;
+                } else if (roundEnds) {
+                    vec3 ba = l.b - l.a;
+                    float blen = length(ba);
+                    vec3 dir = blen > 1e-5 ? ba / blen : vec3(1.0, 0.0, 0.0);
+                    float along = sBeam * blen;
+                    float r0 = l.width;
+                    float r1 = hasTaper ? l.width * l.taper : r0;
+                    w = wGlare;
+                    if (lod >= 1.0) {
+                        d = length(q);
+                        vec3 sVec = cross(dir, rd);
+                        float slen = length(sVec);
+                        float qSide = slen > 1e-4 ? dot(q, sVec) / slen : d;
+                        cell = vec3(floor(vec2(along, qSide) * 16.0), 9.0);
+                        skin = vec3(qSide / max(w, 1e-4) * 0.8, floor(along * 2.0) * 0.14 - uInfo.y * 9.0, 4.0);
+                    } else {
+                        // Anchor the end-on check to the beam's nearest point to the eye so a beam
+                        // seen end-on right next to the camera uses one steady Cartesian 1/16 grid.
+                        vec3 cNear = onLine(vec3(0.0), l.a, l.b);
+                        float cNearLen = length(cNear);
+                        vec3 fView = cNearLen > 1e-5 ? cNear / cNearLen : dir;
+                        float viewSin = length(cross(dir, fView));
+                        vec3 sVec = cross(dir, rd);
+                        float slen = length(sVec);
+                        float gridSin = min(viewSin, slen);
+                        float dEnd = 0.0;
+                        vec2 endCell = vec2(0.0);
+                        float endX = 0.0;
+                        if (gridSin < 0.25) {
+                            vec3 ref = abs(dir.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+                            vec3 b0 = normalize(cross(dir, ref));
+                            vec3 b1 = cross(dir, b0);
+                            vec2 raw = vec2(dot(q, b0), dot(q, b1));
+                            float rLen = length(raw);
+                            float qLen = length(q);
+                            vec2 endXy = rLen > 1e-6 ? raw * (qLen / rLen) : vec2(qLen, 0.0);
+                            endCell = floor(endXy * 16.0);
+                            dEnd = length(mix((endCell + 0.5) / 16.0, endXy, lod));
+                            endX = endXy.x;
+                        }
+                        float dSide = dEnd;
+                        float wSide = w;
+                        vec2 sideCell = endCell;
+                        float qSide = endX;
+                        if (gridSin > 0.05) {
+                            vec3 side = sVec / slen;
+                            vec3 ax = cross(rd, side);
+                            qSide = dot(q, side);
+                            float qAx = dot(q, ax);
+                            if (hasTaper && blen > 1e-5 && !tClamped) {
+                                vec3 p0 = l.a - rd * dot(l.a, rd);
+                                vec3 pd = ba - rd * dot(ba, rd);
+                                float sAxis = clamp(-dot(p0, pd) / max(dot(pd, pd), 1e-16), 0.0, 1.0);
+                                vec3 qAxis = -(p0 + pd * sAxis);
+                                vec2 uv = vec2(sAxis * blen + dot(qAxis, ax), dot(qAxis, side));
+                                sideCell = floor(uv * 16.0);
+                                vec2 puv = (sideCell + 0.5) / 16.0;
+                                vec2 p1 = vec2(blen - puv.x, -puv.y);
+                                float b2 = blen * blen;
+                                float s2 = taperParam(b2, -puv.x * blen, dot(puv, puv), dot(p1, p1), max(b2, 1e-8), r0, r1);
+                                dSide = mix(length(vec2(puv.x - s2 * blen, puv.y)), length(q), lod);
+                                wSide = mix(mix(r0, r1, s2), w, lod);
+                            } else if (hasTaper && tClamped) {
+                                vec2 uv = vec2(along + qAx, qSide);
+                                sideCell = floor(uv * 16.0);
+                                float py = mix((sideCell.y + 0.5) / 16.0, qSide, lod);
+                                dSide = length(vec2(qAx, py));
+                            } else {
+                                vec2 uv = vec2(along + qAx, qSide);
+                                sideCell = floor(uv * 16.0);
+                                vec2 puv = mix((sideCell + 0.5) / 16.0, uv, lod);
+                                float pOver = tClamped ? qAx : (puv.x - clamp(puv.x, 0.0, blen));
+                                dSide = length(vec2(pOver, puv.y));
+                            }
+                        }
+                        float gBlend = smoothstep(0.05, 0.25, gridSin);
+                        d = mix(dEnd, dSide, gBlend);
+                        w = mix(w, wSide, gBlend);
+                        cell = vec3(gridSin < 0.15 ? endCell : sideCell, 9.0);
+                        skin = vec3(qSide / max(w, 1e-4) * 0.8, floor(along * 2.0) * 0.14 - uInfo.y * 9.0, 4.0);
+                    }
+                    if (hasTaper && !inside && !l.contact) {
+                        float tCull = hasEntry ? min(t - w, tEntry) : (t - w);
+                        if (tCull >= far) d = 1e3;
+                    }
+                } else {
+                    vec3 ba = l.b - l.a;
+                    float blen = length(ba);
+                    vec3 dir = blen > 1e-5 ? ba / blen : vec3(1.0, 0.0, 0.0);
+                    float along = dot(cCore - l.a, dir);
+                    vec3 s = cross(dir, rd);
+                    float off = dot(q, s) / max(length(s), 1e-4);
+                    cell = vec3(floor(vec2(along, off) * 16.0), 9.0);
+                    if (hasTaper) {
+                        float uAlong = mix((cell.x + 0.5) / 16.0, along, lod);
+                        w = l.width * mix(1.0, l.taper, clamp(uAlong / max(blen, 1e-5), 0.0, 1.0));
+                    }
+                    float skinW = hasTaper ? max(w, 1e-4) : l.width;
+                    skin = vec3(off / skinW * 0.8, floor(along * 2.0) * 0.14 - uInfo.y * 9.0, 4.0);
+                    d = abs(mix((cell.y + 0.5) / 16.0, off, lod));
+                    float over = length(q) * length(q) - off * off;
+                    if (over > w * w) d = 1e3;
+                    if (hasTaper && !inside && !l.contact && t - w >= far) d = 1e3;
+                }
+                if (l.contact && z > 0.0) {
+                    float rDepth = sqrt(max(w * w - d * d, 0.0));
+                    float tHit = hasEntry ? min(t - rDepth, tEntry) : (t - rDepth);
+                    contact = smoothstep(tHit, tHit + max(2.0 * rDepth, 0.125), far);
+                }
+            } else {
+                fw = 0.01;
+            }
+
+            float seed = hash(cell + 11.0);
+            float lodAll = l.pixel ? smoothstep(0.4, 0.9, fw * 16.0) : 1.0;
+            float body = 0.0;
+            if (hasTaper ? (w > 1e-6) : (w > 0.0)) {
+                float cov = mix(d <= w ? 1.0 : 0.0, cover(d, w, fw), lodAll);
+                float prof = l.softEdge ? softBands(d / (w + 0.5 * fw * lodAll)) : bands(d / w);
+                body = cov * prof * ((l.pixel && !l.calm) ? 0.86 + 0.28 * seed : 1.0);
+            }
+            float postMul = 1.0;
+            if (l.fade > 0.0) {
+                if (l.evenFade) {
+                    postMul *= 1.0 - l.fade;
+                } else {
+                    // Pixels go one by one, and flare up just before.
+                    float left = seed - l.fade;
+                    body *= left < 0.0 ? 0.0 : 1.0 + 1.8 * (1.0 - smoothstep(0.0, 0.16, left));
+                }
+            }
+            if (l.contact) {
+                postMul *= contact;
+            }
+
+            float near;
+            float nearGlare;
+            if (l.calm) {
+                // Smooth and monotonic in distance and width, with no jump at width 0.35.
+                near = mix(smoothstep(0.05, 0.2, fw * uInfo.w), 1.0, smoothstep(0.1, 0.35, w));
+                float tGlareDist = max(hasEntry ? min(t, tFront) : t, 0.05);
+                nearGlare = mix(smoothstep(0.05, 0.2, tGlareDist), 1.0, smoothstep(0.1, 0.35, wGlare));
+            } else {
+                // A spark that flies past the eye must not fill the picture.
+                near = l.width >= 0.35 ? 1.0 : smoothstep(4.0, 10.0, fw * uInfo.w / max(l.width, 0.03125));
+                nearGlare = near;
+            }
+            body *= near;
+
+            // Glare: what the eye spreads around something this bright.
+            float glare = 0.0;
+            if (hasTaper ? (wGlare > 1e-6) : (wGlare > 0.0)) {
+                float off = inside ? 0.0 : (roundEnds ? length(cCore - rd * t) : sqrt(max(dot(cCore, cCore) - t * t, 0.0)));
+                float gDen = (hasTaper ? max(wGlare, fw * 0.25) : wGlare) + off * 1.6;
+                float g = wGlare / gDen;
+                float tOpen = hasEntry ? min(t, tFront) : t;
+                float open = smoothstep(-0.25, 0.1, far - tOpen) * step(0.0, tOpen);
+                float gEnd = glareEnd(wGlare);
+                float rim = clamp(1.0 - off * off / (gEnd * gEnd), 0.0, 1.0);
+                glare = g * g * g * 0.16 * rim * rim * (1.0 - l.fade) * open * nearGlare;
+            }
+
+            if (l.glow < 0.0) {
+                return vec4(0.0, 0.0, 0.0, clamp(-l.glow * (body * postMul + glare), 0.0, PER_LIGHT_MAX));
+            }
+            // Its veins stay hot and the cells between them show its color.
+            float big = l.calm ? 0.0 : smoothstep(0.35, 0.8, l.width) * step(float(l.kind), 1.5);
+            if (big > 0.0) body *= mix(1.0, 0.16 + 1.1 * boil(skin * (1.0 + 0.35 * min(l.width, 6.0)), 0.5), big);
+            float hot = max(0.0, max(l.color.r, max(l.color.g, l.color.b)));
+            // The hot middle is brighter in every channel but keeps its hue: orange goes to gold.
+            float hotMix = l.softEdge ? smoothstep(0.45, 0.95, body) : step(0.8, body);
+            vec3 tint = mix(l.color, sqrt(max(l.color * hot, vec3(0.0))), 0.7 * hotMix);
+            body *= postMul;
+            return vec4(clamp(l.glow * (tint * body + l.color * glare), vec3(0.0), vec3(PER_LIGHT_MAX)), 0.0);
+        }
+
         void main() {
             Lamp l = lampOf(vId);
             ivec2 px = ivec2(gl_FragCoord.xy);
@@ -518,6 +944,33 @@ final class LightShaders {
             float far = z <= 0.0 ? 512.0 : length(p);
             vec3 rd = dot(p, p) > 1e-12 ? normalize(p) : vec3(0.0, 0.0, -1.0);
             bool takes = l.power < 0.0;
+
+            int lightCount = clamp(int(uInfo.z), 0, 256);
+            bool joinsPrev = false;
+            if (l.join && vId > 0 && l.kind < 4) {
+                joinsPrev = (int(uL[(vId - 1) * 6 + 5].w) & 255) < 4;
+            }
+            bool nextJoins = false;
+            if (vId + 1 < lightCount && l.kind < 4) {
+                int nb = int(uL[(vId + 1) * 6 + 5].w);
+                nextJoins = (nb & 16384) != 0 && (nb & 255) < 4;
+            }
+            bool inJoin = joinsPrev || nextJoins;
+            bool hasCore = l.width > 0.0 && l.glow != 0.0;
+
+            // Dynamically uniform across each 2x2 quad (depends only on flat vId and LightUbo).
+            // Gives planar LIGHT_CONTACT a surface normal with zero extra depth reads.
+            vec3 surfN = vec3(0.0);
+            if (hasCore && ((l.contact && l.kind >= 2) || joinsPrev)) {
+                vec3 dpdx = dFdx(p);
+                vec3 dpdy = dFdy(p);
+                float maxStep = clamp(6.0 * far / uInfo.w, 0.05, 0.5);
+                if (z > 0.0 && dot(dpdx, dpdx) < maxStep * maxStep && dot(dpdy, dpdy) < maxStep * maxStep) {
+                    vec3 cn = cross(dpdx, dpdy);
+                    float clen = length(cn);
+                    if (clen > 1e-10) surfN = cn / clen;
+                }
+            }
 
             oSurface = vec4(0.0);
             if (z > 0.0 && l.power != 0.0 && l.reach > 0.0) {
@@ -534,107 +987,47 @@ final class LightShaders {
                 float e = airlight(l, rd, far, c, 0.5, at);
                 oAir = takes ? vec4(0.0, 0.0, 0.0, e) : vec4(l.color * e, 0.0);
             }
-            const float PER_LIGHT_MAX = 240.0;
             oSurface = clamp(oSurface, vec4(0.0), vec4(PER_LIGHT_MAX));
             oAir = clamp(oAir, vec4(0.0), vec4(PER_LIGHT_MAX));
 
             oCore = vec4(0.0);
-            if (l.width <= 0.0 || l.glow == 0.0) return;
+            if (!hasCore) return;
 
-            float t = dot(c, rd);           // where the ray passes it
-            bool inside = l.kind == 0 && dot(c, c) < l.width * l.width;
-            if (inside) t = max(t, 0.05);   // the eye is in it: it is on all sides
-            float d = 1e3;                  // distance to its middle line, on whole pixels
-            vec3 cell = vec3(0.0);          // which of its own pixels this is
-            float fw;
-            vec3 skin = vec3(0.0);          // place on the surface of a big body, one across
-            float tight = 0.02 + 0.002 * far;
-            if (l.kind >= 2) {
-                float den = dot(rd, l.normal);
-                float h = abs(den) > 1e-4 ? dot(l.pos, l.normal) / den : -1.0;
-                if (h > 0.0 && h < far + tight) {
-                    fw = h / uInfo.w;
-                    float lod = l.pixel ? smoothstep(0.4, 0.9, fw * 16.0) : 1.0;
-                    vec3 q = rd * h - l.pos;
-                    vec2 xy = vec2(dot(q, l.right), dot(q, l.up));
-                    cell = vec3(floor(xy * 16.0), 3.0);
-                    xy = mix((cell.xy + 0.5) / 16.0, xy, lod);
-                    if (l.kind == 2) {
-                        d = sdLine(xy, l.path.xy, l.path.zw);
-                    } else {
-                        float a = arcAngle(xy, l.path);
-                        d = length(xy - l.path.x * vec2(cos(a), sin(a)));
+            // Single evalCore call site avoids duplicating the inlined body in SPIR-V.
+            // Under additive blending, emitting max(C_j - max_{k < j} C_k, 0) sums to
+            // max_k C_k across the whole joined run without expanding any bounding box.
+            vec4 mine = vec4(0.0);
+            vec4 prevMax = vec4(0.0);
+            for (int k = vId; k >= 0; k--) {
+                bool isSelf = k == vId;
+                int kBits = 0;
+                if (!isSelf) {
+                    int ki = k * 6;
+                    vec4 kv5 = uL[ki + 5];
+                    kBits = int(kv5.w);
+                    int kKind = kBits & 255;
+                    if (kKind >= 4) break;
+                    vec4 kv0 = uL[ki];
+                    if (kv0.w <= 0.0 || kv5.x == 0.0 || !mayTouchRay(k, kKind, kv0, uL[ki + 1], rd)) {
+                        if ((kBits & 16384) == 0) break;
+                        continue;
                     }
                 }
-                fw = max(h, 0.05) / uInfo.w;
-            } else if (inside || (t > 0.0 && t - l.width < far)) {
-                fw = t / uInfo.w;
-                float lod = l.pixel ? smoothstep(0.4, 0.9, fw * 16.0) : 1.0;
-                vec3 q = rd * t - c;
-                if (l.kind == 0) {
-                    // A flat sprite that faces the eye.
-                    float plen = length(l.pos);
-                    vec3 f = plen > 1e-5 ? l.pos / plen : rd;
-                    vec3 r = normalize(cross(f, abs(f.y) > 0.99 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
-                    vec2 xy = vec2(dot(q, r), dot(q, cross(r, f)));
-                    cell = vec3(floor(xy * 16.0), 5.0);
-                    vec2 on = (floor(xy * 16.0 / max(1.0, l.width)) + 0.5) / 16.0 * max(1.0, l.width) / l.width;
-                    skin = r * on.x + cross(r, f) * on.y - f * sqrt(max(1.0 - dot(on, on), 0.0));
-                    d = length(mix((cell.xy + 0.5) / 16.0, xy, lod));
-                    // Seen flat, a ray at a right angle to the orb looks like one through its middle.
-                    float edge = l.width + 0.05 + fw;
-                    if (dot(q, q) > 2.0 * edge * edge) d = 1e3;
+                Lamp lk = isSelf ? l : lampOf(k);
+                vec3 ck = isSelf ? c : (lk.kind == 1 ? lk.pos : nearRay(lk, rd));
+                vec4 cur = evalCore(lk, ck, isSelf ? inJoin : true, rd, z, far, surfN);
+                if (isSelf) {
+                    mine = cur;
+                    if (!joinsPrev || max(max(mine.r, mine.g), max(mine.b, mine.a)) < 1e-5) break;
                 } else {
-                    vec3 ba = l.b - l.a;
-                    float blen = length(ba);
-                    vec3 dir = blen > 1e-5 ? ba / blen : vec3(1.0, 0.0, 0.0);
-                    float along = dot(c - l.a, dir);
-                    vec3 s = cross(dir, rd);
-                    float off = dot(q, s) / max(length(s), 1e-4);
-                    cell = vec3(floor(vec2(along, off) * 16.0), 9.0);
-                    skin = vec3(off / l.width * 0.8, floor(along * 2.0) * 0.14 - uInfo.y * 9.0, 4.0);
-                    d = abs(mix((cell.y + 0.5) / 16.0, off, lod));
-                    float over = length(q) * length(q) - off * off;
-                    if (over > l.width * l.width) d = 1e3;
+                    prevMax = max(prevMax, cur);
+                    if (all(greaterThanEqual(prevMax, mine)) || (kBits & 16384) == 0) break;
                 }
-            } else {
-                fw = 0.01;
             }
-
-            float seed = hash(cell + 11.0);
-            float lodAll = l.pixel ? smoothstep(0.4, 0.9, fw * 16.0) : 1.0;
-            float cov = mix(d <= l.width ? 1.0 : 0.0, cover(d, l.width, fw), lodAll);
-            float body = cov * bands(d / l.width) * (l.pixel ? 0.86 + 0.28 * seed : 1.0);
-            if (l.fade > 0.0) {
-                // Pixels go one by one, and flare up just before.
-                float left = seed - l.fade;
-                body *= left < 0.0 ? 0.0 : 1.0 + 1.8 * (1.0 - smoothstep(0.0, 0.16, left));
-            }
-
-            // A spark that flies past the eye must not fill the picture.
-            float near = l.width >= 0.35 ? 1.0 : smoothstep(4.0, 10.0, fw * uInfo.w / max(l.width, 0.03125));
-            body *= near;
-
-            // Glare: what the eye spreads around something this bright.
-            float off = inside ? 0.0 : sqrt(max(dot(c, c) - t * t, 0.0));
-            float g = l.width / (l.width + off * 1.6);
-            float open = smoothstep(-0.25, 0.1, far - t) * step(0.0, t);
-            float rim = clamp(1.0 - off * off / (glareEnd(l.width) * glareEnd(l.width)), 0.0, 1.0);
-            float glare = g * g * g * 0.16 * rim * rim * (1.0 - l.fade) * open * near;
-
-            if (l.glow < 0.0) {
-                oCore.a = clamp(-l.glow * (body + glare), 0.0, PER_LIGHT_MAX);
-                return;
-            }
-            // Its veins stay hot and the cells between them show its color.
-            float big = smoothstep(0.35, 0.8, l.width) * step(float(l.kind), 1.5);
-            if (big > 0.0) body *= mix(1.0, 0.16 + 1.1 * boil(skin * (1.0 + 0.35 * min(l.width, 6.0)), 0.5), big);
-            float hot = max(0.0, max(l.color.r, max(l.color.g, l.color.b)));
-            // The hot middle is brighter in every channel but keeps its hue: orange goes to gold.
-            vec3 tint = mix(l.color, sqrt(max(l.color * hot, vec3(0.0))), 0.7 * step(0.8, body));
-            oCore.rgb = clamp(l.glow * (tint * body + l.color * glare), vec3(0.0), vec3(PER_LIGHT_MAX));
+            oCore = joinsPrev ? max(mine - prevMax, vec4(0.0)) : mine;
             // Most of a thin shape's rectangle is empty, and mixing nothing into three targets costs.
-            if (l.power == 0.0 && max(oCore.r, max(oCore.g, oCore.b)) < 1e-5) discard;
+            if (l.power == 0.0 && (l.glow >= 0.0 || joinsPrev)
+                && max(max(oCore.r, oCore.g), max(oCore.b, oCore.a)) < 1e-5) discard;
         }
         """;
 

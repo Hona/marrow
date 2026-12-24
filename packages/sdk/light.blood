@@ -16,6 +16,22 @@ pub const LIGHT_WIRE_BYTES: u64 = 108u64
 pub const LIGHT_PIXEL: u32 = 1u32 << 8u32
 /// Lets the light through blocks. Cheaper: use it for small lights near a shadowed one.
 pub const LIGHT_NO_SHADOW: u32 = 1u32 << 9u32
+/// Makes `fade` dim the whole shape evenly instead of dissolving and flaring pixel by pixel.
+pub const LIGHT_EVEN_FADE: u32 = 1u32 << 10u32
+/// Turns off boiling, pixel grain, and the near-eye width jump, and gives beams round, stable ends.
+pub const LIGHT_CALM: u32 = 1u32 << 11u32
+/// Uses a smooth brightness falloff from center to edge instead of three hard steps.
+pub const LIGHT_SOFT_EDGE: u32 = 1u32 << 12u32
+/// Softens where a shape meets terrain using the existing depth read. Marks lying on a surface stay bright.
+pub const LIGHT_CONTACT: u32 = 1u32 << 13u32
+/// Continues the immediately preceding light from the same mod as one shape without double-counting overlaps.
+pub const LIGHT_JOIN: u32 = 1u32 << 14u32
+/// Preset combining `LIGHT_EVEN_FADE`, `LIGHT_CALM`, and `LIGHT_CONTACT`.
+pub const LIGHT_NATURAL: u32 = LIGHT_EVEN_FADE | LIGHT_CALM | LIGHT_CONTACT
+/// Bit offset of the 8-bit far-end taper factor inside `Light.flags` (bits `16..23`).
+pub const LIGHT_TAPER_SHIFT: u32 = 16u32
+/// Bit mask of the 8-bit far-end taper factor inside `Light.flags` (`0` means no taper, `255` tapers to a point).
+pub const LIGHT_TAPER_MASK: u32 = 0xFFu32 << 16u32
 
 /// What a `Light` looks like.
 @derive(Copy)
@@ -61,7 +77,7 @@ pub struct Light {
     pub haze: f32 = 0.05f32
     /// Size of the source for its shadows: bigger is softer.
     pub soft: f32 = 0.15f32
-    /// How much of it is gone, from `0` to `1`, one pixel after another.
+    /// How much of it is gone, from `0` to `1` (pixel by pixel, or evenly with `LIGHT_EVEN_FADE`).
     pub fade: f32 = 0.0f32
     /// `LIGHT_*` flags.
     pub flags: u32 = LIGHT_PIXEL
@@ -115,6 +131,34 @@ pub fn Light.ring(
 /// something very heavy (with a small `radius`). Up to four in one frame.
 pub fn Light.lens(pos: [f64; 3], radius: f32, thick: f32, bend: f32) -> Light {
     Light { shape: .Lens, pos, width: radius, soft: thick, glow: bend, color: [0.0f32; 3], power: 0.0f32, reach: 0.0f32, haze: 0.0f32 }
+}
+
+/// Returns a copy of `l` that narrows linearly to `end` times `width` at its far end.
+/// Applies to beams, strokes, and rings; orbs and lenses keep their radius.
+/// Clamps `end` to `0.0..=1.0` (treating `NaN` as `1.0`) and encodes `round((1.0 - end) * 255.0)`
+/// into bits `16..23` of `flags`, so `0` keeps full width (`1.0`) and `255` tapers to a point (`0.0`).
+@budget(max_heap_allocs: 0)
+pub fn Light.tapered(l: Light, end: f32) -> Light {
+    let clamped: f32 = if std.f32.is_nan(end) {
+        1.0f32
+    } else if end <= 0.0f32 {
+        0.0f32
+    } else if end >= 1.0f32 {
+        1.0f32
+    } else {
+        end
+    }
+    let scaled: f32 = std.f32.floor((1.0f32 - clamped) * 255.0f32 + 0.5f32)
+    let packed: u32 = if scaled >= 255.0f32 {
+        255u32
+    } else if scaled <= 0.0f32 {
+        0u32
+    } else {
+        scaled.to_u32()
+    }
+    let out: Light = l
+    out.flags = (l.flags & ~LIGHT_TAPER_MASK) | (packed << LIGHT_TAPER_SHIFT)
+    out
 }
 
 /// Returns the number of a shape in the low byte of an encoded light.
@@ -329,4 +373,100 @@ test "the light queue stops at LIGHTS_MAX" {
     assert !light_is_finite(bad_pos)
     queue_lights(mut fresh, [bad_pos])
     assert fresh.len() == 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn light_taper_flags_zero_alloc(base: Light, end: f32) -> u32 {
+    Light.tapered(base, end).flags
+}
+
+test "light_flags_disjoint_natural_and_taper_round_trip" {
+    let bits: [u32; 7] = [
+        LIGHT_PIXEL,
+        LIGHT_NO_SHADOW,
+        LIGHT_EVEN_FADE,
+        LIGHT_CALM,
+        LIGHT_SOFT_EDGE,
+        LIGHT_CONTACT,
+        LIGHT_JOIN,
+    ]
+    let seen: u32 = 0u32
+    for b in bits {
+        assert b != 0u32
+        assert (b & (b - 1u32)) == 0u32
+        assert (b & 0xFFu32) == 0u32
+        assert (b & LIGHT_TAPER_MASK) == 0u32
+        assert (b & 0xFF00_0000u32) == 0u32
+        assert (seen & b) == 0u32
+        seen = seen | b
+    }
+    assert LIGHT_EVEN_FADE == (1u32 << 10u32)
+    assert LIGHT_CALM == (1u32 << 11u32)
+    assert LIGHT_SOFT_EDGE == (1u32 << 12u32)
+    assert LIGHT_CONTACT == (1u32 << 13u32)
+    assert LIGHT_JOIN == (1u32 << 14u32)
+    assert LIGHT_NATURAL == (LIGHT_EVEN_FADE | LIGHT_CALM | LIGHT_CONTACT)
+    assert (LIGHT_NATURAL & LIGHT_SOFT_EDGE) == 0u32
+    assert (LIGHT_NATURAL & LIGHT_JOIN) == 0u32
+    assert (LIGHT_NATURAL & LIGHT_PIXEL) == 0u32
+    assert LIGHT_TAPER_SHIFT == 16u32
+    assert LIGHT_TAPER_MASK == 0x00FF_0000u32
+    // Shape byte + all flags + taper stay strictly below 2^24 for exact f32 transport.
+    let all_bits: u32 = 4u32 | seen | LIGHT_TAPER_MASK
+    assert all_bits < (1u32 << 24u32)
+    assert all_bits.to_f32().to_u32() == all_bits
+
+    // Default constructors leave all new flags and taper bits off.
+    let base: Light = Light.beam([0.0, 1.0, 2.0], [3.0, 1.0, 2.0], 0.25f32, [1.0f32, 0.5f32, 0.2f32])
+    assert base.flags == LIGHT_PIXEL
+    base.flags = LIGHT_PIXEL | LIGHT_NATURAL | LIGHT_SOFT_EDGE | LIGHT_JOIN
+
+    let t_one: u32 = light_taper_flags_zero_alloc(base, 1.0f32)
+    assert t_one == base.flags
+    assert ((t_one & LIGHT_TAPER_MASK) >> LIGHT_TAPER_SHIFT) == 0u32
+
+    let t_zero: u32 = light_taper_flags_zero_alloc(base, 0.0f32)
+    assert (t_zero & ~LIGHT_TAPER_MASK) == base.flags
+    assert ((t_zero & LIGHT_TAPER_MASK) >> LIGHT_TAPER_SHIFT) == 255u32
+
+    let t_neg_zero: u32 = light_taper_flags_zero_alloc(base, -0.0f32)
+    assert ((t_neg_zero & LIGHT_TAPER_MASK) >> LIGHT_TAPER_SHIFT) == 255u32
+
+    let t_half: u32 = light_taper_flags_zero_alloc(base, 0.5f32)
+    assert (t_half & ~LIGHT_TAPER_MASK) == base.flags
+    assert ((t_half & LIGHT_TAPER_MASK) >> LIGHT_TAPER_SHIFT) == 128u32
+
+    // Clamping and NaN handling.
+    assert ((light_taper_flags_zero_alloc(base, -2.5f32) & LIGHT_TAPER_MASK) >> LIGHT_TAPER_SHIFT) == 255u32
+    assert ((light_taper_flags_zero_alloc(base, -std.f32.INFINITY) & LIGHT_TAPER_MASK) >> LIGHT_TAPER_SHIFT) == 255u32
+    assert ((light_taper_flags_zero_alloc(base, 2.5f32) & LIGHT_TAPER_MASK) >> LIGHT_TAPER_SHIFT) == 0u32
+    assert ((light_taper_flags_zero_alloc(base, std.f32.INFINITY) & LIGHT_TAPER_MASK) >> LIGHT_TAPER_SHIFT) == 0u32
+    assert ((light_taper_flags_zero_alloc(base, std.f32.NAN) & LIGHT_TAPER_MASK) >> LIGHT_TAPER_SHIFT) == 0u32
+
+    // Re-tapering replaces prior taper bits cleanly without disturbing other flags.
+    let narrowed: Light = Light.tapered(base, 0.0f32)
+    let restored: Light = Light.tapered(narrowed, std.f32.NAN)
+    assert restored.flags == base.flags
+    let retapered: Light = Light.tapered(narrowed, 0.5f32)
+    assert retapered.flags == t_half
+
+    // Every 8-bit taper code round-trips through 1.0 - q / 255.0 and stays exact in f32.
+    let q: u32 = 0u32
+    while q <= 255u32 {
+        let end_v: f32 = 1.0f32 - q.to_f32() / 255.0f32
+        let fl: u32 = light_taper_flags_zero_alloc(base, end_v)
+        assert ((fl & LIGHT_TAPER_MASK) >> LIGHT_TAPER_SHIFT) == q
+        assert (fl | 1u32).to_f32().to_u32() == (fl | 1u32)
+        q += 1u32
+    }
+
+    // Wire encode/decode round-trip preserves all new flags and taper bits.
+    let req: [u8; 220] = [0u8; 220]
+    let n: u64 = encode_light_batch_into([narrowed, retapered], mut req)
+    assert n == 4u64 + 2u64 * LIGHT_WIRE_BYTES
+    let got: Vec<Light> = Vec.new<Light>()
+    assert queue_light_batch(mut got, req[0u64..n])
+    assert got.len() == 2u64
+    assert got[0u64].flags == t_zero
+    assert got[1u64].flags == t_half
 }

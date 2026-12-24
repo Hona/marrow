@@ -99,3 +99,131 @@ test "QUERY_LIGHTS gives the host one frame of lights, and clears on next frame 
         assert rt_query(QUERY_LIGHTS, 0u64, 0u64, 0u64) == 0i64
     }
 }
+
+priv fn rt_lights_test_bits(out: [u8], idx: u64) -> u32 {
+    wire.get_f32_le(out, idx * LIGHT_PACKED_BYTES + 23u64 * 4u64).to_u32()
+}
+
+test "rt_lights_pack preserves new flags and taper and strips invalid LIGHT_JOIN" {
+    let all_style: u32 = marrow.LIGHT_PIXEL
+        | marrow.LIGHT_NO_SHADOW
+        | marrow.LIGHT_NATURAL
+        | marrow.LIGHT_SOFT_EDGE
+    let a: marrow.Light = marrow.Light.beam([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.2f32, [1.0f32; 3])
+    a.flags = all_style | marrow.LIGHT_JOIN | 0xAB00_0000u32
+    a = marrow.Light.tapered(a, 0.5f32)
+    let b: marrow.Light = marrow.Light.beam([1.0, 0.0, 0.0], [2.0, 0.0, 0.0], 0.1f32, [1.0f32; 3])
+    b.flags = all_style | marrow.LIGHT_JOIN
+    b = marrow.Light.tapered(b, 0.0f32)
+    let huge: marrow.Light = marrow.Light.orb([1.0e100, 0.0, 0.0], 0.2f32, [1.0f32; 3])
+    let after_skip: marrow.Light = marrow.Light.beam([2.0, 0.0, 0.0], [3.0, 0.0, 0.0], 0.1f32, [1.0f32; 3])
+    after_skip.flags = marrow.LIGHT_CALM | marrow.LIGHT_JOIN
+    let lens: marrow.Light = marrow.Light.lens([0.0, 0.0, 0.0], 1.0f32, 0.2f32, 0.1f32)
+    lens.flags = marrow.LIGHT_JOIN
+    let after_lens: marrow.Light = marrow.Light.orb([0.0, 1.0, 0.0], 0.2f32, [1.0f32; 3])
+    after_lens.flags = marrow.LIGHT_EVEN_FADE | marrow.LIGHT_JOIN
+
+    let out: Vec<u8> = Vec.new<u8>()
+    rt_lights_pack([a, b, huge, after_skip, lens, after_lens], [0.0, 0.0, 0.0], mut out)
+    assert out.len() == 5u64 * LIGHT_PACKED_BYTES
+    let v: [u8] = out
+    // First light has LIGHT_JOIN and bits 24..31 stripped; taper 128 and style flags preserved.
+    assert rt_lights_test_bits(v, 0u64) == (1u32 | all_style | (128u32 << marrow.LIGHT_TAPER_SHIFT))
+    // Second light stays joined to the first and keeps taper 255 (exact in f32).
+    assert rt_lights_test_bits(v, 1u64) == (1u32 | all_style | marrow.LIGHT_JOIN | (255u32 << marrow.LIGHT_TAPER_SHIFT))
+    // Light after skipped f32-overflow entry must not join across the gap.
+    assert rt_lights_test_bits(v, 2u64) == (1u32 | marrow.LIGHT_CALM)
+    // Lens and the light immediately after a Lens never carry LIGHT_JOIN.
+    assert rt_lights_test_bits(v, 3u64) == 4u32
+    assert rt_lights_test_bits(v, 4u64) == marrow.LIGHT_EVEN_FADE
+}
+
+test "rt_lights_queue_batch and drop_slot isolate LIGHT_JOIN across mod boundaries" {
+    let b: HostBridge = HostBridge.new()
+    let seg: marrow.Light = marrow.Light.beam([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.1f32, [1.0f32; 3])
+    seg.flags = marrow.LIGHT_NATURAL | marrow.LIGHT_JOIN
+    let req1: [u8; 112] = [0u8; 112]
+    let req2: [u8; 220] = [0u8; 220]
+    assert marrow.encode_light_batch_into([seg], mut req1) == 112u64
+    assert marrow.encode_light_batch_into([seg, seg], mut req2) == 220u64
+
+    // Mod 1 first batch: [0] stripped (start of frame), [1] stays joined.
+    assert rt_lights_queue_batch(mut b, 1u32, req2)
+    // Mod 1 second consecutive batch (e.g. 16-light chunk split): [2] stays joined to [1].
+    assert rt_lights_queue_batch(mut b, 1u32, req1)
+    // Mod 2 batch: [3] stripped (different owner), [4] stays joined to [3].
+    assert rt_lights_queue_batch(mut b, 2u32, req2)
+    // Mod 1 again after Mod 2: [5] stripped (must not join Mod 2, nor splice to [2] if Mod 2 drops).
+    assert rt_lights_queue_batch(mut b, 1u32, req1)
+    // Direct unowned push after Mod 1: stripped at pack time by rt_lights_pack_owned.
+    marrow.queue_lights(mut b.sim.light_draws, [seg])
+    // Unowned batch via rt_lights_queue_batch: never joins previous entry.
+    assert rt_lights_queue_batch(mut b, 0xFFFF_FFFFu32, req1)
+    // Mod 3 after unowned: stripped.
+    assert rt_lights_queue_batch(mut b, 3u32, req1)
+
+    let out: Vec<u8> = Vec.new<u8>()
+    rt_lights_pack_owned(b.sim.light_draws.view_of(), b.light_draw_owners.view_of(), [0.0, 0.0, 0.0], mut out)
+    assert out.len() == 9u64 * LIGHT_PACKED_BYTES
+    let v: [u8] = out
+    let want_join: [bool; 9] = [false, true, true, false, true, false, false, false, false]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let has_join: bool = (rt_lights_test_bits(v, i) & marrow.LIGHT_JOIN) != 0u32
+        assert has_join == want_join[i]
+        assert (rt_lights_test_bits(v, i) & marrow.LIGHT_NATURAL) == marrow.LIGHT_NATURAL
+        i += 1u64
+    }
+
+    // Even if a caller forced LIGHT_JOIN back onto index 5 (Mod 1 after Mod 2), dropping Mod 2 clears it.
+    let forced: marrow.Light = b.sim.light_draws[5u64]
+    forced.flags = forced.flags | marrow.LIGHT_JOIN
+    b.sim.light_draws[5u64] = forced
+    assert rt_lights_drop_slot(mut b, 2u32) == 2u32
+    assert b.sim.light_draws.len() == 7u64
+    assert (b.sim.light_draws[3u64].flags & marrow.LIGHT_JOIN) == 0u32
+    assert (b.sim.light_draws[1u64].flags & marrow.LIGHT_JOIN) != 0u32
+    assert (b.sim.light_draws[2u64].flags & marrow.LIGHT_JOIN) != 0u32
+}
+
+test "QUERY_LIGHTS strips LIGHT_JOIN across mod owners through rt_lights_take" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        test_init_offheap_frame(f_addr, 0u64, cmd_addr, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let seg: marrow.Light = marrow.Light.tapered(
+            marrow.Light.beam([0.0, 0.0, 0.0], [2.0, 0.0, 0.0], 0.2f32, [1.0f32; 3]),
+            0.0f32,
+        )
+        seg.flags = seg.flags | marrow.LIGHT_NATURAL | marrow.LIGHT_JOIN
+        let req2: [u8; 220] = [0u8; 220]
+        assert marrow.encode_light_batch_into([seg, seg], mut req2) == 220u64
+
+        let bh: u64 = bridge_handle()
+        let b: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_lights_queue_batch(mut b, 0u32, req2)
+        assert rt_lights_queue_batch(mut b, 1u32, req2)
+        rt_slot_put<HostBridge>(bh, move b)
+
+        let _w: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+        let want_bytes: u64 = 4u64 * LIGHT_PACKED_BYTES
+        let buf_addr: u64 = RtC.mrt_alloc_zero(want_bytes)
+        defer RtC.mrt_free(buf_addr)
+        assert rt_query(QUERY_LIGHTS, 0u64, buf_addr, want_bytes) == want_bytes.to_i64()
+        let raw: Vec<u8> = Vec.filled<u8>(want_bytes, 0u8)
+        sys.SysC.msys_mem_copy(buf_addr, mut raw.view_of_mut())
+        let rv: [u8] = raw
+        assert (rt_lights_test_bits(rv, 0u64) & marrow.LIGHT_JOIN) == 0u32
+        assert (rt_lights_test_bits(rv, 1u64) & marrow.LIGHT_JOIN) != 0u32
+        assert (rt_lights_test_bits(rv, 2u64) & marrow.LIGHT_JOIN) == 0u32
+        assert (rt_lights_test_bits(rv, 3u64) & marrow.LIGHT_JOIN) != 0u32
+        assert ((rt_lights_test_bits(rv, 3u64) & marrow.LIGHT_TAPER_MASK) >> marrow.LIGHT_TAPER_SHIFT) == 255u32
+    }
+}
