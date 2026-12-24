@@ -107,6 +107,34 @@ test "registry_pack_install_reuse_update_and_gc" {
         assert pack_mod_layers(mod_a, files_dir) is .Err
         fs_remove_quiet(evil_path)
 
+        // 3b. Nested package.blood cannot declare allow_ffi, ffi:, or non-empty/missing caps.
+        let nested_out: str = pjoin_os(root, "nested-out")
+        let nested_dir: str = pjoin_os(mod_a, "codec")
+        let nested_pkg: str = pjoin_os(nested_dir, "package.blood")
+        assert fs_write_text(nested_pkg, "Package {\n    name: \"alpha_codec\"\n    caps: []\n    deps: [Dep { name: \"sys\", allow_ffi: true, caps: [] }]\n}\n")
+        match pack_mod_layers(mod_a, nested_out) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("allow_ffi"),
+        }
+        assert fs_write_text(nested_pkg, "Package {\n    name: \"alpha_codec\"\n    caps: []\n    ffi: Ffi { symbols: [] }\n}\n")
+        match pack_mod_layers(mod_a, nested_out) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("cannot declare ffi"),
+        }
+        assert fs_write_text(nested_pkg, "Package {\n    name: \"alpha_codec\"\n    caps: [.Fs]\n}\n")
+        match pack_mod_layers(mod_a, nested_out) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("caps: []"),
+        }
+        assert fs_write_text(nested_pkg, "Package {\n    name: \"alpha_codec\"\n}\n")
+        match pack_mod_layers(mod_a, nested_out) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("caps: []"),
+        }
+        assert fs_write_text(nested_pkg, "Package {\n    name: \"alpha_codec\"\n    // allow_ffi: true and ffi: Ffi {} in comments are ignored\n    caps: []\n    test_caps: [.Fs]\n}\n")
+        assert pack_mod_layers(mod_a, nested_out) is .Ok
+        fs_remove_tree_quiet(nested_dir)
+
         // 4. Pack beta 0.1.0 (code only)
         assert fs_write_text(pjoin_os(mod_b, "marrow.blood"), "Mod {\n    id: \"beta\"\n    name: \"Beta\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
         let b1: Vec<PackedLayer> = match pack_mod_layers(mod_b, files_dir) {

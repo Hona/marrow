@@ -1498,19 +1498,83 @@ priv fn is_pack_asset_file(rel: str) -> bool {
     rel.starts_with("assets/") || rel.starts_with("data/")
 }
 
-priv fn package_blood_has_ffi(src: str) -> bool {
-    let compact: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
-    let raw: [u8] = src
-    let i: u64 = 0u64
-    while i < raw.len() {
-        let b: u8 = raw[i]
-        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
-            compact.push_byte(b)
-        }
-        i += 1u64
+/// Checks a mod `package.blood` for disallowed FFI (`allow_ffi`, `ffi:`) and
+/// enforces `caps: []` (ignoring `//` comments, string literals, and `test_caps`).
+priv fn package_blood_policy_error(src: str) -> Option<str> {
+    let n: u64 = src.len()
+    let pos: u64 = 0u64
+    if n >= 3u64 && src.byte(0u64) == 0xEFu8 && src.byte(1u64) == 0xBBu8 && src.byte(2u64) == 0xBFu8 {
+        pos = 3u64
     }
-    let s: str = bytes_to_str_lossy(compact)
-    s.contains("allow_ffi:true")
+    let depth: u32 = 0u32
+    let saw_root_caps: bool = false
+    let caps_bad: bool = false
+    while pos < n {
+        pkg_skip_trivia(src, mut pos)
+        if pos >= n { break }
+        let c: u8 = src.byte(pos)
+        if c == '"' {
+            let _ = pkg_read_str(src, mut pos)
+        } else if c == '{' {
+            depth += 1u32
+            pos += 1u64
+        } else if c == '}' {
+            if depth > 0u32 { depth -= 1u32 }
+            pos += 1u64
+        } else {
+            let ident: str = pkg_read_ident(src, mut pos)
+            if ident.len() == 0u64 {
+                pos += 1u64
+                continue
+            }
+            pkg_skip_trivia(src, mut pos)
+            if pos < n && src.byte(pos) == ':' {
+                pos += 1u64
+                pkg_skip_trivia(src, mut pos)
+                if ident == "ffi" {
+                    return .Some("mods cannot declare ffi")
+                }
+                if ident == "allow_ffi" {
+                    let val: str = pkg_read_ident(src, mut pos)
+                    if val != "false" {
+                        return .Some("mods cannot declare allow_ffi: true")
+                    }
+                    let check: u64 = pos
+                    while check < n && (src.byte(check) == ' ' || src.byte(check) == '\t') {
+                        check += 1u64
+                    }
+                    if check < n {
+                        let nc: u8 = src.byte(check)
+                        let is_comment: bool = nc == '/' && check + 1u64 < n && src.byte(check + 1u64) == '/'
+                        let is_next_field: bool = (nc >= 'a' && nc <= 'z') || (nc >= 'A' && nc <= 'Z') || nc == '_'
+                        let is_end: bool = nc == ',' || nc == '}' || nc == '\r' || nc == '\n' || is_comment || is_next_field
+                        if !is_end {
+                            return .Some("mods cannot declare allow_ffi: true")
+                        }
+                    }
+                } else if ident == "caps" {
+                    if pos >= n || src.byte(pos) != '[' {
+                        caps_bad = true
+                    } else {
+                        pos += 1u64
+                        pkg_skip_trivia(src, mut pos)
+                        if pos >= n || src.byte(pos) != ']' {
+                            caps_bad = true
+                        } else {
+                            pos += 1u64
+                            if depth == 1u32 {
+                                saw_root_caps = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if caps_bad || !saw_root_caps {
+        return .Some("mods must declare caps: []")
+    }
+    .None
 }
 
 priv fn write_zip_layer(mod_dir: str, rels: [str]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
@@ -1550,15 +1614,6 @@ pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, s
     if !is_safe_registry_id(man.id) {
         return .Err("mod id '${man.id}' must match [a-z][a-z0-9-]{1,62}")
     }
-    let pkg_path: str = pjoin(mod_dir, "package.blood")
-    if fs_exists(pkg_path) {
-        if fs_read_text(pkg_path) is .Some(pkg_src) {
-            if package_blood_has_ffi(pkg_src) {
-                return .Err("refusing '${pkg_path}': mods cannot declare allow_ffi: true")
-            }
-        }
-    }
-
     let all: Vec<str> = Vec.new<str>()
     collect_files_rec(mod_dir, "", mut all)
     all.sort()
@@ -1578,6 +1633,15 @@ pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, s
         if is_pack_asset_file(rel) {
             asset_files.push(move rel)
         } else if is_pack_code_file(rel) {
+            if prim.ascii_to_lower(pbase(rel)) == "package.blood" {
+                let pkg_path: str = pjoin(mod_dir, rel)
+                let .Some(pkg_src) = fs_read_text(pkg_path) else {
+                    return .Err("could not read '${pkg_path}'")
+                }
+                if package_blood_policy_error(pkg_src) is .Some(reason) {
+                    return .Err("refusing '${pkg_path}': ${reason}")
+                }
+            }
             code_files.push(move rel)
         }
         i += 1u64

@@ -4328,16 +4328,40 @@ priv fn fuse_cex_scan_mod_dir(
     }
     let files: Vec<str> = Vec.new<str>()
     collect_files_rec(mod_dir, "", mut files)
+    // Skip subdirectories that define their own `package.blood`; they are separate
+    // workspace members and are not direct deps of the generated content exporter.
+    let inner_pkg_prefixes: Vec<str> = Vec.new<str>()
+    let pi: u64 = 0u64
+    while pi < files.len() {
+        let prel: str = doc_normalize_path(files[pi])
+        if prel != "package.blood" && prel.ends_with("/package.blood") {
+            let pdir: str = pparent(prel)
+            if pdir.len() > 0u64 {
+                inner_pkg_prefixes.push("${pdir}/")
+            }
+        }
+        pi += 1u64
+    }
     let best: Option<FuseContentBuilderHit> = .None
     let best_rank: u8 = 255u8
     let i: u64 = 0u64
     while i < files.len() {
         let rel: str = doc_normalize_path(files[i])
         let base: str = pbase(rel)
+        let in_inner_pkg: bool = false
+        let ii: u64 = 0u64
+        while ii < inner_pkg_prefixes.len() {
+            if rel.starts_with(inner_pkg_prefixes[ii]) {
+                in_inner_pkg = true
+                break
+            }
+            ii += 1u64
+        }
         let skip: bool = !rel.ends_with(".blood")
             || rel == "package.blood"
             || rel == "marrow.blood"
             || base == "package.blood"
+            || in_inner_pkg
             || rel.starts_with("build/")
             || rel.starts_with("target/")
             || is_sdk_test_file(rel)
@@ -8106,10 +8130,26 @@ test "cli_fuse_content_clot_scanner_and_upstream_precedence" {
             pjoin(foo_sub, "pack_builder.blood"),
             "namespace foo.sub\npub fn build_foo_companion_clot() -> Vec<u8> { Vec.new<u8>() }\n",
         )
+        // Nested package directories (with their own package.blood) are skipped even when
+        // they define a higher-ranked builder function.
+        let foo_inner: str = pjoin(foo_dir, "helper")
+        assert fs_write_text(
+            pjoin(foo_inner, "package.blood"),
+            "Package { name: \"foo_helper\" caps: [] }\n",
+        )
+        assert fs_write_text(
+            pjoin(foo_inner, "builder.blood"),
+            "namespace foo_helper\npub fn build_foo_mcnt_clot() -> Vec<u8> { Vec.new<u8>() }\n",
+        )
+        assert fs_write_text(
+            pjoin(pjoin(foo_inner, "deep"), "builder.blood"),
+            "namespace foo_helper.deep\npub fn build_foo_mcnt_clot() -> Vec<u8> { Vec.new<u8>() }\n",
+        )
         match fuse_cex_scan_mod_dir(foo_dir, "foo", "foo") {
             .Some(h) => assert h.fn_name == "build_foo_companion_clot" && h.file_ns == "foo.sub" && h.rank == 2u8,
             .None => assert false,
         }
+        fs_remove_tree_quiet(foo_inner)
 
         // Exporter codegen emits expected package and call sites.
         let specs: Vec<FuseContentBuilderSpec> = [

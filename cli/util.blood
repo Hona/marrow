@@ -701,7 +701,7 @@ priv fn stage_rewrite_unloaded_entry(
     if !val_n.contains("/") {
         return pjoin(member_rel, val_n)
     }
-    if src_mod_dir.len() > 0u64 && fs_exists(pjoin(src_mod_dir, val_n)) {
+    if src_mod_dir.len() > 0u64 && is_confined_rel_file_path(val_n) && fs_exists(pjoin(src_mod_dir, val_n)) {
         return pjoin(member_rel, val_n)
     }
     if src_member_rel.len() > 0u64 {
@@ -838,6 +838,13 @@ pub struct StagedWorkspace {
     pub mods: Vec<StagedModInfo>
 }
 
+priv struct StageInnerPkg {
+    /// Package directory relative to the mod root (POSIX separators).
+    pub rel: str
+    /// Bare workspace dependency names declared by the inner `package.blood`.
+    pub deps: Vec<str>
+}
+
 priv struct StageModParsed {
     /// Source mod directory path.
     pub dir: str
@@ -849,12 +856,84 @@ priv struct StageModParsed {
     pub pkg_name: str
     /// Original workspace-relative member path when inside `sdk_root` (or `""`).
     pub src_member_rel: str
-    /// Packages inside the mod directory that it depends on by path, relative to it.
-    pub inner: Vec<str>
+    /// Packages inside the mod directory that it depends on by path.
+    pub inner: Vec<StageInnerPkg>
 }
 
-/// Resolves `path` against directory `at`, both relative to a mod, or returns `""` when it leaves the mod.
+priv fn is_reserved_stage_pkg_name(name: str) -> bool {
+    let lo: str = prim.ascii_to_lower(name)
+    lo == "marrow"
+        || lo == "wire"
+        || lo == "prim"
+        || lo == "abi_vtable"
+        || lo == "fused_pack"
+        || lo == FUSE_CONTENT_EXPORTER_PKG
+}
+
+priv fn stage_is_abs_or_drive_path(path: str) -> bool {
+    if path.len() == 0u64 {
+        return false
+    }
+    let c0: u8 = path.byte(0u64)
+    if c0 == '/' || c0 == '\\' {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < path.len() {
+        let c: u8 = path.byte(i)
+        if c == ':' || c < 0x20u8 || c == 0x7Fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn stage_is_excluded_inner_rel(rel: str) -> bool {
+    let lo: str = prim.ascii_to_lower(rel)
+    if lo == "build" || lo.starts_with("build/") || lo == "target" || lo.starts_with("target/") {
+        return true
+    }
+    for seg in rel.split("/") {
+        if seg.len() > 0u64 && seg.byte(0u64) == '.' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stage_inner_has_rel(inner: Vec<StageInnerPkg>, rel: str) -> bool {
+    let i: u64 = 0u64
+    while i < inner.len() {
+        if inner[i].rel == rel {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn stage_inner_rel_matches(inner_rels: Vec<str>, rel: str) -> bool {
+    let i: u64 = 0u64
+    while i < inner_rels.len() {
+        if is_win() {
+            if prim.ascii_to_lower(inner_rels[i]) == prim.ascii_to_lower(rel) {
+                return true
+            }
+        } else if inner_rels[i] == rel {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Resolves `path` against directory `at`, both relative to a mod, or returns `""`
+/// when `path` is absolute, UNC, drive-prefixed, or leaves the mod.
 priv fn stage_resolve_inner(at: str, path: str) -> str {
+    if path.len() == 0u64 || stage_is_abs_or_drive_path(path) {
+        return ""
+    }
     let parts: Vec<str> = Vec.new<str>()
     for seg in "${at}/${doc_normalize_path(path)}".split("/") {
         if seg == ".." {
@@ -869,36 +948,170 @@ priv fn stage_resolve_inner(at: str, path: str) -> str {
     std.text.join(parts, "/")
 }
 
-/// Collects the packages under `mdir` that `pkg` depends on by path, and the names they need.
+/// Verifies every segment of `rel` under `mdir` and its `package.blood` are non-symlink
+/// regular entries that resolve canonically inside `abs_mdir`.
+priv fn stage_check_inner_pkg_file(
+    mdir: str,
+    abs_mdir: str,
+    rel: str,
+    owner_pkg: str,
+    raw_path: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let cur: str = mdir.clone()
+    let expected: str = abs_mdir.clone()
+    for seg in rel.split("/") {
+        cur = pjoin(cur, seg)
+        expected = pjoin(expected, seg)
+        match parity_lstat_res(cur) {
+            .Err(kind) => {
+                if kind == std.sys.IoKind.NotFound {
+                    return .Err("${owner_pkg}: path dependency '${raw_path}' has no package.blood")
+                }
+                return .Err("${owner_pkg}: cannot inspect path dependency '${raw_path}' at '${cur}'")
+            },
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    return .Err("${owner_pkg}: refusing symlinked path dependency '${raw_path}' ('${cur}')")
+                }
+                if st.kind != std.sys.FileKind.Dir {
+                    return .Err("${owner_pkg}: path dependency '${raw_path}' is not a directory ('${cur}')")
+                }
+                let resolved: str = parity_resolve_clean_path(cur)
+                if !parity_paths_equal(resolved, expected) {
+                    return .Err("${owner_pkg}: refusing redirected path dependency '${raw_path}' ('${cur}')")
+                }
+            },
+        }
+    }
+    let file: str = pjoin(cur, "package.blood")
+    let expected_file: str = pjoin(expected, "package.blood")
+    match parity_lstat_res(file) {
+        .Err(kind) => {
+            if kind == std.sys.IoKind.NotFound {
+                return .Err("${owner_pkg}: path dependency '${raw_path}' has no package.blood")
+            }
+            return .Err("${owner_pkg}: cannot inspect '${file}' for path dependency '${raw_path}'")
+        },
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                return .Err("${owner_pkg}: refusing symlinked package.blood in path dependency '${raw_path}' ('${file}')")
+            }
+            if st.kind != std.sys.FileKind.File {
+                return .Err("${owner_pkg}: path dependency '${raw_path}' package.blood is not a regular file ('${file}')")
+            }
+            let resolved_file: str = parity_resolve_clean_path(file)
+            if !parity_paths_equal(resolved_file, expected_file) {
+                return .Err("${owner_pkg}: refusing redirected package.blood in path dependency '${raw_path}' ('${file}')")
+            }
+        },
+    }
+    .Ok(move file)
+}
+
+/// Collects and validates packages under `mdir` referenced via `path_deps`.
 priv fn stage_collect_inner_pkgs(
     mdir: str,
+    abs_mdir: str,
     at: str,
-    pkg: ParsedPkg,
-    mut inner: Vec<str>,
-    mut deps: Vec<str>,
+    path_deps: Vec<str>,
+    mut inner: Vec<StageInnerPkg>,
+    mut staged_names: Map<str, bool>,
+    mut staged_names_lower: Map<str, str>,
+    mut inner_names_lower: Map<str, str>,
 ) -> Result<(), str> needs { std.sys.Fs } {
-    for path in pkg.path_deps {
+    let owner_pkg: str = pjoin(pjoin(mdir, at), "package.blood")
+    for path in path_deps {
+        if stage_is_abs_or_drive_path(path) {
+            return .Err("${owner_pkg}: path dependency '${path}' must be a relative path (absolute, UNC, drive-prefixed, and control-character paths are not allowed)")
+        }
         let rel: str = stage_resolve_inner(at, path)
-        if str_vec_contains(inner, rel) {
+        // A package beside the mod (or resolving back to the mod root) is not an inner member.
+        if rel.len() == 0u64 {
             continue
         }
-        // A package beside the mod is staged only when the caller lists it, so leave it to `blood`.
         if !is_confined_rel_file_path(rel) {
+            return .Err("${owner_pkg}: path dependency '${path}' is not a safe relative path")
+        }
+        if stage_is_excluded_inner_rel(rel) {
+            return .Err("${owner_pkg}: path dependency '${path}' points inside an excluded directory ('${rel}'); dot-prefixed, build/, and target/ directories are not staged")
+        }
+        if stage_inner_has_rel(inner, rel) {
             continue
         }
-        let file: str = pjoin(pjoin(mdir, rel), "package.blood")
+        let file: str = match stage_check_inner_pkg_file(mdir, abs_mdir, rel, owner_pkg, path) {
+            .Ok(f) => move f,
+            .Err(e) => return .Err(move e),
+        }
         let .Some(src) = fs_read_text(file) else {
-            return .Err("${pjoin(pjoin(mdir, at), "package.blood")}: path dependency '${path}' has no package.blood")
+            return .Err("${owner_pkg}: path dependency '${path}' has no package.blood")
         }
         let parsed: ParsedPkg = parse_package_blood(src)
-        for dep in parsed.deps {
-            deps.push(dep.clone())
+        if parsed.name.trim().len() == 0u64 {
+            return .Err("${file}: inner package must declare a non-empty name")
         }
-        inner.push(rel.clone())
-        match stage_collect_inner_pkgs(mdir, rel, parsed, mut inner, mut deps) {
+        if package_blood_policy_error(src) is .Some(reason) {
+            return .Err("refusing '${file}': ${reason}")
+        }
+        let inner_unloaded: Vec<str> = fuse_cex_parse_unloaded(src)
+        for u in inner_unloaded {
+            if u.len() > 0u64 && !is_confined_rel_file_path(u) {
+                return .Err("${file}: unsupported unloaded path '${u}' (must be a relative path inside the package)")
+            }
+        }
+        let name_lo: str = prim.ascii_to_lower(parsed.name)
+        if is_reserved_stage_pkg_name(name_lo) {
+            return .Err("${file}: inner package name '${parsed.name}' collides with a reserved Marrow package")
+        }
+        if is_sdk_dep_name(parsed.name) || is_sdk_dep_name(name_lo) {
+            return .Err("${file}: inner package name '${parsed.name}' collides with a Marrow SDK package")
+        }
+        if staged_names.lookup(parsed.name) is .Some(_) {
+            return .Err("${file}: inner package name '${parsed.name}' collides with staged package '${parsed.name}'")
+        }
+        if staged_names_lower.lookup(name_lo) is .Some(existing) {
+            return .Err("${file}: inner package name '${parsed.name}' collides with staged package '${existing}'")
+        }
+        staged_names.insert(parsed.name.clone(), true)
+        staged_names_lower.insert(name_lo.clone(), parsed.name.clone())
+        inner_names_lower.insert(move name_lo, file)
+        let child_paths: Vec<str> = move parsed.path_deps
+        inner.push(StageInnerPkg {
+            rel: rel.clone()
+            deps: move parsed.deps
+        })
+        match stage_collect_inner_pkgs(
+            mdir,
+            abs_mdir,
+            rel,
+            child_paths,
+            mut inner,
+            mut staged_names,
+            mut staged_names_lower,
+            mut inner_names_lower,
+        ) {
             .Ok(()) => {},
             .Err(e) => return .Err(move e),
         }
+    }
+    .Ok(())
+}
+
+priv fn stage_check_declared_deps(
+    pkg_file: str,
+    deps: Vec<str>,
+    staged_names: Map<str, bool>,
+    sdk_root: str,
+) -> Result<(), str> {
+    let i: u64 = 0u64
+    while i < deps.len() {
+        let dep: str = deps[i]
+        if dep.len() > 0u64 && staged_names.lookup(dep) is .None {
+            if is_sdk_dep_name(dep) {
+                return .Err("${pkg_file}: dependency '${dep}' is a Marrow SDK package but is not installed in '${sdk_root}'; run 'marrow sdk install' (or 'marrow sdk install --full') to update your SDK")
+            }
+            return .Err("${pkg_file}: dependency '${dep}' was not found in Marrow SDK '${sdk_root}' (check the package name, or specify an explicit .Path / .Git source)")
+        }
+        i += 1u64
     }
     .Ok(())
 }
@@ -911,6 +1124,7 @@ priv fn stage_copy_package_dir(
     pkg_src_override: str,
     skip_tests: bool,
     pkg_label: str,
+    inner_rels: Vec<str>,
 ) -> Result<(), str> needs { std.sys.Fs } {
     let files: Vec<str> = Vec.new<str>()
     collect_files_rec(src_pkg_dir, "", mut files)
@@ -921,6 +1135,10 @@ priv fn stage_copy_package_dir(
             || frel.starts_with("target/")
             || (skip_tests && is_sdk_test_file(frel))
         if !skip {
+            let src_file: str = pjoin(src_pkg_dir, frel)
+            if bab_fs_is_symlink(src_file) {
+                return .Err("refusing symlinked file '${src_file}' while staging '${pkg_label}'")
+            }
             if frel == "package.blood" {
                 let rewritten: str = if pkg_src_override.len() > 0u64 {
                     if src_member_rel.len() == 0u64 {
@@ -929,7 +1147,7 @@ priv fn stage_copy_package_dir(
                         rewrite_pkg_unloaded_from(pkg_src_override, dst_member_rel, src_member_rel, src_pkg_dir)
                     }
                 } else {
-                    let .Some(txt) = fs_read_text(pjoin(src_pkg_dir, "package.blood")) else {
+                    let .Some(txt) = fs_read_text(src_file) else {
                         return .Err("failed to read package.blood for '${pkg_label}'")
                     }
                     if src_member_rel.len() == 0u64 {
@@ -941,9 +1159,25 @@ priv fn stage_copy_package_dir(
                 if !fs_write_text(pjoin(dst_pkg_dir, "package.blood"), rewritten) {
                     return .Err("failed to write staged package.blood for '${pkg_label}'")
                 }
+            } else if frel.ends_with("/package.blood") && stage_inner_rel_matches(inner_rels, pparent(frel)) {
+                let inner_rel: str = pparent(frel)
+                let .Some(txt) = fs_read_text(src_file) else {
+                    return .Err("failed to read package.blood for '${pkg_label}/${inner_rel}'")
+                }
+                let inner_dst_member: str = pjoin(dst_member_rel, inner_rel)
+                let inner_src_member: str = if src_member_rel.len() == 0u64 {
+                    inner_rel.clone()
+                } else {
+                    pjoin(src_member_rel, inner_rel)
+                }
+                let inner_src_dir: str = pjoin(src_pkg_dir, inner_rel)
+                let rewritten: str = rewrite_pkg_unloaded_from(txt, inner_dst_member, inner_src_member, inner_src_dir)
+                if !fs_write_text(pjoin(dst_pkg_dir, frel), rewritten) {
+                    return .Err("failed to write staged package.blood for '${pkg_label}/${inner_rel}'")
+                }
             } else {
-                let .Some(data) = fs_read_bytes(pjoin(src_pkg_dir, frel)) else {
-                    return .Err("failed to read staged file '${pjoin(src_pkg_dir, frel)}'")
+                let .Some(data) = fs_read_bytes(src_file) else {
+                    return .Err("failed to read staged file '${src_file}'")
                 }
                 if !fs_write_bytes(pjoin(dst_pkg_dir, frel), data.view_of()) {
                     return .Err("failed to stage file '${pjoin(dst_pkg_dir, frel)}'")
@@ -1051,6 +1285,8 @@ priv fn stage_sdk_and_mods_workspace_impl(
 
     let abs_sdk_root: str = resolve_abs_path(sdk_root)
     let staged_names: Map<str, bool> = Map.new<str, bool>()
+    let staged_names_lower: Map<str, str> = Map.new<str, str>()
+    let inner_names_lower: Map<str, str> = Map.new<str, str>()
     let staged_rels: Map<str, bool> = Map.new<str, bool>()
     let seed_deps: Vec<str> = Vec.new<str>()
 
@@ -1073,13 +1309,12 @@ priv fn stage_sdk_and_mods_workspace_impl(
             .None => "",
         }
         staged_names.insert(pkg_name.clone(), true)
+        let pkg_lo: str = prim.ascii_to_lower(pkg_name)
+        if staged_names_lower.lookup(pkg_lo) is .None {
+            staged_names_lower.insert(move pkg_lo, pkg_name.clone())
+        }
         if src_member_rel.len() > 0u64 {
             staged_rels.insert(src_member_rel.clone(), true)
-        }
-        let inner: Vec<str> = Vec.new<str>()
-        match stage_collect_inner_pkgs(mdir, "", parsed, mut inner, mut parsed.deps) {
-            .Ok(()) => {},
-            .Err(e) => return .Err(move e),
         }
         let di: u64 = 0u64
         while di < parsed.deps.len() {
@@ -1092,13 +1327,15 @@ priv fn stage_sdk_and_mods_workspace_impl(
             parsed: move parsed
             pkg_name: move pkg_name
             src_member_rel: move src_member_rel
-            inner: move inner
+            inner: Vec.new<StageInnerPkg>()
         })
         pmi += 1u64
     }
 
-    let members: Vec<str> = Vec.new<str>()
+    // Register all core SDK package names before validating inner path deps so
+    // inner packages cannot collide with any outer mod or core SDK package.
     let sdk_rels: Vec<str> = sdk_stage_rel_dirs()
+    let sdk_pkg_srcs: Vec<str> = Vec.with_capacity<str>(sdk_rels.len())
     let si: u64 = 0u64
     while si < sdk_rels.len() {
         let rel: str = doc_normalize_path(sdk_rels[si])
@@ -1109,6 +1346,10 @@ priv fn stage_sdk_and_mods_workspace_impl(
         let sdk_parsed: ParsedPkg = parse_package_blood(sdk_pkg_src)
         if sdk_parsed.name.len() > 0u64 {
             staged_names.insert(sdk_parsed.name.clone(), true)
+            let sdk_lo: str = prim.ascii_to_lower(sdk_parsed.name)
+            if staged_names_lower.lookup(sdk_lo) is .None {
+                staged_names_lower.insert(move sdk_lo, sdk_parsed.name.clone())
+            }
         }
         staged_rels.insert(rel.clone(), true)
         let sdi: u64 = 0u64
@@ -1116,14 +1357,62 @@ priv fn stage_sdk_and_mods_workspace_impl(
             seed_deps.push(sdk_parsed.deps[sdi].clone())
             sdi += 1u64
         }
+        sdk_pkg_srcs.push(move sdk_pkg_src)
+        si += 1u64
+    }
+
+    let imi: u64 = 0u64
+    while imi < parsed_mods.len() {
+        if parsed_mods[imi].parsed.path_deps.len() > 0u64 {
+            let mdir: str = parsed_mods[imi].dir.clone()
+            let src_mrel: str = parsed_mods[imi].src_member_rel.clone()
+            let root_paths: Vec<str> = parsed_mods[imi].parsed.path_deps.clone()
+            let abs_mdir: str = parity_resolve_clean_path(mdir)
+            let inner: Vec<StageInnerPkg> = Vec.new<StageInnerPkg>()
+            match stage_collect_inner_pkgs(
+                mdir,
+                abs_mdir,
+                "",
+                root_paths,
+                mut inner,
+                mut staged_names,
+                mut staged_names_lower,
+                mut inner_names_lower,
+            ) {
+                .Ok(()) => {},
+                .Err(e) => return .Err(move e),
+            }
+            let ii: u64 = 0u64
+            while ii < inner.len() {
+                if src_mrel.len() > 0u64 {
+                    staged_rels.insert(pjoin(src_mrel, inner[ii].rel), true)
+                }
+                let idi: u64 = 0u64
+                while idi < inner[ii].deps.len() {
+                    seed_deps.push(inner[ii].deps[idi].clone())
+                    idi += 1u64
+                }
+                ii += 1u64
+            }
+            parsed_mods[imi].inner = move inner
+        }
+        imi += 1u64
+    }
+
+    let members: Vec<str> = Vec.new<str>()
+    let no_inner: Vec<str> = Vec.new<str>()
+    let csi: u64 = 0u64
+    while csi < sdk_rels.len() {
+        let rel: str = doc_normalize_path(sdk_rels[csi])
+        let src_pkg_dir: str = pjoin(sdk_root, rel)
         let dst_member: str = pjoin("sdk", rel)
         let dst_pkg_dir: str = pjoin(stage_dir, dst_member)
-        match stage_copy_package_dir(src_pkg_dir, dst_pkg_dir, dst_member, rel, sdk_pkg_src, true, rel) {
+        match stage_copy_package_dir(src_pkg_dir, dst_pkg_dir, dst_member, rel, sdk_pkg_srcs[csi], true, rel, no_inner) {
             .Ok { .. } => (),
             .Err { error } => return .Err(move error),
         }
         members.push(move dst_member)
-        si += 1u64
+        csi += 1u64
     }
 
     let needs_bfs: bool = false
@@ -1141,9 +1430,21 @@ priv fn stage_sdk_and_mods_workspace_impl(
         while ei < extra_rels.len() {
             let erel: str = extra_rels[ei]
             let src_pkg_dir: str = pjoin(sdk_root, erel)
+            let extra_pkg_src: str = ""
+            if inner_names_lower.len() > 0u64 {
+                if fs_read_text(pjoin(src_pkg_dir, "package.blood")) is .Some(epsrc) {
+                    let ep: ParsedPkg = parse_package_blood(epsrc)
+                    if ep.name.len() > 0u64 {
+                        if inner_names_lower.lookup(prim.ascii_to_lower(ep.name)) is .Some(inner_file) {
+                            return .Err("${inner_file}: inner package name collides with staged package '${ep.name}'")
+                        }
+                    }
+                    extra_pkg_src = move epsrc
+                }
+            }
             let dst_member: str = pjoin("sdk", erel)
             let dst_pkg_dir: str = pjoin(stage_dir, dst_member)
-            match stage_copy_package_dir(src_pkg_dir, dst_pkg_dir, dst_member, erel, "", true, erel) {
+            match stage_copy_package_dir(src_pkg_dir, dst_pkg_dir, dst_member, erel, extra_pkg_src, true, erel, no_inner) {
                 .Ok { .. } => (),
                 .Err { error } => return .Err(move error),
             }
@@ -1155,17 +1456,18 @@ priv fn stage_sdk_and_mods_workspace_impl(
     let vmi: u64 = 0u64
     while vmi < parsed_mods.len() {
         let pm: StageModParsed = parsed_mods[vmi]
-        let vdi: u64 = 0u64
-        while vdi < pm.parsed.deps.len() {
-            let dep: str = pm.parsed.deps[vdi]
-            if dep.len() > 0u64 && staged_names.lookup(dep) is .None {
-                let pkg_file: str = pjoin(pm.dir, "package.blood")
-                if is_sdk_dep_name(dep) {
-                    return .Err("${pkg_file}: dependency '${dep}' is a Marrow SDK package but is not installed in '${sdk_root}'; run 'marrow sdk install' (or 'marrow sdk install --full') to update your SDK")
-                }
-                return .Err("${pkg_file}: dependency '${dep}' was not found in Marrow SDK '${sdk_root}' (check the package name, or specify an explicit .Path / .Git source)")
+        match stage_check_declared_deps(pjoin(pm.dir, "package.blood"), pm.parsed.deps, staged_names, sdk_root) {
+            .Ok(()) => (),
+            .Err(e) => return .Err(move e),
+        }
+        let vii: u64 = 0u64
+        while vii < pm.inner.len() {
+            let inner_pkg_file: str = pjoin(pjoin(pm.dir, pm.inner[vii].rel), "package.blood")
+            match stage_check_declared_deps(inner_pkg_file, pm.inner[vii].deps, staged_names, sdk_root) {
+                .Ok(()) => (),
+                .Err(e) => return .Err(move e),
             }
-            vdi += 1u64
+            vii += 1u64
         }
         vmi += 1u64
     }
@@ -1183,12 +1485,18 @@ priv fn stage_sdk_and_mods_workspace_impl(
         used_slugs.push(slug.clone())
         let member_rel: str = pjoin("mods", slug)
         let dst_mod_dir: str = pjoin(stage_dir, member_rel)
-        match stage_copy_package_dir(pm.dir, dst_mod_dir, member_rel, pm.src_member_rel, pm.pkg_src, skip_mod_tests, pm.pkg_name) {
+        let inner_rels: Vec<str> = Vec.with_capacity<str>(pm.inner.len())
+        let iri: u64 = 0u64
+        while iri < pm.inner.len() {
+            inner_rels.push(pm.inner[iri].rel.clone())
+            iri += 1u64
+        }
+        match stage_copy_package_dir(pm.dir, dst_mod_dir, member_rel, pm.src_member_rel, pm.pkg_src, skip_mod_tests, pm.pkg_name, inner_rels) {
             .Ok { .. } => (),
             .Err { error } => return .Err(move error),
         }
         members.push(member_rel.clone())
-        for rel in pm.inner {
+        for rel in inner_rels {
             members.push(pjoin(member_rel, rel))
         }
         staged_mods.push(StagedModInfo {
@@ -2540,6 +2848,333 @@ test "util_sdk_dep_names_and_missing_dep_diagnostics" {
         match stage_sdk_and_mods_workspace(pjoin(base, "stage_gone"), sdk, [mod_d]) {
             .Ok { .. } => assert false,
             .Err { error } => assert error.contains("path dependency 'gone' has no package.blood"),
+        }
+    }
+}
+
+test "util_stage_inner_path_deps_safety" {
+    // 1. pkg_source_path skips // comments and ignores non-.Path variants.
+    assert pkg_source_path(".Git { // not .Path\n url: \"https://example.com/r.git\" }") == ""
+    assert pkg_source_path("// .Path(\"fake\")\n.Git { url: \"https://example.com/r.git\" }") == ""
+    assert pkg_source_path(".Path { // \"wrong\"\n path: // \"also\"\n \"codec\" }") == "codec"
+    assert pkg_source_path(".Path( // \"wrong\"\n \"tuple_codec\" )") == "tuple_codec"
+    assert pkg_source_path(".PathOther { path: \"nope\" }") == ""
+    let commented_pkg: str = "Package {\n    name: \"cm\"\n    caps: []\n    deps: [\n        Dep { name: \"b\", source: .Blood // .Path(\"fake\")\n        },\n        Dep { name: \"g\", source: .Git {\n            // .Path { path: \"fake\" }\n            url: \"https://example.com/r.git\"\n        } },\n        Dep { name: \"c\", source: .Path {\n            // path: \"wrong\"\n            path: \"real_codec\"\n        }, caps: [] },\n    ]\n}\n"
+    let parsed_cm: ParsedPkg = parse_package_blood(commented_pkg)
+    assert parsed_cm.path_deps == ["real_codec"]
+
+    // 2. stage_resolve_inner rejects absolute, UNC, and drive-prefixed paths before normalizing.
+    assert stage_resolve_inner("", "/opt/pkg") == ""
+    assert stage_resolve_inner("codec", "/opt/pkg") == ""
+    assert stage_resolve_inner("", "//server/share") == ""
+    assert stage_resolve_inner("", "\\foo") == ""
+    assert stage_resolve_inner("", "\\\\server\\share") == ""
+    assert stage_resolve_inner("", "C:/../foo") == ""
+    assert stage_resolve_inner("codec", "C:foo") == ""
+    assert stage_resolve_inner("", "a/b:c") == ""
+    assert stage_resolve_inner("", "../outside") == ""
+    assert stage_resolve_inner("codec", "..") == ""
+    assert stage_resolve_inner("", ".") == ""
+    assert stage_resolve_inner("codec", "../bits") == "bits"
+    assert stage_resolve_inner("", "sub/./pkg/") == "sub/pkg"
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-util-inner-safety-tmp")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+
+        let sdk: str = pjoin(base, "sdk")
+        let rels: Vec<str> = sdk_stage_rel_dirs()
+        let ws_members: Vec<str> = Vec.new<str>()
+        let si: u64 = 0u64
+        while si < rels.len() {
+            let pdir: str = pjoin(sdk, rels[si])
+            let pname: str = if rels[si] == "packages/sdk" { "marrow" } else { "core_${si}" }
+            assert fs_write_text(pjoin(pdir, "package.blood"), "Package { name: \"${pname}\" caps: [] deps: [] }\n")
+            assert fs_write_text(pjoin(pdir, "lib.blood"), "namespace ${pname}\n")
+            ws_members.push(rels[si].clone())
+            si += 1u64
+        }
+        // Optional SDK package + non-SDK workspace package for inner-only dep and collision tests.
+        assert fs_write_text(
+            pjoin(sdk, "packages/engine/particle/package.blood"),
+            "Package { name: \"particle\" caps: [] deps: [] }\n",
+        )
+        assert fs_write_text(pjoin(sdk, "packages/engine/particle/lib.blood"), "namespace particle\n")
+        ws_members.push("packages/engine/particle")
+        assert fs_write_text(
+            pjoin(sdk, "packages/extra/helper/package.blood"),
+            "Package { name: \"extra_helper\" caps: [] deps: [] }\n",
+        )
+        assert fs_write_text(pjoin(sdk, "packages/extra/helper/lib.blood"), "namespace extra_helper\n")
+        ws_members.push("packages/extra/helper")
+        assert write_workspace_blood(sdk, ws_members)
+
+        // 3. Cycles (A -> B -> A, plus B -> mod root) and diamonds terminate and deduplicate.
+        let mod_cyc: str = pjoin(base, "mod_cyc")
+        assert fs_write_text(
+            pjoin(mod_cyc, "package.blood"),
+            "Package { name: \"mod_cyc\" caps: [] deps: [Dep { name: \"marrow\", caps: [] }, Dep { name: \"cyc_a\", source: .Path { path: \"a\" }, caps: [] }, Dep { name: \"cyc_b\", source: .Path { path: \"b\" }, caps: [] }] }\n",
+        )
+        assert fs_write_text(
+            pjoin(mod_cyc, "a/package.blood"),
+            "Package { name: \"cyc_a\" caps: [] deps: [Dep { name: \"cyc_b\", source: .Path { path: \"../b\" }, caps: [] }] }\n",
+        )
+        assert fs_write_text(
+            pjoin(mod_cyc, "b/package.blood"),
+            "Package { name: \"cyc_b\" caps: [] deps: [Dep { name: \"cyc_a\", source: .Path { path: \"../a\" }, caps: [] }, Dep { name: \"mod_cyc\", source: .Path { path: \"..\" }, caps: [] }] }\n",
+        )
+        match stage_sdk_and_mods_workspace(pjoin(base, "stage_cyc"), sdk, [mod_cyc]) {
+            .Ok(staged) => {
+                let count_a: u64 = 0u64
+                let count_b: u64 = 0u64
+                for m in staged.members {
+                    if m == "mods/mod_cyc/a" { count_a += 1u64 }
+                    if m == "mods/mod_cyc/b" { count_b += 1u64 }
+                }
+                assert count_a == 1u64
+                assert count_b == 1u64
+            },
+            .Err { .. } => assert false,
+        }
+
+        // 4. Absolute, UNC, and drive-prefixed paths are rejected even when decoy dirs exist inside the mod.
+        let bad_paths: Vec<str> = ["/opt/pkg", "\\\\foo", "\\\\\\\\srv\\\\foo", "C:/../foo", "C:foo"]
+        let bpi: u64 = 0u64
+        while bpi < bad_paths.len() {
+            let mod_abs: str = pjoin(base, "mod_abs_${bpi}")
+            assert fs_write_text(pjoin(mod_abs, "opt/pkg/package.blood"), "Package { name: \"decoy_opt\" caps: [] }\n")
+            assert fs_write_text(pjoin(mod_abs, "foo/package.blood"), "Package { name: \"decoy_foo\" caps: [] }\n")
+            assert fs_write_text(
+                pjoin(mod_abs, "package.blood"),
+                "Package { name: \"mod_abs\" caps: [] deps: [Dep { name: \"x\", source: .Path { path: \"${bad_paths[bpi]}\" }, caps: [] }] }\n",
+            )
+            match stage_sdk_and_mods_workspace(pjoin(base, "stage_abs_${bpi}"), sdk, [mod_abs]) {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.contains("must be a relative path"),
+            }
+            bpi += 1u64
+        }
+
+        // 5. Dot-prefixed, build/, and target/ inner directories are rejected.
+        let excl_paths: Vec<str> = [".hidden", "sub/.hidden", "build", "build/gen", "target", "target/gen"]
+        let epi: u64 = 0u64
+        while epi < excl_paths.len() {
+            let mod_ex: str = pjoin(base, "mod_ex_${epi}")
+            let ep: str = excl_paths[epi]
+            assert fs_write_text(pjoin(pjoin(mod_ex, ep), "package.blood"), "Package { name: \"ex_${epi}\" caps: [] }\n")
+            assert fs_write_text(
+                pjoin(mod_ex, "package.blood"),
+                "Package { name: \"mod_ex\" caps: [] deps: [Dep { name: \"ex_${epi}\", source: .Path { path: \"${ep}\" }, caps: [] }] }\n",
+            )
+            match stage_sdk_and_mods_workspace(pjoin(base, "stage_ex_${epi}"), sdk, [mod_ex]) {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.contains("excluded directory"),
+            }
+            epi += 1u64
+        }
+
+        // 6. Empty, reserved, and SDK package names (including case variants) are rejected.
+        let mod_empty: str = pjoin(base, "mod_empty")
+        assert fs_write_text(
+            pjoin(mod_empty, "package.blood"),
+            "Package { name: \"mod_empty\" caps: [] deps: [Dep { name: \"sub\", source: .Path { path: \"sub\" }, caps: [] }] }\n",
+        )
+        assert fs_write_text(pjoin(mod_empty, "sub/package.blood"), "Package { name: \"\" caps: [] }\n")
+        match stage_sdk_and_mods_workspace(pjoin(base, "stage_empty"), sdk, [mod_empty]) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("non-empty name"),
+        }
+
+        let bad_names: Vec<str> = [
+            "marrow", "wire", "prim", "abi_vtable", "fused_pack", "marrow_content_exporter",
+            "Fused_Pack", "Marrow_Content_Exporter",
+            "particle", "Particle", "kit_studio", "ui", "core_0", "Core_0",
+        ]
+        let bni: u64 = 0u64
+        while bni < bad_names.len() {
+            let bn: str = bad_names[bni]
+            let mod_bn: str = pjoin(base, "mod_bn_${bni}")
+            assert fs_write_text(
+                pjoin(mod_bn, "package.blood"),
+                "Package { name: \"mod_bn\" caps: [] deps: [Dep { name: \"${bn}\", source: .Path { path: \"sub\" }, caps: [] }] }\n",
+            )
+            assert fs_write_text(pjoin(mod_bn, "sub/package.blood"), "Package { name: \"${bn}\" caps: [] }\n")
+            match stage_sdk_and_mods_workspace(pjoin(base, "stage_bn_${bni}"), sdk, [mod_bn]) {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.contains("collides"),
+            }
+            bni += 1u64
+        }
+
+        // 7. Duplicate and case-variant collisions within a mod, across mods, against a later outer mod,
+        //    and against a transitively staged workspace package.
+        let mod_case: str = pjoin(base, "mod_case")
+        assert fs_write_text(
+            pjoin(mod_case, "package.blood"),
+            "Package { name: \"mod_case\" caps: [] deps: [Dep { name: \"codec\", source: .Path { path: \"c1\" }, caps: [] }, Dep { name: \"Codec\", source: .Path { path: \"c2\" }, caps: [] }] }\n",
+        )
+        assert fs_write_text(pjoin(mod_case, "c1/package.blood"), "Package { name: \"codec\" caps: [] }\n")
+        assert fs_write_text(pjoin(mod_case, "c2/package.blood"), "Package { name: \"Codec\" caps: [] }\n")
+        match stage_sdk_and_mods_workspace(pjoin(base, "stage_case"), sdk, [mod_case]) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("collides with staged package 'codec'"),
+        }
+
+        let mod_dup1: str = pjoin(base, "mod_dup1")
+        let mod_dup2: str = pjoin(base, "mod_dup2")
+        assert fs_write_text(pjoin(mod_dup1, "package.blood"), "Package { name: \"mod_dup1\" caps: [] deps: [Dep { name: \"shared\", source: .Path { path: \"s\" }, caps: [] }] }\n")
+        assert fs_write_text(pjoin(mod_dup1, "s/package.blood"), "Package { name: \"shared\" caps: [] }\n")
+        assert fs_write_text(pjoin(mod_dup2, "package.blood"), "Package { name: \"mod_dup2\" caps: [] deps: [Dep { name: \"Shared\", source: .Path { path: \"s\" }, caps: [] }] }\n")
+        assert fs_write_text(pjoin(mod_dup2, "s/package.blood"), "Package { name: \"Shared\" caps: [] }\n")
+        match stage_sdk_and_mods_workspace(pjoin(base, "stage_dup_cross"), sdk, [mod_dup1, mod_dup2]) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("collides with staged package 'shared'"),
+        }
+
+        let mod_first: str = pjoin(base, "mod_first")
+        let mod_second: str = pjoin(base, "mod_second")
+        assert fs_write_text(pjoin(mod_first, "package.blood"), "Package { name: \"mod_first\" caps: [] deps: [Dep { name: \"Mod_Second\", source: .Path { path: \"s\" }, caps: [] }] }\n")
+        assert fs_write_text(pjoin(mod_first, "s/package.blood"), "Package { name: \"Mod_Second\" caps: [] }\n")
+        assert fs_write_text(pjoin(mod_second, "package.blood"), "Package { name: \"mod_second\" caps: [] deps: [] }\n")
+        match stage_sdk_and_mods_workspace(pjoin(base, "stage_dup_outer"), sdk, [mod_first, mod_second]) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("collides with staged package 'mod_second'"),
+        }
+
+        let mod_ws_col: str = pjoin(base, "mod_ws_col")
+        assert fs_write_text(pjoin(mod_ws_col, "package.blood"), "Package { name: \"mod_ws_col\" caps: [] deps: [Dep { name: \"extra_helper\", caps: [] }, Dep { name: \"Extra_Helper\", source: .Path { path: \"s\" }, caps: [] }] }\n")
+        assert fs_write_text(pjoin(mod_ws_col, "s/package.blood"), "Package { name: \"Extra_Helper\" caps: [] }\n")
+        match stage_sdk_and_mods_workspace(pjoin(base, "stage_ws_col"), sdk, [mod_ws_col]) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("collides with staged package 'extra_helper'"),
+        }
+
+        // 8. Nested allow_ffi, ffi:, and non-empty/missing caps are rejected; allow_ffi: false & test_caps pass.
+        let bad_manifests: Vec<str> = [
+            "Package { name: \"sub\" caps: [] deps: [Dep { name: \"marrow\", allow_ffi: true, caps: [] }] }\n",
+            "Package { name: \"sub\" caps: [] deps: [Dep { name: \"marrow\", allow_ffi: // c\n true, caps: [] }] }\n",
+            "Package { name: \"sub\" caps: [] ffi: Ffi { symbols: [] } }\n",
+            "Package { name: \"sub\" caps: [.Fs] }\n",
+            "Package { name: \"sub\" caps: [] deps: [Dep { name: \"marrow\", caps: [.Net] }] }\n",
+            "Package { name: \"sub\" }\n",
+        ]
+        let bmi: u64 = 0u64
+        while bmi < bad_manifests.len() {
+            let mod_pol: str = pjoin(base, "mod_pol_${bmi}")
+            assert fs_write_text(pjoin(mod_pol, "package.blood"), "Package { name: \"mod_pol\" caps: [] deps: [Dep { name: \"sub\", source: .Path { path: \"sub\" }, caps: [] }] }\n")
+            assert fs_write_text(pjoin(mod_pol, "sub/package.blood"), bad_manifests[bmi])
+            assert stage_sdk_and_mods_workspace(pjoin(base, "stage_pol_${bmi}"), sdk, [mod_pol]) is .Err { .. }
+            bmi += 1u64
+        }
+
+        // 9. Inner-only SDK dep is staged, inner unloaded entries are rewritten, and missing inner SDK dep blames the inner package.blood.
+        let mod_inner_sdk: str = pjoin(base, "mod_inner_sdk")
+        assert fs_write_text(
+            pjoin(mod_inner_sdk, "package.blood"),
+            "Package { name: \"mod_inner_sdk\" caps: [] deps: [Dep { name: \"marrow\", caps: [] }, Dep { name: \"fx_codec\", source: .Path { path: \"codec\" }, caps: [] }] }\n",
+        )
+        assert fs_write_text(
+            pjoin(mod_inner_sdk, "codec/package.blood"),
+            "Package {\n    name: \"fx_codec\"\n    // allow_ffi: true in comment\n    caps: []\n    test_caps: [.Fs]\n    unloaded: [\"notes.blood\", \"sub/draft.blood\", \"codec/sub/ws.blood\"]\n    deps: [Dep { name: \"particle\" allow_ffi: false caps: [] }]\n}\n",
+        )
+        assert fs_write_text(pjoin(mod_inner_sdk, "codec/sub/draft.blood"), "// draft\n")
+        let stage_isdk: str = pjoin(base, "stage_inner_sdk")
+        match stage_sdk_and_mods_workspace(stage_isdk, sdk, [mod_inner_sdk]) {
+            .Ok(staged) => {
+                assert str_vec_contains(staged.members, "sdk/packages/engine/particle")
+                assert str_vec_contains(staged.members, "mods/mod_inner_sdk/codec")
+                let rw: str = fs_read_text(pjoin(stage_isdk, "mods/mod_inner_sdk/codec/package.blood")) ?? ""
+                assert rw.contains("unloaded: [\"mods/mod_inner_sdk/codec/notes.blood\", \"mods/mod_inner_sdk/codec/sub/draft.blood\", \"mods/mod_inner_sdk/codec/sub/ws.blood\"]")
+            },
+            .Err { .. } => assert false,
+        }
+
+        let mod_bad_unl: str = pjoin(base, "mod_bad_unl")
+        assert fs_write_text(pjoin(mod_bad_unl, "package.blood"), "Package { name: \"mod_bad_unl\" caps: [] deps: [Dep { name: \"u\", source: .Path { path: \"u\" }, caps: [] }] }\n")
+        assert fs_write_text(pjoin(mod_bad_unl, "u/package.blood"), "Package { name: \"u\" caps: [] unloaded: [\"../escape.blood\"] }\n")
+        match stage_sdk_and_mods_workspace(pjoin(base, "stage_bad_unl"), sdk, [mod_bad_unl]) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("unsupported unloaded path"),
+        }
+
+        let mod_inner_miss: str = pjoin(base, "mod_inner_miss")
+        assert fs_write_text(pjoin(mod_inner_miss, "package.blood"), "Package { name: \"mod_inner_miss\" caps: [] deps: [Dep { name: \"marrow\", caps: [] }, Dep { name: \"miss_codec\", source: .Path { path: \"codec\" }, caps: [] }] }\n")
+        assert fs_write_text(pjoin(mod_inner_miss, "codec/package.blood"), "Package { name: \"miss_codec\" caps: [] deps: [Dep { name: \"kit_studio\", caps: [] }] }\n")
+        match stage_sdk_and_mods_workspace(pjoin(base, "stage_inner_miss"), sdk, [mod_inner_miss]) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("codec/package.blood")
+                assert error.contains("dependency 'kit_studio' is a Marrow SDK package")
+            },
+        }
+
+        // 10. Symlinked segments, symlinked package.blood, redirected dirs, and symlinked inner files are rejected.
+        let outside: str = pjoin(base, "outside_pkg")
+        assert fs_write_text(pjoin(outside, "package.blood"), "Package { name: \"outside_pkg\" caps: [] }\n")
+        let mod_sym: str = pjoin(base, "mod_sym")
+        let sym_sub: str = pjoin(mod_sym, "sub")
+        let sym_codec: str = pjoin(sym_sub, "codec")
+        let sym_pkg: str = pjoin(sym_codec, "package.blood")
+        let sym_lib: str = pjoin(sym_codec, "lib.blood")
+        assert fs_write_text(pjoin(mod_sym, "package.blood"), "Package { name: \"mod_sym\" caps: [] deps: [Dep { name: \"sym_codec\", source: .Path { path: \"sub/codec\" }, caps: [] }] }\n")
+        assert fs_write_text(sym_pkg, "Package { name: \"sym_codec\" caps: [] }\n")
+        assert fs_write_text(sym_lib, "namespace sym_codec\n")
+
+        let ci: bool = is_win()
+        let sym_targets: Vec<str> = [sym_sub.clone(), sym_codec.clone(), sym_pkg.clone(), sym_lib.clone()]
+        let sti: u64 = 0u64
+        while sti < sym_targets.len() {
+            let sk: Vec<str> = [parity_link_key(sym_targets[sti], ci)]
+            let st = std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+                case_insensitive: ci,
+                symlink_keys: move sk,
+                resolve_from_keys: Vec.new<str>(),
+                resolve_to_paths: Vec.new<str>(),
+                blocked_prefix_key: "",
+                blocked_mutations: 0u64,
+            })
+            defer { std.sync.Shared.release_mutex(move st) }
+            provide { ParityLinkFs(st) } {
+                match stage_sdk_and_mods_workspace(pjoin(base, "stage_sym_${sti}"), sdk, [mod_sym.clone()]) {
+                    .Ok { .. } => assert false,
+                    .Err { error } => assert error.contains("symlink"),
+                }
+            }
+            sti += 1u64
+        }
+
+        // Junction-style redirect (FileKind.Dir whose resolved path escapes mdir).
+        let st_redir = std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+            case_insensitive: ci,
+            symlink_keys: Vec.new<str>(),
+            resolve_from_keys: [parity_link_key(sym_codec, ci)],
+            resolve_to_paths: [outside.clone()],
+            blocked_prefix_key: "",
+            blocked_mutations: 0u64,
+        })
+        defer { std.sync.Shared.release_mutex(move st_redir) }
+        provide { ParityLinkFs(st_redir) } {
+            match stage_sdk_and_mods_workspace(pjoin(base, "stage_sym_redir"), sdk, [mod_sym.clone()]) {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.contains("redirected"),
+            }
+        }
+
+        // Real OS symlink check where std.sys.Fs.symlink is supported (POSIX).
+        let mod_real_sym: str = pjoin(base, "mod_real_sym")
+        assert fs_write_text(pjoin(mod_real_sym, "package.blood"), "Package { name: \"mod_real_sym\" caps: [] deps: [Dep { name: \"outside_pkg\", source: .Path { path: \"linked\" }, caps: [] }] }\n")
+        let created_link: bool = try {
+            std.sys.Fs.symlink(outside, pjoin(mod_real_sym, "linked"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if created_link {
+            match stage_sdk_and_mods_workspace(pjoin(base, "stage_real_sym"), sdk, [mod_real_sym]) {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.contains("symlink"),
+            }
         }
     }
 }

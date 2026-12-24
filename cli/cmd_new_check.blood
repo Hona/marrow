@@ -476,13 +476,79 @@ priv fn pkg_skip_balanced(src: str, mut pos: u64, open_c: u8, close_c: u8) {
     }
 }
 
-/// First quoted string of a `source` value when it is a `.Path`, or `""`.
+/// Path string of a `source` value when it is a `.Path`, or `""`.
 priv fn pkg_source_path(value: str) -> str {
-    let at: u64 = 0u64
-    while at < value.len() && value.byte(at) != '"' {
-        at += 1u64
+    let n: u64 = value.len()
+    let pos: u64 = 0u64
+    pkg_skip_trivia(value, mut pos)
+    if pos < n && value.byte(pos) != '.' {
+        let _qual: str = pkg_read_ident(value, mut pos)
+        pkg_skip_trivia(value, mut pos)
     }
-    if at == value.len() || !value[0u64..at].contains(".Path") { "" } else { pkg_read_str(value, mut at) }
+    if pos >= n || value.byte(pos) != '.' {
+        return ""
+    }
+    pos += 1u64
+    let variant: str = pkg_read_ident(value, mut pos)
+    if variant != "Path" {
+        return ""
+    }
+    pkg_skip_trivia(value, mut pos)
+    if pos >= n {
+        return ""
+    }
+    let open: u8 = value.byte(pos)
+    if open == '(' {
+        pos += 1u64
+        pkg_skip_trivia(value, mut pos)
+        if pos < n && value.byte(pos) == '"' {
+            return pkg_read_str(value, mut pos)
+        }
+        return ""
+    }
+    if open == '{' {
+        pos += 1u64
+        while pos < n {
+            pkg_skip_trivia(value, mut pos)
+            if pos >= n || value.byte(pos) == '}' {
+                break
+            }
+            let key: str = pkg_read_ident(value, mut pos)
+            if key.len() == 0u64 {
+                pos += 1u64
+                continue
+            }
+            pkg_skip_trivia(value, mut pos)
+            if pos < n && value.byte(pos) == ':' {
+                pos += 1u64
+                pkg_skip_trivia(value, mut pos)
+                if key == "path" && pos < n && value.byte(pos) == '"' {
+                    return pkg_read_str(value, mut pos)
+                }
+                if pos < n && value.byte(pos) == '"' {
+                    let _ = pkg_read_str(value, mut pos)
+                } else if pos < n && value.byte(pos) == '{' {
+                    pkg_skip_balanced(value, mut pos, '{', '}')
+                } else if pos < n && value.byte(pos) == '[' {
+                    pkg_skip_balanced(value, mut pos, '[', ']')
+                } else if pos < n && value.byte(pos) == '(' {
+                    pkg_skip_balanced(value, mut pos, '(', ')')
+                } else {
+                    while pos < n {
+                        let tc: u8 = value.byte(pos)
+                        if tc == ',' || tc == '}' || tc == '\n' { break }
+                        if tc == '/' && pos + 1u64 < n && value.byte(pos + 1u64) == '/' { break }
+                        pos += 1u64
+                    }
+                }
+            }
+            pkg_skip_trivia(value, mut pos)
+            if pos < n && value.byte(pos) == ',' {
+                pos += 1u64
+            }
+        }
+    }
+    ""
 }
 
 priv fn pkg_parse_dep_struct(src: str, mut pos: u64, mut path: str) -> str {
@@ -531,6 +597,7 @@ priv fn pkg_parse_dep_struct(src: str, mut pos: u64, mut path: str) -> str {
                     while pos < n {
                         let tc: u8 = src.byte(pos)
                         if tc == ',' || tc == '}' || tc == '\n' { break }
+                        if tc == '/' && pos + 1u64 < n && src.byte(pos + 1u64) == '/' { break }
                         if tc == '{' {
                             pkg_skip_balanced(src, mut pos, '{', '}')
                         } else if tc == '[' {
