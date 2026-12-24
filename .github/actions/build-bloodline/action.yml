@@ -3,24 +3,96 @@ description: Builds the docs generator at the commit pinned here, and puts it in
 
 inputs:
   blood:
-    description: Path of the blood binary.
-    required: true
+    description: Path of the blood binary (used when it matches Bloodline's pinned toolchain version).
+    required: false
+    default: ""
 
 runs:
   using: composite
   steps:
+    - name: Cache Blood 0.0.19 for Bloodline
+      id: bl-blood-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/blood-0.0.19
+        key: bloodline-blood-0.0.19-${{ runner.os }}-${{ runner.arch }}
+
     - name: Build Bloodline
       shell: bash
       env:
-        BLOOD: ${{ inputs.blood }}
+        INPUT_BLOOD: ${{ inputs.blood }}
         BLOODLINE_REF: 2bd6c06cbb8e4a8ea6b34a0f246ac64a88314b7a
+        # G9Pedro/bloodline at BLOODLINE_REF locks its deps to Blood 0.0.19.
+        # Bump or remove once Bloodline updates its package.lock to match Marrow's toolchain.
+        BLOODLINE_BLOOD_VER: "0.0.19"
       run: |
         set -euo pipefail
+        BLOOD=""
+        STD_STORE="${BLOOD_STD_STORE:-}"
+        if [ -n "$INPUT_BLOOD" ] && [ -x "$INPUT_BLOOD" ] && "$INPUT_BLOOD" --version 2>/dev/null | grep -qF "$BLOODLINE_BLOOD_VER"; then
+          BLOOD="$INPUT_BLOOD"
+        else
+          tc="$RUNNER_TEMP/blood-$BLOODLINE_BLOOD_VER"
+          if [ ! -x "$tc/bin/blood" ] && [ ! -x "$tc/blood" ]; then
+            asset="blood-${BLOODLINE_BLOOD_VER}-linux-x86_64.tar.gz"
+            base="https://github.com/anomalyco/blood/releases/download/v${BLOODLINE_BLOOD_VER}"
+            dl="$RUNNER_TEMP/bloodline-tc-dl"
+            rm -rf "$dl" "$tc"
+            mkdir -p "$dl" "$tc"
+            curl -fsSL --retry 3 -o "$dl/$asset" "$base/$asset"
+            if curl -fsSL --retry 3 -o "$dl/SHA256SUMS.txt" "$base/SHA256SUMS.txt" 2>/dev/null; then
+              expected="$(awk -v a="$asset" '$2 == a || $2 == "*"a { print tolower($1); exit }' "$dl/SHA256SUMS.txt")"
+              if [ -n "$expected" ]; then
+                actual="$(sha256sum "$dl/$asset" | awk '{ print tolower($1) }')"
+                if [ "$actual" != "$expected" ]; then
+                  echo "::error::SHA-256 mismatch for $asset: expected $expected, got $actual."
+                  exit 1
+                fi
+              fi
+            fi
+            tar -xzf "$dl/$asset" -C "$dl"
+            rm -f "$dl/$asset" "$dl/SHA256SUMS.txt"
+            entries=("$dl"/*)
+            if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ] && [ ! -f "${entries[0]}/bin/blood" ] && [ ! -f "${entries[0]}/blood" ]; then
+              mv "${entries[0]}"/* "$tc"/
+            elif [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ] && [ -f "${entries[0]}/blood" ]; then
+              mv "${entries[0]}"/* "$tc"/
+            else
+              mv "$dl"/* "$tc"/
+            fi
+            rm -rf "$dl"
+          fi
+          for cand in "$tc/bin/blood" "$tc/blood"; do
+            if [ -f "$cand" ]; then
+              BLOOD="$cand"
+              break
+            fi
+          done
+          if [ -z "$BLOOD" ]; then
+            echo "::error::Could not locate blood $BLOODLINE_BLOOD_VER inside $tc."
+            exit 1
+          fi
+          chmod +x "$BLOOD"
+          STD_STORE=""
+          for sc in "$tc/share/blood/std-store" "$tc/std-store"; do
+            if [ -d "$sc" ]; then
+              STD_STORE="$sc"
+              break
+            fi
+          done
+        fi
+
         src="$RUNNER_TEMP/bloodline"
+        rm -rf "$src"
         git init -q "$src"
         git -C "$src" fetch -q --depth 1 https://github.com/G9Pedro/bloodline "$BLOODLINE_REF"
         git -C "$src" checkout -q FETCH_HEAD
         cd "$src"
+        if [ -n "$STD_STORE" ]; then
+          export BLOOD_STD_STORE="$STD_STORE"
+        else
+          unset BLOOD_STD_STORE
+        fi
         "$BLOOD" pkg fetch
         mkdir -p "$RUNNER_TEMP/bin"
         "$BLOOD" --no-color --db "$RUNNER_TEMP/bloodline-db" build --opt=2 -o "$RUNNER_TEMP/bin/bloodline"
