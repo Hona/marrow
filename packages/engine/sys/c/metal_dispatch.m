@@ -5,6 +5,8 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <os/lock.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "metal_dispatch.h"
 
@@ -49,6 +51,24 @@
 
 static id<MTLDevice> g_dev = nil;
 static id<MTLCommandQueue> g_queue = nil;
+static id<MTLBuffer> g_fan_ibo = nil;
+static uint32_t g_fan_tris = 0;
+static int g_gpu_stats_on = -1;
+static uint64_t g_gpu_stats_n = 0;
+static double g_gpu_stats_sum_ms = 0.0;
+static double g_gpu_stats_min_ms = 1e30;
+static double g_gpu_stats_max_ms = 0.0;
+
+static void dump_gpu_stats(void) {
+    if (g_gpu_stats_on == 1 && g_gpu_stats_n > 0) {
+        fprintf(stderr, "[marrow-metal] gpu_stats n=%llu avg_ms=%.3f min_ms=%.3f max_ms=%.3f\n",
+                (unsigned long long)g_gpu_stats_n,
+                g_gpu_stats_sum_ms / (double)g_gpu_stats_n,
+                g_gpu_stats_min_ms, g_gpu_stats_max_ms);
+        fflush(stderr);
+        g_gpu_stats_n = 0; g_gpu_stats_sum_ms = 0.0; g_gpu_stats_min_ms = 1e30; g_gpu_stats_max_ms = 0.0;
+    }
+}
 static id<MTLCommandBuffer> g_cmd = nil;
 static id<MTLRenderCommandEncoder> g_enc = nil;
 static id<MTLSharedEvent> g_event = nil;
@@ -242,6 +262,9 @@ void msys_mtl_shutdown(void) {
         g_cmd = nil;
         g_bound_pipe = nil;
         g_bound_ibo = nil;
+        dump_gpu_stats();
+        g_fan_ibo = nil;
+        g_fan_tris = 0;
         g_blit_pso = nil;
         g_blit_samp = nil;
         g_fences = nil;
@@ -643,11 +666,61 @@ int32_t msys_mtl_compile_pipeline(const MsysMtlPipelineDesc *desc, uint64_t *out
     return msys_mtl_compile_pipeline_ex(desc, NULL, 0, NULL, 0, NULL, out_id);
 }
 
+static void apply_color_target(MTLRenderPipelineColorAttachmentDescriptor *ca, MTLPixelFormat cpf, const MsysMtlBlendDesc *blend) {
+    ca.pixelFormat = cpf;
+    MTLColorWriteMask wm = MTLColorWriteMaskNone;
+    if (blend->write_mask & 1u) wm |= MTLColorWriteMaskRed;
+    if (blend->write_mask & 2u) wm |= MTLColorWriteMaskGreen;
+    if (blend->write_mask & 4u) wm |= MTLColorWriteMaskBlue;
+    if (blend->write_mask & 8u) wm |= MTLColorWriteMaskAlpha;
+    ca.writeMask = wm;
+    if (blend->enabled) {
+        ca.blendingEnabled = YES;
+        ca.sourceRGBBlendFactor = map_bf(blend->src_rgb);
+        ca.destinationRGBBlendFactor = map_bf(blend->dst_rgb);
+        ca.rgbBlendOperation = map_bo(blend->op_rgb);
+        ca.sourceAlphaBlendFactor = map_bf(blend->src_alpha);
+        ca.destinationAlphaBlendFactor = map_bf(blend->dst_alpha);
+        ca.alphaBlendOperation = map_bo(blend->op_alpha);
+    }
+}
+
 int32_t msys_mtl_compile_pipeline_ex(
     const MsysMtlPipelineDesc *desc,
     const MsysMtlVertexBuf *vbs, uint32_t vb_count,
     const MsysMtlVertexAttr *vas, uint32_t va_count,
     const MsysMtlBlendDesc *blend,
+    uint64_t *out_id
+) {
+    if (!desc) return MSYS_MTL_ERR_INVALID_ARG;
+    MsysMtlColorTargetDesc ct;
+    memset(&ct, 0, sizeof(ct));
+    ct.format = desc->color_format;
+    if (blend) {
+        ct.blend = *blend;
+    } else {
+        ct.blend.write_mask = desc->write_mask;
+        if (desc->blend_enabled) {
+            ct.blend.enabled = 1;
+            ct.blend.src_rgb = 11; // SrcAlpha
+            ct.blend.dst_rgb = 9;  // OneMinusSrcAlpha
+            ct.blend.op_rgb = 0;   // Add
+            ct.blend.src_alpha = 4; // One
+            ct.blend.dst_alpha = 9; // OneMinusSrcAlpha
+            ct.blend.op_alpha = 0;
+        }
+    }
+    return msys_mtl_compile_pipeline_mrt(desc, vbs, vb_count, vas, va_count,
+                                         desc->color_format != MSYS_MTL_FMT_NONE ? &ct : NULL,
+                                         desc->color_format != MSYS_MTL_FMT_NONE ? 1u : 0u,
+                                         out_id);
+}
+
+int32_t msys_mtl_compile_pipeline_mrt(
+    const MsysMtlPipelineDesc *desc,
+    const MsysMtlVertexBuf *vbs, uint32_t vb_count,
+    const MsysMtlVertexAttr *vas, uint32_t va_count,
+    const MsysMtlColorTargetDesc *targets, uint32_t target_count,
     uint64_t *out_id
 ) {
     @autoreleasepool {
@@ -666,43 +739,17 @@ int32_t msys_mtl_compile_pipeline_ex(
             set_err(@"Missing vertex or fragment entry point in MSL library");
             return MSYS_MTL_ERR_INVALID_ARG;
         }
-        int cdep = 0, cstn = 0;
-        MTLPixelFormat cpf = map_format(desc->color_format, NULL, &cdep, &cstn);
-        if (cpf == MTLPixelFormatInvalid || cdep || cstn) return MSYS_MTL_ERR_INVALID_ARG;
+        if (target_count > 8u || (target_count > 0u && !targets)) return MSYS_MTL_ERR_INVALID_ARG;
+        if (target_count == 0u && desc->depth_format == MSYS_MTL_FMT_NONE) return MSYS_MTL_ERR_INVALID_ARG;
 
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
         pd.vertexFunction = vf;
         pd.fragmentFunction = ff;
-        MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
-        ca.pixelFormat = cpf;
-        MTLColorWriteMask wm = MTLColorWriteMaskNone;
-        if (desc->write_mask & 1u) wm |= MTLColorWriteMaskRed;
-        if (desc->write_mask & 2u) wm |= MTLColorWriteMaskGreen;
-        if (desc->write_mask & 4u) wm |= MTLColorWriteMaskBlue;
-        if (desc->write_mask & 8u) wm |= MTLColorWriteMaskAlpha;
-        ca.writeMask = wm;
-        if (blend) {
-            MTLColorWriteMask bwm = MTLColorWriteMaskNone;
-            if (blend->write_mask & 1u) bwm |= MTLColorWriteMaskRed;
-            if (blend->write_mask & 2u) bwm |= MTLColorWriteMaskGreen;
-            if (blend->write_mask & 4u) bwm |= MTLColorWriteMaskBlue;
-            if (blend->write_mask & 8u) bwm |= MTLColorWriteMaskAlpha;
-            ca.writeMask = bwm;
-            if (blend->enabled) {
-                ca.blendingEnabled = YES;
-                ca.sourceRGBBlendFactor = map_bf(blend->src_rgb);
-                ca.destinationRGBBlendFactor = map_bf(blend->dst_rgb);
-                ca.rgbBlendOperation = map_bo(blend->op_rgb);
-                ca.sourceAlphaBlendFactor = map_bf(blend->src_alpha);
-                ca.destinationAlphaBlendFactor = map_bf(blend->dst_alpha);
-                ca.alphaBlendOperation = map_bo(blend->op_alpha);
-            }
-        } else if (desc->blend_enabled) {
-            ca.blendingEnabled = YES;
-            ca.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-            ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-            ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
-            ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        for (uint32_t ti = 0; ti < target_count; ti++) {
+            int cdep = 0, cstn = 0;
+            MTLPixelFormat cpf = map_format(targets[ti].format, NULL, &cdep, &cstn);
+            if (cpf == MTLPixelFormatInvalid || cdep || cstn) return MSYS_MTL_ERR_INVALID_ARG;
+            apply_color_target(pd.colorAttachments[ti], cpf, &targets[ti].blend);
         }
         if ((vb_count > 0 && vbs) || (va_count > 0 && vas)) {
             MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
@@ -1006,21 +1053,28 @@ int32_t msys_mtl_draw(uint32_t vertex_count, uint32_t instance_count, uint32_t f
     if (!g_bound_pipe) return MSYS_MTL_ERR_INVALID_ARG;
     if (g_bound_pipe.isFan) {
         if (vertex_count < 3u) return MSYS_MTL_OK;
-        @autoreleasepool {
-            uint32_t tris = vertex_count - 2u;
-            uint32_t out_cnt = tris * 3u;
-            id<MTLBuffer> fib = [g_dev newBufferWithLength:(NSUInteger)out_cnt * 4u options:MTLResourceStorageModeShared];
-            if (!fib) return MSYS_MTL_ERR_OUT_OF_MEMORY;
-            uint32_t *dst = (uint32_t *)fib.contents;
-            for (uint32_t t = 0; t < tris; t++) {
-                dst[t * 3u + 0u] = first_vertex;
-                dst[t * 3u + 1u] = first_vertex + t + 1u;
-                dst[t * 3u + 2u] = first_vertex + t + 2u;
+        uint32_t tris = vertex_count - 2u;
+        if (tris > (UINT32_MAX / 12u)) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+        if (!g_fan_ibo || g_fan_tris < tris) {
+            @autoreleasepool {
+                uint32_t cap = g_fan_tris < 64u ? 64u : g_fan_tris;
+                while (cap < tris && cap <= (UINT32_MAX / 24u)) cap *= 2u;
+                if (cap < tris) cap = tris;
+                id<MTLBuffer> fib = [g_dev newBufferWithLength:(NSUInteger)cap * 12u options:MTLResourceStorageModeShared];
+                if (!fib) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+                uint32_t *dst = (uint32_t *)fib.contents;
+                for (uint32_t t = 0; t < cap; t++) {
+                    dst[t * 3u + 0u] = 0u;
+                    dst[t * 3u + 1u] = t + 1u;
+                    dst[t * 3u + 2u] = t + 2u;
+                }
+                g_fan_ibo = fib;
+                g_fan_tris = cap;
             }
-            [g_enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:out_cnt indexType:MTLIndexTypeUInt32
-                             indexBuffer:fib indexBufferOffset:0 instanceCount:instance_count
-                              baseVertex:0 baseInstance:first_instance];
         }
+        [g_enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:tris * 3u indexType:MTLIndexTypeUInt32
+                         indexBuffer:g_fan_ibo indexBufferOffset:0 instanceCount:instance_count
+                          baseVertex:(NSInteger)first_vertex baseInstance:first_instance];
         return MSYS_MTL_OK;
     }
     [g_enc drawPrimitives:g_bound_pipe.prim vertexStart:first_vertex vertexCount:vertex_count instanceCount:instance_count baseInstance:first_instance];
@@ -1034,8 +1088,13 @@ int32_t msys_mtl_draw_indexed(uint32_t index_count, uint32_t instance_count, uin
     NSUInteger stride = g_bound_index_type == MTLIndexTypeUInt16 ? 2 : 4;
     if (g_bound_pipe.isFan) {
         if (index_count < 3u) return MSYS_MTL_OK;
+        uint64_t ibo_elems = (uint64_t)g_bound_ibo.length / (uint64_t)stride;
+        if ((uint64_t)first_index > ibo_elems || (uint64_t)index_count > ibo_elems - (uint64_t)first_index) {
+            return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+        }
         @autoreleasepool {
             uint32_t tris = index_count - 2u;
+            if (tris > (UINT32_MAX / 12u)) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
             uint32_t out_cnt = tris * 3u;
             id<MTLBuffer> fib = [g_dev newBufferWithLength:(NSUInteger)out_cnt * 4u options:MTLResourceStorageModeShared];
             if (!fib) return MSYS_MTL_ERR_OUT_OF_MEMORY;
@@ -1145,18 +1204,54 @@ int32_t msys_mtl_wait_fence(uint64_t id, uint64_t timeout_ns, int32_t *out_signa
         if (!out_signaled) return MSYS_MTL_ERR_INVALID_ARG;
         MsysMtlFenceEntry *fe = dict_get(g_fences, id);
         if (!fe) return MSYS_MTL_ERR_INVALID_HANDLE;
-        if (g_event.signaledValue >= fe.targetValue) {
-            *out_signaled = 1;
-            return MSYS_MTL_OK;
+        if (g_event.signaledValue < fe.targetValue) {
+            if (timeout_ns == 0) {
+                *out_signaled = 0;
+                return MSYS_MTL_OK;
+            }
+            if (fe.cmdBuf && fe.cmdBuf == g_cmd && !g_enc) {
+                [g_cmd commit];
+                g_cmd = nil;
+            }
+            if (fe.cmdBuf && fe.cmdBuf.status >= MTLCommandBufferStatusCommitted) {
+                if (@available(macOS 15.0, *)) {
+                    if (timeout_ns < (1ULL << 50)) {
+                        uint64_t ms = (timeout_ns + 999999ULL) / 1000000ULL;
+                        if (ms == 0ULL) ms = 1ULL;
+                        (void)[g_event waitUntilSignaledValue:fe.targetValue timeoutMS:ms];
+                    } else {
+                        [fe.cmdBuf waitUntilCompleted];
+                    }
+                } else {
+                    [fe.cmdBuf waitUntilCompleted];
+                }
+            }
         }
-        if (timeout_ns == 0) {
+        if (fe.cmdBuf && fe.cmdBuf.status == MTLCommandBufferStatusError) {
+            set_err(fe.cmdBuf.error.localizedDescription ?: @"Metal command buffer GPU fault");
             *out_signaled = 0;
-            return MSYS_MTL_OK;
+            return MSYS_MTL_ERR_GPU_FAULT;
         }
-        if (fe.cmdBuf && fe.cmdBuf.status >= MTLCommandBufferStatusCommitted) {
-            [fe.cmdBuf waitUntilCompleted];
+        int32_t sig = (g_event.signaledValue >= fe.targetValue) ? 1 : 0;
+        if (sig && fe.cmdBuf && timeout_ns > 0) {
+            if (g_gpu_stats_on < 0) {
+                const char *ev = getenv("MARROW_MTL_GPU_STATS");
+                g_gpu_stats_on = (ev && ev[0] == '1') ? 1 : 0;
+                if (g_gpu_stats_on == 1) atexit(dump_gpu_stats);
+            }
+            if (g_gpu_stats_on == 1) {
+                if (fe.cmdBuf.status < MTLCommandBufferStatusCompleted) [fe.cmdBuf waitUntilCompleted];
+                double gs = fe.cmdBuf.GPUStartTime, ge = fe.cmdBuf.GPUEndTime;
+                if (ge > gs && gs > 0.0) {
+                    double ms = (ge - gs) * 1000.0;
+                    g_gpu_stats_n++;
+                    g_gpu_stats_sum_ms += ms;
+                    if (ms < g_gpu_stats_min_ms) g_gpu_stats_min_ms = ms;
+                    if (ms > g_gpu_stats_max_ms) g_gpu_stats_max_ms = ms;
+                }
+            }
         }
-        *out_signaled = (g_event.signaledValue >= fe.targetValue) ? 1 : 0;
+        *out_signaled = sig;
         return MSYS_MTL_OK;
     }
 }
@@ -1445,6 +1540,33 @@ int32_t msys_mtl_clear_color_texture(uint64_t tex_id, float r, float g, float b,
         id<MTLCommandBuffer> cb = ensure_cmd();
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
         if (!enc) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        [enc endEncoding];
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_set_depth_bias(float depth_bias, float slope_scale, float clamp) {
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+    [g_enc setDepthBias:depth_bias slopeScale:slope_scale clamp:clamp];
+    return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_clear_stencil_texture(uint64_t tex_id, uint32_t stencil) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+        MsysMtlTexEntry *te = dict_get(g_texs, tex_id);
+        if (!te) return MSYS_MTL_ERR_INVALID_HANDLE;
+        if ((te.usage & MSYS_MTL_TEX_RENDER_ATTACHMENT) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.stencilAttachment.texture = te.tex;
+        rpd.stencilAttachment.loadAction = MTLLoadActionClear;
+        rpd.stencilAttachment.storeAction = MTLStoreActionStore;
+        rpd.stencilAttachment.clearStencil = stencil & 0xFFu;
+        id<MTLCommandBuffer> cb = ensure_cmd();
+        if (!cb) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
         [enc endEncoding];
         return MSYS_MTL_OK;
     }

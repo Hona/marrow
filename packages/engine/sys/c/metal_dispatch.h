@@ -23,6 +23,7 @@ extern "C" {
 #define MSYS_MTL_ERR_SHADER_COMPILE -10
 #define MSYS_MTL_ERR_OUT_OF_MEMORY  -11
 #define MSYS_MTL_ERR_BAD_STREAM     -12
+#define MSYS_MTL_ERR_GPU_FAULT      -13
 
 // MRHI v1 binary command-stream constants (matches packages/engine/rhi/cmd_buf.blood).
 #define MSYS_MRHI_MAGIC   0x4948524Du
@@ -187,6 +188,7 @@ int32_t msys_mtl_create_sampler(const MsysMtlSamplerDesc *desc, uint64_t *out_id
 int32_t msys_mtl_destroy_sampler(uint64_t id);
 int32_t msys_mtl_clear_color_texture(uint64_t tex_id, float r, float g, float b, float a);
 int32_t msys_mtl_clear_depth_texture(uint64_t tex_id, double depth);
+int32_t msys_mtl_clear_stencil_texture(uint64_t tex_id, uint32_t stencil);
 int32_t msys_mtl_copy_texture_to_buffer(uint64_t tex_id, uint64_t buf_id, uint64_t buf_off, uint32_t mip, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 int32_t msys_mtl_copy_buffer_to_texture(uint64_t buf_id, uint64_t buf_off, uint32_t row_bytes, uint64_t tex_id, uint32_t mip, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 int32_t msys_mtl_copy_texture_to_texture(uint64_t src_id, uint64_t dst_id, uint32_t mip, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
@@ -278,6 +280,18 @@ int32_t msys_mtl_compile_pipeline_ex(
     const MsysMtlVertexAttr *vas, uint32_t va_count,
     const MsysMtlBlendDesc *blend,
     uint64_t *out_id);
+typedef struct MsysMtlColorTargetDesc {
+    uint32_t format; // MsysMtlFormat
+    MsysMtlBlendDesc blend;
+} MsysMtlColorTargetDesc;
+
+int32_t msys_mtl_compile_pipeline_mrt(
+    const MsysMtlPipelineDesc *desc,
+    const MsysMtlVertexBuf *vbs, uint32_t vb_count,
+    const MsysMtlVertexAttr *vas, uint32_t va_count,
+    const MsysMtlColorTargetDesc *targets, uint32_t target_count,
+    uint64_t *out_id);
+int32_t msys_mtl_set_depth_bias(float depth_bias, float slope_scale, float clamp);
 int32_t msys_mtl_destroy_pipeline(uint64_t id);
 
 // Render pass recording.

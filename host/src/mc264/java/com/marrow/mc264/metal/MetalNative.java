@@ -28,14 +28,17 @@ public final class MetalNative {
     private static final ValueLayout.OfFloat F32 = ValueLayout.JAVA_FLOAT;
     private static final ValueLayout.OfDouble F64 = ValueLayout.JAVA_DOUBLE;
     private static final java.lang.foreign.AddressLayout PTR = ValueLayout.ADDRESS;
+    private static final int SCRATCH_BYTES = 256;
+    private static final ThreadLocal<MemorySegment> SCRATCH =
+        ThreadLocal.withInitial(() -> Arena.ofAuto().allocate(SCRATCH_BYTES, 8));
 
     private final MethodHandle init, shutdown, ready, deviceName, featuresMask, maxTexSize, maxBufLen, minUboAlign, liveCount, lastErr;
     private final MethodHandle createBuf, destroyBuf, writeBuf, readBuf, copyBuf, bufContents;
     private final MethodHandle createTex, destroyTex, createView, destroyView, writeTex, readTex, createSamp, destroySamp;
-    private final MethodHandle clearColor, clearDepth, copyTexToBuf, copyBufToTex, copyTexToTex;
+    private final MethodHandle clearColor, clearDepth, clearStencil, copyTexToBuf, copyBufToTex, copyTexToTex;
     public static final int VBO_SLOT_BASE = 16;
-    private final MethodHandle createLib, destroyLib, compilePipe, compilePipeEx, destroyPipe;
-    private final MethodHandle beginPass, endPass, setPipe, setUbo, setTexelBuf, setTex, pushConst, setVp, enScissor, disScissor;
+    private final MethodHandle createLib, destroyLib, compilePipe, compilePipeEx, compilePipeMrt, destroyPipe;
+    private final MethodHandle beginPass, endPass, setPipe, setDepthBias, setUbo, setTexelBuf, setTex, pushConst, setVp, enScissor, disScissor;
     private final MethodHandle setVbo, setIbo, draw, drawIdx, drawInd, drawIdxInd;
     private final MethodHandle submit, createFence, waitFence, destroyFence, cfgLayer, presentLayer, replayMrhi;
 
@@ -69,6 +72,7 @@ public final class MetalNative {
         destroySamp = fn(lk, sym, "msys_mtl_destroy_sampler", FunctionDescriptor.of(I32, I64));
         clearColor = fn(lk, sym, "msys_mtl_clear_color_texture", FunctionDescriptor.of(I32, I64, F32, F32, F32, F32));
         clearDepth = fn(lk, sym, "msys_mtl_clear_depth_texture", FunctionDescriptor.of(I32, I64, F64));
+        clearStencil = fn(lk, sym, "msys_mtl_clear_stencil_texture", FunctionDescriptor.of(I32, I64, I32));
         copyTexToBuf = fn(lk, sym, "msys_mtl_copy_texture_to_buffer", FunctionDescriptor.of(I32, I64, I64, I64, I32, I32, I32, I32, I32));
         copyBufToTex = fn(lk, sym, "msys_mtl_copy_buffer_to_texture", FunctionDescriptor.of(I32, I64, I64, I32, I64, I32, I32, I32, I32, I32, I32));
         copyTexToTex = fn(lk, sym, "msys_mtl_copy_texture_to_texture", FunctionDescriptor.of(I32, I64, I64, I32, I32, I32, I32, I32, I32, I32));
@@ -77,11 +81,13 @@ public final class MetalNative {
         destroyLib = fn(lk, sym, "msys_mtl_destroy_library", FunctionDescriptor.of(I32, I64));
         compilePipe = fn(lk, sym, "msys_mtl_compile_pipeline", FunctionDescriptor.of(I32, PTR, PTR));
         compilePipeEx = fn(lk, sym, "msys_mtl_compile_pipeline_ex", FunctionDescriptor.of(I32, PTR, PTR, I32, PTR, I32, PTR, PTR));
+        compilePipeMrt = fn(lk, sym, "msys_mtl_compile_pipeline_mrt", FunctionDescriptor.of(I32, PTR, PTR, I32, PTR, I32, PTR, I32, PTR));
         destroyPipe = fn(lk, sym, "msys_mtl_destroy_pipeline", FunctionDescriptor.of(I32, I64));
 
         beginPass = fn(lk, sym, "msys_mtl_begin_render_pass", FunctionDescriptor.of(I32, PTR, PTR, I32));
         endPass = fn(lk, sym, "msys_mtl_end_render_pass", FunctionDescriptor.of(I32));
         setPipe = fn(lk, sym, "msys_mtl_set_pipeline", FunctionDescriptor.of(I32, I64));
+        setDepthBias = fn(lk, sym, "msys_mtl_set_depth_bias", FunctionDescriptor.of(I32, F32, F32, F32));
         setUbo = fn(lk, sym, "msys_mtl_set_uniform_buffer", FunctionDescriptor.of(I32, I32, I64, I64, I64));
         setTexelBuf = fn(lk, sym, "msys_mtl_set_texel_buffer", FunctionDescriptor.of(I32, I32, I64, I64, I64, I32));
         setTex = fn(lk, sym, "msys_mtl_set_uniform_texture", FunctionDescriptor.of(I32, I32, I64, I64));
@@ -171,8 +177,8 @@ public final class MetalNative {
     public String lastError() { return readStr(lastErr, 512); }
 
     public long createBuffer(int usage, long size) {
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment out = a.allocate(I64);
+        try {
+            MemorySegment out = SCRATCH.get();
             check((int) createBuf.invokeExact(usage, size, out), "create_buffer");
             return out.get(I64, 0);
         } catch (Throwable t) { throw wrap(t); }
@@ -181,9 +187,18 @@ public final class MetalNative {
     public void writeBuffer(long id, long off, ByteBuffer data) {
         int rem = data.remaining();
         if (rem == 0) return;
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment seg = toNative(a, data);
-            check((int) writeBuf.invokeExact(id, off, seg, (long) rem), "write_buffer");
+        try {
+            if (data.isDirect()) {
+                check((int) writeBuf.invokeExact(id, off, MemorySegment.ofBuffer(data), (long) rem), "write_buffer");
+            } else if (rem <= SCRATCH_BYTES) {
+                MemorySegment sc = SCRATCH.get();
+                sc.asByteBuffer().put(data.duplicate());
+                check((int) writeBuf.invokeExact(id, off, sc, (long) rem), "write_buffer");
+            } else {
+                try (Arena a = Arena.ofConfined()) {
+                    check((int) writeBuf.invokeExact(id, off, toNative(a, data), (long) rem), "write_buffer");
+                }
+            }
         } catch (Throwable t) { throw wrap(t); }
     }
     public void readBuffer(long id, long off, MemorySegment dst, long len) {
@@ -202,19 +217,19 @@ public final class MetalNative {
     }
 
     public long createTexture(int usage, int fmt, int w, int h, int layers, int mips) {
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment d = a.allocate(24, 4);
+        try {
+            MemorySegment d = SCRATCH.get();
             d.set(I32, 0, usage); d.set(I32, 4, fmt); d.set(I32, 8, w);
             d.set(I32, 12, h); d.set(I32, 16, layers); d.set(I32, 20, mips);
-            MemorySegment out = a.allocate(I64);
+            MemorySegment out = d.asSlice(32, 8);
             check((int) createTex.invokeExact(d, out), "create_texture");
             return out.get(I64, 0);
         } catch (Throwable t) { throw wrap(t); }
     }
     public void destroyTexture(long id) { try { check((int) destroyTex.invokeExact(id), "destroy_texture"); } catch (Throwable t) { throw wrap(t); } }
     public long createTextureView(long texId, int baseMip, int mipLevels) {
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment out = a.allocate(I64);
+        try {
+            MemorySegment out = SCRATCH.get();
             check((int) createView.invokeExact(texId, baseMip, mipLevels, out), "create_texture_view");
             return out.get(I64, 0);
         } catch (Throwable t) { throw wrap(t); }
@@ -222,9 +237,14 @@ public final class MetalNative {
     public void destroyTextureView(long id) { try { check((int) destroyView.invokeExact(id), "destroy_texture_view"); } catch (Throwable t) { throw wrap(t); } }
     public void writeTexture(long texId, int mip, int layer, int x, int y, int w, int h, ByteBuffer data) {
         int rem = data.remaining();
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment seg = toNative(a, data);
-            check((int) writeTex.invokeExact(texId, mip, layer, x, y, w, h, seg, (long) rem), "write_texture");
+        try {
+            if (data.isDirect()) {
+                check((int) writeTex.invokeExact(texId, mip, layer, x, y, w, h, MemorySegment.ofBuffer(data), (long) rem), "write_texture");
+            } else {
+                try (Arena a = Arena.ofConfined()) {
+                    check((int) writeTex.invokeExact(texId, mip, layer, x, y, w, h, toNative(a, data), (long) rem), "write_texture");
+                }
+            }
         } catch (Throwable t) { throw wrap(t); }
     }
     public void readTexture(long texId, int mip, int layer, int x, int y, int w, int h, MemorySegment out, long cap) {
@@ -232,6 +252,9 @@ public final class MetalNative {
     }
     public void clearColorTexture(long texId, float r, float g, float b, float a) {
         try { check((int) clearColor.invokeExact(texId, r, g, b, a), "clear_color_texture"); } catch (Throwable t) { throw wrap(t); }
+    }
+    public void clearStencilTexture(long texId, int stencil) {
+        try { check((int) clearStencil.invokeExact(texId, stencil), "clear_stencil_texture"); } catch (Throwable t) { throw wrap(t); }
     }
     public void clearDepthTexture(long texId, double depth) {
         try { check((int) clearDepth.invokeExact(texId, depth), "clear_depth_texture"); } catch (Throwable t) { throw wrap(t); }
@@ -380,6 +403,32 @@ public final class MetalNative {
             return out.get(I64, 0);
         } catch (Throwable t) { throw wrap(t); }
     }
+    public long compilePipelineMrt(
+        long vertLib, long fragLib, String vertEntry, String fragEntry,
+        int depthFmt, int topo, boolean wireframe, boolean cullBack,
+        boolean depthTest, boolean depthWrite, int depthCmp, int pushConstBytes,
+        MemorySegment vbs, int vbCount, MemorySegment vas, int vaCount,
+        MemorySegment targets, int targetCount
+    ) {
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment ve = a.allocateFrom(vertEntry);
+            MemorySegment fe = a.allocateFrom(fragEntry);
+            MemorySegment d = a.allocate(80, 8);
+            d.fill((byte) 0);
+            d.set(I64, 0, vertLib); d.set(PTR, 8, ve); d.set(PTR, 16, fe);
+            d.set(I32, 24, 0); d.set(I32, 28, depthFmt); d.set(I32, 32, topo);
+            d.set(I32, 36, wireframe ? 1 : 0); d.set(I32, 40, cullBack ? 1 : 0);
+            d.set(I32, 44, depthTest ? 1 : 0); d.set(I32, 48, depthWrite ? 1 : 0);
+            d.set(I32, 52, depthCmp); d.set(I32, 56, 0); d.set(I32, 60, 0xF);
+            d.set(I32, 64, pushConstBytes); d.set(I64, 72, fragLib);
+            MemorySegment out = a.allocate(I64);
+            check((int) compilePipeMrt.invokeExact(d, vbs, vbCount, vas, vaCount, targets, targetCount, out), "compile_pipeline_mrt");
+            return out.get(I64, 0);
+        } catch (Throwable t) { throw wrap(t); }
+    }
+    public void setDepthBias(float constant, float slope, float clamp) {
+        try { check((int) setDepthBias.invokeExact(constant, slope, clamp), "set_depth_bias"); } catch (Throwable t) { throw wrap(t); }
+    }
     public void destroyPipeline(long id) { try { check((int) destroyPipe.invokeExact(id), "destroy_pipeline"); } catch (Throwable t) { throw wrap(t); } }
 
     public void beginRenderPass(MemorySegment descSeg, MemorySegment colorsSeg, int colorCount) {
@@ -398,8 +447,18 @@ public final class MetalNative {
     }
     public void pushConstants(ByteBuffer data) {
         int rem = data.remaining();
-        try (Arena a = Arena.ofConfined()) {
-            check((int) pushConst.invokeExact(toNative(a, data), (long) rem), "push_constants");
+        try {
+            if (data.isDirect()) {
+                check((int) pushConst.invokeExact(MemorySegment.ofBuffer(data), (long) rem), "push_constants");
+            } else if (rem <= SCRATCH_BYTES) {
+                MemorySegment sc = SCRATCH.get();
+                sc.asByteBuffer().put(data.duplicate());
+                check((int) pushConst.invokeExact(sc, (long) rem), "push_constants");
+            } else {
+                try (Arena a = Arena.ofConfined()) {
+                    check((int) pushConst.invokeExact(toNative(a, data), (long) rem), "push_constants");
+                }
+            }
         } catch (Throwable t) { throw wrap(t); }
     }
     public void setViewport(int x, int y, int w, int h) { try { check((int) setVp.invokeExact(x, y, w, h), "set_viewport"); } catch (Throwable t) { throw wrap(t); } }
@@ -422,15 +481,15 @@ public final class MetalNative {
 
     public void submit() { check(callI(submit), "submit"); }
     public long createFence() {
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment out = a.allocate(I64);
+        try {
+            MemorySegment out = SCRATCH.get();
             check((int) createFence.invokeExact(out), "create_fence");
             return out.get(I64, 0);
         } catch (Throwable t) { throw wrap(t); }
     }
     public boolean waitFence(long id, long timeoutNs) {
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment out = a.allocate(I32);
+        try {
+            MemorySegment out = SCRATCH.get();
             check((int) waitFence.invokeExact(id, timeoutNs, out), "wait_fence");
             return out.get(I32, 0) != 0;
         } catch (Throwable t) { throw wrap(t); }
@@ -443,8 +502,8 @@ public final class MetalNative {
         try { check((int) presentLayer.invokeExact(MemorySegment.ofAddress(layerPtr), srcTexId), "present_layer"); } catch (Throwable t) { throw wrap(t); }
     }
     public int replayMrhi(MemorySegment stream) {
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment out = a.allocate(I32);
+        try {
+            MemorySegment out = SCRATCH.get();
             check((int) replayMrhi.invokeExact(stream, stream.byteSize(), out), "replay_mrhi");
             return out.get(I32, 0);
         } catch (Throwable t) { throw wrap(t); }

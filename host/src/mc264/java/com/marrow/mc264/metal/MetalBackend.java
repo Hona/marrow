@@ -247,13 +247,17 @@ public final class MetalBackend implements GpuBackend {
         final MetalNative mtl;
         final long id;
         final int[] texelFmtByBinding;
+        final float depthBiasConst;
+        final float depthBiasSlope;
         private final long vertLib;
         private final long fragLib;
         private boolean closed;
 
-        MetalRenderPipeline(MetalNative mtl, long id, long vertLib, long fragLib, int[] texelFmtByBinding) {
+        MetalRenderPipeline(MetalNative mtl, long id, long vertLib, long fragLib, int[] texelFmtByBinding, float depthBiasConst, float depthBiasSlope) {
             this.mtl = mtl; this.id = id; this.vertLib = vertLib; this.fragLib = fragLib;
             this.texelFmtByBinding = texelFmtByBinding;
+            this.depthBiasConst = depthBiasConst;
+            this.depthBiasSlope = depthBiasSlope;
         }
 
         @Override public boolean isClosed() { return closed; }
@@ -446,6 +450,8 @@ public final class MetalBackend implements GpuBackend {
         private final Object[] uniforms = new Object[32];
         private MetalRenderPipeline currentPipe;
         private boolean uniformsDirty;
+        private float lastBiasConst;
+        private float lastBiasSlope;
 
         MetalRenderPassBackend(MetalNative mtl) { this.mtl = mtl; }
 
@@ -453,6 +459,8 @@ public final class MetalBackend implements GpuBackend {
             java.util.Arrays.fill(uniforms, null);
             currentPipe = null;
             uniformsDirty = false;
+            lastBiasConst = 0.0f;
+            lastBiasSlope = 0.0f;
         }
 
         private void flushUniforms() {
@@ -485,6 +493,11 @@ public final class MetalBackend implements GpuBackend {
         @Override public void setPipeline(BackendRenderPipeline pipe) {
             currentPipe = (MetalRenderPipeline) pipe;
             mtl.setPipeline(currentPipe.id);
+            if (currentPipe.depthBiasConst != lastBiasConst || currentPipe.depthBiasSlope != lastBiasSlope) {
+                lastBiasConst = currentPipe.depthBiasConst;
+                lastBiasSlope = currentPipe.depthBiasSlope;
+                mtl.setDepthBias(lastBiasConst, lastBiasSlope, 0.0f);
+            }
             uniformsDirty = true;
         }
         @Override public void setUniform(int slot, Object value) {
@@ -603,7 +616,7 @@ public final class MetalBackend implements GpuBackend {
             mtl.clearDepthTexture(((MetalTexture) tex).id, d);
         }
         @Override public void clearStencilTexture(GpuTexture tex, byte s) {
-            throw new UnsupportedOperationException("Standalone stencil clear is not yet wired on Metal");
+            mtl.clearStencilTexture(((MetalTexture) tex).id, Byte.toUnsignedInt(s));
         }
         @Override public void writeToBuffer(GpuBufferSlice dst, ByteBuffer data) {
             mtl.writeBuffer(((MetalBuffer) dst.buffer()).id, dst.offset(), data);
@@ -711,82 +724,102 @@ public final class MetalBackend implements GpuBackend {
             SpvcMslTranslator.TranslatedMsl vm = SpvcMslTranslator.translate(vs);
             SpvcMslTranslator.TranslatedMsl fm = SpvcMslTranslator.translate(fs);
             long vlib = mtl.createMslLibrary(vm.source());
-            long flib = mtl.createMslLibrary(fm.source());
+            long flib = 0L;
+            long pid = 0L;
+            MetalRenderPipeline pipe;
+            try {
+                flib = mtl.createMslLibrary(fm.source());
+                RenderPassLayout.Subpass sp = ci.subpass();
+                List<GpuFormat> fmts = sp.renderPassLayout().attachmentFormats();
+                int colorCount = sp.colorAttachments().size();
+                if (colorCount > 8) throw new UnsupportedOperationException("Metal supports at most 8 color attachments, got " + colorCount);
+                int dIdx = sp.depthStencilAttachment();
+                GpuFormat dFmt = (dIdx >= 0 && dIdx < fmts.size() && dIdx != RenderPassLayout.ATTACHMENT_UNUSED) ? fmts.get(dIdx) : null;
 
-            RenderPassLayout.Subpass sp = ci.subpass();
-            List<GpuFormat> fmts = sp.renderPassLayout().attachmentFormats();
-            GpuFormat cFmt = sp.colorAttachments().isEmpty() ? GpuFormat.RGBA8_UNORM : fmts.get(sp.colorAttachments().getByte(0));
-            int dIdx = sp.depthStencilAttachment();
-            GpuFormat dFmt = (dIdx >= 0 && dIdx < fmts.size() && dIdx != RenderPassLayout.ATTACHMENT_UNUSED) ? fmts.get(dIdx) : null;
-
-            DepthStencilState ds = ci.depthStencilState();
-            ColorTargetState ct = ci.colorTargetStates().isEmpty() ? ColorTargetState.DEFAULT : ci.colorTargetStates().get(0);
-            int topo = switch (ci.primitiveTopology()) {
-                case TRIANGLES, QUADS -> 0;
-                case TRIANGLE_FAN -> 5;
-                case TRIANGLE_STRIP -> 1;
-                case LINES, DEBUG_LINES -> 2;
-                case DEBUG_LINE_STRIP -> 3;
-                case POINTS -> 4;
-            };
-            long pid;
-            try (Arena arena = Arena.ofConfined()) {
-                var vbList = ci.vertexBuffers();
-                var vaList = ci.attribBindings();
-                MemorySegment vbs = vbList.isEmpty() ? MemorySegment.NULL : arena.allocate(12L * vbList.size(), 4);
-                for (int i = 0; i < vbList.size(); i++) {
-                    var vb = vbList.get(i);
-                    long o = 12L * i;
-                    vbs.set(ValueLayout.JAVA_INT, o, MetalNative.VBO_SLOT_BASE + vb.bufferSlot());
-                    vbs.set(ValueLayout.JAVA_INT, o + 4, vb.stride());
-                    vbs.set(ValueLayout.JAVA_INT, o + 8, vb.stepRate());
+                DepthStencilState ds = ci.depthStencilState();
+                int topo = switch (ci.primitiveTopology()) {
+                    case TRIANGLES, QUADS -> 0;
+                    case TRIANGLE_FAN -> 5;
+                    case TRIANGLE_STRIP -> 1;
+                    case LINES, DEBUG_LINES -> 2;
+                    case DEBUG_LINE_STRIP -> 3;
+                    case POINTS -> 4;
+                };
+                try (Arena arena = Arena.ofConfined()) {
+                    var vbList = ci.vertexBuffers();
+                    var vaList = ci.attribBindings();
+                    MemorySegment vbs = vbList.isEmpty() ? MemorySegment.NULL : arena.allocate(12L * vbList.size(), 4);
+                    for (int i = 0; i < vbList.size(); i++) {
+                        var vb = vbList.get(i);
+                        long o = 12L * i;
+                        vbs.set(ValueLayout.JAVA_INT, o, MetalNative.VBO_SLOT_BASE + vb.bufferSlot());
+                        vbs.set(ValueLayout.JAVA_INT, o + 4, vb.stride());
+                        vbs.set(ValueLayout.JAVA_INT, o + 8, vb.stepRate());
+                    }
+                    MemorySegment vas = vaList.isEmpty() ? MemorySegment.NULL : arena.allocate(16L * vaList.size(), 4);
+                    for (int i = 0; i < vaList.size(); i++) {
+                        var va = vaList.get(i);
+                        int vf = MetalNative.mapVertexFormat(va.format());
+                        if (vf == 0) throw new UnsupportedOperationException("Unsupported Metal vertex format " + va.format() + " in " + ci.name());
+                        long o = 16L * i;
+                        vas.set(ValueLayout.JAVA_INT, o, va.location());
+                        vas.set(ValueLayout.JAVA_INT, o + 4, MetalNative.VBO_SLOT_BASE + va.bufferSlot());
+                        vas.set(ValueLayout.JAVA_INT, o + 8, va.offset());
+                        vas.set(ValueLayout.JAVA_INT, o + 12, vf);
+                    }
+                    // MsysMtlColorTargetDesc (36 B): u32 format(0) + MsysMtlBlendDesc(4..36)
+                    MemorySegment cts = colorCount == 0 ? MemorySegment.NULL : arena.allocate(36L * colorCount, 4);
+                    if (colorCount > 0) cts.fill((byte) 0);
+                    List<ColorTargetState> ctStates = ci.colorTargetStates();
+                    for (int i = 0; i < colorCount; i++) {
+                        GpuFormat cFmt = fmts.get(sp.colorAttachments().getByte(i));
+                        int mf = MetalNative.mapFormat(cFmt);
+                        if (mf == 0) throw new UnsupportedOperationException("Unsupported Metal color target format " + cFmt + " in " + ci.name());
+                        ColorTargetState ct = i < ctStates.size() ? ctStates.get(i) : ColorTargetState.DEFAULT;
+                        long o = 36L * i;
+                        cts.set(ValueLayout.JAVA_INT, o, mf);
+                        cts.set(ValueLayout.JAVA_INT, o + 32, ct.writeMask());
+                        if (ct.blendFunction().isPresent()) {
+                            var bf = ct.blendFunction().get();
+                            cts.set(ValueLayout.JAVA_INT, o + 4, 1);
+                            cts.set(ValueLayout.JAVA_INT, o + 8, bf.color().sourceFactor().ordinal());
+                            cts.set(ValueLayout.JAVA_INT, o + 12, bf.color().destFactor().ordinal());
+                            cts.set(ValueLayout.JAVA_INT, o + 16, bf.color().op().ordinal());
+                            cts.set(ValueLayout.JAVA_INT, o + 20, bf.alpha().sourceFactor().ordinal());
+                            cts.set(ValueLayout.JAVA_INT, o + 24, bf.alpha().destFactor().ordinal());
+                            cts.set(ValueLayout.JAVA_INT, o + 28, bf.alpha().op().ordinal());
+                        }
+                    }
+                    pid = mtl.compilePipelineMrt(
+                        vlib, flib, vm.entryPoint(), fm.entryPoint(),
+                        MetalNative.mapFormat(dFmt),
+                        topo, ci.polygonMode() == PolygonMode.WIREFRAME, ci.cull(),
+                        dFmt != null && ds != null, dFmt != null && ds != null && ds.writeDepth(),
+                        (dFmt != null && ds != null) ? ds.depthTest().ordinal() : 0,
+                        ci.pushConstantsSize(), vbs, vbList.size(), vas, vaList.size(), cts, colorCount
+                    );
                 }
-                MemorySegment vas = vaList.isEmpty() ? MemorySegment.NULL : arena.allocate(16L * vaList.size(), 4);
-                for (int i = 0; i < vaList.size(); i++) {
-                    var va = vaList.get(i);
-                    int vf = MetalNative.mapVertexFormat(va.format());
-                    if (vf == 0) throw new UnsupportedOperationException("Unsupported Metal vertex format " + va.format() + " in " + ci.name());
-                    long o = 16L * i;
-                    vas.set(ValueLayout.JAVA_INT, o, va.location());
-                    vas.set(ValueLayout.JAVA_INT, o + 4, MetalNative.VBO_SLOT_BASE + va.bufferSlot());
-                    vas.set(ValueLayout.JAVA_INT, o + 8, va.offset());
-                    vas.set(ValueLayout.JAVA_INT, o + 12, vf);
+                int maxB = -1;
+                for (var u : ci.uniforms()) {
+                    if (u.type() == UniformType.TEXEL_BUFFER && u.binding() > maxB) maxB = u.binding();
                 }
-                MemorySegment bl = arena.allocate(32, 4);
-                bl.fill((byte) 0);
-                bl.set(ValueLayout.JAVA_INT, 28, ct.writeMask());
-                if (ct.blendFunction().isPresent()) {
-                    var bf = ct.blendFunction().get();
-                    bl.set(ValueLayout.JAVA_INT, 0, 1);
-                    bl.set(ValueLayout.JAVA_INT, 4, bf.color().sourceFactor().ordinal());
-                    bl.set(ValueLayout.JAVA_INT, 8, bf.color().destFactor().ordinal());
-                    bl.set(ValueLayout.JAVA_INT, 12, bf.color().op().ordinal());
-                    bl.set(ValueLayout.JAVA_INT, 16, bf.alpha().sourceFactor().ordinal());
-                    bl.set(ValueLayout.JAVA_INT, 20, bf.alpha().destFactor().ordinal());
-                    bl.set(ValueLayout.JAVA_INT, 24, bf.alpha().op().ordinal());
+                int[] tfMap = maxB >= 0 ? new int[maxB + 1] : new int[0];
+                for (var u : ci.uniforms()) {
+                    if (u.type() == UniformType.TEXEL_BUFFER) {
+                        int mf = MetalNative.mapFormat(u.gpuFormat());
+                        if (mf == 0) throw new UnsupportedOperationException("Unsupported Metal texel buffer format " + u.gpuFormat() + " in " + ci.name());
+                        tfMap[u.binding()] = mf;
+                    }
                 }
-                pid = mtl.compilePipelineEx(
-                    vlib, flib, vm.entryPoint(), fm.entryPoint(),
-                    MetalNative.mapFormat(cFmt), MetalNative.mapFormat(dFmt),
-                    topo, ci.polygonMode() == PolygonMode.WIREFRAME, ci.cull(),
-                    dFmt != null && ds != null, dFmt != null && ds != null && ds.writeDepth(),
-                    (dFmt != null && ds != null) ? ds.depthTest().ordinal() : 0,
-                    ci.pushConstantsSize(), vbs, vbList.size(), vas, vaList.size(), bl
-                );
+                float biasC = (dFmt != null && ds != null) ? ds.depthBiasConstant() : 0.0f;
+                float biasS = (dFmt != null && ds != null) ? ds.depthBiasScaleFactor() : 0.0f;
+                pipe = new MetalRenderPipeline(mtl, pid, vlib, flib, tfMap, biasC, biasS);
+            } catch (RuntimeException | Error ex) {
+                if (pid != 0L) mtl.destroyPipeline(pid);
+                if (flib != 0L) mtl.destroyLibrary(flib);
+                mtl.destroyLibrary(vlib);
+                throw ex;
             }
-            int maxB = -1;
-            for (var u : ci.uniforms()) {
-                if (u.type() == UniformType.TEXEL_BUFFER && u.binding() > maxB) maxB = u.binding();
-            }
-            int[] tfMap = maxB >= 0 ? new int[maxB + 1] : new int[0];
-            for (var u : ci.uniforms()) {
-                if (u.type() == UniformType.TEXEL_BUFFER) {
-                    int mf = MetalNative.mapFormat(u.gpuFormat());
-                    if (mf == 0) throw new UnsupportedOperationException("Unsupported Metal texel buffer format " + u.gpuFormat() + " in " + ci.name());
-                    tfMap[u.binding()] = mf;
-                }
-            }
-            MetalRenderPipeline pipe = new MetalRenderPipeline(mtl, pid, vlib, flib, tfMap);
             return () -> pipe;
         }
 
