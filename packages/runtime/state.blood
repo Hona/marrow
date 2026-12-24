@@ -3163,6 +3163,43 @@ pub fn rt_bridge_cmd_push(
     legacy_cmd_push(ring, opcode, flags, payload)
 }
 
+/// Returns `true` when `rt_bridge_cmd_push` has room for `opcode` with `payload_len` bytes.
+///
+/// Call it before writing data that needs the command, so a full or unbound ring leaves nothing
+/// behind. Each ring has one producer, so the room is still there for the push that follows.
+/// A `false` is reported the same way as a failed push. Returns `true` when no ring is attached.
+pub fn rt_bridge_cmd_has_space(b: HostBridge, opcode: u16, payload_len: u64) -> bool needs { sys.SysC } {
+    if b.ring_routes.is_dual {
+        let target: u64 = cmd_target_ring(b.ring_routes, b.is_server_hook, opcode)
+        if target == 0u64 {
+            let _d: bool = dual_ring_diag_push(
+                b.diag_ring_addr,
+                DIAG_SEV_WARN,
+                DIAG_NO_MOD_SLOT,
+                "CMD_RING_UNBOUND",
+                "command opcode=${opcode} has no bound domain ring",
+            )
+            return false
+        }
+        if dual_ring_cmd_has_space(target, payload_len, 0u64) {
+            return true
+        }
+        if dual_ring_hdr_valid_addr(target) {
+            dual_ring_inc_dropped(target)
+        }
+        let _d: bool = dual_ring_diag_push(
+            b.diag_ring_addr,
+            DIAG_SEV_ERROR,
+            DIAG_NO_MOD_SLOT,
+            "CMD_RING_FULL",
+            "command ring full: dropped opcode=${opcode}",
+        )
+        return false
+    }
+    let ring: u64 = if b.ring_routes.legacy_cmd != 0u64 { b.ring_routes.legacy_cmd } else { b.cmd_ring_addr }
+    ring == 0u64 || legacy_cmd_has_space(ring, payload_len)
+}
+
 /// Pops one client-domain `wire.EventRecord` from `frame_bytes`.
 ///
 /// Uses `DualRingHeader` on `HF_CLIENT_EVENT_RING_ADDR` (`0x3D0`) whenever any v2 dual ring
@@ -3455,6 +3492,20 @@ priv fn legacy_ring_read_bytes(
         sys.SysC.msys_mem_copy(data_base, mut dst[first..n])
     }
     if n < tail_room { pos + n } else { n - tail_room }
+}
+
+/// Returns `true` when `legacy_cmd_push` has room for a command of `payload_len` bytes.
+pub fn legacy_cmd_has_space(ring_addr: u64, payload_len: u64) -> bool needs { sys.SysC } {
+    if !legacy_ring_valid_addr(ring_addr, wire.CMD_RING_BYTES) || payload_len > wire.CMD_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    let w: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_WRITE_OFF)
+    let r: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_READ_OFF)
+    if w < r || (w & 7u64) != 0u64 || (r & 7u64) != 0u64 || w - r > wire.CMD_RING_DATA_BYTES {
+        return false
+    }
+    let step: u64 = wire.CMD_HEADER_BYTES + ((payload_len + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+    wire.CMD_RING_DATA_BYTES - (w - r) >= step && step <= std.u64.MAX - w
 }
 
 /// Pushes a single framed command into a legacy Wave 1 256-byte-header `CmdRing` at `ring_addr`.

@@ -9448,6 +9448,72 @@ test "net_send_server_waits_for_the_local_player" {
     }
 }
 
+test "net_send_queues_nothing_when_the_command_ring_is_full" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+        let sc: u64 = lt_alloc_ring(256u64)
+        let cc: u64 = lt_alloc_ring(256u64)
+        let dg: u64 = lt_alloc_ring(65536u64)
+        let legacy: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        let arena: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        assert legacy != 0u64 && arena != 0u64
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(legacy)
+        defer RtC.mrt_free(arena)
+        let ch: u64 = marrow.channel_hash("demo:full")
+        let pbuf: [u8; 16] = [0u8; 16]
+        let none: [u8; 0] = []
+
+        rt_slot_put<HostBridge>(bh, HostBridge.new())
+        // Mode 0: full dual rings, 1: dual rings that are not bound, 2: a full legacy ring.
+        for mode in [0u32, 1u32, 2u32] {
+            let b: HostBridge = HostBridge.new()
+            b.is_server_hook = true
+            b.packet_arena_addr = arena
+            if mode < 2u32 {
+                b.ring_routes.is_dual = true
+                b.diag_ring_addr = dg
+                if mode == 0u32 {
+                    b.ring_routes.server_cmd = sc
+                    b.ring_routes.client_cmd = cc
+                    while dual_ring_cmd_push(sc, wire.CMD_CHAT, 0u16, none) {}
+                    while dual_ring_cmd_push(cc, wire.CMD_CHAT, 0u16, none) {}
+                }
+            } else {
+                b.ring_routes.legacy_cmd = legacy
+                while legacy_cmd_push(legacy, wire.CMD_CHAT, 0u16, none) {}
+            }
+            let _old: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move b)
+            provide { RuntimeHost(bh) } {
+                assert !RtHost.send_to(7u32, ch, "to")
+                assert raw_packet_peek_head(arena + wire.PACKET_S2C_OFF, mut pbuf) is .None
+                assert !RtHost.send_all(ch, "all")
+                assert raw_packet_peek_head(arena + wire.PACKET_S2C_OFF, mut pbuf) is .None
+                assert !RtHost.send_tracking(0i32, 1i32, 2i32, ch, "track")
+                assert raw_packet_peek_head(arena + wire.PACKET_S2C_OFF, mut pbuf) is .None
+            }
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+            bc.is_server_hook = false
+            bc.is_headless_sim = true
+            rt_slot_put<HostBridge>(bh, move bc)
+            provide { RuntimeHost(bh) } {
+                assert !RtHost.send_server(ch, "server")
+            }
+            assert raw_packet_peek_head(arena + wire.PACKET_C2S_OFF, mut pbuf) is .None
+            // The filling push and each refused send count as dropped.
+            if mode == 0u32 { assert dual_ring_dropped(sc) == 4u64 && dual_ring_dropped(cc) == 2u64 }
+        }
+    }
+}
 test "f1_net_send_server_sender_stamp_and_peek_targeted_pop" {
     provide { sys.SysC, RtC } {
         ensure_slots()

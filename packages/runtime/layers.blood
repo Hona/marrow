@@ -527,14 +527,10 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         if arena == 0u64 || player_id == NET_TARGET_TRACKING || player_id == NET_TARGET_SKIP_LOCAL {
             return false
         }
-        let ok: bool = raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, player_id, payload)
-        if ok && rt_bridge_has_cmd_ring(b_sl18[0u64]) {
-            let empty: [u8; 0] = []
-            if !rt_bridge_cmd_push(b_sl18[0u64], wire.CMD_NET_SEND, 0u16, empty) {
-                return false
-            }
-        }
-        ok
+        let empty: [u8; 0] = []
+        rt_bridge_cmd_has_space(b_sl18[0u64], wire.CMD_NET_SEND, 0u64)
+            && raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, player_id, payload)
+            && rt_bridge_cmd_push(b_sl18[0u64], wire.CMD_NET_SEND, 0u16, empty)
     }
     fn send_all(channel: u64, payload: [u8]) -> bool {
         let b_bx19: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
@@ -544,14 +540,10 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         if arena == 0u64 {
             return false
         }
-        let ok: bool = raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, 0u32, payload)
-        if ok && rt_bridge_has_cmd_ring(b_sl19[0u64]) {
-            let empty: [u8; 0] = []
-            if !rt_bridge_cmd_push(b_sl19[0u64], wire.CMD_NET_SEND, 0u16, empty) {
-                return false
-            }
-        }
-        ok
+        let empty: [u8; 0] = []
+        rt_bridge_cmd_has_space(b_sl19[0u64], wire.CMD_NET_SEND, 0u64)
+            && raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, 0u32, payload)
+            && rt_bridge_cmd_push(b_sl19[0u64], wire.CMD_NET_SEND, 0u16, empty)
     }
     fn send_tracking(dim: i32, cx: i32, cz: i32, channel: u64, payload: [u8]) -> bool {
         let b_bx20: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
@@ -561,17 +553,13 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         if arena == 0u64 {
             return false
         }
-        let ok: bool = raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, NET_TARGET_TRACKING, payload)
-        if ok && rt_bridge_has_cmd_ring(b_sl20[0u64]) {
-            let meta: [u8; 12] = [0u8; 12]
-            wire.put_i32_le(mut meta, 0u64, dim)
-            wire.put_i32_le(mut meta, 4u64, cx)
-            wire.put_i32_le(mut meta, 8u64, cz)
-            if !rt_bridge_cmd_push(b_sl20[0u64], wire.CMD_NET_SEND, NET_SEND_FLAG_TRACKING, meta) {
-                return false
-            }
-        }
-        ok
+        let meta: [u8; 12] = [0u8; 12]
+        wire.put_i32_le(mut meta, 0u64, dim)
+        wire.put_i32_le(mut meta, 4u64, cx)
+        wire.put_i32_le(mut meta, 8u64, cz)
+        rt_bridge_cmd_has_space(b_sl20[0u64], wire.CMD_NET_SEND, NET_SEND_TRACKING_BYTES)
+            && raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, NET_TARGET_TRACKING, payload)
+            && rt_bridge_cmd_push(b_sl20[0u64], wire.CMD_NET_SEND, NET_SEND_FLAG_TRACKING, meta)
     }
     fn send_server(channel: u64, payload: [u8]) -> bool {
         let b_bx21: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
@@ -585,14 +573,10 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         if sender == 0u32 && !b_sl21[0u64].is_server_hook && !b_sl21[0u64].is_headless_sim {
             return false  // there is no local player yet, and the server could not tell who sent it
         }
-        let ok: bool = raw_packet_push(arena + wire.PACKET_C2S_OFF, channel, sender, payload)
-        if ok && rt_bridge_has_cmd_ring(b_sl21[0u64]) {
-            let empty: [u8; 0] = []
-            if !rt_bridge_cmd_push(b_sl21[0u64], wire.CMD_NET_SEND, 0u16, empty) {
-                return false
-            }
-        }
-        ok
+        let empty: [u8; 0] = []
+        rt_bridge_cmd_has_space(b_sl21[0u64], wire.CMD_NET_SEND, 0u64)
+            && raw_packet_push(arena + wire.PACKET_C2S_OFF, channel, sender, payload)
+            && rt_bridge_cmd_push(b_sl21[0u64], wire.CMD_NET_SEND, 0u16, empty)
     }
     fn recv(channel: u64, mut out: [u8]) -> Option<(u32, u32)> {
         let b_bx22: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
