@@ -1,0 +1,30 @@
+name: Cancel closed PR CI
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  actions: write
+
+jobs:
+  cancel:
+    name: Cancel stale CI runs for closed PR
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Cancel queued and in-progress CI runs for PR branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          for st in queued in_progress pending waiting; do
+            ids="$(gh run list --repo "$REPO" --workflow ci.yml --branch "$BRANCH" --event pull_request --status "$st" --limit 20 --json databaseId --jq '.[].databaseId' || true)"
+            for id in $ids; do
+              echo "Cancelling CI run $id ($st) for closed PR branch $BRANCH"
+              gh run cancel "$id" --repo "$REPO" || true
+            done
+          done
