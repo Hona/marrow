@@ -8,15 +8,25 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeSet;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponentPatch;
 import net.minecraft.core.component.DataComponentType;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.locale.Language;
+import net.minecraft.nbt.ByteArrayTag;
+import net.minecraft.nbt.CollectionTag;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.IntArrayTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.LongArrayTag;
+import net.minecraft.nbt.StringTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.network.Filterable;
@@ -27,6 +37,7 @@ import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.alchemy.Potion;
 import net.minecraft.world.item.alchemy.PotionContents;
+import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.item.component.ItemLore;
 import net.minecraft.world.item.component.WritableBookContent;
 import net.minecraft.world.item.component.WrittenBookContent;
@@ -151,7 +162,102 @@ final class Mc264ItemDetails {
         return s != null ? s : "";
     }
 
-    private static int encodeStack(EncodeScratch sc, long ownerId, int slot, ItemStack stack) {
+    /**
+     * Returns the stack's {@code CUSTOM_DATA} as SNBT for {@code ITEM_TEXT_CUSTOM_DATA}, without the entries
+     * Marrow keeps there, or {@code null} when nothing is left. Stops soon after
+     * {@link ItemDetailsCodec#MAX_TOTAL_TEXT_BYTES}, which the codec then reports as too large.
+     */
+    static String customDataSnbt(ItemStack stack) {
+        CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+        if (data == null) {
+            return null;
+        }
+        CompoundTag tag = data.copyTag();
+        if (tag.keySet().removeIf(Mc264ItemDetails::isMarrowDataKey) && tag.isEmpty()) {
+            return null;
+        }
+        StringBuilder out = new StringBuilder();
+        appendSnbt(out, tag);
+        return out.toString();
+    }
+
+    /** Matches {@code marrow:mcp1} and the {@code marrow_mcp1} family of {@code custom_data.blood}. */
+    private static boolean isMarrowDataKey(String key) {
+        return key.equals(Mc264StackSerializer.CUSTOM_DATA_RAW_MCP1_TAG)
+            || key.startsWith("marrow_") && key.endsWith("mcp1");
+    }
+
+    /**
+     * Appends {@code tag} in the form {@code nbt.parse_snbt} reads. {@link Tag#toString()} is no option: it
+     * has no size limit and prints lists of mixed types and control characters that parser rejects.
+     */
+    private static void appendSnbt(StringBuilder out, Tag tag) {
+        if (tag instanceof CompoundTag compound) {
+            out.append('{');
+            String sep = "";
+            for (String key : new TreeSet<>(compound.keySet())) {
+                if (out.length() > ItemDetailsCodec.MAX_TOTAL_TEXT_BYTES) {
+                    return;
+                }
+                out.append(sep);
+                appendQuoted(out, key);
+                out.append(':');
+                appendSnbt(out, compound.get(key));
+                sep = ",";
+            }
+            out.append('}');
+        } else if (tag instanceof CollectionTag list) {
+            out.append(list instanceof ByteArrayTag ? "[B;"
+                : list instanceof IntArrayTag ? "[I;"
+                : list instanceof LongArrayTag ? "[L;" : "[");
+            // Like the binary format, a list of mixed types holds its non-compounds as {"":value}.
+            boolean compounds = list instanceof ListTag
+                && (list.stream().map(Tag::getId).distinct().limit(2).count() > 1
+                    || !list.isEmpty() && list.get(0) instanceof CompoundTag);
+            String sep = "";
+            for (Tag element : list) {
+                if (out.length() > ItemDetailsCodec.MAX_TOTAL_TEXT_BYTES) {
+                    return;
+                }
+                out.append(sep);
+                boolean wrap = compounds
+                    && !(element instanceof CompoundTag c && (c.size() != 1 || !c.contains("")));
+                if (wrap) {
+                    out.append("{\"\":");
+                }
+                appendSnbt(out, element);
+                if (wrap) {
+                    out.append('}');
+                }
+                sep = ",";
+            }
+            out.append(']');
+        } else if (tag instanceof StringTag string) {
+            appendQuoted(out, string.value());
+        } else {
+            out.append(tag);
+        }
+    }
+
+    private static void appendQuoted(StringBuilder out, String s) {
+        out.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < ' ') {
+                out.append("\\u").append(HexFormat.of().toHexDigits(c));
+            } else {
+                if (c == '"' || c == '\\') {
+                    out.append('\\');
+                }
+                out.append(c);
+            }
+        }
+        out.append('"');
+    }
+
+    private static int encodeStack(
+        EncodeScratch sc, long ownerId, int slot, ItemStack stack, String customData
+    ) {
         byte[] dst = sc.ensureRecBuf();
         sc.lore.clear();
         sc.pages.clear();
@@ -299,6 +405,7 @@ final class Mc264ItemDetails {
             bookAuthor,
             sc.lore,
             sc.pages,
+            customData,
             false
         );
         sc.lore.clear();
@@ -314,7 +421,8 @@ final class Mc264ItemDetails {
         if (sc == null || stack == null || stack.isEmpty()) {
             return false;
         }
-        int len = encodeStack(sc, 0L, 0, stack);
+        // The summary has no text, and custom data already sets FLAG_HAS_OTHER as a patched component.
+        int len = encodeStack(sc, 0L, 0, stack, null);
         return len > 0
             && ItemDetailsCodec.copySummaryFromMid1Set(sc.recBuf, len, dst, off) == ItemDetailsCodec.SUMMARY_BYTES;
     }
@@ -459,7 +567,7 @@ final class Mc264ItemDetails {
                         }
                     }
                 } else {
-                    int n = encodeStack(scratch, eid, s, cur);
+                    int n = encodeStack(scratch, eid, s, cur, customDataSnbt(cur));
                     if (n > 0 && runtime.publishPlayerItemDetails(scratch.recBuf, 0, n)) {
                         if (prev == null) {
                             prev = new ItemStack[PlayerInvSync.PLAYER_TOTAL_SLOTS];
@@ -570,7 +678,7 @@ final class Mc264ItemDetails {
                         }
                     }
                 } else {
-                    int n = encodeStack(scratch, ownerId, i, cur);
+                    int n = encodeStack(scratch, ownerId, i, cur, customDataSnbt(cur));
                     if (n > 0 && runtime.publishMenuItemDetails(scratch.recBuf, 0, n)) {
                         if (slots == null) {
                             slots = new ItemStack[MENU_MAX_SLOTS];

@@ -3529,6 +3529,62 @@ test "get_blocks_bulk_uniform_pal4_pal8_dense_and_unloaded" {
     assert edge[0u64] == BLOCK_UNLOADED && edge[1u64] == BLOCK_UNLOADED
 }
 
+/// Appends `data` to a `MID1_OP_SET` record as its custom data and writes `len_field` as its length.
+priv fn wm_with_custom_data(rec: [u8], data: [u8], len_field: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rec.len() + data.len())
+    b.push_bytes(rec[0u64..58u64])
+    b.push_u16_le(len_field.to_u16())
+    b.push_bytes(rec[60u64..rec.len()])
+    b.push_bytes(data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "mid1 custom data is stored whole or reported as too large" {
+    let store: ItemDetailsStore = ItemDetailsStore.new(4u64, 131_072u64)
+    let .Some(rec) = encode_mid1_set(
+        7u64, 0u32, 1u32, 0u32, 0u32, ITEM_FLAG_HAS_OTHER, 0u64, [], "Sword", "", "", "", ["Lore"], ["Page"],
+    ) else {
+        assert false
+        return
+    }
+    let snbt: str = "{\"id\":\"剑\",\"n\":[I;1,2]}"
+    let raw: [u8] = snbt
+    let full: Vec<u8> = wm_with_custom_data(rec.view_of(), raw, raw.len())
+    assert item_details_apply_mid1(mut store, full.view_of(), 42u32, false, true, 0u64)
+    let out: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    assert item_details_get_text(store, 7u64, 0u32, ITEM_TEXT_CUSTOM_DATA, 0u32, mut out.view_of_mut()) == raw.len().to_u32()
+    assert std.text.from_utf8_lossy(out.view_of()[0u64..raw.len()]) == snbt
+    assert item_details_get_text(store, 7u64, 0u32, ITEM_TEXT_CUSTOM_DATA, 1u32, mut out.view_of_mut()) == 0u32
+    // The text before it still reads the same.
+    assert item_details_get_text(store, 7u64, 0u32, ITEM_TEXT_BOOK_PAGE, 0u32, mut out.view_of_mut()) == 4u32
+    assert std.text.from_utf8_lossy(out.view_of()[0u64..4u64]) == "Page"
+
+    // Wrong lengths and a cut code point are rejected.
+    assert !item_details_apply_mid1(mut store, wm_with_custom_data(rec.view_of(), raw, raw.len() - 1u64).view_of(), 42u32, false, true, 0u64)
+    assert !item_details_apply_mid1(mut store, wm_with_custom_data(rec.view_of(), raw, raw.len() + 1u64).view_of(), 42u32, false, true, 0u64)
+    assert !item_details_apply_mid1(mut store, wm_with_custom_data(rec.view_of(), raw[0u64..8u64], 8u64).view_of(), 42u32, false, true, 0u64)
+    assert !item_details_apply_mid1(mut store, wm_with_custom_data(rec.view_of(), raw, MID1_CUSTOM_DATA_TOO_LARGE).view_of(), 42u32, false, true, 0u64)
+
+    // The largest text that fits beside the 13 other bytes, one byte more, and the marker for too large.
+    let big: Vec<u8> = Vec.filled<u8>(MID1_MAX_TOTAL_TEXT_BYTES, 'x')
+    let fit: u64 = MID1_MAX_TOTAL_TEXT_BYTES - 13u64
+    assert item_details_apply_mid1(mut store, wm_with_custom_data(rec.view_of(), big.view_of()[0u64..fit], fit).view_of(), 42u32, false, true, 0u64)
+    assert item_details_get_text(store, 7u64, 0u32, ITEM_TEXT_CUSTOM_DATA, 0u32, mut out.view_of_mut()) == fit.to_u32()
+    assert !item_details_apply_mid1(mut store, wm_with_custom_data(rec.view_of(), big.view_of()[0u64..fit + 1u64], fit + 1u64).view_of(), 42u32, false, true, 0u64)
+    let none: [u8; 0] = []
+    assert item_details_apply_mid1(mut store, wm_with_custom_data(rec.view_of(), none, MID1_CUSTOM_DATA_TOO_LARGE).view_of(), 42u32, false, true, 0u64)
+    let untouched: [u8; 2] = ['a', 'b']
+    assert item_details_get_text(store, 7u64, 0u32, ITEM_TEXT_CUSTOM_DATA, 0u32, mut untouched) == MID1_MAX_TOTAL_TEXT_BYTES.to_u32() + 1u32
+    assert untouched[0u64] == 'a' && untouched[1u64] == 'b'
+
+    // A store without room for the data keeps the rest of the stack.
+    let tight: ItemDetailsStore = ItemDetailsStore.new(4u64, 200u64)
+    assert item_details_apply_mid1(mut tight, wm_with_custom_data(rec.view_of(), big.view_of()[0u64..fit], fit).view_of(), 42u32, false, true, 0u64)
+    assert item_details_get_text(tight, 7u64, 0u32, ITEM_TEXT_CUSTOM_DATA, 0u32, mut out.view_of_mut()) == MID1_MAX_TOTAL_TEXT_BYTES.to_u32() + 1u32
+    assert item_details_get_text(tight, 7u64, 0u32, ITEM_TEXT_BOOK_PAGE, 0u32, mut out.view_of_mut()) == 4u32
+    assert std.text.from_utf8_lossy(out.view_of()[0u64..4u64]) == "Page"
+}
+
 @budget(max_heap_allocs: 0)
 priv fn wm_check_item_reads_zero_alloc(
     store: ItemDetailsStore,
@@ -3598,7 +3654,8 @@ test "issue_255_mid1_codec_store_bounds_and_player_mirror" {
     assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_LORE, 2u32, mut empty) == 0u32
     assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_BOOK_PAGE, 1u32, mut empty) == 0u32
     assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_BOOK_PAGE, 3u32, mut empty) == 0u32
-    assert item_details_get_text(store, 42u64, 3u32, 6u8, 0u32, mut empty) == 0u32
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_CUSTOM_DATA, 0u32, mut empty) == 0u32
+    assert item_details_get_text(store, 42u64, 3u32, ITEM_TEXT_KIND_COUNT, 0u32, mut empty) == 0u32
     let e1: [MirroredItemEnchantment; 1] = [mirrored_item_enchantment_empty(); 1]
     assert item_details_get_enchantments(store, 42u64, 3u32, mut e1) == 1u32
     assert e1[0u64] == enchs[0u64]

@@ -13882,7 +13882,14 @@ test "issue_255_player_and_menu_item_details_rings_and_vtable" {
         }
         assert dual_ring_push(mid_addr, stale_m.view_of())
         assert dual_ring_push(mid_addr, m_rec0.view_of())
-        assert dual_ring_push(mid_addr, m_rec1.view_of())
+        // Slot 1 carries custom data, first whole and later marked as too large.
+        let snbt: [u8] = "{\"id\":\"PEARL\"}"
+        let m_data: Vec<u8> = m_rec1.clone()
+        wire.put_u16_le(mut m_data.view_of_mut(), 58u64, snbt.len().to_u16())
+        for b in snbt { m_data.push(b) }
+        let m_large: Vec<u8> = m_rec1.clone()
+        wire.put_u16_le(mut m_large.view_of_mut(), 58u64, world_mirror.MID1_CUSTOM_DATA_TOO_LARGE.to_u16())
+        assert dual_ring_push(mid_addr, m_data.view_of())
 
         provide { marrow.VtableInvoker = LtMrtInvoker } {
             provide {
@@ -13922,6 +13929,18 @@ test "issue_255_player_and_menu_item_details_rings_and_vtable" {
                 let mbuf: Vec<u8> = Vec.filled<u8>(350u64, 0u8)
                 assert marrow.Ui.menu_item_text(0u32, marrow.ITEM_TEXT_BOOK_PAGE, 0u32, mut mbuf.view_of_mut()) == 320u32
                 assert std.text.from_utf8_lossy(mbuf.view_of()[0u64..320u64]) == long_page
+
+                // Custom data: absent, whole, and too large for every read size.
+                assert marrow.Ui.menu_item_text(0u32, marrow.ITEM_TEXT_CUSTOM_DATA, 0u32, mut mbuf.view_of_mut()) == 0u32
+                assert marrow.Ui.menu_item_text(1u32, marrow.ITEM_TEXT_CUSTOM_DATA, 0u32, mut mbuf.view_of_mut()) == snbt.len().to_u32()
+                assert std.text.from_utf8_lossy(mbuf.view_of()[0u64..snbt.len()]) == "{\"id\":\"PEARL\"}"
+                assert dual_ring_push(mid_addr, m_large.view_of())
+                let too_large: u32 = marrow.ITEM_MAX_TOTAL_TEXT_BYTES + 1u32
+                assert marrow.Ui.menu_item_text(1u32, marrow.ITEM_TEXT_CUSTOM_DATA, 0u32, mut empty) == too_large
+                assert marrow.Ui.menu_item_text(1u32, marrow.ITEM_TEXT_CUSTOM_DATA, 0u32, mut mbuf.view_of_mut()) == too_large
+                assert mbuf[0u64] == 0u8
+                let whole: Vec<u8> = Vec.filled<u8>(40_000u64, 0u8)
+                assert marrow.Ui.menu_item_text(1u32, marrow.ITEM_TEXT_CUSTOM_DATA, 0u32, mut whole.view_of_mut()) == too_large
 
                 // Emptying slot 1 in MMN1 clears its details immediately.
                 let sn2: u64 = rt_menu_encode_open(mut snap, info12, marrow.stack_handle_empty(), [sh, marrow.stack_handle_empty()], [], [])

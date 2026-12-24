@@ -2037,7 +2037,7 @@ public final class HostCoreRuntimeTest {
             new long[] { sharp, mend }, new int[] { 5, 1 }, 2,
             "Dawnbreaker", "Dawnbreaker", "Chronicle", "Alex",
             List.of("Line one", "Line two"), List.of("Page 1", "", "Page 3"),
-            false
+            null, false
         );
         int expectedLen = 20 + 40 + 2 * 12 + (2 + 3) * 2 + 11 + 11 + 9 + 4 + 8 + 8 + 6 + 0 + 6;
         checkEq(expectedLen, len, "i255: OP_SET exact byte length");
@@ -2060,14 +2060,14 @@ public final class HostCoreRuntimeTest {
         checkEq(0, ItemDetailsCodec.encodeSet(new byte[len - 1], 1L, 0, 1, 0, 0, 0, 0L,
             new long[] { sharp, mend }, new int[] { 5, 1 }, 2,
             "Dawnbreaker", "Dawnbreaker", "Chronicle", "Alex",
-            List.of("Line one", "Line two"), List.of("Page 1", "", "Page 3"), false), "i255: short dst rejected");
+            List.of("Line one", "Line two"), List.of("Page 1", "", "Page 3"), null, false), "i255: short dst rejected");
 
         // 3. UTF-8 boundary-safe truncation (3-byte CJK + 4-byte surrogate pair) and 100-page malicious book cap.
         String cjk = "\u4E2D".repeat(200); // 600 UTF-8 bytes > MAX_NAME_BYTES (512); 170 * 3 = 510
         String emoji = "\uD83D\uDD25".repeat(200); // 800 UTF-8 bytes > 512; 128 * 4 = 512 (and 256 for title)
         int uLen = ItemDetailsCodec.encodeSet(
             buf, 1L, 0, 1, 0, 0, 0, 0L, null, null, 0,
-            cjk, "a" + emoji, emoji, "", List.of(), List.of(), false
+            cjk, "a" + emoji, emoji, "", List.of(), List.of(), null, false
         );
         check(uLen > 60 && uLen <= ItemDetailsCodec.MID1_MAX_RECORD_BYTES, "i255: utf8 set encoded");
         checkEq(ItemDetailsCodec.FLAG_HAS_OTHER, Xxh64.le32(buf, 32), "i255: truncation sets FLAG_HAS_OTHER");
@@ -2091,7 +2091,7 @@ public final class HostCoreRuntimeTest {
         }
         int bLen = ItemDetailsCodec.encodeSet(
             buf, 9L, 0, 1, 0, 0, 0, 0L, null, null, 0,
-            "Big Book", "", "Big Book", "Evil", List.of(), hugePages, false
+            "Big Book", "", "Big Book", "Evil", List.of(), hugePages, null, false
         );
         check(bLen > 60 && bLen <= ItemDetailsCodec.MID1_MAX_RECORD_BYTES, "i255: huge book bounded <= 36 KiB");
         checkEq(ItemDetailsCodec.FLAG_HAS_OTHER, Xxh64.le32(buf, 32), "i255: huge book sets FLAG_HAS_OTHER");
@@ -2108,6 +2108,25 @@ public final class HostCoreRuntimeTest {
             pCur += pl;
         }
         checkEq(bLen, pCur, "i255: huge book exact end offset");
+
+        // Custom data is the last text, and is written whole or marked as too large.
+        String snbt = "{\"id\":\"\u4E2D\"}";
+        int budget = ItemDetailsCodec.MAX_TOTAL_TEXT_BYTES - 5;
+        for (String data : new String[] {
+            snbt, "x".repeat(budget), "x".repeat(budget + 1), "\u4E2D".repeat(budget / 3 + 1), null
+        }) {
+            int dLen = ItemDetailsCodec.encodeSet(
+                buf, 1L, 0, 1, 0, 0, 0, 0L, null, null, 0,
+                "Stone", "", "", "", List.of(), List.of(), data, false
+            );
+            byte[] utf8 = data == null ? new byte[0] : data.getBytes(StandardCharsets.UTF_8);
+            boolean fits = utf8.length <= budget;
+            checkEq(65 + (fits ? utf8.length : 0), dLen, "custom data: record length for " + utf8.length + " bytes");
+            checkEq(fits ? utf8.length : ItemDetailsCodec.CUSTOM_DATA_TOO_LARGE,
+                (buf[58] & 0xFF) | ((buf[59] & 0xFF) << 8), "custom data: length field for " + utf8.length + " bytes");
+            checkEq(fits ? 0 : ItemDetailsCodec.FLAG_HAS_OTHER, Xxh64.le32(buf, 32), "custom data: too large sets HAS_OTHER");
+            check(!fits || java.util.Arrays.equals(utf8, java.util.Arrays.copyOfRange(buf, 65, dLen)), "custom data: bytes");
+        }
 
         // 4. Lazy SidebandRing publish, isUiActive/isWorldReadActive, disconnect CLEAR_ALL, shutdown clear.
         for (boolean dedicated : new boolean[] { true, false }) {
@@ -2187,7 +2206,7 @@ public final class HostCoreRuntimeTest {
             ItemDetailsCodec.FLAG_CUSTOM_NAME | ItemDetailsCodec.FLAG_UNBREAKABLE,
             0x0102_0304_0506_0708L,
             new long[] { 11L, 22L }, new int[] { 1, 5 }, 2,
-            "Blade", "Blade", "", "", java.util.List.of("line1"), java.util.List.of(), false
+            "Blade", "Blade", "", "", java.util.List.of("line1"), java.util.List.of(), null, false
         );
         check(mLen >= 60, "i329: mid1 encoded");
         byte[] sum = new byte[ItemDetailsCodec.SUMMARY_BYTES];
