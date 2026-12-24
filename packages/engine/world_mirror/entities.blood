@@ -1107,6 +1107,35 @@ pub const MEM1_FLAG_HAS_PLAYER_NAMES: u16 = 1u16 << 5u16
 /// Maximum byte size of one `MEM1` player profile name trailer record (`1` length byte + `64` UTF-8 bytes).
 pub const MEM1_PLAYER_NAME_MAX_RECORD_BYTES: u64 = 1u64 + PLAYER_NAME_MAX_BYTES
 
+/// `MEM1` header flag bit 6: a 4-byte count header plus `vitals_count` 128-byte
+/// (`entity_id: u64` + 120-byte `MirroredPlayerVitals`) records follow earlier sections.
+pub const MEM1_FLAG_HAS_PLAYER_VITALS: u16 = 1u16 << 6u16
+
+/// `MEM1` header flag bit 7: a 4-byte count header plus `player_eff_count` variable-length
+/// per-player active effect records (`entity_id: u64`, `effect_count: u16`, `pad: u16`,
+/// followed by `effect_count` 16-byte `MirroredActiveEffect` entries, capped at `64`) follow.
+pub const MEM1_FLAG_HAS_PLAYER_EFFECTS: u16 = 1u16 << 7u16
+
+/// Fixed little-endian byte size of the `MEM1` player vitals trailer header (`4` bytes).
+///
+/// Layout: `vitals_count: u16 @ 0`, `pad: u16 @ 2`.
+pub const MEM1_PLAYER_VITALS_HEADER_BYTES: u64 = 4u64
+
+/// Fixed little-endian byte size of one `MEM1` player vitals trailer record (`128` bytes).
+///
+/// Layout: `entity_id: u64 @ 0`, `vitals: [u8; 120] @ 8`.
+pub const MEM1_PLAYER_VITALS_RECORD_BYTES: u64 = 8u64 + PLAYER_VITALS_BYTES
+
+/// Fixed little-endian byte size of the `MEM1` player effects trailer header (`4` bytes).
+///
+/// Layout: `player_eff_count: u16 @ 0`, `pad: u16 @ 2`.
+pub const MEM1_PLAYER_EFFECTS_HEADER_BYTES: u64 = 4u64
+
+/// Fixed little-endian byte size of one per-player `MEM1` effects entry header (`12` bytes).
+///
+/// Layout: `entity_id: u64 @ 0`, `effect_count: u16 @ 8` (`0..=64`), `pad: u16 @ 10`.
+pub const MEM1_PLAYER_EFFECTS_ENTRY_HEADER_BYTES: u64 = 12u64
+
 /// Fixed little-endian byte size of one trailing `MEM1` passenger-link record (`16` bytes).
 pub const MEM1_PASSENGER_LINK_BYTES: u64 = 16u64
 
@@ -1326,14 +1355,111 @@ pub fn encode_entity_mirror_player_name(mut dst: [u8], off: u64, name: str) -> u
     need
 }
 
+/// Writes the 4-byte little-endian `MEM1` player vitals trailer header at `off` in `dst`.
+/// Returns `false` if `dst` is too short.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_player_vitals_header(mut dst: [u8], off: u64, vitals_count: u16) -> bool {
+    if off > dst.len() || dst.len() - off < MEM1_PLAYER_VITALS_HEADER_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, off + 0u64, vitals_count)
+    wire.put_u16_le(mut dst, off + 2u64, 0u16)
+    true
+}
+
+/// Writes one 128-byte little-endian `MEM1` player vitals trailer record (`entity_id` + 120-byte
+/// `MirroredPlayerVitals`) at `off` in `dst`. Returns `false` if `dst` is too short.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_player_vitals(
+    mut dst: [u8],
+    off: u64,
+    entity_id: u64,
+    v: MirroredPlayerVitals,
+) -> bool {
+    if off > dst.len() || dst.len() - off < MEM1_PLAYER_VITALS_RECORD_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, off + 0u64, entity_id)
+    let p: u64 = off + 8u64
+    wire.put_f32_le(mut dst, p + 0u64, v.health)
+    wire.put_f32_le(mut dst, p + 4u64, v.max_health)
+    wire.put_f32_le(mut dst, p + 8u64, v.absorption)
+    wire.put_u32_le(mut dst, p + 12u64, v.food)
+    wire.put_f32_le(mut dst, p + 16u64, v.saturation)
+    wire.put_i32_le(mut dst, p + 20u64, v.air)
+    wire.put_i32_le(mut dst, p + 24u64, v.max_air)
+    wire.put_u32_le(mut dst, p + 28u64, v.armor)
+    wire.put_f64_le(mut dst, p + 32u64, v.vx)
+    wire.put_f64_le(mut dst, p + 40u64, v.vy)
+    wire.put_f64_le(mut dst, p + 48u64, v.vz)
+    wire.put_u32_le(mut dst, p + 56u64, v.flags)
+    dst[p + 60u64] = v.game_mode
+    dst[p + 61u64] = v.target_kind
+    dst[p + 62u64] = v.target_face
+    dst[p + 63u64] = 0u8
+    wire.put_u64_le(mut dst, p + 64u64, v.vehicle)
+    wire.put_f64_le(mut dst, p + 72u64, v.target_x)
+    wire.put_f64_le(mut dst, p + 80u64, v.target_y)
+    wire.put_f64_le(mut dst, p + 88u64, v.target_z)
+    wire.put_i32_le(mut dst, p + 96u64, v.target_bx)
+    wire.put_i32_le(mut dst, p + 100u64, v.target_by)
+    wire.put_i32_le(mut dst, p + 104u64, v.target_bz)
+    wire.put_u32_le(mut dst, p + 108u64, 0u32)
+    wire.put_u64_le(mut dst, p + 112u64, v.target_entity)
+    true
+}
+
+/// Writes the 4-byte little-endian `MEM1` player effects trailer header at `off` in `dst`.
+/// Returns `false` if `dst` is too short.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_player_effects_header(mut dst: [u8], off: u64, player_eff_count: u16) -> bool {
+    if off > dst.len() || dst.len() - off < MEM1_PLAYER_EFFECTS_HEADER_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, off + 0u64, player_eff_count)
+    wire.put_u16_le(mut dst, off + 2u64, 0u16)
+    true
+}
+
+/// Writes one per-player `MEM1` active effects entry (12-byte header + up to `PLAYER_MAX_EFFECTS`
+/// 16-byte `MirroredActiveEffect` records) at `off` in `dst`. Returns bytes written, or `0` if
+/// `dst` is too short.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_player_effects(
+    mut dst: [u8],
+    off: u64,
+    entity_id: u64,
+    effs: [MirroredActiveEffect],
+) -> u64 {
+    let n: u64 = if effs.len() > PLAYER_MAX_EFFECTS { PLAYER_MAX_EFFECTS } else { effs.len() }
+    let need: u64 = MEM1_PLAYER_EFFECTS_ENTRY_HEADER_BYTES + n * PLAYER_EFFECT_BYTES
+    if off > dst.len() || dst.len() - off < need {
+        return 0u64
+    }
+    wire.put_u64_le(mut dst, off + 0u64, entity_id)
+    wire.put_u16_le(mut dst, off + 8u64, n.to_u16())
+    wire.put_u16_le(mut dst, off + 10u64, 0u16)
+    let i: u64 = 0u64
+    while i < n {
+        let ep: u64 = off + MEM1_PLAYER_EFFECTS_ENTRY_HEADER_BYTES + i * PLAYER_EFFECT_BYTES
+        wire.put_u64_le(mut dst, ep + 0u64, effs[i].effect_hash)
+        wire.put_u32_le(mut dst, ep + 8u64, effs[i].amplifier)
+        wire.put_i32_le(mut dst, ep + 12u64, effs[i].duration_ticks)
+        i += 1u64
+    }
+    need
+}
+
 /// Validates and decodes one `MEM1` batch frame into `em` and `pm`.
 ///
 /// Rejects malformed magic, truncated/trailing bytes, or counts exceeding `MAX_PLAYERS` /
 /// `MAX_ENTITIES`. Individual records with `entity_id == 0` or non-finite floats are skipped
 /// cleanly without aborting the batch. Existing player inventory `slots`, `inv_gen`, and
 /// `name` are preserved when updating poses for the same UUID. Optional trailing XP
-/// (`MEM1_FLAG_HAS_PLAYER_XP`), per-player inventory (`MEM1_FLAG_HAS_PLAYER_INV`), and
-/// player profile name (`MEM1_FLAG_HAS_PLAYER_NAMES`) sections are applied after the
+/// (`MEM1_FLAG_HAS_PLAYER_XP`), per-player inventory (`MEM1_FLAG_HAS_PLAYER_INV`),
+/// player profile name (`MEM1_FLAG_HAS_PLAYER_NAMES`), player vitals
+/// (`MEM1_FLAG_HAS_PLAYER_VITALS`), and player active effects (`MEM1_FLAG_HAS_PLAYER_EFFECTS`)
+/// sections are applied after the
 /// entity records when their flag bits are set.
 pub fn decode_entity_mirror_batch(
     mut em: EntityMirror,
@@ -1359,6 +1485,8 @@ pub fn decode_entity_mirror_batch(
     let has_xp: bool = (flags & MEM1_FLAG_HAS_PLAYER_XP) != 0u16
     let has_inv: bool = (flags & MEM1_FLAG_HAS_PLAYER_INV) != 0u16
     let has_names: bool = (flags & MEM1_FLAG_HAS_PLAYER_NAMES) != 0u16
+    let has_vitals: bool = (flags & MEM1_FLAG_HAS_PLAYER_VITALS) != 0u16
+    let has_effects: bool = (flags & MEM1_FLAG_HAS_PLAYER_EFFECTS) != 0u16
     let expected: u64 = MEM1_HEADER_BYTES + pc * MEM1_PLAYER_BYTES + ec * MEM1_ENTITY_BYTES
     let link_count: u64 = 0u64
     if has_passengers {
@@ -1397,6 +1525,48 @@ pub fn decode_entity_mirror_batch(
             }
             expected += 1u64 + nlen
             ni += 1u64
+        }
+    }
+    let vitals_count: u64 = 0u64
+    if has_vitals {
+        if expected > raw.len() || raw.len() - expected < MEM1_PLAYER_VITALS_HEADER_BYTES {
+            return .None
+        }
+        vitals_count = wire.get_u16_le(raw, expected).to_u64()
+        if vitals_count > MAX_PLAYERS {
+            return .None
+        }
+        let v_bytes: u64 = MEM1_PLAYER_VITALS_HEADER_BYTES + vitals_count * MEM1_PLAYER_VITALS_RECORD_BYTES
+        if raw.len() - expected < v_bytes {
+            return .None
+        }
+        expected += v_bytes
+    }
+    let eff_player_count: u64 = 0u64
+    if has_effects {
+        if expected > raw.len() || raw.len() - expected < MEM1_PLAYER_EFFECTS_HEADER_BYTES {
+            return .None
+        }
+        eff_player_count = wire.get_u16_le(raw, expected).to_u64()
+        if eff_player_count > MAX_PLAYERS {
+            return .None
+        }
+        expected += MEM1_PLAYER_EFFECTS_HEADER_BYTES
+        let epi: u64 = 0u64
+        while epi < eff_player_count {
+            if raw.len() - expected < MEM1_PLAYER_EFFECTS_ENTRY_HEADER_BYTES {
+                return .None
+            }
+            let ecnt: u64 = wire.get_u16_le(raw, expected + 8u64).to_u64()
+            if ecnt > PLAYER_MAX_EFFECTS {
+                return .None
+            }
+            let entry_bytes: u64 = MEM1_PLAYER_EFFECTS_ENTRY_HEADER_BYTES + ecnt * PLAYER_EFFECT_BYTES
+            if raw.len() - expected < entry_bytes {
+                return .None
+            }
+            expected += entry_bytes
+            epi += 1u64
         }
     }
     if raw.len() != expected {
@@ -1536,6 +1706,68 @@ pub fn decode_entity_mirror_batch(
             }
             cur += 1u64 + nlen
             ni += 1u64
+        }
+    }
+    if has_vitals {
+        cur += MEM1_PLAYER_VITALS_HEADER_BYTES
+        let vi: u64 = 0u64
+        while vi < vitals_count {
+            let eid: u64 = wire.get_u64_le(raw, cur + 0u64)
+            if eid != 0u64 {
+                let p: u64 = cur + 8u64
+                let v: MirroredPlayerVitals = MirroredPlayerVitals {
+                    health: wire.get_f32_le(raw, p + 0u64),
+                    max_health: wire.get_f32_le(raw, p + 4u64),
+                    absorption: wire.get_f32_le(raw, p + 8u64),
+                    food: wire.get_u32_le(raw, p + 12u64),
+                    saturation: wire.get_f32_le(raw, p + 16u64),
+                    air: wire.get_i32_le(raw, p + 20u64),
+                    max_air: wire.get_i32_le(raw, p + 24u64),
+                    armor: wire.get_u32_le(raw, p + 28u64),
+                    vx: wire.get_f64_le(raw, p + 32u64),
+                    vy: wire.get_f64_le(raw, p + 40u64),
+                    vz: wire.get_f64_le(raw, p + 48u64),
+                    flags: wire.get_u32_le(raw, p + 56u64),
+                    game_mode: raw[p + 60u64],
+                    vehicle: wire.get_u64_le(raw, p + 64u64),
+                    target_kind: raw[p + 61u64],
+                    target_x: wire.get_f64_le(raw, p + 72u64),
+                    target_y: wire.get_f64_le(raw, p + 80u64),
+                    target_z: wire.get_f64_le(raw, p + 88u64),
+                    target_bx: wire.get_i32_le(raw, p + 96u64),
+                    target_by: wire.get_i32_le(raw, p + 100u64),
+                    target_bz: wire.get_i32_le(raw, p + 104u64),
+                    target_face: raw[p + 62u64],
+                    target_entity: wire.get_u64_le(raw, p + 112u64),
+                }
+                let _v_ok: bool = set_player_vitals(mut pm, eid, v)
+            }
+            cur += MEM1_PLAYER_VITALS_RECORD_BYTES
+            vi += 1u64
+        }
+    }
+    if has_effects {
+        cur += MEM1_PLAYER_EFFECTS_HEADER_BYTES
+        let tmp_effs: [MirroredActiveEffect; 64] = [mirrored_active_effect_empty(); 64]
+        let epi: u64 = 0u64
+        while epi < eff_player_count {
+            let eid: u64 = wire.get_u64_le(raw, cur + 0u64)
+            let ecnt: u64 = wire.get_u16_le(raw, cur + 8u64).to_u64()
+            if eid != 0u64 {
+                let ei: u64 = 0u64
+                while ei < ecnt {
+                    let ep: u64 = cur + MEM1_PLAYER_EFFECTS_ENTRY_HEADER_BYTES + ei * PLAYER_EFFECT_BYTES
+                    tmp_effs[ei] = MirroredActiveEffect {
+                        effect_hash: wire.get_u64_le(raw, ep + 0u64),
+                        amplifier: wire.get_u32_le(raw, ep + 8u64),
+                        duration_ticks: wire.get_i32_le(raw, ep + 12u64),
+                    }
+                    ei += 1u64
+                }
+                let _e_ok: bool = set_player_effects(mut pm, eid, tmp_effs[0u64..ecnt])
+            }
+            cur += MEM1_PLAYER_EFFECTS_ENTRY_HEADER_BYTES + ecnt * PLAYER_EFFECT_BYTES
+            epi += 1u64
         }
     }
     .Some(EntityMirrorBatchHeader { flags, player_count, entity_count, tick })

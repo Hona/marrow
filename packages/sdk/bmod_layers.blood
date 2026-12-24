@@ -2484,6 +2484,22 @@ priv fn bmod_decode_entity_list_slice(src: [u8], max_out: u64, mut out: [ai.Enti
     m.to_u32()
 }
 
+priv fn bmod_decode_active_effect_list_slice(src: [u8], max_out: u64, mut out: [ActiveEffect]) -> u32 {
+    let .Some(raw_count) = decode_u32_resp(src) else { return 0u32 }
+    let count: u64 = raw_count.to_u64()
+    let lim: u64 = if max_out < out.len() { max_out } else { out.len() }
+    let avail: u64 = if src.len() >= 4u64 { (src.len() - 4u64) / ACTIVE_EFFECT_WIRE_BYTES } else { 0u64 }
+    let n: u64 = if count < lim { count } else { lim }
+    let m: u64 = if n < avail { n } else { avail }
+    let i: u64 = 0u64
+    while i < m {
+        let off: u64 = 4u64 + i * ACTIVE_EFFECT_WIRE_BYTES
+        out[i] = decode_active_effect(src[off..off + ACTIVE_EFFECT_WIRE_BYTES]) ?? active_effect_empty()
+        i += 1u64
+    }
+    m.to_u32()
+}
+
 /// Capability-checked vtable proxy layer implementing `WorldRead` (`abi_vtable.SVC_WORLD_READ`).
 pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoker } {
     fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32 {
@@ -2755,6 +2771,45 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         // Fits 1-byte tag + 4-byte length + 64-byte mirrored UTF-8 profile name without heap allocation.
         let stack_out: [u8; 69] = [0u8; 69]
         bmod_call_opt_str_with_buf(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_NAME, req, "", mut stack_out, 256u64)
+    }
+    fn player_vitals(player_id: u32) -> Option<PlayerVitals> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return .None
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        let out: [u8; 121] = [0u8; 121]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_VITALS, req, mut out) else {
+            return .None
+        }
+        if n < 1u64 + PLAYER_VITALS_WIRE_BYTES || out[0u64] == 0u8 {
+            return .None
+        }
+        decode_player_vitals(out[1u64..1u64 + PLAYER_VITALS_WIRE_BYTES])
+    }
+    fn player_effects(player_id: u32, mut out: [ActiveEffect]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || out.len() == 0u64 {
+            return 0u32
+        }
+        let cap: u64 = PLAYER_MAX_EFFECTS.to_u64()
+        let want: u64 = if out.len() < cap { out.len() } else { cap }
+        let max_out: u64 = bmod_clamp_items(want, 4u64, ACTIVE_EFFECT_WIRE_BYTES)
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_u32_le(mut req, 4u64, max_out.to_u32())
+        let need: u64 = 4u64 + max_out * ACTIVE_EFFECT_WIRE_BYTES
+        if max_out <= 16u64 {
+            let resp: [u8; 260] = [0u8; 260]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_EFFECTS, req, mut resp[0u64..need]) else {
+                return 0u32
+            }
+            return bmod_decode_active_effect_list_slice(resp[0u64..n], max_out, mut out)
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_EFFECTS, req, mut resp.view_of_mut()) else {
+            return 0u32
+        }
+        bmod_decode_active_effect_list_slice(resp.view_of()[0u64..n], max_out, mut out)
     }
 }
 

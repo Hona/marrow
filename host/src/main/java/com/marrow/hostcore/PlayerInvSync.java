@@ -54,6 +54,50 @@ public final class PlayerInvSync {
     /** Header {@code flags} bit indicating 1,008 bytes of 42 slots follow at offset {@code 136}. */
     public static final int PLAYER_SNAP_HAS_INV = 1 << 0;
 
+    /** {@code PlayerVitals.flags} bit 0: player is on the ground. */
+    public static final int PLAYER_FLAG_ON_GROUND = 1 << 0;
+    /** {@code PlayerVitals.flags} bit 1: player collided horizontally. */
+    public static final int PLAYER_FLAG_HORIZONTAL_COLLISION = 1 << 1;
+    /** {@code PlayerVitals.flags} bit 2: player is in water. */
+    public static final int PLAYER_FLAG_IN_WATER = 1 << 2;
+    /** {@code PlayerVitals.flags} bit 3: player is in lava. */
+    public static final int PLAYER_FLAG_IN_LAVA = 1 << 3;
+    /** {@code PlayerVitals.flags} bit 4: player is sneaking. */
+    public static final int PLAYER_FLAG_SNEAKING = 1 << 4;
+    /** {@code PlayerVitals.flags} bit 5: player is sprinting. */
+    public static final int PLAYER_FLAG_SPRINTING = 1 << 5;
+    /** {@code PlayerVitals.flags} bit 6: player is swimming. */
+    public static final int PLAYER_FLAG_SWIMMING = 1 << 6;
+    /** {@code PlayerVitals.flags} bit 7: player is flying. */
+    public static final int PLAYER_FLAG_FLYING = 1 << 7;
+    /** {@code PlayerVitals.flags} bit 8: player is sleeping. */
+    public static final int PLAYER_FLAG_SLEEPING = 1 << 8;
+    /** {@code PlayerVitals.flags} bit 9: player is dead or dying. */
+    public static final int PLAYER_FLAG_DEAD = 1 << 9;
+    /** {@code PlayerVitals.flags} bit 10: player is jumping. */
+    public static final int PLAYER_FLAG_JUMPING = 1 << 10;
+
+    /** Unknown or unavailable game mode discriminant ({@code 255}). */
+    public static final int GAME_MODE_UNKNOWN = 255;
+    /** Crosshair target kind: no hit / miss ({@code 0}). */
+    public static final int TARGET_NONE = 0;
+    /** Crosshair target kind: block hit ({@code 1}). */
+    public static final int TARGET_BLOCK = 1;
+    /** Crosshair target kind: entity hit ({@code 2}). */
+    public static final int TARGET_ENTITY = 2;
+    /** Sentinel face matching {@code prim.FACE_NONE} ({@code 255}). */
+    public static final int FACE_NONE = 255;
+    /** Maximum active status effects mirrored per player ({@code 64}). */
+    public static final int PLAYER_MAX_EFFECTS = 64;
+    /** Fixed little-endian byte size of one {@code PlayerVitals} payload ({@code 120}). */
+    public static final int PLAYER_VITALS_BYTES = 120;
+    /** Fixed little-endian byte size of one {@code MEM1} player vitals record ({@code 128}). */
+    public static final int PLAYER_VITALS_RECORD_BYTES = 8 + PLAYER_VITALS_BYTES;
+    /** Fixed little-endian byte size of one {@code ActiveEffect} record ({@code 16}). */
+    public static final int PLAYER_EFFECT_BYTES = 16;
+    /** Fixed little-endian byte size of one per-player {@code MEM1} effects entry header ({@code 12}). */
+    public static final int PLAYER_EFFECTS_ENTRY_HEADER_BYTES = 12;
+
     /** Command opcode for setting a player inventory slot ({@code wire.CMD_SET_PLAYER_SLOT}). */
     public static final int CMD_SET_PLAYER_SLOT = 26;
     /** Command opcode for setting the cursor-carried stack ({@code wire.CMD_SET_CARRIED}). */
@@ -1119,6 +1163,112 @@ public final class PlayerInvSync {
             System.arraycopy(raw, 0, dst, off + 1, nlen);
         }
         return need;
+    }
+
+    /**
+     * Encodes one 128-byte little-endian {@code MEM1} player vitals trailer record
+     * ({@code entity_id: u64} + 120-byte {@code PlayerVitals}) into {@code dst} at {@code off}.
+     * Clamps negative {@code food}/{@code armor} to {@code 0} and normalizes out-of-range
+     * {@code gameMode}, {@code targetKind}, and {@code targetFace} discriminants.
+     *
+     * @return {@link #PLAYER_VITALS_RECORD_BYTES} ({@code 128}), or {@code 0} if {@code dst} cannot hold it
+     */
+    public static int encodePlayerVitalsRecord(
+        byte[] dst,
+        int off,
+        long entityId,
+        float health,
+        float maxHealth,
+        float absorption,
+        int food,
+        float saturation,
+        int air,
+        int maxAir,
+        int armor,
+        double vx,
+        double vy,
+        double vz,
+        int flags,
+        int gameMode,
+        long vehicleId,
+        int targetKind,
+        double targetX,
+        double targetY,
+        double targetZ,
+        int targetBx,
+        int targetBy,
+        int targetBz,
+        int targetFace,
+        long targetEntityId
+    ) {
+        if (dst == null || off < 0 || dst.length - off < PLAYER_VITALS_RECORD_BYTES) {
+            return 0;
+        }
+        int normGm = (gameMode >= 0 && gameMode <= 3) ? gameMode : GAME_MODE_UNKNOWN;
+        int normKind = (targetKind >= TARGET_NONE && targetKind <= TARGET_ENTITY) ? targetKind : TARGET_NONE;
+        int normFace = (targetFace >= 0 && targetFace <= 5) ? targetFace : FACE_NONE;
+        ComponentInternBridge.putI64Le(dst, off, entityId);
+        int p = off + 8;
+        ComponentInternBridge.putI32Le(dst, p, Float.floatToRawIntBits(health));
+        ComponentInternBridge.putI32Le(dst, p + 4, Float.floatToRawIntBits(maxHealth));
+        ComponentInternBridge.putI32Le(dst, p + 8, Float.floatToRawIntBits(absorption));
+        ComponentInternBridge.putI32Le(dst, p + 12, Math.max(0, food));
+        ComponentInternBridge.putI32Le(dst, p + 16, Float.floatToRawIntBits(saturation));
+        ComponentInternBridge.putI32Le(dst, p + 20, air);
+        ComponentInternBridge.putI32Le(dst, p + 24, maxAir);
+        ComponentInternBridge.putI32Le(dst, p + 28, Math.max(0, armor));
+        ComponentInternBridge.putI64Le(dst, p + 32, Double.doubleToRawLongBits(vx));
+        ComponentInternBridge.putI64Le(dst, p + 40, Double.doubleToRawLongBits(vy));
+        ComponentInternBridge.putI64Le(dst, p + 48, Double.doubleToRawLongBits(vz));
+        ComponentInternBridge.putI32Le(dst, p + 56, flags);
+        dst[p + 60] = (byte) normGm;
+        dst[p + 61] = (byte) normKind;
+        dst[p + 62] = (byte) normFace;
+        dst[p + 63] = 0;
+        ComponentInternBridge.putI64Le(dst, p + 64, vehicleId);
+        ComponentInternBridge.putI64Le(dst, p + 72, Double.doubleToRawLongBits(targetX));
+        ComponentInternBridge.putI64Le(dst, p + 80, Double.doubleToRawLongBits(targetY));
+        ComponentInternBridge.putI64Le(dst, p + 88, Double.doubleToRawLongBits(targetZ));
+        ComponentInternBridge.putI32Le(dst, p + 96, targetBx);
+        ComponentInternBridge.putI32Le(dst, p + 100, targetBy);
+        ComponentInternBridge.putI32Le(dst, p + 104, targetBz);
+        ComponentInternBridge.putI32Le(dst, p + 108, 0);
+        ComponentInternBridge.putI64Le(dst, p + 112, targetEntityId);
+        return PLAYER_VITALS_RECORD_BYTES;
+    }
+
+    /**
+     * Encodes one 12-byte little-endian per-player {@code MEM1} active effects entry header
+     * ({@code entity_id: u64}, {@code effect_count: u16}, {@code pad: u16}).
+     *
+     * @return {@link #PLAYER_EFFECTS_ENTRY_HEADER_BYTES} ({@code 12}), or {@code 0} on invalid bounds/count
+     */
+    public static int encodePlayerEffectsEntryHeader(byte[] dst, int off, long entityId, int effectCount) {
+        if (dst == null || off < 0 || dst.length - off < PLAYER_EFFECTS_ENTRY_HEADER_BYTES
+            || effectCount < 0 || effectCount > PLAYER_MAX_EFFECTS) {
+            return 0;
+        }
+        ComponentInternBridge.putI64Le(dst, off, entityId);
+        ComponentInternBridge.putU16Le(dst, off + 8, effectCount);
+        ComponentInternBridge.putU16Le(dst, off + 10, 0);
+        return PLAYER_EFFECTS_ENTRY_HEADER_BYTES;
+    }
+
+    /**
+     * Encodes one 16-byte little-endian {@code ActiveEffect} record
+     * ({@code effect_hash: u64}, {@code amplifier: u32}, {@code duration_ticks: i32}).
+     * Clamps negative {@code amplifier} to {@code 0}; preserves {@code -1} for infinite duration.
+     *
+     * @return {@link #PLAYER_EFFECT_BYTES} ({@code 16}), or {@code 0} if {@code dst} cannot hold it
+     */
+    public static int encodePlayerEffect(byte[] dst, int off, long effectHash, int amplifier, int durationTicks) {
+        if (dst == null || off < 0 || dst.length - off < PLAYER_EFFECT_BYTES) {
+            return 0;
+        }
+        ComponentInternBridge.putI64Le(dst, off, effectHash);
+        ComponentInternBridge.putI32Le(dst, off + 8, Math.max(0, amplifier));
+        ComponentInternBridge.putI32Le(dst, off + 12, durationTicks);
+        return PLAYER_EFFECT_BYTES;
     }
 
     private static void setNameBytes(PlayerEntry e, String name) {

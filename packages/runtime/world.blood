@@ -4047,6 +4047,93 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_player_name(mut b_sl[0u64], player_id)
     }
+    fn player_vitals(player_id: u32) -> Option<marrow.PlayerVitals> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_vitals(mut b_sl[0u64], player_id)
+    }
+    fn player_effects(player_id: u32, mut out: [marrow.ActiveEffect]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_effects(mut b_sl[0u64], player_id, mut out)
+    }
+}
+
+priv fn rtw_player_vitals(mut b: HostBridge, player_id: u32) -> Option<marrow.PlayerVitals> needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+        let .Some(v) = world_mirror.get_player_vitals(b.world_mirror.players, eid) else {
+            return .None
+        }
+        return .Some(marrow.PlayerVitals {
+            health: v.health
+            max_health: v.max_health
+            absorption: v.absorption
+            food: v.food
+            saturation: v.saturation
+            air: v.air
+            max_air: v.max_air
+            armor: v.armor
+            vx: v.vx
+            vy: v.vy
+            vz: v.vz
+            flags: v.flags
+            game_mode: v.game_mode
+            vehicle: ai.EntityId { bits: v.vehicle }
+            target_kind: v.target_kind
+            target_x: v.target_x
+            target_y: v.target_y
+            target_z: v.target_z
+            target_bx: v.target_bx
+            target_by: v.target_by
+            target_bz: v.target_bz
+            target_face: v.target_face
+            target_entity: ai.EntityId { bits: v.target_entity }
+        })
+    }
+    marrow.sim_player_vitals_locked(b.sim, player_id)
+}
+
+priv fn rtw_player_effects(mut b: HostBridge, player_id: u32, mut out: [marrow.ActiveEffect]) -> u32 needs { sys.SysC } {
+    if out.len() == 0u64 {
+        return 0u32
+    }
+    if rt_bridge_uses_live_world(b) {
+        let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+        let max_eff: u64 = world_mirror.PLAYER_MAX_EFFECTS
+        let cap: u64 = if out.len() < max_eff { out.len() } else { max_eff }
+        if cap <= 16u64 {
+            let raw: [world_mirror.MirroredActiveEffect; 16] = [world_mirror.mirrored_active_effect_empty(); 16]
+            let n: u32 = world_mirror.get_player_effects(b.world_mirror.players, eid, mut raw[0u64..cap])
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                out[i] = marrow.ActiveEffect {
+                    effect_hash: raw[i].effect_hash
+                    amplifier: raw[i].amplifier
+                    duration_ticks: raw[i].duration_ticks
+                }
+                i += 1u64
+            }
+            return n
+        }
+        let raw: [world_mirror.MirroredActiveEffect; 64] = [world_mirror.mirrored_active_effect_empty(); 64]
+        let n: u32 = world_mirror.get_player_effects(b.world_mirror.players, eid, mut raw[0u64..cap])
+        let i: u64 = 0u64
+        while i < n.to_u64() {
+            out[i] = marrow.ActiveEffect {
+                effect_hash: raw[i].effect_hash
+                amplifier: raw[i].amplifier
+                duration_ticks: raw[i].duration_ticks
+            }
+            i += 1u64
+        }
+        return n
+    }
+    marrow.sim_player_effects_locked(b.sim, player_id, mut out)
 }
 
 priv fn rtw_player_name(mut b: HostBridge, player_id: u32) -> str needs { sys.SysC } {

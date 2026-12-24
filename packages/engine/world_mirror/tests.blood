@@ -2423,6 +2423,149 @@ test "MEM1 player names trailer round-trips, clamps UTF-8, preserves on omit, an
     assert player_name_str(gp1_reset) == ""
 }
 
+test "MEM1 player vitals and effects trailers round-trip, normalize, swap-remove, and reject malformed" {
+    let em: EntityMirror = EntityMirror.new()
+    let pm: PlayerMirror = PlayerMirror.new()
+    let p1: u64 = (1u64 << 32u64) | 41u64
+    let p2: u64 = (1u64 << 32u64) | 42u64
+    let veh: u64 = (1u64 << 32u64) | 77u64
+    let hit_ent: u64 = (1u64 << 32u64) | 88u64
+
+    // First insert two players via MEM1 pose batch (no vitals yet -> .None, 0 effects).
+    let pbuf: [u8; 144] = [0u8; 144]
+    assert encode_entity_mirror_header(mut pbuf, 0u64, MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_COMMIT_PLAYERS, 2u16, 0u32, 1u32)
+    assert encode_entity_mirror_player(mut pbuf, 16u64, p1, 1u64, 2u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, GAME_MODE_SURVIVAL)
+    assert encode_entity_mirror_player(mut pbuf, 80u64, p2, 3u64, 4u64, 5.0f64, 64.0f64, 5.0f64, 0.0f32, 0.0f32, 0i32, 1u8, GAME_MODE_CREATIVE)
+    assert decode_entity_mirror_batch(mut em, mut pm, pbuf).is_some()
+    assert get_player_vitals(pm, p1) is .None
+    let e_out: [MirroredActiveEffect; 8] = [mirrored_active_effect_empty(); 8]
+    assert get_player_effects(pm, p1, mut e_out) == 0u32
+
+    // Standalone MEM1 vitals batch (pc = 0, ec = 0, 2 records).
+    let v1: MirroredPlayerVitals = MirroredPlayerVitals {
+        health: 14.5f32,
+        max_health: 20.0f32,
+        absorption: 4.0f32,
+        food: 17u32,
+        saturation: 3.25f32,
+        air: -10i32,
+        max_air: 300i32,
+        armor: 15u32,
+        vx: 0.125f64,
+        vy: -0.5f64,
+        vz: 0.25f64,
+        flags: 0x0515u32,
+        game_mode: GAME_MODE_SURVIVAL,
+        vehicle: veh,
+        target_kind: TARGET_BLOCK,
+        target_x: 10.5f64,
+        target_y: 64.0f64,
+        target_z: -3.75f64,
+        target_bx: 10i32,
+        target_by: 63i32,
+        target_bz: -4i32,
+        target_face: prim.FACE_UP,
+        target_entity: 0u64,
+    }
+    let v2: MirroredPlayerVitals = MirroredPlayerVitals {
+        health: 20.0f32,
+        max_health: 20.0f32,
+        absorption: 0.0f32,
+        food: 20u32,
+        saturation: 5.0f32,
+        air: 300i32,
+        max_air: 300i32,
+        armor: 0u32,
+        vx: 0.0f64,
+        vy: 0.0f64,
+        vz: 0.0f64,
+        flags: 1u32,
+        game_mode: 99u8,
+        vehicle: 0u64,
+        target_kind: TARGET_ENTITY,
+        target_x: 2.0f64,
+        target_y: 65.0f64,
+        target_z: 2.0f64,
+        target_bx: 0i32,
+        target_by: 0i32,
+        target_bz: 0i32,
+        target_face: 42u8,
+        target_entity: hit_ent,
+    }
+    let vbuf: [u8; 300] = [0u8; 300]
+    let v_total: u64 = MEM1_HEADER_BYTES + MEM1_PLAYER_VITALS_HEADER_BYTES + 2u64 * MEM1_PLAYER_VITALS_RECORD_BYTES
+    assert v_total == 276u64
+    assert encode_entity_mirror_header(mut vbuf, 0u64, MEM1_FLAG_HAS_PLAYER_VITALS, 0u16, 0u32, 2u32)
+    assert encode_entity_mirror_player_vitals_header(mut vbuf, 16u64, 2u16)
+    assert encode_entity_mirror_player_vitals(mut vbuf, 20u64, p1, v1)
+    assert encode_entity_mirror_player_vitals(mut vbuf, 148u64, p2, v2)
+    // Undersized encode fails; truncated/trailing batches fail.
+    let tiny_v: [u8; 127] = [0u8; 127]
+    assert !encode_entity_mirror_player_vitals(mut tiny_v, 0u64, p1, v1)
+    assert decode_entity_mirror_batch(mut em, mut pm, vbuf[0u64..18u64]) is .None
+    assert decode_entity_mirror_batch(mut em, mut pm, vbuf[0u64..v_total - 1u64]) is .None
+    assert decode_entity_mirror_batch(mut em, mut pm, vbuf[0u64..v_total + 1u64]) is .None
+    assert decode_entity_mirror_batch(mut em, mut pm, vbuf[0u64..v_total]).is_some()
+    assert get_player_vitals(pm, p1) == .Some(v1)
+    let .Some(gv2) = get_player_vitals(pm, p2) else { assert false; return }
+    assert gv2.game_mode == GAME_MODE_UNKNOWN && gv2.target_face == prim.FACE_NONE && gv2.target_entity == hit_ent
+
+    // Non-finite vitals record is skipped without clearing prior valid vitals.
+    let bad_v: MirroredPlayerVitals = v1
+    bad_v.health = f32.from_bits(0x7FC0_0000u32)
+    assert !set_player_vitals(mut pm, p1, bad_v)
+    assert get_player_vitals(pm, p1) == .Some(v1)
+
+    // Standalone MEM1 effects batch (including infinite duration -1 and empty list).
+    let eff1: [MirroredActiveEffect; 2] = [
+        MirroredActiveEffect { effect_hash: 0x1111_2222_3333_4444u64, amplifier: 1u32, duration_ticks: 240i32 },
+        MirroredActiveEffect { effect_hash: 0xAAAA_BBBB_CCCC_DDDDu64, amplifier: 0u32, duration_ticks: -1i32 },
+    ]
+    let eff2: [MirroredActiveEffect; 1] = [
+        MirroredActiveEffect { effect_hash: 0x5555u64, amplifier: 3u32, duration_ticks: 100i32 },
+    ]
+    let ebuf: [u8; 160] = [0u8; 160]
+    assert encode_entity_mirror_header(mut ebuf, 0u64, MEM1_FLAG_HAS_PLAYER_EFFECTS, 0u16, 0u32, 2u32)
+    assert encode_entity_mirror_player_effects_header(mut ebuf, 16u64, 2u16)
+    let ew1: u64 = encode_entity_mirror_player_effects(mut ebuf, 20u64, p1, eff1)
+    assert ew1 == 44u64
+    let ew2: u64 = encode_entity_mirror_player_effects(mut ebuf, 20u64 + ew1, p2, eff2)
+    assert ew2 == 28u64
+    let e_total: u64 = 20u64 + ew1 + ew2
+    assert decode_entity_mirror_batch(mut em, mut pm, ebuf[0u64..e_total - 1u64]) is .None
+    assert decode_entity_mirror_batch(mut em, mut pm, ebuf[0u64..e_total + 1u64]) is .None
+    assert decode_entity_mirror_batch(mut em, mut pm, ebuf[0u64..e_total]).is_some()
+    assert get_player_effects(pm, p1, mut e_out) == 2u32
+    assert e_out[0u64] == eff1[0u64] && e_out[1u64] == eff1[1u64]
+    // Partial output slice clamps cleanly.
+    let e_one: [MirroredActiveEffect; 1] = [mirrored_active_effect_empty(); 1]
+    assert get_player_effects(pm, p1, mut e_one) == 1u32 && e_one[0u64] == eff1[0u64]
+
+    // Over-cap effect_count (65 > 64) on the wire is rejected.
+    let bad_e: [u8; 32] = [0u8; 32]
+    assert encode_entity_mirror_header(mut bad_e, 0u64, MEM1_FLAG_HAS_PLAYER_EFFECTS, 0u16, 0u32, 3u32)
+    assert encode_entity_mirror_player_effects_header(mut bad_e, 16u64, 1u16)
+    wire.put_u64_le(mut bad_e, 20u64, p1)
+    wire.put_u16_le(mut bad_e, 28u64, 65u16)
+    assert decode_entity_mirror_batch(mut em, mut pm, bad_e) is .None
+
+    // Swap-removing p1 (dense 0) preserves p2's vitals and effects cleanly.
+    assert remove_player(mut pm, p1)
+    assert get_player_vitals(pm, p1) is .None
+    assert get_player_effects(pm, p1, mut e_out) == 0u32
+    assert get_player_vitals(pm, p2) == .Some(gv2)
+    assert get_player_effects(pm, p2, mut e_out) == 1u32 && e_out[0u64] == eff2[0u64]
+
+    // Empty effects entry clears p2's effects; UUID change clears vitals and effects.
+    let empty_eff: [MirroredActiveEffect; 0] = []
+    assert set_player_effects(mut pm, p2, empty_eff)
+    assert get_player_effects(pm, p2, mut e_out) == 0u32
+    assert set_player_effects(mut pm, p2, eff2)
+    assert upsert_player_pose(mut pm, p2, 99u64, 100u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, GAME_MODE_SURVIVAL)
+    assert get_player_vitals(pm, p2) is .None
+    assert get_player_effects(pm, p2, mut e_out) == 0u32
+}
+
 test "entity_raycast handles hits, misses, ignore_id, and non-finite inputs" {
     let em: EntityMirror = EntityMirror.new()
     assert entity_raycast(em, 0i32, 0.0f64, 65.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 20.0f64, 0u64) is .None

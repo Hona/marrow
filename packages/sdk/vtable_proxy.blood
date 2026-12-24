@@ -3568,6 +3568,48 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.players[i].name.clone()
         })
     }
+    fn player_vitals(player_id: u32) -> Option<PlayerVitals> {
+        std.sync.Shared.with_mutex<SimState, Option<PlayerVitals>>(s, |mut st: SimState| -> Option<PlayerVitals> {
+            sim_player_vitals_locked(st, player_id)
+        })
+    }
+    fn player_effects(player_id: u32, mut out: [ActiveEffect]) -> u32 {
+        if out.len() == 0u64 {
+            return 0u32
+        }
+        if out.len() <= 16u64 {
+            let (tmp, n): ([ActiveEffect; 16], u32) = std.sync.Shared.with_mutex<SimState, ([ActiveEffect; 16], u32)>(
+                s,
+                |mut st: SimState| -> ([ActiveEffect; 16], u32) {
+                    let buf: [ActiveEffect; 16] = [active_effect_empty(); 16]
+                    let cnt: u32 = sim_player_effects_locked(st, player_id, mut buf)
+                    (buf, cnt)
+                },
+            )
+            let want: u64 = if n.to_u64() < out.len() { n.to_u64() } else { out.len() }
+            let i: u64 = 0u64
+            while i < want {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+            return want.to_u32()
+        }
+        let (tmp, n): ([ActiveEffect; 64], u32) = std.sync.Shared.with_mutex<SimState, ([ActiveEffect; 64], u32)>(
+            s,
+            |mut st: SimState| -> ([ActiveEffect; 64], u32) {
+                let buf: [ActiveEffect; 64] = [active_effect_empty(); 64]
+                let cnt: u32 = sim_player_effects_locked(st, player_id, mut buf)
+                (buf, cnt)
+            },
+        )
+        let want: u64 = if n.to_u64() < out.len() { n.to_u64() } else { out.len() }
+        let i: u64 = 0u64
+        while i < want {
+            out[i] = tmp[i]
+            i += 1u64
+        }
+        want.to_u32()
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -5319,6 +5361,102 @@ pub fn sim_pending_turn(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> (f32, f
         (st.pending_turn_yaw, st.pending_turn_pitch)
     })
 }
+/// Encodes a `PlayerVitals` into `PLAYER_VITALS_WIRE_BYTES` (`120`) little-endian bytes.
+/// Returns `false` when `dst` is shorter than `120` bytes.
+@budget(max_heap_allocs: 0)
+pub fn encode_player_vitals(mut dst: [u8], v: PlayerVitals) -> bool {
+    if dst.len() < PLAYER_VITALS_WIRE_BYTES {
+        return false
+    }
+    wire.put_f32_le(mut dst, 0u64, v.health)
+    wire.put_f32_le(mut dst, 4u64, v.max_health)
+    wire.put_f32_le(mut dst, 8u64, v.absorption)
+    wire.put_u32_le(mut dst, 12u64, v.food)
+    wire.put_f32_le(mut dst, 16u64, v.saturation)
+    wire.put_i32_le(mut dst, 20u64, v.air)
+    wire.put_i32_le(mut dst, 24u64, v.max_air)
+    wire.put_u32_le(mut dst, 28u64, v.armor)
+    wire.put_f64_le(mut dst, 32u64, v.vx)
+    wire.put_f64_le(mut dst, 40u64, v.vy)
+    wire.put_f64_le(mut dst, 48u64, v.vz)
+    wire.put_u32_le(mut dst, 56u64, v.flags)
+    dst[60u64] = v.game_mode
+    dst[61u64] = v.target_kind
+    dst[62u64] = v.target_face
+    dst[63u64] = 0u8
+    wire.put_u64_le(mut dst, 64u64, v.vehicle.bits)
+    wire.put_f64_le(mut dst, 72u64, v.target_x)
+    wire.put_f64_le(mut dst, 80u64, v.target_y)
+    wire.put_f64_le(mut dst, 88u64, v.target_z)
+    wire.put_i32_le(mut dst, 96u64, v.target_bx)
+    wire.put_i32_le(mut dst, 100u64, v.target_by)
+    wire.put_i32_le(mut dst, 104u64, v.target_bz)
+    wire.put_u32_le(mut dst, 108u64, 0u32)
+    wire.put_u64_le(mut dst, 112u64, v.target_entity.bits)
+    true
+}
+
+/// Decodes a `PlayerVitals` from `PLAYER_VITALS_WIRE_BYTES` (`120`) little-endian bytes,
+/// returning `.None` when `src` is too short.
+@budget(max_heap_allocs: 0)
+pub fn decode_player_vitals(src: [u8]) -> Option<PlayerVitals> {
+    if src.len() < PLAYER_VITALS_WIRE_BYTES {
+        return .None
+    }
+    .Some(PlayerVitals {
+        health: wire.get_f32_le(src, 0u64)
+        max_health: wire.get_f32_le(src, 4u64)
+        absorption: wire.get_f32_le(src, 8u64)
+        food: wire.get_u32_le(src, 12u64)
+        saturation: wire.get_f32_le(src, 16u64)
+        air: wire.get_i32_le(src, 20u64)
+        max_air: wire.get_i32_le(src, 24u64)
+        armor: wire.get_u32_le(src, 28u64)
+        vx: wire.get_f64_le(src, 32u64)
+        vy: wire.get_f64_le(src, 40u64)
+        vz: wire.get_f64_le(src, 48u64)
+        flags: wire.get_u32_le(src, 56u64)
+        game_mode: src[60u64]
+        vehicle: ai.EntityId { bits: wire.get_u64_le(src, 64u64) }
+        target_kind: src[61u64]
+        target_x: wire.get_f64_le(src, 72u64)
+        target_y: wire.get_f64_le(src, 80u64)
+        target_z: wire.get_f64_le(src, 88u64)
+        target_bx: wire.get_i32_le(src, 96u64)
+        target_by: wire.get_i32_le(src, 100u64)
+        target_bz: wire.get_i32_le(src, 104u64)
+        target_face: src[62u64]
+        target_entity: ai.EntityId { bits: wire.get_u64_le(src, 112u64) }
+    })
+}
+
+/// Encodes an `ActiveEffect` into `ACTIVE_EFFECT_WIRE_BYTES` (`16`) little-endian bytes.
+/// Returns `false` when `dst` is shorter than `16` bytes.
+@budget(max_heap_allocs: 0)
+pub fn encode_active_effect(mut dst: [u8], eff: ActiveEffect) -> bool {
+    if dst.len() < ACTIVE_EFFECT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, eff.effect_hash)
+    wire.put_u32_le(mut dst, 8u64, eff.amplifier)
+    wire.put_i32_le(mut dst, 12u64, eff.duration_ticks)
+    true
+}
+
+/// Decodes an `ActiveEffect` from `ACTIVE_EFFECT_WIRE_BYTES` (`16`) little-endian bytes,
+/// returning `.None` when `src` is too short.
+@budget(max_heap_allocs: 0)
+pub fn decode_active_effect(src: [u8]) -> Option<ActiveEffect> {
+    if src.len() < ACTIVE_EFFECT_WIRE_BYTES {
+        return .None
+    }
+    .Some(ActiveEffect {
+        effect_hash: wire.get_u64_le(src, 0u64)
+        amplifier: wire.get_u32_le(src, 8u64)
+        duration_ticks: wire.get_i32_le(src, 12u64)
+    })
+}
+
 /// Encodes a `RiderInput` into `RIDER_INPUT_WIRE_BYTES` (`4`) little-endian bytes.
 /// Returns `false` when `dst` is shorter than `4` bytes.
 @budget(max_heap_allocs: 0)

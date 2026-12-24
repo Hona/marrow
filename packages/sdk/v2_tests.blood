@@ -2495,3 +2495,112 @@ test "sim_host audio streams and mic capture enforce ownership, bounds, and inde
         assert Mic.mic_state() == MIC_FAILED
     }
 }
+
+test "sim_host_world_read_player_vitals_and_effects_and_codecs" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let _e1: ai.EntityId = sim_add_player(s, 7u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+
+    let v: PlayerVitals = PlayerVitals {
+        health: 12.5f32
+        max_health: 20.0f32
+        absorption: 2.0f32
+        food: 16u32
+        saturation: 4.5f32
+        air: 150i32
+        max_air: 300i32
+        armor: 10u32
+        vx: 0.25f64
+        vy: -0.125f64
+        vz: -0.5f64
+        flags: PLAYER_FLAG_ON_GROUND | PLAYER_FLAG_SNEAKING | PLAYER_FLAG_JUMPING
+        game_mode: GAME_MODE_ADVENTURE
+        vehicle: ai.EntityId { bits: 55u64 }
+        target_kind: TARGET_BLOCK
+        target_x: 4.5f64
+        target_y: 64.0f64
+        target_z: -1.25f64
+        target_bx: 4i32
+        target_by: 63i32
+        target_bz: -2i32
+        target_face: prim.FACE_NORTH
+        target_entity: ai.ENTITY_NULL
+    }
+    // Codec round-trip and short-buffer guards.
+    let short_v: [u8; 119] = [0u8; 119]
+    assert !encode_player_vitals(mut short_v, v)
+    assert decode_player_vitals(short_v) is .None
+    let vbuf: [u8; 120] = [0u8; 120]
+    assert encode_player_vitals(mut vbuf, v)
+    assert decode_player_vitals(vbuf) == .Some(v)
+
+    let speed: ActiveEffect = ActiveEffect {
+        effect_hash: std.hash.xxh64("minecraft:speed", 0u64)
+        amplifier: 1u32
+        duration_ticks: 600i32
+    }
+    let night: ActiveEffect = ActiveEffect {
+        effect_hash: std.hash.xxh64("minecraft:night_vision", 0u64)
+        amplifier: 0u32
+        duration_ticks: -1i32
+    }
+    let short_e: [u8; 15] = [0u8; 15]
+    assert !encode_active_effect(mut short_e, speed)
+    assert decode_active_effect(short_e) is .None
+    let ebuf: [u8; 16] = [0u8; 16]
+    assert encode_active_effect(mut ebuf, night)
+    assert decode_active_effect(ebuf) == .Some(night)
+
+    provide { SimHost(s) } {
+        assert WorldRead.player_vitals(LOCAL_PLAYER_ID) is .None
+        assert WorldRead.player_vitals(7u32) is .None
+        assert WorldRead.player_vitals(999u32) is .None
+        let out: [ActiveEffect; 4] = [active_effect_empty(); 4]
+        assert WorldRead.player_effects(LOCAL_PLAYER_ID, mut out) == 0u32
+        assert WorldRead.player_effects(7u32, mut out) == 0u32
+    }
+
+    sim_set_player_vitals(s, LOCAL_PLAYER_ID, .Some(v))
+    sim_set_player_vitals(s, 7u32, .Some(player_vitals_empty()))
+    sim_set_player_vitals(s, 999u32, .Some(v))
+    sim_set_player_effects(s, LOCAL_PLAYER_ID, [speed, night])
+    sim_set_player_effects(s, 7u32, [night])
+    sim_set_player_effects(s, 999u32, [speed])
+
+    provide { SimHost(s) } {
+        assert WorldRead.player_vitals(LOCAL_PLAYER_ID) == .Some(v)
+        assert WorldRead.player_vitals(7u32) == .Some(player_vitals_empty())
+        assert WorldRead.player_vitals(999u32) is .None
+        let out: [ActiveEffect; 4] = [active_effect_empty(); 4]
+        assert WorldRead.player_effects(LOCAL_PLAYER_ID, mut out) == 2u32
+        assert out[0u64] == speed && out[1u64] == night
+        assert WorldRead.player_effects(7u32, mut out) == 1u32
+        assert out[0u64] == night
+        assert WorldRead.player_effects(999u32, mut out) == 0u32
+        let empty_out: [ActiveEffect; 0] = []
+        assert WorldRead.player_effects(LOCAL_PLAYER_ID, mut empty_out) == 0u32
+    }
+
+    // Clearing local vitals and effects, plus 64-effect cap.
+    sim_set_player_vitals(s, LOCAL_PLAYER_ID, .None)
+    let many: Vec<ActiveEffect> = Vec.filled<ActiveEffect>(70u64, speed)
+    sim_set_player_effects(s, LOCAL_PLAYER_ID, many.view_of())
+    provide { SimHost(s) } {
+        assert WorldRead.player_vitals(LOCAL_PLAYER_ID) is .None
+        let big: [ActiveEffect; 70] = [active_effect_empty(); 70]
+        assert WorldRead.player_effects(LOCAL_PLAYER_ID, mut big) == PLAYER_MAX_EFFECTS
+    }
+    let none_eff: [ActiveEffect; 0] = []
+    sim_set_player_effects(s, LOCAL_PLAYER_ID, none_eff)
+    provide { SimHost(s) } {
+        let out: [ActiveEffect; 4] = [active_effect_empty(); 4]
+        assert WorldRead.player_effects(LOCAL_PLAYER_ID, mut out) == 0u32
+    }
+
+    // All prior ABI v4 SDK schema hashes remain compatible.
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x0E35FF827C5260FDu64)
+    assert is_compatible_sdk_schema_hash(0xD4CB3CDF305D6FB0u64)
+    assert is_compatible_sdk_schema_hash(0xB0DCC11B2FC9317Au64)
+    assert is_compatible_sdk_schema_hash(0xADA51886094E9D5Du64)
+}

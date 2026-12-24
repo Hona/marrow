@@ -3266,6 +3266,46 @@ priv fn svc_reply_u32_slice(out_ptr: u64, out_cap: u32, vals: [u32], count: u64)
 }
 
 @budget(max_heap_allocs: 0)
+priv fn svc_reply_active_effect_slice(out_ptr: u64, out_cap: u32, vals: [marrow.ActiveEffect], count: u64) -> i32 needs { sys.SysC } {
+    if out_cap > 0u32 && out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let stride: u64 = marrow.ACTIVE_EFFECT_WIRE_BYTES
+    let max_count: u64 = (std.i32.MAX.to_u64() - 4u64) / stride
+    if count > max_count || count > vals.len() {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let need: u64 = 4u64 + count * stride
+    if out_cap.to_u64() < need {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr > std.u64.MAX - need {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hdr: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut hdr, 0u64, count.to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    if count > 0u64 {
+        let chunk: [u8; 256] = [0u8; 256]
+        let i: u64 = 0u64
+        while i < count {
+            let rem: u64 = count - i
+            let batch: u64 = if rem < 16u64 { rem } else { 16u64 }
+            let j: u64 = 0u64
+            while j < batch {
+                let off: u64 = j * stride
+                let _ok: bool = marrow.encode_active_effect(mut chunk[off..off + stride], vals[i + j])
+                j += 1u64
+            }
+            let bytes_n: u64 = batch * stride
+            sys.SysC.msys_mem_write(out_ptr + 4u64 + i * stride, chunk[0u64..bytes_n])
+            i += batch
+        }
+    }
+    need.to_i32()
+}
+
+@budget(max_heap_allocs: 0)
 priv fn svc_reply_entity_id_slice(out_ptr: u64, out_cap: u32, vals: [ai.EntityId], count: u64) -> i32 needs { sys.SysC } {
     if out_cap > 0u32 && out_ptr == 0u64 {
         return abi_vtable.SVC_ERR_BAD_ARG
@@ -5560,6 +5600,38 @@ priv fn svc_dispatch_world_read(
         } else {
             svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, name)
         }
+    } else if op == marrow.OP_WR_PLAYER_VITALS {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let res: Option<marrow.PlayerVitals> = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.player_vitals(pid)
+        }
+        let .Some(v) = res else {
+            return svc_reply_u8(out_ptr, out_cap, 0u8)
+        }
+        let out_buf: [u8; 121] = [0u8; 121]
+        out_buf[0u64] = 1u8
+        let _ok: bool = marrow.encode_player_vitals(mut out_buf[1u64..121u64], v)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_WR_PLAYER_EFFECTS {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let hard: u64 = marrow.PLAYER_MAX_EFFECTS.to_u64()
+        let req_cap: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        if req_cap <= 16u64 {
+            let tmp: [marrow.ActiveEffect; 16] = [marrow.active_effect_empty(); 16]
+            let n_u32: u32 = provide { RuntimeWorldRead(bh) } {
+                marrow.WorldRead.player_effects(pid, mut tmp[0u64..req_cap])
+            }
+            return svc_reply_active_effect_slice(out_ptr, out_cap, tmp, n_u32.to_u64())
+        }
+        let tmp: [marrow.ActiveEffect; 64] = [marrow.active_effect_empty(); 64]
+        let n_u32: u32 = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.player_effects(pid, mut tmp[0u64..req_cap])
+        }
+        svc_reply_active_effect_slice(out_ptr, out_cap, tmp, n_u32.to_u64())
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

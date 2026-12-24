@@ -661,16 +661,18 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 185u32
+        assert total_ops == 187u32
 
-        // Contiguous WorldRead opcodes through OP_WR_PLAYER_NAME (0x0715) and bounds check at 0x0716.
+        // Contiguous WorldRead opcodes through OP_WR_PLAYER_EFFECTS (0x0717) and bounds check at 0x0718.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_SELECTED_SLOT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_XP) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_PASSENGERS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_RIDER_INPUT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_NAME) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0716u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_VITALS) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_EFFECTS) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0718u32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_ENTITY_SET_POSE (0x081E) and bounds check at 0x081F.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -10787,5 +10789,137 @@ test "issue_192_audio_and_mic_vtable_ownership_bounds_and_lifecycle" {
         rt_slot_put<HostBridge>(bh, move b_ub)
         assert dual_ring_pop(ac_addr, mut rbuf) == 8i64
         assert wire.get_u32_le(rbuf, 4u64) == MAU1_OP_MIC_CLOSE
+    }
+}
+
+test "world_read_player_vitals_and_effects_mem1_and_vtable_round_trip" {
+    provide { sys.SysC, RtC } {
+        let em_len: u64 = dual_ring_total_bytes(8192u64)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_len)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let in_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(1028u64)
+        assert em_addr != 0u64 && f_addr != 0u64 && in_addr != 0u64 && out_addr != 0u64
+        defer RtC.mrt_free(em_addr)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+        assert dual_ring_init(em_addr, 8192u64)
+
+        let p_local: u64 = (1u64 << 32u64) | 7u64
+        let p_remote: u64 = (1u64 << 32u64) | 11u64
+        let veh: u64 = (1u64 << 32u64) | 50u64
+
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.frame_addr = f_addr
+        b.local_player_entity_id = p_local
+        b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_len}")
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        defer {
+            let _dropped: bool = rt_slot_try_drop<HostBridge>(bh)
+        }
+
+        // Before MEM1 arrives: .None and 0 effects.
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) is .None
+            let eo: [marrow.ActiveEffect; 4] = [marrow.active_effect_empty(); 4]
+            assert marrow.WorldRead.player_effects(marrow.LOCAL_PLAYER_ID, mut eo) == 0u32
+        }
+
+        // 1. Pose batch (2 players).
+        let pbatch: [u8; 144] = [0u8; 144]
+        assert world_mirror.encode_entity_mirror_header(mut pbatch, 0u64, world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR | world_mirror.MEM1_FLAG_COMMIT_PLAYERS, 2u16, 0u32, 10u32)
+        assert world_mirror.encode_entity_mirror_player(mut pbatch, 16u64, p_local, 1u64, 2u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        assert world_mirror.encode_entity_mirror_player(mut pbatch, 80u64, p_remote, 3u64, 4u64, 5.0f64, 64.0f64, 5.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 1u8)
+        assert dual_ring_push(em_addr, pbatch)
+
+        // 2. Follow-up vitals batch (local has block hit, remote has TARGET_NONE).
+        let mv: world_mirror.MirroredPlayerVitals = world_mirror.MirroredPlayerVitals {
+            health: 15.5f32, max_health: 20.0f32, absorption: 4.0f32,
+            food: 18u32, saturation: 6.0f32, air: 250i32, max_air: 300i32, armor: 12u32,
+            vx: 0.1f64, vy: 0.0f64, vz: -0.2f64,
+            flags: marrow.PLAYER_FLAG_ON_GROUND | marrow.PLAYER_FLAG_SPRINTING,
+            game_mode: marrow.GAME_MODE_SURVIVAL, vehicle: veh,
+            target_kind: marrow.TARGET_BLOCK,
+            target_x: 1.5f64, target_y: 65.0f64, target_z: 2.5f64,
+            target_bx: 1i32, target_by: 64i32, target_bz: 2i32,
+            target_face: prim.FACE_UP, target_entity: 0u64,
+        }
+        let vbatch: [u8; 148] = [0u8; 148]
+        assert world_mirror.encode_entity_mirror_header(mut vbatch, 0u64, world_mirror.MEM1_FLAG_HAS_PLAYER_VITALS, 0u16, 0u32, 10u32)
+        assert world_mirror.encode_entity_mirror_player_vitals_header(mut vbatch, 16u64, 1u16)
+        assert world_mirror.encode_entity_mirror_player_vitals(mut vbatch, 20u64, p_local, mv)
+        assert dual_ring_push(em_addr, vbatch)
+
+        // 3. Follow-up effects batch (20 effects on local to exercise >16 path, 0 on remote).
+        let effs: [world_mirror.MirroredActiveEffect; 20] = [world_mirror.mirrored_active_effect_empty(); 20]
+        let ei: u64 = 0u64
+        while ei < 20u64 {
+            effs[ei] = world_mirror.MirroredActiveEffect {
+                effect_hash: 0x1000u64 + ei,
+                amplifier: (ei % 3u64).to_u32(),
+                duration_ticks: if ei == 0u64 { -1i32 } else { (ei * 10u64).to_i32() },
+            }
+            ei += 1u64
+        }
+        let ebatch: [u8; 400] = [0u8; 400]
+        assert world_mirror.encode_entity_mirror_header(mut ebatch, 0u64, world_mirror.MEM1_FLAG_HAS_PLAYER_EFFECTS, 0u16, 0u32, 10u32)
+        assert world_mirror.encode_entity_mirror_player_effects_header(mut ebatch, 16u64, 1u16)
+        let ew: u64 = world_mirror.encode_entity_mirror_player_effects(mut ebatch, 20u64, p_local, effs)
+        assert ew == 12u64 + 20u64 * 16u64
+        assert dual_ring_push(em_addr, ebatch[0u64..20u64 + ew])
+
+        let caps: u64 = abi_vtable.SVC_BIT_WORLD_READ
+        let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        // Vtable OP_WR_PLAYER_VITALS for LOCAL_PLAYER_ID -> 121 bytes (tag=1 + 120 B).
+        raw_write_u32(in_addr, marrow.LOCAL_PLAYER_ID)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_VITALS, in_addr, 4u32, out_addr, 121u32, 0u64, bh) == 121i32
+        let got_v: [u8; 121] = [0u8; 121]
+        sys.SysC.msys_mem_copy(out_addr, mut got_v)
+        assert got_v[0u64] == 1u8
+        let .Some(dv) = marrow.decode_player_vitals(got_v[1u64..121u64]) else { assert false; return }
+        assert dv.health == 15.5f32 && dv.food == 18u32 && dv.air == 250i32 && dv.armor == 12u32
+        assert dv.vehicle.bits == veh && dv.target_kind == marrow.TARGET_BLOCK && dv.target_face == prim.FACE_UP
+        assert dv.target_bx == 1i32 && dv.target_by == 64i32 && dv.target_bz == 2i32
+
+        // Remote player without vitals yet and missing player -> tag=0 (1 byte).
+        raw_write_u32(in_addr, 11u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_VITALS, in_addr, 4u32, out_addr, 121u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut got_v[0u64..1u64])
+        assert got_v[0u64] == 0u8
+        raw_write_u32(in_addr, 999u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_VITALS, in_addr, 4u32, out_addr, 121u32, 0u64, bh) == 1i32
+
+        // Vtable OP_WR_PLAYER_EFFECTS: <=16 stack path (max=4) and >16 path (max=32 -> 20 returned).
+        raw_write_u32(in_addr, marrow.LOCAL_PLAYER_ID)
+        raw_write_u32(in_addr + 4u64, 4u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_EFFECTS, in_addr, 8u32, out_addr, 260u32, 0u64, bh) == 68i32
+        let got_e: [u8; 324] = [0u8; 324]
+        sys.SysC.msys_mem_copy(out_addr, mut got_e[0u64..68u64])
+        assert wire.get_u32_le(got_e, 0u64) == 4u32
+        let .Some(de0) = marrow.decode_active_effect(got_e[4u64..20u64]) else { assert false; return }
+        assert de0.effect_hash == 0x1000u64 && de0.duration_ticks == -1i32
+
+        raw_write_u32(in_addr + 4u64, 32u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_EFFECTS, in_addr, 8u32, out_addr, 1028u32, 0u64, bh) == 324i32
+        sys.SysC.msys_mem_copy(out_addr, mut got_e)
+        assert wire.get_u32_le(got_e, 0u64) == 20u32
+        let .Some(de19) = marrow.decode_active_effect(got_e[308u64..324u64]) else { assert false; return }
+        assert de19.effect_hash == 0x1013u64 && de19.duration_ticks == 190i32
+
+        // Error paths: bad arg len, undersized output buffer, and denied capability.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_VITALS, in_addr, 3u32, out_addr, 121u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        raw_write_u32(in_addr, marrow.LOCAL_PLAYER_ID)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_VITALS, in_addr, 4u32, out_addr, 120u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, 0u64, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_VITALS, in_addr, 4u32, out_addr, 121u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_EFFECTS, in_addr, 4u32, out_addr, 260u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        raw_write_u32(in_addr + 4u64, 4u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_EFFECTS, in_addr, 8u32, out_addr, 3u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_EFFECTS, in_addr, 8u32, out_addr, 67u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, 0u64, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_EFFECTS, in_addr, 8u32, out_addr, 260u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
     }
 }

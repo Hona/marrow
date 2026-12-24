@@ -23,7 +23,8 @@ namespace marrow
 pub const SDK_V2_SERVICE_COUNT: u32 = abi_vtable.SVC_COUNT
 
 /// Sentinel `player_id` selecting the local client player in `WorldRead.player_pos`,
-/// `WorldRead.player_dim`, `WorldRead.player_name`, and `WorldWrite.close_screen`. Server hooks should pass an
+/// `WorldRead.player_dim`, `WorldRead.player_name`, `WorldRead.player_vitals`, `WorldRead.player_effects`,
+/// and `WorldWrite.close_screen`. Server hooks should pass an
 /// explicit player entity ID (for example `ev.player_id`).
 pub const LOCAL_PLAYER_ID: u32 = 0u32
 
@@ -953,6 +954,167 @@ pub shareable service WorldRead {
     /// Returns the stable profile name of `player_id` (no team prefix or formatting codes),
     /// or `""` when absent or unnamed. Pass `LOCAL_PLAYER_ID` (`0`) for the local player.
     fn player_name(player_id: u32) -> str
+    /// Returns the latest mirrored vitals, movement state, vehicle, and crosshair target for
+    /// `player_id`, or `.None` when absent or not yet mirrored. Pass `LOCAL_PLAYER_ID` (`0`)
+    /// for the local player (non-local players report `target_kind == TARGET_NONE`).
+    fn player_vitals(player_id: u32) -> Option<PlayerVitals>
+    /// Copies up to `out.len()` (capped at `PLAYER_MAX_EFFECTS` = `64`) active status effects
+    /// for `player_id` into `out` and returns the count written (`0` when absent or empty).
+    /// Pass `LOCAL_PLAYER_ID` (`0`) for the local player.
+    fn player_effects(player_id: u32, mut out: [ActiveEffect]) -> u32
+}
+
+/// `PlayerVitals.flags` bit 0: player is touching the ground (`Entity.onGround`).
+pub const PLAYER_FLAG_ON_GROUND: u32 = 1u32 << 0u32
+/// `PlayerVitals.flags` bit 1: player collided horizontally this tick (`Entity.horizontalCollision`).
+pub const PLAYER_FLAG_HORIZONTAL_COLLISION: u32 = 1u32 << 1u32
+/// `PlayerVitals.flags` bit 2: player is in water (`Entity.isInWater`).
+pub const PLAYER_FLAG_IN_WATER: u32 = 1u32 << 2u32
+/// `PlayerVitals.flags` bit 3: player is in lava (`Entity.isInLava`).
+pub const PLAYER_FLAG_IN_LAVA: u32 = 1u32 << 3u32
+/// `PlayerVitals.flags` bit 4: player is sneaking (`Entity.isShiftKeyDown`).
+pub const PLAYER_FLAG_SNEAKING: u32 = 1u32 << 4u32
+/// `PlayerVitals.flags` bit 5: player is sprinting (`Entity.isSprinting`).
+pub const PLAYER_FLAG_SPRINTING: u32 = 1u32 << 5u32
+/// `PlayerVitals.flags` bit 6: player is swimming (`LivingEntity.isSwimming`).
+pub const PLAYER_FLAG_SWIMMING: u32 = 1u32 << 6u32
+/// `PlayerVitals.flags` bit 7: player is flying (`Abilities.flying`).
+pub const PLAYER_FLAG_FLYING: u32 = 1u32 << 7u32
+/// `PlayerVitals.flags` bit 8: player is sleeping (`LivingEntity.isSleeping`).
+pub const PLAYER_FLAG_SLEEPING: u32 = 1u32 << 8u32
+/// `PlayerVitals.flags` bit 9: player is dead or dying (`LivingEntity.isDeadOrDying`).
+pub const PLAYER_FLAG_DEAD: u32 = 1u32 << 9u32
+/// `PlayerVitals.flags` bit 10: player is jumping (`LivingEntity.isJumping` or jump input held).
+pub const PLAYER_FLAG_JUMPING: u32 = 1u32 << 10u32
+
+/// Vanilla survival game mode discriminant (`0`).
+pub const GAME_MODE_SURVIVAL: u8 = 0u8
+/// Vanilla creative game mode discriminant (`1`).
+pub const GAME_MODE_CREATIVE: u8 = 1u8
+/// Vanilla adventure game mode discriminant (`2`).
+pub const GAME_MODE_ADVENTURE: u8 = 2u8
+/// Vanilla spectator game mode discriminant (`3`).
+pub const GAME_MODE_SPECTATOR: u8 = 3u8
+/// Unknown or unavailable game mode discriminant (`255`).
+pub const GAME_MODE_UNKNOWN: u8 = 255u8
+
+/// Crosshair target kind: no hit / miss (`0`).
+pub const TARGET_NONE: u8 = 0u8
+/// Crosshair target kind: block hit (`1`).
+pub const TARGET_BLOCK: u8 = 1u8
+/// Crosshair target kind: entity hit (`2`).
+pub const TARGET_ENTITY: u8 = 2u8
+
+/// Maximum number of active status effects mirrored per player (`64`).
+pub const PLAYER_MAX_EFFECTS: u32 = 64u32
+
+/// Fixed little-endian vtable wire size of a serialized `PlayerVitals` (`120` bytes).
+pub const PLAYER_VITALS_WIRE_BYTES: u64 = 120u64
+
+/// Fixed little-endian vtable wire size of a serialized `ActiveEffect` (`16` bytes).
+pub const ACTIVE_EFFECT_WIRE_BYTES: u64 = 16u64
+
+/// Snapshot of a player's health, food, air, armor, movement state, vehicle, and crosshair target.
+@derive(Copy, Eq)
+pub struct PlayerVitals {
+    /// Current health points (`LivingEntity.getHealth`).
+    pub health: f32
+    /// Maximum health points (`LivingEntity.getMaxHealth`).
+    pub max_health: f32
+    /// Current absorption health points (`LivingEntity.getAbsorptionAmount`).
+    pub absorption: f32
+    /// Current hunger level (`0..=20`, `FoodData.getFoodLevel`).
+    pub food: u32
+    /// Current food saturation (`FoodData.getSaturationLevel`).
+    pub saturation: f32
+    /// Current air supply in ticks (`Entity.getAirSupply`).
+    pub air: i32
+    /// Maximum air supply in ticks (`Entity.getMaxAirSupply`).
+    pub max_air: i32
+    /// Total armor defense points (`LivingEntity.getArmorValue`).
+    pub armor: u32
+    /// Velocity X component in blocks per tick (`Entity.getDeltaMovement`).
+    pub vx: f64
+    /// Velocity Y component in blocks per tick (`Entity.getDeltaMovement`).
+    pub vy: f64
+    /// Velocity Z component in blocks per tick (`Entity.getDeltaMovement`).
+    pub vz: f64
+    /// Bitmask of `PLAYER_FLAG_*` movement and state flags.
+    pub flags: u32
+    /// Current game mode (`GAME_MODE_*`, or `GAME_MODE_UNKNOWN` = `255`).
+    pub game_mode: u8
+    /// Ridden vehicle entity handle (`ai.ENTITY_NULL` when not riding).
+    pub vehicle: ai.EntityId
+    /// Crosshair hit kind (`TARGET_NONE`, `TARGET_BLOCK`, or `TARGET_ENTITY`).
+    pub target_kind: u8
+    /// Crosshair hit world-space X coordinate.
+    pub target_x: f64
+    /// Crosshair hit world-space Y coordinate.
+    pub target_y: f64
+    /// Crosshair hit world-space Z coordinate.
+    pub target_z: f64
+    /// Hit block integer X coordinate (valid when `target_kind == TARGET_BLOCK`).
+    pub target_bx: i32
+    /// Hit block integer Y coordinate (valid when `target_kind == TARGET_BLOCK`).
+    pub target_by: i32
+    /// Hit block integer Z coordinate (valid when `target_kind == TARGET_BLOCK`).
+    pub target_bz: i32
+    /// Hit block face (`prim.FACE_*`, or `prim.FACE_NONE` = `255` when not a block hit).
+    pub target_face: u8
+    /// Hit entity handle (`ai.ENTITY_NULL` when not an entity hit).
+    pub target_entity: ai.EntityId
+}
+
+/// Returns a zeroed `PlayerVitals` with `GAME_MODE_UNKNOWN`, `TARGET_NONE`, `prim.FACE_NONE`,
+/// and `ai.ENTITY_NULL` handles.
+@budget(max_heap_allocs: 0)
+pub fn player_vitals_empty() -> PlayerVitals {
+    PlayerVitals {
+        health: 0.0f32
+        max_health: 0.0f32
+        absorption: 0.0f32
+        food: 0u32
+        saturation: 0.0f32
+        air: 0i32
+        max_air: 0i32
+        armor: 0u32
+        vx: 0.0f64
+        vy: 0.0f64
+        vz: 0.0f64
+        flags: 0u32
+        game_mode: GAME_MODE_UNKNOWN
+        vehicle: ai.ENTITY_NULL
+        target_kind: TARGET_NONE
+        target_x: 0.0f64
+        target_y: 0.0f64
+        target_z: 0.0f64
+        target_bx: 0i32
+        target_by: 0i32
+        target_bz: 0i32
+        target_face: prim.FACE_NONE
+        target_entity: ai.ENTITY_NULL
+    }
+}
+
+/// One active status effect (`MobEffectInstance`) on a player.
+@derive(Copy, Eq)
+pub struct ActiveEffect {
+    /// Canonical `xxh64("ns:path", 0)` identifier hash of the effect (for example `"minecraft:speed"`).
+    pub effect_hash: u64
+    /// Zero-based effect amplifier (`0` = level I).
+    pub amplifier: u32
+    /// Remaining duration in ticks (`-1` for infinite duration, matching vanilla).
+    pub duration_ticks: i32
+}
+
+/// Returns a zeroed `ActiveEffect`.
+@budget(max_heap_allocs: 0)
+pub fn active_effect_empty() -> ActiveEffect {
+    ActiveEffect {
+        effect_hash: 0u64
+        amplifier: 0u32
+        duration_ticks: 0i32
+    }
 }
 
 /// Maximum number of passenger seats a mod entity may declare (`16`, matching `content.MAX_ENTITY_SEATS`).

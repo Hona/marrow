@@ -59,6 +59,7 @@ public final class HostCoreRuntimeTest {
             testIssue163AgentBlockStateProbes(tmp);
             testIssue193Mem1PlayerNameEncoding();
             testIssue199PlayerInvWritesAndForceRepublish(tmp);
+            testIssue200Mem1PlayerVitalsAndEffectsEncoding();
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -1568,6 +1569,84 @@ public final class HostCoreRuntimeTest {
             rt.shutdown();
         }
     }
+    private static void testIssue200Mem1PlayerVitalsAndEffectsEncoding() {
+        byte[] buf = new byte[256];
+        checkEq(0, PlayerInvSync.encodePlayerVitalsRecord(
+            null, 0, 1L, 20f, 20f, 0f, 20, 5f, 300, 300, 0,
+            0, 0, 0, 0, 0, 0L, 0, 0, 0, 0, 0, 0, 0, 255, 0L), "vitals null dst rejected");
+        checkEq(0, PlayerInvSync.encodePlayerVitalsRecord(
+            buf, -1, 1L, 20f, 20f, 0f, 20, 5f, 300, 300, 0,
+            0, 0, 0, 0, 0, 0L, 0, 0, 0, 0, 0, 0, 0, 255, 0L), "vitals negative off rejected");
+        checkEq(0, PlayerInvSync.encodePlayerVitalsRecord(
+            new byte[127], 0, 1L, 20f, 20f, 0f, 20, 5f, 300, 300, 0,
+            0, 0, 0, 0, 0, 0L, 0, 0, 0, 0, 0, 0, 0, 255, 0L), "vitals undersized dst rejected");
+
+        long eid = (1L << 32) | 7L;
+        long veh = (1L << 32) | 55L;
+        long hitEnt = (1L << 32) | 99L;
+        int flags = PlayerInvSync.PLAYER_FLAG_ON_GROUND
+            | PlayerInvSync.PLAYER_FLAG_SNEAKING
+            | PlayerInvSync.PLAYER_FLAG_JUMPING;
+        int w = PlayerInvSync.encodePlayerVitalsRecord(
+            buf, 4, eid, 14.5f, 20.0f, 2.5f, 17, 3.25f, -15, 300, 12,
+            0.25, -0.5, 0.75, flags, 2, veh,
+            PlayerInvSync.TARGET_BLOCK, 10.5, 64.0, -3.5, 10, 63, -4, 1, hitEnt);
+        checkEq(128, w, "vitals record is 128 bytes");
+        checkEq(eid, Xxh64.le64(buf, 4), "vitals entity_id");
+        int p = 12;
+        checkEq(Float.floatToRawIntBits(14.5f), Xxh64.le32(buf, p), "vitals health");
+        checkEq(Float.floatToRawIntBits(20.0f), Xxh64.le32(buf, p + 4), "vitals max_health");
+        checkEq(Float.floatToRawIntBits(2.5f), Xxh64.le32(buf, p + 8), "vitals absorption");
+        checkEq(17, Xxh64.le32(buf, p + 12), "vitals food");
+        checkEq(Float.floatToRawIntBits(3.25f), Xxh64.le32(buf, p + 16), "vitals saturation");
+        checkEq(-15, Xxh64.le32(buf, p + 20), "vitals air signed");
+        checkEq(300, Xxh64.le32(buf, p + 24), "vitals max_air");
+        checkEq(12, Xxh64.le32(buf, p + 28), "vitals armor");
+        checkEq(Double.doubleToRawLongBits(0.25), Xxh64.le64(buf, p + 32), "vitals vx");
+        checkEq(Double.doubleToRawLongBits(-0.5), Xxh64.le64(buf, p + 40), "vitals vy");
+        checkEq(Double.doubleToRawLongBits(0.75), Xxh64.le64(buf, p + 48), "vitals vz");
+        checkEq(flags, Xxh64.le32(buf, p + 56), "vitals flags");
+        checkEq(2, buf[p + 60] & 0xFF, "vitals game_mode");
+        checkEq(PlayerInvSync.TARGET_BLOCK, buf[p + 61] & 0xFF, "vitals target_kind");
+        checkEq(1, buf[p + 62] & 0xFF, "vitals target_face");
+        checkEq(0, buf[p + 63] & 0xFF, "vitals pad");
+        checkEq(veh, Xxh64.le64(buf, p + 64), "vitals vehicle");
+        checkEq(Double.doubleToRawLongBits(10.5), Xxh64.le64(buf, p + 72), "vitals target_x");
+        checkEq(Double.doubleToRawLongBits(64.0), Xxh64.le64(buf, p + 80), "vitals target_y");
+        checkEq(Double.doubleToRawLongBits(-3.5), Xxh64.le64(buf, p + 88), "vitals target_z");
+        checkEq(10, Xxh64.le32(buf, p + 96), "vitals target_bx");
+        checkEq(63, Xxh64.le32(buf, p + 100), "vitals target_by");
+        checkEq(-4, Xxh64.le32(buf, p + 104), "vitals target_bz");
+        checkEq(0, Xxh64.le32(buf, p + 108), "vitals pad2");
+        checkEq(hitEnt, Xxh64.le64(buf, p + 112), "vitals target_entity");
+
+        // Clamping and normalization of out-of-range fields.
+        checkEq(128, PlayerInvSync.encodePlayerVitalsRecord(
+            buf, 0, eid, 1f, 20f, 0f, -5, 0f, 0, 300, -3,
+            0, 0, 0, 0, 99, 0L, 7, 0, 0, 0, 0, 0, 0, 9, 0L), "vitals norm write");
+        checkEq(0, Xxh64.le32(buf, 8 + 12), "negative food clamped to 0");
+        checkEq(0, Xxh64.le32(buf, 8 + 28), "negative armor clamped to 0");
+        checkEq(PlayerInvSync.GAME_MODE_UNKNOWN, buf[8 + 60] & 0xFF, "unknown game_mode normalized");
+        checkEq(PlayerInvSync.TARGET_NONE, buf[8 + 61] & 0xFF, "unknown target_kind normalized");
+        checkEq(PlayerInvSync.FACE_NONE, buf[8 + 62] & 0xFF, "unknown target_face normalized");
+
+        // Effects entry header and record encoding.
+        checkEq(0, PlayerInvSync.encodePlayerEffectsEntryHeader(buf, 0, eid, -1), "negative eff count rejected");
+        checkEq(0, PlayerInvSync.encodePlayerEffectsEntryHeader(buf, 0, eid, 65), "over-cap eff count rejected");
+        checkEq(0, PlayerInvSync.encodePlayerEffectsEntryHeader(new byte[11], 0, eid, 0), "undersized eff hdr rejected");
+        checkEq(12, PlayerInvSync.encodePlayerEffectsEntryHeader(buf, 0, eid, 64), "max 64 eff hdr ok");
+        checkEq(eid, Xxh64.le64(buf, 0), "eff hdr entity_id");
+        checkEq(64, (buf[8] & 0xFF) | ((buf[9] & 0xFF) << 8), "eff hdr count");
+        checkEq(0, (buf[10] & 0xFF) | ((buf[11] & 0xFF) << 8), "eff hdr pad");
+
+        long speedHash = Xxh64.hash("minecraft:speed", 0L);
+        checkEq(0, PlayerInvSync.encodePlayerEffect(new byte[15], 0, speedHash, 0, -1), "undersized eff rejected");
+        checkEq(16, PlayerInvSync.encodePlayerEffect(buf, 12, speedHash, -2, -1), "eff encode ok");
+        checkEq(speedHash, Xxh64.le64(buf, 12), "eff hash");
+        checkEq(0, Xxh64.le32(buf, 20), "negative amplifier clamped to 0");
+        checkEq(-1, Xxh64.le32(buf, 24), "infinite duration -1 preserved");
+    }
+
     private static void testIssue193Mem1PlayerNameEncoding() {
         byte[] buf = new byte[128];
         checkEq(0, PlayerInvSync.encodePlayerName("Steve", null, 0), "null dst rejected");

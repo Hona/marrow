@@ -27,6 +27,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -118,6 +119,7 @@ import net.minecraft.world.entity.player.Abilities;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.food.FoodData;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.DataSlot;
@@ -150,6 +152,9 @@ import net.minecraft.world.level.lighting.LayerLightEventListener;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
@@ -177,6 +182,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int MEM1_FLAG_HAS_PLAYER_XP = 1 << 3;
     private static final int MEM1_FLAG_HAS_PLAYER_INV = 1 << 4;
     private static final int MEM1_FLAG_HAS_PLAYER_NAMES = 1 << 5;
+    private static final int MEM1_FLAG_HAS_PLAYER_VITALS = 1 << 6;
+    private static final int MEM1_FLAG_HAS_PLAYER_EFFECTS = 1 << 7;
+    private static final int MEM1_PLAYER_VITALS_HEADER_BYTES = 4;
+    private static final int MEM1_PLAYER_EFFECTS_HEADER_BYTES = 4;
     private static final int MEM1_PASSENGER_LINK_BYTES = 16;
     private static final int MEM1_HEADER_BYTES = 16;
     private static final int MEM1_PLAYER_BYTES = 64;
@@ -244,6 +253,25 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final ConcurrentHashMap<CreativeModeTab, List<Item>> creativeTabItems = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Integer> transientToMcId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<EntityType<?>, Long> entityTypeHashes = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<MobEffect, Long> mobEffectHashes = new ConcurrentHashMap<>();
+    private volatile CrosshairSnapshot localCrosshair = CrosshairSnapshot.NONE;
+
+    private record CrosshairSnapshot(
+        long playerEntityId,
+        int kind,
+        int face,
+        double x,
+        double y,
+        double z,
+        int bx,
+        int by,
+        int bz,
+        long entityId
+    ) {
+        static final CrosshairSnapshot NONE = new CrosshairSnapshot(
+            0L, PlayerInvSync.TARGET_NONE, PlayerInvSync.FACE_NONE, 0.0, 0.0, 0.0, 0, 0, 0, 0L
+        );
+    }
     private final ArrayList<Entity> mirrorEntities = new ArrayList<>(256);
     private long[] mirrorPassengerLinks = new long[64];
     private final byte[] mirrorBatchBuf = new byte[64 * 1024];
@@ -1053,8 +1081,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         int tick = ++mirrorTick;
+        CrosshairSnapshot crosshair = runtime.isDedicatedServer() ? CrosshairSnapshot.NONE : this.localCrosshair;
         try {
             publishEntityMirror(players, mirrorEntities, mirrorBatchBuf, tick, null, null);
+            publishPlayerVitals(players, mirrorBatchBuf, tick, null, null, false, crosshair);
+            publishPlayerEffects(players, mirrorBatchBuf, tick);
             publishPassengerLinks(mirrorBatchBuf, tick);
         } finally {
             mirrorEntities.clear();
@@ -1083,9 +1114,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         GameType fallbackMode = mc.gameMode != null ? mc.gameMode.getPlayerMode() : null;
+        boolean localJump = mc.player.input != null
+            && mc.player.input.keyPresses != null
+            && mc.player.input.keyPresses.jump();
+        CrosshairSnapshot crosshair = this.localCrosshair;
         int tick = ++clientMirrorTick;
         try {
             publishEntityMirror(clientMirrorPlayers, clientMirrorEntities, clientMirrorBatchBuf, tick, local, fallbackMode);
+            publishPlayerVitals(clientMirrorPlayers, clientMirrorBatchBuf, tick, local, fallbackMode, localJump, crosshair);
+            publishPlayerEffects(clientMirrorPlayers, clientMirrorBatchBuf, tick);
         } finally {
             clientMirrorPlayers.clear();
             clientMirrorEntities.clear();
@@ -1202,6 +1239,260 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             cursor += ec;
             first = false;
         } while (cursor < totalEntities);
+    }
+
+    private long mobEffectHash(Holder<MobEffect> holder) {
+        if (holder == null) {
+            return 0L;
+        }
+        MobEffect eff = holder.value();
+        if (eff != null) {
+            Long cached = mobEffectHashes.get(eff);
+            if (cached != null) {
+                return cached.longValue();
+            }
+        }
+        Optional<ResourceKey<MobEffect>> rk = holder.unwrapKey();
+        Identifier key = rk.isPresent()
+            ? rk.get().identifier()
+            : (eff != null ? BuiltInRegistries.MOB_EFFECT.getKey(eff) : null);
+        long h = key != null ? Xxh64.hash(key.toString(), 0L) : 0L;
+        if (eff != null && h != 0L) {
+            mobEffectHashes.put(eff, Long.valueOf(h));
+        }
+        return h;
+    }
+
+    private void syncLocalCrosshair(Minecraft mc) {
+        if (mc == null || mc.level == null || mc.player == null) {
+            if (this.localCrosshair != CrosshairSnapshot.NONE) {
+                this.localCrosshair = CrosshairSnapshot.NONE;
+            }
+            return;
+        }
+        HitResult hr = mc.hitResult;
+        if (hr == null || hr.getType() == HitResult.Type.MISS) {
+            if (this.localCrosshair != CrosshairSnapshot.NONE) {
+                this.localCrosshair = CrosshairSnapshot.NONE;
+            }
+            return;
+        }
+        long peid = liveEntityId(mc.player.getId());
+        Vec3 loc = hr.getLocation();
+        double lx = loc != null ? loc.x : 0.0;
+        double ly = loc != null ? loc.y : 0.0;
+        double lz = loc != null ? loc.z : 0.0;
+        if (hr.getType() == HitResult.Type.BLOCK && hr instanceof BlockHitResult bhr) {
+            BlockPos bp = bhr.getBlockPos();
+            Direction dir = bhr.getDirection();
+            int face = dir != null ? dir.get3DDataValue() : PlayerInvSync.FACE_NONE;
+            this.localCrosshair = new CrosshairSnapshot(
+                peid,
+                PlayerInvSync.TARGET_BLOCK,
+                face,
+                lx, ly, lz,
+                bp != null ? bp.getX() : 0,
+                bp != null ? bp.getY() : 0,
+                bp != null ? bp.getZ() : 0,
+                0L
+            );
+        } else if (hr.getType() == HitResult.Type.ENTITY && hr instanceof EntityHitResult ehr) {
+            Entity hitEnt = ehr.getEntity();
+            long targetEid = hitEnt != null ? liveEntityId(hitEnt.getId()) : 0L;
+            this.localCrosshair = new CrosshairSnapshot(
+                peid,
+                PlayerInvSync.TARGET_ENTITY,
+                PlayerInvSync.FACE_NONE,
+                lx, ly, lz,
+                0, 0, 0,
+                targetEid
+            );
+        } else if (this.localCrosshair != CrosshairSnapshot.NONE) {
+            this.localCrosshair = CrosshairSnapshot.NONE;
+        }
+    }
+
+    private void publishPlayerVitals(
+        List<? extends Player> players,
+        byte[] buf,
+        int tick,
+        Player localPlayer,
+        GameType localFallbackMode,
+        boolean localJumpInput,
+        CrosshairSnapshot crosshair
+    ) {
+        int pCount = Math.min(players.size(), MEM1_MAX_PLAYERS);
+        if (pCount <= 0) {
+            return;
+        }
+        int maxPerBatch = (MEM1_TARGET_BATCH_BYTES - MEM1_HEADER_BYTES - MEM1_PLAYER_VITALS_HEADER_BYTES)
+            / PlayerInvSync.PLAYER_VITALS_RECORD_BYTES;
+        if (maxPerBatch <= 0) {
+            return;
+        }
+        int idx = 0;
+        while (idx < pCount) {
+            int n = Math.min(maxPerBatch, pCount - idx);
+            int pos = MEM1_HEADER_BYTES + MEM1_PLAYER_VITALS_HEADER_BYTES;
+            int writtenCount = 0;
+            for (int i = 0; i < n; i++) {
+                Player p = players.get(idx + i);
+                if (p == null) {
+                    continue;
+                }
+                long eid = liveEntityId(p.getId());
+                FoodData foodData = p.getFoodData();
+                Abilities abilities = p.getAbilities();
+                Vec3 vel = p.getDeltaMovement();
+                Entity vehicle = p.getVehicle();
+                boolean jumping = p.isJumping();
+                if (!jumping && p == localPlayer && localJumpInput) {
+                    jumping = true;
+                } else if (!jumping && p instanceof ServerPlayer sp) {
+                    Input in = sp.getLastClientInput();
+                    if (in != null && in.jump()) {
+                        jumping = true;
+                    }
+                }
+                int flags = (p.onGround() ? PlayerInvSync.PLAYER_FLAG_ON_GROUND : 0)
+                    | (p.horizontalCollision ? PlayerInvSync.PLAYER_FLAG_HORIZONTAL_COLLISION : 0)
+                    | (p.isInWater() ? PlayerInvSync.PLAYER_FLAG_IN_WATER : 0)
+                    | (p.isInLava() ? PlayerInvSync.PLAYER_FLAG_IN_LAVA : 0)
+                    | (p.isShiftKeyDown() ? PlayerInvSync.PLAYER_FLAG_SNEAKING : 0)
+                    | (p.isSprinting() ? PlayerInvSync.PLAYER_FLAG_SPRINTING : 0)
+                    | (p.isSwimming() ? PlayerInvSync.PLAYER_FLAG_SWIMMING : 0)
+                    | (abilities != null && abilities.flying ? PlayerInvSync.PLAYER_FLAG_FLYING : 0)
+                    | (p.isSleeping() ? PlayerInvSync.PLAYER_FLAG_SLEEPING : 0)
+                    | (p.isDeadOrDying() ? PlayerInvSync.PLAYER_FLAG_DEAD : 0)
+                    | (jumping ? PlayerInvSync.PLAYER_FLAG_JUMPING : 0);
+                GameType gm;
+                if (p instanceof ServerPlayer sp && sp.gameMode != null) {
+                    gm = sp.gameMode.getGameModeForPlayer();
+                } else {
+                    gm = p.gameMode();
+                    if (gm == null && p == localPlayer) {
+                        gm = localFallbackMode;
+                    }
+                }
+                int gmCode = gm != null ? gm.getId() : PlayerInvSync.GAME_MODE_UNKNOWN;
+                CrosshairSnapshot cs = (crosshair != null && crosshair.playerEntityId() != 0L
+                    && crosshair.playerEntityId() == eid) ? crosshair : CrosshairSnapshot.NONE;
+                int w = PlayerInvSync.encodePlayerVitalsRecord(
+                    buf,
+                    pos,
+                    eid,
+                    p.getHealth(),
+                    p.getMaxHealth(),
+                    p.getAbsorptionAmount(),
+                    foodData != null ? foodData.getFoodLevel() : 0,
+                    foodData != null ? foodData.getSaturationLevel() : 0.0f,
+                    p.getAirSupply(),
+                    p.getMaxAirSupply(),
+                    p.getArmorValue(),
+                    vel != null ? vel.x : 0.0,
+                    vel != null ? vel.y : 0.0,
+                    vel != null ? vel.z : 0.0,
+                    flags,
+                    gmCode,
+                    vehicle != null ? liveEntityId(vehicle.getId()) : 0L,
+                    cs.kind(),
+                    cs.x(),
+                    cs.y(),
+                    cs.z(),
+                    cs.bx(),
+                    cs.by(),
+                    cs.bz(),
+                    cs.face(),
+                    cs.entityId()
+                );
+                if (w > 0) {
+                    pos += w;
+                    writtenCount++;
+                }
+            }
+            if (writtenCount > 0) {
+                putLe32(buf, 0, MEM1_MAGIC);
+                putLe16(buf, 4, MEM1_FLAG_HAS_PLAYER_VITALS);
+                putLe16(buf, 6, 0);
+                putLe32(buf, 8, 0);
+                putLe32(buf, 12, tick);
+                putLe16(buf, MEM1_HEADER_BYTES, writtenCount);
+                putLe16(buf, MEM1_HEADER_BYTES + 2, 0);
+                if (!runtime.publishEntityMirrorBatch(buf, 0, pos)) {
+                    break;
+                }
+            }
+            idx += n;
+        }
+    }
+
+    private void publishPlayerEffects(List<? extends Player> players, byte[] buf, int tick) {
+        int pCount = Math.min(players.size(), MEM1_MAX_PLAYERS);
+        if (pCount <= 0) {
+            return;
+        }
+        int pos = MEM1_HEADER_BYTES + MEM1_PLAYER_EFFECTS_HEADER_BYTES;
+        int queued = 0;
+        for (int i = 0; i < pCount; i++) {
+            Player p = players.get(i);
+            if (p == null) {
+                continue;
+            }
+            Collection<MobEffectInstance> activeEffs = p.getActiveEffects();
+            int est = activeEffs != null ? Math.min(activeEffs.size(), PlayerInvSync.PLAYER_MAX_EFFECTS) : 0;
+            int maxNeed = PlayerInvSync.PLAYER_EFFECTS_ENTRY_HEADER_BYTES + est * PlayerInvSync.PLAYER_EFFECT_BYTES;
+            if (queued > 0 && pos + maxNeed > MEM1_TARGET_BATCH_BYTES) {
+                if (!flushPlayerEffectsBatch(buf, pos, queued, tick)) {
+                    return;
+                }
+                pos = MEM1_HEADER_BYTES + MEM1_PLAYER_EFFECTS_HEADER_BYTES;
+                queued = 0;
+            }
+            if (pos + maxNeed > buf.length) {
+                continue;
+            }
+            int entryStart = pos;
+            int effPos = entryStart + PlayerInvSync.PLAYER_EFFECTS_ENTRY_HEADER_BYTES;
+            int effCount = 0;
+            if (activeEffs != null && est > 0) {
+                for (MobEffectInstance inst : activeEffs) {
+                    if (effCount >= PlayerInvSync.PLAYER_MAX_EFFECTS || effPos + PlayerInvSync.PLAYER_EFFECT_BYTES > buf.length) {
+                        break;
+                    }
+                    if (inst == null) {
+                        continue;
+                    }
+                    long h = mobEffectHash(inst.getEffect());
+                    if (h == 0L) {
+                        continue;
+                    }
+                    int dur = inst.isInfiniteDuration() ? -1 : inst.getDuration();
+                    int w = PlayerInvSync.encodePlayerEffect(buf, effPos, h, inst.getAmplifier(), dur);
+                    if (w > 0) {
+                        effPos += w;
+                        effCount++;
+                    }
+                }
+            }
+            if (PlayerInvSync.encodePlayerEffectsEntryHeader(buf, entryStart, liveEntityId(p.getId()), effCount) > 0) {
+                pos = effPos;
+                queued++;
+            }
+        }
+        if (queued > 0) {
+            flushPlayerEffectsBatch(buf, pos, queued, tick);
+        }
+    }
+
+    private boolean flushPlayerEffectsBatch(byte[] buf, int totalLen, int playerCount, int tick) {
+        putLe32(buf, 0, MEM1_MAGIC);
+        putLe16(buf, 4, MEM1_FLAG_HAS_PLAYER_EFFECTS);
+        putLe16(buf, 6, 0);
+        putLe32(buf, 8, 0);
+        putLe32(buf, 12, tick);
+        putLe16(buf, MEM1_HEADER_BYTES, playerCount);
+        putLe16(buf, MEM1_HEADER_BYTES + 2, 0);
+        return runtime.publishEntityMirrorBatch(buf, 0, totalLen);
     }
 
     private void syncClientPlayerInventory(Player player) {
@@ -3211,6 +3502,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 frame.putInt(HostAbi.HF_HOST_FLAGS, flags | HostAbi.HOST_FLAG_SPLASH_DONE);
             }
         }
+        ad.syncLocalCrosshair(mc);
         if (ad.runtime.isInitialized() && remoteOnly && mc.player != null) {
             ad.syncClientPlayerInventory(mc.player);
             if (ad.runtime.activeHooksMask() != 0L) {
@@ -3566,6 +3858,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (frame != null && frame.address() != 0L) {
             frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 0L);
         }
+        ad.localCrosshair = CrosshairSnapshot.NONE;
         ad.audio.onWorldClosed();
         ad.leaveRemoteServer();
     }

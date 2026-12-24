@@ -42,6 +42,141 @@ pub const GAME_MODE_ADVENTURE: u8 = 2u8
 /// Vanilla spectator game mode discriminant (`3`).
 pub const GAME_MODE_SPECTATOR: u8 = 3u8
 
+/// Unknown or unavailable game mode discriminant (`255`).
+pub const GAME_MODE_UNKNOWN: u8 = 255u8
+
+/// Crosshair target kind: no hit / miss (`0`).
+pub const TARGET_NONE: u8 = 0u8
+
+/// Crosshair target kind: block hit (`1`).
+pub const TARGET_BLOCK: u8 = 1u8
+
+/// Crosshair target kind: entity hit (`2`).
+pub const TARGET_ENTITY: u8 = 2u8
+
+/// Maximum number of active status effects mirrored per player (`64`).
+pub const PLAYER_MAX_EFFECTS: u64 = 64u64
+
+/// Fixed little-endian byte size of one mirrored `MirroredPlayerVitals` payload (`120` bytes).
+///
+/// Layout (all little-endian):
+/// - `0..4`: `health: f32`, `4..8`: `max_health: f32`, `8..12`: `absorption: f32`, `12..16`: `food: u32`
+/// - `16..20`: `saturation: f32`, `20..24`: `air: i32`, `24..28`: `max_air: i32`, `28..32`: `armor: u32`
+/// - `32..40`: `vx: f64`, `40..48`: `vy: f64`, `48..56`: `vz: f64`
+/// - `56..60`: `flags: u32`, `60`: `game_mode: u8`, `61`: `target_kind: u8`, `62`: `target_face: u8`, `63`: `pad: u8`
+/// - `64..72`: `vehicle: u64`
+/// - `72..80`: `target_x: f64`, `80..88`: `target_y: f64`, `88..96`: `target_z: f64`
+/// - `96..100`: `target_bx: i32`, `100..104`: `target_by: i32`, `104..108`: `target_bz: i32`, `108..112`: `pad2: u32`
+/// - `112..120`: `target_entity: u64`
+pub const PLAYER_VITALS_BYTES: u64 = 120u64
+
+/// Fixed little-endian byte size of one mirrored `MirroredActiveEffect` record (`16` bytes).
+///
+/// Layout: `effect_hash: u64 @ 0`, `amplifier: u32 @ 8`, `duration_ticks: i32 @ 12`.
+pub const PLAYER_EFFECT_BYTES: u64 = 16u64
+
+/// Mirrored per-player vitals, movement state, vehicle, and crosshair target.
+@derive(Copy, Eq)
+pub struct MirroredPlayerVitals {
+    /// Current health points (`LivingEntity.getHealth`).
+    pub health: f32
+    /// Maximum health points (`LivingEntity.getMaxHealth`).
+    pub max_health: f32
+    /// Current absorption health points (`LivingEntity.getAbsorptionAmount`).
+    pub absorption: f32
+    /// Current hunger level (`0..=20`, `FoodData.getFoodLevel`).
+    pub food: u32
+    /// Current food saturation (`FoodData.getSaturationLevel`).
+    pub saturation: f32
+    /// Current air supply in ticks (`Entity.getAirSupply`).
+    pub air: i32
+    /// Maximum air supply in ticks (`Entity.getMaxAirSupply`).
+    pub max_air: i32
+    /// Total armor defense points (`LivingEntity.getArmorValue`).
+    pub armor: u32
+    /// Velocity X component in blocks per tick (`Entity.getDeltaMovement`).
+    pub vx: f64
+    /// Velocity Y component in blocks per tick (`Entity.getDeltaMovement`).
+    pub vy: f64
+    /// Velocity Z component in blocks per tick (`Entity.getDeltaMovement`).
+    pub vz: f64
+    /// Bitmask of player movement and state flags (`marrow.PLAYER_FLAG_*`).
+    pub flags: u32
+    /// Current game mode (`GAME_MODE_*`, or `GAME_MODE_UNKNOWN` = `255`).
+    pub game_mode: u8
+    /// Packed entity ID of the ridden vehicle (`0` when not riding).
+    pub vehicle: u64
+    /// Crosshair hit kind (`TARGET_NONE`, `TARGET_BLOCK`, or `TARGET_ENTITY`).
+    pub target_kind: u8
+    /// Crosshair hit world-space X coordinate.
+    pub target_x: f64
+    /// Crosshair hit world-space Y coordinate.
+    pub target_y: f64
+    /// Crosshair hit world-space Z coordinate.
+    pub target_z: f64
+    /// Hit block integer X coordinate (valid when `target_kind == TARGET_BLOCK`).
+    pub target_bx: i32
+    /// Hit block integer Y coordinate (valid when `target_kind == TARGET_BLOCK`).
+    pub target_by: i32
+    /// Hit block integer Z coordinate (valid when `target_kind == TARGET_BLOCK`).
+    pub target_bz: i32
+    /// Hit block face (`prim.FACE_*`, or `prim.FACE_NONE` = `255` when not a block hit).
+    pub target_face: u8
+    /// Packed entity ID of the hit entity (`0` when not an entity hit).
+    pub target_entity: u64
+}
+
+/// Returns a zeroed `MirroredPlayerVitals` with `GAME_MODE_UNKNOWN` and `prim.FACE_NONE`.
+@budget(max_heap_allocs: 0)
+pub fn mirrored_player_vitals_empty() -> MirroredPlayerVitals {
+    MirroredPlayerVitals {
+        health: 0.0f32,
+        max_health: 0.0f32,
+        absorption: 0.0f32,
+        food: 0u32,
+        saturation: 0.0f32,
+        air: 0i32,
+        max_air: 0i32,
+        armor: 0u32,
+        vx: 0.0f64,
+        vy: 0.0f64,
+        vz: 0.0f64,
+        flags: 0u32,
+        game_mode: GAME_MODE_UNKNOWN,
+        vehicle: 0u64,
+        target_kind: TARGET_NONE,
+        target_x: 0.0f64,
+        target_y: 0.0f64,
+        target_z: 0.0f64,
+        target_bx: 0i32,
+        target_by: 0i32,
+        target_bz: 0i32,
+        target_face: prim.FACE_NONE,
+        target_entity: 0u64,
+    }
+}
+
+/// One mirrored active status effect on a player.
+@derive(Copy, Eq)
+pub struct MirroredActiveEffect {
+    /// Canonical `xxh64("ns:path", 0)` identifier hash of the `MobEffect`.
+    pub effect_hash: u64
+    /// Zero-based effect amplifier (`0` = level I).
+    pub amplifier: u32
+    /// Remaining duration in ticks (`-1` for infinite duration).
+    pub duration_ticks: i32
+}
+
+/// Returns a zeroed `MirroredActiveEffect`.
+@budget(max_heap_allocs: 0)
+pub fn mirrored_active_effect_empty() -> MirroredActiveEffect {
+    MirroredActiveEffect {
+        effect_hash: 0u64,
+        amplifier: 0u32,
+        duration_ticks: 0i32,
+    }
+}
+
 /// Serialized little-endian byte size of one `MirrorStack` slot record (`24` bytes).
 ///
 /// Layout matches `host`'s `ServerPlayer.getInventory()` mirror:
@@ -490,6 +625,14 @@ pub struct PlayerMirror {
     priv players: Vec<MirroredPlayer>
     /// Parallel packed `RIDER_INPUT_*` bitmasks sampled from `ServerPlayer.getLastClientInput()`.
     priv input_bits: Vec<u8>
+    /// Parallel presence flags (`0` absent, `1` present) for `vitals`.
+    priv has_vitals: Vec<u8>
+    /// Parallel mirrored vitals, movement state, and crosshair target per dense player slot.
+    priv vitals: Vec<MirroredPlayerVitals>
+    /// Parallel active effect counts (`0..=64`) per dense player slot.
+    priv effect_counts: Vec<u8>
+    /// Flat pre-allocated active effect storage (`MAX_PLAYERS * PLAYER_MAX_EFFECTS` entries).
+    priv effects: Vec<MirroredActiveEffect>
     /// Number of currently mirrored players (`0..=256`).
     priv count: u64
     /// Fixed 512-slot open-addressed index table (`entity_id -> dense_idx`).
@@ -501,6 +644,10 @@ pub fn PlayerMirror.new() -> PlayerMirror {
     PlayerMirror {
         players: Vec.filled<MirroredPlayer>(MAX_PLAYERS, mirrored_player_empty()),
         input_bits: Vec.filled<u8>(MAX_PLAYERS, 0u8),
+        has_vitals: Vec.filled<u8>(MAX_PLAYERS, 0u8),
+        vitals: Vec.filled<MirroredPlayerVitals>(MAX_PLAYERS, mirrored_player_vitals_empty()),
+        effect_counts: Vec.filled<u8>(MAX_PLAYERS, 0u8),
+        effects: Vec.filled<MirroredActiveEffect>(MAX_PLAYERS * PLAYER_MAX_EFFECTS, mirrored_active_effect_empty()),
         count: 0u64,
         table: Vec.filled<PlayerIdSlot>(PM_TABLE_CAP, empty_player_id_slot()),
     }
@@ -561,6 +708,9 @@ priv fn player_obtain_dense(mut pm: PlayerMirror, entity_id: u64) -> Option<(u64
     }
     let du: u64 = pm.count
     pm.input_bits[du] = 0u8
+    pm.has_vitals[du] = 0u8
+    pm.vitals[du] = mirrored_player_vitals_empty()
+    pm.effect_counts[du] = 0u8
     pm.count += 1u64
     let idx: u64 = wm_hash_u64(entity_id) & PM_TABLE_MASK
     while pm.table[idx].occupied != 0u8 {
@@ -613,12 +763,26 @@ priv fn player_remove_dense(mut pm: PlayerMirror, du: u64) {
         let moved: MirroredPlayer = pm.players[last_u]
         pm.players[du] = moved
         pm.input_bits[du] = pm.input_bits[last_u]
+        pm.has_vitals[du] = pm.has_vitals[last_u]
+        pm.vitals[du] = pm.vitals[last_u]
+        let ec: u64 = pm.effect_counts[last_u].to_u64()
+        pm.effect_counts[du] = ec.to_u8()
+        let src_base: u64 = last_u * PLAYER_MAX_EFFECTS
+        let dst_base: u64 = du * PLAYER_MAX_EFFECTS
+        let ei: u64 = 0u64
+        while ei < ec {
+            pm.effects[dst_base + ei] = pm.effects[src_base + ei]
+            ei += 1u64
+        }
         if player_find_table(pm, moved.entity_id) is .Some(mti) {
             pm.table[mti].dense_idx = du.to_u16()
         }
     }
     pm.players[last_u] = mirrored_player_empty()
     pm.input_bits[last_u] = 0u8
+    pm.has_vitals[last_u] = 0u8
+    pm.vitals[last_u] = mirrored_player_vitals_empty()
+    pm.effect_counts[last_u] = 0u8
 }
 
 /// Removes the player with `entity_id`. Returns `true` if the player was present.
@@ -659,6 +823,9 @@ pub fn clear_players_all(mut pm: PlayerMirror) {
     while p < pm.count {
         pm.players[p] = mirrored_player_empty()
         pm.input_bits[p] = 0u8
+        pm.has_vitals[p] = 0u8
+        pm.vitals[p] = mirrored_player_vitals_empty()
+        pm.effect_counts[p] = 0u8
         p += 1u64
     }
     pm.count = 0u64
@@ -829,6 +996,9 @@ pub fn decode_player_snapshot_at(mut pm: PlayerMirror, raw: [u8], off: u64) -> b
         && (prev_hi != uuid_hi || prev_lo != uuid_lo)
     if identity_changed {
         pm.players[du].inv_gen = 0u32
+        pm.has_vitals[du] = 0u8
+        pm.vitals[du] = mirrored_player_vitals_empty()
+        pm.effect_counts[du] = 0u8
         if !has_inv {
             let ci: u64 = 0u64
             while ci < PLAYER_TOTAL_SLOTS {
@@ -911,6 +1081,9 @@ pub fn upsert_player_pose(
         pm.players[du].xp_total = 0i32
         pm.players[du].inv_gen = 0u32
         pm.players[du].name_len = 0u8
+        pm.has_vitals[du] = 0u8
+        pm.vitals[du] = mirrored_player_vitals_empty()
+        pm.effect_counts[du] = 0u8
         let ni: u64 = 0u64
         while ni < PLAYER_NAME_MAX_BYTES {
             pm.players[du].name[ni] = 0u8
@@ -988,6 +1161,111 @@ pub fn set_player_name_bytes(mut pm: PlayerMirror, entity_id: u64, raw: [u8]) ->
     }
     pm.players[du].name_len = n.to_u8()
     true
+}
+
+priv fn player_vitals_finite(v: MirroredPlayerVitals) -> bool {
+    std.f32.is_finite(v.health)
+        && std.f32.is_finite(v.max_health)
+        && std.f32.is_finite(v.absorption)
+        && std.f32.is_finite(v.saturation)
+        && std.f64.is_finite(v.vx)
+        && std.f64.is_finite(v.vy)
+        && std.f64.is_finite(v.vz)
+        && std.f64.is_finite(v.target_x)
+        && std.f64.is_finite(v.target_y)
+        && std.f64.is_finite(v.target_z)
+}
+
+/// Updates the mirrored vitals, movement state, and crosshair target for an existing player
+/// keyed by `entity_id`. Rejects absent players and non-finite float fields; normalizes
+/// unknown `game_mode` to `GAME_MODE_UNKNOWN`, unknown `target_kind` to `TARGET_NONE`, and
+/// out-of-range `target_face` to `prim.FACE_NONE`.
+@budget(max_heap_allocs: 0)
+pub fn set_player_vitals(mut pm: PlayerMirror, entity_id: u64, v: MirroredPlayerVitals) -> bool {
+    if !player_vitals_finite(v) {
+        return false
+    }
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return false
+    }
+    let du: u64 = pm.table[ti].dense_idx.to_u64()
+    if du >= pm.count {
+        return false
+    }
+    let norm: MirroredPlayerVitals = v
+    if norm.game_mode > GAME_MODE_SPECTATOR {
+        norm.game_mode = GAME_MODE_UNKNOWN
+    }
+    if norm.target_kind > TARGET_ENTITY {
+        norm.target_kind = TARGET_NONE
+    }
+    if norm.target_face >= prim.FACE_COUNT {
+        norm.target_face = prim.FACE_NONE
+    }
+    pm.vitals[du] = norm
+    pm.has_vitals[du] = 1u8
+    true
+}
+
+/// Returns the mirrored vitals for `entity_id`, or `.None` when the player is absent or has
+/// not yet received a vitals snapshot.
+@budget(max_heap_allocs: 0)
+pub fn get_player_vitals(pm: PlayerMirror, entity_id: u64) -> Option<MirroredPlayerVitals> {
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return .None
+    }
+    let du: u64 = pm.table[ti].dense_idx.to_u64()
+    if du >= pm.count || pm.has_vitals[du] == 0u8 {
+        return .None
+    }
+    .Some(pm.vitals[du])
+}
+
+/// Replaces the mirrored active status effects for an existing player keyed by `entity_id`,
+/// capping at `PLAYER_MAX_EFFECTS` (`64`). Returns `false` if `entity_id` is absent.
+@budget(max_heap_allocs: 0)
+pub fn set_player_effects(mut pm: PlayerMirror, entity_id: u64, effs: [MirroredActiveEffect]) -> bool {
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return false
+    }
+    let du: u64 = pm.table[ti].dense_idx.to_u64()
+    if du >= pm.count {
+        return false
+    }
+    let n: u64 = if effs.len() > PLAYER_MAX_EFFECTS { PLAYER_MAX_EFFECTS } else { effs.len() }
+    let base: u64 = du * PLAYER_MAX_EFFECTS
+    let i: u64 = 0u64
+    while i < n {
+        pm.effects[base + i] = effs[i]
+        i += 1u64
+    }
+    pm.effect_counts[du] = n.to_u8()
+    true
+}
+
+/// Copies up to `out.len()` mirrored active status effects for `entity_id` into `out` and
+/// returns the count written (`0` when absent or empty).
+@budget(max_heap_allocs: 0)
+pub fn get_player_effects(pm: PlayerMirror, entity_id: u64, mut out: [MirroredActiveEffect]) -> u32 {
+    if out.len() == 0u64 {
+        return 0u32
+    }
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return 0u32
+    }
+    let du: u64 = pm.table[ti].dense_idx.to_u64()
+    if du >= pm.count {
+        return 0u32
+    }
+    let avail: u64 = pm.effect_counts[du].to_u64()
+    let n: u64 = if avail < out.len() { avail } else { out.len() }
+    let base: u64 = du * PLAYER_MAX_EFFECTS
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = pm.effects[base + i]
+        i += 1u64
+    }
+    n.to_u32()
 }
 
 /// Decodes a little-endian `PlayerSnapshot` starting at offset `0` in `raw`.
