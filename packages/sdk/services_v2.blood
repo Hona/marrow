@@ -2105,8 +2105,11 @@ pub const ITEM_FLAG_UNBREAKABLE: u32 = 2u32
 pub const ITEM_FLAG_HAS_OTHER: u32 = 4u32
 /// `ItemDetails.flags` bit 3: `enchant_count` includes `DataComponents.STORED_ENCHANTMENTS` (for example enchanted books).
 pub const ITEM_FLAG_STORED_ENCHANTS: u32 = 8u32
+/// `ItemDetails.flags` bit 4: stack shows the enchantment glow (`ItemStack.hasFoil`). Follows
+/// `DataComponents.ENCHANTMENT_GLINT_OVERRIDE` when present, so it can be set without enchantments and clear with them.
+pub const ITEM_FLAG_GLINT: u32 = 16u32
 /// Bitmask of all defined `ITEM_FLAG_*` bits.
-pub const ITEM_FLAG_MASK: u32 = 15u32
+pub const ITEM_FLAG_MASK: u32 = 31u32
 
 /// Text `kind` for `player_item_text` and `menu_item_text`: effective display/hover name (`index` must be `0`).
 pub const ITEM_TEXT_DISPLAY_NAME: u8 = 0u8

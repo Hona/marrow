@@ -13845,7 +13845,7 @@ test "issue_255_player_and_menu_item_details_rings_and_vtable" {
             assert false
             return
         }
-        let .Some(m_rec1) = world_mirror.encode_mid1_set(12u64, 1u32, 16u32, 0u32, 0u32, 0u32, 0u64, [], "Pearl", "", "", "", [], []) else {
+        let .Some(m_rec1) = world_mirror.encode_mid1_set(12u64, 1u32, 16u32, 0u32, 0u32, world_mirror.ITEM_FLAG_GLINT, 0u64, [], "Pearl", "", "", "", [], []) else {
             assert false
             return
         }
@@ -13883,7 +13883,8 @@ test "issue_255_player_and_menu_item_details_rings_and_vtable" {
                     max_stack: 1u32, damage: 0u32, max_damage: 0u32, potion_hash: 0u64,
                     enchant_count: 2u32, lore_lines: 1u32, book_pages: 1u32, flags: marrow.ITEM_FLAG_HAS_OTHER,
                 })
-                assert marrow.Ui.menu_item_details(1u32).is_some()
+                let .Some(md1) = marrow.Ui.menu_item_details(1u32) else { assert false; return }
+                assert md1.flags == marrow.ITEM_FLAG_GLINT && md1.enchant_count == 0u32
                 assert marrow.Ui.menu_item_details(2u32) is .None
                 let me: [marrow.ItemEnchantment; 4] = [marrow.item_enchantment_empty(); 4]
                 assert marrow.Ui.menu_item_enchantments(0u32, mut me) == 2u32

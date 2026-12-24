@@ -4465,7 +4465,8 @@ pub struct SimItemDetails {
 }
 
 /// Builds a `SimItemDetails` snapshot, clamping counts to `ITEM_MAX_*` and setting
-/// `ITEM_FLAG_CUSTOM_NAME` automatically when `custom_name` is non-empty.
+/// `ITEM_FLAG_CUSTOM_NAME` automatically when `custom_name` is non-empty. Enchantments do not set
+/// `ITEM_FLAG_GLINT`: pass it in `flags` for a stack that glows.
 pub fn sim_item_details_new(
     max_stack: u32,
     damage: u32,

@@ -7,6 +7,7 @@ import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.ItemDef88;
+import com.marrow.hostcore.ItemDetailsCodec;
 import com.marrow.hostcore.JavaNbtMutf8;
 import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.PlayerInvSync;
@@ -24,6 +25,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Stream;
 import net.minecraft.ChatFormatting;
 import net.minecraft.SharedConstants;
@@ -67,6 +69,7 @@ import net.minecraft.world.item.component.DyedItemColor;
 import net.minecraft.world.item.component.ItemAttributeModifiers;
 import net.minecraft.world.item.component.ItemContainerContents;
 import net.minecraft.world.item.component.ItemLore;
+import net.minecraft.world.item.component.LodestoneTracker;
 import net.minecraft.world.item.component.Tool;
 import net.minecraft.world.item.component.Weapon;
 import net.minecraft.world.item.component.WrittenBookContent;
@@ -168,6 +171,7 @@ public final class Mc264StackSerializerTest {
             testSerializerRoundTrips(worldLookup, byHash);
             testSerializerFailClosed(worldLookup, byHash);
             testItemProperties(reloadableLookup);
+            testItemDetailsGlint(worldLookup);
             testAdapterLifecycleMirrorDropsAndMaxStack();
             return checks;
         }
@@ -906,6 +910,42 @@ public final class Mc264StackSerializerTest {
             checkEq(BlockTags.INCORRECT_FOR_DIAMOND_TOOL, Mc264ItemProps.incorrectForHarvestTier(3), "tier 3");
             checkEq(BlockTags.INCORRECT_FOR_NETHERITE_TOOL, Mc264ItemProps.incorrectForHarvestTier(4), "tier 4");
             checkEq(BlockTags.INCORRECT_FOR_NETHERITE_TOOL, Mc264ItemProps.incorrectForHarvestTier(9), "tier 9");
+        }
+
+        private static int detailFlags(ItemStack stack) {
+            byte[] sum = new byte[ItemDetailsCodec.SUMMARY_BYTES];
+            check(Mc264ItemDetails.encodeSummary(new Mc264ItemDetails.EncodeScratch(), stack, sum, 0),
+                "glint: summary encodes");
+            return ByteBuffer.wrap(sum).order(ByteOrder.LITTLE_ENDIAN).getInt(12);
+        }
+
+        /** {@code FLAG_GLINT} follows {@link ItemStack#hasFoil()}, and a change of only the glow is noticed. */
+        private static void testItemDetailsGlint(HolderLookup.Provider lookup) {
+            ItemStack plain = new ItemStack(Items.IRON_SWORD);
+            checkEq(0, detailFlags(plain), "glint: plain sword");
+
+            ItemStack enchanted = plain.copy();
+            enchanted.enchant(
+                lookup.lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.UNBREAKING), 1);
+            checkEq(ItemDetailsCodec.FLAG_GLINT, detailFlags(enchanted), "glint: enchanted sword");
+
+            ItemStack forcedOn = plain.copy();
+            forcedOn.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, Boolean.TRUE);
+            checkEq(ItemDetailsCodec.FLAG_GLINT, detailFlags(forcedOn), "glint: override true, no enchantment");
+            check(!Mc264ItemDetails.sameStackDetails(plain, forcedOn), "glint: switching on is a change");
+
+            ItemStack forcedOff = enchanted.copy();
+            forcedOff.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, Boolean.FALSE);
+            checkEq(0, detailFlags(forcedOff), "glint: override false, enchanted");
+            check(!Mc264ItemDetails.sameStackDetails(enchanted, forcedOff), "glint: switching off is a change");
+
+            // Glow from the item type itself: a default override, and CompassItem.isFoil.
+            checkEq(ItemDetailsCodec.FLAG_GLINT, detailFlags(new ItemStack(Items.ENCHANTED_GOLDEN_APPLE)),
+                "glint: enchanted golden apple");
+            ItemStack lodestone = new ItemStack(Items.COMPASS);
+            lodestone.set(DataComponents.LODESTONE_TRACKER, new LodestoneTracker(Optional.empty(), false));
+            checkEq(ItemDetailsCodec.FLAG_GLINT | ItemDetailsCodec.FLAG_HAS_OTHER, detailFlags(lodestone),
+                "glint: lodestone compass");
         }
 
         private static void testAdapterLifecycleMirrorDropsAndMaxStack() throws Exception {
