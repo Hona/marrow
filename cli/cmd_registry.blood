@@ -32,6 +32,8 @@ priv const REG_MAX_VERSIONS: u64 = 1024u64
 priv const REG_MAX_LAYERS: u64 = 64u64
 priv const REG_MAX_URLS: u64 = 8u64
 priv const REG_MAX_PACK_MODS: u64 = 1024u64
+priv const REG_MAX_CAPS: u64 = 64u64
+priv const REG_MAX_CAP_NAME_BYTES: u64 = 64u64
 
 /// Single content-addressed layer belonging to a mod version.
 pub struct RegLayer {
@@ -63,6 +65,10 @@ pub struct RegModVersion {
     pub yanked: bool
     /// True when this version asks for filesystem, raw network, or OS process access.
     pub needs_pc_access: bool
+    /// Declared capability names for this version (inherits `RegMod.caps` when omitted).
+    pub caps: Vec<str>
+    /// True when this version explicitly supplied a `caps` JSON array.
+    pub caps_declared: bool
     /// Optional version-level `0x`-prefixed 16-hex `SDK_SCHEMA_HASH` (empty when omitted).
     pub sdk_schema_hash: str
     /// Independent downloadable layers for this version.
@@ -77,6 +83,8 @@ pub struct RegMod {
     pub name: str
     /// True when the mod entry declares PC-level access.
     pub needs_pc_access: bool
+    /// Optional mod-level declared capability names (empty when omitted).
+    pub caps: Vec<str>
     /// Published versions in registry order (newest last).
     pub versions: Vec<RegModVersion>
 }
@@ -637,6 +645,44 @@ priv fn reg_layer_present(home: str, layer: RegLayer) -> bool needs { std.sys.Fs
     }
 }
 
+/// Strictly inspects and re-verifies a CAS cache entry (never trusting file size alone).
+///
+/// Returns `.Ok(.None)` on a genuine cache miss, `.Ok(.Some(bytes))` when the
+/// cached blob is a regular file passing exact size, outer BLAKE3, and
+/// `verify_layer_bytes`, and `.Err(reason)` (failing closed) when an existing
+/// entry is a symlink, non-file, wrong size, unreadable, or corrupt/tampered.
+priv fn reg_verify_cached_layer_strict(home: str, layer: RegLayer) -> Result<Option<Vec<u8>>, str> needs { std.sys.Fs } {
+    let dst: str = match layer_store_path(home, layer.blake3) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    if layer.size == 0u64 || layer.size > REG_MAX_LAYER_BYTES {
+        return .Err("layer size ${layer.size} out of range (1..${REG_MAX_LAYER_BYTES})")
+    }
+    let st: std.sys.Stat = match parity_lstat_res(dst) {
+        .Ok(s) => s,
+        .Err(kind) => {
+            if kind == std.sys.IoKind.NotFound {
+                return .Ok(.None)
+            }
+            return .Err("could not inspect cached layer ${layer.blake3} at '${dst}'")
+        },
+    }
+    if st.kind != std.sys.FileKind.File {
+        return .Err("cached layer ${layer.blake3} at '${dst}' is not a regular file (refusing tampered cache entry)")
+    }
+    if st.len != layer.size {
+        return .Err("cached layer ${layer.blake3} is corrupt or tampered: size mismatch (expected ${layer.size}, got ${st.len})")
+    }
+    let .Some(data) = fs_read_bytes(dst) else {
+        return .Err("cached layer ${layer.blake3} could not be read for verification")
+    }
+    if verify_layer_bytes(layer, data.view_of()) is .Err { error } {
+        return .Err("cached layer ${layer.blake3} is corrupt or tampered: ${error}")
+    }
+    .Ok(.Some(move data))
+}
+
 priv fn reg_rename_replace(src: str, dst: str) -> bool needs { std.sys.Fs } {
     if is_win() && fs_exists(dst) {
         fs_remove_quiet(dst)
@@ -672,6 +718,62 @@ priv fn reg_opt_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool {
     } catch {
         std.json.Bad { .. } => fallback,
     }
+}
+
+priv fn reg_parse_bool_field(c: std.json.Cursor, key: str, fallback: bool) -> Result<bool, str> {
+    let f_opt: Option<std.json.Cursor> = try {
+        c.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed '${key}' field"),
+    }
+    match f_opt {
+        .None => .Ok(fallback),
+        .Some(f) => try {
+            .Ok(f.as_bool()?)
+        } catch {
+            std.json.Bad { .. } => .Err("'${key}' must be a boolean"),
+        },
+    }
+}
+
+priv fn reg_clone_strs(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn reg_parse_caps_field(c: std.json.Cursor) -> Result<(bool, Vec<str>), str> {
+    let f_opt: Option<std.json.Cursor> = try {
+        c.get_field("caps")?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed 'caps' field"),
+    }
+    let .Some(fc) = f_opt else {
+        return .Ok((false, Vec.new<str>()))
+    }
+    let is_arr: bool = try { fc.kind()? == .Array } catch { std.json.Bad { .. } => false }
+    if !is_arr {
+        return .Err("'caps' must be an array of strings")
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let it: std.json.Cursor = fc
+    loop {
+        let nx: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed 'caps' array") }
+        let .Some(el) = nx else { break }
+        if out.len() >= REG_MAX_CAPS {
+            return .Err("'caps' exceeds ${REG_MAX_CAPS} entries")
+        }
+        let name: str = try { el.as_str()? } catch { std.json.Bad { .. } => return .Err("'caps' entry must be a string") }
+        if name.len() == 0u64 || name.len() > REG_MAX_CAP_NAME_BYTES {
+            return .Err("'caps' entry has invalid length")
+        }
+        out.push(move name)
+    }
+    .Ok((true, move out))
 }
 
 priv fn reg_parse_layer(c: std.json.Cursor) -> Result<RegLayer, str> {
@@ -802,7 +904,14 @@ pub fn parse_registry_mod_json(raw: [u8]) -> Result<RegMod, str> {
         return .Err("mod JSON has invalid id '${id}'")
     }
     let name: str = try { c.str_or("name", id)? } catch { std.json.Bad { .. } => id.clone() }
-    let mod_pc: bool = reg_opt_bool(c, "needs_pc_access", false)
+    let mod_pc: bool = match reg_parse_bool_field(c, "needs_pc_access", false) {
+        .Ok { value } => value,
+        .Err { error } => return .Err("mod '${id}': ${error}"),
+    }
+    let mod_caps: Vec<str> = match reg_parse_caps_field(c) {
+        .Ok { value } => value.1,
+        .Err { error } => return .Err("mod '${id}': ${error}"),
+    }
     let vc: std.json.Cursor = try {
         let f: std.json.Cursor = c.field("versions")?
         if f.kind()? != .Array {
@@ -824,8 +933,20 @@ pub fn parse_registry_mod_json(raw: [u8]) -> Result<RegMod, str> {
             .Some(el) => {
                 let ver: str = try { el.field("version")?.as_str()? } catch { std.json.Bad { .. } => return .Err("mod '${id}' version missing 'version'") }
                 let mc: str = try { el.str_or("mc", "26.4.1")? } catch { std.json.Bad { .. } => "26.4.1" }
-                let yanked: bool = reg_opt_bool(el, "yanked", false)
-                let vpc: bool = mod_pc || reg_opt_bool(el, "needs_pc_access", false)
+                let yanked: bool = match reg_parse_bool_field(el, "yanked", false) {
+                    .Ok { value } => value,
+                    .Err { error } => return .Err("mod '${id}@${ver}': ${error}"),
+                }
+                let ver_pc: bool = match reg_parse_bool_field(el, "needs_pc_access", false) {
+                    .Ok { value } => value,
+                    .Err { error } => return .Err("mod '${id}@${ver}': ${error}"),
+                }
+                let vpc: bool = mod_pc || ver_pc
+                let (caps_declared, raw_vcaps): (bool, Vec<str>) = match reg_parse_caps_field(el) {
+                    .Ok { value } => value,
+                    .Err { error } => return .Err("mod '${id}@${ver}': ${error}"),
+                }
+                let vcaps: Vec<str> = if caps_declared { move raw_vcaps } else { reg_clone_strs(mod_caps.view_of()) }
                 let vsdk: str = try { el.str_or("sdk_schema_hash", "")? } catch { std.json.Bad { .. } => "" }
                 if vsdk.len() > 0u64 && parse_sdk_schema_hash(vsdk) is .None {
                     return .Err("mod '${id}@${ver}' has invalid sdk_schema_hash '${vsdk}'")
@@ -842,13 +963,15 @@ pub fn parse_registry_mod_json(raw: [u8]) -> Result<RegMod, str> {
                     mc: move mc
                     yanked
                     needs_pc_access: vpc
+                    caps: move vcaps
+                    caps_declared
                     sdk_schema_hash: move vsdk
                     layers: move layers
                 })
             },
         }
     }
-    .Ok(RegMod { id: move id, name: move name, needs_pc_access: mod_pc, versions: move versions })
+    .Ok(RegMod { id: move id, name: move name, needs_pc_access: mod_pc, caps: move mod_caps, versions: move versions })
 }
 
 /// Parses a `packs/<id>.json` registry document (schema 1).
@@ -1075,6 +1198,8 @@ priv fn pick_mod_version(m: RegMod, wanted: str) -> Result<RegModVersion, str> {
                     mc: m.versions[i].mc.clone()
                     yanked: m.versions[i].yanked
                     needs_pc_access: m.versions[i].needs_pc_access
+                    caps: reg_clone_strs(m.versions[i].caps.view_of())
+                    caps_declared: m.versions[i].caps_declared
                     sdk_schema_hash: m.versions[i].sdk_schema_hash.clone()
                     layers: clone_reg_layers(m.versions[i].layers.view_of())
                 })
@@ -1092,6 +1217,8 @@ priv fn pick_mod_version(m: RegMod, wanted: str) -> Result<RegModVersion, str> {
                 mc: m.versions[idx].mc.clone()
                 yanked: false
                 needs_pc_access: m.versions[idx].needs_pc_access
+                caps: reg_clone_strs(m.versions[idx].caps.view_of())
+                caps_declared: m.versions[idx].caps_declared
                 sdk_schema_hash: m.versions[idx].sdk_schema_hash.clone()
                 layers: clone_reg_layers(m.versions[idx].layers.view_of())
             })
@@ -1163,8 +1290,22 @@ priv fn fetch_registry_json(
     let fname: str = "${id}.json"
     if reg_is_local_registry(registry) {
         let local_path: str = pjoin_os(pjoin_os(registry, subdir), fname)
+        match reg_file_len(local_path) {
+            .None => return .Err("not found in local registry: ${local_path}"),
+            .Some(sz) => {
+                if sz > REG_MAX_META_BYTES {
+                    return .Err("local registry metadata '${local_path}' exceeds ${REG_MAX_META_BYTES} bytes")
+                }
+            },
+        }
         return match fs_read_bytes(local_path) {
-            .Some(data) => .Ok(move data),
+            .Some(data) => {
+                if data.len() > REG_MAX_META_BYTES {
+                    .Err("local registry metadata '${local_path}' exceeds ${REG_MAX_META_BYTES} bytes")
+                } else {
+                    .Ok(move data)
+                }
+            },
             .None => .Err("not found in local registry: ${local_path}"),
         }
     }
@@ -1246,6 +1387,9 @@ priv fn fetch_registry_json(
 }
 
 priv fn verify_layer_bytes(layer: RegLayer, data: [u8]) -> Result<(), str> {
+    if layer.size == 0u64 || layer.size > REG_MAX_LAYER_BYTES {
+        return .Err("size ${layer.size} out of range for ${layer.kind} layer (1..${REG_MAX_LAYER_BYTES})")
+    }
     if data.len() != layer.size {
         return .Err("size mismatch for ${layer.kind} layer (expected ${layer.size}, got ${data.len()})")
     }
@@ -1257,6 +1401,12 @@ priv fn verify_layer_bytes(layer: RegLayer, data: [u8]) -> Result<(), str> {
             manifest.validate_marrow_archive(data)?
         } catch {
             _ => return .Err("code layer failed source-only archive validation"),
+        }
+    } else if layer.kind == "assets" {
+        let _n: u64 = try {
+            manifest.validate_assets_archive(data)?
+        } catch {
+            _ => return .Err("assets layer failed strict archive validation"),
         }
     } else if is_clot_layer_kind(layer.kind) {
         if pack.verify_header(data) is .Err { .. } {
@@ -1275,11 +1425,30 @@ priv fn ensure_layer_in_store(
     layer: RegLayer,
     offline: bool,
 ) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process } {
+    ensure_layer_in_store_inner(home, registry, layer, offline, false)
+}
+
+priv fn ensure_layer_in_store_inner(
+    home: str,
+    registry: str,
+    layer: RegLayer,
+    offline: bool,
+    strict_remote: bool,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process } {
     let dst: str = match layer_store_path(home, layer.blake3) {
         .Ok { value } => move value,
         .Err { error } => return .Err(error),
     }
-    if reg_layer_present(home, layer) {
+    if strict_remote {
+        match reg_verify_cached_layer_strict(home, layer) {
+            .Err { error } => return .Err(move error),
+            .Ok { value } => {
+                if value is .Some(_) {
+                    return .Ok(true)
+                }
+            },
+        }
+    } else if reg_layer_present(home, layer) {
         return .Ok(true)
     }
     if offline {
@@ -1371,7 +1540,7 @@ priv fn ensure_layer_in_store(
                     fs_remove_quiet(part)
                 },
                 .Ok { .. } => {
-                    if reg_layer_present(home, layer) {
+                    if !strict_remote && reg_layer_present(home, layer) {
                         fs_remove_quiet(part)
                         return .Ok(true)
                     }
@@ -1628,77 +1797,137 @@ priv fn is_pack_asset_file(rel: str) -> bool {
     rel.starts_with("assets/") || rel.starts_with("data/")
 }
 
-/// Checks a mod `package.blood` for disallowed FFI (`allow_ffi`, `ffi:`) and
-/// enforces `caps: []` (ignoring `//` comments, string literals, and `test_caps`).
-priv fn package_blood_policy_error(src: str) -> Option<str> {
+priv fn pkg_skip_single_line_str(src: str, mut pos: u64) -> Option<str> {
     let n: u64 = src.len()
-    let pos: u64 = 0u64
-    if n >= 3u64 && src.byte(0u64) == 0xEFu8 && src.byte(1u64) == 0xBBu8 && src.byte(2u64) == 0xBFu8 {
-        pos = 3u64
+    if pos + 2u64 < n && src.byte(pos + 1u64) == '"' && src.byte(pos + 2u64) == '"' {
+        return .Some("multiline strings are not allowed in package.blood")
     }
+    pos += 1u64
+    while pos < n {
+        let c: u8 = src.byte(pos)
+        if c == '"' {
+            pos += 1u64
+            return .None
+        }
+        if c == '\n' || c == '\r' {
+            return .Some("unterminated string literal in package.blood")
+        }
+        if c == '\\' {
+            if pos + 1u64 >= n {
+                return .Some("unterminated escape in package.blood")
+            }
+            pos += 2u64
+        } else {
+            pos += 1u64
+        }
+    }
+    .Some("unterminated string literal in package.blood")
+}
+
+/// Checks a mod `package.blood` for disallowed FFI, ambient capabilities, and
+/// unsafe manifest fields by delegating to `cli/sandbox.blood`'s canonical
+/// `sandbox_package_blood_policy_error`, hygiene, lexer, and forbidden-key helpers.
+///
+/// Strict sandbox builds (`--sandbox`) call `sandbox_package_blood_policy_error`
+/// directly. Non-sandbox staging (`stage_sdk_and_mods_workspace`) and `marrow pack`
+/// additionally keep `test_caps`, `allow_ffi: false`, local `source: .Path` / `path:`
+/// deps, workspace/mod dep names, and SDK kit names (such as `kit_vanilla`).
+priv fn package_blood_policy_error(src: str) -> Option<str> {
+    let clean: str = strip_utf8_bom(src)
+    if sandbox_package_blood_policy_error(clean) is .None {
+        return .None
+    }
+    let violations: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    if !sb_check_text_hygiene(clean, "package.blood", mut violations) {
+        return .Some(if violations.len() > 0u64 { violations[0u64].message.clone() } else { "invalid package.blood text" })
+    }
+    let n: u64 = clean.len()
+    let pos: u64 = 0u64
+    let line: u64 = 1u64
     let depth: u32 = 0u32
     let saw_root_caps: bool = false
     let caps_bad: bool = false
     while pos < n {
-        pkg_skip_trivia(src, mut pos)
+        if !sb_pkg_skip_trivia(clean, mut pos, mut line, "package.blood", mut violations) {
+            return .Some(if violations.len() > 0u64 { violations[0u64].message.clone() } else { "invalid comment in package.blood" })
+        }
         if pos >= n { break }
-        let c: u8 = src.byte(pos)
+        let c: u8 = clean.byte(pos)
         if c == '"' {
-            let _ = pkg_read_str(src, mut pos)
+            if pkg_skip_single_line_str(clean, mut pos) is .Some(err) {
+                return .Some(move err)
+            }
         } else if c == '{' {
             depth += 1u32
             pos += 1u64
         } else if c == '}' {
             if depth > 0u32 { depth -= 1u32 }
             pos += 1u64
-        } else {
-            let ident: str = pkg_read_ident(src, mut pos)
-            if ident.len() == 0u64 {
-                pos += 1u64
-                continue
+        } else if sb_is_ident_start(c) {
+            let .Some(ident) = sb_pkg_read_ident(clean, mut pos, line, "package.blood", mut violations) else {
+                return .Some(if violations.len() > 0u64 { violations[0u64].message.clone() } else { "invalid identifier in package.blood" })
             }
-            pkg_skip_trivia(src, mut pos)
-            if pos < n && src.byte(pos) == ':' {
+            if !sb_pkg_skip_trivia(clean, mut pos, mut line, "package.blood", mut violations) {
+                return .Some(if violations.len() > 0u64 { violations[0u64].message.clone() } else { "invalid comment in package.blood" })
+            }
+            if pos < n && clean.byte(pos) == ':' {
                 pos += 1u64
-                pkg_skip_trivia(src, mut pos)
+                if !sb_pkg_skip_trivia(clean, mut pos, mut line, "package.blood", mut violations) {
+                    return .Some(if violations.len() > 0u64 { violations[0u64].message.clone() } else { "invalid comment in package.blood" })
+                }
                 if ident == "ffi" {
                     return .Some("mods cannot declare ffi")
-                }
-                if ident == "allow_ffi" {
-                    let val: str = pkg_read_ident(src, mut pos)
+                } else if ident == "allow_ffi" {
+                    let val: str = match sb_pkg_read_ident(clean, mut pos, line, "package.blood", mut violations) {
+                        .Some(v) => move v,
+                        .None => return .Some("mods cannot declare allow_ffi: true"),
+                    }
                     if val != "false" {
                         return .Some("mods cannot declare allow_ffi: true")
                     }
                     let check: u64 = pos
-                    while check < n && (src.byte(check) == ' ' || src.byte(check) == '\t') {
+                    while check < n && (clean.byte(check) == ' ' || clean.byte(check) == '\t') {
                         check += 1u64
                     }
                     if check < n {
-                        let nc: u8 = src.byte(check)
-                        let is_comment: bool = nc == '/' && check + 1u64 < n && src.byte(check + 1u64) == '/'
-                        let is_next_field: bool = (nc >= 'a' && nc <= 'z') || (nc >= 'A' && nc <= 'Z') || nc == '_'
-                        let is_end: bool = nc == ',' || nc == '}' || nc == '\r' || nc == '\n' || is_comment || is_next_field
+                        let nc: u8 = clean.byte(check)
+                        let is_comment: bool = nc == '/' && check + 1u64 < n && clean.byte(check + 1u64) == '/'
+                        let is_end: bool = nc == ',' || nc == '}' || nc == '\r' || nc == '\n' || is_comment || sb_is_ident_start(nc)
                         if !is_end {
                             return .Some("mods cannot declare allow_ffi: true")
                         }
                     }
+                } else if ident == "source" {
+                    if pos >= n || clean.byte(pos) != '.' {
+                        return .Some("mods cannot declare non-.Path source dependency")
+                    }
+                    pos += 1u64
+                    let sk: str = match sb_pkg_read_ident(clean, mut pos, line, "package.blood", mut violations) {
+                        .Some(v) => move v,
+                        .None => return .Some("mods cannot declare non-.Path source dependency"),
+                    }
+                    if sk != "Path" {
+                        return .Some("mods cannot declare source: .${sk} dependency")
+                    }
+                } else if ident == "path" {
+                    // Local relative path deps are confined by stage_collect_inner_pkgs.
+                } else if sb_is_explicit_forbidden_pkg_key(ident) {
+                    return .Some("mods cannot declare forbidden field '${ident}:'")
                 } else if ident == "caps" {
-                    if pos >= n || src.byte(pos) != '[' {
+                    let before: u64 = violations.len()
+                    let parsed_ok: bool = sb_pkg_parse_empty_list(clean, mut pos, mut line, "pkg_caps", "caps", "package.blood", mut violations)
+                    if !parsed_ok || violations.len() > before {
                         caps_bad = true
-                    } else {
-                        pos += 1u64
-                        pkg_skip_trivia(src, mut pos)
-                        if pos >= n || src.byte(pos) != ']' {
-                            caps_bad = true
-                        } else {
-                            pos += 1u64
-                            if depth == 1u32 {
-                                saw_root_caps = true
-                            }
+                    } else if depth == 1u32 {
+                        if saw_root_caps {
+                            return .Some("duplicate 'caps' field in package.blood")
                         }
+                        saw_root_caps = true
                     }
                 }
             }
+        } else {
+            pos += 1u64
         }
     }
     if caps_bad || !saw_root_caps {
@@ -1810,6 +2039,11 @@ pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, s
         let asset_bytes: Vec<u8> = match write_zip_layer(mod_dir, asset_files.view_of()) {
             .Ok { value } => move value,
             .Err { error } => return .Err(error),
+        }
+        let _checked_assets: u64 = try {
+            manifest.validate_assets_archive(asset_bytes.view_of())?
+        } catch {
+            _ => return .Err("packed assets layer failed validate_assets_archive"),
         }
         let asset_b3: str = fmt_hex_bytes(std.hash.blake3(asset_bytes.view_of()))
         let short_b3: str = asset_b3[0u64..8u64].clone()
@@ -2108,7 +2342,7 @@ priv fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
 
 priv const PLAY_MAX_CLOT_SLOTS: u64 = 256u64
 priv const PLAY_SUPPORTED_MC: str = "26.4.1"
-priv const PLAY_USAGE: str = "usage: marrow play <pack[@ver]> [--instance <dir>] [--prism [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--bridge-jar <path>] [--dll <path>] [--metal-dylib <path>]] [--plan] [--allow-pc-access] [--registry <url|dir>] [--home <dir>] [--offline] [--json]"
+priv const PLAY_USAGE: str = "usage: marrow play <pack[@ver]> [--instance <dir>] [--prism [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--bridge-jar <path>] [--dll <path>] [--metal-dylib <path>] [--cli <path>]] [--plan] [--allow-pc-access] [--registry <url|dir>] [--home <dir>] [--offline] [--json]"
 
 priv struct PlayCliOpts {
     priv positional: Vec<str>
@@ -2122,6 +2356,7 @@ priv struct PlayCliOpts {
     priv bridge_jar: str
     priv dll: str
     priv metal_dylib: str
+    priv cli: str
     priv plan_only: bool
     priv allow_pc: bool
     priv offline: bool
@@ -2161,6 +2396,7 @@ priv fn parse_play_opts(args: Vec<str>) -> Result<PlayCliOpts, str> {
         bridge_jar: ""
         dll: ""
         metal_dylib: ""
+        cli: ""
         plan_only: false
         allow_pc: false
         offline: false
@@ -2209,6 +2445,9 @@ priv fn parse_play_opts(args: Vec<str>) -> Result<PlayCliOpts, str> {
         } else if a == "--metal-dylib" {
             match play_take_flag_val(args, i, a) { .Ok { value } => opts.metal_dylib = move value, .Err { error } => return .Err(error) }
             i += 1u64
+        } else if a == "--cli" {
+            match play_take_flag_val(args, i, a) { .Ok { value } => opts.cli = move value, .Err { error } => return .Err(error) }
+            i += 1u64
         } else if !a.starts_with("-") {
             opts.positional.push(move a)
         } else {
@@ -2223,6 +2462,7 @@ priv fn parse_play_opts(args: Vec<str>) -> Result<PlayCliOpts, str> {
         if opts.bridge_jar.len() > 0u64 { return .Err("--bridge-jar requires --prism") }
         if opts.dll.len() > 0u64 { return .Err("--dll requires --prism") }
         if opts.metal_dylib.len() > 0u64 { return .Err("--metal-dylib requires --prism") }
+        if opts.cli.len() > 0u64 { return .Err("--cli requires --prism") }
     }
     if !opts.help && opts.prism && opts.instance.len() > 0u64 && opts.prism_dir.len() > 0u64 {
         return .Err("cannot combine --instance with --prism-dir")
@@ -2525,6 +2765,10 @@ priv fn cmd_play(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             cli_err_out(opts.as_json, error.1)
             return error.0
         }
+        if play_validate_artifact_flag("--cli", "Marrow CLI", opts.cli) is .Err { error } {
+            cli_err_out(opts.as_json, error.1)
+            return error.0
+        }
         if opts.instance.len() > 0u64 {
             if !is_safe_cfg_value(opts.instance) || !is_safe_cli_dir_path(opts.instance) {
                 cli_err_out(opts.as_json, "unsafe --instance directory path '${opts.instance}'")
@@ -2718,6 +2962,22 @@ priv fn cmd_play(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             install_args.push("--metal-dylib")
             install_args.push(move eff_metal)
         }
+        let eff_cli: str = if opts.cli.len() > 0u64 {
+            opts.cli.clone()
+        } else if opts.home.len() > 0u64 && (std.sys.Env.var("MARROW_LIB_DIR") ?? "").len() == 0u64 {
+            let bin_cand: str = pjoin_os(pjoin_os(opts.home, "bin"), prism_cli_bin_name())
+            if fs_exists(bin_cand) && !fs_is_dir(bin_cand) {
+                prism_to_abs_path(bin_cand)
+            } else {
+                play_pick_home_lib_artifact("", opts.home, prism_cli_bin_name())
+            }
+        } else {
+            ""
+        }
+        if eff_cli.len() > 0u64 {
+            install_args.push("--cli")
+            install_args.push(move eff_cli)
+        }
         let rc: u8 = run_play_prism_install(install_args, opts.as_json)
         if rc != 0u8 {
             return rc
@@ -2836,7 +3096,7 @@ priv fn link_prism_instance(home: str, inst: str, mc: str, mods: [LockedStoreMod
         managed.push("${PRISM_CLOT_ARG_PREFIX}${clot_list}")
     }
     let spec: PrismLaunchSpec = PrismLaunchSpec {
-        mc_ver: mc.clone(), agent_jar: "", dll_path: "", metal_dylib_path: "", clot_path: "", mvmap_path: "", game_dir: "",
+        mc_ver: mc.clone(), agent_jar: "", dll_path: "", metal_dylib_path: "", cli_path: "", clot_path: "", mvmap_path: "", game_dir: "",
     }
     let text: str = prism_merge_instance_cfg(cfg_raw, pbase(inst), spec, managed).text
     if text != cfg_raw && !reg_write_text_atomic(cfg_path, text) {
@@ -2846,15 +3106,46 @@ priv fn link_prism_instance(home: str, inst: str, mc: str, mods: [LockedStoreMod
 }
 
 priv fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let opts: RegCliOpts = match parse_reg_opts(args) {
+    let want_json_err: bool = args.contains("--json")
+    let opts: SyncCliOpts = match parse_sync_opts(args) {
         .Ok { value } => move value,
-        .Err { error } => { err_line("error: ${error}"); return 2u8 },
+        .Err { error } => {
+            if want_json_err && (args.contains("--server-manifest") || args.contains("--verify-data-clot")) {
+                let m: str = if args.contains("--verify-data-clot") {
+                    "verify_data_clot"
+                } else if args.contains("--apply") {
+                    "apply"
+                } else {
+                    "plan"
+                }
+                if m == "verify_data_clot" {
+                    sync_emit_data_clot_result(true, false, "", 0u64, 0u32, 0u64, false, "", "", error)
+                } else {
+                    sync_emit_manifest_err(true, m, error)
+                }
+            } else {
+                cli_err_out(want_json_err, error)
+            }
+            return 2u8
+        },
     }
     if opts.help {
-        out_line("usage: marrow sync [--instance <dir>] [--plan] [--allow-pc-access] [--registry <url|dir>] [--offline] [--json]")
+        out_line(SYNC_USAGE)
         return 0u8
     }
-    let home: str = match opts_home(opts) {
+    if opts.has_server_manifest {
+        return run_sync_server_manifest(opts)
+    }
+    if opts.has_verify_data_clot {
+        return run_sync_verify_data_clot(opts)
+    }
+    if opts.strict_remote {
+        if sync_validate_strict_registry_arg(opts.registry) is .Err { error } {
+            cli_err_out(opts.as_json, error)
+            return 1u8
+        }
+    }
+    let home: str = match sync_resolve_home(opts.home) {
         .Ok { value } => move value,
         .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
     }
@@ -2881,6 +3172,27 @@ priv fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         si += 1u64
     }
     let plan: InstallPlan = build_install_plan(home, sync_mods.view_of())
+    if opts.strict_remote {
+        if check_pc_access_gate(lock.mods.view_of(), false) is .Err { error } {
+            cli_err_out(opts.as_json, error)
+            return 1u8
+        }
+        let local_mode: bool = reg_is_local_registry(opts.registry)
+        let pi: u64 = 0u64
+        while pi < plan.items.len() {
+            if is_clot_layer_kind(plan.items[pi].layer.kind) {
+                if sync_validate_strict_clot_urls(plan.items[pi].layer, local_mode) is .Err { error } {
+                    cli_err_out(opts.as_json, "${plan.items[pi].mod_id}: ${error}")
+                    return 1u8
+                }
+            }
+            if reg_verify_cached_layer_strict(home, plan.items[pi].layer) is .Err { error } {
+                cli_err_out(opts.as_json, "${plan.items[pi].mod_id}: ${error}")
+                return 1u8
+            }
+            pi += 1u64
+        }
+    }
     if opts.plan_only {
         print_plan_result(opts.as_json, "sync", inst, true, plan)
         return 0u8
@@ -2889,7 +3201,16 @@ priv fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         cli_err_out(opts.as_json, error)
         return 1u8
     }
-    if execute_plan_downloads(home, opts.registry, plan, opts.offline) is .Err { error } {
+    if opts.strict_remote {
+        let di: u64 = 0u64
+        while di < plan.items.len() {
+            if ensure_layer_in_store_inner(home, opts.registry, plan.items[di].layer, opts.offline, true) is .Err { error } {
+                cli_err_out(opts.as_json, "${plan.items[di].mod_id}: ${error}")
+                return 1u8
+            }
+            di += 1u64
+        }
+    } else if execute_plan_downloads(home, opts.registry, plan, opts.offline) is .Err { error } {
         cli_err_out(opts.as_json, error)
         return 1u8
     }

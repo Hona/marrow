@@ -808,6 +808,8 @@ test "registry_play_staging_and_prism_e2e_local" {
             assert local_lock.contains(a1_b3) && local_lock.contains(b1_b3) && !local_lock.contains(missing_b3)
 
             // 5. --prism creates a playable 26.4.1 PrismLauncher instance, reusing both store blobs.
+            let src_cli: str = pjoin_os(art_dir, "play-marrow-cli")
+            assert fs_write_text(src_cli, "CLI-play-bin")
             assert cmd_play([
                 "play", "workshop@0.1.0", "--prism",
                 "--prism-dir", prism_root.clone(),
@@ -816,6 +818,7 @@ test "registry_play_staging_and_prism_e2e_local" {
                 "--bridge-jar", src_bridge.clone(),
                 "--dll", src_dll.clone(),
                 "--metal-dylib", src_metal.clone(),
+                "--cli", src_cli.clone(),
                 "--home", home.clone(),
                 "--registry", reg.clone(),
                 "--json",
@@ -841,6 +844,8 @@ test "registry_play_staging_and_prism_e2e_local" {
             assert (fs_read_text(pjoin_os(mdir, PRISM_BRIDGE_CORE_JAR)) ?? "") == "PK-play-bridge"
             assert (fs_read_text(pjoin_os(mdir, runtime_lib_name())) ?? "") == "NATIVE-play-rt"
             assert (fs_read_text(pjoin_os(mdir, PRISM_METAL_DYLIB)) ?? "") == "METAL-play-rt"
+            let staged_cli: str = pjoin_os(mdir, prism_cli_bin_name())
+            assert (fs_read_text(staged_cli) ?? "") == "CLI-play-bin"
             assert !fs_exists(pjoin_os(mdir, "pack.clot"))
             assert std.bytes.eq((fs_read_bytes(pa) ?? Vec.new<u8>()).view_of(), a1_bytes.view_of())
             assert std.bytes.eq((fs_read_bytes(pb) ?? Vec.new<u8>()).view_of(), b1_bytes.view_of())
@@ -849,6 +854,8 @@ test "registry_play_staging_and_prism_e2e_local" {
             let cfg1: str = fs_read_text(cfg_path) ?? ""
             let exp_clot1: str = "${prism_fwd_slashes(prism_to_abs_path(pa))}${sep}${prism_fwd_slashes(prism_to_abs_path(pb))}"
             assert prism_extract_existing_clot(cfg1) == exp_clot1
+            let exp_cli1: str = prism_fwd_slashes(prism_to_abs_path(staged_cli))
+            assert std.text.count(cfg1, "-Dmarrow.cli=${exp_cli1}") == 1u64
             let mmc1: str = fs_read_text(pjoin_os(prism_inst, "mmc-pack.json")) ?? ""
             assert mmc1.contains("\"26.4.1\"") && mmc1.contains("\"com.marrow.agent\"")
 
