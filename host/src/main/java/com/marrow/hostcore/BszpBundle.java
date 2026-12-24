@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 /**
  * Strict, pure {@code java.base} decoder and validator for {@code BSZP} v1 shaderpack bundles
@@ -74,6 +75,7 @@ public final class BszpBundle {
     public static final int MAX_TOTAL_PNG_BYTES = 67_108_864;    // 64 MiB
     public static final int MAX_PNG_DIM = 4096;
     public static final long MAX_PNG_PIXELS = 16_777_216L;       // 4096 * 4096
+    public static final long MAX_TOTAL_PNG_PIXELS = 67_108_864L; // 64M px (256 MiB RGBA8)
     public static final int MAX_GLSL_BYTES = 8_388_608;          // 8 MiB per stage
     public static final int MAX_TOTAL_GLSL_BYTES = 67_108_864;   // 64 MiB total
     public static final int MAX_STRING_BYTES = 65_536;           // 64 KiB for metadata/expr strings
@@ -91,6 +93,7 @@ public final class BszpBundle {
     public static final int MAX_PUSH_CONSTANT_BYTES = 128;
     public static final int MAX_TOTAL_BINDINGS = 128;
     public static final int MAX_VS_INPUT_LOCATION = 63;
+    private static final Pattern CACHE_FILE_NAME_PATTERN = Pattern.compile("^[0-9a-fA-F_-]+\\.bszp$");
 
     // Header.flags bitmask.
     public static final int FLAG_OLD_LIGHTING = 0x0001;
@@ -757,6 +760,7 @@ public final class BszpBundle {
         }
         List<CustomTexture> textures = new ArrayList<>(header.customTextureCount);
         long totalPngBytes = 0L;
+        long totalPngPixels = 0L;
         for (int i = 0; i < header.customTextureCount; i++) {
             String stage = r.readStr(MAX_STRING_BYTES, "custom_texture.stage");
             String samplerName = r.readStr(MAX_STRING_BYTES, "custom_texture.sampler_name");
@@ -777,6 +781,12 @@ public final class BszpBundle {
             long dims = validatePngHeader(png, MAX_PNG_DIM);
             int pw = (int) (dims >>> 32);
             int ph = (int) dims;
+            long px = (long) pw * (long) ph;
+            if (px <= 0L || px > MAX_TOTAL_PNG_PIXELS - totalPngPixels) {
+                throw new IllegalArgumentException(
+                    "BSZP total decoded custom PNG pixels exceed limit (" + MAX_TOTAL_PNG_PIXELS + ")");
+            }
+            totalPngPixels += px;
             textures.add(new CustomTexture(stage, samplerName, linear, clamp, pw, ph, png));
         }
 
@@ -906,9 +916,13 @@ public final class BszpBundle {
             }
         }
         Path absGame = gameDir.toAbsolutePath().normalize();
-        Path cacheRoot = absGame.resolve(".marrow").resolve("shader-cache").resolve("bszp").normalize();
-        if (!Files.isDirectory(cacheRoot, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("BSZP cache directory does not exist or is a symlink");
+        Path marrowDir = absGame.resolve(".marrow");
+        Path shaderCacheDir = marrowDir.resolve("shader-cache");
+        Path cacheRoot = shaderCacheDir.resolve("bszp").normalize();
+        if (!Files.isDirectory(marrowDir, LinkOption.NOFOLLOW_LINKS)
+            || !Files.isDirectory(shaderCacheDir, LinkOption.NOFOLLOW_LINKS)
+            || !Files.isDirectory(cacheRoot, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("BSZP cache directory does not exist or traverses a symlink");
         }
         Path candidate;
         try {
@@ -921,13 +935,17 @@ public final class BszpBundle {
             throw new IllegalArgumentException("BSZN path escapes .marrow/shader-cache/bszp");
         }
         Path fileName = norm.getFileName();
-        if (fileName == null || !fileName.toString().endsWith(".bszp") || fileName.toString().length() <= 5) {
+        if (fileName == null || !CACHE_FILE_NAME_PATTERN.matcher(fileName.toString()).matches()) {
             throw new IllegalArgumentException("BSZN invalid .bszp filename");
         }
         if (Files.isSymbolicLink(norm) || !Files.isRegularFile(norm, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("BSZP cache entry is missing, not a regular file, or is a symlink");
         }
+        Path expectedRoot = absGame.toRealPath().resolve(".marrow").resolve("shader-cache").resolve("bszp");
         Path realRoot = cacheRoot.toRealPath();
+        if (!realRoot.equals(expectedRoot)) {
+            throw new IllegalArgumentException("BSZP cache directory resolves outside gameDir");
+        }
         Path realFile = norm.toRealPath();
         if (!realFile.startsWith(realRoot) || !realRoot.equals(realFile.getParent())) {
             throw new IllegalArgumentException("BSZN canonical path escapes .marrow/shader-cache/bszp");
@@ -1355,7 +1373,7 @@ public final class BszpBundle {
             if ((long) memberCount * 22L > r.remaining()) {
                 throw new IllegalArgumentException("BSZP truncated struct members for " + passName + "." + name);
             }
-            int elemBound = (isArray && stride > 0) ? stride : size;
+            int elemBound = (isArray && stride > 0) ? Math.min(stride, size) : size;
             members = new ArrayList<>(memberCount);
             for (int i = 0; i < memberCount; i++) {
                 String mName = r.readStr(MAX_STRING_BYTES, "member.name");

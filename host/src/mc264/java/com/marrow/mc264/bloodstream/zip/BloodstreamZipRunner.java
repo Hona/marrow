@@ -208,6 +208,7 @@ public final class BloodstreamZipRunner implements AutoCloseable {
         LoadedPass(
             BszpBundle.Pass spec, byte[] vsSpv, byte[] fsSpv, int[] drawBuffers,
             IntOpenHashSet activeBindings,
+            int mipmappedCtMask,
             RenderPassLayout layout,
             BloodstreamZipUniforms.CompiledBlock uboBlock,
             BloodstreamZipUniforms.CompiledBlock drawBlock
@@ -242,7 +243,7 @@ public final class BloodstreamZipRunner implements AutoCloseable {
             }
             this.sampledColortexMask = cm;
             this.sampledShadowcolorMask = sm;
-            this.mipNeededMask = computeMipNeededMask(spec.vsGlsl(), spec.fsGlsl(), cm);
+            this.mipNeededMask = computeMipNeededMask(spec.vsGlsl(), spec.fsGlsl(), cm, mipmappedCtMask);
             this.samplesDepth2 = d2;
             this.samplesShadowDepth = sd;
             this.layout = layout;
@@ -486,7 +487,11 @@ public final class BloodstreamZipRunner implements AutoCloseable {
                 passByName.put(ps.name(), lp);
                 usedCtMask |= lp.sampledColortexMask;
                 if (lp.samplesDepth2) anyDepth2 = true;
-                if (ps.kind() == BszpBundle.KIND_SHADOW && lp.samplesShadowDepth) anyShadowReadsDepth = true;
+                if ((ps.kind() == BszpBundle.KIND_SHADOW
+                    || ps.kind() == BszpBundle.KIND_SETUP
+                    || ps.kind() == BszpBundle.KIND_BEGIN) && lp.samplesShadowDepth) {
+                    anyShadowReadsDepth = true;
+                }
                 if (ps.kind() != BszpBundle.KIND_SHADOW
                     && ps.kind() != BszpBundle.KIND_SHADOW_COMP
                     && ps.kind() != BszpBundle.KIND_FINAL) {
@@ -545,7 +550,16 @@ public final class BloodstreamZipRunner implements AutoCloseable {
     public void onPipelineCacheChanged() {
         clearRedirectCaches();
         if (loaded && activeDevice != null && TerrainShaderAccel.compactQuadActive != compiledCompactQuad) {
-            recompileTerrainPasses(activeDevice, TerrainShaderAccel.compactQuadActive);
+            try {
+                recompileTerrainPasses(activeDevice, TerrainShaderAccel.compactQuadActive);
+            } catch (RuntimeException ex) {
+                this.lastError = ex.getClass().getSimpleName() + ": " + ex.getMessage();
+                System.err.println("[bloodstream-zip] ERROR recompiling terrain passes on reload: " + lastError);
+                if (activeRuntime != null) {
+                    activeRuntime.diagnostics().error("BSZ_RECOMPILE_FAIL", lastError);
+                }
+                unloadPack();
+            }
         }
     }
 
@@ -1058,7 +1072,7 @@ public final class BloodstreamZipRunner implements AutoCloseable {
 
         long uboAlign = Math.max(256L, device.getDeviceInfo().limits().minUniformOffsetAlignment());
         DeviceFeatures features = device.getDeviceInfo().features();
-        boolean useMdi = features.drawIndirect() && features.multiDrawIndirect();
+        boolean useMdi = features.drawIndirect() && features.multiDrawIndirect() && features.nonZeroFirstInstance();
         int maxIndirect = device.getDeviceInfo().limits().maxDrawIndirectDrawCount();
         boolean nonZeroFirstInst = features.nonZeroFirstInstance();
         TransientMemory tm = encoder.transientMemory();
@@ -1765,7 +1779,11 @@ public final class BloodstreamZipRunner implements AutoCloseable {
             if ((curAttachedCtMask & (1 << ci)) != 0 && side == curAttachedCtSide[ci]) {
                 side = curAttachedCtSide[ci] ^ 1;
             }
-            pass.setUniform(s.uniformName(), targets.colortexSampleView(ci, side), targets.samplerForColortex(ci));
+            // Bind mip-0-only view when this pass did not request mips so minifying texture() cannot read stale mips.
+            GpuTextureView cv = (lp.mipNeededMask & (1 << ci)) != 0
+                ? targets.colortexSampleView(ci, side)
+                : targets.colortexAttachView(ci, side);
+            pass.setUniform(s.uniformName(), cv, targets.samplerForColortex(ci));
             return;
         }
 
@@ -1807,6 +1825,7 @@ public final class BloodstreamZipRunner implements AutoCloseable {
         GpuDevice device, BszpBundle.Header hdr, BszpBundle.Pass ps,
         byte[] vsSpv, byte[] fsSpv, GpuFormat mainColorFmt
     ) {
+        LoadedPass lp = null;
         try (SpvModule vs = RenderpearlWorldBridge.createSpvModule(device, "bsz:" + ps.name() + ".vert", vsSpv, ShaderType.VERTEX, "main");
              SpvModule fs = RenderpearlWorldBridge.createSpvModule(device, "bsz:" + ps.name() + ".frag", fsSpv, ShaderType.FRAGMENT, "main")) {
             SpvModule.Reflection vsRefl = vs.reflect();
@@ -1828,7 +1847,7 @@ public final class BloodstreamZipRunner implements AutoCloseable {
                 ? uniforms.compileBlock(ps.uniformFields(), ps.uboBytes()) : null;
             BloodstreamZipUniforms.CompiledBlock draw = ps.drawBytes() > 0
                 ? uniforms.compileBlock(ps.drawFields(), ps.drawBytes()) : null;
-            LoadedPass lp = new LoadedPass(ps, vsSpv, fsSpv, dbs, activeBindings, layout, ubo, draw);
+            lp = new LoadedPass(ps, vsSpv, fsSpv, dbs, activeBindings, mipmappedColortexMask(hdr), layout, ubo, draw);
 
             boolean isFullscreen = ps.vertexMode() == BszpBundle.VERTEX_MODE_FULLSCREEN_QUAD;
             boolean isTerrain = ps.vertexMode() == BszpBundle.VERTEX_MODE_TERRAIN_PULL_264;
@@ -1863,6 +1882,9 @@ public final class BloodstreamZipRunner implements AutoCloseable {
             }
             return lp;
         } catch (ShaderCompileException | RuntimeException ex) {
+            if (lp != null) {
+                lp.close();
+            }
             this.lastPrepareError = ex.getMessage();
             warnOnce("pipe:" + ps.name(), "failed to build pipeline " + ps.name() + ": " + ex.getMessage());
             return null;
@@ -1920,20 +1942,27 @@ public final class BloodstreamZipRunner implements AutoCloseable {
             if (old.spec.vertexMode() != BszpBundle.VERTEX_MODE_TERRAIN_PULL_264) {
                 continue;
             }
+            final LoadedPass rebuilt;
             try {
                 byte[] newVs = BloodstreamShaderc.compileSingle(
                     old.spec.name() + ".vert", ShaderType.VERTEX, old.spec.vsGlsl(),
                     activeCacheDir, activeEnv, compactQuad);
-                LoadedPass rebuilt = prepareLoadedPass(device, hdr, old.spec, newVs, old.fsSpv, mainFmt);
-                if (rebuilt != null) {
-                    old.close();
-                    allPasses.set(i, rebuilt);
-                    passByName.put(old.spec.name(), rebuilt);
-                }
+                this.lastPrepareError = null;
+                rebuilt = prepareLoadedPass(device, hdr, old.spec, newVs, old.fsSpv, mainFmt);
             } catch (ShaderCompileException | RuntimeException ex) {
-                warnOnce("cq:" + old.spec.name() + ":" + compactQuad,
-                    "failed to recompile " + old.spec.name() + " for compactQuad=" + compactQuad + ": " + ex.getMessage());
+                String msg = "failed to recompile " + old.spec.name() + " for compactQuad=" + compactQuad + ": " + ex.getMessage();
+                unloadPack();
+                throw new IllegalStateException(msg, ex);
             }
+            if (rebuilt == null) {
+                String detail = this.lastPrepareError != null ? this.lastPrepareError : "pipeline creation failed";
+                String msg = "failed to recompile " + old.spec.name() + " for compactQuad=" + compactQuad + ": " + detail;
+                unloadPack();
+                throw new IllegalStateException(msg);
+            }
+            old.close();
+            allPasses.set(i, rebuilt);
+            passByName.put(old.spec.name(), rebuilt);
         }
         shadowPass = passByName.get("shadow");
         shadowSolidPass = passByName.get("shadow_solid");
@@ -1947,15 +1976,22 @@ public final class BloodstreamZipRunner implements AutoCloseable {
     }
 
     private void recompileFinalPass(GpuDevice device, GpuFormat mainColorFmt) {
+        this.lastPrepareError = null;
         LoadedPass rebuilt = prepareLoadedPass(
             device, bundle.header(), finalPass.spec, finalPass.vsSpv, finalPass.fsSpv, mainColorFmt);
-        if (rebuilt != null) {
-            finalPass.close();
-            allPasses.remove(finalPass);
-            allPasses.add(rebuilt);
-            finalPass = rebuilt;
-            compiledFinalFormat = mainColorFmt;
+        if (rebuilt == null) {
+            String detail = this.lastPrepareError != null ? this.lastPrepareError : "pipeline creation failed";
+            String msg = "failed to recompile final pass for format " + mainColorFmt + ": " + detail;
+            unloadPack();
+            throw new IllegalStateException(msg);
         }
+        finalPass.close();
+        allPasses.remove(finalPass);
+        allPasses.add(rebuilt);
+        passByName.put("final", rebuilt);
+        finalPass = rebuilt;
+        compiledFinalFormat = mainColorFmt;
+        applyMipmapFallback(bundle.header());
     }
 
     private void bucketPasses() {
@@ -2620,9 +2656,11 @@ public final class BloodstreamZipRunner implements AutoCloseable {
     private static final Pattern MIPMAP_ENABLED_PATTERN = Pattern.compile(
         "\\bconst\\s+bool\\s+([A-Za-z_][A-Za-z0-9_]*)MipmapEnabled\\s*=\\s*true\\b");
     private static final Pattern TEX_GRAD_PATTERN = Pattern.compile(
-        "\\btextureGrad\\s*\\(\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*,");
+        "\\b(?:textureGrad|textureGradOffset|textureProjGrad|textureProjGradOffset)\\s*\\(\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*,");
     private static final Pattern TEX_LOD_PATTERN = Pattern.compile(
-        "\\btextureLod\\s*\\(\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*,");
+        "\\b(?:textureLod|textureLodOffset|textureProjLod|textureProjLodOffset|texelFetch|texelFetchOffset)\\s*\\(\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*,");
+    private static final Pattern TEX_BIAS_PATTERN = Pattern.compile(
+        "\\b(texture|textureOffset|textureProj|textureProjOffset)\\s*\\(\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*,");
 
     /**
      * Returns {@code true} for core shaderpack passes whose compile failure would render a broken
@@ -2638,16 +2676,19 @@ public final class BloodstreamZipRunner implements AutoCloseable {
 
     /**
      * Computes the {@code colortex0..15} bitmask whose mip chain a pass actually requests via
-     * OptiFine/Iris {@code const bool <name>MipmapEnabled = true;}, {@code textureGrad}, or
-     * non-zero {@code textureLod}.
+     * OptiFine/Iris {@code const bool <name>MipmapEnabled = true;}, gradient sampling, non-zero
+     * explicit LOD sampling, or biased {@code texture*} calls. Calls through helper-function
+     * sampler parameters conservatively include all mipmapped {@code colortex} slots sampled by
+     * the pass.
      */
-    static int computeMipNeededMask(String vsGlsl, String fsGlsl, int sampledColortexMask) {
-        if (sampledColortexMask == 0) return 0;
-        int mask = scanMipNeeded(vsGlsl) | scanMipNeeded(fsGlsl);
-        return mask & sampledColortexMask;
+    static int computeMipNeededMask(String vsGlsl, String fsGlsl, int sampledColortexMask, int mipmappedColortexMask) {
+        int eligible = sampledColortexMask & mipmappedColortexMask;
+        if (eligible == 0) return 0;
+        int mask = scanMipNeeded(vsGlsl, eligible) | scanMipNeeded(fsGlsl, eligible);
+        return mask & eligible;
     }
 
-    private static int scanMipNeeded(String src) {
+    private static int scanMipNeeded(String src, int eligibleMask) {
         if (src == null || src.isEmpty()) return 0;
         int mask = 0;
         Matcher me = MIPMAP_ENABLED_PATTERN.matcher(src);
@@ -2657,18 +2698,76 @@ public final class BloodstreamZipRunner implements AutoCloseable {
         }
         Matcher mg = TEX_GRAD_PATTERN.matcher(src);
         while (mg.find()) {
-            int ci = BloodstreamZipTargets.canonicalColortexIndex(mg.group(1));
-            if (ci >= 0) mask |= 1 << ci;
+            mask |= mipBitsForSamplerArg(mg.group(1), eligibleMask);
         }
         Matcher ml = TEX_LOD_PATTERN.matcher(src);
         while (ml.find()) {
-            int ci = BloodstreamZipTargets.canonicalColortexIndex(ml.group(1));
-            if (ci < 0 || (mask & (1 << ci)) != 0) continue;
+            int bits = mipBitsForSamplerArg(ml.group(1), eligibleMask);
+            if (bits == 0 || (mask & bits) == bits) continue;
             if (!isLiteralZeroThirdArg(src, ml.end())) {
-                mask |= 1 << ci;
+                mask |= bits;
+            }
+        }
+        Matcher mb = TEX_BIAS_PATTERN.matcher(src);
+        while (mb.find()) {
+            int bits = mipBitsForSamplerArg(mb.group(2), eligibleMask);
+            if (bits == 0 || (mask & bits) == bits) continue;
+            int minBiasArgs = mb.group(1).endsWith("Offset") ? 4 : 3;
+            if (countCallArgsFromAfterFirstComma(src, mb.end()) >= minBiasArgs) {
+                mask |= bits;
             }
         }
         return mask;
+    }
+
+    private static int mipBitsForSamplerArg(String name, int eligibleMask) {
+        int ci = BloodstreamZipTargets.canonicalColortexIndex(name);
+        if (ci >= 0) {
+            return (1 << ci) & eligibleMask;
+        }
+        if (isKnownNonColortexSampler(name)) {
+            return 0;
+        }
+        // Helper-function sampler parameter: conservatively cover all eligible colortex samplers.
+        return eligibleMask;
+    }
+
+    private static boolean isKnownNonColortexSampler(String name) {
+        if (isPrimaryAlbedoSampler(name) || BloodstreamZipTargets.canonicalShadowcolorIndex(name) >= 0) {
+            return true;
+        }
+        return switch (name) {
+            case "noisetex", "lightmap", "normals", "specular",
+                 "depthtex0", "depthtex1", "depthtex2",
+                 "shadowtex0", "shadowtex1", "shadow", "watershadow",
+                 "marrow_BlockIdLut", "marrow_TerrainVertexBuffer", "marrow_texture" -> true;
+            default -> false;
+        };
+    }
+
+    private static int countCallArgsFromAfterFirstComma(String src, int afterFirstComma) {
+        int n = src.length();
+        int depth = 0;
+        int args = 2;
+        for (int p = afterFirstComma; p < n; p++) {
+            char ch = src.charAt(p);
+            if (ch == '(') depth++;
+            else if (ch == ')') {
+                if (depth == 0) return args;
+                depth--;
+            } else if (ch == ',' && depth == 0) {
+                args++;
+            }
+        }
+        return args;
+    }
+
+    private static int mipmappedColortexMask(BszpBundle.Header hdr) {
+        int m = 0;
+        for (int c = 0; c < BloodstreamZipTargets.COLORTEX_COUNT; c++) {
+            if (hdr.isColortexMipmapped(c)) m |= 1 << c;
+        }
+        return m;
     }
 
     private static boolean isLiteralZeroThirdArg(String src, int afterFirstComma) {
@@ -2921,6 +3020,8 @@ public final class BloodstreamZipRunner implements AutoCloseable {
         gbufSolidBatch.reset();
         gbufCutoutBatch.reset();
         gbufTransBatch.reset();
+        // Release all GPU render targets, custom PNGs, and activeBundle while preserving atlasSnapshot.
+        targets.close();
     }
 
     @Override

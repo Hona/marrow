@@ -305,6 +305,9 @@ pub fn rt_sync_shader_host_cfg(
                 core.bsv2_was_active = false
                 core.bsv2_was_trans_active = false
                 core.bszp_last_req_sig = ""
+                core.bszp_pending_send = false
+                core.bszp_pending_pack_num = 0u32
+                core.bszp_pending_path = ""
                 core.bszp_host_has_pack = false
                 gpu.bs_bump_state_seq(mut core.shader_host)
             }

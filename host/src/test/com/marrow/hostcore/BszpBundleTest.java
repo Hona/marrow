@@ -548,8 +548,14 @@ public final class BszpBundleTest {
             java.nio.file.Files.write(nested, sample);
             java.nio.file.Path badExt = cacheDir.resolve("x.txt");
             java.nio.file.Files.write(badExt, sample);
-            java.nio.file.Path tiny = cacheDir.resolve("tiny.bszp");
+            java.nio.file.Path tiny = cacheDir.resolve("deadbeef.bszp");
             java.nio.file.Files.write(tiny, new byte[8]);
+            java.nio.file.Path badName = cacheDir.resolve("not_hex_z.bszp");
+            java.nio.file.Files.write(badName, sample);
+            java.nio.file.Path spaced = cacheDir.resolve("ab cd.bszp");
+            java.nio.file.Files.write(spaced, sample);
+            java.nio.file.Path dotted = cacheDir.resolve("ab.cd.bszp");
+            java.nio.file.Files.write(dotted, sample);
 
             expectPathReject(root, outside.toString(), "outside file");
             expectPathReject(root, cacheDir.toString() + "/../../../outside.bszp", "dotdot traversal");
@@ -557,11 +563,16 @@ public final class BszpBundleTest {
             expectPathReject(root, nested.toString(), "nested subdir");
             expectPathReject(root, badExt.toString(), "non-.bszp extension");
             expectPathReject(root, cacheDir.resolve(".bszp").toString(), "bare .bszp");
-            expectPathReject(root, cacheDir.resolve("missing.bszp").toString(), "missing file");
+            expectPathReject(root, cacheDir.resolve("00000000.bszp").toString(), "missing file");
             expectPathReject(root, tiny.toString(), "undersized file");
+            expectPathReject(root, badName.toString(), "non-hex filename");
+            expectPathReject(root, spaced.toString(), "space in filename");
+            expectPathReject(root, dotted.toString(), "extra dot in filename");
+            expectPathReject(root, cacheDir.toString() + "/CON.bszp", "Windows reserved CON");
+            expectPathReject(root, cacheDir.toString() + "/NUL.bszp", "Windows reserved NUL");
 
             // Symlink escape (best-effort on Windows without symlink privilege).
-            java.nio.file.Path link = cacheDir.resolve("link.bszp");
+            java.nio.file.Path link = cacheDir.resolve("cafebabe.bszp");
             boolean createdLink = false;
             try {
                 java.nio.file.Files.createSymbolicLink(link, outside);
@@ -571,6 +582,30 @@ public final class BszpBundleTest {
             }
             if (createdLink) {
                 expectPathReject(root, link.toString(), "symlink escape");
+            }
+
+            // Intermediate-directory symlink/junction escape (.marrow/shader-cache -> outside dir).
+            java.nio.file.Path extDir = java.nio.file.Files.createTempDirectory("marrow-bszn-ext-");
+            java.nio.file.Path linkGame = java.nio.file.Files.createTempDirectory("marrow-bszn-lg-");
+            java.nio.file.Path midLink = linkGame.resolve(".marrow").resolve("shader-cache");
+            boolean createdMid = false;
+            try {
+                java.nio.file.Path extBszp = extDir.resolve("bszp");
+                java.nio.file.Files.createDirectories(extBszp);
+                java.nio.file.Files.write(extBszp.resolve("0123456789abcdef.bszp"), sample);
+                java.nio.file.Files.createDirectories(linkGame.resolve(".marrow"));
+                createdMid = tryCreateDirLink(midLink, extDir);
+                if (createdMid) {
+                    expectPathReject(linkGame,
+                        midLink.resolve("bszp").resolve("0123456789abcdef.bszp").toString(),
+                        "intermediate shader-cache symlink/junction escape");
+                }
+            } finally {
+                if (createdMid) {
+                    java.nio.file.Files.deleteIfExists(midLink);
+                }
+                HostSuite.deleteTree(linkGame);
+                HostSuite.deleteTree(extDir);
             }
         } finally {
             HostSuite.deleteTree(root);
@@ -587,10 +622,111 @@ public final class BszpBundleTest {
         throw new AssertionError("FAIL: expected path rejection for " + what);
     }
 
+    private static byte[] buildCustomBundle(
+        byte[] pngBytes, int pngCount, boolean fogIsArray, int fogSize, int fogStride, int memberOff
+    ) {
+        Writer w = new Writer();
+        w.u32(BszpBundle.BSZP_MAGIC);
+        w.u32(BszpBundle.BSZP_VERSION);
+        w.u32(0);
+        w.u32(0);
+        w.u32(1); // passes
+        w.u32(0); // block_ids
+        w.u32(pngCount);
+        w.u32(0); // custom_uniforms
+        w.str("cap-pack");
+        w.str("");
+        // Scalar directives (40 B).
+        w.u32(1024); w.f32(128.0f); w.f32(0.0f); w.f32(2.0f); w.f32(0.8f);
+        w.f32(600.0f); w.f32(200.0f); w.f32(10.0f); w.f32(1.0f); w.u32(64);
+        // Render-target tables (488 B).
+        for (int i = 0; i < 16; i++) w.u16(BszpBundle.FMT_RGBA8);
+        w.u16(0xFFFF);
+        w.u16(0);
+        for (int i = 0; i < 16; i++) { w.f32(0); w.f32(0); w.f32(0); w.f32(1); }
+        w.u16(BszpBundle.FMT_RGBA8);
+        w.u16(BszpBundle.FMT_RGBA8);
+        for (int i = 0; i < 16; i++) { w.u8(BszpBundle.SIZE_FULL); w.u8(0); w.u8(0); w.u8(0); w.u32(0); w.u32(0); }
+        // Pass 0: final with 1 struct field.
+        w.str("final");
+        w.u8(BszpBundle.KIND_FINAL);
+        w.u8(BszpBundle.VERTEX_MODE_FULLSCREEN_QUAD);
+        w.u8(0);
+        for (int i = 0; i < 8; i++) w.u8(0xFF);
+        w.u16(0);
+        w.u8(BszpBundle.BLEND_DEFAULT);
+        w.u16(0); w.u16(0); w.u16(0); w.u16(0);
+        w.u8(BszpBundle.ALPHA_OFF);
+        w.f32(0.0f);
+        w.u32(0); w.u32(64); w.u8(2);
+        w.u8(BszpBundle.DRAW_NONE); w.u32(-1); w.u32(0); w.u8(0);
+        w.u32(-1); w.u32(-1); w.u32(1); w.u8(0);
+        w.u32(1); // uniform_fields
+        w.str("marrow_Fog");
+        w.u8(BszpBundle.TYPE_STRUCT); w.u8(fogIsArray ? 1 : 0); w.u8(0); w.u8(2);
+        w.u32(0); w.u32(fogSize); w.u32(1); w.u32(fogStride);
+        w.u8(0); w.str("");
+        w.u32(1); // member
+        w.str("density"); w.u8(BszpBundle.TYPE_FLOAT); w.u8(0);
+        w.u32(memberOff); w.u32(4); w.u32(1); w.u32(0);
+        w.u32(0); // draw_fields
+        w.u32(0); // samplers
+        w.u32(0); // vs_inputs
+        w.str("#version 450\nvoid main() {}\n");
+        w.str("#version 450\nvoid main() {}\n");
+        for (int i = 0; i < pngCount; i++) {
+            w.str("composite");
+            w.str("tex" + i);
+            w.u8(1); w.u8(0);
+            w.blob(pngBytes);
+        }
+        return w.finishBszp();
+    }
+
+    private static void testSecurityBounds() {
+        // elemBound must clamp stride to size so a struct array with stride > size cannot place a member past size.
+        byte[] okArr = buildCustomBundle(minimalPngHeader(4, 4), 0, true, 32, 128, 28);
+        check(BszpBundle.parse(okArr).passes().size() == 1, "struct array member within size accepted");
+        byte[] badArr = buildCustomBundle(minimalPngHeader(4, 4), 0, true, 32, 128, 48);
+        expectReject(() -> BszpBundle.parse(badArr), "struct array stride > size member bypass");
+        byte[] badArrEdge = buildCustomBundle(minimalPngHeader(4, 4), 0, true, 32, 1024, 30);
+        expectReject(() -> BszpBundle.parse(badArrEdge), "struct array stride > size member straddles size");
+
+        // Cumulative decoded PNG pixel cap: 4 * 4096 * 4096 == 67_108_864 (ok), 5 * 4096 * 4096 exceeds cap.
+        byte[] png4k = minimalPngHeader(4096, 4096);
+        byte[] ok4 = buildCustomBundle(png4k, 4, false, 32, 0, 16);
+        check(BszpBundle.parse(ok4).customTextures().size() == 4, "4x 4096x4096 PNGs at exact pixel cap");
+        byte[] bomb5 = buildCustomBundle(png4k, 5, false, 32, 0, 16);
+        expectReject(() -> BszpBundle.parse(bomb5), "5x 4096x4096 PNG cumulative pixel bomb");
+    }
+
+    private static boolean tryCreateDirLink(java.nio.file.Path link, java.nio.file.Path target) {
+        try {
+            java.nio.file.Files.createSymbolicLink(link, target);
+            return true;
+        } catch (java.io.IOException | UnsupportedOperationException | SecurityException ignored) {
+            // Fall through to unprivileged NTFS junction on Windows.
+        }
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+        if (!os.contains("win")) {
+            return false;
+        }
+        try {
+            Process p = new ProcessBuilder("cmd.exe", "/c", "mklink", "/J", link.toString(), target.toString())
+                .redirectErrorStream(true)
+                .start();
+            p.getInputStream().readAllBytes();
+            return p.waitFor() == 0 && java.nio.file.Files.exists(link, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        } catch (java.io.IOException | InterruptedException ex) {
+            if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
+            return false;
+        }
+    }
     public static void main(String[] args) throws java.io.IOException {
         HostSuite.expectHostErrors();
         testValidDecode();
         testRejections();
+        testSecurityBounds();
         testBsuv();
         testBsznAndPathContainment();
         System.out.println("[BszpBundleTest] OK (" + checks + " checks)");

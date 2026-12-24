@@ -65,6 +65,8 @@ public final class BloodstreamZipTargets implements AutoCloseable {
         | GpuTexture.USAGE_COPY_DST;
     private static final int STATIC_TEX = GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_DST;
     private static final int MAX_LUT_DIM = 1024;
+    /** Hard aggregate VRAM cap for {@code colortex0..15} (ping-pong pairs plus mip scratch). */
+    public static final long MAX_COLORTEX_VRAM_BYTES = 2L * 1024L * 1024L * 1024L;
 
     @SuppressWarnings("deprecation")
     static final Identifier BLOCKS_ATLAS = TextureAtlas.LOCATION_BLOCKS;
@@ -344,9 +346,37 @@ public final class BloodstreamZipTargets implements AutoCloseable {
             return false;
         }
         closeViewportTargets();
+        int maxDim = Math.max(1, Math.min(BszpBundle.MAX_FIXED_BUFFER_DIM, device.getDeviceInfo().limits().maxTextureSize()));
+        long totalCtBytes = 0L;
+        for (int c = 0; c < COLORTEX_COUNT; c++) {
+            if ((usedColortexMask & (1 << c)) == 0) {
+                continue;
+            }
+            boolean forceFull = (gbufferAttachedMask & (1 << c)) != 0;
+            int cw = forceFull ? w : colortexSizeSpec[c].resolveWidth(w, maxDim);
+            int ch = forceFull ? h : colortexSizeSpec[c].resolveHeight(h, maxDim);
+            int mips = colortexMipmap[c] ? computeMipCount(cw, ch) : 1;
+            int bpp = Math.max(1, colortexFmt[c].blockSize());
+            long chain = 0L;
+            int mw = cw;
+            int mh = ch;
+            for (int m = 0; m < mips; m++) {
+                long lvl = (long) mw * (long) mh * (long) bpp;
+                if (lvl < 0L || lvl > MAX_COLORTEX_VRAM_BYTES - chain) {
+                    throw new IllegalStateException("colortex VRAM budget exceeded (limit 2 GiB)");
+                }
+                chain += lvl;
+                mw = Math.max(1, mw >>> 1);
+                mh = Math.max(1, mh >>> 1);
+            }
+            int copies = mips > 1 ? 3 : 2;
+            if (chain > (MAX_COLORTEX_VRAM_BYTES - totalCtBytes) / copies) {
+                throw new IllegalStateException("colortex VRAM budget exceeded (limit 2 GiB)");
+            }
+            totalCtBytes += chain * copies;
+        }
         width = w;
         height = h;
-        int maxDim = Math.max(1, Math.min(BszpBundle.MAX_FIXED_BUFFER_DIM, device.getDeviceInfo().limits().maxTextureSize()));
 
         depthTex0 = device.createTexture("bsz_depthtex0", RT_ALL, GpuFormat.D32_FLOAT, w, h, 1, 1);
         depthView0 = device.createTextureView(depthTex0);
@@ -1006,6 +1036,7 @@ public final class BloodstreamZipTargets implements AutoCloseable {
 
         List<BszpBundle.CustomTexture> list = activeBundle.customTextures();
         GpuTextureView[] decoded = new GpuTextureView[list.size()];
+        long totalDecodedPixels = 0L;
         for (int i = 0; i < list.size(); i++) {
             BszpBundle.CustomTexture ct = list.get(i);
             GpuTextureView view = null;
@@ -1016,7 +1047,17 @@ public final class BloodstreamZipTargets implements AutoCloseable {
                 }
             }
             if (view == null) {
-                view = decodeAndUploadPng(device, encoder, ct, i, maxDim);
+                long remaining = BszpBundle.MAX_TOTAL_PNG_PIXELS - totalDecodedPixels;
+                long est = (long) ct.pngWidth() * (long) ct.pngHeight();
+                if (est <= 0L || est > remaining) {
+                    System.err.println("[bloodstream-zip] WARN: skipping custom PNG " + ct.samplerName()
+                        + " (cumulative pixel budget exceeded)");
+                    continue;
+                }
+                view = decodeAndUploadPng(device, encoder, ct, i, maxDim, remaining);
+                if (view != null) {
+                    totalDecodedPixels += (long) view.getWidth(0) * (long) view.getHeight(0);
+                }
             }
             decoded[i] = view;
             if (view == null) continue;
@@ -1045,7 +1086,8 @@ public final class BloodstreamZipTargets implements AutoCloseable {
     }
 
     private GpuTextureView decodeAndUploadPng(
-        GpuDevice device, CommandEncoder encoder, BszpBundle.CustomTexture ct, int idx, int maxDim
+        GpuDevice device, CommandEncoder encoder, BszpBundle.CustomTexture ct, int idx, int maxDim,
+        long maxRemainingPixels
     ) {
         byte[] raw = ct.rawPngBytes();
         try {
@@ -1053,33 +1095,46 @@ public final class BloodstreamZipTargets implements AutoCloseable {
             try (NativeImage img = NativeImage.read(raw)) {
                 int w = img.getWidth();
                 int h = img.getHeight();
-                if (w <= 0 || h <= 0 || w > maxDim || h > maxDim || (long) w * h > BszpBundle.MAX_PNG_PIXELS) {
+                long px = (long) w * (long) h;
+                if (w <= 0 || h <= 0 || w > maxDim || h > maxDim
+                    || px > BszpBundle.MAX_PNG_PIXELS || px > maxRemainingPixels) {
                     System.err.println("[bloodstream-zip] WARN: skipping oversized custom PNG " + ct.samplerName() + " (" + w + "x" + h + ")");
                     return null;
                 }
                 GpuTexture tex = device.createTexture(
                     "bsz_custom_" + idx + "_" + ct.samplerName(),
                     STATIC_TEX, GpuFormat.RGBA8_UNORM, w, h, 1, 1);
-                if (img.format().components() == 4) {
-                    img.writeToGpuTexture(encoder, tex);
-                } else {
-                    ByteBuffer rgba = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.LITTLE_ENDIAN);
-                    for (int y = 0; y < h; y++) {
-                        for (int x = 0; x < w; x++) {
-                            int argb = img.getPixel(x, y);
-                            rgba.put((byte) ((argb >>> 16) & 0xFF));
-                            rgba.put((byte) ((argb >>> 8) & 0xFF));
-                            rgba.put((byte) (argb & 0xFF));
-                            rgba.put((byte) ((argb >>> 24) & 0xFF));
+                GpuTextureView view = null;
+                boolean owned = false;
+                try {
+                    if (img.format().components() == 4) {
+                        img.writeToGpuTexture(encoder, tex);
+                    } else {
+                        ByteBuffer rgba = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.LITTLE_ENDIAN);
+                        for (int y = 0; y < h; y++) {
+                            for (int x = 0; x < w; x++) {
+                                int argb = img.getPixel(x, y);
+                                rgba.put((byte) ((argb >>> 16) & 0xFF));
+                                rgba.put((byte) ((argb >>> 8) & 0xFF));
+                                rgba.put((byte) (argb & 0xFF));
+                                rgba.put((byte) ((argb >>> 24) & 0xFF));
+                            }
                         }
+                        rgba.flip();
+                        encoder.writeToTexture(tex, rgba, 0, 0, 0, 0, w, h);
                     }
-                    rgba.flip();
-                    encoder.writeToTexture(tex, rgba, 0, 0, 0, 0, w, h);
+                    view = device.createTextureView(tex);
+                    ownedCustomTex.add(tex);
+                    ownedCustomViews.add(view);
+                    owned = true;
+                    return view;
+                } finally {
+                    if (!owned) {
+                        ownedCustomTex.remove(tex);
+                        closeView(view);
+                        closeTex(tex);
+                    }
                 }
-                GpuTextureView view = device.createTextureView(tex);
-                ownedCustomTex.add(tex);
-                ownedCustomViews.add(view);
-                return view;
             }
         } catch (IOException | IllegalArgumentException ex) {
             System.err.println("[bloodstream-zip] WARN: failed to decode custom PNG "

@@ -261,9 +261,12 @@ public final class BloodstreamEngine implements AutoCloseable {
             active = wantNative && !unsupportedDepthFormat && !pipelines.isCompileFailed();
             zipWanted = wantZip && !unsupportedDepthFormat;
             if (wantZip && loadedZipPackNum != 0
-                && incomingState.activePack() >= BloodstreamStatePacket.ZIP_PACK_ID_BASE
-                && incomingState.activePack() != loadedZipPackNum) {
-                zipReady = false;
+                && incomingState.activePack() >= BloodstreamStatePacket.ZIP_PACK_ID_BASE) {
+                if (incomingState.activePack() != loadedZipPackNum) {
+                    zipReady = false;
+                } else if (pendingBszn == null && !zipRenderFailed && !unsupportedDepthFormat && zipRunner.isLoaded()) {
+                    zipReady = true;
+                }
             }
             return true;
         }
@@ -301,8 +304,10 @@ public final class BloodstreamEngine implements AutoCloseable {
             pendingBszn = pkt;
             if (pkt.isClear()) {
                 zipReady = false;
-            } else {
+            } else if (lastRenderedPackChangeSeq >= 0) {
                 pendingSwapStartNs = now;
+            } else {
+                pendingSwapStartNs = 0L;
             }
         }
         return true;
@@ -348,9 +353,13 @@ public final class BloodstreamEngine implements AutoCloseable {
             failZipLoad(runtime, detail != null && !detail.isBlank() ? detail : "loadBundle returned false");
             return;
         }
-        loadedZipPackNum = pkt.packIdNum();
-        zipRenderFailed = false;
-        zipReady = true;
+        synchronized (stateLock) {
+            loadedZipPackNum = pkt.packIdNum();
+            zipRenderFailed = false;
+            zipReady = !unsupportedDepthFormat
+                && pendingBszn == null
+                && incomingState.activePack() == pkt.packIdNum();
+        }
         profiler.recordSwapUs(Math.round(zipRunner.lastLoadMs() * 1000.0));
         System.out.printf(java.util.Locale.ROOT,
             "[bloodstream-zip] Loaded '%s' (pack=%d, profile='%s', passes=%d, skipped=%d, hits=%d, misses=%d, compactQuad=%s, %.1f ms)%n",
@@ -387,11 +396,22 @@ public final class BloodstreamEngine implements AutoCloseable {
         if (raw == null || raw.isEmpty()) {
             return "";
         }
-        int limit = Math.min(raw.length(), 480);
-        StringBuilder sb = new StringBuilder(limit);
-        for (int i = 0; i < limit; i++) {
-            char c = raw.charAt(i);
-            sb.append((c < 0x20 || c == 0x7F) ? ' ' : c);
+        final int maxUtf8Bytes = 480;
+        StringBuilder sb = new StringBuilder(Math.min(raw.length(), maxUtf8Bytes));
+        int utf8Bytes = 0;
+        int len = raw.length();
+        for (int i = 0; i < len; ) {
+            int cp = raw.codePointAt(i);
+            i += Character.charCount(cp);
+            if (cp < 0x20 || cp == 0x7F || (cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE)) {
+                cp = ' ';
+            }
+            int add = cp <= 0x7F ? 1 : (cp <= 0x7FF ? 2 : (cp <= 0xFFFF ? 3 : 4));
+            if (utf8Bytes + add > maxUtf8Bytes) {
+                break;
+            }
+            sb.appendCodePoint(cp);
+            utf8Bytes += add;
         }
         return sb.toString().trim();
     }
@@ -577,10 +597,20 @@ public final class BloodstreamEngine implements AutoCloseable {
             }
             GpuTextureView zipDepthView = mainTarget != null ? mainTarget.getDepthTextureView() : null;
             if (zipDepthView != null && zipDepthView.texture().getFormat() != GpuFormat.D32_FLOAT) {
+                String msg = "Expected D32_FLOAT mainDepth, got " + zipDepthView.texture().getFormat() + "; falling back to vanilla";
+                if (!loggedDepthFormatMismatch) {
+                    loggedDepthFormatMismatch = true;
+                    System.err.println("[bloodstream-zip] ERROR: " + msg);
+                    if (runtime != null) {
+                        runtime.diagnostics().error("BS_DEPTH_FORMAT", msg);
+                    }
+                }
                 unsupportedDepthFormat = true;
                 zipWanted = false;
                 zipReady = false;
                 hasCapturedProj = false;
+                publishZipStatus(runtime, "error", msg);
+                profiler.publishError(runtime);
                 return false;
             }
             Matrix4f capProj = hasCapturedProj ? unjitteredProj : null;

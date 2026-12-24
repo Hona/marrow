@@ -88,6 +88,7 @@ public final class BloodstreamZipUniforms {
     private static final int GL_EXP_FOG = 2048;
     private static final int UNKNOWN_BIOME_ID = -2;
     private static final int MAX_EXPR_DEPTH = 64;
+    private static final int MAX_EXPR_NODES = 1024;
     private static final int MAX_EVAL_SLOTS = 256;
 
     // Built-in uniform slot IDs for zero-alloc switch dispatch.
@@ -1040,40 +1041,125 @@ public final class BloodstreamZipUniforms {
             strides[i] = f.stride();
             cIdx[i] = -1;
 
+            if (f.offset() < 0 || f.size() < 0 || (long) f.offset() + f.size() > byteSize) {
+                warnUniformLayout(f.name(), f.typeTag(), f.size(), "out of block bounds (" + byteSize + ")");
+                slotIds[i] = U_UNKNOWN;
+                continue;
+            }
             if (f.hasDefault()) {
                 writeDefaultLiteral(tb, f.offset(), f.size(), f.typeTag(), f.defaultStr());
             }
 
             Integer ci = !f.isArray() ? customNameToIdx.get(f.name()) : null;
             if (ci != null && !customIsVar[ci] && customTypeTags[ci] == f.typeTag()) {
-                slotIds[i] = U_CUSTOM;
-                cIdx[i] = ci;
+                int need = BszpBundle.customUniformLaneCount(f.typeTag()) * 4;
+                if (need > 0 && f.size() >= need) {
+                    slotIds[i] = U_CUSTOM;
+                    cIdx[i] = ci;
+                } else {
+                    warnUniformLayout(f.name(), f.typeTag(), f.size(), "custom uniform requires " + need + " bytes");
+                    slotIds[i] = U_UNKNOWN;
+                }
                 continue;
             }
             int sid = resolveBuiltinId(f.name());
-            slotIds[i] = sid;
-            if (sid == U_MARROW_FOG && f.typeTag() == BszpBundle.TYPE_STRUCT) {
+            if (sid == U_UNKNOWN) {
+                slotIds[i] = U_UNKNOWN;
+                continue;
+            }
+            if (sid == U_MARROW_FOG) {
+                if (f.isArray() || f.typeTag() != BszpBundle.TYPE_STRUCT) {
+                    warnUniformLayout(f.name(), f.typeTag(), f.size(), "expected non-array struct");
+                    slotIds[i] = U_UNKNOWN;
+                    continue;
+                }
                 int[] mo = { -1, -1, -1, -1, -1 };
                 for (BszpBundle.StructMember m : f.members()) {
-                    int abs = f.offset() + m.offset();
+                    if (m.isArray() || m.offset() < 0 || m.size() < 0) continue;
+                    int slot;
+                    int wantTag;
+                    int need;
                     switch (m.name()) {
-                        case "color" -> mo[0] = abs;
-                        case "density" -> mo[1] = abs;
-                        case "start" -> mo[2] = abs;
-                        case "end" -> mo[3] = abs;
-                        case "scale" -> mo[4] = abs;
-                        default -> { /* ignore extra member */ }
+                        case "color" -> { slot = 0; wantTag = BszpBundle.TYPE_VEC4; need = 16; }
+                        case "density" -> { slot = 1; wantTag = BszpBundle.TYPE_FLOAT; need = 4; }
+                        case "start" -> { slot = 2; wantTag = BszpBundle.TYPE_FLOAT; need = 4; }
+                        case "end" -> { slot = 3; wantTag = BszpBundle.TYPE_FLOAT; need = 4; }
+                        case "scale" -> { slot = 4; wantTag = BszpBundle.TYPE_FLOAT; need = 4; }
+                        default -> { continue; }
+                    }
+                    if (m.typeTag() == wantTag && m.size() >= need && (long) m.offset() + need <= f.size()) {
+                        mo[slot] = f.offset() + m.offset();
+                    } else {
+                        warnUniformLayout(f.name() + "." + m.name(), m.typeTag(), m.size(),
+                            "expected tag=" + wantTag + " size>=" + need);
                     }
                 }
                 fogOffs[i] = mo;
+                slotIds[i] = U_MARROW_FOG;
+                continue;
             }
+            if (sid == U_MARROW_TEX_MAT) {
+                if (f.typeTag() == BszpBundle.TYPE_MAT4 && f.size() >= 64) {
+                    slotIds[i] = U_MARROW_TEX_MAT;
+                } else {
+                    warnUniformLayout(f.name(), f.typeTag(), f.size(), "expected mat4 with size>=64");
+                    slotIds[i] = U_UNKNOWN;
+                }
+                continue;
+            }
+            int need = f.isArray() ? -1 : requiredBuiltinBytes(sid, f.typeTag());
+            if (need < 0 || f.size() < need) {
+                warnUniformLayout(f.name(), f.typeTag(), f.size(),
+                    f.isArray() ? "unexpected array" : (need < 0 ? "incompatible typeTag" : "requires " + need + " bytes"));
+                slotIds[i] = U_UNKNOWN;
+                continue;
+            }
+            slotIds[i] = sid;
         }
         return new CompiledBlock(byteSize, tmpl, slotIds, cIdx, tags, offs, sizes, elems, strides, fogOffs);
     }
 
+    /**
+     * Returns the exact minimum byte width written by {@link #writeBlock} for a non-array builtin
+     * uniform slot and {@code typeTag}, or {@code -1} when {@code typeTag} is incompatible.
+     */
+    private static int requiredBuiltinBytes(int sid, int tag) {
+        return switch (sid) {
+            case U_MARROW_MVP, U_MARROW_MVP_INV, U_MARROW_MV, U_MARROW_MV_INV,
+                 U_MARROW_PROJ, U_MARROW_PROJ_INV, U_TEX_MAT_SINGLE,
+                 U_GBUF_PROJ, U_GBUF_PROJ_INV, U_GBUF_MV, U_GBUF_MV_INV,
+                 U_GBUF_PREV_PROJ, U_GBUF_PREV_MV,
+                 U_SHADOW_MV, U_SHADOW_MV_INV, U_SHADOW_PROJ, U_SHADOW_PROJ_INV ->
+                tag == BszpBundle.TYPE_MAT4 ? 64 : -1;
+            case U_MARROW_NORMAL ->
+                tag == BszpBundle.TYPE_MAT3 ? 48 : -1;
+            case U_MARROW_CAM_OFFSET, U_MARROW_CARDINAL, U_ENTITY_COLOR, U_COLOR_MODULATOR ->
+                tag == BszpBundle.TYPE_VEC4 ? 16 : -1;
+            case U_MARROW_CAM_BLOCK ->
+                tag == BszpBundle.TYPE_IVEC4 ? 16 : -1;
+            case U_FOG_COLOR, U_SKY_COLOR, U_LIGHTNING_BOLT_POS ->
+                tag == BszpBundle.TYPE_VEC4 ? 16 : (tag == BszpBundle.TYPE_VEC3 ? 12 : -1);
+            case U_SUN_POS, U_MOON_POS, U_SHADOW_LIGHT_POS, U_UP_POS,
+                 U_CAM_POS, U_PREV_CAM_POS, U_CAM_POS_FRACT, U_REL_EYE_POS,
+                 U_EYE_POS, U_VELOCITY, U_PLAYER_LOOK, U_PLAYER_BODY, U_CHUNK_OFFSET ->
+                (tag == BszpBundle.TYPE_VEC3 || tag == BszpBundle.TYPE_VEC4) ? 12 : -1;
+            case U_CAM_POS_INT ->
+                (tag == BszpBundle.TYPE_IVEC3 || tag == BszpBundle.TYPE_IVEC4) ? 12 : -1;
+            case U_EYE_BRIGHTNESS, U_EYE_BRIGHTNESS_SMOOTH, U_ATLAS_SIZE ->
+                (tag == BszpBundle.TYPE_VEC2 || tag == BszpBundle.TYPE_IVEC2 || tag == BszpBundle.TYPE_UVEC2) ? 8 : -1;
+            default ->
+                (tag == BszpBundle.TYPE_FLOAT || tag == BszpBundle.TYPE_INT
+                    || tag == BszpBundle.TYPE_UINT || tag == BszpBundle.TYPE_BOOL) ? 4 : -1;
+        };
+    }
+
+    private static void warnUniformLayout(String name, int tag, int size, String reason) {
+        System.err.println("[bloodstream-zip] WARN: skipping uniform '" + name
+            + "' (tag=" + tag + ", size=" + size + "): " + reason);
+    }
     /** Writes a compiled {@code std140} block into {@code dst} at offset {@code baseOff} (zero-alloc). */
     public void writeBlock(ByteBuffer dst, int baseOff, CompiledBlock block, DrawContext dc) {
-        if (block == null || block.byteSize == 0) {
+        if (block == null || block.byteSize == 0 || baseOff < 0 || (long) baseOff + block.byteSize > dst.limit()) {
             return;
         }
         dst.put(baseOff, block.defaultTemplate, 0, block.byteSize);
@@ -1105,7 +1191,7 @@ public final class BloodstreamZipUniforms {
                     int cnt = Math.min(8, Math.max(1, block.elemCounts[i]));
                     int stride = block.strides[i] > 0 ? block.strides[i] : 64;
                     for (int k = 0; k < cnt; k++) {
-                        if (k * stride + 64 <= block.sizes[i]) {
+                        if ((long) k * stride + 64L <= block.sizes[i]) {
                             putMat4(dst, off + k * stride, textureMatrices[k]);
                         }
                     }
@@ -1239,7 +1325,10 @@ public final class BloodstreamZipUniforms {
                 case U_HEALTH -> putScalar(dst, off, tag, health);
                 case U_MAX_HEALTH -> putScalar(dst, off, tag, maxHealth);
                 case U_CURRENT_PLAYER_HEALTH -> putScalar(dst, off, tag, currentPlayerHealth);
-                case U_LIGHTNING_BOLT_POS -> putVec4(dst, off, 0.0f, 0.0f, 0.0f, 0.0f);
+                case U_LIGHTNING_BOLT_POS -> {
+                    if (tag == BszpBundle.TYPE_VEC4) putVec4(dst, off, 0.0f, 0.0f, 0.0f, 0.0f);
+                    else putVec3(dst, off, 0.0f, 0.0f, 0.0f);
+                }
                 case U_HUNGER -> putScalar(dst, off, tag, hunger);
                 case U_AIR -> putScalar(dst, off, tag, air);
                 case U_MAX_AIR -> putScalar(dst, off, tag, maxAir);
@@ -1384,42 +1473,52 @@ public final class BloodstreamZipUniforms {
             }
         }
 
-        // Topological sort (DFS, breaks cycles by reporting error and nulling cyclic node).
+        // Iterative topological sort (DFS, handles MAX_CUSTOM_UNIFORMS chains without recursion).
         byte[] state = new byte[n]; // 0=unvisited, 1=visiting, 2=done
         int[] order = new int[n];
-        int[] ordLen = { 0 };
-        for (int i = 0; i < n; i++) {
-            if (state[i] == 0) {
-                topoVisit(i, deps, state, order, ordLen, errs);
+        int ordLen = 0;
+        int[] stackNode = new int[n];
+        int[] stackEdge = new int[n];
+        for (int start = 0; start < n; start++) {
+            if (state[start] != 0) {
+                continue;
+            }
+            int top = 0;
+            stackNode[0] = start;
+            stackEdge[0] = 0;
+            state[start] = 1;
+            while (top >= 0) {
+                int u = stackNode[top];
+                List<Integer> ds = deps.get(u);
+                int ei = stackEdge[top];
+                if (ei >= ds.size()) {
+                    state[u] = 2;
+                    order[ordLen++] = u;
+                    top--;
+                    continue;
+                }
+                stackEdge[top] = ei + 1;
+                int v = ds.get(ei);
+                if (v == u || state[v] == 1) {
+                    if (customExprs[u] != null) {
+                        errs.add(customNames[u] + ": cyclic dependency on " + customNames[v]);
+                        customExprs[u] = null;
+                        parsed = Math.max(0, parsed - 1);
+                    }
+                } else if (state[v] == 0) {
+                    top++;
+                    stackNode[top] = v;
+                    stackEdge[top] = 0;
+                    state[v] = 1;
+                }
             }
         }
-        this.customEvalOrder = ordLen[0] == n ? order : Arrays.copyOf(order, ordLen[0]);
+        this.customEvalOrder = ordLen == n ? order : Arrays.copyOf(order, ordLen);
         this.smoothValues = new float[smoothCounter[0]];
         this.smoothInit = new boolean[smoothCounter[0]];
         this.customParsedCount = parsed;
         this.customLastEvalCount = 0;
         this.customCompileErrors = List.copyOf(errs);
-    }
-
-    private void topoVisit(int u, List<List<Integer>> deps, byte[] state, int[] order, int[] ordLen, List<String> errs) {
-        state[u] = 1;
-        List<Integer> ds = deps.get(u);
-        for (int i = 0; i < ds.size(); i++) {
-            int v = ds.get(i);
-            if (v == u || state[v] == 1) {
-                if (customExprs[u] != null) {
-                    errs.add(customNames[u] + ": cyclic dependency on " + customNames[v]);
-                    customExprs[u] = null;
-                    customParsedCount = Math.max(0, customParsedCount - 1);
-                }
-                continue;
-            }
-            if (state[v] == 0) {
-                topoVisit(v, deps, state, order, ordLen, errs);
-            }
-        }
-        state[u] = 2;
-        order[ordLen[0]++] = u;
     }
 
     // AST opcodes.
@@ -1470,6 +1569,7 @@ public final class BloodstreamZipUniforms {
         final int b;
         final float fval;
         final ExprNode[] args;
+        final int height;
 
         ExprNode(int op, int a, int b, float fval, ExprNode[] args) {
             this.op = op;
@@ -1477,6 +1577,12 @@ public final class BloodstreamZipUniforms {
             this.b = b;
             this.fval = fval;
             this.args = args;
+            int maxChild = 0;
+            for (int i = 0; i < args.length; i++) {
+                int ch = args[i].height;
+                if (ch > maxChild) maxChild = ch;
+            }
+            this.height = 1 + maxChild;
         }
     }
 
@@ -2028,6 +2134,7 @@ public final class BloodstreamZipUniforms {
         private final List<Integer> deps;
         private int pos;
         private int depth;
+        private int nodeCount;
 
         Parser(String s, Map<String, Integer> customs, int[] smoothCounter, List<Integer> deps) {
             this.s = s;
@@ -2050,6 +2157,17 @@ public final class BloodstreamZipUniforms {
             if (++depth > MAX_EXPR_DEPTH) {
                 throw new IllegalArgumentException("expression nesting exceeds " + MAX_EXPR_DEPTH);
             }
+        }
+
+        private ExprNode mk(int op, int a, int b, float fval, ExprNode[] args) {
+            if (++nodeCount > MAX_EXPR_NODES) {
+                throw new IllegalArgumentException("expression node count exceeds " + MAX_EXPR_NODES);
+            }
+            ExprNode node = new ExprNode(op, a, b, fval, args);
+            if (node.height > MAX_EXPR_DEPTH) {
+                throw new IllegalArgumentException("expression AST height exceeds " + MAX_EXPR_DEPTH);
+            }
+            return node;
         }
 
         private void skipWs() {
@@ -2082,7 +2200,7 @@ public final class BloodstreamZipUniforms {
                     ExprNode t = parseTernary();
                     if (!matchChar(':')) throw new IllegalArgumentException("expected ':' in ternary");
                     ExprNode f = parseTernary();
-                    return new ExprNode(OP_IF, 0, 0, 0, new ExprNode[] { c, t, f });
+                    return mk(OP_IF, 0, 0, 0, new ExprNode[] { c, t, f });
                 }
                 return c;
             } finally {
@@ -2093,7 +2211,7 @@ public final class BloodstreamZipUniforms {
         private ExprNode parseOr() {
             ExprNode l = parseAnd();
             while (match("||")) {
-                l = new ExprNode(OP_OR, 0, 0, 0, new ExprNode[] { l, parseAnd() });
+                l = mk(OP_OR, 0, 0, 0, new ExprNode[] { l, parseAnd() });
             }
             return l;
         }
@@ -2101,7 +2219,7 @@ public final class BloodstreamZipUniforms {
         private ExprNode parseAnd() {
             ExprNode l = parseEq();
             while (match("&&")) {
-                l = new ExprNode(OP_AND, 0, 0, 0, new ExprNode[] { l, parseEq() });
+                l = mk(OP_AND, 0, 0, 0, new ExprNode[] { l, parseEq() });
             }
             return l;
         }
@@ -2109,8 +2227,8 @@ public final class BloodstreamZipUniforms {
         private ExprNode parseEq() {
             ExprNode l = parseRel();
             while (true) {
-                if (match("==")) l = new ExprNode(OP_EQ, 0, 0, 0, new ExprNode[] { l, parseRel() });
-                else if (match("!=")) l = new ExprNode(OP_NE, 0, 0, 0, new ExprNode[] { l, parseRel() });
+                if (match("==")) l = mk(OP_EQ, 0, 0, 0, new ExprNode[] { l, parseRel() });
+                else if (match("!=")) l = mk(OP_NE, 0, 0, 0, new ExprNode[] { l, parseRel() });
                 else return l;
             }
         }
@@ -2118,10 +2236,10 @@ public final class BloodstreamZipUniforms {
         private ExprNode parseRel() {
             ExprNode l = parseAdd();
             while (true) {
-                if (match("<=")) l = new ExprNode(OP_LE, 0, 0, 0, new ExprNode[] { l, parseAdd() });
-                else if (match(">=")) l = new ExprNode(OP_GE, 0, 0, 0, new ExprNode[] { l, parseAdd() });
-                else if (matchChar('<')) l = new ExprNode(OP_LT, 0, 0, 0, new ExprNode[] { l, parseAdd() });
-                else if (matchChar('>')) l = new ExprNode(OP_GT, 0, 0, 0, new ExprNode[] { l, parseAdd() });
+                if (match("<=")) l = mk(OP_LE, 0, 0, 0, new ExprNode[] { l, parseAdd() });
+                else if (match(">=")) l = mk(OP_GE, 0, 0, 0, new ExprNode[] { l, parseAdd() });
+                else if (matchChar('<')) l = mk(OP_LT, 0, 0, 0, new ExprNode[] { l, parseAdd() });
+                else if (matchChar('>')) l = mk(OP_GT, 0, 0, 0, new ExprNode[] { l, parseAdd() });
                 else return l;
             }
         }
@@ -2129,8 +2247,8 @@ public final class BloodstreamZipUniforms {
         private ExprNode parseAdd() {
             ExprNode l = parseMul();
             while (true) {
-                if (matchChar('+')) l = new ExprNode(OP_ADD, 0, 0, 0, new ExprNode[] { l, parseMul() });
-                else if (matchChar('-')) l = new ExprNode(OP_SUB, 0, 0, 0, new ExprNode[] { l, parseMul() });
+                if (matchChar('+')) l = mk(OP_ADD, 0, 0, 0, new ExprNode[] { l, parseMul() });
+                else if (matchChar('-')) l = mk(OP_SUB, 0, 0, 0, new ExprNode[] { l, parseMul() });
                 else return l;
             }
         }
@@ -2138,9 +2256,9 @@ public final class BloodstreamZipUniforms {
         private ExprNode parseMul() {
             ExprNode l = parseUnary();
             while (true) {
-                if (matchChar('*')) l = new ExprNode(OP_MUL, 0, 0, 0, new ExprNode[] { l, parseUnary() });
-                else if (matchChar('/')) l = new ExprNode(OP_DIV, 0, 0, 0, new ExprNode[] { l, parseUnary() });
-                else if (matchChar('%')) l = new ExprNode(OP_MOD, 0, 0, 0, new ExprNode[] { l, parseUnary() });
+                if (matchChar('*')) l = mk(OP_MUL, 0, 0, 0, new ExprNode[] { l, parseUnary() });
+                else if (matchChar('/')) l = mk(OP_DIV, 0, 0, 0, new ExprNode[] { l, parseUnary() });
+                else if (matchChar('%')) l = mk(OP_MOD, 0, 0, 0, new ExprNode[] { l, parseUnary() });
                 else return l;
             }
         }
@@ -2149,8 +2267,8 @@ public final class BloodstreamZipUniforms {
             enter();
             try {
                 if (matchChar('+')) return parseUnary();
-                if (matchChar('-')) return new ExprNode(OP_NEG, 0, 0, 0, new ExprNode[] { parseUnary() });
-                if (matchChar('!')) return new ExprNode(OP_NOT, 0, 0, 0, new ExprNode[] { parseUnary() });
+                if (matchChar('-')) return mk(OP_NEG, 0, 0, 0, new ExprNode[] { parseUnary() });
+                if (matchChar('!')) return mk(OP_NOT, 0, 0, 0, new ExprNode[] { parseUnary() });
                 return parsePostfix();
             } finally {
                 depth--;
@@ -2178,7 +2296,7 @@ public final class BloodstreamZipUniforms {
                     };
                     mask |= c << (i * 2);
                 }
-                n = new ExprNode(OP_SWIZZLE, sw.length(), mask, 0, new ExprNode[] { n });
+                n = mk(OP_SWIZZLE, sw.length(), mask, 0, new ExprNode[] { n });
             }
             return n;
         }
@@ -2205,9 +2323,9 @@ public final class BloodstreamZipUniforms {
                 if (matchChar('(')) {
                     return parseCall(id);
                 }
-                if ("pi".equals(id)) return new ExprNode(OP_CONST, 0, 0, (float) Math.PI, NO_ARGS);
-                if ("true".equals(id)) return new ExprNode(OP_CONST, 0, 0, 1.0f, NO_ARGS);
-                if ("false".equals(id)) return new ExprNode(OP_CONST, 0, 0, 0.0f, NO_ARGS);
+                if ("pi".equals(id)) return mk(OP_CONST, 0, 0, (float) Math.PI, NO_ARGS);
+                if ("true".equals(id)) return mk(OP_CONST, 0, 0, 1.0f, NO_ARGS);
+                if ("false".equals(id)) return mk(OP_CONST, 0, 0, 0.0f, NO_ARGS);
 
                 int mid = matrixId(id);
                 if (mid >= 0) {
@@ -2217,19 +2335,19 @@ public final class BloodstreamZipUniforms {
                     int col = readDigit03(id);
                     if (matchChar('.')) {
                         int row = readDigit03(id);
-                        return new ExprNode(OP_MAT_ELEM, mid, col | (row << 2), 0, NO_ARGS);
+                        return mk(OP_MAT_ELEM, mid, col | (row << 2), 0, NO_ARGS);
                     }
-                    return new ExprNode(OP_MAT_COL, mid, col, 0, NO_ARGS);
+                    return mk(OP_MAT_COL, mid, col, 0, NO_ARGS);
                 }
 
                 Integer ci = customs.get(id);
                 if (ci != null) {
                     if (!deps.contains(ci)) deps.add(ci);
-                    return new ExprNode(OP_CUSTOM, ci, 0, 0, NO_ARGS);
+                    return mk(OP_CUSTOM, ci, 0, 0, NO_ARGS);
                 }
                 int bid = resolveBuiltinId(id);
                 if (bid != U_UNKNOWN) {
-                    return new ExprNode(OP_BUILTIN, bid, 0, 0, NO_ARGS);
+                    return mk(OP_BUILTIN, bid, 0, 0, NO_ARGS);
                 }
                 throw new IllegalArgumentException("unknown identifier '" + id + "'");
             }
@@ -2256,7 +2374,7 @@ public final class BloodstreamZipUniforms {
                 while (pos < len && isHex(s.charAt(pos))) pos++;
                 if (pos == hs) throw new IllegalArgumentException("empty hex literal");
                 long v = Long.parseUnsignedLong(s.substring(hs, pos), 16);
-                return new ExprNode(OP_CONST, 0, 0, (float) v, NO_ARGS);
+                return mk(OP_CONST, 0, 0, (float) v, NO_ARGS);
             }
             while (pos < len && s.charAt(pos) >= '0' && s.charAt(pos) <= '9') pos++;
             if (pos < len && s.charAt(pos) == '.') {
@@ -2276,7 +2394,7 @@ public final class BloodstreamZipUniforms {
             if (!Float.isFinite(v)) {
                 throw new IllegalArgumentException("non-finite literal: " + num);
             }
-            return new ExprNode(OP_CONST, 0, 0, v, NO_ARGS);
+            return mk(OP_CONST, 0, 0, v, NO_ARGS);
         }
 
         private ExprNode parseCall(String name) {
@@ -2293,19 +2411,19 @@ public final class BloodstreamZipUniforms {
             return switch (name) {
                 case "if" -> {
                     if (n < 3 || (n & 1) == 0) throw arity(name, n);
-                    yield new ExprNode(OP_IF, 0, 0, 0, as);
+                    yield mk(OP_IF, 0, 0, 0, as);
                 }
-                case "vec2" -> { if (n < 1 || n > 2) throw arity(name, n); yield new ExprNode(OP_VEC, 2, 0, 0, as); }
-                case "vec3" -> { if (n < 1 || n > 3) throw arity(name, n); yield new ExprNode(OP_VEC, 3, 0, 0, as); }
-                case "vec4" -> { if (n < 1 || n > 4) throw arity(name, n); yield new ExprNode(OP_VEC, 4, 0, 0, as); }
+                case "vec2" -> { if (n < 1 || n > 2) throw arity(name, n); yield mk(OP_VEC, 2, 0, 0, as); }
+                case "vec3" -> { if (n < 1 || n > 3) throw arity(name, n); yield mk(OP_VEC, 3, 0, 0, as); }
+                case "vec4" -> { if (n < 1 || n > 4) throw arity(name, n); yield mk(OP_VEC, 4, 0, 0, as); }
                 case "smooth" -> {
                     if (n < 2 || n > 4) throw arity(name, n);
-                    yield new ExprNode(OP_SMOOTH, smoothCounter[0]++, 0, 0, as);
+                    yield mk(OP_SMOOTH, smoothCounter[0]++, 0, 0, as);
                 }
-                case "in" -> { if (n < 2) throw arity(name, n); yield new ExprNode(OP_IN, 0, 0, 0, as); }
-                case "between" -> { if (n != 3) throw arity(name, n); yield new ExprNode(OP_BETWEEN, 0, 0, 0, as); }
-                case "equals" -> { if (n != 3) throw arity(name, n); yield new ExprNode(OP_EQUALS, 0, 0, 0, as); }
-                case "random" -> { if (n > 1) throw arity(name, n); yield new ExprNode(OP_RANDOM, 0, 0, 0, as); }
+                case "in" -> { if (n < 2) throw arity(name, n); yield mk(OP_IN, 0, 0, 0, as); }
+                case "between" -> { if (n != 3) throw arity(name, n); yield mk(OP_BETWEEN, 0, 0, 0, as); }
+                case "equals" -> { if (n != 3) throw arity(name, n); yield mk(OP_EQUALS, 0, 0, 0, as); }
+                case "random" -> { if (n > 1) throw arity(name, n); yield mk(OP_RANDOM, 0, 0, 0, as); }
                 case "clamp" -> fn(FN_CLAMP, name, as, 3, 3);
                 case "min" -> fn(FN_MIN, name, as, 2, 64);
                 case "max" -> fn(FN_MAX, name, as, 2, 64);
@@ -2352,9 +2470,9 @@ public final class BloodstreamZipUniforms {
             };
         }
 
-        private static ExprNode fn(int code, String name, ExprNode[] as, int min, int max) {
+        private ExprNode fn(int code, String name, ExprNode[] as, int min, int max) {
             if (as.length < min || as.length > max) throw arity(name, as.length);
-            return new ExprNode(OP_FUNC, code, 0, 0, as);
+            return mk(OP_FUNC, code, 0, 0, as);
         }
 
         private static IllegalArgumentException arity(String name, int got) {

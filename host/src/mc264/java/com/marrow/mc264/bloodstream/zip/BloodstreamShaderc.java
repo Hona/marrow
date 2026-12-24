@@ -11,6 +11,7 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -297,7 +298,7 @@ public final class BloodstreamShaderc {
     }
 
     private static final Pattern VS_IN_DECL_PATTERN = Pattern.compile(
-        "^[ \\t]*layout[ \\t]*\\([ \\t]*location[ \\t]*=[ \\t]*(\\d+)[ \\t]*\\)[ \\t]+in[ \\t]+"
+        "^[ \\t]*layout[ \\t]*\\([ \\t]*location[ \\t]*=[ \\t]*(\\d+)[ \\t]*\\)[ \\t]*in[ \\t]+"
             + "(?:(?:lowp|mediump|highp)[ \\t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)[ \\t]*;",
         Pattern.MULTILINE);
 
@@ -441,15 +442,16 @@ public final class BloodstreamShaderc {
         if (ctx == 0L) {
             throw new ShaderCompileException(label + ": spvContextCreate returned NULL");
         }
-        ByteBuffer nativeBuf = MemoryUtil.memAlloc(spv.length);
+        ByteBuffer nativeBuf = null;
         try {
+            nativeBuf = MemoryUtil.memAlloc(spv.length);
             nativeBuf.order(ByteOrder.LITTLE_ENDIAN).put(spv).flip();
             String err = validateNative(ctx, nativeBuf.asIntBuffer());
             if (err != null) {
                 throw new ShaderCompileException(label + ": SPIR-V validation failed: " + err);
             }
         } finally {
-            MemoryUtil.memFree(nativeBuf);
+            if (nativeBuf != null) MemoryUtil.memFree(nativeBuf);
             SPV.spvContextDestroy(ctx);
         }
     }
@@ -481,6 +483,7 @@ public final class BloodstreamShaderc {
         long optionsCompact = 0L;
         long spvCtx = 0L;
         ByteBuffer entryBuf = null;
+        ShaderJob current = null;
         try {
             compiler = Shaderc.shaderc_compiler_initialize();
             options = createOptions(env, false);
@@ -498,6 +501,7 @@ public final class BloodstreamShaderc {
                     break;
                 }
                 ShaderJob job = jobs.get(idx);
+                current = job;
                 long useOpts = options;
                 if (job.compactQuad) {
                     if (optionsCompact == 0L) {
@@ -510,7 +514,21 @@ public final class BloodstreamShaderc {
                     useOpts = optionsCompact;
                 }
                 compileOne(compiler, useOpts, spvCtx, entryBuf, job, cacheDir);
+                current = null;
             }
+        } catch (VirtualMachineError err) {
+            String msg = err.getClass().getSimpleName() + ": " + err.getMessage();
+            if (current != null && current.spv == null && current.error == null) {
+                current.error = msg;
+            }
+            failRemaining(jobs, cursor, msg);
+            throw err;
+        } catch (RuntimeException | Error ex) {
+            String msg = ex.getClass().getSimpleName() + ": " + ex.getMessage();
+            if (current != null && current.spv == null && current.error == null) {
+                current.error = msg;
+            }
+            failRemaining(jobs, cursor, msg);
         } finally {
             if (entryBuf != null) MemoryUtil.memFree(entryBuf);
             if (spvCtx != 0L) SPV.spvContextDestroy(spvCtx);
@@ -608,7 +626,10 @@ public final class BloodstreamShaderc {
             if (cacheDir != null) {
                 writeCacheAtomic(cacheDir, job.key, spv);
             }
-        } catch (RuntimeException ex) {
+        } catch (VirtualMachineError err) {
+            job.error = err.getClass().getSimpleName() + ": " + err.getMessage();
+            throw err;
+        } catch (RuntimeException | Error ex) {
             job.error = ex.getClass().getSimpleName() + ": " + ex.getMessage();
         } finally {
             if (result != 0L) Shaderc.shaderc_result_release(result);
@@ -678,7 +699,7 @@ public final class BloodstreamShaderc {
 
     private static byte[] readCache(Path cacheDir, String hexKey) {
         Path p = cachePath(cacheDir, hexKey);
-        try (FileChannel ch = FileChannel.open(p, StandardOpenOption.READ)) {
+        try (FileChannel ch = FileChannel.open(p, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
             long sz = ch.size();
             if (sz < MIN_SPIRV_BYTES || sz > MAX_SPIRV_BYTES || (sz & 3L) != 0L) {
                 return null;
