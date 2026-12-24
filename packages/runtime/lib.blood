@@ -2337,33 +2337,6 @@ priv fn rt_resolve_gbuffer_stage_program(rt: gpu.ShaderPassRuntime, stage: str) 
     gpu.pr_resolve_stage_program(rt, norm)
 }
 
-priv fn rt_bind_gbuffer_stage_name(
-    rt: gpu.ShaderPassRuntime,
-    stage: str,
-) -> bool needs { gl_api.GlDispatch } {
-    if !rt.ready || !rt.gbuffers_enabled || !rt.gbuffer_ready || stage.len() == 0u64 {
-        return false
-    }
-    let norm: str = rt_normalize_gbuffer_stage_name(stage)
-    if norm == "none" {
-        return false
-    }
-    gpu.ShaderPassRuntime.bind_stage_pass(rt, norm)
-}
-
-priv fn rt_bind_gbuffer_stage_id(
-    rt: gpu.ShaderPassRuntime,
-    stage_id: u32,
-) -> bool needs { gl_api.GlDispatch } {
-    if stage_id == RT_STAGE_ID_NONE {
-        return false
-    }
-    match rt_stage_name_for_bridge_id(stage_id) {
-        .Some(name) => rt_bind_gbuffer_stage_name(rt, name),
-        .None => false,
-    }
-}
-
 priv fn rt_bloodstream_gbuffer_active(core: RuntimeCore) -> bool needs { sys.SysC, RtC } {
     gpu.bs_pass_rt_active(core.shader_host)
         && core.shader_host.pass_rt.gbuffers_enabled
@@ -2855,84 +2828,6 @@ priv fn rt_merge_host_iris_over_msfu(mut mf: gpu.StdUniformFrame, host: gpu.Iris
     if !std.f32.is_finite(mf.view_height) || mf.view_height <= 0.0f32 {
         mf.view_height = host.view_height
     }
-}
-
-priv fn rt_sync_bloodstream_geometry_frame(
-    mut sh: gpu.ShaderHostState,
-    frame_bytes: [u8],
-) needs { gl_api.GlDispatch } {
-    gpu.pack_ubo(mut sh, frame_bytes)
-    let iris: gpu.IrisUniformBlock = gpu.build_iris_uniforms_from_frame(
-        frame_bytes,
-        sh.pass_rt.view_w,
-        sh.pass_rt.view_h,
-    )
-    if gpu.bs_has_pending_msfu(sh) {
-        let pending: [u8; 992] = gpu.bs_pending_msfu_bytes(sh)
-        if gpu.parse_msfu_uniforms(pending) is .Some(mf_pair) {
-            let mf = mf_pair.0
-            if rt_msfu_has_identity_camera(mf) && rt_iris_has_valid_perspective(iris) {
-                let merged_f: gpu.StdUniformFrame = move mf
-                let had_zero_cam: bool = rt_v3_is_zero(merged_f.camera_position)
-                let had_zero_prev_cam: bool = rt_v3_is_zero(merged_f.previous_camera_position)
-                rt_merge_host_iris_over_msfu(mut merged_f, iris)
-                let merged_raw: [u8; 992] = pending
-                if gpu.pack_std_uniform_frame_std140(
-                    merged_f,
-                    mut merged_raw[gpu.MSFU_OFF_STD_UBO..gpu.MSFU_OFF_EXT_BASE],
-                ) {
-                    if had_zero_cam && !rt_v3_is_zero(iris.camera_position) {
-                        wire.put_f64_le(mut merged_raw, gpu.MSFU_OFF_EXT_CAMERA_POS_F64, iris.camera_position.x.to_f64())
-                        wire.put_f64_le(mut merged_raw, gpu.MSFU_OFF_EXT_CAMERA_POS_F64 + 8u64, iris.camera_position.y.to_f64())
-                        wire.put_f64_le(mut merged_raw, gpu.MSFU_OFF_EXT_CAMERA_POS_F64 + 16u64, iris.camera_position.z.to_f64())
-                    }
-                    if had_zero_prev_cam && !rt_v3_is_zero(iris.previous_camera_position) {
-                        wire.put_f64_le(mut merged_raw, gpu.MSFU_OFF_EXT_PREV_CAMERA_POS_F64, iris.previous_camera_position.x.to_f64())
-                        wire.put_f64_le(mut merged_raw, gpu.MSFU_OFF_EXT_PREV_CAMERA_POS_F64 + 8u64, iris.previous_camera_position.y.to_f64())
-                        wire.put_f64_le(mut merged_raw, gpu.MSFU_OFF_EXT_PREV_CAMERA_POS_F64 + 16u64, iris.previous_camera_position.z.to_f64())
-                    }
-                    if gpu.pr_apply_msfu_bytes_gpu(mut sh.pass_rt, merged_raw) {
-                        return
-                    }
-                }
-            } else if gpu.pr_apply_msfu_bytes_gpu(mut sh.pass_rt, pending) {
-                return
-            }
-        }
-    }
-    let std_frame: gpu.StdUniformFrame = gpu.StdUniformFrame.from_iris(iris)
-    let id: math.M4 = math.m4_identity()
-    let tex_mats: [math.M4; 8] = [
-        id,
-        gpu.pr_vanilla_lightmap_texture_matrix(),
-        id,
-        id,
-        id,
-        id,
-        id,
-        id,
-    ]
-    let _: u32 = gpu.pr_upload_geometry_frame_uniforms(mut sh.pass_rt, std_frame, tex_mats)
-}
-
-priv fn rt_snapshot_gbuffer_depthtex1(
-    rt: gpu.ShaderPassRuntime,
-) -> bool needs { gl_api.GlDispatch, RtC } {
-    if rt_get_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED)
-        || !rt.ready
-        || !rt.gbuffers_enabled
-        || !rt.gbuffer_ready
-        || rt.pool.depth_fbo[1u64] == 0u32
-    {
-        return false
-    }
-    gl_api.GlDispatch.save_state()
-    let copied: bool = gpu.ShaderPassRuntime.copy_depthtex1(rt)
-    gl_api.GlDispatch.restore_state()
-    if copied {
-        rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, true)
-    }
-    copied
 }
 
 priv const RT_SHADER_STATE_FLAG_OLD_LIGHTING_DISABLED: u8 = 0x10u8
@@ -3463,11 +3358,7 @@ priv fn apply_pack_and_knobs(
 ) {
     if pack_idx >= 0i32 {
         let pidx: u32 = pack_idx.to_u32()
-        if core.gl_ready {
-            gpu.select_pack(mut core.shader_host, mut core.gpu, pidx, true, instant)
-        } else {
-            gpu.select_pack_logical(mut core.shader_host, pidx, true, instant)
-        }
+        gpu.select_pack_logical(mut core.shader_host, pidx, true, instant)
         core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
     }
     let i: u64 = 0u64
@@ -3836,36 +3727,6 @@ priv fn parse_bool_cfg(val: str) -> Option<bool> {
     }
 }
 
-priv fn init_beam_renderer_preserving(move prev: gpu.BeamRenderer) -> gpu.BeamRenderer needs { gl_api.GlDispatch } {
-    let saved_count: u32 = prev.builder.segment_count
-    let saved_builder: gpu.WireframeBuilder = move prev.builder
-    let br: gpu.BeamRenderer = gpu.BeamRenderer.init()
-    if saved_count > 0u32 {
-        br.builder = move saved_builder
-    }
-    br
-}
-
-priv fn init_mesh_renderer_preserving(move prev: gpu.MeshRenderer) -> gpu.MeshRenderer needs { gl_api.GlDispatch } {
-    let saved_count: u32 = prev.batch.count
-    let saved_batch: gpu.InstanceBatch = move prev.batch
-    let mr: gpu.MeshRenderer = gpu.MeshRenderer.init()
-    if saved_count > 0u32 {
-        mr.batch = move saved_batch
-    }
-    mr
-}
-
-priv fn init_particle_renderer_preserving(move prev: gpu.ParticleRenderer) -> gpu.ParticleRenderer needs { gl_api.GlDispatch } {
-    let cols: u32 = prev.atlas_cols
-    let rows: u32 = prev.atlas_rows
-    let pr: gpu.ParticleRenderer = gpu.ParticleRenderer.init()
-    if cols > 1u32 || rows > 1u32 {
-        gpu.ParticleRenderer.set_atlas_grid(mut pr, cols, rows)
-    }
-    pr
-}
-
 /// Copies per-mod `last_us` timings and `traps` counts from `core.agent` into
 /// `bridge.mods` for all active entries without allocating or cloning `mod_ids`.
 @budget(max_heap_allocs: 0)
@@ -4051,71 +3912,18 @@ priv fn flush_bridge_outputs(
     out_flags
 }
 
-priv fn maybe_init_gl(mut core: RuntimeCore, final_attempt: bool) needs { gl_api.GlDispatch, sys.SysC, RtC } {
-    if core.gl_attempted || core.gl_ready {
-        return
-    }
+priv fn maybe_init_gl(mut core: RuntimeCore, _final_attempt: bool) needs { sys.SysC, RtC } {
     if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
         return
     }
-    // Minecraft 26.4.1 renders through Renderpearl (MRHI); never activate legacy raw GL dispatch.
-    if core.mc_version == wire.MC_26_4_1
-        || wire.get_u32_le(core.frame.bytes, wire.HF_MC_VERSION_ID) == wire.MC_26_4_1
-    {
-        let uh264: u64 = ui_handle()
-        if core.mc_font_ascii_rgba.len() > 0u64 && uh264 != 0u64 {
-            let ctx_chk: ui.UiContext = std.hot.box_take<ui.UiContext>(uh264)
-            let need_reload: bool = !ctx_chk.mc_font_loaded
-            std.hot.box_put<ui.UiContext>(uh264, move ctx_chk)
-            if need_reload {
-                apply_pending_mc_fonts(core)
-            }
+    let uh: u64 = ui_handle()
+    if core.mc_font_ascii_rgba.len() > 0u64 && uh != 0u64 {
+        let ctx_chk: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let need_reload: bool = !ctx_chk.mc_font_loaded
+        std.hot.box_put<ui.UiContext>(uh, move ctx_chk)
+        if need_reload {
+            apply_pending_mc_fonts(core)
         }
-        return
-    }
-    // Allow core.gl_loader == 0 so gpu.init_gpu delegates to msys_gl_init's platform
-    // current-context lookup (e.g. wglGetCurrentContext / wglGetProcAddress on 1.7.10).
-    let cache_dir: str = if core.game_dir.len() > 0u64 {
-        path_join(core.game_dir, ".marrow/shader-cache")
-    } else {
-        ""
-    }
-    core.gpu = gpu.init_gpu(core.gl_loader, cache_dir)
-    core.gl_ready = core.gpu.ready
-    if core.gl_ready {
-        core.gl_attempted = true
-        let uh: u64 = ui_handle()
-        if core.mc_font_ascii_rgba.len() > 0u64 && uh != 0u64 {
-            let ctx_chk: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            let need_reload: bool = !ctx_chk.mc_font_loaded
-            std.hot.box_put<ui.UiContext>(uh, move ctx_chk)
-            if need_reload {
-                apply_pending_mc_fonts(core)
-            }
-        }
-        let prev_add: gpu.BeamRenderer = std.mem.replace<gpu.BeamRenderer>(mut core.beams, gpu.BeamRenderer.new())
-        core.beams = init_beam_renderer_preserving(move prev_add)
-        if !core.beams.ready {
-            agent.record_log(mut core.agent, 2u8, "runtime", "BeamRenderer.init (additive) failed", core.beams.last_error.clone())
-        }
-        let prev_alpha: gpu.BeamRenderer = std.mem.replace<gpu.BeamRenderer>(mut core.beams_alpha, gpu.BeamRenderer.new())
-        core.beams_alpha = init_beam_renderer_preserving(move prev_alpha)
-        if !core.beams_alpha.ready {
-            agent.record_log(mut core.agent, 2u8, "runtime", "BeamRenderer.init (alpha) failed", core.beams_alpha.last_error.clone())
-        }
-        let prev_meshes: gpu.MeshRenderer = std.mem.replace<gpu.MeshRenderer>(mut core.meshes, gpu.MeshRenderer.new())
-        core.meshes = init_mesh_renderer_preserving(move prev_meshes)
-        if !core.meshes.ready {
-            agent.record_log(mut core.agent, 2u8, "runtime", "MeshRenderer.init failed", core.meshes.last_error.clone())
-        }
-        let prev_particles: gpu.ParticleRenderer = std.mem.replace<gpu.ParticleRenderer>(mut core.particles, gpu.ParticleRenderer.new())
-        core.particles = init_particle_renderer_preserving(move prev_particles)
-        if !core.particles.ready {
-            agent.record_log(mut core.agent, 2u8, "runtime", "ParticleRenderer.init failed", core.particles.last_error.clone())
-        }
-    } else if final_attempt {
-        core.gl_attempted = true
-        agent.record_log(mut core.agent, 2u8, "runtime", "gpu.init_gpu failed", core.gpu.last_error.clone())
     }
 }
 
@@ -6658,7 +6466,7 @@ priv fn poll_control_inner(
     mut core: RuntimeCore,
     frame_addr: u64,
     force_default_fbo: bool,
-) -> i32 needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs, RtC } {
+) -> i32 needs { sys.SysC, std.sys.Clock, std.sys.Fs, RtC } {
     if !core.initialized {
         return 0i32
     }
@@ -7022,7 +6830,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
 }
 
 /// Shuts down the runtime cleanly without ever calling Win32 `FreeLibrary`.
-pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
+pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     if RtC.mrt_try_enter() == 0i32 {
         return
     }
@@ -7044,7 +6852,6 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     if core.agent.ready {
         let _ev_seq: u64 = agent.push_event(mut core.agent, "process_exit", "{\"reason\":\"shutdown\"}")
     }
-    sys.SysC.msys_gl_set_host_shadow_addr(0u64)
     agent.stop_server(mut core.agent)
     if core.shader_host.dirty_config {
         save_bcfg(core.game_dir, mut core.shader_host)
@@ -7061,22 +6868,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     }
     mvid_release_pbo_ring(mut core)
     let clear_shader_frame: bool = rt_gl_aux_was_shader_frame_published()
-    if core.gl_ready {
-        let destroy_out: gpu.ShaderHostSyncOut = gpu.sh_destroy_and_reset_lighting(mut core.shader_host)
-        let bh_bs: u64 = bridge_handle()
-        if bh_bs != 0u64 {
-            let b_bs: HostBridge = std.hot.box_take<HostBridge>(bh_bs)
-            rt_apply_shader_host_sync_out(mut core, mut b_bs, destroy_out)
-            std.hot.box_put<HostBridge>(bh_bs, move b_bs)
-        }
-        rt_gl_aux_destroy_gpu()
-        gpu.BeamRenderer.destroy(mut core.beams)
-        gpu.BeamRenderer.destroy(mut core.beams_alpha)
-        gpu.MeshRenderer.destroy(mut core.meshes)
-        gpu.ParticleRenderer.destroy(mut core.particles)
-        gpu.destroy_gpu(mut core.gpu)
-        sys.SysC.msys_gl_shutdown()
-    } else {
+    {
         gpu.bs_clear_lighting_flags(mut core.shader_host)
         let bh_bs: u64 = bridge_handle()
         if bh_bs != 0u64 {
@@ -7213,7 +7005,6 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
 /// Dispatches a single lifecycle or frame hook bit against built-in and dynamic mods.
 pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
     sys.SysC,
-    gl_api.GlDispatch,
     RtC,
     std.sys.Fs,
     std.sys.Clock,
@@ -7225,7 +7016,6 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
 
 priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     sys.SysC,
-    gl_api.GlDispatch,
     RtC,
     std.sys.Fs,
     std.sys.Clock,
@@ -7351,14 +7141,6 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     }
                 }
             }
-            if hook_bit == wire.HOOK_CLIENT_TICK && core.gl_ready {
-                if rt_gl_aux_terrain_flush_if_live(mut unloaded_terrain) && unloaded_terrain {
-                    rt_set_bridge_terrain_host_pass_active(
-                        bridge_handle(),
-                        terrain_hook_on && rt_gl_aux_terrain_pipe_active(core.gl_ready),
-                    )
-                }
-            }
         }
     }
 
@@ -7374,32 +7156,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         core.frame_begin_ns = t_start
         core.agent.draw_calls = 0u32
         maybe_init_gl(mut core, false)
-        if terrain_hook_on {
-            let allow_tp_fb: bool = core.gl_ready && rt_gl_aux_has_pending_mmdl2()
-            let fb_cam_x: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
-            let fb_cam_y: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
-            let fb_cam_z: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
-            let t_reb0: u64 = std.sys.Clock.now()
-            let tp_fb_active: bool = rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
-                core.gl_ready,
-                allow_tp_fb,
-                fb_cam_x,
-                fb_cam_y,
-                fb_cam_z,
-                RT_TERRAIN_REBUILD_BUDGET,
-                true,
-                wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX),
-                true,
-            )
-            let t_reb1: u64 = std.sys.Clock.now()
-            if t_reb1 > t_reb0 {
-                fb_rebuild_ns = t_reb1 - t_reb0
-            }
-            rt_set_runtime_flag(RT_FLAG_TERRAIN_STEPPED, true)
-            rt_set_bridge_terrain_host_pass_active(bh, tp_fb_active)
-        } else {
-            rt_set_bridge_terrain_host_pass_active(bh, false)
-        }
+        rt_set_bridge_terrain_host_pass_active(bh, false)
         let dt_frame: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
         if std.f32.is_finite(dt_frame) && dt_frame > 0.0f32 && dt_frame < 5.0f32 {
             let ms: f32 = math.clamp_f32(dt_frame * 1000.0f32, 0.01f32, 5000.0f32)
@@ -7473,12 +7230,6 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     rt_mirror_register_joined_player(mut core, joined_eid, frame_player)
                 }
                 if sev.kind == wire.EV_CHUNK_UNLOAD {
-                    let _tp_act: Option<bool> = rt_gl_aux_terrain_on_chunk_unload(
-                        false,
-                        ev_ctx.dim,
-                        ev_ctx.cx,
-                        ev_ctx.cz,
-                    )
                 }
                 if core.agent.ready
                     && block_ev_pushed < RT_MAX_BLOCK_EVENTS_PER_TICK
@@ -7539,515 +7290,48 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         sync_bridge_from_core(mut core, false, false, frame_addr)
         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
-        if !core.gl_ready {
-            let m_fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
-            let m_fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
-            rt_flush_mrhi_vfx(bh, m_fbw, m_fbh)
-        }
-        rt_gl_aux_drain_bridge_3d(bh, core.gl_ready)
+        let m_fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
+        let m_fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
+        rt_flush_mrhi_vfx(bh, m_fbw, m_fbh)
         out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
-        let has_beams: bool = gpu.BeamRenderer.count(core.beams) > 0u32
-            || gpu.BeamRenderer.count(core.beams_alpha) > 0u32
-        let has_meshes: bool = gpu.MeshRenderer.count(core.meshes) > 0u32
-        let has_particles: bool = queued_particle_count(core) > 0u32
-        let has_core_3d: bool = has_beams || has_meshes || has_particles
-        let has_batch3d: bool = rt_gl_aux_batch3d_has_queued()
-        if core.gl_ready && (has_core_3d || has_batch3d) {
-            let fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
-            let fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
-            let mfbo: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_FBO_ID)
-            let mcol: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_COLOR_TEX)
-            let mdep: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_DEPTH_TEX)
-            let drbo: bool = wire.get_u32_le(core.frame.bytes, wire.HF_DEPTH_IS_RBO) != 0u32
-            let atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
-            let lightmap_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_LIGHTMAP_TEX_ID)
-            gl_api.GlDispatch.save_state()
-            if has_core_3d && mfbo == 0u32 && mcol != 0u32 && fbw > 0i32 && fbh > 0i32 {
-                gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
-            }
-            let draw_fbo: u32 = if mfbo == 0u32 && core.gpu.wrap_fbo != 0u32 { core.gpu.wrap_fbo } else { mfbo }
-            gpu.pack_ubo(mut core.shader_host, core.frame.bytes)
-            gpu.upload_blood_ubo(mut core.gpu, core.shader_host.ubo_buf, gpu.BLOOD_UBO_ALT_SLOT)
-            let bones_up: bool = drain_bridge_bones(bh, has_meshes || has_batch3d, core.meshes)
-            if has_meshes {
-                gpu.MeshRenderer.flush(
-                    mut core.meshes,
-                    core.gpu.ubo_buf,
-                    0u32,
-                    atlas_tex,
-                    0u32,
-                    lightmap_tex,
-                    draw_fbo,
-                    fbw,
-                    fbh,
-                )
-                agent.record_draw_calls(mut core.agent, 1u32)
-            }
-            if has_beams {
-                let ba_n: u32 = gpu.BeamRenderer.count(core.beams_alpha)
-                let b_n: u32 = gpu.BeamRenderer.count(core.beams)
-                gpu.BeamRenderer.flush(mut core.beams_alpha, core.gpu.ubo_buf, draw_fbo, fbw, fbh, false)
-                gpu.BeamRenderer.flush(mut core.beams, core.gpu.ubo_buf, draw_fbo, fbw, fbh, true)
-                if ba_n > 0u32 { agent.record_draw_calls(mut core.agent, 1u32) }
-                if b_n > 0u32 { agent.record_draw_calls(mut core.agent, 1u32) }
-            }
-            if has_particles {
-                let cut_n: u32 = (core.particle_cutout.len() / gpu.PARTICLE_INSTANCE_BYTES).to_u32()
-                if cut_n > 0u32 {
-                    gpu.ParticleRenderer.flush_bucket(
-                        mut core.particles,
-                        core.particle_cutout.view_of(),
-                        cut_n,
-                        gpu.PARTICLE_BLEND_CUTOUT,
-                        core.gpu.ubo_buf,
-                        atlas_tex,
-                        draw_fbo,
-                        fbw,
-                        fbh,
-                    )
-                    agent.record_draw_calls(mut core.agent, 1u32)
-                }
-                let alp_n: u32 = (core.particle_alpha.len() / gpu.PARTICLE_INSTANCE_BYTES).to_u32()
-                if alp_n > 0u32 {
-                    gpu.ParticleRenderer.flush_bucket(
-                        mut core.particles,
-                        core.particle_alpha.view_of(),
-                        alp_n,
-                        gpu.PARTICLE_BLEND_ALPHA,
-                        core.gpu.ubo_buf,
-                        atlas_tex,
-                        draw_fbo,
-                        fbw,
-                        fbh,
-                    )
-                    agent.record_draw_calls(mut core.agent, 1u32)
-                }
-                let add_n: u32 = (core.particle_additive.len() / gpu.PARTICLE_INSTANCE_BYTES).to_u32()
-                if add_n > 0u32 {
-                    gpu.ParticleRenderer.flush_bucket(
-                        mut core.particles,
-                        core.particle_additive.view_of(),
-                        add_n,
-                        gpu.PARTICLE_BLEND_ADDITIVE,
-                        core.gpu.ubo_buf,
-                        atlas_tex,
-                        draw_fbo,
-                        fbw,
-                        fbh,
-                    )
-                    agent.record_draw_calls(mut core.agent, 1u32)
-                }
-                clear_particle_queues(mut core)
-            }
-            if has_batch3d {
-                let b3d_target: gpu.Batch3DTarget = gpu.Batch3DTarget {
-                    ubo_buf: core.gpu.ubo_buf,
-                    bone_ubo_buf: if bones_up { core.meshes.bone_ubo } else { 0u32 },
-                    atlas_tex: atlas_tex,
-                    mat_lut_tex: 0u32,
-                    lightmap_tex: lightmap_tex,
-                    main_fbo: if draw_fbo != 0u32 { draw_fbo } else { mfbo },
-                    main_color_tex: if draw_fbo != 0u32 { 0u32 } else { mcol },
-                    main_depth_tex: mdep,
-                    depth_is_rbo: drbo,
-                    width: fbw,
-                    height: fbh,
-                }
-                let b3d_stats: gpu.Batch3DStats = rt_gl_aux_flush_batch3d(b3d_target)
-                if b3d_stats.draw_calls > 0u32 {
-                    agent.record_draw_calls(mut core.agent, b3d_stats.draw_calls)
-                }
-            }
-            gl_api.GlDispatch.restore_state()
-        } else {
-            let _bones_drop: bool = drain_bridge_bones(bh, false, core.meshes)
-            if has_beams {
-                gpu.BeamRenderer.clear(mut core.beams)
-                gpu.BeamRenderer.clear(mut core.beams_alpha)
-            }
-            if has_meshes {
-                gpu.MeshRenderer.clear(mut core.meshes)
-            }
-            if has_particles {
-                clear_particle_queues(mut core)
-            }
-            if has_batch3d {
-                rt_gl_aux_clear_batch3d()
-            }
-            if !core.gl_ready {
-                core.particles.staging.clear()
-                let b_clr: HostBridge = std.hot.box_take<HostBridge>(bh)
-                b_clr.sim.mesh_draws.clear()
-                b_clr.sim.beam_draws.clear()
-                b_clr.sim.volumetric_beams.clear()
-                b_clr.sim.particle_draws.clear()
-                std.hot.box_put<HostBridge>(bh, move b_clr)
-            }
+        let _bones_drop: bool = drain_bridge_bones(bh)
+        if gpu.BeamRenderer.count(core.beams) > 0u32 || gpu.BeamRenderer.count(core.beams_alpha) > 0u32 {
+            gpu.BeamRenderer.clear(mut core.beams)
+            gpu.BeamRenderer.clear(mut core.beams_alpha)
         }
+        if gpu.MeshRenderer.count(core.meshes) > 0u32 {
+            gpu.MeshRenderer.clear(mut core.meshes)
+        }
+        if queued_particle_count(core) > 0u32 {
+            clear_particle_queues(mut core)
+        }
+        if rt_gl_aux_batch3d_has_queued() {
+            rt_gl_aux_clear_batch3d()
+        }
+        core.particles.staging.clear()
+        let b_clr: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b_clr.sim.mesh_draws.clear()
+        b_clr.sim.beam_draws.clear()
+        b_clr.sim.volumetric_beams.clear()
+        b_clr.sim.particle_draws.clear()
+        std.hot.box_put<HostBridge>(bh, move b_clr)
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
     } else if hook_bit == wire.HOOK_VESSEL_TERRAIN_DRAW {
-        let shader_active: bool = rt_shader_pack_active(core)
-        let shaded_gb_ready: bool = shader_active && rt_bloodstream_gbuffer_active(core)
-        if !terrain_hook_on || (shader_active && !shaded_gb_ready) {
-            dyn_dispatched = true
-            if bh != 0u64 {
-                let b_skip: HostBridge = std.hot.box_take<HostBridge>(bh)
-                b_skip.terrain_host_pass_active = false
-                b_skip.pending_terrain_host_pass_mask = 0u8
-                b_skip.out_flags = b_skip.out_flags & (~wire.OUT_CANCEL_EVENT)
-                if b_skip.pending_terrain_regions.len() > 0u64 {
-                    b_skip.pending_terrain_regions.clear()
-                }
-                std.hot.box_put<HostBridge>(bh, move b_skip)
+        // Legacy OpenGL VesselTerrainPipeline is retired on Minecraft 26.4.1 (Renderpearl).
+        dyn_dispatched = true
+        if bh != 0u64 {
+            let b_skip: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b_skip.terrain_host_pass_active = false
+            b_skip.pending_terrain_host_pass_mask = 0u8
+            b_skip.out_flags = b_skip.out_flags & (~wire.OUT_CANCEL_EVENT)
+            if b_skip.pending_terrain_regions.len() > 0u64 {
+                b_skip.pending_terrain_regions.clear()
             }
-        } else {
-            maybe_init_gl(mut core, false)
-            if shaded_gb_ready {
-                let lut_epoch: u32 = gpu.sh_block_map_epoch(core.shader_host)
-                rt_gl_aux_terrain_sync_entity_lut(lut_epoch, core.shader_host.block_entity_lut.view_of())
-            } else {
-                rt_gl_aux_terrain_clear_entity_lut()
-            }
-            let cam_x: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
-            let cam_y: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
-            let cam_z: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
-            let frame_idx_td: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
-            let tp_active: bool = if frame_idx_td > 0u64
-                && rt_get_runtime_flag(RT_FLAG_TERRAIN_STEPPED)
-                && !rt_gl_aux_has_pending_terrain_work()
-            {
-                rt_gl_aux_terrain_pipe_active(core.gl_ready)
-            } else {
-                let allow_tp_draw: bool = core.gl_ready && rt_gl_aux_has_pending_mmdl2()
-                rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
-                    core.gl_ready,
-                    allow_tp_draw,
-                    cam_x,
-                    cam_y,
-                    cam_z,
-                    RT_TERRAIN_REBUILD_BUDGET,
-                    false,
-                    frame_idx_td,
-                    true,
-                )
-            }
-            rt_set_bridge_terrain_host_pass_active(bh, tp_active)
-            let raw_req_mask: u32 = core.frame.bytes[wire.HF_TERRAIN_REQ_PASS_MASK].to_u32()
-            let is_shadow_req: bool = shaded_gb_ready && (raw_req_mask & 0x20u32) != 0u32
-            let host_req_mask: u32 = raw_req_mask & 0x1Fu32
-            let has_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
-            if has_dyn {
-                let ev_ctx: marrow.EventContext = marrow.event_context_empty()
-                ev_ctx.hook_id = 41u16
-                ev_ctx.flags = host_req_mask
-                ev_ctx.dim = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
-                if frame_idx_td == 0u64 || !rt_get_runtime_flag(RT_FLAG_TERRAIN_BRIDGE_SYNCED) {
-                    sync_bridge_from_core(mut core, false, false, frame_addr)
-                    if frame_idx_td > 0u64 {
-                        rt_set_runtime_flag(RT_FLAG_TERRAIN_BRIDGE_SYNCED, true)
-                    }
-                }
-                rt_set_bridge_current_event(ev_ctx)
-                out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
-                rt_set_bridge_current_event(marrow.event_context_empty())
-            }
-            dyn_dispatched = true
-            let b_tp: HostBridge = std.hot.box_take<HostBridge>(bh)
-            let req_mask: u32 = b_tp.pending_terrain_host_pass_mask.to_u32()
-            b_tp.pending_terrain_host_pass_mask = 0u8
-            b_tp.out_flags = b_tp.out_flags & (~wire.OUT_CANCEL_EVENT)
-            if b_tp.pending_terrain_regions.len() > 0u64 {
-                b_tp.pending_terrain_regions.clear()
-            }
-            std.hot.box_put<HostBridge>(bh, move b_tp)
-            let terrain_drew: bool = false
-            let any_tv20_bound: bool = false
-            let prev_frame_mask: u32 = 0u32
-            if req_mask != 0u32 && tp_active {
-                let atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
-                let lightmap_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_LIGHTMAP_TEX_ID)
-                let dim: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
-                let raw_mv: math.M4 = math.m4_read_le(core.frame.bytes, wire.HF_GBUFFER_MV)
-                let raw_proj: math.M4 = math.m4_read_le(core.frame.bytes, wire.HF_GBUFFER_PROJ)
-                let mv_ok: bool = rt_m4_is_finite(raw_mv) && !rt_is_zero_mat4(raw_mv)
-                let proj_ok: bool = rt_m4_is_finite(raw_proj) && !rt_is_zero_mat4(raw_proj)
-                let mv_mat: math.M4 = if mv_ok { raw_mv } else { math.m4_identity() }
-                let proj_mat: math.M4 = if proj_ok { raw_proj } else { math.m4_identity() }
-                if shaded_gb_ready {
-                    rt_poll_msfu_region(mut core.shader_host)
-                }
-                let frustum: math.Frustum = if is_shadow_req {
-                    rt_resolve_shadow_frustum(core.shader_host, core.frame.bytes, mv_mat, proj_mat)
-                } else if mv_ok && proj_ok {
-                    math.frustum_from_vp(math.m4_mul(proj_mat, mv_mat))
-                } else {
-                    gpu.frustum_open_all()
-                }
-                let fog_params: gpu.TerrainFogParams = rt_decode_terrain_fog_params(core.frame.bytes)
-                if shaded_gb_ready {
-                    prev_frame_mask = rt_gl_aux_terrain_prev_frame_mask()
-                    if is_shadow_req {
-                        if !rt_get_runtime_flag(RT_FLAG_SHADOW_SYNCED) {
-                            rt_sync_bloodstream_geometry_frame(mut core.shader_host, core.frame.bytes)
-                            rt_set_runtime_flag(RT_FLAG_SHADOW_SYNCED, true)
-                        }
-                    } else if !rt_get_runtime_flag(RT_FLAG_GBUFFER_BEGUN) && !rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) {
-                        rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, false)
-                        rt_sync_bloodstream_geometry_frame(mut core.shader_host, core.frame.bytes)
-                        if gpu.ShaderPassRuntime.begin_gbuffer_frame(mut core.shader_host.pass_rt) {
-                            rt_set_runtime_flag(RT_FLAG_GBUFFER_BEGUN, true)
-                        }
-                    }
-                    if !is_shadow_req && (req_mask & wire.TERRAIN_PASS_BIT_TRANSLUCENT) != 0u32 {
-                        let _def_ran: bool = gpu.bs_run_deferred_before_water(mut core.shader_host)
-                    }
-                    let drawn_mask: u32 = 0u32
-                    let total_draws: u32 = 0u32
-                    let pi_sh: u32 = 0u32
-                    while pi_sh < 4u32 {
-                        let wbit: u32 = if pi_sh == 0u32 { wire.TERRAIN_PASS_BIT_SOLID }
-                            else if pi_sh == 1u32 { wire.TERRAIN_PASS_BIT_CUTOUT_MIPPED }
-                            else if pi_sh == 2u32 { wire.TERRAIN_PASS_BIT_CUTOUT }
-                            else { wire.TERRAIN_PASS_BIT_TRANSLUCENT }
-                        if (req_mask & wbit) != 0u32 {
-                            let pass_e: gpu.TerrainRenderPass = if pi_sh == 0u32 { .Solid }
-                                else if pi_sh == 1u32 { .CutoutMipped }
-                                else if pi_sh == 2u32 { .Cutout }
-                                else { .Translucent }
-                            let st_name: str = if is_shadow_req {
-                                if pi_sh == 0u32 { "shadow_solid" }
-                                else if pi_sh == 3u32 { "shadow_water" }
-                                else { "shadow_cutout" }
-                            } else {
-                                if pi_sh == 0u32 { "gbuffers_terrain_solid" }
-                                else if pi_sh == 1u32 { "gbuffers_terrain_cutout_mip" }
-                                else if pi_sh == 2u32 { "gbuffers_terrain_cutout" }
-                                else { "gbuffers_water" }
-                            }
-                            let a_ref: f32 = if pi_sh == 1u32 { 0.5f32 } else if pi_sh == 2u32 { 0.1f32 } else { 0.0f32 }
-                            let rs_id: i32 = if pi_sh == 0u32 { 8i32 }
-                                else if pi_sh == 1u32 { 9i32 }
-                                else if pi_sh == 2u32 { 10i32 }
-                                else { 17i32 }
-                            gl_api.GlDispatch.save_state_minimal()
-                            let mut_res: (bool, i32, i32, bool, bool) = gpu.sh_bind_tv20_stage_pass(
-                                mut core.shader_host,
-                                st_name,
-                                a_ref,
-                                rs_id,
-                            )
-                            let bound: bool = mut_res.0
-                            let loc_rel: i32 = mut_res.1
-                            let loc_org: i32 = mut_res.2
-                            let use_pb: bool = mut_res.3
-                            let newly: bool = mut_res.4
-                            if newly {
-                                gl_api.GlDispatch.restore_state()
-                                rt_sync_bloodstream_geometry_frame(mut core.shader_host, core.frame.bytes)
-                                gl_api.GlDispatch.save_state_minimal()
-                                let r2: (bool, i32, i32, bool, bool) = gpu.sh_bind_tv20_stage_pass(
-                                    mut core.shader_host,
-                                    st_name,
-                                    a_ref,
-                                    rs_id,
-                                )
-                                bound = r2.0
-                                loc_rel = r2.1
-                                loc_org = r2.2
-                                use_pb = r2.3
-                            }
-                            if bound {
-                                any_tv20_bound = true
-                                let dc: u32 = rt_gl_aux_render_one_terrain_pass_shaded(
-                                    pass_e,
-                                    wbit,
-                                    !is_shadow_req,
-                                    dim,
-                                    cam_x,
-                                    cam_y,
-                                    cam_z,
-                                    frustum,
-                                    mv_mat,
-                                    proj_mat,
-                                    fog_params,
-                                    atlas_tex,
-                                    lightmap_tex,
-                                    loc_rel,
-                                    loc_org,
-                                    use_pb,
-                                )
-                                if dc > 0u32 {
-                                    drawn_mask = drawn_mask | wbit
-                                    total_draws = std.u32.saturating_add(total_draws, dc)
-                                }
-                            }
-                            gl_api.GlDispatch.restore_state()
-                        }
-                        pi_sh += 1u32
-                    }
-                    if total_draws > 0u32 {
-                        if is_shadow_req {
-                            gpu.ShaderPassRuntime.mark_shadow_bound(mut core.shader_host.pass_rt)
-                        } else {
-                            gpu.ShaderPassRuntime.mark_gbuffers_bound(mut core.shader_host.pass_rt)
-                            rt_set_runtime_flag(RT_FLAG_GEOM_DRAWN, true)
-                            if (drawn_mask & wire.TERRAIN_PASS_BIT_TRANSLUCENT) != 0u32 {
-                                rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, true)
-                            }
-                        }
-                        agent.record_draw_calls(mut core.agent, total_draws)
-                        terrain_drew = true
-                    }
-                    if !is_shadow_req && drawn_mask != 0u32 {
-                        write_terrain_draw_pass_mask(mut core, frame_addr, prev_frame_mask | drawn_mask)
-                    }
-                } else {
-                    let (drawn_mask, total_draws, prev_mask): (u32, u32, u32) = rt_gl_aux_render_terrain_passes(
-                        req_mask,
-                        dim,
-                        cam_x,
-                        cam_y,
-                        cam_z,
-                        frustum,
-                        mv_mat,
-                        proj_mat,
-                        fog_params,
-                        atlas_tex,
-                        lightmap_tex,
-                    )
-                    prev_frame_mask = prev_mask
-                    if drawn_mask != 0u32 {
-                        write_terrain_draw_pass_mask(mut core, frame_addr, prev_mask | drawn_mask)
-                    }
-                    if total_draws > 0u32 {
-                        agent.record_draw_calls(mut core.agent, total_draws)
-                        terrain_drew = true
-                    }
-                }
-            }
-            if has_dyn {
-                out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
-            }
-            let handled_pass_mask: u32 = wire.TERRAIN_PASS_BIT_SOLID
-                | wire.TERRAIN_PASS_BIT_CUTOUT
-                | wire.TERRAIN_PASS_BIT_CUTOUT_MIPPED
-                | wire.TERRAIN_PASS_BIT_TRANSLUCENT
-            let post_solid_empty_cancel: bool = !terrain_drew
-                && !is_shadow_req
-                && (!shaded_gb_ready || any_tv20_bound)
-                && tp_active
-                && (prev_frame_mask & wire.TERRAIN_PASS_BIT_SOLID) != 0u32
-                && req_mask != 0u32
-                && (req_mask & (~handled_pass_mask)) == 0u32
-                && (req_mask & wire.TERRAIN_PASS_BIT_SOLID) == 0u32
-            // Ignore mod-supplied OUT_CANCEL_EVENT here; cancel vanilla terrain only after real
-            // draws or on an empty handled non-Solid pass after Solid already drew this frame.
-            out_flags = out_flags & (~wire.OUT_CANCEL_EVENT)
-            if terrain_drew || post_solid_empty_cancel {
-                out_flags = out_flags | wire.OUT_CANCEL_EVENT
-            }
-        }
-    } else if hook_bit == wire.HOOK_WORLD_SHADOW {
-        if rt_bloodstream_gbuffer_active(core) {
-            if rt_resolve_gbuffer_stage_program(core.shader_host.pass_rt, "shadow") != 0u32 {
-                rt_sync_bloodstream_geometry_frame(mut core.shader_host, core.frame.bytes)
-                if rt_bind_gbuffer_stage_id(core.shader_host.pass_rt, RT_STAGE_ID_SHADOW) {
-                    gpu.ShaderPassRuntime.mark_shadow_bound(mut core.shader_host.pass_rt)
-                }
-            }
-        }
-    } else if hook_bit == wire.HOOK_WORLD_GBUFFER {
-        if rt_bloodstream_gbuffer_active(core) {
-            rt_poll_msfu_region(mut core.shader_host)
-            if !rt_get_runtime_flag(RT_FLAG_GBUFFER_BEGUN) && !rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) {
-                rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, false)
-                rt_sync_bloodstream_geometry_frame(mut core.shader_host, core.frame.bytes)
-                let begun: bool = gpu.ShaderPassRuntime.begin_gbuffer_frame(mut core.shader_host.pass_rt)
-                if begun {
-                    rt_set_runtime_flag(RT_FLAG_GBUFFER_BEGUN, true)
-                }
-            }
-        }
-    } else if hook_bit == wire.HOOK_WORLD_DEFERRED {
-        if rt_bloodstream_gbuffer_active(core) {
-            rt_poll_msfu_region(mut core.shader_host)
-            let _def_ran: bool = gpu.bs_run_deferred_before_water(mut core.shader_host)
-        }
-    } else if hook_bit == wire.HOOK_WORLD_TRANSLUCENT {
-        if rt_bloodstream_gbuffer_active(core) {
-            rt_poll_msfu_region(mut core.shader_host)
-            let _def_ran: bool = gpu.bs_run_deferred_before_water(mut core.shader_host)
-            if rt_resolve_gbuffer_stage_program(core.shader_host.pass_rt, "gbuffers_water") != 0u32 {
-                if (!rt_get_runtime_flag(RT_FLAG_GBUFFER_BEGUN) && !rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN))
-                    || gpu.bs_has_pending_msfu(core.shader_host)
-                {
-                    rt_sync_bloodstream_geometry_frame(mut core.shader_host, core.frame.bytes)
-                }
-                // bind_stage_pass calls ShaderPassRuntime.copy_depthtex1 once per frame on
-                // translucent water stages via its per-runtime stage gate, avoiding double blits.
-                if rt_bind_gbuffer_stage_id(core.shader_host.pass_rt, RT_STAGE_ID_GBUFFERS_WATER) {
-                    rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, true)
-                }
-            } else {
-                let _snap_ok: bool = rt_snapshot_gbuffer_depthtex1(core.shader_host.pass_rt)
-            }
+            std.hot.box_put<HostBridge>(bh, move b_skip)
         }
     } else if hook_bit == wire.HOOK_WORLD_POST {
         maybe_init_gl(mut core, false)
-        if core.gl_ready && rt_shader_host_active(core) && bloodstream_world_post_active(core.shader_host) {
-            if core.shader_host_gbuf_dirty && core.shader_host.pass_rt.ready {
-                core.shader_host_gbuf_dirty = false
-                if core.shader_host.pass_rt.gbuffers_enabled {
-                    let _: bool = gpu.pr_ensure_gbuffer_targets(mut core.shader_host.pass_rt)
-                }
-            }
-            let fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
-            let fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
-            let mfbo: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_FBO_ID)
-            let mcol: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_COLOR_TEX)
-            let mdep: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_DEPTH_TEX)
-            let drbo: bool = wire.get_u32_le(core.frame.bytes, wire.HF_DEPTH_IS_RBO) != 0u32
-            if bloodstream_needs_targets(core.shader_host) && fbw > 0i32 && fbh > 0i32 {
-                gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
-            }
-            if rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) {
-                gpu.ShaderPassRuntime.mark_gbuffers_bound(mut core.shader_host.pass_rt)
-            }
-            let native_tier_a_active: bool = core.shader_host.active_zip_pack.is_none()
-                && core.shader_host.pending_zip_pack_id.is_empty()
-                && !core.shader_host.pass_rt.ready
-                && (core.shader_host.active_pack != 0u32 || core.shader_host.transition.active)
-            if native_tier_a_active && fbw > 0i32 && fbh > 0i32 {
-                let _sh_dc: u32 = rt_gl_aux_render_native_shadow_map(mut core.gpu, core.frame.bytes)
-            } else {
-                core.gpu.native_shadow_valid = false
-            }
-            rt_poll_msfu_region(mut core.shader_host)
-            // sh_run_world_post_fs stages pending MSFU bytes (from shader.msfu_region or hex) into pass_rt.
-            let gpu_ns: u64 = gpu.sh_run_world_post_fs(
-                mut core.shader_host,
-                mut core.gpu,
-                core.frame.bytes,
-                mfbo,
-                mcol,
-                mdep,
-            )
-            if rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) && !core.shader_host.pass_rt.ready {
-                // Drop any carried skip-seed flag when the outgoing pack tore down with no replacement.
-                gpu.ShaderPassRuntime.destroy(mut core.shader_host.pass_rt)
-            }
-            rt_flush_shader_host_logs(mut core)
-            core.agent.last_gpu_ns = gpu_ns
-            if gpu_ns > 0u64 {
-                let gus: u64 = gpu_ns / 1000u64
-                diag.RingStats.record(
-                    mut core.agent.profiler.gpu_us,
-                    if gus > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { gus.to_u32() },
-                )
-            }
-        } else {
-            core.agent.last_gpu_ns = 0u64
-        }
+        core.agent.last_gpu_ns = 0u64
         rt_reset_gbuffer_frame_flags()
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
     } else if hook_bit == wire.HOOK_HUD_2D {
@@ -8101,15 +7385,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             sync_bridge_mod_timings(core, mut b_tm)
             std.hot.box_put<HostBridge>(bh, move b_tm)
             dyn_dispatched = true
-            let need_video: bool = video.RecordSession.is_active(core.agent.rec) || core.mvid.active
-            if core.gl_ready {
-                if need_video {
-                    gl_api.GlDispatch.save_state()
-                    gl_api.GlDispatch.bind_fbo(0u32, fbw, fbh)
-                    mvid_capture_gl_frame(mut core, fbw, fbh)
-                    gl_api.GlDispatch.restore_state()
-                }
-            } else if core.mvid.active && core.agent.rec.state != video.RecordState.Recording {
+            if core.mvid.active && core.agent.rec.state != video.RecordState.Recording {
                 mvid_finalize(mut core)
             }
         } else {
@@ -8166,66 +7442,28 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 out_flags = (out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
             }
 
-            if core.gl_ready {
-                let ctx_end: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-                let need_font_warn: bool = !hud_hidden && !ctx_end.mc_font_loaded
-                let need_icons: bool = if hud_hidden { false } else { rt_gl_aux_prepare_icon_work(core, mut ctx_end) }
-                let need_ui_gl: bool = if hud_hidden {
-                    ctx_end.gpu_ready && ui.has_pending_draws(ctx_end)
-                } else {
-                    ui.has_pending_gpu_work(ctx_end)
-                }
-                let need_video: bool = video.RecordSession.is_active(core.agent.rec) || core.mvid.active
-                let has_inst_48: bool = ctx_end.gpu_ready && ctx_end.inst_count_48 > 0u32
-                let ui_drew: bool = false
-                // Skip save_state/bind_fbo/restore_state completely on empty HUD frames
-                // (inst_count_48 == 0 and no icon bake, capture, or pending UI GPU work).
-                if has_inst_48 || need_icons || need_ui_gl || need_video {
-                    gl_api.GlDispatch.save_state()
-                    if need_icons {
-                        let _baked_icons: u32 = rt_gl_aux_drain_icons(core, mut ctx_end)
-                    }
-                    if (ctx_end.gpu_ready && ui.has_pending_draws(ctx_end)) || need_video {
-                        gl_api.GlDispatch.bind_fbo(0u32, fbw, fbh)
-                    }
-                    if ui.has_pending_draws(ctx_end) {
-                        ui.assemble_layers_48(mut ctx_end)
-                        ctx_end.inst_count = ctx_end.inst_count_48
-                    }
-                    ctx_end.last_uploaded_bytes_48 = 0u64
-                    ui_drew = ctx_end.gpu_ready && ctx_end.inst_count > 0u32
-                    std.hot.box_put<ui.UiContext>(uh, move ctx_end)
-                    if need_video {
-                        mvid_capture_gl_frame(mut core, fbw, fbh)
-                    }
-                    gl_api.GlDispatch.restore_state()
-                } else {
-                    if ui.has_pending_draws(ctx_end) {
-                        ui.assemble_layers_48(mut ctx_end)
-                        ctx_end.inst_count = ctx_end.inst_count_48
-                    }
-                    ctx_end.last_uploaded_bytes_48 = 0u64
-                    std.hot.box_put<ui.UiContext>(uh, move ctx_end)
-                }
-                if need_font_warn && rt_gl_aux_take_mc_font_warn() {
-                    agent.record_log(
-                        mut core.agent,
-                        2u8,
-                        "runtime",
-                        "MC_FONT_NOT_LOADED: real Minecraft ascii.png has not been uploaded by host",
-                        "",
-                    )
-                }
-                if ui_drew {
-                    agent.record_draw_calls(mut core.agent, 1u32)
-                }
+            let need_font_warn: bool = if !hud_hidden && uh != 0u64 {
+                let ctx_fw: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+                let missing: bool = !ctx_fw.mc_font_loaded
+                std.hot.box_put<ui.UiContext>(uh, move ctx_fw)
+                missing
             } else {
-                if rt_flush_mrhi_ui(bh, uh, fbw, fbh) {
-                    agent.record_draw_calls(mut core.agent, 1u32)
-                }
-                if core.mvid.active && core.agent.rec.state != video.RecordState.Recording {
-                    mvid_finalize(mut core)
-                }
+                false
+            }
+            if rt_flush_mrhi_ui(bh, uh, fbw, fbh) {
+                agent.record_draw_calls(mut core.agent, 1u32)
+            }
+            if need_font_warn && rt_gl_aux_take_mc_font_warn() {
+                agent.record_log(
+                    mut core.agent,
+                    2u8,
+                    "runtime",
+                    "MC_FONT_NOT_LOADED: real Minecraft ascii.png has not been uploaded by host",
+                    "",
+                )
+            }
+            if core.mvid.active && core.agent.rec.state != video.RecordState.Recording {
+                mvid_finalize(mut core)
             }
         }
         if vmouse_active {
@@ -8284,12 +7522,6 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 rt_mirror_register_joined_player(mut core, player_actor_eid, frame_player)
             }
             if want_kind == wire.EV_CHUNK_UNLOAD {
-                let _tp_act: Option<bool> = rt_gl_aux_terrain_on_chunk_unload(
-                    false,
-                    ev_ctx.dim,
-                    ev_ctx.cx,
-                    ev_ctx.cz,
-                )
             }
             if core.agent.ready && (want_kind == wire.EV_BLOCK_PLACE || want_kind == wire.EV_BLOCK_BREAK) {
                 rt_push_block_update_event(mut core.agent, want_kind == wire.EV_BLOCK_PLACE, ev_ctx)
@@ -8344,16 +7576,6 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             rt_set_bridge_current_event(marrow.event_context_empty())
         }
         dyn_dispatched = true
-    } else if hook_bit == wire.HOOK_RESIZE {
-        let fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
-        let fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
-        if core.gl_ready && fbw > 0i32 && fbh > 0i32 {
-            let mfbo: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_FBO_ID)
-            let mcol: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_COLOR_TEX)
-            let mdep: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_DEPTH_TEX)
-            let drbo: bool = wire.get_u32_le(core.frame.bytes, wire.HF_DEPTH_IS_RBO) != 0u32
-            gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
-        }
     } else if hook_bit == wire.HOOK_WORLD_LOAD {
         agent.reset_frame_spikes(mut core.agent)
         let aux_h: u64 = RtC.mrt_slot_get(SLOT_RUNTIME_FLAGS)
@@ -8367,10 +7589,6 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         // Leave the chunk ingest ring tail intact here: HOOK_WORLD_LOAD fires when loadLevel
         // returns, after spawn chunks may already be queued; HostCoreRuntime discards stale
         // prior-world records before loadLevel starts.
-        let _tp_act: Option<bool> = rt_gl_aux_terrain_on_world_unload(
-            false,
-            wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID),
-        )
         rt_set_bridge_terrain_host_pass_active(bh, false)
         if rt_has_world_save_target(core) {
             commit_bridge_live_world(mut core)
@@ -8475,7 +7693,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
 }
 
 /// Handles framebuffer resize notifications from the host.
-pub fn rt_on_resize(frame_addr: u64, w: i32, h: i32) needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Clock } {
+pub fn rt_on_resize(frame_addr: u64, w: i32, h: i32) needs { sys.SysC, RtC, std.sys.Clock } {
     if RtC.mrt_try_enter() == 0i32 {
         return
     }
@@ -8497,20 +7715,13 @@ pub fn rt_on_resize(frame_addr: u64, w: i32, h: i32) needs { sys.SysC, gl_api.Gl
         raw_write_u32(frame_addr + wire.HF_FB_HEIGHT, sh.to_u32())
         sys.SysC.msys_mem_copy(frame_addr, mut core.frame.bytes)
         rt_gl_aux_invalidate_hud_fbo()
-        if core.gl_ready && sw > 0i32 && sh > 0i32 {
-            let mfbo: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_FBO_ID)
-            let mcol: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_COLOR_TEX)
-            let mdep: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_DEPTH_TEX)
-            let drbo: bool = wire.get_u32_le(core.frame.bytes, wire.HF_DEPTH_IS_RBO) != 0u32
-            gpu.ensure_targets(mut core.gpu, w, h, mfbo, mcol, mdep, drbo)
-        }
         let _of: u32 = dispatch_dynamic_mods(mut core, frame_addr, wire.HOOK_RESIZE)
         write_active_masks(frame_addr, core.active_hooks_mask, core.active_caps_mask)
     }
 }
 
 /// Polls the non-blocking loopback `marrow/agent` HTTP server once.
-pub fn rt_poll_control(frame_addr: u64) -> i32 needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Clock, std.sys.Fs } {
+pub fn rt_poll_control(frame_addr: u64) -> i32 needs { sys.SysC, RtC, std.sys.Clock, std.sys.Fs } {
     if RtC.mrt_try_enter() == 0i32 {
         return RT_ERR_REENTRANT
     }
@@ -9160,16 +8371,14 @@ priv fn apply_config_inner(
         }
     } else if key == CFG_GL_HOST_SHADOW_ADDR {
         if val.len() == 0u64 || val == "0" {
-            sys.SysC.msys_gl_set_host_shadow_addr(0u64)
             return 0i32
         }
-        let .Some((addr, slen)) = rt_parse_ring_desc(val) else {
+        let .Some((_addr, slen)) = rt_parse_ring_desc(val) else {
             return -2i32
         }
         if slen < 192u64 {
             return -2i32
         }
-        sys.SysC.msys_gl_set_host_shadow_addr(addr)
         return 0i32
     } else if key == CFG_SHADER_MSFU_REGION {
         if val.len() == 0u64 || val == "0" {
@@ -9557,9 +8766,7 @@ pub fn c_shutdown() {
         RtC,
         std.sys.SystemFs,
     } {
-        provide { LiveGlDispatch } {
-            rt_shutdown()
-        }
+        rt_shutdown()
     }
 }
 
@@ -9572,9 +8779,7 @@ pub fn c_dispatch(frame_addr: u64, hook_bit: u64) -> u32 {
         std.sys.SystemFs,
         std.sys.Clock.Live,
     } {
-        provide { LiveGlDispatch } {
-            rt_dispatch(frame_addr, hook_bit)
-        }
+        rt_dispatch(frame_addr, hook_bit)
     }
 }
 
@@ -9586,9 +8791,7 @@ pub fn c_on_resize(frame_addr: u64, w: i32, h: i32) {
         RtC,
         std.sys.Clock.Live,
     } {
-        provide { LiveGlDispatch } {
-            rt_on_resize(frame_addr, w, h)
-        }
+        rt_on_resize(frame_addr, w, h)
     }
 }
 
@@ -9601,9 +8804,7 @@ pub fn c_poll_control(frame_addr: u64) -> i32 {
         std.sys.Clock.Live,
         std.sys.SystemFs,
     } {
-        provide { LiveGlDispatch } {
-            rt_poll_control(frame_addr)
-        }
+        rt_poll_control(frame_addr)
     }
 }
 

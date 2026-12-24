@@ -4702,11 +4702,7 @@ priv fn svc_dispatch_gpu(
             } catch {
                 std.NotFound { .. } => false,
             }
-            if ok && b.gl_ready {
-                if b.gpu_gl_textures.remove(tex_id) is .Some(gl_tex) && gl_tex != 0u32 {
-                    sys.SysC.msys_gl_delete_tex2d(gl_tex)
-                }
-            } else if ok {
+            if ok {
                 let _dropped: Option<u32> = b.gpu_gl_textures.remove(tex_id)
             }
             if ok && b.sim.custom_tex_ids.contains(tex_id) {

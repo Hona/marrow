@@ -587,14 +587,7 @@ priv layer RuntimeGpu(h: u64): RtGpu needs { sys.SysC } {
         }
         let id: u32 = b.sim.next_tex_id
         b.sim.next_tex_id += 1u32
-        let gl_tex: u32 = if b.gl_ready {
-            let (ifmt, fmt, ty): (u32, u32, u32) = rt_tex_gl_formats(format)
-            let filter: i32 = if (flags & marrow.TEX_FLAG_LINEAR) != 0u32 { GL_LINEAR } else { GL_NEAREST }
-            let wrap: i32 = if (flags & marrow.TEX_FLAG_REPEAT) != 0u32 { GL_REPEAT } else { GL_CLAMP_TO_EDGE }
-            sys.SysC.msys_gl_create_tex2d(width.to_i32(), height.to_i32(), ifmt, fmt, ty, filter, wrap)
-        } else {
-            0u32
-        }
+        let gl_tex: u32 = 0u32
         b.sim.textures.push(marrow.SimTexture {
             id
             width
@@ -646,12 +639,6 @@ priv layer RuntimeGpu(h: u64): RtGpu needs { sys.SysC } {
             row += 1u64
         }
         b.sim.textures[idx].uploads += 1u32
-        if b.gl_ready {
-            if b.gpu_gl_textures.lookup(tex_id) is .Some(gl_tex) && gl_tex != 0u32 {
-                let (_ifmt, fmt, ty): (u32, u32, u32) = rt_tex_gl_formats(fmt_id)
-                sys.SysC.msys_gl_upload_tex2d(gl_tex, tw.to_i32(), th.to_i32(), fmt, ty, b.sim.textures[idx].pixels.view_of())
-            }
-        }
         true
     }
     fn mesh_register(asset_hash: u64) -> u32 {

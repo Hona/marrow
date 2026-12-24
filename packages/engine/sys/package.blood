@@ -6,7 +6,6 @@ Package {
         symbols: ["msys_*"]
         common: Link {
             c_sources: [
-                "c/gl_dispatch.c",
                 "c/dynload.c",
                 "c/mmap_file.c",
                 "c/ipc_win_posix.c",
@@ -15,15 +14,14 @@ Package {
         }
         windows: Link {
             c_flags: ["-std=c11", "-O2", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
-            libs: ["opengl32", "kernel32", "ws2_32"]
+            libs: ["kernel32", "ws2_32"]
         }
         macos: Link {
             c_flags: ["-std=c11", "-O2"]
-            frameworks: ["OpenGL"]
         }
         linux: Link {
             c_flags: ["-std=c11", "-O2", "-D_GNU_SOURCE"]
-            libs: ["GL", "dl", "pthread", "m"]
+            libs: ["dl", "pthread", "m"]
         }
     }
 }

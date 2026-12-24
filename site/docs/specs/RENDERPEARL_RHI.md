@@ -1,6 +1,6 @@
 # Renderpearl RHI Contract (Minecraft 26.4.1, Vulkan and Native Metal)
 
-Status: **Contract landed (`packages/engine/rhi`); native Vulkan/Metal host bindings pending M1.3 and M3.4.**
+Status: **Live on Minecraft `26.4.1` (Vulkan on Windows/Linux, native Metal 3 on macOS, `MRHI` v1 3D/VFX/UI and `GET /screenshot`). Native OpenGL (`gl_dispatch.c`, OS GL linking, and `gl_api` in `agent`, `ui`, and `runtime`) is retired; pure-Blood `gl_api` and `packages/engine/gpu` remain frozen pending `MarrowMC/bloodstream` migration.**
 Target: Minecraft Java Edition `26.4.1` (official `client.jar` SHA-1 `c51ee711a01fe08367403248f57ab6be85b372ac`, `42,629,497` bytes, JDK 25 `java-runtime-epsilon`).
 
 ## Verified 26.4.1 Platform Facts
@@ -84,5 +84,5 @@ To avoid one FFM upcall per draw into Java `Renderpearl`, `CmdWriter` records a 
 1. **After M1.3 (`com.marrow.mc264`):** Wire a live `RenderpearlGpuDispatch` layer backed by `RenderSystem.getDevice()` for Vulkan (Windows/Linux) and add `FrontendGpuSurface.present()` timing to `BenchProbeAgent.java`.
 2. **macOS native Metal backend (done):** `MetalBackend` (`host/src/mc264/java/com/marrow/mc264/metal/`) and `packages/engine/sys/c/metal_dispatch.{h,m}` run unmodified Minecraft `26.4.1` on Apple M4 with `0` `MTL_DEBUG_LAYER=1` errors, `0..8` MRT, depth-only passes, `depthBias`, front/back `StencilTest`, `TRIANGLE_FAN` expansion, fence-gated 4 MiB transient slabs, and `HostCoreAgent` wiring (no silent fallback).
 3. **World-render bridge & `CMD_MRHI_SUBMIT` (done):** `RenderpearlWorldBridge` exposes reserved `MRHI` handles `1` (`MAIN_COLOR`), `2` (`MAIN_DEPTH`), `3` (`FRAME_UBO`, 128 B `std140`), `4` (`SAMPLER_NEAREST`), and `5` (`SAMPLER_LINEAR`), with user handles starting at `16`. Blood submits inline `MRHI` v1 streams over the client command ring via `CMD_MRHI_SUBMIT` (opcode `38`, `16..=CMD_MAX_PAYLOAD_BYTES`, zero raw pointers), drained and replayed on the same frame in `Mc264Adapter.onWorldPost()`.
-4. **With M3.4 (in progress):** Migrate `packages/engine/ui` and `packages/engine/gpu` off `gl_api` onto `rhi.GpuDispatch` / `MRHI` v1, and retire `gl_api` and `gl_dispatch.c`.
+4. **OpenGL retirement (core done, `gpu`/`bloodstream` remaining):** `packages/agent/agent`, `packages/engine/ui` (now zero-FFI pure Blood), and `packages/runtime` no longer depend on `gl_api`. `packages/engine/sys/c/gl_dispatch.c`, `mrt_gl_*`, and OS OpenGL linking (`opengl32`, `OpenGL.framework`, `libGL`, `libgl-dev`) are deleted. Pure-Blood `packages/engine/gl_api` and `packages/engine/gpu` remain frozen until `MarrowMC/bloodstream` migrates its shaderpack runner to `Renderpearl` / SPIR-V (and `MarrowMC/laserio` keeps pure-CPU `gpu` beam/mesh layout helpers).
 5. **Benchmarks (recorded):** Initial 3-trial pinned-camera `26.4.1` receipts live in `tests/bench/receipts/mc264_blade_1080p.json` and `tests/bench/receipts/mc264_air_720p.json`.

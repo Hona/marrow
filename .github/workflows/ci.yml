@@ -508,17 +508,6 @@ jobs:
           path: ${{ matrix.toolchain_dir }}
           key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood-cfg.outputs.cache_key }}
 
-      - name: Install Linux OpenGL link library
-        if: steps.blood-cfg.outputs.available == 'true' && runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ ! -e /usr/lib/x86_64-linux-gnu/libGL.so ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends libgl-dev
-          fi
-          clang --version
-
       - name: Download Blood toolchain
         if: steps.blood-cfg.outputs.available == 'true' && steps.blood-cache.outputs.cache-hit != 'true'
         shell: pwsh

@@ -825,59 +825,17 @@ pub fn drain_bridge_beams(mut core: RuntimeCore) needs { RtC } {
 /// and uploads the packed `mat3x4` bone palette into `meshes.bone_ubo` when `upload` is `true`.
 /// Returns `true` when at least one bone matrix was uploaded, or `false` when the queue was
 /// empty, discarded, or `meshes` is not ready.
-pub fn drain_bridge_bones(
-    bh: u64,
-    upload: bool,
-    meshes: gpu.MeshRenderer,
-) -> bool needs { gl_api.GlDispatch, RtC } {
+pub fn drain_bridge_bones(bh: u64) -> bool {
     if bh == 0u64 {
         return false
     }
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    if b.sim.bone_uploads.len() == 0u64 {
-        std.hot.box_put<HostBridge>(bh, move b)
-        return false
+    let had: bool = b.sim.bone_uploads.len() > 0u64
+    if had {
+        b.sim.bone_uploads.clear()
     }
-    let uploads: Vec<marrow.BoneUpload> = std.mem.replace<Vec<marrow.BoneUpload>>(
-        mut b.sim.bone_uploads,
-        Vec.new<marrow.BoneUpload>(),
-    )
     std.hot.box_put<HostBridge>(bh, move b)
-    if !upload || !meshes.ready || meshes.bone_ubo == 0u32 {
-        return false
-    }
-    let palette: Vec<u8> = Vec.filled<u8>(gpu.BONE_PALETTE_BYTES, 0u8)
-    let max_end: u64 = 0u64
-    let ui: u64 = 0u64
-    while ui < uploads.len() {
-        let first: u64 = uploads[ui].first_bone.to_u64()
-        let n_bones: u64 = uploads[ui].mats_3x4.len() / 12u64
-        let bi: u64 = 0u64
-        while bi < n_bones {
-            let dst_bone: u64 = first + bi
-            if dst_bone >= gpu.BONE_PALETTE_MAX_BONES {
-                break
-            }
-            let base: u64 = dst_bone * gpu.BONE_MAT_BYTES
-            let src_base: u64 = bi * 12u64
-            let fi: u64 = 0u64
-            while fi < 12u64 {
-                wire.put_f32_le(mut palette.view_of_mut(), base + fi * 4u64, uploads[ui].mats_3x4[src_base + fi])
-                fi += 1u64
-            }
-            let end_off: u64 = base + gpu.BONE_MAT_BYTES
-            if end_off > max_end {
-                max_end = end_off
-            }
-            bi += 1u64
-        }
-        ui += 1u64
-    }
-    if max_end == 0u64 {
-        return false
-    }
-    gpu.MeshRenderer.upload_bones(meshes, palette.view_of()[0u64..max_end])
-    true
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -928,22 +886,13 @@ priv service MvidPboRing {
     fn poll(handle: u64, fbo: u32, x: i32, y: i32, w: i32, h: i32, mut out: [u8]) -> i32
 }
 
-priv layer LiveMvidPboRing: MvidPboRing needs { sys.SysC } {
-    fn create() -> u64 {
-        sys.SysC.msys_gl_pbo_ring_create()
-    }
-    fn destroy(handle: u64) {
-        sys.SysC.msys_gl_pbo_ring_destroy(handle)
-    }
-    fn reset(handle: u64) {
-        sys.SysC.msys_gl_pbo_ring_reset(handle)
-    }
-    fn enqueue(handle: u64, fbo: u32, x: i32, y: i32, w: i32, h: i32) -> i32 {
-        sys.SysC.msys_gl_pbo_ring_enqueue(handle, fbo, x, y, w, h)
-    }
-    fn poll(handle: u64, fbo: u32, x: i32, y: i32, w: i32, h: i32, mut out: [u8]) -> i32 {
-        sys.SysC.msys_gl_pbo_ring_poll(handle, fbo, x, y, w, h, mut out)
-    }
+// Legacy OpenGL PBO readback is retired on Minecraft 26.4.1; fail closed until Renderpearl MVID readback lands.
+priv layer LiveMvidPboRing: MvidPboRing {
+    fn create() -> u64 { 0u64 }
+    fn destroy(_handle: u64) {}
+    fn reset(_handle: u64) {}
+    fn enqueue(_handle: u64, _fbo: u32, _x: i32, _y: i32, _w: i32, _h: i32) -> i32 { -1i32 }
+    fn poll(_handle: u64, _fbo: u32, _x: i32, _y: i32, _w: i32, _h: i32, mut _out: [u8]) -> i32 { -1i32 }
 }
 
 priv fn mvid_destroy_pbo_ring(mut core: RuntimeCore) needs { MvidPboRing } {
@@ -2665,7 +2614,7 @@ pub fn dispatch_agent_http(
     mut ctx: ui.UiContext,
     client_id: i32,
     raw_req: [u8],
-) -> Option<Vec<u8>> needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+) -> Option<Vec<u8>> needs { sys.SysC, std.sys.Clock, std.sys.Fs } {
     let dropped: u64 = total_dropped_commands(core)
     match agent.dispatch_http_request(mut core.agent, mut core.frame, mut ctx, mut core.gpu, client_id, raw_req) {
         .Some(resp) => {
@@ -2694,7 +2643,7 @@ pub fn dispatch_agent_http(
 pub fn poll_agent_control(
     mut core: RuntimeCore,
     mut ctx: ui.UiContext,
-) -> u32 needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+) -> u32 needs { sys.SysC, std.sys.Clock, std.sys.Fs } {
     if !core.agent.ready {
         return 0u32
     }

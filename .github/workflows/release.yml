@@ -239,14 +239,6 @@ jobs:
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "url=$url" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "available=$(if ($available) { 'true' } else { 'false' })" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-      - name: Install Linux OpenGL link library
-        if: steps.blood-cfg.outputs.available == 'true' && runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ ! -e /usr/lib/x86_64-linux-gnu/libGL.so ]; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl-dev
-          fi
       - name: Download and build Marrow CLI + runtime
         if: steps.blood-cfg.outputs.available == 'true'
         shell: pwsh

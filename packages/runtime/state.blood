@@ -209,33 +209,6 @@ pub shareable extern service RtC {
     fn mrt_slot_caps_reset_all() = "mrt_slot_caps_reset_all"
     /// Returns the C trampoline function pointer for service group `svc_id` (`0..10`), or `0`.
     fn mrt_svc_trampoline_addr(svc_id: u32) -> u64 = "mrt_svc_trampoline_addr"
-    /// Initializes or clears the runtime's supplemental OpenGL extension pointers after `msys_gl_init`.
-    fn mrt_gl_init_ext(loader_fn: u64, ok: i32) = "mrt_gl_init_ext"
-    /// Calls `glGetError` when initialized, or returns `0` (`GL_NO_ERROR`).
-    fn mrt_gl_get_error() -> u32 = "mrt_gl_get_error"
-    /// Calls `glViewport(x, y, w, h)` when initialized and dimensions are non-negative.
-    fn mrt_gl_viewport(x: i32, y: i32, w: i32, h: i32) = "mrt_gl_viewport"
-    /// Sets a `float` uniform `name` on `prog` without clobbering `GL_CURRENT_PROGRAM`.
-    fn mrt_gl_uniform1f(prog: u32, name: [u8], val: f32) = "mrt_gl_uniform1f"
-    /// Sets a `vec2` uniform `name` on `prog` without clobbering `GL_CURRENT_PROGRAM`.
-    fn mrt_gl_uniform2f(prog: u32, name: [u8], x: f32, y: f32) = "mrt_gl_uniform2f"
-    /// Blits an arbitrary rectangle between `src_fbo` and `dst_fbo`, preserving bindings and scissor state.
-    fn mrt_gl_blit_fbo(
-        src_fbo: u32,
-        dst_fbo: u32,
-        src_x0: i32,
-        src_y0: i32,
-        src_x1: i32,
-        src_y1: i32,
-        dst_x0: i32,
-        dst_y0: i32,
-        dst_x1: i32,
-        dst_y1: i32,
-        mask: u32,
-        filter: u32,
-    ) = "mrt_gl_blit_fbo"
-    /// Binds `fbo` to `GL_READ_FRAMEBUFFER` and returns the previous binding (or `0` if uninitialized).
-    fn mrt_gl_swap_read_fbo(fbo: u32) -> u32 = "mrt_gl_swap_read_fbo"
 }
 
 /// Compact per-mod metadata snapshot exposed to `marrow.Host` and `QUERY_MOD_LIST_JSON`.

@@ -37,7 +37,6 @@ Package {
         Dep { name: "ai", caps: [] },
         Dep { name: "mesh", caps: [] },
         Dep { name: "sys", allow_ffi: true, caps: [] },
-        Dep { name: "gl_api", caps: [] },
         Dep { name: "rhi", caps: [] },
         Dep { name: "anim", caps: [] },
         Dep { name: "abi_vtable", caps: [] },

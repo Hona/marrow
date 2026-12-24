@@ -70,98 +70,6 @@ priv fn lt_make_valid_header(hooks: u64, caps: u64, id_hash: u64) -> [u8; 88] {
     out
 }
 
-test "live_gl_dispatch_no_context_safe_noop" {
-    provide { sys.SysC, RtC, LiveGlDispatch } {
-        let rc: i32 = gl_api.GlDispatch.init(0u64)
-        assert rc < 0i32
-        assert !gl_api.GlDispatch.ready()
-        assert gl_api.GlDispatch.get_error() == gl_api.GL_NO_ERROR
-        let vbuf: [u8; 64] = [0u8; 64]
-        assert gl_api.GlDispatch.vendor_info(mut vbuf) == -1i32
-        assert gl_api.GlDispatch.caps_mask() == 0u32
-        gl_api.GlDispatch.save_state()
-        gl_api.GlDispatch.viewport(0i32, 0i32, 320i32, 240i32)
-        gl_api.GlDispatch.set_blend(1i32, gl_api.GL_SRC_ALPHA, gl_api.GL_ONE_MINUS_SRC_ALPHA, gl_api.GL_ONE, gl_api.GL_ZERO)
-        gl_api.GlDispatch.clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
-        gl_api.GlDispatch.clear_depth(1.0f32)
-        gl_api.GlDispatch.uniform_1i(0u32, "uTex", 0i32)
-        gl_api.GlDispatch.uniform_1f(0u32, "uTime", 1.5f32)
-        gl_api.GlDispatch.uniform_2f(0u32, "uRes", 1280.0f32, 720.0f32)
-        gl_api.GlDispatch.uniform_4f(0u32, "uCol", 1.0f32, 0.5f32, 0.25f32, 1.0f32)
-        assert gl_api.GlDispatch.create_tex2d_array(
-            16i32,
-            16i32,
-            4i32,
-            gl_api.GL_RGBA8,
-            gl_api.GL_RGBA,
-            gl_api.GL_UNSIGNED_BYTE,
-            gl_api.GL_NEAREST,
-            gl_api.GL_CLAMP_TO_EDGE,
-        ) == 0u32
-        let px: [u8; 16] = [0u8; 16]
-        gl_api.GlDispatch.upload_tex2d_array_layer(0u32, 0i32, 2i32, 2i32, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE, px)
-        gl_api.GlDispatch.bind_tex2d(0u32, 0u32)
-        gl_api.GlDispatch.blit_fbo(
-            0u32,
-            0u32,
-            0i32,
-            0i32,
-            4i32,
-            4i32,
-            0i32,
-            0i32,
-            4i32,
-            4i32,
-            gl_api.GL_COLOR_BUFFER_BIT,
-            gl_api.GL_NEAREST.to_u32(),
-        )
-        // Rejects offset/length exceeding i64.MAX without wrapping to negative.
-        assert gl_api.GlDispatch.map_buffer_range(
-            1u32,
-            gl_api.GL_ARRAY_BUFFER,
-            0x8000_0000_0000_0000u64,
-            16u64,
-            gl_api.GL_MAP_WRITE_BIT,
-        ) == 0u64
-        assert gl_api.GlDispatch.map_buffer_range(1u32, gl_api.GL_ARRAY_BUFFER, 0u64, 16u64, gl_api.GL_MAP_WRITE_BIT) == 0u64
-        assert gl_api.GlDispatch.unmap_buffer(1u32, gl_api.GL_ARRAY_BUFFER) == 0i32
-        gl_api.GlDispatch.flush_mapped_buffer_range(1u32, gl_api.GL_ARRAY_BUFFER, 0u64, 16u64)
-        assert gl_api.GlDispatch.pbo_begin_read(1u32, 0u32, 0i32, 0i32, 2i32, 2i32) == 0i32
-        assert gl_api.GlDispatch.pbo_map_read(1u32, mut px) == -1i32
-        let mrt_colors: [u32; 2] = [1u32, 0u32]
-        assert gl_api.GlDispatch.create_mrt_fbo(mrt_colors, 2u32, 1i32) == 0u32
-        assert gl_api.GlDispatch.create_shadow_sampler(1i32) == 0u32
-        gl_api.GlDispatch.bind_sampler_unit(0u32, 1u32)
-        gl_api.GlDispatch.delete_sampler(1u32)
-        assert gl_api.GlDispatch.query_uniform_loc(1u32, "uTex") == -1i32
-        assert gl_api.GlDispatch.query_ubo_index(1u32, "BloodUbo") == -1i32
-        let u_iv: [i32; 1] = [1i32]
-        let u_2f: [f32; 2] = [1.0f32, 2.0f32]
-        let u_3f: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
-        let u_4f: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
-        let u_m4: [f32; 16] = [0.0f32; 16]
-        gl_api.GlDispatch.uniform_1iv(0i32, u_iv)
-        gl_api.GlDispatch.uniform_2fv(0i32, u_2f)
-        gl_api.GlDispatch.uniform_3fv(0i32, u_3f)
-        gl_api.GlDispatch.uniform_4fv(0i32, u_4f)
-        gl_api.GlDispatch.uniform_mat4fv(0i32, u_m4)
-        assert gl_api.GlDispatch.copy_fbo_to_tex2d_array_layer(0u32, 0i32, 0i32, 1u32, 0i32, 0i32, 0i32, 4i32, 4i32) == -1i32
-        assert gl_api.GlDispatch.create_ui_vao_48(1u32) == 0u32
-        assert gl_api.GlDispatch.create_depth_tex2d(64i32, 64i32, gl_api.GL_DEPTH_COMPONENT24, 0i32) == 0u32
-        assert gl_api.GlDispatch.create_depth_tex2d(64i32, 64i32, gl_api.GL_DEPTH_COMPONENT32F, 1i32) == 0u32
-        assert gl_api.GlDispatch.create_depth_tex2d(64i32, 64i32, gl_api.GL_DEPTH24_STENCIL8, 0i32) == 0u32
-        assert gl_api.GlDispatch.generate_mipmap_2d(1u32) == -1i32
-        assert gl_api.GlDispatch.set_draw_buffer_blend(0u32, 1i32, gl_api.GL_ONE, gl_api.GL_ZERO, gl_api.GL_ONE, gl_api.GL_ZERO) == -1i32
-        assert gl_api.GlDispatch.set_draw_buffer_blend(8u32, 0i32, gl_api.GL_ONE, gl_api.GL_ZERO, gl_api.GL_ONE, gl_api.GL_ZERO) == -1i32
-        assert gl_api.GlDispatch.create_terrain_region_vao(1u32, 2u32) == 0u32
-        let prog_log: [u8; 32] = [0x5Au8; 32]
-        assert gl_api.GlDispatch.compile_program_geom("vs", "gs", "fs", mut prog_log) == 0u32
-        assert prog_log[0u64] == 0u8
-        assert gl_api.GlDispatch.compile_program_geom("vs", "", "fs", mut prog_log) == 0u32
-        gl_api.GlDispatch.restore_state()
-    }
-}
-
 test "clot_digest_stream_multichunk_and_tamper" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
         // ~200 KiB payload exercises 3 full 64 KiB stack chunks plus a partial tail chunk.
@@ -562,7 +470,7 @@ test "world_live_save_load_roundtrip_and_backup_recovery" {
 }
 
 test "world_live_hook_dispatch_save_and_load" {
-    provide { sys.SysC, RtC, LiveGlDispatch, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
         let dir: str = test_temp_subdir("lt-hook")
         lt_rm_tree_quiet(dir)
         defer lt_rm_tree_quiet(dir)
@@ -1791,7 +1699,7 @@ test "storage_transfer_emits_resolved_utf8_item_id_and_warns_when_unresolved" {
 
 test "loader_find_free_slot_skips_builtins_and_post_init_mmap_clot" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
-        provide { LiveGlDispatch } {
+        {
             // 1. Dynamic slot allocation starts strictly at BUILTIN_MOD_COUNT (never 0).
             let ldr: BmodLoader = BmodLoader.new()
             assert loader_find_free_slot(ldr) == .Some(BUILTIN_MOD_COUNT)

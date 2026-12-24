@@ -3191,109 +3191,6 @@ priv fn rgt_queue_state() -> (u64, bool, bool) needs { RtC } {
     (a.pending_terrain_ops.len(), a.terrain_pending_clear, a.terrain_pending_resync)
 }
 
-test "rt_gl_aux_terrain_unload_overflow_schedules_clear_and_resync_without_dropping_unload" {
-    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
-    defer gl_api.mock_gl_close(move mock)
-    provide { RtC } {
-        provide { gl_api.MockGlDispatch(mock) } {
-            rt_gl_aux_reset_offline()
-            let pack: Vec<u8> = rgt_build_cube_pack()
-            let crc: u32 = std.hash.crc32(pack.view_of())
-            assert rt_gl_aux_stage_mmdl2_bytes(move pack, crc)
-
-            // 1. Load and rebuild one resident section at (0, 0, 0, 0).
-            let r0: Vec<u8> = rgt_build_indirect_rec(0i32, 0i32, 0i32, 0i32)
-            rt_gl_aux_terrain_enqueue_record(r0.view_of())
-            assert rt_gl_aux_terrain_pipe_sync_and_rebuild(true, true, 0.0f64, 0.0f64, 0.0f64, 8u32)
-            assert rgt_active_sections() == 1u32
-
-            // 2. Duplicate unloads coalesce without triggering overflow.
-            let u_dup: Vec<u8> = rgt_build_unload_rec(ING_OP_UNLOAD_SEC, 0i32, 99i32, 0i32, 99i32)
-            let d: u64 = 0u64
-            while d < RT_TERRAIN_PENDING_MAX_OPS + 16u64 {
-                rt_gl_aux_terrain_enqueue_record(u_dup.view_of())
-                d += 1u64
-            }
-            let (q_dup, clr_dup, res_dup): (u64, bool, bool) = rgt_queue_state()
-            assert q_dup == 17u64 && !clr_dup && !res_dup
-            let unloaded_dup: bool = false
-            assert rt_gl_aux_terrain_flush_if_live(mut unloaded_dup)
-            assert rgt_active_sections() == 1u32
-
-            // 3. Queue resident section unload followed by 1,024 unrelated distinct unloads before replay.
-            let gl_before: u64 = std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(
-                mock,
-                |mut st: gl_api.MockGlState| -> u64 { st.call_log.len() },
-            )
-            let u0: Vec<u8> = rgt_build_unload_rec(ING_OP_UNLOAD_SEC, 0i32, 0i32, 0i32, 0i32)
-            rt_gl_aux_terrain_enqueue_record(u0.view_of())
-            let i: u64 = 1u64
-            while i <= RT_TERRAIN_PENDING_MAX_OPS {
-                let ui: Vec<u8> = rgt_build_unload_rec(ING_OP_UNLOAD_SEC, 0i32, i.to_i32(), 0i32, 1i32)
-                rt_gl_aux_terrain_enqueue_record(ui.view_of())
-                i += 1u64
-            }
-            let gl_after_enq: u64 = std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(
-                mock,
-                |mut st: gl_api.MockGlState| -> u64 { st.call_log.len() },
-            )
-            assert gl_after_enq == gl_before
-
-            let (q_ov, clr_ov, res_ov): (u64, bool, bool) = rgt_queue_state()
-            assert q_ov == 0u64 && clr_ov && res_ov
-            assert !rt_gl_aux_terrain_pipe_active(true)
-
-            // Replay clears the resident section instead of keeping a stale drawable mesh.
-            assert !rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
-            assert rgt_active_sections() == 0u32
-            let (q_post, clr_post, res_post): (u64, bool, bool) = rgt_queue_state()
-            assert q_post == 0u64 && !clr_post && res_post
-
-            // 4. World unload clears terrain_pending_resync.
-            assert rt_gl_aux_terrain_on_world_unload(true, 0i32) is .Some(false)
-            let (_q_w, clr_w, res_w): (u64, bool, bool) = rgt_queue_state()
-            assert !clr_w && !res_w
-
-            // 5. Load arriving after an unload-overflow clear is preserved after the clear replays.
-            rt_gl_aux_terrain_enqueue_record(r0.view_of())
-            assert rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
-            assert rgt_active_sections() == 1u32
-            rt_gl_aux_terrain_enqueue_record(u0.view_of())
-            let j: u64 = 1u64
-            while j <= RT_TERRAIN_PENDING_MAX_OPS {
-                let uj: Vec<u8> = rgt_build_unload_rec(ING_OP_UNLOAD_SEC, 0i32, j.to_i32(), 0i32, 2i32)
-                rt_gl_aux_terrain_enqueue_record(uj.view_of())
-                j += 1u64
-            }
-            let r5: Vec<u8> = rgt_build_indirect_rec(0i32, 5i32, 0i32, 0i32)
-            rt_gl_aux_terrain_enqueue_record(r5.view_of())
-            assert rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
-            assert rgt_active_sections() == 1u32
-            // Unloading (5, 0, 0) now drops active_sections to 0, proving (0, 0, 0) was evicted.
-            let u5: Vec<u8> = rgt_build_unload_rec(ING_OP_UNLOAD_SEC, 0i32, 5i32, 0i32, 0i32)
-            rt_gl_aux_terrain_enqueue_record(u5.view_of())
-            assert !rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
-            assert rgt_active_sections() == 0u32
-
-            rt_gl_aux_destroy_gpu()
-        }
-    }
-    assert gl_api.mock_gl_is_balanced(mock)
-    assert gl_api.mock_gl_is_clean(mock)
-}
-
-test "rt_live_gl_dispatch_bind_terrain_entity_vbo_fails_closed" {
-    provide { sys.SysC, RtC } {
-        provide { LiveGlDispatch } {
-            assert !gl_api.GlDispatch.ready()
-            assert gl_api.GlDispatch.bind_terrain_entity_vbo(0u32, 0u32) == 0i32
-            assert gl_api.GlDispatch.bind_terrain_entity_vbo(0u32, 1u32) == 0i32
-            assert gl_api.GlDispatch.bind_terrain_entity_vbo(1u32, 0u32) == 0i32
-            assert gl_api.GlDispatch.bind_terrain_entity_vbo(1u32, 2u32) == 0i32
-        }
-    }
-}
-
 test "msav autosave coalesces on frozen world time and backs off on fault" {
     let ffs: std.sync.Shared<std.sync.Mutex<WsaveFaultFsState>> = wsave_fault_fs_new()
     defer std.sync.Shared.release_mutex(move ffs)
@@ -3459,7 +3356,7 @@ test "msav autosave coalesces on frozen world time and backs off on fault" {
         assert (faulty.active_hooks_mask & wire.HOOK_SERVER_TICK) == 0u64
 
         // 8. Live HostBridge + RuntimeSave + flush_bridge_outputs arms HF_ACTIVE_HOOKS_MASK immediately.
-        provide { std.sys.Random.Live, LiveGlDispatch } {
+        provide { std.sys.Random.Live } {
             rt_shutdown()
             let live_frame: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
             defer RtC.mrt_free(live_frame)
