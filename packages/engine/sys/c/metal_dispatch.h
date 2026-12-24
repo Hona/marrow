@@ -119,6 +119,7 @@ typedef struct MsysMtlPipelineDesc {
     uint32_t blend_enabled;   // 0/1 (standard srcAlpha / 1-srcAlpha when enabled and factors are 0)
     uint32_t write_mask;      // bit0=R, bit1=G, bit2=B, bit3=A
     uint32_t push_const_bytes;
+    uint64_t fragment_library_id; // 0 = reuse library_id
 } MsysMtlPipelineDesc;
 
 typedef struct MsysMtlColorAtt {
@@ -158,6 +159,7 @@ int32_t msys_mtl_destroy_buffer(uint64_t id);
 int32_t msys_mtl_write_buffer(uint64_t id, uint64_t off, const void *data, uint64_t len);
 int32_t msys_mtl_read_buffer(uint64_t id, uint64_t off, void *out, uint64_t len);
 int32_t msys_mtl_copy_buffer(uint64_t src_id, uint64_t src_off, uint64_t dst_id, uint64_t dst_off, uint64_t len);
+void   *msys_mtl_buffer_contents(uint64_t id);
 
 // Textures, views, and samplers.
 int32_t msys_mtl_create_texture(const MsysMtlTextureDesc *desc, uint64_t *out_id);
@@ -168,6 +170,11 @@ int32_t msys_mtl_write_texture(uint64_t tex_id, uint32_t mip, uint32_t layer, ui
 int32_t msys_mtl_read_texture(uint64_t tex_id, uint32_t mip, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void *out, uint64_t cap);
 int32_t msys_mtl_create_sampler(const MsysMtlSamplerDesc *desc, uint64_t *out_id);
 int32_t msys_mtl_destroy_sampler(uint64_t id);
+int32_t msys_mtl_clear_color_texture(uint64_t tex_id, float r, float g, float b, float a);
+int32_t msys_mtl_clear_depth_texture(uint64_t tex_id, double depth);
+int32_t msys_mtl_copy_texture_to_buffer(uint64_t tex_id, uint64_t buf_id, uint64_t buf_off, uint32_t mip, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+int32_t msys_mtl_copy_buffer_to_texture(uint64_t buf_id, uint64_t buf_off, uint32_t row_bytes, uint64_t tex_id, uint32_t mip, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+int32_t msys_mtl_copy_texture_to_texture(uint64_t src_id, uint64_t dst_id, uint32_t mip, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
 
 // MSL libraries (fed by SPIRV-Cross / lwjgl-spvc) and pipelines.
 int32_t msys_mtl_create_msl_library(const char *msl_utf8, uint64_t len, uint64_t *out_id);

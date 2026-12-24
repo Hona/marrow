@@ -500,10 +500,12 @@ int32_t msys_mtl_compile_pipeline(const MsysMtlPipelineDesc *desc, uint64_t *out
         if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
         if (!desc || !out_id || !desc->vertex_entry || !desc->fragment_entry) return MSYS_MTL_ERR_INVALID_ARG;
         if (desc->push_const_bytes > MSYS_MTL_MAX_PUSH_CONST || (desc->push_const_bytes & 3u) != 0) return MSYS_MTL_ERR_INVALID_ARG;
-        id<MTLLibrary> lib = g_libs[@(desc->library_id)];
-        if (!lib) return MSYS_MTL_ERR_INVALID_HANDLE;
-        id<MTLFunction> vf = [lib newFunctionWithName:[NSString stringWithUTF8String:desc->vertex_entry]];
-        id<MTLFunction> ff = [lib newFunctionWithName:[NSString stringWithUTF8String:desc->fragment_entry]];
+        id<MTLLibrary> vlib = g_libs[@(desc->library_id)];
+        uint64_t flib_id = desc->fragment_library_id != 0 ? desc->fragment_library_id : desc->library_id;
+        id<MTLLibrary> flib = g_libs[@(flib_id)];
+        if (!vlib || !flib) return MSYS_MTL_ERR_INVALID_HANDLE;
+        id<MTLFunction> vf = [vlib newFunctionWithName:[NSString stringWithUTF8String:desc->vertex_entry]];
+        id<MTLFunction> ff = [flib newFunctionWithName:[NSString stringWithUTF8String:desc->fragment_entry]];
         if (!vf || !ff) {
             set_err(@"Missing vertex or fragment entry point in MSL library");
             return MSYS_MTL_ERR_INVALID_ARG;
@@ -1084,4 +1086,123 @@ int32_t msys_mtl_replay_mrhi(const uint8_t *stream, uint64_t len, uint32_t *out_
 
     if (out_executed) *out_executed = seen;
     return seen == want_count ? MSYS_MTL_OK : MSYS_MTL_ERR_BAD_STREAM;
+}
+
+void *msys_mtl_buffer_contents(uint64_t id) {
+    if (!g_dev) return NULL;
+    MsysMtlBufEntry *e = g_bufs[@(id)];
+    return e ? e.buf.contents : NULL;
+}
+
+int32_t msys_mtl_clear_color_texture(uint64_t tex_id, float r, float g, float b, float a) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+        MsysMtlTexEntry *te = g_texs[@(tex_id)];
+        if (!te) return MSYS_MTL_ERR_INVALID_HANDLE;
+        if ((te.usage & MSYS_MTL_TEX_RENDER_ATTACHMENT) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = te.tex;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(r, g, b, a);
+        id<MTLCommandBuffer> cb = ensure_cmd();
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        if (!enc) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        [enc endEncoding];
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_clear_depth_texture(uint64_t tex_id, double depth) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+        MsysMtlTexEntry *te = g_texs[@(tex_id)];
+        if (!te) return MSYS_MTL_ERR_INVALID_HANDLE;
+        if ((te.usage & MSYS_MTL_TEX_RENDER_ATTACHMENT) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.depthAttachment.texture = te.tex;
+        rpd.depthAttachment.loadAction = MTLLoadActionClear;
+        rpd.depthAttachment.storeAction = MTLStoreActionStore;
+        rpd.depthAttachment.clearDepth = depth;
+        id<MTLCommandBuffer> cb = ensure_cmd();
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        if (!enc) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        [enc endEncoding];
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_copy_texture_to_buffer(uint64_t tex_id, uint64_t buf_id, uint64_t buf_off, uint32_t mip, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+        MsysMtlTexEntry *te = g_texs[@(tex_id)];
+        MsysMtlBufEntry *be = g_bufs[@(buf_id)];
+        if (!te || !be) return MSYS_MTL_ERR_INVALID_HANDLE;
+        if ((te.usage & MSYS_MTL_TEX_COPY_SRC) == 0 || (be.usage & MSYS_MTL_BUF_COPY_DST) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+        if (mip >= te.mips || w == 0 || h == 0) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+        uint32_t mw = mip_dim(te.width, mip), mh = mip_dim(te.height, mip), bpp = 0;
+        map_format(te.format, &bpp, NULL, NULL);
+        if (x > mw || w > mw - x || y > mh || h > mh - y) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+        uint64_t row = (uint64_t)w * bpp;
+        uint64_t total = row * h;
+        if (buf_off > be.size || total > be.size - buf_off) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+        id<MTLCommandBuffer> cb = ensure_cmd();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        [blit copyFromTexture:te.tex sourceSlice:0 sourceLevel:mip sourceOrigin:MTLOriginMake(x, y, 0)
+                   sourceSize:MTLSizeMake(w, h, 1)
+                     toBuffer:be.buf destinationOffset:(NSUInteger)buf_off
+        destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)total];
+        [blit endEncoding];
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_copy_buffer_to_texture(uint64_t buf_id, uint64_t buf_off, uint32_t row_bytes, uint64_t tex_id, uint32_t mip, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+        MsysMtlBufEntry *be = g_bufs[@(buf_id)];
+        MsysMtlTexEntry *te = g_texs[@(tex_id)];
+        if (!be || !te) return MSYS_MTL_ERR_INVALID_HANDLE;
+        if ((be.usage & MSYS_MTL_BUF_COPY_SRC) == 0 || (te.usage & MSYS_MTL_TEX_COPY_DST) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+        if (mip >= te.mips || layer >= te.layers || w == 0 || h == 0) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+        uint32_t mw = mip_dim(te.width, mip), mh = mip_dim(te.height, mip), bpp = 0;
+        map_format(te.format, &bpp, NULL, NULL);
+        if (x > mw || w > mw - x || y > mh || h > mh - y) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+        uint64_t row = row_bytes > 0 ? (uint64_t)row_bytes : (uint64_t)w * bpp;
+        uint64_t total = row * h;
+        if (buf_off > be.size || total > be.size - buf_off) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+        id<MTLCommandBuffer> cb = ensure_cmd();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        [blit copyFromBuffer:be.buf sourceOffset:(NSUInteger)buf_off sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)total
+                  sourceSize:MTLSizeMake(w, h, 1)
+                   toTexture:te.tex destinationSlice:layer destinationLevel:mip destinationOrigin:MTLOriginMake(x, y, 0)];
+        [blit endEncoding];
+        return MSYS_MTL_OK;
+    }
+}
+
+int32_t msys_mtl_copy_texture_to_texture(uint64_t src_id, uint64_t dst_id, uint32_t mip, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+        MsysMtlTexEntry *se = g_texs[@(src_id)];
+        MsysMtlTexEntry *de = g_texs[@(dst_id)];
+        if (!se || !de) return MSYS_MTL_ERR_INVALID_HANDLE;
+        if ((se.usage & MSYS_MTL_TEX_COPY_SRC) == 0 || (de.usage & MSYS_MTL_TEX_COPY_DST) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+        if (mip >= se.mips || mip >= de.mips || w == 0 || h == 0) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+        id<MTLCommandBuffer> cb = ensure_cmd();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        [blit copyFromTexture:se.tex sourceSlice:0 sourceLevel:mip sourceOrigin:MTLOriginMake(sx, sy, 0)
+                   sourceSize:MTLSizeMake(w, h, 1)
+                    toTexture:de.tex destinationSlice:0 destinationLevel:mip destinationOrigin:MTLOriginMake(dx, dy, 0)];
+        [blit endEncoding];
+        return MSYS_MTL_OK;
+    }
 }
