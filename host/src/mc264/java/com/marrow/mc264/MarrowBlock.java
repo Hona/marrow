@@ -5,12 +5,20 @@ import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.Msh2ShapeReader;
 import com.marrow.hostcore.WorldEventGate;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.stats.Stats;
+import net.minecraft.util.RandomSource;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.WorldlyContainer;
@@ -22,17 +30,25 @@ import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
+import net.minecraft.world.level.LevelReader;
+import net.minecraft.world.level.ScheduledTickAccess;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Mirror;
 import net.minecraft.world.level.block.RotatedPillarBlock;
 import net.minecraft.world.level.block.Rotation;
+import net.minecraft.world.level.block.SimpleWaterloggedBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.StateDefinition;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.BooleanProperty;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
+import net.minecraft.world.level.block.state.properties.EnumProperty;
 import net.minecraft.world.level.block.state.properties.IntegerProperty;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.level.redstone.Orientation;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.shapes.CollisionContext;
@@ -45,7 +61,7 @@ import net.minecraft.world.phys.shapes.VoxelShape;
  * <p>Compiled directly against unobfuscated {@code 26.4.1} on JDK 25: zero runtime bytecode
  * emission, zero {@code MVMAP}, and zero reflection.
  */
-public final class MarrowBlock extends Block implements WorldlyContainerHolder, MarrowBlockBases.MarrowBlockRef {
+public sealed class MarrowBlock extends Block implements WorldlyContainerHolder, MarrowBlockBases.MarrowBlockRef permits MarrowBlock.Waterlogged {
     /** Custom {@code active} boolean property backing {@link McntDefs#STATE_ACTIVE}. */
     public static final BooleanProperty ACTIVE = BooleanProperty.create("active");
     /** Custom {@code tier} integer property ({@code 0..3}) backing {@link McntDefs#STATE_TIER}. */
@@ -56,7 +72,9 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
     static final int INTERACT_CANCEL_MASK = HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_CANCEL_INTERACT;
 
     private final int stateBits;
+    private final BoundProp[] customProps;
     private final boolean faceClicked;
+    private final boolean doubleTall;
     private final boolean signalSource;
     private volatile boolean dynamicSignalSource;
     private final VoxelShape outlineShape;
@@ -64,6 +82,296 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
     private final IdentityHashMap<BlockState, VoxelShape> outlineByState;
     private final IdentityHashMap<BlockState, VoxelShape> collisionByState;
     private final HostCoreRuntime runtime;
+
+    /** String-backed {@link Property} for arbitrary {@code TBL_STATE_PROP} {@code PROP_ENUM} definitions. */
+    public static final class MarrowEnumProperty extends Property<String> {
+        private final List<String> values;
+        private final Map<String, Integer> indexByValue;
+
+        public MarrowEnumProperty(String name, List<String> values) {
+            super(name, String.class);
+            this.values = List.copyOf(values);
+            LinkedHashMap<String, Integer> idx = new LinkedHashMap<>(this.values.size() * 2);
+            for (int i = 0; i < this.values.size(); i++) {
+                idx.put(this.values.get(i), Integer.valueOf(i));
+            }
+            this.indexByValue = idx;
+        }
+
+        @Override
+        public List<String> getPossibleValues() {
+            return values;
+        }
+
+        @Override
+        public String getName(String value) {
+            return value;
+        }
+
+        @Override
+        public Optional<String> getValue(String name) {
+            Integer idx = indexByValue.get(name);
+            return idx != null ? Optional.of(values.get(idx.intValue())) : Optional.empty();
+        }
+
+        @Override
+        public int getInternalIndex(String value) {
+            Integer idx = indexByValue.get(value);
+            return idx != null ? idx.intValue() : -1;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) {
+                return true;
+            }
+            if (!(other instanceof MarrowEnumProperty ep) || !super.equals(other)) {
+                return false;
+            }
+            return values.equals(ep.values);
+        }
+
+        @Override
+        public int generateHashCode() {
+            return 31 * super.generateHashCode() + values.hashCode();
+        }
+    }
+
+    /** Waterloggable {@link MarrowBlock} variant implementing {@link SimpleWaterloggedBlock}. */
+    public static final class Waterlogged extends MarrowBlock implements SimpleWaterloggedBlock {
+        Waterlogged(
+            int defId,
+            int stateBits,
+            boolean faceClicked,
+            boolean doubleTall,
+            List<McntDefs.StatePropDef> stateProps,
+            BlockBehaviour.Properties properties,
+            boolean signalSource,
+            VoxelShape outlineShape,
+            VoxelShape collisionShape,
+            Msh2ShapeReader shapes,
+            HostCoreRuntime runtime
+        ) {
+            super(defId, stateBits, faceClicked, doubleTall, stateProps, properties,
+                signalSource, outlineShape, collisionShape, shapes, runtime);
+        }
+
+        @Override
+        protected FluidState getFluidState(BlockState state) {
+            return state.getValue(BlockStateProperties.WATERLOGGED)
+                ? Fluids.WATER.getSource()
+                : super.getFluidState(state);
+        }
+
+        @Override
+        protected BlockState updateShape(
+            BlockState state,
+            LevelReader level,
+            ScheduledTickAccess ticks,
+            BlockPos pos,
+            Direction direction,
+            BlockPos neighborPos,
+            BlockState neighborState,
+            RandomSource random
+        ) {
+            if (state.getValue(BlockStateProperties.WATERLOGGED)) {
+                ticks.scheduleTick(pos, Fluids.WATER, Fluids.WATER.getTickDelay(level));
+            }
+            return super.updateShape(state, level, ticks, pos, direction, neighborPos, neighborState, random);
+        }
+    }
+
+    private static final BoundProp[] EMPTY_PROPS = new BoundProp[0];
+
+    private record BoundProp(
+        Property<?> property,
+        int kind,
+        int bits,
+        int minVal,
+        int defaultIdx,
+        boolean doubleHalf,
+        boolean lowerFirst
+    ) {
+        int mask() {
+            return bits >= 31 ? -1 : ((1 << bits) - 1);
+        }
+
+        @SuppressWarnings("unchecked")
+        BlockState applyDefault(BlockState state) {
+            if (doubleHalf) {
+                boolean wantLower = lowerFirst ? (defaultIdx == 0) : (defaultIdx != 0);
+                return state.setValue(
+                    BlockStateProperties.DOUBLE_BLOCK_HALF,
+                    wantLower ? DoubleBlockHalf.LOWER : DoubleBlockHalf.UPPER);
+            }
+            return switch (kind) {
+                case McntDefs.PROP_BOOL -> state.setValue((BooleanProperty) property, defaultIdx != 0);
+                case McntDefs.PROP_INT -> {
+                    IntegerProperty ip = (IntegerProperty) property;
+                    List<Integer> vals = ip.getPossibleValues();
+                    int idx = Math.clamp(defaultIdx, 0, vals.size() - 1);
+                    yield state.setValue(ip, vals.get(idx));
+                }
+                case McntDefs.PROP_ENUM -> {
+                    MarrowEnumProperty ep = (MarrowEnumProperty) property;
+                    List<String> vals = ep.getPossibleValues();
+                    int idx = Math.clamp(defaultIdx, 0, vals.size() - 1);
+                    yield state.setValue(ep, vals.get(idx));
+                }
+                case McntDefs.PROP_DIR -> {
+                    EnumProperty<Direction> dp = (EnumProperty<Direction>) property;
+                    Direction[] dirs = Direction.values();
+                    int idx = Math.clamp(defaultIdx, 0, dirs.length - 1);
+                    yield state.setValue(dp, dirs[idx]);
+                }
+                case McntDefs.PROP_AXIS -> {
+                    EnumProperty<Direction.Axis> ap = (EnumProperty<Direction.Axis>) property;
+                    Direction.Axis[] axes = Direction.Axis.values();
+                    int idx = Math.clamp(defaultIdx, 0, axes.length - 1);
+                    yield state.setValue(ap, axes[idx]);
+                }
+                default -> state;
+            };
+        }
+
+        @SuppressWarnings("unchecked")
+        int indexOf(BlockState state) {
+            if (doubleHalf) {
+                DoubleBlockHalf h = state.getValue(BlockStateProperties.DOUBLE_BLOCK_HALF);
+                if (lowerFirst) {
+                    return h == DoubleBlockHalf.LOWER ? 0 : 1;
+                }
+                return h == DoubleBlockHalf.UPPER ? 0 : 1;
+            }
+            return switch (kind) {
+                case McntDefs.PROP_BOOL -> state.getValue((BooleanProperty) property) ? 1 : 0;
+                case McntDefs.PROP_INT -> Math.max(0, state.getValue((IntegerProperty) property) - minVal);
+                case McntDefs.PROP_ENUM -> Math.max(0, ((MarrowEnumProperty) property).getInternalIndex(
+                    state.getValue((MarrowEnumProperty) property)));
+                case McntDefs.PROP_DIR -> state.getValue((EnumProperty<Direction>) property).get3DDataValue();
+                case McntDefs.PROP_AXIS -> state.getValue((EnumProperty<Direction.Axis>) property).ordinal();
+                default -> 0;
+            };
+        }
+    }
+
+    private static int bitsForCount(int count, int declaredBits) {
+        int needed = count <= 1 ? 1 : (32 - Integer.numberOfLeadingZeros(count - 1));
+        return Math.max(needed, Math.min(declaredBits, 12));
+    }
+
+    private static BoundProp[] buildCustomProps(
+        int stateBits,
+        List<McntDefs.StatePropDef> defs,
+        HostCoreRuntime runtime
+    ) {
+        if (defs == null || defs.isEmpty()) {
+            return EMPTY_PROPS;
+        }
+        Set<String> used = new HashSet<>();
+        if ((stateBits & (McntDefs.STATE_FACING_6 | McntDefs.STATE_FACING)) != 0) used.add("facing");
+        if ((stateBits & McntDefs.STATE_LIT) != 0) used.add("lit");
+        if ((stateBits & McntDefs.STATE_TIER) != 0) used.add("tier");
+        if ((stateBits & McntDefs.STATE_AXIS) != 0) used.add("axis");
+        if ((stateBits & McntDefs.STATE_OPEN) != 0) used.add("open");
+        if ((stateBits & McntDefs.STATE_POWERED) != 0) used.add("powered");
+        if ((stateBits & McntDefs.STATE_WATERLOGGED) != 0) used.add("waterlogged");
+        if ((stateBits & McntDefs.STATE_ACTIVE) != 0) used.add("active");
+        if ((stateBits & McntDefs.STATE_DOUBLE_HALF) != 0) used.add("half");
+
+        ArrayList<BoundProp> out = new ArrayList<>(defs.size());
+        for (McntDefs.StatePropDef sp : defs) {
+            if (sp == null) {
+                continue;
+            }
+            String name = sp.propName();
+            if (!McntDefs.isValidPropertyToken(name) || !used.add(name)) {
+                if (runtime != null) {
+                    runtime.diagnostics().warn("MCNT_STATE_PROP_SKIP",
+                        "Skipped invalid or duplicate state property '" + sp.id() + "'");
+                }
+                continue;
+            }
+            BoundProp bp = switch (sp.kind()) {
+                case McntDefs.PROP_BOOL -> new BoundProp(
+                    BooleanProperty.create(name), McntDefs.PROP_BOOL,
+                    bitsForCount(2, sp.bitWidth()), 0, sp.defaultVal(), false, false);
+                case McntDefs.PROP_INT -> {
+                    if (sp.valueCount() < 1 || sp.valueCount() > 256 || sp.minVal() < 0) {
+                        yield null;
+                    }
+                    int max = sp.minVal() + sp.valueCount() - 1;
+                    yield new BoundProp(
+                        IntegerProperty.create(name, sp.minVal(), max), McntDefs.PROP_INT,
+                        bitsForCount(sp.valueCount(), sp.bitWidth()), sp.minVal(), sp.defaultVal(), false, false);
+                }
+                case McntDefs.PROP_ENUM -> {
+                    List<String> vals = sp.enumValues();
+                    if (vals.isEmpty() || vals.size() > 256) {
+                        yield null;
+                    }
+                    boolean valid = true;
+                    for (String v : vals) {
+                        if (!McntDefs.isValidPropertyToken(v)) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if (!valid) {
+                        yield null;
+                    }
+                    if (sp.isDoubleBlockHalf()) {
+                        boolean lowerFirst = "lower".equals(vals.getFirst());
+                        yield new BoundProp(
+                            BlockStateProperties.DOUBLE_BLOCK_HALF, McntDefs.PROP_ENUM,
+                            bitsForCount(2, sp.bitWidth()), 0, sp.defaultVal(), true, lowerFirst);
+                    }
+                    yield new BoundProp(
+                        new MarrowEnumProperty(name, vals), McntDefs.PROP_ENUM,
+                        bitsForCount(vals.size(), sp.bitWidth()), 0, sp.defaultVal(), false, false);
+                }
+                case McntDefs.PROP_DIR -> new BoundProp(
+                    EnumProperty.create(name, Direction.class), McntDefs.PROP_DIR,
+                    bitsForCount(6, sp.bitWidth()), 0, sp.defaultVal(), false, false);
+                case McntDefs.PROP_AXIS -> new BoundProp(
+                    EnumProperty.create(name, Direction.Axis.class), McntDefs.PROP_AXIS,
+                    bitsForCount(3, sp.bitWidth()), 0, sp.defaultVal(), false, false);
+                default -> null;
+            };
+            if (bp == null) {
+                used.remove(name);
+                if (runtime != null) {
+                    runtime.diagnostics().warn("MCNT_STATE_PROP_SKIP",
+                        "Skipped unsupported state property '" + sp.id() + "' kind=" + sp.kind());
+                }
+                continue;
+            }
+            out.add(bp);
+        }
+        return out.isEmpty() ? EMPTY_PROPS : out.toArray(EMPTY_PROPS);
+    }
+
+    /** Creates a {@link MarrowBlock} (or {@link Waterlogged} subclass when {@code STATE_WATERLOGGED} is set). */
+    public static MarrowBlock create(
+        int defId,
+        int stateBits,
+        boolean faceClicked,
+        boolean doubleTall,
+        List<McntDefs.StatePropDef> stateProps,
+        BlockBehaviour.Properties properties,
+        boolean signalSource,
+        VoxelShape outlineShape,
+        VoxelShape collisionShape,
+        Msh2ShapeReader shapes,
+        HostCoreRuntime runtime
+    ) {
+        if ((stateBits & McntDefs.STATE_WATERLOGGED) != 0) {
+            return new Waterlogged(defId, stateBits, faceClicked, doubleTall, stateProps, properties,
+                signalSource, outlineShape, collisionShape, shapes, runtime);
+        }
+        return new MarrowBlock(defId, stateBits, faceClicked, doubleTall, stateProps, properties,
+            signalSource, outlineShape, collisionShape, shapes, runtime);
+    }
 
     public MarrowBlock(
         int defId,
@@ -112,12 +420,42 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         Msh2ShapeReader shapes,
         HostCoreRuntime runtime
     ) {
+        this(defId, stateBits, faceClicked, false, List.of(), properties,
+            signalSource, outlineShape, collisionShape, shapes, runtime);
+    }
+
+    @SuppressWarnings("this-escape")
+    public MarrowBlock(
+        int defId,
+        int stateBits,
+        boolean faceClicked,
+        boolean doubleTall,
+        List<McntDefs.StatePropDef> stateProps,
+        BlockBehaviour.Properties properties,
+        boolean signalSource,
+        VoxelShape outlineShape,
+        VoxelShape collisionShape,
+        Msh2ShapeReader shapes,
+        HostCoreRuntime runtime
+    ) {
         // Assign before super() (JDK 25 JEP 513) because Block.<init> invokes createBlockStateDefinition.
+        BoundProp[] builtProps = buildCustomProps(stateBits, stateProps, runtime);
         this.stateBits = stateBits;
+        this.customProps = builtProps;
         super(properties);
         this.defId = defId;
         this.wireDefId = defId + 1;
         this.faceClicked = faceClicked;
+        boolean hasHalf = (stateBits & McntDefs.STATE_DOUBLE_HALF) != 0;
+        if (!hasHalf) {
+            for (BoundProp bp : builtProps) {
+                if (bp.doubleHalf()) {
+                    hasHalf = true;
+                    break;
+                }
+            }
+        }
+        this.doubleTall = doubleTall || hasHalf;
         this.signalSource = signalSource;
         this.outlineShape = outlineShape != null ? outlineShape : Shapes.block();
         this.collisionShape = !this.hasCollision
@@ -126,22 +464,27 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         // Waterlogging never changes voxel geometry; exclude it so STATE_WATERLOGGED-only blocks
         // (for example cables) do not map waterlogged=true to MSH2 connection-arm mask 1.
         int shapeBits = stateBits & ~McntDefs.STATE_WATERLOGGED;
-        if (shapes != null && shapeBits != 0 && shapes.hasPerStateShape(defId)) {
-            java.util.List<BlockState> possible = this.stateDefinition.getPossibleStates();
+        if (shapes != null && (shapeBits != 0 || builtProps.length > 0) && shapes.hasPerStateShape(defId)) {
+            List<BlockState> possible = this.stateDefinition.getPossibleStates();
             IdentityHashMap<BlockState, VoxelShape> outMap = new IdentityHashMap<>(possible.size());
             IdentityHashMap<BlockState, VoxelShape> colMap = new IdentityHashMap<>(possible.size());
             IdentityHashMap<double[][], VoxelShape> built = new IdentityHashMap<>();
             for (BlockState st : possible) {
-                int sk = stateKeyFor(st, shapeBits);
+                int sk = stateKeyFor(st, shapeBits, builtProps);
                 int fk = facingKeyFor(st, shapeBits);
                 double[][] outBoxes = lookupChannelForState(shapes, defId, sk, fk, Msh2ShapeReader.OUTLINE);
                 VoxelShape out = outBoxes != null
                     ? built.computeIfAbsent(outBoxes, MarrowBlock::toVoxelShape)
                     : this.outlineShape;
-                double[][] colBoxes = lookupChannelForState(shapes, defId, sk, fk, Msh2ShapeReader.COLLISION);
-                VoxelShape col = colBoxes != null
-                    ? built.computeIfAbsent(colBoxes, MarrowBlock::toVoxelShape)
-                    : out;
+                VoxelShape col;
+                if (!this.hasCollision) {
+                    col = Shapes.empty();
+                } else {
+                    double[][] colBoxes = lookupChannelForState(shapes, defId, sk, fk, Msh2ShapeReader.COLLISION);
+                    col = colBoxes != null
+                        ? built.computeIfAbsent(colBoxes, MarrowBlock::toVoxelShape)
+                        : out;
+                }
                 outMap.put(st, out);
                 colMap.put(st, col);
             }
@@ -152,7 +495,7 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
             this.collisionByState = null;
         }
         this.runtime = runtime;
-        if (stateBits != 0) {
+        if (stateBits != 0 || builtProps.length > 0) {
             BlockState def = this.stateDefinition.any();
             if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
                 def = def.setValue(BlockStateProperties.FACING, Direction.NORTH);
@@ -179,6 +522,12 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
             }
             if ((stateBits & McntDefs.STATE_ACTIVE) != 0) {
                 def = def.setValue(ACTIVE, Boolean.FALSE);
+            }
+            if ((stateBits & McntDefs.STATE_DOUBLE_HALF) != 0) {
+                def = def.setValue(BlockStateProperties.DOUBLE_BLOCK_HALF, DoubleBlockHalf.LOWER);
+            }
+            for (BoundProp bp : builtProps) {
+                def = bp.applyDefault(def);
             }
             this.registerDefaultState(def);
         }
@@ -217,12 +566,29 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         if ((stateBits & McntDefs.STATE_ACTIVE) != 0) {
             builder.add(ACTIVE);
         }
+        if ((stateBits & McntDefs.STATE_DOUBLE_HALF) != 0) {
+            builder.add(BlockStateProperties.DOUBLE_BLOCK_HALF);
+        }
+        for (BoundProp bp : customProps) {
+            builder.add(bp.property());
+        }
     }
 
     @Override
     public BlockState getStateForPlacement(BlockPlaceContext ctx) {
         BlockState state = this.defaultBlockState();
-        if (ctx == null || stateBits == 0) {
+        if (ctx == null) {
+            return state;
+        }
+        if (doubleTall) {
+            BlockPos pos = ctx.getClickedPos();
+            Level level = ctx.getLevel();
+            // Level.getMaxY() is inclusive in 26.4.1 (matches DoorBlock.getStateForPlacement).
+            if (pos.getY() >= level.getMaxY() || !level.getBlockState(pos.above()).canBeReplaced(ctx)) {
+                return null;
+            }
+        }
+        if (stateBits == 0) {
             return state;
         }
         if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
@@ -236,12 +602,17 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         if ((stateBits & McntDefs.STATE_AXIS) != 0) {
             state = state.setValue(BlockStateProperties.AXIS, ctx.getClickedFace().getAxis());
         }
+        if ((stateBits & McntDefs.STATE_WATERLOGGED) != 0) {
+            FluidState fluid = ctx.getLevel().getFluidState(ctx.getClickedPos());
+            state = state.setValue(BlockStateProperties.WATERLOGGED, fluid.isSourceOfType(Fluids.WATER));
+        }
         return state;
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     protected BlockState rotate(BlockState state, Rotation rotation) {
-        if (state == null || rotation == null || stateBits == 0) {
+        if (state == null || rotation == null || (stateBits == 0 && customProps.length == 0)) {
             return state;
         }
         if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
@@ -258,12 +629,28 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         if ((stateBits & McntDefs.STATE_AXIS) != 0) {
             state = RotatedPillarBlock.rotatePillar(state, rotation);
         }
+        for (BoundProp bp : customProps) {
+            if (bp.kind() == McntDefs.PROP_DIR) {
+                EnumProperty<Direction> dp = (EnumProperty<Direction>) bp.property();
+                state = state.setValue(dp, rotation.rotate(state.getValue(dp)));
+            } else if (bp.kind() == McntDefs.PROP_AXIS
+                && (rotation == Rotation.CLOCKWISE_90 || rotation == Rotation.COUNTERCLOCKWISE_90)) {
+                EnumProperty<Direction.Axis> ap = (EnumProperty<Direction.Axis>) bp.property();
+                Direction.Axis ax = state.getValue(ap);
+                if (ax == Direction.Axis.X) {
+                    state = state.setValue(ap, Direction.Axis.Z);
+                } else if (ax == Direction.Axis.Z) {
+                    state = state.setValue(ap, Direction.Axis.X);
+                }
+            }
+        }
         return state;
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     protected BlockState mirror(BlockState state, Mirror mirror) {
-        if (state == null || mirror == null || stateBits == 0) {
+        if (state == null || mirror == null || (stateBits == 0 && customProps.length == 0)) {
             return state;
         }
         if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
@@ -276,6 +663,12 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
                 BlockStateProperties.HORIZONTAL_FACING,
                 mirror.mirror(state.getValue(BlockStateProperties.HORIZONTAL_FACING))
             );
+        }
+        for (BoundProp bp : customProps) {
+            if (bp.kind() == McntDefs.PROP_DIR) {
+                EnumProperty<Direction> dp = (EnumProperty<Direction>) bp.property();
+                state = state.setValue(dp, mirror.mirror(state.getValue(dp)));
+            }
         }
         return state;
     }
@@ -303,11 +696,22 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
      * <p>A block with only {@code STATE_FACING_6} or {@code STATE_FACING} (optionally plus
      * {@code STATE_WATERLOGGED}) therefore maps directly to {@code FACE_DOWN..FACE_EAST}
      * ({@code 0..5}). Returns {@link Msh2ShapeReader#STATE_DEFAULT} when no shape-bearing
-     * {@code stateBits} are set or {@code state == null}.
+     * {@code stateBits} are set or {@code state == null}. Followed by {@code STATE_DOUBLE_HALF}
+     * (1 bit, {@code lower=0, upper=1}) and any linked {@code MBSP} properties in declared order
+     * when called via {@link #stateKeyFor(BlockState)}.
      */
     public static int stateKeyFor(BlockState state, int stateBits) {
+        return stateKeyFor(state, stateBits, EMPTY_PROPS);
+    }
+
+    /** Computes the {@code MSH2} {@code state_key} including any linked {@code MBSP} properties. */
+    public int stateKeyFor(BlockState state) {
+        return stateKeyFor(state, this.stateBits, this.customProps);
+    }
+
+    private static int stateKeyFor(BlockState state, int stateBits, BoundProp[] customProps) {
         int shapeBits = stateBits & ~McntDefs.STATE_WATERLOGGED;
-        if (state == null || shapeBits == 0) {
+        if (state == null || (shapeBits == 0 && (customProps == null || customProps.length == 0))) {
             return Msh2ShapeReader.STATE_DEFAULT;
         }
         int key = 0;
@@ -349,8 +753,25 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         }
         if ((stateBits & McntDefs.STATE_TIER) != 0) {
             key |= (state.getValue(TIER) & 0x3) << shift;
+            shift += 2;
         }
-        return key;
+        if ((stateBits & McntDefs.STATE_DOUBLE_HALF) != 0) {
+            if (state.getValue(BlockStateProperties.DOUBLE_BLOCK_HALF) == DoubleBlockHalf.UPPER) {
+                key |= 1 << shift;
+            }
+            shift += 1;
+        }
+        if (customProps != null) {
+            for (BoundProp bp : customProps) {
+                int bits = bp.bits();
+                if (shift + bits > 15) {
+                    break;
+                }
+                key |= (bp.indexOf(state) & bp.mask()) << shift;
+                shift += bits;
+            }
+        }
+        return key >= Msh2ShapeReader.STATE_DEFAULT ? Msh2ShapeReader.STATE_DEFAULT : key;
     }
 
     private static int facingKeyFor(BlockState state, int stateBits) {
@@ -618,6 +1039,9 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
     public BlockState playerWillDestroy(Level level, BlockPos pos, BlockState state, Player player) {
         if (runtime != null) {
             int flags = (player != null && player.isCreative()) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
+            if (player != null && state != null && player.hasCorrectToolForDrops(state)) {
+                flags |= WorldEventGate.EV_FLAG_CAN_HARVEST;
+            }
             runtime.onBlockEvent(
                 level.isClientSide(),
                 false,

@@ -2223,7 +2223,7 @@ public final class HostCoreRuntimeTest {
         checkEq(0, Xxh64.le32(sum, 32), "i329: summary book pages");
 
         byte[] clamped = new byte[ItemDetailsCodec.SUMMARY_BYTES];
-        checkEq(36, ItemDetailsCodec.encodeSummary(clamped, 0, 64, 999, 100, 0xFF, 0L, 99, 0, 0), "i329: clamped summary");
+        checkEq(36, ItemDetailsCodec.encodeSummary(clamped, 0, 64, 999, 100, 0xFFFF, 0L, 99, 0, 0), "i329: clamped summary");
         checkEq(100, Xxh64.le32(clamped, 4), "i329: damage clamped");
         checkEq(ItemDetailsCodec.MAX_ENCHANTMENTS, Xxh64.le32(clamped, 24), "i329: ench clamped");
         checkEq(ItemDetailsCodec.FLAG_MASK, Xxh64.le32(clamped, 12), "i329: flags masked + HAS_OTHER");

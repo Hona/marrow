@@ -274,6 +274,19 @@ final class Mc264ItemDetails {
         if (stack.hasFoil()) {
             flags |= ItemDetailsCodec.FLAG_GLINT;
         }
+        net.minecraft.world.item.equipment.Equippable eq = stack.get(DataComponents.EQUIPPABLE);
+        if (eq != null) {
+            int slotCode = switch (eq.slot()) {
+                case HEAD -> ItemDetailsCodec.EQUIP_HEAD;
+                case CHEST -> ItemDetailsCodec.EQUIP_CHEST;
+                case LEGS -> ItemDetailsCodec.EQUIP_LEGS;
+                case FEET -> ItemDetailsCodec.EQUIP_FEET;
+                case BODY -> ItemDetailsCodec.EQUIP_BODY;
+                case SADDLE -> ItemDetailsCodec.EQUIP_SADDLE;
+                case MAINHAND, OFFHAND -> ItemDetailsCodec.EQUIP_HAND;
+            };
+            flags |= (slotCode << ItemDetailsCodec.FLAG_EQUIP_SLOT_SHIFT) & ItemDetailsCodec.FLAG_EQUIP_SLOT_MASK;
+        }
 
         String displayName = componentPlain(stack.getHoverName(), ItemDetailsCodec.MAX_NAME_BYTES);
         // Read DataComponents.CUSTOM_NAME directly because ItemStack.getCustomName() falls back

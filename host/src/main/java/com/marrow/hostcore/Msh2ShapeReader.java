@@ -65,8 +65,8 @@ public final class Msh2ShapeReader {
     /** Maximum coordinate of the canonical extended voxel range (96 = 1.5 blocks). */
     public static final short MAX_COORD = 96;
 
-    /** Highest standard 6-bit block-state key (63, covering 0..=63). */
-    public static final int MAX_STATE_KEY = 63;
+    /** Highest standard 12-bit block-state key (4095, covering 0..=4095). */
+    public static final int MAX_STATE_KEY = 4095;
 
     /** Fallback state_key matching any state without an explicit index entry (0xFFFF). */
     public static final int STATE_DEFAULT = 0xFFFF;

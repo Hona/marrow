@@ -1801,10 +1801,10 @@ public final class EventAndComponentTest {
         eq(WorldEventGate.EV_FLAG_SNEAKING & WorldEventGate.EV_FLAG_COMMITTED, 0, "sneaking/committed disjoint");
         eq(WorldEventGate.EV_FLAG_OFFHAND & WorldEventGate.EV_FLAG_COMMITTED, 0, "offhand/committed disjoint");
         eq(WorldEventGate.EV_FLAG_CREATIVE & WorldEventGate.EV_FLAG_COMMITTED, 0, "creative/committed disjoint");
-        int breakExtraMask = WorldEventGate.EV_FLAG_CREATIVE | WorldEventGate.EV_FLAG_COMMITTED;
-        eq(breakExtraMask, 0x0C, "break extra flags mask == 0x0C");
+        int breakExtraMask = WorldEventGate.EV_FLAG_CREATIVE | WorldEventGate.EV_FLAG_COMMITTED | WorldEventGate.EV_FLAG_CAN_HARVEST;
+        eq(breakExtraMask, 0x4C, "break extra flags mask == 0x4C");
         eq(WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | breakExtraMask,
-                0x0F, "combined event flags == 0x0F");
+                0x4F, "combined event flags == 0x4F");
 
         // Truth table for EV_BLOCK_BREAK across all (hand, sneaking, creative, committed) combinations.
         for (int hand = 0; hand <= 1; hand++) {
@@ -1827,15 +1827,15 @@ public final class EventAndComponentTest {
                         "packEventFlags break creative|committed h=" + hand + " s=" + isSneak);
                 eq(WorldEventGate.packEventFlags(WorldEventGate.EV_BLOCK_BREAK, hand, isSneak, -1),
                         base | breakExtraMask,
-                        "packEventFlags break allows only 0x0C from extraFlags h=" + hand + " s=" + isSneak);
+                        "packEventFlags break allows only 0x4C from extraFlags h=" + hand + " s=" + isSneak);
                 eq(WorldEventGate.packEventFlags(WorldEventGate.EV_BLOCK_BREAK, hand, isSneak, ~breakExtraMask),
                         base,
-                        "packEventFlags break masks all non-0x0C extraFlags h=" + hand + " s=" + isSneak);
+                        "packEventFlags break masks all non-0x4C extraFlags h=" + hand + " s=" + isSneak);
             }
         }
         // Single-bit sweep confirming bits 0..1 and 4..31 never leak from extraFlags.
         for (int bit = 0; bit < 32; bit++) {
-            int expected = (bit == 2 || bit == 3) ? (1 << bit) : 0;
+            int expected = (bit == 2 || bit == 3 || bit == 6) ? (1 << bit) : 0;
             eq(WorldEventGate.packEventFlags(WorldEventGate.EV_BLOCK_BREAK, 0, false, 1 << bit),
                     expected, "packEventFlags break single bit " + bit);
         }
@@ -2045,7 +2045,7 @@ public final class EventAndComponentTest {
         comGate.fire(comSink, FAKE_RESOLVER, false, true, 30L, WorldEventGate.EV_BLOCK_BREAK,
                 0L, 0, c2, 0, proxy, 1, true, null, WorldEventGate.EV_FLAG_CREATIVE);
         eq(comSink.lastEventFlags,
-                WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | breakExtraMask,
+                WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | WorldEventGate.EV_FLAG_CREATIVE | WorldEventGate.EV_FLAG_COMMITTED,
                 "passive 15-arg fire ORs EV_FLAG_COMMITTED with EV_FLAG_CREATIVE");
 
         comGate.fireAt(comSink, FAKE_RESOLVER, false, true, 30L, WorldEventGate.EV_BLOCK_BREAK,
@@ -2065,7 +2065,7 @@ public final class EventAndComponentTest {
 
         comGate.fireWithDefId(comSink, false, true, 30L, WorldEventGate.EV_BLOCK_BREAK,
                 0L, 0, c6, 0, 0, 99, 0, false, null, WorldEventGate.EV_FLAG_CREATIVE | (1 << 19));
-        eq(comSink.lastEventFlags, breakExtraMask,
+        eq(comSink.lastEventFlags, WorldEventGate.EV_FLAG_CREATIVE | WorldEventGate.EV_FLAG_COMMITTED,
                 "passive 15-arg fireWithDefId ORs EV_FLAG_COMMITTED, preserves creative, strips stray bits");
         eq(comSink.lastStateMeta, 0, "passive 15-arg fireWithDefId still normalizes vanilla stateMeta");
 

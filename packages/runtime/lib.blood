@@ -31,8 +31,10 @@ priv const RT_POLL_CONTROL_IDLE_INTERVAL_NS: u64 = 50_000_000u64
 priv const RT_EV_FLAG_CREATIVE: u32 = 4u32
 // EventContext.flags / HF_INTERACT_FLAGS bit 3 for committed, non-cancellable EV_BLOCK_BREAK.
 priv const RT_EV_FLAG_COMMITTED: u32 = 8u32
-// EventContext.flags / HF_INTERACT_FLAGS bits forwarded strictly on EV_BLOCK_BREAK (creative | committed = 12).
-priv const RT_EV_FLAG_BREAK_EXTRA_MASK: u32 = RT_EV_FLAG_CREATIVE | RT_EV_FLAG_COMMITTED
+// EventContext.flags / HF_INTERACT_FLAGS bit 6 for Player.hasCorrectToolForDrops on EV_BLOCK_BREAK.
+priv const RT_EV_FLAG_CAN_HARVEST: u32 = 64u32
+// EventContext.flags / HF_INTERACT_FLAGS bits forwarded strictly on EV_BLOCK_BREAK (creative | committed | can_harvest).
+priv const RT_EV_FLAG_BREAK_EXTRA_MASK: u32 = RT_EV_FLAG_CREATIVE | RT_EV_FLAG_COMMITTED | RT_EV_FLAG_CAN_HARVEST
 // EventContext.flags bit 4 marking meta_id as a 32-bit item component ID from HF_COMBAT_LOOT_DROPS.
 priv const RT_EV_FLAG_ITEM_META: u32 = 16u32
 priv const CFG_VESSEL_MMDL2_REGION: str = "vessel.mmdl2_region"
@@ -40,6 +42,7 @@ priv const CFG_VESSEL_MMDL2_REGION: str = "vessel.mmdl2_region"
 priv const RT_EV_MOD_CREATIVE: u16 = 32u16
 // EventRecord.mods bit 6 (after creative bit 5) for committed EV_BLOCK_BREAK.
 priv const RT_EV_MOD_COMMITTED: u16 = 64u16
+priv const RT_EV_MOD_CAN_HARVEST: u16 = 128u16
 
 /// Query opcode `14`: alias of `wire.QUERY_SHADER_STATE` returning the packed 124-byte
 /// little-endian active Bloodstream G-buffer and shadow state snapshot (`enabled: u8`,
@@ -2180,6 +2183,7 @@ priv fn rt_decode_server_event(
         let sneaking: bool = (ev.mods & 16u16) != 0u16
         let creative: bool = (ev.mods & RT_EV_MOD_CREATIVE) != 0u16
         let committed: bool = ev.kind == wire.EV_BLOCK_BREAK && (ev.mods & RT_EV_MOD_COMMITTED) != 0u16
+        let can_harvest: bool = ev.kind == wire.EV_BLOCK_BREAK && (ev.mods & RT_EV_MOD_CAN_HARVEST) != 0u16
         ctx.hook_id = rt_hook_bit_to_id(hook_bit)
         ctx.face = if face_raw <= 5u8 { face_raw } else { 0u8 }
         ctx.hand = hand
@@ -2187,6 +2191,7 @@ priv fn rt_decode_server_event(
             | (hand.to_u32() << 1u32)
             | (if creative { RT_EV_FLAG_CREATIVE } else { 0u32 })
             | (if committed { RT_EV_FLAG_COMMITTED } else { 0u32 })
+            | (if can_harvest { RT_EV_FLAG_CAN_HARVEST } else { 0u32 })
         ctx.x = x
         ctx.y = y
         ctx.z = z

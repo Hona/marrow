@@ -107,11 +107,11 @@ priv fn copy_record(
         copy_block(raw, view, idx, ns, path, decode_block(raw, at), mut b)
     } else if table == TBL_ITEM {
         let d: ItemDef = decode_item(raw, at)
+        let seq: u64 = b.items.len()
         let src_tab_count: u32 = view.count(TBL_CREATIVE_TAB)
         if d.tab_id < src_tab_count {
             let tab_at: u64 = view.tab_off[TBL_CREATIVE_TAB].to_u64() + d.tab_id.to_u64() * view.tab_stride[TBL_CREATIVE_TAB].to_u64()
             let src_tab_hash: u64 = wire.get_u64_le(raw, tab_at)
-            let seq: u64 = b.items.len()
             b.add_item(ns, path, d)
             stage_item_tab_hash(mut b, seq, src_tab_hash)
         } else {
@@ -119,6 +119,12 @@ priv fn copy_record(
                 d.tab_id = CREATIVE_TAB_UNASSIGNED
             }
             b.add_item(ns, path, d)
+        }
+        if view.item_meta(raw, idx) is .Some(im) {
+            let rep: str = if im.repair_len > 0u32 { pool_text(view, raw, im.repair_off, im.repair_len) } else { "" }
+            let ast: str = if im.equip_asset_len > 0u32 { pool_text(view, raw, im.equip_asset_off, im.equip_asset_len) } else { "" }
+            let snd: str = if im.equip_sound_len > 0u32 { pool_text(view, raw, im.equip_sound_off, im.equip_sound_len) } else { "" }
+            stage_item_meta(mut b, seq, rep, ast, snd, false, false)
         }
     } else if table == TBL_FLUID {
         b.add_fluid(ns, path, decode_fluid(raw, at))
@@ -216,7 +222,7 @@ priv fn merge_blob(
                     if text_bytes > view.str_pool_len.to_u64() {
                         return .Err(.InvalidInput { slot_idx: slot_idx, error: .PoolOutOfBounds })
                     }
-                } else if strict {
+                } else if strict && !(table == TBL_CREATIVE_TAB && ns == "minecraft") {
                     return .Err(.DuplicateId { slot_idx: slot_idx, table_idx: table.to_u32(), id_hash: key })
                 }
             } else if strict {

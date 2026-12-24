@@ -5343,15 +5343,17 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 35, "expected 35 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 68,
-            "expected 68 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 69,
-            "expected 69 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 70, "expected 70 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 69,
+            "expected 69 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 70,
+            "expected 70 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 71, "expected 71 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, false),
             "client targets AbstractContainerScreen");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, true),
             "dedicated server skips AbstractContainerScreen");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_OPTIONS, false), "client targets Options");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_OPTIONS, true), "dedicated server skips Options");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FOG_RENDERER, false), "client targets FogRenderer");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FOG_RENDERER, true), "dedicated server skips FogRenderer");
         for (String cls : List.of(
@@ -6187,6 +6189,13 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 ModelManager.apply calls onModelManagerApply");
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ModelManager");
+                    } else if (Mc264Hooks.CLS_OPTIONS.equals(internal)) {
+                        check(methodInvokes(patched, "<init>",
+                                "(Lnet/minecraft/client/Minecraft;Ljava/io/File;)V")
+                                .contains(Mc264Hooks.ADAPTER + ".appendModKeyMappings"),
+                            "patched 26.4.1 Options.<init> calls appendModKeyMappings");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 Options");
                     } else if (Mc264Hooks.CLS_MINECRAFT.equals(internal)) {
                         check(methodInvokes(patched, "onResourceLoadFinished",
                                 "(Lnet/minecraft/client/GameLoadCookie;)V")

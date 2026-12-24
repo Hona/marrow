@@ -45,8 +45,28 @@ public final class ItemDetailsCodec {
     public static final int FLAG_STORED_ENCHANTS = 8;
     /** {@code ItemDetails.flags} bit 4: stack shows the enchantment glow. */
     public static final int FLAG_GLINT = 16;
-    /** Bitmask of all defined {@code FLAG_*} bits. */
-    public static final int FLAG_MASK = 31;
+    /** Bit shift of the 3-bit {@code DataComponents.EQUIPPABLE} slot code in {@code flags} (bits {@code 5..7}). */
+    public static final int FLAG_EQUIP_SLOT_SHIFT = 5;
+    /** Bitmask of the 3-bit {@code DataComponents.EQUIPPABLE} slot code in {@code flags} (bits {@code 5..7}). */
+    public static final int FLAG_EQUIP_SLOT_MASK = 7 << 5;
+    /** Equippable slot code: no {@code EQUIPPABLE} component. */
+    public static final int EQUIP_NONE = 0;
+    /** Equippable slot code: {@code HEAD} (matches {@link ItemDef88#ARMOR_HEAD}). */
+    public static final int EQUIP_HEAD = 1;
+    /** Equippable slot code: {@code CHEST} (matches {@link ItemDef88#ARMOR_CHEST}). */
+    public static final int EQUIP_CHEST = 2;
+    /** Equippable slot code: {@code LEGS} (matches {@link ItemDef88#ARMOR_LEGS}). */
+    public static final int EQUIP_LEGS = 3;
+    /** Equippable slot code: {@code FEET} (matches {@link ItemDef88#ARMOR_FEET}). */
+    public static final int EQUIP_FEET = 4;
+    /** Equippable slot code: {@code BODY}. */
+    public static final int EQUIP_BODY = 5;
+    /** Equippable slot code: {@code SADDLE}. */
+    public static final int EQUIP_SADDLE = 6;
+    /** Equippable slot code: {@code MAINHAND} or {@code OFFHAND}. */
+    public static final int EQUIP_HAND = 7;
+    /** Bitmask of all defined {@code FLAG_*} bits (including {@link #FLAG_EQUIP_SLOT_MASK}). */
+    public static final int FLAG_MASK = 255;
 
     /** Maximum enchantments encoded per stack ({@code 64}). */
     public static final int MAX_ENCHANTMENTS = 64;

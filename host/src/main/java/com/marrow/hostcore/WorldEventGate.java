@@ -86,6 +86,11 @@ public final class WorldEventGate {
      * automatically set when dispatched with {@code fromPassiveRemoval == true}.
      */
     public static final int EV_FLAG_COMMITTED = 1 << 3;
+    /**
+     * Event flag indicating the breaking player holds a valid tool for drops (bit {@code 6},
+     * {@code Player.hasCorrectToolForDrops(state)}). Applied strictly on {@link #EV_BLOCK_BREAK}.
+     */
+    public static final int EV_FLAG_CAN_HARVEST = 1 << 6;
 
     private final long[] ringTick = new long[DEDUP_SLOTS];
     private final int[] ringKind = new int[DEDUP_SLOTS];
@@ -778,7 +783,7 @@ public final class WorldEventGate {
     public static int packEventFlags(int eventKind, int handOrdinal, boolean sneaking, int extraFlags) {
         int flags = (sneaking ? EV_FLAG_SNEAKING : 0) | ((handOrdinal & 1) != 0 ? EV_FLAG_OFFHAND : 0);
         if (eventKind == EV_BLOCK_BREAK) {
-            flags |= extraFlags & (EV_FLAG_CREATIVE | EV_FLAG_COMMITTED);
+            flags |= extraFlags & (EV_FLAG_CREATIVE | EV_FLAG_COMMITTED | EV_FLAG_CAN_HARVEST);
         } else if (eventKind == EV_BLOCK_PLACE || eventKind == EV_BLOCK_INTERACT) {
             flags |= extraFlags & EV_FLAG_CREATIVE;
         }

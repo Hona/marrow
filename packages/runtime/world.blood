@@ -757,6 +757,8 @@ priv const RT_REDSTONE_DRAIN_MAX: u32 = 1024u32
 pub fn rt_pending_redstone_clear(mut b: HostBridge) {
     b.pending_redstone_actions.clear()
     world_mirror.redstone_override_clear_all(mut b.redstone_watched)
+    b.redstone_watch_order.clear()
+    b.redstone_watch_head = 0u64
     b.redstone_mirror_ring_addr = 0u64
     b.redstone_mirror_ring_len = 0u64
     b.redstone_mirror_ring_cfg = ""
@@ -931,9 +933,17 @@ pub fn rt_sync_redstone_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys
 priv fn rtw_redstone_get(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> u8 needs { sys.SysC } {
     if rt_bridge_uses_live_world(b) {
         let _synced: u32 = rt_sync_redstone_mirror_from_bridge(mut b)
-        if world_mirror.redstone_override_get(b.redstone_watched, dim, x, y, z).is_none()
-            && world_mirror.redstone_override_count(b.redstone_watched) < RT_REDSTONE_MAX_WATCHED
-        {
+        if world_mirror.redstone_override_get(b.redstone_watched, dim, x, y, z).is_none() {
+            if b.redstone_watch_order.len() >= RT_REDSTONE_MAX_WATCHED {
+                let ev_idx: u64 = b.redstone_watch_head % RT_REDSTONE_MAX_WATCHED
+                let (od, ox, oy, oz): (i32, i32, i32, i32) = b.redstone_watch_order[ev_idx]
+                let _cw: bool = world_mirror.redstone_override_clear(mut b.redstone_watched, od, ox, oy, oz)
+                let _co: bool = world_mirror.redstone_override_clear(mut b.world_mirror.redstone_overrides, od, ox, oy, oz)
+                b.redstone_watch_order[ev_idx] = (dim, x, y, z)
+                b.redstone_watch_head = (ev_idx + 1u64) % RT_REDSTONE_MAX_WATCHED
+            } else {
+                b.redstone_watch_order.push((dim, x, y, z))
+            }
             let _w: bool = world_mirror.redstone_override_set(mut b.redstone_watched, dim, x, y, z, 1u8)
             if rt_stage_pending_redstone_action(mut b, dim, x, y, z, RT_REDSTONE_OP_WATCH, 0u8) {
                 let _fl: u64 = rt_flush_pending_redstone_actions(mut b)
