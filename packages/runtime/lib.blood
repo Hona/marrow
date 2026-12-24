@@ -5086,6 +5086,8 @@ priv fn drain_agent_actions(
             && ck != CFG_CLIENT_COMMAND_REGION
             && ck != CFG_REGISTRY_IDS_STATIC_REGION
             && ck != CFG_REGISTRY_IDS_DYNAMIC_REGION
+            && ck != CFG_HOST_LOCALE_REGION
+            && ck != CFG_HOST_SPRITES_REGION
             && ck != CFG_RENDERED_SECTIONS_REGION
             && ck != CFG_BLOODSTREAM_GEOM_DRAWN
             && ck != CFG_BLOODSTREAM_GPU_STATS
@@ -8924,6 +8926,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_hud_clear_local(mut b_sl62[0u64])
     rt_recipes_reset_shutdown(mut b_sl62[0u64])
     rt_registry_ids_reset_shutdown(mut b_sl62[0u64])
+    rt_host_assets_reset_shutdown(mut b_sl62[0u64])
     rt_block_changes_clear_local(mut b_sl62[0u64])
     rt_world_meta_clear_local(mut b_sl62[0u64])
     b_sl62[0u64].sim.block_acks_sent = 0u32
@@ -11154,6 +11157,10 @@ priv fn apply_config_inner(
         return if rt_apply_registry_ids_region(val, false) { 0i32 } else { -2i32 }
     } else if key == CFG_REGISTRY_IDS_DYNAMIC_REGION {
         return if rt_apply_registry_ids_region(val, true) { 0i32 } else { -2i32 }
+    } else if key == CFG_HOST_LOCALE_REGION {
+        return if rt_apply_host_locale_region(val) { 0i32 } else { -2i32 }
+    } else if key == CFG_HOST_SPRITES_REGION {
+        return if rt_apply_host_sprites_region(val) { 0i32 } else { -2i32 }
     } else if key == CFG_BLOODSTREAM_GEOM_DRAWN {
         let .Some(drawn) = parse_bool_cfg(val) else {
             return -2i32
@@ -11665,6 +11672,8 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         && key != CFG_CLIENT_COMMAND_REGION
         && key != CFG_REGISTRY_IDS_STATIC_REGION
         && key != CFG_REGISTRY_IDS_DYNAMIC_REGION
+        && key != CFG_HOST_LOCALE_REGION
+        && key != CFG_HOST_SPRITES_REGION
         && key != CFG_RENDERED_SECTIONS_REGION
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
         && key != CFG_BLOODSTREAM_GPU_STATS

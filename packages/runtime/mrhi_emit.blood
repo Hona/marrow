@@ -1554,6 +1554,17 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
     rt_box_put<HostBridge>(bh, move b_bx3)
 }
 
+/// Computes the exact `ui48` orthographic projection extent `(proj_w, proj_h, gui_scale)` in
+/// logical GUI pixels, matching vanilla `GuiRenderer` (`(float) fbw / gui_scale`) so overlays stay
+/// pixel-aligned when `fbw` or `fbh` is not evenly divisible by `gui_scale`.
+@budget(max_heap_allocs: 0)
+pub fn compute_mrhi_ui_projection(fbw: i32, fbh: i32, ctx_w: i32, ctx_h: i32, gui_scale: f32) -> (f32, f32, f32) {
+    let gs: f32 = if gui_scale > 0.0f32 && std.f32.is_finite(gui_scale) { gui_scale } else { 1.0f32 }
+    let vw: f32 = if fbw > 0i32 { fbw.to_f32() / gs } else if ctx_w > 0i32 { ctx_w.to_f32() } else { 1.0f32 }
+    let vh: f32 = if fbh > 0i32 { fbh.to_f32() / gs } else if ctx_h > 0i32 { ctx_h.to_f32() } else { 1.0f32 }
+    (vw, vh, gs)
+}
+
 /// Encodes a batch of 48-byte `UiInstance48` records into a single-draw-call color-only `MRHI` v1 stream.
 /// Submit with `rhi.MRHI_SUBMIT_FLAG_POST_GUI`.
 pub fn build_mrhi_ui_stream(
@@ -2327,9 +2338,9 @@ pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sy
 
     let drew: bool = false
     if count > 0u32 && ctx_sl4[0u64].inst_bytes_48.len() >= count.to_u64() * 48u64 {
-        let vw: f32 = if ctx_sl4[0u64].width > 0i32 { ctx_sl4[0u64].width.to_f32() } else { fbw.to_f32() }
-        let vh: f32 = if ctx_sl4[0u64].height > 0i32 { ctx_sl4[0u64].height.to_f32() } else { fbh.to_f32() }
-        let gs: f32 = if ctx_sl4[0u64].gui_scale > 0.0f32 && std.f32.is_finite(ctx_sl4[0u64].gui_scale) { ctx_sl4[0u64].gui_scale } else { 1.0f32 }
+        let (vw, vh, gs): (f32, f32, f32) = compute_mrhi_ui_projection(
+            fbw, fbh, ctx_sl4[0u64].width, ctx_sl4[0u64].height, ctx_sl4[0u64].gui_scale,
+        )
         let use_arena_ui: bool = b_sl5[0u64].mrhi_arena_addr != 0u64
         let want_cap: u64 = if use_arena_ui { MRHI_ARENA_EMIT_BUF_BYTES } else { MRHI_EMIT_BUF_BYTES }
         let max_batch: u32 = if use_arena_ui { MRHI_ARENA_UI_MAX_BATCH_INSTS } else { MRHI_UI_MAX_BATCH_INSTS }

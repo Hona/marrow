@@ -260,6 +260,7 @@ public final class Mc264BlockAppearance {
             capturingBlockAtlas = false;
         }
         flushPending(ad, mc, mc.getModelManager(), true);
+        Mc264HostAssets.onResourceLoadFinished(ad, mc);
     }
 
     /** Called when {@code Minecraft.updateLevelInEngines} changes the active {@link ClientLevel}. */
