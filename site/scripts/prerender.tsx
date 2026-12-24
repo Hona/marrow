@@ -835,7 +835,7 @@ async function main() {
         if (apiHeadTags) {
           html = html.replace("</head>", () => `    ${apiHeadTags}\n  </head>`);
         }
-      } else if (route.url === "/playground") {
+      } else if (route.url === "/playground" || route.url === "/changelog") {
         const monoAnchor = html.search(/<link\b[^>]*\bhref=["']\/fonts\/geist\.woff2["'][^>]*>/i);
         if (monoAnchor >= 0) {
           html = html.slice(0, monoAnchor) + `${DOCS_MONO_PRELOAD}\n    ` + html.slice(monoAnchor);
