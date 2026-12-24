@@ -3823,6 +3823,20 @@ public final class MarrowBridge {
         return true;
     }
 
+    /**
+     * Logs a message box in place of showing it in headless mode. Returns {@code false}, which tells the caller that
+     * nobody answered it.
+     */
+    public static boolean suppressHeadlessMessageBox(CharSequence title, CharSequence message) {
+        System.err.println("[Marrow] Suppressed message box in headless mode: " + title + ": " + message);
+        return false;
+    }
+
+    /** {@link #suppressHeadlessMessageBox(CharSequence, CharSequence)} for SDL's NUL terminated UTF-8. */
+    public static boolean suppressHeadlessMessageBox(ByteBuffer title, ByteBuffer message) {
+        return suppressHeadlessMessageBox(decodeUtf8CString(title), decodeUtf8CString(message));
+    }
+
     /** Suppresses {@code SDLMisc.SDL_OpenURL(CharSequence)} in headless mode and logs the target. */
     public static boolean suppressHeadlessOpenUrl(CharSequence url) {
         System.err.println("[Marrow] Suppressed SDL_OpenURL in headless mode: " + (url == null ? "<null>" : url));

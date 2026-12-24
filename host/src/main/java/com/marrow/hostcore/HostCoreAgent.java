@@ -72,6 +72,8 @@ public final class HostCoreAgent {
     public static final String SDL_CLIPBOARD_INTERNAL_NAME = "org/lwjgl/sdl/SDLClipboard";
     /** Internal JVM name of LWJGL 3's SDL3 miscellaneous entry-point class. */
     public static final String SDL_MISC_INTERNAL_NAME = "org/lwjgl/sdl/SDLMisc";
+    /** Internal JVM name of LWJGL 3's SDL3 message box entry-point class. */
+    public static final String SDL_MESSAGE_BOX_INTERNAL_NAME = "org/lwjgl/sdl/SDLMessageBox";
     private static final String SDL_PROPERTIES_INTERNAL_NAME = "org/lwjgl/sdl/SDLProperties";
 
     // SDL3 window flag and property constants verified against org.lwjgl.sdl.SDLVideo (Minecraft 26.4.1).
@@ -170,7 +172,8 @@ public final class HostCoreAgent {
         return SDL_VIDEO_INTERNAL_NAME.equals(internalName)
             || SDL_MOUSE_INTERNAL_NAME.equals(internalName)
             || SDL_CLIPBOARD_INTERNAL_NAME.equals(internalName)
-            || SDL_MISC_INTERNAL_NAME.equals(internalName);
+            || SDL_MISC_INTERNAL_NAME.equals(internalName)
+            || SDL_MESSAGE_BOX_INTERNAL_NAME.equals(internalName);
     }
 
     /** Returns {@code true} when {@code internalName} is any windowing/desktop class patched in headless mode. */
@@ -517,6 +520,70 @@ public final class HostCoreAgent {
             }
         });
         return matched[0] ? out : null;
+    }
+
+    /**
+     * Patches {@code org/lwjgl/sdl/SDLMessageBox} bytecode so a headless run shows no dialog, as on a fatal startup
+     * error. The text goes to stderr and every form reports that the box was not shown, so {@code MessageBox.error}
+     * returns at once and {@code MessageBox.errorWithContinue} answers "do not continue".
+     *
+     * @return patched classfile bytes, or {@code null} when {@code classfileBuffer} is {@code null}
+     *         or required {@code SDL_ShowMessageBox} / {@code SDL_ShowSimpleMessageBox} methods are missing
+     */
+    public static byte[] patchHeadlessSdlMessageBox(byte[] classfileBuffer) {
+        return patchHeadlessSdlMessageBox(classfileBuffer, null);
+    }
+
+    static byte[] patchHeadlessSdlMessageBox(byte[] classfileBuffer, ClassLoader loader) {
+        if (classfileBuffer == null) {
+            return null;
+        }
+        ClassFile cf = headlessClassFile(loader);
+        boolean[] matched = { false, false };
+        byte[] out = cf.transformClass(cf.parse(classfileBuffer), (cb, ce) -> {
+            if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                String name = mm.methodName().stringValue();
+                Consumer<CodeBuilder> report = reportMessageBox(name, mm.methodType().stringValue());
+                if (report != null) {
+                    matched[0] |= name.equals("SDL_ShowMessageBox");
+                    matched[1] |= name.equals("SDL_ShowSimpleMessageBox");
+                    cb.transformMethod(mm, replaceCode(report));
+                    return;
+                }
+            }
+            cb.with(ce);
+        });
+        return (matched[0] && matched[1]) ? out : null;
+    }
+
+    /** The body that replaces one form of a message box, or {@code null} for any other method. */
+    private static Consumer<CodeBuilder> reportMessageBox(String name, String desc) {
+        ClassDesc bridge = ClassDesc.ofInternalName(BRIDGE_INTERNAL_NAME);
+        MethodTypeDesc text = MethodTypeDesc.ofDescriptor("(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Z");
+        MethodTypeDesc utf8 = MethodTypeDesc.ofDescriptor("(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)Z");
+        Consumer<CodeBuilder> load = switch (name + desc) {
+            case "SDL_ShowSimpleMessageBox(ILjava/lang/CharSequence;Ljava/lang/CharSequence;J)Z",
+                 "SDL_ShowSimpleMessageBox(ILjava/nio/ByteBuffer;Ljava/nio/ByteBuffer;J)Z" ->
+                code -> code.aload(1).aload(2);
+            case "SDL_ShowMessageBox(Lorg/lwjgl/sdl/SDL_MessageBoxData;Ljava/nio/IntBuffer;)Z" -> code -> {
+                ClassDesc data = ClassDesc.ofInternalName("org/lwjgl/sdl/SDL_MessageBoxData");
+                MethodTypeDesc string = MethodTypeDesc.ofDescriptor("()Ljava/lang/String;");
+                code.aload(0).invokevirtual(data, "titleString", string)
+                    .aload(0).invokevirtual(data, "messageString", string);
+            };
+            // Raw pointers: only the forms above call them, and those no longer do.
+            case "nSDL_ShowSimpleMessageBox(IJJJ)Z", "nSDL_ShowMessageBox(JJ)Z" ->
+                code -> code.ldc("raw pointers").ldc("text not read");
+            default -> null;
+        };
+        if (load == null) {
+            return null;
+        }
+        boolean buffers = desc.startsWith("(ILjava/nio/ByteBuffer;");
+        return code -> {
+            load.accept(code);
+            code.invokestatic(bridge, "suppressHeadlessMessageBox", buffers ? utf8 : text).ireturn();
+        };
     }
 
     /** Lightweight {@link ClassFileTransformer} applying {@link #patchHeadlessGlfw(byte[])} to {@code org/lwjgl/glfw/GLFW}. */
@@ -979,6 +1046,7 @@ public final class HostCoreAgent {
                         case SDL_MOUSE_INTERNAL_NAME -> patchHeadlessSdlMouse(classfileBuffer, loader);
                         case SDL_CLIPBOARD_INTERNAL_NAME -> patchHeadlessSdlClipboard(classfileBuffer, loader);
                         case SDL_MISC_INTERNAL_NAME -> patchHeadlessSdlMisc(classfileBuffer, loader);
+                        case SDL_MESSAGE_BOX_INTERNAL_NAME -> patchHeadlessSdlMessageBox(classfileBuffer, loader);
                         default -> null;
                     };
                 } catch (Throwable t) {
