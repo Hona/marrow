@@ -758,12 +758,22 @@ pub fn rt_sync_live_world_from_cached_frame(
     let inv_updated: bool = if b.world_borrowed {
         let _ok: bool = world_mirror.sync_frame_scalars(mut b.world_mirror, core.frame.bytes)
         let _em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
-        let _pid: u32 = rt_sync_player_item_details_from_bridge(mut b)
         let _pm: u32 = rt_sync_port_mirror_from_bridge(mut b)
-        rt_inv_sync_into_bridge(core.frame.bytes, mut b.inv, mut b.world_mirror.players)
+        // Sync inventory before draining MID1 so set_player_slot clears stale MID1 entries
+        // and new MID1 records pair with the updated slot item_hash instead of the old one.
+        let updated: bool = rt_inv_sync_into_bridge(core.frame.bytes, mut b.inv, mut b.world_mirror.players)
+        if updated {
+            rt_record_known_max_stacks_from_inv(mut b)
+        }
+        let _pid: u32 = rt_sync_player_item_details_from_bridge(mut b)
+        updated
     } else {
         let _ok: bool = world_mirror.sync_frame_scalars(mut core.world_mirror, core.frame.bytes)
-        rt_inv_sync_into_bridge(core.frame.bytes, mut b.inv, mut core.world_mirror.players)
+        let updated: bool = rt_inv_sync_into_bridge(core.frame.bytes, mut b.inv, mut core.world_mirror.players)
+        if updated {
+            rt_record_known_max_stacks_from_inv(mut b)
+        }
+        updated
     }
     if inv_updated {
         core.inv = rt_inv_state_clone(b.inv)

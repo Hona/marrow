@@ -1749,24 +1749,29 @@ priv const REHEARSAL_SCRATCH_BYTES: u64 = wire.HOST_FRAME_BYTES + wire.PACKET_AR
 // its ports. Nothing done on it reaches the game. Without command rings and OpenGL the services
 // accept a call and only record it. Without a frame and a packet arena they answer differently, so
 // the copy gets its own in `scratch`.
-priv fn host_copy(b: HostBridge, slot: u32, run_len: u32, scratch: u64) -> HostBridge needs { RtC } {
-    let out: HostBridge = b.clone()
-    out.ring_routes = ring_routes_empty()
-    out.cmd_ring_addr = 0u64
-    out.gl_ready = false
+priv fn host_copy_boxed(b: HostBridge, slot: u32, run_len: u32, scratch: u64) -> std.Box<HostBridge> needs { RtC } {
+    let out_bx: std.Box<HostBridge> = std.Box.new<HostBridge>(b.clone())
+    let out_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut out_bx)
+    out_sl[0u64].ring_routes = ring_routes_empty()
+    out_sl[0u64].cmd_ring_addr = 0u64
+    out_sl[0u64].gl_ready = false
     if b.frame_addr != 0u64 {
         RtC.mrt_mem_copy_raw(scratch, b.frame_addr, wire.HOST_FRAME_BYTES)
-        out.frame_addr = scratch
+        out_sl[0u64].frame_addr = scratch
     }
     if b.packet_arena_addr != 0u64 {
-        out.packet_arena_addr = scratch + wire.HOST_FRAME_BYTES
+        out_sl[0u64].packet_arena_addr = scratch + wire.HOST_FRAME_BYTES
     }
     let i: u32 = 0u32
     while i < run_len {
-        let _removed: u64 = world_mirror.PortBus.unregister_mod(mut out.port_bus, (slot + i).to_u16())
+        let _removed: u64 = world_mirror.PortBus.unregister_mod(mut out_sl[0u64].port_bus, (slot + i).to_u16())
         i += 1u32
     }
-    out
+    out_bx
+}
+
+priv fn screen_copy_boxed(ctx: ui.UiContext) -> std.Box<ui.UiContext> {
+    std.Box.new<ui.UiContext>(ctx.clone())
 }
 
 // Starts `next` on a copy of the host while the running module keeps its place, then drops the copy.
@@ -1788,11 +1793,19 @@ priv fn rehearse_module(
     defer RtC.mrt_free(scratch)
     let bh: u64 = bridge_handle()
     let uh: u64 = ui_handle()
-    let host: HostBridge = rt_slot_take<HostBridge>(bh)
-    queue_denial_logs(mut host)
-    rt_slot_put<HostBridge>(bh, host_copy(host, slot, run_len, scratch))
-    let screen: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-    rt_slot_put<ui.UiContext>(uh, screen.clone())
+    let host_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let host_copy_bx: std.Box<HostBridge> = {
+        let host_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut host_bx)
+        queue_denial_logs(mut host_sl[0u64])
+        host_copy_boxed(host_sl[0u64], slot, run_len, scratch)
+    }
+    rt_box_put<HostBridge>(bh, move host_copy_bx)
+    let screen_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let screen_copy_bx: std.Box<ui.UiContext> = {
+        let screen_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut screen_bx)
+        screen_copy_boxed(screen_sl[0u64])
+    }
+    rt_box_put<ui.UiContext>(uh, move screen_copy_bx)
 
     let was_per_slot: bool = slot < MAX_MOD_SLOTS && ldr.per_slot_dispatch[slot.to_u64()]
     let snap_active: Vec<bool> = Vec.with_capacity<bool>(if was_per_slot { run_len.to_u64() } else { 0u64 })
@@ -1860,14 +1873,16 @@ priv fn rehearse_module(
         }
     }
 
-    let _screen_copy: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-    rt_slot_put<ui.UiContext>(uh, move screen)
-    let used: HostBridge = rt_slot_take<HostBridge>(bh)
+    let _screen_copy_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    rt_box_put<ui.UiContext>(uh, move screen_bx)
+    let used_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     if started is .Err {
-        queue_denial_logs(mut used)
-        host.pending_logs = std.mem.take<Vec<PendingLog>>(mut used.pending_logs)
+        let used_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut used_bx)
+        let host_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut host_bx)
+        queue_denial_logs(mut used_sl[0u64])
+        host_sl2[0u64].pending_logs = std.mem.take<Vec<PendingLog>>(mut used_sl[0u64].pending_logs)
     }
-    rt_slot_put<HostBridge>(bh, move host)
+    rt_box_put<HostBridge>(bh, move host_bx)
     started
 }
 
@@ -4509,31 +4524,7 @@ priv fn svc_dispatch_admin(
         let b_sl42: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx42)
         b_sl42[0u64].sim.broadcasts.push(msg.clone())
         let raw: [u8] = msg
-        if b_sl42[0u64].ring_routes.is_dual {
-            let target: u64 = b_sl42[0u64].ring_routes.server_cmd
-            if target == 0u64 {
-                let _d: bool = dual_ring_diag_push(
-                    b_sl42[0u64].diag_ring_addr,
-                    DIAG_SEV_WARN,
-                    DIAG_NO_MOD_SLOT,
-                    "CMD_RING_UNBOUND",
-                    "command opcode=${wire.CMD_CHAT} has no bound domain ring",
-                )
-            } else if !dual_ring_cmd_push(target, wire.CMD_CHAT, 1u16, raw) {
-                let _d: bool = dual_ring_diag_push(
-                    b_sl42[0u64].diag_ring_addr,
-                    DIAG_SEV_ERROR,
-                    DIAG_NO_MOD_SLOT,
-                    "CMD_RING_FULL",
-                    "command ring full: dropped opcode=${wire.CMD_CHAT}",
-                )
-            }
-        } else {
-            let ring: u64 = if b_sl42[0u64].ring_routes.legacy_cmd != 0u64 { b_sl42[0u64].ring_routes.legacy_cmd } else { b_sl42[0u64].cmd_ring_addr }
-            if ring != 0u64 {
-                let _ok: bool = legacy_cmd_push(ring, wire.CMD_CHAT, 1u16, raw)
-            }
-        }
+        let _ok: bool = rt_bridge_cmd_push_domain(b_sl42[0u64], CMD_DOMAIN_SERVER, wire.CMD_CHAT, 1u16, raw)
         abi_vtable.SVC_ERR_OK
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
@@ -6728,6 +6719,9 @@ priv fn svc_sim_record_component_intern(mut st: marrow.SimState, meta_id: u32, p
 }
 
 priv fn svc_ww_component_intern(mut b: HostBridge, meta_id: u32, payload: [u8]) -> bool needs { sys.SysC } {
+    if rt_consume_fuzz_fault(mut b, FUZZ_FAULT_COMPONENT_INTERN) {
+        return false
+    }
     if rt_bridge_has_server_cmd_ring(b) {
         if b.pending_component_interns.len() > 0u64 {
             let _flushed: u64 = rt_flush_pending_component_interns(mut b)
