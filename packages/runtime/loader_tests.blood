@@ -8467,3 +8467,425 @@ test "f1_net_send_server_sender_stamp_and_peek_targeted_pop" {
         assert raw_packet_peek_head(c2s, mut pbuf) is .None
     }
 }
+
+priv struct MockPerSlotState {
+    priv loaded: Vec<str>
+    priv hdr_hooks: u64
+    priv hdr_caps: u64
+    priv trap_offset: u32
+    priv trap_enabled: bool
+    priv trap_seq: u32
+    priv dispatch_counts: [u32; 4]
+    priv dispatch_dyn_slots: Vec<u32>
+    priv serialized_offsets: Vec<u32>
+    priv retired_slots: Vec<u32>
+}
+
+priv fn mock_per_slot_header(hooks: u64, caps: u64, id_hash: u64) -> [u8; 88] {
+    let hdr: abi_vtable.BmodHeader = abi_vtable.bmod_header_empty()
+    hdr.hooks_mask = hooks
+    hdr.caps_required = caps
+    hdr.mod_id_hash = id_hash
+    hdr.fn_dispatch = abi_vtable.BMOD_FN_DISPATCH_PER_SLOT
+    let out: [u8; 88] = [0u8; 88]
+    assert abi_vtable.bmod_header_encode(hdr, mut out)
+    out
+}
+
+priv layer MockPerSlotDyn(h: u64): LoaderDyn needs { sys.SysC } {
+    fn load_slot(dyn_slot: u32, path_bytes: [u8], _shadow_bytes: [u8]) -> i32 {
+        let st: MockPerSlotState = std.hot.box_take<MockPerSlotState>(h)
+        st.loaded[dyn_slot.to_u64()] = bytes_to_str(path_bytes)
+        std.hot.box_put<MockPerSlotState>(h, move st)
+        0i32
+    }
+    fn call(dyn_slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        let st: MockPerSlotState = std.hot.box_take<MockPerSlotState>(h)
+        defer std.hot.box_put<MockPerSlotState>(h, move st)
+        let path: str = st.loaded[dyn_slot.to_u64()].clone()
+        if op == wire.BMOD_OP_ABI_VER {
+            return abi_vtable.ABI_VTABLE_VERSION.to_i64()
+        }
+        if op == wire.BMOD_OP_EXPORT_VTBL {
+            sys.SysC.msys_mem_write(a0, mock_per_slot_header(st.hdr_hooks, st.hdr_caps, 0x5460_0001u64))
+            return abi_vtable.BMOD_HEADER_BYTES.to_i64()
+        }
+        if op == wire.BMOD_OP_INIT {
+            if path == "bad.so" {
+                mock_write_trap(mut trap_out, "rehearsal init boom")
+            }
+            return 0i64
+        }
+        if op == wire.BMOD_OP_SERIALIZE {
+            if (a1 & abi_vtable.BMOD_DISPATCH_SLOT_TAG) != 0u64 {
+                let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64).to_u32()
+                st.serialized_offsets.push(off)
+                let rec: [u8; 8] = [0u8; 8]
+                wire.put_u32_le(mut rec, 0u64, off)
+                wire.put_u32_le(mut rec, 4u64, 0u32)
+                sys.SysC.msys_mem_write(a0, rec)
+                return 8i64
+            }
+            return 0i64
+        }
+        if op == wire.BMOD_OP_DESERIALIZE {
+            return 0i64
+        }
+        if op == wire.BMOD_OP_DISPATCH {
+            assert (a1 & abi_vtable.BMOD_DISPATCH_SLOT_TAG) != 0u64
+            let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64).to_u32()
+            let hook_bit: u64 = a1 & abi_vtable.VALID_HOOKS_MASK
+            assert hook_bit == wire.HOOK_CLIENT_TICK
+            if off < 4u32 {
+                st.dispatch_counts[off.to_u64()] += 1u32
+            }
+            st.dispatch_dyn_slots.push(dyn_slot)
+            if st.trap_enabled && path != "fixed.so" && off == st.trap_offset {
+                st.trap_seq += 1u32
+                mock_write_trap(mut trap_out, "boom #${st.trap_seq}")
+            }
+            return 0i64
+        }
+        0i64
+    }
+    fn retire_slot(dyn_slot: u32) -> str {
+        let st: MockPerSlotState = std.hot.box_take<MockPerSlotState>(h)
+        st.loaded[dyn_slot.to_u64()] = ""
+        st.retired_slots.push(dyn_slot)
+        std.hot.box_put<MockPerSlotState>(h, move st)
+        ""
+    }
+}
+
+priv layer MockVarClock(now_h: u64): std.sys.Clock {
+    fn now() -> u64 {
+        let v: u64 = std.hot.box_take<u64>(now_h)
+        std.hot.box_put<u64>(now_h, v)
+        v
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0i64 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn lt_set_clock(now_h: u64, ns: u64) {
+    let _old: u64 = std.hot.box_take<u64>(now_h)
+    std.hot.box_put<u64>(now_h, ns)
+}
+
+priv fn lt_agent_get(mut srv: agent.AgentServer, mut frame: wire.HostFrame, gpu_ctx: gpu.GpuPipeline, path: str) -> str {
+    let tok: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    srv.port = 41234u32
+    srv.token = tok.clone()
+    let req: str = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${tok}\r\n\r\n"
+    let raw: [u8] = req
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let .Some(resp) = agent.dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, raw) else {
+        assert false
+        return ""
+    }
+    bytes_to_str(resp.view_of())
+}
+
+test "per_slot_fused_pack_isolates_trapping_child_and_reports_quarantine" {
+    provide { sys.SysC, RtC } {
+        assert RtC.mrt_try_enter() == 1i32
+        defer RtC.mrt_leave()
+        ensure_slots()
+        rt_gl_aux_reset_offline()
+        RtC.mrt_slot_caps_reset_all()
+        defer {
+            RtC.mrt_slot_caps_reset_all()
+            rt_gl_aux_reset_offline()
+        }
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        defer {
+            let _mine: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert f_addr != 0u64
+        defer RtC.mrt_free(f_addr)
+        let dg: u64 = lt_alloc_ring(1024u64)
+        defer RtC.mrt_free(dg)
+        raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+
+        let all: u64 = abi_vtable.SVC_ALL_MASK
+        let pack_caps: u64 = manifest.caps_to_svc_mask(
+            manifest.CAP_HUD | manifest.CAP_INPUT | manifest.CAP_WORLD_READ | manifest.CAP_WORLD_WRITE,
+        )
+        let st_h: u64 = std.hot.box_new<MockPerSlotState>(MockPerSlotState {
+            loaded: Vec.filled<str>(256u64, ""),
+            hdr_hooks: wire.HOOK_CLIENT_TICK,
+            hdr_caps: pack_caps,
+            trap_offset: 1u32,
+            trap_enabled: true,
+            trap_seq: 0u32,
+            dispatch_counts: [0u32; 4],
+            dispatch_dyn_slots: Vec.new<u32>(),
+            serialized_offsets: Vec.new<u32>(),
+            retired_slots: Vec.new<u32>(),
+        })
+        defer {
+            let _drop_st: MockPerSlotState = std.hot.box_take<MockPerSlotState>(st_h)
+        }
+        let now_h: u64 = std.hot.box_new<u64>(0u64)
+        defer {
+            let _drop_now: u64 = std.hot.box_take<u64>(now_h)
+        }
+
+        let core: RuntimeCore = RuntimeCore.new()
+        core.initialized = true
+        core.frame_addr = f_addr
+        core.diag_ring_addr = dg
+        let base: u32 = 8u32
+        let pack: [FusedSiblingEntry; 4] = [
+            FusedSiblingEntry { id: "alpha", caps_mask: manifest.CAP_HUD, hooks_mask: wire.HOOK_CLIENT_TICK },
+            FusedSiblingEntry { id: "trapper", caps_mask: manifest.CAP_INPUT, hooks_mask: wire.HOOK_CLIENT_TICK },
+            FusedSiblingEntry { id: "gamma", caps_mask: manifest.CAP_WORLD_READ, hooks_mask: wire.HOOK_CLIENT_TICK },
+            FusedSiblingEntry { id: "delta", caps_mask: manifest.CAP_WORLD_WRITE, hooks_mask: wire.HOOK_CLIENT_TICK },
+        ]
+        provide { MockPerSlotDyn(st_h), MockVarClock(now_h) } {
+            assert load_bmod_file_into_with_dyn(
+                mut core.loader,
+                base,
+                "pack.so",
+                f_addr,
+                all,
+                all,
+                wire.MC_26_1_2,
+                pack,
+            ) == 8i32
+            assert core.loader.per_slot_dispatch[8u64]
+            assert core.loader.slots[8u64].dyn_slot != NO_DYN_SLOT
+            assert core.loader.slots[9u64].dyn_slot == NO_DYN_SLOT
+            assert core.loader.slots[10u64].dyn_slot == NO_DYN_SLOT
+            assert core.loader.slots[11u64].dyn_slot == NO_DYN_SLOT
+            assert core.loader.slots[8u64].active && core.loader.slots[9u64].active
+            assert core.loader.slots[10u64].active && core.loader.slots[11u64].active
+
+            // Set per-slot state handles and PortBus endpoints, then verify active WORLD_READ cap from sibling gamma.
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            rt_state_handle_set(mut b0, 8u32, 100u64)
+            rt_state_handle_set(mut b0, 9u32, 200u64)
+            rt_state_handle_set(mut b0, 10u32, 300u64)
+            rt_state_handle_set(mut b0, 11u32, 400u64)
+            assert rtw_port_register_for(mut b0, 8u16, 0i32, 1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64)
+            assert rtw_port_register_for(mut b0, 9u16, 0i32, 2i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_BOTH, 64i64)
+            assert rtw_port_register_for(mut b0, 10u16, 0i32, 3i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, 64i64)
+            assert rtw_port_register_for(mut b0, 11u16, 0i32, 4i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64)
+            sync_loader_mods_into_tables(mut core, mut b0)
+            assert (compute_active_caps(core, b0.mods) & wire.ABI_CAP_WORLD_READ) != 0u64
+            std.hot.box_put<HostBridge>(bh, move b0)
+
+            // 3 traps at t = 10s, 20s, 30s and frames 100, 250, 400 (> 60 frames apart, within 60s).
+            let ts: [u64; 3] = [10_000_000_000u64, 20_000_000_000u64, 30_000_000_000u64]
+            let frames: [u64; 3] = [100u64, 250u64, 400u64]
+            let ti: u64 = 0u64
+            while ti < 3u64 {
+                lt_set_clock(now_h, ts[ti])
+                wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, frames[ti])
+                let _of: u32 = dispatch_dynamic_mods_with(mut core, f_addr, wire.HOOK_CLIENT_TICK)
+                ti += 1u64
+            }
+
+            // Only slot 9 (trapper) is quarantined; siblings remain active and ran on every trapping tick.
+            assert !core.loader.slots[9u64].active && !core.loader.slots[9u64].enabled && core.loader.slots[9u64].quarantined
+            assert core.loader.slots[8u64].active && core.loader.slots[8u64].enabled && !core.loader.slots[8u64].quarantined
+            assert core.loader.slots[10u64].active && core.loader.slots[10u64].enabled && !core.loader.slots[10u64].quarantined
+            assert core.loader.slots[11u64].active && core.loader.slots[11u64].enabled && !core.loader.slots[11u64].quarantined
+            assert core.loader.quarantined_count == 1u32
+            assert core.agent.traps.quarantined_count == 1u32
+            assert core.agent.traps.total_traps == 3u32
+            assert raw_read_u32(f_addr + wire.HF_QUARANTINED_COUNT) == 1u32
+            assert raw_read_u32(f_addr + wire.HF_TRAP_COUNT) == 3u32
+
+            // Tick 4: trapper is skipped; siblings continue executing.
+            lt_set_clock(now_h, 40_000_000_000u64)
+            let _of4: u32 = dispatch_dynamic_mods_with(mut core, f_addr, wire.HOOK_CLIENT_TICK)
+            let st1: MockPerSlotState = std.hot.box_take<MockPerSlotState>(st_h)
+            assert st1.dispatch_counts[0u64] == 4u32
+            assert st1.dispatch_counts[1u64] == 3u32
+            assert st1.dispatch_counts[2u64] == 4u32
+            assert st1.dispatch_counts[3u64] == 4u32
+            std.hot.box_put<MockPerSlotState>(st_h, move st1)
+
+            // Only slot 9 lost its state handle and port; mod_id is retained until unload.
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert rt_state_handle_get(b1, 8u32) == 100u64
+            assert rt_state_handle_get(b1, 9u32) == 0u64
+            assert rt_state_handle_get(b1, 10u32) == 300u64
+            assert rt_state_handle_get(b1, 11u32) == 400u64
+            assert world_mirror.PortBus.len(b1.port_bus) == 3u64
+            assert rt_slot_mod_id_get(b1, 9u32) == "trapper"
+            std.hot.box_put<HostBridge>(bh, move b1)
+
+            // GET /state and GET /logs report trap_count=3, quarantined_count=1, and all 3 trap entries for "trapper".
+            let state_resp: str = lt_agent_get(mut core.agent, mut core.frame, core.gpu, "/state")
+            assert state_resp.contains("\"trap_count\":3")
+            assert state_resp.contains("\"quarantined_count\":1")
+            let logs_resp: str = lt_agent_get(mut core.agent, mut core.frame, core.gpu, "/logs")
+            assert logs_resp.contains("\"mod_id\":\"trapper\",\"msg\":\"mod trapped\",\"trap_msg\":\"boom #1\"")
+            assert logs_resp.contains("\"mod_id\":\"trapper\",\"msg\":\"mod trapped\",\"trap_msg\":\"boom #2\"")
+            assert logs_resp.contains("\"mod_id\":\"trapper\",\"msg\":\"mod quarantined after 3 traps in 60s\",\"trap_msg\":\"boom #3\"")
+
+            // MOD_QUARANTINED diagnostic was emitted to HF_DIAG_RING_ADDR for slot 9.
+            let dbuf: [u8; 256] = [0u8; 256]
+            let dn: i64 = dual_ring_pop(dg, mut dbuf)
+            assert dn >= 8i64 && dbuf[0u64] == DIAG_SEV_ERROR
+            assert wire.get_u16_le(dbuf, 2u64) == 9u16
+            let clen: u64 = wire.get_u16_le(dbuf, 4u64).to_u64()
+            assert bytes_to_str(dbuf[8u64..8u64 + clen]) == "MOD_QUARANTINED"
+
+            // Failed rehearsal leaves healthy siblings active and slot 9 quarantined.
+            match reload_slot_with_dyn(mut core, 9u32, "bad.so") {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.msg.starts_with("the previous module keeps running: ")
+                    && error.msg.contains("rehearsal init boom"),
+            }
+            assert core.loader.slots[9u64].quarantined && !core.loader.slots[9u64].active
+            assert core.loader.slots[8u64].active && core.loader.slots[10u64].active && core.loader.slots[11u64].active
+            assert RtC.mrt_slot_flags_get(9u32) == BMOD_SLOT_FLAG_QUARANTINED
+            assert RtC.mrt_slot_flags_get(10u32) == BMOD_SLOT_FLAG_ACTIVE
+
+            // Successful reload serializes only healthy offsets (0, 2, 3), skips quarantined 1, and clears quarantine.
+            let st2: MockPerSlotState = std.hot.box_take<MockPerSlotState>(st_h)
+            st2.serialized_offsets.clear()
+            std.hot.box_put<MockPerSlotState>(st_h, move st2)
+            assert reload_slot_with_dyn(mut core, 9u32, "fixed.so") is .Ok
+            let st3: MockPerSlotState = std.hot.box_take<MockPerSlotState>(st_h)
+            assert st3.serialized_offsets.len() == 3u64
+            assert st3.serialized_offsets[0u64] == 0u32
+            assert st3.serialized_offsets[1u64] == 2u32
+            assert st3.serialized_offsets[2u64] == 3u32
+            std.hot.box_put<MockPerSlotState>(st_h, move st3)
+            assert core.loader.quarantined_count == 0u32
+            assert core.agent.traps.quarantined_count == 0u32
+            assert raw_read_u32(f_addr + wire.HF_QUARANTINED_COUNT) == 0u32
+            assert core.loader.slots[9u64].active && core.loader.slots[9u64].enabled && !core.loader.slots[9u64].quarantined
+            let state_after: str = lt_agent_get(mut core.agent, mut core.frame, core.gpu, "/state")
+            assert state_after.contains("\"quarantined_count\":0")
+        }
+        assert unload_bmod_slot(mut core.loader, 8u32)
+        assert !core.loader.per_slot_dispatch[8u64]
+        let b_end: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert rt_slot_mod_id_get(b_end, 9u32) == ""
+        std.hot.box_put<HostBridge>(bh, move b_end)
+    }
+}
+
+test "per_slot_fused_pack_root_quarantine_keeps_siblings_and_dyn_slot" {
+    provide { sys.SysC, RtC } {
+        assert RtC.mrt_try_enter() == 1i32
+        defer RtC.mrt_leave()
+        ensure_slots()
+        rt_gl_aux_reset_offline()
+        RtC.mrt_slot_caps_reset_all()
+        defer {
+            RtC.mrt_slot_caps_reset_all()
+            rt_gl_aux_reset_offline()
+        }
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        defer {
+            let _mine: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+
+        let all: u64 = abi_vtable.SVC_ALL_MASK
+        let pack_caps: u64 = manifest.caps_to_svc_mask(manifest.CAP_HUD | manifest.CAP_WORLD_READ)
+        let st_h: u64 = std.hot.box_new<MockPerSlotState>(MockPerSlotState {
+            loaded: Vec.filled<str>(256u64, ""),
+            hdr_hooks: wire.HOOK_CLIENT_TICK,
+            hdr_caps: pack_caps,
+            trap_offset: 0u32,
+            trap_enabled: true,
+            trap_seq: 0u32,
+            dispatch_counts: [0u32; 4],
+            dispatch_dyn_slots: Vec.new<u32>(),
+            serialized_offsets: Vec.new<u32>(),
+            retired_slots: Vec.new<u32>(),
+        })
+        defer {
+            let _drop_st: MockPerSlotState = std.hot.box_take<MockPerSlotState>(st_h)
+        }
+        let now_h: u64 = std.hot.box_new<u64>(0u64)
+        defer {
+            let _drop_now: u64 = std.hot.box_take<u64>(now_h)
+        }
+
+        let core: RuntimeCore = RuntimeCore.new()
+        core.initialized = true
+        let base: u32 = 12u32
+        let pack: [FusedSiblingEntry; 2] = [
+            FusedSiblingEntry { id: "root_bad", caps_mask: manifest.CAP_HUD, hooks_mask: wire.HOOK_CLIENT_TICK },
+            FusedSiblingEntry { id: "sib_ok", caps_mask: manifest.CAP_WORLD_READ, hooks_mask: wire.HOOK_CLIENT_TICK },
+        ]
+        provide { MockPerSlotDyn(st_h), MockVarClock(now_h) } {
+            assert load_bmod_file_into_with_dyn(
+                mut core.loader,
+                base,
+                "pack.so",
+                0u64,
+                all,
+                all,
+                wire.MC_26_1_2,
+                pack,
+            ) == 12i32
+            let orig_dyn: u32 = core.loader.slots[12u64].dyn_slot
+            assert orig_dyn != NO_DYN_SLOT
+            assert core.loader.slots[13u64].dyn_slot == NO_DYN_SLOT
+
+            // Root (offset 0) traps 3 times 10s apart.
+            lt_set_clock(now_h, 10_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            lt_set_clock(now_h, 20_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            lt_set_clock(now_h, 30_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+
+            assert core.loader.slots[12u64].quarantined && !core.loader.slots[12u64].active
+            assert core.loader.slots[12u64].dyn_slot == orig_dyn
+            assert core.loader.slots[13u64].active && core.loader.slots[13u64].enabled && !core.loader.slots[13u64].quarantined
+            assert core.loader.quarantined_count == 1u32
+
+            // Sibling 13 still dispatches through orig_dyn while root 12 is skipped.
+            let st0: MockPerSlotState = std.hot.box_take<MockPerSlotState>(st_h)
+            st0.dispatch_dyn_slots.clear()
+            std.hot.box_put<MockPerSlotState>(st_h, move st0)
+            lt_set_clock(now_h, 40_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            let st1: MockPerSlotState = std.hot.box_take<MockPerSlotState>(st_h)
+            assert st1.dispatch_counts[0u64] == 3u32
+            assert st1.dispatch_counts[1u64] == 4u32
+            assert st1.dispatch_dyn_slots.len() == 1u64 && st1.dispatch_dyn_slots[0u64] == orig_dyn
+            std.hot.box_put<MockPerSlotState>(st_h, move st1)
+
+            // Failed rehearsal keeps sib_ok active and preserves its C-side caps while root_bad stays quarantined.
+            let sib_caps: u64 = RtC.mrt_slot_caps_get(13u32)
+            assert sib_caps != 0u64
+            match reload_slot_with_dyn(mut core, 13u32, "bad.so") {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.msg.starts_with("the previous module keeps running: ")
+                    && error.msg.contains("rehearsal init boom"),
+            }
+            assert core.loader.slots[12u64].quarantined && !core.loader.slots[12u64].active
+            assert core.loader.slots[13u64].active && RtC.mrt_slot_caps_get(13u32) == sib_caps
+            assert RtC.mrt_slot_flags_get(12u32) == BMOD_SLOT_FLAG_QUARANTINED
+
+            // Reload via healthy sibling 13 restores root_bad and clears quarantine_count.
+            assert reload_slot_with_dyn(mut core, 13u32, "fixed.so") is .Ok
+            assert core.loader.quarantined_count == 0u32
+            assert core.agent.traps.quarantined_count == 0u32
+            assert core.loader.slots[12u64].active && core.loader.slots[12u64].enabled && !core.loader.slots[12u64].quarantined
+        }
+        assert unload_bmod_slot(mut core.loader, 12u32)
+        assert !core.loader.per_slot_dispatch[12u64]
+        assert core.loader.slots[12u64].dyn_slot == NO_DYN_SLOT
+    }
+}

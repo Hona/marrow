@@ -1218,8 +1218,8 @@ priv fn validate_fused_bmod_header(pack_id: str, union_hooks: u64, union_caps: u
     hdr.hooks_mask = union_hooks
     hdr.caps_required = manifest.caps_to_svc_mask(union_caps)
     hdr.mod_id_hash = std.hash.xxh64(pack_id, 0u64)
-    // Opcode-dispatch sentinel (never callable); consumers route hooks through bmod_entry opcode 3.
-    hdr.fn_dispatch = abi_vtable.BMOD_FN_DISPATCH_VIA_ENTRY
+    // Per-slot opcode-dispatch sentinel (never callable); consumers route hooks through bmod_entry opcode 3.
+    hdr.fn_dispatch = abi_vtable.BMOD_FN_DISPATCH_PER_SLOT
     let err: abi_vtable.VtableErr = abi_vtable.check_bmod_load(
         hdr,
         abi_vtable.SVC_ALL_MASK,

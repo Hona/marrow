@@ -44,11 +44,33 @@ pub const BMOD_ENTRY_SYMBOL: str = "bmod_entry"
 /// This value is never a callable address; consumers must not jump to it.
 pub const BMOD_FN_DISPATCH_VIA_ENTRY: u64 = 1u64
 
+/// Reserved sentinel value (`2`) for `BmodHeader.fn_dispatch` indicating that the
+/// fused module routes hook dispatch through `bmod_entry` with `wire.BMOD_OP_DISPATCH`
+/// (`3`) and supports per-slot filtering encoded in `a1` (and `BMOD_OP_SERIALIZE` `a1`).
+///
+/// This value is never a callable address; consumers must not jump to it.
+pub const BMOD_FN_DISPATCH_PER_SLOT: u64 = 2u64
+
+/// High bit (`1 << 63`) set in `BMOD_OP_DISPATCH` or `BMOD_OP_SERIALIZE` argument `a1`
+/// to target a single child slot offset (`0..255`) inside a per-slot fused module.
+pub const BMOD_DISPATCH_SLOT_TAG: u64 = 1u64 << 63u64
+
+/// Bit shift (`48`) placing the 8-bit child slot offset (`0..255`) inside a tagged `a1` word.
+pub const BMOD_DISPATCH_SLOT_SHIFT: u64 = 48u64
+
 /// Canonical C signature of every capability-grouped service trampoline slot in `MarrowServiceVtable`.
 pub const SVC_TRAMPOLINE_SIG: str = "(host_ctx: u64, mod_slot: u32, op: u32, in_ptr: u64, in_len: u32, out_ptr: u64, out_cap: u32) -> i32"
 
 /// Bitmask covering all active lifecycle hooks defined by `wire.HOOK_ACTIVE_COUNT` (`0..44`).
 pub const VALID_HOOKS_MASK: u64 = (1u64 << wire.HOOK_ACTIVE_COUNT) - 1u64
+
+/// Packs a tagged `BMOD_OP_DISPATCH` `a1` argument restricting execution to `slot_offset`
+/// (`0..255`) for `hook_bit` masked to `VALID_HOOKS_MASK`.
+pub fn encode_per_slot_dispatch_arg(slot_offset: u32, hook_bit: u64) -> u64 {
+    BMOD_DISPATCH_SLOT_TAG
+        | ((slot_offset.to_u64() & 0xFFu64) << BMOD_DISPATCH_SLOT_SHIFT)
+        | (hook_bit & VALID_HOOKS_MASK)
+}
 
 // ---------------------------------------------------------------------------
 // Service group IDs (0..10) matching the capability-split SDK
@@ -234,10 +256,10 @@ pub struct BmodHeader {
     pub mod_id_hash: u64
     /// Optional function pointer address for mod initialization (`0` if unused).
     pub fn_init: u64
-    /// Required non-zero hook dispatch address, or `BMOD_FN_DISPATCH_VIA_ENTRY` (`1`).
+    /// Required non-zero hook dispatch address, `BMOD_FN_DISPATCH_VIA_ENTRY` (`1`), or
+    /// `BMOD_FN_DISPATCH_PER_SLOT` (`2`).
     ///
-    /// When equal to `BMOD_FN_DISPATCH_VIA_ENTRY`, the value is a non-callable
-    /// opcode-dispatch sentinel and consumers must invoke `bmod_entry` with
+    /// Sentinel values are non-callable and tell consumers to invoke `bmod_entry` with
     /// `wire.BMOD_OP_DISPATCH` (`3`) instead of calling this address directly.
     pub fn_dispatch: u64
     /// Optional function pointer address for graceful shutdown (`0` if unused).
@@ -404,7 +426,7 @@ pub enum VtableErr {
     BadSize
     /// `reserved` was non-zero.
     ReservedNonZero
-    /// `BmodHeader.fn_dispatch` was null (`0`); note `BMOD_FN_DISPATCH_VIA_ENTRY` (`1`) is accepted as a non-callable opcode-dispatch sentinel.
+    /// `BmodHeader.fn_dispatch` was null (`0`); `BMOD_FN_DISPATCH_VIA_ENTRY` (`1`) and `BMOD_FN_DISPATCH_PER_SLOT` (`2`) are accepted as non-callable opcode-dispatch sentinels.
     NullDispatch
     /// `BmodHeader.hooks_mask` contained bits outside `valid_hooks`.
     UnknownHooks
@@ -495,16 +517,16 @@ pub fn op_is_allowed(svc_id: u32, granted_caps: u64) -> bool {
 
 /// Validates a `BmodHeader` before admitting a dynamic `.bmod` library into a runtime slot.
 ///
-/// Returns `true` when `hdr.fn_dispatch` is the `BMOD_FN_DISPATCH_VIA_ENTRY` (`1`)
-/// opcode-dispatch sentinel, meaning callers must dispatch hooks via `bmod_entry`
-/// with `wire.BMOD_OP_DISPATCH` (`3`) rather than calling `hdr.fn_dispatch`.
+/// Returns `true` when `hdr.fn_dispatch` is an opcode-dispatch sentinel
+/// (`BMOD_FN_DISPATCH_VIA_ENTRY` `1` or `BMOD_FN_DISPATCH_PER_SLOT` `2`), meaning callers
+/// must dispatch hooks via `bmod_entry` with `wire.BMOD_OP_DISPATCH` (`3`).
 pub fn bmod_dispatch_uses_entry(hdr: BmodHeader) -> bool {
-    hdr.fn_dispatch == BMOD_FN_DISPATCH_VIA_ENTRY
+    hdr.fn_dispatch == BMOD_FN_DISPATCH_VIA_ENTRY || hdr.fn_dispatch == BMOD_FN_DISPATCH_PER_SLOT
 }
 
 /// Rejects bad `magic`, `abi_version`, or `struct_size`, non-zero `reserved`, null `fn_dispatch`,
 /// hook bits outside `valid_hooks`, and capability bits outside `allowed_caps`.
-/// Accepts `BMOD_FN_DISPATCH_VIA_ENTRY` (`1`) as the non-callable opcode-dispatch sentinel.
+/// Accepts `BMOD_FN_DISPATCH_VIA_ENTRY` (`1`) and `BMOD_FN_DISPATCH_PER_SLOT` (`2`) as non-callable sentinels.
 pub fn check_bmod_load(hdr: BmodHeader, allowed_caps: u64, valid_hooks: u64) -> VtableErr {
     if hdr.magic != ABI_VTABLE_MAGIC {
         return .BadMagic

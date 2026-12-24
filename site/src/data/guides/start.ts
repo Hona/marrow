@@ -527,8 +527,8 @@ pub fn on_state_load(raw: [u8]) needs { marrow.Core } {
       {
         type: "callout",
         tone: "warn",
-        title: "3 traps in 60 frames pauses that mod slot",
-        text: "On the first or second trap, Marrow records the report in `GET /logs` and finishes the frame normally. Three traps inside 60 frames quarantine just that mod slot so your frame rate stays smooth. Fix the bug, hit save, and the next live reload brings the slot straight back online.",
+        title: "3 traps in 60 seconds pauses that mod slot",
+        text: "On the first or second trap, Marrow records the report in `GET /logs` and finishes the frame normally. Three traps inside 60 seconds quarantine just that mod slot so your frame rate stays smooth. Fix the bug, hit save, and the next live reload brings the slot straight back online.",
       },
     ],
   },

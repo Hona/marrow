@@ -1134,7 +1134,7 @@ pub fn apply_optics(zooming: bool) -> str needs { marrow.Host, marrow.Gpu } {
       { type: "h2", id: "trap-isolation", text: "6. Per-mod trap isolation" },
       {
         type: "p",
-        text: "When a Mixin throws inside a tick or render loop, the whole JVM crashes and stack traces tangle multiple mods together. Every Marrow mod call runs behind Blood's automatic trap boundary. One or two traps log a structured report to `GET /logs` and finish the frame. **Three traps inside 60 frames** quarantine just that mod slot so the rest of the pack keeps running smoothly. Fix the bug, save, and `marrow dev` brings the slot right back online.",
+        text: "When a Mixin throws inside a tick or render loop, the whole JVM crashes and stack traces tangle multiple mods together. Every Marrow mod call runs behind Blood's automatic trap boundary. One or two traps log a structured report to `GET /logs` and finish the frame. **Three traps inside 60 seconds** quarantine just that mod slot so the rest of the pack keeps running smoothly. Fix the bug, save, and `marrow dev` brings the slot right back online.",
       },
       { type: "h2", id: "missing-hook", text: "7. What if the hook you need does not exist yet?" },
       {

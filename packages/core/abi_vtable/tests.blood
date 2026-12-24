@@ -171,6 +171,14 @@ test "a mod without a dispatch address is refused" {
     hdr.fn_dispatch = 1u64
     assert check_bmod_load(hdr, 0u64, 0u64) == .Ok
     assert bmod_dispatch_uses_entry(hdr)
+    hdr.fn_dispatch = BMOD_FN_DISPATCH_PER_SLOT
+    assert check_bmod_load(hdr, 0u64, 0u64) == .Ok
+    assert bmod_dispatch_uses_entry(hdr)
+    let tagged: u64 = encode_per_slot_dispatch_arg(0x123u32, 0xFFFF_FFFF_FFFF_FFFFu64)
+    assert (tagged & BMOD_DISPATCH_SLOT_TAG) != 0u64
+    assert ((tagged >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64) == 0x23u64
+    assert (tagged & VALID_HOOKS_MASK) == VALID_HOOKS_MASK
+    assert (VALID_HOOKS_MASK & (0xFFFFu64 << 48u64)) == 0u64
     hdr.fn_dispatch = 0x1000u64
     assert check_bmod_load(hdr, 0u64, 0u64) == .Ok
     assert !bmod_dispatch_uses_entry(hdr)

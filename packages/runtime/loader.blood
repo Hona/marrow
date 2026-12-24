@@ -142,6 +142,8 @@ pub struct BmodLoader {
     pub sibling_count: [u16; 256]
     /// 1-based owner base slot (`base + 1`) for a reserved fused sibling slot, or `0` when not a sibling slot.
     pub parent_slot: [u16; 256]
+    /// `true` on the base slot of a fused pack whose header advertises `abi_vtable.BMOD_FN_DISPATCH_PER_SLOT`.
+    pub per_slot_dispatch: [bool; 256]
 }
 
 /// Returns a zero-initialized, inactive `BmodSlot`.
@@ -185,6 +187,7 @@ pub fn BmodLoader.new() -> BmodLoader {
         last_error: "",
         sibling_count: [0u16; 256],
         parent_slot: [0u16; 256],
+        per_slot_dispatch: [false; 256],
     }
 }
 
@@ -284,6 +287,104 @@ pub fn loader_active_hooks_mask(ldr: BmodLoader) -> u64 {
     mask
 }
 
+priv fn loader_recompute_quarantined_count(ldr: BmodLoader) -> u32 {
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = ldr.slots.len()
+    while i < n {
+        if ldr.slots[i].quarantined {
+            count += 1u32
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn loader_pack_run_len(ldr: BmodLoader, root: u32) -> u32 {
+    if root >= MAX_MOD_SLOTS || root.to_u64() >= ldr.slots.len() {
+        return 0u32
+    }
+    let raw: u32 = ldr.sibling_count[root.to_u64()].to_u32()
+    let max_n: u32 = MAX_MOD_SLOTS - root
+    if raw == 0u32 {
+        1u32
+    } else if raw < max_n {
+        raw
+    } else {
+        max_n
+    }
+}
+
+priv fn loader_pack_has_active_slot(ldr: BmodLoader, slot: u32) -> bool {
+    let root: u32 = loader_resolve_root_slot(ldr, slot)
+    if root >= MAX_MOD_SLOTS || root.to_u64() >= ldr.slots.len() {
+        return false
+    }
+    let ridx: u64 = root.to_u64()
+    if ldr.slots[ridx].active {
+        return true
+    }
+    if !ldr.per_slot_dispatch[ridx] {
+        return false
+    }
+    let cnt: u32 = loader_pack_run_len(ldr, root)
+    let i: u32 = 1u32
+    while i < cnt {
+        let su: u64 = (root + i).to_u64()
+        if su < ldr.slots.len() && ldr.slots[su].active {
+            return true
+        }
+        i += 1u32
+    }
+    false
+}
+
+priv fn loader_pack_has_quarantined_slot(ldr: BmodLoader, slot: u32) -> bool {
+    let root: u32 = loader_resolve_root_slot(ldr, slot)
+    if root >= MAX_MOD_SLOTS || root.to_u64() >= ldr.slots.len() {
+        return false
+    }
+    let ridx: u64 = root.to_u64()
+    if ldr.slots[ridx].quarantined {
+        return true
+    }
+    if !ldr.per_slot_dispatch[ridx] {
+        return false
+    }
+    let cnt: u32 = loader_pack_run_len(ldr, root)
+    let i: u32 = 1u32
+    while i < cnt {
+        let su: u64 = (root + i).to_u64()
+        if su < ldr.slots.len() && ldr.slots[su].quarantined {
+            return true
+        }
+        i += 1u32
+    }
+    false
+}
+
+priv fn loader_pack_has_active_or_quarantined_slot(ldr: BmodLoader, slot: u32) -> bool {
+    loader_pack_has_active_slot(ldr, slot) || loader_pack_has_quarantined_slot(ldr, slot)
+}
+
+/// Resolves the `(dyn_slot, dispatch_a1)` pair for invoking `wire.BMOD_OP_DISPATCH` on `slot`.
+///
+/// For per-slot fused packs, routes through the pack owner's `dyn_slot` and encodes the child's
+/// slot offset into `dispatch_a1` via `abi_vtable.encode_per_slot_dispatch_arg`.
+pub fn loader_dispatch_target(ldr: BmodLoader, slot: u32, hook_bit: u64) -> (u32, u64) {
+    let idx: u64 = slot.to_u64()
+    if slot >= MAX_MOD_SLOTS || idx >= ldr.slots.len() {
+        return (NO_DYN_SLOT, hook_bit)
+    }
+    let root: u32 = loader_resolve_root_slot(ldr, slot)
+    let ridx: u64 = root.to_u64()
+    if root < MAX_MOD_SLOTS && ridx < ldr.slots.len() && ldr.per_slot_dispatch[ridx] {
+        let off: u32 = slot - root
+        return (ldr.slots[ridx].dyn_slot, abi_vtable.encode_per_slot_dispatch_arg(off, hook_bit))
+    }
+    (ldr.slots[idx].dyn_slot, hook_bit)
+}
+
 /// Returns `true` if `slot` is in range and currently active or quarantined in `ldr`.
 pub fn loader_slot_active_or_quarantined(ldr: BmodLoader, slot: u32) -> bool {
     let idx: u64 = slot.to_u64()
@@ -368,8 +469,7 @@ priv fn loader_sibling_tail_available(
             return false
         }
         let owned_by_base: bool = ldr.parent_slot[su] == base_tag
-        if ldr.slots[su].active
-            || ldr.slots[su].quarantined
+        if ((ldr.slots[su].active || ldr.slots[su].quarantined) && !owned_by_base)
             || ldr.sibling_count[su] != 0u16
             || (ldr.parent_slot[su] != 0u16 && !owned_by_base)
             || (owners[su] != RT_CLOT_META_NONE && !owned_by_base)
@@ -583,6 +683,20 @@ priv fn reset_bridge_slot_state(slot: u32) needs { RtC } {
     reset_bridge_slot_range(slot, 1u32)
 }
 
+priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    rt_state_handle_reset(mut b, slot)
+    let _evicted: u64 = rtw_port_unregister_all_for_slot(mut b, slot)
+}
+
 priv fn reset_all_bridge_slot_states() needs { RtC } {
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
@@ -621,6 +735,7 @@ priv fn deactivate_fused_siblings_c_and_loader(mut ldr: BmodLoader, base_slot: u
     let raw_cnt: u32 = ldr.sibling_count[ridx].to_u32()
     if raw_cnt == 0u32 {
         ldr.parent_slot[ridx] = 0u16
+        ldr.per_slot_dispatch[ridx] = false
         return (root, 0u32)
     }
     let max_n: u32 = MAX_MOD_SLOTS - root
@@ -636,11 +751,13 @@ priv fn deactivate_fused_siblings_c_and_loader(mut ldr: BmodLoader, base_slot: u
             }
             ldr.parent_slot[su] = 0u16
             ldr.sibling_count[su] = 0u16
+            ldr.per_slot_dispatch[su] = false
         }
         i += 1u32
     }
     ldr.sibling_count[ridx] = 0u16
     ldr.parent_slot[ridx] = 0u16
+    ldr.per_slot_dispatch[ridx] = false
     if cnt > 1u32 {
         clear_clot_meta_owner_range(root, 1u32, cnt)
     }
@@ -670,6 +787,7 @@ priv fn quarantine_fused_siblings_c_and_loader(mut ldr: BmodLoader, base_slot: u
         if i > 0u32 && su < ldr.slots.len() {
             ldr.slots[su].active = false
             ldr.slots[su].enabled = false
+            ldr.slots[su].quarantined = false
             ldr.slots[su].hooks_mask = 0u64
             ldr.slots[su].granted_caps = 0u64
             ldr.slots[su].vtable_bytes = [0u8; 152]
@@ -797,11 +915,7 @@ pub fn quarantine_fused_sibling_slots(
     cnt
 }
 
-/// Immediately isolates `slot` (resolving a fused sibling slot to its owner base and
-/// quarantining all `N` sibling slots together), disables hook dispatch, clears granted
-/// capabilities, resets state handles and `PortBus` endpoints, and updates
-/// `ldr.quarantined_count` and `ldr.active_hooks_mask`.
-pub fn quarantine_slot(mut ldr: BmodLoader, slot: u32, reason: str) needs { RtC } {
+priv fn quarantine_pack_slots(mut ldr: BmodLoader, slot: u32, reason: str) needs { RtC } {
     let in_idx: u64 = slot.to_u64()
     if in_idx >= ldr.slots.len() || slot >= MAX_MOD_SLOTS {
         return
@@ -811,16 +925,12 @@ pub fn quarantine_slot(mut ldr: BmodLoader, slot: u32, reason: str) needs { RtC 
     if idx >= ldr.slots.len() || root >= MAX_MOD_SLOTS {
         return
     }
-    let was_q: bool = ldr.slots[idx].quarantined
     ldr.slots[idx].active = false
     ldr.slots[idx].enabled = false
     ldr.slots[idx].quarantined = true
     ldr.slots[idx].hooks_mask = 0u64
     ldr.slots[idx].granted_caps = 0u64
     ldr.slots[idx].vtable_bytes = [0u8; 152]
-    if !was_q {
-        ldr.quarantined_count += 1u32
-    }
     ldr.last_error = reason.clone()
     let (_qroot, cnt): (u32, u32) = quarantine_fused_siblings_c_and_loader(mut ldr, root)
     if cnt == 0u32 {
@@ -829,6 +939,43 @@ pub fn quarantine_slot(mut ldr: BmodLoader, slot: u32, reason: str) needs { RtC 
     } else {
         reset_bridge_slot_range(root, cnt)
     }
+    ldr.quarantined_count = loader_recompute_quarantined_count(ldr)
+    ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
+}
+
+/// Immediately isolates `slot`, disables its hook dispatch, clears granted capabilities,
+/// resets its state handle and `PortBus` endpoints, and updates `ldr.quarantined_count`
+/// and `ldr.active_hooks_mask`.
+///
+/// For per-slot fused packs (`per_slot_dispatch[root] == true`), isolates only `slot` and
+/// preserves healthy siblings plus the owner's `dyn_slot` and `vtable_bytes` (retaining
+/// `mod_ids[slot]` until unload). Legacy monolithic packs isolate all sibling slots together.
+pub fn quarantine_slot(mut ldr: BmodLoader, slot: u32, reason: str) needs { RtC } {
+    let in_idx: u64 = slot.to_u64()
+    if in_idx >= ldr.slots.len() || slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let root: u32 = loader_resolve_root_slot(ldr, slot)
+    let ridx: u64 = root.to_u64()
+    if ridx >= ldr.slots.len() || root >= MAX_MOD_SLOTS {
+        return
+    }
+    if !ldr.per_slot_dispatch[ridx] {
+        quarantine_pack_slots(mut ldr, root, reason)
+        return
+    }
+    ldr.slots[in_idx].active = false
+    ldr.slots[in_idx].enabled = false
+    ldr.slots[in_idx].quarantined = true
+    ldr.slots[in_idx].hooks_mask = 0u64
+    ldr.slots[in_idx].granted_caps = 0u64
+    if slot != root {
+        ldr.slots[in_idx].vtable_bytes = [0u8; 152]
+    }
+    ldr.last_error = reason.clone()
+    sync_slot_c_state(slot, false, true, 0u64)
+    reset_bridge_slot_keep_id(slot)
+    ldr.quarantined_count = loader_recompute_quarantined_count(ldr)
     ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
 }
 
@@ -847,23 +994,24 @@ pub fn unload_bmod_slot(mut ldr: BmodLoader, slot: u32) -> bool needs { sys.SysC
         return false
     }
     sys.SysC.msys_dyn_retire_slot(ldr.slots[idx].dyn_slot)
-    if ldr.slots[idx].quarantined && ldr.quarantined_count > 0u32 {
-        ldr.quarantined_count -= 1u32
-    }
     let (_droot, cnt): (u32, u32) = deactivate_fused_siblings_c_and_loader(mut ldr, root)
     ldr.slots[idx] = bmod_slot_empty()
+    ldr.per_slot_dispatch[idx] = false
     if cnt == 0u32 {
         sync_slot_c_state(root, false, false, 0u64)
         reset_bridge_slot_state(root)
     } else {
         reset_bridge_slot_range(root, cnt)
     }
+    ldr.quarantined_count = loader_recompute_quarantined_count(ldr)
     ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
     true
 }
 
-/// Clears quarantine and trap-window state for `slot` (resolving a fused sibling slot to its
-/// owner base and releasing inactive sibling reservations) so it may be reloaded cleanly.
+/// Clears quarantine and trap-window state for `slot` so it may be reloaded cleanly.
+///
+/// For per-slot fused packs, clears only `slot` while any sibling remains active or
+/// quarantined, and releases the sibling reservation once the whole pack is inactive.
 pub fn clear_slot_quarantine(mut ldr: BmodLoader, slot: u32) needs { RtC } {
     let in_idx: u64 = slot.to_u64()
     if in_idx >= ldr.slots.len() || slot >= MAX_MOD_SLOTS {
@@ -874,8 +1022,25 @@ pub fn clear_slot_quarantine(mut ldr: BmodLoader, slot: u32) needs { RtC } {
     if idx >= ldr.slots.len() || root >= MAX_MOD_SLOTS {
         return
     }
-    if ldr.slots[idx].quarantined && ldr.quarantined_count > 0u32 {
-        ldr.quarantined_count -= 1u32
+    if ldr.per_slot_dispatch[idx] {
+        ldr.slots[in_idx].quarantined = false
+        ldr.slots[in_idx].trap_window_ns = [0u64; 3]
+        ldr.slots[in_idx].trap_window_len = 0u32
+        if ldr.slots[in_idx].active {
+            sync_slot_c_state(slot, true, false, ldr.slots[in_idx].granted_caps)
+        } else {
+            reset_bridge_slot_state(slot)
+            sync_slot_c_state(slot, false, false, 0u64)
+        }
+        if !loader_pack_has_active_or_quarantined_slot(ldr, root) {
+            let (_droot, cnt): (u32, u32) = deactivate_fused_siblings_c_and_loader(mut ldr, root)
+            if cnt > 0u32 {
+                reset_bridge_slot_range(root, cnt)
+            }
+        }
+        ldr.quarantined_count = loader_recompute_quarantined_count(ldr)
+        ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
+        return
     }
     ldr.slots[idx].quarantined = false
     ldr.slots[idx].trap_window_ns = [0u64; 3]
@@ -891,6 +1056,7 @@ pub fn clear_slot_quarantine(mut ldr: BmodLoader, slot: u32) needs { RtC } {
     } else {
         sync_slot_c_state(root, true, false, ldr.slots[idx].granted_caps)
     }
+    ldr.quarantined_count = loader_recompute_quarantined_count(ldr)
     ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
 }
 
@@ -986,6 +1152,7 @@ priv struct StagedModule {
     priv granted: u64
     priv mod_id_hash: u64
     priv vtable: [u8; 152]
+    priv per_slot_dispatch: bool
 }
 
 priv fn clone_fused_entries(src: [FusedSiblingEntry]) -> Vec<FusedSiblingEntry> {
@@ -1206,6 +1373,7 @@ priv fn check_staged_module(
         granted: granted,
         mod_id_hash: hdr.mod_id_hash,
         vtable: built.1,
+        per_slot_dispatch: hdr.fn_dispatch == abi_vtable.BMOD_FN_DISPATCH_PER_SLOT,
     })
 }
 
@@ -1278,6 +1446,56 @@ priv fn save_module_state(dyn_slot: u32) -> Result<Vec<u8>, str> needs { sys.Sys
     let out: Vec<u8> = Vec.filled<u8>(rc.to_u64(), 0u8)
     sys.SysC.msys_mem_copy(RtC.mrt_scratch_addr(), mut out.view_of_mut())
     .Ok(move out)
+}
+
+priv fn save_module_state_for_pack(
+    ldr: BmodLoader,
+    root: u32,
+    run_len: u32,
+) -> Result<Vec<u8>, str> needs { sys.SysC, RtC, LoaderDyn } {
+    let ridx: u64 = root.to_u64()
+    if root >= MAX_MOD_SLOTS || ridx >= ldr.slots.len() || !ldr.per_slot_dispatch[ridx] || run_len == 0u32 {
+        return save_module_state(ldr.slots[ridx].dyn_slot)
+    }
+    let dyn_slot: u32 = ldr.slots[ridx].dyn_slot
+    let cap: u64 = RtC.mrt_scratch_cap()
+    let cap_eff: u64 = cap & 0x0000_FFFF_FFFF_FFFFu64
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let combined: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u32 = 0u32
+    while k < run_len && root + k < MAX_MOD_SLOTS && (root + k).to_u64() < ldr.slots.len() {
+        let su: u64 = (root + k).to_u64()
+        if ldr.slots[su].active && !ldr.slots[su].quarantined {
+            let arg: u64 = abi_vtable.BMOD_DISPATCH_SLOT_TAG
+                | ((k.to_u64() & 0xFFu64) << abi_vtable.BMOD_DISPATCH_SLOT_SHIFT)
+                | cap_eff
+            trap_buf[0u64] = 0u8
+            let rc: i64 = LoaderDyn.call(
+                dyn_slot,
+                wire.BMOD_OP_SERIALIZE,
+                RtC.mrt_scratch_addr(),
+                arg,
+                mut trap_buf,
+            )
+            if trap_buf[0u64] != 0u8 {
+                return .Err(cbuf_to_str(trap_buf))
+            }
+            if rc < 0i64 || rc.to_u64() > cap_eff {
+                return .Err("bmod BMOD_OP_SERIALIZE failed (${rc}, limit ${cap_eff} bytes)")
+            }
+            let rc_u: u64 = rc.to_u64()
+            if rc_u > 0u64 {
+                if combined.len() + rc_u > cap_eff {
+                    return .Err("bmod BMOD_OP_SERIALIZE failed (exceeded limit ${cap_eff} bytes)")
+                }
+                let chunk: Vec<u8> = Vec.filled<u8>(rc_u, 0u8)
+                sys.SysC.msys_mem_copy(RtC.mrt_scratch_addr(), mut chunk.view_of_mut())
+                combined.push_bytes(chunk.view_of())
+            }
+        }
+        k += 1u32
+    }
+    .Ok(std.bytes.Bytes.into_vec(move combined))
 }
 
 // The module must be bound. It starts without a state handle.
@@ -1381,13 +1599,49 @@ priv fn rehearse_module(
     let screen: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
     std.hot.box_put<ui.UiContext>(uh, screen.clone())
 
+    let was_per_slot: bool = slot < MAX_MOD_SLOTS && ldr.per_slot_dispatch[slot.to_u64()]
+    let snap_active: Vec<bool> = Vec.with_capacity<bool>(if was_per_slot { run_len.to_u64() } else { 0u64 })
+    let snap_quarantined: Vec<bool> = Vec.with_capacity<bool>(if was_per_slot { run_len.to_u64() } else { 0u64 })
+    let snap_enabled: Vec<bool> = Vec.with_capacity<bool>(if was_per_slot { run_len.to_u64() } else { 0u64 })
+    let snap_hooks: Vec<u64> = Vec.with_capacity<u64>(if was_per_slot { run_len.to_u64() } else { 0u64 })
+    let snap_caps: Vec<u64> = Vec.with_capacity<u64>(if was_per_slot { run_len.to_u64() } else { 0u64 })
+    if was_per_slot {
+        let sk: u32 = 0u32
+        while sk < run_len && slot + sk < MAX_MOD_SLOTS && (slot + sk).to_u64() < ldr.slots.len() {
+            let su: u64 = (slot + sk).to_u64()
+            snap_active.push(ldr.slots[su].active)
+            snap_quarantined.push(ldr.slots[su].quarantined)
+            snap_enabled.push(ldr.slots[su].enabled)
+            snap_hooks.push(ldr.slots[su].hooks_mask)
+            snap_caps.push(ldr.slots[su].granted_caps)
+            sk += 1u32
+        }
+    }
     let started: Result<(), BmodLoadError> = match bind_module(mut ldr, slot, mods, next.granted, next.vtable) {
         .Ok { .. } => start_module(slot, run_len, next.dyn_slot, frame_addr, state),
         .Err { error } => .Err(move error),
     }
-    let old_granted: u64 = ldr.slots[slot.to_u64()].granted_caps
     let old_vtable: [u8; 152] = ldr.slots[slot.to_u64()].vtable_bytes
-    let _same_run: Result<(), BmodLoadError> = bind_module(mut ldr, slot, mods, old_granted, old_vtable)
+    if was_per_slot {
+        sys.SysC.msys_mem_write(RtC.mrt_vtable_addr(slot), old_vtable)
+        let rk: u32 = 0u32
+        while rk.to_u64() < snap_active.len() {
+            let s: u32 = slot + rk
+            let su: u64 = s.to_u64()
+            let ki: u64 = rk.to_u64()
+            ldr.slots[su].active = snap_active[ki]
+            ldr.slots[su].quarantined = snap_quarantined[ki]
+            ldr.slots[su].enabled = snap_enabled[ki]
+            ldr.slots[su].hooks_mask = snap_hooks[ki]
+            ldr.slots[su].granted_caps = snap_caps[ki]
+            sync_slot_c_state(s, snap_active[ki], snap_quarantined[ki], snap_caps[ki])
+            rk += 1u32
+        }
+        ldr.per_slot_dispatch[slot.to_u64()] = true
+    } else {
+        let old_granted: u64 = ldr.slots[slot.to_u64()].granted_caps
+        let _same_run: Result<(), BmodLoadError> = bind_module(mut ldr, slot, mods, old_granted, old_vtable)
+    }
 
     let _screen_copy: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
     std.hot.box_put<ui.UiContext>(uh, move screen)
@@ -1482,18 +1736,31 @@ priv fn install_module(
             })
         }
     }
-    let running: bool = ldr.slots[idx].active
+    let running: bool = loader_pack_has_active_slot(ldr, slot)
+    let pack_any_q: bool = loader_pack_has_quarantined_slot(ldr, slot)
     let run_len: u32 = if mods.len() > 0u64 { mods.len().to_u32() } else { 1u32 }
+    let prev_active: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
+    let prev_enabled: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
+    let prev_quarantined: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
+    let pk: u32 = 0u32
+    while pk < run_len && slot + pk < MAX_MOD_SLOTS && (slot + pk).to_u64() < ldr.slots.len() {
+        let su: u64 = (slot + pk).to_u64()
+        prev_active.push(ldr.slots[su].active)
+        prev_enabled.push(ldr.slots[su].enabled)
+        prev_quarantined.push(ldr.slots[su].quarantined)
+        pk += 1u32
+    }
 
     let checked: Result<StagedModule, BmodLoadError> =
         stage_module(ldr, slot, path, allowed_caps, host_caps_mask, mc_code)
     if checked is .Err(e) && (running || e.code == LOADER_ERR_DLOPEN) {
         return .Err(BmodLoadError { code: e.code, msg: e.msg.clone() })
     }
-    if !running && !ldr.slots[idx].quarantined {
+    if !running && !pack_any_q {
         let (_root, prev_cnt): (u32, u32) = deactivate_fused_siblings_c_and_loader(mut ldr, slot)
         reset_bridge_slot_range(slot, if prev_cnt > run_len { prev_cnt } else { run_len })
         ldr.slots[idx] = bmod_slot_empty()
+        ldr.per_slot_dispatch[idx] = false
         ldr.slots[idx].path = path.clone()
         ldr.slots[idx].mods = clone_fused_entries(mods)
         ldr.slots[idx].pack_caps = fused_entries_svc_mask(mods) & allowed_caps & host_caps_mask
@@ -1507,7 +1774,7 @@ priv fn install_module(
     let next: StagedModule = match move checked {
         .Ok { value } => move value,
         .Err { error } => {
-            quarantine_slot(mut ldr, slot, error.msg)
+            quarantine_pack_slots(mut ldr, slot, error.msg)
             return .Err(move error)
         },
     }
@@ -1515,7 +1782,7 @@ priv fn install_module(
     let state: Vec<u8> = std.mem.take<Vec<u8>>(mut ldr.slots[idx].saved_state)
     let state_error: str = ""
     if running {
-        match save_module_state(ldr.slots[idx].dyn_slot) {
+        match save_module_state_for_pack(ldr, slot, run_len) {
             .Ok { value } => {
                 state = move value
             },
@@ -1538,28 +1805,61 @@ priv fn install_module(
         .Err { error } => .Err(move error),
     }
     if move started is .Err(error) {
-        quarantine_slot(mut ldr, slot, error.msg)
+        quarantine_pack_slots(mut ldr, slot, error.msg)
         let _trap: str = LoaderDyn.retire_slot(next.dyn_slot)
         ldr.slots[idx].saved_state = move state
         return .Err(move error)
     }
     end_port_handover(slot, run_len)
 
-    if ldr.slots[idx].quarantined && ldr.quarantined_count > 0u32 {
-        ldr.quarantined_count -= 1u32
+    if next.per_slot_dispatch && mods.len() > 0u64 {
+        ldr.per_slot_dispatch[idx] = true
+        ldr.slots[idx].dyn_slot = next.dyn_slot
+        ldr.slots[idx].path = path.clone()
+        ldr.slots[idx].vtable_bytes = next.vtable
+        ldr.slots[idx].mod_id_hash = next.mod_id_hash
+        let k: u64 = 0u64
+        while k < mods.len() {
+            let su: u64 = (slot + k.to_u32()).to_u64()
+            let child_svc: u64 = manifest.caps_to_svc_mask(mods[k].caps_mask & manifest.CAP_VALID_MASK) & next.granted
+            let was_k_active: bool = k < prev_active.len() && prev_active[k]
+            let was_k_q: bool = k < prev_quarantined.len() && prev_quarantined[k]
+            let was_k_en: bool = k < prev_enabled.len() && prev_enabled[k]
+            ldr.slots[su].active = true
+            ldr.slots[su].quarantined = false
+            ldr.slots[su].enabled = if !running || !was_k_active || was_k_q { true } else { was_k_en }
+            ldr.slots[su].hooks_mask = mods[k].hooks_mask & abi_vtable.VALID_HOOKS_MASK
+            ldr.slots[su].granted_caps = child_svc
+            ldr.slots[su].trap_count = 0u32
+            ldr.slots[su].last_us = 0u32
+            ldr.slots[su].trap_window_ns = [0u64; 3]
+            ldr.slots[su].trap_window_len = 0u32
+            if k > 0u64 {
+                ldr.slots[su].dyn_slot = NO_DYN_SLOT
+                ldr.slots[su].path = ""
+                ldr.slots[su].vtable_bytes = [0u8; 152]
+            }
+            k += 1u64
+        }
+    } else {
+        ldr.per_slot_dispatch[idx] = false
+        let was_r_active: bool = prev_active.len() > 0u64 && prev_active[0u64]
+        let was_r_q: bool = prev_quarantined.len() > 0u64 && prev_quarantined[0u64]
+        let was_r_en: bool = prev_enabled.len() > 0u64 && prev_enabled[0u64]
+        ldr.slots[idx].enabled = if !running || !was_r_active || was_r_q { true } else { was_r_en }
+        ldr.slots[idx].active = true
+        ldr.slots[idx].quarantined = false
+        ldr.slots[idx].trap_count = 0u32
+        ldr.slots[idx].hooks_mask = next.hooks_mask
+        ldr.slots[idx].granted_caps = next.granted
+        ldr.slots[idx].dyn_slot = next.dyn_slot
+        ldr.slots[idx].path = path.clone()
+        ldr.slots[idx].vtable_bytes = next.vtable
+        ldr.slots[idx].last_us = 0u32
+        ldr.slots[idx].trap_window_ns = [0u64; 3]
+        ldr.slots[idx].trap_window_len = 0u32
     }
-    ldr.slots[idx].enabled = !running || ldr.slots[idx].enabled
-    ldr.slots[idx].active = true
-    ldr.slots[idx].quarantined = false
-    ldr.slots[idx].trap_count = 0u32
-    ldr.slots[idx].hooks_mask = next.hooks_mask
-    ldr.slots[idx].granted_caps = next.granted
-    ldr.slots[idx].dyn_slot = next.dyn_slot
-    ldr.slots[idx].path = path.clone()
-    ldr.slots[idx].vtable_bytes = next.vtable
-    ldr.slots[idx].last_us = 0u32
-    ldr.slots[idx].trap_window_ns = [0u64; 3]
-    ldr.slots[idx].trap_window_len = 0u32
+    ldr.quarantined_count = loader_recompute_quarantined_count(ldr)
     ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
     .Ok(BmodInstalled { state_bytes: state.len(), state_error: move state_error })
 }
@@ -1595,7 +1895,7 @@ priv fn reload_bmod_slot_with_dyn(
     mc_code: u32,
 ) -> Result<BmodInstalled, BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
     let root: u32 = loader_resolve_root_slot(ldr, slot)
-    if !loader_slot_active_or_quarantined(ldr, root) {
+    if !loader_pack_has_active_or_quarantined_slot(ldr, root) {
         return .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "no pack module runs in this slot" })
     }
     let idx: u64 = root.to_u64()
@@ -1758,14 +2058,14 @@ priv fn dispatch_hook_with_dyn(
             && !ldr.slots[i].quarantined
             && (ldr.slots[i].hooks_mask & hook_bit) != 0u64
         {
-            let dslot: u32 = ldr.slots[i].dyn_slot
+            let (dslot, dispatch_a1): (u32, u64) = loader_dispatch_target(ldr, i.to_u32(), hook_bit)
             trap_buf[0u64] = 0u8
             let t0: u64 = std.sys.Clock.now()
             let rc: i64 = LoaderDyn.call(
                 dslot,
                 wire.BMOD_OP_DISPATCH,
                 frame_addr,
-                hook_bit,
+                dispatch_a1,
                 mut trap_buf,
             )
             let t1: u64 = std.sys.Clock.now()
@@ -1809,6 +2109,7 @@ pub fn loader_shutdown_all(mut ldr: BmodLoader) needs { sys.SysC, RtC } {
     ldr.quarantined_count = 0u32
     ldr.sibling_count = [0u16; 256]
     ldr.parent_slot = [0u16; 256]
+    ldr.per_slot_dispatch = [false; 256]
     RtC.mrt_slot_caps_reset_all()
     reset_all_bridge_slot_states()
 }

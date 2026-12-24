@@ -517,6 +517,44 @@ test "record_mod_trap 3-in-60 sliding window, boundary, frame-0, and clear" {
     assert !is_mod_quarantined(srv, 1u32)
 }
 
+test "note_loader_trap logs every trap and recompute_quarantined_count stays exact" {
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, 40002u32)
+    srv.mod_enabled[5u64] = true
+    note_loader_trap(mut srv, 5u32, "trapper", "boom 1", false)
+    note_loader_trap(mut srv, 5u32, "trapper", "boom 2", false)
+    assert srv.traps.counts[5u64] == 2u32
+    assert srv.traps.total_traps == 2u32
+    assert srv.traps.quarantined_count == 0u32
+    assert !srv.traps.quarantined[5u64]
+    assert srv.mod_enabled[5u64]
+    assert srv.logs.len() == 2u64
+    assert srv.logs[0u64].mod_id == "trapper" && srv.logs[0u64].msg == "mod trapped"
+    assert srv.logs[1u64].mod_id == "trapper" && srv.logs[1u64].msg == "mod trapped"
+
+    note_loader_trap(mut srv, 5u32, "trapper", "boom 3", true)
+    assert srv.traps.counts[5u64] == 3u32
+    assert srv.traps.total_traps == 3u32
+    assert srv.traps.quarantined_count == 1u32
+    assert srv.traps.quarantined[5u64]
+    assert !srv.mod_enabled[5u64]
+    assert srv.logs.len() == 3u64
+    assert srv.logs[2u64].mod_id == "trapper"
+    assert srv.logs[2u64].msg == "mod quarantined after 3 traps in 60s"
+
+    // Out-of-range slot is ignored cleanly.
+    note_loader_trap(mut srv, 256u32, "oob", "ignored", true)
+    assert srv.traps.total_traps == 3u32 && srv.traps.quarantined_count == 1u32
+
+    // Direct quarantine array mutations reconcile via recompute_quarantined_count.
+    srv.traps.quarantined[12u64] = true
+    recompute_quarantined_count(mut srv.traps)
+    assert srv.traps.quarantined_count == 2u32
+    srv.traps.quarantined[5u64] = false
+    srv.traps.quarantined[12u64] = false
+    recompute_quarantined_count(mut srv.traps)
+    assert srv.traps.quarantined_count == 0u32
+}
+
 test "record_log ring wrap past 512 and JSON escaping" {
     let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
     defer gl_api.mock_gl_close(move gl_s)

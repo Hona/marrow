@@ -1893,6 +1893,53 @@ pub fn record_mod_trap(
     was_q
 }
 
+/// Recomputes `tracker.quarantined_count` by summing `true` entries in `tracker.quarantined`.
+@budget(max_heap_allocs: 0)
+pub fn recompute_quarantined_count(mut tracker: TrapTracker) {
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < MAX_SLOTS {
+        if tracker.quarantined[i] {
+            count += 1u32
+        }
+        i += 1u64
+    }
+    tracker.quarantined_count = count
+}
+
+/// Records a dynamic-loader trap for `slot` using the loader's canonical 3-in-60-second
+/// quarantine decision instead of the legacy 60-frame window.
+///
+/// Increments per-slot and total trap counts, emits a level-2 entry to `GET /logs` on
+/// every trap, marks `slot` quarantined and disabled when `newly_quarantined` is `true`,
+/// and recomputes `srv.traps.quarantined_count`.
+pub fn note_loader_trap(
+    mut srv: AgentServer,
+    slot: u32,
+    mod_id: str,
+    trap_msg: str,
+    newly_quarantined: bool,
+) {
+    let s: u64 = slot.to_u64()
+    if s >= MAX_SLOTS {
+        return
+    }
+    if srv.traps.counts[s] < 0xFFFFFFFFu32 {
+        srv.traps.counts[s] += 1u32
+    }
+    if srv.traps.total_traps < 0xFFFFFFFFu32 {
+        srv.traps.total_traps += 1u32
+    }
+    if newly_quarantined {
+        srv.traps.quarantined[s] = true
+        srv.mod_enabled[s] = false
+        record_log(mut srv, 2u8, mod_id, "mod quarantined after 3 traps in 60s", trap_msg)
+    } else {
+        record_log(mut srv, 2u8, mod_id, "mod trapped", trap_msg)
+    }
+    recompute_quarantined_count(mut srv.traps)
+}
+
 /// Clears the quarantine flag and recent 3-trap window for `slot` (for example after a
 /// successful hot reload) and decrements `quarantined_count` when it was quarantined.
 pub fn clear_mod_quarantine(mut srv: AgentServer, slot: u32) {

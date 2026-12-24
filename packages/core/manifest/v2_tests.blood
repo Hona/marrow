@@ -1344,9 +1344,16 @@ test "emit_fused_dispatch_v2 resolves per-index namespaces and rejects collision
             assert !value.contains("a_b.on_init()")
             assert value.find("a_under_b.on_init()")? < value.find("a_dash_b.on_init()")?
             assert value.contains("pub const BMOD_FN_DISPATCH_VIA_ENTRY: u64 = 1u64")
+            assert value.contains("pub const BMOD_FN_DISPATCH_PER_SLOT: u64 = 2u64")
+            assert value.contains("if !filter_slot || target_slot == 0u64 {")
+            assert value.contains("if !filter_slot || target_slot == 1u64 {")
             assert value.contains("bmod_entry")
             let hdr_raw: [u8; 88] = encode_bmod_header_le(0u64, 0u64, 0u64)
             assert wire.get_u64_le(hdr_raw, 48u64) == BMOD_FN_DISPATCH_VIA_ENTRY
+            let fused_hdr: [u8; 88] = encode_bmod_header_le_with_dispatch(0u64, 0u64, 0u64, BMOD_FN_DISPATCH_PER_SLOT)
+            assert wire.get_u64_le(fused_hdr, 48u64) == BMOD_FN_DISPATCH_PER_SLOT
+            // Embedded BMOD_HEADER_BYTES encodes BMOD_FN_DISPATCH_PER_SLOT (0x02) at offset 48 (row 6).
+            assert value.contains("    0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,\n")
         },
         .Err { .. } => assert false,
     }
@@ -1441,4 +1448,40 @@ test "host_dispatched_and_unwired_hooks_masks" {
     assert unwired_host_hooks(HOOK_VALID_MASK, 260401u32) == 0u64
     assert unwired_host_hooks(HOOK_VALID_MASK, 0u32) == 0u64
     assert format_hooks(unwired_host_hooks(HOOK_INIT | HOOK_CHUNK_GEN | HOOK_ENTITY_TICK, wire.MC_1_21_1)) == "[.ChunkGen, .EntityTick]"
+}
+
+test "emit_fused_bmod_shim_checked emits per-slot dispatch and state filtering while standalone stays v1" {
+    let m0: ModManifest = parse_manifest(
+        "Mod { id: \"alpha\", version: \"1.0.0\", caps: [.Hud], hooks: [.Init, .ClientTick], keeps_state: true }",
+    )?
+    let m1: ModManifest = parse_manifest(
+        "Mod { id: \"trapper\", version: \"1.0.0\", caps: [.Input], hooks: [.Init, .ClientTick], keeps_state: true }",
+    )?
+    let ord: [u32; 2] = [0u32, 1u32]
+    let fused: str = match emit_fused_bmod_shim_checked("fp", "fp", [m0, m1], ord, ["alpha", "trapper"]) {
+        .Ok { value } => move value,
+        .Err { .. } => {
+            assert false
+            ""
+        },
+    }
+    assert fused.contains("pub const BMOD_FN_DISPATCH_PER_SLOT: u64 = 2u64")
+    assert fused.contains("pub const BMOD_DISPATCH_SLOT_TAG: u64 = 0x8000_0000_0000_0000u64")
+    assert fused.contains("pub const BMOD_DISPATCH_SLOT_SHIFT: u64 = 48u64")
+    assert fused.contains("let filter_slot: bool = (hook_arg & BMOD_DISPATCH_SLOT_TAG) != 0u64")
+    assert fused.contains("let target_slot: u64 = (hook_arg >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64")
+    assert fused.contains("let hook_bit: u64 = hook_arg & 0x00001fffffffffffu64")
+        || fused.contains("let hook_bit: u64 = hook_arg & 0x00001FFFFFFFFFFFu64")
+    assert fused.contains("if !filter_slot || target_slot == 0u64 {")
+    assert fused.contains("if !filter_slot || target_slot == 1u64 {")
+    // Unfiltered BMOD_OP_INIT continues to invoke all subscribed children.
+    assert fused.contains("bmod_dispatch_hook(0x0000000000000001u64, a0)")
+    // Per-slot state save filter decodes cap_arg so quarantined children are skipped.
+    assert fused.contains("priv fn bmod_state_save(dst: u64, cap_arg: u64) -> i64 needs { BmodC }")
+    assert fused.contains("let filter_slot: bool = (cap_arg & BMOD_DISPATCH_SLOT_TAG) != 0u64")
+
+    // Standalone single-mod shim retains BMOD_FN_DISPATCH_VIA_ENTRY (1).
+    let single: str = emit_bmod_entry_shim("solo", HOOK_CLIENT_TICK, CAP_HUD, [])
+    assert !single.contains("BMOD_FN_DISPATCH_PER_SLOT")
+    assert single.contains("    0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,\n")
 }
