@@ -8036,15 +8036,25 @@ public final class VirtualPackV2 {
         Map<String, Set<String>> allowed = allowedBlockProperties(bd);
         boolean changed = false;
 
+        JsonArr multipart = root.getArray("multipart");
         JsonObj variants = root.getObject("variants");
         if (variants != null && !variants.fields.isEmpty()) {
-            JsonObj adapted = adaptBlockstateVariants(variants, allowed);
+            JsonObj cur = variants;
+            JsonObj adapted = adaptBlockstateVariants(cur, allowed);
             if (adapted != null) {
-                root.put("variants", adapted);
+                cur = adapted;
+                root.put("variants", cur);
                 changed = true;
             }
+            if ((multipart == null || multipart.items.isEmpty())
+                && (bd.base().isNone() || bd.base().kind() == McntDefs.BLOCK_BASE_PILLAR)) {
+                JsonObj expanded = expandOrientationVariants(cur, allowed);
+                if (expanded != null) {
+                    root.put("variants", expanded);
+                    changed = true;
+                }
+            }
         }
-        JsonArr multipart = root.getArray("multipart");
         if (multipart != null && !multipart.items.isEmpty()) {
             JsonArr adapted = adaptBlockstateMultipart(multipart, allowed);
             if (adapted != null) {
@@ -8148,6 +8158,173 @@ public final class VirtualPackV2 {
             out.put(e.getKey(), e.getValue());
         }
         return out;
+    }
+
+    private static final String[] FACING_DIRS_4 = { "north", "east", "south", "west" };
+    private static final int[] FACING_DX_4 = { 0, 0, 0, 0 };
+    private static final int[] FACING_DY_4 = { 0, 90, 180, 270 };
+    private static final String[] FACING_DIRS_6 = { "north", "east", "south", "west", "up", "down" };
+    private static final int[] FACING_DX_6 = { 0, 0, 0, 0, 270, 90 };
+    private static final int[] FACING_DY_6 = { 0, 90, 180, 270, 0, 0 };
+    private static final String[] AXIS_DIRS = { "y", "z", "x" };
+    private static final int[] AXIS_DX = { 0, 90, 90 };
+    private static final int[] AXIS_DY = { 0, 0, 90 };
+
+    /**
+     * Expands flattened blockstate {@code variants} (such as imported single-entry {@code ""}
+     * blockstates) across the block's registered {@code facing} (4-way or 6-way) or {@code axis}
+     * property when no existing variant key mentions that property. Base {@code x}/{@code y}
+     * rotations are composed assuming the input variant represents {@code facing=north} (or
+     * {@code axis=y}), matching vanilla {@code furnace}, {@code observer}, {@code barrel}, and
+     * {@code oak_log} blockstates.
+     */
+    private static JsonObj expandOrientationVariants(JsonObj variants, Map<String, Set<String>> allowed) {
+        Set<String> facingVals = allowed.get("facing");
+        String prop;
+        String[] dirs;
+        int[] dxs;
+        int[] dys;
+        if (facingVals != null && !variantsMentionProperty(variants, "facing")) {
+            prop = "facing";
+            if (facingVals.contains("up")) {
+                dirs = FACING_DIRS_6;
+                dxs = FACING_DX_6;
+                dys = FACING_DY_6;
+            } else {
+                dirs = FACING_DIRS_4;
+                dxs = FACING_DX_4;
+                dys = FACING_DY_4;
+            }
+        } else if (facingVals == null && allowed.containsKey("axis") && !variantsMentionProperty(variants, "axis")) {
+            prop = "axis";
+            dirs = AXIS_DIRS;
+            dxs = AXIS_DX;
+            dys = AXIS_DY;
+        } else {
+            return null;
+        }
+        JsonObj out = new JsonObj();
+        for (Map.Entry<String, JsonVal> e : variants.fields.entrySet()) {
+            String baseKey = e.getKey();
+            JsonVal baseVal = e.getValue();
+            for (int i = 0; i < dirs.length; i++) {
+                String k = insertVariantProperty(baseKey, prop, dirs[i]);
+                JsonVal rotated = rotateVariantValue(baseVal, dxs[i], dys[i]);
+                if (rotated == null) {
+                    return null;
+                }
+                out.put(k, rotated);
+            }
+        }
+        return out;
+    }
+
+    private static boolean variantsMentionProperty(JsonObj variants, String prop) {
+        String prefix = prop + "=";
+        for (String key : variants.fields.keySet()) {
+            if (key.isEmpty()) {
+                continue;
+            }
+            int start = 0;
+            int len = key.length();
+            while (start < len) {
+                int comma = key.indexOf(',', start);
+                int end = comma < 0 ? len : comma;
+                if (end - start > prefix.length() && key.startsWith(prefix, start)) {
+                    return true;
+                }
+                start = end + 1;
+            }
+        }
+        return false;
+    }
+
+    private static String insertVariantProperty(String baseKey, String prop, String value) {
+        if (baseKey.isEmpty()) {
+            return prop + "=" + value;
+        }
+        TreeMap<String, String> sorted = new TreeMap<String, String>();
+        String[] parts = baseKey.split(",", -1);
+        for (int i = 0; i < parts.length; i++) {
+            int eq = parts[i].indexOf('=');
+            if (eq > 0) {
+                sorted.put(parts[i].substring(0, eq), parts[i].substring(eq + 1));
+            }
+        }
+        sorted.put(prop, value);
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : sorted.entrySet()) {
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        return sb.toString();
+    }
+
+    private static JsonVal rotateVariantValue(JsonVal val, int dx, int dy) {
+        if (val instanceof JsonObj) {
+            return rotateVariantObject((JsonObj) val, dx, dy);
+        }
+        if (val instanceof JsonArr) {
+            JsonArr src = (JsonArr) val;
+            JsonArr dst = new JsonArr();
+            for (int i = 0; i < src.items.size(); i++) {
+                JsonVal item = src.items.get(i);
+                if (!(item instanceof JsonObj)) {
+                    return null;
+                }
+                JsonObj rot = rotateVariantObject((JsonObj) item, dx, dy);
+                if (rot == null) {
+                    return null;
+                }
+                dst.add(rot);
+            }
+            return dst;
+        }
+        return null;
+    }
+
+    private static JsonObj rotateVariantObject(JsonObj src, int dx, int dy) {
+        int bx = parseQuadrantDegrees(src.get("x"));
+        int by = parseQuadrantDegrees(src.get("y"));
+        if (bx < 0 || by < 0) {
+            return null;
+        }
+        // Minecraft applies R_y(y) * R_x(x). When by == 180, R_x(dx) * R_y(180) = R_y(180) * R_x(-dx).
+        int effDx = (by == 180 && dx != 0) ? -dx : dx;
+        int nx = Math.floorMod(bx + effDx, 360);
+        int ny = Math.floorMod(by + dy, 360);
+        JsonObj out = new JsonObj();
+        for (Map.Entry<String, JsonVal> e : src.fields.entrySet()) {
+            String k = e.getKey();
+            if (!"x".equals(k) && !"y".equals(k)) {
+                out.put(k, e.getValue());
+            }
+        }
+        if (nx != 0) {
+            out.put("x", new JsonNum(Integer.toString(nx)));
+        }
+        if (ny != 0) {
+            out.put("y", new JsonNum(Integer.toString(ny)));
+        }
+        return out;
+    }
+
+    private static int parseQuadrantDegrees(JsonVal val) {
+        if (val == null) {
+            return 0;
+        }
+        if (!(val instanceof JsonNum)) {
+            return -1;
+        }
+        try {
+            int deg = Integer.parseInt(((JsonNum) val).raw);
+            int mod = Math.floorMod(deg, 360);
+            return (mod % 90 == 0) ? mod : -1;
+        } catch (NumberFormatException ex) {
+            return -1;
+        }
     }
 
     private static JsonArr adaptBlockstateMultipart(JsonArr multipart, Map<String, Set<String>> allowed) {

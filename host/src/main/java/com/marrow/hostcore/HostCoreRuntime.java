@@ -4534,6 +4534,32 @@ public final class HostCoreRuntime {
         Object heldStack,
         boolean inAir
     ) {
+        return dispatchItemAction(
+            playerEntityId, dimId, x, y, z, face, blockStateId,
+            handOrdinal, sneaking, heldItemHash, count, heldStack, inAir, false
+        );
+    }
+
+    /**
+     * Dispatches {@link HostAbi#HOOK_ITEM_ACTION} including the player's creative-mode flag
+     * ({@link WorldEventGate#EV_FLAG_CREATIVE}) so mods do not consume items in Creative mode.
+     */
+    public boolean dispatchItemAction(
+        long playerEntityId,
+        int dimId,
+        int x,
+        int y,
+        int z,
+        int face,
+        int blockStateId,
+        int handOrdinal,
+        boolean sneaking,
+        long heldItemHash,
+        int count,
+        Object heldStack,
+        boolean inAir,
+        boolean creative
+    ) {
         if (shutdownDone) {
             return false;
         }
@@ -4544,7 +4570,8 @@ public final class HostCoreRuntime {
             return false;
         }
         int interactFlags = (sneaking ? WorldEventGate.EV_FLAG_SNEAKING : 0)
-            | ((handOrdinal & 1) != 0 ? WorldEventGate.EV_FLAG_OFFHAND : 0);
+            | ((handOrdinal & 1) != 0 ? WorldEventGate.EV_FLAG_OFFHAND : 0)
+            | (creative ? WorldEventGate.EV_FLAG_CREATIVE : 0);
         int metaId = resolveHeldStackMeta(heldStack);
         long pos64 = inAir ? 0L : WorldEventGate.packBlockPos(x, y, z);
         int clampedFace = (!inAir && face >= 0 && face <= 5) ? face : -1;
@@ -4626,7 +4653,7 @@ public final class HostCoreRuntime {
             return;
         }
         int clampedFace = (face >= 0 && face <= 5) ? face : -1;
-        int clampedFlags = interactFlags & (WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND);
+        int clampedFlags = interactFlags & (WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | WorldEventGate.EV_FLAG_CREATIVE);
         pendingItemActionSnapshot.set(new ItemActionSnapshot(
             actorId, itemHash, pos64, clampedFace, clampedFlags, Math.max(0, count), metaId
         ));

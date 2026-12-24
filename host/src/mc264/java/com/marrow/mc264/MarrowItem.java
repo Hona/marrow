@@ -66,7 +66,8 @@ public class MarrowItem extends Item {
             itemHash(),
             stack != null ? stack.getCount() : 0,
             stack,
-            false
+            false,
+            player != null && player.isCreative()
         );
         return handled ? InteractionResult.SUCCESS : InteractionResult.PASS;
     }
@@ -89,7 +90,8 @@ public class MarrowItem extends Item {
             itemHash(),
             stack != null ? stack.getCount() : 0,
             stack,
-            true
+            true,
+            player.isCreative()
         );
         return handled ? InteractionResult.SUCCESS : InteractionResult.PASS;
     }

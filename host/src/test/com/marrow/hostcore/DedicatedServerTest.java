@@ -53,6 +53,7 @@ public final class DedicatedServerTest {
         "HudCacheBridge",
         "LightPass",
         "LightShaders",
+        "MarrowScreen",
         "Passes",
         "RenderpearlBuiltinPipelines",
         "RenderpearlFrameAccel",

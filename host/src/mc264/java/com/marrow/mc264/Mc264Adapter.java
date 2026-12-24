@@ -329,6 +329,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int SDL_SCANCODE_LIMIT = 512;
 
     private volatile boolean marrowScreenOpen;
+    private boolean closingMarrowScreen;
     /** A mod asked to close the container screen; done on the next client tick, outside rendering. */
     private volatile boolean closeContainerPending;
     private int lastFbWidth;
@@ -587,31 +588,93 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private void handleOpenScreen(boolean open) {
         this.marrowScreenOpen = open;
         Minecraft mc = this.client;
+        if (mc != null && mc.getRunningThread() != null && Thread.currentThread() != mc.getRunningThread()) {
+            syncScreenOpenFlag(mc);
+            mc.execute(() -> applyOpenScreen(mc, this.marrowScreenOpen));
+            return;
+        }
+        applyOpenScreen(mc, open);
+    }
+
+    private void applyOpenScreen(Minecraft mc, boolean open) {
         if (open) {
             releaseModHolds(mc, false);
             physicalMouseButtons = 0;
-        }
-        syncScreenOpenFlag(mc);
-        if (mc != null && mc.mouseHandler != null) {
-            if (open) {
+            // Clear the held mouse button (typically the right-click that opened the block)
+            // so it does not register as a click inside the newly opened mod screen.
+            OffHeapRegion frame = runtime.hostFrame();
+            if (frame != null && frame.address() != 0L) {
+                frame.putInt(HostAbi.HF_MOUSE_BUTTONS, 0);
+            }
+            if (mc != null && mc.gui != null && mc.level != null) {
+                if (!MarrowScreen.isInstance(mc.gui.screen())) {
+                    textInputOwned = false;
+                    MarrowScreen.open(mc, this);
+                    Window win = mc.getWindow();
+                    if (win != null && win.getScreenWidth() > 0 && win.getScreenHeight() > 0) {
+                        InputDpiNormalizer.MousePos pos = runtime.inputNormalizer()
+                            .updateGlfwMouse(win.getScreenWidth() / 2.0, win.getScreenHeight() / 2.0);
+                        if (frame != null && frame.address() != 0L) {
+                            frame.putFloat(HostAbi.HF_MOUSE_X, pos.x);
+                            frame.putFloat(HostAbi.HF_MOUSE_Y, pos.y);
+                        }
+                    }
+                }
+            } else if (mc != null && mc.mouseHandler != null) {
                 mc.mouseHandler.releaseMouse();
-            } else if (mc.gui == null || mc.gui.screen() == null) {
+            }
+        } else if (mc != null) {
+            if (mc.gui != null && MarrowScreen.isInstance(mc.gui.screen())) {
+                textInputOwned = false;
+                if (mc.level != null) {
+                    closingMarrowScreen = true;
+                    try {
+                        MarrowScreen.close(mc);
+                    } finally {
+                        closingMarrowScreen = false;
+                    }
+                }
+            } else if (mc.mouseHandler != null && (mc.gui == null || mc.gui.screen() == null)) {
                 mc.mouseHandler.grabMouse();
             }
         }
+        syncScreenOpenFlag(mc);
+    }
+
+    void onMarrowScreenRemoved() {
+        textInputOwned = false;
+        if (!closingMarrowScreen) {
+            marrowScreenOpen = false;
+            syncScreenOpenFlag(this.client);
+        }
+    }
+
+    private boolean isMarrowScreenActive() {
+        if (!marrowScreenOpen) {
+            return false;
+        }
+        Minecraft mc = this.client;
+        Screen screen = mc != null && mc.gui != null ? mc.gui.screen() : null;
+        return screen == null || MarrowScreen.isInstance(screen);
+    }
+
+    private boolean isVanillaScreenAbsent() {
+        Minecraft mc = this.client;
+        return mc == null || mc.gui == null || mc.gui.screen() == null;
     }
 
     private boolean isScreenOpen(Minecraft mc) {
-        boolean vanillaOpen = mc != null && mc.gui != null && mc.gui.screen() != null;
-        return vanillaOpen || marrowScreenOpen;
+        boolean anyScreen = mc != null && mc.gui != null && mc.gui.screen() != null;
+        return anyScreen || marrowScreenOpen;
     }
 
     private void syncScreenOpenFlag(Minecraft mc) {
         OffHeapRegion frame = runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
             Screen screen = mc != null && mc.gui != null ? mc.gui.screen() : null;
+            boolean vanillaOpen = screen != null && !MarrowScreen.isInstance(screen);
             frame.putInt(HostAbi.HF_MC_SCREEN_OPEN,
-                HostCoreRuntime.screenOpenWord(screen != null, screen instanceof MenuAccess<?>, marrowScreenOpen));
+                HostCoreRuntime.screenOpenWord(vanillaOpen, screen instanceof MenuAccess<?>, marrowScreenOpen));
         }
     }
 
@@ -4087,6 +4150,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (frame != null && frame.address() != 0L) {
             frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 0L);
         }
+        ad.marrowScreenOpen = false;
+        ad.textInputOwned = false;
+        ad.syncScreenOpenFlag(mc);
         ad.localCrosshair = CrosshairSnapshot.NONE;
         ad.audio.onWorldClosed();
         ad.leaveRemoteServer();
@@ -4271,7 +4337,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private void syncTextInput(Minecraft mc, boolean requested) {
         if (mc == null) return;
-        boolean wanted = requested && mc.gui != null && mc.gui.screen() == null;
+        Screen screen = mc.gui != null ? mc.gui.screen() : null;
+        boolean wanted = requested && mc.gui != null && (screen == null || MarrowScreen.isInstance(screen));
         if (wanted == textInputOwned) return;
         // Release only our own session. A vanilla text field may have taken it over.
         mc.textInputManager().onTextInputFocusChange(this, wanted);
@@ -4300,7 +4367,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             : (action == InputConstants.PRESS
                 ? InputDpiNormalizer.KEY_ACTION_PRESS
                 : InputDpiNormalizer.KEY_ACTION_RELEASE);
-        return ad.dispatchInput(HostAbi.EV_KEY, mods, key, wireAction, event.key());
+        boolean wasMarrow = ad.isMarrowScreenActive();
+        boolean cancelled = ad.dispatchInput(HostAbi.EV_KEY, mods, key, wireAction, event.key());
+        // Keep F2/F3/F11 working while MarrowScreen absorbs gameplay keys; swallow the key if it
+        // just closed the Marrow screen (so Esc does not open the pause menu) or before attach.
+        return cancelled || (wasMarrow && (!ad.marrowScreenOpen || ad.isVanillaScreenAbsent()));
     }
 
     public static boolean onCharTyped(long window, CharacterEvent event) {
@@ -4308,7 +4379,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || event == null) {
             return false;
         }
-        return ad.dispatchInput(HostAbi.EV_CHAR, ad.runtime.inputNormalizer().getKeyModsMask(), event.codepoint(), 0, 0);
+        boolean wasMarrow = ad.isMarrowScreenActive();
+        boolean cancelled = ad.dispatchInput(HostAbi.EV_CHAR, ad.runtime.inputNormalizer().getKeyModsMask(), event.codepoint(), 0, 0);
+        return cancelled || wasMarrow || ad.isMarrowScreenActive();
     }
 
     public static boolean onMouseButton(long window, MouseButtonInfo info, int action) {
@@ -4316,6 +4389,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || info == null) {
             return false;
         }
+        boolean wasMarrow = ad.isMarrowScreenActive();
         // KeyMapping uses SDL button numbers. Only the SDK event and frame use GLFW order.
         int btn = info.button();
         if (btn >= 0 && btn < 32) {
@@ -4326,7 +4400,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         int button = InputDpiNormalizer.sdlButton(btn);
-        if (button < 0) return false;
+        if (button < 0) return wasMarrow;
         int mods = InputDpiNormalizer.sdlMods(info.modifiers());
         ad.runtime.inputNormalizer().setKeyModsMask(mods);
         OffHeapRegion frame = ad.runtime.hostFrame();
@@ -4335,7 +4409,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             int mask = 1 << button;
             frame.putInt(HostAbi.HF_MOUSE_BUTTONS, action == InputConstants.PRESS ? held | mask : held & ~mask);
         }
-        return ad.dispatchInput(HostAbi.EV_MOUSE_BTN, mods, button, action, 0);
+        boolean cancelled = ad.dispatchInput(HostAbi.EV_MOUSE_BTN, mods, button, action, 0);
+        boolean consume = cancelled || wasMarrow || ad.isMarrowScreenActive();
+        if (consume) {
+            Minecraft mc = ad.client;
+            if (mc != null && mc.getFramerateLimitTracker() != null) {
+                mc.getFramerateLimitTracker().onInputReceived();
+            }
+        }
+        return consume;
     }
 
     public static boolean onMouseScroll(long window, double dx, double dy) {
@@ -4343,8 +4425,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null) {
             return false;
         }
-        return ad.dispatchInput(HostAbi.EV_SCROLL, ad.runtime.inputNormalizer().getKeyModsMask(),
+        boolean wasMarrow = ad.isMarrowScreenActive();
+        boolean cancelled = ad.dispatchInput(HostAbi.EV_SCROLL, ad.runtime.inputNormalizer().getKeyModsMask(),
             Float.floatToRawIntBits((float) dx), Float.floatToRawIntBits((float) dy), 0);
+        return cancelled || wasMarrow || ad.isMarrowScreenActive();
     }
 
     public static void onMouseMove(long window, double x, double y, double dx, double dy) {
@@ -4352,11 +4436,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null) {
             return;
         }
-        ad.runtime.inputNormalizer().updateGlfwMouse(x, y);
+        InputDpiNormalizer.MousePos pos = ad.runtime.inputNormalizer().updateGlfwMouse(x, y);
         com.marrow.hostcore.OffHeapRegion frame = ad.runtime.hostFrame();
-        if (frame != null) {
-            frame.putFloat(HostAbi.HF_MOUSE_X, (float) x);
-            frame.putFloat(HostAbi.HF_MOUSE_Y, (float) y);
+        if (frame != null && frame.address() != 0L) {
+            frame.putFloat(HostAbi.HF_MOUSE_X, pos.x);
+            frame.putFloat(HostAbi.HF_MOUSE_Y, pos.y);
         }
     }
 

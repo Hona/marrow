@@ -6635,6 +6635,87 @@ public final class VirtualPackV2Test {
             vp.getResource(false, "demo", "blockstates/controller.json"),
             "multipart keeps energy_type=off default on 0-bit block"
         );
+
+        // Flattened single-variant / unoriented blockstates expand to match registered facing or axis.
+        String[] expIds = {
+            "demo:smelter",
+            "demo:lit_smelter",
+            "demo:barrel6",
+            "demo:laser6",
+            "demo:observer6",
+            "demo:pillar",
+            "demo:weighted"
+        };
+        int[] expBits = {
+            McntDefs.STATE_FACING | McntDefs.STATE_LIT,
+            McntDefs.STATE_FACING | McntDefs.STATE_LIT,
+            McntDefs.STATE_FACING_6 | McntDefs.STATE_OPEN,
+            McntDefs.STATE_FACING_6,
+            McntDefs.STATE_FACING_6,
+            McntDefs.STATE_AXIS,
+            McntDefs.STATE_FACING
+        };
+        byte[] expMcnt = buildMcntWithBlockStates(expIds, expBits);
+        VfsSection expVfs = buildVfs(
+            entry("assets/demo/blockstates/smelter.json",
+                "{\"variants\":{\"\":{\"model\":\"demo:block/smelter\"}}}"),
+            entry("assets/demo/blockstates/lit_smelter.json",
+                "{\"variants\":{\"lit=false\":{\"model\":\"demo:block/s_off\"},\"lit=true\":{\"model\":\"demo:block/s_on\"}}}"),
+            entry("assets/demo/blockstates/barrel6.json",
+                "{\"variants\":{\"\":{\"model\":\"demo:block/barrel\",\"x\":90}}}"),
+            entry("assets/demo/blockstates/laser6.json",
+                "{\"variants\":{\"\":{\"model\":\"demo:block/laser\",\"x\":-90,\"y\":180}}}"),
+            entry("assets/demo/blockstates/observer6.json",
+                "{\"variants\":{\"\":{\"model\":\"demo:block/obs\"}}}"),
+            entry("assets/demo/blockstates/pillar.json",
+                "{\"variants\":{\"\":{\"model\":\"demo:block/pillar\"}}}"),
+            entry("assets/demo/blockstates/weighted.json",
+                "{\"variants\":{\"\":[{\"model\":\"demo:block/a\",\"weight\":2},{\"model\":\"demo:block/b\"}]}}")
+        );
+        VirtualPackV2 expVp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        expVp.mountClotImage(0, buildClotImageWithMcnt(expVfs.vfs, expVfs.count, expVfs.arena, expMcnt), true);
+
+        checkStr(
+            "{\"variants\":{"
+                + "\"facing=north\":{\"model\":\"demo:block/smelter\"},"
+                + "\"facing=east\":{\"model\":\"demo:block/smelter\",\"y\":90},"
+                + "\"facing=south\":{\"model\":\"demo:block/smelter\",\"y\":180},"
+                + "\"facing=west\":{\"model\":\"demo:block/smelter\",\"y\":270}}}",
+            expVp.getResource(false, "demo", "blockstates/smelter.json"),
+            "STATE_FACING expands empty variant to 4 cardinal rotations"
+        );
+        String gotLit = new String(expVp.getResource(false, "demo", "blockstates/lit_smelter.json"), StandardCharsets.UTF_8);
+        check(gotLit.contains("\"facing=south,lit=false\":{\"model\":\"demo:block/s_off\",\"y\":180}"), "lit=false south: " + gotLit);
+        check(gotLit.contains("\"facing=west,lit=true\":{\"model\":\"demo:block/s_on\",\"y\":270}"), "lit=true west: " + gotLit);
+        checkStr(
+            "{\"variants\":{"
+                + "\"facing=north\":{\"model\":\"demo:block/barrel\",\"x\":90},"
+                + "\"facing=east\":{\"model\":\"demo:block/barrel\",\"x\":90,\"y\":90},"
+                + "\"facing=south\":{\"model\":\"demo:block/barrel\",\"x\":90,\"y\":180},"
+                + "\"facing=west\":{\"model\":\"demo:block/barrel\",\"x\":90,\"y\":270},"
+                + "\"facing=up\":{\"model\":\"demo:block/barrel\"},"
+                + "\"facing=down\":{\"model\":\"demo:block/barrel\",\"x\":180}}}",
+            expVp.getResource(false, "demo", "blockstates/barrel6.json"),
+            "STATE_FACING_6 composes base x=90 like vanilla barrel"
+        );
+        String gotLaser = new String(expVp.getResource(false, "demo", "blockstates/laser6.json"), StandardCharsets.UTF_8);
+        check(gotLaser.contains("\"facing=north\":{\"model\":\"demo:block/laser\",\"x\":270,\"y\":180}"), "laser north: " + gotLaser);
+        check(gotLaser.contains("\"facing=south\":{\"model\":\"demo:block/laser\",\"x\":270}"), "laser south: " + gotLaser);
+        check(gotLaser.contains("\"facing=up\":{\"model\":\"demo:block/laser\",\"y\":180}"), "laser up: " + gotLaser);
+        check(gotLaser.contains("\"facing=down\":{\"model\":\"demo:block/laser\",\"x\":180,\"y\":180}"), "laser down: " + gotLaser);
+        String gotObs = new String(expVp.getResource(false, "demo", "blockstates/observer6.json"), StandardCharsets.UTF_8);
+        check(gotObs.contains("\"facing=up\":{\"model\":\"demo:block/obs\",\"x\":270}"), "observer up: " + gotObs);
+        check(gotObs.contains("\"facing=down\":{\"model\":\"demo:block/obs\",\"x\":90}"), "observer down: " + gotObs);
+        checkStr(
+            "{\"variants\":{"
+                + "\"axis=y\":{\"model\":\"demo:block/pillar\"},"
+                + "\"axis=z\":{\"model\":\"demo:block/pillar\",\"x\":90},"
+                + "\"axis=x\":{\"model\":\"demo:block/pillar\",\"x\":90,\"y\":90}}}",
+            expVp.getResource(false, "demo", "blockstates/pillar.json"),
+            "STATE_AXIS expands empty variant to y/z/x"
+        );
+        String gotWeighted = new String(expVp.getResource(false, "demo", "blockstates/weighted.json"), StandardCharsets.UTF_8);
+        check(gotWeighted.contains("\"facing=east\":[{\"model\":\"demo:block/a\",\"weight\":2,\"y\":90},{\"model\":\"demo:block/b\",\"y\":90}]"), "weighted east: " + gotWeighted);
     }
 
     private static void checkEq(Object expected, Object actual, String msg) {
