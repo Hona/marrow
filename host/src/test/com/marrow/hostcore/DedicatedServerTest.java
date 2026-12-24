@@ -57,6 +57,7 @@ public final class DedicatedServerTest {
         "MarrowScreen",
         "Mc264AgentDriver",
         "Mc264ClientRecipes",
+        "Mc264ScreenFlags",
         "Passes",
         "RenderpearlBuiltinPipelines",
         "RenderpearlFrameAccel",

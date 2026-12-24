@@ -17,6 +17,7 @@ pub const MAX_CONTENT_SECTION_BYTES: u64 = 134217728u64
 
 /// Maximum single raw string slice length accepted across the C ABI (`1 MiB`).
 pub const MAX_ABI_STR_BYTES: u64 = 1048576u64
+priv const MAX_TYPED_KEYS: u64 = 64u64
 
 /// Return status from `rt_query` for a declared opcode whose provider is not yet registered.
 pub const QUERY_STATUS_UNAVAILABLE: i64 = -2i64
@@ -976,6 +977,8 @@ pub struct RuntimeCore {
     pub key_mods: u8
     /// Unicode scalar values collected from `EV_CHAR` during the current frame.
     pub typed_chars: Vec<u32>
+    /// GLFW-compatible key press and repeat codes collected during the current frame (capped at 64).
+    pub typed_keys: Vec<u32>
     /// Accumulated vertical scroll delta for the current frame.
     pub scroll_y: f32
     /// Pending pack index set via `marrow_set_config("pack", ...)` before init (`-1` none).
@@ -1058,6 +1061,24 @@ pub struct RuntimeCore {
     pub active_dyn_slots_quarantined: u32
     /// `true` when `active_dyn_slots` matches the current `loader.slots` table.
     pub active_dyn_slots_valid: bool
+    /// 256-bit mask of dynamic mod slots that emitted visible `UiLayer.Popover` nodes or rects on the last `HOOK_HUD_2D` pass.
+    pub hud_popover_slots: [u64; 4]
+    /// Dynamic mod slot that owned a live visible enabled `UiRole.Input` widget on the last `HOOK_HUD_2D` pass, or `NO_ACTIVE_MOD_SLOT`.
+    pub hud_focus_slot: u32
+    /// 512-bit mask of currently held typing keys captured while a live `UiRole.Input` was focused.
+    pub focused_captured_keys: [u64; 8]
+    /// 512-bit mask of tick-scoped typing key taps captured while a live `UiRole.Input` was focused.
+    pub focused_captured_taps_tick: [u64; 8]
+    /// 512-bit mask of frame-scoped typing key taps captured while a live `UiRole.Input` was focused.
+    pub focused_captured_taps_frame: [u64; 8]
+    /// 512-bit mask of typing keys held across a focus blur/change, suppressed until release or a fresh press.
+    pub focused_suppressed_keys: [u64; 8]
+    /// Dynamic mod slot owning the active `focused_captured_*` masks, or `NO_ACTIVE_MOD_SLOT`.
+    pub focused_capture_slot: u32
+    /// `true` when offline agent key draining recorded a typing key press since the last `HOOK_CLIENT_TICK`.
+    pub agent_typing_key_pending: bool
+    /// `true` when offline agent key draining recorded a non-typing, non-Escape key press since the last `HOOK_CLIENT_TICK`.
+    pub agent_other_key_pending: bool
     /// Active loopback agent control server.
     pub agent: agent.AgentServer
     /// Resolved v2 dual-domain or legacy v1 ring routing addresses for the latest `HostFrame`.
@@ -2030,6 +2051,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         mouse_right_clicked: false,
         key_mods: 0u8,
         typed_chars: Vec.new<u32>(),
+        typed_keys: Vec.with_capacity<u32>(MAX_TYPED_KEYS),
         scroll_y: 0.0f32,
         init_pack: -1i32,
         init_knobs: Vec.new<(str, f32)>(),
@@ -2071,6 +2093,15 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         active_dyn_slots_mask: 0u64,
         active_dyn_slots_quarantined: 0u32,
         active_dyn_slots_valid: false,
+        hud_popover_slots: [0u64; 4],
+        hud_focus_slot: NO_ACTIVE_MOD_SLOT,
+        focused_captured_keys: [0u64; 8],
+        focused_captured_taps_tick: [0u64; 8],
+        focused_captured_taps_frame: [0u64; 8],
+        focused_suppressed_keys: [0u64; 8],
+        focused_capture_slot: NO_ACTIVE_MOD_SLOT,
+        agent_typing_key_pending: false,
+        agent_other_key_pending: false,
         agent: agent.new_offline("", "26.4.1", "", 0u32),
         ring_routes: ring_routes_empty(),
         diag_ring_addr: 0u64,
@@ -3032,19 +3063,62 @@ pub fn rt_event_pop_any_frame(frame_bytes: [u8]) -> Option<(bool, wire.EventReco
 }
 
 priv fn apply_client_event(mut core: RuntimeCore, ev: wire.EventRecord, scroll_is_f32_bits: bool) {
+    let _typing: bool = apply_client_event_ex(mut core, ev, scroll_is_f32_bits, false)
+}
+
+// Applies one client-domain event and returns true when it was a typing EV_KEY (press/repeat)
+// or valid EV_CHAR, regardless of whether typed_keys/typed_chars hit its per-frame cap.
+priv fn apply_client_event_ex(
+    mut core: RuntimeCore,
+    ev: wire.EventRecord,
+    scroll_is_f32_bits: bool,
+    capture_typing: bool,
+) -> bool {
+    let saw_typing: bool = false
     if ev.kind == wire.EV_KEY && ev.a >= 0i32 && ev.a < 512i32 {
         let code: u32 = ev.a.to_u32()
-        let was_down: bool = bitmap_get(core.keys_down, code)
+        let is_press: bool = ev.b == 1i32
+        let is_repeat: bool = ev.b == 2i32
         let is_down: bool = ev.b != 0i32
-        core.keys_down = bitmap_set(mut core.keys_down, code, is_down)
-        if ev.b == 1i32 || (is_down && !was_down) {
-            core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, code, true)
-            core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, code, true)
+        if !is_down {
+            core.keys_down = bitmap_set(mut core.keys_down, code, false)
+            core.focused_captured_keys = bitmap_set(mut core.focused_captured_keys, code, false)
+            core.focused_suppressed_keys = bitmap_set(mut core.focused_suppressed_keys, code, false)
+        } else if is_repeat && !capture_typing && bitmap_get(core.focused_suppressed_keys, code) {
+            core.key_mods = core.key_mods | (ev.mods & 0x0Fu16).to_u8()
+        } else {
+            if is_press {
+                core.focused_suppressed_keys = bitmap_set(mut core.focused_suppressed_keys, code, false)
+            }
+            let was_down: bool = bitmap_get(core.keys_down, code)
+            core.keys_down = bitmap_set(mut core.keys_down, code, true)
+            if is_press || !was_down {
+                core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, code, true)
+                core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, code, true)
+            }
+            if is_press || is_repeat {
+                core.key_mods = core.key_mods | (ev.mods & 0x0Fu16).to_u8()
+                if core.typed_keys.len() < MAX_TYPED_KEYS {
+                    core.typed_keys.push(code)
+                }
+                if rt_is_focused_typing_key(code) {
+                    saw_typing = true
+                    if capture_typing {
+                        core.focused_captured_keys = bitmap_set(mut core.focused_captured_keys, code, true)
+                        core.focused_captured_taps_tick = bitmap_set(mut core.focused_captured_taps_tick, code, true)
+                        core.focused_captured_taps_frame = bitmap_set(mut core.focused_captured_taps_frame, code, true)
+                        core.focused_capture_slot = core.hud_focus_slot
+                    }
+                }
+            }
         }
     } else if ev.kind == wire.EV_CHAR && ev.a >= 0i32 {
         let cp: u32 = ev.a.to_u32()
-        if cp > 0u32 && cp <= 0x10FFFFu32 && core.typed_chars.len() < 1024u64 {
-            core.typed_chars.push(cp)
+        if cp > 0u32 && cp <= 0x10FFFFu32 {
+            saw_typing = true
+            if core.typed_chars.len() < 1024u64 {
+                core.typed_chars.push(cp)
+            }
         }
     } else if ev.kind == wire.EV_MOUSE_BTN && ev.a >= 0i32 && ev.a < 32i32 {
         let btn: u32 = ev.a.to_u32()
@@ -3082,6 +3156,7 @@ priv fn apply_client_event(mut core: RuntimeCore, ev: wire.EventRecord, scroll_i
             core.has_view_angles = true
         }
     }
+    saw_typing
 }
 
 /// Drains pending client and server events referenced by `core.frame.bytes` into `core`.
@@ -3094,10 +3169,15 @@ priv fn apply_client_event(mut core: RuntimeCore, ev: wire.EventRecord, scroll_i
 /// only when all v2 dual ring pointers are `0` and `HF_EVENT_RING_ADDR` is non-zero.
 /// Returns the total number of events drained.
 pub fn rt_drain_events_from_frame(mut core: RuntimeCore) -> u32 needs { sys.SysC } {
+    rt_drain_events_from_frame_ex(mut core, false).0
+}
+
+priv fn rt_drain_events_from_frame_ex(mut core: RuntimeCore, capture_typing: bool) -> (u32, bool) needs { sys.SysC } {
     let routes: RingRoutes = ring_routes_from_frame(core.frame.bytes)
     core.ring_routes = routes
     core.diag_ring_addr = routes.diag
     let total: u32 = 0u32
+    let saw_typing: bool = false
     if routes.is_dual {
         if routes.client_event != 0u64 {
             let cg: u32 = 0u32
@@ -3118,7 +3198,9 @@ pub fn rt_drain_events_from_frame(mut core: RuntimeCore) -> u32 needs { sys.SysC
                     .Some(ev) => {
                         cg += 1u32
                         total += 1u32
-                        apply_client_event(mut core, ev, true)
+                        if apply_client_event_ex(mut core, ev, true, capture_typing) {
+                            saw_typing = true
+                        }
                     },
                 }
             }
@@ -3167,12 +3249,14 @@ pub fn rt_drain_events_from_frame(mut core: RuntimeCore) -> u32 needs { sys.SysC
                 .Some(ev) => {
                     lg += 1u32
                     total += 1u32
-                    apply_client_event(mut core, ev, false)
+                    if apply_client_event_ex(mut core, ev, false, capture_typing) {
+                        saw_typing = true
+                    }
                 },
             }
         }
     }
-    total
+    (total, saw_typing)
 }
 
 priv fn legacy_ring_valid_addr(ring_addr: u64, ring_bytes: u64) -> bool {
@@ -7958,11 +8042,13 @@ pub fn load_mod_bcfg(game_dir: str, mod_id: str, mut b: HostBridge) -> u32 needs
                 && b.mod_cfg.buckets[idx].entries.len() < MOD_CFG_MAX_ENTRIES_PER_MOD
             {
                 let scoped: str = "${mod_id}.${k}"
-                if !b.mod_cfg.host_overrides.contains(scoped) {
-                    b.config.insert(move scoped, v.clone())
+                if !rt_is_shared_ephemeral_ui_cfg_key(scoped) && !rt_is_shared_ephemeral_ui_cfg_key(k) {
+                    if !b.mod_cfg.host_overrides.contains(scoped) {
+                        b.config.insert(move scoped, v.clone())
+                    }
+                    b.mod_cfg.buckets[idx].entries.insert(move k, move v)
+                    applied += 1u32
                 }
-                b.mod_cfg.buckets[idx].entries.insert(move k, move v)
-                applied += 1u32
             }
         }
         i += 1u64
@@ -8137,6 +8223,7 @@ pub fn mod_cfg_reset_session(mut b: HostBridge) {
         }
         i += 1u64
     }
+    rt_clear_shared_ephemeral_ui_cfg(mut b)
     b.mod_cfg.buckets.clear()
     b.mod_cfg.host_overrides.clear()
     b.mod_cfg.any_dirty = false

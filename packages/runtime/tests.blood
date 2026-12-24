@@ -9937,12 +9937,13 @@ test "rt_combat_info_scoped_to_hook_combat_damage_and_damage_out" {
             rt_slot_put<HostBridge>(bh, move b_clr)
 
             let st: CombatHookDynState = std.hot.box_take<CombatHookDynState>(sh)
-            assert st.seen.len() == 5u64
+            assert st.seen.len() == 6u64
             assert st.seen[0u64].hook_bit == wire.HOOK_COMBAT_DAMAGE && st.seen[0u64].bridge_active && st.seen[0u64].info == want
             assert st.seen[1u64].hook_bit == wire.HOOK_ITEM_ACTION && !st.seen[1u64].bridge_active && st.seen[1u64].info == marrow.combat_event_info_empty()
             assert st.seen[2u64].hook_bit == wire.HOOK_CLIENT_TICK && !st.seen[2u64].bridge_active && st.seen[2u64].info == marrow.combat_event_info_empty()
             assert st.seen[3u64].hook_bit == wire.HOOK_COMBAT_DAMAGE && st.seen[3u64].info.damage_in.to_bits() == 0.0f32.to_bits()
             assert st.seen[4u64].hook_bit == wire.HOOK_CLIENT_TICK && !st.seen[4u64].bridge_active && st.seen[4u64].info == marrow.combat_event_info_empty()
+            assert st.seen[5u64].hook_bit == wire.HOOK_HUD_2D && !st.seen[5u64].bridge_active && st.seen[5u64].info == marrow.combat_event_info_empty()
         }
     }
 }
@@ -11241,8 +11242,6 @@ priv fn key_edge_run(hook: u64, ticks_per_4_frames: u32) -> (u32, u32) needs { s
             let _i: u32 = rt_dispatch_inner(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
             let _p: u32 = rt_dispatch_inner(f_addr, wire.HOOK_WORLD_POST)
             let _h: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
-            // the HUD hook runs outside this mock loader, so ask right after it
-            if hook == wire.HOOK_HUD_2D { key_edge_count(sh) }
             let _e: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
             frame += 1u32
         }
@@ -11956,7 +11955,9 @@ test "issue_56_escape_closes_active_screen_and_respects_cancel_and_focus" {
 
             // (a2) Focused text input consumes the first Escape to clear focus without closing the screen.
             let ctx_f: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
-            ctx_f.focused_id = "demo:search"
+            ui.begin_frame_logical(mut ctx_f, 320, 240, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            let _ = ui.sense(mut ctx_f, "demo:search", .Input, "", marrow.rect(10.0f32, 10.0f32, 100.0f32, 18.0f32))
+            ctx_f.focused_id = ctx_f.nodes[0u64].id.clone()
             rt_slot_put<ui.UiContext>(uh, move ctx_f)
             issue_56_post_act_key(ch, uh, tok, port, "escape")
             let out_f: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)

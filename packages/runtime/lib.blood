@@ -25,6 +25,7 @@ priv const CFG_AGENT_HOST_SYNTH_INPUT: str = "agent.host_synth_input"
 priv const CFG_AGENT_ASSET_RELOAD_RESULT: str = "agent.asset_reload_result"
 priv const CFG_GL_HOST_SHADOW_ADDR: str = "gl.host_shadow_addr"
 priv const CFG_MRHI_ARENA_REGION: str = "mrhi.arena_region"
+priv const CFG_UI_CLIPBOARD: str = "ui.clipboard"
 priv const RT_POLL_CONTROL_IDLE_INTERVAL_NS: u64 = 50_000_000u64
 // EventContext.flags / HF_INTERACT_FLAGS bit 2 for creative-mode EV_BLOCK_BREAK.
 priv const RT_EV_FLAG_CREATIVE: u32 = 4u32
@@ -1659,7 +1660,11 @@ priv fn write_telemetry_fields(
 }
 
 priv fn drain_event_ring(mut core: RuntimeCore) needs { sys.SysC } {
-    let _drained: u32 = rt_drain_events_from_frame(mut core)
+    let _typing: bool = drain_event_ring_ex(mut core, false)
+}
+
+priv fn drain_event_ring_ex(mut core: RuntimeCore, capture_typing: bool) -> bool needs { sys.SysC } {
+    let (_drained, saw_typing): (u32, bool) = rt_drain_events_from_frame_ex(mut core, capture_typing)
     if core.ring_routes.is_dual {
         if core.ring_routes.client_event != 0u64
             && dual_ring_peek_len(core.ring_routes.client_event) == DUAL_RING_CORRUPT
@@ -1673,6 +1678,7 @@ priv fn drain_event_ring(mut core: RuntimeCore) needs { sys.SysC } {
             core.agent.ring_corruption = std.u64.saturating_add(core.agent.ring_corruption, 1u64)
         }
     }
+    saw_typing
 }
 
 priv fn rt_drain_server_event_ring(mut core: RuntimeCore) needs { sys.SysC } {
@@ -3443,7 +3449,7 @@ priv fn sync_bridge_from_core(
     let i: u64 = 0u64
     while i < 8u64 {
         let host_word: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_KEY_BITMAP + i * 8u64)
-        b_sl21[0u64].keys_down[i] = core.keys_down[i] | host_word
+        b_sl21[0u64].keys_down[i] = (core.keys_down[i] | host_word) & (~core.focused_suppressed_keys[i])
         b_sl21[0u64].keys_tapped[i] = if use_frame_taps { core.keys_tapped_frame[i] } else { core.keys_tapped_tick[i] }
         i += 1u64
     }
@@ -3562,6 +3568,209 @@ priv fn rt_save_ui_clip_scope() -> ui.ClipScope needs { RtC } {
     scope
 }
 
+priv fn rt_save_ui_clip_scope_hud() -> (ui.ClipScope, u64, u64) needs { RtC } {
+    let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return (ui.ClipScope.none(), 0u64, 0u64)
+    }
+    let ctx_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let ctx_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx)
+    let scope: ui.ClipScope = ui.save_clip_scope(mut ctx_sl[0u64])
+    let pop_n: u64 = ctx_sl[0u64].popover_rects.len()
+    let node_n: u64 = ctx_sl[0u64].nodes.len()
+    rt_box_put<ui.UiContext>(uh, move ctx_bx)
+    (scope, pop_n, node_n)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_slot_bit_get(mask: [u64; 4], slot: u32) -> bool {
+    if slot >= MAX_MOD_SLOTS {
+        return false
+    }
+    let s: u64 = slot.to_u64()
+    (mask[s >> 6u64] & (1u64 << (s & 63u64))) != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_slot_bit_set(mask: [u64; 4], slot: u32) -> [u64; 4] {
+    let out: [u64; 4] = mask
+    if slot < MAX_MOD_SLOTS {
+        let s: u64 = slot.to_u64()
+        let wi: u64 = s >> 6u64
+        out[wi] = out[wi] | (1u64 << (s & 63u64))
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_slot_mask_any(mask: [u64; 4]) -> bool {
+    (mask[0u64] | mask[1u64] | mask[2u64] | mask[3u64]) != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_bitmap_any(bm: [u64; 8]) -> bool {
+    (bm[0u64] | bm[1u64] | bm[2u64] | bm[3u64] | bm[4u64] | bm[5u64] | bm[6u64] | bm[7u64]) != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_has_focused_captured_keys(core: RuntimeCore) -> bool {
+    rt_bitmap_any(core.focused_captured_keys)
+        || rt_bitmap_any(core.focused_captured_taps_tick)
+        || rt_bitmap_any(core.focused_captured_taps_frame)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_reset_focused_capture_state(mut core: RuntimeCore) {
+    core.focused_captured_keys = [0u64; 8]
+    core.focused_captured_taps_tick = [0u64; 8]
+    core.focused_captured_taps_frame = [0u64; 8]
+    core.focused_suppressed_keys = [0u64; 8]
+    core.focused_capture_slot = NO_ACTIVE_MOD_SLOT
+    core.agent_typing_key_pending = false
+    core.agent_other_key_pending = false
+}
+
+// Clears all typing keys/taps captured for a blurred or replaced focused input so non-focused
+// mods never observe them on a same-tick RELEASE, tick, or subsequent event. Any key still
+// physically held moves into focused_suppressed_keys until RELEASE or a fresh PRESS.
+priv fn rt_release_focused_captured_keys(mut core: RuntimeCore) needs { RtC } {
+    if !rt_has_focused_captured_keys(core) {
+        core.focused_capture_slot = NO_ACTIVE_MOD_SLOT
+        return
+    }
+    let cleared: [u64; 8] = [0u64; 8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let held: u64 = core.focused_captured_keys[i]
+        let all: u64 = held | core.focused_captured_taps_tick[i] | core.focused_captured_taps_frame[i]
+        cleared[i] = all
+        core.focused_suppressed_keys[i] = core.focused_suppressed_keys[i] | held
+        core.keys_down[i] = core.keys_down[i] & (~all)
+        core.keys_tapped_tick[i] = core.keys_tapped_tick[i] & (~all)
+        core.keys_tapped_frame[i] = core.keys_tapped_frame[i] & (~all)
+        i += 1u64
+    }
+    core.focused_captured_keys = [0u64; 8]
+    core.focused_captured_taps_tick = [0u64; 8]
+    core.focused_captured_taps_frame = [0u64; 8]
+    core.focused_capture_slot = NO_ACTIVE_MOD_SLOT
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let j: u64 = 0u64
+        while j < 8u64 {
+            let keep: u64 = ~cleared[j]
+            b_sl[0u64].keys_down[j] = b_sl[0u64].keys_down[j] & keep
+            b_sl[0u64].keys_tapped[j] = b_sl[0u64].keys_tapped[j] & keep
+            b_sl[0u64].prev_keys_down[j] = b_sl[0u64].prev_keys_down[j] & keep
+            b_sl[0u64].prev_keys_tick[j] = b_sl[0u64].prev_keys_tick[j] & keep
+            j += 1u64
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+}
+
+priv fn rt_mask_bridge_captured_keys(
+    mask_down: [u64; 8],
+    mask_tap_tick: [u64; 8],
+    mask_tap_frame: [u64; 8],
+    mut saved_down: [u64; 8],
+    mut saved_tap: [u64; 8],
+    mut saved_prev: [u64; 8],
+    mut saved_prev_tick: [u64; 8],
+) -> bool needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let tick_edges: bool = b_sl[0u64].tick_edges
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let md: u64 = mask_down[i]
+        let mt: u64 = if tick_edges { mask_tap_tick[i] } else { mask_tap_frame[i] }
+        let mpf: u64 = md | mask_tap_frame[i]
+        let mpt: u64 = md | mask_tap_tick[i]
+        saved_down[i] = b_sl[0u64].keys_down[i] & md
+        saved_tap[i] = b_sl[0u64].keys_tapped[i] & mt
+        saved_prev[i] = b_sl[0u64].prev_keys_down[i] & mpf
+        saved_prev_tick[i] = b_sl[0u64].prev_keys_tick[i] & mpt
+        b_sl[0u64].keys_down[i] = b_sl[0u64].keys_down[i] & (~md)
+        b_sl[0u64].keys_tapped[i] = b_sl[0u64].keys_tapped[i] & (~mt)
+        b_sl[0u64].prev_keys_down[i] = b_sl[0u64].prev_keys_down[i] & (~mpf)
+        b_sl[0u64].prev_keys_tick[i] = b_sl[0u64].prev_keys_tick[i] & (~mpt)
+        i += 1u64
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+    true
+}
+
+priv fn rt_restore_bridge_captured_keys(
+    saved_down: [u64; 8],
+    saved_tap: [u64; 8],
+    saved_prev: [u64; 8],
+    saved_prev_tick: [u64; 8],
+) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        b_sl[0u64].keys_down[i] = b_sl[0u64].keys_down[i] | saved_down[i]
+        b_sl[0u64].keys_tapped[i] = b_sl[0u64].keys_tapped[i] | saved_tap[i]
+        b_sl[0u64].prev_keys_down[i] = b_sl[0u64].prev_keys_down[i] | saved_prev[i]
+        b_sl[0u64].prev_keys_tick[i] = b_sl[0u64].prev_keys_tick[i] | saved_prev_tick[i]
+        i += 1u64
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_record_hud_slot_ui(
+    mut core: RuntimeCore,
+    ctx: ui.UiContext,
+    slot: u32,
+    pop_before: u64,
+    nodes_before: u64,
+) {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let has_pop: bool = ctx.popover_rects.len() > pop_before
+    let has_focus: bool = ctx.focused_id.len() > 0u64
+    let owns_focus: bool = false
+    let ni: u64 = nodes_before
+    let nn: u64 = ctx.nodes.len()
+    while ni < nn && (!has_pop || (has_focus && !owns_focus)) {
+        if !has_pop && ctx.nodes[ni].visible && (ctx.nodes[ni].role is .Popover) {
+            has_pop = true
+        }
+        if has_focus
+            && !owns_focus
+            && (ctx.nodes[ni].role is .Input)
+            && ctx.nodes[ni].visible
+            && ctx.nodes[ni].enabled
+            && std.bytes.eq(ctx.nodes[ni].id, ctx.focused_id)
+        {
+            owns_focus = true
+        }
+        ni += 1u64
+    }
+    if has_pop {
+        core.hud_popover_slots = rt_slot_bit_set(core.hud_popover_slots, slot)
+    }
+    if !has_focus {
+        core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+    } else if owns_focus {
+        core.hud_focus_slot = slot
+    }
+}
+
 priv fn clear_dynamic_mod_context_with_scope(hook_bit: u64, scope: ui.ClipScope) needs { RtC } {
     set_active_mod_slot_and_id(NO_ACTIVE_MOD_SLOT, "runtime")
     let uh: u64 = ui_handle()
@@ -3627,6 +3836,21 @@ priv fn rt_leave_dynamic_mod_context_cached(
     scope: ui.ClipScope,
     invalidate_label: bool,
 ) needs { RtC } {
+    rt_leave_dynamic_mod_context_cached_ex(mut core, ai, slot, swapped, hook_bit, scope, invalidate_label, false, 0u64, 0u64)
+}
+
+priv fn rt_leave_dynamic_mod_context_cached_ex(
+    mut core: RuntimeCore,
+    ai: u64,
+    slot: u32,
+    swapped: bool,
+    hook_bit: u64,
+    scope: ui.ClipScope,
+    invalidate_label: bool,
+    record_hud: bool,
+    pop_before: u64,
+    nodes_before: u64,
+) needs { RtC } {
     let bh: u64 = bridge_handle()
     if bh != 0u64 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
@@ -3655,6 +3879,9 @@ priv fn rt_leave_dynamic_mod_context_cached(
     let ctx_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
     defer rt_box_put<ui.UiContext>(uh, move ctx_bx)
     let ctx_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx)
+    if record_hud && !invalidate_label {
+        rt_record_hud_slot_ui(mut core, ctx_sl[0u64], slot, pop_before, nodes_before)
+    }
     if hook_bit == wire.HOOK_HUD_2D && ctx_sl[0u64].owner_mod.len() > 0u64 {
         ui.set_owner_mod(mut ctx_sl[0u64], "")
     }
@@ -3683,6 +3910,84 @@ priv fn ui_has_focused_input() -> bool needs { RtC } {
     defer rt_box_put<ui.UiContext>(uh, move ctx_bx27)
     let ctx_sl27: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx27)
     ctx_sl27[0u64].focused_id.len() > 0u64
+}
+
+priv fn rt_ui_wants_text_input() -> bool needs { RtC } {
+    let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return false
+    }
+    let ctx_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    defer rt_box_put<ui.UiContext>(uh, move ctx_bx)
+    let ctx_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx)
+    rt_wants_text_input(ctx_sl[0u64])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_has_live_focused_node(ctx: ui.UiContext) -> bool {
+    if ctx.focused_id.is_empty() { return false }
+    for node in ctx.nodes {
+        if node.enabled && node.visible && std.bytes.eq(node.id, ctx.focused_id) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rt_has_live_focused_input() -> bool needs { RtC } {
+    rt_ui_wants_text_input() && !rt_hud_is_hidden()
+}
+
+priv fn rt_clear_ui_focus() needs { RtC } {
+    let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return
+    }
+    let ctx_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let ctx_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx)
+    ui.clear_focus(mut ctx_sl[0u64])
+    rt_box_put<ui.UiContext>(uh, move ctx_bx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_prune_stale_ctx_focus(mut ctx: ui.UiContext, force_clear: bool) {
+    if ctx.focused_id.len() > 0u64 && (force_clear || !rt_has_live_focused_node(ctx)) {
+        if force_clear {
+            ui.clear_focus(mut ctx)
+        } else {
+            ctx.focused_id = ""
+        }
+    }
+}
+
+priv fn rt_clear_stale_ui_focus(mut core: RuntimeCore) needs { RtC } {
+    let hidden: bool = rt_hud_is_hidden()
+    let uh: u64 = ui_handle()
+    if uh != 0u64 {
+        let ctx_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+        let ctx_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx)
+        rt_prune_stale_ctx_focus(mut ctx_sl[0u64], hidden)
+        rt_box_put<ui.UiContext>(uh, move ctx_bx)
+    }
+    core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+    rt_release_focused_captured_keys(mut core)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_is_focused_typing_key(kc: u32) -> bool {
+    if kc == marrow.KEY_ESCAPE {
+        return false
+    }
+    // Keep F1..F25, lock/system keys, and bare modifiers flowing to the host.
+    if (kc >= marrow.KEY_F1 && kc <= 314u32)
+        || (kc >= 280u32 && kc <= 284u32)
+        || (kc >= marrow.KEY_LEFT_SHIFT && kc <= RT_KEY_RIGHT_SUPER)
+    {
+        return false
+    }
+    (kc >= 32u32 && kc <= 162u32)
+        || (kc >= marrow.KEY_ENTER && kc <= 269u32)
+        || (kc >= 320u32 && kc <= 336u32)
 }
 
 // Input from `POST /act` that waits for a frame, or that no widget of the last frame took. The poll
@@ -3774,7 +4079,7 @@ priv fn marrow_screen_consuming_keys(core: RuntimeCore, out_flags: u32) -> bool 
     rt_shader_drawer_open(core)
         || rt_bridge_marrow_screen_open()
         || (out_flags & (wire.OUT_UNGRAB_CURSOR | wire.OUT_CANCEL_EVENT)) != 0u32
-        || ui_has_focused_input()
+        || rt_has_live_focused_input()
 }
 
 // A reload runs between hooks, when the world and the save store are not with the bridge. Without
@@ -4036,18 +4341,15 @@ priv fn rt_finish_escape_press(
         return 0u32
     }
     let cancel_bit: u32 = if emit_cancel { wire.OUT_CANCEL_EVENT } else { 0u32 }
-    if ui_has_focused_input() {
-        let uh: u64 = ui_handle()
-        if uh != 0u64 {
-            let ctx_bx33: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
-            let ctx_sl33: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx33)
-            ui.clear_focus(mut ctx_sl33[0u64])
-            rt_box_put<ui.UiContext>(uh, move ctx_bx33)
-        }
+    if rt_has_live_focused_input() {
+        rt_clear_ui_focus()
+        core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+        rt_release_focused_captured_keys(mut core)
         rt_clear_consumed_escape_keys(mut core)
         rt_gl_aux_clear_agent_key(marrow.KEY_ESCAPE)
         return cancel_bit
     }
+    rt_clear_stale_ui_focus(mut core)
     if !marrow_screen_before {
         return 0u32
     }
@@ -4259,17 +4561,35 @@ priv fn drain_agent_actions(
     } else {
         let _unused_ordered: Vec<agent.PendingInput> = agent.take_pending_input(mut core.agent)
         let keys: Vec<(u32, u8)> = agent.take_pending_keys(mut core.agent)
+        let live_input: bool = keys.len() > 0u64 && rt_has_live_focused_input()
         let ki: u64 = 0u64
         while ki < keys.len() {
             let code: u32 = keys[ki].0
             let act: u8 = keys[ki].1
             let is_down: bool = act == agent.KEY_ACTION_DOWN
             if is_down {
+                core.focused_suppressed_keys = bitmap_set(mut core.focused_suppressed_keys, code, false)
                 core.keys_down = bitmap_set(mut core.keys_down, code, true)
                 core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, code, true)
                 core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, code, true)
+                if code < 512u32 && core.typed_keys.len() < MAX_TYPED_KEYS {
+                    core.typed_keys.push(code)
+                }
+                if code < 512u32 && rt_is_focused_typing_key(code) {
+                    core.agent_typing_key_pending = true
+                    if live_input {
+                        core.focused_captured_keys = bitmap_set(mut core.focused_captured_keys, code, true)
+                        core.focused_captured_taps_tick = bitmap_set(mut core.focused_captured_taps_tick, code, true)
+                        core.focused_captured_taps_frame = bitmap_set(mut core.focused_captured_taps_frame, code, true)
+                        core.focused_capture_slot = core.hud_focus_slot
+                    }
+                } else if code != marrow.KEY_ESCAPE {
+                    core.agent_other_key_pending = true
+                }
             } else {
                 core.keys_down = bitmap_set(mut core.keys_down, code, false)
+                core.focused_captured_keys = bitmap_set(mut core.focused_captured_keys, code, false)
+                core.focused_suppressed_keys = bitmap_set(mut core.focused_suppressed_keys, code, false)
             }
             rt_gl_aux_record_agent_key(code, is_down)
             ki += 1u64
@@ -5038,6 +5358,7 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_BLOODSTREAM_LOOKS_LIST
         || key == CFG_BLOODSTREAM_ZIPS_LIST
         || key == CFG_AGENT_ASSET_RELOAD_RESULT
+        || key == CFG_UI_CLIPBOARD
     {
         return false
     }
@@ -5097,6 +5418,22 @@ priv fn rt_clear_consumed_escape_keys(mut core: RuntimeCore) needs { RtC } {
     core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, marrow.KEY_ESCAPE, false)
     core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, marrow.KEY_ESCAPE, false)
     core.keys_down = bitmap_set(mut core.keys_down, marrow.KEY_ESCAPE, false)
+    let tk_n: u64 = core.typed_keys.len()
+    let tk_w: u64 = 0u64
+    let tk_i: u64 = 0u64
+    while tk_i < tk_n {
+        let kc: u32 = core.typed_keys[tk_i]
+        if kc != marrow.KEY_ESCAPE {
+            if tk_w != tk_i {
+                core.typed_keys[tk_w] = kc
+            }
+            tk_w += 1u64
+        }
+        tk_i += 1u64
+    }
+    while core.typed_keys.len() > tk_w {
+        let _dropped: u32 = core.typed_keys.pop() ?? 0u32
+    }
     let bh: u64 = bridge_handle()
     if bh != 0u64 {
         let b_bx48: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
@@ -5112,9 +5449,40 @@ priv fn dispatch_dynamic_mods_with(
     frame_addr: u64,
     hook_bit: u64,
 ) -> u32 needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
+    dispatch_dynamic_mods_mode(mut core, frame_addr, hook_bit, false)
+}
+
+priv fn dispatch_dynamic_mods_mode(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+    hook_bit: u64,
+    focused_only: bool,
+) -> u32 needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
+    let is_hud_2d: bool = hook_bit == wire.HOOK_HUD_2D
+    if is_hud_2d {
+        core.hud_popover_slots = [0u64; 4]
+        core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+    }
     if hook_bit == 0u64 || (core.loader.active_hooks_mask & hook_bit) == 0u64 {
         return 0u32
     }
+    let is_input: bool = hook_bit == wire.HOOK_INPUT
+    let focus_slot: u32 = if is_input && core.hud_focus_slot != NO_ACTIVE_MOD_SLOT && rt_has_live_focused_input() {
+        core.hud_focus_slot
+    } else {
+        NO_ACTIVE_MOD_SLOT
+    }
+    if focused_only && focus_slot == NO_ACTIVE_MOD_SLOT {
+        return 0u32
+    }
+    let has_cap_mask: bool = !rt_is_server_hook(hook_bit) && rt_has_focused_captured_keys(core)
+    let cap_down: [u64; 8] = if has_cap_mask { core.focused_captured_keys } else { [0u64; 8] }
+    let cap_tap_tick: [u64; 8] = if has_cap_mask { core.focused_captured_taps_tick } else { [0u64; 8] }
+    let cap_tap_frame: [u64; 8] = if has_cap_mask { core.focused_captured_taps_frame } else { [0u64; 8] }
+    let cap_owner: u32 = core.focused_capture_slot
+    let pop_mask: [u64; 4] = if is_input && !focused_only { core.hud_popover_slots } else { [0u64; 4] }
+    let has_pop_prio: bool = is_input && !focused_only && rt_slot_mask_any(pop_mask)
+    let use_prio: bool = focus_slot != NO_ACTIVE_MOD_SLOT || has_pop_prio
     let saved_status_len: u32 = rt_hide_status_len_for_hook(hook_bit, frame_addr)
     let saved_combat: (bool, marrow.CombatEventInfo) = rt_hide_combat_info_for_hook(hook_bit)
     defer {
@@ -5137,9 +5505,42 @@ priv fn dispatch_dynamic_mods_with(
 
     rt_ensure_active_dyn_slots(mut core)
     let an: u64 = core.active_dyn_slots.len()
-    let ai: u64 = 0u64
-    while ai < an {
+    // On HOOK_INPUT, dispatch focused widget owner first (pass 0), then mods that emitted
+    // UiLayer.Popover content on the last HOOK_HUD_2D in reverse draw order (pass 1), then
+    // remaining active slots in ascending order (pass 2), without duplicates or heap allocs.
+    let pass: u8 = if focus_slot != NO_ACTIVE_MOD_SLOT {
+        0u8
+    } else if has_pop_prio {
+        1u8
+    } else {
+        2u8
+    }
+    let max_pass: u8 = if focused_only { 0u8 } else { 2u8 }
+    let step: u64 = 0u64
+    while pass <= max_pass {
+        if step >= an {
+            step = 0u64
+            pass += 1u8
+            if pass == 1u8 && !has_pop_prio {
+                pass = 2u8
+            }
+            continue
+        }
+        let ai: u64 = if pass == 1u8 { an - 1u64 - step } else { step }
+        step += 1u64
         let slot_u: u32 = core.active_dyn_slots[ai]
+        if use_prio {
+            let take: bool = if pass == 0u8 {
+                slot_u == focus_slot
+            } else if pass == 1u8 {
+                slot_u != focus_slot && rt_slot_bit_get(pop_mask, slot_u)
+            } else {
+                slot_u != focus_slot && !rt_slot_bit_get(pop_mask, slot_u)
+            }
+            if !take {
+                continue
+            }
+        }
         let li: u64 = slot_u.to_u64()
         if li < core.loader.slots.len()
             && core.loader.slots[li].active
@@ -5148,8 +5549,34 @@ priv fn dispatch_dynamic_mods_with(
             && (core.loader.slots[li].hooks_mask & hook_bit) != 0u64
         {
             let (dslot, dispatch_a1): (u32, u64) = loader_dispatch_target(core.loader, slot_u, hook_bit)
-            let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
+            let pop_before: u64 = 0u64
+            let nodes_before: u64 = 0u64
+            let clip_scope: ui.ClipScope = if is_hud_2d {
+                let snap: (ui.ClipScope, u64, u64) = rt_save_ui_clip_scope_hud()
+                pop_before = snap.1
+                nodes_before = snap.2
+                snap.0
+            } else {
+                rt_save_ui_clip_scope()
+            }
             let swapped: bool = rt_enter_dynamic_mod_context_cached(mut core, ai, slot_u, hook_bit)
+            let saved_down: [u64; 8] = [0u64; 8]
+            let saved_tap: [u64; 8] = [0u64; 8]
+            let saved_prev: [u64; 8] = [0u64; 8]
+            let saved_prev_tick: [u64; 8] = [0u64; 8]
+            let masked_keys: bool = if has_cap_mask && slot_u != cap_owner {
+                rt_mask_bridge_captured_keys(
+                    cap_down,
+                    cap_tap_tick,
+                    cap_tap_frame,
+                    mut saved_down,
+                    mut saved_tap,
+                    mut saved_prev,
+                    mut saved_prev_tick,
+                )
+            } else {
+                false
+            }
             trap_buf[0u64] = 0u8
             let t0: u64 = std.sys.Clock.now()
             let rc: i64 = LoaderDyn.call(
@@ -5160,11 +5587,14 @@ priv fn dispatch_dynamic_mods_with(
                 mut trap_buf,
             )
             let t1: u64 = std.sys.Clock.now()
+            if masked_keys {
+                rt_restore_bridge_captured_keys(saved_down, saved_tap, saved_prev, saved_prev_tick)
+            }
             if t1 > t0 {
                 dyn_ns = std.u64.saturating_add(dyn_ns, t1 - t0)
             }
             let trapped: bool = trap_buf[0u64] != 0u8
-            rt_leave_dynamic_mod_context_cached(mut core, ai, slot_u, swapped, hook_bit, clip_scope, trapped)
+            rt_leave_dynamic_mod_context_cached_ex(mut core, ai, slot_u, swapped, hook_bit, clip_scope, trapped, is_hud_2d, pop_before, nodes_before)
             let dur: u64 = elapsed_us(t0, t1)
             let dur_u32: u32 = if dur > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { dur.to_u32() }
             core.loader.slots[li].last_us = dur_u32
@@ -5210,7 +5640,6 @@ priv fn dispatch_dynamic_mods_with(
                 }
             }
         }
-        ai += 1u64
     }
 
     if core.loader.quarantined_count != q_before {
@@ -7655,6 +8084,10 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     write_terrain_draw_pass_mask(mut core_sl56[0u64], frame_addr, 0u32)
     core_sl56[0u64].key_mods = 0u8
     core_sl56[0u64].typed_chars.clear()
+    core_sl56[0u64].typed_keys.clear()
+    core_sl56[0u64].hud_popover_slots = [0u64; 4]
+    core_sl56[0u64].hud_focus_slot = NO_ACTIVE_MOD_SLOT
+    rt_reset_focused_capture_state(mut core_sl56[0u64])
     core_sl56[0u64].scroll_y = 0.0f32
     core_sl56[0u64].client_tick = 0u64
     core_sl56[0u64].bot_driving = false
@@ -7926,6 +8359,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
         }
         rt_gl_aux_reset_offline()
         ui.reset_sprites(mut ctx_sl60[0u64])
+        ui.text_field_set_clipboard(mut ctx_sl60[0u64], "")
+        let _drop_clip: Option<str> = ui.text_field_take_clipboard_write(mut ctx_sl60[0u64])
         gpu.BeamRenderer.clear(mut core_sl59[0u64].beams)
         gpu.BeamRenderer.clear(mut core_sl59[0u64].beams_alpha)
         gpu.MeshRenderer.clear(mut core_sl59[0u64].meshes)
@@ -7955,6 +8390,11 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].active_dyn_slots_mask = 0u64
     core_sl59[0u64].active_dyn_slots_quarantined = 0u32
     core_sl59[0u64].active_dyn_slots_valid = false
+    core_sl59[0u64].hud_popover_slots = [0u64; 4]
+    core_sl59[0u64].hud_focus_slot = NO_ACTIVE_MOD_SLOT
+    rt_reset_focused_capture_state(mut core_sl59[0u64])
+    core_sl59[0u64].typed_chars.clear()
+    core_sl59[0u64].typed_keys.clear()
     core_sl59[0u64].agent.active_mods = 0u32
     core_sl59[0u64].agent.failed_mods = 0u32
     core_sl59[0u64].agent.host_synth_input = false
@@ -8180,9 +8620,17 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
     let prev_scroll_y: f32 = core.scroll_y
     let esc_tapped_before: bool = hook_bit == wire.HOOK_INPUT && bitmap_get(core.keys_tapped_tick, marrow.KEY_ESCAPE)
     let esc_down_before: bool = hook_bit == wire.HOOK_INPUT && bitmap_get(core.keys_down, marrow.KEY_ESCAPE)
+    let input_is_typing_event: bool = false
     if hook_bit == wire.HOOK_INPUT || hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_FRAME_BEGIN {
-        drain_event_ring(mut core)
+        let live_input_before: bool = rt_has_live_focused_input()
+        if !live_input_before && rt_has_focused_captured_keys(core) {
+            rt_release_focused_captured_keys(mut core)
+        }
         sync_frame_keys(mut core)
+        let saw_typing: bool = drain_event_ring_ex(mut core, live_input_before)
+        if hook_bit == wire.HOOK_INPUT {
+            input_is_typing_event = saw_typing
+        }
     }
     let input_escape_pressed: bool = hook_bit == wire.HOOK_INPUT
         && ((!esc_tapped_before && bitmap_get(core.keys_tapped_tick, marrow.KEY_ESCAPE))
@@ -8362,15 +8810,44 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             let _cfg_flushed: u32 = rt_flush_mod_configs(core.game_dir)
         }
         let _cmds_ok: bool = drain_agent_actions(mut core)
-        let (had_agent_key_down, had_agent_escape): (bool, bool) = rt_gl_aux_take_agent_key_pending()
+        let (had_agent_key_down, had_agent_escape_raw): (bool, bool) = rt_gl_aux_take_agent_key_pending()
+        let had_agent_typing: bool = core.agent_typing_key_pending
+        let had_agent_other: bool = core.agent_other_key_pending
+        core.agent_typing_key_pending = false
+        core.agent_other_key_pending = false
+        let had_agent_escape: bool = had_agent_escape_raw
+        if had_agent_escape {
+            if rt_has_live_focused_input() {
+                rt_clear_ui_focus()
+                core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+                rt_release_focused_captured_keys(mut core)
+                rt_clear_consumed_escape_keys(mut core)
+                rt_gl_aux_clear_agent_key(marrow.KEY_ESCAPE)
+                had_agent_escape = false
+            } else {
+                rt_clear_stale_ui_focus(mut core)
+            }
+        }
         write_fog_override(mut core, frame_addr)
         let _world_ok: bool = drain_world_actions(mut core)
         out_flags = out_flags | step_bot_controller(mut core, frame_addr)
         sync_bridge_from_core(mut core, false, false, frame_addr)
         let marrow_screen_before: bool = rt_bridge_marrow_screen_open()
-        if had_agent_key_down && has_subscribed_dyn_mods_with(core, wire.HOOK_INPUT) {
-            out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, wire.HOOK_INPUT)
+        let esc_only_blurred: bool = had_agent_escape_raw
+            && !had_agent_escape
+            && !had_agent_typing
+            && !had_agent_other
+        let dispatch_agent_input: bool = had_agent_key_down && !esc_only_blurred
+        if dispatch_agent_input && has_subscribed_dyn_mods_with(core, wire.HOOK_INPUT) {
+            let agent_focused_typing: bool = had_agent_typing
+                && !had_agent_other
+                && !had_agent_escape
+                && rt_has_live_focused_input()
+            out_flags = out_flags | dispatch_dynamic_mods_mode(mut core, frame_addr, wire.HOOK_INPUT, agent_focused_typing)
             out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
+            if rt_has_focused_captured_keys(core) && !rt_has_live_focused_input() {
+                rt_release_focused_captured_keys(mut core)
+            }
             sync_bridge_from_core(mut core, false, false, frame_addr)
         }
 
@@ -8395,7 +8872,11 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         let mouse_suppressed: bool = screen_consumed || panel_open_before || rt_has_open_marrow_panel(core)
         out_flags = out_flags | rt_gl_aux_apply_agent_key_mirror(mut core, frame_addr, screen_consumed, true)
         out_flags = out_flags | rt_apply_agent_mouse_mirror(mut core, frame_addr, mouse_suppressed, true)
+        if rt_has_focused_captured_keys(core) && !rt_has_live_focused_input() {
+            rt_release_focused_captured_keys(mut core)
+        }
         core.keys_tapped_tick = [0u64; 8]
+        core.focused_captured_taps_tick = [0u64; 8]
         core.actions_tapped_tick = 0u32
         if bh != 0u64 {
             let b_te_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
@@ -8593,13 +9074,23 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         let shift_down: bool = (core.key_mods & marrow.MOD_SHIFT) != 0u8
             || bitmap_get(core.keys_down, marrow.KEY_LEFT_SHIFT)
             || bitmap_get(core.keys_down, marrow.KEY_RIGHT_SHIFT)
+        let ctrl_down: bool = (core.key_mods & marrow.MOD_CTRL) != 0u8
+            || bitmap_get(core.keys_down, marrow.KEY_LEFT_CONTROL)
+            || bitmap_get(core.keys_down, marrow.KEY_RIGHT_CONTROL)
+        let alt_down: bool = (core.key_mods & marrow.MOD_ALT) != 0u8
+            || bitmap_get(core.keys_down, marrow.KEY_LEFT_ALT)
+            || bitmap_get(core.keys_down, RT_KEY_RIGHT_ALT)
 
         let hud_hidden: bool = rt_hud_is_hidden()
         let has_hud_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
         if hud_hidden && !has_hud_dyn {
+            core.hud_popover_slots = [0u64; 4]
+            core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+            rt_release_focused_captured_keys(mut core)
             let ctx_begin_bx66: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
             let ctx_begin_sl66: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_begin_bx66)
             ui.begin_frame_logical(mut ctx_begin_sl66[0u64], log_w, log_h, scale_f, lmx, lmy, mdown, mclicked, sy)
+            rt_prune_stale_ctx_focus(mut ctx_begin_sl66[0u64], true)
             let wall_time_ns: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
             ui.set_frame_time_ms(mut ctx_begin_sl66[0u64], wall_time_ns / 1_000_000u64)
             ui.set_right_click(mut ctx_begin_sl66[0u64], mrclicked)
@@ -8647,11 +9138,16 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             ui.set_frame_time_ms(mut ctx_begin_sl68[0u64], wall_time_ns / 1_000_000u64)
             ui.set_right_click(mut ctx_begin_sl68[0u64], mrclicked)
             ui.set_shift_down(mut ctx_begin_sl68[0u64], shift_down)
-            ui.set_input_ext(mut ctx_begin_sl68[0u64], 0.0f32, (core.key_mods & marrow.MOD_CTRL) != 0u8, (core.key_mods & marrow.MOD_ALT) != 0u8)
+            ui.set_input_ext(mut ctx_begin_sl68[0u64], 0.0f32, ctrl_down, alt_down)
             let tci: u64 = 0u64
             while tci < core.typed_chars.len() {
                 ui.push_char_input(mut ctx_begin_sl68[0u64], core.typed_chars[tci])
                 tci += 1u64
+            }
+            let tki: u64 = 0u64
+            while tki < core.typed_keys.len() {
+                ui.push_key_input(mut ctx_begin_sl68[0u64], core.typed_keys[tki])
+                tki += 1u64
             }
             rt_box_put<ui.UiContext>(uh, move ctx_begin_bx68)
 
@@ -8664,14 +9160,18 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
                 b_vm_sl69[0u64].mouse_buttons = vmouse_buttons
                 rt_box_put<HostBridge>(bh, move b_vm_bx69)
             }
+            let prev_hud_focus_slot: u32 = core.hud_focus_slot
             clear_dynamic_mod_context(hook_bit)
-            out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
+            out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
             dyn_dispatched = true
             out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
             let ctx_cur_bx70: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
             let ctx_cur_sl70: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_cur_bx70)
+            let clip_write: Option<str> = ui.text_field_take_clipboard_write(mut ctx_cur_sl70[0u64])
+            rt_prune_stale_ctx_focus(mut ctx_cur_sl70[0u64], hud_hidden)
+            let wants_text: bool = !hud_hidden && rt_wants_text_input(ctx_cur_sl70[0u64])
             if !hud_hidden {
-                if rt_wants_text_input(ctx_cur_sl70[0u64]) { out_flags = out_flags | wire.OUT_TEXT_INPUT }
+                if wants_text { out_flags = out_flags | wire.OUT_TEXT_INPUT }
                 rt_inv_draw_core_carried(mut ctx_cur_sl70[0u64], core)
             }
             let right_excl_x: i32 = if hud_hidden || (ctx_cur_sl70[0u64].nodes.len() == 0u64 && !ui.has_pending_draws(ctx_cur_sl70[0u64])) {
@@ -8680,9 +9180,24 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
                 ui.right_panel_exclusion_x(ctx_cur_sl70[0u64])
             }
             rt_box_put<ui.UiContext>(uh, move ctx_cur_bx70)
+            if !wants_text {
+                core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+            }
+            if !wants_text || core.hud_focus_slot != prev_hud_focus_slot {
+                rt_release_focused_captured_keys(mut core)
+            }
             write_right_excl_x(mut core, frame_addr, right_excl_x)
             let b_tm_bx71: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_tm_sl71: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_tm_bx71)
+            if clip_write is .Some(cw) {
+                if cw.len() <= marrow.CLIPBOARD_MAX_BYTES {
+                    b_tm_sl71[0u64].pending_clipboard = .Some(move cw)
+                } else {
+                    let cut: u64 = prim.utf8_clamp_boundary(cw, marrow.CLIPBOARD_MAX_BYTES)
+                    b_tm_sl71[0u64].pending_clipboard = .Some(cw[0u64..cut].clone())
+                }
+                let _clip_ok: bool = rt_flush_pending_clipboard(mut b_tm_sl71[0u64])
+            }
             let _synced_h2: bool = rt_sync_shader_cfg_and_mask(mut core, mut b_tm_sl71[0u64], frame_addr, false)
             let overlay_open: bool = rt_shader_drawer_open(core)
             let released_drawer: bool = !overlay_open && core.shader_prev_drawer_open
@@ -8912,26 +9427,46 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             }
         }
     } else if hook_bit == wire.HOOK_INPUT {
-        let drawer_open_before: bool = rt_shader_drawer_open(core)
-        sync_bridge_from_core(mut core, false, true, frame_addr)
-        let marrow_screen_before: bool = rt_bridge_marrow_screen_open()
-        let bs_consumed: bool = false
-        if !bs_consumed {
-            out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
-        }
-        dyn_dispatched = true
-        out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
-        if bh != 0u64 {
-            let b_in_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
-            let b_in_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_in_bx)
-            let _synced_in: bool = rt_sync_shader_cfg_and_mask(mut core, mut b_in_sl[0u64], frame_addr, false)
-            rt_box_put<HostBridge>(bh, move b_in_bx)
-        }
         if input_escape_pressed {
-            if drawer_open_before && !rt_shader_drawer_open(core) {
+            if rt_has_live_focused_input() {
+                rt_sync_bridge_pose_and_screen(core, true)
+                rt_clear_ui_focus()
+                core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+                rt_release_focused_captured_keys(mut core)
+                rt_clear_consumed_escape_keys(mut core)
+                rt_gl_aux_clear_agent_key(marrow.KEY_ESCAPE)
+                out_flags = out_flags | wire.OUT_CANCEL_EVENT
+                dyn_dispatched = true
+            } else {
+                rt_clear_stale_ui_focus(mut core)
+            }
+        }
+        if !dyn_dispatched {
+            let drawer_open_before: bool = rt_shader_drawer_open(core)
+            let focused_typing: bool = input_is_typing_event && rt_has_live_focused_input()
+            sync_bridge_from_core(mut core, false, true, frame_addr)
+            let marrow_screen_before: bool = rt_bridge_marrow_screen_open()
+            out_flags = out_flags | dispatch_dynamic_mods_mode(mut core, frame_addr, hook_bit, focused_typing)
+            dyn_dispatched = true
+            out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
+            if bh != 0u64 {
+                let b_in_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_in_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_in_bx)
+                let _synced_in: bool = rt_sync_shader_cfg_and_mask(mut core, mut b_in_sl[0u64], frame_addr, false)
+                rt_box_put<HostBridge>(bh, move b_in_bx)
+            }
+            if rt_has_focused_captured_keys(core) && !rt_has_live_focused_input() {
+                rt_release_focused_captured_keys(mut core)
+            }
+            if focused_typing {
                 out_flags = out_flags | wire.OUT_CANCEL_EVENT
             }
-            out_flags = out_flags | rt_finish_escape_press(mut core, marrow_screen_before, out_flags, true)
+            if input_escape_pressed {
+                if drawer_open_before && !rt_shader_drawer_open(core) {
+                    out_flags = out_flags | wire.OUT_CANCEL_EVENT
+                }
+                out_flags = out_flags | rt_finish_escape_press(mut core, marrow_screen_before, out_flags, true)
+            }
         }
         let shown_after: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN)
         if core.loader.active_hooks_mask == 0u64
@@ -8989,8 +9524,10 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             rt_box_put<HostBridge>(bh, move b_k_bx73)
         }
         core.keys_tapped_frame = [0u64; 8]
+        core.focused_captured_taps_frame = [0u64; 8]
         core.actions_tapped_frame = 0u32
         core.typed_chars.clear()
+        core.typed_keys.clear()
         core.scroll_y = 0.0f32
     }
 
@@ -10105,6 +10642,22 @@ priv fn apply_config_inner(
             }
         }
         core.mc_font_default_json = move json_bytes
+    } else if key == CFG_UI_CLIPBOARD {
+        let uh_c: u64 = ui_handle()
+        if uh_c != 0u64 {
+            let ctx_c_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh_c)
+            let ctx_c_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_c_bx)
+            if val.len() <= marrow.CLIPBOARD_MAX_BYTES {
+                ui.text_field_set_clipboard(mut ctx_c_sl[0u64], val)
+            } else {
+                let cut: u64 = prim.utf8_clamp_boundary(val, marrow.CLIPBOARD_MAX_BYTES)
+                let capped: str = val[0u64..cut].clone()
+                ui.text_field_set_clipboard(mut ctx_c_sl[0u64], capped)
+            }
+            rt_box_put<ui.UiContext>(uh_c, move ctx_c_bx)
+        }
+        // Ephemeral OS-to-UI paste buffer: keep out of HostBridge.config and .bcfg files.
+        return 0i32
     } else if key == "ui.mc_jar_path" {
         if !is_safe_path_str(val, MAX_FS_PATH_BYTES) || !val.ends_with(".jar") {
             return -2i32
@@ -10395,6 +10948,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
         && key != CFG_BLOODSTREAM_GPU_STATS
         && key != CFG_GL_HOST_SHADOW_ADDR
+        && key != CFG_UI_CLIPBOARD
         && rt_cfg_would_change(key, val)
     let rc: i32 = apply_config_inner(mut core_sl89[0u64], flags, move key, move val)
     if rc == 0i32 && want_reload {

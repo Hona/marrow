@@ -1,0 +1,1232 @@
+namespace runtime
+
+// Unit and vtable-dispatch tests for typed_keys -> Ui.text_edit forwarding,
+// ui.clipboard / CMD_CLIPBOARD round-trip, Escape focus-blur ordering,
+// generic HOOK_INPUT focus/popover-first dispatch, and shared ephemeral JEI
+// UI intent config keys.
+
+priv struct UitEditState {
+    pub slot: u32
+    pub text: str
+    pub request_focus: bool
+    pub last_focused: bool
+    pub last_changed: bool
+    pub close_on_esc: bool
+    pub input_calls: u32
+    pub saw_esc: bool
+}
+
+priv layer UitEditDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st_bx: std.Box<UitEditState> = rt_box_take<UitEditState>(sh)
+        let st_sl: [UitEditState] = std.Box.view_of_mut<UitEditState>(mut st_bx)
+        if slot != st_sl[0u64].slot {
+            rt_box_put<UitEditState>(sh, move st_bx)
+            return 0i64
+        }
+        if a1 == wire.HOOK_HUD_2D {
+            let cur: str = st_sl[0u64].text.clone()
+            let want_focus: bool = st_sl[0u64].request_focus
+            st_sl[0u64].request_focus = false
+            rt_box_put<UitEditState>(sh, move st_bx)
+
+            let vctx: marrow.VtableCallCtx = lt_mock_vctx(slot, abi_vtable.SVC_ALL_MASK)
+            let in_s: u64 = RtC.mrt_alloc_zero(4096u64)
+            let out_s: u64 = RtC.mrt_alloc_zero(4096u64)
+            defer RtC.mrt_free(in_s)
+            defer RtC.mrt_free(out_s)
+            let r: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: 180.0f32, h: 18.0f32 }
+            let res: marrow.InputResult = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+                provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                    if want_focus {
+                        marrow.Ui.set_focus(prim.id_hash_full("mod:editor/search"))
+                    }
+                    marrow.Ui.text_edit("search", cur, "", 256u32, r, 0u8)
+                }
+            }
+            let st2_bx: std.Box<UitEditState> = rt_box_take<UitEditState>(sh)
+            let st2_sl: [UitEditState] = std.Box.view_of_mut<UitEditState>(mut st2_bx)
+            st2_sl[0u64].last_focused = res.focused
+            st2_sl[0u64].last_changed = res.changed
+            st2_sl[0u64].text = res.value.clone()
+            rt_box_put<UitEditState>(sh, move st2_bx)
+            return 0i64
+        }
+        if a1 == wire.HOOK_INPUT {
+            st_sl[0u64].input_calls += 1u32
+            let close_on_esc: bool = st_sl[0u64].close_on_esc
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let esc: bool = bitmap_get(b_sl[0u64].keys_tapped, marrow.KEY_ESCAPE)
+            if esc {
+                st_sl[0u64].saw_esc = true
+                if close_on_esc && b_sl[0u64].active_screen_id != 0u32 {
+                    let _closed: bool = rtw_close_screen(mut b_sl[0u64])
+                }
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        rt_box_put<UitEditState>(sh, move st_bx)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv struct UitOrderState {
+    pub slot1: u32
+    pub slot2: u32
+    pub slot3: u32
+    pub pop2: bool
+    pub pop3: bool
+    pub focus_slot: u32
+    pub cancel_esc_slot2: bool
+    pub close_on_esc_or_e_slot1: bool
+    pub focus_button_slot2: bool
+    pub s1_saw_e_input: bool
+    pub s1_saw_e_tick: bool
+    pub s2_saw_e_tick: bool
+    pub s1_saw_e_hud: bool
+    pub s2_saw_e_hud: bool
+    pub order: [u32; 8]
+    pub order_len: u64
+}
+
+priv layer UitOrderDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st_bx: std.Box<UitOrderState> = rt_box_take<UitOrderState>(sh)
+        let st_sl: [UitOrderState] = std.Box.view_of_mut<UitOrderState>(mut st_bx)
+        let s1: u32 = st_sl[0u64].slot1
+        let s2: u32 = st_sl[0u64].slot2
+        let s3: u32 = st_sl[0u64].slot3
+        let pop2: bool = st_sl[0u64].pop2
+        let pop3: bool = st_sl[0u64].pop3
+        let fslot: u32 = st_sl[0u64].focus_slot
+        let cancel2: bool = st_sl[0u64].cancel_esc_slot2
+        let close1: bool = st_sl[0u64].close_on_esc_or_e_slot1
+        let fbtn2: bool = st_sl[0u64].focus_button_slot2
+        if a1 == wire.HOOK_HUD_2D {
+            let bh_h: u64 = bridge_handle()
+            let b_h_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_h)
+            let b_h_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_h_bx)
+            let hud_e: bool = bitmap_get(b_h_sl[0u64].keys_tapped, marrow.KEY_E)
+                || bitmap_get(b_h_sl[0u64].keys_down, marrow.KEY_E)
+            rt_box_put<HostBridge>(bh_h, move b_h_bx)
+            if slot == s1 && hud_e {
+                st_sl[0u64].s1_saw_e_hud = true
+            } else if slot == s2 && hud_e {
+                st_sl[0u64].s2_saw_e_hud = true
+            }
+            rt_box_put<UitOrderState>(sh, move st_bx)
+            let uh: u64 = ui_handle()
+            let ctx_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let ctx_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx)
+            let r: marrow.Rect = marrow.Rect { x: 20.0f32, y: 20.0f32, w: 120.0f32, h: 40.0f32 }
+            let want_pop: bool = (slot == s2 && pop2) || (slot == s3 && pop3)
+            if want_pop {
+                ui.push_ui_layer(mut ctx_sl[0u64], marrow.UiLayer.Popover)
+                let _inter: marrow.Interaction = ui.sense(mut ctx_sl[0u64], "modal", marrow.UiRole.Popover, "Modal", r)
+                if slot == fslot {
+                    let qid: str = "mod:${ctx_sl[0u64].owner_mod}/box"
+                    ctx_sl[0u64].focused_id = qid
+                    let _ev: ui.TextFieldEvent = ui.draw_text_field(mut ctx_sl[0u64], "box", r, "", 64u32)
+                }
+                ui.pop_layer(mut ctx_sl[0u64])
+            } else {
+                let _inter: marrow.Interaction = ui.sense(mut ctx_sl[0u64], "panel", marrow.UiRole.Panel, "Panel", r)
+                if slot == fslot {
+                    let qid: str = "mod:${ctx_sl[0u64].owner_mod}/box"
+                    ctx_sl[0u64].focused_id = qid
+                    let _ev: ui.TextFieldEvent = ui.draw_text_field(mut ctx_sl[0u64], "box", r, "", 64u32)
+                } else if slot == s2 && fbtn2 {
+                    let _bi: marrow.Interaction = ui.sense(mut ctx_sl[0u64], "btn", marrow.UiRole.Button, "Btn", r)
+                    let bid: str = "mod:${ctx_sl[0u64].owner_mod}/btn"
+                    ctx_sl[0u64].focused_id = bid
+                }
+            }
+            rt_box_put<ui.UiContext>(uh, move ctx_bx)
+            return 0i64
+        }
+        if a1 == wire.HOOK_INPUT {
+            let n: u64 = st_sl[0u64].order_len
+            if n < 8u64 {
+                st_sl[0u64].order[n] = slot
+                st_sl[0u64].order_len = n + 1u64
+            }
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let esc: bool = bitmap_get(b_sl[0u64].keys_tapped, marrow.KEY_ESCAPE)
+            let key_e: bool = rt_bridge_key_pressed(b_sl[0u64], marrow.KEY_E)
+                || bitmap_get(b_sl[0u64].keys_down, marrow.KEY_E)
+            if slot == s1 && key_e {
+                st_sl[0u64].s1_saw_e_input = true
+            }
+            rt_box_put<UitOrderState>(sh, move st_bx)
+            if slot == s2 && cancel2 && esc {
+                b_sl[0u64].out_flags = b_sl[0u64].out_flags | wire.OUT_CANCEL_EVENT
+            } else if slot == s1 && close1 && (esc || key_e) && b_sl[0u64].active_screen_id != 0u32 {
+                let _closed: bool = rtw_close_screen(mut b_sl[0u64])
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return 0i64
+        }
+        if a1 == wire.HOOK_CLIENT_TICK {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let key_e: bool = rt_bridge_key_pressed(b_sl[0u64], marrow.KEY_E)
+                || bitmap_get(b_sl[0u64].keys_down, marrow.KEY_E)
+            if slot == s1 && key_e {
+                st_sl[0u64].s1_saw_e_tick = true
+                if close1 && b_sl[0u64].active_screen_id != 0u32 {
+                    let _closed: bool = rtw_close_screen(mut b_sl[0u64])
+                }
+            } else if slot == s2 && key_e {
+                st_sl[0u64].s2_saw_e_tick = true
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
+            rt_box_put<UitOrderState>(sh, move st_bx)
+            return 0i64
+        }
+        rt_box_put<UitOrderState>(sh, move st_bx)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn uit_zero_alloc_input_dispatch(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+) -> u32 needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
+    dispatch_dynamic_mods_with(mut core, frame_addr, wire.HOOK_INPUT)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn uit_zero_alloc_shared_cfg_get(
+    slot: u32,
+    in_addr: u64,
+    in_len: u32,
+    out_addr: u64,
+    uh: u64,
+    bh: u64,
+) -> i32 needs { sys.SysC } {
+    svc_dispatch_with_handles(
+        abi_vtable.SVC_SAVE,
+        abi_vtable.SVC_ALL_MASK,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        slot,
+        marrow.OP_SAVE_CFG_GET,
+        in_addr,
+        in_len,
+        out_addr,
+        256u32,
+        uh,
+        bh,
+    )
+}
+
+priv fn uit_push_key(ce: u64, key: u32, action: i32, mods: u8) needs { sys.SysC } {
+    assert dual_ring_event_push(ce, wire.EventRecord {
+        kind: wire.EV_KEY,
+        mods: mods.to_u16(),
+        a: key.to_i32(),
+        b: action,
+        c: 0u32,
+    })
+}
+
+priv fn uit_push_char(ce: u64, cp: u32) needs { sys.SysC } {
+    assert dual_ring_event_push(ce, wire.EventRecord {
+        kind: wire.EV_CHAR,
+        mods: 0u16,
+        a: cp.to_i32(),
+        b: 0i32,
+        c: 0u32,
+    })
+}
+
+priv fn uit_reset_order(sh: u64) {
+    let bx: std.Box<UitOrderState> = rt_box_take<UitOrderState>(sh)
+    let sl: [UitOrderState] = std.Box.view_of_mut<UitOrderState>(mut bx)
+    sl[0u64].order = [0u32; 8]
+    sl[0u64].order_len = 0u64
+    rt_box_put<UitOrderState>(sh, move bx)
+}
+
+priv fn uit_mount_named_mod(
+    mut core: RuntimeCore,
+    mut b: HostBridge,
+    slot: u32,
+    mod_id: str,
+    hooks: u64,
+) {
+    ensure_mod_meta_len(mut core, mut b, (slot + 1u32).to_u64())
+    while core.agent.mod_ids.len() <= slot.to_u64() {
+        core.agent.mod_ids.push("mod_${core.agent.mod_ids.len()}")
+    }
+    if core.mod_count <= slot {
+        core.mod_count = slot + 1u32
+    }
+    core.agent.mod_ids[slot.to_u64()] = mod_id.clone()
+    test_mount_module(mut core, slot, hooks)
+    core.agent.mod_enabled[slot.to_u64()] = true
+    rt_slot_mod_id_set(mut b, slot, mod_id)
+}
+
+priv fn uit_init_dual_frame(f_addr: u64, ce: u64, se: u64, cc: u64, sc: u64, dg: u64) needs { sys.SysC } {
+    test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+    raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+    raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+    raw_write_u32(f_addr + wire.HF_WIN_WIDTH, 1280u32)
+    raw_write_u32(f_addr + wire.HF_WIN_HEIGHT, 720u32)
+    raw_write_f32(f_addr + wire.HF_GUI_SCALE, 2.0f32)
+    raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+    raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+    raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+    raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+    raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+    raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+}
+
+test "ui_input_typed_keys_edit_and_frame_end_clear" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+        let se: u64 = test_glue_alloc_dual_ring(4096u64)
+        let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(f_addr)
+
+        uit_init_dual_frame(f_addr, ce, se, cc, sc, dg)
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let slot: u32 = BUILTIN_MOD_COUNT + 1u32
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        uit_mount_named_mod(mut c0, mut b0, slot, "editor", wire.HOOK_HUD_2D | wire.HOOK_INPUT)
+        sync_mod_tables(mut c0, mut b0)
+        rt_slot_put<HostBridge>(bh, move b0)
+        rt_slot_put<RuntimeCore>(ch, move c0)
+
+        let sh: u64 = rt_slot_new_local<UitEditState>(UitEditState {
+            slot: slot,
+            text: "abcdef",
+            request_focus: true,
+            last_focused: false,
+            last_changed: false,
+            close_on_esc: false,
+            input_calls: 0u32,
+            saw_esc: false,
+        })
+        defer {
+            let _d: bool = rt_slot_try_drop<UitEditState>(sh)
+        }
+
+        // Frame 1: focus the text_edit with "abcdef" (cursor at end = 6).
+        provide { UitEditDyn(sh) } {
+            let f_hud1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            assert (f_hud1 & wire.OUT_TEXT_INPUT) != 0u32
+            let _fe1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        }
+        let s1: UitEditState = rt_slot_take<UitEditState>(sh)
+        assert s1.last_focused && s1.text == "abcdef"
+        rt_slot_put<UitEditState>(sh, move s1)
+
+        // Frame 2: Backspace PRESS (1) + Backspace REPEAT (2) + RELEASE (0) -> "abcd".
+        uit_push_key(ce, marrow.KEY_BACKSPACE, 1i32, 0u8)
+        uit_push_key(ce, marrow.KEY_BACKSPACE, 2i32, 0u8)
+        uit_push_key(ce, marrow.KEY_BACKSPACE, 0i32, 0u8)
+        provide { UitEditDyn(sh) } {
+            let _fi2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            let c_chk: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            assert c_chk.typed_keys.len() == 2u64
+            assert c_chk.typed_keys[0u64] == marrow.KEY_BACKSPACE
+            assert c_chk.typed_keys[1u64] == marrow.KEY_BACKSPACE
+            rt_slot_put<RuntimeCore>(ch, move c_chk)
+
+            let _fh2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _fe2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        }
+        let c_after: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        assert c_after.typed_keys.len() == 0u64
+        rt_slot_put<RuntimeCore>(ch, move c_after)
+        let s2: UitEditState = rt_slot_take<UitEditState>(sh)
+        assert s2.text == "abcd" && s2.last_changed
+        rt_slot_put<UitEditState>(sh, move s2)
+
+        // Frame 3: Left PRESS + Left REPEAT + Delete PRESS moves cursor before 'c' and deletes 'c' -> "abd".
+        uit_push_key(ce, marrow.KEY_LEFT, 1i32, 0u8)
+        uit_push_key(ce, marrow.KEY_LEFT, 2i32, 0u8)
+        uit_push_key(ce, marrow.KEY_DELETE, 1i32, 0u8)
+        provide { UitEditDyn(sh) } {
+            let _fi3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            let _fh3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _fe3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        }
+        let s3: UitEditState = rt_slot_take<UitEditState>(sh)
+        assert s3.text == "abd" && s3.last_changed
+        rt_slot_put<UitEditState>(sh, move s3)
+
+        // Frame 4: Offline agent pending_keys KEY_BACKSPACE also reaches typed_keys -> "ad".
+        let c_ag: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        c_ag.agent.pending_keys.push((marrow.KEY_BACKSPACE, agent.KEY_ACTION_DOWN))
+        c_ag.agent.pending_keys.push((marrow.KEY_BACKSPACE, agent.KEY_ACTION_UP))
+        rt_slot_put<RuntimeCore>(ch, move c_ag)
+        provide { UitEditDyn(sh) } {
+            let _ft4: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+            let _fh4: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _fe4: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        }
+        let s4: UitEditState = rt_slot_take<UitEditState>(sh)
+        assert s4.text == "ad"
+        rt_slot_put<UitEditState>(sh, move s4)
+
+        // Frame 5: KEY_RIGHT_CONTROL and RT_KEY_RIGHT_ALT in core.keys_down OR into UiContext even when key_mods == 0.
+        let c_mod: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        c_mod.key_mods = 0u8
+        c_mod.keys_down = bitmap_set(mut c_mod.keys_down, marrow.KEY_RIGHT_CONTROL, true)
+        c_mod.keys_down = bitmap_set(mut c_mod.keys_down, RT_KEY_RIGHT_ALT, true)
+        rt_slot_put<RuntimeCore>(ch, move c_mod)
+        provide { UitEditDyn(sh) } {
+            let _fh5: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+        }
+        let ctx_m: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert ctx_m.ctrl_down && ctx_m.alt_down
+        rt_slot_put<ui.UiContext>(uh, move ctx_m)
+
+        // typed_keys is bounded at MAX_TYPED_KEYS (64) per frame.
+        let c_cap: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        c_cap.typed_keys.clear()
+        let ki: u64 = 0u64
+        while ki < 80u64 {
+            apply_client_event(mut c_cap, wire.EventRecord {
+                kind: wire.EV_KEY,
+                mods: 0u16,
+                a: marrow.KEY_LEFT.to_i32(),
+                b: 2i32,
+                c: 0u32,
+            }, true)
+            ki += 1u64
+        }
+        assert c_cap.typed_keys.len() == MAX_TYPED_KEYS
+        rt_slot_put<RuntimeCore>(ch, move c_cap)
+    }
+}
+
+test "ui_input_clipboard_paste_and_copy_cmd_ring" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("rt-ui-clip")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+
+        let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+        let se: u64 = test_glue_alloc_dual_ring(4096u64)
+        let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(f_addr)
+
+        uit_init_dual_frame(f_addr, ce, se, cc, sc, dg)
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", dir) == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let slot: u32 = BUILTIN_MOD_COUNT + 1u32
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        assert !c0.agent.ready
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        uit_mount_named_mod(mut c0, mut b0, slot, "editor", wire.HOOK_HUD_2D | wire.HOOK_INPUT)
+        sync_mod_tables(mut c0, mut b0)
+        rt_slot_put<HostBridge>(bh, move b0)
+        rt_slot_put<RuntimeCore>(ch, move c0)
+
+        let sh: u64 = rt_slot_new_local<UitEditState>(UitEditState {
+            slot: slot,
+            text: "",
+            request_focus: true,
+            last_focused: false,
+            last_changed: false,
+            close_on_esc: false,
+            input_calls: 0u32,
+            saw_esc: false,
+        })
+        defer {
+            let _d: bool = rt_slot_try_drop<UitEditState>(sh)
+        }
+
+        // Focus empty text_edit.
+        provide { UitEditDyn(sh) } {
+            let _fh0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _fe0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        }
+
+        // Stage a >16-char clipboard string with agent=false; verify it is neither exposed in
+        // HostBridge.config nor persisted to any .bcfg file.
+        let pasted: str = "mekanism:enriched_redstone_alloy_12345"
+        assert pasted.len() > 16u64
+        assert test_set_cfg(0u64, "ui.clipboard", pasted) == 0i32
+        // Host-published screen flags also succeed with agent=false and never dirty .bcfg.
+        assert test_set_cfg(0u64, "ui.mc_pause_screen", "0") == 0i32
+        assert test_set_cfg(0u64, "ui.mc_container_screen", "1") == 0i32
+        assert test_set_cfg(0u64, "ui.mc_creative_screen", "0") == 0i32
+        assert test_set_cfg(0u64, "ui.mc_creative_search", "0") == 0i32
+        assert test_set_cfg(0u64, "ui.marrow_screen_open", "0") == 0i32
+        assert test_set_cfg(0u64, "hud.hidden", "0") == 0i32
+        let b_chk: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b_chk.config.lookup("ui.clipboard") is .None
+        assert b_chk.config.lookup("ui.mc_container_screen") == .Some("1")
+        assert b_chk.config.lookup("hud.hidden") == .Some("0")
+        assert !b_chk.mod_cfg.any_dirty
+        assert flush_mod_configs(dir, mut b_chk) == 0u32
+        rt_slot_put<HostBridge>(bh, move b_chk)
+
+        // Ctrl+V pastes the entire 38-byte string (bypassing 16-char MAX_CHAR_QUEUE).
+        uit_push_key(ce, marrow.KEY_V, 1i32, marrow.MOD_CTRL)
+        provide { UitEditDyn(sh) } {
+            let _fi1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            let _fh1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _fe1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        }
+        let s1: UitEditState = rt_slot_take<UitEditState>(sh)
+        assert s1.text == pasted
+        rt_slot_put<UitEditState>(sh, move s1)
+
+        // Drain any unrelated client commands (for example MRHI UI) before testing Ctrl+A, Ctrl+C.
+        let pop_buf: [u8; 512] = [0u8; 512]
+        while dual_ring_cmd_pop(cc, mut pop_buf) is .Some(_) {}
+
+        // Ctrl+A then Ctrl+C drains text_field_take_clipboard_write into CMD_CLIPBOARD (op = 1).
+        uit_push_key(ce, marrow.KEY_A, 1i32, marrow.MOD_CTRL)
+        uit_push_key(ce, marrow.KEY_C, 1i32, marrow.MOD_CTRL)
+        provide { UitEditDyn(sh) } {
+            let _fi2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            let _fh2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _fe2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        }
+        let saw_clip: bool = false
+        while dual_ring_cmd_pop(cc, mut pop_buf) is .Some((op, fl, plen)) {
+            if op == wire.CMD_CLIPBOARD {
+                assert fl == 0u16
+                assert plen.to_u64() == 4u64 + pasted.len()
+                assert pop_buf[0u64] == CLIPBOARD_CMD_OP_WRITE
+                assert pop_buf[1u64] == 0u8 && pop_buf[2u64] == 0u8 && pop_buf[3u64] == 0u8
+                assert std.bytes.eq(pop_buf[4u64..(4u64 + pasted.len())], pasted)
+                saw_clip = true
+            }
+        }
+        assert saw_clip
+
+        // Oversized ui.clipboard is clamped on a valid UTF-8 boundary to <= CLIPBOARD_MAX_BYTES.
+        let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(marrow.CLIPBOARD_MAX_BYTES + 4u64)
+        let bi: u64 = 0u64
+        while bi < marrow.CLIPBOARD_MAX_BYTES - 1u64 {
+            big.push_byte('a')
+            bi += 1u64
+        }
+        // 2-byte UTF-8 U+00E9 straddling CLIPBOARD_MAX_BYTES must not be split.
+        big.push_byte(0xC3u8)
+        big.push_byte(0xA9u8)
+        let big_str: str = bytes_to_str(big.view_of())
+        assert test_set_cfg(0u64, "ui.clipboard", big_str) == 0i32
+        let ctx_c: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert ctx_c.text_fields.clipboard.len() == marrow.CLIPBOARD_MAX_BYTES - 1u64
+        rt_slot_put<ui.UiContext>(uh, move ctx_c)
+
+        // Shutdown clears the staged clipboard.
+        rt_shutdown()
+        let ctx_s: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert ctx_s.text_fields.clipboard.len() == 0u64
+        rt_slot_put<ui.UiContext>(uh, move ctx_s)
+    }
+}
+
+test "ui_input_escape_blurs_focused_text_edit_before_closing_screen" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+        let se: u64 = test_glue_alloc_dual_ring(4096u64)
+        let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(f_addr)
+
+        uit_init_dual_frame(f_addr, ce, se, cc, sc, dg)
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let slot: u32 = BUILTIN_MOD_COUNT + 1u32
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        uit_mount_named_mod(mut c0, mut b0, slot, "editor", wire.HOOK_HUD_2D | wire.HOOK_INPUT)
+        sync_mod_tables(mut c0, mut b0)
+        b0.active_screen_id = 17u32
+        b0.screen_open = true
+        rt_slot_put<HostBridge>(bh, move b0)
+        rt_slot_put<RuntimeCore>(ch, move c0)
+
+        let sh: u64 = rt_slot_new_local<UitEditState>(UitEditState {
+            slot: slot,
+            text: "iron",
+            request_focus: true,
+            last_focused: false,
+            last_changed: false,
+            close_on_esc: true,
+            input_calls: 0u32,
+            saw_esc: false,
+        })
+        defer {
+            let _d: bool = rt_slot_try_drop<UitEditState>(sh)
+        }
+
+        provide { UitEditDyn(sh) } {
+            let fh0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            assert (fh0 & wire.OUT_TEXT_INPUT) != 0u32
+            let _fe0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        }
+        assert ui_has_focused_input()
+        let pop_buf: [u8; 64] = [0u8; 64]
+        while dual_ring_cmd_pop(cc, mut pop_buf) is .Some(_) {}
+
+        // First Escape blurs the focused Ui.text_edit and cancels before the mod's on_input closes screen 17.
+        uit_push_key(ce, marrow.KEY_ESCAPE, 1i32, 0u8)
+        provide { UitEditDyn(sh) } {
+            let out1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (out1 & wire.OUT_CANCEL_EVENT) != 0u32
+        }
+        assert !ui_has_focused_input()
+        assert rt_bridge_active_screen_id() == 17u32
+        let c1: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        assert c1.typed_keys.len() == 0u64
+        assert c1.hud_focus_slot == NO_ACTIVE_MOD_SLOT
+        rt_slot_put<RuntimeCore>(ch, move c1)
+        let s1: UitEditState = rt_slot_take<UitEditState>(sh)
+        assert s1.input_calls == 0u32 && !s1.saw_esc
+        rt_slot_put<UitEditState>(sh, move s1)
+        assert dual_ring_cmd_pop(cc, mut pop_buf) is .None
+
+        // Next HUD frame observes focused == false and clears OUT_TEXT_INPUT.
+        provide { UitEditDyn(sh) } {
+            let fh1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            assert (fh1 & wire.OUT_TEXT_INPUT) == 0u32
+            let _fe1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+        }
+        let s2: UitEditState = rt_slot_take<UitEditState>(sh)
+        assert !s2.last_focused
+        rt_slot_put<UitEditState>(sh, move s2)
+        while dual_ring_cmd_pop(cc, mut pop_buf) is .Some(_) {}
+
+        // Second Escape closes screen 17 and cancels the event.
+        uit_push_key(ce, marrow.KEY_ESCAPE, 1i32, 0u8)
+        provide { UitEditDyn(sh) } {
+            let out2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (out2 & wire.OUT_CANCEL_EVENT) != 0u32
+        }
+        assert rt_bridge_active_screen_id() == 0u32
+        let .Some((op_c, fl_c, _lc)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+        assert op_c == wire.CMD_OPEN_SCREEN && fl_c == 0u16
+    }
+}
+
+test "ui_input_hook_input_popover_and_focus_dispatch_order" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+        let se: u64 = test_glue_alloc_dual_ring(4096u64)
+        let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(f_addr)
+
+        uit_init_dual_frame(f_addr, ce, se, cc, sc, dg)
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let s1: u32 = BUILTIN_MOD_COUNT + 1u32
+        let s2: u32 = BUILTIN_MOD_COUNT + 2u32
+        let s3: u32 = BUILTIN_MOD_COUNT + 3u32
+        RtC.mrt_slot_caps_set(s1, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(s2, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(s3, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(s1, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(s2, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(s3, 0u64, 0u32)
+
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        let hooks3: u64 = wire.HOOK_HUD_2D | wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK
+        uit_mount_named_mod(mut c0, mut b0, s1, "enderio", hooks3)
+        uit_mount_named_mod(mut c0, mut b0, s2, "jei", hooks3)
+        uit_mount_named_mod(mut c0, mut b0, s3, "mekanism", hooks3)
+        sync_mod_tables(mut c0, mut b0)
+        b0.active_screen_id = 17u32
+        b0.screen_open = true
+        rt_slot_put<HostBridge>(bh, move b0)
+        rt_slot_put<RuntimeCore>(ch, move c0)
+
+        let sh: u64 = rt_slot_new_local<UitOrderState>(UitOrderState {
+            slot1: s1,
+            slot2: s2,
+            slot3: s3,
+            pop2: true,
+            pop3: false,
+            focus_slot: NO_ACTIVE_MOD_SLOT,
+            cancel_esc_slot2: true,
+            close_on_esc_or_e_slot1: true,
+            focus_button_slot2: false,
+            s1_saw_e_input: false,
+            s1_saw_e_tick: false,
+            s2_saw_e_tick: false,
+            s1_saw_e_hud: false,
+            s2_saw_e_hud: false,
+            order: [0u32; 8],
+            order_len: 0u64,
+        })
+        defer {
+            let _d: bool = rt_slot_try_drop<UitOrderState>(sh)
+        }
+
+        // 1. Slot 2 emits Popover; slot 1 is Base. Escape goes to slot 2 first; slot 2 cancels,
+        //    so slot 1 never runs and screen 17 stays open.
+        provide { UitOrderDyn(sh) } {
+            let _fh: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _fe: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            uit_push_key(ce, marrow.KEY_ESCAPE, 1i32, 0u8)
+            let out_esc: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (out_esc & wire.OUT_CANCEL_EVENT) != 0u32
+        }
+        assert rt_bridge_active_screen_id() == 17u32
+        let o1: UitOrderState = rt_slot_take<UitOrderState>(sh)
+        assert o1.order_len == 1u64 && o1.order[0u64] == s2
+        o1.pop3 = true
+        o1.cancel_esc_slot2 = false
+        o1.order = [0u32; 8]
+        o1.order_len = 0u64
+        rt_slot_put<UitOrderState>(sh, move o1)
+
+        // 2. Both slot 2 and slot 3 emit Popover: reverse draw order [s3, s2, s1], zero allocs.
+        provide { UitOrderDyn(sh) } {
+            let _fh2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _fe2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            let c_za: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            let _w: u32 = uit_zero_alloc_input_dispatch(mut c_za, f_addr)
+            rt_slot_put<RuntimeCore>(ch, move c_za)
+        }
+        let o2: UitOrderState = rt_slot_take<UitOrderState>(sh)
+        assert o2.order_len == 3u64
+        assert o2.order[0u64] == s3 && o2.order[1u64] == s2 && o2.order[2u64] == s1
+        // 3. Slot 1 owns focused input while slots 2 & 3 emit Popover: [s1, s3, s2] for non-typing input.
+        o2.focus_slot = s1
+        o2.order = [0u32; 8]
+        o2.order_len = 0u64
+        rt_slot_put<UitOrderState>(sh, move o2)
+        provide { UitOrderDyn(sh) } {
+            let _fh3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _fe3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            let c_za2: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            let _w2: u32 = uit_zero_alloc_input_dispatch(mut c_za2, f_addr)
+            rt_slot_put<RuntimeCore>(ch, move c_za2)
+        }
+        let o3: UitOrderState = rt_slot_take<UitOrderState>(sh)
+        assert o3.order_len == 3u64
+        assert o3.order[0u64] == s1 && o3.order[1u64] == s3 && o3.order[2u64] == s2
+
+        // 4. While slot 2 owns a live focused Ui.text_edit, KEY_E and EV_CHAR only reach slot 2
+        //    and return OUT_CANCEL_EVENT (slot 1 does not close screen 17), while F1 is not cancelled.
+        o3.focus_slot = s2
+        o3.pop3 = false
+        o3.order = [0u32; 8]
+        o3.order_len = 0u64
+        rt_slot_put<UitOrderState>(sh, move o3)
+        provide { UitOrderDyn(sh) } {
+            let _fh4: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _fe4: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            uit_push_key(ce, marrow.KEY_E, 1i32, 0u8)
+            let out_e: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (out_e & wire.OUT_CANCEL_EVENT) != 0u32
+            assert rt_bridge_active_screen_id() == 17u32
+            let oe: UitOrderState = rt_slot_take<UitOrderState>(sh)
+            assert oe.order_len == 1u64 && oe.order[0u64] == s2
+            rt_slot_put<UitOrderState>(sh, move oe)
+            uit_reset_order(sh)
+
+            uit_push_char(ce, 0x65u32)
+            let out_ch: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (out_ch & wire.OUT_CANCEL_EVENT) != 0u32
+            let oc: UitOrderState = rt_slot_take<UitOrderState>(sh)
+            assert oc.order_len == 1u64 && oc.order[0u64] == s2
+            rt_slot_put<UitOrderState>(sh, move oc)
+            uit_reset_order(sh)
+
+            // (a) KEY_E press -> KEY_F1 while held (no manual clear): slot 1 must NOT see KEY_E,
+            //     and HOOK_HUD_2D masks KEY_E from slot 1 while keeping it visible to focused slot 2.
+            uit_push_key(ce, marrow.KEY_F1, 1i32, 0u8)
+            let out_f1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (out_f1 & wire.OUT_CANCEL_EVENT) == 0u32
+            assert rt_bridge_active_screen_id() == 17u32
+            let _fh_e: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let of1: UitOrderState = rt_slot_take<UitOrderState>(sh)
+            assert of1.order_len == 3u64
+            assert !of1.s1_saw_e_input
+            assert !of1.s1_saw_e_hud && of1.s2_saw_e_hud
+            rt_slot_put<UitOrderState>(sh, move of1)
+            uit_reset_order(sh)
+
+            // (b) KEY_E press -> KEY_E release in the same tick: slot 1 must NOT see KEY_E.
+            uit_push_key(ce, marrow.KEY_E, 0i32, 0u8)
+            let out_rel: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (out_rel & wire.OUT_CANCEL_EVENT) == 0u32
+            assert rt_bridge_active_screen_id() == 17u32
+            let orel: UitOrderState = rt_slot_take<UitOrderState>(sh)
+            assert orel.order_len == 3u64 && !orel.s1_saw_e_input
+            rt_slot_put<UitOrderState>(sh, move orel)
+            let _ft_clr: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+            let _fe_clr: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            let ot0: UitOrderState = rt_slot_take<UitOrderState>(sh)
+            assert !ot0.s1_saw_e_tick && ot0.s2_saw_e_tick
+            ot0.s1_saw_e_tick = false
+            ot0.s2_saw_e_tick = false
+            rt_slot_put<UitOrderState>(sh, move ot0)
+            uit_reset_order(sh)
+
+            // (c) KEY_E press -> HOOK_CLIENT_TICK while held: hidden from slot 1, visible to focused slot 2.
+            uit_push_key(ce, marrow.KEY_E, 1i32, 0u8)
+            let _out_ec: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            let _ft_c: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+            assert rt_bridge_active_screen_id() == 17u32
+            let otc: UitOrderState = rt_slot_take<UitOrderState>(sh)
+            assert !otc.s1_saw_e_tick && otc.s2_saw_e_tick
+            otc.s1_saw_e_tick = false
+            otc.s2_saw_e_tick = false
+            rt_slot_put<UitOrderState>(sh, move otc)
+            uit_push_key(ce, marrow.KEY_E, 0i32, 0u8)
+            let _out_ecr: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            let _fe_c: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            uit_reset_order(sh)
+
+            // (c2) Offline agent pending_keys KEY_E is also isolated to focused slot 2.
+            let c_ag: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            c_ag.agent.pending_keys.push((marrow.KEY_E, agent.KEY_ACTION_DOWN))
+            c_ag.agent.pending_keys.push((marrow.KEY_E, agent.KEY_ACTION_UP))
+            rt_slot_put<RuntimeCore>(ch, move c_ag)
+            let _ft_ag: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+            let _fe_ag: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            assert rt_bridge_active_screen_id() == 17u32
+            let oag: UitOrderState = rt_slot_take<UitOrderState>(sh)
+            assert oag.order_len == 1u64 && oag.order[0u64] == s2
+            assert !oag.s1_saw_e_input && !oag.s1_saw_e_tick && oag.s2_saw_e_tick
+            oag.s1_saw_e_tick = false
+            oag.s2_saw_e_tick = false
+            rt_slot_put<UitOrderState>(sh, move oag)
+            uit_reset_order(sh)
+
+            // (c3) Full typed_keys (64) / typed_chars (1024) on a stalled frame still isolates typing events.
+            let c_full: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            while c_full.typed_keys.len() < MAX_TYPED_KEYS {
+                c_full.typed_keys.push(marrow.KEY_LEFT)
+            }
+            while c_full.typed_chars.len() < 1024u64 {
+                c_full.typed_chars.push(0x61u32)
+            }
+            rt_slot_put<RuntimeCore>(ch, move c_full)
+            uit_push_key(ce, marrow.KEY_E, 1i32, 0u8)
+            let out_full_k: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (out_full_k & wire.OUT_CANCEL_EVENT) != 0u32
+            uit_push_char(ce, 0x65u32)
+            let out_full_c: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (out_full_c & wire.OUT_CANCEL_EVENT) != 0u32
+            let ofull: UitOrderState = rt_slot_take<UitOrderState>(sh)
+            assert ofull.order_len == 2u64 && ofull.order[0u64] == s2 && ofull.order[1u64] == s2
+            assert !ofull.s1_saw_e_input
+            rt_slot_put<UitOrderState>(sh, move ofull)
+            uit_reset_order(sh)
+
+            // (d) KEY_E press -> Escape blur -> KEY_E repeat/release in the same tick:
+            //     slot 1 must NOT see KEY_E (even if HF_KEY_BITMAP still holds KEY_E before release).
+            let e_u64: u64 = marrow.KEY_E.to_u64()
+            let e_off: u64 = wire.HF_KEY_BITMAP + (e_u64 >> 6u64) * 8u64
+            let e_bit: u64 = 1u64 << (e_u64 & 63u64)
+            raw_write_u64(f_addr + e_off, raw_read_u64(f_addr + e_off) | e_bit)
+            uit_push_key(ce, marrow.KEY_ESCAPE, 1i32, 0u8)
+            let out_blur: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (out_blur & wire.OUT_CANCEL_EVENT) != 0u32
+            assert !ui_has_focused_input()
+            assert rt_bridge_active_screen_id() == 17u32
+            uit_push_key(ce, marrow.KEY_E, 2i32, 0u8)
+            let _out_rep: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            raw_write_u64(f_addr + e_off, raw_read_u64(f_addr + e_off) & (~e_bit))
+            uit_push_key(ce, marrow.KEY_E, 0i32, 0u8)
+            let _out_drel: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert rt_bridge_active_screen_id() == 17u32
+            let od: UitOrderState = rt_slot_take<UitOrderState>(sh)
+            assert !od.s1_saw_e_input
+            rt_slot_put<UitOrderState>(sh, move od)
+        }
+
+        // 5. Once slot 2 stops emitting Popover and loses focus, order returns to [s1, s2, s3]
+        //    and Escape reaches slot 1 to close screen 17.
+        rt_clear_ui_focus()
+        let o5: UitOrderState = rt_slot_take<UitOrderState>(sh)
+        o5.pop2 = false
+        o5.pop3 = false
+        o5.focus_slot = NO_ACTIVE_MOD_SLOT
+        o5.order = [0u32; 8]
+        o5.order_len = 0u64
+        rt_slot_put<UitOrderState>(sh, move o5)
+        provide { UitOrderDyn(sh) } {
+            let _fh5: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let _fe5: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+            uit_push_key(ce, marrow.KEY_ESCAPE, 1i32, 0u8)
+            let out_close: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (out_close & wire.OUT_CANCEL_EVENT) != 0u32
+        }
+        assert rt_bridge_active_screen_id() == 0u32
+        let o6: UitOrderState = rt_slot_take<UitOrderState>(sh)
+        assert o6.order_len == 3u64
+        assert o6.order[0u64] == s1 && o6.order[1u64] == s2 && o6.order[2u64] == s3
+        rt_slot_put<UitOrderState>(sh, move o6)
+    }
+}
+
+test "ui_input_shared_ephemeral_jei_cfg_keys_and_isolation" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("rt-jei-intent")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _drop: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+
+        let slot_mek: u32 = BUILTIN_MOD_COUNT + 20u32
+        let slot_jei: u32 = BUILTIN_MOD_COUNT + 21u32
+        let slot_rs: u32 = BUILTIN_MOD_COUNT + 22u32
+        let nb: HostBridge = HostBridge.new()
+        rt_slot_mod_id_set(mut nb, slot_mek, "mekanism")
+        rt_slot_mod_id_set(mut nb, slot_jei, "jei")
+        rt_slot_mod_id_set(mut nb, slot_rs, "refinedstorage")
+        rt_slot_put<HostBridge>(bh, move nb)
+
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_SAVE
+        RtC.mrt_slot_caps_set(slot_mek, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_jei, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_rs, caps, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot_mek, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(slot_jei, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(slot_rs, 0u64, 0u32)
+
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let ctx_mek: marrow.VtableCallCtx = lt_mock_vctx(slot_mek, caps)
+        let ctx_jei: marrow.VtableCallCtx = lt_mock_vctx(slot_jei, caps)
+        let ctx_rs: marrow.VtableCallCtx = lt_mock_vctx(slot_rs, caps)
+
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodSaveLayer(ctx_mek) } {
+                marrow.Save.cfg_set("jei.open_category", "mekanism:enriching")
+                marrow.Save.cfg_set("jei.show_recipes", "minecraft:iron_ingot")
+                marrow.Save.cfg_set("jei.show_uses", "minecraft:redstone")
+                marrow.Save.cfg_set("jei.search", "@mekanism")
+            }
+            provide { marrow.BmodCoreLayer(ctx_jei), marrow.BmodSaveLayer(ctx_jei) } {
+                assert marrow.Save.cfg_get("jei.open_category", "") == "mekanism:enriching"
+                assert marrow.Save.cfg_get("jei.show_recipes", "") == "minecraft:iron_ingot"
+                assert marrow.Save.cfg_get("jei.show_uses", "") == "minecraft:redstone"
+                assert marrow.Save.cfg_get("jei.search", "") == "@mekanism"
+                assert marrow.Core.cfg_get_str("jei.open_category", "") == "mekanism:enriching"
+                // JEI clears consumed intent key, and unprefixed writes from jei stay ephemeral too.
+                marrow.Save.cfg_set("open_category", "minecraft:crafting")
+                assert marrow.Save.cfg_get("jei.open_category", "") == "minecraft:crafting"
+                marrow.Save.cfg_set("jei.open_category", "")
+                assert marrow.Save.cfg_get("jei.open_category", "fb") == ""
+                marrow.Save.cfg_set("show_recipes", "minecraft:gold_ingot")
+                assert marrow.Save.cfg_get("jei.show_recipes", "") == "minecraft:gold_ingot"
+            }
+            provide { marrow.BmodSaveLayer(ctx_rs) } {
+                assert marrow.Save.cfg_get("jei.search", "") == "@mekanism"
+                assert marrow.Save.cfg_get("jei.open_category", "fb") == ""
+            }
+        }
+
+        // None of the 4 ephemeral keys dirty mod_cfg or create any .bcfg file.
+        let b_mid: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert !b_mid.mod_cfg.any_dirty
+        assert flush_mod_configs(dir, mut b_mid) == 0u32
+        assert b_mid.config.lookup("mekanism.jei.open_category") is .None
+        assert b_mid.config.lookup("mekanism.jei.search") is .None
+        let .Some(mek_path) = mod_bcfg_path(dir, "mekanism") else { assert false; return }
+        let .Some(jei_path) = mod_bcfg_path(dir, "jei") else { assert false; return }
+        assert !cpt_exists(mek_path)
+        assert !cpt_exists(jei_path)
+        // Also verify RuntimeSave layer path for non-vtable callers.
+        b_mid.active_mod_id = "mekanism"
+        b_mid.active_mod_slot = slot_mek
+        rt_slot_put<HostBridge>(bh, move b_mid)
+        provide { RuntimeSave(bh) } {
+            marrow.Save.cfg_set("jei.open_category", "mekanism:crushing")
+        }
+        let b_jei: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_jei.active_mod_id = "jei"
+        b_jei.active_mod_slot = slot_jei
+        rt_slot_put<HostBridge>(bh, move b_jei)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.cfg_get("jei.open_category", "") == "mekanism:crushing"
+        }
+
+        // Zero-allocation OP_SAVE_CFG_GET for a shared ephemeral key from another mod.
+        let req: std.bytes.Bytes = std.bytes.Bytes.new()
+        let k_cat: str = "jei.open_category"
+        req.push_u32_le(k_cat.len().to_u32())
+        req.push_str(k_cat)
+        req.push_u32_le(0u32)
+        let in_p: u64 = test_alloc_copy(req.view_of())
+        let out_p: u64 = RtC.mrt_alloc_zero(256u64)
+        defer RtC.mrt_free(in_p)
+        defer RtC.mrt_free(out_p)
+        let rc_za: i32 = uit_zero_alloc_shared_cfg_get(slot_rs, in_p, req.len().to_u32(), out_p, uh, bh)
+        assert rc_za == (1u64 + 4u64 + "mekanism:crushing".len()).to_i32()
+
+        // Non-allowlisted keys stay strictly scoped to mekanism.<key>.
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodSaveLayer(ctx_mek) } {
+                marrow.Save.cfg_set("jei.other_secret", "spoof")
+                marrow.Save.cfg_set("jei.__live_state_handle", "deadbeef")
+                marrow.Save.cfg_set("jei.open_category.extra", "nope")
+                marrow.Save.cfg_set("ui.mc_pause_screen", "1")
+            }
+            provide { marrow.BmodCoreLayer(ctx_jei), marrow.BmodSaveLayer(ctx_jei) } {
+                assert marrow.Save.cfg_get("jei.other_secret", "") == ""
+                assert marrow.Save.cfg_get("jei.__live_state_handle", "") == ""
+                assert marrow.Save.cfg_get("jei.open_category.extra", "") == ""
+                assert marrow.Core.cfg_get_str("ui.mc_pause_screen", "") == ""
+                assert marrow.Core.cfg_get_str("mekanism.jei.other_secret", "") == "spoof"
+            }
+        }
+
+        // Session reset clears ephemeral intents, and load_mod_bcfg ignores stale open_category.
+        let b_end: HostBridge = rt_slot_take<HostBridge>(bh)
+        mod_cfg_reset_session(mut b_end)
+        assert b_end.config.lookup("jei.open_category") is .None
+        assert b_end.config.lookup("jei.show_recipes") is .None
+        assert b_end.config.lookup("jei.show_uses") is .None
+        assert b_end.config.lookup("jei.search") is .None
+        std.sys.Fs.make_dir_all(path_join(dir, "config"))?
+        std.sys.write_text(jei_path, "open_category = \"stale:cat\"\nbg_style = \"2\"\n")?
+        assert load_mod_bcfg(dir, "jei", mut b_end) == 1u32
+        assert b_end.config.lookup("jei.open_category") is .None
+        assert b_end.config.lookup("jei.bg_style") == .Some("2")
+        // Stale pre-PR prefixed entries inside another mod's .bcfg are also ignored.
+        std.sys.write_text(mek_path, "jei.open_category = \"stale:mek\"\njei.search = \"stale\"\ntheme = \"dark\"\n")?
+        assert load_mod_bcfg(dir, "mekanism", mut b_end) == 1u32
+        assert b_end.config.lookup("mekanism.jei.open_category") is .None
+        assert b_end.config.lookup("mekanism.jei.search") is .None
+        assert b_end.config.lookup("jei.open_category") is .None
+        assert b_end.config.lookup("mekanism.theme") == .Some("dark")
+        rt_slot_put<HostBridge>(bh, move b_end)
+    }
+}
+
+test "ui_input_escape_not_swallowed_by_stale_or_non_input_focus" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+        let se: u64 = test_glue_alloc_dual_ring(4096u64)
+        let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(f_addr)
+
+        uit_init_dual_frame(f_addr, ce, se, cc, sc, dg)
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert test_set_cfg(0u64, "hud.hidden", "0") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+
+        // (a) Stale unrendered focused_id with no open screen: Escape is NOT cancelled and focus is cleared.
+        let ctx_a: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.begin_frame_logical(mut ctx_a, 320, 240, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ctx_a.focused_id = "mod:ghost/search"
+        rt_slot_put<ui.UiContext>(uh, move ctx_a)
+        uit_push_key(ce, marrow.KEY_ESCAPE, 1i32, 0u8)
+        let out_a: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+        assert (out_a & wire.OUT_CANCEL_EVENT) == 0u32
+        assert !ui_has_focused_input()
+        uit_push_key(ce, marrow.KEY_ESCAPE, 0i32, 0u8)
+        let _ra: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+        let _ta: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+
+        // (b) Stale unrendered focused_id with an open screen: first Escape closes the screen immediately.
+        let b_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_b.active_screen_id = 17u32
+        b_b.screen_open = true
+        rt_slot_put<HostBridge>(bh, move b_b)
+        let ctx_b: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ctx_b.focused_id = "mod:ghost/search"
+        rt_slot_put<ui.UiContext>(uh, move ctx_b)
+        uit_push_key(ce, marrow.KEY_ESCAPE, 1i32, 0u8)
+        let out_b: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+        assert (out_b & wire.OUT_CANCEL_EVENT) != 0u32
+        assert rt_bridge_active_screen_id() == 0u32
+        assert !ui_has_focused_input()
+
+        // (c) Live visible enabled non-Input (.Button) focus: Escape is NOT swallowed and hud_focus_slot stays unset.
+        let s1: u32 = BUILTIN_MOD_COUNT + 1u32
+        let s2: u32 = BUILTIN_MOD_COUNT + 2u32
+        RtC.mrt_slot_caps_set(s1, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(s2, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(s1, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(s2, 0u64, 0u32)
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        uit_mount_named_mod(mut c0, mut b0, s1, "alpha", wire.HOOK_HUD_2D | wire.HOOK_INPUT)
+        uit_mount_named_mod(mut c0, mut b0, s2, "beta", wire.HOOK_HUD_2D | wire.HOOK_INPUT)
+        sync_mod_tables(mut c0, mut b0)
+        rt_slot_put<HostBridge>(bh, move b0)
+        rt_slot_put<RuntimeCore>(ch, move c0)
+
+        let sh: u64 = rt_slot_new_local<UitOrderState>(UitOrderState {
+            slot1: s1,
+            slot2: s2,
+            slot3: NO_ACTIVE_MOD_SLOT,
+            pop2: false,
+            pop3: false,
+            focus_slot: NO_ACTIVE_MOD_SLOT,
+            cancel_esc_slot2: false,
+            close_on_esc_or_e_slot1: false,
+            focus_button_slot2: true,
+            s1_saw_e_input: false,
+            s1_saw_e_tick: false,
+            s2_saw_e_tick: false,
+            s1_saw_e_hud: false,
+            s2_saw_e_hud: false,
+            order: [0u32; 8],
+            order_len: 0u64,
+        })
+        defer {
+            let _d: bool = rt_slot_try_drop<UitOrderState>(sh)
+        }
+        provide { UitOrderDyn(sh) } {
+            let fh_btn: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            assert (fh_btn & wire.OUT_TEXT_INPUT) == 0u32
+            let c_btn: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            assert c_btn.hud_focus_slot == NO_ACTIVE_MOD_SLOT
+            rt_slot_put<RuntimeCore>(ch, move c_btn)
+            uit_push_key(ce, marrow.KEY_ESCAPE, 1i32, 0u8)
+            let out_btn: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (out_btn & wire.OUT_CANCEL_EVENT) == 0u32
+            let ob: UitOrderState = rt_slot_take<UitOrderState>(sh)
+            assert ob.order_len == 2u64 && ob.order[0u64] == s1 && ob.order[1u64] == s2
+            ob.focus_button_slot2 = false
+            ob.focus_slot = s2
+            rt_slot_put<UitOrderState>(sh, move ob)
+            uit_push_key(ce, marrow.KEY_ESCAPE, 0i32, 0u8)
+            let _rb: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            let _tb: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+            let _feb: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
+
+            // (d) Live .Input focused, then stops rendering on next HOOK_HUD_2D: focused_id is pruned.
+            let fh_in: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            assert (fh_in & wire.OUT_TEXT_INPUT) != 0u32
+            assert ui_has_focused_input()
+            let od: UitOrderState = rt_slot_take<UitOrderState>(sh)
+            od.focus_slot = NO_ACTIVE_MOD_SLOT
+            rt_slot_put<UitOrderState>(sh, move od)
+            let fh_gone: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            assert (fh_gone & wire.OUT_TEXT_INPUT) == 0u32
+            assert !ui_has_focused_input()
+            let c_gone: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            assert c_gone.hud_focus_slot == NO_ACTIVE_MOD_SLOT
+            rt_slot_put<RuntimeCore>(ch, move c_gone)
+
+            // (e) Live .Input focused, then F1 (hud.hidden = "1"): Escape is NOT swallowed and clears focus.
+            let oe: UitOrderState = rt_slot_take<UitOrderState>(sh)
+            oe.focus_slot = s2
+            rt_slot_put<UitOrderState>(sh, move oe)
+            let _fh_in2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            assert test_set_cfg(0u64, "hud.hidden", "1") == 0i32
+            uit_push_key(ce, marrow.KEY_ESCAPE, 1i32, 0u8)
+            let out_f1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (out_f1 & wire.OUT_CANCEL_EVENT) == 0u32
+            assert !ui_has_focused_input()
+            assert test_set_cfg(0u64, "hud.hidden", "0") == 0i32
+        }
+    }
+}

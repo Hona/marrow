@@ -5332,8 +5332,37 @@ priv fn rtw_is_unscoped_cfg_mod_id(mod_id: str, active_slot: u32) -> bool {
     mod_id.len() == 0u64 || (mod_id == "runtime" && active_slot == NO_ACTIVE_MOD_SLOT)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn rt_is_shared_ephemeral_ui_cfg_key_bytes(key_raw: [u8]) -> bool {
+    std.bytes.eq(key_raw, "jei.open_category")
+        || std.bytes.eq(key_raw, "jei.show_recipes")
+        || std.bytes.eq(key_raw, "jei.show_uses")
+        || std.bytes.eq(key_raw, "jei.search")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_is_shared_ephemeral_ui_cfg_key(key: str) -> bool {
+    let raw: [u8] = key
+    rt_is_shared_ephemeral_ui_cfg_key_bytes(raw)
+}
+
+priv fn rt_clear_shared_ephemeral_ui_cfg(mut b: HostBridge) {
+    if !b.mod_cfg.host_overrides.contains("jei.open_category") {
+        let _r0: Option<str> = b.config.remove("jei.open_category")
+    }
+    if !b.mod_cfg.host_overrides.contains("jei.show_recipes") {
+        let _r1: Option<str> = b.config.remove("jei.show_recipes")
+    }
+    if !b.mod_cfg.host_overrides.contains("jei.show_uses") {
+        let _r2: Option<str> = b.config.remove("jei.show_uses")
+    }
+    if !b.mod_cfg.host_overrides.contains("jei.search") {
+        let _r3: Option<str> = b.config.remove("jei.search")
+    }
+}
+
 priv fn rtw_scoped_cfg_key(mod_id: str, key: str) -> str {
-    if mod_id.len() == 0u64 {
+    if mod_id.len() == 0u64 || rt_is_shared_ephemeral_ui_cfg_key(key) {
         return key.clone()
     }
     let mod_raw: [u8] = mod_id
@@ -5358,6 +5387,12 @@ priv fn rtw_save_cfg_set(mut b: HostBridge, mod_id: str, key: str, val: str) {
         return
     }
     let scoped: str = rtw_scoped_cfg_key(mod_id, key)
+    // Exact cross-mod recipe-viewer UI intent keys (including unprefixed writes from `jei`)
+    // stay unscoped and in-memory only so they are never persisted to any `<mod>.bcfg` file.
+    if rt_is_shared_ephemeral_ui_cfg_key(scoped) {
+        b.config.insert(move scoped, val.clone())
+        return
+    }
     if is_valid_mod_cfg_id(mod_id) && !rt_is_ephemeral_bs_key(scoped) {
         let prefix_len: u64 = mod_id.len() + 1u64
         if scoped.len() > prefix_len {

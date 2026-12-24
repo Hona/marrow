@@ -225,6 +225,23 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile Minecraft client;
     private boolean textInputOwned;
     private boolean drawerCursorOwned;
+    /** Identity-compared screen active when {@link #textInputOwned} was last synced. */
+    private Object textInputScreen;
+    private int pubMcPauseScreen = -1;
+    private int pubMcContainerScreen = -1;
+    private int pubMcCreativeScreen = -1;
+    private int pubMcCreativeSearch = -1;
+    private int pubMarrowScreenOpen = -1;
+    private int pubHudHidden = -1;
+    private static final String CFG_UI_MC_PAUSE_SCREEN = "ui.mc_pause_screen";
+    private static final String CFG_UI_MC_CONTAINER_SCREEN = "ui.mc_container_screen";
+    private static final String CFG_UI_MC_CREATIVE_SCREEN = "ui.mc_creative_screen";
+    private static final String CFG_UI_MC_CREATIVE_SEARCH = "ui.mc_creative_search";
+    private static final String CFG_UI_MARROW_SCREEN_OPEN = "ui.marrow_screen_open";
+    private static final String CFG_HUD_HIDDEN = "hud.hidden";
+    private static final String CFG_UI_CLIPBOARD = "ui.clipboard";
+    private static final int KEY_V = 'V';
+    private static final int MAX_CLIPBOARD_UTF8_BYTES = 16384;
     private volatile MinecraftServer server;
     private static final int MEM1_MAGIC = 0x314D_454D;
     private static final int MEM1_FLAG_BEGIN_TICK_CLEAR = 1 << 0;
@@ -791,6 +808,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         marrowScreenOpen = false;
         drawerCursorOwned = false;
+        textInputOwned = false;
+        textInputScreen = null;
+        resetPublishedScreenFlags();
         if (active == this) {
             active = null;
         }
@@ -903,6 +923,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             if (mc != null && mc.gui != null && mc.level != null) {
                 if (!MarrowScreen.isInstance(mc.gui.screen())) {
+                    if (textInputOwned) {
+                        mc.textInputManager().onTextInputFocusChange(this, false);
+                    }
                     textInputOwned = false;
                     MarrowScreen.open(mc, this);
                     Window win = mc.getWindow();
@@ -963,13 +986,60 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return anyScreen || marrowScreenOpen;
     }
 
+    private void resetPublishedScreenFlags() {
+        pubMcPauseScreen = -1;
+        pubMcContainerScreen = -1;
+        pubMcCreativeScreen = -1;
+        pubMcCreativeSearch = -1;
+        pubMarrowScreenOpen = -1;
+        pubHudHidden = -1;
+    }
+
+    private int publishBoolConfig(String key, int cached, boolean value) {
+        int want = value ? 1 : 0;
+        if (cached == want) {
+            return cached;
+        }
+        return runtime.setConfig(key, want == 1 ? "1" : "0") == 0 ? want : cached;
+    }
+
+    private void publishHudHidden(boolean hudHidden) {
+        if (runtime.isInitialized() && runtime.backend().isBound()) {
+            pubHudHidden = publishBoolConfig(CFG_HUD_HIDDEN, pubHudHidden, hudHidden);
+        }
+    }
+
     private void syncScreenOpenFlag(Minecraft mc) {
+        Screen screen = mc != null && mc.gui != null ? mc.gui.screen() : null;
+        boolean vanillaOpen = screen != null && !MarrowScreen.isInstance(screen);
+        boolean onClientThread = mc == null || mc.getRunningThread() == null
+            || Thread.currentThread() == mc.getRunningThread();
+        int screenFlags = 0;
+        if (screen != null) {
+            screenFlags = onClientThread
+                ? Mc264ScreenFlags.compute(screen, vanillaOpen)
+                : (screen instanceof MenuAccess<?> ? Mc264ScreenFlags.FLAG_CONTAINER : 0);
+        }
+        boolean containerOpen = (screenFlags & Mc264ScreenFlags.FLAG_CONTAINER) != 0;
+        boolean marrowOpen = marrowScreenOpen;
         OffHeapRegion frame = runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
-            Screen screen = mc != null && mc.gui != null ? mc.gui.screen() : null;
-            boolean vanillaOpen = screen != null && !MarrowScreen.isInstance(screen);
             frame.putInt(HostAbi.HF_MC_SCREEN_OPEN,
-                HostCoreRuntime.screenOpenWord(vanillaOpen, screen instanceof MenuAccess<?>, marrowScreenOpen));
+                HostCoreRuntime.screenOpenWord(vanillaOpen, containerOpen, marrowOpen));
+            int grabbed = (mc != null && mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed()) ? 1 : 0;
+            frame.putInt(HostAbi.HF_CURSOR_GRABBED, grabbed);
+        }
+        if (onClientThread && runtime.isInitialized() && runtime.backend().isBound()) {
+            pubMcPauseScreen = publishBoolConfig(CFG_UI_MC_PAUSE_SCREEN, pubMcPauseScreen,
+                (screenFlags & Mc264ScreenFlags.FLAG_PAUSE) != 0);
+            pubMcContainerScreen = publishBoolConfig(CFG_UI_MC_CONTAINER_SCREEN, pubMcContainerScreen,
+                containerOpen);
+            pubMcCreativeScreen = publishBoolConfig(CFG_UI_MC_CREATIVE_SCREEN, pubMcCreativeScreen,
+                (screenFlags & Mc264ScreenFlags.FLAG_CREATIVE) != 0);
+            pubMcCreativeSearch = publishBoolConfig(CFG_UI_MC_CREATIVE_SEARCH, pubMcCreativeSearch,
+                (screenFlags & Mc264ScreenFlags.FLAG_CREATIVE_SEARCH) != 0);
+            pubMarrowScreenOpen = publishBoolConfig(CFG_UI_MARROW_SCREEN_OPEN, pubMarrowScreenOpen,
+                marrowOpen);
         }
     }
 
@@ -4690,6 +4760,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         ad.client = mc;
+        ad.textInputOwned = false;
+        ad.textInputScreen = null;
+        ad.resetPublishedScreenFlags();
         ad.runtime.setClientInstance(mc);
         ad.syncViewport(mc);
         ad.runtime.flushInputToHostFrame();
@@ -4706,6 +4779,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.syncPerfAccelHooks();
         }
         if (ad.runtime.isInitialized()) {
+            ad.syncScreenOpenFlag(mc);
             ad.publishBlockFactsIfNeeded();
             ad.runtime.setConfig(com.marrow.mc264.bloodstream.BloodstreamEngine.CFG_V2_HOST, "1");
         }
@@ -5676,7 +5750,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 0L);
         }
         ad.marrowScreenOpen = false;
+        if (ad.textInputOwned && mc != null) {
+            mc.textInputManager().onTextInputFocusChange(ad, false);
+        }
         ad.textInputOwned = false;
+        ad.textInputScreen = null;
         ad.syncScreenOpenFlag(mc);
         ad.localCrosshair = CrosshairSnapshot.NONE;
         ad.clientSenses.clear();
@@ -5714,6 +5792,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.desiredModHoldMask = 0;
         ad.syncTextInput(mc, false);
         ad.drawerCursorOwned = false;
+        ad.textInputScreen = null;
         ad.chunkIngestQueue.reset();
         ad.chunkIngestTouched = false;
         ad.lastWarnedMirrorBudgetEvents = 0L;
@@ -5989,9 +6068,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         boolean wantHud = (ad.runtime.activeHooksMask() & HostAbi.HOOK_HUD_2D) != 0L || ad.runtime.isAgentEnabled();
         boolean hudHidden = gui != null && gui.hud != null && gui.hud.isHidden();
+        Minecraft mc = ad.client;
+        ad.publishHudHidden(hudHidden);
         if (wantHud && ((renderLevel && !hudHidden) || (renderGui && ad.marrowScreenOpen))) {
-            Minecraft mc = ad.client;
             ad.syncViewport(mc);
+            ad.syncScreenOpenFlag(mc);
             if (ad.bossBarsDirty) {
                 ad.syncBossBarsMirror();
             }
@@ -6000,11 +6081,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)
                 : 0.0f;
             int flags = ad.runtime.onHud2d(gui, pt, HostAbi.MC_26_4_1);
-            ad.syncTextInput(mc, (flags & HostAbi.OUT_TEXT_INPUT) != 0);
-            ad.syncCursorGrab(mc, flags);
+            // Ignore negative re-entrancy sentinel (RT_DISPATCH_ERR_REENTRANT = 0x8000_0000)
+            // so a skipped frame never drops active SDL3 text input or drawer cursor ownership.
+            if (flags >= 0) {
+                ad.syncTextInput(mc, (flags & HostAbi.OUT_TEXT_INPUT) != 0);
+                ad.syncCursorGrab(mc, flags);
+            }
         } else {
-            ad.syncTextInput(ad.client, false);
-            ad.syncCursorGrab(ad.client, 0);
+            ad.syncTextInput(mc, false);
+            ad.syncCursorGrab(mc, 0);
         }
     }
 
@@ -6050,11 +6135,51 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private void syncTextInput(Minecraft mc, boolean requested) {
         if (mc == null) return;
         Screen screen = mc.gui != null ? mc.gui.screen() : null;
-        boolean wanted = requested && mc.gui != null && (screen == null || MarrowScreen.isInstance(screen));
+        boolean wanted = requested && mc.gui != null && Mc264ScreenFlags.allowsTextInput(screen);
+        if (screen != textInputScreen) {
+            // Gui.setScreen unconditionally calls TextInputManager.stopTextInput() when replacing
+            // a non-null screen (and skips it when leaving null). Release our own session if we
+            // no longer want it, then clear ownership so wanted=true restarts SDL3 text input.
+            if (textInputOwned && !wanted) {
+                mc.textInputManager().onTextInputFocusChange(this, false);
+            }
+            textInputOwned = false;
+            textInputScreen = screen;
+        }
         if (wanted == textInputOwned) return;
-        // Release only our own session. A vanilla text field may have taken it over.
-        mc.textInputManager().onTextInputFocusChange(this, wanted);
+        if (wanted) {
+            Mc264ScreenFlags.blurVanillaEditBoxForMarrow(screen);
+            mc.textInputManager().onTextInputFocusChange(this, true);
+        } else {
+            // Release only our own session. A vanilla text field may have taken it over.
+            mc.textInputManager().onTextInputFocusChange(this, false);
+            Mc264ScreenFlags.restoreVanillaEditBoxTextInput(mc, screen);
+        }
         textInputOwned = wanted;
+    }
+
+    private static String truncateClipboardForRuntime(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        int nul = raw.indexOf('\0');
+        String s = nul >= 0 ? raw.substring(0, nul) : raw;
+        int len = s.length();
+        if (len <= MAX_CLIPBOARD_UTF8_BYTES / 3) {
+            return s;
+        }
+        int bytes = 0;
+        int i = 0;
+        while (i < len) {
+            int cp = s.codePointAt(i);
+            int cpBytes = cp <= 0x7F ? 1 : (cp <= 0x7FF ? 2 : (cp <= 0xFFFF ? 3 : 4));
+            if (bytes + cpBytes > MAX_CLIPBOARD_UTF8_BYTES) {
+                break;
+            }
+            bytes += cpBytes;
+            i += Character.charCount(cp);
+        }
+        return i == len ? s : s.substring(0, i);
     }
 
     private boolean dispatchInput(int kind, int mods, int a, int b, int c) {
@@ -6081,11 +6206,24 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         int key = InputDpiNormalizer.sdlKey(event.key());
         int mods = InputDpiNormalizer.sdlMods(event.modifiers());
         ad.runtime.inputNormalizer().setKeyModsMask(mods);
+        OffHeapRegion frame = ad.runtime.hostFrame();
+        if (frame != null && frame.address() != 0L) {
+            frame.putByte(InputDpiNormalizer.HF_KEY_MODS_MASK, (byte) InputDpiNormalizer.maskKeyMods(mods));
+        }
         int wireAction = action == InputConstants.REPEAT
             ? InputDpiNormalizer.KEY_ACTION_REPEAT
             : (action == InputConstants.PRESS
                 ? InputDpiNormalizer.KEY_ACTION_PRESS
                 : InputDpiNormalizer.KEY_ACTION_RELEASE);
+        if (ad.textInputOwned
+            && wireAction != InputDpiNormalizer.KEY_ACTION_RELEASE
+            && key == KEY_V
+            && (mods & (InputDpiNormalizer.MOD_CTRL | InputDpiNormalizer.MOD_SUPER)) != 0) {
+            Minecraft mc = ad.client;
+            if (mc != null && mc.keyboardHandler != null) {
+                ad.runtime.setConfig(CFG_UI_CLIPBOARD, truncateClipboardForRuntime(mc.keyboardHandler.getClipboard()));
+            }
+        }
         boolean wasMarrow = ad.isMarrowScreenActive();
         boolean cancelled = ad.dispatchInput(HostAbi.EV_KEY, mods, key, wireAction, event.key());
         // Keep F2/F3/F11 working while MarrowScreen absorbs gameplay keys; swallow the key if it
@@ -6125,6 +6263,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.inputNormalizer().setKeyModsMask(mods);
         OffHeapRegion frame = ad.runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
+            frame.putByte(InputDpiNormalizer.HF_KEY_MODS_MASK, (byte) InputDpiNormalizer.maskKeyMods(mods));
             int held = frame.getInt(HostAbi.HF_MOUSE_BUTTONS);
             int mask = 1 << button;
             frame.putInt(HostAbi.HF_MOUSE_BUTTONS, action == InputConstants.PRESS ? held | mask : held & ~mask);

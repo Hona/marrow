@@ -3162,7 +3162,10 @@ priv fn svc_write_scoped_cfg_bytes(mut dst: [u8], mod_raw: [u8], key_raw: [u8]) 
 }
 
 priv fn svc_config_find_scoped_idx(cfg: Map<str, str>, mod_raw: [u8], key_raw: [u8]) -> Option<u64> {
-    if mod_raw.len() == 0u64 || rtw_cfg_key_has_mod_prefix(mod_raw, key_raw) {
+    if mod_raw.len() == 0u64
+        || rt_is_shared_ephemeral_ui_cfg_key_bytes(key_raw)
+        || rtw_cfg_key_has_mod_prefix(mod_raw, key_raw)
+    {
         return svc_config_find_idx(cfg, key_raw)
     }
     let mlen: u64 = mod_raw.len()
