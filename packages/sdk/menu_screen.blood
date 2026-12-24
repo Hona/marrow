@@ -1,0 +1,473 @@
+namespace marrow
+
+// Container screen introspection, typed screen mouse events, and slot interop
+// types, constants, and zero-allocation little-endian wire codecs.
+
+// ---------------------------------------------------------------------------
+// ScreenMouseEvent (HOOK_SCREEN_MOUSE / Input.screen_mouse_event)
+// ---------------------------------------------------------------------------
+
+/// `ScreenMouseEvent.kind`: fired before `Screen.mouseClicked` while keeping `MouseHandler.activeButton` intact.
+pub const SCREEN_MOUSE_PRESS_PRE: u8 = 0u8
+/// `ScreenMouseEvent.kind`: fired before `Screen.mouseReleased` while keeping `MouseHandler.activeButton` intact.
+pub const SCREEN_MOUSE_RELEASE_PRE: u8 = 1u8
+/// `ScreenMouseEvent.kind`: fired before `Screen.mouseDragged` with scaled logical GUI drag delta `(dx, dy)`.
+pub const SCREEN_MOUSE_DRAG_PRE: u8 = 2u8
+/// `ScreenMouseEvent.kind`: fired before `Screen.mouseScrolled` with sensitivity-scaled scroll delta `(dx, dy)`.
+pub const SCREEN_MOUSE_SCROLL_PRE: u8 = 3u8
+/// `ScreenMouseEvent.kind`: fired after `Screen.mouseScrolled`; `SCREEN_MOUSE_FLAG_CONSUMED` is set if vanilla or an earlier mod handled it.
+pub const SCREEN_MOUSE_SCROLL_POST: u8 = 4u8
+/// `ScreenMouseEvent.kind`: same-event continuation dispatched after `MenuWrite.menu_request_continue()`, `MMA1` drain, and menu mirror re-sync.
+pub const SCREEN_MOUSE_MENU_CONTINUE: u8 = 5u8
+/// Total number of canonical `SCREEN_MOUSE_*` event kinds (`0..SCREEN_MOUSE_KIND_COUNT`).
+pub const SCREEN_MOUSE_KIND_COUNT: u8 = 6u8
+
+/// `ScreenMouseEvent.flags` bit 0: `true` when `Screen.mouseClicked` received a double-click.
+pub const SCREEN_MOUSE_FLAG_DOUBLE_CLICK: u8 = 1u8 << 0u8
+/// `ScreenMouseEvent.flags` bit 1: `true` when vanilla `Screen.mouseScrolled` or an earlier mod in dispatch order consumed the event.
+pub const SCREEN_MOUSE_FLAG_CONSUMED: u8 = 1u8 << 1u8
+/// Bitmask of all defined `SCREEN_MOUSE_FLAG_*` bits.
+pub const SCREEN_MOUSE_FLAG_MASK: u8 = SCREEN_MOUSE_FLAG_DOUBLE_CLICK | SCREEN_MOUSE_FLAG_CONSUMED
+
+/// Fixed little-endian wire byte size of one `ScreenMouseEvent` payload.
+pub const SCREEN_MOUSE_EVENT_WIRE_BYTES: u64 = 40u64
+
+/// Typed, cancellable open-screen mouse event returned by `Input.screen_mouse_event()` during `HOOK_SCREEN_MOUSE`.
+@derive(Copy, Eq)
+pub struct ScreenMouseEvent {
+    /// Event phase (`SCREEN_MOUSE_PRESS_PRE..=SCREEN_MOUSE_MENU_CONTINUE`).
+    pub kind: u8
+    /// Active modifier bitmask (`MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER`).
+    pub mods: u8
+    /// Event flags (`SCREEN_MOUSE_FLAG_DOUBLE_CLICK`, `SCREEN_MOUSE_FLAG_CONSUMED`).
+    pub flags: u8
+    /// Mouse button in GLFW order (`0` left, `1` right, `2` middle, `3..=31` extra; `-1` for scroll).
+    pub button: i32
+    /// Cursor X position in scaled logical GUI coordinates.
+    pub x: f64
+    /// Cursor Y position in scaled logical GUI coordinates.
+    pub y: f64
+    /// Horizontal drag delta for `SCREEN_MOUSE_DRAG_PRE`, or scaled horizontal scroll delta for scroll events (`0.0` otherwise).
+    pub dx: f64
+    /// Vertical drag delta for `SCREEN_MOUSE_DRAG_PRE`, or scaled vertical scroll delta for scroll events (`0.0` otherwise).
+    pub dy: f64
+}
+
+/// Returns a zeroed `ScreenMouseEvent` with `button = -1`.
+@budget(max_heap_allocs: 0)
+pub fn screen_mouse_event_empty() -> ScreenMouseEvent {
+    ScreenMouseEvent {
+        kind: SCREEN_MOUSE_PRESS_PRE
+        mods: 0u8
+        flags: 0u8
+        button: -1i32
+        x: 0.0f64
+        y: 0.0f64
+        dx: 0.0f64
+        dy: 0.0f64
+    }
+}
+
+/// Returns `true` when `kind` is a valid `SCREEN_MOUSE_*` discriminant.
+@budget(max_heap_allocs: 0)
+pub fn screen_mouse_kind_valid(kind: u8) -> bool {
+    kind < SCREEN_MOUSE_KIND_COUNT
+}
+
+/// Encodes `ev` into a 40-byte little-endian slice. Returns `false` when `out` is too small or `ev` is invalid.
+@budget(max_heap_allocs: 0)
+pub fn encode_screen_mouse_event(mut out: [u8], ev: ScreenMouseEvent) -> bool {
+    if out.len() < SCREEN_MOUSE_EVENT_WIRE_BYTES
+        || !screen_mouse_kind_valid(ev.kind)
+        || ev.button < -1i32
+        || ev.button > 31i32
+    {
+        return false
+    }
+    let sx: f64 = if std.f64.is_finite(ev.x) { ev.x } else { 0.0f64 }
+    let sy: f64 = if std.f64.is_finite(ev.y) { ev.y } else { 0.0f64 }
+    let sdx: f64 = if std.f64.is_finite(ev.dx) { ev.dx } else { 0.0f64 }
+    let sdy: f64 = if std.f64.is_finite(ev.dy) { ev.dy } else { 0.0f64 }
+    out[0u64] = ev.kind
+    out[1u64] = ev.mods & 0x0Fu8
+    out[2u64] = ev.flags & SCREEN_MOUSE_FLAG_MASK
+    out[3u64] = 0u8
+    wire.put_i32_le(mut out, 4u64, ev.button)
+    wire.put_f64_le(mut out, 8u64, sx)
+    wire.put_f64_le(mut out, 16u64, sy)
+    wire.put_f64_le(mut out, 24u64, sdx)
+    wire.put_f64_le(mut out, 32u64, sdy)
+    true
+}
+
+/// Decodes a 40-byte little-endian `ScreenMouseEvent`, returning `.None` on short or malformed input.
+@budget(max_heap_allocs: 0)
+pub fn decode_screen_mouse_event(src: [u8]) -> Option<ScreenMouseEvent> {
+    if src.len() < SCREEN_MOUSE_EVENT_WIRE_BYTES {
+        return .None
+    }
+    let kind: u8 = src[0u64]
+    let mods: u8 = src[1u64]
+    let flags: u8 = src[2u64]
+    let pad: u8 = src[3u64]
+    let button: i32 = wire.get_i32_le(src, 4u64)
+    if !screen_mouse_kind_valid(kind)
+        || (mods & 0xF0u8) != 0u8
+        || (flags & (~SCREEN_MOUSE_FLAG_MASK)) != 0u8
+        || pad != 0u8
+        || button < -1i32
+        || button > 31i32
+    {
+        return .None
+    }
+    let x: f64 = wire.get_f64_le(src, 8u64)
+    let y: f64 = wire.get_f64_le(src, 16u64)
+    let dx: f64 = wire.get_f64_le(src, 24u64)
+    let dy: f64 = wire.get_f64_le(src, 32u64)
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(dx) || !std.f64.is_finite(dy) {
+        return .None
+    }
+    .Some(ScreenMouseEvent { kind, mods, flags, button, x, y, dx, dy })
+}
+
+// ---------------------------------------------------------------------------
+// MenuScreenInfo & MenuSlotMeta (Ui.menu_screen_info / Ui.menu_slot_meta)
+// ---------------------------------------------------------------------------
+
+/// Maximum retained UTF-8 byte length of `Ui.menu_title` and `Ui.menu_title_key`.
+pub const MENU_TITLE_MAX_BYTES: u32 = 256u32
+
+/// Base negative virtual `container_id` assigned to open `MarrowScreen` mod menus (`-(1000 + screen_id)`).
+pub const MARROW_SCREEN_CONTAINER_ID_BASE: i32 = -1000i32
+
+/// Maximum same-event `SCREEN_MOUSE_MENU_CONTINUE` re-dispatches performed by the host per mouse event.
+pub const MENU_MAX_CONTINUE_ITERS: u32 = 128u32
+
+/// `MenuScreenInfo.flags` bit 0: open screen is `CreativeModeInventoryScreen`.
+pub const MENU_SCREEN_FLAG_CREATIVE: u32 = 1u32 << 0u32
+/// `MenuScreenInfo.flags` bit 1: `CreativeModeInventoryScreen.isInventoryOpen()` is `true` (survival inventory tab).
+pub const MENU_SCREEN_FLAG_CREATIVE_INV_TAB: u32 = 1u32 << 1u32
+/// `MenuScreenInfo.flags` bit 2: vanilla `AbstractContainerScreen` quick-craft drag is active.
+pub const MENU_SCREEN_FLAG_QUICK_CRAFTING: u32 = 1u32 << 2u32
+/// `MenuScreenInfo.flags` bit 3: active quick-craft drag uses the right mouse button (`quickCraftingButton == 1`).
+pub const MENU_SCREEN_FLAG_QUICK_CRAFT_RMB: u32 = 1u32 << 3u32
+/// `MenuScreenInfo.flags` bit 4: open menu is a virtual `MarrowScreen` composed from `Ui.slot_ex` slots.
+pub const MENU_SCREEN_FLAG_MARROW_SCREEN: u32 = 1u32 << 4u32
+/// `MenuScreenInfo.flags` bit 5: screen opted out of external slot-tweak mods via `Ui.set_screen_menu_meta`.
+pub const MENU_SCREEN_FLAG_DISABLE_TWEAKS: u32 = 1u32 << 5u32
+/// `MenuScreenInfo.flags` bit 6: screen opted out of external scroll-wheel slot tweaks via `Ui.set_screen_menu_meta`.
+pub const MENU_SCREEN_FLAG_DISABLE_WHEEL: u32 = 1u32 << 6u32
+/// `MenuScreenInfo.flags` bit 7: cursor currently hovers the creative destroy-item slot.
+pub const MENU_SCREEN_FLAG_HOVER_DESTROY_ITEM: u32 = 1u32 << 7u32
+/// `MenuScreenInfo.flags` bit 8: `Minecraft.getLastInputType().isKeyboard()` is `true`.
+pub const MENU_SCREEN_FLAG_KEYBOARD_FOCUS: u32 = 1u32 << 8u32
+/// `MenuScreenInfo.flags` bit 9: active quick-craft drag uses the middle mouse button (`quickCraftingButton == 2`).
+pub const MENU_SCREEN_FLAG_QUICK_CRAFT_MMB: u32 = 1u32 << 9u32
+/// Bitmask of `MENU_SCREEN_FLAG_*` opt-out bits accepted by `Ui.set_screen_menu_meta`.
+pub const MENU_SCREEN_META_OPT_MASK: u32 = MENU_SCREEN_FLAG_DISABLE_TWEAKS | MENU_SCREEN_FLAG_DISABLE_WHEEL
+
+/// `MenuScreenInfo.carried_flags` bit 0: carried stack is a bundle (`BundleItem` or carries `minecraft:bundle_contents`).
+pub const MENU_STACK_FLAG_BUNDLE: u32 = 1u32 << 0u32
+
+/// `MenuSlotMeta.section`: `Slot.Section.EQUIPMENT` (`0`).
+pub const MENU_SLOT_SECTION_EQUIPMENT: u8 = 0u8
+/// `MenuSlotMeta.section`: `Slot.Section.CONTAINER` (`1`).
+pub const MENU_SLOT_SECTION_CONTAINER: u8 = 1u8
+/// `MenuSlotMeta.section`: `Slot.Section.INPUT` (`2`).
+pub const MENU_SLOT_SECTION_INPUT: u8 = 2u8
+/// `MenuSlotMeta.section`: `Slot.Section.SECOND_INPUT` (`3`).
+pub const MENU_SLOT_SECTION_SECOND_INPUT: u8 = 3u8
+/// `MenuSlotMeta.section`: `Slot.Section.FUEL` (`4`).
+pub const MENU_SLOT_SECTION_FUEL: u8 = 4u8
+/// `MenuSlotMeta.section`: `Slot.Section.RESULT` (`5`).
+pub const MENU_SLOT_SECTION_RESULT: u8 = 5u8
+/// `MenuSlotMeta.section`: `Slot.Section.INVENTORY` (`6`).
+pub const MENU_SLOT_SECTION_INVENTORY: u8 = 6u8
+/// `MenuSlotMeta.section`: `Slot.Section.HOTBAR` (`7`).
+pub const MENU_SLOT_SECTION_HOTBAR: u8 = 7u8
+/// `MenuSlotMeta.section`: `Slot.Section.DESTROY_ITEM` (`8`).
+pub const MENU_SLOT_SECTION_DESTROY_ITEM: u8 = 8u8
+
+/// `MenuSlotMeta.flags` bit 0: slot belongs to the local player's own inventory (`slot.container == player.getInventory()`).
+pub const MENU_SLOT_FLAG_PLAYER_INV: u32 = 1u32 << 0u32
+/// `MenuSlotMeta.flags` bit 1: `slot.isActive()` and its matching `SlotWidget` is present and active.
+pub const MENU_SLOT_FLAG_ACTIVE: u32 = 1u32 << 1u32
+/// `MenuSlotMeta.flags` bit 2: `slot.isFake()` (or `SLOT_FLAG_GHOST` on a `MarrowScreen`).
+pub const MENU_SLOT_FLAG_FAKE: u32 = 1u32 << 2u32
+/// `MenuSlotMeta.flags` bit 3: crafting/furnace/merchant/combiner/result output slot (or `SLOT_FLAG_OUTPUT`).
+pub const MENU_SLOT_FLAG_RESULT: u32 = 1u32 << 3u32
+/// `MenuSlotMeta.flags` bit 4: `NonInteractiveResultSlot` (such as `CrafterMenu` preview output).
+pub const MENU_SLOT_FLAG_NON_INTERACTIVE: u32 = 1u32 << 4u32
+/// `MenuSlotMeta.flags` bit 5: `slot.mayPickup(player)` (or non-read-only, non-ghost on a `MarrowScreen`).
+pub const MENU_SLOT_FLAG_MAY_PICKUP: u32 = 1u32 << 5u32
+/// `MenuSlotMeta.flags` bit 6: carried stack is non-empty and `slot.mayPlace(carried)` is `true`.
+pub const MENU_SLOT_FLAG_MAY_PLACE_CARRIED: u32 = 1u32 << 6u32
+/// `MenuSlotMeta.flags` bit 7: hovered slot stack is non-empty and `slot.mayPlace(hovered)` is `true`.
+pub const MENU_SLOT_FLAG_MAY_PLACE_HOVERED: u32 = 1u32 << 7u32
+/// `MenuSlotMeta.flags` bit 8: slot opted out of external slot tweaks (`SLOT_FLAG_IGNORED` or `SLOT_FLAG_GHOST`).
+pub const MENU_SLOT_FLAG_IGNORED: u32 = 1u32 << 8u32
+/// `MenuSlotMeta.flags` bit 9: creative destroy-item slot.
+pub const MENU_SLOT_FLAG_DESTROY_ITEM: u32 = 1u32 << 9u32
+/// `MenuSlotMeta.flags` bit 10: non-player-inventory slot inside `CreativeModeInventoryScreen`.
+pub const MENU_SLOT_FLAG_CREATIVE_PICKER: u32 = 1u32 << 10u32
+/// `MenuSlotMeta.flags` bit 11: `slot.isHighlightable()` is `true`.
+pub const MENU_SLOT_FLAG_HIGHLIGHTABLE: u32 = 1u32 << 11u32
+/// `MenuSlotMeta.flags` bit 12: slot's stack is a bundle (`BundleItem` or carries `minecraft:bundle_contents`).
+pub const MENU_SLOT_FLAG_IS_BUNDLE: u32 = 1u32 << 12u32
+
+/// Fixed little-endian wire byte size of one `MenuScreenInfo` payload.
+pub const MENU_SCREEN_INFO_WIRE_BYTES: u64 = 64u64
+/// Fixed little-endian wire byte size of one `MenuSlotMeta` entry.
+pub const MENU_SLOT_META_WIRE_BYTES: u64 = 32u64
+
+/// Layout, hover/focus, and carried-stack identity snapshot for the open client container screen
+/// (vanilla `AbstractContainerScreen` or a `MarrowScreen` that emitted `Ui.slot_ex` slots).
+@derive(Copy, Eq)
+pub struct MenuScreenInfo {
+    /// Monotonic non-zero generation incremented whenever the open `Screen` object identity changes (`0` when closed).
+    pub screen_gen: u64
+    /// Open menu `container_id` (matches `MenuInfo.container_id`; negative virtual ID for `MarrowScreen`).
+    pub container_id: i32
+    /// Container panel left edge in logical GUI pixels (`AbstractContainerScreen.leftPos`).
+    pub left_pos: i32
+    /// Container panel top edge in logical GUI pixels (`AbstractContainerScreen.topPos`).
+    pub top_pos: i32
+    /// Container panel width in logical GUI pixels (`AbstractContainerScreen.imageWidth`).
+    pub image_width: i32
+    /// Container panel height in logical GUI pixels (`AbstractContainerScreen.imageHeight`).
+    pub image_height: i32
+    /// Hovered slot index in `0..slot_count`, or `-1` when none (or when hovering an unlisted widget such as `destroyItemSlot`).
+    pub hovered_slot: i32
+    /// Keyboard-focused slot index in `0..slot_count` (`getFocusedSlotWidget()`), or `-1` when none.
+    pub focused_slot: i32
+    /// Bitmask of `MENU_SCREEN_FLAG_*` bits.
+    pub flags: u32
+    /// Collision-free per-open-screen `ItemStack.isSameItemSameComponents` identity of the carried stack (`0` when empty).
+    pub carried_eq_id: u64
+    /// `carried.getMaxStackSize()`, or `0` when the carried stack is empty.
+    pub carried_max_stack: u32
+    /// Bitmask of `MENU_STACK_FLAG_*` bits for the carried stack.
+    pub carried_flags: u32
+    /// Lazily interned `ComponentInternBridge` `meta_id` for `hovered_slot` (`0` when none/empty/unpatched, `0xFFFF_FFFF` if invalid).
+    pub hovered_meta_id: u32
+    /// Lazily interned `ComponentInternBridge` `meta_id` for `focused_slot` (`0` when none/empty/unpatched, `0xFFFF_FFFF` if invalid).
+    pub focused_meta_id: u32
+}
+
+/// Returns a zeroed `MenuScreenInfo` with `hovered_slot = -1` and `focused_slot = -1`.
+@budget(max_heap_allocs: 0)
+pub fn menu_screen_info_empty() -> MenuScreenInfo {
+    MenuScreenInfo {
+        screen_gen: 0u64
+        container_id: 0i32
+        left_pos: 0i32
+        top_pos: 0i32
+        image_width: 0i32
+        image_height: 0i32
+        hovered_slot: -1i32
+        focused_slot: -1i32
+        flags: 0u32
+        carried_eq_id: 0u64
+        carried_max_stack: 0u32
+        carried_flags: 0u32
+        hovered_meta_id: 0u32
+        focused_meta_id: 0u32
+    }
+}
+
+/// Returns `info.hovered_slot` when non-negative, otherwise `info.focused_slot` (or `-1` when neither is set).
+@budget(max_heap_allocs: 0)
+pub fn menu_active_slot(info: MenuScreenInfo) -> i32 {
+    if info.hovered_slot >= 0i32 {
+        info.hovered_slot
+    } else {
+        info.focused_slot
+    }
+}
+
+/// Returns the lazily interned `meta_id` matching `menu_active_slot(info)` (`0` when neither slot is active).
+@budget(max_heap_allocs: 0)
+pub fn menu_active_meta_id(info: MenuScreenInfo) -> u32 {
+    if info.hovered_slot >= 0i32 {
+        info.hovered_meta_id
+    } else if info.focused_slot >= 0i32 {
+        info.focused_meta_id
+    } else {
+        0u32
+    }
+}
+
+/// Returns the canonical negative virtual `container_id` for a `MarrowScreen` with `screen_id`.
+@budget(max_heap_allocs: 0)
+pub fn marrow_screen_container_id(screen_id: u32) -> i32 {
+    let clamped: u32 = screen_id & 0xFFFFu32
+    MARROW_SCREEN_CONTAINER_ID_BASE - clamped.to_i32()
+}
+
+/// Returns `true` when `button` is valid for `MenuWrite.menu_cancel_quick_craft` (`-1` any, `0` LMB, `1` RMB, `2` MMB).
+@budget(max_heap_allocs: 0)
+pub fn menu_quick_craft_button_valid(button: i32) -> bool {
+    button >= -1i32 && button <= 2i32
+}
+
+/// Live logical GUI bounds, section, interaction flags, stack limits, and exact component-equality
+/// identity for one slot of the open client container screen (aligned `0..MenuInfo.slot_count`).
+@derive(Copy, Eq)
+pub struct MenuSlotMeta {
+    /// Slot widget left edge in logical GUI pixels (clamped to `i16`).
+    pub x: i16
+    /// Slot widget top edge in logical GUI pixels (clamped to `i16`).
+    pub y: i16
+    /// Slot widget width in logical GUI pixels (typically `16` or `18`).
+    pub w: u16
+    /// Slot widget height in logical GUI pixels (typically `16` or `18`).
+    pub h: u16
+    /// `Slot.Section` ordinal (`MENU_SLOT_SECTION_*`, `0..=8`).
+    pub section: u8
+    /// Reserved padding byte (always `0`).
+    pub pad: u8
+    /// Backing container slot index (`slot.getContainerSlot()`, clamped to `u16`).
+    pub container_slot: u16
+    /// Bitmask of `MENU_SLOT_FLAG_*` bits.
+    pub flags: u32
+    /// `slot.getMaxStackSize(stack)` when non-empty, else `slot.getMaxStackSize()` (clamped to `u16`).
+    pub max_stack: u16
+    /// `slot.getMaxStackSize(carried)` when carried is non-empty, else `0` (clamped to `u16`).
+    pub max_stack_carried: u16
+    /// `slot.getMaxStackSize(hovered)` when hovered slot is non-empty, else `0` (clamped to `u16`).
+    pub max_stack_hovered: u16
+    /// `stack.getMaxStackSize()` when non-empty, else `0` (clamped to `u16`).
+    pub stack_max_stack: u16
+    /// Collision-free per-open-screen `ItemStack.isSameItemSameComponents` identity (`0` when empty).
+    pub eq_id: u64
+}
+
+/// Returns a zeroed `MenuSlotMeta` value.
+@budget(max_heap_allocs: 0)
+pub fn menu_slot_meta_empty() -> MenuSlotMeta {
+    MenuSlotMeta {
+        x: 0i16
+        y: 0i16
+        w: 0u16
+        h: 0u16
+        section: 0u8
+        pad: 0u8
+        container_slot: 0u16
+        flags: 0u32
+        max_stack: 0u16
+        max_stack_carried: 0u16
+        max_stack_hovered: 0u16
+        stack_max_stack: 0u16
+        eq_id: 0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ms_i16_to_u16_bits(v: i16) -> u16 {
+    if v >= 0i16 {
+        v.to_u16()
+    } else {
+        (v.to_i32() + 65536i32).to_u16()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ms_u16_bits_to_i16(u: u16) -> i16 {
+    if u < 32768u16 {
+        u.to_i16()
+    } else {
+        (u.to_i32() - 65536i32).to_i16()
+    }
+}
+
+/// Encodes `info` into a 64-byte little-endian slice. Returns `false` when `out.len() < 64`.
+@budget(max_heap_allocs: 0)
+pub fn encode_menu_screen_info(mut out: [u8], info: MenuScreenInfo) -> bool {
+    if out.len() < MENU_SCREEN_INFO_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, info.screen_gen)
+    wire.put_i32_le(mut out, 8u64, info.container_id)
+    wire.put_i32_le(mut out, 12u64, info.left_pos)
+    wire.put_i32_le(mut out, 16u64, info.top_pos)
+    wire.put_i32_le(mut out, 20u64, info.image_width)
+    wire.put_i32_le(mut out, 24u64, info.image_height)
+    wire.put_i32_le(mut out, 28u64, info.hovered_slot)
+    wire.put_i32_le(mut out, 32u64, info.focused_slot)
+    wire.put_u32_le(mut out, 36u64, info.flags)
+    wire.put_u64_le(mut out, 40u64, info.carried_eq_id)
+    wire.put_u32_le(mut out, 48u64, info.carried_max_stack)
+    wire.put_u32_le(mut out, 52u64, info.carried_flags)
+    wire.put_u32_le(mut out, 56u64, info.hovered_meta_id)
+    wire.put_u32_le(mut out, 60u64, info.focused_meta_id)
+    true
+}
+
+/// Decodes a 64-byte little-endian `MenuScreenInfo`, returning `.None` when `src.len() < 64`.
+@budget(max_heap_allocs: 0)
+pub fn decode_menu_screen_info(src: [u8]) -> Option<MenuScreenInfo> {
+    if src.len() < MENU_SCREEN_INFO_WIRE_BYTES {
+        return .None
+    }
+    .Some(MenuScreenInfo {
+        screen_gen: wire.get_u64_le(src, 0u64)
+        container_id: wire.get_i32_le(src, 8u64)
+        left_pos: wire.get_i32_le(src, 12u64)
+        top_pos: wire.get_i32_le(src, 16u64)
+        image_width: wire.get_i32_le(src, 20u64)
+        image_height: wire.get_i32_le(src, 24u64)
+        hovered_slot: wire.get_i32_le(src, 28u64)
+        focused_slot: wire.get_i32_le(src, 32u64)
+        flags: wire.get_u32_le(src, 36u64)
+        carried_eq_id: wire.get_u64_le(src, 40u64)
+        carried_max_stack: wire.get_u32_le(src, 48u64)
+        carried_flags: wire.get_u32_le(src, 52u64)
+        hovered_meta_id: wire.get_u32_le(src, 56u64)
+        focused_meta_id: wire.get_u32_le(src, 60u64)
+    })
+}
+
+/// Encodes `m` into a 32-byte little-endian slice. Returns `false` when `out.len() < 32`.
+@budget(max_heap_allocs: 0)
+pub fn encode_menu_slot_meta(mut out: [u8], m: MenuSlotMeta) -> bool {
+    if out.len() < MENU_SLOT_META_WIRE_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut out, 0u64, ms_i16_to_u16_bits(m.x))
+    wire.put_u16_le(mut out, 2u64, ms_i16_to_u16_bits(m.y))
+    wire.put_u16_le(mut out, 4u64, m.w)
+    wire.put_u16_le(mut out, 6u64, m.h)
+    out[8u64] = m.section
+    out[9u64] = 0u8
+    wire.put_u16_le(mut out, 10u64, m.container_slot)
+    wire.put_u32_le(mut out, 12u64, m.flags)
+    wire.put_u16_le(mut out, 16u64, m.max_stack)
+    wire.put_u16_le(mut out, 18u64, m.max_stack_carried)
+    wire.put_u16_le(mut out, 20u64, m.max_stack_hovered)
+    wire.put_u16_le(mut out, 22u64, m.stack_max_stack)
+    wire.put_u64_le(mut out, 24u64, m.eq_id)
+    true
+}
+
+/// Decodes a 32-byte little-endian `MenuSlotMeta`, returning `.None` when `src.len() < 32`.
+@budget(max_heap_allocs: 0)
+pub fn decode_menu_slot_meta(src: [u8]) -> Option<MenuSlotMeta> {
+    if src.len() < MENU_SLOT_META_WIRE_BYTES {
+        return .None
+    }
+    .Some(MenuSlotMeta {
+        x: ms_u16_bits_to_i16(wire.get_u16_le(src, 0u64))
+        y: ms_u16_bits_to_i16(wire.get_u16_le(src, 2u64))
+        w: wire.get_u16_le(src, 4u64)
+        h: wire.get_u16_le(src, 6u64)
+        section: src[8u64]
+        pad: 0u8
+        container_slot: wire.get_u16_le(src, 10u64)
+        flags: wire.get_u32_le(src, 12u64)
+        max_stack: wire.get_u16_le(src, 16u64)
+        max_stack_carried: wire.get_u16_le(src, 18u64)
+        max_stack_hovered: wire.get_u16_le(src, 20u64)
+        stack_max_stack: wire.get_u16_le(src, 22u64)
+        eq_id: wire.get_u64_le(src, 24u64)
+    })
+}

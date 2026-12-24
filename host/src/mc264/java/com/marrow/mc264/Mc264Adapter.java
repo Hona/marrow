@@ -309,9 +309,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int MMA1_OP_PLACE_RECIPE = 3;
     private static final int MMA1_OP_SELECT_TRADE = 4;
     private static final int MMA1_OP_RENAME = 5;
+    private static final int MMA1_OP_CANCEL_QUICK_CRAFT = 6;
+    private static final int MMA1_OP_SELECT_BUNDLE_ITEM = 7;
     private static final int MMA1_MAX_RECORD_BYTES =
         MMA1_RECORD_BYTES + com.marrow.hostcore.HudBridgeCodec.ANVIL_NAME_MAX_BYTES;
-    private static final int MENU_MAX_ACTIONS_PER_TICK = 256;
+    static final int MENU_MAX_ACTIONS_PER_TICK = 256;
     /** Loaded lazily so {@code Mc264Adapter.<clinit>} does not initialize Netty codecs during {@code premain}. */
     private static final class ContainerInputs {
         static final ContainerInput[] VALUES = ContainerInput.values();
@@ -906,6 +908,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (!runtime.isDedicatedServer()) {
             CreativeTabPages.reset();
             Mc264ScreenText.reset();
+            Mc264ContainerScreen.reset();
             Mc264BlockAppearance.reset();
         }
         runtime.clearMenuActionRing();
@@ -1083,8 +1086,34 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         syncScreenOpenFlag(mc);
     }
 
+    HostCoreRuntime runtimeInstance() {
+        return runtime;
+    }
+
+    Minecraft clientInstance() {
+        return client;
+    }
+
+    boolean isScreenMouseHookActive() {
+        return (runtime.activeHooksMask() & HostAbi.HOOK_SCREEN_MOUSE) != 0L;
+    }
+
+    void syncScreenAndInputForEvent(Minecraft mc) {
+        syncScreenOpenFlag(mc);
+        syncLogicalInput(mc);
+    }
+
+    void syncMenuMirrorNow(Minecraft mc) {
+        syncMenuMirror(mc);
+    }
+
+    int drainMenuActionsBounded(Minecraft mc, int maxActions) {
+        return drainMenuActions(mc, maxActions);
+    }
+
     void onMarrowScreenRemoved() {
         textInputOwned = false;
+        Mc264ContainerScreen.resetMarrowScreenDrag();
         if (!closingMarrowScreen) {
             marrowScreenOpen = false;
             syncScreenOpenFlag(this.client);
@@ -6311,6 +6340,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.resetHudMirrorLocal();
         Mc264ScreenText.reset();
+        Mc264ContainerScreen.reset();
         ad.runtime.clearHudMirror();
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
@@ -6566,6 +6596,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 runtime.clearMenuActionRing();
             }
+            Mc264ContainerScreen.onClosedOrInactive(runtime, false, false);
             menuItemDetails.onClosedOrInactive(runtime);
             return;
         }
@@ -6626,6 +6657,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 menuSnapSynced = false;
             }
         }
+        if (runtime.isMenuMetaMirrorActive()) {
+            if (lastMenuOpen && menuSnapSynced) {
+                Mc264ContainerScreen.syncMeta(this, mc, menu, slotCount, runtime);
+            }
+        } else {
+            Mc264ContainerScreen.onClosedOrInactive(runtime, true, true);
+        }
         if (runtime.isHudMirrorActive()) {
             if (lastMenuOpen && menuSnapSynced) {
                 menuItemDetails.syncMenu(menu, slotCount, runtime);
@@ -6635,13 +6673,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    private void drainMenuActions(Minecraft mc) {
-        if (mc == null || !mc.isSameThread()) {
-            return;
+    private int drainMenuActions(Minecraft mc) {
+        return drainMenuActions(mc, MENU_MAX_ACTIONS_PER_TICK);
+    }
+
+    private int drainMenuActions(Minecraft mc, int maxActions) {
+        if (mc == null || !mc.isSameThread() || maxActions <= 0) {
+            return 0;
         }
+        int limit = Math.min(maxActions, MENU_MAX_ACTIONS_PER_TICK);
         byte[] buf = menuActionBuf;
         int executed = 0;
-        for (int step = 0; step < MENU_MAX_ACTIONS_PER_TICK; step++) {
+        for (int step = 0; step < limit; step++) {
             int n = runtime.pollMenuAction(buf);
             if (n < 0) {
                 break;
@@ -6680,7 +6723,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped menu_click with out-of-range slot=" + arg0);
                         continue;
                     }
-                    gm.handleContainerInput(containerId, arg0, arg1, ContainerInputs.VALUES[arg2], player);
+                    ContainerInput cInput = ContainerInputs.VALUES[arg2];
+                    if (arg0 < 0 || !Mc264ContainerScreen.trySlotClicked(mc, menu, arg0, arg1, cInput)) {
+                        gm.handleContainerInput(containerId, arg0, arg1, cInput, player);
+                    }
                     executed++;
                 }
                 case MMA1_OP_BUTTON -> {
@@ -6728,12 +6774,54 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         executed++;
                     }
                 }
+                case MMA1_OP_CANCEL_QUICK_CRAFT -> {
+                    if (arg0 < -1 || arg0 > 2 || (arg1 != 0 && arg1 != 1) || arg2 != 0) {
+                        runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped invalid menu_cancel_quick_craft button=" + arg0);
+                        continue;
+                    }
+                    if (Mc264ContainerScreen.cancelQuickCraft(mc, menu, arg0, arg1 != 0)) {
+                        executed++;
+                    }
+                }
+                case MMA1_OP_SELECT_BUNDLE_ITEM -> {
+                    if (arg0 < 0 || arg0 >= menu.slots.size() || arg1 < -1 || arg2 != 0) {
+                        runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped invalid menu_select_bundle_item slot=" + arg0 + " idx=" + arg1);
+                        continue;
+                    }
+                    Slot bSlot = menu.slots.get(arg0);
+                    ItemStack bStack = bSlot != null ? bSlot.getItem() : ItemStack.EMPTY;
+                    net.minecraft.world.item.component.BundleContents contents =
+                        (bStack != null && !bStack.isEmpty())
+                            ? bStack.get(net.minecraft.core.component.DataComponents.BUNDLE_CONTENTS)
+                            : null;
+                    if (contents == null) {
+                        runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped menu_select_bundle_item on non-bundle slot=" + arg0);
+                        continue;
+                    }
+                    if (arg1 != -1 && arg1 >= contents.size()) {
+                        runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped menu_select_bundle_item out-of-range idx=" + arg1 + " size=" + contents.size());
+                        continue;
+                    }
+                    if (contents.getSelectedItemIndex() == arg1) {
+                        // BundleItem.toggleSelectedItem toggles equal indices back to -1; keep selection idempotent.
+                        continue;
+                    }
+                    ClientPacketListener conn = mc.getConnection();
+                    if (conn == null) {
+                        runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped menu_select_bundle_item with no active connection");
+                        continue;
+                    }
+                    net.minecraft.world.item.BundleItem.toggleSelectedItem(bStack, arg1);
+                    conn.send(new net.minecraft.network.protocol.game.ServerboundSelectBundleItemPacket(arg0, arg1));
+                    executed++;
+                }
                 default -> runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped unknown MMA1 op=" + op);
             }
         }
         if (executed > 0) {
             syncMenuMirror(mc);
         }
+        return executed;
     }
 
     /**
@@ -6763,6 +6851,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.clientSenses.clear();
         ad.resetHudMirrorLocal();
         Mc264ScreenText.reset();
+        Mc264ContainerScreen.reset();
         ad.runtime.clearHudMirror();
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
@@ -6859,6 +6948,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264HostAssets.reset();
         CreativeTabPages.reset();
         Mc264ScreenText.reset();
+        Mc264ContainerScreen.reset();
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
         ad.audio.shutdown();
@@ -7310,6 +7400,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (ad.bossBarsDirty) {
                 ad.syncBossBarsMirror();
             }
+            if (ad.runtime.isMenuMetaMirrorActive() && Mc264ContainerScreen.isContainerScreenOpen(mc)) {
+                ad.syncMenuMirror(mc);
+            }
             ad.runtime.flushInputToHostFrame();
             float pt = (mc != null && mc.getDeltaTracker() != null)
                 ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)
@@ -7417,7 +7510,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private boolean dispatchInput(int kind, int mods, int a, int b, int c) {
-        if (!runtime.isRenderFrameActive() && !runtime.isAgentEnabled()) {
+        if (!runtime.isRenderFrameActive()) {
             syncScreenOpenFlag(client);
             syncLogicalInput(client);
         }
@@ -7502,7 +7595,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             int mask = 1 << button;
             frame.putInt(HostAbi.HF_MOUSE_BUTTONS, action == InputConstants.PRESS ? held | mask : held & ~mask);
         }
-        boolean cancelled = ad.dispatchInput(HostAbi.EV_MOUSE_BTN, mods, button, action, 0);
+        boolean smCancelled = false;
+        if (wasMarrow && ad.isScreenMouseHookActive()) {
+            smCancelled = Mc264ContainerScreen.onMarrowScreenButton(ad, ad.client, button, mods, action == InputConstants.PRESS);
+        }
+        boolean cancelled = smCancelled || ad.dispatchInput(HostAbi.EV_MOUSE_BTN, mods, button, action, 0);
         boolean consume = cancelled || wasMarrow || ad.isMarrowScreenActive()
             || ad.isDrawerCursorActive(ad.client)
             || (wasDrawer && action == InputConstants.PRESS && !ad.isScreenOpen(ad.client));
@@ -7521,8 +7618,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return false;
         }
         boolean wasMarrow = ad.isMarrowScreenActive();
+        boolean smActive = wasMarrow && ad.isScreenMouseHookActive();
+        if (smActive && Mc264ContainerScreen.onMarrowScreenScroll(ad, ad.client, dx, dy, false, false)) {
+            return true;
+        }
         boolean cancelled = ad.dispatchInput(HostAbi.EV_SCROLL, ad.runtime.inputNormalizer().getKeyModsMask(),
             Float.floatToRawIntBits((float) dx), Float.floatToRawIntBits((float) dy), 0);
+        if (smActive && ad.isMarrowScreenActive()) {
+            Mc264ContainerScreen.onMarrowScreenScroll(ad, ad.client, dx, dy, true, cancelled);
+        }
         return cancelled || wasMarrow || ad.isMarrowScreenActive()
             || ad.isDrawerCursorActive(ad.client);
     }
@@ -7537,6 +7641,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (frame != null && frame.address() != 0L) {
             frame.putFloat(HostAbi.HF_MOUSE_X, pos.x);
             frame.putFloat(HostAbi.HF_MOUSE_Y, pos.y);
+        }
+        if (ad.isMarrowScreenActive() && ad.isScreenMouseHookActive()) {
+            Mc264ContainerScreen.onMarrowScreenMove(ad, ad.client, x, y);
         }
     }
 
@@ -8567,6 +8674,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     || ad.chunkIngestQueue.pendingUnloadCount() > 0)) {
                 ad.resetHudMirrorLocal();
                 Mc264ScreenText.reset();
+                Mc264ContainerScreen.reset();
                 ad.lastMenuInstance = null;
                 ad.runtime.onDisconnect();
                 ad.chunkIngestQueue.unloadAllTracked();

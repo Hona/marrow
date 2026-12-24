@@ -69,10 +69,10 @@ External `MarrowMC/*` mod repositories live outside this repo: `bloodstream`, `v
 
 `packages/core/wire/abi_schema.blood` is the single source of truth for the Java-to-Blood wire layout, checked with `marrow abi-gen --check`:
 - `wire.ABI_VERSION = 1`
-- `wire.ABI_SCHEMA_HASH = 0x743CD49B553E7CC0` (XXH64, verified against `HostAbi.ABI_SCHEMA_HASH` at startup via `QUERY_ABI_SCHEMA_HASH = 13`)
+- `wire.ABI_SCHEMA_HASH = 0x5127BA9F851A3F1E` (XXH64, verified against `HostAbi.ABI_SCHEMA_HASH` at startup via `QUERY_ABI_SCHEMA_HASH = 13`)
 - `wire.FRAME_MAGIC = 0x4D525731` (`"MRW1"`), `wire.HOST_FRAME_BYTES = 4096` (128-byte aligned, allocated off-heap via `Arena.global()`)
 - `wire.CHUNK_BUF_MAGIC = 0x4D43484B` (`"MCHK"`)
-- `HOOK_*`: 46 canonical hooks (bits `0..45`) in the 64-bit `active_hooks_mask` at `HostFrame` `0x010`. When a bit is `0`, Java skips the FFM crossing.
+- `HOOK_*`: 47 canonical hooks (bits `0..46`) in the 64-bit `active_hooks_mask` at `HostFrame` `0x010`. When a bit is `0`, Java skips the FFM crossing.
 - **5 disjoint `192 B` cache-line-padded SPSC rings** (`DualRingHeader`: `head` at `0`, `tail` at `64`, `cap` at `128`, `dropped` at `136`), anchored at `HostFrame` `0x3D0..0x3F0`: `clientEventRingAddr`, `serverEventRingAddr`, `clientCmdRingAddr`, `serverCmdRingAddr`, and `diagRingAddr`.
 - **17 exported C ABI entrypoints** (`packages/runtime/lib.blood` and `packages/runtime/moves.blood`): `marrow_abi_version`, `marrow_init`, `marrow_shutdown`, `marrow_dispatch`, `marrow_on_resize`, `marrow_poll_control`, `marrow_reload_mod`, `marrow_mmap_clot`, `marrow_query`, `marrow_set_config`, and the entity move world (`marrow_move_new`, `marrow_move_free`, `marrow_move_shape`, `marrow_move_section`, `marrow_move_block`, `marrow_move_drop`, `marrow_move`). (Internal runtime callbacks `mrt_svc_dispatch` and `mrt_vtp_mesh_worker` are also exported for `.bmod` vtables and worker threads.)
 
@@ -111,23 +111,23 @@ Every mod crosses two capability firewalls:
 
 ## 4. SDK v3 & Append-Only `.bmod` Vtable ABI v4
 
-`packages/sdk` (`namespace marrow`, `SDK_VERSION = 3`) exposes **17** capability-split, side-scoped services and **283** opcodes generated from `packages/core/wire/sdk_schema.blood` into `packages/sdk/opcodes_gen.blood` (`SDK_SCHEMA_HASH = 0x657578531C4C576A`):
+`packages/sdk` (`namespace marrow`, `SDK_VERSION = 3`) exposes **17** capability-split, side-scoped services and **292** opcodes generated from `packages/core/wire/sdk_schema.blood` into `packages/sdk/opcodes_gen.blood` (`SDK_SCHEMA_HASH = 0x5FFF3E4893EE68DA`):
 
 | ID | Service | Ops | Capability | Side |
 |---:|---|---:|---|---|
 | `0` | `Core` | 22 | Always granted | Common |
-| `1` | `Input` | 12 | `.Input` | Client |
+| `1` | `Input` | 13 | `.Input` | Client |
 | `2` | `Assets` | 3 | `.Assets` | Common |
 | `3` | `Net` | 14 | `.Net` | Common |
 | `4` | `Admin` | 4 | `.Host` | Server |
-| `5` | `Ui` | 56 | `.Hud` | Client |
+| `5` | `Ui` | 61 | `.Hud` | Client |
 | `6` | `Gpu` | 35 | `.Render` | Client |
 | `7` | `WorldRead` | 59 | `.WorldRead` | Common |
 | `8` | `WorldWrite` | 32 | `.WorldWrite` | Server |
 | `9` | `Save` | 5 | `.Save` (or `.WorldWrite`) | Common |
 | `10` | `Data` | 6 | `.WorldRead`, `.Assets`, `.Gen`, or `.Machine` | Common |
 | `11` | `InputWrite` | 9 | `.InputWrite` | Client |
-| `12` | `MenuWrite` | 5 | `.MenuWrite` | Client |
+| `12` | `MenuWrite` | 8 | `.MenuWrite` | Client |
 | `13` | `Audio` | 6 | `.Audio` | Client |
 | `14` | `Mic` | 5 | `.Mic` | Client |
 | `15` | `Files` | 2 | `.Files` | Client |

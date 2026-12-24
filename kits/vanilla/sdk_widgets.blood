@@ -897,7 +897,7 @@ pub fn mc_player_inventory_sdk(
         INV_MAIN_ROWS,
         SLOT_SIZE,
         stacks,
-        0u8,
+        marrow.SLOT_FLAG_PLAYER_INV,
     )
     let empty_stacks: [marrow.ItemView; 0] = []
     let (bar_idx, bar_act): (i32, marrow.SlotAction) = if stacks.len() > main_count {
@@ -911,7 +911,7 @@ pub fn mc_player_inventory_sdk(
             1u32,
             SLOT_SIZE,
             stacks[main_count..stacks.len()],
-            0u8,
+            marrow.SLOT_FLAG_PLAYER_INV,
         )
     } else {
         sdk_slot_grid_indexed(
@@ -924,7 +924,7 @@ pub fn mc_player_inventory_sdk(
             1u32,
             SLOT_SIZE,
             empty_stacks,
-            0u8,
+            marrow.SLOT_FLAG_PLAYER_INV,
         )
     }
     if main_idx >= 0i32 {

@@ -758,6 +758,21 @@ test "cli_mod_preflight_hook_caps_and_examples" {
         mpf_write_case(d_cc_ok, ".Input", ".ClientCommand", "namespace demo\npub fn on_client_command() needs { marrow.Core } {}\n")
         assert check_mod_dir_manifest_hooks(d_cc_ok) is .Ok
 
+        // 9c. .ScreenMouse requires .Input and rejects missing gate; passes with .Input and on_screen_mouse().
+        let d_sm_miss: str = pjoin(base, "missing-screen-mouse-gate")
+        mpf_write_case(d_sm_miss, "", ".ScreenMouse", "namespace demo\npub fn on_screen_mouse() needs { marrow.Core } {}\n")
+        match check_mod_dir_manifest_hooks(d_sm_miss) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("marrow.blood")
+                assert error.contains(".ScreenMouse")
+                assert error.contains(".Input")
+            },
+        }
+        let d_sm_ok: str = pjoin(base, "screen-mouse-ok")
+        mpf_write_case(d_sm_ok, ".Input", ".ScreenMouse", "namespace demo\npub fn on_screen_mouse() needs { marrow.Core, marrow.Input } {}\n")
+        assert check_mod_dir_manifest_hooks(d_sm_ok) is .Ok
+
         // 9c. has_jobs: true validates on_job presence, 2-arg arity, and JobCtx-only needs.
         let d_j_miss: str = pjoin(base, "jobs-missing")
         mpf_write_case(d_j_miss, "", "", "namespace demo\npub fn helper() {}\n")

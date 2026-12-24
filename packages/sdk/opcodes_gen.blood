@@ -71,6 +71,8 @@ pub const OP_INPUT_ACTION_RAW_DOWN: u32 = 0x010Au32
 pub const OP_INPUT_ACTION_JUST_PRESSED: u32 = 0x010Bu32
 /// Generated SDK vtable opcode for `OP_INPUT_VIEW_ANGLES`.
 pub const OP_INPUT_VIEW_ANGLES: u32 = 0x010Cu32
+/// Generated SDK vtable opcode for `OP_INPUT_SCREEN_MOUSE_EVENT`.
+pub const OP_INPUT_SCREEN_MOUSE_EVENT: u32 = 0x010Du32
 /// Generated SDK vtable opcode for `OP_ASSETS_READ_ASSET`.
 pub const OP_ASSETS_READ_ASSET: u32 = 0x0201u32
 /// Generated SDK vtable opcode for `OP_ASSETS_LOCALIZE`.
@@ -225,6 +227,16 @@ pub const OP_UI_SERVER_ADDRESS: u32 = 0x0536u32
 pub const OP_UI_SIGN_EDITOR: u32 = 0x0537u32
 /// Generated SDK vtable opcode for `OP_UI_BOOK_EDITOR`.
 pub const OP_UI_BOOK_EDITOR: u32 = 0x0538u32
+/// Generated SDK vtable opcode for `OP_UI_MENU_SCREEN_INFO`.
+pub const OP_UI_MENU_SCREEN_INFO: u32 = 0x0539u32
+/// Generated SDK vtable opcode for `OP_UI_MENU_SLOT_META`.
+pub const OP_UI_MENU_SLOT_META: u32 = 0x053Au32
+/// Generated SDK vtable opcode for `OP_UI_MENU_TITLE`.
+pub const OP_UI_MENU_TITLE: u32 = 0x053Bu32
+/// Generated SDK vtable opcode for `OP_UI_MENU_TITLE_KEY`.
+pub const OP_UI_MENU_TITLE_KEY: u32 = 0x053Cu32
+/// Generated SDK vtable opcode for `OP_UI_SET_SCREEN_MENU_META`.
+pub const OP_UI_SET_SCREEN_MENU_META: u32 = 0x053Du32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -527,6 +539,12 @@ pub const OP_MW_MENU_PLACE_RECIPE: u32 = 0x0C03u32
 pub const OP_MW_MENU_SELECT_TRADE: u32 = 0x0C04u32
 /// Generated SDK vtable opcode for `OP_MW_MENU_RENAME`.
 pub const OP_MW_MENU_RENAME: u32 = 0x0C05u32
+/// Generated SDK vtable opcode for `OP_MW_MENU_CANCEL_QUICK_CRAFT`.
+pub const OP_MW_MENU_CANCEL_QUICK_CRAFT: u32 = 0x0C06u32
+/// Generated SDK vtable opcode for `OP_MW_MENU_REQUEST_CONTINUE`.
+pub const OP_MW_MENU_REQUEST_CONTINUE: u32 = 0x0C07u32
+/// Generated SDK vtable opcode for `OP_MW_MENU_SELECT_BUNDLE_ITEM`.
+pub const OP_MW_MENU_SELECT_BUNDLE_ITEM: u32 = 0x0C08u32
 /// Generated SDK vtable opcode for `OP_AUDIO_STREAM_OPEN`.
 pub const OP_AUDIO_STREAM_OPEN: u32 = 0x0D01u32
 /// Generated SDK vtable opcode for `OP_AUDIO_STREAM_WRITE`.
@@ -577,17 +595,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 283u32
+pub const SDK_OP_COUNT: u32 = 292u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x657578531C4C576Au64
+pub const SDK_SCHEMA_HASH: u64 = 0x5FFF3E4893EE68DAu64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[22,12,3,14,4,56,35,59,32,5,6,9,5,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[22,13,3,14,4,61,35,59,32,5,6,9,8,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x5FFF3E4893EE68DAu64 => true,
         0x657578531C4C576Au64 => true,
         0x3D717BA9B4839787u64 => true,
         0x4E4334C41CCFC5A3u64 => true,
@@ -638,18 +657,18 @@ pub fn op_local_index(op: u32) -> u32 {
 pub fn op_count_for_service(svc_id: u32) -> u32 {
     match svc_id {
         0u32 => 22u32,
-        1u32 => 12u32,
+        1u32 => 13u32,
         2u32 => 3u32,
         3u32 => 14u32,
         4u32 => 4u32,
-        5u32 => 56u32,
+        5u32 => 61u32,
         6u32 => 35u32,
         7u32 => 59u32,
         8u32 => 32u32,
         9u32 => 5u32,
         10u32 => 6u32,
         11u32 => 9u32,
-        12u32 => 5u32,
+        12u32 => 8u32,
         13u32 => 6u32,
         14u32 => 5u32,
         15u32 => 2u32,

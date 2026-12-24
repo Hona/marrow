@@ -347,20 +347,20 @@ function buildLlmsTxt(): string {
 - Runtime metadata & release list: ${ORIGIN}/registry/v1/runtime.json
 
 ## Public SDK v3 (\`packages/sdk\`, package \`marrow\`)
-17-service capability-split, side-scoped mod SDK v3 (283 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
+17-service capability-split, side-scoped mod SDK v3 (292 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
 1. \`marrow.Core\`: timing, Minecraft version, host capabilities, logging, mod metadata, and deterministic RNG seed queries.
-2. \`marrow.Input\`: keyboard, pointer, buttons, scroll, typed characters, and active modifier keys.
+2. \`marrow.Input\`: keyboard, pointer, buttons, scroll, typed characters, active modifier keys, and typed open-screen mouse events (\`screen_mouse_event\`).
 3. \`marrow.Assets\`: read-only pack assets, localization lookup, and asset existence probes.
 4. \`marrow.Net\`: framed channel messaging across server, player, and chunk-tracking scopes, plus paced, cancellable, policy-gated bulk transfers over optional \`marrow:bulk\` and cooperative \`share_allowed\`.
 5. \`marrow.Admin\`: privileged host commands, weather, world time, and server broadcasts.
-6. \`marrow.Ui\`: immediate-mode kit primitives, clipping, layers, tooltips, local screen close, clipboard, chat, connected server address, open sign/book editor queries, and composition for Minecraft-native, integer-snapped UIs emitting a semantic UI tree.
+6. \`marrow.Ui\`: immediate-mode kit primitives, clipping, layers, tooltips, local screen close, clipboard, chat, connected server address, open sign/book editor queries, container screen introspection (\`menu_screen_info\`, \`menu_slot_meta\`, \`menu_title\`, \`menu_title_key\`, \`set_screen_menu_meta\`), and composition for Minecraft-native, integer-snapped UIs emitting a semantic UI tree.
 7. \`marrow.Gpu\`: meshes, persistent 16-byte LOD terrain regions (\`lod_upsert\`/\`lod_remove\`/\`lod_set_visible\`/\`lod_clear\`), \`memory_info\`, far-clip/atmosphere/fog/cloud controls (\`set_far_plane\`/\`atmosphere_info\`/\`set_fog_override\`/\`set_cloud_range\`), \`rendered_sections\`, skeletal bones, particles, VFX, camera overrides, FOV, textures, lines, and volumetric beams.
 8. \`marrow.WorldRead\`: read-only dimension-aware blocks, client-only block-action confirmation sequences (\`block_acks\`), client-only baked block appearance and biome tints (\`appearance_epoch\`, \`block_appearance\`, \`biome_tints\`), world info (time, weather, difficulty, height), world and dimension identity (\`world_identity\`, \`dimension_name\`, \`dimension_list\`), bulk \`MCS1\` chunk snapshots, events, and loaded-chunk pagination (\`chunk_snapshot\`, \`chunk_events\`, \`loaded_chunks\`), server-only async saved-chunk reads, region discovery, and ephemeral \`MTS1\`/\`MCS1\` terrain previews (\`saved_regions_req\`, \`saved_region_mask_req\`, \`saved_chunk_req\`, \`world_query_cancel\`, \`world_query_poll\`, \`world_query_take\`, \`terrain_sample_req\`), sign text, chunk load state, shape-aware raycasts (\`raycast\`, \`raycast_shapes\`), lighting, biomes, redstone, entities (including UUID, custom name, and held or dropped items), players, and inventory slot reads.
 9. \`marrow.WorldWrite\`: mutating blocks, fills, entities, entity velocity, damage, audio, player inventory, storage transfers, dirty chunk sections, and screens.
 10. \`marrow.Save\`: per-world opaque blob persistence, dirty flags, and string config key/value storage.
 11. \`marrow.Data\`: tag checks, recipe counts, definition IDs, canonical hashes, packed \`.clot\` sections, and registry ID listings.
 12. \`marrow.InputWrite\` (client-only): logical player action holds/clicks, local view turning, death/sleeping screen button presses, and vanilla sign/book editor text input.
-13. \`marrow.MenuWrite\` (client-only): queued open-menu slot clicks, buttons, recipe placement, merchant trade selection, and anvil item renaming.
+13. \`marrow.MenuWrite\` (client-only): queued open-menu slot clicks, buttons, recipe placement, merchant trade selection, anvil item renaming, quick-craft drag cancel, same-event continuation, and bundle item selection.
 14. \`marrow.Audio\` (client-only): streamed 48 kHz mono i16 PCM playback scaled by vanilla Master and Voice/Speech sliders.
 15. \`marrow.Mic\` (client-only): 48 kHz mono i16 PCM microphone capture with per-mod holds and independent read cursors.
 16. \`marrow.Files\` (client-only): stateless read-only listing and reading of player-edited files under \`<gameDir>/config/<mod_id>/\` (1 MiB file cap, 1,024-entry cap, no symlinks or junctions).

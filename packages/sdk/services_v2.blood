@@ -79,6 +79,14 @@ pub const SLOT_FLAG_NO_FRAME: u8 = 1u8 << 1u8
 pub const SLOT_FLAG_GHOST: u8 = 1u8 << 2u8
 /// `Ui.slot_ex` flag suppressing `hovered_ingredient` publication on hover.
 pub const SLOT_FLAG_NO_HOVER_PUBLISH: u8 = 1u8 << 3u8
+/// `Ui.slot_ex` flag marking a slot as belonging to the local player's inventory for cross-mod slot interop.
+pub const SLOT_FLAG_PLAYER_INV: u8 = 1u8 << 4u8
+/// `Ui.slot_ex` flag marking an output/result slot (rejects external item placement) for cross-mod slot interop.
+pub const SLOT_FLAG_OUTPUT: u8 = 1u8 << 5u8
+/// `Ui.slot_ex` flag opting a slot out of external slot-tweak mods (auto-implied by `SLOT_FLAG_GHOST`).
+pub const SLOT_FLAG_IGNORED: u8 = 1u8 << 6u8
+/// `Ui.slot_ex` flag marking a read-only display slot (neither pickup nor placement allowed) for cross-mod slot interop.
+pub const SLOT_FLAG_READ_ONLY: u8 = 1u8 << 7u8
 
 /// `DragPayload.kind` value representing no active drag payload.
 pub const DRAG_KIND_NONE: u8 = 0u8
@@ -573,6 +581,9 @@ pub shareable service Input {
     fn action_just_pressed(action: u32) -> bool
     /// Returns the current local player view angles `(yaw, pitch)` in degrees.
     fn view_angles() -> (f32, f32)
+    /// Returns the active typed `ScreenMouseEvent` during `HOOK_SCREEN_MOUSE`, or `.None` outside
+    /// `HOOK_SCREEN_MOUSE` and on dedicated servers.
+    fn screen_mouse_event() -> Option<ScreenMouseEvent>
 }
 
 /// Service `2` (`abi_vtable.SVC_ASSETS`): read-only pack asset reads, localization lookup,
@@ -877,6 +888,40 @@ pub shareable service Ui {
     ///
     /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
     fn book_editor() -> bool
+    /// Returns layout, `screen_gen`, hovered/focused slot indices, lazily interned hovered/focused
+    /// `meta_id`s, quick-craft flags, and carried-stack equality metadata for the open client
+    /// container screen (vanilla `AbstractContainerScreen` or a `MarrowScreen` emitting `Ui.slot_ex`
+    /// slots), or `.None` when closed or on a dedicated server.
+    ///
+    /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn menu_screen_info() -> Option<MenuScreenInfo>
+    /// Copies up to `out.len()` per-slot `MenuSlotMeta` entries (aligned `0..MenuInfo.slot_count`,
+    /// capped at `MENU_MAX_SLOTS`) for the open client container screen into `out` and returns the
+    /// number written (`0` when closed, `out` is empty, or on a dedicated server).
+    ///
+    /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn menu_slot_meta(mut out: [MenuSlotMeta]) -> u32
+    /// Copies up to `out.len()` plain UTF-8 bytes of the open container screen's display title
+    /// (`screen.getTitle().getString()`, clamped to `MENU_TITLE_MAX_BYTES`) into `out`, returning
+    /// the full retained byte length even when `out` is smaller (`0` when closed or on a dedicated
+    /// server). Pass an empty `out` to query the required length.
+    ///
+    /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn menu_title(mut out: [u8]) -> u32
+    /// Copies up to `out.len()` UTF-8 bytes of the open container screen title's translation key
+    /// (`TranslatableContents.getKey()`, for example `"container.enderchest"`, clamped to
+    /// `MENU_TITLE_MAX_BYTES`) into `out`, returning the full retained byte length (`0` when
+    /// closed, when the title is not translatable, or on a dedicated server).
+    ///
+    /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn menu_title_key(mut out: [u8]) -> u32
+    /// Publishes opt-out flags (`MENU_SCREEN_META_OPT_MASK`: `MENU_SCREEN_FLAG_DISABLE_TWEAKS`,
+    /// `MENU_SCREEN_FLAG_DISABLE_WHEEL`) and the cursor-carried `ItemView` for the current
+    /// `MarrowScreen` during `HOOK_HUD_2D`. Fails with `SVC_ERR_BAD_ARG` when `flags` sets bits
+    /// outside `MENU_SCREEN_META_OPT_MASK`.
+    ///
+    /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn set_screen_menu_meta(flags: u32, carried: ItemView)
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -3102,7 +3147,10 @@ pub shareable service InputWrite {
 /// executed in FIFO order on the client thread, and dropped if the menu closes, `container_id`
 /// changes, or the owning mod is quarantined, hot-reloaded, disabled, or unloaded.
 pub shareable service MenuWrite {
-    /// Queues a `MultiPlayerGameMode.handleContainerInput` click against `container_id`.
+    /// Queues a container slot click against `container_id` (routed through
+    /// `AbstractContainerScreen.slotClicked` when a matching `SlotWidget` exists, falling back to
+    /// `MultiPlayerGameMode.handleContainerInput` for `MENU_SLOT_OUTSIDE` or widgetless slots, or
+    /// into the bounded 1-per-frame synthetic `SlotAction` FIFO for a virtual `MarrowScreen`).
     ///
     /// Returns `false` cleanly when no menu is open, `container_id` no longer matches the open menu,
     /// or the bounded action queue is full. Fails loudly (`SVC_ERR_BAD_ARG`) when `kind` is not a
@@ -3133,6 +3181,29 @@ pub shareable service MenuWrite {
     /// `anvil_name_valid` (invalid UTF-8, disallowed character, or over `ANVIL_NAME_MAX_CHARS`
     /// UTF-16 code units), or the bounded action queue is full.
     fn menu_rename(container_id: i32, name: str) -> bool
+    /// Queues cancelling an active vanilla `AbstractContainerScreen` quick-craft drag in FIFO order
+    /// with other `MenuWrite` actions (and before returning from `HOOK_SCREEN_MOUSE` to vanilla).
+    ///
+    /// `button` is `0` (LMB), `1` (RMB), `2` (MMB), or `-1` (any); fails with `SVC_ERR_BAD_ARG`
+    /// outside `-1..=2`. When `skip_next_release` is `true`, sets `screen.skipNextRelease = true`.
+    /// Returns `false` when no vanilla container menu is open, `container_id` does not match, or the
+    /// bounded queue is full.
+    fn menu_cancel_quick_craft(container_id: i32, button: i32, skip_next_release: bool) -> bool
+    /// Requests an immediate same-event `HOOK_SCREEN_MOUSE` re-dispatch with
+    /// `SCREEN_MOUSE_MENU_CONTINUE` after the host drains queued `MenuWrite` actions and re-syncs
+    /// the open menu mirror, bounded to `MENU_MAX_CONTINUE_ITERS` and `MENU_MAX_PENDING_ACTIONS`
+    /// per event. Returns `true` only when called inside `HOOK_SCREEN_MOUSE` while a vanilla
+    /// container menu is open.
+    fn menu_request_continue() -> bool
+    /// Queues selecting `selected_index` (or `-1` to clear selection) inside a bundle at `slot` of
+    /// the open vanilla container menu matching `container_id`, bypassing vanilla's 12-item tooltip
+    /// display cap via `BundleItem.toggleSelectedItem` and `ServerboundSelectBundleItemPacket`.
+    ///
+    /// Idempotent when `selected_index` is already selected (does not toggle back to `-1`). Returns
+    /// `false` cleanly when no vanilla menu is open, `container_id` does not match, `slot` is out of
+    /// range or does not hold a bundle, `selected_index < -1` (or past the bundle's item count on
+    /// the host), or the bounded queue is full.
+    fn menu_select_bundle_item(container_id: i32, slot: u32, selected_index: i32) -> bool
 }
 
 /// Fixed PCM sample rate in Hz for `marrow.Audio` and `marrow.Mic` (48 kHz mono signed 16-bit).

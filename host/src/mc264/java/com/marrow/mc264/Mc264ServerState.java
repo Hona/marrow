@@ -11,7 +11,12 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.MenuType;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.BundleContents;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.AABB;
@@ -134,7 +139,85 @@ final class Mc264ServerState {
                 sb.append(",\"count\":").append(stack.getCount()).append('}');
             }
         }
-        sb.append("]}");
+        sb.append("],\"open_menu\":");
+        appendOpenMenu(sb, p, inv);
+        sb.append('}');
+    }
+
+    private static final int OPEN_MENU_JSON_BUDGET = 40_000;
+    private static final int OPEN_MENU_MAX_SLOTS = 512;
+
+    private static void appendOpenMenu(StringBuilder sb, ServerPlayer p, Inventory inv) {
+        AbstractContainerMenu menu = p.containerMenu;
+        if (menu == null) {
+            sb.append("null");
+            return;
+        }
+        String typeId = null;
+        try {
+            MenuType<?> type = menu.getType();
+            if (type != null) {
+                Identifier key = BuiltInRegistries.MENU.getKey(type);
+                if (key != null) {
+                    typeId = key.toString();
+                }
+            }
+        } catch (UnsupportedOperationException ignored) {
+            // Unregistered menus such as InventoryMenu throw from getType().
+        }
+        int slotCount = Math.min(menu.slots.size(), OPEN_MENU_MAX_SLOTS);
+        int startLen = sb.length();
+        sb.append("{\"container_id\":").append(menu.containerId);
+        sb.append(",\"state_id\":").append(menu.getStateId());
+        sb.append(",\"is_player_inventory\":").append(menu == p.inventoryMenu);
+        sb.append(",\"type\":");
+        if (typeId != null) {
+            HostCoreRuntime.appendJsonString(sb, typeId);
+        } else {
+            sb.append("null");
+        }
+        sb.append(",\"slot_count\":").append(slotCount);
+        sb.append(",\"carried\":");
+        appendStack(sb, menu.getCarried());
+        sb.append(",\"slots\":[");
+        boolean first = true;
+        boolean truncated = false;
+        for (int i = 0; i < slotCount; i++) {
+            if (sb.length() - startLen > OPEN_MENU_JSON_BUDGET) {
+                truncated = true;
+                break;
+            }
+            Slot slot = menu.slots.get(i);
+            if (slot == null) {
+                continue;
+            }
+            ItemStack stack = slot.getItem();
+            if (stack == null || stack.isEmpty()) {
+                continue;
+            }
+            if (!first) {
+                sb.append(',');
+            }
+            first = false;
+            Slot.Section sec = slot.getSection();
+            sb.append("{\"index\":").append(i);
+            sb.append(",\"item\":");
+            HostCoreRuntime.appendJsonString(sb, itemId(stack));
+            sb.append(",\"count\":").append(stack.getCount());
+            sb.append(",\"section\":").append(sec != null ? sec.ordinal() : 1);
+            sb.append(",\"player_inv\":").append(inv != null && slot.container == inv);
+            BundleContents bc = stack.get(DataComponents.BUNDLE_CONTENTS);
+            if (bc != null) {
+                sb.append(",\"bundle_size\":").append(bc.size());
+                sb.append(",\"bundle_selected\":").append(bc.getSelectedItemIndex());
+            }
+            sb.append('}');
+        }
+        sb.append(']');
+        if (truncated) {
+            sb.append(",\"slots_truncated\":true");
+        }
+        sb.append('}');
     }
 
     private static void appendDroppedItems(StringBuilder sb, ServerPlayer player) {

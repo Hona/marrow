@@ -3483,7 +3483,7 @@ public final class Mc264HooksTest {
      * compiled {@code Mc264Adapter.onServerCommand} switch bytecode when present.
      */
     private static void testHostWiringMatchesSchema(Path adapterClass) throws Exception {
-        check(HostAbi.ABI_SCHEMA_HASH == 0x743CD49B553E7CC0L, "ABI_SCHEMA_HASH preserved");
+        check(HostAbi.ABI_SCHEMA_HASH == 0x5127BA9F851A3F1EL, "ABI_SCHEMA_HASH preserved");
         check(HostAbi.MC_LATEST == HostAbi.MC_26_4_1, "MC_LATEST is MC_26_4_1");
         check(HostAbi.HOST_STATUS_MC_VERSION == HostAbi.MC_LATEST,
             "HOST_STATUS_MC_VERSION matches MC_LATEST (" + HostAbi.MC_LATEST + ")");
@@ -5343,11 +5343,15 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 32, "expected 32 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 64,
-            "expected 64 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 65,
-            "expected 65 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 66, "expected 66 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 65,
+            "expected 65 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 66,
+            "expected 66 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 67, "expected 67 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, false),
+            "client targets AbstractContainerScreen");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, true),
+            "dedicated server skips AbstractContainerScreen");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FOG_RENDERER, false), "client targets FogRenderer");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FOG_RENDERER, true), "dedicated server skips FogRenderer");
         for (String cls : List.of(
@@ -5493,6 +5497,8 @@ public final class Mc264HooksTest {
                     "dedicated server hook must not target CreativeTabPages: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.SCREEN_TEXT.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264ScreenText: " + internal + "." + h.methodName());
+                check(!Mc264Hooks.CONTAINER_SCREEN.equals(h.targetOwner()),
+                    "dedicated server hook must not target Mc264ContainerScreen: " + internal + "." + h.methodName());
                 check(!"clampTooltipScreenWidth".equals(h.targetName()),
                     "dedicated server hook must not target clampTooltipScreenWidth: " + internal + "." + h.methodName());
                 check(!"clampToastRightX".equals(h.targetName()),
@@ -5644,7 +5650,7 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_MENU, false), "client targets AbstractContainerMenu");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_MENU, true), "dedicated server skips AbstractContainerMenu");
         check("marrow.menu_mirror_ring".equals(HostCoreRuntime.CFG_MENU_MIRROR_RING), "menu mirror config key");
-        check(HostCoreRuntime.MENU_MIRROR_RING_CAPACITY == 64L * 1024L, "menu mirror ring capacity is 64 KiB");
+        check(HostCoreRuntime.MENU_MIRROR_RING_CAPACITY == 128L * 1024L, "menu mirror ring capacity is 128 KiB");
         check("marrow.menu_action_ring".equals(HostCoreRuntime.CFG_MENU_ACTION_RING), "menu action config key");
         check(HostCoreRuntime.MENU_ACTION_RING_CAPACITY == 16L * 1024L, "menu action ring capacity is 16 KiB");
         check(HostAbi.CAP_MENU_WRITE == (1L << 11), "CAP_MENU_WRITE is bit 11");
@@ -6033,6 +6039,13 @@ public final class Mc264HooksTest {
                         check(otherInitPromotedCalls == 0, "other LevelChunk constructors skip onLevelChunkPromoted, got " + otherInitPromotedCalls);
                         check(unsavedCalls == 1, "patched LevelChunk.setUnsavedListener calls onLevelChunkUnsavedListenerSet once, got " + unsavedCalls);
                     } else if (Mc264Hooks.CLS_CREATIVE_SCREEN.equals(internal)) {
+                        ClassModel crModel = ClassFile.of().parse(patched);
+                        check(crModel.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.CREATIVE_SCREEN_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 CreativeModeInventoryScreen implements CreativeScreenAccess");
+                        check(crModel.methods().stream()
+                                .anyMatch(mm -> "marrow$destroyItemSlot".equals(mm.methodName().stringValue())),
+                            "patched 26.4.1 CreativeModeInventoryScreen defines marrow$destroyItemSlot");
                         Set<String> initInv = methodInvokes(patched, "init", "()V");
                         check(initInv.contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".visibleTabs")
                                 && !initInv.contains(Mc264Hooks.CLS_CREATIVE_MODE_TABS + ".tabs"),
@@ -6210,6 +6223,47 @@ public final class Mc264HooksTest {
                                 + bioOrder);
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ClientChunkCache");
+                    } else if (Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN.equals(internal)) {
+                        ClassModel acsModel = ClassFile.of().parse(patched);
+                        boolean hasAcsIface = acsModel.interfaces().stream()
+                            .anyMatch(ie -> Mc264Hooks.CONTAINER_SCREEN_ACCESS.equals(ie.asInternalName()));
+                        check(hasAcsIface, "patched 26.4.1 AbstractContainerScreen implements ContainerScreenAccess");
+                        for (String mName : List.of(
+                            "marrow$leftPos", "marrow$topPos", "marrow$imageWidth", "marrow$imageHeight",
+                            "marrow$slotGroups", "marrow$hoveredSlot", "marrow$focusedSlot",
+                            "marrow$isQuickCrafting", "marrow$quickCraftingButton", "marrow$quickCraftSlots",
+                            "marrow$setQuickCrafting", "marrow$setSkipNextRelease", "marrow$slotClicked"
+                        )) {
+                            boolean hasM = acsModel.methods().stream()
+                                .anyMatch(mm -> mName.equals(mm.methodName().stringValue()));
+                            check(hasM, "patched 26.4.1 AbstractContainerScreen defines " + mName);
+                        }
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "AbstractContainerScreen ContainerScreenAccess patch is idempotent");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 AbstractContainerScreen");
+                    } else if (Mc264Hooks.CLS_MOUSE.equals(internal)) {
+                        Set<String> btnInv = methodInvokes(patched, "onButton", "(JLnet/minecraft/client/input/MouseButtonInfo;I)V");
+                        check(btnInv.contains(Mc264Hooks.CONTAINER_SCREEN + ".onScreenMouseClicked"),
+                            "patched 26.4.1 MouseHandler.onButton redirects Screen.mouseClicked");
+                        check(btnInv.contains(Mc264Hooks.CONTAINER_SCREEN + ".onScreenMouseReleased"),
+                            "patched 26.4.1 MouseHandler.onButton redirects Screen.mouseReleased");
+                        check(!btnInv.contains(Mc264Hooks.CLS_SCREEN + ".mouseClicked"),
+                            "patched 26.4.1 MouseHandler.onButton leaves no unredirected Screen.mouseClicked");
+                        check(!btnInv.contains(Mc264Hooks.CLS_SCREEN + ".mouseReleased"),
+                            "patched 26.4.1 MouseHandler.onButton leaves no unredirected Screen.mouseReleased");
+                        Set<String> dragInv = methodInvokes(patched, "handleAccumulatedMovement", "()V");
+                        check(dragInv.contains(Mc264Hooks.CONTAINER_SCREEN + ".onScreenMouseDragged"),
+                            "patched 26.4.1 MouseHandler.handleAccumulatedMovement redirects Screen.mouseDragged");
+                        check(!dragInv.contains(Mc264Hooks.CLS_SCREEN + ".mouseDragged"),
+                            "patched 26.4.1 MouseHandler.handleAccumulatedMovement leaves no unredirected Screen.mouseDragged");
+                        Set<String> scrInv = methodInvokes(patched, "onScroll", "(JDD)V");
+                        check(scrInv.contains(Mc264Hooks.CONTAINER_SCREEN + ".onScreenMouseScrolled"),
+                            "patched 26.4.1 MouseHandler.onScroll redirects Screen.mouseScrolled");
+                        check(!scrInv.contains(Mc264Hooks.CLS_SCREEN + ".mouseScrolled"),
+                            "patched 26.4.1 MouseHandler.onScroll leaves no unredirected Screen.mouseScrolled");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 MouseHandler");
                     } else if (Mc264Hooks.CLS_ABSTRACT_SIGN_EDIT_SCREEN.equals(internal)) {
                         check(methodInvokes(patched, "init", "()V")
                                 .contains(Mc264Hooks.SCREEN_TEXT + ".onSignEditInit"),

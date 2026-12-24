@@ -665,7 +665,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 283u32
+        assert total_ops == 292u32
 
         // Contiguous Data opcodes through OP_DATA_REGISTRY_IDS (0x0A06) and bounds check at 0x0A07.
         let data_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_DATA)
@@ -682,17 +682,25 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, marrow.OP_INPUT_WRITE_BOOK_DONE) == iw_bit
         assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, 0x0B0Au32) == 0u64
 
-        // Contiguous MenuWrite opcodes through OP_MW_MENU_RENAME (0x0C05) and bounds check at 0x0C06.
+        // Contiguous Input opcodes through OP_INPUT_SCREEN_MOUSE_EVENT (0x010D) and bounds check at 0x010E.
+        let in_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_INPUT)
+        assert required_cap_for_op(abi_vtable.SVC_INPUT, marrow.OP_INPUT_SCREEN_MOUSE_EVENT) == in_bit
+        assert required_cap_for_op(abi_vtable.SVC_INPUT, 0x010Eu32) == 0u64
+
+        // Contiguous MenuWrite opcodes through OP_MW_MENU_SELECT_BUNDLE_ITEM (0x0C08) and bounds check at 0x0C09.
         let mw_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_MENU_WRITE)
         assert required_cap_for_op(abi_vtable.SVC_MENU_WRITE, marrow.OP_MW_MENU_RENAME) == mw_bit
-        assert required_cap_for_op(abi_vtable.SVC_MENU_WRITE, 0x0C06u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_MENU_WRITE, marrow.OP_MW_MENU_CANCEL_QUICK_CRAFT) == mw_bit
+        assert required_cap_for_op(abi_vtable.SVC_MENU_WRITE, marrow.OP_MW_MENU_REQUEST_CONTINUE) == mw_bit
+        assert required_cap_for_op(abi_vtable.SVC_MENU_WRITE, marrow.OP_MW_MENU_SELECT_BUNDLE_ITEM) == mw_bit
+        assert required_cap_for_op(abi_vtable.SVC_MENU_WRITE, 0x0C09u32) == 0u64
 
         // Contiguous Audio opcodes through OP_AUDIO_STREAM_SPREAD (0x0D06) and bounds check at 0x0D07.
         let au_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_AUDIO)
         assert required_cap_for_op(abi_vtable.SVC_AUDIO, marrow.OP_AUDIO_STREAM_SPREAD) == au_bit
         assert required_cap_for_op(abi_vtable.SVC_AUDIO, 0x0D07u32) == 0u64
 
-        // Contiguous Ui opcodes through OP_UI_BOOK_EDITOR (0x0538) and bounds check at 0x0539.
+        // Contiguous Ui opcodes through OP_UI_SET_SCREEN_MENU_META (0x053D) and bounds check at 0x053E.
         let ui_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_UI)
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_CLIENT_MESSAGE_NEXT) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOSS_BAR) == ui_bit
@@ -706,7 +714,12 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SERVER_ADDRESS) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SIGN_EDITOR) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOOK_EDITOR) == ui_bit
-        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0539u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_SCREEN_INFO) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_SLOT_META) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_TITLE) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_TITLE_KEY) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SET_SCREEN_MENU_META) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, 0x053Eu32) == 0u64
 
         // Contiguous WorldRead opcodes through OP_WR_TERRAIN_SAMPLE_REQ (0x073B) and bounds check at 0x073C.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -6842,7 +6855,7 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
     provide { sys.SysC, RtC } {
         assert abi_vtable.VTABLE_BYTES == 200u64
         assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 200u64
-        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+        assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
         assert marrow.OP_WW_CHUNK_FORCE == 0x0814u32
         assert marrow.CHUNK_FORCE_REQ_WIRE_BYTES == 16u64
         assert marrow.WORLD_MAX_FORCED_CHUNKS == 4096u64
@@ -7195,7 +7208,7 @@ test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
     provide { sys.SysC, RtC } {
         assert abi_vtable.VTABLE_BYTES == 200u64
         assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 200u64
-        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+        assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
 
         ensure_slots()
         let bh: u64 = bridge_handle()
@@ -7494,7 +7507,7 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
     provide { sys.SysC, RtC } {
         assert abi_vtable.VTABLE_BYTES == 200u64
         assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 200u64
-        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+        assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
         assert wire.OUT_SUPPRESS_VANILLA_DROPS == (1u32 << 12u32)
         assert wire.CMD_COMPONENT_INTERN == 34u16
         assert wire.CMD_CHUNK_FORCE == 37u16
@@ -13760,7 +13773,7 @@ test "issue_244_hud_mirror_and_block_changes_vtable" {
         rt_hud_refresh_cfg_key(mut b_u, CFG_BLOCK_CHANGE_RING, "")
         assert b_u.hud_mirror_ring_addr == 0u64 && b_u.block_change_ring_addr == 0u64
         rt_slot_put<HostBridge>(bh, move b_u)
-        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+        assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
     }
 }
 
@@ -14371,7 +14384,7 @@ test "issue_286_client_recipes_mrb1_and_vtable" {
         rt_recipes_reset_shutdown(mut br)
         assert br.recipes.revision == 0u64 && br.recipes.recipe_count == 0u64 && br.recipes.raw.len() == 0u64
         rt_slot_put<HostBridge>(bh, move br)
-        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+        assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
     }
 }
 
@@ -14608,7 +14621,7 @@ test "issue_306_registry_ids_mrg1_and_vtable" {
         assert br.registry_ids.next_stamp == 1u64
         assert br.registry_ids.static_snap.count == 0u64 && br.registry_ids.dynamic_snap.count == 0u64
         rt_slot_put<HostBridge>(bh, move br)
-        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+        assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
     }
 }
 
@@ -14888,7 +14901,7 @@ test "issue_314_world_meta_and_server_address_vtable" {
         rt_world_meta_refresh_cfg_key(mut bu, CFG_WORLD_META_RING, "")
         assert bu.world_meta_ring_addr == 0u64 && bu.world_meta_ring_len == 0u64
         rt_slot_put<HostBridge>(bh, move bu)
-        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+        assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
     }
 }
 
@@ -15125,7 +15138,7 @@ test "issue_329_entity_extras_ring_and_vtable" {
         let bx: HostBridge = rt_slot_take<HostBridge>(bh)
         assert world_mirror.entity_extras_len(bx.world_mirror.entities) == 0u64
         rt_slot_put<HostBridge>(bh, move bx)
-        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+        assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
     }
 }
 
@@ -15620,7 +15633,7 @@ test "issue_344_screen_text_and_anvil_rename_vtable" {
         assert wire.get_u32_le(mbuf, 4u64) == MMA1_OP_RENAME && wire.get_u32_le(mbuf, 12u64) == 0u32
         assert dual_ring_pop(ma_addr, mut mbuf) == DUAL_RING_EMPTY
 
-        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+        assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
     }
 }
 
@@ -15804,7 +15817,7 @@ test "issue_351_world_read_block_acks_mwm1_and_vtable" {
                 assert marrow.WorldRead.world_info(0i32) is .None
             }
         }
-        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+        assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
     }
 }
 
@@ -16043,7 +16056,7 @@ test "issue_368_world_identity_mwm1_and_vtable" {
         let upd_ln: u64 = rt_world_meta_encode_dim_name_set(mut dn_rec, 0i32, "m:d0")
         assert rt_world_meta_apply_record(mut st, dn_rec[0u64..upd_ln])
 
-        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+        assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
     }
 }
 
