@@ -7,7 +7,7 @@ Marrow targets the latest stable Minecraft Java Edition release: unmodified vani
 
 ## 1. Install the CLI {#install-cli}
 
-Run the installer for your platform. By default it downloads the latest SHA-256-verified `stable` GitHub Release (CLI, native runtime, `marrow-agent-core.jar` with `26.4.1` hooks bundled, and SDK) into a side-by-side `runtimes/<version>/` directory and updates your default `marrow` in `~/.local/bin`. Pin a version with `MARROW_VERSION=v0.3.5` (or `--version`), skip changing the default with `MARROW_NO_DEFAULT=1`, or opt into building `main` from source with `MARROW_CHANNEL=nightly`.
+Run the installer for your platform. By default it downloads the latest SHA-256-verified `stable` GitHub Release (CLI, native runtime, `marrow-agent-core.jar` with `26.4.1` hooks bundled, and SDK) into a side-by-side `runtimes/<version>/` directory and updates your default `marrow` in `~/.local/bin`. Pin a version with `MARROW_VERSION=v0.3.6` (or `--version`), skip changing the default with `MARROW_NO_DEFAULT=1`, or opt into building `main` from source with `MARROW_CHANNEL=nightly`.
 
 :::tabs
 ```sh label=Windows

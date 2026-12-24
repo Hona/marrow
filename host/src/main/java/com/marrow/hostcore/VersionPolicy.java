@@ -20,7 +20,7 @@ import java.util.regex.Pattern;
  */
 public final class VersionPolicy {
     /** Canonical Marrow SemVer string (mirrors {@code wire.MARROW_VERSION}). */
-    public static final String MARROW_VERSION = "0.3.5";
+    public static final String MARROW_VERSION = "0.3.6";
     /** Expected {@code .bmod} vtable ABI version (mirrors {@code abi_vtable.ABI_VTABLE_VERSION}). */
     public static final int BMOD_ABI_VERSION = 4;
     /** Multiplayer handshake protocol version (mirrors {@code wire.NET_ABI_VERSION}). */
