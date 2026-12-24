@@ -133,6 +133,11 @@ pub fn register_gear(mut pack: content.ContentPackBuilder) {
     content.ContentPackBuilder.add_item(mut pack, "ember", "ember_chestplate", ember_chestplate_def())
 }
 
+/// Auto-harvest entrypoint called by \`marrow fuse --compile\`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    register_gear(mut pack)
+}
+
 /// Returns ticks required to break a dry, grounded stone-class block with the pickaxe.
 pub fn mine_ticks(hardness: f32, req_tier: u8, eff_lvl: u32) -> i32 {
     let ok: bool = combat.can_harvest(
@@ -517,6 +522,11 @@ pub fn register_fluids(mut pack: content.ContentPackBuilder) {
     content.ContentPackBuilder.add_chemical(mut pack, "ember", "ash_steam", ash_steam_def())
 }
 
+/// Auto-harvest entrypoint called by \`marrow fuse --compile\`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    register_fluids(mut pack)
+}
+
 /// Allocates a 2-slot tank capped at 16 buckets per chamber.
 pub fn new_ember_tank() -> resource.Inventory {
     resource.Inventory.new(2u64, TANK_CAP_UNITS)
@@ -803,6 +813,11 @@ pub fn ashen_burn_def() -> content.EffectDef {
 pub fn register_scorch(mut pack: content.ContentPackBuilder) {
     content.ContentPackBuilder.add_enchantment(mut pack, "ember", "scorching", scorching_def())
     content.ContentPackBuilder.add_effect(mut pack, "ember", "ashen_burn", ashen_burn_def())
+}
+
+/// Auto-harvest entrypoint called by \`marrow fuse --compile\`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    register_scorch(mut pack)
 }
 
 /// Returns custom mutual-exclusion pairs (Scorching cannot stack with Fire Aspect).

@@ -451,6 +451,11 @@ pub fn register_cinder_wastes(mut pack: content.ContentPackBuilder) {
     content.ContentPackBuilder.add_biome(mut pack, "ember", "cinder_wastes", cinder_biome_def())
 }
 
+/// Auto-harvest entrypoint called by \`marrow fuse --compile\`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    register_cinder_wastes(mut pack)
+}
+
 /// Builds the deterministic floating-isles terrain generator for Cinder Wastes.
 pub fn cinder_gen_config(seed: u64) -> worldgen.GenConfig {
     let cfg: worldgen.GenConfig = worldgen.preset_floating_isles_demo(seed)
@@ -1159,6 +1164,11 @@ pub fn register_effects(mut pack: content.ContentPackBuilder) {
     }
     content.ContentPackBuilder.add_particle(mut pack, "ember", "forge_spark", pdef)
     content.ContentPackBuilder.add_sound(mut pack, "ember", "anvil_clang", "subtitles.ember.clang", sdef)
+}
+
+/// Auto-harvest entrypoint called by \`marrow fuse --compile\`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    register_effects(mut pack)
 }
 
 test "burst packs 40 additive instances and clang encodes valid PCM16 WAV" {

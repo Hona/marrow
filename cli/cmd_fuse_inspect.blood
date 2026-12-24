@@ -549,6 +549,8 @@ priv struct FuseRunResult {
     pub upstream_unmatched_jars: Vec<str>
     /// Mod identifiers whose canonical content-clot builder was auto-exported and merged.
     pub auto_exported_mcnt_mods: Vec<str>
+    /// Non-fatal warnings emitted while fusing (for example missing `MCNT` content definitions).
+    pub warnings: Vec<str>
 }
 
 priv fn empty_fuse_run_err(msg: str) -> FuseRunResult {
@@ -560,7 +562,85 @@ priv fn empty_fuse_run_err(msg: str) -> FuseRunResult {
         upstream_skipped: Vec.new<str>()
         upstream_unmatched_jars: Vec.new<str>()
         auto_exported_mcnt_mods: Vec.new<str>()
+        warnings: Vec.new<str>()
     }
+}
+
+priv fn fuse_is_blockstate_rel(rel: str) -> bool {
+    let n: u64 = rel.len()
+    if !rel.ends_with(".json") {
+        return false
+    }
+    let slash: u64 = 0u64
+    while slash < n && rel.byte(slash) != '/' {
+        slash += 1u64
+    }
+    if slash == 0u64 || slash >= n {
+        return false
+    }
+    let mid: str = "/blockstates/"
+    if !rel[slash..n].starts_with(mid) {
+        return false
+    }
+    let fname: str = rel[slash + mid.len()..n]
+    fname.len() > 5u64 && !fname.contains("/")
+}
+
+priv fn fuse_dir_has_blockstates(mod_dir: str) -> bool needs { std.sys.Fs } {
+    let adir: str = pjoin(mod_dir, "assets")
+    if !fs_is_dir(adir) {
+        return false
+    }
+    let rels: Vec<str> = Vec.new<str>()
+    collect_files_rec(adir, "", mut rels)
+    let i: u64 = 0u64
+    while i < rels.len() {
+        let rel: str = doc_normalize_path(rels[i])
+        if fuse_is_blockstate_rel(rel) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fuse_mod_expects_mcnt(mod_dir: str) -> bool needs { std.sys.Fs } {
+    if fs_read_text(pjoin(mod_dir, "package.blood")) is .Some(psrc) {
+        let parsed: ParsedPkg = parse_package_blood(psrc)
+        if str_vec_contains(parsed.deps, "content") {
+            return true
+        }
+    }
+    fuse_dir_has_blockstates(mod_dir)
+}
+
+priv fn fuse_detect_missing_mcnt_warnings(
+    mods: Vec<manifest.ModManifest>,
+    mod_dirs: Vec<str>,
+    order: [u32],
+    mcnt_count: u64,
+    compile_mode: bool,
+) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    if mcnt_count > 0u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < order.len() {
+        let idx: u64 = order[i].to_u64()
+        if idx < mods.len() && idx < mod_dirs.len() {
+            if fuse_mod_expects_mcnt(mod_dirs[idx]) {
+                let mid: str = mods[idx].id
+                if compile_mode {
+                    out.push("mod '${mid}' depends on 'content' or ships blockstates, but fused pack has mcnt=0 (define 'pub fn register_content(mut pack: content.ContentPackBuilder)' or pass '--merge-clot')")
+                } else {
+                    out.push("mod '${mid}' depends on 'content' or ships blockstates, but fused pack has mcnt=0 (run 'marrow fuse --compile' to harvest register_content, or pass '--merge-clot')")
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
 }
 
 priv fn fuse_mods_from_dir(mods_dir: str, allow_host_caps: bool) -> FusedPackSummary needs { std.sys.Fs, std.sys.Clock } {
@@ -985,6 +1065,8 @@ priv fn fuse_mods_from_dir_with_outputs(
     let m_len: u64 = resolved_n
     let union_hooks: u64 = solved.union_hooks_mask
     let union_caps: u64 = solved.union_caps_mask
+    let mcnt_count: u64 = inspect_clot_metrics(image.view_of()).mcnt
+    let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, false)
 
     FuseRunResult {
         summary: FusedPackSummary {
@@ -1012,6 +1094,7 @@ priv fn fuse_mods_from_dir_with_outputs(
         upstream_skipped: move fin.upstream_skipped
         upstream_unmatched_jars: move fin.upstream_unmatched_jars
         auto_exported_mcnt_mods: Vec.new<str>()
+        warnings: move warnings
     }
 }
 
@@ -1054,6 +1137,7 @@ priv fn build_c_tags_only_clot() -> FuseRunResult needs { std.sys.Clock } {
         upstream_skipped: Vec.new<str>()
         upstream_unmatched_jars: Vec.new<str>()
         auto_exported_mcnt_mods: Vec.new<str>()
+        warnings: Vec.new<str>()
     }
 }
 
@@ -3376,12 +3460,14 @@ priv fn gen_fused_pack_package(mod_pkg_names: Vec<str>) -> str {
 priv const FUSE_CONTENT_EXPORTER_PKG: str = "marrow_content_exporter"
 
 priv struct FuseContentBuilderHit {
-    /// Declared 0-arg builder function name.
+    /// Declared builder or registrar function name.
     pub fn_name: str
     /// Blood namespace declared by the file containing `fn_name`.
     pub file_ns: str
-    /// Match priority (`1` = `build_<mod>_mcnt_clot`, `2` = `build_<mod>_companion_clot`, `3` = `build_content_clot`, `4` = `build_mod_clot`).
+    /// Match priority (`1` = `build_<mod>_mcnt_clot`, `2` = `build_<mod>_companion_clot`, `3` = `build_content_clot`, `4` = `build_mod_clot`, `5` = `register_<mod>_content`, `6` = `register_content`).
     pub rank: u8
+    /// True when `fn_name` populates a caller-supplied `content.ContentPackBuilder` instead of returning `.clot` bytes.
+    pub is_registrar: bool
 }
 
 priv struct FuseContentBuilderSpec {
@@ -3393,6 +3479,8 @@ priv struct FuseContentBuilderSpec {
     pub file_ns: str
     /// Unqualified builder function name.
     pub fn_name: str
+    /// True when `fn_name` populates a caller-supplied `content.ContentPackBuilder` instead of returning `.clot` bytes.
+    pub is_registrar: bool
 }
 
 priv struct FusedBuildOutput {
@@ -3437,6 +3525,15 @@ priv fn fuse_cex_builder_rank(fn_name: str, mod_slug: str, pkg_slug: str) -> u8 
     }
     if fn_name == "build_mod_clot" {
         return 4u8
+    }
+    if fn_name == "register_${mod_slug}_content" {
+        return 5u8
+    }
+    if pkg_slug != mod_slug && fn_name == "register_${pkg_slug}_content" {
+        return 5u8
+    }
+    if fn_name == "register_content" {
+        return 6u8
     }
     0u8
 }
@@ -3552,12 +3649,75 @@ priv fn fuse_cex_match_pub_fn(
     if rank == 0u8 {
         return .None
     }
+    let is_registrar: bool = rank >= 5u8
     pkg_skip_trivia(src, mut cur)
     if cur >= n || src.byte(cur) != '(' {
         return .None
     }
     cur += 1u64
     pkg_skip_trivia(src, mut cur)
+    if is_registrar {
+        if pkg_read_ident(src, mut cur) != "mut" {
+            return .None
+        }
+        pkg_skip_trivia(src, mut cur)
+        let param_name: str = pkg_read_ident(src, mut cur)
+        if param_name.len() == 0u64 {
+            return .None
+        }
+        pkg_skip_trivia(src, mut cur)
+        if cur >= n || src.byte(cur) != ':' {
+            return .None
+        }
+        cur += 1u64
+        pkg_skip_trivia(src, mut cur)
+        let pty: str = pkg_read_ident(src, mut cur)
+        if pty == "content" {
+            pkg_skip_trivia(src, mut cur)
+            if cur >= n || src.byte(cur) != '.' {
+                return .None
+            }
+            cur += 1u64
+            pkg_skip_trivia(src, mut cur)
+            pty = pkg_read_ident(src, mut cur)
+        }
+        if pty != "ContentPackBuilder" {
+            return .None
+        }
+        pkg_skip_trivia(src, mut cur)
+        if cur < n && src.byte(cur) == ',' {
+            cur += 1u64
+            pkg_skip_trivia(src, mut cur)
+        }
+        if cur >= n || src.byte(cur) != ')' {
+            return .None
+        }
+        cur += 1u64
+        pkg_skip_trivia(src, mut cur)
+        if cur + 1u64 < n && src.byte(cur) == '-' && src.byte(cur + 1u64) == '>' {
+            cur += 2u64
+            pkg_skip_trivia(src, mut cur)
+            if cur >= n || src.byte(cur) != '(' {
+                return .None
+            }
+            cur += 1u64
+            pkg_skip_trivia(src, mut cur)
+            if cur >= n || src.byte(cur) != ')' {
+                return .None
+            }
+            cur += 1u64
+            pkg_skip_trivia(src, mut cur)
+        }
+        if cur >= n || src.byte(cur) != '{' {
+            return .None
+        }
+        return .Some(FuseContentBuilderHit {
+            fn_name: move fname
+            file_ns: file_ns.clone()
+            rank: rank
+            is_registrar: true
+        })
+    }
     if cur >= n || src.byte(cur) != ')' {
         return .None
     }
@@ -3603,6 +3763,7 @@ priv fn fuse_cex_match_pub_fn(
         fn_name: move fname
         file_ns: file_ns.clone()
         rank: rank
+        is_registrar: false
     })
 }
 
@@ -3780,8 +3941,12 @@ priv fn gen_content_exporter_package(builders: Vec<FuseContentBuilderSpec>) -> s
     b.push_str("    caps: [.Fs, .Stdio]\n")
     b.push_str("    deps: [\n")
     let seen: Vec<str> = Vec.new<str>()
+    let has_registrar: bool = false
     let i: u64 = 0u64
     while i < builders.len() {
+        if builders[i].is_registrar {
+            has_registrar = true
+        }
         let nm: str = builders[i].pkg_name
         if nm.len() > 0u64 && !str_vec_contains(seen, nm) {
             seen.push(nm.clone())
@@ -3790,6 +3955,16 @@ priv fn gen_content_exporter_package(builders: Vec<FuseContentBuilderSpec>) -> s
             b.push_str(", caps: [] },\n")
         }
         i += 1u64
+    }
+    if has_registrar {
+        if !str_vec_contains(seen, "content") {
+            seen.push("content")
+            b.push_str("        Dep { name: \"content\", caps: [] },\n")
+        }
+        if !str_vec_contains(seen, "pack") {
+            seen.push("pack")
+            b.push_str("        Dep { name: \"pack\", caps: [] },\n")
+        }
     }
     b.push_str("    ]\n")
     b.push_str("}\n")
@@ -3800,6 +3975,15 @@ priv fn gen_content_exporter_source(
     builders: Vec<FuseContentBuilderSpec>,
     out_files: Vec<str>,
 ) -> str {
+    let has_registrar: bool = false
+    let ri: u64 = 0u64
+    while ri < builders.len() {
+        if builders[ri].is_registrar {
+            has_registrar = true
+            break
+        }
+        ri += 1u64
+    }
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("namespace ")
     b.push_str(FUSE_CONTENT_EXPORTER_PKG)
@@ -3822,18 +4006,57 @@ priv fn gen_content_exporter_source(
     b.push_str("        },\n")
     b.push_str("    }\n")
     b.push_str("}\n\n")
+    if has_registrar {
+        b.push_str("priv fn wrap_registered_mcnt_clot(mod_id: str, move b: content.ContentPackBuilder) -> Vec<u8> {\n")
+        b.push_str("    let mcnt: Vec<u8> = content.ContentPackBuilder.finish(move b)\n")
+        b.push_str("    let total: u32 = 0u32\n")
+        b.push_str("    let t: u64 = 0u64\n")
+        b.push_str("    while t < content.TABLE_COUNT {\n")
+        b.push_str("        total += content.count_of(mcnt.view_of(), t)\n")
+        b.push_str("        t += 1u64\n")
+        b.push_str("    }\n")
+        b.push_str("    let cb: pack.ClotBuilder = pack.ClotBuilder.new()\n")
+        b.push_str("    let _: u32 = cb.add_mod(mod_id, \"0.1.0\", 2u8, 0u64, 0u64)\n")
+        b.push_str("    let topo: [u16; 1] = [0u16]\n")
+        b.push_str("    cb.set_topo_order(topo)\n")
+        b.push_str("    if total > 0u32 {\n")
+        b.push_str("        cb.set_section_bytes(pack.SECT_CONTENT_DEFS, total, mcnt.view_of())\n")
+        b.push_str("    }\n")
+        b.push_str("    pack.ClotBuilder.finish(move cb)\n")
+        b.push_str("}\n\n")
+    }
     b.push_str("/// Writes each detected canonical mod content .clot image into the working directory.\n")
     b.push_str("pub fn main() -> u8 {\n")
     b.push_str("    provide { std.sys.SystemFs, std.sys.SystemStdio } {\n")
     let i: u64 = 0u64
     while i < builders.len() && i < out_files.len() {
-        b.push_str("        if !write_clot(")
-        json_push_str(mut b, out_files[i])
-        b.push_str(", ")
-        b.push_str(builders[i].file_ns)
-        b.push_str(".")
-        b.push_str(builders[i].fn_name)
-        b.push_str("()) {\n")
+        if builders[i].is_registrar {
+            b.push_str("        let reg_b_")
+            b.push_u64(i)
+            b.push_str(": content.ContentPackBuilder = content.ContentPackBuilder.new()\n")
+            b.push_str("        ")
+            b.push_str(builders[i].file_ns)
+            b.push_str(".")
+            b.push_str(builders[i].fn_name)
+            b.push_str("(mut reg_b_")
+            b.push_u64(i)
+            b.push_str(")\n")
+            b.push_str("        if !write_clot(")
+            json_push_str(mut b, out_files[i])
+            b.push_str(", wrap_registered_mcnt_clot(")
+            json_push_str(mut b, builders[i].mod_id)
+            b.push_str(", move reg_b_")
+            b.push_u64(i)
+            b.push_str(")) {\n")
+        } else {
+            b.push_str("        if !write_clot(")
+            json_push_str(mut b, out_files[i])
+            b.push_str(", ")
+            b.push_str(builders[i].file_ns)
+            b.push_str(".")
+            b.push_str(builders[i].fn_name)
+            b.push_str("()) {\n")
+        }
         b.push_str("            return ")
         let code: u64 = if i + 1u64 < 255u64 { i + 1u64 } else { 255u64 }
         b.push_u64(code)
@@ -3901,6 +4124,7 @@ priv fn emit_and_build_fused_bmod(
                             pkg_name: move pname
                             file_ns: move hit.file_ns
                             fn_name: move hit.fn_name
+                            is_registrar: hit.is_registrar
                         })
                     }
                 }
@@ -4365,6 +4589,8 @@ priv fn assemble_compiled_clot_with_outputs(
         li += 1u64
     }
     let lock_text_v2: str = manifest.encode_lockfile_v2(locked_entries)
+    let mcnt_count: u64 = inspect_clot_metrics(image.view_of()).mcnt
+    let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, true)
 
     .Ok(FuseRunResult {
         summary: FusedPackSummary {
@@ -4392,6 +4618,7 @@ priv fn assemble_compiled_clot_with_outputs(
         upstream_skipped: move fin.upstream_skipped
         upstream_unmatched_jars: move fin.upstream_unmatched_jars
         auto_exported_mcnt_mods: Vec.new<str>()
+        warnings: move warnings
     })
 }
 
@@ -4702,7 +4929,7 @@ priv fn format_fuse_json(
         unmatched_jars: Vec.new<str>()
         auto_exported_mcnt_mods: Vec.new<str>()
     }
-    format_fuse_json_with_upstream(out_clot, lock_path, dispatch_path, res, c_tag_count, c_tags_only, total_us, total_ms, empty_up)
+    format_fuse_json_with_upstream(out_clot, lock_path, dispatch_path, res, c_tag_count, c_tags_only, total_us, total_ms, empty_up, Vec.new<str>())
 }
 
 priv fn format_fuse_json_with_upstream(
@@ -4715,6 +4942,7 @@ priv fn format_fuse_json_with_upstream(
     total_us: f64,
     total_ms: f64,
     upstream: FuseUpstreamSummary,
+    warnings: Vec<str>,
 ) -> str {
     let jb: std.bytes.Bytes = std.bytes.Bytes.new()
     jb.push_str("{\"ok\":true,\"out\":")
@@ -4775,6 +5003,8 @@ priv fn format_fuse_json_with_upstream(
     fuse_json_push_str_array(mut jb, upstream.auto_exported_mcnt_mods)
     jb.push_str(",\"vessel_patches_embedded\":")
     jb.push_str(if fuse_image_has_vessel_patches(res.image.view_of()) { "true" } else { "false" })
+    jb.push_str(",\"warnings\":")
+    fuse_json_push_str_array(mut jb, warnings)
     jb.push_str(",\"total_ms\":")
     json_push_f64(mut jb, total_ms, 3u8)
     jb.push_str("}")
@@ -5037,6 +5267,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     }
     let res: FusedPackSummary = move run.summary
     let c_tag_count: u64 = run.c_tag_count
+    let warnings: Vec<str> = move run.warnings
     let upstream_summary: FuseUpstreamSummary = FuseUpstreamSummary {
         merged_clot_count: run.merged_clot_count
         imported: move run.upstream_imported
@@ -5071,7 +5302,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     caps_hex.push_hex_u64(res.union_caps, 16u64)
 
     if as_json {
-        out_line(format_fuse_json_with_upstream(out_clot, lock_path, dispatch_path, res, c_tag_count, c_tags_only, total_us, total_ms, upstream_summary))
+        out_line(format_fuse_json_with_upstream(out_clot, lock_path, dispatch_path, res, c_tag_count, c_tags_only, total_us, total_ms, upstream_summary, warnings))
     } else {
         let short_b3: str = if res.blake3_hex.len() >= 16u64 { res.blake3_hex[0u64..16u64].clone() } else { res.blake3_hex.clone() }
         let metrics: ClotSectionMetrics = inspect_clot_metrics(res.image.view_of())
@@ -5124,6 +5355,11 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             if dispatch_path.len() > 0u64 {
                 out_line("  dispatch: ${dispatch_path}")
             }
+        }
+        let wi: u64 = 0u64
+        while wi < warnings.len() {
+            err_line("warning: ${warnings[wi]}")
+            wi += 1u64
         }
     }
     0u8
@@ -6967,7 +7203,7 @@ test "cli_fuse_release_default_cross_mod_recipes_and_upstream_json" {
                     unmatched_jars: move value.upstream_unmatched_jars
                     auto_exported_mcnt_mods: move value.auto_exported_mcnt_mods
                 }
-                let js: str = format_fuse_json_with_upstream("out.clot", "marrow.lock", "", value.summary, value.c_tag_count, false, 1.0f64, 0.001f64, up)
+                let js: str = format_fuse_json_with_upstream("out.clot", "marrow.lock", "", value.summary, value.c_tag_count, false, 1.0f64, 0.001f64, up, value.warnings)
                 assert_valid_json_str(js)
                 assert js.contains("\"merged_clot_count\":3")
                 assert js.contains("\"upstream_imported\":[")
@@ -6981,6 +7217,130 @@ test "cli_fuse_release_default_cross_mod_recipes_and_upstream_json" {
             },
         }
         assert cmd_fuse(["fuse", "--opt=9", pack_dir.clone(), "-o", pjoin(base, "bad.clot")]) == 2u8
+    }
+}
+
+test "cli_fuse_registrar_discovery_and_missing_mcnt_warning" {
+    // 1. Generic register_content matches at rank 6 with qualified ContentPackBuilder.
+    let src_reg: str = "namespace ember\npub fn register_content(mut pack: content.ContentPackBuilder) {}\n"
+    match fuse_cex_scan_source(src_reg, "ember", "ember") {
+        .Some(h) => assert h.fn_name == "register_content" && h.file_ns == "ember" && h.rank == 6u8 && h.is_registrar,
+        .None => assert false,
+    }
+    // 2. Mod-specific register_foo_content matches at rank 5 with bare ContentPackBuilder and optional -> ().
+    let src_mod_reg: str = "namespace foo\npub fn register_foo_content(mut b: ContentPackBuilder) -> () {}\n"
+    match fuse_cex_scan_source(src_mod_reg, "foo", "foo") {
+        .Some(h) => assert h.fn_name == "register_foo_content" && h.file_ns == "foo" && h.rank == 5u8 && h.is_registrar,
+        .None => assert false,
+    }
+    // 3. Trailing comma and pkg_slug variant.
+    let src_pkg_reg: str = "namespace my_mod\npub fn register_my_mod_content(\n    mut pack: content.ContentPackBuilder,\n) {}\n"
+    match fuse_cex_scan_source(src_pkg_reg, "other", "my_mod") {
+        .Some(h) => assert h.fn_name == "register_my_mod_content" && h.rank == 5u8 && h.is_registrar,
+        .None => assert false,
+    }
+    // 4. Precedence: build_foo_mcnt_clot (rank 1) beats register_foo_content (rank 5) and register_content (rank 6).
+    let src_prio: str = "namespace foo\npub fn register_content(mut pack: content.ContentPackBuilder) {}\npub fn register_foo_content(mut pack: ContentPackBuilder) {}\npub fn build_foo_mcnt_clot() -> Vec<u8> { Vec.new<u8>() }\n"
+    match fuse_cex_scan_source(src_prio, "foo", "foo") {
+        .Some(h) => assert h.fn_name == "build_foo_mcnt_clot" && h.rank == 1u8 && !h.is_registrar,
+        .None => assert false,
+    }
+    // 5. Reject private, non-mut, wrong-arity, wrong-type, generic, non-unit return, and effectful variants.
+    let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad.push_str("namespace foo\n")
+    bad.push_str("priv fn register_content(mut pack: content.ContentPackBuilder) {}\n")
+    bad.push_str("fn register_content(mut pack: content.ContentPackBuilder) {}\n")
+    bad.push_str("pub fn register_content(pack: content.ContentPackBuilder) {}\n")
+    bad.push_str("pub fn register_content() {}\n")
+    bad.push_str("pub fn register_content(mut pack: content.ContentPackBuilder, x: u32) {}\n")
+    bad.push_str("pub fn register_content(mut pack: other.ContentPackBuilder) {}\n")
+    bad.push_str("pub fn register_content(mut pack: u32) {}\n")
+    bad.push_str("pub fn register_content<T>(mut pack: content.ContentPackBuilder) {}\n")
+    bad.push_str("pub fn register_content(mut pack: content.ContentPackBuilder) -> u32 { 0u32 }\n")
+    bad.push_str("pub fn register_content(mut pack: content.ContentPackBuilder) needs { std.sys.Fs } {}\n")
+    bad.push_str("pub fn register_content(mut pack: content.ContentPackBuilder) fails { Err } {}\n")
+    bad.push_str("pub fn register_content(mut pack: content.ContentPackBuilder) -> () needs { std.sys.Fs } {}\n")
+    bad.push_str("pub fn register_other_content(mut pack: content.ContentPackBuilder) {}\n")
+    assert fuse_cex_scan_source(bytes_to_str_lossy(bad), "foo", "foo") is .None
+
+    // 6. Exporter codegen adds content + pack deps and wrap_registered_mcnt_clot helper only for registrars.
+    let reg_specs: Vec<FuseContentBuilderSpec> = [
+        FuseContentBuilderSpec {
+            mod_id: "ember"
+            pkg_name: "ember"
+            file_ns: "ember"
+            fn_name: "register_content"
+            is_registrar: true
+        },
+    ]
+    let rpkg: str = gen_content_exporter_package(reg_specs)
+    assert rpkg.contains("Dep { name: \"ember\", caps: [] }")
+    assert rpkg.contains("Dep { name: \"content\", caps: [] }")
+    assert rpkg.contains("Dep { name: \"pack\", caps: [] }")
+    let rsrc: str = gen_content_exporter_source(reg_specs, ["auto-mcnt-0-ember.clot"])
+    assert rsrc.contains("priv fn wrap_registered_mcnt_clot(")
+    assert rsrc.contains("ember.register_content(mut reg_b_0)")
+    assert rsrc.contains("wrap_registered_mcnt_clot(\"ember\", move reg_b_0)")
+
+    let bld_specs: Vec<FuseContentBuilderSpec> = [
+        FuseContentBuilderSpec {
+            mod_id: "ember"
+            pkg_name: "ember"
+            file_ns: "ember"
+            fn_name: "build_ember_mcnt_clot"
+            is_registrar: false
+        },
+    ]
+    let bpkg: str = gen_content_exporter_package(bld_specs)
+    assert !bpkg.contains("Dep { name: \"content\"")
+    assert !bpkg.contains("Dep { name: \"pack\"")
+    let bsrc: str = gen_content_exporter_source(bld_specs, ["auto-mcnt-0-ember.clot"])
+    assert !bsrc.contains("wrap_registered_mcnt_clot")
+
+    // 7. Blockstate path predicate and missing-MCNT warning detection.
+    assert fuse_is_blockstate_rel("ember/blockstates/pedestal.json")
+    assert !fuse_is_blockstate_rel("blockstates/pedestal.json")
+    assert !fuse_is_blockstate_rel("ember/blockstates/.json")
+    assert !fuse_is_blockstate_rel("ember/blockstates/sub/pedestal.json")
+    assert !fuse_is_blockstate_rel("ember/models/block/pedestal.json")
+    assert !fuse_is_blockstate_rel("ember/blockstates/pedestal.png")
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-mcnt-warn-tmp")
+        fs_remove_tree_quiet(base)
+        let base_cleanup: str = base.clone()
+        defer fs_remove_tree_quiet(base_cleanup)
+
+        let m_dir: str = pjoin(base, "ember")
+        assert fs_mkdir_all(m_dir)
+        assert fs_write_text(
+            pjoin(m_dir, "marrow.blood"),
+            "Mod {\n    id: \"ember\"\n    name: \"Ember\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(m_dir, "package.blood"),
+            "Package {\n    name: \"ember\"\n    caps: []\n    deps: [\n        Dep { name: \"content\", caps: [] },\n    ]\n}\n",
+        )
+        let nc_run: FuseRunResult = fuse_mods_from_dir_opts(m_dir, false, false)
+        assert nc_run.summary.err.len() == 0u64
+        assert nc_run.warnings.len() == 1u64
+        assert nc_run.warnings[0u64].contains("marrow fuse --compile")
+
+        let bs_dir: str = pjoin(base, "bsonly")
+        assert fs_mkdir_all(pjoin(bs_dir, "assets/bsonly/blockstates"))
+        assert fs_write_text(
+            pjoin(bs_dir, "marrow.blood"),
+            "Mod {\n    id: \"bsonly\"\n    name: \"BsOnly\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(bs_dir, "package.blood"),
+            "Package {\n    name: \"bsonly\"\n    caps: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(bs_dir, "assets/bsonly/blockstates/lamp.json"),
+            "{\"variants\":{\"\":{\"model\":\"bsonly:block/lamp\"}}}\n",
+        )
+        assert fuse_mod_expects_mcnt(bs_dir)
     }
 }
 
@@ -7080,6 +7440,7 @@ test "cli_fuse_content_clot_scanner_and_upstream_precedence" {
                 pkg_name: "foo"
                 file_ns: "foo.sub"
                 fn_name: "build_foo_companion_clot"
+                is_registrar: false
             },
         ]
         let epkg: str = gen_content_exporter_package(specs)
@@ -7157,9 +7518,10 @@ test "cli_fuse_content_clot_scanner_and_upstream_precedence" {
                     unmatched_jars: move value.upstream_unmatched_jars
                     auto_exported_mcnt_mods: ["foo"]
                 }
-                let js: str = format_fuse_json_with_upstream("out.clot", "marrow.lock", "", value.summary, value.c_tag_count, false, 1.0f64, 0.001f64, up)
+                let js: str = format_fuse_json_with_upstream("out.clot", "marrow.lock", "", value.summary, value.c_tag_count, false, 1.0f64, 0.001f64, up, value.warnings)
                 assert_valid_json_str(js)
                 assert js.contains("\"auto_exported_mcnt_mods\":[\"foo\"]")
+                assert js.contains("\"warnings\":[]")
                 assert js.contains("\"mcnt\":2")
             },
             .Err { error } => {

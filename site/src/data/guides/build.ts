@@ -81,11 +81,34 @@ pub fn pedestal_def() -> content.BlockDef {
 pub fn register_content(mut pack: content.ContentPackBuilder) {
     content.ContentPackBuilder.add_block(mut pack, "ember", "pedestal", pedestal_def())
 }`,
-        disclosureLabel: "Show model, blockstate, lang JSON & manifest",
+        disclosureLabel: "Show manifest, package.blood, model, blockstate & lang JSON",
         disclosureCode: {
           lang: "text",
-          label: "assets/ember/ JSON files",
-          code: `// assets/ember/models/block/pedestal.json
+          label: "ember/marrow.blood, package.blood & assets/ember/ JSON files",
+          code: `// ember/marrow.blood
+Mod {
+    id: "ember"
+    name: "Ember"
+    version: "0.1.0"
+    side: .Both
+    mc: ["1.21.1", "26.1.2"]
+    caps: [.Assets]
+    hooks: []
+    deps: []
+}
+
+// ember/package.blood
+Package {
+    name: "ember"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "marrow", caps: [] },
+        Dep { name: "content", caps: [] },
+    ]
+}
+
+// assets/ember/models/block/pedestal.json
 {
   "parent": "minecraft:block/cube_all",
   "textures": {
@@ -109,7 +132,7 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
       { type: "h2", id: "bundle", text: "3. Bundle into pack.clot" },
       {
         type: "p",
-        text: "Run your tests, then fuse and compile `ember` (or a parent `mods/` folder) into `pack.clot` (for out-of-tree mods, run `marrow sdk install` once or pass `--sdk <dir>` / `MARROW_SDK`). `marrow fuse --compile` defaults to `--release`, auto-harvests `MCNT` into slot 10, supports `--assets-from` and `--merge-clot`, packs `assets/` into slot 4 (`SECT_ASSET_VFS`), embeds `MMAP` and `BWIN`/`BMAC`/`BLNX` (`BMOD` alias) in slot 5, embeds `MCPT` in slot 6, and writes `marrow.lock` v2 with `blake3_hex`. Slot 10 (`SECT_CONTENT_DEFS`, `MCNT`) supports 16 fixed-stride tables plus trailing `MSH2` multi-box voxel shapes (outline, collision, raycast channels) and the `MBSP` `TBL_STATE_PROP` index pool via `content.ContentPackBuilder`.",
+        text: "Run your tests, then fuse and compile `ember` (or a parent `mods/` folder) into `pack.clot` (for out-of-tree mods, run `marrow sdk install` once or pass `--sdk <dir>` / `MARROW_SDK`). `marrow fuse --compile` defaults to `--release`, auto-harvests `MCNT` into slot 10, supports `--assets-from` and `--merge-clot`, packs `assets/` into slot 4 (`SECT_ASSET_VFS`), embeds `MMAP` and `BWIN`/`BMAC`/`BLNX` (`BMOD` alias) in slot 5, embeds `MCPT` in slot 6, and writes `marrow.lock` v2 with `blake3_hex`. For `MCNT` definitions, define a top-level `pub fn register_content(mut pack: content.ContentPackBuilder)` or `pub fn register_<mod>_content(mut pack: content.ContentPackBuilder)` (no `pack` dependency needed in `package.blood`). For custom multi-section `.clot` output, `marrow fuse --compile` prefers `pub fn build_<mod>_mcnt_clot() -> Vec<u8>`, `build_<mod>_companion_clot`, `build_content_clot`, or `build_mod_clot` in that order. Slot 10 (`SECT_CONTENT_DEFS`, `MCNT`) supports 16 fixed-stride tables plus trailing `MSH2` multi-box voxel shapes (outline, collision, raycast channels) and the `MBSP` `TBL_STATE_PROP` index pool via `content.ContentPackBuilder`.",
       },
       {
         type: "code",
@@ -253,6 +276,11 @@ pub fn spawn_slash(
     def.blend = particle.BlendKind.Additive
     def.emissive = 1u8
     particle.emit_burst(mut pool, def, x, y, z, 36u32, mut rng)
+}
+
+/// Registers \`ember:blade\` into a fused content table.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    content.ContentPackBuilder.add_item(mut pack, "ember", "blade", ember_blade_def())
 }`,
         disclosureLabel: "Show handheld JSON, manifest, package.blood & unit test",
         disclosureCode: {
@@ -266,7 +294,7 @@ Mod {
     side: .Both
     mc: ["1.21.1", "26.1.2"]
     caps: [.Assets, .Render]
-    hooks: [.Init, .ClientTick]
+    hooks: []
     deps: []
 }
 
