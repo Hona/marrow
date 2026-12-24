@@ -309,6 +309,12 @@ public final class HostCoreRuntime {
     /** Native config key carrying {@code "<addr>:<len>"} of the retained {@code MRB1} v1 client recipe book region. */
     public static final String CFG_CLIENT_RECIPES_REGION = "marrow.client_recipes_region";
 
+    /** Native config key carrying {@code "<addr>:<len>"} of the retained static {@code MRG1} v1 registry ID region. */
+    public static final String CFG_REGISTRY_IDS_STATIC_REGION = "marrow.registry_ids_static_region";
+
+    /** Native config key carrying {@code "<addr>:<len>"} of the retained dynamic {@code MRG1} v1 registry ID region. */
+    public static final String CFG_REGISTRY_IDS_DYNAMIC_REGION = "marrow.registry_ids_dynamic_region";
+
     /** Native config key carrying lowercase hex of the host-exported vanilla {@code VCAT} v1 registry catalog. */
     public static final String CFG_VANILLA_CATALOG_VCAT_HEX = "ui.vanilla_catalog_vcat_hex";
 
@@ -812,6 +818,8 @@ public final class HostCoreRuntime {
     private final RetainedRegion blockFactsRegion = new RetainedRegion(CFG_BLOCK_FACTS_REGION, "BLOCK_FACTS");
     private final RetainedRegion toolTableRegion = new RetainedRegion(CFG_TOOL_TABLE_REGION, "TOOL_TABLE");
     private final RetainedRegion clientRecipesRegion = new RetainedRegion(CFG_CLIENT_RECIPES_REGION, "CLIENT_RECIPES");
+    private final RetainedRegion registryIdsStaticRegion = new RetainedRegion(CFG_REGISTRY_IDS_STATIC_REGION, "REGISTRY_IDS_STATIC");
+    private final RetainedRegion registryIdsDynamicRegion = new RetainedRegion(CFG_REGISTRY_IDS_DYNAMIC_REGION, "REGISTRY_IDS_DYNAMIC");
     private final ComponentInternBridge.DeltaSink componentDeltaSink =
         new ComponentInternBridge.DeltaSink() {
             @Override
@@ -4314,6 +4322,7 @@ public final class HostCoreRuntime {
         audioCmd.clear();
         clearHudMirror();
         clearClientRecipesRegion();
+        clearRegistryIdsDynamicRegion();
         clearBlockChangeMirror();
         emittedRedstone.clear();
         if (this.batchMetaPoisonCarryOver) {
@@ -4400,6 +4409,8 @@ public final class HostCoreRuntime {
         blockFactsRegion.clearOnShutdown();
         toolTableRegion.clearOnShutdown();
         clientRecipesRegion.clearOnShutdown();
+        registryIdsStaticRegion.clearOnShutdown();
+        registryIdsDynamicRegion.clearOnShutdown();
         clearShaderBlockStatesRegionOnShutdown();
         clearShaderMsfuRegionOnShutdown();
         synchronized (chunkIngestConsumerLock) {
@@ -9359,6 +9370,61 @@ public final class HostCoreRuntime {
     /** Returns {@code true} while a client recipe book ({@code MRB1}) region is currently retained. */
     public boolean hasClientRecipesRegion() {
         return clientRecipesRegion.current() != null;
+    }
+
+    /**
+     * Copies a validated {@code MRG1} v1 static built-in registry ID snapshot into a retained
+     * off-heap region and publishes {@code "<addr>:<len>"} under
+     * {@value #CFG_REGISTRY_IDS_STATIC_REGION} on both client and dedicated-server runtimes.
+     */
+    public boolean publishRegistryIdsStaticRegion(byte[] mrg1Bytes) {
+        if (shutdownDone || !RegistryIdsCodec.hasValidHeader(mrg1Bytes, RegistryIdsCodec.MRG1_MAX_BYTES)) {
+            return false;
+        }
+        return registryIdsStaticRegion.publish(
+            mrg1Bytes, RegistryIdsCodec.MRG1_HEADER_BYTES, RegistryIdsCodec.MRG1_MAX_BYTES
+        );
+    }
+
+    /**
+     * Copies a validated {@code MRG1} v1 dynamic world registry ID snapshot into a retained
+     * off-heap region and publishes {@code "<addr>:<len>"} under
+     * {@value #CFG_REGISTRY_IDS_DYNAMIC_REGION} on both client and dedicated-server runtimes.
+     */
+    public boolean publishRegistryIdsDynamicRegion(byte[] mrg1Bytes) {
+        if (shutdownDone || !RegistryIdsCodec.hasValidHeader(mrg1Bytes, RegistryIdsCodec.MRG1_MAX_DYNAMIC_BYTES)) {
+            return false;
+        }
+        return registryIdsDynamicRegion.publish(
+            mrg1Bytes, RegistryIdsCodec.MRG1_HEADER_BYTES, RegistryIdsCodec.MRG1_MAX_DYNAMIC_BYTES
+        );
+    }
+
+    /**
+     * Clears and retires any published {@code MRG1} v1 dynamic world registry ID region, notifying
+     * the native runtime with an empty {@value #CFG_REGISTRY_IDS_DYNAMIC_REGION} descriptor when
+     * bound. Leaves the static built-in registry ID region intact.
+     */
+    public void clearRegistryIdsDynamicRegion() {
+        registryIdsDynamicRegion.clearOnShutdown();
+    }
+
+    /** Returns {@code true} while a static built-in registry ID ({@code MRG1}) region is retained. */
+    public boolean hasRegistryIdsStaticRegion() {
+        return registryIdsStaticRegion.current() != null;
+    }
+
+    /** Returns {@code true} while a dynamic world registry ID ({@code MRG1}) region is retained. */
+    public boolean hasRegistryIdsDynamicRegion() {
+        return registryIdsDynamicRegion.current() != null;
+    }
+
+    OffHeapRegion registryIdsStaticRegionForTest() {
+        return registryIdsStaticRegion.current();
+    }
+
+    OffHeapRegion registryIdsDynamicRegionForTest() {
+        return registryIdsDynamicRegion.current();
     }
 
     OffHeapRegion clientRecipesRegionForTest() {

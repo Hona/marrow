@@ -1,0 +1,257 @@
+namespace runtime
+
+// Off-heap registry identifier snapshots (`MRG1` v1, Java -> Blood) backing
+// `Data.registry_ids` on client, integrated server, and dedicated server.
+// Published via retained off-heap region config keys:
+//   - `marrow.registry_ids_static_region`  (built-in registries, exported once after freeze)
+//   - `marrow.registry_ids_dynamic_region` (world `RegistryAccess`, cleared on disconnect/stop)
+// Using retained sideband regions keeps `ABI_SCHEMA_HASH` unchanged.
+//
+// Little-endian flat layout:
+//   Header (16 B):
+//     0..4   magic: u32 = 0x3147_524D ("MRG1")
+//     4..8   version: u32 = 1
+//     8..12  registry_count: u32 (0..=MRG1_MAX_REGISTRIES)
+//     12..16 reserved: u32 = 0
+//   Directory (registry_count * 16 B, strictly ascending by unsigned `registry_hash`):
+//     0..8   registry_hash: u64 (`xxh64("ns:path", 0)`)
+//     8..12  data_off: u32 (byte offset relative to start of payload section; contiguous)
+//     12..16 data_len: u32 (byte length of UTF-8 `"ns:path\n"` listing; 0 allowed when empty)
+//   Payload (remaining bytes, exact sum of `data_len`):
+//     Contiguous valid UTF-8 `"ns:path\n"` lines with no NUL, CR, or empty lines.
+
+/// Four-byte little-endian magic `"MRG1"` (`0x3147524D`) for registry ID snapshots.
+pub const MRG1_MAGIC: u32 = 0x3147_524Du32
+/// Current `MRG1` snapshot format version.
+pub const MRG1_VERSION: u32 = 1u32
+/// Fixed byte size of the `MRG1` v1 header (`16` bytes).
+pub const MRG1_HEADER_BYTES: u64 = 16u64
+/// Fixed byte size of one `MRG1` v1 directory entry (`16` bytes).
+pub const MRG1_ENTRY_BYTES: u64 = 16u64
+/// Maximum number of registries accepted in one `MRG1` v1 snapshot.
+pub const MRG1_MAX_REGISTRIES: u64 = 64u64
+/// Maximum total byte size accepted for a static `MRG1` v1 snapshot (`16 MiB`).
+pub const MRG1_MAX_BYTES: u64 = 16_777_216u64
+/// Maximum total byte size accepted for a dynamic world `MRG1` v1 snapshot (`4 MiB`).
+pub const MRG1_MAX_DYNAMIC_BYTES: u64 = 4_194_304u64
+
+/// One validated `MRG1` v1 registry ID snapshot (static or dynamic).
+pub struct RegistryIdsSnapshot {
+    /// Number of validated registries in `raw` (sorted strictly ascending by unsigned hash).
+    pub count: u64
+    /// Non-zero monotonic generation stamp while populated (`0` when empty).
+    pub stamp: u64
+    /// Validated `MRG1` v1 byte buffer (empty when cleared or never populated).
+    pub raw: Vec<u8>
+}
+
+/// Static and dynamic mirrored registry ID snapshots stored on `HostBridge`.
+pub struct RegistryIdsState {
+    /// Next non-zero monotonic generation stamp shared across static and dynamic updates.
+    pub next_stamp: u64
+    /// Built-in registries published once after freeze (survives disconnect and server stop).
+    pub static_snap: RegistryIdsSnapshot
+    /// Active world dynamic registries (cleared on disconnect, server stop, and world clear).
+    pub dynamic_snap: RegistryIdsSnapshot
+}
+
+priv fn rt_registry_ids_snapshot_empty() -> RegistryIdsSnapshot {
+    RegistryIdsSnapshot {
+        count: 0u64,
+        stamp: 0u64,
+        raw: Vec.new<u8>(),
+    }
+}
+
+/// Returns an empty `RegistryIdsState` with `next_stamp = 1`.
+pub fn rt_registry_ids_state_new() -> RegistryIdsState {
+    RegistryIdsState {
+        next_stamp: 1u64,
+        static_snap: rt_registry_ids_snapshot_empty(),
+        dynamic_snap: rt_registry_ids_snapshot_empty(),
+    }
+}
+
+/// Clears the mirrored static built-in registry ID snapshot on `b`.
+pub fn rt_registry_ids_clear_static(mut b: HostBridge) {
+    if b.registry_ids.static_snap.count > 0u64 || b.registry_ids.static_snap.raw.len() > 0u64 {
+        b.registry_ids.static_snap = rt_registry_ids_snapshot_empty()
+    }
+}
+
+/// Clears the mirrored dynamic world registry ID snapshot on `b`, leaving static registries intact.
+pub fn rt_registry_ids_clear_dynamic(mut b: HostBridge) {
+    if b.registry_ids.dynamic_snap.count > 0u64 || b.registry_ids.dynamic_snap.raw.len() > 0u64 {
+        b.registry_ids.dynamic_snap = rt_registry_ids_snapshot_empty()
+    }
+}
+
+/// Releases both static and dynamic registry ID snapshots and resets stamps on runtime shutdown.
+pub fn rt_registry_ids_reset_shutdown(mut b: HostBridge) {
+    b.registry_ids = rt_registry_ids_state_new()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_registry_ids_lines_valid(slice: [u8]) -> bool {
+    let n: u64 = slice.len()
+    if n == 0u64 {
+        return true
+    }
+    if slice[n - 1u64] != '\n' {
+        return false
+    }
+    let line_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = slice[i]
+        if ch == 0u8 || ch == '\r' {
+            return false
+        }
+        if ch == '\n' {
+            if line_len == 0u64 {
+                return false
+            }
+            line_len = 0u64
+        } else {
+            line_len += 1u64
+        }
+        i += 1u64
+    }
+    try {
+        std.bytes.validate_utf8(slice)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+}
+
+/// Validates an `MRG1` v1 snapshot buffer against `max_bytes` without allocating.
+/// Returns `.Some(registry_count)` when valid, or `.None` otherwise.
+@budget(max_heap_allocs: 0)
+pub fn rt_registry_ids_validate_mrg1(raw: [u8], max_bytes: u64) -> Option<u64> {
+    if max_bytes > MRG1_MAX_BYTES || raw.len() < MRG1_HEADER_BYTES || raw.len() > max_bytes {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != MRG1_MAGIC {
+        return .None
+    }
+    if wire.get_u32_le(raw, 4u64) != MRG1_VERSION {
+        return .None
+    }
+    if wire.get_u32_le(raw, 12u64) != 0u32 {
+        return .None
+    }
+    let count: u64 = wire.get_u32_le(raw, 8u64).to_u64()
+    if count > MRG1_MAX_REGISTRIES {
+        return .None
+    }
+    let dir_end: u64 = MRG1_HEADER_BYTES + count * MRG1_ENTRY_BYTES
+    if dir_end > raw.len() {
+        return .None
+    }
+    let payload_len: u64 = raw.len() - dir_end
+    let prev_hash: u64 = 0u64
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = MRG1_HEADER_BYTES + i * MRG1_ENTRY_BYTES
+        let h: u64 = wire.get_u64_le(raw, off)
+        if i > 0u64 && h <= prev_hash {
+            return .None
+        }
+        prev_hash = h
+        let data_off: u64 = wire.get_u32_le(raw, off + 8u64).to_u64()
+        let data_len: u64 = wire.get_u32_le(raw, off + 12u64).to_u64()
+        if data_off != cursor || data_len > payload_len - cursor {
+            return .None
+        }
+        if data_len > 0u64 {
+            let start: u64 = dir_end + data_off
+            if !rt_registry_ids_lines_valid(raw[start..(start + data_len)]) {
+                return .None
+            }
+        }
+        cursor += data_len
+        i += 1u64
+    }
+    if cursor != payload_len {
+        return .None
+    }
+    .Some(count)
+}
+
+priv fn rt_registry_ids_alloc_stamp(mut st: RegistryIdsState) -> u64 {
+    let stamp: u64 = if st.next_stamp == 0u64 { 1u64 } else { st.next_stamp }
+    st.next_stamp = if stamp == std.u64.MAX { 1u64 } else { stamp + 1u64 }
+    stamp
+}
+
+/// Validates and installs an `MRG1` v1 snapshot into `st` (`dynamic_snap` when `is_dynamic` is
+/// `true`, otherwise `static_snap`), assigning a fresh non-zero generation stamp.
+/// Leaves `st` untouched and returns `false` when `raw` fails validation.
+pub fn rt_registry_ids_apply_mrg1(mut st: RegistryIdsState, is_dynamic: bool, move raw: Vec<u8>) -> bool {
+    let cap: u64 = if is_dynamic { MRG1_MAX_DYNAMIC_BYTES } else { MRG1_MAX_BYTES }
+    let .Some(count) = rt_registry_ids_validate_mrg1(raw.view_of(), cap) else {
+        return false
+    }
+    if count == 0u64 {
+        if is_dynamic {
+            st.dynamic_snap = rt_registry_ids_snapshot_empty()
+        } else {
+            st.static_snap = rt_registry_ids_snapshot_empty()
+        }
+        return true
+    }
+    let stamp: u64 = rt_registry_ids_alloc_stamp(mut st)
+    let snap: RegistryIdsSnapshot = RegistryIdsSnapshot {
+        count,
+        stamp,
+        raw: move raw,
+    }
+    if is_dynamic {
+        st.dynamic_snap = move snap
+    } else {
+        st.static_snap = move snap
+    }
+    true
+}
+
+/// Binary-searches `snap` for `registry_hash` without allocating.
+/// Returns `.Some((abs_off, byte_len))` inside `snap.raw`, or `.None` when absent.
+@budget(max_heap_allocs: 0)
+pub fn rt_registry_ids_find(snap: RegistryIdsSnapshot, registry_hash: u64) -> Option<(u64, u64)> {
+    let raw: [u8] = snap.raw.view_of()
+    let lo: u64 = 0u64
+    let hi: u64 = snap.count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let off: u64 = MRG1_HEADER_BYTES + mid * MRG1_ENTRY_BYTES
+        let cur: u64 = wire.get_u64_le(raw, off)
+        if cur == registry_hash {
+            let dir_end: u64 = MRG1_HEADER_BYTES + snap.count * MRG1_ENTRY_BYTES
+            let data_off: u64 = wire.get_u32_le(raw, off + 8u64).to_u64()
+            let data_len: u64 = wire.get_u32_le(raw, off + 12u64).to_u64()
+            return .Some((dir_end + data_off, data_len))
+        }
+        if cur < registry_hash {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Looks up `registry_hash` across `st` without allocating, checking `static_snap` before
+/// `dynamic_snap` so a dynamic world snapshot can never shadow a built-in registry.
+/// Returns `.Some((is_dynamic, stamp, abs_off, total_len))`, or `.None` when absent.
+@budget(max_heap_allocs: 0)
+pub fn rt_registry_ids_lookup(st: RegistryIdsState, registry_hash: u64) -> Option<(bool, u64, u64, u64)> {
+    if rt_registry_ids_find(st.static_snap, registry_hash) is .Some((off, len)) {
+        return .Some((false, st.static_snap.stamp, off, len))
+    }
+    if rt_registry_ids_find(st.dynamic_snap, registry_hash) is .Some((off, len)) {
+        return .Some((true, st.dynamic_snap.stamp, off, len))
+    }
+    .None
+}

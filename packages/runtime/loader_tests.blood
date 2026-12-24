@@ -664,7 +664,12 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 216u32
+        assert total_ops == 217u32
+
+        // Contiguous Data opcodes through OP_DATA_REGISTRY_IDS (0x0A06) and bounds check at 0x0A07.
+        let data_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_DATA)
+        assert required_cap_for_op(abi_vtable.SVC_DATA, marrow.OP_DATA_REGISTRY_IDS) == data_bit
+        assert required_cap_for_op(abi_vtable.SVC_DATA, 0x0A07u32) == 0u64
 
         // Contiguous InputWrite opcodes through OP_INPUT_WRITE_LEAVE_BED (0x0B05) and bounds check at 0x0B06.
         let iw_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_INPUT_WRITE)
@@ -13700,6 +13705,243 @@ test "issue_286_client_recipes_mrb1_and_vtable" {
         let br: HostBridge = rt_slot_take<HostBridge>(bh)
         rt_recipes_reset_shutdown(mut br)
         assert br.recipes.revision == 0u64 && br.recipes.recipe_count == 0u64 && br.recipes.raw.len() == 0u64
+        rt_slot_put<HostBridge>(bh, move br)
+        assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+    }
+}
+
+priv fn lt_build_mrg1_two(h0: u64, p0: [u8], h1: u64, p1: [u8]) -> Vec<u8> {
+    let swap: bool = h1 < h0
+    let ha: u64 = if swap { h1 } else { h0 }
+    let pa: [u8] = if swap { p1 } else { p0 }
+    let hb: u64 = if swap { h0 } else { h1 }
+    let pb: [u8] = if swap { p0 } else { p1 }
+    let dir_end: u64 = MRG1_HEADER_BYTES + 2u64 * MRG1_ENTRY_BYTES
+    let total: u64 = dir_end + pa.len() + pb.len()
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let v: [u8] = buf.view_of_mut()
+    wire.put_u32_le(mut v, 0u64, MRG1_MAGIC)
+    wire.put_u32_le(mut v, 4u64, MRG1_VERSION)
+    wire.put_u32_le(mut v, 8u64, 2u32)
+    wire.put_u32_le(mut v, 12u64, 0u32)
+    wire.put_u64_le(mut v, 16u64, ha)
+    wire.put_u32_le(mut v, 24u64, 0u32)
+    wire.put_u32_le(mut v, 28u64, pa.len().to_u32())
+    wire.put_u64_le(mut v, 32u64, hb)
+    wire.put_u32_le(mut v, 40u64, pa.len().to_u32())
+    wire.put_u32_le(mut v, 44u64, pb.len().to_u32())
+    let i: u64 = 0u64
+    while i < pa.len() {
+        v[dir_end + i] = pa[i]
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < pb.len() {
+        v[dir_end + pa.len() + j] = pb[j]
+        j += 1u64
+    }
+    buf
+}
+
+test "issue_306_registry_ids_mrg1_and_vtable" {
+    let h_item: u64 = std.hash.xxh64("minecraft:item", 0u64)
+    let h_empty: u64 = std.hash.xxh64("minecraft:potion", 0u64)
+    let h_ench: u64 = std.hash.xxh64("minecraft:enchantment", 0u64)
+    let h_biome: u64 = std.hash.xxh64("minecraft:worldgen/biome", 0u64)
+    let h_unknown: u64 = std.hash.xxh64("minecraft:does_not_exist", 0u64)
+
+    // Build a > 64 KiB item listing (4000 entries, ~100 KiB) to exercise multi-chunk vtable transfer.
+    let big_items_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < 4000u64 {
+        big_items_b.push_str("minecraft:synthetic_item_")
+        big_items_b.push_u64(k)
+        big_items_b.push_byte('\n')
+        k += 1u64
+    }
+    let big_items: Vec<u8> = std.bytes.Bytes.into_vec(move big_items_b)
+    assert big_items.len() > 65_536u64
+
+    let empty_slice: [u8; 0] = []
+    let static_mrg1: Vec<u8> = lt_build_mrg1_two(h_item, big_items.view_of(), h_empty, empty_slice)
+    let small_mrg1: Vec<u8> = lt_build_mrg1_two(10u64, "minecraft:air\n", 20u64, "minecraft:stone\n")
+
+    // 1. Zero-alloc MRG1 validation accepts good snapshots and rejects malformed ones.
+    assert rt_registry_ids_validate_mrg1(static_mrg1.view_of(), MRG1_MAX_BYTES) == .Some(2u64)
+    assert rt_registry_ids_validate_mrg1(small_mrg1.view_of(), MRG1_MAX_DYNAMIC_BYTES) == .Some(2u64)
+    assert rt_registry_ids_validate_mrg1(small_mrg1.view_of(), small_mrg1.len() - 1u64) is .None
+
+    let bad_magic: Vec<u8> = small_mrg1.clone()
+    bad_magic[0u64] = 0u8
+    assert rt_registry_ids_validate_mrg1(bad_magic.view_of(), MRG1_MAX_BYTES) is .None
+
+    let bad_ver: Vec<u8> = small_mrg1.clone()
+    wire.put_u32_le(mut bad_ver.view_of_mut(), 4u64, 2u32)
+    assert rt_registry_ids_validate_mrg1(bad_ver.view_of(), MRG1_MAX_BYTES) is .None
+
+    let bad_rsv: Vec<u8> = small_mrg1.clone()
+    wire.put_u32_le(mut bad_rsv.view_of_mut(), 12u64, 1u32)
+    assert rt_registry_ids_validate_mrg1(bad_rsv.view_of(), MRG1_MAX_BYTES) is .None
+
+    let bad_dup: Vec<u8> = small_mrg1.clone()
+    wire.put_u64_le(mut bad_dup.view_of_mut(), 32u64, 10u64)
+    assert rt_registry_ids_validate_mrg1(bad_dup.view_of(), MRG1_MAX_BYTES) is .None
+
+    let bad_gap: Vec<u8> = small_mrg1.clone()
+    wire.put_u32_le(mut bad_gap.view_of_mut(), 28u64, 13u32)
+    assert rt_registry_ids_validate_mrg1(bad_gap.view_of(), MRG1_MAX_BYTES) is .None
+
+    let bad_trail: Vec<u8> = small_mrg1.clone()
+    bad_trail.push('\n')
+    assert rt_registry_ids_validate_mrg1(bad_trail.view_of(), MRG1_MAX_BYTES) is .None
+
+    let bad_nolf: Vec<u8> = small_mrg1.clone()
+    bad_nolf[bad_nolf.len() - 1u64] = 'x'
+    assert rt_registry_ids_validate_mrg1(bad_nolf.view_of(), MRG1_MAX_BYTES) is .None
+
+    let bad_empty_line: Vec<u8> = lt_build_mrg1_two(10u64, "a:b\n\n", 20u64, "c:d\n")
+    assert rt_registry_ids_validate_mrg1(bad_empty_line.view_of(), MRG1_MAX_BYTES) is .None
+
+    let bad_cr: Vec<u8> = lt_build_mrg1_two(10u64, "a:b\r\n", 20u64, "c:d\n")
+    assert rt_registry_ids_validate_mrg1(bad_cr.view_of(), MRG1_MAX_BYTES) is .None
+
+    let bad_nul: Vec<u8> = small_mrg1.clone()
+    bad_nul[48u64] = 0u8
+    assert rt_registry_ids_validate_mrg1(bad_nul.view_of(), MRG1_MAX_BYTES) is .None
+
+    let bad_utf8: Vec<u8> = small_mrg1.clone()
+    bad_utf8[48u64] = 0xFFu8
+    assert rt_registry_ids_validate_mrg1(bad_utf8.view_of(), MRG1_MAX_BYTES) is .None
+
+    // Dynamic snapshot also attempts to shadow h_item; static must always win.
+    let ench_txt: [u8] = "minecraft:sharpness\nminecraft:mending\n"
+    let dyn_mrg1: Vec<u8> = lt_build_mrg1_two(h_ench, ench_txt, h_item, "evil:shadow\n")
+    let dyn_mrg1_v2: Vec<u8> = lt_build_mrg1_two(h_ench, "minecraft:unbreaking\n", h_biome, "minecraft:plains\n")
+
+    // 2. Off-heap region apply, >64 KiB BmodDataLayer read, Common side (client + server hook + dedicated server).
+    provide { sys.SysC, RtC } {
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_ok: u32 = 10u32
+        let slot_no: u32 = 11u32
+        let caps_ok: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_DATA
+        RtC.mrt_slot_caps_set(slot_ok, caps_ok, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_no, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_ok, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_no, 0u64, 0u32)
+        }
+        let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64,
+            host_ctx: 0u64,
+            mod_slot: slot_ok,
+            granted_caps: caps_ok,
+        }
+
+        let s_addr: u64 = RtC.mrt_alloc_zero(static_mrg1.len())
+        let d_addr: u64 = RtC.mrt_alloc_zero(dyn_mrg1.len())
+        let d2_addr: u64 = RtC.mrt_alloc_zero(dyn_mrg1_v2.len())
+        let bad_addr: u64 = RtC.mrt_alloc_zero(bad_magic.len())
+        assert s_addr != 0u64 && d_addr != 0u64 && d2_addr != 0u64 && bad_addr != 0u64
+        defer {
+            RtC.mrt_free(s_addr)
+            RtC.mrt_free(d_addr)
+            RtC.mrt_free(d2_addr)
+            RtC.mrt_free(bad_addr)
+        }
+        sys.SysC.msys_mem_write(s_addr, static_mrg1.view_of())
+        sys.SysC.msys_mem_write(d_addr, dyn_mrg1.view_of())
+        sys.SysC.msys_mem_write(d2_addr, dyn_mrg1_v2.view_of())
+        sys.SysC.msys_mem_write(bad_addr, bad_magic.view_of())
+
+        // Invalid descriptors and oversized dynamic length rejected.
+        assert !rt_apply_registry_ids_region("bad", false)
+        assert !rt_apply_registry_ids_region("0:${static_mrg1.len()}", false)
+        assert !rt_apply_registry_ids_region("${s_addr}:${MRG1_MAX_DYNAMIC_BYTES + 1u64}", true)
+        assert rt_apply_registry_ids_region("${s_addr}:${static_mrg1.len()}", false)
+        assert !rt_apply_registry_ids_region("${bad_addr}:${bad_magic.len()}", false)
+
+        // Without a world, static works (>64 KiB + empty) while dynamic returns -1.
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Data = marrow.BmodDataLayer(ctx) } {
+                let probe: [u8; 0] = []
+                assert marrow.Data.registry_ids(h_item, mut probe) == big_items.len().to_i64()
+                assert marrow.Data.registry_ids(h_empty, mut probe) == 0i64
+                assert marrow.Data.registry_ids(h_ench, mut probe) == -1i64
+                assert marrow.Data.registry_ids(h_unknown, mut probe) == -1i64
+
+                let got: Vec<u8> = Vec.filled<u8>(big_items.len(), 0u8)
+                assert marrow.Data.registry_ids(h_item, mut got.view_of_mut()) == big_items.len().to_i64()
+                assert std.bytes.eq(got.view_of(), big_items.view_of())
+            }
+        }
+
+        // Publish dynamic (with shadow attempt on h_item); verify static wins and dynamic resolves.
+        assert rt_apply_registry_ids_region("${d_addr}:${dyn_mrg1.len()}", true)
+        let req_ench: [u8; 16] = [0u8; 16]
+        assert marrow.encode_registry_ids_req(mut req_ench, h_ench, 0u32, 0u32)
+        let hdr1: [u8; 20] = [0u8; 20]
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_ok, marrow.OP_DATA_REGISTRY_IDS, req_ench, mut hdr1) == 20i32
+        let stamp1: u64 = wire.get_u64_le(hdr1, 8u64)
+        assert stamp1 != 0u64
+
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Data = marrow.BmodDataLayer(ctx) } {
+                let probe: [u8; 0] = []
+                assert marrow.Data.registry_ids(h_item, mut probe) == big_items.len().to_i64()
+                let ebuf: [u8; 64] = [0u8; 64]
+                assert marrow.Data.registry_ids(h_ench, mut ebuf) == ench_txt.len().to_i64()
+                assert std.bytes.eq(ebuf[0u64..ench_txt.len()], ench_txt)
+            }
+        }
+
+        // Raw arg validation and missing-cap denial.
+        let out4: [u8; 4] = [0u8; 4]
+        let out20: [u8; 20] = [0u8; 20]
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_ok, marrow.OP_DATA_REGISTRY_IDS, [0u8; 8], mut out20) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_ok, marrow.OP_DATA_REGISTRY_IDS, req_ench, mut out4) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_no, marrow.OP_DATA_REGISTRY_IDS, req_ench, mut out20) == abi_vtable.SVC_ERR_DENIED
+
+        // Allowed on server hook AND dedicated server (SdkSide.Common); re-apply bumps stamp monotonically.
+        let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+        bs.is_server_hook = true
+        bs.host_flags = wire.HOST_FLAG_SERVER
+        rt_slot_put<HostBridge>(bh, move bs)
+        assert rt_apply_registry_ids_region("${d2_addr}:${dyn_mrg1_v2.len()}", true)
+        let hdr2: [u8; 20] = [0u8; 20]
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_ok, marrow.OP_DATA_REGISTRY_IDS, req_ench, mut hdr2) == 20i32
+        let stamp2: u64 = wire.get_u64_le(hdr2, 8u64)
+        assert stamp2 > stamp1
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Data = marrow.BmodDataLayer(ctx) } {
+                let bbuf: [u8; 32] = [0u8; 32]
+                let want_b: [u8] = "minecraft:plains\n"
+                assert marrow.Data.registry_ids(h_biome, mut bbuf) == want_b.len().to_i64()
+                assert std.bytes.eq(bbuf[0u64..want_b.len()], want_b)
+            }
+        }
+
+        // Clearing dynamic leaves static intact; shutdown clears both.
+        assert rt_apply_registry_ids_region("", true)
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Data = marrow.BmodDataLayer(ctx) } {
+                let probe: [u8; 0] = []
+                assert marrow.Data.registry_ids(h_ench, mut probe) == -1i64
+                assert marrow.Data.registry_ids(h_biome, mut probe) == -1i64
+                assert marrow.Data.registry_ids(h_item, mut probe) == big_items.len().to_i64()
+            }
+        }
+        let br: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_registry_ids_reset_shutdown(mut br)
+        assert br.registry_ids.next_stamp == 1u64
+        assert br.registry_ids.static_snap.count == 0u64 && br.registry_ids.dynamic_snap.count == 0u64
         rt_slot_put<HostBridge>(bh, move br)
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
     }

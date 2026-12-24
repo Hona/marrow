@@ -85,6 +85,14 @@ pub const CFG_HUD_MIRROR_RING: str = "marrow.hud_mirror_ring"
 /// region descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_CLIENT_RECIPES_REGION: str = "marrow.client_recipes_region"
 
+/// Config key carrying the host-published retained off-heap static built-in registry ID
+/// (`MRG1` v1) region descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_REGISTRY_IDS_STATIC_REGION: str = "marrow.registry_ids_static_region"
+
+/// Config key carrying the host-published retained off-heap dynamic world registry ID
+/// (`MRG1` v1) region descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_REGISTRY_IDS_DYNAMIC_REGION: str = "marrow.registry_ids_dynamic_region"
+
 /// Config key carrying the host-published off-heap mirrored block-change (`MBC1`)
 /// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_BLOCK_CHANGE_RING: str = "marrow.block_change_ring"
@@ -820,6 +828,8 @@ pub struct HostBridge {
     pub hud: HudMirrorState
     /// Mirrored local player `ClientRecipeBook` snapshot (`MRB1` v1) for `Ui.recipes*`.
     pub recipes: ClientRecipesState
+    /// Mirrored static and dynamic registry ID snapshots (`MRG1` v1) for `Data.registry_ids`.
+    pub registry_ids: RegistryIdsState
     /// Cached off-heap `DualSpscRing` address parsed from `CFG_BLOCK_CHANGE_RING` (`0` when unset).
     pub block_change_ring_addr: u64
     /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_BLOCK_CHANGE_RING`.
@@ -1347,6 +1357,7 @@ pub fn HostBridge.new() -> HostBridge {
         hud_mirror_ring_cfg: "",
         hud: rt_hud_state_new(),
         recipes: rt_recipes_state_new(),
+        registry_ids: rt_registry_ids_state_new(),
         block_change_ring_addr: 0u64,
         block_change_ring_len: 0u64,
         block_change_ring_cfg: "",

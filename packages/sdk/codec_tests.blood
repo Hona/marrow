@@ -205,6 +205,11 @@ test "world, save and data requests keep their byte layout" {
         { src, mut out => decode_read_clot_section_req(src) is .Some(v) && encode_read_clot_section_req(mut out, v.0, v.1) },
     )
     check_fixed(
+        "8877665544332211 00000100 ecff0000",
+        { mut out => encode_registry_ids_req(mut out, 0x1122_3344_5566_7788u64, 65_536u32, 65_516u32) },
+        { src, mut out => decode_registry_ids_req(src) is .Some(v) && encode_registry_ids_req(mut out, v.0, v.1, v.2) },
+    )
+    check_fixed(
         "2a00000000000000 0100fecaefbeadde a8fdffff 02 01 00 00",
         { mut out => encode_player_effect_req(mut out, PlayerEffectReq {
                 player_entity_id: 42u64, effect_hash: 0xDEAD_BEEF_CAFE_0001u64, duration_ticks: -600i32,
@@ -509,6 +514,7 @@ test "every operation keeps its number" {
     ])
     check_opcodes(abi_vtable.SVC_DATA, [
         OP_DATA_TAG_HAS, OP_DATA_RECIPE_COUNT, OP_DATA_FIND_DEF_ID, OP_DATA_CANONICAL_HASH, OP_DATA_READ_CLOT_SECTION,
+        OP_DATA_REGISTRY_IDS,
     ])
     check_opcodes(abi_vtable.SVC_INPUT_WRITE, [
         OP_INPUT_WRITE_ACTION_SET_HELD, OP_INPUT_WRITE_ACTION_CLICK, OP_INPUT_WRITE_TURN_VIEW,

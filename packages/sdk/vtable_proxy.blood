@@ -183,6 +183,9 @@ pub const PLAYER_EFFECT_REQ_WIRE_BYTES: u64 = 24u64
 pub const PORT_SYNC_STATE_REQ_WIRE_BYTES: u64 = 48u64
 /// Encoded byte length of a `Data.read_clot_section` request (`8` bytes).
 pub const READ_CLOT_SECTION_REQ_WIRE_BYTES: u64 = 8u64
+/// Encoded byte length of a `Data.registry_ids` request (`16` bytes:
+/// `registry_hash: u64`, `offset: u32`, `max_bytes: u32`).
+pub const REGISTRY_IDS_REQ_WIRE_BYTES: u64 = 16u64
 /// Encoded header byte length of a `Gpu.mesh_upload_v32` request (`20` bytes:
 /// `asset_hash: u64`, `flags: u32`, `vert_bytes: u32`, `index_count: u32`).
 pub const MESH_UPLOAD_V32_HDR_WIRE_BYTES: u64 = 20u64
@@ -1536,6 +1539,25 @@ pub fn decode_read_clot_section_req(src: [u8]) -> Option<(u8, u32)> {
         return .None
     }
     .Some((src[0u64], wire.get_u32_le(src, 4u64)))
+}
+
+/// Encodes a `Data.registry_ids` request into `out` (`REGISTRY_IDS_REQ_WIRE_BYTES` = `16` bytes).
+pub fn encode_registry_ids_req(mut out: [u8], registry_hash: u64, offset: u32, max_bytes: u32) -> bool {
+    if !prim.has_range(out.len(), 0u64, REGISTRY_IDS_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, registry_hash)
+    wire.put_u32_le(mut out, 8u64, offset)
+    wire.put_u32_le(mut out, 12u64, max_bytes)
+    true
+}
+
+/// Decodes a `Data.registry_ids` request `(registry_hash, offset, max_bytes)` from `src` (`16` bytes).
+pub fn decode_registry_ids_req(src: [u8]) -> Option<(u64, u32, u32)> {
+    if !prim.has_range(src.len(), 0u64, REGISTRY_IDS_REQ_WIRE_BYTES) {
+        return .None
+    }
+    .Some((wire.get_u64_le(src, 0u64), wire.get_u32_le(src, 8u64), wire.get_u32_le(src, 12u64)))
 }
 
 /// Encodes a `Ui.sprite` request into `out` (`44` bytes).
@@ -4976,6 +4998,20 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         if oversized_total is .Some(total) {
             return sim_clamp_i64(total)
         }
+        sim_finish_bytes_i64(move staged, mut out)
+    }
+    fn registry_ids(registry_hash: u64, mut out: [u8]) -> i64 {
+        let cap: u64 = out.len()
+        let staged: SimBytesBuf = std.sync.Shared.with_mutex<SimState, SimBytesBuf>(
+            s,
+            |mut st: SimState| -> SimBytesBuf {
+                if st.registry_ids.get_view(registry_hash) is .Some(data) {
+                    sim_stage_bytes(data.view_of(), cap)
+                } else {
+                    SimBytesBuf.Missing
+                }
+            },
+        )
         sim_finish_bytes_i64(move staged, mut out)
     }
 

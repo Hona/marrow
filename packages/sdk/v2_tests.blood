@@ -3305,3 +3305,75 @@ test "issue_286_recipe_info_codec_and_sim_client_recipes" {
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
     assert is_compatible_sdk_schema_hash(0x73FD4470146AB7CDu64)
 }
+
+test "issue_306_sim_host_data_registry_ids" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+
+    let h_item: u64 = std.hash.xxh64("minecraft:item", 0u64)
+    let h_ench: u64 = std.hash.xxh64("minecraft:enchantment", 0u64)
+    let h_empty: u64 = std.hash.xxh64("minecraft:potion", 0u64)
+    let h_big: u64 = std.hash.xxh64("minecraft:block", 0u64)
+
+    provide { SimHost(s) } {
+        let probe: [u8; 0] = []
+        assert Data.registry_ids(h_item, mut probe) == -1i64
+        assert Data.registry_ids(h_ench, mut probe) == -1i64
+    }
+
+    sim_set_registry_ids(s, h_item, ["minecraft:air", "minecraft:stone", "laserio:laser_node"])
+    sim_set_registry_ids(s, h_ench, ["minecraft:sharpness"])
+    sim_set_registry_ids(s, h_empty, [])
+
+    let big_ids: Vec<str> = Vec.new<str>()
+    let big_expected: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 30u64 {
+        let id: str = "minecraft:test_block_${i}"
+        big_expected.push_str(id)
+        big_expected.push_byte('\n')
+        big_ids.push(move id)
+        i += 1u64
+    }
+    sim_set_registry_ids(s, h_big, big_ids.view_of())
+    let big_bytes: Vec<u8> = std.bytes.Bytes.into_vec(move big_expected)
+
+    let expected: [u8] = "minecraft:air\nminecraft:stone\nlaserio:laser_node\n"
+    provide { SimHost(s) } {
+        let probe: [u8; 0] = []
+        assert Data.registry_ids(h_item, mut probe) == expected.len().to_i64()
+        assert Data.registry_ids(h_empty, mut probe) == 0i64
+
+        let part: [u8; 10] = [0u8; 10]
+        assert Data.registry_ids(h_item, mut part) == expected.len().to_i64()
+        assert std.bytes.eq(part, expected[0u64..10u64])
+
+        let full: [u8; 64] = [0u8; 64]
+        assert Data.registry_ids(h_item, mut full) == expected.len().to_i64()
+        assert std.bytes.eq(full[0u64..expected.len()], expected)
+
+        let big_out: Vec<u8> = Vec.filled<u8>(big_bytes.len(), 0u8)
+        assert Data.registry_ids(h_big, mut big_out.view_of_mut()) == big_bytes.len().to_i64()
+        assert std.bytes.eq(big_out.view_of(), big_bytes.view_of())
+    }
+
+    assert sim_remove_registry_ids(s, h_ench)
+    assert !sim_remove_registry_ids(s, h_ench)
+    provide { SimHost(s) } {
+        let probe: [u8; 0] = []
+        assert Data.registry_ids(h_ench, mut probe) == -1i64
+        assert Data.registry_ids(h_item, mut probe) == expected.len().to_i64()
+    }
+
+    sim_clear_registry_ids(s)
+    provide { SimHost(s) } {
+        let probe: [u8; 0] = []
+        assert Data.registry_ids(h_item, mut probe) == -1i64
+        assert Data.registry_ids(h_empty, mut probe) == -1i64
+        assert Data.registry_ids(h_big, mut probe) == -1i64
+    }
+
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x401F8E54D26B0023u64)
+    assert is_compatible_sdk_schema_hash(0xF500312FC3B2E8B3u64)
+}

@@ -851,6 +851,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             publishedBlockFactsMods = -1;
             publishedBlockFactsFluidTags = false;
         }
+        resetRegistryIdsLocal();
         Minecraft mc = this.client;
         if (!activeSoundVoices.isEmpty()) {
             SoundManager sm = mc != null ? mc.getSoundManager() : null;
@@ -2333,6 +2334,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         clearPatchMetaCache();
+        resetDynamicRegistryIdsLocal();
         runtime.onDisconnect();
     }
 
@@ -4844,6 +4846,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.runtime.isInitialized()) {
             ad.syncScreenOpenFlag(mc);
             ad.publishBlockFactsIfNeeded();
+            ad.publishStaticRegistryIdsIfNeeded();
             ad.runtime.setConfig(com.marrow.mc264.bloodstream.BloodstreamEngine.CFG_V2_HOST, "1");
         }
         if (ad.runtime.isAgentEnabled()) {
@@ -4937,9 +4940,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (ad.runtime.isInitialized()) {
             ad.publishBlockFactsIfNeeded();
+            ad.publishStaticRegistryIdsIfNeeded();
             if (remoteOnly && mc.level != null) {
                 ad.publishClientVanillaTagsIfNeeded(mc.level);
                 ad.publishClientToolTableIfNeeded(mc.level);
+                Level dynLvl = asLevel(mc.level);
+                if (dynLvl != null) {
+                    ad.publishDynamicRegistryIdsIfNeeded(dynLvl.registryAccess(), false);
+                }
+            } else if (mc.level == null && !mc.isLocalServer() && !mc.hasSingleplayerServer()
+                && ad.server == null && ad.publishedDynamicHasRegion) {
+                ad.clearDynamicRegistryIds();
             }
         }
         ad.syncLocalCrosshair(mc);
@@ -5452,6 +5463,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.clientRecipes != null) {
             ad.clientRecipes.clear(ad.runtime);
         }
+        if (ad.server == null) {
+            ad.clearDynamicRegistryIds();
+        }
     }
 
     /** Tail hook on {@code ClientRecipeBook.rebuildCollections()}; marks the recipe snapshot dirty. */
@@ -5465,8 +5479,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     /** Tail hook on {@code ClientPacketListener.handleUpdateTags}; re-resolves tag-backed recipe ingredients. */
     public static void onClientTagsUpdated() {
         Mc264Adapter ad = active;
-        if (ad != null && ad.clientRecipes != null) {
-            ad.clientRecipes.markDirty();
+        if (ad != null) {
+            if (ad.clientRecipes != null) {
+                ad.clientRecipes.markDirty();
+            }
+            if (ad.server == null) {
+                ad.dynamicRegistryIdsDirty = true;
+            }
         }
     }
 
@@ -5868,6 +5887,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.clientRecipes != null) {
             ad.clientRecipes.resetLocal();
         }
+        ad.resetRegistryIdsLocal();
         CreativeTabPages.reset();
         ad.audio.shutdown();
         ad.closeBloodstream();
@@ -6390,9 +6410,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.chunkIngestQueue.reset();
         ad.chunkIngestTouched = false;
         ad.lastWarnedMirrorBudgetEvents = 0L;
+        ad.resetDynamicRegistryIdsLocal();
         ad.runtime.onBeforeWorldLoad();
         if (ad.runtime.isInitialized()) {
             ad.publishBlockFactsIfNeeded();
+            ad.publishStaticRegistryIdsIfNeeded();
         }
     }
 
@@ -6418,6 +6440,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.damageTypeByHash = null;
         if (ad.runtime.isInitialized()) {
             ad.publishBlockFactsIfNeeded();
+            ad.publishStaticRegistryIdsIfNeeded();
+            ad.publishDynamicRegistryIdsIfNeeded(srv.registryAccess(), true);
             ad.publishWorldSeedIfNeeded(srv.overworld());
         }
         Path worldDir = srv.getWorldPath(LevelResource.ROOT);
@@ -6435,6 +6459,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverWorldLoaded = true;
         if (ad.runtime.isInitialized()) {
             ad.publishBlockFactsIfNeeded();
+            ad.publishStaticRegistryIdsIfNeeded();
+            ad.publishDynamicRegistryIdsIfNeeded(srv.registryAccess(), true);
             ad.publishWorldSeedIfNeeded(srv.overworld());
             ad.flushPendingChunkGen(srv, ad.pendingSpawnChunkGen, false);
         } else {
@@ -7129,6 +7155,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (ad.clientRecipes != null) {
                 ad.clientRecipes.clear(ad.runtime);
             }
+            if (ad.server == null) {
+                ad.clearDynamicRegistryIds();
+            }
             ad.clientItemDetails.resetLocal();
             ad.menuItemDetails.onClosedOrInactive(ad.runtime);
             if (ad.isClientChunkOwner()
@@ -7139,10 +7168,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.chunkIngestQueue.unloadAllTracked();
                 ad.drainChunkUnloadsOnly();
             }
-        } else if (newLevel != prev && ad.isClientChunkOwner()) {
-            ad.runtime.clearBlockChangeMirror();
-            ad.chunkIngestQueue.unloadAllTracked();
-            ad.drainChunkUnloadsOnly();
+        } else if (newLevel != prev) {
+            if (!mc.isLocalServer() && !mc.hasSingleplayerServer() && ad.server == null
+                && ad.runtime.isInitialized()) {
+                ad.publishStaticRegistryIdsIfNeeded();
+                Level dynLvl = asLevel(newLevel);
+                if (dynLvl != null) {
+                    ad.publishDynamicRegistryIdsIfNeeded(dynLvl.registryAccess(), false);
+                }
+            }
+            if (ad.isClientChunkOwner()) {
+                ad.runtime.clearBlockChangeMirror();
+                ad.chunkIngestQueue.unloadAllTracked();
+                ad.drainChunkUnloadsOnly();
+            }
         }
     }
 
@@ -7711,6 +7750,162 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    private final Object registryIdsPublishLock = new Object();
+    private volatile int[] publishedStaticRegistrySizes;
+    private volatile RegistryAccess publishedDynamicAccess;
+    private volatile Registry<?> publishedDynamicEnch;
+    private volatile Registry<?> publishedDynamicBiome;
+    private volatile int publishedDynamicEnchSize = -1;
+    private volatile int publishedDynamicBiomeSize = -1;
+    private volatile long publishedDynamicHash;
+    private volatile int publishedDynamicLen;
+    private volatile boolean publishedDynamicHasRegion;
+    private volatile boolean dynamicRegistryIdsDirty;
+    private Object lastDynamicRecipesManager;
+
+    private void resetDynamicRegistryIdsLocal() {
+        synchronized (registryIdsPublishLock) {
+            publishedDynamicAccess = null;
+            publishedDynamicEnch = null;
+            publishedDynamicBiome = null;
+            publishedDynamicEnchSize = -1;
+            publishedDynamicBiomeSize = -1;
+            publishedDynamicHash = 0L;
+            publishedDynamicLen = 0;
+            publishedDynamicHasRegion = false;
+            dynamicRegistryIdsDirty = false;
+            lastDynamicRecipesManager = null;
+        }
+    }
+
+    private void resetRegistryIdsLocal() {
+        synchronized (registryIdsPublishLock) {
+            publishedStaticRegistrySizes = null;
+            resetDynamicRegistryIdsLocal();
+        }
+    }
+
+    private void clearDynamicRegistryIds() {
+        synchronized (registryIdsPublishLock) {
+            resetDynamicRegistryIdsLocal();
+            runtime.clearRegistryIdsDynamicRegion();
+        }
+    }
+
+    private void publishStaticRegistryIdsIfNeeded() {
+        if (!runtime.isInitialized()) {
+            return;
+        }
+        if (BuiltInRegistries.ITEM.size() <= 0 || BuiltInRegistries.BLOCK.size() <= 0) {
+            return;
+        }
+        int[] prev = publishedStaticRegistrySizes;
+        if (prev != null && runtime.hasRegistryIdsStaticRegion() && Mc264RegistryIds.staticSizesMatch(prev)) {
+            return;
+        }
+        synchronized (registryIdsPublishLock) {
+            if (!runtime.isInitialized()) {
+                return;
+            }
+            if (publishedStaticRegistrySizes != null
+                && runtime.hasRegistryIdsStaticRegion()
+                && Mc264RegistryIds.staticSizesMatch(publishedStaticRegistrySizes)) {
+                return;
+            }
+            int[] sizes = Mc264RegistryIds.captureStaticSizes();
+            byte[] mrg1 = Mc264RegistryIds.buildStaticMrg1(runtime.diagnostics());
+            if (mrg1 != null && runtime.publishRegistryIdsStaticRegion(mrg1)) {
+                publishedStaticRegistrySizes = sizes;
+                runtime.diagnostics().info(
+                    "REGISTRY_IDS_STATIC_OK",
+                    "Published static MRG1=" + mrg1.length + " B (items=" + sizes[0]
+                        + ", blocks=" + sizes[1] + ", entities=" + sizes[3] + ")"
+                );
+            }
+        }
+    }
+
+    private void publishDynamicRegistryIdsIfNeeded(RegistryAccess access, boolean fromServer) {
+        if (access == null || !runtime.isInitialized()) {
+            return;
+        }
+        if (!fromServer && this.server != null) {
+            return;
+        }
+        Registry<?> ench = access.lookup(Registries.ENCHANTMENT).orElse(null);
+        Registry<?> biome = access.lookup(Registries.BIOME).orElse(null);
+        int enchSize = ench != null ? ench.size() : -1;
+        int biomeSize = biome != null ? biome.size() : -1;
+        if (!dynamicRegistryIdsDirty
+            && access == publishedDynamicAccess
+            && ench == publishedDynamicEnch
+            && biome == publishedDynamicBiome
+            && enchSize == publishedDynamicEnchSize
+            && biomeSize == publishedDynamicBiomeSize
+            && publishedDynamicHasRegion == runtime.hasRegistryIdsDynamicRegion()) {
+            return;
+        }
+        synchronized (registryIdsPublishLock) {
+            if (!runtime.isInitialized() || (!fromServer && this.server != null)) {
+                return;
+            }
+            if (!dynamicRegistryIdsDirty
+                && access == publishedDynamicAccess
+                && ench == publishedDynamicEnch
+                && biome == publishedDynamicBiome
+                && enchSize == publishedDynamicEnchSize
+                && biomeSize == publishedDynamicBiomeSize
+                && publishedDynamicHasRegion == runtime.hasRegistryIdsDynamicRegion()) {
+                return;
+            }
+            byte[] mrg1 = Mc264RegistryIds.buildDynamicMrg1(access, runtime.diagnostics());
+            if (mrg1 == null) {
+                if (runtime.hasRegistryIdsDynamicRegion()) {
+                    runtime.clearRegistryIdsDynamicRegion();
+                }
+                publishedDynamicAccess = access;
+                publishedDynamicEnch = ench;
+                publishedDynamicBiome = biome;
+                publishedDynamicEnchSize = enchSize;
+                publishedDynamicBiomeSize = biomeSize;
+                publishedDynamicHash = 0L;
+                publishedDynamicLen = 0;
+                publishedDynamicHasRegion = false;
+                dynamicRegistryIdsDirty = false;
+                return;
+            }
+            long hash = Xxh64.hash(mrg1, 0L);
+            if (publishedDynamicHasRegion
+                && runtime.hasRegistryIdsDynamicRegion()
+                && hash == publishedDynamicHash
+                && mrg1.length == publishedDynamicLen) {
+                publishedDynamicAccess = access;
+                publishedDynamicEnch = ench;
+                publishedDynamicBiome = biome;
+                publishedDynamicEnchSize = enchSize;
+                publishedDynamicBiomeSize = biomeSize;
+                dynamicRegistryIdsDirty = false;
+                return;
+            }
+            if (runtime.publishRegistryIdsDynamicRegion(mrg1)) {
+                publishedDynamicAccess = access;
+                publishedDynamicEnch = ench;
+                publishedDynamicBiome = biome;
+                publishedDynamicEnchSize = enchSize;
+                publishedDynamicBiomeSize = biomeSize;
+                publishedDynamicHash = hash;
+                publishedDynamicLen = mrg1.length;
+                publishedDynamicHasRegion = true;
+                dynamicRegistryIdsDirty = false;
+                runtime.diagnostics().info(
+                    "REGISTRY_IDS_DYN_OK",
+                    "Published dynamic MRG1=" + mrg1.length + " B (enchantments="
+                        + Math.max(0, enchSize) + ", biomes=" + Math.max(0, biomeSize) + ")"
+                );
+            }
+        }
+    }
+
     private void publishBlockFactsIfNeeded() {
         if (!runtime.isInitialized()) {
             return;
@@ -7893,6 +8088,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.runtime.redstoneActionRing();
             }
             ad.publishBlockFactsIfNeeded();
+            ad.publishStaticRegistryIdsIfNeeded();
+            if (srv != null) {
+                Object rm = srv.getRecipeManager();
+                if (rm != ad.lastDynamicRecipesManager) {
+                    ad.lastDynamicRecipesManager = rm;
+                    ad.dynamicRegistryIdsDirty = true;
+                }
+                ad.publishDynamicRegistryIdsIfNeeded(srv.registryAccess(), true);
+            }
             ad.publishVanillaTagsIfNeeded(srv);
             ad.publishToolTableIfNeeded(srv);
             if (srv != null && !ad.serverWorldLoaded && srv.overworld() != null) {
@@ -8045,6 +8249,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.lastTagsServer = null;
             ad.lastToolsServer = null;
             ad.lastRecipesManager = null;
+            ad.clearDynamicRegistryIds();
             ad.damageTypeByHash = null;
             ad.server = null;
             ad.runtime.resetNetC2sDrainSchedule();

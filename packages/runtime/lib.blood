@@ -4733,6 +4733,8 @@ priv fn drain_agent_actions(
             && ck != CFG_BLOCK_FACTS_REGION
             && ck != CFG_TOOL_TABLE_REGION
             && ck != CFG_CLIENT_RECIPES_REGION
+            && ck != CFG_REGISTRY_IDS_STATIC_REGION
+            && ck != CFG_REGISTRY_IDS_DYNAMIC_REGION
             && ck != CFG_BLOODSTREAM_GEOM_DRAWN
             && ck != CFG_BLOODSTREAM_GPU_STATS
             && ck != CFG_GL_HOST_SHADOW_ADDR
@@ -8487,6 +8489,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_menu_close_local(mut b_sl62[0u64])
     rt_hud_clear_local(mut b_sl62[0u64])
     rt_recipes_reset_shutdown(mut b_sl62[0u64])
+    rt_registry_ids_reset_shutdown(mut b_sl62[0u64])
     rt_block_changes_clear_local(mut b_sl62[0u64])
     b_sl62[0u64].hud_mirror_ring_addr = 0u64
     b_sl62[0u64].hud_mirror_ring_len = 0u64
@@ -10268,6 +10271,43 @@ priv fn rt_apply_client_recipes_region(
     rt_recipes_apply_mrb1(mut b_sl[0u64].recipes, move raw_buf)
 }
 
+priv fn rt_apply_registry_ids_region(
+    val: str,
+    is_dynamic: bool,
+) -> bool needs { sys.SysC, RtC } {
+    if val.len() == 0u64 || val == "0" {
+        let bh: u64 = bridge_handle()
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            if is_dynamic {
+                rt_registry_ids_clear_dynamic(mut b_sl[0u64])
+            } else {
+                rt_registry_ids_clear_static(mut b_sl[0u64])
+            }
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else {
+        return false
+    }
+    let max_bytes: u64 = if is_dynamic { MRG1_MAX_DYNAMIC_BYTES } else { MRG1_MAX_BYTES }
+    if addr == 0u64 || len < MRG1_HEADER_BYTES || len > max_bytes {
+        return false
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return false
+    }
+    let raw_buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut raw_buf.view_of_mut())
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    rt_registry_ids_apply_mrg1(mut b_sl[0u64].registry_ids, is_dynamic, move raw_buf)
+}
+
 priv fn apply_config_inner(
     mut core: RuntimeCore,
     flags: u64,
@@ -10489,6 +10529,10 @@ priv fn apply_config_inner(
         return if rt_apply_tool_table_region(mut core, val) { 0i32 } else { -2i32 }
     } else if key == CFG_CLIENT_RECIPES_REGION {
         return if rt_apply_client_recipes_region(val) { 0i32 } else { -2i32 }
+    } else if key == CFG_REGISTRY_IDS_STATIC_REGION {
+        return if rt_apply_registry_ids_region(val, false) { 0i32 } else { -2i32 }
+    } else if key == CFG_REGISTRY_IDS_DYNAMIC_REGION {
+        return if rt_apply_registry_ids_region(val, true) { 0i32 } else { -2i32 }
     } else if key == CFG_BLOODSTREAM_GEOM_DRAWN {
         let .Some(drawn) = parse_bool_cfg(val) else {
             return -2i32
@@ -10820,6 +10864,7 @@ priv fn apply_config_inner(
             let _rm_seed: Option<str> = b_sl87[0u64].config.remove(CFG_WORLD_SEED)
             rt_hud_clear_local(mut b_sl87[0u64])
             rt_recipes_clear_local(mut b_sl87[0u64])
+            rt_registry_ids_clear_dynamic(mut b_sl87[0u64])
             rt_block_changes_clear_local(mut b_sl87[0u64])
             world_mirror.item_details_clear_all(mut b_sl87[0u64].menu.item_details)
             rt_audio_close_all(mut b_sl87[0u64], true)
@@ -10946,6 +10991,8 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         && key != CFG_BLOCK_FACTS_REGION
         && key != CFG_TOOL_TABLE_REGION
         && key != CFG_CLIENT_RECIPES_REGION
+        && key != CFG_REGISTRY_IDS_STATIC_REGION
+        && key != CFG_REGISTRY_IDS_DYNAMIC_REGION
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
         && key != CFG_BLOODSTREAM_GPU_STATS
         && key != CFG_GL_HOST_SHADOW_ADDR

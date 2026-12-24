@@ -3903,3 +3903,239 @@ test "issue_286_bmod_ui_recipes_chunked_and_denied" {
     assert den == 3u32
     std.sync.Shared.release_mutex<RecipesMockStats>(move stats)
 }
+
+priv struct RegIdsMockState {
+    priv payload_a: Vec<u8>
+    priv payload_b: Vec<u8>
+    priv calls: u32
+    priv max_out_seen: u64
+    priv denied: u32
+    // 0 = normal (payload_a, stamp 1)
+    // 1 = single stamp change on call 2 -> switches to payload_b (stamp 2) permanently
+    // 2 = stamp changes on every call after first -> exhausts retry, returns -2
+    // 3 = cleared on call 2 -> retry sees -1
+    // 4 = zero-progress clen=0 on call 2 -> returns -1
+    // 5 = malformed clen > want -> returns -1
+    // 6 = missing (-1)
+    // 7 = empty registry (total 0, stamp 9)
+    // 8 = total length changes on every second chunk -> returns -2
+    priv mode: u32
+}
+
+priv layer RegIdsMockInvoker(ms: std.sync.Shared<std.sync.Mutex<RegIdsMockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        assert code == abi_vtable.SVC_ERR_DENIED
+        std.sync.Shared.with_mutex<RegIdsMockState, ()>(ms, |mut st: RegIdsMockState| {
+            st.denied += 1u32
+        })
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_DATA
+        assert op == OP_DATA_REGISTRY_IDS
+        assert in_bytes.len() == REGISTRY_IDS_REQ_WIRE_BYTES
+        assert out_buf.len() <= 65_536u64
+        let .Some((reg_hash, off_u32, max_u32)) = decode_registry_ids_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        assert reg_hash == 0x1122_3344_5566_7788u64
+        let off: u64 = off_u32.to_u64()
+        let req_max: u64 = max_u32.to_u64()
+        let out_len: u64 = out_buf.len()
+        let info: (i64, u64, u32, Vec<u8>) = std.sync.Shared.with_mutex<RegIdsMockState, (i64, u64, u32, Vec<u8>)>(
+            ms,
+            |mut st: RegIdsMockState| -> (i64, u64, u32, Vec<u8>) {
+                st.calls += 1u32
+                if out_len > st.max_out_seen {
+                    st.max_out_seen = out_len
+                }
+                let cnum: u32 = st.calls
+                if st.mode == 6u32 || (st.mode == 3u32 && cnum >= 2u32) {
+                    return (REGISTRY_IDS_ERR_NOT_FOUND, 0u64, 0u32, Vec.new<u8>())
+                }
+                if st.mode == 7u32 {
+                    return (0i64, 9u64, 0u32, Vec.new<u8>())
+                }
+                if st.mode == 5u32 {
+                    return (10i64, 1u64, 99_999u32, Vec.new<u8>())
+                }
+                let use_b: bool = st.mode == 1u32 && cnum >= 2u32
+                let src: [u8] = if use_b { st.payload_b.view_of() } else { st.payload_a.view_of() }
+                let total: u64 = src.len()
+                let stamp: u64 = if st.mode == 2u32 {
+                    cnum.to_u64()
+                } else if use_b {
+                    2u64
+                } else {
+                    1u64
+                }
+                let status: i64 = if st.mode == 8u32 && (cnum % 2u32) == 0u32 {
+                    (total + 5u64).to_i64()
+                } else {
+                    total.to_i64()
+                }
+                if st.mode == 4u32 && cnum >= 2u32 {
+                    return (status, stamp, 0u32, Vec.new<u8>())
+                }
+                let fit: u64 = out_len - REGISTRY_IDS_WIRE_RESP_HDR_BYTES
+                let want: u64 = if req_max < fit { req_max } else { fit }
+                let clen: u64 = if off >= total { 0u64 } else if total - off < want { total - off } else { want }
+                let chunk: Vec<u8> = Vec.with_capacity<u8>(clen)
+                let i: u64 = 0u64
+                while i < clen {
+                    chunk.push(src[off + i])
+                    i += 1u64
+                }
+                (status, stamp, clen.to_u32(), move chunk)
+            },
+        )
+        wire.put_i64_le(mut out_buf, 0u64, info.0)
+        wire.put_u64_le(mut out_buf, 8u64, info.1)
+        wire.put_u32_le(mut out_buf, 16u64, info.2)
+        let chunk: Vec<u8> = info.3
+        let i: u64 = 0u64
+        while i < chunk.len() {
+            out_buf[REGISTRY_IDS_WIRE_RESP_HDR_BYTES + i] = chunk[i]
+            i += 1u64
+        }
+        (REGISTRY_IDS_WIRE_RESP_HDR_BYTES + chunk.len()).to_i32()
+    }
+}
+
+priv layer RegIdsZeroAllocInvoker: VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        let req_max: u64 = wire.get_u32_le(in_bytes, 12u64).to_u64()
+        let sample: [u8] = "minecraft:air\n"
+        let clen: u64 = if req_max < sample.len() { req_max } else { sample.len() }
+        wire.put_i64_le(mut out_buf, 0u64, sample.len().to_i64())
+        wire.put_u64_le(mut out_buf, 8u64, 7u64)
+        wire.put_u32_le(mut out_buf, 16u64, clen.to_u32())
+        let i: u64 = 0u64
+        while i < clen {
+            out_buf[REGISTRY_IDS_WIRE_RESP_HDR_BYTES + i] = sample[i]
+            i += 1u64
+        }
+        (REGISTRY_IDS_WIRE_RESP_HDR_BYTES + clen).to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn reg_ids_zero_alloc_probe_and_small(ctx: VtableCallCtx) -> bool {
+    provide { VtableInvoker = RegIdsZeroAllocInvoker } {
+        provide { Data = BmodDataLayer(ctx) } {
+            let empty: [u8; 0] = []
+            if Data.registry_ids(1u64, mut empty) != 14i64 {
+                return false
+            }
+            let small: [u8; 32] = [0u8; 32]
+            if Data.registry_ids(1u64, mut small) != 14i64 {
+                return false
+            }
+            small[0u64] == 'm' && small[13u64] == '\n'
+        }
+    }
+}
+
+test "issue_306_bmod_data_registry_ids_chunking_and_stamp_retry" {
+    let n_a: u64 = 150_000u64
+    let pa: Vec<u8> = Vec.with_capacity<u8>(n_a)
+    let pb: Vec<u8> = Vec.with_capacity<u8>(n_a + 100u64)
+    let i: u64 = 0u64
+    while i < n_a {
+        pa.push((97u64 + (i % 26u64)).to_u8())
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < n_a + 100u64 {
+        pb.push((65u64 + (j % 26u64)).to_u8())
+        j += 1u64
+    }
+    let ms: std.sync.Shared<std.sync.Mutex<RegIdsMockState>> = std.sync.Shared.new_mutex<RegIdsMockState>(RegIdsMockState {
+        payload_a: pa.clone(),
+        payload_b: pb.clone(),
+        calls: 0u32,
+        max_out_seen: 0u64,
+        denied: 0u32,
+        mode: 0u32,
+    })
+    defer std.sync.Shared.release_mutex<RegIdsMockState>(move ms)
+
+    let reg_h: u64 = 0x1122_3344_5566_7788u64
+    let ctx: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64,
+        host_ctx: 0u64,
+        mod_slot: 2u32,
+        granted_caps: abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_DATA,
+    }
+    let ctx_no: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64,
+        host_ctx: 0u64,
+        mod_slot: 3u32,
+        granted_caps: abi_vtable.SVC_BIT_CORE,
+    }
+    assert reg_ids_zero_alloc_probe_and_small(ctx)
+
+    provide { VtableInvoker = RegIdsMockInvoker(ms) } {
+        provide { Data = BmodDataLayer(ctx) } {
+            // Empty probe returns full length in 1 call.
+            let empty: [u8; 0] = []
+            assert Data.registry_ids(reg_h, mut empty) == n_a.to_i64()
+            assert std.sync.Shared.with_mutex<RegIdsMockState, u32>(ms, |mut st: RegIdsMockState| -> u32 { st.calls }) == 1u32
+
+            // Full 150 KB read chunks across 3 calls (<= 64 KiB each).
+            std.sync.Shared.with_mutex<RegIdsMockState, ()>(ms, |mut st: RegIdsMockState| { st.calls = 0u32; st.max_out_seen = 0u64; st.mode = 0u32 })
+            let got: Vec<u8> = Vec.filled<u8>(n_a, 0u8)
+            assert Data.registry_ids(reg_h, mut got.view_of_mut()) == n_a.to_i64()
+            let (c0, max0): (u32, u64) = std.sync.Shared.with_mutex<RegIdsMockState, (u32, u64)>(
+                ms, |mut st: RegIdsMockState| -> (u32, u64) { (st.calls, st.max_out_seen) },
+            )
+            assert c0 == 3u32 && max0 == 65_536u64
+            assert std.bytes.eq(got.view_of(), pa.view_of())
+
+            // Partial read (> 4 KiB) copies up to out.len() and returns full length.
+            let part: Vec<u8> = Vec.filled<u8>(70_000u64, 0u8)
+            assert Data.registry_ids(reg_h, mut part.view_of_mut()) == n_a.to_i64()
+            assert std.bytes.eq(part.view_of(), pa.view_of()[0u64..70_000u64])
+
+            // Single mid-transfer stamp change retries once from offset 0 and succeeds with payload_b.
+            std.sync.Shared.with_mutex<RegIdsMockState, ()>(ms, |mut st: RegIdsMockState| { st.calls = 0u32; st.mode = 1u32 })
+            let got_b: Vec<u8> = Vec.filled<u8>(n_a, 0u8)
+            assert Data.registry_ids(reg_h, mut got_b.view_of_mut()) == (n_a + 100u64).to_i64()
+            assert std.bytes.eq(got_b.view_of(), pb.view_of()[0u64..n_a])
+
+            // Repeated mid-transfer stamp change returns -2 after 1 retry (2 + 2 = 4 calls).
+            std.sync.Shared.with_mutex<RegIdsMockState, ()>(ms, |mut st: RegIdsMockState| { st.calls = 0u32; st.mode = 2u32 })
+            assert Data.registry_ids(reg_h, mut got.view_of_mut()) == REGISTRY_IDS_ERR_CHANGED
+            assert std.sync.Shared.with_mutex<RegIdsMockState, u32>(ms, |mut st: RegIdsMockState| -> u32 { st.calls }) == 4u32
+
+            // Repeated mid-transfer total-length change returns -2.
+            std.sync.Shared.with_mutex<RegIdsMockState, ()>(ms, |mut st: RegIdsMockState| { st.calls = 0u32; st.mode = 8u32 })
+            assert Data.registry_ids(reg_h, mut got.view_of_mut()) == REGISTRY_IDS_ERR_CHANGED
+
+            // Cleared mid-transfer retries once from offset 0 and reports -1.
+            std.sync.Shared.with_mutex<RegIdsMockState, ()>(ms, |mut st: RegIdsMockState| { st.calls = 0u32; st.mode = 3u32 })
+            assert Data.registry_ids(reg_h, mut got.view_of_mut()) == REGISTRY_IDS_ERR_NOT_FOUND
+
+            // Zero-progress and malformed clen fail with -1.
+            std.sync.Shared.with_mutex<RegIdsMockState, ()>(ms, |mut st: RegIdsMockState| { st.calls = 0u32; st.mode = 4u32 })
+            assert Data.registry_ids(reg_h, mut got.view_of_mut()) == REGISTRY_IDS_ERR_NOT_FOUND
+            std.sync.Shared.with_mutex<RegIdsMockState, ()>(ms, |mut st: RegIdsMockState| { st.calls = 0u32; st.mode = 5u32 })
+            let small: [u8; 32] = [0u8; 32]
+            assert Data.registry_ids(reg_h, mut small) == REGISTRY_IDS_ERR_NOT_FOUND
+            assert Data.registry_ids(reg_h, mut empty) == REGISTRY_IDS_ERR_NOT_FOUND
+
+            // Missing (-1) and empty existing registry (0).
+            std.sync.Shared.with_mutex<RegIdsMockState, ()>(ms, |mut st: RegIdsMockState| { st.calls = 0u32; st.mode = 6u32 })
+            assert Data.registry_ids(reg_h, mut small) == REGISTRY_IDS_ERR_NOT_FOUND
+            assert Data.registry_ids(reg_h, mut empty) == REGISTRY_IDS_ERR_NOT_FOUND
+            std.sync.Shared.with_mutex<RegIdsMockState, ()>(ms, |mut st: RegIdsMockState| { st.calls = 0u32; st.mode = 7u32 })
+            assert Data.registry_ids(reg_h, mut small) == 0i64
+            assert Data.registry_ids(reg_h, mut empty) == 0i64
+        }
+        provide { Data = BmodDataLayer(ctx_no) } {
+            let empty: [u8; 0] = []
+            assert Data.registry_ids(reg_h, mut empty) == REGISTRY_IDS_ERR_NOT_FOUND
+        }
+    }
+    assert std.sync.Shared.with_mutex<RegIdsMockState, u32>(ms, |mut st: RegIdsMockState| -> u32 { st.denied }) == 1u32
+}

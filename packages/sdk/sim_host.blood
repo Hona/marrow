@@ -1801,6 +1801,9 @@ pub struct SimState {
     pub partial_tick: f32
     /// Raw compiled `.clot` sections (`10..=13`) returned by `Data.read_clot_section`.
     pub clot_sections: Map<u8, Vec<u8>>
+    /// Simulated registry ID listings (`xxh64("ns:path", 0)` -> UTF-8 `"ns:path\n"` bytes)
+    /// returned by `Data.registry_ids`.
+    pub registry_ids: Map<u64, Vec<u8>>
     /// Active command text returned by `Core.command_text` (defaults to `""`).
     pub current_command_text: str
     /// Set to `true` when `Core.cancel_event` is called during the active simulated hook.
@@ -2239,6 +2242,7 @@ pub fn SimState.new() -> SimState {
         gui_screen_id: 0u32
         partial_tick: 0.0f32
         clot_sections: Map.new<u8, Vec<u8>>()
+        registry_ids: Map.new<u64, Vec<u8>>()
         current_command_text: ""
         event_cancelled: false
         vanilla_drops_suppressed: false
@@ -3931,6 +3935,45 @@ pub fn sim_set_clot_section(s: std.sync.Shared<std.sync.Mutex<SimState>>, sectio
         if std.mem.take(mut holder) is .Some(bytes) {
             st.clot_sections.insert(section_id, move bytes)
         }
+    })
+}
+
+/// Replaces the simulated identifier list for `registry_hash` (`xxh64("ns:path", 0)`) queried by
+/// `Data.registry_ids`, encoding each entry in `ids` as `"<id>\n"` in order.
+/// Passing an empty slice registers an empty registry (`Data.registry_ids` returns `0`).
+pub fn sim_set_registry_ids(s: std.sync.Shared<std.sync.Mutex<SimState>>, registry_hash: u64, ids: [str]) {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ids.len() {
+        total += ids[i].len() + 1u64
+        i += 1u64
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let j: u64 = 0u64
+    while j < ids.len() {
+        buf.push_str(ids[j])
+        buf.push_byte('\n')
+        j += 1u64
+    }
+    let holder: Option<Vec<u8>> = .Some(std.bytes.Bytes.into_vec(move buf))
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if std.mem.take(mut holder) is .Some(bytes) {
+            st.registry_ids.insert(registry_hash, move bytes)
+        }
+    })
+}
+
+/// Removes a single simulated registry listing for `registry_hash`, returning `true` if present.
+pub fn sim_remove_registry_ids(s: std.sync.Shared<std.sync.Mutex<SimState>>, registry_hash: u64) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.registry_ids.remove(registry_hash).is_some()
+    })
+}
+
+/// Removes all simulated registry listings queried by `Data.registry_ids`.
+pub fn sim_clear_registry_ids(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.registry_ids = Map.new<u64, Vec<u8>>()
     })
 }
 

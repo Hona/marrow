@@ -7038,6 +7038,52 @@ priv fn svc_dispatch_data(
             sys.SysC.msys_mem_write(out_ptr + 12u64, tmp.view_of()[0u64..copy_n])
         }
         (12u64 + copy_n).to_i32()
+    } else if op == marrow.OP_DATA_REGISTRY_IDS {
+        if in_bytes.len() != marrow.REGISTRY_IDS_REQ_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let .Some((reg_hash, offset_u32, max_u32)) = marrow.decode_registry_ids_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let hdr_len: u64 = marrow.REGISTRY_IDS_WIRE_RESP_HDR_BYTES
+        if out_cap.to_u64() < hdr_len {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        if out_ptr == 0u64 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let fit: u64 = out_cap.to_u64() - hdr_len
+        let want0: u64 = if max_u32.to_u64() < fit { max_u32.to_u64() } else { fit }
+        let want: u64 = if want0 < marrow.REGISTRY_IDS_WIRE_MAX_CHUNK_BYTES {
+            want0
+        } else {
+            marrow.REGISTRY_IDS_WIRE_MAX_CHUNK_BYTES
+        }
+        let b_bx_reg: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx_reg)
+        let b_sl_reg: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx_reg)
+        let empty: [u8; 0] = []
+        let .Some((is_dyn, stamp, abs_off, total)) = rt_registry_ids_lookup(b_sl_reg[0u64].registry_ids, reg_hash) else {
+            return svc_reply_files_chunk(out_ptr, out_cap, marrow.REGISTRY_IDS_ERR_NOT_FOUND, 0u64, empty)
+        }
+        let offset: u64 = offset_u32.to_u64()
+        let clen: u64 = if offset >= total {
+            0u64
+        } else if total - offset < want {
+            total - offset
+        } else {
+            want
+        }
+        if clen == 0u64 {
+            return svc_reply_files_chunk(out_ptr, out_cap, total.to_i64(), stamp, empty)
+        }
+        let start: u64 = abs_off + offset
+        let end: u64 = start + clen
+        if is_dyn {
+            svc_reply_files_chunk(out_ptr, out_cap, total.to_i64(), stamp, b_sl_reg[0u64].registry_ids.dynamic_snap.raw.view_of()[start..end])
+        } else {
+            svc_reply_files_chunk(out_ptr, out_cap, total.to_i64(), stamp, b_sl_reg[0u64].registry_ids.static_snap.raw.view_of()[start..end])
+        }
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

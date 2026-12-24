@@ -1968,8 +1968,20 @@ pub shareable service Save {
     fn cfg_set(key: str, val: str)
 }
 
+/// Byte length of the `OP_DATA_REGISTRY_IDS` vtable response header (`i64` + `u64` + `u32`).
+pub const REGISTRY_IDS_WIRE_RESP_HDR_BYTES: u64 = 20u64
+/// Maximum payload bytes transferred in one `OP_DATA_REGISTRY_IDS` vtable chunk (fits 64 KiB with header).
+pub const REGISTRY_IDS_WIRE_MAX_CHUNK_BYTES: u64 = 65_536u64 - REGISTRY_IDS_WIRE_RESP_HDR_BYTES
+/// `Data.registry_ids` error: registry is unknown, not loaded (for example a dynamic world registry
+/// with no active world), denied, or returned a malformed reply.
+pub const REGISTRY_IDS_ERR_NOT_FOUND: i64 = -1i64
+/// `Data.registry_ids` error: registry snapshot changed mid-transfer even after one automatic retry
+/// from offset `0`. `out` may contain partial bytes; call `registry_ids` again to re-read.
+pub const REGISTRY_IDS_ERR_CHANGED: i64 = -2i64
+
 /// Service `10` (`abi_vtable.SVC_DATA`): read-only tag membership, recipe count,
-/// definition ID lookup, canonical identifier hash lookup, and compiled `.clot` section reads.
+/// definition ID lookup, canonical identifier hash lookup, compiled `.clot` section reads,
+/// and registry identifier listings.
 ///
 /// Named `Data` so legacy `marrow.Data` (11 methods) in `lib.blood` and
 /// `runtime.RuntimeData` stay compiling cleanly during Wave 2A.
@@ -1989,6 +2001,25 @@ pub shareable service Data {
     /// an empty `out` acts as a sizing probe), `-1` on miss, unsupported `section_id`, or malformed
     /// reply, or `-2` when a tracked mapped `.clot` slot became stale.
     fn read_clot_section(section_id: u8, mut out: [u8]) -> i64
+    /// Writes the identifiers of registry `registry_hash` (`xxh64("ns:path", 0)`) into `out` as
+    /// plain UTF-8, one `"ns:path\n"` per entry in exact registry order, including registered
+    /// Marrow mod entries.
+    ///
+    /// Built-in registries (`minecraft:item`, `minecraft:block`, `minecraft:fluid`,
+    /// `minecraft:entity_type`, `minecraft:menu`, `minecraft:mob_effect`, `minecraft:potion`) are
+    /// published once after registry freeze on client, integrated server, and dedicated server.
+    /// Dynamic world registries (`minecraft:enchantment`, `minecraft:worldgen/biome`) come from
+    /// the active world's `RegistryAccess` and return `-1` when no world is loaded.
+    ///
+    /// Copies up to `out.len()` bytes and returns the full byte length on hit (pass an empty `out`
+    /// to query length; an existing empty registry returns `0`). Over the `.bmod` vtable, listings
+    /// larger than 64 KiB are transferred in chunks of at most `REGISTRY_IDS_WIRE_MAX_CHUNK_BYTES`
+    /// in a single call, verifying a monotonic generation stamp across chunks. Returns `-1`
+    /// (`REGISTRY_IDS_ERR_NOT_FOUND`) when the registry is missing, unloaded, denied, or a reply is
+    /// malformed. If the snapshot changes mid-transfer, `BmodDataLayer` retries once from offset
+    /// `0` and returns `-2` (`REGISTRY_IDS_ERR_CHANGED`) if it changes again (`out` may then hold
+    /// partial bytes).
+    fn registry_ids(registry_hash: u64, mut out: [u8]) -> i64
 }
 
 /// Service `11` (`abi_vtable.SVC_INPUT_WRITE`): client-only logical player action actuation

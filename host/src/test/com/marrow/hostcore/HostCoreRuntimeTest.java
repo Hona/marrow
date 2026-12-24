@@ -69,6 +69,7 @@ public final class HostCoreRuntimeTest {
             testIssue228BlockFactsAndToolTableRegions(tmp);
             testIssue255ItemDetailsCodecAndRings(tmp);
             testIssue286ClientRecipesCodecAndRegion(tmp);
+            testIssue306RegistryIdsCodecAndRegions(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
             testChunkGenEntityTickAndWorldSeed(tmp);
@@ -2074,6 +2075,161 @@ public final class HostCoreRuntimeTest {
             check(rt.playerItemDetailsRingForTest() == null && rt.menuItemDetailsRingForTest() == null, "i255: rings released");
         }
         checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i255: ABI_SCHEMA_HASH preserved");
+    }
+
+    private static void testIssue306RegistryIdsCodecAndRegions(Path tmp) throws Exception {
+        checkEq("marrow.registry_ids_static_region", HostCoreRuntime.CFG_REGISTRY_IDS_STATIC_REGION,
+            "i306: static cfg key");
+        checkEq("marrow.registry_ids_dynamic_region", HostCoreRuntime.CFG_REGISTRY_IDS_DYNAMIC_REGION,
+            "i306: dynamic cfg key");
+
+        // 1. LineBuffer / encodeLines: preserves exact order, enforces caps, rejects invalid IDs.
+        byte[] itemLines = RegistryIdsCodec.encodeLines(
+            java.util.List.of("minecraft:air", "minecraft:stone", "mekanism:osmium_ingot"),
+            4096, 16
+        );
+        check(itemLines != null, "i306: item lines encoded");
+        checkEq("minecraft:air\nminecraft:stone\nmekanism:osmium_ingot\n",
+            new String(itemLines, StandardCharsets.UTF_8), "i306: exact order and LF");
+        byte[] emptyLines = RegistryIdsCodec.encodeLines(java.util.List.of(), 0, 0);
+        check(emptyLines != null && emptyLines.length == 0, "i306: empty registry lines");
+        check(RegistryIdsCodec.encodeLines(java.util.List.of("minecraft:air"), 13, 16) == null,
+            "i306: byte cap enforced (needs 14 B with LF)");
+        check(RegistryIdsCodec.encodeLines(java.util.List.of("minecraft:air"), 14, 16) != null,
+            "i306: exact byte cap accepted");
+        check(RegistryIdsCodec.encodeLines(java.util.List.of("a:b", "c:d"), 64, 1) == null,
+            "i306: entry cap enforced");
+        check(RegistryIdsCodec.encodeLines(java.util.List.of(""), 64, 4) == null, "i306: empty id rejected");
+        check(RegistryIdsCodec.encodeLines(java.util.List.of("a:b\nc:d"), 64, 4) == null, "i306: LF rejected");
+        check(RegistryIdsCodec.encodeLines(java.util.List.of("a:b\r"), 64, 4) == null, "i306: CR rejected");
+        check(RegistryIdsCodec.encodeLines(java.util.List.of("a:b\0"), 64, 4) == null, "i306: NUL rejected");
+        String hugeId = "m:" + "x".repeat(RegistryIdsCodec.MAX_ID_UTF8_BYTES);
+        check(RegistryIdsCodec.encodeLines(java.util.List.of(hugeId), 16_384, 4) == null,
+            "i306: oversized id rejected");
+
+        // 2. MRG1 encoding: unsigned u64 sort, binary-search lookup, empty registry, duplicate rejection.
+        long hHigh = -2L; // 0xFFFF_FFFF_FFFF_FFFE (unsigned largest)
+        long hLow = 5L;
+        long hItem = Xxh64.hash(RegistryIdsCodec.REG_ITEM);
+        byte[] staticMrg1 = RegistryIdsCodec.encode(java.util.List.of(
+            new RegistryIdsCodec.RegistryEntry(hHigh, "mod:z\n".getBytes(StandardCharsets.UTF_8)),
+            new RegistryIdsCodec.RegistryEntry(hItem, itemLines),
+            new RegistryIdsCodec.RegistryEntry(hLow, new byte[0])
+        ));
+        check(staticMrg1 != null && RegistryIdsCodec.hasValidHeader(staticMrg1), "i306: static MRG1 valid");
+        checkEq(RegistryIdsCodec.MRG1_MAGIC, Xxh64.le32(staticMrg1, 0), "i306: magic");
+        checkEq(1, Xxh64.le32(staticMrg1, 4), "i306: version");
+        checkEq(3, Xxh64.le32(staticMrg1, 8), "i306: count");
+        checkEq(hLow, Xxh64.le64(staticMrg1, 16), "i306: sorted[0] lowest unsigned");
+        checkEq(hHigh, Xxh64.le64(staticMrg1, 16 + 2 * 16), "i306: sorted[2] highest unsigned");
+        check(Arrays.equals(itemLines, RegistryIdsCodec.findPayload(staticMrg1, hItem)), "i306: find item");
+        byte[] foundEmpty = RegistryIdsCodec.findPayload(staticMrg1, hLow);
+        check(foundEmpty != null && foundEmpty.length == 0, "i306: find empty registry");
+        check(RegistryIdsCodec.findPayload(staticMrg1, 999L) == null, "i306: find missing");
+        check(RegistryIdsCodec.encode(java.util.List.of(
+            new RegistryIdsCodec.RegistryEntry(hItem, itemLines)
+        ), 32) == null, "i306: encode returns null when exceeding maxBytes");
+
+        boolean dupThrew = false;
+        try {
+            RegistryIdsCodec.encode(java.util.List.of(
+                new RegistryIdsCodec.RegistryEntry(hItem, itemLines),
+                new RegistryIdsCodec.RegistryEntry(hItem, itemLines)
+            ));
+        } catch (IllegalArgumentException expected) {
+            dupThrew = true;
+        }
+        check(dupThrew, "i306: duplicate hash throws");
+
+        // 3. Header/directory validation negatives.
+        byte[] badMagic = staticMrg1.clone();
+        badMagic[0] = 0;
+        check(!RegistryIdsCodec.hasValidHeader(badMagic), "i306: bad magic rejected");
+        byte[] badVer = staticMrg1.clone();
+        Xxh64.putLe32(badVer, 4, 2);
+        check(!RegistryIdsCodec.hasValidHeader(badVer), "i306: bad version rejected");
+        byte[] badRsv = staticMrg1.clone();
+        Xxh64.putLe32(badRsv, 12, 1);
+        check(!RegistryIdsCodec.hasValidHeader(badRsv), "i306: non-zero reserved rejected");
+        byte[] badTrail = Arrays.copyOf(staticMrg1, staticMrg1.length + 1);
+        check(!RegistryIdsCodec.hasValidHeader(badTrail), "i306: trailing byte rejected");
+        byte[] badLf = staticMrg1.clone();
+        badLf[badLf.length - 1] = (byte) 'x';
+        check(!RegistryIdsCodec.hasValidHeader(badLf), "i306: missing trailing LF rejected");
+        byte[] badOrder = staticMrg1.clone();
+        Xxh64.putLe32(badOrder, 16, -1);
+        Xxh64.putLe32(badOrder, 20, -1);
+        check(!RegistryIdsCodec.hasValidHeader(badOrder), "i306: unsorted directory rejected");
+
+        // Dynamic cap (4 MiB) rejects a valid >4 MiB MRG1 while static cap (16 MiB) accepts it.
+        int overDynPayloadLen = RegistryIdsCodec.MRG1_MAX_DYNAMIC_BYTES;
+        byte[] overDynPayload = new byte[overDynPayloadLen];
+        Arrays.fill(overDynPayload, (byte) 'a');
+        overDynPayload[overDynPayloadLen - 1] = (byte) '\n';
+        byte[] overDynMrg1 = RegistryIdsCodec.encode(java.util.List.of(
+            new RegistryIdsCodec.RegistryEntry(Xxh64.hash(RegistryIdsCodec.REG_ENCHANTMENT), overDynPayload)
+        ), RegistryIdsCodec.MRG1_MAX_BYTES);
+        check(overDynMrg1 != null && overDynMrg1.length > RegistryIdsCodec.MRG1_MAX_DYNAMIC_BYTES,
+            "i306: >4 MiB MRG1 built");
+        check(RegistryIdsCodec.hasValidHeader(overDynMrg1, RegistryIdsCodec.MRG1_MAX_BYTES),
+            "i306: >4 MiB accepted under static cap");
+        check(!RegistryIdsCodec.hasValidHeader(overDynMrg1, RegistryIdsCodec.MRG1_MAX_DYNAMIC_BYTES),
+            "i306: >4 MiB rejected under dynamic cap");
+
+        byte[] dynMrg1 = RegistryIdsCodec.encode(java.util.List.of(
+            new RegistryIdsCodec.RegistryEntry(
+                Xxh64.hash(RegistryIdsCodec.REG_ENCHANTMENT),
+                "minecraft:sharpness\nminecraft:mending\n".getBytes(StandardCharsets.UTF_8)),
+            new RegistryIdsCodec.RegistryEntry(
+                Xxh64.hash(RegistryIdsCodec.REG_BIOME),
+                "minecraft:plains\n".getBytes(StandardCharsets.UTF_8))
+        ), RegistryIdsCodec.MRG1_MAX_DYNAMIC_BYTES);
+        check(dynMrg1 != null, "i306: dynamic MRG1 built");
+
+        // 4. Both client AND dedicated server publish static + dynamic; disconnect/stop clears only dynamic.
+        for (boolean dedicated : new boolean[] { true, false }) {
+            MockBackend be = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(
+                be, tmp.resolve(dedicated ? "i306-srv" : "i306-cli"), HostAbi.MC_26_4_1, true, false, dedicated
+            );
+            check(rt.init(0L), "i306: init dedicated=" + dedicated);
+            check(!rt.hasRegistryIdsStaticRegion() && !rt.hasRegistryIdsDynamicRegion(), "i306: initially empty");
+            check(!rt.publishRegistryIdsStaticRegion(badMagic), "i306: static rejects bad magic");
+            check(!rt.publishRegistryIdsDynamicRegion(badMagic), "i306: dynamic rejects bad magic");
+            check(!rt.publishRegistryIdsDynamicRegion(overDynMrg1), "i306: dynamic rejects >4 MiB");
+            check(rt.publishRegistryIdsStaticRegion(staticMrg1), "i306: static published dedicated=" + dedicated);
+            check(rt.publishRegistryIdsDynamicRegion(dynMrg1), "i306: dynamic published dedicated=" + dedicated);
+            OffHeapRegion sReg = rt.registryIdsStaticRegionForTest();
+            OffHeapRegion dReg = rt.registryIdsDynamicRegionForTest();
+            check(sReg != null && dReg != null, "i306: both regions retained");
+            checkEq(Long.toUnsignedString(sReg.address()) + ":" + staticMrg1.length,
+                be.configs.get(HostCoreRuntime.CFG_REGISTRY_IDS_STATIC_REGION), "i306: static descriptor");
+            checkEq(Long.toUnsignedString(dReg.address()) + ":" + dynMrg1.length,
+                be.configs.get(HostCoreRuntime.CFG_REGISTRY_IDS_DYNAMIC_REGION), "i306: dynamic descriptor");
+
+            if (dedicated) {
+                rt.onServerStop();
+            } else {
+                rt.onDisconnect();
+            }
+            check(rt.hasRegistryIdsStaticRegion(), "i306: static survives stop/disconnect");
+            check(!rt.hasRegistryIdsDynamicRegion(), "i306: dynamic cleared on stop/disconnect");
+            checkEq("", be.configs.get(HostCoreRuntime.CFG_REGISTRY_IDS_DYNAMIC_REGION),
+                "i306: dynamic empty cfg on stop/disconnect");
+
+            // Republish dynamic on next world, then verify shutdown clears both.
+            check(rt.publishRegistryIdsDynamicRegion(dynMrg1), "i306: dynamic republished");
+            rt.shutdown();
+            check(!rt.hasRegistryIdsStaticRegion() && !rt.hasRegistryIdsDynamicRegion(),
+                "i306: both cleared on shutdown");
+            checkEq("", be.configs.get(HostCoreRuntime.CFG_REGISTRY_IDS_STATIC_REGION),
+                "i306: static empty cfg on shutdown");
+            checkEq("", be.configs.get(HostCoreRuntime.CFG_REGISTRY_IDS_DYNAMIC_REGION),
+                "i306: dynamic empty cfg on shutdown");
+            check(!rt.publishRegistryIdsStaticRegion(staticMrg1), "i306: static rejected after shutdown");
+            check(!rt.publishRegistryIdsDynamicRegion(dynMrg1), "i306: dynamic rejected after shutdown");
+        }
+        checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i306: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue286ClientRecipesCodecAndRegion(Path tmp) throws Exception {

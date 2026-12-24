@@ -4432,6 +4432,139 @@ pub layer BmodDataLayer(ctx: VtableCallCtx): Data needs { VtableInvoker } {
         }
         bmod_decode_read_i64_slice(resp.view_of()[0u64..n], mut out, max_bytes, -1i64, max_payload)
     }
+    fn registry_ids(registry_hash: u64, mut out: [u8]) -> i64 {
+        bmod_call_registry_ids_chunked(ctx, registry_hash, mut out)
+    }
+}
+
+priv const BMOD_REGISTRY_IDS_STACK_DATA_BYTES: u64 = 4096u64
+
+priv fn bmod_registry_ids_chunk_once(
+    ctx: VtableCallCtx,
+    registry_hash: u64,
+    mut resp: [u8],
+    mut out: [u8],
+) -> i64 needs { VtableInvoker } {
+    if resp.len() <= REGISTRY_IDS_WIRE_RESP_HDR_BYTES {
+        return REGISTRY_IDS_ERR_NOT_FOUND
+    }
+    let max_chunk: u64 = resp.len() - REGISTRY_IDS_WIRE_RESP_HDR_BYTES
+    let req: [u8; 16] = [0u8; 16]
+    let copied: u64 = 0u64
+    let expected_total: i64 = 0i64
+    let expected_stamp: u64 = 0u64
+    let target: u64 = out.len()
+    let first: bool = true
+    while first || copied < target {
+        if copied > std.u32.MAX.to_u64() {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        let rem: u64 = target - copied
+        let want: u64 = if rem < max_chunk { rem } else { max_chunk }
+        if !encode_registry_ids_req(mut req, registry_hash, copied.to_u32(), want.to_u32()) {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        wire.put_i64_le(mut resp, 0u64, REGISTRY_IDS_ERR_NOT_FOUND)
+        wire.put_u64_le(mut resp, 8u64, 0u64)
+        wire.put_u32_le(mut resp, 16u64, 0u32)
+        let rcap: u64 = REGISTRY_IDS_WIRE_RESP_HDR_BYTES + want
+        let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_REGISTRY_IDS, req, mut resp[0u64..rcap]) else {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        if used < REGISTRY_IDS_WIRE_RESP_HDR_BYTES {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        let status: i64 = wire.get_i64_le(resp, 0u64)
+        let stamp: u64 = wire.get_u64_le(resp, 8u64)
+        let clen: u64 = wire.get_u32_le(resp, 16u64).to_u64()
+        if status < 0i64 {
+            if first {
+                return REGISTRY_IDS_ERR_NOT_FOUND
+            }
+            return REGISTRY_IDS_ERR_CHANGED
+        }
+        if clen > used - REGISTRY_IDS_WIRE_RESP_HDR_BYTES || clen > want {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        let total_u: u64 = status.to_u64()
+        if first {
+            expected_total = status
+            expected_stamp = stamp
+            target = if total_u < out.len() { total_u } else { out.len() }
+            first = false
+        } else if status != expected_total || stamp != expected_stamp {
+            return REGISTRY_IDS_ERR_CHANGED
+        }
+        if clen > target - copied {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        if clen > 0u64 {
+            let i: u64 = 0u64
+            while i < clen {
+                out[copied + i] = resp[REGISTRY_IDS_WIRE_RESP_HDR_BYTES + i]
+                i += 1u64
+            }
+            copied += clen
+        } else if copied < target {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+    }
+    expected_total
+}
+
+priv fn bmod_registry_ids_chunk_with_retry(
+    ctx: VtableCallCtx,
+    registry_hash: u64,
+    mut resp: [u8],
+    mut out: [u8],
+) -> i64 needs { VtableInvoker } {
+    let rc: i64 = bmod_registry_ids_chunk_once(ctx, registry_hash, mut resp, mut out)
+    if rc == REGISTRY_IDS_ERR_CHANGED {
+        return bmod_registry_ids_chunk_once(ctx, registry_hash, mut resp, mut out)
+    }
+    rc
+}
+
+priv fn bmod_call_registry_ids_chunked(
+    ctx: VtableCallCtx,
+    registry_hash: u64,
+    mut out: [u8],
+) -> i64 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_DATA) {
+        return REGISTRY_IDS_ERR_NOT_FOUND
+    }
+    if out.len() == 0u64 {
+        let req: [u8; 16] = [0u8; 16]
+        if !encode_registry_ids_req(mut req, registry_hash, 0u32, 0u32) {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        let resp: [u8; 20] = [0u8; 20]
+        wire.put_i64_le(mut resp, 0u64, REGISTRY_IDS_ERR_NOT_FOUND)
+        let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_REGISTRY_IDS, req, mut resp) else {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        if used < REGISTRY_IDS_WIRE_RESP_HDR_BYTES {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        let status: i64 = wire.get_i64_le(resp, 0u64)
+        let clen: u32 = wire.get_u32_le(resp, 16u64)
+        if status < 0i64 || clen != 0u32 {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        return status
+    }
+    if out.len() <= BMOD_REGISTRY_IDS_STACK_DATA_BYTES {
+        let resp: [u8; 4116] = [0u8; 4116]
+        let rlen: u64 = REGISTRY_IDS_WIRE_RESP_HDR_BYTES + out.len()
+        return bmod_registry_ids_chunk_with_retry(ctx, registry_hash, mut resp[0u64..rlen], mut out)
+    }
+    let chunk_cap: u64 = if out.len() < REGISTRY_IDS_WIRE_MAX_CHUNK_BYTES {
+        out.len()
+    } else {
+        REGISTRY_IDS_WIRE_MAX_CHUNK_BYTES
+    }
+    let resp_vec: Vec<u8> = Vec.filled<u8>(REGISTRY_IDS_WIRE_RESP_HDR_BYTES + chunk_cap, 0u8)
+    bmod_registry_ids_chunk_with_retry(ctx, registry_hash, mut resp_vec.view_of_mut(), mut out)
 }
 
 // ---------------------------------------------------------------------------
