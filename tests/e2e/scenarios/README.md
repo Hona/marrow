@@ -23,7 +23,7 @@ The `playtest/` subdirectory holds the 6-mod Minecraft `26.4.1` playtest suite (
 
 | File | Coverage |
 |---|---|
-| `playtest/01_creative_and_overlays.json` | Creative inventory (`E`), JEI absent on `PauseScreen` and `ChatScreen`, Survival `InventoryScreen` JEI search box via `click_node` + real `type_text` (`iron`, `ender`, `Backspace`). |
+| `playtest/01_creative_and_overlays.json` | Creative inventory (`E`) and mod-tab pagination (`>` to page 2 capturing `01_creative_page2.png`, `<` back to page 1 at `1280x720`, `gui_scale: 2`), JEI absent on `PauseScreen` and `ChatScreen`, Survival `InventoryScreen` JEI search box via `click_node` + real `type_text` (`iron`, `ender`, `Backspace`). |
 | `playtest/02_placement_and_rotation.json` | 4-cardinal real right-click placement of `alloy_smelter`, `metallurgic_infuser`, `crafting_grid`, and `laser_node`; `props.facing`, `pixel_sanity`, `front != back`, `N == S`, and `E == W` `image_compare`. |
 | `playtest/03_survival_basics.json` | Creative 0-consume (including `enderio:energy_conduit`), Survival 1-consume, diamond pickaxe hold-break exact 1 drop, shift+right-click placement without opening GUI, and vanilla Crafting Table `enderio:iron_gear` (`#c:ingots/iron`, `#c:nuggets/iron`). |
 | `playtest/04_machine_gui_conservation.json` | `enderio:alloy_smelter` real slot clicks, relative `mouse_move` camera-lock check, right-click split, empty-backdrop click, `item_total_eq == 16`, and `Escape` carried-stack refund. |

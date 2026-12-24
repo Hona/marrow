@@ -2,7 +2,7 @@
   "version": 1,
   "id": "01_creative_and_overlays",
   "title": "Creative Inventory, Overlay Suppression, and JEI Real Text Input",
-  "description": "Verifies Creative inventory rendering, JEI suppression on PauseScreen and ChatScreen, and real SDL-gated keyboard input in the JEI search box inside Survival InventoryScreen without 'e' closing the screen.",
+  "description": "Verifies Creative inventory rendering and mod-tab pagination (at 1280x720, gui_scale 2 / 640x360 GUI space), JEI suppression on PauseScreen and ChatScreen, and real SDL-gated keyboard input in the JEI search box inside Survival InventoryScreen without 'e' closing the screen.",
   "mods": [
     "bloodstream",
     "enderio",
@@ -299,6 +299,74 @@
       "poll_ms": 50
     },
     {
+      "type": "wait_state",
+      "field": "client.creative.page",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "type": "wait_state",
+      "field": "client.creative.page_count",
+      "op": ">=",
+      "value": 2,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "type": "wait_state",
+      "field": "client.creative.selected_tab",
+      "op": "!=",
+      "value": null,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "type": "wait_state",
+      "field": "client.creative.selected_tab_items",
+      "op": ">=",
+      "value": 1,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "type": "wait_state",
+      "field": "client.creative.next_button",
+      "op": "!=",
+      "value": null,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "GET",
+      "path": "/state",
+      "expect_status": 200,
+      "expect_json": {
+        "client": {
+          "gui_size": [
+            640,
+            360
+          ],
+          "creative": {
+            "prev_button": [
+              222,
+              62,
+              20,
+              20
+            ],
+            "next_button": [
+              397,
+              62,
+              20,
+              20
+            ]
+          }
+        }
+      },
+      "phase": "creative_inv",
+      "note": "Confirm 640x360 GUI size (1280x720, gui_scale 2) and exact '<'/'>' button bounds for 195x136 CreativeModeInventoryScreen."
+    },
+    {
       "method": "POST",
       "path": "/wait",
       "body": {
@@ -318,6 +386,85 @@
       "file": "01_creative_inventory.png",
       "max_checker_edges": 0,
       "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 407,
+        "y": 72,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "creative_inv",
+      "note": "Click '>' page button center (407, 72) in 640x360 GUI space (1280x720, gui_scale 2; bounds [397, 62, 20, 20])."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.creative.page",
+      "value": 1,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "type": "wait_state",
+      "field": "client.creative.selected_tab",
+      "op": "!=",
+      "value": null,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "type": "wait_state",
+      "field": "client.creative.selected_tab_items",
+      "op": ">=",
+      "value": 1,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "01_creative_page2.png",
+      "phase": "creative_inv"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "01_creative_page2.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 232,
+        "y": 72,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "creative_inv",
+      "note": "Click '<' page button center (232, 72) in 640x360 GUI space (1280x720, gui_scale 2; bounds [222, 62, 20, 20])."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.creative.page",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 50
     },
     {
       "method": "POST",

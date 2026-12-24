@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.CreativeTabPageLayout;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreAgent;
 import com.marrow.hostcore.HostCoreRuntime;
@@ -636,9 +637,16 @@ final class Mc264AgentDriver {
         appendCrosshair(sb, mc);
         sb.append(",\"creative\":");
         if (screen instanceof CreativeModeInventoryScreen) {
-            // CreativeModeInventoryScreen.selectedTab is private in 26.4.1; keep null with zero reflection.
-            sb.append("{\"tab_count\":").append(BuiltInRegistries.CREATIVE_MODE_TAB.size())
-                .append(",\"selected_tab\":null,\"page\":null}");
+            CreativeTabPageLayout.appendCreativeJson(
+                sb,
+                BuiltInRegistries.CREATIVE_MODE_TAB.size(),
+                CreativeTabPages.selectedTabId(),
+                CreativeTabPages.selectedTabItemCount(),
+                CreativeTabPages.currentPage(),
+                CreativeTabPages.pageCount(),
+                CreativeTabPages.prevButtonBounds(),
+                CreativeTabPages.nextButtonBounds()
+            );
         } else {
             sb.append("null");
         }

@@ -6,16 +6,25 @@ import com.marrow.hostcore.RenderFrameSync.CameraOverride;
 import com.marrow.hostcore.RenderFrameSync.Snapshot;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.CodeElement;
+import java.lang.classfile.FieldModel;
+import java.lang.classfile.MethodModel;
+import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -52,6 +61,7 @@ public final class InputDpiSyncTest {
         testRenderFrameSyncStateAndHostFrame();
         testCameraOverrideAndFiniteGuards();
         testRejectedHostFrameClearsStaleCameraOverride();
+        testCreativeStateJsonAndDriverWiring();
         System.out.println("[InputDpiSyncTest] ALL " + passed + " CHECKS PASSED");
     }
 
@@ -1050,6 +1060,153 @@ public final class InputDpiSyncTest {
         eq(HostAbi.CMD_INPUT_WRITE_OFF_DELTA_PITCH, 12, "CMD_INPUT_WRITE_OFF_DELTA_PITCH");
         eq(HostAbi.cmdMinPayloadBytes(HostAbi.CMD_INPUT_WRITE), 16, "cmdMinPayloadBytes(CMD_INPUT_WRITE)");
         eq(HostAbi.ABI_SCHEMA_HASH, 0xDDF946659267068CL, "ABI_SCHEMA_HASH preserved");
+    }
+
+    private static void testCreativeStateJsonAndDriverWiring() throws IOException {
+        // Exact 1280x720 @ gui_scale=2 (640x360 GUI) CreativeModeInventoryScreen (195x136) layout.
+        int leftPos = (640 - 195) / 2;
+        int topPos = (360 - 136) / 2;
+        int btnY = CreativeTabPageLayout.buttonY(topPos);
+        int size = CreativeTabPageLayout.BUTTON_SIZE;
+        int[] prev = new int[] { CreativeTabPageLayout.prevButtonX(leftPos), btnY, size, size };
+        int[] next = new int[] { CreativeTabPageLayout.nextButtonX(leftPos, 195), btnY, size, size };
+        eq(prev[0], 222, "640x360 prevButtonX");
+        eq(next[0], 397, "640x360 nextButtonX");
+        eq(btnY, 62, "640x360 buttonY");
+        eq(CreativeTabPageLayout.containsPoint(prev[0], prev[1], prev[2], prev[3], 232.0, 72.0) ? 1 : 0, 1,
+            "prev button center (232, 72) inside bounds");
+        eq(CreativeTabPageLayout.containsPoint(next[0], next[1], next[2], next[3], 407.0, 72.0) ? 1 : 0, 1,
+            "next button center (407, 72) inside bounds");
+
+        StringBuilder sb = new StringBuilder();
+        CreativeTabPageLayout.appendCreativeJson(sb, 18, "minecraft:building_blocks", 42, 0, 2, prev, next);
+        eqStr(
+            sb.toString(),
+            "{\"tab_count\":18,\"selected_tab\":\"minecraft:building_blocks\",\"selected_tab_items\":42,"
+                + "\"page\":0,\"page_count\":2,\"prev_button\":[222,62,20,20],\"next_button\":[397,62,20,20]}",
+            "multi-page creative JSON"
+        );
+
+        sb.setLength(0);
+        CreativeTabPageLayout.appendCreativeJson(sb, 14, "", -1, 0, 1, null, null);
+        eqStr(
+            sb.toString(),
+            "{\"tab_count\":14,\"selected_tab\":null,\"selected_tab_items\":null,"
+                + "\"page\":0,\"page_count\":1,\"prev_button\":null,\"next_button\":null}",
+            "single-page empty selected_tab and no items"
+        );
+
+        sb.setLength(0);
+        CreativeTabPageLayout.appendCreativeJson(sb, 14, null, 0, 0, 1, new int[] { 1, 2, 3 }, new int[] { 1, 2, 3, 4, 5 });
+        eqStr(
+            sb.toString(),
+            "{\"tab_count\":14,\"selected_tab\":null,\"selected_tab_items\":0,"
+                + "\"page\":0,\"page_count\":1,\"prev_button\":null,\"next_button\":null}",
+            "null selected_tab, zero items, and malformed bounds lengths"
+        );
+
+        sb.setLength(0);
+        CreativeTabPageLayout.appendCreativeJson(sb, -2, "mod:a\"b\\c\n\u0001", -5, 9, 0, null, null);
+        eqStr(
+            sb.toString(),
+            "{\"tab_count\":0,\"selected_tab\":\"mod:a\\\"b\\\\c\\n\\u0001\",\"selected_tab_items\":null,"
+                + "\"page\":0,\"page_count\":1,\"prev_button\":null,\"next_button\":null}",
+            "escaped selected_tab and clamped counts/page"
+        );
+
+        sb.setLength(0);
+        CreativeTabPageLayout.appendCreativeJson(sb, 25, "enderio:blocks", 12, -1, 3, prev, next);
+        eqStr(
+            sb.toString(),
+            "{\"tab_count\":25,\"selected_tab\":\"enderio:blocks\",\"selected_tab_items\":12,"
+                + "\"page\":0,\"page_count\":3,\"prev_button\":[222,62,20,20],\"next_button\":[397,62,20,20]}",
+            "negative page clamps to 0"
+        );
+
+        sb.setLength(0);
+        CreativeTabPageLayout.appendCreativeJson(sb, 25, "enderio:blocks", 12, 7, 3, prev, next);
+        eqStr(
+            sb.toString(),
+            "{\"tab_count\":25,\"selected_tab\":\"enderio:blocks\",\"selected_tab_items\":12,"
+                + "\"page\":2,\"page_count\":3,\"prev_button\":[222,62,20,20],\"next_button\":[397,62,20,20]}",
+            "high page clamps to page_count - 1"
+        );
+
+        boolean threwNpe = false;
+        try {
+            CreativeTabPageLayout.appendCreativeJson(null, 1, null, -1, 0, 1, null, null);
+        } catch (NullPointerException expected) {
+            threwNpe = true;
+        }
+        eq(threwNpe ? 1 : 0, 1, "null StringBuilder throws NPE");
+
+        // Verify compiled mc264 wiring and zero reflection when MARROW_MC264_CP was supplied.
+        Path mc264Dir = Path.of("host", "build", "core-classes-agent", "com", "marrow", "mc264");
+        Path driverClass = mc264Dir.resolve("Mc264AgentDriver.class");
+        Path pagesClass = mc264Dir.resolve("CreativeTabPages.class");
+        if (!Files.isRegularFile(driverClass) || !Files.isRegularFile(pagesClass)) {
+            return;
+        }
+        Set<String> driverCalls = new HashSet<>();
+        boolean driverUsesReflect = false;
+        ClassModel driverModel = ClassFile.of().parse(Files.readAllBytes(driverClass));
+        for (MethodModel method : driverModel.methods()) {
+            if (method.code().isPresent()) {
+                for (CodeElement el : method.code().get()) {
+                    if (el instanceof InvokeInstruction call) {
+                        String owner = call.owner().asInternalName();
+                        if (owner.startsWith("java/lang/reflect/")) {
+                            driverUsesReflect = true;
+                        }
+                        driverCalls.add(owner + "." + call.name().stringValue());
+                    }
+                }
+            }
+        }
+        eq(driverUsesReflect ? 1 : 0, 0, "Mc264AgentDriver uses zero reflection");
+        for (String needed : List.of(
+            "com/marrow/hostcore/CreativeTabPageLayout.appendCreativeJson",
+            "com/marrow/mc264/CreativeTabPages.selectedTabId",
+            "com/marrow/mc264/CreativeTabPages.selectedTabItemCount",
+            "com/marrow/mc264/CreativeTabPages.currentPage",
+            "com/marrow/mc264/CreativeTabPages.pageCount",
+            "com/marrow/mc264/CreativeTabPages.prevButtonBounds",
+            "com/marrow/mc264/CreativeTabPages.nextButtonBounds"
+        )) {
+            eq(driverCalls.contains(needed) ? 1 : 0, 1, "Mc264AgentDriver calls " + needed);
+        }
+
+        Set<String> volatileFields = new HashSet<>();
+        boolean pagesUsesReflect = false;
+        ClassModel pagesModel = ClassFile.of().parse(Files.readAllBytes(pagesClass));
+        for (FieldModel field : pagesModel.fields()) {
+            if ((field.flags().flagsMask() & ClassFile.ACC_VOLATILE) != 0) {
+                volatileFields.add(field.fieldName().stringValue());
+            }
+        }
+        for (MethodModel method : pagesModel.methods()) {
+            if (method.code().isPresent()) {
+                for (CodeElement el : method.code().get()) {
+                    if (el instanceof InvokeInstruction call
+                        && call.owner().asInternalName().startsWith("java/lang/reflect/")) {
+                        pagesUsesReflect = true;
+                    }
+                }
+            }
+        }
+        eq(pagesUsesReflect ? 1 : 0, 0, "CreativeTabPages uses zero reflection");
+        for (String fieldName : List.of(
+            "currentPage", "pageCount", "selectedTabId", "lastSelectedTab", "activeScreen", "prevButton", "nextButton"
+        )) {
+            eq(volatileFields.contains(fieldName) ? 1 : 0, 1, "CreativeTabPages." + fieldName + " is volatile");
+        }
+    }
+
+    private static void eqStr(String actual, String expected, String msg) {
+        if (!expected.equals(actual)) {
+            throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
+        }
+        passed++;
     }
 
     private static void eq(long actual, long expected, String msg) {

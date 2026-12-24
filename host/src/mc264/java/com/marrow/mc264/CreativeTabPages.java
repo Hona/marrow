@@ -1,6 +1,7 @@
 package com.marrow.mc264;
 
 import com.marrow.hostcore.CreativeTabPageLayout;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
@@ -43,10 +44,10 @@ public final class CreativeTabPages {
     private static volatile String selectedTabId = "";
 
     private static CreativeTabPageLayout.Plan<CreativeModeTab> activePlan;
-    private static CreativeModeTab lastSelectedTab;
-    private static CreativeModeInventoryScreen activeScreen;
-    private static Button prevButton;
-    private static Button nextButton;
+    private static volatile CreativeModeTab lastSelectedTab;
+    private static volatile CreativeModeInventoryScreen activeScreen;
+    private static volatile Button prevButton;
+    private static volatile Button nextButton;
     private static int barLeftPos;
     private static int barImageWidth;
     private static int barButtonY;
@@ -70,6 +71,37 @@ public final class CreativeTabPages {
     /** Returns the registry ID of the most recently shown creative tab, or {@code ""} if none. */
     public static String selectedTabId() {
         return selectedTabId;
+    }
+
+    /**
+     * Returns the display item count of the most recently shown creative tab, or {@code -1} when
+     * no tab is selected.
+     */
+    public static int selectedTabItemCount() {
+        CreativeModeTab tab = lastSelectedTab;
+        if (tab == null) {
+            return -1;
+        }
+        Collection<?> items = tab.getDisplayItems();
+        return items != null ? items.size() : 0;
+    }
+
+    /**
+     * Returns {@code [x, y, width, height]} of the {@code <} page button in logical GUI
+     * coordinates while a multi-page creative screen is active, or {@code null} otherwise.
+     * Intended to be read on the render thread.
+     */
+    public static int[] prevButtonBounds() {
+        return buttonBounds(prevButton);
+    }
+
+    /**
+     * Returns {@code [x, y, width, height]} of the {@code >} page button in logical GUI
+     * coordinates while a multi-page creative screen is active, or {@code null} otherwise.
+     * Intended to be read on the render thread.
+     */
+    public static int[] nextButtonBounds() {
+        return buttonBounds(nextButton);
     }
 
     /**
@@ -358,6 +390,13 @@ public final class CreativeTabPages {
             pageFlipPending = false;
             selectFirstOnFlip = false;
         }
+    }
+
+    private static int[] buttonBounds(Button button) {
+        if (activeScreen == null || pageCount <= 1 || button == null) {
+            return null;
+        }
+        return new int[] { button.getX(), button.getY(), button.getWidth(), button.getHeight() };
     }
 
     private static boolean isOverPageButtons(CreativeModeInventoryScreen screen, double mouseX, double mouseY) {

@@ -218,6 +218,63 @@ public final class CreativeTabPageLayout {
     }
 
     /**
+     * Appends the {@code client.creative} telemetry JSON object to {@code sb}.
+     *
+     * <p>Emits {@code tab_count}, {@code selected_tab} (escaped JSON string, or {@code null} when
+     * {@code null} or empty), {@code selected_tab_items} (non-negative count, or {@code null} when
+     * negative), {@code page} (zero-based, clamped to {@code [0, page_count - 1]}),
+     * {@code page_count} ({@code >= 1}), {@code prev_button}, and {@code next_button}
+     * ({@code [x,y,w,h]} in logical GUI coordinates, or {@code null} when absent or not length 4).
+     */
+    public static void appendCreativeJson(
+        StringBuilder sb,
+        int tabCount,
+        String selectedTabId,
+        int selectedTabItems,
+        int page,
+        int pageCount,
+        int[] prevBounds,
+        int[] nextBounds
+    ) {
+        Objects.requireNonNull(sb, "sb");
+        int safePageCount = Math.max(1, pageCount);
+        int safePage = clampPage(page, safePageCount);
+        sb.append("{\"tab_count\":").append(Math.max(0, tabCount));
+        sb.append(",\"selected_tab\":");
+        if (selectedTabId != null && !selectedTabId.isEmpty()) {
+            HostCoreRuntime.appendJsonString(sb, selectedTabId);
+        } else {
+            sb.append("null");
+        }
+        sb.append(",\"selected_tab_items\":");
+        if (selectedTabItems >= 0) {
+            sb.append(selectedTabItems);
+        } else {
+            sb.append("null");
+        }
+        sb.append(",\"page\":").append(safePage);
+        sb.append(",\"page_count\":").append(safePageCount);
+        sb.append(",\"prev_button\":");
+        appendBoundsJson(sb, prevBounds);
+        sb.append(",\"next_button\":");
+        appendBoundsJson(sb, nextBounds);
+        sb.append('}');
+    }
+
+    private static void appendBoundsJson(StringBuilder sb, int[] bounds) {
+        if (bounds == null || bounds.length != 4) {
+            sb.append("null");
+            return;
+        }
+        sb.append('[')
+            .append(bounds[0]).append(',')
+            .append(bounds[1]).append(',')
+            .append(bounds[2]).append(',')
+            .append(bounds[3])
+            .append(']');
+    }
+
+    /**
      * Partitions {@code allTabs} into page {@code 0} (vanilla + pinned in exact input order),
      * pinned tabs, and deterministically ordered mod tabs (10 per page on pages {@code 1..N-1}).
      *
