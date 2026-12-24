@@ -2613,6 +2613,24 @@ priv fn sim_known_max_stack_locked(
     .None
 }
 
+priv fn sim_drop_stale_item_details_locked(
+    mut st: SimState,
+    player_id: u32,
+    slot: u16,
+    prev: StackHandle,
+    next: StackHandle,
+) {
+    if st.player_item_details.len() == 0u64 || stack_handle_is_empty(prev) {
+        return
+    }
+    if stack_handle_is_empty(next)
+        || prev.key.bits != next.key.bits
+        || sim_stack_meta_id(prev) != sim_stack_meta_id(next)
+    {
+        let _prev: Option<SimItemDetails> = st.player_item_details.remove(sim_player_item_key(player_id, slot))
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn sim_consume_fault_locked(mut st: SimState, bit: u8) -> bool {
     if (st.faults.mask & bit) == 0u8 || st.faults.count == 0u16 {

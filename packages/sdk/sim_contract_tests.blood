@@ -510,8 +510,71 @@ test "set_player_slot and set_carried enforce explicitly known max_stack from pl
 
         // A stateful stack with a different meta_id is not falsely capped by the plain stack's details.
         assert WorldWrite.set_player_slot(1u32, 6u16, StackHandle { key: pearl, amount: 32i64, aux_val: 9u64 })
-        // Replacing a slot with a different item is not capped by the previous item's details.
+        // Replacing a slot with a different item clears the previous item's details so later
+        // writes of the new item are never falsely capped by the old max_stack = 1.
         assert WorldWrite.set_player_slot(1u32, 1u16, StackHandle { key: cobble, amount: 64i64, aux_val: 0u64 })
+        assert WorldRead.player_item_details(1u32, 1u16) is .None
+        assert WorldWrite.set_player_slot(1u32, 1u16, StackHandle { key: cobble, amount: 32i64, aux_val: 0u64 })
+        assert WorldWrite.set_player_slot(1u32, 5u16, StackHandle { key: cobble, amount: 32i64, aux_val: 0u64 })
+        assert WorldWrite.set_carried(1u32, StackHandle { key: cobble, amount: 32i64, aux_val: 0u64 })
+        // Same (key, meta_id) count update on slot 0 kept pearl's details intact.
+        assert WorldRead.player_item_details(1u32, 0u16).is_some()
+        assert !WorldWrite.set_player_slot(1u32, 0u16, StackHandle { key: pearl, amount: 17i64, aux_val: 0u64 })
+    }
+
+    // Faulted set_player_slot must NOT clear existing player_item_details.
+    sim_set_faults(s, SimFaultConfig.fail_next(SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+    provide { SimHost(s) } {
+        assert !WorldWrite.set_player_slot(1u32, 0u16, StackHandle { key: cobble, amount: 64i64, aux_val: 0u64 })
+        assert WorldRead.player_item_details(1u32, 0u16).is_some()
+        assert !WorldWrite.set_player_slot(1u32, 0u16, StackHandle { key: pearl, amount: 17i64, aux_val: 0u64 })
+
+        // Clear-then-reuse drops slot 0 details so subsequent writes are uncapped.
+        assert WorldWrite.set_player_slot(1u32, 0u16, stack_handle_empty())
+        assert WorldRead.player_item_details(1u32, 0u16) is .None
+        assert WorldWrite.set_player_slot(1u32, 0u16, StackHandle { key: pearl, amount: 32i64, aux_val: 0u64 })
+        assert WorldWrite.set_player_slot(1u32, 0u16, StackHandle { key: pearl, amount: 24i64, aux_val: 0u64 })
+    }
+
+    // meta_id replacement on the same item key drops stale details.
+    let pearl_d2: SimItemDetails = sim_item_details_new(16u32, 0u32, 0u32, 0u64, 0u32, "Ender Pearl", "", [], [], "", "", [])
+    sim_set_player_item_details(s, 1u32, 0u16, move pearl_d2)
+    provide { SimHost(s) } {
+        assert WorldWrite.set_player_slot(1u32, 0u16, StackHandle { key: pearl, amount: 32i64, aux_val: 9u64 })
+        assert WorldRead.player_item_details(1u32, 0u16) is .None
+        assert WorldWrite.set_player_slot(1u32, 0u16, StackHandle { key: pearl, amount: 40i64, aux_val: 9u64 })
+    }
+
+    // Pre-seeding details on an empty slot is preserved when that slot is first populated.
+    let pick_pre: SimItemDetails = sim_item_details_new(1u32, 0u32, 1561u32, 0u64, 0u32, "Diamond Pickaxe", "", [], [], "", "", [])
+    sim_set_player_item_details(s, 1u32, 7u16, move pick_pre)
+    provide { SimHost(s) } {
+        assert WorldWrite.set_player_slot(1u32, 7u16, StackHandle { key: pick, amount: 1i64, aux_val: 0u64 })
+        assert WorldRead.player_item_details(1u32, 7u16).is_some()
+        assert !WorldWrite.set_player_slot(1u32, 7u16, StackHandle { key: pick, amount: 2i64, aux_val: 0u64 })
+        assert WorldWrite.set_player_slot(1u32, 7u16, stack_handle_empty())
+    }
+
+    // Slot 41 (carried) read parity, fault preservation, and stale-detail eviction on replacement.
+    let pick_one: StackHandle = StackHandle { key: pick, amount: 1i64, aux_val: 0u64 }
+    provide { SimHost(s) } {
+        assert WorldWrite.set_carried(1u32, pick_one)
+        assert WorldRead.player_slot_get(1u32, 41u16) == pick_one
+        assert WorldRead.player_slot_get(1u32, 42u16) == stack_handle_empty()
+    }
+    let pick_cur: SimItemDetails = sim_item_details_new(1u32, 0u32, 1561u32, 0u64, 0u32, "Diamond Pickaxe", "", [], [], "", "", [])
+    sim_set_player_item_details(s, 1u32, 41u16, move pick_cur)
+    sim_set_faults(s, SimFaultConfig.fail_next(SIM_FAULT_SET_CARRIED, 1u16))
+    provide { SimHost(s) } {
+        assert !WorldWrite.set_carried(1u32, StackHandle { key: cobble, amount: 64i64, aux_val: 0u64 })
+        assert WorldRead.player_item_details(1u32, 41u16).is_some()
+        assert !WorldWrite.set_carried(1u32, StackHandle { key: pick, amount: 2i64, aux_val: 0u64 })
+        assert WorldWrite.set_carried(1u32, StackHandle { key: cobble, amount: 64i64, aux_val: 0u64 })
+        assert WorldRead.player_item_details(1u32, 41u16) is .None
+        assert WorldWrite.set_carried(1u32, StackHandle { key: cobble, amount: 32i64, aux_val: 0u64 })
+        assert WorldRead.player_slot_get(1u32, 41u16) == StackHandle { key: cobble, amount: 32i64, aux_val: 0u64 }
+        assert WorldWrite.set_carried(1u32, stack_handle_empty())
+        assert WorldRead.player_slot_get(1u32, 41u16) == stack_handle_empty()
     }
 }
 

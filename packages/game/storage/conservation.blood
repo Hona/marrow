@@ -1130,7 +1130,7 @@ pub fn DdminState.best(d: DdminState) -> Vec<u64> {
 /// Returns `true` when `d` has finished shrinking or reached `max_probes`.
 @budget(max_heap_allocs: 0)
 pub fn DdminState.is_done(d: DdminState) -> bool {
-    d.phase == DDMIN_PHASE_DONE && !d.has_pending
+    !d.has_pending && (d.phase == DDMIN_PHASE_DONE || (d.max_probes > 0u64 && d.probes >= d.max_probes))
 }
 
 /// Emits the next candidate index sequence to test, or `.None` when shrinking is complete.
@@ -2209,6 +2209,9 @@ pub fn fuzz_container_session(seed: u64, runs: u64, steps: u64) -> ContainerFuzz
                 shrunk_actions.push(steps_all[best.step_indices[bs]])
                 bs += 1u64
             }
+            let (best_kind, _, _, _, _, best_deltas): (ViolationKind, u64, u64, u64, u16, Vec<MassDelta>) =
+                cf_eval_episode(init_all.view_of(), best.inv_indices.view_of(), steps_all.view_of(), best.step_indices.view_of())
+            let final_deltas: Vec<MassDelta> = if best_kind == kind { move best_deltas } else { move deltas }
             let shrunk_len: u64 = shrunk_actions.len()
             let failure: ContainerFuzzFailure = ContainerFuzzFailure {
                 kind,
@@ -2218,7 +2221,7 @@ pub fn fuzz_container_session(seed: u64, runs: u64, steps: u64) -> ContainerFuzz
                 shrunk_steps: shrunk_len,
                 shrunk_init: move shrunk_init,
                 shrunk_actions: move shrunk_actions,
-                deltas: move deltas,
+                deltas: move final_deltas,
             }
             return ContainerFuzzReport {
                 ok: false,

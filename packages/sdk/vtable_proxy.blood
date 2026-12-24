@@ -3776,6 +3776,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             let .Some(idx) = find_player_idx(st, player_id) else {
                 return stack_handle_empty()
             }
+            if slot == SIM_CARRIED_SLOT {
+                return st.players[idx].cursor
+            }
             let si: u64 = slot.to_u64()
             if si < st.players[idx].inv.len() { st.players[idx].inv[si] } else { stack_handle_empty() }
         })
@@ -4729,11 +4732,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if sim_consume_fault_locked(mut st, SIM_FAULT_SET_PLAYER_SLOT) {
                 return false
             }
-            st.players[idx].inv[si] = if stack_handle_is_empty(stack) {
+            let next: StackHandle = if stack_handle_is_empty(stack) {
                 stack_handle_empty()
             } else {
                 stack
             }
+            sim_drop_stale_item_details_locked(mut st, player_id, slot, prev, next)
+            st.players[idx].inv[si] = next
             true
         })
     }
@@ -4754,11 +4759,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if sim_consume_fault_locked(mut st, SIM_FAULT_SET_CARRIED) {
                 return false
             }
-            st.players[idx].cursor = if stack_handle_is_empty(stack) {
+            let next: StackHandle = if stack_handle_is_empty(stack) {
                 stack_handle_empty()
             } else {
                 stack
             }
+            sim_drop_stale_item_details_locked(mut st, player_id, SIM_CARRIED_SLOT, prev, next)
+            st.players[idx].cursor = next
             true
         })
     }
