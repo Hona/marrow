@@ -420,6 +420,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final WorldMetaCodec.SignSyncTracker clientSignSync = new WorldMetaCodec.SignSyncTracker();
     private final WorldMetaCodec.BlockAckTracker clientBlockAcks = new WorldMetaCodec.BlockAckTracker();
     final Mc264WorldIdentity worldIdentity = new Mc264WorldIdentity();
+    final Mc264XraySync xraySync = new Mc264XraySync();
     static Mc264Adapter activeAdapter() { return active; }
     HostCoreRuntime hostRuntime() { return runtime; }
     MinecraftServer activeServer() { return server; }
@@ -7013,6 +7014,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.lastMenuInstance = null;
         ad.resetClientWorldMetaLocal();
         ad.worldIdentity.onClientDisconnect(ad.runtime, ad.server != null);
+        ad.xraySync.onClientDisconnect(ad.runtime, ad.currentClientConnection());
         if (ad.server == null) {
             ad.clientBlockAcks.resetAll();
             ad.runtime.clearWorldMetaMirror();
@@ -7788,6 +7790,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         boolean wasMarrow = ad.isMarrowScreenActive();
+        if (wireAction == InputDpiNormalizer.KEY_ACTION_PRESS
+            && key == ad.xraySync.keyCode()
+            && !wasMarrow
+            && (mods & (InputDpiNormalizer.MOD_CTRL | InputDpiNormalizer.MOD_ALT | InputDpiNormalizer.MOD_SUPER)) == 0) {
+            Minecraft mc = ad.client;
+            if (mc != null && mc.level != null && mc.gui != null && mc.gui.screen() == null
+                && !InputConstants.isKeyDown(InputConstants.KEY_F3)) {
+                boolean shift = (mods & InputDpiNormalizer.MOD_SHIFT) != 0;
+                boolean isRemote = ad.server == null;
+                if (ad.xraySync.onClientKeyToggle(ad.runtime, shift, isRemote, isRemote ? ad.currentClientConnection() : null)) {
+                    return true;
+                }
+            }
+        }
         boolean cancelled = ad.dispatchInput(HostAbi.EV_KEY, mods, key, wireAction, event.key());
         // Keep F2/F3/F11 working while MarrowScreen absorbs gameplay keys; swallow the key if it
         // just closed the Marrow screen (so Esc does not open the pause menu) or before attach.
@@ -10066,6 +10082,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             ad.bulkNet.onServerTickAfter(srv);
             ad.worldQuery.onServerTickAfter(srv);
+            ad.xraySync.onServerTick(srv, ad.runtime);
             ad.syncServerWorldProbes();
             if (ad.runtime.isAgentEnabled()) {
                 Mc264ServerState.publish(srv, ad.runtime);
@@ -10172,6 +10189,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.acts.stop(srv);
             ad.bulkNet.onServerStop();
             ad.worldQuery.onServerStop();
+            ad.xraySync.onServerStop(ad.runtime);
             Mc264WorldgenAdditions.reset();
             EntityMoves.stop(srv);
             ad.serverPlayerInvHashes.clear();
@@ -10481,7 +10499,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return true;
         }
         if (PackSyncCodec.CHANNEL_XRAY.equals(channel)) {
-            // Reserved host-only X-Ray channel; never forwarded to mods or PacketArena.
+            ad.xraySync.onServerPayload(ad.server, player, data, ad.runtime);
             return true;
         }
         if (BulkNetScheduler.CHANNEL.equals(channel)) {
@@ -10848,6 +10866,31 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (WorldIdentity.isReservedChannel(channel)) {
             return Mc264WorldIdentityClient.onClientWorldIdPayload(ad, listener, data);
         }
+        if (PackSyncCodec.CHANNEL_XRAY.equals(channel)) {
+            Minecraft mc = ad.client;
+            if (mc != null && ad.server == null && ad.xraySync.isClientSubscribedRemote()) {
+                PackSyncCodec.Mxr1Message decoded = Mc264XraySync.decodeClientPayload(data);
+                if (decoded == null) {
+                    ad.runtime.diagnostics().warn(
+                        "XRAY_S2C_INVALID",
+                        "Dropped malformed MXR1 S2C frame len=" + data.length
+                    );
+                } else {
+                    mc.execute(() -> {
+                        if (ad.xraySync.applyClientPayload(decoded, data, ad.server == null, ad.runtime)
+                            == Mc264XraySync.ClientPayloadOutcome.DENIED_REQUIRES_OP
+                            && mc.gui != null && mc.gui.hud != null && mc.gui.hud.getChat() != null) {
+                            mc.gui.hud.getChat().addClientSystemMessage(
+                                Component.literal("[Marrow] ").withStyle(net.minecraft.ChatFormatting.RED)
+                                    .append(Component.literal("Factory X-Ray requires operator permission (level 2).")
+                                        .withStyle(net.minecraft.ChatFormatting.YELLOW))
+                            );
+                        }
+                    });
+                }
+            }
+            return true;
+        }
         if (PackSyncCodec.isReservedChannel(channel)) {
             // Reserved host-only channels; never forwarded to mods or PacketArena.
             return true;
@@ -11181,6 +11224,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.serverItemDetails.removePlayer(eid, ad.runtime);
             ad.runtime.playerInvSync().removePlayer(eid);
             ad.bulkNet.onPlayerLeave(player);
+            ad.xraySync.onPlayerLeave(player.getUUID(), ad.runtime);
         }
         // Dismount before PlayerList.remove saves playerdata or applies UNLOADED_WITH_PLAYER so a
         // non-saveable MarrowEntity (even nested under a saveable root vehicle) is never written

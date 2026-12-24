@@ -1,0 +1,294 @@
+namespace runtime
+
+// Unit and integration tests for `xray_overlay.blood` and `mrhi_emit.blood` X-Ray helpers:
+// - Two-pass depth cue (0.38 PIPE_VFX_XRAY + 0.95 PIPE_VFX_ALPHA) and RGBA8_UNORM LE packing
+// - 4,096-quad hard cap (2,048 logical quads/pass = 384 KiB VBO + 96 KiB IBO)
+// - Camera-relative f64 subtraction at huge coordinates (x = 29,999,000)
+// - Multi-face block grouping, vanilla pips, face badges, fill bar, animated chevrons, adjacent struts
+// - `mrhi_append_xray_draws` + `build_mrhi_vfx_stream` pipeline handles and coalesced render pass
+// - `xray_pick_target` ray-AABB and `xray_project_to_screen` reverse-Z projection
+// - Native 0px HUD plate (`xray.plate`, `xray.target`, `xray.mods`), no mouse capture, hidden under F1
+
+priv fn xr_test_port(x: i32, y: i32, z: i32, face: u8, dom: u8, state: u8, is_van: bool, fill: u16, in_r: u32, out_r: u32) -> XrayPortSample {
+    let fl: u8 = (if is_van { wire.MXR1_PORT_FLAG_VANILLA } else { 0u8 }) | 0x06u8
+    XrayPortSample {
+        dim: 0i32,
+        x, y, z,
+        face,
+        domain: dom,
+        state,
+        flags: fl,
+        fill_permille: fill,
+        owner_slot: if is_van { PORT_TELEM_VANILLA_OWNER } else { 0u16 },
+        in_rate_per_s: in_r,
+        out_rate_per_s: out_r,
+        res_hash_lo: 0x1234u32,
+        pulsing: state == wire.MXR1_STATE_QUARANTINED,
+        amount: fill.to_i64(),
+        capacity: 1000i64,
+        sync_rate_per_s: 0u32,
+    }
+}
+
+test "xray_overlay two-pass colors, huge-coord f64 precision, and 4096-quad hard cap" {
+    // 1. Two-pass RGBA8_UNORM LE packing (#6BD586 flowing -> [0x6B, 0xD5, 0x86, alpha]).
+    let b: XrayBatch = XrayBatch.new(16u64)
+    assert XrayBatch.push_quad(
+        mut b,
+        math.v3(0.0f32, 0.0f32, 1.0f32),
+        math.v3(1.0f32, 0.0f32, 1.0f32),
+        math.v3(1.0f32, 1.0f32, 1.0f32),
+        math.v3(0.0f32, 1.0f32, 1.0f32),
+        xray_state_color(wire.MXR1_STATE_FLOWING),
+        1.0f32,
+    )
+    assert b.xray_verts[20u64] == 0x6Bu8 && b.xray_verts[21u64] == 0xD5u8 && b.xray_verts[22u64] == 0x86u8
+    assert b.alpha_verts[20u64] == 0x6Bu8 && b.alpha_verts[21u64] == 0xD5u8 && b.alpha_verts[22u64] == 0x86u8
+    // round(0.38 * 255) = 97, round(0.95 * 255) = 242.
+    assert b.xray_verts[23u64] == 97u8
+    assert b.alpha_verts[23u64] == 242u8
+    assert XrayBatch.total_quads(b) == 2u64
+
+    // 2. Huge coordinate camera-relative f64 subtraction (zero jitter at 29,999,000).
+    let hp: Vec<XrayPortSample> = Vec.new<XrayPortSample>()
+    hp.push(xr_test_port(29_999_000i32, 64i32, -29_999_000i32, world_mirror.FACE_NONE, 0u8, wire.MXR1_STATE_FLOWING, false, 500u16, 10u32, 0u32))
+    let no_e: Vec<XrayEdgeSample> = Vec.new<XrayEdgeSample>()
+    let hb: XrayBatch = xray_build_3d_batch(hp.view_of(), no_e.view_of(), 29_999_000.25f64, 64.0f64, -29_999_004.0f64, 0.0f32, 0.0f32, 48u32, 0u64, XRAY_MAX_PASS_QUADS)
+    assert hb.quads == 14u64 // 12 wire box + 2 fill bar
+    let vx0: f32 = std.f32.from_bits(wire.get_u32_le(hb.xray_verts, 0u64))
+    let vz0: f32 = std.f32.from_bits(wire.get_u32_le(hb.xray_verts, 8u64))
+    assert std.f32.abs(vx0 - (-0.256f32)) < 0.05f32
+    assert std.f32.abs(vz0 - 3.994f32) < 0.05f32
+
+    // 3. Hard cap: 400 distinct blocks (400 * 16 = 6,400 logical quads) clamps to <= 2,048/pass (4,096 total).
+    let many: Vec<XrayPortSample> = Vec.new<XrayPortSample>()
+    let i: i32 = 0i32
+    while i < 400i32 {
+        many.push(xr_test_port(i % 20i32, 64i32, i / 20i32, world_mirror.FACE_UP, 2u8, wire.MXR1_STATE_FLOWING, false, 800u16, 100u32, 0u32))
+        i += 1i32
+    }
+    let mb: XrayBatch = xray_build_3d_batch(many.view_of(), no_e.view_of(), 10.0f64, 66.0f64, 10.0f64, 0.0f32, 0.0f32, 48u32, 123_456u64, 99999u64)
+    assert mb.quads <= XRAY_MAX_PASS_QUADS
+    assert XrayBatch.total_quads(mb) <= XRAY_MAX_TOTAL_QUADS
+    assert mb.xray_verts.len() + mb.alpha_verts.len() <= 384u64 * 1024u64
+    assert mb.indices.len() * 4u64 * 2u64 <= 96u64 * 1024u64
+    assert mb.quads > 2000u64
+}
+
+test "xray_overlay grouping, adjacent struts, animated chevrons, and MRHI stream emission" {
+    // 6 faces on the same block emit 1 wireframe box (12) + 2 fill bar + 6*2 badges = 26 quads (not 6*12).
+    let p6: Vec<XrayPortSample> = Vec.new<XrayPortSample>()
+    let f: u8 = 0u8
+    while f < 6u8 {
+        p6.push(xr_test_port(0i32, 64i32, 4i32, f, 2u8, wire.MXR1_STATE_IDLE, false, 1000u16, 0u32, 0u32))
+        f += 1u8
+    }
+    let no_e: Vec<XrayEdgeSample> = Vec.new<XrayEdgeSample>()
+    let b6: XrayBatch = xray_build_3d_batch(p6.view_of(), no_e.view_of(), 0.5f64, 64.5f64, 0.0f64, 0.0f32, 0.0f32, 48u32, 0u64, XRAY_MAX_PASS_QUADS)
+    assert b6.quads == 26u64
+
+    // Two adjacent same-domain PortBus blocks emit 1 dim connecting strut; different-domain emits 0.
+    let adj_same: Vec<XrayPortSample> = Vec.new<XrayPortSample>()
+    adj_same.push(xr_test_port(0i32, 64i32, 4i32, world_mirror.FACE_NONE, 2u8, wire.MXR1_STATE_IDLE, false, 1000u16, 0u32, 0u32))
+    adj_same.push(xr_test_port(1i32, 64i32, 4i32, world_mirror.FACE_NONE, 2u8, wire.MXR1_STATE_IDLE, false, 1000u16, 0u32, 0u32))
+    let bs: XrayBatch = xray_build_3d_batch(adj_same.view_of(), no_e.view_of(), 0.5f64, 64.5f64, 0.0f64, 0.0f32, 0.0f32, 48u32, 0u64, XRAY_MAX_PASS_QUADS)
+    assert bs.quads == 29u64 // 2 * (12 + 2) + 1 strut
+
+    let adj_diff: Vec<XrayPortSample> = Vec.new<XrayPortSample>()
+    adj_diff.push(xr_test_port(0i32, 64i32, 4i32, world_mirror.FACE_NONE, 2u8, wire.MXR1_STATE_IDLE, false, 1000u16, 0u32, 0u32))
+    adj_diff.push(xr_test_port(1i32, 64i32, 4i32, world_mirror.FACE_NONE, 1u8, wire.MXR1_STATE_IDLE, false, 1000u16, 0u32, 0u32))
+    let bd: XrayBatch = xray_build_3d_batch(adj_diff.view_of(), no_e.view_of(), 0.5f64, 64.5f64, 0.0f64, 0.0f32, 0.0f32, 48u32, 0u64, XRAY_MAX_PASS_QUADS)
+    assert bd.quads == 28u64
+
+    // Active edge replaces the dim strut and animates its chevron with HF_WALL_TIME_NS.
+    let edges: Vec<XrayEdgeSample> = Vec.new<XrayEdgeSample>()
+    edges.push(XrayEdgeSample {
+        sx: 0i32, sy: 64i32, sz: 4i32, dx: 1i32, dy: 64i32, dz: 4i32,
+        sface: world_mirror.FACE_EAST, dface: world_mirror.FACE_WEST,
+        domain: 2u8, state: wire.MXR1_STATE_FLOWING, rate_per_s: 200u32,
+    })
+    let bt0: XrayBatch = xray_build_3d_batch(adj_same.view_of(), edges.view_of(), 0.5f64, 64.5f64, 0.0f64, 0.0f32, 0.0f32, 48u32, 0u64, XRAY_MAX_PASS_QUADS)
+    let bt1: XrayBatch = xray_build_3d_batch(adj_same.view_of(), edges.view_of(), 0.5f64, 64.5f64, 0.0f64, 0.0f32, 0.0f32, 48u32, 200_000_000u64, XRAY_MAX_PASS_QUADS)
+    assert bt0.quads == 31u64 // 1 spine + 2 chevron wings + 2*(12+2), no strut
+    assert bt0.xray_verts != bt1.xray_verts
+
+    // Starved edge chevron stays stationary across wall_time_ns.
+    let sedges: Vec<XrayEdgeSample> = Vec.new<XrayEdgeSample>()
+    sedges.push(XrayEdgeSample {
+        sx: 0i32, sy: 64i32, sz: 4i32, dx: 1i32, dy: 64i32, dz: 4i32,
+        sface: world_mirror.FACE_EAST, dface: world_mirror.FACE_WEST,
+        domain: 2u8, state: wire.MXR1_STATE_STARVED, rate_per_s: 0u32,
+    })
+    let st0: XrayBatch = xray_build_3d_batch(adj_same.view_of(), sedges.view_of(), 0.5f64, 64.5f64, 0.0f64, 0.0f32, 0.0f32, 48u32, 0u64, XRAY_MAX_PASS_QUADS)
+    let st1: XrayBatch = xray_build_3d_batch(adj_same.view_of(), sedges.view_of(), 0.5f64, 64.5f64, 0.0f64, 0.0f32, 0.0f32, 48u32, 200_000_000u64, XRAY_MAX_PASS_QUADS)
+    assert st0.xray_verts == st1.xray_verts
+
+    // MRHI stream emits PIPE_VFX_XRAY (0x4000_000B) then PIPE_VFX_ALPHA (6) in one render pass.
+    let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    assert mrhi_append_xray_draws(mut vfx, move bt0.xray_verts, move bt0.alpha_verts, move bt0.indices)
+    let buf: Vec<u8> = Vec.filled<u8>(32768u64, 0u8)
+    let no_bones: Vec<marrow.BoneUpload> = Vec.new<marrow.BoneUpload>()
+    let n: u64 = build_mrhi_vfx_stream(vfx, no_bones.view_of(), 1280u32, 720u32, mut buf)
+    assert n > rhi.MRHI_HEADER_BYTES
+    let pipes: Vec<u64> = Vec.new<u64>()
+    let begins: u32 = 0u32
+    let draws: u32 = 0u32
+    let cur: u64 = rhi.MRHI_HEADER_BYTES
+    while cur < n {
+        let op: u16 = wire.get_u16_le(buf, cur)
+        let plen: u64 = wire.get_u32_le(buf, cur + 4u64).to_u64()
+        if op == rhi.CMD_BEGIN_PASS { begins += 1u32 }
+        if op == rhi.CMD_SET_PIPELINE { pipes.push(wire.get_u64_le(buf, cur + 8u64)) }
+        if op == rhi.CMD_DRAW_INDEXED { draws += 1u32 }
+        cur += ((8u64 + plen + 7u64) / 8u64) * 8u64
+    }
+    assert begins == 1u32 && draws == 2u32 && pipes.len() == 2u64
+    assert pipes[0u64] == rhi.MRHI_HANDLE_PIPE_VFX_XRAY
+    assert pipes[1u64] == rhi.MRHI_HANDLE_PIPE_VFX_ALPHA
+}
+
+test "xray_overlay ray-AABB picking and reverse-Z 3D-to-2D projection" {
+    let ports: Vec<XrayPortSample> = Vec.new<XrayPortSample>()
+    ports.push(xr_test_port(0i32, 64i32, 10i32, world_mirror.FACE_NONE, 0u8, wire.MXR1_STATE_IDLE, false, 0u16, 0u32, 0u32))
+    ports.push(xr_test_port(0i32, 64i32, 4i32, world_mirror.FACE_NONE, 0u8, wire.MXR1_STATE_FLOWING, false, 500u16, 10u32, 0u32))
+    let hit: XrayTargetHit = xray_pick_target(ports.view_of(), 0.5f64, 64.5f64, 0.5f64, 0.0f32, 0.0f32, 48.0f64)
+    assert hit.hit && hit.z == 4i32 && std.f64.abs(hit.dist - 3.5f64) < 1.0e-4f64
+    let miss: XrayTargetHit = xray_pick_target(ports.view_of(), 0.5f64, 64.5f64, 0.5f64, 180.0f32, 0.0f32, 48.0f64)
+    assert !miss.hit
+
+    // Identity MV, infinite reverse-Z perspective (near = 0.05, z_ndc = near / -z_view, w = -z_view).
+    let mv: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let proj: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, -1.0f32,
+        0.0f32, 0.0f32, 0.05f32, 0.0f32,
+    ]
+    let .Some((cx, cy)) = xray_project_to_screen(mv, proj, 0.0f64, 2.0f64, -10.0f64, 640.0f32, 360.0f32) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(cx - 320.0f32) < 0.01f32
+    assert cy < 180.0f32 // +Y in view space maps toward top of screen
+
+    // Y-flipped Vulkan projection (m11 < 0) also maps +Y toward top of screen.
+    let proj_flip: [f32; 16] = proj
+    proj_flip[5u64] = -1.0f32
+    let .Some((_fx, fy)) = xray_project_to_screen(mv, proj_flip, 0.0f64, 2.0f64, -10.0f64, 640.0f32, 360.0f32) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(fy - cy) < 0.01f32
+
+    // Behind camera (w <= 0), closer than near plane (ndc_z > 1), and zero projection all return .None.
+    assert xray_project_to_screen(mv, proj, 0.0f64, 0.0f64, 5.0f64, 640.0f32, 360.0f32).is_none()
+    assert xray_project_to_screen(mv, proj, 0.0f64, 0.0f64, -0.02f64, 640.0f32, 360.0f32).is_none()
+    let zero_m: [f32; 16] = [0.0f32; 16]
+    assert xray_project_to_screen(mv, zero_m, 0.0f64, 0.0f64, -5.0f64, 640.0f32, 360.0f32).is_none()
+}
+
+test "xray_overlay NaN/Inf camera and extreme i32::MAX remote edges stay strictly finite" {
+    let ports: Vec<XrayPortSample> = Vec.new<XrayPortSample>()
+    ports.push(xr_test_port(0i32, 64i32, 4i32, world_mirror.FACE_EAST, 0u8, wire.MXR1_STATE_FLOWING, false, 500u16, 10u32, 0u32))
+    let edges: Vec<XrayEdgeSample> = Vec.new<XrayEdgeSample>()
+    edges.push(XrayEdgeSample {
+        sx: 0i32, sy: 64i32, sz: 4i32,
+        dx: std.i32.MAX, dy: std.i32.MAX, dz: std.i32.MIN,
+        sface: world_mirror.FACE_EAST, dface: world_mirror.FACE_WEST,
+        domain: 0u8, state: wire.MXR1_STATE_FLOWING, rate_per_s: 500u32,
+    })
+    // Non-finite camera coordinates produce an empty batch.
+    let nan64: f64 = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+    let inf64: f64 = std.f64.from_bits(0x7FF0_0000_0000_0000u64)
+    assert xray_build_3d_batch(ports.view_of(), edges.view_of(), nan64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 48u32, 0u64, XRAY_MAX_PASS_QUADS).quads == 0u64
+    assert xray_build_3d_batch(ports.view_of(), edges.view_of(), 0.0f64, inf64, 0.0f64, 0.0f32, 0.0f32, 48u32, 0u64, XRAY_MAX_PASS_QUADS).quads == 0u64
+
+    // Extreme remote edge (dx = i32::MAX) emits only finite f32 vertex positions.
+    let eb: XrayBatch = xray_build_3d_batch(ports.view_of(), edges.view_of(), 0.5f64, 64.5f64, 0.5f64, 0.0f32, 0.0f32, 48u32, 100_000_000u64, XRAY_MAX_PASS_QUADS)
+    assert eb.quads > 0u64
+    let off: u64 = 0u64
+    while off < eb.xray_verts.len() {
+        let vx: f32 = std.f32.from_bits(wire.get_u32_le(eb.xray_verts, off))
+        let vy: f32 = std.f32.from_bits(wire.get_u32_le(eb.xray_verts, off + 4u64))
+        let vz: f32 = std.f32.from_bits(wire.get_u32_le(eb.xray_verts, off + 8u64))
+        assert std.f32.is_finite(vx) && std.f32.is_finite(vy) && std.f32.is_finite(vz)
+        off += 24u64
+    }
+
+    // Camera far enough to overflow f32 relative coords also emits zero non-finite vertices.
+    let fb: XrayBatch = xray_build_3d_batch(ports.view_of(), edges.view_of(), 1.0e100f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32, 48u32, 0u64, XRAY_MAX_PASS_QUADS)
+    assert fb.quads == 0u64
+}
+
+test "xray_overlay HUD emits semantic nodes, never captures mouse, and hides under F1" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert f_addr != 0u64
+        defer RtC.mrt_free(f_addr)
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, 0u32)
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+
+        assert sp_call_c_set_config(0u64, "marrow.xray", "1") == CTL_OK
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert rtw_port_register_for(mut b_sl[0u64], 0u16, 0i32, 0i32, 64i32, 5i32, world_mirror.FACE_NORTH, 2u64, 3u8, 1000i64)
+            b_sl[0u64].cam_x = 0.5f64
+            b_sl[0u64].cam_y = 64.5f64
+            b_sl[0u64].cam_z = 0.5f64
+            b_sl[0u64].cam_yaw = 0.0f32
+            b_sl[0u64].cam_pitch = 0.0f32
+            b_sl[0u64].mods.push(ModMeta { slot: 0u32, id: "mekanism", caps_mask: 0u64, hooks_mask: wire.HOOK_SERVER_TICK, traps: 0u32, enabled: true, quarantined: false, last_us: 120u32 })
+            b_sl[0u64].mods.push(ModMeta { slot: 1u32, id: "buggy_mod", caps_mask: 0u64, hooks_mask: wire.HOOK_SERVER_TICK, traps: 3u32, enabled: true, quarantined: true, last_us: 0u32 })
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+        let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+        diag.FrameProfiler.record_slot(mut c_sl[0u64].agent.profiler, 0u32, 120u32)
+        c_sl[0u64].agent.traps.quarantined[1u64] = true
+        c_sl[0u64].agent.traps.counts[1u64] = 3u32
+
+        // Visible frame with cursor hovering right over the top-left plate (10, 10).
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 640i32, 360i32, 2.0f32, 10.0f32, 10.0f32, false, false, 0.0f32)
+        rt_builtin_ui_draw(mut c_sl[0u64], mut ctx, false, 640.0f32, 360.0f32, false)
+        assert !ui.want_capture_mouse(ctx)
+        assert ui.find_node_bounds(ctx, "mod:marrow/xray.plate").is_some()
+        assert ui.find_node_bounds(ctx, "mod:marrow/xray.target").is_some()
+        assert ui.find_node_bounds(ctx, "mod:marrow/xray.mods").is_some()
+
+        // Hidden under F1 (hud_hidden = true).
+        let ctx_h: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx_h, 640i32, 360i32, 2.0f32, 10.0f32, 10.0f32, false, false, 0.0f32)
+        rt_builtin_ui_draw(mut c_sl[0u64], mut ctx_h, true, 640.0f32, 360.0f32, false)
+        assert ctx_h.nodes.len() == 0u64
+
+        // Also check rt_xray_emit_3d queues 2 draws (PIPE_VFX_XRAY + PIPE_VFX_ALPHA).
+        let bh: u64 = bridge_handle()
+        rt_xray_emit_3d(c_sl[0u64], bh, 1280i32, 720i32)
+        rt_box_put<RuntimeCore>(ch, move c_bx)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].sim.vfx.vfx_draws.len() == 2u64
+            assert b_sl[0u64].sim.vfx.vfx_draws[0u64].material_id.to_u64() == rhi.MRHI_HANDLE_PIPE_VFX_XRAY
+            assert b_sl[0u64].sim.vfx.vfx_draws[1u64].material_id.to_u64() == rhi.MRHI_HANDLE_PIPE_VFX_ALPHA
+            b_sl[0u64].sim.vfx.vfx_draws.clear()
+            b_sl[0u64].mods.clear()
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+    }
+}

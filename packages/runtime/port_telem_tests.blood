@@ -1,0 +1,550 @@
+namespace runtime
+
+// Unit and integration tests for `port_telem.blood` (`SLOT_PORT_TELEM = 13`):
+// - Zero-alloc `@budget(max_heap_allocs: 0)` record/lookup/classify/rollover/eviction
+// - 4,096-slot oldest-`last_seen_tick` eviction (ports + edges) with intact probe chains
+// - 20-tick 2-bucket lazy rollover, steady-state, decay, and backward tick jump
+// - Self-staging filter on `port_insert`/`port_extract`, preserving same-owner `port_transfer`
+// - Starved/backstuffed detection on `simulate=true/false`, `port_transfer`, `query_neighbor` (deduped)
+// - `sync_delta_abs`, `rtw_storage_transfer` vanilla container edges, `first_starved`/`first_full`
+// - `MXR1` strict encode/decode (domain `0..=3`, no `0xFF`, 512/512 = 32,792 B, atomic on error)
+// - `marrow.ctl.xray.*`, `marrow.xray*`, `QUERY_XRAY_JSON` (25), `QUERY_XRAY_SNAP` (26), `QUERY_PORT_BUS_JSON` (31)
+
+priv fn pt_test_view(
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    dom: u64,
+    owner: u16,
+    acc: world_mirror.PortAccess,
+    amount: i64,
+    cap: i64,
+    rhash: u64,
+) -> world_mirror.PortEndpointView {
+    world_mirror.PortEndpointView {
+        key: world_mirror.PortEndpointKey.new(0i32, x, y, z, face, world_mirror.PortDomain.from_u64(dom)),
+        owner_mod_slot: owner,
+        access: acc,
+        flags: 0u32,
+        meta_id: 0u32,
+        resource_hash: rhash,
+        amount,
+        capacity: cap,
+        generation: 1u64,
+    }
+}
+
+priv fn pt_test_query_bytes(kind: u64, arg: u64) -> Vec<u8> needs { sys.SysC, RtC } {
+    let need: i64 = rt_query(kind, arg, 0u64, 0u64)
+    if need <= 0i64 {
+        return Vec.new<u8>()
+    }
+    let n: u64 = need.to_u64()
+    let addr: u64 = RtC.mrt_alloc_zero(n)
+    assert addr != 0u64
+    defer RtC.mrt_free(addr)
+    let got: i64 = rt_query(kind, arg, addr, n)
+    assert got == need
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut out)
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_test_hot_path_zero_alloc(mut t: PortTelemetry) {
+    let dst: world_mirror.PortEndpointView = pt_test_view(10i32, 64i32, 20i32, world_mirror.FACE_WEST, 0u64, 2u16, .Both, 0i64, 64i64, 0x1122u64)
+    let src: world_mirror.PortEndpointView = pt_test_view(9i32, 64i32, 20i32, world_mirror.FACE_EAST, 0u64, 1u16, .Both, 32i64, 64i64, 0x1122u64)
+    PortTelemetry.record_insert(mut t, 5u64, 1u16, dst, 0x1122u64, 16i64, 16i64, false)
+    PortTelemetry.record_extract(mut t, 6u64, 2u16, src, 0x1122u64, 8i64, 8i64, false)
+    PortTelemetry.record_transfer(mut t, 7u64, 1u16, src.key, dst.key, .Some(src), .Some(dst), 0x1122u64, 4i64, 4i64)
+    PortTelemetry.record_sync_delta(mut t, 8u64, dst.key, 20i64, 45i64, 0x1122u64)
+    PortTelemetry.record_storage_transfer(mut t, 9u64, 1u16, 0i32, 12i32, 64i32, 20i32, world_mirror.FACE_WEST, world_mirror.FACE_NONE, 0u8, 0x3344u64, 10i64, 10i64, false, false, false)
+    let full_v: world_mirror.PortEndpointView = pt_test_view(11i32, 64i32, 20i32, world_mirror.FACE_WEST, 2u64, 3u16, .Insert, 1000i64, 1000i64, 0x55u64)
+    PortTelemetry.record_query_neighbor(mut t, 10u64, 1u16, full_v, true, false)
+    let pk: PortTelemKey = PortTelemKey { dim: 0i32, x: 10i32, y: 64i32, z: 20i32, face: world_mirror.FACE_WEST, domain: 0u8, is_vanilla: false }
+    let ent: Option<PortTelemEntry> = PortTelemetry.lookup_port(t, pk)
+    assert ent.is_some()
+    let cls: (u8, bool, u32, u32, u32) = pt_classify_port(ent, 10u64, 45i64, 64i64, false)
+    assert cls.0 == wire.MXR1_STATE_FLOWING
+    assert cls.1
+    assert cls.2 == 20u32
+    assert cls.4 == 25u32
+    let _rc: PortTelemReceipt = PortTelemetry.receipt(t)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_test_evict_zero_alloc(mut t: PortTelemetry) {
+    // Fill all 4,096 port and edge slots with strictly increasing ticks starting at 100.
+    let i: u64 = 0u64
+    while i < PORT_TELEM_CAP {
+        let x: i32 = i.to_i32()
+        let v: world_mirror.PortEndpointView = pt_test_view(x, 0i32, 0i32, world_mirror.FACE_UP, 0u64, 2u16, .Insert, 0i64, 64i64, 1u64)
+        PortTelemetry.record_insert(mut t, 100u64 + i, 1u16, v, 1u64, 1i64, 1i64, false)
+        i += 1u64
+    }
+    assert t.port_count == PORT_TELEM_CAP
+    assert t.edge_count == PORT_TELEM_CAP
+    assert t.evicted_ports == 0u64
+    assert t.evicted_edges == 0u64
+
+    // Touch x=0 at a fresh tick so x=1 (tick 101) becomes the oldest entry.
+    let v0: world_mirror.PortEndpointView = pt_test_view(0i32, 0i32, 0i32, world_mirror.FACE_UP, 0u64, 2u16, .Insert, 0i64, 64i64, 1u64)
+    PortTelemetry.record_insert(mut t, 9000u64, 1u16, v0, 1u64, 1i64, 1i64, false)
+
+    // Insert 4,097th distinct port/edge -> must evict x=1 without growing or breaking probe chains.
+    let vnew: world_mirror.PortEndpointView = pt_test_view(50000i32, 0i32, 0i32, world_mirror.FACE_UP, 0u64, 2u16, .Insert, 0i64, 64i64, 1u64)
+    PortTelemetry.record_insert(mut t, 9001u64, 1u16, vnew, 1u64, 3i64, 3i64, false)
+    assert t.ports.len() == PORT_TELEM_CAP
+    assert t.edges.len() == PORT_TELEM_CAP
+    assert t.port_count == PORT_TELEM_CAP
+    assert t.edge_count == PORT_TELEM_CAP
+    assert t.evicted_ports == 1u64
+    assert t.evicted_edges == 1u64
+
+    let k0: PortTelemKey = PortTelemKey { dim: 0i32, x: 0i32, y: 0i32, z: 0i32, face: world_mirror.FACE_UP, domain: 0u8, is_vanilla: false }
+    let k1: PortTelemKey = PortTelemKey { dim: 0i32, x: 1i32, y: 0i32, z: 0i32, face: world_mirror.FACE_UP, domain: 0u8, is_vanilla: false }
+    let k2: PortTelemKey = PortTelemKey { dim: 0i32, x: 2i32, y: 0i32, z: 0i32, face: world_mirror.FACE_UP, domain: 0u8, is_vanilla: false }
+    let kn: PortTelemKey = PortTelemKey { dim: 0i32, x: 50000i32, y: 0i32, z: 0i32, face: world_mirror.FACE_UP, domain: 0u8, is_vanilla: false }
+    assert PortTelemetry.lookup_port(t, k0).is_some()
+    assert PortTelemetry.lookup_port(t, k1).is_none()
+    assert PortTelemetry.lookup_port(t, k2).is_some()
+    assert PortTelemetry.lookup_port(t, kn).is_some()
+
+    let ek1: EdgeTelemKey = EdgeTelemKey { dim: 0i32, sx: 1i32, sy: 1i32, sz: 0i32, dx: 1i32, dy: 0i32, dz: 0i32, sface: world_mirror.FACE_DOWN, dface: world_mirror.FACE_UP, domain: 0u8 }
+    let ekn: EdgeTelemKey = EdgeTelemKey { dim: 0i32, sx: 50000i32, sy: 1i32, sz: 0i32, dx: 50000i32, dy: 0i32, dz: 0i32, sface: world_mirror.FACE_DOWN, dface: world_mirror.FACE_UP, domain: 0u8 }
+    assert PortTelemetry.lookup_edge(t, ek1).is_none()
+    assert PortTelemetry.lookup_edge(t, ekn).is_some()
+}
+
+test "port_telem zero-alloc hot path and 4096-slot oldest eviction" {
+    let t: PortTelemetry = PortTelemetry.new()
+    assert !PortTelemetry.is_allocated(t)
+    assert t.ports.len() == 0u64 && t.edges.len() == 0u64
+    PortTelemetry.ensure_allocated(mut t)
+    assert PortTelemetry.is_allocated(t)
+    pt_test_hot_path_zero_alloc(mut t)
+    PortTelemetry.clear(mut t)
+    assert t.port_count == 0u64 && t.edge_count == 0u64
+    pt_test_evict_zero_alloc(mut t)
+}
+
+test "port_telem 20-tick 2-bucket lazy rollover and backward tick reset" {
+    let t: PortTelemetry = PortTelemetry.new()
+    PortTelemetry.ensure_allocated(mut t)
+    let v: world_mirror.PortEndpointView = pt_test_view(-5i32, 64i32, -9i32, world_mirror.FACE_NORTH, 2u64, 4u16, .Insert, 0i64, 10000i64, 0xAAu64)
+    let pk: PortTelemKey = PortTelemKey { dim: 0i32, x: -5i32, y: 64i32, z: -9i32, face: world_mirror.FACE_NORTH, domain: 2u8, is_vanilla: false }
+
+    // Epoch 0 (ticks 0..19): 100 FE/tick * 20 = 2000 FE/s.
+    let tk: u64 = 0u64
+    while tk < 20u64 {
+        PortTelemetry.record_insert(mut t, tk, 1u16, v, 0xAAu64, 100i64, 100i64, false)
+        tk += 1u64
+    }
+    let e0: PortTelemEntry = PortTelemetry.lookup_port(t, pk).unwrap_or(pt_empty_port_entry())
+    assert pt_bucket_rate_per_s(e0.in_cur, e0.in_prev, e0.cur_epoch, 19u64) == 2000u64
+    // Epoch 1 without writes still reports the just-completed 2000 FE/s bucket.
+    assert pt_bucket_rate_per_s(e0.in_cur, e0.in_prev, e0.cur_epoch, 25u64) == 2000u64
+    // Epoch 2 without writes decays cleanly to 0.
+    assert pt_bucket_rate_per_s(e0.in_cur, e0.in_prev, e0.cur_epoch, 40u64) == 0u64
+
+    // Steady write in epoch 1 keeps 2000 FE/s (prev) while cur ramps up.
+    PortTelemetry.record_insert(mut t, 20u64, 1u16, v, 0xAAu64, 100i64, 100i64, false)
+    let e1: PortTelemEntry = PortTelemetry.lookup_port(t, pk).unwrap_or(pt_empty_port_entry())
+    assert e1.cur_epoch == 1u64 && e1.in_prev == 2000u64 && e1.in_cur == 100u64
+    assert pt_bucket_rate_per_s(e1.in_cur, e1.in_prev, e1.cur_epoch, 20u64) == 2000u64
+
+    // Multi-epoch jump clears both prev and cur.
+    PortTelemetry.record_insert(mut t, 100u64, 1u16, v, 0xAAu64, 50i64, 50i64, false)
+    let e5: PortTelemEntry = PortTelemetry.lookup_port(t, pk).unwrap_or(pt_empty_port_entry())
+    assert e5.cur_epoch == 5u64 && e5.in_prev == 0u64 && e5.in_cur == 50u64
+
+    // Backward tick jump (rewind) clears stale buckets.
+    PortTelemetry.record_insert(mut t, 10u64, 1u16, v, 0xAAu64, 7i64, 7i64, false)
+    let er: PortTelemEntry = PortTelemetry.lookup_port(t, pk).unwrap_or(pt_empty_port_entry())
+    assert er.cur_epoch == 0u64 && er.in_prev == 0u64 && er.in_cur == 7u64
+}
+
+test "port_telem self-staging filter, deduped starved/backstuffed, and first-event receipt" {
+    let t: PortTelemetry = PortTelemetry.new()
+    PortTelemetry.ensure_allocated(mut t)
+    let a: world_mirror.PortEndpointView = pt_test_view(0i32, 64i32, 0i32, world_mirror.FACE_EAST, 0u64, 5u16, .Both, 0i64, 64i64, 0x10u64)
+    let b: world_mirror.PortEndpointView = pt_test_view(1i32, 64i32, 0i32, world_mirror.FACE_WEST, 0u64, 5u16, .Both, 0i64, 64i64, 0x10u64)
+
+    // Same-owner insert/extract (Ender IO self-staging) must be ignored.
+    PortTelemetry.record_insert(mut t, 1u64, 5u16, a, 0x10u64, 16i64, 16i64, false)
+    PortTelemetry.record_extract(mut t, 1u64, 5u16, a, 0x10u64, 16i64, 16i64, false)
+    assert t.port_count == 0u64 && t.edge_count == 0u64
+
+    // Same-owner port_transfer with src != dst MUST still be recorded once in total_moved.
+    PortTelemetry.record_transfer(mut t, 2u64, 5u16, a.key, b.key, .Some(a), .Some(b), 0x10u64, 16i64, 16i64)
+    assert t.port_count == 2u64 && t.edge_count == 1u64
+    assert t.total_moved[0u64] == 16u64
+
+    // Self-transfer src == dst is ignored.
+    PortTelemetry.record_transfer(mut t, 2u64, 5u16, a.key, a.key, .Some(a), .Some(a), 0x10u64, 16i64, 16i64)
+    assert t.total_moved[0u64] == 16u64
+
+    // simulate=true full insert & empty extract are detected and deduped once per tick per port.
+    let full_p: world_mirror.PortEndpointView = pt_test_view(4i32, 64i32, 0i32, world_mirror.FACE_WEST, 1u64, 7u16, .Insert, 1000i64, 1000i64, 0x22u64)
+    PortTelemetry.record_insert(mut t, 10u64, 5u16, full_p, 0x22u64, 100i64, 0i64, true)
+    PortTelemetry.record_insert(mut t, 10u64, 5u16, full_p, 0x22u64, 100i64, 0i64, true)
+    PortTelemetry.record_insert(mut t, 10u64, 5u16, full_p, 0x22u64, 100i64, 0i64, false)
+    PortTelemetry.record_query_neighbor(mut t, 10u64, 5u16, full_p, true, false)
+    PortTelemetry.record_insert(mut t, 11u64, 5u16, full_p, 0x22u64, 100i64, 0i64, true)
+    let fk: PortTelemKey = PortTelemKey { dim: 0i32, x: 4i32, y: 64i32, z: 0i32, face: world_mirror.FACE_WEST, domain: 1u8, is_vanilla: false }
+    let fe: PortTelemEntry = PortTelemetry.lookup_port(t, fk).unwrap_or(pt_empty_port_entry())
+    assert fe.insert_rejected_full == 2u32 && fe.in_cur == 0u64 && fe.last_full_tick == 11u64
+    let fcls: (u8, bool, u32, u32, u32) = pt_classify_port(.Some(fe), 11u64, 1000i64, 1000i64, false)
+    assert fcls.0 == wire.MXR1_STATE_BACKSTUFFED
+
+    let empty_p: world_mirror.PortEndpointView = pt_test_view(6i32, 64i32, 0i32, world_mirror.FACE_EAST, 3u64, 8u16, .Extract, 0i64, 500i64, 0x33u64)
+    PortTelemetry.record_extract(mut t, 12u64, 5u16, empty_p, 0x33u64, 50i64, 0i64, true)
+    PortTelemetry.record_extract(mut t, 12u64, 5u16, empty_p, 0x33u64, 50i64, 0i64, false)
+    PortTelemetry.record_query_neighbor(mut t, 12u64, 5u16, empty_p, false, true)
+    let ek: PortTelemKey = PortTelemKey { dim: 0i32, x: 6i32, y: 64i32, z: 0i32, face: world_mirror.FACE_EAST, domain: 3u8, is_vanilla: false }
+    let ee: PortTelemEntry = PortTelemetry.lookup_port(t, ek).unwrap_or(pt_empty_port_entry())
+    assert ee.extract_empty == 1u32 && ee.last_empty_tick == 12u64
+    let ecls: (u8, bool, u32, u32, u32) = pt_classify_port(.Some(ee), 12u64, 0i64, 500i64, false)
+    assert ecls.0 == wire.MXR1_STATE_STARVED
+
+    // Custom domain >= 4 is skipped so MXR1 stays strictly 0..=3.
+    let cust: world_mirror.PortEndpointView = pt_test_view(9i32, 64i32, 0i32, world_mirror.FACE_UP, 99u64, 8u16, .Both, 0i64, 100i64, 0x44u64)
+    let before_cnt: u64 = t.port_count
+    PortTelemetry.record_insert(mut t, 13u64, 5u16, cust, 0x44u64, 10i64, 10i64, false)
+    assert t.port_count == before_cnt
+
+    // Receipt preserves first_full and first_starved.
+    let rc: PortTelemReceipt = PortTelemetry.receipt(t)
+    assert rc.first_full.present && rc.first_full.tick == 10u64 && rc.first_full.x == 4i32 && rc.first_full.domain == 1u8
+    assert rc.first_starved.present && rc.first_starved.tick == 12u64 && rc.first_starved.x == 6i32 && rc.first_starved.domain == 3u8
+    PortTelemetry.clear_events(mut t)
+    assert !PortTelemetry.receipt(t).first_full.present
+    assert !PortTelemetry.receipt(t).first_starved.present
+    assert t.port_count == before_cnt
+}
+
+test "port_telem MXR1 encode/decode round-trip, max 32792 B, and strict validation" {
+    let ports: Vec<XrayPortSample> = Vec.new<XrayPortSample>()
+    ports.push(XrayPortSample {
+        dim: -1i32, x: -120i32, y: 64i32, z: 300i32,
+        face: world_mirror.FACE_EAST, domain: 2u8, state: wire.MXR1_STATE_FLOWING,
+        flags: 0x06u8, fill_permille: 750u16, owner_slot: 3u16,
+        in_rate_per_s: 4000u32, out_rate_per_s: 2000u32, res_hash_lo: 0xDEAD_BEEFu32,
+        pulsing: false, amount: 750i64, capacity: 1000i64, sync_rate_per_s: 0u32,
+    })
+    ports.push(XrayPortSample {
+        dim: -1i32, x: -119i32, y: 64i32, z: 300i32,
+        face: world_mirror.FACE_NONE, domain: 0u8, state: wire.MXR1_STATE_BACKSTUFFED,
+        flags: 0x07u8, fill_permille: 1000u16, owner_slot: PORT_TELEM_VANILLA_OWNER,
+        in_rate_per_s: 0u32, out_rate_per_s: 0u32, res_hash_lo: 0x1234u32,
+        pulsing: false, amount: 64i64, capacity: 64i64, sync_rate_per_s: 0u32,
+    })
+    let edges: Vec<XrayEdgeSample> = Vec.new<XrayEdgeSample>()
+    edges.push(XrayEdgeSample {
+        sx: -120i32, sy: 64i32, sz: 300i32, dx: -119i32, dy: 64i32, dz: 300i32,
+        sface: world_mirror.FACE_EAST, dface: world_mirror.FACE_WEST,
+        domain: 0u8, state: wire.MXR1_STATE_FLOWING, rate_per_s: 64u32,
+    })
+    let raw: Vec<u8> = Vec.new<u8>()
+    assert mxr1_encode_snapshot(4242u64, -1i32, ports.view_of(), edges.view_of(), mut raw)
+    assert raw.len() == 24u64 + 2u64 * 32u64 + 32u64
+
+    let view: XrayRemoteView = XrayRemoteView.new()
+    assert mxr1_decode_snapshot(raw.view_of(), mut view)
+    assert view.active && view.server_tick == 4242u64 && view.dim == -1i32
+    assert view.ports.len() == 2u64 && view.edges.len() == 1u64
+    assert view.ports[0u64].x == -120i32 && view.ports[0u64].res_hash_lo == 0xDEAD_BEEFu32
+    assert view.ports[1u64].face == 255u8 && view.ports[1u64].owner_slot == 0xFFFFu16
+    assert view.edges[0u64].rate_per_s == 64u32
+
+    // Reject domain 0xFF and domain 4, bad face, bad state, bad flags, bad fill, bad header flags, and verify atomic dst!
+    let bad: Vec<u8> = raw.clone()
+    bad[24u64 + 13u64] = 0xFFu8
+    assert !mxr1_decode_snapshot(bad.view_of(), mut view)
+    assert view.ports.len() == 2u64 && view.server_tick == 4242u64
+
+    bad = raw.clone(); bad[24u64 + 13u64] = 4u8
+    assert !mxr1_decode_snapshot(bad.view_of(), mut view)
+    bad = raw.clone(); bad[24u64 + 12u64] = 6u8
+    assert !mxr1_decode_snapshot(bad.view_of(), mut view)
+    bad = raw.clone(); bad[24u64 + 14u64] = 5u8
+    assert !mxr1_decode_snapshot(bad.view_of(), mut view)
+    bad = raw.clone(); bad[24u64 + 15u64] = 0x08u8
+    assert !mxr1_decode_snapshot(bad.view_of(), mut view)
+    bad = raw.clone(); wire.put_u16_le(mut bad, 24u64 + 16u64, 1001u16)
+    assert !mxr1_decode_snapshot(bad.view_of(), mut view)
+    bad = raw.clone(); bad[7u64] = 1u8
+    assert !mxr1_decode_snapshot(bad.view_of(), mut view)
+    bad = raw.clone(); bad[24u64 + 64u64 + 26u64] = 0xFFu8
+    assert !mxr1_decode_snapshot(bad.view_of(), mut view)
+    bad = raw.clone(); bad.push(0u8)
+    assert !mxr1_decode_snapshot(bad.view_of(), mut view)
+
+    // Exact 512 + 512 max frame = 32,792 B; 513 rejected.
+    let mp: Vec<XrayPortSample> = Vec.filled<XrayPortSample>(512u64, ports[0u64])
+    let me: Vec<XrayEdgeSample> = Vec.filled<XrayEdgeSample>(512u64, edges[0u64])
+    let max_raw: Vec<u8> = Vec.new<u8>()
+    assert mxr1_encode_snapshot(1u64, 0i32, mp.view_of(), me.view_of(), mut max_raw)
+    assert max_raw.len() == wire.MXR1_MAX_SNAPSHOT_BYTES && max_raw.len() == 32792u64
+    assert mxr1_decode_snapshot(max_raw.view_of(), mut view)
+    assert view.ports.len() == 512u64 && view.edges.len() == 512u64
+    mp.push(ports[0u64])
+    assert !mxr1_encode_snapshot(1u64, 0i32, mp.view_of(), me.view_of(), mut max_raw)
+    assert max_raw.len() == 0u64
+
+    // pt_within_radius_i32 handles u32::MAX and i32 extremes without integer overflow.
+    assert pt_within_radius_i32(std.i32.MAX, 0i32, 0i32, std.i32.MIN, 0i32, 0i32, std.u32.MAX)
+    assert !pt_within_radius_i32(std.i32.MAX, std.i32.MAX, 0i32, std.i32.MIN, std.i32.MIN, 0i32, std.u32.MAX)
+    assert !pt_within_radius_i32(std.i32.MAX, 0i32, 0i32, std.i32.MIN, 0i32, 0i32, 48u32)
+}
+
+test "port_telem runtime hooks, config keys, ctl snap_build/remote_apply, and queries 25/26/31" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert f_addr != 0u64
+        defer RtC.mrt_free(f_addr)
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, 0u32)
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+
+        // Zero-tax: SLOT_PORT_TELEM stays 0 when off, even after QUERY_XRAY_JSON and port ops!
+        assert RtC.mrt_slot_get(SLOT_PORT_TELEM) == 0u64
+        let j0: Vec<u8> = pt_test_query_bytes(QUERY_XRAY_JSON, 0u64)
+        assert j0.len() > 0u64
+        assert RtC.mrt_slot_get(SLOT_PORT_TELEM) == 0u64
+        assert sp_call_c_set_config(0u64, "marrow.xray", "0") == CTL_OK
+        assert RtC.mrt_slot_get(SLOT_PORT_TELEM) == 0u64
+
+        // Register two PortBus endpoints + one custom-domain endpoint + one vanilla chest.
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].port_telem_enabled
+            assert rtw_port_register_for(mut b_sl[0u64], 1u16, 0i32, 0i32, 64i32, 5i32, world_mirror.FACE_EAST, 0u64, 3u8, 64i64)
+            assert rtw_port_register_for(mut b_sl[0u64], 2u16, 0i32, 1i32, 64i32, 5i32, world_mirror.FACE_WEST, 0u64, 3u8, 64i64)
+            assert rtw_port_register_for(mut b_sl[0u64], 2u16, 0i32, 80i32, 64i32, 5i32, world_mirror.FACE_WEST, 0u64, 3u8, 64i64)
+            assert rtw_port_register_for(mut b_sl[0u64], 1u16, 0i32, 0i32, 65i32, 5i32, world_mirror.FACE_UP, 42u64, 3u8, 100i64)
+            b_sl[0u64].active_mod_slot = 1u32
+            b_sl[0u64].server_tick = 1u64
+            // Insert while off: SLOT_PORT_TELEM stays 0.
+            assert rtw_port_insert(mut b_sl[0u64], 0i32, 0i32, 64i32, 5i32, world_mirror.FACE_EAST, 0u64, 0x0000_0000_0000_CAFEu64, 0u32, 32i64, false) == 32i64
+            // Add a vanilla chest at (2, 64, 5) FACE_NONE.
+            let slots: [world_mirror.PortSlotDesc; 2] = [
+                world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, 0xBEEFu64, 16i64, 64i64, 0u32),
+                world_mirror.port_slot_item(1u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+            ]
+            assert world_mirror.set_port(mut b_sl[0u64].world_mirror.ports, 0i32, 2i32, 64i32, 5i32, world_mirror.FACE_NONE, 0u32, slots)
+            // rtw_port_query_neighbor MUST stay PortBus-only (misses vanilla chest at (2, 64, 5)).
+            let qv: marrow.PortView = rtw_port_query_neighbor(b_sl[0u64], 0i32, 1i32, 64i32, 5i32, world_mirror.FACE_EAST, 0u64)
+            assert !qv.present
+            b_sl[0u64].cam_x = 0.5f64
+            b_sl[0u64].cam_y = 64.5f64
+            b_sl[0u64].cam_z = 0.5f64
+            b_sl[0u64].cam_yaw = 0.0f32 // +Z toward (0, 64, 5)
+            b_sl[0u64].cam_pitch = 0.0f32
+            b_sl[0u64].dim = 0i32
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert RtC.mrt_slot_get(SLOT_PORT_TELEM) == 0u64
+
+        // Enable via marrow.xray and verify config keys + active hooks mask.
+        assert sp_call_c_set_config(0u64, "marrow.xray", "true") == CTL_OK
+        assert RtC.mrt_slot_get(SLOT_PORT_TELEM) != 0u64
+        assert sp_call_c_set_config(0u64, "marrow.xray.radius", "32") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.xray.radius", "7") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.xray.radius", "129") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.xray.key", "297") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.xray.key", "10") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.xray.allow_all", "1") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.xray.domain", "energy") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.xray.domain", "0x5") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.xray.domain", "16") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.xray.domain", "all") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.xray", "cycle") == CTL_OK // -> item (1)
+        assert sp_call_c_set_config(0u64, "marrow.xray", "all") == CTL_OK
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].xray_enabled
+            assert (c_sl[0u64].active_hooks_mask & wire.HOOK_WORLD_RENDER_INSTANCED) != 0u64
+            assert (c_sl[0u64].active_hooks_mask & wire.HOOK_HUD_2D) != 0u64
+            assert (c_sl[0u64].active_hooks_mask & wire.HOOK_INPUT) == 0u64
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // Perform live transfer + sync_state + query_neighbor while enabled.
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].port_telem_enabled
+            b_sl[0u64].server_tick = 10u64
+            b_sl[0u64].active_mod_slot = 1u32
+            // Self-staging insert into slot 1's own port: ignored by telemetry.
+            assert rtw_port_insert(mut b_sl[0u64], 0i32, 0i32, 64i32, 5i32, world_mirror.FACE_EAST, 0u64, 0xCAFEu64, 0u32, 8i64, false) == 8i64
+            // Real transfer (0,64,5) -> (1,64,5): 20 items.
+            assert rtw_port_transfer(mut b_sl[0u64], 0i32, 0i32, 64i32, 5i32, world_mirror.FACE_EAST, 0i32, 1i32, 64i32, 5i32, world_mirror.FACE_WEST, 0u64, 0xCAFEu64, 0u32, 20i64) == 20i64
+            // Sync state delta on (1,64,5): 20 -> 64 (full).
+            assert rtw_port_sync_state_for(mut b_sl[0u64], 2u16, 0i32, 1i32, 64i32, 5i32, world_mirror.FACE_WEST, 0u64, 0xCAFEu64, 0u32, 64i64)
+            // query_neighbor from (0,64,5) sees full (1,64,5) and still returns exact PortView.
+            b_sl[0u64].server_tick = 11u64
+            let qv: marrow.PortView = rtw_port_query_neighbor(b_sl[0u64], 0i32, 0i32, 64i32, 5i32, world_mirror.FACE_EAST, 0u64)
+            assert qv.present && qv.amount == 64i64 && qv.capacity == 64i64
+            // Still misses vanilla chest at (2,64,5) even with telemetry enabled.
+            assert !rtw_port_query_neighbor(b_sl[0u64], 0i32, 1i32, 64i32, 5i32, world_mirror.FACE_EAST, 0u64).present
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // QUERY_XRAY_JSON (25): verifies counts, non-double-counted items_per_s == 20, target hit, and allow_all.
+        let jb: Vec<u8> = pt_test_query_bytes(QUERY_XRAY_JSON, 0u64)
+        let js: str = bytes_to_str(jb.view_of())
+        assert js.contains("\"enabled\":true")
+        assert js.contains("\"radius\":32")
+        assert js.contains("\"allow_all\":true")
+        assert js.contains("\"port_count\":2")
+        assert js.contains("\"vanilla_port_count\":1")
+        assert js.contains("\"edge_count\":1")
+        assert js.contains("\"items_per_s\":20")
+        assert js.contains("\"backstuffed\":1")
+        assert js.contains("\"target\":{\"dim\":0,\"x\":0,\"y\":64,\"z\":5")
+
+        // QUERY_PORT_BUS_JSON (31): includes ALL 4 live PortBus endpoints (including custom domain 42 and far x=80).
+        let pbb: Vec<u8> = pt_test_query_bytes(QUERY_PORT_BUS_JSON, 0u64)
+        let pbs: str = bytes_to_str(pbb.view_of())
+        assert pbs.contains("\"resource_hash_hex\":\"000000000000cafe\"")
+        assert pbs.contains("\"domain\":42")
+        assert pbs.contains("\"x\":80")
+
+        // Turn off client X-Ray, then verify snap_build clamps radius 128 -> 48 (excludes x=80 and domain 42),
+        // enables port_telem_enabled without enabling core.xray_enabled, and empty payload releases it.
+        assert sp_call_c_set_config(0u64, "marrow.xray", "off") == CTL_OK
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut req, 0u64, 0i32)
+        wire.put_i32_le(mut req, 4u64, 0i32)
+        wire.put_i32_le(mut req, 8u64, 64i32)
+        wire.put_i32_le(mut req, 12u64, 5i32)
+        wire.put_u32_le(mut req, 16u64, 128u32) // clamped to 48
+        wire.put_u32_le(mut req, 20u64, 0x0Fu32)
+        let slen: i32 = sp_call_c_set_config_bytes(0u64, "marrow.ctl.xray.snap_build", req)
+        // 3 ports (2 PortBus + 1 vanilla) + 1 edge = 24 + 96 + 32 = 152 B.
+        assert slen == 152i32
+        let snap: Vec<u8> = pt_test_query_bytes(QUERY_XRAY_SNAP, 0u64)
+        assert snap.len() == 152u64
+        // Re-querying does not pop the cached snapshot.
+        assert rt_query(QUERY_XRAY_SNAP, 0u64, 0u64, 0u64) == 152i64
+        let empty: [u8; 0] = []
+        assert sp_call_c_set_config_bytes(0u64, "marrow.ctl.xray.snap_build", empty) == 0i32
+        assert rt_query(QUERY_XRAY_SNAP, 0u64, 0u64, 0u64) == 0i64
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].port_telem_enabled
+            assert b_sl[0u64].port_telem_handle == 0u64
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // rtw_storage_transfer live-world hook records vanilla chest insert + inferred edge from req_face.
+        assert sp_call_c_set_config(0u64, "marrow.xray", "on") == CTL_OK
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].world_borrowed = true
+            b_sl[0u64].server_tick = 12u64
+            b_sl[0u64].active_mod_slot = 2u32
+            let rk: resource.ResourceKey = resource.ResourceKey { bits: 0xBEEFu64 }
+            let tr: marrow.TransferResult = rtw_storage_transfer(mut b_sl[0u64], 0i32, 2i32, 64i32, 5i32, world_mirror.FACE_WEST, rk, 8i64, false)
+            assert tr.moved == 8i64
+            b_sl[0u64].world_borrowed = false
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        {
+            let ph: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+            let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+            let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+            let vk: PortTelemKey = PortTelemKey { dim: 0i32, x: 2i32, y: 64i32, z: 5i32, face: world_mirror.FACE_NONE, domain: 0u8, is_vanilla: true }
+            let ve: PortTelemEntry = PortTelemetry.lookup_port(p_sl[0u64].telem, vk).unwrap_or(pt_empty_port_entry())
+            assert ve.occupied && ve.in_cur == 8u64
+            let vek: EdgeTelemKey = EdgeTelemKey { dim: 0i32, sx: 1i32, sy: 64i32, sz: 5i32, dx: 2i32, dy: 64i32, dz: 5i32, sface: world_mirror.FACE_EAST, dface: world_mirror.FACE_WEST, domain: 0u8 }
+            assert PortTelemetry.lookup_edge(p_sl[0u64].telem, vek).is_some()
+            rt_box_put<PortTelemBox>(ph, move p_bx)
+        }
+
+        // rt_port_telem_reset preserves cfg while clearing telemetry; remote_apply works without allocating tables.
+        rt_port_telem_reset()
+        assert !rt_port_telem_receipt().first_full.present
+        rt_port_telem_shutdown()
+        assert RtC.mrt_slot_get(SLOT_PORT_TELEM) == 0u64
+        assert sp_call_c_set_config_bytes(0u64, "marrow.ctl.xray.remote_apply", snap.view_of()) == CTL_OK
+        {
+            let ph: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+            assert ph != 0u64
+            let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+            let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+            assert p_sl[0u64].remote.active && p_sl[0u64].remote.ports.len() == 3u64
+            assert !PortTelemetry.is_allocated(p_sl[0u64].telem)
+            rt_box_put<PortTelemBox>(ph, move p_bx)
+        }
+        assert sp_call_c_set_config_bytes(0u64, "marrow.ctl.xray.remote_apply", empty) == CTL_OK
+
+        // Switching session_state remote <-> local_sp while X-Ray is enabled re-syncs port_telem_enabled.
+        assert sp_call_c_set_config(0u64, "marrow.xray", "1") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=0;remote=1") == CTL_OK
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].port_telem_enabled && b_sl[0u64].port_telem_handle == 0u64
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=1;remote=0") == CTL_OK
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].port_telem_enabled && b_sl[0u64].port_telem_handle != 0u64
+            // Also verify mrhi_xray_prepare_and_budget reserves space for a 256-bone upload (12 KiB) + lights.
+            let q_base: u64 = mrhi_xray_prepare_and_budget(mut b_sl[0u64], 720i32)
+            b_sl[0u64].sim.bone_uploads.push(marrow.BoneUpload { first_bone: 0u16, mats_3x4: Vec.filled<f32>(256u64 * 12u64, 0.0f32) })
+            let lit: [u8; 32] = [0u8; 32]
+            assert marrow.SimGpuVfxState.push_lights(mut b_sl[0u64].sim.vfx, lit)
+            let q_bones: u64 = mrhi_xray_prepare_and_budget(mut b_sl[0u64], 720i32)
+            assert q_bones < q_base && (q_base - q_bones) >= 50u64
+            b_sl[0u64].sim.bone_uploads.clear()
+            marrow.SimGpuVfxState.clear_frame(mut b_sl[0u64].sim.vfx)
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // HOOK_WORLD_LOAD resets stale telemetry entries and first_starved/first_full receipts.
+        {
+            let ph: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+            let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+            let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+            let fv: world_mirror.PortEndpointView = pt_test_view(3i32, 64i32, 3i32, world_mirror.FACE_UP, 0u64, 9u16, .Insert, 64i64, 64i64, 1u64)
+            PortTelemetry.record_insert(mut p_sl[0u64].telem, 99999u64, 1u16, fv, 1u64, 1i64, 0i64, true)
+            assert p_sl[0u64].telem.port_count == 1u64 && p_sl[0u64].telem.first_full.present
+            rt_box_put<PortTelemBox>(ph, move p_bx)
+        }
+        let _wl_rc: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD)
+        assert !rt_port_telem_receipt().first_full.present
+        {
+            let ph: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+            let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+            let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+            assert p_sl[0u64].telem.port_count == 0u64
+            rt_box_put<PortTelemBox>(ph, move p_bx)
+        }
+
+        rt_shutdown()
+        assert RtC.mrt_slot_get(SLOT_PORT_TELEM) == 0u64
+    }
+}

@@ -1351,6 +1351,134 @@ pub fn build_mrhi_world_stream(
     w.byte_len()
 }
 
+/// Folds queued mod beams, volumetric beams, and particles into `b.sim.vfx` using the
+/// active FOV scale (clamped to `1..=179` degrees), camera look vector, and split budget.
+priv fn mrhi_fold_beams_and_particles(mut b: HostBridge, fbh: i32, want_cap: u64) {
+    if b.sim.beam_draws.len() > 0u64 || b.sim.volumetric_beams.len() > 0u64 {
+        let base_fov: f32 = b.fov_deg
+        let fs: f32 = marrow.fov_scale_clamp(b.out_fov_scale)
+        let fov: f32 = if std.f32.is_finite(base_fov) && base_fov > 0.0f32 {
+            std.f32.max(1.0f32, std.f32.min(179.0f32, base_fov * fs))
+        } else {
+            base_fov
+        }
+        let look: math.V3 = mrhi_look_dir(b.cam_yaw, b.cam_pitch)
+        let extra: u64 = mrhi_split_budget(b, want_cap)
+        if b.sim.beam_draws.len() > 0u64 {
+            let bd: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b.sim.beam_draws, Vec.new<marrow.BeamDrawCall>())
+            mrhi_append_beams(bd.view_of(), fbh, fov, look, mut extra, mut b.sim.vfx)
+        }
+        if b.sim.volumetric_beams.len() > 0u64 {
+            let vb: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b.sim.volumetric_beams, Vec.new<marrow.BeamDrawCall>())
+            mrhi_append_beams(vb.view_of(), fbh, fov, look, mut extra, mut b.sim.vfx)
+        }
+    }
+    if b.sim.particle_draws.len() > 0u64 {
+        let pd: Vec<marrow.ParticleDrawBatch> = std.mem.replace<Vec<marrow.ParticleDrawBatch>>(mut b.sim.particle_draws, Vec.new<marrow.ParticleDrawBatch>())
+        mrhi_append_particles(pd.view_of(), mut b.sim.vfx)
+    }
+}
+
+/// Folds queued mod beams/particles into `b.sim.vfx` and returns the maximum logical
+/// X-Ray quads per pass (`0..=XRAY_MAX_PASS_QUADS`) that fit in `DYN_VBO` (1 MiB),
+/// `DYN_IBO` (256 KiB), and the active `MRHI` emit buffer without crowding out mod VFX.
+priv fn mrhi_xray_prepare_and_budget(mut b: HostBridge, fbh: i32) -> u64 {
+    let emit_cap: u64 = if b.mrhi_arena_addr != 0u64 { MRHI_ARENA_EMIT_BUF_BYTES } else { MRHI_EMIT_BUF_BYTES }
+    mrhi_fold_beams_and_particles(mut b, fbh, emit_cap)
+    let dec_count: u64 = b.sim.vfx.decals_64b.len() / 64u64
+    let vbo_used: u64 = if dec_count > 0u64 { mrhi_align256(dec_count * 96u64) } else { 0u64 }
+    let ibo_used: u64 = dec_count * 24u64
+    let vi: u64 = 0u64
+    while vi < b.sim.vfx.vfx_draws.len() {
+        vbo_used = mrhi_align256(std.u64.saturating_add(vbo_used, b.sim.vfx.vfx_draws[vi].verts_24b.len()))
+        ibo_used = std.u64.saturating_add(ibo_used, b.sim.vfx.vfx_draws[vi].indices.len() * 4u64)
+        vi += 1u64
+    }
+    let dyn_vbo_cap: u64 = 1_048_576u64
+    let dyn_ibo_cap: u64 = 262_144u64
+    let mesh_insts: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < b.sim.mesh_draws.len() {
+        mesh_insts = std.u64.saturating_add(mesh_insts, b.sim.mesh_draws[mi].instances.len())
+        mi += 1u64
+    }
+    let bone_bytes: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < b.sim.bone_uploads.len() {
+        let fb: u64 = b.sim.bone_uploads[bi].first_bone.to_u64()
+        let fc: u64 = b.sim.bone_uploads[bi].mats_3x4.len() / 12u64
+        if fb < 256u64 && fc > 0u64 {
+            let cnt: u64 = if fb + fc > 256u64 { 256u64 - fb } else { fc }
+            bone_bytes = std.u64.saturating_add(bone_bytes, 64u64 + cnt * 48u64)
+        }
+        bi += 1u64
+    }
+    let light_bytes: u64 = if b.sim.vfx.lights_32b.len() > 0u64 { 64u64 + 528u64 } else { 0u64 }
+    let base_reserve: u64 = if b.mrhi_arena_addr != 0u64 { 32_768u64 } else { 4_096u64 }
+    let hdr_used: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(base_reserve + 1_024u64, std.u64.saturating_add(bone_bytes, light_bytes)),
+        std.u64.saturating_add(
+            std.u64.saturating_mul(mesh_insts, 256u64),
+            std.u64.saturating_mul(b.sim.vfx.vfx_draws.len(), 256u64),
+        ),
+    )
+    if std.u64.saturating_add(vbo_used, 1_024u64) >= dyn_vbo_cap
+        || std.u64.saturating_add(ibo_used, 256u64) >= dyn_ibo_cap
+    {
+        return 0u64
+    }
+    let emit_used: u64 = std.u64.saturating_add(std.u64.saturating_add(vbo_used, ibo_used), hdr_used)
+    if emit_used >= emit_cap {
+        return 0u64
+    }
+    let q_vbo: u64 = (dyn_vbo_cap - vbo_used - 1_024u64) / 192u64
+    let q_ibo: u64 = (dyn_ibo_cap - ibo_used - 256u64) / 48u64
+    let q_emit: u64 = (emit_cap - emit_used) / 240u64
+    let q: u64 = XRAY_MAX_PASS_QUADS
+    if q_vbo < q { q = q_vbo }
+    if q_ibo < q { q = q_ibo }
+    if q_emit < q { q = q_emit }
+    q
+}
+
+/// Appends the two-pass X-Ray `SimVfxDraw` records (`PIPE_VFX_XRAY` then `PIPE_VFX_ALPHA`,
+/// both bound to `TEX_WHITE` + `SAMPLER_NEAREST`) directly onto `vfx.vfx_draws` so they
+/// coalesce into the same `build_mrhi_world_stream` render pass without overwriting `DYN_VBO`.
+pub fn mrhi_append_xray_draws(
+    mut vfx: marrow.SimGpuVfxState,
+    move xray_verts_24b: Vec<u8>,
+    move alpha_verts_24b: Vec<u8>,
+    move indices: Vec<u32>,
+) -> bool {
+    let vl: u64 = xray_verts_24b.len()
+    if vl == 0u64 || vl != alpha_verts_24b.len() || (vl % 96u64) != 0u64 {
+        return false
+    }
+    let quads: u64 = vl / 96u64
+    if quads > XRAY_MAX_PASS_QUADS || indices.len() != quads * 6u64 {
+        return false
+    }
+    let idx2: Vec<u32> = Vec.with_capacity<u32>(indices.len())
+    let i: u64 = 0u64
+    while i < indices.len() {
+        idx2.push(indices[i])
+        i += 1u64
+    }
+    vfx.vfx_draws.push(marrow.SimVfxDraw {
+        material_id: rhi.MRHI_HANDLE_PIPE_VFX_XRAY.to_u32(),
+        tex_id: 0u32,
+        verts_24b: move xray_verts_24b,
+        indices: move indices,
+    })
+    vfx.vfx_draws.push(marrow.SimVfxDraw {
+        material_id: rhi.MRHI_HANDLE_PIPE_VFX_ALPHA.to_u32(),
+        tex_id: 0u32,
+        verts_24b: move alpha_verts_24b,
+        indices: move idx2,
+    })
+    true
+}
+
 /// Convenience wrapper for `build_mrhi_world_stream` when no `Vertex32` mesh draws are queued.
 pub fn build_mrhi_vfx_stream(
     vfx: marrow.SimGpuVfxState,
@@ -1620,28 +1748,8 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
     mrhi_drain_uploads(mut b_sl3[0u64])
 
     // 2. Fold beams and particles into the single coalesced 24 B VFX stream.
-    let base_fov: f32 = b_sl3[0u64].fov_deg
-    let fs: f32 = marrow.fov_scale_clamp(b_sl3[0u64].out_fov_scale)
-    let fov: f32 = if std.f32.is_finite(base_fov) && base_fov > 0.0f32 {
-        std.f32.max(1.0f32, std.f32.min(179.0f32, base_fov * fs))
-    } else {
-        base_fov
-    }
-    let look: math.V3 = mrhi_look_dir(b_sl3[0u64].cam_yaw, b_sl3[0u64].cam_pitch)
     let want_cap: u64 = if b_sl3[0u64].mrhi_arena_addr != 0u64 { MRHI_ARENA_EMIT_BUF_BYTES } else { MRHI_EMIT_BUF_BYTES }
-    let extra: u64 = mrhi_split_budget(b_sl3[0u64], want_cap)
-    if b_sl3[0u64].sim.beam_draws.len() > 0u64 {
-        let bd: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b_sl3[0u64].sim.beam_draws, Vec.new<marrow.BeamDrawCall>())
-        mrhi_append_beams(bd.view_of(), fbh, fov, look, mut extra, mut b_sl3[0u64].sim.vfx)
-    }
-    if b_sl3[0u64].sim.volumetric_beams.len() > 0u64 {
-        let vb: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b_sl3[0u64].sim.volumetric_beams, Vec.new<marrow.BeamDrawCall>())
-        mrhi_append_beams(vb.view_of(), fbh, fov, look, mut extra, mut b_sl3[0u64].sim.vfx)
-    }
-    if b_sl3[0u64].sim.particle_draws.len() > 0u64 {
-        let pd: Vec<marrow.ParticleDrawBatch> = std.mem.replace<Vec<marrow.ParticleDrawBatch>>(mut b_sl3[0u64].sim.particle_draws, Vec.new<marrow.ParticleDrawBatch>())
-        mrhi_append_particles(pd.view_of(), mut b_sl3[0u64].sim.vfx)
-    }
+    mrhi_fold_beams_and_particles(mut b_sl3[0u64], fbh, want_cap)
 
     if fbw > 0i32 && fbh > 0i32 {
         let has_world: bool = b_sl3[0u64].sim.vfx.vfx_draws.len() > 0u64

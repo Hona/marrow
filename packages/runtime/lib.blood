@@ -8771,6 +8771,8 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         b_init_sl57[0u64].marrow_screen_open = false
         b_init_sl57[0u64].marrow_screen_host_acked = false
         b_init_sl57[0u64].active_screen_id = 0u32
+        b_init_sl57[0u64].port_telem_enabled = false
+        b_init_sl57[0u64].port_telem_handle = 0u64
         if (core_sl56[0u64].host_flags & wire.HOST_FLAG_HEADLESS) == 0u32 {
             b_init_sl57[0u64].fuzz_fault_mask = 0u8
             b_init_sl57[0u64].fuzz_fault_skip = 0u16
@@ -9304,6 +9306,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].server_tick = 0u64
     b_sl62[0u64].sim_cmd_mode = SIM_CMD_LIVE
     b_sl62[0u64].port_telem_enabled = false
+    b_sl62[0u64].port_telem_handle = 0u64
     b_sl62[0u64].def_id_append_mode = false
     b_sl62[0u64].fuzz_fault_mask = 0u8
     b_sl62[0u64].fuzz_fault_skip = 0u16
@@ -9832,6 +9835,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         dyn_dispatched = true
         let m_fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
         let m_fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
+        if core.xray_enabled { rt_xray_emit_3d(core, bh, m_fbw, m_fbh) }
         rt_flush_mrhi_vfx(bh, m_fbw, m_fbh)
         rt_lights_take(mut core, bh)
         out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
@@ -10316,6 +10320,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             || core.prev_builtin_screen_open
         core.prev_builtin_screen_open = false
         rt_clear_bridge_port_bus()
+        rt_port_telem_reset()
         rt_reset_live_world_mirror(mut core, bh)
         // Leave the chunk ingest ring tail intact here: HOOK_WORLD_LOAD fires when loadLevel
         // returns, after spawn chunks may already be queued; HostCoreRuntime discards stale

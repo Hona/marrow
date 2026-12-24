@@ -232,6 +232,7 @@ priv fn ctl_handle_session_state(mut core: RuntimeCore, payload: [u8]) -> i32 ne
         b_sl[0u64].mod_cfg.remote_session = remote
         rt_box_put<HostBridge>(bh, move b_bx)
     }
+    rt_pt_sync_bridge_flag(core.xray_enabled)
     CTL_OK
 }
 
@@ -436,8 +437,11 @@ priv fn rt_dispatch_ctl(
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Keys: marrow.ctl.xray.snap_build, marrow.ctl.xray.remote_apply.
     // =========================================================================
-    if key == "marrow.ctl.xray.snap_build" || key == "marrow.ctl.xray.remote_apply" {
-        return CTL_ERR_UNSUPPORTED
+    if key == "marrow.ctl.xray.snap_build" {
+        return rt_xray_ctl_snap_build(core, payload)
+    }
+    if key == "marrow.ctl.xray.remote_apply" {
+        return rt_xray_ctl_remote_apply(payload)
     }
 
     // =========================================================================
@@ -581,11 +585,14 @@ priv fn rt_query_ext(
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // QUERY_XRAY_SNAP returns 0 when no snapshot has been built.
     // =========================================================================
-    if kind == QUERY_XRAY_JSON || kind == QUERY_PORT_BUS_JSON {
-        return QUERY_STATUS_UNAVAILABLE
+    if kind == QUERY_XRAY_JSON {
+        return rt_query_xray_json(core, out_ptr, out_len)
     }
     if kind == QUERY_XRAY_SNAP {
-        return 0i64
+        return rt_query_xray_snap(out_ptr, out_len)
+    }
+    if kind == QUERY_PORT_BUS_JSON {
+        return rt_query_port_bus_json(out_ptr, out_len)
     }
 
     // =========================================================================
@@ -639,11 +646,12 @@ priv fn rt_apply_feature_cfg(
     // Keys: marrow.xray, marrow.xray.{radius,key,allow_all}.
     // =========================================================================
     if key == "marrow.xray"
+        || key == "marrow.xray.domain"
         || key == "marrow.xray.radius"
         || key == "marrow.xray.key"
         || key == "marrow.xray.allow_all"
     {
-        return .Some(CTL_ERR_UNSUPPORTED)
+        return .Some(rt_xray_apply_cfg(mut _core, key, _val))
     }
 
     // =========================================================================
@@ -721,6 +729,7 @@ priv fn rt_shutdown_ext_slots() needs { RtC } {
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Drop and zero SLOT_PORT_TELEM when allocated.
     // =========================================================================
+    rt_port_telem_shutdown()
 
     // =========================================================================
     // [SECTION: SIM] - Shutdown reset for SLOT_TIMELINE (9), SLOT_SIM_SINK (12).
