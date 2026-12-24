@@ -2783,6 +2783,82 @@ priv fn md_format_simple_detail(rep: E2eScenarioReport, exit_desc: str) -> str {
     }
 }
 
+priv fn md_nearest_screenshot(results: [E2eStepResult]) -> str {
+    let last: str = "".clone()
+    let i: u64 = 0u64
+    while i < results.len() {
+        let r: E2eStepResult = results[i]
+        if !r.ok { break }
+        if r.kind == "screenshot" {
+            let pos: u64 = try { r.detail.find(" saved=")? } catch { std.NotFound { .. } => r.detail.len() }
+            if pos < r.detail.len() { last = r.detail[(pos + 7u64)..].clone() }
+        }
+        i += 1u64
+    }
+    last
+}
+
+priv fn md_log_tail(ctrl: ControlInfo, timeout_ms: u64) -> str needs { sys.SysC } {
+    let raw_t: u32 = e2e_effective_timeout_ms(0u64, 0u64, timeout_ms)
+    let t: u32 = if raw_t > 2000u32 { 2000u32 } else { raw_t }
+    match md_http(ctrl, "GET", "/logs?since=0", "", MC_DRIVER_HTTP_TEXT_MAX, t) {
+        .Ok(r) => if r.status == 200u32 { md_format_log_tail(slice_to_str_lossy(r.body.view_of())) } else { "".clone() },
+        .Err(_) => "".clone(),
+    }
+}
+
+priv fn md_format_log_tail(body: str) -> str {
+    if !e2e_is_valid_json_object(body) { return "" }
+    let root: std.json.Cursor = std.json.Cursor.new(body)
+    let e0: Option<std.json.Cursor> = try { root.opt_field("entries")? } catch { std.json.Bad { .. } => return "" }
+    let .Some(e0c) = e0 else { return "" }
+    let pref: Vec<str> = Vec.new<str>()
+    let info: Vec<str> = Vec.new<str>()
+    let it: std.json.Cursor = e0c
+    while true {
+        let no: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(e) = no else { break }
+        let msg: str = match e2e_opt_str_field(e, "msg", "log") { .Ok(.Some(s)) => s.replace("\r", " ").replace("\n", " "), _ => "".clone() }
+        let trap: str = match e2e_opt_str_field(e, "trap_msg", "log") { .Ok(.Some(s)) => s.replace("\r", " ").replace("\n", " "), _ => "".clone() }
+        if msg.len() == 0u64 && trap.len() == 0u64 { continue }
+        let mid: str = match e2e_opt_str_field(e, "mod_id", "log") { .Ok(.Some(s)) => s, _ => "".clone() }
+        let lvl: u64 = match e2e_opt_u64_field(e, "level", "log") { .Ok(.Some(v)) => v, _ => 0u64 }
+        let trap_txt: str = if trap.len() > 0u64 { " [trap: ${trap}]" } else { "" }
+        let line: str = "${mid}: ${msg}${trap_txt}"
+        if lvl >= 1u64 || trap.len() > 0u64 { pref.push(line) } else { info.push(line) }
+    }
+    let xs: [str] = if pref.len() > 0u64 { pref.view_of() } else { info.view_of() }
+    let n: u64 = xs.len()
+    if n == 0u64 { return "" }
+    let s: u64 = if n > 3u64 { n - 3u64 } else { 0u64 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if pref.len() > 0u64 { b.push_str("last log warnings: ") } else { b.push_str("last log lines: ") }
+    let i: u64 = s
+    while i < n {
+        if i > s { b.push_str(" | ") }
+        b.push_str(xs[i])
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn md_failure_context(
+    results: [E2eStepResult],
+    ctrl: ControlInfo,
+    timeout_ms: u64,
+    with_logs: bool,
+) -> (str, str) needs { sys.SysC } {
+    let shot: str = md_nearest_screenshot(results)
+    (shot, if with_logs { md_log_tail(ctrl, timeout_ms) } else { "".clone() })
+}
+
+priv fn md_with_failure_context(detail: str, shot: str, log_tail: str) -> str {
+    let s: str = detail.clone()
+    if shot.len() > 0u64 { s = "${s} | nearest screenshot: ${shot}" }
+    if log_tail.len() > 0u64 { s = "${s} | ${log_tail}" }
+    s
+}
+
 priv fn md_format_driver_report_json(
     version: str,
     rows: [McDriverRow],
@@ -3034,6 +3110,13 @@ priv fn md_run_scenarios_live(
                 opts.strict_logs,
                 mut all_keyframes,
             )
+            let fail_shot: str = ""
+            let fail_logs: str = ""
+            if rep.failed > 0u64 {
+                let (fs, fl) = md_failure_context(rep.results.view_of(), ctrl1, timeout_ms, true)
+                fail_shot = move fs
+                fail_logs = move fl
+            }
             md_send_quit_quiet(ctrl1)
             let (exit_opt, exit_ms) = md_wait_or_kill_child(move child1, self_pid, MC_DRIVER_QUIT_WAIT_MS)
             if sc0.strict_logs || opts.strict_logs {
@@ -3069,7 +3152,8 @@ priv fn md_run_scenarios_live(
                 .Some(c) => "exit=${c} (${exit_ms} ms)",
                 .None => "killed after timeout",
             }
-            let det: str = md_format_simple_detail(rep, exit_desc)
+            let det0: str = md_format_simple_detail(rep, exit_desc)
+            let det: str = if rep.failed > 0u64 { md_with_failure_context(det0, fail_shot, fail_logs) } else { det0 }
             rows.push(md_row(plan.version, sc0.id, if ok { "pass" } else { "fail" }, e2e_elapsed_ms(t_boot, std.sys.Clock.now()), det))
             reports.push(move rep)
             md_write_run_artifacts(plan.version, opts, rows.view_of(), reports.view_of(), all_keyframes.view_of(), mut warnings_out)
@@ -3149,7 +3233,8 @@ priv fn md_run_scenarios_live(
         let detail: str = if ok {
             "${passed}/${passed} checks passed (shared_jvm=true)"
         } else {
-            md_checks_summary(passed, failures.view_of())
+            let (fs, fl) = md_failure_context(results.view_of(), ctrl1, timeout_ms, !st.quit_sent)
+            md_with_failure_context(md_checks_summary(passed, failures.view_of()), fs, fl)
         }
         rows.push(md_row(plan.version, sc.id, if ok { "pass" } else { "fail" }, el, detail))
         reports.push(E2eScenarioReport {
@@ -3212,6 +3297,11 @@ priv fn md_run_scenarios_live(
     md_exec_step_list_collect(sc, extra.preamble.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
     md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
 
+    let fail_logs: str = ""
+    if failures.len() > 0u64 && !st.quit_sent {
+        let (_, fl) = md_failure_context(results.view_of(), ctrl1, timeout_ms, true)
+        fail_logs = move fl
+    }
     if !st.quit_sent {
         md_auto_quit(sc, ctrl1, timeout_ms, mut st, mut idx, mut failures)
     }
@@ -3277,6 +3367,10 @@ priv fn md_run_scenarios_live(
                         e2e_collect_block_state_probes(sc.assertions.view_of(), mut probes2)
                         md_preregister_probes(ctrl2, ptimeout1, probes2.view_of(), mut st)
                         md_exec_step_list_collect(sc, extra.reload_steps.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
+                        if failures.len() > 0u64 && !st.quit_sent && fail_logs.len() == 0u64 {
+                            let (_, fl2) = md_failure_context(results.view_of(), ctrl2, timeout_ms, true)
+                            fail_logs = move fl2
+                        }
                         if !st.quit_sent {
                             md_auto_quit(sc, ctrl2, timeout_ms, mut st, mut idx, mut failures)
                         }
@@ -3327,7 +3421,8 @@ priv fn md_run_scenarios_live(
     let detail: str = if ok {
         "${passed}/${passed} checks passed (relaunch=${needs_relaunch})"
     } else {
-        md_checks_summary(passed, failures.view_of())
+        let (shot, _) = md_failure_context(results.view_of(), ctrl1, timeout_ms, false)
+        md_with_failure_context(md_checks_summary(passed, failures.view_of()), shot, fail_logs)
     }
     rows.push(md_row(plan.version, sc.id, if ok { "pass" } else { "fail" }, el_last, detail))
     reports.push(E2eScenarioReport {

@@ -1028,6 +1028,27 @@ test "cli_mc_driver_playtest_multi_clot_scenarios_ready_and_report" {
     }
 }
 
+test "cli_mc_driver_failure_context_and_screenshot" {
+    let ctx: str = md_with_failure_context("1/2 passed, 1 failed", "/tmp/case1.png", "last log warnings: agent: warn")
+    assert ctx == "1/2 passed, 1 failed | nearest screenshot: /tmp/case1.png | last log warnings: agent: warn"
+    assert md_with_failure_context("ok", "", "") == "ok"
+    let logs_doc: str = "{\"entries\":[{\"seq\":1,\"level\":0,\"mod_id\":\"a\",\"msg\":\"one\",\"trap_msg\":\"\"},{\"seq\":2,\"level\":1,\"mod_id\":\"a\",\"msg\":\"slow\\nwarning\",\"trap_msg\":\"\"},{\"seq\":3,\"level\":2,\"mod_id\":\"runtime\",\"msg\":\"boom\",\"trap_msg\":\"trap! line\\n2\"},{\"seq\":4,\"level\":0,\"mod_id\":\"a\",\"msg\":\"four\",\"trap_msg\":\"\"}]}"
+    let tail: str = md_format_log_tail(logs_doc)
+    assert tail == "last log warnings: a: slow warning | runtime: boom [trap: trap! line 2]"
+    assert !tail.contains("\n")
+    let info_only: str = "{\"entries\":[{\"level\":0,\"mod_id\":\"a\",\"msg\":\"one\",\"trap_msg\":\"\"},{\"level\":0,\"mod_id\":\"a\",\"msg\":\"two\",\"trap_msg\":\"\"},{\"level\":0,\"mod_id\":\"a\",\"msg\":\"three\",\"trap_msg\":\"\"},{\"level\":0,\"mod_id\":\"a\",\"msg\":\"four\",\"trap_msg\":\"\"}]}"
+    assert md_format_log_tail(info_only) == "last log lines: a: two | a: three | a: four"
+    assert md_format_log_tail("bad json") == "" && md_format_log_tail("{\"entries\":{}}") == ""
+
+    let ok_state: E2eStepResult = E2eStepResult { index: 0u64, kind: "state", label: "GET /state", ok: true, status: 200u32, elapsed_ms: 1u64, detail: "200 ok" }
+    let shot1: E2eStepResult = E2eStepResult { index: 1u64, kind: "screenshot", label: "GET /screenshot", ok: true, status: 200u32, elapsed_ms: 1u64, detail: "PNG saved=/tmp/launch1.png" }
+    let shot2: E2eStepResult = E2eStepResult { index: 2u64, kind: "screenshot", label: "GET /screenshot", ok: true, status: 200u32, elapsed_ms: 1u64, detail: "PNG saved=/tmp/launch2.png" }
+    let failed: E2eStepResult = E2eStepResult { index: 3u64, kind: "wait", label: "POST /wait", ok: false, status: 408u32, elapsed_ms: 1u64, detail: "got 408" }
+    assert md_nearest_screenshot([ok_state, shot1, shot2, failed]) == "/tmp/launch2.png"
+    let failed_early: E2eStepResult = E2eStepResult { index: 1u64, kind: "wait", label: "POST /wait", ok: false, status: 408u32, elapsed_ms: 1u64, detail: "got 408" }
+    let no_shot: E2eStepResult = E2eStepResult { index: 0u64, kind: "state", label: "GET /state", ok: true, status: 200u32, elapsed_ms: 1u64, detail: "200 ok" }
+    assert md_nearest_screenshot([no_shot, failed_early]) == ""
+}
 priv fn md_test_count_option_key(options_txt: str, key: str) -> u64 {
     let prefix: str = "${key}:"
     let lines: Vec<str> = doc_split_lines(options_txt)
