@@ -41,8 +41,10 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -621,6 +623,10 @@ public final class HostCoreRuntime {
     private volatile boolean pendingS2cNotify;
     private volatile long lastNotifiedS2cWriteOff = -1L;
     private long s2cForwardedWriteOff;
+    static final int MAX_C2S_DRAIN_PASSES = 4;
+    private final AtomicBoolean c2sDrainScheduled = new AtomicBoolean();
+    private final AtomicLong c2sDrainEpoch = new AtomicLong();
+    private boolean drainingNetC2s;
     private volatile long warnedUnhandledServerOpcodes;
     private volatile long warnedUnhandledClientOpcodes;
     private final Object queryLock = new Object();
@@ -3407,10 +3413,7 @@ public final class HostCoreRuntime {
         }
         int out = dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
         drainServerCommands();
-        if (hasPendingNetC2s()) {
-            dispatchIfActive(HostAbi.HOOK_NET_C2S);
-            drainServerCommands();
-        }
+        drainPendingNetC2s();
         if (dedicatedServer) {
             drainNativeDiag();
             publishDiagnostics();
@@ -3848,6 +3851,7 @@ public final class HostCoreRuntime {
     }
 
     private void stopServerInternal(boolean preservePendingWorldLoadChunks, Path targetWorldDir) {
+        resetNetC2sDrainSchedule();
         flushAndClearWorldDir(targetWorldDir);
         lastPublishedWorldProbeJson = null;
         lastBlockBreakSuppressVanillaDrops.set(false);
@@ -3918,6 +3922,7 @@ public final class HostCoreRuntime {
             return;
         }
         shutdownDone = true;
+        resetNetC2sDrainSchedule();
         this.lastPublishedWorldProbeJson = null;
         this.blockEntityLutListener = null;
         this.blockEntityLutBytesScratch = null;
@@ -8757,7 +8762,8 @@ public final class HostCoreRuntime {
         return frame;
     }
 
-    private boolean hasPendingNetC2s() {
+    /** Returns {@code true} when unread C2S payloads are queued in {@code PacketArena}. */
+    public boolean hasPendingNetC2s() {
         if (shutdownDone) {
             return false;
         }
@@ -8768,6 +8774,128 @@ public final class HostCoreRuntime {
         long r = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_READ_OFF);
         long w = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_WRITE_OFF);
         return r != w;
+    }
+
+    /**
+     * Dispatches {@link HostAbi#HOOK_NET_C2S} and drains {@code serverCmd} when pending C2S
+     * packets are queued and the runtime is active (server thread only). Re-entrant calls are
+     * ignored so nested dispatches cannot occur.
+     *
+     * @return {@code true} when {@link HostAbi#HOOK_NET_C2S} was dispatched
+     */
+    public boolean drainPendingNetC2s() {
+        if (shutdownDone || !initialized || drainingNetC2s) {
+            return false;
+        }
+        if ((activeHooksMask & HostAbi.HOOK_NET_C2S) == 0L || !hasPendingNetC2s()) {
+            return false;
+        }
+        drainingNetC2s = true;
+        try {
+            dispatchIfActive(HostAbi.HOOK_NET_C2S);
+            if (!shutdownDone) {
+                drainServerCommands();
+            }
+            return true;
+        } finally {
+            drainingNetC2s = false;
+        }
+    }
+
+    /**
+     * Coalesces and schedules a server-thread {@link #drainPendingNetC2s()} task on
+     * {@code serverExecutor} when C2S packets are pending and no drain is already scheduled.
+     *
+     * <p>The scheduled task clears the coalescing flag before draining so concurrent producers
+     * are never stranded, runs at most {@value #MAX_C2S_DRAIN_PASSES} passes while the ring makes
+     * progress, and re-schedules if packets remain after the bound so a flood cannot starve the
+     * server thread. {@link #onServerTick(Object)} remains the safety net.
+     *
+     * @return {@code true} when a new drain task was submitted to {@code serverExecutor}
+     */
+    public boolean scheduleNetC2sDrain(Executor serverExecutor, BooleanSupplier canRun) {
+        if (serverExecutor == null || shutdownDone || !initialized) {
+            return false;
+        }
+        if ((activeHooksMask & HostAbi.HOOK_NET_C2S) == 0L || !hasPendingNetC2s()) {
+            return false;
+        }
+        final long epoch = c2sDrainEpoch.get();
+        if (!c2sDrainScheduled.compareAndSet(false, true)) {
+            return false;
+        }
+        if (shutdownDone || !initialized || c2sDrainEpoch.get() != epoch) {
+            c2sDrainScheduled.set(false);
+            return false;
+        }
+        try {
+            serverExecutor.execute(() -> runScheduledNetC2sDrain(epoch, serverExecutor, canRun));
+            return true;
+        } catch (Throwable t) {
+            if (c2sDrainEpoch.get() == epoch) {
+                c2sDrainScheduled.set(false);
+            }
+            rethrowIfVmError(t);
+            return false;
+        }
+    }
+
+    /** Invalidates any queued C2S drain task and clears the coalescing flag. */
+    public void resetNetC2sDrainSchedule() {
+        c2sDrainEpoch.incrementAndGet();
+        c2sDrainScheduled.set(false);
+    }
+
+    private void runScheduledNetC2sDrain(long epoch, Executor serverExecutor, BooleanSupplier canRun) {
+        if (c2sDrainEpoch.get() != epoch) {
+            return;
+        }
+        c2sDrainScheduled.set(false);
+        if (shutdownDone || !initialized || drainingNetC2s) {
+            return;
+        }
+        if (canRun != null && !canRun.getAsBoolean()) {
+            return;
+        }
+        boolean madeProgress = false;
+        for (int pass = 0; pass < MAX_C2S_DRAIN_PASSES; pass++) {
+            if (shutdownDone || !initialized || c2sDrainEpoch.get() != epoch) {
+                return;
+            }
+            if (canRun != null && !canRun.getAsBoolean()) {
+                return;
+            }
+            OffHeapRegion arena = this.packetArena;
+            if (arena == null) {
+                return;
+            }
+            long rBefore = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_READ_OFF);
+            long wBefore = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_WRITE_OFF);
+            if (rBefore == wBefore) {
+                return;
+            }
+            if (!drainPendingNetC2s()) {
+                return;
+            }
+            OffHeapRegion afterArena = this.packetArena;
+            if (afterArena == null || afterArena != arena) {
+                return;
+            }
+            long rAfter = afterArena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_READ_OFF);
+            long wAfter = afterArena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_WRITE_OFF);
+            if (rAfter == wAfter) {
+                return;
+            }
+            madeProgress = (rAfter != rBefore) || (wAfter != wBefore);
+            if (!madeProgress) {
+                // Hook left the ring untouched and no new packet arrived; avoid spinning.
+                return;
+            }
+        }
+        if (madeProgress && !shutdownDone && initialized && c2sDrainEpoch.get() == epoch
+            && (canRun == null || canRun.getAsBoolean()) && hasPendingNetC2s()) {
+            scheduleNetC2sDrain(serverExecutor, canRun);
+        }
     }
 
     void notifyNetS2cPending() {

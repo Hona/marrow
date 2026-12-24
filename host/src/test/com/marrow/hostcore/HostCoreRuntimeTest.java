@@ -25,9 +25,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -60,6 +63,7 @@ public final class HostCoreRuntimeTest {
             testIssue193Mem1PlayerNameEncoding();
             testIssue199PlayerInvWritesAndForceRepublish(tmp);
             testIssue200Mem1PlayerVitalsAndEffectsEncoding();
+            testIssue195ImmediateC2sDrain(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -2259,6 +2263,256 @@ public final class HostCoreRuntimeTest {
         checkEq("{\"dim\":0,\"pos\":[0,0,0],\"block\":\"minecraft:air\"}", airSb.toString(), "null block defaults to air");
     }
 
+    private static void testIssue195ImmediateC2sDrain(Path tmp) throws Exception {
+        final String chan = "demo:ping";
+        final long chanHash = Xxh64.hash(chan);
+        final byte[] empty = new byte[0];
+        final byte[] bell0 = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_NET_SEND, 0, empty, 0, 0);
+
+        // 1. Immediate HOOK_NET_C2S + serverCmd drain (reply leaves without onServerTick),
+        //    coalescing, re-entrancy guard, no-progress non-spinning, bounded flood yield,
+        //    rejected executor recovery, canRun guard, onServerStop invalidation, and shutdown no-op.
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_NET_C2S;
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("i195-srv"), HostAbi.MC_26_4_1, true, false, true);
+        try {
+            ConcurrentLinkedQueue<Runnable> queue = new ConcurrentLinkedQueue<>();
+            AtomicBoolean canRun = new AtomicBoolean(true);
+
+            // Before init: no-op.
+            check(!rt.drainPendingNetC2s(), "i195: drainPendingNetC2s before init is no-op");
+            check(!rt.scheduleNetC2sDrain(queue::add, canRun::get), "i195: schedule before init is no-op");
+
+            rt.init(0L);
+            check(rt.registerNetChannel(chan), "i195: register channel");
+            check(!rt.hasPendingNetC2s(), "i195: empty ring not pending");
+            check(!rt.drainPendingNetC2s(), "i195: empty drain is no-op");
+            check(!rt.scheduleNetC2sDrain(queue::add, canRun::get), "i195: empty schedule is no-op");
+
+            List<String> received = new ArrayList<>();
+            AtomicInteger repliesSent = new AtomicInteger();
+            AtomicBoolean reentrantResult = new AtomicBoolean(true);
+            rt.setNetS2cSender((playerId, ch, payload, off, len) -> {
+                repliesSent.incrementAndGet();
+                return true;
+            });
+            b.onDispatch = () -> {
+                if (b.dispatchedHooks.get(b.dispatchedHooks.size() - 1).longValue() != HostAbi.HOOK_NET_C2S) {
+                    return;
+                }
+                // Re-entrant drain during HOOK_NET_C2S must be ignored.
+                reentrantResult.set(rt.drainPendingNetC2s());
+                long[] meta = new long[3];
+                byte[] pkt;
+                while ((pkt = rt.popAnyPacketArena(false, meta)) != null) {
+                    received.add(new String(pkt, StandardCharsets.UTF_8));
+                    pushRawPacketArena(rt.packetArena(), HostAbi.PACKET_S2C_OFF, chanHash, (int) meta[1], pkt);
+                    rt.rings().serverCmd.tryPush(bell0, 0, bell0.length);
+                }
+            };
+
+            // 1a. Coalescing: 3 enqueues submit only 1 task, and 1 run drains all 3 + replies.
+            for (int i = 0; i < 3; i++) {
+                byte[] body = ("m" + i).getBytes(StandardCharsets.UTF_8);
+                check(rt.decodeAndEnqueueRemotePayload(false, 7L, chan, body), "i195: enqueue m" + i);
+                boolean scheduled = rt.scheduleNetC2sDrain(queue::add, canRun::get);
+                check(scheduled == (i == 0), "i195: coalesce enqueue " + i);
+            }
+            checkEq(1, queue.size(), "i195: exactly one drain task queued");
+            checkEq(0, countHook(b, HostAbi.HOOK_NET_C2S), "i195: not dispatched before task runs");
+
+            queue.poll().run();
+            check(!reentrantResult.get(), "i195: re-entrant drainPendingNetC2s returned false");
+            checkEq(1, countHook(b, HostAbi.HOOK_NET_C2S), "i195: HOOK_NET_C2S dispatched once without tick");
+            check(Arrays.asList("m0", "m1", "m2").equals(received),
+                "i195: all 3 payloads delivered in order, got " + received);
+            checkEq(3, repliesSent.get(), "i195: serverCmd replies drained immediately");
+            check(!rt.hasPendingNetC2s(), "i195: ring empty after drain");
+            check(queue.isEmpty(), "i195: no extra follow-up task queued when ring is empty");
+
+            // 1b. Bounded flood: producer enqueues inside onDispatch; single task stops at MAX_C2S_DRAIN_PASSES
+            //     and re-schedules instead of starving the server thread.
+            AtomicInteger floodRemaining = new AtomicInteger(HostCoreRuntime.MAX_C2S_DRAIN_PASSES + 2);
+            int hooksBeforeFlood = countHook(b, HostAbi.HOOK_NET_C2S);
+            b.onDispatch = () -> {
+                long[] meta = new long[3];
+                while (rt.popAnyPacketArena(false, meta) != null) {
+                    // consume
+                }
+                if (floodRemaining.decrementAndGet() > 0) {
+                    byte[] next = "f".getBytes(StandardCharsets.UTF_8);
+                    rt.decodeAndEnqueueRemotePayload(false, 7L, chan, next);
+                }
+            };
+            check(rt.decodeAndEnqueueRemotePayload(false, 7L, chan, "f0".getBytes(StandardCharsets.UTF_8)),
+                "i195: enqueue flood seed");
+            check(rt.scheduleNetC2sDrain(queue::add, canRun::get), "i195: schedule flood seed");
+            queue.poll().run();
+            checkEq(hooksBeforeFlood + HostCoreRuntime.MAX_C2S_DRAIN_PASSES,
+                countHook(b, HostAbi.HOOK_NET_C2S), "i195: single task bounded to MAX_C2S_DRAIN_PASSES");
+            check(rt.hasPendingNetC2s(), "i195: remaining flood packet still pending");
+            checkEq(1, queue.size(), "i195: follow-up task re-scheduled after bound");
+            queue.poll().run();
+            check(!rt.hasPendingNetC2s(), "i195: follow-up task drained remaining flood packets");
+            check(queue.isEmpty(), "i195: queue empty after flood finishes");
+
+            // 1c. No-progress guard: mod leaves packet unread -> must not spin-reschedule.
+            b.onDispatch = null;
+            int hooksBeforeUnread = countHook(b, HostAbi.HOOK_NET_C2S);
+            check(rt.decodeAndEnqueueRemotePayload(false, 7L, chan, "stay".getBytes(StandardCharsets.UTF_8)),
+                "i195: enqueue unread packet");
+            check(rt.scheduleNetC2sDrain(queue::add, canRun::get), "i195: schedule unread packet");
+            queue.poll().run();
+            checkEq(hooksBeforeUnread + 1, countHook(b, HostAbi.HOOK_NET_C2S),
+                "i195: unread packet dispatched once without spinning");
+            check(queue.isEmpty(), "i195: unread packet does not re-schedule");
+            check(rt.hasPendingNetC2s(), "i195: unread packet retained for safety net");
+
+            // 1d. onServerTick safety net still drains leftover pending C2S packets.
+            b.onDispatch = () -> {
+                long[] meta = new long[3];
+                while (rt.popAnyPacketArena(false, meta) != null) {
+                    // consume
+                }
+            };
+            rt.onServerTick();
+            check(!rt.hasPendingNetC2s(), "i195: onServerTick safety net drained leftover packet");
+
+            // 1e. Rejected executor clears coalescing flag so a later schedule succeeds.
+            check(rt.decodeAndEnqueueRemotePayload(false, 7L, chan, "rej".getBytes(StandardCharsets.UTF_8)),
+                "i195: enqueue before reject");
+            check(!rt.scheduleNetC2sDrain(r -> { throw new RejectedExecutionException("stop"); }, canRun::get),
+                "i195: rejected executor returns false");
+            check(rt.scheduleNetC2sDrain(queue::add, canRun::get),
+                "i195: schedule succeeds after rejected executor");
+
+            // 1f. canRun == false (e.g. inline execution on wrong thread during stop race) is a no-op
+            //     and clears the coalescing flag.
+            canRun.set(false);
+            int hooksBeforeBlocked = countHook(b, HostAbi.HOOK_NET_C2S);
+            queue.poll().run();
+            checkEq(hooksBeforeBlocked, countHook(b, HostAbi.HOOK_NET_C2S),
+                "i195: canRun=false skips dispatch");
+            canRun.set(true);
+
+            // 1g. onServerStop invalidates already-queued task and allows fresh scheduling afterward.
+            check(rt.scheduleNetC2sDrain(queue::add, canRun::get), "i195: schedule before onServerStop");
+            Runnable staleStopTask = queue.poll();
+            rt.onServerStop();
+            staleStopTask.run();
+            checkEq(hooksBeforeBlocked, countHook(b, HostAbi.HOOK_NET_C2S),
+                "i195: stale task from before onServerStop is a no-op");
+            check(rt.scheduleNetC2sDrain(queue::add, canRun::get),
+                "i195: fresh schedule succeeds after onServerStop");
+            queue.poll().run();
+            checkEq(hooksBeforeBlocked + 1, countHook(b, HostAbi.HOOK_NET_C2S),
+                "i195: fresh task after onServerStop dispatches");
+            check(!rt.hasPendingNetC2s(), "i195: ring drained after restart");
+
+            // 1h. Shutdown invalidates queued task and turns schedule/drain into no-ops.
+            check(rt.decodeAndEnqueueRemotePayload(false, 7L, chan, "bye".getBytes(StandardCharsets.UTF_8)),
+                "i195: enqueue before shutdown");
+            check(rt.scheduleNetC2sDrain(queue::add, canRun::get), "i195: schedule before shutdown");
+            Runnable staleShutdownTask = queue.poll();
+            int hooksBeforeShutdown = countHook(b, HostAbi.HOOK_NET_C2S);
+            rt.shutdown();
+            staleShutdownTask.run();
+            check(!rt.drainPendingNetC2s(), "i195: drainPendingNetC2s after shutdown is no-op");
+            check(!rt.scheduleNetC2sDrain(queue::add, canRun::get), "i195: schedule after shutdown is no-op");
+            check(!rt.hasPendingNetC2s(), "i195: hasPendingNetC2s after shutdown is false");
+            checkEq(hooksBeforeShutdown, countHook(b, HostAbi.HOOK_NET_C2S),
+                "i195: no HOOK_NET_C2S dispatched after shutdown");
+        } finally {
+            rt.shutdown();
+        }
+
+        // 2. Inactive HOOK_NET_C2S does not schedule or dispatch.
+        MockBackend idleB = new MockBackend();
+        idleB.hooksMask = 0L;
+        HostCoreRuntime idleRt = new HostCoreRuntime(idleB, tmp.resolve("i195-idle"), HostAbi.MC_26_4_1, true, false, true);
+        try {
+            idleRt.init(0L);
+            check(idleRt.registerNetChannel(chan), "i195-idle: register channel");
+            check(idleRt.decodeAndEnqueueRemotePayload(false, 1L, chan, "x".getBytes(StandardCharsets.UTF_8)),
+                "i195-idle: enqueue");
+            ConcurrentLinkedQueue<Runnable> q = new ConcurrentLinkedQueue<>();
+            check(!idleRt.scheduleNetC2sDrain(q::add, () -> true), "i195-idle: no schedule when hook inactive");
+            check(!idleRt.drainPendingNetC2s(), "i195-idle: no drain when hook inactive");
+            check(q.isEmpty(), "i195-idle: queue stays empty");
+        } finally {
+            idleRt.shutdown();
+        }
+
+        // 3. Concurrent multi-producer stress: no enqueue is stranded without calling onServerTick.
+        MockBackend concB = new MockBackend();
+        concB.hooksMask = HostAbi.HOOK_NET_C2S;
+        HostCoreRuntime concRt = new HostCoreRuntime(concB, tmp.resolve("i195-conc"), HostAbi.MC_26_4_1, true, false, true);
+        try {
+            concRt.init(0L);
+            check(concRt.registerNetChannel(chan), "i195-conc: register channel");
+            final int producers = 4;
+            final int perProducer = 200;
+            final int total = producers * perProducer;
+            ConcurrentLinkedQueue<Runnable> srvQueue = new ConcurrentLinkedQueue<>();
+            AtomicInteger consumed = new AtomicInteger();
+            AtomicInteger enqueued = new AtomicInteger();
+            AtomicInteger tasksSubmitted = new AtomicInteger();
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            CountDownLatch start = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(producers);
+            concB.onDispatch = () -> {
+                long[] meta = new long[3];
+                while (concRt.popAnyPacketArena(false, meta) != null) {
+                    consumed.incrementAndGet();
+                }
+            };
+            Thread[] threads = new Thread[producers];
+            for (int p = 0; p < producers; p++) {
+                final int pid = p;
+                threads[p] = new Thread(() -> {
+                    try {
+                        start.await();
+                        byte[] payload = new byte[] { (byte) pid, 1, 2, 3 };
+                        for (int i = 0; i < perProducer; i++) {
+                            while (!concRt.decodeAndEnqueueRemotePayload(false, pid + 1L, chan, payload)) {
+                                Thread.onSpinWait();
+                            }
+                            enqueued.incrementAndGet();
+                            if (concRt.scheduleNetC2sDrain(srvQueue::add, () -> true)) {
+                                tasksSubmitted.incrementAndGet();
+                            }
+                        }
+                    } catch (Throwable t) {
+                        failure.compareAndSet(null, t);
+                    } finally {
+                        done.countDown();
+                    }
+                }, "i195-prod-" + pid);
+                threads[p].start();
+            }
+            start.countDown();
+            long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while ((done.getCount() > 0 || !srvQueue.isEmpty()) && System.nanoTime() < deadlineNs) {
+                Runnable task = srvQueue.poll();
+                if (task != null) {
+                    task.run();
+                } else {
+                    Thread.onSpinWait();
+                }
+            }
+            for (Thread t : threads) {
+                t.join(2000L);
+            }
+            check(failure.get() == null, "i195-conc: no producer failure: " + failure.get());
+            checkEq(total, enqueued.get(), "i195-conc: all packets enqueued");
+            checkEq(total, consumed.get(), "i195-conc: all packets drained without onServerTick");
+            check(!concRt.hasPendingNetC2s(), "i195-conc: no stranded C2S packets");
+            check(tasksSubmitted.get() > 0 && tasksSubmitted.get() <= total,
+                "i195-conc: valid submitted task count " + tasksSubmitted.get());
+        } finally {
+            concRt.shutdown();
+        }
+    }
     private static void deleteRecursive(Path root) throws IOException {
         if (root == null || !Files.exists(root)) return;
         Files.walkFileTree(root, new SimpleFileVisitor<Path>() {

@@ -531,6 +531,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         particleIndexRegistrySize = -1;
         client = null;
         server = null;
+        runtime.resetNetC2sDrainSchedule();
     }
 
     private void handleOpenScreen(boolean open) {
@@ -4836,6 +4837,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.lastTagsServer = null;
         ad.damageTypeByHash = null;
         ad.server = null;
+        ad.runtime.resetNetC2sDrainSchedule();
     }
 
     public static boolean onCommand(CommandSourceStack source, String command) {
@@ -4904,14 +4906,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         String channel = mp.type().id().toString();
         byte[] data = mp.data();
+        ServerPlayer player = listener instanceof ServerGamePacketListenerImpl game ? game.player : null;
         if (VersionPolicy.HANDSHAKE_CHANNEL.equals(channel)) {
             VersionPolicy.Handshake hs = VersionPolicy.decodeHandshake(data);
             VersionPolicy.Verdict v = VersionPolicy.verifyHandshake(
                 ad.runtime.mcVersion(), ad.runtime.requiredPackHash(), hs
             );
             if (v.ok()) {
-                if (listener instanceof ServerGamePacketListenerImpl game && game.player != null) {
-                    ad.pendingHandshakes.remove(game.player.getUUID());
+                if (player != null) {
+                    ad.pendingHandshakes.remove(player.getUUID());
                 }
             } else {
                 ad.runtime.diagnostics().warn(v.code(), v.message());
@@ -4921,9 +4924,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             return true;
         }
-        if (listener instanceof ServerGamePacketListenerImpl game
-            && game.player != null
-            && ad.pendingHandshakes.containsKey(game.player.getUUID())) {
+        if (player != null && ad.pendingHandshakes.containsKey(player.getUUID())) {
             // Drop C2S mod payloads until the client passes marrow:handshake.
             return true;
         }
@@ -4935,17 +4936,31 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             );
             return true;
         }
-        long senderId = listener instanceof ServerGamePacketListenerImpl game && game.player != null
-            ? Integer.toUnsignedLong(game.player.getId())
-            : 0L;
+        long senderId = player != null ? Integer.toUnsignedLong(player.getId()) : 0L;
         if (!ad.runtime.decodeAndEnqueueRemotePayload(false, senderId, channel, data)) {
             ad.runtime.diagnostics().error(
                 "NET_C2S_RECV_DROP",
                 "Dropped inbound C2S payload channel='" + channel
                     + "' len=" + data.length + " sender=" + senderId
             );
+        } else {
+            ad.scheduleC2sDrain();
         }
         return true;
+    }
+
+    private void scheduleC2sDrain() {
+        MinecraftServer srv = this.server;
+        if (srv == null || !srv.isRunning() || srv.isStopped()) {
+            return;
+        }
+        // Re-check thread and lifecycle inside the task: MinecraftServer.scheduleExecutables()
+        // returns false once isStopped() flips true, so execute() can run inline on the caller.
+        runtime.scheduleNetC2sDrain(
+            srv::execute,
+            () -> active == this && this.server == srv
+                && srv.isSameThread() && srv.isRunning() && !srv.isStopped()
+        );
     }
 
     private final HostCoreRuntime.NetS2cSender defaultNetS2cSender = new HostCoreRuntime.NetS2cSender() {

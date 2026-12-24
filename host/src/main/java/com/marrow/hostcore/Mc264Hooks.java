@@ -43,6 +43,7 @@ public final class Mc264Hooks {
     public static final String CLS_CREATIVE_MODE_TAB = "net/minecraft/world/item/CreativeModeTab";
     public static final String CLS_ABSTRACT_CONTAINER_MENU = "net/minecraft/world/inventory/AbstractContainerMenu";
     public static final String CLS_SERVER_COMMON_NET = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
+    public static final String CLS_SERVER_GAME_NET = "net/minecraft/server/network/ServerGamePacketListenerImpl";
     public static final String CLS_CLIENT_COMMON_NET = "net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl";
     public static final String CLS_CLIENTBOUND_CUSTOM_PAYLOAD =
         "net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket";
@@ -158,6 +159,16 @@ public final class Mc264Hooks {
                 ADAPTER, "wrapPayloadCodec", DESC_PAYLOAD_CODEC)
         )),
         Map.entry(CLS_SERVER_COMMON_NET, List.of(
+            Hook.headVeto(
+                "handleCustomPayload",
+                "(Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)V",
+                ADAPTER, "onServerCustomPayload",
+                "(Lnet/minecraft/server/network/ServerCommonPacketListenerImpl;Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)Z",
+                Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_SERVER_GAME_NET, List.of(
+            // Intercept PLAY-phase Marrow payloads on the Netty thread before
+            // ServerGamePacketListenerImpl queues them into PacketProcessor until the next tick.
             Hook.headVeto(
                 "handleCustomPayload",
                 "(Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)V",
