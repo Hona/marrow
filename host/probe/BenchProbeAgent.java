@@ -79,7 +79,14 @@ public final class BenchProbeAgent {
             return out;
         }
         if ("com/mojang/renderpearl/frontend/FrontendGpuSurface".equals(name)) {
-            return patchInstanceVoid(buf, "present", "onRenderpearl");
+            byte[] out = patchInstanceVoid(buf, "present", "onRenderpearl");
+            byte[] base = out != null ? out : buf;
+            byte[] b2 = patchInstanceTwoRefVoid(
+                base, "blitFromTexture",
+                "(Lcom/mojang/renderpearl/api/commands/CommandEncoder;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V",
+                "onRenderpearlBlit");
+            if (b2 != null) out = b2;
+            return out;
         }
         return "org/lwjgl/opengl/Display".equals(name) ? patchStatic(buf, "swapBuffers", "()V", "onDisplay") : null;
     }
@@ -336,6 +343,71 @@ public final class BenchProbeAgent {
             return null;
         }
     }
+    /** Renames a non-static (L...;L...;)V method and adds a branchless wrapper calling Hook.<hook>(arg2). */
+    public static byte[] patchInstanceTwoRefVoid(byte[] b, String name, String desc, String hook) {
+        if (b == null || b.length < 24 || name == null || desc == null || hook == null || i4(b, 0) != 0xCAFEBABE) return null;
+        try {
+            int cpCount = u2(b, 8), p = 10, ni = 0, di = 0, ci = 0, ei = 0;
+            String renamed = "$$probe$" + name;
+            for (int i = 1; i < cpCount; i++) {
+                int tag = b[p++] & 0xFF;
+                if (tag == 1) {
+                    int len = u2(b, p); p += 2;
+                    if (len <= 160) {
+                        String s = new String(b, p, len, StandardCharsets.ISO_8859_1);
+                        if (renamed.equals(s)) return null;
+                        if (ni == 0 && name.equals(s)) ni = i;
+                        else if (di == 0 && desc.equals(s)) di = i;
+                        else if (ci == 0 && "Code".equals(s)) ci = i;
+                        else if (ei == 0 && "Exceptions".equals(s)) ei = i;
+                    }
+                    p += len;
+                } else if (tag == 5 || tag == 6) { p += 8; i++; }
+                else if (tag == 3 || tag == 4 || (tag >= 9 && tag <= 12) || tag == 17 || tag == 18) p += 4;
+                else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) p += 2;
+                else if (tag == 15) p += 3; else return null;
+            }
+            if (ni == 0 || di == 0 || ci == 0 || cpCount + 9 >= 0xFFFF || (u2(b, p) & 0x0200) != 0) return null;
+            int cpEnd = p, thisCls = u2(b, p + 2); p += 6; p += u2(b, p) * 2 + 2;
+            int fc = u2(b, p); p += 2; for (int i = 0; i < fc; i++) p = skipMember(b, p);
+            int mcPos = p, mCount = u2(b, p), mStart = p + 2, ts = -1, te = -1, ta = 0, tac = 0; p = mStart;
+            for (int i = 0; i < mCount; i++) {
+                int ms = p, ma = u2(b, p), mn = u2(b, p + 2), md = u2(b, p + 4), ac = u2(b, p + 6); p = skipMember(b, p);
+                if (mn == ni && md == di && (ma & 0x0508) == 0) { ts = ms; te = p; ta = ma; tac = ac; break; }
+            }
+            if (ts < 0) return null;
+            int base = cpCount, oRef = base + 2, hRef = base + 8, oAc = 0, wAc = 0, ap = ts + 8;
+            byte[] code = new byte[] {
+                0x2A, 0x2B, 0x2C, (byte) 0xB7, (byte) (oRef >>> 8), (byte) oRef,
+                0x2C, (byte) 0xB8, (byte) (hRef >>> 8), (byte) hRef,
+                (byte) 0xB1
+            };
+            ByteArrayOutputStream oA = new ByteArrayOutputStream(), wA = new ByteArrayOutputStream(), out = new ByteArrayOutputStream(b.length + 256);
+            for (int i = 0; i < tac; i++, ap += 6 + i4(b, ap + 2)) {
+                int an = u2(b, ap), al = 6 + i4(b, ap + 2);
+                if (an == ci || an == ei) { oA.write(b, ap, al); oAc++; }
+                if (an != ci) { wA.write(b, ap, al); wAc++; }
+            }
+            DataOutputStream d = new DataOutputStream(out);
+            d.write(b, 0, 8); d.writeShort(cpCount + 9); d.write(b, 10, cpEnd - 10);
+            d.writeByte(1); d.writeUTF(renamed);
+            d.writeByte(12); d.writeShort(base); d.writeShort(di);
+            d.writeByte(10); d.writeShort(thisCls); d.writeShort(base + 1);
+            d.writeByte(1); d.writeUTF(HOOK_INT); d.writeByte(7); d.writeShort(base + 3);
+            d.writeByte(1); d.writeUTF(hook); d.writeByte(1); d.writeUTF("(Ljava/lang/Object;)V");
+            d.writeByte(12); d.writeShort(base + 5); d.writeShort(base + 6);
+            d.writeByte(10); d.writeShort(base + 4); d.writeShort(base + 7);
+            d.write(b, cpEnd, mcPos - cpEnd); d.writeShort(mCount + 1); d.write(b, mStart, ts - mStart);
+            d.writeShort((ta & ~7) | 0x1002); d.writeShort(base); d.writeShort(di); d.writeShort(oAc); d.write(oA.toByteArray());
+            d.writeShort(ta & ~0x20); d.writeShort(ni); d.writeShort(di); d.writeShort(wAc + 1);
+            d.writeShort(ci); d.writeInt(12 + code.length); d.writeShort(3); d.writeShort(3);
+            d.writeInt(code.length); d.write(code); d.writeInt(0); d.write(wA.toByteArray()); d.write(b, te, b.length - te);
+            return out.toByteArray();
+        } catch (Throwable t) {
+            System.err.println("[BenchProbe] patchInstanceTwoRefVoid failed for " + name + ": " + t);
+            return null;
+        }
+    }
     /** Renames a static SDLVideo.SDL_CreateWindow overload and ORs SDL_WINDOW_HIDDEN into its flags argument. */
     public static byte[] patchSdlCreateWindowHeadless(byte[] b, String desc, String suffix) {
         boolean okDesc = "(Ljava/lang/CharSequence;IIJ)J".equals(desc) || "(Ljava/nio/ByteBuffer;IIJ)J".equals(desc);
@@ -498,7 +570,7 @@ public final class BenchProbeAgent {
         private static volatile Thread renderThread;
         private static String outPath, verifyPngPath, verifyPngSha256, glVendor, glRenderer, glVersion;
         private static ClassLoader swapCl, glCl;
-        private static volatile Object lastSurface;
+        private static volatile Object lastSurface, lastBlitView;
         private static Method mInst, mSetRenderHand, mHasRenderedAll;
         private static Field fLvl, fScr, fOv, fGameThread, fOpts, fHideGui, fGameRenderer, fRenderHand, fPlayer, fLevelRenderer;
 
@@ -526,7 +598,7 @@ public final class BenchProbeAgent {
             hideHud = Boolean.parseBoolean(System.getProperty("bench.probe.hideHud", "false"));
             hideHand = Boolean.parseBoolean(System.getProperty("bench.probe.hideHand", "false"));
             state = kind = count = glW = glH = startGlW = startGlH = settleCur = boot = mcState = mcInspectRetries = glInfoState = warnMask = 0; warmLeft = warmCfg;
-            lastWin = 0L; lastSurface = null; rssSteady = rssPeak = commitVm = -1L; coldMs = joinMs = 0.0;
+            lastWin = 0L; lastSurface = null; lastBlitView = null; rssSteady = rssPeak = commitVm = -1L; coldMs = joinMs = 0.0;
             splashDone = finished = verifyPngWritten = earlyDisplaySeen = hudApplied = hudHidden = handHidden = settlePending = false;
             overridesApplied = cameraApplied = timeApplied = rdApplied = false;
             verifyPngSha256 = glVendor = glRenderer = glVersion = null;
@@ -649,6 +721,7 @@ public final class BenchProbeAgent {
         public static void onGlfw(long win) { if (state == 2 && Thread.currentThread() == renderThread) recordFrame(); else slow(1, win); }
         public static void onSdl(long win) { if (state == 3 && Thread.currentThread() == renderThread) recordFrame(); else slow(2, win); }
         public static void onDisplay() { if (state == 4 && Thread.currentThread() == renderThread) recordFrame(); else slow(3, 0L); }
+        public static void onRenderpearlBlit(Object view) { if (view != null) lastBlitView = view; }
         public static void onRenderpearl(Object surface) {
             if (state == 6 && Thread.currentThread() == renderThread) recordFrame();
             else { if (surface != null) lastSurface = surface; slow(4, 0L); }
@@ -1335,6 +1408,73 @@ public final class BenchProbeAgent {
             if (Files.isSymbolicLink(abs) || Files.isDirectory(abs)) { warn("verifyPng rejected: target is symlink or directory: " + raw, null); return null; }
             return abs;
         }
+        private static void closeQuiet(Object o) {
+            if (o instanceof AutoCloseable) {
+                try { ((AutoCloseable) o).close(); } catch (Throwable ignored) {}
+            }
+        }
+        private static void captureRenderpearlVerifyPng(Path target) {
+            Object view = lastBlitView;
+            if (view == null) { warn("verifyPng skipped: no Renderpearl blitFromTexture view captured", null); return; }
+            ClassLoader cl = swapCl != null ? swapCl : (mcCl != null ? mcCl : Thread.currentThread().getContextClassLoader());
+            Object buf = null, fence = null, mv = null;
+            try {
+                Class<?> rs = Class.forName("com.mojang.blaze3d.systems.RenderSystem", false, cl);
+                Class<?> cDev = Class.forName("com.mojang.renderpearl.api.device.GpuDevice", false, cl);
+                Class<?> cEnc = Class.forName("com.mojang.renderpearl.api.commands.CommandEncoder", false, cl);
+                Class<?> cFence = Class.forName("com.mojang.renderpearl.api.commands.GpuFence", false, cl);
+                Class<?> cView = Class.forName("com.mojang.renderpearl.api.textures.GpuTextureView", false, cl);
+                Class<?> cTex = Class.forName("com.mojang.renderpearl.api.textures.GpuTexture", false, cl);
+                Class<?> cBuf = Class.forName("com.mojang.renderpearl.api.buffers.GpuBuffer", false, cl);
+                Class<?> cMv = Class.forName("com.mojang.renderpearl.api.buffers.GpuBufferSlice$MappedView", false, cl);
+                Object dev = rs.getMethod("tryGetDevice").invoke(null);
+                if (dev == null) { warn("verifyPng skipped: RenderSystem.tryGetDevice() is null", null); return; }
+                Object tex = cView.getMethod("texture").invoke(view);
+                if (tex == null) { warn("verifyPng skipped: blit view texture is null", null); return; }
+                int w = ((Number) cTex.getMethod("getWidth", int.class).invoke(tex, Integer.valueOf(0))).intValue();
+                int h = ((Number) cTex.getMethod("getHeight", int.class).invoke(tex, Integer.valueOf(0))).intValue();
+                if (w <= 0 || h <= 0 || w > 32768 || h > 32768 || (long) w * (long) h > 64_000_000L) {
+                    warn("verifyPng skipped: invalid Renderpearl texture size " + w + "x" + h, null);
+                    return;
+                }
+                // Renderpearl main color targets are stored bottom-up on both OpenGL and Vulkan/Metal.
+                boolean topDown = false;
+                long totalBytes = (long) w * (long) h * 4L;
+                Class<?> cSup = java.util.function.Supplier.class;
+                java.util.function.Supplier<String> lbl = () -> "bench-probe-vpng";
+                // GpuBuffer.USAGE_COPY_DST (8) | USAGE_MAP_READ (1) = 9
+                buf = cDev.getMethod("createBuffer", cSup, int.class, long.class)
+                    .invoke(dev, lbl, Integer.valueOf(9), Long.valueOf(totalBytes));
+                Object enc = cDev.getMethod("createCommandEncoder").invoke(dev);
+                cEnc.getMethod("copyTextureToBuffer", cTex, cBuf, long.class, int.class)
+                    .invoke(enc, tex, buf, Long.valueOf(0L), Integer.valueOf(0));
+                fence = cEnc.getMethod("createFence").invoke(enc);
+                cEnc.getMethod("submit").invoke(enc);
+                boolean ok = Boolean.TRUE.equals(cFence.getMethod("awaitCompletion", long.class)
+                    .invoke(fence, Long.valueOf(5_000_000_000L)));
+                if (!ok) { warn("verifyPng skipped: Renderpearl readback fence timed out", null); return; }
+                mv = cBuf.getMethod("map", boolean.class, boolean.class)
+                    .invoke(buf, Boolean.TRUE, Boolean.FALSE);
+                ByteBuffer src = ((ByteBuffer) cMv.getMethod("data").invoke(mv)).duplicate();
+                int rowBytes = w * 4;
+                byte[] bottomUp = new byte[(int) totalBytes];
+                int base = src.position();
+                for (int y = 0; y < h; y++) {
+                    int dstY = topDown ? (h - 1 - y) : y;
+                    ((Buffer) src).position(base + y * rowBytes);
+                    src.get(bottomUp, dstY * rowBytes, rowBytes);
+                }
+                for (int i = 3; i < bottomUp.length; i += 4) bottomUp[i] = (byte) 0xFF;
+                byte[] png = encodeRgbaPng(bottomUp, w, h);
+                writeVerifyPngAtomic(target, png);
+            } catch (Throwable t) {
+                warn("verifyPng Renderpearl capture failed", t);
+            } finally {
+                closeQuiet(mv);
+                closeQuiet(fence);
+                closeQuiet(buf);
+            }
+        }
         private static void captureVerifyPng() {
             Path target = validateVerifyPngPath(verifyPngPath);
             if (target == null) return;
@@ -1342,6 +1482,7 @@ public final class BenchProbeAgent {
                 warn("verifyPng skipped: invalid framebuffer size " + glW + "x" + glH, null);
                 return;
             }
+            if (kind == 4) { captureRenderpearlVerifyPng(target); return; }
             Class<?> gl = findGl11();
             if (gl == null) { warn("verifyPng skipped: org.lwjgl.opengl.GL11 unavailable", null); return; }
             byte[] png;
