@@ -4,6 +4,182 @@ const SINGLE_BYTE_RANGE_RE = /^(\d*)-(\d*)$/;
 const VIDEO_CACHE_CONTROL = "public, max-age=2592000, stale-while-revalidate=2592000";
 const IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
 
+const REGISTRY_PREFIX = "/registry/v1/";
+const REGISTRY_PATH_RE =
+  /^\/registry\/v1\/((?:index|runtime)\.json|(?:mods|packs|shaders)\/[a-z][a-z0-9-]{1,62}\.json)$/;
+const REGISTRY_UPSTREAM_BASE = "https://raw.githubusercontent.com/MarrowMC/registry/feed/v1/";
+const REGISTRY_MAX_BYTES = 8 * 1024 * 1024;
+const REGISTRY_TIMEOUT_MS = 3000;
+const REGISTRY_CACHE_CONTROL = "public, max-age=60, stale-while-revalidate=300";
+const REGISTRY_CONTENT_TYPE = "application/json; charset=utf-8";
+const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true });
+
+function stripWeakPrefix(tag) {
+  return tag.startsWith("W/") ? tag.slice(2) : tag;
+}
+
+function ifNoneMatchMatches(header, etag) {
+  if (!header) return false;
+  const trimmed = header.trim();
+  if (trimmed === "*") return true;
+  const target = stripWeakPrefix(etag.trim());
+  let i = 0;
+  const n = trimmed.length;
+  while (i < n) {
+    while (i < n && (trimmed[i] === " " || trimmed[i] === "\t" || trimmed[i] === ",")) i++;
+    if (i >= n) break;
+    const start = i;
+    if (trimmed.startsWith("W/", i)) i += 2;
+    if (i >= n || trimmed[i] !== '"') {
+      while (i < n && trimmed[i] !== ",") i++;
+      continue;
+    }
+    i++;
+    while (i < n && trimmed[i] !== '"') i++;
+    if (i >= n) break;
+    i++;
+    const token = trimmed.slice(start, i);
+    let j = i;
+    while (j < n && (trimmed[j] === " " || trimmed[j] === "\t")) j++;
+    if (j === n || trimmed[j] === ",") {
+      if (stripWeakPrefix(token) === target) return true;
+    } else {
+      while (j < n && trimmed[j] !== ",") j++;
+    }
+    i = j;
+  }
+  return false;
+}
+
+async function computeStrongEtag(bytes) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  let hex = "";
+  for (let i = 0; i < 16; i++) {
+    hex += digest[i].toString(16).padStart(2, "0");
+  }
+  return `"${hex}"`;
+}
+
+async function readBoundedBytes(response, maxBytes) {
+  const rawLen = response.headers.get("content-length");
+  if (rawLen !== null) {
+    const trimmed = rawLen.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const declared = Number(trimmed);
+      if (!Number.isSafeInteger(declared) || declared > maxBytes) {
+        if (response.body) await response.body.cancel().catch(() => {});
+        return null;
+      }
+    }
+  }
+  if (!response.body) return null;
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    await reader.cancel().catch(() => {});
+    return null;
+  }
+  if (total === 0) return null;
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function isValidRegistryJson(bytes, rel) {
+  let text;
+  try {
+    text = UTF8_FATAL.decode(bytes);
+  } catch {
+    return false;
+  }
+  if (!text.trimStart().startsWith("{")) return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return false;
+  }
+  if (parsed.schema !== 1) return false;
+  if (rel === "index.json") {
+    return (
+      Array.isArray(parsed.mods) &&
+      parsed.mods.length > 0 &&
+      Array.isArray(parsed.packs) &&
+      Array.isArray(parsed.shaders)
+    );
+  }
+  return true;
+}
+
+function buildRegistryHeaders(etag, contentLength) {
+  const headers = new Headers();
+  headers.set("Cache-Control", REGISTRY_CACHE_CONTROL);
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Access-Control-Allow-Origin", "*");
+  headers.set("ETag", etag);
+  headers.set("Vary", "Accept-Encoding");
+  if (contentLength !== null) {
+    headers.set("Content-Type", REGISTRY_CONTENT_TYPE);
+    headers.set("Content-Length", String(contentLength));
+  }
+  return headers;
+}
+
+async function handleRegistryRequest(request, env, rel, isHead) {
+  try {
+    // Use redirect: "manual" because compatibility_date 2026-12-01 predates
+    // Cloudflare's fetch_redirect_error default (2026-12-22). Any non-200 or
+    // redirect response is rejected below without following it. Always fetch
+    // with GET (no query string) so HEAD shares the edge-cached entry and ETag.
+    const upstream = await fetch(`${REGISTRY_UPSTREAM_BASE}${rel}`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
+      cf: { cacheTtl: 60, cacheEverything: true },
+    });
+    if (upstream.status !== 200 || upstream.redirected || upstream.type === "opaqueredirect") {
+      if (upstream.body) await upstream.body.cancel().catch(() => {});
+      return env.ASSETS.fetch(request);
+    }
+    const bytes = await readBoundedBytes(upstream, REGISTRY_MAX_BYTES);
+    if (!bytes || !isValidRegistryJson(bytes, rel)) {
+      return env.ASSETS.fetch(request);
+    }
+    const etag = await computeStrongEtag(bytes);
+    if (ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
+      return new Response(null, { status: 304, headers: buildRegistryHeaders(etag, null) });
+    }
+    return new Response(isHead ? null : bytes, {
+      status: 200,
+      headers: buildRegistryHeaders(etag, bytes.byteLength),
+    });
+  } catch {
+    return env.ASSETS.fetch(request);
+  }
+}
+
 function defaultVideoContentType(pathname) {
   return pathname.toLowerCase().endsWith(".mp4") ? "video/mp4" : "video/webm";
 }
@@ -81,6 +257,13 @@ export default {
     }
 
     const url = new URL(request.url);
+    if (url.pathname.startsWith(REGISTRY_PREFIX)) {
+      const regMatch = REGISTRY_PATH_RE.exec(url.pathname);
+      if (!regMatch) {
+        return env.ASSETS.fetch(request);
+      }
+      return handleRegistryRequest(request, env, regMatch[1], method === "HEAD");
+    }
     if (!VIDEO_PATH_RE.test(url.pathname)) {
       return env.ASSETS.fetch(request);
     }

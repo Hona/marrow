@@ -15,11 +15,13 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  BLOODSTREAM_SIGNATURE_SINCE,
   CATALOG_MC_VERSION,
   MOD_CATEGORIES,
   SEED_MODS,
   SEED_PACKS,
   SEED_SHADERS,
+  SEED_SIGNATURE_SHADERS,
   type ModCategory,
   type RegistryModSide,
 } from "../src/data/catalogSeed";
@@ -198,7 +200,45 @@ if (process.argv.includes("--self-test")) {
     writeFileSync(join(regIn, "mods", "legacy.json"), JSON.stringify(legacyMod), "utf8");
     writeFileSync(join(regIn, "mods", "hostmod.json"), JSON.stringify(hostMod), "utf8");
     writeFileSync(join(regIn, "runtime.json"), JSON.stringify(sampleRt), "utf8");
-    const proc = Bun.spawnSync(["bun", import.meta.path, "--out", out, "--gen-ts", genTs], {
+    mkdirSync(join(regIn, "shaders"), { recursive: true });
+    const sampleLook = {
+      schema: 1,
+      id: "amber-dusk",
+      name: "Amber Dusk",
+      summary: "Warm golden skies and soft bloom.",
+      kind: "look",
+      owners: ["Hona"],
+      author: "MarrowMC",
+      official: true,
+      license: "MIT",
+      requires: "bloodstream",
+      before: "https://marrowmc.com/media/standalone-sunset-vanilla.webp",
+      after: "https://marrowmc.com/media/standalone-sunset-comp.webp",
+      versions: [
+        { version: "0.0.1", mc: "26.4.1", released: "2026-12-24", yanked: false, params: { warmth: 0.28, tonemap: "aces" } },
+      ],
+    };
+    const sampleSig = {
+      schema: 1,
+      id: "solstice",
+      name: "Solstice",
+      summary: "Photoreal HDR flagship shader.",
+      kind: "signature",
+      owners: ["Hona"],
+      author: "MarrowMC",
+      official: true,
+      license: "MIT",
+      requires: "bloodstream",
+      latest: "0.0.2",
+      preset: 31,
+      category: "Photoreal",
+      before: "/media/bs-v2-van-s1-day.webp",
+      after: "https://marrowmc.com/media/bs-v2-solstice.webp",
+      about: ["First paragraph.", "Second paragraph."],
+    };
+    writeFileSync(join(regIn, "shaders", "amber-dusk.json"), JSON.stringify(sampleLook), "utf8");
+    writeFileSync(join(regIn, "shaders", "solstice.json"), JSON.stringify(sampleSig), "utf8");
+    const proc = Bun.spawnSync(["bun", import.meta.path, "--require-registry", "--out", out, "--gen-ts", genTs], {
       env: { ...process.env, REGISTRY_DIR: regIn },
       stdout: "pipe",
       stderr: "pipe",
@@ -263,6 +303,70 @@ if (process.argv.includes("--self-test")) {
     }
     if (!emittedCl.includes("CHANGELOG_ENTRIES")) {
       throw new Error("changelog.ts missing CHANGELOG_ENTRIES");
+    }
+    const idxLook = emittedIdx.shaders.find((s: any) => s.id === "amber-dusk");
+    const idxSig = emittedIdx.shaders.find((s: any) => s.id === "solstice");
+    const wantIdxSig = {
+      id: "solstice",
+      name: "Solstice",
+      summary: "Photoreal HDR flagship shader.",
+      kind: "signature",
+      author: "MarrowMC",
+      official: true,
+      license: "MIT",
+      requires: "bloodstream",
+      latest: "0.0.2",
+      before: "https://marrowmc.com/media/bs-v2-van-s1-day.webp",
+      after: "https://marrowmc.com/media/bs-v2-solstice.webp",
+      about: ["First paragraph.", "Second paragraph."],
+    };
+    if (!idxLook || idxLook.kind !== "look" || idxLook.latest !== "0.0.1" || "about" in idxLook) {
+      throw new Error(`index.json look shader mismatch: ${JSON.stringify(idxLook)}`);
+    }
+    if (JSON.stringify(idxSig) !== JSON.stringify(wantIdxSig) || "versions" in idxSig || "params" in idxSig) {
+      throw new Error(`index.json signature shader mismatch: ${JSON.stringify(idxSig)}`);
+    }
+    const emittedSig = JSON.parse(readFileSync(join(out, "shaders", "solstice.json"), "utf8"));
+    if (emittedSig.kind !== "signature" || emittedSig.latest !== "0.0.2" || "versions" in emittedSig || "params" in emittedSig) {
+      throw new Error(`shaders/solstice.json mismatch: ${JSON.stringify(emittedSig)}`);
+    }
+    // --require-registry must fail closed when REGISTRY_DIR is unset, missing mods/, or missing runtime.json.
+    const failUnset = Bun.spawnSync(["bun", import.meta.path, "--require-registry", "--out", join(tmp, "bad1"), "--gen-ts", join(tmp, "bad1.ts")], {
+      env: { ...process.env, REGISTRY_DIR: "" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (failUnset.exitCode === 0) {
+      throw new Error("--require-registry succeeded with empty REGISTRY_DIR");
+    }
+    const noRtDir = join(tmp, "reg-no-rt");
+    mkdirSync(join(noRtDir, "mods"), { recursive: true });
+    const failNoRt = Bun.spawnSync(["bun", import.meta.path, "--require-registry", "--out", join(tmp, "bad2"), "--gen-ts", join(tmp, "bad2.ts")], {
+      env: { ...process.env, REGISTRY_DIR: noRtDir },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (failNoRt.exitCode === 0) {
+      throw new Error("--require-registry succeeded without runtime.json");
+    }
+    // Offline seed mode emits both installable Looks and all 14 Signature Shaders (kind: "signature").
+    const seedOut = join(tmp, "seed-out");
+    const seedProc = Bun.spawnSync(["bun", import.meta.path, "--out", seedOut, "--gen-ts", join(tmp, "seed.ts")], {
+      env: { ...process.env, REGISTRY_DIR: "" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (seedProc.exitCode !== 0) {
+      throw new Error(`offline gen_registry failed: ${seedProc.stderr.toString()}`);
+    }
+    const seedIdx = JSON.parse(readFileSync(join(seedOut, "index.json"), "utf8"));
+    const seedSigs = seedIdx.shaders.filter((s: any) => s.kind === "signature");
+    const seedLooks = seedIdx.shaders.filter((s: any) => s.kind === "look");
+    if (seedSigs.length !== 14 || seedSigs[0].id !== "solstice" || seedSigs[13].id !== "flashline" || seedLooks.length !== SEED_SHADERS.length) {
+      throw new Error(`offline seed shaders mismatch: sigs=${seedSigs.length} looks=${seedLooks.length}`);
+    }
+    if (seedSigs.some((s: any) => "versions" in s || "params" in s || s.latest !== "0.0.2" || !Array.isArray(s.about))) {
+      throw new Error("offline seed signature shader has unexpected fields");
     }
     console.log("gen_registry self-test ok");
     process.exit(0);
@@ -339,7 +443,16 @@ function versionBuildSummary(verObj: any): {
   };
 }
 
-const useExternal = Boolean(REGISTRY_DIR && existsSync(join(REGISTRY_DIR, "mods")));
+const REQUIRE_REGISTRY = process.argv.includes("--require-registry");
+const hasExternalMods = Boolean(REGISTRY_DIR && existsSync(join(REGISTRY_DIR, "mods")));
+const hasExternalRuntime = Boolean(REGISTRY_DIR && existsSync(join(REGISTRY_DIR, "runtime.json")));
+if (REQUIRE_REGISTRY && (!hasExternalMods || !hasExternalRuntime)) {
+  console.error(
+    `[gen_registry] --require-registry set, but REGISTRY_DIR (${REGISTRY_DIR || "<unset>"}) is missing mods/ or runtime.json.`
+  );
+  process.exit(1);
+}
+const useExternal = hasExternalMods;
 
 function normalizeModEntry(m: any): any {
   const latestVer = latestNonYanked(m.versions);
@@ -407,32 +520,68 @@ const packs: any[] = useExternal
       ],
     }));
 
-const shaders: any[] = useExternal
-  ? loadJsonDir(join(REGISTRY_DIR, "shaders"))
-  : SEED_SHADERS.map((s) => ({
-      schema: 1,
-      id: s.id,
-      name: s.name,
-      summary: s.summary,
-      kind: s.kind,
-      owners: ["Hona"],
-      author: s.author,
-      official: s.official,
-      license: s.license,
-      requires: "bloodstream",
-      before: absMedia(s.beforeSrc),
-      after: absMedia(s.afterSrc),
-      versions: [
-        {
-          version: s.version,
-          mc: s.mc,
-          released: "2026-12-24",
-          notes: "Initial native Bloodstream Look.",
-          yanked: false,
-          params: s.params,
-        },
-      ],
-    }));
+function sortShaders(list: any[]): any[] {
+  return [...list].sort((a, b) => {
+    const aSig = a?.kind === "signature" ? 1 : 0;
+    const bSig = b?.kind === "signature" ? 1 : 0;
+    if (aSig !== bSig) return aSig - bSig;
+    if (aSig === 1) {
+      const ap = Number.isSafeInteger(a?.preset) ? Number(a.preset) : Number.MAX_SAFE_INTEGER;
+      const bp = Number.isSafeInteger(b?.preset) ? Number(b.preset) : Number.MAX_SAFE_INTEGER;
+      if (ap !== bp) return ap - bp;
+    }
+    return String(a?.id ?? "").localeCompare(String(b?.id ?? ""));
+  });
+}
+
+const shaders: any[] = sortShaders(
+  useExternal
+    ? loadJsonDir(join(REGISTRY_DIR, "shaders"))
+    : [
+        ...SEED_SHADERS.map((s) => ({
+          schema: 1,
+          id: s.id,
+          name: s.name,
+          summary: s.summary,
+          kind: s.kind,
+          owners: ["Hona"],
+          author: s.author,
+          official: s.official,
+          license: s.license,
+          requires: "bloodstream",
+          before: absMedia(s.beforeSrc),
+          after: absMedia(s.afterSrc),
+          versions: [
+            {
+              version: s.version,
+              mc: s.mc,
+              released: "2026-12-24",
+              notes: "Initial native Bloodstream Look.",
+              yanked: false,
+              params: s.params,
+            },
+          ],
+        })),
+        ...SEED_SIGNATURE_SHADERS.map((s) => ({
+          schema: 1,
+          id: s.id,
+          name: s.name,
+          summary: s.summary,
+          kind: "signature" as const,
+          owners: ["Hona"],
+          author: "MarrowMC",
+          official: true,
+          license: "MIT",
+          requires: "bloodstream",
+          latest: BLOODSTREAM_SIGNATURE_SINCE,
+          preset: s.catalogId,
+          category: s.category,
+          before: absMedia(s.beforeSrc),
+          after: absMedia(s.afterSrc),
+          about: [...s.overview],
+        })),
+      ]
+);
 
 const SEED_RUNTIME = {
   schema: 1,
@@ -751,19 +900,36 @@ const index = {
       builds: packBuilds(latestObj),
     };
   }),
-  shaders: shaders.map((s) => ({
-    id: s.id,
-    name: s.name,
-    summary: s.summary,
-    kind: s.kind,
-    author: s.author,
-    official: Boolean(s.official),
-    license: s.license,
-    requires: s.requires ?? "bloodstream",
-    before: s.before ?? null,
-    after: s.after ?? null,
-    latest: latestNonYanked(s.versions),
-  })),
+  shaders: shaders.map((s) =>
+    s.kind === "signature"
+      ? {
+          id: s.id,
+          name: s.name,
+          summary: s.summary,
+          kind: "signature",
+          author: s.author,
+          official: Boolean(s.official),
+          license: s.license,
+          requires: s.requires ?? "bloodstream",
+          latest: typeof s.latest === "string" ? s.latest : null,
+          before: absMedia(s.before),
+          after: absMedia(s.after),
+          ...(Array.isArray(s.about) ? { about: s.about } : {}),
+        }
+      : {
+          id: s.id,
+          name: s.name,
+          summary: s.summary,
+          kind: s.kind,
+          author: s.author,
+          official: Boolean(s.official),
+          license: s.license,
+          requires: s.requires ?? "bloodstream",
+          before: s.before ?? null,
+          after: s.after ?? null,
+          latest: latestNonYanked(s.versions),
+        }
+  ),
 };
 
 rmSync(OUT_DIR, { recursive: true, force: true });

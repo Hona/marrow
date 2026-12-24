@@ -45,7 +45,7 @@ const NOT_FOUND_HANDLING = "404-page";
 const WORKER_MAIN_MODULE = "worker.mjs";
 const DEFAULT_WORKER_PATH = join(SITE_DIR, WORKER_MAIN_MODULE);
 const WORKER_ASSETS_BINDING = "ASSETS";
-const WORKER_RUN_FIRST_PATTERNS = ["/media/*.webm", "/media/*.mp4", "/media/trailer/*.webm", "/media/trailer/*.mp4"] as const;
+const WORKER_RUN_FIRST_PATTERNS = ["/media/*.webm", "/media/*.mp4", "/media/trailer/*.webm", "/media/trailer/*.mp4", "/registry/v1/*"] as const;
 const CF_API_BASE = "https://api.cloudflare.com/client/v4";
 
 const BYTES_PER_MIB = 1024 * 1024;
@@ -1436,14 +1436,19 @@ async function runSelfTest(): Promise<void> {
     const metaWithWorker = buildWorkerMetadata("jwt-worker", expectedHeaders, true);
     assert.equal(metaWithWorker.main_module, "worker.mjs");
     assert.deepEqual(metaWithWorker.bindings, [{ type: "assets", name: "ASSETS" }]);
-    assert.deepEqual(metaWithWorker.assets.config.run_worker_first, ["/media/*.webm", "/media/*.mp4", "/media/trailer/*.webm", "/media/trailer/*.mp4"]);
+    const expectedRunFirst = ["/media/*.webm", "/media/*.mp4", "/media/trailer/*.webm", "/media/trailer/*.mp4", "/registry/v1/*"];
+    assert.deepEqual(metaWithWorker.assets.config.run_worker_first, expectedRunFirst);
+    const wranglerCfg = JSON.parse(await readFile(join(SITE_DIR, "wrangler.jsonc"), "utf8")) as {
+      assets?: { run_worker_first?: string[] };
+    };
+    assert.deepEqual(wranglerCfg.assets?.run_worker_first, expectedRunFirst);
     assert.equal(metaWithWorker.assets.config._headers, expectedHeaders);
 
     const loadedWorker = await readWorkerScript(DEFAULT_WORKER_PATH);
     assert.notEqual(loadedWorker, null, "Expected site/worker.mjs to exist.");
     assert.equal(drySummary.hasWorker, true);
     assert.equal(drySummary.workerModule, "worker.mjs");
-    assert.deepEqual(drySummary.runWorkerFirst, ["/media/*.webm", "/media/*.mp4", "/media/trailer/*.webm", "/media/trailer/*.mp4"]);
+    assert.deepEqual(drySummary.runWorkerFirst, expectedRunFirst);
 
     const formWithWorker = buildWorkerUploadForm(metaWithWorker, loadedWorker);
     const workerPart = formWithWorker.get(WORKER_MAIN_MODULE);
@@ -1580,6 +1585,39 @@ async function runSelfTest(): Promise<void> {
 
     const rOther = await callWorker("/not-found");
     assert.equal(rOther.status, 404);
+
+    // 12. Verify live /registry/v1/* proxy, ETag 304, allowlist, and ASSETS fallback.
+    const origFetch = globalThis.fetch;
+    try {
+      const liveBody = JSON.stringify({ schema: 1, mc: "26.4.1", mods: [{ id: "demo" }], packs: [], shaders: [] });
+      globalThis.fetch = (async () => new Response(liveBody, { status: 200 })) as unknown as typeof fetch;
+      const rReg = await callWorker("/registry/v1/index.json");
+      assert.equal(rReg.status, 200);
+      assert.equal(rReg.headers.get("content-type"), "application/json; charset=utf-8");
+      assert.equal(rReg.headers.get("cache-control"), "public, max-age=60, stale-while-revalidate=300");
+      assert.equal(rReg.headers.get("x-content-type-options"), "nosniff");
+      const regEtag = rReg.headers.get("etag");
+      assert.ok(regEtag && /^"[0-9a-f]{32}"$/.test(regEtag));
+      assert.equal(await rReg.text(), liveBody);
+
+      const rReg304 = await callWorker("/registry/v1/index.json", { headers: { "If-None-Match": `W/${regEtag}` } });
+      assert.equal(rReg304.status, 304);
+
+      let unexpectedCalls = 0;
+      globalThis.fetch = (async () => {
+        unexpectedCalls++;
+        return new Response("err", { status: 500 });
+      }) as unknown as typeof fetch;
+      const rRegBad = await callWorker("/registry/v1/mods/%2e%2e%2findex.json");
+      assert.equal(rRegBad.status, 404);
+      assert.equal(unexpectedCalls, 0);
+
+      const rRegFallback = await callWorker("/registry/v1/index.json");
+      assert.equal(rRegFallback.status, 404);
+      assert.equal(unexpectedCalls, 1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   } finally {
     await rm(tmpRoot, { recursive: true, force: true });
   }
