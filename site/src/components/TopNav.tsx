@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { resolveDocSlug } from "../data/docsData";
 import { Link, useRoute } from "../lib/router";
 import { useStore } from "../lib/store";
-import { IconSearch } from "./Icons";
+import { IconDiscord, IconGitHub, IconSearch } from "./Icons";
 import { LogoMark } from "./LogoMark";
 
 export function TopNav() {
@@ -60,17 +60,21 @@ export function TopNav() {
               href="https://discord.gg/HCqhJH6BFN"
               target="_blank"
               rel="noopener noreferrer"
-              className="nav-link"
+              className="nav-link nav-icon-link"
+              aria-label="Discord"
+              data-tooltip="Discord"
             >
-              Discord
+              <IconDiscord size={15} />
             </a>
             <a
               href="https://github.com/MarrowMC/marrow"
               target="_blank"
               rel="noopener noreferrer"
-              className="nav-link"
+              className="nav-link nav-icon-link"
+              aria-label="GitHub"
+              data-tooltip="GitHub"
             >
-              GitHub
+              <IconGitHub size={15} />
             </a>
           </nav>
 
