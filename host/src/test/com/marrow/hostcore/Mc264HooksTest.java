@@ -4211,7 +4211,7 @@ public final class Mc264HooksTest {
         check(HostCoreRuntime.HUD_MIRROR_RING_CAPACITY == 128L * 1024L, "hud mirror ring capacity is 128 KiB");
         check("marrow.block_change_ring".equals(HostCoreRuntime.CFG_BLOCK_CHANGE_RING), "block change config key");
         check(HostCoreRuntime.BLOCK_CHANGE_RING_CAPACITY == 256L * 1024L, "block change ring capacity is 256 KiB");
-        check(HudBridgeCodec.MHD1_MAX_RECORD_BYTES == 16652, "MHD1_MAX_RECORD_BYTES == 16652");
+        check(HudBridgeCodec.MHD1_MAX_RECORD_BYTES == 42892, "MHD1_MAX_RECORD_BYTES == 42892");
         check(HudBridgeCodec.MBC1_CHANGE_BYTES == 36, "MBC1_CHANGE_BYTES == 36");
 
         // UTF-8 boundary truncation never splits a 3-byte sequence ("a" + U+2603 + "b").
@@ -4253,6 +4253,30 @@ public final class Mc264HooksTest {
         int sn = HudBridgeCodec.encodeSidebar(buf, 0, lines);
         ByteBuffer sbb = ByteBuffer.wrap(buf, 0, sn).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         check(sbb.getInt(4) == HudBridgeCodec.MHD1_OP_SIDEBAR && sbb.getInt(8) == 16, "sidebar capped at 16 lines");
+
+        // Player tab: entries past 80 are cut, text is cut on a UTF-8 boundary, and the largest list still fits.
+        ArrayList<HudBridgeCodec.PlayerTabEntry> tab = new ArrayList<>();
+        tab.add(new HudBridgeCodec.PlayerTabEntry(0x11L, 0x22L, -1, "[Red] Alex"));
+        for (int i = 0; i < 90; i++) {
+            tab.add(new HudBridgeCodec.PlayerTabEntry(i, i, 40, "\u2603".repeat(200)));
+        }
+        int tn = HudBridgeCodec.encodePlayerTab(buf, 0, tab);
+        ByteBuffer tbb = ByteBuffer.wrap(buf, 0, tn).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        check(tbb.getInt(0) == HudBridgeCodec.MHD1_MAGIC && tbb.getInt(4) == HudBridgeCodec.MHD1_OP_PLAYER_TAB
+            && tbb.getInt(8) == 80, "player tab header, capped at 80 entries");
+        check(tbb.getLong(12) == 0x11L && tbb.getLong(20) == 0x22L && tbb.getInt(28) == -1 && tbb.getInt(32) == 10
+            && "[Red] Alex".equals(new String(buf, 36, 10, StandardCharsets.UTF_8)), "player tab entry 0");
+        check(tbb.getInt(46 + 20) == 510, "player tab entry text is cut before a split U+2603");
+        tab.clear();
+        for (int i = 0; i < 80; i++) {
+            tab.add(new HudBridgeCodec.PlayerTabEntry(i, i, 0, "x".repeat(600)));
+        }
+        int tabMax = HudBridgeCodec.encodePlayerTab(buf, 0, tab);
+        check(tabMax == HudBridgeCodec.MHD1_MAX_RECORD_BYTES, "largest player tab record fits, got " + tabMax);
+        int xn = HudBridgeCodec.encodePlayerTabText(buf, 0, "a\nb", "\u2603".repeat(1400));
+        ByteBuffer xbb = ByteBuffer.wrap(buf, 0, xn).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        check(xbb.getInt(4) == HudBridgeCodec.MHD1_OP_PLAYER_TAB_TEXT && xbb.getInt(8) == 3 && xbb.getInt(12) == 4095
+            && xn == 16 + 3 + 4095 && "a\nb".equals(new String(buf, 16, 3, StandardCharsets.UTF_8)), "player tab header and footer");
 
         // HostCoreRuntime capability gating, dedicated-server gating, seq gap on full, and OP_CLEAR on disconnect.
         Path tmp = Files.createTempDirectory("marrow-hud-244-");
@@ -4313,10 +4337,30 @@ public final class Mc264HooksTest {
                 check(cli.recordClientMessage(HudBridgeCodec.MSG_KIND_SYSTEM, 0L, 0L, "fresh") == 44L, "seq monotonic after disconnect");
                 check(cli.recordBlockChange(0, 0, 0, 0, 2) == 3L, "bc seq monotonic after disconnect");
                 while (hr.tryPop(pop) > 0) { }
+
+                // A player tab list that changes faster than it is read never takes the space of chat messages.
+                byte[] tabRec = new byte[HudBridgeCodec.MHD1_MAX_RECORD_BYTES];
+                int tabLen = HudBridgeCodec.encodePlayerTab(tabRec, 0, tab);
+                check(cli.publishPlayerTabRecord(tabRec, 0, tabLen), "largest player tab list is sent on an empty ring");
+                check(!cli.publishPlayerTabRecord(tabRec, 0, tabLen), "second unread player tab list waits");
+                long fullSeq = 0L;
+                for (int i = 0; i < 16; i++) {
+                    fullSeq = cli.recordClientMessage(HudBridgeCodec.MSG_KIND_SYSTEM, 0L, 0L, filler);
+                }
+                byte[] popTab = new byte[HudBridgeCodec.MHD1_MAX_RECORD_BYTES];
+                check(hr.tryPop(popTab) == tabLen, "player tab list popped");
+                long lastPopped = 0L;
+                while (hr.tryPop(pop) > 0) {
+                    lastPopped = ByteBuffer.wrap(pop, 8, 8).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong();
+                }
+                check(lastPopped == fullSeq, "no chat message was lost behind a player tab list");
+                check(cli.publishPlayerTabRecord(tabRec, 0, tabLen), "player tab list is sent again once the ring is read");
+                while (hr.tryPop(popTab) > 0) { }
                 // CAP_INPUT_WRITE alone activates screen-editor mirror without enabling HUD chat mirror.
                 cli.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_INPUT_WRITE);
                 cli.syncHooksMask();
                 check(!cli.isHudMirrorActive() && cli.isScreenEditorMirrorActive(), "CAP_INPUT_WRITE enables screen editor mirror only");
+                check(!cli.publishPlayerTabRecord(tabRec, 0, tabLen), "player tab still gated on CAP_HUD");
                 check(cli.recordClientMessage(HudBridgeCodec.MSG_KIND_CHAT, 0L, 0L, "no") == 0L, "chat still gated on CAP_HUD");
                 byte[] edRec = new byte[HudBridgeCodec.MHD1_SCREEN_EDITOR_BYTES];
                 check(HudBridgeCodec.encodeScreenEditor(edRec, 0, HudBridgeCodec.SCREEN_EDITOR_SIGN, 5L, 1, 2, 3, false) == 32, "encode edRec");
@@ -4341,6 +4385,7 @@ public final class Mc264HooksTest {
                 HudBridgeCodec.encodeScreenEditor(srvEd, 0, HudBridgeCodec.SCREEN_EDITOR_BOOK, 1L, 0, 0, 0, false);
                 check(!srv.publishScreenEditorRecord(srvEd, 0, 32), "dedicated server skips screen editor record");
                 check(srv.recordClientMessage(HudBridgeCodec.MSG_KIND_CHAT, 0L, 0L, "nope") == 0L, "dedicated server skips HUD msg");
+                check(!srv.publishPlayerTabRecord(srvEd, 0, 32), "dedicated server skips player tab record");
                 check(srv.isWorldReadActive() && srv.recordBlockChange(0, 2, 3, 4, 5) == 1L, "dedicated server records block change");
             } finally {
                 srv.shutdown();
@@ -5382,11 +5427,11 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 36, "expected 36 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 71,
-            "expected 71 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 72,
-            "expected 72 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 73, "expected 73 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 72,
+            "expected 72 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 73,
+            "expected 73 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 74, "expected 74 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, false),
             "client targets ParticleResources");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, true),
@@ -5422,6 +5467,8 @@ public final class Mc264HooksTest {
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHAT_LISTENER, true), "dedicated server skips ChatListener");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BOSS_HEALTH_OVERLAY, false), "client targets BossHealthOverlay");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BOSS_HEALTH_OVERLAY, true), "dedicated server skips BossHealthOverlay");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER_TAB_OVERLAY, false), "client targets PlayerTabOverlay");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER_TAB_OVERLAY, true), "dedicated server skips PlayerTabOverlay");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_RECIPE_BOOK, false), "client targets ClientRecipeBook");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_RECIPE_BOOK, true), "dedicated server skips ClientRecipeBook");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, false), "client targets ClientPacketListener");
@@ -5448,6 +5495,13 @@ public final class Mc264HooksTest {
                 && hook.point() == ClassFileHooker.Point.TAIL
                 && hook.targetName().equals("onClientTagsUpdated")),
             "client hooks ClientPacketListener.handleUpdateTags tail");
+        for (String handler : List.of("handlePlayerInfoUpdate", "handlePlayerInfoRemove", "handleSetPlayerTeamPacket", "handleTabListCustomisation")) {
+            check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, false).stream().anyMatch(hook ->
+                hook.methodName().equals(handler)
+                    && hook.point() == ClassFileHooker.Point.TAIL
+                    && hook.targetName().startsWith("onPlayerTab")),
+                "client hooks ClientPacketListener." + handler + " tail");
+        }
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, false).stream().anyMatch(hook ->
             hook.methodName().equals("handleLogin")
                 && hook.methodDesc().equals("(Lnet/minecraft/network/protocol/game/ClientboundLoginPacket;)V")
@@ -6365,6 +6419,22 @@ public final class Mc264HooksTest {
                             "AbstractContainerScreen ContainerScreenAccess patch is idempotent");
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 AbstractContainerScreen");
+                    } else if (Mc264Hooks.CLS_PLAYER_TAB_OVERLAY.equals(internal)) {
+                        check(ClassFile.of().parse(patched).interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.PLAYER_TAB_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 PlayerTabOverlay implements PlayerTabAccess");
+                        check(methodInvokes(patched, "marrow$playerInfos", "()Ljava/util/List;")
+                                .contains(Mc264Hooks.CLS_PLAYER_TAB_OVERLAY + ".getPlayerInfos"),
+                            "patched 26.4.1 PlayerTabOverlay.marrow$playerInfos returns getPlayerInfos");
+                        Set<String> listInv = methodInvokes(raw, "getPlayerInfos", "()Ljava/util/List;");
+                        check(listInv.contains(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER + ".getListedOnlinePlayers")
+                                && listInv.contains("java/util/stream/Stream.sorted")
+                                && listInv.contains("java/util/stream/Stream.limit"),
+                            "26.4.1 PlayerTabOverlay.getPlayerInfos returns the listed players, sorted and limited");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "PlayerTabOverlay PlayerTabAccess patch is idempotent");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 PlayerTabOverlay");
                     } else if (Mc264Hooks.CLS_MOUSE.equals(internal)) {
                         Set<String> btnInv = methodInvokes(patched, "onButton", "(JLnet/minecraft/client/input/MouseButtonInfo;I)V");
                         check(btnInv.contains(Mc264Hooks.CONTAINER_SCREEN + ".onScreenMouseClicked"),

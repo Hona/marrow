@@ -5752,6 +5752,51 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.screen_menu_carried = move copy
         })
     }
+    fn player_tab_entry(index: u32, mut text: [u8]) -> Option<(u32, i32, u64, u64)> {
+        let want: u64 = if text.len() < PLAYER_TAB_MAX_ENTRY_BYTES.to_u64() { text.len() } else { PLAYER_TAB_MAX_ENTRY_BYTES.to_u64() }
+        let (info_opt, buf, copied): (Option<(u32, i32, u64, u64)>, [u8; 512], u64) = std.sync.Shared.with_mutex<SimState, (Option<(u32, i32, u64, u64)>, [u8; 512], u64)>(
+            s,
+            |mut st: SimState| -> (Option<(u32, i32, u64, u64)>, [u8; 512], u64) {
+                let tmp: [u8; 512] = [0u8; 512]
+                let idx: u64 = index.to_u64()
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 || idx >= st.hud.player_tab.len() {
+                    return (.None, tmp, 0u64)
+                }
+                let avail: u64 = st.hud.player_tab[idx].text.len()
+                let n: u64 = if avail < want { avail } else { want }
+                let _w: u64 = copy_bytes_into(st.hud.player_tab[idx].text.view_of()[0u64..n], mut tmp)
+                let ping: i32 = st.hud.player_tab[idx].ping
+                let hi: u64 = st.hud.player_tab[idx].uuid_hi
+                let lo: u64 = st.hud.player_tab[idx].uuid_lo
+                (.Some((avail.to_u32(), ping, hi, lo)), tmp, n)
+            },
+        )
+        let .Some(info) = info_opt else { return .None }
+        let _w: u64 = copy_bytes_into(buf[0u64..copied], mut text)
+        .Some(info)
+    }
+    fn player_tab_text(kind: u8, mut text: [u8]) -> u32 {
+        let want: u64 = text.len()
+        let (full_len, staged): (u32, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<u8>)>(
+            s,
+            |mut st: SimState| -> (u32, Vec<u8>) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 || kind > PLAYER_TAB_FOOTER {
+                    return (0u32, Vec.new<u8>())
+                }
+                let src: [u8] = if kind == PLAYER_TAB_HEADER {
+                    st.hud.player_tab_header.view_of()
+                } else {
+                    st.hud.player_tab_footer.view_of()
+                }
+                let n: u64 = if src.len() < want { src.len() } else { want }
+                let tmp: Vec<u8> = Vec.filled<u8>(n, 0u8)
+                let _w: u64 = copy_bytes_into(src, mut tmp.view_of_mut())
+                (src.len().to_u32(), move tmp)
+            },
+        )
+        let _w: u64 = copy_bytes_into(staged.view_of(), mut text)
+        full_len
+    }
     fn close_screen(_player_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             st.gui_screen_open = false
@@ -7429,7 +7474,64 @@ pub fn sim_clear_sidebar(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     })
 }
 
-/// Clears simulated client messages, boss bars, and sidebar lines on `s` (as on disconnect),
+/// Sets the simulated player tab list entry at `index` on `s`, replacing an existing entry or appending
+/// the next one. Returns `false` when `index` is past the end or not below `PLAYER_TAB_MAX_ENTRIES`.
+/// `text` is clamped to `PLAYER_TAB_MAX_ENTRY_BYTES` on a UTF-8 boundary.
+pub fn sim_set_player_tab_entry(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    index: u32,
+    text: str,
+    ping: i32,
+    uuid_hi: u64,
+    uuid_lo: u64,
+) -> bool {
+    if index >= PLAYER_TAB_MAX_ENTRIES {
+        return false
+    }
+    let bytes: Vec<u8> = sim_copy_utf8_clamped(text, PLAYER_TAB_MAX_ENTRY_BYTES)
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let idx: u64 = index.to_u64()
+        if idx > st.hud.player_tab.len() {
+            return false
+        }
+        let entry: SimPlayerTabEntry = SimPlayerTabEntry { text: move bytes, ping, uuid_hi, uuid_lo }
+        if idx == st.hud.player_tab.len() {
+            st.hud.player_tab.push(move entry)
+        } else {
+            st.hud.player_tab[idx] = move entry
+        }
+        true
+    })
+}
+
+/// Sets the simulated player tab header or footer (`PLAYER_TAB_HEADER` or `PLAYER_TAB_FOOTER`) on `s`;
+/// `""` clears it. Returns `false` for any other `kind`. `text` is clamped to `PLAYER_TAB_MAX_TEXT_BYTES`
+/// on a UTF-8 boundary.
+pub fn sim_set_player_tab_text(s: std.sync.Shared<std.sync.Mutex<SimState>>, kind: u8, text: str) -> bool {
+    if kind > PLAYER_TAB_FOOTER {
+        return false
+    }
+    let bytes: Vec<u8> = sim_copy_utf8_clamped(text, PLAYER_TAB_MAX_TEXT_BYTES)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if kind == PLAYER_TAB_HEADER {
+            st.hud.player_tab_header = move bytes
+        } else {
+            st.hud.player_tab_footer = move bytes
+        }
+    })
+    true
+}
+
+/// Clears the simulated player tab list, header, and footer on `s`.
+pub fn sim_clear_player_tab(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.hud.player_tab.clear()
+        st.hud.player_tab_header.clear()
+        st.hud.player_tab_footer.clear()
+    })
+}
+
+/// Clears simulated client messages, boss bars, sidebar lines, and the player tab list on `s` (as on disconnect),
 /// keeping `next_msg_seq` monotonically increasing so existing mod cursors stay valid.
 pub fn sim_clear_client_hud(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
@@ -7438,6 +7540,9 @@ pub fn sim_clear_client_hud(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.hud.msg_len = 0u64
         st.hud.boss_bars.clear()
         st.hud.sidebar.clear()
+        st.hud.player_tab.clear()
+        st.hud.player_tab_header.clear()
+        st.hud.player_tab_footer.clear()
         st.hud.server_address.clear()
         st.hud.sign_editor = .None
         st.hud.book_editor_open = false

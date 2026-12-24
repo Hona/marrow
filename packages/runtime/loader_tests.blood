@@ -665,7 +665,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 298u32
+        assert total_ops == 300u32
 
         // Contiguous Core opcodes through OP_CORE_TERRAIN_PREVIEW_CONFIG (0x0017) and bounds check at 0x0018.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -706,7 +706,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_AUDIO, marrow.OP_AUDIO_STREAM_SPREAD) == au_bit
         assert required_cap_for_op(abi_vtable.SVC_AUDIO, 0x0D07u32) == 0u64
 
-        // Contiguous Ui opcodes through OP_UI_SET_SCREEN_MENU_META (0x053D) and bounds check at 0x053E.
+        // Contiguous Ui opcodes through OP_UI_PLAYER_TAB_TEXT (0x053F) and bounds check at 0x0540.
         let ui_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_UI)
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_CLIENT_MESSAGE_NEXT) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOSS_BAR) == ui_bit
@@ -725,7 +725,9 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_TITLE) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_TITLE_KEY) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SET_SCREEN_MENU_META) == ui_bit
-        assert required_cap_for_op(abi_vtable.SVC_UI, 0x053Eu32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_PLAYER_TAB_ENTRY) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_PLAYER_TAB_TEXT) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0540u32) == 0u64
 
         // Contiguous WorldRead opcodes through OP_WR_TERRAIN_PREVIEW_INFO (0x073C) and bounds check at 0x073D.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -13782,6 +13784,174 @@ test "issue_244_hud_mirror_and_block_changes_vtable" {
         rt_slot_put<HostBridge>(bh, move b_u)
         assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
     }
+}
+
+// Writes one `MHD1_OP_PLAYER_TAB` entry at `at` and returns the offset after it.
+priv fn lt_put_tab_entry(mut out: [u8], at: u64, hi: u64, lo: u64, ping: i32, text: [u8]) -> u64 {
+    wire.put_u64_le(mut out, at, hi)
+    wire.put_u64_le(mut out, at + 8u64, lo)
+    wire.put_i32_le(mut out, at + 16u64, ping)
+    wire.put_u32_le(mut out, at + 20u64, text.len().to_u32())
+    let i: u64 = 0u64
+    while i < text.len() {
+        out[at + 24u64 + i] = text[i]
+        i += 1u64
+    }
+    at + 24u64 + text.len()
+}
+
+test "player_tab_mirror_and_vtable" {
+    provide { sys.SysC, RtC } {
+        let hm_cap: u64 = 131072u64
+        let hm_len: u64 = dual_ring_total_bytes(hm_cap)
+        let hm_addr: u64 = RtC.mrt_alloc_zero(hm_len)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert hm_addr != 0u64 && f_addr != 0u64
+        defer RtC.mrt_free(hm_addr)
+        defer RtC.mrt_free(f_addr)
+        assert dual_ring_init(hm_addr, hm_cap)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.frame_addr = f_addr
+        b0.config.insert(CFG_HUD_MIRROR_RING.clone(), "${hm_addr}:${hm_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+        let slot_a: u32 = 11u32
+        let slot_nocap: u32 = 12u32
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI
+        RtC.mrt_slot_caps_set(slot_a, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+        let ctx_a: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_a, granted_caps: caps,
+        }
+
+        // 1. Denied without the capability, bad argument length or kind, undersized reply.
+        let req8: [u8; 8] = [0u8; 8]
+        let req12: [u8; 12] = [0u8; 12]
+        let out64: [u8; 64] = [0u8; 64]
+        let out28: [u8; 28] = [0u8; 28]
+        let out7: [u8; 7] = [0u8; 7]
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_nocap, marrow.OP_UI_PLAYER_TAB_ENTRY, req8, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_nocap, marrow.OP_UI_PLAYER_TAB_TEXT, req8, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_PLAYER_TAB_ENTRY, req12, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_PLAYER_TAB_ENTRY, req8, mut out28) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_PLAYER_TAB_TEXT, req12, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_PLAYER_TAB_TEXT, req8, mut out7) == abi_vtable.SVC_ERR_TOO_SMALL
+        wire.put_u32_le(mut req8, 0u64, 2u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_PLAYER_TAB_TEXT, req8, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // 2. Two entries, then a header and footer.
+        let tab: [u8; 128] = [0u8; 128]
+        wire.put_u32_le(mut tab, 0u64, MHD1_MAGIC)
+        wire.put_u32_le(mut tab, 4u64, MHD1_OP_PLAYER_TAB)
+        wire.put_u32_le(mut tab, 8u64, 2u32)
+        let e1: u64 = lt_put_tab_entry(mut tab, 12u64, 0xAAAu64, 0xBBBu64, 42i32, "[Red] Alex")
+        let tab_len: u64 = lt_put_tab_entry(mut tab, e1, 1u64, 2u64, -1i32, "Party: 2/5")
+        assert dual_ring_push(hm_addr, tab[0u64..tab_len])
+        let txt: [u8; 64] = [0u8; 64]
+        wire.put_u32_le(mut txt, 0u64, MHD1_MAGIC)
+        wire.put_u32_le(mut txt, 4u64, MHD1_OP_PLAYER_TAB_TEXT)
+        wire.put_u32_le(mut txt, 8u64, 7u32)
+        wire.put_u32_le(mut txt, 12u64, 3u32)
+        let ti: u64 = 0u64
+        let words: [u8] = "Lobby 3TPS"
+        while ti < words.len() {
+            txt[16u64 + ti] = words[ti]
+            ti += 1u64
+        }
+        assert dual_ring_push(hm_addr, txt[0u64..26u64])
+
+        // 3. Damaged records are dropped and keep the last good list: text past the record, too many entries,
+        // invalid UTF-8, and a footer longer than the record.
+        let bad: [u8; 128] = tab
+        wire.put_u32_le(mut bad, 32u64, 500u32)
+        assert dual_ring_push(hm_addr, bad[0u64..tab_len])
+        bad = tab
+        wire.put_u32_le(mut bad, 8u64, marrow.PLAYER_TAB_MAX_ENTRIES + 1u32)
+        assert dual_ring_push(hm_addr, bad[0u64..tab_len])
+        bad = tab
+        bad[36u64] = 0xFFu8
+        assert dual_ring_push(hm_addr, bad[0u64..tab_len])
+        let bad_txt: [u8; 64] = txt
+        wire.put_u32_le(mut bad_txt, 12u64, 9u32)
+        assert dual_ring_push(hm_addr, bad_txt[0u64..26u64])
+
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Ui = marrow.BmodUiLayer(ctx_a) } {
+                let buf: [u8; 600] = [0u8; 600]
+                let .Some((n0, p0, h0, l0)) = marrow.Ui.player_tab_entry(0u32, mut buf) else { assert false; return }
+                assert n0 == 10u32 && p0 == 42i32 && h0 == 0xAAAu64 && l0 == 0xBBBu64
+                assert std.bytes.eq(buf[0u64..10u64], "[Red] Alex")
+                let tiny: [u8; 5] = [0u8; 5]
+                let .Some((n1, p1, h1, l1)) = marrow.Ui.player_tab_entry(1u32, mut tiny) else { assert false; return }
+                assert n1 == 10u32 && p1 == -1i32 && h1 == 1u64 && l1 == 2u64 && std.bytes.eq(tiny, "Party")
+                assert marrow.Ui.player_tab_entry(2u32, mut buf) is .None
+                assert marrow.Ui.player_tab_text(marrow.PLAYER_TAB_HEADER, mut buf) == 7u32 && std.bytes.eq(buf[0u64..7u64], "Lobby 3")
+                assert marrow.Ui.player_tab_text(marrow.PLAYER_TAB_FOOTER, mut buf) == 3u32 && std.bytes.eq(buf[0u64..3u64], "TPS")
+                assert marrow.Ui.player_tab_text(2u8, mut buf) == 0u32
+
+                // 4. The largest list the host sends, 80 entries of 512 bytes, arrives whole.
+                let big: Vec<u8> = Vec.filled<u8>(MHD1_MAX_RECORD_BYTES, 0u8)
+                let row: [u8; 512] = [0x61u8; 512]
+                let bv = big.view_of_mut()
+                wire.put_u32_le(mut bv, 0u64, MHD1_MAGIC)
+                wire.put_u32_le(mut bv, 4u64, MHD1_OP_PLAYER_TAB)
+                wire.put_u32_le(mut bv, 8u64, marrow.PLAYER_TAB_MAX_ENTRIES)
+                let at: u64 = 12u64
+                let ei: u64 = 0u64
+                while ei < marrow.PLAYER_TAB_MAX_ENTRIES.to_u64() {
+                    at = lt_put_tab_entry(mut bv, at, 7u64, ei, ei.to_i32(), row)
+                    ei += 1u64
+                }
+                assert at == MHD1_MAX_RECORD_BYTES && dual_ring_push(hm_addr, big.view_of())
+                let .Some((n79, p79, _, l79)) = marrow.Ui.player_tab_entry(79u32, mut buf) else { assert false; return }
+                assert n79 == 512u32 && p79 == 79i32 && l79 == 79u64 && buf[511u64] == 0x61u8
+                assert marrow.Ui.player_tab_entry(80u32, mut buf) is .None
+
+                // 5. Empty on a dedicated server, denied on `.Server` hooks.
+                raw_write_u32(f_addr + wire.HF_HOST_FLAGS, wire.HOST_FLAG_SERVER)
+                assert marrow.Ui.player_tab_entry(0u32, mut buf) is .None
+                assert marrow.Ui.player_tab_text(marrow.PLAYER_TAB_HEADER, mut buf) == 0u32
+                raw_write_u32(f_addr + wire.HF_HOST_FLAGS, 0u32)
+                let b_sh: HostBridge = rt_slot_take<HostBridge>(bh)
+                b_sh.is_server_hook = true
+                rt_slot_put<HostBridge>(bh, move b_sh)
+                wire.put_u32_le(mut req8, 0u64, 0u32)
+                assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_PLAYER_TAB_ENTRY, req8, mut out64) == abi_vtable.SVC_ERR_DENIED
+                assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_PLAYER_TAB_TEXT, req8, mut out64) == abi_vtable.SVC_ERR_DENIED
+                let b_ch: HostBridge = rt_slot_take<HostBridge>(bh)
+                b_ch.is_server_hook = false
+                rt_slot_put<HostBridge>(bh, move b_ch)
+
+                // 6. Disconnect clears the list, the header, and the footer.
+                let clr: [u8; 8] = [0u8; 8]
+                assert rt_hud_encode_clear(mut clr) && dual_ring_push(hm_addr, clr)
+                assert marrow.Ui.player_tab_entry(0u32, mut buf) is .None
+                assert marrow.Ui.player_tab_text(marrow.PLAYER_TAB_HEADER, mut buf) == 0u32
+                assert marrow.Ui.player_tab_text(marrow.PLAYER_TAB_FOOTER, mut buf) == 0u32
+            }
+        }
+
+        // 7. A list that changes on every tick reuses its buffers.
+        let st: HudMirrorState = rt_hud_state_new()
+        assert rt_hud_apply_record(mut st, tab[0u64..tab_len])
+        let reapplied: bool = lt_tab_reapply_no_alloc(mut st, tab[0u64..tab_len])
+        assert reapplied && st.player_tab.len() == 2u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_tab_reapply_no_alloc(mut st: HudMirrorState, rec: [u8]) -> bool {
+    rt_hud_apply_record(mut st, rec)
 }
 
 test "issue_255_player_and_menu_item_details_rings_and_vtable" {

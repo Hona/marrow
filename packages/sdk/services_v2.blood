@@ -944,6 +944,25 @@ pub shareable service Ui {
     ///
     /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
     fn set_screen_menu_meta(flags: u32, carried: ItemView)
+    /// Reads one entry of the player tab list (the list a player sees while holding Tab) as
+    /// `(text_len, ping, uuid_hi, uuid_lo)`, or `.None` when `index` is past the last entry, while
+    /// disconnected, or on a dedicated server.
+    ///
+    /// Entries, their order, and their text are those vanilla shows: the listed players, at most
+    /// `PLAYER_TAB_MAX_ENTRIES`, near or far, with the name the server set or else the team-formatted
+    /// profile name. Copies `min(text_len, text.len())` plain UTF-8 bytes into `text`; `text_len` is the
+    /// full retained byte length (up to `PLAYER_TAB_MAX_ENTRY_BYTES`). `ping` is the latency in
+    /// milliseconds as the server reports it, negative when unknown. Servers may list entries that are
+    /// not real players. Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn player_tab_entry(index: u32, mut text: [u8]) -> Option<(u32, i32, u64, u64)>
+    /// Copies up to `text.len()` plain UTF-8 bytes of the player tab list's header or footer
+    /// (`PLAYER_TAB_HEADER` or `PLAYER_TAB_FOOTER`) into `text` and returns the full retained byte
+    /// length (up to `PLAYER_TAB_MAX_TEXT_BYTES`), even when `text` is smaller. Lines are separated by
+    /// `\n`.
+    ///
+    /// Returns `0` when the server set none, for any other `kind`, while disconnected, or on a dedicated
+    /// server. Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn player_tab_text(kind: u8, mut text: [u8]) -> u32
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -1051,6 +1070,16 @@ pub const BOSS_BAR_MAX_NAME_BYTES: u32 = 512u32
 pub const SIDEBAR_MAX_LINES: u32 = 16u32
 /// Maximum plain UTF-8 bytes retained per sidebar line (clamped on a UTF-8 boundary).
 pub const SIDEBAR_MAX_LINE_BYTES: u32 = 512u32
+/// `Ui.player_tab_text` kind: text above the player tab list.
+pub const PLAYER_TAB_HEADER: u8 = 0u8
+/// `Ui.player_tab_text` kind: text below the player tab list.
+pub const PLAYER_TAB_FOOTER: u8 = 1u8
+/// Maximum number of entries exposed by `Ui.player_tab_entry` (vanilla shows no more).
+pub const PLAYER_TAB_MAX_ENTRIES: u32 = 80u32
+/// Maximum plain UTF-8 bytes retained per player tab entry (clamped on a UTF-8 boundary).
+pub const PLAYER_TAB_MAX_ENTRY_BYTES: u32 = 512u32
+/// Maximum plain UTF-8 bytes retained for the player tab header, and for the footer (clamped on a UTF-8 boundary).
+pub const PLAYER_TAB_MAX_TEXT_BYTES: u32 = 4096u32
 /// Maximum UTF-8 bytes retained for the connected remote server address (`Ui.server_address`).
 pub const SERVER_ADDRESS_MAX_BYTES: u32 = 512u32
 /// Fixed little-endian wire size of one encoded `ClientMessage` header (`32` bytes).
