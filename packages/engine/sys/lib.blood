@@ -180,6 +180,48 @@ pub shareable extern service SysC {
     fn msys_write_file_private(path: [u8], data: [u8]) -> i32 = "msys_write_file_private"
 
     // -----------------------------------------------------------------------
+    // Stateless, symlink-refusing read-only per-mod folder access (msys_files_*)
+    // -----------------------------------------------------------------------
+
+    /// Lists direct regular files and directories of `<game_dir>/config/<mod_id>/<rel_dir>`
+    /// (`rel_dir == ""` selects `<game_dir>/config/<mod_id>`), sorted by UTF-8 byte order
+    /// as `<kind>\t<size>\t<mtime_ms>\t<name>\n` (`f` or `d`). Skips symlinks, junctions,
+    /// reparse points, special files, and names with invalid UTF-8 or control bytes; refuses
+    /// symlinks/reparse points on `<mod_id>` or any segment of `rel_dir`. Copies bytes
+    /// `[offset..min(total, offset + out.len()))` into `out`, stores a 64-bit FNV-1a stamp
+    /// of the full formatted listing in `stamp_out`, and returns `total` (`>= 0`) or a
+    /// negative code (`-1` not found / empty `game_dir`, `-2` bad path or `mod_id`,
+    /// `-3` more than `max_entries`, `-4` symlink/reparse point, `-5` I/O, `-6` not a dir).
+    fn msys_files_list(
+        game_dir: [u8],
+        mod_id: [u8],
+        rel_dir: [u8],
+        max_entries: u32,
+        offset: u64,
+        mut out: [u8],
+        mut stamp_out: u64,
+    ) -> i64 = "msys_files_list"
+
+    /// Reads a regular file at `<game_dir>/config/<mod_id>/<rel_path>` without following
+    /// symlinks, junctions, or reparse points on `<mod_id>` or any intermediate or leaf
+    /// component. Refuses files larger than `max_bytes` (checked via stat, actual read,
+    /// EOF probe, and post-read stat) and non-regular files (directories, FIFOs, sockets,
+    /// devices). Copies `[offset..min(total, offset + out.len()))` into `out`, stores a
+    /// 64-bit file identity/size/mtime stamp in `stamp_out`, and returns `total` (`>= 0`)
+    /// or a negative code (`-1` not found / empty `game_dir`, `-2` bad path or `mod_id`,
+    /// `-3` too large, `-4` symlink/reparse point, `-5` I/O or concurrent change,
+    /// `-6` intermediate not a dir, `-7` leaf not a regular file).
+    fn msys_files_read(
+        game_dir: [u8],
+        mod_id: [u8],
+        rel_path: [u8],
+        max_bytes: u64,
+        offset: u64,
+        mut out: [u8],
+        mut stamp_out: u64,
+    ) -> i64 = "msys_files_read"
+
+    // -----------------------------------------------------------------------
     // Bounded cross-platform OS worker pool (msys_wp_*)
     // -----------------------------------------------------------------------
 

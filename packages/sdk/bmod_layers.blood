@@ -4475,3 +4475,143 @@ pub layer BmodMicLayer(ctx: VtableCallCtx): Mic needs { VtableInvoker } {
         bmod_call_opt_str_with_buf(ctx, abi_vtable.SVC_MIC, OP_MIC_DEVICE, req, "", mut stack_out, 512u64)
     }
 }
+
+// ---------------------------------------------------------------------------
+// 15: BmodFilesLayer -> Files (abi_vtable.SVC_FILES)
+// ---------------------------------------------------------------------------
+
+priv const BMOD_FILES_REQ_HDR_BYTES: u64 = 12u64
+priv const BMOD_FILES_STACK_DATA_BYTES: u64 = 4096u64
+
+priv fn bmod_files_chunk_loop(
+    ctx: VtableCallCtx,
+    op: u32,
+    mut req: [u8],
+    mut resp: [u8],
+    mut out: [u8],
+) -> i64 needs { VtableInvoker } {
+    if resp.len() <= FILES_WIRE_RESP_HDR_BYTES {
+        return FILES_ERR_IO
+    }
+    let max_chunk: u64 = resp.len() - FILES_WIRE_RESP_HDR_BYTES
+    let copied: u64 = 0u64
+    let expected_total: i64 = 0i64
+    let expected_stamp: u64 = 0u64
+    let target: u64 = out.len()
+    let first: bool = true
+    while first || copied < target {
+        if copied > std.u32.MAX.to_u64() {
+            return FILES_ERR_TOO_LARGE
+        }
+        let rem: u64 = target - copied
+        let want: u64 = if rem < max_chunk { rem } else { max_chunk }
+        wire.put_u32_le(mut req, 0u64, copied.to_u32())
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        wire.put_i64_le(mut resp, 0u64, FILES_ERR_IO)
+        wire.put_u64_le(mut resp, 8u64, 0u64)
+        wire.put_u32_le(mut resp, 16u64, 0u32)
+        let rcap: u64 = FILES_WIRE_RESP_HDR_BYTES + want
+        let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_FILES, op, req, mut resp[0u64..rcap]) else {
+            return FILES_ERR_IO
+        }
+        if used < FILES_WIRE_RESP_HDR_BYTES {
+            return FILES_ERR_IO
+        }
+        let status: i64 = wire.get_i64_le(resp, 0u64)
+        let stamp: u64 = wire.get_u64_le(resp, 8u64)
+        let clen: u64 = wire.get_u32_le(resp, 16u64).to_u64()
+        if status < 0i64 {
+            return if first { status } else { FILES_ERR_IO }
+        }
+        if clen > used - FILES_WIRE_RESP_HDR_BYTES || clen > want {
+            return FILES_ERR_IO
+        }
+        let total_u: u64 = status.to_u64()
+        if first {
+            expected_total = status
+            expected_stamp = stamp
+            target = if total_u < out.len() { total_u } else { out.len() }
+            first = false
+        } else if status != expected_total || stamp != expected_stamp {
+            return FILES_ERR_IO
+        }
+        if clen > target - copied {
+            return FILES_ERR_IO
+        }
+        if clen > 0u64 {
+            let i: u64 = 0u64
+            while i < clen {
+                out[copied + i] = resp[FILES_WIRE_RESP_HDR_BYTES + i]
+                i += 1u64
+            }
+            copied += clen
+        } else if copied < target {
+            return FILES_ERR_IO
+        }
+    }
+    expected_total
+}
+
+priv fn bmod_call_files_chunked(
+    ctx: VtableCallCtx,
+    op: u32,
+    path: str,
+    allow_empty: bool,
+    mut out: [u8],
+) -> i64 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_FILES) {
+        return FILES_ERR_IO
+    }
+    if !files_is_valid_rel_path(path, allow_empty) {
+        return FILES_ERR_BAD_PATH
+    }
+    let praw: [u8] = path
+    let plen: u64 = praw.len()
+    let req_len: u64 = BMOD_FILES_REQ_HDR_BYTES + plen
+    let req: [u8; 1036] = [0u8; 1036]
+    wire.put_u32_le(mut req, 8u64, plen.to_u32())
+    let pi: u64 = 0u64
+    while pi < plen {
+        req[BMOD_FILES_REQ_HDR_BYTES + pi] = praw[pi]
+        pi += 1u64
+    }
+    if out.len() == 0u64 {
+        let resp: [u8; 20] = [0u8; 20]
+        wire.put_u32_le(mut req, 0u64, 0u32)
+        wire.put_u32_le(mut req, 4u64, 0u32)
+        wire.put_i64_le(mut resp, 0u64, FILES_ERR_IO)
+        let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_FILES, op, req[0u64..req_len], mut resp) else {
+            return FILES_ERR_IO
+        }
+        if used < FILES_WIRE_RESP_HDR_BYTES {
+            return FILES_ERR_IO
+        }
+        return wire.get_i64_le(resp, 0u64)
+    }
+    if out.len() <= BMOD_FILES_STACK_DATA_BYTES {
+        let resp: [u8; 4116] = [0u8; 4116]
+        let rlen: u64 = FILES_WIRE_RESP_HDR_BYTES + out.len()
+        return bmod_files_chunk_loop(ctx, op, mut req[0u64..req_len], mut resp[0u64..rlen], mut out)
+    }
+    let chunk_cap: u64 = if out.len() < FILES_WIRE_MAX_CHUNK_BYTES {
+        out.len()
+    } else {
+        FILES_WIRE_MAX_CHUNK_BYTES
+    }
+    let resp_vec: Vec<u8> = Vec.filled<u8>(FILES_WIRE_RESP_HDR_BYTES + chunk_cap, 0u8)
+    bmod_files_chunk_loop(ctx, op, mut req[0u64..req_len], mut resp_vec.view_of_mut(), mut out)
+}
+
+/// Capability-checked vtable proxy layer implementing `Files` (`abi_vtable.SVC_FILES`).
+///
+/// Transfers payloads in chunks of at most `FILES_WIRE_MAX_CHUNK_BYTES` (fitting inside a
+/// 64 KiB reply buffer) and fails with `FILES_ERR_IO` if the total length or consistency
+/// stamp changes between chunks. Named `BmodFilesLayer` to match `manifest.emit_bmod_entry_shim`.
+pub layer BmodFilesLayer(ctx: VtableCallCtx): Files needs { VtableInvoker } {
+    fn list(dir: str, mut out: [u8]) -> i64 {
+        bmod_call_files_chunked(ctx, OP_FILES_LIST, dir, true, mut out)
+    }
+    fn read(path: str, mut out: [u8]) -> i64 {
+        bmod_call_files_chunked(ctx, OP_FILES_READ, path, false, mut out)
+    }
+}

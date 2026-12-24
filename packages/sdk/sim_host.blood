@@ -1859,6 +1859,8 @@ pub struct SimState {
     pub hud: SimHudState
     /// Simulated bounded block-change ring read by `WorldRead.block_changes`.
     pub block_changes: SimBlockChangeRing
+    /// Simulated client-only per-mod read-only `Files` folder state for `SimHost`.
+    pub files: SimFilesState
 }
 
 /// One simulated displayed client message stored in `SimHudState`.
@@ -1939,6 +1941,31 @@ pub fn SimBlockChangeRing.new() -> SimBlockChangeRing {
         len: 0u64
         next_seq: 1u64
     }
+}
+
+/// One simulated file or directory entry inside a mod's `config/<mod_id>/` folder in `SimHost`.
+pub struct SimFileEntry {
+    /// Owning mod slot captured from `SimState.active_mod_slot`.
+    pub owner_slot: u32
+    /// Relative slash-separated path (`""` is the mod's root folder).
+    pub path: str
+    /// `true` for a directory, `false` for a regular file.
+    pub is_dir: bool
+    /// Modification time in Unix epoch milliseconds.
+    pub mtime_ms: u64
+    /// File contents (empty for directories).
+    pub data: Vec<u8>
+}
+
+/// Simulated per-mod `marrow.Files` store held on `SimState`.
+pub struct SimFilesState {
+    /// Flat list of simulated files and directories keyed by `(owner_slot, path)`.
+    pub entries: Vec<SimFileEntry>
+}
+
+/// Creates an empty `SimFilesState` with zero heap allocations.
+pub fn SimFilesState.new() -> SimFilesState {
+    SimFilesState { entries: Vec.new<SimFileEntry>() }
 }
 
 /// One simulated `marrow.Audio` playback stream tracked by `SimHost`.
@@ -2207,6 +2234,7 @@ pub fn SimState.new() -> SimState {
         audio: SimAudioState.new()
         hud: SimHudState.new()
         block_changes: SimBlockChangeRing.new()
+        files: SimFilesState.new()
     }
 }
 

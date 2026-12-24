@@ -73,6 +73,9 @@ pub const ABI_CAP_AUDIO: u64 = 1u64 << 13u64
 /// Engine capability bit 14: capture 48 kHz mono 16-bit PCM audio from the microphone (client-only).
 pub const ABI_CAP_MIC: u64 = 1u64 << 14u64
 
+/// Engine capability bit 15: read player-edited files under `config/<mod_id>/` (client-only).
+pub const ABI_CAP_FILES: u64 = 1u64 << 15u64
+
 /// Privileged host capability bit 16: direct filesystem access outside `.clot`.
 pub const ABI_CAP_FS: u64 = 1u64 << 16u64
 
@@ -82,8 +85,8 @@ pub const ABI_CAP_NET_RAW: u64 = 1u64 << 17u64
 /// Privileged host capability bit 18: spawn external OS processes.
 pub const ABI_CAP_PROCESS: u64 = 1u64 << 18u64
 
-/// Bitmask covering all assigned engine capability bits (`0..14`).
-pub const ABI_CAP_ENGINE_MASK: u64 = 0x0000_7FFFu64
+/// Bitmask covering all assigned engine capability bits (`0..15`).
+pub const ABI_CAP_ENGINE_MASK: u64 = 0x0000_FFFFu64
 
 /// Bitmask covering all assigned privileged host capability bits (`16..18`).
 pub const ABI_CAP_HOST_MASK: u64 = 0x0007_0000u64

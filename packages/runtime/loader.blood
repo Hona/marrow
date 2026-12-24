@@ -102,8 +102,8 @@ pub struct BmodSlot {
     /// Last good serialized state snapshot kept across reloads so a recovery build still receives
     /// it if the running build fails to start or traps into quarantine.
     pub saved_state: Vec<u8>
-    /// Little-endian encoded 168-byte `abi_vtable.MarrowServiceVtable` snapshot for this slot.
-    pub vtable_bytes: [u8; 184]
+    /// Little-endian encoded 192-byte `abi_vtable.MarrowServiceVtable` snapshot for this slot.
+    pub vtable_bytes: [u8; 192]
     /// Duration of the most recent hook dispatch in microseconds (saturated to `u32.MAX`).
     pub last_us: u32
     /// Monotonic timestamps (nanoseconds) of recent traps inside `BMOD_TRAP_WINDOW_NS`.
@@ -163,7 +163,7 @@ pub fn bmod_slot_empty() -> BmodSlot {
         mods: Vec.new<FusedSiblingEntry>(),
         pack_caps: 0u64,
         saved_state: Vec.new<u8>(),
-        vtable_bytes: [0u8; 184],
+        vtable_bytes: [0u8; 192],
         last_us: 0u32,
         trap_window_ns: [0u64; 3],
         trap_window_len: 0u32,
@@ -599,10 +599,10 @@ pub fn build_slot_vtable(
     host_ctx: u64,
     host_caps_mask: u64,
     mc_code: u32,
-    trampolines: [u64; 15],
+    trampolines: [u64; 16],
     fn_log_call: u64,
     fn_alloc_scratch: u64,
-) -> Option<(abi_vtable.MarrowServiceVtable, [u8; 184])> {
+) -> Option<(abi_vtable.MarrowServiceVtable, [u8; 192])> {
     if mod_slot >= MAX_MOD_SLOTS {
         return .None
     }
@@ -629,13 +629,14 @@ pub fn build_slot_vtable(
     vt.fn_menu_write_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_MENU_WRITE, eff) { trampolines[12u64] } else { 0u64 }
     vt.fn_audio_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_AUDIO, eff) { trampolines[13u64] } else { 0u64 }
     vt.fn_mic_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_MIC, eff) { trampolines[14u64] } else { 0u64 }
+    vt.fn_files_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_FILES, eff) { trampolines[15u64] } else { 0u64 }
     vt.fn_log_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_CORE, eff) { fn_log_call } else { 0u64 }
     vt.fn_alloc_scratch = fn_alloc_scratch
 
     if abi_vtable.check_service_vtable(vt) != abi_vtable.VtableErr.Ok {
         return .None
     }
-    let encoded: [u8; 184] = [0u8; 184]
+    let encoded: [u8; 192] = [0u8; 192]
     if !abi_vtable.vtable_encode(vt, mut encoded) {
         return .None
     }
@@ -839,7 +840,7 @@ priv fn quarantine_fused_siblings_c_and_loader(mut ldr: BmodLoader, base_slot: u
             ldr.slots[su].quarantined = false
             ldr.slots[su].hooks_mask = 0u64
             ldr.slots[su].granted_caps = 0u64
-            ldr.slots[su].vtable_bytes = [0u8; 184]
+            ldr.slots[su].vtable_bytes = [0u8; 192]
         }
         i += 1u32
     }
@@ -979,7 +980,7 @@ priv fn quarantine_pack_slots(mut ldr: BmodLoader, slot: u32, reason: str) needs
     ldr.slots[idx].quarantined = true
     ldr.slots[idx].hooks_mask = 0u64
     ldr.slots[idx].granted_caps = 0u64
-    ldr.slots[idx].vtable_bytes = [0u8; 184]
+    ldr.slots[idx].vtable_bytes = [0u8; 192]
     ldr.last_error = reason.clone()
     let (_qroot, cnt): (u32, u32) = quarantine_fused_siblings_c_and_loader(mut ldr, root)
     if cnt == 0u32 {
@@ -1019,7 +1020,7 @@ pub fn quarantine_slot(mut ldr: BmodLoader, slot: u32, reason: str) needs { RtC 
     ldr.slots[in_idx].hooks_mask = 0u64
     ldr.slots[in_idx].granted_caps = 0u64
     if slot != root {
-        ldr.slots[in_idx].vtable_bytes = [0u8; 184]
+        ldr.slots[in_idx].vtable_bytes = [0u8; 192]
     }
     ldr.last_error = reason.clone()
     sync_slot_c_state(slot, false, true, 0u64)
@@ -1204,7 +1205,7 @@ priv struct StagedModule {
     priv hooks_mask: u64
     priv granted: u64
     priv mod_id_hash: u64
-    priv vtable: [u8; 184]
+    priv vtable: [u8; 192]
     priv per_slot_dispatch: bool
 }
 
@@ -1461,7 +1462,7 @@ priv fn check_staged_module(
     }
 
     let granted: u64 = hdr.caps_required & allowed_caps & host_caps_mask & abi_vtable.SVC_ALL_MASK
-    let tramps: [u64; 15] = [0u64; 15]
+    let tramps: [u64; 16] = [0u64; 16]
     let si: u32 = 0u32
     while si < abi_vtable.SVC_COUNT {
         tramps[si.to_u64()] = RtC.mrt_svc_trampoline_addr(si)
@@ -1539,7 +1540,7 @@ priv fn bind_module(
     slot: u32,
     mods: [FusedSiblingEntry],
     granted: u64,
-    vtable: [u8; 184],
+    vtable: [u8; 192],
 ) -> Result<(), BmodLoadError> needs { sys.SysC, RtC } {
     sys.SysC.msys_mem_write(RtC.mrt_vtable_addr(slot), vtable)
     if grant_slot_run(mut ldr, slot, mods, granted) {
@@ -1771,7 +1772,7 @@ priv fn rehearse_module(
         .Ok { .. } => start_module(slot, run_len, next.dyn_slot, frame_addr, state),
         .Err { error } => .Err(move error),
     }
-    let old_vtable: [u8; 184] = ldr.slots[slot.to_u64()].vtable_bytes
+    let old_vtable: [u8; 192] = ldr.slots[slot.to_u64()].vtable_bytes
     if was_per_slot {
         sys.SysC.msys_mem_write(RtC.mrt_vtable_addr(slot), old_vtable)
         let rk: u32 = 0u32
@@ -2001,7 +2002,7 @@ priv fn install_module(
             if k > 0u64 {
                 ldr.slots[su].dyn_slot = NO_DYN_SLOT
                 ldr.slots[su].path = ""
-                ldr.slots[su].vtable_bytes = [0u8; 184]
+                ldr.slots[su].vtable_bytes = [0u8; 192]
             }
             k += 1u64
         }
@@ -7299,6 +7300,8 @@ priv fn svc_dispatch_decoded(
         svc_dispatch_audio(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_MIC {
         svc_dispatch_mic(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if svc_id == abi_vtable.SVC_FILES {
+        svc_dispatch_files(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -8157,6 +8160,155 @@ priv fn svc_dispatch_mic(
     }
 }
 
+priv fn svc_reply_files_chunk(
+    out_ptr: u64,
+    out_cap: u32,
+    status: i64,
+    stamp: u64,
+    payload: [u8],
+) -> i32 needs { sys.SysC } {
+    let hdr_len: u64 = marrow.FILES_WIRE_RESP_HDR_BYTES
+    let need: u64 = hdr_len + payload.len()
+    if out_ptr == 0u64 || out_ptr > std.u64.MAX - need {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap.to_u64() < need {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let hdr: [u8; 20] = [0u8; 20]
+    wire.put_i64_le(mut hdr, 0u64, status)
+    wire.put_u64_le(mut hdr, 8u64, stamp)
+    wire.put_u32_le(mut hdr, 16u64, payload.len().to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    if payload.len() > 0u64 {
+        sys.SysC.msys_mem_write(out_ptr + hdr_len, payload)
+    }
+    need.to_i32()
+}
+
+priv fn svc_resolve_files_mod_id(b: HostBridge, mod_slot: u32) -> str {
+    let su: u64 = mod_slot.to_u64()
+    if su < b.mod_ids.len() && b.mod_ids[su].len() > 0u64 {
+        return b.mod_ids[su].clone()
+    }
+    if svc_find_mod_meta_idx(b.mods, mod_slot) is .Some(mi) {
+        if b.mods[mi].id.len() > 0u64 {
+            return b.mods[mi].id.clone()
+        }
+    }
+    if b.active_mod_slot == mod_slot && !rtw_is_unscoped_cfg_mod_id(b.active_mod_id, b.active_mod_slot) {
+        return b.active_mod_id.clone()
+    }
+    ""
+}
+
+priv fn svc_dispatch_files(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let is_list: bool = if op == marrow.OP_FILES_LIST {
+        true
+    } else if op == marrow.OP_FILES_READ {
+        false
+    } else {
+        return abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+    if in_bytes.len() < 12u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let offset: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+    let req_max: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+    let plen: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+    if plen > in_bytes.len() - 12u64 || 12u64 + plen != in_bytes.len() {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap.to_u64() < marrow.FILES_WIRE_RESP_HDR_BYTES {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let game_dir: str = b_sl[0u64].game_dir.clone()
+    let mod_id: str = svc_resolve_files_mod_id(b_sl[0u64], mod_slot)
+    rt_box_put<HostBridge>(bh, move b_bx)
+
+    let empty: [u8; 0] = []
+    if plen > marrow.FILES_MAX_PATH_BYTES {
+        return svc_reply_files_chunk(out_ptr, out_cap, marrow.FILES_ERR_BAD_PATH, 0u64, empty)
+    }
+    let rel_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(in_bytes[12u64..(12u64 + plen)])?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(rel) = rel_opt else {
+        return svc_reply_files_chunk(out_ptr, out_cap, marrow.FILES_ERR_BAD_PATH, 0u64, empty)
+    }
+    if !marrow.files_is_valid_rel_path(rel, is_list) || !marrow.files_is_valid_mod_id(mod_id) {
+        return svc_reply_files_chunk(out_ptr, out_cap, marrow.FILES_ERR_BAD_PATH, 0u64, empty)
+    }
+    if game_dir.len() == 0u64 {
+        return svc_reply_files_chunk(out_ptr, out_cap, marrow.FILES_ERR_NOT_FOUND, 0u64, empty)
+    }
+
+    let fit: u64 = out_cap.to_u64() - marrow.FILES_WIRE_RESP_HDR_BYTES
+    let want0: u64 = if req_max < fit { req_max } else { fit }
+    let want: u64 = if want0 < marrow.FILES_WIRE_MAX_CHUNK_BYTES { want0 } else { marrow.FILES_WIRE_MAX_CHUNK_BYTES }
+    let stamp: u64 = 0u64
+    if want <= 4096u64 {
+        let stack_buf: [u8; 4096] = [0u8; 4096]
+        let rc: i64 = if is_list {
+            sys.SysC.msys_files_list(game_dir, mod_id, rel, marrow.FILES_MAX_LIST_ENTRIES, offset, mut stack_buf[0u64..want], mut stamp)
+        } else {
+            sys.SysC.msys_files_read(game_dir, mod_id, rel, marrow.FILES_MAX_FILE_BYTES, offset, mut stack_buf[0u64..want], mut stamp)
+        }
+        if rc < 0i64 {
+            return svc_reply_files_chunk(out_ptr, out_cap, rc, 0u64, empty)
+        }
+        let total_u: u64 = rc.to_u64()
+        let clen: u64 = if offset >= total_u {
+            0u64
+        } else if total_u - offset < want {
+            total_u - offset
+        } else {
+            want
+        }
+        return svc_reply_files_chunk(out_ptr, out_cap, rc, stamp, stack_buf[0u64..clen])
+    }
+    let heap_buf: Vec<u8> = Vec.filled<u8>(want, 0u8)
+    let rc: i64 = if is_list {
+        sys.SysC.msys_files_list(game_dir, mod_id, rel, marrow.FILES_MAX_LIST_ENTRIES, offset, mut heap_buf.view_of_mut(), mut stamp)
+    } else {
+        sys.SysC.msys_files_read(game_dir, mod_id, rel, marrow.FILES_MAX_FILE_BYTES, offset, mut heap_buf.view_of_mut(), mut stamp)
+    }
+    if rc < 0i64 {
+        return svc_reply_files_chunk(out_ptr, out_cap, rc, 0u64, empty)
+    }
+    let total_u: u64 = rc.to_u64()
+    let clen: u64 = if offset >= total_u {
+        0u64
+    } else if total_u - offset < want {
+        total_u - offset
+    } else {
+        want
+    }
+    svc_reply_files_chunk(out_ptr, out_cap, rc, stamp, heap_buf.view_of()[0u64..clen])
+}
+
 priv fn svc_find_mod_meta_idx(mods: Vec<ModMeta>, mod_slot: u32) -> Option<u64> {
     let su: u64 = mod_slot.to_u64()
     if su < mods.len() && mods[su].slot == mod_slot {
@@ -8399,7 +8551,7 @@ pub fn svc_dispatch_checked(
     )
 }
 
-/// Exported C-ABI service dispatch hub invoked by the 13 per-service vtable trampolines.
+/// Exported C-ABI service dispatch hub invoked by the 16 per-service vtable trampolines.
 ///
 /// Re-checks `abi_vtable.op_is_allowed(svc_id, slot.granted_caps)` against the
 /// runtime C-side capability table (avoiding re-entrant acquisition of `RtC.mrt_lock`

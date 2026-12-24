@@ -1,0 +1,306 @@
+namespace marrow
+
+// Unit tests for `marrow.Files` path validation, `SimHost` in-memory folder
+// isolation and limits, and `BmodFilesLayer` 64 KiB chunked wire transport.
+
+@budget(max_heap_allocs: 0)
+priv fn ft_check_validators_zero_alloc() -> bool {
+    if !files_is_valid_mod_id("alpha") { return false }
+    if !files_is_valid_mod_id("my-mod_01") { return false }
+    if !files_is_valid_mod_id("console") { return false }
+    if !files_is_valid_mod_id("0mod") { return false }
+    if files_is_valid_mod_id("") { return false }
+    if files_is_valid_mod_id("-alpha") { return false }
+    if files_is_valid_mod_id("marrow") { return false }
+    if files_is_valid_mod_id("Alpha") { return false }
+    if files_is_valid_mod_id("a/b") { return false }
+    if files_is_valid_mod_id("a.b") { return false }
+    if files_is_valid_mod_id("con") { return false }
+    if files_is_valid_mod_id("prn") { return false }
+    if files_is_valid_mod_id("aux") { return false }
+    if files_is_valid_mod_id("nul") { return false }
+    if files_is_valid_mod_id("com1") { return false }
+    if files_is_valid_mod_id("com9") { return false }
+    if files_is_valid_mod_id("lpt1") { return false }
+    if files_is_valid_mod_id("lpt9") { return false }
+
+    if !files_is_valid_rel_path("", true) { return false }
+    if files_is_valid_rel_path("", false) { return false }
+    if !files_is_valid_rel_path("hud.toml", false) { return false }
+    if !files_is_valid_rel_path(".gitignore", false) { return false }
+    if !files_is_valid_rel_path("layouts/v2/main-hud_1.json", false) { return false }
+    if !files_is_valid_rel_path("console.txt", false) { return false }
+    if !files_is_valid_rel_path("common/lpt10.txt", false) { return false }
+    if !files_is_valid_rel_path("caf\u{00E9}/notes.txt", false) { return false }
+
+    if files_is_valid_rel_path("/a", true) { return false }
+    if files_is_valid_rel_path("a/", true) { return false }
+    if files_is_valid_rel_path("a//b", false) { return false }
+    if files_is_valid_rel_path(".", true) { return false }
+    if files_is_valid_rel_path("..", true) { return false }
+    if files_is_valid_rel_path("a/../b", false) { return false }
+    if files_is_valid_rel_path("a/./b", false) { return false }
+    if files_is_valid_rel_path("a\\b", false) { return false }
+    if files_is_valid_rel_path("C:foo", false) { return false }
+    if files_is_valid_rel_path("C:/foo", false) { return false }
+    if files_is_valid_rel_path("foo.txt:stream", false) { return false }
+    if files_is_valid_rel_path("a\0b", false) { return false }
+    if files_is_valid_rel_path("a\tb", false) { return false }
+    if files_is_valid_rel_path("a\nb", false) { return false }
+    if files_is_valid_rel_path("a\rb", false) { return false }
+    if files_is_valid_rel_path("a\u{007F}b", false) { return false }
+    if files_is_valid_rel_path("trail.", false) { return false }
+    if files_is_valid_rel_path("trail ", false) { return false }
+    if files_is_valid_rel_path("dir./x", false) { return false }
+    if files_is_valid_rel_path("dir /x", false) { return false }
+    if files_is_valid_rel_path("CON", false) { return false }
+    if files_is_valid_rel_path("PrN.txt", false) { return false }
+    if files_is_valid_rel_path("aux.a.b", false) { return false }
+    if files_is_valid_rel_path("nul", false) { return false }
+    if files_is_valid_rel_path("com1.cfg", false) { return false }
+    if files_is_valid_rel_path("LPT9", false) { return false }
+    if files_is_valid_rel_path("conin$", false) { return false }
+    if files_is_valid_rel_path("CONIN$.txt", false) { return false }
+    if files_is_valid_rel_path("conout$", false) { return false }
+    if files_is_valid_rel_path("sub/ConOut$.log", false) { return false }
+    if files_is_valid_rel_path("con .txt", false) { return false }
+    true
+}
+
+test "files path and mod_id validators are strict and zero-alloc" {
+    assert ft_check_validators_zero_alloc()
+    let id64_b: Vec<u8> = Vec.filled<u8>(64u64, 'a')
+    let id65_b: Vec<u8> = Vec.filled<u8>(65u64, 'a')
+    let id64: str = std.text.from_utf8(id64_b)?
+    let id65: str = std.text.from_utf8(id65_b)?
+    assert files_is_valid_mod_id(id64)
+    assert !files_is_valid_mod_id(id65)
+
+    let p1024_b: Vec<u8> = Vec.filled<u8>(FILES_MAX_PATH_BYTES, 'x')
+    let p1025_b: Vec<u8> = Vec.filled<u8>(FILES_MAX_PATH_BYTES + 1u64, 'x')
+    let p1024: str = std.text.from_utf8(p1024_b)?
+    let p1025: str = std.text.from_utf8(p1025_b)?
+    assert files_is_valid_rel_path(p1024, false)
+    assert !files_is_valid_rel_path(p1025, false)
+
+    // Prior 196-opcode schema hash remains compatible.
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0xFC0840D14B39C34Du64)
+    assert is_compatible_sdk_schema_hash(0xF76265F7C7C80850u64)
+}
+
+test "sim_host Files isolates mods, sorts listings, and enforces 1 MiB and 1024-entry limits" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    provide { SimHost(s) } {
+        let empty: [u8; 0] = []
+        let buf: [u8; 256] = [0u8; 256]
+
+        // Absent root returns -1; explicit empty root returns 0.
+        assert Files.list("", mut empty) == FILES_ERR_NOT_FOUND
+        assert Files.read("a.txt", mut empty) == FILES_ERR_NOT_FOUND
+        assert sim_mkdir_file(s, "", 100u64)
+        assert Files.list("", mut empty) == 0i64
+
+        // Invalid paths rejected by helpers and service calls.
+        assert !sim_put_file(s, "../x", "no", 1u64)
+        assert !sim_put_file(s, "", "no", 1u64)
+        assert !sim_mkdir_file(s, "sub/", 1u64)
+        assert !sim_put_file(s, "CONOUT$.txt", "no", 1u64)
+        assert Files.list("../x", mut buf) == FILES_ERR_BAD_PATH
+        assert Files.read("", mut buf) == FILES_ERR_BAD_PATH
+        assert Files.read("a\\b", mut buf) == FILES_ERR_BAD_PATH
+        assert Files.read("conin$", mut buf) == FILES_ERR_BAD_PATH
+
+        // Insert out of order, overwrite, and verify sorted TSV listing.
+        assert sim_put_file(s, "z.txt", "zz", 200u64)
+        assert sim_put_file(s, "sub/inner.txt", "hello", 300u64)
+        assert sim_put_file(s, "a.txt", "old", 10u64)
+        assert sim_put_file(s, "a.txt", "new!", 400u64)
+        assert !sim_put_file(s, "sub", "clash", 1u64)
+        assert !sim_put_file(s, "a.txt/child", "clash", 1u64)
+        assert !sim_mkdir_file(s, "a.txt", 1u64)
+
+        let want: str = "f\t4\t400\ta.txt\nd\t0\t300\tsub\nf\t2\t200\tz.txt\n"
+        assert Files.list("", mut empty) == want.len().to_i64()
+        let short: [u8; 6] = [0u8; 6]
+        assert Files.list("", mut short) == want.len().to_i64()
+        assert std.bytes.eq(short, "f\t4\t40")
+        let n: i64 = Files.list("", mut buf)
+        assert n == want.len().to_i64()
+        assert std.bytes.eq(buf[0u64..n.to_u64()], want)
+
+        // Read, short read, and type errors.
+        assert Files.read("sub/inner.txt", mut empty) == 5i64
+        let r3: [u8; 3] = [0u8; 3]
+        assert Files.read("sub/inner.txt", mut r3) == 5i64
+        assert std.bytes.eq(r3, "hel")
+        assert Files.read("sub", mut buf) == FILES_ERR_NOT_FILE
+        assert Files.list("a.txt", mut buf) == FILES_ERR_NOT_DIR
+        assert Files.read("a.txt/x", mut buf) == FILES_ERR_NOT_DIR
+        assert Files.list("a.txt/x", mut buf) == FILES_ERR_NOT_DIR
+
+        // Per-mod slot isolation.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 2u16 })
+        assert Files.list("", mut empty) == FILES_ERR_NOT_FOUND
+        assert Files.read("a.txt", mut empty) == FILES_ERR_NOT_FOUND
+        assert sim_put_file(s, "only2.txt", "two", 5u64)
+
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 0u16 })
+        assert Files.read("only2.txt", mut empty) == FILES_ERR_NOT_FOUND
+
+        // Recursive remove of directory and single file.
+        assert sim_remove_file(s, "sub")
+        assert !sim_remove_file(s, "sub")
+        assert Files.list("sub", mut empty) == FILES_ERR_NOT_FOUND
+        assert Files.read("sub/inner.txt", mut empty) == FILES_ERR_NOT_FOUND
+
+        // 1 MiB exact succeeds; 1 MiB + 1 returns FILES_ERR_TOO_LARGE.
+        let exact: Vec<u8> = Vec.filled<u8>(FILES_MAX_FILE_BYTES, 0x42u8)
+        assert sim_put_file(s, "exact.bin", exact.view_of(), 1u64)
+        assert Files.read("exact.bin", mut empty) == FILES_MAX_FILE_BYTES.to_i64()
+        let over: Vec<u8> = Vec.filled<u8>(FILES_MAX_FILE_BYTES + 1u64, 0x43u8)
+        assert sim_put_file(s, "over.bin", over.view_of(), 1u64)
+        assert Files.read("over.bin", mut empty) == FILES_ERR_TOO_LARGE
+
+        // 1,024 entries succeed; 1,025 return FILES_ERR_TOO_LARGE.
+        sim_clear_files(s)
+        assert Files.list("", mut empty) == FILES_ERR_NOT_FOUND
+        let i: u32 = 0u32
+        while i < FILES_MAX_LIST_ENTRIES {
+            assert sim_put_file(s, "f${i}", "", 1u64)
+            i += 1u32
+        }
+        assert Files.list("", mut empty) > 0i64
+        assert sim_put_file(s, "f_overflow", "", 1u64)
+        assert Files.list("", mut empty) == FILES_ERR_TOO_LARGE
+    }
+}
+
+priv struct MockFilesState {
+    priv payload: Vec<u8>
+    priv calls: u32
+    priv max_out_seen: u64
+    priv mode: u32 // 0=ok, 1=stamp_flip, 2=size_flip, 3=zero_chunk, 4=err_second, 5=err_first_symlink
+}
+
+priv layer MockFilesInvoker(ms: std.sync.Shared<std.sync.Mutex<MockFilesState>>): VtableInvoker {
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_FILES
+        assert op == OP_FILES_LIST || op == OP_FILES_READ
+        assert in_bytes.len() >= 12u64
+        assert out_buf.len() <= 65_536u64
+        let off: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+        let req_max: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        let out_len: u64 = out_buf.len()
+        let info: (i64, u64, Vec<u8>) = std.sync.Shared.with_mutex<MockFilesState, (i64, u64, Vec<u8>)>(
+            ms,
+            |mut st: MockFilesState| -> (i64, u64, Vec<u8>) {
+                st.calls += 1u32
+                if out_len > st.max_out_seen {
+                    st.max_out_seen = out_len
+                }
+                if st.mode == 5u32 {
+                    return (FILES_ERR_SYMLINK, 0u64, Vec.new<u8>())
+                }
+                if st.calls >= 2u32 && st.mode == 4u32 {
+                    return (FILES_ERR_NOT_FOUND, 0u64, Vec.new<u8>())
+                }
+                let total: u64 = st.payload.len()
+                let status: i64 = if st.calls >= 2u32 && st.mode == 2u32 {
+                    (total + 1u64).to_i64()
+                } else {
+                    total.to_i64()
+                }
+                let stamp: u64 = if st.calls >= 2u32 && st.mode == 1u32 { 0xBEEFu64 } else { 0xCAFEu64 }
+                if st.calls >= 2u32 && st.mode == 3u32 {
+                    return (status, stamp, Vec.new<u8>())
+                }
+                let fit: u64 = out_len - FILES_WIRE_RESP_HDR_BYTES
+                let want: u64 = if req_max < fit { req_max } else { fit }
+                let clen: u64 = if off >= total { 0u64 } else if total - off < want { total - off } else { want }
+                let c: Vec<u8> = Vec.with_capacity<u8>(clen)
+                let i: u64 = 0u64
+                while i < clen {
+                    c.push(st.payload[off + i])
+                    i += 1u64
+                }
+                (status, stamp, move c)
+            },
+        )
+        wire.put_i64_le(mut out_buf, 0u64, info.0)
+        wire.put_u64_le(mut out_buf, 8u64, info.1)
+        let chunk: Vec<u8> = info.2
+        wire.put_u32_le(mut out_buf, 16u64, chunk.len().to_u32())
+        let i: u64 = 0u64
+        while i < chunk.len() {
+            out_buf[FILES_WIRE_RESP_HDR_BYTES + i] = chunk[i]
+            i += 1u64
+        }
+        (FILES_WIRE_RESP_HDR_BYTES + chunk.len()).to_i32()
+    }
+}
+
+test "BmodFilesLayer chunks full 1 MiB reads within 64 KiB and rejects mid-chunk changes" {
+    let data: Vec<u8> = Vec.with_capacity<u8>(FILES_MAX_FILE_BYTES)
+    let i: u64 = 0u64
+    while i < FILES_MAX_FILE_BYTES {
+        data.push(((i * 31u64 + 7u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let ms: std.sync.Shared<std.sync.Mutex<MockFilesState>> = std.sync.Shared.new_mutex<MockFilesState>(MockFilesState {
+        payload: data.clone()
+        calls: 0u32
+        max_out_seen: 0u64
+        mode: 0u32
+    })
+    defer std.sync.Shared.release_mutex<MockFilesState>(move ms)
+
+    let ctx: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64
+        host_ctx: 0u64
+        mod_slot: 1u32
+        granted_caps: abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_FILES
+    }
+    provide { VtableInvoker = MockFilesInvoker(ms) } {
+        provide { Files = BmodFilesLayer(ctx) } {
+            // Bad path fails before invoking the trampoline.
+            let empty: [u8; 0] = []
+            assert Files.read("../secret", mut empty) == FILES_ERR_BAD_PATH
+            assert std.sync.Shared.with_mutex<MockFilesState, u32>(ms, |mut st: MockFilesState| -> u32 { st.calls }) == 0u32
+
+            // Empty buffer probes total length in 1 call.
+            assert Files.read("big.bin", mut empty) == FILES_MAX_FILE_BYTES.to_i64()
+            assert std.sync.Shared.with_mutex<MockFilesState, u32>(ms, |mut st: MockFilesState| -> u32 { st.calls }) == 1u32
+
+            // Full 1 MiB read loops in <= 64 KiB replies and matches byte-for-byte.
+            std.sync.Shared.with_mutex<MockFilesState, ()>(ms, |mut st: MockFilesState| { st.calls = 0u32; st.max_out_seen = 0u64 })
+            let got: Vec<u8> = Vec.filled<u8>(FILES_MAX_FILE_BYTES, 0u8)
+            assert Files.read("big.bin", mut got.view_of_mut()) == FILES_MAX_FILE_BYTES.to_i64()
+            let (calls, max_seen): (u32, u64) = std.sync.Shared.with_mutex<MockFilesState, (u32, u64)>(
+                ms,
+                |mut st: MockFilesState| -> (u32, u64) { (st.calls, st.max_out_seen) },
+            )
+            assert calls == 17u32 && max_seen == 65_536u64
+            assert std.bytes.eq(got.view_of(), data.view_of())
+
+            // Chunked list also works across > 64 KiB.
+            let list_out: Vec<u8> = Vec.filled<u8>(100_000u64, 0u8)
+            assert Files.list("", mut list_out.view_of_mut()) == FILES_MAX_FILE_BYTES.to_i64()
+            assert std.bytes.eq(list_out.view_of(), data.view_of()[0u64..100_000u64])
+
+            // Mid-chunk stamp change, size change, zero-progress, and error all return FILES_ERR_IO.
+            let m: u32 = 1u32
+            while m <= 4u32 {
+                std.sync.Shared.with_mutex<MockFilesState, ()>(ms, |mut st: MockFilesState| { st.calls = 0u32; st.mode = m })
+                assert Files.read("big.bin", mut got.view_of_mut()) == FILES_ERR_IO
+                m += 1u32
+            }
+
+            // First-chunk negative status propagates verbatim.
+            std.sync.Shared.with_mutex<MockFilesState, ()>(ms, |mut st: MockFilesState| { st.calls = 0u32; st.mode = 5u32 })
+            assert Files.read("link.bin", mut got.view_of_mut()) == FILES_ERR_SYMLINK
+        }
+    }
+}

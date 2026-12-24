@@ -1,0 +1,238 @@
+namespace sys
+
+// Real-disk tests for `packages/engine/sys/c/files_ro.c` (`msys_files_list` and
+// `msys_files_read`), covering containment, path validation, limits, chunk offsets,
+// and symlink/junction refusal without following reparse points.
+
+priv fn frt_is_windows() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("OS") ?? "") == "Windows_NT"
+}
+
+priv fn frt_to_win_path(p: str) -> str {
+    p.replace("/", "\\")
+}
+
+priv fn frt_run_cmd(prog: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(prog)
+    let av: Vec<str> = Vec.with_capacity<str>(args.len())
+    let i: u64 = 0u64
+    while i < args.len() {
+        av.push(args[i].clone())
+        i += 1u64
+    }
+    cmd.args = move av
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match res {
+        .Ok { value } => match value.status { .Code { code } => code == 0u8, _ => false },
+        .Err { .. } => false,
+    }
+}
+
+priv fn frt_str_of(raw: [u8]) -> str {
+    try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "<bad-utf8>" }
+}
+
+test "msys_files lists and reads strictly inside config/<mod_id> with sorting and limits" {
+    provide { SysC, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-files-ro")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let gdir: str = tmp.path().clone()
+        let empty: [u8; 0] = []
+        let stamp: u64 = 0u64
+
+        // Empty game_dir never falls back to CWD.
+        assert SysC.msys_files_list("", "alpha", "", 1024u32, 0u64, mut empty, mut stamp) == -1i64
+        assert SysC.msys_files_read("", "alpha", "a.txt", 1024u64, 0u64, mut empty, mut stamp) == -1i64
+
+        // Missing config/ and config/alpha/ return -1 and are never created.
+        assert SysC.msys_files_list(gdir, "alpha", "", 1024u32, 0u64, mut empty, mut stamp) == -1i64
+        assert SysC.msys_files_read(gdir, "alpha", "a.txt", 1024u64, 0u64, mut empty, mut stamp) == -1i64
+        assert !std.sys.Fs.exists("${gdir}/config")?
+
+        std.sys.Fs.make_dir_all("${gdir}/config/alpha/sub")?
+        std.sys.Fs.make_dir_all("${gdir}/config/alpha/empty_dir")?
+        std.sys.Fs.make_dir_all("${gdir}/config/beta")?
+        std.sys.Fs.write("${gdir}/config/alpha/z.txt", std.bytes.of_str("zeta"))?
+        std.sys.Fs.write("${gdir}/config/alpha/a.txt", std.bytes.of_str("hello world"))?
+        std.sys.Fs.write("${gdir}/config/alpha/zero.bin", Vec.new<u8>())?
+        std.sys.Fs.write("${gdir}/config/alpha/sub/inner.cfg", std.bytes.of_str("k=v\n"))?
+        std.sys.Fs.write("${gdir}/config/beta/secret.txt", std.bytes.of_str("nope"))?
+        std.sys.Fs.write("${gdir}/config/filemod", std.bytes.of_str("not a dir"))?
+
+        // Empty directory returns 0.
+        assert SysC.msys_files_list(gdir, "alpha", "empty_dir", 1024u32, 0u64, mut empty, mut stamp) == 0i64
+
+        // Length query with empty out, then full read, verifying deterministic UTF-8 sort.
+        let s0: u64 = 0u64
+        let total: i64 = SysC.msys_files_list(gdir, "alpha", "", 1024u32, 0u64, mut empty, mut s0)
+        assert total > 0i64 && s0 != 0u64
+        let lbuf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+        let s1: u64 = 0u64
+        assert SysC.msys_files_list(gdir, "alpha", "", 1024u32, 0u64, mut lbuf.view_of_mut(), mut s1) == total
+        assert s1 == s0
+        let listing: str = frt_str_of(lbuf.view_of())
+        let lines: Vec<str> = listing.lines()
+        // Expected sorted order: a.txt, empty_dir, sub, z.txt, zero.bin
+        let expected_names: [str; 5] = ["a.txt", "empty_dir", "sub", "z.txt", "zero.bin"]
+        let expected_kinds: [str; 5] = ["f", "d", "d", "f", "f"]
+        let expected_sizes: [str; 5] = ["11", "0", "0", "4", "0"]
+        let non_empty: u64 = 0u64
+        let li: u64 = 0u64
+        while li < lines.len() {
+            if lines[li].len() > 0u64 {
+                assert non_empty < 5u64
+                let cols: Vec<str> = lines[li].split("\t")
+                assert cols.len() == 4u64
+                assert cols[0u64] == expected_kinds[non_empty]
+                assert cols[1u64] == expected_sizes[non_empty]
+                let mtime_ok: bool = try { let _m: u64 = std.num.parse_u64(cols[2u64])?; true } catch { std.Malformed { .. } => false, std.Overflow { .. } => false }
+                assert mtime_ok
+                assert cols[3u64] == expected_names[non_empty]
+                non_empty += 1u64
+            }
+            li += 1u64
+        }
+        assert non_empty == 5u64
+
+        // Short out and offset slicing match full listing and stamp.
+        let part: [u8; 7] = [0u8; 7]
+        let s2: u64 = 0u64
+        assert SysC.msys_files_list(gdir, "alpha", "", 1024u32, 5u64, mut part, mut s2) == total
+        assert s2 == s0
+        assert std.bytes.eq(part, lbuf.view_of()[5u64..12u64])
+
+        // Entry limit: exact 5 succeeds, 4 returns -3 (never truncated).
+        assert SysC.msys_files_list(gdir, "alpha", "", 5u32, 0u64, mut empty, mut stamp) == total
+        assert SysC.msys_files_list(gdir, "alpha", "", 4u32, 0u64, mut empty, mut stamp) == -3i64
+
+        // Read: empty file, length query, short out, offset, past-EOF offset, nested file.
+        assert SysC.msys_files_read(gdir, "alpha", "zero.bin", 1024u64, 0u64, mut empty, mut stamp) == 0i64
+        let rs0: u64 = 0u64
+        assert SysC.msys_files_read(gdir, "alpha", "a.txt", 1024u64, 0u64, mut empty, mut rs0) == 11i64
+        let rbuf: [u8; 5] = [0u8; 5]
+        let rs1: u64 = 0u64
+        assert SysC.msys_files_read(gdir, "alpha", "a.txt", 1024u64, 0u64, mut rbuf, mut rs1) == 11i64
+        assert rs1 == rs0 && frt_str_of(rbuf) == "hello"
+        let rs2: u64 = 0u64
+        assert SysC.msys_files_read(gdir, "alpha", "a.txt", 1024u64, 6u64, mut rbuf, mut rs2) == 11i64
+        assert rs2 == rs0 && frt_str_of(rbuf) == "world"
+        assert SysC.msys_files_read(gdir, "alpha", "a.txt", 1024u64, 99u64, mut rbuf, mut stamp) == 11i64
+        let ibuf: [u8; 8] = [0u8; 8]
+        assert SysC.msys_files_read(gdir, "alpha", "sub/inner.cfg", 1024u64, 0u64, mut ibuf, mut stamp) == 4i64
+        assert frt_str_of(ibuf[0u64..4u64]) == "k=v\n"
+
+        // Size limit: exact 11 succeeds, 10 returns -3.
+        assert SysC.msys_files_read(gdir, "alpha", "a.txt", 11u64, 0u64, mut rbuf, mut stamp) == 11i64
+        assert SysC.msys_files_read(gdir, "alpha", "a.txt", 10u64, 0u64, mut rbuf, mut stamp) == -3i64
+
+        // Type mismatch and cross-mod isolation.
+        assert SysC.msys_files_list(gdir, "alpha", "a.txt", 1024u32, 0u64, mut empty, mut stamp) == -6i64
+        assert SysC.msys_files_read(gdir, "alpha", "a.txt/child", 1024u64, 0u64, mut empty, mut stamp) == -6i64
+        assert SysC.msys_files_list(gdir, "filemod", "", 1024u32, 0u64, mut empty, mut stamp) == -6i64
+        assert SysC.msys_files_read(gdir, "filemod", "x", 1024u64, 0u64, mut empty, mut stamp) == -6i64
+        assert SysC.msys_files_read(gdir, "alpha", "sub", 1024u64, 0u64, mut empty, mut stamp) == -7i64
+        assert SysC.msys_files_read(gdir, "alpha", "secret.txt", 1024u64, 0u64, mut empty, mut stamp) == -1i64
+        assert SysC.msys_files_read(gdir, "alpha", "../beta/secret.txt", 1024u64, 0u64, mut empty, mut stamp) == -2i64
+
+        // Invalid mod_ids.
+        let bad_ids: [str; 10] = ["", "-lead", "marrow", "Alpha", "a/b", "a.b", "con", "nul", "com1", "lpt9"]
+        let bi: u64 = 0u64
+        while bi < 10u64 {
+            assert SysC.msys_files_list(gdir, bad_ids[bi], "", 1024u32, 0u64, mut empty, mut stamp) == -2i64
+            assert SysC.msys_files_read(gdir, bad_ids[bi], "a.txt", 1024u64, 0u64, mut empty, mut stamp) == -2i64
+            bi += 1u64
+        }
+        let long_id: Vec<u8> = Vec.filled<u8>(65u64, 'a')
+        assert SysC.msys_files_list(gdir, long_id.view_of(), "", 1024u32, 0u64, mut empty, mut stamp) == -2i64
+
+        // Invalid relative paths.
+        assert SysC.msys_files_read(gdir, "alpha", "", 1024u64, 0u64, mut empty, mut stamp) == -2i64
+        let bad_paths: [str; 22] = [
+            "/a", "a/", "a//b", ".", "..", "sub/..", "sub/./x", "a\\b", "C:a", "a.txt:ads",
+            "a\tb", "a\nb", "a\rb", "a.", "a ", "sub./x", "sub /x",
+            "CON", "nul.txt", "COM9.cfg", "conin$", "sub/CONOUT$.log",
+        ]
+        let pi: u64 = 0u64
+        while pi < 22u64 {
+            assert SysC.msys_files_list(gdir, "alpha", bad_paths[pi], 1024u32, 0u64, mut empty, mut stamp) == -2i64
+            assert SysC.msys_files_read(gdir, "alpha", bad_paths[pi], 1024u64, 0u64, mut empty, mut stamp) == -2i64
+            pi += 1u64
+        }
+        let nul_p: [u8; 3] = ['a', 0u8, 'b']
+        let del_p: [u8; 3] = ['a', 0x7Fu8, 'b']
+        let bad_u8: [u8; 2] = [0xFFu8, 'a']
+        assert SysC.msys_files_read(gdir, "alpha", nul_p, 1024u64, 0u64, mut empty, mut stamp) == -2i64
+        assert SysC.msys_files_read(gdir, "alpha", del_p, 1024u64, 0u64, mut empty, mut stamp) == -2i64
+        assert SysC.msys_files_read(gdir, "alpha", bad_u8, 1024u64, 0u64, mut empty, mut stamp) == -2i64
+    }
+}
+
+test "msys_files refuses symlinks and junctions and skips them in listings" {
+    provide { SysC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-files-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let gdir: str = tmp.path().clone()
+        let outside: str = "${gdir}/outside"
+        let alpha: str = "${gdir}/config/alpha"
+        let jmod: str = "${gdir}/config/jmod"
+        let jdir: str = "${alpha}/jdir"
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.make_dir_all(alpha)?
+        std.sys.Fs.write("${outside}/secret.txt", std.bytes.of_str("top-secret"))?
+        std.sys.Fs.write("${alpha}/real.txt", std.bytes.of_str("ok"))?
+
+        let is_win: bool = frt_is_windows()
+        let created_jmod: bool = if is_win {
+            frt_run_cmd("cmd", ["/c", "mklink", "/J", frt_to_win_path(jmod), frt_to_win_path(outside)])
+        } else {
+            frt_run_cmd("ln", ["-s", outside.clone(), jmod.clone()])
+        }
+        let created_jdir: bool = if is_win {
+            frt_run_cmd("cmd", ["/c", "mklink", "/J", frt_to_win_path(jdir), frt_to_win_path(outside)])
+        } else {
+            frt_run_cmd("ln", ["-s", outside.clone(), jdir.clone()])
+        }
+        let jfile: str = "${alpha}/jfile.txt"
+        let created_jfile: bool = if is_win {
+            false
+        } else {
+            frt_run_cmd("ln", ["-s", "${outside}/secret.txt", jfile.clone()])
+        }
+        defer {
+            if is_win {
+                if created_jdir { let _ = frt_run_cmd("cmd", ["/c", "rmdir", frt_to_win_path(jdir)]) }
+                if created_jmod { let _ = frt_run_cmd("cmd", ["/c", "rmdir", frt_to_win_path(jmod)]) }
+            } else {
+                if created_jfile { let _ = frt_run_cmd("rm", ["-f", jfile.clone()]) }
+                if created_jdir { let _ = frt_run_cmd("rm", ["-f", jdir.clone()]) }
+                if created_jmod { let _ = frt_run_cmd("rm", ["-f", jmod.clone()]) }
+            }
+        }
+
+        assert created_jmod && created_jdir
+        let buf: [u8; 256] = [0u8; 256]
+        let stamp: u64 = 0u64
+
+        // Root config/<mod_id> link/junction is refused with -4.
+        assert SysC.msys_files_list(gdir, "jmod", "", 1024u32, 0u64, mut buf, mut stamp) == -4i64
+        assert SysC.msys_files_read(gdir, "jmod", "secret.txt", 1024u64, 0u64, mut buf, mut stamp) == -4i64
+
+        // Intermediate and leaf link/junction inside config/alpha is refused with -4.
+        assert SysC.msys_files_list(gdir, "alpha", "jdir", 1024u32, 0u64, mut buf, mut stamp) == -4i64
+        assert SysC.msys_files_read(gdir, "alpha", "jdir", 1024u64, 0u64, mut buf, mut stamp) == -4i64
+        assert SysC.msys_files_read(gdir, "alpha", "jdir/secret.txt", 1024u64, 0u64, mut buf, mut stamp) == -4i64
+        if created_jfile {
+            assert SysC.msys_files_read(gdir, "alpha", "jfile.txt", 1024u64, 0u64, mut buf, mut stamp) == -4i64
+        }
+
+        // Listing skips links/junctions and never exposes them as f or d.
+        let n: i64 = SysC.msys_files_list(gdir, "alpha", "", 1024u32, 0u64, mut buf, mut stamp)
+        assert n > 0i64 && n <= 256i64
+        let txt: str = frt_str_of(buf[0u64..n.to_u64()])
+        assert txt.contains("\treal.txt\n")
+        assert !txt.contains("jdir")
+        assert !txt.contains("jfile")
+    }
+}

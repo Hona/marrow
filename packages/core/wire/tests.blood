@@ -1567,8 +1567,9 @@ test "CMD_INPUT_WRITE, EV_ACTION_STATE, and ABI_CAP_INPUT_WRITE preserve ABI_SCH
     assert ABI_CAP_SAVE == (1u64 << 12u64)
     assert ABI_CAP_AUDIO == (1u64 << 13u64)
     assert ABI_CAP_MIC == (1u64 << 14u64)
-    assert ABI_CAP_ENGINE_MASK == 0x0000_7FFFu64
-    assert ABI_CAP_VALID_MASK == 0x0007_7FFFu64
+    assert ABI_CAP_FILES == (1u64 << 15u64)
+    assert ABI_CAP_ENGINE_MASK == 0x0000_FFFFu64
+    assert ABI_CAP_VALID_MASK == 0x0007_FFFFu64
     assert ACTION_COUNT == 21u32 && ACTION_VALID_MASK == 0x1FFFFFu32
     assert EV_ACTION_STATE == 24u16
     assert CMD_INPUT_WRITE == 40u16 && CMD_INPUT_WRITE_BYTES == 16u64

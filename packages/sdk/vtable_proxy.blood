@@ -2,7 +2,7 @@ namespace marrow
 
 // Cross-library vtable call context, canonical `OP_*` opcode tables, little-endian
 // request/response marshaling codecs (reusing `prim` and `wire`), and the pure-Blood
-// `SimHost` layer providing all 15 capability-split SDK v3 services for unit tests.
+// `SimHost` layer providing all 16 capability-split SDK v3 services for unit tests.
 
 // ---------------------------------------------------------------------------
 // Vtable call context and capability-checked slot routing
@@ -46,7 +46,7 @@ pub fn vtable_call_ctx_allows(ctx: VtableCallCtx, svc_id: u32) -> bool {
 }
 
 /// Returns the byte offset of the `fn_*_call` trampoline slot inside `abi_vtable.MarrowServiceVtable`
-/// for `svc_id` (`0..14`), or `.None` when `svc_id` is out of range.
+/// for `svc_id` (`0..15`), or `.None` when `svc_id` is out of range.
 pub fn vtable_call_ctx_slot_offset(svc_id: u32) -> Option<u64> {
     match svc_id {
         0u32 => .Some(abi_vtable.VTABLE_OFF_FN_CORE_CALL),
@@ -64,6 +64,7 @@ pub fn vtable_call_ctx_slot_offset(svc_id: u32) -> Option<u64> {
         12u32 => .Some(abi_vtable.VTABLE_OFF_FN_MENU_WRITE_CALL),
         13u32 => .Some(abi_vtable.VTABLE_OFF_FN_AUDIO_CALL),
         14u32 => .Some(abi_vtable.VTABLE_OFF_FN_MIC_CALL),
+        15u32 => .Some(abi_vtable.VTABLE_OFF_FN_FILES_CALL),
         _ => .None,
     }
 }
@@ -2376,11 +2377,11 @@ priv fn sim_slot_locked(mut st: SimState, id: str, stack: ItemView, r: Rect, fla
 // SimHost: deterministic pure-Blood layer providing all 13 SDK v3 services
 // ---------------------------------------------------------------------------
 
-/// Deterministic in-memory test layer providing all 15 capability-split SDK v3 services
+/// Deterministic in-memory test layer providing all 16 capability-split SDK v3 services
 /// (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`,
-/// `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, and `Mic`) from one shared `SimState` handle with `caps: []` and zero JVM.
+/// `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, and `Files`) from one shared `SimState` handle with `caps: []` and zero JVM.
 ///
-/// Provide all 15 services at once with `provide { marrow.SimHost(sim) } { ... }`.
+/// Provide all 16 services at once with `provide { marrow.SimHost(sim) } { ... }`.
 /// Functions declaring narrow `needs { ... }` (for example `needs { marrow.Core, marrow.Ui }`)
 /// remain statically restricted to only those services.
 pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
@@ -2398,7 +2399,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     InputWrite,
     MenuWrite,
     Audio,
-    Mic
+    Mic,
+    Files
 {
     // --- 0: Core ---
     fn tick() -> u64 {
@@ -5247,6 +5249,392 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.audio.mic_devices[idx].clone()
         })
     }
+
+    // --- 15: Files ---
+    fn list(dir: str, mut out: [u8]) -> i64 {
+        if !files_is_valid_rel_path(dir, true) {
+            return FILES_ERR_BAD_PATH
+        }
+        let res: Result<Vec<u8>, i64> = std.sync.Shared.with_mutex<SimState, Result<Vec<u8>, i64>>(
+            s,
+            |mut st: SimState| -> Result<Vec<u8>, i64> {
+                sim_files_list_locked(st.files, st.active_mod_slot.to_u32(), dir)
+            },
+        )
+        match res {
+            .Err { error } => error,
+            .Ok { value } => {
+                let total: u64 = value.len()
+                let copy_n: u64 = if total < out.len() { total } else { out.len() }
+                let i: u64 = 0u64
+                while i < copy_n {
+                    out[i] = value[i]
+                    i += 1u64
+                }
+                total.to_i64()
+            },
+        }
+    }
+    fn read(path: str, mut out: [u8]) -> i64 {
+        if !files_is_valid_rel_path(path, false) {
+            return FILES_ERR_BAD_PATH
+        }
+        let out_cap: u64 = out.len()
+        let res: Result<(u64, Vec<u8>), i64> = std.sync.Shared.with_mutex<SimState, Result<(u64, Vec<u8>), i64>>(
+            s,
+            |mut st: SimState| -> Result<(u64, Vec<u8>), i64> {
+                sim_files_read_locked(st.files, st.active_mod_slot.to_u32(), path, out_cap)
+            },
+        )
+        match res {
+            .Err { error } => error,
+            .Ok { value } => {
+                let total: u64 = value.0
+                let chunk: Vec<u8> = value.1
+                let i: u64 = 0u64
+                while i < chunk.len() && i < out.len() {
+                    out[i] = chunk[i]
+                    i += 1u64
+                }
+                total.to_i64()
+            },
+        }
+    }
+}
+
+priv fn sim_files_find(fs: SimFilesState, owner: u32, path: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < fs.entries.len() {
+        if fs.entries[i].owner_slot == owner && fs.entries[i].path == path {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sim_files_ancestor_is_file(fs: SimFilesState, owner: u32, path: str) -> bool {
+    let raw: [u8] = path
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == '/' {
+            let anc: str = path[0u64..i].clone()
+            if sim_files_find(fs, owner, anc) is .Some(idx) {
+                if !fs.entries[idx].is_dir {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sim_files_ensure_dir(mut fs: SimFilesState, owner: u32, dir: str, mtime_ms: u64, update_mtime: bool) -> bool {
+    if sim_files_find(fs, owner, dir) is .Some(idx) {
+        if !fs.entries[idx].is_dir {
+            return false
+        }
+        if update_mtime {
+            fs.entries[idx].mtime_ms = mtime_ms
+        }
+        return true
+    }
+    fs.entries.push(SimFileEntry {
+        owner_slot: owner
+        path: dir.clone()
+        is_dir: true
+        mtime_ms
+        data: Vec.new<u8>()
+    })
+    true
+}
+
+priv fn sim_files_ensure_parents(mut fs: SimFilesState, owner: u32, path: str, mtime_ms: u64) -> bool {
+    if sim_files_ancestor_is_file(fs, owner, path) {
+        return false
+    }
+    if !sim_files_ensure_dir(mut fs, owner, "", mtime_ms, false) {
+        return false
+    }
+    let raw: [u8] = path
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == '/' {
+            let anc: str = path[0u64..i].clone()
+            if !sim_files_ensure_dir(mut fs, owner, anc, mtime_ms, false) {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sim_files_direct_child_name(dir: str, entry_path: str) -> Option<str> {
+    if entry_path.len() == 0u64 {
+        return .None
+    }
+    let start: u64 = if dir.len() == 0u64 {
+        0u64
+    } else {
+        if entry_path.len() <= dir.len() + 1u64 {
+            return .None
+        }
+        if !entry_path.starts_with(dir) || entry_path.byte(dir.len()) != '/' {
+            return .None
+        }
+        dir.len() + 1u64
+    }
+    let i: u64 = start
+    while i < entry_path.len() {
+        if entry_path.byte(i) == '/' {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(entry_path[start..entry_path.len()].clone())
+}
+
+priv fn sim_files_str_cmp(a: str, b: str) -> Ordering {
+    let ar: [u8] = a
+    let br: [u8] = b
+    let m: u64 = if ar.len() < br.len() { ar.len() } else { br.len() }
+    let i: u64 = 0u64
+    while i < m {
+        if ar[i] < br[i] {
+            return .Less
+        }
+        if ar[i] > br[i] {
+            return .Greater
+        }
+        i += 1u64
+    }
+    if ar.len() < br.len() {
+        .Less
+    } else if ar.len() > br.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn sim_files_list_locked(fs: SimFilesState, owner: u32, dir: str) -> Result<Vec<u8>, i64> {
+    if sim_files_ancestor_is_file(fs, owner, dir) {
+        return .Err(FILES_ERR_NOT_DIR)
+    }
+    let .Some(didx) = sim_files_find(fs, owner, dir) else {
+        return .Err(FILES_ERR_NOT_FOUND)
+    }
+    if !fs.entries[didx].is_dir {
+        return .Err(FILES_ERR_NOT_DIR)
+    }
+    let names: Vec<str> = Vec.new<str>()
+    let idxs: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < fs.entries.len() {
+        if fs.entries[i].owner_slot == owner {
+            if sim_files_direct_child_name(dir, fs.entries[i].path) is .Some(name) {
+                if names.len() >= FILES_MAX_LIST_ENTRIES.to_u64() {
+                    return .Err(FILES_ERR_TOO_LARGE)
+                }
+                names.push(move name)
+                idxs.push(i)
+            }
+        }
+        i += 1u64
+    }
+    // Insertion sort over at most 1,024 entries in deterministic UTF-8 byte order.
+    let order: Vec<u64> = Vec.with_capacity<u64>(names.len())
+    let oi: u64 = 0u64
+    while oi < names.len() {
+        order.push(oi)
+        let j: u64 = oi
+        while j > 0u64 && sim_files_str_cmp(names[order[j]], names[order[j - 1u64]]) == .Less {
+            let tmp: u64 = order[j - 1u64]
+            order[j - 1u64] = order[j]
+            order[j] = tmp
+            j -= 1u64
+        }
+        oi += 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < order.len() {
+        let slot: u64 = order[k]
+        let ei: u64 = idxs[slot]
+        if fs.entries[ei].is_dir {
+            b.push_byte('d')
+            b.push_byte('\t')
+            b.push_u64(0u64)
+        } else {
+            b.push_byte('f')
+            b.push_byte('\t')
+            b.push_u64(fs.entries[ei].data.len())
+        }
+        b.push_byte('\t')
+        b.push_u64(fs.entries[ei].mtime_ms)
+        b.push_byte('\t')
+        b.push_str(names[slot])
+        b.push_byte('\n')
+        k += 1u64
+    }
+    .Ok(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn sim_files_read_locked(fs: SimFilesState, owner: u32, path: str, out_cap: u64) -> Result<(u64, Vec<u8>), i64> {
+    if sim_files_ancestor_is_file(fs, owner, path) {
+        return .Err(FILES_ERR_NOT_DIR)
+    }
+    let .Some(idx) = sim_files_find(fs, owner, path) else {
+        return .Err(FILES_ERR_NOT_FOUND)
+    }
+    if fs.entries[idx].is_dir {
+        return .Err(FILES_ERR_NOT_FILE)
+    }
+    let total: u64 = fs.entries[idx].data.len()
+    if total > FILES_MAX_FILE_BYTES {
+        return .Err(FILES_ERR_TOO_LARGE)
+    }
+    let copy_n: u64 = if total < out_cap { total } else { out_cap }
+    let chunk: Vec<u8> = Vec.with_capacity<u8>(copy_n)
+    let i: u64 = 0u64
+    while i < copy_n {
+        chunk.push(fs.entries[idx].data[i])
+        i += 1u64
+    }
+    .Ok((total, move chunk))
+}
+
+/// Inserts or replaces a simulated regular file at `path` in the active mod slot's
+/// `SimHost` `Files` folder, creating missing parent directories automatically.
+///
+/// Validates `path` with `files_is_valid_rel_path(path, false)` and returns `false`
+/// when `path` is invalid, already names a directory, or crosses a regular file.
+/// Payloads larger than `FILES_MAX_FILE_BYTES` may be staged so tests can verify
+/// that `Files.read` returns `FILES_ERR_TOO_LARGE`.
+pub fn sim_put_file(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    path: str,
+    data: [u8],
+    mtime_ms: u64,
+) -> bool {
+    if !files_is_valid_rel_path(path, false) {
+        return false
+    }
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let owner: u32 = st.active_mod_slot.to_u32()
+        if sim_files_find(st.files, owner, path) is .Some(existing) {
+            if st.files.entries[existing].is_dir {
+                return false
+            }
+            let buf: Vec<u8> = Vec.with_capacity<u8>(data.len())
+            let i: u64 = 0u64
+            while i < data.len() {
+                buf.push(data[i])
+                i += 1u64
+            }
+            st.files.entries[existing].data = move buf
+            st.files.entries[existing].mtime_ms = mtime_ms
+            return true
+        }
+        if !sim_files_ensure_parents(mut st.files, owner, path, mtime_ms) {
+            return false
+        }
+        let buf: Vec<u8> = Vec.with_capacity<u8>(data.len())
+        let i: u64 = 0u64
+        while i < data.len() {
+            buf.push(data[i])
+            i += 1u64
+        }
+        st.files.entries.push(SimFileEntry {
+            owner_slot: owner
+            path: path.clone()
+            is_dir: false
+            mtime_ms
+            data: move buf
+        })
+        true
+    })
+}
+
+/// Creates a simulated directory at `dir` (`""` creates the empty mod root folder)
+/// in the active mod slot's `SimHost` `Files` folder, creating missing parents.
+/// Returns `false` when `dir` is invalid or collides with an existing regular file.
+pub fn sim_mkdir_file(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dir: str,
+    mtime_ms: u64,
+) -> bool {
+    if !files_is_valid_rel_path(dir, true) {
+        return false
+    }
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let owner: u32 = st.active_mod_slot.to_u32()
+        if dir.len() == 0u64 {
+            return sim_files_ensure_dir(mut st.files, owner, "", mtime_ms, true)
+        }
+        if sim_files_find(st.files, owner, dir) is .Some(existing) {
+            if !st.files.entries[existing].is_dir {
+                return false
+            }
+            st.files.entries[existing].mtime_ms = mtime_ms
+            return true
+        }
+        if !sim_files_ensure_parents(mut st.files, owner, dir, mtime_ms) {
+            return false
+        }
+        sim_files_ensure_dir(mut st.files, owner, dir, mtime_ms, true)
+    })
+}
+
+/// Removes a simulated file or directory (and any descendants) at `path` from the
+/// active mod slot's `SimHost` `Files` folder. Returns `true` if any entry was removed.
+pub fn sim_remove_file(s: std.sync.Shared<std.sync.Mutex<SimState>>, path: str) -> bool {
+    if !files_is_valid_rel_path(path, true) {
+        return false
+    }
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let owner: u32 = st.active_mod_slot.to_u32()
+        let kept: Vec<SimFileEntry> = Vec.with_capacity<SimFileEntry>(st.files.entries.len())
+        let removed: bool = false
+        let old: Vec<SimFileEntry> = std.mem.replace<Vec<SimFileEntry>>(mut st.files.entries, Vec.new<SimFileEntry>())
+        let i: u64 = 0u64
+        while i < old.len() {
+            let matches: bool = if old[i].owner_slot != owner {
+                false
+            } else if path.len() == 0u64 {
+                true
+            } else if old[i].path == path {
+                true
+            } else {
+                old[i].path.len() > path.len()
+                    && old[i].path.starts_with(path)
+                    && old[i].path.byte(path.len()) == '/'
+            }
+            if matches {
+                removed = true
+            } else {
+                kept.push(SimFileEntry {
+                    owner_slot: old[i].owner_slot
+                    path: old[i].path.clone()
+                    is_dir: old[i].is_dir
+                    mtime_ms: old[i].mtime_ms
+                    data: old[i].data.clone()
+                })
+            }
+            i += 1u64
+        }
+        st.files.entries = move kept
+        removed
+    })
+}
+
+/// Removes all simulated `marrow.Files` entries across every mod slot in `SimHost`.
+pub fn sim_clear_files(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.files.entries.clear()
+    })
 }
 
 priv fn sim_audio_find_stream(a: SimAudioState, id: u32) -> Option<u64> {

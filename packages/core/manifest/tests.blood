@@ -78,7 +78,8 @@ test "capability bits and helpers" {
     assert CAP_SAVE == 0x0000_1000u64
     assert CAP_AUDIO == 0x0000_2000u64
     assert CAP_MIC == 0x0000_4000u64
-    assert CAP_ENGINE_MASK == 0x0000_7FFFu64
+    assert CAP_FILES == 0x0000_8000u64
+    assert CAP_ENGINE_MASK == 0x0000_FFFFu64
     assert CAP_FS == 0x0001_0000u64
     assert CAP_NET_RAW == 0x0002_0000u64
     assert CAP_PROCESS == 0x0004_0000u64
@@ -106,6 +107,8 @@ test "capability bits and helpers" {
     assert cap_from_name(".Audio") == .Some(CAP_AUDIO)
     assert cap_from_name("Mic") == .Some(CAP_MIC)
     assert cap_from_name(".Mic") == .Some(CAP_MIC)
+    assert cap_from_name("Files") == .Some(CAP_FILES)
+    assert cap_from_name(".Files") == .Some(CAP_FILES)
     assert cap_from_name("Fs") == .Some(CAP_FS)
     assert cap_from_name(".NetRaw") == .Some(CAP_NET_RAW)
     assert cap_from_name("Process") == .Some(CAP_PROCESS)
@@ -120,7 +123,7 @@ test "capability bits and helpers" {
     assert cap_name(12u32) == "Save"
     assert cap_name(13u32) == "Audio"
     assert cap_name(14u32) == "Mic"
-    assert cap_name(15u32) == ""
+    assert cap_name(15u32) == "Files"
     assert cap_name(16u32) == "Fs"
     assert cap_name(17u32) == "NetRaw"
     assert cap_name(18u32) == "Process"
@@ -131,6 +134,7 @@ test "capability bits and helpers" {
     assert format_caps(CAP_NET | CAP_RENDER | CAP_FS) == "[.Render, .Net, .Fs]"
     assert format_caps(CAP_INPUT | CAP_INPUT_WRITE) == "[.Input, .InputWrite]"
     assert format_caps(CAP_HUD | CAP_SAVE) == "[.Hud, .Save]"
+    assert format_caps(CAP_HUD | CAP_FILES) == "[.Hud, .Files]"
     assert audit_upgrade_caps(CAP_INPUT, CAP_INPUT | CAP_INPUT_WRITE) == CAP_INPUT_WRITE
 
     assert !has_host_caps(0u64)
@@ -1371,7 +1375,8 @@ test "semver overflow integer suffixes and lockfile_v2 digest tamper checks" {
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x1000u64 }] }") == .None
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x2000u64 }] }") == .None
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x4000u64 }] }") == .None
-    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x8000u64 }] }") == .Some(ManifestError.UnknownCap { line: 1u32 })
+    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x8000u64 }] }") == .None
+    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x80000u64 }] }") == .Some(ManifestError.UnknownCap { line: 1u32 })
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", hooks_mask: 0x0000_1F00_0000_0000u64 }] }") == .None
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", hooks_mask: 0x0000_2000_0000_0000u64 }] }") == .Some(ManifestError.Syntax { line: 1u32 })
 
@@ -2037,6 +2042,8 @@ test "hook bits and terrain aliases match wire abi_schema parity" {
     assert CAP_AUDIO == (1u64 << 13u32)
     assert CAP_MIC == wire.ABI_CAP_MIC
     assert CAP_MIC == (1u64 << 14u32)
+    assert CAP_FILES == wire.ABI_CAP_FILES
+    assert CAP_FILES == (1u64 << 15u32)
     assert CAP_ENGINE_MASK == wire.ABI_CAP_ENGINE_MASK
     assert CAP_FS == wire.ABI_CAP_FS
     assert CAP_NET_RAW == wire.ABI_CAP_NET_RAW

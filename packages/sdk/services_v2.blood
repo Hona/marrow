@@ -19,7 +19,7 @@ namespace marrow
 // remain intact during Wave 2A so existing mods, examples, and runtime layers
 // continue compiling cleanly until Wave 2B migrates them.
 
-/// Total number of capability-split SDK services (`abi_vtable.SVC_COUNT`, `15`).
+/// Total number of capability-split SDK services (`abi_vtable.SVC_COUNT`, `16`).
 pub const SDK_V2_SERVICE_COUNT: u32 = abi_vtable.SVC_COUNT
 
 /// Sentinel `player_id` selecting the local client player in `WorldRead.player_pos`,
@@ -387,7 +387,7 @@ pub fn combat_event_info_empty() -> CombatEventInfo {
 }
 
 // ---------------------------------------------------------------------------
-// 15 capability-split shareable services (abi_vtable.SVC_* 0..14)
+// 16 capability-split shareable services (abi_vtable.SVC_* 0..15)
 // ---------------------------------------------------------------------------
 
 /// Maximum UTF-8 byte length accepted by `Core.set_clipboard` (`16384` bytes).
@@ -2048,4 +2048,151 @@ pub shareable service Mic {
     /// Returns the capture device name at `index`, or `""` when `index` is past the end
     /// (always `""` in headless mode).
     fn mic_device(index: u32) -> str
+}
+
+/// Maximum byte length of a single regular file readable via `Files.read` (1 MiB).
+pub const FILES_MAX_FILE_BYTES: u64 = 1_048_576u64
+/// Maximum number of direct regular-file and directory entries returned by `Files.list`.
+pub const FILES_MAX_LIST_ENTRIES: u32 = 1_024u32
+/// Maximum UTF-8 byte length of a relative `dir` or `path` argument passed to `marrow.Files`.
+pub const FILES_MAX_PATH_BYTES: u64 = 1_024u64
+/// Byte length of the `OP_FILES_LIST` / `OP_FILES_READ` vtable response header (`i64` + `u64` + `u32`).
+pub const FILES_WIRE_RESP_HDR_BYTES: u64 = 20u64
+/// Maximum payload bytes transferred in one `OP_FILES_LIST` / `OP_FILES_READ` vtable chunk (fits 64 KiB with header).
+pub const FILES_WIRE_MAX_CHUNK_BYTES: u64 = 65_536u64 - FILES_WIRE_RESP_HDR_BYTES
+
+/// `marrow.Files` error: target folder or file does not exist (or `game_dir` is unset).
+pub const FILES_ERR_NOT_FOUND: i64 = -1i64
+/// `marrow.Files` error: invalid relative path or invalid mod identifier.
+pub const FILES_ERR_BAD_PATH: i64 = -2i64
+/// `marrow.Files` error: file exceeds `FILES_MAX_FILE_BYTES` or directory exceeds `FILES_MAX_LIST_ENTRIES`.
+pub const FILES_ERR_TOO_LARGE: i64 = -3i64
+/// `marrow.Files` error: a symlink, junction, or reparse point was encountered on the path.
+pub const FILES_ERR_SYMLINK: i64 = -4i64
+/// `marrow.Files` error: OS I/O error, transport failure, or concurrent modification during a read.
+pub const FILES_ERR_IO: i64 = -5i64
+/// `marrow.Files` error: `Files.list` target or an intermediate path component is not a directory.
+pub const FILES_ERR_NOT_DIR: i64 = -6i64
+/// `marrow.Files` error: `Files.read` target is not a regular file (for example a directory or device).
+pub const FILES_ERR_NOT_FILE: i64 = -7i64
+
+@budget(max_heap_allocs: 0)
+priv fn files_eq_ascii_ci(seg: [u8], stem_len: u64, lit: str) -> bool {
+    let lr: [u8] = lit
+    if stem_len != lr.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < stem_len {
+        let c: u8 = seg[i]
+        let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != lr[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn files_is_reserved_segment(seg: [u8]) -> bool {
+    if prim.is_windows_reserved_name(seg) {
+        return true
+    }
+    let n: u64 = seg.len()
+    let stem_end: u64 = 0u64
+    while stem_end < n && seg[stem_end] != '.' {
+        stem_end += 1u64
+    }
+    while stem_end > 0u64 && seg[stem_end - 1u64] == ' ' {
+        stem_end -= 1u64
+    }
+    files_eq_ascii_ci(seg, stem_end, "conin$") || files_eq_ascii_ci(seg, stem_end, "conout$")
+}
+
+/// Returns `true` when `mod_id` is safe to map to `<gameDir>/config/<mod_id>/`.
+///
+/// Requires `1..=64` ASCII bytes in `[a-z0-9_-]` with no leading `-`, rejects the
+/// host-reserved name `"marrow"`, and rejects Windows reserved device names.
+@budget(max_heap_allocs: 0)
+pub fn files_is_valid_mod_id(mod_id: str) -> bool {
+    let raw: [u8] = mod_id
+    let n: u64 = raw.len()
+    if n == 0u64 || n > 64u64 || raw[0u64] == '-' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    if mod_id == "marrow" {
+        return false
+    }
+    !files_is_reserved_segment(raw)
+}
+
+/// Returns `true` when `path` is a safe slash-separated relative path for `marrow.Files`.
+///
+/// Allows `""` only when `allow_empty` is `true` (used by `Files.list` for the mod root).
+/// Rejects paths over `FILES_MAX_PATH_BYTES`, invalid UTF-8, leading or trailing `/`,
+/// empty segments (`//`), `.` and `..`, `\`, `:` (drive letters and NTFS streams),
+/// NUL and ASCII control bytes (`< 0x20` or `0x7F`), trailing dots or spaces on any
+/// segment, and Windows reserved device names (`con`, `prn`, `aux`, `nul`, `com1`-`com9`,
+/// `lpt1`-`lpt9`, `conin$`, `conout$`, case-insensitive, with or without extension).
+@budget(max_heap_allocs: 0)
+pub fn files_is_valid_rel_path(path: str, allow_empty: bool) -> bool {
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return allow_empty
+    }
+    if n > FILES_MAX_PATH_BYTES || raw[0u64] == '/' || raw[n - 1u64] == '/' {
+        return false
+    }
+    if !prim.is_safe_rel_path(raw) {
+        return false
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '/' {
+            if files_is_reserved_segment(raw[start..i]) {
+                return false
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    !files_is_reserved_segment(raw[start..n])
+}
+
+/// Service `15` (`abi_vtable.SVC_FILES`, client-only, `.Files`): stateless read-only access
+/// to player-edited files under `<gameDir>/config/<mod_id>/`.
+///
+/// Never provided to `.Server` hooks and denied on dedicated servers. Each call opens,
+/// reads, and closes within the call with no persistent handles, watchers, threads, or
+/// writes, and never creates `<gameDir>/config/<mod_id>/` automatically. Symlinks,
+/// junctions, and reparse points are never followed.
+pub shareable service Files {
+    /// Lists direct regular files and directories in `dir` (`""` is `<gameDir>/config/<mod_id>/`),
+    /// sorted deterministically by UTF-8 byte order of `name`. Writes one line per entry as
+    /// `<kind>\t<size>\t<mtime_ms>\t<name>\n` where `kind` is `f` or `d` (symlinks, junctions,
+    /// and special files are skipped and never exposed as `f` or `d`). Copies up to `out.len()`
+    /// bytes and returns the total UTF-8 byte length (even when `out` is smaller or empty),
+    /// `FILES_ERR_NOT_FOUND` (`-1`) if missing, `FILES_ERR_TOO_LARGE` (`-3`) if there are more
+    /// than `FILES_MAX_LIST_ENTRIES` (`1,024`) entries, or another negative `FILES_ERR_*` code.
+    fn list(dir: str, mut out: [u8]) -> i64
+    /// Reads a regular file at relative `path` under `<gameDir>/config/<mod_id>/`. Copies up to
+    /// `out.len()` bytes and returns the total file byte length (even when `out` is smaller or
+    /// empty), `FILES_ERR_NOT_FOUND` (`-1`) if missing, `FILES_ERR_TOO_LARGE` (`-3`) if the file
+    /// exceeds `FILES_MAX_FILE_BYTES` (`1 MiB`), or another negative `FILES_ERR_*` code.
+    fn read(path: str, mut out: [u8]) -> i64
 }

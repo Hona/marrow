@@ -8,6 +8,7 @@ Package {
             c_sources: [
                 "c/dynload.c",
                 "c/mmap_file.c",
+                "c/files_ro.c",
                 "c/ipc_win_posix.c",
                 "c/worker_pool.c",
             ]

@@ -7337,6 +7337,11 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         let b_init_bx57: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_init)
         let b_init_sl57: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_init_bx57)
         rt_clear_bridge_gpu_v2_queues(mut b_init_sl57[0u64])
+        b_init_sl57[0u64].host_flags = core_sl56[0u64].host_flags
+        b_init_sl57[0u64].has_game_dir = core_sl56[0u64].game_dir.len() > 0u64
+        if b_init_sl57[0u64].game_dir != core_sl56[0u64].game_dir {
+            b_init_sl57[0u64].game_dir = core_sl56[0u64].game_dir.clone()
+        }
         rt_box_put<HostBridge>(bh_init, move b_init_bx57)
     }
 
@@ -9582,6 +9587,9 @@ priv fn apply_config_inner(
     }
     if is_game_dir_key {
         b_sl87[0u64].has_game_dir = core.game_dir.len() > 0u64
+        if b_sl87[0u64].game_dir != core.game_dir {
+            b_sl87[0u64].game_dir = core.game_dir.clone()
+        }
     }
     if is_world_dir_key {
         if core.world_borrowed_to_bridge && b_sl87[0u64].world_borrowed {

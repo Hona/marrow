@@ -30,8 +30,8 @@ static pthread_mutex_t g_mrt_lock = PTHREAD_MUTEX_INITIALIZER;
 #define MRT_SLOT_COUNT 8u
 #define MRT_SCRATCH_CAP 65536u
 #define MRT_MOD_SLOTS 256u
-#define MRT_VTABLE_WORDS 23u /* 23 * 8 = 184 bytes */
-#define MRT_SVC_COUNT 15u
+#define MRT_VTABLE_WORDS 24u // 24 * 8 = 192 bytes
+#define MRT_SVC_COUNT 16u
 #define MRT_SVC_ERR_DENIED (-1)
 #define MRT_SLOT_FLAG_ACTIVE 1u
 #define MRT_SLOT_FLAG_QUARANTINED 2u
@@ -367,6 +367,7 @@ MRT_DEFINE_SVC_TRAMP(11)
 MRT_DEFINE_SVC_TRAMP(12)
 MRT_DEFINE_SVC_TRAMP(13)
 MRT_DEFINE_SVC_TRAMP(14)
+MRT_DEFINE_SVC_TRAMP(15)
 #undef MRT_DEFINE_SVC_TRAMP
 
 typedef int32_t (*mrt_svc_call_fn)(
@@ -389,6 +390,7 @@ static const mrt_svc_call_fn g_mrt_svc_tramps[MRT_SVC_COUNT] = {
     mrt_svc_tramp_12,
     mrt_svc_tramp_13,
     mrt_svc_tramp_14,
+    mrt_svc_tramp_15,
 };
 
 uint64_t mrt_svc_trampoline_addr(uint32_t svc_id) {

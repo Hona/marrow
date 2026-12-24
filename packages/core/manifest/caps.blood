@@ -30,6 +30,8 @@ pub const CAP_SAVE: u64 = 1u64 << 12u32
 pub const CAP_AUDIO: u64 = 1u64 << 13u32
 /// Engine capability: capture 48 kHz mono 16-bit PCM audio from the microphone (client-only).
 pub const CAP_MIC: u64 = 1u64 << 14u32
+/// Engine capability: read player-edited files under `config/<mod_id>/` (client-only).
+pub const CAP_FILES: u64 = 1u64 << 15u32
 
 /// Host capability (privileged): direct filesystem access outside `.clot` and config.
 pub const CAP_FS: u64 = 1u64 << 16u32
@@ -38,8 +40,8 @@ pub const CAP_NET_RAW: u64 = 1u64 << 17u32
 /// Host capability (privileged): spawn external OS processes.
 pub const CAP_PROCESS: u64 = 1u64 << 18u32
 
-/// Bitmask covering all engine capabilities (bits `0..14`).
-pub const CAP_ENGINE_MASK: u64 = 0x0000_7FFFu64
+/// Bitmask covering all engine capabilities (bits `0..15`).
+pub const CAP_ENGINE_MASK: u64 = 0x0000_FFFFu64
 /// Bitmask covering all privileged host capabilities (bits `16..18`).
 pub const CAP_HOST_MASK: u64 = 0x0007_0000u64
 /// Bitmask covering all assigned capability bits (engine and host).
@@ -175,6 +177,8 @@ pub fn cap_from_name(name: str) -> Option<u64> {
         .Some(CAP_AUDIO)
     } else if bytes_eq(key, "Mic") {
         .Some(CAP_MIC)
+    } else if bytes_eq(key, "Files") {
+        .Some(CAP_FILES)
     } else if bytes_eq(key, "Fs") {
         .Some(CAP_FS)
     } else if bytes_eq(key, "NetRaw") {
@@ -204,6 +208,7 @@ pub fn cap_name(bit: u32) -> str {
         12u32 => "Save",
         13u32 => "Audio",
         14u32 => "Mic",
+        15u32 => "Files",
         16u32 => "Fs",
         17u32 => "NetRaw",
         18u32 => "Process",
@@ -678,6 +683,8 @@ pub const SVC_BIT_MENU_WRITE: u64 = 1u64 << 12u32
 pub const SVC_BIT_AUDIO: u64 = 1u64 << 13u32
 /// Service group bitmask for `marrow.Mic` (matches `abi_vtable.SVC_BIT_MIC`).
 pub const SVC_BIT_MIC: u64 = 1u64 << 14u32
+/// Service group bitmask for `marrow.Files` (matches `abi_vtable.SVC_BIT_FILES`).
+pub const SVC_BIT_FILES: u64 = 1u64 << 15u32
 
 /// Services available on both client and server (matches `wire.SdkSide.Common`).
 pub const SVC_MASK_COMMON: u64 = SVC_BIT_CORE
@@ -688,7 +695,7 @@ pub const SVC_MASK_COMMON: u64 = SVC_BIT_CORE
     | SVC_BIT_DATA
 
 /// Client-only services (matches `wire.SdkSide.Client`). Never provided to `.Server` hooks.
-pub const SVC_MASK_CLIENT_ONLY: u64 = SVC_BIT_INPUT | SVC_BIT_UI | SVC_BIT_GPU | SVC_BIT_INPUT_WRITE | SVC_BIT_MENU_WRITE | SVC_BIT_AUDIO | SVC_BIT_MIC
+pub const SVC_MASK_CLIENT_ONLY: u64 = SVC_BIT_INPUT | SVC_BIT_UI | SVC_BIT_GPU | SVC_BIT_INPUT_WRITE | SVC_BIT_MENU_WRITE | SVC_BIT_AUDIO | SVC_BIT_MIC | SVC_BIT_FILES
 
 /// Server-only services (matches `wire.SdkSide.Server`). Never provided to `.Client` hooks.
 pub const SVC_MASK_SERVER_ONLY: u64 = SVC_BIT_ADMIN | SVC_BIT_WORLD_WRITE
@@ -724,7 +731,7 @@ pub const HOOK_SERVER_MASK: u64 = HOOK_VALID_MASK & (~(HOOK_SHARED_MASK | HOOK_C
 
 /// Returns the SDK service bitmask allowed inside `hook_bit` according to its canonical side.
 ///
-/// `.Server` hooks cannot receive `Input`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Ui`, or `Gpu`; `.Client` hooks cannot receive
+/// `.Server` hooks cannot receive `Input`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, `Ui`, or `Gpu`; `.Client` hooks cannot receive
 /// `Admin` or `WorldWrite`; `.Shared` lifecycle hooks keep all declared services.
 pub fn hook_allowed_svc_mask(hook_bit: u64) -> u64 {
     if (hook_bit & HOOK_SERVER_MASK) != 0u64 && (hook_bit & (HOOK_CLIENT_MASK | HOOK_SHARED_MASK)) == 0u64 {
@@ -792,6 +799,9 @@ pub fn caps_to_svc_mask(caps_mask: u64) -> u64 {
     if (eng & CAP_MIC) != 0u64 {
         out = out | SVC_BIT_MIC
     }
+    if (eng & CAP_FILES) != 0u64 {
+        out = out | SVC_BIT_FILES
+    }
     out
 }
 
@@ -802,7 +812,7 @@ pub fn caps_to_svc_mask(caps_mask: u64) -> u64 {
 /// `["marrow.Core", "marrow.Ui"]` and never `"marrow.WorldWrite"` or `"marrow.Admin"`.
 pub fn cap_service_names(caps_mask: u64) -> Vec<str> {
     let svc: u64 = caps_to_svc_mask(caps_mask)
-    let out: Vec<str> = Vec.with_capacity<str>(15u64)
+    let out: Vec<str> = Vec.with_capacity<str>(16u64)
     if (svc & SVC_BIT_CORE) != 0u64 {
         out.push("marrow.Core")
     }
@@ -848,11 +858,14 @@ pub fn cap_service_names(caps_mask: u64) -> Vec<str> {
     if (svc & SVC_BIT_MIC) != 0u64 {
         out.push("marrow.Mic")
     }
+    if (svc & SVC_BIT_FILES) != 0u64 {
+        out.push("marrow.Files")
+    }
     out
 }
 
 /// Maps a canonical SDK v3 `marrow.*` service name to its `SVC_BIT_*` constant,
-/// or `.None` if `name` is not one of the 15 SDK v3 services.
+/// or `.None` if `name` is not one of the 16 SDK v3 services.
 pub fn svc_bit_from_name(name: str) -> Option<u64> {
     let key: [u8] = name
     if bytes_eq(key, "marrow.Core") {
@@ -885,6 +898,8 @@ pub fn svc_bit_from_name(name: str) -> Option<u64> {
         .Some(SVC_BIT_AUDIO)
     } else if bytes_eq(key, "marrow.Mic") {
         .Some(SVC_BIT_MIC)
+    } else if bytes_eq(key, "marrow.Files") {
+        .Some(SVC_BIT_FILES)
     } else {
         .None
     }
@@ -923,6 +938,8 @@ pub fn svc_required_caps_hint(svc_bit: u64) -> str {
         ".Audio"
     } else if svc_bit == SVC_BIT_MIC {
         ".Mic"
+    } else if svc_bit == SVC_BIT_FILES {
+        ".Files"
     } else {
         ""
     }

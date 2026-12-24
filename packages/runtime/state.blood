@@ -99,6 +99,7 @@ pub const RT_SVC_CLIENT_ONLY_MASK: u64 = abi_vtable.SVC_BIT_INPUT
     | abi_vtable.SVC_BIT_MENU_WRITE
     | abi_vtable.SVC_BIT_AUDIO
     | abi_vtable.SVC_BIT_MIC
+    | abi_vtable.SVC_BIT_FILES
 
 /// Bitmask of server-only `abi_vtable.SVC_BIT_*` services excluded on remote client-only sessions.
 pub const RT_SVC_SERVER_ONLY_MASK: u64 = abi_vtable.SVC_BIT_ADMIN | abi_vtable.SVC_BIT_WORLD_WRITE
@@ -106,7 +107,7 @@ pub const RT_SVC_SERVER_ONLY_MASK: u64 = abi_vtable.SVC_BIT_ADMIN | abi_vtable.S
 /// `abi_vtable.SVC_BIT_*` mask advertised by a dedicated server host (`0x079D`).
 pub const RT_SVC_DEDICATED_SERVER_MASK: u64 = abi_vtable.SVC_ALL_MASK & (~RT_SVC_CLIENT_ONLY_MASK)
 
-/// `abi_vtable.SVC_BIT_*` mask advertised by a remote client-only host (`0x7EEF`).
+/// `abi_vtable.SVC_BIT_*` mask advertised by a remote client-only host (`0xFEEF`).
 pub const RT_SVC_CLIENT_REMOTE_MASK: u64 = abi_vtable.SVC_ALL_MASK & (~RT_SVC_SERVER_ONLY_MASK)
 
 /// Returns the default `abi_vtable.SVC_BIT_*` host capability mask for `host_flags`.
@@ -330,7 +331,7 @@ pub shareable extern service RtC {
     fn mrt_free(addr: u64) = "mrt_free"
     /// Copies `len` bytes from raw address `src_addr` to `dst_addr` (null-checked).
     fn mrt_mem_copy_raw(dst_addr: u64, src_addr: u64, len: u64) = "mrt_mem_copy_raw"
-    /// Returns the 8-byte-aligned off-heap base address of the 184-byte vtable for `slot` (`0..255`).
+    /// Returns the 8-byte-aligned off-heap base address of the 192-byte vtable for `slot` (`0..255`).
     fn mrt_vtable_addr(slot: u32) -> u64 = "mrt_vtable_addr"
     /// Updates the lock-free capability bitmask and active/quarantine flags for `slot` (`0..255`).
     fn mrt_slot_caps_set(slot: u32, caps: u64, flags: u32) = "mrt_slot_caps_set"
@@ -556,6 +557,8 @@ pub struct HostBridge {
     pub is_headless_sim: bool
     /// `true` when the host configured a non-empty `game_dir` (so live `Save.save_blob` requires an active `world_dir`).
     pub has_game_dir: bool
+    /// Host-owned `game_dir` mirrored from `RuntimeCore.game_dir` (never writable via `Save.cfg_set`).
+    pub game_dir: str
     /// Resolved v2 dual-domain or legacy v1 ring routing addresses for the active frame.
     pub ring_routes: RingRoutes
     /// Raw off-heap address of the v2 structured diagnostics `DualSpscRing` (`0` when absent).
@@ -1128,6 +1131,7 @@ pub fn HostBridge.new() -> HostBridge {
         frame_addr: 0u64,
         is_headless_sim: true,
         has_game_dir: false,
+        game_dir: "",
         ring_routes: ring_routes_empty(),
         diag_ring_addr: 0u64,
         local_player_entity_id: 0u64,

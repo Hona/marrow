@@ -184,7 +184,7 @@ test "bmod_loader_header_validation_vtable_nulling_and_quarantine" {
             && e7 == abi_vtable.VtableErr.CapsDenied
 
         // Build 168 B vtable and verify ungranted fn_*_call pointers are strictly nulled.
-        let tramps: [u64; 15] = [0u64; 15]
+        let tramps: [u64; 16] = [0u64; 16]
         let si: u32 = 0u32
         while si < abi_vtable.SVC_COUNT {
             tramps[si.to_u64()] = RtC.mrt_svc_trampoline_addr(si)
@@ -223,10 +223,13 @@ test "bmod_loader_header_validation_vtable_nulling_and_quarantine" {
         assert vt.fn_data_call == 0u64
         assert vt.fn_input_write_call == 0u64
         assert vt.fn_menu_write_call == 0u64
+        assert vt.fn_audio_call == 0u64
+        assert vt.fn_mic_call == 0u64
+        assert vt.fn_files_call == 0u64
         assert vt.fn_log_call == 0x9999u64
 
         // Null trampoline for a granted service fails closed.
-        let bad_tramps: [u64; 15] = tramps
+        let bad_tramps: [u64; 16] = tramps
         bad_tramps[abi_vtable.SVC_UI.to_u64()] = 0u64
         assert build_slot_vtable(3u32, granted, 0u64, abi_vtable.SVC_ALL_MASK, wire.MC_26_1_2, bad_tramps, 0u64, 0u64).is_none()
 
@@ -661,7 +664,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 207u32
+        assert total_ops == 209u32
 
         // Contiguous Audio opcodes through OP_AUDIO_STREAM_SPREAD (0x0D06) and bounds check at 0x0D07.
         let au_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_AUDIO)
@@ -3075,7 +3078,7 @@ priv struct MockReloadState {
 }
 
 priv fn mock_reload_view(slot: u32) -> str needs { sys.SysC, RtC } {
-    let vt: [u8; 184] = [0u8; 184]
+    let vt: [u8; 192] = [0u8; 192]
     sys.SysC.msys_mem_copy(RtC.mrt_vtable_addr(slot), mut vt)
     let none: [u8; 0] = []
     let out: [u8; 8] = [0u8; 8]
@@ -6021,8 +6024,8 @@ priv fn lt_zero_alloc_chunk_force(
 
 test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
     provide { sys.SysC, RtC } {
-        assert abi_vtable.VTABLE_BYTES == 184u64
-        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 184u64
+        assert abi_vtable.VTABLE_BYTES == 192u64
+        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 192u64
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
         assert marrow.OP_WW_CHUNK_FORCE == 0x0814u32
         assert marrow.CHUNK_FORCE_REQ_WIRE_BYTES == 16u64
@@ -6374,8 +6377,8 @@ priv fn lt_make_len_prefixed(body: [u8]) -> Vec<u8> {
 
 test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
     provide { sys.SysC, RtC } {
-        assert abi_vtable.VTABLE_BYTES == 184u64
-        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 184u64
+        assert abi_vtable.VTABLE_BYTES == 192u64
+        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 192u64
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
 
         ensure_slots()
@@ -6673,8 +6676,8 @@ priv fn lt_zero_alloc_drops_and_ci_dispatch(
 
 test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
     provide { sys.SysC, RtC } {
-        assert abi_vtable.VTABLE_BYTES == 184u64
-        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 184u64
+        assert abi_vtable.VTABLE_BYTES == 192u64
+        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 192u64
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
         assert wire.OUT_SUPPRESS_VANILLA_DROPS == (1u32 << 12u32)
         assert wire.CMD_COMPONENT_INTERN == 34u16
@@ -11535,9 +11538,9 @@ test "cap_save_grants_save_only_and_denies_world_write" {
 
         // Vtable for a .Save-only mod exposes fn_save_call and nulls fn_world_write_call and fn_menu_write_call
         // (CAP_SAVE is bit 12, which must not alias SVC_BIT_MENU_WRITE at bit 12).
-        let tramps: [u64; 15] = [
+        let tramps: [u64; 16] = [
             0x100u64, 0x101u64, 0x102u64, 0x103u64, 0x104u64, 0x105u64, 0x106u64,
-            0x107u64, 0x108u64, 0x109u64, 0x10Au64, 0x10Bu64, 0x10Cu64, 0x10Du64, 0x10Eu64,
+            0x107u64, 0x108u64, 0x109u64, 0x10Au64, 0x10Bu64, 0x10Cu64, 0x10Du64, 0x10Eu64, 0x10Fu64,
         ]
         let .Some((vt_save, _enc_save)) = build_slot_vtable(
             s_save, caps_save, 0u64, abi_vtable.SVC_ALL_MASK, wire.MC_26_4_1, tramps, 0x200u64, 0x201u64,

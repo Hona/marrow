@@ -28,7 +28,7 @@ export const LOOK_BY_ID = Object.fromEntries(
 ) as Record<string, CompareLook>;
 
 // Counts verified against cli/main.blood (registered_cli_subcommands), cli/cmd_new_check.blood (package_tier),
-// packages/core/wire/lib.blood (HOOK_ACTIVE_COUNT), packages/sdk (15-service SDK v3 opcodes),
+// packages/core/wire/lib.blood (HOOK_ACTIVE_COUNT), packages/sdk (16-service SDK v3 opcodes),
 // host/src/build-core.ps1 (host-core suites), CrossLangWireTest.java (wire checks),
 // packages/core/pack/lib.blood (MAX_SECTIONS), and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
 export const SITE_COUNTS = {
@@ -36,7 +36,7 @@ export const SITE_COUNTS = {
   workspacePackages: 66,
   workspaceEdges: 256,
   hooks: 45,
-  sdkV2Opcodes: 207,
+  sdkV2Opcodes: 209,
   hostCoreSuites: 18,
   crossLangWireChecks: 952,
   clotSections: 16,
@@ -88,6 +88,7 @@ export const CAP_DEFS: CapDef[] = [
   { id: "Save", bit: 12, group: "engine", service: "marrow.Save", desc: "Read and write mod config values and per-world save blobs without world mutation." },
   { id: "Audio", bit: 13, group: "engine", service: "marrow.Audio", desc: "Stream 48 kHz mono 16-bit PCM audio playback through OpenAL (client-only)." },
   { id: "Mic", bit: 14, group: "engine", service: "marrow.Mic", desc: "Capture 48 kHz mono 16-bit PCM audio from the microphone (client-only)." },
+  { id: "Files", bit: 15, group: "engine", service: "marrow.Files", desc: "Read player-edited files under config/<mod_id>/ without following symlinks (client-only)." },
   { id: "Fs", bit: 16, group: "host", service: "std.sys.Fs", desc: "Direct filesystem access outside config/marrow.bcfg." },
   { id: "NetRaw", bit: 17, group: "host", service: "std.sys.Net", desc: "Arbitrary TCP/UDP sockets outside the game channel." },
   { id: "Process", bit: 18, group: "host", service: "std.sys.Process", desc: "Spawn external operating-system processes." },

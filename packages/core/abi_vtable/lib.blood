@@ -73,7 +73,7 @@ pub fn encode_per_slot_dispatch_arg(slot_offset: u32, hook_bit: u64) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Service group IDs (0..14) matching the capability-split SDK
+// Service group IDs (0..15) matching the capability-split SDK
 // ---------------------------------------------------------------------------
 
 /// Service group ID 0: core `Host` frame timing, pose, dimension, config, and logging
@@ -129,8 +129,11 @@ pub const SVC_AUDIO: u32 = 13u32
 /// Service group ID 14: client-only 48 kHz mono 16-bit PCM microphone capture.
 pub const SVC_MIC: u32 = 14u32
 
-/// Total number of capability-gated service groups (`SVC_CORE..=SVC_MIC`).
-pub const SVC_COUNT: u32 = 15u32
+/// Service group ID 15: client-only read-only access to `<gameDir>/config/<mod_id>/`.
+pub const SVC_FILES: u32 = 15u32
+
+/// Total number of capability-gated service groups (`SVC_CORE..=SVC_FILES`).
+pub const SVC_COUNT: u32 = 16u32
 
 // ---------------------------------------------------------------------------
 // Service capability bitmask constants (1 << SVC_*)
@@ -181,8 +184,11 @@ pub const SVC_BIT_AUDIO: u64 = 1u64 << 13u32
 /// Capability bit granting access to `SVC_MIC`.
 pub const SVC_BIT_MIC: u64 = 1u64 << 14u32
 
-/// Bitmask covering all 15 service group capability bits (`0x7FFF`).
-pub const SVC_ALL_MASK: u64 = 0x7FFFu64
+/// Capability bit granting access to `SVC_FILES`.
+pub const SVC_BIT_FILES: u64 = 1u64 << 15u32
+
+/// Bitmask covering all 16 service group capability bits (`0xFFFF`).
+pub const SVC_ALL_MASK: u64 = 0xFFFFu64
 
 // ---------------------------------------------------------------------------
 // Service trampoline return codes (i32)
@@ -298,17 +304,17 @@ pub struct BmodHeader {
 }
 
 // ---------------------------------------------------------------------------
-// MarrowServiceVtable layout constants & @repr(C) struct (184 bytes)
+// MarrowServiceVtable layout constants & @repr(C) struct (192 bytes)
 // ---------------------------------------------------------------------------
 
-/// Exact byte size of `MarrowServiceVtable` (`4 * 4 + 3 * 8 + 2 * 4 + 17 * 8 = 184` bytes).
-pub const VTABLE_BYTES: u64 = 184u64
+/// Exact byte size of `MarrowServiceVtable` (`4 * 4 + 3 * 8 + 2 * 4 + 18 * 8 = 192` bytes).
+pub const VTABLE_BYTES: u64 = 192u64
 
 /// Required alignment in bytes of `MarrowServiceVtable` (`8`).
 pub const VTABLE_ALIGN: u64 = 8u64
 
-/// Total number of `u64` function-pointer slots in `MarrowServiceVtable` (`15` services + `log` + `alloc_scratch`).
-pub const VTABLE_FN_SLOT_COUNT: u32 = 17u32
+/// Total number of `u64` function-pointer slots in `MarrowServiceVtable` (`16` services + `log` + `alloc_scratch`).
+pub const VTABLE_FN_SLOT_COUNT: u32 = 18u32
 
 /// Byte offset of `MarrowServiceVtable.magic` (`u32`, `0x00`).
 pub const VTABLE_OFF_MAGIC: u64 = 0u64
@@ -392,7 +398,10 @@ pub const VTABLE_OFF_FN_AUDIO_CALL: u64 = 168u64
 /// Byte offset of `MarrowServiceVtable.fn_mic_call` (`u64`, `0xB0`).
 pub const VTABLE_OFF_FN_MIC_CALL: u64 = 176u64
 
-/// Host-provided `@repr(C)` service dispatch table handed to a dynamic `.bmod` (`184` bytes).
+/// Byte offset of `MarrowServiceVtable.fn_files_call` (`u64`, `0xB8`).
+pub const VTABLE_OFF_FN_FILES_CALL: u64 = 184u64
+
+/// Host-provided `@repr(C)` service dispatch table handed to a dynamic `.bmod` (`192` bytes).
 ///
 /// Each `fn_*_call` slot holds the raw address of an opcode-based typed-buffer trampoline
 /// matching `SVC_TRAMPOLINE_SIG`:
@@ -406,7 +415,7 @@ pub struct MarrowServiceVtable {
     pub magic: u32
     /// Must equal `ABI_VTABLE_VERSION` (`4`).
     pub abi_version: u32
-    /// Must be at least `VTABLE_BYTES` (`184`) and 8-byte aligned.
+    /// Must be at least `VTABLE_BYTES` (`192`) and 8-byte aligned.
     pub struct_size: u32
     /// Zero-based dynamic mod slot assigned by the runtime (`0..255` in `dynload.c`).
     pub mod_slot: u32
@@ -455,6 +464,8 @@ pub struct MarrowServiceVtable {
     pub fn_audio_call: u64
     /// Trampoline pointer for `SVC_MIC` calls (`0` if unavailable or denied).
     pub fn_mic_call: u64
+    /// Trampoline pointer for `SVC_FILES` calls (`0` if unavailable or denied).
+    pub fn_files_call: u64
 }
 
 // ---------------------------------------------------------------------------
@@ -542,6 +553,7 @@ pub fn svc_name(svc_id: u32) -> str {
         12u32 => "menu_write",
         13u32 => "audio",
         14u32 => "mic",
+        15u32 => "files",
         _ => "",
     }
 }
@@ -737,6 +749,7 @@ pub fn vtable_empty() -> MarrowServiceVtable {
         fn_menu_write_call: 0u64
         fn_audio_call: 0u64
         fn_mic_call: 0u64
+        fn_files_call: 0u64
         fn_log_call: 0u64
         fn_alloc_scratch: 0u64
     }
@@ -769,6 +782,7 @@ pub fn vtable_clone(vt: MarrowServiceVtable) -> MarrowServiceVtable {
         fn_menu_write_call: vt.fn_menu_write_call
         fn_audio_call: vt.fn_audio_call
         fn_mic_call: vt.fn_mic_call
+        fn_files_call: vt.fn_files_call
         fn_log_call: vt.fn_log_call
         fn_alloc_scratch: vt.fn_alloc_scratch
     }
@@ -792,6 +806,7 @@ pub fn vtable_slot_fn(vt: MarrowServiceVtable, svc_id: u32) -> u64 {
         12u32 => vt.fn_menu_write_call,
         13u32 => vt.fn_audio_call,
         14u32 => vt.fn_mic_call,
+        15u32 => vt.fn_files_call,
         _ => 0u64,
     }
 }
@@ -866,6 +881,7 @@ pub fn vtable_encode(vt: MarrowServiceVtable, mut out: [u8]) -> bool {
     wire.put_u64_le(mut out, VTABLE_OFF_FN_MENU_WRITE_CALL, vt.fn_menu_write_call)
     wire.put_u64_le(mut out, VTABLE_OFF_FN_AUDIO_CALL, vt.fn_audio_call)
     wire.put_u64_le(mut out, VTABLE_OFF_FN_MIC_CALL, vt.fn_mic_call)
+    wire.put_u64_le(mut out, VTABLE_OFF_FN_FILES_CALL, vt.fn_files_call)
     wire.put_u64_le(mut out, VTABLE_OFF_FN_LOG_CALL, vt.fn_log_call)
     wire.put_u64_le(mut out, VTABLE_OFF_FN_ALLOC_SCRATCH, vt.fn_alloc_scratch)
     true
@@ -902,6 +918,7 @@ pub fn vtable_decode(src: [u8]) -> Option<MarrowServiceVtable> {
         fn_menu_write_call: wire.get_u64_le(src, VTABLE_OFF_FN_MENU_WRITE_CALL)
         fn_audio_call: wire.get_u64_le(src, VTABLE_OFF_FN_AUDIO_CALL)
         fn_mic_call: wire.get_u64_le(src, VTABLE_OFF_FN_MIC_CALL)
+        fn_files_call: wire.get_u64_le(src, VTABLE_OFF_FN_FILES_CALL)
         fn_log_call: wire.get_u64_le(src, VTABLE_OFF_FN_LOG_CALL)
         fn_alloc_scratch: wire.get_u64_le(src, VTABLE_OFF_FN_ALLOC_SCRATCH)
     })
@@ -979,7 +996,7 @@ pub fn bmod_trampoline_doc(mod_ns: str, hooks_mask: u64, caps_required: u64) -> 
     b.push_str("//   ffi: Ffi { symbols: [\"bmod_entry\"] }\n")
     b.push_str("// ABI magic: ")
     push_hex_u32(mut b, ABI_VTABLE_MAGIC)
-    b.push_str("u32 (\"MVT1\"), version: 1u32, header bytes: 88u64, vtable bytes: 184u64.\n\n")
+    b.push_str("u32 (\"MVT1\"), version: 1u32, header bytes: 88u64, vtable bytes: 192u64.\n\n")
 
     b.push_str("priv const BMOD_HOOKS_MASK: u64 = ")
     push_hex_u64(mut b, hooks_mask)

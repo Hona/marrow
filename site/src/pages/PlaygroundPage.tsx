@@ -80,6 +80,7 @@ export function PlaygroundPage() {
       "marrow.MenuWrite": "marrow.BmodMenuWriteLayer",
       "marrow.Audio": "marrow.BmodAudioLayer",
       "marrow.Mic": "marrow.BmodMicLayer",
+      "marrow.Files": "marrow.BmodFilesLayer",
     };
     const granted = new Set<string>(["marrow.Core"]);
     for (const c of parsed.knownCaps) {

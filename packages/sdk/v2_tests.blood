@@ -37,7 +37,7 @@ priv fn world_reader_only() -> u32 needs { Core, WorldRead } {
 
 test "sdk_v2_capability_isolation_and_narrow_provide" {
     assert SDK_V2_SERVICE_COUNT == abi_vtable.SVC_COUNT
-    assert SDK_V2_SERVICE_COUNT == 15u32
+    assert SDK_V2_SERVICE_COUNT == 16u32
 
     let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
     defer sim_close(move s)
@@ -425,7 +425,8 @@ test "a vtable call reaches only granted services and known operations" {
     assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_MENU_WRITE)
     assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_AUDIO)
     assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_MIC)
-    assert !vtable_call_ctx_allows(ctx, 15u32)
+    assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_FILES)
+    assert !vtable_call_ctx_allows(ctx, 16u32)
 
     let null_ctx: VtableCallCtx = VtableCallCtx { vtable_addr: 0u64, host_ctx: 1u64, mod_slot: 0u32, granted_caps: abi_vtable.SVC_ALL_MASK }
     assert vtable_call_ctx_check(null_ctx, abi_vtable.SVC_CORE, OP_CORE_TICK) == abi_vtable.SVC_ERR_BAD_ARG

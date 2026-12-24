@@ -2214,8 +2214,8 @@ public final class HostCoreRuntimeTest {
         // 1. Host service capability masks for dedicated, remote client-only, and integrated hosts.
         checkEq(0x079DL, HostCoreRuntime.computeHostServiceCapsMask(true, false), "dedicated server excludes client-only SVC bits");
         checkEq(0x079DL, HostCoreRuntime.computeHostServiceCapsMask(true, true), "dedicated server ignores hasLocalServer");
-        checkEq(0x7EEFL, HostCoreRuntime.computeHostServiceCapsMask(false, false), "remote client excludes Admin and WorldWrite");
-        checkEq(0x7FFFL, HostCoreRuntime.computeHostServiceCapsMask(false, true), "integrated host advertises SVC_ALL_MASK");
+        checkEq(0xFEEFL, HostCoreRuntime.computeHostServiceCapsMask(false, false), "remote client excludes Admin and WorldWrite");
+        checkEq(0xFFFFL, HostCoreRuntime.computeHostServiceCapsMask(false, true), "integrated host advertises SVC_ALL_MASK");
 
         MockBackend srvBackend = new MockBackend();
         HostCoreRuntime srvRt = new HostCoreRuntime(srvBackend, tmp.resolve("i155-srv"), HostAbi.MC_26_4_1, true, false, true);

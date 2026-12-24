@@ -1069,6 +1069,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                 marrow.MenuWrite = BmodMenuWriteLayer(ctx),
                 marrow.Audio = BmodAudioLayer(ctx),
                 marrow.Mic = BmodMicLayer(ctx),
+                marrow.Files = BmodFilesLayer(ctx),
             } {
                 match svc {
                     0u32 => {
@@ -1251,6 +1252,11 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         let out: [i16; 4] = [0i16; 4]
                         assert Mic.mic_read(mut out) == 0u32
                         assert Mic.mic_device(0u32) == ""
+                    },
+                    15u32 => {
+                        let out: [u8; 8] = [0u8; 8]
+                        assert Files.list("", mut out) == FILES_ERR_IO
+                        assert Files.read("a.txt", mut out) == FILES_ERR_IO
                     },
                     _ => { assert false },
                 }

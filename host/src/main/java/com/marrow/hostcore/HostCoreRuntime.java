@@ -265,12 +265,12 @@ public final class HostCoreRuntime {
      */
     public static final String CFG_HOST_SVC_CAPS_MASK = "marrow.host_svc_caps_mask";
 
-    /** Bitmask covering all 15 {@code abi_vtable.SVC_BIT_*} service groups ({@code 0x7FFF}). */
-    public static final long SVC_ALL_MASK = 0x7FFFL;
+    /** Bitmask covering all 16 {@code abi_vtable.SVC_BIT_*} service groups ({@code 0xFFFF}). */
+    public static final long SVC_ALL_MASK = 0xFFFFL;
 
-    /** Client-only {@code abi_vtable.SVC_BIT_*} bits ({@code Input|Ui|Gpu|InputWrite|MenuWrite|Audio|Mic}). */
+    /** Client-only {@code abi_vtable.SVC_BIT_*} bits ({@code Input|Ui|Gpu|InputWrite|MenuWrite|Audio|Mic|Files}). */
     public static final long SVC_CLIENT_ONLY_BITS =
-        (1L << 1) | (1L << 5) | (1L << 6) | (1L << 11) | (1L << 12) | (1L << 13) | (1L << 14);
+        (1L << 1) | (1L << 5) | (1L << 6) | (1L << 11) | (1L << 12) | (1L << 13) | (1L << 14) | (1L << 15);
 
     /** Server-only {@code abi_vtable.SVC_BIT_*} bits ({@code Admin|WorldWrite}). */
     public static final long SVC_SERVER_ONLY_BITS = (1L << 4) | (1L << 8);
@@ -278,7 +278,7 @@ public final class HostCoreRuntime {
     /** {@code Core.host_caps_mask} advertised on a dedicated server ({@code 0x079D}). */
     public static final long SVC_DEDICATED_SERVER_MASK = SVC_ALL_MASK & ~SVC_CLIENT_ONLY_BITS;
 
-    /** {@code Core.host_caps_mask} advertised on a remote client-only session ({@code 0x7EEF}). */
+    /** {@code Core.host_caps_mask} advertised on a remote client-only session ({@code 0xFEEF}). */
     public static final long SVC_CLIENT_REMOTE_MASK = SVC_ALL_MASK & ~SVC_SERVER_ONLY_BITS;
 
     /** Maximum raw byte length accepted for {@link #CFG_VANILLA_TAGS_MTAG_HEX} before hex encoding. */
@@ -7659,8 +7659,8 @@ public final class HostCoreRuntime {
     /**
      * Returns the {@code abi_vtable.SVC_BIT_*} mask supported for a host side and local-server
      * availability: dedicated servers exclude client-only services ({@code 0x079D}), remote
-     * client-only sessions exclude server-only services ({@code 0x7EEF}), and integrated hosts
-     * advertise {@link #SVC_ALL_MASK} ({@code 0x7FFF}).
+     * client-only sessions exclude server-only services ({@code 0xFEEF}), and integrated hosts
+     * advertise {@link #SVC_ALL_MASK} ({@code 0xFFFF}).
      */
     public static long computeHostServiceCapsMask(boolean dedicatedServer, boolean hasLocalServer) {
         if (dedicatedServer) {
