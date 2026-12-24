@@ -758,18 +758,30 @@ priv fn parse_java_major(line: str) -> u32 {
     0u32
 }
 
+priv fn check_java_version_support(line: str) -> (str, u32) {
+    let major: u32 = parse_java_major(line)
+    if major == 25u32 {
+        ("ok", major)
+    } else {
+        ("warn", major)
+    }
+}
+
 priv fn find_java_exe() -> str needs { std.sys.Env, std.sys.Fs } {
     let bin_name: str = if is_win() { "java.exe" } else { "java" }
-    match std.sys.Env.var("JAVA_HOME") {
-        .Some(jh) => {
+    let env_keys: [str; 2] = ["MARROW_JDK25_HOME", "JAVA_HOME"]
+    let ei: u64 = 0u64
+    while ei < 2u64 {
+        if std.sys.Env.var(env_keys[ei]) is .Some(jh_raw) {
+            let jh: str = jh_raw.trim().clone()
             if jh.len() > 0u64 {
                 let cand: str = pjoin_os(pjoin_os(jh, "bin"), bin_name)
-                if fs_exists(cand) {
+                if fs_exists(cand) && !fs_is_dir(cand) {
                     return cand
                 }
             }
-        },
-        .None => (),
+        }
+        ei += 1u64
     }
     match std.sys.which(bin_name, std.sys.WhichMode.BinaryOnly) {
         .Some(found) => found,
@@ -953,14 +965,15 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
     if jres.code == 0u8 {
         let jline: str = doc_first_nonempty_line(jres.stdout)
         if jline.len() == 0u64 { jline = doc_first_nonempty_line(jres.stderr) }
-        let major: u32 = parse_java_major(jline)
-        if major == 25u32 || major == 0u32 {
+        let (jstatus, major): (str, u32) = check_java_version_support(jline)
+        if jstatus == "ok" {
             push_doctor_check(mut checks, DoctorCheck { name: "java", status: "ok", detail: "${jline} (${java_exe})", fix: "" })
         } else {
+            let reason: str = if major == 0u32 { "unrecognized version" } else { "major ${major}" }
             push_doctor_check(mut checks, DoctorCheck {
                 name: "java"
                 status: "warn"
-                detail: "${jline} (major ${major}; ${java_exe})"
+                detail: "${jline} (${reason}; ${java_exe})"
                 fix: "use JDK 25 (MC 26.4.1)"
             })
         }
@@ -1004,9 +1017,30 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
                 name: "native_lib"
                 status: "warn"
                 detail: "${lib_name} not found"
-                fix: "blood build runtime --cdylib --release -o packages/runtime/build/${lib_name}"
+                fix: "blood build runtime --cdylib --opt=2 -o packages/runtime/build/${lib_name}"
             })
         },
+    }
+
+    // 4b. macOS native Metal 3 shim presence
+    if is_macos() {
+        let metal_cands: Vec<str> = doctor_artifact_cands(game_dir, PRISM_METAL_DYLIB)
+        metal_cands.push(pjoin("packages/engine/sys/build", PRISM_METAL_DYLIB))
+        metal_cands.push(pjoin("packages/runtime/build", PRISM_METAL_DYLIB))
+        match find_first_existing(metal_cands) {
+            .Some(found) => {
+                let sz: u64 = fs_file_size(found)
+                push_doctor_check(mut checks, DoctorCheck { name: "metal_dylib", status: "ok", detail: "${found} (${sz} B)", fix: "" })
+            },
+            .None => {
+                push_doctor_check(mut checks, DoctorCheck {
+                    name: "metal_dylib"
+                    status: "warn"
+                    detail: "${PRISM_METAL_DYLIB} not found"
+                    fix: "clang -O2 -fobjc-arc -Wall -Wextra -Wshadow -Werror -dynamiclib packages/engine/sys/c/metal_dispatch.m -framework Metal -framework QuartzCore -framework Foundation -o dist/${PRISM_METAL_DYLIB}"
+                })
+            },
+        }
     }
 
     let core_build_hint: str = if is_win() { "pwsh host/src/build-core.ps1" } else { "sh host/src/build-core.sh" }
@@ -1672,6 +1706,9 @@ test "cmd_doctor_reports_core_artifacts_mvmap_sdk_and_ffmpeg" {
         assert js.contains("\"name\":\"java\"")
         assert js.contains("\"name\":\"ffmpeg\"")
         assert js.contains("\"name\":\"native_lib\"")
+        if is_macos() {
+            assert js.contains("\"name\":\"metal_dylib\"")
+        }
         assert js.contains("\"name\":\"agent_jar\"")
         assert js.contains("\"name\":\"bridge_jar\"")
         assert !js.contains("\"name\":\"mvmap\"")
@@ -1721,4 +1758,55 @@ test "cmd_doctor_blood_version_support" {
     let (sbad, fbad): (str, str) = check_blood_version_support("garbage")
     assert sbad == "warn"
     assert fbad == "untested Blood minor/major release (tested with 0.0.22+)"
+}
+
+priv layer DoctorJavaTestEnv(jdk25_home: str, java_home: str): std.sys.Env {
+    fn var(name: str) -> std.Option<str> {
+        if name == "MARROW_JDK25_HOME" && jdk25_home.len() > 0u64 {
+            .Some(jdk25_home.clone())
+        } else if name == "JAVA_HOME" && java_home.len() > 0u64 {
+            .Some(java_home.clone())
+        } else {
+            .None
+        }
+    }
+    fn var_bytes(_name: str) -> std.Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new<std.sys.EnvEntryBytes>() }
+    fn arg(_i: u64) -> std.Option<str> { .None }
+    fn arg0_bytes() -> std.Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(_i: u64) -> std.Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "marrow-test" }
+}
+
+test "cmd_doctor_java_version_and_jdk25_home" {
+    let (j25, m25): (str, u32) = check_java_version_support("openjdk 25.0.1 2025-10-21")
+    assert j25 == "ok" && m25 == 25u32
+    let (j21, m21): (str, u32) = check_java_version_support("openjdk 21.0.5 2024-10-15")
+    assert j21 == "warn" && m21 == 21u32
+    let (j0, m0): (str, u32) = check_java_version_support("unparseable output")
+    assert j0 == "warn" && m0 == 0u32
+    let (je, me): (str, u32) = check_java_version_support("")
+    assert je == "warn" && me == 0u32
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let base: str = temp_stage_dir("doctor-java", std.sys.Clock.now())
+        fs_remove_tree_quiet(base)
+        let cleanup: str = base.clone()
+        defer fs_remove_tree_quiet(cleanup)
+
+        let bin_name: str = if is_win() { "java.exe" } else { "java" }
+        let h25: str = pjoin_os(base, "jdk25")
+        let h21: str = pjoin_os(base, "jdk21")
+        let exe25: str = pjoin_os(pjoin_os(h25, "bin"), bin_name)
+        let exe21: str = pjoin_os(pjoin_os(h21, "bin"), bin_name)
+        assert fs_write_text(exe25, "J25")
+        assert fs_write_text(exe21, "J21")
+
+        provide { DoctorJavaTestEnv(h25.clone(), h21.clone()) } {
+            assert find_java_exe() == exe25
+        }
+        provide { DoctorJavaTestEnv("", h21.clone()) } {
+            assert find_java_exe() == exe21
+        }
+    }
 }

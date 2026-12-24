@@ -37,7 +37,7 @@ marrow doctor
 
 ## 3. Attach to standalone vanilla Minecraft {#attach}
 
-Point `marrow install --prism` at a vanilla Minecraft `26.4.1` PrismLauncher instance directory (or pass `--prism 26.4.1 --create` to create one with LWJGL `3.4.3-mojang`). It wires a single `-javaagent:` pointing at `marrow-agent-core.jar` with `-Xss8m`, leaving your game JARs and saves untouched. Pass `--build-pack`, `--assets-from`, and `--shaderpacks` to fuse mods, import upstream assets, and stage shaderpacks in one step (add `--dry-run` to preview first).
+Point `marrow install --prism` at a vanilla Minecraft `26.4.1` PrismLauncher instance directory (or pass `--prism 26.4.1 --create` to create one with LWJGL `3.4.3-mojang`). It wires a single `-javaagent:` pointing at `marrow-agent-core.jar` with `-Xss8m` (and on macOS stages `libmarrow_metal.dylib` with `-Dmarrow.metal.dylib=`, overridable via `--metal-dylib`), leaving your game JARs and saves untouched. Pass `--build-pack`, `--assets-from`, and `--shaderpacks` to fuse mods, import upstream assets, and stage shaderpacks in one step (add `--dry-run` to preview first).
 
 ```sh title="MC 26.4.1"
 marrow install --prism /path/to/instance --mc 26.4.1 --dry-run
@@ -95,7 +95,7 @@ Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `
 | marrow inspect \<file> | Maps a `.clot` file, verifies BLAKE3-256, and prints `MMET` metadata (`mc`, `marrow_version`, `bmod_abi`, `sdk_schema_hash`, `required_pack_hash`), sections, `bin_tables`, and mods (`--json`). |
 | marrow import-assets \<mod-dir> \<zip> | Imports what the mod's `import.bcfg` allows into `.clot` (`-o`, `--policy <import.bcfg>` instead of the folder, repeatable `--extra-jar`, `--compile-sections` / `--no-compile-sections` for `MTAG`/`MRC2`/`MMDL`/`MLOC2`, `--mc`, `--inspect`, `--json`). |
 | marrow dev \<dir> | Watches files, rebuilds on save, and reloads the mod in the running game (`--game-dir`, `--sdk`, `--once`, `--poll-ms`, `--slot`). |
-| marrow install --prism \<dir\|ver> | Writes a standalone single-`-javaagent:` (`marrow-agent-core.jar`, `-Xss8m`) PrismLauncher patch (`--mc 26.4.1`, `--build-pack`, `--assets-from`, `--merge-clot`, `--shaderpacks`, `--sdk`, `--dry-run`). |
+| marrow install --prism \<dir\|ver> | Writes a standalone single-`-javaagent:` (`marrow-agent-core.jar`, `-Xss8m`) PrismLauncher patch (`--mc 26.4.1`, `--metal-dylib`, `--build-pack`, `--assets-from`, `--merge-clot`, `--shaderpacks`, `--sdk`, `--dry-run`). |
 | marrow drive \<verb> | Controls a running `--agent` instance over loopback HTTP (`state`, `tree`, `act`, `wait`, `shot`, `bench` \[`GET /bench` emits `frame_min_us` and `frame_max_us` alongside percentiles\], `logs`, `cmd`, `look`, `goto`, `place`, `interact`). |
 | marrow mcp | Starts the stdio JSON-RPC 2.0 MCP server (7 tools) for coding agents (`--game-dir`). |
 | marrow skill | Prints the self-contained `SKILL.md` guide for agents. |

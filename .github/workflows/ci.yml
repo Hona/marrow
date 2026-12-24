@@ -310,6 +310,56 @@ jobs:
           distribution: temurin
           java-version: "25"
 
+      - name: Cache Minecraft 26.4.1 compile-only classpath
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/mc-26.4.1
+          key: mc-26.4.1-cp-v1-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            mc-26.4.1-cp-v1-
+
+      - name: Fetch SHA-1-verified Minecraft 26.4.1 compile-only classpath
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mc_dir="$RUNNER_TEMP/mc-26.4.1"
+          mkdir -p "$mc_dir"
+          cp_jars=()
+          fetch_jar() {
+            local name="$1" url="$2" sha1="$3"
+            local dst="$mc_dir/$name"
+            if [ -f "$dst" ] && echo "$sha1  $dst" | sha1sum -c - >/dev/null 2>&1; then
+              echo "$name: cached (SHA-1 OK)"
+            else
+              curl -fsSL --retry 3 -o "$dst" "$url"
+              echo "$sha1  $dst" | sha1sum -c -
+            fi
+            cp_jars+=("$dst")
+          }
+          fetch_jar client.jar "https://piston-data.mojang.com/v1/objects/c51ee711a01fe08367403248f57ab6be85b372ac/client.jar" "c51ee711a01fe08367403248f57ab6be85b372ac"
+          fetch_jar failureaccess.jar "https://libraries.minecraft.net/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar" "aeaffd00d57023a2c947393ed251f0354f0985fc"
+          fetch_jar guava.jar "https://libraries.minecraft.net/com/google/guava/guava/33.8.0-jre/guava-33.8.0-jre.jar" "bb3b79346325315062192205fa6636dd5873151f"
+          fetch_jar brigadier.jar "https://libraries.minecraft.net/com/mojang/brigadier/1.3.11/brigadier-1.3.11.jar" "3373d1e7bf00c8b99bed1ea4efb8c47344e4a887"
+          fetch_jar dfu.jar "https://libraries.minecraft.net/com/mojang/datafixerupper/11.0.22/datafixerupper-11.0.22.jar" "3c61a2e1ccacac02467cf86fbba804af62588b6b"
+          fetch_jar netty-buffer.jar "https://libraries.minecraft.net/io/netty/netty-buffer/4.2.19.Final/netty-buffer-4.2.19.Final.jar" "c00e1256ce4f9c4ed44947bd8596be01d58141db"
+          fetch_jar netty-common.jar "https://libraries.minecraft.net/io/netty/netty-common/4.2.19.Final/netty-common-4.2.19.Final.jar" "aae16e793dd13a63fc9a9935ff11fa19d0de7885"
+          fetch_jar netty-transport.jar "https://libraries.minecraft.net/io/netty/netty-transport/4.2.19.Final/netty-transport-4.2.19.Final.jar" "52c2306d4b71cfbfc8a6ab9de1d083d2978c3b83"
+          fetch_jar fastutil.jar "https://libraries.minecraft.net/it/unimi/dsi/fastutil/8.5.19/fastutil-8.5.19.jar" "34847c23d75288da05c8027eb4475dfffdef1600"
+          fetch_jar joml.jar "https://libraries.minecraft.net/org/joml/joml/1.10.9/joml-1.10.9.jar" "438e036486bad66b189bff385dd07dea4f74a146"
+          fetch_jar lwjgl.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang.jar" "bf4235b75bf1925989f832cd6953d001aff8dd86"
+          fetch_jar lwjgl-openal.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-openal/3.4.3-mojang/lwjgl-openal-3.4.3-mojang.jar" "d854a5d9fe6fd46dc5a0b5ab983600aace583986"
+          fetch_jar gson.jar "https://libraries.minecraft.net/com/google/code/gson/gson/2.15.0/gson-2.15.0.jar" "3c8f3903bd90f774de74f126be756bbc1408abcb"
+          fetch_jar lwjgl-sdl.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-sdl/3.4.3-mojang/lwjgl-sdl-3.4.3-mojang.jar" "aabafe0964d7cc00ee316640c5bed52b3e630760"
+          fetch_jar lwjgl-spvc.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-spvc/3.4.3-mojang/lwjgl-spvc-3.4.3-mojang.jar" "4b81afdf569715e1e9a089b376960c77de292f4e"
+          fetch_jar lwjgl-shaderc.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-shaderc/3.4.3-mojang/lwjgl-shaderc-3.4.3-mojang.jar" "f6ee5cf5ecc748953ab4fbe68701e748e4c6d884"
+          fetch_jar lwjgl-vulkan.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-vulkan/3.4.3-mojang/lwjgl-vulkan-3.4.3-mojang.jar" "37381cbc0ef0f70bfe9eb8bfe8357177fa540943"
+          fetch_jar lwjgl-vma.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-vma/3.4.3-mojang/lwjgl-vma-3.4.3-mojang.jar" "aaf7b659b09a460ede3029a6ae003f63fd1d37b1"
+          cp_str="$(IFS=:; printf '%s' "${cp_jars[*]}")"
+          echo "MARROW_MC264_JAR=$mc_dir/client.jar" >> "$GITHUB_ENV"
+          echo "MARROW_MC264_CP=$cp_str" >> "$GITHUB_ENV"
+
       - name: Build and test unified host-core (POSIX)
         if: runner.os != 'Windows'
         shell: bash
@@ -320,6 +370,10 @@ jobs:
           bash host/src/build-core.sh
           "$MARROW_JDK25_HOME/bin/jar" --validate --file host/build/marrow-bridge-core.jar
           "$MARROW_JDK25_HOME/bin/jar" --validate --file host/build/marrow-agent-core.jar
+          if [ -n "${MARROW_MC264_CP:-}" ]; then
+            "$MARROW_JDK25_HOME/bin/jar" tf host/build/marrow-agent-core.jar | grep -q '^com/marrow/mc264/Mc264Adapter.class$'
+            "$MARROW_JDK25_HOME/bin/jar" tf host/build/marrow-agent-core.jar | grep -q '^com/marrow/mc264/MarrowPackResources.class$'
+          fi
           "$MARROW_JDK25_HOME/bin/java" --enable-native-access=ALL-UNNAMED -jar host/build/marrow-agent-core.jar --self-test
 
       - name: Build and test unified host-core (Windows)
