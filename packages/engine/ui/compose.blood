@@ -2392,17 +2392,67 @@ pub fn draw_mc_tooltip(
     pop_layer(mut ctx)
 }
 
-/// Registers a screen-space exclusion rectangle for the current frame (cleared on
-/// `begin_frame`) so HUD overlays and side panels avoid overlapping open windows.
+@budget(max_heap_allocs: 0)
+priv fn excl_owner_hash(owner_mod: str) -> u64 {
+    if owner_mod.len() == 0u64 {
+        return 0u64
+    }
+    let h: u64 = std.hash.xxh64(owner_mod, 0u64)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn excl_has_owner(owners: [u64], count: u64, target: u64) -> bool {
+    let lim: u64 = if count < owners.len() { count } else { owners.len() }
+    let i: u64 = 0u64
+    while i < lim {
+        if owners[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Clears both current-frame and retained previous-frame HUD exclusion rectangles.
+@budget(max_heap_allocs: 0)
+pub fn clear_exclusions(mut ctx: UiContext) {
+    layout.ExclusionSet.clear(mut ctx.excl)
+    ctx.prev_excl_count = 0u32
+    let i: u64 = 0u64
+    let on: u64 = ctx.excl_owners.len()
+    while i < on {
+        ctx.excl_owners[i] = 0u64
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    let pn: u64 = ctx.prev_excl_owners.len()
+    while j < pn {
+        ctx.prev_excl_owners[j] = 0u64
+        j += 1u64
+    }
+}
+
+/// Registers a screen-space exclusion rectangle for the current frame (tagged with
+/// `ctx.owner_mod` when non-empty and rotated into the previous-frame snapshot on
+/// `begin_frame`) so HUD overlays and side panels avoid overlapping open windows
+/// regardless of mod dispatch order.
+@budget(max_heap_allocs: 0)
 pub fn register_exclusion(mut ctx: UiContext, r: marrow.Rect) {
     if !is_valid_rect(r) {
         return
     }
     let lr: layout.Rect = layout.rect(r.x, r.y, r.w, r.h)
-    let _: bool = layout.ExclusionSet.push(mut ctx.excl, lr)
+    let idx: u64 = layout.ExclusionSet.len(ctx.excl).to_u64()
+    if idx < ctx.excl_owners.len() && layout.ExclusionSet.push(mut ctx.excl, lr) {
+        ctx.excl_owners[idx] = excl_owner_hash(ctx.owner_mod)
+    }
 }
 
-/// Returns a snapshot of all exclusion rectangles registered during the current frame.
+/// Returns a snapshot of all exclusion rectangles registered during the current frame,
+/// plus previous-frame rectangles from other named `owner_mod` callers that have not
+/// yet registered an exclusion rectangle in the current frame.
+@budget(max_heap_allocs: 0)
 pub fn exclusions(ctx: UiContext) -> layout.ExclusionSet {
     let out: layout.ExclusionSet = layout.ExclusionSet.new()
     let n: u64 = layout.ExclusionSet.len(ctx.excl).to_u64()
@@ -2410,6 +2460,25 @@ pub fn exclusions(ctx: UiContext) -> layout.ExclusionSet {
     while i < n {
         let _: bool = layout.ExclusionSet.push(mut out, ctx.excl.rects[i])
         i += 1u64
+    }
+    let pn: u64 = ctx.prev_excl_count.to_u64()
+    if pn > 0u64 {
+        let cur_owner: u64 = excl_owner_hash(ctx.owner_mod)
+        let cur_owners: [u64] = ctx.excl_owners.view_of()
+        let prev_cap: u64 = if ctx.prev_excl_rects.len() < ctx.prev_excl_owners.len() {
+            ctx.prev_excl_rects.len()
+        } else {
+            ctx.prev_excl_owners.len()
+        }
+        let lim: u64 = if pn < prev_cap { pn } else { prev_cap }
+        let pi: u64 = 0u64
+        while pi < lim {
+            let po: u64 = ctx.prev_excl_owners[pi]
+            if po != 0u64 && po != cur_owner && !excl_has_owner(cur_owners, n, po) {
+                let _: bool = layout.ExclusionSet.push(mut out, ctx.prev_excl_rects[pi])
+            }
+            pi += 1u64
+        }
     }
     out
 }

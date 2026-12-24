@@ -67,6 +67,22 @@ public final class PendingBakeQueue {
         return size;
     }
 
+    /**
+     * Removes any pending bake request for {@code slot}.
+     *
+     * @return {@code true} if a pending request was removed.
+     */
+    public synchronized boolean remove(int slot) {
+        if (slot < 0 || slot >= maxSlots) {
+            return false;
+        }
+        boolean removed = entries.remove(slot) != null;
+        if (removed) {
+            size = entries.size();
+        }
+        return removed;
+    }
+
     /** Discards all queued bake requests. */
     public synchronized void clear() {
         entries.clear();

@@ -1740,3 +1740,375 @@ test "mrhi gui sprite preload sorts deterministically by height desc and packs t
         assert max_layer_sorted < max_layer_unsorted
     }
 }
+
+priv fn test_make_fluid_def(color_rgba: u32, is_gas: bool) -> content.FluidDef {
+    content.FluidDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        color_rgba: color_rgba,
+        density: 1000i32,
+        viscosity: 1000u32,
+        temp_mk: 300_000u32,
+        luminosity: 0u8,
+        is_gas: is_gas,
+        flags: 0u32,
+        block_id: 0u32,
+        bucket_id: 0u32,
+        tex_still_id: 0u32,
+        tex_flow_id: 0u32,
+    }
+}
+
+priv fn test_make_chem_def(color_rgba: u32, kind: u8) -> content.ChemicalDef {
+    content.ChemicalDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        color_rgba: color_rgba,
+        kind: kind,
+        radioactivity_usv: 0.0f32,
+        fuel_burn_ticks: 0u32,
+        energy_per_mb: 0u64,
+        coolant_heat_cap: 0.0f32,
+        flags: 0u32,
+    }
+}
+
+test "mrhi ui48 uploads fluid and chemical RGBA8 icons instead of empty item bakes" {
+    provide { sys.SysC, RtC } {
+        // Build an MCNT pack with fluids (colored VFS strip, grayscale VFS strip, synthetic alpha=0)
+        // and chemicals (clean/dirty slurry using shared template, synthetic gas/infuse/pigment).
+        let cpb: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        content.ContentPackBuilder.add_fluid(mut cpb, "mod_a", "lime_juice", test_make_fluid_def(0x1020_30FFu32, false))
+        content.ContentPackBuilder.add_fluid(mut cpb, "mod_a", "amber_brew", test_make_fluid_def(0xC080_20FFu32, false))
+        content.ContentPackBuilder.add_fluid(mut cpb, "mod_b", "synth_oil", test_make_fluid_def(0x20A0_E000u32, false))
+        content.ContentPackBuilder.add_chemical(mut cpb, "mod_a", "clean_ore", test_make_chem_def(0xAF8E_77FFu32, content.CHEM_SLURRY))
+        content.ContentPackBuilder.add_chemical(mut cpb, "mod_a", "dirty_ore", test_make_chem_def(0x8040_20FFu32, content.CHEM_SLURRY))
+        content.ContentPackBuilder.add_chemical(mut cpb, "mod_b", "synth_gas", test_make_chem_def(0x6CE2_FFFFu32, content.CHEM_GAS))
+        content.ContentPackBuilder.add_chemical(mut cpb, "mod_b", "synth_infuse", test_make_chem_def(0xC00A_0AFFu32, content.CHEM_INFUSE))
+        content.ContentPackBuilder.add_chemical(mut cpb, "mod_b", "synth_pigment", test_make_chem_def(0x3C44_AAFFu32, content.CHEM_PIGMENT))
+        // TBL_ITEM collision: a fluid sharing an ID with a real item must still go to RES_BAKE_ITEM_ICON.
+        content.ContentPackBuilder.add_fluid(mut cpb, "mod_a", "shared_id", test_make_fluid_def(0x00FF_00FFu32, false))
+        content.ContentPackBuilder.add_item(mut cpb, "mod_a", "shared_id", test_make_item_def(64u16))
+        let mcnt: Vec<u8> = content.ContentPackBuilder.finish(move cpb)
+
+        // Build a tiny .clot VFS containing:
+        // - 2x4 animated pre-colored strip for lime_juice (frame 0 = (40, 220, 20, 200), frame 1 = (255, 0, 0, 255))
+        // - 2x2 grayscale strip for amber_brew (255, 255, 255, 200) -> must be tinted by 0xC08020FF
+        // - 2x2 shared slurry/dirty.png with non-zero saturation (200, 180, 100, 255) -> must still be tinted!
+        let lime_raw: Vec<u8> = Vec.filled<u8>(2u64 * 4u64 * 4u64, 0u8)
+        let li: u64 = 0u64
+        while li < 8u64 {
+            let o: u64 = li * 4u64
+            if li < 4u64 {
+                lime_raw[o] = 40u8; lime_raw[o + 1u64] = 220u8; lime_raw[o + 2u64] = 20u8; lime_raw[o + 3u64] = 200u8
+            } else {
+                lime_raw[o] = 255u8; lime_raw[o + 1u64] = 0u8; lime_raw[o + 2u64] = 0u8; lime_raw[o + 3u64] = 255u8
+            }
+            li += 1u64
+        }
+        let lime_png: Vec<u8> = image.encode_png_rgba8(2u32, 4u32, lime_raw.view_of(), false)
+
+        let white_raw: Vec<u8> = Vec.filled<u8>(2u64 * 2u64 * 4u64, 255u8)
+        let wi: u64 = 0u64
+        while wi < 4u64 { white_raw[wi * 4u64 + 3u64] = 200u8; wi += 1u64 }
+        let white_png: Vec<u8> = image.encode_png_rgba8(2u32, 2u32, white_raw.view_of(), false)
+
+        let dirty_raw: Vec<u8> = Vec.filled<u8>(2u64 * 2u64 * 4u64, 255u8)
+        let di: u64 = 0u64
+        while di < 4u64 {
+            let o: u64 = di * 4u64
+            dirty_raw[o] = 200u8; dirty_raw[o + 1u64] = 180u8; dirty_raw[o + 2u64] = 100u8; dirty_raw[o + 3u64] = 255u8
+            di += 1u64
+        }
+        let dirty_png: Vec<u8> = image.encode_png_rgba8(2u32, 2u32, dirty_raw.view_of(), false)
+
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.add_asset(mut cb, "assets/mod_a/textures/block/lime_juice_still.png", lime_png.view_of())
+        pack.ClotBuilder.add_asset(mut cb, "assets/mod_a/textures/block/amber_brew_still.png", white_png.view_of())
+        pack.ClotBuilder.add_asset(mut cb, "assets/mod_a/textures/slurry/clean.png", white_png.view_of())
+        pack.ClotBuilder.add_asset(mut cb, "assets/mod_a/textures/slurry/dirty.png", dirty_png.view_of())
+        let clot_bytes: Vec<u8> = pack.ClotBuilder.finish(move cb)
+        let clot_mem: u64 = RtC.mrt_alloc_zero(clot_bytes.len())
+        assert clot_mem != 0u64
+        defer RtC.mrt_free(clot_mem)
+        sys.SysC.msys_mem_write(clot_mem, clot_bytes.view_of())
+
+        let slab: u64 = 4u64 * 1024u64 * 1024u64
+        let total: u64 = rhi.MRHI_ARENA_HEADER_BYTES + slab * 3u64
+        let arena: u64 = RtC.mrt_alloc_zero(total)
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(65536u64))
+        assert arena != 0u64 && cc != 0u64
+        defer RtC.mrt_free(arena)
+        defer RtC.mrt_free(cc)
+        dual_ring_init(cc, 65536u64)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        b0.mrhi_ui_kit_sent = true
+        b0.mrhi_ui_font_sent = true
+        b0.sim.content_pack = move mcnt
+        b0.clot_addr = clot_mem
+        b0.clot_len = clot_bytes.len()
+        b0.clot_addrs[0u64] = clot_mem
+        b0.clot_lens[0u64] = clot_bytes.len()
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+        assert rt_set_mrhi_arena(bh, arena, total)
+
+        let k_lime: u64 = std.hash.xxh64("mod_a:lime_juice", 0u64)
+        let k_amber: u64 = std.hash.xxh64("mod_a:amber_brew", 0u64)
+        let k_oil: u64 = std.hash.xxh64("mod_b:synth_oil", 0u64)
+        let k_clean: u64 = std.hash.xxh64("mod_a:clean_ore", 0u64)
+        let k_dirty: u64 = std.hash.xxh64("mod_a:dirty_ore", 0u64)
+        let k_gas: u64 = std.hash.xxh64("mod_b:synth_gas", 0u64)
+        let k_infuse: u64 = std.hash.xxh64("mod_b:synth_infuse", 0u64)
+        let k_pigment: u64 = std.hash.xxh64("mod_b:synth_pigment", 0u64)
+        let k_water: u64 = std.hash.xxh64("minecraft:water", 0u64)
+        let .Some(k_folded_oil) = content.canonical_to_resource_key_bits(content.CanonicalKey.fluid("mod_b", "synth_oil"), 0u32) else {
+            assert false; return
+        }
+        let .Some(k_folded_gas) = content.canonical_to_resource_key_bits(content.CanonicalKey.chemical("mod_b", "synth_gas"), 7u32) else {
+            assert false; return
+        }
+        let k_item: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+        let k_shared: u64 = std.hash.xxh64("mod_a:shared_id", 0u64)
+
+        let u0: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut u0, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        // Exercise ui.item with is_fluid=true to confirm it queues the exact missing icon key.
+        let iv_lime: marrow.ItemView = marrow.item_view_empty()
+        iv_lime.key = k_lime
+        iv_lime.id = "mod_a:lime_juice"
+        iv_lime.is_fluid = true
+        iv_lime.count = 1u32
+        ui.item(mut u0, "fl0", iv_lime, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+        ui.queue_missing_icon(mut u0, k_amber)
+        ui.queue_missing_icon(mut u0, k_oil)
+        ui.queue_missing_icon(mut u0, k_clean)
+        ui.queue_missing_icon(mut u0, k_dirty)
+        ui.queue_missing_icon(mut u0, k_gas)
+        ui.queue_missing_icon(mut u0, k_infuse)
+        ui.queue_missing_icon(mut u0, k_pigment)
+        ui.queue_missing_icon(mut u0, k_water)
+        ui.queue_missing_icon(mut u0, k_folded_oil)
+        ui.queue_missing_icon(mut u0, k_folded_gas)
+        ui.queue_missing_icon(mut u0, k_item)
+        ui.queue_missing_icon(mut u0, k_shared)
+        let uh: u64 = rt_slot_new<ui.UiContext>(move u0)
+        defer { let _ = rt_slot_try_drop<ui.UiContext>(uh) }
+
+        let _drew: bool = rt_flush_mrhi_ui(bh, uh, 640i32, 360i32)
+
+        let slab0: u64 = arena + rhi.MRHI_ARENA_HEADER_BYTES
+        let out: [u8; 64] = [0u8; 64]
+        let cell_bytes: u64 = 64u64 * 64u64 * 4u64
+        let px_buf: Vec<u8> = Vec.filled<u8>(cell_bytes, 0u8)
+        let sub_count: u32 = 0u32
+        let bakes: Vec<(u32, u64)> = Vec.new<(u32, u64)>()
+        let seen_slots: [bool; 11] = [false; 11]
+        while dual_ring_cmd_pop(cc, mut out) is .Some((op, fl, _len)) {
+            if op != wire.CMD_MRHI_RESOURCE { continue }
+            if (fl & rhi.MRHI_SUBMIT_FLAG_ARENA) != 0u16 {
+                let off: u64 = wire.get_u32_le(out, 4u64).to_u64()
+                let hdr: [u8; 24] = [0u8; 24]
+                sys.SysC.msys_mem_copy(slab0 + off, mut hdr)
+                let sub: u32 = wire.get_u32_le(hdr, 0u64)
+                let h: u32 = wire.get_u32_le(hdr, 4u64)
+                if sub == MRHI_RES_WRITE_TEXTURE_SUBRECT && h == rhi.MRHI_HANDLE_TEX_UI_ITEM {
+                    let dx: u32 = wire.get_u32_le(hdr, 8u64)
+                    let dy: u32 = wire.get_u32_le(hdr, 12u64)
+                    let w: u32 = wire.get_u32_le(hdr, 16u64)
+                    let rows: u32 = wire.get_u32_le(hdr, 20u64)
+                    assert dy == 0u32 && w == 64u32 && rows == 64u32 && (dx % 64u32) == 0u32
+                    let slot: u64 = (dx / 64u32).to_u64()
+                    assert slot < 11u64
+                    seen_slots[slot] = true
+                    sys.SysC.msys_mem_copy(slab0 + off + 24u64, mut px_buf.view_of_mut())
+                    let sum_r: u64 = 0u64
+                    let sum_g: u64 = 0u64
+                    let sum_b: u64 = 0u64
+                    let min_a: u8 = 255u8
+                    let pi: u64 = 0u64
+                    while pi < 4096u64 {
+                        let po: u64 = pi * 4u64
+                        sum_r += px_buf[po].to_u64()
+                        sum_g += px_buf[po + 1u64].to_u64()
+                        sum_b += px_buf[po + 2u64].to_u64()
+                        if px_buf[po + 3u64] < min_a { min_a = px_buf[po + 3u64] }
+                        pi += 1u64
+                    }
+                    assert min_a > 0u8
+                    if slot == 0u64 {
+                        // Pre-colored animated strip: cropped to frame 0, NOT double-tinted by 0x102030FF.
+                        assert px_buf[0u64] == 40u8 && px_buf[1u64] == 220u8 && px_buf[2u64] == 20u8 && px_buf[3u64] == 200u8
+                        let last: u64 = cell_bytes - 4u64
+                        assert px_buf[last] == 40u8 && px_buf[last + 1u64] == 220u8
+                    } else if slot == 1u64 {
+                        // Grayscale strip tinted by 0xC08020FF.
+                        assert px_buf[0u64] == 0xC0u8 && px_buf[1u64] == 0x80u8 && px_buf[2u64] == 0x20u8 && px_buf[3u64] == 200u8
+                    } else if slot == 2u64 {
+                        // Synthetic fluid with alpha=0 in color_rgba (0x20A0E000) promotes to opaque 0xFF and keeps B > G > R.
+                        assert min_a == 255u8
+                        assert sum_b > sum_g && sum_g > sum_r
+                    } else if slot == 3u64 {
+                        // Shared clean slurry template tinted by 0xAF8E77FF.
+                        assert px_buf[0u64] == 0xAFu8 && px_buf[1u64] == 0x8Eu8 && px_buf[2u64] == 0x77u8 && px_buf[3u64] == 200u8
+                    } else if slot == 4u64 {
+                        // Shared dirty slurry template (200,180,100) force-tinted by 0x804020FF -> (100, 45, 13).
+                        assert px_buf[0u64] == 100u8 && px_buf[1u64] == 45u8 && px_buf[2u64] == 13u8 && px_buf[3u64] == 255u8
+                    } else if slot == 6u64 {
+                        // Synthetic infuse (0xC00A0AFF): dominant red, opaque.
+                        assert min_a == 255u8 && sum_r > sum_g * 4u64 && sum_r > sum_b * 4u64
+                    } else if slot == 8u64 {
+                        // Vanilla minecraft:water: dominant blue, opaque.
+                        assert min_a == 255u8 && sum_b > sum_g && sum_g > sum_r
+                    }
+                    sub_count += 1u32
+                }
+            } else {
+                let sub: u32 = wire.get_u32_le(out, 0u64)
+                let h: u32 = wire.get_u32_le(out, 4u64)
+                if sub == MRHI_RES_BAKE_ITEM_ICON && h == rhi.MRHI_HANDLE_TEX_UI_ITEM {
+                    // Strict FIFO: all 11 preceding fluid/chemical subrects arrived before any item bake.
+                    assert sub_count == 11u32
+                    bakes.push((wire.get_u32_le(out, 8u64), wire.get_u64_le(out, 16u64)))
+                }
+            }
+        }
+        assert sub_count == 11u32
+        let si: u64 = 0u64
+        while si < 11u64 { assert seen_slots[si]; si += 1u64 }
+        // Both the vanilla item and the TBL_ITEM-colliding key were forwarded to RES_BAKE_ITEM_ICON.
+        assert bakes.len() == 2u64
+        assert bakes[0u64].0 == 11u32 && bakes[0u64].1 == k_item
+        assert bakes[1u64].0 == 12u32 && bakes[1u64].1 == k_shared
+
+        // Fluid/chemical subrect uploads use top-down UVs (v0 < v1); baked items stay bottom-up (v0 > v1).
+        let ux: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert ux.missing_icons.len() == 0u64
+        let .Some(uv_fl) = ux.icon_uv_layers.lookup(k_lime) else { assert false; return }
+        assert uv_fl.v0 == 0u16 && uv_fl.v1 == 1024u16
+        let .Some(uv_it) = ux.icon_uv_layers.lookup(k_item) else { assert false; return }
+        assert uv_it.v0 == 1024u16 && uv_it.v1 == 0u16
+        let .Some(uv_sh) = ux.icon_uv_layers.lookup(k_shared) else { assert false; return }
+        assert uv_sh.v0 == 1024u16 && uv_sh.v1 == 0u16
+        rt_slot_put<ui.UiContext>(uh, move ux)
+    }
+}
+
+test "mrhi fluid icon upload re-queues on full arena slab and rejects oversized IHDR" {
+    provide { sys.SysC, RtC } {
+        // 2 MiB slab engages MRHI_ARENA_UPLOAD_RESERVE_BYTES (1 MiB), leaving 1 MiB usable.
+        let slab: u64 = 2u64 * 1024u64 * 1024u64
+        let total: u64 = rhi.MRHI_ARENA_HEADER_BYTES + slab * 3u64
+        let arena: u64 = RtC.mrt_alloc_zero(total)
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(65536u64))
+        assert arena != 0u64 && cc != 0u64
+        defer RtC.mrt_free(arena)
+        defer RtC.mrt_free(cc)
+        assert dual_ring_init(cc, 65536u64)
+
+        // Mount a .clot containing a valid PNG with oversized IHDR width (1025x1 > 1024) for
+        // mod_a:huge_fluid; mrhi_try_load_clot_png_parts must reject it before decode_png_rgba8.
+        let cpb: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        content.ContentPackBuilder.add_fluid(mut cpb, "mod_a", "huge_fluid", test_make_fluid_def(0x2080_F0FFu32, false))
+        let mcnt: Vec<u8> = content.ContentPackBuilder.finish(move cpb)
+        let huge_raw: Vec<u8> = Vec.filled<u8>(1025u64 * 4u64, 0xFFu8)
+        let huge_png: Vec<u8> = image.encode_png_rgba8(1025u32, 1u32, huge_raw.view_of(), false)
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.add_asset(mut cb, "assets/mod_a/textures/block/huge_fluid_still.png", huge_png.view_of())
+        let clot_bytes: Vec<u8> = pack.ClotBuilder.finish(move cb)
+        let clot_mem: u64 = RtC.mrt_alloc_zero(clot_bytes.len())
+        assert clot_mem != 0u64
+        defer RtC.mrt_free(clot_mem)
+        sys.SysC.msys_mem_write(clot_mem, clot_bytes.view_of())
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        b0.mrhi_ui_kit_sent = true
+        b0.mrhi_ui_font_sent = true
+        b0.sim.content_pack = move mcnt
+        b0.clot_addr = clot_mem
+        b0.clot_len = clot_bytes.len()
+        b0.clot_addrs[0u64] = clot_mem
+        b0.clot_lens[0u64] = clot_bytes.len()
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+        assert rt_set_mrhi_arena(bh, arena, total)
+
+        // Leave only 1 KiB below the 1 MiB upload limit (fluid icon needs 24 + 16384 = 16408 B).
+        let pinned_cur: u64 = slab - MRHI_ARENA_UPLOAD_RESERVE_BYTES - 1024u64
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let bsl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert mrhi_try_load_clot_png_parts(bsl[0u64], "mod_a", "block/", "huge_fluid", "_still.png") is .None
+            bsl[0u64].mrhi_arena_frame = bsl[0u64].frame_index
+            bsl[0u64].mrhi_arena_cursor = pinned_cur
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        let k_huge: u64 = std.hash.xxh64("mod_a:huge_fluid", 0u64)
+        let k_item: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+        let u0: ui.UiContext = ui.UiContext.new()
+        ui.queue_missing_icon(mut u0, k_huge)
+        ui.queue_missing_icon(mut u0, k_item)
+        let uh: u64 = rt_slot_new<ui.UiContext>(move u0)
+        defer { let _ = rt_slot_try_drop<ui.UiContext>(uh) }
+
+        let _d1: bool = rt_flush_mrhi_ui(bh, uh, 640i32, 360i32)
+        let out: [u8; 64] = [0u8; 64]
+        assert dual_ring_cmd_pop(cc, mut out) is .None
+
+        let bx1: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let bsl1: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx1)
+        assert bsl1[0u64].mrhi_ui_icon_next_slot == 0u32
+        assert bsl1[0u64].mrhi_arena_cursor == pinned_cur
+        assert bsl1[0u64].mrhi_uploads.len() == 0u64
+        // Advance frame so the next flush rotates cleanly onto empty slab 1.
+        bsl1[0u64].frame_index += 1u64
+        rt_box_put<HostBridge>(bh, move bx1)
+
+        let ux1: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+        let usl1: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ux1)
+        assert ui.lookup_item_icon_uv_layer(usl1[0u64], k_huge) is .None
+        assert ui.lookup_item_icon_uv_layer(usl1[0u64], k_item) is .None
+        assert usl1[0u64].missing_icons.len() == 2u64
+        assert usl1[0u64].missing_icons[0u64] == k_huge
+        assert usl1[0u64].missing_icons[1u64] == k_item
+        rt_box_put<ui.UiContext>(uh, move ux1)
+
+        // Next frame: fluid subrect emits first on slot 0 (slab 1), item bake second on slot 1.
+        let _d2: bool = rt_flush_mrhi_ui(bh, uh, 640i32, 360i32)
+        let .Some((op0, fl0, _l0)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op0 == wire.CMD_MRHI_RESOURCE && (fl0 & rhi.MRHI_SUBMIT_FLAG_ARENA) != 0u16
+        assert wire.get_u32_le(out, 0u64) == 1u32
+        let off0: u64 = wire.get_u32_le(out, 4u64).to_u64()
+        let hdr0: [u8; 24] = [0u8; 24]
+        sys.SysC.msys_mem_copy(arena + rhi.MRHI_ARENA_HEADER_BYTES + slab + off0, mut hdr0)
+        assert wire.get_u32_le(hdr0, 0u64) == MRHI_RES_WRITE_TEXTURE_SUBRECT
+        assert wire.get_u32_le(hdr0, 4u64) == rhi.MRHI_HANDLE_TEX_UI_ITEM
+        assert wire.get_u32_le(hdr0, 8u64) == 0u32 && wire.get_u32_le(hdr0, 12u64) == 0u32
+
+        let .Some((op1, fl1, _l1)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op1 == wire.CMD_MRHI_RESOURCE && (fl1 & rhi.MRHI_SUBMIT_FLAG_ARENA) == 0u16
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_BAKE_ITEM_ICON
+        assert wire.get_u32_le(out, 8u64) == 1u32
+        assert wire.get_u64_le(out, 16u64) == k_item
+
+        let bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let bsl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx2)
+        assert bsl2[0u64].mrhi_ui_icon_next_slot == 2u32
+        rt_box_put<HostBridge>(bh, move bx2)
+
+        let ux2: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+        let usl2: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ux2)
+        assert usl2[0u64].missing_icons.len() == 0u64
+        assert ui.lookup_item_icon_uv_layer(usl2[0u64], k_huge) is .Some(_)
+        assert ui.lookup_item_icon_uv_layer(usl2[0u64], k_item) is .Some(_)
+        rt_box_put<ui.UiContext>(uh, move ux2)
+    }
+}

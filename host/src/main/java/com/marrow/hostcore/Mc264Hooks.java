@@ -15,7 +15,8 @@ import java.util.Set;
  * zero reflection, and zero manual {@code StackMapTable} rewriting. All hooks forward into the
  * typed static entrypoints on {@code com.marrow.mc264.Mc264Adapter}, client-only helpers
  * such as {@code com.marrow.mc264.CreativeTabPages}, or bootstrap-visible
- * {@code com.marrow.bridge.MarrowBridge} helpers ({@code wrapPackSources}, {@code clampTooltipScreenWidth}).
+ * {@code com.marrow.bridge.MarrowBridge} helpers ({@code wrapPackSources},
+ * {@code clampTooltipScreenWidth}, {@code clampToastRightX}).
  */
 public final class Mc264Hooks {
 
@@ -71,6 +72,10 @@ public final class Mc264Hooks {
         "net/minecraft/client/gui/screens/inventory/tooltip/DefaultTooltipPositioner";
     public static final String CLS_MENU_TOOLTIP_POSITIONER =
         "net/minecraft/client/gui/screens/inventory/tooltip/MenuTooltipPositioner";
+    public static final String CLS_TOAST_MANAGER =
+        "net/minecraft/client/gui/components/toasts/ToastManager";
+    public static final String CLS_GUI_GRAPHICS_EXTRACTOR =
+        "net/minecraft/client/gui/GuiGraphicsExtractor";
     public static final String CLS_ABSTRACT_CONTAINER_MENU = "net/minecraft/world/inventory/AbstractContainerMenu";
     public static final String CLS_SERVER_COMMON_NET = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
     public static final String CLS_SERVER_GAME_NET = "net/minecraft/server/network/ServerGamePacketListenerImpl";
@@ -91,6 +96,8 @@ public final class Mc264Hooks {
         "([Lnet/minecraft/server/packs/repository/RepositorySource;)V";
 
     public static final String DESC_POSITION_TOOLTIP = "(IIIIII)Lorg/joml/Vector2ic;";
+
+    public static final String DESC_TOAST_EXTRACT = "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V";
 
     public static final String DESC_BS_MAIN_PASS =
         "(Lnet/minecraft/client/renderer/LevelRenderer;"
@@ -673,6 +680,15 @@ public final class Mc264Hooks {
         Map.entry(CLS_MENU_TOOLTIP_POSITIONER, List.of(
             Hook.filterIntArg0("positionTooltip", DESC_POSITION_TOOLTIP,
                 BRIDGE, "clampTooltipScreenWidth")
+        )),
+        // Filter GuiGraphicsExtractor.guiWidth() so right-anchored vanilla toasts (default width 160)
+        // stay left of right-anchored overlays (HF_OUT_RIGHT_EXCL_X) when room remains.
+        // NowPlayingToast ignores guiWidth and stays anchored to the left edge.
+        Map.entry(CLS_TOAST_MANAGER, List.of(
+            Hook.afterInvoke(
+                "extractRenderState", DESC_TOAST_EXTRACT,
+                InvokeMatch.first(CLS_GUI_GRAPHICS_EXTRACTOR, "guiWidth", "()I"),
+                BRIDGE, "clampToastRightX", "(I)I")
         ))
     );
 

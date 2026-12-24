@@ -4605,7 +4605,7 @@ priv fn lt_zero_alloc_hot_vtable_dispatch(
     // WorldRead / WorldWrite hot fixed-size calls (12 B and 40 B via svc_read_in_stack).
     let r_loaded: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, slot_diff, marrow.OP_WR_IS_LOADED, in_chunk, 12u32, out_addr, 1u32, uh, bh)
     let r_sync: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, slot_diff, marrow.OP_WW_PORT_SYNC_STATE, in_sync, 48u32, out_addr, 1u32, uh, bh)
-    // Read-only SVC_UI queries skip active_mod_id and owner_mod swap completely.
+    // Read-only SVC_UI queries stay zero-alloc (OP_UI_EXCLUSIONS uses the move-based owner_mod swap).
     let r_vp: i32 = svc_dispatch_with_handles(abi_vtable.SVC_UI, caps, flags, 0u64, slot_diff, marrow.OP_UI_VIEWPORT, 0u64, 0u32, out_addr, 8u32, uh, bh)
     let r_lh: i32 = svc_dispatch_with_handles(abi_vtable.SVC_UI, caps, flags, 0u64, slot_diff, marrow.OP_UI_LINE_HEIGHT, in_lh, 8u32, out_addr, 4u32, uh, bh)
     let r_tok: i32 = svc_dispatch_with_handles(abi_vtable.SVC_UI, caps, flags, 0u64, slot_diff, marrow.OP_UI_TOKENS, 0u64, 0u32, out_addr, 133u32, uh, bh)
@@ -14372,5 +14372,66 @@ test "issue_314_world_meta_and_server_address_vtable" {
         assert bu.world_meta_ring_addr == 0u64 && bu.world_meta_ring_len == 0u64
         rt_slot_put<HostBridge>(bh, move bu)
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+    }
+}
+
+test "svc_ui_exclusions_swaps_fused_child_owner_mod_without_self_exclusion" {
+    provide { sys.SysC, RtC } {
+        let b0: HostBridge = HostBridge.new()
+        while b0.mod_ids.len() < 4u64 { b0.mod_ids.push("") }
+        b0.mod_ids[1u64] = "jei"
+        b0.mod_ids[2u64] = "mekanism"
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let u0: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame_logical(mut u0, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut u0, "jei")
+        ui.register_exclusion(mut u0, marrow.rect(420.0f32, 6.0f32, 214.0f32, 348.0f32))
+        ui.set_owner_mod(mut u0, "mekanism")
+        ui.register_exclusion(mut u0, marrow.rect(408.0f32, 105.0f32, 24.0f32, 20.0f32))
+        // Frame 2 with fused-pack outer owner_mod: slot 1 ("jei") must see only slot 2's rect.
+        ui.begin_frame_logical(mut u0, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut u0, "fused_pack")
+        let uh: u64 = rt_slot_new<ui.UiContext>(move u0)
+        defer { let _ = rt_slot_try_drop<ui.UiContext>(uh) }
+
+        let in_mem: u64 = RtC.mrt_alloc_zero(4u64)
+        let out_mem: u64 = RtC.mrt_alloc_zero(64u64)
+        assert in_mem != 0u64 && out_mem != 0u64
+        defer RtC.mrt_free(in_mem)
+        defer RtC.mrt_free(out_mem)
+        let in_buf: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut in_buf, 0u64, 16u32)
+        sys.SysC.msys_mem_write(in_mem, in_buf)
+
+        let rc: i32 = svc_dispatch_with_handles(
+            abi_vtable.SVC_UI,
+            abi_vtable.SVC_ALL_MASK,
+            BMOD_SLOT_FLAG_ACTIVE,
+            0u64,
+            1u32,
+            marrow.OP_UI_EXCLUSIONS,
+            in_mem,
+            4u32,
+            out_mem,
+            64u32,
+            uh,
+            bh,
+        )
+        assert rc == 20i32
+        let out_buf: [u8; 20] = [0u8; 20]
+        sys.SysC.msys_mem_copy(out_mem, mut out_buf)
+        assert wire.get_u32_le(out_buf, 0u64) == 1u32
+        assert wire.get_f32_le(out_buf, 4u64) == 408.0f32
+        assert wire.get_f32_le(out_buf, 8u64) == 105.0f32
+
+        // Outer owner_mod and HostBridge.mod_ids[1] are restored cleanly.
+        let ux: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert ux.owner_mod == "fused_pack"
+        rt_slot_put<ui.UiContext>(uh, move ux)
+        let bx: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert bx.mod_ids[1u64] == "jei"
+        rt_slot_put<HostBridge>(bh, move bx)
     }
 }

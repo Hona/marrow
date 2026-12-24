@@ -1355,3 +1355,72 @@ test "sprite array packs across multiple layers and survives item atlas switches
     assert !has_pending_sprite_uploads(ctx)
     assert !sprite_is_missing(ctx, 8888u64)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_excl_query(mut ctx: UiContext, r: marrow.Rect) -> u32 {
+    register_exclusion(mut ctx, r)
+    let es: layout.ExclusionSet = exclusions(ctx)
+    layout.ExclusionSet.len(es)
+}
+
+test "exclusions stay order-independent across named mods without self-exclusion" {
+    let ctx: UiContext = UiContext.new()
+    let overlay_r: marrow.Rect = marrow.rect(420.0f32, 6.0f32, 214.0f32, 348.0f32)
+    let tab_r: marrow.Rect = marrow.rect(408.0f32, 105.0f32, 24.0f32, 20.0f32)
+    let tab_r2: marrow.Rect = marrow.rect(408.0f32, 130.0f32, 24.0f32, 20.0f32)
+
+    // Frame 1: earlier mod "jei" runs before "mekanism" registers a protruding tab rect.
+    begin_frame(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    assert layout.ExclusionSet.len(exclusions(ctx)) == 0u32
+    register_exclusion(mut ctx, overlay_r)
+    assert right_panel_exclusion_x(ctx) == 420i32
+    set_owner_mod(mut ctx, "mekanism")
+    register_exclusion(mut ctx, tab_r)
+
+    // Frame 2: "jei" sees "mekanism"'s previous-frame tab rect and NOT its own previous-frame rect.
+    begin_frame(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    // right_panel_exclusion_x reads only current-frame exclusions so closing a panel clears immediately.
+    assert right_panel_exclusion_x(ctx) == 0i32
+    set_owner_mod(mut ctx, "jei")
+    let f2_jei: layout.ExclusionSet = exclusions(ctx)
+    assert layout.ExclusionSet.len(f2_jei) == 1u32
+    assert f2_jei.rects[0u64].x == 408.0f32 && f2_jei.rects[0u64].y == 105.0f32
+    assert f2_jei.rects[0u64].w == 24.0f32 && f2_jei.rects[0u64].h == 20.0f32
+    // Registering "jei"'s new rect and querying stays zero-allocation and includes both.
+    let shifted_r: marrow.Rect = marrow.rect(438.0f32, 6.0f32, 196.0f32, 348.0f32)
+    assert zero_alloc_excl_query(mut ctx, shifted_r) == 2u32
+    // "mekanism" emits nothing on frame 2; querying as "mekanism" sees only "jei"'s new rect (no dup, no self).
+    set_owner_mod(mut ctx, "mekanism")
+    let f2_mek: layout.ExclusionSet = exclusions(ctx)
+    assert layout.ExclusionSet.len(f2_mek) == 1u32
+    assert f2_mek.rects[0u64].x == 438.0f32
+
+    // Frame 3: "mekanism" emitted nothing on frame 2, so "jei" sees 0 rects.
+    begin_frame(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    assert layout.ExclusionSet.len(exclusions(ctx)) == 0u32
+
+    // Once a mod emits in the current frame, its stale previous-frame rect is suppressed.
+    set_owner_mod(mut ctx, "alpha")
+    register_exclusion(mut ctx, tab_r)
+    begin_frame(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "alpha")
+    register_exclusion(mut ctx, tab_r2)
+    set_owner_mod(mut ctx, "jei")
+    let f4_jei: layout.ExclusionSet = exclusions(ctx)
+    assert layout.ExclusionSet.len(f4_jei) == 1u32
+    assert f4_jei.rects[0u64].y == 130.0f32
+
+    // Viewport resize and clear_exclusions both drop retained previous-frame rects immediately.
+    begin_frame(mut ctx, 800i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    assert layout.ExclusionSet.len(exclusions(ctx)) == 0u32
+
+    set_owner_mod(mut ctx, "mekanism")
+    register_exclusion(mut ctx, tab_r)
+    begin_frame(mut ctx, 800i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    clear_exclusions(mut ctx)
+    set_owner_mod(mut ctx, "jei")
+    assert layout.ExclusionSet.len(exclusions(ctx)) == 0u32
+}

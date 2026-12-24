@@ -515,11 +515,7 @@ pub fn mrhi_drain_uploads(mut b: HostBridge) needs { sys.SysC } {
             b.mrhi_uploads[done].created = true
         }
         let use_arena: bool = b.mrhi_arena_addr != 0u64
-        let slab_res: u64 = if b.mrhi_arena_slab_bytes > MRHI_ARENA_UPLOAD_RESERVE_BYTES + MRHI_ARENA_MIN_CHUNK_BYTES + 24u64 {
-            MRHI_ARENA_UPLOAD_RESERVE_BYTES
-        } else {
-            0u64
-        }
+        let slab_res: u64 = mrhi_arena_upload_slab_reserve(b)
         if kind == 0u8 {
             let total: u64 = b.mrhi_uploads[done].data.len()
             let data_tmp: Vec<u8> = std.mem.replace<Vec<u8>>(mut b.mrhi_uploads[done].data, Vec.new<u8>())
@@ -1627,10 +1623,540 @@ priv fn mrhi_pick_ui_icon_slot(mut b: HostBridge, ctx: ui.UiContext) -> Option<u
     }
 }
 
+priv const MRHI_FLUID_STYLE_LIQUID: u8 = 0u8
+priv const MRHI_FLUID_STYLE_GAS: u8 = 1u8
+priv const MRHI_FLUID_STYLE_INFUSE: u8 = 2u8
+priv const MRHI_FLUID_STYLE_PIGMENT: u8 = 3u8
+priv const MRHI_FLUID_STYLE_SLURRY: u8 = 4u8
+priv const MRHI_FLUID_ICON_MAX_PNG_BYTES: u64 = 1_048_576u64
+priv const MRHI_FLUID_ICON_MAX_PNG_W: u32 = 1024u32
+priv const MRHI_FLUID_ICON_MAX_PNG_H: u32 = 16384u32
+priv const MRHI_FLUID_ICON_MAX_PNG_PIXELS: u64 = 4_194_304u64
+priv const MRHI_FLUID_ICON_GRAY_MAX_SAT: u8 = 8u8
+
+priv fn mrhi_arena_upload_slab_reserve(b: HostBridge) -> u64 {
+    if b.mrhi_arena_slab_bytes > MRHI_ARENA_UPLOAD_RESERVE_BYTES + MRHI_ARENA_MIN_CHUNK_BYTES + 24u64 {
+        MRHI_ARENA_UPLOAD_RESERVE_BYTES
+    } else {
+        0u64
+    }
+}
+priv const MRHI_VANILLA_WATER_RGBA: u32 = 0x3F76_E4FFu32
+priv const MRHI_VANILLA_LAVA_RGBA: u32 = 0xE86A_17FFu32
+
+priv struct MrhiFluidIconSpec {
+    priv ns: str,
+    priv path: str,
+    priv color_rgba: u32,
+    priv style: u8,
+}
+
+priv fn mrhi_chem_style(kind: u8) -> u8 {
+    if kind == content.CHEM_INFUSE {
+        MRHI_FLUID_STYLE_INFUSE
+    } else if kind == content.CHEM_PIGMENT {
+        MRHI_FLUID_STYLE_PIGMENT
+    } else if kind == content.CHEM_SLURRY {
+        MRHI_FLUID_STYLE_SLURRY
+    } else {
+        MRHI_FLUID_STYLE_GAS
+    }
+}
+
+priv fn mrhi_make_fluid_spec(raw: [u8], name_off: u32, name_len: u32, color_rgba: u32, style: u8) -> Option<MrhiFluidIconSpec> {
+    let view: content.ContentPackView = match content.ContentPackView.open_fast(raw) {
+        .Ok { value } => value,
+        .Err { .. } => return .None,
+    }
+    let full: [u8] = content.ContentPackView.read_str(view, raw, name_off, name_len)
+    if content.split_content_id(full) is .Some((ns, path)) {
+        .Some(MrhiFluidIconSpec { ns: move ns, path: move path, color_rgba: color_rgba, style: style })
+    } else {
+        .Some(MrhiFluidIconSpec { ns: "", path: "", color_rgba: color_rgba, style: style })
+    }
+}
+
+priv fn mrhi_has_mcnt_item(b: HostBridge, key: u64) -> bool {
+    let primary: [u8] = b.sim.content_pack.view_of()
+    if primary.len() > 0u64 && content.find_item(primary, key) is .Some(_) {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < b.extra_content_packs.len() {
+        let raw: [u8] = b.extra_content_packs[i].view_of()
+        if raw.len() > 0u64 && content.find_item(raw, key) is .Some(_) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mrhi_find_fluid_or_chem_exact(raw: [u8], key: u64) -> Option<MrhiFluidIconSpec> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    if content.find_fluid(raw, key) is .Some(fd) {
+        let st: u8 = if fd.is_gas { MRHI_FLUID_STYLE_GAS } else { MRHI_FLUID_STYLE_LIQUID }
+        return mrhi_make_fluid_spec(raw, fd.name_off, fd.name_len, fd.color_rgba, st)
+    }
+    if content.find_chemical(raw, key) is .Some(cd) {
+        return mrhi_make_fluid_spec(raw, cd.name_off, cd.name_len, cd.color_rgba, mrhi_chem_style(cd.kind))
+    }
+    .None
+}
+
+priv fn mrhi_find_fluid_or_chem_folded(raw: [u8], res_kind: u8, id28: u64) -> Option<MrhiFluidIconSpec> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let view: content.ContentPackView = match content.ContentPackView.open_fast(raw) {
+        .Ok { value } => value,
+        .Err { .. } => return .None,
+    }
+    if res_kind == content.RES_KIND_FLUID {
+        let n: u32 = content.ContentPackView.count(view, content.TBL_FLUID)
+        let i: u32 = 0u32
+        while i < n {
+            if content.fluid_at(raw, i) is .Some(fd) {
+                if content.canonical_fold_id28(fd.id_hash).to_u64() == id28 {
+                    let st: u8 = if fd.is_gas { MRHI_FLUID_STYLE_GAS } else { MRHI_FLUID_STYLE_LIQUID }
+                    return mrhi_make_fluid_spec(raw, fd.name_off, fd.name_len, fd.color_rgba, st)
+                }
+            }
+            i += 1u32
+        }
+    } else if res_kind == content.RES_KIND_CHEMICAL {
+        let n: u32 = content.ContentPackView.count(view, content.TBL_CHEMICAL)
+        let i: u32 = 0u32
+        while i < n {
+            if content.chemical_at(raw, i) is .Some(cd) {
+                if content.canonical_fold_id28(cd.id_hash).to_u64() == id28 {
+                    return mrhi_make_fluid_spec(raw, cd.name_off, cd.name_len, cd.color_rgba, mrhi_chem_style(cd.kind))
+                }
+            }
+            i += 1u32
+        }
+    }
+    .None
+}
+
+priv fn mrhi_lookup_fluid_or_chem(b: HostBridge, key: u64) -> Option<MrhiFluidIconSpec> {
+    if key == 0u64 || mrhi_has_mcnt_item(b, key) {
+        return .None
+    }
+    if mrhi_find_fluid_or_chem_exact(b.sim.content_pack.view_of(), key) is .Some(sp) {
+        return .Some(move sp)
+    }
+    let ei: u64 = 0u64
+    while ei < b.extra_content_packs.len() {
+        if mrhi_find_fluid_or_chem_exact(b.extra_content_packs[ei].view_of(), key) is .Some(sp) {
+            return .Some(move sp)
+        }
+        ei += 1u64
+    }
+    let h_water: u64 = std.hash.xxh64("minecraft:water", 0u64)
+    if key == h_water {
+        return .Some(MrhiFluidIconSpec { ns: "minecraft", path: "water", color_rgba: MRHI_VANILLA_WATER_RGBA, style: MRHI_FLUID_STYLE_LIQUID })
+    }
+    let h_lava: u64 = std.hash.xxh64("minecraft:lava", 0u64)
+    if key == h_lava {
+        return .Some(MrhiFluidIconSpec { ns: "minecraft", path: "lava", color_rgba: MRHI_VANILLA_LAVA_RGBA, style: MRHI_FLUID_STYLE_LIQUID })
+    }
+    if content.canonical_from_resource_key_bridge(key) is .Some(ck) {
+        if ck.kind == content.RES_KIND_FLUID || ck.kind == content.RES_KIND_CHEMICAL {
+            if mrhi_find_fluid_or_chem_folded(b.sim.content_pack.view_of(), ck.kind, ck.id_hash) is .Some(sp) {
+                return .Some(move sp)
+            }
+            let fi: u64 = 0u64
+            while fi < b.extra_content_packs.len() {
+                if mrhi_find_fluid_or_chem_folded(b.extra_content_packs[fi].view_of(), ck.kind, ck.id_hash) is .Some(sp) {
+                    return .Some(move sp)
+                }
+                fi += 1u64
+            }
+            if ck.kind == content.RES_KIND_FLUID {
+                if content.canonical_fold_id28(h_water).to_u64() == ck.id_hash {
+                    return .Some(MrhiFluidIconSpec { ns: "minecraft", path: "water", color_rgba: MRHI_VANILLA_WATER_RGBA, style: MRHI_FLUID_STYLE_LIQUID })
+                }
+                if content.canonical_fold_id28(h_lava).to_u64() == ck.id_hash {
+                    return .Some(MrhiFluidIconSpec { ns: "minecraft", path: "lava", color_rgba: MRHI_VANILLA_LAVA_RGBA, style: MRHI_FLUID_STYLE_LIQUID })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn mrhi_unpack_tint_rgba(color_rgba: u32) -> (u32, u32, u32, u32) {
+    if color_rgba == 0u32 {
+        return (255u32, 255u32, 255u32, 255u32)
+    }
+    let r: u32 = (color_rgba >> 24u32) & 0xFFu32
+    let g: u32 = (color_rgba >> 16u32) & 0xFFu32
+    let bl: u32 = (color_rgba >> 8u32) & 0xFFu32
+    let raw_a: u32 = color_rgba & 0xFFu32
+    let a: u32 = if raw_a == 0u32 { 255u32 } else { raw_a }
+    (r, g, bl, a)
+}
+
+priv fn mrhi_has_any_clot(b: HostBridge) -> bool {
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        if b.clot_gens[s] != 0u64 || (b.clot_addrs[s] != 0u64 && b.clot_lens[s] != 0u64) {
+            return true
+        }
+        s += 1u64
+    }
+    false
+}
+
+priv fn mrhi_try_load_clot_png_parts(
+    b: HostBridge,
+    ns: str,
+    dir: str,
+    stem: [u8],
+    suffix: str,
+) -> Option<image.RgbaImage> needs { sys.SysC } {
+    if ns.len() == 0u64 || stem.len() == 0u64 {
+        return .None
+    }
+    let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(17u64 + ns.len() + dir.len() + stem.len() + suffix.len())
+    p.push_str("assets/")
+    p.push_str(ns)
+    p.push_str("/textures/")
+    p.push_str(dir)
+    let si: u64 = 0u64
+    while si < stem.len() {
+        p.push_byte(stem[si])
+        si += 1u64
+    }
+    p.push_str(suffix)
+    let path_hash: u64 = std.hash.xxh64(p.view_of(), 0u64)
+    let probe: [u8; 24] = [0u8; 24]
+    let rc: i64 = clot_slots_copy_asset(b.clot_addrs, b.clot_lens, b.clot_gens, path_hash, mut probe)
+    if rc < 24i64 {
+        return .None
+    }
+    let byte_len: u64 = rc.to_u64()
+    if byte_len > MRHI_FLUID_ICON_MAX_PNG_BYTES {
+        return .None
+    }
+    let .Some((pw, ph)) = png_peek_ihdr_dims(probe) else {
+        return .None
+    }
+    if pw == 0u32 || ph == 0u32
+        || pw > MRHI_FLUID_ICON_MAX_PNG_W
+        || ph > MRHI_FLUID_ICON_MAX_PNG_H
+        || pw.to_u64() * ph.to_u64() > MRHI_FLUID_ICON_MAX_PNG_PIXELS
+    {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    let rc2: i64 = clot_slots_copy_asset(b.clot_addrs, b.clot_lens, b.clot_gens, path_hash, mut buf.view_of_mut())
+    if rc2 != rc {
+        return .None
+    }
+    try {
+        .Some(image.decode_png_rgba8(buf.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn mrhi_rasterize_fluid_png(img: image.RgbaImage, color_rgba: u32, force_tint: bool) -> Option<Vec<u8>> {
+    if img.width == 0u32 || img.height == 0u32 {
+        return .None
+    }
+    // Crop animated vertical strips (for example 16x512) to frame 0 (w x w).
+    let fw: u32 = if img.width < img.height { img.width } else { img.height }
+    let stride: u64 = img.width.to_u64() * 4u64
+    if img.pixels.len() < fw.to_u64() * stride {
+        return .None
+    }
+    let any_visible: bool = false
+    let max_sat: u8 = 0u8
+    let py: u32 = 0u32
+    while py < fw {
+        let row_off: u64 = py.to_u64() * stride
+        let px: u32 = 0u32
+        while px < fw {
+            let off: u64 = row_off + px.to_u64() * 4u64
+            let a: u8 = img.pixels[off + 3u64]
+            if a > 0u8 {
+                any_visible = true
+                if a > 16u8 && !force_tint {
+                    let r: u8 = img.pixels[off]
+                    let g: u8 = img.pixels[off + 1u64]
+                    let bl: u8 = img.pixels[off + 2u64]
+                    let mx_rg: u8 = if r > g { r } else { g }
+                    let mx: u8 = if mx_rg > bl { mx_rg } else { bl }
+                    let mn_rg: u8 = if r < g { r } else { g }
+                    let mn: u8 = if mn_rg < bl { mn_rg } else { bl }
+                    let sat: u8 = mx - mn
+                    if sat > max_sat {
+                        max_sat = sat
+                    }
+                }
+            }
+            px += 1u32
+        }
+        py += 1u32
+    }
+    if !any_visible {
+        return .None
+    }
+    let apply_tint: bool = color_rgba != 0u32 && (force_tint || max_sat <= MRHI_FLUID_ICON_GRAY_MAX_SAT)
+    let (tr, tg, tb, ta): (u32, u32, u32, u32) = if apply_tint {
+        mrhi_unpack_tint_rgba(color_rgba)
+    } else {
+        (255u32, 255u32, 255u32, 255u32)
+    }
+    let cell: u64 = MRHI_UI_ITEM_CELL_PX.to_u64()
+    let fwu: u64 = fw.to_u64()
+    let out: Vec<u8> = Vec.filled<u8>(cell * cell * 4u64, 0u8)
+    let dy: u64 = 0u64
+    while dy < cell {
+        let sy: u64 = (dy * fwu) / cell
+        let src_row: u64 = sy * stride
+        let dst_row: u64 = dy * cell * 4u64
+        let dx: u64 = 0u64
+        while dx < cell {
+            let sx: u64 = (dx * fwu) / cell
+            let so: u64 = src_row + sx * 4u64
+            let doff: u64 = dst_row + dx * 4u64
+            if apply_tint {
+                out[doff] = ((img.pixels[so].to_u32() * tr + 127u32) / 255u32).to_u8()
+                out[doff + 1u64] = ((img.pixels[so + 1u64].to_u32() * tg + 127u32) / 255u32).to_u8()
+                out[doff + 2u64] = ((img.pixels[so + 2u64].to_u32() * tb + 127u32) / 255u32).to_u8()
+                out[doff + 3u64] = ((img.pixels[so + 3u64].to_u32() * ta + 127u32) / 255u32).to_u8()
+            } else {
+                out[doff] = img.pixels[so]
+                out[doff + 1u64] = img.pixels[so + 1u64]
+                out[doff + 2u64] = img.pixels[so + 2u64]
+                out[doff + 3u64] = img.pixels[so + 3u64]
+            }
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+    .Some(move out)
+}
+
+priv fn mrhi_try_vfs_fluid_cand(
+    b: HostBridge,
+    ns: str,
+    dir: str,
+    stem: [u8],
+    suffix: str,
+    color_rgba: u32,
+    force_tint: bool,
+) -> Option<Vec<u8>> needs { sys.SysC } {
+    if mrhi_try_load_clot_png_parts(b, ns, dir, stem, suffix) is .Some(img) {
+        return mrhi_rasterize_fluid_png(img, color_rgba, force_tint)
+    }
+    .None
+}
+
+priv fn mrhi_try_vfs_fluid_icon(b: HostBridge, spec: MrhiFluidIconSpec) -> Option<Vec<u8>> needs { sys.SysC } {
+    if spec.ns.len() == 0u64 || spec.path.len() == 0u64 || !mrhi_has_any_clot(b) {
+        return .None
+    }
+    let pb: [u8] = spec.path
+    let col: u32 = spec.color_rgba
+    if spec.style == MRHI_FLUID_STYLE_INFUSE {
+        if mrhi_try_vfs_fluid_cand(b, spec.ns, "infuse_type/", pb, ".png", col, false) is .Some(px) { return .Some(move px) }
+        if mrhi_try_vfs_fluid_cand(b, spec.ns, "infuse_type/", "base", ".png", col, true) is .Some(px) { return .Some(move px) }
+        return mrhi_try_vfs_fluid_cand(b, spec.ns, "liquid/", "liquid", ".png", col, true)
+    }
+    if spec.style == MRHI_FLUID_STYLE_PIGMENT {
+        if mrhi_try_vfs_fluid_cand(b, spec.ns, "pigment/", pb, ".png", col, false) is .Some(px) { return .Some(move px) }
+        if mrhi_try_vfs_fluid_cand(b, spec.ns, "pigment/", "base", ".png", col, true) is .Some(px) { return .Some(move px) }
+        return mrhi_try_vfs_fluid_cand(b, spec.ns, "liquid/", "liquid", ".png", col, true)
+    }
+    if spec.style == MRHI_FLUID_STYLE_SLURRY {
+        if mrhi_try_vfs_fluid_cand(b, spec.ns, "slurry/", pb, ".png", col, false) is .Some(px) { return .Some(move px) }
+        let dirty: bool = rt_bytes_starts_with(pb, 0u64, "dirty_")
+        let first: str = if dirty { "dirty" } else { "clean" }
+        let second: str = if dirty { "clean" } else { "dirty" }
+        if mrhi_try_vfs_fluid_cand(b, spec.ns, "slurry/", first, ".png", col, true) is .Some(px) { return .Some(move px) }
+        if mrhi_try_vfs_fluid_cand(b, spec.ns, "slurry/", second, ".png", col, true) is .Some(px) { return .Some(move px) }
+        return mrhi_try_vfs_fluid_cand(b, spec.ns, "liquid/", "liquid", ".png", col, true)
+    }
+    let lo: u64 = if rt_bytes_starts_with(pb, 0u64, "fluid_") { 6u64 } else { 0u64 }
+    let hi: u64 = pb.len()
+    if hi >= lo + 6u64 && rt_bytes_ends_with(pb[lo..hi], "_still") {
+        hi -= 6u64
+    } else if hi >= lo + 8u64 && rt_bytes_ends_with(pb[lo..hi], "_flowing") {
+        hi -= 8u64
+    }
+    let base: [u8] = if hi > lo { pb[lo..hi] } else { pb }
+    if mrhi_try_vfs_fluid_cand(b, spec.ns, "block/", base, "_still.png", col, false) is .Some(px) { return .Some(move px) }
+    if base.len() != pb.len() {
+        if mrhi_try_vfs_fluid_cand(b, spec.ns, "block/", pb, "_still.png", col, false) is .Some(px) { return .Some(move px) }
+    }
+    if mrhi_try_vfs_fluid_cand(b, spec.ns, "block/fluid/", base, "_still.png", col, false) is .Some(px) { return .Some(move px) }
+    if mrhi_try_vfs_fluid_cand(b, spec.ns, "fluid/", base, "_still.png", col, false) is .Some(px) { return .Some(move px) }
+    if mrhi_try_vfs_fluid_cand(b, spec.ns, "liquid/", base, ".png", col, false) is .Some(px) { return .Some(move px) }
+    if mrhi_try_vfs_fluid_cand(b, spec.ns, "liquid/", base, "_still.png", col, false) is .Some(px) { return .Some(move px) }
+    if mrhi_try_vfs_fluid_cand(b, spec.ns, "block/", base, ".png", col, false) is .Some(px) { return .Some(move px) }
+    if mrhi_try_vfs_fluid_cand(b, spec.ns, "fluid/", base, ".png", col, false) is .Some(px) { return .Some(move px) }
+    if spec.style == MRHI_FLUID_STYLE_GAS {
+        if mrhi_try_vfs_fluid_cand(b, spec.ns, "gas/", base, ".png", col, false) is .Some(px) { return .Some(move px) }
+    }
+    mrhi_try_vfs_fluid_cand(b, spec.ns, "liquid/", "liquid", ".png", col, true)
+}
+
+priv fn mrhi_shade_channel(ch: u32, shade: u32) -> u8 {
+    if shade <= 256u32 {
+        return ((ch * shade + 128u32) >> 8u32).to_u8()
+    }
+    let raw_lift: u32 = shade - 256u32
+    let lift: u32 = if raw_lift > 128u32 { 128u32 } else { raw_lift }
+    let v: u32 = ch + (((255u32 - ch) * lift + 128u32) >> 8u32)
+    (if v > 255u32 { 255u32 } else { v }).to_u8()
+}
+
+priv fn mrhi_synth_fluid_icon_rgba8(spec: MrhiFluidIconSpec) -> Vec<u8> {
+    let (tr, tg, tb, ta): (u32, u32, u32, u32) = mrhi_unpack_tint_rgba(spec.color_rgba)
+    let is_dirty: bool = rt_bytes_starts_with(spec.path, 0u64, "dirty_")
+    let cell: u32 = MRHI_UI_ITEM_CELL_PX
+    let tile: u32 = 16u32
+    let scale: u32 = cell / tile
+    let out: Vec<u8> = Vec.filled<u8>((cell * cell * 4u32).to_u64(), 0u8)
+    let py: u32 = 0u32
+    while py < tile {
+        let px: u32 = 0u32
+        while px < tile {
+            let h: u32 = ((px * 37u32 + py * 17u32 + (px ^ py) * 13u32) ^ (py * 53u32)) & 15u32
+            let shade: u32 = 256u32
+            let a_mul: u32 = 255u32
+            if spec.style == MRHI_FLUID_STYLE_GAS {
+                let shift: u32 = if (py & 2u32) != 0u32 { 4u32 } else { 0u32 }
+                let band: u32 = (px + py * 3u32 + shift) & 15u32
+                let corner: bool = (px == 0u32 || px == 15u32) && (py == 0u32 || py == 15u32)
+                let edge: bool = px == 0u32 || px == 15u32 || py == 0u32 || py == 15u32
+                shade = if band < 4u32 {
+                    316u32
+                } else if band < 8u32 {
+                    284u32
+                } else if band < 12u32 {
+                    248u32
+                } else {
+                    224u32
+                }
+                a_mul = if corner {
+                    140u32
+                } else if edge {
+                    196u32
+                } else if band >= 12u32 {
+                    216u32
+                } else {
+                    244u32
+                }
+            } else if spec.style == MRHI_FLUID_STYLE_SLURRY {
+                let base_s: u32 = if is_dirty { 212u32 } else { 252u32 }
+                let rip: u32 = (px + (py >> 1u32) * 3u32) & 7u32
+                shade = if h == 0u32 || h == 7u32 {
+                    if is_dirty { 148u32 } else { 320u32 }
+                } else if h == 3u32 || h == 11u32 {
+                    if is_dirty { 268u32 } else { 204u32 }
+                } else if rip < 2u32 {
+                    base_s + 24u32
+                } else if rip == 5u32 {
+                    base_s - 24u32
+                } else {
+                    base_s
+                }
+            } else if spec.style == MRHI_FLUID_STYLE_INFUSE {
+                let d: u32 = (px + py) & 7u32
+                let ad: u32 = (px + 16u32 - py) & 7u32
+                shade = if d == 0u32 && ad < 2u32 {
+                    336u32
+                } else if d < 2u32 {
+                    296u32
+                } else if ad == 4u32 {
+                    208u32
+                } else if d >= 5u32 {
+                    228u32
+                } else {
+                    256u32
+                }
+            } else if spec.style == MRHI_FLUID_STYLE_PIGMENT {
+                let dx_i: i32 = px.to_i32() * 2i32 - 15i32
+                let dy_i: i32 = py.to_i32() * 2i32 - 15i32
+                let r2: u32 = (dx_i * dx_i + dy_i * dy_i).to_u32()
+                let ring: u32 = (r2 / 28u32 + ((px ^ py) & 1u32)) & 3u32
+                shade = if ring == 0u32 {
+                    300u32
+                } else if ring == 1u32 {
+                    264u32
+                } else if ring == 2u32 {
+                    224u32
+                } else {
+                    244u32
+                }
+            } else {
+                let wave_x: u32 = (px + (py / 3u32) * 5u32 + (py & 1u32) * 2u32) & 15u32
+                let row_m: u32 = py % 3u32
+                shade = if row_m == 0u32 && wave_x < 5u32 {
+                    304u32
+                } else if row_m == 0u32 && wave_x >= 9u32 && wave_x < 12u32 {
+                    284u32
+                } else if row_m == 2u32 && wave_x >= 3u32 && wave_x < 8u32 {
+                    216u32
+                } else if h < 3u32 {
+                    236u32
+                } else {
+                    256u32
+                }
+                if py == 0u32 {
+                    shade += 18u32
+                } else if py == 15u32 {
+                    shade = if shade > 28u32 { shade - 28u32 } else { 0u32 }
+                }
+            }
+            let r8: u8 = mrhi_shade_channel(tr, shade)
+            let g8: u8 = mrhi_shade_channel(tg, shade)
+            let b8: u8 = mrhi_shade_channel(tb, shade)
+            let a_raw: u32 = (ta * a_mul + 127u32) / 255u32
+            let a8: u8 = (if ta > 0u32 && a_raw == 0u32 { 1u32 } else { a_raw }).to_u8()
+            let by: u32 = 0u32
+            while by < scale {
+                let dst_row: u64 = ((py * scale + by) * cell * 4u32).to_u64()
+                let bx: u32 = 0u32
+                while bx < scale {
+                    let doff: u64 = dst_row + ((px * scale + bx) * 4u32).to_u64()
+                    out[doff] = r8
+                    out[doff + 1u64] = g8
+                    out[doff + 2u64] = b8
+                    out[doff + 3u64] = a8
+                    bx += 1u32
+                }
+                by += 1u32
+            }
+            px += 1u32
+        }
+        py += 1u32
+    }
+    out
+}
+
+priv fn mrhi_build_fluid_or_chem_icon_rgba8(b: HostBridge, key: u64) -> Option<Vec<u8>> needs { sys.SysC } {
+    let .Some(spec) = mrhi_lookup_fluid_or_chem(b, key) else {
+        return .None
+    }
+    if mrhi_try_vfs_fluid_icon(b, spec) is .Some(px) {
+        return .Some(move px)
+    }
+    .Some(mrhi_synth_fluid_icon_rgba8(spec))
+}
+
 priv fn mrhi_emit_missing_ui_icons(mut b: HostBridge, mut ctx: ui.UiContext) needs { sys.SysC } {
     if b.mrhi_arena_addr == 0u64 || ctx.missing_icons.len() == 0u64 {
         return
     }
+    let slab_res: u64 = mrhi_arena_upload_slab_reserve(b)
     let miss: Vec<u64> = ui.drain_missing_icons(mut ctx)
     let emitted: u32 = 0u32
     let mi: u64 = 0u64
@@ -1643,30 +2169,61 @@ priv fn mrhi_emit_missing_ui_icons(mut b: HostBridge, mut ctx: ui.UiContext) nee
             let .Some(slot) = mrhi_pick_ui_icon_slot(mut b, ctx) else {
                 break
             }
-            let rec: [u8; 24] = [0u8; 24]
-            wire.put_u32_le(mut rec, 0u64, MRHI_RES_BAKE_ITEM_ICON)
-            wire.put_u32_le(mut rec, 4u64, rhi.MRHI_HANDLE_TEX_UI_ITEM)
-            wire.put_u32_le(mut rec, 8u64, slot)
-            wire.put_u32_le(mut rec, 12u64, 0u32)
-            wire.put_u64_le(mut rec, 16u64, key)
-            if !mrhi_try_push_upload(b, rec) {
-                break
-            }
-            if b.mrhi_ui_icon_next_slot < MRHI_UI_ITEM_MAX_SLOTS
-                && slot == b.mrhi_ui_icon_next_slot
-            {
-                b.mrhi_ui_icon_next_slot = slot + 1u32
-            }
             let x0: u64 = ((slot % MRHI_UI_ITEM_COLS) * MRHI_UI_ITEM_CELL_PX).to_u64()
             let y0: u64 = ((slot / MRHI_UI_ITEM_COLS) * MRHI_UI_ITEM_CELL_PX).to_u64()
             let dim: u64 = MRHI_UI_ITEM_ATLAS_DIM.to_u64()
             let u0: u16 = ((x0 * 65535u64 + dim / 2u64) / dim).to_u16()
             let u1: u16 = (((x0 + MRHI_UI_ITEM_CELL_PX.to_u64()) * 65535u64 + dim / 2u64) / dim).to_u16()
-            // Renderpearl item-icon scratch render target is bottom-up, so v0 > v1 maps top->bottom.
-            let v_bot: u16 = ((y0 * 65535u64 + dim / 2u64) / dim).to_u16()
-            let v_top: u16 = (((y0 + MRHI_UI_ITEM_CELL_PX.to_u64()) * 65535u64 + dim / 2u64) / dim).to_u16()
-            ui.register_item_icon_uv_slot(mut ctx, key, slot.to_u16(), key, 0u8, u0, v_top, u1, v_bot)
-            emitted += 1u32
+            let v_lo: u16 = ((y0 * 65535u64 + dim / 2u64) / dim).to_u16()
+            let v_hi: u16 = (((y0 + MRHI_UI_ITEM_CELL_PX.to_u64()) * 65535u64 + dim / 2u64) / dim).to_u16()
+            if mrhi_build_fluid_or_chem_icon_rgba8(b, key) is .Some(rgba) {
+                // Push directly onto the arena/clientCmd ring in strict FIFO order with
+                // RES_BAKE_ITEM_ICON; stop and re-queue on backpressure before committing slot/UV.
+                let wh: [u8; 24] = [0u8; 24]
+                wire.put_u32_le(mut wh, 0u64, MRHI_RES_WRITE_TEXTURE_SUBRECT)
+                wire.put_u32_le(mut wh, 4u64, rhi.MRHI_HANDLE_TEX_UI_ITEM)
+                wire.put_u32_le(mut wh, 8u64, x0.to_u32())
+                wire.put_u32_le(mut wh, 12u64, y0.to_u32())
+                wire.put_u32_le(mut wh, 16u64, MRHI_UI_ITEM_CELL_PX)
+                wire.put_u32_le(mut wh, 20u64, MRHI_UI_ITEM_CELL_PX)
+                if !mrhi_try_push_arena_parts(
+                    mut b,
+                    wire.CMD_MRHI_RESOURCE,
+                    0u16,
+                    wh,
+                    rgba.view_of(),
+                    slab_res,
+                    MRHI_UPLOAD_RESERVE_BYTES,
+                ) {
+                    break
+                }
+                if b.mrhi_ui_icon_next_slot < MRHI_UI_ITEM_MAX_SLOTS
+                    && slot == b.mrhi_ui_icon_next_slot
+                {
+                    b.mrhi_ui_icon_next_slot = slot + 1u32
+                }
+                // RES_WRITE_TEXTURE_SUBRECT uploads rows top-down, so v0 < v1 maps top->bottom.
+                ui.register_item_icon_uv_slot(mut ctx, key, slot.to_u16(), key, 0u8, u0, v_lo, u1, v_hi)
+                emitted += 1u32
+            } else {
+                let rec: [u8; 24] = [0u8; 24]
+                wire.put_u32_le(mut rec, 0u64, MRHI_RES_BAKE_ITEM_ICON)
+                wire.put_u32_le(mut rec, 4u64, rhi.MRHI_HANDLE_TEX_UI_ITEM)
+                wire.put_u32_le(mut rec, 8u64, slot)
+                wire.put_u32_le(mut rec, 12u64, 0u32)
+                wire.put_u64_le(mut rec, 16u64, key)
+                if !mrhi_try_push_upload(b, rec) {
+                    break
+                }
+                if b.mrhi_ui_icon_next_slot < MRHI_UI_ITEM_MAX_SLOTS
+                    && slot == b.mrhi_ui_icon_next_slot
+                {
+                    b.mrhi_ui_icon_next_slot = slot + 1u32
+                }
+                // Renderpearl item-icon scratch render target is bottom-up, so v0 > v1 maps top->bottom.
+                ui.register_item_icon_uv_slot(mut ctx, key, slot.to_u16(), key, 0u8, u0, v_hi, u1, v_lo)
+                emitted += 1u32
+            }
         }
         mi += 1u64
     }
@@ -1763,8 +2320,8 @@ pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sy
             si += 1u64
         }
     }
-    mrhi_emit_missing_ui_icons(mut b_sl5[0u64], mut ctx_sl4[0u64])
     mrhi_drain_uploads(mut b_sl5[0u64])
+    mrhi_emit_missing_ui_icons(mut b_sl5[0u64], mut ctx_sl4[0u64])
 
     let drew: bool = false
     if count > 0u32 && ctx_sl4[0u64].inst_bytes_48.len() >= count.to_u64() * 48u64 {

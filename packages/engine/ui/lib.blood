@@ -909,6 +909,10 @@ pub struct UiContext {
     priv tooltip_anchor_x: f32
     priv tooltip_anchor_y: f32
     priv excl: layout.ExclusionSet
+    priv excl_owners: Vec<u64>
+    priv prev_excl_rects: Vec<layout.Rect>
+    priv prev_excl_owners: Vec<u64>
+    priv prev_excl_count: u32
     priv capture_mouse: bool
     priv hover_id: str
     priv hover_ms: u32
@@ -1130,6 +1134,10 @@ pub fn UiContext.new() -> UiContext {
         tooltip_anchor_x: 0.0f32
         tooltip_anchor_y: 0.0f32
         excl: layout.ExclusionSet.new()
+        excl_owners: Vec.filled<u64>(64u64, 0u64)
+        prev_excl_rects: Vec.filled<layout.Rect>(64u64, layout.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+        prev_excl_owners: Vec.filled<u64>(64u64, 0u64)
+        prev_excl_count: 0u32
         capture_mouse: false
         hover_id: ""
         hover_ms: 0u32
@@ -1561,6 +1569,7 @@ pub fn begin_frame(
     } else {
         1.0f32
     }
+    let excl_vp_same: bool = ctx.width == safe_w && ctx.height == safe_h && ctx.gui_scale == safe_scale
     ctx.width = safe_w
     ctx.height = safe_h
     ctx.gui_scale = safe_scale
@@ -1664,6 +1673,33 @@ pub fn begin_frame(
     ctx.tooltip_active = false
     ctx.tooltip_lines.clear()
     ctx.drag_icon_drawn = false
+    ctx.prev_excl_count = 0u32
+    let own_cap: u64 = ctx.excl_owners.len()
+    let prev_cap: u64 = if ctx.prev_excl_rects.len() < ctx.prev_excl_owners.len() {
+        ctx.prev_excl_rects.len()
+    } else {
+        ctx.prev_excl_owners.len()
+    }
+    if excl_vp_same && safe_w > 0i32 && safe_h > 0i32 {
+        let en: u64 = layout.ExclusionSet.len(ctx.excl).to_u64()
+        let ei: u64 = 0u64
+        let pi: u64 = 0u64
+        while ei < en && ei < own_cap && pi < prev_cap {
+            let ow: u64 = ctx.excl_owners[ei]
+            if ow != 0u64 {
+                ctx.prev_excl_rects[pi] = ctx.excl.rects[ei]
+                ctx.prev_excl_owners[pi] = ow
+                pi += 1u64
+            }
+            ei += 1u64
+        }
+        ctx.prev_excl_count = pi.to_u32()
+    }
+    let eci: u64 = 0u64
+    while eci < own_cap {
+        ctx.excl_owners[eci] = 0u64
+        eci += 1u64
+    }
     layout.ExclusionSet.clear(mut ctx.excl)
     std.mem.swap<Vec<marrow.Rect>>(mut ctx.popover_rects, mut ctx.prev_popover_rects)
     ctx.popover_rects.clear()

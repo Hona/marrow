@@ -1153,6 +1153,8 @@ pub struct RuntimeCore {
     pub bsv2_was_trans_active: bool
     /// Previous `HOOK_HUD_2D` value of `shader_host.drawer_open` for `OUT_GRAB_CURSOR` edge detection.
     pub shader_prev_drawer_open: bool
+    /// Previous `HOOK_HUD_2D` value of `HF_MC_SCREEN_OPEN != 0` to drop retained exclusions on screen close.
+    pub hud_prev_screen_open: bool
     /// Monotonic nanosecond timestamp of the last `HOOK_FRAME_BEGIN` shader transition step.
     pub shader_last_frame_ns: u64
     /// Monotonic sequence number assigned to emitted `BSZN` v1 `.bszp` notifications.
@@ -2270,6 +2272,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         bsv2_was_active: false,
         bsv2_was_trans_active: false,
         shader_prev_drawer_open: false,
+        hud_prev_screen_open: false,
         shader_last_frame_ns: 0u64,
         bszp_seq: 0u32,
         bszp_last_req_sig: "",

@@ -511,12 +511,31 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             discardStreams(pendingUiStreams);
             return 0;
         }
+        GpuTextureView color = rt.getColorTextureView();
+        GpuTextureView depth = rt.getDepthTextureView();
+        // Drain pendingResources before iconBaker.drain so RES_WRITE_TEXTURE_SUBRECT and
+        // RES_BAKE_ITEM_ICON apply in strict FIFO order (both I -> F and F -> I keep the latest owner).
+        if (!pendingResources.isEmpty()) {
+            activeDevice = device;
+            mainColorView = color;
+            mainDepthView = depth;
+            activeIsUi = true;
+            try {
+                ensurePipelineFormats(color, depth);
+                drainResourceCommands(device, device.createCommandEncoder(), runtime);
+            } finally {
+                activeDevice = null;
+                mainColorView = null;
+                mainDepthView = null;
+                activeIsUi = false;
+            }
+        }
         if (iconBaker.hasPending()) {
             iconBaker.drain(mc, device, this, runtime);
         }
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
         // Defer encoder.submit() to Minecraft.renderFrame() to avoid a mid-frame GPU drain on the singleton encoder.
-        int cmds = flushQueue(pendingUiStreams, device, rt.getColorTextureView(), rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime, true, false, false);
+        int cmds = flushQueue(pendingUiStreams, device, color, depth, rt.width, rt.height, rfs, runtime, true, false, false);
         if (!pendingScreenshots.isEmpty() && runtime != null && runtime.gameDir() != null) {
             serviceScreenshots(device, rt.getColorTextureView().texture(), rt.width, rt.height, runtime);
         }
@@ -710,13 +729,6 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 markArenaConsumed(record);
                 return;
             }
-            if (sub == RES_BAKE_ITEM_ICON) {
-                int slot = bb0.getInt(8);
-                long itemKey = bb0.getLong(16);
-                iconBaker.enqueue(slot, itemKey);
-                markArenaConsumed(record);
-                return;
-            }
             if (sub == RES_CAPTURE_SCREENSHOT) {
                 long seq = Integer.toUnsignedLong(bb0.getInt(4));
                 pendingScreenshots.add(new ScreenshotReq(seq, bb0.getInt(8), bb0.getInt(12), bb0.getInt(16), bb0.getInt(20)));
@@ -844,15 +856,41 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     int y = bb.getInt();
                     int w = bb.getInt();
                     int rows = bb.getInt();
-                    GpuTexture t = textures.get(handle);
-                    if (t == null || x < 0 || y < 0 || w <= 0 || rows <= 0) continue;
-                    int tw = t.getWidth(0), th = t.getHeight(0);
-                    if (x > tw || w > tw - x || y > th || rows > th - y) continue;
+                    if (x < 0 || y < 0 || w <= 0 || rows <= 0) continue;
                     long need = (long) w * (long) rows * 4L;
                     if (need != (long) (recLen - 24)) continue;
+                    GpuTexture t = textures.get(handle);
+                    int tw;
+                    int th;
+                    if (t == null) {
+                        if (handle != HANDLE_TEX_UI_ITEM) continue;
+                        // Validate bounds before lazily allocating the 64 MiB 4096x4096 atlas.
+                        tw = RenderpearlItemIconBaker.ATLAS_DIM;
+                        th = RenderpearlItemIconBaker.ATLAS_DIM;
+                        if (x > tw || w > tw - x || y > th || rows > th - y) continue;
+                        t = iconBaker.ensureAtlas(device, encoder, this);
+                    } else {
+                        tw = t.getWidth(0);
+                        th = t.getHeight(0);
+                        if (x > tw || w > tw - x || y > th || rows > th - y) continue;
+                    }
+                    if (handle == HANDLE_TEX_UI_ITEM
+                            && (x % RenderpearlItemIconBaker.CELL_PX) == 0
+                            && (y % RenderpearlItemIconBaker.CELL_PX) == 0) {
+                        int slot = (y / RenderpearlItemIconBaker.CELL_PX) * RenderpearlItemIconBaker.COLS
+                            + (x / RenderpearlItemIconBaker.CELL_PX);
+                        iconBaker.cancel(slot);
+                    }
                     ByteBuffer d = directSlice(rec, 24, (int) need);
                     encoder.writeToTexture(t, d, 0, 0, x, y, w, rows);
                     encoded = true;
+                } else if (subop == RES_BAKE_ITEM_ICON && recLen >= 24) {
+                    if (handle == HANDLE_TEX_UI_ITEM) {
+                        int slot = bb.getInt();
+                        bb.getInt(); // reserved
+                        long itemKey = bb.getLong();
+                        iconBaker.enqueue(slot, itemKey);
+                    }
                 } else if (subop == RES_DESTROY_TEXTURE) {
                     destroyTexture(handle);
                 }

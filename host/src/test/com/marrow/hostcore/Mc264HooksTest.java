@@ -1936,6 +1936,14 @@ public final class Mc264HooksTest {
         }
         check(q.isEmpty() && q.size() == 0, "all 4,096 coalesced entries drained in FIFO order");
 
+        // remove() drops a single queued slot without disturbing remaining FIFO entries.
+        check(!q.remove(-1) && !q.remove(4096) && !q.remove(3), "remove ignores invalid or absent slot");
+        check(q.enqueue(3, 30L) && q.enqueue(4, 40L) && q.enqueue(5, 50L), "enqueue before remove");
+        check(q.remove(4) && !q.remove(4) && q.size() == 2, "remove cancels queued slot once");
+        check(new PendingBakeQueue.BakeReq(3, 30L).equals(q.poll()), "slot 3 remains first after remove");
+        check(new PendingBakeQueue.BakeReq(5, 50L).equals(q.poll()), "slot 5 remains second after remove");
+        check(q.isEmpty(), "queue empty after draining remaining slots");
+
         // clear() resets entries and volatile size.
         check(q.enqueue(1, 7L) && q.enqueue(4095, 8L), "enqueue before clear");
         q.clear();
@@ -3379,7 +3387,7 @@ public final class Mc264HooksTest {
             "discovered canonical + additive CMD_* opcodes, got " + cmdNameByOp.size());
 
         // Ensure Mc264Hooks does not route into legacy MarrowBridge hook callbacks
-        // (only wrapPackSources and clampTooltipScreenWidth).
+        // (only wrapPackSources, clampTooltipScreenWidth, and clampToastRightX).
         String mc264HooksRaw = Files.readString(
             mainDir.resolve("com/marrow/hostcore/Mc264Hooks.java"), StandardCharsets.UTF_8);
         check(!mc264HooksRaw.contains("\"onWorldPre\"")
@@ -4463,15 +4471,132 @@ public final class Mc264HooksTest {
         }
     }
 
+    /** Probe interface implemented by the synthetic {@code ToastManager} test class. */
+    public interface ToastClampProbe {
+        int observedWidth(int guiWidth);
+    }
+
+    private static boolean clampsToastGuiWidth(byte[] classBytes) {
+        ClassModel cm = ClassFile.of().parse(classBytes);
+        for (java.lang.classfile.MethodModel mm : cm.methods()) {
+            if (!"extractRenderState".equals(mm.methodName().stringValue())
+                || !Mc264Hooks.DESC_TOAST_EXTRACT.equals(mm.methodType().stringValue())
+                || mm.code().isEmpty()) {
+                continue;
+            }
+            java.lang.classfile.Instruction prev = null;
+            for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                if (!(el instanceof java.lang.classfile.Instruction insn)) {
+                    continue;
+                }
+                if (prev instanceof java.lang.classfile.instruction.InvokeInstruction pInv
+                    && Mc264Hooks.CLS_GUI_GRAPHICS_EXTRACTOR.equals(pInv.owner().asInternalName())
+                    && "guiWidth".equals(pInv.name().stringValue())
+                    && "()I".equals(pInv.type().stringValue())) {
+                    return insn instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                        && Mc264Hooks.BRIDGE.equals(inv.owner().asInternalName())
+                        && "clampToastRightX".equals(inv.name().stringValue())
+                        && "(I)I".equals(inv.type().stringValue());
+                }
+                prev = insn;
+            }
+        }
+        return false;
+    }
+
+    private static void testToastManagerRightXClampHook() throws Exception {
+        ClassDesc cdGfx = ClassDesc.ofInternalName(Mc264Hooks.CLS_GUI_GRAPHICS_EXTRACTOR);
+        ClassDesc cdTm = ClassDesc.ofInternalName(Mc264Hooks.CLS_TOAST_MANAGER);
+        ClassDesc cdProbe = ClassDesc.ofInternalName("com/marrow/hostcore/Mc264HooksTest$ToastClampProbe");
+        MethodTypeDesc mtdInitInt = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int);
+        MethodTypeDesc mtdInt = MethodTypeDesc.of(ConstantDescs.CD_int);
+        MethodTypeDesc mtdExtract = MethodTypeDesc.ofDescriptor(Mc264Hooks.DESC_TOAST_EXTRACT);
+        MethodTypeDesc mtdProbe = MethodTypeDesc.of(ConstantDescs.CD_int, ConstantDescs.CD_int);
+
+        byte[] gfxRaw = ClassFile.of().build(cdGfx, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withField("w", ConstantDescs.CD_int, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
+            cb.withMethodBody("<init>", mtdInitInt, ClassFile.ACC_PUBLIC, c ->
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void)
+                    .aload(0).iload(1).putfield(cdGfx, "w", ConstantDescs.CD_int)
+                    .return_());
+            cb.withMethodBody("guiWidth", mtdInt, ClassFile.ACC_PUBLIC, c ->
+                c.aload(0).getfield(cdGfx, "w", ConstantDescs.CD_int).ireturn());
+        });
+        byte[] tmRaw = ClassFile.of().build(cdTm, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withInterfaceSymbols(cdProbe);
+            cb.withField("lastWidth", ConstantDescs.CD_int, ClassFile.ACC_PRIVATE);
+            cb.withMethodBody("<init>", ConstantDescs.MTD_void, ClassFile.ACC_PUBLIC, c ->
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void).return_());
+            cb.withMethodBody("extractRenderState", mtdExtract, ClassFile.ACC_PUBLIC, c ->
+                c.aload(1).invokevirtual(cdGfx, "guiWidth", mtdInt).istore(2)
+                    .aload(0).iload(2).putfield(cdTm, "lastWidth", ConstantDescs.CD_int)
+                    .return_());
+            cb.withMethodBody("observedWidth", mtdProbe, ClassFile.ACC_PUBLIC, c ->
+                c.aload(0).new_(cdGfx).dup().iload(1).invokespecial(cdGfx, "<init>", mtdInitInt)
+                    .invokevirtual(cdTm, "extractRenderState", mtdExtract)
+                    .aload(0).getfield(cdTm, "lastWidth", ConstantDescs.CD_int).ireturn());
+        });
+
+        Map<String, byte[]> map = new HashMap<>();
+        map.put(Mc264Hooks.CLS_GUI_GRAPHICS_EXTRACTOR.replace('/', '.'), gfxRaw);
+        String tmBin = Mc264Hooks.CLS_TOAST_MANAGER.replace('/', '.');
+        map.put(tmBin, tmRaw);
+
+        ClassHierarchyResolver resolver = resolverForByteMap(map);
+        check(Mc264Hooks.patchClass(Mc264Hooks.CLS_TOAST_MANAGER, tmRaw, true, resolver) == null,
+            "dedicated server does not patch ToastManager");
+        byte[] patched = Mc264Hooks.patchClass(Mc264Hooks.CLS_TOAST_MANAGER, tmRaw, false, false, false, resolver);
+        check(patched != null && patched.length > 0, "base client (agent=false) patches ToastManager");
+        List<VerifyError> errs = ClassFileHooker.verify(patched, resolver);
+        check(errs.isEmpty(), "synthetic ToastManager clamp verifies: " + errs);
+        check(clampsToastGuiWidth(patched),
+            "synthetic ToastManager.extractRenderState filters guiWidth() through clampToastRightX");
+        map.put(tmBin, patched);
+
+        int prevExcl = MarrowBridge.rightExclusionX;
+        int[][] cases = {
+            { 640, 0, 640 },
+            { 640, -5, 640 },
+            { 640, 169, 640 }, // lim = 163 (< 164) -> unchanged, never clips 160px toast off left edge
+            { 640, 170, 164 }, // lim = 164 -> clamped (toast x = 4..164)
+            { 640, 422, 416 }, // lim = 416 -> clamped (toast x = 256..416, clear of right overlay)
+            { 640, 640, 634 }, // lim = 634 -> clamped
+            { 640, 700, 640 }, // lim = 694 (>= 640) -> unchanged
+            { 320, 160, 320 }, // narrow window, lim = 154 (< 164) -> unchanged
+        };
+        try {
+            ClassLoader cl = new ByteMapClassLoader(map, Mc264HooksTest.class.getClassLoader());
+            Class<?> cls = Class.forName(tmBin, true, cl);
+            java.lang.invoke.MethodHandle ctor = java.lang.invoke.MethodHandles.publicLookup()
+                .findConstructor(cls, java.lang.invoke.MethodType.methodType(void.class));
+            ToastClampProbe probe;
+            try {
+                probe = (ToastClampProbe) ctor.invoke();
+            } catch (Throwable t) {
+                throw new AssertionError("failed to instantiate " + tmBin, t);
+            }
+            for (int[] tc : cases) {
+                MarrowBridge.setRightExclusionX(tc[1]);
+                int got = probe.observedWidth(tc[0]);
+                check(got == tc[2],
+                    "ToastManager w=" + tc[0] + " excl=" + tc[1] + " expected " + tc[2] + ", got " + got);
+            }
+        } finally {
+            MarrowBridge.setRightExclusionX(prevExcl);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 21, "expected 21 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 47,
-            "expected 47 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 48,
-            "expected 48 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 49, "expected 49 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 48,
+            "expected 48 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 49,
+            "expected 49 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 50, "expected 50 client target classes, got " + clientTargets.size());
         for (String cls : List.of(
             Mc264Hooks.CLS_ENTITY,
             Mc264Hooks.CLS_SERVER_PLAYER,
@@ -4536,12 +4661,27 @@ public final class Mc264HooksTest {
                 "client hooks " + ttCls + ".positionTooltip with clampTooltipScreenWidth");
         }
         testTooltipScreenWidthClampHooks();
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TOAST_MANAGER, false, false, false),
+            "base client targets ToastManager");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TOAST_MANAGER, true),
+            "dedicated server skips ToastManager");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TOAST_MANAGER, false, false, false).stream().anyMatch(h ->
+            h.methodName().equals("extractRenderState")
+                && h.methodDesc().equals(Mc264Hooks.DESC_TOAST_EXTRACT)
+                && h.point() == ClassFileHooker.Point.AFTER_INVOKE
+                && h.targetOwner().equals(Mc264Hooks.BRIDGE)
+                && h.targetName().equals("clampToastRightX")
+                && h.targetDesc().equals("(I)I")),
+            "client hooks ToastManager.extractRenderState guiWidth() with clampToastRightX");
+        testToastManagerRightXClampHook();
         for (String internal : serverTargets) {
             for (ClassFileHooker.Hook h : Mc264Hooks.hooksFor(internal, true)) {
                 check(!Mc264Hooks.CREATIVE_TAB_PAGES.equals(h.targetOwner()),
                     "dedicated server hook must not target CreativeTabPages: " + internal + "." + h.methodName());
                 check(!"clampTooltipScreenWidth".equals(h.targetName()),
                     "dedicated server hook must not target clampTooltipScreenWidth: " + internal + "." + h.methodName());
+                check(!"clampToastRightX".equals(h.targetName()),
+                    "dedicated server hook must not target clampToastRightX: " + internal + "." + h.methodName());
             }
         }
         testCreativeTabPageLayoutAndMultiClotRebase();
@@ -4999,6 +5139,14 @@ public final class Mc264HooksTest {
                         if (Mc264Hooks.CLS_DEFAULT_TOOLTIP_POSITIONER.equals(internal)) {
                             testRealDefaultTooltipPositionerClamp(jar, patched);
                         }
+                    } else if (Mc264Hooks.CLS_TOAST_MANAGER.equals(internal)) {
+                        check(methodInvokes(patched, "extractRenderState", Mc264Hooks.DESC_TOAST_EXTRACT)
+                                .contains(Mc264Hooks.BRIDGE + ".clampToastRightX"),
+                            "patched 26.4.1 ToastManager.extractRenderState calls clampToastRightX");
+                        check(clampsToastGuiWidth(patched),
+                            "patched 26.4.1 ToastManager.extractRenderState filters guiWidth() immediately");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ToastManager");
                     }
                     if (Mc264Hooks.CLS_ENTITY.equals(internal)
                         || Mc264Hooks.CLS_SERVER_PLAYER.equals(internal)

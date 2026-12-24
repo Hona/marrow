@@ -984,6 +984,21 @@ public final class MarrowBridge {
         return (lim > 4 && lim < screenWidth) ? lim : screenWidth;
     }
 
+    /**
+     * Clamps {@code screenWidth} inside {@code ToastManager.extractRenderState} so vanilla
+     * right-anchored toasts (default width {@code 160}) stay left of right-anchored overlays
+     * when at least {@code 164} logical pixels remain (preserving a {@code 4px} left margin).
+     * Disabled fast path performs a single volatile read and branch.
+     */
+    public static int clampToastRightX(int screenWidth) {
+        int excl = rightExclusionX;
+        if (excl <= 0) {
+            return screenWidth;
+        }
+        int lim = excl - 6;
+        return (lim >= 164 && lim < screenWidth) ? lim : screenWidth;
+    }
+
     /** Registers the {@code SymbolTable}-resolved {@code GuiScreen.width} field name for Minecraft 1.7.10. */
     public static void registerTooltip17WidthField(String fieldName) {
         tooltip17WidthFieldName = fieldName;

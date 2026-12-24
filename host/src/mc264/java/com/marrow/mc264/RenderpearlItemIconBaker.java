@@ -67,21 +67,31 @@ final class RenderpearlItemIconBaker implements AutoCloseable {
         pending.enqueue(slot, itemKey);
     }
 
+    void cancel(int slot) {
+        pending.remove(slot);
+    }
+
     boolean hasPending() {
         return !pending.isEmpty();
     }
 
-    private void ensureTargets(GpuDevice device, RenderpearlWorldBridge bridge) {
+    /** Lazily allocates and registers the shared {@code HANDLE_TEX_UI_ITEM} atlas if absent. */
+    GpuTexture ensureAtlas(GpuDevice device, CommandEncoder encoder, RenderpearlWorldBridge bridge) {
         if (atlasTex == null) {
             atlasTex = device.createTexture(
                 "marrow_ui_item_atlas",
                 GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_RENDER_ATTACHMENT,
                 GpuFormat.RGBA8_UNORM, ATLAS_DIM, ATLAS_DIM, 1, 1);
             GpuTextureView atlasView = device.createTextureView(atlasTex);
-            CommandEncoder initEnc = device.createCommandEncoder();
+            CommandEncoder initEnc = encoder != null ? encoder : device.createCommandEncoder();
             initEnc.clearColorTexture(atlasTex, CLEAR_TRANSPARENT);
             bridge.registerTexture(RenderpearlWorldBridge.HANDLE_TEX_UI_ITEM, atlasTex, atlasView);
         }
+        return atlasTex;
+    }
+
+    private void ensureTargets(GpuDevice device, RenderpearlWorldBridge bridge) {
+        ensureAtlas(device, null, bridge);
         if (scratchColor == null) {
             scratchColor = device.createTexture(
                 "marrow_ui_item_scratch",

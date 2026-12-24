@@ -7158,8 +7158,9 @@ priv const SVC_OWNER_SRC_SLOT_ID: u8 = 1u8
 priv const SVC_OWNER_SRC_META_ID: u8 = 2u8
 
 // Returns `true` when a `SVC_UI` opcode can observe `UiContext.owner_mod` (widget-ID
-// qualification or semantic node emission). Read-only queries and ID-less primitives
-// skip the `HostBridge` lookup and `owner_mod` swap; unknown opcodes default to `true`.
+// qualification, semantic node emission, or per-owner exclusion filtering). Other
+// read-only queries and ID-less primitives skip the `HostBridge` lookup and
+// `owner_mod` swap; unknown opcodes default to `true`.
 priv fn svc_ui_op_needs_owner_mod(op: u32) -> bool {
     !(op == marrow.OP_UI_VIEWPORT
         || op == marrow.OP_UI_TOKENS
@@ -7167,7 +7168,6 @@ priv fn svc_ui_op_needs_owner_mod(op: u32) -> bool {
         || op == marrow.OP_UI_LINE_HEIGHT
         || op == marrow.OP_UI_HIT_TEST
         || op == marrow.OP_UI_HOVERED_INGREDIENT
-        || op == marrow.OP_UI_EXCLUSIONS
         || op == marrow.OP_UI_DRAG_PAYLOAD
         || op == marrow.OP_UI_DRAG_SLOTS
         || op == marrow.OP_UI_SET_DRAG_PAYLOAD

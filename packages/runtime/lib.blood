@@ -8402,6 +8402,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
         }
         rt_gl_aux_reset_offline()
         ui.reset_sprites(mut ctx_sl60[0u64])
+        ui.clear_exclusions(mut ctx_sl60[0u64])
+        core_sl59[0u64].hud_prev_screen_open = false
         ui.text_field_set_clipboard(mut ctx_sl60[0u64], "")
         let _drop_clip: Option<str> = ui.text_field_take_clipboard_write(mut ctx_sl60[0u64])
         gpu.BeamRenderer.clear(mut core_sl59[0u64].beams)
@@ -9150,6 +9152,9 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             || bitmap_get(core.keys_down, RT_KEY_RIGHT_ALT)
 
         let hud_hidden: bool = rt_hud_is_hidden()
+        let hud_screen_open: bool = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN) != 0u32
+        let hud_screen_closed: bool = core.hud_prev_screen_open && !hud_screen_open
+        core.hud_prev_screen_open = hud_screen_open
         let has_hud_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
         if hud_hidden && !has_hud_dyn {
             core.hud_popover_slots = [0u64; 4]
@@ -9158,6 +9163,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             let ctx_begin_bx66: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
             let ctx_begin_sl66: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_begin_bx66)
             ui.begin_frame_logical(mut ctx_begin_sl66[0u64], log_w, log_h, scale_f, lmx, lmy, mdown, mclicked, sy)
+            ui.clear_exclusions(mut ctx_begin_sl66[0u64])
             rt_prune_stale_ctx_focus(mut ctx_begin_sl66[0u64], true)
             let wall_time_ns: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
             ui.set_frame_time_ms(mut ctx_begin_sl66[0u64], wall_time_ns / 1_000_000u64)
@@ -9202,6 +9208,9 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
                 rt_gl_aux_stage_missing_icons(core, mut ctx_begin_sl68[0u64])
             }
             ui.begin_frame_logical(mut ctx_begin_sl68[0u64], log_w, log_h, scale_f, lmx, lmy, mdown, mclicked, sy)
+            if hud_hidden || hud_screen_closed {
+                ui.clear_exclusions(mut ctx_begin_sl68[0u64])
+            }
             let wall_time_ns: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
             ui.set_frame_time_ms(mut ctx_begin_sl68[0u64], wall_time_ns / 1_000_000u64)
             ui.set_right_click(mut ctx_begin_sl68[0u64], mrclicked)
@@ -9241,6 +9250,8 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             if !hud_hidden {
                 if wants_text { out_flags = out_flags | wire.OUT_TEXT_INPUT }
                 rt_inv_draw_core_carried(mut ctx_cur_sl70[0u64], core)
+            } else {
+                ui.clear_exclusions(mut ctx_cur_sl70[0u64])
             }
             let right_excl_x: i32 = if hud_hidden || (ctx_cur_sl70[0u64].nodes.len() == 0u64 && !ui.has_pending_draws(ctx_cur_sl70[0u64])) {
                 0i32
