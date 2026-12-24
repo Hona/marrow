@@ -144,9 +144,10 @@ pub fn rt_menu_actions_drop_slot_boxed(slot: u32) needs { RtC } {
     if bh == 0u64 {
         return
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
-    let _d: u32 = rt_menu_actions_drop_slot(mut b, slot)
+    let b_bx1: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx1)
+    let b_sl1: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx1)
+    let _d: u32 = rt_menu_actions_drop_slot(mut b_sl1[0u64], slot)
 }
 
 /// Encodes one `MMN1` closed-menu snapshot (`40` bytes) into `out`.

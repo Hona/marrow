@@ -721,7 +721,7 @@ priv fn rt_gl_aux_ensure_slot() -> u64 needs { RtC } {
     if existing != 0u64 {
         return existing
     }
-    let h: u64 = std.hot.box_new_shared<RtGlAux>(RtGlAux.new())
+    let h: u64 = rt_slot_new<RtGlAux>(RtGlAux.new())
     RtC.mrt_slot_set(SLOT_GL_AUX, h)
     h
 }
@@ -991,12 +991,13 @@ priv fn rt_gl_aux_reset_offline() needs { RtC } {
     if h == 0u64 {
         return
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    let hub_h: u64 = aux.terrain_async_hub
-    aux.terrain_async_hub = 0u64
+    let aux_bx1: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx1)
+    let aux_sl1: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx1)
+    let hub_h: u64 = aux_sl1[0u64].terrain_async_hub
+    aux_sl1[0u64].terrain_async_hub = 0u64
     rt_vtp_hub_destroy_handle(hub_h)
-    rt_gl_aux_reset_cpu(mut aux)
+    rt_gl_aux_reset_cpu(mut aux_sl1[0u64])
 }
 
 priv fn rt_gl_aux_invalidate_icons() needs { RtC } {
@@ -1004,25 +1005,26 @@ priv fn rt_gl_aux_invalidate_icons() needs { RtC } {
     if h == 0u64 {
         return
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
-    rt_gl_aux_clear_slot_tracking(mut aux)
-    rt_gl_aux_clear_pending_migrate(mut aux)
-    aux.deferred_evict_bakes.clear()
-    aux.deferred_jar_bakes.clear()
-    aux.queued_jar_keys.clear()
-    aux.pending_vanilla_aliases.clear()
-    rt_gl_aux_clear_mc_jar_cache(mut aux)
-    rt_gl_aux_clear_missing_cache(mut aux)
-    aux.mmdl_dirty = true
-    aux.icon_migrate_blocked = false
-    aux.icon_migrate_blocked_slots = 0u64
-    aux.icon_migrate_blocked_gen = 0u32
-    aux.sprite_atlas_cache = slot_atlas_cache_new()
-    aux.sprite_atlas_addrs = [0u64; 256]
-    aux.sprite_atlas_lens = [0u64; 256]
-    aux.sprite_atlas_gens = [0u64; 256]
+    let aux_bx2: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx2)
+    let aux_sl2: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx2)
+    gpu.ItemIconAtlas.clear_all(mut aux_sl2[0u64].icon_atlas)
+    rt_gl_aux_clear_slot_tracking(mut aux_sl2[0u64])
+    rt_gl_aux_clear_pending_migrate(mut aux_sl2[0u64])
+    aux_sl2[0u64].deferred_evict_bakes.clear()
+    aux_sl2[0u64].deferred_jar_bakes.clear()
+    aux_sl2[0u64].queued_jar_keys.clear()
+    aux_sl2[0u64].pending_vanilla_aliases.clear()
+    rt_gl_aux_clear_mc_jar_cache(mut aux_sl2[0u64])
+    rt_gl_aux_clear_missing_cache(mut aux_sl2[0u64])
+    aux_sl2[0u64].mmdl_dirty = true
+    aux_sl2[0u64].icon_migrate_blocked = false
+    aux_sl2[0u64].icon_migrate_blocked_slots = 0u64
+    aux_sl2[0u64].icon_migrate_blocked_gen = 0u32
+    aux_sl2[0u64].sprite_atlas_cache = slot_atlas_cache_new()
+    aux_sl2[0u64].sprite_atlas_addrs = [0u64; 256]
+    aux_sl2[0u64].sprite_atlas_lens = [0u64; 256]
+    aux_sl2[0u64].sprite_atlas_gens = [0u64; 256]
 }
 
 priv fn rt_gl_aux_invalidate_hud_fbo() needs { RtC } {
@@ -1030,19 +1032,21 @@ priv fn rt_gl_aux_invalidate_hud_fbo() needs { RtC } {
     if h == 0u64 {
         return
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    gpu.HudFbo.invalidate(mut aux.hud_fbo)
+    let aux_bx3: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx3)
+    let aux_sl3: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx3)
+    gpu.HudFbo.invalidate(mut aux_sl3[0u64].hud_fbo)
 }
 
 priv fn rt_gl_aux_take_mc_font_warn() -> bool needs { RtC } {
     let h: u64 = rt_gl_aux_ensure_slot()
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    if aux.mc_font_warned {
+    let aux_bx4: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx4)
+    let aux_sl4: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx4)
+    if aux_sl4[0u64].mc_font_warned {
         return false
     }
-    aux.mc_font_warned = true
+    aux_sl4[0u64].mc_font_warned = true
     true
 }
 
@@ -1051,14 +1055,15 @@ priv fn rt_gl_aux_set_clot_bmod(clot_slot: u32, mod_slot: u32, label: str, is_fu
         return
     }
     let h: u64 = rt_gl_aux_ensure_slot()
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
+    let aux_bx5: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx5)
+    let aux_sl5: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx5)
     let idx: u64 = clot_slot.to_u64()
-    aux.clot_bmod_slot[idx] = mod_slot
-    if idx < aux.clot_bmod_label.len() {
-        aux.clot_bmod_label[idx] = label.clone()
+    aux_sl5[0u64].clot_bmod_slot[idx] = mod_slot
+    if idx < aux_sl5[0u64].clot_bmod_label.len() {
+        aux_sl5[0u64].clot_bmod_label[idx] = label.clone()
     }
-    aux.clot_bmod_is_fused[idx] = is_fused
+    aux_sl5[0u64].clot_bmod_is_fused[idx] = is_fused
 }
 
 priv fn rt_gl_aux_clear_clot_bmod(clot_slot: u32) needs { RtC } {
@@ -1069,14 +1074,15 @@ priv fn rt_gl_aux_clear_clot_bmod(clot_slot: u32) needs { RtC } {
     if h == 0u64 {
         return
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
+    let aux_bx6: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx6)
+    let aux_sl6: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx6)
     let idx: u64 = clot_slot.to_u64()
-    aux.clot_bmod_slot[idx] = NO_ACTIVE_MOD_SLOT
-    if idx < aux.clot_bmod_label.len() {
-        aux.clot_bmod_label[idx] = ""
+    aux_sl6[0u64].clot_bmod_slot[idx] = NO_ACTIVE_MOD_SLOT
+    if idx < aux_sl6[0u64].clot_bmod_label.len() {
+        aux_sl6[0u64].clot_bmod_label[idx] = ""
     }
-    aux.clot_bmod_is_fused[idx] = false
+    aux_sl6[0u64].clot_bmod_is_fused[idx] = false
 }
 
 priv fn rt_gl_aux_find_clot_bmod_label(mod_slot: u32) -> str needs { RtC } {
@@ -1084,13 +1090,14 @@ priv fn rt_gl_aux_find_clot_bmod_label(mod_slot: u32) -> str needs { RtC } {
     if h == 0u64 {
         return ""
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
+    let aux_bx7: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx7)
+    let aux_sl7: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx7)
     let i: u64 = 0u64
     while i < MAX_MMAP_SLOTS.to_u64() {
-        if aux.clot_bmod_slot[i] == mod_slot && i < aux.clot_bmod_label.len() {
-            if aux.clot_bmod_label[i].len() > 0u64 {
-                return aux.clot_bmod_label[i].clone()
+        if aux_sl7[0u64].clot_bmod_slot[i] == mod_slot && i < aux_sl7[0u64].clot_bmod_label.len() {
+            if aux_sl7[0u64].clot_bmod_label[i].len() > 0u64 {
+                return aux_sl7[0u64].clot_bmod_label[i].clone()
             }
         }
         i += 1u64
@@ -1106,11 +1113,12 @@ priv fn rt_gl_aux_is_fused_label(label: str) -> bool needs { RtC } {
     if h == 0u64 {
         return false
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
+    let aux_bx8: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx8)
+    let aux_sl8: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx8)
     let i: u64 = 0u64
     while i < MAX_MMAP_SLOTS.to_u64() {
-        if aux.clot_bmod_is_fused[i] && i < aux.clot_bmod_label.len() && aux.clot_bmod_label[i] == label {
+        if aux_sl8[0u64].clot_bmod_is_fused[i] && i < aux_sl8[0u64].clot_bmod_label.len() && aux_sl8[0u64].clot_bmod_label[i] == label {
             return true
         }
         i += 1u64
@@ -1129,9 +1137,10 @@ priv fn rt_gl_aux_batch3d_has_queued() -> bool needs { RtC } {
     if h == 0u64 {
         return false
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    rt_gl_aux_batch3d_queued_any(aux.batch3d)
+    let aux_bx9: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx9)
+    let aux_sl9: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx9)
+    rt_gl_aux_batch3d_queued_any(aux_sl9[0u64].batch3d)
 }
 
 priv fn rt_gl_aux_clear_batch3d() needs { RtC } {
@@ -1139,9 +1148,10 @@ priv fn rt_gl_aux_clear_batch3d() needs { RtC } {
     if h == 0u64 {
         return
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    gpu.Batch3D.clear(mut aux.batch3d)
+    let aux_bx10: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx10)
+    let aux_sl10: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx10)
+    gpu.Batch3D.clear(mut aux_sl10[0u64].batch3d)
 }
 
 priv fn rt_gl_aux_was_shader_frame_published() -> bool needs { RtC } {
@@ -1149,9 +1159,10 @@ priv fn rt_gl_aux_was_shader_frame_published() -> bool needs { RtC } {
     if h == 0u64 {
         return false
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    let published: bool = aux.shader_frame_published
-    std.hot.box_put<RtGlAux>(h, move aux)
+    let aux_bx11: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    let aux_sl11: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx11)
+    let published: bool = aux_sl11[0u64].shader_frame_published
+    rt_box_put<RtGlAux>(h, move aux_bx11)
     published
 }
 
@@ -1161,9 +1172,10 @@ priv fn rt_gl_aux_set_shader_frame_published(published: bool) needs { RtC } {
         return
     }
     let h: u64 = if existing != 0u64 { existing } else { rt_gl_aux_ensure_slot() }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    aux.shader_frame_published = published
-    std.hot.box_put<RtGlAux>(h, move aux)
+    let aux_bx12: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    let aux_sl12: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx12)
+    aux_sl12[0u64].shader_frame_published = published
+    rt_box_put<RtGlAux>(h, move aux_bx12)
 }
 
 priv fn rt_gl_aux_is_builtin_shadowed(_slot: u32) -> bool {
@@ -1175,9 +1187,10 @@ priv fn rt_gl_aux_has_mapped_meshes() -> bool needs { RtC } {
     if h == 0u64 {
         return false
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    aux.batch3d_mesh_map.len() > 0u64
+    let aux_bx13: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx13)
+    let aux_sl13: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx13)
+    aux_sl13[0u64].batch3d_mesh_map.len() > 0u64
 }
 
 priv fn rt_gl_aux_has_mapped_mesh(mod_mid: u32) -> bool needs { RtC } {
@@ -1188,9 +1201,10 @@ priv fn rt_gl_aux_has_mapped_mesh(mod_mid: u32) -> bool needs { RtC } {
     if h == 0u64 {
         return false
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    aux.batch3d_mesh_map.lookup(mod_mid).is_some()
+    let aux_bx14: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx14)
+    let aux_sl14: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx14)
+    aux_sl14[0u64].batch3d_mesh_map.lookup(mod_mid).is_some()
 }
 
 priv fn rt_gl_aux_rgba8_dims_ok(width: u32, height: u32, byte_len: u64) -> bool {
@@ -1215,9 +1229,10 @@ pub fn rt_gl_aux_batch3d_mesh_set_texture(host_mesh_id: u32, host_tex_id: u32) -
     if h == 0u64 {
         return false
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    let .Some(b3d_mesh_id) = aux.batch3d_mesh_map.lookup(host_mesh_id) else {
+    let aux_bx15: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx15)
+    let aux_sl15: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx15)
+    let .Some(b3d_mesh_id) = aux_sl15[0u64].batch3d_mesh_map.lookup(host_mesh_id) else {
         return false
     }
     if b3d_mesh_id == 0u32 {
@@ -1226,7 +1241,7 @@ pub fn rt_gl_aux_batch3d_mesh_set_texture(host_mesh_id: u32, host_tex_id: u32) -
     let b3d_tex_id: u32 = if host_tex_id == 0u32 {
         0u32
     } else {
-        match aux.batch3d_tex_map.lookup(host_tex_id) {
+        match aux_sl15[0u64].batch3d_tex_map.lookup(host_tex_id) {
             .Some(tid) => {
                 if tid == 0u32 {
                     return false
@@ -1236,7 +1251,7 @@ pub fn rt_gl_aux_batch3d_mesh_set_texture(host_mesh_id: u32, host_tex_id: u32) -
             .None => return false,
         }
     }
-    gpu.Batch3D.mesh_set_texture(mut aux.batch3d, b3d_mesh_id, b3d_tex_id)
+    gpu.Batch3D.mesh_set_texture(mut aux_sl15[0u64].batch3d, b3d_mesh_id, b3d_tex_id)
 }
 
 priv fn rt_gl_aux_push_beam_calls(mut b3d: gpu.Batch3D, calls: Vec<marrow.BeamDrawCall>) {
@@ -1305,18 +1320,20 @@ priv fn rt_bridge_custom_tex_is_live(bh: u64, tex_id: u32) -> bool {
     if tex_id == 0u32 {
         return false
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
-    b.sim.custom_tex_ids.contains(tex_id)
+    let b_bx16: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx16)
+    let b_sl16: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx16)
+    b_sl16[0u64].sim.custom_tex_ids.contains(tex_id)
 }
 
 priv fn rt_bridge_mesh_tex_bind_is_live(bh: u64, mesh_id: u32, tex_id: u32) -> bool {
     if mesh_id == 0u32 || tex_id == 0u32 {
         return false
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
-    svc_gpu_mesh_is_live(b.sim, mesh_id) && b.sim.custom_tex_ids.contains(tex_id)
+    let b_bx17: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx17)
+    let b_sl17: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx17)
+    svc_gpu_mesh_is_live(b_sl17[0u64].sim, mesh_id) && b_sl17[0u64].sim.custom_tex_ids.contains(tex_id)
 }
 
 priv fn rt_gl_aux_restore_bridge_3d(
@@ -1331,17 +1348,18 @@ priv fn rt_gl_aux_restore_bridge_3d(
     move vol_beams: Vec<marrow.BeamDrawCall>,
     move particle_draws: Vec<marrow.ParticleDrawBatch>,
 ) needs { RtC } {
-    let br: HostBridge = std.hot.box_take<HostBridge>(bh)
-    br.pending_tex_deletes = move tex_deletes
-    br.pending_tex_uploads = move tex_uploads
-    br.pending_mesh_tex_binds = move tex_binds
-    br.pending_mesh_uploads = move uploads
-    br.pending_mesh_unregisters = move unregs
-    br.sim.mesh_draws = move mesh_draws
-    br.sim.beam_draws = move beam_draws
-    br.sim.volumetric_beams = move vol_beams
-    br.sim.particle_draws = move particle_draws
-    std.hot.box_put<HostBridge>(bh, move br)
+    let br_bx18: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let br_sl18: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut br_bx18)
+    br_sl18[0u64].pending_tex_deletes = move tex_deletes
+    br_sl18[0u64].pending_tex_uploads = move tex_uploads
+    br_sl18[0u64].pending_mesh_tex_binds = move tex_binds
+    br_sl18[0u64].pending_mesh_uploads = move uploads
+    br_sl18[0u64].pending_mesh_unregisters = move unregs
+    br_sl18[0u64].sim.mesh_draws = move mesh_draws
+    br_sl18[0u64].sim.beam_draws = move beam_draws
+    br_sl18[0u64].sim.volumetric_beams = move vol_beams
+    br_sl18[0u64].sim.particle_draws = move particle_draws
+    rt_box_put<HostBridge>(bh, move br_bx18)
 }
 
 priv fn rt_terrain_pipe_has_resident(tp: gpu.VesselTerrainPipeline) -> bool {
@@ -1408,9 +1426,10 @@ priv fn rt_gl_aux_has_any_mmdl2() -> bool needs { RtC } {
     if h == 0u64 {
         return false
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    rt_gl_aux_terrain_has_any_mmdl2_inner(mut aux)
+    let aux_bx19: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx19)
+    let aux_sl19: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx19)
+    rt_gl_aux_terrain_has_any_mmdl2_inner(mut aux_sl19[0u64])
 }
 
 priv fn rt_gl_aux_terrain_queue_clear_index(mut aux: RtGlAux) {
@@ -1833,9 +1852,10 @@ priv fn rt_gl_aux_has_pending_mmdl2() -> bool needs { RtC } {
     if h == 0u64 {
         return false
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    aux.pending_mmdl2_bytes.len() > 0u64
+    let aux_bx20: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx20)
+    let aux_sl20: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx20)
+    aux_sl20[0u64].pending_mmdl2_bytes.len() > 0u64
 }
 
 priv fn rt_gl_aux_has_pending_terrain_work() -> bool needs { RtC } {
@@ -1843,9 +1863,10 @@ priv fn rt_gl_aux_has_pending_terrain_work() -> bool needs { RtC } {
     if h == 0u64 {
         return false
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    aux.terrain_pending_clear || aux.pending_mmdl2_bytes.len() > 0u64 || aux.pending_terrain_ops.len() > 0u64
+    let aux_bx21: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx21)
+    let aux_sl21: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx21)
+    aux_sl21[0u64].terrain_pending_clear || aux_sl21[0u64].pending_mmdl2_bytes.len() > 0u64 || aux_sl21[0u64].pending_terrain_ops.len() > 0u64
 }
 
 // Validates and installs (or stages when terrain_pipe is not yet initialized) a
@@ -1855,11 +1876,12 @@ priv fn rt_gl_aux_stage_mmdl2_bytes(move raw: Vec<u8>, expected_crc32: u32) -> b
         return false
     }
     let h: u64 = rt_gl_aux_ensure_slot()
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    if aux.terrain_pipe.is_some() {
+    let aux_bx22: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx22)
+    let aux_sl22: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx22)
+    if aux_sl22[0u64].terrain_pipe.is_some() {
         let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
-            mut aux.terrain_pipe,
+            mut aux_sl22[0u64].terrain_pipe,
             .None,
         )
         let ok: bool = false
@@ -1870,18 +1892,18 @@ priv fn rt_gl_aux_stage_mmdl2_bytes(move raw: Vec<u8>, expected_crc32: u32) -> b
                 gpu.VesselTerrainPipeline.requeue_staged_sections(mut tp)
             }
             if ok {
-                rt_vtp_hub_drain_and_requeue_handle(aux.terrain_async_hub, mut tp, true)
+                rt_vtp_hub_drain_and_requeue_handle(aux_sl22[0u64].terrain_async_hub, mut tp, true)
             }
             if ok && !gpu.VesselTerrainPipeline.has_mmdl2_pack(tp) {
-                rt_gl_aux_clear_pending_terrain_ops(mut aux)
-                aux.terrain_pending_clear = true
-                aux.terrain_pending_resync = false
+                rt_gl_aux_clear_pending_terrain_ops(mut aux_sl22[0u64])
+                aux_sl22[0u64].terrain_pending_clear = true
+                aux_sl22[0u64].terrain_pending_resync = false
             }
-            aux.terrain_pipe = .Some(move tp)
+            aux_sl22[0u64].terrain_pipe = .Some(move tp)
         }
         if ok {
-            aux.pending_mmdl2_bytes.clear()
-            aux.pending_mmdl2_crc32 = 0u32
+            aux_sl22[0u64].pending_mmdl2_bytes.clear()
+            aux_sl22[0u64].pending_mmdl2_crc32 = 0u32
         }
         return ok
     }
@@ -1890,13 +1912,13 @@ priv fn rt_gl_aux_stage_mmdl2_bytes(move raw: Vec<u8>, expected_crc32: u32) -> b
         return false
     }
     if !gpu.VesselTerrainPipeline.has_mmdl2_pack(probe) {
-        aux.pending_mmdl2_bytes.clear()
-        aux.pending_mmdl2_crc32 = 0u32
-        rt_gl_aux_clear_pending_terrain_ops(mut aux)
+        aux_sl22[0u64].pending_mmdl2_bytes.clear()
+        aux_sl22[0u64].pending_mmdl2_crc32 = 0u32
+        rt_gl_aux_clear_pending_terrain_ops(mut aux_sl22[0u64])
         return true
     }
-    aux.pending_mmdl2_bytes = move raw
-    aux.pending_mmdl2_crc32 = expected_crc32
+    aux_sl22[0u64].pending_mmdl2_bytes = move raw
+    aux_sl22[0u64].pending_mmdl2_crc32 = expected_crc32
     true
 }
 
@@ -1907,24 +1929,25 @@ priv fn rt_gl_aux_clear_mmdl2() needs { RtC } {
     if h == 0u64 {
         return
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    rt_vtp_hub_drain_and_clear_handle(aux.terrain_async_hub, true)
-    aux.pending_mmdl2_bytes.clear()
-    aux.pending_mmdl2_crc32 = 0u32
-    rt_gl_aux_clear_pending_terrain_ops(mut aux)
-    if aux.terrain_pipe.is_some() {
+    let aux_bx23: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx23)
+    let aux_sl23: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx23)
+    rt_vtp_hub_drain_and_clear_handle(aux_sl23[0u64].terrain_async_hub, true)
+    aux_sl23[0u64].pending_mmdl2_bytes.clear()
+    aux_sl23[0u64].pending_mmdl2_crc32 = 0u32
+    rt_gl_aux_clear_pending_terrain_ops(mut aux_sl23[0u64])
+    if aux_sl23[0u64].terrain_pipe.is_some() {
         let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
-            mut aux.terrain_pipe,
+            mut aux_sl23[0u64].terrain_pipe,
             .None,
         )
         if opt is .Some(tp) {
             gpu.VesselTerrainPipeline.clear_mmdl2_pack(mut tp)
-            aux.terrain_pipe = .Some(move tp)
+            aux_sl23[0u64].terrain_pipe = .Some(move tp)
         }
-        aux.terrain_pending_clear = true
+        aux_sl23[0u64].terrain_pending_clear = true
     }
-    aux.terrain_pending_resync = false
+    aux_sl23[0u64].terrain_pending_resync = false
 }
 
 priv const RT_TERRAIN_REBUILD_BUDGET: u32 = 8u32
@@ -1996,10 +2019,11 @@ pub fn rt_gl_aux_terrain_pending_headroom() -> u32 needs { RtC } {
     if h == 0u64 {
         return RT_TERRAIN_PENDING_MAX_OPS.to_u32()
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    let len: u64 = aux.pending_terrain_ops.len()
-    let bytes: u64 = aux.pending_terrain_bytes
-    std.hot.box_put<RtGlAux>(h, move aux)
+    let aux_bx24: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    let aux_sl24: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx24)
+    let len: u64 = aux_sl24[0u64].pending_terrain_ops.len()
+    let bytes: u64 = aux_sl24[0u64].pending_terrain_bytes
+    rt_box_put<RtGlAux>(h, move aux_bx24)
     if len >= RT_TERRAIN_PENDING_MAX_OPS || bytes >= RT_TERRAIN_PENDING_MAX_BYTES {
         0u32
     } else {
@@ -2014,9 +2038,10 @@ priv fn rt_gl_aux_terrain_ingest_ready() -> bool needs { RtC } {
     if h == 0u64 {
         return false
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    !aux.terrain_pipe_init_failed && rt_gl_aux_terrain_has_any_mmdl2_inner(mut aux)
+    let aux_bx25: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx25)
+    let aux_sl25: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx25)
+    !aux_sl25[0u64].terrain_pipe_init_failed && rt_gl_aux_terrain_has_any_mmdl2_inner(mut aux_sl25[0u64])
 }
 
 // Appends a validated `ChunkIngestRecord` to the bounded render-thread queue in ring order.
@@ -2030,9 +2055,10 @@ priv fn rt_gl_aux_terrain_enqueue_record(buf: [u8]) needs { RtC } {
     if h == 0u64 {
         return
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    if aux.terrain_pipe_init_failed || !rt_gl_aux_terrain_has_any_mmdl2_inner(mut aux) {
+    let aux_bx26: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx26)
+    let aux_sl26: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx26)
+    if aux_sl26[0u64].terrain_pipe_init_failed || !rt_gl_aux_terrain_has_any_mmdl2_inner(mut aux_sl26[0u64]) {
         return
     }
     if op_mode == ING_OP_UNLOAD_SEC {
@@ -2040,14 +2066,14 @@ priv fn rt_gl_aux_terrain_enqueue_record(buf: [u8]) needs { RtC } {
         let sx: i32 = wire.get_i32_le(buf, 12u64)
         let sy: i32 = wire.get_i32_le(buf, 16u64)
         let sz: i32 = wire.get_i32_le(buf, 20u64)
-        rt_gl_aux_terrain_enqueue_section_unload_inner(mut aux, dim, sx, sy, sz)
+        rt_gl_aux_terrain_enqueue_section_unload_inner(mut aux_sl26[0u64], dim, sx, sy, sz)
         return
     }
     if op_mode == ING_OP_UNLOAD_COL {
         let dim: i32 = wire.get_i32_le(buf, 8u64)
         let sx: i32 = wire.get_i32_le(buf, 12u64)
         let sz: i32 = wire.get_i32_le(buf, 20u64)
-        rt_gl_aux_terrain_enqueue_chunk_unload_inner(mut aux, dim, sx, sz)
+        rt_gl_aux_terrain_enqueue_chunk_unload_inner(mut aux_sl26[0u64], dim, sx, sz)
         return
     }
     if op_mode != ING_OP_UNIFORM
@@ -2065,30 +2091,30 @@ priv fn rt_gl_aux_terrain_enqueue_record(buf: [u8]) needs { RtC } {
     let sk: RtTerrainSecKey = RtTerrainSecKey { dim: dim, cx: sx, cy: sy, cz: sz }
     let ck: RtTerrainColKey = RtTerrainColKey { dim: dim, cx: sx, cz: sz }
     let preserve_immediate: bool = false
-    if aux.pending_terrain_load_idx.lookup(sk) is .Some(entry) {
+    if aux_sl26[0u64].pending_terrain_load_idx.lookup(sk) is .Some(entry) {
         let prev_idx: u64 = entry.0
         let load_seq: u64 = entry.1
-        let col_ok: bool = match aux.pending_terrain_col_unload_seq.lookup(ck) {
+        let col_ok: bool = match aux_sl26[0u64].pending_terrain_col_unload_seq.lookup(ck) {
             .Some(u_seq) => u_seq < load_seq,
             .None => true,
         }
         if col_ok
-            && prev_idx < aux.pending_terrain_ops.len()
-            && !rt_gl_aux_terrain_op_is_unload(aux.pending_terrain_ops[prev_idx].op_mode)
-            && aux.pending_terrain_ops[prev_idx].dim == dim
-            && aux.pending_terrain_ops[prev_idx].cx == sx
-            && aux.pending_terrain_ops[prev_idx].cy == sy
-            && aux.pending_terrain_ops[prev_idx].cz == sz
+            && prev_idx < aux_sl26[0u64].pending_terrain_ops.len()
+            && !rt_gl_aux_terrain_op_is_unload(aux_sl26[0u64].pending_terrain_ops[prev_idx].op_mode)
+            && aux_sl26[0u64].pending_terrain_ops[prev_idx].dim == dim
+            && aux_sl26[0u64].pending_terrain_ops[prev_idx].cx == sx
+            && aux_sl26[0u64].pending_terrain_ops[prev_idx].cy == sy
+            && aux_sl26[0u64].pending_terrain_ops[prev_idx].cz == sz
         {
-            let old_len: u64 = aux.pending_terrain_ops[prev_idx].raw.len()
+            let old_len: u64 = aux_sl26[0u64].pending_terrain_ops[prev_idx].raw.len()
             if old_len >= 8u64 {
-                let old_flags: u16 = wire.get_u16_le(aux.pending_terrain_ops[prev_idx].raw.view_of(), 6u64)
+                let old_flags: u16 = wire.get_u16_le(aux_sl26[0u64].pending_terrain_ops[prev_idx].raw.view_of(), 6u64)
                 if (old_flags & ING_FLAG_PLAYER_EDIT) != 0u16 {
                     preserve_immediate = true
                 }
             }
-            let base_bytes: u64 = if old_len <= aux.pending_terrain_bytes {
-                aux.pending_terrain_bytes - old_len
+            let base_bytes: u64 = if old_len <= aux_sl26[0u64].pending_terrain_bytes {
+                aux_sl26[0u64].pending_terrain_bytes - old_len
             } else {
                 0u64
             }
@@ -2099,25 +2125,25 @@ priv fn rt_gl_aux_terrain_enqueue_record(buf: [u8]) needs { RtC } {
                     let nf: u16 = wire.get_u16_le(copy_rep.view_of(), 6u64) | ING_FLAG_PLAYER_EDIT
                     wire.put_u16_le(mut copy_rep.view_of_mut(), 6u64, nf)
                 }
-                aux.pending_terrain_ops[prev_idx].op_mode = op_mode
-                aux.pending_terrain_ops[prev_idx].raw = move copy_rep
-                aux.pending_terrain_bytes = base_bytes + n
-                rt_gl_aux_terrain_queue_index_push(mut aux, prev_idx, op_mode, dim, sx, sy, sz)
+                aux_sl26[0u64].pending_terrain_ops[prev_idx].op_mode = op_mode
+                aux_sl26[0u64].pending_terrain_ops[prev_idx].raw = move copy_rep
+                aux_sl26[0u64].pending_terrain_bytes = base_bytes + n
+                rt_gl_aux_terrain_queue_index_push(mut aux_sl26[0u64], prev_idx, op_mode, dim, sx, sy, sz)
                 return
             }
-            rt_gl_aux_terrain_queue_remove_at(mut aux, prev_idx)
+            rt_gl_aux_terrain_queue_remove_at(mut aux_sl26[0u64], prev_idx)
         }
     }
-    let _overflow_cleared: bool = rt_gl_aux_terrain_queue_trim_for(mut aux, n)
+    let _overflow_cleared: bool = rt_gl_aux_terrain_queue_trim_for(mut aux_sl26[0u64], n)
     let copy: Vec<u8> = Vec.filled<u8>(n, 0u8)
     let _: u64 = std.slice.copy_bytes(mut copy.view_of_mut(), buf)
     if preserve_immediate && n >= 8u64 {
         let nf: u16 = wire.get_u16_le(copy.view_of(), 6u64) | ING_FLAG_PLAYER_EDIT
         wire.put_u16_le(mut copy.view_of_mut(), 6u64, nf)
     }
-    aux.pending_terrain_bytes += n
-    let new_idx: u64 = aux.pending_terrain_ops.len()
-    aux.pending_terrain_ops.push(RtPendingTerrainOp {
+    aux_sl26[0u64].pending_terrain_bytes += n
+    let new_idx: u64 = aux_sl26[0u64].pending_terrain_ops.len()
+    aux_sl26[0u64].pending_terrain_ops.push(RtPendingTerrainOp {
         raw: move copy,
         op_mode: op_mode,
         dim: dim,
@@ -2125,7 +2151,7 @@ priv fn rt_gl_aux_terrain_enqueue_record(buf: [u8]) needs { RtC } {
         cy: sy,
         cz: sz,
     })
-    rt_gl_aux_terrain_queue_index_push(mut aux, new_idx, op_mode, dim, sx, sy, sz)
+    rt_gl_aux_terrain_queue_index_push(mut aux_sl26[0u64], new_idx, op_mode, dim, sx, sy, sz)
 }
 
 priv fn rt_gl_aux_terrain_apply_record_to_pipe(
@@ -2563,9 +2589,10 @@ priv fn rt_gl_aux_terrain_resync_from_mirror(cm: world_mirror.ChunkMirror) -> u3
     if h == 0u64 {
         return 0u32
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    rt_gl_aux_terrain_resync_from_mirror_inner(mut aux, cm)
+    let aux_bx27: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx27)
+    let aux_sl27: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx27)
+    rt_gl_aux_terrain_resync_from_mirror_inner(mut aux_sl27[0u64], cm)
 }
 
 priv fn rt_gl_aux_terrain_resync_from_core(mut aux: RtGlAux, core: RuntimeCore) -> u32 {
@@ -2586,17 +2613,18 @@ priv fn rt_gl_aux_reset_terrain_frame() needs { RtC } {
     if h == 0u64 {
         return
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    aux.terrain_budget_begun = false
-    aux.terrain_rebuilt_this_frame = 0u32
-    aux.terrain_rebuild_ns_this_frame = 0u64
-    aux.terrain_rebuild_did_work_this_frame = false
-    aux.terrain_replay_ns_this_frame = 0u64
-    aux.terrain_replay_ops_this_frame = 0u64
-    aux.terrain_drawn_pass_mask_frame = 0u32
-    aux.terrain_dispatched_this_frame = 0u32
-    aux.terrain_dispatch_ns_this_frame = 0u64
-    std.hot.box_put<RtGlAux>(h, move aux)
+    let aux_bx28: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    let aux_sl28: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx28)
+    aux_sl28[0u64].terrain_budget_begun = false
+    aux_sl28[0u64].terrain_rebuilt_this_frame = 0u32
+    aux_sl28[0u64].terrain_rebuild_ns_this_frame = 0u64
+    aux_sl28[0u64].terrain_rebuild_did_work_this_frame = false
+    aux_sl28[0u64].terrain_replay_ns_this_frame = 0u64
+    aux_sl28[0u64].terrain_replay_ops_this_frame = 0u64
+    aux_sl28[0u64].terrain_drawn_pass_mask_frame = 0u32
+    aux_sl28[0u64].terrain_dispatched_this_frame = 0u32
+    aux_sl28[0u64].terrain_dispatch_ns_this_frame = 0u64
+    rt_box_put<RtGlAux>(h, move aux_bx28)
 }
 
 priv fn rt_gl_aux_reset_terrain_frame_counters(mut aux: RtGlAux) {
@@ -2729,20 +2757,21 @@ priv fn rt_gl_aux_terrain_sync_entity_lut(epoch: u32, lut: [u16]) needs { RtC } 
     if h == 0u64 {
         return
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    if aux.terrain_pipe.is_none() {
+    let aux_bx29: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx29)
+    let aux_sl29: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx29)
+    if aux_sl29[0u64].terrain_pipe.is_none() {
         return
     }
     let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
-        mut aux.terrain_pipe,
+        mut aux_sl29[0u64].terrain_pipe,
         .None,
     )
     if opt is .Some(tp) {
         if gpu.VesselTerrainPipeline.set_block_entity_lut(mut tp, epoch, lut) {
-            rt_vtp_hub_drain_and_requeue_handle(aux.terrain_async_hub, mut tp, true)
+            rt_vtp_hub_drain_and_requeue_handle(aux_sl29[0u64].terrain_async_hub, mut tp, true)
         }
-        aux.terrain_pipe = .Some(move tp)
+        aux_sl29[0u64].terrain_pipe = .Some(move tp)
     }
 }
 
@@ -2751,9 +2780,10 @@ priv fn rt_gl_aux_terrain_prev_frame_mask() -> u32 needs { RtC } {
     if h == 0u64 {
         return 0u32
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    let m: u32 = aux.terrain_drawn_pass_mask_frame
-    std.hot.box_put<RtGlAux>(h, move aux)
+    let aux_bx30: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    let aux_sl30: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx30)
+    let m: u32 = aux_sl30[0u64].terrain_drawn_pass_mask_frame
+    rt_box_put<RtGlAux>(h, move aux_bx30)
     m
 }
 
@@ -2782,20 +2812,21 @@ priv fn rt_gl_aux_record_agent_key(code: u32, down: bool) needs { RtC } {
         return
     }
     let h: u64 = rt_gl_aux_ensure_slot()
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
+    let aux_bx31: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx31)
+    let aux_sl31: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx31)
     if down {
-        aux.agent_key_down_pending = true
+        aux_sl31[0u64].agent_key_down_pending = true
         if code == marrow.KEY_ESCAPE {
-            aux.agent_escape_pending = true
+            aux_sl31[0u64].agent_escape_pending = true
         }
     }
     if mirrorable {
         if down {
-            aux.agent_key_held = bitmap_set(mut aux.agent_key_held, code, true)
-            aux.agent_key_tap = bitmap_set(mut aux.agent_key_tap, code, true)
+            aux_sl31[0u64].agent_key_held = bitmap_set(mut aux_sl31[0u64].agent_key_held, code, true)
+            aux_sl31[0u64].agent_key_tap = bitmap_set(mut aux_sl31[0u64].agent_key_tap, code, true)
         } else {
-            aux.agent_key_held = bitmap_set(mut aux.agent_key_held, code, false)
+            aux_sl31[0u64].agent_key_held = bitmap_set(mut aux_sl31[0u64].agent_key_held, code, false)
         }
     }
 }
@@ -2805,11 +2836,12 @@ priv fn rt_gl_aux_take_agent_key_pending() -> (bool, bool) needs { RtC } {
     if h == 0u64 {
         return (false, false)
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    let out: (bool, bool) = (aux.agent_key_down_pending, aux.agent_escape_pending)
-    aux.agent_key_down_pending = false
-    aux.agent_escape_pending = false
-    std.hot.box_put<RtGlAux>(h, move aux)
+    let aux_bx32: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    let aux_sl32: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx32)
+    let out: (bool, bool) = (aux_sl32[0u64].agent_key_down_pending, aux_sl32[0u64].agent_escape_pending)
+    aux_sl32[0u64].agent_key_down_pending = false
+    aux_sl32[0u64].agent_escape_pending = false
+    rt_box_put<RtGlAux>(h, move aux_bx32)
     out
 }
 
@@ -2818,13 +2850,14 @@ priv fn rt_gl_aux_clear_agent_key(code: u32) needs { RtC } {
     if h == 0u64 {
         return
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    aux.agent_key_held = bitmap_set(mut aux.agent_key_held, code, false)
-    aux.agent_key_tap = bitmap_set(mut aux.agent_key_tap, code, false)
+    let aux_bx33: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    let aux_sl33: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx33)
+    aux_sl33[0u64].agent_key_held = bitmap_set(mut aux_sl33[0u64].agent_key_held, code, false)
+    aux_sl33[0u64].agent_key_tap = bitmap_set(mut aux_sl33[0u64].agent_key_tap, code, false)
     if code == marrow.KEY_ESCAPE {
-        aux.agent_escape_pending = false
+        aux_sl33[0u64].agent_escape_pending = false
     }
-    std.hot.box_put<RtGlAux>(h, move aux)
+    rt_box_put<RtGlAux>(h, move aux_bx33)
 }
 
 priv fn rt_gl_aux_record_agent_mouse(events: [agent.PendingMouse]) needs { RtC } {
@@ -2832,31 +2865,32 @@ priv fn rt_gl_aux_record_agent_mouse(events: [agent.PendingMouse]) needs { RtC }
         return
     }
     let h: u64 = rt_gl_aux_ensure_slot()
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    if aux.agent_mouse.q_head >= aux.agent_mouse.queue.len() {
-        aux.agent_mouse.queue.clear()
-        aux.agent_mouse.q_head = 0u64
-    } else if aux.agent_mouse.q_head > 0u64 && aux.agent_mouse.q_head * 2u64 >= aux.agent_mouse.queue.len() {
-        let rem: u64 = aux.agent_mouse.queue.len() - aux.agent_mouse.q_head
+    let aux_bx34: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx34)
+    let aux_sl34: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx34)
+    if aux_sl34[0u64].agent_mouse.q_head >= aux_sl34[0u64].agent_mouse.queue.len() {
+        aux_sl34[0u64].agent_mouse.queue.clear()
+        aux_sl34[0u64].agent_mouse.q_head = 0u64
+    } else if aux_sl34[0u64].agent_mouse.q_head > 0u64 && aux_sl34[0u64].agent_mouse.q_head * 2u64 >= aux_sl34[0u64].agent_mouse.queue.len() {
+        let rem: u64 = aux_sl34[0u64].agent_mouse.queue.len() - aux_sl34[0u64].agent_mouse.q_head
         let ci: u64 = 0u64
         while ci < rem {
-            aux.agent_mouse.queue[ci] = aux.agent_mouse.queue[aux.agent_mouse.q_head + ci]
+            aux_sl34[0u64].agent_mouse.queue[ci] = aux_sl34[0u64].agent_mouse.queue[aux_sl34[0u64].agent_mouse.q_head + ci]
             ci += 1u64
         }
-        aux.agent_mouse.queue.truncate(rem)
-        aux.agent_mouse.q_head = 0u64
+        aux_sl34[0u64].agent_mouse.queue.truncate(rem)
+        aux_sl34[0u64].agent_mouse.q_head = 0u64
     }
     let i: u64 = 0u64
     while i < events.len() {
-        let pending: u64 = aux.agent_mouse.queue.len() - aux.agent_mouse.q_head
+        let pending: u64 = aux_sl34[0u64].agent_mouse.queue.len() - aux_sl34[0u64].agent_mouse.q_head
         if pending >= RT_AGENT_MOUSE_QUEUE_CAP {
             break
         }
-        aux.agent_mouse.queue.push(events[i])
+        aux_sl34[0u64].agent_mouse.queue.push(events[i])
         i += 1u64
     }
-    aux.agent_mouse.has_host_pos = false
+    aux_sl34[0u64].agent_mouse.has_host_pos = false
 }
 
 priv fn rt_gl_aux_step_agent_mouse(raw_host_x: f32, raw_host_y: f32) -> Option<RtAgentMouseSample> needs { RtC } {
@@ -2864,75 +2898,76 @@ priv fn rt_gl_aux_step_agent_mouse(raw_host_x: f32, raw_host_y: f32) -> Option<R
     if h == 0u64 {
         return .None
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    let has_queued: bool = aux.agent_mouse.q_head < aux.agent_mouse.queue.len()
-    if !aux.agent_mouse.active && !has_queued {
+    let aux_bx35: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx35)
+    let aux_sl35: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx35)
+    let has_queued: bool = aux_sl35[0u64].agent_mouse.q_head < aux_sl35[0u64].agent_mouse.queue.len()
+    if !aux_sl35[0u64].agent_mouse.active && !has_queued {
         return .None
     }
     let hx: f32 = if std.f32.is_finite(raw_host_x) { raw_host_x } else { 0.0f32 }
     let hy: f32 = if std.f32.is_finite(raw_host_y) { raw_host_y } else { 0.0f32 }
-    if !aux.agent_mouse.has_host_pos {
-        aux.agent_mouse.last_host_x = hx
-        aux.agent_mouse.last_host_y = hy
-        aux.agent_mouse.has_host_pos = true
+    if !aux_sl35[0u64].agent_mouse.has_host_pos {
+        aux_sl35[0u64].agent_mouse.last_host_x = hx
+        aux_sl35[0u64].agent_mouse.last_host_y = hy
+        aux_sl35[0u64].agent_mouse.has_host_pos = true
     } else {
-        let dx: f32 = hx - aux.agent_mouse.last_host_x
-        let dy: f32 = hy - aux.agent_mouse.last_host_y
+        let dx: f32 = hx - aux_sl35[0u64].agent_mouse.last_host_x
+        let dy: f32 = hy - aux_sl35[0u64].agent_mouse.last_host_y
         if !std.f32.is_finite(dx)
             || !std.f32.is_finite(dy)
             || dx * dx + dy * dy > RT_AGENT_MOUSE_RELEASE_DIST_SQ
         {
-            RtAgentMouse.clear(mut aux.agent_mouse)
+            RtAgentMouse.clear(mut aux_sl35[0u64].agent_mouse)
             return .None
         }
     }
     if has_queued {
-        let ev: agent.PendingMouse = aux.agent_mouse.queue[aux.agent_mouse.q_head]
-        aux.agent_mouse.q_head += 1u64
-        if aux.agent_mouse.q_head >= aux.agent_mouse.queue.len() {
-            aux.agent_mouse.queue.clear()
-            aux.agent_mouse.q_head = 0u64
+        let ev: agent.PendingMouse = aux_sl35[0u64].agent_mouse.queue[aux_sl35[0u64].agent_mouse.q_head]
+        aux_sl35[0u64].agent_mouse.q_head += 1u64
+        if aux_sl35[0u64].agent_mouse.q_head >= aux_sl35[0u64].agent_mouse.queue.len() {
+            aux_sl35[0u64].agent_mouse.queue.clear()
+            aux_sl35[0u64].agent_mouse.q_head = 0u64
         }
-        aux.agent_mouse.active = true
-        aux.agent_mouse.x = if std.f32.is_finite(ev.x) { ev.x } else { 0.0f32 }
-        aux.agent_mouse.y = if std.f32.is_finite(ev.y) { ev.y } else { 0.0f32 }
+        aux_sl35[0u64].agent_mouse.active = true
+        aux_sl35[0u64].agent_mouse.x = if std.f32.is_finite(ev.x) { ev.x } else { 0.0f32 }
+        aux_sl35[0u64].agent_mouse.y = if std.f32.is_finite(ev.y) { ev.y } else { 0.0f32 }
         if ev.action == agent.MOUSE_ACTION_DOWN {
             if ev.button == 0u8 {
-                if !aux.agent_mouse.left_down {
-                    aux.agent_mouse.left_clicked = true
+                if !aux_sl35[0u64].agent_mouse.left_down {
+                    aux_sl35[0u64].agent_mouse.left_clicked = true
                 }
-                aux.agent_mouse.left_down = true
+                aux_sl35[0u64].agent_mouse.left_down = true
             } else if ev.button == 1u8 {
-                if !aux.agent_mouse.right_down {
-                    aux.agent_mouse.right_clicked = true
+                if !aux_sl35[0u64].agent_mouse.right_down {
+                    aux_sl35[0u64].agent_mouse.right_clicked = true
                 }
-                aux.agent_mouse.right_down = true
+                aux_sl35[0u64].agent_mouse.right_down = true
             } else if ev.button == 2u8 {
-                aux.agent_mouse.mid_down = true
+                aux_sl35[0u64].agent_mouse.mid_down = true
             }
         } else if ev.action == agent.MOUSE_ACTION_UP {
             if ev.button == 0u8 {
-                aux.agent_mouse.left_down = false
+                aux_sl35[0u64].agent_mouse.left_down = false
             } else if ev.button == 1u8 {
-                aux.agent_mouse.right_down = false
+                aux_sl35[0u64].agent_mouse.right_down = false
             } else if ev.button == 2u8 {
-                aux.agent_mouse.mid_down = false
+                aux_sl35[0u64].agent_mouse.mid_down = false
             }
         }
     }
-    if !aux.agent_mouse.active {
+    if !aux_sl35[0u64].agent_mouse.active {
         return .None
     }
-    let b0: u32 = if aux.agent_mouse.left_down { 1u32 } else { 0u32 }
-    let b1: u32 = if aux.agent_mouse.right_down { 2u32 } else { 0u32 }
-    let b2: u32 = if aux.agent_mouse.mid_down { 4u32 } else { 0u32 }
+    let b0: u32 = if aux_sl35[0u64].agent_mouse.left_down { 1u32 } else { 0u32 }
+    let b1: u32 = if aux_sl35[0u64].agent_mouse.right_down { 2u32 } else { 0u32 }
+    let b2: u32 = if aux_sl35[0u64].agent_mouse.mid_down { 4u32 } else { 0u32 }
     .Some(RtAgentMouseSample {
-        x: aux.agent_mouse.x,
-        y: aux.agent_mouse.y,
-        left_down: aux.agent_mouse.left_down,
-        left_clicked: aux.agent_mouse.left_clicked,
-        right_clicked: aux.agent_mouse.right_clicked,
+        x: aux_sl35[0u64].agent_mouse.x,
+        y: aux_sl35[0u64].agent_mouse.y,
+        left_down: aux_sl35[0u64].agent_mouse.left_down,
+        left_clicked: aux_sl35[0u64].agent_mouse.left_clicked,
+        right_clicked: aux_sl35[0u64].agent_mouse.right_clicked,
         buttons: b0 | b1 | b2,
     })
 }
@@ -2942,10 +2977,11 @@ priv fn rt_gl_aux_consume_agent_mouse_edges() needs { RtC } {
     if h == 0u64 {
         return
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    aux.agent_mouse.left_clicked = false
-    aux.agent_mouse.right_clicked = false
+    let aux_bx36: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx36)
+    let aux_sl36: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx36)
+    aux_sl36[0u64].agent_mouse.left_clicked = false
+    aux_sl36[0u64].agent_mouse.right_clicked = false
 }
 
 /// Validates and decodes a `1,984`-byte hex `MSFU` v1 packet into `out_raw` (`992` bytes).
@@ -2959,14 +2995,15 @@ priv fn rt_gl_aux_apply_msfu_hex_decoded(hex: [u8], mut out_raw: [u8]) -> i32 ne
     let digest: u64 = std.hash.xxh64(hex, 0u64)
     let existing: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
     if existing != 0u64 {
-        let aux_chk: RtGlAux = std.hot.box_take<RtGlAux>(existing)
-        let dup: bool = aux_chk.pending_msfu.is_some() && aux_chk.msfu_hex_xxh64 == digest
+        let aux_chk_bx37: std.Box<RtGlAux> = rt_box_take<RtGlAux>(existing)
+        let aux_chk_sl37: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_chk_bx37)
+        let dup: bool = aux_chk_sl37[0u64].pending_msfu.is_some() && aux_chk_sl37[0u64].msfu_hex_xxh64 == digest
         if dup {
-            aux_chk.msfu_skip_count = std.u64.saturating_add(aux_chk.msfu_skip_count, 1u64)
-            std.hot.box_put<RtGlAux>(existing, move aux_chk)
+            aux_chk_sl37[0u64].msfu_skip_count = std.u64.saturating_add(aux_chk_sl37[0u64].msfu_skip_count, 1u64)
+            rt_box_put<RtGlAux>(existing, move aux_chk_bx37)
             return 0i32
         }
-        std.hot.box_put<RtGlAux>(existing, move aux_chk)
+        rt_box_put<RtGlAux>(existing, move aux_chk_bx37)
     }
     let i: u64 = 0u64
     while i < gpu.MSFU_TOTAL_BYTES {
@@ -2983,11 +3020,12 @@ priv fn rt_gl_aux_apply_msfu_hex_decoded(hex: [u8], mut out_raw: [u8]) -> i32 ne
         return -2i32
     }
     let h: u64 = rt_gl_aux_ensure_slot()
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    aux.pending_msfu = .Some(parsed)
-    aux.msfu_hex_xxh64 = digest
-    aux.msfu_apply_count = std.u64.saturating_add(aux.msfu_apply_count, 1u64)
+    let aux_bx38: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx38)
+    let aux_sl38: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx38)
+    aux_sl38[0u64].pending_msfu = .Some(parsed)
+    aux_sl38[0u64].msfu_hex_xxh64 = digest
+    aux_sl38[0u64].msfu_apply_count = std.u64.saturating_add(aux_sl38[0u64].msfu_apply_count, 1u64)
     1i32
 }
 
@@ -2999,10 +3037,11 @@ priv fn rt_gl_aux_set_msfu_region(addr: u64) needs { RtC } {
         return
     }
     let h: u64 = rt_gl_aux_ensure_slot()
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    aux.msfu_region_addr = addr
-    aux.msfu_region_seq = 0u64
-    std.hot.box_put<RtGlAux>(h, move aux)
+    let aux_bx39: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    let aux_sl39: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx39)
+    aux_sl39[0u64].msfu_region_addr = addr
+    aux_sl39[0u64].msfu_region_seq = 0u64
+    rt_box_put<RtGlAux>(h, move aux_bx39)
 }
 
 /// Polls the registered off-heap `shader.msfu_region` (`u64 seq` at offset 0, `992 B` MSFU at
@@ -3012,10 +3051,11 @@ priv fn rt_poll_msfu_region(mut sh: gpu.ShaderHostState) needs { sys.SysC, RtC }
     if h == 0u64 {
         return
     }
-    let aux_r: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    let addr: u64 = aux_r.msfu_region_addr
-    let last_seq: u64 = aux_r.msfu_region_seq
-    std.hot.box_put<RtGlAux>(h, move aux_r)
+    let aux_r_bx40: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    let aux_r_sl40: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_r_bx40)
+    let addr: u64 = aux_r_sl40[0u64].msfu_region_addr
+    let last_seq: u64 = aux_r_sl40[0u64].msfu_region_seq
+    rt_box_put<RtGlAux>(h, move aux_r_bx40)
     if addr == 0u64 {
         return
     }
@@ -3030,11 +3070,12 @@ priv fn rt_poll_msfu_region(mut sh: gpu.ShaderHostState) needs { sys.SysC, RtC }
     let .Some(parsed) = gpu.parse_msfu_uniforms(raw) else {
         return
     }
-    let aux_w: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    aux_w.pending_msfu = .Some(parsed)
-    aux_w.msfu_region_seq = seq
-    aux_w.msfu_apply_count = std.u64.saturating_add(aux_w.msfu_apply_count, 1u64)
-    std.hot.box_put<RtGlAux>(h, move aux_w)
+    let aux_w_bx41: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    let aux_w_sl41: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_w_bx41)
+    aux_w_sl41[0u64].pending_msfu = .Some(parsed)
+    aux_w_sl41[0u64].msfu_region_seq = seq
+    aux_w_sl41[0u64].msfu_apply_count = std.u64.saturating_add(aux_w_sl41[0u64].msfu_apply_count, 1u64)
+    rt_box_put<RtGlAux>(h, move aux_w_bx41)
     let _ok: bool = gpu.bs_apply_msfu_bytes(mut sh, raw)
 }
 
@@ -3043,9 +3084,10 @@ priv fn rt_gl_aux_reset_mc_screen_open_cache() needs { RtC } {
     if h == 0u64 {
         return
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    aux.cached_mc_screen_open = 0u8
-    std.hot.box_put<RtGlAux>(h, move aux)
+    let aux_bx42: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    let aux_sl42: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx42)
+    aux_sl42[0u64].cached_mc_screen_open = 0u8
+    rt_box_put<RtGlAux>(h, move aux_bx42)
 }
 
 /// Reads `hud.hidden` from `HostBridge.config` as `0` (unset/invalid), `1` (false), or `2` (true).
@@ -3054,9 +3096,10 @@ priv fn rt_gl_aux_hud_hidden_state() -> u8 needs { RtC } {
     if bh == 0u64 {
         return 0u8
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
-    match b.config.lookup(gpu.HUD_HIDDEN_CFG_KEY) {
+    let b_bx43: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx43)
+    let b_sl43: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx43)
+    match b_sl43[0u64].config.lookup(gpu.HUD_HIDDEN_CFG_KEY) {
         .Some(raw) => match bcfg.parse_bool_scalar(raw) {
             .Some(true) => 2u8,
             .Some(false) => 1u8,
@@ -3071,9 +3114,10 @@ priv fn rt_gl_aux_sync_mc_screen_open(mut srv: agent.AgentServer, open: bool, fo
     let want: u8 = (if open { 2u8 } else { 1u8 }) | (hud_st << 2u8)
     let existing: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
     if !force && existing != 0u64 {
-        let aux_chk: RtGlAux = std.hot.box_take<RtGlAux>(existing)
-        let same: bool = aux_chk.cached_mc_screen_open == want
-        std.hot.box_put<RtGlAux>(existing, move aux_chk)
+        let aux_chk_bx44: std.Box<RtGlAux> = rt_box_take<RtGlAux>(existing)
+        let aux_chk_sl44: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_chk_bx44)
+        let same: bool = aux_chk_sl44[0u64].cached_mc_screen_open == want
+        rt_box_put<RtGlAux>(existing, move aux_chk_bx44)
         if same {
             return
         }
@@ -3093,9 +3137,10 @@ priv fn rt_gl_aux_sync_mc_screen_open(mut srv: agent.AgentServer, open: bool, fo
     }
     if agent.set_extra_state_json(mut srv, json) {
         let h: u64 = if existing != 0u64 { existing } else { rt_gl_aux_ensure_slot() }
-        let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-        aux.cached_mc_screen_open = want
-        std.hot.box_put<RtGlAux>(h, move aux)
+        let aux_bx45: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+        let aux_sl45: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx45)
+        aux_sl45[0u64].cached_mc_screen_open = want
+        rt_box_put<RtGlAux>(h, move aux_bx45)
     }
 }
 
@@ -3109,12 +3154,13 @@ priv fn rt_gl_aux_apply_agent_key_mirror(
     if h == 0u64 {
         return 0u32
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    let _: u32 = rt_gl_aux_terrain_resync_from_core(mut aux, core)
-    if aux.terrain_pending_dropped_loads > aux.terrain_pending_warned_drops {
-        let dropped: u64 = aux.terrain_pending_dropped_loads
-        aux.terrain_pending_warned_drops = dropped
+    let aux_bx46: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx46)
+    let aux_sl46: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx46)
+    let _: u32 = rt_gl_aux_terrain_resync_from_core(mut aux_sl46[0u64], core)
+    if aux_sl46[0u64].terrain_pending_dropped_loads > aux_sl46[0u64].terrain_pending_warned_drops {
+        let dropped: u64 = aux_sl46[0u64].terrain_pending_dropped_loads
+        aux_sl46[0u64].terrain_pending_warned_drops = dropped
         agent.record_log(
             mut core.agent,
             1u8,
@@ -3129,7 +3175,7 @@ priv fn rt_gl_aux_apply_agent_key_mirror(
     if !suppressed {
         let i: u64 = 0u64
         while i < 8u64 {
-            let w: u64 = aux.agent_key_held[i] | aux.agent_key_tap[i]
+            let w: u64 = aux_sl46[0u64].agent_key_held[i] | aux_sl46[0u64].agent_key_tap[i]
             desired[i] = w
             if w != 0u64 {
                 any_desired = true
@@ -3138,9 +3184,9 @@ priv fn rt_gl_aux_apply_agent_key_mirror(
         }
     }
     if consume_taps {
-        aux.agent_key_tap = [0u64; 8]
+        aux_sl46[0u64].agent_key_tap = [0u64; 8]
     }
-    if !any_desired && !aux.agent_key_mirror_active {
+    if !any_desired && !aux_sl46[0u64].agent_key_mirror_active {
         return 0u32
     }
 
@@ -3149,7 +3195,7 @@ priv fn rt_gl_aux_apply_agent_key_mirror(
         let off: u64 = wire.HF_KEY_BITMAP + wi * 8u64
         let cur: u64 = wire.get_u64_le(core.frame.bytes, off)
         let keep_bot: u64 = if core.bot_driving { core.keys_down[wi] } else { 0u64 }
-        let clear_mask: u64 = aux.agent_key_last_mirrored[wi] & (~keep_bot)
+        let clear_mask: u64 = aux_sl46[0u64].agent_key_last_mirrored[wi] & (~keep_bot)
         let next: u64 = (cur & (~clear_mask)) | desired[wi]
         wire.put_u64_le(mut core.frame.bytes, off, next)
         wi += 1u64
@@ -3160,8 +3206,8 @@ priv fn rt_gl_aux_apply_agent_key_mirror(
             core.frame.bytes[wire.HF_KEY_BITMAP..(wire.HF_KEY_BITMAP + wire.HF_KEY_BITMAP_BYTES)],
         )
     }
-    aux.agent_key_last_mirrored = desired
-    aux.agent_key_mirror_active = any_desired
+    aux_sl46[0u64].agent_key_last_mirrored = desired
+    aux_sl46[0u64].agent_key_mirror_active = any_desired
     if any_desired { wire.OUT_MOVEMENT_OVERRIDE } else { 0u32 }
 }
 
@@ -6463,43 +6509,44 @@ priv fn rt_gl_aux_prepare_icon_work(core: RuntimeCore, mut ctx: ui.UiContext) ->
     if existing_h == 0u64 {
         return has_missing || wants_migrate
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(existing_h)
-    defer std.hot.box_put<RtGlAux>(existing_h, move aux)
-    aux.last_baked_count = 0u32
+    let aux_bx47: std.Box<RtGlAux> = rt_box_take<RtGlAux>(existing_h)
+    defer rt_box_put<RtGlAux>(existing_h, move aux_bx47)
+    let aux_sl47: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx47)
+    aux_sl47[0u64].last_baked_count = 0u32
     let src_atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
-    rt_gl_aux_sync_icon_invalidation(mut aux, core, src_atlas_tex)
-    rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
-    let has_staged_match: bool = aux.pending_migrate_ready && rt_gl_aux_pending_migrate_matches(aux, ctx)
-    if aux.pending_migrate_ready && !has_staged_match {
-        rt_gl_aux_clear_pending_migrate(mut aux)
+    rt_gl_aux_sync_icon_invalidation(mut aux_sl47[0u64], core, src_atlas_tex)
+    rt_gl_aux_flush_evicted_slots(mut aux_sl47[0u64], mut ctx)
+    let has_staged_match: bool = aux_sl47[0u64].pending_migrate_ready && rt_gl_aux_pending_migrate_matches(aux_sl47[0u64], ctx)
+    if aux_sl47[0u64].pending_migrate_ready && !has_staged_match {
+        rt_gl_aux_clear_pending_migrate(mut aux_sl47[0u64])
     }
-    let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
+    let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux_sl47[0u64], mut ctx)
     let can_migrate: bool = wants_migrate
-        && !rt_gl_aux_migrate_is_blocked(aux, ctx)
+        && !rt_gl_aux_migrate_is_blocked(aux_sl47[0u64], ctx)
         && !(has_staged_match && ui.has_pending_item_draws(ctx))
-    let atlas_ready: bool = aux.icon_atlas.gpu_ready && aux.icon_atlas.tex_array != 0u32
+    let atlas_ready: bool = aux_sl47[0u64].icon_atlas.gpu_ready && aux_sl47[0u64].icon_atlas.tex_array != 0u32
     if atlas_ready
         && !can_migrate
         && !wants_migrate
-        && rt_gl_aux_can_bind_array_atlas(ctx, aux.icon_atlas.tex_array)
-        && rt_gl_aux_can_swap_array_tex_now(ctx, aux.icon_atlas.tex_array)
-        && (!aux.icon_atlas_bound || aux.icon_sheet_gen != aux.icon_atlas.generation)
+        && rt_gl_aux_can_bind_array_atlas(ctx, aux_sl47[0u64].icon_atlas.tex_array)
+        && rt_gl_aux_can_swap_array_tex_now(ctx, aux_sl47[0u64].icon_atlas.tex_array)
+        && (!aux_sl47[0u64].icon_atlas_bound || aux_sl47[0u64].icon_sheet_gen != aux_sl47[0u64].icon_atlas.generation)
     {
-        let gen: u32 = rt_gl_aux_next_ui_gen(ctx.item_sheet_gen, aux.icon_atlas.generation)
-        ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, gen)
-        aux.icon_atlas_bound = true
-        aux.icon_sheet_gen = aux.icon_atlas.generation
-        let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
+        let gen: u32 = rt_gl_aux_next_ui_gen(ctx.item_sheet_gen, aux_sl47[0u64].icon_atlas.generation)
+        ui.set_item_array_tex(mut ctx, aux_sl47[0u64].icon_atlas.tex_array, gen)
+        aux_sl47[0u64].icon_atlas_bound = true
+        aux_sl47[0u64].icon_sheet_gen = aux_sl47[0u64].icon_atlas.generation
+        let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux_sl47[0u64], mut ctx)
     }
-    rt_gl_aux_requeue_pending_alias_targets(mut aux, ctx)
-    let has_runnable_deferred: bool = (aux.deferred_evict_bakes.len() > 0u64
-        && !rt_gl_aux_atlas_full_under_draws(aux, ctx))
-        || rt_gl_aux_has_runnable_deferred_jar(aux, core)
+    rt_gl_aux_requeue_pending_alias_targets(mut aux_sl47[0u64], ctx)
+    let has_runnable_deferred: bool = (aux_sl47[0u64].deferred_evict_bakes.len() > 0u64
+        && !rt_gl_aux_atlas_full_under_draws(aux_sl47[0u64], ctx))
+        || rt_gl_aux_has_runnable_deferred_jar(aux_sl47[0u64], core)
     has_missing
         || can_migrate
-        || gpu.IconBaker.pending_count(aux.icon_baker) > 0u32
+        || gpu.IconBaker.pending_count(aux_sl47[0u64].icon_baker) > 0u32
         || has_runnable_deferred
-        || gpu.ItemIconAtlas.has_pending_bakes(aux.icon_atlas)
+        || gpu.ItemIconAtlas.has_pending_bakes(aux_sl47[0u64].icon_atlas)
 }
 
 priv fn rt_gl_aux_next_ui_gen(ctx_gen: u32, atlas_gen: u32) -> u32 {
@@ -6565,26 +6612,27 @@ priv fn rt_gl_aux_stage_missing_icons(core: RuntimeCore, mut ctx: ui.UiContext) 
         return
     }
     let h: u64 = if existing_h != 0u64 { existing_h } else { rt_gl_aux_ensure_slot() }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
-    defer std.hot.box_put<RtGlAux>(h, move aux)
-    let _: u32 = rt_gl_aux_terrain_resync_from_core(mut aux, core)
-    rt_gl_aux_sync_mc_jar_path_retry(mut aux, core)
-    if aux.pending_migrate_ready {
+    let aux_bx48: std.Box<RtGlAux> = rt_box_take<RtGlAux>(h)
+    defer rt_box_put<RtGlAux>(h, move aux_bx48)
+    let aux_sl48: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx48)
+    let _: u32 = rt_gl_aux_terrain_resync_from_core(mut aux_sl48[0u64], core)
+    rt_gl_aux_sync_mc_jar_path_retry(mut aux_sl48[0u64], core)
+    if aux_sl48[0u64].pending_migrate_ready {
         let src_atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
-        rt_gl_aux_sync_icon_invalidation(mut aux, core, src_atlas_tex)
-        let _: bool = rt_gl_aux_try_publish_pending_migration(mut aux, mut ctx)
+        rt_gl_aux_sync_icon_invalidation(mut aux_sl48[0u64], core, src_atlas_tex)
+        let _: bool = rt_gl_aux_try_publish_pending_migration(mut aux_sl48[0u64], mut ctx)
     }
     // Pre-evict LRU victims for deferred evicting bakes before `begin_frame_logical`
     // emits any `FLAG_ITEM_TEX` quads so the previous frame's flush stays intact and
     // the new frame never samples a slot overwritten mid-frame.
-    rt_gl_aux_release_deferred_evict_bakes(mut aux, ctx, true)
-    rt_gl_aux_release_deferred_jar_bakes(mut aux, core, ctx)
-    rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
-    let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
-    rt_gl_aux_requeue_pending_alias_targets(mut aux, ctx)
+    rt_gl_aux_release_deferred_evict_bakes(mut aux_sl48[0u64], ctx, true)
+    rt_gl_aux_release_deferred_jar_bakes(mut aux_sl48[0u64], core, ctx)
+    rt_gl_aux_flush_evicted_slots(mut aux_sl48[0u64], mut ctx)
+    let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux_sl48[0u64], mut ctx)
+    rt_gl_aux_requeue_pending_alias_targets(mut aux_sl48[0u64], ctx)
     if ctx.missing_icons.len() > 0u64 {
-        if rt_gl_aux_enqueue_missing(mut aux, core, mut ctx) {
-            rt_gl_aux_release_deferred_jar_bakes(mut aux, core, ctx)
+        if rt_gl_aux_enqueue_missing(mut aux_sl48[0u64], core, mut ctx) {
+            rt_gl_aux_release_deferred_jar_bakes(mut aux_sl48[0u64], core, ctx)
         }
     }
 }

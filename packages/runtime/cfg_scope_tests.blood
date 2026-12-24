@@ -53,9 +53,9 @@ test "rtw_scoped_cfg_key_and_runtime_save_isolation" {
     let b0: HostBridge = HostBridge.new()
     b0.config.insert("hud.hidden", "0")
     b0.config.insert("world_dir", "/srv/world")
-    let bh: u64 = std.hot.box_new_shared<HostBridge>(move b0)
+    let bh: u64 = rt_slot_new<HostBridge>(move b0)
     defer {
-        let _dropped: bool = std.hot.try_box_drop<HostBridge>(bh)
+        let _dropped: bool = rt_slot_try_drop<HostBridge>(bh)
     }
 
     // Default unscoped HostBridge ("runtime", NO_ACTIVE_MOD_SLOT) keeps raw keys.
@@ -66,18 +66,18 @@ test "rtw_scoped_cfg_key_and_runtime_save_isolation" {
     }
 
     // Explicit empty active_mod_id also keeps raw keys.
-    let be: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let be: HostBridge = rt_slot_take<HostBridge>(bh)
     be.active_mod_id = ""
-    std.hot.box_put<HostBridge>(bh, move be)
+    rt_slot_put<HostBridge>(bh, move be)
     provide { RuntimeSave(bh) } {
         assert marrow.Save.cfg_get("host.flag", "fb") == "on"
         marrow.Save.cfg_set("host.flag2", "ok")
     }
 
     // Switch to mod "alpha".
-    let ba: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let ba: HostBridge = rt_slot_take<HostBridge>(bh)
     ba.active_mod_id = "alpha"
-    std.hot.box_put<HostBridge>(bh, move ba)
+    rt_slot_put<HostBridge>(bh, move ba)
     provide { RuntimeSave(bh) } {
         marrow.Save.cfg_set("theme", "red")
         assert marrow.Save.cfg_get("theme", "fb") == "red"
@@ -88,9 +88,9 @@ test "rtw_scoped_cfg_key_and_runtime_save_isolation" {
     }
 
     // Switch to mod "beta".
-    let bb: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let bb: HostBridge = rt_slot_take<HostBridge>(bh)
     bb.active_mod_id = "beta"
-    std.hot.box_put<HostBridge>(bh, move bb)
+    rt_slot_put<HostBridge>(bh, move bb)
     provide { RuntimeSave(bh) } {
         assert marrow.Save.cfg_get("theme", "fb") == "fb"
         marrow.Save.cfg_set("theme", "blue")
@@ -100,9 +100,9 @@ test "rtw_scoped_cfg_key_and_runtime_save_isolation" {
 
     // "alpha" writing "beta.theme" writes "alpha.beta.theme", leaving "beta.theme" intact;
     // "alpha" writing "alpha.theme" does not double-prefix to "alpha.alpha.theme".
-    let ba2: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let ba2: HostBridge = rt_slot_take<HostBridge>(bh)
     ba2.active_mod_id = "alpha"
-    std.hot.box_put<HostBridge>(bh, move ba2)
+    rt_slot_put<HostBridge>(bh, move ba2)
     provide { RuntimeSave(bh) } {
         assert marrow.Save.cfg_get("beta.theme", "fb") == "fb"
         marrow.Save.cfg_set("beta.theme", "x")
@@ -112,16 +112,16 @@ test "rtw_scoped_cfg_key_and_runtime_save_isolation" {
     }
 
     // A mod literally named "runtime" with an active slot is still isolated.
-    let br: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let br: HostBridge = rt_slot_take<HostBridge>(bh)
     br.active_mod_id = "runtime"
     br.active_mod_slot = 4u32
-    std.hot.box_put<HostBridge>(bh, move br)
+    rt_slot_put<HostBridge>(bh, move br)
     provide { RuntimeSave(bh) } {
         marrow.Save.cfg_set("hud.hidden", "spoof")
         assert marrow.Save.cfg_get("hud.hidden", "fb") == "spoof"
     }
 
-    let chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let chk: HostBridge = rt_slot_take<HostBridge>(bh)
     assert chk.config.lookup("host.flag") == .Some("on")
     assert chk.config.lookup("host.flag2") == .Some("ok")
     assert chk.config.lookup("alpha.theme") == .Some("y")
@@ -133,7 +133,7 @@ test "rtw_scoped_cfg_key_and_runtime_save_isolation" {
     assert chk.config.lookup("hud.hidden") == .Some("0")
     assert chk.config.lookup("world_dir") == .Some("/srv/world")
     assert chk.config.lookup("theme") is .None
-    std.hot.box_put<HostBridge>(bh, move chk)
+    rt_slot_put<HostBridge>(bh, move chk)
 }
 
 test "svc_save_cfg_vtable_per_slot_isolation_and_zero_alloc" {
@@ -141,10 +141,10 @@ test "svc_save_cfg_vtable_per_slot_isolation_and_zero_alloc" {
         ensure_slots()
         let bh: u64 = bridge_handle()
         let uh: u64 = ui_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         defer {
-            let _drop: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let slot_a: u32 = BUILTIN_MOD_COUNT + 8u32
@@ -166,7 +166,7 @@ test "svc_save_cfg_vtable_per_slot_isolation_and_zero_alloc" {
         nb.mods.push(cst_make_mod_meta(slot_c, "gamma"))
         rt_slot_mod_id_set(mut nb, slot_r, "runtime")
         rt_slot_mod_id_set(mut nb, slot_long, long_mod)
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
 
         let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_SAVE
         RtC.mrt_slot_caps_set(slot_a, caps, BMOD_SLOT_FLAG_ACTIVE)
@@ -223,7 +223,7 @@ test "svc_save_cfg_vtable_per_slot_isolation_and_zero_alloc" {
             }
         }
 
-        let b_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_chk: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_chk.active_mod_id == "fused_pack"
         assert b_chk.config.lookup("alpha.theme") == .Some("y")
         assert b_chk.config.lookup("alpha.alpha.theme") is .None
@@ -234,7 +234,7 @@ test "svc_save_cfg_vtable_per_slot_isolation_and_zero_alloc" {
         assert b_chk.config.lookup("hud.hidden") == .Some("0")
         assert b_chk.config.lookup("alpha.hud.hidden") == .Some("1")
         assert b_chk.config.lookup("alpha.${long_key}") == .Some("spilled")
-        std.hot.box_put<HostBridge>(bh, move b_chk)
+        rt_slot_put<HostBridge>(bh, move b_chk)
 
         // Zero-allocation scoped OP_SAVE_CFG_GET for both unprefixed and already-prefixed keys.
         let r_short: Vec<u8> = marrow.encode_str_pair_req("mode", "fb")

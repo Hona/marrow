@@ -62,9 +62,10 @@ pub fn rt_emit_mrhi_screenshot(bh: u64, seq: u32, rx: i32, ry: i32, rw: i32, rh:
     wire.put_i32_le(mut rec, 12u64, ry)
     wire.put_i32_le(mut rec, 16u64, rw)
     wire.put_i32_le(mut rec, 20u64, rh)
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    let ok: bool = mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec)
-    std.hot.box_put<HostBridge>(bh, move b)
+    let b_bx1: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl1: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx1)
+    let ok: bool = mrhi_push_client_cmd(b_sl1[0u64], wire.CMD_MRHI_RESOURCE, rec)
+    rt_box_put<HostBridge>(bh, move b_bx1)
     ok
 }
 
@@ -278,9 +279,10 @@ pub fn mrhi_drain_uploads(mut b: HostBridge) needs { sys.SysC } {
 /// Steps `HostBridge.cam_rig` once per frame on `HOOK_FRAME_BEGIN` (so tick-only mods also drive camera impulses).
 pub fn rt_step_mrhi_camera(bh: u64) needs { sys.SysC } {
     if bh == 0u64 { return }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    mrhi_step_camera(mut b)
-    std.hot.box_put<HostBridge>(bh, move b)
+    let b_bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx2)
+    mrhi_step_camera(mut b_sl2[0u64])
+    rt_box_put<HostBridge>(bh, move b_bx2)
 }
 
 priv fn mrhi_step_camera(mut b: HostBridge) needs { sys.SysC } {
@@ -743,37 +745,38 @@ pub fn build_mrhi_post_stream(passes: [marrow.SimPostPass], width: u32, height: 
 /// Drains all queued 3D resources, draws, post passes, and camera impulses on non-GL (`Renderpearl`) hosts.
 pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
     if bh == 0u64 { return }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let b_bx3: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl3: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx3)
     // 1. Enqueue resource deletes/uploads into the resumable FIFO queue (zero drops on ring full).
     let td: u64 = 0u64
-    while td < b.pending_tex_deletes.len() {
-        mrhi_emit_destroy(b, MRHI_RES_DESTROY_TEXTURE, rhi.MRHI_NS_TEXTURE | (b.pending_tex_deletes[td] & 0x0FFF_FFFFu32))
+    while td < b_sl3[0u64].pending_tex_deletes.len() {
+        mrhi_emit_destroy(b_sl3[0u64], MRHI_RES_DESTROY_TEXTURE, rhi.MRHI_NS_TEXTURE | (b_sl3[0u64].pending_tex_deletes[td] & 0x0FFF_FFFFu32))
         td += 1u64
     }
-    b.pending_tex_deletes.clear()
+    b_sl3[0u64].pending_tex_deletes.clear()
 
-    let tex_ups: Vec<marrow.TexUploadRgba8> = std.mem.replace<Vec<marrow.TexUploadRgba8>>(mut b.pending_tex_uploads, Vec.new<marrow.TexUploadRgba8>())
+    let tex_ups: Vec<marrow.TexUploadRgba8> = std.mem.replace<Vec<marrow.TexUploadRgba8>>(mut b_sl3[0u64].pending_tex_uploads, Vec.new<marrow.TexUploadRgba8>())
     let tu: u64 = 0u64
     while tu < tex_ups.len() {
         let h: u32 = rhi.MRHI_NS_TEXTURE | (tex_ups[tu].tex_id & 0x0FFF_FFFFu32)
         let tw: u32 = tex_ups[tu].width
         let th: u32 = tex_ups[tu].height
         let px: Vec<u8> = std.mem.replace<Vec<u8>>(mut tex_ups[tu].rgba, Vec.new<u8>())
-        mrhi_queue_tex(mut b, h, tw, th, move px)
+        mrhi_queue_tex(mut b_sl3[0u64], h, tw, th, move px)
         tu += 1u64
     }
 
     let mu_d: u64 = 0u64
-    while mu_d < b.pending_mesh_unregisters.len() {
-        let mid: u32 = b.pending_mesh_unregisters[mu_d]
-        mrhi_emit_destroy(b, MRHI_RES_DESTROY_BUFFER, rhi.MRHI_NS_MESH_VBO | (mid & 0x0FFF_FFFFu32))
-        mrhi_emit_destroy(b, MRHI_RES_DESTROY_BUFFER, rhi.MRHI_NS_MESH_IBO | (mid & 0x0FFF_FFFFu32))
-        let _ = b.mrhi_mesh_indices.remove(mid)
+    while mu_d < b_sl3[0u64].pending_mesh_unregisters.len() {
+        let mid: u32 = b_sl3[0u64].pending_mesh_unregisters[mu_d]
+        mrhi_emit_destroy(b_sl3[0u64], MRHI_RES_DESTROY_BUFFER, rhi.MRHI_NS_MESH_VBO | (mid & 0x0FFF_FFFFu32))
+        mrhi_emit_destroy(b_sl3[0u64], MRHI_RES_DESTROY_BUFFER, rhi.MRHI_NS_MESH_IBO | (mid & 0x0FFF_FFFFu32))
+        let _ = b_sl3[0u64].mrhi_mesh_indices.remove(mid)
         mu_d += 1u64
     }
-    b.pending_mesh_unregisters.clear()
+    b_sl3[0u64].pending_mesh_unregisters.clear()
 
-    let mesh_ups: Vec<marrow.MeshUploadV32> = std.mem.replace<Vec<marrow.MeshUploadV32>>(mut b.pending_mesh_uploads, Vec.new<marrow.MeshUploadV32>())
+    let mesh_ups: Vec<marrow.MeshUploadV32> = std.mem.replace<Vec<marrow.MeshUploadV32>>(mut b_sl3[0u64].pending_mesh_uploads, Vec.new<marrow.MeshUploadV32>())
     let mu: u64 = 0u64
     while mu < mesh_ups.len() {
         let mid: u32 = mesh_ups[mu].mesh_id
@@ -782,63 +785,63 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
         let ii: u64 = 0u64
         while ii < ic { wire.put_u32_le(mut ib, ii * 4u64, mesh_ups[mu].indices[ii]); ii += 1u64 }
         let vb: Vec<u8> = std.mem.replace<Vec<u8>>(mut mesh_ups[mu].verts_32b, Vec.new<u8>())
-        mrhi_queue_buf(mut b, rhi.MRHI_NS_MESH_VBO | (mid & 0x0FFF_FFFFu32), rhi.BUF_USAGE_VERTEX, move vb, 0u32, 0u32)
-        mrhi_queue_buf(mut b, rhi.MRHI_NS_MESH_IBO | (mid & 0x0FFF_FFFFu32), rhi.BUF_USAGE_INDEX, move ib, mid, ic.to_u32())
+        mrhi_queue_buf(mut b_sl3[0u64], rhi.MRHI_NS_MESH_VBO | (mid & 0x0FFF_FFFFu32), rhi.BUF_USAGE_VERTEX, move vb, 0u32, 0u32)
+        mrhi_queue_buf(mut b_sl3[0u64], rhi.MRHI_NS_MESH_IBO | (mid & 0x0FFF_FFFFu32), rhi.BUF_USAGE_INDEX, move ib, mid, ic.to_u32())
         mu += 1u64
     }
-    b.pending_mesh_tex_binds.clear()
-    mrhi_drain_uploads(mut b)
+    b_sl3[0u64].pending_mesh_tex_binds.clear()
+    mrhi_drain_uploads(mut b_sl3[0u64])
 
     // 2. Fold beams and particles into the single coalesced 24 B VFX stream.
-    if b.sim.beam_draws.len() > 0u64 {
-        let bd: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b.sim.beam_draws, Vec.new<marrow.BeamDrawCall>())
-        mrhi_append_beams(bd.view_of(), mut b.sim.vfx)
+    if b_sl3[0u64].sim.beam_draws.len() > 0u64 {
+        let bd: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b_sl3[0u64].sim.beam_draws, Vec.new<marrow.BeamDrawCall>())
+        mrhi_append_beams(bd.view_of(), mut b_sl3[0u64].sim.vfx)
     }
-    if b.sim.volumetric_beams.len() > 0u64 {
-        let vb: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b.sim.volumetric_beams, Vec.new<marrow.BeamDrawCall>())
-        mrhi_append_beams(vb.view_of(), mut b.sim.vfx)
+    if b_sl3[0u64].sim.volumetric_beams.len() > 0u64 {
+        let vb: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b_sl3[0u64].sim.volumetric_beams, Vec.new<marrow.BeamDrawCall>())
+        mrhi_append_beams(vb.view_of(), mut b_sl3[0u64].sim.vfx)
     }
-    if b.sim.particle_draws.len() > 0u64 {
-        let pd: Vec<marrow.ParticleDrawBatch> = std.mem.replace<Vec<marrow.ParticleDrawBatch>>(mut b.sim.particle_draws, Vec.new<marrow.ParticleDrawBatch>())
-        mrhi_append_particles(pd.view_of(), mut b.sim.vfx)
+    if b_sl3[0u64].sim.particle_draws.len() > 0u64 {
+        let pd: Vec<marrow.ParticleDrawBatch> = std.mem.replace<Vec<marrow.ParticleDrawBatch>>(mut b_sl3[0u64].sim.particle_draws, Vec.new<marrow.ParticleDrawBatch>())
+        mrhi_append_particles(pd.view_of(), mut b_sl3[0u64].sim.vfx)
     }
 
     if fbw > 0i32 && fbh > 0i32 {
-        let has_world: bool = b.sim.vfx.vfx_draws.len() > 0u64
-            || b.sim.vfx.decals_64b.len() > 0u64
-            || b.sim.vfx.lights_32b.len() > 0u64
-            || b.sim.bone_uploads.len() > 0u64
-            || b.sim.mesh_draws.len() > 0u64
-        if has_world || b.sim.vfx.post_passes.len() > 0u64 {
-            let buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut b.mrhi_scratch, Vec.new<u8>())
+        let has_world: bool = b_sl3[0u64].sim.vfx.vfx_draws.len() > 0u64
+            || b_sl3[0u64].sim.vfx.decals_64b.len() > 0u64
+            || b_sl3[0u64].sim.vfx.lights_32b.len() > 0u64
+            || b_sl3[0u64].sim.bone_uploads.len() > 0u64
+            || b_sl3[0u64].sim.mesh_draws.len() > 0u64
+        if has_world || b_sl3[0u64].sim.vfx.post_passes.len() > 0u64 {
+            let buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut b_sl3[0u64].mrhi_scratch, Vec.new<u8>())
             if buf.len() < MRHI_EMIT_BUF_BYTES {
                 buf = Vec.filled<u8>(MRHI_EMIT_BUF_BYTES, 0u8)
             }
             if has_world {
                 let n: u64 = build_mrhi_world_stream(
-                    b.sim.vfx, b.sim.bone_uploads.view_of(),
-                    b.sim.mesh_draws.view_of(), b.mrhi_mesh_indices, b.sim.mesh_textures.view_of(),
+                    b_sl3[0u64].sim.vfx, b_sl3[0u64].sim.bone_uploads.view_of(),
+                    b_sl3[0u64].sim.mesh_draws.view_of(), b_sl3[0u64].mrhi_mesh_indices, b_sl3[0u64].sim.mesh_textures.view_of(),
                     fbw.to_u32(), fbh.to_u32(), mut buf,
                 )
                 if n >= rhi.MRHI_HEADER_BYTES {
-                    let _ok: bool = mrhi_push_client_cmd(b, wire.CMD_MRHI_SUBMIT, buf[0u64..n])
+                    let _ok: bool = mrhi_push_client_cmd(b_sl3[0u64], wire.CMD_MRHI_SUBMIT, buf[0u64..n])
                 }
             }
-            if b.sim.vfx.post_passes.len() > 0u64 {
-                let pn: u64 = build_mrhi_post_stream(b.sim.vfx.post_passes.view_of(), fbw.to_u32(), fbh.to_u32(), mut buf)
+            if b_sl3[0u64].sim.vfx.post_passes.len() > 0u64 {
+                let pn: u64 = build_mrhi_post_stream(b_sl3[0u64].sim.vfx.post_passes.view_of(), fbw.to_u32(), fbh.to_u32(), mut buf)
                 if pn >= rhi.MRHI_HEADER_BYTES {
-                    let _ok: bool = mrhi_push_client_cmd_fl(b, wire.CMD_MRHI_SUBMIT, rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR, buf[0u64..pn])
+                    let _ok: bool = mrhi_push_client_cmd_fl(b_sl3[0u64], wire.CMD_MRHI_SUBMIT, rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR, buf[0u64..pn])
                 }
             }
-            b.mrhi_scratch = move buf
+            b_sl3[0u64].mrhi_scratch = move buf
         }
     }
-    let saved_imp: marrow.SimCameraImpulse = b.sim.vfx.impulse
-    marrow.SimGpuVfxState.clear_frame(mut b.sim.vfx)
-    b.sim.vfx.impulse = saved_imp
-    b.sim.bone_uploads.clear()
-    b.sim.mesh_draws.clear()
-    std.hot.box_put<HostBridge>(bh, move b)
+    let saved_imp: marrow.SimCameraImpulse = b_sl3[0u64].sim.vfx.impulse
+    marrow.SimGpuVfxState.clear_frame(mut b_sl3[0u64].sim.vfx)
+    b_sl3[0u64].sim.vfx.impulse = saved_imp
+    b_sl3[0u64].sim.bone_uploads.clear()
+    b_sl3[0u64].sim.mesh_draws.clear()
+    rt_box_put<HostBridge>(bh, move b_bx3)
 }
 
 /// Encodes a batch of 48-byte `UiInstance48` records into a single-draw-call color-only `MRHI` v1 stream.
@@ -887,38 +890,40 @@ pub fn build_mrhi_ui_stream(
 /// Flushes `ui.UiContext` (kit/font atlases + assembled `UiInstance48` quads) via `MRHI` on non-GL hosts.
 pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sys.SysC } {
     if bh == 0u64 || uh == 0u64 || fbw <= 0i32 || fbh <= 0i32 { return false }
-    let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-    if ui.has_pending_draws(ctx) {
-        ui.assemble_layers_48(mut ctx)
-        ctx.inst_count = ctx.inst_count_48
+    let ctx_bx4: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let ctx_sl4: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx4)
+    if ui.has_pending_draws(ctx_sl4[0u64]) {
+        ui.assemble_layers_48(mut ctx_sl4[0u64])
+        ctx_sl4[0u64].inst_count = ctx_sl4[0u64].inst_count_48
     }
-    let count: u32 = ctx.inst_count_48
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    if !b.mrhi_ui_kit_sent {
+    let count: u32 = ctx_sl4[0u64].inst_count_48
+    let b_bx5: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl5: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx5)
+    if !b_sl5[0u64].mrhi_ui_kit_sent {
         let (kd, kp): (u32, Vec<u8>) = ui.kit_atlas_rgba8()
-        mrhi_queue_tex(mut b, rhi.MRHI_HANDLE_TEX_UI_KIT, kd, kd, move kp)
-        b.mrhi_ui_kit_sent = true
+        mrhi_queue_tex(mut b_sl5[0u64], rhi.MRHI_HANDLE_TEX_UI_KIT, kd, kd, move kp)
+        b_sl5[0u64].mrhi_ui_kit_sent = true
     }
-    if ctx.font_dirty && ctx.font_pending_w > 0i32 && ctx.font_pending_h > 0i32 && ctx.font_pixels_pending.len() > 0u64 {
-        let fw: u32 = ctx.font_pending_w.to_u32()
-        let fh: u32 = ctx.font_pending_h.to_u32()
-        let fp: Vec<u8> = std.mem.replace<Vec<u8>>(mut ctx.font_pixels_pending, Vec.new<u8>())
-        ctx.font_dirty = false
-        mrhi_queue_tex(mut b, rhi.MRHI_HANDLE_TEX_UI_FONT, fw, fh, move fp)
-        b.mrhi_ui_font_sent = true
-    } else if !b.mrhi_ui_font_sent {
+    if ctx_sl4[0u64].font_dirty && ctx_sl4[0u64].font_pending_w > 0i32 && ctx_sl4[0u64].font_pending_h > 0i32 && ctx_sl4[0u64].font_pixels_pending.len() > 0u64 {
+        let fw: u32 = ctx_sl4[0u64].font_pending_w.to_u32()
+        let fh: u32 = ctx_sl4[0u64].font_pending_h.to_u32()
+        let fp: Vec<u8> = std.mem.replace<Vec<u8>>(mut ctx_sl4[0u64].font_pixels_pending, Vec.new<u8>())
+        ctx_sl4[0u64].font_dirty = false
+        mrhi_queue_tex(mut b_sl5[0u64], rhi.MRHI_HANDLE_TEX_UI_FONT, fw, fh, move fp)
+        b_sl5[0u64].mrhi_ui_font_sent = true
+    } else if !b_sl5[0u64].mrhi_ui_font_sent {
         let (fw, fh, fp): (u32, u32, Vec<u8>) = ui.default_font_atlas_rgba8()
-        mrhi_queue_tex(mut b, rhi.MRHI_HANDLE_TEX_UI_FONT, fw, fh, move fp)
-        b.mrhi_ui_font_sent = true
+        mrhi_queue_tex(mut b_sl5[0u64], rhi.MRHI_HANDLE_TEX_UI_FONT, fw, fh, move fp)
+        b_sl5[0u64].mrhi_ui_font_sent = true
     }
-    mrhi_drain_uploads(mut b)
+    mrhi_drain_uploads(mut b_sl5[0u64])
 
     let drew: bool = false
-    if count > 0u32 && ctx.inst_bytes_48.len() >= count.to_u64() * 48u64 {
-        let vw: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { fbw.to_f32() }
-        let vh: f32 = if ctx.height > 0i32 { ctx.height.to_f32() } else { fbh.to_f32() }
-        let gs: f32 = if ctx.gui_scale > 0.0f32 && std.f32.is_finite(ctx.gui_scale) { ctx.gui_scale } else { 1.0f32 }
-        let buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut b.mrhi_scratch, Vec.new<u8>())
+    if count > 0u32 && ctx_sl4[0u64].inst_bytes_48.len() >= count.to_u64() * 48u64 {
+        let vw: f32 = if ctx_sl4[0u64].width > 0i32 { ctx_sl4[0u64].width.to_f32() } else { fbw.to_f32() }
+        let vh: f32 = if ctx_sl4[0u64].height > 0i32 { ctx_sl4[0u64].height.to_f32() } else { fbh.to_f32() }
+        let gs: f32 = if ctx_sl4[0u64].gui_scale > 0.0f32 && std.f32.is_finite(ctx_sl4[0u64].gui_scale) { ctx_sl4[0u64].gui_scale } else { 1.0f32 }
+        let buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut b_sl5[0u64].mrhi_scratch, Vec.new<u8>())
         if buf.len() < MRHI_EMIT_BUF_BYTES {
             buf = Vec.filled<u8>(MRHI_EMIT_BUF_BYTES, 0u8)
         }
@@ -928,17 +933,17 @@ pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sy
             let take: u32 = if rem > MRHI_UI_MAX_BATCH_INSTS { MRHI_UI_MAX_BATCH_INSTS } else { rem }
             let bo: u64 = start.to_u64() * 48u64
             let be: u64 = bo + take.to_u64() * 48u64
-            let n: u64 = build_mrhi_ui_stream(ctx.inst_bytes_48.view_of()[bo..be], take, fbw.to_u32(), fbh.to_u32(), vw, vh, gs, mut buf)
+            let n: u64 = build_mrhi_ui_stream(ctx_sl4[0u64].inst_bytes_48.view_of()[bo..be], take, fbw.to_u32(), fbh.to_u32(), vw, vh, gs, mut buf)
             if n >= rhi.MRHI_HEADER_BYTES {
-                if mrhi_push_client_cmd_fl(b, wire.CMD_MRHI_SUBMIT, rhi.MRHI_SUBMIT_FLAG_POST_GUI, buf[0u64..n]) {
+                if mrhi_push_client_cmd_fl(b_sl5[0u64], wire.CMD_MRHI_SUBMIT, rhi.MRHI_SUBMIT_FLAG_POST_GUI, buf[0u64..n]) {
                     drew = true
                 }
             }
             start += take
         }
-        b.mrhi_scratch = move buf
+        b_sl5[0u64].mrhi_scratch = move buf
     }
-    std.hot.box_put<HostBridge>(bh, move b)
-    std.hot.box_put<ui.UiContext>(uh, move ctx)
+    rt_box_put<HostBridge>(bh, move b_bx5)
+    rt_box_put<ui.UiContext>(uh, move ctx_bx4)
     drew
 }

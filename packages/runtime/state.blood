@@ -1784,18 +1784,62 @@ pub fn RuntimeCore.new() -> RuntimeCore {
 }
 
 /// Lazily allocates the three `std.hot` singleton boxes when first called.
+/// Allocates a shared `std.hot` slot holding an 8-byte `std.Box<T>` so hot paths
+/// borrow `T` in place via `std.Box.view_of_mut` instead of moving tens of KiB
+/// onto the caller's stack on every `box_take` / `box_put` (see `BLD-042`).
+priv fn rt_slot_new<T: std.Portable + std.Storable>(move v: T) -> u64 {
+    std.hot.box_new_shared<std.Box<T>>(std.Box.new<T>(move v))
+}
+
+priv fn rt_slot_new_local<T: std.Storable>(move v: T) -> u64 {
+    std.hot.box_new<std.Box<T>>(std.Box.new<T>(move v))
+}
+
+priv fn rt_slot_try_new<T: std.Portable + std.Storable>(move v: T) -> Result<u64, std.Box<T>> {
+    std.hot.try_box_new_shared<std.Box<T>>(std.Box.new<T>(move v))
+}
+
+priv fn rt_slot_try_drop<T: std.Storable>(h: u64) -> bool {
+    std.hot.try_box_drop<std.Box<T>>(h)
+}
+
+@inline
+priv fn rt_box_take<T: std.Storable>(h: u64) -> std.Box<T> {
+    std.hot.box_take<std.Box<T>>(h)
+}
+
+@inline
+priv fn rt_box_put<T: std.Storable>(h: u64, move bx: std.Box<T>) {
+    std.hot.box_put<std.Box<T>>(h, move bx)
+}
+
+/// Cold/test value-moving adapter reusing the same heap `std.Box<T>` slot (zero alloc).
+/// Hot runtime paths must use `rt_box_take` + `std.Box.view_of_mut` instead.
+priv fn rt_slot_take<T: std.Storable>(h: u64) -> T {
+    let bx: std.Box<T> = std.hot.box_take<std.Box<T>>(h)
+    let v: T = std.Box.take<T>(mut bx)
+    std.hot.box_put<std.Box<T>>(h, move bx)
+    v
+}
+
+priv fn rt_slot_put<T: std.Storable>(h: u64, move v: T) {
+    let bx: std.Box<T> = std.hot.box_take<std.Box<T>>(h)
+    std.Box.set<T>(mut bx, move v)
+    std.hot.box_put<std.Box<T>>(h, move bx)
+}
+
 /// Caller must hold `RtC.mrt_lock()`.
 pub fn ensure_slots() needs { RtC } {
     if RtC.mrt_slot_get(SLOT_CORE) == 0u64 {
-        let h: u64 = std.hot.box_new_shared<RuntimeCore>(RuntimeCore.new())
+        let h: u64 = rt_slot_new<RuntimeCore>(RuntimeCore.new())
         RtC.mrt_slot_set(SLOT_CORE, h)
     }
     if RtC.mrt_slot_get(SLOT_UI) == 0u64 {
-        let h: u64 = std.hot.box_new_shared<ui.UiContext>(ui.UiContext.new())
+        let h: u64 = rt_slot_new<ui.UiContext>(ui.UiContext.new())
         RtC.mrt_slot_set(SLOT_UI, h)
     }
     if RtC.mrt_slot_get(SLOT_BRIDGE) == 0u64 {
-        let h: u64 = std.hot.box_new_shared<HostBridge>(HostBridge.new())
+        let h: u64 = rt_slot_new<HostBridge>(HostBridge.new())
         RtC.mrt_slot_set(SLOT_BRIDGE, h)
     }
 }
@@ -7356,9 +7400,10 @@ pub fn rt_load_all_mod_configs(game_dir: str) -> u32 needs { RtC, std.sys.Fs } {
     if bh == 0u64 {
         return 0u32
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
-    load_all_mod_configs(game_dir, mut b)
+    let b_bx1: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx1)
+    let b_sl1: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx1)
+    load_all_mod_configs(game_dir, mut b_sl1[0u64])
 }
 
 /// Atomically flushes all dirty per-mod config buckets from the live `HostBridge` slot.
@@ -7370,9 +7415,10 @@ pub fn rt_flush_mod_configs(game_dir: str) -> u32 needs { RtC, std.sys.Fs } {
     if bh == 0u64 {
         return 0u32
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
-    flush_mod_configs(game_dir, mut b)
+    let b_bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx2)
+    let b_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx2)
+    flush_mod_configs(game_dir, mut b_sl2[0u64])
 }
 
 /// Debounced flush of dirty per-mod config buckets from the live `HostBridge` slot.
@@ -7384,9 +7430,10 @@ pub fn rt_maybe_flush_mod_configs(game_dir: str, now_ns: u64) -> u32 needs { RtC
     if bh == 0u64 {
         return 0u32
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
-    maybe_flush_mod_configs(game_dir, mut b, now_ns)
+    let b_bx3: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx3)
+    let b_sl3: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx3)
+    maybe_flush_mod_configs(game_dir, mut b_sl3[0u64], now_ns)
 }
 
 /// Appends a JSON-escaped string (including surrounding quotes) to `out`.

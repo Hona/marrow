@@ -810,12 +810,13 @@ pub fn drain_bridge_beams(mut core: RuntimeCore) needs { RtC } {
     if bh == 0u64 {
         return
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let b_bx1: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl1: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx1)
     let draws: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(
-        mut b.sim.beam_draws,
+        mut b_sl1[0u64].sim.beam_draws,
         Vec.new<marrow.BeamDrawCall>(),
     )
-    std.hot.box_put<HostBridge>(bh, move b)
+    rt_box_put<HostBridge>(bh, move b_bx1)
     if draws.len() > 0u64 {
         append_beam_draws(mut core, draws)
     }
@@ -829,12 +830,13 @@ pub fn drain_bridge_bones(bh: u64) -> bool {
     if bh == 0u64 {
         return false
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    let had: bool = b.sim.bone_uploads.len() > 0u64
+    let b_bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx2)
+    let had: bool = b_sl2[0u64].sim.bone_uploads.len() > 0u64
     if had {
-        b.sim.bone_uploads.clear()
+        b_sl2[0u64].sim.bone_uploads.clear()
     }
-    std.hot.box_put<HostBridge>(bh, move b)
+    rt_box_put<HostBridge>(bh, move b_bx2)
     false
 }
 

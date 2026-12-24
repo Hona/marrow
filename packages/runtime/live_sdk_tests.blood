@@ -148,16 +148,16 @@ test "issue_155_redstone_live_mirror_and_action_rings" {
 
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let b: HostBridge = HostBridge.new()
         b.is_headless_sim = false
         b.frame_addr = 0x1000u64
         b.config.insert(CFG_REDSTONE_MIRROR_RING.clone(), "${mr_addr}:${total}")
         b.config.insert(CFG_REDSTONE_ACTION_RING.clone(), "${ar_addr}:${total}")
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_slot_put<HostBridge>(bh, move b)
         defer {
-            let _cur: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _cur: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         // First live redstone_get returns 0 and emits one WATCH record (not duplicated on repeat).
@@ -214,7 +214,7 @@ test "issue_155_mesh_register_uploads_mmdl_to_mrhi_and_rejects_missing" {
 
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let b: HostBridge = HostBridge.new()
         b.clot_addrs[2u64] = c_addr
         b.clot_lens[2u64] = clot.len()
@@ -222,10 +222,10 @@ test "issue_155_mesh_register_uploads_mmdl_to_mrhi_and_rejects_missing" {
         b.ring_routes.is_dual = true
         b.ring_routes.client_cmd = cmd_addr
         b.cmd_ring_addr = cmd_addr
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_slot_put<HostBridge>(bh, move b)
         defer {
-            let _cur: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _cur: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         // Missing asset_hash returns 0 and emits GPU_MESH_NOT_FOUND diagnostic.
@@ -242,18 +242,18 @@ test "issue_155_mesh_register_uploads_mmdl_to_mrhi_and_rejects_missing" {
         assert mid == 1u32
         let mid_dup: u32 = provide { RuntimeGpu(bh) } { RtGpu.mesh_register(key) }
         assert mid_dup == mid
-        let b_mid: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_mid: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_mid.pending_mesh_uploads.len() == 1u64
         assert b_mid.pending_mesh_uploads[0u64].verts_32b.len() == 128u64
         assert b_mid.pending_mesh_uploads[0u64].indices.len() == 6u64
-        std.hot.box_put<HostBridge>(bh, move b_mid)
+        rt_slot_put<HostBridge>(bh, move b_mid)
 
         // Flushing MRHI drains the upload and populates mrhi_mesh_indices[mid] == 6.
         rt_flush_mrhi_vfx(bh, 320i32, 240i32)
-        let b_after: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_after: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_after.pending_mesh_uploads.len() == 0u64
         assert b_after.mrhi_mesh_indices.lookup(mid) == .Some(6u32)
-        std.hot.box_put<HostBridge>(bh, move b_after)
+        rt_slot_put<HostBridge>(bh, move b_after)
     }
 }
 
@@ -266,33 +266,33 @@ test "issue_155_host_caps_mask_respects_server_flag_and_config" {
 
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_slot_put<HostBridge>(bh, HostBridge.new())
         defer {
-            let _cur: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _cur: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let core: RuntimeCore = RuntimeCore.new()
         core.host_flags = wire.HOST_FLAG_SERVER
         core.host_svc_caps_mask = rt_default_host_svc_caps(core.host_flags)
         sync_bridge_for_bmod_init(core)
-        let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b0.sim.host_caps_mask == RT_SVC_DEDICATED_SERVER_MASK
-        std.hot.box_put<HostBridge>(bh, move b0)
+        rt_slot_put<HostBridge>(bh, move b0)
 
         // Explicit config updates mask, rejects invalid/out-of-range, and empty resets to default.
         assert !rt_cfg_would_change(CFG_HOST_SVC_CAPS_MASK, "7919")
         assert apply_config_inner(mut core, 0u64, CFG_HOST_SVC_CAPS_MASK.clone(), "not-a-num") == -2i32
         assert apply_config_inner(mut core, 0u64, CFG_HOST_SVC_CAPS_MASK.clone(), "999999") == -2i32
         assert apply_config_inner(mut core, 0u64, CFG_HOST_SVC_CAPS_MASK.clone(), "${RT_SVC_CLIENT_REMOTE_MASK}") == 0i32
-        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b1.sim.host_caps_mask == RT_SVC_CLIENT_REMOTE_MASK
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
 
         assert apply_config_inner(mut core, 0u64, CFG_HOST_SVC_CAPS_MASK.clone(), "") == 0i32
-        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b2.sim.host_caps_mask == RT_SVC_DEDICATED_SERVER_MASK
-        std.hot.box_put<HostBridge>(bh, move b2)
+        rt_slot_put<HostBridge>(bh, move b2)
     }
 }

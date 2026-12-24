@@ -402,9 +402,10 @@ priv fn snapshot_clot_meta_owners() -> [u16; 256] needs { RtC } {
     if ah == 0u64 {
         return [RT_CLOT_META_NONE; 256]
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
-    let owners: [u16; 256] = aux.clot_meta_owner
-    std.hot.box_put<RtGlAux>(ah, move aux)
+    let aux_bx1: std.Box<RtGlAux> = rt_box_take<RtGlAux>(ah)
+    let aux_sl1: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx1)
+    let owners: [u16; 256] = aux_sl1[0u64].clot_meta_owner
+    rt_box_put<RtGlAux>(ah, move aux_bx1)
     owners
 }
 
@@ -416,15 +417,16 @@ priv fn clear_clot_meta_owner_range(base_slot: u32, start_off: u32, count: u32) 
     if ah == 0u64 {
         return
     }
-    let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+    let aux_bx2: std.Box<RtGlAux> = rt_box_take<RtGlAux>(ah)
+    let aux_sl2: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx2)
     let max_n: u32 = MAX_MOD_SLOTS - base_slot
     let lim: u32 = if count < max_n { count } else { max_n }
     let i: u32 = start_off
     while i < lim {
-        aux.clot_meta_owner[(base_slot + i).to_u64()] = RT_CLOT_META_NONE
+        aux_sl2[0u64].clot_meta_owner[(base_slot + i).to_u64()] = RT_CLOT_META_NONE
         i += 1u32
     }
-    std.hot.box_put<RtGlAux>(ah, move aux)
+    rt_box_put<RtGlAux>(ah, move aux_bx2)
 }
 
 priv fn loader_slot_is_occupied(ldr: BmodLoader, owners: [u16; 256], slot_idx: u64) -> bool {
@@ -523,9 +525,10 @@ priv fn loader_find_free_slot_run_live(ldr: BmodLoader, count: u32) -> Option<u3
     let owners: [u16; 256] = snapshot_clot_meta_owners()
     let bh: u64 = bridge_handle()
     if bh != 0u64 {
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let found: Option<u32> = loader_find_free_slot_run_inner(ldr, owners, b.mod_ids.view_of(), count)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx3: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl3: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx3)
+        let found: Option<u32> = loader_find_free_slot_run_inner(ldr, owners, b_sl3[0u64].mod_ids.view_of(), count)
+        rt_box_put<HostBridge>(bh, move b_bx3)
         found
     } else {
         let empty: [str; 0] = []
@@ -682,9 +685,10 @@ priv fn reset_bridge_slot_range(base_slot: u32, count: u32) needs { RtC } {
     if bh == 0u64 {
         return
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
-    reset_bridge_slot_range_in(mut b, base_slot, count)
+    let b_bx4: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx4)
+    let b_sl4: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx4)
+    reset_bridge_slot_range_in(mut b_sl4[0u64], base_slot, count)
 }
 
 priv fn reset_bridge_slot_state(slot: u32) needs { RtC } {
@@ -699,13 +703,14 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     if bh == 0u64 {
         return
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
-    rt_state_handle_reset(mut b, slot)
-    let _evicted: u64 = rtw_port_unregister_all_for_slot(mut b, slot)
-    let _bones: u32 = marrow.SimGpuVfxState.free_bones_for_owner(mut b.sim.vfx, slot)
-    rt_input_write_clear_slot(mut b, slot)
-    let _menu_drop: u32 = rt_menu_actions_drop_slot(mut b, slot)
+    let b_bx5: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx5)
+    let b_sl5: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx5)
+    rt_state_handle_reset(mut b_sl5[0u64], slot)
+    let _evicted: u64 = rtw_port_unregister_all_for_slot(mut b_sl5[0u64], slot)
+    let _bones: u32 = marrow.SimGpuVfxState.free_bones_for_owner(mut b_sl5[0u64].sim.vfx, slot)
+    rt_input_write_clear_slot(mut b_sl5[0u64], slot)
+    let _menu_drop: u32 = rt_menu_actions_drop_slot(mut b_sl5[0u64], slot)
 }
 
 priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC } {
@@ -716,14 +721,15 @@ priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC }
     if bh == 0u64 {
         return
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
+    let b_bx6: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx6)
+    let b_sl6: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx6)
     let max_n: u32 = MAX_MOD_SLOTS - base_slot
     let lim: u32 = if count < max_n { count } else { max_n }
     let i: u32 = 0u32
     while i < lim {
-        rt_input_write_clear_slot(mut b, base_slot + i)
-        let _mdrop: u32 = rt_menu_actions_drop_slot(mut b, base_slot + i)
+        rt_input_write_clear_slot(mut b_sl6[0u64], base_slot + i)
+        let _mdrop: u32 = rt_menu_actions_drop_slot(mut b_sl6[0u64], base_slot + i)
         i += 1u32
     }
 }
@@ -733,27 +739,28 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     if bh == 0u64 {
         return
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
-    rt_state_handles_reset_all(mut b)
-    rt_slot_mod_ids_reset_all(mut b)
-    rt_input_write_clear_all(mut b)
-    world_mirror.PortBus.clear(mut b.port_bus)
-    rt_pending_chunk_forces_clear(mut b)
+    let b_bx7: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx7)
+    let b_sl7: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx7)
+    rt_state_handles_reset_all(mut b_sl7[0u64])
+    rt_slot_mod_ids_reset_all(mut b_sl7[0u64])
+    rt_input_write_clear_all(mut b_sl7[0u64])
+    world_mirror.PortBus.clear(mut b_sl7[0u64].port_bus)
+    rt_pending_chunk_forces_clear(mut b_sl7[0u64])
     let di: u64 = 0u64
-    while di < b.sim.dims.len() {
-        b.sim.dims[di].forced_chunks.clear()
+    while di < b_sl7[0u64].sim.dims.len() {
+        b_sl7[0u64].sim.dims[di].forced_chunks.clear()
         di += 1u64
     }
-    rt_pending_ui_focus_clear(mut b)
-    rt_pending_clipboard_clear(mut b)
-    rt_pending_chats_clear(mut b)
-    rt_menu_actions_clear(mut b)
-    rt_pending_component_interns_clear(mut b)
-    b.sim.interned_components.clear()
-    b.sim.interned_component_bytes = 0u64
-    b.sim.vanilla_drops_suppressed = false
-    b.prev_keys_down = [0u64; 8]
+    rt_pending_ui_focus_clear(mut b_sl7[0u64])
+    rt_pending_clipboard_clear(mut b_sl7[0u64])
+    rt_pending_chats_clear(mut b_sl7[0u64])
+    rt_menu_actions_clear(mut b_sl7[0u64])
+    rt_pending_component_interns_clear(mut b_sl7[0u64])
+    b_sl7[0u64].sim.interned_components.clear()
+    b_sl7[0u64].sim.interned_component_bytes = 0u64
+    b_sl7[0u64].sim.vanilla_drops_suppressed = false
+    b_sl7[0u64].prev_keys_down = [0u64; 8]
 }
 
 priv fn deactivate_fused_siblings_c_and_loader(mut ldr: BmodLoader, base_slot: u32) -> (u32, u32) needs { RtC } {
@@ -1506,9 +1513,10 @@ priv fn grant_slot_run(
     }
     let bh: u64 = bridge_handle()
     let activated: u32 = if bh != 0u64 {
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let n: u32 = activate_fused_sibling_slots(mut ldr, mut b, slot, mods, granted)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx8: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl8: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx8)
+        let n: u32 = activate_fused_sibling_slots(mut ldr, mut b_sl8[0u64], slot, mods, granted)
+        rt_box_put<HostBridge>(bh, move b_bx8)
         n
     } else {
         activate_fused_siblings_c_and_loader(mut ldr, slot, mods, granted).0
@@ -1640,14 +1648,15 @@ priv fn start_module(
 ) -> Result<(), BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
     let bh: u64 = bridge_handle()
     if bh != 0u64 {
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_bx9: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl9: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx9)
         let i: u32 = 0u32
         while i < run_len {
-            rt_state_handle_reset(mut b, slot + i)
-            b.denied_svcs[(slot + i).to_u64()] = 0u64
+            rt_state_handle_reset(mut b_sl9[0u64], slot + i)
+            b_sl9[0u64].denied_svcs[(slot + i).to_u64()] = 0u64
             i += 1u32
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx9)
     }
     let trap_buf: [u8; 256] = [0u8; 256]
     let init_rc: i64 =
@@ -1725,11 +1734,11 @@ priv fn rehearse_module(
     defer RtC.mrt_free(scratch)
     let bh: u64 = bridge_handle()
     let uh: u64 = ui_handle()
-    let host: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let host: HostBridge = rt_slot_take<HostBridge>(bh)
     queue_denial_logs(mut host)
-    std.hot.box_put<HostBridge>(bh, host_copy(host, slot, run_len, scratch))
-    let screen: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-    std.hot.box_put<ui.UiContext>(uh, screen.clone())
+    rt_slot_put<HostBridge>(bh, host_copy(host, slot, run_len, scratch))
+    let screen: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+    rt_slot_put<ui.UiContext>(uh, screen.clone())
 
     let was_per_slot: bool = slot < MAX_MOD_SLOTS && ldr.per_slot_dispatch[slot.to_u64()]
     let snap_active: Vec<bool> = Vec.with_capacity<bool>(if was_per_slot { run_len.to_u64() } else { 0u64 })
@@ -1775,14 +1784,14 @@ priv fn rehearse_module(
         let _same_run: Result<(), BmodLoadError> = bind_module(mut ldr, slot, mods, old_granted, old_vtable)
     }
 
-    let _screen_copy: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-    std.hot.box_put<ui.UiContext>(uh, move screen)
-    let used: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let _screen_copy: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+    rt_slot_put<ui.UiContext>(uh, move screen)
+    let used: HostBridge = rt_slot_take<HostBridge>(bh)
     if started is .Err {
         queue_denial_logs(mut used)
         host.pending_logs = std.mem.take<Vec<PendingLog>>(mut used.pending_logs)
     }
-    std.hot.box_put<HostBridge>(bh, move host)
+    rt_slot_put<HostBridge>(bh, move host)
     started
 }
 
@@ -1793,18 +1802,19 @@ priv fn stop_module(slot: u32, run_len: u32, dyn_slot: u32) needs { RtC, LoaderD
     if bh == 0u64 {
         return
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
+    let b_bx10: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx10)
+    let b_sl10: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx10)
     if trap.len() > 0u64 {
-        b.pending_logs.push(PendingLog {
+        b_sl10[0u64].pending_logs.push(PendingLog {
             level: 1u8,
-            mod_id: b.active_mod_id.clone(),
+            mod_id: b_sl10[0u64].active_mod_id.clone(),
             msg: "the previous module did not shut down cleanly, what it saves there may be missing: ${trap}",
         })
     }
     let i: u32 = 0u32
     while i < run_len {
-        world_mirror.PortBus.begin_handover(mut b.port_bus, (slot + i).to_u16())
+        world_mirror.PortBus.begin_handover(mut b_sl10[0u64].port_bus, (slot + i).to_u16())
         i += 1u32
     }
 }
@@ -1814,11 +1824,12 @@ priv fn end_port_handover(slot: u32, run_len: u32) needs { RtC } {
     if bh == 0u64 {
         return
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
+    let b_bx11: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx11)
+    let b_sl11: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx11)
     let i: u32 = 0u32
     while i < run_len {
-        let _dropped: u64 = world_mirror.PortBus.end_handover(mut b.port_bus, (slot + i).to_u16())
+        let _dropped: u64 = world_mirror.PortBus.end_handover(mut b_sl11[0u64].port_bus, (slot + i).to_u16())
         i += 1u32
     }
 }
@@ -2153,31 +2164,32 @@ priv fn dispatch_hook_with_dyn(
     let prev_in_combat: bool = false
     let prev_combat_info: marrow.CombatEventInfo = marrow.combat_event_info_empty()
     let saved_ev: Option<marrow.EventContext> = if bh != 0u64 {
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_bx12: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl12: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx12)
         has_saved_combat = true
-        prev_in_combat = b.in_combat_damage
-        prev_combat_info = b.current_combat_info
+        prev_in_combat = b_sl12[0u64].in_combat_damage
+        prev_combat_info = b_sl12[0u64].current_combat_info
         if hook_bit == wire.HOOK_COMBAT_DAMAGE && frame_addr != 0u64 {
-            b.in_combat_damage = true
-            b.current_combat_info = loader_read_combat_info_from_frame(frame_addr)
+            b_sl12[0u64].in_combat_damage = true
+            b_sl12[0u64].current_combat_info = loader_read_combat_info_from_frame(frame_addr)
         } else {
-            b.in_combat_damage = false
-            b.current_combat_info = marrow.combat_event_info_empty()
+            b_sl12[0u64].in_combat_damage = false
+            b_sl12[0u64].current_combat_info = marrow.combat_event_info_empty()
         }
-        let prev: marrow.EventContext = b.current_event
+        let prev: marrow.EventContext = b_sl12[0u64].current_event
         if frame_addr != 0u64 && prev.hook_id == 0u16 {
             let filled: marrow.EventContext = loader_fill_event_from_frame(
                 prev,
                 frame_addr,
-                b.dim,
-                b.local_player_entity_id,
+                b_sl12[0u64].dim,
+                b_sl12[0u64].local_player_entity_id,
                 loader_hook_bit_id(hook_bit),
             )
-            b.current_event = filled
-            std.hot.box_put<HostBridge>(bh, move b)
+            b_sl12[0u64].current_event = filled
+            rt_box_put<HostBridge>(bh, move b_bx12)
             .Some(prev)
         } else {
-            std.hot.box_put<HostBridge>(bh, move b)
+            rt_box_put<HostBridge>(bh, move b_bx12)
             .None
         }
     } else {
@@ -2185,15 +2197,16 @@ priv fn dispatch_hook_with_dyn(
     }
     defer {
         if bh != 0u64 && (saved_ev.is_some() || has_saved_combat) {
-            let b_rest: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let b_rest_bx13: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_rest_sl13: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_rest_bx13)
             if saved_ev is .Some(prev) {
-                b_rest.current_event = prev
+                b_rest_sl13[0u64].current_event = prev
             }
             if has_saved_combat {
-                b_rest.in_combat_damage = prev_in_combat
-                b_rest.current_combat_info = prev_combat_info
+                b_rest_sl13[0u64].in_combat_damage = prev_in_combat
+                b_rest_sl13[0u64].current_combat_info = prev_combat_info
             }
-            std.hot.box_put<HostBridge>(bh, move b_rest)
+            rt_box_put<HostBridge>(bh, move b_rest_bx13)
         }
     }
     let out_flags: u32 = 0u32
@@ -2333,9 +2346,10 @@ priv fn log_load_failure(mut ldr: BmodLoader, mod_name: str) needs { RtC } {
     if bh == 0u64 {
         return
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
-    b.pending_logs.push(PendingLog {
+    let b_bx14: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx14)
+    let b_sl14: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx14)
+    b_sl14[0u64].pending_logs.push(PendingLog {
         level: 2u8,
         mod_id: mod_name.clone(),
         msg: "${mod_name} did not start: ${ldr.last_error}",
@@ -2952,15 +2966,16 @@ priv fn svc_dispatch_cfg_get(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32
         return abi_vtable.SVC_ERR_BAD_ARG
     }
     let key_raw: [u8] = in_bytes[key_start..key_end]
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    let rc: i32 = match svc_config_find_idx(b.config, key_raw) {
+    let b_bx15: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl15: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx15)
+    let rc: i32 = match svc_config_find_idx(b_sl15[0u64].config, key_raw) {
         .None => svc_reply_u8(out_ptr, out_cap, 0u8),
         .Some(idx) => {
-            let vals: [str] = b.config.values_view()
+            let vals: [str] = b_sl15[0u64].config.values_view()
             svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, vals[idx])
         },
     }
-    std.hot.box_put<HostBridge>(bh, move b)
+    rt_box_put<HostBridge>(bh, move b_bx15)
     rc
 }
 
@@ -3037,45 +3052,47 @@ priv fn svc_dispatch_save_cfg_get(
         return abi_vtable.SVC_ERR_BAD_ARG
     }
     let key_raw: [u8] = in_bytes[key_start..key_end]
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    let (owner_kind, owner_idx): (u8, u64) = svc_resolve_cfg_owner(b, mod_slot)
+    let b_bx16: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl16: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx16)
+    let (owner_kind, owner_idx): (u8, u64) = svc_resolve_cfg_owner(b_sl16[0u64], mod_slot)
     let found: Option<u64> = if owner_kind == SVC_CFG_OWNER_SLOT_ID {
-        let mraw: [u8] = b.mod_ids[owner_idx]
-        svc_config_find_scoped_idx(b.config, mraw, key_raw)
+        let mraw: [u8] = b_sl16[0u64].mod_ids[owner_idx]
+        svc_config_find_scoped_idx(b_sl16[0u64].config, mraw, key_raw)
     } else if owner_kind == SVC_CFG_OWNER_META_ID {
-        let mraw: [u8] = b.mods[owner_idx].id
-        svc_config_find_scoped_idx(b.config, mraw, key_raw)
+        let mraw: [u8] = b_sl16[0u64].mods[owner_idx].id
+        svc_config_find_scoped_idx(b_sl16[0u64].config, mraw, key_raw)
     } else if owner_kind == SVC_CFG_OWNER_ACTIVE_ID {
-        let mraw: [u8] = b.active_mod_id
-        svc_config_find_scoped_idx(b.config, mraw, key_raw)
+        let mraw: [u8] = b_sl16[0u64].active_mod_id
+        svc_config_find_scoped_idx(b_sl16[0u64].config, mraw, key_raw)
     } else {
-        svc_config_find_idx(b.config, key_raw)
+        svc_config_find_idx(b_sl16[0u64].config, key_raw)
     }
     let rc: i32 = match found {
         .None => svc_reply_u8(out_ptr, out_cap, 0u8),
         .Some(idx) => {
-            let vals: [str] = b.config.values_view()
+            let vals: [str] = b_sl16[0u64].config.values_view()
             svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, vals[idx])
         },
     }
-    std.hot.box_put<HostBridge>(bh, move b)
+    rt_box_put<HostBridge>(bh, move b_bx16)
     rc
 }
 
 priv fn svc_dispatch_save_cfg_set(bh: u64, mod_slot: u32, key: str, val: str) {
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
-    let (owner_kind, owner_idx): (u8, u64) = svc_resolve_cfg_owner(b, mod_slot)
+    let b_bx17: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx17)
+    let b_sl17: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx17)
+    let (owner_kind, owner_idx): (u8, u64) = svc_resolve_cfg_owner(b_sl17[0u64], mod_slot)
     let owner_id: str = if owner_kind == SVC_CFG_OWNER_SLOT_ID {
-        b.mod_ids[owner_idx].clone()
+        b_sl17[0u64].mod_ids[owner_idx].clone()
     } else if owner_kind == SVC_CFG_OWNER_META_ID {
-        b.mods[owner_idx].id.clone()
+        b_sl17[0u64].mods[owner_idx].id.clone()
     } else if owner_kind == SVC_CFG_OWNER_ACTIVE_ID {
-        b.active_mod_id.clone()
+        b_sl17[0u64].active_mod_id.clone()
     } else {
         ""
     }
-    rtw_save_cfg_set(mut b, owner_id, key, val)
+    rtw_save_cfg_set(mut b_sl17[0u64], owner_id, key, val)
 }
 
 priv fn svc_take_str(mut r: prim.ByteReader) -> Option<str> {
@@ -3162,15 +3179,16 @@ priv fn svc_has_ctrl_byte(raw: [u8]) -> bool {
 }
 
 priv fn svc_stage_ui_focus(bh: u64, id: u64, sync_sim_always: bool) {
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    b.pending_ui_focus_id = id
-    if sync_sim_always || b.frame_addr == 0u64 {
-        b.sim.ui_focused_id = id
-        if id == 0u64 || (b.sim.focused_id.len() > 0u64 && prim.id_hash_full(b.sim.focused_id) != id) {
-            b.sim.focused_id = ""
+    let b_bx18: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl18: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx18)
+    b_sl18[0u64].pending_ui_focus_id = id
+    if sync_sim_always || b_sl18[0u64].frame_addr == 0u64 {
+        b_sl18[0u64].sim.ui_focused_id = id
+        if id == 0u64 || (b_sl18[0u64].sim.focused_id.len() > 0u64 && prim.id_hash_full(b_sl18[0u64].sim.focused_id) != id) {
+            b_sl18[0u64].sim.focused_id = ""
         }
     }
-    std.hot.box_put<HostBridge>(bh, move b)
+    rt_box_put<HostBridge>(bh, move b_bx18)
 }
 
 priv fn svc_safe_ui_scale(scale: f32) -> f32 {
@@ -3495,9 +3513,10 @@ priv fn svc_dispatch_core(
         svc_reply_u32(out_ptr, out_cap, v)
     } else if op == marrow.OP_CORE_HOST_CAPS_MASK {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let mask: u64 = b.sim.host_caps_mask
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx19: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl19: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx19)
+        let mask: u64 = b_sl19[0u64].sim.host_caps_mask
+        rt_box_put<HostBridge>(bh, move b_bx19)
         svc_reply_u64(out_ptr, out_cap, mask)
     } else if op == marrow.OP_CORE_LOG {
         let .Some((level, msg)) = marrow.decode_log_req(in_bytes) else {
@@ -3513,9 +3532,10 @@ priv fn svc_dispatch_core(
         let .Some(target_slot) = marrow.decode_u32_resp(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let info: marrow.ModInfo = build_mod_info(b.mods.view_of(), target_slot)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx20: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl20: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx20)
+        let info: marrow.ModInfo = build_mod_info(b_sl20[0u64].mods.view_of(), target_slot)
+        rt_box_put<HostBridge>(bh, move b_bx20)
         let out_buf: [u8; 32] = [0u8; 32]
         if !marrow.encode_mod_info(mut out_buf, info) {
             return abi_vtable.SVC_ERR_BAD_ARG
@@ -3523,38 +3543,42 @@ priv fn svc_dispatch_core(
         svc_reply_bytes(out_ptr, out_cap, out_buf)
     } else if op == marrow.OP_CORE_RNG_SEED {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let seed: u64 = if b.sim.rng_seed != 0u64 { b.sim.rng_seed } else { b.sim.seed }
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx21: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl21: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx21)
+        let seed: u64 = if b_sl21[0u64].sim.rng_seed != 0u64 { b_sl21[0u64].sim.rng_seed } else { b_sl21[0u64].sim.seed }
+        rt_box_put<HostBridge>(bh, move b_bx21)
         svc_reply_u64(out_ptr, out_cap, seed)
     } else if op == marrow.OP_CORE_CFG_GET_STR {
         svc_dispatch_cfg_get(bh, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_CORE_STATE_HANDLE_GET {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let handle: u64 = rt_state_handle_get(b, mod_slot)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx22: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl22: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx22)
+        let handle: u64 = rt_state_handle_get(b_sl22[0u64], mod_slot)
+        rt_box_put<HostBridge>(bh, move b_bx22)
         svc_reply_u64(out_ptr, out_cap, handle)
     } else if op == marrow.OP_CORE_STATE_HANDLE_SET {
         if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(handle) = marrow.decode_u64_resp(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        rt_state_handle_set(mut b, mod_slot, handle)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx23: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl23: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx23)
+        rt_state_handle_set(mut b_sl23[0u64], mod_slot, handle)
+        rt_box_put<HostBridge>(bh, move b_bx23)
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_CORE_EVENT_CONTEXT {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < marrow.EVENT_CONTEXT_WIRE_BYTES.to_u32() {
             return abi_vtable.SVC_ERR_TOO_SMALL
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let ev: marrow.EventContext = b.current_event
-        let frame_addr: u64 = b.frame_addr
-        let b_dim: i32 = b.dim
-        let b_player_ent: u64 = b.local_player_entity_id
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx24: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl24: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx24)
+        let ev: marrow.EventContext = b_sl24[0u64].current_event
+        let frame_addr: u64 = b_sl24[0u64].frame_addr
+        let b_dim: i32 = b_sl24[0u64].dim
+        let b_player_ent: u64 = b_sl24[0u64].local_player_entity_id
+        rt_box_put<HostBridge>(bh, move b_bx24)
         let resolved: marrow.EventContext = if ev.hook_id == 0u16 && frame_addr != 0u64 {
             loader_fill_event_from_frame(ev, frame_addr, b_dim, b_player_ent, 0u16)
         } else {
@@ -3567,10 +3591,11 @@ priv fn svc_dispatch_core(
         svc_reply_bytes(out_ptr, out_cap, out_buf)
     } else if op == marrow.OP_CORE_COMMAND_TEXT {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let frame_addr: u64 = b.frame_addr
+        let b_bx25: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl25: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx25)
+        let frame_addr: u64 = b_sl25[0u64].frame_addr
         if frame_addr != 0u64 {
-            std.hot.box_put<HostBridge>(bh, move b)
+            rt_box_put<HostBridge>(bh, move b_bx25)
             let raw_len: u64 = raw_read_u32(frame_addr + wire.HF_STATUS_LEN).to_u64()
             let was_truncated: bool = raw_len > wire.STATUS_MAX_BYTES
             let n: u64 = if was_truncated { wire.STATUS_MAX_BYTES } else { raw_len }
@@ -3586,35 +3611,37 @@ priv fn svc_dispatch_core(
             buf[0u64] = 1u8
             wire.put_u32_le(mut buf, 1u64, valid_n.to_u32())
             svc_reply_bytes(out_ptr, out_cap, buf[0u64..(5u64 + valid_n)])
-        } else if b.sim.current_command_text.len() == 0u64 {
-            std.hot.box_put<HostBridge>(bh, move b)
+        } else if b_sl25[0u64].sim.current_command_text.len() == 0u64 {
+            rt_box_put<HostBridge>(bh, move b_bx25)
             svc_reply_u8(out_ptr, out_cap, 0u8)
         } else {
-            let rc: i32 = svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, b.sim.current_command_text)
-            std.hot.box_put<HostBridge>(bh, move b)
+            let rc: i32 = svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, b_sl25[0u64].sim.current_command_text)
+            rt_box_put<HostBridge>(bh, move b_bx25)
             rc
         }
     } else if op == marrow.OP_CORE_CANCEL_EVENT {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        b.out_flags = b.out_flags | wire.OUT_CANCEL_EVENT
-        if b.frame_addr == 0u64 {
-            b.sim.event_cancelled = true
+        let b_bx26: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl26: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx26)
+        b_sl26[0u64].out_flags = b_sl26[0u64].out_flags | wire.OUT_CANCEL_EVENT
+        if b_sl26[0u64].frame_addr == 0u64 {
+            b_sl26[0u64].sim.event_cancelled = true
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx26)
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_CORE_COMBAT_INFO {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < marrow.COMBAT_EVENT_INFO_WIRE_BYTES.to_u32() {
             return abi_vtable.SVC_ERR_TOO_SMALL
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let info: marrow.CombatEventInfo = if b.in_combat_damage {
-            b.current_combat_info
+        let b_bx27: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl27: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx27)
+        let info: marrow.CombatEventInfo = if b_sl27[0u64].in_combat_damage {
+            b_sl27[0u64].current_combat_info
         } else {
             marrow.combat_event_info_empty()
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx27)
         let out_buf: [u8; 32] = [0u8; 32]
         if !marrow.encode_combat_event_info(mut out_buf, info) {
             return abi_vtable.SVC_ERR_BAD_ARG
@@ -3622,12 +3649,13 @@ priv fn svc_dispatch_core(
         svc_reply_bytes(out_ptr, out_cap, out_buf)
     } else if op == marrow.OP_CORE_SUPPRESS_VANILLA_DROPS {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        b.out_flags = b.out_flags | wire.OUT_SUPPRESS_VANILLA_DROPS
-        if b.frame_addr == 0u64 {
-            b.sim.vanilla_drops_suppressed = true
+        let b_bx28: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl28: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx28)
+        b_sl28[0u64].out_flags = b_sl28[0u64].out_flags | wire.OUT_SUPPRESS_VANILLA_DROPS
+        if b_sl28[0u64].frame_addr == 0u64 {
+            b_sl28[0u64].sim.vanilla_drops_suppressed = true
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx28)
         abi_vtable.SVC_ERR_OK
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
@@ -3731,9 +3759,10 @@ priv fn svc_dispatch_input(
         svc_reply_f32_pair(out_ptr, out_cap, mx, my)
     } else if op == marrow.OP_INPUT_MOUSE_BUTTONS {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let btns: u32 = b.mouse_buttons
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx29: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl29: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx29)
+        let btns: u32 = b_sl29[0u64].mouse_buttons
+        rt_box_put<HostBridge>(bh, move b_bx29)
         svc_reply_u32(out_ptr, out_cap, btns)
     } else if op == marrow.OP_INPUT_SCROLL_DELTA {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -3760,53 +3789,59 @@ priv fn svc_dispatch_input(
     } else if op == marrow.OP_INPUT_KEY_JUST_PRESSED {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(key) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let pressed: bool = bitmap_get(b.keys_tapped, key)
-            || (bitmap_get(b.keys_down, key) && !bitmap_get(b.prev_keys_down, key))
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx30: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl30: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx30)
+        let pressed: bool = bitmap_get(b_sl30[0u64].keys_tapped, key)
+            || (bitmap_get(b_sl30[0u64].keys_down, key) && !bitmap_get(b_sl30[0u64].prev_keys_down, key))
+        rt_box_put<HostBridge>(bh, move b_bx30)
         svc_reply_bool(out_ptr, out_cap, pressed)
     } else if op == marrow.OP_INPUT_KEY_JUST_RELEASED {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(key) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let released: bool = !bitmap_get(b.keys_down, key) && bitmap_get(b.prev_keys_down, key)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx31: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl31: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx31)
+        let released: bool = !bitmap_get(b_sl31[0u64].keys_down, key) && bitmap_get(b_sl31[0u64].prev_keys_down, key)
+        rt_box_put<HostBridge>(bh, move b_bx31)
         svc_reply_bool(out_ptr, out_cap, released)
     } else if op == marrow.OP_INPUT_ACTION_DOWN {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let action: u32 = wire.get_u32_le(in_bytes, 0u64)
         if action >= marrow.ACTION_COUNT { return abi_vtable.SVC_ERR_BAD_ARG }
         let bit: u32 = 1u32 << action
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let down: bool = (rt_input_effective_actions(b) & bit) != 0u32
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx32: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl32: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx32)
+        let down: bool = (rt_input_effective_actions(b_sl32[0u64]) & bit) != 0u32
+        rt_box_put<HostBridge>(bh, move b_bx32)
         svc_reply_bool(out_ptr, out_cap, down)
     } else if op == marrow.OP_INPUT_ACTION_RAW_DOWN {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let action: u32 = wire.get_u32_le(in_bytes, 0u64)
         if action >= marrow.ACTION_COUNT { return abi_vtable.SVC_ERR_BAD_ARG }
         let bit: u32 = 1u32 << action
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let down: bool = (b.raw_actions & bit) != 0u32
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx33: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl33: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx33)
+        let down: bool = (b_sl33[0u64].raw_actions & bit) != 0u32
+        rt_box_put<HostBridge>(bh, move b_bx33)
         svc_reply_bool(out_ptr, out_cap, down)
     } else if op == marrow.OP_INPUT_ACTION_JUST_PRESSED {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let action: u32 = wire.get_u32_le(in_bytes, 0u64)
         if action >= marrow.ACTION_COUNT { return abi_vtable.SVC_ERR_BAD_ARG }
         let bit: u32 = 1u32 << action
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let eff: u32 = rt_input_effective_actions(b)
-        let pressed: bool = (b.actions_tapped & bit) != 0u32
-            || ((eff & bit) != 0u32 && (b.prev_actions_down & bit) == 0u32)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx34: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl34: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx34)
+        let eff: u32 = rt_input_effective_actions(b_sl34[0u64])
+        let pressed: bool = (b_sl34[0u64].actions_tapped & bit) != 0u32
+            || ((eff & bit) != 0u32 && (b_sl34[0u64].prev_actions_down & bit) == 0u32)
+        rt_box_put<HostBridge>(bh, move b_bx34)
         svc_reply_bool(out_ptr, out_cap, pressed)
     } else if op == marrow.OP_INPUT_VIEW_ANGLES {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let yaw: f32 = if b.has_view_angles { b.view_yaw } else { b.cam_yaw }
-        let pitch: f32 = if b.has_view_angles { b.view_pitch } else { b.cam_pitch }
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx35: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl35: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx35)
+        let yaw: f32 = if b_sl35[0u64].has_view_angles { b_sl35[0u64].view_yaw } else { b_sl35[0u64].cam_yaw }
+        let pitch: f32 = if b_sl35[0u64].has_view_angles { b_sl35[0u64].view_pitch } else { b_sl35[0u64].cam_pitch }
+        rt_box_put<HostBridge>(bh, move b_bx35)
         svc_reply_f32_pair(out_ptr, out_cap, yaw, pitch)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
@@ -3825,9 +3860,10 @@ priv fn svc_dispatch_input_write(
     if mod_slot >= MAX_MOD_SLOTS {
         return abi_vtable.SVC_ERR_BAD_ARG
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
-    if b.is_server_hook {
+    let b_bx36: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx36)
+    let b_sl36: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx36)
+    if b_sl36[0u64].is_server_hook {
         return abi_vtable.SVC_ERR_DENIED
     }
     if op == marrow.OP_INPUT_WRITE_ACTION_SET_HELD {
@@ -3837,7 +3873,7 @@ priv fn svc_dispatch_input_write(
         if action >= marrow.ACTION_COUNT || held_byte > 1u8 {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        if !rt_input_write_set_held(mut b, mod_slot, action, held_byte == 1u8) {
+        if !rt_input_write_set_held(mut b_sl36[0u64], mod_slot, action, held_byte == 1u8) {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         abi_vtable.SVC_ERR_OK
@@ -3847,7 +3883,7 @@ priv fn svc_dispatch_input_write(
         if action >= marrow.ACTION_COUNT {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        if !rt_input_write_click(mut b, mod_slot, action) {
+        if !rt_input_write_click(mut b_sl36[0u64], mod_slot, action) {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         abi_vtable.SVC_ERR_OK
@@ -3855,7 +3891,7 @@ priv fn svc_dispatch_input_write(
         if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let dyaw: f32 = wire.get_f32_le(in_bytes, 0u64)
         let dpitch: f32 = wire.get_f32_le(in_bytes, 4u64)
-        if !rt_input_write_turn(mut b, mod_slot, dyaw, dpitch) {
+        if !rt_input_write_turn(mut b_sl36[0u64], mod_slot, dyaw, dpitch) {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         abi_vtable.SVC_ERR_OK
@@ -3883,8 +3919,9 @@ priv fn svc_dispatch_assets(
         let tmp: Vec<u8> = Vec.filled<u8>(cap, 0u8)
         let total: i64 = provide { RuntimeHost(bh) } { RtHost.asset(path_hash, mut tmp.view_of_mut()) }
         if total < 0i64 {
-            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            if b.sim.assets.get_view(path_hash) is .Some(data) {
+            let b_bx37: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl37: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx37)
+            if b_sl37[0u64].sim.assets.get_view(path_hash) is .Some(data) {
                 let dlen: u64 = data.len()
                 total = dlen.to_i64()
                 let cn: u64 = if dlen < cap { dlen } else { cap }
@@ -3894,7 +3931,7 @@ priv fn svc_dispatch_assets(
                     ci += 1u64
                 }
             }
-            std.hot.box_put<HostBridge>(bh, move b)
+            rt_box_put<HostBridge>(bh, move b_bx37)
         }
         let copy_n: u64 = if total <= 0i64 {
             0u64
@@ -3944,16 +3981,17 @@ priv fn svc_dispatch_assets(
         if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(path_hash) = marrow.decode_u64_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
         let empty: [u8; 0] = []
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let rc: i64 = clot_slots_copy_asset(b.clot_addrs, b.clot_lens, b.clot_gens, path_hash, mut empty)
+        let b_bx38: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl38: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx38)
+        let rc: i64 = clot_slots_copy_asset(b_sl38[0u64].clot_addrs, b_sl38[0u64].clot_lens, b_sl38[0u64].clot_gens, path_hash, mut empty)
         let exists: bool = if rc >= 0i64 {
             true
         } else if rc == CLOT_COPY_STALE {
             false
         } else {
-            b.sim.assets.get_view(path_hash).is_some()
+            b_sl38[0u64].sim.assets.get_view(path_hash).is_some()
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx38)
         svc_reply_bool(out_ptr, out_cap, exists)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
@@ -4019,9 +4057,10 @@ priv fn svc_dispatch_net(
         let got: Option<(u32, u32)> = if flags == 0u32 {
             provide { RuntimeHost(bh) } { RtHost.recv(channel, mut tmp.view_of_mut()) }
         } else {
-            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            defer std.hot.box_put<HostBridge>(bh, move b)
-            rt_net_recv_with_flags(b, channel, flags, mut tmp.view_of_mut())
+            let b_bx39: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx39)
+            let b_sl39: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx39)
+            rt_net_recv_with_flags(b_sl39[0u64], channel, flags, mut tmp.view_of_mut())
         }
         let copy_n: u64 = match got {
             .Some((_sid, total)) => {
@@ -4056,12 +4095,13 @@ priv fn svc_dispatch_admin(
         }
         let r: f32 = if std.f32.is_finite(rain) { math.clamp01(rain) } else { 0.0f32 }
         let t: f32 = if std.f32.is_finite(thunder) { math.clamp01(thunder) } else { 0.0f32 }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let idx: u64 = svc_ensure_dim_idx(mut b.sim, dim)
-        b.sim.dims[idx].has_weather_override = true
-        b.sim.dims[idx].rain = r
-        b.sim.dims[idx].thunder = t
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx40: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl40: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx40)
+        let idx: u64 = svc_ensure_dim_idx(mut b_sl40[0u64].sim, dim)
+        b_sl40[0u64].sim.dims[idx].has_weather_override = true
+        b_sl40[0u64].sim.dims[idx].rain = r
+        b_sl40[0u64].sim.dims[idx].thunder = t
+        rt_box_put<HostBridge>(bh, move b_bx40)
         let cmd: str = if t > 0.0f32 {
             "/weather thunder"
         } else if r > 0.0f32 {
@@ -4076,11 +4116,12 @@ priv fn svc_dispatch_admin(
         let .Some((dim, ticks)) = marrow.decode_set_time_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let idx: u64 = svc_ensure_dim_idx(mut b.sim, dim)
-        b.sim.dims[idx].has_time_override = true
-        b.sim.dims[idx].time_ticks = ticks
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx41: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl41: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx41)
+        let idx: u64 = svc_ensure_dim_idx(mut b_sl41[0u64].sim, dim)
+        b_sl41[0u64].sim.dims[idx].has_time_override = true
+        b_sl41[0u64].sim.dims[idx].time_ticks = ticks
+        rt_box_put<HostBridge>(bh, move b_bx41)
         let safe_ticks: i64 = if ticks < 0i64 { 0i64 } else { ticks }
         provide { RuntimeHost(bh) } { RtHost.cmd("/time set ${safe_ticks}") }
         abi_vtable.SVC_ERR_OK
@@ -4089,15 +4130,16 @@ priv fn svc_dispatch_admin(
         if msg.len() == 0u64 || msg.len() > MAX_ACT_TEXT_BYTES || has_ctrl_char(msg) {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        defer std.hot.box_put<HostBridge>(bh, move b)
-        b.sim.broadcasts.push(msg.clone())
+        let b_bx42: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx42)
+        let b_sl42: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx42)
+        b_sl42[0u64].sim.broadcasts.push(msg.clone())
         let raw: [u8] = msg
-        if b.ring_routes.is_dual {
-            let target: u64 = b.ring_routes.server_cmd
+        if b_sl42[0u64].ring_routes.is_dual {
+            let target: u64 = b_sl42[0u64].ring_routes.server_cmd
             if target == 0u64 {
                 let _d: bool = dual_ring_diag_push(
-                    b.diag_ring_addr,
+                    b_sl42[0u64].diag_ring_addr,
                     DIAG_SEV_WARN,
                     DIAG_NO_MOD_SLOT,
                     "CMD_RING_UNBOUND",
@@ -4105,7 +4147,7 @@ priv fn svc_dispatch_admin(
                 )
             } else if !dual_ring_cmd_push(target, wire.CMD_CHAT, 1u16, raw) {
                 let _d: bool = dual_ring_diag_push(
-                    b.diag_ring_addr,
+                    b_sl42[0u64].diag_ring_addr,
                     DIAG_SEV_ERROR,
                     DIAG_NO_MOD_SLOT,
                     "CMD_RING_FULL",
@@ -4113,7 +4155,7 @@ priv fn svc_dispatch_admin(
                 )
             }
         } else {
-            let ring: u64 = if b.ring_routes.legacy_cmd != 0u64 { b.ring_routes.legacy_cmd } else { b.cmd_ring_addr }
+            let ring: u64 = if b_sl42[0u64].ring_routes.legacy_cmd != 0u64 { b_sl42[0u64].ring_routes.legacy_cmd } else { b_sl42[0u64].cmd_ring_addr }
             if ring != 0u64 {
                 let _ok: bool = legacy_cmd_push(ring, wire.CMD_CHAT, 1u16, raw)
             }
@@ -4183,11 +4225,12 @@ priv fn svc_lazy_load_ui_sprite(
     if bh == 0u64 || sprite_key == 0u64 {
         return SVC_SPRITE_LOAD_MISS
     }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    let addrs: [u64; 256] = b.clot_addrs
-    let lens: [u64; 256] = b.clot_lens
-    let gens: [u64; 256] = b.clot_gens
-    std.hot.box_put<HostBridge>(bh, move b)
+    let b_bx43: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl43: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx43)
+    let addrs: [u64; 256] = b_sl43[0u64].clot_addrs
+    let lens: [u64; 256] = b_sl43[0u64].clot_lens
+    let gens: [u64; 256] = b_sl43[0u64].clot_gens
+    rt_box_put<HostBridge>(bh, move b_bx43)
 
     let has_slot: bool = false
     let si: u64 = 0u64
@@ -4234,10 +4277,11 @@ priv fn svc_lazy_load_ui_sprite(
     }
 
     let atlas_img: Option<image.RgbaImage> = if ah != 0u64 {
-        let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
-        defer std.hot.box_put<RtGlAux>(ah, move aux)
-        rt_gl_aux_sync_sprite_atlas_cache(mut aux, addrs, lens, gens)
-        atlas_cache_read_sprite_by_key(mut aux.sprite_atlas_cache, addrs, lens, sprite_key)
+        let aux_bx44: std.Box<RtGlAux> = rt_box_take<RtGlAux>(ah)
+        defer rt_box_put<RtGlAux>(ah, move aux_bx44)
+        let aux_sl44: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx44)
+        rt_gl_aux_sync_sprite_atlas_cache(mut aux_sl44[0u64], addrs, lens, gens)
+        atlas_cache_read_sprite_by_key(mut aux_sl44[0u64].sprite_atlas_cache, addrs, lens, sprite_key)
     } else {
         let tmp_cache: SlotAtlasCache = slot_atlas_cache_new()
         atlas_cache_read_sprite_by_key(mut tmp_cache, addrs, lens, sprite_key)
@@ -4577,11 +4621,12 @@ priv fn svc_dispatch_ui_bytes_aux(
             let empty_u32: [u32; 0] = []
             return svc_reply_u32_slice(out_ptr, out_cap, empty_u32, 0u64)
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let avail: u64 = b.sim.drag_slots.len()
+        let b_bx45: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl45: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx45)
+        let avail: u64 = b_sl45[0u64].sim.drag_slots.len()
         let n: u64 = if avail < max_u32.to_u64() { avail } else { max_u32.to_u64() }
-        let rc: i32 = svc_reply_u32_slice(out_ptr, out_cap, b.sim.drag_slots.view_of(), n)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let rc: i32 = svc_reply_u32_slice(out_ptr, out_cap, b_sl45[0u64].sim.drag_slots.view_of(), n)
+        rt_box_put<HostBridge>(bh, move b_bx45)
         rc
     } else if op == marrow.OP_UI_DRAG_AXIS {
         let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
@@ -4741,9 +4786,10 @@ priv fn svc_dispatch_gpu(
             mats.push(v)
             i += 1u64
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        b.sim.bone_uploads.push(marrow.BoneUpload { first_bone: first_bone, mats_3x4: move mats })
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx46: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl46: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx46)
+        b_sl46[0u64].sim.bone_uploads.push(marrow.BoneUpload { first_bone: first_bone, mats_3x4: move mats })
+        rt_box_put<HostBridge>(bh, move b_bx46)
         svc_reply_bool(out_ptr, out_cap, true)
     } else if op == marrow.OP_GPU_PARTICLES_DRAW {
         let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
@@ -4757,9 +4803,10 @@ priv fn svc_dispatch_gpu(
             return svc_reply_bool(out_ptr, out_cap, false)
         }
         let copied: Vec<u8> = svc_copy_vec_from_slice(raw)
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        b.sim.particle_draws.push(marrow.ParticleDrawBatch { blend: blend, instances_32b: move copied })
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx47: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl47: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx47)
+        b_sl47[0u64].sim.particle_draws.push(marrow.ParticleDrawBatch { blend: blend, instances_32b: move copied })
+        rt_box_put<HostBridge>(bh, move b_bx47)
         svc_reply_bool(out_ptr, out_cap, true)
     } else if op == marrow.OP_GPU_SET_CAMERA {
         if in_bytes.len() != marrow.SET_CAMERA_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -4776,25 +4823,26 @@ priv fn svc_dispatch_gpu(
     } else if op == marrow.OP_GPU_TEX_DESTROY {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(tex_id) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let removed: bool = if rt_find_tex_idx(b.sim, tex_id) is .Some(idx) {
+        let b_bx48: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl48: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx48)
+        let removed: bool = if rt_find_tex_idx(b_sl48[0u64].sim, tex_id) is .Some(idx) {
             let ok: bool = try {
-                let _old: marrow.SimTexture = b.sim.textures.swap_remove(idx)?
+                let _old: marrow.SimTexture = b_sl48[0u64].sim.textures.swap_remove(idx)?
                 true
             } catch {
                 std.NotFound { .. } => false,
             }
             if ok {
-                let _dropped: Option<u32> = b.gpu_gl_textures.remove(tex_id)
+                let _dropped: Option<u32> = b_sl48[0u64].gpu_gl_textures.remove(tex_id)
             }
-            if ok && b.sim.custom_tex_ids.contains(tex_id) {
-                svc_gpu_cleanup_custom_tex(mut b, tex_id)
+            if ok && b_sl48[0u64].sim.custom_tex_ids.contains(tex_id) {
+                svc_gpu_cleanup_custom_tex(mut b_sl48[0u64], tex_id)
             }
             ok
         } else {
             false
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx48)
         svc_reply_bool(out_ptr, out_cap, removed)
     } else if op == marrow.OP_GPU_LINE_DRAW {
         let .Some((segments, additive)) = marrow.decode_beam_batch_req(in_bytes) else {
@@ -4807,9 +4855,10 @@ priv fn svc_dispatch_gpu(
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         if segments.len() > 0u64 {
-            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            b.sim.volumetric_beams.push(marrow.BeamDrawCall { segments: move segments, additive: additive })
-            std.hot.box_put<HostBridge>(bh, move b)
+            let b_bx49: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl49: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx49)
+            b_sl49[0u64].sim.volumetric_beams.push(marrow.BeamDrawCall { segments: move segments, additive: additive })
+            rt_box_put<HostBridge>(bh, move b_bx49)
         }
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_GPU_MESH_UPLOAD_V32 {
@@ -4822,21 +4871,23 @@ priv fn svc_dispatch_gpu(
         let .Some((asset_hash, verts, indices, flags)) = marrow.decode_mesh_upload_v32_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let id: u32 = rt_mesh_upload_v32(mut b, asset_hash, move verts, move indices, flags)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx50: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl50: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx50)
+        let id: u32 = rt_mesh_upload_v32(mut b_sl50[0u64], asset_hash, move verts, move indices, flags)
+        rt_box_put<HostBridge>(bh, move b_bx50)
         svc_reply_u32(out_ptr, out_cap, id)
     } else if op == marrow.OP_GPU_MESH_UNREGISTER {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(mesh_id) = marrow.decode_u32_resp(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let removed: bool = rt_mesh_unregister(mut b, mesh_id)
+        let b_bx51: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl51: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx51)
+        let removed: bool = rt_mesh_unregister(mut b_sl51[0u64], mesh_id)
         if removed {
-            svc_gpu_detach_mesh_tex(mut b, mesh_id)
+            svc_gpu_detach_mesh_tex(mut b_sl51[0u64], mesh_id)
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx51)
         svc_reply_bool(out_ptr, out_cap, removed)
     } else if op == marrow.OP_GPU_TEX_UPLOAD_RGBA8 {
         let .Some((width, height, flags, blen)) = marrow.decode_tex_upload_rgba8_hdr(in_bytes) else {
@@ -4846,8 +4897,9 @@ priv fn svc_dispatch_gpu(
         if !marrow.tex_upload_rgba8_dims_ok(width, height, blen) {
             return svc_reply_u32(out_ptr, out_cap, 0u32)
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let id: u32 = if b.sim.custom_tex_ids.len() >= marrow.GPU_TEX_MAX_LIVE.to_u64() || b.sim.next_tex_id == 0u32 {
+        let b_bx52: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl52: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx52)
+        let id: u32 = if b_sl52[0u64].sim.custom_tex_ids.len() >= marrow.GPU_TEX_MAX_LIVE.to_u64() || b_sl52[0u64].sim.next_tex_id == 0u32 {
             0u32
         } else {
             let start: u64 = marrow.TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES
@@ -4855,9 +4907,9 @@ priv fn svc_dispatch_gpu(
             let sim_pixels: Vec<u8> = svc_copy_vec_from_slice(raw)
             let gl_pixels: Vec<u8> = svc_copy_vec_from_slice(raw)
             let norm_flags: u32 = flags & marrow.GPU_TEX_FLAG_MASK
-            let assigned: u32 = b.sim.next_tex_id
-            b.sim.next_tex_id = if assigned == 0xFFFF_FFFFu32 { 0u32 } else { assigned + 1u32 }
-            b.sim.textures.push(marrow.SimTexture {
+            let assigned: u32 = b_sl52[0u64].sim.next_tex_id
+            b_sl52[0u64].sim.next_tex_id = if assigned == 0xFFFF_FFFFu32 { 0u32 } else { assigned + 1u32 }
+            b_sl52[0u64].sim.textures.push(marrow.SimTexture {
                 id: assigned,
                 width: width,
                 height: height,
@@ -4866,8 +4918,8 @@ priv fn svc_dispatch_gpu(
                 pixels: move sim_pixels,
                 uploads: 1u32,
             })
-            b.sim.custom_tex_ids.insert(assigned)
-            b.pending_tex_uploads.push(marrow.TexUploadRgba8 {
+            b_sl52[0u64].sim.custom_tex_ids.insert(assigned)
+            b_sl52[0u64].pending_tex_uploads.push(marrow.TexUploadRgba8 {
                 tex_id: assigned,
                 width: width,
                 height: height,
@@ -4876,23 +4928,24 @@ priv fn svc_dispatch_gpu(
             })
             assigned
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx52)
         svc_reply_u32(out_ptr, out_cap, id)
     } else if op == marrow.OP_GPU_CAMERA_POSE {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < marrow.CAMERA_POSE_WIRE_BYTES.to_u32() {
             return abi_vtable.SVC_ERR_TOO_SMALL
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let cam_x: f64 = b.cam_x
-        let cam_y: f64 = b.cam_y
-        let cam_z: f64 = b.cam_z
-        let cam_yaw: f32 = b.cam_yaw
-        let cam_pitch: f32 = b.cam_pitch
-        let partial_tick: f32 = b.partial_tick
-        let dim: i32 = b.dim
-        let frame_addr: u64 = b.frame_addr
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx53: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl53: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx53)
+        let cam_x: f64 = b_sl53[0u64].cam_x
+        let cam_y: f64 = b_sl53[0u64].cam_y
+        let cam_z: f64 = b_sl53[0u64].cam_z
+        let cam_yaw: f32 = b_sl53[0u64].cam_yaw
+        let cam_pitch: f32 = b_sl53[0u64].cam_pitch
+        let partial_tick: f32 = b_sl53[0u64].partial_tick
+        let dim: i32 = b_sl53[0u64].dim
+        let frame_addr: u64 = b_sl53[0u64].frame_addr
+        rt_box_put<HostBridge>(bh, move b_bx53)
         let resolved_pt: f32 = if partial_tick == 0.0f32 && frame_addr != 0u64 {
             let fpt: f32 = loader_mem_f32(frame_addr + wire.HF_PARTIAL_TICK)
             if std.f32.is_finite(fpt) { fpt } else { 0.0f32 }
@@ -4920,17 +4973,18 @@ priv fn svc_dispatch_gpu(
         let .Some((mesh_id, tex_id)) = marrow.decode_mesh_set_tex_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let ok: bool = if svc_gpu_mesh_is_live(b.sim, mesh_id)
-            && (tex_id == 0u32 || (b.sim.custom_tex_ids.contains(tex_id) && rt_find_tex_idx(b.sim, tex_id).is_some()))
+        let b_bx54: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl54: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx54)
+        let ok: bool = if svc_gpu_mesh_is_live(b_sl54[0u64].sim, mesh_id)
+            && (tex_id == 0u32 || (b_sl54[0u64].sim.custom_tex_ids.contains(tex_id) && rt_find_tex_idx(b_sl54[0u64].sim, tex_id).is_some()))
         {
-            svc_gpu_set_sim_mesh_tex(mut b.sim, mesh_id, tex_id)
-            svc_gpu_queue_mesh_tex_bind(mut b, mesh_id, tex_id)
+            svc_gpu_set_sim_mesh_tex(mut b_sl54[0u64].sim, mesh_id, tex_id)
+            svc_gpu_queue_mesh_tex_bind(mut b_sl54[0u64], mesh_id, tex_id)
             true
         } else {
             false
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx54)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_GPU_TERRAIN_HOST_PASS {
         if in_bytes.len() != marrow.TERRAIN_HOST_PASS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -4941,15 +4995,16 @@ priv fn svc_dispatch_gpu(
         if pass_id > marrow.GPU_TERRAIN_MAX_PASS_ID {
             return svc_reply_u32(out_ptr, out_cap, 0u32)
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let accepted: u32 = if b.terrain_host_pass_active {
-            b.pending_terrain_host_pass_mask = b.pending_terrain_host_pass_mask | (1u8 << pass_id)
-            b.last_terrain_host_pass = pass_id
+        let b_bx55: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl55: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx55)
+        let accepted: u32 = if b_sl55[0u64].terrain_host_pass_active {
+            b_sl55[0u64].pending_terrain_host_pass_mask = b_sl55[0u64].pending_terrain_host_pass_mask | (1u8 << pass_id)
+            b_sl55[0u64].last_terrain_host_pass = pass_id
             1u32
         } else {
             0u32
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx55)
         svc_reply_u32(out_ptr, out_cap, accepted)
     } else if op == marrow.OP_GPU_TERRAIN_REGION_SUBMIT {
         let .Some((pass_id, blen)) = marrow.decode_terrain_region_submit_hdr(in_bytes) else {
@@ -4959,11 +5014,12 @@ priv fn svc_dispatch_gpu(
         if !marrow.terrain_region_submit_ok(pass_id, blen) {
             return svc_reply_u32(out_ptr, out_cap, 0u32)
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let accepted: u32 = if b.pending_terrain_regions.len() < marrow.GPU_TERRAIN_REGION_MAX_PENDING.to_u64() {
+        let b_bx56: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl56: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx56)
+        let accepted: u32 = if b_sl56[0u64].pending_terrain_regions.len() < marrow.GPU_TERRAIN_REGION_MAX_PENDING.to_u64() {
             let start: u64 = marrow.TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES
             let copied: Vec<u8> = svc_copy_vec_from_slice(in_bytes[start..(start + blen)])
-            b.pending_terrain_regions.push(marrow.TerrainRegionSubmit {
+            b_sl56[0u64].pending_terrain_regions.push(marrow.TerrainRegionSubmit {
                 pass_id: pass_id,
                 batch_bytes: move copied,
             })
@@ -4971,23 +5027,25 @@ priv fn svc_dispatch_gpu(
         } else {
             0u32
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx56)
         svc_reply_u32(out_ptr, out_cap, accepted)
     } else if op == marrow.OP_GPU_BONE_PALETTE_ALLOC {
         if in_bytes.len() != 2u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let cnt: u16 = wire.get_u16_le(in_bytes, 0u64)
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let h: u64 = marrow.SimGpuVfxState.alloc_bones(mut b.sim.vfx, mod_slot, cnt)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx57: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl57: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx57)
+        let h: u64 = marrow.SimGpuVfxState.alloc_bones(mut b_sl57[0u64].sim.vfx, mod_slot, cnt)
+        rt_box_put<HostBridge>(bh, move b_bx57)
         svc_reply_u64(out_ptr, out_cap, h)
     } else if op == marrow.OP_GPU_BONE_PALETTE_FREE {
         if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let h: u64 = wire.get_u64_le(in_bytes, 0u64)
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let ok: bool = marrow.SimGpuVfxState.free_bones(mut b.sim.vfx, mod_slot, h)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx58: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl58: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx58)
+        let ok: bool = marrow.SimGpuVfxState.free_bones(mut b_sl58[0u64].sim.vfx, mod_slot, h)
+        rt_box_put<HostBridge>(bh, move b_bx58)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_GPU_CAMERA_IMPULSE {
         if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -4996,9 +5054,10 @@ priv fn svc_dispatch_gpu(
         let fk: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, 4u64))
         let rk: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, 8u64))
         let hs: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, 12u64))
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let ok: bool = marrow.SimGpuVfxState.add_impulse(mut b.sim.vfx, tr, fk, rk, hs)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx59: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl59: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx59)
+        let ok: bool = marrow.SimGpuVfxState.add_impulse(mut b_sl59[0u64].sim.vfx, tr, fk, rk, hs)
+        rt_box_put<HostBridge>(bh, move b_bx59)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_GPU_MATERIAL_CREATE {
         if in_bytes.len() < 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -5011,12 +5070,13 @@ priv fn svc_dispatch_gpu(
         let desc: [u8] = in_bytes[0u64..16u64]
         let vspv: [u8] = in_bytes[24u64..(24u64 + vlen)]
         let fspv: [u8] = in_bytes[(24u64 + vlen)..in_bytes.len()]
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let (id, fl, pb): (u32, u32, u32) = marrow.SimGpuVfxState.create_material(mut b.sim.vfx, desc, vspv, fspv)
+        let b_bx60: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl60: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx60)
+        let (id, fl, pb): (u32, u32, u32) = marrow.SimGpuVfxState.create_material(mut b_sl60[0u64].sim.vfx, desc, vspv, fspv)
         if id != 0u32 {
-            let _em: bool = rt_emit_mrhi_material(b, id, fl, pb, vspv, fspv)
+            let _em: bool = rt_emit_mrhi_material(b_sl60[0u64], id, fl, pb, vspv, fspv)
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx60)
         svc_reply_u32(out_ptr, out_cap, id)
     } else if op == marrow.OP_GPU_VFX_DRAW {
         if in_bytes.len() < 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -5033,22 +5093,25 @@ priv fn svc_dispatch_gpu(
         let ibase: u64 = 16u64 + vlen
         let ii: u64 = 0u64
         while ii < icnt { idxs.push(wire.get_u32_le(in_bytes, ibase + ii * 4u64)); ii += 1u64 }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let ok: bool = marrow.SimGpuVfxState.push_vfx(mut b.sim.vfx, mid, tid, verts, idxs.view_of())
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx61: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl61: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx61)
+        let ok: bool = marrow.SimGpuVfxState.push_vfx(mut b_sl61[0u64].sim.vfx, mid, tid, verts, idxs.view_of())
+        rt_box_put<HostBridge>(bh, move b_bx61)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_GPU_DECAL_DRAW {
         if in_bytes.len() < 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let ok: bool = marrow.SimGpuVfxState.push_decals(mut b.sim.vfx, in_bytes[4u64..in_bytes.len()])
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx62: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl62: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx62)
+        let ok: bool = marrow.SimGpuVfxState.push_decals(mut b_sl62[0u64].sim.vfx, in_bytes[4u64..in_bytes.len()])
+        rt_box_put<HostBridge>(bh, move b_bx62)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_GPU_LIGHT_EMIT {
         if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let ok: bool = marrow.SimGpuVfxState.push_lights(mut b.sim.vfx, in_bytes)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx63: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl63: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx63)
+        let ok: bool = marrow.SimGpuVfxState.push_lights(mut b_sl63[0u64].sim.vfx, in_bytes)
+        rt_box_put<HostBridge>(bh, move b_bx63)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_GPU_POST_PASS {
         if in_bytes.len() < 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -5063,12 +5126,13 @@ priv fn svc_dispatch_gpu(
         }
         let fspv: [u8] = in_bytes[16u64..(16u64 + flen)]
         let pbytes: [u8] = in_bytes[(16u64 + flen)..in_bytes.len()]
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let (id, is_new): (u32, bool) = marrow.SimGpuVfxState.push_post_pass_cached(mut b.sim.vfx, prio, blend, rd, fspv, pbytes)
+        let b_bx64: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl64: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx64)
+        let (id, is_new): (u32, bool) = marrow.SimGpuVfxState.push_post_pass_cached(mut b_sl64[0u64].sim.vfx, prio, blend, rd, fspv, pbytes)
         if id != 0u32 && is_new {
-            let _em: bool = rt_emit_mrhi_post_pass(b, id, prio, blend, rd, plen.to_u32(), fspv)
+            let _em: bool = rt_emit_mrhi_post_pass(b_sl64[0u64], id, prio, blend, rd, plen.to_u32(), fspv)
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx64)
         svc_reply_u32(out_ptr, out_cap, id)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
@@ -5260,17 +5324,18 @@ priv fn svc_dispatch_world_read(
         let resolved: bool = if loaded {
             true
         } else {
-            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            let offline_loaded: bool = if !rt_bridge_uses_live_world(b) {
-                if svc_find_dim_idx(b.sim, dim) is .Some(idx) {
-                    b.sim.dims[idx].loaded_chunks.contains(marrow.pack_chunk_pos(cx, cz))
+            let b_bx65: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl65: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx65)
+            let offline_loaded: bool = if !rt_bridge_uses_live_world(b_sl65[0u64]) {
+                if svc_find_dim_idx(b_sl65[0u64].sim, dim) is .Some(idx) {
+                    b_sl65[0u64].sim.dims[idx].loaded_chunks.contains(marrow.pack_chunk_pos(cx, cz))
                 } else {
                     false
                 }
             } else {
                 false
             }
-            std.hot.box_put<HostBridge>(bh, move b)
+            rt_box_put<HostBridge>(bh, move b_bx65)
             offline_loaded
         }
         svc_reply_bool(out_ptr, out_cap, resolved)
@@ -5585,9 +5650,10 @@ priv fn svc_dispatch_world_write(
         let damage_type: u64 = wire.get_u64_le(in_bytes, 8u64)
         let attacker: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 16u64) }
         let amount: f32 = wire.get_f32_le(in_bytes, 24u64)
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        if rt_bridge_uses_live_world(b) {
-            std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx66: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl66: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx66)
+        if rt_bridge_uses_live_world(b_sl66[0u64]) {
+            rt_box_put<HostBridge>(bh, move b_bx66)
             let ev: marrow.DamageEvent = provide { RuntimeWorldWrite(bh) } {
                 marrow.WorldWrite.apply_damage(target, damage_type, amount, attacker)
             }
@@ -5598,14 +5664,14 @@ priv fn svc_dispatch_world_write(
         let safe_in: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
         let matched_player: Option<u32> = .None
         let pi: u64 = 0u64
-        while pi < b.sim.players.len() {
-            if b.sim.players[pi].entity_id.bits == target.bits && !ai.EntityId.is_null(target) {
-                matched_player = .Some(b.sim.players[pi].id)
+        while pi < b_sl66[0u64].sim.players.len() {
+            if b_sl66[0u64].sim.players[pi].entity_id.bits == target.bits && !ai.EntityId.is_null(target) {
+                matched_player = .Some(b_sl66[0u64].sim.players[pi].id)
                 break
             }
             pi += 1u64
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx66)
         let ev: marrow.DamageEvent = match matched_player {
             .Some(pid) => provide { RuntimeWorld(bh) } {
                 RtWorld.player_damage(pid, damage_type, amount, attacker)
@@ -5622,12 +5688,13 @@ priv fn svc_dispatch_world_write(
                         cancelled: true,
                     }
                 } else {
-                    let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
-                    let alive: bool = ai.EntityWorld.is_alive(b2.sim.entities, target)
+                    let b2_bx67: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                    let b2_sl67: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b2_bx67)
+                    let alive: bool = ai.EntityWorld.is_alive(b2_sl67[0u64].sim.entities, target)
                     if alive {
-                        let _: f32 = ai.EntityWorld.damage(mut b2.sim.entities, target, safe_in)
+                        let _: f32 = ai.EntityWorld.damage(mut b2_sl67[0u64].sim.entities, target, safe_in)
                     }
-                    std.hot.box_put<HostBridge>(bh, move b2)
+                    rt_box_put<HostBridge>(bh, move b2_bx67)
                     if !alive {
                         marrow.DamageEvent {
                             target: target,
@@ -5731,9 +5798,10 @@ priv fn svc_dispatch_world_write(
         provide { RuntimeWorldWrite(bh) } {
             marrow.WorldWrite.mark_section_dirty(dim, sx, sy, sz)
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        b.out_flags = b.out_flags | wire.OUT_DIRTY_CHUNKS
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx68: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl68: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx68)
+        b_sl68[0u64].out_flags = b_sl68[0u64].out_flags | wire.OUT_DIRTY_CHUNKS
+        rt_box_put<HostBridge>(bh, move b_bx68)
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_WW_OPEN_SCREEN {
         if in_bytes.len() != marrow.OPEN_SCREEN_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -5749,9 +5817,10 @@ priv fn svc_dispatch_world_write(
         let .Some(req) = marrow.decode_port_register_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_bx69: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl69: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx69)
         let ok: bool = rtw_port_register_for(
-            mut b,
+            mut b_sl69[0u64],
             mod_slot.to_u16(),
             req.key.dim,
             req.key.x,
@@ -5762,16 +5831,17 @@ priv fn svc_dispatch_world_write(
             req.access,
             req.capacity,
         )
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx69)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_WW_PORT_UNREGISTER {
         if in_bytes.len() != marrow.PORT_ENDPOINT_KEY_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(k) = marrow.decode_port_endpoint_key(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let ok: bool = rtw_port_unregister_for(mut b, mod_slot.to_u16(), k.dim, k.x, k.y, k.z, k.face, k.domain)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx70: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl70: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx70)
+        let ok: bool = rtw_port_unregister_for(mut b_sl70[0u64], mod_slot.to_u16(), k.dim, k.x, k.y, k.z, k.face, k.domain)
+        rt_box_put<HostBridge>(bh, move b_bx70)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_WW_PORT_INSERT {
         if in_bytes.len() != marrow.PORT_IO_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -5859,9 +5929,10 @@ priv fn svc_dispatch_world_write(
         let .Some(req) = marrow.decode_port_sync_state_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_bx71: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl71: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx71)
         let ok: bool = rtw_port_sync_state_for(
-            mut b,
+            mut b_sl71[0u64],
             mod_slot.to_u16(),
             req.key.dim,
             req.key.x,
@@ -5873,7 +5944,7 @@ priv fn svc_dispatch_world_write(
             req.meta_id,
             req.amount,
         )
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx71)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_WW_CLOSE_SCREEN {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -5906,9 +5977,10 @@ priv fn svc_dispatch_world_write(
         let .Some(amount) = marrow.decode_f32_resp(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        rtw_set_damage_out(mut b, amount)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx72: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl72: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx72)
+        rtw_set_damage_out(mut b_sl72[0u64], amount)
+        rt_box_put<HostBridge>(bh, move b_bx72)
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_WW_PLAYER_ADD_XP {
         if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -5987,9 +6059,10 @@ priv fn svc_dispatch_save(
         }
         let ok: bool = provide { RuntimeWorld(bh) } { RtWorld.save_blob(key, data.view_of()) }
         if ok {
-            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            b.sim.save_dirty = true
-            std.hot.box_put<HostBridge>(bh, move b)
+            let b_bx73: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl73: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx73)
+            b_sl73[0u64].sim.save_dirty = true
+            rt_box_put<HostBridge>(bh, move b_bx73)
         }
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_SAVE_LOAD_BLOB {
@@ -6023,11 +6096,12 @@ priv fn svc_dispatch_save(
         provide { RuntimeSave(bh) } {
             marrow.Save.mark_dirty()
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        if !rt_bridge_uses_live_world(b) {
-            b.sim.save_dirty = true
+        let b_bx74: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl74: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx74)
+        if !rt_bridge_uses_live_world(b_sl74[0u64]) {
+            b_sl74[0u64].sim.save_dirty = true
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx74)
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_SAVE_CFG_GET {
         svc_dispatch_save_cfg_get(bh, mod_slot, in_bytes, out_ptr, out_cap)
@@ -6069,15 +6143,16 @@ priv fn svc_dispatch_data(
         let .Some((table_idx, id_hash)) = marrow.decode_def_lookup_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let found: Option<u32> = b.sim.def_ids.lookup(svc_def_lookup_key(table_idx, id_hash))
+        let b_bx75: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl75: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx75)
+        let found: Option<u32> = b_sl75[0u64].sim.def_ids.lookup(svc_def_lookup_key(table_idx, id_hash))
         if found.is_none() {
-            sync_bridge_content_pack(mut b)
-            found = content.find_index(b.sim.content_pack.view_of(), table_idx.to_u64(), id_hash)
+            sync_bridge_content_pack(mut b_sl75[0u64])
+            found = content.find_index(b_sl75[0u64].sim.content_pack.view_of(), table_idx.to_u64(), id_hash)
             if found.is_none() {
                 let ei: u64 = 0u64
-                while ei < b.extra_content_packs.len() {
-                    if content.find_index(b.extra_content_packs[ei].view_of(), table_idx.to_u64(), id_hash) is .Some(id) {
+                while ei < b_sl75[0u64].extra_content_packs.len() {
+                    if content.find_index(b_sl75[0u64].extra_content_packs[ei].view_of(), table_idx.to_u64(), id_hash) is .Some(id) {
                         found = .Some(id)
                         break
                     }
@@ -6085,7 +6160,7 @@ priv fn svc_dispatch_data(
                 }
             }
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx75)
         match found {
             .None => svc_reply_u8(out_ptr, out_cap, 0u8),
             .Some(id) => {
@@ -6099,15 +6174,16 @@ priv fn svc_dispatch_data(
         if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let table_idx: u8 = in_bytes[0u64]
         let def_id: u32 = wire.get_u32_le(in_bytes, 4u64)
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let found: Option<u64> = b.sim.canonical_hashes.lookup(svc_def_hash_key(table_idx, def_id))
+        let b_bx76: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl76: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx76)
+        let found: Option<u64> = b_sl76[0u64].sim.canonical_hashes.lookup(svc_def_hash_key(table_idx, def_id))
         if found.is_none() {
-            sync_bridge_content_pack(mut b)
-            found = svc_mcnt_id_hash(b.sim.content_pack.view_of(), table_idx, def_id)
+            sync_bridge_content_pack(mut b_sl76[0u64])
+            found = svc_mcnt_id_hash(b_sl76[0u64].sim.content_pack.view_of(), table_idx, def_id)
             if found.is_none() {
                 let ei: u64 = 0u64
-                while ei < b.extra_content_packs.len() {
-                    if svc_mcnt_id_hash(b.extra_content_packs[ei].view_of(), table_idx, def_id) is .Some(h) {
+                while ei < b_sl76[0u64].extra_content_packs.len() {
+                    if svc_mcnt_id_hash(b_sl76[0u64].extra_content_packs[ei].view_of(), table_idx, def_id) is .Some(h) {
                         found = .Some(h)
                         break
                     }
@@ -6115,7 +6191,7 @@ priv fn svc_dispatch_data(
                 }
             }
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx76)
         match found {
             .None => svc_reply_u8(out_ptr, out_cap, 0u8),
             .Some(h) => {
@@ -6146,9 +6222,10 @@ priv fn svc_dispatch_data(
         // header only) instead of emitting a truncated prefix.
         if cap <= 256u64 {
             let stack_buf: [u8; 268] = [0u8; 268]
-            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            let total: i64 = rtw_read_clot_section(b, section_id, mut stack_buf[12u64..(12u64 + cap)])
-            std.hot.box_put<HostBridge>(bh, move b)
+            let b_bx77: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl77: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx77)
+            let total: i64 = rtw_read_clot_section(b_sl77[0u64], section_id, mut stack_buf[12u64..(12u64 + cap)])
+            rt_box_put<HostBridge>(bh, move b_bx77)
             let oversized: bool = total > 0i64 && total.to_u64() > hard_payload
             let want: u64 = if total <= 0i64 || oversized {
                 0u64
@@ -6165,9 +6242,10 @@ priv fn svc_dispatch_data(
             return svc_reply_bytes(out_ptr, out_cap, stack_buf[0u64..(12u64 + copy_n)])
         }
         let tmp: Vec<u8> = Vec.filled<u8>(cap, 0u8)
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let total: i64 = rtw_read_clot_section(b, section_id, mut tmp.view_of_mut())
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx78: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl78: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx78)
+        let total: i64 = rtw_read_clot_section(b_sl78[0u64], section_id, mut tmp.view_of_mut())
+        rt_box_put<HostBridge>(bh, move b_bx78)
         let oversized: bool = total > 0i64 && total.to_u64() > hard_payload
         let want: u64 = if total <= 0i64 || oversized {
             0u64
@@ -6293,16 +6371,18 @@ priv fn svc_dispatch_decoded(
             } else if op == marrow.OP_UI_CLOSE_LOCAL_SCREEN {
                 if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
                 if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
-                let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-                let ok: bool = rtw_close_screen(mut b)
-                std.hot.box_put<HostBridge>(bh, move b)
+                let b_bx79: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl79: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx79)
+                let ok: bool = rtw_close_screen(mut b_sl79[0u64])
+                rt_box_put<HostBridge>(bh, move b_bx79)
                 svc_reply_bool(out_ptr, out_cap, ok)
             } else if op == marrow.OP_UI_GUI_SCREEN_OPEN {
                 if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
-                let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-                let open: bool = b.screen_open || b.active_screen_id != 0u32
-                let frame_addr: u64 = b.frame_addr
-                std.hot.box_put<HostBridge>(bh, move b)
+                let b_bx80: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl80: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx80)
+                let open: bool = b_sl80[0u64].screen_open || b_sl80[0u64].active_screen_id != 0u32
+                let frame_addr: u64 = b_sl80[0u64].frame_addr
+                rt_box_put<HostBridge>(bh, move b_bx80)
                 let resolved: bool = if !open && frame_addr != 0u64 {
                     raw_read_u32(frame_addr + wire.HF_MC_SCREEN_OPEN) != 0u32
                 } else {
@@ -6311,9 +6391,10 @@ priv fn svc_dispatch_decoded(
                 svc_reply_bool(out_ptr, out_cap, resolved)
             } else if op == marrow.OP_UI_GUI_SCREEN_ID {
                 if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
-                let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-                let sid: u32 = b.active_screen_id
-                std.hot.box_put<HostBridge>(bh, move b)
+                let b_bx81: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl81: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx81)
+                let sid: u32 = b_sl81[0u64].active_screen_id
+                rt_box_put<HostBridge>(bh, move b_bx81)
                 svc_reply_u32(out_ptr, out_cap, sid)
             } else if op == marrow.OP_UI_SET_CLIPBOARD {
                 let .Some(raw) = svc_decode_raw_bytes_only(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -6323,12 +6404,13 @@ priv fn svc_dispatch_decoded(
                     return svc_reply_bool(out_ptr, out_cap, false)
                 }
                 let text: str = if n == 0u64 { "" } else { bytes_to_str(raw) }
-                let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-                if b.frame_addr == 0u64 {
-                    b.sim.clipboard = if n == 0u64 { "" } else { text.clone() }
+                let b_bx82: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl82: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx82)
+                if b_sl82[0u64].frame_addr == 0u64 {
+                    b_sl82[0u64].sim.clipboard = if n == 0u64 { "" } else { text.clone() }
                 }
-                b.pending_clipboard = .Some(move text)
-                std.hot.box_put<HostBridge>(bh, move b)
+                b_sl82[0u64].pending_clipboard = .Some(move text)
+                rt_box_put<HostBridge>(bh, move b_bx82)
                 svc_reply_bool(out_ptr, out_cap, true)
             } else if op == marrow.OP_UI_SEND_CHAT {
                 let .Some(raw) = svc_decode_raw_bytes_only(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -6338,17 +6420,18 @@ priv fn svc_dispatch_decoded(
                 if n > marrow.CHAT_MAX_BYTES || svc_utf8_clamped_len(raw, false) != n || !marrow.chat_sendable(bytes_to_str(raw)) {
                     return svc_reply_bool(out_ptr, out_cap, false)
                 }
-                let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-                if b.pending_chats.len() >= marrow.CHAT_MAX_PENDING {
-                    std.hot.box_put<HostBridge>(bh, move b)
+                let b_bx83: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl83: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx83)
+                if b_sl83[0u64].pending_chats.len() >= marrow.CHAT_MAX_PENDING {
+                    rt_box_put<HostBridge>(bh, move b_bx83)
                     return svc_reply_bool(out_ptr, out_cap, false)
                 }
                 let text: str = bytes_to_str(raw)
-                if b.frame_addr == 0u64 {
-                    b.sim.pending_chats.push(text.clone())
+                if b_sl83[0u64].frame_addr == 0u64 {
+                    b_sl83[0u64].sim.pending_chats.push(text.clone())
                 }
-                b.pending_chats.push(move text)
-                std.hot.box_put<HostBridge>(bh, move b)
+                b_sl83[0u64].pending_chats.push(move text)
+                rt_box_put<HostBridge>(bh, move b_bx83)
                 svc_reply_bool(out_ptr, out_cap, true)
             } else {
                 abi_vtable.SVC_ERR_UNKNOWN_OP
@@ -6370,48 +6453,51 @@ priv fn svc_dispatch_decoded(
             }
             return abi_vtable.SVC_ERR_UNSUPPORTED
         }
-        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let ctx_bx84: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+        let ctx_sl84: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx84)
         let prev_ui_owner: Option<str> = .None
         let owner_src_kind: u8 = SVC_OWNER_SRC_NONE
         let owner_src_idx: u64 = 0u64
         if bh != 0u64 && svc_ui_op_needs_owner_mod(op) {
             // Move the resolved mod ID out of HostBridge for the duration of the call
             // instead of cloning it; none of the owner-mod-observing UI ops read `bh`.
-            let b_ui: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let b_ui_bx85: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_ui_sl85: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_ui_bx85)
             let su: u64 = mod_slot.to_u64()
-            if su < b_ui.mod_ids.len() && b_ui.mod_ids[su].len() > 0u64 {
-                if ctx.owner_mod != b_ui.mod_ids[su] {
-                    let next_owner: str = std.mem.replace<str>(mut b_ui.mod_ids[su], "")
-                    prev_ui_owner = .Some(std.mem.replace<str>(mut ctx.owner_mod, move next_owner))
+            if su < b_ui_sl85[0u64].mod_ids.len() && b_ui_sl85[0u64].mod_ids[su].len() > 0u64 {
+                if ctx_sl84[0u64].owner_mod != b_ui_sl85[0u64].mod_ids[su] {
+                    let next_owner: str = std.mem.replace<str>(mut b_ui_sl85[0u64].mod_ids[su], "")
+                    prev_ui_owner = .Some(std.mem.replace<str>(mut ctx_sl84[0u64].owner_mod, move next_owner))
                     owner_src_kind = SVC_OWNER_SRC_SLOT_ID
                     owner_src_idx = su
                 }
-            } else if svc_find_mod_meta_idx(b_ui.mods, mod_slot) is .Some(mi) {
-                if b_ui.mods[mi].id.len() > 0u64 && ctx.owner_mod != b_ui.mods[mi].id {
-                    let next_owner: str = std.mem.replace<str>(mut b_ui.mods[mi].id, "")
-                    prev_ui_owner = .Some(std.mem.replace<str>(mut ctx.owner_mod, move next_owner))
+            } else if svc_find_mod_meta_idx(b_ui_sl85[0u64].mods, mod_slot) is .Some(mi) {
+                if b_ui_sl85[0u64].mods[mi].id.len() > 0u64 && ctx_sl84[0u64].owner_mod != b_ui_sl85[0u64].mods[mi].id {
+                    let next_owner: str = std.mem.replace<str>(mut b_ui_sl85[0u64].mods[mi].id, "")
+                    prev_ui_owner = .Some(std.mem.replace<str>(mut ctx_sl84[0u64].owner_mod, move next_owner))
                     owner_src_kind = SVC_OWNER_SRC_META_ID
                     owner_src_idx = mi
                 }
             }
-            std.hot.box_put<HostBridge>(bh, move b_ui)
+            rt_box_put<HostBridge>(bh, move b_ui_bx85)
         }
         defer {
             if owner_src_kind != SVC_OWNER_SRC_NONE {
                 if std.mem.take<Option<str>>(mut prev_ui_owner) is .Some(old_owner) {
-                    let borrowed: str = std.mem.replace<str>(mut ctx.owner_mod, move old_owner)
-                    let b_rest: HostBridge = std.hot.box_take<HostBridge>(bh)
-                    if owner_src_kind == SVC_OWNER_SRC_SLOT_ID && owner_src_idx < b_rest.mod_ids.len() {
-                        b_rest.mod_ids[owner_src_idx] = move borrowed
-                    } else if owner_src_kind == SVC_OWNER_SRC_META_ID && owner_src_idx < b_rest.mods.len() {
-                        b_rest.mods[owner_src_idx].id = move borrowed
+                    let borrowed: str = std.mem.replace<str>(mut ctx_sl84[0u64].owner_mod, move old_owner)
+                    let b_rest_bx86: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                    let b_rest_sl86: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_rest_bx86)
+                    if owner_src_kind == SVC_OWNER_SRC_SLOT_ID && owner_src_idx < b_rest_sl86[0u64].mod_ids.len() {
+                        b_rest_sl86[0u64].mod_ids[owner_src_idx] = move borrowed
+                    } else if owner_src_kind == SVC_OWNER_SRC_META_ID && owner_src_idx < b_rest_sl86[0u64].mods.len() {
+                        b_rest_sl86[0u64].mods[owner_src_idx].id = move borrowed
                     }
-                    std.hot.box_put<HostBridge>(bh, move b_rest)
+                    rt_box_put<HostBridge>(bh, move b_rest_bx86)
                 }
             }
-            std.hot.box_put<ui.UiContext>(uh, move ctx)
+            rt_box_put<ui.UiContext>(uh, move ctx_bx84)
         }
-        svc_dispatch_ui_bytes_aux(mut ctx, bh, ah, op, in_bytes, out_ptr, out_cap)
+        svc_dispatch_ui_bytes_aux(mut ctx_sl84[0u64], bh, ah, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_GPU {
         svc_dispatch_gpu(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_WORLD_READ {
@@ -6444,10 +6530,11 @@ priv fn svc_dispatch_ui_menu(
     if op == marrow.OP_UI_MENU_INFO {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 33u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
-        let info_opt: Option<marrow.MenuInfo> = b.menu.info
-        std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx87: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl87: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx87)
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl87[0u64])
+        let info_opt: Option<marrow.MenuInfo> = b_sl87[0u64].menu.info
+        rt_box_put<HostBridge>(bh, move b_bx87)
         let out_buf: [u8; 33] = [0u8; 33]
         if info_opt is .Some(info) {
             out_buf[0u64] = 1u8
@@ -6457,14 +6544,15 @@ priv fn svc_dispatch_ui_menu(
     } else if op == marrow.OP_UI_MENU_CARRIED {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 24u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
-        let carried: marrow.StackHandle = if b.menu.info.is_some() {
-            b.menu.carried
+        let b_bx88: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl88: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx88)
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl88[0u64])
+        let carried: marrow.StackHandle = if b_sl88[0u64].menu.info.is_some() {
+            b_sl88[0u64].menu.carried
         } else {
             marrow.stack_handle_empty()
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx88)
         let out_buf: [u8; 24] = [0u8; 24]
         let _ok: bool = marrow.encode_stack_handle(mut out_buf, carried)
         svc_reply_bytes(out_ptr, out_cap, out_buf)
@@ -6472,9 +6560,10 @@ priv fn svc_dispatch_ui_menu(
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(max_u32) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
-        let avail: u64 = if b.menu.info.is_some() { b.menu.slots.len() } else { 0u64 }
+        let b_bx89: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl89: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx89)
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl89[0u64])
+        let avail: u64 = if b_sl89[0u64].menu.info.is_some() { b_sl89[0u64].menu.slots.len() } else { 0u64 }
         let req_n: u64 = max_u32.to_u64()
         let fit_n: u64 = (out_cap.to_u64() - 4u64) / marrow.STACK_HANDLE_WIRE_BYTES
         let n0: u64 = if avail < req_n { avail } else { req_n }
@@ -6488,11 +6577,11 @@ priv fn svc_dispatch_ui_menu(
                 let off: u64 = 4u64 + i * marrow.STACK_HANDLE_WIRE_BYTES
                 let _ok: bool = marrow.encode_stack_handle(
                     mut out_buf[off..(off + marrow.STACK_HANDLE_WIRE_BYTES)],
-                    b.menu.slots[i],
+                    b_sl89[0u64].menu.slots[i],
                 )
                 i += 1u64
             }
-            std.hot.box_put<HostBridge>(bh, move b)
+            rt_box_put<HostBridge>(bh, move b_bx89)
             return svc_reply_bytes(out_ptr, out_cap, out_buf[0u64..total])
         }
         let out_vec: Vec<u8> = Vec.filled<u8>(total, 0u8)
@@ -6503,19 +6592,20 @@ priv fn svc_dispatch_ui_menu(
             let off: u64 = 4u64 + i * marrow.STACK_HANDLE_WIRE_BYTES
             let _ok: bool = marrow.encode_stack_handle(
                 mut ov[off..(off + marrow.STACK_HANDLE_WIRE_BYTES)],
-                b.menu.slots[i],
+                b_sl89[0u64].menu.slots[i],
             )
             i += 1u64
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx89)
         svc_reply_bytes(out_ptr, out_cap, out_vec.view_of())
     } else if op == marrow.OP_UI_MENU_DATA {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(max_u32) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
-        let avail: u64 = if b.menu.info.is_some() { b.menu.data.len() } else { 0u64 }
+        let b_bx90: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl90: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx90)
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl90[0u64])
+        let avail: u64 = if b_sl90[0u64].menu.info.is_some() { b_sl90[0u64].menu.data.len() } else { 0u64 }
         let req_n: u64 = max_u32.to_u64()
         let fit_n: u64 = (out_cap.to_u64() - 4u64) / 4u64
         let n0: u64 = if avail < req_n { avail } else { req_n }
@@ -6526,10 +6616,10 @@ priv fn svc_dispatch_ui_menu(
             wire.put_u32_le(mut out_buf, 0u64, n.to_u32())
             let i: u64 = 0u64
             while i < n {
-                wire.put_i32_le(mut out_buf, 4u64 + i * 4u64, b.menu.data[i])
+                wire.put_i32_le(mut out_buf, 4u64 + i * 4u64, b_sl90[0u64].menu.data[i])
                 i += 1u64
             }
-            std.hot.box_put<HostBridge>(bh, move b)
+            rt_box_put<HostBridge>(bh, move b_bx90)
             return svc_reply_bytes(out_ptr, out_cap, out_buf[0u64..total])
         }
         let out_vec: Vec<u8> = Vec.filled<u8>(total, 0u8)
@@ -6537,18 +6627,19 @@ priv fn svc_dispatch_ui_menu(
         wire.put_u32_le(mut ov, 0u64, n.to_u32())
         let i: u64 = 0u64
         while i < n {
-            wire.put_i32_le(mut ov, 4u64 + i * 4u64, b.menu.data[i])
+            wire.put_i32_le(mut ov, 4u64 + i * 4u64, b_sl90[0u64].menu.data[i])
             i += 1u64
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx90)
         svc_reply_bytes(out_ptr, out_cap, out_vec.view_of())
     } else if op == marrow.OP_UI_MENU_OFFERS {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(max_u32) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
-        let avail: u64 = if b.menu.info.is_some() { b.menu.offers.len() } else { 0u64 }
+        let b_bx91: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl91: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx91)
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl91[0u64])
+        let avail: u64 = if b_sl91[0u64].menu.info.is_some() { b_sl91[0u64].menu.offers.len() } else { 0u64 }
         let req_n: u64 = max_u32.to_u64()
         let fit_n: u64 = (out_cap.to_u64() - 4u64) / marrow.MENU_OFFER_WIRE_BYTES
         let n0: u64 = if avail < req_n { avail } else { req_n }
@@ -6562,11 +6653,11 @@ priv fn svc_dispatch_ui_menu(
                 let off: u64 = 4u64 + i * marrow.MENU_OFFER_WIRE_BYTES
                 let _ok: bool = marrow.encode_menu_offer(
                     mut out_buf[off..(off + marrow.MENU_OFFER_WIRE_BYTES)],
-                    b.menu.offers[i],
+                    b_sl91[0u64].menu.offers[i],
                 )
                 i += 1u64
             }
-            std.hot.box_put<HostBridge>(bh, move b)
+            rt_box_put<HostBridge>(bh, move b_bx91)
             return svc_reply_bytes(out_ptr, out_cap, out_buf[0u64..total])
         }
         let out_vec: Vec<u8> = Vec.filled<u8>(total, 0u8)
@@ -6577,11 +6668,11 @@ priv fn svc_dispatch_ui_menu(
             let off: u64 = 4u64 + i * marrow.MENU_OFFER_WIRE_BYTES
             let _ok: bool = marrow.encode_menu_offer(
                 mut ov[off..(off + marrow.MENU_OFFER_WIRE_BYTES)],
-                b.menu.offers[i],
+                b_sl91[0u64].menu.offers[i],
             )
             i += 1u64
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx91)
         svc_reply_bytes(out_ptr, out_cap, out_vec.view_of())
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
@@ -6606,14 +6697,15 @@ priv fn svc_dispatch_menu_write(
         let slot: i32 = wire.get_i32_le(in_bytes, 4u64)
         let button: i32 = wire.get_i32_le(in_bytes, 8u64)
         let kind: u32 = wire.get_u32_le(in_bytes, 12u64)
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        if b.is_server_hook {
-            std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx92: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl92: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx92)
+        if b_sl92[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx92)
             return abi_vtable.SVC_ERR_DENIED
         }
-        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
-        let res: Result<bool, i32> = rt_menu_enqueue_click(mut b, mod_slot, container_id, slot, button, kind)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl92[0u64])
+        let res: Result<bool, i32> = rt_menu_enqueue_click(mut b_sl92[0u64], mod_slot, container_id, slot, button, kind)
+        rt_box_put<HostBridge>(bh, move b_bx92)
         match res {
             .Ok { value } => svc_reply_bool(out_ptr, out_cap, value),
             .Err { error } => error,
@@ -6623,14 +6715,15 @@ priv fn svc_dispatch_menu_write(
         if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let container_id: i32 = wire.get_i32_le(in_bytes, 0u64)
         let button: i32 = wire.get_i32_le(in_bytes, 4u64)
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        if b.is_server_hook {
-            std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx93: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl93: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx93)
+        if b_sl93[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx93)
             return abi_vtable.SVC_ERR_DENIED
         }
-        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
-        let ok: bool = rt_menu_enqueue_button(mut b, mod_slot, container_id, button)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl93[0u64])
+        let ok: bool = rt_menu_enqueue_button(mut b_sl93[0u64], mod_slot, container_id, button)
+        rt_box_put<HostBridge>(bh, move b_bx93)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_MW_MENU_PLACE_RECIPE {
         if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -6639,28 +6732,30 @@ priv fn svc_dispatch_menu_write(
         let recipe_id: u32 = wire.get_u32_le(in_bytes, 4u64)
         let use_max_raw: u32 = wire.get_u32_le(in_bytes, 8u64)
         if use_max_raw > 1u32 { return abi_vtable.SVC_ERR_BAD_ARG }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        if b.is_server_hook {
-            std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx94: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl94: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx94)
+        if b_sl94[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx94)
             return abi_vtable.SVC_ERR_DENIED
         }
-        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
-        let ok: bool = rt_menu_enqueue_place_recipe(mut b, mod_slot, container_id, recipe_id, use_max_raw == 1u32)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl94[0u64])
+        let ok: bool = rt_menu_enqueue_place_recipe(mut b_sl94[0u64], mod_slot, container_id, recipe_id, use_max_raw == 1u32)
+        rt_box_put<HostBridge>(bh, move b_bx94)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_MW_MENU_SELECT_TRADE {
         if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let container_id: i32 = wire.get_i32_le(in_bytes, 0u64)
         let offer_index: u32 = wire.get_u32_le(in_bytes, 4u64)
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        if b.is_server_hook {
-            std.hot.box_put<HostBridge>(bh, move b)
+        let b_bx95: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl95: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx95)
+        if b_sl95[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx95)
             return abi_vtable.SVC_ERR_DENIED
         }
-        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
-        let res: Result<bool, i32> = rt_menu_enqueue_select_trade(mut b, mod_slot, container_id, offer_index)
-        std.hot.box_put<HostBridge>(bh, move b)
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl95[0u64])
+        let res: Result<bool, i32> = rt_menu_enqueue_select_trade(mut b_sl95[0u64], mod_slot, container_id, offer_index)
+        rt_box_put<HostBridge>(bh, move b_bx95)
         match res {
             .Ok { value } => svc_reply_bool(out_ptr, out_cap, value),
             .Err { error } => error,
@@ -6709,13 +6804,14 @@ priv fn svc_dispatch_with_handles(
 // call answers like any other failure, so without a log line the mod just seems to do nothing.
 // Service calls must not allocate, so the line itself is written by `queue_denial_logs`.
 priv fn note_denied_service(bh: u64, mod_slot: u32, svc_id: u32) {
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
+    let b_bx96: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx96)
+    let b_sl96: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx96)
     let bit: u64 = 1u64 << svc_id
-    let seen: u64 = b.denied_svcs[mod_slot.to_u64()]
+    let seen: u64 = b_sl96[0u64].denied_svcs[mod_slot.to_u64()]
     if (seen & (bit | (bit << 32u32))) == 0u64 {
-        b.denied_svcs[mod_slot.to_u64()] = seen | bit
-        b.has_unlogged_denials = true
+        b_sl96[0u64].denied_svcs[mod_slot.to_u64()] = seen | bit
+        b_sl96[0u64].has_unlogged_denials = true
     }
 }
 
@@ -6778,32 +6874,34 @@ priv fn svc_dispatch_with_handles_aux(
     let prev_mod_slot: u32 = NO_ACTIVE_MOD_SLOT
     let prev_mod_id: Option<str> = .None
     if bh != 0u64 && svc_op_uses_active_mod(svc_id, op) {
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        prev_mod_slot = b.active_mod_slot
+        let b_bx97: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl97: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx97)
+        prev_mod_slot = b_sl97[0u64].active_mod_slot
         has_saved_mod = true
-        b.active_mod_slot = mod_slot
+        b_sl97[0u64].active_mod_slot = mod_slot
         let su: u64 = mod_slot.to_u64()
-        if su < b.mod_ids.len() && b.mod_ids[su].len() > 0u64 {
-            if b.active_mod_id != b.mod_ids[su] {
-                let next_id: str = b.mod_ids[su].clone()
-                prev_mod_id = .Some(std.mem.replace<str>(mut b.active_mod_id, move next_id))
+        if su < b_sl97[0u64].mod_ids.len() && b_sl97[0u64].mod_ids[su].len() > 0u64 {
+            if b_sl97[0u64].active_mod_id != b_sl97[0u64].mod_ids[su] {
+                let next_id: str = b_sl97[0u64].mod_ids[su].clone()
+                prev_mod_id = .Some(std.mem.replace<str>(mut b_sl97[0u64].active_mod_id, move next_id))
             }
-        } else if svc_find_mod_meta_idx(b.mods, mod_slot) is .Some(mi) {
-            if b.mods[mi].id.len() > 0u64 && b.active_mod_id != b.mods[mi].id {
-                let next_id: str = b.mods[mi].id.clone()
-                prev_mod_id = .Some(std.mem.replace<str>(mut b.active_mod_id, move next_id))
+        } else if svc_find_mod_meta_idx(b_sl97[0u64].mods, mod_slot) is .Some(mi) {
+            if b_sl97[0u64].mods[mi].id.len() > 0u64 && b_sl97[0u64].active_mod_id != b_sl97[0u64].mods[mi].id {
+                let next_id: str = b_sl97[0u64].mods[mi].id.clone()
+                prev_mod_id = .Some(std.mem.replace<str>(mut b_sl97[0u64].active_mod_id, move next_id))
             }
         }
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_box_put<HostBridge>(bh, move b_bx97)
     }
     defer {
         if has_saved_mod {
-            let b_rest: HostBridge = std.hot.box_take<HostBridge>(bh)
-            b_rest.active_mod_slot = prev_mod_slot
+            let b_rest_bx98: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_rest_sl98: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_rest_bx98)
+            b_rest_sl98[0u64].active_mod_slot = prev_mod_slot
             if std.mem.take<Option<str>>(mut prev_mod_id) is .Some(old_id) {
-                b_rest.active_mod_id = move old_id
+                b_rest_sl98[0u64].active_mod_id = move old_id
             }
-            std.hot.box_put<HostBridge>(bh, move b_rest)
+            rt_box_put<HostBridge>(bh, move b_rest_bx98)
         }
     }
     if in_len == 0u32 {
@@ -6863,12 +6961,13 @@ priv fn svc_dispatch_with_handles_aux(
             sys.SysC.msys_mem_copy(in_ptr, mut stack_ci[0u64..n])
             return svc_dispatch_decoded(svc_id, mod_slot, op, stack_ci[0u64..n], out_ptr, out_cap, uh, bh, ah)
         }
-        let b_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let full: bool = !rt_bridge_has_server_cmd_ring(b_chk)
-            && (b_chk.pending_component_interns.len() >= marrow.COMPONENT_INTERN_MAX_PENDING
-                || b_chk.pending_component_intern_bytes > marrow.COMPONENT_INTERN_MAX_PENDING_BYTES
-                || decl > marrow.COMPONENT_INTERN_MAX_PENDING_BYTES - b_chk.pending_component_intern_bytes)
-        std.hot.box_put<HostBridge>(bh, move b_chk)
+        let b_chk_bx99: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_chk_sl99: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_chk_bx99)
+        let full: bool = !rt_bridge_has_server_cmd_ring(b_chk_sl99[0u64])
+            && (b_chk_sl99[0u64].pending_component_interns.len() >= marrow.COMPONENT_INTERN_MAX_PENDING
+                || b_chk_sl99[0u64].pending_component_intern_bytes > marrow.COMPONENT_INTERN_MAX_PENDING_BYTES
+                || decl > marrow.COMPONENT_INTERN_MAX_PENDING_BYTES - b_chk_sl99[0u64].pending_component_intern_bytes)
+        rt_box_put<HostBridge>(bh, move b_chk_bx99)
         if full {
             return svc_reply_bool(out_ptr, out_cap, false)
         }

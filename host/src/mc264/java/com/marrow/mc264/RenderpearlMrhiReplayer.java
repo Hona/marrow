@@ -66,10 +66,19 @@ public final class RenderpearlMrhiReplayer {
 
     private RenderpearlMrhiReplayer() {}
 
+    private static final ThreadLocal<ByteBuffer> DIRECT_SCRATCH = new ThreadLocal<>();
+
     /** Ensures LWJGL/Vulkan always receives a direct {@link ByteBuffer} even for heap-backed streams. */
     private static ByteBuffer ensureDirect(ByteBuffer bb) {
         if (bb.isDirect()) return bb;
-        ByteBuffer d = ByteBuffer.allocateDirect(bb.remaining()).order(ByteOrder.LITTLE_ENDIAN);
+        int need = bb.remaining();
+        ByteBuffer d = DIRECT_SCRATCH.get();
+        if (d == null || d.capacity() < need) {
+            int cap = Math.max(need, d == null ? 65536 : Math.min(Integer.MAX_VALUE - 8, d.capacity() * 2));
+            d = ByteBuffer.allocateDirect(cap).order(ByteOrder.LITTLE_ENDIAN);
+            DIRECT_SCRATCH.set(d);
+        }
+        d.clear();
         d.put(bb.duplicate()).flip();
         return d;
     }

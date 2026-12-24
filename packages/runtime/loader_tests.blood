@@ -496,21 +496,21 @@ test "world_live_hook_dispatch_save_and_load" {
 
         // Stage a dirty blob on the live singleton core and flush via HOOK_WORLD_SAVE.
         let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
-        let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
         assert rt_save_blob_put(mut c0, 2u32, "mekanism", 42u64, "reactor-ok")
-        std.hot.box_put<RuntimeCore>(ch, move c0)
+        rt_slot_put<RuntimeCore>(ch, move c0)
 
         let _f1: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_SAVE)
 
         // Wipe in-memory bucket and reload via HOOK_WORLD_LOAD.
-        let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+        let c1: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
         assert !save.DirtySaveTracker.any_dirty(c1.dirty_saves)
         c1.save_blobs.buckets[2u64].clear()
-        std.hot.box_put<RuntimeCore>(ch, move c1)
+        rt_slot_put<RuntimeCore>(ch, move c1)
 
         let _f2: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD)
-        let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
-        defer std.hot.box_put<RuntimeCore>(ch, move c2)
+        let c2: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        defer rt_slot_put<RuntimeCore>(ch, move c2)
         let buf: [u8; 32] = [0u8; 32]
         let got: i64 = rt_save_blob_get(c2, 2u32, 42u64, mut buf)
         assert got == 10i64 && bytes_to_str(buf[0u64..10u64]) == "reactor-ok"
@@ -602,11 +602,11 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
     provide { sys.SysC, RtC } {
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_slot_put<HostBridge>(bh, HostBridge.new())
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
         let in_addr: u64 = RtC.mrt_alloc_zero(128u64)
         let out_addr: u64 = RtC.mrt_alloc_zero(256u64)
@@ -692,8 +692,8 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
         ensure_slots()
         let bh: u64 = bridge_handle()
         let uh: u64 = ui_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let prev_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let prev_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
         let nb: HostBridge = HostBridge.new()
         let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
         let pkt_addr: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
@@ -793,18 +793,18 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
             pixels: Vec.filled<u8>(16u64, 0u8),
             uploads: 0u32,
         })
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _db: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let nu: ui.UiContext = ui.UiContext.new()
         ui.begin_frame_logical(mut nu, 640i32, 360i32, 1.0f32, 15.0f32, 15.0f32, false, false, 0.0f32)
-        std.hot.box_put<ui.UiContext>(uh, move nu)
+        rt_slot_put<ui.UiContext>(uh, move nu)
         defer {
-            let _du: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            std.hot.box_put<ui.UiContext>(uh, move prev_u)
+            let _du: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_slot_put<ui.UiContext>(uh, move prev_u)
         }
 
         let slot: u32 = BUILTIN_MOD_COUNT
@@ -1077,11 +1077,11 @@ priv fn lt_assert_one_entity_mirror_warn(dg: u64, bh: u64) needs { sys.SysC, RtC
     let code_len: u64 = wire.get_u16_le(dbuf, 4u64).to_u64()
     assert bytes_to_str(dbuf[8u64..8u64 + code_len]) == "WORLD_ENTITY_MIRROR_UNWIRED"
     assert dual_ring_pop(dg, mut dbuf) == DUAL_RING_EMPTY
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let b: HostBridge = rt_slot_take<HostBridge>(bh)
     let ok: bool = b.pending_logs.len() == 1u64
         && b.pending_logs[0u64].level == DIAG_SEV_WARN
         && b.pending_logs[0u64].msg.contains("WORLD_ENTITY_MIRROR_UNWIRED")
-    std.hot.box_put<HostBridge>(bh, move b)
+    rt_slot_put<HostBridge>(bh, move b)
     assert ok
 }
 
@@ -1094,10 +1094,10 @@ test "vtable_apply_damage_and_entity_query_box_live_mirror_and_offline" {
         defer RtC.mrt_free(dg)
 
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let slot: u32 = BUILTIN_MOD_COUNT
@@ -1133,7 +1133,7 @@ test "vtable_apply_damage_and_entity_query_box_live_mirror_and_offline" {
         )
         let pl: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(player_eid, 1u64, 2u64, "Alex")
         assert world_mirror.upsert_player(mut b1.world_mirror.players, pl)
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
 
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodWorldReadLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
@@ -1159,7 +1159,7 @@ test "vtable_apply_damage_and_entity_query_box_live_mirror_and_offline" {
         assert wire.get_u64_le(cbuf, 16u64) == 99u64
         assert dual_ring_cmd_pop(sc, mut cbuf) is .None
         lt_assert_one_entity_mirror_warn(dg, bh)
-        let b1_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1_chk: HostBridge = rt_slot_take<HostBridge>(bh)
         assert ai.EntityWorld.index_of(b1_chk.sim.entities, sim_eid) is .Some(si)
             && b1_chk.sim.entities.hp[si.to_u64()] == 15.0f32
 
@@ -1170,7 +1170,7 @@ test "vtable_apply_damage_and_entity_query_box_live_mirror_and_offline" {
         b2.ring_routes.is_dual = true
         b2.ring_routes.server_cmd = sc
         b2.diag_ring_addr = dg
-        std.hot.box_put<HostBridge>(bh, move b2)
+        rt_slot_put<HostBridge>(bh, move b2)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodWorldReadLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
                 assert marrow.WorldWrite.apply_damage(ai.ENTITY_NULL, 1u64, 4.0f32, ai.ENTITY_NULL).cancelled
@@ -1182,7 +1182,7 @@ test "vtable_apply_damage_and_entity_query_box_live_mirror_and_offline" {
         }
         assert dual_ring_cmd_pop(sc, mut cbuf) is .None
         lt_assert_one_entity_mirror_warn(dg, bh)
-        let _drop_b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let _drop_b2: HostBridge = rt_slot_take<HostBridge>(bh)
 
         // 3. Live mode with a mirrored non-player entity: no warning, query finds it, damage pushes CMD_APPLY_DAMAGE.
         let mob_eid: u64 = 0x0003_0000_0000_0055u64
@@ -1196,7 +1196,7 @@ test "vtable_apply_damage_and_entity_query_box_live_mirror_and_offline" {
             mob_eid, 0xABCDu64, 0i32, 5.0f64, 64.0f64, 5.0f64, 0.4f64, 1.8f64, 20.0f32,
         )
         assert world_mirror.upsert_entity(mut b3.world_mirror.entities, mob)
-        std.hot.box_put<HostBridge>(bh, move b3)
+        rt_slot_put<HostBridge>(bh, move b3)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodWorldReadLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
                 assert marrow.WorldRead.entity_query_box(0i32, bmin, bmax, mut ebuf) == 1u32
@@ -1212,7 +1212,7 @@ test "vtable_apply_damage_and_entity_query_box_live_mirror_and_offline" {
         assert op3 == wire.CMD_APPLY_DAMAGE && n3 == 24u32 && wire.get_u32_le(cbuf, 0u64) == 0x55u32
         assert dual_ring_cmd_pop(sc, mut cbuf) is .None
         assert dual_ring_pop(dg, mut dbuf) == DUAL_RING_EMPTY
-        let b3_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b3_chk: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b3_chk.pending_logs.len() == 0u64
 
         // 4. Offline mode preserves SimHost player armor mitigation and emits no entity-mirror warning.
@@ -1229,7 +1229,7 @@ test "vtable_apply_damage_and_entity_query_box_live_mirror_and_offline" {
         let off_mob: ai.EntityId = ai.EntityWorld.spawn(
             mut b4.sim.entities, 2u32, 0i32, 4.0f64, 64.0f64, 4.0f64, 0.4f32, 1.0f32, 12.0f32,
         )
-        std.hot.box_put<HostBridge>(bh, move b4)
+        rt_slot_put<HostBridge>(bh, move b4)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodWorldReadLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
                 let ev_op: marrow.DamageEvent = marrow.WorldWrite.apply_damage(off_p_eid, 1u64, 6.0f32, off_mob)
@@ -1246,9 +1246,9 @@ test "vtable_apply_damage_and_entity_query_box_live_mirror_and_offline" {
             }
         }
         assert dual_ring_pop(dg, mut dbuf) == DUAL_RING_EMPTY
-        let b4_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b4_chk: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b4_chk.sim.players[0u64].hp < 20.0f32 && b4_chk.pending_logs.len() == 0u64
-        std.hot.box_put<HostBridge>(bh, move b4_chk)
+        rt_slot_put<HostBridge>(bh, move b4_chk)
     }
 }
 
@@ -1263,13 +1263,13 @@ test "vtable_core_wall_time_constant_while_monotonic_advances" {
         ensure_slots()
         let bh: u64 = bridge_handle()
         let uh: u64 = ui_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let nb: HostBridge = HostBridge.new()
         nb.time_ns = 999_000u64
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
         let slot: u32 = BUILTIN_MOD_COUNT
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
@@ -1365,17 +1365,17 @@ test "mrt_svc_dispatch_cross_mod_portbus_state_handles_cfg_pose_and_mesh_v32" {
     provide { sys.SysC, RtC } {
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let nb: HostBridge = HostBridge.new()
         nb.cam_x = 100.5f64
         nb.cam_y = 70.0f64
         nb.cam_z = -42.25f64
         nb.dim = 1i32
         nb.config.insert("factory.rate", "64")
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _db: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let slot_a: u32 = 8u32
@@ -1537,14 +1537,14 @@ test "mrt_svc_dispatch_cross_mod_portbus_state_handles_cfg_pose_and_mesh_v32" {
                 assert marrow.Gpu.mesh_upload_v32(0x7777u64, v64, i3, 0x0Bu32) == mid
             }
         }
-        let b_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_chk: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_chk.pending_mesh_uploads.len() == 1u64
         assert b_chk.pending_mesh_uploads[0u64].mesh_id == 1u32
         assert b_chk.pending_mesh_uploads[0u64].asset_hash == 0x7777u64
         assert b_chk.pending_mesh_uploads[0u64].flags == 0x0Bu32
         assert b_chk.pending_mesh_uploads[0u64].verts_32b.len() == 64u64
         assert b_chk.pending_mesh_uploads[0u64].indices.len() == 3u64
-        std.hot.box_put<HostBridge>(bh, move b_chk)
+        rt_slot_put<HostBridge>(bh, move b_chk)
 
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.Gpu = marrow.BmodGpuLayer(ctx_a) } {
@@ -1552,18 +1552,18 @@ test "mrt_svc_dispatch_cross_mod_portbus_state_handles_cfg_pose_and_mesh_v32" {
                 assert !marrow.Gpu.mesh_unregister(1u32)
             }
         }
-        let b_after: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_after: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_after.pending_mesh_uploads.len() == 0u64
         assert b_after.pending_mesh_unregisters.len() == 1u64
         assert b_after.pending_mesh_unregisters[0u64] == 1u32
-        std.hot.box_put<HostBridge>(bh, move b_after)
+        rt_slot_put<HostBridge>(bh, move b_after)
 
         // loader_shutdown_all resets remaining slot_b state handle and clears PortBus.
         loader_shutdown_all(mut ldr)
-        let b_end: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_end: HostBridge = rt_slot_take<HostBridge>(bh)
         assert rt_state_handle_get(b_end, slot_b) == 0u64
         assert world_mirror.PortBus.len(b_end.port_bus) == 0u64
-        std.hot.box_put<HostBridge>(bh, move b_end)
+        rt_slot_put<HostBridge>(bh, move b_end)
     }
 }
 
@@ -1644,7 +1644,7 @@ test "storage_transfer_emits_resolved_utf8_item_id_and_warns_when_unresolved" {
         ]
         assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 5i32, 64i32, -3i32, world_mirror.FACE_UP, 1u32, slots)
 
-        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
         provide { RuntimeWorldWrite(bh) } {
             // 1. Insert resolved via HostBridge.item_id_names ("minecraft:cobblestone").
             let r1: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 5i32, 64i32, -3i32, world_mirror.FACE_UP, k_cobble, 16i64, false)
@@ -1695,7 +1695,7 @@ test "storage_transfer_emits_resolved_utf8_item_id_and_warns_when_unresolved" {
         assert bytes_to_str(buf[8u64..8u64 + code_len]) == "RT_STORAGE_ID_UNRESOLVED"
         assert dual_ring_pop(dg, mut buf) == DUAL_RING_EMPTY
 
-        let b_done: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_done: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_done.pending_logs.len() == 1u64
         assert b_done.pending_logs[0u64].level == DIAG_SEV_WARN
         assert b_done.pending_logs[0u64].msg.contains("unresolved resource id")
@@ -1741,14 +1741,14 @@ test "loader_find_free_slot_skips_builtins_and_post_init_mmap_clot" {
 
             // Stage an active dynamic slot and verify registration + mask update.
             let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
-            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
             let dslot: u64 = BUILTIN_MOD_COUNT.to_u64()
             c0.loader.slots[dslot].active = true
             c0.loader.slots[dslot].enabled = true
             c0.loader.slots[dslot].hooks_mask = wire.HOOK_TERRAIN_REBUILD
             c0.loader.slots[dslot].granted_caps = abi_vtable.SVC_BIT_CORE
             c0.loader.active_hooks_mask = loader_active_hooks_mask(c0.loader)
-            std.hot.box_put<RuntimeCore>(ch, move c0)
+            rt_slot_put<RuntimeCore>(ch, move c0)
 
             let clot_bytes: Vec<u8> = lt_build_bin_tables_clot(FOURCC_BMOD, "dummy-bmod-payload", 0u32, "")
             let clot_path: str = path_join(dir, "ext.clot")
@@ -1758,18 +1758,18 @@ test "loader_find_free_slot_skips_builtins_and_post_init_mmap_clot" {
             let cache_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(path_join(dir, BMOD_CACHE_LEAF))?
             assert cache_entries.len() >= 1u64
 
-            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let c1: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
             assert c1.loader.slots[dslot].active
             assert !c1.loader.slots[dslot + 1u64].active && !c1.loader.slots[dslot + 1u64].quarantined
             assert c1.mod_count == BUILTIN_MOD_COUNT + 1u32
             assert c1.agent.mod_count == BUILTIN_MOD_COUNT + 1u32
             assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_TERRAIN_REBUILD) != 0u64
-            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let b1: HostBridge = rt_slot_take<HostBridge>(bh)
             assert b1.mods.len() == (BUILTIN_MOD_COUNT + 1u32).to_u64()
             assert !build_mod_info(b1.mods.view_of(), BUILTIN_MOD_COUNT).is_builtin
             assert build_mod_info(b1.mods.view_of(), BUILTIN_MOD_COUNT).caps_mask == abi_vtable.SVC_BIT_CORE
-            std.hot.box_put<HostBridge>(bh, move b1)
-            std.hot.box_put<RuntimeCore>(ch, move c1)
+            rt_slot_put<HostBridge>(bh, move b1)
+            rt_slot_put<RuntimeCore>(ch, move c1)
         }
     }
 }
@@ -1806,7 +1806,7 @@ test "mrt_svc_dispatch_core_event_context_gui_screen_and_camera_pose" {
     provide { sys.SysC, RtC } {
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let nb: HostBridge = HostBridge.new()
         let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
         let in_addr: u64 = RtC.mrt_alloc_zero(8u64)
@@ -1814,10 +1814,10 @@ test "mrt_svc_dispatch_core_event_context_gui_screen_and_camera_pose" {
         defer RtC.mrt_free(f_addr)
         defer RtC.mrt_free(in_addr)
         defer RtC.mrt_free(out_addr)
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let slot: u32 = BUILTIN_MOD_COUNT + 2u32
@@ -1874,7 +1874,7 @@ test "mrt_svc_dispatch_core_event_context_gui_screen_and_camera_pose" {
         raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32)
         raw_write_f32(f_addr + wire.HF_PARTIAL_TICK, 0.375f32)
 
-        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         b1.frame_addr = f_addr
         b1.current_event.block_hash = 0x7777_8888_9999_AAAAu64
         b1.cam_x = 1.5f64
@@ -1883,7 +1883,7 @@ test "mrt_svc_dispatch_core_event_context_gui_screen_and_camera_pose" {
         b1.cam_yaw = -45.0f32
         b1.cam_pitch = 30.0f32
         b1.dim = -1i32
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
 
         // Verify zero heap allocations across all 4 opcodes with frame fallback active.
         assert lt_zero_alloc_core_queries(slot, out_addr, bh)
@@ -1914,9 +1914,9 @@ test "mrt_svc_dispatch_core_event_context_gui_screen_and_camera_pose" {
         lt_store_i32(f_addr + wire.HF_CLICKED_FACE, 2i32)
         raw_write_u32(f_addr + wire.HF_PARTIAL_TICK, 0x7FC0_0000u32)
         raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
-        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
         b2.active_screen_id = 55u32
-        std.hot.box_put<HostBridge>(bh, move b2)
+        rt_slot_put<HostBridge>(bh, move b2)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodCoreLayer(vctx), marrow.BmodUiLayer(vctx), marrow.BmodGpuLayer(vctx) } {
                 assert marrow.Core.event_context().face == 2u8
@@ -1945,12 +1945,12 @@ test "mrt_svc_dispatch_core_event_context_gui_screen_and_camera_pose" {
             block_hash: 0x99u64
             item_hash: 0x88u64
         }
-        let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
         b3.current_event = explicit_ev
         b3.active_screen_id = 0u32
         b3.screen_open = false
         b3.partial_tick = 0.875f32
-        std.hot.box_put<HostBridge>(bh, move b3)
+        rt_slot_put<HostBridge>(bh, move b3)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodCoreLayer(vctx), marrow.BmodUiLayer(vctx), marrow.BmodGpuLayer(vctx) } {
                 assert marrow.Core.event_context() == explicit_ev
@@ -1961,9 +1961,9 @@ test "mrt_svc_dispatch_core_event_context_gui_screen_and_camera_pose" {
         }
 
         // Explicit screen_open without active_screen_id reports open = true, id = 0.
-        let b4: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b4: HostBridge = rt_slot_take<HostBridge>(bh)
         b4.screen_open = true
-        std.hot.box_put<HostBridge>(bh, move b4)
+        rt_slot_put<HostBridge>(bh, move b4)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodCoreLayer(vctx), marrow.BmodUiLayer(vctx), marrow.BmodGpuLayer(vctx) } {
                 assert marrow.Ui.gui_screen_open()
@@ -1977,7 +1977,7 @@ test "mrt_svc_dispatch_binds_active_mod_and_routes_six_ops_live_and_offline" {
     provide { sys.SysC, RtC } {
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let sc: u64 = lt_alloc_ring(4096u64)
         let cc: u64 = lt_alloc_ring(4096u64)
         let dg: u64 = lt_alloc_ring(4096u64)
@@ -2038,10 +2038,10 @@ test "mrt_svc_dispatch_binds_active_mod_and_routes_six_ops_live_and_offline" {
         let pl: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(player_eid, 1u64, 2u64, "Alex")
         assert world_mirror.upsert_player(mut nb.world_mirror.players, pl)
 
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         RtC.mrt_slot_caps_set(probe_slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
@@ -2110,7 +2110,7 @@ test "mrt_svc_dispatch_binds_active_mod_and_routes_six_ops_live_and_offline" {
         }
 
         // Verify post-call restore, log attribution, DirtySaveTracker, WorldMirror, and b.inv.
-        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b1.active_mod_slot == NO_ACTIVE_MOD_SLOT
         assert b1.active_mod_id == "runtime"
         assert b1.pending_logs.len() == 3u64
@@ -2128,7 +2128,7 @@ test "mrt_svc_dispatch_binds_active_mod_and_routes_six_ops_live_and_offline" {
         assert wm_slot.item_hash == 0xDEAD_BEEF_0000_002Au64 && wm_slot.count == 18i32 && wm_slot.meta_id == 9u32
         let .Some(wm_car) = world_mirror.get_player_carried(b1.world_mirror.players, player_eid) else { assert false; return }
         assert wm_car.item_hash == 0xFEED_FACE_0000_0099u64 && wm_car.count == 7i32 && wm_car.meta_id == 13u32
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
 
         // Verify v2 DualSpscRing command packets (server_cmd: 28 B + 24 B; client_cmd: 12 B).
         let buf: [u8; 64] = [0u8; 64]
@@ -2148,21 +2148,21 @@ test "mrt_svc_dispatch_binds_active_mod_and_routes_six_ops_live_and_offline" {
         assert wire.get_i32_le(buf, 0u64) == 5i32 && wire.get_i32_le(buf, 4u64) == 2i32 && wire.get_i32_le(buf, 8u64) == -3i32
 
         // Offline mode preserves b.sim fallback for loaded_chunks and save_dirty.
-        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
         b2.world_borrowed = false
         b2.is_headless_sim = true
         b2.frame_addr = 0u64
         b2.ring_routes.is_dual = false
-        std.hot.box_put<HostBridge>(bh, move b2)
+        rt_slot_put<HostBridge>(bh, move b2)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodWorldReadLayer(ctx_mek), marrow.BmodSaveLayer(ctx_mek) } {
                 assert marrow.WorldRead.is_loaded(0i32, 9i32, 9i32)
                 marrow.Save.mark_dirty()
             }
         }
-        let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b3.sim.save_dirty
-        std.hot.box_put<HostBridge>(bh, move b3)
+        rt_slot_put<HostBridge>(bh, move b3)
     }
 }
 
@@ -2257,7 +2257,7 @@ test "mrt_svc_dispatch_read_clot_section_port_sync_state_and_close_screen" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let cc: u64 = lt_alloc_ring(4096u64)
         let dg: u64 = lt_alloc_ring(4096u64)
         defer RtC.mrt_free(cc)
@@ -2266,10 +2266,10 @@ test "mrt_svc_dispatch_read_clot_section_port_sync_state_and_close_screen" {
         nb.ring_routes.is_dual = true
         nb.ring_routes.client_cmd = cc
         nb.diag_ring_addr = dg
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let slot_a: u32 = BUILTIN_MOD_COUNT
@@ -2360,11 +2360,11 @@ test "mrt_svc_dispatch_read_clot_section_port_sync_state_and_close_screen" {
         assert sys.SysC.msys_mmap_open_ex(ms_misc, p_misc, mut g_misc) == raw_misc.len().to_i64()
 
         // MTAG-only mounted in slot 10 returns -1 (miss) for section 10.
-        let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
         b0.clot_addrs[ms_tag.to_u64()] = sys.SysC.msys_mmap_addr(ms_tag)
         b0.clot_lens[ms_tag.to_u64()] = raw_mtag.len()
         b0.clot_gens[ms_tag.to_u64()] = g_tag
-        std.hot.box_put<HostBridge>(bh, move b0)
+        rt_slot_put<HostBridge>(bh, move b0)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodDataLayer(ctx_a) } {
                 let probe: [u8; 0] = []
@@ -2375,7 +2375,7 @@ test "mrt_svc_dispatch_read_clot_section_port_sync_state_and_close_screen" {
         }
 
         // Mount MCNT in a later slot (11) after MTAG (10), plus MRC2/MMDL/MLOC2 in slot 12.
-        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         b1.clot_addrs[ms_cnt.to_u64()] = sys.SysC.msys_mmap_addr(ms_cnt)
         b1.clot_lens[ms_cnt.to_u64()] = raw_mcnt.len()
         b1.clot_gens[ms_cnt.to_u64()] = g_cnt
@@ -2385,7 +2385,7 @@ test "mrt_svc_dispatch_read_clot_section_port_sync_state_and_close_screen" {
         // Seed sim fallback to verify stale slot fails closed instead of falling back.
         let fb_vec: Vec<u8> = [9u8, 8u8, 7u8]
         b1.sim.clot_sections.insert(10u8, move fb_vec)
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodDataLayer(ctx_a) } {
                 let probe: [u8; 0] = []
@@ -2473,13 +2473,13 @@ test "mrt_svc_dispatch_read_clot_section_port_sync_state_and_close_screen" {
         }
 
         // (c) close_screen: clears screen_open/active_screen_id/sim gui fields, flips cursor flags, emits CMD_OPEN_SCREEN flags = 0.
-        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
         b2.screen_open = true
         b2.active_screen_id = 42u32
         b2.sim.gui_screen_open = true
         b2.sim.gui_screen_id = 42u32
         b2.out_flags = wire.OUT_UNGRAB_CURSOR
-        std.hot.box_put<HostBridge>(bh, move b2)
+        rt_slot_put<HostBridge>(bh, move b2)
         // TOO_SMALL must not clear screen state or push a command.
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot_a, marrow.OP_WW_CLOSE_SCREEN, [0u8, 0u8, 0u8, 0u8], mut empty_out) == abi_vtable.SVC_ERR_TOO_SMALL
         provide { LiveMrtInvoker(seen) } {
@@ -2489,12 +2489,12 @@ test "mrt_svc_dispatch_read_clot_section_port_sync_state_and_close_screen" {
                 assert !marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == 0u32
             }
         }
-        let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
         assert !b3.screen_open && b3.active_screen_id == 0u32
         assert !b3.sim.gui_screen_open && b3.sim.gui_screen_id == 0u32
         assert (b3.out_flags & wire.OUT_UNGRAB_CURSOR) == 0u32
         assert (b3.out_flags & wire.OUT_GRAB_CURSOR) != 0u32
-        std.hot.box_put<HostBridge>(bh, move b3)
+        rt_slot_put<HostBridge>(bh, move b3)
         let cbuf: [u8; 32] = [0xFFu8; 32]
         let .Some((cop, cflags, clen)) = dual_ring_cmd_pop(cc, mut cbuf) else { assert false; return }
         assert cop == wire.CMD_OPEN_SCREEN && cflags == 0u16 && clen == 16u64
@@ -2509,12 +2509,12 @@ test "mrt_svc_dispatch_read_clot_section_port_sync_state_and_close_screen" {
         let big_sec: Vec<u8> = Vec.filled<u8>(big_len, 0x5Au8)
         big_sec[0u64] = 0x11u8
         big_sec[big_len - 1u64] = 0x99u8
-        let b4: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b4: HostBridge = rt_slot_take<HostBridge>(bh)
         b4.clot_addrs = [0u64; 256]
         b4.clot_lens = [0u64; 256]
         b4.clot_gens = [0u64; 256]
         b4.sim.clot_sections.insert(11u8, move big_sec)
-        std.hot.box_put<HostBridge>(bh, move b4)
+        rt_slot_put<HostBridge>(bh, move b4)
         let big_probe: [u8; 0] = []
         let big_out: Vec<u8> = Vec.filled<u8>(big_len, 0u8)
         provide { LiveMrtInvoker(seen) } {
@@ -2681,9 +2681,9 @@ priv layer MockFusedDyn(
 
                 let uh: u64 = ui_handle()
                 let nodes_before: u64 = if uh != 0u64 {
-                    let ctx0: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+                    let ctx0: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
                     let n: u64 = ctx0.nodes.len()
-                    std.hot.box_put<ui.UiContext>(uh, move ctx0)
+                    rt_slot_put<ui.UiContext>(uh, move ctx0)
                     n
                 } else {
                     0u64
@@ -2732,12 +2732,12 @@ priv layer MockFusedDyn(
                 let owner_seen: str = ""
                 let restored: bool = false
                 if uh != 0u64 {
-                    let ctx1: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+                    let ctx1: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
                     if ctx1.nodes.len() > nodes_before {
                         owner_seen = ctx1.nodes[nodes_before].owner_mod.clone()
                     }
                     restored = ctx1.owner_mod == "fused_pack"
-                    std.hot.box_put<ui.UiContext>(uh, move ctx1)
+                    rt_slot_put<ui.UiContext>(uh, move ctx1)
                 }
 
                 std.sync.Shared.with_mutex<MockFusedState, ()>(st, |mut s: MockFusedState| {
@@ -2777,22 +2777,22 @@ test "fused_sibling_slots_caps_narrowing_overflow_and_init_ordering" {
 
         let bh: u64 = bridge_handle()
         let uh: u64 = ui_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let nb: HostBridge = HostBridge.new()
         nb.world_borrowed = true
         nb.is_headless_sim = false
         nb.active_mod_id = "fused_pack"
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
             rt_gl_aux_reset_offline()
         }
 
-        let ctx_init: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let ctx_init: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
         ui.begin_frame_logical(mut ctx_init, 320i32, 240i32, 1.0f32, 10.0f32, 10.0f32, false, false, 0.0f32)
         ui.set_owner_mod(mut ctx_init, "fused_pack")
-        std.hot.box_put<ui.UiContext>(uh, move ctx_init)
+        rt_slot_put<ui.UiContext>(uh, move ctx_init)
 
         // 1. Decode 3-mod .clot SECT_MOD_TABLE and verify CAP_* -> SVC_BIT_* narrowing + parent intersection.
         let spec3: [FusedSiblingEntry; 3] = [
@@ -2808,7 +2808,7 @@ test "fused_sibling_slots_caps_narrowing_overflow_and_init_ordering" {
 
         let ldr: BmodLoader = BmodLoader.new()
         let parent_no_save: u64 = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_SAVE)
-        let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
         let act_n: u32 = activate_fused_sibling_slots(mut ldr, mut b0, 10u32, parsed.view_of(), parent_no_save)
         assert act_n == 3u32
         assert ldr.sibling_count[10u64] == 3u16
@@ -2830,7 +2830,7 @@ test "fused_sibling_slots_caps_narrowing_overflow_and_init_ordering" {
         assert RtC.mrt_slot_flags_get(253u32) == BMOD_SLOT_FLAG_QUARANTINED && RtC.mrt_slot_flags_get(255u32) == BMOD_SLOT_FLAG_QUARANTINED
         assert deactivate_fused_sibling_slots(mut ldr, mut b0, 255u32) == 3u32
         assert RtC.mrt_slot_flags_get(253u32) == 0u32 && RtC.mrt_slot_flags_get(255u32) == 0u32
-        std.hot.box_put<HostBridge>(bh, move b0)
+        rt_slot_put<HostBridge>(bh, move b0)
 
         assert RtC.mrt_slot_flags_get(10u32) == BMOD_SLOT_FLAG_ACTIVE
         assert RtC.mrt_slot_flags_get(11u32) == BMOD_SLOT_FLAG_ACTIVE
@@ -2852,9 +2852,9 @@ test "fused_sibling_slots_caps_narrowing_overflow_and_init_ordering" {
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, 12u32, marrow.OP_UI_CAPTURE_MOUSE, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
 
         // Clear slots 10..12 before testing BMOD_OP_INIT ordering.
-        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         assert deactivate_fused_sibling_slots(mut ldr, mut b1, 10u32) == 3u32
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
 
         // 2. Solo load (empty siblings): slot + 1 is NOT active during BMOD_OP_INIT.
         let union_caps: u64 = manifest.caps_to_svc_mask(manifest.CAP_HUD | manifest.CAP_WORLD_WRITE | manifest.CAP_INPUT)
@@ -2948,19 +2948,19 @@ test "fused_sibling_slots_caps_narrowing_overflow_and_init_ordering" {
         assert loader_find_free_slot(ldr) == .Some(base1 + 3u32)
 
         // Logs emitted inside BMOD_OP_INIT carry each child's real mod_id.
-        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b2.pending_logs.len() == 3u64
         assert b2.pending_logs[0u64].mod_id == "alpha" && b2.pending_logs[0u64].msg == "hi-alpha"
         assert b2.pending_logs[1u64].mod_id == "beta" && b2.pending_logs[1u64].msg == "hi-beta"
         assert b2.pending_logs[2u64].mod_id == "gamma" && b2.pending_logs[2u64].msg == "hi-gamma"
         assert b2.active_mod_id == "fused_pack"
         assert b2.active_mod_slot == NO_ACTIVE_MOD_SLOT
-        std.hot.box_put<HostBridge>(bh, move b2)
+        rt_slot_put<HostBridge>(bh, move b2)
 
         // 4. BMOD_OP_INIT failure quarantines all 3 sibling slots and evicts their PortBus ports.
-        let b_clr: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_clr: HostBridge = rt_slot_take<HostBridge>(bh)
         assert rtw_port_register_for(mut b_clr, 40u16, 0i32, 99i32, 64i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 16i64)
-        std.hot.box_put<HostBridge>(bh, move b_clr)
+        rt_slot_put<HostBridge>(bh, move b_clr)
         assert unload_bmod_slot(mut ldr, base1)
 
         std.sync.Shared.with_mutex<MockFusedState, ()>(mst, |mut s: MockFusedState| {
@@ -2987,11 +2987,11 @@ test "fused_sibling_slots_caps_narrowing_overflow_and_init_ordering" {
         assert RtC.mrt_slot_flags_get(32u32) == BMOD_SLOT_FLAG_QUARANTINED && RtC.mrt_slot_caps_get(32u32) == 0u64
         let retired_len: u64 = std.sync.Shared.with_mutex<MockFusedState, u64>(mst, |mut s: MockFusedState| -> u64 { s.retired_slots.len() })
         assert retired_len == 1u64
-        let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
         assert rt_state_handle_get(b3, 30u32) == 0u64 && rt_state_handle_get(b3, 31u32) == 0u64 && rt_state_handle_get(b3, 32u32) == 0u64
         assert rt_slot_mod_id_get(b3, 30u32) == "" && rt_slot_mod_id_get(b3, 31u32) == "" && rt_slot_mod_id_get(b3, 32u32) == ""
         assert world_mirror.PortBus.len(b3.port_bus) == 1u64
-        std.hot.box_put<HostBridge>(bh, move b3)
+        rt_slot_put<HostBridge>(bh, move b3)
         // Clearing quarantine on inactive root releases sibling reservation cleanly.
         clear_slot_quarantine(mut ldr, 31u32)
         assert ldr.quarantined_count == 0u32 && ldr.sibling_count[30u64] == 0u16 && ldr.parent_slot[31u64] == 0u16
@@ -3011,18 +3011,18 @@ test "fused_sibling_slots_caps_narrowing_overflow_and_init_ordering" {
             ldr.slots[fill_i].active = true
             fill_i += 1u64
         }
-        let b_p: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_p: HostBridge = rt_slot_take<HostBridge>(bh)
         assert activate_fused_sibling_slots(mut ldr, mut b_p, 8u32, init_spec, union_caps) == 3u32
-        std.hot.box_put<HostBridge>(bh, move b_p)
+        rt_slot_put<HostBridge>(bh, move b_p)
         provide { MockFusedDyn(mst) } {
             assert load_bmod_file_into_with_dyn(mut ldr, 9u32, "collide.bmod.dll", 0u64, abi_vtable.SVC_ALL_MASK, abi_vtable.SVC_ALL_MASK, wire.MC_26_1_2, spec2) == LOADER_ERR_INVALID
-            let b_find: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let b_find: HostBridge = rt_slot_take<HostBridge>(bh)
             let .Some(next2) = loader_find_free_slot_run(ldr, b_find, 2u32) else {
-                std.hot.box_put<HostBridge>(bh, move b_find)
+                rt_slot_put<HostBridge>(bh, move b_find)
                 assert false
                 return
             }
-            std.hot.box_put<HostBridge>(bh, move b_find)
+            rt_slot_put<HostBridge>(bh, move b_find)
             assert next2 == 11u32
             assert load_bmod_file_into_with_dyn(mut ldr, next2, "pack2.bmod.dll", 0u64, abi_vtable.SVC_ALL_MASK, abi_vtable.SVC_ALL_MASK, wire.MC_26_1_2, spec2) == 11i32
         }
@@ -3158,8 +3158,8 @@ priv fn mock_call_denied(slot: u32) -> Vec<PendingLog> needs { sys.SysC, RtC } {
     let none: [u8; 0] = []
     assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_VIEWPORT, none, mut reply) == abi_vtable.SVC_ERR_DENIED
     let bh: u64 = bridge_handle()
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
+    let b: HostBridge = rt_slot_take<HostBridge>(bh)
+    defer rt_slot_put<HostBridge>(bh, move b)
     queue_denial_logs(mut b)
     std.mem.take<Vec<PendingLog>>(mut b.pending_logs)
 }
@@ -3172,11 +3172,11 @@ test "reload_swaps_module_with_its_services_or_leaves_the_running_one_alone" {
         RtC.mrt_slot_caps_reset_all()
         defer RtC.mrt_slot_caps_reset_all()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_slot_put<HostBridge>(bh, HostBridge.new())
         defer {
-            let _mine: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _mine: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
         let h: u64 = std.hot.box_new<MockReloadState>(MockReloadState {
             loaded: Vec.filled<str>(256u64, ""),
@@ -3201,10 +3201,10 @@ test "reload_swaps_module_with_its_services_or_leaves_the_running_one_alone" {
             let why: [str; 7] = ["file missing", "ABI version mismatch", "SDK schema hash mismatch", "save", "coords + quiet, and this module was built from other mods. If they are the same mods, an older marrow fused the pack", "boom", "saved state"]
             let i: u64 = 0u64
             while i < 7u64 {
-                let other: HostBridge = std.hot.box_take<HostBridge>(bh)
+                let other: HostBridge = rt_slot_take<HostBridge>(bh)
                 other.denied_svcs[40u64] = 1u64 << abi_vtable.SVC_SAVE
                 other.has_unlogged_denials = true
-                std.hot.box_put<HostBridge>(bh, move other)
+                rt_slot_put<HostBridge>(bh, move other)
                 match reload_slot_with_dyn(mut core, slot, bad[i]) {
                     .Ok { .. } => assert false,
                     .Err { error } => assert error.msg.starts_with("the previous module keeps running: ") && error.msg.contains(why[i]),
@@ -3270,9 +3270,9 @@ test "reload_swaps_module_with_its_services_or_leaves_the_running_one_alone" {
             assert reload_slot_with_dyn(mut core, slot, "fresh.so") is .Ok
             assert mock_reload_events(h) == "init fresh.so vtable=ok handle=0 ${grants}; restore fresh.so from fresh.so"
             assert core.loader.slots[idx].active && core.loader.slots[idx].enabled && core.loader.quarantined_count == 0u32
-            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let b: HostBridge = rt_slot_take<HostBridge>(bh)
             assert rt_slot_mod_id_get(b, slot) == "coords" && rt_slot_mod_id_get(b, slot + 1u32) == "quiet"
-            std.hot.box_put<HostBridge>(bh, move b)
+            rt_slot_put<HostBridge>(bh, move b)
 
             // A pack that never started is quarantined with its grants, and a fixed build starts it.
             loader_shutdown_all(mut core.loader)
@@ -3391,11 +3391,11 @@ priv fn mock_owner_set_up(path: str) -> str needs { sys.SysC, RtC } {
     assert svc_dispatch_admin(bh, marrow.OP_ADMIN_BROADCAST, hello) == abi_vtable.SVC_ERR_OK
     svc_stage_ui_focus(bh, path.len(), true)
     let uh: u64 = ui_handle()
-    let screen: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    let screen: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
     ui.sprite_mark_missing(mut screen, path.len())
-    std.hot.box_put<ui.UiContext>(uh, move screen)
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
+    rt_slot_put<ui.UiContext>(uh, move screen)
+    let b: HostBridge = rt_slot_take<HostBridge>(bh)
+    defer rt_slot_put<HostBridge>(bh, move b)
     let verts: Vec<u8> = Vec.filled<u8>(96u64, 0u8)
     let tris: Vec<u32> = [0u32, 1u32, 2u32]
     assert rt_mesh_upload_v32(mut b, 77u64, move verts, move tris, 0u32) != 0u32
@@ -3419,8 +3419,8 @@ priv fn mock_owner_take_down(path: str) needs { sys.SysC, RtC } {
         RtHost.set_cfg("owner.build", "stopped")
     }
     svc_stage_ui_focus(bh, 0u64, true)
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
+    let b: HostBridge = rt_slot_take<HostBridge>(bh)
+    defer rt_slot_put<HostBridge>(bh, move b)
     assert rt_mesh_unregister(mut b, b.sim.mesh_hashes.len().to_u32())
     assert svc_ww_chunk_force(mut b, 0i32, 3i32, 3i32, false)
 }
@@ -3442,8 +3442,8 @@ priv fn mock_owner_port(b: HostBridge, x: i32) -> str {
 // Everything a player, the game or another mod can notice of the pack.
 priv fn mock_owner_view(core: RuntimeCore) -> str needs { sys.SysC, RtC } {
     let bh: u64 = bridge_handle()
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
+    let b: HostBridge = rt_slot_take<HostBridge>(bh)
+    defer rt_slot_put<HostBridge>(bh, move b)
     let meshes: u64 = 0u64
     let i: u64 = 0u64
     while i < b.sim.mesh_hashes.len() {
@@ -3469,13 +3469,13 @@ priv fn mock_owner_view(core: RuntimeCore) -> str needs { sys.SysC, RtC } {
     }
     out.push(" meshes=${meshes}, ${b.pending_mesh_uploads.len()} staged screen=${b.active_screen_id} focus=${b.pending_ui_focus_id}")
     out.push(" cfg=${cfg} block=${block} saved=${saved} sprites=")
-    let screen: ui.UiContext = std.hot.box_take<ui.UiContext>(ui_handle())
+    let screen: ui.UiContext = rt_slot_take<ui.UiContext>(ui_handle())
     for key in 1u64..12u64 {
         if ui.sprite_is_missing(screen, key) {
             out.push("${key},")
         }
     }
-    std.hot.box_put<ui.UiContext>(ui_handle(), move screen)
+    rt_slot_put<ui.UiContext>(ui_handle(), move screen)
     out.push(" damage=${loader_mem_f32(b.frame_addr + wire.HF_COMBAT_LOOT_OUT_AMT)}")
     out.push(" rings=${dual_ring_head(b.ring_routes.server_cmd)}, ${raw_read_u64(b.cmd_ring_addr + wire.RING_WRITE_OFF)}")
     out.push(" packets=${raw_read_u64(b.packet_arena_addr + wire.PACKET_C2S_OFF + wire.RING_WRITE_OFF)}")
@@ -3500,13 +3500,13 @@ test "a_refused_reload_changes_nothing_and_a_good_one_leaves_what_the_new_build_
         RtC.mrt_slot_caps_reset_all()
         defer RtC.mrt_slot_caps_reset_all()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let uh: u64 = ui_handle()
-        let prev_ui: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-        std.hot.box_put<ui.UiContext>(uh, ui.UiContext.new())
+        let prev_ui: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        rt_slot_put<ui.UiContext>(uh, ui.UiContext.new())
         defer {
-            let _mine: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            std.hot.box_put<ui.UiContext>(uh, move prev_ui)
+            let _mine: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_slot_put<ui.UiContext>(uh, move prev_ui)
         }
         let ring: u64 = lt_alloc_ring(8192u64)
         defer RtC.mrt_free(ring)
@@ -3526,10 +3526,10 @@ test "a_refused_reload_changes_nothing_and_a_good_one_leaves_what_the_new_build_
         live.frame_addr = live.packet_arena_addr + wire.PACKET_ARENA_BYTES
         live.gl_ready = true
         rt_borrow_live_world(mut core, mut live)
-        std.hot.box_put<HostBridge>(bh, move live)
+        rt_slot_put<HostBridge>(bh, move live)
         defer {
-            let _mine: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _mine: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
         let h: u64 = std.hot.box_new<MockReloadState>(MockReloadState {
             loaded: Vec.filled<str>(256u64, ""),
@@ -3543,13 +3543,13 @@ test "a_refused_reload_changes_nothing_and_a_good_one_leaves_what_the_new_build_
         provide { MockOwnerDyn(h) } {
             assert load_bmod_file_into_with_dyn(mut core.loader, 8u32, "v1.so", 0u64, all, all, wire.MC_26_1_2, pack) == 8i32
             assert mock_reload_events(h) == "v1.so found nothing, gl=true"
-            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let b: HostBridge = rt_slot_take<HostBridge>(bh)
             rt_return_live_world(mut core, mut b)
             for x in 1i32..4i32 {
                 assert mock_owner_fill(mut b, x)
             }
             b.pending_mesh_uploads.clear()
-            std.hot.box_put<HostBridge>(bh, move b)
+            rt_slot_put<HostBridge>(bh, move b)
             let before: str = mock_owner_view(core)
             assert before.starts_with(
                 "ports=640/640/640/0/ meshes=1, 0 staged screen=5 focus=5 cfg=v1.so block=5 saved=v1.so sprites=5, damage=5",
@@ -3575,9 +3575,9 @@ test "a_refused_reload_changes_nothing_and_a_good_one_leaves_what_the_new_build_
                     "ports=${ports} meshes=1, 1 staged screen=9 focus=9 cfg=${next} block=9 saved=${next} sprites=5,9, damage=9",
                 )
                 assert mock_count_logs(core, "${next} is here") == 1u64
-                let r: HostBridge = std.hot.box_take<HostBridge>(bh)
+                let r: HostBridge = rt_slot_take<HostBridge>(bh)
                 assert mock_owner_fill(mut r, 3i32) == (round == 1i32)
-                std.hot.box_put<HostBridge>(bh, move r)
+                rt_slot_put<HostBridge>(bh, move r)
                 last = next
             }
         }
@@ -3593,12 +3593,12 @@ test "loader_find_free_slot_run_teardown_quarantine_and_simhost_port_unregister"
         defer RtC.mrt_slot_caps_reset_all()
 
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let nb: HostBridge = HostBridge.new()
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
             rt_gl_aux_reset_offline()
         }
 
@@ -3613,16 +3613,16 @@ test "loader_find_free_slot_run_teardown_quarantine_and_simhost_port_unregister"
         ldr.slots[10u64].quarantined = true
         ldr.quarantined_count = 1u32
         let ah: u64 = rt_gl_aux_ensure_slot()
-        let aux0: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+        let aux0: RtGlAux = rt_slot_take<RtGlAux>(ah)
         aux0.clot_meta_owner[12u64] = 255u16
-        std.hot.box_put<RtGlAux>(ah, move aux0)
+        rt_slot_put<RtGlAux>(ah, move aux0)
 
         let sib3: [FusedSiblingEntry; 3] = [
             FusedSiblingEntry { id: "alpha", caps_mask: manifest.CAP_HUD, hooks_mask: 0u64 },
             FusedSiblingEntry { id: "beta", caps_mask: manifest.CAP_WORLD_WRITE, hooks_mask: 0u64 },
             FusedSiblingEntry { id: "gamma", caps_mask: manifest.CAP_INPUT, hooks_mask: 0u64 },
         ]
-        let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
         assert activate_fused_sibling_slots(mut ldr, mut b0, 14u32, sib3, abi_vtable.SVC_ALL_MASK) == 3u32
         rt_slot_mod_id_set(mut b0, 18u32, "manual")
         assert loader_find_free_slot_run(ldr, b0, 0u32).is_none()
@@ -3648,7 +3648,7 @@ test "loader_find_free_slot_run_teardown_quarantine_and_simhost_port_unregister"
         rt_state_handle_set(mut b0, 16u32, 160u64)
         rt_state_handle_set(mut b0, 25u32, 250u64)
         assert rtw_port_unregister_all_for_slot(mut b0, 999u32) == 0u64
-        std.hot.box_put<HostBridge>(bh, move b0)
+        rt_slot_put<HostBridge>(bh, move b0)
 
         // Quarantine via sibling slot 15 isolates all of 14..16, keeps them reserved, and leaves slot 25 intact.
         quarantine_slot(mut ldr, 15u32, "trap in beta")
@@ -3657,27 +3657,27 @@ test "loader_find_free_slot_run_teardown_quarantine_and_simhost_port_unregister"
         assert RtC.mrt_slot_flags_get(15u32) == BMOD_SLOT_FLAG_QUARANTINED && RtC.mrt_slot_caps_get(15u32) == 0u64
         assert RtC.mrt_slot_flags_get(16u32) == BMOD_SLOT_FLAG_QUARANTINED && RtC.mrt_slot_caps_get(16u32) == 0u64
         assert ldr.parent_slot[15u64] != 0u16 && ldr.parent_slot[16u64] != 0u16
-        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         assert world_mirror.PortBus.len(b1.port_bus) == 1u64
         assert rt_state_handle_get(b1, 14u32) == 0u64 && rt_state_handle_get(b1, 15u32) == 0u64 && rt_state_handle_get(b1, 16u32) == 0u64
         assert rt_state_handle_get(b1, 25u32) == 250u64
         assert loader_find_free_slot_run(ldr, b1, 3u32) == .Some(19u32)
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
 
         // Simulate clot_meta_owner on tail slots 15..16, then unload via sibling slot 16.
-        let aux1: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+        let aux1: RtGlAux = rt_slot_take<RtGlAux>(ah)
         aux1.clot_meta_owner[15u64] = 0u16
         aux1.clot_meta_owner[16u64] = 0u16
-        std.hot.box_put<RtGlAux>(ah, move aux1)
+        rt_slot_put<RtGlAux>(ah, move aux1)
         assert unload_bmod_slot(mut ldr, 16u32)
         assert !unload_bmod_slot(mut ldr, 256u32)
         assert ldr.quarantined_count == 1u32
         assert ldr.sibling_count[14u64] == 0u16 && ldr.parent_slot[15u64] == 0u16 && ldr.parent_slot[16u64] == 0u16
         assert RtC.mrt_slot_flags_get(14u32) == 0u32 && RtC.mrt_slot_flags_get(15u32) == 0u32 && RtC.mrt_slot_flags_get(16u32) == 0u32
-        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
         assert loader_find_free_slot_run(ldr, b2, 3u32) == .Some(13u32)
         assert world_mirror.PortBus.len(b2.port_bus) == 1u64
-        std.hot.box_put<HostBridge>(bh, move b2)
+        rt_slot_put<HostBridge>(bh, move b2)
 
         // SimHost cross-mod port_unregister rejection (parity with runtime rtw_port_unregister_for).
         let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = std.sync.Shared.new_mutex<marrow.SimState>(marrow.SimState.new())
@@ -3759,10 +3759,10 @@ test "drop_item_returns_null_without_recording_when_cmd_ring_full" {
     provide { sys.SysC, RtC } {
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         // 64 B holds exactly one CMD_DROP_ITEMS record (4 B prefix + 8 B header + 32 B payload = 44 B).
@@ -3777,7 +3777,7 @@ test "drop_item_returns_null_without_recording_when_cmd_ring_full" {
         nb.ring_routes.server_cmd = sc
         nb.diag_ring_addr = dg
         let start_next_id: u32 = nb.next_pending_entity_id
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
 
         let slot: u32 = BUILTIN_MOD_COUNT
         let caps: u64 = abi_vtable.SVC_BIT_WORLD_WRITE
@@ -3823,10 +3823,10 @@ test "drop_item_returns_null_without_recording_when_cmd_ring_full" {
         assert wire.get_u64_le(raw_out, 0u64) == 0u64
         assert dual_ring_dropped(sc) == 2u64
 
-        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b1.next_pending_entity_id == start_next_id + 1u32
         assert b1.sim.dropped_items.len() == 0u64
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
 
         // Draining the single queued command lets a retry succeed.
         let popped: [u8; 64] = [0u8; 64]
@@ -3845,32 +3845,32 @@ test "drop_item_returns_null_without_recording_when_cmd_ring_full" {
         b2.is_headless_sim = true
         b2.ring_routes.is_dual = true
         b2.ring_routes.server_cmd = sc_tiny
-        let _old1: HostBridge = std.hot.box_take<HostBridge>(bh)
-        std.hot.box_put<HostBridge>(bh, move b2)
+        let _old1: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_slot_put<HostBridge>(bh, move b2)
         provide { RuntimeWorld(bh) } {
             let sim_fail: ai.EntityId = RtWorld.item_drop(0i32, pos, stack)
             assert ai.EntityId.is_null(sim_fail)
         }
-        let b2_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b2_chk: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b2_chk.sim.dropped_items.len() == 0u64
         // Dual mode with unbound server_cmd (0) also returns ENTITY_NULL.
         b2_chk.ring_routes.server_cmd = 0u64
-        std.hot.box_put<HostBridge>(bh, move b2_chk)
+        rt_slot_put<HostBridge>(bh, move b2_chk)
         provide { RuntimeWorld(bh) } {
             let unbound_fail: ai.EntityId = RtWorld.item_drop(0i32, pos, stack)
             assert ai.EntityId.is_null(unbound_fail)
         }
         // Offline sim (no ring attached) continues to record the drop normally.
         let b3: HostBridge = HostBridge.new()
-        let _old2: HostBridge = std.hot.box_take<HostBridge>(bh)
-        std.hot.box_put<HostBridge>(bh, move b3)
+        let _old2: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_slot_put<HostBridge>(bh, move b3)
         provide { RuntimeWorld(bh) } {
             let off_ok: ai.EntityId = RtWorld.item_drop(0i32, pos, stack)
             assert !ai.EntityId.is_null(off_ok)
         }
-        let b3_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b3_chk: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b3_chk.sim.dropped_items.len() == 1u64
-        std.hot.box_put<HostBridge>(bh, move b3_chk)
+        rt_slot_put<HostBridge>(bh, move b3_chk)
     }
 }
 
@@ -3878,10 +3878,10 @@ test "read_clot_section_over_32mib_returns_copy_zero_without_truncating" {
     provide { sys.SysC, RtC } {
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let max_payload: u64 = marrow.BMOD_MAX_CLOT_SECTION_RESP_BYTES - 12u64
@@ -3897,7 +3897,7 @@ test "read_clot_section_over_32mib_returns_copy_zero_without_truncating" {
         let direct_small: [u8; 32] = [0x55u8; 32]
         assert rtw_read_clot_section(nb, 11u8, mut direct_small) == over_len.to_i64()
         assert direct_small[0u64] == 0x55u8 && direct_small[31u64] == 0x55u8
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
 
         let slot: u32 = BUILTIN_MOD_COUNT
         let caps: u64 = abi_vtable.SVC_BIT_DATA
@@ -4065,15 +4065,15 @@ test "svc_slot_ex_ghost_double_click_and_nbt_hash_key_distinct" {
         assert RtC.mrt_slot_get(8u32) == 0u64
 
         let uh: u64 = ui_handle()
-        let prev_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let prev_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
         defer {
-            let _drop_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            std.hot.box_put<ui.UiContext>(uh, move prev_u)
+            let _drop_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_slot_put<ui.UiContext>(uh, move prev_u)
         }
         let nu: ui.UiContext = ui.UiContext.new()
         ui.begin_frame_logical(mut nu, 320i32, 200i32, 1.0f32, 19.0f32, 19.0f32, true, true, 0.0f32)
         ui.set_frame_time_ms(mut nu, 1000u64)
-        std.hot.box_put<ui.UiContext>(uh, move nu)
+        rt_slot_put<ui.UiContext>(uh, move nu)
 
         let slot: u32 = BUILTIN_MOD_COUNT
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
@@ -4085,26 +4085,26 @@ test "svc_slot_ex_ghost_double_click_and_nbt_hash_key_distinct" {
         assert out[0u64] == 1u8 && marrow.decode_slot_action(out) == .Some(marrow.SlotAction.PickupAll)
 
         // Second click 150 ms later (within 250 ms window) emits PickupAllMatching (tag 9).
-        let u2: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let u2: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
         ui.begin_frame_logical(mut u2, 320i32, 200i32, 1.0f32, 20.0f32, 19.0f32, true, true, 0.0f32)
         ui.set_frame_time_ms(mut u2, 1150u64)
-        std.hot.box_put<ui.UiContext>(uh, move u2)
+        rt_slot_put<ui.UiContext>(uh, move u2)
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SLOT_EX, req.view_of(), mut out) == 4i32
         assert out[0u64] == 9u8 && marrow.decode_slot_action(out) == .Some(marrow.SlotAction.PickupAllMatching)
 
         // Click after 250 ms gap resets to single-click PickupAll (tag 1).
-        let u3: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let u3: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
         ui.begin_frame_logical(mut u3, 320i32, 200i32, 1.0f32, 20.0f32, 19.0f32, true, true, 0.0f32)
         ui.set_frame_time_ms(mut u3, 1500u64)
-        std.hot.box_put<ui.UiContext>(uh, move u3)
+        rt_slot_put<ui.UiContext>(uh, move u3)
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SLOT_EX, req.view_of(), mut out) == 4i32
         assert out[0u64] == 1u8
 
         // Explicit set_double_click works on SLOT_FLAG_NO_FRAME as well.
-        let u4: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let u4: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
         ui.begin_frame_logical(mut u4, 320i32, 200i32, 1.0f32, 19.0f32, 19.0f32, false, false, 0.0f32)
         ui.set_double_click(mut u4, true)
-        std.hot.box_put<ui.UiContext>(uh, move u4)
+        rt_slot_put<ui.UiContext>(uh, move u4)
         let req_nf: Vec<u8> = lt_encode_slot_ex_req("dc_nf", marrow.item_view_clone(book_b), slot_r, marrow.SLOT_FLAG_NO_FRAME | marrow.SLOT_FLAG_GHOST)
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SLOT_EX, req_nf.view_of(), mut out) == 4i32
         assert out[0u64] == 9u8
@@ -4208,13 +4208,13 @@ test "svc_dispatch_hot_zero_alloc_ui_owner_swap_and_spill" {
         ensure_slots()
         let bh: u64 = bridge_handle()
         let uh: u64 = ui_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let prev_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let prev_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
-            let _drop_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            std.hot.box_put<ui.UiContext>(uh, move prev_u)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+            let _drop_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_slot_put<ui.UiContext>(uh, move prev_u)
         }
 
         let long_parent: str = "com.example.other_long_parent_pack_id"
@@ -4270,7 +4270,7 @@ test "svc_dispatch_hot_zero_alloc_ui_owner_swap_and_spill" {
             quarantined: false,
             last_us: 0u32,
         })
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
 
         let nu: ui.UiContext = ui.UiContext.new()
         ui.begin_frame_logical(mut nu, 640i32, 360i32, 1.0f32, 15.0f32, 15.0f32, false, false, 0.0f32)
@@ -4283,7 +4283,7 @@ test "svc_dispatch_hot_zero_alloc_ui_owner_swap_and_spill" {
             ui.ui_region(mut nu, "ex", marrow.Rect { x: ef, y: ef + 1.0f32, w: 10.0f32, h: 12.0f32 }, true)
             ei += 1u32
         }
-        std.hot.box_put<ui.UiContext>(uh, move nu)
+        rt_slot_put<ui.UiContext>(uh, move nu)
 
         let in_u64: u64 = RtC.mrt_alloc_zero(8u64)
         let in_chunk: u64 = RtC.mrt_alloc_zero(12u64)
@@ -4415,14 +4415,14 @@ test "svc_dispatch_hot_zero_alloc_ui_owner_swap_and_spill" {
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_meta, marrow.OP_UI_SENSE, b_sense.view_of(), mut out_inter) == 8i32
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_none, marrow.OP_UI_SENSE, b_sense.view_of(), mut out_inter) == 8i32
 
-        let u_chk: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let u_chk: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
         let nn: u64 = u_chk.nodes.len()
         assert nn >= 3u64
         assert u_chk.nodes[nn - 3u64].owner_mod == long_child
         assert u_chk.nodes[nn - 2u64].owner_mod == long_meta
         assert u_chk.nodes[nn - 1u64].owner_mod == long_owner
         assert u_chk.owner_mod == long_owner
-        std.hot.box_put<ui.UiContext>(uh, move u_chk)
+        rt_slot_put<ui.UiContext>(uh, move u_chk)
 
         // Stack boundary (256 B) and heap-spill (257 B, 600 B) round-trip via OP_CORE_LOG.
         let msg_251: str = lt_make_pattern_str(251u64)
@@ -4440,7 +4440,7 @@ test "svc_dispatch_hot_zero_alloc_ui_owner_swap_and_spill" {
         assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot_meta, marrow.OP_CORE_LOG, req_600.view_of(), mut empty_out) == abi_vtable.SVC_ERR_OK
 
         // Verify exact message bytes, attribution, and intact HostBridge slot/meta IDs.
-        let b_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_chk: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_chk.active_mod_id == long_parent
         assert b_chk.active_mod_slot == NO_ACTIVE_MOD_SLOT
         assert b_chk.mod_ids[slot_diff.to_u64()] == long_child
@@ -4451,7 +4451,7 @@ test "svc_dispatch_hot_zero_alloc_ui_owner_swap_and_spill" {
         assert b_chk.pending_logs[0u64].mod_id == long_child && b_chk.pending_logs[0u64].msg == msg_251
         assert b_chk.pending_logs[1u64].mod_id == long_child && b_chk.pending_logs[1u64].msg == msg_252
         assert b_chk.pending_logs[2u64].mod_id == long_meta && b_chk.pending_logs[2u64].msg == msg_595
-        std.hot.box_put<HostBridge>(bh, move b_chk)
+        rt_slot_put<HostBridge>(bh, move b_chk)
     }
 }
 
@@ -4459,16 +4459,16 @@ test "v38_core_command_cancel_and_damage_out_dispatch" {
     provide { sys.SysC, RtC } {
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
         defer RtC.mrt_free(frame_addr)
 
         let slot: u32 = BUILTIN_MOD_COUNT + 5u32
         let nb: HostBridge = HostBridge.new()
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
@@ -4488,14 +4488,14 @@ test "v38_core_command_cancel_and_damage_out_dispatch" {
                 marrow.WorldWrite.set_damage_out(9.25f32)
             }
         }
-        let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
         assert (b0.out_flags & wire.OUT_CANCEL_EVENT) != 0u32
         assert b0.sim.event_cancelled
         assert b0.sim.damage_out.to_bits() == 9.25f32.to_bits()
         b0.out_flags = 0u32
         b0.sim.event_cancelled = false
         b0.sim.current_command_text = "ember color #FF6A00"
-        std.hot.box_put<HostBridge>(bh, move b0)
+        rt_slot_put<HostBridge>(bh, move b0)
 
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodCoreLayer(vctx), marrow.BmodUiLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
@@ -4503,12 +4503,12 @@ test "v38_core_command_cancel_and_damage_out_dispatch" {
                 marrow.WorldWrite.set_damage_out(-4.0f32)
             }
         }
-        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b1.sim.damage_out.to_bits() == 0.0f32.to_bits()
 
         // 2. Live mode (frame_addr != 0): reads HF_STATUS_LEN/DATA and ignores b.sim.current_command_text.
         b1.frame_addr = frame_addr
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
 
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodCoreLayer(vctx), marrow.BmodUiLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
@@ -4525,10 +4525,10 @@ test "v38_core_command_cancel_and_damage_out_dispatch" {
                 marrow.WorldWrite.set_damage_out(18.75f32)
             }
         }
-        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
         assert (b2.out_flags & wire.OUT_CANCEL_EVENT) != 0u32
         assert !b2.sim.event_cancelled
-        std.hot.box_put<HostBridge>(bh, move b2)
+        rt_slot_put<HostBridge>(bh, move b2)
         assert loader_mem_f32(frame_addr + wire.HF_COMBAT_LOOT_OUT_AMT).to_bits() == 18.75f32.to_bits()
 
         // Non-finite and negative damage_out clamp to 0.0 in HostFrame.
@@ -4696,10 +4696,10 @@ test "issue_20_21_s2c_doorbell_broadcast_and_vanilla_effects" {
     provide { sys.SysC, RtC } {
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
         let sc: u64 = lt_alloc_ring(4096u64)
         let cc: u64 = lt_alloc_ring(4096u64)
@@ -4721,7 +4721,7 @@ test "issue_20_21_s2c_doorbell_broadcast_and_vanilla_effects" {
         b0.ring_routes.client_cmd = cc
         b0.diag_ring_addr = dg
         b0.packet_arena_addr = arena
-        std.hot.box_put<HostBridge>(bh, move b0)
+        rt_slot_put<HostBridge>(bh, move b0)
 
         // OP_ADMIN_BROADCAST routes CMD_CHAT (flags=1) to server_cmd, never client_cmd.
         let bc_req: [u8; 19] = [
@@ -4752,9 +4752,9 @@ test "issue_20_21_s2c_doorbell_broadcast_and_vanilla_effects" {
         assert dual_ring_cmd_pop(sc, mut buf).is_none()
 
         // RuntimeHost.send_to / send_all / send_tracking ring server_cmd doorbell when is_server_hook == true.
-        let bs: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bs: HostBridge = rt_slot_take<HostBridge>(bh)
         bs.is_server_hook = true
-        std.hot.box_put<HostBridge>(bh, move bs)
+        rt_slot_put<HostBridge>(bh, move bs)
         provide { RuntimeHost(bh) } {
             assert RtHost.send_to(1u32, ch, "a")
             assert RtHost.send_all(ch, "b")
@@ -4788,8 +4788,8 @@ test "issue_20_21_s2c_doorbell_broadcast_and_vanilla_effects" {
         assert rtw_resolve_vanilla_effect_id(content.id_hash("minecraft", "nonexistent")) == 0u16
 
         // rtw_player_effect emits CMD_EFFECT_SYNC for speed (1) and trial_omen (39), fails on unknown or full ring.
-        let be: HostBridge = std.hot.box_take<HostBridge>(bh)
-        defer std.hot.box_put<HostBridge>(bh, move be)
+        let be: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer rt_slot_put<HostBridge>(bh, move be)
         assert rtw_player_effect(mut be, 11u64, content.id_hash("minecraft", "speed"), 200i32, 0u8, false, true)
         let .Some((e1_op, _e1_fl, e1_n)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
         assert e1_op == wire.CMD_EFFECT_SYNC && e1_n == 16u32
@@ -4928,17 +4928,17 @@ test "op_core_command_text_utf8_truncation_matrix" {
     provide { sys.SysC, RtC } {
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
         defer RtC.mrt_free(frame_addr)
 
         let slot: u32 = BUILTIN_MOD_COUNT + 6u32
         let nb: HostBridge = HostBridge.new()
         nb.frame_addr = frame_addr
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
@@ -5247,13 +5247,13 @@ test "svc_cfg_get_str_zero_alloc_wire_parity_and_bounds" {
         ensure_slots()
         let bh: u64 = bridge_handle()
         let uh: u64 = ui_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let prev_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let prev_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
-            let _drop_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            std.hot.box_put<ui.UiContext>(uh, move prev_u)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+            let _drop_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_slot_put<ui.UiContext>(uh, move prev_u)
         }
 
         let slot: u32 = BUILTIN_MOD_COUNT + 4u32
@@ -5264,9 +5264,9 @@ test "svc_cfg_get_str_zero_alloc_wire_parity_and_bounds" {
 
         // Empty config map: missing key matches encode_opt_str_resp(.None).
         let empty_b: HostBridge = HostBridge.new()
-        std.hot.box_put<HostBridge>(bh, move empty_b)
+        rt_slot_put<HostBridge>(bh, move empty_b)
         let empty_u: ui.UiContext = ui.UiContext.new()
-        std.hot.box_put<ui.UiContext>(uh, move empty_u)
+        rt_slot_put<ui.UiContext>(uh, move empty_u)
         lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, "absent", "fb", .None)
         lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, "", "", .None)
 
@@ -5318,13 +5318,13 @@ test "svc_cfg_get_str_zero_alloc_wire_parity_and_bounds" {
         let _eid: ai.EntityId = ai.EntityWorld.spawn(mut nb.sim.entities, 1u32, 0i32, 1.0, 64.0, 1.0, 0.5f32, 1.0f32, 20.0f32)
         let pl: marrow.SimPlayer = marrow.SimPlayer.new(9u32, 0i32, marrow.Vec3d { x: 1.0, y: 64.0, z: 1.0 }, _eid)
         nb.sim.players.push(move pl)
-        let _drop_empty_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        std.hot.box_put<HostBridge>(bh, move nb)
+        let _drop_empty_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_slot_put<HostBridge>(bh, move nb)
 
         let nu: ui.UiContext = ui.UiContext.new()
         nu.hovered_item = .Some(marrow.item_view_clone(hov_item))
-        let _drop_empty_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-        std.hot.box_put<ui.UiContext>(uh, move nu)
+        let _drop_empty_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        rt_slot_put<ui.UiContext>(uh, move nu)
 
         // Byte-for-byte parity vs encode_opt_str_resp on OP_CORE_CFG_GET_STR and OP_SAVE_CFG_GET.
         lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, "missing.key", "fb", .None)
@@ -5502,17 +5502,17 @@ test "core_combat_info_dispatch_scoping_and_zero_alloc" {
         ensure_slots()
         let bh: u64 = bridge_handle()
         let uh: u64 = ui_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
         defer RtC.mrt_free(frame_addr)
 
         let slot: u32 = BUILTIN_MOD_COUNT + 6u32
         let nb: HostBridge = HostBridge.new()
         nb.frame_addr = frame_addr
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
@@ -5532,11 +5532,11 @@ test "core_combat_info_dispatch_scoping_and_zero_alloc" {
             damage_in: 12.25f32,
             flags: 0x13u32,
         }
-        let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
         b0.in_combat_damage = false
         b0.current_combat_info = stale
         b0.sim.current_combat_info = stale
-        std.hot.box_put<HostBridge>(bh, move b0)
+        rt_slot_put<HostBridge>(bh, move b0)
 
         let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
         defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
@@ -5552,9 +5552,9 @@ test "core_combat_info_dispatch_scoping_and_zero_alloc" {
         }
 
         // Inside HOOK_COMBAT_DAMAGE, combat_info returns exact snapshot and set_damage_out writes HF_COMBAT_LOOT_OUT_AMT.
-        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         b1.in_combat_damage = true
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodCoreLayer(vctx), marrow.BmodUiLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
                 assert marrow.Core.combat_info() == stale
@@ -5617,9 +5617,9 @@ priv layer NestedCombatDyn(
     fn call(_slot: u32, _op: u64, _a0: u64, _a1: u64, mut _trap_out: [u8]) -> i64 {
         let bh: u64 = bridge_handle()
         let active: bool = if bh != 0u64 {
-            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let b: HostBridge = rt_slot_take<HostBridge>(bh)
             let a: bool = b.in_combat_damage
-            std.hot.box_put<HostBridge>(bh, move b)
+            rt_slot_put<HostBridge>(bh, move b)
             a
         } else {
             false
@@ -5646,7 +5646,7 @@ test "dispatch_hook_nested_combat_replaces_outer_hit_and_restores" {
     provide { sys.SysC, RtC, std.sys.Clock.Live } {
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let frame_b: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
         defer RtC.mrt_free(frame_b)
 
@@ -5674,10 +5674,10 @@ test "dispatch_hook_nested_combat_replaces_outer_hit_and_restores" {
         let nb: HostBridge = HostBridge.new()
         nb.in_combat_damage = true
         nb.current_combat_info = hit_a
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
         defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
@@ -5705,9 +5705,9 @@ test "dispatch_hook_nested_combat_replaces_outer_hit_and_restores" {
             (st.seen_active, st.seen_info, st.calls)
         })
         assert got_b.0 && got_b.1 == hit_b && got_b.2 == 1u32
-        let b_after_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_after_b: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_after_b.in_combat_damage && b_after_b.current_combat_info == hit_a
-        std.hot.box_put<HostBridge>(bh, move b_after_b)
+        rt_slot_put<HostBridge>(bh, move b_after_b)
 
         // Nested HOOK_COMBAT_DAMAGE with null frame clears active snapshot during callback, then restores A.
         provide { NestedCombatDyn(cap, slot) } {
@@ -5717,9 +5717,9 @@ test "dispatch_hook_nested_combat_replaces_outer_hit_and_restores" {
             (st.seen_active, st.seen_info, st.calls)
         })
         assert !got_null.0 && got_null.1 == marrow.combat_event_info_empty() && got_null.2 == 2u32
-        let b_after_null: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_after_null: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_after_null.in_combat_damage && b_after_null.current_combat_info == hit_a
-        std.hot.box_put<HostBridge>(bh, move b_after_null)
+        rt_slot_put<HostBridge>(bh, move b_after_null)
     }
 }
 
@@ -5757,11 +5757,11 @@ test "gpu_v2_custom_tex_and_terrain_dispatch_roundtrip_caps_and_zero_alloc" {
         ensure_slots()
         let bh: u64 = bridge_handle()
         let uh: u64 = ui_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_slot_put<HostBridge>(bh, HostBridge.new())
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let slot: u32 = BUILTIN_MOD_COUNT + 8u32
@@ -5819,7 +5819,7 @@ test "gpu_v2_custom_tex_and_terrain_dispatch_roundtrip_caps_and_zero_alloc" {
                 (m, t)
             }
         }
-        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b1.pending_tex_uploads.len() == 1u64
         assert b1.pending_tex_uploads[0u64].tex_id == tid
         assert b1.pending_tex_uploads[0u64].width == 8u32 && b1.pending_tex_uploads[0u64].height == 1u32
@@ -5829,7 +5829,7 @@ test "gpu_v2_custom_tex_and_terrain_dispatch_roundtrip_caps_and_zero_alloc" {
         assert b1.sim.custom_tex_ids.len() == 1u64
         assert b1.pending_mesh_tex_binds.len() == 1u64 && b1.pending_mesh_tex_binds[0u64] == marrow.MeshTexBind { mesh_id: mid, tex_id: tid }
         assert b1.sim.mesh_textures.len() == 1u64 && b1.sim.mesh_textures[0u64] == marrow.MeshTexBind { mesh_id: mid, tex_id: tid }
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
 
         // Detach (0) coalesces pending bind in place; rebind then delete cleans upload, bind, and queues delete.
         provide { LiveMrtInvoker(seen) } {
@@ -5837,10 +5837,10 @@ test "gpu_v2_custom_tex_and_terrain_dispatch_roundtrip_caps_and_zero_alloc" {
                 assert marrow.Gpu.mesh_set_texture(mid, 0u32)
             }
         }
-        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b2.pending_mesh_tex_binds.len() == 1u64 && b2.pending_mesh_tex_binds[0u64].tex_id == 0u32
         assert b2.sim.mesh_textures.len() == 0u64
-        std.hot.box_put<HostBridge>(bh, move b2)
+        rt_slot_put<HostBridge>(bh, move b2)
 
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.Gpu = marrow.BmodGpuLayer(vctx) } {
@@ -5850,14 +5850,14 @@ test "gpu_v2_custom_tex_and_terrain_dispatch_roundtrip_caps_and_zero_alloc" {
                 assert !marrow.Gpu.mesh_set_texture(mid, tid)
             }
         }
-        let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b3.pending_tex_uploads.len() == 0u64
         assert b3.pending_tex_deletes.len() == 1u64 && b3.pending_tex_deletes[0u64] == tid
         assert b3.pending_mesh_tex_binds.len() == 1u64 && b3.pending_mesh_tex_binds[0u64].tex_id == 0u32
         assert b3.sim.textures.len() == 0u64 && b3.sim.custom_tex_ids.len() == 0u64 && b3.sim.mesh_textures.len() == 0u64
         b3.pending_tex_deletes.clear()
         b3.pending_mesh_tex_binds.clear()
-        std.hot.box_put<HostBridge>(bh, move b3)
+        rt_slot_put<HostBridge>(bh, move b3)
 
         // Enforce 256-texture live cap, delete one, confirm 257th then succeeds.
         let px1: [u8; 4] = [1u8, 2u8, 3u8, 255u8]
@@ -5882,7 +5882,7 @@ test "gpu_v2_custom_tex_and_terrain_dispatch_roundtrip_caps_and_zero_alloc" {
                 assert marrow.Gpu.mesh_unregister(mid)
             }
         }
-        let b4: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b4: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b4.sim.custom_tex_ids.len() == 255u64
         assert b4.sim.mesh_textures.len() == 0u64
         let bi_chk: u64 = 0u64
@@ -5890,7 +5890,7 @@ test "gpu_v2_custom_tex_and_terrain_dispatch_roundtrip_caps_and_zero_alloc" {
             assert b4.pending_mesh_tex_binds[bi_chk].mesh_id != mid
             bi_chk += 1u64
         }
-        std.hot.box_put<HostBridge>(bh, move b4)
+        rt_slot_put<HostBridge>(bh, move b4)
 
         // terrain_host_pass inactive -> active + zero-alloc raw dispatch check.
         provide { LiveMrtInvoker(seen) } {
@@ -5898,10 +5898,10 @@ test "gpu_v2_custom_tex_and_terrain_dispatch_roundtrip_caps_and_zero_alloc" {
                 assert marrow.Gpu.terrain_host_pass(0u8) == 0u32
             }
         }
-        let b5: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b5: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b5.pending_terrain_host_pass_mask == 0u8
         b5.terrain_host_pass_active = true
-        std.hot.box_put<HostBridge>(bh, move b5)
+        rt_slot_put<HostBridge>(bh, move b5)
 
         let p_ok: u64 = RtC.mrt_alloc_zero(4u64)
         let p_bad: u64 = RtC.mrt_alloc_zero(4u64)
@@ -5912,10 +5912,10 @@ test "gpu_v2_custom_tex_and_terrain_dispatch_roundtrip_caps_and_zero_alloc" {
         raw_write_u8(p_ok, 3u8)
         raw_write_u8(p_bad, 5u8)
         assert lt_zero_alloc_terrain_host_pass(slot, p_ok, p_bad, p_out, uh, bh)
-        let b6: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b6: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b6.pending_terrain_host_pass_mask == (1u8 << 3u8)
         assert b6.last_terrain_host_pass == 3u8
-        std.hot.box_put<HostBridge>(bh, move b6)
+        rt_slot_put<HostBridge>(bh, move b6)
 
         // terrain_region_submit valid + invalid + raw header checks.
         let bad_tr_empty: Vec<u8> = marrow.encode_terrain_region_submit_req(0u8, empty)
@@ -5935,11 +5935,11 @@ test "gpu_v2_custom_tex_and_terrain_dispatch_roundtrip_caps_and_zero_alloc" {
                 assert marrow.Gpu.terrain_region_submit(0u8, px1) == 0u32
             }
         }
-        let b7: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b7: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b7.pending_terrain_regions.len() == marrow.GPU_TERRAIN_REGION_MAX_PENDING.to_u64()
         assert b7.pending_terrain_regions[0u64].pass_id == 1u8
         assert std.slice.eq<u8>(b7.pending_terrain_regions[0u64].batch_bytes.view_of(), pal)
-        std.hot.box_put<HostBridge>(bh, move b7)
+        rt_slot_put<HostBridge>(bh, move b7)
 
         // Capability denial when SVC_BIT_GPU is removed.
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_GPU), BMOD_SLOT_FLAG_ACTIVE)
@@ -5992,11 +5992,11 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
         ensure_slots()
         let bh: u64 = bridge_handle()
         let uh: u64 = ui_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_slot_put<HostBridge>(bh, HostBridge.new())
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let slot: u32 = BUILTIN_MOD_COUNT + 9u32
@@ -6034,10 +6034,10 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
                 assert marrow.WorldRead.is_loaded(-1i32, std.i32.MIN, std.i32.MAX)
             }
         }
-        let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b0.pending_chunk_forces.len() == 0u64
         assert svc_sim_forced_chunk_count(b0.sim) == 2u64
-        std.hot.box_put<HostBridge>(bh, move b0)
+        rt_slot_put<HostBridge>(bh, move b0)
 
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.WorldWrite = marrow.BmodWorldWriteLayer(vctx), marrow.WorldRead = marrow.BmodWorldReadLayer(vctx) } {
@@ -6045,10 +6045,10 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
                 assert !marrow.WorldRead.is_loaded(0i32, 5i32, -9i32)
             }
         }
-        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b1.pending_chunk_forces.len() == 0u64
         assert svc_sim_forced_chunk_count(b1.sim) == 1u64
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
 
         // Zero-allocation dispatch on a warmed entry (sim toggle + error paths).
         let in_t_addr: u64 = RtC.mrt_alloc_zero(16u64)
@@ -6070,11 +6070,11 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
         defer RtC.mrt_free(sc)
         defer RtC.mrt_free(tiny_cf)
 
-        let b_live: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_live: HostBridge = rt_slot_take<HostBridge>(bh)
         let sim_before: u64 = svc_sim_forced_chunk_count(b_live.sim)
         b_live.is_headless_sim = false
         b_live.frame_addr = in_t_addr
-        std.hot.box_put<HostBridge>(bh, move b_live)
+        rt_slot_put<HostBridge>(bh, move b_live)
 
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.WorldWrite = marrow.BmodWorldWriteLayer(vctx) } {
@@ -6083,7 +6083,7 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
                 assert marrow.WorldWrite.chunk_force(-1i32, 77i32, -88i32, true)
             }
         }
-        let b_live2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_live2: HostBridge = rt_slot_take<HostBridge>(bh)
         assert svc_sim_forced_chunk_count(b_live2.sim) == sim_before
         assert b_live2.pending_chunk_forces.len() == 2u64
         assert b_live2.pending_chunk_forces[0u64] == PendingChunkForce { dim: 0i32, cx: 77i32, cz: -88i32, force: false }
@@ -6103,7 +6103,7 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
         assert rt_flush_pending_chunk_forces(mut b_live2) == 0u64
         assert b_live2.pending_chunk_forces.len() == 2u64
         assert dual_ring_peek_len(cc) == DUAL_RING_EMPTY
-        std.hot.box_put<HostBridge>(bh, move b_live2)
+        rt_slot_put<HostBridge>(bh, move b_live2)
 
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.WorldWrite = marrow.BmodWorldWriteLayer(vctx) } {
@@ -6112,21 +6112,21 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
         }
 
         // Binding server_cmd flushes staged entries FIFO before pushing the new command directly.
-        let b_live3: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_live3: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_live3.pending_chunk_forces.len() == 2u64
         assert b_live3.pending_chunk_forces[0u64].force
         b_live3.ring_routes.server_cmd = sc
-        std.hot.box_put<HostBridge>(bh, move b_live3)
+        rt_slot_put<HostBridge>(bh, move b_live3)
 
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.WorldWrite = marrow.BmodWorldWriteLayer(vctx) } {
                 assert marrow.WorldWrite.chunk_force(1i32, 3i32, 4i32, false)
             }
         }
-        let b_live4: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_live4: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_live4.pending_chunk_forces.len() == 0u64
         assert svc_sim_forced_chunk_count(b_live4.sim) == sim_before
-        std.hot.box_put<HostBridge>(bh, move b_live4)
+        rt_slot_put<HostBridge>(bh, move b_live4)
 
         let cf_pop: [u8; 32] = [0xEEu8; 32]
         let .Some((lo0, lf0, ll0)) = dual_ring_cmd_pop(sc, mut cf_pop) else { assert false; return }
@@ -6147,7 +6147,7 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
         assert dual_ring_cmd_pop(sc, mut cf_pop).is_some()
 
         // Ring-full backpressure: partial flush retains unsent tail and rejects new push; direct full push fails closed.
-        let b_live5: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_live5: HostBridge = rt_slot_take<HostBridge>(bh)
         b_live5.ring_routes.server_cmd = 0u64
         assert svc_ww_chunk_force(mut b_live5, 0i32, 10i32, 0i32, true)
         assert svc_ww_chunk_force(mut b_live5, 0i32, 11i32, 0i32, true)
@@ -6206,17 +6206,17 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
         assert b_live5.pending_chunk_forces.len() == marrow.WORLD_MAX_FORCED_CHUNKS
         assert !b_live5.pending_chunk_forces[0u64].force
         assert svc_sim_forced_chunk_count(b_live5.sim) == sim_before
-        std.hot.box_put<HostBridge>(bh, move b_live5)
+        rt_slot_put<HostBridge>(bh, move b_live5)
 
         // Reset clears both pending_chunk_forces and every dimension's sim forced_chunks.
         reset_all_bridge_slot_states()
-        let b_rst: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_rst: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_rst.pending_chunk_forces.len() == 0u64
         assert svc_sim_forced_chunk_count(b_rst.sim) == 0u64
-        std.hot.box_put<HostBridge>(bh, move b_rst)
+        rt_slot_put<HostBridge>(bh, move b_rst)
 
         // Forcing and releasing > 4096 distinct keys in sim mode never exhausts the cap while 0 remain forced.
-        let _old_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let _old_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let cap_b: HostBridge = HostBridge.new()
         let cyc: i32 = 0i32
         while cyc < 5000i32 {
@@ -6243,7 +6243,7 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
         assert svc_ww_chunk_force(mut cap_b, 0i32, 4096i32, 0i32, true)
         assert svc_sim_forced_chunk_count(cap_b.sim) == 4096u64
         assert cap_b.pending_chunk_forces.len() == 0u64
-        std.hot.box_put<HostBridge>(bh, move cap_b)
+        rt_slot_put<HostBridge>(bh, move cap_b)
 
         // BmodWorldWriteLayer sees false at capacity (even for released (0,0,0)), true for already-forced (0,4096,0), and default body returns false.
         provide { LiveMrtInvoker(seen) } {
@@ -6342,22 +6342,22 @@ test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
         ensure_slots()
         let bh: u64 = bridge_handle()
         let uh: u64 = ui_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let prev_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let prev_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
         let nb: HostBridge = HostBridge.new()
         let cc: u64 = lt_alloc_ring(4096u64)
         defer RtC.mrt_free(cc)
         nb.ring_routes.is_dual = true
         nb.ring_routes.client_cmd = cc
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         let nu: ui.UiContext = ui.UiContext.new()
         ui.begin_frame_logical(mut nu, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
-        std.hot.box_put<ui.UiContext>(uh, move nu)
+        rt_slot_put<ui.UiContext>(uh, move nu)
         defer {
-            let _db: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
-            let _du: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            std.hot.box_put<ui.UiContext>(uh, move prev_u)
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+            let _du: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_slot_put<ui.UiContext>(uh, move prev_u)
         }
 
         let slot: u32 = BUILTIN_MOD_COUNT + 10u32
@@ -6380,9 +6380,9 @@ test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
                 marrow.Ui.set_focus(0u64)
             }
         }
-        let u_chk: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let u_chk: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
         assert ui.focused_id(u_chk) == 0u64
-        std.hot.box_put<ui.UiContext>(uh, move u_chk)
+        rt_slot_put<ui.UiContext>(uh, move u_chk)
         let bad_f: [u8; 7] = [0u8; 7]
         let empty: [u8; 0] = []
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SET_FOCUS, bad_f, mut empty) == abi_vtable.SVC_ERR_BAD_ARG
@@ -6392,15 +6392,15 @@ test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
         assert marrow.encode_u64_resp(mut f8, search_h)
         sys.SysC.msys_mem_write(p_f8, f8)
         assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot, marrow.OP_UI_SET_FOCUS, p_f8, 8u32, 0u64, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_OK
-        let bf: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bf: HostBridge = rt_slot_take<HostBridge>(bh)
         assert bf.pending_ui_focus_id == search_h && bf.sim.ui_focused_id == search_h
-        std.hot.box_put<HostBridge>(bh, move bf)
+        rt_slot_put<HostBridge>(bh, move bf)
 
         // 2. Input.key_just_pressed / key_just_released via keys_down, keys_tapped, and rt_advance_bridge_key_edges.
-        let bk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bk: HostBridge = rt_slot_take<HostBridge>(bh)
         bk.keys_down = bitmap_set(mut bk.keys_down, 65u32, true)
         bk.keys_tapped = bitmap_set(mut bk.keys_tapped, 70u32, true)
-        std.hot.box_put<HostBridge>(bh, move bk)
+        rt_slot_put<HostBridge>(bh, move bk)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.Input = marrow.BmodInputLayer(vctx) } {
                 assert marrow.Input.key_just_pressed(65u32) && !marrow.Input.key_just_released(65u32)
@@ -6408,10 +6408,10 @@ test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
                 assert !marrow.Input.key_just_pressed(512u32) && !marrow.Input.key_just_released(512u32)
             }
         }
-        let bk2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bk2: HostBridge = rt_slot_take<HostBridge>(bh)
         rt_advance_bridge_key_edges(mut bk2)
         bk2.keys_down = bitmap_set(mut bk2.keys_down, 65u32, false)
-        std.hot.box_put<HostBridge>(bh, move bk2)
+        rt_slot_put<HostBridge>(bh, move bk2)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.Input = marrow.BmodInputLayer(vctx) } {
                 assert !marrow.Input.key_just_pressed(65u32) && marrow.Input.key_just_released(65u32)
@@ -6449,11 +6449,11 @@ test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
         let blocked_clip: Vec<u8> = lt_make_len_prefixed("blocked")
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SET_CLIPBOARD, blocked_clip.view_of(), mut out1) == abi_vtable.SVC_ERR_DENIED
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
-        let bc: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bc: HostBridge = rt_slot_take<HostBridge>(bh)
         assert bc.pending_clipboard == .Some("recipe:iron")
         assert rt_flush_pending_clipboard(mut bc)
         assert bc.pending_clipboard.is_none()
-        std.hot.box_put<HostBridge>(bh, move bc)
+        rt_slot_put<HostBridge>(bh, move bc)
         let pop_buf: [u8; 64] = [0u8; 64]
         let .Some((cop, cfl, cplen)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
         assert cop == wire.CMD_CLIPBOARD && cfl == 0u16 && cplen == 15u32
@@ -6478,9 +6478,9 @@ test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SEND_CHAT, section_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
         let exact_chat: Vec<u8> = lt_make_len_prefixed(Vec.filled<u8>(marrow.CHAT_MAX_BYTES, 'm').view_of())
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SEND_CHAT, exact_chat.view_of(), mut out1) == 1i32 && out1[0u64] == 1u8
-        let bch: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bch: HostBridge = rt_slot_take<HostBridge>(bh)
         assert rt_flush_pending_chats(mut bch) == 1u64 && bch.pending_chats.len() == 0u64
-        std.hot.box_put<HostBridge>(bh, move bch)
+        rt_slot_put<HostBridge>(bh, move bch)
         let pop_big: [u8; 300] = [0u8; 300]
         let .Some((mop, mfl, mplen)) = dual_ring_cmd_pop(cc, mut pop_big) else { assert false; return }
         assert mop == wire.CMD_CHAT && mfl == 0u16 && mplen == 256u32
@@ -6522,12 +6522,12 @@ test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
         // 6. reset_all_bridge_slot_states clears pending focus, clipboard, chats, and prev_keys_down.
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SET_CLIPBOARD, ok_clip_req.view_of(), mut out1) == 1i32
         reset_all_bridge_slot_states()
-        let br: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let br: HostBridge = rt_slot_take<HostBridge>(bh)
         assert br.pending_ui_focus_id == 0u64
         assert br.pending_clipboard.is_none()
         assert br.pending_chats.len() == 0u64
         assert !bitmap_get(br.prev_keys_down, 65u32)
-        std.hot.box_put<HostBridge>(bh, move br)
+        rt_slot_put<HostBridge>(bh, move br)
     }
 }
 
@@ -6644,15 +6644,15 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         ensure_slots()
         let bh: u64 = bridge_handle()
         let uh: u64 = ui_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let prev_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-        std.hot.box_put<HostBridge>(bh, HostBridge.new())
-        std.hot.box_put<ui.UiContext>(uh, ui.UiContext.new())
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let prev_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        rt_slot_put<HostBridge>(bh, HostBridge.new())
+        rt_slot_put<ui.UiContext>(uh, ui.UiContext.new())
         defer {
-            let _db: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
-            let _du: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            std.hot.box_put<ui.UiContext>(uh, move prev_u)
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+            let _du: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_slot_put<ui.UiContext>(uh, move prev_u)
         }
 
         let slot: u32 = BUILTIN_MOD_COUNT + 11u32
@@ -6676,17 +6676,17 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
                 marrow.Core.suppress_vanilla_drops()
             }
         }
-        let bs0: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bs0: HostBridge = rt_slot_take<HostBridge>(bh)
         assert bs0.out_flags == wire.OUT_SUPPRESS_VANILLA_DROPS
         assert (bs0.out_flags & wire.OUT_CANCEL_EVENT) == 0u32
         assert bs0.sim.vanilla_drops_suppressed && !bs0.sim.event_cancelled
-        std.hot.box_put<HostBridge>(bh, move bs0)
+        rt_slot_put<HostBridge>(bh, move bs0)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.Core = marrow.BmodCoreLayer(vctx) } {
                 marrow.Core.cancel_event()
             }
         }
-        let bs1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bs1: HostBridge = rt_slot_take<HostBridge>(bh)
         assert bs1.out_flags == (wire.OUT_SUPPRESS_VANILLA_DROPS | wire.OUT_CANCEL_EVENT)
         bs1.out_flags = 0u32
         bs1.sim.vanilla_drops_suppressed = false
@@ -6694,18 +6694,18 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         let fake_frame: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
         defer RtC.mrt_free(fake_frame)
         bs1.frame_addr = fake_frame
-        std.hot.box_put<HostBridge>(bh, move bs1)
+        rt_slot_put<HostBridge>(bh, move bs1)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.Core = marrow.BmodCoreLayer(vctx) } {
                 marrow.Core.suppress_vanilla_drops()
             }
         }
-        let bs2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bs2: HostBridge = rt_slot_take<HostBridge>(bh)
         assert bs2.out_flags == wire.OUT_SUPPRESS_VANILLA_DROPS
         assert !bs2.sim.vanilla_drops_suppressed
         bs2.out_flags = 0u32
         bs2.frame_addr = 0u64
-        std.hot.box_put<HostBridge>(bh, move bs2)
+        rt_slot_put<HostBridge>(bh, move bs2)
 
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_CORE), BMOD_SLOT_FLAG_ACTIVE)
         assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_SUPPRESS_VANILLA_DROPS, empty, mut empty_out) == abi_vtable.SVC_ERR_DENIED
@@ -6756,7 +6756,7 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         let sc: u64 = lt_alloc_ring(131072u64)
         defer RtC.mrt_free(cc)
         defer RtC.mrt_free(sc)
-        let bc: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bc: HostBridge = rt_slot_take<HostBridge>(bh)
         assert bc.pending_component_interns.len() == 1u64
         assert bc.pending_component_intern_bytes == 16u64
         assert bc.sim.interned_components.get_view(0x8000_0042u32).is_some()
@@ -6768,7 +6768,7 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         bc.ring_routes.server_cmd = sc
         assert rt_flush_pending_component_interns(mut bc) == 1u64
         assert bc.pending_component_interns.len() == 0u64 && bc.pending_component_intern_bytes == 0u64
-        std.hot.box_put<HostBridge>(bh, move bc)
+        rt_slot_put<HostBridge>(bh, move bc)
 
         let pop_ci: [u8; 64] = [0u8; 64]
         let .Some((ci_op, ci_fl, ci_len)) = dual_ring_cmd_pop(sc, mut pop_ci) else { assert false; return }
@@ -6779,9 +6779,9 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         assert std.bytes.eq(pop_ci[16u64..32u64], mcp1)
 
         // 3. Live immediate FIFO push with server_cmd bound: CMD_COMPONENT_INTERN precedes CMD_DROP_ITEMS.
-        let bf: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bf: HostBridge = rt_slot_take<HostBridge>(bh)
         bf.frame_addr = fake_frame
-        std.hot.box_put<HostBridge>(bh, move bf)
+        rt_slot_put<HostBridge>(bh, move bf)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.WorldWrite = marrow.BmodWorldWriteLayer(vctx) } {
                 assert marrow.WorldWrite.component_intern(0x8000_0099u32, mcp1)
@@ -6940,7 +6940,7 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         assert dual_ring_cmd_pop(tiny_c, mut pop_ci).is_some()
 
         // 6. Queue entry cap (4096), byte cap (16 MiB), zero-alloc rejection when full, and reset clearing.
-        let _drop_cur: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let _drop_cur: HostBridge = rt_slot_take<HostBridge>(bh)
         let b_cap: HostBridge = HostBridge.new()
         let ci: u32 = 0u32
         while ci.to_u64() < marrow.COMPONENT_INTERN_MAX_PENDING {
@@ -6949,16 +6949,16 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         }
         assert b_cap.pending_component_interns.len() == marrow.COMPONENT_INTERN_MAX_PENDING
         assert !rt_stage_pending_component_intern(mut b_cap, marrow.COMPONENT_BLOOD_META_ID_MIN + 99999u32, [0x11u8])
-        std.hot.box_put<HostBridge>(bh, move b_cap)
+        rt_slot_put<HostBridge>(bh, move b_cap)
         assert lt_zero_alloc_drops_and_ci_dispatch(slot, p_z, p_jlo, p_jhi, p_jbig, p_inv, p_emp, p_ov, p_ok16, p_ok256, p_bf, p_out, uh, bh, false)
 
         // reset_all_bridge_slot_states clears staged interns and sim state.
-        let b_pre: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_pre: HostBridge = rt_slot_take<HostBridge>(bh)
         let _: bool = svc_sim_record_component_intern(mut b_pre.sim, 0x8000_0001u32, mcp1)
         b_pre.sim.vanilla_drops_suppressed = true
-        std.hot.box_put<HostBridge>(bh, move b_pre)
+        rt_slot_put<HostBridge>(bh, move b_pre)
         reset_all_bridge_slot_states()
-        let b_rst: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_rst: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_rst.pending_component_interns.len() == 0u64 && b_rst.pending_component_intern_bytes == 0u64
         assert b_rst.sim.interned_components.len() == 0u64 && b_rst.sim.interned_component_bytes == 0u64
         assert !b_rst.sim.vanilla_drops_suppressed
@@ -6972,7 +6972,7 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         let saved_bytes: u64 = b_rst.pending_component_intern_bytes
         assert !rt_stage_pending_component_intern(mut b_rst, 0x8000_FFFFu32, c60.view_of())
         assert b_rst.pending_component_intern_bytes == saved_bytes
-        std.hot.box_put<HostBridge>(bh, move b_rst)
+        rt_slot_put<HostBridge>(bh, move b_rst)
 
         // Direct RuntimeWorldWrite.component_intern matches vtable dispatch and rejects invalid meta_id.
         provide { RuntimeWorldWrite(bh) } {
@@ -7020,7 +7020,7 @@ test "world_read_player_selected_slot_dispatch_live_sim_and_zero_alloc" {
         ensure_slots()
         let bh: u64 = bridge_handle()
         let uh: u64 = ui_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let nb: HostBridge = HostBridge.new()
         let sim_eid: ai.EntityId = ai.EntityWorld.spawn(mut nb.sim.entities, 1u32, 0i32, 0.0, 64.0, 0.0, 0.3f32, 1.8f32, 20.0f32)
         let sim_pl: marrow.SimPlayer = marrow.SimPlayer.new(7u32, 0i32, marrow.Vec3d { x: 0.0, y: 64.0, z: 0.0 }, sim_eid)
@@ -7030,10 +7030,10 @@ test "world_read_player_selected_slot_dispatch_live_sim_and_zero_alloc" {
         let sim_pl2: marrow.SimPlayer = marrow.SimPlayer.new(9u32, 0i32, marrow.Vec3d { x: 2.0, y: 64.0, z: 2.0 }, sim_pl2_eid)
         sim_pl2.selected_slot = 55u32
         nb.sim.players.push(move sim_pl2)
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let slot: u32 = BUILTIN_MOD_COUNT + 10u32
@@ -7103,7 +7103,7 @@ test "world_read_player_selected_slot_dispatch_live_sim_and_zero_alloc" {
         // and local_player_entity_id low-32 while rejecting mismatched high-32 / unknown / 0.
         let live_eid: u64 = 0x0002_0000_0000_0007u64
         let remote_eid: u64 = 0x0003_0000_0000_000Bu64
-        let bl: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bl: HostBridge = rt_slot_take<HostBridge>(bh)
         bl.is_headless_sim = false
         bl.frame_addr = in_full
         bl.local_player_entity_id = live_eid
@@ -7113,7 +7113,7 @@ test "world_read_player_selected_slot_dispatch_live_sim_and_zero_alloc" {
         let rp: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(remote_eid, 3u64, 4u64, "Steve")
         rp.selected_slot = 99u8
         assert world_mirror.upsert_player(mut bl.world_mirror.players, rp)
-        std.hot.box_put<HostBridge>(bh, move bl)
+        rt_slot_put<HostBridge>(bh, move bl)
 
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.WorldRead = marrow.BmodWorldReadLayer(vctx) } {
@@ -7148,7 +7148,7 @@ test "rtw_open_screen_updates_active_screen_and_fails_closed_on_ring_full" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
         let cc: u64 = lt_alloc_ring(4096u64)
         let tiny_cc: u64 = lt_alloc_ring(16u64)
@@ -7171,10 +7171,10 @@ test "rtw_open_screen_updates_active_screen_and_fails_closed_on_ring_full" {
         assert world_mirror.upsert_player(mut nb.world_mirror.players, lp)
         let p_eid: ai.EntityId = ai.EntityWorld.spawn(mut nb.sim.entities, 1u32, 0i32, 0.0, 64.0, 0.0, 0.3f32, 1.8f32, 20.0f32)
         nb.sim.players.push(marrow.SimPlayer.new(7u32, 0i32, marrow.Vec3d { x: 0.0, y: 64.0, z: 0.0 }, p_eid))
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let slot: u32 = BUILTIN_MOD_COUNT
@@ -7203,12 +7203,12 @@ test "rtw_open_screen_updates_active_screen_and_fails_closed_on_ring_full" {
                 assert marrow.Ui.gui_screen_id() == 42u32
             }
         }
-        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b1.screen_open && b1.active_screen_id == 42u32
         assert (b1.out_flags & wire.OUT_UNGRAB_CURSOR) != 0u32
         assert (b1.out_flags & wire.OUT_GRAB_CURSOR) == 0u32
         assert !b1.sim.gui_screen_open && b1.sim.gui_screen_id == 0u32
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
 
         let buf: [u8; 32] = [0u8; 32]
         let .Some((op0, fl0, len0)) = dual_ring_cmd_pop(cc, mut buf) else { assert false; return }
@@ -7218,18 +7218,18 @@ test "rtw_open_screen_updates_active_screen_and_fails_closed_on_ring_full" {
         assert wire.get_u64_le(buf, 8u64) == marrow.pack_block_pos(10i32, 64i32, -5i32)
 
         // 2. Full or unbound client_cmd ring fails closed without changing active screen or cursor flags.
-        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
         b2.ring_routes.client_cmd = tiny_cc
-        std.hot.box_put<HostBridge>(bh, move b2)
+        rt_slot_put<HostBridge>(bh, move b2)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodCoreLayer(vctx), marrow.BmodUiLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
                 assert !marrow.WorldWrite.open_screen(7u32, 77u16, 0i32, 0i32, 0i32, 0i32)
                 assert marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == 42u32
             }
         }
-        let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
         b3.ring_routes.client_cmd = 0u64
-        std.hot.box_put<HostBridge>(bh, move b3)
+        rt_slot_put<HostBridge>(bh, move b3)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodCoreLayer(vctx), marrow.BmodUiLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
                 assert !marrow.WorldWrite.open_screen(7u32, 88u16, 0i32, 0i32, 0i32, 0i32)
@@ -7238,9 +7238,9 @@ test "rtw_open_screen_updates_active_screen_and_fails_closed_on_ring_full" {
         }
 
         // 3. close_screen clears active_screen_id and screen_open; host-only HF_MC_SCREEN_OPEN still works.
-        let b4: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b4: HostBridge = rt_slot_take<HostBridge>(bh)
         b4.ring_routes.client_cmd = cc
-        std.hot.box_put<HostBridge>(bh, move b4)
+        rt_slot_put<HostBridge>(bh, move b4)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodCoreLayer(vctx), marrow.BmodUiLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
                 assert marrow.WorldWrite.close_screen(0u32)
@@ -7261,17 +7261,17 @@ test "rtw_open_screen_updates_active_screen_and_fails_closed_on_ring_full" {
         }
 
         // 4. Full ring from a closed state does not flip screen_open, active_screen_id, or cursor flags.
-        let b5: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b5: HostBridge = rt_slot_take<HostBridge>(bh)
         b5.ring_routes.client_cmd = tiny_cc
         b5.out_flags = wire.OUT_GRAB_CURSOR
-        std.hot.box_put<HostBridge>(bh, move b5)
+        rt_slot_put<HostBridge>(bh, move b5)
         provide { LiveMrtInvoker(seen) } {
             provide { marrow.BmodCoreLayer(vctx), marrow.BmodUiLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
                 assert !marrow.WorldWrite.open_screen(7u32, 55u16, 0i32, 0i32, 0i32, 0i32)
                 assert !marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == 0u32
             }
         }
-        let b6: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b6: HostBridge = rt_slot_take<HostBridge>(bh)
         assert !b6.screen_open && b6.active_screen_id == 0u32
         assert (b6.out_flags & wire.OUT_UNGRAB_CURSOR) == 0u32
         assert (b6.out_flags & wire.OUT_GRAB_CURSOR) != 0u32
@@ -7281,32 +7281,32 @@ test "rtw_open_screen_updates_active_screen_and_fails_closed_on_ring_full" {
         b6.is_headless_sim = true
         b6.ring_routes.is_dual = true
         b6.ring_routes.client_cmd = tiny_cc
-        std.hot.box_put<HostBridge>(bh, move b6)
+        rt_slot_put<HostBridge>(bh, move b6)
         provide { RuntimeWorld(bh) } {
             assert !RtWorld.open_screen(7u32, 19u16, 0i32, 1i32, 2i32, 3i32)
         }
-        let b7: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b7: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b7.sim.screens.len() == 0u64 && b7.sim.players[0u64].open_screen.is_none()
         assert !b7.sim.gui_screen_open && !b7.screen_open && b7.active_screen_id == 0u32
         b7.ring_routes.is_dual = false
         b7.ring_routes.client_cmd = 0u64
-        std.hot.box_put<HostBridge>(bh, move b7)
+        rt_slot_put<HostBridge>(bh, move b7)
         provide { RuntimeWorld(bh) } {
             assert RtWorld.open_screen(7u32, 19u16, 0i32, 1i32, 2i32, 3i32)
         }
-        let b8: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b8: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b8.screen_open && b8.active_screen_id == 19u32
         assert b8.sim.gui_screen_open && b8.sim.gui_screen_id == 19u32
         assert b8.sim.screens.len() == 1u64 && b8.sim.players[0u64].open_screen.is_some()
-        std.hot.box_put<HostBridge>(bh, move b8)
+        rt_slot_put<HostBridge>(bh, move b8)
         provide { RuntimeWorld(bh) } {
             assert RtWorld.close_screen(7u32)
         }
-        let b9: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b9: HostBridge = rt_slot_take<HostBridge>(bh)
         assert !b9.screen_open && b9.active_screen_id == 0u32
         assert !b9.sim.gui_screen_open && b9.sim.gui_screen_id == 0u32
         assert b9.sim.players[0u64].open_screen.is_none()
-        std.hot.box_put<HostBridge>(bh, move b9)
+        rt_slot_put<HostBridge>(bh, move b9)
     }
 }
 
@@ -7314,7 +7314,7 @@ test "close_screen_preserves_state_on_rejected_command_ring" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
         let cc: u64 = lt_alloc_ring(4096u64)
         let tiny_cc: u64 = lt_alloc_ring(16u64)
@@ -7337,10 +7337,10 @@ test "close_screen_preserves_state_on_rejected_command_ring" {
         assert world_mirror.upsert_player(mut nb.world_mirror.players, lp)
         let p_eid: ai.EntityId = ai.EntityWorld.spawn(mut nb.sim.entities, 1u32, 0i32, 0.0, 64.0, 0.0, 0.3f32, 1.8f32, 20.0f32)
         nb.sim.players.push(marrow.SimPlayer.new(7u32, 0i32, marrow.Vec3d { x: 0.0, y: 64.0, z: 0.0 }, p_eid))
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let slot: u32 = BUILTIN_MOD_COUNT
@@ -7365,23 +7365,23 @@ test "close_screen_preserves_state_on_rejected_command_ring" {
         let drain_buf: [u8; 32] = [0u8; 32]
         assert dual_ring_cmd_pop(cc, mut drain_buf).is_some()
 
-        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         b1.ring_routes.client_cmd = tiny_cc
         b1.sim.gui_screen_open = true
         b1.sim.gui_screen_id = 42u32
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
 
         // RuntimeWorld.close_screen (live) returns false and preserves bridge state and flags.
         provide { RuntimeWorld(bh) } {
             assert !RtWorld.close_screen(7u32)
         }
-        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b2.screen_open && b2.active_screen_id == 42u32
         assert b2.sim.gui_screen_open && b2.sim.gui_screen_id == 42u32
         assert (b2.out_flags & wire.OUT_UNGRAB_CURSOR) != 0u32
         assert (b2.out_flags & wire.OUT_GRAB_CURSOR) == 0u32
         assert b2.sim.screens.len() == 0u64
-        std.hot.box_put<HostBridge>(bh, move b2)
+        rt_slot_put<HostBridge>(bh, move b2)
 
         // WorldWrite.close_screen (vtable and direct layer) returns false and preserves ID and cursor flags.
         provide { LiveMrtInvoker(seen) } {
@@ -7393,7 +7393,7 @@ test "close_screen_preserves_state_on_rejected_command_ring" {
         provide { RuntimeWorldWrite(bh) } {
             assert !marrow.WorldWrite.close_screen(0u32)
         }
-        let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b3.screen_open && b3.active_screen_id == 42u32
         assert b3.sim.gui_screen_open && b3.sim.gui_screen_id == 42u32
         assert (b3.out_flags & wire.OUT_UNGRAB_CURSOR) != 0u32
@@ -7401,14 +7401,14 @@ test "close_screen_preserves_state_on_rejected_command_ring" {
 
         // Unbound dual client_cmd ring also rejects both close paths without mutation.
         b3.ring_routes.client_cmd = 0u64
-        std.hot.box_put<HostBridge>(bh, move b3)
+        rt_slot_put<HostBridge>(bh, move b3)
         provide { RuntimeWorld(bh) } {
             assert !RtWorld.close_screen(7u32)
         }
         provide { RuntimeWorldWrite(bh) } {
             assert !marrow.WorldWrite.close_screen(0u32)
         }
-        let b4: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b4: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b4.screen_open && b4.active_screen_id == 42u32
         assert b4.sim.gui_screen_open && b4.sim.gui_screen_id == 42u32
         assert (b4.out_flags & wire.OUT_UNGRAB_CURSOR) != 0u32
@@ -7416,11 +7416,11 @@ test "close_screen_preserves_state_on_rejected_command_ring" {
 
         // Reattaching a ring with space lets RuntimeWorld.close_screen succeed and emit CMD_OPEN_SCREEN.
         b4.ring_routes.client_cmd = cc
-        std.hot.box_put<HostBridge>(bh, move b4)
+        rt_slot_put<HostBridge>(bh, move b4)
         provide { RuntimeWorld(bh) } {
             assert RtWorld.close_screen(7u32)
         }
-        let b5: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b5: HostBridge = rt_slot_take<HostBridge>(bh)
         assert !b5.screen_open && b5.active_screen_id == 0u32
         let .Some((op_w, fl_w, len_w)) = dual_ring_cmd_pop(cc, mut drain_buf) else { assert false; return }
         assert op_w == wire.CMD_OPEN_SCREEN && fl_w == 0u16 && len_w == 16u64
@@ -7431,19 +7431,19 @@ test "close_screen_preserves_state_on_rejected_command_ring" {
         b5.sim.gui_screen_open = false
         b5.sim.gui_screen_id = 0u32
         b5.out_flags = wire.OUT_GRAB_CURSOR
-        std.hot.box_put<HostBridge>(bh, move b5)
+        rt_slot_put<HostBridge>(bh, move b5)
         provide { RuntimeWorld(bh) } {
             assert RtWorld.open_screen(7u32, 42u16, 0i32, 3i32, 4i32, 5i32)
         }
         assert dual_ring_cmd_pop(cc, mut drain_buf).is_some()
-        let b6: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b6: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b6.sim.screens.len() == 1u64
         b6.ring_routes.client_cmd = tiny_cc
-        std.hot.box_put<HostBridge>(bh, move b6)
+        rt_slot_put<HostBridge>(bh, move b6)
         provide { RuntimeWorld(bh) } {
             assert !RtWorld.close_screen(7u32)
         }
-        let b7: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b7: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b7.screen_open && b7.active_screen_id == 42u32
         assert b7.sim.gui_screen_open && b7.sim.gui_screen_id == 42u32
         assert b7.sim.players[0u64].open_screen.is_some()
@@ -7453,17 +7453,17 @@ test "close_screen_preserves_state_on_rejected_command_ring" {
 
         // Reattaching space lets simulation close succeed and emit the single close event.
         b7.ring_routes.client_cmd = cc
-        std.hot.box_put<HostBridge>(bh, move b7)
+        rt_slot_put<HostBridge>(bh, move b7)
         provide { RuntimeWorld(bh) } {
             assert RtWorld.close_screen(7u32)
         }
-        let b8: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b8: HostBridge = rt_slot_take<HostBridge>(bh)
         assert !b8.screen_open && b8.active_screen_id == 0u32
         assert !b8.sim.gui_screen_open && b8.sim.gui_screen_id == 0u32
         assert b8.sim.players[0u64].open_screen.is_none()
         assert b8.sim.screens.len() == 2u64
         assert !b8.sim.screens[1u64].opened
-        std.hot.box_put<HostBridge>(bh, move b8)
+        rt_slot_put<HostBridge>(bh, move b8)
         let .Some((op_s, fl_s, len_s)) = dual_ring_cmd_pop(cc, mut drain_buf) else { assert false; return }
         assert op_s == wire.CMD_OPEN_SCREEN && fl_s == 0u16 && len_s == 16u64
         assert wire.get_u16_le(drain_buf, 0u64) == 7u16 && wire.get_u16_le(drain_buf, 2u64) == 0u16
@@ -7498,7 +7498,7 @@ test "v245_op_ui_sprite_lazy_loads_vfs_and_atlas_and_caches_misses" {
         let b: HostBridge = HostBridge.new()
         b.clot_addrs[0u64] = clot_addr
         b.clot_lens[0u64] = img.len()
-        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
         rt_gl_aux_reset_offline()
         let ah: u64 = rt_gl_aux_ensure_slot()
         defer rt_gl_aux_reset_offline()
@@ -7541,10 +7541,10 @@ test "v245_op_ui_sprite_lazy_loads_vfs_and_atlas_and_caches_misses" {
         let img2: Vec<u8> = cb2.finish()
         let clot_addr2: u64 = test_alloc_copy(img2.view_of())
         defer RtC.mrt_free(clot_addr2)
-        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
         b2.clot_addrs[0u64] = clot_addr2
         b2.clot_lens[0u64] = img2.len()
-        std.hot.box_put<HostBridge>(bh, move b2)
+        rt_slot_put<HostBridge>(bh, move b2)
         assert svc_dispatch_ui_bytes_aux(mut ctx, bh, ah, marrow.OP_UI_SPRITE, req, out_addr, 4u32) == 1i32
         sys.SysC.msys_mem_copy(out_addr, mut out_b)
         assert out_b[0u64] == 0u8
@@ -8209,7 +8209,7 @@ test "f1_port_mirror_ring_sync_and_xxh64_storage_transfer" {
         assert dual_ring_push(pm_addr, wire_buf)
 
         assert rtw_port_slot_count(mut b, 0i32, -12i32, 64i32, -7i32, world_mirror.FACE_EAST) == 3u32
-        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
         provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
             let s0: marrow.StackHandle = marrow.WorldRead.port_slot_get(0i32, -12i32, 64i32, -7i32, world_mirror.FACE_EAST, 0u16)
             assert s0.key.bits == h_iron && s0.amount == 16i64
@@ -8246,7 +8246,7 @@ test "f1_port_mirror_ring_sync_and_xxh64_storage_transfer" {
             0i32, world_mirror.FACE_NONE, world_mirror.PORT_KIND_ITEM, pos64, 2u64, rm_slots, mut rm_buf,
         ) == 24u64
         assert dual_ring_push(pm_addr, rm_buf)
-        let b_done: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_done: HostBridge = rt_slot_take<HostBridge>(bh)
         assert rtw_port_slot_count(mut b_done, 0i32, -12i32, 64i32, -7i32, world_mirror.FACE_EAST) == 0u32
         // Clearing CFG_PORT_MIRROR_RING resets cached ring binding.
         b_done.config.insert(CFG_PORT_MIRROR_RING.clone(), "")
@@ -8271,7 +8271,7 @@ test "f1_drop_item_accepts_canonical_xxh64_and_known_zero_id_hash" {
         b.ring_routes.is_dual = true
         b.ring_routes.server_cmd = sc
         rt_register_item_id_name(mut b, h_known_zero_id, "demo:special_zero_id")
-        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
         let pos: marrow.Vec3d = marrow.Vec3d { x: 2.5f64, y: 65.0f64, z: -1.5f64 }
 
         provide { RuntimeWorldWrite(bh) } {
@@ -8288,7 +8288,7 @@ test "f1_drop_item_accepts_canonical_xxh64_and_known_zero_id_hash" {
         assert op1 == wire.CMD_DROP_ITEMS && l1 == 32u32 && wire.get_u64_le(out, 16u64) == h_real
         let .Some((op2, _f2, l2)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
         assert op2 == wire.CMD_DROP_ITEMS && l2 == 32u32 && wire.get_u64_le(out, 16u64) == h_known_zero_id
-        let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
     }
 }
 
@@ -8296,10 +8296,10 @@ test "f1_net_send_server_sender_stamp_and_peek_targeted_pop" {
     provide { sys.SysC, RtC } {
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         defer {
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
         let arena: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
         let frame: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
@@ -8319,7 +8319,7 @@ test "f1_net_send_server_sender_stamp_and_peek_targeted_pop" {
         b0.frame_addr = frame
         b0.local_player_entity_id = 0x1000_0000_0000_004Du64
         b0.is_server_hook = false
-        std.hot.box_put<HostBridge>(bh, move b0)
+        rt_slot_put<HostBridge>(bh, move b0)
 
         let ch_a: u64 = marrow.channel_hash("marrow:chan_a")
         let ch_b: u64 = marrow.channel_hash("marrow:recipe_transfer")
@@ -8328,9 +8328,9 @@ test "f1_net_send_server_sender_stamp_and_peek_targeted_pop" {
             assert RtHost.send_server(ch_a, "one")
         }
         // Clear cached local_player_entity_id so send_server falls back to HF_LOCAL_PLAYER_ENTITY (99).
-        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         b1.local_player_entity_id = 0u64
-        std.hot.box_put<HostBridge>(bh, move b1)
+        rt_slot_put<HostBridge>(bh, move b1)
         let send_req: Vec<u8> = marrow.encode_channel_payload_req(ch_b, "two")
         let bool_out: [u8; 4] = [0u8; 4]
         assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot, marrow.OP_NET_SEND_SERVER, send_req.view_of(), mut bool_out) == 1i32
@@ -8340,9 +8340,9 @@ test "f1_net_send_server_sender_stamp_and_peek_targeted_pop" {
         }
 
         // Switch to server hook to inspect C2S ring.
-        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
         b2.is_server_hook = true
-        std.hot.box_put<HostBridge>(bh, move b2)
+        rt_slot_put<HostBridge>(bh, move b2)
 
         let pbuf: [u8; 16] = [0u8; 16]
         let .Some((h_ch, h_sid, h_len)) = raw_packet_peek_head(arena + wire.PACKET_C2S_OFF, mut pbuf) else { assert false; return }
@@ -8529,11 +8529,11 @@ test "per_slot_fused_pack_isolates_trapping_child_and_reports_quarantine" {
             rt_gl_aux_reset_offline()
         }
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_slot_put<HostBridge>(bh, HostBridge.new())
         defer {
-            let _mine: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _mine: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
@@ -8598,7 +8598,7 @@ test "per_slot_fused_pack_isolates_trapping_child_and_reports_quarantine" {
             assert core.loader.slots[10u64].active && core.loader.slots[11u64].active
 
             // Set per-slot state handles and PortBus endpoints, then verify active WORLD_READ cap from sibling gamma.
-            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let b0: HostBridge = rt_slot_take<HostBridge>(bh)
             rt_state_handle_set(mut b0, 8u32, 100u64)
             rt_state_handle_set(mut b0, 9u32, 200u64)
             rt_state_handle_set(mut b0, 10u32, 300u64)
@@ -8609,7 +8609,7 @@ test "per_slot_fused_pack_isolates_trapping_child_and_reports_quarantine" {
             assert rtw_port_register_for(mut b0, 11u16, 0i32, 4i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64)
             sync_loader_mods_into_tables(mut core, mut b0)
             assert (compute_active_caps(core, b0.mods) & wire.ABI_CAP_WORLD_READ) != 0u64
-            std.hot.box_put<HostBridge>(bh, move b0)
+            rt_slot_put<HostBridge>(bh, move b0)
 
             // 3 traps at t = 10s, 20s, 30s and frames 100, 250, 400 (> 60 frames apart, within 60s).
             let ts: [u64; 3] = [10_000_000_000u64, 20_000_000_000u64, 30_000_000_000u64]
@@ -8644,14 +8644,14 @@ test "per_slot_fused_pack_isolates_trapping_child_and_reports_quarantine" {
             std.hot.box_put<MockPerSlotState>(st_h, move st1)
 
             // Only slot 9 lost its state handle and port; mod_id is retained until unload.
-            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let b1: HostBridge = rt_slot_take<HostBridge>(bh)
             assert rt_state_handle_get(b1, 8u32) == 100u64
             assert rt_state_handle_get(b1, 9u32) == 0u64
             assert rt_state_handle_get(b1, 10u32) == 300u64
             assert rt_state_handle_get(b1, 11u32) == 400u64
             assert world_mirror.PortBus.len(b1.port_bus) == 3u64
             assert rt_slot_mod_id_get(b1, 9u32) == "trapper"
-            std.hot.box_put<HostBridge>(bh, move b1)
+            rt_slot_put<HostBridge>(bh, move b1)
 
             // GET /state and GET /logs report trap_count=3, quarantined_count=1, and all 3 trap entries for "trapper".
             let state_resp: str = lt_agent_get(mut core.agent, mut core.frame, core.gpu, "/state")
@@ -8701,9 +8701,9 @@ test "per_slot_fused_pack_isolates_trapping_child_and_reports_quarantine" {
         }
         assert unload_bmod_slot(mut core.loader, 8u32)
         assert !core.loader.per_slot_dispatch[8u64]
-        let b_end: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_end: HostBridge = rt_slot_take<HostBridge>(bh)
         assert rt_slot_mod_id_get(b_end, 9u32) == ""
-        std.hot.box_put<HostBridge>(bh, move b_end)
+        rt_slot_put<HostBridge>(bh, move b_end)
     }
 }
 
@@ -8719,11 +8719,11 @@ test "per_slot_fused_pack_root_quarantine_keeps_siblings_and_dyn_slot" {
             rt_gl_aux_reset_offline()
         }
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_slot_put<HostBridge>(bh, HostBridge.new())
         defer {
-            let _mine: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _mine: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let all: u64 = abi_vtable.SVC_ALL_MASK
@@ -8905,11 +8905,11 @@ test "saved_state_survives_trap_quarantine_and_updates_on_clean_reload" {
             rt_gl_aux_reset_offline()
         }
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_slot_put<HostBridge>(bh, HostBridge.new())
         defer {
-            let _mine: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _mine: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
         let st_h: u64 = std.hot.box_new<MockSavedState>(MockSavedState {
             loaded: Vec.filled<str>(256u64, ""),
@@ -8953,9 +8953,9 @@ test "saved_state_survives_trap_quarantine_and_updates_on_clean_reload" {
             assert bytes_to_str(core.loader.slots[idx].saved_state.view_of()) == "good-v1"
 
             // Give v2 a live state handle, then trap 3 times within 60s into quarantine.
-            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let b0: HostBridge = rt_slot_take<HostBridge>(bh)
             rt_state_handle_set(mut b0, slot, 42u64)
-            std.hot.box_put<HostBridge>(bh, move b0)
+            rt_slot_put<HostBridge>(bh, move b0)
             lt_set_clock(now_h, 10_000_000_000u64)
             let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
             lt_set_clock(now_h, 20_000_000_000u64)
@@ -8964,9 +8964,9 @@ test "saved_state_survives_trap_quarantine_and_updates_on_clean_reload" {
             let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
             assert !core.loader.slots[idx].active && core.loader.slots[idx].quarantined
             assert core.loader.quarantined_count == 1u32
-            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let b1: HostBridge = rt_slot_take<HostBridge>(bh)
             assert rt_state_handle_get(b1, slot) == 0u64
-            std.hot.box_put<HostBridge>(bh, move b1)
+            rt_slot_put<HostBridge>(bh, move b1)
 
             // A failed recovery build keeps the 7-byte snapshot intact.
             match reload_slot_with_dyn(mut core, slot, "bad.so") {
@@ -9129,11 +9129,11 @@ test "per_slot_fused_pack_merges_fresh_sibling_state_with_quarantined_saved_stat
             rt_gl_aux_reset_offline()
         }
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_slot_put<HostBridge>(bh, HostBridge.new())
         defer {
-            let _mine: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _mine: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
         let init_payloads: Vec<str> = Vec.new<str>()
         init_payloads.push("a1")
@@ -9274,9 +9274,9 @@ test "issue_101_entity_mirror_ring_and_locomotion" {
         let gem: world_mirror.MirrorStack = world_mirror.MirrorStack { item_hash: 0xABCDu64, count: 5i32, max_stack: 64i32, meta_id: 2u32 }
         assert world_mirror.set_player_slot(mut b.world_mirror.players, p_local, 1u8, gem, 4u32)
 
-        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
         defer {
-            let _dropped: bool = std.hot.try_box_drop<HostBridge>(bh)
+            let _dropped: bool = rt_slot_try_drop<HostBridge>(bh)
         }
 
         let bmin: marrow.Vec3d = marrow.Vec3d { x: -10.0f64, y: 60.0f64, z: -10.0f64 }
@@ -9365,12 +9365,12 @@ test "issue_101_entity_mirror_ring_and_locomotion" {
         let .Some((op6, _f6, n6)) = dual_ring_cmd_pop(sc, mut cbuf) else { assert false; return }
         assert op6 == wire.CMD_ENTITY_DESPAWN && n6 == 8u32 && wire.get_u64_le(cbuf, 0u64) == transient_id.bits
 
-        let b_done: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_done: HostBridge = rt_slot_take<HostBridge>(bh)
         assert (b_done.out_flags & wire.OUT_MOVEMENT_OVERRIDE) != 0u32
         b_done.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "")
         assert rt_sync_entity_mirror_from_bridge(mut b_done) == 0u32
         assert b_done.entity_mirror_ring_addr == 0u64 && b_done.entity_mirror_ring_len == 0u64
-        std.hot.box_put<HostBridge>(bh, move b_done)
+        rt_slot_put<HostBridge>(bh, move b_done)
     }
 }
 
@@ -9383,7 +9383,7 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
 
         ensure_slots()
         let bh: u64 = bridge_handle()
-        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
         let nb: HostBridge = HostBridge.new()
         let cc: u64 = lt_alloc_ring(4096u64)
         let sc: u64 = lt_alloc_ring(4096u64)
@@ -9395,10 +9395,10 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
         nb.view_yaw = 123.5f32
         nb.view_pitch = -14.25f32
         nb.has_view_angles = true
-        std.hot.box_put<HostBridge>(bh, move nb)
+        rt_slot_put<HostBridge>(bh, move nb)
         defer {
-            let _drop: HostBridge = std.hot.box_take<HostBridge>(bh)
-            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
         }
 
         let slot_a: u32 = 2u32
@@ -9428,15 +9428,15 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
         assert (manifest.hook_allowed_svc_mask(manifest.HOOK_SERVER_TICK) & abi_vtable.SVC_BIT_INPUT_WRITE) == 0u64
         assert (manifest.hook_allowed_svc_mask(manifest.HOOK_CLIENT_TICK) & abi_vtable.SVC_BIT_INPUT_WRITE) != 0u64
         {
-            let bs: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let bs: HostBridge = rt_slot_take<HostBridge>(bh)
             bs.is_server_hook = true
-            std.hot.box_put<HostBridge>(bh, move bs)
+            rt_slot_put<HostBridge>(bh, move bs)
         }
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_fwd_on, mut empty_out) == abi_vtable.SVC_ERR_DENIED
         {
-            let bs: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let bs: HostBridge = rt_slot_take<HostBridge>(bh)
             bs.is_server_hook = false
-            std.hot.box_put<HostBridge>(bh, move bs)
+            rt_slot_put<HostBridge>(bh, move bs)
         }
 
         // 3. Invalid action IDs, bad held byte, and NaN/Inf turn deltas return SVC_ERR_BAD_ARG.
@@ -9479,12 +9479,12 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_TURN_VIEW, turn_a, mut empty_out) == abi_vtable.SVC_ERR_OK
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_TURN_VIEW, turn_b, mut empty_out) == abi_vtable.SVC_ERR_OK
         {
-            let bf: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let bf: HostBridge = rt_slot_take<HostBridge>(bh)
             assert rt_flush_pending_input_write(mut bf)
             // Second flush with unchanged hold and drained clicks/turns emits nothing.
             assert rt_flush_pending_input_write(mut bf)
             rt_advance_bridge_key_edges(mut bf)
-            std.hot.box_put<HostBridge>(bh, move bf)
+            rt_slot_put<HostBridge>(bh, move bf)
         }
         let cbuf: [u8; 32] = [0u8; 32]
         let .Some((op1, _fl1, n1)) = dual_ring_cmd_pop(cc, mut cbuf) else { assert false; return }
@@ -9504,11 +9504,11 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_ACTION_CLICK, req_atk, mut empty_out) == abi_vtable.SVC_ERR_OK
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_TURN_VIEW, turn_b, mut empty_out) == abi_vtable.SVC_ERR_OK
         {
-            let bf: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let bf: HostBridge = rt_slot_take<HostBridge>(bh)
             bf.screen_open = true
             assert rt_flush_pending_input_write(mut bf)
             bf.screen_open = false
-            std.hot.box_put<HostBridge>(bh, move bf)
+            rt_slot_put<HostBridge>(bh, move bf)
         }
         let .Some((op2, _fl2, n2)) = dual_ring_cmd_pop(cc, mut cbuf) else { assert false; return }
         assert op2 == wire.CMD_INPUT_WRITE && n2 == 16u32
@@ -9527,13 +9527,13 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_TURN_VIEW, turn_b, mut empty_out) == abi_vtable.SVC_ERR_OK
         quarantine_slot(mut ldr, slot_b, "boom")
         {
-            let bc: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
             assert bc.mod_held_actions[slot_b.to_u64()] == 0u32
             assert bc.mod_click_actions[slot_b.to_u64()] == 0u32
             assert bc.mod_turn_dyaw[slot_b.to_u64()] == 0.0f32
             assert bc.mod_turn_dpitch[slot_b.to_u64()] == 0.0f32
             assert bc.mod_held_union == (1u32 << 4u32)
-            std.hot.box_put<HostBridge>(bh, move bc)
+            rt_slot_put<HostBridge>(bh, move bc)
         }
 
         // 8. Reload-range helper and unload_bmod_slot clear slot_a's hold while keeping physical raw_actions.
@@ -9541,20 +9541,20 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_TURN_VIEW, turn_a, mut empty_out) == abi_vtable.SVC_ERR_OK
         clear_bridge_input_write_range(slot_a, 1u32)
         {
-            let bc: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
             assert bc.mod_held_union == 0u32
             assert bc.mod_click_actions[slot_a.to_u64()] == 0u32
             assert bc.mod_turn_dyaw[slot_a.to_u64()] == 0.0f32
             bc.raw_actions = 1u32 << 4u32
-            std.hot.box_put<HostBridge>(bh, move bc)
+            rt_slot_put<HostBridge>(bh, move bc)
         }
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_jump_on, mut empty_out) == abi_vtable.SVC_ERR_OK
         assert unload_bmod_slot(mut ldr, slot_a)
         {
-            let bc: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
             assert bc.mod_held_union == 0u32
             assert rt_input_effective_actions(bc) == (1u32 << 4u32)
-            std.hot.box_put<HostBridge>(bh, move bc)
+            rt_slot_put<HostBridge>(bh, move bc)
         }
 
         // 9. EV_ACTION_STATE updates RuntimeCore raw_actions, rising-edge taps, and finite view angles.
@@ -9613,11 +9613,11 @@ test "issue_123_menu_mirror_and_menu_write_vtable" {
         b0.diag_ring_addr = dg_addr
         b0.config.insert(CFG_MENU_MIRROR_RING.clone(), "${mm_addr}:${mm_len}")
         b0.config.insert(CFG_MENU_ACTION_RING.clone(), "${ma_addr}:${ma_len}")
-        let bh: u64 = std.hot.box_new<HostBridge>(move b0)
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
         RtC.mrt_slot_set(SLOT_BRIDGE, bh)
         defer {
             RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
         }
 
         let slot_a: u32 = 4u32
@@ -9747,16 +9747,16 @@ test "issue_123_menu_mirror_and_menu_write_vtable" {
         RtC.mrt_slot_caps_set(slot_a, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
         assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_CLICK, click_req, mut bool_out) == abi_vtable.SVC_ERR_DENIED
         RtC.mrt_slot_caps_set(slot_a, full_caps, BMOD_SLOT_FLAG_ACTIVE)
-        let b_srv: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_srv: HostBridge = rt_slot_take<HostBridge>(bh)
         b_srv.is_server_hook = true
-        std.hot.box_put<HostBridge>(bh, move b_srv)
+        rt_slot_put<HostBridge>(bh, move b_srv)
         assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_CLICK, click_req, mut bool_out) == abi_vtable.SVC_ERR_DENIED
-        let b_cli: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_cli: HostBridge = rt_slot_take<HostBridge>(bh)
         b_cli.is_server_hook = false
         // Flush the 4 valid FIFO actions to MMA1 ring and verify exact order and encoding.
         assert rt_flush_pending_menu_actions(mut b_cli) == 4u64
         assert b_cli.menu.pending.len() == 0u64
-        std.hot.box_put<HostBridge>(bh, move b_cli)
+        rt_slot_put<HostBridge>(bh, move b_cli)
 
         let act_buf: [u8; 24] = [0u8; 24]
         assert dual_ring_pop(ma_addr, mut act_buf) == 24i64
@@ -9791,12 +9791,12 @@ test "issue_123_menu_mirror_and_menu_write_vtable" {
             }
         }
         quarantine_slot(mut ldr, slot_a, "test trap")
-        let b_q: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_q: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_q.menu.pending.len() == 1u64 && b_q.menu.pending[0u64].mod_slot == slot_b
-        std.hot.box_put<HostBridge>(bh, move b_q)
+        rt_slot_put<HostBridge>(bh, move b_q)
 
         assert unload_bmod_slot(mut ldr, slot_b)
-        let b_u: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_u: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_u.menu.pending.len() == 0u64
 
         // 7. Queue drops on container_id change and on menu close (MMN1 closed record).
@@ -9833,7 +9833,7 @@ test "issue_123_menu_mirror_and_menu_write_vtable" {
         b_u.config.insert(CFG_MENU_MIRROR_RING.clone(), "")
         assert rt_sync_menu_mirror_from_bridge(mut b_u) == 0u32
         assert b_u.menu_mirror_ring_addr == 0u64
-        std.hot.box_put<HostBridge>(bh, move b_u)
+        rt_slot_put<HostBridge>(bh, move b_u)
     }
 }
 
@@ -9856,11 +9856,11 @@ test "issue_123_merchant_offers_and_select_trade_vtable" {
         let b0: HostBridge = HostBridge.new()
         b0.config.insert(CFG_MENU_MIRROR_RING.clone(), "${mm_addr}:${mm_len}")
         b0.config.insert(CFG_MENU_ACTION_RING.clone(), "${ma_addr}:${ma_len}")
-        let bh: u64 = std.hot.box_new<HostBridge>(move b0)
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
         RtC.mrt_slot_set(SLOT_BRIDGE, bh)
         defer {
             RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
-            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
         }
 
         let slot_a: u32 = 6u32
@@ -9968,10 +9968,10 @@ test "issue_123_merchant_offers_and_select_trade_vtable" {
         // Corrupt offer flags bit must be rejected without mutating existing state.
         let bad_buf: [u8; 512] = small_buf
         wire.put_u32_le(mut bad_buf, 64u64 + 100u64, 0x2u32)
-        let b_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_chk: HostBridge = rt_slot_take<HostBridge>(bh)
         assert !rt_menu_apply_snapshot(mut b_chk.menu, bad_buf[0u64..mn])
         assert b_chk.menu.info == .Some(chest_info)
-        std.hot.box_put<HostBridge>(bh, move b_chk)
+        rt_slot_put<HostBridge>(bh, move b_chk)
 
         assert dual_ring_push(mm_addr, small_buf[0u64..mn])
 
@@ -10004,15 +10004,15 @@ test "issue_123_merchant_offers_and_select_trade_vtable" {
         assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_SELECT_TRADE, sel_req, mut bool_out) == abi_vtable.SVC_ERR_DENIED
         RtC.mrt_slot_caps_set(slot_a, full_caps, BMOD_SLOT_FLAG_ACTIVE)
 
-        let b_srv: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_srv: HostBridge = rt_slot_take<HostBridge>(bh)
         b_srv.is_server_hook = true
-        std.hot.box_put<HostBridge>(bh, move b_srv)
+        rt_slot_put<HostBridge>(bh, move b_srv)
         assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_SELECT_TRADE, sel_req, mut bool_out) == abi_vtable.SVC_ERR_DENIED
 
-        let b_fl: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_fl: HostBridge = rt_slot_take<HostBridge>(bh)
         b_fl.is_server_hook = false
         assert rt_flush_pending_menu_actions(mut b_fl) == 1u64
-        std.hot.box_put<HostBridge>(bh, move b_fl)
+        rt_slot_put<HostBridge>(bh, move b_fl)
 
         let act_buf: [u8; 24] = [0u8; 24]
         assert dual_ring_pop(ma_addr, mut act_buf) == 24i64
@@ -10060,13 +10060,13 @@ test "issue_123_merchant_offers_and_select_trade_vtable" {
             }
         }
         quarantine_slot(mut ldr, slot_a, "merchant trap")
-        let b_q: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_q: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_q.menu.pending.len() == 1u64
             && b_q.menu.pending[0u64].mod_slot == slot_b
             && b_q.menu.pending[0u64].op == MMA1_OP_SELECT_TRADE
         assert rtw_close_screen(mut b_q)
         assert b_q.menu.offers.len() == 0u64 && b_q.menu.pending.len() == 0u64
-        std.hot.box_put<HostBridge>(bh, move b_q)
+        rt_slot_put<HostBridge>(bh, move b_q)
     }
 }
 

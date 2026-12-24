@@ -622,7 +622,7 @@ test "RuntimeWorld, RuntimeWorldRead, RuntimeWorldWrite, and RuntimeSave back on
         b.sim.dims.push(move decoy_dim)
 
         let _inv_up: bool = rt_sync_live_world_from_frame(mut core, mut b, f_addr)
-        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
 
         provide { RuntimeWorld(bh), RuntimeWorldRead(bh), RuntimeWorldWrite(bh), RuntimeSave(bh) } {
             assert RtWorld.get_block(0i32, 5i32, 64i32, 5i32) == 123u32
@@ -665,7 +665,7 @@ test "RuntimeWorld, RuntimeWorldRead, RuntimeWorldWrite, and RuntimeSave back on
             assert marrow.Save.cfg_get("siphon.rate", "0") == "42"
         }
 
-        let b_done: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_done: HostBridge = rt_slot_take<HostBridge>(bh)
         // Confirm b.sim.save_blobs remained completely untouched in live mode.
         assert b_done.sim.save_blobs.get_view(0xCAFEu64) is .None
         assert rt_get_block(b_done.sim, 0i32, 6i32, 64i32, 5i32) == 0u32
@@ -722,7 +722,7 @@ test "offline HostBridge with frame_addr=0 retains explicit b.sim fallback" {
     provide { sys.SysC } {
         let b: HostBridge = HostBridge.new()
         assert b.frame_addr == 0u64 && b.is_headless_sim
-        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
         provide { RuntimeWorld(bh), RuntimeSave(bh) } {
             RtWorld.set_block(0i32, 1i32, 2i32, 3i32, 88u32)
             assert RtWorld.get_block(0i32, 1i32, 2i32, 3i32) == 88u32
@@ -899,8 +899,8 @@ test "svc OP_ASSETS_ASSET_EXISTS checks mmap generation and fails closed on stal
         let sim_h: u64 = std.hash.xxh64("demo:sim_only.txt", 0u64)
         let miss_h: u64 = std.hash.xxh64("demo:missing.txt", 0u64)
 
-        let bh: u64 = std.hot.box_new_shared<HostBridge>(HostBridge.new())
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bh: u64 = rt_slot_new<HostBridge>(HostBridge.new())
+        let b: HostBridge = rt_slot_take<HostBridge>(bh)
         b.clot_addrs[slot_a.to_u64()] = sys.SysC.msys_mmap_addr(slot_a)
         b.clot_lens[slot_a.to_u64()] = sz_a.to_u64()
         b.clot_gens[slot_a.to_u64()] = gen_a
@@ -911,7 +911,7 @@ test "svc OP_ASSETS_ASSET_EXISTS checks mmap generation and fails closed on stal
         b.sim.assets.insert(shared_h, move fb_shared)
         let fb_sim: Vec<u8> = ['o', 'k']
         b.sim.assets.insert(sim_h, move fb_sim)
-        std.hot.box_put<HostBridge>(bh, move b)
+        rt_slot_put<HostBridge>(bh, move b)
 
         // Live generation: non-empty, 0-byte, and sim-only assets report true; missing reports false.
         assert rt_svc_asset_exists(bh, out_addr, shared_h)
@@ -931,11 +931,11 @@ test "svc OP_ASSETS_ASSET_EXISTS checks mmap generation and fails closed on stal
         assert gen_c != 0u64 && gen_c != gen_a
         assert !rt_svc_asset_exists(bh, out_addr, shared_h)
 
-        let bu: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bu: HostBridge = rt_slot_take<HostBridge>(bh)
         bu.clot_addrs[slot_a.to_u64()] = sys.SysC.msys_mmap_addr(slot_a)
         bu.clot_lens[slot_a.to_u64()] = raw_c.len()
         bu.clot_gens[slot_a.to_u64()] = gen_c
-        std.hot.box_put<HostBridge>(bh, move bu)
+        rt_slot_put<HostBridge>(bh, move bu)
 
         assert rt_svc_asset_exists(bh, out_addr, shared_h)
         assert !rt_svc_asset_exists(bh, out_addr, empty_h)
@@ -1233,11 +1233,11 @@ test "msav dynamic mod rejoin preserves 3929B blob across slot shift without dup
         b1.active_mod_slot = dyn_slot
         b1.active_mod_id = "enderio"
         rt_borrow_live_world(mut c1, mut b1)
-        let bh1: u64 = std.hot.box_new_shared<HostBridge>(move b1)
+        let bh1: u64 = rt_slot_new<HostBridge>(move b1)
         provide { RuntimeSave(bh1) } {
             assert marrow.Save.save_blob(key, payload_v1.view_of())
         }
-        let b1_end: HostBridge = std.hot.box_take<HostBridge>(bh1)
+        let b1_end: HostBridge = rt_slot_take<HostBridge>(bh1)
         rt_commit_live_world_to_core(mut c1, mut b1_end)
         assert c1.save_blobs.mod_ids[dyn_slot.to_u64()] == "enderio"
         assert rt_test_count_save_slots(c1.save_blobs, "enderio") == 1u32
@@ -1254,7 +1254,7 @@ test "msav dynamic mod rejoin preserves 3929B blob across slot shift without dup
         b2.active_mod_slot = dyn_slot
         b2.active_mod_id = "enderio"
         rt_borrow_live_world(mut c2, mut b2)
-        let bh2: u64 = std.hot.box_new_shared<HostBridge>(move b2)
+        let bh2: u64 = rt_slot_new<HostBridge>(move b2)
         provide { RuntimeSave(bh2), RuntimeWorld(bh2) } {
             let rbuf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
             let got_save: i64 = marrow.Save.load_blob(key, mut rbuf.view_of_mut())
@@ -1269,7 +1269,7 @@ test "msav dynamic mod rejoin preserves 3929B blob across slot shift without dup
             // Re-save must update the existing slot 0 rather than creating a duplicate at slot 12.
             assert marrow.Save.save_blob(key, payload_v2.view_of())
         }
-        let b2_end: HostBridge = std.hot.box_take<HostBridge>(bh2)
+        let b2_end: HostBridge = rt_slot_take<HostBridge>(bh2)
         rt_commit_live_world_to_core(mut c2, mut b2_end)
         assert rt_test_count_save_slots(c2.save_blobs, "enderio") == 1u32
         assert c2.save_blobs.mod_ids[0u64] == "enderio"
@@ -1312,79 +1312,79 @@ test "msav slot resolution prevents clobbering between dynamic mods and built-in
         rt_slot_mod_id_set(mut b, 1u32, "mekanism")
         rt_test_register_dyn_mod(mut b, 12u32, "enderio")
         rt_borrow_live_world(mut core, mut b)
-        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
 
         provide { RuntimeSave(bh) } {
             // Unloaded dynamic mod at active_mod_slot = 0 gets -1 on read without stealing slot 0.
-            let bs0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let bs0: HostBridge = rt_slot_take<HostBridge>(bh)
             bs0.active_mod_slot = 0u32
             bs0.active_mod_id = "refinedstorage"
-            std.hot.box_put<HostBridge>(bh, move bs0)
+            rt_slot_put<HostBridge>(bh, move bs0)
             let tmp: [u8; 64] = [0u8; 64]
             assert marrow.Save.load_blob(1u64, mut tmp) == -1i64
             assert marrow.Save.save_blob(1u64, "rs-grid-state")
 
             // Second dynamic mod at active_mod_slot = 1 (empty) takes its own slot without clobbering 0.
-            let bs1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let bs1: HostBridge = rt_slot_take<HostBridge>(bh)
             bs1.active_mod_slot = 1u32
             bs1.active_mod_id = "mekanism"
-            std.hot.box_put<HostBridge>(bh, move bs1)
+            rt_slot_put<HostBridge>(bh, move bs1)
             assert marrow.Save.save_blob(1u64, "mek-turbine-ok")
 
             // Built-in mod bloodstream (slot 0) must not clobber enderio loaded into slot 0.
-            let bs2: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let bs2: HostBridge = rt_slot_take<HostBridge>(bh)
             bs2.active_mod_slot = 0u32
             bs2.active_mod_id = "bloodstream"
-            std.hot.box_put<HostBridge>(bh, move bs2)
+            rt_slot_put<HostBridge>(bh, move bs2)
             assert marrow.Save.load_blob(1u64, mut tmp) == -1i64
             assert marrow.Save.save_blob(1u64, "bs-profile-ok")
 
             // Built-in mod siphon (slot 4, empty) still uses its preferred slot 4.
-            let bs3: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let bs3: HostBridge = rt_slot_take<HostBridge>(bh)
             bs3.active_mod_slot = NO_ACTIVE_MOD_SLOT
             bs3.active_mod_id = "siphon"
-            std.hot.box_put<HostBridge>(bh, move bs3)
+            rt_slot_put<HostBridge>(bh, move bs3)
             assert marrow.Save.save_blob(1u64, "siphon-ok")
 
             // Legacy empty active_mod_id still returns None (-1 / false).
-            let bs4: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let bs4: HostBridge = rt_slot_take<HostBridge>(bh)
             bs4.active_mod_slot = 0u32
             bs4.active_mod_id = ""
-            std.hot.box_put<HostBridge>(bh, move bs4)
+            rt_slot_put<HostBridge>(bh, move bs4)
             assert marrow.Save.load_blob(1u64, mut tmp) == -1i64
             assert !marrow.Save.save_blob(1u64, "should-reject")
 
             // Verify every mod still reads back its exact own payload.
-            let be: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let be: HostBridge = rt_slot_take<HostBridge>(bh)
             be.active_mod_slot = 12u32
             be.active_mod_id = "enderio"
-            std.hot.box_put<HostBridge>(bh, move be)
+            rt_slot_put<HostBridge>(bh, move be)
             assert marrow.Save.load_blob(1u64, mut tmp) == 15i64
             assert bytes_to_str(tmp[0u64..15u64]) == "eio-conduits-ok"
 
-            let br: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let br: HostBridge = rt_slot_take<HostBridge>(bh)
             br.active_mod_slot = 0u32
             br.active_mod_id = "refinedstorage"
-            std.hot.box_put<HostBridge>(bh, move br)
+            rt_slot_put<HostBridge>(bh, move br)
             assert marrow.Save.load_blob(1u64, mut tmp) == 13i64
             assert bytes_to_str(tmp[0u64..13u64]) == "rs-grid-state"
 
-            let bb: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let bb: HostBridge = rt_slot_take<HostBridge>(bh)
             bb.active_mod_slot = 0u32
             bb.active_mod_id = "bloodstream"
-            std.hot.box_put<HostBridge>(bh, move bb)
+            rt_slot_put<HostBridge>(bh, move bb)
             assert marrow.Save.load_blob(1u64, mut tmp) == 13i64
             assert bytes_to_str(tmp[0u64..13u64]) == "bs-profile-ok"
 
             // Port owner lookup by name for bloodstream keeps its real mod slot 0 even though enderio holds save slot 0.
-            let bp: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let bp: HostBridge = rt_slot_take<HostBridge>(bh)
             bp.active_mod_slot = NO_ACTIVE_MOD_SLOT
             bp.active_mod_id = "bloodstream"
             assert rtw_active_port_owner(bp) == 0u16
-            std.hot.box_put<HostBridge>(bh, move bp)
+            rt_slot_put<HostBridge>(bh, move bp)
         }
 
-        let b_end: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_end: HostBridge = rt_slot_take<HostBridge>(bh)
         rt_commit_live_world_to_core(mut core, mut b_end)
         assert core.save_blobs.mod_ids[0u64] == "enderio"
         assert core.save_blobs.mod_ids[4u64] == "siphon"
@@ -1520,14 +1520,14 @@ test "msav world switch and disconnect isolate save blobs and flush pending writ
         b.active_mod_slot = 12u32
         b.active_mod_id = "enderio"
         rt_borrow_live_world(mut core, mut b)
-        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
         let buf: [u8; 64] = [0u8; 64]
         provide { RuntimeSave(bh) } {
             assert marrow.Save.load_blob(1u64, mut buf) == -1i64
             assert marrow.Save.load_blob(2u64, mut buf) == -1i64
             assert marrow.Save.save_blob(2u64, "world-b-fresh")
         }
-        let b_end: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_end: HostBridge = rt_slot_take<HostBridge>(bh)
         rt_commit_live_world_to_core(mut core, mut b_end)
         assert rt_save_world_blobs(mut core, dir_b, 200u64) == 1u32
 
@@ -2017,13 +2017,13 @@ test "msav world_dir config change preserves dirty writes and blocks mismatched 
         assert core.world_borrowed_to_bridge && b.world_borrowed
         assert b.save_blobs.mod_ids[0u64].len() == 0u64
         assert save.DirtySaveTracker.is_dirty(core.dirty_saves, 0u64)
-        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
         provide { RuntimeSave(bh) } {
             assert marrow.Save.load_blob(1u64, mut buf) == -1i64
             assert !marrow.Save.save_blob(2u64, "reject-bridge")
             marrow.Save.mark_dirty()
         }
-        let b_mid: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_mid: HostBridge = rt_slot_take<HostBridge>(bh)
         assert !save.DirtySaveTracker.any_dirty(b_mid.dirty_saves)
         rt_return_live_world(mut core, mut b_mid)
         assert save.DirtySaveTracker.is_dirty(core.dirty_saves, 0u64)
@@ -2289,13 +2289,13 @@ test "msav failed switch keeps destination blocked across retry save until reloa
         b.active_mod_slot = 12u32
         b.active_mod_id = "enderio"
         let _u1: bool = rt_sync_live_world_from_frame(mut core, mut b, f_addr)
-        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
         provide { RuntimeSave(bh) } {
             assert marrow.Save.load_blob(1u64, mut buf) == -1i64
             assert !marrow.Save.save_blob(9u64, "no-write-b")
             marrow.Save.mark_dirty()
         }
-        let b_end: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b_end: HostBridge = rt_slot_take<HostBridge>(bh)
         assert !save.DirtySaveTracker.any_dirty(b_end.dirty_saves)
         rt_return_live_world(mut core, mut b_end)
 
@@ -3170,8 +3170,8 @@ priv fn rgt_active_sections() -> u32 needs { RtC } {
     if ah == 0u64 {
         return 0u32
     }
-    let a: RtGlAux = std.hot.box_take<RtGlAux>(ah)
-    defer std.hot.box_put<RtGlAux>(ah, move a)
+    let a: RtGlAux = rt_slot_take<RtGlAux>(ah)
+    defer rt_slot_put<RtGlAux>(ah, move a)
     let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(mut a.terrain_pipe, .None)
     let n: u32 = 0u32
     if opt is .Some(tp) {
@@ -3186,8 +3186,8 @@ priv fn rgt_queue_state() -> (u64, bool, bool) needs { RtC } {
     if ah == 0u64 {
         return (0u64, false, false)
     }
-    let a: RtGlAux = std.hot.box_take<RtGlAux>(ah)
-    defer std.hot.box_put<RtGlAux>(ah, move a)
+    let a: RtGlAux = rt_slot_take<RtGlAux>(ah)
+    defer rt_slot_put<RtGlAux>(ah, move a)
     (a.pending_terrain_ops.len(), a.terrain_pending_clear, a.terrain_pending_resync)
 }
 
@@ -3371,11 +3371,11 @@ test "msav autosave coalesces on frozen world time and backs off on fault" {
             }
             let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
             let bh: u64 = bridge_handle()
-            let lc: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let lc: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
             lc.mod_count = 1u32
             lc.shader_host_enabled = false
             lc.loader.active_hooks_mask = wire.HOOK_BLOCK_PLACE
-            let lb: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let lb: HostBridge = rt_slot_take<HostBridge>(bh)
             lc.active_hooks_mask = rt_compute_active_hooks(lc, lb.mods)
             write_active_mask(live_frame, lc.active_hooks_mask)
             assert (raw_read_u64(live_frame + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_SERVER_TICK) == 0u64
@@ -3383,7 +3383,7 @@ test "msav autosave coalesces on frozen world time and backs off on fault" {
             rt_borrow_live_world(mut lc, mut lb)
             lb.active_mod_id = "vatmod"
             lb.active_mod_slot = 0u32
-            std.hot.box_put<HostBridge>(bh, move lb)
+            rt_slot_put<HostBridge>(bh, move lb)
             provide { RuntimeSave(bh) } {
                 assert marrow.Save.save_blob(9u64, "bridge-dirty")
                 marrow.Save.mark_dirty()
@@ -3394,7 +3394,7 @@ test "msav autosave coalesces on frozen world time and backs off on fault" {
             assert rt_maybe_autosave_world_blobs(mut lc, 102_000_000_000u64) == 1u32
             assert rt_test_path_exists(paths_live.primary)
             assert (raw_read_u64(live_frame + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_SERVER_TICK) == 0u64
-            std.hot.box_put<RuntimeCore>(ch, move lc)
+            rt_slot_put<RuntimeCore>(ch, move lc)
         }
     }
 }
