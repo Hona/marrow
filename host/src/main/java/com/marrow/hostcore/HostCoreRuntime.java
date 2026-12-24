@@ -5399,8 +5399,14 @@ public final class HostCoreRuntime {
      * {@code out} is too small for it.
      */
     public int queryInto(long kind, long arg, byte[] out) {
-        if (!initialized || !backend.isBound()) {
+        if (!initialized || !backend.isBound() || out == null || out.length == 0 || out.length > MAX_QUERY_BYTES) {
             return 0;
+        }
+        if (kind == HostAbi.QUERY_CLOT_SECTION && (arg < 0L || arg >= CLOT_MAX_SECTIONS)) {
+            return 0;
+        }
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            ensureOffHeapAddressesBound();
         }
         synchronized (queryLock) {
             if (queryBuf.byteSize() < out.length) {

@@ -6,28 +6,110 @@ namespace runtime
 /// Bytes of one light in a `QUERY_LIGHTS` payload (`24` little-endian `f32`).
 pub const LIGHT_PACKED_BYTES: u64 = 96u64
 
+priv const LIGHT_OWNER_NONE: u32 = 0xFFFF_FFFFu32
+priv const LIGHT_SCALAR_MAX: f32 = 65000.0f32
+priv const LIGHT_TWO_PI: f32 = 6.2831855f32
+
 /// Packs `lights` into `out` for the light shader: 24 numbers each, the six `vec4` of its `uL`, with
-/// positions relative to the camera at `cam`. Replaces what `out` holds and keeps its memory.
+/// positions relative to the camera at `cam`. Skips non-finite lights and offsets that overflow
+/// `f32`, and clamps shader-sensitive ranges. Replaces what `out` holds and keeps its memory.
 pub fn rt_lights_pack(lights: [marrow.Light], cam: [f64; 3], mut out: Vec<u8>) {
     out.clear()
+    if !std.f64.is_finite(cam[0u64]) || !std.f64.is_finite(cam[1u64]) || !std.f64.is_finite(cam[2u64]) {
+        return
+    }
     for l in lights {
+        if !marrow.light_is_finite(l) {
+            continue
+        }
+        let dx: f32 = (l.pos[0u64] - cam[0u64]).to_f32()
+        let dy: f32 = (l.pos[1u64] - cam[1u64]).to_f32()
+        let dz: f32 = (l.pos[2u64] - cam[2u64]).to_f32()
+        if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) || !std.f32.is_finite(dz) {
+            continue
+        }
+        let shape_id: u32 = marrow.light_shape_id(l.shape)
+        let p0: f32 = if shape_id == 3u32 { math.clamp_f32(l.path[0u64], 0.0f32, LIGHT_SCALAR_MAX) } else { l.path[0u64] }
+        let p2: f32 = if shape_id == 3u32 { math.clamp_f32(l.path[2u64], 0.0f32, LIGHT_TWO_PI) } else { l.path[2u64] }
         let v: [f32; 24] = [
-            (l.pos[0u64] - cam[0u64]).to_f32(), (l.pos[1u64] - cam[1u64]).to_f32(), (l.pos[2u64] - cam[2u64]).to_f32(), std.f32.max(l.width, 0.0f32),
-            l.right[0u64], l.right[1u64], l.right[2u64], std.f32.max(l.reach, 0.0f32),
-            l.normal[0u64], l.normal[1u64], l.normal[2u64], std.f32.max(l.haze, 0.0f32),
-            l.path[0u64], l.path[1u64], l.path[2u64], l.path[3u64],
-            l.color[0u64], l.color[1u64], l.color[2u64], l.power,
+            dx, dy, dz, math.clamp_f32(l.width, 0.0f32, LIGHT_SCALAR_MAX),
+            l.right[0u64], l.right[1u64], l.right[2u64], math.clamp_f32(l.reach, 0.0f32, LIGHT_SCALAR_MAX),
+            l.normal[0u64], l.normal[1u64], l.normal[2u64], math.clamp_f32(l.haze, 0.0f32, LIGHT_SCALAR_MAX),
+            p0, l.path[1u64], p2, l.path[3u64],
+            math.clamp_f32(l.color[0u64], 0.0f32, LIGHT_SCALAR_MAX),
+            math.clamp_f32(l.color[1u64], 0.0f32, LIGHT_SCALAR_MAX),
+            math.clamp_f32(l.color[2u64], 0.0f32, LIGHT_SCALAR_MAX),
+            math.clamp_f32(l.power, -LIGHT_SCALAR_MAX, LIGHT_SCALAR_MAX),
             // Shape and flags together stay below 2^24, so an f32 holds them exactly.
-            l.glow, std.f32.max(l.soft, 0.0f32), l.fade, (marrow.light_shape_id(l.shape) | (l.flags & 0x00FF_FF00u32)).to_f32(),
+            math.clamp_f32(l.glow, -LIGHT_SCALAR_MAX, LIGHT_SCALAR_MAX),
+            math.clamp_f32(l.soft, 0.0f32, LIGHT_SCALAR_MAX),
+            math.clamp_f32(l.fade, 0.0f32, 1.0f32),
+            (shape_id | (l.flags & 0x00FF_FF00u32)).to_f32(),
         ]
         for x in v { prim.push_f32_le(mut out, x) }
     }
 }
 
+/// Decodes a `Gpu.light_draw` batch onto `b.sim.light_draws` and tags appended entries with `owner_slot`.
+pub fn rt_lights_queue_batch(mut b: HostBridge, owner_slot: u32, req: [u8]) -> bool {
+    let before: u64 = b.sim.light_draws.len()
+    if !marrow.queue_light_batch(mut b.sim.light_draws, req) {
+        return false
+    }
+    let after: u64 = b.sim.light_draws.len()
+    if after > before {
+        while b.light_draw_owners.len() < before {
+            b.light_draw_owners.push(LIGHT_OWNER_NONE)
+        }
+        while b.light_draw_owners.len() < after {
+            b.light_draw_owners.push(owner_slot)
+        }
+    }
+    true
+}
+
+/// Drops queued `Gpu.light_draw` lights owned by `slot`, preserving the order of remaining lights.
+pub fn rt_lights_drop_slot(mut b: HostBridge, slot: u32) -> u32 {
+    let n: u64 = b.sim.light_draws.len()
+    if n == 0u64 || b.light_draw_owners.len() == 0u64 {
+        b.light_draw_owners.clear()
+        return 0u32
+    }
+    let own_len: u64 = b.light_draw_owners.len()
+    let write_idx: u64 = 0u64
+    let read_idx: u64 = 0u64
+    let dropped: u32 = 0u32
+    while read_idx < n {
+        let owner: u32 = if read_idx < own_len { b.light_draw_owners[read_idx] } else { LIGHT_OWNER_NONE }
+        if owner == slot {
+            dropped += 1u32
+        } else {
+            if write_idx != read_idx {
+                b.sim.light_draws[write_idx] = b.sim.light_draws[read_idx]
+                if write_idx < own_len {
+                    b.light_draw_owners[write_idx] = owner
+                }
+            }
+            write_idx += 1u64
+        }
+        read_idx += 1u64
+    }
+    if dropped > 0u32 {
+        b.sim.light_draws.truncate(write_idx)
+        let keep_own: u64 = if write_idx < own_len { write_idx } else { own_len }
+        b.light_draw_owners.truncate(keep_own)
+    }
+    dropped
+}
+
 /// Packs the lights that mods queued since the last frame for the host and empties their queue.
 pub fn rt_lights_take(mut core: RuntimeCore, bh: u64) {
     core.lights.clear()
+    if bh == 0u64 {
+        return
+    }
     let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move bx)
     let b: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
     if b[0u64].sim.light_draws.len() > 0u64 {
         let cam: [f64; 3] = [
@@ -38,5 +120,5 @@ pub fn rt_lights_take(mut core: RuntimeCore, bh: u64) {
         rt_lights_pack(b[0u64].sim.light_draws.view_of(), cam, mut core.lights)
         b[0u64].sim.light_draws.clear()
     }
-    rt_box_put<HostBridge>(bh, move bx)
+    b[0u64].light_draw_owners.clear()
 }

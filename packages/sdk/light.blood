@@ -139,8 +139,38 @@ priv fn light_shape_of(id: u32) -> Option<LightShape> {
     }
 }
 
+/// Returns `true` when every floating-point field of `l` is finite (not NaN or infinite).
+@budget(max_heap_allocs: 0)
+pub fn light_is_finite(l: Light) -> bool {
+    for k in 0u64..3u64 {
+        if !std.f64.is_finite(l.pos[k])
+            || !std.f32.is_finite(l.right[k])
+            || !std.f32.is_finite(l.normal[k])
+            || !std.f32.is_finite(l.color[k])
+        {
+            return false
+        }
+    }
+    for k in 0u64..4u64 {
+        if !std.f32.is_finite(l.path[k]) { return false }
+    }
+    std.f32.is_finite(l.power)
+        && std.f32.is_finite(l.glow)
+        && std.f32.is_finite(l.width)
+        && std.f32.is_finite(l.reach)
+        && std.f32.is_finite(l.haze)
+        && std.f32.is_finite(l.soft)
+        && std.f32.is_finite(l.fade)
+}
+
 /// Appends `lights` to `queue` until it holds `LIGHTS_MAX`.
+/// Leaves `queue` unchanged when any entry in `lights` contains a non-finite number.
 pub fn queue_lights(mut queue: Vec<Light>, lights: [Light]) {
+    let ci: u64 = 0u64
+    while ci < lights.len() {
+        if !light_is_finite(lights[ci]) { return }
+        ci += 1u64
+    }
     let i: u64 = 0u64
     while i < lights.len() && queue.len() < LIGHTS_MAX.to_u64() {
         queue.push(lights[i])
@@ -153,8 +183,11 @@ pub fn queue_lights(mut queue: Vec<Light>, lights: [Light]) {
 @budget(max_heap_allocs: 0)
 pub fn encode_light_batch_into(lights: [Light], mut out: [u8]) -> u64 {
     let n: u64 = lights.len()
+    if n > LIGHTS_MAX.to_u64() {
+        return 0u64
+    }
     let total: u64 = 4u64 + n * LIGHT_WIRE_BYTES
-    if n > LIGHTS_MAX.to_u64() || out.len() < total {
+    if out.len() < total {
         return 0u64
     }
     wire.put_u32_le(mut out, 0u64, n.to_u32())
@@ -287,4 +320,13 @@ test "the light queue stops at LIGHTS_MAX" {
     assert encode_light_batch_into([one], mut req) == 112u64
     assert queue_light_batch(mut queue, req)
     assert queue.len() == LIGHTS_MAX.to_u64()
+
+    let fresh: Vec<Light> = Vec.new<Light>()
+    let bad: Light = Light.orb([0.0f64; 3], std.f32.NAN, [1.0f32; 3])
+    queue_lights(mut fresh, [one, bad])
+    assert fresh.len() == 0u64
+    let bad_pos: Light = Light.orb([std.f64.INFINITY, 0.0, 0.0], 0.1f32, [1.0f32; 3])
+    assert !light_is_finite(bad_pos)
+    queue_lights(mut fresh, [bad_pos])
+    assert fresh.len() == 0u64
 }

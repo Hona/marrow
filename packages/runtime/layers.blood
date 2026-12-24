@@ -638,6 +638,7 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
             b_sl30[0u64].mods[idx].enabled = on
             if !on {
                 let _d: u32 = rt_menu_actions_drop_slot(mut b_sl30[0u64], slot)
+                let _ld: u32 = rt_lights_drop_slot(mut b_sl30[0u64], slot)
                 let _ad: u32 = rt_audio_close_slot(mut b_sl30[0u64], slot)
             }
             b_sl30[0u64].pending_toggles.push((slot, on))

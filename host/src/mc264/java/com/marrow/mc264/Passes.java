@@ -104,8 +104,23 @@ final class Passes implements AutoCloseable {
     @Override
     public void close() {
         for (Pass pass : passes) {
-            if (pass.pipeline != null) {
-                pass.pipeline.close();
+            try {
+                if (pass.pipeline != null) {
+                    pass.pipeline.close();
+                    pass.pipeline = null;
+                } else {
+                    // Join on the render thread so eagerly built Vulkan/Metal pipelines are closed and
+                    // no worker is still compiling after device teardown begins.
+                    CompiledRenderPipeline.Pending pending = pass.pending.join();
+                    if (pending != null) {
+                        CompiledRenderPipeline compiled = pending.finishCompile();
+                        if (compiled != null) {
+                            compiled.close();
+                        }
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Best-effort teardown when one shader failed to compile.
             }
         }
         passes.clear();
@@ -132,8 +147,13 @@ final class Passes implements AutoCloseable {
         final int height;
 
         Target(String name, GpuFormat format, int width, int height) {
+            this(name, format, width, height, true);
+        }
+
+        Target(String name, GpuFormat format, int width, int height, boolean renderAttachment) {
             GpuDevice device = RenderSystem.getDevice();
-            int usage = GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_RENDER_ATTACHMENT;
+            int usage = GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_TEXTURE_BINDING
+                | (renderAttachment ? GpuTexture.USAGE_RENDER_ATTACHMENT : 0);
             this.width = width;
             this.height = height;
             texture = device.createTexture("Marrow " + name, usage, format, width, height, 1, 1);

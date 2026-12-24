@@ -78,9 +78,8 @@ final class LightPass implements AutoCloseable {
     private static final RenderPassLayout RATIO = RenderPassLayout.simple("Marrow light shadow", HDR);
     private static final RenderPassLayout SCREEN = RenderPassLayout.simple("Marrow light blend", GpuFormat.RGBA8_UNORM);
 
-    private final GpuDevice device = RenderSystem.getDevice();
-    private final MappableRingBuffer frameData = new MappableRingBuffer(
-        () -> "Marrow lights", GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, UBO_BYTES);
+    private final GpuDevice device;
+    private final MappableRingBuffer frameData;
     private final Passes passes = new Passes("light", "LightUbo");
     private final Passes.Pass trace;
     private final Passes.Pass draw;
@@ -93,12 +92,13 @@ final class LightPass implements AutoCloseable {
     private final byte[] lights;
     private final ByteBuffer lightData;
 
-    private final Target blocks = new Target("light blocks", GpuFormat.RGBA8_UNORM, GRID_WIDTH, GRID_HEIGHT);
+    private final Target blocks;
     private final ByteBuffer blockBits = ByteBuffer.allocateDirect(GRID_BYTES).order(ByteOrder.nativeOrder());
     private final int[] gridAt = new int[3];
     private ClientLevel gridLevel;
     private int gridNext;
-    private boolean gridChanged;
+    // Start dirty so an all-air or unloaded first grid still overwrites uninitialized GPU memory.
+    private boolean gridChanged = true;
 
     private int width;
     private int height;
@@ -127,18 +127,43 @@ final class LightPass implements AutoCloseable {
     LightPass(byte[] lights) {
         this.lights = lights;
         lightData = ByteBuffer.wrap(lights).order(ByteOrder.LITTLE_ENDIAN);
-        String lamp = LightShaders.UBO + LightShaders.SCENE + LightShaders.LAMP;
-        String scene = LightShaders.UBO + LightShaders.SCENE;
-        String lightVertex = LightShaders.GLARE + LightShaders.LIGHT_VERTEX;
-        String screenVertex = LightShaders.UBO + LightShaders.SCREEN_VERTEX;
-        trace = passes.compile("trace", TRACE, LightShaders.UBO + "const bool ONLY_LIT = true;\n" + lightVertex, lamp + LightShaders.TRACE, true, null, 0, "uDepth", "uBlocks");
-        draw = passes.compile("draw", FULL, LightShaders.UBO + "const bool ONLY_LIT = false;\n" + lightVertex, lamp + LightShaders.GLARE + LightShaders.DRAW, true, null, 0, "uDepth");
-        history = passes.compile("history", RATIO, screenVertex, scene + LightShaders.HISTORY, false, null, 0,
-            "uDepth", "uFull", "uShown", "uPast");
-        smoothNear = passes.compile("smooth_near", RATIO, screenVertex, scene + LightShaders.SMOOTH, false, "STEP", 1, "uDepth", "uRatio");
-        smoothFar = passes.compile("smooth_far", RATIO, screenVertex, scene + LightShaders.SMOOTH, false, "STEP", 2, "uDepth", "uRatio");
-        blend = passes.compile("blend", SCREEN, screenVertex, scene + LightShaders.BLEND, false, null, 0,
-            "uDepth", "uColor", "uSurface", "uAir", "uCore", "uRatio");
+        device = RenderSystem.getDevice();
+        MappableRingBuffer ring = null;
+        Target blockTex = null;
+        try {
+            ring = new MappableRingBuffer(
+                () -> "Marrow lights", GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, UBO_BYTES);
+            blockTex = new Target("light blocks", GpuFormat.RGBA8_UNORM, GRID_WIDTH, GRID_HEIGHT, false);
+            String lamp = LightShaders.UBO + LightShaders.SCENE + LightShaders.LAMP;
+            String scene = LightShaders.UBO + LightShaders.SCENE;
+            String lightVertex = LightShaders.GLARE + LightShaders.LIGHT_VERTEX;
+            String screenVertex = LightShaders.UBO + LightShaders.SCREEN_VERTEX;
+            trace = passes.compile("trace", TRACE, LightShaders.UBO + "const bool ONLY_LIT = true;\n" + lightVertex, lamp + LightShaders.TRACE, true, null, 0, "uDepth", "uBlocks");
+            draw = passes.compile("draw", FULL, LightShaders.UBO + "const bool ONLY_LIT = false;\n" + lightVertex, lamp + LightShaders.GLARE + LightShaders.DRAW, true, null, 0, "uDepth");
+            history = passes.compile("history", RATIO, screenVertex, scene + LightShaders.HISTORY, false, null, 0,
+                "uDepth", "uFull", "uShown", "uPast");
+            smoothNear = passes.compile("smooth_near", RATIO, screenVertex, scene + LightShaders.SMOOTH, false, "STEP", 1, "uDepth", "uRatio");
+            smoothFar = passes.compile("smooth_far", RATIO, screenVertex, scene + LightShaders.SMOOTH, false, "STEP", 2, "uDepth", "uRatio");
+            blend = passes.compile("blend", SCREEN, screenVertex, scene + LightShaders.BLEND, false, null, 0,
+                "uDepth", "uColor", "uSurface", "uAir", "uCore", "uRatio");
+            frameData = ring;
+            blocks = blockTex;
+        } catch (RuntimeException | Error e) {
+            if (blockTex != null) {
+                blockTex.close();
+            }
+            if (ring != null) {
+                ring.close();
+            }
+            passes.close();
+            throw e;
+        }
+    }
+
+    /** Releases the cached {@link ClientLevel} reference and shadow history on world change. */
+    void clearLevel() {
+        gridLevel = null;
+        past = false;
     }
 
     /** Drops the shadows of the last frames. Call it for a frame without lights. */
@@ -156,12 +181,16 @@ final class LightPass implements AutoCloseable {
      * @param dx how far the camera that the lights are relative to is from {@code camera}
      * @param view the rotation from the world to the camera
      * @param projection the projection that the world was drawn with, bobbing included
+     * @param focal un-bobbed vertical projection scale ({@code camera.projectionMatrix.m11()})
      */
     void draw(
         int count, RenderTarget target, ClientLevel level, Vec3 camera, float dx, float dy, float dz,
-        Matrix4fc view, Matrix4fc projection, float seconds
+        Matrix4fc view, Matrix4fc projection, float focal, float seconds
     ) {
-        if (count == 0 || target.width < 2 || target.height < 2 || !passes.ready()) {
+        if (count <= 0 || target == null || level == null || camera == null
+            || target.width < 2 || target.height < 2
+            || target.getColorTexture() == null || target.getColorTextureView() == null
+            || target.getDepthTextureView() == null || !passes.ready()) {
             skip();
             return;
         }
@@ -181,7 +210,7 @@ final class LightPass implements AutoCloseable {
             encoder.writeToTexture(blocks.texture, blockBits.clear(), 0, 0, 0, 0, GRID_WIDTH, GRID_HEIGHT);
             gridChanged = false;
         }
-        GpuBufferSlice data = upload(count, camera, projection.m11(), seconds);
+        GpuBufferSlice data = upload(count, camera, focal, seconds);
         encoder.copyTextureToTexture(target.getColorTexture(), picture.texture, 0, 0, 0, 0, 0, width, height);
 
         GpuTextureView depth = target.getDepthTextureView();
@@ -270,7 +299,11 @@ final class LightPass implements AutoCloseable {
             put(out, (float) move.x, (float) move.y, (float) move.z, past ? 1.0f : 0.0f);
             put(out, width, height, 1.0f / width, 1.0f / height);
             put(out, halfWidth, halfHeight, 1.0f / halfWidth, 1.0f / halfHeight);
-            put(out, frame % 64, seconds, count, Math.abs(focal) * height * 0.5f);
+            float pxPerBlock = Math.abs(focal) * height * 0.5f;
+            if (!Float.isFinite(pxPerBlock) || pxPerBlock < 1.0e-3f) {
+                pxPerBlock = 1.0e-3f;
+            }
+            put(out, frame & 63, seconds, count, pxPerBlock);
             findLenses(count);
             put(out, lenses[0], lenses[1], lenses[2], lenses[3]);
             out.put(lights, 0, count * LIGHT_BYTES);
@@ -406,6 +439,7 @@ final class LightPass implements AutoCloseable {
         Arrays.fill(toRatio, null);
         width = 0;
         height = 0;
+        gridLevel = null;
         past = false;
     }
 

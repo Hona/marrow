@@ -208,6 +208,8 @@ priv fn rt_clear_bridge_gpu_v2_queues(mut b: HostBridge) {
     b.pending_terrain_host_pass_mask = 0u8
     b.last_terrain_host_pass = 0xFFu8
     b.terrain_host_pass_active = false
+    b.sim.light_draws.clear()
+    b.light_draw_owners.clear()
     rt_clear_bridge_custom_textures(mut b)
 }
 
@@ -4048,6 +4050,7 @@ priv fn drain_agent_actions(
                     let tb_sl35: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut tb_bx35)
                     rt_input_write_clear_slot(mut tb_sl35[0u64], slot)
                     let _md: u32 = rt_menu_actions_drop_slot(mut tb_sl35[0u64], slot)
+                    let _ld: u32 = rt_lights_drop_slot(mut tb_sl35[0u64], slot)
                     let _ad: u32 = rt_audio_close_slot(mut tb_sl35[0u64], slot)
                     let _iw_ok: bool = rt_flush_pending_input_write(mut tb_sl35[0u64])
                     let _af: u64 = rt_flush_pending_audio(mut tb_sl35[0u64])
@@ -4244,6 +4247,7 @@ priv fn flush_bridge_outputs(
     while mti < toggles.len() {
         if !toggles[mti].1 {
             let _md: u32 = rt_menu_actions_drop_slot(mut b_sl37[0u64], toggles[mti].0)
+            let _ld: u32 = rt_lights_drop_slot(mut b_sl37[0u64], toggles[mti].0)
             let _ad: u32 = rt_audio_close_slot(mut b_sl37[0u64], toggles[mti].0)
         }
         mti += 1u64
@@ -4293,6 +4297,7 @@ priv fn flush_bridge_outputs(
                 let tb_bx38: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
                 let tb_sl38: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut tb_bx38)
                 rt_input_write_clear_slot(mut tb_sl38[0u64], s)
+                let _ld: u32 = rt_lights_drop_slot(mut tb_sl38[0u64], s)
                 let _ad: u32 = rt_audio_close_slot(mut tb_sl38[0u64], s)
                 let _iw_ok: bool = rt_flush_pending_input_write(mut tb_sl38[0u64])
                 let _af: u64 = rt_flush_pending_audio(mut tb_sl38[0u64])
@@ -7275,6 +7280,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core_sl56[0u64].shader_host_scanned = false
     gpu.BeamRenderer.clear(mut core_sl56[0u64].beams)
     gpu.BeamRenderer.clear(mut core_sl56[0u64].beams_alpha)
+    core_sl56[0u64].lights.clear()
     gpu.MeshRenderer.clear(mut core_sl56[0u64].meshes)
     clear_particle_queues(mut core_sl56[0u64])
     core_sl56[0u64].particles.staging.clear()
@@ -7515,6 +7521,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
         core_sl59[0u64].particles.staging.clear()
     }
     gpu.sh_clear_block_state_registry(mut core_sl59[0u64].shader_host)
+    core_sl59[0u64].lights.clear()
     clear_particle_queues(mut core_sl59[0u64])
     worker_pool_shutdown()
     loader_shutdown_all(mut core_sl59[0u64].loader)
@@ -7838,6 +7845,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
     let dyn_dispatched: bool = false
 
     if hook_bit == wire.HOOK_FRAME_BEGIN {
+        core.lights.clear()
         rt_reset_gbuffer_frame_flags()
         write_terrain_draw_pass_mask(mut core, frame_addr, 0u32)
         rt_gl_aux_reset_terrain_frame()

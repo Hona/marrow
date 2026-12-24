@@ -71,6 +71,7 @@ namespace lamp
 
 test "the lamp draws one orb" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
     provide { marrow.SimHost(s) } {
         assert on_world_render_instanced() == 0u32
     }

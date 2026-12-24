@@ -1,7 +1,7 @@
 package com.marrow.mc264;
 
 /**
- * GLSL of {@link LightPass}, compiled by the game to SPIR-V for Vulkan or OpenGL.
+ * GLSL of {@link LightPass}, compiled by the game to SPIR-V for Vulkan and Metal 3.
  *
  * <p>Every light is a point, a line or an arc, so what it throws on a surface and into the air
  * has a closed form: inverse square for a point, the angle a line covers for a line, and the
@@ -64,7 +64,8 @@ final class LightShaders {
         // Camera-relative position of a pixel.
         vec3 placeOf(vec2 uv, float d) {
             vec4 h = uInvVP * vec4(clipOf(uv, d), 1.0);
-            return h.xyz / h.w;
+            float w = abs(h.w) > 1e-7 ? h.w : (h.w < 0.0 ? -1e-7 : 1e-7);
+            return h.xyz / w;
         }
 
         vec3 placeAt(ivec2 px) {
@@ -74,7 +75,8 @@ final class LightShaders {
         // Distance along the camera's forward axis.
         float viewDepth(vec2 uv, float d) {
             vec4 row = vec4(uInvVP[0].w, uInvVP[1].w, uInvVP[2].w, uInvVP[3].w);
-            return 1.0 / dot(row, vec4(clipOf(uv, d), 1.0));
+            float w = dot(row, vec4(clipOf(uv, d), 1.0));
+            return 1.0 / (abs(w) > 1e-7 ? w : 1e-7);
         }
 
         // The face a pixel is on. Takes the nearer neighbor on each side, so edges stay sharp, and
@@ -86,7 +88,7 @@ final class LightShaders {
             vec3 y = dot(d, d) < dot(u, u) ? d : u;
             vec3 n = cross(x, y);
             float len = length(n);
-            if (len < 1e-12) return -normalize(p);
+            if (len < 1e-12) return dot(p, p) > 1e-12 ? -normalize(p) : vec3(0.0, 1.0, 0.0);
             n /= len;
             if (dot(n, p) > 0.0) n = -n;
             vec3 a = abs(n);
@@ -134,14 +136,18 @@ final class LightShaders {
             l.normal = v2.xyz;
             l.up = cross(l.normal, l.right);
             l.path = v3;
-            l.color = v4.rgb;
-            l.power = v4.a;
-            l.glow = v5.x;
-            l.width = v0.w;
-            l.reach = v1.w;
-            l.haze = v2.w;
-            l.soft = v5.y;
-            l.fade = v5.z;
+            if (l.kind == 3) {
+                l.path.x = max(l.path.x, 0.0);
+                l.path.z = clamp(l.path.z, 0.0, 2.0 * PI);
+            }
+            l.color = clamp(v4.rgb, vec3(0.0), vec3(65000.0));
+            l.power = clamp(v4.a, -65000.0, 65000.0);
+            l.glow = clamp(v5.x, -65000.0, 65000.0);
+            l.width = clamp(v0.w, 0.0, 65000.0);
+            l.reach = clamp(v1.w, 0.0, 65000.0);
+            l.haze = clamp(v2.w, 0.0, 65000.0);
+            l.soft = clamp(v5.y, 0.0, 65000.0);
+            l.fade = clamp(v5.z, 0.0, 1.0);
             l.a = l.pos;
             l.b = l.pos;
             if (l.kind == 1) {
@@ -160,7 +166,8 @@ final class LightShaders {
 
         // Angle along the arc, held to the part that is drawn.
         float arcAngle(vec2 q, vec4 path) {
-            float rel = mod(atan(q.y, q.x) - path.y, 2.0 * PI);
+            float ang = dot(q, q) > 1e-12 ? atan(q.y, q.x) : 0.0;
+            float rel = mod(ang - path.y, 2.0 * PI);
             if (rel > path.z) rel = rel - path.z < 2.0 * PI - rel ? path.z : 0.0;
             return path.y + rel;
         }
@@ -202,7 +209,7 @@ final class LightShaders {
 
         float lengthOf(Lamp l) {
             if (l.kind == 0) return 0.0;
-            if (l.kind == 3) return l.path.x * l.path.z;
+            if (l.kind == 3) return max(l.path.x, 0.0) * max(l.path.z, 0.0);
             return length(l.b - l.a);
         }
 
@@ -240,12 +247,16 @@ final class LightShaders {
                 float d = max(length(p - foot), max(l.width, 0.12));
                 float th0 = atan(-t0, d), th1 = atan(len - t0, d);
                 e = (th1 - th0) / (d * len);
-                mid = foot + ab * d * tan((th0 + th1) * 0.5);
-                src = l.kind == 3 ? onRing(l, foot + ab * d * tan(mix(th0, th1, xi))) : foot + ab * d * tan(mix(th0, th1, xi));
+                float thMid = clamp((th0 + th1) * 0.5, -1.5707, 1.5707);
+                float thPick = clamp(mix(th0, th1, xi), -1.5707, 1.5707);
+                mid = foot + ab * d * tan(thMid);
+                vec3 pick = foot + ab * d * tan(thPick);
+                src = l.kind == 3 ? onRing(l, pick) : pick;
             }
             float dist = length(mid - p);
             vec3 dir = (mid + n * (l.soft + 0.05) - p);
-            float facing = max(dot(n, normalize(dir)), 0.0);
+            float dlen = length(dir);
+            float facing = dlen > 1e-6 ? max(dot(n, dir / dlen), 0.0) : 0.0;
             return abs(l.power) * e * facing * within(dist, l.reach);
         }
 
@@ -256,8 +267,8 @@ final class LightShaders {
             float d = sqrt(max(dot(c, c) - tc * tc, 0.0));
             float s = max(d, l.width + l.soft * 0.5 + 0.03);
             float th0 = atan(-tc, s), th1 = atan(far - tc, s);
-            at = clamp(tc + s * tan(mix(th0, th1, xi)), 0.0, far);
-            float line = 1.0 + lengthOf(l) / (2.0 * s);
+            at = clamp(tc + s * tan(clamp(mix(th0, th1, xi), -1.5707, 1.5707)), 0.0, far);
+            float line = max(1.0 + lengthOf(l) / (2.0 * s), 1.0);
             // Air sends light on evenly in all directions: 1 / (4 pi) of it to the eye.
             return abs(l.power) * l.haze * (th1 - th0) / (4.0 * PI * s * line) * within(d, l.reach);
         }
@@ -289,8 +300,9 @@ final class LightShaders {
             vec3 c = a.xyz;
             vec3 x = vec3(pad, 0.0, 0.0), y = vec3(0.0, pad, 0.0), z = vec3(0.0, 0.0, pad);
             if (kind == 3) {
-                x = b.xyz * (s.x + pad);
-                y = cross(n.xyz, b.xyz) * (s.x + pad);
+                float rad = max(s.x, 0.0) + pad;
+                x = b.xyz * rad;
+                y = cross(n.xyz, b.xyz) * rad;
                 z = n.xyz * pad;
             } else if (kind != 0) {
                 vec3 d = b.xyz;
@@ -406,11 +418,11 @@ final class LightShaders {
             float z = depthAt(px);
             vec3 p = placeAt(px);
             float far = z <= 0.0 ? 512.0 : length(p);
-            vec3 rd = normalize(p);
+            vec3 rd = dot(p, p) > 1e-12 ? normalize(p) : vec3(0.0, 0.0, -1.0);
             float k = uInfo.x + float(vId) * 7.0;
 
             vec3 full = vec3(0.0), shown = vec3(0.0);
-            if (z > 0.0) {
+            if (z > 0.0 && l.reach > 0.0) {
                 vec3 n = faceAt(px, p);
                 vec3 q = toPixel(p, n);
                 // The noise is fixed to the block's pixels, not to the screen.
@@ -434,15 +446,28 @@ final class LightShaders {
             }
 
             float airFull = 0.0, airShown = 0.0;
-            if (l.haze > 0.0) {
+            if (l.haze > 0.0 && l.reach > 0.0) {
                 vec3 c = nearRay(l, rd);
                 float at;
                 airFull = airlight(l, rd, far, c, grain(gl_FragCoord.xy, mod(k, 64.0)), at);
                 airShown = airFull;
                 if (l.shadow && airFull > 1e-5) airShown *= throughBlocks(rd * at, onLamp(l, rd * at));
             }
-            oFull = vec4(full, airFull);
-            oShown = vec4(shown, airShown);
+            // Keep 256 stacked lights under RGBA16_FLOAT max (65504) while preserving shown / full.
+            const float PER_LIGHT_MAX = 240.0;
+            float peak = max(full.r, max(full.g, full.b));
+            if (peak > PER_LIGHT_MAX) {
+                float sc = PER_LIGHT_MAX / peak;
+                full *= sc;
+                shown *= sc;
+            }
+            if (airFull > PER_LIGHT_MAX) {
+                float sc = PER_LIGHT_MAX / airFull;
+                airFull = PER_LIGHT_MAX;
+                airShown *= sc;
+            }
+            oFull = clamp(vec4(full, airFull), vec4(0.0), vec4(PER_LIGHT_MAX));
+            oShown = clamp(vec4(shown, airShown), vec4(0.0), oFull);
         }
         """;
 
@@ -491,7 +516,7 @@ final class LightShaders {
             float z = depthAt(px);
             vec3 p = placeAt(px);
             float far = z <= 0.0 ? 512.0 : length(p);
-            vec3 rd = normalize(p);
+            vec3 rd = dot(p, p) > 1e-12 ? normalize(p) : vec3(0.0, 0.0, -1.0);
             bool takes = l.power < 0.0;
 
             oSurface = vec4(0.0);
@@ -504,18 +529,21 @@ final class LightShaders {
 
             vec3 c = nearRay(l, rd);
             oAir = vec4(0.0);
-            if (l.haze > 0.0) {
+            if (l.haze > 0.0 && l.power != 0.0 && l.reach > 0.0) {
                 float at;
                 float e = airlight(l, rd, far, c, 0.5, at);
                 oAir = takes ? vec4(0.0, 0.0, 0.0, e) : vec4(l.color * e, 0.0);
             }
+            const float PER_LIGHT_MAX = 240.0;
+            oSurface = clamp(oSurface, vec4(0.0), vec4(PER_LIGHT_MAX));
+            oAir = clamp(oAir, vec4(0.0), vec4(PER_LIGHT_MAX));
 
             oCore = vec4(0.0);
             if (l.width <= 0.0 || l.glow == 0.0) return;
 
             float t = dot(c, rd);           // where the ray passes it
-            bool within = l.kind == 0 && dot(c, c) < l.width * l.width;
-            if (within) t = max(t, 0.05);   // the eye is in it: it is on all sides
+            bool inside = l.kind == 0 && dot(c, c) < l.width * l.width;
+            if (inside) t = max(t, 0.05);   // the eye is in it: it is on all sides
             float d = 1e3;                  // distance to its middle line, on whole pixels
             vec3 cell = vec3(0.0);          // which of its own pixels this is
             float fw;
@@ -539,13 +567,14 @@ final class LightShaders {
                     }
                 }
                 fw = max(h, 0.05) / uInfo.w;
-            } else if (within || (t > 0.0 && t - l.width < far)) {
+            } else if (inside || (t > 0.0 && t - l.width < far)) {
                 fw = t / uInfo.w;
                 float lod = l.pixel ? smoothstep(0.4, 0.9, fw * 16.0) : 1.0;
                 vec3 q = rd * t - c;
                 if (l.kind == 0) {
                     // A flat sprite that faces the eye.
-                    vec3 f = normalize(l.pos);
+                    float plen = length(l.pos);
+                    vec3 f = plen > 1e-5 ? l.pos / plen : rd;
                     vec3 r = normalize(cross(f, abs(f.y) > 0.99 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
                     vec2 xy = vec2(dot(q, r), dot(q, cross(r, f)));
                     cell = vec3(floor(xy * 16.0), 5.0);
@@ -553,7 +582,9 @@ final class LightShaders {
                     skin = r * on.x + cross(r, f) * on.y - f * sqrt(max(1.0 - dot(on, on), 0.0));
                     d = length(mix((cell.xy + 0.5) / 16.0, xy, lod));
                 } else {
-                    vec3 dir = normalize(l.b - l.a);
+                    vec3 ba = l.b - l.a;
+                    float blen = length(ba);
+                    vec3 dir = blen > 1e-5 ? ba / blen : vec3(1.0, 0.0, 0.0);
                     float along = dot(c - l.a, dir);
                     vec3 s = cross(dir, rd);
                     float off = dot(q, s) / max(length(s), 1e-4);
@@ -582,23 +613,23 @@ final class LightShaders {
             body *= near;
 
             // Glare: what the eye spreads around something this bright.
-            float off = within ? 0.0 : sqrt(max(dot(c, c) - t * t, 0.0));
+            float off = inside ? 0.0 : sqrt(max(dot(c, c) - t * t, 0.0));
             float g = l.width / (l.width + off * 1.6);
             float open = smoothstep(-0.25, 0.1, far - t) * step(0.0, t);
             float rim = clamp(1.0 - off * off / (glareEnd(l.width) * glareEnd(l.width)), 0.0, 1.0);
             float glare = g * g * g * 0.16 * rim * rim * (1.0 - l.fade) * open * near;
 
             if (l.glow < 0.0) {
-                oCore.a = -l.glow * (body + glare);
+                oCore.a = clamp(-l.glow * (body + glare), 0.0, PER_LIGHT_MAX);
                 return;
             }
             // Its veins stay hot and the cells between them show its color.
             float big = smoothstep(0.35, 0.8, l.width) * step(float(l.kind), 1.5);
             if (big > 0.0) body *= mix(1.0, 0.16 + 1.1 * boil(skin * (1.0 + 0.35 * min(l.width, 6.0)), 0.5), big);
-            float hot = max(l.color.r, max(l.color.g, l.color.b));
+            float hot = max(0.0, max(l.color.r, max(l.color.g, l.color.b)));
             // The hot middle is brighter in every channel but keeps its hue: orange goes to gold.
-            vec3 tint = mix(l.color, sqrt(l.color * hot), 0.7 * step(0.8, body));
-            oCore.rgb = l.glow * (tint * body + l.color * glare);
+            vec3 tint = mix(l.color, sqrt(max(l.color * hot, vec3(0.0))), 0.7 * step(0.8, body));
+            oCore.rgb = clamp(l.glow * (tint * body + l.color * glare), vec3(0.0), vec3(PER_LIGHT_MAX));
             // Most of a thin shape's rectangle is empty, and mixing nothing into three targets costs.
             if (l.power == 0.0 && max(oCore.r, max(oCore.g, oCore.b)) < 1e-5) discard;
         }
@@ -613,8 +644,10 @@ final class LightShaders {
 
         vec4 ratioAt(ivec2 px) {
             px = clamp(px, ivec2(0), ivec2(uHalf.xy) - 1);
-            vec4 f = texelFetch(uFull, px, 0), s = texelFetch(uShown, px, 0);
-            return mix(vec4(1.0), clamp(s / max(f, vec4(1e-6)), 0.0, 1.0), step(vec4(2e-5), f));
+            vec4 f = clamp(texelFetch(uFull, px, 0), vec4(0.0), vec4(65000.0));
+            vec4 s = clamp(texelFetch(uShown, px, 0), vec4(0.0), f);
+            vec4 r = mix(vec4(1.0), clamp(s / max(f, vec4(1e-6)), 0.0, 1.0), step(vec4(2e-5), f));
+            return clamp(r, vec4(0.0), vec4(1.0));
         }
 
         void main() {
@@ -642,8 +675,8 @@ final class LightShaders {
             vec2 uv = h.xy / h.w * 0.5 + 0.5;
             if (uv != clamp(uv, 0.0, 1.0)) return;
             // What the last frames say has to fit in what the pixels around show now.
-            vec4 past = clamp(texture(uPast, uv), mean - dev * 1.4 - 0.03, mean + dev * 1.4 + 0.03);
-            oRatio = mix(past, now, 0.09);
+            vec4 past = clamp(textureLod(uPast, uv, 0.0), mean - dev * 1.4 - 0.03, mean + dev * 1.4 + 0.03);
+            oRatio = clamp(mix(past, now, 0.09), vec4(0.0), vec4(1.0));
         }
         """;
 
@@ -686,11 +719,11 @@ final class LightShaders {
         layout(location = 0) out vec4 oColor;
 
         vec3 toLinear(vec3 c) {
-            return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+            return mix(c / 12.92, pow(max((c + 0.055) / 1.055, vec3(0.0)), vec3(2.4)), step(vec3(0.04045), c));
         }
 
         vec3 toScreen(vec3 c) {
-            return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+            return mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
         }
 
         float luma(vec3 c) {
@@ -783,23 +816,23 @@ final class LightShaders {
             if (bends) {
                 // Red is bent least and violet most, so strong bends have a seam of color.
                 ivec2 top = ivec2(uScreen.xy) - 1;
-                src.r = texelFetch(uColor, clamp(ivec2((uv + off * 0.90) * uScreen.xy), ivec2(0), top), 0).r;
-                src.g = texelFetch(uColor, clamp(ivec2((uv + off) * uScreen.xy), ivec2(0), top), 0).g;
-                src.b = texelFetch(uColor, clamp(ivec2((uv + off * 1.10) * uScreen.xy), ivec2(0), top), 0).b;
+                src.r = texelFetch(uColor, clamp(ivec2(clamp(uv + off * 0.90, 0.0, 1.0) * uScreen.xy), ivec2(0), top), 0).r;
+                src.g = texelFetch(uColor, clamp(ivec2(clamp(uv + off, 0.0, 1.0) * uScreen.xy), ivec2(0), top), 0).g;
+                src.b = texelFetch(uColor, clamp(ivec2(clamp(uv + off * 1.10, 0.0, 1.0) * uScreen.xy), ivec2(0), top), 0).b;
             }
             vec3 lin = toLinear(src.rgb);
 
             // What takes light out of the way to the eye takes the new light too.
-            float through = exp(-(air.a + core.a));
-            vec3 add = air.rgb * texture(uRatio, uv).a + core.rgb;
+            float through = exp(-max(air.a + core.a, 0.0));
+            vec3 add = max(air.rgb, vec3(0.0)) * clamp(textureLod(uRatio, uv, 0.0).a, 0.0, 1.0) + max(core.rgb, vec3(0.0));
             if (z > 0.0 && max(surf.r, max(surf.g, surf.b)) > 1e-4) {
                 vec3 p = placeOf(uv, z);
                 vec3 n = faceAt(px, p);
-                add += through * surf.rgb * shadowAt(p, n, uv) * ownColor(px, lin, viewDepth(uv, z));
+                add += through * max(surf.rgb, vec3(0.0)) * clamp(shadowAt(p, n, uv), vec3(0.0), vec3(1.0)) * ownColor(px, lin, viewDepth(uv, z));
             }
-            lin *= through * exp(-surf.a);
+            lin *= through * exp(-max(surf.a, 0.0));
             // Fills what is left up to white, so strong light goes white by itself and never clips.
-            lin = 1.0 - (1.0 - lin) * exp(-add);
+            lin = 1.0 - (1.0 - lin) * exp(-max(add, vec3(0.0)));
             vec3 enc = toScreen(clamp(lin, 0.0, 1.0));
             float noise = grain(vec2(px), uInfo.x) + grain(vec2(px) + 47.0, uInfo.x) - 1.0;
             oColor = vec4(enc + noise / 255.0, src.a);

@@ -21,7 +21,42 @@ test "lights are packed relative to the camera, six vec4 each" {
     assert rt_lights_test_at(v, 23u64) == (3u32 | marrow.LIGHT_PIXEL).to_f32()
 }
 
-test "QUERY_LIGHTS gives the host one frame of lights, and none after a frame without them" {
+test "rt_lights_pack skips f32-overflowing offsets and clamps shader-sensitive ranges" {
+    let huge: marrow.Light = marrow.Light.orb([1.0e100, 0.0, 0.0], 0.5f32, [1.0f32; 3])
+    let ring: marrow.Light = marrow.Light.ring(
+        [2.0, 3.0, 4.0], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], -5.0f32, 0.0f32, -1.0f32, 0.25f32, [-1.0f32, 0.5f32, 1.0e9f32],
+    )
+    ring.fade = 3.0f32
+    ring.power = 1.0e9f32
+    let out: Vec<u8> = Vec.new<u8>()
+    rt_lights_pack([huge, ring], [0.0, 0.0, 0.0], mut out)
+    assert out.len() == LIGHT_PACKED_BYTES
+    let v: [u8] = out
+    assert wire.get_f32_le(v, 0u64) == 2.0f32
+    assert wire.get_f32_le(v, 12u64 * 4u64) == 0.0f32
+    assert wire.get_f32_le(v, 14u64 * 4u64) == 0.0f32
+    assert wire.get_f32_le(v, 16u64 * 4u64) == 0.0f32
+    assert wire.get_f32_le(v, 17u64 * 4u64) == 0.5f32
+    assert wire.get_f32_le(v, 18u64 * 4u64) == 65000.0f32
+    assert wire.get_f32_le(v, 19u64 * 4u64) == 65000.0f32
+    assert wire.get_f32_le(v, 22u64 * 4u64) == 1.0f32
+}
+
+test "rt_lights_drop_slot removes only the target slot and keeps order" {
+    let b: HostBridge = HostBridge.new()
+    let req: [u8; 112] = [0u8; 112]
+    assert marrow.encode_light_batch_into([marrow.Light.orb([1.0, 0.0, 0.0], 0.1f32, [1.0f32; 3])], mut req) == 112u64
+    assert rt_lights_queue_batch(mut b, 2u32, req)
+    assert marrow.encode_light_batch_into([marrow.Light.orb([2.0, 0.0, 0.0], 0.1f32, [1.0f32; 3])], mut req) == 112u64
+    assert rt_lights_queue_batch(mut b, 5u32, req)
+    assert marrow.encode_light_batch_into([marrow.Light.orb([3.0, 0.0, 0.0], 0.1f32, [1.0f32; 3])], mut req) == 112u64
+    assert rt_lights_queue_batch(mut b, 2u32, req)
+    assert rt_lights_drop_slot(mut b, 2u32) == 2u32
+    assert b.sim.light_draws.len() == 1u64 && b.light_draw_owners.len() == 1u64
+    assert b.sim.light_draws[0u64].pos[0u64] == 2.0 && b.light_draw_owners[0u64] == 5u32
+}
+
+test "QUERY_LIGHTS gives the host one frame of lights, and clears on next frame or shutdown" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
         defer RtC.mrt_free(f_addr)
@@ -40,6 +75,27 @@ test "QUERY_LIGHTS gives the host one frame of lights, and none after a frame wi
         let _w0: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
         assert rt_query(QUERY_LIGHTS, 0u64, 0u64, 0u64) == LIGHT_PACKED_BYTES.to_i64()
         let _w1: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+        assert rt_query(QUERY_LIGHTS, 0u64, 0u64, 0u64) == 0i64
+
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        marrow.queue_lights(mut b2.sim.light_draws, [marrow.Light.orb([4.0, 5.0, 6.0], 0.25f32, [1.0f32; 3])])
+        rt_slot_put<HostBridge>(bh, move b2)
+        let _w2: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+        assert rt_query(QUERY_LIGHTS, 0u64, 0u64, 0u64) == LIGHT_PACKED_BYTES.to_i64()
+        let _fb: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        assert rt_query(QUERY_LIGHTS, 0u64, 0u64, 0u64) == 0i64
+
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+        marrow.queue_lights(mut b3.sim.light_draws, [marrow.Light.orb([7.0, 8.0, 9.0], 0.25f32, [1.0f32; 3])])
+        rt_slot_put<HostBridge>(bh, move b3)
+        let _w3: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+        let b4: HostBridge = rt_slot_take<HostBridge>(bh)
+        marrow.queue_lights(mut b4.sim.light_draws, [marrow.Light.orb([7.0, 8.0, 9.0], 0.25f32, [1.0f32; 3])])
+        rt_slot_put<HostBridge>(bh, move b4)
+        rt_shutdown()
+        assert rt_query(QUERY_LIGHTS, 0u64, 0u64, 0u64) == 0i64
+        assert rt_init(f_addr, 0u64) == 0i32
+        let _w4: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
         assert rt_query(QUERY_LIGHTS, 0u64, 0u64, 0u64) == 0i64
     }
 }

@@ -121,7 +121,7 @@ Every mod crosses two capability firewalls:
 | `3` | `Net` | 4 | `.Net` | Common |
 | `4` | `Admin` | 4 | `.Host` | Server |
 | `5` | `Ui` | 44 | `.Hud` | Client |
-| `6` | `Gpu` | 24 | `.Render` | Client |
+| `6` | `Gpu` | 25 | `.Render` | Client |
 | `7` | `WorldRead` | 24 | `.WorldRead` | Common |
 | `8` | `WorldWrite` | 30 | `.WorldWrite` | Server |
 | `9` | `Save` | 5 | `.Save` (or `.WorldWrite`) | Common |

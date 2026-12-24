@@ -177,7 +177,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final HostCoreRuntime runtime;
     private final RenderpearlWorldBridge worldBridge = new RenderpearlWorldBridge();
     private final MarrowOpenAlAudio audio;
-    private final byte[] lightBytes = new byte[LightPass.MAX_LIGHTS * LightPass.LIGHT_BYTES];
+    private byte[] lightBytes;
     private LightPass lightPass;
     private boolean lightsFailed;
     private volatile Minecraft client;
@@ -4009,16 +4009,25 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             long mask = ad.runtime.activeHooksMask();
             boolean wantInst = (mask & HostAbi.HOOK_WORLD_RENDER_INSTANCED) != 0L;
             boolean wantPost = (mask & HostAbi.HOOK_WORLD_POST) != 0L;
+            boolean checkedLights = false;
+            ad.worldBridge.beginWorldPostFrame();
             if (wantInst || wantPost) {
-                ad.worldBridge.syncCamera(mc, ad.runtime.renderFrameSync());
+                RenderFrameSync rfs = ad.runtime.renderFrameSync();
+                ad.worldBridge.syncCamera(mc, rfs);
                 if (wantInst) {
                     ad.runtime.flushRenderToHostFrame();
+                    // Snapshot the camera that rt_lights_pack subtracts before syncClientOutputs can override it.
+                    double packedCamX = rfs.getCamX();
+                    double packedCamY = rfs.getCamY();
+                    double packedCamZ = rfs.getCamZ();
                     int instOut = ad.runtime.dispatchIfActive(HostAbi.HOOK_WORLD_RENDER_INSTANCED);
                     if (instOut != 0) {
                         ad.runtime.syncClientOutputs(instOut);
                     }
-                    if (mc != null && mc.level != null) {
-                        ad.drawLights(camera, projection);
+                    if (mc != null && mc.level != null && mc.gameRenderer != null
+                        && camera != null && camera.pos != null && projection != null) {
+                        ad.drawLights(camera, projection, packedCamX, packedCamY, packedCamZ);
+                        checkedLights = true;
                     }
                 }
                 if (wantPost) {
@@ -4026,14 +4035,22 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 ad.runtime.drainClientCommands();
             }
+            if (!checkedLights && ad.lightPass != null) {
+                ad.lightPass.skip();
+            }
             ad.worldBridge.flushWorldPost(mc, ad.runtime);
         }
     }
 
     /** Draws the lights of {@code Gpu.light_draw} over what mods drew and before a Look grades the picture. */
-    private void drawLights(CameraRenderState camera, Matrix4f projection) {
+    private void drawLights(
+        CameraRenderState camera, Matrix4f projection, double packedCamX, double packedCamY, double packedCamZ
+    ) {
         if (lightsFailed) {
             return;
+        }
+        if (lightBytes == null) {
+            lightBytes = new byte[LightPass.MAX_LIGHTS * LightPass.LIGHT_BYTES];
         }
         int length = runtime.queryInto(HostCoreRuntime.QUERY_LIGHTS, 0L, lightBytes);
         if (length < LightPass.LIGHT_BYTES) {
@@ -4049,14 +4066,22 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 lightPass = new LightPass(lightBytes);
             }
             // The lights are relative to the frame's camera; an impulse can have moved the one that drew.
-            RenderFrameSync from = runtime.renderFrameSync();
             Vec3 eye = camera.pos;
             lightPass.draw(length / LightPass.LIGHT_BYTES, client.gameRenderer.mainRenderTarget(), client.level, eye,
-                (float) (from.getCamX() - eye.x), (float) (from.getCamY() - eye.y), (float) (from.getCamZ() - eye.z),
-                camera.viewRotationMatrix, projection, (Util.getMillis() % 3_600_000L) * 0.001f);
+                (float) (packedCamX - eye.x), (float) (packedCamY - eye.y), (float) (packedCamZ - eye.z),
+                camera.viewRotationMatrix, projection, camera.projectionMatrix.m11(),
+                (Util.getMillis() % 3_600_000L) * 0.001f);
         } catch (RuntimeException e) {
-            // A mod's lights must not take the game down: go on without them and say so once.
+            // A mod's lights must not take the game down: release GPU state, go on without them, and say so once.
             lightsFailed = true;
+            if (lightPass != null) {
+                try {
+                    lightPass.close();
+                } catch (RuntimeException ignored) {
+                    // Preserve the original failure diagnostic.
+                }
+                lightPass = null;
+            }
             runtime.diagnostics().warn("AD264_LIGHTS_OFF", "Gpu.light_draw is off: " + e);
         }
     }
@@ -4386,6 +4411,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.client = mc;
         ClientLevel prev = ad.lastClientLevel;
         ad.lastClientLevel = newLevel;
+        if (prev != newLevel && ad.lightPass != null) {
+            ad.lightPass.clearLevel();
+        }
         if (newLevel == null) {
             if (ad.isClientChunkOwner()
                 && (prev != null

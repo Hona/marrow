@@ -199,6 +199,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private final GpuBuffer[] lightsUboRing = new GpuBuffer[RING_FRAMES];
     private GpuBuffer bonesUbo;
     private int ringSlot;
+    private boolean worldRingAdvancedThisFrame;
     private int uiRingSlot;
     private boolean activeIsUi;
     private GpuSampler nearestSampler;
@@ -427,7 +428,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         }
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
         // Defer encoder.submit() to Minecraft.renderFrame() to avoid a mid-frame GPU drain on the singleton encoder.
-        int cmds = flushQueue(pendingUiStreams, device, rt.getColorTextureView(), rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime, true, false);
+        int cmds = flushQueue(pendingUiStreams, device, rt.getColorTextureView(), rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime, true, false, false);
         if (!pendingScreenshots.isEmpty() && runtime != null && runtime.gameDir() != null) {
             serviceScreenshots(device, rt.getColorTextureView().texture(), rt.width, rt.height, runtime);
         }
@@ -821,6 +822,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         return pt;
     }
 
+    /** Resets per-frame world ring tracking so split {@link #flushWorldPost} calls share one ring slot. */
+    void beginWorldPostFrame() {
+        worldRingAdvancedThisFrame = false;
+    }
+
     /**
      * Replays all queued {@code MRHI} v1 streams against Minecraft's live {@code mainRenderTarget()}.
      * Performs zero GPU work when the queue is empty. Malformed streams are quarantined and logged
@@ -841,7 +847,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         }
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
         // Defer encoder.submit() to Minecraft.renderFrame() so world-post does not stall the GPU pipeline.
-        return flushQueue(pendingStreams, device, color, rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime, false, false);
+        return flushQueue(pendingStreams, device, color, rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime, false, false, true);
     }
 
     /**
@@ -875,14 +881,14 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         HostCoreRuntime runtime,
         boolean submit
     ) {
-        return flushQueue(pendingStreams, device, color, depth, width, height, rfs, runtime, false, submit);
+        return flushQueue(pendingStreams, device, color, depth, width, height, rfs, runtime, false, submit, false);
     }
 
     private int flushQueue(
         ConcurrentLinkedQueue<QueuedStream> queue,
         GpuDevice device, GpuTextureView color, GpuTextureView depth,
         int width, int height, RenderFrameSync rfs, HostCoreRuntime runtime,
-        boolean isUi, boolean submit
+        boolean isUi, boolean submit, boolean reuseWorldRing
     ) {
         if (queue.isEmpty() && pendingResources.isEmpty()) return 0;
         activeDevice = device;
@@ -904,10 +910,13 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             if (isUi) {
                 uiRingSlot = (uiRingSlot + 1) % RING_FRAMES;
                 ensureBuiltins(device, encoder);
-            } else {
+            } else if (!reuseWorldRing || !worldRingAdvancedThisFrame) {
                 ringSlot = (ringSlot + 1) % RING_FRAMES;
+                worldRingAdvancedThisFrame = true;
                 ensureBuiltins(device, encoder);
                 writeFrameUbo(encoder, width, height, rfs);
+            } else {
+                ensureBuiltins(device, encoder);
             }
             QueuedStream qs;
             while ((qs = queue.poll()) != null) {
@@ -1238,6 +1247,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (whiteTex != null) { whiteTex.close(); whiteTex = null; }
         if (nearestSampler != null) { nearestSampler.close(); nearestSampler = null; }
         if (linearSampler != null) { linearSampler.close(); linearSampler = null; }
+        worldRingAdvancedThisFrame = false;
         layoutCache.clear();
     }
 }
