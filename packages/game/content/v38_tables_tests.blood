@@ -466,3 +466,15 @@ test "mcnt MSET entity seats round-trip, backward compat, validation, and merge"
     let (on, o_ns): (u32, bool) = find_entity_seats(merged.view_of(), id_hash("other", "cart"), mut got)
     assert on == 1u32 && o_ns && got[0u64] == entity_seat(0.25f32, 0.5f32, -0.25f32)
 }
+
+test "entity def no-gravity and pushable flags round-trip through MCNT" {
+    let def: EntityDef = v38_make_wisp()
+    def.flags = ENT_PUSHABLE | ENT_NO_GRAVITY | ENT_SAVEABLE
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.add_entity("ride", "drone", def)
+    let blob: Vec<u8> = b.finish()
+    let .Some(got) = find_entity(blob.view_of(), id_hash("ride", "drone")) else { assert false; return }
+    assert got.flags == (ENT_PUSHABLE | ENT_NO_GRAVITY | ENT_SAVEABLE)
+    assert ENT_NO_GRAVITY == (1u32 << 6u32)
+    assert (ENT_NO_GRAVITY & (ENT_FIRE_IMMUNE | ENT_PUSHABLE | ENT_RIDEABLE | ENT_SUMMONABLE | ENT_SAVEABLE | ENT_NO_SNEAK_DISMOUNT)) == 0u32
+}

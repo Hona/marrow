@@ -2161,8 +2161,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 McntDefs.EntityDef ed = registeredEntityDefsByType.get(type);
                 MarrowEntity ent = ed != null
-                    ? new MarrowEntity(type, lvl, defId, transientId, ed.seats, ed.noSneakDismount,
-                        (ed.flags & McntDefs.ENT_SAVEABLE) != 0)
+                    ? new MarrowEntity(type, lvl, defId, transientId, ed.seats, ed.noSneakDismount, ed.flags)
                     : new MarrowEntity(type, lvl, defId, transientId);
                 ent.setPos(x, y, z);
                 if (!lvl.addFreshEntity(ent)) {
@@ -4024,7 +4023,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             boolean noSneak = ed.noSneakDismount;
             boolean saveable = (ed.flags & McntDefs.ENT_SAVEABLE) != 0;
             EntityType.Builder<MarrowEntity> builder = EntityType.Builder.<MarrowEntity>of(
-                (t, lvl) -> new MarrowEntity(t, lvl, defId, 0L, seats, noSneak, saveable), category).sized(width, height);
+                (t, lvl) -> new MarrowEntity(t, lvl, defId, 0L, seats, noSneak, ed.flags), category).sized(width, height);
             if (Float.isFinite(ed.eyeHeight) && ed.eyeHeight > 0.0f) {
                 builder.eyeHeight(ed.eyeHeight);
             }

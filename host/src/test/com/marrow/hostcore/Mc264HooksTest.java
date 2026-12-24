@@ -149,6 +149,7 @@ public final class Mc264HooksTest {
         buf.putFloat(e1 + 16, 0.6f);
         buf.putFloat(e1 + 20, 1.8f);
         buf.putFloat(e1 + 28, 10.0f);
+        buf.putInt(e1 + 48, McntDefs.ENT_PUSHABLE | McntDefs.ENT_NO_GRAVITY);
         buf.position(poolOff);
         buf.put(n0);
         buf.put(n1);
@@ -176,6 +177,8 @@ public final class Mc264HooksTest {
         check(defs[0].seats.get(0).equals(new McntDefs.EntitySeat(0.0f, 0.5f, 0.4f)), "MSET seat 0");
         check(defs[0].seats.get(1).equals(new McntDefs.EntitySeat(0.0f, 0.5f, -0.6f)), "MSET seat 1");
         check(defs[1].defId == 6 && defs[1].seats.isEmpty() && !defs[1].noSneakDismount, "MSET plain empty");
+        check(defs[1].flags == (McntDefs.ENT_PUSHABLE | McntDefs.ENT_NO_GRAVITY)
+            && McntDefs.ENT_NO_GRAVITY == (1 << 6), "EntityDef keeps PUSHABLE and NO_GRAVITY flags");
 
         // Reject non-finite seat coordinate and reserved flag bit.
         byte[] badNan = buf.array().clone();
@@ -2212,7 +2215,7 @@ public final class Mc264HooksTest {
         Object noSaveType = etCls.getConstructor(boolean.class).newInstance(false);
         Object saveType = etCls.getConstructor(boolean.class).newInstance(true);
         java.lang.reflect.Constructor<?> meCtor = meCls.getConstructor(
-            etCls, lvlCls, int.class, long.class, List.class, boolean.class, boolean.class);
+            etCls, lvlCls, int.class, long.class, List.class, boolean.class, int.class);
         List<McntDefs.EntitySeat> twoSeats = List.of(
             new McntDefs.EntitySeat(0.0f, 0.5f, 0.4f),
             new McntDefs.EntitySeat(0.0f, 0.5f, -0.4f));
@@ -2239,7 +2242,7 @@ public final class Mc264HooksTest {
         Method storeEntities = esCls.getMethod("storeEntities", ceCls);
 
         // 1. Non-saveable seated MarrowEntity: rideable, never saved, evicted on chunk unload.
-        Object tempSkiff = meCtor.newInstance(noSaveType, srvLevel, 0, 11L, twoSeats, false, false);
+        Object tempSkiff = meCtor.newInstance(noSaveType, srvLevel, 0, 11L, twoSeats, false, 0);
         entCls.getField("label").set(tempSkiff, "ride:temp_skiff");
         Object player = spCls.getConstructor(etCls, lvlCls).newInstance(noSaveType, srvLevel);
         entCls.getField("label").set(player, "minecraft:player");
@@ -2274,7 +2277,7 @@ public final class Mc264HooksTest {
             "tempSkiff.shouldBeSaved stays true so chunk unload evicts it and chunk save rescues mob passengers");
 
         // 2. Non-saveable seatless MarrowEntity and vanilla non-saveable Entity stay non-rideable.
-        Object seatless = meCtor.newInstance(noSaveType, srvLevel, 1, 12L, List.of(), false, false);
+        Object seatless = meCtor.newInstance(noSaveType, srvLevel, 1, 12L, List.of(), false, 0);
         check(Boolean.FALSE.equals(canAccept.invoke(null, noSaveType, seatless)),
             "canEntityAcceptServerRider rejects seatless non-saveable MarrowEntity");
         check(Boolean.FALSE.equals(mountInSeat.invoke(seatless, wolf, 0)), "seatless mountInSeat returns false");
@@ -2286,14 +2289,20 @@ public final class Mc264HooksTest {
         check(Boolean.FALSE.equals(startRiding.invoke(wolf, vanillaNoSave, false, true)),
             "vanilla non-saveable entity cannot be ridden");
 
-        // 3. Mismatched saveable=true with noSave() EntityType fails closed; saveable=true + canSerialize=true works.
-        Object mismatch = meCtor.newInstance(noSaveType, srvLevel, 2, 13L, twoSeats, false, true);
-        check(Boolean.FALSE.equals(isSaveable.invoke(mismatch)), "saveable=true with noSave type fails closed");
-        Object savedSkiff = meCtor.newInstance(saveType, srvLevel, 3, 14L, twoSeats, false, true);
+        // 3. Mismatched ENT_SAVEABLE with noSave() EntityType fails closed; ENT_SAVEABLE + canSerialize=true works.
+        Object mismatch = meCtor.newInstance(noSaveType, srvLevel, 2, 13L, twoSeats, false, McntDefs.ENT_SAVEABLE);
+        check(Boolean.FALSE.equals(isSaveable.invoke(mismatch)), "ENT_SAVEABLE with noSave type fails closed");
+        Object savedSkiff = meCtor.newInstance(saveType, srvLevel, 3, 14L, twoSeats, false, McntDefs.ENT_SAVEABLE);
         entCls.getField("label").set(savedSkiff, "ride:saved_skiff");
         check(Boolean.TRUE.equals(isSaveable.invoke(savedSkiff)), "savedSkiff.isSaveable() == true");
         check(Boolean.TRUE.equals(save.invoke(savedSkiff, tvoCls.getConstructor().newInstance())),
             "savedSkiff.save returns true");
+
+        Method isPushable = meCls.getMethod("isPushable");
+        Method isNoGravity = meCls.getMethod("isNoGravity");
+        check(Boolean.FALSE.equals(isPushable.invoke(savedSkiff)), "without ENT_PUSHABLE isPushable() == false");
+        Object drone = meCtor.newInstance(saveType, srvLevel, 7, 18L, List.of(), false, McntDefs.ENT_NO_GRAVITY);
+        check(Boolean.TRUE.equals(isNoGravity.invoke(drone)), "with ENT_NO_GRAVITY isNoGravity() == true");
 
         // 4. ServerPlayer.saveParentVehicle skips RootVehicle for M<-P, B<-M<-P, and M<-B<-P, keeps it for S<-P.
         saveParent.invoke(player, out);
@@ -2330,7 +2339,7 @@ public final class Mc264HooksTest {
         stopRiding.invoke(boat2);
 
         // 6. EntityStorage.storeEntities rescues saveable non-player passengers without saving M or duplicating.
-        Object bus = meCtor.newInstance(noSaveType, srvLevel, 4, 15L, threeSeats, false, false);
+        Object bus = meCtor.newInstance(noSaveType, srvLevel, 4, 15L, threeSeats, false, 0);
         Object cat = entCls.getConstructor(etCls, lvlCls).newInstance(saveType, srvLevel);
         entCls.getField("label").set(cat, "minecraft:cat");
         Object deadPig = entCls.getConstructor(etCls, lvlCls).newInstance(saveType, srvLevel);
@@ -2348,8 +2357,8 @@ public final class Mc264HooksTest {
             "storeEntities rescues only live saveable mob passengers (got " + storedTagIds(list1) + ")");
 
         // Nested M1 <- M2 <- wolf and M1 <- boat <- sheep (sheep must not be duplicated).
-        Object m1 = meCtor.newInstance(noSaveType, srvLevel, 5, 16L, twoSeats, false, false);
-        Object m2 = meCtor.newInstance(noSaveType, srvLevel, 6, 17L, twoSeats, false, false);
+        Object m1 = meCtor.newInstance(noSaveType, srvLevel, 5, 16L, twoSeats, false, 0);
+        Object m2 = meCtor.newInstance(noSaveType, srvLevel, 6, 17L, twoSeats, false, 0);
         Object sheep = entCls.getConstructor(etCls, lvlCls).newInstance(saveType, srvLevel);
         entCls.getField("label").set(sheep, "minecraft:sheep");
         check(Boolean.TRUE.equals(mountInSeat.invoke(m2, wolf, 0)), "wolf on m2");

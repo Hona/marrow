@@ -238,7 +238,7 @@ pub fn cinder_wisp_entity_def() -> content.EntityDef {
         tracking_range: 64u16
         update_interval: 2u8
         spawn_group: content.SPAWN_CREATURE
-        flags: content.ENT_FIRE_IMMUNE | content.ENT_SUMMONABLE | content.ENT_SAVEABLE
+        flags: content.ENT_FIRE_IMMUNE | content.ENT_PUSHABLE | content.ENT_SUMMONABLE | content.ENT_SAVEABLE
         model_id: 20u32
     }
 }

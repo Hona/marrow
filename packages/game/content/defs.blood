@@ -225,6 +225,8 @@ pub const ENT_SUMMONABLE: u32 = 1u32 << 3u32
 pub const ENT_SAVEABLE: u32 = 1u32 << 4u32
 /// `EntityDef.flags`: sneaking does not dismount players riding this entity.
 pub const ENT_NO_SNEAK_DISMOUNT: u32 = 1u32 << 5u32
+/// `EntityDef.flags`: gravity does not pull this entity down.
+pub const ENT_NO_GRAVITY: u32 = 1u32 << 6u32
 
 /// Local-space passenger seat offset in blocks, rotated by entity yaw when attaching riders.
 @derive(Copy, Eq)

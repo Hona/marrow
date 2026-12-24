@@ -33,6 +33,8 @@ public final class MarrowEntity extends PathfinderMob {
     private final List<McntDefs.EntitySeat> seats;
     private final boolean noSneakDismount;
     private final boolean saveable;
+    private final boolean pushable;
+    private final boolean weightless;
     private final int[] seatOccupants = new int[McntDefs.MAX_ENTITY_SEATS];
     private int pendingSeatRiderId = EMPTY_SEAT;
     private int pendingSeatIndex = EMPTY_SEAT;
@@ -56,10 +58,10 @@ public final class MarrowEntity extends PathfinderMob {
         List<McntDefs.EntitySeat> seats,
         boolean noSneakDismount
     ) {
-        this(type, level, defId, transientId, seats, noSneakDismount, type != null && type.canSerialize());
+        this(type, level, defId, transientId, seats, noSneakDismount, McntDefs.ENT_SAVEABLE | McntDefs.ENT_PUSHABLE);
     }
 
-    /** Constructs a {@code MarrowEntity} with declared {@code MSET} seats, dismount policy, and save flag. */
+    /** Constructs a {@code MarrowEntity} with declared {@code MSET} seats, dismount policy, and {@code EntityDef.flags}. */
     public MarrowEntity(
         EntityType<? extends PathfinderMob> type,
         Level level,
@@ -67,14 +69,16 @@ public final class MarrowEntity extends PathfinderMob {
         long transientId,
         List<McntDefs.EntitySeat> seats,
         boolean noSneakDismount,
-        boolean saveable
+        int flags
     ) {
         super(type, level);
         this.marrowDefId = defId;
         this.marrowTransientId = transientId;
         this.seats = seats == null ? List.of() : List.copyOf(seats);
         this.noSneakDismount = noSneakDismount;
-        this.saveable = saveable && type != null && type.canSerialize();
+        this.saveable = (flags & McntDefs.ENT_SAVEABLE) != 0 && type != null && type.canSerialize();
+        this.pushable = (flags & McntDefs.ENT_PUSHABLE) != 0;
+        this.weightless = (flags & McntDefs.ENT_NO_GRAVITY) != 0;
         Arrays.fill(this.seatOccupants, EMPTY_SEAT);
     }
 
@@ -106,6 +110,18 @@ public final class MarrowEntity extends PathfinderMob {
     /** Returns {@code true} when sneaking must not dismount seated players. */
     public boolean noSneakDismount() {
         return noSneakDismount;
+    }
+
+    /** Only entities whose definition sets {@code ENT_PUSHABLE} are moved by players, mobs, and minecarts. */
+    @Override
+    public boolean isPushable() {
+        return pushable && super.isPushable();
+    }
+
+    /** Read from the definition instead of the saved entity, so a changed definition applies to old worlds. */
+    @Override
+    public boolean isNoGravity() {
+        return weightless || super.isNoGravity();
     }
 
     /** Returns {@code true} when this entity carries {@code ENT_SAVEABLE} and a serializable type. */

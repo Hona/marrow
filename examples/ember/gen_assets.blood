@@ -1020,7 +1020,7 @@ priv fn ea_build_content_defs(fluid_tint_rgba: u32) -> (Vec<u8>, u32) {
         tracking_range: 64u16
         update_interval: 2u8
         spawn_group: content.SPAWN_CREATURE
-        flags: content.ENT_FIRE_IMMUNE | content.ENT_SUMMONABLE | content.ENT_SAVEABLE
+        flags: content.ENT_FIRE_IMMUNE | content.ENT_PUSHABLE | content.ENT_SUMMONABLE | content.ENT_SAVEABLE
         model_id: 20u32
     })
 

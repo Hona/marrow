@@ -520,6 +520,8 @@ public final class McntDefs {
     public static final int ENT_SAVEABLE = 1 << 4;
     /** {@code EntityDef.flags}: sneaking does not dismount seated players. */
     public static final int ENT_NO_SNEAK_DISMOUNT = 1 << 5;
+    /** {@code EntityDef.flags}: gravity does not pull this entity down. */
+    public static final int ENT_NO_GRAVITY = 1 << 6;
 
     /** MCNT v1 header flag bit indicating an optional trailing {@code MSET} entity seat table is present. */
     public static final int MCNT_FLAG_ENTITY_SEATS = 1 << 5;
