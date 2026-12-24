@@ -6185,7 +6185,7 @@ public final class HostCoreRuntime {
     }
 
     private static boolean isKnownCommandOpcode(int opcode) {
-        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_INPUT_WRITE;
+        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_ACT;
     }
 
     /** Returns the canonical {@code CMD_*} name for a {@link HostAbi} command opcode, or {@code "CMD_UNKNOWN"}. */
@@ -6231,6 +6231,7 @@ public final class HostCoreRuntime {
             case HostAbi.CMD_MRHI_SUBMIT -> "CMD_MRHI_SUBMIT";
             case HostAbi.CMD_MRHI_RESOURCE -> "CMD_MRHI_RESOURCE";
             case HostAbi.CMD_INPUT_WRITE -> "CMD_INPUT_WRITE";
+            case HostAbi.CMD_ACT -> "CMD_ACT";
             case HostAbi.CMD_WRAP -> "CMD_WRAP";
             default -> "CMD_UNKNOWN";
         };

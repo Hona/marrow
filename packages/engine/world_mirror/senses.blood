@@ -1,0 +1,340 @@
+namespace world_mirror
+
+// What the host tells about each player besides `MEM1`: the time of day and the rain,
+// what is left of the guard, and the news of the player's acts. One `SNS1` batch each tick on the
+// entity mirror ring. Backs `WorldRead.senses`.
+
+/// Magic of an `SNS1` batch (`"SNS1"` little-endian).
+pub const SNS1_MAGIC: u32 = 0x3153_4E53u32
+
+/// Byte size of the `SNS1` header: `magic: u32 @ 0`, `count: u32 @ 4`, `pad: u64 @ 8`.
+pub const SNS1_HEADER_BYTES: u64 = 16u64
+
+/// Byte size of one `SNS1` record.
+///
+/// Layout: `entity_id: u64 @ 0`, `number: u32 @ 8`, `id: u32 @ 12`, `kind: u8 @ 16`,
+/// `refusal: u8 @ 17`, `pad: u16 @ 18`, `hits: u32 @ 20`, `kills: u32 @ 24`, `amount: f32 @ 28`,
+/// `at: [f64; 3] @ 32`, `guard: f32 @ 56`, `pad: u32 @ 60`.
+pub const SNS1_RECORD_BYTES: u64 = 64u64
+
+/// `SNS1` record kind: the player is new, forget what was told about this entity ID.
+pub const SNS1_KIND_RESET: u8 = 254u8
+
+/// `SNS1` record kind: the surroundings. `amount` is the brightness of the day and `at[0]` the
+/// rain.
+pub const SNS1_KIND_AROUND: u8 = 253u8
+
+/// News kind of the front of a running dig: only the latest one of each `id` is kept.
+pub const NEWS_KIND_FRONT: u8 = 1u8
+
+/// News kind of a finished dig: takes the place of its front.
+pub const NEWS_KIND_DONE: u8 = 2u8
+
+/// The highest news kind.
+pub const NEWS_KIND_MAX: u8 = 6u8
+
+/// Pieces of news kept for each player.
+pub const NEWS_KEPT: u64 = 32u64
+
+/// One piece of news about an act.
+@derive(Copy)
+pub struct MirroredNews {
+    /// Counts up for each player.
+    pub number: u32
+    /// The act's own number.
+    pub id: u32
+    /// `marrow.NewsKind` as on the wire.
+    pub kind: u8
+    /// `marrow.Refusal` as on the wire.
+    pub refusal: u8
+    /// How many were hit.
+    pub hits: u32
+    /// How many of them died.
+    pub kills: u32
+    /// A number that depends on `kind`.
+    pub amount: f32
+    /// Where it was.
+    pub at: [f64; 3]
+}
+
+/// Returns an empty `MirroredNews`.
+@budget(max_heap_allocs: 0)
+pub fn mirrored_news_empty() -> MirroredNews {
+    MirroredNews { number: 0u32, id: 0u32, kind: 0u8, refusal: 0u8, hits: 0u32, kills: 0u32, amount: 0.0f32, at: [0.0f64; 3] }
+}
+
+/// What is around one player.
+@derive(Copy)
+pub struct MirroredAround {
+    /// The player's entity ID.
+    pub entity_id: u64
+    /// Whether the host has told about the surroundings yet.
+    pub known: bool
+    /// How bright the day is, `0..1`.
+    pub day: f32
+    /// Rain, `0..1`.
+    pub rain: f32
+    /// What is left of the guard.
+    pub guard: f32
+    /// How many pieces of news are kept.
+    pub news: u32
+    /// When it was last told about, for giving its place away.
+    priv stamp: u64
+}
+
+/// The surroundings and news of up to `MAX_PLAYERS` players.
+pub struct SenseLog {
+    priv heads: Vec<MirroredAround>
+    /// `NEWS_KEPT` for each head, oldest first.
+    priv news: Vec<MirroredNews>
+    priv clock: u64
+}
+
+/// Creates an empty `SenseLog`, which allocates nothing before the first player.
+pub fn SenseLog.new() -> SenseLog {
+    SenseLog { heads: Vec.new<MirroredAround>(), news: Vec.new<MirroredNews>(), clock: 0u64 }
+}
+
+priv fn sense_find(log: SenseLog, entity_id: u64) -> Option<u64> {
+    for i in 0u64..log.heads.len() {
+        if log.heads[i].entity_id == entity_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sense_around_of(entity_id: u64) -> MirroredAround {
+    MirroredAround { entity_id, known: false, day: 0.0f32, rain: 0.0f32, guard: 0.0f32, news: 0u32, stamp: 0u64 }
+}
+
+/// The slot of `entity_id`: its own, a new one, or that of whom nothing was heard for longest.
+priv fn sense_slot(mut log: SenseLog, entity_id: u64) -> u64 {
+    if sense_find(log, entity_id) is .Some(i) {
+        return i
+    }
+    if log.heads.len() < MAX_PLAYERS {
+        log.heads.push(sense_around_of(entity_id))
+        for _i in 0u64..NEWS_KEPT {
+            log.news.push(mirrored_news_empty())
+        }
+        return log.heads.len() - 1u64
+    }
+    let oldest: u64 = 0u64
+    for i in 1u64..log.heads.len() {
+        if log.heads[i].stamp < log.heads[oldest].stamp {
+            oldest = i
+        }
+    }
+    log.heads[oldest] = sense_around_of(entity_id)
+    oldest
+}
+
+priv fn sense_add(mut log: SenseLog, slot: u64, n: MirroredNews) {
+    let base: u64 = slot * NEWS_KEPT
+    let count: u64 = log.heads[slot].news.to_u64()
+    // The front of a dig is told each tick: it takes the place of its last one.
+    let gap: u64 = if count < NEWS_KEPT { count } else { 0u64 }
+    if n.kind == NEWS_KIND_FRONT || n.kind == NEWS_KIND_DONE {
+        for i in 0u64..count {
+            let old: MirroredNews = log.news[base + i]
+            if old.kind == NEWS_KIND_FRONT && old.id == n.id {
+                gap = i
+                break
+            }
+        }
+    }
+    let end: u64 = if gap < count { count - 1u64 } else { count }
+    for i in gap..end {
+        log.news[base + i] = log.news[base + i + 1u64]
+    }
+    log.news[base + end] = n
+    log.heads[slot].news = (end + 1u64).to_u32()
+}
+
+/// Applies one `SNS1` batch and returns how many records were good, or `.None` when the batch is
+/// not one. Records with no entity, an unknown kind or numbers that are not finite are skipped.
+pub fn decode_sense_batch(mut log: SenseLog, raw: [u8]) -> Option<u32> {
+    if raw.len() < SNS1_HEADER_BYTES || wire.get_u32_le(raw, 0u64) != SNS1_MAGIC {
+        return .None
+    }
+    let count: u64 = wire.get_u32_le(raw, 4u64).to_u64()
+    if raw.len() != SNS1_HEADER_BYTES + count * SNS1_RECORD_BYTES {
+        return .None
+    }
+    let good: u32 = 0u32
+    for r in 0u64..count {
+        let p: u64 = SNS1_HEADER_BYTES + r * SNS1_RECORD_BYTES
+        let eid: u64 = wire.get_u64_le(raw, p)
+        let kind: u8 = raw[p + 16u64]
+        let n: MirroredNews = MirroredNews {
+            number: wire.get_u32_le(raw, p + 8u64)
+            id: wire.get_u32_le(raw, p + 12u64)
+            kind: kind
+            refusal: raw[p + 17u64]
+            hits: wire.get_u32_le(raw, p + 20u64)
+            kills: wire.get_u32_le(raw, p + 24u64)
+            amount: wire.get_f32_le(raw, p + 28u64)
+            at: [wire.get_f64_le(raw, p + 32u64), wire.get_f64_le(raw, p + 40u64), wire.get_f64_le(raw, p + 48u64)]
+        }
+        let guard: f32 = wire.get_f32_le(raw, p + 56u64)
+        let finite: bool = std.f32.is_finite(n.amount) && std.f32.is_finite(guard) && std.f64.is_finite(n.at[0u64])
+            && std.f64.is_finite(n.at[1u64]) && std.f64.is_finite(n.at[2u64])
+        if eid == 0u64 || !finite || (kind > NEWS_KIND_MAX && kind != SNS1_KIND_RESET && kind != SNS1_KIND_AROUND) {
+            continue
+        }
+        let slot: u64 = sense_slot(mut log, eid)
+        log.clock += 1u64
+        if kind == SNS1_KIND_RESET {
+            log.heads[slot] = sense_around_of(eid)
+        } else if kind == SNS1_KIND_AROUND {
+            log.heads[slot].known = true
+            log.heads[slot].day = math.clamp01(n.amount)
+            log.heads[slot].rain = math.clamp01(n.at[0u64].to_f32())
+        } else {
+            sense_add(mut log, slot, n)
+        }
+        log.heads[slot].guard = guard
+        log.heads[slot].stamp = log.clock
+        good += 1u32
+    }
+    .Some(good)
+}
+
+/// What is around the player `entity_id`, or `.None` before the host has told.
+@budget(max_heap_allocs: 0)
+pub fn sense_around(log: SenseLog, entity_id: u64) -> Option<MirroredAround> {
+    let .Some(i) = sense_find(log, entity_id) else {
+        return .None
+    }
+    if log.heads[i].known { .Some(log.heads[i]) } else { .None }
+}
+
+/// Copies the news of `entity_id` into `out`, oldest first, and returns how many. When `out` is too
+/// short the oldest are left out.
+@budget(max_heap_allocs: 0)
+pub fn sense_news(log: SenseLog, entity_id: u64, mut out: [MirroredNews]) -> u32 {
+    let .Some(slot) = sense_find(log, entity_id) else {
+        return 0u32
+    }
+    let count: u64 = log.heads[slot].news.to_u64()
+    let n: u64 = if count < out.len() { count } else { out.len() }
+    for i in 0u64..n {
+        out[i] = log.news[slot * NEWS_KEPT + count - n + i]
+    }
+    n.to_u32()
+}
+
+/// Forgets all players and keeps the memory.
+@budget(max_heap_allocs: 0)
+pub fn sense_clear(mut log: SenseLog) {
+    for i in 0u64..log.heads.len() {
+        log.heads[i] = sense_around_of(0u64)
+    }
+}
+
+priv fn sense_test_batch(records: [(u64, MirroredNews, f32)]) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.filled<u8>(SNS1_HEADER_BYTES + records.len() * SNS1_RECORD_BYTES, 0u8)
+    wire.put_u32_le(mut raw.view_of_mut(), 0u64, SNS1_MAGIC)
+    wire.put_u32_le(mut raw.view_of_mut(), 4u64, records.len().to_u32())
+    for i in 0u64..records.len() {
+        let p: u64 = SNS1_HEADER_BYTES + i * SNS1_RECORD_BYTES
+        let (eid, n, guard): (u64, MirroredNews, f32) = records[i]
+        wire.put_u64_le(mut raw.view_of_mut(), p, eid)
+        wire.put_u32_le(mut raw.view_of_mut(), p + 8u64, n.number)
+        wire.put_u32_le(mut raw.view_of_mut(), p + 12u64, n.id)
+        raw[p + 16u64] = n.kind
+        raw[p + 17u64] = n.refusal
+        wire.put_u32_le(mut raw.view_of_mut(), p + 20u64, n.hits)
+        wire.put_u32_le(mut raw.view_of_mut(), p + 24u64, n.kills)
+        wire.put_f32_le(mut raw.view_of_mut(), p + 28u64, n.amount)
+        for k in 0u64..3u64 {
+            wire.put_f64_le(mut raw.view_of_mut(), p + 32u64 + k * 8u64, n.at[k])
+        }
+        wire.put_f32_le(mut raw.view_of_mut(), p + 56u64, guard)
+    }
+    raw
+}
+
+priv fn sense_test_news(number: u32, id: u32, kind: u8) -> MirroredNews {
+    let n: MirroredNews = mirrored_news_empty()
+    n.number = number
+    n.id = id
+    n.kind = kind
+    n
+}
+
+test "sense batches keep the last news of each player" {
+    let log: SenseLog = SenseLog.new()
+    let around: MirroredNews = sense_test_news(0u32, 0u32, SNS1_KIND_AROUND)
+    around.amount = 0.5f32
+    around.at = [1.0, 0.0, 0.0]
+    assert sense_around(log, 7u64) is .None
+    let first: Vec<u8> = sense_test_batch([(7u64, sense_test_news(1u32, 4u32, 0u8), 0.0f32), (8u64, sense_test_news(1u32, 5u32, 3u8), 0.0f32)])
+    assert decode_sense_batch(mut log, first.view_of()) == .Some(2u32)
+    // News alone is not yet a picture of the surroundings.
+    assert sense_around(log, 7u64) is .None
+    let second: Vec<u8> = sense_test_batch([(7u64, around, 6.0f32)])
+    assert decode_sense_batch(mut log, second.view_of()) == .Some(1u32)
+    let .Some(a) = sense_around(log, 7u64) else {
+        assert false
+        return
+    }
+    assert a.day == 0.5f32 && a.rain == 1.0f32 && a.guard == 6.0f32
+    let out: [MirroredNews; 32] = [mirrored_news_empty(); 32]
+    assert sense_news(log, 7u64, mut out) == 1u32 && out[0u64].id == 4u32
+    assert sense_news(log, 8u64, mut out) == 1u32 && out[0u64].id == 5u32
+    assert sense_news(log, 9u64, mut out) == 0u32
+
+    for i in 2u32..42u32 {
+        let one: Vec<u8> = sense_test_batch([(7u64, sense_test_news(i, i, 0u8), 0.0f32)])
+        assert decode_sense_batch(mut log, one.view_of()) == .Some(1u32)
+    }
+    assert sense_news(log, 7u64, mut out) == 32u32 && out[0u64].number == 10u32 && out[31u64].number == 41u32
+    assert sense_news(log, 7u64, mut out[0u64..2u64]) == 2u32 && out[0u64].number == 40u32
+
+    let again: Vec<u8> = sense_test_batch([(7u64, sense_test_news(0u32, 0u32, SNS1_KIND_RESET), 0.0f32)])
+    assert decode_sense_batch(mut log, again.view_of()) == .Some(1u32)
+    assert sense_news(log, 7u64, mut out) == 0u32 && sense_around(log, 7u64) is .None
+    assert sense_news(log, 8u64, mut out) == 1u32
+    sense_clear(mut log)
+    assert sense_news(log, 8u64, mut out) == 0u32
+}
+
+test "the front of a dig replaces its last one" {
+    let log: SenseLog = SenseLog.new()
+    let raw: Vec<u8> = sense_test_batch([
+        (7u64, sense_test_news(1u32, 4u32, NEWS_KIND_FRONT), 0.0f32),
+        (7u64, sense_test_news(2u32, 9u32, 0u8), 0.0f32),
+        (7u64, sense_test_news(3u32, 5u32, NEWS_KIND_FRONT), 0.0f32),
+        (7u64, sense_test_news(4u32, 4u32, NEWS_KIND_FRONT), 0.0f32),
+        (7u64, sense_test_news(5u32, 5u32, NEWS_KIND_DONE), 0.0f32),
+    ])
+    assert decode_sense_batch(mut log, raw.view_of()) == .Some(5u32)
+    let out: [MirroredNews; 32] = [mirrored_news_empty(); 32]
+    assert sense_news(log, 7u64, mut out) == 3u32
+    assert out[0u64].number == 2u32 && out[1u64].number == 4u32 && out[2u64].number == 5u32 && out[2u64].kind == NEWS_KIND_DONE
+}
+
+test "bad sense batches change nothing" {
+    let log: SenseLog = SenseLog.new()
+    let nan: MirroredNews = sense_test_news(1u32, 1u32, 0u8)
+    nan.amount = std.f32.NAN
+    let raw: Vec<u8> = sense_test_batch([
+        (0u64, sense_test_news(1u32, 1u32, 0u8), 0.0f32), (7u64, nan, 0.0f32),
+        (7u64, sense_test_news(1u32, 1u32, 7u8), 0.0f32), (7u64, sense_test_news(1u32, 1u32, 0u8), std.f32.INFINITY),
+    ])
+    assert decode_sense_batch(mut log, raw.view_of()) == .Some(0u32)
+    assert decode_sense_batch(mut log, raw.view_of()[0u64..raw.len() - 1u64]) is .None
+    assert decode_sense_batch(mut log, raw.view_of()[0u64..8u64]) is .None
+    raw[0u64] = 0u8
+    assert decode_sense_batch(mut log, raw.view_of()) is .None
+    let out: [MirroredNews; 1] = [mirrored_news_empty(); 1]
+    assert sense_news(log, 7u64, mut out) == 0u32
+    // More players than there is room for: whoever was quiet longest makes room.
+    for i in 1u64..258u64 {
+        let one: Vec<u8> = sense_test_batch([(i, sense_test_news(1u32, 1u32, 0u8), 0.0f32)])
+        assert decode_sense_batch(mut log, one.view_of()) == .Some(1u32)
+    }
+    assert sense_news(log, 1u64, mut out) == 0u32 && sense_news(log, 2u64, mut out) == 1u32 && sense_news(log, 257u64, mut out) == 1u32
+}

@@ -3022,6 +3022,26 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         bmod_decode_active_effect_list_slice(resp.view_of()[0u64..n], max_out, mut out)
     }
+    fn senses(player_id: u32) -> Option<Senses> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return .None
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        let resp: Vec<u8> = Vec.filled<u8>(1u64 + SENSES_MAX_BYTES, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_SENSES, req, mut resp.view_of_mut()) else {
+            return .None
+        }
+        if n < 1u64 + SENSES_HEAD_BYTES || resp[0u64] == 0u8 {
+            return .None
+        }
+        // The host may answer with a bare OK, so the length comes from the count of news.
+        let news: u64 = wire.get_u32_le(resp.view_of(), 13u64).to_u64()
+        if news > SENSES_MAX_NEWS || 1u64 + SENSES_HEAD_BYTES + news * NEWS_WIRE_BYTES > n {
+            return .None
+        }
+        decode_senses(resp.view_of()[1u64..1u64 + SENSES_HEAD_BYTES + news * NEWS_WIRE_BYTES])
+    }
     fn block_facts(states: [u32], mut out: [BlockFacts]) -> u32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
             return 0u32
@@ -4078,6 +4098,22 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_u32_le(mut req, 32u64, yaw.to_bits())
         wire.put_u32_le(mut req, 36u64, pitch.to_bits())
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_POSE, req)
+    }
+    fn act(player_id: u32, a: Act) -> ActReply {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return .Denied
+        }
+        if !act_is_valid(a) {
+            return .Invalid
+        }
+        let req: [u8; 96] = [0u8; 96]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        let _ok: bool = encode_act(mut req[4u64..96u64], a)
+        let out: [u8; 1] = [0u8; 1]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ACT, req, mut out) else {
+            return .Denied
+        }
+        if n < 1u64 { .Denied } else { act_reply_of(out[0u64]) }
     }
 }
 

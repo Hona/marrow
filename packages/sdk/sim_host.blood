@@ -1785,6 +1785,10 @@ pub struct SimState {
     pub port_bus: SimPortBus
     /// Active status effects applied via `WorldWrite.player_effect`.
     pub player_effects: Vec<SimPlayerEffect>
+    /// Deeds given to `WorldWrite.act`, oldest first (`sim_take_acts`).
+    pub acts: Vec<SimAct>
+    /// Simulated answers of `WorldRead.senses` by player ID.
+    pub senses: Map<u32, Senses>
     /// Per-mod-slot in-memory `u64` state handles keyed by `active_mod_slot.to_u64()` (`0` when unset).
     pub state_handles: Map<u64, u64>
     /// Active lifecycle or interaction event snapshot returned by `Core.event_context`.
@@ -2197,6 +2201,8 @@ pub fn SimState.new() -> SimState {
         active_mod_slot: 0u16
         port_bus: SimPortBus.new()
         player_effects: Vec.new<SimPlayerEffect>()
+        acts: Vec.new<SimAct>()
+        senses: Map.new<u32, Senses>()
         state_handles: Map.new<u64, u64>()
         current_event: event_context_empty()
         gui_screen_open: false
@@ -2929,6 +2935,57 @@ pub fn sim_set_player_effects(
             st.players[pi].active_effects = copy.clone()
         }
     })
+}
+
+/// Most deeds that `SimHost` keeps before `WorldWrite.act` answers `.Full`.
+pub const SIM_MAX_ACTS: u64 = 1024u64
+
+/// One deed that a mod gave to `WorldWrite.act` on `SimHost`.
+@derive(Copy)
+pub struct SimAct {
+    /// Whose deed it is.
+    pub player_id: u32
+    /// The deed.
+    pub act: Act
+}
+
+/// Takes a deed on an already-locked `SimState`: nothing in the simulated world changes, but
+/// `sim_take_acts` returns it.
+pub fn sim_act_locked(mut st: SimState, player_id: u32, a: Act) -> ActReply {
+    if !act_is_valid(a) {
+        return .Invalid
+    }
+    if player_id == LOCAL_PLAYER_ID || find_player_idx(st, player_id) is .None {
+        return .NoPlayer
+    }
+    if st.acts.len() >= SIM_MAX_ACTS {
+        return .Full
+    }
+    st.acts.push(SimAct { player_id, act: a })
+    .Queued
+}
+
+/// Returns the deeds given to `WorldWrite.act` since the last call, oldest first.
+pub fn sim_take_acts(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimAct> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimAct>>(s, |mut st: SimState| -> Vec<SimAct> {
+        std.mem.replace<Vec<SimAct>>(mut st.acts, Vec.new<SimAct>())
+    })
+}
+
+/// Sets (or clears with `.None`) what `WorldRead.senses(player_id)` answers on `SimHost`.
+pub fn sim_set_senses(s: std.sync.Shared<std.sync.Mutex<SimState>>, player_id: u32, senses: Option<Senses>) {
+    let copy: Option<Senses> = senses.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        match copy {
+            .Some(v) => { st.senses.insert(player_id, v.clone()) },
+            .None => { let _had = st.senses.remove(player_id) },
+        }
+    })
+}
+
+/// Reads simulated `Senses` for `player_id` from an already-locked `SimState`.
+pub fn sim_senses_locked(st: SimState, player_id: u32) -> Option<Senses> {
+    if st.senses.get_view(player_id) is .Some(v) { .Some(v.to_owned()) } else { .None }
 }
 
 /// Reads simulated `PlayerVitals` for `player_id` from an already-locked `SimState`.

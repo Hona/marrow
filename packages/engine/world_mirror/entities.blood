@@ -49,6 +49,15 @@ pub const ENTITY_FLAG_ON_FIRE: u32 = 1u32 << 6u32
 /// `MirroredEntity.flags`: entity is dead or pending removal.
 pub const ENTITY_FLAG_DEAD: u32 = 1u32 << 7u32
 
+/// `MirroredEntity.flags`: entity is hostile.
+pub const ENTITY_FLAG_HOSTILE: u32 = 1u32 << 8u32
+
+/// `MirroredEntity.flags`: entity was tamed by someone.
+pub const ENTITY_FLAG_TAMED: u32 = 1u32 << 9u32
+
+/// `MirroredEntity.flags`: entity was hurt a moment ago.
+pub const ENTITY_FLAG_HURT: u32 = 1u32 << 10u32
+
 /// Snapshot of one live Minecraft entity inside `EntityMirror`.
 @derive(Copy)
 pub struct MirroredEntity {

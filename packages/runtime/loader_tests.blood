@@ -664,7 +664,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 209u32
+        assert total_ops == 211u32
 
         // Contiguous Audio opcodes through OP_AUDIO_STREAM_SPREAD (0x0D06) and bounds check at 0x0D07.
         let au_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_AUDIO)
@@ -681,7 +681,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_ITEM_TEXT) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, 0x0533u32) == 0u64
 
-        // Contiguous WorldRead opcodes through OP_WR_PLAYER_ITEM_TEXT (0x0722) and bounds check at 0x0723.
+        // Contiguous WorldRead opcodes through OP_WR_SENSES (0x0723) and bounds check at 0x0724.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_SELECTED_SLOT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_XP) == wr_bit
@@ -701,9 +701,10 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_ITEM_DETAILS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_ITEM_ENCHANTMENTS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_ITEM_TEXT) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0723u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_SENSES) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0724u32) == 0u64
 
-        // Contiguous WorldWrite opcodes through OP_WW_ENTITY_SET_POSE (0x081E) and bounds check at 0x081F.
+        // Contiguous WorldWrite opcodes through OP_WW_ACT (0x081F) and bounds check at 0x0820.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_CHUNK_FORCE) == ww_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_COMPONENT_INTERN) == ww_bit
@@ -712,7 +713,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_ENTITY_MOUNT) == ww_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_ENTITY_DISMOUNT) == ww_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_ENTITY_SET_POSE) == ww_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, 0x081Fu32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_ACT) == ww_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, 0x0820u32) == 0u64
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK & (~ww_bit), BMOD_SLOT_FLAG_ACTIVE)
         assert mrt_svc_dispatch(abi_vtable.SVC_WORLD_WRITE, 0u64, slot, marrow.OP_WW_SET_DAMAGE_OUT, in_addr, 0u32, out_addr, 256u32) == abi_vtable.SVC_ERR_DENIED
         RtC.mrt_slot_caps_set(slot, ww_bit, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED)
@@ -1083,6 +1085,8 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
                 assert marrow.WorldWrite.chunk_force(0i32, -3i32, 7i32, false)
                 assert !marrow.WorldRead.is_loaded(0i32, -3i32, 7i32)
                 assert marrow.WorldWrite.component_intern(0x8000_0042u32, [0x4Du8, 0x43u8, 0x50u8, 0x31u8])
+                assert marrow.WorldWrite.act(1u32, marrow.Act.bolt([0.0, 64.0, 0.0])) == .Queued
+                assert marrow.WorldRead.senses(1u32) is .None
 
                 // 9: Save (5)
                 assert marrow.Save.save_blob(0x44u64, [7u8, 8u8, 9u8])
@@ -1103,7 +1107,7 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
         }
 
         let distinct: u64 = std.sync.Shared.with_mutex<Vec<u32>, u64>(seen, |mut v: Vec<u32>| -> u64 { v.len() })
-        assert distinct == 129u64
+        assert distinct == 131u64
     }
 }
 
@@ -4612,7 +4616,7 @@ test "v38_core_command_cancel_and_damage_out_dispatch" {
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_SET_DAMAGE_OUT, bad_in1, mut empty_out) == abi_vtable.SVC_ERR_BAD_ARG
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_CHUNK_FORCE, empty_in, mut empty_out) == abi_vtable.SVC_ERR_BAD_ARG
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_COMPONENT_INTERN, empty_in, mut empty_out) == abi_vtable.SVC_ERR_BAD_ARG
-        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, 0x081Fu32, empty_in, mut empty_out) == abi_vtable.SVC_ERR_UNKNOWN_OP
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, 0x0820u32, empty_in, mut empty_out) == abi_vtable.SVC_ERR_UNKNOWN_OP
         raw_write_u32(frame_addr + wire.HF_STATUS_LEN, live_cmd.len().to_u32())
         sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, live_cmd)
         assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_COMMAND_TEXT, empty_in, mut tiny_out) == abi_vtable.SVC_ERR_TOO_SMALL
@@ -12778,5 +12782,133 @@ test "issue_255_player_and_menu_item_details_rings_and_vtable" {
         assert dual_ring_push(pid_addr, clr)
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_PLAYER_ITEM_DETAILS, wr_det_req, mut out37) == 37i32
         assert out37[0u64] == 0u8
+    }
+}
+
+priv fn at_news(mut dst: [u8], off: u64, eid: u64, number: u32, id: u32, kind: u8, hits: u32, amount: f32, x: f64, guard: f32) {
+    wire.put_u64_le(mut dst, off, eid)
+    wire.put_u32_le(mut dst, off + 8u64, number)
+    wire.put_u32_le(mut dst, off + 12u64, id)
+    dst[off + 16u64] = kind
+    wire.put_u32_le(mut dst, off + 20u64, hits)
+    wire.put_f32_le(mut dst, off + 28u64, amount)
+    wire.put_f64_le(mut dst, off + 32u64, x)
+    wire.put_f32_le(mut dst, off + 56u64, guard)
+}
+
+test "world_write_act_and_world_read_senses_in_a_live_world" {
+    provide { sys.SysC, RtC } {
+        let em_len: u64 = dual_ring_total_bytes(4096u64)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_len)
+        let sc_len: u64 = dual_ring_total_bytes(512u64)
+        let sc: u64 = RtC.mrt_alloc_zero(sc_len)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let in_addr: u64 = RtC.mrt_alloc_zero(128u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(8192u64)
+        defer RtC.mrt_free(em_addr)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+        assert dual_ring_init(em_addr, 4096u64) && dual_ring_init(sc, 512u64)
+
+        let me: u64 = (1u64 << 32u64) | 7u64
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.is_server_hook = true
+        b.frame_addr = f_addr
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc
+        b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_len}")
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        defer {
+            let _dropped: bool = rt_slot_try_drop<HostBridge>(bh)
+        }
+        let caps: u64 = abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_WORLD_WRITE
+        let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+        let guard: marrow.Act = marrow.Act.guard(5.0f32, 2.0f32)
+
+        // Nobody is there yet.
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            assert marrow.WorldRead.senses(7u32) is .None
+            assert marrow.WorldWrite.act(7u32, guard) == .NoPlayer
+        }
+
+        let batch: [u8; 80] = [0u8; 80]
+        assert world_mirror.encode_entity_mirror_header(mut batch, 0u64, world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR | world_mirror.MEM1_FLAG_COMMIT_PLAYERS, 1u16, 0u32, 10u32)
+        assert world_mirror.encode_entity_mirror_player(mut batch, 16u64, me, 1u64, 2u64, 0.0, 64.0, 0.0, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        assert dual_ring_push(em_addr, batch)
+        provide { RuntimeWorldRead(bh) } {
+            // The host has not told about the surroundings yet.
+            assert marrow.WorldRead.senses(7u32) is .None
+        }
+        let told: [u8; 144] = [0u8; 144]
+        wire.put_u32_le(mut told, 0u64, world_mirror.SNS1_MAGIC)
+        wire.put_u32_le(mut told, 4u64, 2u32)
+        at_news(mut told, 16u64, me, 0u32, 0u32, world_mirror.SNS1_KIND_AROUND, 0u32, 1.0f32, 0.25, 4.0f32)
+        at_news(mut told, 80u64, me, 1u32, 9u32, 0u8, 2u32, 11.0f32, 3.0, 4.0f32)
+        assert dual_ring_push(em_addr, told)
+
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            let .Some(s) = marrow.WorldRead.senses(7u32) else { assert false; return }
+            assert s.day == 1.0f32 && s.rain == 0.25f32 && s.guard == 4.0f32
+            assert s.news.len() == 1u64 && s.news[0u64].id == 9u32 && s.news[0u64].kind == .Hit && s.news[0u64].amount == 11.0f32
+
+            assert marrow.WorldWrite.act(marrow.LOCAL_PLAYER_ID, guard) == .NoPlayer
+            assert marrow.WorldWrite.act(8u32, guard) == .NoPlayer
+            assert marrow.WorldWrite.act(7u32, guard) == .Queued
+        }
+        let got: [u8; 128] = [0u8; 128]
+        let .Some((op, _fl, plen)) = dual_ring_cmd_pop(sc, mut got) else { assert false; return }
+        assert op == wire.CMD_ACT && plen.to_u64() == wire.CMD_ACT_BYTES && wire.get_u32_le(got, 0u64) == 7u32
+        assert marrow.decode_act(got[4u64..96u64]) is .Some(a) && a.kind == marrow.ACT_GUARD && a.num[0u64] == 5.0f32
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+
+        // Over the vtable: the good call, then wrong lengths, no room, no capability, a bad number.
+        raw_write_u32(in_addr, 7u32)
+        let ok: [u8; 92] = [0u8; 92]
+        assert marrow.encode_act(mut ok, guard)
+        sys.SysC.msys_mem_write(in_addr + 4u64, ok)
+        let ww: u32 = abi_vtable.SVC_WORLD_WRITE
+        let wr: u32 = abi_vtable.SVC_WORLD_READ
+        assert svc_dispatch_with_handles(ww, caps, flags, 0u64, 0u32, marrow.OP_WW_ACT, in_addr, 96u32, out_addr, 1u32, 0u64, bh) == 1i32
+        assert (raw_read_u32(out_addr) & 0xFFu32) == 0u32
+        assert svc_dispatch_with_handles(ww, caps, flags, 0u64, 0u32, marrow.OP_WW_ACT, in_addr, 95u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(ww, caps, flags, 0u64, 0u32, marrow.OP_WW_ACT, in_addr, 97u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(ww, caps, flags, 0u64, 0u32, marrow.OP_WW_ACT, in_addr, 96u32, out_addr, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WW_ACT, in_addr, 96u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        raw_write_u32(in_addr + 4u64 + 44u64, std.f32.NAN.to_bits())
+        assert svc_dispatch_with_handles(ww, caps, flags, 0u64, 0u32, marrow.OP_WW_ACT, in_addr, 96u32, out_addr, 1u32, 0u64, bh) == 1i32
+        assert (raw_read_u32(out_addr) & 0xFFu32) == marrow.act_reply_id(.Invalid).to_u32()
+
+        let whole: i32 = (1u64 + marrow.SENSES_HEAD_BYTES + marrow.NEWS_WIRE_BYTES).to_i32()
+        assert svc_dispatch_with_handles(wr, caps, flags, 0u64, 0u32, marrow.OP_WR_SENSES, in_addr, 4u32, out_addr, 8192u32, 0u64, bh) == whole
+        assert svc_dispatch_with_handles(wr, caps, flags, 0u64, 0u32, marrow.OP_WR_SENSES, in_addr, 4u32, out_addr, (whole - 1i32).to_u32(), 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(wr, caps, flags, 0u64, 0u32, marrow.OP_WR_SENSES, in_addr, 5u32, out_addr, 8192u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(wr, 0u64, flags, 0u64, 0u32, marrow.OP_WR_SENSES, in_addr, 4u32, out_addr, 8192u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        raw_write_u32(in_addr, 999u32)
+        assert svc_dispatch_with_handles(wr, caps, flags, 0u64, 0u32, marrow.OP_WR_SENSES, in_addr, 4u32, out_addr, 8192u32, 0u64, bh) == 1i32
+        assert (raw_read_u32(out_addr) & 0xFFu32) == 0u32
+
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            // The ring has room for a few acts and then says so.
+            let queued: u32 = 0u32
+            while queued < 100u32 && marrow.WorldWrite.act(7u32, guard) == .Queued {
+                queued += 1u32
+            }
+            assert queued > 0u32 && queued < 100u32 && marrow.WorldWrite.act(7u32, guard) == .Full
+        }
+        let ub: HostBridge = rt_slot_take<HostBridge>(bh)
+        // Nothing of this went into the simulated world.
+        assert ub.sim.acts.len() == 0u64
+        ub.is_server_hook = false
+        rt_slot_put<HostBridge>(bh, move ub)
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            // A client hook feels the surroundings, but hears no news and may not act.
+            let .Some(s) = marrow.WorldRead.senses(7u32) else { assert false; return }
+            assert s.day == 1.0f32 && s.guard == 0.0f32 && s.news.len() == 0u64
+            assert marrow.WorldWrite.act(7u32, guard) == .Denied
+        }
     }
 }

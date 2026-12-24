@@ -1482,7 +1482,7 @@ priv fn rt_sync_port_mirror_into(
     applied
 }
 
-/// Drains up to `max_records` host-published `MEM1` entity and player-pose batches from the
+/// Drains up to `max_records` host-published `MEM1` entity and `SNS1` sense batches from the
 /// off-heap `DualSpscRing` at `(ring_addr, ring_len)` into `wm`.
 ///
 /// Returns `0` with zero heap allocations when the ring is empty, invalid, or corrupt.
@@ -1528,7 +1528,9 @@ pub fn rt_drain_entity_mirror_ring(
             let bv = buf.view_of_mut()
             let got: i64 = dual_ring_pop(ring_addr, mut bv[0u64..rec_len])
             if got == cur_len {
-                if world_mirror.decode_entity_mirror_batch(
+                if world_mirror.decode_sense_batch(mut wm.senses, buf.view_of()[0u64..rec_len]).is_some() {
+                    applied += 1u32
+                } else if world_mirror.decode_entity_mirror_batch(
                     mut wm.entities,
                     mut wm.players,
                     buf.view_of()[0u64..rec_len],
@@ -4370,6 +4372,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_player_effects(mut b_sl[0u64], player_id, mut out)
     }
+    fn senses(player_id: u32) -> Option<marrow.Senses> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_senses(mut b_sl[0u64], player_id)
+    }
     fn block_facts(states: [u32], mut out: [marrow.BlockFacts]) -> u32 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -5321,6 +5329,12 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_entity_set_pose(mut b_sl[0u64], entity, x, y, z, yaw, pitch)
+    }
+    fn act(player_id: u32, a: marrow.Act) -> marrow.ActReply {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_act(mut b_sl[0u64], player_id, a)
     }
 }
 

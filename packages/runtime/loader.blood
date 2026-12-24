@@ -5868,6 +5868,18 @@ priv fn svc_dispatch_world_read(
         svc_wr_player_item_enchantments(bh, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WR_PLAYER_ITEM_TEXT {
         svc_wr_player_item_text(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_SENSES {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let res: Option<marrow.Senses> = provide { RuntimeWorldRead(bh) } { marrow.WorldRead.senses(pid) }
+        let .Some(s) = res else {
+            return svc_reply_u8(out_ptr, out_cap, 0u8)
+        }
+        let enc: Vec<u8> = marrow.encode_senses(s)
+        let reply: Vec<u8> = Vec.with_capacity<u8>(1u64 + enc.len())
+        reply.push(1u8)
+        for x in enc { reply.push(x) }
+        svc_reply_bytes(out_ptr, out_cap, reply.view_of())
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -6792,6 +6804,15 @@ priv fn svc_dispatch_world_write(
             marrow.WorldWrite.entity_set_pose(entity, x, y, z, yaw, pitch)
         }
         svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_ACT {
+        if in_bytes.len() != wire.CMD_ACT_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let .Some(a) = marrow.decode_act(in_bytes[4u64..wire.CMD_ACT_BYTES]) else {
+            return svc_reply_u8(out_ptr, out_cap, marrow.act_reply_id(.Invalid))
+        }
+        let r: marrow.ActReply = provide { RuntimeWorldWrite(bh) } { marrow.WorldWrite.act(pid, a) }
+        svc_reply_u8(out_ptr, out_cap, marrow.act_reply_id(r))
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

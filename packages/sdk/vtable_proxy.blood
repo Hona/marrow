@@ -3869,6 +3869,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         cnt
     }
+    fn senses(player_id: u32) -> Option<Senses> {
+        std.sync.Shared.with_mutex<SimState, Option<Senses>>(s, |mut st: SimState| -> Option<Senses> {
+            sim_senses_locked(st, player_id)
+        })
+    }
 
     fn player_item_details(player_id: u32, slot: u16) -> Option<ItemDetails> {
         std.sync.Shared.with_mutex<SimState, Option<ItemDetails>>(s, |mut st: SimState| -> Option<ItemDetails> {
@@ -4787,6 +4792,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn entity_set_pose(entity: ai.EntityId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_entity_set_pose_locked(mut st, entity, x, y, z, yaw, pitch)
+        })
+    }
+    fn act(player_id: u32, a: Act) -> ActReply {
+        std.sync.Shared.with_mutex<SimState, ActReply>(s, |mut st: SimState| -> ActReply {
+            sim_act_locked(mut st, player_id, a)
         })
     }
 

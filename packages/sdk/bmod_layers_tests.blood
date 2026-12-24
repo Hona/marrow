@@ -509,6 +509,22 @@ priv fn mock_dispatch(
             mock_finish(lm, PORT_VIEW_WIRE_BYTES)
         },
         0x070Fu32 => { let _ = encode_u32_resp(mut out, 6u32); mock_finish(lm, 4u64) },
+        0x0723u32 => {
+            if absent {
+                out[0u64] = 0u8
+                return mock_finish(lm, 1u64)
+            }
+            let felt: Senses = senses_empty()
+            felt.rain = 0.5f32
+            felt.news.push(News { number: 2u32, id: 9u32, kind: .Refused, refusal: .Protected, hits: 0u32, kills: 0u32, amount: 0.0f32, at: [1.0, 2.0, 3.0] })
+            let enc: Vec<u8> = encode_senses(felt)
+            out[0u64] = 1u8
+            for i in 0u64..enc.len() {
+                out[1u64 + i] = enc[i]
+            }
+            mock_finish(lm, 1u64 + enc.len())
+        },
+        0x081Fu32 => { out[0u64] = act_reply_id(.Full); mock_finish(lm, 1u64) },
 
         // 8: WorldWrite
         0x0801u32 => abi_vtable.SVC_ERR_OK,
@@ -979,6 +995,17 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
             WorldWrite.set_damage_out(6.5f32)
             let .Some(ddmg) = decode_f32_resp(mock_last_req(s).view_of()) else { return false }
             assert ddmg.to_bits() == 6.5f32.to_bits()
+            let .Some(felt) = WorldRead.senses(7u32) else { return false }
+            assert felt.rain == 0.5f32 && felt.news.len() == 1u64 && felt.news[0u64].refusal == .Protected
+            assert wire.get_u32_le(mock_last_req(s).view_of(), 0u64) == 7u32
+            assert WorldWrite.act(7u32, Act.bolt([1.0, 64.0, 2.0])) == .Full
+            assert wire.get_u32_le(mock_last_req(s).view_of(), 0u64) == 7u32
+            let .Some(did) = decode_act(mock_last_req(s).view_of()[4u64..96u64]) else { return false }
+            assert did.kind == ACT_BOLT && did.at[1u64] == 64.0
+            // A bad number does not even leave the mod.
+            let sent: u64 = std.sync.Shared.with_mutex<MockInvokerState, u64>(s, |mut st: MockInvokerState| -> u64 { st.calls.len() })
+            assert WorldWrite.act(7u32, Act.bolt([std.f64.NAN, 64.0, 2.0])) == .Invalid
+            assert std.sync.Shared.with_mutex<MockInvokerState, u64>(s, |mut st: MockInvokerState| -> u64 { st.calls.len() }) == sent
 
             // 9: Save (5)
             assert Save.save_blob(0xAAu64, "data")
@@ -1000,9 +1027,9 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
         }
     }
 
-    // Verify all 137 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
+    // Verify all 139 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
     let ok: bool = std.sync.Shared.with_mutex<MockInvokerState, bool>(s, |mut st: MockInvokerState| -> bool {
-        if st.calls.len() != 137u64 {
+        if st.calls.len() != 139u64 {
             return false
         }
         let i: u64 = 0u64
@@ -1188,6 +1215,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert WorldRead.block_break_ticks(0u32, 0u32, [0u32, 1u32], mut bt) == 0u32
                         let gb: [u32; 4] = [0u32; 4]
                         assert WorldRead.get_blocks(0i32, 0i32, 0i32, 0i32, 2u32, 1u32, 2u32, mut gb) == 0u32
+                        assert WorldRead.senses(0u32) is .None
                     },
                     8u32 => {
                         WorldWrite.set_block(0i32, 0i32, 0i32, 0i32, 1u32)
@@ -1210,6 +1238,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert !WorldWrite.entity_mount(ai.EntityId { bits: 1u64 }, ai.EntityId { bits: 2u64 }, 0u32)
                         assert !WorldWrite.entity_dismount(ai.EntityId { bits: 1u64 })
                         assert !WorldWrite.entity_set_pose(ai.EntityId { bits: 2u64 }, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32)
+                        assert WorldWrite.act(1u32, Act.guard(1.0f32, 1.0f32)) == .Denied
                     },
                     9u32 => {
                         let b: [u8; 8] = [0u8; 8]

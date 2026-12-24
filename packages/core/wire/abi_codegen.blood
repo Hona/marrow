@@ -205,6 +205,9 @@ priv fn as_cg_cmd_wired_mask(schema: AbiSchema) -> u64 {
     if !as_cg_has_cmd(schema, "CMD_INPUT_WRITE", CMD_INPUT_WRITE) && additive_cmd_host_status(CMD_INPUT_WRITE) == .Some(.Wired) {
         mask = mask | (1u64 << CMD_INPUT_WRITE.to_u64())
     }
+    if !as_cg_has_cmd(schema, "CMD_ACT", CMD_ACT) && additive_cmd_host_status(CMD_ACT) == .Some(.Wired) {
+        mask = mask | (1u64 << CMD_ACT.to_u64())
+    }
     mask
 }
 
@@ -226,6 +229,9 @@ priv fn as_cg_cmd_domain_mask(schema: AbiSchema, domain: AbiDomain) -> u64 {
     } else if domain == .Server {
         if !as_cg_has_cmd(schema, "CMD_CHUNK_FORCE", CMD_CHUNK_FORCE) {
             mask = mask | (1u64 << CMD_CHUNK_FORCE.to_u64())
+        }
+        if !as_cg_has_cmd(schema, "CMD_ACT", CMD_ACT) {
+            mask = mask | (1u64 << CMD_ACT.to_u64())
         }
     }
     mask
@@ -520,6 +526,7 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
     as_cg_blood_const_u64_dec(mut out, "Byte offset of click_mask: u32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_CLICK_MASK", CMD_INPUT_WRITE_OFF_CLICK_MASK)
     as_cg_blood_const_u64_dec(mut out, "Byte offset of delta_yaw: f32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_DELTA_YAW", CMD_INPUT_WRITE_OFF_DELTA_YAW)
     as_cg_blood_const_u64_dec(mut out, "Byte offset of delta_pitch: f32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_DELTA_PITCH", CMD_INPUT_WRITE_OFF_DELTA_PITCH)
+    as_cg_blood_const_u64_dec(mut out, "Exact byte size of one CMD_ACT (opcode 41) payload.", "CMD_ACT_BYTES", CMD_ACT_BYTES)
     as_cg_blood_const_u32_dec(mut out, "std140 binding slot for BonePaletteUbo.", "BONE_PALETTE_UBO_BINDING", BONE_PALETTE_UBO_BINDING)
     as_cg_blood_const_u32_dec(mut out, "std140 binding slot for BloodUbo.", "BLOOD_UBO_BINDING", BLOOD_UBO_BINDING)
     as_cg_blood_const_u64_dec(mut out, "Per-frame scissor clip table capacity.", "UI_MAX_CLIPS", UI_MAX_CLIPS)
@@ -773,6 +780,12 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             out.push_u64(CMD_INPUT_WRITE.to_u64())
             out.push_str("u16\n")
         }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_ACT", CMD_ACT) {
+            out.push_str("/// [Server, min 96 B] 96 B: player_id:u32@0, act:92B@4 (opcode 41, additive).\n")
+            out.push_str("pub const CMD_ACT: u16 = ")
+            out.push_u64(CMD_ACT.to_u64())
+            out.push_str("u16\n")
+        }
         out.push_str("/// [")
         out.push_str(abi_domain_name(schema.cmds[i].domain))
         out.push_str(", min ")
@@ -929,6 +942,13 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             as_cg_push_blood_cap_expr(mut out, ABI_CAP_INPUT_WRITE)
             out.push_str(",\n")
         }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_ACT", CMD_ACT) {
+            out.push_str("        ")
+            out.push_u64(CMD_ACT.to_u64())
+            out.push_str("u16 => ")
+            as_cg_push_blood_cap_expr(mut out, ABI_CAP_WORLD_WRITE)
+            out.push_str(",\n")
+        }
         out.push_str("        ")
         if schema.cmds[i].opcode == 0xFFFFu16 {
             out.push_str("0xFFFFu16")
@@ -978,6 +998,13 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             out.push_u64(CMD_INPUT_WRITE.to_u64())
             out.push_str("u16 => ")
             out.push_u64(CMD_INPUT_WRITE_BYTES)
+            out.push_str("u16,\n")
+        }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_ACT", CMD_ACT) {
+            out.push_str("        ")
+            out.push_u64(CMD_ACT.to_u64())
+            out.push_str("u16 => ")
+            out.push_u64(CMD_ACT_BYTES)
             out.push_str("u16,\n")
         }
         out.push_str("        ")
@@ -1118,6 +1145,7 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
     as_cg_java_int_dec(mut out, "Byte offset of click_mask: u32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_CLICK_MASK", CMD_INPUT_WRITE_OFF_CLICK_MASK)
     as_cg_java_int_dec(mut out, "Byte offset of delta_yaw: f32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_DELTA_YAW", CMD_INPUT_WRITE_OFF_DELTA_YAW)
     as_cg_java_int_dec(mut out, "Byte offset of delta_pitch: f32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_DELTA_PITCH", CMD_INPUT_WRITE_OFF_DELTA_PITCH)
+    as_cg_java_int_dec(mut out, "Exact byte size of one CMD_ACT (opcode 41) payload.", "CMD_ACT_BYTES", CMD_ACT_BYTES)
     as_cg_java_int_dec(mut out, "std140 binding slot for BonePaletteUbo.", "BONE_PALETTE_UBO_BINDING", BONE_PALETTE_UBO_BINDING.to_u64())
     as_cg_java_int_dec(mut out, "std140 binding slot for BloodUbo.", "BLOOD_UBO_BINDING", BLOOD_UBO_BINDING.to_u64())
     as_cg_java_long_dec(mut out, "Per-frame scissor clip table capacity.", "UI_MAX_CLIPS", UI_MAX_CLIPS)
@@ -1326,6 +1354,9 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
             if !as_cg_has_cmd(schema, "CMD_INPUT_WRITE", CMD_INPUT_WRITE) {
                 as_cg_java_int_dec(mut out, "16 B: hold_mask:u32@0, click_mask:u32@4, delta_yaw:f32@8, delta_pitch:f32@12 (opcode 40, additive).", "CMD_INPUT_WRITE", CMD_INPUT_WRITE.to_u64())
             }
+            if !as_cg_has_cmd(schema, "CMD_ACT", CMD_ACT) {
+                as_cg_java_int_dec(mut out, "96 B: player_id:u32@0, act:92B@4 (opcode 41, additive).", "CMD_ACT", CMD_ACT.to_u64())
+            }
         }
         as_cg_push_java_doc(mut out, schema.cmds[i].doc)
         out.push_str("    public static final int ")
@@ -1470,6 +1501,11 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
                 out.push_str("            case ")
                 out.push_u64(CMD_INPUT_WRITE.to_u64())
                 out.push_str(": return CMD_INPUT_WRITE_BYTES;\n")
+            }
+            if !as_cg_has_cmd(schema, "CMD_ACT", CMD_ACT) {
+                out.push_str("            case ")
+                out.push_u64(CMD_ACT.to_u64())
+                out.push_str(": return CMD_ACT_BYTES;\n")
             }
         }
         out.push_str("            case ")

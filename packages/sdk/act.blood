@@ -1,0 +1,610 @@
+namespace marrow
+
+// What a server hook does to the world in one go, and how it went: `WorldWrite.act` and
+// `WorldRead.senses`.
+//
+// An `Act` is one deed of a player with an area: hurt and push what is in a ball, a beam or a cone,
+// or dig that shape out of the ground. The host does the work, spread over ticks so that the game
+// stays smooth, and `Senses.news` tells how it went.
+
+/// Encoded byte length of one `Act`.
+pub const ACT_WIRE_BYTES: u64 = 92u64
+
+/// How far from the player an act reaches, in blocks. The host refuses what starts further away.
+pub const ACT_REACH: f64 = 256.0
+
+/// The area of an act.
+@derive(Copy, Eq)
+pub enum ActShape {
+    /// A ball around `at`.
+    Ball,
+    /// A rod of `radius` from `at` to `at + to`.
+    Beam,
+    /// A cone from `at` towards `to` and as long as it. `radius` is half of its angle in radians.
+    Cone,
+}
+
+/// Also acts on the one who does it.
+pub const STRIKE_SELF: u32 = 1u32 << 0u32
+/// Leaves out animals, villagers and other players: only what is hostile is hurt.
+pub const STRIKE_FOES: u32 = 1u32 << 1u32
+/// Hurts again at once: without it a creature is safe for half a second after a hit.
+pub const STRIKE_FAST: u32 = 1u32 << 2u32
+/// Pushes dropped items and experience too.
+pub const STRIKE_ITEMS: u32 = 1u32 << 3u32
+/// Sets the speed of what it pushes instead of adding to it.
+pub const STRIKE_SET: u32 = 1u32 << 4u32
+/// Leaves out everything that lives: only with `STRIKE_ITEMS`.
+pub const STRIKE_LOOSE: u32 = 1u32 << 5u32
+
+/// Hurts and pushes what lives in an area.
+@derive(Copy)
+pub struct Strike {
+    /// Its number in `Senses.news`; `0` tells nothing.
+    pub id: u32 = 0u32
+    /// The area.
+    pub shape: ActShape = .Ball
+    /// The middle of a ball, or the start of a beam or cone.
+    pub at: [f64; 3]
+    /// From the start to the end of a beam or cone.
+    pub to: [f32; 3] = [0.0f32; 3]
+    /// Radius in blocks (radians for a cone).
+    pub radius: f32 = 3.0f32
+    /// Damage in the middle, half of it at the edge.
+    pub hurt: f32 = 0.0f32
+    /// Speed away from the middle, in blocks each second. Below zero it pulls.
+    pub push: f32 = 0.0f32
+    /// Speed upwards, in blocks each second.
+    pub lift: f32 = 0.0f32
+    /// Health given instead of taken.
+    pub heal: f32 = 0.0f32
+    /// How fast the front runs through the area, in blocks each tick; `0` is all at once.
+    pub pace: f32 = 0.0f32
+    /// Seconds that it burns.
+    pub burn: f32 = 0.0f32
+    /// Seconds that it is held almost still.
+    pub hold: f32 = 0.0f32
+    /// `STRIKE_*` flags.
+    pub flags: u32 = 0u32
+}
+
+/// What a dig leaves on the ground around it.
+@derive(Copy, Eq)
+pub enum Crust {
+    /// The ground as it was.
+    Bare,
+    /// Magma, basalt and fire.
+    Scorch,
+    /// Glass, calcite and now and then amethyst.
+    Glass,
+    /// Obsidian that weeps.
+    Void,
+}
+
+/// Drops what it digs, as with a diamond pickaxe.
+pub const DIG_DROPS: u32 = 1u32 << 0u32
+/// Drops only ores, gathered into few stacks in the middle.
+pub const DIG_ORES: u32 = 1u32 << 1u32
+/// Digs nothing and only puts the crust on the ground.
+pub const DIG_CRUST_ONLY: u32 = 1u32 << 2u32
+/// Leaves the ground that the player stands on: a pillar that gets wider towards its foot.
+pub const DIG_SPARE: u32 = 1u32 << 3u32
+
+/// Takes an area out of the ground. Chests and all other blocks that hold something stay, and so
+/// does all that the player may not break: spawn protection, the world border, bedrock.
+@derive(Copy)
+pub struct Dig {
+    /// Its number in `Senses.news`; `0` tells nothing.
+    pub id: u32 = 0u32
+    /// The area.
+    pub shape: ActShape = .Ball
+    /// The middle of a ball, or the start of a beam or cone.
+    pub at: [f64; 3]
+    /// From the start to the end of a beam or cone.
+    pub to: [f32; 3] = [0.0f32; 3]
+    /// Radius in blocks (radians for a cone).
+    pub radius: f32 = 3.0f32
+    /// Blast resistance that it overcomes. Stone has `6`, obsidian `1200`.
+    pub force: f32 = 10.0f32
+    /// How fast the front runs, in blocks each tick. It slows down when there is a lot to dig.
+    pub pace: f32 = 2.0f32
+    /// How rough the edge is, as a part of the radius.
+    pub rough: f32 = 0.12f32
+    /// Blocks that fly off instead of vanishing.
+    pub thrown: u32 = 0u32
+    /// What is left on the ground around it.
+    pub crust: Crust = .Bare
+    /// `DIG_*` flags.
+    pub flags: u32 = 0u32
+}
+
+/// One deed for `WorldWrite.act`. Make it with the functions below.
+///
+/// All kinds share these fields; what they mean depends on `kind`, and only the host reads them.
+@derive(Copy)
+pub struct Act {
+    /// Which deed (`ACT_*`).
+    pub kind: u32
+    /// Number for `Senses.news`.
+    pub id: u32
+    /// A place.
+    pub at: [f64; 3]
+    /// A way.
+    pub to: [f32; 3]
+    /// Numbers.
+    pub num: [f32; 8]
+    /// Whole numbers.
+    pub int: [u32; 4]
+}
+
+/// `Act.kind` of `Act.strike`.
+pub const ACT_STRIKE: u32 = 1u32
+/// `Act.kind` of `Act.dig`.
+pub const ACT_DIG: u32 = 2u32
+/// `Act.kind` of `Act.bolt`.
+pub const ACT_BOLT: u32 = 3u32
+/// `Act.kind` of `Act.guard`.
+pub const ACT_GUARD: u32 = 4u32
+/// `Act.kind` of `Act.nudge`.
+pub const ACT_NUDGE: u32 = 5u32
+/// `Act.kind` of `Act.blink`.
+pub const ACT_BLINK: u32 = 6u32
+/// `Act.kind` of `Act.take`.
+pub const ACT_TAKE: u32 = 7u32
+/// `Act.kind` of `Act.slow`.
+pub const ACT_SLOW: u32 = 8u32
+
+/// What `WorldWrite.act` says at once. How the deed went comes later, in `Senses.news`.
+@derive(Copy, Eq)
+pub enum ActReply {
+    /// The host has it.
+    Queued,
+    /// There is no such player on this server. `LOCAL_PLAYER_ID` is none: name the player.
+    NoPlayer,
+    /// An unknown kind, or a number that is not finite.
+    Invalid,
+    /// There is no room for more commands now.
+    Full,
+    /// Called from a client hook, or without the `WorldWrite` capability.
+    Denied,
+}
+
+/// Encodes an `ActReply` for `OP_WW_ACT`.
+pub fn act_reply_id(r: ActReply) -> u8 {
+    match r {
+        .Queued => 0u8,
+        .NoPlayer => 1u8,
+        .Invalid => 2u8,
+        .Full => 3u8,
+        .Denied => 4u8,
+    }
+}
+
+/// Decodes an `ActReply`; what is unknown is `.Denied`.
+pub fn act_reply_of(id: u8) -> ActReply {
+    match id {
+        0u8 => .Queued,
+        1u8 => .NoPlayer,
+        2u8 => .Invalid,
+        3u8 => .Full,
+        _ => .Denied,
+    }
+}
+
+priv fn act_of(kind: u32) -> Act {
+    Act { kind, id: 0u32, at: [0.0f64; 3], to: [0.0f32; 3], num: [0.0f32; 8], int: [0u32; 4] }
+}
+
+priv fn act_shape_id(s: ActShape) -> u32 {
+    match s {
+        .Ball => 0u32,
+        .Beam => 1u32,
+        .Cone => 2u32,
+    }
+}
+
+/// Hurts and pushes what lives in an area.
+pub fn Act.strike(s: Strike) -> Act {
+    let a: Act = act_of(ACT_STRIKE)
+    a.id = s.id
+    a.at = s.at
+    a.to = s.to
+    a.num = [s.radius, s.hurt, s.push, s.lift, s.heal, s.pace, s.burn, s.hold]
+    a.int = [act_shape_id(s.shape), s.flags, 0u32, 0u32]
+    a
+}
+
+/// Takes an area out of the ground.
+pub fn Act.dig(d: Dig) -> Act {
+    let a: Act = act_of(ACT_DIG)
+    a.id = d.id
+    a.at = d.at
+    a.to = d.to
+    a.num = [d.radius, d.force, d.pace, d.rough, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let crust: u32 = match d.crust {
+        .Bare => 0u32,
+        .Scorch => 1u32,
+        .Glass => 2u32,
+        .Void => 3u32,
+    }
+    a.int = [act_shape_id(d.shape), d.flags, crust, d.thrown]
+    a
+}
+
+/// A bolt of lightning that only shows and thunders.
+pub fn Act.bolt(at: [f64; 3]) -> Act {
+    let a: Act = act_of(ACT_BOLT)
+    a.at = at
+    a
+}
+
+/// Keeps `amount` of damage off the player for `seconds`. A new guard takes the place of the old
+/// one, and `Senses.guard` tells what is left.
+pub fn Act.guard(amount: f32, seconds: f32) -> Act {
+    let a: Act = act_of(ACT_GUARD)
+    a.num[0u64] = amount
+    a.num[1u64] = seconds
+    a
+}
+
+/// Moves the player: its speed becomes `speed * keep + add`, in blocks each second. With `soft`
+/// the next landing does not hurt.
+pub fn Act.nudge(add: [f32; 3], keep: f32, soft: bool) -> Act {
+    let a: Act = act_of(ACT_NUDGE)
+    a.to = add
+    a.num[0u64] = keep
+    a.int[0u64] = if soft { 1u32 } else { 0u32 }
+    a
+}
+
+/// Puts the player at `to`, or at the nearest place before it where there is room.
+pub fn Act.blink(id: u32, to: [f64; 3]) -> Act {
+    let a: Act = act_of(ACT_BLINK)
+    a.id = id
+    a.at = to
+    a
+}
+
+/// Takes `count` items out of the player's hands. The item is `prim.id_hash_full` of its name.
+/// `Senses.news` tells whether they were there.
+pub fn Act.take(id: u32, item: u64, count: u32) -> Act {
+    let a: Act = act_of(ACT_TAKE)
+    a.id = id
+    a.int = [(item & 0xFFFF_FFFFu64).to_u32(), (item >> 32u64).to_u32(), count, 0u32]
+    a
+}
+
+/// Slows all time to `rate` ticks each second (`2..20`) for `seconds` of real time (at most `3`).
+/// Refused with `.NotAlone` when more than one player is online.
+pub fn Act.slow(id: u32, rate: f32, seconds: f32) -> Act {
+    let a: Act = act_of(ACT_SLOW)
+    a.id = id
+    a.num[0u64] = rate
+    a.num[1u64] = seconds
+    a
+}
+
+/// Whether `a` is of a known kind and all its numbers are finite.
+@budget(max_heap_allocs: 0)
+pub fn act_is_valid(a: Act) -> bool {
+    if a.kind < ACT_STRIKE || a.kind > ACT_SLOW {
+        return false
+    }
+    for i in 0u64..3u64 {
+        if !std.f64.is_finite(a.at[i]) || !std.f32.is_finite(a.to[i]) {
+            return false
+        }
+    }
+    for i in 0u64..8u64 {
+        if !std.f32.is_finite(a.num[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Encodes `a` at the start of `dst`; `false` when there is no room for `ACT_WIRE_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn encode_act(mut dst: [u8], a: Act) -> bool {
+    if dst.len() < ACT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, a.kind)
+    wire.put_u32_le(mut dst, 4u64, a.id)
+    for i in 0u64..3u64 {
+        wire.put_f64_le(mut dst, 8u64 + i * 8u64, a.at[i])
+        wire.put_f32_le(mut dst, 32u64 + i * 4u64, a.to[i])
+    }
+    for i in 0u64..8u64 {
+        wire.put_f32_le(mut dst, 44u64 + i * 4u64, a.num[i])
+    }
+    for i in 0u64..4u64 {
+        wire.put_u32_le(mut dst, 76u64 + i * 4u64, a.int[i])
+    }
+    true
+}
+
+/// Decodes one act of exactly `ACT_WIRE_BYTES`, or returns `.None` when it is not valid.
+@budget(max_heap_allocs: 0)
+pub fn decode_act(src: [u8]) -> Option<Act> {
+    if src.len() != ACT_WIRE_BYTES {
+        return .None
+    }
+    let a: Act = act_of(wire.get_u32_le(src, 0u64))
+    a.id = wire.get_u32_le(src, 4u64)
+    for i in 0u64..3u64 {
+        a.at[i] = wire.get_f64_le(src, 8u64 + i * 8u64)
+        a.to[i] = wire.get_f32_le(src, 32u64 + i * 4u64)
+    }
+    for i in 0u64..8u64 {
+        a.num[i] = wire.get_f32_le(src, 44u64 + i * 4u64)
+    }
+    for i in 0u64..4u64 {
+        a.int[i] = wire.get_u32_le(src, 76u64 + i * 4u64)
+    }
+    if act_is_valid(a) { .Some(a) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Senses
+// ---------------------------------------------------------------------------
+
+/// Most pieces of news in `Senses.news`.
+pub const SENSES_MAX_NEWS: u64 = 32u64
+
+/// What a piece of news is about.
+@derive(Copy, Eq)
+pub enum NewsKind {
+    /// A strike hit something: `hits`, `kills`, and the damage in `amount`.
+    Hit,
+    /// The front of a dig is at `amount` blocks; `hits` blocks are gone so far. Only the latest one
+    /// of each dig is kept.
+    Front,
+    /// A dig is done; `hits` blocks are gone.
+    Done,
+    /// `Act.take` took the items; `amount` is how many.
+    Taken,
+    /// `Act.blink`: the player is at `at` now, `amount` blocks from where it was.
+    Blinked,
+    /// The guard kept `amount` of damage off; `kills` is `1` when it broke.
+    Guarded,
+    /// The host did not do the act; `refusal` says why.
+    Refused,
+}
+
+/// Why the host did not do an act.
+@derive(Copy, Eq)
+pub enum Refusal {
+    /// It did.
+    None,
+    /// The player is dead or a spectator.
+    Dead,
+    /// It is further away than `ACT_REACH`, or outside the world.
+    TooFar,
+    /// The player may not build there: spawn protection, the world border or adventure mode.
+    Protected,
+    /// Too many digs or strikes run already.
+    Busy,
+    /// `Act.slow` with more than one player online.
+    NotAlone,
+    /// `Act.take`: the items were not in the player's hands.
+    Missing,
+    /// `Act.blink`: there was no room.
+    NoRoom,
+}
+
+/// How an act went.
+@derive(Copy)
+pub struct News {
+    /// Counts up for each player; what a mod has seen once has a number up to the highest it has seen.
+    pub number: u32
+    /// The act's own `id`.
+    pub id: u32
+    /// What it is about.
+    pub kind: NewsKind
+    /// Why it was refused; `.None` for all other kinds.
+    pub refusal: Refusal
+    /// How many were hit.
+    pub hits: u32
+    /// How many of them died.
+    pub kills: u32
+    /// A number that depends on `kind`.
+    pub amount: f32
+    /// Where it was.
+    pub at: [f64; 3]
+}
+
+/// How a player's acts went, and the time of day and the rain around the player. Other things have
+/// their own calls: `player_vitals` for health and the like, `light_at` for light, `player_slot_get`
+/// for what is in a hand, and `entity_query_box` with `entity_get` for creatures.
+pub struct Senses {
+    /// How bright the sky is, `0..1`: `1` at noon, `0` in a dimension without a sky.
+    pub day: f32
+    /// Rain, `0..1`.
+    pub rain: f32
+    /// What is left of `Act.guard`. Only in server hooks, `0` in others.
+    pub guard: f32
+    /// The last `SENSES_MAX_NEWS` pieces of news, oldest first. Only in server hooks, in
+    /// singleplayer too, so that a mod does the same everywhere: send the client what it needs.
+    pub news: Vec<News>
+}
+
+/// Senses that feel nothing.
+pub fn senses_empty() -> Senses {
+    Senses { day: 0.0f32, rain: 0.0f32, guard: 0.0f32, news: Vec.new<News>() }
+}
+
+/// How bright the sky is at `ticks` of the day: `1` for most of the day, `0` at night, and a dusk
+/// between them.
+@budget(max_heap_allocs: 0)
+pub fn senses_day(day01: f32) -> f32 {
+    let v: f32 = std.f32.cos((day01 - 0.25f32) * 6.2831853f32) * 2.0f32 + 0.3f32
+    if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+}
+
+/// Bytes of encoded senses before the first piece of news.
+pub const SENSES_HEAD_BYTES: u64 = 16u64
+/// Bytes of one piece of encoded news.
+pub const NEWS_WIRE_BYTES: u64 = 56u64
+/// Most bytes of encoded senses.
+pub const SENSES_MAX_BYTES: u64 = SENSES_HEAD_BYTES + SENSES_MAX_NEWS * NEWS_WIRE_BYTES
+
+priv fn news_kind_id(k: NewsKind) -> u32 {
+    match k {
+        .Hit => 0u32,
+        .Front => 1u32,
+        .Done => 2u32,
+        .Taken => 3u32,
+        .Blinked => 4u32,
+        .Guarded => 5u32,
+        .Refused => 6u32,
+    }
+}
+
+/// The `NewsKind` with number `id` on the wire.
+pub fn news_kind_of(id: u32) -> Option<NewsKind> {
+    match id {
+        0u32 => .Some(.Hit),
+        1u32 => .Some(.Front),
+        2u32 => .Some(.Done),
+        3u32 => .Some(.Taken),
+        4u32 => .Some(.Blinked),
+        5u32 => .Some(.Guarded),
+        6u32 => .Some(.Refused),
+        _ => .None,
+    }
+}
+
+priv fn refusal_id(r: Refusal) -> u32 {
+    match r {
+        .None => 0u32,
+        .Dead => 1u32,
+        .TooFar => 2u32,
+        .Protected => 3u32,
+        .Busy => 4u32,
+        .NotAlone => 5u32,
+        .Missing => 6u32,
+        .NoRoom => 7u32,
+    }
+}
+
+/// The `Refusal` with number `id` on the wire; `.None` for what is unknown.
+pub fn refusal_of(id: u32) -> Refusal {
+    match id {
+        1u32 => .Dead,
+        2u32 => .TooFar,
+        3u32 => .Protected,
+        4u32 => .Busy,
+        5u32 => .NotAlone,
+        6u32 => .Missing,
+        7u32 => .NoRoom,
+        _ => .None,
+    }
+}
+
+/// Encodes senses for `OP_WR_SENSES`. What is over the limits is left out.
+pub fn encode_senses(s: Senses) -> Vec<u8> {
+    let nn: u64 = if s.news.len() < SENSES_MAX_NEWS { s.news.len() } else { SENSES_MAX_NEWS }
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(SENSES_HEAD_BYTES + nn * NEWS_WIRE_BYTES)
+    w.push_f32_le(s.day)
+    w.push_f32_le(s.rain)
+    w.push_f32_le(s.guard)
+    w.push_u32_le(nn.to_u32())
+    for k in 0u64..nn {
+        let n: News = s.news[s.news.len() - nn + k]
+        w.push_u32_le(n.number)
+        w.push_u32_le(n.id)
+        w.push_u32_le(news_kind_id(n.kind))
+        w.push_u32_le(refusal_id(n.refusal))
+        w.push_u32_le(n.hits)
+        w.push_u32_le(n.kills)
+        w.push_f32_le(n.amount)
+        w.push_u32_le(0u32)
+        for i in 0u64..3u64 { w.push_f64_le(n.at[i]) }
+    }
+    w.into_vec()
+}
+
+/// Decodes senses, or returns `.None` when they are cut short or bad.
+pub fn decode_senses(src: [u8]) -> Option<Senses> {
+    if src.len() < SENSES_HEAD_BYTES {
+        return .None
+    }
+    let nn: u64 = wire.get_u32_le(src, 12u64).to_u64()
+    if nn > SENSES_MAX_NEWS || src.len() != SENSES_HEAD_BYTES + nn * NEWS_WIRE_BYTES {
+        return .None
+    }
+    let at: u64 = SENSES_HEAD_BYTES
+    let news: Vec<News> = Vec.with_capacity<News>(nn)
+    for _i in 0u64..nn {
+        let .Some(kind) = news_kind_of(wire.get_u32_le(src, at + 8u64)) else { return .None }
+        news.push(News {
+            number: wire.get_u32_le(src, at)
+            id: wire.get_u32_le(src, at + 4u64)
+            kind: kind
+            refusal: refusal_of(wire.get_u32_le(src, at + 12u64))
+            hits: wire.get_u32_le(src, at + 16u64)
+            kills: wire.get_u32_le(src, at + 20u64)
+            amount: wire.get_f32_le(src, at + 24u64)
+            at: [wire.get_f64_le(src, at + 32u64), wire.get_f64_le(src, at + 40u64), wire.get_f64_le(src, at + 48u64)]
+        })
+        at += NEWS_WIRE_BYTES
+    }
+    .Some(Senses {
+        day: wire.get_f32_le(src, 0u64)
+        rain: wire.get_f32_le(src, 4u64)
+        guard: wire.get_f32_le(src, 8u64)
+        news: move news
+    })
+}
+
+test "acts round trip and bad ones are refused" {
+    let raw: [u8; 92] = [0u8; 92]
+    assert encode_act(mut raw, Act.strike(Strike { id: 5u32, at: [1.5, 64.0, -2.0], hurt: 7.0f32, push: -4.0f32, flags: STRIKE_FOES }))
+    let .Some(a) = decode_act(raw) else {
+        assert false
+        return
+    }
+    assert a.kind == ACT_STRIKE && a.id == 5u32 && a.at[2u64] == -2.0 && a.num[1u64] == 7.0f32 && a.int[1u64] == STRIKE_FOES
+    let short: [u8; 91] = [0u8; 91]
+    assert !encode_act(mut short, a)
+    assert decode_act(raw[0u64..91u64]) is .None
+    wire.put_u32_le(mut raw, 44u64, std.f32.NAN.to_bits())
+    assert decode_act(raw) is .None
+    assert encode_act(mut raw, a)
+    wire.put_u64_le(mut raw, 8u64, std.f64.INFINITY.to_bits())
+    assert decode_act(raw) is .None
+    assert !act_is_valid(act_of(0u32)) && !act_is_valid(act_of(9u32)) && act_is_valid(act_of(8u32))
+    assert Act.take(1u32, 0x1234_5678_9ABC_DEF0u64, 3u32).int == [0x9ABC_DEF0u32, 0x1234_5678u32, 3u32, 0u32]
+    for id in 0u8..5u8 {
+        assert act_reply_id(act_reply_of(id)) == id
+    }
+    assert act_reply_of(200u8) == .Denied
+}
+
+test "senses round trip and stay in their limits" {
+    let s: Senses = senses_empty()
+    s.day = 0.5f32
+    s.guard = 4.0f32
+    s.news.push(News { number: 3u32, id: 9u32, kind: .Refused, refusal: .Busy, hits: 400u32, kills: 0u32, amount: 5.5f32, at: [0.0, 1.0, 2.0] })
+    let raw: Vec<u8> = encode_senses(s)
+    assert raw.len() == SENSES_HEAD_BYTES + NEWS_WIRE_BYTES
+    let .Some(t) = decode_senses(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert t.day == 0.5f32 && t.rain == 0.0f32 && t.guard == 4.0f32
+    assert t.news[0u64].kind == .Refused && t.news[0u64].refusal == .Busy && t.news[0u64].amount == 5.5f32 && t.news[0u64].at[2u64] == 2.0
+    assert decode_senses(raw.view_of()[0u64..71u64]) is .None
+    for i in 0u32..100u32 {
+        s.news.push(News { number: i, id: 0u32, kind: .Hit, refusal: .None, hits: 0u32, kills: 0u32, amount: 0.0f32, at: [0.0, 0.0, 0.0] })
+    }
+    let big: Vec<u8> = encode_senses(s)
+    assert big.len() == SENSES_MAX_BYTES
+    let .Some(u) = decode_senses(big.view_of()) else {
+        assert false
+        return
+    }
+    assert u.news.len() == SENSES_MAX_NEWS && u.news[31u64].number == 99u32
+    assert senses_day(0.25f32) == 1.0f32 && senses_day(0.75f32) == 0.0f32
+}

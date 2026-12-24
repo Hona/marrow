@@ -1009,8 +1009,8 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testIssues151And152BlockStateResolverAndCommandNames() {
-        // Every known opcode in 1..CMD_INPUT_WRITE and CMD_WRAP maps to a distinct CMD_* name.
-        for (int op = HostAbi.CMD_SET_BLOCK; op <= HostAbi.CMD_INPUT_WRITE; op++) {
+        // Every known opcode in 1..CMD_ACT and CMD_WRAP maps to a distinct CMD_* name.
+        for (int op = HostAbi.CMD_SET_BLOCK; op <= HostAbi.CMD_ACT; op++) {
             String name = HostCoreRuntime.commandName(op);
             check(name.startsWith("CMD_") && !"CMD_UNKNOWN".equals(name), "i152: commandName(" + op + ")=" + name);
         }

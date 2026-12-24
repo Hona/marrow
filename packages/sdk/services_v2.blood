@@ -1132,6 +1132,10 @@ pub shareable service WorldRead {
     /// `entity_query_box`, `PlayerVitals.target_entity` and the like. An entity spawned by
     /// `WorldWrite.spawn_entity` is not known under its returned id until the host mirrors it.
     fn entity_get(entity: ai.EntityId) -> Option<EntityInfo>
+    /// Returns how the `WorldWrite.act` deeds of `player_id` went and what the sky above is like (see
+    /// `Senses`), or `.None` when absent or not yet known. Pass `LOCAL_PLAYER_ID` (`0`) for the
+    /// local player. News and the guard are only in it in server hooks.
+    fn senses(player_id: u32) -> Option<Senses>
     /// Writes static `BlockFacts` for `states[i]` into `out[i]` (up to `min(states.len(), out.len())`)
     /// and returns the number of entries written. Resolves `MOD_BLOCK_STATE_BIT`-tagged mod block
     /// definition indices (rejecting IDs with bit 31 set). Unknown states receive `flags == 0`.
@@ -1444,6 +1448,12 @@ pub const ENTITY_FLAG_GLOWING: u32 = 1u32 << 5u32
 pub const ENTITY_FLAG_ON_FIRE: u32 = 1u32 << 6u32
 /// `EntityInfo.flags` bit 7: the entity is no longer alive.
 pub const ENTITY_FLAG_DEAD: u32 = 1u32 << 7u32
+/// `EntityInfo.flags` bit 8: the entity is hostile.
+pub const ENTITY_FLAG_HOSTILE: u32 = 1u32 << 8u32
+/// `EntityInfo.flags` bit 9: someone has tamed the entity.
+pub const ENTITY_FLAG_TAMED: u32 = 1u32 << 9u32
+/// `EntityInfo.flags` bit 10: the entity was hurt a moment ago.
+pub const ENTITY_FLAG_HURT: u32 = 1u32 << 10u32
 
 /// Latest mirrored state of one entity, returned by `WorldRead.entity_get`.
 @derive(Copy)
@@ -1812,6 +1822,11 @@ pub shareable service WorldWrite {
     /// Updates `entity`'s world position and rotation `(yaw, pitch)` together on the server so
     /// clients interpolate smoothly. Rejects non-finite values (`SVC_ERR_BAD_ARG` across the vtable).
     fn entity_set_pose(entity: ai.EntityId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool
+    /// Does one deed in the world for `player_id`: see `Act`. The host does it in the player's
+    /// dimension right after this hook, keeps it within `ACT_REACH` and the limits of each kind, and
+    /// leaves alone what the player may not touch. `WorldRead.senses` tells how it went. Check what
+    /// a client asks for before you pass it on: mana, cooldown, which spell.
+    fn act(player_id: u32, a: Act) -> ActReply
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

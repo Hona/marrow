@@ -349,6 +349,8 @@ pub struct WorldMirror {
     pub block_facts: BlockFactsTable
     /// Validated `MTL1` registered item `DataComponents.TOOL` rule snapshot (preserved across `clear_all`).
     pub tool_table: ToolTable
+    /// The surroundings and act news of each player.
+    pub senses: SenseLog
 }
 
 /// Constructs an empty `WorldMirror` with default initial chunk-section capacity
@@ -366,6 +368,7 @@ pub fn WorldMirror.new() -> WorldMirror {
         redstone_overrides: RedstoneOverrides.new(),
         block_facts: BlockFactsTable.new(),
         tool_table: ToolTable.new(),
+        senses: SenseLog.new(),
     }
 }
 
@@ -384,6 +387,7 @@ pub fn WorldMirror.with_section_capacity(section_cap: u64) -> WorldMirror {
         redstone_overrides: RedstoneOverrides.new(),
         block_facts: BlockFactsTable.new(),
         tool_table: ToolTable.new(),
+        senses: SenseLog.new(),
     }
 }
 
@@ -479,6 +483,7 @@ pub fn clear_all(mut wm: WorldMirror) {
     clear_players_all(mut wm.players)
     clear_ports_all(mut wm.ports)
     redstone_override_clear_all(mut wm.redstone_overrides)
+    sense_clear(mut wm.senses)
     wm.world_time = 0i64
     wm.day_time = 0i64
     wm.rain_level = 0.0f32

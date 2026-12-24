@@ -66,6 +66,7 @@ css: /docs/marrow.css
 - [Animations](first-animation.md)
 - [Particles & sound](first-effects.md)
 - [Lights](first-lights.md)
+- [Acts](first-acts.md)
 
 ## Systems
 

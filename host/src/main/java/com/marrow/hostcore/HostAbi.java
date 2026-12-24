@@ -213,6 +213,8 @@ public final class HostAbi {
     public static final int CMD_INPUT_WRITE_OFF_DELTA_YAW = 8;
     /** Byte offset of delta_pitch: f32 inside a CMD_INPUT_WRITE payload. */
     public static final int CMD_INPUT_WRITE_OFF_DELTA_PITCH = 12;
+    /** Exact byte size of one CMD_ACT (opcode 41) payload. */
+    public static final int CMD_ACT_BYTES = 96;
     /** std140 binding slot for BonePaletteUbo. */
     public static final int BONE_PALETTE_UBO_BINDING = 6;
     /** std140 binding slot for BloodUbo. */
@@ -814,13 +816,13 @@ public final class HostAbi {
 
     // CmdHeader.opcode discriminants
     /** Bitmask of command opcodes (< 64) marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
-    public static final long CMD_WIRED_MASK = 0x000001EC2D1F9DBEL;
+    public static final long CMD_WIRED_MASK = 0x000003EC2D1F9DBEL;
     /** Bitmask of command opcodes (< 64) owned by the Shared domain. */
     public static final long CMD_DOMAIN_SHARED_MASK = 0x0000000000000080L;
     /** Bitmask of command opcodes (< 64) owned by the Client domain. */
     public static final long CMD_DOMAIN_CLIENT_MASK = 0x000001D18200F84CL;
     /** Bitmask of command opcodes (< 64) owned by the Server domain. */
-    public static final long CMD_DOMAIN_SERVER_MASK = 0x0000002E7DFF0732L;
+    public static final long CMD_DOMAIN_SERVER_MASK = 0x0000022E7DFF0732L;
     /** v2 (20 B + optional UTF-8 block ID): dim:i32, x:i32, y:i32, z:i32, state_id:u32. */
     public static final int CMD_SET_BLOCK = 1;
     /** Variable UTF-8 chat message printed to client chat. */
@@ -901,6 +903,8 @@ public final class HostAbi {
     public static final int CMD_MRHI_RESOURCE = 39;
     /** 16 B: hold_mask:u32@0, click_mask:u32@4, delta_yaw:f32@8, delta_pitch:f32@12 (opcode 40, additive). */
     public static final int CMD_INPUT_WRITE = 40;
+    /** 96 B: player_id:u32@0, act:92B@4 (opcode 41, additive). */
+    public static final int CMD_ACT = 41;
     /** 0 B internal wrap-pad sentinel indicating remaining tail bytes skip to offset 0. */
     public static final int CMD_WRAP = 0xFFFF;
 
@@ -1187,6 +1191,7 @@ public final class HostAbi {
             case 38: return 16;
             case 39: return 16;
             case 40: return CMD_INPUT_WRITE_BYTES;
+            case 41: return CMD_ACT_BYTES;
             case 0xFFFF: return 0;
             default: return 0;
         }

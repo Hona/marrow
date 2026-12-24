@@ -1,0 +1,72 @@
+namespace runtime
+
+// `WorldWrite.act` and `WorldRead.senses`. An act goes to the host as one `wire.CMD_ACT`, and the
+// host (`com.marrow.mc264.WorldActs`) does it. What comes back is in `world_mirror.SenseLog`.
+
+/// Hands a checked act to the host. Allocates only for the `CMD_RING_FULL` diagnostic.
+priv fn rtw_act_live(mut b: HostBridge, player_id: u32, a: marrow.Act) -> marrow.ActReply needs { sys.SysC } {
+    if !b.is_server_hook {
+        return .Denied
+    }
+    if player_id == marrow.LOCAL_PLAYER_ID {
+        return .NoPlayer
+    }
+    let payload: [u8; 96] = [0u8; 96]
+    wire.put_u32_le(mut payload, 0u64, player_id)
+    if !marrow.encode_act(mut payload[4u64..96u64], a) || !rt_bridge_has_cmd_ring(b) {
+        return .Full
+    }
+    if rt_bridge_cmd_push(b, wire.CMD_ACT, 0u16, payload) { .Queued } else { .Full }
+}
+
+/// Backs `WorldWrite.act`.
+priv fn rtw_act(mut b: HostBridge, player_id: u32, a: marrow.Act) -> marrow.ActReply needs { sys.SysC } {
+    if !rt_bridge_uses_live_world(b) {
+        return marrow.sim_act_locked(mut b.sim, player_id, a)
+    }
+    if !marrow.act_is_valid(a) {
+        return .Invalid
+    }
+    let _synced: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+    let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+    if world_mirror.get_player(b.world_mirror.players, eid) is .None {
+        return .NoPlayer
+    }
+    rtw_act_live(mut b, player_id, a)
+}
+
+/// Backs `WorldRead.senses`.
+priv fn rtw_senses(mut b: HostBridge, player_id: u32) -> Option<marrow.Senses> needs { sys.SysC } {
+    if !rt_bridge_uses_live_world(b) {
+        return marrow.sim_senses_locked(b.sim, player_id)
+    }
+    let _synced: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+    let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+    if world_mirror.get_player(b.world_mirror.players, eid) is .None {
+        return .None
+    }
+    let .Some(around) = world_mirror.sense_around(b.world_mirror.senses, eid) else { return .None }
+    let s: marrow.Senses = marrow.senses_empty()
+    s.day = around.day
+    s.rain = around.rain
+    // The same in singleplayer as on a server: only the server side hears how acts went.
+    if b.is_server_hook {
+        s.guard = around.guard
+        let raw: [world_mirror.MirroredNews; 32] = [world_mirror.mirrored_news_empty(); 32]
+        let n: u64 = world_mirror.sense_news(b.world_mirror.senses, eid, mut raw).to_u64()
+        for i in 0u64..n {
+            let .Some(kind) = marrow.news_kind_of(raw[i].kind.to_u32()) else { continue }
+            s.news.push(marrow.News {
+                number: raw[i].number
+                id: raw[i].id
+                kind: kind
+                refusal: marrow.refusal_of(raw[i].refusal.to_u32())
+                hits: raw[i].hits
+                kills: raw[i].kills
+                amount: raw[i].amount
+                at: raw[i].at
+            })
+        }
+    }
+    .Some(s)
+}
