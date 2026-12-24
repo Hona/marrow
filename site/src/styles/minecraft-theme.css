@@ -7,7 +7,7 @@
    ========================================================================== */
 
 :root {
-  --mc-font: "Mojangles", var(--font-mono);
+  --mc-font: "Mojangles", "Mojangles Fallback", ui-monospace, Menlo, Consolas, monospace;
   --mc-outline: #060606;
   --mc-bg: #0c0c0c;
   --mc-well: #141414;
