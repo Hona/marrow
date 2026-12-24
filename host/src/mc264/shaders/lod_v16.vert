@@ -19,9 +19,11 @@ layout(location = 2) in uvec4 inInstParam;
 layout(set = 0, binding = 0, std140) uniform MarrowLodFrame {
     mat4 viewProj;
     vec4 fogColor;
-    vec4 fogParams;   // (envStart, envEnd, renderDistStart, renderDistEnd)
-    vec4 shadeParams; // (upShade, downShade, zShade, xShade)
-    vec4 miscParams;  // (skyEnd, cloudEnd, reserved, reserved)
+    vec4 fogParams;     // (envStart, envEnd, renderDistStart, renderDistEnd)
+    vec4 shadeParams;   // (upShade, downShade, zShade, xShade)
+    vec4 miscParams;    // (skyEnd, cloudEnd, linearOut, reserved)
+    vec4 seamOriginRel; // xyz = camPos - (originCx*16, minSecY*16, originCz*16) (f64->f32), w = active (0/1)
+    vec4 seamParams;    // (sectionCount, radius, reserved, reserved)
 } uFrame;
 
 layout(location = 0) out vec4 vColor;
@@ -29,6 +31,8 @@ layout(location = 1) out vec2 vLightUv;
 layout(location = 2) out vec2 vFogDist; // (spherical, cylindrical)
 layout(location = 3) out float vEmissive;
 layout(location = 4) flat out float vFade;
+layout(location = 5) out vec3 vSeamRel; // camera-relative pos nudged inward along normal for exact seam lookup
+layout(location = 6) flat out uint vInstFlags;
 
 vec3 octDecode(vec2 e) {
     vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
@@ -89,4 +93,7 @@ void main() {
     vFogDist = vec2(length(worldRel), max(length(worldRel.xz), abs(worldRel.y)));
     vEmissive = emissive;
     vFade = fade;
+    // Nudge 5 mm inward along the face normal so boundary faces at x=16/y=64 test their owning section.
+    vSeamRel = worldRel - n * 0.005;
+    vInstFlags = inInstParam.w & 0xFFu;
 }

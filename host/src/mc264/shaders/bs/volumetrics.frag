@@ -483,7 +483,7 @@ vec4 renderVolumetricClouds(
 void main() {
     vec2 uv = clamp(vUv, vec2(0.0), vec2(1.0));
     float rawDepth = textureLod(u1, uv, 0.0).r;
-    bool isSky = rawDepth <= 1e-6;
+    bool isSky = rawDepth <= 0.0;
     float linZ = isSky ? 1e6 : linearizeDepth(rawDepth);
 
     vec3 rayDir = reconstructRayDir(uv);

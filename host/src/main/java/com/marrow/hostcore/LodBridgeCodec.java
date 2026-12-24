@@ -24,9 +24,82 @@ public final class LodBridgeCodec {
     public static final int OP_CLEAR_MOD = 4;
     /** {@code MLD1} opcode: remove all LOD regions across all mods ({@code 16} bytes). */
     public static final int OP_CLEAR_ALL = 5;
+    /** {@code MLD1} opcode: toggle CPU-side {@code MRS2} seam-mask publishing ({@code 16} bytes; {@code arg0 = 0|1}). */
+    public static final int OP_SEAM_SUBSCRIBE = 6;
 
     /** {@code MGM1} opcode: GPU memory and LOD renderer telemetry snapshot ({@code 100} bytes). */
     public static final int MGM1_OP_MEM_INFO = 1;
+    /** {@code MGM1} opcode: unmodified vanilla atmosphere/fog/sky/cloud snapshot ({@code 108} bytes). */
+    public static final int MGM1_OP_ATMOSPHERE_INFO = 2;
+    /** {@code MGM1} opcode: compiled-section seam-mask epoch and metadata ({@code 36} bytes). */
+    public static final int MGM1_OP_RENDERED_SECTIONS_EPOCH = 3;
+
+    /** Four-byte little-endian magic {@code "MRS2"} ({@code 0x3253524D}); distinct from {@code MRS1} redstone. */
+    public static final int MRS2_MAGIC = 0x3253_524D;
+    /** {@code MRS2} snapshot format version. */
+    public static final int MRS2_VERSION = 1;
+    /** {@code MRS2} chunk-column grid side length ({@code 128 x 128}, covers {@code radius <= 63}). */
+    public static final int MRS2_GRID_SIZE = 128;
+    /** {@code MRS2} center offset inside the {@code 128 x 128} grid ({@code gx = dx + 64}). */
+    public static final int MRS2_GRID_HALF = 64;
+    /** Maximum chunk radius covered by {@code MRS2} ({@code 63}). */
+    public static final int MRS2_MAX_RADIUS = 63;
+    /** Maximum vertical sections packed into each {@code u64} column bitmask ({@code 64}). */
+    public static final int MRS2_MAX_SECTIONS = 64;
+    /** Cache-line-aligned {@code MRS2} header size in bytes ({@code 64}). */
+    public static final int MRS2_HEADER_BYTES = 64;
+    /** Byte offset of the 8-byte-aligned {@code MRS2} seqlock counter (even = stable, odd = writing). */
+    public static final int MRS2_OFF_SEQ = 8;
+    /** {@code MRS2} bitmask payload size in bytes ({@code 128 * 128 * 8 = 131,072} B = {@code 128 KiB}). */
+    public static final int MRS2_DATA_BYTES = MRS2_GRID_SIZE * MRS2_GRID_SIZE * 8;
+    /** Exact total byte size of an {@code MRS2} off-heap region ({@code 131,136} B). */
+    public static final int MRS2_TOTAL_BYTES = MRS2_HEADER_BYTES + MRS2_DATA_BYTES;
+    /** Width of the {@code RGBA8_UNORM} GPU seam-mask texture ({@code 128}). */
+    public static final int SEAM_TEX_WIDTH = MRS2_GRID_SIZE;
+    /** Height of the {@code RGBA8_UNORM} GPU seam-mask texture ({@code 256}, 2 rows per column Z). */
+    public static final int SEAM_TEX_HEIGHT = MRS2_GRID_SIZE * 2;
+    /** Byte size of the {@code 128 x 256} {@code RGBA8_UNORM} GPU seam-mask texture ({@code 128 KiB}). */
+    public static final int SEAM_TEX_BYTES = SEAM_TEX_WIDTH * SEAM_TEX_HEIGHT * 4;
+
+    /** {@code CMD_MRHI_RESOURCE} sub-op: composed far-plane override ({@code 16} bytes). */
+    public static final int MRHI_RES_FAR_PLANE = 22;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: composed fog override ({@code 56} bytes). */
+    public static final int MRHI_RES_FOG_OVERRIDE = 23;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: composed cloud-range override ({@code 16} bytes). */
+    public static final int MRHI_RES_CLOUD_RANGE = 24;
+    /** Exact byte size of {@link #MRHI_RES_FAR_PLANE} and {@link #MRHI_RES_CLOUD_RANGE}. */
+    public static final int MRHI_RES_ATMO_SCALAR_BYTES = 16;
+    /** Exact byte size of {@link #MRHI_RES_FOG_OVERRIDE} ({@code 8 B} hdr + {@code 48 B} {@code FogOverride}). */
+    public static final int MRHI_RES_FOG_OVERRIDE_BYTES = 56;
+
+    /** Maximum far-plane distance in blocks accepted by {@code Gpu.set_far_plane}. */
+    public static final float FAR_PLANE_MAX_BLOCKS = 32_768.0f;
+    /** Safe upper bound in chunks for {@code Gpu.set_cloud_range} (matches vanilla {@code Options.cloudRange}). */
+    public static final int CLOUD_RANGE_MAX_CHUNKS = 128;
+
+    /** {@code AtmosphereInfo.flags} bits. */
+    public static final int ATMO_FLAG_IMPROVED_FOG = 1;
+    public static final int ATMO_FLAG_OIT = 2;
+    public static final int ATMO_FLAG_BLOODSTREAM_V2 = 4;
+    public static final int ATMO_FLAG_BSZP_ZIP = 8;
+
+    /** {@code AtmosphereInfo.fog_type} stable SDK codes (zero = clear air). */
+    public static final int FOG_TYPE_NONE = 0;
+    public static final int FOG_TYPE_WATER = 1;
+    public static final int FOG_TYPE_LAVA = 2;
+    public static final int FOG_TYPE_POWDER_SNOW = 3;
+    public static final int FOG_TYPE_ATMOSPHERIC = 4;
+
+    /** {@code FogOverride.mask} bits. */
+    public static final int FOG_FLAG_RD_RANGE = 1;
+    public static final int FOG_FLAG_ENV_RANGE = 2;
+    public static final int FOG_FLAG_SKY_END = 4;
+    public static final int FOG_FLAG_CLOUD_END = 8;
+    public static final int FOG_FLAG_COLOR = 16;
+    public static final int FOG_FLAG_INCLUDE_FLUID = 32;
+    public static final int FOG_FLAG_FIELDS_MASK =
+        FOG_FLAG_RD_RANGE | FOG_FLAG_ENV_RANGE | FOG_FLAG_SKY_END | FOG_FLAG_CLOUD_END | FOG_FLAG_COLOR;
+    public static final int FOG_FLAG_VALID_MASK = FOG_FLAG_FIELDS_MASK | FOG_FLAG_INCLUDE_FLUID;
 
     /** Sentinel {@code modSlot} carried by {@link #OP_CLEAR_ALL}. */
     public static final int ALL_SLOTS = 0xFFFF_FFFF;
@@ -97,6 +170,16 @@ public final class LodBridgeCodec {
     public static final int MEM_INFO_WIRE_BYTES = 84;
     /** Exact byte size of {@link #MGM1_OP_MEM_INFO} ({@code 8 + 4 epoch + 4 pad + 84}). */
     public static final int MGM1_MEM_INFO_BYTES = 100;
+    /** Wire byte size of {@code AtmosphereInfo}. */
+    public static final int ATMOSPHERE_INFO_WIRE_BYTES = 100;
+    /** Exact byte size of {@link #MGM1_OP_ATMOSPHERE_INFO} ({@code 8 + 100}). */
+    public static final int MGM1_ATMOSPHERE_INFO_BYTES = MGM1_HEADER_BYTES + ATMOSPHERE_INFO_WIRE_BYTES;
+    /** Wire byte size of {@code FogOverride}. */
+    public static final int FOG_OVERRIDE_WIRE_BYTES = 48;
+    /** Wire byte size of {@code RenderedSectionsMeta}. */
+    public static final int RENDERED_SECTIONS_META_WIRE_BYTES = 28;
+    /** Exact byte size of {@link #MGM1_OP_RENDERED_SECTIONS_EPOCH} ({@code 8 + 28}). */
+    public static final int MGM1_RENDERED_SECTIONS_EPOCH_BYTES = MGM1_HEADER_BYTES + RENDERED_SECTIONS_META_WIRE_BYTES;
 
     /** Default per-frame LOD vertex upload budget ({@code 16 MiB}). */
     public static final int DEFAULT_UPLOAD_BUDGET_BYTES = 16 * 1024 * 1024;
@@ -453,6 +536,309 @@ public final class LodBridgeCodec {
             getIntLE(src, p + 76),
             getIntLE(src, p + 80)
         );
+    }
+
+/** Decoded 48-byte {@code FogOverride} plus optional per-field {@code fluidMask} ({@code bits 0..4}). */
+    public record FogOverrideSpec(
+        int mask,
+        int fluidMask,
+        float rdStart,
+        float rdEnd,
+        float envStart,
+        float envEnd,
+        float skyEnd,
+        float cloudEnd,
+        float colorR,
+        float colorG,
+        float colorB,
+        float colorA,
+        float colorBlend
+    ) {
+        public static final FogOverrideSpec EMPTY = new FogOverrideSpec(
+            0, 0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f);
+    }
+
+    /** Decoded 28-byte {@code RenderedSectionsMeta}. */
+    public record RenderedSectionsMeta(
+        long epoch,
+        int dim,
+        int centerCx,
+        int centerCz,
+        short minSectionY,
+        int sectionCount,
+        int radius,
+        int written
+    ) {}
+
+    /** Returns {@code true} when {@code farBlocks} is finite and in {@code 0.0..=32768.0}. */
+    public static boolean isValidFarPlane(float farBlocks) {
+        return Float.isFinite(farBlocks) && farBlocks >= 0.0f && farBlocks <= FAR_PLANE_MAX_BLOCKS;
+    }
+
+    /** Clamps an unsigned cloud-range chunk override into {@code 0..=128} ({@code 0} resets). */
+    public static int clampCloudRange(int unsignedChunks) {
+        if (unsignedChunks == 0) {
+            return 0;
+        }
+        return Integer.compareUnsigned(unsignedChunks, CLOUD_RANGE_MAX_CHUNKS) > 0
+            ? CLOUD_RANGE_MAX_CHUNKS : unsignedChunks;
+    }
+
+    /** Returns {@code true} when {@code ov} passes all {@code Gpu.set_fog_override} validation rules. */
+    public static boolean isValidFogOverride(FogOverrideSpec ov) {
+        if (ov == null || (ov.mask & ~FOG_FLAG_VALID_MASK) != 0) {
+            return false;
+        }
+        if (!Float.isFinite(ov.rdStart) || !Float.isFinite(ov.rdEnd)
+            || !Float.isFinite(ov.envStart) || !Float.isFinite(ov.envEnd)
+            || !Float.isFinite(ov.skyEnd) || !Float.isFinite(ov.cloudEnd)
+            || !Float.isFinite(ov.colorR) || !Float.isFinite(ov.colorG)
+            || !Float.isFinite(ov.colorB) || !Float.isFinite(ov.colorA)
+            || !Float.isFinite(ov.colorBlend)) {
+            return false;
+        }
+        if (ov.colorBlend < 0.0f || ov.colorBlend > 1.0f) {
+            return false;
+        }
+        if ((ov.mask & FOG_FLAG_RD_RANGE) != 0 && ov.rdStart > ov.rdEnd) {
+            return false;
+        }
+        return (ov.mask & FOG_FLAG_ENV_RANGE) == 0 || ov.envStart <= ov.envEnd;
+    }
+
+    /** Encodes a 16-byte {@link #OP_SEAM_SUBSCRIBE} record, returning {@code 16} or {@code -1}. */
+    public static int encodeSeamSubscribe(byte[] dst, int off, boolean active) {
+        if (dst == null || off < 0 || off > dst.length - CLEAR_BYTES) {
+            return -1;
+        }
+        putIntLE(dst, off, MLD1_MAGIC);
+        putIntLE(dst, off + 4, OP_SEAM_SUBSCRIBE);
+        putIntLE(dst, off + 8, ALL_SLOTS);
+        putIntLE(dst, off + 12, active ? 1 : 0);
+        return CLEAR_BYTES;
+    }
+
+    /** Encodes a 108-byte {@link #MGM1_OP_ATMOSPHERE_INFO} record, returning {@code 108} or {@code -1}. */
+    public static int encodeAtmosphereInfo(
+        byte[] dst,
+        int off,
+        float fogR, float fogG, float fogB, float fogA,
+        float skyR, float skyG, float skyB, float sunAngle,
+        float srR, float srG, float srB, float srA,
+        float envStart, float envEnd, float rdStart, float rdEnd,
+        float skyEnd, float cloudEnd, float cloudHeight, float rainBrightness,
+        float vanillaDepthFar, float activeDepthFar,
+        int cloudColorArgb, int renderDistance, int cloudRange,
+        int fogType, int flags
+    ) {
+        if (dst == null || off < 0 || off > dst.length - MGM1_ATMOSPHERE_INFO_BYTES) {
+            return -1;
+        }
+        putIntLE(dst, off, MGM1_MAGIC);
+        putIntLE(dst, off + 4, MGM1_OP_ATMOSPHERE_INFO);
+        int p = off + MGM1_HEADER_BYTES;
+        putIntLE(dst, p, Float.floatToRawIntBits(fogR));
+        putIntLE(dst, p + 4, Float.floatToRawIntBits(fogG));
+        putIntLE(dst, p + 8, Float.floatToRawIntBits(fogB));
+        putIntLE(dst, p + 12, Float.floatToRawIntBits(fogA));
+        putIntLE(dst, p + 16, Float.floatToRawIntBits(skyR));
+        putIntLE(dst, p + 20, Float.floatToRawIntBits(skyG));
+        putIntLE(dst, p + 24, Float.floatToRawIntBits(skyB));
+        putIntLE(dst, p + 28, Float.floatToRawIntBits(sunAngle));
+        putIntLE(dst, p + 32, Float.floatToRawIntBits(srR));
+        putIntLE(dst, p + 36, Float.floatToRawIntBits(srG));
+        putIntLE(dst, p + 40, Float.floatToRawIntBits(srB));
+        putIntLE(dst, p + 44, Float.floatToRawIntBits(srA));
+        putIntLE(dst, p + 48, Float.floatToRawIntBits(envStart));
+        putIntLE(dst, p + 52, Float.floatToRawIntBits(envEnd));
+        putIntLE(dst, p + 56, Float.floatToRawIntBits(rdStart));
+        putIntLE(dst, p + 60, Float.floatToRawIntBits(rdEnd));
+        putIntLE(dst, p + 64, Float.floatToRawIntBits(skyEnd));
+        putIntLE(dst, p + 68, Float.floatToRawIntBits(cloudEnd));
+        putIntLE(dst, p + 72, Float.floatToRawIntBits(cloudHeight));
+        putIntLE(dst, p + 76, Float.floatToRawIntBits(rainBrightness));
+        putIntLE(dst, p + 80, Float.floatToRawIntBits(vanillaDepthFar));
+        putIntLE(dst, p + 84, Float.floatToRawIntBits(activeDepthFar));
+        putIntLE(dst, p + 88, cloudColorArgb);
+        putShortLE(dst, p + 92, Math.max(0, Math.min(0xFFFF, renderDistance)));
+        putShortLE(dst, p + 94, Math.max(0, Math.min(0xFFFF, cloudRange)));
+        dst[p + 96] = (byte) (fogType & 0xFF);
+        dst[p + 97] = (byte) (flags & 0xFF);
+        putShortLE(dst, p + 98, 0);
+        return MGM1_ATMOSPHERE_INFO_BYTES;
+    }
+
+    /** Encodes a 36-byte {@link #MGM1_OP_RENDERED_SECTIONS_EPOCH} record, returning {@code 36} or {@code -1}. */
+    public static int encodeRenderedSectionsEpoch(
+        byte[] dst, int off,
+        long epoch, int dim, int centerCx, int centerCz,
+        int minSectionY, int sectionCount, int radius
+    ) {
+        if (dst == null || off < 0 || off > dst.length - MGM1_RENDERED_SECTIONS_EPOCH_BYTES) {
+            return -1;
+        }
+        putIntLE(dst, off, MGM1_MAGIC);
+        putIntLE(dst, off + 4, MGM1_OP_RENDERED_SECTIONS_EPOCH);
+        int p = off + MGM1_HEADER_BYTES;
+        putLongLE(dst, p, epoch);
+        putIntLE(dst, p + 8, dim);
+        putIntLE(dst, p + 12, centerCx);
+        putIntLE(dst, p + 16, centerCz);
+        putShortLE(dst, p + 20, minSectionY);
+        putShortLE(dst, p + 22, Math.max(0, Math.min(MRS2_MAX_SECTIONS, sectionCount)));
+        putShortLE(dst, p + 24, Math.max(0, Math.min(MRS2_MAX_RADIUS, radius)));
+        putShortLE(dst, p + 26, 0);
+        return MGM1_RENDERED_SECTIONS_EPOCH_BYTES;
+    }
+
+    /** Decodes a 36-byte {@link #MGM1_OP_RENDERED_SECTIONS_EPOCH} record, or {@code null} if invalid. */
+    public static RenderedSectionsMeta decodeRenderedSectionsEpoch(byte[] src, int off, int len) {
+        if (src == null || off < 0 || len != MGM1_RENDERED_SECTIONS_EPOCH_BYTES || off > src.length - len) {
+            return null;
+        }
+        if (getIntLE(src, off) != MGM1_MAGIC || getIntLE(src, off + 4) != MGM1_OP_RENDERED_SECTIONS_EPOCH) {
+            return null;
+        }
+        int p = off + MGM1_HEADER_BYTES;
+        return new RenderedSectionsMeta(
+            getLongLE(src, p),
+            getIntLE(src, p + 8),
+            getIntLE(src, p + 12),
+            getIntLE(src, p + 16),
+            (short) getShortLE(src, p + 20),
+            getShortLE(src, p + 22) & 0xFFFF,
+            getShortLE(src, p + 24) & 0xFFFF,
+            getShortLE(src, p + 26) & 0xFFFF
+        );
+    }
+
+    /** Writes a 64-byte {@code MRS2} header into {@code dst[0..64)} (with even {@code seq}). */
+    public static boolean encodeMrs2Header(
+        byte[] dst, long seq, long epoch, int dim, int centerCx, int centerCz,
+        int minSectionY, int sectionCount, int radius
+    ) {
+        if (dst == null || dst.length < MRS2_HEADER_BYTES) {
+            return false;
+        }
+        java.util.Arrays.fill(dst, 0, MRS2_HEADER_BYTES, (byte) 0);
+        putIntLE(dst, 0, MRS2_MAGIC);
+        putShortLE(dst, 4, MRS2_VERSION);
+        putShortLE(dst, 6, MRS2_GRID_SIZE);
+        putLongLE(dst, MRS2_OFF_SEQ, seq);
+        putLongLE(dst, 16, epoch);
+        putIntLE(dst, 24, dim);
+        putIntLE(dst, 28, centerCx);
+        putIntLE(dst, 32, centerCz);
+        putShortLE(dst, 36, minSectionY);
+        putShortLE(dst, 38, Math.max(0, Math.min(MRS2_MAX_SECTIONS, sectionCount)));
+        putShortLE(dst, 40, Math.max(0, Math.min(MRS2_MAX_RADIUS, radius)));
+        return true;
+    }
+
+    /** Encodes a full {@code 131,136}-byte {@code MRS2} snapshot from a {@code 128 * 128} {@code long[]} grid. */
+    public static boolean encodeMrs2Snapshot(
+        byte[] dst, long seq, long epoch, int dim, int centerCx, int centerCz,
+        int minSectionY, int sectionCount, int radius, long[] masks
+    ) {
+        if (dst == null || dst.length < MRS2_TOTAL_BYTES
+            || masks == null || masks.length < MRS2_GRID_SIZE * MRS2_GRID_SIZE) {
+            return false;
+        }
+        encodeMrs2Header(dst, seq, epoch, dim, centerCx, centerCz, minSectionY, sectionCount, radius);
+        int n = MRS2_GRID_SIZE * MRS2_GRID_SIZE;
+        for (int i = 0; i < n; i++) {
+            putLongLE(dst, MRS2_HEADER_BYTES + (i << 3), masks[i]);
+        }
+        return true;
+    }
+
+    /**
+     * Packs a {@code 128 x 128} {@code long[]} column bitmask grid into a {@code 128 x 256}
+     * {@code RGBA8_UNORM} byte buffer ({@code 131,072} bytes, 2 rows per column Z:
+     * row {@code 2*gz} holds bits {@code 0..31} LE, row {@code 2*gz + 1} holds bits {@code 32..63} LE).
+     */
+    public static void packSeamMaskRgba8(long[] masks, java.nio.ByteBuffer dst) {
+        if (masks == null || masks.length < MRS2_GRID_SIZE * MRS2_GRID_SIZE
+            || dst == null || dst.capacity() < SEAM_TEX_BYTES) {
+            throw new IllegalArgumentException("Invalid seam mask buffer dimensions");
+        }
+        dst.clear();
+        dst.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (int gz = 0; gz < MRS2_GRID_SIZE; gz++) {
+            int rowBase = gz * MRS2_GRID_SIZE;
+            for (int gx = 0; gx < MRS2_GRID_SIZE; gx++) {
+                dst.putInt((int) masks[rowBase + gx]);
+            }
+            for (int gx = 0; gx < MRS2_GRID_SIZE; gx++) {
+                dst.putInt((int) (masks[rowBase + gx] >>> 32));
+            }
+        }
+        dst.flip();
+    }
+
+    /**
+     * Exact CPU mirror of the GLSL {@code isSeamMasked} {@code texelFetch} decode on a packed
+     * {@code 128 x 256} {@code RGBA8_UNORM} buffer (for unit tests and invariants).
+     */
+    public static boolean sampleSeamMaskRgba8(java.nio.ByteBuffer rgba8, int gx, int gz, int bitY) {
+        if (gx < 0 || gx >= MRS2_GRID_SIZE || gz < 0 || gz >= MRS2_GRID_SIZE
+            || bitY < 0 || bitY >= MRS2_MAX_SECTIONS) {
+            return false;
+        }
+        int row = (gz << 1) + (bitY >= 32 ? 1 : 0);
+        int bitInWord = bitY & 31;
+        int ch = bitInWord >>> 3;
+        int byteOff = (row * SEAM_TEX_WIDTH + gx) * 4 + ch;
+        int raw = rgba8.get(byteOff) & 0xFF;
+        // Simulate RGBA8_UNORM -> float -> floor(c * 255.0 + 0.5).
+        float unorm = raw / 255.0f;
+        int decoded = Math.max(0, Math.min(255, (int) Math.floor(unorm * 255.0f + 0.5f)));
+        return ((decoded >>> (bitInWord & 7)) & 1) != 0;
+    }
+
+    /** Decodes a 56-byte {@link #MRHI_RES_FOG_OVERRIDE} little-endian {@link java.nio.ByteBuffer}. */
+    public static FogOverrideSpec decodeMrhiFogOverride(java.nio.ByteBuffer bb) {
+        if (bb == null || bb.remaining() < MRHI_RES_FOG_OVERRIDE_BYTES) {
+            return null;
+        }
+        int base = bb.position();
+        if (bb.getInt(base) != MRHI_RES_FOG_OVERRIDE) {
+            return null;
+        }
+        int rawFluid = bb.getInt(base + 4) & FOG_FLAG_FIELDS_MASK;
+        int p = base + 8;
+        int mask = bb.getInt(p);
+        int fluidMask = rawFluid;
+        if (fluidMask == 0 && (mask & FOG_FLAG_INCLUDE_FLUID) != 0) {
+            fluidMask = mask & FOG_FLAG_FIELDS_MASK;
+        }
+        FogOverrideSpec ov = new FogOverrideSpec(
+            mask,
+            fluidMask,
+            bb.getFloat(p + 4),
+            bb.getFloat(p + 8),
+            bb.getFloat(p + 12),
+            bb.getFloat(p + 16),
+            bb.getFloat(p + 20),
+            bb.getFloat(p + 24),
+            bb.getFloat(p + 28),
+            bb.getFloat(p + 32),
+            bb.getFloat(p + 36),
+            bb.getFloat(p + 40),
+            bb.getFloat(p + 44)
+        );
+        return isValidFogOverride(ov) ? ov : null;
+    }
+
+    /** Returns the unsigned 16-bit little-endian integer at {@code b[off..off+2)}. */
+    public static int getShortLE(byte[] b, int off) {
+        return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8);
+    }
+
+    /** Writes the low 16 bits of {@code v} in little-endian order at {@code b[off..off+2)}. */
+    public static void putShortLE(byte[] b, int off, int v) {
+        b[off] = (byte) v;
+        b[off + 1] = (byte) (v >>> 8);
     }
 
     public static int getIntLE(byte[] b, int off) {

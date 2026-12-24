@@ -1,0 +1,358 @@
+namespace marrow
+
+priv fn atmo360_sample_info() -> AtmosphereInfo {
+    AtmosphereInfo {
+        fog_color: [0.75f32, 0.84f32, 1.0f32, 1.0f32],
+        sky_color: [0.47f32, 0.65f32, 1.0f32],
+        sun_angle: 1.25f32,
+        sunrise_color: [0.95f32, 0.45f32, 0.2f32, 0.5f32],
+        env_fog_start: 16.0f32,
+        env_fog_end: 160.0f32,
+        rd_fog_start: 172.0f32,
+        rd_fog_end: 192.0f32,
+        sky_end: 192.0f32,
+        cloud_end: 2048.0f32,
+        cloud_height: 192.33f32,
+        rain_brightness: 0.75f32,
+        vanilla_depth_far: 768.0f32,
+        active_depth_far: 8192.0f32,
+        cloud_color_argb: 0xCCFF_EEAAu32,
+        render_distance: 12u16,
+        cloud_range: 48u16,
+        fog_type: FOG_TYPE_WATER,
+        flags: ATMO_FLAG_IMPROVED_FOG | ATMO_FLAG_OIT,
+        reserved: 0u16,
+    }
+}
+
+priv fn atmo360_sample_fog() -> FogOverride {
+    FogOverride {
+        mask: FOG_FLAG_RD_RANGE | FOG_FLAG_ENV_RANGE | FOG_FLAG_SKY_END | FOG_FLAG_CLOUD_END | FOG_FLAG_COLOR | FOG_FLAG_INCLUDE_FLUID,
+        rd_start: 2048.0f32,
+        rd_end: 4096.0f32,
+        env_start: -8.0f32,
+        env_end: 1024.0f32,
+        sky_end: 4096.0f32,
+        cloud_end: 2048.0f32,
+        color: [0.5f32, 0.6f32, 0.8f32, 1.0f32],
+        color_blend: 0.35f32,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atmo360_zero_alloc_codecs() -> bool {
+    let info: AtmosphereInfo = atmo360_sample_info()
+    let ab: [u8; 100] = [0u8; 100]
+    if !encode_atmosphere_info(mut ab, info) { return false }
+    if decode_atmosphere_info(ab) != .Some(info) { return false }
+    if decode_atmosphere_info(ab[0u64..99u64]).is_some() { return false }
+    let short_a: [u8; 99] = [0u8; 99]
+    if encode_atmosphere_info(mut short_a, info) { return false }
+
+    let ov: FogOverride = atmo360_sample_fog()
+    let fb: [u8; 48] = [0u8; 48]
+    if !encode_fog_override(mut fb, ov) { return false }
+    if decode_fog_override(fb) != .Some(ov) { return false }
+    if decode_fog_override(fb[0u64..47u64]).is_some() { return false }
+
+    let meta: RenderedSectionsMeta = RenderedSectionsMeta {
+        epoch: 0x0102_0304_0506_0708u64,
+        dim: -1i32,
+        center_cx: -1875000i32,
+        center_cz: 1875000i32,
+        min_section_y: -4i16,
+        section_count: 24u16,
+        radius: 63u16,
+        written: 2u16,
+    }
+    let mb: [u8; 28] = [0u8; 28]
+    if !encode_rendered_sections_meta(mut mb, meta) { return false }
+    if decode_rendered_sections_meta(mb) != .Some(meta) { return false }
+    if decode_rendered_sections_meta(mb[0u64..27u64]).is_some() { return false }
+
+    let rq: [u8; 20] = [0u8; 20]
+    if !encode_rendered_sections_req(mut rq, -10i32, 20i32, 4u32, 5u32, 16u32) { return false }
+    let .Some((rocx, rocz, rsx, rsz, rmo)) = decode_rendered_sections_req(rq) else { return false }
+    if rocx != -10i32 || rocz != 20i32 || rsx != 4u32 || rsz != 5u32 || rmo != 16u32 { return false }
+    if decode_rendered_sections_req(rq[0u64..19u64]).is_some() { return false }
+
+    let resp: [u8; 44] = [0u8; 44]
+    let _ok: bool = encode_rendered_sections_meta(mut resp[0u64..28u64], meta)
+    wire.put_u64_le(mut resp, 28u64, 0xDEAD_BEEF_CAFE_0001u64)
+    wire.put_u64_le(mut resp, 36u64, 0x8000_0000_0000_0003u64)
+    let out: [u64; 2] = [0u64; 2]
+    let dm: RenderedSectionsMeta = decode_rendered_sections_resp(resp, mut out)
+    dm == meta && out[0u64] == 0xDEAD_BEEF_CAFE_0001u64 && out[1u64] == 0x8000_0000_0000_0003u64
+}
+
+test "issue_360 atmosphere, fog, and rendered_sections zero-alloc codecs and validation" {
+    assert ATMOSPHERE_INFO_WIRE_BYTES == 100u64
+    assert FOG_OVERRIDE_WIRE_BYTES == 48u64
+    assert RENDERED_SECTIONS_META_WIRE_BYTES == 28u64
+    assert RENDERED_SECTIONS_REQ_WIRE_BYTES == 20u64
+    assert atmosphere_info_empty().fog_type == FOG_TYPE_NONE
+    assert atmo360_zero_alloc_codecs()
+
+    // Reserved field is normalized to 0 on encode.
+    let ri: AtmosphereInfo = atmo360_sample_info()
+    ri.reserved = 0xBEEFu16
+    let rb: [u8; 100] = [0u8; 100]
+    assert encode_atmosphere_info(mut rb, ri)
+    let .Some(rd) = decode_atmosphere_info(rb) else { assert false; return }
+    assert rd.reserved == 0u16
+
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let pinf: f32 = std.f32.from_bits(0x7F80_0000u32)
+    let ninf: f32 = std.f32.from_bits(0xFF80_0000u32)
+    let neg_zero: f32 = std.f32.from_bits(0x8000_0000u32)
+
+    // far_plane_valid: 0..=32768, reject NaN/Inf/negative/>32768.
+    assert far_plane_valid(0.0f32)
+    assert far_plane_valid(neg_zero)
+    assert far_plane_valid(1024.0f32)
+    assert far_plane_valid(32768.0f32)
+    assert !far_plane_valid(-0.001f32)
+    assert !far_plane_valid(32768.01f32)
+    assert !far_plane_valid(nan)
+    assert !far_plane_valid(pinf)
+    assert !far_plane_valid(ninf)
+
+    // cloud_range_clamp: 0 resets, >128 clamped to 128.
+    assert cloud_range_clamp(0u32) == 0u32
+    assert cloud_range_clamp(64u32) == 64u32
+    assert cloud_range_clamp(128u32) == 128u32
+    assert cloud_range_clamp(9999u32) == 128u32
+
+    // fog_override_valid.
+    assert fog_override_valid(fog_override_empty())
+    assert fog_override_valid(atmo360_sample_fog())
+    let bad: FogOverride = atmo360_sample_fog()
+    bad.mask = 64u32
+    assert !fog_override_valid(bad)
+    bad = atmo360_sample_fog()
+    bad.rd_start = 5000.0f32
+    bad.rd_end = 4000.0f32
+    assert !fog_override_valid(bad)
+    // Unmasked inverted range is allowed.
+    bad.mask = FOG_FLAG_SKY_END
+    assert fog_override_valid(bad)
+    bad = atmo360_sample_fog()
+    bad.env_start = 200.0f32
+    bad.env_end = 100.0f32
+    assert !fog_override_valid(bad)
+    bad = atmo360_sample_fog()
+    bad.color_blend = 1.01f32
+    assert !fog_override_valid(bad)
+    bad.color_blend = -0.01f32
+    assert !fog_override_valid(bad)
+    bad = atmo360_sample_fog()
+    bad.color[2u64] = nan
+    assert !fog_override_valid(bad)
+    bad = atmo360_sample_fog()
+    bad.cloud_end = pinf
+    assert !fog_override_valid(bad)
+
+    // rendered_sections_query_count overflow safety and cap.
+    assert rendered_sections_query_count(0u32, 10u32, 10u64) == 0u64
+    assert rendered_sections_query_count(10u32, 10u32, 0u64) == 0u64
+    assert rendered_sections_query_count(0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 50000u64) == RENDERED_SECTIONS_MAX_QUERY
+    assert rendered_sections_query_count(128u32, 128u32, 16384u64) == 16384u64
+    assert rendered_sections_query_count(4u32, 4u32, 6u64) == 6u64
+}
+
+test "issue_360 SimHost Gpu far plane, atmosphere, fog, cloud range, and rendered_sections" {
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+
+    let base: AtmosphereInfo = atmo360_sample_info()
+    base.fog_type = FOG_TYPE_NONE
+    base.vanilla_depth_far = 768.0f32
+    base.active_depth_far = 768.0f32
+    sim_set_atmosphere_info(s, base)
+
+    let meta: RenderedSectionsMeta = RenderedSectionsMeta {
+        epoch: 7u64,
+        dim: 0i32,
+        center_cx: 10i32,
+        center_cz: -5i32,
+        min_section_y: -4i16,
+        section_count: 24u16,
+        radius: 2u16,
+        written: 0u16,
+    }
+    let cols: [SimRenderedColumn; 3] = [
+        SimRenderedColumn { cx: 10i32, cz: -5i32, mask: 0x00FF_FFFFu64 },
+        SimRenderedColumn { cx: 11i32, cz: -4i32, mask: 0x0000_000Fu64 },
+        // Outside radius 2 -> masked to 0.
+        SimRenderedColumn { cx: 13i32, cz: -5i32, mask: 0xFFFFu64 },
+    ]
+    sim_set_rendered_sections(s, meta, cols)
+
+    provide { SimHost(s) } {
+        // Slot 0 sets far plane 4096 and RD fog.
+        assert !Gpu.set_far_plane(-1.0f32)
+        assert !Gpu.set_far_plane(40000.0f32)
+        assert !Gpu.set_far_plane(std.f32.from_bits(0x7FC0_0000u32))
+        assert Gpu.set_far_plane(4096.0f32)
+        assert Gpu.atmosphere_info().active_depth_far == 4096.0f32
+        assert Gpu.atmosphere_info().vanilla_depth_far == 768.0f32
+
+        let ov0: FogOverride = fog_override_empty()
+        ov0.mask = FOG_FLAG_RD_RANGE
+        ov0.rd_start = 1000.0f32
+        ov0.rd_end = 3000.0f32
+        assert Gpu.set_fog_override(ov0)
+        assert Gpu.set_cloud_range(64u32)
+
+        // Slot 1 sets higher far plane 16384, clamped cloud range 256 -> 128, and color fog.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 1u16 })
+        assert Gpu.set_far_plane(16384.0f32)
+        assert Gpu.set_cloud_range(256u32)
+        let ov1: FogOverride = fog_override_empty()
+        ov1.mask = FOG_FLAG_COLOR
+        ov1.color = [1.0f32, 0.5f32, 0.25f32, 1.0f32]
+        ov1.color_blend = 0.5f32
+        assert Gpu.set_fog_override(ov1)
+
+        assert sim_active_far_plane(s) == 16384.0f32
+        assert sim_active_cloud_range(s) == 128u32
+        let eff_fog: FogOverride = sim_active_fog_override(s)
+        assert eff_fog.mask == (FOG_FLAG_RD_RANGE | FOG_FLAG_COLOR)
+        assert eff_fog.rd_end == 3000.0f32 && eff_fog.color_blend == 0.5f32
+
+        // Slot 1 resets -> falls back to slot 0.
+        assert Gpu.set_far_plane(0.0f32)
+        assert Gpu.set_cloud_range(0u32)
+        assert Gpu.set_fog_override(fog_override_empty())
+        assert sim_active_far_plane(s) == 4096.0f32
+        assert sim_active_cloud_range(s) == 64u32
+        assert sim_active_fog_override(s).mask == FOG_FLAG_RD_RANGE
+
+        // Empty out queries meta/epoch only.
+        let empty: [u64; 0] = []
+        let m0: RenderedSectionsMeta = Gpu.rendered_sections(10i32, -5i32, 4u32, 4u32, mut empty)
+        assert m0.epoch == 7u64 && m0.min_section_y == -4i16 && m0.written == 0u16
+
+        // 4x2 sub-rect starting at (10, -5).
+        let grid: [u64; 8] = [0xAAu64; 8]
+        let m1: RenderedSectionsMeta = Gpu.rendered_sections(10i32, -5i32, 4u32, 2u32, mut grid)
+        assert m1.written == 8u16
+        assert grid[0u64] == 0x00FF_FFFFu64
+        assert grid[1u64] == 0u64
+        assert grid[3u64] == 0u64 // (13, -5) outside radius 2
+        assert grid[5u64] == 0x0000_000Fu64 // (11, -4)
+
+        // > 64 element heap path in SimHost.
+        let big: Vec<u64> = Vec.filled<u64>(100u64, 0u64)
+        let m2: RenderedSectionsMeta = Gpu.rendered_sections(10i32, -5i32, 10u32, 10u32, mut big.view_of_mut())
+        assert m2.written == 100u16 && big[0u64] == 0x00FF_FFFFu64 && big[11u64] == 0x0000_000Fu64
+
+        // BSZP_ZIP keeps active_depth_far equal to vanilla_depth_far.
+        let zip_info: AtmosphereInfo = base
+        zip_info.flags = ATMO_FLAG_BSZP_ZIP
+        sim_set_atmosphere_info(s, zip_info)
+        assert Gpu.atmosphere_info().active_depth_far == 768.0f32
+    }
+}
+
+priv struct Atmo360MockState {
+    priv last_far: f32
+    priv last_cloud: u32
+    priv last_fog_mask: u32
+    priv last_max_out: u32
+}
+
+priv layer Atmo360MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Atmo360MockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_GPU {
+            return abi_vtable.SVC_ERR_UNKNOWN_OP
+        }
+        if op == OP_GPU_SET_FAR_PLANE {
+            if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let f: f32 = wire.get_f32_le(in_bytes, 0u64)
+            std.sync.Shared.with_mutex<Atmo360MockState, ()>(ms, |mut st: Atmo360MockState| { st.last_far = f })
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if op == OP_GPU_ATMOSPHERE_INFO {
+            let _ok: bool = encode_atmosphere_info(mut out_buf, atmo360_sample_info())
+            return 100i32
+        }
+        if op == OP_GPU_SET_FOG_OVERRIDE {
+            let .Some(ov) = decode_fog_override(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+            std.sync.Shared.with_mutex<Atmo360MockState, ()>(ms, |mut st: Atmo360MockState| { st.last_fog_mask = ov.mask })
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if op == OP_GPU_SET_CLOUD_RANGE {
+            if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let c: u32 = wire.get_u32_le(in_bytes, 0u64)
+            std.sync.Shared.with_mutex<Atmo360MockState, ()>(ms, |mut st: Atmo360MockState| { st.last_cloud = c })
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if op == OP_GPU_RENDERED_SECTIONS {
+            let .Some((_ocx, _ocz, _sx, _sz, max_out)) = decode_rendered_sections_req(in_bytes) else {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            std.sync.Shared.with_mutex<Atmo360MockState, ()>(ms, |mut st: Atmo360MockState| { st.last_max_out = max_out })
+            let m: RenderedSectionsMeta = RenderedSectionsMeta {
+                epoch: 9u64, dim: 0i32, center_cx: 1i32, center_cz: 2i32,
+                min_section_y: -4i16, section_count: 24u16, radius: 12u16, written: max_out.to_u16(),
+            }
+            let _ok: bool = encode_rendered_sections_meta(mut out_buf[0u64..28u64], m)
+            let i: u64 = 0u64
+            while i < max_out.to_u64() {
+                wire.put_u64_le(mut out_buf, 28u64 + i * 8u64, i + 100u64)
+                i += 1u64
+            }
+            return (28u64 + max_out.to_u64() * 8u64).to_i32()
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+test "issue_360 BmodGpuLayer routes opcodes 31..35 and denies without CAP_GPU" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_GPU)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let ms = std.sync.Shared.new_mutex<Atmo360MockState>(Atmo360MockState {
+        last_far: -1.0f32, last_cloud: 0u32, last_fog_mask: 0u32, last_max_out: 0u32,
+    })
+    defer std.sync.Shared.release_mutex<Atmo360MockState>(move ms)
+
+    provide { VtableInvoker = Atmo360MockInvoker(ms) } {
+        provide { Gpu = BmodGpuLayer(ctx_no) } {
+            assert !Gpu.set_far_plane(4096.0f32)
+            assert Gpu.atmosphere_info() == atmosphere_info_empty()
+            assert !Gpu.set_fog_override(atmo360_sample_fog())
+            assert !Gpu.set_cloud_range(64u32)
+            let empty: [u64; 0] = []
+            assert Gpu.rendered_sections(0i32, 0i32, 2u32, 2u32, mut empty) == rendered_sections_meta_empty()
+        }
+        provide { Gpu = BmodGpuLayer(ctx) } {
+            assert !Gpu.set_far_plane(32769.0f32)
+            assert Gpu.set_far_plane(8192.0f32)
+            assert Gpu.atmosphere_info() == atmo360_sample_info()
+            assert Gpu.set_fog_override(atmo360_sample_fog())
+            assert Gpu.set_cloud_range(300u32)
+
+            // Stack path (<= 64) and empty path.
+            let empty: [u64; 0] = []
+            let m0: RenderedSectionsMeta = Gpu.rendered_sections(0i32, 0i32, 4u32, 4u32, mut empty)
+            assert m0.epoch == 9u64 && m0.written == 0u16
+            let small: [u64; 4] = [0u64; 4]
+            let m1: RenderedSectionsMeta = Gpu.rendered_sections(0i32, 0i32, 2u32, 2u32, mut small)
+            assert m1.written == 4u16 && small[0u64] == 100u64 && small[3u64] == 103u64
+
+            // Heap path (> 64).
+            let big: Vec<u64> = Vec.filled<u64>(80u64, 0u64)
+            let m2: RenderedSectionsMeta = Gpu.rendered_sections(0i32, 0i32, 10u32, 8u32, mut big.view_of_mut())
+            assert m2.written == 80u16 && big[79u64] == 179u64
+        }
+    }
+    let (lf, lc, lfm): (f32, u32, u32) = std.sync.Shared.with_mutex<Atmo360MockState, (f32, u32, u32)>(
+        ms, |mut st: Atmo360MockState| -> (f32, u32, u32) { (st.last_far, st.last_cloud, st.last_fog_mask) }
+    )
+    assert lf == 8192.0f32 && lc == 128u32 && lfm == FOG_FLAG_VALID_MASK
+}

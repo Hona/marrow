@@ -125,7 +125,7 @@ void main() {
     // Exact unjittered screen-space velocity from closest-depth pixel (zero wobble when still!).
     vec2 prevUv = uv;
     bool valid = true;
-    if (closestDepth <= 1e-6) {
+    if (closestDepth <= 0.0) {
         vec3 rayDir = reconstructRayDir(closestUv);
         vec4 curC = bs.unjitteredViewProj * vec4(rayDir, 0.0);
         vec4 prvC = bs.prevViewProj * vec4(rayDir, 0.0);

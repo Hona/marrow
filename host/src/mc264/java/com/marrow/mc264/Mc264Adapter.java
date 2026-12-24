@@ -225,6 +225,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     // Lazily constructed on the client so dedicated servers never load Renderpearl classes.
     private volatile com.marrow.mc264.bloodstream.BloodstreamEngine bloodstream;
     private volatile Mc264LodRenderer lodRenderer;
+    private volatile Mc264Atmosphere atmosphere;
     private final MarrowOpenAlAudio audio;
     private final Mc264StackSerializer stackSerializer;
     private static final int PATCH_META_CACHE_MAX = 2048;
@@ -878,6 +879,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264AgentDriver.reset(true);
             runtime.inputNormalizer().setKeyModsMask(0);
         }
+        closeAtmosphere();
         closeLodRenderer();
         closeBloodstream();
         if (worldBridge != null) {
@@ -5485,6 +5487,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.syncViewport(mc);
         ad.runtime.flushInputToHostFrame();
         ad.ensureBloodstream();
+        ad.ensureAtmosphere();
         if (!ad.runtime.isInitialized() && ad.runtime.backend().isBound()) {
             ad.runtime.init(0L);
             if (ad.runtime.isInitialized()) {
@@ -6618,6 +6621,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (bs != null) {
             bs.onLevelChanged();
         }
+        Mc264Atmosphere atmo = ad.atmosphere;
+        if (atmo != null) {
+            atmo.reset(ad.client);
+        }
         Mc264LodRenderer lod = ad.lodRenderer;
         if (lod != null) {
             lod.onWorldChanged(ad.runtime);
@@ -6667,6 +6674,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
         ad.audio.shutdown();
+        ad.closeAtmosphere();
         ad.closeLodRenderer();
         ad.closeBloodstream();
         ad.worldBridge.close();
@@ -6822,7 +6830,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (mc == null || mc.level == null) {
             return;
         }
-        lr.prepareFrame(mc, ad.runtime, levelRenderState, dimensionId(asLevel(mc.level)));
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad.bloodstream;
+        boolean bsNative = bs != null && bs.isNativeActive();
+        lr.prepareFrame(mc, ad.runtime, levelRenderState, dimensionId(asLevel(mc.level)), bsNative);
     }
 
     /** Draws opaque LOD regions right after {@code LevelRenderer.executeSolid} and before {@code blitSky}. */
@@ -6849,6 +6859,78 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    /** Draws translucent LOD regions in a short {@code LOAD} pass ({@code depthWrite=false}) right before {@code executeOit}. */
+    public static void onLodRenderTranslucentOit(
+        com.mojang.blaze3d.pipeline.RenderTarget mainTarget,
+        net.minecraft.client.renderer.state.level.LevelRenderState levelRenderState
+    ) {
+        Mc264Adapter ad = active;
+        Mc264LodRenderer lr = ad != null ? ad.lodRenderer : null;
+        if (lr != null && mainTarget != null && levelRenderState != null) {
+            lr.renderTranslucentOit(ad.client, mainTarget);
+        }
+    }
+
+    private Mc264Atmosphere ensureAtmosphere() {
+        Mc264Atmosphere at = this.atmosphere;
+        if (at == null) {
+            synchronized (this) {
+                at = this.atmosphere;
+                if (at == null) {
+                    at = new Mc264Atmosphere();
+                    if (this.worldBridge != null) {
+                        this.worldBridge.setAtmosphereSink(at::applyResourcePacket);
+                    }
+                    this.atmosphere = at;
+                }
+            }
+        }
+        return at;
+    }
+
+    private void closeAtmosphere() {
+        if (worldBridge != null) {
+            worldBridge.setAtmosphereSink(null);
+        }
+        Mc264Atmosphere at = this.atmosphere;
+        this.atmosphere = null;
+        if (at != null) {
+            at.reset(null);
+        }
+    }
+
+    /** Redirects {@code Camera.update}'s {@code Math.max(rd * 64, cloudRange * 16)} for {@code Gpu.set_far_plane}. */
+    public static float onCameraDepthFar(float rdFar, float cloudFar) {
+        float vanilla = Math.max(rdFar, cloudFar);
+        Mc264Adapter ad = active;
+        if (ad == null || ad.runtime.isDedicatedServer()) {
+            return vanilla;
+        }
+        Mc264Atmosphere at = ad.atmosphere;
+        if (at == null) {
+            return vanilla;
+        }
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad.bloodstream;
+        boolean bszp = bs != null && bs.isZipActive();
+        return at.applyDepthFar(vanilla, bszp);
+    }
+
+    /** Head hook on {@code FogRenderer.updateBuffer(FogData)} for {@code Gpu.atmosphere_info}, fog, and clouds. */
+    public static void onFogUpdateBuffer(net.minecraft.client.renderer.fog.FogData fogData) {
+        Mc264Adapter ad = active;
+        if (ad == null || ad.runtime.isDedicatedServer() || fogData == null) {
+            return;
+        }
+        Mc264Atmosphere at = ad.atmosphere;
+        if (!ad.runtime.isRenderCapActive() && (at == null || !at.hasAnyOverrideOrAppliedCloud())) {
+            return;
+        }
+        if (at == null) {
+            at = ad.ensureAtmosphere();
+        }
+        at.onFogUpdateBuffer(ad.client, ad.runtime, ad.bloodstream, fogData);
+    }
+
     public static boolean onBloodstreamMainPass(
         net.minecraft.client.renderer.LevelRenderer levelRenderer,
         net.minecraft.client.renderer.state.level.LevelRenderState levelRenderState,
@@ -6866,7 +6948,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         return bs.renderMainPass(
             ad.client, ad.runtime, ad.worldBridge, levelRenderer, levelRenderState,
-            targets, mainTarget, preparedFrame, sections, fogBuffer, hasWaterMask);
+            targets, mainTarget, preparedFrame, sections, fogBuffer, hasWaterMask, ad.lodRenderer);
     }
 
     public static com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline onBloodstreamRedirectPipeline(
@@ -8237,6 +8319,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             if (ad.lightPass != null) {
                 ad.lightPass.clearLevel();
+            }
+            Mc264Atmosphere atmo = ad.atmosphere;
+            if (atmo != null) {
+                atmo.reset(ad.client);
             }
             Mc264LodRenderer lod = ad.lodRenderer;
             if (lod != null) {

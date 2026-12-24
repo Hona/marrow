@@ -606,6 +606,8 @@ pub struct SimLodState {
     pub mem_info: GpuMemoryInfo
     /// When `true`, `Gpu.lod_upsert` returns `LOD_BUSY` to test backpressure handling.
     pub force_busy: bool
+    /// Simulated far-plane, atmosphere, fog, cloud-range, and compiled-section seam-mask state.
+    pub atmo: SimAtmosphereState
 }
 
 /// Creates a default `SimLodState` with the `512 MiB` fallback budget and `16 MiB` upload budget.
@@ -618,6 +620,7 @@ pub fn sim_lod_state_new() -> SimLodState {
         used_bytes: 0u64,
         mem_info: info,
         force_busy: false,
+        atmo: sim_atmo_state_new(),
     }
 }
 

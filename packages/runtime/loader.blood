@@ -5579,6 +5579,13 @@ priv fn svc_dispatch_gpu(
         || op == marrow.OP_GPU_MEMORY_INFO
     {
         rt_svc_dispatch_gpu_lod(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_GPU_SET_FAR_PLANE
+        || op == marrow.OP_GPU_ATMOSPHERE_INFO
+        || op == marrow.OP_GPU_SET_FOG_OVERRIDE
+        || op == marrow.OP_GPU_SET_CLOUD_RANGE
+        || op == marrow.OP_GPU_RENDERED_SECTIONS
+    {
+        rt_svc_dispatch_gpu_atmo(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

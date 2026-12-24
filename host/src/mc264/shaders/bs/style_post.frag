@@ -25,7 +25,7 @@ float evalCocPx(vec2 uv, float rawD, float tiltShift, bool useDof, float focusDi
         coc = max(coc, ts * ts * tiltShift * 13.5 * scale);
     }
     if (useDof && aperture > 0.005) {
-        float z = (rawD <= 1e-6) ? 400.0 : linearizeDepth(rawD);
+        float z = (rawD <= 0.0) ? 400.0 : linearizeDepth(rawD);
         float rel = abs(z - focusDist) / max(z, 0.35);
         float dCoc = clamp(rel * aperture * 22.0, 0.0, 16.0) * scale;
         dCoc *= smoothstep(0.04, 0.18, rel);
@@ -43,8 +43,8 @@ void main() {
     float p22 = bs.projMat[2][2];
 
     float rawDepth = textureLod(u2, uv, 0.0).r;
-    bool isSky = rawDepth <= 1e-6;
-    float linZ = isSky ? 1e5 : clamp(p32 / max(rawDepth + p22, 1e-7), 0.01, 1e5);
+    bool isSky = rawDepth <= 0.0;
+    float linZ = isSky ? 1e5 : clamp(p32 / max(rawDepth + p22, 1e-9), 0.01, 1e5);
 
     // 1. Heat-haze shimmer (Mirage): rising animated depth-weighted UV distortion.
     float haze = spHeatHaze();
@@ -58,7 +58,7 @@ void main() {
         vec2 off = (n0 * 0.65 + n1 * 0.35) * vec2(0.0038, 0.0025) * (haze * distMask * horizMask);
         vec2 cand = clamp(uv + off, vec2(0.001), vec2(0.999));
         float cd = textureLod(u2, cand, 0.0).r;
-        float cz = (cd <= 1e-6) ? 1e5 : (p32 / max(cd + p22, 1e-7));
+        float cz = (cd <= 0.0) ? 1e5 : (p32 / max(cd + p22, 1e-9));
         if (cz >= linZ * 0.80 || isSky) workUv = cand;
     }
 
@@ -98,8 +98,8 @@ void main() {
                 } else {
                     vec2 suv = clamp(workUv + vec2(float(i), float(j)) * stride, vec2(0.0), vec2(1.0));
                     float sd = textureLod(u2, suv, 0.0).r;
-                    if (sd <= 1e-6) continue;
-                    float sz = p32 / max(sd + p22, 1e-7);
+                    if (sd <= 0.0) continue;
+                    float sz = p32 / max(sd + p22, 1e-9);
                     w = clamp(1.0 - abs(sz - linZ) * invTol, 0.0, 1.0);
                     if (w <= 0.02) continue;
                     sc = min(max(textureLod(u1, suv, 0.0).rgb, vec3(0.0)), vec3(16.0));
@@ -166,7 +166,7 @@ void main() {
                 vec2 suv = clamp(workUv + d * (centerCoc * texel), vec2(0.001), vec2(0.999));
                 float sd = textureLod(u2, suv, 0.0).r;
                 float sCoc = evalCocPx(suv, sd, tiltShift, useDof, focusDist, aperture, res.y);
-                float sz = (sd <= 1e-6) ? 1e5 : (p32 / max(sd + p22, 1e-7));
+                float sz = (sd <= 0.0) ? 1e5 : (p32 / max(sd + p22, 1e-9));
                 float tapR = length(d) * centerCoc;
                 float w = (sz < linZ - 0.15 && tiltShift <= 0.01)
                     ? smoothstep(tapR - 1.0, tapR + 1.0, sCoc)
@@ -201,8 +201,8 @@ void main() {
                     float t = ((float(i) + 0.5 + jit * 0.5) / 8.0) - 0.5;
                     vec2 suv = clamp(workUv + vel * t, vec2(0.001), vec2(0.999));
                     float sd = textureLod(u2, suv, 0.0).r;
-                    if (sd <= 1e-6) continue;
-                    float sz = p32 / max(sd + p22, 1e-7);
+                    if (sd <= 0.0) continue;
+                    float sz = p32 / max(sd + p22, 1e-9);
                     float w = (sz >= linZ * 0.75) ? 1.0 : 0.2;
                     acc += sanitizeHdr(textureLod(u1, suv, 0.0).rgb, 32.0) * w;
                     wSum += w;

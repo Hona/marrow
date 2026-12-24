@@ -352,8 +352,8 @@ float bsEvalContactShadow(
         vec2 suv = mix(uv0, uv1, t);
         if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998) break;
         float rawD = textureLod(opaqueDepth, suv, 0.0).r;
-        if (rawD <= 1e-6) continue;
-        float sampleZ = p32 / max(rawD + p22, 1e-7);
+        if (rawD <= 0.0) continue;
+        float sampleZ = p32 / max(rawD + p22, 1e-9);
         float rayZ = 1.0 / mix(iz0, iz1, t);
         float diff = rayZ - sampleZ;
         if (diff > 0.025 && diff < thickness) {

@@ -3632,6 +3632,70 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_lod_memory_info(st.lod, slot)
         })
     }
+    fn set_far_plane(far_blocks: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_atmo_set_far_plane(mut st.lod.atmo, slot, far_blocks)
+        })
+    }
+    fn atmosphere_info() -> AtmosphereInfo {
+        std.sync.Shared.with_mutex<SimState, AtmosphereInfo>(s, |mut st: SimState| -> AtmosphereInfo {
+            sim_atmo_info(st.lod.atmo)
+        })
+    }
+    fn set_fog_override(ov: FogOverride) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_atmo_set_fog_override(mut st.lod.atmo, slot, ov)
+        })
+    }
+    fn set_cloud_range(chunks: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_atmo_set_cloud_range(mut st.lod.atmo, slot, chunks)
+        })
+    }
+    fn rendered_sections(origin_cx: i32, origin_cz: i32, sx: u32, sz: u32, mut out: [u64]) -> RenderedSectionsMeta {
+        let count: u64 = rendered_sections_query_count(sx, sz, out.len())
+        if count == 0u64 {
+            return std.sync.Shared.with_mutex<SimState, RenderedSectionsMeta>(s, |mut st: SimState| -> RenderedSectionsMeta {
+                let empty: [u64; 0] = []
+                sim_atmo_rendered_sections(mut st.lod.atmo, origin_cx, origin_cz, sx, sz, mut empty)
+            })
+        }
+        if count <= 64u64 {
+            let (tmp, meta): ([u64; 64], RenderedSectionsMeta) = std.sync.Shared.with_mutex<SimState, ([u64; 64], RenderedSectionsMeta)>(
+                s,
+                |mut st: SimState| -> ([u64; 64], RenderedSectionsMeta) {
+                    let buf: [u64; 64] = [0u64; 64]
+                    let m: RenderedSectionsMeta = sim_atmo_rendered_sections(mut st.lod.atmo, origin_cx, origin_cz, sx, sz, mut buf[0u64..count])
+                    (buf, m)
+                },
+            )
+            let n: u64 = meta.written.to_u64()
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+            return meta
+        }
+        let (tmp, meta): (Vec<u64>, RenderedSectionsMeta) = std.sync.Shared.with_mutex<SimState, (Vec<u64>, RenderedSectionsMeta)>(
+            s,
+            |mut st: SimState| -> (Vec<u64>, RenderedSectionsMeta) {
+                let buf: Vec<u64> = Vec.filled<u64>(count, 0u64)
+                let m: RenderedSectionsMeta = sim_atmo_rendered_sections(mut st.lod.atmo, origin_cx, origin_cz, sx, sz, mut buf.view_of_mut())
+                (move buf, m)
+            },
+        )
+        let n: u64 = meta.written.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = tmp[i]
+            i += 1u64
+        }
+        meta
+    }
 
     // --- 7: WorldRead ---
     fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32 {

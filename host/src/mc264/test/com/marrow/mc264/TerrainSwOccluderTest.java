@@ -540,21 +540,32 @@ public final class TerrainSwOccluderTest {
         byte[] vsSpv = Mc264LodRenderer.lodV16VertSpv();
         byte[] fsSpv = Mc264LodRenderer.lodV16FragSpv();
         byte[] fdSpv = Mc264LodRenderer.lodV16DitherFragSpv();
+        byte[] ftSpv = Mc264LodRenderer.lodV16TransFragSpv();
+        byte[] bgvSpv = com.marrow.mc264.bloodstream.BloodstreamSpirv.lodGbufVert();
+        byte[] bgfSpv = com.marrow.mc264.bloodstream.BloodstreamSpirv.lodGbufFrag();
         checkSpirvHeader(vsSpv, "lod_v16.vert");
         checkSpirvHeader(fsSpv, "lod_v16.frag");
         checkSpirvHeader(fdSpv, "lod_v16_dither.frag");
+        checkSpirvHeader(ftSpv, "lod_v16_trans.frag");
+        checkSpirvHeader(bgvSpv, "bs/lod_gbuf.vert");
+        checkSpirvHeader(bgfSpv, "bs/lod_gbuf.frag");
+        check(Mc264LodRenderer.FRAME_UBO_BYTES == 160, "MarrowLodFrame UBO is 160 B");
 
         try {
             var env = com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.TargetEnv.VULKAN_1_0;
             com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.validateSpirv("lod_v16.vert", vsSpv, env);
             com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.validateSpirv("lod_v16.frag", fsSpv, env);
             com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.validateSpirv("lod_v16_dither.frag", fdSpv, env);
+            com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.validateSpirv("lod_v16_trans.frag", ftSpv, env);
+            com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.validateSpirv("lod_gbuf.vert", bgvSpv, env);
+            com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.validateSpirv("lod_gbuf.frag", bgfSpv, env);
             java.nio.file.Path vPath = java.nio.file.Path.of("host/src/mc264/shaders/lod_v16.vert");
             java.nio.file.Path fPath = java.nio.file.Path.of("host/src/mc264/shaders/lod_v16.frag");
             if (java.nio.file.Files.isRegularFile(vPath) && java.nio.file.Files.isRegularFile(fPath)) {
                 String vSrc = java.nio.file.Files.readString(vPath, java.nio.charset.StandardCharsets.UTF_8);
                 String fSrc = java.nio.file.Files.readString(fPath, java.nio.charset.StandardCharsets.UTF_8);
-                String fdSrc = fSrc.replaceFirst("#version 450", "#version 450\n#define LOD_DITHER 1");
+                String fdSrc = fSrc.replaceFirst("#version 450", "#version 450\n#define LOD_DITHER 1\n#define LOD_SEAM 1");
+                String ftSrc = fSrc.replaceFirst("#version 450", "#version 450\n#define LOD_SEAM 1");
                 byte[] cv = com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.compileSingle(
                     "lod_v16.vert", com.mojang.renderpearl.api.pipeline.ShaderType.VERTEX, vSrc, null, env);
                 byte[] cf = com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.compileSingle(
@@ -563,7 +574,10 @@ public final class TerrainSwOccluderTest {
                     "lod_v16_dither.frag", com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT, fdSrc, null, env);
                 checkSpirvHeader(cv, "shaderc lod_v16.vert");
                 checkSpirvHeader(cf, "shaderc lod_v16.frag");
+                byte[] cft = com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.compileSingle(
+                    "lod_v16_trans.frag", com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT, ftSrc, null, env);
                 checkSpirvHeader(cfd, "shaderc lod_v16_dither.frag");
+                checkSpirvHeader(cft, "shaderc lod_v16_trans.frag");
                 System.out.println("[TerrainSwOccluderTest] shaderc validated lod_v16 ("
                     + cv.length + "/" + cf.length + "/" + cfd.length + " B)");
             }
@@ -580,7 +594,14 @@ public final class TerrainSwOccluderTest {
                 java.nio.ByteBuffer.wrap(fsSpv), com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT, "main", "lod_v16.frag");
             var mfd = com.marrow.mc264.metal.SpvcMslTranslator.translate(
                 java.nio.ByteBuffer.wrap(fdSpv), com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT, "main", "lod_v16_dither.frag");
-            check(!mv.source().isEmpty() && !mf.source().isEmpty() && !mfd.source().isEmpty(), "spvc MSL non-empty");
+            var mft = com.marrow.mc264.metal.SpvcMslTranslator.translate(
+                java.nio.ByteBuffer.wrap(ftSpv), com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT, "main", "lod_v16_trans.frag");
+            var mbgv = com.marrow.mc264.metal.SpvcMslTranslator.translate(
+                java.nio.ByteBuffer.wrap(bgvSpv), com.mojang.renderpearl.api.pipeline.ShaderType.VERTEX, "main", "lod_gbuf.vert");
+            var mbgf = com.marrow.mc264.metal.SpvcMslTranslator.translate(
+                java.nio.ByteBuffer.wrap(bgfSpv), com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT, "main", "lod_gbuf.frag");
+            check(!mv.source().isEmpty() && !mf.source().isEmpty() && !mfd.source().isEmpty()
+                && !mft.source().isEmpty() && !mbgv.source().isEmpty() && !mbgf.source().isEmpty(), "spvc MSL non-empty");
             System.out.println("[TerrainSwOccluderTest] spvc MSL 3.0 translated lod_v16");
         } catch (UnsatisfiedLinkError | NoClassDefFoundError | ExceptionInInitializerError skip) {
             System.out.println("[TerrainSwOccluderTest] SKIP spvc native translation: " + skip.getClass().getSimpleName());
@@ -668,11 +689,33 @@ public final class TerrainSwOccluderTest {
             check(lr.clearMod(1) == 1, "clearMod(1) removed 1");
             check(lr.regionCountForTest() == 3, "mod 2's 3 regions remain");
 
+            // OP_SEAM_SUBSCRIBE toggles CPU seam request and resets on world change.
+            n = com.marrow.hostcore.LodBridgeCodec.encodeSeamSubscribe(rec, 0, true);
+            check(lr.applyCommand(rec, n, null, null) == 0 && lr.seamMaskForTest().isCpuRequested(), "seam subscribe on");
+            // AUTO_SEAM_MASK opaque region overlapping seam window routes to dither/seam variant; outside stays early-Z.
+            n = com.marrow.hostcore.LodBridgeCodec.encodeUpsert(
+                rec, 0, 2, lodDesc(20L, 0, 0, 0, com.marrow.hostcore.LodBridgeCodec.FLAG_AUTO_SEAM_MASK,
+                    -8.0, -8.0, -32.0, 0f, 0f), q64, 0, q64.length);
+            check(lr.applyCommand(rec, n, null, null) == 64, "upsert near seam region");
+            n = com.marrow.hostcore.LodBridgeCodec.encodeUpsert(
+                rec, 0, 2, lodDesc(21L, 0, 0, 0, com.marrow.hostcore.LodBridgeCodec.FLAG_AUTO_SEAM_MASK,
+                    -8.0, -8.0, -500.0, 0f, 0f), q64, 0, q64.length);
+            check(lr.applyCommand(rec, n, null, null) == 64, "upsert far seam region");
+            lr.seamMaskForTest().setWindowForTest(1L, 0, 0, 0, -4, 24, 4);
+            lr.cullAndBucket(0, 0.0, 0.0, 0.0, revZ, true);
+            check(lr.bucketCountForTest(Mc264LodRenderer.VAR_OPAQUE_DITHER_CULL, 0, 0) == 1, "near AUTO_SEAM_MASK -> discard bucket");
+            check(lr.bucketCountForTest(Mc264LodRenderer.VAR_OPAQUE_CULL, 0, 0) == 1, "far AUTO_SEAM_MASK -> early-Z bucket");
+            n = com.marrow.hostcore.LodBridgeCodec.encodeSeamSubscribe(rec, 0, false);
+            check(lr.applyCommand(rec, n, null, null) == 0 && !lr.seamMaskForTest().isCpuRequested(), "seam subscribe off");
+            n = com.marrow.hostcore.LodBridgeCodec.encodeSeamSubscribe(rec, 0, true);
+            lr.applyCommand(rec, n, null, null);
+
             // World change bumps epoch and clears all regions; deferred frees drain cleanly.
             int ep0 = lr.worldEpochForTest();
             lr.onWorldChanged(null);
             check(lr.worldEpochForTest() == ep0 + 1, "worldEpoch incremented");
             check(lr.regionCountForTest() == 0 && lr.lodUsedBytesForTest() == 0L, "world change cleared all");
+            check(!lr.seamMaskForTest().isCpuRequested() && !lr.seamMaskForTest().isActive(), "world change reset seam mask");
             lr.advanceFrameSlot();
             lr.advanceFrameSlot();
             lr.advanceFrameSlot();
@@ -681,11 +724,133 @@ public final class TerrainSwOccluderTest {
         }
     }
 
+    private static void testIssue360AtmosphereAndSeamMask() {
+        // 1. Far-plane override: bit-identical when 0, max with vanilla, respects cloudRange & BSZP skip.
+        Mc264Atmosphere atmo = new Mc264Atmosphere();
+        float vanilla = 768.0f;
+        check(Float.floatToRawIntBits(atmo.applyDepthFar(vanilla, false)) == Float.floatToRawIntBits(vanilla),
+            "i360: 0.0 far plane leaves vanilla bit-identical");
+
+        java.nio.ByteBuffer pkt = java.nio.ByteBuffer.allocate(64).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        pkt.putInt(0, com.marrow.hostcore.LodBridgeCodec.MRHI_RES_FAR_PLANE);
+        pkt.putInt(4, 0);
+        pkt.putFloat(8, Float.NaN);
+        pkt.position(0).limit(16);
+        check(!atmo.applyResourcePacket(pkt), "i360: NaN far rejected");
+        pkt.putFloat(8, -5.0f);
+        check(!atmo.applyResourcePacket(pkt), "i360: negative far rejected");
+        pkt.putFloat(8, 32768.5f);
+        check(!atmo.applyResourcePacket(pkt), "i360: >32768 far rejected");
+        pkt.putFloat(8, 16384.0f);
+        check(atmo.applyResourcePacket(pkt), "i360: 16384 far accepted");
+        check(atmo.applyDepthFar(vanilla, false) == 16384.0f, "i360: active depthFar 16384");
+        check(atmo.applyDepthFar(vanilla, true) == vanilla, "i360: BSZP keeps vanilla depthFar");
+        pkt.putFloat(8, 512.0f);
+        check(atmo.applyResourcePacket(pkt), "i360: 512 far accepted");
+        check(atmo.applyDepthFar(vanilla, false) == vanilla, "i360: smaller override keeps vanilla max");
+
+        // Cloud range packet clamps to 128 and extends depthFar to 128*16 = 2048.
+        pkt.putInt(0, com.marrow.hostcore.LodBridgeCodec.MRHI_RES_CLOUD_RANGE);
+        pkt.putInt(4, 0);
+        pkt.putInt(8, 500);
+        pkt.position(0).limit(16);
+        check(atmo.applyResourcePacket(pkt), "i360: cloud range accepted");
+        check(atmo.activeCloudRange() == 128, "i360: cloud range clamped to 128");
+        check(atmo.applyDepthFar(vanilla, false) == 2048.0f, "i360: cloud range raises depthFar to 2048");
+
+        // 2. FogOverride fluid + blindness/darkness preservation and per-field INCLUDE_FLUID.
+        var ovClearOnly = new com.marrow.hostcore.LodBridgeCodec.FogOverrideSpec(
+            com.marrow.hostcore.LodBridgeCodec.FOG_FLAG_RD_RANGE
+                | com.marrow.hostcore.LodBridgeCodec.FOG_FLAG_COLOR,
+            0,
+            1000f, 4000f, 0f, 0f, 0f, 0f,
+            1.0f, 0.0f, 0.0f, 1.0f, 0.5f
+        );
+        net.minecraft.client.renderer.fog.FogData fd = new net.minecraft.client.renderer.fog.FogData();
+        fd.renderDistanceStart = 172f;
+        fd.renderDistanceEnd = 192f;
+        fd.environmentalStart = 0f;
+        fd.environmentalEnd = 12f;
+        fd.color = new org.joml.Vector4f(0.0f, 0.5f, 1.0f, 1.0f);
+
+        // Water, lava, powder snow, blindness, and BSZP must NOT be modified without INCLUDE_FLUID.
+        check(!Mc264Atmosphere.applyFogOverride(fd, ovClearOnly, net.minecraft.world.level.material.FogType.WATER, false, false),
+            "i360: water fog preserved");
+        check(!Mc264Atmosphere.applyFogOverride(fd, ovClearOnly, net.minecraft.world.level.material.FogType.LAVA, false, false),
+            "i360: lava fog preserved");
+        check(!Mc264Atmosphere.applyFogOverride(fd, ovClearOnly, net.minecraft.world.level.material.FogType.POWDER_SNOW, false, false),
+            "i360: powder snow fog preserved");
+        check(!Mc264Atmosphere.applyFogOverride(fd, ovClearOnly, net.minecraft.world.level.material.FogType.NONE, true, false),
+            "i360: blindness/darkness fog preserved");
+        check(!Mc264Atmosphere.applyFogOverride(fd, ovClearOnly, net.minecraft.world.level.material.FogType.NONE, false, true),
+            "i360: BSZP fog preserved");
+        check(fd.renderDistanceEnd == 192f && fd.color.x == 0.0f, "i360: untouched FogData");
+
+        // Mixed per-field fluidMask: only COLOR has INCLUDE_FLUID -> underwater blends color, keeps RD fog.
+        var ovMixed = new com.marrow.hostcore.LodBridgeCodec.FogOverrideSpec(
+            com.marrow.hostcore.LodBridgeCodec.FOG_FLAG_RD_RANGE
+                | com.marrow.hostcore.LodBridgeCodec.FOG_FLAG_COLOR
+                | com.marrow.hostcore.LodBridgeCodec.FOG_FLAG_INCLUDE_FLUID,
+            com.marrow.hostcore.LodBridgeCodec.FOG_FLAG_COLOR,
+            1000f, 4000f, 0f, 0f, 0f, 0f,
+            1.0f, 0.0f, 0.0f, 1.0f, 0.5f
+        );
+        check(Mc264Atmosphere.applyFogOverride(fd, ovMixed, net.minecraft.world.level.material.FogType.WATER, false, false),
+            "i360: mixed fluid COLOR applies underwater");
+        check(fd.renderDistanceEnd == 192f, "i360: mixed fluid keeps RD fog underwater");
+        check(Math.abs(fd.color.x - 0.5f) < 1e-5f && Math.abs(fd.color.y - 0.25f) < 1e-5f,
+            "i360: mixed fluid blended color");
+
+        // Clear air applies both RD_RANGE and COLOR.
+        check(Mc264Atmosphere.applyFogOverride(fd, ovClearOnly, net.minecraft.world.level.material.FogType.NONE, false, false),
+            "i360: clear air applies override");
+        check(fd.renderDistanceStart == 1000f && fd.renderDistanceEnd == 4000f, "i360: clear air RD updated");
+
+        // Reset clears all overrides.
+        atmo.reset(null);
+        check(!atmo.hasAnyOverrideOrAppliedCloud() && atmo.activeFarPlane() == 0.0f && atmo.activeCloudRange() == 0,
+            "i360: reset clears atmosphere overrides");
+
+        // 3. Mc264SeamMask window overlap + bs_common.glsl reversed-Z guard.
+        try (Mc264SeamMask sm = new Mc264SeamMask()) {
+            check(!sm.isActive() && !sm.isCpuRequested() && sm.gpuBytes() == 0L, "i360: seam mask idle by default");
+            sm.setWindowForTest(1L, 0, 10, -10, -4, 24, 2);
+            check(sm.isActive() && sm.originCx() == 10 - 64 && sm.originCz() == -10 - 64, "i360: seam origin");
+            check(sm.overlapsWorldXz(100, -150, 130, -140), "i360: seam overlap inside");
+            check(!sm.overlapsWorldXz(0, -150, 127.9, -140), "i360: seam overlap outside X");
+            check(!sm.overlapsWorldXz(150, 0, 160, 16), "i360: seam overlap outside Z");
+            sm.setCpuRequested(true);
+            sm.onWorldChanged(null);
+            check(!sm.isActive() && !sm.isCpuRequested(), "i360: seam mask reset on world change");
+        }
+
+        try {
+            java.nio.file.Path bsc = java.nio.file.Path.of("host/src/mc264/shaders/bs/bs_common.glsl");
+            java.nio.file.Path gi = java.nio.file.Path.of("host/src/mc264/shaders/bs/gi.frag");
+            if (java.nio.file.Files.isRegularFile(bsc) && java.nio.file.Files.isRegularFile(gi)) {
+                String bscSrc = java.nio.file.Files.readString(bsc, java.nio.charset.StandardCharsets.UTF_8);
+                String giSrc = java.nio.file.Files.readString(gi, java.nio.charset.StandardCharsets.UTF_8);
+                check(bscSrc.contains("rawDepth <= 0.0 || denom <= 1e-9"), "i360: bs_common.glsl linearizeDepth guard");
+                check(bscSrc.contains("BS_HALF_DEPTH_MAX        = 45000.0"), "i360: bs_common.glsl BS_HALF_DEPTH_MAX");
+                check(giSrc.contains("BS_HALF_DEPTH_MAX"), "i360: gi.frag clamps non-sky giDepth below sky sentinel");
+            }
+        } catch (java.io.IOException ex) {
+            throw new AssertionError("FAIL: reading bs shaders", ex);
+        }
+
+        check(Mc264Atmosphere.mapFogType(net.minecraft.world.level.material.FogType.NONE) == 0, "i360: NONE=0");
+        check(Mc264Atmosphere.mapFogType(net.minecraft.world.level.material.FogType.WATER) == 1, "i360: WATER=1");
+        check(Mc264Atmosphere.mapFogType(net.minecraft.world.level.material.FogType.LAVA) == 2, "i360: LAVA=2");
+        check(Mc264Atmosphere.mapFogType(net.minecraft.world.level.material.FogType.POWDER_SNOW) == 3, "i360: POWDER_SNOW=3");
+        check(Mc264Atmosphere.mapFogType(net.minecraft.world.level.material.FogType.ATMOSPHERIC) == 4, "i360: ATMOSPHERIC=4");
+        System.out.println("[TerrainSwOccluderTest] issue 360 atmosphere, fog, seam mask & shader guards PASS");
+    }
     public static void main(String[] args) {
         testInvalidMatricesAndEdgeCases();
         testRandomBoxFuzz();
         testTerraceGridFuzz();
         testLodRendererMathAndShaders();
+        testIssue360AtmosphereAndSeamMask();
         for (String a : args) {
             if ("--bench".equals(a)) {
                 runMicrobench();

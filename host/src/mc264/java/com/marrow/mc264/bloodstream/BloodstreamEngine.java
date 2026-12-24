@@ -223,6 +223,16 @@ public final class BloodstreamEngine implements AutoCloseable {
         return !unsupportedDepthFormat && ((active && !pipelines.isCompileFailed()) || (zipWanted && zipReady));
     }
 
+    /** Returns {@code true} when native Bloodstream v2 (not an external {@code BSZP} pack) is active. */
+    public boolean isNativeActive() {
+        return !unsupportedDepthFormat && active && !pipelines.isCompileFailed() && !zipWanted;
+    }
+
+    /** Returns {@code true} when an external {@code BSZP} {@code .zip} shaderpack is active and ready. */
+    public boolean isZipActive() {
+        return !unsupportedDepthFormat && zipWanted && zipReady;
+    }
+
     /** Returns {@code true} when vanilla OIT should be bypassed (Bloodstream active). */
     public boolean shouldSkipVanillaOit() {
         return isActive();
@@ -568,7 +578,8 @@ public final class BloodstreamEngine implements AutoCloseable {
         FeatureRenderDispatcher.PreparedFrame preparedFrame,
         ChunkSectionsToRender vanillaSections,
         GpuBufferSlice fogBuffer,
-        boolean hasWaterMask
+        boolean hasWaterMask,
+        com.marrow.mc264.Mc264LodRenderer lodRenderer
     ) {
         if (runtime != null) {
             this.lastRuntime = runtime;
@@ -696,7 +707,7 @@ public final class BloodstreamEngine implements AutoCloseable {
             executeFrame(
                 mc, runtime, worldBridge, device, levelRenderer, levelRenderState,
                 targetBundle, mainColorView, mainDepthView, mainColorFmt, w, h,
-                preparedFrame, fogBuffer, hasWaterMask, atlasHandle, blockAtlasView);
+                preparedFrame, fogBuffer, hasWaterMask, atlasHandle, blockAtlasView, lodRenderer);
             return true;
         } catch (RuntimeException ex) {
             if (!loggedRuntimeError) {
@@ -734,7 +745,8 @@ public final class BloodstreamEngine implements AutoCloseable {
         GpuBufferSlice fogBuffer,
         boolean hasWaterMask,
         TextureHandle atlasHandle,
-        GpuTextureView blockAtlasView
+        GpuTextureView blockAtlasView,
+        com.marrow.mc264.Mc264LodRenderer lodRenderer
     ) {
         final long cpuStartNs = DEBUG_CPU ? System.nanoTime() : 0L;
         final CommandEncoder encoder = device.createCommandEncoder();
@@ -1032,7 +1044,11 @@ public final class BloodstreamEngine implements AutoCloseable {
             putVec4(bb, 1008, rain, thunder, wetnessSmooth, flash);
             putVec4(bb, 1024, eyeBlockLight, eyeSkyLight, eyeSkySmooth, shadowFade);
             putVec4(bb, 1040, nightVision, blindness, darkness, fluidInCam);
-            putVec4(bb, 1056, dimension, biomeTemp, isSnowy, renderDistBlocks);
+            float fogRenderDistBlocks = (cam.fogData != null
+                && Float.isFinite(cam.fogData.renderDistanceEnd)
+                && cam.fogData.renderDistanceEnd > 0.0f)
+                ? cam.fogData.renderDistanceEnd : renderDistBlocks;
+            putVec4(bb, 1056, dimension, biomeTemp, isSnowy, fogRenderDistBlocks);
             putVec4(bb, 1072, moonPhaseIdx, dayTime01, lrs.cloudHeight, waterVision);
             putVec4(bb, 1088, skyR, skyG, skyB, starBrightness);
             putVec4(bb, 1104, fogR, fogG, fogB, shadowPass.hasColorShadow ? 1.0f : 0.0f);
@@ -1131,6 +1147,9 @@ public final class BloodstreamEngine implements AutoCloseable {
                 pass.setUniform("Sampler0", noise.whiteRgba8(), targets.nearestClamp);
                 pass.setUniform("Sampler1", noise.whiteRgba8(), targets.nearestClamp);
                 preparedFrame.executeSolid(pass);
+            }
+            if (lodRenderer != null) {
+                lodRenderer.renderBloodstreamGbuffer(pass, frameUbo);
             }
         }
         profiler.mark(encoder, BloodstreamProfiler.TS_AFTER_GBUF);
@@ -1244,6 +1263,9 @@ public final class BloodstreamEngine implements AutoCloseable {
 
         // Pass 6: Forward HDR Translucent -> hdrScene + mainDepth.
         try (RenderPass pass = encoder.createRenderPass(targets.hdrTranslucentDesc(mainDepthView))) {
+            if (lodRenderer != null) {
+                lodRenderer.renderBloodstreamTranslucent(mc, pass);
+            }
             if (hasTransTerrain) {
                 pass.setPipeline(fluidInCam == 1 ? pipelines.waterNoCull : pipelines.water);
                 pass.setUniform("u0", frameUbo);
