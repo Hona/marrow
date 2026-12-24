@@ -1083,7 +1083,7 @@ priv fn rtw_warn_entity_mirror_unwired(mut b: HostBridge) needs { sys.SysC } {
         return
     }
     b.warned_entity_mirror_unwired = true
-    let msg: str = "WORLD_ENTITY_MIRROR_UNWIRED: live entity mirror is empty; entity mirroring is not wired on 26.1.2 (targets 26.4.1), so entity_query_box returns empty and non-player apply_damage returns cancelled"
+    let msg: str = "WORLD_ENTITY_MIRROR_UNWIRED: live entity mirror is empty and no entity mirror ring is bound by the host, so entity_query_box returns empty and non-player apply_damage returns cancelled"
     let slot_i16: i16 = if b.active_mod_slot != NO_ACTIVE_MOD_SLOT && b.active_mod_slot < 32768u32 {
         b.active_mod_slot.to_i32().to_i16()
     } else {
@@ -2418,6 +2418,9 @@ priv fn rtw_open_screen(
 
 priv fn rtw_save_blob(mut b: HostBridge, key: u64, data: [u8]) -> bool {
     if rt_bridge_uses_live_world(b) {
+        if b.has_game_dir && b.save_blobs.bound_world_dir.len() == 0u64 {
+            return false
+        }
         let .Some((slot, mod_id)) = rt_resolve_active_save_slot(b) else {
             return false
         }
@@ -2846,6 +2849,11 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx26)
         let b_sl26: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx26)
         if rt_bridge_uses_live_world(b_sl26[0u64]) {
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b_sl26[0u64])
+            let eid: u64 = rt_resolve_player_entity_id(b_sl26[0u64], player_id)
+            if world_mirror.get_player(b_sl26[0u64].world_mirror.players, eid) is .Some(p) {
+                return (p.xp_level, p.xp_progress, p.xp_total)
+            }
             return (0i32, 0.0f32, 0i32)
         }
         let .Some(idx) = rt_find_player_idx(b_sl26[0u64].sim, player_id) else {
@@ -3907,8 +3915,8 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_bx51: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx51)
         let b_sl51: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx51)
-        if rt_bridge_uses_live_world(b_sl51[0u64]) && b_sl51[0u64].local_player_entity_id == 0u64 && b_sl51[0u64].frame_addr != 0u64 {
-            b_sl51[0u64].local_player_entity_id = raw_read_u64(b_sl51[0u64].frame_addr + wire.HF_LOCAL_PLAYER_ENTITY)
+        if rt_bridge_uses_live_world(b_sl51[0u64]) {
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b_sl51[0u64])
         }
         rtw_player_slot_get(b_sl51[0u64], player_id, slot)
     }

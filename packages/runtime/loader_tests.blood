@@ -7131,7 +7131,7 @@ test "world_read_player_selected_slot_dispatch_live_sim_and_zero_alloc" {
                 assert marrow.WorldRead.player_selected_slot(remote_eid) == 8u32
                 assert marrow.WorldRead.player_selected_slot(9u64) == 0u32
                 assert marrow.WorldRead.player_selected_slot(0x0009_0000_0000_0007u64) == 0u32
-                assert marrow.WorldRead.player_selected_slot(0u64) == 0u32
+                assert marrow.WorldRead.player_selected_slot(0u64) == 6u32
             }
         }
         let req_live: [u8; 8] = [0u8; 8]
@@ -7142,6 +7142,14 @@ test "world_read_player_selected_slot_dispatch_live_sim_and_zero_alloc" {
         // Direct RuntimeWorldRead.player_selected_slot matches vtable dispatch (used by fused packs).
         provide { RuntimeWorldRead(bh) } {
             assert marrow.WorldRead.player_selected_slot(live_eid) == 6u32
+            assert marrow.WorldRead.player_selected_slot(0u64) == 6u32
+        }
+
+        // With no local player (for example a dedicated server), LOCAL_PLAYER_ID (0) returns 0.
+        let b_noloc: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_noloc.local_player_entity_id = 0u64
+        rt_slot_put<HostBridge>(bh, move b_noloc)
+        provide { RuntimeWorldRead(bh) } {
             assert marrow.WorldRead.player_selected_slot(0u64) == 0u32
         }
 

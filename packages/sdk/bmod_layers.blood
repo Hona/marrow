@@ -2655,7 +2655,7 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         decode_port_view(out[0u64..n]) ?? port_view_empty()
     }
     fn player_selected_slot(player_id: u64) -> u32 {
-        if player_id == 0u64 || !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
             return 0u32
         }
         let req: [u8; 8] = [0u8; 8]

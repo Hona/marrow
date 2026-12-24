@@ -8829,12 +8829,33 @@ priv fn apply_config_inner(
         || key == "bloodstream.pack"
         || key == "pack"
     let is_svc_caps_key: bool = key == CFG_HOST_SVC_CAPS_MASK
+    let is_game_dir_key: bool = key == "game_dir"
+    let is_world_dir_key: bool = key == "world_dir"
+    let cleared_world_dir: bool = is_world_dir_key && val.len() == 0u64
     let bh: u64 = bridge_handle()
     let b_bx87: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl87: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx87)
     let _ov: bool = b_sl87[0u64].mod_cfg.host_overrides.insert(key.clone())
     if is_svc_caps_key {
         b_sl87[0u64].sim.host_caps_mask = core.host_svc_caps_mask
+    }
+    if is_game_dir_key {
+        b_sl87[0u64].has_game_dir = core.game_dir.len() > 0u64
+    }
+    if is_world_dir_key {
+        if core.world_borrowed_to_bridge && b_sl87[0u64].world_borrowed {
+            wsave_sync_borrowed_bridge(mut core, mut b_sl87[0u64])
+            if cleared_world_dir {
+                world_mirror.clear_entities_all(mut b_sl87[0u64].world_mirror.entities)
+                world_mirror.clear_players_all(mut b_sl87[0u64].world_mirror.players)
+            }
+        } else if !core.world_borrowed_to_bridge && !b_sl87[0u64].world_borrowed {
+            let _aligned: bool = wsave_sync_store_to_core_dir(mut core.save_blobs, mut core.dirty_saves, core.world_dir)
+            if cleared_world_dir {
+                world_mirror.clear_entities_all(mut core.world_mirror.entities)
+                world_mirror.clear_players_all(mut core.world_mirror.players)
+            }
+        }
     }
     b_sl87[0u64].config.insert(key, val)
     if is_bs_cfg_key {

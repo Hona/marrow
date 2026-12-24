@@ -935,8 +935,9 @@ pub shareable service WorldRead {
     /// matching `domain` (`PORT_DOMAIN_*`). Checks `opposite_face(face)` first, then `prim.FACE_NONE`,
     /// returning `port_view_empty()` when absent, out of range, or denied.
     fn port_query_neighbor(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64) -> PortView
-    /// Returns the clamped selected hotbar slot index (`0..=8`) for `player_id`,
-    /// or `0` when the player is absent, invalid, denied, or unimplemented.
+    /// Returns the clamped selected hotbar slot index (`0..=8`) for `player_id`
+    /// (pass `LOCAL_PLAYER_ID` (`0`) for the local player in live client or integrated-server
+    /// sessions), or `0` when the player is absent, invalid, denied, or unimplemented.
     fn player_selected_slot(_player_id: u64) -> u32
     /// Returns `(pos, yaw, pitch)` for `player_id`, or `.None` when absent.
     fn player_pose(_player_id: u32) -> Option<(Vec3d, f32, f32)>
@@ -1194,8 +1195,10 @@ pub shareable service Save {
     /// Stores an opaque mod save blob under `key` and marks the active mod dirty; returns `true` if accepted.
     ///
     /// Dirty blobs flush atomically via `.msav.tmp` -> `.msav.bak` -> `.msav` within about 2 seconds
-    /// (coalesced from the first dirty mark) during gameplay, and immediately on `HOOK_WORLD_SAVE`
-    /// and clean shutdown.
+    /// (coalesced from the first dirty mark) during gameplay, and immediately on `HOOK_WORLD_SAVE`,
+    /// disconnect, and clean shutdown. On a remote server, blobs are scoped to an isolated per-server
+    /// folder under `<game_dir>/.marrow/servers/`. Returns `false` in a live host session when no
+    /// world or remote server directory is active.
     fn save_blob(key: u64, data: [u8]) -> bool
     /// Reads the persisted mod save blob for `key` into `out`, returning total byte length on success,
     /// `-1` when confirmed absent by the host, or `<= -2` on read, transport, truncation, or capability error.

@@ -3065,7 +3065,7 @@ priv fn bmod_zero_alloc_player_selected_slot_probe() -> bool {
     provide { marrow.VtableInvoker = ZeroAllocSelectedSlotInvoker(7u32) } {
         provide { marrow.WorldRead = BmodWorldReadLayer(granted) } {
             if WorldRead.player_selected_slot(0x0001_0000_0000_0007u64) != 7u32 { ok = false }
-            if WorldRead.player_selected_slot(0u64) != 0u32 { ok = false }
+            if WorldRead.player_selected_slot(0u64) != 7u32 { ok = false }
         }
         provide { marrow.WorldRead = BmodWorldReadLayer(denied) } {
             if WorldRead.player_selected_slot(7u64) != 0u32 { ok = false }
@@ -3133,14 +3133,23 @@ test "world_read_player_selected_slot_wire_bmod_clamp_and_zero_alloc" {
         }
     }
 
-    // player_id == 0 and missing SVC_BIT_WORLD_READ return 0 without calling the trampoline.
+    // player_id == 0 (LOCAL_PLAYER_ID) forwards through the trampoline so the host resolves the local player.
+    let exp_zero: [u8; 8] = [0u8; 8]
+    probe_reset(ps, rep_slot, true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(ps) } {
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx) } {
+            assert WorldRead.player_selected_slot(0u64) == 5u32
+        }
+    }
+    assert probe_call_count(ps) == 1u64
+    assert probe_req_matches(ps, 0u64, exp_zero)
+
+    // Missing SVC_BIT_WORLD_READ returns 0 without calling the trampoline.
     probe_reset(ps, rep_slot, true, false)
     let denied: VtableCallCtx = mock_ctx(abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_WORLD_READ))
     provide { marrow.VtableInvoker = ProbeInvoker(ps) } {
-        provide { marrow.WorldRead = BmodWorldReadLayer(ctx) } {
-            assert WorldRead.player_selected_slot(0u64) == 0u32
-        }
         provide { marrow.WorldRead = BmodWorldReadLayer(denied) } {
+            assert WorldRead.player_selected_slot(0u64) == 0u32
             assert WorldRead.player_selected_slot(pid) == 0u32
         }
     }

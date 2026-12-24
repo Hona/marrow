@@ -624,6 +624,11 @@ public final class HostCoreRuntime {
     private long entityMirrorPublishedAddr;
     private long entityMirrorPublishedLen;
     private boolean entityMirrorFullWarned;
+    private final Object playerInvLock = new Object();
+    private volatile OffHeapRegion playerInvRegion;
+    private int playerInvGen;
+    private boolean hasLastPlayerInv;
+    private final byte[] lastPlayerInvSnapshot = new byte[PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES];
     private final SidebandRing menuMirror =
         new SidebandRing(CFG_MENU_MIRROR_RING, "MENU_MIRROR", MENU_MIRROR_RING_CAPACITY);
     private final SidebandRing menuAction =
@@ -1407,6 +1412,30 @@ public final class HostCoreRuntime {
                         migrateRingRecords(curEntity, freshEntity);
                         this.entityMirrorRing = freshEntity;
                         this.entityMirrorPublishPending = true;
+                        reboundAny = true;
+                    } else {
+                        allNonZero = false;
+                    }
+                }
+            }
+            synchronized (playerInvLock) {
+                OffHeapRegion curInv = this.playerInvRegion;
+                if (curInv != null && curInv.address() == 0L) {
+                    OffHeapRegion freshInv = backend.allocAligned(
+                        PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES, HostAbi.ALIGNMENT);
+                    if (freshInv != null
+                        && freshInv.byteSize() >= PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES
+                        && freshInv.address() != 0L) {
+                        if (hasLastPlayerInv) {
+                            freshInv.putBytes(0L, lastPlayerInvSnapshot, 0, PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES);
+                        } else {
+                            freshInv.fillZero(0L, PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES);
+                        }
+                        this.playerInvRegion = freshInv;
+                        if (hasLastPlayerInv && hostFrame != null) {
+                            hostFrame.storeLongRelease(HostAbi.HF_PLAYER_INV_ADDR, freshInv.address());
+                            hostFrame.putInt(HostAbi.HF_PLAYER_INV_GEN, playerInvGen);
+                        }
                         reboundAny = true;
                     } else {
                         allNonZero = false;
@@ -3647,23 +3676,53 @@ public final class HostCoreRuntime {
     }
 
     /**
-     * Clears world-scoped component intern entries and queued local broadcast packets on full
-     * server stop (not per-dimension {@link #onWorldUnload(int)}).
+     * Flushes and clears {@code world_dir}, world-scoped component intern entries, mirrored local
+     * player inventory, and queued local broadcast packets on full server stop (not per-dimension
+     * {@link #onWorldUnload()}).
      */
     public void onServerStop() {
-        stopServerInternal(true);
+        stopServerInternal(true, null);
     }
 
     /**
-     * Clears world-scoped component intern entries and queued local broadcast packets when the
-     * client disconnects from a world or remote server.
+     * Flushes {@code targetWorldDir} (or the currently active {@code world_dir} when {@code null})
+     * once, then clears {@code world_dir} and all world-scoped host state on full server stop.
+     */
+    public void onServerStop(Path targetWorldDir) {
+        stopServerInternal(true, targetWorldDir);
+    }
+
+    /**
+     * Flushes and clears {@code world_dir}, world-scoped component intern entries, mirrored local
+     * player inventory, and queued local broadcast packets when the client disconnects from a world
+     * or remote server.
      */
     public void onDisconnect() {
         this.pendingOldLightingChunkRebuild.set(false);
-        stopServerInternal(false);
+        stopServerInternal(false, null);
     }
 
-    private void stopServerInternal(boolean preservePendingWorldLoadChunks) {
+    private void flushAndClearWorldDir(Path targetWorldDir) {
+        Path prev = this.worldDir;
+        Path flushDir = targetWorldDir != null ? targetWorldDir.toAbsolutePath() : prev;
+        if (flushDir != null && initialized && backend.isBound() && !shutdownDone) {
+            try {
+                onWorldSave(flushDir);
+            } catch (Throwable t) {
+                rethrowIfVmError(t);
+                diagRing.warn("WORLD_SAVE_ON_CLEAR_FAIL",
+                    "Failed flushing world save before clearing world_dir: " + t);
+            }
+        }
+        boolean hadDir = this.worldDir != null || prev != null || flushDir != null;
+        this.worldDir = null;
+        if (hadDir && backend.isBound() && !shutdownDone) {
+            sendConfig(0L, "world_dir", "");
+        }
+    }
+
+    private void stopServerInternal(boolean preservePendingWorldLoadChunks, Path targetWorldDir) {
+        flushAndClearWorldDir(targetWorldDir);
         lastBlockBreakSuppressVanillaDrops.set(false);
         resetPlayerDestroyScopesOnTick();
         synchronized (packetArenaLock) {
@@ -3702,6 +3761,7 @@ public final class HostCoreRuntime {
         clearComponentDeltaRing();
         clearPortMirrorRing();
         clearEntityMirrorRing();
+        clearPlayerInventory();
         menuMirror.clear();
         menuAction.clear();
         redstoneMirror.clear();
@@ -3763,6 +3823,7 @@ public final class HostCoreRuntime {
         clearComponentDeltaRingOnShutdown();
         clearPortMirrorRingOnShutdown();
         clearEntityMirrorRingOnShutdown();
+        clearPlayerInventoryOnShutdown();
         menuMirror.clearOnShutdown();
         menuAction.clearOnShutdown();
         redstoneMirror.clearOnShutdown();
@@ -6153,6 +6214,235 @@ public final class HostCoreRuntime {
     public long entityMirrorRingAddress() {
         DualSpscRing ring = this.entityMirrorRing;
         return ring != null ? ring.address() : 0L;
+    }
+
+    /**
+     * Publishes a 42-slot ({@value PlayerInvSync#PLAYER_INV_SNAPSHOT_BYTES}-byte) local player
+     * inventory snapshot into the off-heap buffer referenced by {@link HostAbi#HF_PLAYER_INV_ADDR}
+     * and bumps {@link HostAbi#HF_PLAYER_INV_GEN} when any byte changed.
+     *
+     * @return {@code true} when a new snapshot was written and the generation was bumped
+     */
+    public boolean publishPlayerInventory(byte[] buf, int off) {
+        int len = PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES;
+        if (shutdownDone || buf == null || off < 0 || off > buf.length - len) {
+            return false;
+        }
+        synchronized (playerInvLock) {
+            if (shutdownDone) {
+                return false;
+            }
+            if (hasLastPlayerInv
+                && Arrays.equals(lastPlayerInvSnapshot, 0, len, buf, off, off + len)) {
+                return false;
+            }
+            OffHeapRegion region = this.playerInvRegion;
+            if (region == null) {
+                region = backend.allocAligned(len, HostAbi.ALIGNMENT);
+                if (region == null || region.byteSize() < len) {
+                    diagRing.warn("PLAYER_INV_ALLOC_FAIL", "Failed allocating player inventory mirror bytes=" + len);
+                    return false;
+                }
+                this.playerInvRegion = region;
+            }
+            System.arraycopy(buf, off, lastPlayerInvSnapshot, 0, len);
+            hasLastPlayerInv = true;
+            region.putBytes(0L, buf, off, len);
+            int nextGen = PlayerInvSync.nextInvGen(this.playerInvGen);
+            this.playerInvGen = nextGen;
+            OffHeapRegion frame = this.hostFrame;
+            if (frame != null) {
+                long addr = region.address();
+                frame.storeLongRelease(HostAbi.HF_PLAYER_INV_ADDR, addr);
+                if (addr != 0L) {
+                    frame.putInt(HostAbi.HF_PLAYER_INV_GEN, nextGen);
+                }
+            }
+            return true;
+        }
+    }
+
+    /** Returns the off-heap local player inventory mirror region, or {@code null} if unallocated. */
+    public OffHeapRegion playerInvRegion() {
+        return this.playerInvRegion;
+    }
+
+    /** Returns the most recently published local player inventory generation (0 before first publish). */
+    public int playerInvGen() {
+        synchronized (playerInvLock) {
+            return this.playerInvGen;
+        }
+    }
+
+    /**
+     * Unpublishes the local player inventory mirror from {@code HostFrame} and clears the cached
+     * deduplication snapshot so the next world or server never sees stale items. Keeps the
+     * monotonic generation counter so the next publish is always distinct from the previous one.
+     */
+    public void clearPlayerInventory() {
+        synchronized (playerInvLock) {
+            hasLastPlayerInv = false;
+            Arrays.fill(lastPlayerInvSnapshot, (byte) 0);
+            OffHeapRegion frame = this.hostFrame;
+            if (frame != null) {
+                frame.storeLongRelease(HostAbi.HF_PLAYER_INV_ADDR, 0L);
+                frame.putInt(HostAbi.HF_PLAYER_INV_GEN, 0);
+            }
+            OffHeapRegion region = this.playerInvRegion;
+            if (region != null) {
+                region.fillZero(0L, PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES);
+            }
+        }
+    }
+
+    private void clearPlayerInventoryOnShutdown() {
+        synchronized (playerInvLock) {
+            clearPlayerInventory();
+            this.playerInvRegion = null;
+            this.playerInvGen = 0;
+        }
+    }
+
+    private static final int DEFAULT_MC_PORT = 25565;
+    private static final int REMOTE_SERVER_LABEL_MAX = 48;
+
+    /**
+     * Computes a deterministic, filesystem-safe, path-traversal-proof directory name for a remote
+     * server under {@code <game_dir>/.marrow/servers/}.
+     *
+     * <p>Normalizes {@code rawAddress} (trim, lowercase, trailing DNS dot removed, default port
+     * {@code 25565} appended, IPv6 bracketed), prefixes {@code realm:} or {@code lan:} when
+     * applicable, strips every character outside {@code [a-z0-9-]} (so {@code ..}, {@code /},
+     * {@code \}, and {@code :} can never appear), and appends a 16-hex-digit {@link Xxh64} digest
+     * of the canonical key.
+     */
+    public static String remoteServerDirKey(
+        String rawAddress,
+        String fallbackName,
+        boolean isLan,
+        boolean isRealm
+    ) {
+        String addr = rawAddress != null ? rawAddress.trim() : "";
+        String body;
+        if (!addr.isEmpty()) {
+            body = normalizeRemoteServerAddress(addr);
+        } else {
+            String name = fallbackName != null ? fallbackName.trim().toLowerCase(Locale.ROOT) : "";
+            body = name.isEmpty() ? "unknown" : name;
+        }
+        String canonical;
+        if (isRealm) {
+            canonical = "realm:" + body;
+        } else if (isLan) {
+            canonical = "lan:" + body;
+        } else if (addr.isEmpty()) {
+            canonical = "remote:" + body;
+        } else {
+            canonical = body;
+        }
+        long hash = Xxh64.hash(canonical);
+        StringBuilder label = new StringBuilder(REMOTE_SERVER_LABEL_MAX);
+        boolean prevUnderscore = true;
+        for (int i = 0; i < canonical.length() && label.length() < REMOTE_SERVER_LABEL_MAX; i++) {
+            char c = canonical.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                label.append(c);
+                prevUnderscore = false;
+            } else if (c == '-' && label.length() > 0 && !prevUnderscore) {
+                label.append('-');
+                prevUnderscore = false;
+            } else if (!prevUnderscore) {
+                label.append('_');
+                prevUnderscore = true;
+            }
+        }
+        while (label.length() > 0) {
+            char last = label.charAt(label.length() - 1);
+            if (last == '_' || last == '-') {
+                label.setLength(label.length() - 1);
+            } else {
+                break;
+            }
+        }
+        String prefix = label.length() == 0 ? "server" : label.toString();
+        return prefix + "-" + String.format(Locale.ROOT, "%016x", hash);
+    }
+
+    private static String normalizeRemoteServerAddress(String trimmed) {
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        String host;
+        String portStr = "";
+        if (lower.startsWith("[")) {
+            int close = lower.indexOf(']');
+            if (close > 1) {
+                host = lower.substring(1, close);
+                String rest = lower.substring(close + 1);
+                if (rest.startsWith(":")) {
+                    portStr = rest.substring(1).trim();
+                } else if (!rest.isEmpty()) {
+                    return lower;
+                }
+                return "[" + host + "]:" + normalizePort(portStr);
+            }
+            return lower;
+        }
+        int firstColon = lower.indexOf(':');
+        int lastColon = lower.lastIndexOf(':');
+        if (firstColon >= 0 && firstColon != lastColon) {
+            // Unbracketed IPv6 literal.
+            return "[" + lower + "]:" + DEFAULT_MC_PORT;
+        }
+        if (firstColon >= 0) {
+            host = lower.substring(0, firstColon).trim();
+            portStr = lower.substring(firstColon + 1).trim();
+        } else {
+            host = lower;
+        }
+        while (host.length() > 1 && host.endsWith(".")) {
+            host = host.substring(0, host.length() - 1);
+        }
+        return host + ":" + normalizePort(portStr);
+    }
+
+    private static String normalizePort(String rawPort) {
+        if (rawPort == null || rawPort.isEmpty()) {
+            return Integer.toString(DEFAULT_MC_PORT);
+        }
+        boolean allDigits = true;
+        for (int i = 0; i < rawPort.length(); i++) {
+            char c = rawPort.charAt(i);
+            if (c < '0' || c > '9') {
+                allDigits = false;
+                break;
+            }
+        }
+        if (allDigits && rawPort.length() <= 5) {
+            int p = Integer.parseInt(rawPort);
+            if (p >= 1 && p <= 65535) {
+                return Integer.toString(p);
+            }
+        }
+        return rawPort;
+    }
+
+    /**
+     * Resolves the isolated per-server save directory
+     * {@code <game_dir>/.marrow/servers/<sanitized-key>-<xxh64>/} and verifies it stays strictly
+     * inside {@code <game_dir>/.marrow/servers/}.
+     */
+    public Path remoteServerWorldDir(
+        String rawAddress,
+        String fallbackName,
+        boolean isLan,
+        boolean isRealm
+    ) {
+        Path serversRoot = this.gameDir.resolve(".marrow").resolve("servers").toAbsolutePath().normalize();
+        String key = remoteServerDirKey(rawAddress, fallbackName, isLan, isRealm);
+        Path target = serversRoot.resolve(key).normalize();
+        if (!target.startsWith(serversRoot) || target.equals(serversRoot)) {
+            throw new IllegalArgumentException("Remote server directory escaped servers root: " + key);
+        }
+        return target;
     }
 
     /**

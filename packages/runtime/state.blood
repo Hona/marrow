@@ -514,6 +514,8 @@ pub struct HostBridge {
     pub frame_addr: u64
     /// `true` when using the explicit offline `b.sim` fallback (`frame_addr == 0` or legacy headless tests).
     pub is_headless_sim: bool
+    /// `true` when the host configured a non-empty `game_dir` (so live `Save.save_blob` requires an active `world_dir`).
+    pub has_game_dir: bool
     /// Resolved v2 dual-domain or legacy v1 ring routing addresses for the active frame.
     pub ring_routes: RingRoutes
     /// Raw off-heap address of the v2 structured diagnostics `DualSpscRing` (`0` when absent).
@@ -1007,6 +1009,7 @@ pub fn HostBridge.new() -> HostBridge {
         block_hash_by_def_id: Vec.new<u64>(),
         frame_addr: 0u64,
         is_headless_sim: true,
+        has_game_dir: false,
         ring_routes: ring_routes_empty(),
         diag_ring_addr: 0u64,
         local_player_entity_id: 0u64,

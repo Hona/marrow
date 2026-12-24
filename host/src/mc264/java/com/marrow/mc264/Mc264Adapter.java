@@ -21,6 +21,8 @@ import com.marrow.hostcore.WorldEventGate;
 import com.marrow.hostcore.Xxh64;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.Window;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -47,6 +49,8 @@ import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
 import net.minecraft.client.renderer.entity.NoopRenderer;
 import net.minecraft.client.resources.sounds.AbstractTickableSoundInstance;
@@ -160,13 +164,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int MEM1_FLAG_BEGIN_TICK_CLEAR = 1 << 0;
     private static final int MEM1_FLAG_COMMIT_PLAYERS = 1 << 1;
     private static final int MEM1_FLAG_HAS_PASSENGERS = 1 << 2;
+    private static final int MEM1_FLAG_HAS_PLAYER_XP = 1 << 3;
+    private static final int MEM1_FLAG_HAS_PLAYER_INV = 1 << 4;
     private static final int MEM1_PASSENGER_LINK_BYTES = 16;
     private static final int MEM1_HEADER_BYTES = 16;
     private static final int MEM1_PLAYER_BYTES = 64;
     private static final int MEM1_ENTITY_BYTES = 136;
+    private static final int MEM1_PLAYER_XP_BYTES = 12;
+    private static final int MEM1_PLAYER_INV_HEADER_BYTES = 4;
+    private static final int MEM1_PLAYER_INV_BYTES = 16 + PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES;
     private static final int MEM1_MAX_PLAYERS = 256;
     private static final int MEM1_MAX_ENTITIES_PER_BATCH = 400;
+    private static final int MEM1_MAX_PLAYER_INV_PER_BATCH = 50;
     private static final int MEM1_TARGET_BATCH_BYTES = 61440;
+    private static final int REMOTE_AUTOSAVE_INTERVAL_TICKS = 6000;
 
     private static final int MMN1_MAGIC = 0x314E_4D4D;
     private static final int MMN1_FLAG_OPEN = 1 << 0;
@@ -219,10 +230,23 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final ConcurrentHashMap<EntityType<?>, McntDefs.EntityDef> registeredEntityDefsByType = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<EntityType<?>, AttributeSupplier> entityAttributes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Integer> transientToMcId = new ConcurrentHashMap<>();
-    private final HashMap<EntityType<?>, Long> entityTypeHashes = new HashMap<>();
+    private final ConcurrentHashMap<EntityType<?>, Long> entityTypeHashes = new ConcurrentHashMap<>();
     private final ArrayList<Entity> mirrorEntities = new ArrayList<>(256);
     private long[] mirrorPassengerLinks = new long[64];
     private final byte[] mirrorBatchBuf = new byte[64 * 1024];
+    private final byte[] serverInvBuf = new byte[PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES];
+    private final byte[] serverInvBatchBuf = new byte[
+        MEM1_HEADER_BYTES + MEM1_PLAYER_INV_HEADER_BYTES + MEM1_MAX_PLAYER_INV_PER_BATCH * MEM1_PLAYER_INV_BYTES];
+    private final HashMap<Long, Long> serverPlayerInvHashes = new HashMap<>();
+    private final HashMap<Long, Integer> serverPlayerInvGens = new HashMap<>();
+    private final ArrayList<Player> clientMirrorPlayers = new ArrayList<>(16);
+    private final ArrayList<Entity> clientMirrorEntities = new ArrayList<>(256);
+    private final byte[] clientMirrorBatchBuf = new byte[64 * 1024];
+    private final byte[] clientInvBuf = new byte[PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES];
+    private int clientMirrorTick;
+    private String activeRemoteServerKey;
+    private Path activeRemoteServerDir;
+    private int remoteSaveTickCounter;
     private Map<Long, Holder.Reference<DamageType>> damageTypeByHash;
     private Map<Long, Item> itemByHash;
     private Map<Integer, Item> itemById28;
@@ -235,7 +259,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private long portMirrorGen;
     private int mirrorTick;
     private final HashMap<MenuType<?>, Long> menuTypeHashes = new HashMap<>();
-    private final HashMap<Item, Long> itemHashes = new HashMap<>();
+    private final ConcurrentHashMap<Item, Long> itemHashes = new ConcurrentHashMap<>();
     private final WeakHashMap<AbstractContainerMenu, ArrayList<DataSlot>> menuDataSlots = new WeakHashMap<>();
     private final byte[] menuSnapBuf = new byte[MMN1_MAX_RECORD_BYTES];
     private final byte[] menuActionBuf = new byte[MMA1_RECORD_BYTES];
@@ -990,6 +1014,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private long entityTypeHash(EntityType<?> type) {
+        if (type == null) {
+            return 0L;
+        }
         Long cached = entityTypeHashes.get(type);
         if (cached != null) {
             return cached;
@@ -1002,7 +1029,6 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private void streamEntityMirror(MinecraftServer srv) {
         List<ServerPlayer> players = srv.getPlayerList().getPlayers();
-        int pCount = Math.min(players.size(), MEM1_MAX_PLAYERS);
         mirrorEntities.clear();
         for (ServerLevel lvl : srv.getAllLevels()) {
             for (Entity e : lvl.getAllEntities()) {
@@ -1011,91 +1037,269 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
             }
         }
-        int totalEntities = mirrorEntities.size();
         int tick = ++mirrorTick;
-        int cursor = 0;
-        boolean first = true;
-        byte[] buf = mirrorBatchBuf;
         try {
-            do {
-                int pc = first ? pCount : 0;
-                int maxE = Math.min(
-                    MEM1_MAX_ENTITIES_PER_BATCH,
-                    Math.max(0, (MEM1_TARGET_BATCH_BYTES - MEM1_HEADER_BYTES - pc * MEM1_PLAYER_BYTES) / MEM1_ENTITY_BYTES)
-                );
-                int ec = Math.min(maxE, totalEntities - cursor);
-                int batchFlags = first ? (MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_COMMIT_PLAYERS) : 0;
-                int totalLen = MEM1_HEADER_BYTES + pc * MEM1_PLAYER_BYTES + ec * MEM1_ENTITY_BYTES;
-                putLe32(buf, 0, MEM1_MAGIC);
-                putLe16(buf, 4, batchFlags);
-                putLe16(buf, 6, pc);
-                putLe32(buf, 8, ec);
-                putLe32(buf, 12, tick);
-                int pos = MEM1_HEADER_BYTES;
-                for (int i = 0; i < pc; i++) {
-                    ServerPlayer sp = players.get(i);
-                    UUID uuid = sp.getUUID();
-                    putLe64(buf, pos, liveEntityId(sp.getId()));
-                    putLe64(buf, pos + 8, uuid != null ? uuid.getMostSignificantBits() : 0L);
-                    putLe64(buf, pos + 16, uuid != null ? uuid.getLeastSignificantBits() : 0L);
-                    putLe64(buf, pos + 24, Double.doubleToRawLongBits(sp.getX()));
-                    putLe64(buf, pos + 32, Double.doubleToRawLongBits(sp.getY()));
-                    putLe64(buf, pos + 40, Double.doubleToRawLongBits(sp.getZ()));
-                    putLe32(buf, pos + 48, Float.floatToRawIntBits(sp.getYRot()));
-                    putLe32(buf, pos + 52, Float.floatToRawIntBits(sp.getXRot()));
-                    putLe32(buf, pos + 56, dimensionId(sp.level()));
-                    buf[pos + 60] = sp.getInventory() != null ? (byte) sp.getInventory().getSelectedSlot() : 0;
-                    GameType gm = sp.gameMode();
-                    buf[pos + 61] = gm != null ? (byte) gm.getId() : 0;
-                    buf[pos + 62] = packRiderInput(sp.getLastClientInput());
-                    buf[pos + 63] = 0;
-                    pos += MEM1_PLAYER_BYTES;
-                }
-                for (int i = 0; i < ec; i++) {
-                    Entity e = mirrorEntities.get(cursor + i);
-                    Vec3 vel = e.getDeltaMovement();
-                    AABB bb = e.getBoundingBox();
-                    int eFlags = (e.onGround() ? (1 << 0) : 0)
-                        | (e.isCrouching() ? (1 << 1) : 0)
-                        | (e.isSprinting() ? (1 << 2) : 0)
-                        | (e.isSwimming() ? (1 << 3) : 0)
-                        | (e.isInvisible() ? (1 << 4) : 0)
-                        | (e.isCurrentlyGlowing() ? (1 << 5) : 0)
-                        | (e.isOnFire() ? (1 << 6) : 0)
-                        | (!e.isAlive() ? (1 << 7) : 0);
-                    float hp = e instanceof LivingEntity le ? le.getHealth() : 0.0f;
-                    putLe64(buf, pos, liveEntityId(e.getId()));
-                    putLe64(buf, pos + 8, entityTypeHash(e.getType()));
-                    putLe32(buf, pos + 16, dimensionId(e.level()));
-                    putLe32(buf, pos + 20, eFlags);
-                    putLe64(buf, pos + 24, Double.doubleToRawLongBits(e.getX()));
-                    putLe64(buf, pos + 32, Double.doubleToRawLongBits(e.getY()));
-                    putLe64(buf, pos + 40, Double.doubleToRawLongBits(e.getZ()));
-                    putLe64(buf, pos + 48, Double.doubleToRawLongBits(vel != null ? vel.x : 0.0));
-                    putLe64(buf, pos + 56, Double.doubleToRawLongBits(vel != null ? vel.y : 0.0));
-                    putLe64(buf, pos + 64, Double.doubleToRawLongBits(vel != null ? vel.z : 0.0));
-                    putLe64(buf, pos + 72, Double.doubleToRawLongBits(bb != null ? bb.minX : e.getX()));
-                    putLe64(buf, pos + 80, Double.doubleToRawLongBits(bb != null ? bb.minY : e.getY()));
-                    putLe64(buf, pos + 88, Double.doubleToRawLongBits(bb != null ? bb.minZ : e.getZ()));
-                    putLe64(buf, pos + 96, Double.doubleToRawLongBits(bb != null ? bb.maxX : e.getX()));
-                    putLe64(buf, pos + 104, Double.doubleToRawLongBits(bb != null ? bb.maxY : e.getY()));
-                    putLe64(buf, pos + 112, Double.doubleToRawLongBits(bb != null ? bb.maxZ : e.getZ()));
-                    putLe32(buf, pos + 120, Float.floatToRawIntBits(e.getYRot()));
-                    putLe32(buf, pos + 124, Float.floatToRawIntBits(e.getXRot()));
-                    putLe32(buf, pos + 128, Float.floatToRawIntBits(hp));
-                    putLe32(buf, pos + 132, 0);
-                    pos += MEM1_ENTITY_BYTES;
-                }
-                if (!runtime.publishEntityMirrorBatch(buf, 0, totalLen)) {
-                    break;
-                }
-                cursor += ec;
-                first = false;
-            } while (cursor < totalEntities);
-            publishPassengerLinks(buf, tick);
+            publishEntityMirror(players, mirrorEntities, mirrorBatchBuf, tick, null, null);
+            publishPassengerLinks(mirrorBatchBuf, tick);
         } finally {
             mirrorEntities.clear();
         }
+        syncServerPlayerInventories(players, tick);
+    }
+
+    private void streamClientEntityMirror(Minecraft mc) {
+        if (mc == null || mc.level == null || mc.player == null) {
+            return;
+        }
+        clientMirrorPlayers.clear();
+        clientMirrorEntities.clear();
+        Player local = mc.player;
+        clientMirrorPlayers.add(local);
+        List<AbstractClientPlayer> levelPlayers = mc.level.players();
+        for (int i = 0; i < levelPlayers.size() && clientMirrorPlayers.size() < MEM1_MAX_PLAYERS; i++) {
+            AbstractClientPlayer p = levelPlayers.get(i);
+            if (p != null && p != local && p.getId() != local.getId()) {
+                clientMirrorPlayers.add(p);
+            }
+        }
+        for (Entity e : mc.level.entitiesForRendering()) {
+            if (e != null && !e.isRemoved()) {
+                clientMirrorEntities.add(e);
+            }
+        }
+        GameType fallbackMode = mc.gameMode != null ? mc.gameMode.getPlayerMode() : null;
+        int tick = ++clientMirrorTick;
+        try {
+            publishEntityMirror(clientMirrorPlayers, clientMirrorEntities, clientMirrorBatchBuf, tick, local, fallbackMode);
+        } finally {
+            clientMirrorPlayers.clear();
+            clientMirrorEntities.clear();
+        }
+    }
+
+    private void publishEntityMirror(
+        List<? extends Player> players,
+        ArrayList<Entity> entities,
+        byte[] buf,
+        int tick,
+        Player localPlayer,
+        GameType localFallbackMode
+    ) {
+        int pCount = Math.min(players.size(), MEM1_MAX_PLAYERS);
+        int totalEntities = entities.size();
+        int cursor = 0;
+        boolean first = true;
+        do {
+            int pc = first ? pCount : 0;
+            int playerBytes = pc * (MEM1_PLAYER_BYTES + MEM1_PLAYER_XP_BYTES);
+            int maxE = Math.min(
+                MEM1_MAX_ENTITIES_PER_BATCH,
+                Math.max(0, (MEM1_TARGET_BATCH_BYTES - MEM1_HEADER_BYTES - playerBytes) / MEM1_ENTITY_BYTES)
+            );
+            int ec = Math.min(maxE, totalEntities - cursor);
+            int batchFlags = first ? (MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_COMMIT_PLAYERS) : 0;
+            if (pc > 0) {
+                batchFlags |= MEM1_FLAG_HAS_PLAYER_XP;
+            }
+            int totalLen = MEM1_HEADER_BYTES + pc * MEM1_PLAYER_BYTES + ec * MEM1_ENTITY_BYTES + pc * MEM1_PLAYER_XP_BYTES;
+            putLe32(buf, 0, MEM1_MAGIC);
+            putLe16(buf, 4, batchFlags);
+            putLe16(buf, 6, pc);
+            putLe32(buf, 8, ec);
+            putLe32(buf, 12, tick);
+            int pos = MEM1_HEADER_BYTES;
+            for (int i = 0; i < pc; i++) {
+                Player p = players.get(i);
+                UUID uuid = p.getUUID();
+                putLe64(buf, pos, liveEntityId(p.getId()));
+                putLe64(buf, pos + 8, uuid != null ? uuid.getMostSignificantBits() : 0L);
+                putLe64(buf, pos + 16, uuid != null ? uuid.getLeastSignificantBits() : 0L);
+                putLe64(buf, pos + 24, Double.doubleToRawLongBits(p.getX()));
+                putLe64(buf, pos + 32, Double.doubleToRawLongBits(p.getY()));
+                putLe64(buf, pos + 40, Double.doubleToRawLongBits(p.getZ()));
+                putLe32(buf, pos + 48, Float.floatToRawIntBits(p.getYRot()));
+                putLe32(buf, pos + 52, Float.floatToRawIntBits(p.getXRot()));
+                putLe32(buf, pos + 56, dimensionId(p.level()));
+                buf[pos + 60] = p.getInventory() != null ? (byte) p.getInventory().getSelectedSlot() : 0;
+                GameType gm = p.gameMode();
+                if (gm == null && p == localPlayer) {
+                    gm = localFallbackMode;
+                }
+                buf[pos + 61] = gm != null ? (byte) gm.getId() : 0;
+                buf[pos + 62] = p instanceof ServerPlayer sp ? packRiderInput(sp.getLastClientInput()) : 0;
+                buf[pos + 63] = 0;
+                pos += MEM1_PLAYER_BYTES;
+            }
+            for (int i = 0; i < ec; i++) {
+                Entity e = entities.get(cursor + i);
+                Vec3 vel = e.getDeltaMovement();
+                AABB bb = e.getBoundingBox();
+                int eFlags = (e.onGround() ? (1 << 0) : 0)
+                    | (e.isCrouching() ? (1 << 1) : 0)
+                    | (e.isSprinting() ? (1 << 2) : 0)
+                    | (e.isSwimming() ? (1 << 3) : 0)
+                    | (e.isInvisible() ? (1 << 4) : 0)
+                    | (e.isCurrentlyGlowing() ? (1 << 5) : 0)
+                    | (e.isOnFire() ? (1 << 6) : 0)
+                    | (!e.isAlive() ? (1 << 7) : 0);
+                float hp = e instanceof LivingEntity le ? le.getHealth() : 0.0f;
+                putLe64(buf, pos, liveEntityId(e.getId()));
+                putLe64(buf, pos + 8, entityTypeHash(e.getType()));
+                putLe32(buf, pos + 16, dimensionId(e.level()));
+                putLe32(buf, pos + 20, eFlags);
+                putLe64(buf, pos + 24, Double.doubleToRawLongBits(e.getX()));
+                putLe64(buf, pos + 32, Double.doubleToRawLongBits(e.getY()));
+                putLe64(buf, pos + 40, Double.doubleToRawLongBits(e.getZ()));
+                putLe64(buf, pos + 48, Double.doubleToRawLongBits(vel != null ? vel.x : 0.0));
+                putLe64(buf, pos + 56, Double.doubleToRawLongBits(vel != null ? vel.y : 0.0));
+                putLe64(buf, pos + 64, Double.doubleToRawLongBits(vel != null ? vel.z : 0.0));
+                putLe64(buf, pos + 72, Double.doubleToRawLongBits(bb != null ? bb.minX : e.getX()));
+                putLe64(buf, pos + 80, Double.doubleToRawLongBits(bb != null ? bb.minY : e.getY()));
+                putLe64(buf, pos + 88, Double.doubleToRawLongBits(bb != null ? bb.minZ : e.getZ()));
+                putLe64(buf, pos + 96, Double.doubleToRawLongBits(bb != null ? bb.maxX : e.getX()));
+                putLe64(buf, pos + 104, Double.doubleToRawLongBits(bb != null ? bb.maxY : e.getY()));
+                putLe64(buf, pos + 112, Double.doubleToRawLongBits(bb != null ? bb.maxZ : e.getZ()));
+                putLe32(buf, pos + 120, Float.floatToRawIntBits(e.getYRot()));
+                putLe32(buf, pos + 124, Float.floatToRawIntBits(e.getXRot()));
+                putLe32(buf, pos + 128, Float.floatToRawIntBits(hp));
+                putLe32(buf, pos + 132, 0);
+                pos += MEM1_ENTITY_BYTES;
+            }
+            for (int i = 0; i < pc; i++) {
+                Player p = players.get(i);
+                putLe32(buf, pos, p.experienceLevel);
+                putLe32(buf, pos + 4, Float.floatToRawIntBits(p.experienceProgress));
+                putLe32(buf, pos + 8, p.totalExperience);
+                pos += MEM1_PLAYER_XP_BYTES;
+            }
+            if (!runtime.publishEntityMirrorBatch(buf, 0, totalLen)) {
+                break;
+            }
+            cursor += ec;
+            first = false;
+        } while (cursor < totalEntities);
+    }
+
+    private void syncClientPlayerInventory(Player player) {
+        if (player == null) {
+            return;
+        }
+        encodePlayerInventory(player, clientInvBuf, 0);
+        runtime.publishPlayerInventory(clientInvBuf, 0);
+    }
+
+    private void syncServerPlayerInventories(List<ServerPlayer> players, int tick) {
+        OffHeapRegion frame = runtime.hostFrame();
+        long localEid = (!runtime.isDedicatedServer() && frame != null && frame.address() != 0L)
+            ? frame.getLong(HostAbi.HF_LOCAL_PLAYER_ENTITY)
+            : 0L;
+        int pCount = Math.min(players.size(), MEM1_MAX_PLAYERS);
+        int queued = 0;
+        int pos = MEM1_HEADER_BYTES + MEM1_PLAYER_INV_HEADER_BYTES;
+        byte[] batch = serverInvBatchBuf;
+        for (int i = 0; i < pCount; i++) {
+            ServerPlayer sp = players.get(i);
+            long eid = liveEntityId(sp.getId());
+            encodePlayerInventory(sp, serverInvBuf, 0);
+            if (localEid != 0L && eid == localEid) {
+                runtime.publishPlayerInventory(serverInvBuf, 0);
+                continue;
+            }
+            long snapHash = Xxh64.hash(serverInvBuf, 0, PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES, 0L);
+            Long key = Long.valueOf(eid);
+            Long prevHash = serverPlayerInvHashes.get(key);
+            if (prevHash != null && prevHash.longValue() == snapHash) {
+                continue;
+            }
+            Integer prevGen = serverPlayerInvGens.get(key);
+            int nextGen = PlayerInvSync.nextInvGen(prevGen != null ? prevGen.intValue() : 0);
+            putLe64(batch, pos, eid);
+            putLe32(batch, pos + 8, nextGen);
+            putLe32(batch, pos + 12, 0);
+            System.arraycopy(serverInvBuf, 0, batch, pos + 16, PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES);
+            serverPlayerInvHashes.put(key, Long.valueOf(snapHash));
+            serverPlayerInvGens.put(key, Integer.valueOf(nextGen));
+            pos += MEM1_PLAYER_INV_BYTES;
+            queued++;
+            if (queued == MEM1_MAX_PLAYER_INV_PER_BATCH) {
+                flushServerPlayerInvBatch(batch, queued, tick);
+                queued = 0;
+                pos = MEM1_HEADER_BYTES + MEM1_PLAYER_INV_HEADER_BYTES;
+            }
+        }
+        if (queued > 0) {
+            flushServerPlayerInvBatch(batch, queued, tick);
+        }
+    }
+
+    private void flushServerPlayerInvBatch(byte[] batch, int count, int tick) {
+        int totalLen = MEM1_HEADER_BYTES + MEM1_PLAYER_INV_HEADER_BYTES + count * MEM1_PLAYER_INV_BYTES;
+        putLe32(batch, 0, MEM1_MAGIC);
+        putLe16(batch, 4, MEM1_FLAG_HAS_PLAYER_INV);
+        putLe16(batch, 6, 0);
+        putLe32(batch, 8, 0);
+        putLe32(batch, 12, tick);
+        putLe16(batch, MEM1_HEADER_BYTES, count);
+        putLe16(batch, MEM1_HEADER_BYTES + 2, 0);
+        if (!runtime.publishEntityMirrorBatch(batch, 0, totalLen)) {
+            // Force retry on the next tick for any player whose batch could not be enqueued.
+            int pos = MEM1_HEADER_BYTES + MEM1_PLAYER_INV_HEADER_BYTES;
+            for (int i = 0; i < count; i++) {
+                long eid = getLe64(batch, pos);
+                serverPlayerInvHashes.remove(Long.valueOf(eid));
+                pos += MEM1_PLAYER_INV_BYTES;
+            }
+        }
+    }
+
+    private static long getLe64(byte[] buf, int off) {
+        return (buf[off] & 0xFFL)
+            | ((buf[off + 1] & 0xFFL) << 8)
+            | ((buf[off + 2] & 0xFFL) << 16)
+            | ((buf[off + 3] & 0xFFL) << 24)
+            | ((buf[off + 4] & 0xFFL) << 32)
+            | ((buf[off + 5] & 0xFFL) << 40)
+            | ((buf[off + 6] & 0xFFL) << 48)
+            | ((buf[off + 7] & 0xFFL) << 56);
+    }
+
+    private void syncRemoteServerWorldDir(Minecraft mc) {
+        ServerData sd = mc.getCurrentServer();
+        ClientPacketListener conn = mc.getConnection();
+        if (sd == null && conn != null) {
+            sd = conn.getServerData();
+        }
+        String rawAddr = sd != null ? sd.ip : null;
+        String fallbackName = sd != null ? sd.name : null;
+        boolean isLan = sd != null && sd.isLan();
+        boolean isRealm = sd != null && sd.isRealm();
+        String key = HostCoreRuntime.remoteServerDirKey(rawAddr, fallbackName, isLan, isRealm);
+        if (key.equals(this.activeRemoteServerKey) && this.activeRemoteServerDir != null) {
+            return;
+        }
+        if (this.activeRemoteServerDir != null) {
+            leaveRemoteServer();
+        }
+        Path dir = runtime.remoteServerWorldDir(rawAddr, fallbackName, isLan, isRealm);
+        try {
+            Files.createDirectories(dir);
+        } catch (IOException e) {
+            runtime.diagnostics().warn("REMOTE_WORLD_DIR_FAIL",
+                "Failed creating remote server save directory " + dir + ": " + e.getMessage());
+        }
+        this.activeRemoteServerKey = key;
+        this.activeRemoteServerDir = dir;
+        this.remoteSaveTickCounter = 0;
+        runtime.onWorldLoad(dir);
+    }
+
+    private void leaveRemoteServer() {
+        this.activeRemoteServerKey = null;
+        this.activeRemoteServerDir = null;
+        this.remoteSaveTickCounter = 0;
+        this.clientMirrorPlayers.clear();
+        this.clientMirrorEntities.clear();
+        runtime.onDisconnect();
     }
 
     @Override
@@ -2613,9 +2817,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.setClientDimension(dimensionId(mc.level));
         }
         ad.syncViewport(mc);
+        boolean remoteOnly = mc.level != null && !mc.isLocalServer() && !mc.hasSingleplayerServer() && ad.server == null;
         if (ad.runtime.isInitialized()) {
-            boolean remoteOnly = mc.level != null && !mc.isLocalServer() && !mc.hasSingleplayerServer() && ad.server == null;
             ad.runtime.publishHostServiceCapsMask(HostCoreRuntime.computeHostServiceCapsMask(false, !remoteOnly));
+            if (remoteOnly) {
+                ad.syncRemoteServerWorldDir(mc);
+            } else if (ad.activeRemoteServerDir != null) {
+                ad.leaveRemoteServer();
+            }
         }
         ad.syncScreenOpenFlag(mc);
         ad.syncMenuMirror(mc);
@@ -2627,6 +2836,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 frame.putInt(HostAbi.HF_HOST_FLAGS, flags | HostAbi.HOST_FLAG_SPLASH_DONE);
             }
         }
+        if (ad.runtime.isInitialized() && remoteOnly && mc.player != null) {
+            ad.syncClientPlayerInventory(mc.player);
+            if (ad.runtime.activeHooksMask() != 0L) {
+                ad.streamClientEntityMirror(mc);
+            }
+        }
         ad.syncLogicalInput(mc);
         if (ad.isClientChunkOwner()) {
             if (mc.level != null) {
@@ -2636,6 +2851,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         int out = ad.runtime.onClientTick(mc, HostAbi.MC_26_4_1);
+        if (remoteOnly && ad.activeRemoteServerDir != null
+            && ++ad.remoteSaveTickCounter >= REMOTE_AUTOSAVE_INTERVAL_TICKS) {
+            ad.remoteSaveTickCounter = 0;
+            ad.runtime.onWorldSave(ad.activeRemoteServerDir);
+        }
         if (((out | ad.runtime.lastOutFlags()) & HostAbi.OUT_QUIT) != 0) {
             mc.stop();
             return;
@@ -2744,6 +2964,29 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         putLe64(buf, off, h);
         putLe64(buf, off + 8, count);
         putLe64(buf, off + 16, aux);
+    }
+
+    private void putMirrorStack(byte[] buf, int off, ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
+            PlayerInvSync.encodeStackLe(buf, off, 0L, 0, 0, 0);
+            return;
+        }
+        long h = itemHash(stack.getItem());
+        int count = stack.getCount();
+        int aux = stack.isDamageableItem() ? stack.getDamageValue() : 0;
+        PlayerInvSync.encodeStackLe(buf, off, h, count, stack.getMaxStackSize(), aux);
+    }
+
+    private void encodePlayerInventory(Player player, byte[] dst, int off) {
+        Inventory inv = player != null ? player.getInventory() : null;
+        int size = inv != null ? Math.min(PlayerInvSync.PLAYER_INV_SLOTS, inv.getContainerSize()) : 0;
+        for (int s = 0; s < PlayerInvSync.PLAYER_INV_SLOTS; s++) {
+            ItemStack st = s < size ? inv.getItem(s) : ItemStack.EMPTY;
+            putMirrorStack(dst, off + s * PlayerInvSync.PLAYER_SLOT_BYTES, st);
+        }
+        AbstractContainerMenu menu = player != null ? player.containerMenu : null;
+        ItemStack carried = menu != null ? menu.getCarried() : ItemStack.EMPTY;
+        putMirrorStack(dst, off + PlayerInvSync.PLAYER_CARRIED_SLOT * PlayerInvSync.PLAYER_SLOT_BYTES, carried);
     }
 
     private void putMenuOffer(byte[] buf, int off, MerchantOffer offer) {
@@ -2924,10 +3167,30 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    /**
+     * Tail hook on {@code Minecraft.disconnect(Screen, boolean, boolean)}. Runs after any
+     * integrated server has finished shutting down so singleplayer saves finish first, then
+     * flushes and clears any active remote-server or leftover {@code world_dir}.
+     */
+    public static void onClientDisconnect(Minecraft mc) {
+        Mc264Adapter ad = active;
+        if (ad == null) {
+            return;
+        }
+        OffHeapRegion frame = ad.runtime.hostFrame();
+        if (frame != null && frame.address() != 0L) {
+            frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 0L);
+        }
+        ad.leaveRemoteServer();
+    }
+
     public static void onClientClose(Minecraft mc) {
         Mc264Adapter ad = active;
         if (ad == null) {
             return;
+        }
+        if (ad.activeRemoteServerDir != null) {
+            ad.leaveRemoteServer();
         }
         ad.releaseModHolds(mc, false);
         ad.desiredModHoldMask = 0;
@@ -3112,8 +3375,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null) {
             return;
         }
+        if (ad.activeRemoteServerDir != null) {
+            ad.leaveRemoteServer();
+        }
         ad.server = srv;
         ad.transientToMcId.clear();
+        ad.serverPlayerInvHashes.clear();
+        ad.serverPlayerInvGens.clear();
         ad.damageTypeByHash = null;
         Path worldDir = srv.getWorldPath(LevelResource.ROOT);
         ad.runtime.onWorldLoad(worldDir);
@@ -3730,11 +3998,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null) {
             return;
         }
-        ad.runtime.onWorldSave(srv != null ? srv.getWorldPath(LevelResource.ROOT) : null);
-        ad.runtime.onServerStop();
+        ad.runtime.onServerStop(srv != null ? srv.getWorldPath(LevelResource.ROOT) : null);
         ad.chunkIngestQueue.unloadAllTracked();
         ad.pendingHandshakes.clear();
         ad.transientToMcId.clear();
+        ad.serverPlayerInvHashes.clear();
+        ad.serverPlayerInvGens.clear();
         ad.watchedRedstone.clear();
         ad.runtime.clearEmittedRedstone();
         ad.warnedNonMarrowRedstoneSet = false;
@@ -4162,6 +4431,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         ad.pendingHandshakes.remove(player.getUUID());
+        Long eidKey = Long.valueOf(liveEntityId(player.getId()));
+        ad.serverPlayerInvHashes.remove(eidKey);
+        ad.serverPlayerInvGens.remove(eidKey);
         ad.pushPlayerEvent(HostAbi.EV_PLAYER_LEAVE, player);
         ad.runtime.dispatchIfActive(HostAbi.HOOK_PLAYER_LEAVE);
     }

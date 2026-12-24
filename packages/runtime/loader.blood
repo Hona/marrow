@@ -5246,11 +5246,15 @@ priv fn svc_gpu_cleanup_custom_tex(mut b: HostBridge, tex_id: u32) {
 
 @budget(max_heap_allocs: 0)
 priv fn svc_wr_player_selected_slot(b: HostBridge, player_id: u64) -> u32 {
-    if player_id == 0u64 {
-        return 0u32
-    }
     let raw_slot: u32 = if rt_bridge_uses_live_world(b) {
-        if world_mirror.get_player(b.world_mirror.players, player_id) is .Some(p) {
+        if player_id == 0u64 {
+            let eid: u64 = b.local_player_entity_id
+            if eid != 0u64 && world_mirror.get_player(b.world_mirror.players, eid) is .Some(p) {
+                p.selected_slot.to_u32()
+            } else {
+                0u32
+            }
+        } else if world_mirror.get_player(b.world_mirror.players, player_id) is .Some(p) {
             p.selected_slot.to_u32()
         } else if player_id <= 0xFFFF_FFFFu64 {
             let eid: u64 = rt_resolve_player_entity_id(b, player_id.to_u32())
@@ -5266,6 +5270,8 @@ priv fn svc_wr_player_selected_slot(b: HostBridge, player_id: u64) -> u32 {
         } else {
             0u32
         }
+    } else if player_id == 0u64 {
+        0u32
     } else {
         let found: Option<u64> = .None
         let i: u64 = 0u64

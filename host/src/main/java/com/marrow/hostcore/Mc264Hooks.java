@@ -190,6 +190,8 @@ public final class Mc264Hooks {
                 ADAPTER, "onClientLevelChanged",
                 "(Lnet/minecraft/client/Minecraft;Lnet/minecraft/client/multiplayer/ClientLevel;)V",
                 Arg.THIS, Arg.aload(1)),
+            Hook.tail("disconnect", "(Lnet/minecraft/client/gui/screens/Screen;ZZ)V",
+                ADAPTER, "onClientDisconnect", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS),
             Hook.head("close", "()V",
                 ADAPTER, "onClientClose", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS)
         )),

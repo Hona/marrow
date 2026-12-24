@@ -7442,6 +7442,7 @@ test "w9_int1_fused_sibling_slots_rt_init_and_post_init" {
             let b_pre: HostBridge = rt_slot_take<HostBridge>(bh_pre)
             b_pre.world_borrowed = true
             b_pre.is_headless_sim = false
+            b_pre.save_blobs.bound_world_dir = path_join(dir, "world")
             rt_slot_put<HostBridge>(bh_pre, move b_pre)
 
             let init_rc: i32 = provide { MockFusedDyn(mst) } {

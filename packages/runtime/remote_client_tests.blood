@@ -1,0 +1,262 @@
+namespace runtime
+
+// Regression tests for issues #172 (remote-server client WorldRead + inventory/hotbar/XP mirroring)
+// and #173 (remote-server save_blob isolation, persistence, and stale world_dir clearing).
+
+priv fn rct_make_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "issue_172_remote_client_mem1_pose_hotbar_xp_entities_and_inventory" {
+    provide { sys.SysC, RtC } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let inv_addr: u64 = RtC.mrt_alloc_zero(RT_INV_MIRROR_BYTES)
+        let em_cap: u64 = 16384u64
+        let em_total: u64 = dual_ring_total_bytes(em_cap)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_total)
+        let sc_addr: u64 = lt_alloc_ring(4096u64)
+        let cc_addr: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(inv_addr)
+        defer RtC.mrt_free(em_addr)
+        defer RtC.mrt_free(sc_addr)
+        defer RtC.mrt_free(cc_addr)
+
+        assert dual_ring_init(em_addr, em_cap)
+        let p_local: u64 = (1u64 << 32u64) | 17u64
+        let p_other: u64 = (1u64 << 32u64) | 33u64
+        let mob_id: u64 = (1u64 << 32u64) | 91u64
+
+        // Wire dual-ring HostFrame with local player and 42-slot inventory mirror.
+        raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc_addr)
+        raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc_addr)
+        raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, p_local)
+
+        let local_inv: [u8; 1008] = [0u8; 1008]
+        assert world_mirror.encode_stack_le(
+            mut local_inv,
+            0u64,
+            world_mirror.MirrorStack { item_hash: 0xD1A0u64, count: 1i32, max_stack: 1i32, meta_id: 7u32 },
+        )
+        assert world_mirror.encode_stack_le(
+            mut local_inv,
+            5u64 * 24u64,
+            world_mirror.MirrorStack { item_hash: 0xC0A1u64, count: 32i32, max_stack: 64i32, meta_id: 0u32 },
+        )
+        sys.SysC.msys_mem_write(inv_addr, local_inv)
+        raw_write_u64(f_addr + wire.HF_PLAYER_INV_ADDR, inv_addr)
+        raw_write_u32(f_addr + wire.HF_PLAYER_INV_GEN, 1u32)
+
+        // Push MEM1 batch with 2 players + 1 entity + XP trailer: 16 + 128 + 136 + 24 = 304 bytes.
+        let batch: [u8; 304] = [0u8; 304]
+        let fl: u16 = world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR
+            | world_mirror.MEM1_FLAG_COMMIT_PLAYERS
+            | world_mirror.MEM1_FLAG_HAS_PLAYER_XP
+        assert world_mirror.encode_entity_mirror_header(mut batch, 0u64, fl, 2u16, 1u32, 12u32)
+        assert world_mirror.encode_entity_mirror_player(
+            mut batch, 16u64, p_local, 0x1111u64, 0x2222u64,
+            10.0f64, 64.0f64, -20.0f64, 90.0f32, -12.5f32, -1i32, 5u8, world_mirror.GAME_MODE_SURVIVAL,
+        )
+        assert world_mirror.encode_entity_mirror_player(
+            mut batch, 80u64, p_other, 0x3333u64, 0x4444u64,
+            15.0f64, 66.0f64, -18.0f64, 180.0f32, 0.0f32, -1i32, 2u8, world_mirror.GAME_MODE_CREATIVE,
+        )
+        let mob: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(
+            mob_id, 0xBEEFu64, -1i32, 11.0f64, 64.0f64, -19.0f64, 0.4f64, 1.8f64, 20.0f32,
+        )
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 144u64, mob)
+        assert world_mirror.encode_entity_mirror_player_xp(mut batch, 280u64, 27i32, 0.5f32, 1120i32)
+        assert world_mirror.encode_entity_mirror_player_xp(mut batch, 292u64, 9i32, 0.25f32, 140i32)
+        assert dual_ring_push(em_addr, batch)
+
+        // Push dedicated/non-local player inventory via MEM1_FLAG_HAS_PLAYER_INV: 16 + 4 + 1024 = 1044 bytes.
+        let other_inv: [u8; 1008] = [0u8; 1008]
+        assert world_mirror.encode_stack_le(
+            mut other_inv,
+            2u64 * 24u64,
+            world_mirror.MirrorStack { item_hash: 0x1209u64, count: 19i32, max_stack: 64i32, meta_id: 0u32 },
+        )
+        let inv_batch: [u8; 1044] = [0u8; 1044]
+        assert world_mirror.encode_entity_mirror_header(mut inv_batch, 0u64, world_mirror.MEM1_FLAG_HAS_PLAYER_INV, 0u16, 0u32, 12u32)
+        assert world_mirror.encode_entity_mirror_player_inv_header(mut inv_batch, 16u64, 1u16)
+        assert world_mirror.encode_entity_mirror_player_inv(mut inv_batch, 20u64, p_other, 1u32, other_inv)
+        assert dual_ring_push(em_addr, inv_batch)
+
+        let core: RuntimeCore = RuntimeCore.new()
+        let b: HostBridge = HostBridge.new()
+        // Set a distinct third-person camera position to confirm player_pos returns feet, not camera.
+        b.cam_x = 999.0f64
+        b.cam_y = 888.0f64
+        b.cam_z = 777.0f64
+        b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_total}")
+        assert rt_sync_live_world_from_frame(mut core, mut b, f_addr)
+
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        provide { RuntimeWorldRead(bh) } {
+            let feet: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+            assert feet.x == 10.0f64 && feet.y == 64.0f64 && feet.z == -20.0f64
+
+            let .Some((pp, yaw, pitch)) = marrow.WorldRead.player_pose(marrow.LOCAL_PLAYER_ID) else {
+                assert false
+                return
+            }
+            assert pp.x == 10.0f64 && pp.y == 64.0f64 && pp.z == -20.0f64
+            assert yaw == 90.0f32 && pitch == -12.5f32
+
+            let pids: [u32; 4] = [0u32; 4]
+            assert marrow.WorldRead.player_list(mut pids) == 2u32
+            let .Some((uhi, ulo)) = marrow.WorldRead.player_uuid(marrow.LOCAL_PLAYER_ID) else {
+                assert false
+                return
+            }
+            assert uhi == 0x1111u64 && ulo == 0x2222u64
+
+            assert marrow.WorldRead.player_selected_slot(marrow.LOCAL_PLAYER_ID.to_u64()) == 5u32
+            assert marrow.WorldRead.player_selected_slot(p_other) == 2u32
+
+            let (lvl, prog, tot): (i32, f32, i32) = marrow.WorldRead.player_xp(marrow.LOCAL_PLAYER_ID)
+            assert lvl == 27i32 && prog == 0.5f32 && tot == 1120i32
+            let (olvl, oprog, otot): (i32, f32, i32) = marrow.WorldRead.player_xp(33u32)
+            assert olvl == 9i32 && oprog == 0.25f32 && otot == 140i32
+
+            let s0: marrow.StackHandle = marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, 0u16)
+            assert s0.key.bits == 0xD1A0u64 && s0.amount == 1i64 && s0.aux_val == 7u64
+            let s5: marrow.StackHandle = marrow.WorldRead.player_slot_get(17u32, 5u16)
+            assert s5.key.bits == 0xC0A1u64 && s5.amount == 32i64
+            let os2: marrow.StackHandle = marrow.WorldRead.player_slot_get(33u32, 2u16)
+            assert os2.key.bits == 0x1209u64 && os2.amount == 19i64
+
+            let hits: [ai.EntityId; 4] = [ai.EntityId { bits: 0u64 }; 4]
+            let hn: u32 = marrow.WorldRead.entity_query_box(
+                -1i32,
+                marrow.Vec3d { x: 9.0f64, y: 63.0f64, z: -21.0f64 },
+                marrow.Vec3d { x: 13.0f64, y: 67.0f64, z: -17.0f64 },
+                mut hits,
+            )
+            assert hn == 1u32 && hits[0u64].bits == mob_id
+        }
+
+        let b_end: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_commit_live_world_to_core(mut core, mut b_end)
+        let _drop: HostBridge = move b_end
+    }
+}
+
+test "issue_172_entity_mirror_unwired_warning_has_no_stale_26_1_2" {
+    provide { sys.SysC, RtC } {
+        let b: HostBridge = HostBridge.new()
+        rtw_warn_entity_mirror_unwired(mut b)
+        assert b.pending_logs.len() == 1u64
+        assert b.pending_logs[0u64].msg.contains("WORLD_ENTITY_MIRROR_UNWIRED")
+        assert !b.pending_logs[0u64].msg.contains("26.1.2")
+    }
+}
+
+test "issue_173_save_blob_sp_to_remote_isolation_restart_and_empty_world_dir" {
+    provide { sys.SysC, RtC, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = rt_test_temp_dir("issue_173_iso")
+        let gdir: str = path_join(root, "game")
+        let sp_dir: str = path_join(gdir, "saves/my_sp_world")
+        let srv_a: str = path_join(gdir, ".marrow/servers/play_a_25565-0000000000000001")
+        let srv_b: str = path_join(gdir, ".marrow/servers/play_b_25565-0000000000000002")
+        assert rct_make_dir(sp_dir)
+        assert rct_make_dir(srv_a)
+        assert rct_make_dir(srv_b)
+
+        let core: RuntimeCore = RuntimeCore.new()
+        core.game_dir = gdir.clone()
+        let b: HostBridge = HostBridge.new()
+        b.active_mod_slot = 0u32
+        b.active_mod_id = "waypoints"
+
+        // 1. No active world/server (world_dir empty, game_dir set): save_blob must return false.
+        rt_borrow_live_world(mut core, mut b)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        let rbuf: [u8; 64] = [0u8; 64]
+        provide { RuntimeSave(bh) } {
+            assert !marrow.Save.save_blob(1u64, "should-not-persist")
+            assert marrow.Save.load_blob(1u64, mut rbuf) == -1i64
+        }
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_return_live_world(mut core, mut b1)
+        assert !save.DirtySaveTracker.any_dirty(core.dirty_saves)
+
+        // 2. Enter singleplayer world, save blob, flush, and leave (clear world_dir to "").
+        core.world_dir = sp_dir.clone()
+        let _l_sp: u32 = rt_load_world_blobs(mut core, sp_dir)
+        rt_borrow_live_world(mut core, mut b1)
+        rt_slot_put<HostBridge>(bh, move b1)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.save_blob(1u64, "sp-secret")
+            assert marrow.Save.load_blob(1u64, mut rbuf) == 9i64
+            assert bytes_to_str(rbuf[0u64..9u64]) == "sp-secret"
+        }
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_return_live_world(mut core, mut b2)
+        assert rt_save_world_blobs(mut core, sp_dir, 100u64) == 1u32
+        core.world_dir = ""
+        assert wsave_sync_store_to_core_dir(mut core.save_blobs, mut core.dirty_saves, core.world_dir)
+        assert core.save_blobs.bound_world_dir.len() == 0u64
+
+        // While disconnected on title screen, SP blob is gone and save_blob rejects.
+        rt_borrow_live_world(mut core, mut b2)
+        rt_slot_put<HostBridge>(bh, move b2)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.load_blob(1u64, mut rbuf) == -1i64
+            assert !marrow.Save.save_blob(1u64, "title-screen-drop")
+        }
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_return_live_world(mut core, mut b3)
+
+        // 3. Join remote server A: zero leak from SP, write server A blob, flush, and disconnect.
+        core.world_dir = srv_a.clone()
+        assert rt_load_world_blobs(mut core, srv_a) == 0u32
+        rt_borrow_live_world(mut core, mut b3)
+        rt_slot_put<HostBridge>(bh, move b3)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.load_blob(1u64, mut rbuf) == -1i64
+            assert marrow.Save.save_blob(1u64, "remote-a-data")
+        }
+        let b4: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_return_live_world(mut core, mut b4)
+        assert rt_save_world_blobs(mut core, srv_a, 200u64) == 1u32
+        core.world_dir = ""
+        assert wsave_sync_store_to_core_dir(mut core.save_blobs, mut core.dirty_saves, core.world_dir)
+
+        // 4. Join remote server B: zero leak from server A or SP.
+        core.world_dir = srv_b.clone()
+        assert rt_load_world_blobs(mut core, srv_b) == 0u32
+        rt_borrow_live_world(mut core, mut b4)
+        rt_slot_put<HostBridge>(bh, move b4)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.load_blob(1u64, mut rbuf) == -1i64
+            assert marrow.Save.save_blob(1u64, "remote-b-data")
+        }
+        let b5: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_return_live_world(mut core, mut b5)
+        assert rt_save_world_blobs(mut core, srv_b, 300u64) == 1u32
+        let _drop_b5: HostBridge = move b5
+
+        // 5. Restart (fresh RuntimeCore): server A persists, and SP world was never overwritten.
+        let fresh_a: RuntimeCore = RuntimeCore.new()
+        fresh_a.game_dir = gdir.clone()
+        fresh_a.world_dir = srv_a.clone()
+        assert rt_load_world_blobs(mut fresh_a, srv_a) == 1u32
+        let .Some(slot_a) = rt_save_find_slot(fresh_a.save_blobs, "waypoints") else { assert false; return }
+        assert rt_save_blob_get(fresh_a, slot_a, 1u64, mut rbuf) == 13i64
+        assert bytes_to_str(rbuf[0u64..13u64]) == "remote-a-data"
+
+        let fresh_sp: RuntimeCore = RuntimeCore.new()
+        fresh_sp.game_dir = gdir.clone()
+        fresh_sp.world_dir = sp_dir.clone()
+        assert rt_load_world_blobs(mut fresh_sp, sp_dir) == 1u32
+        let .Some(slot_sp) = rt_save_find_slot(fresh_sp.save_blobs, "waypoints") else { assert false; return }
+        assert rt_save_blob_get(fresh_sp, slot_sp, 1u64, mut rbuf) == 9i64
+        assert bytes_to_str(rbuf[0u64..9u64]) == "sp-secret"
+    }
+}

@@ -166,6 +166,12 @@ pub struct MirroredPlayer {
     pub game_mode: u8
     /// Whether `(dim, x, y, z, yaw, pitch)` holds an authoritative player pose (`false` for inventory-only entries).
     pub has_pose: bool
+    /// Current experience level (`>= 0`).
+    pub xp_level: i32
+    /// Fractional progress toward the next experience level (`0.0..=1.0`).
+    pub xp_progress: f32
+    /// Total accumulated experience points (`>= 0`).
+    pub xp_total: i32
     /// Last applied inventory snapshot generation counter (`0` if unversioned/unsynced).
     pub inv_gen: u32
     /// All 42 inventory slots (`0..40` inventory + `41` cursor-carried stack).
@@ -190,6 +196,9 @@ pub fn mirrored_player_empty() -> MirroredPlayer {
         selected_slot: 0u8,
         game_mode: GAME_MODE_SURVIVAL,
         has_pose: false,
+        xp_level: 0i32,
+        xp_progress: 0.0f32,
+        xp_total: 0i32,
         inv_gen: 0u32,
         slots: [mirror_stack_empty(); 42],
     }
@@ -897,6 +906,9 @@ pub fn upsert_player_pose(
         && next_known
         && (prev_hi != uuid_hi || prev_lo != uuid_lo)
     if identity_changed {
+        pm.players[du].xp_level = 0i32
+        pm.players[du].xp_progress = 0.0f32
+        pm.players[du].xp_total = 0i32
         pm.players[du].inv_gen = 0u32
         pm.players[du].name_len = 0u8
         let ni: u64 = 0u64
@@ -923,6 +935,36 @@ pub fn upsert_player_pose(
     pm.players[du].has_pose = true
     pm.players[du].selected_slot = if selected_slot > PLAYER_MAX_HOTBAR_SLOT { PLAYER_MAX_HOTBAR_SLOT } else { selected_slot }
     pm.players[du].game_mode = if game_mode > GAME_MODE_SPECTATOR { GAME_MODE_SURVIVAL } else { game_mode }
+    true
+}
+
+/// Updates the mirrored experience tuple `(xp_level, xp_progress, xp_total)` for an existing
+/// player keyed by `entity_id`. Clamps negative levels/totals to `0` and non-finite or
+/// out-of-range progress into `0.0..=1.0`. Returns `false` if `entity_id` is absent.
+@budget(max_heap_allocs: 0)
+pub fn set_player_xp(
+    mut pm: PlayerMirror,
+    entity_id: u64,
+    xp_level: i32,
+    xp_progress: f32,
+    xp_total: i32,
+) -> bool {
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return false
+    }
+    let du: u64 = pm.table[ti].dense_idx.to_u64()
+    if du >= pm.count {
+        return false
+    }
+    pm.players[du].xp_level = if xp_level < 0i32 { 0i32 } else { xp_level }
+    pm.players[du].xp_progress = if !std.f32.is_finite(xp_progress) || xp_progress < 0.0f32 {
+        0.0f32
+    } else if xp_progress > 1.0f32 {
+        1.0f32
+    } else {
+        xp_progress
+    }
+    pm.players[du].xp_total = if xp_total < 0i32 { 0i32 } else { xp_total }
     true
 }
 

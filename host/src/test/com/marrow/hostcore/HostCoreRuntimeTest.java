@@ -55,6 +55,7 @@ public final class HostCoreRuntimeTest {
             testClotSlotLimit256AndOrderIndependentPackHash(tmp);
             testIssue155LiveSdkHostBridges(tmp);
             testIssue153CmdNetSendRoutingAndRoundTrip(tmp);
+            testIssues172And173RemoteClientAndInventoryMirror(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -1243,6 +1244,163 @@ public final class HostCoreRuntimeTest {
             rt.shutdown();
         }
     }
+    private static void testIssues172And173RemoteClientAndInventoryMirror(Path tmp) throws Exception {
+        // 1. Remote server key normalization and path-traversal/Windows-safety.
+        String k1 = HostCoreRuntime.remoteServerDirKey("Play.Example.COM", "Srv", false, false);
+        String k2 = HostCoreRuntime.remoteServerDirKey("play.example.com:25565", "Other", false, false);
+        String k3 = HostCoreRuntime.remoteServerDirKey("  play.example.com.  ", null, false, false);
+        String k4 = HostCoreRuntime.remoteServerDirKey("play.example.com:25566", "Srv", false, false);
+        checkEq(k1, k2, "remote key: default port 25565 and case normalized");
+        checkEq(k1, k3, "remote key: trailing DNS dot and whitespace normalized");
+        check(!k1.equals(k4), "remote key: distinct port produces distinct key");
+
+        String v6a = HostCoreRuntime.remoteServerDirKey("[2001:db8::1]", null, false, false);
+        String v6b = HostCoreRuntime.remoteServerDirKey("[2001:DB8::1]:25565", null, false, false);
+        String v6c = HostCoreRuntime.remoteServerDirKey("2001:db8::1", null, false, false);
+        String v6d = HostCoreRuntime.remoteServerDirKey("[2001:db8::1]:25566", null, false, false);
+        checkEq(v6a, v6b, "remote key: bracketed IPv6 default port normalized");
+        checkEq(v6a, v6c, "remote key: unbracketed IPv6 matches bracketed default port");
+        check(!v6a.equals(v6d), "remote key: IPv6 distinct port produces distinct key");
+        check(v6a.indexOf(':') < 0, "remote key: IPv6 contains no colons");
+
+        String kLan = HostCoreRuntime.remoteServerDirKey("192.168.1.10:54321", "LAN", true, false);
+        String kDed = HostCoreRuntime.remoteServerDirKey("192.168.1.10:54321", "LAN", false, false);
+        String kRealm = HostCoreRuntime.remoteServerDirKey("", "My Realm", false, true);
+        String kLanFallback = HostCoreRuntime.remoteServerDirKey(null, "My Realm", true, false);
+        check(!kLan.equals(kDed), "remote key: LAN scoped separately from dedicated");
+        check(!kRealm.equals(kLanFallback), "remote key: Realm scoped separately from LAN");
+
+        Path gameDir = tmp.resolve("remote-game").toAbsolutePath().normalize();
+        Path serversRoot = gameDir.resolve(".marrow").resolve("servers").toAbsolutePath().normalize();
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_WORLD_LOAD | HostAbi.HOOK_WORLD_SAVE;
+        final List<String> saveDirs = new ArrayList<String>();
+        final List<String> loadDirs = new ArrayList<String>();
+        b.onDispatch = new Runnable() {
+            @Override
+            public void run() {
+                int sz = b.dispatchedHooks.size();
+                if (sz == 0) {
+                    return;
+                }
+                long hook = b.dispatchedHooks.get(sz - 1).longValue();
+                if (hook == HostAbi.HOOK_WORLD_SAVE) {
+                    saveDirs.add(b.configs.get("world_dir"));
+                } else if (hook == HostAbi.HOOK_WORLD_LOAD) {
+                    loadDirs.add(b.configs.get("world_dir"));
+                }
+            }
+        };
+        HostCoreRuntime rt = new HostCoreRuntime(b, gameDir, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            String[] hostile = new String[] {
+                "../../etc/passwd",
+                "..\\..\\saves\\MyWorld",
+                "..",
+                ".",
+                "CON",
+                "NUL.txt",
+                "a/b\\c:d*e?f\"g<h>i|j",
+                "[::1]:25565",
+                "   ",
+                null,
+                "x".repeat(300) + ":25565"
+            };
+            for (String h : hostile) {
+                String key = HostCoreRuntime.remoteServerDirKey(h, "../fallback", false, false);
+                check(key.matches("^[a-z0-9][a-z0-9_-]*-[0-9a-f]{16}$"), "remote key safe pattern: " + key);
+                check(!key.contains("..") && key.indexOf('/') < 0 && key.indexOf('\\') < 0 && key.indexOf(':') < 0,
+                    "remote key has no traversal or colon: " + key);
+                Path resolved = rt.remoteServerWorldDir(h, "../fallback", false, false);
+                check(resolved.startsWith(serversRoot) && !resolved.equals(serversRoot),
+                    "remoteServerWorldDir stays inside servers root: " + resolved);
+                checkEq(serversRoot.toString(), resolved.getParent().toString(),
+                    "remoteServerWorldDir is direct child of servers root");
+            }
+
+            // 2. SP -> onServerStop -> onDisconnect -> remote A -> onDisconnect -> remote B isolation.
+            check(rt.init(0L), "remote lifecycle: init succeeds");
+            Path spDir = gameDir.resolve("saves").resolve("sp1").toAbsolutePath();
+            Files.createDirectories(spDir);
+            rt.onWorldLoad(spDir);
+            checkEq(spDir.toString(), String.valueOf(rt.worldDir()), "SP worldDir active");
+            checkEq(1, loadDirs.size(), "SP HOOK_WORLD_LOAD fired");
+
+            rt.onServerStop(spDir);
+            check(rt.worldDir() == null, "onServerStop clears worldDir");
+            checkEq("", b.configs.get("world_dir"), "onServerStop sends empty world_dir");
+            checkEq(1, saveDirs.size(), "onServerStop flushes HOOK_WORLD_SAVE once");
+            checkEq(spDir.toString(), saveDirs.get(0), "onServerStop flushed while SP world_dir still set");
+
+            // Tail hook on Minecraft.disconnect after SP stop must not double-flush or re-send world_dir.
+            int cfgBeforeDisc = b.setConfigCalls.get();
+            rt.onDisconnect();
+            checkEq(1, saveDirs.size(), "post-SP onDisconnect does not double-flush");
+            checkEq(cfgBeforeDisc, b.setConfigCalls.get(), "post-SP onDisconnect skips redundant world_dir clear");
+
+            Path remoteA = rt.remoteServerWorldDir("alpha.example.com:25565", "Alpha", false, false);
+            Path remoteB = rt.remoteServerWorldDir("beta.example.com:25565", "Beta", false, false);
+            check(!remoteA.equals(spDir) && !remoteA.equals(remoteB), "remote dirs isolated from SP and each other");
+            Files.createDirectories(remoteA);
+            rt.onWorldLoad(remoteA);
+            checkEq(remoteA.toString(), b.configs.get("world_dir"), "remote A world_dir bound");
+            checkEq(remoteA.toString(), loadDirs.get(1), "remote A HOOK_WORLD_LOAD saw remote A dir");
+
+            // 3. Local player inventory mirror (HF_PLAYER_INV_ADDR / HF_PLAYER_INV_GEN).
+            check(!rt.publishPlayerInventory(null, 0), "publishPlayerInventory rejects null");
+            check(!rt.publishPlayerInventory(new byte[100], 0), "publishPlayerInventory rejects short buffer");
+            byte[] inv = new byte[PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES];
+            check(PlayerInvSync.encodeStackLe(inv, 0, 0xCAFEBABEL, 12, 64, 0), "encode slot 0");
+            check(PlayerInvSync.encodeStackLe(inv, 41 * PlayerInvSync.PLAYER_SLOT_BYTES, 0x1234L, 1, 1, 5), "encode carried");
+            check(rt.publishPlayerInventory(inv, 0), "first publishPlayerInventory succeeds");
+            OffHeapRegion frame = rt.hostFrame();
+            long invAddr = frame.loadLongAcquire(HostAbi.HF_PLAYER_INV_ADDR);
+            check(invAddr != 0L, "HF_PLAYER_INV_ADDR published");
+            checkEq(1, frame.getInt(HostAbi.HF_PLAYER_INV_GEN), "HF_PLAYER_INV_GEN == 1");
+            byte[] readBack = new byte[PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES];
+            rt.playerInvRegion().getBytes(0L, readBack, 0, readBack.length);
+            PlayerInvSync.MirrorStack s0 = PlayerInvSync.decodeStackLe(readBack, 0);
+            check(s0.itemHash() == 0xCAFEBABEL && s0.count() == 12 && s0.maxStack() == 64, "slot 0 round-trip");
+            PlayerInvSync.MirrorStack s41 = PlayerInvSync.decodeStackLe(readBack, 41 * PlayerInvSync.PLAYER_SLOT_BYTES);
+            check(s41.itemHash() == 0x1234L && s41.count() == 1 && s41.metaId() == 5, "carried slot round-trip");
+
+            check(!rt.publishPlayerInventory(inv, 0), "identical inventory deduplicated");
+            checkEq(1, frame.getInt(HostAbi.HF_PLAYER_INV_GEN), "HF_PLAYER_INV_GEN unchanged on duplicate");
+
+            check(PlayerInvSync.encodeStackLe(inv, 0, 0xCAFEBABEL, 13, 64, 0), "update slot 0");
+            check(rt.publishPlayerInventory(inv, 0), "changed inventory published");
+            checkEq(2, frame.getInt(HostAbi.HF_PLAYER_INV_GEN), "HF_PLAYER_INV_GEN bumped to 2");
+
+            // Disconnect from remote A flushes remote A, clears world_dir, and clears inventory mirror.
+            rt.onDisconnect();
+            check(rt.worldDir() == null, "remote A disconnect clears worldDir");
+            checkEq("", b.configs.get("world_dir"), "remote A disconnect sends empty world_dir");
+            checkEq(2, saveDirs.size(), "remote A disconnect flushes HOOK_WORLD_SAVE");
+            checkEq(remoteA.toString(), saveDirs.get(1), "remote A disconnect flushed remote A dir");
+            checkEq(0L, frame.loadLongAcquire(HostAbi.HF_PLAYER_INV_ADDR), "disconnect clears HF_PLAYER_INV_ADDR");
+            checkEq(0, frame.getInt(HostAbi.HF_PLAYER_INV_GEN), "disconnect clears HF_PLAYER_INV_GEN");
+
+            // Re-publishing the same snapshot in a new world uses monotonic gen 3 (never collides with 2).
+            check(rt.publishPlayerInventory(inv, 0), "re-publish after disconnect succeeds");
+            checkEq(3, frame.getInt(HostAbi.HF_PLAYER_INV_GEN), "HF_PLAYER_INV_GEN stays monotonic across worlds");
+
+            // 4. Mc264Hooks registers Minecraft.disconnect tail hook on client only.
+            boolean sawDisconnect = false;
+            for (ClassFileHooker.Hook hk : Mc264Hooks.hooksFor(Mc264Hooks.CLS_MINECRAFT, false)) {
+                if ("disconnect".equals(hk.methodName())
+                    && "(Lnet/minecraft/client/gui/screens/Screen;ZZ)V".equals(hk.methodDesc())
+                    && "onClientDisconnect".equals(hk.targetName())) {
+                    sawDisconnect = true;
+                }
+            }
+            check(sawDisconnect, "Mc264Hooks wires Minecraft.disconnect -> onClientDisconnect on client");
+            check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_MINECRAFT, true).isEmpty(),
+                "Mc264Hooks skips Minecraft hooks on dedicated server");
+        } finally {
+            rt.shutdown();
+        }
+    }
+
     private static void testIssue155LiveSdkHostBridges(Path tmp) throws Exception {
         // 1. Host service capability masks for dedicated, remote client-only, and integrated hosts.
         checkEq(0x079DL, HostCoreRuntime.computeHostServiceCapsMask(true, false), "dedicated server excludes client-only SVC bits");

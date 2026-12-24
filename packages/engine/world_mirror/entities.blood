@@ -1094,8 +1094,29 @@ pub const MEM1_FLAG_COMMIT_PLAYERS: u16 = 1u16 << 1u16
 /// of `(vehicle_id: u64, passenger_id: u64)`) follows the entity records.
 pub const MEM1_FLAG_HAS_PASSENGERS: u16 = 1u16 << 2u16
 
+/// `MEM1` header flag bit 3: `player_count` 12-byte player XP records follow the entity and optional passenger records.
+pub const MEM1_FLAG_HAS_PLAYER_XP: u16 = 1u16 << 3u16
+
+/// `MEM1` header flag bit 4: a 4-byte count header plus `inv_count` 1,024-byte player inventory records follow.
+pub const MEM1_FLAG_HAS_PLAYER_INV: u16 = 1u16 << 4u16
+
 /// Fixed little-endian byte size of one trailing `MEM1` passenger-link record (`16` bytes).
 pub const MEM1_PASSENGER_LINK_BYTES: u64 = 16u64
+
+/// Fixed little-endian byte size of one `MEM1` player XP trailer record (`12` bytes).
+///
+/// Layout: `xp_level: i32 @ 0`, `xp_progress: f32 @ 4`, `xp_total: i32 @ 8`.
+pub const MEM1_PLAYER_XP_BYTES: u64 = 12u64
+
+/// Fixed little-endian byte size of the `MEM1` player inventory trailer header (`4` bytes).
+///
+/// Layout: `inv_count: u16 @ 0`, `pad: u16 @ 2`.
+pub const MEM1_PLAYER_INV_HEADER_BYTES: u64 = 4u64
+
+/// Fixed little-endian byte size of one `MEM1` player inventory trailer record (`1,024` bytes).
+///
+/// Layout: `entity_id: u64 @ 0`, `inv_gen: u32 @ 8`, `pad: u32 @ 12`, `slots: [u8; 1008] @ 16`.
+pub const MEM1_PLAYER_INV_BYTES: u64 = 16u64 + PLAYER_INV_SNAPSHOT_BYTES
 
 /// Fixed little-endian byte size of a `MEM1` batch header (`16` bytes).
 ///
@@ -1223,12 +1244,69 @@ pub fn encode_entity_mirror_entity(mut dst: [u8], off: u64, e: MirroredEntity) -
     true
 }
 
+/// Writes one 12-byte little-endian `MEM1` player XP trailer record at `off` in `dst`.
+/// Returns `false` if `dst` is too short.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_player_xp(
+    mut dst: [u8],
+    off: u64,
+    xp_level: i32,
+    xp_progress: f32,
+    xp_total: i32,
+) -> bool {
+    if off > dst.len() || dst.len() - off < MEM1_PLAYER_XP_BYTES {
+        return false
+    }
+    wire.put_i32_le(mut dst, off + 0u64, xp_level)
+    wire.put_f32_le(mut dst, off + 4u64, xp_progress)
+    wire.put_i32_le(mut dst, off + 8u64, xp_total)
+    true
+}
+
+/// Writes the 4-byte little-endian `MEM1` player inventory trailer header at `off` in `dst`.
+/// Returns `false` if `dst` is too short.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_player_inv_header(mut dst: [u8], off: u64, inv_count: u16) -> bool {
+    if off > dst.len() || dst.len() - off < MEM1_PLAYER_INV_HEADER_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, off + 0u64, inv_count)
+    wire.put_u16_le(mut dst, off + 2u64, 0u16)
+    true
+}
+
+/// Writes one 1,024-byte little-endian `MEM1` player inventory trailer record at `off` in `dst`.
+/// Returns `false` if `dst` is too short or `raw_1008.len() < PLAYER_INV_SNAPSHOT_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_player_inv(
+    mut dst: [u8],
+    off: u64,
+    entity_id: u64,
+    inv_gen: u32,
+    raw_1008: [u8],
+) -> bool {
+    if off > dst.len() || dst.len() - off < MEM1_PLAYER_INV_BYTES || raw_1008.len() < PLAYER_INV_SNAPSHOT_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, off + 0u64, entity_id)
+    wire.put_u32_le(mut dst, off + 8u64, inv_gen)
+    wire.put_u32_le(mut dst, off + 12u64, 0u32)
+    let i: u64 = 0u64
+    while i < PLAYER_INV_SNAPSHOT_BYTES {
+        dst[off + 16u64 + i] = raw_1008[i]
+        i += 1u64
+    }
+    true
+}
+
 /// Validates and decodes one `MEM1` batch frame into `em` and `pm`.
 ///
 /// Rejects malformed magic, truncated/trailing bytes, or counts exceeding `MAX_PLAYERS` /
 /// `MAX_ENTITIES`. Individual records with `entity_id == 0` or non-finite floats are skipped
 /// cleanly without aborting the batch. Existing player inventory `slots`, `inv_gen`, and
-/// `name` are preserved when updating poses for the same UUID.
+/// `name` are preserved when updating poses for the same UUID. Optional trailing XP
+/// (`MEM1_FLAG_HAS_PLAYER_XP`) and per-player inventory (`MEM1_FLAG_HAS_PLAYER_INV`)
+/// sections are applied after the entity records when their flag bits are set.
 pub fn decode_entity_mirror_batch(
     mut em: EntityMirror,
     mut pm: PlayerMirror,
@@ -1249,26 +1327,42 @@ pub fn decode_entity_mirror_batch(
     if pc > MAX_PLAYERS || ec > MAX_ENTITIES {
         return .None
     }
-    let base_len: u64 = MEM1_HEADER_BYTES + pc * MEM1_PLAYER_BYTES + ec * MEM1_ENTITY_BYTES
     let has_passengers: bool = (flags & MEM1_FLAG_HAS_PASSENGERS) != 0u16
+    let has_xp: bool = (flags & MEM1_FLAG_HAS_PLAYER_XP) != 0u16
+    let has_inv: bool = (flags & MEM1_FLAG_HAS_PLAYER_INV) != 0u16
+    let expected: u64 = MEM1_HEADER_BYTES + pc * MEM1_PLAYER_BYTES + ec * MEM1_ENTITY_BYTES
     let link_count: u64 = 0u64
     if has_passengers {
-        if raw.len() < base_len + 4u64 {
+        if raw.len() < expected + 4u64 {
             return .None
         }
-        link_count = wire.get_u32_le(raw, base_len).to_u64()
+        link_count = wire.get_u32_le(raw, expected).to_u64()
         if link_count > MAX_ENTITIES {
             return .None
         }
-        if raw.len() - (base_len + 4u64) != link_count * MEM1_PASSENGER_LINK_BYTES {
+        expected += 4u64 + link_count * MEM1_PASSENGER_LINK_BYTES
+    }
+    if has_xp {
+        expected += pc * MEM1_PLAYER_XP_BYTES
+    }
+    let inv_count: u64 = 0u64
+    if has_inv {
+        if raw.len() < expected + MEM1_PLAYER_INV_HEADER_BYTES {
             return .None
         }
-    } else if raw.len() != base_len {
+        inv_count = wire.get_u16_le(raw, expected).to_u64()
+        if inv_count > MAX_PLAYERS {
+            return .None
+        }
+        expected += MEM1_PLAYER_INV_HEADER_BYTES + inv_count * MEM1_PLAYER_INV_BYTES
+    }
+    if raw.len() != expected {
         return .None
     }
     if (flags & MEM1_FLAG_BEGIN_TICK_CLEAR) != 0u16 {
         clear_entities_all(mut em)
     }
+    let player_eids: [u64; 256] = [0u64; 256]
     let seen_players: [u64; 256] = [0u64; 256]
     let seen_count: u64 = 0u64
     let cur: u64 = MEM1_HEADER_BYTES
@@ -1288,6 +1382,7 @@ pub fn decode_entity_mirror_batch(
         let input_bits: u8 = raw[cur + 62u64] & RIDER_INPUT_MASK
         if upsert_player_pose(mut pm, eid, uuid_hi, uuid_lo, x, y, z, yaw, pitch, dim, selected_slot, game_mode) {
             let _ib: bool = set_player_input_bits(mut pm, eid, input_bits)
+            player_eids[pi] = eid
             if seen_count < MAX_PLAYERS {
                 seen_players[seen_count] = eid
                 seen_count += 1u64
@@ -1346,14 +1441,46 @@ pub fn decode_entity_mirror_batch(
         ki += 1u64
     }
     if has_passengers {
-        let lcur: u64 = base_len + 4u64
+        cur += 4u64
         let li: u64 = 0u64
         while li < link_count {
-            let vid: u64 = wire.get_u64_le(raw, lcur)
-            let pid: u64 = wire.get_u64_le(raw, lcur + 8u64)
+            let vid: u64 = wire.get_u64_le(raw, cur)
+            let pid: u64 = wire.get_u64_le(raw, cur + 8u64)
             let _lk: bool = set_passenger_link(mut em, vid, pid)
-            lcur += MEM1_PASSENGER_LINK_BYTES
+            cur += MEM1_PASSENGER_LINK_BYTES
             li += 1u64
+        }
+    }
+    if has_xp {
+        let xi: u64 = 0u64
+        while xi < pc {
+            let eid: u64 = player_eids[xi]
+            if eid != 0u64 {
+                let xp_lvl: i32 = wire.get_i32_le(raw, cur + 0u64)
+                let xp_prog: f32 = wire.get_f32_le(raw, cur + 4u64)
+                let xp_tot: i32 = wire.get_i32_le(raw, cur + 8u64)
+                let _xp_ok: bool = set_player_xp(mut pm, eid, xp_lvl, xp_prog, xp_tot)
+            }
+            cur += MEM1_PLAYER_XP_BYTES
+            xi += 1u64
+        }
+    }
+    if has_inv {
+        cur += MEM1_PLAYER_INV_HEADER_BYTES
+        let ii: u64 = 0u64
+        while ii < inv_count {
+            let eid: u64 = wire.get_u64_le(raw, cur + 0u64)
+            let inv_gen: u32 = wire.get_u32_le(raw, cur + 8u64)
+            if eid != 0u64 {
+                let _inv_ok: bool = decode_player_inv_snapshot(
+                    mut pm,
+                    eid,
+                    inv_gen,
+                    raw[cur + 16u64..cur + MEM1_PLAYER_INV_BYTES],
+                )
+            }
+            cur += MEM1_PLAYER_INV_BYTES
+            ii += 1u64
         }
     }
     .Some(EntityMirrorBatchHeader { flags, player_count, entity_count, tick })

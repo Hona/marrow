@@ -628,6 +628,7 @@ pub fn rt_save_blob_get(core: RuntimeCore, slot: u32, key: u64, mut out: [u8]) -
 /// completes. Idempotent when already borrowed. Pair with `rt_return_live_world` or
 /// `rt_commit_live_world_to_core` before calling `rt_save_world_blobs` or `rt_load_world_blobs`.
 pub fn rt_borrow_live_world(mut core: RuntimeCore, mut b: HostBridge) {
+    b.has_game_dir = core.game_dir.len() > 0u64
     if core.world_borrowed_to_bridge || b.world_borrowed {
         if core.world_borrowed_to_bridge && b.world_borrowed {
             wsave_sync_borrowed_bridge(mut core, mut b)
@@ -700,6 +701,7 @@ pub fn rt_sync_live_world_from_frame(
     let is_sim: bool = (frame_addr == 0u64)
         || (!routes.is_dual && (live_flags & wire.HOST_FLAG_HEADLESS) != 0u32)
     b.is_headless_sim = is_sim
+    b.has_game_dir = core.game_dir.len() > 0u64
 
     if core.world_borrowed_to_bridge && b.world_borrowed {
         wsave_sync_borrowed_bridge(mut core, mut b)

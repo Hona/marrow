@@ -2278,6 +2278,68 @@ test "mem1 batch round-trip preserves player inventory and sweeps entities on ti
     assert entity_count(em) == 2u64
 }
 
+test "MEM1 optional player XP and inventory trailers decode, clamp, and reject truncation" {
+    let em: EntityMirror = EntityMirror.new()
+    let pm: PlayerMirror = PlayerMirror.new()
+    let p1: u64 = (1u64 << 32u64) | 21u64
+    let p2: u64 = (1u64 << 32u64) | 22u64
+
+    // 16 + 2*64 + 0*136 + 2*12 = 168 bytes.
+    let xp_buf: [u8; 168] = [0u8; 168]
+    let fl: u16 = MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_COMMIT_PLAYERS | MEM1_FLAG_HAS_PLAYER_XP
+    assert encode_entity_mirror_header(mut xp_buf, 0u64, fl, 2u16, 0u32, 7u32)
+    assert encode_entity_mirror_player(mut xp_buf, 16u64, p1, 10u64, 11u64, 1.0f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32, 0i32, 3u8, GAME_MODE_SURVIVAL)
+    assert encode_entity_mirror_player(mut xp_buf, 80u64, p2, 20u64, 21u64, 5.0f64, 64.0f64, 6.0f64, 0.0f32, 0.0f32, 0i32, 7u8, GAME_MODE_CREATIVE)
+    assert encode_entity_mirror_player_xp(mut xp_buf, 144u64, 30i32, 0.75f32, 1395i32)
+    // Out-of-range values for p2 clamp cleanly.
+    assert encode_entity_mirror_player_xp(mut xp_buf, 156u64, -5i32, 1.5f32, -99i32)
+
+    // Truncated XP trailer is rejected.
+    assert decode_entity_mirror_batch(mut em, mut pm, xp_buf[0u64..167u64]) is .None
+    assert decode_entity_mirror_batch(mut em, mut pm, xp_buf).is_some()
+
+    let .Some(gp1) = get_player(pm, p1) else { assert false; return }
+    assert gp1.xp_level == 30i32 && gp1.xp_progress == 0.75f32 && gp1.xp_total == 1395i32
+    let .Some(gp2) = get_player(pm, p2) else { assert false; return }
+    assert gp2.xp_level == 0i32 && gp2.xp_progress == 1.0f32 && gp2.xp_total == 0i32
+
+    // Non-finite progress clamps to 0.0.
+    assert set_player_xp(mut pm, p2, 4i32, f32.from_bits(0x7FC0_0000u32), 40i32)
+    let .Some(gp2_nan) = get_player(pm, p2) else { assert false; return }
+    assert gp2_nan.xp_level == 4i32 && gp2_nan.xp_progress == 0.0f32 && gp2_nan.xp_total == 40i32
+
+    // Inventory-only MEM1 batch: 16 + 4 + 1024 = 1044 bytes.
+    let raw_inv: [u8; 1008] = [0u8; 1008]
+    assert encode_stack_le(mut raw_inv, 0u64, MirrorStack { item_hash: 0xABCDu64, count: 16i32, max_stack: 64i32, meta_id: 0u32 })
+    assert encode_stack_le(mut raw_inv, 40u64 * 24u64, MirrorStack { item_hash: 0x9999u64, count: 1i32, max_stack: 1i32, meta_id: 12u32 })
+    let inv_buf: [u8; 1044] = [0u8; 1044]
+    assert encode_entity_mirror_header(mut inv_buf, 0u64, MEM1_FLAG_HAS_PLAYER_INV, 0u16, 0u32, 8u32)
+    assert encode_entity_mirror_player_inv_header(mut inv_buf, 16u64, 1u16)
+    assert encode_entity_mirror_player_inv(mut inv_buf, 20u64, p1, 5u32, raw_inv)
+
+    // Truncated inventory trailer rejected.
+    assert decode_entity_mirror_batch(mut em, mut pm, inv_buf[0u64..19u64]) is .None
+    assert decode_entity_mirror_batch(mut em, mut pm, inv_buf[0u64..1043u64]) is .None
+    assert decode_entity_mirror_batch(mut em, mut pm, inv_buf).is_some()
+
+    let .Some(s0) = get_player_slot(pm, p1, 0u8) else { assert false; return }
+    assert s0.item_hash == 0xABCDu64 && s0.count == 16i32 && s0.max_stack == 64i32
+    let .Some(s40) = get_player_slot(pm, p1, 40u8) else { assert false; return }
+    assert s40.item_hash == 0x9999u64 && s40.count == 1i32 && s40.meta_id == 12u32
+
+    // Same inv_gen deduplicates and does not overwrite.
+    assert encode_stack_le(mut raw_inv, 0u64, MirrorStack { item_hash: 0x1111u64, count: 2i32, max_stack: 64i32, meta_id: 0u32 })
+    assert encode_entity_mirror_player_inv(mut inv_buf, 20u64, p1, 5u32, raw_inv)
+    assert decode_entity_mirror_batch(mut em, mut pm, inv_buf).is_some()
+    let .Some(s0_same) = get_player_slot(pm, p1, 0u8) else { assert false; return }
+    assert s0_same.item_hash == 0xABCDu64 && s0_same.count == 16i32
+
+    // UUID identity change on the same entity_id resets XP and inventory.
+    assert upsert_player_pose(mut pm, p1, 99u64, 100u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, GAME_MODE_SURVIVAL)
+    let .Some(gp1_new) = get_player(pm, p1) else { assert false; return }
+    assert gp1_new.xp_level == 0i32 && gp1_new.xp_progress == 0.0f32 && gp1_new.xp_total == 0i32 && gp1_new.inv_gen == 0u32
+}
+
 test "entity_raycast handles hits, misses, ignore_id, and non-finite inputs" {
     let em: EntityMirror = EntityMirror.new()
     assert entity_raycast(em, 0i32, 0.0f64, 65.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 20.0f64, 0u64) is .None
