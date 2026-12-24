@@ -35,6 +35,11 @@
 @interface MsysMtlPipeEntry : NSObject
 @property (nonatomic, strong) id<MTLRenderPipelineState> pso;
 @property (nonatomic, strong) id<MTLDepthStencilState> dss;
+@property (nonatomic, assign) MTLCompareFunction depthCmp;
+@property (nonatomic, assign) BOOL depthWrite;
+@property (nonatomic, assign) BOOL hasStencil;
+@property (nonatomic, assign) uint32_t stencilRefFront;
+@property (nonatomic, assign) uint32_t stencilRefBack;
 @property (nonatomic, assign) MTLPrimitiveType prim;
 @property (nonatomic, assign) BOOL isFan;
 @property (nonatomic, assign) MTLTriangleFillMode fill;
@@ -814,6 +819,8 @@ int32_t msys_mtl_compile_pipeline_mrt(
         MsysMtlPipeEntry *pe = [MsysMtlPipeEntry new];
         pe.pso = pso;
         pe.dss = dss;
+        pe.depthCmp = dsd.depthCompareFunction;
+        pe.depthWrite = dsd.depthWriteEnabled;
         pe.prim = prim;
         pe.isFan = is_fan;
         pe.fill = desc->wireframe ? MTLTriangleFillModeLines : MTLTriangleFillModeFill;
@@ -866,11 +873,22 @@ int32_t msys_mtl_begin_render_pass(const MsysMtlRenderPassDesc *desc, const Msys
             if (!de) return MSYS_MTL_ERR_INVALID_HANDLE;
             if ((de.usage & MSYS_MTL_TEX_RENDER_ATTACHMENT) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
             int lok = 0, sok = 0;
-            rpd.depthAttachment.texture = de.tex;
-            rpd.depthAttachment.loadAction = map_load(desc->depth_load_op, &lok);
-            rpd.depthAttachment.storeAction = map_store(desc->depth_store_op, &sok);
+            MTLLoadAction la = map_load(desc->depth_load_op, &lok);
+            MTLStoreAction sa = map_store(desc->depth_store_op, &sok);
             if (!lok || !sok) return MSYS_MTL_ERR_INVALID_ARG;
-            rpd.depthAttachment.clearDepth = desc->clear_depth;
+            MTLPixelFormat dpf = de.tex.pixelFormat;
+            if (dpf != MTLPixelFormatStencil8) {
+                rpd.depthAttachment.texture = de.tex;
+                rpd.depthAttachment.loadAction = la;
+                rpd.depthAttachment.storeAction = sa;
+                rpd.depthAttachment.clearDepth = desc->clear_depth;
+            }
+            if (dpf == MTLPixelFormatDepth32Float_Stencil8 || dpf == MTLPixelFormatStencil8) {
+                rpd.stencilAttachment.texture = de.tex;
+                rpd.stencilAttachment.loadAction = la;
+                rpd.stencilAttachment.storeAction = sa;
+                rpd.stencilAttachment.clearStencil = desc->clear_stencil & 0xFFu;
+            }
         }
         id<MTLCommandBuffer> cb = ensure_cmd();
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
@@ -905,6 +923,7 @@ int32_t msys_mtl_set_pipeline(uint64_t pipe_id) {
     if (!pe) return MSYS_MTL_ERR_INVALID_HANDLE;
     [g_enc setRenderPipelineState:pe.pso];
     if (pe.dss) [g_enc setDepthStencilState:pe.dss];
+    if (pe.hasStencil) [g_enc setStencilFrontReferenceValue:pe.stencilRefFront backReferenceValue:pe.stencilRefBack];
     [g_enc setTriangleFillMode:pe.fill];
     [g_enc setCullMode:pe.cull];
     g_bound_pipe = pe;
@@ -1541,6 +1560,58 @@ int32_t msys_mtl_clear_color_texture(uint64_t tex_id, float r, float g, float b,
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
         if (!enc) return MSYS_MTL_ERR_OUT_OF_MEMORY;
         [enc endEncoding];
+        return MSYS_MTL_OK;
+    }
+}
+
+static MTLStencilOperation map_stencil_op(uint32_t op, int *ok) {
+    *ok = 1;
+    switch (op) {
+        case 0: return MTLStencilOperationKeep;
+        case 1: return MTLStencilOperationZero;
+        case 2: return MTLStencilOperationReplace;
+        case 3: return MTLStencilOperationIncrementClamp;
+        case 4: return MTLStencilOperationDecrementClamp;
+        case 5: return MTLStencilOperationInvert;
+        case 6: return MTLStencilOperationIncrementWrap;
+        case 7: return MTLStencilOperationDecrementWrap;
+        default: *ok = 0; return MTLStencilOperationKeep;
+    }
+}
+
+static MTLStencilDescriptor *make_stencil_desc(const MsysMtlStencilFace *f) {
+    int ok1 = 0, ok2 = 0, ok3 = 0, ok4 = 0;
+    MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+    sd.stencilFailureOperation = map_stencil_op(f->fail_op, &ok1);
+    sd.depthStencilPassOperation = map_stencil_op(f->pass_op, &ok2);
+    sd.depthFailureOperation = map_stencil_op(f->depth_fail_op, &ok3);
+    sd.stencilCompareFunction = map_compare(f->compare, &ok4);
+    if (!ok1 || !ok2 || !ok3 || !ok4) return nil;
+    sd.readMask = f->read_mask & 0xFFu;
+    sd.writeMask = f->write_mask & 0xFFu;
+    return sd;
+}
+
+int32_t msys_mtl_set_pipeline_stencil(uint64_t pipe_id, const MsysMtlStencilFace *front, const MsysMtlStencilFace *back) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (!front || !back) return MSYS_MTL_ERR_INVALID_ARG;
+        MsysMtlPipeEntry *pe = dict_get(g_pipes, pipe_id);
+        if (!pe) return MSYS_MTL_ERR_INVALID_HANDLE;
+        MTLStencilDescriptor *fs = make_stencil_desc(front);
+        MTLStencilDescriptor *bs = make_stencil_desc(back);
+        if (!fs || !bs) return MSYS_MTL_ERR_INVALID_ARG;
+        MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+        dsd.depthCompareFunction = pe.depthCmp;
+        dsd.depthWriteEnabled = pe.depthWrite;
+        dsd.frontFaceStencil = fs;
+        dsd.backFaceStencil = bs;
+        id<MTLDepthStencilState> dss = [g_dev newDepthStencilStateWithDescriptor:dsd];
+        if (!dss) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        pe.dss = dss;
+        pe.hasStencil = YES;
+        pe.stencilRefFront = front->reference & 0xFFu;
+        pe.stencilRefBack = back->reference & 0xFFu;
         return MSYS_MTL_OK;
     }
 }

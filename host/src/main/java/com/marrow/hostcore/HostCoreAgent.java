@@ -722,6 +722,19 @@ public final class HostCoreAgent {
                 } catch (ReflectiveOperationException e) {
                     throw new IllegalStateException("Failed to initialize Mc264Adapter", e);
                 }
+                String osName = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+                boolean wantMetal = !ded && osName.contains("mac")
+                    && !"false".equalsIgnoreCase(System.getProperty("marrow.metal"))
+                    && (Boolean.getBoolean("marrow.metal") || System.getProperty("marrow.metal.dylib") != null);
+                if (wantMetal) {
+                    try {
+                        Class<?> mba = Class.forName("com.marrow.mc264.metal.MetalBackendAgent");
+                        mba.getMethod("premain", String.class, Instrumentation.class).invoke(null, null, inst);
+                        diag264.info("MC264_METAL_READY", "Registered native MetalBackendAgent (no fallback)");
+                    } catch (ReflectiveOperationException e) {
+                        throw new IllegalStateException("Failed to register MetalBackendAgent on macOS", e);
+                    }
+                }
                 adapterTransformer = tx264;
                 inst.addTransformer(tx264, false);
                 registeredAdapterTx = tx264;

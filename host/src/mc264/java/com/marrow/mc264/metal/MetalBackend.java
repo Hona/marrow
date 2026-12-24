@@ -794,10 +794,19 @@ public final class MetalBackend implements GpuBackend {
                         vlib, flib, vm.entryPoint(), fm.entryPoint(),
                         MetalNative.mapFormat(dFmt),
                         topo, ci.polygonMode() == PolygonMode.WIREFRAME, ci.cull(),
-                        dFmt != null && ds != null, dFmt != null && ds != null && ds.writeDepth(),
-                        (dFmt != null && ds != null) ? ds.depthTest().ordinal() : 0,
+                        dFmt != null && dFmt.hasDepthAspect() && ds != null,
+                        dFmt != null && dFmt.hasDepthAspect() && ds != null && ds.writeDepth(),
+                        (dFmt != null && dFmt.hasDepthAspect() && ds != null) ? ds.depthTest().ordinal() : 0,
                         ci.pushConstantsSize(), vbs, vbList.size(), vas, vaList.size(), cts, colorCount
                     );
+                    if (dFmt != null && dFmt.hasStencilAspect() && ds != null && ds.stencilTest() != null) {
+                        var st = ds.stencilTest();
+                        MemorySegment sf = arena.allocate(28, 4);
+                        MemorySegment sb = arena.allocate(28, 4);
+                        writeStencilFace(sf, st.front());
+                        writeStencilFace(sb, st.back());
+                        mtl.setPipelineStencil(pid, sf, sb);
+                    }
                 }
                 int maxB = -1;
                 for (var u : ci.uniforms()) {
@@ -821,6 +830,16 @@ public final class MetalBackend implements GpuBackend {
                 throw ex;
             }
             return () -> pipe;
+        }
+
+        private static void writeStencilFace(MemorySegment seg, com.mojang.renderpearl.api.pipeline.StencilTest.PerFace f) {
+            seg.set(ValueLayout.JAVA_INT, 0, f.fail().ordinal());
+            seg.set(ValueLayout.JAVA_INT, 4, f.pass().ordinal());
+            seg.set(ValueLayout.JAVA_INT, 8, f.depthFail().ordinal());
+            seg.set(ValueLayout.JAVA_INT, 12, f.compare().ordinal());
+            seg.set(ValueLayout.JAVA_INT, 16, Byte.toUnsignedInt(f.compareMask()));
+            seg.set(ValueLayout.JAVA_INT, 20, Byte.toUnsignedInt(f.writeMask()));
+            seg.set(ValueLayout.JAVA_INT, 24, Byte.toUnsignedInt(f.reference()));
         }
 
         @Override public void close() { transientMem.closeAll(); mtl.shutdown(); }

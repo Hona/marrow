@@ -291,6 +291,17 @@ int32_t msys_mtl_compile_pipeline_mrt(
     const MsysMtlVertexAttr *vas, uint32_t va_count,
     const MsysMtlColorTargetDesc *targets, uint32_t target_count,
     uint64_t *out_id);
+typedef struct MsysMtlStencilFace {
+    uint32_t fail_op;       // 0=Keep,1=Zero,2=Replace,3=IncClamp,4=DecClamp,5=Invert,6=IncWrap,7=DecWrap
+    uint32_t pass_op;
+    uint32_t depth_fail_op;
+    uint32_t compare;       // 0=Always..7=Never (matches depth_compare)
+    uint32_t read_mask;
+    uint32_t write_mask;
+    uint32_t reference;
+} MsysMtlStencilFace;
+
+int32_t msys_mtl_set_pipeline_stencil(uint64_t pipe_id, const MsysMtlStencilFace *front, const MsysMtlStencilFace *back);
 int32_t msys_mtl_set_depth_bias(float depth_bias, float slope_scale, float clamp);
 int32_t msys_mtl_destroy_pipeline(uint64_t id);
 

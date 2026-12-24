@@ -37,7 +37,7 @@ public final class MetalNative {
     private final MethodHandle createTex, destroyTex, createView, destroyView, writeTex, readTex, createSamp, destroySamp;
     private final MethodHandle clearColor, clearDepth, clearStencil, copyTexToBuf, copyBufToTex, copyTexToTex;
     public static final int VBO_SLOT_BASE = 16;
-    private final MethodHandle createLib, destroyLib, compilePipe, compilePipeEx, compilePipeMrt, destroyPipe;
+    private final MethodHandle createLib, destroyLib, compilePipe, compilePipeEx, compilePipeMrt, setPipeStencil, destroyPipe;
     private final MethodHandle beginPass, endPass, setPipe, setDepthBias, setUbo, setTexelBuf, setTex, pushConst, setVp, enScissor, disScissor;
     private final MethodHandle setVbo, setIbo, draw, drawIdx, drawInd, drawIdxInd;
     private final MethodHandle submit, createFence, waitFence, destroyFence, cfgLayer, presentLayer, replayMrhi;
@@ -82,6 +82,7 @@ public final class MetalNative {
         compilePipe = fn(lk, sym, "msys_mtl_compile_pipeline", FunctionDescriptor.of(I32, PTR, PTR));
         compilePipeEx = fn(lk, sym, "msys_mtl_compile_pipeline_ex", FunctionDescriptor.of(I32, PTR, PTR, I32, PTR, I32, PTR, PTR));
         compilePipeMrt = fn(lk, sym, "msys_mtl_compile_pipeline_mrt", FunctionDescriptor.of(I32, PTR, PTR, I32, PTR, I32, PTR, I32, PTR));
+        setPipeStencil = fn(lk, sym, "msys_mtl_set_pipeline_stencil", FunctionDescriptor.of(I32, I64, PTR, PTR));
         destroyPipe = fn(lk, sym, "msys_mtl_destroy_pipeline", FunctionDescriptor.of(I32, I64));
 
         beginPass = fn(lk, sym, "msys_mtl_begin_render_pass", FunctionDescriptor.of(I32, PTR, PTR, I32));
@@ -425,6 +426,9 @@ public final class MetalNative {
             check((int) compilePipeMrt.invokeExact(d, vbs, vbCount, vas, vaCount, targets, targetCount, out), "compile_pipeline_mrt");
             return out.get(I64, 0);
         } catch (Throwable t) { throw wrap(t); }
+    }
+    public void setPipelineStencil(long pipeId, MemorySegment front, MemorySegment back) {
+        try { check((int) setPipeStencil.invokeExact(pipeId, front, back), "set_pipeline_stencil"); } catch (Throwable t) { throw wrap(t); }
     }
     public void setDepthBias(float constant, float slope, float clamp) {
         try { check((int) setDepthBias.invokeExact(constant, slope, clamp), "set_depth_bias"); } catch (Throwable t) { throw wrap(t); }

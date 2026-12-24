@@ -243,5 +243,57 @@
       "chunks_settled": true,
       "verify_png_bytes": 690828
     }
+  },
+  "diagnostics": {
+    "recorded_at": "2026-12-24T05:05:00Z",
+    "moltenvk_async_check_8s": {
+      "env": {
+        "MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS": "0",
+        "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS": "1"
+      },
+      "frames": 2239,
+      "avg_fps": 279.8,
+      "med_fps": 281.6,
+      "p1_low_fps": 109.9,
+      "min_ms": 1.6,
+      "default_comparison": {
+        "frames": 2261,
+        "avg_fps": 282.5,
+        "med_fps": 288.1,
+        "p1_low_fps": 149.8,
+        "min_ms": 1.648
+      }
+    },
+    "metal_cooled_8s_strict_fence": {
+      "pre_pr94": {
+        "frames": 10767,
+        "avg_fps": 1345.8,
+        "med_fps": 1383.8,
+        "p1_low_fps": 387.9,
+        "min_ms": 0.198
+      },
+      "post_pr94": {
+        "frames": 11625,
+        "avg_fps": 1453,
+        "med_fps": 1497.3,
+        "p1_low_fps": 743.5,
+        "min_ms": 0.197
+      },
+      "with_gpu_stats": {
+        "frames": 9827,
+        "avg_fps": 1228.3,
+        "med_fps": 1243.6,
+        "p1_low_fps": 573.5,
+        "min_ms": 0.219,
+        "gpu_cmdbuf_waits": 96102,
+        "gpu_avg_ms": 0.869,
+        "gpu_min_ms": 0.154,
+        "gpu_max_ms": 5.571
+      }
+    },
+    "main_thread_sample_2s": {
+      "metal_native": "492/660 (74.5%) in msys_mtl_wait_fence -> -[_MTLCommandBuffer waitUntilCompleted]",
+      "vulkan_moltenvk": "565/792 (71.3%) in libMoltenVK.dylib -> std::condition_variable::__do_timed_wait"
+    }
   }
 }
