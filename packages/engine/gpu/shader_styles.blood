@@ -266,8 +266,8 @@ pub fn profile_spec(p: u8) -> QualityProfileSpec {
             gi_steps: 0u32,
             cloud_steps: 6u32,
             vol_steps: 0u32,
-            ssr_steps: 6u32,
-            bloom_levels: 3u32,
+            ssr_steps: 0u32,
+            bloom_levels: 2u32,
             taa_enabled: false,
         },
         1u8 => QualityProfileSpec {

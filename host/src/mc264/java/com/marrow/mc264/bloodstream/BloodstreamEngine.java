@@ -1143,7 +1143,7 @@ public final class BloodstreamEngine implements AutoCloseable {
         // Snapshot mainColor -> prevFinalTex when transitions are enabled and no sweep is active
         // (keeps prevFinalTex frozen for the duration of an active transition sweep).
         if (st.transMode() != 0 && !st.transActive()
-            && (!targets.hasPrevFinal || st.drawerOpen() || (nowNs - lastPrevFinalNs) >= PREV_FINAL_IDLE_INTERVAL_NS)) {
+            && (!targets.hasPrevFinal || !historyValid || st.drawerOpen() || (nowNs - lastPrevFinalNs) >= PREV_FINAL_IDLE_INTERVAL_NS)) {
             GpuTexture dst = targets.ensurePrevFinalTex(device, mainColorFmt);
             encoder.copyTextureToTexture(mainColorView.texture(), dst, 0, 0, 0, 0, 0, w, h);
             targets.hasPrevFinal = true;

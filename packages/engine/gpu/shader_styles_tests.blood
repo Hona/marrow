@@ -235,7 +235,7 @@ test "quality profile specs, names, ids, clamping, and parsing match contract" {
     assert f.shadow_atlas_w == 1024u32 && f.shadow_atlas_h == 1024u32 && f.cascades == 1u32
     assert f.shadow_dist_m == 96.0f32 && f.shadow_taps == 4u32 && !f.use_pcss && !f.gi_enabled
     assert f.gi_slices == 0u32 && f.gi_steps == 0u32
-    assert f.cloud_steps == 6u32 && f.vol_steps == 0u32 && f.ssr_steps == 6u32 && f.bloom_levels == 3u32 && !f.taa_enabled
+    assert f.cloud_steps == 6u32 && f.vol_steps == 0u32 && f.ssr_steps == 0u32 && f.bloom_levels == 2u32 && !f.taa_enabled
 
     let p: QualityProfileSpec = profile_spec(PROFILE_PULSE)
     assert p.gi_enabled && p.gi_slices == 1u32 && p.gi_steps == 4u32
