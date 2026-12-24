@@ -208,7 +208,7 @@ fi
 
 # 3. Package marrow-agent-core.jar and validate it.
 cp "$BRIDGE_JAR" "$AGENT_CLASSES/META-INF/marrow-bridge-core.jar"
-printf 'Manifest-Version: 1.0\nPremain-Class: com.marrow.hostcore.HostCoreAgent\nAgent-Class: com.marrow.hostcore.HostCoreAgent\nMain-Class: com.marrow.hostcore.HostCoreAgent\nBoot-Class-Path: marrow-bridge-core.jar\nClass-Path: marrow-bridge-core.jar\nEnable-Native-Access: ALL-UNNAMED\n\n' > "$MANIFEST"
+printf 'Manifest-Version: 1.0\nPremain-Class: com.marrow.hostcore.HostCoreAgent\nAgent-Class: com.marrow.hostcore.HostCoreAgent\nMain-Class: com.marrow.hostcore.HostCoreAgent\nBoot-Class-Path: marrow-bridge-core.jar\nClass-Path: marrow-bridge-core.jar\nCan-Retransform-Classes: true\nEnable-Native-Access: ALL-UNNAMED\n\n' > "$MANIFEST"
 "$JAR" --create --file "$AGENT_JAR" --manifest "$MANIFEST" -C "$AGENT_CLASSES" .
 "$JAR" --validate --file "$AGENT_JAR"
 

@@ -22,6 +22,7 @@ public final class Mc264Hooks {
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
     public static final String CLS_MINECRAFT = "net/minecraft/client/Minecraft";
+    public static final String CLS_WINDOW = "com/mojang/blaze3d/platform/Window";
     public static final String CLS_CAMERA = "net/minecraft/client/Camera";
     public static final String CLS_GAME_RENDERER = "net/minecraft/client/renderer/GameRenderer";
     public static final String CLS_GUI = "net/minecraft/client/gui/Gui";
@@ -202,6 +203,15 @@ public final class Mc264Hooks {
                 ADAPTER, "onRegisterEntityRenderers",
                 "(Lnet/minecraft/core/WritableRegistry;)V",
                 Arg.aload(0))
+        ),
+        CLS_WINDOW, List.of(
+            Hook.head(
+                "createWindow",
+                "(Lcom/mojang/renderpearl/api/device/GpuBackend;IILjava/lang/String;)J",
+                ADAPTER, "onBeforeWindowCreate", "()V"),
+            Hook.head(
+                "show", "()V",
+                ADAPTER, "onBeforeWindowShow", "()V")
         )
     );
 

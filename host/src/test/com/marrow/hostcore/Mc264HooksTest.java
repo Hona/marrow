@@ -1,10 +1,29 @@
 package com.marrow.hostcore;
 
+import com.marrow.bridge.MarrowBridge;
+import java.io.File;
 import java.io.InputStream;
+import java.lang.classfile.Attributes;
+import java.lang.classfile.ClassBuilder;
+import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassHierarchyResolver;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.FieldModel;
+import java.lang.classfile.attribute.ConstantValueAttribute;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDescs;
+import java.lang.constant.MethodTypeDesc;
+import java.lang.instrument.Instrumentation;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -133,6 +152,555 @@ public final class Mc264HooksTest {
         check(d.modelId() == 7 && d.lootTableId() == 8 && d.mapColor() == 0xFF884422, "block ids/color");
     }
 
+    private static final class IsolatedSdlLoader extends ClassLoader {
+        private final Map<String, byte[]> classes;
+
+        IsolatedSdlLoader(ClassLoader parent, Map<String, byte[]> classes) {
+            super(parent);
+            this.classes = classes;
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> existing = findLoadedClass(name);
+                if (existing == null) {
+                    byte[] bytes = classes.get(name);
+                    if (bytes != null) {
+                        existing = defineClass(name, bytes, 0, bytes.length);
+                    } else {
+                        return super.loadClass(name, resolve);
+                    }
+                }
+                if (resolve) {
+                    resolveClass(existing);
+                }
+                return existing;
+            }
+        }
+    }
+
+    private static void emitIncCalls(ClassBuilder cb, ClassDesc owner, String name, String desc, char retKind) {
+        int pubStatic = ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC;
+        cb.withMethodBody(name, MethodTypeDesc.ofDescriptor(desc), pubStatic, code -> {
+            code.getstatic(owner, "calls", ConstantDescs.CD_int);
+            code.iconst_1();
+            code.iadd();
+            code.putstatic(owner, "calls", ConstantDescs.CD_int);
+            switch (retKind) {
+                case 'V' -> code.return_();
+                case 'Z' -> {
+                    code.iconst_0();
+                    code.ireturn();
+                }
+                case 'J' -> {
+                    code.loadConstant(0xDEADL);
+                    code.lreturn();
+                }
+                case 'S' -> {
+                    code.loadConstant("OS_CLIPBOARD_LEAK");
+                    code.areturn();
+                }
+                default -> throw new IllegalArgumentException("Unexpected retKind: " + retKind);
+            }
+        });
+    }
+
+    private static byte[] buildEmptyStub(String internalName) {
+        return ClassFile.of().build(ClassDesc.ofInternalName(internalName), cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withVersion(ClassFile.JAVA_8_VERSION, 0);
+        });
+    }
+
+    private static byte[] buildSyntheticSdlProperties() {
+        ClassDesc owner = ClassDesc.ofInternalName("org/lwjgl/sdl/SDLProperties");
+        ClassDesc cdMap = ClassDesc.ofInternalName("java/util/Map");
+        ClassDesc cdHashMap = ClassDesc.ofInternalName("java/util/HashMap");
+        int pubStatic = ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC;
+        return ClassFile.of().build(owner, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withVersion(ClassFile.JAVA_8_VERSION, 0);
+            cb.withField("calls", ConstantDescs.CD_int, pubStatic);
+            cb.withField("lastPropsId", ConstantDescs.CD_int, pubStatic);
+            cb.withField("recorded", cdMap, pubStatic);
+            cb.withMethodBody("<clinit>", MethodTypeDesc.ofDescriptor("()V"), ClassFile.ACC_STATIC, code -> {
+                code.new_(cdHashMap);
+                code.dup();
+                code.invokespecial(cdHashMap, "<init>", MethodTypeDesc.ofDescriptor("()V"));
+                code.putstatic(owner, "recorded", cdMap);
+                code.return_();
+            });
+            cb.withMethodBody(
+                "SDL_SetBooleanProperty",
+                MethodTypeDesc.ofDescriptor("(ILjava/lang/CharSequence;Z)Z"),
+                pubStatic,
+                code -> {
+                    code.getstatic(owner, "calls", ConstantDescs.CD_int);
+                    code.iconst_1();
+                    code.iadd();
+                    code.putstatic(owner, "calls", ConstantDescs.CD_int);
+                    code.iload(0);
+                    code.putstatic(owner, "lastPropsId", ConstantDescs.CD_int);
+                    code.getstatic(owner, "recorded", cdMap);
+                    code.aload(1);
+                    code.invokevirtual(ConstantDescs.CD_Object, "toString", MethodTypeDesc.ofDescriptor("()Ljava/lang/String;"));
+                    code.iload(2);
+                    code.invokestatic(ConstantDescs.CD_Boolean, "valueOf", MethodTypeDesc.ofDescriptor("(Z)Ljava/lang/Boolean;"));
+                    code.invokeinterface(cdMap, "put", MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"));
+                    code.pop();
+                    code.iconst_1();
+                    code.ireturn();
+                });
+        });
+    }
+
+    private static byte[] buildSyntheticSdlVideo(boolean includeShow) {
+        ClassDesc owner = ClassDesc.ofInternalName(HostCoreAgent.SDL_VIDEO_INTERNAL_NAME);
+        int pubStatic = ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC;
+        return ClassFile.of().build(owner, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withVersion(ClassFile.JAVA_8_VERSION, 0);
+            cb.withField("calls", ConstantDescs.CD_int, pubStatic);
+            cb.withField("lastFlags", ConstantDescs.CD_long, pubStatic);
+            cb.withField("lastProps", ConstantDescs.CD_int, pubStatic);
+            for (String desc : new String[] { "(Ljava/lang/CharSequence;IIJ)J", "(Ljava/nio/ByteBuffer;IIJ)J" }) {
+                cb.withMethodBody("SDL_CreateWindow", MethodTypeDesc.ofDescriptor(desc), pubStatic, code -> {
+                    code.lload(3);
+                    code.putstatic(owner, "lastFlags", ConstantDescs.CD_long);
+                    code.loadConstant(101L);
+                    code.lreturn();
+                });
+            }
+            cb.withMethodBody("nSDL_CreateWindow", MethodTypeDesc.ofDescriptor("(JIIJ)J"), pubStatic, code -> {
+                code.lload(4);
+                code.putstatic(owner, "lastFlags", ConstantDescs.CD_long);
+                code.loadConstant(102L);
+                code.lreturn();
+            });
+            cb.withMethodBody("SDL_CreateWindowWithProperties", MethodTypeDesc.ofDescriptor("(I)J"), pubStatic, code -> {
+                code.iload(0);
+                code.putstatic(owner, "lastProps", ConstantDescs.CD_int);
+                code.loadConstant(103L);
+                code.lreturn();
+            });
+            if (includeShow) {
+                emitIncCalls(cb, owner, "SDL_ShowWindow", "(J)Z", 'Z');
+            }
+            emitIncCalls(cb, owner, "SDL_RaiseWindow", "(J)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_RestoreWindow", "(J)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_MaximizeWindow", "(J)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_FlashWindow", "(JI)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_SetWindowMouseGrab", "(JZ)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_SetWindowKeyboardGrab", "(JZ)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_SetWindowFullscreen", "(JZ)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_SetWindowFullscreenMode", "(JLorg/lwjgl/sdl/SDL_DisplayMode;)Z", 'Z');
+            emitIncCalls(cb, owner, "nSDL_SetWindowFullscreenMode", "(JJ)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_SetWindowFocusable", "(JZ)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_SetWindowAlwaysOnTop", "(JZ)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_ShowWindowSystemMenu", "(JII)Z", 'Z');
+        });
+    }
+
+    private static byte[] buildSyntheticSdlMouse(boolean includeWarp) {
+        ClassDesc owner = ClassDesc.ofInternalName(HostCoreAgent.SDL_MOUSE_INTERNAL_NAME);
+        int pubStatic = ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC;
+        return ClassFile.of().build(owner, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withVersion(ClassFile.JAVA_8_VERSION, 0);
+            cb.withField("calls", ConstantDescs.CD_int, pubStatic);
+            if (includeWarp) {
+                emitIncCalls(cb, owner, "SDL_WarpMouseInWindow", "(JFF)V", 'V');
+            }
+            emitIncCalls(cb, owner, "SDL_WarpMouseGlobal", "(FF)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_SetWindowRelativeMouseMode", "(JZ)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_CaptureMouse", "(Z)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_HideCursor", "()Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_ShowCursor", "()Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_SetCursor", "(J)Z", 'Z');
+            cb.withMethodBody("SDL_GetWindowRelativeMouseMode", MethodTypeDesc.ofDescriptor("(J)Z"), pubStatic, code -> {
+                code.iconst_0();
+                code.ireturn();
+            });
+        });
+    }
+
+    private static byte[] buildSyntheticSdlClipboard() {
+        ClassDesc owner = ClassDesc.ofInternalName(HostCoreAgent.SDL_CLIPBOARD_INTERNAL_NAME);
+        int pubStatic = ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC;
+        return ClassFile.of().build(owner, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withVersion(ClassFile.JAVA_8_VERSION, 0);
+            cb.withField("calls", ConstantDescs.CD_int, pubStatic);
+            emitIncCalls(cb, owner, "SDL_SetClipboardText", "(Ljava/nio/ByteBuffer;)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_SetClipboardText", "(Ljava/lang/CharSequence;)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_GetClipboardText", "()Ljava/lang/String;", 'S');
+            emitIncCalls(cb, owner, "SDL_HasClipboardText", "()Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_ClearClipboardData", "()Z", 'Z');
+            emitIncCalls(cb, owner, "nSDL_SetClipboardText", "(J)Z", 'Z');
+            emitIncCalls(cb, owner, "nSDL_GetClipboardText", "()J", 'J');
+        });
+    }
+
+    private static byte[] buildSyntheticSdlMisc() {
+        ClassDesc owner = ClassDesc.ofInternalName(HostCoreAgent.SDL_MISC_INTERNAL_NAME);
+        int pubStatic = ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC;
+        return ClassFile.of().build(owner, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withVersion(ClassFile.JAVA_8_VERSION, 0);
+            cb.withField("calls", ConstantDescs.CD_int, pubStatic);
+            emitIncCalls(cb, owner, "SDL_OpenURL", "(Ljava/lang/CharSequence;)Z", 'Z');
+            emitIncCalls(cb, owner, "SDL_OpenURL", "(Ljava/nio/ByteBuffer;)Z", 'Z');
+            emitIncCalls(cb, owner, "nSDL_OpenURL", "(J)Z", 'Z');
+        });
+    }
+
+    private static void checkThrowsIse(Runnable action, String msg) {
+        boolean threw = false;
+        try {
+            action.run();
+        } catch (IllegalStateException e) {
+            threw = e.getMessage() != null && e.getMessage().contains("[Marrow]");
+        }
+        check(threw, msg);
+    }
+
+    private static void testHeadlessSdl3Synthetic() throws Exception {
+        HostDiagRing diag = new HostDiagRing(64, 0L);
+        HostCoreAgent.CoreClassTransformer tx = new HostCoreAgent.CoreClassTransformer(true, false, diag);
+        HostCoreAgent.CoreClassTransformer nonHeadless = new HostCoreAgent.CoreClassTransformer(false, false, diag);
+        HostCoreAgent.CoreClassTransformer dedServer = new HostCoreAgent.CoreClassTransformer(true, true, diag);
+
+        for (String name : new String[] {
+            HostCoreAgent.SDL_VIDEO_INTERNAL_NAME,
+            HostCoreAgent.SDL_MOUSE_INTERNAL_NAME,
+            HostCoreAgent.SDL_CLIPBOARD_INTERNAL_NAME,
+            HostCoreAgent.SDL_MISC_INTERNAL_NAME,
+            HostCoreAgent.GLFW_INTERNAL_NAME
+        }) {
+            check(tx.mayTransformClass(name), "headless mayTransformClass(" + name + ")");
+            check(!nonHeadless.mayTransformClass(name), "non-headless skips " + name);
+        }
+
+        // Fail-closed before any windowing class is patched.
+        check(!tx.isWindowingPatched(), "windowing initially unpatched");
+        checkThrowsIse(tx::requireHeadlessWindowingPatched, "unpatched headless client fails closed");
+        dedServer.requireHeadlessWindowingPatched();
+        nonHeadless.requireHeadlessWindowingPatched();
+        HostCoreAgent.Boot.shutdown();
+        checkThrowsIse(
+            () -> HostCoreAgent.Boot.requireHeadlessWindowingPatched(true, false),
+            "Boot.requireHeadlessWindowingPatched fails closed without active transformer");
+        HostCoreAgent.Boot.requireHeadlessWindowingPatched(true, true);
+        HostCoreAgent.Boot.requireHeadlessWindowingPatched(false, false);
+
+        byte[] rawVideo = buildSyntheticSdlVideo(true);
+        byte[] rawMouse = buildSyntheticSdlMouse(true);
+        byte[] rawClip = buildSyntheticSdlClipboard();
+        byte[] rawMisc = buildSyntheticSdlMisc();
+        check(nonHeadless.transform(null, HostCoreAgent.SDL_VIDEO_INTERNAL_NAME, null, null, rawVideo) == null,
+            "non-headless transform returns null");
+
+        byte[] patVideo = tx.transform(null, HostCoreAgent.SDL_VIDEO_INTERNAL_NAME, null, null, rawVideo);
+        byte[] patMouse = tx.transform(null, HostCoreAgent.SDL_MOUSE_INTERNAL_NAME, null, null, rawMouse);
+        byte[] patClip = tx.transform(null, HostCoreAgent.SDL_CLIPBOARD_INTERNAL_NAME, null, null, rawClip);
+        byte[] patMisc = tx.transform(null, HostCoreAgent.SDL_MISC_INTERNAL_NAME, null, null, rawMisc);
+        check(patVideo != null && patMouse != null && patClip != null && patMisc != null, "all 4 SDL3 stubs patched");
+        check(tx.isWindowingPatched(), "windowingPatched set after SDLVideo transform");
+        check(tx.headlessPatchFailure() == null, "no headlessPatchFailure after valid SDL3 transforms");
+        tx.requireHeadlessWindowingPatched();
+
+        ClassHierarchyResolver resolver = ClassFileHooker.offlineResolver(null);
+        check(ClassFileHooker.verify(patVideo, resolver).isEmpty(), "synthetic SDLVideo verifies with 0 errors");
+        check(ClassFileHooker.verify(patMouse, resolver).isEmpty(), "synthetic SDLMouse verifies with 0 errors");
+        check(ClassFileHooker.verify(patClip, resolver).isEmpty(), "synthetic SDLClipboard verifies with 0 errors");
+        check(ClassFileHooker.verify(patMisc, resolver).isEmpty(), "synthetic SDLMisc verifies with 0 errors");
+
+        Map<String, byte[]> defs = new HashMap<>();
+        defs.put("org.lwjgl.sdl.SDL_DisplayMode", buildEmptyStub("org/lwjgl/sdl/SDL_DisplayMode"));
+        defs.put("org.lwjgl.sdl.SDLProperties", buildSyntheticSdlProperties());
+        defs.put("org.lwjgl.sdl.SDLVideo", patVideo);
+        defs.put("org.lwjgl.sdl.SDLMouse", patMouse);
+        defs.put("org.lwjgl.sdl.SDLClipboard", patClip);
+        defs.put("org.lwjgl.sdl.SDLMisc", patMisc);
+        IsolatedSdlLoader loader = new IsolatedSdlLoader(Mc264HooksTest.class.getClassLoader(), defs);
+
+        Class<?> clsMode = loader.loadClass("org.lwjgl.sdl.SDL_DisplayMode");
+        Class<?> clsProps = loader.loadClass("org.lwjgl.sdl.SDLProperties");
+        Class<?> clsVideo = loader.loadClass("org.lwjgl.sdl.SDLVideo");
+        Class<?> clsMouse = loader.loadClass("org.lwjgl.sdl.SDLMouse");
+        Class<?> clsClip = loader.loadClass("org.lwjgl.sdl.SDLClipboard");
+        Class<?> clsMisc = loader.loadClass("org.lwjgl.sdl.SDLMisc");
+
+        // SDLVideo creation flags: preserve Vulkan bit, set HIDDEN | NOT_FOCUSABLE, clear fullscreen/grab/etc.
+        long vulkanBit = 0x10000000L;
+        long inputFlags = vulkanBit | HostCoreAgent.SDL_WINDOW_HEADLESS_CLEAR_MASK;
+        long expectedFlags = vulkanBit | HostCoreAgent.SDL_WINDOW_HIDDEN | HostCoreAgent.SDL_WINDOW_NOT_FOCUSABLE;
+        check(Long.valueOf(101L).equals(clsVideo.getMethod("SDL_CreateWindow", CharSequence.class, int.class, int.class, long.class)
+            .invoke(null, "MC", 854, 480, inputFlags)), "SDL_CreateWindow(CharSequence) returns handle");
+        check(clsVideo.getField("lastFlags").getLong(null) == expectedFlags,
+            "SDL_CreateWindow(CharSequence) forces hidden+not-focusable and clears intrusive flags");
+        clsVideo.getField("lastFlags").setLong(null, 0L);
+        check(Long.valueOf(101L).equals(clsVideo.getMethod("SDL_CreateWindow", ByteBuffer.class, int.class, int.class, long.class)
+            .invoke(null, ByteBuffer.allocate(1), 854, 480, inputFlags)), "SDL_CreateWindow(ByteBuffer) returns handle");
+        check(clsVideo.getField("lastFlags").getLong(null) == expectedFlags,
+            "SDL_CreateWindow(ByteBuffer) forces hidden+not-focusable");
+        clsVideo.getField("lastFlags").setLong(null, 0L);
+        check(Long.valueOf(102L).equals(clsVideo.getMethod("nSDL_CreateWindow", long.class, int.class, int.class, long.class)
+            .invoke(null, 0L, 854, 480, inputFlags)), "nSDL_CreateWindow returns handle");
+        check(clsVideo.getField("lastFlags").getLong(null) == expectedFlags,
+            "nSDL_CreateWindow forces hidden+not-focusable");
+
+        // SDL_CreateWindowWithProperties: skips props == 0, sets headless properties when non-zero.
+        clsVideo.getMethod("SDL_CreateWindowWithProperties", int.class).invoke(null, 0);
+        check(clsProps.getField("calls").getInt(null) == 0, "SDL_CreateWindowWithProperties(0) skips SDLProperties");
+        check(Long.valueOf(103L).equals(clsVideo.getMethod("SDL_CreateWindowWithProperties", int.class).invoke(null, 42)),
+            "SDL_CreateWindowWithProperties(42) returns handle");
+        check(clsProps.getField("lastPropsId").getInt(null) == 42, "SDLProperties received props id 42");
+        @SuppressWarnings("unchecked")
+        Map<String, Boolean> rec = (Map<String, Boolean>) clsProps.getField("recorded").get(null);
+        check(Boolean.TRUE.equals(rec.get("SDL.window.create.hidden")), "prop hidden=true");
+        check(Boolean.FALSE.equals(rec.get("SDL.window.create.focusable")), "prop focusable=false");
+        check(Boolean.FALSE.equals(rec.get("SDL.window.create.fullscreen")), "prop fullscreen=false");
+        check(Boolean.FALSE.equals(rec.get("SDL.window.create.maximized")), "prop maximized=false");
+        check(Boolean.FALSE.equals(rec.get("SDL.window.create.mouse_grabbed")), "prop mouse_grabbed=false");
+
+        // SDLVideo suppressed methods return true and never execute underlying body.
+        for (String m : new String[] { "SDL_ShowWindow", "SDL_RaiseWindow", "SDL_RestoreWindow", "SDL_MaximizeWindow" }) {
+            check(Boolean.TRUE.equals(clsVideo.getMethod(m, long.class).invoke(null, 1L)), m + " returns true");
+        }
+        check(Boolean.TRUE.equals(clsVideo.getMethod("SDL_FlashWindow", long.class, int.class).invoke(null, 1L, 1)),
+            "SDL_FlashWindow returns true");
+        for (String m : new String[] {
+            "SDL_SetWindowMouseGrab", "SDL_SetWindowKeyboardGrab", "SDL_SetWindowFullscreen",
+            "SDL_SetWindowFocusable", "SDL_SetWindowAlwaysOnTop"
+        }) {
+            check(Boolean.TRUE.equals(clsVideo.getMethod(m, long.class, boolean.class).invoke(null, 1L, true)),
+                m + " returns true");
+        }
+        check(Boolean.TRUE.equals(clsVideo.getMethod("SDL_SetWindowFullscreenMode", long.class, clsMode).invoke(null, 1L, null)),
+            "SDL_SetWindowFullscreenMode returns true");
+        check(Boolean.TRUE.equals(clsVideo.getMethod("nSDL_SetWindowFullscreenMode", long.class, long.class).invoke(null, 1L, 0L)),
+            "nSDL_SetWindowFullscreenMode returns true");
+        check(Boolean.TRUE.equals(clsVideo.getMethod("SDL_ShowWindowSystemMenu", long.class, int.class, int.class).invoke(null, 1L, 0, 0)),
+            "SDL_ShowWindowSystemMenu returns true");
+        check(clsVideo.getField("calls").getInt(null) == 0, "no suppressed SDLVideo body executed");
+
+        // SDLMouse suppressed methods.
+        clsMouse.getMethod("SDL_WarpMouseInWindow", long.class, float.class, float.class).invoke(null, 1L, 100f, 200f);
+        check(Boolean.TRUE.equals(clsMouse.getMethod("SDL_WarpMouseGlobal", float.class, float.class).invoke(null, 10f, 20f)),
+            "SDL_WarpMouseGlobal returns true");
+        check(Boolean.TRUE.equals(clsMouse.getMethod("SDL_SetWindowRelativeMouseMode", long.class, boolean.class).invoke(null, 1L, true)),
+            "SDL_SetWindowRelativeMouseMode returns true");
+        check(Boolean.TRUE.equals(clsMouse.getMethod("SDL_CaptureMouse", boolean.class).invoke(null, true)),
+            "SDL_CaptureMouse returns true");
+        check(Boolean.TRUE.equals(clsMouse.getMethod("SDL_HideCursor").invoke(null)), "SDL_HideCursor returns true");
+        check(Boolean.TRUE.equals(clsMouse.getMethod("SDL_ShowCursor").invoke(null)), "SDL_ShowCursor returns true");
+        check(Boolean.TRUE.equals(clsMouse.getMethod("SDL_SetCursor", long.class).invoke(null, 7L)), "SDL_SetCursor returns true");
+        check(Boolean.FALSE.equals(clsMouse.getMethod("SDL_GetWindowRelativeMouseMode", long.class).invoke(null, 1L)),
+            "SDL_GetWindowRelativeMouseMode untouched");
+        check(clsMouse.getField("calls").getInt(null) == 0, "no suppressed SDLMouse body executed");
+
+        // SDLClipboard stays strictly in-memory via MarrowBridge.
+        MarrowBridge.clearHeadlessClipboardData();
+        try {
+            Method getClip = clsClip.getMethod("SDL_GetClipboardText");
+            Method hasClip = clsClip.getMethod("SDL_HasClipboardText");
+            Method setCs = clsClip.getMethod("SDL_SetClipboardText", CharSequence.class);
+            Method setBb = clsClip.getMethod("SDL_SetClipboardText", ByteBuffer.class);
+            Method clearClip = clsClip.getMethod("SDL_ClearClipboardData");
+
+            check("".equals(getClip.invoke(null)), "initial headless clipboard is empty string");
+            check(Boolean.FALSE.equals(hasClip.invoke(null)), "initial headless clipboard has=false");
+            check(Boolean.TRUE.equals(setCs.invoke(null, "hello marrow")), "setClipboard(CharSequence) ok");
+            check("hello marrow".equals(getClip.invoke(null)), "getClipboard matches CharSequence");
+            check(Boolean.TRUE.equals(hasClip.invoke(null)), "hasClipboard true after set");
+
+            byte[] utf8 = "caf\u00e9\0TRAILING".getBytes(StandardCharsets.UTF_8);
+            ByteBuffer direct = ByteBuffer.allocateDirect(utf8.length + 2);
+            direct.put((byte) 'X');
+            direct.put((byte) 'Y');
+            direct.put(utf8);
+            direct.position(2);
+            check(Boolean.TRUE.equals(setBb.invoke(null, direct)), "setClipboard(ByteBuffer) ok");
+            check(direct.position() == 2, "setClipboard(ByteBuffer) preserves caller position");
+            check("caf\u00e9".equals(getClip.invoke(null)), "getClipboard stops at NUL and decodes UTF-8");
+
+            check(Boolean.TRUE.equals(clearClip.invoke(null)), "clearClipboard ok");
+            check("".equals(getClip.invoke(null)) && Boolean.FALSE.equals(hasClip.invoke(null)), "clipboard cleared");
+            check(Boolean.TRUE.equals(clsClip.getMethod("nSDL_SetClipboardText", long.class).invoke(null, 0L)),
+                "nSDL_SetClipboardText suppressed");
+            check(Long.valueOf(0L).equals(clsClip.getMethod("nSDL_GetClipboardText").invoke(null)),
+                "nSDL_GetClipboardText returns 0L");
+            check(clsClip.getField("calls").getInt(null) == 0, "no native SDLClipboard body executed");
+        } finally {
+            MarrowBridge.clearHeadlessClipboardData();
+        }
+
+        // SDLMisc.SDL_OpenURL suppressed.
+        check(Boolean.TRUE.equals(clsMisc.getMethod("SDL_OpenURL", CharSequence.class).invoke(null, "https://example.invalid")),
+            "SDL_OpenURL(CharSequence) returns true");
+        ByteBuffer urlBuf = ByteBuffer.wrap("https://example.invalid/bb\0".getBytes(StandardCharsets.UTF_8));
+        check(Boolean.TRUE.equals(clsMisc.getMethod("SDL_OpenURL", ByteBuffer.class).invoke(null, urlBuf)),
+            "SDL_OpenURL(ByteBuffer) returns true");
+        check(urlBuf.position() == 0, "SDL_OpenURL(ByteBuffer) preserves caller position");
+        check(Boolean.TRUE.equals(clsMisc.getMethod("nSDL_OpenURL", long.class).invoke(null, 0L)),
+            "nSDL_OpenURL returns true");
+        check(clsMisc.getField("calls").getInt(null) == 0, "no native SDLMisc body executed");
+
+        // Fail-closed on missing required SDLVideo method and corrupt bytecode.
+        HostCoreAgent.CoreClassTransformer badVideoTx = new HostCoreAgent.CoreClassTransformer(true, false, new HostDiagRing(16, 0L));
+        byte[] incompleteVideo = buildSyntheticSdlVideo(false);
+        checkThrowsIse(
+            () -> badVideoTx.transform(null, HostCoreAgent.SDL_VIDEO_INTERNAL_NAME, null, null, incompleteVideo),
+            "incomplete SDLVideo throws IllegalStateException");
+        check(!badVideoTx.isWindowingPatched(), "incomplete SDLVideo does not mark windowingPatched");
+        check(badVideoTx.headlessPatchFailure() != null, "incomplete SDLVideo records headlessPatchFailure");
+        checkThrowsIse(badVideoTx::requireHeadlessWindowingPatched, "requireHeadlessWindowingPatched fails after bad SDLVideo");
+
+        HostCoreAgent.CoreClassTransformer corruptTx = new HostCoreAgent.CoreClassTransformer(true, false, new HostDiagRing(16, 0L));
+        checkThrowsIse(
+            () -> corruptTx.transform(null, HostCoreAgent.SDL_VIDEO_INTERNAL_NAME, null, null, new byte[] { 1, 2, 3 }),
+            "corrupt SDLVideo throws IllegalStateException");
+        checkThrowsIse(corruptTx::requireHeadlessWindowingPatched, "requireHeadlessWindowingPatched fails after corrupt SDLVideo");
+
+        // Fail-closed if SDLMouse fails to patch even after SDLVideo succeeded.
+        byte[] incompleteMouse = buildSyntheticSdlMouse(false);
+        checkThrowsIse(
+            () -> tx.transform(null, HostCoreAgent.SDL_MOUSE_INTERNAL_NAME, null, null, incompleteMouse),
+            "incomplete SDLMouse throws IllegalStateException");
+        checkThrowsIse(tx::requireHeadlessWindowingPatched, "requireHeadlessWindowingPatched fails after bad SDLMouse");
+
+        // Already-loaded SDLVideo: fails closed if retransform unsupported, retransforms if supported.
+        HostCoreAgent.CoreClassTransformer rtTx = new HostCoreAgent.CoreClassTransformer(true, false, new HostDiagRing(16, 0L));
+        List<Class<?>> retransformed = new ArrayList<>();
+        Instrumentation mockInst = (Instrumentation) Proxy.newProxyInstance(
+            Mc264HooksTest.class.getClassLoader(),
+            new Class<?>[] { Instrumentation.class },
+            (proxy, method, mArgs) -> switch (method.getName()) {
+                case "getAllLoadedClasses" -> new Class<?>[] { String.class, clsVideo };
+                case "isModifiableClass" -> Boolean.TRUE;
+                case "retransformClasses" -> {
+                    for (Class<?> c : (Class<?>[]) mArgs[0]) {
+                        retransformed.add(c);
+                    }
+                    yield null;
+                }
+                default -> method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+            });
+        checkThrowsIse(
+            () -> HostCoreAgent.Boot.retransformLoadedHeadlessClasses(mockInst, rtTx, false, null),
+            "already-loaded SDLVideo fails closed when retransform unsupported");
+        HostCoreAgent.Boot.retransformLoadedHeadlessClasses(mockInst, rtTx, true, null);
+        check(retransformed.size() == 1 && retransformed.get(0) == clsVideo,
+            "already-loaded SDLVideo passed to retransformClasses when supported");
+    }
+
+    private static Path findJarByName(String envKey, String filePrefix, Path mcJar) {
+        String env = System.getenv(envKey);
+        if (env != null && !env.isBlank()) {
+            Path p = Path.of(env.trim());
+            if (Files.isRegularFile(p)) {
+                return p;
+            }
+        }
+        String cp = System.getenv("MARROW_MC264_CP");
+        if (cp != null && !cp.isBlank()) {
+            for (String entry : cp.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+                if (entry.isBlank()) {
+                    continue;
+                }
+                Path p = Path.of(entry.trim());
+                String fn = p.getFileName() != null ? p.getFileName().toString() : "";
+                if (fn.startsWith(filePrefix) && fn.endsWith(".jar") && !fn.contains("natives") && Files.isRegularFile(p)) {
+                    if ("lwjgl".equals(filePrefix) && !fn.equals("lwjgl.jar") && !fn.matches("lwjgl-[0-9].*")) {
+                        continue;
+                    }
+                    return p;
+                }
+            }
+        }
+        if (mcJar != null && mcJar.getParent() != null) {
+            Path sibling = mcJar.getParent().resolve("libs").resolve(filePrefix + ".jar");
+            if (Files.isRegularFile(sibling)) {
+                return sibling;
+            }
+        }
+        Path cached = Path.of("host", "build", "mc-cache", "26.4.1", "libs", filePrefix + ".jar");
+        return Files.isRegularFile(cached) ? cached : null;
+    }
+
+    private static int testHeadlessSdl3RealJar(Path mcJar) throws Exception {
+        Path sdlJarPath = findJarByName("MARROW_LWJGL_SDL_JAR", "lwjgl-sdl", mcJar);
+        if (sdlJarPath == null) {
+            return 0;
+        }
+        Path lwjglJarPath = findJarByName("MARROW_LWJGL_JAR", "lwjgl", mcJar);
+        HostCoreAgent.CoreClassTransformer tx = new HostCoreAgent.CoreClassTransformer(true, false, new HostDiagRing(64, 0L));
+        String[] targets = {
+            HostCoreAgent.SDL_VIDEO_INTERNAL_NAME,
+            HostCoreAgent.SDL_MOUSE_INTERNAL_NAME,
+            HostCoreAgent.SDL_CLIPBOARD_INTERNAL_NAME,
+            HostCoreAgent.SDL_MISC_INTERNAL_NAME
+        };
+        int verified = 0;
+        try (JarFile sdlJar = new JarFile(sdlJarPath.toFile());
+             JarFile lwjglJar = lwjglJarPath != null ? new JarFile(lwjglJarPath.toFile()) : null) {
+            ClassHierarchyResolver resolver = ClassFileHooker.resolverForJar(sdlJar);
+            if (lwjglJar != null) {
+                resolver = resolver.orElse(ClassFileHooker.resolverForJar(lwjglJar));
+            }
+            resolver = ClassFileHooker.offlineResolver(resolver);
+
+            // Verify SDL_WINDOW_* constants match the real lwjgl-sdl.jar.
+            JarEntry vidEntry = sdlJar.getJarEntry(HostCoreAgent.SDL_VIDEO_INTERNAL_NAME + ".class");
+            check(vidEntry != null, "lwjgl-sdl.jar contains SDLVideo");
+            byte[] vidRaw;
+            try (InputStream in = sdlJar.getInputStream(vidEntry)) {
+                vidRaw = in.readAllBytes();
+            }
+            ClassModel vidModel = ClassFile.of().parse(vidRaw);
+            Map<String, Long> realConsts = new HashMap<>();
+            for (FieldModel fm : vidModel.fields()) {
+                ConstantValueAttribute cv = fm.findAttribute(Attributes.constantValue()).orElse(null);
+                if (cv != null && cv.constant().constantValue() instanceof Long lv) {
+                    realConsts.put(fm.fieldName().stringValue(), lv);
+                }
+            }
+            check(Long.valueOf(HostCoreAgent.SDL_WINDOW_HIDDEN).equals(realConsts.get("SDL_WINDOW_HIDDEN")),
+                "SDL_WINDOW_HIDDEN matches lwjgl-sdl.jar");
+            check(Long.valueOf(HostCoreAgent.SDL_WINDOW_NOT_FOCUSABLE).equals(realConsts.get("SDL_WINDOW_NOT_FOCUSABLE")),
+                "SDL_WINDOW_NOT_FOCUSABLE matches lwjgl-sdl.jar");
+            check(Long.valueOf(HostCoreAgent.SDL_WINDOW_FULLSCREEN).equals(realConsts.get("SDL_WINDOW_FULLSCREEN")),
+                "SDL_WINDOW_FULLSCREEN matches lwjgl-sdl.jar");
+            check(Long.valueOf(HostCoreAgent.SDL_WINDOW_MAXIMIZED).equals(realConsts.get("SDL_WINDOW_MAXIMIZED")),
+                "SDL_WINDOW_MAXIMIZED matches lwjgl-sdl.jar");
+            check(Long.valueOf(HostCoreAgent.SDL_WINDOW_MOUSE_GRABBED).equals(realConsts.get("SDL_WINDOW_MOUSE_GRABBED")),
+                "SDL_WINDOW_MOUSE_GRABBED matches lwjgl-sdl.jar");
+            check(Long.valueOf(HostCoreAgent.SDL_WINDOW_KEYBOARD_GRABBED).equals(realConsts.get("SDL_WINDOW_KEYBOARD_GRABBED")),
+                "SDL_WINDOW_KEYBOARD_GRABBED matches lwjgl-sdl.jar");
+            check(Long.valueOf(HostCoreAgent.SDL_WINDOW_ALWAYS_ON_TOP).equals(realConsts.get("SDL_WINDOW_ALWAYS_ON_TOP")),
+                "SDL_WINDOW_ALWAYS_ON_TOP matches lwjgl-sdl.jar");
+
+            for (String internal : targets) {
+                JarEntry entry = sdlJar.getJarEntry(internal + ".class");
+                check(entry != null, "lwjgl-sdl.jar contains " + internal);
+                byte[] raw;
+                try (InputStream in = sdlJar.getInputStream(entry)) {
+                    raw = in.readAllBytes();
+                }
+                byte[] patched = tx.transform(null, internal, null, null, raw);
+                check(patched != null && patched.length > 0, "patched real " + internal);
+                List<VerifyError> errs = ClassFileHooker.verify(patched, resolver);
+                check(errs.isEmpty(), "ClassFile.verify returned errors for real " + internal + ": " + errs);
+                verified++;
+            }
+        }
+        check(tx.isWindowingPatched() && tx.headlessPatchFailure() == null, "real SDL3 patch state healthy");
+        tx.requireHeadlessWindowingPatched();
+        return verified;
+    }
+
     private static Path findMc264Jar() {
         String env = System.getenv("MARROW_MC264_JAR");
         if (env != null && !env.isBlank()) {
@@ -152,7 +720,9 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 10, "expected 10 dedicated-server target classes, got " + serverTargets.size());
-        check(clientTargets.size() == 18, "expected 18 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 19, "expected 19 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WINDOW, false), "client targets Window");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WINDOW, true), "dedicated server skips Window");
         check(clientTargets.containsAll(serverTargets), "client targets include all server targets");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DEFAULT_ATTRIBUTES, true), "server targets DefaultAttributes");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ENTITY_RENDERERS, false), "client targets EntityRenderers");
@@ -172,6 +742,7 @@ public final class Mc264HooksTest {
         check(HostAbi.MC_26_4_1 == 260401, "MC_26_4_1 == 260401");
         testDecodeBlocksFromMcnt();
         testVersionPolicy();
+        testHeadlessSdl3Synthetic();
         Path tmpGame = Files.createTempDirectory("marrow-mc264-test-");
         HostCoreRuntime rt = new HostCoreRuntime(new FfmNativeBackend(), tmpGame, HostAbi.MC_26_4_1, true, false, false);
         try {
@@ -274,6 +845,7 @@ public final class Mc264HooksTest {
                 }
             }
         }
-        System.out.println("[Mc264HooksTest] PASS (" + checks + " checks, real264ClassesVerified=" + verified + ")");
+        int sdlVerified = testHeadlessSdl3RealJar(jarPath);
+        System.out.println("[Mc264HooksTest] PASS (" + checks + " checks, real264ClassesVerified=" + verified + ", realSdlClassesVerified=" + sdlVerified + ")");
     }
 }

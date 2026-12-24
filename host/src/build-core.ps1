@@ -175,6 +175,7 @@ try {
         "Main-Class: com.marrow.hostcore.HostCoreAgent",
         "Boot-Class-Path: marrow-bridge-core.jar",
         "Class-Path: marrow-bridge-core.jar",
+        "Can-Retransform-Classes: true",
         "Enable-Native-Access: ALL-UNNAMED",
         "",
         ""

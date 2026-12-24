@@ -2,6 +2,7 @@ package com.marrow.mc264;
 
 import com.marrow.hostcore.DualSpscRing;
 import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCoreAgent;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.InputDpiNormalizer;
@@ -1044,7 +1045,31 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    /** Fails closed before {@code Window.createWindow} calls {@code SDL_CreateWindow} in headless mode. */
+    public static void onBeforeWindowCreate() {
+        verifyHeadlessWindowing();
+    }
+
+    /** Fails closed before {@code Window.show} calls {@code SDL_ShowWindow} in headless mode. */
+    public static void onBeforeWindowShow() {
+        verifyHeadlessWindowing();
+    }
+
+    private static void verifyHeadlessWindowing() {
+        Mc264Adapter ad = active;
+        if (ad != null) {
+            HostCoreAgent.Boot.requireHeadlessWindowingPatched(
+                ad.runtime.isHeadless(), ad.runtime.isDedicatedServer());
+            return;
+        }
+        HostCoreAgent.CoreClassTransformer tx = HostCoreAgent.Boot.activeTransformer();
+        if (tx != null) {
+            tx.requireHeadlessWindowingPatched();
+        }
+    }
+
     public static void onClientInit(Minecraft mc) {
+        verifyHeadlessWindowing();
         Mc264Adapter ad = active;
         if (ad == null) {
             return;

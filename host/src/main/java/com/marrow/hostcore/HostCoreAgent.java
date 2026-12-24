@@ -3,8 +3,24 @@ package com.marrow.hostcore;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.classfile.ClassBuilder;
+import java.lang.classfile.ClassElement;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassHierarchyResolver;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.ClassTransform;
+import java.lang.classfile.CodeBuilder;
+import java.lang.classfile.CodeElement;
+import java.lang.classfile.CodeModel;
+import java.lang.classfile.CodeTransform;
+import java.lang.classfile.Label;
+import java.lang.classfile.MethodModel;
+import java.lang.classfile.MethodTransform;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
+import java.lang.instrument.UnmodifiableClassException;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -25,6 +41,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.jar.JarFile;
 
 /**
@@ -46,6 +64,36 @@ public final class HostCoreAgent {
 
     /** Internal JVM name of LWJGL 3's GLFW entry-point class. */
     public static final String GLFW_INTERNAL_NAME = "org/lwjgl/glfw/GLFW";
+    /** Internal JVM name of LWJGL 3's SDL3 video/window entry-point class. */
+    public static final String SDL_VIDEO_INTERNAL_NAME = "org/lwjgl/sdl/SDLVideo";
+    /** Internal JVM name of LWJGL 3's SDL3 mouse/cursor entry-point class. */
+    public static final String SDL_MOUSE_INTERNAL_NAME = "org/lwjgl/sdl/SDLMouse";
+    /** Internal JVM name of LWJGL 3's SDL3 clipboard entry-point class. */
+    public static final String SDL_CLIPBOARD_INTERNAL_NAME = "org/lwjgl/sdl/SDLClipboard";
+    /** Internal JVM name of LWJGL 3's SDL3 miscellaneous entry-point class. */
+    public static final String SDL_MISC_INTERNAL_NAME = "org/lwjgl/sdl/SDLMisc";
+    private static final String SDL_PROPERTIES_INTERNAL_NAME = "org/lwjgl/sdl/SDLProperties";
+
+    // SDL3 window flag and property constants verified against org.lwjgl.sdl.SDLVideo (Minecraft 26.4.1).
+    static final long SDL_WINDOW_FULLSCREEN = 0x0000000000000001L;
+    static final long SDL_WINDOW_HIDDEN = 0x0000000000000008L;
+    static final long SDL_WINDOW_MAXIMIZED = 0x0000000000000080L;
+    static final long SDL_WINDOW_MOUSE_GRABBED = 0x0000000000000100L;
+    static final long SDL_WINDOW_ALWAYS_ON_TOP = 0x0000000000010000L;
+    static final long SDL_WINDOW_KEYBOARD_GRABBED = 0x0000000000100000L;
+    static final long SDL_WINDOW_NOT_FOCUSABLE = 0x0000000080000000L;
+    static final long SDL_WINDOW_HEADLESS_SET_MASK = SDL_WINDOW_HIDDEN | SDL_WINDOW_NOT_FOCUSABLE;
+    static final long SDL_WINDOW_HEADLESS_CLEAR_MASK = SDL_WINDOW_FULLSCREEN
+        | SDL_WINDOW_MAXIMIZED
+        | SDL_WINDOW_MOUSE_GRABBED
+        | SDL_WINDOW_KEYBOARD_GRABBED
+        | SDL_WINDOW_ALWAYS_ON_TOP;
+
+    private static final String SDL_PROP_WINDOW_CREATE_HIDDEN = "SDL.window.create.hidden";
+    private static final String SDL_PROP_WINDOW_CREATE_FOCUSABLE = "SDL.window.create.focusable";
+    private static final String SDL_PROP_WINDOW_CREATE_FULLSCREEN = "SDL.window.create.fullscreen";
+    private static final String SDL_PROP_WINDOW_CREATE_MAXIMIZED = "SDL.window.create.maximized";
+    private static final String SDL_PROP_WINDOW_CREATE_MOUSE_GRABBED = "SDL.window.create.mouse_grabbed";
 
     private static final String BRIDGE_INTERNAL_NAME = "com/marrow/bridge/MarrowBridge";
     private static final String MOJANG_KEY_MAPPING = "net/minecraft/client/KeyMapping";
@@ -115,6 +163,360 @@ public final class HostCoreAgent {
             return null;
         }
         return ClassFileHooker.apply(classfileBuffer, HEADLESS_GLFW_HOOKS, List.of(), ClassFileHooker.offlineResolver(null));
+    }
+
+    /** Returns {@code true} when {@code internalName} is an SDL3 class patched in headless mode. */
+    static boolean isHeadlessSdlClass(String internalName) {
+        return SDL_VIDEO_INTERNAL_NAME.equals(internalName)
+            || SDL_MOUSE_INTERNAL_NAME.equals(internalName)
+            || SDL_CLIPBOARD_INTERNAL_NAME.equals(internalName)
+            || SDL_MISC_INTERNAL_NAME.equals(internalName);
+    }
+
+    /** Returns {@code true} when {@code internalName} is any windowing/desktop class patched in headless mode. */
+    static boolean isHeadlessTargetClass(String internalName) {
+        return GLFW_INTERNAL_NAME.equals(internalName) || isHeadlessSdlClass(internalName);
+    }
+
+    private static MethodTransform replaceCode(Consumer<CodeBuilder> emitter) {
+        return (mb, me) -> {
+            if (me instanceof CodeModel) {
+                mb.withCode(emitter);
+            } else {
+                mb.with(me);
+            }
+        };
+    }
+
+    private static MethodTransform prependSdlWindowFlags(int flagsSlot) {
+        long keepMask = ~SDL_WINDOW_HEADLESS_CLEAR_MASK;
+        long setMask = SDL_WINDOW_HEADLESS_SET_MASK;
+        return MethodTransform.transformingCode(new CodeTransform() {
+            @Override
+            public void atStart(CodeBuilder cb) {
+                cb.lload(flagsSlot);
+                cb.loadConstant(keepMask);
+                cb.land();
+                cb.loadConstant(setMask);
+                cb.lor();
+                cb.lstore(flagsSlot);
+            }
+
+            @Override
+            public void accept(CodeBuilder cb, CodeElement el) {
+                cb.with(el);
+            }
+        });
+    }
+
+    private static MethodTransform prependSdlWindowProperties() {
+        ClassDesc cdProps = ClassDesc.ofInternalName(SDL_PROPERTIES_INTERNAL_NAME);
+        MethodTypeDesc mtdSetBool = MethodTypeDesc.ofDescriptor("(ILjava/lang/CharSequence;Z)Z");
+        return MethodTransform.transformingCode(new CodeTransform() {
+            @Override
+            public void atStart(CodeBuilder cb) {
+                Label skip = cb.newLabel();
+                cb.iload(0);
+                cb.ifeq(skip);
+                emitSetBool(cb, cdProps, mtdSetBool, SDL_PROP_WINDOW_CREATE_HIDDEN, true);
+                emitSetBool(cb, cdProps, mtdSetBool, SDL_PROP_WINDOW_CREATE_FOCUSABLE, false);
+                emitSetBool(cb, cdProps, mtdSetBool, SDL_PROP_WINDOW_CREATE_FULLSCREEN, false);
+                emitSetBool(cb, cdProps, mtdSetBool, SDL_PROP_WINDOW_CREATE_MAXIMIZED, false);
+                emitSetBool(cb, cdProps, mtdSetBool, SDL_PROP_WINDOW_CREATE_MOUSE_GRABBED, false);
+                cb.labelBinding(skip);
+            }
+
+            private void emitSetBool(
+                CodeBuilder cb, ClassDesc owner, MethodTypeDesc desc, String prop, boolean value
+            ) {
+                cb.iload(0);
+                cb.loadConstant(prop);
+                if (value) {
+                    cb.iconst_1();
+                } else {
+                    cb.iconst_0();
+                }
+                cb.invokestatic(owner, "SDL_SetBooleanProperty", desc);
+                cb.pop();
+            }
+
+            @Override
+            public void accept(CodeBuilder cb, CodeElement el) {
+                cb.with(el);
+            }
+        });
+    }
+
+    private static ClassFile headlessClassFile(ClassLoader loader) {
+        ClassHierarchyResolver resolver = ClassFileHooker.offlineResolver(ClassFileHooker.resolverFor(loader));
+        return ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+    }
+
+    private static boolean isSuppressedSdlVideoReturnTrue(String name, String desc) {
+        return switch (name) {
+            case "SDL_ShowWindow", "SDL_RaiseWindow", "SDL_RestoreWindow", "SDL_MaximizeWindow" ->
+                "(J)Z".equals(desc);
+            case "SDL_FlashWindow" -> "(JI)Z".equals(desc);
+            case "SDL_SetWindowMouseGrab", "SDL_SetWindowKeyboardGrab", "SDL_SetWindowFullscreen",
+                 "SDL_SetWindowFocusable", "SDL_SetWindowAlwaysOnTop" -> "(JZ)Z".equals(desc);
+            case "SDL_SetWindowFullscreenMode" -> "(JLorg/lwjgl/sdl/SDL_DisplayMode;)Z".equals(desc);
+            case "nSDL_SetWindowFullscreenMode" -> "(JJ)Z".equals(desc);
+            case "SDL_ShowWindowSystemMenu" -> "(JII)Z".equals(desc);
+            default -> false;
+        };
+    }
+
+    /**
+     * Patches {@code org/lwjgl/sdl/SDLVideo} bytecode so headless runs force
+     * {@code SDL_WINDOW_HIDDEN | SDL_WINDOW_NOT_FOCUSABLE} (and clear fullscreen, maximized,
+     * grab, and always-on-top flags) on window creation, and suppress window show, raise, restore,
+     * maximize, flash, grab, fullscreen, focusable, always-on-top, and system-menu calls.
+     *
+     * @return patched classfile bytes, or {@code null} when {@code classfileBuffer} is {@code null}
+     *         or required {@code SDL_CreateWindow} / {@code SDL_ShowWindow} methods are missing
+     */
+    public static byte[] patchHeadlessSdlVideo(byte[] classfileBuffer) {
+        return patchHeadlessSdlVideo(classfileBuffer, null);
+    }
+
+    static byte[] patchHeadlessSdlVideo(byte[] classfileBuffer, ClassLoader loader) {
+        if (classfileBuffer == null) {
+            return null;
+        }
+        ClassFile cf = headlessClassFile(loader);
+        ClassModel model = cf.parse(classfileBuffer);
+        boolean[] matchedCreate = { false };
+        boolean[] matchedShow = { false };
+        byte[] out = cf.transformClass(model, new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder cb, ClassElement ce) {
+                if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                    String name = mm.methodName().stringValue();
+                    String desc = mm.methodType().stringValue();
+                    if ("SDL_CreateWindow".equals(name)
+                        && ("(Ljava/lang/CharSequence;IIJ)J".equals(desc)
+                            || "(Ljava/nio/ByteBuffer;IIJ)J".equals(desc))) {
+                        matchedCreate[0] = true;
+                        cb.transformMethod(mm, prependSdlWindowFlags(3));
+                        return;
+                    }
+                    if ("nSDL_CreateWindow".equals(name) && "(JIIJ)J".equals(desc)) {
+                        matchedCreate[0] = true;
+                        cb.transformMethod(mm, prependSdlWindowFlags(4));
+                        return;
+                    }
+                    if ("SDL_CreateWindowWithProperties".equals(name) && "(I)J".equals(desc)) {
+                        cb.transformMethod(mm, prependSdlWindowProperties());
+                        return;
+                    }
+                    if (isSuppressedSdlVideoReturnTrue(name, desc)) {
+                        if ("SDL_ShowWindow".equals(name)) {
+                            matchedShow[0] = true;
+                        }
+                        cb.transformMethod(mm, replaceCode(code -> {
+                            code.iconst_1();
+                            code.ireturn();
+                        }));
+                        return;
+                    }
+                }
+                cb.with(ce);
+            }
+        });
+        return (matchedCreate[0] && matchedShow[0]) ? out : null;
+    }
+
+    /**
+     * Patches {@code org/lwjgl/sdl/SDLMouse} bytecode so headless runs never warp, capture,
+     * grab in relative mode, hide, show, or replace the user's OS cursor.
+     *
+     * @return patched classfile bytes, or {@code null} when {@code classfileBuffer} is {@code null}
+     *         or required {@code SDL_WarpMouseInWindow} / {@code SDL_SetWindowRelativeMouseMode} methods are missing
+     */
+    public static byte[] patchHeadlessSdlMouse(byte[] classfileBuffer) {
+        return patchHeadlessSdlMouse(classfileBuffer, null);
+    }
+
+    static byte[] patchHeadlessSdlMouse(byte[] classfileBuffer, ClassLoader loader) {
+        if (classfileBuffer == null) {
+            return null;
+        }
+        ClassFile cf = headlessClassFile(loader);
+        ClassModel model = cf.parse(classfileBuffer);
+        boolean[] matchedWarp = { false };
+        boolean[] matchedRel = { false };
+        byte[] out = cf.transformClass(model, new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder cb, ClassElement ce) {
+                if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                    String name = mm.methodName().stringValue();
+                    String desc = mm.methodType().stringValue();
+                    if ("SDL_WarpMouseInWindow".equals(name) && "(JFF)V".equals(desc)) {
+                        matchedWarp[0] = true;
+                        cb.transformMethod(mm, replaceCode(CodeBuilder::return_));
+                        return;
+                    }
+                    boolean retTrue = switch (name) {
+                        case "SDL_WarpMouseGlobal" -> "(FF)Z".equals(desc);
+                        case "SDL_SetWindowRelativeMouseMode" -> "(JZ)Z".equals(desc);
+                        case "SDL_CaptureMouse" -> "(Z)Z".equals(desc);
+                        case "SDL_HideCursor", "SDL_ShowCursor" -> "()Z".equals(desc);
+                        case "SDL_SetCursor" -> "(J)Z".equals(desc);
+                        default -> false;
+                    };
+                    if (retTrue) {
+                        if ("SDL_SetWindowRelativeMouseMode".equals(name)) {
+                            matchedRel[0] = true;
+                        }
+                        cb.transformMethod(mm, replaceCode(code -> {
+                            code.iconst_1();
+                            code.ireturn();
+                        }));
+                        return;
+                    }
+                }
+                cb.with(ce);
+            }
+        });
+        return (matchedWarp[0] && matchedRel[0]) ? out : null;
+    }
+
+    /**
+     * Patches {@code org/lwjgl/sdl/SDLClipboard} bytecode so headless runs keep clipboard
+     * reads and writes inside {@code MarrowBridge}'s bootstrap-visible in-memory buffer instead
+     * of touching the user's OS clipboard.
+     *
+     * @return patched classfile bytes, or {@code null} when {@code classfileBuffer} is {@code null}
+     *         or required {@code SDL_GetClipboardText} / {@code SDL_SetClipboardText} methods are missing
+     */
+    public static byte[] patchHeadlessSdlClipboard(byte[] classfileBuffer) {
+        return patchHeadlessSdlClipboard(classfileBuffer, null);
+    }
+
+    static byte[] patchHeadlessSdlClipboard(byte[] classfileBuffer, ClassLoader loader) {
+        if (classfileBuffer == null) {
+            return null;
+        }
+        ClassFile cf = headlessClassFile(loader);
+        ClassModel model = cf.parse(classfileBuffer);
+        ClassDesc cdBridge = ClassDesc.ofInternalName(BRIDGE_INTERNAL_NAME);
+        boolean[] matchedGet = { false };
+        boolean[] matchedSet = { false };
+        byte[] out = cf.transformClass(model, new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder cb, ClassElement ce) {
+                if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                    String name = mm.methodName().stringValue();
+                    String desc = mm.methodType().stringValue();
+                    if ("SDL_SetClipboardText".equals(name)
+                        && ("(Ljava/nio/ByteBuffer;)Z".equals(desc)
+                            || "(Ljava/lang/CharSequence;)Z".equals(desc))) {
+                        matchedSet[0] = true;
+                        MethodTypeDesc mtd = MethodTypeDesc.ofDescriptor(desc);
+                        cb.transformMethod(mm, replaceCode(code -> {
+                            code.aload(0);
+                            code.invokestatic(cdBridge, "setHeadlessClipboardText", mtd);
+                            code.ireturn();
+                        }));
+                        return;
+                    }
+                    if ("SDL_GetClipboardText".equals(name) && "()Ljava/lang/String;".equals(desc)) {
+                        matchedGet[0] = true;
+                        MethodTypeDesc mtd = MethodTypeDesc.ofDescriptor(desc);
+                        cb.transformMethod(mm, replaceCode(code -> {
+                            code.invokestatic(cdBridge, "getHeadlessClipboardText", mtd);
+                            code.areturn();
+                        }));
+                        return;
+                    }
+                    if ("SDL_HasClipboardText".equals(name) && "()Z".equals(desc)) {
+                        MethodTypeDesc mtd = MethodTypeDesc.ofDescriptor(desc);
+                        cb.transformMethod(mm, replaceCode(code -> {
+                            code.invokestatic(cdBridge, "hasHeadlessClipboardText", mtd);
+                            code.ireturn();
+                        }));
+                        return;
+                    }
+                    if ("SDL_ClearClipboardData".equals(name) && "()Z".equals(desc)) {
+                        MethodTypeDesc mtd = MethodTypeDesc.ofDescriptor(desc);
+                        cb.transformMethod(mm, replaceCode(code -> {
+                            code.invokestatic(cdBridge, "clearHeadlessClipboardData", mtd);
+                            code.ireturn();
+                        }));
+                        return;
+                    }
+                    if ("nSDL_SetClipboardText".equals(name) && "(J)Z".equals(desc)) {
+                        cb.transformMethod(mm, replaceCode(code -> {
+                            code.iconst_1();
+                            code.ireturn();
+                        }));
+                        return;
+                    }
+                    if ("nSDL_GetClipboardText".equals(name) && "()J".equals(desc)) {
+                        cb.transformMethod(mm, replaceCode(code -> {
+                            code.lconst_0();
+                            code.lreturn();
+                        }));
+                        return;
+                    }
+                }
+                cb.with(ce);
+            }
+        });
+        return (matchedGet[0] && matchedSet[0]) ? out : null;
+    }
+
+    /**
+     * Patches {@code org/lwjgl/sdl/SDLMisc} bytecode so {@code SDL_OpenURL} (used by
+     * {@code Blaze3D.openUri} and {@code Blaze3D.openPath}) never launches a browser or
+     * desktop application in headless mode.
+     *
+     * @return patched classfile bytes, or {@code null} when {@code classfileBuffer} is {@code null}
+     *         or no {@code SDL_OpenURL} overload matched
+     */
+    public static byte[] patchHeadlessSdlMisc(byte[] classfileBuffer) {
+        return patchHeadlessSdlMisc(classfileBuffer, null);
+    }
+
+    static byte[] patchHeadlessSdlMisc(byte[] classfileBuffer, ClassLoader loader) {
+        if (classfileBuffer == null) {
+            return null;
+        }
+        ClassFile cf = headlessClassFile(loader);
+        ClassModel model = cf.parse(classfileBuffer);
+        ClassDesc cdBridge = ClassDesc.ofInternalName(BRIDGE_INTERNAL_NAME);
+        boolean[] matched = { false };
+        byte[] out = cf.transformClass(model, new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder cb, ClassElement ce) {
+                if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                    String name = mm.methodName().stringValue();
+                    String desc = mm.methodType().stringValue();
+                    if ("SDL_OpenURL".equals(name)
+                        && ("(Ljava/lang/CharSequence;)Z".equals(desc)
+                            || "(Ljava/nio/ByteBuffer;)Z".equals(desc))) {
+                        matched[0] = true;
+                        MethodTypeDesc mtd = MethodTypeDesc.ofDescriptor(desc);
+                        cb.transformMethod(mm, replaceCode(code -> {
+                            code.aload(0);
+                            code.invokestatic(cdBridge, "suppressHeadlessOpenUrl", mtd);
+                            code.ireturn();
+                        }));
+                        return;
+                    }
+                    if ("nSDL_OpenURL".equals(name) && "(J)Z".equals(desc)) {
+                        matched[0] = true;
+                        cb.transformMethod(mm, replaceCode(code -> {
+                            code.iconst_1();
+                            code.ireturn();
+                        }));
+                        return;
+                    }
+                }
+                cb.with(ce);
+            }
+        });
+        return matched[0] ? out : null;
     }
 
     /** Lightweight {@link ClassFileTransformer} applying {@link #patchHeadlessGlfw(byte[])} to {@code org/lwjgl/glfw/GLFW}. */
@@ -500,9 +902,9 @@ public final class HostCoreAgent {
         return false;
     }
 
-/**
-     * Lightweight {@link ClassFileTransformer} applying headless GLFW and {@code KeyMapping} hooks
-     * via JDK 25 {@link ClassFileHooker}.
+    /**
+     * Lightweight {@link ClassFileTransformer} applying headless SDL3 and GLFW hooks
+     * via JDK 25 {@link java.lang.classfile} and {@link ClassFileHooker}.
      */
     public static final class CoreClassTransformer implements ClassFileTransformer {
         private final boolean headless;
@@ -511,6 +913,8 @@ public final class HostCoreAgent {
         private final AtomicLong transformedCount = new AtomicLong();
         private final AtomicLong skippedCount = new AtomicLong();
         private final AtomicLong errorCount = new AtomicLong();
+        private final AtomicBoolean windowingPatched = new AtomicBoolean();
+        private final AtomicReference<String> headlessPatchFailure = new AtomicReference<>();
 
         public CoreClassTransformer(boolean headless, boolean dedicatedServer, HostDiagRing diag) {
             this.headless = headless;
@@ -524,8 +928,36 @@ public final class HostCoreAgent {
         public long skippedCount() { return skippedCount.get(); }
         public long errorCount() { return errorCount.get(); }
 
+        /** Returns {@code true} once {@code SDLVideo} or {@code GLFW} has been patched for headless mode. */
+        public boolean isWindowingPatched() { return windowingPatched.get(); }
+
+        /** Returns the first recorded headless SDL3 patch failure message, or {@code null} if none occurred. */
+        public String headlessPatchFailure() { return headlessPatchFailure.get(); }
+
+        /**
+         * Fails closed with {@link IllegalStateException} when {@code headless && !dedicatedServer}
+         * and either a headless SDL3 patch failed or no windowing class ({@code SDLVideo} or
+         * {@code GLFW}) was patched. No-op on dedicated servers and non-headless runs.
+         */
+        public void requireHeadlessWindowingPatched() {
+            if (!headless || dedicatedServer) {
+                return;
+            }
+            String failure = headlessPatchFailure.get();
+            if (failure != null) {
+                throw new IllegalStateException(
+                    "[Marrow] Headless client startup aborted because headless patching failed: " + failure);
+            }
+            if (!windowingPatched.get()) {
+                throw new IllegalStateException(
+                    "[Marrow] Headless client startup aborted because no windowing class ("
+                        + SDL_VIDEO_INTERNAL_NAME + " or " + GLFW_INTERNAL_NAME
+                        + ") was patched; refusing to open a visible window.");
+            }
+        }
+
         public boolean mayTransformClass(String internalName) {
-            return !isExcludedClass(internalName) && headless && GLFW_INTERNAL_NAME.equals(internalName);
+            return !isExcludedClass(internalName) && headless && isHeadlessTargetClass(internalName);
         }
 
         @Override
@@ -536,16 +968,45 @@ public final class HostCoreAgent {
             ProtectionDomain protectionDomain,
             byte[] classfileBuffer
         ) {
-            if (className == null || classfileBuffer == null || isExcludedClass(className)) {
+            if (className == null || classfileBuffer == null || isExcludedClass(className) || !headless) {
                 return null;
             }
-            if (headless && GLFW_INTERNAL_NAME.equals(className)) {
+            if (isHeadlessSdlClass(className)) {
+                byte[] patched;
+                try {
+                    patched = switch (className) {
+                        case SDL_VIDEO_INTERNAL_NAME -> patchHeadlessSdlVideo(classfileBuffer, loader);
+                        case SDL_MOUSE_INTERNAL_NAME -> patchHeadlessSdlMouse(classfileBuffer, loader);
+                        case SDL_CLIPBOARD_INTERNAL_NAME -> patchHeadlessSdlClipboard(classfileBuffer, loader);
+                        case SDL_MISC_INTERNAL_NAME -> patchHeadlessSdlMisc(classfileBuffer, loader);
+                        default -> null;
+                    };
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError vme) {
+                        errorCount.incrementAndGet();
+                        headlessPatchFailure.compareAndSet(null, className + ": " + vme);
+                        throw vme;
+                    }
+                    throw failHeadlessSdlPatch(className, t.toString(), t);
+                }
+                if (patched == null) {
+                    throw failHeadlessSdlPatch(
+                        className, "required SDL3 methods did not match; refusing unpatched headless load", null);
+                }
+                if (SDL_VIDEO_INTERNAL_NAME.equals(className)) {
+                    windowingPatched.set(true);
+                }
+                transformedCount.incrementAndGet();
+                return patched;
+            }
+            if (GLFW_INTERNAL_NAME.equals(className)) {
                 try {
                     byte[] patched = patchHeadlessGlfw(classfileBuffer);
                     if (patched == null) {
                         skippedCount.incrementAndGet();
                         return null;
                     }
+                    windowingPatched.set(true);
                     transformedCount.incrementAndGet();
                     return patched;
                 } catch (Throwable t) {
@@ -558,6 +1019,18 @@ public final class HostCoreAgent {
                 }
             }
             return null;
+        }
+
+        private IllegalStateException failHeadlessSdlPatch(String className, String detail, Throwable cause) {
+            errorCount.incrementAndGet();
+            String msg = "Failed patching " + className + " for headless mode: " + detail;
+            // Record the failure because JVM TransformerManager swallows exceptions thrown from transform().
+            headlessPatchFailure.compareAndSet(null, msg);
+            diag.error("HEADLESS_PATCH_FAIL", msg);
+            System.err.println("[Marrow] " + msg);
+            return cause != null
+                ? new IllegalStateException("[Marrow] " + msg, cause)
+                : new IllegalStateException("[Marrow] " + msg);
         }
     }
     /**
@@ -590,6 +1063,76 @@ public final class HostCoreAgent {
         /** Returns the installed classfile transformer, or {@code null} if {@link #install} has not run. */
         public static CoreClassTransformer activeTransformer() {
             return activeTransformer;
+        }
+
+        /**
+         * Verifies that headless windowing was patched before a client window is created or shown.
+         * No-op when {@code !headless || dedicatedServer}.
+         */
+        public static void requireHeadlessWindowingPatched(boolean headless, boolean dedicatedServer) {
+            if (!headless || dedicatedServer) {
+                return;
+            }
+            CoreClassTransformer tx = activeTransformer;
+            if (tx == null) {
+                throw new IllegalStateException(
+                    "[Marrow] Headless client startup aborted because CoreClassTransformer is not installed; "
+                        + "refusing to open a visible window.");
+            }
+            tx.requireHeadlessWindowingPatched();
+        }
+
+        static void retransformLoadedHeadlessClasses(
+            Instrumentation inst,
+            CoreClassTransformer transformer,
+            boolean canRetransform,
+            HostDiagRing diag
+        ) {
+            Class<?>[] loaded = inst.getAllLoadedClasses();
+            if (loaded == null || loaded.length == 0) {
+                return;
+            }
+            List<Class<?>> targets = null;
+            for (Class<?> cls : loaded) {
+                if (cls == null) {
+                    continue;
+                }
+                String internalName = cls.getName().replace('.', '/');
+                if (transformer.mayTransformClass(internalName)) {
+                    if (targets == null) {
+                        targets = new ArrayList<>();
+                    }
+                    targets.add(cls);
+                }
+            }
+            if (targets == null) {
+                return;
+            }
+            if (!canRetransform) {
+                throw new IllegalStateException(
+                    "[Marrow] Headless target class(es) were already loaded before CoreClassTransformer "
+                        + "registered and retransformation is not supported: " + targets);
+            }
+            for (Class<?> cls : targets) {
+                if (!inst.isModifiableClass(cls)) {
+                    throw new IllegalStateException(
+                        "[Marrow] Headless target class was already loaded and is not modifiable: " + cls.getName());
+                }
+            }
+            try {
+                inst.retransformClasses(targets.toArray(new Class<?>[0]));
+            } catch (UnmodifiableClassException e) {
+                throw new IllegalStateException(
+                    "[Marrow] Failed to retransform already-loaded headless target class(es): " + targets, e);
+            }
+            String failure = transformer.headlessPatchFailure();
+            if (failure != null) {
+                throw new IllegalStateException(
+                    "[Marrow] Failed to retransform already-loaded headless target class(es): " + failure);
+            }
+            if (diag != null) {
+                diag.info("HEADLESS_RETRANSFORM", "Retransformed already-loaded headless classes: " + targets.size());
+            }
         }
 
         /** Returns the version-specific adapter transformer, or {@code null} when none is active. */
@@ -715,8 +1258,12 @@ public final class HostCoreAgent {
                 adapterTransformer = tx264;
                 inst.addTransformer(tx264, false);
                 registeredAdapterTx = tx264;
-                inst.addTransformer(transformer, false);
+                boolean canRetransform = headless && !server && inst.isRetransformClassesSupported();
+                inst.addTransformer(transformer, canRetransform);
                 registeredCoreTx = transformer;
+                if (headless && !server) {
+                    retransformLoadedHeadlessClasses(inst, transformer, canRetransform, diag264);
+                }
                 String osName = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
                 boolean wantMetal = !ded && osName.contains("mac")
                     && !"false".equalsIgnoreCase(System.getProperty("marrow.metal"))
@@ -759,8 +1306,12 @@ public final class HostCoreAgent {
                         + targetCount264 + " server=" + ded
                 );
             } else {
-                inst.addTransformer(transformer, false);
+                boolean canRetransform = headless && !server && inst.isRetransformClassesSupported();
+                inst.addTransformer(transformer, canRetransform);
                 registeredCoreTx = transformer;
+                if (headless && !server) {
+                    retransformLoadedHeadlessClasses(inst, transformer, canRetransform, runtime.diagnostics());
+                }
                 runtime.installIntoBridge();
             }
 

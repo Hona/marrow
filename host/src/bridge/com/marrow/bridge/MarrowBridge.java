@@ -4,11 +4,13 @@ import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collector;
 import java.util.stream.Stream;
 
@@ -3785,6 +3787,66 @@ public final class MarrowBridge {
 
     public static int activeRenderLayer() {
         return hasRenderLayers ? ACTIVE_RENDER_LAYER.get()[0] : 0;
+    }
+
+    private static final AtomicReference<String> HEADLESS_CLIPBOARD = new AtomicReference<>("");
+
+    /** Stores UTF-16 text in the in-memory clipboard used during headless SDL3 runs. */
+    public static boolean setHeadlessClipboardText(CharSequence text) {
+        HEADLESS_CLIPBOARD.set(text == null ? "" : text.toString());
+        return true;
+    }
+
+    /**
+     * Stores a null-terminated UTF-8 {@link ByteBuffer} in the in-memory clipboard used during
+     * headless SDL3 runs without modifying the caller's buffer position or limit.
+     */
+    public static boolean setHeadlessClipboardText(ByteBuffer utf8) {
+        HEADLESS_CLIPBOARD.set(decodeUtf8CString(utf8));
+        return true;
+    }
+
+    /** Returns the current in-memory headless clipboard text (never {@code null}). */
+    public static String getHeadlessClipboardText() {
+        return HEADLESS_CLIPBOARD.get();
+    }
+
+    /** Returns {@code true} when the in-memory headless clipboard contains non-empty text. */
+    public static boolean hasHeadlessClipboardText() {
+        String cur = HEADLESS_CLIPBOARD.get();
+        return cur != null && !cur.isEmpty();
+    }
+
+    /** Clears the in-memory headless clipboard. */
+    public static boolean clearHeadlessClipboardData() {
+        HEADLESS_CLIPBOARD.set("");
+        return true;
+    }
+
+    /** Suppresses {@code SDLMisc.SDL_OpenURL(CharSequence)} in headless mode and logs the target. */
+    public static boolean suppressHeadlessOpenUrl(CharSequence url) {
+        System.err.println("[Marrow] Suppressed SDL_OpenURL in headless mode: " + (url == null ? "<null>" : url));
+        return true;
+    }
+
+    /** Suppresses {@code SDLMisc.SDL_OpenURL(ByteBuffer)} in headless mode and logs the target. */
+    public static boolean suppressHeadlessOpenUrl(ByteBuffer utf8) {
+        System.err.println("[Marrow] Suppressed SDL_OpenURL in headless mode: " + decodeUtf8CString(utf8));
+        return true;
+    }
+
+    private static String decodeUtf8CString(ByteBuffer utf8) {
+        if (utf8 == null) {
+            return "";
+        }
+        ByteBuffer dup = utf8.duplicate();
+        byte[] bytes = new byte[dup.remaining()];
+        dup.get(bytes);
+        int len = 0;
+        while (len < bytes.length && bytes[len] != 0) {
+            len++;
+        }
+        return new String(bytes, 0, len, StandardCharsets.UTF_8);
     }
 
     public static void setFogOverride(int rgba) {
