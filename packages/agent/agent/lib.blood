@@ -218,6 +218,26 @@ pub struct ConfigUpdate {
     pub value: str
 }
 
+/// Asynchronous `GET /screenshot` request parked for host-side `Renderpearl` readback.
+pub struct PendingScreenshot {
+    /// Native IPC client slot ID awaiting the `image/png` response.
+    pub client_id: i32,
+    /// Monotonic non-zero request sequence number (maps strictly to `.marrow/shot_<seq>.png`).
+    pub seq: u32,
+    /// Top-left crop X in framebuffer pixels.
+    pub rx: i32,
+    /// Top-left crop Y in framebuffer pixels.
+    pub ry: i32,
+    /// Crop width in framebuffer pixels.
+    pub rw: i32,
+    /// Crop height in framebuffer pixels.
+    pub rh: i32,
+    /// `true` once `RES_CAPTURE_SCREENSHOT` has been pushed onto `clientCmd`.
+    pub dispatched: bool,
+    /// Monotonic timeout deadline in nanoseconds (`std.sys.Clock.now()`).
+    pub deadline_ns: u64,
+}
+
 /// Asynchronous `POST /wait` request parked without blocking the render loop.
 pub struct PendingWait {
     /// Native IPC client slot ID awaiting a response from `msys_ipc_send_resp`.
@@ -280,6 +300,12 @@ pub struct AgentServer {
     pub game_dir: str
     /// Minecraft version string (for example `"1.21.1"`).
     pub mc_ver: str
+    /// `true` when the host services `GET /screenshot` via `Renderpearl` readback (no `gl_api`).
+    pub host_screenshot_enabled: bool
+    /// Parked `GET /screenshot` requests awaiting host-side `Renderpearl` PNG readback (max 4).
+    pub pending_shots: Vec<PendingScreenshot>
+    /// Next monotonic sequence number for `PendingScreenshot`.
+    pub next_shot_seq: u32
     /// Current operating system process ID (truncated to `u32`).
     pub pid: u32
     /// Active clock progression mode (`Wall` or `Step`).
@@ -1372,6 +1398,9 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         extra_state_body: "",
         persistence_json: "",
         host_diag_json: "",
+        host_screenshot_enabled: false,
+        pending_shots: Vec.new<PendingScreenshot>(),
+        next_shot_seq: 1u32,
         world_probe_body: "",
         extra_state_mask: 0u16,
         bench_frame_ns: Vec.with_capacity<u64>(MAX_BENCH_FRAMES),
@@ -3908,6 +3937,68 @@ priv fn handle_screenshot_request(
     build_http_response(200u16, "image/png", png.view_of())
 }
 
+priv fn try_park_host_screenshot(
+    mut srv: AgentServer,
+    frame: wire.HostFrame,
+    client_id: i32,
+    now_ns: u64,
+    query: [u8],
+) -> Option<std.bytes.Bytes> {
+    let default_stage: [u8] = "final"
+    let stage_key: [u8] = "stage"
+    let stage_raw: [u8] = match find_query_param_bytes(query, stage_key) {
+        .Some(v) => v,
+        .None => default_stage,
+    }
+    let stage_dec: std.bytes.Bytes = url_decode_query(stage_raw)
+    let stage: [u8] = if stage_dec.len() == 0u64 { default_stage } else { stage_dec.view_of() }
+    if !eq_str_bytes("final", stage) && !eq_str_bytes("world", stage) {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_stage\"}"))
+    }
+    let fb_w: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_WIDTH)
+    let fb_h: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_HEIGHT)
+    if fb_w <= 0i32 || fb_h <= 0i32 {
+        return .Some(build_json_response(503u16, "{\"error\":\"gpu_unavailable\"}"))
+    }
+    let rx: i32 = 0i32; let ry: i32 = 0i32; let rw: i32 = fb_w; let rh: i32 = fb_h
+    let reg_key: [u8] = "region"
+    if find_query_param_bytes(query, reg_key) is .Some(rv) {
+        if rv.len() > 0u64 {
+            let rstr: str = std.text.from_utf8_lossy(rv)
+            let .Some((px, py, pw, ph)) = parse_region_param(rstr) else {
+                return .Some(build_json_response(400u16, "{\"error\":\"bad_region\"}"))
+            }
+            rx = px; ry = py; rw = pw; rh = ph
+        }
+    }
+    if rx < 0i32 || ry < 0i32 || rw <= 0i32 || rh <= 0i32 || rx > fb_w - rw || ry > fb_h - rh {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_region\"}"))
+    }
+    if srv.pending_shots.len() >= 4u64 {
+        return .Some(build_json_response(503u16, "{\"error\":\"screenshot_busy\"}"))
+    }
+    let seq: u32 = if srv.next_shot_seq == 0u32 { 1u32 } else { srv.next_shot_seq }
+    srv.next_shot_seq = if seq == 0xFFFF_FFFFu32 { 1u32 } else { seq + 1u32 }
+    let deadline: u64 = std.u64.saturating_add(now_ns, 5_000_000_000u64)
+    srv.pending_shots.push(PendingScreenshot {
+        client_id: client_id, seq: seq, rx: rx, ry: ry, rw: rw, rh: rh,
+        dispatched: false, deadline_ns: deadline,
+    })
+    .None
+}
+
+/// Sends a `200 OK image/png` response to a parked `GET /screenshot` IPC client.
+pub fn reply_screenshot_png(client_id: i32, png: [u8]) needs { sys.SysC } {
+    let resp: std.bytes.Bytes = build_http_response(200u16, "image/png", png)
+    let _sent: i32 = sys.SysC.msys_ipc_send_resp(client_id, resp.view_of())
+}
+
+/// Sends a `503` JSON error response to a parked `GET /screenshot` IPC client.
+pub fn reply_screenshot_err(client_id: i32, body_json: str) needs { sys.SysC } {
+    let resp: std.bytes.Bytes = build_json_response(503u16, body_json)
+    let _sent: i32 = sys.SysC.msys_ipc_send_resp(client_id, resp.view_of())
+}
+
 priv enum DispatchOutcome {
     Reply(std.bytes.Bytes),
     Parked,
@@ -3982,7 +4073,13 @@ priv fn dispatch_http_bytes(
     match dispatch_http_core(mut srv, mut frame, mut ui_ctx, gpu_ctx, client_id, now_ns, raw_req, false) {
         .Reply(b) => .Some(move b),
         .Parked => .None,
-        .Screenshot(qs, qe) => .Some(handle_screenshot_request(frame, mut ui_ctx, mut gpu_ctx, raw_req[qs..qe])),
+        .Screenshot(qs, qe) => {
+            if !gpu_ctx.ready && srv.host_screenshot_enabled {
+                try_park_host_screenshot(mut srv, frame, client_id, now_ns, raw_req[qs..qe])
+            } else {
+                .Some(handle_screenshot_request(frame, mut ui_ctx, mut gpu_ctx, raw_req[qs..qe]))
+            }
+        },
         .ModReload(slot, norm_rel) => {
             if norm_rel.len() > 0u64 && !is_confined_no_symlink(srv.game_dir, "dev", norm_rel) {
                 return .Some(build_json_response(403u16, "{\"error\":\"forbidden_path\"}"))

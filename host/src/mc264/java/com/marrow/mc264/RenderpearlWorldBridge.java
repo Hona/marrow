@@ -133,6 +133,10 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_DESTROY_TEXTURE = 9;
     /** {@code CMD_MRHI_RESOURCE} sub-op: update additive camera impulse offset (yaw/pitch/roll/FOV/pos). */
     public static final int RES_CAMERA_OFFSET = 10;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: capture post-GUI {@code MAIN_COLOR} to {@code .marrow/shot_<seq>.png}. */
+    public static final int RES_CAPTURE_SCREENSHOT = 11;
+
+    private record ScreenshotReq(long seq, int rx, int ry, int rw, int rh) {}
 
     /** Additive per-frame camera modifier emitted by {@code anim.CameraRig}. */
     public record CameraOffset(
@@ -149,6 +153,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private final ConcurrentLinkedQueue<QueuedStream> pendingUiStreams = new ConcurrentLinkedQueue<>();
     private volatile CameraOffset cameraOffset = CameraOffset.NEUTRAL;
     private final ConcurrentLinkedQueue<byte[]> pendingResources = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<ScreenshotReq> pendingScreenshots = new ConcurrentLinkedQueue<>();
     private final AtomicLong nextHandle = new AtomicLong(FIRST_USER_HANDLE);
     private final long startNanos = System.nanoTime();
 
@@ -367,9 +372,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         (postGui ? pendingUiStreams : pendingStreams).add(new QueuedStream(stream, copySceneColor));
     }
 
-    /** Replays queued post-GUI 2D UI {@code MRHI} streams after vanilla {@code GuiRenderer.render()}. */
+    /** Replays queued post-GUI 2D UI {@code MRHI} streams and services {@code /screenshot} readbacks. */
     public int flushPostGui(Minecraft mc, HostCoreRuntime runtime) {
-        if ((pendingUiStreams.isEmpty() && pendingResources.isEmpty()) || mc == null) return 0;
+        if ((pendingUiStreams.isEmpty() && pendingResources.isEmpty() && pendingScreenshots.isEmpty()) || mc == null) return 0;
         GpuDevice device = RenderSystem.tryGetDevice();
         RenderTarget rt = mc.gameRenderer != null ? mc.gameRenderer.mainRenderTarget() : null;
         if (device == null || rt == null || rt.getColorTextureView() == null) {
@@ -377,12 +382,121 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             return 0;
         }
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
-        return flushQueue(pendingUiStreams, device, rt.getColorTextureView(), rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime);
+        int cmds = flushQueue(pendingUiStreams, device, rt.getColorTextureView(), rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime);
+        if (!pendingScreenshots.isEmpty() && runtime != null && runtime.gameDir() != null) {
+            serviceScreenshots(device, rt.getColorTextureView().texture(), rt.width, rt.height, runtime);
+        }
+        return cmds;
+    }
+
+    private void serviceScreenshots(GpuDevice device, GpuTexture colorTex, int w, int h, HostCoreRuntime runtime) {
+        if (w <= 0 || h <= 0 || colorTex.getFormat() != GpuFormat.RGBA8_UNORM) {
+            pendingScreenshots.clear();
+            return;
+        }
+        long totalBytes = (long) w * (long) h * 4L;
+        if (totalBytes > 64L * 1024L * 1024L) { pendingScreenshots.clear(); return; }
+        GpuBuffer rb = device.createBuffer(() -> "marrow_shot_rb", GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_MAP_READ, totalBytes);
+        try {
+            CommandEncoder enc = device.createCommandEncoder();
+            enc.copyTextureToBuffer(colorTex, rb, 0L, 0, 0, 0, w, h);
+            var fence = enc.createFence();
+            enc.submit();
+            boolean ok;
+            try { ok = fence.awaitCompletion(5_000_000_000L); } finally { fence.close(); }
+            if (!ok) { pendingScreenshots.clear(); return; }
+            java.nio.file.Path dir = runtime.gameDir().resolve(".marrow");
+            java.nio.file.Files.createDirectories(dir);
+            try (var mv = rb.slice().map(true, false)) {
+                ByteBuffer src = mv.data();
+                ScreenshotReq req;
+                while ((req = pendingScreenshots.poll()) != null) {
+                    int rx = Math.max(0, Math.min(w - 1, req.rx()));
+                    int ry = Math.max(0, Math.min(h - 1, req.ry()));
+                    int rw = Math.max(1, Math.min(w - rx, req.rw()));
+                    int rh = Math.max(1, Math.min(h - ry, req.rh()));
+                    byte[] png = encodePngRgba8BottomUp(src, w, h, rx, ry, rw, rh);
+                    java.nio.file.Path tmp = dir.resolve("shot_" + req.seq() + ".tmp");
+                    java.nio.file.Path dst = dir.resolve("shot_" + req.seq() + ".png");
+                    java.nio.file.Files.write(tmp, png);
+                    try {
+                        java.nio.file.Files.move(tmp, dst,
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
+                        java.nio.file.Files.move(tmp, dst, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            runtime.diagnostics().warn("MRHI_SHOT_FAIL", "Renderpearl screenshot readback failed: " + t.getMessage());
+            pendingScreenshots.clear();
+        } finally {
+            rb.close();
+        }
+    }
+
+    /** Zero-AWT RGBA8 PNG encoder (safe on macOS {@code -XstartOnFirstThread}); flips bottom-up rows to top-down. */
+    static byte[] encodePngRgba8BottomUp(ByteBuffer src, int srcW, int srcH, int rx, int ry, int rw, int rh) {
+        int rowBytes = rw * 4;
+        byte[] raw = new byte[(rowBytes + 1) * rh];
+        int srcStride = srcW * 4;
+        for (int y = 0; y < rh; y++) {
+            int srcY = srcH - 1 - (ry + y);
+            int dstOff = y * (rowBytes + 1);
+            raw[dstOff] = 0; // PNG filter type 0 (None)
+            int srcOff = srcY * srcStride + rx * 4;
+            src.get(srcOff, raw, dstOff + 1, rowBytes);
+            // Force opaque alpha to match framebuffer presentation.
+            for (int x = 3; x < rowBytes; x += 4) raw[dstOff + 1 + x] = (byte) 0xFF;
+        }
+        java.util.zip.Deflater def = new java.util.zip.Deflater(java.util.zip.Deflater.BEST_SPEED);
+        java.io.ByteArrayOutputStream idat = new java.io.ByteArrayOutputStream(Math.max(1024, raw.length / 4));
+        try {
+            def.setInput(raw);
+            def.finish();
+            byte[] buf = new byte[16384];
+            while (!def.finished()) {
+                int n = def.deflate(buf);
+                if (n > 0) idat.write(buf, 0, n);
+            }
+        } finally {
+            def.end();
+        }
+        byte[] idatBytes = idat.toByteArray();
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(64 + idatBytes.length);
+        out.writeBytes(new byte[] { (byte) 137, 80, 78, 71, 13, 10, 26, 10 });
+        byte[] ihdr = ByteBuffer.allocate(13).order(ByteOrder.BIG_ENDIAN)
+            .putInt(rw).putInt(rh).put((byte) 8).put((byte) 6).put((byte) 0).put((byte) 0).put((byte) 0).array();
+        writePngChunk(out, new byte[] { 'I', 'H', 'D', 'R' }, ihdr);
+        writePngChunk(out, new byte[] { 'I', 'D', 'A', 'T' }, idatBytes);
+        writePngChunk(out, new byte[] { 'I', 'E', 'N', 'D' }, new byte[0]);
+        return out.toByteArray();
+    }
+
+    private static void writePngChunk(java.io.ByteArrayOutputStream out, byte[] type, byte[] data) {
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(type);
+        crc.update(data);
+        byte[] lenB = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(data.length).array();
+        byte[] crcB = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt((int) crc.getValue()).array();
+        out.writeBytes(lenB);
+        out.writeBytes(type);
+        out.writeBytes(data);
+        out.writeBytes(crcB);
     }
 
     /** Queues a {@code CMD_MRHI_RESOURCE} record (applying {@link #RES_CAMERA_OFFSET} immediately). */
     public void enqueueResourceCommand(byte[] record) {
         Objects.requireNonNull(record, "record");
+        if (record.length >= 24) {
+            ByteBuffer bb0 = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN);
+            if (bb0.getInt(0) == RES_CAPTURE_SCREENSHOT) {
+                long seq = Integer.toUnsignedLong(bb0.getInt(4));
+                pendingScreenshots.add(new ScreenshotReq(seq, bb0.getInt(8), bb0.getInt(12), bb0.getInt(16), bb0.getInt(20)));
+                return;
+            }
+        }
         if (record.length >= 36) {
             ByteBuffer bb = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN);
             if (bb.getInt(0) == RES_CAMERA_OFFSET) {
@@ -892,6 +1006,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         pendingStreams.clear();
         pendingUiStreams.clear();
         pendingResources.clear();
+        pendingScreenshots.clear();
         mainColorView = null;
         mainDepthView = null;
         for (CompiledRenderPipeline p : pipelines.values()) p.close();

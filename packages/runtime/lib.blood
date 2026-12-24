@@ -6596,6 +6596,7 @@ priv fn rt_agent_has_pending_work(a: agent.AgentServer) -> bool {
         || a.pending_keys.len() > 0u64
         || a.pending_mouse.len() > 0u64
         || a.pending_reloads.len() > 0u64
+        || a.pending_shots.len() > 0u64
         || a.pending_knobs.len() > 0u64
         || a.pending_toggles.len() > 0u64
         || a.pending_world_actions.len() > 0u64
@@ -6666,10 +6667,54 @@ priv fn poll_control_inner(
         core.frame.bytes[wire.HF_MAIN_FBO_ID + 3u64] = 0u8
         core.gpu.wrap_fbo = 0u32
     }
+    core.agent.host_screenshot_enabled = !core.gl_ready
+        && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
+        && (core.mc_version == wire.MC_26_4_1
+            || wire.get_u32_le(core.frame.bytes, wire.HF_MC_VERSION_ID) == wire.MC_26_4_1)
     let uh: u64 = ui_handle()
     let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
     let handled: u32 = poll_agent_control(mut core, mut ctx)
     std.hot.box_put<ui.UiContext>(uh, move ctx)
+    if core.agent.pending_shots.len() > 0u64 {
+        let s_now: u64 = std.sys.Clock.now()
+        let s_bh: u64 = bridge_handle()
+        let si: u64 = 0u64
+        while si < core.agent.pending_shots.len() {
+            let ps_cid: i32 = core.agent.pending_shots[si].client_id
+            let ps_seq: u32 = core.agent.pending_shots[si].seq
+            let ps_dl: u64 = core.agent.pending_shots[si].deadline_ns
+            if !core.agent.pending_shots[si].dispatched {
+                let rx: i32 = core.agent.pending_shots[si].rx
+                let ry: i32 = core.agent.pending_shots[si].ry
+                let rw: i32 = core.agent.pending_shots[si].rw
+                let rh: i32 = core.agent.pending_shots[si].rh
+                if rt_emit_mrhi_screenshot(s_bh, ps_seq, rx, ry, rw, rh) {
+                    core.agent.pending_shots[si].dispatched = true
+                }
+            }
+            let shot_path: str = path_join(core.game_dir, ".marrow/shot_${ps_seq}.png")
+            let png_opt: Option<std.bytes.Bytes> = if core.agent.pending_shots[si].dispatched && core.game_dir.len() > 0u64 {
+                try { .Some(std.sys.Fs.read_regular_bounded(shot_path, 33_554_432u64)?) } catch { _ => .None }
+            } else {
+                .None
+            }
+            if png_opt is .Some(png) {
+                try { std.sys.Fs.remove(shot_path)? } catch { _ => () }
+                if png.len() > 0u64 {
+                    agent.reply_screenshot_png(ps_cid, png.view_of())
+                } else {
+                    agent.reply_screenshot_err(ps_cid, "{\"error\":\"gpu_unavailable\"}")
+                }
+                try { let _ = core.agent.pending_shots.swap_remove(si)? } catch { _ => () }
+            } else if s_now >= ps_dl {
+                try { std.sys.Fs.remove(shot_path)? } catch { _ => () }
+                agent.reply_screenshot_err(ps_cid, "{\"error\":\"screenshot_timeout\"}")
+                try { let _ = core.agent.pending_shots.swap_remove(si)? } catch { _ => () }
+            } else {
+                si += 1u64
+            }
+        }
+    }
     if force_default_fbo {
         core.gpu.wrap_fbo = saved_wrap
     }

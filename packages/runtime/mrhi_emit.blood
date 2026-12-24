@@ -18,6 +18,8 @@ priv const MRHI_RES_CREATE_TEXTURE_RGBA8: u32 = 7u32
 priv const MRHI_RES_WRITE_TEXTURE_ROWS: u32 = 8u32
 priv const MRHI_RES_DESTROY_TEXTURE: u32 = 9u32
 priv const MRHI_RES_CAMERA_OFFSET: u32 = 10u32
+priv const MRHI_RES_CAPTURE_SCREENSHOT: u32 = 11u32
+priv const MRHI_UPLOAD_RESERVE_BYTES: u64 = 4096u64
 
 priv const MRHI_CHUNK_BYTES: u64 = 16384u64 // 16 KiB so uploads and frame draws share the 64 KiB ring cleanly
 priv const MRHI_UI_MAX_BATCH_INSTS: u32 = 1000u32 // 1000 * 48 B = 48 KiB per CMD_MRHI_SUBMIT
@@ -37,6 +39,33 @@ priv fn mrhi_push_client_cmd_fl(b: HostBridge, opcode: u16, flags: u16, payload:
 
 priv fn mrhi_push_client_cmd(b: HostBridge, opcode: u16, payload: [u8]) -> bool needs { sys.SysC } {
     mrhi_push_client_cmd_fl(b, opcode, 0u16, payload)
+}
+
+priv fn mrhi_try_push_upload(b: HostBridge, payload: [u8]) -> bool needs { sys.SysC } {
+    if b.ring_routes.is_dual {
+        let target: u64 = b.ring_routes.client_cmd
+        if target == 0u64 || !dual_ring_cmd_has_space(target, payload.len(), MRHI_UPLOAD_RESERVE_BYTES) {
+            return false
+        }
+        return dual_ring_cmd_push(target, wire.CMD_MRHI_RESOURCE, 0u16, payload)
+    }
+    mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, payload)
+}
+
+/// Pushes a `RES_CAPTURE_SCREENSHOT` request (`24 B`) onto `clientCmd` for host-side `Renderpearl` readback.
+pub fn rt_emit_mrhi_screenshot(bh: u64, seq: u32, rx: i32, ry: i32, rw: i32, rh: i32) -> bool needs { sys.SysC } {
+    if bh == 0u64 { return false }
+    let rec: [u8; 24] = [0u8; 24]
+    wire.put_u32_le(mut rec, 0u64, MRHI_RES_CAPTURE_SCREENSHOT)
+    wire.put_u32_le(mut rec, 4u64, seq)
+    wire.put_i32_le(mut rec, 8u64, rx)
+    wire.put_i32_le(mut rec, 12u64, ry)
+    wire.put_i32_le(mut rec, 16u64, rw)
+    wire.put_i32_le(mut rec, 20u64, rh)
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let ok: bool = mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec)
+    std.hot.box_put<HostBridge>(bh, move b)
+    ok
 }
 
 /// Pushes a `CMD_MRHI_RESOURCE` record creating a custom 24-byte VFX SPIR-V material pipeline.
@@ -179,7 +208,7 @@ pub fn mrhi_drain_uploads(mut b: HostBridge) needs { sys.SysC } {
                 wire.put_u32_le(mut hdr, 8u64, aux0)
                 wire.put_u32_le(mut hdr, 12u64, aux1)
             }
-            if !mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, hdr) { full = true; break }
+            if !mrhi_try_push_upload(b, hdr) { full = true; break }
             b.mrhi_uploads[done].created = true
         }
         if kind == 0u8 {
@@ -195,7 +224,7 @@ pub fn mrhi_drain_uploads(mut b: HostBridge) needs { sys.SysC } {
                 wire.put_u32_le(mut rec, 12u64, take.to_u32())
                 let i: u64 = 0u64
                 while i < take { rec[16u64 + i] = b.mrhi_uploads[done].data[off + i]; i += 1u64 }
-                if !mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec.view_of()) { full = true; break }
+                if !mrhi_try_push_upload(b, rec.view_of()) { full = true; break }
                 b.mrhi_uploads[done].cursor = off + take
             }
             if !full {
@@ -221,7 +250,7 @@ pub fn mrhi_drain_uploads(mut b: HostBridge) needs { sys.SysC } {
                 let so: u64 = y * rb
                 let i: u64 = 0u64
                 while i < nb { rec[16u64 + i] = b.mrhi_uploads[done].data[so + i]; i += 1u64 }
-                if !mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec.view_of()) { full = true; break }
+                if !mrhi_try_push_upload(b, rec.view_of()) { full = true; break }
                 b.mrhi_uploads[done].cursor = y + rows
             }
             if !full { done += 1u64 }
@@ -418,7 +447,8 @@ priv fn mrhi_append_particles(batches: [marrow.ParticleDrawBatch], mut vfx: marr
                 iv.push(bv); iv.push(bv + 2u32); iv.push(bv + 3u32)
                 pi += 1u64
             }
-            let mat: u32 = if batches[bi].blend >= 2u8 { marrow.GPU_MAT_VFX_ADDITIVE } else { marrow.GPU_MAT_VFX_ALPHA }
+            // ParticleDrawBatch.blend: 0 = alpha, 1 = additive (also accepts legacy 2).
+            let mat: u32 = if batches[bi].blend >= 1u8 { marrow.GPU_MAT_VFX_ADDITIVE } else { marrow.GPU_MAT_VFX_ALPHA }
             let _ok: bool = marrow.SimGpuVfxState.push_vfx(mut vfx, mat, 0u32, vv.view_of(), iv.view_of())
         }
         bi += 1u64

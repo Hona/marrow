@@ -1810,6 +1810,23 @@ priv fn dual_ring_push_parts(
     true
 }
 
+/// Returns `true` when `ring_addr` can accept a command of `payload_len` bytes while keeping
+/// at least `reserve_bytes` free, without incrementing the ring's `dropped_commands` counter.
+pub fn dual_ring_cmd_has_space(ring_addr: u64, payload_len: u64, reserve_bytes: u64) -> bool needs { sys.SysC } {
+    if !dual_ring_hdr_valid_addr(ring_addr) { return false }
+    let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
+    if !dual_ring_is_valid_cap(cap) { return false }
+    let need: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(DUAL_RING_PREFIX_BYTES + wire.CMD_HEADER_BYTES, payload_len),
+        reserve_bytes,
+    )
+    if need > cap { return false }
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
+    let used: u64 = u64_wrap_sub(head, tail)
+    used <= cap && (cap - used) >= need
+}
+
 /// Enqueues one variable-length record into a v2 `DualSpscRing` matching `DualSpscRing.tryPush`.
 ///
 /// Frames `payload` with a 4-byte little-endian unsigned length prefix and wraps both
