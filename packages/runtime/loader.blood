@@ -771,6 +771,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_audio_close_all(mut b_sl7[0u64], true)
     rt_acts_cancel_all(mut b_sl7[0u64], true)
     rt_pending_component_interns_clear(mut b_sl7[0u64])
+    rt_clear_bridge_terrain_state(mut b_sl7[0u64])
     b_sl7[0u64].sim.interned_components.clear()
     b_sl7[0u64].sim.interned_component_bytes = 0u64
     b_sl7[0u64].sim.vanilla_drops_suppressed = false
@@ -5046,6 +5047,46 @@ priv fn svc_dispatch_ui_bytes_aux(
     }
 }
 
+priv fn rt_terrain_region_has_room(b: HostBridge, blen: u64) -> bool {
+    b.pending_terrain_regions.len() < marrow.GPU_TERRAIN_REGION_MAX_PENDING.to_u64()
+        && b.pending_terrain_region_bytes <= marrow.GPU_TERRAIN_REGION_MAX_PENDING_BYTES
+        && blen <= marrow.GPU_TERRAIN_REGION_MAX_PENDING_BYTES - b.pending_terrain_region_bytes
+}
+
+priv fn rt_warn_terrain_region_unwired(mut b: HostBridge, mod_slot: u32) needs { sys.SysC } {
+    if b.warned_terrain_region_unwired {
+        return
+    }
+    b.warned_terrain_region_unwired = true
+    let msg: str = "GPU_TERRAIN_REGION_UNWIRED: Gpu.terrain_region_submit rejected because no host terrain pass is active (not yet backed by the live 26.4.1 renderer); returning 0"
+    let slot_i16: i16 = if mod_slot != NO_ACTIVE_MOD_SLOT && mod_slot < 32768u32 {
+        mod_slot.to_i32().to_i16()
+    } else if b.active_mod_slot != NO_ACTIVE_MOD_SLOT && b.active_mod_slot < 32768u32 {
+        b.active_mod_slot.to_i32().to_i16()
+    } else {
+        DIAG_NO_MOD_SLOT
+    }
+    let su: u64 = mod_slot.to_u64()
+    let mod_id: str = if mod_slot != NO_ACTIVE_MOD_SLOT && su < b.mod_ids.len() && b.mod_ids[su].len() > 0u64 {
+        b.mod_ids[su].clone()
+    } else {
+        b.active_mod_id.clone()
+    }
+    let _d: bool = dual_ring_diag_push(
+        b.diag_ring_addr,
+        DIAG_SEV_WARN,
+        slot_i16,
+        "GPU_TERRAIN_REGION_UNWIRED",
+        msg,
+    )
+    b.pending_logs.push(PendingLog {
+        level: DIAG_SEV_WARN,
+        mod_id: move mod_id,
+        msg: msg,
+        diag_emitted: true,
+    })
+}
+
 priv fn svc_dispatch_gpu(
     bh: u64,
     mod_slot: u32,
@@ -5317,13 +5358,17 @@ priv fn svc_dispatch_gpu(
         }
         let b_bx56: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl56: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx56)
-        let accepted: u32 = if b_sl56[0u64].pending_terrain_regions.len() < marrow.GPU_TERRAIN_REGION_MAX_PENDING.to_u64() {
+        let accepted: u32 = if !b_sl56[0u64].terrain_host_pass_active {
+            rt_warn_terrain_region_unwired(mut b_sl56[0u64], mod_slot)
+            0u32
+        } else if rt_terrain_region_has_room(b_sl56[0u64], blen) {
             let start: u64 = marrow.TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES
             let copied: Vec<u8> = svc_copy_vec_from_slice(in_bytes[start..(start + blen)])
             b_sl56[0u64].pending_terrain_regions.push(marrow.TerrainRegionSubmit {
                 pass_id: pass_id,
                 batch_bytes: move copied,
             })
+            b_sl56[0u64].pending_terrain_region_bytes += blen
             1u32
         } else {
             0u32
@@ -9050,6 +9095,37 @@ priv fn svc_dispatch_with_handles_aux(
         rt_box_put<HostBridge>(bh, move b_chk_bx99)
         if full {
             return svc_reply_bool(out_ptr, out_cap, false)
+        }
+    }
+    if svc_id == abi_vtable.SVC_GPU && op == marrow.OP_GPU_TERRAIN_REGION_SUBMIT {
+        if bh == 0u64 {
+            return abi_vtable.SVC_ERR_UNSUPPORTED
+        }
+        let hdr: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+        let pass_id: u8 = hdr[0u64]
+        let decl: u64 = wire.get_u32_le(hdr, 4u64).to_u64()
+        let hdr_n: u64 = marrow.TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES
+        if decl > in_len.to_u64() - hdr_n || hdr_n + decl != in_len.to_u64() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        if !marrow.terrain_region_submit_ok(pass_id, decl) {
+            return svc_reply_u32(out_ptr, out_cap, 0u32)
+        }
+        let b_tr_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_tr_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_tr_bx)
+        let reject: bool = if !b_tr_sl[0u64].terrain_host_pass_active {
+            rt_warn_terrain_region_unwired(mut b_tr_sl[0u64], mod_slot)
+            true
+        } else {
+            !rt_terrain_region_has_room(b_tr_sl[0u64], decl)
+        }
+        rt_box_put<HostBridge>(bh, move b_tr_bx)
+        if reject {
+            return svc_reply_u32(out_ptr, out_cap, 0u32)
         }
     }
     let req: Vec<u8> = svc_read_in_bytes(in_ptr, in_len)

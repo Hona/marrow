@@ -1822,7 +1822,7 @@ pub struct SimState {
     pub custom_tex_ids: Set<u32>
     /// Retained non-zero per-mesh custom texture attachments set via `Gpu.mesh_set_texture`.
     pub mesh_textures: Vec<MeshTexBind>
-    /// Whether `Gpu.terrain_host_pass` reports an active host terrain pipeline (`false` initially).
+    /// Whether `Gpu.terrain_host_pass` and `Gpu.terrain_region_submit` see an active host terrain pipeline (`false` initially).
     pub terrain_host_pass_active: bool
     /// Most recent UTF-8 clipboard text staged via `Core.set_clipboard`.
     pub clipboard: str
@@ -1838,8 +1838,10 @@ pub struct SimState {
     pub terrain_host_pass_calls: u32
     /// Most recent `pass_id` accepted by `Gpu.terrain_host_pass` this frame (`0xFF` when none; reset on `sim_advance_frame`).
     pub last_terrain_host_pass: u8
-    /// Recorded terrain region batch submissions emitted via `Gpu.terrain_region_submit` this frame (cleared on `sim_advance_frame`).
+    /// Recorded terrain region batch submissions emitted via `Gpu.terrain_region_submit` this frame (cleared on `sim_advance_frame` or when `sim_set_terrain_host_pass_active` sets `false`).
     pub terrain_region_submits: Vec<TerrainRegionSubmit>
+    /// Total raw payload bytes currently retained across `terrain_region_submits` (bounded by `GPU_TERRAIN_REGION_MAX_PENDING_BYTES`).
+    pub terrain_region_submit_bytes: u64
     /// Currently open simulated client container menu metadata (`.None` when closed).
     pub menu_info: Option<MenuInfo>
     /// Slot stacks of the currently open simulated client container menu.
@@ -2367,6 +2369,7 @@ pub fn SimState.new() -> SimState {
         terrain_host_pass_calls: 0u32
         last_terrain_host_pass: 0xFFu8
         terrain_region_submits: Vec.new<TerrainRegionSubmit>()
+        terrain_region_submit_bytes: 0u64
         menu_info: .None
         menu_slots: Vec.new<StackHandle>()
         menu_carried: stack_handle_empty()
@@ -4469,6 +4472,7 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.terrain_host_pass_calls = 0u32
         st.last_terrain_host_pass = 0xFFu8
         st.terrain_region_submits.clear()
+        st.terrain_region_submit_bytes = 0u64
         st.mouse_captured = false
         st.scroll = 0.0f32
     })

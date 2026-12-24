@@ -6548,6 +6548,7 @@ test "gpu_v2_custom_tex_and_terrain_dispatch_roundtrip_caps_and_zero_alloc" {
         }
         let b7: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b7.pending_terrain_regions.len() == marrow.GPU_TERRAIN_REGION_MAX_PENDING.to_u64()
+        assert b7.pending_terrain_region_bytes == pal.len() + (marrow.GPU_TERRAIN_REGION_MAX_PENDING.to_u64() - 1u64) * px1.len()
         assert b7.pending_terrain_regions[0u64].pass_id == 1u8
         assert std.slice.eq<u8>(b7.pending_terrain_regions[0u64].batch_bytes.view_of(), pal)
         rt_slot_put<HostBridge>(bh, move b7)
@@ -6563,6 +6564,226 @@ test "gpu_v2_custom_tex_and_terrain_dispatch_roundtrip_caps_and_zero_alloc" {
         let hp_req: [u8; 4] = [0u8; 4]
         assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TERRAIN_HOST_PASS, hp_req, mut out4) == abi_vtable.SVC_ERR_DENIED
         assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TERRAIN_REGION_SUBMIT, bad_tr_pass.view_of(), mut out4) == abi_vtable.SVC_ERR_DENIED
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_zero_alloc_terrain_region_reject(
+    slot: u32,
+    in_addr: u64,
+    in_len: u32,
+    out_addr: u64,
+    uh: u64,
+    bh: u64,
+) -> bool needs { sys.SysC } {
+    raw_write_u32(out_addr, 0xDEAD_BEEFu32)
+    let rc: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_GPU,
+        abi_vtable.SVC_BIT_GPU,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        slot,
+        marrow.OP_GPU_TERRAIN_REGION_SUBMIT,
+        in_addr,
+        in_len,
+        out_addr,
+        4u32,
+        uh,
+        bh,
+    )
+    rc == 4i32 && raw_read_u32(out_addr) == 0u32
+}
+
+priv fn lt_assert_terrain_state_cleared(bh: u64) needs { RtC } {
+    let b: HostBridge = rt_slot_take<HostBridge>(bh)
+    let ok: bool = b.pending_terrain_regions.len() == 0u64
+        && b.pending_terrain_region_bytes == 0u64
+        && b.pending_terrain_host_pass_mask == 0u8
+        && b.last_terrain_host_pass == 0xFFu8
+        && !b.terrain_host_pass_active
+    rt_slot_put<HostBridge>(bh, move b)
+    assert ok
+}
+
+test "gpu_terrain_region_submit_fails_closed_caps_bytes_and_clears_on_reset" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+        let se: u64 = test_glue_alloc_dual_ring(4096u64)
+        let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(f_addr)
+
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+        raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+        raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+        raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+        raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+
+        rt_shutdown()
+        assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let slot: u32 = BUILTIN_MOD_COUNT + 9u32
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert !b0.terrain_host_pass_active
+        assert !b0.warned_terrain_region_unwired
+        b0.diag_ring_addr = dg
+        b0.pending_logs.clear()
+        rt_slot_put<HostBridge>(bh, move b0)
+
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64, host_ctx: 0u64, mod_slot: slot, granted_caps: abi_vtable.SVC_ALL_MASK,
+        }
+
+        // 1. Inactive host pass: terrain_host_pass returns 0 and > 256 terrain_region_submit calls
+        //    all return 0 without retaining any batch, emitting exactly one WARN diagnostic.
+        let small: [u8; 16] = [0x5Au8; 16]
+        let big: Vec<u8> = Vec.filled<u8>(1024u64, 0x7Cu8)
+        let total_calls: u32 = marrow.GPU_TERRAIN_REGION_MAX_PENDING + 44u32
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Gpu = marrow.BmodGpuLayer(vctx) } {
+                let p: u8 = 0u8
+                while p <= marrow.GPU_TERRAIN_MAX_PASS_ID {
+                    assert marrow.Gpu.terrain_host_pass(p) == 0u32
+                    p += 1u8
+                }
+                let ci: u32 = 0u32
+                while ci < total_calls {
+                    let rc: u32 = if ci % 2u32 == 0u32 {
+                        marrow.Gpu.terrain_region_submit(0u8, small)
+                    } else {
+                        marrow.Gpu.terrain_region_submit(1u8, big.view_of())
+                    }
+                    assert rc == 0u32
+                    ci += 1u32
+                }
+            }
+        }
+        lt_assert_terrain_state_cleared(bh)
+
+        let dbuf: [u8; 256] = [0u8; 256]
+        let dn: i64 = dual_ring_pop(dg, mut dbuf)
+        assert dn >= 8i64
+        assert dbuf[0u64] == DIAG_SEV_WARN
+        let code_len: u64 = wire.get_u16_le(dbuf, 4u64).to_u64()
+        assert bytes_to_str(dbuf[8u64..8u64 + code_len]) == "GPU_TERRAIN_REGION_UNWIRED"
+        assert dual_ring_pop(dg, mut dbuf) == DUAL_RING_EMPTY
+        let b_warn: HostBridge = rt_slot_take<HostBridge>(bh)
+        let warn_ok: bool = b_warn.warned_terrain_region_unwired
+            && b_warn.pending_logs.len() == 1u64
+            && b_warn.pending_logs[0u64].level == DIAG_SEV_WARN
+            && b_warn.pending_logs[0u64].msg.contains("GPU_TERRAIN_REGION_UNWIRED")
+        rt_slot_put<HostBridge>(bh, move b_warn)
+        assert warn_ok
+
+        // 2. Subsequent inactive rejections allocate 0 heap bytes for both <= 256 B and > 256 B payloads,
+        //    and the > 256 B pre-check preserves bh == 0, framing, and out_cap error codes.
+        let p_small: u64 = RtC.mrt_alloc_zero(24u64)
+        let p_big: u64 = RtC.mrt_alloc_zero(1032u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(4u64)
+        defer RtC.mrt_free(p_small)
+        defer RtC.mrt_free(p_big)
+        defer RtC.mrt_free(p_out)
+        raw_write_u8(p_small, 0u8)
+        raw_write_u32(p_small + 4u64, 16u32)
+        raw_write_u8(p_big, 2u8)
+        raw_write_u32(p_big + 4u64, 1024u32)
+        assert lt_zero_alloc_terrain_region_reject(slot, p_small, 24u32, p_out, uh, bh)
+        assert lt_zero_alloc_terrain_region_reject(slot, p_big, 1032u32, p_out, uh, bh)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot, marrow.OP_GPU_TERRAIN_REGION_SUBMIT, p_big, 1032u32, p_out, 4u32, uh, 0u64) == abi_vtable.SVC_ERR_UNSUPPORTED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot, marrow.OP_GPU_TERRAIN_REGION_SUBMIT, p_big, 1031u32, p_out, 4u32, uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot, marrow.OP_GPU_TERRAIN_REGION_SUBMIT, p_big, 1032u32, p_out, 3u32, uh, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        lt_assert_terrain_state_cleared(bh)
+
+        // 3. Active host pass: accepts small and > 256 B batches, enforces GPU_TERRAIN_REGION_MAX_PENDING_BYTES,
+        //    and clears when rt_set_bridge_terrain_host_pass_active(bh, false) is called.
+        rt_set_bridge_terrain_host_pass_active(bh, true)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Gpu = marrow.BmodGpuLayer(vctx) } {
+                assert marrow.Gpu.terrain_host_pass(2u8) == 1u32
+                assert marrow.Gpu.terrain_region_submit(0u8, small) == 1u32
+                assert marrow.Gpu.terrain_region_submit(1u8, big.view_of()) == 1u32
+            }
+        }
+        let b_cap: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b_cap.pending_terrain_regions.len() == 2u64
+        assert b_cap.pending_terrain_region_bytes == 1040u64
+        b_cap.pending_terrain_region_bytes = marrow.GPU_TERRAIN_REGION_MAX_PENDING_BYTES - 16u64
+        rt_slot_put<HostBridge>(bh, move b_cap)
+
+        let seventeen: [u8; 17] = [0x33u8; 17]
+        assert lt_zero_alloc_terrain_region_reject(slot, p_big, 1032u32, p_out, uh, bh)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Gpu = marrow.BmodGpuLayer(vctx) } {
+                assert marrow.Gpu.terrain_region_submit(0u8, seventeen) == 0u32
+                assert marrow.Gpu.terrain_region_submit(0u8, small) == 1u32
+                assert marrow.Gpu.terrain_region_submit(0u8, [0x01u8]) == 0u32
+            }
+        }
+        let b_full: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b_full.pending_terrain_regions.len() == 3u64
+        assert b_full.pending_terrain_region_bytes == marrow.GPU_TERRAIN_REGION_MAX_PENDING_BYTES
+        rt_slot_put<HostBridge>(bh, move b_full)
+
+        rt_set_bridge_terrain_host_pass_active(bh, false)
+        lt_assert_terrain_state_cleared(bh)
+
+        // 4. HOOK_FRAME_END clears queued terrain regions and resets terrain_host_pass_active.
+        rt_set_bridge_terrain_host_pass_active(bh, true)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Gpu = marrow.BmodGpuLayer(vctx) } {
+                assert marrow.Gpu.terrain_host_pass(3u8) == 1u32
+                assert marrow.Gpu.terrain_region_submit(3u8, small) == 1u32
+            }
+        }
+        let _fe: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_END)
+        lt_assert_terrain_state_cleared(bh)
+
+        // 5. HOOK_WORLD_LOAD clears queued terrain regions and resets terrain_host_pass_active.
+        rt_set_bridge_terrain_host_pass_active(bh, true)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Gpu = marrow.BmodGpuLayer(vctx) } {
+                assert marrow.Gpu.terrain_region_submit(4u8, small) == 1u32
+            }
+        }
+        let _wl: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD)
+        lt_assert_terrain_state_cleared(bh)
+
+        // 6. rt_shutdown and rt_init clear queued terrain regions and reset the warn-once latch.
+        rt_set_bridge_terrain_host_pass_active(bh, true)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.Gpu = marrow.BmodGpuLayer(vctx) } {
+                assert marrow.Gpu.terrain_region_submit(0u8, small) == 1u32
+            }
+        }
+        rt_shutdown()
+        lt_assert_terrain_state_cleared(bh)
+        let b_shut: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert !b_shut.warned_terrain_region_unwired
+        v85_stage_all_gpu_v2_queues(mut b_shut)
+        rt_slot_put<HostBridge>(bh, move b_shut)
+
+        assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        let b_reinit: HostBridge = rt_slot_take<HostBridge>(bh)
+        v85_assert_gpu_v2_queues_cleared(b_reinit)
+        rt_slot_put<HostBridge>(bh, move b_reinit)
     }
 }
 

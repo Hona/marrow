@@ -1305,6 +1305,8 @@ pub const GPU_TERRAIN_MAX_PASS_ID: u8 = 4u8
 pub const GPU_TERRAIN_REGION_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 /// Maximum number of queued terrain region batches accepted before the host drains them (`256`).
 pub const GPU_TERRAIN_REGION_MAX_PENDING: u32 = 256u32
+/// Maximum total payload bytes retained across queued terrain region batches before the host drains them (`64 MiB`).
+pub const GPU_TERRAIN_REGION_MAX_PENDING_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 /// Service `6` (`abi_vtable.SVC_GPU`): rendering, instanced meshes, skeletal bones,
 /// particles, camera overrides, textures, lines, and volumetric beams.
@@ -1345,12 +1347,16 @@ pub shareable service Gpu {
     /// is non-zero and not live.
     fn mesh_set_texture(_mesh_id: u32, _tex_id: u32) -> bool
     /// Submits a packed terrain region batch payload (`1..=GPU_TERRAIN_REGION_MAX_BYTES`) for
-    /// `pass_id` (`0..=GPU_TERRAIN_MAX_PASS_ID`). Returns `1` when accepted or `0` on invalid
-    /// arguments, queue cap exhaustion, or denial.
+    /// `pass_id` (`0..=GPU_TERRAIN_MAX_PASS_ID`). Returns `1` when accepted by an active host
+    /// terrain pass, or `0` without retaining the batch when no host terrain pass is active (not
+    /// yet backed by the live 26.4.1 renderer; emits a one-time `GPU_TERRAIN_REGION_UNWIRED`
+    /// warning on the live runtime), on invalid arguments, on queue count or byte cap exhaustion
+    /// (`GPU_TERRAIN_REGION_MAX_PENDING` / `GPU_TERRAIN_REGION_MAX_PENDING_BYTES`), or on denial.
     fn terrain_region_submit(_pass_id: u8, _batch_bytes: [u8]) -> u32
-    /// Requests the host's canonical `VesselTerrainPipeline` render pass for `pass_id`
-    /// (`0..=GPU_TERRAIN_MAX_PASS_ID`). Returns `1` when accepted/active or `0` when inactive,
-    /// out of range, or denied.
+    /// Requests the host's canonical terrain render pass for `pass_id`
+    /// (`0..=GPU_TERRAIN_MAX_PASS_ID`). Returns `1` when a host terrain pass is active and accepts
+    /// the request, or `0` when no host terrain pass is active (not yet backed by the live 26.4.1
+    /// renderer), out of range, or denied.
     fn terrain_host_pass(_pass_id: u8) -> u32
     /// Returns the live camera pose snapshot for the active frame.
     fn camera_pose() -> CameraPose

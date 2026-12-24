@@ -1517,15 +1517,17 @@ test "sdk_v2_gpu_tex_upload_bind_delete_terrain_and_default_compat" {
     }
     assert sim_live_custom_tex_count(s) == 0u32
 
-    // terrain_host_pass inactive vs active (0..=4), terrain_region_submit, and frame advance clearing.
+    // terrain_host_pass and terrain_region_submit fail closed when inactive, accept when active,
+    // enforce the total pending byte cap, and clear on frame advance or deactivation.
     provide { SimHost(s) } {
         assert Gpu.terrain_host_pass(0u8) == 0u32
         assert Gpu.terrain_region_submit(0u8, []) == 0u32
         assert Gpu.terrain_region_submit(5u8, px1) == 0u32
-        assert Gpu.terrain_region_submit(2u8, px1) == 1u32
+        assert Gpu.terrain_region_submit(2u8, px1) == 0u32
     }
+    assert v2t_zero_alloc_inactive_terrain_region_submit(s, px1)
     assert sim_terrain_host_pass_mask(s) == 0u8
-    assert sim_terrain_region_submit_count(s) == 1u32
+    assert sim_terrain_region_submit_count(s) == 0u32
     sim_set_terrain_host_pass_active(s, true)
     provide { SimHost(s) } {
         let p: u8 = 0u8
@@ -1534,13 +1536,50 @@ test "sdk_v2_gpu_tex_upload_bind_delete_terrain_and_default_compat" {
             p += 1u8
         }
         assert Gpu.terrain_host_pass(5u8) == 0u32
+        assert Gpu.terrain_region_submit(0u8, []) == 0u32
+        assert Gpu.terrain_region_submit(5u8, px1) == 0u32
+        assert Gpu.terrain_region_submit(2u8, px1) == 1u32
     }
     assert sim_terrain_host_pass_mask(s) == 0x1Fu8
     assert sim_terrain_host_pass_calls(s) == 5u32
+    assert sim_terrain_region_submit_count(s) == 1u32
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.terrain_region_submit_bytes == px1.len()
+        st.terrain_region_submit_bytes = GPU_TERRAIN_REGION_MAX_PENDING_BYTES - 4u64
+    })
+    let five_b: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+    let four_b: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    provide { SimHost(s) } {
+        assert Gpu.terrain_region_submit(0u8, five_b) == 0u32
+        assert Gpu.terrain_region_submit(0u8, four_b) == 1u32
+        assert Gpu.terrain_region_submit(0u8, [9u8]) == 0u32
+    }
+    assert sim_terrain_region_submit_count(s) == 2u32
     sim_advance_frame(s)
     assert sim_terrain_host_pass_mask(s) == 0u8
     assert sim_terrain_host_pass_calls(s) == 0u32
     assert sim_terrain_region_submit_count(s) == 0u32
+    assert std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.terrain_region_submit_bytes }) == 0u64
+    provide { SimHost(s) } {
+        assert Gpu.terrain_region_submit(1u8, four_b) == 1u32
+    }
+    assert sim_terrain_region_submit_count(s) == 1u32
+    sim_set_terrain_host_pass_active(s, false)
+    assert sim_terrain_region_submit_count(s) == 0u32
+    assert std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.terrain_region_submit_bytes }) == 0u64
+    provide { SimHost(s) } {
+        assert Gpu.terrain_region_submit(1u8, four_b) == 0u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_zero_alloc_inactive_terrain_region_submit(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    batch: [u8],
+) -> bool {
+    provide { SimHost(s) } {
+        Gpu.terrain_region_submit(0u8, batch) == 0u32
+    }
 }
 
 @budget(max_heap_allocs: 0)

@@ -212,6 +212,14 @@ priv fn rt_clear_bridge_custom_textures(mut b: HostBridge) {
     }
 }
 
+priv fn rt_clear_bridge_terrain_state(mut b: HostBridge) {
+    b.pending_terrain_regions.clear()
+    b.pending_terrain_region_bytes = 0u64
+    b.pending_terrain_host_pass_mask = 0u8
+    b.last_terrain_host_pass = 0xFFu8
+    b.terrain_host_pass_active = false
+}
+
 priv fn rt_clear_bridge_gpu_v2_queues(mut b: HostBridge) {
     b.pending_tex_uploads.clear()
     b.pending_mesh_tex_binds.clear()
@@ -224,10 +232,8 @@ priv fn rt_clear_bridge_gpu_v2_queues(mut b: HostBridge) {
     b.mrhi_ui_font_sent = false
     b.mrhi_ui_font_is_unicode = false
     b.mrhi_ui_sprite_created = false
-    b.pending_terrain_regions.clear()
-    b.pending_terrain_host_pass_mask = 0u8
-    b.last_terrain_host_pass = 0xFFu8
-    b.terrain_host_pass_active = false
+    rt_clear_bridge_terrain_state(mut b)
+    b.warned_terrain_region_unwired = false
     b.sim.light_draws.clear()
     b.light_draw_owners.clear()
     rt_clear_bridge_custom_textures(mut b)
@@ -257,7 +263,11 @@ priv fn rt_set_bridge_terrain_host_pass_active(bh: u64, active: bool) needs { Rt
     }
     let b_bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx2)
-    b_sl2[0u64].terrain_host_pass_active = active
+    if active {
+        b_sl2[0u64].terrain_host_pass_active = true
+    } else {
+        rt_clear_bridge_terrain_state(mut b_sl2[0u64])
+    }
     rt_box_put<HostBridge>(bh, move b_bx2)
 }
 
@@ -2637,6 +2647,7 @@ priv fn rt_reset_live_world_mirror(mut core: RuntimeCore, bh: u64) needs { RtC }
         rt_input_write_clear_screen_presses(mut b_sl17[0u64])
         rt_screen_editor_clear_local(mut b_sl17[0u64])
         rt_menu_actions_clear(mut b_sl17[0u64])
+        rt_clear_bridge_terrain_state(mut b_sl17[0u64])
         b_sl17[0u64].sim.gui_screen_open = false
         b_sl17[0u64].sim.gui_screen_id = 0u32
     }
@@ -9960,6 +9971,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             }
             let _iw_ok: bool = rt_flush_pending_input_write(mut b_k_sl73[0u64])
             rt_advance_bridge_key_edges(mut b_k_sl73[0u64])
+            rt_clear_bridge_terrain_state(mut b_k_sl73[0u64])
             rt_box_put<HostBridge>(bh, move b_k_bx73)
         }
         core.keys_tapped_frame = [0u64; 8]

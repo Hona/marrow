@@ -731,14 +731,19 @@ pub struct HostBridge {
     pub mrhi_arena_slab_submits: [u64; 3]
     /// Count of `MRHI` submits dropped because the arena slab was full or the host fell 3 frames behind.
     pub mrhi_dropped_submits: u64
-    /// `true` when `RuntimeCore`'s canonical `VesselTerrainPipeline` is active for `Gpu.terrain_host_pass` requests.
+    /// `true` when a host terrain pipeline is active for `Gpu.terrain_host_pass` and `Gpu.terrain_region_submit` requests.
     pub terrain_host_pass_active: bool
+    /// `true` once the one-time `GPU_TERRAIN_REGION_UNWIRED` diagnostic warning has been emitted this session.
+    pub warned_terrain_region_unwired: bool
     /// Bitmask of `pass_id` (`0..=4`) values requested via `Gpu.terrain_host_pass` (bit `i` = pass `i`).
     pub pending_terrain_host_pass_mask: u8
     /// Most recent `pass_id` accepted by `Gpu.terrain_host_pass` (`0xFF` when none).
     pub last_terrain_host_pass: u8
-    /// Queued packed terrain region batch submissions staged by `Gpu.terrain_region_submit`.
+    /// Queued packed terrain region batch submissions staged by `Gpu.terrain_region_submit`
+    /// (bounded by `marrow.GPU_TERRAIN_REGION_MAX_PENDING` and `marrow.GPU_TERRAIN_REGION_MAX_PENDING_BYTES`).
     pub pending_terrain_regions: Vec<marrow.TerrainRegionSubmit>
+    /// Total raw payload bytes currently held in `pending_terrain_regions`.
+    pub pending_terrain_region_bytes: u64
     /// Coalesced chunk force-load requests staged by `WorldWrite.chunk_force` (bounded by `marrow.WORLD_MAX_FORCED_CHUNKS`).
     pub pending_chunk_forces: Vec<PendingChunkForce>
     /// 256-bit mask of mod slots that have queued at least one live `wire.CMD_ACT`.
@@ -1375,9 +1380,11 @@ pub fn HostBridge.new() -> HostBridge {
         mrhi_arena_slab_submits: [0u64; 3],
         mrhi_dropped_submits: 0u64,
         terrain_host_pass_active: false,
+        warned_terrain_region_unwired: false,
         pending_terrain_host_pass_mask: 0u8,
         last_terrain_host_pass: 0xFFu8,
         pending_terrain_regions: Vec.new<marrow.TerrainRegionSubmit>(),
+        pending_terrain_region_bytes: 0u64,
         pending_chunk_forces: Vec.new<PendingChunkForce>(),
         act_slots_seen: [0u64; 4],
         pending_act_cancels: [0u64; 4],

@@ -10615,9 +10615,11 @@ priv fn v85_stage_all_gpu_v2_queues(mut b: HostBridge) {
         pass_id: 0u8,
         batch_bytes: Vec.filled<u8>(16u64, 0xABu8),
     })
+    b.pending_terrain_region_bytes = 16u64
     b.pending_terrain_host_pass_mask = 0x1Fu8
     b.last_terrain_host_pass = 3u8
     b.terrain_host_pass_active = true
+    b.warned_terrain_region_unwired = true
 }
 
 priv fn v85_assert_gpu_v2_queues_cleared(b: HostBridge) {
@@ -10625,9 +10627,11 @@ priv fn v85_assert_gpu_v2_queues_cleared(b: HostBridge) {
     assert b.pending_mesh_tex_binds.len() == 0u64
     assert b.pending_tex_deletes.len() == 0u64
     assert b.pending_terrain_regions.len() == 0u64
+    assert b.pending_terrain_region_bytes == 0u64
     assert b.pending_terrain_host_pass_mask == 0u8
     assert b.last_terrain_host_pass == 0xFFu8
     assert !b.terrain_host_pass_active
+    assert !b.warned_terrain_region_unwired
 }
 
 test "v85_rt_block_break_committed_flag_and_no_place_leak" {

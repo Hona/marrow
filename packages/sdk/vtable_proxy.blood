@@ -3374,24 +3374,33 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
     fn terrain_region_submit(pass_id: u8, batch_bytes: [u8]) -> u32 {
-        if !terrain_region_submit_ok(pass_id, batch_bytes.len()) {
+        let blen: u64 = batch_bytes.len()
+        if !terrain_region_submit_ok(pass_id, blen) {
             return 0u32
         }
         let has_room: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            st.terrain_region_submits.len() < GPU_TERRAIN_REGION_MAX_PENDING.to_u64()
+            st.terrain_host_pass_active
+                && st.terrain_region_submits.len() < GPU_TERRAIN_REGION_MAX_PENDING.to_u64()
+                && st.terrain_region_submit_bytes <= GPU_TERRAIN_REGION_MAX_PENDING_BYTES
+                && blen <= GPU_TERRAIN_REGION_MAX_PENDING_BYTES - st.terrain_region_submit_bytes
         })
         if !has_room {
             return 0u32
         }
         let copied: Vec<u8> = copy_slice_to_vec(batch_bytes)
         std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
-            if st.terrain_region_submits.len() >= GPU_TERRAIN_REGION_MAX_PENDING.to_u64() {
+            if !st.terrain_host_pass_active
+                || st.terrain_region_submits.len() >= GPU_TERRAIN_REGION_MAX_PENDING.to_u64()
+                || st.terrain_region_submit_bytes > GPU_TERRAIN_REGION_MAX_PENDING_BYTES
+                || blen > GPU_TERRAIN_REGION_MAX_PENDING_BYTES - st.terrain_region_submit_bytes
+            {
                 return 0u32
             }
             st.terrain_region_submits.push(TerrainRegionSubmit {
                 pass_id
                 batch_bytes: move copied
             })
+            st.terrain_region_submit_bytes += blen
             1u32
         })
     }
@@ -6976,10 +6985,15 @@ pub fn sim_set_combat_info(s: std.sync.Shared<std.sync.Mutex<SimState>>, info: C
     })
 }
 
-/// Controls whether `Gpu.terrain_host_pass` reports an active host terrain pipeline on `SimHost`.
+/// Controls whether `Gpu.terrain_host_pass` and `Gpu.terrain_region_submit` see an active host
+/// terrain pipeline on `SimHost`. Setting `active = false` also clears queued `terrain_region_submits`.
 pub fn sim_set_terrain_host_pass_active(s: std.sync.Shared<std.sync.Mutex<SimState>>, active: bool) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.terrain_host_pass_active = active
+        if !active {
+            st.terrain_region_submits.clear()
+            st.terrain_region_submit_bytes = 0u64
+        }
     })
 }
 
