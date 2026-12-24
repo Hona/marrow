@@ -1,0 +1,425 @@
+namespace particle
+
+// High-level, zero-allocation VFX primitives: typed curves & gradients,
+// camera-facing ribbon/trail meshes, depth-projected decals, dynamic lights,
+// and Flywheel-style GPU-evaluable retained motion descriptors.
+
+/// Maximum control stops in a `FloatCurve` or `ColorGradient`.
+pub const MAX_CURVE_STOPS: u64 = 8u64
+
+/// Serialized `std140` byte size of a `DynamicLight` (`2 x vec4`).
+pub const DYNAMIC_LIGHT_STD140_BYTES: u64 = 32u64
+
+/// Serialized `std140` byte size of a `DecalDesc` (`4 x vec4`).
+pub const DECAL_STD140_BYTES: u64 = 64u64
+
+/// Serialized `std140` byte size of a `RetainedMotion` (`4 x vec4`).
+pub const RETAINED_MOTION_STD140_BYTES: u64 = 64u64
+
+@budget(max_heap_allocs: 0)
+priv fn vfx_put_u32(mut out: [u8], off: u64, v: u32) {
+    out[off] = (v & 0xFFu32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfx_put_f32(mut out: [u8], off: u64, v: f32) {
+    let s: f32 = if std.f32.is_finite(v) { v } else { 0.0f32 }
+    vfx_put_u32(mut out, off, s.to_bits())
+}
+
+/// Packs normalized `[r, g, b, a]` floats in `[0, 1]` into little-endian `0xAABBGGRR`.
+@budget(max_heap_allocs: 0)
+pub fn pack_rgba8(c: [f32; 4]) -> u32 {
+    let r: u32 = (math.clamp01(c[0u64]) * 255.0f32 + 0.5f32).to_u32()
+    let g: u32 = (math.clamp01(c[1u64]) * 255.0f32 + 0.5f32).to_u32()
+    let b: u32 = (math.clamp01(c[2u64]) * 255.0f32 + 0.5f32).to_u32()
+    let a: u32 = (math.clamp01(c[3u64]) * 255.0f32 + 0.5f32).to_u32()
+    r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+}
+
+/// Piecewise-linear scalar curve over normalized lifetime `t` in `[0, 1]` (up to 8 stops).
+@derive(Copy, Eq)
+pub struct FloatCurve {
+    /// Number of active stops (`0..=8`).
+    pub count: u8,
+    /// Monotonically non-decreasing stop times in `[0, 1]`.
+    pub times: [f32; 8],
+    /// Stop scalar values.
+    pub values: [f32; 8],
+}
+
+/// Returns a constant `FloatCurve`.
+@budget(max_heap_allocs: 0)
+pub fn FloatCurve.constant(v: f32) -> FloatCurve {
+    let vals: [f32; 8] = [v; 8]
+    FloatCurve { count: 1u8, times: [0.0f32; 8], values: vals }
+}
+
+/// Returns a two-stop linear `FloatCurve` from `start_v` at `t = 0` to `end_v` at `t = 1`.
+@budget(max_heap_allocs: 0)
+pub fn FloatCurve.linear(start_v: f32, end_v: f32) -> FloatCurve {
+    let ts: [f32; 8] = [0.0f32; 8]
+    let vs: [f32; 8] = [0.0f32; 8]
+    ts[1u64] = 1.0f32
+    vs[0u64] = start_v
+    vs[1u64] = end_v
+    FloatCurve { count: 2u8, times: ts, values: vs }
+}
+
+/// Evaluates `c` at `t` (clamped outside the first and last stop).
+@budget(max_heap_allocs: 0)
+pub fn FloatCurve.eval(c: FloatCurve, t_raw: f32) -> f32 {
+    let n: u64 = if c.count.to_u64() > MAX_CURVE_STOPS { MAX_CURVE_STOPS } else { c.count.to_u64() }
+    if n == 0u64 { return 0.0f32 }
+    let t: f32 = if std.f32.is_finite(t_raw) { t_raw } else { 0.0f32 }
+    if n == 1u64 || t <= c.times[0u64] { return c.values[0u64] }
+    let i: u64 = 1u64
+    while i < n {
+        let t1: f32 = c.times[i]
+        if t <= t1 {
+            let t0: f32 = c.times[i - 1u64]
+            let span: f32 = t1 - t0
+            let u: f32 = if span > 1.0e-6f32 { (t - t0) / span } else { 0.0f32 }
+            return math.lerp(c.values[i - 1u64], c.values[i], u)
+        }
+        i += 1u64
+    }
+    c.values[n - 1u64]
+}
+
+/// Piecewise-linear RGBA color gradient over normalized lifetime `t` in `[0, 1]` (up to 8 stops).
+@derive(Copy, Eq)
+pub struct ColorGradient {
+    /// Number of active stops (`0..=8`).
+    pub count: u8,
+    /// Monotonically non-decreasing stop times in `[0, 1]`.
+    pub times: [f32; 8],
+    /// Stop RGBA colors in `[0, 1]`.
+    pub colors: [[f32; 4]; 8],
+}
+
+/// Returns a two-stop `ColorGradient` fading from `a` at `t = 0` to `b` at `t = 1`.
+@budget(max_heap_allocs: 0)
+pub fn ColorGradient.two(a: [f32; 4], b: [f32; 4]) -> ColorGradient {
+    let ts: [f32; 8] = [0.0f32; 8]
+    let cs: [[f32; 4]; 8] = [[0.0f32, 0.0f32, 0.0f32, 0.0f32]; 8]
+    ts[1u64] = 1.0f32
+    cs[0u64] = a
+    cs[1u64] = b
+    ColorGradient { count: 2u8, times: ts, colors: cs }
+}
+
+/// Evaluates `g` at `t` (clamped outside the first and last stop).
+@budget(max_heap_allocs: 0)
+pub fn ColorGradient.eval(g: ColorGradient, t_raw: f32) -> [f32; 4] {
+    let n: u64 = if g.count.to_u64() > MAX_CURVE_STOPS { MAX_CURVE_STOPS } else { g.count.to_u64() }
+    if n == 0u64 { return [1.0f32, 1.0f32, 1.0f32, 1.0f32] }
+    let t: f32 = if std.f32.is_finite(t_raw) { t_raw } else { 0.0f32 }
+    if n == 1u64 || t <= g.times[0u64] { return g.colors[0u64] }
+    let i: u64 = 1u64
+    while i < n {
+        let t1: f32 = g.times[i]
+        if t <= t1 {
+            let t0: f32 = g.times[i - 1u64]
+            let span: f32 = t1 - t0
+            let u: f32 = if span > 1.0e-6f32 { (t - t0) / span } else { 0.0f32 }
+            let c0: [f32; 4] = g.colors[i - 1u64]
+            let c1: [f32; 4] = g.colors[i]
+            return [
+                math.lerp(c0[0u64], c1[0u64], u),
+                math.lerp(c0[1u64], c1[1u64], u),
+                math.lerp(c0[2u64], c1[2u64], u),
+                math.lerp(c0[3u64], c1[3u64], u),
+            ]
+        }
+        i += 1u64
+    }
+    g.colors[n - 1u64]
+}
+
+/// One sampled point along a `RibbonTrail`.
+@derive(Copy, Eq)
+pub struct RibbonPoint {
+    /// World-space position.
+    pub pos: math.V3,
+    /// Elapsed age in seconds.
+    pub age_s: f32,
+}
+
+/// Output vertex produced by `RibbonTrail.build_mesh` (24 bytes logical).
+@derive(Copy, Eq)
+pub struct RibbonVertex {
+    /// World-space position.
+    pub pos: [f32; 3],
+    /// Texture coordinates (`u` along trail + scroll, `v` = `0` or `1` across width).
+    pub uv: [f32; 2],
+    /// Packed `0xAABBGGRR` vertex color.
+    pub color_rgba8: u32,
+}
+
+/// Fixed-capacity ring buffer for sword slashes, projectile trails, and lightning ribbons.
+/// Zero heap allocations during `push`, `step`, and `build_mesh`.
+pub struct RibbonTrail {
+    /// Point lifetime in seconds (`> 0`).
+    pub lifetime_s: f32,
+    /// Minimum distance between consecutive samples (prevents degenerate zero-length quads).
+    pub min_dist: f32,
+    priv pts: Vec<RibbonPoint>,
+    priv head: u64,
+    priv len: u64,
+}
+
+/// Creates a `RibbonTrail` holding up to `capacity` samples (clamped to `2..=4096`).
+pub fn RibbonTrail.new(capacity: u64, lifetime_s: f32, min_dist: f32) -> RibbonTrail {
+    let cap: u64 = std.num.clamp<u64>(capacity, 2u64, 4096u64)
+    let zero: RibbonPoint = RibbonPoint { pos: math.v3(0.0f32, 0.0f32, 0.0f32), age_s: 0.0f32 }
+    RibbonTrail {
+        lifetime_s: math.clamp_f32(lifetime_s, 0.01f32, 60.0f32),
+        min_dist: math.clamp_f32(min_dist, 0.0f32, 16.0f32),
+        pts: Vec.filled<RibbonPoint>(cap, zero),
+        head: 0u64,
+        len: 0u64,
+    }
+}
+
+/// Returns the number of live points in `r`.
+@budget(max_heap_allocs: 0)
+pub fn RibbonTrail.point_count(r: RibbonTrail) -> u64 { r.len }
+
+@budget(max_heap_allocs: 0)
+priv fn rt_at(r: RibbonTrail, i: u64) -> RibbonPoint {
+    let cap: u64 = r.pts.len()
+    r.pts[(r.head + i) % cap]
+}
+
+/// Appends a new sample at `pos` (oldest sample is overwritten when full).
+@budget(max_heap_allocs: 0)
+pub fn RibbonTrail.push(mut r: RibbonTrail, pos: math.V3) -> bool {
+    let cap: u64 = r.pts.len()
+    if r.len > 0u64 && r.min_dist > 0.0f32 {
+        let last: RibbonPoint = rt_at(r, r.len - 1u64)
+        if math.v3_len(math.v3_sub(pos, last.pos)) < r.min_dist {
+            return false
+        }
+    }
+    let pt: RibbonPoint = RibbonPoint { pos: pos, age_s: 0.0f32 }
+    if r.len < cap {
+        r.pts[(r.head + r.len) % cap] = pt
+        r.len += 1u64
+    } else {
+        r.pts[r.head] = pt
+        r.head = (r.head + 1u64) % cap
+    }
+    true
+}
+
+/// Ages all live points by `dt_s` and drops expired points from the tail.
+@budget(max_heap_allocs: 0)
+pub fn RibbonTrail.step(mut r: RibbonTrail, dt_raw: f32) {
+    let dt: f32 = if std.f32.is_finite(dt_raw) && dt_raw > 0.0f32 { dt_raw } else { 0.0f32 }
+    if dt == 0.0f32 { return }
+    let cap: u64 = r.pts.len()
+    let i: u64 = 0u64
+    while i < r.len {
+        let idx: u64 = (r.head + i) % cap
+        r.pts[idx].age_s += dt
+        i += 1u64
+    }
+    while r.len > 0u64 && r.pts[r.head].age_s >= r.lifetime_s {
+        r.head = (r.head + 1u64) % cap
+        r.len -= 1u64
+    }
+}
+
+/// Builds a camera-facing indexed triangle ribbon into `out_verts` and `out_indices`.
+/// Returns `(verts_written, indices_written)`; writes `(0, 0)` if fewer than 2 points or buffers are too small.
+@budget(max_heap_allocs: 0)
+pub fn RibbonTrail.build_mesh(
+    r: RibbonTrail,
+    cam_pos: math.V3,
+    width_curve: FloatCurve,
+    color_grad: ColorGradient,
+    uv_scroll: f32,
+    mut out_verts: [RibbonVertex],
+    mut out_indices: [u32],
+) -> (u32, u32) {
+    if r.len < 2u64 { return (0u32, 0u32) }
+    let nv: u64 = r.len * 2u64
+    let ni: u64 = (r.len - 1u64) * 6u64
+    if out_verts.len() < nv || out_indices.len() < ni { return (0u32, 0u32) }
+    let inv_life: f32 = 1.0f32 / r.lifetime_s
+    let denom: f32 = (r.len - 1u64).to_f32()
+    let i: u64 = 0u64
+    while i < r.len {
+        let cur: RibbonPoint = rt_at(r, i)
+        let prev_p: math.V3 = if i > 0u64 { rt_at(r, i - 1u64).pos } else { cur.pos }
+        let next_p: math.V3 = if i + 1u64 < r.len { rt_at(r, i + 1u64).pos } else { cur.pos }
+        let tan_raw: math.V3 = math.v3_sub(next_p, prev_p)
+        let tan: math.V3 = if math.v3_len(tan_raw) > 1.0e-5f32 { math.v3_norm(tan_raw) } else { math.v3(0.0f32, 1.0f32, 0.0f32) }
+        let to_cam: math.V3 = math.v3_sub(cam_pos, cur.pos)
+        let side_raw: math.V3 = math.v3_cross(tan, to_cam)
+        let side: math.V3 = if math.v3_len(side_raw) > 1.0e-5f32 { math.v3_norm(side_raw) } else { math.v3(1.0f32, 0.0f32, 0.0f32) }
+        let age_t: f32 = math.clamp01(cur.age_s * inv_life)
+        let hw: f32 = width_curve.eval(age_t) * 0.5f32
+        let col: u32 = pack_rgba8(color_grad.eval(age_t))
+        let u: f32 = (i.to_f32() / denom) + uv_scroll
+        let lp: math.V3 = math.v3_sub(cur.pos, math.v3_scale(side, hw))
+        let rp: math.V3 = math.v3_add(cur.pos, math.v3_scale(side, hw))
+        out_verts[i * 2u64] = RibbonVertex { pos: [lp.x, lp.y, lp.z], uv: [u, 0.0f32], color_rgba8: col }
+        out_verts[i * 2u64 + 1u64] = RibbonVertex { pos: [rp.x, rp.y, rp.z], uv: [u, 1.0f32], color_rgba8: col }
+        if i + 1u64 < r.len {
+            let b: u32 = (i * 2u64).to_u32()
+            let io: u64 = i * 6u64
+            out_indices[io] = b
+            out_indices[io + 1u64] = b + 1u32
+            out_indices[io + 2u64] = b + 2u32
+            out_indices[io + 3u64] = b + 2u32
+            out_indices[io + 4u64] = b + 1u32
+            out_indices[io + 5u64] = b + 3u32
+        }
+        i += 1u64
+    }
+    (nv.to_u32(), ni.to_u32())
+}
+
+/// Dynamic point light (no chunk-lightmap rebuilds; packed as 32-byte `std140`).
+@derive(Copy, Eq)
+pub struct DynamicLight {
+    /// World-space position.
+    pub pos: math.V3,
+    /// Attenuation radius in blocks.
+    pub radius: f32,
+    /// Linear RGB color.
+    pub color: [f32; 3],
+    /// Luminous intensity multiplier.
+    pub intensity: f32,
+}
+
+/// Packs `l` as 32-byte `std140` (`vec4(pos, radius), vec4(color, intensity)`).
+@budget(max_heap_allocs: 0)
+pub fn DynamicLight.pack_std140(l: DynamicLight, mut out: [u8], off: u64) -> bool {
+    if off > out.len() || out.len() - off < DYNAMIC_LIGHT_STD140_BYTES { return false }
+    vfx_put_f32(mut out, off, l.pos.x)
+    vfx_put_f32(mut out, off + 4u64, l.pos.y)
+    vfx_put_f32(mut out, off + 8u64, l.pos.z)
+    vfx_put_f32(mut out, off + 12u64, l.radius)
+    vfx_put_f32(mut out, off + 16u64, l.color[0u64])
+    vfx_put_f32(mut out, off + 20u64, l.color[1u64])
+    vfx_put_f32(mut out, off + 24u64, l.color[2u64])
+    vfx_put_f32(mut out, off + 28u64, l.intensity)
+    true
+}
+
+/// Depth-projected world decal descriptor (scorch marks, magic circles, AoE telegraphs; 64-byte `std140`).
+@derive(Copy, Eq)
+pub struct DecalDesc {
+    /// World-space box center.
+    pub center: math.V3,
+    /// Yaw rotation around `+Y` in radians.
+    pub yaw_rad: f32,
+    /// Box half-extents in blocks.
+    pub half_extents: math.V3,
+    /// Opacity multiplier in `[0, 1]`.
+    pub fade: f32,
+    /// Atlas UV rectangle `[u0, v0, u1, v1]`.
+    pub uv_rect: [f32; 4],
+    /// Tint RGBA in `[0, 1]`.
+    pub tint: [f32; 4],
+}
+
+/// Packs `d` as 64-byte `std140` (`4 x vec4`).
+@budget(max_heap_allocs: 0)
+pub fn DecalDesc.pack_std140(d: DecalDesc, mut out: [u8], off: u64) -> bool {
+    if off > out.len() || out.len() - off < DECAL_STD140_BYTES { return false }
+    vfx_put_f32(mut out, off, d.center.x)
+    vfx_put_f32(mut out, off + 4u64, d.center.y)
+    vfx_put_f32(mut out, off + 8u64, d.center.z)
+    vfx_put_f32(mut out, off + 12u64, d.yaw_rad)
+    vfx_put_f32(mut out, off + 16u64, d.half_extents.x)
+    vfx_put_f32(mut out, off + 20u64, d.half_extents.y)
+    vfx_put_f32(mut out, off + 24u64, d.half_extents.z)
+    vfx_put_f32(mut out, off + 28u64, d.fade)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        vfx_put_f32(mut out, off + 32u64 + i * 4u64, d.uv_rect[i])
+        vfx_put_f32(mut out, off + 48u64 + i * 4u64, d.tint[i])
+        i += 1u64
+    }
+    true
+}
+
+/// Flywheel-style retained motion descriptor evaluated on the GPU with zero per-frame CPU updates.
+@derive(Copy, Eq)
+pub struct RetainedMotion {
+    /// Rotation axis (unit vector).
+    pub spin_axis: math.V3,
+    /// Angular speed in radians per second.
+    pub spin_rad_s: f32,
+    /// Oscillation offset amplitude in blocks.
+    pub bob_amp: math.V3,
+    /// Oscillation frequency in Hz.
+    pub bob_freq_hz: f32,
+    /// UV scroll velocity `(du/s, dv/s)`.
+    pub uv_scroll: [f32; 2],
+    /// Initial phase offset in radians.
+    pub phase_rad: f32,
+    /// Emissive/tint pulse amplitude (`0` disables).
+    pub pulse_amp: f32,
+    /// Emissive/tint pulse frequency in Hz.
+    pub pulse_freq_hz: f32,
+}
+
+/// CPU-evaluated snapshot of `RetainedMotion` at time `t_sec` (matches the GPU shader formula).
+@derive(Copy, Eq)
+pub struct MotionSample {
+    /// Rotation angle around `spin_axis` in radians.
+    pub angle_rad: f32,
+    /// Additive position offset in blocks.
+    pub offset: math.V3,
+    /// Additive UV offset `(u, v)`.
+    pub uv_offset: [f32; 2],
+    /// Multiplicative pulse factor (`1.0 + pulse_amp * sin(...)`).
+    pub pulse: f32,
+}
+
+/// Evaluates `m` at `t_sec`.
+@budget(max_heap_allocs: 0)
+pub fn RetainedMotion.eval(m: RetainedMotion, t_sec: f32) -> MotionSample {
+    let tau: f64 = 6.283185307179586f64
+    let t: f64 = if std.f32.is_finite(t_sec) { t_sec.to_f64() } else { 0.0f64 }
+    let ph: f64 = m.phase_rad.to_f64()
+    let bs: f32 = std.f64.sin(t * m.bob_freq_hz.to_f64() * tau + ph).to_f32()
+    let ps: f32 = std.f64.sin(t * m.pulse_freq_hz.to_f64() * tau + ph).to_f32()
+    MotionSample {
+        angle_rad: (t * m.spin_rad_s.to_f64() + ph).to_f32(),
+        offset: math.v3_scale(m.bob_amp, bs),
+        uv_offset: [(t * m.uv_scroll[0u64].to_f64()).to_f32(), (t * m.uv_scroll[1u64].to_f64()).to_f32()],
+        pulse: 1.0f32 + m.pulse_amp * ps,
+    }
+}
+
+/// Packs `m` as 64-byte `std140` (`4 x vec4`) for GPU-driven instanced rendering.
+@budget(max_heap_allocs: 0)
+pub fn RetainedMotion.pack_std140(m: RetainedMotion, mut out: [u8], off: u64) -> bool {
+    if off > out.len() || out.len() - off < RETAINED_MOTION_STD140_BYTES { return false }
+    vfx_put_f32(mut out, off, m.spin_axis.x)
+    vfx_put_f32(mut out, off + 4u64, m.spin_axis.y)
+    vfx_put_f32(mut out, off + 8u64, m.spin_axis.z)
+    vfx_put_f32(mut out, off + 12u64, m.spin_rad_s)
+    vfx_put_f32(mut out, off + 16u64, m.bob_amp.x)
+    vfx_put_f32(mut out, off + 20u64, m.bob_amp.y)
+    vfx_put_f32(mut out, off + 24u64, m.bob_amp.z)
+    vfx_put_f32(mut out, off + 28u64, m.bob_freq_hz)
+    vfx_put_f32(mut out, off + 32u64, m.uv_scroll[0u64])
+    vfx_put_f32(mut out, off + 36u64, m.uv_scroll[1u64])
+    vfx_put_f32(mut out, off + 40u64, m.phase_rad)
+    vfx_put_f32(mut out, off + 44u64, m.pulse_amp)
+    vfx_put_f32(mut out, off + 48u64, m.pulse_freq_hz)
+    vfx_put_u32(mut out, off + 52u64, 0u32)
+    vfx_put_u32(mut out, off + 56u64, 0u32)
+    vfx_put_u32(mut out, off + 60u64, 0u32)
+    true
+}

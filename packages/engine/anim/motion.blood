@@ -1,0 +1,606 @@
+namespace anim
+
+// Unconditionally stable springs, easing, composable camera impulses,
+// secondary-motion spring bones, analytical/FABRIK IK, masked pose blending,
+// locator sockets, and scoped generational bone-palette allocation.
+
+/// Maximum number of active allocations tracked by a `BonePaletteArena`.
+pub const MAX_PALETTE_SLOTS: u64 = 128u64
+
+@budget(max_heap_allocs: 0)
+priv fn m_finite(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn m_abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 { -x } else { x }
+}
+
+/// Standard 1D easing curve.
+@derive(Copy, Eq)
+pub enum Easing {
+    Linear,
+    InQuad,
+    OutQuad,
+    InOutQuad,
+    InCubic,
+    OutCubic,
+    InOutCubic,
+    OutBack,
+    OutExpo,
+    Smoothstep,
+    Smootherstep,
+}
+
+/// Evaluates `easing` at `t` (clamped to `[0, 1]`; non-finite `t` returns `0`).
+@budget(max_heap_allocs: 0)
+pub fn eval_easing(easing: Easing, t_raw: f32) -> f32 {
+    let t: f32 = math.clamp01(m_finite(t_raw, 0.0f32))
+    match easing {
+        .Linear => t,
+        .InQuad => t * t,
+        .OutQuad => 1.0f32 - (1.0f32 - t) * (1.0f32 - t),
+        .InOutQuad => if t < 0.5f32 { 2.0f32 * t * t } else { let u: f32 = -2.0f32 * t + 2.0f32; 1.0f32 - u * u * 0.5f32 },
+        .InCubic => t * t * t,
+        .OutCubic => { let u: f32 = 1.0f32 - t; 1.0f32 - u * u * u },
+        .InOutCubic => if t < 0.5f32 { 4.0f32 * t * t * t } else { let u: f32 = -2.0f32 * t + 2.0f32; 1.0f32 - u * u * u * 0.5f32 },
+        .OutBack => {
+            let c1: f32 = 1.70158f32
+            let c3: f32 = c1 + 1.0f32
+            let u: f32 = t - 1.0f32
+            1.0f32 + c3 * u * u * u + c1 * u * u
+        },
+        .OutExpo => if t >= 1.0f32 { 1.0f32 } else { (1.0f64 - std.f64.exp(-6.931471805599453f64 * t.to_f64())).to_f32() },
+        .Smoothstep => t * t * (3.0f32 - 2.0f32 * t),
+        .Smootherstep => t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32),
+    }
+}
+
+/// Evaluates a uniform Catmull-Rom spline between `p1` and `p2` for `t` in `[0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn catmull_rom_v3(p0: math.V3, p1: math.V3, p2: math.V3, p3: math.V3, t_raw: f32) -> math.V3 {
+    let t: f32 = math.clamp01(m_finite(t_raw, 0.0f32))
+    let t2: f32 = t * t
+    let t3: f32 = t2 * t
+    let c0: f32 = -0.5f32 * t3 + t2 - 0.5f32 * t
+    let c1: f32 = 1.5f32 * t3 - 2.5f32 * t2 + 1.0f32
+    let c2: f32 = -1.5f32 * t3 + 2.0f32 * t2 + 0.5f32 * t
+    let c3: f32 = 0.5f32 * t3 - 0.5f32 * t2
+    math.v3(
+        p0.x * c0 + p1.x * c1 + p2.x * c2 + p3.x * c3,
+        p0.y * c0 + p1.y * c1 + p2.y * c2 + p3.y * c3,
+        p0.z * c0 + p1.z * c1 + p2.z * c2 + p3.z * c3,
+    )
+}
+
+/// Exact closed-form 1D damped harmonic oscillator (unconditionally stable for any `dt >= 0`).
+@derive(Copy, Eq)
+pub struct SpringF32 {
+    /// Current value.
+    pub value: f32,
+    /// Current velocity (units per second).
+    pub velocity: f32,
+    /// Equilibrium target value.
+    pub target: f32,
+    /// Natural angular frequency `omega` in rad/s (`> 0`).
+    pub omega: f32,
+    /// Damping ratio `zeta` (`< 1` under-damped, `1` critical, `> 1` over-damped).
+    pub zeta: f32,
+}
+
+/// Creates a `SpringF32` at rest at `initial`.
+@budget(max_heap_allocs: 0)
+pub fn SpringF32.new(initial: f32, omega: f32, zeta: f32) -> SpringF32 {
+    let v: f32 = m_finite(initial, 0.0f32)
+    SpringF32 {
+        value: v,
+        velocity: 0.0f32,
+        target: v,
+        omega: math.clamp_f32(m_finite(omega, 12.0f32), 0.001f32, 1000.0f32),
+        zeta: math.clamp_f32(m_finite(zeta, 1.0f32), 0.0f32, 100.0f32),
+    }
+}
+
+/// Advances `s` by `dt_s` seconds using the exact analytical solution (never blows up on lag spikes).
+@budget(max_heap_allocs: 0)
+pub fn SpringF32.step(mut s: SpringF32, dt_raw: f32) -> f32 {
+    let dt: f64 = m_finite(dt_raw, 0.0f32).to_f64()
+    if dt <= 0.0f64 { return s.value }
+    let w: f64 = math.clamp_f64(m_finite(s.omega, 12.0f32).to_f64(), 0.001f64, 1000.0f64)
+    let z: f64 = math.clamp_f64(m_finite(s.zeta, 1.0f32).to_f64(), 0.0f64, 100.0f64)
+    let tgt: f64 = m_finite(s.target, 0.0f32).to_f64()
+    let x0: f64 = m_finite(s.value, 0.0f32).to_f64() - tgt
+    let v0: f64 = m_finite(s.velocity, 0.0f32).to_f64()
+
+    let (x1, v1): (f64, f64) = if z < 0.9999f64 {
+        let wd: f64 = w * std.f64.sqrt(1.0f64 - z * z)
+        let e: f64 = std.f64.exp(-z * w * dt)
+        let c: f64 = std.f64.cos(wd * dt)
+        let sn: f64 = std.f64.sin(wd * dt)
+        let a: f64 = x0
+        let b: f64 = (v0 + z * w * x0) / wd
+        let nx: f64 = e * (a * c + b * sn)
+        let nv: f64 = e * ((b * wd - z * w * a) * c - (a * wd + z * w * b) * sn)
+        (nx, nv)
+    } else if z <= 1.0001f64 {
+        let e: f64 = std.f64.exp(-w * dt)
+        let b: f64 = v0 + w * x0
+        let nx: f64 = e * (x0 + b * dt)
+        let nv: f64 = e * (v0 - w * b * dt)
+        (nx, nv)
+    } else {
+        let r: f64 = std.f64.sqrt(z * z - 1.0f64)
+        let r1: f64 = -w * (z - r)
+        let r2: f64 = -w * (z + r)
+        let c2: f64 = (v0 - r1 * x0) / (r2 - r1)
+        let c1: f64 = x0 - c2
+        let e1: f64 = std.f64.exp(r1 * dt)
+        let e2: f64 = std.f64.exp(r2 * dt)
+        (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
+    }
+    s.value = (tgt + x1).to_f32()
+    s.velocity = v1.to_f32()
+    s.value
+}
+
+/// Exact closed-form 3D damped spring (three independent `SpringF32` channels).
+@derive(Copy, Eq)
+pub struct SpringV3 {
+    /// X channel.
+    pub x: SpringF32,
+    /// Y channel.
+    pub y: SpringF32,
+    /// Z channel.
+    pub z: SpringF32,
+}
+
+/// Creates a `SpringV3` at rest at `initial`.
+@budget(max_heap_allocs: 0)
+pub fn SpringV3.new(initial: math.V3, omega: f32, zeta: f32) -> SpringV3 {
+    SpringV3 {
+        x: SpringF32.new(initial.x, omega, zeta),
+        y: SpringF32.new(initial.y, omega, zeta),
+        z: SpringF32.new(initial.z, omega, zeta),
+    }
+}
+
+/// Sets the 3D target of `s`.
+@budget(max_heap_allocs: 0)
+pub fn SpringV3.set_target(mut s: SpringV3, target: math.V3) {
+    s.x.target = m_finite(target.x, s.x.target)
+    s.y.target = m_finite(target.y, s.y.target)
+    s.z.target = m_finite(target.z, s.z.target)
+}
+
+/// Advances `s` by `dt_s` seconds and returns the new 3D value.
+@budget(max_heap_allocs: 0)
+pub fn SpringV3.step(mut s: SpringV3, dt_s: f32) -> math.V3 {
+    math.v3(
+        SpringF32.step(mut s.x, dt_s),
+        SpringF32.step(mut s.y, dt_s),
+        SpringF32.step(mut s.z, dt_s),
+    )
+}
+
+/// Additive per-frame camera modifier emitted by `CameraRig.step`.
+@derive(Copy, Eq)
+pub struct CameraOffset {
+    /// Additive yaw offset in degrees.
+    pub yaw_deg: f32,
+    /// Additive pitch offset in degrees.
+    pub pitch_deg: f32,
+    /// Additive Dutch-angle roll offset in degrees.
+    pub roll_deg: f32,
+    /// Multiplicative FOV scale (`1.0` is neutral).
+    pub fov_scale: f32,
+    /// Additive local-space position offset in blocks.
+    pub pos_offset: math.V3,
+    /// `true` while a hitstop freeze window is active.
+    pub hitstop_active: bool,
+}
+
+/// Composable camera-feel rig (trauma-squared shake, spring FOV kick, roll, and hitstop).
+/// Multiple mods call `add_trauma` / `kick_fov` / `kick_roll` without overwriting each other.
+@derive(Copy, Eq)
+pub struct CameraRig {
+    /// Normalized trauma in `[0, 1]`; shake amplitude scales as `trauma * trauma`.
+    pub trauma: f32,
+    /// Trauma decay rate per second.
+    pub trauma_decay: f32,
+    /// Maximum rotational shake in degrees at `trauma == 1`.
+    pub max_angle_deg: f32,
+    /// Maximum translational shake in blocks at `trauma == 1`.
+    pub max_offset: f32,
+    /// Accumulated shake phase time in seconds.
+    pub time_s: f32,
+    /// Remaining hitstop freeze duration in seconds.
+    pub hitstop_s: f32,
+    /// Damped spring for additive FOV scale delta around `0.0`.
+    pub fov_spring: SpringF32,
+    /// Damped spring for additive roll angle in degrees around `0.0`.
+    pub roll_spring: SpringF32,
+}
+
+/// Creates a neutral `CameraRig` with responsive default tuning.
+@budget(max_heap_allocs: 0)
+pub fn CameraRig.new() -> CameraRig {
+    CameraRig {
+        trauma: 0.0f32,
+        trauma_decay: 1.8f32,
+        max_angle_deg: 4.5f32,
+        max_offset: 0.18f32,
+        time_s: 0.0f32,
+        hitstop_s: 0.0f32,
+        fov_spring: SpringF32.new(0.0f32, 18.0f32, 0.65f32),
+        roll_spring: SpringF32.new(0.0f32, 16.0f32, 0.6f32),
+    }
+}
+
+/// Adds normalized shake trauma (clamped to `[0, 1]`).
+@budget(max_heap_allocs: 0)
+pub fn CameraRig.add_trauma(mut rig: CameraRig, amount: f32) {
+    let a: f32 = m_finite(amount, 0.0f32)
+    if a > 0.0f32 {
+        rig.trauma = math.clamp01(rig.trauma + a)
+    }
+}
+
+/// Applies an additive velocity impulse to the FOV spring (e.g. `+1.5` for a dash/explosion).
+@budget(max_heap_allocs: 0)
+pub fn CameraRig.kick_fov(mut rig: CameraRig, impulse: f32) {
+    rig.fov_spring.velocity += m_finite(impulse, 0.0f32)
+}
+
+/// Applies an additive velocity impulse to the roll spring in deg/s.
+@budget(max_heap_allocs: 0)
+pub fn CameraRig.kick_roll(mut rig: CameraRig, impulse_deg_s: f32) {
+    rig.roll_spring.velocity += m_finite(impulse_deg_s, 0.0f32)
+}
+
+/// Extends the active hitstop window to at least `duration_s` (clamped to `0.5 s`).
+@budget(max_heap_allocs: 0)
+pub fn CameraRig.trigger_hitstop(mut rig: CameraRig, duration_s: f32) {
+    let d: f32 = math.clamp_f32(m_finite(duration_s, 0.0f32), 0.0f32, 0.5f32)
+    if d > rig.hitstop_s { rig.hitstop_s = d }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn smooth_wave(t: f64, f1: f64, f2: f64, ph: f64) -> f32 {
+    (0.6f64 * std.f64.sin(t * f1 + ph) + 0.4f64 * std.f64.cos(t * f2 + ph * 1.7f64)).to_f32()
+}
+
+/// Steps `rig` by `dt_s` seconds and returns the combined additive `CameraOffset`.
+@budget(max_heap_allocs: 0)
+pub fn CameraRig.step(mut rig: CameraRig, dt_raw: f32) -> CameraOffset {
+    let dt: f32 = math.clamp_f32(m_finite(dt_raw, 0.0f32), 0.0f32, 1.0f32)
+    let frozen: bool = rig.hitstop_s > 0.0f32
+    if frozen {
+        rig.hitstop_s = if rig.hitstop_s > dt { rig.hitstop_s - dt } else { 0.0f32 }
+    }
+    rig.time_s += dt
+    let shake: f32 = rig.trauma * rig.trauma
+    rig.trauma = math.clamp01(rig.trauma - rig.trauma_decay * dt)
+    let t: f64 = rig.time_s.to_f64()
+    let fov_d: f32 = SpringF32.step(mut rig.fov_spring, dt)
+    let roll_d: f32 = SpringF32.step(mut rig.roll_spring, dt)
+    let ang: f32 = rig.max_angle_deg * shake
+    let off: f32 = rig.max_offset * shake
+    CameraOffset {
+        yaw_deg: ang * smooth_wave(t, 29.0f64, 47.0f64, 0.3f64),
+        pitch_deg: ang * smooth_wave(t, 31.0f64, 53.0f64, 1.9f64),
+        roll_deg: roll_d + ang * 0.7f32 * smooth_wave(t, 23.0f64, 41.0f64, 3.7f64),
+        fov_scale: math.clamp_f32(1.0f32 + fov_d, 0.3f32, 2.0f32),
+        pos_offset: math.v3(
+            off * smooth_wave(t, 37.0f64, 61.0f64, 0.9f64),
+            off * smooth_wave(t, 43.0f64, 67.0f64, 2.4f64),
+            off * smooth_wave(t, 19.0f64, 39.0f64, 4.1f64),
+        ),
+        hitstop_active: frozen,
+    }
+}
+
+/// Secondary-motion jiggle bone with exact length constraint and max-angle cone clamp.
+@derive(Copy, Eq)
+pub struct SpringBone {
+    /// Current world-space tip position.
+    pub tip: math.V3,
+    /// Current world-space tip velocity.
+    pub vel: math.V3,
+    /// Fixed segment length in blocks (`> 0`).
+    pub length: f32,
+    /// Spring stiffness pulling tip toward `anchor + rest_dir * length`.
+    pub stiffness: f32,
+    /// Exponential damping rate (`>= 0`).
+    pub damping: f32,
+    /// Downward gravity acceleration in blocks/s^2.
+    pub gravity: f32,
+    /// Maximum deviation angle from `rest_dir` in radians (`0..=PI`).
+    pub max_angle_rad: f32,
+}
+
+/// Advances `b` given the current world-space `anchor` and normalized `rest_dir`.
+/// Returns the constrained world-space tip position.
+@budget(max_heap_allocs: 0)
+pub fn SpringBone.step(mut b: SpringBone, anchor: math.V3, rest_dir_raw: math.V3, dt_raw: f32) -> math.V3 {
+    let len: f32 = math.clamp_f32(m_finite(b.length, 0.5f32), 0.001f32, 100.0f32)
+    let rd: math.V3 = if math.v3_len(rest_dir_raw) > 1.0e-5f32 { math.v3_norm(rest_dir_raw) } else { math.v3(0.0f32, -1.0f32, 0.0f32) }
+    let dt: f32 = math.clamp_f32(m_finite(dt_raw, 0.0f32), 0.0f32, 0.05f32)
+    if dt <= 0.0f32 { return b.tip }
+    let goal: math.V3 = math.v3_add(anchor, math.v3_scale(rd, len))
+    let to_goal: math.V3 = math.v3_sub(goal, b.tip)
+    let acc: math.V3 = math.v3_add(math.v3_scale(to_goal, b.stiffness), math.v3(0.0f32, -b.gravity, 0.0f32))
+    let damp: f32 = std.f64.exp(-(math.clamp_f32(b.damping, 0.0f32, 200.0f32) * dt).to_f64()).to_f32()
+    let prev: math.V3 = b.tip
+    let next_v: math.V3 = math.v3_scale(math.v3_add(b.vel, math.v3_scale(acc, dt)), damp)
+    let raw_tip: math.V3 = math.v3_add(b.tip, math.v3_scale(next_v, dt))
+    let rel: math.V3 = math.v3_sub(raw_tip, anchor)
+    let dir: math.V3 = if math.v3_len(rel) > 1.0e-5f32 { math.v3_norm(rel) } else { rd }
+    let max_a: f64 = math.clamp_f64(b.max_angle_rad.to_f64(), 0.0f64, 3.141592653589793f64)
+    let cos_a: f64 = math.clamp_f64(math.v3_dot(rd, dir).to_f64(), -1.0f64, 1.0f64)
+    let ang: f64 = std.f64.acos(cos_a)
+    let clamped_dir: math.V3 = if ang > max_a {
+        let axis: math.V3 = math.v3_cross(rd, dir)
+        if math.v3_len(axis) > 1.0e-5f32 {
+            quat_rotate_vec(quat_from_axis_angle(math.v3_norm(axis), max_a.to_f32()), rd)
+        } else {
+            rd
+        }
+    } else {
+        dir
+    }
+    b.tip = math.v3_add(anchor, math.v3_scale(clamped_dir, len))
+    b.vel = math.v3_scale(math.v3_sub(b.tip, prev), 1.0f32 / dt)
+    b.tip
+}
+
+/// Analytical two-bone IK solver with pole vector and safe reach clamping.
+/// Returns `(mid_joint, end_effector)` in the same space as `root` and `target`.
+@budget(max_heap_allocs: 0)
+pub fn solve_two_bone_ik(
+    root: math.V3,
+    target: math.V3,
+    pole: math.V3,
+    len_a_raw: f32,
+    len_b_raw: f32,
+) -> (math.V3, math.V3) {
+    let a: f64 = math.clamp_f64(m_finite(len_a_raw, 0.0f32).to_f64(), 1.0e-4f64, 1.0e4f64)
+    let b: f64 = math.clamp_f64(m_finite(len_b_raw, 0.0f32).to_f64(), 1.0e-4f64, 1.0e4f64)
+    let delta: math.V3 = math.v3_sub(target, root)
+    let raw_d: f64 = math.v3_len(delta).to_f64()
+    let fwd: math.V3 = if raw_d > 1.0e-5f64 { math.v3_scale(delta, (1.0f64 / raw_d).to_f32()) } else { math.v3(0.0f32, -1.0f32, 0.0f32) }
+    let min_d: f64 = m_abs_f64(a - b) + 1.0e-4f64
+    let max_d: f64 = a + b - 1.0e-4f64
+    let d: f64 = if max_d <= min_d { a + b } else { math.clamp_f64(raw_d, min_d, max_d) }
+
+    // Project pole onto plane perpendicular to fwd.
+    let to_pole: math.V3 = math.v3_sub(pole, root)
+    let proj: math.V3 = math.v3_sub(to_pole, math.v3_scale(fwd, math.v3_dot(to_pole, fwd)))
+    let bend: math.V3 = if math.v3_len(proj) > 1.0e-5f32 {
+        math.v3_norm(proj)
+    } else {
+        let fb: math.V3 = if m_abs_f64(fwd.y.to_f64()) < 0.9f64 { math.v3(0.0f32, 1.0f32, 0.0f32) } else { math.v3(1.0f32, 0.0f32, 0.0f32) }
+        math.v3_norm(math.v3_cross(fwd, fb))
+    }
+
+    let cos_ang: f64 = math.clamp_f64((a * a + d * d - b * b) / (2.0f64 * a * d), -1.0f64, 1.0f64)
+    let sin_ang: f64 = std.f64.sqrt(math.clamp_f64(1.0f64 - cos_ang * cos_ang, 0.0f64, 1.0f64))
+    let mid: math.V3 = math.v3_add(
+        root,
+        math.v3_add(math.v3_scale(fwd, (a * cos_ang).to_f32()), math.v3_scale(bend, (a * sin_ang).to_f32())),
+    )
+    let end: math.V3 = math.v3_add(root, math.v3_scale(fwd, d.to_f32()))
+    (mid, end)
+}
+
+/// In-place, zero-allocation FABRIK chain IK solver (`lengths.len() >= joints.len() - 1`).
+/// Keeps `joints[0]` pinned at the root and returns the final distance from the tip to `target`.
+@budget(max_heap_allocs: 0)
+pub fn solve_fabrik_ik(
+    mut joints: [math.V3],
+    lengths: [f32],
+    target: math.V3,
+    max_iters: u32,
+    tolerance: f32,
+) -> f32 {
+    let n: u64 = joints.len()
+    if n < 2u64 || lengths.len() + 1u64 < n { return 0.0f32 }
+    let root: math.V3 = joints[0u64]
+    let total: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        total += math.clamp_f32(m_finite(lengths[i], 0.0f32), 0.0f32, 1.0e4f32)
+        i += 1u64
+    }
+    let to_t: math.V3 = math.v3_sub(target, root)
+    let dist: f32 = math.v3_len(to_t)
+    if dist >= total && dist > 1.0e-5f32 {
+        let dir: math.V3 = math.v3_scale(to_t, 1.0f32 / dist)
+        let k: u64 = 0u64
+        while k + 1u64 < n {
+            joints[k + 1u64] = math.v3_add(joints[k], math.v3_scale(dir, lengths[k]))
+            k += 1u64
+        }
+        return math.v3_len(math.v3_sub(target, joints[n - 1u64]))
+    }
+    let tol: f32 = math.clamp_f32(m_finite(tolerance, 1.0e-3f32), 1.0e-5f32, 10.0f32)
+    let it: u32 = 0u32
+    while it < max_iters {
+        if math.v3_len(math.v3_sub(target, joints[n - 1u64])) <= tol { break }
+        // Backward pass from target to root.
+        joints[n - 1u64] = target
+        let bi: u64 = n - 1u64
+        while bi > 0u64 {
+            let seg: math.V3 = math.v3_sub(joints[bi - 1u64], joints[bi])
+            let sl: f32 = math.v3_len(seg)
+            let d: math.V3 = if sl > 1.0e-5f32 { math.v3_scale(seg, 1.0f32 / sl) } else { math.v3(0.0f32, 1.0f32, 0.0f32) }
+            joints[bi - 1u64] = math.v3_add(joints[bi], math.v3_scale(d, lengths[bi - 1u64]))
+            bi -= 1u64
+        }
+        // Forward pass from pinned root to tip.
+        joints[0u64] = root
+        let fi: u64 = 0u64
+        while fi + 1u64 < n {
+            let seg: math.V3 = math.v3_sub(joints[fi + 1u64], joints[fi])
+            let sl: f32 = math.v3_len(seg)
+            let d: math.V3 = if sl > 1.0e-5f32 { math.v3_scale(seg, 1.0f32 / sl) } else { math.v3(0.0f32, 1.0f32, 0.0f32) }
+            joints[fi + 1u64] = math.v3_add(joints[fi], math.v3_scale(d, lengths[fi]))
+            fi += 1u64
+        }
+        it += 1u32
+    }
+    math.v3_len(math.v3_sub(target, joints[n - 1u64]))
+}
+
+/// Named attachment socket (muzzle, hand, head, lantern hook) anchored to a skeleton bone.
+@derive(Copy, Eq)
+pub struct Locator {
+    /// `XXH64` (seed `0`) hash of the locator name.
+    pub name_hash: u64,
+    /// Owning bone index in `Skeleton.bones`.
+    pub bone: u16,
+    /// Local offset in bone/model space.
+    pub local_pos: math.V3,
+}
+
+/// Transforms `loc` into world/model space using a solved `Mat3x4` bone palette.
+@budget(max_heap_allocs: 0)
+pub fn locator_world_pos(loc: Locator, world_mats: [Mat3x4]) -> Option<math.V3> {
+    let bi: u64 = loc.bone.to_u64()
+    if bi >= world_mats.len() { return .None }
+    .Some(mat3x4_transform_point(world_mats[bi], loc.local_pos))
+}
+
+/// Blends pose `a` toward `b` using `alpha * bone_weights[i]` per bone (for layered upper/lower-body animation).
+@budget(max_heap_allocs: 0)
+pub fn blend_poses_masked(a: Pose, b: Pose, alpha: f32, bone_weights: [f32], mut out: Pose) {
+    let n: u64 = min_u64(min_u64(pose_len(a), pose_len(b)), pose_len(out))
+    let a0: f32 = math.clamp01(m_finite(alpha, 0.0f32))
+    let i: u64 = 0u64
+    while i < n {
+        let mw: f32 = if i < bone_weights.len() { math.clamp01(m_finite(bone_weights[i], 0.0f32)) } else { 0.0f32 }
+        let w: f32 = a0 * mw
+        out.pos[i] = [
+            math.lerp(a.pos[i][0u64], b.pos[i][0u64], w),
+            math.lerp(a.pos[i][1u64], b.pos[i][1u64], w),
+            math.lerp(a.pos[i][2u64], b.pos[i][2u64], w),
+        ]
+        out.rot[i] = quat_slerp(a.rot[i], b.rot[i], w)
+        out.scale[i] = [
+            math.lerp(a.scale[i][0u64], b.scale[i][0u64], w),
+            math.lerp(a.scale[i][1u64], b.scale[i][1u64], w),
+            math.lerp(a.scale[i][2u64], b.scale[i][2u64], w),
+        ]
+        i += 1u64
+    }
+}
+
+/// Generational handle to a disjoint slice inside a shared GPU bone palette.
+@derive(Copy, Eq)
+pub struct BonePaletteHandle {
+    /// Starting bone index (`first_bone`).
+    pub offset: u16,
+    /// Number of reserved bones (`>= 1`).
+    pub count: u16,
+    /// Non-zero generation counter preventing stale-handle reuse or double-free.
+    pub gen: u32,
+}
+
+@derive(Copy, Eq)
+priv struct PaletteSpan {
+    pub offset: u16,
+    pub count: u16,
+    pub gen: u32,
+    pub live: bool,
+}
+
+/// Scoped, zero-allocation first-fit allocator for disjoint bone-palette slices.
+/// Eliminates global `first_bone: u16` collisions across independent mods and entities.
+pub struct BonePaletteArena {
+    /// Total bone capacity (`1..=65535`).
+    pub capacity: u16,
+    /// Currently reserved bone count.
+    pub used: u16,
+    priv next_gen: u32,
+    priv spans: [PaletteSpan; 128],
+}
+
+/// Creates an empty `BonePaletteArena` covering `capacity` bones.
+pub fn BonePaletteArena.new(capacity: u16) -> BonePaletteArena {
+    let empty: PaletteSpan = PaletteSpan { offset: 0u16, count: 0u16, gen: 0u32, live: false }
+    BonePaletteArena { capacity: capacity, used: 0u16, next_gen: 1u32, spans: [empty; 128] }
+}
+
+/// Allocates a contiguous slice of `count` bones, or `.None` when full or fragmented.
+@budget(max_heap_allocs: 0)
+pub fn BonePaletteArena.alloc(mut a: BonePaletteArena, count: u16) -> Option<BonePaletteHandle> {
+    if count == 0u16 || count > a.capacity || (a.capacity - a.used) < count { return .None }
+    let free_slot: u64 = MAX_PALETTE_SLOTS
+    let si: u64 = 0u64
+    while si < MAX_PALETTE_SLOTS {
+        if !a.spans[si].live { free_slot = si; break }
+        si += 1u64
+    }
+    if free_slot == MAX_PALETTE_SLOTS { return .None }
+
+    // First-fit sweep over live spans (advances candidate past any overlapping span).
+    let cand: u32 = 0u32
+    let cap_u: u32 = a.capacity.to_u32()
+    let cnt_u: u32 = count.to_u32()
+    let moved: bool = true
+    while moved {
+        if cand + cnt_u > cap_u { return .None }
+        moved = false
+        let i: u64 = 0u64
+        while i < MAX_PALETTE_SLOTS {
+            let sp: PaletteSpan = a.spans[i]
+            if sp.live {
+                let s0: u32 = sp.offset.to_u32()
+                let s1: u32 = s0 + sp.count.to_u32()
+                if cand < s1 && s0 < cand + cnt_u {
+                    cand = s1
+                    moved = true
+                    break
+                }
+            }
+            i += 1u64
+        }
+    }
+    let g: u32 = if a.next_gen == 0u32 { 1u32 } else { a.next_gen }
+    a.next_gen = if g == std.u32.MAX { 1u32 } else { g + 1u32 }
+    a.spans[free_slot] = PaletteSpan { offset: cand.to_u16(), count: count, gen: g, live: true }
+    a.used += count
+    .Some(BonePaletteHandle { offset: cand.to_u16(), count: count, gen: g })
+}
+
+/// Returns `true` when `h` refers to a currently live allocation.
+@budget(max_heap_allocs: 0)
+pub fn BonePaletteArena.is_live(a: BonePaletteArena, h: BonePaletteHandle) -> bool {
+    if h.gen == 0u32 || h.count == 0u16 { return false }
+    let i: u64 = 0u64
+    while i < MAX_PALETTE_SLOTS {
+        let sp: PaletteSpan = a.spans[i]
+        if sp.live && sp.gen == h.gen && sp.offset == h.offset && sp.count == h.count {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Releases `h`. Returns `false` on stale generation, invalid handle, or double-free.
+@budget(max_heap_allocs: 0)
+pub fn BonePaletteArena.free(mut a: BonePaletteArena, h: BonePaletteHandle) -> bool {
+    if h.gen == 0u32 || h.count == 0u16 { return false }
+    let i: u64 = 0u64
+    while i < MAX_PALETTE_SLOTS {
+        let sp: PaletteSpan = a.spans[i]
+        if sp.live && sp.gen == h.gen && sp.offset == h.offset && sp.count == h.count {
+            a.spans[i].live = false
+            a.used -= h.count
+            return true
+        }
+        i += 1u64
+    }
+    false
+}

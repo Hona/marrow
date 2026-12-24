@@ -1,0 +1,64 @@
+namespace particle
+
+priv fn vfx_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d: f32 = if a > b { a - b } else { b - a }
+    d <= eps
+}
+
+test "vfx curves gradients and ribbon trail zero-alloc mesh build" {
+    let wc: FloatCurve = FloatCurve.linear(1.0f32, 0.0f32)
+    assert vfx_approx(wc.eval(0.0f32), 1.0f32, 1.0e-5f32)
+    assert vfx_approx(wc.eval(0.5f32), 0.5f32, 1.0e-5f32)
+    assert vfx_approx(wc.eval(2.0f32), 0.0f32, 1.0e-5f32)
+
+    let cg: ColorGradient = ColorGradient.two([1.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 1.0f32, 0.0f32])
+    assert pack_rgba8(cg.eval(0.0f32)) == 0xFF00_00FFu32
+    assert pack_rgba8(cg.eval(1.0f32)) == 0x00FF_0000u32
+
+    let rt: RibbonTrail = RibbonTrail.new(4u64, 1.0f32, 0.1f32)
+    assert RibbonTrail.push(mut rt, math.v3(0.0f32, 0.0f32, 0.0f32))
+    assert !RibbonTrail.push(mut rt, math.v3(0.01f32, 0.0f32, 0.0f32)) // below min_dist
+    RibbonTrail.step(mut rt, 0.25f32)
+    assert RibbonTrail.push(mut rt, math.v3(1.0f32, 0.0f32, 0.0f32))
+    assert RibbonTrail.push(mut rt, math.v3(2.0f32, 0.0f32, 0.0f32))
+    assert rt.point_count() == 3u64
+
+    let zv: RibbonVertex = RibbonVertex { pos: [0.0f32, 0.0f32, 0.0f32], uv: [0.0f32, 0.0f32], color_rgba8: 0u32 }
+    let verts: [RibbonVertex; 8] = [zv; 8]
+    let idxs: [u32; 18] = [0u32; 18]
+    let (nv, ni): (u32, u32) = rt.build_mesh(math.v3(1.0f32, 0.0f32, 5.0f32), wc, cg, 0.25f32, mut verts, mut idxs)
+    assert nv == 6u32 && ni == 12u32
+    assert vfx_approx(verts[0u64].uv[0u64], 0.25f32, 1.0e-5f32)
+    assert vfx_approx(verts[4u64].uv[0u64], 1.25f32, 1.0e-5f32)
+
+    // Expiring oldest point drops count cleanly.
+    RibbonTrail.step(mut rt, 0.8f32)
+    assert rt.point_count() == 2u64
+}
+
+test "vfx std140 packers and retained motion eval" {
+    let buf: [u8; 64] = [0u8; 64]
+    let l: DynamicLight = DynamicLight { pos: math.v3(1.0f32, 2.0f32, 3.0f32), radius: 8.0f32, color: [1.0f32, 0.5f32, 0.2f32], intensity: 2.0f32 }
+    assert l.pack_std140(mut buf, 0u64)
+    assert !l.pack_std140(mut buf, 40u64)
+
+    let d: DecalDesc = DecalDesc {
+        center: math.v3(0.0f32, 64.0f32, 0.0f32), yaw_rad: 0.5f32,
+        half_extents: math.v3(2.0f32, 1.0f32, 2.0f32), fade: 0.9f32,
+        uv_rect: [0.0f32, 0.0f32, 1.0f32, 1.0f32], tint: [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+    }
+    assert d.pack_std140(mut buf, 0u64)
+    assert !d.pack_std140(mut buf, 1u64)
+
+    let m: RetainedMotion = RetainedMotion {
+        spin_axis: math.v3(0.0f32, 1.0f32, 0.0f32), spin_rad_s: 2.0f32,
+        bob_amp: math.v3(0.0f32, 0.5f32, 0.0f32), bob_freq_hz: 1.0f32,
+        uv_scroll: [0.5f32, 0.0f32], phase_rad: 0.0f32, pulse_amp: 0.25f32, pulse_freq_hz: 1.0f32,
+    }
+    assert m.pack_std140(mut buf, 0u64)
+    let s: MotionSample = m.eval(0.25f32)
+    assert vfx_approx(s.angle_rad, 0.5f32, 1.0e-4f32)
+    assert vfx_approx(s.offset.y, 0.5f32, 1.0e-4f32)
+    assert vfx_approx(s.uv_offset[0u64], 0.125f32, 1.0e-4f32)
+    assert vfx_approx(s.pulse, 1.25f32, 1.0e-4f32)
+}

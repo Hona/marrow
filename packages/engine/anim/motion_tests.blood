@@ -1,0 +1,99 @@
+namespace anim
+
+test "anim springs are unconditionally stable across damping regimes and huge dt" {
+    let sc: SpringF32 = SpringF32.new(0.0f32, 12.0f32, 1.0f32)
+    sc.target = 10.0f32
+    let v_big: f32 = SpringF32.step(mut sc, 50.0f32)
+    assert approx(v_big, 10.0f32, 1.0e-4f32) && approx(sc.velocity, 0.0f32, 1.0e-4f32)
+
+    let su: SpringF32 = SpringF32.new(0.0f32, 10.0f32, 0.3f32)
+    su.target = 1.0f32
+    let peak: f32 = 0.0f32
+    let i: u32 = 0u32
+    while i < 120u32 {
+        let v: f32 = SpringF32.step(mut su, 0.016f32)
+        if v > peak { peak = v }
+        i += 1u32
+    }
+    assert peak > 1.05f32 // under-damped overshoots
+    assert approx(SpringF32.step(mut su, 10.0f32), 1.0f32, 1.0e-3f32)
+
+    let so: SpringF32 = SpringF32.new(0.0f32, 10.0f32, 2.0f32)
+    so.target = 5.0f32
+    assert approx(SpringF32.step(mut so, 20.0f32), 5.0f32, 1.0e-3f32)
+
+    let sv: SpringV3 = SpringV3.new(math.v3(0.0f32, 0.0f32, 0.0f32), 14.0f32, 1.0f32)
+    SpringV3.set_target(mut sv, math.v3(3.0f32, -2.0f32, 4.0f32))
+    let r: math.V3 = SpringV3.step(mut sv, 5.0f32)
+    assert approx(r.x, 3.0f32, 1.0e-3f32) && approx(r.y, -2.0f32, 1.0e-3f32) && approx(r.z, 4.0f32, 1.0e-3f32)
+}
+
+test "anim easing catmull_rom camera_rig and spring_bone" {
+    assert approx(eval_easing(.Smoothstep, 0.5f32), 0.5f32, 1.0e-5f32)
+    assert eval_easing(.OutBack, 0.6f32) > 1.0f32
+    assert approx(eval_easing(.OutExpo, 1.0f32), 1.0f32, 1.0e-5f32)
+
+    let p: math.V3 = catmull_rom_v3(
+        math.v3(-1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 0.0f32, 0.0f32),
+        math.v3(1.0f32, 0.0f32, 0.0f32), math.v3(2.0f32, 0.0f32, 0.0f32), 0.5f32,
+    )
+    assert approx(p.x, 0.5f32, 1.0e-4f32)
+
+    let rig: CameraRig = CameraRig.new()
+    CameraRig.add_trauma(mut rig, 0.5f32)
+    CameraRig.add_trauma(mut rig, 0.8f32)
+    assert approx(rig.trauma, 1.0f32, 1.0e-5f32)
+    CameraRig.kick_fov(mut rig, 2.0f32)
+    CameraRig.trigger_hitstop(mut rig, 0.05f32)
+    let o0: CameraOffset = CameraRig.step(mut rig, 0.016f32)
+    assert o0.hitstop_active && o0.fov_scale > 1.0f32
+    let o1: CameraOffset = CameraRig.step(mut rig, 1.0f32)
+    assert o1.hitstop_active
+    let o2: CameraOffset = CameraRig.step(mut rig, 0.016f32)
+    assert !o2.hitstop_active && approx(rig.trauma, 0.0f32, 1.0e-5f32)
+
+    let sb: SpringBone = SpringBone {
+        tip: math.v3(1.0f32, 0.0f32, 0.0f32), vel: math.v3(0.0f32, 0.0f32, 0.0f32),
+        length: 1.0f32, stiffness: 40.0f32, damping: 4.0f32, gravity: 9.8f32, max_angle_rad: 0.5f32,
+    }
+    let tip: math.V3 = SpringBone.step(mut sb, math.v3(0.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, -1.0f32, 0.0f32), 0.016f32)
+    assert approx(math.v3_len(tip), 1.0f32, 1.0e-3f32)
+    assert math.v3_dot(tip, math.v3(0.0f32, -1.0f32, 0.0f32)) >= 0.87f32 // cos(0.5) ~= 0.8775
+}
+
+test "anim two-bone IK and FABRIK preserve segment lengths and reach targets" {
+    let root: math.V3 = math.v3(0.0f32, 0.0f32, 0.0f32)
+    let tgt: math.V3 = math.v3(1.0f32, 0.0f32, 0.0f32)
+    let (mid, end): (math.V3, math.V3) = solve_two_bone_ik(root, tgt, math.v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    assert approx(math.v3_len(math.v3_sub(mid, root)), 1.0f32, 1.0e-3f32)
+    assert approx(math.v3_len(math.v3_sub(end, mid)), 1.0f32, 1.0e-3f32)
+    assert approx(end.x, 1.0f32, 1.0e-3f32) && mid.y > 0.8f32
+
+    let joints: [math.V3; 4] = [
+        math.v3(0.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 1.0f32, 0.0f32),
+        math.v3(0.0f32, 2.0f32, 0.0f32), math.v3(0.0f32, 3.0f32, 0.0f32),
+    ]
+    let lens: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let err: f32 = solve_fabrik_ik(mut joints, lens, math.v3(1.5f32, 1.5f32, 0.0f32), 16u32, 0.001f32)
+    assert err <= 0.002f32
+    assert approx(math.v3_len(math.v3_sub(joints[1u64], joints[0u64])), 1.0f32, 1.0e-3f32)
+    assert approx(math.v3_len(math.v3_sub(joints[2u64], joints[1u64])), 1.0f32, 1.0e-3f32)
+    assert approx(math.v3_len(math.v3_sub(joints[3u64], joints[2u64])), 1.0f32, 1.0e-3f32)
+}
+
+test "anim bone palette arena prevents collisions and rejects stale handles" {
+    let a: BonePaletteArena = BonePaletteArena.new(32u16)
+    let .Some(h1) = BonePaletteArena.alloc(mut a, 10u16) else { assert false; return }
+    let .Some(h2) = BonePaletteArena.alloc(mut a, 12u16) else { assert false; return }
+    assert h1.offset == 0u16 && h2.offset == 10u16 && a.used == 22u16
+    assert BonePaletteArena.alloc(mut a, 11u16) is .None
+    assert BonePaletteArena.free(mut a, h1)
+    assert !BonePaletteArena.free(mut a, h1) // double-free rejected
+    assert !BonePaletteArena.is_live(a, h1) && BonePaletteArena.is_live(a, h2)
+    let .Some(h3) = BonePaletteArena.alloc(mut a, 8u16) else { assert false; return }
+    assert h3.offset == 0u16 && h3.gen != h1.gen
+    assert BonePaletteArena.free(mut a, h2) && BonePaletteArena.free(mut a, h3)
+    assert a.used == 0u16
+    // Full contiguous 32 bones available again (implicit coalescing).
+    assert BonePaletteArena.alloc(mut a, 32u16) is .Some(_)
+}
