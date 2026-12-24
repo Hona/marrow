@@ -761,7 +761,16 @@ final class TerrainSwOccluder {
         return fillSpanThree(iy, sx, ex, boxMaxZ);
     }
 
-    private static float chunkStartFloat(double d0, double d0e, double absA) {
+    /**
+     * Evaluates one affine plane at chunk start {@code cx0} with a conservative float-drift
+     * margin, returning {@code Float.NaN} when the entire chunk is at or behind {@code tMin}.
+     */
+    private static float planeChunkStart(double rz, double da, double absA, int cx0, int len, float tMin) {
+        double d0 = rz + da * cx0;
+        double d0e = d0 + da * len;
+        if (d0 <= tMin && d0e <= tMin) {
+            return Float.NaN;
+        }
         return (float) (d0 - (Math.abs(d0) + Math.abs(d0e) + absA) * CHUNK_FLOAT_ERR);
     }
 
@@ -778,10 +787,8 @@ final class TerrainSwOccluder {
             if (boxMaxZ <= tMin) continue;
             int cx0 = tx == tx0 ? sx : (tx << TILE_SHIFT);
             int cx1 = tx == tx1 ? ex : (tx << TILE_SHIFT) + 7;
-            double d0 = rz0 + da0 * cx0;
-            double d0e = d0 + da0 * (cx1 - cx0);
-            if (d0 <= tMin && d0e <= tMin) continue;
-            float z0 = chunkStartFloat(d0, d0e, absA0);
+            float z0 = planeChunkStart(rz0, da0, absA0, cx0, cx1 - cx0, tMin);
+            if (Float.isNaN(z0)) continue;
             boolean w = false;
             for (int i = row + cx0, end = row + cx1; i <= end; i++) {
                 if (z0 > zb[i]) { zb[i] = z0; w = true; }
@@ -797,9 +804,7 @@ final class TerrainSwOccluder {
     private boolean fillSpanTwo(int iy, int sx, int ex, float boxMaxZ) {
         final float[] zb = this.zbuf;
         final float[] tm = this.tileMin;
-        final double da0 = pA[0], da1 = pA[1];
         final double rz0 = pCMin[0] + pB[0] * iy, rz1 = pCMin[1] + pB[1] * iy;
-        final float fa0 = pAF[0], fa1 = pAF[1];
         final int row = iy << W_SHIFT, ty = iy >>> TILE_SHIFT, tRow = ty << TW_SHIFT;
         final int tx0 = sx >>> TILE_SHIFT, tx1 = ex >>> TILE_SHIFT;
         int dirty = 0;
@@ -809,13 +814,11 @@ final class TerrainSwOccluder {
             int cx0 = tx == tx0 ? sx : (tx << TILE_SHIFT);
             int cx1 = tx == tx1 ? ex : (tx << TILE_SHIFT) + 7;
             int len = cx1 - cx0;
-            double d0 = rz0 + da0 * cx0, d0e = d0 + da0 * len;
-            if (d0 <= tMin && d0e <= tMin) continue;
-            double d1 = rz1 + da1 * cx0, d1e = d1 + da1 * len;
-            if (d1 <= tMin && d1e <= tMin) continue;
-            float z0 = chunkStartFloat(d0, d0e, pAbsA[0]);
-            float z1 = chunkStartFloat(d1, d1e, pAbsA[1]);
-            if (writeChunkTwo(zb, row + cx0, row + cx1, z0, z1, fa0, fa1)) {
+            float z0 = planeChunkStart(rz0, pA[0], pAbsA[0], cx0, len, tMin);
+            if (Float.isNaN(z0)) continue;
+            float z1 = planeChunkStart(rz1, pA[1], pAbsA[1], cx0, len, tMin);
+            if (Float.isNaN(z1)) continue;
+            if (writeChunkTwo(zb, row + cx0, row + cx1, z0, z1, pAF[0], pAF[1])) {
                 dirty |= (1 << tx);
             }
         }
@@ -840,7 +843,6 @@ final class TerrainSwOccluder {
     private boolean fillSpanThree(int iy, int sx, int ex, float boxMaxZ) {
         final float[] zb = this.zbuf;
         final float[] tm = this.tileMin;
-        final double da0 = pA[0], da1 = pA[1], da2 = pA[2];
         final double rz0 = pCMin[0] + pB[0] * iy;
         final double rz1 = pCMin[1] + pB[1] * iy;
         final double rz2 = pCMin[2] + pB[2] * iy;
@@ -852,17 +854,7 @@ final class TerrainSwOccluder {
             if (boxMaxZ <= tMin) continue;
             int cx0 = tx == tx0 ? sx : (tx << TILE_SHIFT);
             int cx1 = tx == tx1 ? ex : (tx << TILE_SHIFT) + 7;
-            int len = cx1 - cx0;
-            double d0 = rz0 + da0 * cx0, d0e = d0 + da0 * len;
-            if (d0 <= tMin && d0e <= tMin) continue;
-            double d1 = rz1 + da1 * cx0, d1e = d1 + da1 * len;
-            if (d1 <= tMin && d1e <= tMin) continue;
-            double d2 = rz2 + da2 * cx0, d2e = d2 + da2 * len;
-            if (d2 <= tMin && d2e <= tMin) continue;
-            float z0 = chunkStartFloat(d0, d0e, pAbsA[0]);
-            float z1 = chunkStartFloat(d1, d1e, pAbsA[1]);
-            float z2 = chunkStartFloat(d2, d2e, pAbsA[2]);
-            if (writeChunkThree(zb, row + cx0, row + cx1, z0, z1, z2, pAF[0], pAF[1], pAF[2])) {
+            if (fillChunkThree(zb, row, cx0, cx1, rz0, rz1, rz2, tMin)) {
                 dirty |= (1 << tx);
             }
         }
@@ -871,6 +863,18 @@ final class TerrainSwOccluder {
         return true;
     }
 
+    private boolean fillChunkThree(
+        float[] zb, int row, int cx0, int cx1, double rz0, double rz1, double rz2, float tMin
+    ) {
+        int len = cx1 - cx0;
+        float z0 = planeChunkStart(rz0, pA[0], pAbsA[0], cx0, len, tMin);
+        if (Float.isNaN(z0)) return false;
+        float z1 = planeChunkStart(rz1, pA[1], pAbsA[1], cx0, len, tMin);
+        if (Float.isNaN(z1)) return false;
+        float z2 = planeChunkStart(rz2, pA[2], pAbsA[2], cx0, len, tMin);
+        if (Float.isNaN(z2)) return false;
+        return writeChunkThree(zb, row + cx0, row + cx1, z0, z1, z2, pAF[0], pAF[1], pAF[2]);
+    }
     private static boolean writeChunkThree(
         float[] zb, int start, int end, float z0, float z1, float z2, float fa0, float fa1, float fa2
     ) {

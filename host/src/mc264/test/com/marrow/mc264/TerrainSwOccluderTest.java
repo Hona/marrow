@@ -134,26 +134,27 @@ public final class TerrainSwOccluderTest {
             double dx = px - ex;
             double dy = py - ey;
             double dz = pz - ez;
-            double bestT = Double.POSITIVE_INFINITY;
+            boolean blocked = false;
+            double bestAnyT = Double.POSITIVE_INFINITY;
             for (int i = 0, n = occluders.size(); i < n; i++) {
                 double t = rayBoxEntry(ex, ey, ez, dx, dy, dz, occluders.get(i));
-                if (t < bestT) {
-                    bestT = t;
+                if (t < bestAnyT) {
+                    bestAnyT = t;
+                }
+                // Ignore near-clipped occluder hits; another occluder behind the near plane may block.
+                if (t < 1.0 - 1.0e-6) {
+                    v.set(ex + dx * t, ey + dy * t, ez + dz * t, 1.0);
+                    mvpD.transform(v);
+                    if (v.w > 0.0 && v.z / v.w <= 1.0 + 1.0e-6) {
+                        blocked = true;
+                        break;
+                    }
                 }
             }
             tested++;
-            // Point p is at t = 1.0; an occluder must block strictly in front of (or at) p.
-            if (!(bestT < 1.0 - 1.0e-6)) {
-                throw new AssertionError("FALSE CULL (" + tag + "): bestT=" + bestT
+            if (!blocked) {
+                throw new AssertionError("FALSE CULL (" + tag + "): bestAnyT=" + bestAnyT
                     + " ndc=(" + nx + "," + ny + "," + nz + ") cand=" + cand);
-            }
-            // Also verify the blocking hit is not clipped behind the near plane (nz <= 1.0).
-            v.set(ex + dx * bestT, ey + dy * bestT, ez + dz * bestT, 1.0);
-            mvpD.transform(v);
-            double hitNz = v.w > 0.0 ? v.z / v.w : 2.0;
-            if (!(hitNz <= 1.0 + 1.0e-6)) {
-                throw new AssertionError("FALSE CULL near-clipped (" + tag + "): hitNz=" + hitNz
-                    + " bestT=" + bestT + " cand=" + cand);
             }
         }
         return tested;
