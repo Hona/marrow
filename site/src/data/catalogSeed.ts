@@ -70,6 +70,43 @@ export interface CatalogPack {
 }
 
 export const CATALOG_MC_VERSION = "26.4.1";
+
+const THUMB_FILES = new Set([
+  "bench-marrow-mdi.webp",
+  "bench-vanilla.webp",
+  "standalone-sunset-comp.webp",
+  "standalone-sunset-vanilla.webp",
+  "standalone-sunset-solas.webp",
+  "standalone-sunset-unbound.webp",
+  "standalone-sunset-bsl.webp",
+  "standalone-drawer.webp",
+  "bloodstream-drawer-loop-poster.webp",
+  "standalone-laserio-beams.webp",
+  "standalone-laserio-gui.webp",
+  "laserio-beams-loop-poster.webp",
+  "mod-mekanism-windgen.webp",
+  "mod-mekanism-heatgen.webp",
+  "mod-enderio-conduit.webp",
+  "mod-enderio-smelter.webp",
+  "mod-rs2-blocks.webp",
+  "mod-rs2-grid.webp",
+  "mod-jei-overlay.webp",
+  "factory-cross-mod-poster.webp",
+  "workshop-dolly-poster.webp",
+]);
+
+/** Returns the 640x360 WebP thumbnail path when one exists, else the original src. */
+export function mediaThumb(src: string): string {
+  if (!src.startsWith("/media/")) return src;
+  const name = src.slice("/media/".length);
+  return THUMB_FILES.has(name) ? `/media/thumbs/${name}` : src;
+}
+
+/** Returns a responsive 640w/1280w srcSet when a thumbnail exists, else undefined. */
+export function mediaSrcSet(src: string): string | undefined {
+  const thumb = mediaThumb(src);
+  return thumb !== src ? `${thumb} 640w, ${src} 1280w` : undefined;
+}
 export const REGISTRY_REPO_URL = "https://github.com/MarrowMC/registry";
 
 export const SEED_MODS: readonly CatalogMod[] = [

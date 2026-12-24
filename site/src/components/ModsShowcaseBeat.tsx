@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { IconArrowRight } from "./Icons";
+import { mediaSrcSet, mediaThumb } from "../data/catalogSeed";
 import { LazyVideo } from "./LazyVideo";
 
 interface ModTile {
@@ -86,7 +87,7 @@ export function ModsShowcaseBeat() {
                   className="stage-media"
                   src={tile.videoSrc}
                   mp4Src={tile.videoMp4Src}
-                  poster={tile.src}
+                  poster={mediaThumb(tile.src)}
                   width={1280}
                   height={720}
                   active
@@ -95,7 +96,9 @@ export function ModsShowcaseBeat() {
               ) : (
                 <img
                   className="stage-media"
-                  src={tile.src}
+                  src={mediaThumb(tile.src)}
+                  srcSet={mediaSrcSet(tile.src)}
+                  sizes="(min-width: 760px) 520px, 92vw"
                   alt={tile.alt}
                   width={1280}
                   height={720}

@@ -2,6 +2,8 @@ import { useMemo, useState } from "react";
 import {
   CATALOG_MC_VERSION,
   CATALOG_PACKS,
+  mediaSrcSet,
+  mediaThumb,
   MOD_BY_ID,
   PACK_BANNERS,
   PACK_BY_ID,
@@ -81,10 +83,12 @@ function PacksCatalog() {
               <article key={pack.id} className="pack-plate">
                 <Link href={`/packs/${pack.id}/`} className="pack-plate-thumb">
                   <img
-                    src={pack.banner.src}
+                    src={mediaThumb(pack.banner.src)}
+                    srcSet={mediaSrcSet(pack.banner.src)}
+                    sizes="(min-width: 681px) 240px, 92vw"
                     alt={pack.banner.alt}
-                    width={1280}
-                    height={720}
+                    width={640}
+                    height={360}
                     loading={i < 2 ? "eager" : "lazy"}
                     fetchPriority={i === 0 ? "high" : undefined}
                     style={{
@@ -235,7 +239,7 @@ function PackDetail({ pack, isShared = false }: { pack: CatalogPack; isShared?: 
               {mods.map((mod) => (
                 <Link key={mod.id} href={`/mods/${mod.id}/`} className="mc-row">
                   <div className="mc-row-thumb">
-                    {mod.cover ? <img src={mod.cover.src} alt="" width={1280} height={720} loading="lazy" decoding="async" /> : <PxBook size={20} />}
+                    {mod.cover ? <img src={mediaThumb(mod.cover.src)} alt="" width={640} height={360} loading="lazy" decoding="async" /> : <PxBook size={20} />}
                   </div>
                   <div className="mc-row-copy">
                     <div className="mc-row-name">{mod.name}</div>

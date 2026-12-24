@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { IconPause, IconPlay } from "./Icons";
 
-const VIEWPORT_MARGIN_PX = 200;
+const VIEWPORT_MARGIN_PX = 0;
 
 function isNearViewport(el: HTMLElement): boolean {
   if (typeof window === "undefined") return false;
@@ -47,6 +47,7 @@ export function LazyVideo({
   const lastNonceRef = useRef(playNonce);
   const prevSourcesRef = useRef({ src, mp4Src });
   const [inView, setInView] = useState(eager);
+  const [hasEntered, setHasEntered] = useState(eager);
   const [playing, setPlaying] = useState(false);
 
   activeRef.current = active;
@@ -123,9 +124,10 @@ export function LazyVideo({
         if (!entry) return;
         inViewRef.current = entry.isIntersecting;
         setInView(entry.isIntersecting);
+        if (entry.isIntersecting) setHasEntered(true);
         syncPlayback();
       },
-      { rootMargin: `${VIEWPORT_MARGIN_PX}px 0px`, threshold: 0.15 }
+      { rootMargin: `${VIEWPORT_MARGIN_PX}px 0px`, threshold: 0.25 }
     );
     observer.observe(el);
     return () => observer.disconnect();
@@ -133,9 +135,10 @@ export function LazyVideo({
 
   useEffect(() => {
     const el = wrapRef.current;
-    if ((active || eager) && el && isNearViewport(el)) {
+    if (eager && el && isNearViewport(el)) {
       inViewRef.current = true;
       setInView(true);
+      setHasEntered(true);
     }
     syncPlayback();
   }, [active, eager, syncPlayback]);
@@ -179,6 +182,14 @@ export function LazyVideo({
     }
   };
 
+  useEffect(() => {
+    if (!hasEntered || eager) return;
+    const v = videoRef.current;
+    if (!v) return;
+    v.load();
+    syncPlayback();
+  }, [hasEntered, eager, syncPlayback]);
+
   const shouldPreload = eager || (active && inView);
 
   return (
@@ -198,8 +209,8 @@ export function LazyVideo({
         onCanPlay={syncPlayback}
         aria-label={ariaLabel}
       >
-        <source src={src} type="video/webm" />
-        {mp4Src && <source src={mp4Src} type="video/mp4" />}
+        {(eager || hasEntered) && <source src={src} type="video/webm" />}
+        {(eager || hasEntered) && mp4Src && <source src={mp4Src} type="video/mp4" />}
       </video>
       {showControls && (
         <button

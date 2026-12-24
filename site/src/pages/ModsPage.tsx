@@ -3,6 +3,8 @@ import {
   CATALOG_MC_VERSION,
   CATALOG_MODS,
   CATALOG_PACKS,
+  mediaSrcSet,
+  mediaThumb,
   MOD_BY_ID,
   type CatalogMod,
   type ModCategory,
@@ -36,10 +38,12 @@ export function ModCard({
       <div className="mod-card-slot">
         {mod.cover ? (
           <img
-            src={mod.cover.src}
+            src={mediaThumb(mod.cover.src)}
+            srcSet={mediaSrcSet(mod.cover.src)}
+            sizes="(min-width: 1001px) 260px, (min-width: 501px) 46vw, 92vw"
             alt={mod.cover.alt}
-            width={1280}
-            height={720}
+            width={640}
+            height={360}
             loading={eager ? "eager" : "lazy"}
             fetchPriority={priority ? "high" : undefined}
             decoding={eager ? "sync" : "async"}
@@ -278,7 +282,7 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
                         onClick={() => setMediaIdx(i)}
                         aria-label={`View ${i + 1}: ${item.alt}`}
                       >
-                        <img src={item.src} alt="" width={1280} height={720} loading="lazy" decoding="async" />
+                        <img src={mediaThumb(item.src)} alt="" width={640} height={360} loading="lazy" decoding="async" />
                         {(item.videoWebm || item.videoMp4) && (
                           <span className="detail-thumb-play" aria-hidden="true">
                             <PxPlay size={12} />
@@ -342,7 +346,7 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
                         {inPacks.map((pack) => (
                           <Link key={pack.id} href={`/packs/${pack.id}/`} className="mc-row">
                             <div className="mc-row-thumb">
-                              <img src={pack.banner.src} alt="" width={1280} height={720} loading="lazy" decoding="async" />
+                              <img src={mediaThumb(pack.banner.src)} alt="" width={640} height={360} loading="lazy" decoding="async" />
                             </div>
                             <div className="mc-row-copy">
                               <div className="mc-row-name">{pack.name}</div>

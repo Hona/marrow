@@ -6,6 +6,7 @@ import {
   CATALOG_SHADERS,
   clampLookParams,
   DEFAULT_LOOK_PARAMS,
+  mediaThumb,
   MOD_BY_ID,
   PACK_BANNERS,
   PACK_BY_ID,
@@ -508,8 +509,10 @@ function BuildPackForm({ params }: { params: URLSearchParams }) {
                 aria-label={`Banner ${i + 1}`}
               >
                 <img
-                  src={b.src}
+                  src={mediaThumb(b.src)}
                   alt=""
+                  width={640}
+                  height={360}
                   style={{
                     objectPosition: b.focus ?? "50% 50%",
                     ["--card-zoom" as string]: String(b.zoom ?? 1),
@@ -537,7 +540,7 @@ function BuildPackForm({ params }: { params: URLSearchParams }) {
                     {checked && <PxCheck size={10} />}
                   </span>
                   <div className="mc-row-thumb">
-                    {mod.cover ? <img src={mod.cover.src} alt="" loading="lazy" /> : <PxBook size={20} />}
+                    {mod.cover ? <img src={mediaThumb(mod.cover.src)} alt="" width={640} height={360} loading="lazy" decoding="async" /> : <PxBook size={20} />}
                   </div>
                   <div className="mc-row-copy">
                     <div className="mc-row-name">{mod.name}</div>

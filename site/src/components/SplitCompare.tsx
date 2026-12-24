@@ -15,6 +15,8 @@ const TOUCH_DRAG_THRESHOLD_PX = 8;
 export interface SplitMedia {
   kind?: "image" | "video";
   src: string;
+  srcSet?: string;
+  sizes?: string;
   poster?: string;
   alt: string;
   active?: boolean;
@@ -103,6 +105,8 @@ function renderMediaPane(
     <img
       className={cls}
       src={pane.src}
+      srcSet={pane.srcSet}
+      sizes={pane.sizes}
       alt={pane.alt}
       width={width}
       height={height}

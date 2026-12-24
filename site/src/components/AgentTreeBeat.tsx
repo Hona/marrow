@@ -159,19 +159,15 @@ export function AgentTreeBeat() {
 
                 {AGENT_UI_TREE_NODES.map((node) => {
                   const isActive = node.id === activeNode.id;
-                  const isSelected = node.id === selectedId;
                   return (
-                    <button
+                    <div
                       key={node.id}
-                      type="button"
+                      aria-hidden="true"
                       className={`agent-stage-box ${isActive ? "is-active" : ""}`}
                       data-active={isActive}
                       data-role={node.role}
-                      aria-label={`${node.id} (${node.role}): ${node.label}`}
-                      aria-pressed={isSelected}
                       onMouseEnter={() => setHoveredId(node.id)}
                       onMouseLeave={() => setHoveredId((prev) => (prev === node.id ? null : prev))}
-                      onFocus={() => setSelectedId(node.id)}
                       onClick={() => setSelectedId(node.id)}
                       style={{
                         position: "absolute",
@@ -182,7 +178,7 @@ export function AgentTreeBeat() {
                         zIndex: boxZIndex(node, isActive),
                         padding: 0,
                         border: 0,
-                        borderRadius: 1,
+                        borderRadius: 0,
                         cursor: "pointer",
                         background: isActive ? "var(--ink-soft)" : "transparent",
                         boxShadow: isActive
@@ -199,7 +195,7 @@ export function AgentTreeBeat() {
                             top: node.pct.top < 8 ? "calc(100% + 4px)" : "auto",
                             bottom: node.pct.top < 8 ? "auto" : "calc(100% + 4px)",
                             padding: "2px 6px",
-                            borderRadius: 2,
+                            borderRadius: 0,
                             background: "var(--ink)",
                             color: "var(--ink-fg)",
                             fontSize: 10,
@@ -211,7 +207,7 @@ export function AgentTreeBeat() {
                           {node.id}
                         </span>
                       )}
-                    </button>
+                    </div>
                   );
                 })}
               </div>

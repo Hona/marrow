@@ -5,6 +5,8 @@ import {
   CATALOG_SHADERS,
   clampLookParams,
   lookApproxCssFilter,
+  mediaSrcSet,
+  mediaThumb,
   SHADER_BY_ID,
   VANILLA_SHADER_BEFORE,
   type CatalogShader,
@@ -126,10 +128,22 @@ function ShadersCatalog() {
             <article key={s.id} className="shader-card">
               <div className="shader-card-stage">
                 <SplitCompare
-                  left={{ src: s.beforeSrc, alt: "Vanilla Minecraft sunset", eager: i < 2 }}
+                  left={{
+                    src: mediaThumb(s.beforeSrc),
+                    srcSet: mediaSrcSet(s.beforeSrc),
+                    sizes: "(min-width: 721px) 520px, 92vw",
+                    alt: "Vanilla Minecraft sunset",
+                    eager: i < 2,
+                  }}
                   right={
                     s.afterSrc
-                      ? { src: s.afterSrc, alt: `${s.name} Bloodstream Look`, eager: i < 2 }
+                      ? {
+                          src: mediaThumb(s.afterSrc),
+                          srcSet: mediaSrcSet(s.afterSrc),
+                          sizes: "(min-width: 721px) 520px, 92vw",
+                          alt: `${s.name} Bloodstream Look`,
+                          eager: i < 2,
+                        }
                       : <LookApproxPane src={s.beforeSrc} params={s.params} alt={`${s.name} preview`} />
                   }
                   leftLabel="Vanilla"
@@ -299,7 +313,7 @@ function ShaderDetail({ shader, isShared = false }: { shader: CatalogShader; isS
                   {usedByPacks.map((pack) => (
                     <Link key={pack.id} href={`/packs/${pack.id}/`} className="mc-row">
                       <div className="mc-row-thumb">
-                        <img src={pack.banner.src} alt="" width={1280} height={720} loading="lazy" decoding="async" />
+                        <img src={mediaThumb(pack.banner.src)} alt="" width={640} height={360} loading="lazy" decoding="async" />
                       </div>
                       <div className="mc-row-copy">
                         <div className="mc-row-name">{pack.name}</div>
