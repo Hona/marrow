@@ -3490,7 +3490,22 @@ priv fn vk_rewrite_directive_line(
     } else {
         ne
     }
-    out.push_bytes(raw[start..body_s])
+    out.push_bytes(raw[start..ne])
+    let pp: u64 = ne
+    while pp < body_s {
+        if is_ident_start(raw[pp]) {
+            let pie: u64 = scan_ident_end(raw, pp, body_s)
+            if std.bytes.eq(raw[pp..pie], "sampler") {
+                out.push_str("marrow_sampler")
+            } else {
+                out.push_bytes(raw[pp..pie])
+            }
+            pp = pie
+        } else {
+            out.push_byte(raw[pp])
+            pp += 1u64
+        }
+    }
     let empty: Vec<str> = Vec.new<str>()
     let p: u64 = body_s
     let prev_dot: bool = false
@@ -3507,6 +3522,8 @@ priv fn vk_rewrite_directive_line(
                 out.push_str("texelFetch")
             } else if !prev_dot && std.bytes.eq(id, "sampler2DShadow") {
                 out.push_str("sampler2D")
+            } else if !prev_dot && std.bytes.eq(id, "sampler") {
+                out.push_str("marrow_sampler")
             } else if !prev_dot && stage is .Fragment && std.bytes.eq(id, "gl_FragColor") {
                 out.push_str("marrow_frag0")
             } else if !prev_dot && stage is .Fragment && std.bytes.eq(id, "gl_FragData") {
@@ -3679,6 +3696,8 @@ priv fn vk_rewrite_body(
                 out.push_str("texelFetch")
             } else if !prev_dot && std.bytes.eq(id, "sampler2DShadow") {
                 out.push_str("sampler2D")
+            } else if !prev_dot && std.bytes.eq(id, "sampler") {
+                out.push_str("marrow_sampler")
             } else if !prev_dot && stage is .Fragment && std.bytes.eq(id, "gl_FragColor") {
                 out.push_str("marrow_frag0")
             } else if !prev_dot && stage is .Fragment && std.bytes.eq(id, "gl_FragData") {

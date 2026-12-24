@@ -8848,7 +8848,11 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             rt_sync_bszp_zip_fs(mut core, bh)
             let z_routes: RingRoutes = ring_routes_from_frame(core.frame.bytes)
             let zs: bool = rt_emit_bszn_pending(z_routes, mut core)
-            let bs: bool = rt_emit_bsv2_state(z_routes, mut core)
+            let bs: bool = if core.shader_host.state_seq != core.bsv2_last_sent_seq {
+                rt_emit_bsv2_state(z_routes, mut core)
+            } else {
+                false
+            }
             if (zs || bs || (z_was_armed && !core.bszp_host_has_pack && !core.bszp_pending_send)) && frame_addr != 0u64 {
                 rt_refresh_active_hooks_mask(mut core, frame_addr)
             }

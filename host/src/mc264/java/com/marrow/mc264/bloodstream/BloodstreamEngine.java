@@ -568,10 +568,18 @@ public final class BloodstreamEngine implements AutoCloseable {
         if (frameState.wantsZipPack()) {
             // Fail closed to vanilla while peeking, loading, mismatched, or after an error;
             // never fall through to a native Bloodstream v2 preset.
-            if (!frameState.shouldRenderZip() || device == null || !zipReady || zipRenderFailed
+            if (!frameState.shouldRenderZip() || unsupportedDepthFormat || device == null || !zipReady || zipRenderFailed
                 || !zipRunner.isLoaded()
                 || (loadedZipPackNum != 0 && frameState.activePack() >= BloodstreamStatePacket.ZIP_PACK_ID_BASE
                     && loadedZipPackNum != frameState.activePack())) {
+                hasCapturedProj = false;
+                return false;
+            }
+            GpuTextureView zipDepthView = mainTarget != null ? mainTarget.getDepthTextureView() : null;
+            if (zipDepthView != null && zipDepthView.texture().getFormat() != GpuFormat.D32_FLOAT) {
+                unsupportedDepthFormat = true;
+                zipWanted = false;
+                zipReady = false;
                 hasCapturedProj = false;
                 return false;
             }

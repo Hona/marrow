@@ -232,6 +232,8 @@ public final class BloodstreamZipUniforms {
     private static final int U_AMBIENT_LIGHT = 138;
     private static final int U_SHADOW_FADE_BUILTIN = 139;
     private static final int U_FOG_COLOR_ALPHA = 140;
+    private static final int U_LIGHTNING_BOLT_POS = 141;
+    private static final int U_CURRENT_PLAYER_HEALTH = 142;
 
     // Matrix IDs for expression `mat.col.row` access.
     private static final int M_GBUF_PROJ = 0;
@@ -482,6 +484,7 @@ public final class BloodstreamZipUniforms {
     private boolean isSwimming;
     private float health = 20.0f;
     private float maxHealth = 20.0f;
+    private float currentPlayerHealth = 1.0f;
     private float hunger = 20.0f;
     private float air = 300.0f;
     private float maxAir = 300.0f;
@@ -876,6 +879,8 @@ public final class BloodstreamZipUniforms {
             this.isGlowing = false;
             this.health = player.getHealth();
             this.maxHealth = Math.max(1.0f, player.getMaxHealth());
+            this.currentPlayerHealth = (mc.gameMode != null && mc.gameMode.canHurtPlayer())
+                ? clamp01(this.health / this.maxHealth) : -1.0f;
             this.hunger = player.getFoodData() != null ? player.getFoodData().getFoodLevel() : 20.0f;
             this.air = player.getAirSupply();
             this.maxAir = Math.max(1, player.getMaxAirSupply());
@@ -889,6 +894,7 @@ public final class BloodstreamZipUniforms {
             this.velX = 0.0f; this.velY = 0.0f; this.velZ = 0.0f;
             this.heldBlockLightValue = 0;
             this.heldBlockLightValue2 = 0;
+            this.currentPlayerHealth = -1.0f;
         }
 
         // Biome IDs matching packages/core/glsl/expr.blood.
@@ -1232,6 +1238,8 @@ public final class BloodstreamZipUniforms {
                 case U_IS_SWIMMING -> putBool(dst, off, tag, isSwimming);
                 case U_HEALTH -> putScalar(dst, off, tag, health);
                 case U_MAX_HEALTH -> putScalar(dst, off, tag, maxHealth);
+                case U_CURRENT_PLAYER_HEALTH -> putScalar(dst, off, tag, currentPlayerHealth);
+                case U_LIGHTNING_BOLT_POS -> putVec4(dst, off, 0.0f, 0.0f, 0.0f, 0.0f);
                 case U_HUNGER -> putScalar(dst, off, tag, hunger);
                 case U_AIR -> putScalar(dst, off, tag, air);
                 case U_MAX_AIR -> putScalar(dst, off, tag, maxAir);
@@ -1443,6 +1451,7 @@ public final class BloodstreamZipUniforms {
     private static final int OP_BETWEEN = 25;
     private static final int OP_RANDOM = 26;
     private static final int OP_FUNC = 27;
+    private static final int OP_EQUALS = 28;
 
     // Function sub-opcodes for OP_FUNC.
     private static final int FN_CLAMP = 0, FN_MIN = 1, FN_MAX = 2, FN_MIX = 3,
@@ -1679,6 +1688,16 @@ public final class BloodstreamZipUniforms {
                 evalStack[o] = (x >= lo && x <= hi) ? 1.0f : 0.0f;
                 return 1;
             }
+            case OP_EQUALS -> {
+                evalNode(n.args[0], sp, dt);
+                evalNode(n.args[1], sp + 1, dt);
+                evalNode(n.args[2], sp + 2, dt);
+                float a = evalStack[o];
+                float b = evalStack[(sp + 1) << 2];
+                float eps = evalStack[(sp + 2) << 2];
+                evalStack[o] = Math.abs(a - b) <= eps ? 1.0f : 0.0f;
+                return 1;
+            }
             case OP_RANDOM -> {
                 int s;
                 if (n.args.length >= 1) {
@@ -1884,6 +1903,7 @@ public final class BloodstreamZipUniforms {
             case U_EYE_BRIGHTNESS -> { evalStack[o] = eyeBrightBlock; evalStack[o + 1] = eyeBrightSky; return 2; }
             case U_EYE_BRIGHTNESS_SMOOTH -> { evalStack[o] = eyeBrightSmoothBlock; evalStack[o + 1] = eyeBrightSmoothSky; return 2; }
             case U_ATLAS_SIZE -> { evalStack[o] = atlasW; evalStack[o + 1] = atlasH; return 2; }
+            case U_LIGHTNING_BOLT_POS -> { evalStack[o] = 0.0f; evalStack[o + 1] = 0.0f; evalStack[o + 2] = 0.0f; evalStack[o + 3] = 0.0f; return 4; }
             default -> {
                 evalStack[o] = switch (sid) {
                     case U_WORLD_TIME -> worldTime;
@@ -1952,6 +1972,7 @@ public final class BloodstreamZipUniforms {
                     case U_IS_SWIMMING -> isSwimming ? 1.0f : 0.0f;
                     case U_HEALTH -> health;
                     case U_MAX_HEALTH -> maxHealth;
+                    case U_CURRENT_PLAYER_HEALTH -> currentPlayerHealth;
                     case U_HUNGER -> hunger;
                     case U_AIR -> air;
                     case U_MAX_AIR -> maxAir;
@@ -2283,6 +2304,7 @@ public final class BloodstreamZipUniforms {
                 }
                 case "in" -> { if (n < 2) throw arity(name, n); yield new ExprNode(OP_IN, 0, 0, 0, as); }
                 case "between" -> { if (n != 3) throw arity(name, n); yield new ExprNode(OP_BETWEEN, 0, 0, 0, as); }
+                case "equals" -> { if (n != 3) throw arity(name, n); yield new ExprNode(OP_EQUALS, 0, 0, 0, as); }
                 case "random" -> { if (n > 1) throw arity(name, n); yield new ExprNode(OP_RANDOM, 0, 0, 0, as); }
                 case "clamp" -> fn(FN_CLAMP, name, as, 3, 3);
                 case "min" -> fn(FN_MIN, name, as, 2, 64);
@@ -2720,6 +2742,9 @@ public final class BloodstreamZipUniforms {
         m.put("is_swimming", U_IS_SWIMMING);
         m.put("health", U_HEALTH);
         m.put("max_health", U_MAX_HEALTH);
+        m.put("currentPlayerHealth", U_CURRENT_PLAYER_HEALTH);
+        m.put("maxPlayerHealth", U_MAX_HEALTH);
+        m.put("lightningBoltPosition", U_LIGHTNING_BOLT_POS);
         m.put("hunger", U_HUNGER);
         m.put("air", U_AIR);
         m.put("max_air", U_MAX_AIR);

@@ -1163,7 +1163,7 @@ priv fn bszp_hash_key_half(
     profile: str,
 ) -> u64 {
     let h: std.hash.Xxh64 = std.hash.Xxh64.new(seed)
-    let tag: [u8] = "marrow-bszp-cache-v1|iris=1|skip=1|draw=push|cq=1"
+    let tag: [u8] = "marrow-bszp-cache-v2|iris=1|skip=core|draw=push|cq=1"
     h.update(tag)
     let nums: [u8; 32] = [0u8; 32]
     wire.put_u32_le(mut nums, 0u64, glsl.BSZP_VERSION)
@@ -1198,6 +1198,13 @@ pub fn bszp_cache_key(
     push_hex_u64_be(mut out, h0)
     push_hex_u64_be(mut out, h1)
     std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn bszp_is_core_pass(name: str) -> bool {
+    name == "gbuffers_terrain"
+        || name == "final"
+        || name.starts_with("deferred")
+        || name.starts_with("composite")
 }
 
 priv fn bszp_format_build_err(err: glsl.BszpBuildError, zip_path: str) -> str {
@@ -1280,6 +1287,15 @@ pub fn sh_build_or_load_bszp_cached(
     ) {
         .Ok(r) => move r,
         .Err(e) => return .Err(bszp_format_build_err(e, zpath)),
+    }
+    let si: u64 = 0u64
+    while si < built.skipped_passes.len() {
+        let sp_name: str = built.skipped_passes[si].0
+        if bszp_is_core_pass(sp_name) {
+            let sp_msg: str = built.skipped_passes[si].1.message
+            return .Err("core pass '${sp_name}' failed to lower: ${sp_msg}")
+        }
+        si += 1u64
     }
     let pass_count: u32 = built.bundle.passes.len().to_u32()
     if pass_count == 0u32 {

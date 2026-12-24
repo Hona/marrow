@@ -403,10 +403,12 @@ public final class BloodstreamZipTargets implements AutoCloseable {
     }
 
     /** Clears per-frame depth, shadow, and {@code Clear}-enabled {@code colortex} buffers. */
-    void clearForFrame(CommandEncoder encoder) {
+    void clearForFrame(CommandEncoder encoder, boolean clearDepth2, boolean clearShadow1) {
         encoder.clearDepthTexture(depthTex0, 1.0);
         encoder.clearDepthTexture(depthTex1, 1.0);
-        encoder.clearDepthTexture(depthTex2, 1.0);
+        if (clearDepth2) {
+            encoder.clearDepthTexture(depthTex2, 1.0);
+        }
         for (int c = 0; c < COLORTEX_COUNT; c++) {
             if (!colortexClear[c] || ctTex[c][0] == null) {
                 continue;
@@ -417,7 +419,9 @@ public final class BloodstreamZipTargets implements AutoCloseable {
         }
         if (shadowTex0 != null) {
             encoder.clearDepthTexture(shadowTex0, 1.0);
-            encoder.clearDepthTexture(shadowTex1, 1.0);
+            if (clearShadow1) {
+                encoder.clearDepthTexture(shadowTex1, 1.0);
+            }
             for (int i = 0; i < SHADOWCOLOR_COUNT; i++) {
                 if (scTex[i][scReadIdx[i]] != null) {
                     encoder.clearColorTexture(scTex[i][scReadIdx[i]], CLEAR_SHADOW_COLOR);

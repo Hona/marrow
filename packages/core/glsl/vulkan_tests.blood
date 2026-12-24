@@ -616,3 +616,14 @@ test "metadata: program.*.enabled, shadowcolor*Format, shadowHardwareFiltering0/
         .Err(_) => assert false,
     }
 }
+
+test "vulkan450 renames bare reserved sampler identifier without touching sampler types" {
+    let vs: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let fs: str = "#version 330 core\nuniform sampler2D gtexture;\n#define TAP(sampler, uv) texture(sampler, uv)\nvec4 tap(sampler2D sampler, vec2 uv) {\n    return texture(sampler, uv) + textureGrad(sampler, uv, vec2(0.0), vec2(0.0));\n}\nvoid main() { gl_FragColor = tap(gtexture, vec2(0.5)) + TAP(gtexture, vec2(0.25)); }\n"
+    let p: VkLoweredProgram = vkt_lower_ok(vs, fs, VkLowerOpts.defaults())
+    assert p.fragment_src.contains("uniform sampler2D gtexture;")
+    assert p.fragment_src.contains("vec4 tap(sampler2D marrow_sampler, vec2 uv)")
+    assert p.fragment_src.contains("texture(marrow_sampler, uv)")
+    assert p.fragment_src.contains("textureGrad(marrow_sampler, uv")
+    assert p.fragment_src.contains("#define TAP(marrow_sampler, uv) texture(marrow_sampler, uv)")
+}

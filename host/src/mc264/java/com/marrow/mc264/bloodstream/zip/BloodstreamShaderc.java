@@ -24,6 +24,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -292,6 +294,138 @@ public final class BloodstreamShaderc {
             throw new ShaderCompileException("Failed to compile " + label + ": " + job.error);
         }
         return job.spv;
+    }
+
+    private static final Pattern VS_IN_DECL_PATTERN = Pattern.compile(
+        "^[ \\t]*layout[ \\t]*\\([ \\t]*location[ \\t]*=[ \\t]*(\\d+)[ \\t]*\\)[ \\t]+in[ \\t]+"
+            + "(?:(?:lowp|mediump|highp)[ \\t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)[ \\t]*;",
+        Pattern.MULTILINE);
+
+    /**
+     * Rewrites vertex-shader {@code layout(location = N) in <type> <name>;} declarations whose
+     * location bit is set in {@code missingLocMask} into {@code const <type> <name> = <default>;}.
+     * Avoids consuming a spare vertex buffer slot for missing attributes on Vulkan and Metal 3.
+     */
+    public static String rewriteMissingVertexInputs(String vsGlsl, long missingLocMask) {
+        Objects.requireNonNull(vsGlsl, "vsGlsl");
+        if (missingLocMask == 0L) {
+            return vsGlsl;
+        }
+        Matcher m = VS_IN_DECL_PATTERN.matcher(vsGlsl);
+        StringBuilder sb = null;
+        while (m.find()) {
+            int loc;
+            try {
+                loc = Integer.parseInt(m.group(1));
+            } catch (NumberFormatException ex) {
+                continue;
+            }
+            if (loc < 0 || loc >= 64 || (missingLocMask & (1L << loc)) == 0L) {
+                continue;
+            }
+            String type = m.group(2);
+            String name = m.group(3);
+            String expr = defaultVertexInputExpr(type, name);
+            if (expr == null) {
+                continue;
+            }
+            if (sb == null) {
+                sb = new StringBuilder(vsGlsl.length() + 64);
+            }
+            m.appendReplacement(sb, Matcher.quoteReplacement("const " + type + " " + name + " = " + expr + ";"));
+        }
+        if (sb == null) {
+            return vsGlsl;
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    /** Returns a type-matched GLSL 450 constant initializer for a missing vertex attribute, or {@code null}. */
+    public static String defaultVertexInputExpr(String glslType, String name) {
+        String n = name != null ? name : "";
+        return switch (n) {
+            case "aColor", "vaColor", "Color", "marrow_Color" -> switch (glslType) {
+                case "float" -> "1.0";
+                case "vec2" -> "vec2(1.0)";
+                case "vec3" -> "vec3(1.0)";
+                case "vec4" -> "vec4(1.0)";
+                default -> zeroVertexInputExpr(glslType);
+            };
+            case "aNormal", "vaNormal", "Normal", "marrow_Normal" -> switch (glslType) {
+                case "vec3" -> "vec3(0.0, 1.0, 0.0)";
+                case "vec4" -> "vec4(0.0, 1.0, 0.0, 0.0)";
+                default -> zeroVertexInputExpr(glslType);
+            };
+            case "mc_Entity" -> switch (glslType) {
+                case "float" -> "-1.0";
+                case "vec2" -> "vec2(-1.0, 0.0)";
+                case "vec3" -> "vec3(-1.0, 0.0, 0.0)";
+                case "vec4" -> "vec4(-1.0, 0.0, 0.0, 0.0)";
+                case "int" -> "-1";
+                case "ivec2" -> "ivec2(-1, 0)";
+                case "ivec3" -> "ivec3(-1, 0, 0)";
+                case "ivec4" -> "ivec4(-1, 0, 0, 0)";
+                default -> zeroVertexInputExpr(glslType);
+            };
+            case "blockEntityId", "entityId", "currentRenderedItemId" -> switch (glslType) {
+                case "int" -> "-1";
+                case "float" -> "-1.0";
+                default -> zeroVertexInputExpr(glslType);
+            };
+            case "at_tangent" -> switch (glslType) {
+                case "vec3" -> "vec3(1.0, 0.0, 0.0)";
+                case "vec4" -> "vec4(1.0, 0.0, 0.0, 1.0)";
+                default -> zeroVertexInputExpr(glslType);
+            };
+            case "aLightmap", "vaUV2", "UV2", "marrow_MultiTexCoord1" -> switch (glslType) {
+                case "ivec2" -> "ivec2(0, 240)";
+                case "ivec3" -> "ivec3(0, 240, 0)";
+                case "ivec4" -> "ivec4(0, 240, 0, 1)";
+                case "uvec2" -> "uvec2(0u, 240u)";
+                case "uvec3" -> "uvec3(0u, 240u, 0u)";
+                case "uvec4" -> "uvec4(0u, 240u, 0u, 1u)";
+                case "vec2" -> "vec2(0.0, 240.0)";
+                case "vec3" -> "vec3(0.0, 240.0, 0.0)";
+                case "vec4" -> "vec4(0.0, 240.0, 0.0, 1.0)";
+                default -> zeroVertexInputExpr(glslType);
+            };
+            case "aPosition", "vaPosition", "Position", "marrow_Vertex" ->
+                "vec4".equals(glslType) ? "vec4(0.0, 0.0, 0.0, 1.0)" : zeroVertexInputExpr(glslType);
+            default -> zeroVertexInputExpr(glslType);
+        };
+    }
+
+    private static String zeroVertexInputExpr(String glslType) {
+        return switch (glslType) {
+            case "float" -> "0.0";
+            case "vec2" -> "vec2(0.0)";
+            case "vec3" -> "vec3(0.0)";
+            case "vec4" -> "vec4(0.0)";
+            case "int" -> "0";
+            case "ivec2" -> "ivec2(0)";
+            case "ivec3" -> "ivec3(0)";
+            case "ivec4" -> "ivec4(0)";
+            case "uint" -> "0u";
+            case "uvec2" -> "uvec2(0u)";
+            case "uvec3" -> "uvec3(0u)";
+            case "uvec4" -> "uvec4(0u)";
+            case "mat2" -> "mat2(1.0)";
+            case "mat3" -> "mat3(1.0)";
+            case "mat4" -> "mat4(1.0)";
+            default -> null;
+        };
+    }
+
+    /**
+     * Rewrites missing vertex input locations to {@code const} defaults and compiles the vertex
+     * stage with SHA-256 disk caching (the rewritten source deterministically keys the mask).
+     */
+    public static byte[] compileVertexWithMissingInputs(
+        String label, String vsGlsl, long missingLocMask, Path cacheDir, TargetEnv env
+    ) throws ShaderCompileException {
+        String rewritten = rewriteMissingVertexInputs(vsGlsl, missingLocMask);
+        return compileSingle(label, ShaderType.VERTEX, rewritten, cacheDir, env, false);
     }
 
     /** Validates raw SPIR-V bytes (header + {@link SPV#spvValidateBinary}) with full diagnostic text. */

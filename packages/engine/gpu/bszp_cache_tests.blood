@@ -148,3 +148,38 @@ test "sh_build_or_load_bszp_cached builds, hits cache, heals corrupt cache, and 
         assert st.active_zip_pack == .Some(0u32)
     }
 }
+
+test "sh_build_or_load_bszp_cached fails closed when a core pass is skipped during lowering" {
+    provide { std.sys.MemFs() } {
+        let zw: zip.ZipWriter = zip.ZipWriter.new()
+        let vs: str = "#version 120\nvarying vec2 uv;\nvoid main() { uv = gl_MultiTexCoord0.xy; gl_Position = ftransform(); }\n"
+        let bad_fs: str = "#version 120\nuniform sampler3D vol;\nvarying vec2 uv;\nvoid main() { gl_FragData[0] = texture3D(vol, vec3(uv, 0.5)); }\n"
+        let ok_fs: str = "#version 120\nuniform sampler2D colortex0;\nvarying vec2 uv;\nvoid main() { gl_FragData[0] = texture2D(colortex0, uv); }\n"
+        let ok: bool = try {
+            zw.add_file("shaders/gbuffers_terrain.vsh", vs, false)?
+            zw.add_file("shaders/gbuffers_terrain.fsh", bad_fs, false)?
+            zw.add_file("shaders/final.vsh", vs, false)?
+            zw.add_file("shaders/final.fsh", ok_fs, false)?
+            true
+        } catch {
+            _ => false,
+        }
+        assert ok
+        let zbytes: Vec<u8> = zip.ZipWriter.finish(move zw)
+        let wrote: bool = try {
+            std.sys.Fs.make_dir_all("/game/shaderpacks")?
+            std.sys.Fs.write("/game/shaderpacks/badcore.zip", zbytes)?
+            true
+        } catch {
+            _ => false,
+        }
+        assert wrote
+        match sh_build_or_load_bszp_cached("/game", "badcore", "/game/shaderpacks/badcore.zip", 0i32, "") {
+            .Ok(_) => assert false,
+            .Err(msg) => {
+                assert msg.contains("gbuffers_terrain")
+                assert msg.contains("sampler3D")
+            },
+        }
+    }
+}
