@@ -369,3 +369,26 @@ test "issue_294_dev_watcher_scan_diff_symlinks_staging_and_events" {
         let _ = install_capture_take(err_cap)
     }
 }
+
+test "a saved test file does not count as a change to the mod in marrow dev" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("dev-fingerprint")
+        let root: str = pjoin(std.sys.temp_dir(), "marrow-dev-fingerprint-${pid}-${nonce}")
+        defer { fs_remove_tree_quiet(root) }
+        assert fs_mkdir_all(pjoin(root, "gui"))
+        assert fs_write_text(pjoin(root, "lib.blood"), "namespace ember\n")
+        let before: u64 = fingerprint_blood_sources(root, "", 0u64)
+
+        for rel in ["tests.blood", "gui/list_tests.blood", "gui/list_test.blood", "list_spec.blood"] {
+            assert fs_write_text(pjoin(root, rel), "namespace ember\n")
+        }
+        assert fingerprint_blood_sources(root, "", 0u64) == before
+
+        // Names that only look like tests are part of the build.
+        assert fs_write_text(pjoin(root, "contests.blood"), "namespace ember\n")
+        let added: u64 = fingerprint_blood_sources(root, "", 0u64)
+        assert added != before
+        assert fs_write_text(pjoin(root, "lib.blood"), "namespace ember\n// changed\n")
+        assert fingerprint_blood_sources(root, "", 0u64) != added
+    }
+}
