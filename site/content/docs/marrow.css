@@ -1,8 +1,960 @@
-@font-face{font-family:Geist;src:url(/fonts/geist.woff2) format("woff2");font-weight:100 900;font-display:swap}
-@font-face{font-family:"Geist Mono";src:url(/fonts/geist-mono.woff2) format("woff2");font-weight:100 900;font-display:swap}
-:root{--font:Geist,ui-sans-serif,system-ui,sans-serif;--mono:"Geist Mono",ui-monospace,Menlo,Consolas,monospace}
-/* The site's own colors, from src/styles/tokens.css and global.css. */
-:root:not([data-theme=light]){--bg:#0c0c0c;--card:#141416;--muted:#1c1c1e;--fg:#f2f2ef;--fg2:rgba(242,242,239,.66);--fg3:rgba(242,242,239,.46);--line:rgba(242,242,239,.12);
---accent:#dc1f3a;--k:#f07b8a;--s:#d8c89c;--n:#c7b5f5;--t:#9ec5ea;--add:#6bd586;--del:#f17471;--tip:#6bd586;--warn:#f2cf76;--bad:#f17471}
-/* Six links do not fit on one line. */
-.side-foot{flex-wrap:wrap;gap:4px 16px}
+/* ==========================================================================
+   Marrow Bloodline Docs Theme (follows site/docs/specs/DESIGN_BIBLE.md)
+   - Dark mode: neutral Minecraft deepslate matching marrowmc.com (#0c0c0c).
+   - Light mode: classic Minecraft warm light stone (flat crisp dark ink).
+   - Keeps all Bloodline effects intact: WASM TOC liquid drip (.toc canvas),
+     pixelated scroll-end depth-map burst (.gore canvas), sliding sidebar
+     anchor tick (.tree::after), scroll-driven reading bar (.toc-mini::after),
+     image zoom lightbox (.lens), and horizontal scroll fade on code/tables.
+   ========================================================================== */
+
+@font-face {
+  font-family: "Mojangles";
+  src: url("/fonts/minecraft.otf") format("opentype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: Geist;
+  src: url("/fonts/geist.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  src: url("/fonts/geist-mono.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root {
+  --font: Geist, ui-sans-serif, system-ui, sans-serif;
+  --mono: "Geist Mono", ui-monospace, Menlo, Consolas, monospace;
+  --mc-font: "Mojangles", var(--mono);
+  --mc-grain: repeating-conic-gradient(rgba(255, 255, 255, 0.014) 0% 25%, transparent 0% 50%) 0 0 / 4px 4px;
+}
+
+/* Dark theme: neutral deepslate (strictly achromatic + Marrow crimson) */
+:root:not([data-theme="light"]) {
+  --bg: #0c0c0c;
+  --card: #121212;
+  --muted: #1e1e1e;
+  --fg: #f2f2ef;
+  --fg2: #b5b5b0;
+  --fg3: #8a8a84;
+  --line: #282828;
+  --accent: #dc1f3a;
+  --k: #f07b8a;
+  --s: #d8c89c;
+  --n: #c7b5f5;
+  --t: #9ec5ea;
+  --add: #6bd586;
+  --del: #f17471;
+  --tip: #6bd586;
+  --warn: #f2cf76;
+  --bad: #f17471;
+
+  --mc-outline: #060606;
+  --mc-side: #141414;
+  --mc-bar: #181818;
+  --mc-bar-hi: #2b2b2b;
+  --mc-bar-lo: #0e0e0e;
+  --mc-panel: #222222;
+  --mc-panel-hi: #3e3e3e;
+  --mc-panel-lo: #121212;
+  --mc-well: #141414;
+  --mc-well-lo: #090909;
+  --mc-well-hi: #383838;
+  --mc-btn: #343434;
+  --mc-btn-hover: #444444;
+  --mc-btn-hi: #5c5c5c;
+  --mc-btn-lo: #1a1a1a;
+  --mc-input-bg: #101010;
+  --mc-input-border: #4a4a4a;
+  --mc-hover-border: #f2f2ef;
+  --mc-row-hover: #222222;
+  --mc-grid: rgba(255, 255, 255, 0.02);
+  --mc-shadow-lg: 3px 3px 0 #060606;
+  --mc-shadow: 2px 2px 0 #060606;
+  --mc-shadow-sm: 1px 1px 0 #060606;
+  --mc-code-head: #202020;
+  --mc-code-inline-bg: #1a1a1a;
+  --mc-code-inline-bd: #2e2e2e;
+  --mc-dialog-shadow: 6px 6px 0 rgba(0, 0, 0, 0.55);
+  --mc-backdrop: rgba(0, 0, 0, 0.74);
+}
+
+/* Light theme: classic Minecraft warm light stone (crisp flat dark ink, no drop shadow) */
+[data-theme="light"] {
+  --bg: #eceae4;
+  --card: #f6f5f1;
+  --muted: #dcd9d0;
+  --fg: #181818;
+  --fg2: #444440;
+  --fg3: #63635d;
+  --line: #b8b5ac;
+  --accent: #b81d34;
+  --k: #9b2033;
+  --s: #486424;
+  --n: #6c3fa0;
+  --t: #22537d;
+  --add: #246b3b;
+  --del: #a8242c;
+  --tip: #246b3b;
+  --warn: #8a5a08;
+  --bad: #a8242c;
+
+  --mc-outline: #1f1f1f;
+  --mc-side: #d4d2cb;
+  --mc-bar: #cfcdc6;
+  --mc-bar-hi: #f4f3ef;
+  --mc-bar-lo: #8e8c85;
+  --mc-panel: #dfddd6;
+  --mc-panel-hi: #ffffff;
+  --mc-panel-lo: #8f8d86;
+  --mc-well: #f6f5f1;
+  --mc-well-lo: #7a7872;
+  --mc-well-hi: #ffffff;
+  --mc-btn: #c6c6c6;
+  --mc-btn-hover: #d4d4d4;
+  --mc-btn-hi: #ffffff;
+  --mc-btn-lo: #6b6b6b;
+  --mc-input-bg: #faf9f6;
+  --mc-input-border: #6b6b6b;
+  --mc-hover-border: #181818;
+  --mc-row-hover: #c9c7bf;
+  --mc-grid: rgba(0, 0, 0, 0.03);
+  --mc-shadow-lg: none;
+  --mc-shadow: none;
+  --mc-shadow-sm: none;
+  --mc-code-head: #d6d4cd;
+  --mc-code-inline-bg: #dfddd6;
+  --mc-code-inline-bd: #b5b2a8;
+  --mc-dialog-shadow: 6px 6px 0 rgba(0, 0, 0, 0.22);
+  --mc-backdrop: rgba(0, 0, 0, 0.48);
+  --mc-grain: repeating-conic-gradient(rgba(0, 0, 0, 0.015) 0% 25%, transparent 0% 50%) 0 0 / 4px 4px;
+}
+
+/* ---------- Base canvas & pixel focus ---------- */
+
+body {
+  font-synthesis: none;
+  background-color: var(--bg);
+  background-image:
+    linear-gradient(to right, var(--mc-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--mc-grid) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+::selection {
+  background: #b81d34;
+  color: #f2f2ef;
+}
+
+:focus-visible {
+  outline: 2px solid var(--mc-hover-border);
+  outline-offset: 2px;
+  border-radius: 0;
+}
+
+.icon {
+  border-radius: 0;
+  border: 2px solid transparent;
+  color: var(--fg2);
+}
+
+.icon:hover {
+  color: var(--fg);
+  background: var(--mc-row-hover);
+  border-color: var(--mc-input-border);
+}
+
+.skip:focus {
+  border-radius: 0;
+  font-family: var(--mc-font);
+  font-size: 13px;
+  background: var(--mc-btn);
+  border: 2px solid var(--mc-outline);
+  box-shadow: inset 2px 2px 0 var(--mc-btn-hi), inset -2px -2px 0 var(--mc-btn-lo);
+}
+
+/* ---------- Brand, Sidebar & Mobile Bar ---------- */
+
+.brand {
+  font-family: var(--mc-font);
+  font-size: 16px;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  color: var(--fg);
+  text-shadow: var(--mc-shadow);
+  gap: 8px;
+}
+
+.side {
+  background: var(--mc-grain), var(--mc-side);
+  border-right: 2px solid var(--mc-outline);
+  box-shadow: inset -2px 0 0 var(--mc-bar-lo);
+}
+
+.side-head {
+  padding: 14px 12px 10px 18px;
+  border-bottom: 2px solid var(--mc-outline);
+  box-shadow: inset 0 -2px 0 var(--mc-bar-lo), inset 0 2px 0 var(--mc-bar-hi);
+  background: var(--mc-grain), var(--mc-bar);
+  min-height: 56px;
+}
+
+/* Minecraft EditBox search trigger */
+.search-box {
+  height: 34px;
+  margin: 12px 14px 8px;
+  padding: 0 10px;
+  border: 2px solid var(--mc-input-border);
+  border-radius: 0;
+  background: var(--mc-input-bg);
+  color: var(--fg3);
+  font-family: var(--mc-font);
+  font-size: 12px;
+}
+
+.search-box:hover {
+  border-color: var(--mc-hover-border);
+  color: var(--fg);
+}
+
+.search-box kbd,
+kbd {
+  font-family: var(--mc-font);
+  font-size: 10px;
+  color: var(--fg3);
+}
+
+.tree {
+  padding: 8px 14px 28px 18px;
+}
+
+.sec > summary {
+  font-family: var(--mc-font);
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  color: var(--fg);
+  text-shadow: var(--mc-shadow-sm);
+  padding: 8px 0 6px;
+}
+
+.sec > ul,
+.tree li ul {
+  border-left: 2px solid var(--line);
+}
+
+.tree a {
+  padding: 5px 8px;
+  border-radius: 0;
+  font-weight: 400;
+}
+
+.tree > ul > li > a {
+  margin-left: -8px;
+  padding-left: 8px;
+}
+
+.sec > ul a,
+.tree li ul a {
+  padding-left: 14px;
+}
+
+.tree a:hover {
+  background: var(--mc-row-hover);
+  color: var(--fg);
+}
+
+.tree a[aria-current] {
+  background: var(--mc-row-hover);
+  color: var(--fg);
+  font-weight: 400;
+}
+
+/* Keep Bloodline's sliding anchor-positioned indicator, just squared to 2px */
+.tree::after {
+  width: 2px;
+  left: calc(anchor(left, 0px) - 2px);
+  border-radius: 0;
+}
+
+@supports not (anchor-name: --here) {
+  .tree a[aria-current]::before {
+    width: 2px;
+    left: -2px;
+    border-radius: 0;
+  }
+}
+
+.side-foot {
+  flex-wrap: wrap;
+  gap: 6px 11px;
+  padding: 10px 12px 12px 18px;
+  border-top: 2px solid var(--mc-outline);
+  box-shadow: inset 0 2px 0 var(--mc-bar-hi);
+  background: var(--mc-grain), var(--mc-bar);
+  font-family: var(--mc-font);
+  font-size: 11px;
+  text-shadow: var(--mc-shadow-sm);
+}
+
+.side-foot a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* Floating buttons when sidebar is collapsed */
+.float {
+  gap: 4px;
+}
+
+.float .icon {
+  background: var(--mc-grain), var(--mc-btn);
+  border: 2px solid var(--mc-outline);
+  box-shadow: inset 2px 2px 0 var(--mc-btn-hi), inset -2px -2px 0 var(--mc-btn-lo);
+  color: var(--fg);
+}
+
+.float .icon:hover {
+  background: var(--mc-grain), var(--mc-btn-hover);
+  border-color: var(--mc-hover-border);
+}
+
+/* ---------- Typography (Mojangles Regular 400 headings, Geist prose) ---------- */
+
+.eyebrow {
+  font-family: var(--mc-font);
+  font-size: 12px;
+  color: var(--fg3);
+  text-shadow: var(--mc-shadow-sm);
+  margin-bottom: 8px;
+}
+
+h1 {
+  font-family: var(--mc-font);
+  font-size: 32px;
+  font-weight: 400;
+  line-height: 1.16;
+  letter-spacing: 0.01em;
+  color: var(--fg);
+  text-shadow: var(--mc-shadow-lg);
+}
+
+.prose h2,
+.prose h3,
+.prose h4 {
+  font-family: var(--mc-font);
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  color: var(--fg);
+}
+
+.prose h2 {
+  font-size: 22px;
+  line-height: 1.25;
+  text-shadow: var(--mc-shadow);
+  margin: 48px 0 14px;
+}
+
+.prose h3 {
+  font-size: 16px;
+  line-height: 1.3;
+  text-shadow: var(--mc-shadow-sm);
+  margin: 32px 0 10px;
+}
+
+.prose h4 {
+  font-size: 14px;
+  text-shadow: var(--mc-shadow-sm);
+}
+
+.actions {
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.actions .quiet {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 0;
+  font-family: var(--mc-font);
+  font-size: 12px;
+  line-height: 1;
+  color: var(--fg);
+  text-shadow: var(--mc-shadow-sm);
+  background: var(--mc-grain), var(--mc-btn);
+  border: 2px solid var(--mc-outline);
+  box-shadow: inset 2px 2px 0 var(--mc-btn-hi), inset -2px -2px 0 var(--mc-btn-lo);
+}
+
+.actions .quiet:hover {
+  background: var(--mc-grain), var(--mc-btn-hover);
+  border-color: var(--mc-hover-border);
+  color: var(--fg);
+}
+
+.actions .quiet:active {
+  box-shadow: inset 2px 2px 0 var(--mc-btn-lo), inset -2px -2px 0 var(--mc-btn-hi);
+  padding-top: 2px;
+}
+
+.prose hr {
+  border-top: 2px solid var(--line);
+}
+
+.prose blockquote {
+  border-left: 3px solid var(--mc-panel-hi);
+}
+
+.prose ul {
+  list-style-type: square;
+}
+
+:not(pre) > code {
+  border-radius: 0;
+  padding: 1px 5px;
+  background: var(--mc-code-inline-bg);
+  border: 1px solid var(--mc-code-inline-bd);
+}
+
+td > code,
+.files code {
+  border: 0;
+  background: none;
+  padding: 0;
+}
+
+/* ---------- Media & Lightbox (Depth Law: raised on canvas) ---------- */
+
+.prose img,
+.prose video {
+  border-radius: 0;
+  border: 2px solid;
+  border-color: var(--mc-panel-hi) var(--mc-panel-lo) var(--mc-panel-lo) var(--mc-panel-hi);
+  box-shadow: 0 0 0 2px var(--mc-outline);
+}
+
+.shot img,
+.shot video {
+  outline: none;
+}
+
+.lens::backdrop {
+  background: var(--mc-backdrop);
+}
+
+.lens img {
+  border-radius: 0;
+  border: 2px solid;
+  border-color: var(--mc-panel-hi) var(--mc-panel-lo) var(--mc-panel-lo) var(--mc-panel-hi);
+  box-shadow: 0 0 0 2px var(--mc-outline), var(--mc-dialog-shadow);
+}
+
+/* ---------- Code blocks, Tabs, Tables & File trees (raised on canvas) ---------- */
+
+.table,
+.code,
+.js .tabs,
+.compare:not(:has(> .shot)),
+.files,
+.pair {
+  border-radius: 0;
+  background: var(--card);
+  border: 2px solid;
+  border-color: var(--mc-panel-hi) var(--mc-panel-lo) var(--mc-panel-lo) var(--mc-panel-hi);
+  box-shadow: 0 0 0 2px var(--mc-outline);
+}
+
+.js .tabs > figure,
+.js .tabs > .code,
+.compare > .code,
+.pair .code {
+  border: 0;
+  box-shadow: none;
+  border-radius: 0;
+}
+
+.code figcaption {
+  background: var(--mc-grain), var(--mc-code-head);
+  border-bottom: 2px solid var(--mc-outline);
+  color: var(--fg2);
+  height: 36px;
+}
+
+.tablist {
+  gap: 4px;
+  padding: 4px 44px 4px 6px;
+  align-items: center;
+  background: var(--mc-grain), var(--mc-code-head);
+  border-bottom: 2px solid var(--mc-outline);
+  min-height: 38px;
+}
+
+.tablist button {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 0;
+  font-family: var(--mc-font);
+  font-size: 12px;
+  line-height: 1;
+  color: var(--fg2);
+  text-shadow: var(--mc-shadow-sm);
+  border: 2px solid transparent;
+}
+
+.tablist button:hover {
+  color: var(--fg);
+  background: var(--mc-row-hover);
+  border-color: var(--mc-hover-border);
+}
+
+.tablist button[aria-selected="true"] {
+  color: var(--fg);
+  background: var(--mc-grain), var(--mc-btn);
+  border-color: var(--mc-outline);
+  box-shadow: inset 2px 2px 0 var(--mc-btn-hi), inset -2px -2px 0 var(--mc-btn-lo);
+}
+
+.tablist button[aria-selected="true"]:hover {
+  border-color: var(--mc-hover-border);
+}
+
+@media (min-width: 768px) {
+  .js .tabs figcaption:not(.bare) {
+    background: none;
+    border: 0;
+    line-height: 38px;
+    height: 38px;
+  }
+}
+
+.copy {
+  border-radius: 0;
+  background: transparent;
+  border: 2px solid transparent;
+  color: var(--fg2);
+  width: 28px;
+  height: 28px;
+  top: 8px;
+  right: 8px;
+}
+
+figcaption ~ .copy,
+.js .tabs .copy {
+  top: 4px;
+  right: 6px;
+}
+
+.copy:hover {
+  color: var(--fg);
+  background: var(--mc-grain), var(--mc-btn);
+  border-color: var(--mc-hover-border);
+  box-shadow: inset 1px 1px 0 var(--mc-btn-hi), inset -1px -1px 0 var(--mc-btn-lo);
+}
+
+.hl {
+  box-shadow: inset 2px 0 var(--accent);
+}
+
+.more {
+  font-family: var(--mc-font);
+  font-size: 12px;
+  text-shadow: var(--mc-shadow-sm);
+}
+
+th {
+  background: var(--mc-grain), var(--mc-code-head);
+  border-bottom: 2px solid var(--mc-outline);
+  font-family: var(--mc-font);
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--fg);
+  text-shadow: var(--mc-shadow-sm);
+  padding-block: 10px;
+}
+
+tbody tr:hover {
+  background: var(--mc-row-hover);
+}
+
+/* ---------- Callouts, Details, Steps & Filter ---------- */
+
+.callout {
+  border-radius: 0;
+  background: var(--mc-grain), var(--mc-panel);
+  border: 2px solid var(--mc-outline);
+  box-shadow:
+    inset 4px 0 0 var(--c),
+    inset 2px 2px 0 var(--mc-panel-hi),
+    inset -2px -2px 0 var(--mc-panel-lo);
+  padding: 12px 16px 12px 18px;
+}
+
+.prose .callout > .callout-title {
+  font-family: var(--mc-font);
+  font-size: 13px;
+  font-weight: 400;
+  text-shadow: var(--mc-shadow-sm);
+}
+
+.details {
+  border-block: 2px solid var(--line);
+}
+
+.details + .details {
+  margin-top: -22px;
+}
+
+.details > summary {
+  font-family: var(--mc-font);
+  font-size: 14px;
+  font-weight: 400;
+  text-shadow: var(--mc-shadow-sm);
+}
+
+.prose .steps > ol > li {
+  padding-left: 40px;
+}
+
+.steps > ol > li::before {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  top: 1px;
+  font-family: var(--mc-font);
+  font-size: 12px;
+  line-height: 1;
+  color: var(--fg);
+  text-shadow: var(--mc-shadow-sm);
+  background: var(--mc-grain), var(--mc-btn);
+  border: 2px solid var(--mc-outline);
+  box-shadow: inset 1px 1px 0 var(--mc-btn-hi), inset -1px -1px 0 var(--mc-btn-lo);
+}
+
+.steps > ol > li:not(:last-child)::after {
+  top: 29px;
+  left: 11px;
+  width: 2px;
+  background: var(--line);
+}
+
+.filter input {
+  height: 36px;
+  padding: 0 10px;
+  background: var(--mc-input-bg);
+  border: 2px solid var(--mc-input-border);
+  border-radius: 0;
+  font-family: var(--mc-font);
+  font-size: 13px;
+}
+
+.filter input:hover {
+  border-color: #787878;
+}
+
+.filter input:focus {
+  border-color: var(--mc-hover-border);
+}
+
+/* ---------- Cards & Prev/Next Pager (raised deepslate + recessed image slot) ---------- */
+
+.prose .cards > ul {
+  gap: 12px;
+}
+
+.prose .cards li {
+  padding: 12px;
+  background: var(--mc-grain), var(--mc-panel);
+  border: 2px solid var(--mc-outline);
+  box-shadow: inset 2px 2px 0 var(--mc-panel-hi), inset -2px -2px 0 var(--mc-panel-lo);
+  border-radius: 0;
+}
+
+.prose .cards li:hover,
+.prose .cards li:focus-within {
+  border-color: var(--mc-hover-border);
+}
+
+.prose .cards img {
+  margin: 0 0 10px;
+  border: 2px solid;
+  border-color: var(--mc-well-lo) var(--mc-well-hi) var(--mc-well-hi) var(--mc-well-lo);
+  box-shadow: none;
+}
+
+.prose .cards li a {
+  font-family: var(--mc-font);
+  font-size: 15px;
+  font-weight: 400;
+  text-shadow: var(--mc-shadow-sm);
+  margin-bottom: 5px;
+}
+
+.cards li::before,
+.pager a::before {
+  display: none;
+}
+
+.pager {
+  gap: 12px;
+}
+
+.pager a {
+  padding: 12px 14px;
+  background: var(--mc-grain), var(--mc-panel);
+  border: 2px solid var(--mc-outline);
+  box-shadow: inset 2px 2px 0 var(--mc-panel-hi), inset -2px -2px 0 var(--mc-panel-lo);
+}
+
+.pager a:hover,
+.pager a:focus-visible {
+  border-color: var(--mc-hover-border);
+}
+
+.pager small {
+  font-family: var(--mc-font);
+  font-size: 11px;
+  color: var(--fg3);
+}
+
+.pager b {
+  font-family: var(--mc-font);
+  font-size: 14px;
+  font-weight: 400;
+  text-shadow: var(--mc-shadow-sm);
+  margin-top: 4px;
+}
+
+/* Changelog timeline */
+.entry time {
+  font-family: var(--mc-font);
+  font-size: 12px;
+}
+
+.entry > div {
+  border-left: 2px solid var(--line);
+}
+
+.entry:first-of-type > div::before {
+  width: 8px;
+  height: 8px;
+  left: -5px;
+  border-radius: 0;
+  border: 1px solid var(--mc-outline);
+  outline: 3px solid var(--bg);
+}
+
+/* ---------- TOC (keep .toc canvas WASM liquid drip untouched!) ---------- */
+
+.toc p {
+  font-family: var(--mc-font);
+  font-size: 12px;
+  color: var(--fg2);
+  text-shadow: var(--mc-shadow-sm);
+}
+
+/* ---------- Search Dialog (matches main site CommandPalette) ---------- */
+
+dialog.search {
+  border-radius: 0;
+  padding: 10px;
+  background: var(--mc-grain), var(--mc-panel);
+  border: 2px solid var(--mc-outline);
+  box-shadow:
+    inset 2px 2px 0 var(--mc-panel-hi),
+    inset -2px -2px 0 var(--mc-panel-lo),
+    var(--mc-dialog-shadow);
+}
+
+dialog.search::backdrop {
+  background: var(--mc-backdrop);
+}
+
+.find {
+  padding: 0 10px;
+  background: var(--mc-input-bg);
+  border: 2px solid var(--mc-input-border);
+}
+
+.find:focus-within {
+  border-color: var(--mc-hover-border);
+}
+
+.find input {
+  height: 40px;
+  font-family: var(--mc-font);
+  font-size: 14px;
+}
+
+.esc {
+  font-family: var(--mc-font);
+  font-size: 10px;
+  padding: 2px 6px;
+  border: 1px solid var(--mc-outline);
+  background: var(--mc-panel);
+}
+
+.search ul {
+  margin-top: 8px;
+  padding: 4px;
+  background: var(--mc-well);
+  border: 2px solid;
+  border-color: var(--mc-well-lo) var(--mc-well-hi) var(--mc-well-hi) var(--mc-well-lo);
+}
+
+.search li a {
+  border-radius: 0;
+  font-family: var(--mc-font);
+  font-size: 13px;
+  padding: 8px 10px;
+}
+
+.search .sub a {
+  font-family: var(--font);
+  font-size: 13px;
+}
+
+.search a.on {
+  background: var(--mc-row-hover);
+  color: var(--fg);
+  box-shadow: inset 2px 0 0 var(--mc-hover-border);
+}
+
+/* ---------- Scroll-end gore/burst wipe button (keep .gore canvas intact!) ---------- */
+
+.wipe button {
+  border-radius: 0;
+  padding: 8px 14px;
+  font-family: var(--mc-font);
+  font-size: 13px;
+  line-height: 1;
+  color: var(--fg);
+  text-shadow: var(--mc-shadow);
+  background: var(--mc-grain), var(--mc-btn);
+  border: 2px solid var(--mc-outline);
+  box-shadow: inset 2px 2px 0 var(--mc-btn-hi), inset -2px -2px 0 var(--mc-btn-lo);
+}
+
+.wipe button:hover {
+  background: var(--mc-grain), var(--mc-btn-hover);
+  border-color: var(--mc-hover-border);
+}
+
+/* ---------- Square beveled pixel scrollbars ---------- */
+
+.table,
+pre,
+.search ul,
+.toc-mini ul {
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+}
+
+:is(.table, pre, .search ul, .toc-mini ul)::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+:is(.table, pre, .search ul, .toc-mini ul)::-webkit-scrollbar-track {
+  background: var(--mc-well);
+}
+
+:is(.table, pre, .search ul, .toc-mini ul)::-webkit-scrollbar-thumb {
+  background: var(--mc-btn);
+  border: 1px solid var(--mc-outline);
+  box-shadow: inset 1px 1px 0 var(--mc-btn-hi), inset -1px -1px 0 var(--mc-btn-lo);
+  border-radius: 0;
+}
+
+:is(.table, pre, .search ul, .toc-mini ul)::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+/* ---------- Responsive (tablet TOC-mini & mobile top bar) ---------- */
+
+@media (max-width: 1199px) {
+  .toc-mini {
+    background: var(--mc-grain), var(--mc-side);
+    border-bottom: 2px solid var(--mc-outline);
+  }
+  .toc-mini summary {
+    font-family: var(--mc-font);
+    font-size: 12px;
+    text-shadow: var(--mc-shadow-sm);
+  }
+  .toc-mini ul {
+    background: var(--mc-grain), var(--mc-panel);
+    border-block: 2px solid var(--mc-outline);
+    box-shadow: inset 0 2px 0 var(--mc-panel-hi), 0 8px 0 rgba(0, 0, 0, 0.4);
+  }
+  @supports (animation-timeline: scroll()) {
+    .toc-mini::after {
+      bottom: -2px;
+      height: 2px;
+    }
+  }
+}
+
+@media (max-width: 767px) {
+  .bar {
+    background: var(--mc-grain), var(--mc-bar);
+    border-bottom: 2px solid var(--mc-outline);
+    box-shadow: inset 0 2px 0 var(--mc-bar-hi), inset 0 -2px 0 var(--mc-bar-lo);
+  }
+  .bar .icon {
+    width: 36px;
+    height: 36px;
+  }
+  h1 {
+    font-size: 26px;
+  }
+  .actions .quiet {
+    border-radius: 0;
+    padding: 0 11px;
+    height: 32px;
+    border: 2px solid var(--mc-outline);
+    color: var(--fg);
+  }
+  .tablist button {
+    height: 30px;
+  }
+  .copy {
+    width: 30px;
+    height: 30px;
+  }
+  figcaption ~ .copy,
+  .js .tabs .copy {
+    top: 4px;
+    right: 4px;
+  }
+  .js .tabs figcaption:not(.bare) {
+    background: none;
+    border: 0;
+  }
+  dialog.search {
+    padding: 10px;
+    border: 0;
+    box-shadow: none;
+  }
+  .esc {
+    height: 30px;
+    font-family: var(--mc-font);
+    font-size: 11px;
+  }
+  .side-foot {
+    font-size: 12px;
+    gap: 6px 14px;
+  }
+}

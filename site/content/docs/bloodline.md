@@ -10,7 +10,7 @@ image: /media/standalone-sunset-comp.webp
 src: ../../..
 public: ../../public
 css: /docs/marrow.css
-link: Docs | /docs/
+link: Home | /
 link: Mods | /mods/
 link: Packs | /packs/
 link: Shaders | /shaders/
