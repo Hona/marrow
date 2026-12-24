@@ -2217,6 +2217,13 @@ public final class Mc264HooksTest {
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, true), "dedicated server skips ClientLevel");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, false), "client targets ClientChunkCache");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, true), "dedicated server skips ClientChunkCache");
+        for (String method : List.of("updateViewRadius", "updateViewCenter")) {
+            check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, false).stream().anyMatch(hook ->
+                hook.methodName().equals(method)
+                    && hook.point() == ClassFileHooker.Point.TAIL
+                    && hook.targetName().equals("onClientViewChanged")),
+                "client looks for lost chunks after " + method);
+        }
         testChunkIngestEncoderAndQueue();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_MENU, false), "client targets AbstractContainerMenu");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_MENU, true), "dedicated server skips AbstractContainerMenu");

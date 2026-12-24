@@ -232,7 +232,11 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/client/multiplayer/ClientChunkCache;Lnet/minecraft/core/SectionPos;)V",
                 Arg.THIS, Arg.aload(2)),
             Hook.tail("updateViewRadius", "(I)V",
-                ADAPTER, "onClientViewRadiusChanged",
+                ADAPTER, "onClientViewChanged",
+                "(Lnet/minecraft/client/multiplayer/ClientChunkCache;)V",
+                Arg.THIS),
+            Hook.tail("updateViewCenter", "(II)V",
+                ADAPTER, "onClientViewChanged",
                 "(Lnet/minecraft/client/multiplayer/ClientChunkCache;)V",
                 Arg.THIS)
         )),

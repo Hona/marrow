@@ -246,7 +246,10 @@ priv fn rt_set_bridge_terrain_host_pass_active(bh: u64, active: bool) needs { Rt
 /// Maximum number of `ChunkIngestRecord`s drained from `HF_MAIN_CHUNK_BUF_ADDR` per hook tick.
 pub const CHUNK_INGEST_MAX_BATCH: u32 = 16u32
 /// Maximum `ChunkIngestRecord`s drained per hook when `WorldRead` is active without terrain draw.
-priv const RT_WORLD_READ_INGEST_MAX_BATCH: u32 = 64u32
+///
+/// The host sends up to 512 sections per tick (`ChunkIngestQueue.DEFAULT_MAX_SECTIONS_PER_DRAIN`), and a pack
+/// that draws nothing may have no other regular hook than the client tick.
+priv const RT_WORLD_READ_INGEST_MAX_BATCH: u32 = 512u32
 /// Maximum `ChunkIngestRecord`s drained per hook when the terrain draw hook is active.
 priv const RT_TERRAIN_INGEST_MAX_BATCH: u32 = 256u32
 /// Slots reserved in `pending_terrain_ops` for unload records before pausing ring drains.

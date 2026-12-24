@@ -4550,7 +4550,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    public static void onClientViewRadiusChanged(ClientChunkCache cache) {
+    public static void onClientViewChanged(ClientChunkCache cache) {
         Mc264Adapter ad = active;
         if (ad == null || cache == null
             || (!ad.chunkIngestTouched && !ad.runtime.isTerrainIngestActive())

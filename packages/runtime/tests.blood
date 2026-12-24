@@ -5065,28 +5065,28 @@ test "world_read_mod_without_terrain_draw_publishes_caps_and_drains_ingest" {
                 assert rt_gl_aux_terrain_ingest_ready()
             }
 
-            // Push 70 uniform sections; a single non-tick HOOK_COMMAND_EXEC drains up to 64 (not forwarded to Vessel).
+            // Push 520 uniform sections; a single HOOK_CLIENT_TICK drains up to 512 (not forwarded to Vessel).
             let i: i32 = 0i32
-            while i < 70i32 {
+            while i < 520i32 {
                 let rec: Vec<u8> = test_build_uniform_ingest_rec(0i32, i, 0i32, 0i32, (i + 1i32).to_u16(), 15u8, 0u8)
                 assert test_push_ingest_rec(ring_addr, rec.view_of())
                 i += 1i32
             }
-            let _of0: u32 = rt_dispatch(f_addr, wire.HOOK_COMMAND_EXEC)
+            let _of0: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
             assert rt_terrain_pending_count() == 0u64
             assert raw_read_u32(f_addr + HF_ACTIVE_CAPS_MASK) == wire.ABI_CAP_WORLD_READ.to_u32()
 
             let c1: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
             assert world_mirror.get_block(c1.world_mirror.chunks, 0i32, 0i32, 0i32, 0i32) == 1u32
-            assert world_mirror.get_block(c1.world_mirror.chunks, 0i32, 63i32 * 16i32, 0i32, 0i32) == 64u32
-            assert !world_mirror.is_section_loaded(c1.world_mirror.chunks, 0i32, 64i32, 0i32, 0i32)
+            assert world_mirror.get_block(c1.world_mirror.chunks, 0i32, 511i32 * 16i32, 0i32, 0i32) == 512u32
+            assert !world_mirror.is_section_loaded(c1.world_mirror.chunks, 0i32, 512i32, 0i32, 0i32)
             rt_slot_put<RuntimeCore>(ch, move c1)
 
-            // Remaining 6 sections drain on HOOK_CLIENT_TICK; Vessel terrain queue stays empty.
-            let _of1: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            // Remaining 8 sections drain on the non-tick HOOK_COMMAND_EXEC; Vessel terrain queue stays empty.
+            let _of1: u32 = rt_dispatch(f_addr, wire.HOOK_COMMAND_EXEC)
             assert rt_terrain_pending_count() == 0u64
             let c2: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
-            assert world_mirror.get_block(c2.world_mirror.chunks, 0i32, 69i32 * 16i32, 0i32, 0i32) == 70u32
+            assert world_mirror.get_block(c2.world_mirror.chunks, 0i32, 519i32 * 16i32, 0i32, 0i32) == 520u32
             rt_slot_put<RuntimeCore>(ch, move c2)
         }
     }
