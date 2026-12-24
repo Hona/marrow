@@ -41,12 +41,12 @@ export function ModCard({
           <img
             src={mediaThumb(mod.cover.src)}
             srcSet={mediaSrcSet(mod.cover.src)}
-            sizes="(min-width: 1001px) 260px, (min-width: 501px) 46vw, 92vw"
+            sizes="(min-width: 1001px) 240px, (min-width: 501px) 44vw, calc(100vw - 80px)"
             alt={mod.cover.alt}
             width={640}
             height={360}
             loading={eager ? "eager" : "lazy"}
-            fetchPriority={priority ? "high" : undefined}
+            fetchPriority={priority ? "high" : "low"}
             decoding={eager ? "sync" : "async"}
             style={
               {
@@ -167,7 +167,7 @@ function ModsCatalog() {
           ) : (
             <div className="mod-grid">
               {filtered.map((mod, i) => (
-                <ModCard key={mod.id} mod={mod} href={`/mods/${mod.id}/`} eager={i < 4} priority={i === 0} />
+                <ModCard key={mod.id} mod={mod} href={`/mods/${mod.id}/`} eager={i === 0} priority={i === 0} />
               ))}
             </div>
           )}

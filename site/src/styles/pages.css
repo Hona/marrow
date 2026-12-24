@@ -1054,6 +1054,7 @@ html[data-api-pending="1"] .footer {
   border-radius: var(--r-1);
   background: var(--surface-3);
   min-width: 14px;
+  cursor: pointer;
 }
 
 .clot-seg:hover {

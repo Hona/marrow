@@ -48,6 +48,7 @@ export function LazyVideo({
   const prevSourcesRef = useRef({ src, mp4Src });
   const [inView, setInView] = useState(eager);
   const [hasEntered, setHasEntered] = useState(eager);
+  const [nearPoster, setNearPoster] = useState(eager);
   const [playing, setPlaying] = useState(false);
 
   activeRef.current = active;
@@ -115,9 +116,20 @@ export function LazyVideo({
     if (!el || typeof IntersectionObserver === "undefined") {
       inViewRef.current = true;
       setInView(true);
+      setNearPoster(true);
       syncPlayback();
       return;
     }
+    const posterObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          setNearPoster(true);
+          posterObserver.disconnect();
+        }
+      },
+      { rootMargin: "600px 0px" }
+    );
+    posterObserver.observe(el);
     const observer = new IntersectionObserver(
       (entries) => {
         const entry = entries[0];
@@ -130,7 +142,10 @@ export function LazyVideo({
       { rootMargin: `${VIEWPORT_MARGIN_PX}px 0px`, threshold: 0.25 }
     );
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      posterObserver.disconnect();
+    };
   }, [syncPlayback]);
 
   useEffect(() => {
@@ -197,7 +212,7 @@ export function LazyVideo({
       <video
         ref={videoRef}
         className="lazy-video-el"
-        poster={poster}
+        poster={eager || nearPoster || hasEntered ? poster : undefined}
         width={width}
         height={height}
         autoPlay={eager}

@@ -4,6 +4,8 @@ import { useStore } from "../lib/store";
 import { IconMaximize, IconPause, IconPlay, IconVolume, IconVolumeOff } from "./Icons";
 
 const CHAPTERS = HERO_TRAILER.chapters;
+export const HERO_POSTER_SRCSET = `/media/trailer/trailer-poster-720.252ab4f8.webp 720w, ${HERO_TRAILER.poster.src} 1280w`;
+export const HERO_POSTER_SIZES = "(min-width: 1120px) 1056px, calc(100vw - 44px)";
 
 function findChapterIndex(timeSec: number): number {
   for (let i = CHAPTERS.length - 1; i >= 0; i--) {
@@ -27,8 +29,10 @@ export function HeroTrailer() {
   const [muted, setMuted] = useState(true);
   const [hasFrame, setHasFrame] = useState(false);
   const [holdPoster, setHoldPoster] = useState(false);
+  const [videoReady, setVideoReady] = useState(false);
 
-  // Respect prefers-reduced-motion and Save-Data before auto-playing.
+  // Let the responsive LCP poster finish before streaming the multi-MB trailer,
+  // and skip downloading video bytes entirely under prefers-reduced-motion or Save-Data.
   useEffect(() => {
     if (typeof window === "undefined") return;
     const rm = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -36,18 +40,33 @@ export function HeroTrailer() {
     const saveData = Boolean(conn?.saveData);
     if (rm || saveData) {
       setHoldPoster(true);
-      const v = videoRef.current;
-      if (v && !v.paused) v.pause();
       return;
     }
+    let raf = 0;
+    const start = () => {
+      raf = window.requestAnimationFrame(() => setVideoReady(true));
+    };
+    if (document.readyState === "complete") {
+      start();
+    } else {
+      window.addEventListener("load", start, { once: true });
+    }
+    return () => {
+      window.removeEventListener("load", start);
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!videoReady || holdPoster) return;
     const v = videoRef.current;
     if (!v) return;
-    v.muted = true;
+    v.load();
     const p = v.play();
     if (p && typeof p.catch === "function") {
       p.catch(() => setPlaying(false));
     }
-  }, []);
+  }, [videoReady, holdPoster]);
 
   // Scroll into view & play when triggered from the command palette.
   useEffect(() => {
@@ -55,8 +74,9 @@ export function HeroTrailer() {
     lastNonceRef.current = playNonce;
     shellRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     setHoldPoster(false);
+    setVideoReady(true);
     const v = videoRef.current;
-    if (v) {
+    if (v && videoReady) {
       v.play().catch(() => {});
     }
   }, [playNonce]);
@@ -156,8 +176,9 @@ export function HeroTrailer() {
   }, [holdPoster]);
 
   const togglePlay = useCallback(() => {
-    if (holdPoster) {
+    if (holdPoster || !videoReady) {
       setHoldPoster(false);
+      setVideoReady(true);
       window.requestAnimationFrame(() => {
         const v = videoRef.current;
         if (!v) return;
@@ -178,9 +199,10 @@ export function HeroTrailer() {
     } else {
       v.pause();
     }
-  }, [holdPoster]);
+  }, [holdPoster, videoReady]);
 
   const toggleMute = useCallback(() => {
+    setVideoReady(true);
     const v = videoRef.current;
     if (!v) return;
     const next = !v.muted;
@@ -209,6 +231,7 @@ export function HeroTrailer() {
     activeIdxRef.current = idx;
     setActiveIdx(idx);
     if (holdPoster) setHoldPoster(false);
+    if (!videoReady) setVideoReady(true);
     const apply = () => {
       const v = videoRef.current;
       if (!v) return;
@@ -226,9 +249,9 @@ export function HeroTrailer() {
       }
       if (v.paused) v.play().catch(() => {});
     };
-    if (holdPoster) window.requestAnimationFrame(apply);
+    if (holdPoster || !videoReady) window.requestAnimationFrame(apply);
     else apply();
-  }, [holdPoster]);
+  }, [holdPoster, videoReady]);
 
   const onChapterKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     let next: number | null = null;
@@ -253,6 +276,8 @@ export function HeroTrailer() {
         <img
           className={`stage-media hero-trailer-poster ${hasFrame && !holdPoster ? "is-hidden" : ""}`}
           src={HERO_TRAILER.poster.src}
+          srcSet={HERO_POSTER_SRCSET}
+          sizes={HERO_POSTER_SIZES}
           alt="Marrow launch trailer: coastal workshop running Ender IO, Mekanism, Refined Storage 2, LaserIO, and JEI with Complementary Reimagined shaders"
           width={HERO_TRAILER.poster.width}
           height={HERO_TRAILER.poster.height}
@@ -265,25 +290,25 @@ export function HeroTrailer() {
           <video
             ref={videoRef}
             className="stage-media hero-trailer-video"
-            poster={HERO_TRAILER.poster.src}
             width={1920}
             height={1080}
-            autoPlay
+            autoPlay={videoReady}
             loop
             muted
             playsInline
-            preload="auto"
+            preload={videoReady ? "auto" : "none"}
             onClick={togglePlay}
             aria-label="Marrow launch trailer showing standalone gameplay with shaders, ported mods, and live reload"
           >
-            {HERO_TRAILER.sources.map((s) => (
-              <source
-                key={s.id}
-                src={s.src}
-                type={s.mime}
-                media={s.media || undefined}
-              />
-            ))}
+            {videoReady &&
+              HERO_TRAILER.sources.map((s) => (
+                <source
+                  key={s.id}
+                  src={s.src}
+                  type={s.mime}
+                  media={s.media || undefined}
+                />
+              ))}
           </video>
         )}
 

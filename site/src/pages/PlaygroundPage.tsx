@@ -143,33 +143,30 @@ ${arms}
           </div>
 
           <div className="pg-sect-body">
-            <div className="clot-map" role="tablist" aria-label=".clot sections">
-              <div className="clot-seg is-header" style={{ width: "2.2%" }} title="Header 64 B + Directory 256 B" aria-hidden="true" />
+            <div className="clot-map" aria-hidden="true">
+              <div className="clot-seg is-header" style={{ width: "2.2%", cursor: "default" }} title="Header 64 B + Directory 256 B" />
+              {CLOT_SECTIONS.map((s) => (
+                <div
+                  key={s.id}
+                  className="clot-seg"
+                  data-active={sectId === s.id}
+                  style={{ flexGrow: Math.max(12, Math.sqrt(s.bytes)) }}
+                  title={`${s.name} (${(s.bytes / 1024).toFixed(1)} KiB)`}
+                  onClick={() => setSectId(s.id)}
+                />
+              ))}
+            </div>
+
+            <div className="whispers" role="tablist" aria-label=".clot sections">
               {CLOT_SECTIONS.map((s) => (
                 <button
                   key={s.id}
                   id={`clot-tab-${s.id}`}
                   type="button"
                   role="tab"
-                  className="clot-seg"
+                  className="whisper mono"
                   aria-selected={sectId === s.id}
                   aria-controls={`clot-panel-${s.id}`}
-                  data-active={sectId === s.id}
-                  style={{ flexGrow: Math.max(12, Math.sqrt(s.bytes)) }}
-                  title={`${s.name} (${(s.bytes / 1024).toFixed(1)} KiB)`}
-                  aria-label={`Section ${s.id}: ${s.name}`}
-                  onClick={() => setSectId(s.id)}
-                />
-              ))}
-            </div>
-
-            <div className="whispers" role="group" aria-label=".clot section shortcuts">
-              {CLOT_SECTIONS.map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  className="whisper mono"
-                  aria-pressed={sectId === s.id}
                   data-active={sectId === s.id}
                   onClick={() => setSectId(s.id)}
                 >

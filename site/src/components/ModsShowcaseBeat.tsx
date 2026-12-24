@@ -98,7 +98,7 @@ export function ModsShowcaseBeat() {
                   className="stage-media"
                   src={mediaThumb(tile.src)}
                   srcSet={mediaSrcSet(tile.src)}
-                  sizes="(min-width: 760px) 520px, 92vw"
+                  sizes="(min-width: 760px) 520px, calc(100vw - 48px)"
                   alt={tile.alt}
                   width={1280}
                   height={720}

@@ -30,7 +30,7 @@
   /* Warm bone ink ladder */
   --fg: #f2f2ef;
   --fg-2: rgba(242, 242, 239, 0.66);
-  --fg-3: rgba(242, 242, 239, 0.46);
+  --fg-3: rgba(242, 242, 239, 0.56);
   --fg-4: rgba(242, 242, 239, 0.28);
 
   /* Hairlines */
@@ -62,7 +62,7 @@
   --tk-t: #9ec5ea;
   --tk-f: #f2f2ef;
   --tk-a: #e8b86d;
-  --tk-c: rgba(242, 242, 239, 0.42);
+  --tk-c: rgba(242, 242, 239, 0.58);
   --tk-p: rgba(242, 242, 239, 0.54);
 
   /* Pixel-grid radii (DESIGN_BIBLE.md: 0px everywhere) */

@@ -554,10 +554,13 @@ async function findDocsRouteHeadTags(template: string): Promise<string> {
 const DOCS_FONT_PRELOADS =
   '<link rel="preload" href="/fonts/minecraft.otf" as="font" type="font/otf" crossorigin>' +
   '<link rel="preload" href="/fonts/geist.woff2" as="font" type="font/woff2" crossorigin>';
+const DOCS_MONO_PRELOAD =
+  '<link rel="preload" href="/fonts/geist-mono.woff2" as="font" type="font/woff2" crossorigin>';
+const DOCS_CARD_SIZES = "(min-width: 768px) 300px, calc(100vw - 68px)";
 
 const DOCS_BAR_HTML =
   '<div class="bar">' +
-  '<button class="bar-guides" type="button" data-do="menu" aria-label="Toggle docs menu" aria-expanded="false">' +
+  '<button class="bar-guides" type="button" data-do="menu" aria-label="Guides menu" aria-expanded="false">' +
   '<svg class="mc-px-icon bar-guides-open" width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><path d="M1 1h10v2H1zm0 4h10v2H1zm0 4h10v2H1z"/></svg>' +
   '<svg class="mc-px-icon bar-guides-close" width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><path d="M1 1h2v2H1zm6 0h2v2H7zM3 3h4v4H3zM1 7h2v2H1zm6 0h2v2H7z"/></svg>' +
   "<span>Guides</span>" +
@@ -609,20 +612,63 @@ async function injectDocsTopNav(docsDir: string, renderTopNav: (url: string) => 
   const subNav = renderTopNav("/docs/page/").replace(IMAGE_PRELOAD_LINK_RE, "");
   const barRe = /<header class="bar">[\s\S]*?<\/header>/;
   const themeBtn = '<button class="icon" type="button" data-do="theme" aria-label="Toggle theme">';
+  const thumbs = new Set<string>();
+  const thumbsDir = join(DIST_DIR, "media", "thumbs");
+  if (await dirExists(thumbsDir)) {
+    const tg = new Bun.Glob("**/*.webp");
+    for await (const rel of tg.scan({ cwd: thumbsDir })) {
+      thumbs.add(rel.replace(/\\/g, "/"));
+    }
+  }
   const glob = new Bun.Glob("**/*.html");
   let count = 0;
+  let already = 0;
 
   for await (const rel of glob.scan({ cwd: docsDir })) {
     const filePath = join(docsDir, rel);
     const raw = await Bun.file(filePath).text();
-    if (raw.includes('class="topnav"') || !barRe.test(raw)) continue;
+    if (raw.includes('class="topnav"')) { already++; continue; }
+    if (!barRe.test(raw)) continue;
 
     const norm = rel.replace(/\\/g, "/");
     const navHtml = norm === "index.html" ? rootNav : subNav;
-    let next = raw
-      .replace("</head>", () => `${DOCS_FONT_PRELOADS}</head>`)
+    let headExtra = DOCS_FONT_PRELOADS;
+    if (/<(?:code|pre)\b/i.test(raw)) {
+      headExtra += DOCS_MONO_PRELOAD;
+    }
+
+    // Attach responsive 640w/1280w srcset to docs card thumbnails (keeping data-depth intact).
+    let lcpCardPreload = "";
+    let promotedFirst = false;
+    const withThumbs = raw.replace(
+      /(<div class="cards">\s*<ul>)([\s\S]*?)(<\/ul>\s*<\/div>)/g,
+      (_all, open: string, inner: string, close: string) => {
+        const updated = inner.replace(
+          /<img src="\/media\/([^"]+\.webp)"([^>]*)>/g,
+          (tag: string, mediaRel: string, rest: string) => {
+            if (!thumbs.has(mediaRel) || rest.includes("srcset=")) return tag;
+            const srcSet = `/media/thumbs/${mediaRel} 640w, /media/${mediaRel} 1280w`;
+            let attrs = rest;
+            if (norm === "index.html" && !promotedFirst) {
+              promotedFirst = true;
+              attrs = attrs
+                .replace('loading="lazy"', 'loading="eager" fetchpriority="high"')
+                .replace('decoding="async"', 'decoding="sync"');
+              lcpCardPreload = `<link rel="preload" as="image" imagesrcset="${srcSet}" imagesizes="${DOCS_CARD_SIZES}" fetchpriority="high">`;
+            }
+            return `<img src="/media/thumbs/${mediaRel}" srcset="${srcSet}" sizes="${DOCS_CARD_SIZES}"${attrs}>`;
+          }
+        );
+        return open + updated + close;
+      }
+    );
+    if (lcpCardPreload) headExtra += lcpCardPreload;
+
+    let next = withThumbs
+      .replace("</head>", () => `${headExtra}</head>`)
       .replace("<body>", '<body class="has-topnav">')
       .replace(barRe, () => `${navHtml}${DOCS_BAR_HTML}`)
+      .replace(/<div class="side-head">[\s\S]*?<\/div>/, "")
       .replace("</body>", () => `${DOCS_TOPNAV_SCRIPT}</body>`);
 
     if (next.includes(themeBtn)) {
@@ -636,16 +682,26 @@ async function injectDocsTopNav(docsDir: string, renderTopNav: (url: string) => 
     count++;
   }
 
-  if (count === 0) {
+  if (count === 0 && already === 0) {
     throw new Error(`injectDocsTopNav found 0 Bloodline pages with <header class="bar"> in ${docsDir}.`);
   }
   return count;
 }
 
 async function main() {
-  const template = await Bun.file(join(DIST_DIR, "index.html")).text();
+  let template = await Bun.file(join(DIST_DIR, "index.html")).text();
   if (!template.includes(ROOT_PLACEHOLDER)) {
     throw new Error(`Prerender template is missing ${ROOT_PLACEHOLDER}.`);
+  }
+  // Inline the single main stylesheet (~16 KiB gzipped) to remove the render-blocking CSS round trip.
+  // All React routes navigate client-side after first load, so visitors only pay it once.
+  const mainCssMatch = /<link\b(?=[^>]*\brel=["']stylesheet["'])[^>]*\bhref=["'](\/assets\/index-[^"']+\.css)["'][^>]*>/i.exec(template);
+  if (mainCssMatch) {
+    const mainCssPath = join(DIST_DIR, mainCssMatch[1].slice(1));
+    const mainCss = await Bun.file(mainCssPath).text();
+    if (!/<\/style/i.test(mainCss)) {
+      template = template.replace(mainCssMatch[0], () => `<style>${mainCss}</style>`);
+    }
   }
   const ssrEntry = await import(join(SSR_DIR, "entry-server.js"));
   const render: (url: string) => string = ssrEntry.render;
@@ -671,10 +727,18 @@ async function main() {
     for (const route of ROUTES) {
       activeRoute = route.url;
       let appHtml = render(route.url);
-      if (route.url === "/") {
-        // Strip below-the-fold eager image preloads hoisted by React 19; only the LCP hero frame is preloaded in <head>.
-        appHtml = appHtml.replace(IMAGE_PRELOAD_LINK_RE, "");
-      }
+      // Keep only the single fetchPriority="high" LCP image preload (hoisted into <head> before scripts)
+      // and strip React 19's extra eager image preloads so secondary cards never race the LCP image.
+      let hoistedLcpPreload = "";
+      appHtml = appHtml.replace(IMAGE_PRELOAD_LINK_RE, (tag) => {
+        if (!hoistedLcpPreload && /fetchpriority=["']high["']/i.test(tag)) {
+          hoistedLcpPreload = tag
+            .replace(/imageSrcSet=/g, "imagesrcset=")
+            .replace(/imageSizes=/g, "imagesizes=")
+            .replace(/fetchPriority=/g, "fetchpriority=");
+        }
+        return "";
+      });
       const canonical =
         route.url === "/404"
           ? ORIGIN + "/"
@@ -705,7 +769,18 @@ async function main() {
         .replace("<!--meta-->", () => metaTags)
         .replace(ROOT_PLACEHOLDER, () => `<div id="root" data-ssr-path="${escapeAttr(ssrPath)}">${appHtml}</div>`);
 
-      if (route.url === "/" && !hasImagePreload(template, LCP_HERO_IMAGE)) {
+      if (hoistedLcpPreload) {
+        // Pages are fully SSR-prerendered, so let CSS, fonts, and the LCP image finish before hydration JS.
+        html = html
+          .replace(/<script\b(?=[^>]*\btype=["']module["'])(?![^>]*\bfetchpriority=)/gi, '<script fetchpriority="low"')
+          .replace(/<link\b(?=[^>]*\brel=["']modulepreload["'])(?![^>]*\bfetchpriority=)/gi, '<link fetchpriority="low"');
+        const anchorIdx = html.search(/<link\b[^>]*\bas=["']font["']|<script\b[^>]*\btype=["']module["']/i);
+        if (anchorIdx >= 0) {
+          html = html.slice(0, anchorIdx) + `${hoistedLcpPreload}\n    ` + html.slice(anchorIdx);
+        } else {
+          html = html.replace("</head>", () => `    ${hoistedLcpPreload}\n  </head>`);
+        }
+      } else if (route.url === "/" && !hasImagePreload(template, LCP_HERO_IMAGE)) {
         const lcpTag = `<link rel="preload" as="image" href="${escapeAttr(LCP_HERO_IMAGE)}" fetchpriority="high" />`;
         html = html.replace("</head>", () => `    ${lcpTag}\n  </head>`);
       }

@@ -4,8 +4,8 @@
   "description": "The standalone native mod loader for Minecraft, written in Blood.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#070707",
-  "theme_color": "#070707",
+  "background_color": "#0c0c0c",
+  "theme_color": "#0c0c0c",
   "icons": [
     {
       "src": "/icon-192.png",

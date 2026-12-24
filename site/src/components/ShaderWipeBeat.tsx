@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { mediaSrcSet, mediaThumb } from "../data/catalogSeed";
 import { COMPARE_LOOKS, LOOK_BY_ID, VANILLA_LOOK } from "../data/siteData";
 import { useStore, type StageMode } from "../lib/store";
 import { LazyVideo } from "./LazyVideo";
@@ -13,30 +14,29 @@ const SHADER_MODES: readonly { id: ShaderMode; label: string }[] = [
   { id: "drawer", label: "Drawer" },
 ];
 
-const VANILLA_PANE: SplitMedia = {
-  src: VANILLA_LOOK.src,
-  alt: "Vanilla Minecraft 26.1.2 sunset courtyard",
-};
+const STAGE_SIZES = "(min-width: 1120px) 1056px, calc(100vw - 48px)";
 
-const BSL_IRIS_PANE: SplitMedia = {
-  src: "/media/shader-bsl-iris.webp",
-  alt: "BSL v10.1.1 volumetric clouds on Iris and Sodium in Minecraft 1.21.1",
-};
+function stagePane(src: string, alt: string): SplitMedia {
+  return { src: mediaThumb(src), srcSet: mediaSrcSet(src), sizes: STAGE_SIZES, alt };
+}
 
-const BSL_MARROW_PANE: SplitMedia = {
-  src: "/media/shader-bsl-marrow.webp",
-  alt: "BSL v10.1.1 volumetric clouds on standalone Marrow and Bloodstream in Minecraft 1.21.1",
-};
-
-const MAKEUP_IRIS_PANE: SplitMedia = {
-  src: "/media/shader-makeup-iris.webp",
-  alt: "MakeUp-UltraFast 9.6b on Iris and Sodium in Minecraft 1.21.1",
-};
-
-const MAKEUP_MARROW_PANE: SplitMedia = {
-  src: "/media/shader-makeup-marrow.webp",
-  alt: "MakeUp-UltraFast 9.6b on standalone Marrow and Bloodstream in Minecraft 1.21.1",
-};
+const VANILLA_PANE = stagePane(VANILLA_LOOK.src, "Vanilla Minecraft 26.1.2 sunset courtyard");
+const BSL_IRIS_PANE = stagePane(
+  "/media/shader-bsl-iris.webp",
+  "BSL v10.1.1 volumetric clouds on Iris and Sodium in Minecraft 1.21.1"
+);
+const BSL_MARROW_PANE = stagePane(
+  "/media/shader-bsl-marrow.webp",
+  "BSL v10.1.1 volumetric clouds on standalone Marrow and Bloodstream in Minecraft 1.21.1"
+);
+const MAKEUP_IRIS_PANE = stagePane(
+  "/media/shader-makeup-iris.webp",
+  "MakeUp-UltraFast 9.6b on Iris and Sodium in Minecraft 1.21.1"
+);
+const MAKEUP_MARROW_PANE = stagePane(
+  "/media/shader-makeup-marrow.webp",
+  "MakeUp-UltraFast 9.6b on standalone Marrow and Bloodstream in Minecraft 1.21.1"
+);
 
 const DRAWER_VIDEO_SRC = "/media/bloodstream-drawer-loop.webm";
 const DRAWER_VIDEO_MP4_SRC = "/media/bloodstream-drawer-loop.mp4";
@@ -49,7 +49,15 @@ export function ShaderWipeBeat() {
   const { stageMode, setStageMode, compareLook, setCompareLook } = useStore();
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [mode, setMode] = useState<ShaderMode>("bsl");
-  const [drawerMounted, setDrawerMounted] = useState(false);
+  const [visited, setVisited] = useState<Record<ShaderMode, boolean>>({
+    bsl: true,
+    makeup: false,
+    compare: false,
+    drawer: false,
+  });
+  const markVisited = (m: ShaderMode) => {
+    setVisited((prev) => (prev[m] ? prev : { ...prev, [m]: true }));
+  };
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const prevStageModeRef = useRef<StageMode>("video");
@@ -64,17 +72,17 @@ export function ShaderWipeBeat() {
   }, [stageMode, setStageMode]);
 
   useEffect(() => {
-    if (mode === "drawer" && !drawerMounted) {
-      setDrawerMounted(true);
-    }
-  }, [mode, drawerMounted]);
+    markVisited(mode);
+  }, [mode]);
 
   const rightLayers = useMemo<SplitLayer[]>(
     () =>
       COMPARE_LOOKS.map((look) => ({
         id: look.id,
-        src: look.src,
-        alt: `Minecraft 26.1.2 sunset courtyard with the ${look.name} built-in UBO grading preset`,
+        ...stagePane(
+          look.src,
+          `Minecraft 26.1.2 sunset courtyard with the ${look.name} built-in UBO grading preset`
+        ),
       })),
     []
   );
@@ -118,7 +126,12 @@ export function ShaderWipeBeat() {
                 aria-selected={active}
                 aria-controls={`${uid}-panel-${item.id}`}
                 data-active={active}
-                onClick={() => setMode(item.id)}
+                onPointerEnter={() => markVisited(item.id)}
+                onFocus={() => markVisited(item.id)}
+                onClick={() => {
+                  markVisited(item.id);
+                  setMode(item.id);
+                }}
                 onKeyDown={(e) => onModeKeyDown(e, idx)}
               >
                 {item.label}
@@ -175,14 +188,16 @@ export function ShaderWipeBeat() {
             className={`media-layer ${isMakeup ? "" : "is-hidden"}`}
             aria-hidden={!isMakeup || undefined}
           >
-            <SplitCompare
-              active={isMakeup}
-              left={MAKEUP_IRIS_PANE}
-              right={MAKEUP_MARROW_PANE}
-              leftLabel="Iris + Sodium"
-              rightLabel="Marrow + Bloodstream"
-              ariaLabel="Compare MakeUp-UltraFast 9.6b on Iris and Sodium versus Marrow and Bloodstream. Drag or press arrow keys."
-            />
+            {visited.makeup && (
+              <SplitCompare
+                active={isMakeup}
+                left={MAKEUP_IRIS_PANE}
+                right={MAKEUP_MARROW_PANE}
+                leftLabel="Iris + Sodium"
+                rightLabel="Marrow + Bloodstream"
+                ariaLabel="Compare MakeUp-UltraFast 9.6b on Iris and Sodium versus Marrow and Bloodstream. Drag or press arrow keys."
+              />
+            )}
           </div>
 
           <div
@@ -192,15 +207,17 @@ export function ShaderWipeBeat() {
             className={`media-layer ${isCompare ? "" : "is-hidden"}`}
             aria-hidden={!isCompare || undefined}
           >
-            <SplitCompare
-              active={isCompare}
-              left={VANILLA_PANE}
-              rightLayers={rightLayers}
-              activeRightId={right.id}
-              leftLabel={VANILLA_LOOK.name}
-              rightLabel={`${right.name} · UBO preset`}
-              ariaLabel={`Compare ${VANILLA_LOOK.name} and ${right.name} built-in grading preset. Drag or press arrow keys.`}
-            />
+            {visited.compare && (
+              <SplitCompare
+                active={isCompare}
+                left={VANILLA_PANE}
+                rightLayers={rightLayers}
+                activeRightId={right.id}
+                leftLabel={VANILLA_LOOK.name}
+                rightLabel={`${right.name} · UBO preset`}
+                ariaLabel={`Compare ${VANILLA_LOOK.name} and ${right.name} built-in grading preset. Drag or press arrow keys.`}
+              />
+            )}
           </div>
 
           <div
@@ -210,27 +227,17 @@ export function ShaderWipeBeat() {
             className={`media-layer ${isDrawer ? "" : "is-hidden"}`}
             aria-hidden={!isDrawer || undefined}
           >
-            {drawerMounted ? (
+            {visited.drawer && (
               <LazyVideo
                 className="stage-media"
                 src={DRAWER_VIDEO_SRC}
                 mp4Src={DRAWER_VIDEO_MP4_SRC}
-                poster={DRAWER_POSTER_SRC}
+                poster={mediaThumb(DRAWER_POSTER_SRC)}
                 width={1280}
                 height={720}
                 eager={isDrawer}
                 active={isDrawer}
                 ariaLabel={DRAWER_ALT}
-              />
-            ) : (
-              <img
-                className="stage-media"
-                src={DRAWER_POSTER_SRC}
-                alt={DRAWER_ALT}
-                width={1280}
-                height={720}
-                loading="lazy"
-                decoding="async"
               />
             )}
           </div>

@@ -1,12 +1,19 @@
+import { mediaSrcSet, mediaThumb } from "../data/catalogSeed";
 import { SplitCompare, type SplitMedia } from "./SplitCompare";
 
+const STAGE_SIZES = "(min-width: 1120px) 1056px, calc(100vw - 48px)";
+
 const LIGHT_STONE_PANE: SplitMedia = {
-  src: "/media/standalone-showcase-light.webp",
+  src: mediaThumb("/media/standalone-showcase-light.webp"),
+  srcSet: mediaSrcSet("/media/standalone-showcase-light.webp"),
+  sizes: STAGE_SIZES,
   alt: "Classic light stone Minecraft-native UI running on standalone vanilla 26.1.2",
 };
 
 const DARK_SLATE_PANE: SplitMedia = {
-  src: "/media/standalone-showcase-dark.webp",
+  src: mediaThumb("/media/standalone-showcase-dark.webp"),
+  srcSet: mediaSrcSet("/media/standalone-showcase-dark.webp"),
+  sizes: STAGE_SIZES,
   alt: "Dark slate Minecraft-native UI running on standalone vanilla 26.1.2",
 };
 

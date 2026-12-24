@@ -93,6 +93,12 @@ const THUMB_FILES = new Set([
   "mod-jei-overlay.webp",
   "factory-cross-mod-poster.webp",
   "workshop-dolly-poster.webp",
+  "shader-bsl-iris.webp",
+  "shader-bsl-marrow.webp",
+  "shader-makeup-iris.webp",
+  "shader-makeup-marrow.webp",
+  "standalone-showcase-light.webp",
+  "standalone-showcase-dark.webp",
 ]);
 
 /** Returns the 640x360 WebP thumbnail path when one exists, else the original src. */

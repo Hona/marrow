@@ -131,16 +131,17 @@ function ShadersCatalog() {
                   left={{
                     src: mediaThumb(s.beforeSrc),
                     srcSet: mediaSrcSet(s.beforeSrc),
-                    sizes: "(min-width: 721px) 520px, 92vw",
+                    sizes: "(min-width: 721px) 520px, calc(100vw - 64px)",
                     alt: "Vanilla Minecraft sunset",
                     eager: i === 0,
+                    priority: i === 0,
                   }}
                   right={
                     s.afterSrc
                       ? {
                           src: mediaThumb(s.afterSrc),
                           srcSet: mediaSrcSet(s.afterSrc),
-                          sizes: "(min-width: 721px) 520px, 92vw",
+                          sizes: "(min-width: 721px) 520px, calc(100vw - 64px)",
                           alt: `${s.name} Bloodstream Look`,
                           eager: i === 0,
                         }

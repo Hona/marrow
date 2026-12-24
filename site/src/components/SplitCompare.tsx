@@ -21,6 +21,7 @@ export interface SplitMedia {
   alt: string;
   active?: boolean;
   eager?: boolean;
+  priority?: boolean;
 }
 
 export interface SplitLayer extends SplitMedia {
@@ -111,7 +112,7 @@ function renderMediaPane(
       width={width}
       height={height}
       loading={pane.eager ? "eager" : "lazy"}
-      fetchPriority={pane.eager ? undefined : "low"}
+      fetchPriority={pane.priority ? "high" : "low"}
       decoding={pane.eager ? "sync" : "async"}
       draggable={false}
       aria-hidden={hidden || undefined}

@@ -85,12 +85,12 @@ function PacksCatalog() {
                   <img
                     src={mediaThumb(pack.banner.src)}
                     srcSet={mediaSrcSet(pack.banner.src)}
-                    sizes="(min-width: 681px) 240px, 92vw"
+                    sizes="(min-width: 681px) 240px, calc(100vw - 68px)"
                     alt={pack.banner.alt}
                     width={640}
                     height={360}
-                    loading={i < 2 ? "eager" : "lazy"}
-                    fetchPriority={i === 0 ? "high" : undefined}
+                    loading={i === 0 ? "eager" : "lazy"}
+                    fetchPriority={i === 0 ? "high" : "low"}
                     style={{
                       objectPosition: pack.banner.focus ?? "50% 50%",
                       ["--card-zoom" as string]: String(pack.banner.zoom ?? 1),
