@@ -1107,6 +1107,123 @@ public final class HostCoreIntegrationTest {
             checkEq(1, rt.drainClientCommands(), "drained short respawn press");
             checkEq(commands + 3, legacyCalls.get(), "short press payload dropped");
 
+            // 5c. Screen text actions (bit 4 without bit 0) leave active screen state untouched
+            // and reject conflicting flag combinations.
+            check(HostCoreRuntime.isScreenTextCommand(16), "text flag alone is screen text command");
+            check(!HostCoreRuntime.isScreenTextCommand(0), "plain close is not screen text");
+            check(!HostCoreRuntime.isScreenTextCommand(17), "open + text is not screen text");
+            check(!HostCoreRuntime.isScreenTextCommand(18), "close-container + text is not screen text");
+            check(!HostCoreRuntime.isScreenTextCommand(20), "respawn + text is not screen text");
+            check(!HostCoreRuntime.isScreenTextCommand(24), "leave bed + text is not screen text");
+            checkEq(0, HostCoreRuntime.pressedScreenButtons(16), "text flag never presses button");
+            checkEq(0, HostCoreRuntime.pressedScreenButtons(20), "text + respawn never presses button");
+            checkEq(0, HostCoreRuntime.pressedScreenButtons(24), "text + leave bed never presses button");
+            check(!HostCoreRuntime.closesContainerScreen(16), "text flag closes no container");
+            check(!HostCoreRuntime.closesContainerScreen(18), "text + bit 1 closes no container");
+
+            byte[] signLine = HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_SIGN_SET_LINE, 2, 0x1122_3344_5566_7788L, "Hello");
+            check(signLine != null && signLine.length == 21, "encode sign_set_line 21 B");
+            HudBridgeCodec.ScreenTextAction decSign = HudBridgeCodec.decodeScreenTextAction(signLine, 0, signLine.length);
+            check(decSign != null && decSign.op() == HudBridgeCodec.SCREEN_TEXT_OP_SIGN_SET_LINE
+                && decSign.index() == 2 && decSign.screenGen() == 0x1122_3344_5566_7788L
+                && "Hello".equals(decSign.text()), "decode sign_set_line round-trip");
+            byte[] signDone = HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_SIGN_DONE, 0, 9L, "");
+            check(signDone != null && signDone.length == 16, "encode sign_done 16 B");
+            byte[] bookPage = HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_BOOK_SET_PAGE, 99, 10L, "line1\nline2");
+            check(bookPage != null && "line1\nline2".equals(
+                HudBridgeCodec.decodeScreenTextAction(bookPage, 0, bookPage.length).text()), "book_set_page newline");
+            byte[] bookSave = HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_BOOK_DONE, 0, 10L, "");
+            check(bookSave != null && bookSave.length == 16, "book_done empty saves unsigned");
+            byte[] bookSign = HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_BOOK_DONE, 0, 10L, "A".repeat(15));
+            check(bookSign != null, "book_done 15-char title allowed");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_BOOK_DONE, 0, 10L, "A".repeat(16)) == null, "book_done 16-char rejected");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_BOOK_DONE, 0, 10L, "   ") == null, "book_done blank rejected");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_BOOK_DONE, 0, 10L, "\u3000") == null, "book_done ideographic space rejected");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_SIGN_SET_LINE, 4, 1L, "x") == null, "sign line 4 rejected");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_SIGN_SET_LINE, 0, 1L, "a\nb") == null, "sign newline rejected");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_SIGN_SET_LINE, 0, 1L, "a\u00a7b") == null, "sign section sign rejected");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_SIGN_SET_LINE, 0, 0L, "a") == null, "gen 0 rejected");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_SIGN_SET_LINE, 0, 1L, "a".repeat(385)) == null, "sign 385 chars rejected");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_SIGN_DONE, 1, 1L, "") == null, "sign_done nonzero index rejected");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_SIGN_DONE, 0, 1L, "x") == null, "sign_done nonempty text rejected");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_BOOK_SET_PAGE, 100, 1L, "x") == null, "book page 100 rejected");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_BOOK_SET_PAGE, 0, 1L, "a".repeat(1024)) != null, "book 1024 chars ok");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_BOOK_SET_PAGE, 0, 1L, "a".repeat(1025)) == null, "book 1025 chars rejected");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_BOOK_SET_PAGE, 0, 1L, "\n".repeat(13)) != null, "book 14 lines ok");
+            check(HudBridgeCodec.encodeScreenTextAction(
+                HudBridgeCodec.SCREEN_TEXT_OP_BOOK_SET_PAGE, 0, 1L, "\n".repeat(14)) == null, "book 15 lines rejected");
+            byte[] badUtf8 = signLine.clone();
+            badUtf8[16] = (byte) 0xFF;
+            check(HudBridgeCodec.decodeScreenTextAction(badUtf8, 0, badUtf8.length) == null, "invalid UTF-8 rejected");
+            check(HudBridgeCodec.decodeScreenTextAction(signLine, 0, signLine.length - 1) == null, "truncated text rejected");
+
+            // Anvil rename strict UTF-8 and UTF-16 length checks (including surrogate pairs).
+            check("".equals(HudBridgeCodec.decodeAnvilRename(new byte[0], 0, 0)), "empty anvil rename ok");
+            byte[] name50 = "x".repeat(50).getBytes(StandardCharsets.UTF_8);
+            check("x".repeat(50).equals(HudBridgeCodec.decodeAnvilRename(name50, 0, name50.length)), "50-char anvil ok");
+            byte[] name51 = "x".repeat(51).getBytes(StandardCharsets.UTF_8);
+            check(HudBridgeCodec.decodeAnvilRename(name51, 0, name51.length) == null, "51-char anvil rejected");
+            byte[] emoji25 = "\uD83D\uDE00".repeat(25).getBytes(StandardCharsets.UTF_8);
+            check(HudBridgeCodec.decodeAnvilRename(emoji25, 0, emoji25.length) != null, "25 surrogate pairs (50 UTF-16) ok");
+            byte[] emoji26 = "\uD83D\uDE00".repeat(26).getBytes(StandardCharsets.UTF_8);
+            check(HudBridgeCodec.decodeAnvilRename(emoji26, 0, emoji26.length) == null, "26 surrogate pairs (52 UTF-16) rejected");
+            byte[] badSec = "a\u00a7b".getBytes(StandardCharsets.UTF_8);
+            check(HudBridgeCodec.decodeAnvilRename(badSec, 0, badSec.length) == null, "anvil section sign rejected");
+            check(HudBridgeCodec.decodeAnvilRename(new byte[] { (byte) 0xC3, 0x28 }, 0, 2) == null, "anvil bad UTF-8 rejected");
+
+            // MHD1_OP_SCREEN_EDITOR encode + capability gating (CAP_INPUT_WRITE alone allowed, dedicated server denied).
+            byte[] edBuf = new byte[HudBridgeCodec.MHD1_SCREEN_EDITOR_BYTES];
+            checkEq(0, HudBridgeCodec.encodeScreenEditor(new byte[31], 0, 0, 0L, 0, 0, 0, false), "short editor buf");
+            checkEq(0, HudBridgeCodec.encodeScreenEditor(edBuf, 0, HudBridgeCodec.SCREEN_EDITOR_NONE, 1L, 0, 0, 0, false), "none with gen!=0");
+            checkEq(0, HudBridgeCodec.encodeScreenEditor(edBuf, 0, HudBridgeCodec.SCREEN_EDITOR_SIGN, 0L, 1, 2, 3, true), "sign with gen==0");
+            checkEq(0, HudBridgeCodec.encodeScreenEditor(edBuf, 0, 3, 1L, 0, 0, 0, false), "bad editor kind");
+            checkEq(32, HudBridgeCodec.encodeScreenEditor(edBuf, 0, HudBridgeCodec.SCREEN_EDITOR_SIGN, 77L, -10, 64, 123, true), "sign editor 32 B");
+            checkEq(HudBridgeCodec.MHD1_MAGIC, Xxh64.le32(edBuf, 0), "editor magic");
+            checkEq(HudBridgeCodec.MHD1_OP_SCREEN_EDITOR, Xxh64.le32(edBuf, 4), "editor op");
+            checkEq(77L, Xxh64.le64(edBuf, 8), "editor gen");
+            checkEq(-10, Xxh64.le32(edBuf, 16), "editor x");
+            checkEq(64, Xxh64.le32(edBuf, 20), "editor y");
+            checkEq(123, Xxh64.le32(edBuf, 24), "editor z");
+            checkEq(HudBridgeCodec.SCREEN_EDITOR_SIGN, edBuf[28] & 0xFF, "editor kind sign");
+            checkEq(HudBridgeCodec.SCREEN_EDITOR_FLAG_FRONT, edBuf[29] & 0xFF, "editor front flag");
+            checkEq(32, HudBridgeCodec.encodeScreenEditor(edBuf, 0, HudBridgeCodec.SCREEN_EDITOR_BOOK, 78L, 9, 9, 9, true), "book editor 32 B");
+            checkEq(0, Xxh64.le32(edBuf, 16), "book editor zeros x");
+            checkEq(0, edBuf[29] & 0xFF, "book editor zeros flags");
+
+            // Route valid screen-text command and drop conflicting-flag command.
+            int beforeText = legacyCalls.get();
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, HostCoreRuntime.OPEN_SCREEN_FLAG_TEXT, signLine, 0, signLine.length)),
+                "push screen text command");
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN,
+                HostCoreRuntime.OPEN_SCREEN_FLAG_TEXT | HostCoreRuntime.OPEN_SCREEN_FLAG_RESPAWN,
+                signLine, 0, signLine.length)),
+                "push conflicting text+respawn command");
+            checkEq(2, rt.drainClientCommands(), "drained screen text commands");
+            checkEq(beforeText + 1, legacyCalls.get(), "only clean screen text command reaches listener");
+            check(rt.isActiveScreenOpen() && rt.activeScreenId() == 0, "screen text closes no screen");
+            checkEq(screenEvents, events.size(), "screen text emits no onOpenScreen event");
+
             // 6. Works with null listener and clears state on shutdown.
             rt.setClientCommandListener(null);
             check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(

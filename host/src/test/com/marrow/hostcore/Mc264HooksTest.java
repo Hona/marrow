@@ -4073,6 +4073,21 @@ public final class Mc264HooksTest {
                 check(br.tryPop(pop) < 0, "no stale MBC1 record after clear");
                 check(cli.recordClientMessage(HudBridgeCodec.MSG_KIND_SYSTEM, 0L, 0L, "fresh") == 44L, "seq monotonic after disconnect");
                 check(cli.recordBlockChange(0, 0, 0, 0, 2) == 3L, "bc seq monotonic after disconnect");
+                while (hr.tryPop(pop) > 0) { }
+                // CAP_INPUT_WRITE alone activates screen-editor mirror without enabling HUD chat mirror.
+                cli.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_INPUT_WRITE);
+                cli.syncHooksMask();
+                check(!cli.isHudMirrorActive() && cli.isScreenEditorMirrorActive(), "CAP_INPUT_WRITE enables screen editor mirror only");
+                check(cli.recordClientMessage(HudBridgeCodec.MSG_KIND_CHAT, 0L, 0L, "no") == 0L, "chat still gated on CAP_HUD");
+                byte[] edRec = new byte[HudBridgeCodec.MHD1_SCREEN_EDITOR_BYTES];
+                check(HudBridgeCodec.encodeScreenEditor(edRec, 0, HudBridgeCodec.SCREEN_EDITOR_SIGN, 5L, 1, 2, 3, false) == 32, "encode edRec");
+                check(cli.publishScreenEditorRecord(edRec, 0, 32), "publishScreenEditorRecord with CAP_INPUT_WRITE");
+                check(!cli.publishScreenEditorRecord(edRec, 0, 8), "publishScreenEditorRecord rejects wrong len");
+                check(hr.tryPop(pop) == 32 && ByteBuffer.wrap(pop, 0, 32).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(4) == HudBridgeCodec.MHD1_OP_SCREEN_EDITOR,
+                    "popped MHD1_OP_SCREEN_EDITOR");
+                byte[] fakeMsg = edRec.clone();
+                fakeMsg[4] = (byte) HudBridgeCodec.MHD1_OP_MESSAGE;
+                check(!cli.publishScreenEditorRecord(fakeMsg, 0, 32), "publishScreenEditorRecord rejects non-editor op");
             } finally {
                 cli.shutdown();
             }
@@ -4082,7 +4097,10 @@ public final class Mc264HooksTest {
             try {
                 srv.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) (HostAbi.CAP_HUD | HostAbi.CAP_WORLD_READ));
                 srv.syncHooksMask();
-                check(!srv.isHudMirrorActive(), "dedicated server isHudMirrorActive is false");
+                check(!srv.isHudMirrorActive() && !srv.isScreenEditorMirrorActive(), "dedicated server HUD/editor mirror is false");
+                byte[] srvEd = new byte[HudBridgeCodec.MHD1_SCREEN_EDITOR_BYTES];
+                HudBridgeCodec.encodeScreenEditor(srvEd, 0, HudBridgeCodec.SCREEN_EDITOR_BOOK, 1L, 0, 0, 0, false);
+                check(!srv.publishScreenEditorRecord(srvEd, 0, 32), "dedicated server skips screen editor record");
                 check(srv.recordClientMessage(HudBridgeCodec.MSG_KIND_CHAT, 0L, 0L, "nope") == 0L, "dedicated server skips HUD msg");
                 check(srv.isWorldReadActive() && srv.recordBlockChange(0, 2, 3, 4, 5) == 1L, "dedicated server records block change");
             } finally {
@@ -4615,11 +4633,11 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 23, "expected 23 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 50,
-            "expected 50 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 51,
-            "expected 51 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 52, "expected 52 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 52,
+            "expected 52 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 53,
+            "expected 53 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 54, "expected 54 client target classes, got " + clientTargets.size());
         for (String cls : List.of(
             Mc264Hooks.CLS_ENTITY,
             Mc264Hooks.CLS_SERVER_PLAYER,
@@ -4715,6 +4733,8 @@ public final class Mc264HooksTest {
             for (ClassFileHooker.Hook h : Mc264Hooks.hooksFor(internal, true)) {
                 check(!Mc264Hooks.CREATIVE_TAB_PAGES.equals(h.targetOwner()),
                     "dedicated server hook must not target CreativeTabPages: " + internal + "." + h.methodName());
+                check(!Mc264Hooks.SCREEN_TEXT.equals(h.targetOwner()),
+                    "dedicated server hook must not target Mc264ScreenText: " + internal + "." + h.methodName());
                 check(!"clampTooltipScreenWidth".equals(h.targetName()),
                     "dedicated server hook must not target clampTooltipScreenWidth: " + internal + "." + h.methodName());
                 check(!"clampToastRightX".equals(h.targetName()),
@@ -5183,6 +5203,21 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "removed", "()V")
                                 .contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".onRemoved"),
                             "patched 26.4.1 CreativeModeInventoryScreen.removed calls onRemoved");
+                    } else if (Mc264Hooks.CLS_ABSTRACT_SIGN_EDIT_SCREEN.equals(internal)) {
+                        check(methodInvokes(patched, "init", "()V")
+                                .contains(Mc264Hooks.SCREEN_TEXT + ".onSignEditInit"),
+                            "patched 26.4.1 AbstractSignEditScreen.init calls onSignEditInit");
+                        check(methodInvokes(patched, "removed", "()V")
+                                .contains(Mc264Hooks.SCREEN_TEXT + ".onSignEditRemoved"),
+                            "patched 26.4.1 AbstractSignEditScreen.removed calls onSignEditRemoved");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 AbstractSignEditScreen");
+                    } else if (Mc264Hooks.CLS_BOOK_EDIT_SCREEN.equals(internal)) {
+                        check(methodInvokes(patched, "updatePageContent", "()V")
+                                .contains(Mc264Hooks.SCREEN_TEXT + ".onBookPageUpdated"),
+                            "patched 26.4.1 BookEditScreen.updatePageContent calls onBookPageUpdated");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 BookEditScreen");
                     } else if (Mc264Hooks.CLS_DYNAMIC_ATLAS_ALLOCATOR.equals(internal)) {
                         check(methodInvokes(patched, "reclaimSpaceFor", "(Ljava/util/Set;)Z")
                                 .contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".filterReclaimSpaceFor"),

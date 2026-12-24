@@ -800,6 +800,17 @@ pub shareable service Ui {
     /// characters, or on a dedicated server. Cleared on disconnect and loss of `.Hud`, and denied
     /// on `.Server` hooks with `SVC_ERR_DENIED`.
     fn server_address(mut out: [u8]) -> u32
+    /// Returns the block position `(x, y, z)` and `front` face flag of the sign currently open in
+    /// the local client's vanilla sign editor (`AbstractSignEditScreen`, covering standing, wall,
+    /// and hanging signs), or `.None` when no sign editor is open or on a dedicated server.
+    ///
+    /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn sign_editor() -> Option<(i32, i32, i32, bool)>
+    /// Returns `true` when the local client's vanilla writable book editor (`BookEditScreen`) is
+    /// currently open, or `false` otherwise (including on `BookSignScreen` and dedicated servers).
+    ///
+    /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn book_editor() -> bool
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -977,6 +988,206 @@ pub const MENU_MAX_DATA_SLOTS: u32 = 256u32
 pub const MENU_MAX_OFFERS: u32 = 128u32
 /// Maximum number of queued `MenuWrite` actions retained before new calls return `false`.
 pub const MENU_MAX_PENDING_ACTIONS: u64 = 256u64
+/// Maximum UTF-16 code units allowed in `MenuWrite.menu_rename` (`AnvilMenu.MAX_NAME_LENGTH`).
+pub const ANVIL_NAME_MAX_CHARS: u32 = 50u32
+/// Maximum UTF-8 bytes of any valid `MenuWrite.menu_rename` string (`ANVIL_NAME_MAX_CHARS * 3`).
+pub const ANVIL_NAME_MAX_BYTES: u64 = 150u64
+/// Maximum UTF-16 code units allowed on one sign editor line (`ServerboundSignUpdatePacket.MAX_STRING_LENGTH`).
+pub const SIGN_LINE_MAX_CHARS: u32 = 384u32
+/// Maximum UTF-8 bytes of any valid `InputWrite.sign_set_line` string (`SIGN_LINE_MAX_CHARS * 3`).
+pub const SIGN_EDIT_LINE_MAX_BYTES: u64 = 1152u64
+/// Maximum number of pages in a writable book (`WritableBookContent.MAX_PAGES`).
+pub const BOOK_MAX_PAGES: u32 = 100u32
+/// Maximum UTF-16 code units allowed on one editable book page (`WritableBookContent.PAGE_EDIT_LENGTH`).
+pub const BOOK_PAGE_MAX_CHARS: u32 = 1024u32
+/// Maximum UTF-8 bytes of any valid `InputWrite.book_set_page` string (`BOOK_PAGE_MAX_CHARS * 3`).
+pub const BOOK_PAGE_MAX_BYTES: u64 = 3072u64
+/// Maximum wrapped lines accepted by `BookEditScreen` on one page (`TEXT_HEIGHT / 9 = 126 / 9`).
+pub const BOOK_PAGE_MAX_LINES: u32 = 14u32
+/// Maximum UTF-16 code units allowed when signing a book (`BookSignScreen` `titleBox` limit).
+pub const BOOK_TITLE_MAX_CHARS: u32 = 15u32
+/// Maximum UTF-8 bytes of any valid `InputWrite.book_done` title (`BOOK_TITLE_MAX_CHARS * 3`).
+pub const BOOK_TITLE_MAX_BYTES: u64 = 45u64
+/// Maximum number of queued `InputWrite` sign/book editor actions retained across all mods.
+pub const SCREEN_TEXT_MAX_PENDING: u64 = 128u64
+/// Maximum total UTF-8 payload bytes retained across queued `InputWrite` sign/book editor actions.
+pub const SCREEN_TEXT_MAX_PENDING_BYTES: u64 = 131072u64
+
+/// Returns `true` when `menu_type_hash` matches the vanilla anvil menu (`xxh64("minecraft:anvil", 0)`).
+@budget(max_heap_allocs: 0)
+pub fn menu_type_is_anvil(menu_type_hash: u64) -> bool {
+    menu_type_hash == std.hash.xxh64("minecraft:anvil", 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn screen_text_is_java_whitespace(cp: u32) -> bool {
+    // Matches java.lang.Character.isWhitespace for code points >= U+0020 (excluding NBSP/NNBSP/figure space).
+    cp == 0x20u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x2006u32)
+        || (cp >= 0x2008u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn screen_text_valid(
+    raw: [u8],
+    max_utf16: u32,
+    allow_newline: bool,
+    max_lines: u32,
+    require_non_blank: bool,
+) -> bool {
+    let n: u64 = raw.len()
+    if n > max_utf16.to_u64() * 3u64 {
+        return false
+    }
+    if n == 0u64 {
+        return !require_non_blank
+    }
+    if !std.bytes.is_valid_utf8(raw) {
+        return false
+    }
+    let utf16: u32 = 0u32
+    let lines: u32 = 1u32
+    let has_non_ws: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = raw[i]
+        if b0 < 0x80u8 {
+            if b0 == 0x0Au8 {
+                if !allow_newline {
+                    return false
+                }
+                lines += 1u32
+                if lines > max_lines {
+                    return false
+                }
+            } else if b0 < 0x20u8 || b0 == 0x7Fu8 {
+                return false
+            } else if b0 != 0x20u8 {
+                has_non_ws = true
+            }
+            utf16 += 1u32
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 {
+            if i + 1u64 >= n {
+                return false
+            }
+            let b1: u8 = raw[i + 1u64]
+            // Reject U+00A7 section sign (StringUtil.isAllowedChatCharacter).
+            if b0 == 0xC2u8 && b1 == 0xA7u8 {
+                return false
+            }
+            has_non_ws = true
+            utf16 += 1u32
+            i += 2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 {
+            if i + 2u64 >= n {
+                return false
+            }
+            let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((raw[i + 1u64] & 0x3Fu8).to_u32() << 6u32)
+                | (raw[i + 2u64] & 0x3Fu8).to_u32()
+            if !screen_text_is_java_whitespace(cp) {
+                has_non_ws = true
+            }
+            utf16 += 1u32
+            i += 3u64
+        } else {
+            if i + 3u64 >= n {
+                return false
+            }
+            has_non_ws = true
+            utf16 += 2u32
+            i += 4u64
+        }
+        if utf16 > max_utf16 {
+            return false
+        }
+    }
+    !require_non_blank || has_non_ws
+}
+
+/// Returns `true` when `raw` is valid UTF-8 accepted by `MenuWrite.menu_rename` (at most
+/// `ANVIL_NAME_MAX_CHARS` UTF-16 code units, only `StringUtil.isAllowedChatCharacter` code points;
+/// empty resets the item to its default name).
+@budget(max_heap_allocs: 0)
+pub fn anvil_name_valid(raw: [u8]) -> bool {
+    screen_text_valid(raw, ANVIL_NAME_MAX_CHARS, false, 1u32, false)
+}
+
+/// Returns `true` when `raw` is valid UTF-8 accepted by `InputWrite.sign_set_line` before the
+/// client-thread font-width check (at most `SIGN_LINE_MAX_CHARS` UTF-16 code units, only
+/// `StringUtil.isAllowedChatCharacter` code points, no line breaks).
+@budget(max_heap_allocs: 0)
+pub fn sign_line_valid(raw: [u8]) -> bool {
+    screen_text_valid(raw, SIGN_LINE_MAX_CHARS, false, 1u32, false)
+}
+
+/// Returns `true` when `raw` is valid UTF-8 accepted by `InputWrite.book_set_page` before the
+/// client-thread wrapped line-count check (at most `BOOK_PAGE_MAX_CHARS` UTF-16 code units, at
+/// most `BOOK_PAGE_MAX_LINES` explicit newline-separated lines, only
+/// `StringUtil.isAllowedChatCharacter` code points plus `'\n'`).
+@budget(max_heap_allocs: 0)
+pub fn book_page_valid(raw: [u8]) -> bool {
+    screen_text_valid(raw, BOOK_PAGE_MAX_CHARS, true, BOOK_PAGE_MAX_LINES, false)
+}
+
+/// Returns `true` when `raw` is valid UTF-8 accepted by `InputWrite.book_done`: either empty
+/// (save without signing) or non-blank with at most `BOOK_TITLE_MAX_CHARS` UTF-16 code units of
+/// `StringUtil.isAllowedChatCharacter` code points.
+@budget(max_heap_allocs: 0)
+pub fn book_title_valid(raw: [u8]) -> bool {
+    if raw.len() == 0u64 {
+        return true
+    }
+    screen_text_valid(raw, BOOK_TITLE_MAX_CHARS, false, 1u32, true)
+}
+
+/// Wire byte size of the `OP_UI_SIGN_EDITOR` response (`present: u8, front: u8, pad: u16, x: i32, y: i32, z: i32`).
+pub const SIGN_EDITOR_WIRE_BYTES: u64 = 16u64
+
+/// Encodes an `Option<(i32, i32, i32, bool)>` `Ui.sign_editor` response into `16` little-endian bytes.
+@budget(max_heap_allocs: 0)
+pub fn encode_sign_editor(mut out: [u8], val: Option<(i32, i32, i32, bool)>) -> bool {
+    if out.len() < SIGN_EDITOR_WIRE_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < SIGN_EDITOR_WIRE_BYTES {
+        out[i] = 0u8
+        i += 1u64
+    }
+    if val is .Some(v) {
+        out[0u64] = 1u8
+        out[1u64] = if v.3 { 1u8 } else { 0u8 }
+        wire.put_i32_le(mut out, 4u64, v.0)
+        wire.put_i32_le(mut out, 8u64, v.1)
+        wire.put_i32_le(mut out, 12u64, v.2)
+    }
+    true
+}
+
+/// Decodes a `16`-byte little-endian `OP_UI_SIGN_EDITOR` response.
+/// Returns `.None` when `src` is short, malformed, or encodes a closed sign editor.
+@budget(max_heap_allocs: 0)
+pub fn decode_sign_editor(src: [u8]) -> Option<(i32, i32, i32, bool)> {
+    if src.len() < SIGN_EDITOR_WIRE_BYTES {
+        return .None
+    }
+    if src[0u64] != 1u8 || src[1u64] > 1u8 || src[2u64] != 0u8 || src[3u64] != 0u8 {
+        return .None
+    }
+    .Some((
+        wire.get_i32_le(src, 4u64),
+        wire.get_i32_le(src, 8u64),
+        wire.get_i32_le(src, 12u64),
+        src[1u64] == 1u8,
+    ))
+}
 
 /// Snapshot metadata for the local client's currently open container menu screen.
 @derive(Copy, Eq)
@@ -2278,6 +2489,44 @@ pub shareable service InputWrite {
     /// Queues a press of the sleeping screen's "Leave Bed" button for the next client tick.
     /// Returns `false` and does nothing unless that screen is open and the button is active.
     fn leave_bed() -> bool
+    /// Queues a replacement for `line` (`0..SIGN_LINES`) on the currently open vanilla sign editor
+    /// (`AbstractSignEditScreen`).
+    ///
+    /// Returns `true` when queued in FIFO order with the mod's other sign/book editor actions, and
+    /// `false` without queueing when no sign editor is open, `line >= SIGN_LINES`, `text` fails
+    /// `sign_line_valid` (invalid UTF-8, disallowed character, newline, or over
+    /// `SIGN_LINE_MAX_CHARS` UTF-16 code units), on a dedicated server, or when the bounded queue
+    /// is full. On the client thread, the host also checks
+    /// `font.width(text) <= sign.getMaxTextLineWidth()`; lines wider than the sign are dropped with
+    /// a `SCREEN_TEXT_TOO_WIDE` diagnostic and leave the line unchanged. Queued edits are bound to
+    /// the open screen instance and dropped if the screen changes.
+    fn sign_set_line(line: u32, text: str) -> bool
+    /// Queues closing the currently open vanilla sign editor as clicking Done does, sending
+    /// `ServerboundSignUpdatePacket` with the edited lines.
+    ///
+    /// Returns `false` without queueing when no sign editor is open, on a dedicated server, or when
+    /// the bounded queue is full.
+    fn sign_done() -> bool
+    /// Queues setting `page` (`0..BOOK_MAX_PAGES`) on the currently open vanilla writable book
+    /// editor (`BookEditScreen`), appending blank pages up to `page` if needed and updating the
+    /// visible page widget.
+    ///
+    /// Returns `true` when queued in FIFO order, and `false` without queueing when no book editor
+    /// is open, `page >= BOOK_MAX_PAGES`, `text` fails `book_page_valid` (invalid UTF-8,
+    /// disallowed character, over `BOOK_PAGE_MAX_CHARS` UTF-16 code units, or more than
+    /// `BOOK_PAGE_MAX_LINES` newline-separated lines), on a dedicated server, or when the bounded
+    /// queue is full. On the client thread, the host also enforces `BookEditScreen`'s wrapped
+    /// 14-line limit (`TEXT_WIDTH = 114`); overflowing pages are dropped with a
+    /// `SCREEN_TEXT_TOO_TALL` diagnostic without changing the book or appending blank pages.
+    fn book_set_page(page: u32, text: str) -> bool
+    /// Queues saving and closing the currently open vanilla writable book editor (`BookEditScreen`).
+    ///
+    /// Pass `""` to save without signing (via the Done button, trimming trailing empty pages). Pass
+    /// a non-empty, non-blank `title` of at most `BOOK_TITLE_MAX_CHARS` UTF-16 code units to sign
+    /// and close through `BookSignScreen` (which trims leading/trailing ASCII spaces and sends
+    /// `ServerboundEditBookPacket`). Returns `false` without queueing when no book editor is open,
+    /// `title` fails `book_title_valid`, on a dedicated server, or when the bounded queue is full.
+    fn book_done(title: str) -> bool
 }
 
 /// Service `12` (`abi_vtable.SVC_MENU_WRITE`, client-only, `.MenuWrite`): queued player-like
@@ -2308,6 +2557,16 @@ pub shareable service MenuWrite {
     /// or the bounded action queue is full. Fails loudly (`SVC_ERR_BAD_ARG`) when the open menu has
     /// no merchant offers or `offer_index >= offer_count`.
     fn menu_select_trade(container_id: i32, offer_index: u32) -> bool
+    /// Queues renaming the item in slot `0` of the currently open vanilla anvil (`AnvilMenu`)
+    /// matching `container_id`, in FIFO order with other `MenuWrite` actions.
+    ///
+    /// Pass `""` to reset the item to its default name. Updates `AnvilScreen`'s name `EditBox` so
+    /// the new text shows on screen, invokes `AnvilMenu.setItemName`, and sends
+    /// `ServerboundRenameItemPacket` through `AnvilScreen`'s own responder. Returns `false` cleanly
+    /// when no anvil menu is open, `container_id` does not match, slot `0` is empty, `name` fails
+    /// `anvil_name_valid` (invalid UTF-8, disallowed character, or over `ANVIL_NAME_MAX_CHARS`
+    /// UTF-16 code units), or the bounded action queue is full.
+    fn menu_rename(container_id: i32, name: str) -> bool
 }
 
 /// Fixed PCM sample rate in Hz for `marrow.Audio` and `marrow.Mic` (48 kHz mono signed 16-bit).

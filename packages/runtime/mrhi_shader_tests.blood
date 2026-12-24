@@ -886,7 +886,7 @@ test "issue 342: rt_format_bs_zip_error_diag sanitizes control chars and bounds 
     assert formatted.ends_with("...")
     assert formatted.contains("...: ")
     assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
-    assert marrow.SDK_SCHEMA_HASH == 0x67E8_573C_303F_5493u64
+    assert marrow.is_compatible_sdk_schema_hash(0x67E8_573C_303F_5493u64)
 }
 
 test "issue 342: Blood-side shader_zip_error emits SHADER_ZIP_ERROR once per transition without agent" {

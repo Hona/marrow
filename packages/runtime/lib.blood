@@ -2381,6 +2381,8 @@ priv fn rt_reset_live_world_mirror(mut core: RuntimeCore, bh: u64) needs { RtC }
         b_sl17[0u64].marrow_screen_host_acked = false
         b_sl17[0u64].screen_open = false
         rt_input_write_clear_screen_presses(mut b_sl17[0u64])
+        rt_screen_editor_clear_local(mut b_sl17[0u64])
+        rt_menu_actions_clear(mut b_sl17[0u64])
         b_sl17[0u64].sim.gui_screen_open = false
         b_sl17[0u64].sim.gui_screen_id = 0u32
     }
@@ -4953,6 +4955,7 @@ priv fn flush_bridge_outputs(
     while mti < toggles.len() {
         if !toggles[mti].1 {
             let _md: u32 = rt_menu_actions_drop_slot(mut b_sl37[0u64], toggles[mti].0)
+            let _std: u32 = rt_screen_text_drop_slot(mut b_sl37[0u64], toggles[mti].0)
             let _ld: u32 = rt_lights_drop_slot(mut b_sl37[0u64], toggles[mti].0)
             let _ad: u32 = rt_audio_close_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_acts_cancel_slot(mut b_sl37[0u64], toggles[mti].0)
@@ -4966,6 +4969,7 @@ priv fn flush_bridge_outputs(
     let _audio_n: u64 = rt_flush_pending_audio(mut b_sl37[0u64])
     let _act_cancel_n: u64 = rt_flush_pending_act_cancels(mut b_sl37[0u64])
     let _hud_n: u32 = rt_drain_hud_mirror_if_bound(mut b_sl37[0u64])
+    let _st_n: u64 = rt_flush_pending_screen_text(mut b_sl37[0u64])
     let _bc_n: u32 = rt_drain_block_change_if_bound(mut b_sl37[0u64])
     let _wm_n: u32 = rt_drain_world_meta_if_bound(mut b_sl37[0u64])
     let bridge_marrow_screen: bool = rt_bridge_has_marrow_screen(b_sl37[0u64])
@@ -11074,6 +11078,7 @@ priv fn apply_config_inner(
             b_sl87[0u64].sim.seed = 0u64
             let _rm_seed: Option<str> = b_sl87[0u64].config.remove(CFG_WORLD_SEED)
             rt_hud_clear_local(mut b_sl87[0u64])
+            rt_menu_actions_clear(mut b_sl87[0u64])
             rt_recipes_clear_local(mut b_sl87[0u64])
             rt_registry_ids_clear_dynamic(mut b_sl87[0u64])
             rt_block_changes_clear_local(mut b_sl87[0u64])

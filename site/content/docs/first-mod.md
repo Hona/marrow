@@ -99,21 +99,21 @@ Every mod receives `marrow.Core` automatically. Each of the other 12 SDK v3 serv
 | `marrow.Assets` | `.Assets` | Read-only packaged asset slices, localization lookups, existence probes |
 | `marrow.Net` | `.Net` | Framed custom channel packets (`send_server`, `send_player`, `send_tracking`, `recv`) |
 | `marrow.Admin` | `.Host` | Server commands (`exec_cmd`), weather, time, broadcast chat |
-| `marrow.Ui` | `.Hud` | 2D HUD surfaces, glyph runs, 9-slice sprites, slots, inputs, tooltips, semantic UI tree, open screen, clipboard, `send_chat`, `server_address` |
+| `marrow.Ui` | `.Hud` | 2D HUD surfaces, glyph runs, 9-slice sprites, slots, inputs, tooltips, semantic UI tree, open screen, clipboard, `send_chat`, `server_address`, `sign_editor`, `book_editor` |
 | `marrow.Gpu` | `.Render` | FOV, camera pose and override, meshes, instanced draws, lines, beams, particles, textures |
 | `marrow.WorldRead` | `.WorldRead` | Read blocks, world info, sign text, shape-aware raycasts, light, biomes, redstone, entities (including UUID, custom name, held/dropped items), players, storage ports |
 | `marrow.WorldWrite` | `.WorldWrite` | Mutate blocks, spawn entities, entity velocity, damage, sound, drops, inventories, storage ports |
 | `marrow.Save` | `.Save` (or `.WorldWrite`) | Per-world binary blobs (`save_blob`, `load_blob`), dirty mark, config writes |
 | `marrow.Data` | Any of `.WorldRead`, `.Assets`, `.Gen`, `.Machine` | Tags, recipe counts, definition IDs, canonical hashes, packed `.clot` sections, registry ID listings |
-| `marrow.InputWrite` | `.InputWrite` | Client-only logical action holds/clicks (`action_set_held`, `action_click`), local view turning (`turn_view`), and death/sleeping screen buttons (`respawn`, `leave_bed`) |
-| `marrow.MenuWrite` | `.MenuWrite` | Client-only open container menu clicks, buttons, recipe placement, and merchant trade selection (`menu_click`, `menu_button`, `menu_place_recipe`, `menu_select_trade`) |
+| `marrow.InputWrite` | `.InputWrite` | Client-only logical action holds/clicks (`action_set_held`, `action_click`), local view turning (`turn_view`), death/sleeping screen buttons (`respawn`, `leave_bed`), and sign/book editing (`sign_set_line`, `sign_done`, `book_set_page`, `book_done`) |
+| `marrow.MenuWrite` | `.MenuWrite` | Client-only open container menu clicks, buttons, recipe placement, merchant trade selection, and anvil rename (`menu_click`, `menu_button`, `menu_place_recipe`, `menu_select_trade`, `menu_rename`) |
 | `marrow.Audio` | `.Audio` | Client-only 48 kHz mono `i16` PCM streamed playback (`stream_open`, `stream_write`, `stream_place`, `stream_spread`, `stream_queued`, `stream_close`) |
 | `marrow.Mic` | `.Mic` | Client-only 48 kHz mono `i16` PCM microphone capture (`mic_open`, `mic_close`, `mic_state`, `mic_read`, `mic_device`) |
 | `marrow.Files` | `.Files` | Client-only stateless read-only access to `<gameDir>/config/<mod_id>/` (`list`, `read`, 1 MiB / 1,024-entry limits, no symlinks) |
 
 ## 3. Test in memory with SimHost {#test}
 
-`marrow.SimHost` implements all 226 opcodes across the 16 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
+`marrow.SimHost` implements all 233 opcodes across the 16 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
 
 ```blood title=coords/tests.blood
 namespace coords

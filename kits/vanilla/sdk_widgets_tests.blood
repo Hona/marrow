@@ -901,6 +901,8 @@ priv layer VtestFracUi(
     fn recipes(start: u32, mut out: [marrow.RecipeInfo]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.recipes(start, mut out) } }
     fn recipe_ingredient(id: u32, index: u32, mut out: [u64]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.recipe_ingredient(id, index, mut out) } }
     fn server_address(mut out: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.server_address(mut out) } }
+    fn sign_editor() -> Option<(i32, i32, i32, bool)> { provide { marrow.SimHost(s) } { marrow.Ui.sign_editor() } }
+    fn book_editor() -> bool { provide { marrow.SimHost(s) } { marrow.Ui.book_editor() } }
 }
 
 priv fn vtest_assert_sharp_nine_slices(st: marrow.SimState, max_x: f32, max_y: f32) {
@@ -1216,6 +1218,8 @@ priv layer VtestClipUi(
     fn recipes(start: u32, mut out: [marrow.RecipeInfo]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.recipes(start, mut out) } }
     fn recipe_ingredient(id: u32, index: u32, mut out: [u64]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.recipe_ingredient(id, index, mut out) } }
     fn server_address(mut out: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.server_address(mut out) } }
+    fn sign_editor() -> Option<(i32, i32, i32, bool)> { provide { marrow.SimHost(s) } { marrow.Ui.sign_editor() } }
+    fn book_editor() -> bool { provide { marrow.SimHost(s) } { marrow.Ui.book_editor() } }
 }
 
 priv fn vtest_assert_tooltip_clipped_before_pop(tr: std.sync.Shared<std.sync.Mutex<VtestClipTrace>>, expected: marrow.Rect) {

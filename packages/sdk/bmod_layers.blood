@@ -984,6 +984,26 @@ priv fn bmod_call_bool_str(ctx: VtableCallCtx, svc_id: u32, op: u32, s: str) -> 
     bmod_call_bool(ctx, svc_id, op, req.view_of())
 }
 
+priv fn bmod_call_bool_u32_str(ctx: VtableCallCtx, svc_id: u32, op: u32, tag: u32, s: str) -> bool needs { VtableInvoker } {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    if n <= 256u64 {
+        let stack_req: [u8; 264] = [0u8; 264]
+        wire.put_u32_le(mut stack_req, 0u64, tag)
+        wire.put_u32_le(mut stack_req, 4u64, n.to_u32())
+        if n > 0u64 {
+            let _: u64 = copy_bytes_into(raw, mut stack_req[8u64..(8u64 + n)])
+        }
+        return bmod_call_bool(ctx, svc_id, op, stack_req[0u64..(8u64 + n)])
+    }
+    let req: Vec<u8> = Vec.filled<u8>(8u64 + n, 0u8)
+    let rv = req.view_of_mut()
+    wire.put_u32_le(mut rv, 0u64, tag)
+    wire.put_u32_le(mut rv, 4u64, n.to_u32())
+    let _: u64 = copy_bytes_into(raw, mut rv[8u64..(8u64 + n)])
+    bmod_call_bool(ctx, svc_id, op, req.view_of())
+}
+
 priv fn bmod_call_u8(ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8]) -> u8 needs { VtableInvoker } {
     let out: [u8; 1] = [0u8; 1]
     let .Some(n) = bmod_call_fixed(ctx, svc_id, op, in_bytes, mut out) else { return 0u8 }
@@ -2383,6 +2403,27 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         }
         let _w: u64 = copy_bytes_into(resp[8u64..(8u64 + copied)], mut out)
         full_len
+    }
+    fn sign_editor() -> Option<(i32, i32, i32, bool)> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return .None
+        }
+        let req: [u8; 0] = []
+        let resp: [u8; 16] = [0u8; 16]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_SIGN_EDITOR, req, mut resp) else {
+            return .None
+        }
+        if n != SIGN_EDITOR_WIRE_BYTES {
+            return .None
+        }
+        decode_sign_editor(resp)
+    }
+    fn book_editor() -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return false
+        }
+        let req: [u8; 0] = []
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_BOOK_EDITOR, req)
     }
 }
 
@@ -4784,6 +4825,43 @@ pub layer BmodInputWriteLayer(ctx: VtableCallCtx): InputWrite needs { VtableInvo
         let req: [u8; 0] = []
         bmod_call_bool(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_LEAVE_BED, req)
     }
+    fn sign_set_line(line: u32, text: str) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return false
+        }
+        let raw: [u8] = text
+        if line >= SIGN_LINES || !sign_line_valid(raw) {
+            return false
+        }
+        bmod_call_bool_u32_str(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_SIGN_SET_LINE, line, text)
+    }
+    fn sign_done() -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return false
+        }
+        let req: [u8; 0] = []
+        bmod_call_bool(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_SIGN_DONE, req)
+    }
+    fn book_set_page(page: u32, text: str) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return false
+        }
+        let raw: [u8] = text
+        if page >= BOOK_MAX_PAGES || !book_page_valid(raw) {
+            return false
+        }
+        bmod_call_bool_u32_str(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_BOOK_SET_PAGE, page, text)
+    }
+    fn book_done(title: str) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return false
+        }
+        let raw: [u8] = title
+        if !book_title_valid(raw) {
+            return false
+        }
+        bmod_call_bool_str(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_BOOK_DONE, title)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4836,6 +4914,23 @@ pub layer BmodMenuWriteLayer(ctx: VtableCallCtx): MenuWrite needs { VtableInvoke
         wire.put_i32_le(mut req, 0u64, container_id)
         wire.put_u32_le(mut req, 4u64, offer_index)
         bmod_call_bool(ctx, abi_vtable.SVC_MENU_WRITE, OP_MW_MENU_SELECT_TRADE, req)
+    }
+    fn menu_rename(container_id: i32, name: str) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_MENU_WRITE) {
+            return false
+        }
+        let raw: [u8] = name
+        if !anvil_name_valid(raw) {
+            return false
+        }
+        let n: u64 = raw.len()
+        let req: [u8; 158] = [0u8; 158]
+        wire.put_i32_le(mut req, 0u64, container_id)
+        wire.put_u32_le(mut req, 4u64, n.to_u32())
+        if n > 0u64 {
+            let _: u64 = copy_bytes_into(raw, mut req[8u64..(8u64 + n)])
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_MENU_WRITE, OP_MW_MENU_RENAME, req[0u64..(8u64 + n)])
     }
 }
 

@@ -191,6 +191,10 @@ pub const OP_UI_RECIPES: u32 = 0x0534u32
 pub const OP_UI_RECIPE_INGREDIENT: u32 = 0x0535u32
 /// Generated SDK vtable opcode for `OP_UI_SERVER_ADDRESS`.
 pub const OP_UI_SERVER_ADDRESS: u32 = 0x0536u32
+/// Generated SDK vtable opcode for `OP_UI_SIGN_EDITOR`.
+pub const OP_UI_SIGN_EDITOR: u32 = 0x0537u32
+/// Generated SDK vtable opcode for `OP_UI_BOOK_EDITOR`.
+pub const OP_UI_BOOK_EDITOR: u32 = 0x0538u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -421,6 +425,14 @@ pub const OP_INPUT_WRITE_TURN_VIEW: u32 = 0x0B03u32
 pub const OP_INPUT_WRITE_RESPAWN: u32 = 0x0B04u32
 /// Generated SDK vtable opcode for `OP_INPUT_WRITE_LEAVE_BED`.
 pub const OP_INPUT_WRITE_LEAVE_BED: u32 = 0x0B05u32
+/// Generated SDK vtable opcode for `OP_INPUT_WRITE_SIGN_SET_LINE`.
+pub const OP_INPUT_WRITE_SIGN_SET_LINE: u32 = 0x0B06u32
+/// Generated SDK vtable opcode for `OP_INPUT_WRITE_SIGN_DONE`.
+pub const OP_INPUT_WRITE_SIGN_DONE: u32 = 0x0B07u32
+/// Generated SDK vtable opcode for `OP_INPUT_WRITE_BOOK_SET_PAGE`.
+pub const OP_INPUT_WRITE_BOOK_SET_PAGE: u32 = 0x0B08u32
+/// Generated SDK vtable opcode for `OP_INPUT_WRITE_BOOK_DONE`.
+pub const OP_INPUT_WRITE_BOOK_DONE: u32 = 0x0B09u32
 /// Generated SDK vtable opcode for `OP_MW_MENU_CLICK`.
 pub const OP_MW_MENU_CLICK: u32 = 0x0C01u32
 /// Generated SDK vtable opcode for `OP_MW_MENU_BUTTON`.
@@ -429,6 +441,8 @@ pub const OP_MW_MENU_BUTTON: u32 = 0x0C02u32
 pub const OP_MW_MENU_PLACE_RECIPE: u32 = 0x0C03u32
 /// Generated SDK vtable opcode for `OP_MW_MENU_SELECT_TRADE`.
 pub const OP_MW_MENU_SELECT_TRADE: u32 = 0x0C04u32
+/// Generated SDK vtable opcode for `OP_MW_MENU_RENAME`.
+pub const OP_MW_MENU_RENAME: u32 = 0x0C05u32
 /// Generated SDK vtable opcode for `OP_AUDIO_STREAM_OPEN`.
 pub const OP_AUDIO_STREAM_OPEN: u32 = 0x0D01u32
 /// Generated SDK vtable opcode for `OP_AUDIO_STREAM_WRITE`.
@@ -463,17 +477,18 @@ pub const SDK_SERVICE_COUNT: u32 = 16u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 226u32
+pub const SDK_OP_COUNT: u32 = 233u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x67E8573C303F5493u64
+pub const SDK_SCHEMA_HASH: u64 = 0xF8D420A21541E146u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[17,12,3,4,4,54,25,42,32,5,6,5,4,6,5,2]"
+pub const SDK_OP_COUNTS_JSON: str = "[17,12,3,4,4,56,25,42,32,5,6,9,5,6,5,2]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0xF8D420A21541E146u64 => true,
         0x67E8573C303F5493u64 => true,
         0x50A7C72DFA9E73EAu64 => true,
         0xA4A286F2EE2BEE32u64 => true,
@@ -517,14 +532,14 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 3u32,
         3u32 => 4u32,
         4u32 => 4u32,
-        5u32 => 54u32,
+        5u32 => 56u32,
         6u32 => 25u32,
         7u32 => 42u32,
         8u32 => 32u32,
         9u32 => 5u32,
         10u32 => 6u32,
-        11u32 => 5u32,
-        12u32 => 4u32,
+        11u32 => 9u32,
+        12u32 => 5u32,
         13u32 => 6u32,
         14u32 => 5u32,
         15u32 => 2u32,

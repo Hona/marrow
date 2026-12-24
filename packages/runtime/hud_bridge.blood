@@ -19,6 +19,30 @@ pub const MHD1_OP_BOSS_BARS: u32 = 2u32
 pub const MHD1_OP_SIDEBAR: u32 = 3u32
 /// `MHD1` opcode: replace the connected remote server address (`12 + addr_len B`, `0` clears).
 pub const MHD1_OP_SERVER_ADDRESS: u32 = 4u32
+/// `MHD1` opcode: replace the active vanilla sign/book editor screen state (`32 B`).
+pub const MHD1_OP_SCREEN_EDITOR: u32 = 5u32
+/// Exact byte size of one `MHD1_OP_SCREEN_EDITOR` record.
+pub const MHD1_SCREEN_EDITOR_BYTES: u64 = 32u64
+/// `ScreenEditorState.kind`: no vanilla sign or book editor screen is open.
+pub const SCREEN_EDITOR_NONE: u8 = 0u8
+/// `ScreenEditorState.kind`: `AbstractSignEditScreen` is open.
+pub const SCREEN_EDITOR_SIGN: u8 = 1u8
+/// `ScreenEditorState.kind`: `BookEditScreen` is open.
+pub const SCREEN_EDITOR_BOOK: u8 = 2u8
+/// `MHD1_OP_SCREEN_EDITOR` flag bit 0: editing the front face of a sign (`SCREEN_EDITOR_SIGN` only).
+pub const SCREEN_EDITOR_FLAG_FRONT: u8 = 1u8
+/// `CMD_OPEN_SCREEN` flag bit 4 (without bit 0): queued vanilla sign/book editor text action.
+pub const RT_SCREEN_CMD_TEXT: u16 = 16u16
+/// Fixed header byte size of a `CMD_OPEN_SCREEN` (`RT_SCREEN_CMD_TEXT`) payload before UTF-8 bytes.
+pub const SCREEN_TEXT_HDR_BYTES: u64 = 16u64
+/// `RT_SCREEN_CMD_TEXT` action opcode for `InputWrite.sign_set_line`.
+pub const SCREEN_TEXT_OP_SIGN_SET_LINE: u16 = 1u16
+/// `RT_SCREEN_CMD_TEXT` action opcode for `InputWrite.sign_done`.
+pub const SCREEN_TEXT_OP_SIGN_DONE: u16 = 2u16
+/// `RT_SCREEN_CMD_TEXT` action opcode for `InputWrite.book_set_page`.
+pub const SCREEN_TEXT_OP_BOOK_SET_PAGE: u16 = 3u16
+/// `RT_SCREEN_CMD_TEXT` action opcode for `InputWrite.book_done`.
+pub const SCREEN_TEXT_OP_BOOK_DONE: u16 = 4u16
 /// Fixed header byte size of one `MHD1_OP_MESSAGE` record before its UTF-8 text payload.
 pub const MHD1_MSG_HEADER_BYTES: u64 = 40u64
 /// Fixed header byte size of `MHD1_OP_BOSS_BARS` and `MHD1_OP_SIDEBAR` records.
@@ -68,7 +92,56 @@ pub struct HudSidebarEntry {
     pub score: i32
 }
 
-/// Mirrored client HUD read state (bounded message ring, boss bars, and sidebar lines).
+/// Mirrored active vanilla sign or book editor screen state (`MHD1_OP_SCREEN_EDITOR`).
+@derive(Copy, Eq)
+pub struct ScreenEditorState {
+    /// Active editor kind (`SCREEN_EDITOR_NONE`, `SCREEN_EDITOR_SIGN`, or `SCREEN_EDITOR_BOOK`).
+    pub kind: u8
+    /// Whether the front face is being edited (meaningful only when `kind == SCREEN_EDITOR_SIGN`).
+    pub front: bool
+    /// Monotonic non-zero host screen-instance generation (`0` when `kind == SCREEN_EDITOR_NONE`).
+    pub gen: u64
+    /// Sign block X coordinate (`0` unless `kind == SCREEN_EDITOR_SIGN`).
+    pub x: i32
+    /// Sign block Y coordinate (`0` unless `kind == SCREEN_EDITOR_SIGN`).
+    pub y: i32
+    /// Sign block Z coordinate (`0` unless `kind == SCREEN_EDITOR_SIGN`).
+    pub z: i32
+}
+
+/// Returns a closed `ScreenEditorState` (`kind == SCREEN_EDITOR_NONE`, `gen == 0`).
+@budget(max_heap_allocs: 0)
+pub fn rt_screen_editor_none() -> ScreenEditorState {
+    ScreenEditorState {
+        kind: SCREEN_EDITOR_NONE,
+        front: false,
+        gen: 0u64,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+    }
+}
+
+/// One validated, mod-slot-tagged sign/book editor action awaiting FIFO flush on `clientCmd`.
+@derive(Copy, Eq)
+pub struct PendingScreenText {
+    /// Owning dynamic mod slot (`0..MAX_MOD_SLOTS`).
+    pub mod_slot: u32
+    /// Action opcode (`SCREEN_TEXT_OP_*`).
+    pub op: u16
+    /// Target line (`0..4`) or page (`0..100`), or `0` for `*_DONE`.
+    pub index: u16
+    /// Required `ScreenEditorState.kind` captured at enqueue time.
+    pub editor_kind: u8
+    /// Required `ScreenEditorState.gen` captured at enqueue time.
+    pub screen_gen: u64
+    /// Byte offset into `HudMirrorState.pending_text_bytes`.
+    pub text_off: u32
+    /// UTF-8 payload byte length inside `HudMirrorState.pending_text_bytes`.
+    pub text_len: u32
+}
+
+/// Mirrored client HUD read state (bounded message ring, boss bars, sidebar lines, and vanilla text editor state).
 pub struct HudMirrorState {
     /// Circular backing buffer of retained client messages (capped at `marrow.CLIENT_MESSAGE_RING_CAP`).
     pub messages: Vec<HudMsgEntry>
@@ -82,6 +155,14 @@ pub struct HudMirrorState {
     pub sidebar: Vec<HudSidebarEntry>
     /// Connected remote server address UTF-8 bytes (empty in singleplayer/disconnected; capped at `marrow.SERVER_ADDRESS_MAX_BYTES`).
     pub server_address: Vec<u8>
+    /// Currently open vanilla sign or book editor screen state (`MHD1_OP_SCREEN_EDITOR`).
+    pub editor: ScreenEditorState
+    /// Bounded FIFO queue of pending `InputWrite` sign/book editor actions (capped at `marrow.SCREEN_TEXT_MAX_PENDING`).
+    pub pending_text: Vec<PendingScreenText>
+    /// Flat UTF-8 payload storage referenced by `pending_text` entries.
+    pub pending_text_bytes: Vec<u8>
+    /// Sum of `text_len` across live `pending_text` entries (capped at `marrow.SCREEN_TEXT_MAX_PENDING_BYTES`).
+    pub pending_text_live_bytes: u64
 }
 
 /// Bounded circular ring of mirrored `marrow.BlockChange` records (capped at `marrow.BLOCK_CHANGE_RING_CAP`).
@@ -103,6 +184,10 @@ pub fn rt_hud_state_new() -> HudMirrorState {
         boss_bars: Vec.new<HudBossBarEntry>(),
         sidebar: Vec.new<HudSidebarEntry>(),
         server_address: Vec.new<u8>(),
+        editor: rt_screen_editor_none(),
+        pending_text: Vec.new<PendingScreenText>(),
+        pending_text_bytes: Vec.new<u8>(),
+        pending_text_live_bytes: 0u64,
     }
 }
 
@@ -123,6 +208,367 @@ pub fn rt_hud_clear_local(mut b: HostBridge) {
     b.hud.boss_bars.clear()
     b.hud.sidebar.clear()
     b.hud.server_address.clear()
+    b.hud.editor = rt_screen_editor_none()
+    rt_hud_clear_pending_text(mut b.hud)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_hud_clear_pending_text(mut st: HudMirrorState) {
+    st.pending_text.clear()
+    st.pending_text_bytes.clear()
+    st.pending_text_live_bytes = 0u64
+}
+
+/// Clears all queued `InputWrite` sign/book editor actions on `b` without altering `b.hud.editor`.
+@budget(max_heap_allocs: 0)
+pub fn rt_screen_text_clear(mut b: HostBridge) {
+    rt_hud_clear_pending_text(mut b.hud)
+}
+
+/// Clears the mirrored sign/book editor state and drops all queued sign/book editor actions on `b`.
+@budget(max_heap_allocs: 0)
+pub fn rt_screen_editor_clear_local(mut b: HostBridge) {
+    b.hud.editor = rt_screen_editor_none()
+    rt_hud_clear_pending_text(mut b.hud)
+}
+
+/// Drops all queued `InputWrite` sign/book editor actions owned by `slot`, preserving FIFO order.
+/// Returns the number of dropped actions.
+@budget(max_heap_allocs: 0)
+pub fn rt_screen_text_drop_slot(mut b: HostBridge, slot: u32) -> u32 {
+    let n: u64 = b.hud.pending_text.len()
+    if n == 0u64 {
+        return 0u32
+    }
+    let w: u64 = 0u64
+    let r: u64 = 0u64
+    let dropped: u32 = 0u32
+    while r < n {
+        let act: PendingScreenText = b.hud.pending_text[r]
+        if act.mod_slot == slot {
+            dropped += 1u32
+            let tlen: u64 = act.text_len.to_u64()
+            if b.hud.pending_text_live_bytes >= tlen {
+                b.hud.pending_text_live_bytes -= tlen
+            } else {
+                b.hud.pending_text_live_bytes = 0u64
+            }
+        } else {
+            if w != r {
+                b.hud.pending_text[w] = act
+            }
+            w += 1u64
+        }
+        r += 1u64
+    }
+    if w == 0u64 {
+        rt_hud_clear_pending_text(mut b.hud)
+        return dropped
+    }
+    while b.hud.pending_text.len() > w {
+        let _ = try { b.hud.pending_text.pop()? } catch { NotFound { .. } => PendingScreenText {
+            mod_slot: 0u32, op: 0u16, index: 0u16, editor_kind: 0u8,
+            screen_gen: 0u64, text_off: 0u32, text_len: 0u32,
+        } }
+    }
+    dropped
+}
+
+/// Encodes one 32-byte `MHD1_OP_SCREEN_EDITOR` record into `out`.
+/// Returns `true` when written, or `false` when `out` is too small or `ed` is invalid.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_encode_screen_editor(mut out: [u8], ed: ScreenEditorState) -> bool {
+    if out.len() < MHD1_SCREEN_EDITOR_BYTES || ed.kind > SCREEN_EDITOR_BOOK {
+        return false
+    }
+    if ed.kind == SCREEN_EDITOR_NONE && ed.gen != 0u64 {
+        return false
+    }
+    if ed.kind != SCREEN_EDITOR_NONE && ed.gen == 0u64 {
+        return false
+    }
+    let is_sign: bool = ed.kind == SCREEN_EDITOR_SIGN
+    wire.put_u32_le(mut out, 0u64, MHD1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MHD1_OP_SCREEN_EDITOR)
+    wire.put_u64_le(mut out, 8u64, ed.gen)
+    wire.put_i32_le(mut out, 16u64, if is_sign { ed.x } else { 0i32 })
+    wire.put_i32_le(mut out, 20u64, if is_sign { ed.y } else { 0i32 })
+    wire.put_i32_le(mut out, 24u64, if is_sign { ed.z } else { 0i32 })
+    out[28u64] = ed.kind
+    out[29u64] = if is_sign && ed.front { SCREEN_EDITOR_FLAG_FRONT } else { 0u8 }
+    out[30u64] = 0u8
+    out[31u64] = 0u8
+    true
+}
+
+/// Encodes one `CMD_OPEN_SCREEN` (`RT_SCREEN_CMD_TEXT`) payload (`16 + text.len()` bytes) into `out`.
+/// Returns bytes written, or `0` when `out` is too small or `screen_gen == 0`.
+@budget(max_heap_allocs: 0)
+pub fn rt_screen_text_encode_payload(
+    mut out: [u8],
+    op: u16,
+    index: u16,
+    screen_gen: u64,
+    text: [u8],
+) -> u64 {
+    if screen_gen == 0u64 || text.len() > marrow.BOOK_PAGE_MAX_BYTES {
+        return 0u64
+    }
+    let total: u64 = SCREEN_TEXT_HDR_BYTES + text.len()
+    if out.len() < total {
+        return 0u64
+    }
+    wire.put_u16_le(mut out, 0u64, op)
+    wire.put_u16_le(mut out, 2u64, index)
+    wire.put_u32_le(mut out, 4u64, text.len().to_u32())
+    wire.put_u64_le(mut out, 8u64, screen_gen)
+    let i: u64 = 0u64
+    while i < text.len() {
+        out[SCREEN_TEXT_HDR_BYTES + i] = text[i]
+        i += 1u64
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_screen_text_compact_bytes(mut st: HudMirrorState) {
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = st.pending_text.len()
+    while i < n {
+        let act: PendingScreenText = st.pending_text[i]
+        let off: u64 = act.text_off.to_u64()
+        let len: u64 = act.text_len.to_u64()
+        if len > 0u64 && off <= st.pending_text_bytes.len() && len <= st.pending_text_bytes.len() - off {
+            if w != off {
+                let k: u64 = 0u64
+                while k < len {
+                    st.pending_text_bytes[w + k] = st.pending_text_bytes[off + k]
+                    k += 1u64
+                }
+            }
+            st.pending_text[i] = PendingScreenText {
+                mod_slot: act.mod_slot,
+                op: act.op,
+                index: act.index,
+                editor_kind: act.editor_kind,
+                screen_gen: act.screen_gen,
+                text_off: w.to_u32(),
+                text_len: act.text_len,
+            }
+            w += len
+        } else {
+            st.pending_text[i] = PendingScreenText {
+                mod_slot: act.mod_slot,
+                op: act.op,
+                index: act.index,
+                editor_kind: act.editor_kind,
+                screen_gen: act.screen_gen,
+                text_off: 0u32,
+                text_len: 0u32,
+            }
+        }
+        i += 1u64
+    }
+    while st.pending_text_bytes.len() > w {
+        let _ = try { st.pending_text_bytes.pop()? } catch { NotFound { .. } => 0u8 }
+    }
+    st.pending_text_live_bytes = w
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_screen_text_marrow_screen_blocks(b: HostBridge) -> bool needs { sys.SysC } {
+    if rt_bridge_has_marrow_screen(b) {
+        return true
+    }
+    if b.frame_addr != 0u64 {
+        let shown: u32 = raw_read_u32(b.frame_addr + wire.HF_MC_SCREEN_OPEN)
+        if (shown & RT_MC_SCREEN_MARROW) != 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rt_screen_text_enqueue(
+    mut b: HostBridge,
+    mod_slot: u32,
+    need_kind: u8,
+    op: u16,
+    index: u16,
+    text: [u8],
+) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS || rt_screen_text_marrow_screen_blocks(b) {
+        return false
+    }
+    if b.hud.editor.kind != need_kind || b.hud.editor.gen == 0u64 {
+        return false
+    }
+    if b.hud.pending_text.len() >= marrow.SCREEN_TEXT_MAX_PENDING {
+        return false
+    }
+    let tlen: u64 = text.len()
+    if tlen > marrow.SCREEN_TEXT_MAX_PENDING_BYTES
+        || b.hud.pending_text_live_bytes > marrow.SCREEN_TEXT_MAX_PENDING_BYTES - tlen
+    {
+        return false
+    }
+    if b.hud.pending_text_bytes.len() > marrow.SCREEN_TEXT_MAX_PENDING_BYTES - tlen {
+        rt_screen_text_compact_bytes(mut b.hud)
+        if b.hud.pending_text_bytes.len() > marrow.SCREEN_TEXT_MAX_PENDING_BYTES - tlen {
+            return false
+        }
+    }
+    let off: u64 = b.hud.pending_text_bytes.len()
+    let i: u64 = 0u64
+    while i < tlen {
+        b.hud.pending_text_bytes.push(text[i])
+        i += 1u64
+    }
+    b.hud.pending_text_live_bytes += tlen
+    b.hud.pending_text.push(PendingScreenText {
+        mod_slot,
+        op,
+        index,
+        editor_kind: need_kind,
+        screen_gen: b.hud.editor.gen,
+        text_off: off.to_u32(),
+        text_len: tlen.to_u32(),
+    })
+    true
+}
+
+/// Validates and enqueues an `InputWrite.sign_set_line` action owned by `mod_slot`.
+pub fn rt_screen_text_enqueue_sign_line(
+    mut b: HostBridge,
+    mod_slot: u32,
+    line: u32,
+    text: [u8],
+) -> bool needs { sys.SysC } {
+    if line >= marrow.SIGN_LINES || !marrow.sign_line_valid(text) {
+        return false
+    }
+    rt_screen_text_enqueue(mut b, mod_slot, SCREEN_EDITOR_SIGN, SCREEN_TEXT_OP_SIGN_SET_LINE, line.to_u16(), text)
+}
+
+/// Validates and enqueues an `InputWrite.sign_done` action owned by `mod_slot`.
+pub fn rt_screen_text_enqueue_sign_done(mut b: HostBridge, mod_slot: u32) -> bool needs { sys.SysC } {
+    let empty: [u8; 0] = []
+    rt_screen_text_enqueue(mut b, mod_slot, SCREEN_EDITOR_SIGN, SCREEN_TEXT_OP_SIGN_DONE, 0u16, empty)
+}
+
+/// Validates and enqueues an `InputWrite.book_set_page` action owned by `mod_slot`.
+pub fn rt_screen_text_enqueue_book_page(
+    mut b: HostBridge,
+    mod_slot: u32,
+    page: u32,
+    text: [u8],
+) -> bool needs { sys.SysC } {
+    if page >= marrow.BOOK_MAX_PAGES || !marrow.book_page_valid(text) {
+        return false
+    }
+    rt_screen_text_enqueue(mut b, mod_slot, SCREEN_EDITOR_BOOK, SCREEN_TEXT_OP_BOOK_SET_PAGE, page.to_u16(), text)
+}
+
+/// Validates and enqueues an `InputWrite.book_done` action owned by `mod_slot`.
+pub fn rt_screen_text_enqueue_book_done(
+    mut b: HostBridge,
+    mod_slot: u32,
+    title: [u8],
+) -> bool needs { sys.SysC } {
+    if !marrow.book_title_valid(title) {
+        return false
+    }
+    rt_screen_text_enqueue(mut b, mod_slot, SCREEN_EDITOR_BOOK, SCREEN_TEXT_OP_BOOK_DONE, 0u16, title)
+}
+
+/// Flushes queued `InputWrite` sign/book editor actions in FIFO order as `CMD_OPEN_SCREEN`
+/// (`RT_SCREEN_CMD_TEXT`) records on the client command ring.
+///
+/// Drops queued items when the mirrored editor screen closes or changes `(kind, gen)`, or when a
+/// Marrow screen is open. Retains unsent items in FIFO order when the client ring is unbound or
+/// full. Returns the number of records pushed.
+pub fn rt_flush_pending_screen_text(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.hud.pending_text.len() == 0u64 || b.is_server_hook {
+        return 0u64
+    }
+    let _synced: u32 = rt_sync_hud_mirror_from_bridge(mut b)
+    if b.hud.editor.kind == SCREEN_EDITOR_NONE
+        || b.hud.editor.gen == 0u64
+        || rt_screen_text_marrow_screen_blocks(b)
+    {
+        rt_hud_clear_pending_text(mut b.hud)
+        return 0u64
+    }
+    if b.ring_routes.is_dual && b.ring_routes.client_cmd == 0u64 {
+        return 0u64
+    }
+    if !b.ring_routes.is_dual && b.cmd_ring_addr == 0u64 && b.ring_routes.legacy_cmd == 0u64 {
+        return 0u64
+    }
+    let sent: u64 = 0u64
+    let idx: u64 = 0u64
+    let n: u64 = b.hud.pending_text.len()
+    let stack_buf: [u8; 272] = [0u8; 272]
+    let heap_buf: Vec<u8> = Vec.new<u8>()
+    while idx < n {
+        let act: PendingScreenText = b.hud.pending_text[idx]
+        let tlen: u64 = act.text_len.to_u64()
+        let off: u64 = act.text_off.to_u64()
+        if act.editor_kind != b.hud.editor.kind
+            || act.screen_gen != b.hud.editor.gen
+            || off > b.hud.pending_text_bytes.len()
+            || tlen > b.hud.pending_text_bytes.len() - off
+        {
+            if b.hud.pending_text_live_bytes >= tlen {
+                b.hud.pending_text_live_bytes -= tlen
+            } else {
+                b.hud.pending_text_live_bytes = 0u64
+            }
+            idx += 1u64
+            continue
+        }
+        let text_slice: [u8] = b.hud.pending_text_bytes.view_of()[off..(off + tlen)]
+        let need: u64 = SCREEN_TEXT_HDR_BYTES + tlen
+        let pushed: bool = if need <= 272u64 {
+            let plen: u64 = rt_screen_text_encode_payload(mut stack_buf, act.op, act.index, act.screen_gen, text_slice)
+            plen == need && rt_bridge_cmd_push(b, wire.CMD_OPEN_SCREEN, RT_SCREEN_CMD_TEXT, stack_buf[0u64..plen])
+        } else {
+            if heap_buf.len() < need {
+                heap_buf = Vec.filled<u8>(need, 0u8)
+            }
+            let hv = heap_buf.view_of_mut()
+            let plen: u64 = rt_screen_text_encode_payload(mut hv[0u64..need], act.op, act.index, act.screen_gen, text_slice)
+            plen == need && rt_bridge_cmd_push(b, wire.CMD_OPEN_SCREEN, RT_SCREEN_CMD_TEXT, heap_buf.view_of()[0u64..plen])
+        }
+        if !pushed {
+            break
+        }
+        if b.hud.pending_text_live_bytes >= tlen {
+            b.hud.pending_text_live_bytes -= tlen
+        } else {
+            b.hud.pending_text_live_bytes = 0u64
+        }
+        sent += 1u64
+        idx += 1u64
+    }
+    if idx >= n {
+        rt_hud_clear_pending_text(mut b.hud)
+    } else if idx > 0u64 {
+        let rem: u64 = n - idx
+        let k: u64 = 0u64
+        while k < rem {
+            b.hud.pending_text[k] = b.hud.pending_text[idx + k]
+            k += 1u64
+        }
+        while b.hud.pending_text.len() > rem {
+            let _ = try { b.hud.pending_text.pop()? } catch { NotFound { .. } => PendingScreenText {
+                mod_slot: 0u32, op: 0u16, index: 0u16, editor_kind: 0u8,
+                screen_gen: 0u64, text_off: 0u32, text_len: 0u32,
+            } }
+        }
+    }
+    sent
 }
 
 /// Clears all retained mirrored block changes on `b`.
@@ -256,6 +702,8 @@ pub fn rt_hud_apply_record(mut st: HudMirrorState, src: [u8]) -> bool {
         st.boss_bars.clear()
         st.sidebar.clear()
         st.server_address.clear()
+        st.editor = rt_screen_editor_none()
+        rt_hud_clear_pending_text(mut st)
         return true
     }
     if op == MHD1_OP_MESSAGE {
@@ -433,6 +881,45 @@ pub fn rt_hud_apply_record(mut st: HudMirrorState, src: [u8]) -> bool {
         st.server_address.clear()
         if alen > 0u64 {
             st.server_address = rt_hud_copy_vec(payload)
+        }
+        return true
+    }
+    if op == MHD1_OP_SCREEN_EDITOR {
+        if src.len() != MHD1_SCREEN_EDITOR_BYTES {
+            return false
+        }
+        let gen: u64 = wire.get_u64_le(src, 8u64)
+        let x: i32 = wire.get_i32_le(src, 16u64)
+        let y: i32 = wire.get_i32_le(src, 20u64)
+        let z: i32 = wire.get_i32_le(src, 24u64)
+        let kind: u8 = src[28u64]
+        let flags: u8 = src[29u64]
+        if src[30u64] != 0u8 || src[31u64] != 0u8 || kind > SCREEN_EDITOR_BOOK {
+            return false
+        }
+        if kind == SCREEN_EDITOR_NONE {
+            if gen != 0u64 || flags != 0u8 || x != 0i32 || y != 0i32 || z != 0i32 {
+                return false
+            }
+        } else if kind == SCREEN_EDITOR_SIGN {
+            if gen == 0u64 || (flags & (~SCREEN_EDITOR_FLAG_FRONT)) != 0u8 {
+                return false
+            }
+        } else {
+            if gen == 0u64 || flags != 0u8 || x != 0i32 || y != 0i32 || z != 0i32 {
+                return false
+            }
+        }
+        if st.editor.kind != kind || st.editor.gen != gen {
+            rt_hud_clear_pending_text(mut st)
+        }
+        st.editor = ScreenEditorState {
+            kind,
+            front: kind == SCREEN_EDITOR_SIGN && (flags & SCREEN_EDITOR_FLAG_FRONT) != 0u8,
+            gen,
+            x,
+            y,
+            z,
         }
         return true
     }

@@ -22,6 +22,7 @@ public final class Mc264Hooks {
 
     public static final String ADAPTER = "com/marrow/mc264/Mc264Adapter";
     public static final String CREATIVE_TAB_PAGES = "com/marrow/mc264/CreativeTabPages";
+    public static final String SCREEN_TEXT = "com/marrow/mc264/Mc264ScreenText";
     public static final String BRIDGE = "com/marrow/bridge/MarrowBridge";
     public static final String ENTITY_MOVES = "com/marrow/mc264/EntityMoves";
 
@@ -69,6 +70,10 @@ public final class Mc264Hooks {
     public static final String CLS_CREATIVE_MODE_TABS = "net/minecraft/world/item/CreativeModeTabs";
     public static final String CLS_CREATIVE_SCREEN =
         "net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen";
+    public static final String CLS_ABSTRACT_SIGN_EDIT_SCREEN =
+        "net/minecraft/client/gui/screens/inventory/AbstractSignEditScreen";
+    public static final String CLS_BOOK_EDIT_SCREEN =
+        "net/minecraft/client/gui/screens/inventory/BookEditScreen";
     public static final String CLS_TAB_NAV_BAR = "net/minecraft/client/gui/components/tabs/TabNavigationBar";
     public static final String CLS_DYNAMIC_ATLAS_ALLOCATOR =
         "net/minecraft/client/gui/render/DynamicAtlasAllocator";
@@ -704,6 +709,28 @@ public final class Mc264Hooks {
                 CREATIVE_TAB_PAGES, "onRemoved",
                 "(Lnet/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen;)V",
                 Arg.THIS)
+        )),
+        Map.entry(CLS_ABSTRACT_SIGN_EDIT_SCREEN, List.of(
+            Hook.tail(
+                "init", "()V",
+                SCREEN_TEXT, "onSignEditInit",
+                "(Lnet/minecraft/client/gui/screens/inventory/AbstractSignEditScreen;Lnet/minecraft/world/level/block/entity/SignBlockEntity;Lnet/minecraft/world/level/block/entity/SignTextSlot;)V",
+                Arg.THIS,
+                Arg.field(CLS_ABSTRACT_SIGN_EDIT_SCREEN, "sign", "Lnet/minecraft/world/level/block/entity/SignBlockEntity;"),
+                Arg.field(CLS_ABSTRACT_SIGN_EDIT_SCREEN, "slot", "Lnet/minecraft/world/level/block/entity/SignTextSlot;")),
+            Hook.tail(
+                "removed", "()V",
+                SCREEN_TEXT, "onSignEditRemoved",
+                "(Lnet/minecraft/client/gui/screens/inventory/AbstractSignEditScreen;)V",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_BOOK_EDIT_SCREEN, List.of(
+            Hook.tail(
+                "updatePageContent", "()V",
+                SCREEN_TEXT, "onBookPageUpdated",
+                "(Lnet/minecraft/client/gui/screens/inventory/BookEditScreen;I)V",
+                Arg.THIS,
+                Arg.field(CLS_BOOK_EDIT_SCREEN, "currentPage", "I"))
         )),
         Map.entry(CLS_DYNAMIC_ATLAS_ALLOCATOR, List.of(
             Hook.tailFilterReturn(

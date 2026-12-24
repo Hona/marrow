@@ -4903,6 +4903,25 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         full_len
     }
+    fn sign_editor() -> Option<(i32, i32, i32, bool)> {
+        std.sync.Shared.with_mutex<SimState, Option<(i32, i32, i32, bool)>>(
+            s,
+            |mut st: SimState| -> Option<(i32, i32, i32, bool)> {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                    return .None
+                }
+                st.hud.sign_editor
+            },
+        )
+    }
+    fn book_editor() -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return false
+            }
+            st.hud.book_editor_open
+        })
+    }
     fn close_screen(_player_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             st.gui_screen_open = false
@@ -5209,6 +5228,98 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_press_screen_button_locked(mut st, PLAYER_FLAG_SLEEPING)
         })
     }
+    fn sign_set_line(line: u32, text: str) -> bool {
+        let raw: [u8] = text
+        if line >= SIGN_LINES || !sign_line_valid(raw) {
+            return false
+        }
+        let copy: str = text.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT_WRITE) == 0u64 {
+                return false
+            }
+            if st.hud.sign_editor.is_none() {
+                return false
+            }
+            while st.hud.sign_editor_lines.len() < SIGN_LINES.to_u64() {
+                st.hud.sign_editor_lines.push("")
+            }
+            st.hud.sign_editor_lines[line.to_u64()] = copy.clone()
+            true
+        })
+    }
+    fn sign_done() -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT_WRITE) == 0u64 {
+                return false
+            }
+            if st.hud.sign_editor.is_none() {
+                return false
+            }
+            st.hud.sign_editor = .None
+            st.hud.sign_editor_done = true
+            if st.menu_info.is_none() && !st.hud.book_editor_open {
+                st.gui_screen_open = false
+            }
+            true
+        })
+    }
+    fn book_set_page(page: u32, text: str) -> bool {
+        let raw: [u8] = text
+        if page >= BOOK_MAX_PAGES || !book_page_valid(raw) {
+            return false
+        }
+        let copy: str = text.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT_WRITE) == 0u64 {
+                return false
+            }
+            if !st.hud.book_editor_open {
+                return false
+            }
+            let idx: u64 = page.to_u64()
+            while st.hud.book_editor_pages.len() <= idx {
+                st.hud.book_editor_pages.push("")
+            }
+            st.hud.book_editor_pages[idx] = copy.clone()
+            true
+        })
+    }
+    fn book_done(title: str) -> bool {
+        let raw: [u8] = title
+        if !book_title_valid(raw) {
+            return false
+        }
+        let is_signing: bool = raw.len() > 0u64
+        let trimmed: str = if is_signing { sim_trim_ascii_str(title) } else { "" }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT_WRITE) == 0u64 {
+                return false
+            }
+            if !st.hud.book_editor_open {
+                return false
+            }
+            if is_signing {
+                st.hud.book_editor_title = .Some(trimmed.clone())
+            } else {
+                // Match BookEditScreen.eraseEmptyTrailingPages() on unsigned Done.
+                while st.hud.book_editor_pages.len() > 0u64 {
+                    let last: u64 = st.hud.book_editor_pages.len() - 1u64
+                    if st.hud.book_editor_pages[last].len() != 0u64 {
+                        break
+                    }
+                    let _ = try { st.hud.book_editor_pages.pop()? } catch { NotFound { .. } => "" }
+                }
+                st.hud.book_editor_title = .None
+            }
+            st.hud.book_editor_open = false
+            st.hud.book_editor_done = true
+            if st.menu_info.is_none() && st.hud.sign_editor.is_none() {
+                st.gui_screen_open = false
+            }
+            true
+        })
+    }
 
     // --- 12: MenuWrite ---
     fn menu_click(container_id: i32, slot: i32, button: i32, kind: u32) -> bool {
@@ -5314,6 +5425,43 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 use_max_items: false
                 offer_index
             })
+            true
+        })
+    }
+    fn menu_rename(container_id: i32, name: str) -> bool {
+        let raw: [u8] = name
+        if !anvil_name_valid(raw) {
+            return false
+        }
+        let copy: str = name.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_MENU_WRITE) == 0u64 {
+                return false
+            }
+            let .Some(info) = st.menu_info else {
+                return false
+            }
+            if info.container_id != container_id || !menu_type_is_anvil(info.menu_type_hash) {
+                return false
+            }
+            if st.menu_slots.len() == 0u64 || stack_handle_is_empty(st.menu_slots[0u64]) {
+                return false
+            }
+            if st.menu_actions.len() >= MENU_MAX_PENDING_ACTIONS {
+                return false
+            }
+            st.menu_actions.push(SimMenuAction {
+                op: SIM_MENU_ACT_RENAME
+                mod_slot: st.active_mod_slot.to_u32()
+                container_id
+                slot: 0i32
+                button: 0i32
+                kind: 0u32
+                recipe_id: 0u32
+                use_max_items: false
+                offer_index: 0u32
+            })
+            st.menu_renamed = .Some(copy.clone())
             true
         })
     }
@@ -6117,7 +6265,10 @@ pub fn sim_set_menu(
         }
         if !same_cid {
             st.menu_actions.clear()
+            st.menu_renamed = .None
         }
+        st.hud.sign_editor = .None
+        st.hud.book_editor_open = false
         st.menu_info = .Some(info)
         st.menu_slots = move s_copy
         st.menu_carried = carried
@@ -6269,6 +6420,8 @@ pub fn sim_clear_client_hud(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.hud.boss_bars.clear()
         st.hud.sidebar.clear()
         st.hud.server_address.clear()
+        st.hud.sign_editor = .None
+        st.hud.book_editor_open = false
     })
 }
 
@@ -6425,7 +6578,142 @@ pub fn sim_close_menu(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.menu_offers.clear()
         st.menu_item_details.clear()
         st.menu_actions.clear()
+        st.menu_renamed = .None
         st.gui_screen_open = false
+    })
+}
+
+priv fn sim_trim_ascii_str(s: str) -> str {
+    let raw: [u8] = s
+    let lo: u64 = 0u64
+    let hi: u64 = raw.len()
+    while lo < hi && raw[lo] <= 0x20u8 {
+        lo += 1u64
+    }
+    while hi > lo && raw[hi - 1u64] <= 0x20u8 {
+        hi -= 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hi - lo)
+    let i: u64 = lo
+    while i < hi {
+        b.push_byte(raw[i])
+        i += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Opens a simulated vanilla sign editor (`AbstractSignEditScreen`) at `(x, y, z)` on `front`,
+/// closing any open simulated book editor and resetting the 4 editable lines to `""`.
+pub fn sim_open_sign_editor(s: std.sync.Shared<std.sync.Mutex<SimState>>, x: i32, y: i32, z: i32, front: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.hud.book_editor_open = false
+        st.hud.sign_editor = .Some((x, y, z, front))
+        st.hud.sign_editor_lines.clear()
+        let i: u32 = 0u32
+        while i < SIGN_LINES {
+            st.hud.sign_editor_lines.push("")
+            i += 1u32
+        }
+        st.hud.sign_editor_done = false
+        st.gui_screen_open = true
+    })
+}
+
+/// Closes the simulated vanilla sign editor on `s` without marking `sign_done` as submitted.
+pub fn sim_close_sign_editor(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.hud.sign_editor = .None
+        if st.menu_info.is_none() && !st.hud.book_editor_open {
+            st.gui_screen_open = false
+        }
+    })
+}
+
+/// Returns line `line` (`0..SIGN_LINES`) from the most recently opened simulated sign editor
+/// (retained after `InputWrite.sign_done()` for test assertions), or `.None` if out of range or
+/// never opened.
+pub fn sim_sign_editor_line(s: std.sync.Shared<std.sync.Mutex<SimState>>, line: u32) -> Option<str> {
+    if line >= SIGN_LINES {
+        return .None
+    }
+    std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
+        let idx: u64 = line.to_u64()
+        if idx >= st.hud.sign_editor_lines.len() {
+            return .None
+        }
+        .Some(st.hud.sign_editor_lines[idx].clone())
+    })
+}
+
+/// Returns `true` when `InputWrite.sign_done()` closed the most recently opened simulated sign editor.
+pub fn sim_sign_editor_done(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.hud.sign_editor_done
+    })
+}
+
+/// Opens a simulated vanilla writable book editor (`BookEditScreen`) with one empty page,
+/// closing any open simulated sign editor and clearing any prior signed title.
+pub fn sim_open_book_editor(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.hud.sign_editor = .None
+        st.hud.book_editor_open = true
+        st.hud.book_editor_pages.clear()
+        st.hud.book_editor_pages.push("")
+        st.hud.book_editor_title = .None
+        st.hud.book_editor_done = false
+        st.gui_screen_open = true
+    })
+}
+
+/// Closes the simulated vanilla writable book editor on `s` without marking `book_done` as submitted.
+pub fn sim_close_book_editor(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.hud.book_editor_open = false
+        if st.menu_info.is_none() && st.hud.sign_editor.is_none() {
+            st.gui_screen_open = false
+        }
+    })
+}
+
+/// Returns page `page` from the most recently opened simulated book editor (retained after
+/// `InputWrite.book_done()` for test assertions), or `.None` when `page` has not been created.
+pub fn sim_book_editor_page(s: std.sync.Shared<std.sync.Mutex<SimState>>, page: u32) -> Option<str> {
+    std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
+        let idx: u64 = page.to_u64()
+        if idx >= st.hud.book_editor_pages.len() {
+            return .None
+        }
+        .Some(st.hud.book_editor_pages[idx].clone())
+    })
+}
+
+/// Returns the trimmed title passed to `InputWrite.book_done(title)` when signing the most recently
+/// opened simulated book editor, or `.None` when unsigned or not yet saved.
+pub fn sim_book_editor_title(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Option<str> {
+    std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
+        match st.hud.book_editor_title {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        }
+    })
+}
+
+/// Returns `true` when `InputWrite.book_done()` closed the most recently opened simulated book editor.
+pub fn sim_book_editor_done(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.hud.book_editor_done
+    })
+}
+
+/// Returns the most recent name accepted by `MenuWrite.menu_rename` on the currently open simulated
+/// anvil menu, or `.None` when no rename has been queued since the menu opened.
+pub fn sim_menu_renamed(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Option<str> {
+    std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
+        match st.menu_renamed {
+            .Some(n) => .Some(n.clone()),
+            .None => .None,
+        }
     })
 }
 

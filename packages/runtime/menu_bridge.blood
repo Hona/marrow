@@ -26,6 +26,10 @@ pub const MMA1_OP_BUTTON: u32 = 2u32
 pub const MMA1_OP_PLACE_RECIPE: u32 = 3u32
 /// `MMA1` action opcode for `MenuWrite.menu_select_trade`.
 pub const MMA1_OP_SELECT_TRADE: u32 = 4u32
+/// `MMA1` action opcode for `MenuWrite.menu_rename` (`24 + name_len` bytes).
+pub const MMA1_OP_RENAME: u32 = 5u32
+/// Maximum byte size of a single `MMA1` record (`24 + ANVIL_NAME_MAX_BYTES`).
+pub const MMA1_MAX_RECORD_BYTES: u64 = 174u64
 
 priv const RT_MENU_MIRROR_DRAIN_MAX: u32 = 64u32
 priv const RT_ITEM_DETAILS_DRAIN_MAX: u32 = 1024u32
@@ -73,6 +77,8 @@ pub struct MenuMirrorState {
     pub item_details: world_mirror.ItemDetailsStore
     /// Bounded FIFO queue of pending client menu actions (capped at `marrow.MENU_MAX_PENDING_ACTIONS`).
     pub pending: Vec<PendingMenuAction>
+    /// Flat UTF-8 payload storage referenced by queued `MMA1_OP_RENAME` entries (`arg2` offset, `arg0` len).
+    pub pending_rename_bytes: Vec<u8>
 }
 
 /// Returns an empty, closed `MenuMirrorState`.
@@ -88,12 +94,14 @@ pub fn rt_menu_state_new() -> MenuMirrorState {
             world_mirror.MENU_ITEM_DETAILS_MAX_BYTES,
         ),
         pending: Vec.new<PendingMenuAction>(),
+        pending_rename_bytes: Vec.new<u8>(),
     }
 }
 
 /// Drops all queued `MenuWrite` actions on `b` without altering the mirrored menu snapshot.
 pub fn rt_menu_actions_clear(mut b: HostBridge) {
     b.menu.pending.clear()
+    b.menu.pending_rename_bytes.clear()
 }
 
 /// Clears the mirrored open-menu snapshot on `b` and drops all queued `MenuWrite` actions.
@@ -105,6 +113,7 @@ pub fn rt_menu_close_local(mut b: HostBridge) {
     b.menu.offers.clear()
     world_mirror.item_details_clear_all(mut b.menu.item_details)
     b.menu.pending.clear()
+    b.menu.pending_rename_bytes.clear()
 }
 
 /// Drops all queued `MenuWrite` actions owned by `slot`, preserving FIFO order of remaining items.
@@ -133,6 +142,9 @@ pub fn rt_menu_actions_drop_slot(mut b: HostBridge, slot: u32) -> u32 {
         let _ = try { b.menu.pending.pop()? } catch { NotFound { .. } => PendingMenuAction {
             mod_slot: 0u32, op: 0u32, container_id: 0i32, arg0: 0i32, arg1: 0i32, arg2: 0u32,
         } }
+    }
+    if b.menu.pending.len() == 0u64 {
+        b.menu.pending_rename_bytes.clear()
     }
     dropped
 }
@@ -268,6 +280,7 @@ pub fn rt_menu_apply_snapshot(mut st: MenuMirrorState, src: [u8]) -> bool {
         st.offers.clear()
         world_mirror.item_details_clear_all(mut st.item_details)
         st.pending.clear()
+        st.pending_rename_bytes.clear()
         return true
     }
     let menu_type_hash: u64 = wire.get_u64_le(src, 8u64)
@@ -305,13 +318,14 @@ pub fn rt_menu_apply_snapshot(mut st: MenuMirrorState, src: [u8]) -> bool {
         vk += 1u64
     }
     let same_cid: bool = match st.info {
-        .Some(prev) => prev.container_id == container_id,
+        .Some(prev) => prev.container_id == container_id && prev.menu_type_hash == menu_type_hash,
         .None => false,
     }
     let prev_sc: u64 = st.slots.len()
     let cid_owner: u64 = rt_menu_cid_owner(container_id)
     if !same_cid {
         st.pending.clear()
+        st.pending_rename_bytes.clear()
         world_mirror.item_details_clear_all(mut st.item_details)
     }
     st.info = .Some(marrow.MenuInfo {
@@ -502,6 +516,128 @@ pub fn rt_menu_enqueue_select_trade(
         arg2: offer_index,
     })
     .Ok(true)
+}
+
+/// Encodes one variable-length `MMA1_OP_RENAME` record (`24 + name.len()` bytes) into `out`.
+///
+/// Layout: `magic: u32 @ 0`, `op: u32 = 5 @ 4`, `container_id: i32 @ 8`, `name_len: u32 @ 12`,
+/// `reserved0: i32 = 0 @ 16`, `reserved1: u32 = 0 @ 20`, `name_utf8: [u8; name_len] @ 24`.
+/// Returns bytes written, or `0` when `name` is invalid or `out` is too small.
+@budget(max_heap_allocs: 0)
+pub fn rt_menu_encode_rename(mut out: [u8], container_id: i32, name: [u8]) -> u64 {
+    if name.len() > marrow.ANVIL_NAME_MAX_BYTES || !marrow.anvil_name_valid(name) {
+        return 0u64
+    }
+    let total: u64 = MMA1_RECORD_BYTES + name.len()
+    if out.len() < total {
+        return 0u64
+    }
+    wire.put_u32_le(mut out, 0u64, MMA1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MMA1_OP_RENAME)
+    wire.put_i32_le(mut out, 8u64, container_id)
+    wire.put_u32_le(mut out, 12u64, name.len().to_u32())
+    wire.put_i32_le(mut out, 16u64, 0i32)
+    wire.put_u32_le(mut out, 20u64, 0u32)
+    let i: u64 = 0u64
+    while i < name.len() {
+        out[MMA1_RECORD_BYTES + i] = name[i]
+        i += 1u64
+    }
+    total
+}
+
+priv fn rt_menu_compact_rename_bytes(mut st: MenuMirrorState) {
+    // Live MMA1_OP_RENAME entries are strictly ascending in `arg2` (offset), so compact in place.
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = st.pending.len()
+    while i < n {
+        let act: PendingMenuAction = st.pending[i]
+        if act.op == MMA1_OP_RENAME {
+            let off: u64 = act.arg2.to_u64()
+            let len: u64 = if act.arg0 > 0i32 { act.arg0.to_u64() } else { 0u64 }
+            if off + len <= st.pending_rename_bytes.len() && len > 0u64 {
+                if w != off {
+                    let k: u64 = 0u64
+                    while k < len {
+                        st.pending_rename_bytes[w + k] = st.pending_rename_bytes[off + k]
+                        k += 1u64
+                    }
+                }
+                st.pending[i] = PendingMenuAction {
+                    mod_slot: act.mod_slot,
+                    op: act.op,
+                    container_id: act.container_id,
+                    arg0: act.arg0,
+                    arg1: 0i32,
+                    arg2: w.to_u32(),
+                }
+                w += len
+            } else {
+                st.pending[i] = PendingMenuAction {
+                    mod_slot: act.mod_slot,
+                    op: act.op,
+                    container_id: act.container_id,
+                    arg0: 0i32,
+                    arg1: 0i32,
+                    arg2: 0u32,
+                }
+            }
+        }
+        i += 1u64
+    }
+    while st.pending_rename_bytes.len() > w {
+        let _ = try { st.pending_rename_bytes.pop()? } catch { NotFound { .. } => 0u8 }
+    }
+}
+
+/// Validates and enqueues a `MenuWrite.menu_rename` action owned by `mod_slot`.
+///
+/// Returns `false` cleanly when no anvil menu is open, `container_id` does not match, slot `0` is
+/// empty, `name` fails `marrow.anvil_name_valid`, or the bounded queue is full.
+pub fn rt_menu_enqueue_rename(
+    mut b: HostBridge,
+    mod_slot: u32,
+    container_id: i32,
+    name: [u8],
+) -> bool {
+    if mod_slot >= MAX_MOD_SLOTS || !marrow.anvil_name_valid(name) {
+        return false
+    }
+    let .Some(info) = b.menu.info else {
+        return false
+    }
+    if info.container_id != container_id || !marrow.menu_type_is_anvil(info.menu_type_hash) {
+        return false
+    }
+    if b.menu.slots.len() == 0u64 || marrow.stack_handle_is_empty(b.menu.slots[0u64]) {
+        return false
+    }
+    if b.menu.pending.len() >= marrow.MENU_MAX_PENDING_ACTIONS {
+        return false
+    }
+    let max_buf: u64 = marrow.MENU_MAX_PENDING_ACTIONS * marrow.ANVIL_NAME_MAX_BYTES
+    if b.menu.pending_rename_bytes.len() + name.len() > max_buf {
+        rt_menu_compact_rename_bytes(mut b.menu)
+        if b.menu.pending_rename_bytes.len() + name.len() > max_buf {
+            return false
+        }
+    }
+    let off: u64 = b.menu.pending_rename_bytes.len()
+    let i: u64 = 0u64
+    while i < name.len() {
+        b.menu.pending_rename_bytes.push(name[i])
+        i += 1u64
+    }
+    b.menu.pending.push(PendingMenuAction {
+        mod_slot,
+        op: MMA1_OP_RENAME,
+        container_id,
+        arg0: name.len().to_i32(),
+        arg1: 0i32,
+        arg2: off.to_u32(),
+    })
+    true
 }
 
 priv fn rt_refresh_menu_ring_cfg(
@@ -755,6 +891,7 @@ pub fn rt_flush_pending_menu_actions(mut b: HostBridge) -> u64 needs { sys.SysC 
     let _synced: u32 = rt_sync_menu_mirror_from_bridge(mut b)
     let .Some(info) = b.menu.info else {
         b.menu.pending.clear()
+        b.menu.pending_rename_bytes.clear()
         return 0u64
     }
     let cfg_opt: Option<str> = b.config.lookup(CFG_MENU_ACTION_RING)
@@ -780,18 +917,41 @@ pub fn rt_flush_pending_menu_actions(mut b: HostBridge) -> u64 needs { sys.SysC 
     let sent: u64 = 0u64
     let idx: u64 = 0u64
     let n: u64 = b.menu.pending.len()
-    let rec: [u8; 24] = [0u8; 24]
+    let rec: [u8; 174] = [0u8; 174]
     while idx < n {
         let act: PendingMenuAction = b.menu.pending[idx]
         if act.container_id != info.container_id {
             idx += 1u64
             continue
         }
-        if !rt_menu_encode_action(mut rec, act) {
+        let rec_len: u64 = if act.op == MMA1_OP_RENAME {
+            if !marrow.menu_type_is_anvil(info.menu_type_hash) || act.arg0 < 0i32 {
+                0u64
+            } else {
+                let off: u64 = act.arg2.to_u64()
+                let nlen: u64 = act.arg0.to_u64()
+                if off > b.menu.pending_rename_bytes.len()
+                    || nlen > b.menu.pending_rename_bytes.len() - off
+                {
+                    0u64
+                } else {
+                    rt_menu_encode_rename(
+                        mut rec,
+                        act.container_id,
+                        b.menu.pending_rename_bytes.view_of()[off..(off + nlen)],
+                    )
+                }
+            }
+        } else if rt_menu_encode_action(mut rec[0u64..MMA1_RECORD_BYTES], act) {
+            MMA1_RECORD_BYTES
+        } else {
+            0u64
+        }
+        if rec_len == 0u64 {
             idx += 1u64
             continue
         }
-        if !dual_ring_push(ring_addr, rec) {
+        if !dual_ring_push(ring_addr, rec[0u64..rec_len]) {
             break
         }
         sent += 1u64
@@ -799,6 +959,7 @@ pub fn rt_flush_pending_menu_actions(mut b: HostBridge) -> u64 needs { sys.SysC 
     }
     if idx >= n {
         b.menu.pending.clear()
+        b.menu.pending_rename_bytes.clear()
     } else if idx > 0u64 {
         let rem: u64 = n - idx
         let k: u64 = 0u64

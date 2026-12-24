@@ -3788,3 +3788,210 @@ test "issue_338_sim_host_raycast_shapes" {
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
     assert is_compatible_sdk_schema_hash(0x50A7C72DFA9E73EAu64)
 }
+
+priv fn st344_repeat(chunk: str, count: u32) -> str {
+    let raw: [u8] = chunk
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() * count.to_u64())
+    let i: u32 = 0u32
+    while i < count {
+        let j: u64 = 0u64
+        while j < raw.len() {
+            b.push_byte(raw[j])
+            j += 1u64
+        }
+        i += 1u32
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn st344_validators_zero_alloc() -> bool {
+    let ok_a: bool = anvil_name_valid("") && anvil_name_valid("Excalibur") && !anvil_name_valid("a\nb")
+    let ok_s: bool = sign_line_valid("Welcome") && !sign_line_valid("a\nb") && !sign_line_valid([0xC2u8, 0xA7u8])
+    let ok_b: bool = book_page_valid("one\ntwo") && !book_page_valid([0x7Fu8]) && !book_page_valid([0xFFu8])
+    let ok_t: bool = book_title_valid("") && book_title_valid("Log") && !book_title_valid("   ")
+    let ok_m: bool = menu_type_is_anvil(std.hash.xxh64("minecraft:anvil", 0u64))
+        && !menu_type_is_anvil(std.hash.xxh64("minecraft:furnace", 0u64))
+    let buf: [u8; 16] = [0u8; 16]
+    let ok_c: bool = encode_sign_editor(mut buf, .Some((-5i32, 64i32, 12i32, true)))
+        && decode_sign_editor(buf) == .Some((-5i32, 64i32, 12i32, true))
+        && encode_sign_editor(mut buf, .None)
+        && decode_sign_editor(buf) is .None
+    ok_a && ok_s && ok_b && ok_t && ok_m && ok_c
+}
+
+test "issue_344_screen_text_validators_and_sim_host" {
+    assert ANVIL_NAME_MAX_CHARS == 50u32
+    assert SIGN_LINE_MAX_CHARS == 384u32
+    assert BOOK_MAX_PAGES == 100u32
+    assert BOOK_PAGE_MAX_CHARS == 1024u32
+    assert BOOK_PAGE_MAX_LINES == 14u32
+    assert BOOK_TITLE_MAX_CHARS == 15u32
+    assert st344_validators_zero_alloc()
+
+    // Exact UTF-16 code-unit limits (ASCII, 3-byte BMP, and 4-byte surrogate pairs).
+    assert anvil_name_valid(st344_repeat("a", 50u32))
+    assert !anvil_name_valid(st344_repeat("a", 51u32))
+    assert anvil_name_valid(st344_repeat("\u{2603}", 50u32))
+    assert !anvil_name_valid(st344_repeat("\u{2603}", 51u32))
+    assert anvil_name_valid(st344_repeat("\u{1F600}", 25u32))
+    assert !anvil_name_valid(st344_repeat("\u{1F600}", 26u32))
+    assert !anvil_name_valid([0x00u8])
+    assert !anvil_name_valid([0x1Fu8])
+    assert !anvil_name_valid([0x7Fu8])
+    assert !anvil_name_valid([0xC2u8, 0xA7u8])
+    assert !anvil_name_valid([0xC3u8, 0x28u8])
+
+    assert sign_line_valid(st344_repeat("s", 384u32))
+    assert !sign_line_valid(st344_repeat("s", 385u32))
+    assert !sign_line_valid("line1\rline2")
+
+    assert book_page_valid(st344_repeat("p", 1024u32))
+    assert !book_page_valid(st344_repeat("p", 1025u32))
+    assert book_page_valid(st344_repeat("\n", 13u32))
+    assert !book_page_valid(st344_repeat("\n", 14u32))
+    assert !book_page_valid("a\u{00A7}b")
+
+    assert book_title_valid("")
+    assert book_title_valid(st344_repeat("t", 15u32))
+    assert !book_title_valid(st344_repeat("t", 16u32))
+    assert !book_title_valid("   ")
+    assert !book_title_valid("\u{3000}")
+    assert book_title_valid("\u{00A0}")
+    assert !book_title_valid("a\nb")
+
+    // Codec rejects short / bad-flag / bad-pad buffers.
+    let bad: [u8; 16] = [1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert decode_sign_editor(bad) is .None
+    bad[1u64] = 0u8
+    bad[2u64] = 1u8
+    assert decode_sign_editor(bad) is .None
+    assert decode_sign_editor(bad[0u64..15u64]) is .None
+
+    let s = sim_new()
+    defer sim_close(move s)
+
+    // Closed defaults.
+    provide { SimHost(s) } {
+        assert Ui.sign_editor() is .None
+        assert !Ui.book_editor()
+        assert !InputWrite.sign_set_line(0u32, "hi")
+        assert !InputWrite.sign_done()
+        assert !InputWrite.book_set_page(0u32, "hi")
+        assert !InputWrite.book_done("")
+        assert !MenuWrite.menu_rename(1i32, "Sword")
+    }
+
+    // Sign editor lifecycle.
+    sim_open_sign_editor(s, -12i32, 70i32, 34i32, false)
+    provide { SimHost(s) } {
+        assert Ui.sign_editor() == .Some((-12i32, 70i32, 34i32, false))
+        assert !Ui.book_editor()
+        assert !InputWrite.book_set_page(0u32, "wrong screen")
+        assert !InputWrite.sign_set_line(4u32, "oob")
+        assert !InputWrite.sign_set_line(0u32, "bad\nline")
+        assert InputWrite.sign_set_line(0u32, "North")
+        assert InputWrite.sign_set_line(3u32, "Gate")
+        assert InputWrite.sign_done()
+        assert Ui.sign_editor() is .None
+        assert !InputWrite.sign_done()
+    }
+    assert sim_sign_editor_done(s)
+    assert sim_sign_editor_line(s, 0u32) == .Some("North")
+    assert sim_sign_editor_line(s, 1u32) == .Some("")
+    assert sim_sign_editor_line(s, 3u32) == .Some("Gate")
+    assert sim_sign_editor_line(s, 4u32) is .None
+
+    // Book editor: unsigned save strips trailing empty pages.
+    sim_open_book_editor(s)
+    provide { SimHost(s) } {
+        assert Ui.book_editor()
+        assert Ui.sign_editor() is .None
+        assert !InputWrite.sign_set_line(0u32, "wrong")
+        assert !InputWrite.book_set_page(100u32, "oob")
+        assert InputWrite.book_set_page(2u32, "Page 3\nline 2")
+        assert InputWrite.book_set_page(4u32, "")
+        assert !InputWrite.book_done("   ")
+        assert !InputWrite.book_done(st344_repeat("x", 16u32))
+        assert InputWrite.book_done("")
+        assert !Ui.book_editor()
+    }
+    assert sim_book_editor_done(s)
+    assert sim_book_editor_title(s) is .None
+    assert sim_book_editor_page(s, 0u32) == .Some("")
+    assert sim_book_editor_page(s, 2u32) == .Some("Page 3\nline 2")
+    assert sim_book_editor_page(s, 3u32) is .None
+
+    // Book editor: signed save trims ASCII spaces.
+    sim_open_book_editor(s)
+    provide { SimHost(s) } {
+        assert InputWrite.book_set_page(0u32, "Notes")
+        assert InputWrite.book_done("  Field Log ")
+    }
+    assert sim_book_editor_title(s) == .Some("Field Log")
+    assert sim_book_editor_page(s, 0u32) == .Some("Notes")
+
+    // sim_close_* and sim_clear_client_hud.
+    sim_open_sign_editor(s, 1i32, 2i32, 3i32, true)
+    sim_close_sign_editor(s)
+    assert !sim_sign_editor_done(s)
+    sim_open_book_editor(s)
+    sim_clear_client_hud(s)
+    provide { SimHost(s) } {
+        assert Ui.sign_editor() is .None && !Ui.book_editor()
+    }
+    sim_open_book_editor(s)
+    sim_close_book_editor(s)
+    assert !sim_book_editor_done(s)
+
+    // Anvil menu_rename: rejects non-anvil, wrong cid, empty slot 0, invalid name; keeps FIFO order.
+    let sword: StackHandle = StackHandle {
+        key: resource.key_from_bits(std.hash.xxh64("minecraft:iron_sword", 0u64)),
+        amount: 1i64,
+        aux_val: 0u64,
+    }
+    let no_data: [i32; 0] = []
+    let anvil_h: u64 = std.hash.xxh64("minecraft:anvil", 0u64)
+    let chest_h: u64 = std.hash.xxh64("minecraft:generic_9x3", 0u64)
+    sim_set_menu(s, chest_h, 5i32, 1i32, 0u32, [sword], stack_handle_empty(), no_data)
+    provide { SimHost(s) } {
+        assert !MenuWrite.menu_rename(5i32, "Nope")
+    }
+    sim_set_menu(s, anvil_h, 6i32, 1i32, 0u32, [stack_handle_empty(), stack_handle_empty(), stack_handle_empty()], stack_handle_empty(), no_data)
+    provide { SimHost(s) } {
+        assert !MenuWrite.menu_rename(6i32, "EmptySlot")
+    }
+    sim_set_menu(s, anvil_h, 6i32, 2i32, 0u32, [sword, stack_handle_empty(), stack_handle_empty()], stack_handle_empty(), no_data)
+    provide { SimHost(s) } {
+        assert !MenuWrite.menu_rename(7i32, "WrongCid")
+        assert !MenuWrite.menu_rename(6i32, st344_repeat("z", 51u32))
+        assert MenuWrite.menu_rename(6i32, "Sting")
+        assert MenuWrite.menu_click(6i32, 2i32, 0i32, MENU_CLICK_QUICK_MOVE)
+        assert MenuWrite.menu_rename(6i32, "")
+    }
+    assert sim_menu_renamed(s) == .Some("")
+    let ops_ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.menu_actions.len() == 3u64
+            && st.menu_actions[0u64].op == SIM_MENU_ACT_RENAME
+            && st.menu_actions[1u64].op == SIM_MENU_ACT_CLICK
+            && st.menu_actions[2u64].op == SIM_MENU_ACT_RENAME
+    })
+    assert ops_ok
+    sim_close_menu(s)
+    assert sim_menu_renamed(s) is .None
+
+    // Dedicated-server host_caps_mask hides editors and rejects writes.
+    sim_open_sign_editor(s, 0i32, 64i32, 0i32, true)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+    })
+    provide { SimHost(s) } {
+        assert Ui.sign_editor() is .None
+        assert !Ui.book_editor()
+        assert !InputWrite.sign_set_line(0u32, "x")
+        assert !InputWrite.sign_done()
+    }
+
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x67E8573C303F5493u64)
+}

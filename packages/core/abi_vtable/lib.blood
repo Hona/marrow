@@ -117,10 +117,10 @@ pub const SVC_SAVE: u32 = 9u32
 pub const SVC_DATA: u32 = 10u32
 
 /// Service group ID 11: client-only logical player action actuation, local view turning,
-/// and death/sleeping screen button presses (`action_set_held`, `action_click`, `turn_view`, `respawn`, `leave_bed`).
+/// death/sleeping screen button presses, and vanilla sign/book editor text input.
 pub const SVC_INPUT_WRITE: u32 = 11u32
 
-/// Service group ID 12: client-only open container menu clicks, buttons, and recipe placement.
+/// Service group ID 12: client-only open container menu clicks, buttons, recipe placement, trade selection, and anvil rename.
 pub const SVC_MENU_WRITE: u32 = 12u32
 
 /// Service group ID 13: client-only streamed 48 kHz mono 16-bit PCM audio playback.

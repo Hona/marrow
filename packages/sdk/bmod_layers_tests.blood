@@ -1261,12 +1261,17 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         InputWrite.turn_view(5.0f32, -2.0f32)
                         assert !InputWrite.respawn()
                         assert !InputWrite.leave_bed()
+                        assert !InputWrite.sign_set_line(0u32, "x")
+                        assert !InputWrite.sign_done()
+                        assert !InputWrite.book_set_page(0u32, "x")
+                        assert !InputWrite.book_done("")
                     },
                     12u32 => {
                         assert !MenuWrite.menu_click(1i32, 0i32, 0i32, MENU_CLICK_PICKUP)
                         assert !MenuWrite.menu_button(1i32, 0i32)
                         assert !MenuWrite.menu_place_recipe(1i32, 1u32, false)
                         assert !MenuWrite.menu_select_trade(1i32, 0u32)
+                        assert !MenuWrite.menu_rename(1i32, "x")
                     },
                     13u32 => {
                         assert Audio.stream_open() == 0u32
@@ -4656,4 +4661,132 @@ test "issue_338_bmod_raycast_shapes_wire_and_zero_alloc" {
         assert before == after
     }
     assert std.sync.Shared.with_mutex<Rc338MockState, u32>(ms, |mut st: Rc338MockState| -> u32 { st.denied }) == 1u32
+}
+
+priv struct St344MockState {
+    priv calls: u32
+    priv denied: u32
+    priv last_op: u32
+    priv last_in_len: u64
+    priv last_tag: u32
+}
+
+priv layer St344MockInvoker(ms: std.sync.Shared<std.sync.Mutex<St344MockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        if code == abi_vtable.SVC_ERR_DENIED {
+            std.sync.Shared.with_mutex<St344MockState, ()>(ms, |mut st: St344MockState| {
+                st.denied += 1u32
+            })
+        }
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        let tag: u32 = if in_bytes.len() >= 4u64 { wire.get_u32_le(in_bytes, 0u64) } else { 0u32 }
+        std.sync.Shared.with_mutex<St344MockState, ()>(ms, |mut st: St344MockState| {
+            st.calls += 1u32
+            st.last_op = op
+            st.last_in_len = in_bytes.len()
+            st.last_tag = tag
+        })
+        if svc_id == abi_vtable.SVC_UI && op == OP_UI_SIGN_EDITOR {
+            assert in_bytes.len() == 0u64 && out_buf.len() == 16u64
+            let _ok: bool = encode_sign_editor(mut out_buf, .Some((10i32, -4i32, 20i32, true)))
+            return 16i32
+        }
+        if svc_id == abi_vtable.SVC_UI && op == OP_UI_BOOK_EDITOR {
+            assert in_bytes.len() == 0u64 && out_buf.len() >= 1u64
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if svc_id == abi_vtable.SVC_INPUT_WRITE && (op == OP_INPUT_WRITE_SIGN_SET_LINE || op == OP_INPUT_WRITE_BOOK_SET_PAGE) {
+            assert in_bytes.len() >= 8u64 && 8u64 + wire.get_u32_le(in_bytes, 4u64).to_u64() == in_bytes.len()
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if svc_id == abi_vtable.SVC_INPUT_WRITE && op == OP_INPUT_WRITE_SIGN_DONE {
+            assert in_bytes.len() == 0u64
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if svc_id == abi_vtable.SVC_INPUT_WRITE && op == OP_INPUT_WRITE_BOOK_DONE {
+            assert in_bytes.len() >= 4u64 && 4u64 + wire.get_u32_le(in_bytes, 0u64).to_u64() == in_bytes.len()
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if svc_id == abi_vtable.SVC_MENU_WRITE && op == OP_MW_MENU_RENAME {
+            assert in_bytes.len() >= 8u64 && 8u64 + wire.get_u32_le(in_bytes, 4u64).to_u64() == in_bytes.len()
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn st344_bmod_zero_alloc_probe(ctx: VtableCallCtx) -> bool needs { VtableInvoker } {
+    provide {
+        Ui = BmodUiLayer(ctx),
+        InputWrite = BmodInputWriteLayer(ctx),
+        MenuWrite = BmodMenuWriteLayer(ctx),
+    } {
+        Ui.sign_editor() == .Some((10i32, -4i32, 20i32, true))
+            && Ui.book_editor()
+            && InputWrite.sign_set_line(2u32, "Hello")
+            && InputWrite.sign_done()
+            && InputWrite.book_set_page(0u32, "Short page")
+            && InputWrite.book_done("Title")
+            && MenuWrite.menu_rename(7i32, "Pickaxe")
+    }
+}
+
+test "issue_344_bmod_screen_text_wire_and_zero_alloc" {
+    let caps: u64 = abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_INPUT_WRITE | abi_vtable.SVC_BIT_MENU_WRITE
+    let ctx: VtableCallCtx = mock_ctx(caps)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let ms = std.sync.Shared.new_mutex<St344MockState>(
+        St344MockState { calls: 0u32, denied: 0u32, last_op: 0u32, last_in_len: 0u64, last_tag: 0u32 }
+    )
+    defer std.sync.Shared.release_mutex<St344MockState>(move ms)
+    let big_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(400u64)
+    let i: u64 = 0u64
+    while i < 400u64 {
+        big_b.push_byte('a')
+        i += 1u64
+    }
+    let big_page: str = try { big_b.to_str()? } catch { std.Malformed { .. } => "" }
+    provide { VtableInvoker = St344MockInvoker(ms) } {
+        assert st344_bmod_zero_alloc_probe(ctx)
+        assert std.sync.Shared.with_mutex<St344MockState, u32>(ms, |mut st: St344MockState| -> u32 { st.calls }) == 7u32
+        provide {
+            InputWrite = BmodInputWriteLayer(ctx),
+            MenuWrite = BmodMenuWriteLayer(ctx),
+        } {
+            // >256 B book page takes the heap-encoded path cleanly.
+            assert InputWrite.book_set_page(99u32, big_page)
+            assert std.sync.Shared.with_mutex<St344MockState, (u64, u32)>(ms, |mut st: St344MockState| -> (u64, u32) {
+                (st.last_in_len, st.last_tag)
+            }) == (408u64, 99u32)
+            // Invalid inputs short-circuit without calling host.
+            assert !InputWrite.sign_set_line(4u32, "x")
+            assert !InputWrite.sign_set_line(0u32, "a\nb")
+            assert !InputWrite.book_set_page(100u32, "x")
+            assert !InputWrite.book_done("   ")
+            assert !MenuWrite.menu_rename(7i32, "a\nb")
+            assert std.sync.Shared.with_mutex<St344MockState, u32>(ms, |mut st: St344MockState| -> u32 { st.calls }) == 8u32
+        }
+        provide {
+            Ui = BmodUiLayer(ctx_no),
+            InputWrite = BmodInputWriteLayer(ctx_no),
+            MenuWrite = BmodMenuWriteLayer(ctx_no),
+        } {
+            assert Ui.sign_editor() is .None
+            assert !Ui.book_editor()
+            assert !InputWrite.sign_set_line(0u32, "x")
+            assert !InputWrite.sign_done()
+            assert !InputWrite.book_set_page(0u32, "x")
+            assert !InputWrite.book_done("")
+            assert !MenuWrite.menu_rename(7i32, "x")
+        }
+    }
+    assert std.sync.Shared.with_mutex<St344MockState, u32>(ms, |mut st: St344MockState| -> u32 { st.calls }) == 8u32
+    assert std.sync.Shared.with_mutex<St344MockState, u32>(ms, |mut st: St344MockState| -> u32 { st.denied }) == 7u32
 }

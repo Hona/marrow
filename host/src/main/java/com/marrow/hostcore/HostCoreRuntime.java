@@ -515,13 +515,22 @@ public final class HostCoreRuntime {
     public static final int OPEN_SCREEN_FLAG_RESPAWN = 1 << 2;
     /** Flag bit on a {@link HostAbi#CMD_OPEN_SCREEN} without the open bit: press the sleeping screen Leave Bed button. */
     public static final int OPEN_SCREEN_FLAG_LEAVE_BED = 1 << 3;
+    /** Flag bit on a {@link HostAbi#CMD_OPEN_SCREEN} without the open bit: queued vanilla sign/book editor text action. */
+    public static final int OPEN_SCREEN_FLAG_TEXT = 1 << 4;
 
     /** Returns the screen button flags a {@link HostAbi#CMD_OPEN_SCREEN} asks to press, or {@code 0}. */
     public static int pressedScreenButtons(int flags) {
-        if ((flags & OPEN_SCREEN_FLAG_OPEN) != 0) {
+        if ((flags & (OPEN_SCREEN_FLAG_OPEN | OPEN_SCREEN_FLAG_TEXT)) != 0) {
             return 0;
         }
         return flags & (OPEN_SCREEN_FLAG_RESPAWN | OPEN_SCREEN_FLAG_LEAVE_BED);
+    }
+
+    /** Returns {@code true} when a {@link HostAbi#CMD_OPEN_SCREEN} carries a sign/book editor text action. */
+    public static boolean isScreenTextCommand(int flags) {
+        int mask = OPEN_SCREEN_FLAG_OPEN | OPEN_SCREEN_FLAG_CLOSE_CONTAINER
+            | OPEN_SCREEN_FLAG_RESPAWN | OPEN_SCREEN_FLAG_LEAVE_BED | OPEN_SCREEN_FLAG_TEXT;
+        return (flags & mask) == OPEN_SCREEN_FLAG_TEXT;
     }
 
     /** Returns {@link HostAbi#HF_MC_SCREEN_OPEN} bit 3 (active respawn button) and bit 4 (active Leave Bed button). */
@@ -532,7 +541,7 @@ public final class HostCoreRuntime {
     /** Whether a {@link HostAbi#CMD_OPEN_SCREEN} with these flags asks to close the vanilla container screen. */
     public static boolean closesContainerScreen(int flags) {
         int mask = OPEN_SCREEN_FLAG_OPEN | OPEN_SCREEN_FLAG_CLOSE_CONTAINER
-            | OPEN_SCREEN_FLAG_RESPAWN | OPEN_SCREEN_FLAG_LEAVE_BED;
+            | OPEN_SCREEN_FLAG_RESPAWN | OPEN_SCREEN_FLAG_LEAVE_BED | OPEN_SCREEN_FLAG_TEXT;
         return (flags & mask) == OPEN_SCREEN_FLAG_CLOSE_CONTAINER;
     }
 
@@ -6015,6 +6024,18 @@ public final class HostCoreRuntime {
             );
             return;
         }
+        if ((flags & OPEN_SCREEN_FLAG_TEXT) != 0 && (flags & OPEN_SCREEN_FLAG_OPEN) == 0) {
+            if (!isScreenTextCommand(flags)) {
+                diagRing.warn("CMD_BAD_FLAGS", "Dropped CMD_OPEN_SCREEN with conflicting text flags=" + flags);
+                return;
+            }
+            // A sign/book editor text action does not open or close host-tracked Marrow screens.
+            ClientCommandListener textListener = clientCommandListener;
+            if (textListener != null) {
+                textListener.onClientCommand(HostAbi.CMD_OPEN_SCREEN, flags, buf, off, len);
+            }
+            return;
+        }
         if (pressedScreenButtons(flags) != 0) {
             // A screen button press does not open or close host-tracked Marrow screens.
             ClientCommandListener pressListener = clientCommandListener;
@@ -8340,6 +8361,16 @@ public final class HostCoreRuntime {
         return !isDedicatedServer() && (activeCapsMask & HostAbi.CAP_HUD) != 0L;
     }
 
+    /**
+     * Returns {@code true} on a client when any enabled, non-quarantined mod holds
+     * {@link HostAbi#CAP_HUD} or {@link HostAbi#CAP_INPUT_WRITE}, so vanilla sign/book editor
+     * state is mirrored even for {@code .InputWrite}-only mods.
+     */
+    public boolean isScreenEditorMirrorActive() {
+        return !isDedicatedServer()
+            && (activeCapsMask & (HostAbi.CAP_HUD | HostAbi.CAP_INPUT_WRITE)) != 0L;
+    }
+
     /** Returns {@code true} when any active mod holds {@link HostAbi#CAP_WORLD_READ} or {@link HostAbi#CAP_WORLD_WRITE}. */
     public boolean isEntityMirrorActive() {
         return (activeCapsMask & (HostAbi.CAP_WORLD_READ | HostAbi.CAP_WORLD_WRITE)) != 0L;
@@ -9890,6 +9921,24 @@ public final class HostCoreRuntime {
      */
     public boolean publishHudMirrorRecord(byte[] buf, int off, int len) {
         if (shutdownDone || !isHudMirrorActive()) {
+            return false;
+        }
+        synchronized (hudMsgSeqLock) {
+            return hudMirror.push(buf, off, len);
+        }
+    }
+
+    /**
+     * Pushes one 32-byte {@link HudBridgeCodec#MHD1_OP_SCREEN_EDITOR} record into
+     * {@value #CFG_HUD_MIRROR_RING}. Returns {@code false} on a dedicated server or when no active
+     * mod holds {@link HostAbi#CAP_HUD} or {@link HostAbi#CAP_INPUT_WRITE}.
+     */
+    public boolean publishScreenEditorRecord(byte[] buf, int off, int len) {
+        if (shutdownDone || !isScreenEditorMirrorActive()
+            || buf == null || off < 0 || len != HudBridgeCodec.MHD1_SCREEN_EDITOR_BYTES
+            || off > buf.length - len
+            || Xxh64.le32(buf, off) != HudBridgeCodec.MHD1_MAGIC
+            || Xxh64.le32(buf, off + 4) != HudBridgeCodec.MHD1_OP_SCREEN_EDITOR) {
             return false;
         }
         synchronized (hudMsgSeqLock) {

@@ -1783,6 +1783,7 @@ pub fn rt_input_write_clear_slot(mut b: HostBridge, slot: u32) {
     if idx < b.mod_screen_presses.len() { b.mod_screen_presses[idx] = 0u16 }
     if idx < b.mod_turn_dyaw.len() { b.mod_turn_dyaw[idx] = 0.0f32 }
     if idx < b.mod_turn_dpitch.len() { b.mod_turn_dpitch[idx] = 0.0f32 }
+    let _st_drop: u32 = rt_screen_text_drop_slot(mut b, slot)
     if had_hold {
         rt_input_write_recompute_hold_union(mut b)
     }
@@ -1802,6 +1803,7 @@ pub fn rt_input_write_clear_all(mut b: HostBridge) {
         i += 1u64
     }
     b.mod_held_union = 0u32
+    rt_screen_text_clear(mut b)
 }
 
 /// Sets or clears `slot`'s hold bit for logical `action`. Returns `false` on out-of-range arguments.
@@ -1856,6 +1858,7 @@ priv const RT_MC_SCREEN_LEAVE_BED: u32 = 16u32
 @budget(max_heap_allocs: 0)
 pub fn rt_input_write_clear_screen_presses(mut b: HostBridge) {
     rt_mask_screen_presses(mut b, 0u16)
+    rt_screen_text_clear(mut b)
 }
 
 @budget(max_heap_allocs: 0)

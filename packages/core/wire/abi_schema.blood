@@ -2049,7 +2049,7 @@ priv fn as_build_cmds() -> Vec<AbiCmdSpec> {
     as_push_c(mut c, 8u16, "CMD_BLOCK_BATCH", 16u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "v2 header (16 B + count * 16 B BlockEdit): dim:i32, count:u32, flags:u32, pad:u32.")
     as_push_c(mut c, 9u16, "CMD_INVENTORY_DELTA", 16u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "16 B header + count * 24 B entries: target:u8, dim_or_player:u8, count:u16, pad:u32, pos64:u64.")
     as_push_c(mut c, 10u16, "CMD_DROP_ITEMS", 16u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "16 B header + count * 16 B ResourceStack: dim:i16, count:u16, vel_packed:u32, pos64:u64.")
-    as_push_c(mut c, 11u16, "CMD_OPEN_SCREEN", 16u16, .Client, ABI_CAP_HUD, .Wired, "16 B: player:u16, screen:u16, dim:i32, pos64:u64. Flags: bit 0 open, bit 1 also close the vanilla container screen; without bit 0, bit 2 presses Respawn and bit 3 presses Leave Bed without changing screen state.")
+    as_push_c(mut c, 11u16, "CMD_OPEN_SCREEN", 16u16, .Client, ABI_CAP_HUD, .Wired, "16 B: player:u16, screen:u16, dim:i32, pos64:u64. Flags: bit 0 open, bit 1 also close the vanilla container screen; without bit 0, bit 2 presses Respawn, bit 3 presses Leave Bed, and bit 4 carries a 16+N B sign/book editor action (op:u16, index:u16, text_len:u32, screen_gen:u64, utf8[N]) without changing screen state.")
     as_push_c(mut c, 12u16, "CMD_PARTICLE_BATCH", 8u16, .Client, ABI_CAP_RENDER, .Wired, "8 B header + count * 16 B (x,y,z,rgba): part_id:u32, count:u32.")
     as_push_c(mut c, 13u16, "CMD_DIRTY_CHUNK", 16u16, .Client, ABI_CAP_RENDER, .Wired, "16 B: dim:i32, x:i32, y:i32, z:i32 for section VBO re-bake.")
     as_push_c(mut c, 14u16, "CMD_BAKE_ICON", 8u16, .Client, ABI_CAP_RENDER, .SimOnly, "8 B header + UTF-8 id: cell:u16, kind:u8, flags:u8, meta_id:u32.")

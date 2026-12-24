@@ -1,5 +1,9 @@
 package com.marrow.hostcore;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
@@ -26,6 +30,57 @@ public final class HudBridgeCodec {
     public static final int MHD1_OP_SIDEBAR = 3;
     /** {@code MHD1} opcode: replace connected remote server address ({@code 12 + addr_len B}). */
     public static final int MHD1_OP_SERVER_ADDRESS = 4;
+    /** {@code MHD1} opcode: replace active vanilla sign/book editor screen state ({@code 32 B}). */
+    public static final int MHD1_OP_SCREEN_EDITOR = 5;
+    /** Exact byte size of one {@link #MHD1_OP_SCREEN_EDITOR} record. */
+    public static final int MHD1_SCREEN_EDITOR_BYTES = 32;
+    /** {@link #MHD1_OP_SCREEN_EDITOR} kind: no vanilla sign or book editor screen is open. */
+    public static final int SCREEN_EDITOR_NONE = 0;
+    /** {@link #MHD1_OP_SCREEN_EDITOR} kind: {@code AbstractSignEditScreen} is open. */
+    public static final int SCREEN_EDITOR_SIGN = 1;
+    /** {@link #MHD1_OP_SCREEN_EDITOR} kind: {@code BookEditScreen} is open. */
+    public static final int SCREEN_EDITOR_BOOK = 2;
+    /** {@link #MHD1_OP_SCREEN_EDITOR} flag bit 0: editing the front face of a sign. */
+    public static final int SCREEN_EDITOR_FLAG_FRONT = 1;
+
+    /** Fixed header byte size of a {@code CMD_OPEN_SCREEN} screen-text action payload. */
+    public static final int SCREEN_TEXT_HDR_BYTES = 16;
+    /** Screen-text action opcode for {@code InputWrite.sign_set_line}. */
+    public static final int SCREEN_TEXT_OP_SIGN_SET_LINE = 1;
+    /** Screen-text action opcode for {@code InputWrite.sign_done}. */
+    public static final int SCREEN_TEXT_OP_SIGN_DONE = 2;
+    /** Screen-text action opcode for {@code InputWrite.book_set_page}. */
+    public static final int SCREEN_TEXT_OP_BOOK_SET_PAGE = 3;
+    /** Screen-text action opcode for {@code InputWrite.book_done}. */
+    public static final int SCREEN_TEXT_OP_BOOK_DONE = 4;
+    /** Maximum queued screen-text actions retained on the client host. */
+    public static final int SCREEN_TEXT_MAX_PENDING = 128;
+
+    /** Maximum UTF-16 code units in an anvil rename ({@code AnvilMenu.MAX_NAME_LENGTH}). */
+    public static final int ANVIL_NAME_MAX_CHARS = 50;
+    /** Maximum UTF-8 bytes of any valid anvil rename ({@code ANVIL_NAME_MAX_CHARS * 3}). */
+    public static final int ANVIL_NAME_MAX_BYTES = ANVIL_NAME_MAX_CHARS * 3;
+    /** Number of editable text lines per sign face ({@code AbstractSignEditScreen.LINE_COUNT}). */
+    public static final int SIGN_LINES = 4;
+    /** Maximum UTF-16 code units on one sign line ({@code ServerboundSignUpdatePacket.MAX_STRING_LENGTH}). */
+    public static final int SIGN_LINE_MAX_CHARS = 384;
+    /** Maximum UTF-8 bytes of any valid sign editor line ({@code SIGN_LINE_MAX_CHARS * 3}). */
+    public static final int SIGN_EDIT_LINE_MAX_BYTES = SIGN_LINE_MAX_CHARS * 3;
+    /** Maximum pages in a writable book ({@code WritableBookContent.MAX_PAGES}). */
+    public static final int BOOK_MAX_PAGES = 100;
+    /** Maximum UTF-16 code units on one editable book page ({@code WritableBookContent.PAGE_EDIT_LENGTH}). */
+    public static final int BOOK_PAGE_MAX_CHARS = 1024;
+    /** Maximum UTF-8 bytes of any valid editable book page ({@code BOOK_PAGE_MAX_CHARS * 3}). */
+    public static final int BOOK_PAGE_MAX_BYTES = BOOK_PAGE_MAX_CHARS * 3;
+    /** Maximum wrapped lines on one {@code BookEditScreen} page ({@code TEXT_HEIGHT / 9 = 14}). */
+    public static final int BOOK_PAGE_MAX_LINES = 14;
+    /** Maximum UTF-16 code units when signing a book ({@code BookSignScreen} title box limit). */
+    public static final int BOOK_TITLE_MAX_CHARS = 15;
+    /** Maximum UTF-8 bytes of any valid book signing title ({@code BOOK_TITLE_MAX_CHARS * 3}). */
+    public static final int BOOK_TITLE_MAX_BYTES = BOOK_TITLE_MAX_CHARS * 3;
+
+    /** Decoded {@code CMD_OPEN_SCREEN} ({@code OPEN_SCREEN_FLAG_TEXT}) action. */
+    public record ScreenTextAction(int op, int index, long screenGen, String text) {}
     /** Fixed header byte size of {@link #MHD1_OP_MESSAGE}. */
     public static final int MHD1_MSG_HEADER_BYTES = 40;
     /** Fixed header byte size of {@link #MHD1_OP_BOSS_BARS} and {@link #MHD1_OP_SIDEBAR}. */
@@ -291,6 +346,201 @@ public final class HudBridgeCodec {
             System.arraycopy(raw, 0, dst, off + MHD1_LIST_HEADER_BYTES, len);
         }
         return MHD1_LIST_HEADER_BYTES + len;
+    }
+
+    /**
+     * Encodes a 32-byte {@link #MHD1_OP_SCREEN_EDITOR} record into {@code dst} at {@code off}.
+     * Layout: {@code magic:u32 @ 0, op:u32 @ 4, gen:u64 @ 8, x:i32 @ 16, y:i32 @ 20, z:i32 @ 24,
+     * kind:u8 @ 28, flags:u8 @ 29, pad:u16 @ 30}. Returns {@code 32}, or {@code 0} on invalid
+     * arguments or insufficient capacity.
+     */
+    public static int encodeScreenEditor(
+        byte[] dst, int off, int kind, long gen, int x, int y, int z, boolean front
+    ) {
+        if (dst == null || off < 0 || dst.length - off < MHD1_SCREEN_EDITOR_BYTES) {
+            return 0;
+        }
+        if (kind < SCREEN_EDITOR_NONE || kind > SCREEN_EDITOR_BOOK) {
+            return 0;
+        }
+        if ((kind == SCREEN_EDITOR_NONE) != (gen == 0L)) {
+            return 0;
+        }
+        boolean isSign = kind == SCREEN_EDITOR_SIGN;
+        putLe32(dst, off, MHD1_MAGIC);
+        putLe32(dst, off + 4, MHD1_OP_SCREEN_EDITOR);
+        putLe64(dst, off + 8, gen);
+        putLe32(dst, off + 16, isSign ? x : 0);
+        putLe32(dst, off + 20, isSign ? y : 0);
+        putLe32(dst, off + 24, isSign ? z : 0);
+        dst[off + 28] = (byte) kind;
+        dst[off + 29] = (byte) (isSign && front ? SCREEN_EDITOR_FLAG_FRONT : 0);
+        dst[off + 30] = 0;
+        dst[off + 31] = 0;
+        return MHD1_SCREEN_EDITOR_BYTES;
+    }
+
+    /** Matches Minecraft {@code StringUtil.isAllowedChatCharacter(int)}. */
+    public static boolean isAllowedChatChar(char c) {
+        return c != '\u00a7' && c >= ' ' && c != 127;
+    }
+
+    /**
+     * Returns {@code true} when {@code s} has at most {@code maxChars} UTF-16 code units, only
+     * allowed chat characters (plus {@code '\n'} when {@code allowNewline} is {@code true}), and
+     * at most {@code maxLines} explicit newline-separated lines.
+     */
+    public static boolean isAllowedScreenText(String s, int maxChars, boolean allowNewline, int maxLines) {
+        if (s == null || s.length() > maxChars) {
+            return false;
+        }
+        int lines = 1;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\n') {
+                if (!allowNewline || ++lines > maxLines) {
+                    return false;
+                }
+            } else if (!isAllowedChatChar(c)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Returns {@code true} when {@code name} is valid for {@code MenuWrite.menu_rename}. */
+    public static boolean isValidAnvilName(String name) {
+        return isAllowedScreenText(name, ANVIL_NAME_MAX_CHARS, false, 1);
+    }
+
+    /**
+     * Returns {@code true} when {@code title} is valid for {@code InputWrite.book_done}: either
+     * empty (save without signing) or non-blank with at most {@link #BOOK_TITLE_MAX_CHARS} UTF-16
+     * code units of allowed chat characters.
+     */
+    public static boolean isValidBookTitle(String title) {
+        if (title == null) {
+            return false;
+        }
+        if (title.isEmpty()) {
+            return true;
+        }
+        if (!isAllowedScreenText(title, BOOK_TITLE_MAX_CHARS, false, 1)) {
+            return false;
+        }
+        for (int i = 0; i < title.length(); i++) {
+            if (!Character.isWhitespace(title.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Strictly decodes {@code buf[off..off+len)} as UTF-8, returning {@code null} on malformed bytes. */
+    public static String decodeStrictUtf8(byte[] buf, int off, int len) {
+        if (buf == null || off < 0 || len < 0 || off > buf.length - len) {
+            return null;
+        }
+        if (len == 0) {
+            return "";
+        }
+        CharsetDecoder dec = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT);
+        try {
+            return dec.decode(ByteBuffer.wrap(buf, off, len)).toString();
+        } catch (CharacterCodingException ex) {
+            return null;
+        }
+    }
+
+    /**
+     * Strictly decodes and validates the UTF-8 name slice of an {@code MMA1_OP_RENAME} record.
+     * Returns {@code null} when malformed UTF-8, too long, or containing disallowed characters.
+     */
+    public static String decodeAnvilRename(byte[] buf, int off, int len) {
+        if (len < 0 || len > ANVIL_NAME_MAX_BYTES) {
+            return null;
+        }
+        String name = decodeStrictUtf8(buf, off, len);
+        return isValidAnvilName(name) ? name : null;
+    }
+
+    /**
+     * Encodes one {@code CMD_OPEN_SCREEN} ({@code OPEN_SCREEN_FLAG_TEXT}) payload
+     * ({@code 16 + text_len} bytes). Returns {@code null} if {@code screenGen == 0} or invalid.
+     */
+    public static byte[] encodeScreenTextAction(int op, int index, long screenGen, String text) {
+        if (screenGen == 0L || index < 0 || index > 0xFFFF) {
+            return null;
+        }
+        String s = text == null ? "" : text;
+        byte[] raw = s.isEmpty() ? new byte[0] : s.getBytes(StandardCharsets.UTF_8);
+        if (raw.length > BOOK_PAGE_MAX_BYTES) {
+            return null;
+        }
+        byte[] out = new byte[SCREEN_TEXT_HDR_BYTES + raw.length];
+        putLe16(out, 0, op);
+        putLe16(out, 2, index);
+        putLe32(out, 4, raw.length);
+        putLe64(out, 8, screenGen);
+        if (raw.length > 0) {
+            System.arraycopy(raw, 0, out, SCREEN_TEXT_HDR_BYTES, raw.length);
+        }
+        return decodeScreenTextAction(out, 0, out.length) != null ? out : null;
+    }
+
+    /**
+     * Strictly decodes and validates one {@code CMD_OPEN_SCREEN} ({@code OPEN_SCREEN_FLAG_TEXT})
+     * payload ({@code op:u16 @ 0, index:u16 @ 2, text_len:u32 @ 4, screen_gen:u64 @ 8, utf8 @ 16}).
+     * Returns {@code null} on malformed framing, invalid UTF-8, or out-of-range arguments.
+     */
+    public static ScreenTextAction decodeScreenTextAction(byte[] buf, int off, int len) {
+        if (buf == null || off < 0 || len < SCREEN_TEXT_HDR_BYTES || off > buf.length - len) {
+            return null;
+        }
+        int op = (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8);
+        int index = (buf[off + 2] & 0xFF) | ((buf[off + 3] & 0xFF) << 8);
+        long textLenLong = Integer.toUnsignedLong(Xxh64.le32(buf, off + 4));
+        long screenGen = Xxh64.le64(buf, off + 8);
+        if (screenGen == 0L || textLenLong != (long) (len - SCREEN_TEXT_HDR_BYTES)) {
+            return null;
+        }
+        int textLen = (int) textLenLong;
+        int textOff = off + SCREEN_TEXT_HDR_BYTES;
+        return switch (op) {
+            case SCREEN_TEXT_OP_SIGN_SET_LINE -> {
+                if (index >= SIGN_LINES || textLen > SIGN_EDIT_LINE_MAX_BYTES) {
+                    yield null;
+                }
+                String text = decodeStrictUtf8(buf, textOff, textLen);
+                yield isAllowedScreenText(text, SIGN_LINE_MAX_CHARS, false, 1)
+                    ? new ScreenTextAction(op, index, screenGen, text)
+                    : null;
+            }
+            case SCREEN_TEXT_OP_SIGN_DONE -> (index == 0 && textLen == 0)
+                ? new ScreenTextAction(op, 0, screenGen, "")
+                : null;
+            case SCREEN_TEXT_OP_BOOK_SET_PAGE -> {
+                if (index >= BOOK_MAX_PAGES || textLen > BOOK_PAGE_MAX_BYTES) {
+                    yield null;
+                }
+                String text = decodeStrictUtf8(buf, textOff, textLen);
+                yield isAllowedScreenText(text, BOOK_PAGE_MAX_CHARS, true, BOOK_PAGE_MAX_LINES)
+                    ? new ScreenTextAction(op, index, screenGen, text)
+                    : null;
+            }
+            case SCREEN_TEXT_OP_BOOK_DONE -> {
+                if (index != 0 || textLen > BOOK_TITLE_MAX_BYTES) {
+                    yield null;
+                }
+                String title = decodeStrictUtf8(buf, textOff, textLen);
+                yield isValidBookTitle(title)
+                    ? new ScreenTextAction(op, 0, screenGen, title)
+                    : null;
+            }
+            default -> null;
+        };
     }
 
     /** Encodes an 8-byte {@link #MBC1_OP_CLEAR} record into {@code dst} at {@code off}. */

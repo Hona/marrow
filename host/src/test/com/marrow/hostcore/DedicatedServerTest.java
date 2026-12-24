@@ -58,6 +58,7 @@ public final class DedicatedServerTest {
         "Mc264AgentDriver",
         "Mc264ClientRecipes",
         "Mc264ScreenFlags",
+        "Mc264ScreenText",
         "Passes",
         "RenderpearlBuiltinPipelines",
         "RenderpearlFrameAccel",

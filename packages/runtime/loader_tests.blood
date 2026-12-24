@@ -664,25 +664,34 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 226u32
+        assert total_ops == 233u32
 
         // Contiguous Data opcodes through OP_DATA_REGISTRY_IDS (0x0A06) and bounds check at 0x0A07.
         let data_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_DATA)
         assert required_cap_for_op(abi_vtable.SVC_DATA, marrow.OP_DATA_REGISTRY_IDS) == data_bit
         assert required_cap_for_op(abi_vtable.SVC_DATA, 0x0A07u32) == 0u64
 
-        // Contiguous InputWrite opcodes through OP_INPUT_WRITE_LEAVE_BED (0x0B05) and bounds check at 0x0B06.
+        // Contiguous InputWrite opcodes through OP_INPUT_WRITE_BOOK_DONE (0x0B09) and bounds check at 0x0B0A.
         let iw_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_INPUT_WRITE)
         assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, marrow.OP_INPUT_WRITE_RESPAWN) == iw_bit
         assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, marrow.OP_INPUT_WRITE_LEAVE_BED) == iw_bit
-        assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, 0x0B06u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, marrow.OP_INPUT_WRITE_SIGN_SET_LINE) == iw_bit
+        assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, marrow.OP_INPUT_WRITE_SIGN_DONE) == iw_bit
+        assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, marrow.OP_INPUT_WRITE_BOOK_SET_PAGE) == iw_bit
+        assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, marrow.OP_INPUT_WRITE_BOOK_DONE) == iw_bit
+        assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, 0x0B0Au32) == 0u64
+
+        // Contiguous MenuWrite opcodes through OP_MW_MENU_RENAME (0x0C05) and bounds check at 0x0C06.
+        let mw_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_MENU_WRITE)
+        assert required_cap_for_op(abi_vtable.SVC_MENU_WRITE, marrow.OP_MW_MENU_RENAME) == mw_bit
+        assert required_cap_for_op(abi_vtable.SVC_MENU_WRITE, 0x0C06u32) == 0u64
 
         // Contiguous Audio opcodes through OP_AUDIO_STREAM_SPREAD (0x0D06) and bounds check at 0x0D07.
         let au_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_AUDIO)
         assert required_cap_for_op(abi_vtable.SVC_AUDIO, marrow.OP_AUDIO_STREAM_SPREAD) == au_bit
         assert required_cap_for_op(abi_vtable.SVC_AUDIO, 0x0D07u32) == 0u64
 
-        // Contiguous Ui opcodes through OP_UI_SERVER_ADDRESS (0x0536) and bounds check at 0x0537.
+        // Contiguous Ui opcodes through OP_UI_BOOK_EDITOR (0x0538) and bounds check at 0x0539.
         let ui_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_UI)
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_CLIENT_MESSAGE_NEXT) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOSS_BAR) == ui_bit
@@ -694,7 +703,9 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_RECIPES) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_RECIPE_INGREDIENT) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SERVER_ADDRESS) == ui_bit
-        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0537u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SIGN_EDITOR) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOOK_EDITOR) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0539u32) == 0u64
 
         // Contiguous WorldRead opcodes through OP_WR_RAYCAST_SHAPES (0x072A) and bounds check at 0x072B.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -15007,5 +15018,347 @@ test "issue_338_runtime_raycast_shapes_mbf1_and_vtable" {
         assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, sflags, 0u64, 0u32, marrow.OP_WR_RAYCAST_SHAPES, in_addr, 60u32, out_addr, 53u32, 0u64, bh) == 1i32
         sys.SysC.msys_mem_copy(out_addr, mut got[0u64..1u64])
         assert got[0u64] == 0u8
+    }
+}
+
+test "issue_344_screen_text_and_anvil_rename_vtable" {
+    provide { sys.SysC, RtC } {
+        let hm_cap: u64 = 16384u64
+        let hm_len: u64 = dual_ring_total_bytes(hm_cap)
+        let hm_addr: u64 = RtC.mrt_alloc_zero(hm_len)
+        let mm_cap: u64 = 16384u64
+        let mm_len: u64 = dual_ring_total_bytes(mm_cap)
+        let mm_addr: u64 = RtC.mrt_alloc_zero(mm_len)
+        let ma_cap: u64 = 16384u64
+        let ma_len: u64 = dual_ring_total_bytes(ma_cap)
+        let ma_addr: u64 = RtC.mrt_alloc_zero(ma_len)
+        let cc_cap: u64 = 16384u64
+        let cc_len: u64 = dual_ring_total_bytes(cc_cap)
+        let cc_addr: u64 = RtC.mrt_alloc_zero(cc_len)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert hm_addr != 0u64 && mm_addr != 0u64 && ma_addr != 0u64 && cc_addr != 0u64 && f_addr != 0u64
+        defer RtC.mrt_free(hm_addr)
+        defer RtC.mrt_free(mm_addr)
+        defer RtC.mrt_free(ma_addr)
+        defer RtC.mrt_free(cc_addr)
+        defer RtC.mrt_free(f_addr)
+        assert dual_ring_init(hm_addr, hm_cap)
+        assert dual_ring_init(mm_addr, mm_cap)
+        assert dual_ring_init(ma_addr, ma_cap)
+        assert dual_ring_init(cc_addr, cc_cap)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.frame_addr = f_addr
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc_addr
+        b0.config.insert(CFG_HUD_MIRROR_RING.clone(), "${hm_addr}:${hm_len}")
+        b0.config.insert(CFG_MENU_MIRROR_RING.clone(), "${mm_addr}:${mm_len}")
+        b0.config.insert(CFG_MENU_ACTION_RING.clone(), "${ma_addr}:${ma_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_a: u32 = 17u32
+        let slot_b: u32 = 18u32
+        let slot_no: u32 = 19u32
+        let full_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI
+            | abi_vtable.SVC_BIT_INPUT_WRITE | abi_vtable.SVC_BIT_MENU_WRITE
+        RtC.mrt_slot_caps_set(slot_a, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_b, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_no, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_no, 0u64, 0u32)
+        }
+        let ctx_a: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_a, granted_caps: full_caps,
+        }
+        let ctx_b: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_b, granted_caps: full_caps,
+        }
+
+        // 1. Denied without cap, bad framing, undersized output buffer.
+        let empty_in: [u8; 0] = []
+        let out16: [u8; 16] = [0u8; 16]
+        let out15: [u8; 15] = [0u8; 15]
+        let out1: [u8; 1] = [0u8; 1]
+        let out0: [u8; 0] = []
+        let req8: [u8; 8] = [0u8; 8]
+        let req4: [u8; 4] = [0u8; 4]
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_no, marrow.OP_UI_SIGN_EDITOR, empty_in, mut out16) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_no, marrow.OP_UI_BOOK_EDITOR, empty_in, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_no, marrow.OP_INPUT_WRITE_SIGN_SET_LINE, req8, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_no, marrow.OP_INPUT_WRITE_SIGN_DONE, empty_in, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_no, marrow.OP_INPUT_WRITE_BOOK_SET_PAGE, req8, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_no, marrow.OP_INPUT_WRITE_BOOK_DONE, req4, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_no, marrow.OP_MW_MENU_RENAME, req8, mut out1) == abi_vtable.SVC_ERR_DENIED
+
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SIGN_EDITOR, [1u8], mut out16) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SIGN_EDITOR, empty_in, mut out15) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_BOOK_EDITOR, [1u8], mut out1) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_BOOK_EDITOR, empty_in, mut out0) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_SIGN_SET_LINE, req4, mut out1) == abi_vtable.SVC_ERR_BAD_ARG
+        let bad_len8: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8]
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_SIGN_SET_LINE, bad_len8, mut out1) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_SIGN_SET_LINE, req8, mut out0) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_SIGN_DONE, [1u8], mut out1) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_BOOK_DONE, [1u8, 0u8], mut out1) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_RENAME, bad_len8, mut out1) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_RENAME, req8, mut out0) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Oversized (>256 B) raw rename / book_done fast-reject returns false (and BAD_ARG on bad decl).
+        let big_ren: Vec<u8> = Vec.filled<u8>(308u64, 'a')
+        {
+            let brv = big_ren.view_of_mut()
+            wire.put_i32_le(mut brv, 0u64, 1i32)
+            wire.put_u32_le(mut brv, 4u64, 300u32)
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_RENAME, big_ren.view_of(), mut out1) == 1i32
+        assert out1[0u64] == 0u8
+        let big_title: Vec<u8> = Vec.filled<u8>(304u64, 'a')
+        {
+            let btv = big_title.view_of_mut()
+            wire.put_u32_le(mut btv, 0u64, 300u32)
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_BOOK_DONE, big_title.view_of(), mut out1) == 1i32
+        assert out1[0u64] == 0u8
+
+        // 2. All 7 ops denied on .Server hooks (including oversized fast-reject path).
+        {
+            let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+            bs.is_server_hook = true
+            rt_slot_put<HostBridge>(bh, move bs)
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SIGN_EDITOR, empty_in, mut out16) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_BOOK_EDITOR, empty_in, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_SIGN_SET_LINE, req8, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_SIGN_DONE, empty_in, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_BOOK_SET_PAGE, req8, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_BOOK_DONE, req4, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_RENAME, req8, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_RENAME, big_ren.view_of(), mut out1) == abi_vtable.SVC_ERR_DENIED
+        {
+            let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+            bs.is_server_hook = false
+            rt_slot_put<HostBridge>(bh, move bs)
+        }
+
+        // 3. Sign editor mirror (MHD1_OP_SCREEN_EDITOR), malformed rejected, FIFO flush, unbound retention.
+        let ed_rec: [u8; 32] = [0u8; 32]
+        assert !rt_hud_encode_screen_editor(mut ed_rec, ScreenEditorState { kind: SCREEN_EDITOR_SIGN, front: true, gen: 0u64, x: 0i32, y: 0i32, z: 0i32 })
+        assert rt_hud_encode_screen_editor(mut ed_rec, ScreenEditorState { kind: SCREEN_EDITOR_SIGN, front: true, gen: 11u64, x: -7i32, y: 65i32, z: 99i32 })
+        let bad_ed: [u8; 32] = ed_rec
+        bad_ed[29u64] = 2u8
+        assert dual_ring_push(hm_addr, bad_ed)
+        assert dual_ring_push(hm_addr, ed_rec)
+
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide {
+                marrow.Ui = marrow.BmodUiLayer(ctx_a),
+                marrow.InputWrite = marrow.BmodInputWriteLayer(ctx_a),
+            } {
+                assert marrow.Ui.sign_editor() == .Some((-7i32, 65i32, 99i32, true))
+                assert !marrow.Ui.book_editor()
+                assert !marrow.InputWrite.book_set_page(0u32, "no")
+                assert marrow.InputWrite.sign_set_line(0u32, "Alpha")
+                assert marrow.InputWrite.sign_set_line(2u32, "Gamma")
+                assert marrow.InputWrite.sign_done()
+            }
+        }
+        // Raw invalid UTF-8 returns false without queueing.
+        let bad_utf8_req: [u8; 10] = [1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0xC3u8, 0x28u8]
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_SIGN_SET_LINE, bad_utf8_req, mut out1) == 1i32
+        assert out1[0u64] == 0u8
+
+        // Unbound client_cmd retains; bound flushes 3 records in exact FIFO order.
+        {
+            let bf: HostBridge = rt_slot_take<HostBridge>(bh)
+            bf.ring_routes.client_cmd = 0u64
+            assert rt_flush_pending_screen_text(mut bf) == 0u64
+            assert bf.hud.pending_text.len() == 3u64
+            bf.ring_routes.client_cmd = cc_addr
+            assert rt_flush_pending_screen_text(mut bf) == 3u64
+            assert bf.hud.pending_text.len() == 0u64
+            assert bf.hud.pending_text_live_bytes == 0u64
+            assert bf.hud.pending_text_bytes.len() == 0u64
+            rt_slot_put<HostBridge>(bh, move bf)
+        }
+        let cbuf: [u8; 512] = [0u8; 512]
+        let .Some((op0, fl0, n0)) = dual_ring_cmd_pop(cc_addr, mut cbuf) else { assert false; return }
+        assert op0 == wire.CMD_OPEN_SCREEN && fl0 == RT_SCREEN_CMD_TEXT && n0 == 21u32
+        assert wire.get_u16_le(cbuf, 0u64) == SCREEN_TEXT_OP_SIGN_SET_LINE
+        assert wire.get_u16_le(cbuf, 2u64) == 0u16
+        assert wire.get_u32_le(cbuf, 4u64) == 5u32
+        assert wire.get_u64_le(cbuf, 8u64) == 11u64
+        assert std.bytes.eq(cbuf[16u64..21u64], "Alpha")
+        let .Some((op1, fl1, n1)) = dual_ring_cmd_pop(cc_addr, mut cbuf) else { assert false; return }
+        assert op1 == wire.CMD_OPEN_SCREEN && fl1 == RT_SCREEN_CMD_TEXT && n1 == 21u32
+        assert wire.get_u16_le(cbuf, 2u64) == 2u16 && std.bytes.eq(cbuf[16u64..21u64], "Gamma")
+        let .Some((op2, fl2, n2)) = dual_ring_cmd_pop(cc_addr, mut cbuf) else { assert false; return }
+        assert op2 == wire.CMD_OPEN_SCREEN && fl2 == RT_SCREEN_CMD_TEXT && n2 == 16u32
+        assert wire.get_u16_le(cbuf, 0u64) == SCREEN_TEXT_OP_SIGN_DONE
+        assert dual_ring_cmd_pop(cc_addr, mut cbuf).is_none()
+
+        // 4. Screen generation change drops queued edits for sign A before sign B.
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.InputWrite = marrow.BmodInputWriteLayer(ctx_a) } {
+                assert marrow.InputWrite.sign_set_line(0u32, "ForSignA")
+            }
+        }
+        assert rt_hud_encode_screen_editor(mut ed_rec, ScreenEditorState { kind: SCREEN_EDITOR_SIGN, front: false, gen: 12u64, x: -7i32, y: 65i32, z: 99i32 })
+        assert dual_ring_push(hm_addr, ed_rec)
+        {
+            let bf: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert rt_flush_pending_screen_text(mut bf) == 0u64
+            assert bf.hud.pending_text.len() == 0u64
+            assert bf.hud.editor.gen == 12u64 && !bf.hud.editor.front
+            rt_slot_put<HostBridge>(bh, move bf)
+        }
+        assert dual_ring_cmd_pop(cc_addr, mut cbuf).is_none()
+
+        // 5. Book editor: >256 B page, per-slot drop (quarantine/disable/reload), and MHD1_OP_CLEAR.
+        assert rt_hud_encode_screen_editor(mut ed_rec, ScreenEditorState { kind: SCREEN_EDITOR_BOOK, front: false, gen: 13u64, x: 0i32, y: 0i32, z: 0i32 })
+        assert dual_ring_push(hm_addr, ed_rec)
+        let page_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320u64)
+        let pi: u64 = 0u64
+        while pi < 320u64 {
+            page_b.push_byte('b')
+            pi += 1u64
+        }
+        let page_str: str = try { page_b.to_str()? } catch { std.Malformed { .. } => "" }
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide {
+                marrow.Ui = marrow.BmodUiLayer(ctx_a),
+                marrow.InputWrite = marrow.BmodInputWriteLayer(ctx_a),
+            } {
+                assert marrow.Ui.book_editor() && marrow.Ui.sign_editor() is .None
+                assert marrow.InputWrite.book_set_page(0u32, "DropMe")
+            }
+            provide { marrow.InputWrite = marrow.BmodInputWriteLayer(ctx_b) } {
+                assert marrow.InputWrite.book_set_page(3u32, page_str)
+                assert marrow.InputWrite.book_done("My Book")
+            }
+        }
+        {
+            let bf: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_input_write_clear_slot(mut bf, slot_a)
+            assert bf.hud.pending_text.len() == 2u64
+            assert bf.hud.pending_text_live_bytes == 327u64
+            assert rt_flush_pending_screen_text(mut bf) == 2u64
+            rt_slot_put<HostBridge>(bh, move bf)
+        }
+        let .Some((bp_op, bp_fl, bp_n)) = dual_ring_cmd_pop(cc_addr, mut cbuf) else { assert false; return }
+        assert bp_op == wire.CMD_OPEN_SCREEN && bp_fl == RT_SCREEN_CMD_TEXT && bp_n == 336u32
+        assert wire.get_u16_le(cbuf, 0u64) == SCREEN_TEXT_OP_BOOK_SET_PAGE
+        assert wire.get_u16_le(cbuf, 2u64) == 3u16
+        assert wire.get_u64_le(cbuf, 8u64) == 13u64
+        let .Some((bd_op, bd_fl, bd_n)) = dual_ring_cmd_pop(cc_addr, mut cbuf) else { assert false; return }
+        assert bd_op == wire.CMD_OPEN_SCREEN && bd_fl == RT_SCREEN_CMD_TEXT && bd_n == 23u32
+        assert wire.get_u16_le(cbuf, 0u64) == SCREEN_TEXT_OP_BOOK_DONE
+        assert std.bytes.eq(cbuf[16u64..23u64], "My Book")
+
+        // Queue cap (128) and MHD1_OP_CLEAR cleanup.
+        {
+            let bf: HostBridge = rt_slot_take<HostBridge>(bh)
+            let qi: u64 = 0u64
+            while qi < marrow.SCREEN_TEXT_MAX_PENDING {
+                assert rt_screen_text_enqueue_book_done(mut bf, slot_a, "")
+                qi += 1u64
+            }
+            assert !rt_screen_text_enqueue_book_done(mut bf, slot_a, "")
+            let clr: [u8; 8] = [0u8; 8]
+            assert rt_hud_encode_clear(mut clr)
+            assert rt_hud_apply_record(mut bf.hud, clr)
+            assert bf.hud.editor.kind == SCREEN_EDITOR_NONE && bf.hud.pending_text.len() == 0u64
+            rt_slot_put<HostBridge>(bh, move bf)
+        }
+
+        // 6. Dedicated server returns .None / false even when an editor record is pushed.
+        assert rt_hud_encode_screen_editor(mut ed_rec, ScreenEditorState { kind: SCREEN_EDITOR_SIGN, front: true, gen: 14u64, x: 1i32, y: 2i32, z: 3i32 })
+        assert dual_ring_push(hm_addr, ed_rec)
+        raw_write_u32(f_addr + wire.HF_HOST_FLAGS, wire.HOST_FLAG_SERVER)
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide {
+                marrow.Ui = marrow.BmodUiLayer(ctx_a),
+                marrow.InputWrite = marrow.BmodInputWriteLayer(ctx_a),
+            } {
+                assert marrow.Ui.sign_editor() is .None
+                assert !marrow.Ui.book_editor()
+                assert !marrow.InputWrite.sign_set_line(0u32, "no")
+                assert !marrow.InputWrite.sign_done()
+            }
+        }
+        raw_write_u32(f_addr + wire.HF_HOST_FLAGS, 0u32)
+
+        // 7. MenuWrite.menu_rename: non-anvil, empty slot 0, valid anvil + FIFO with menu_click, slot drop, menu switch.
+        let pick: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(std.hash.xxh64("minecraft:diamond_pickaxe", 0u64)),
+            amount: 1i64,
+            aux_val: 0u64,
+        }
+        let no_data: [i32; 0] = []
+        let no_offers: [marrow.MenuOffer; 0] = []
+        let snap: [u8; 256] = [0u8; 256]
+        let chest_info: marrow.MenuInfo = marrow.MenuInfo {
+            menu_type_hash: std.hash.xxh64("minecraft:generic_9x3", 0u64),
+            container_id: 30i32, state_id: 1i32, slot_count: 1u32, player_slot_count: 0u32, data_count: 0u32, offer_count: 0u32,
+        }
+        let cn: u64 = rt_menu_encode_open(mut snap, chest_info, marrow.stack_handle_empty(), [pick], no_data, no_offers)
+        assert dual_ring_push(mm_addr, snap[0u64..cn])
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx_a) } {
+                assert !marrow.MenuWrite.menu_rename(30i32, "Nope")
+            }
+        }
+        let anvil_info: marrow.MenuInfo = marrow.MenuInfo {
+            menu_type_hash: std.hash.xxh64("minecraft:anvil", 0u64),
+            container_id: 31i32, state_id: 1i32, slot_count: 3u32, player_slot_count: 0u32, data_count: 0u32, offer_count: 0u32,
+        }
+        let empty_slots: [marrow.StackHandle; 3] = [marrow.stack_handle_empty(), marrow.stack_handle_empty(), marrow.stack_handle_empty()]
+        let an0: u64 = rt_menu_encode_open(mut snap, anvil_info, marrow.stack_handle_empty(), empty_slots, no_data, no_offers)
+        assert dual_ring_push(mm_addr, snap[0u64..an0])
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx_a) } {
+                assert !marrow.MenuWrite.menu_rename(31i32, "Empty")
+            }
+        }
+        let full_slots: [marrow.StackHandle; 3] = [pick, marrow.stack_handle_empty(), marrow.stack_handle_empty()]
+        let an1: u64 = rt_menu_encode_open(mut snap, anvil_info, marrow.stack_handle_empty(), full_slots, no_data, no_offers)
+        assert dual_ring_push(mm_addr, snap[0u64..an1])
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx_a) } {
+                assert !marrow.MenuWrite.menu_rename(30i32, "WrongCid")
+                assert marrow.MenuWrite.menu_rename(31i32, "Silk")
+                assert marrow.MenuWrite.menu_click(31i32, 2i32, 0i32, marrow.MENU_CLICK_QUICK_MOVE)
+                assert marrow.MenuWrite.menu_rename(31i32, "")
+            }
+            provide { marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx_b) } {
+                assert marrow.MenuWrite.menu_rename(31i32, "Dropped")
+            }
+        }
+        {
+            let bm: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert rt_menu_actions_drop_slot(mut bm, slot_b) == 1u32
+            assert rt_flush_pending_menu_actions(mut bm) == 3u64
+            assert bm.menu.pending.len() == 0u64 && bm.menu.pending_rename_bytes.len() == 0u64
+            rt_slot_put<HostBridge>(bh, move bm)
+        }
+        let mbuf: [u8; 200] = [0u8; 200]
+        assert dual_ring_pop(ma_addr, mut mbuf) == 28i64
+        assert wire.get_u32_le(mbuf, 0u64) == MMA1_MAGIC && wire.get_u32_le(mbuf, 4u64) == MMA1_OP_RENAME
+        assert wire.get_i32_le(mbuf, 8u64) == 31i32 && wire.get_u32_le(mbuf, 12u64) == 4u32
+        assert std.bytes.eq(mbuf[24u64..28u64], "Silk")
+        assert dual_ring_pop(ma_addr, mut mbuf) == 24i64
+        assert wire.get_u32_le(mbuf, 4u64) == MMA1_OP_CLICK
+        assert dual_ring_pop(ma_addr, mut mbuf) == 24i64
+        assert wire.get_u32_le(mbuf, 4u64) == MMA1_OP_RENAME && wire.get_u32_le(mbuf, 12u64) == 0u32
+        assert dual_ring_pop(ma_addr, mut mbuf) == DUAL_RING_EMPTY
+
+        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
     }
 }
