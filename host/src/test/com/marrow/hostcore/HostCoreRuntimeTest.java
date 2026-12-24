@@ -4238,6 +4238,62 @@ public final class HostCoreRuntimeTest {
             checkEq(1, cmdHand[0], "survival: CMD_CONSUME_HELD hand");
             checkEq(0L, rt.activeServerCommandActor(), "survival: activeServerCommandActor restored to 0");
 
+            // 5b. Re-entrant dispatchCommandExec inside CMD_EXEC (mirroring Commands.performPrefixedCommand
+            // HEAD hook) must not reverse FIFO order or clobber serverCmdScratch; commands emitted during
+            // the nested hook drain in the same outer loop after previously queued commands.
+            final List<String> execOrder = new ArrayList<>();
+            final List<String> scratchAfterHook = new ArrayList<>();
+            final int[] nestedDrainCounts = new int[2];
+            final long[] actorDuringOuter = new long[1];
+            final boolean[] emittedFollowUp = new boolean[1];
+            Runnable prevOnDispatch = b.onDispatch;
+            b.onDispatch = () -> {
+                if (!b.dispatchedHooks.isEmpty()
+                    && b.dispatchedHooks.get(b.dispatchedHooks.size() - 1).longValue() == HostAbi.HOOK_COMMAND_EXEC
+                    && !emittedFollowUp[0]) {
+                    emittedFollowUp[0] = true;
+                    byte[] dBytes = "/d".getBytes(StandardCharsets.UTF_8);
+                    byte[] dRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_EXEC, 0, dBytes, 0, dBytes.length);
+                    check(rt.rings().serverCmd.tryPush(dRec, 0, dRec.length), "fifo: push nested /d");
+                }
+            };
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
+                    if (opcode == HostAbi.CMD_EXEC) {
+                        String cmd = new String(payload, offset, length, StandardCharsets.UTF_8);
+                        // Simulate performPrefixedCommand HEAD hook firing before the command body runs.
+                        rt.dispatchCommandExec(88L, cmd);
+                        nestedDrainCounts[0] += rt.drainServerCommands();
+                        nestedDrainCounts[1] += rt.drainServerCommandsForActor(99L);
+                        // Verify serverCmdScratch still holds this command's bytes (not overwritten by /b or /c).
+                        scratchAfterHook.add(new String(payload, offset, length, StandardCharsets.UTF_8));
+                        if ("/a".equals(cmd)) {
+                            actorDuringOuter[0] = rt.activeServerCommandActor();
+                        }
+                        execOrder.add(cmd);
+                        return true;
+                    }
+                    return false;
+                }
+            });
+            for (String c : List.of("/a", "/b", "/c")) {
+                byte[] cb = c.getBytes(StandardCharsets.UTF_8);
+                byte[] rec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_EXEC, 0, cb, 0, cb.length);
+                check(rt.rings().serverCmd.tryPush(rec, 0, rec.length), "fifo: push " + c);
+            }
+            int drainedFifo = rt.drainServerCommandsForActor(77L);
+            b.onDispatch = prevOnDispatch;
+            checkEq(4, drainedFifo, "fifo: outer drain processes /a, /b, /c, and nested /d");
+            check(List.of("/a", "/b", "/c", "/d").equals(execOrder),
+                "fifo: CMD_EXEC executes in strict FIFO order, got " + execOrder);
+            check(List.of("/a", "/b", "/c", "/d").equals(scratchAfterHook),
+                "fifo: serverCmdScratch preserved across nested dispatchCommandExec, got " + scratchAfterHook);
+            checkEq(0, nestedDrainCounts[0], "fifo: nested drainServerCommands returns 0");
+            checkEq(0, nestedDrainCounts[1], "fifo: nested drainServerCommandsForActor returns 0");
+            checkEq(77L, actorDuringOuter[0], "fifo: outer activeServerCommandActor preserved across nested hook");
+            checkEq(0L, rt.activeServerCommandActor(), "fifo: activeServerCommandActor restored to 0");
+
             // 6. Single-save shutdown: onWorldSave (from saveAllChunks) -> onServerStop(dir, false) -> onDisconnect.
             AtomicInteger saves = new AtomicInteger();
             b.onDispatch = () -> {

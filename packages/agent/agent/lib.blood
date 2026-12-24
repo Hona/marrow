@@ -177,6 +177,8 @@ pub enum ClockMode {
 pub enum WaitKind {
     /// Complete once `frame_index >= target_frame`.
     Frames,
+    /// Complete once `wire.HF_SERVER_TICK >= target_frame`.
+    Ticks,
     /// Complete once `ui.find_node_bounds(ui_ctx, target_id)` returns `.Some`.
     TreeHas,
     /// Complete once the named `GET /state` scalar equals `expected_val`.
@@ -332,7 +334,7 @@ pub struct PendingWait {
     pub client_id: i32
     /// Predicate evaluated on each `poll_once` call.
     pub kind: WaitKind
-    /// Target frame index for `WaitKind.Frames`.
+    /// Target frame index (`WaitKind.Frames`), server tick (`WaitKind.Ticks`), or job ID (`WaitKind.JobDone`).
     pub target_frame: u64
     /// Qualified UI node ID (`TreeHas`) or state field name (`StateEq`).
     pub target_id: str
@@ -3904,6 +3906,7 @@ priv fn wait_is_satisfied(
 ) -> bool {
     match w.kind {
         .Frames => cur_frame >= w.target_frame,
+        .Ticks => wire.get_u64_le(frame.bytes, wire.HF_SERVER_TICK) >= w.target_frame,
         .TreeHas => ui.find_node_bounds(ui_ctx, w.target_id) is .Some,
         .StateEq => state_field_equals(srv, frame, w.target_id, w.expected_val),
         .Idle => is_server_idle(srv, ui_ctx),
@@ -4138,6 +4141,41 @@ priv fn handle_wait_request(
             let pw: PendingWait = PendingWait {
                 client_id: client_id,
                 kind: .Frames,
+                target_frame: target,
+                target_id: "",
+                expected_val: "",
+                deadline_ns: deadline_ns,
+                active: true,
+            }
+            return park_wait_or_reply(mut srv, move pw, now_ns)
+        },
+        .None => (),
+    }
+
+    let ticks_opt: Option<std.json.Cursor> = try {
+        c.opt_field("ticks")?
+    } catch {
+        std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+    }
+    match ticks_opt {
+        .Some(tc) => {
+            let delta: u64 = try {
+                tc.as_u64()?
+            } catch {
+                std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+            }
+            if delta == 0u64 {
+                return .Some(build_json_response(200u16, encode_wait_ok_json(cur_frame)))
+            }
+            let cur_tick: u64 = wire.get_u64_le(frame.bytes, wire.HF_SERVER_TICK)
+            let target: u64 = if cur_tick > 18446744073709551615u64 - delta {
+                18446744073709551615u64
+            } else {
+                cur_tick + delta
+            }
+            let pw: PendingWait = PendingWait {
+                client_id: client_id,
+                kind: .Ticks,
                 target_frame: target,
                 target_id: "",
                 expected_val: "",

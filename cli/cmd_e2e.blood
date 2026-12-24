@@ -8675,7 +8675,7 @@ priv fn e2e_wait_for_block_state_probe(
     mut st: E2eRunState,
 ) -> Result<(), str> needs { std.sys.Clock, E2eRawHttp } {
     let was_dirty: bool = st.state_dirty
-    if !just_reg && !was_dirty && e2e_state_has_block_pos(st.last_state_json, pos) {
+    if !just_reg && !was_dirty && eval_e2e_block_state(st.last_state_json, "", spec_json) is .Ok {
         return .Ok(())
     }
     let t_ms: u64 = timeout_ms.to_u64()
@@ -8696,7 +8696,7 @@ priv fn e2e_wait_for_block_state_probe(
             if elapsed >= missing_budget {
                 return .Ok(())
             }
-        } else if !was_dirty || elapsed >= dirty_budget {
+        } else if elapsed >= dirty_budget {
             return .Ok(())
         }
         std.sys.Clock.sleep(std.time.millis(E2E_PROBE_POLL_MS))
@@ -11798,6 +11798,36 @@ test "cli_e2e_block_state_probe_registration_dim_and_pre_quit_sync" {
             .Err(_) => assert false,
         }
 
+        // 2b. Consecutive block_state checks: first matches and clears state_dirty; second still polls until updated.
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            s.req_lines.clear()
+            s.probe_bodies.clear()
+            s.probe_status = 200u32
+            s.state_bodies.clear()
+            s.state_bodies.push("{\"blocks\":[{\"dim\":0,\"pos\":[0,64,2],\"block\":\"minecraft:stone\"},{\"dim\":0,\"pos\":[1,64,2],\"block\":\"minecraft:air\"}]}")
+            s.state_bodies.push("{\"blocks\":[{\"dim\":0,\"pos\":[0,64,2],\"block\":\"minecraft:stone\"},{\"dim\":0,\"pos\":[1,64,2],\"block\":\"minecraft:cobblestone\"}]}")
+            s.state_idx = 0u64
+        }
+        let sc1b_doc: str = """
+        {
+          "id": "probe_consecutive_blocks",
+          "mc_versions": ["26.4.1"],
+          "steps": [
+            {"method": "POST", "path": "/act", "body": {"type": "cmd", "text": "/setblock 1 64 2 minecraft:cobblestone"}},
+            {"type": "block_state", "pos": [0, 64, 2], "block": "minecraft:stone"},
+            {"type": "block_state", "pos": [1, 64, 2], "block": "minecraft:cobblestone"}
+          ],
+          "assertions": []
+        }
+        """
+        match parse_e2e_scenario_json(sc1b_doc) {
+            .Ok(sc1b) => {
+                let r1b: E2eScenarioReport = run_e2e_scenario_with_http(sc1b, "mem", ctrl, "", "", 2000u64)
+                assert r1b.passed == 3u64 && r1b.failed == 0u64
+            },
+            .Err(_) => assert false,
+        }
+
         // 3. Scenario ending in quit before block_state assertion syncs /state before sending quit.
         std.sync.Shared.with_mutex(mock) { mut s =>
             s.req_lines.clear()
@@ -12081,6 +12111,10 @@ test "cli_e2e_playtest_sanity_image_compare_strict_logs_and_contact_sheet" {
         assert eval_e2e_strict_logs("{\"entries\":[]}", "{\"quarantined_count\":1}", tmp, allow.view_of(), .None) is .Err
         // host_diag and /logs hits fail (numeric LogEntry.level: 0=info, 1=warn, 2=error/trap).
         assert eval_e2e_strict_logs("{\"entries\":[]}", "{\"host_diag\":[\"CMD_BLOCK_STATE_UNKNOWN foo\"]}", tmp, allow.view_of(), .None) is .Err
+        // Narrow exact-command allow_log_patterns suppress only the listed no-op CMD_EXEC_FAIL in host_diag.
+        let allow_cmd: Vec<str> = ["Failed to fetch user properties", "loader_get_json: Failed to open JSON file", "Command failed (result=0): /clear @p"]
+        assert eval_e2e_strict_logs("{\"entries\":[]}", "{\"host_diag\":[{\"severity\":\"WARN\",\"code\":\"CMD_EXEC_FAIL\",\"mod_slot\":-1,\"message\":\"Command failed (result=0): /clear @p\"}]}", tmp, allow_cmd.view_of(), .None) is .Ok
+        assert eval_e2e_strict_logs("{\"entries\":[]}", "{\"host_diag\":[{\"severity\":\"WARN\",\"code\":\"CMD_EXEC_FAIL\",\"mod_slot\":-1,\"message\":\"Command failed (result=0): /give @p bogus:item\"}]}", tmp, allow_cmd.view_of(), .None) is .Err
         assert eval_e2e_strict_logs("{\"entries\":[{\"level\":1,\"msg\":\"benign warning\"}]}", "{}", tmp, allow.view_of(), .None) is .Ok
         assert eval_e2e_strict_logs("{\"entries\":[{\"level\":1,\"msg\":\"SYNTH_TEXT_INPUT_INACTIVE\"}]}", "{}", tmp, allow.view_of(), .None) is .Err
         assert eval_e2e_strict_logs("{\"entries\":[{\"level\":2,\"msg\":\"mod failed quietly\"}]}", "{}", tmp, allow.view_of(), .None) is .Err

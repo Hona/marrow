@@ -2014,10 +2014,47 @@ public final class Mc264HooksTest {
             "Mc264Adapter calls CreativeModeTab.builder");
         check(allRefs.contains("com/marrow/hostcore/McntDefs.CREATIVE_TAB_ORDER"),
             "Mc264Adapter sorts creative tabs with McntDefs.CREATIVE_TAB_ORDER");
-        Set<String> buildTabInv = methodInvokes(Files.readAllBytes(adapterClass), "onBuildCreativeTabContents",
+        byte[] adapterBytes = Files.readAllBytes(adapterClass);
+        Set<String> buildTabInv = methodInvokes(adapterBytes, "onBuildCreativeTabContents",
             "(Lnet/minecraft/world/item/CreativeModeTab;Lnet/minecraft/world/item/CreativeModeTab$ItemDisplayParameters;)V");
         check(buildTabInv.contains("net/minecraft/world/item/ItemStack.copy"),
             "Mc264Adapter.onBuildCreativeTabContents copies ItemStack for search tab");
+        check(allRefs.contains("com/marrow/mc264/Mc264Adapter.sortItemsByRegistryId"),
+            "Mc264Adapter sorts mod creative-tab items via sortItemsByRegistryId");
+        Set<String> sortTabInv = methodInvokes(adapterBytes, "sortItemsByRegistryId",
+            "(Ljava/util/Collection;)Ljava/util/List;");
+        check(sortTabInv.contains("java/util/ArrayList.sort")
+                && sortTabInv.contains("java/util/Comparator.comparing"),
+            "Mc264Adapter.sortItemsByRegistryId sorts deterministically with Comparator.comparing");
+        Set<String> blockChgInv = methodInvokes(adapterBytes, "onLevelChunkBlockChanged",
+            "(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/core/BlockPos;)V");
+        check(blockChgInv.contains("com/marrow/mc264/Mc264Adapter.isVanillaWorldlyContainerHolder"),
+            "Mc264Adapter.onLevelChunkBlockChanged gates WorldlyContainerHolder via isVanillaWorldlyContainerHolder");
+        Set<String> resolvePortInv = methodInvokes(adapterBytes, "resolveBlockContainerForSync",
+            "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/world/Container;");
+        check(resolvePortInv.contains("com/marrow/mc264/Mc264Adapter.isVanillaWorldlyContainerHolder"),
+            "Mc264Adapter.resolveBlockContainerForSync gates WorldlyContainerHolder via isVanillaWorldlyContainerHolder");
+        boolean checksWch = false;
+        boolean excludesMarrowBlockRef = false;
+        for (java.lang.classfile.MethodModel mm : am.methods()) {
+            if (!"isVanillaWorldlyContainerHolder".equals(mm.methodName().stringValue()) || mm.code().isEmpty()) {
+                continue;
+            }
+            for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                if (ce instanceof java.lang.classfile.instruction.TypeCheckInstruction tc
+                    && tc.opcode() == java.lang.classfile.Opcode.INSTANCEOF) {
+                    String tn = tc.type().asInternalName();
+                    if ("net/minecraft/world/WorldlyContainerHolder".equals(tn)) checksWch = true;
+                    if ("com/marrow/mc264/MarrowBlockBases$MarrowBlockRef".equals(tn)) excludesMarrowBlockRef = true;
+                }
+            }
+        }
+        check(checksWch && excludesMarrowBlockRef,
+            "Mc264Adapter.isVanillaWorldlyContainerHolder checks WorldlyContainerHolder and excludes MarrowBlockRef");
+        Set<String> srvCmdInv = methodInvokes(adapterBytes, "onServerCommand", "(II[BII)Z");
+        check(srvCmdInv.contains("net/minecraft/server/MinecraftServer.isDedicatedServer")
+                && srvCmdInv.contains("net/minecraft/server/MinecraftServer.saveEverything"),
+            "Mc264Adapter.onServerCommand runs saveEverything directly for save-all on IntegratedServer");
 
         // #265: non-ENT_SAVEABLE seated entities stay noSave() and fail loudly on mount rejection.
         check(allRefs.contains("net/minecraft/world/entity/EntityType$Builder.noSave"),

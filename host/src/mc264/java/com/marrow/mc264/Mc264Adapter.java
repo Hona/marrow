@@ -2350,6 +2350,22 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 if (cmd.isBlank()) {
                     yield true;
                 }
+                if (!srv.isDedicatedServer()) {
+                    // `save-all` is registered only on dedicated servers in 26.4.1; run
+                    // MinecraftServer.saveEverything directly on IntegratedServer (its
+                    // saveAllChunks call still fires the onServerSave tail hook).
+                    String bare = cmd.trim();
+                    if (bare.startsWith("/")) {
+                        bare = bare.substring(1).trim();
+                    }
+                    if ("save-all".equals(bare) || "save-all flush".equals(bare)) {
+                        boolean flush = "save-all flush".equals(bare);
+                        if (!srv.saveEverything(false, flush, true)) {
+                            runtime.diagnostics().warn("CMD_EXEC_FAIL", "Command failed (result=0): " + cmd);
+                        }
+                        yield true;
+                    }
+                }
                 CommandSourceStack src = srv.createCommandSourceStack().withCallback((ok, result) -> {
                     if (!ok) {
                         runtime.diagnostics().warn("CMD_EXEC_FAIL", "Command failed (result=" + result + "): " + cmd);
@@ -3270,6 +3286,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    /**
+     * Returns {@code true} only for vanilla {@link WorldlyContainerHolder} blocks (such as
+     * {@code ComposterBlock}). {@link MarrowBlock} implements {@link WorldlyContainerHolder} for
+     * hopper interop, so excluding {@link MarrowBlockBases.MarrowBlockRef} keeps mod blocks (such
+     * as generated ores) out of the vanilla container port-mirror dirty queue.
+     */
+    private static boolean isVanillaWorldlyContainerHolder(Block block) {
+        return block instanceof WorldlyContainerHolder && !(block instanceof MarrowBlockBases.MarrowBlockRef);
+    }
+
     private static Container resolveBlockContainerForSync(
         ServerLevel lvl, LevelChunk chunk, BlockPos pos, BlockState state
     ) {
@@ -3277,8 +3303,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return null;
         }
         Block block = state.getBlock();
-        if (block instanceof WorldlyContainerHolder holder) {
-            return holder.getContainer(state, lvl, pos);
+        if (isVanillaWorldlyContainerHolder(block)) {
+            return ((WorldlyContainerHolder) block).getContainer(state, lvl, pos);
         }
         if (!state.hasBlockEntity()) {
             return null;
@@ -4575,7 +4601,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 continue;
             }
-            List<Item> contents = assigned != null ? List.copyOf(assigned) : List.of();
+            List<Item> contents = sortItemsByRegistryId(assigned);
             Item iconCandidate = td.iconItemId() == McntDefs.CREATIVE_TAB_ICON_NONE
                 ? null
                 : itemsByDefId.get(td.iconItemId());
@@ -4602,7 +4628,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (!unassigned.isEmpty()) {
             Identifier fallbackId = Identifier.parse(McntDefs.DEFAULT_CREATIVE_TAB_ID);
             if (!BuiltInRegistries.CREATIVE_MODE_TAB.containsKey(fallbackId)) {
-                List<Item> contents = List.copyOf(unassigned);
+                List<Item> contents = sortItemsByRegistryId(unassigned);
                 Item icon = contents.getFirst();
                 long slot = McntDefs.allocateCreativeTabSlot(occupied);
                 CreativeModeTab.Row row = rows[(int) (slot >>> 32)];
@@ -4618,6 +4644,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         return count;
+    }
+
+    private static List<Item> sortItemsByRegistryId(Collection<Item> items) {
+        if (items == null || items.isEmpty()) {
+            return List.of();
+        }
+        ArrayList<Item> ordered = new ArrayList<>(items);
+        ordered.sort(Comparator.comparing(item -> BuiltInRegistries.ITEM.getKey(item).toString()));
+        return List.copyOf(ordered);
     }
 
     /**
@@ -6946,7 +6981,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         boolean wantIngest = ad.shouldEnqueueChunkIngest();
-        boolean wantPorts = ad.shouldTrackContainerPorts() || ad.portSync.hasPublished();
+        boolean trackPorts = ad.shouldTrackContainerPorts();
+        boolean wantPorts = trackPorts || ad.portSync.hasPublished();
         com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad.bloodstream;
         if (!wantIngest && !wantPorts && bs == null) {
             return;
@@ -6978,9 +7014,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Block block = st != null ? st.getBlock() : null;
             if (block instanceof ChestBlock) {
                 // Catches single <-> double chest merges/splits where TYPE changes without setBlockEntity.
-                ad.markContainerPortDirty(dim, pos, st);
-            } else if (block instanceof WorldlyContainerHolder) {
-                ad.markDirtyChecked(dim, WorldEventGate.packBlockPos(bx, by, bz));
+                if (trackPorts) {
+                    ad.markContainerPortDirty(dim, pos, st);
+                }
+            } else if (isVanillaWorldlyContainerHolder(block)) {
+                if (trackPorts) {
+                    ad.markDirtyChecked(dim, WorldEventGate.packBlockPos(bx, by, bz));
+                }
             } else if (st == null || !st.hasBlockEntity()) {
                 long pos64 = WorldEventGate.packBlockPos(bx, by, bz);
                 if (ad.portSync.isPublished(dim, pos64)) {

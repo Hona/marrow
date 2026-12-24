@@ -3449,3 +3449,44 @@ test "act_real_input_parsing_and_state_client_server_json" {
     let (_, s2) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 60u64, "")
     assert !s2.contains("\"client\":") && !s2.contains("\"server\":")
 }
+
+test "agent_cmd_fifo_and_wait_ticks" {
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, 40003u32)
+    let frame: wire.HostFrame = make_frame()
+    wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 100u64)
+    wire.put_u64_le(mut frame.bytes, wire.HF_SERVER_TICK, 10u64)
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // Three consecutive POST /act cmd requests stay in strict FIFO order.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 1u64, "{\"type\":\"cmd\",\"text\":\"/a\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 2u64, "{\"type\":\"cmd\",\"text\":\"/b\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 3u64, "{\"type\":\"cmd\",\"text\":\"/c\"}").0 == 200u16
+    let cmds: Vec<str> = take_pending_cmds(mut srv)
+    assert cmds.len() == 3u64
+    assert cmds[0u64] == "/a" && cmds[1u64] == "/b" && cmds[2u64] == "/c"
+    assert take_pending_cmds(mut srv).is_empty()
+
+    // POST /wait {"ticks": 0} completes immediately; negative/non-int returns 400.
+    let (st0, b0) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 10u64, "{\"ticks\":0}")
+    assert st0 == 200u16 && b0 == "{\"ok\":true,\"frame\":100}"
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 10u64, "{\"ticks\":-1}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 10u64, "{\"ticks\":\"3\"}").0 == 400u16
+
+    // POST /wait {"ticks": 3} parks at tick 10, stays parked across frames at tick 12, completes at tick 13.
+    let parked: Option<std.bytes.Bytes> = handle_wait_request(
+        mut srv, frame, ui_ctx, 5i32, "{\"ticks\":3,\"timeout_ms\":5000}", 1000u64,
+    )
+    assert parked is .None
+    wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 500u64)
+    wire.put_u64_le(mut frame.bytes, wire.HF_SERVER_TICK, 12u64)
+    assert drain_next_wait(mut srv, 0u64, frame, ui_ctx, 500u64, 2000u64) is .None
+    wire.put_u64_le(mut frame.bytes, wire.HF_SERVER_TICK, 13u64)
+    let .Some((_next_i, cid, resp)) = drain_next_wait(mut srv, 0u64, frame, ui_ctx, 501u64, 3000u64) else {
+        assert false
+        return
+    }
+    assert cid == 5i32
+    let (wst, _wh, wb) = split_resp(resp.view_of())
+    assert wst == 200u16 && wb == "{\"ok\":true,\"frame\":501}"
+}

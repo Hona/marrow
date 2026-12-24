@@ -102,7 +102,14 @@ test "conventional_c_tags_314_coverage_and_no_hardcoded_mods" {
     assert tag_has(mtag.view_of(), .Item, id_hash("c:nuggets/copper"), id_hash("minecraft:copper_nugget"))
     assert tag_has(mtag.view_of(), .EntityType, id_hash("c:capturing_not_supported"), id_hash("minecraft:ender_dragon"))
     assert tag_has(mtag.view_of(), .EntityType, id_hash("c:capturing_not_supported"), id_hash("minecraft:wither"))
+    // 26.4.1 removed `minecraft:flowing_water`; vanilla `minecraft:water` fluid tag contains only `minecraft:water`.
+    match lookup_conventional_c_tag("data/c/tags/fluid/water.json") {
+        .Some(j) => assert std.bytes.eq(j, "{\"replace\":false,\"values\":[\"minecraft:water\"]}"),
+        .None => assert false,
+    }
     assert tag_has(mtag.view_of(), .Fluid, id_hash("c:water"), id_hash("minecraft:water"))
+    assert !tag_has(mtag.view_of(), .Fluid, id_hash("c:water"), id_hash("minecraft:flowing_water"))
+    assert tag_member_count(mtag.view_of(), .Fluid, id_hash("c:water")) == 1u32
     assert tag_exists(mtag.view_of(), .Biome, id_hash("c:is_overworld"))
     assert tag_is_empty(mtag.view_of(), .Item, id_hash("c:silicon"))
     assert tag_is_empty(mtag.view_of(), .Item, id_hash("c:tools/wrench"))

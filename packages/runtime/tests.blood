@@ -13310,6 +13310,20 @@ test "mc264_agent_host_synth_input_and_state_telemetry" {
             assert body.contains("\"client\":{\"ready\":true}")
             assert body.contains("\"server\":{\"tick\":7}")
 
+            // Three consecutive POST /act {"type":"cmd"} requests land in serverCmd in strict FIFO order.
+            for cmd_text in ["/a", "/b", "/c"] {
+                let creq: Vec<u8> = test_http_req("POST", "/act", "tok-cs", 43299u32, "{\"type\":\"cmd\",\"text\":\"${cmd_text}\"}")
+                let .Some(cresp) = dispatch_agent_http(mut c0, mut ui_ctx, 2i32, creq.view_of()) else { assert false; return }
+                let (chdr, _cbody): (str, str) = test_w6_split_http(cresp.view_of())
+                assert chdr.contains("200")
+            }
+            assert drain_agent_actions(mut c0)
+            for exp_cmd in ["/a", "/b", "/c"] {
+                let .Some((sop, _sfl, slen)) = dual_ring_cmd_pop(sc, mut scratch) else { assert false; return }
+                assert sop == wire.CMD_EXEC && bytes_to_str(scratch[0u64..slen.to_u64()]) == exp_cmd
+            }
+            assert dual_ring_cmd_pop(sc, mut scratch) is .None
+
             // rt_shutdown resets host_synth_input to false so a later rt_init does not inherit it,
             // while pre-init set_config after shutdown is still preserved across rt_init.
             assert apply_config_inner(mut c0, 0u64, CFG_AGENT_HOST_SYNTH_INPUT.clone(), "true") == 0i32

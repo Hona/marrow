@@ -794,7 +794,7 @@ priv fn ctg_fluid_name(idx: u64) -> str {
 
 priv fn ctg_fluid_json(idx: u64) -> str {
     match idx {
-        0u64 => "{\"replace\":false,\"values\":[\"minecraft:water\",\"minecraft:flowing_water\"]}",
+        0u64 => "{\"replace\":false,\"values\":[\"minecraft:water\"]}",
         _ => "",
     }
 }

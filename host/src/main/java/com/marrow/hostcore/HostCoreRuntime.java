@@ -5195,10 +5195,21 @@ public final class HostCoreRuntime {
         return true;
     }
 
-    /** Drains pending commands from {@code rings.serverCmd} (server thread only). */
+    /**
+     * Drains pending commands from {@code rings.serverCmd} in strict FIFO order (server thread only).
+     *
+     * <p>Re-entrant calls (for example from {@link #dispatchCommandExec} fired by the {@code HEAD}
+     * hook of {@code Commands.performPrefixedCommand} while handling {@link HostAbi#CMD_EXEC}, or
+     * from {@code onWorldSave} during {@code save-all}) return {@code 0} immediately so the active
+     * outer loop drains remaining and newly enqueued records in FIFO order without reversing
+     * execution or overwriting {@code serverCmdScratch}.
+     */
     public int drainServerCommands() {
+        if (serverCmdDrainDepth > 0) {
+            return 0;
+        }
         int processed = 0;
-        boolean rootDrain = (serverCmdDrainDepth == 0);
+        boolean rootDrain = true;
         serverCmdDrainDepth++;
         if (rootDrain) {
             if (this.pendingClearBatchMetaPoison) {
@@ -7488,8 +7499,15 @@ public final class HostCoreRuntime {
     /**
      * Drains queued server commands while binding {@code actorEntityId} on the current thread so
      * actor-less legacy commands such as {@link HostAbi#CMD_CONSUME_HELD} target the triggering player.
+     *
+     * <p>When called re-entrantly while {@link #drainServerCommands()} is already active, returns
+     * {@code 0} and defers queued records to the outer drain loop (preserving strict FIFO order and
+     * the outer drain's actor binding).
      */
     public int drainServerCommandsForActor(long actorEntityId) {
+        if (serverCmdDrainDepth > 0) {
+            return 0;
+        }
         Long prev = activeServerCommandActor.get();
         if (actorEntityId != 0L) {
             activeServerCommandActor.set(Long.valueOf(actorEntityId));

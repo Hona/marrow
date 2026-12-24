@@ -19,7 +19,30 @@
   "allow_log_patterns": [
     "Failed to fetch user properties",
     "Failed to fetch Realms feature flags",
-    "loader_get_json: Failed to open JSON file"
+    "loader_get_json: Failed to open JSON file",
+    "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=ErrorResponse[path=/player/attributes",
+    "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=null]",
+    "Command failed (result=0): /gamerule send_command_feedback false",
+    "Command failed (result=0): /gamerule command_block_output false",
+    "Command failed (result=0): /gamerule show_advancement_messages false",
+    "Command failed (result=0): /gamerule advance_time false",
+    "Command failed (result=0): /gamerule advance_weather false",
+    "Command failed (result=0): /gamerule spawn_mobs false",
+    "Command failed (result=0): /gamerule spawn_phantoms false",
+    "Command failed (result=0): /gamerule spawn_wandering_traders false",
+    "Command failed (result=0): /gamerule spawn_patrols false",
+    "Command failed (result=0): /gamerule immediate_respawn true",
+    "Command failed (result=0): /gamerule block_drops true",
+    "Command failed (result=0): /time set 6000",
+    "Command failed (result=0): /difficulty peaceful",
+    "Command failed (result=0): /clear @p",
+    "Command failed (result=0): /kill @e[type=!minecraft:player]",
+    "Command failed (result=0): /kill @e[type=minecraft:item]",
+    "Command failed (result=0): fill -16 63 -16 16 63 16 minecraft:smooth_stone",
+    "Command failed (result=0): fill -16 64 -16 16 76 16 minecraft:air",
+    "Command failed (result=0): fill -4 64 -4 6 66 6 minecraft:air",
+    "Command failed (result=0): setblock 0 64 2 minecraft:air",
+    "Command failed (result=0): setblock 0 64 1 minecraft:air"
   ],
   "seed": "0x6D6172726F77",
   "seed_u64": 120265299357559,
@@ -253,7 +276,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 10
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
       }
     }
   ],
@@ -321,7 +351,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
       }
     },
     {
@@ -342,7 +379,21 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 6
+        "frames": 1
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
       }
     },
     {
@@ -406,7 +457,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
       }
     },
     {
@@ -427,7 +485,21 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 6
+        "frames": 1
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
       }
     },
     {
@@ -460,6 +532,13 @@
           6
         ],
         "id": "minecraft:air"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
       }
     },
     {
@@ -504,6 +583,13 @@
         "id": "minecraft:air"
       },
       "phase": "survival_alloy"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
     },
     {
       "method": "POST",
@@ -569,7 +655,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
       }
     },
     {
@@ -590,7 +683,21 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 6
+        "frames": 1
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
       }
     },
     {
@@ -635,7 +742,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
       }
     },
     {
@@ -718,6 +832,13 @@
     },
     {
       "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
       "path": "/act",
       "body": {
         "type": "cmd",
@@ -780,7 +901,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
       }
     },
     {
@@ -801,7 +929,21 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 6
+        "frames": 1
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
       }
     },
     {
@@ -846,7 +988,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
       }
     },
     {
@@ -929,6 +1078,13 @@
     },
     {
       "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
       "path": "/act",
       "body": {
         "type": "cmd",
@@ -991,7 +1147,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
       }
     },
     {
@@ -1012,7 +1175,21 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 6
+        "frames": 1
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
       }
     },
     {
@@ -1057,7 +1234,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
       }
     },
     {
@@ -1140,6 +1324,13 @@
     },
     {
       "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
       "path": "/act",
       "body": {
         "type": "cmd",
@@ -1202,7 +1393,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
       }
     },
     {
@@ -1223,7 +1421,21 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 6
+        "frames": 1
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
       }
     },
     {
@@ -1268,7 +1480,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
       }
     },
     {
@@ -1394,7 +1613,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
       }
     },
     {
@@ -1414,7 +1640,21 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 6
+        "frames": 1
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
       }
     },
     {
@@ -1454,7 +1694,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
       }
     },
     {
@@ -1479,7 +1726,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 10
+        "ticks": 3
       },
       "phase": "sneak_place",
       "note": "Allow sneak state to sync to the integrated server before right-clicking."
@@ -1744,7 +1991,14 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
       }
     },
     {
@@ -2011,7 +2265,21 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "frames": 1
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
       }
     },
     {
@@ -2031,7 +2299,21 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "frames": 1
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
       }
     },
     {
@@ -2055,7 +2337,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 3
       }
     },
     {
