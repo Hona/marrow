@@ -8,7 +8,7 @@
  */
 import { readdir, rm, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { CATALOG_MODS, CATALOG_PACKS } from "../src/data/catalogData";
+import { CATALOG_MODS, CATALOG_PACKS, CATALOG_SHADERS } from "../src/data/catalogData";
 import { DOC_ALIASES, DOC_BY_SLUG, DOC_PAGES } from "../src/data/docsData";
 import { SITE_COUNTS } from "../src/data/siteData";
 import { HERO_TRAILER } from "../src/data/trailer.generated";
@@ -212,6 +212,28 @@ const ROUTES: RouteSpec[] = [
     title: "Shared Pack | Marrow",
     description: "Open a custom Marrow modpack shared by link.",
     ogImage: "/media/factory-cross-mod-poster.webp",
+    noSitemap: true,
+  },
+  {
+    url: "/shaders",
+    outFile: "shaders/index.html",
+    title: "Shaders | Marrow",
+    description: "Native Bloodstream shaders and Looks. Install once, swap live across every pack.",
+    ogImage: DEFAULT_OG_IMAGE,
+  },
+  ...CATALOG_SHADERS.map((sh) => ({
+    url: `/shaders/${sh.id}`,
+    outFile: `shaders/${sh.id}/index.html`,
+    title: `${sh.name} | Marrow`,
+    description: sh.summary,
+    ogImage: sh.afterSrc ?? DEFAULT_OG_IMAGE,
+  })),
+  {
+    url: "/shaders/shared",
+    outFile: "shaders/shared/index.html",
+    title: "Shared Look | Marrow",
+    description: "Open a custom Bloodstream Look shared by link.",
+    ogImage: DEFAULT_OG_IMAGE,
     noSitemap: true,
   },
   {

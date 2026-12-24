@@ -256,11 +256,13 @@ jobs:
         shell: bash
         run: bun install --frozen-lockfile
 
-      - name: Generate API docs and receipts
+      - name: Generate API docs, receipts, and registry
         if: steps.blood-cfg.outputs.available == 'true'
         working-directory: site
+        env:
+          REGISTRY_DIR: ${{ github.workspace }}/.registry
         shell: bash
-        run: bun run gen:docs
+        run: bun run gen:docs && bun run gen:registry
 
       - name: Type-check site
         if: steps.blood-cfg.outputs.available == 'true'

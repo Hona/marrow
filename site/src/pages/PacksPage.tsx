@@ -5,6 +5,7 @@ import {
   MOD_BY_ID,
   PACK_BANNERS,
   PACK_BY_ID,
+  SHADER_BY_ID,
   type CatalogPack,
 } from "../data/catalogData";
 import { IconCheck, IconChevron, IconCopy } from "../components/Icons";
@@ -51,6 +52,7 @@ function SharedPackView({ fullPath }: { fullPath: string }) {
       mc: CATALOG_MC_VERSION,
       banner,
       modIds: modIds.length > 0 ? modIds : ["vessel", "jei"],
+      recommendedShader: params.get("shader") && params.get("shader")! in SHADER_BY_ID ? params.get("shader")! : undefined,
       overview: [
         "Someone shared this pack directly with you. Clicking Play downloads only the mods you do not already have on your PC.",
       ],
@@ -273,6 +275,17 @@ function PackDetail({ pack, isShared = false }: { pack: CatalogPack; isShared?: 
               <dd className="tnum">{pack.version}</dd>
               <dt>Mods</dt>
               <dd className="tnum">{mods.length}</dd>
+              {pack.recommendedShader && SHADER_BY_ID[pack.recommendedShader] && (
+                <>
+                  <dt>Shader</dt>
+                  <dd>
+                    <Link href={`/shaders/${pack.recommendedShader}/`}>
+                      {SHADER_BY_ID[pack.recommendedShader].name}
+                    </Link>{" "}
+                    <span style={{ color: "var(--fg-3)" }}>(optional)</span>
+                  </dd>
+                </>
+              )}
             </dl>
           </div>
 

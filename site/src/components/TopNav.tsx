@@ -25,6 +25,7 @@ export function TopNav() {
   const docsCurrent = isDocsIndex ? "page" : isDocsGuide ? "location" : undefined;
   const isMods = cleanPath === "/mods" || cleanPath.startsWith("/mods/");
   const isPacks = cleanPath === "/packs" || cleanPath.startsWith("/packs/");
+  const isShaders = cleanPath === "/shaders" || cleanPath.startsWith("/shaders/");
   const isApi = cleanPath === "/api";
 
   return (
@@ -57,6 +58,14 @@ export function TopNav() {
               aria-current={cleanPath === "/packs" ? "page" : isPacks ? "location" : undefined}
             >
               Packs
+            </Link>
+            <Link
+              href="/shaders/"
+              className="nav-link"
+              data-active={isShaders || undefined}
+              aria-current={cleanPath === "/shaders" ? "page" : isShaders ? "location" : undefined}
+            >
+              Shaders
             </Link>
             <Link
               href="/docs/"

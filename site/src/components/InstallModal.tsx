@@ -3,7 +3,7 @@ import { MOD_BY_ID } from "../data/catalogData";
 import { IconArrowRight, IconCheck, IconCopy } from "./Icons";
 
 export interface InstallTarget {
-  kind: "mod" | "pack";
+  kind: "mod" | "pack" | "shader";
   id: string;
   name: string;
   modIds: readonly string[];
@@ -65,7 +65,9 @@ export function InstallModal({
             <p className="modal-sub">
               {launched
                 ? "Your browser should ask to open Marrow. Confirm inside the launcher to start."
-                : "Opens the Marrow launcher. Nothing downloads until you confirm, and mods already on your PC are skipped."}
+                : target.kind === "shader"
+                  ? "Adds to your shared Bloodstream library so it works in every pack. Nothing installs until you confirm."
+                  : "Opens the Marrow launcher. Nothing downloads until you confirm, and mods already on your PC are skipped."}
             </p>
           </div>
           <button type="button" className="modal-close" onClick={onClose} aria-label="Close">

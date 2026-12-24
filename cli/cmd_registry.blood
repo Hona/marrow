@@ -1498,6 +1498,66 @@ priv fn opts_home(opts: RegCliOpts) -> Result<str, str> needs { std.sys.Env } {
     resolve_marrow_home()
 }
 
+priv fn install_shader_look(
+    home: str,
+    registry: str,
+    id: str,
+    plan_only: bool,
+    offline: bool,
+    as_json: bool,
+) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    if !is_safe_registry_id(id) {
+        return .Err("invalid shader id '${id}'")
+    }
+    let raw: Vec<u8> = match fetch_registry_json(home, registry, "shaders", id, offline) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(error),
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let schema: u64 = try { c.field("schema")?.as_u64()? } catch { std.json.Bad { .. } => return .Err("shader JSON missing 'schema'") }
+    if schema != 1u64 {
+        return .Err("unsupported shader schema ${schema}")
+    }
+    let kind: str = try { c.field("kind")?.as_str()? } catch { std.json.Bad { .. } => return .Err("shader JSON missing 'kind'") }
+    if kind != "look" {
+        return .Err("shader '${id}' is kind '${kind}'; only native 'look' presets are enabled until bloodstream-v1 lands")
+    }
+    let looks_dir: str = pjoin_os(pjoin_os(home, "shaders"), "looks")
+    let dst: str = pjoin_os(looks_dir, "${id}.json")
+    let already: bool = fs_exists(dst)
+    if !plan_only {
+        if !fs_mkdir_all(looks_dir) {
+            return .Err("could not create '${looks_dir}'")
+        }
+        let text: str = try {
+            std.text.from_utf8_slice(raw.view_of())?
+        } catch {
+            _ => return .Err("shader '${id}' is not valid UTF-8"),
+        }
+        if !reg_write_text_atomic(dst, text) {
+            return .Err("could not write '${dst}'")
+        }
+    }
+    if as_json {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"action\":\"add_shader\",\"id\":")
+        json_push_str(mut b, id)
+        b.push_str(",\"kind\":\"look\",\"plan_only\":")
+        b.push_str(if plan_only { "true" } else { "false" })
+        b.push_str(",\"reused\":")
+        b.push_str(if already { "true" } else { "false" })
+        b.push_str(",\"path\":")
+        json_push_str(mut b, dst)
+        b.push_byte('}')
+        out_line(bytes_to_str_lossy(b))
+    } else if plan_only {
+        out_line("shader '${id}' (look): ready to install into shared Bloodstream library (nothing written)")
+    } else {
+        out_line("installed shader look '${id}' -> ${dst} (available in every pack)")
+    }
+    .Ok(())
+}
+
 priv fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let opts: RegCliOpts = match parse_reg_opts(args) {
         .Ok { value } => move value,
@@ -1519,7 +1579,17 @@ priv fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     let resolved: Vec<LockedStoreMod> = Vec.new<LockedStoreMod>()
     let i: u64 = 0u64
     while i < opts.positional.len() {
-        let (id, ver) = match parse_pkg_spec(opts.positional[i]) {
+        let raw_spec: str = opts.positional[i].clone()
+        if raw_spec.starts_with("shader:") {
+            let sid: str = raw_spec[7u64..raw_spec.len()].clone()
+            if install_shader_look(home, opts.registry, sid, opts.plan_only, opts.offline, opts.as_json) is .Err { error } {
+                cli_err_out(opts.as_json, error)
+                return 1u8
+            }
+            i += 1u64
+            continue
+        }
+        let (id, ver) = match parse_pkg_spec(raw_spec) {
             .Ok { value } => value,
             .Err { error } => { cli_err_out(opts.as_json, error); return 2u8 },
         }
@@ -1528,6 +1598,9 @@ priv fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
             .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
         }
         i += 1u64
+    }
+    if resolved.is_empty() {
+        return 0u8
     }
     let plan: InstallPlan = build_install_plan(home, resolved.view_of())
     if opts.plan_only {

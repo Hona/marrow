@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Footer } from "./components/Footer";
 import { TopNav } from "./components/TopNav";
-import { MOD_BY_ID, PACK_BY_ID } from "./data/catalogData";
+import { MOD_BY_ID, PACK_BY_ID, SHADER_BY_ID } from "./data/catalogData";
 import { DOC_BY_SLUG, resolveDocSlug } from "./data/docsData";
 import { RouterProvider, useRoute } from "./lib/router";
 import { StoreProvider, useStore } from "./lib/store";
@@ -13,6 +13,7 @@ import { ModsPage } from "./pages/ModsPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { PacksPage } from "./pages/PacksPage";
 import { PlaygroundPage } from "./pages/PlaygroundPage";
+import { ShadersPage } from "./pages/ShadersPage";
 import { SubmitPage } from "./pages/SubmitPage";
 
 const LazyCommandPalette = lazy(() =>
@@ -66,6 +67,11 @@ function PageSwitch() {
     else if (cleanPath.startsWith("/packs/")) {
       const pack = PACK_BY_ID[cleanPath.slice("/packs/".length)];
       title = pack ? `${pack.name} | Marrow` : "Not Found | Marrow";
+    } else if (cleanPath === "/shaders") title = "Shaders | Marrow";
+    else if (cleanPath === "/shaders/shared") title = "Shared Look | Marrow";
+    else if (cleanPath.startsWith("/shaders/")) {
+      const sh = SHADER_BY_ID[cleanPath.slice("/shaders/".length)];
+      title = sh ? `${sh.name} | Marrow` : "Not Found | Marrow";
     } else if (cleanPath === "/submit") title = "Submit | Marrow";
     else if (cleanPath === "/api") title = "API Reference | Marrow";
     else if (cleanPath === "/playground") title = "Playground | Marrow";
@@ -78,6 +84,8 @@ function PageSwitch() {
   if (cleanPath.startsWith("/mods/")) return <ModsPage slug={cleanPath.slice("/mods/".length)} />;
   if (cleanPath === "/packs") return <PacksPage />;
   if (cleanPath.startsWith("/packs/")) return <PacksPage slug={cleanPath.slice("/packs/".length)} />;
+  if (cleanPath === "/shaders") return <ShadersPage />;
+  if (cleanPath.startsWith("/shaders/")) return <ShadersPage slug={cleanPath.slice("/shaders/".length)} />;
   if (cleanPath === "/submit") return <SubmitPage />;
   if (cleanPath === "/docs") return <DocsPage />;
   if (cleanPath.startsWith("/docs/")) {

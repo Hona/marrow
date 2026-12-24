@@ -177,5 +177,19 @@ test "registry_pack_install_reuse_update_and_gc" {
         assert g2.contains("\"applied\":true")
         assert g2.contains("\"unused\":2")
         assert g2.contains("\"kept\":2")
+
+        // 10. Native shader look installs once into shared <home>/shaders/looks/<id>.json
+        assert fs_mkdir_all(pjoin_os(reg, "shaders"))
+        assert fs_write_text(pjoin_os(pjoin_os(reg, "shaders"), "amber-dusk.json"), "{\"schema\":1,\"id\":\"amber-dusk\",\"kind\":\"look\",\"versions\":[{\"version\":\"0.0.1\",\"params\":{\"warmth\":0.28}}]}")
+        assert fs_write_text(pjoin_os(pjoin_os(reg, "shaders"), "legacy-pack.json"), "{\"schema\":1,\"id\":\"legacy-pack\",\"kind\":\"pack\",\"versions\":[]}")
+        let look_dst: str = pjoin_os(pjoin_os(pjoin_os(home, "shaders"), "looks"), "amber-dusk.json")
+        assert cmd_add(["add", "shader:amber-dusk", "--plan", "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 0u8
+        let _sp: str = e2e_test_take(cap)
+        assert !fs_exists(look_dst)
+        assert cmd_add(["add", "shader:amber-dusk", "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 0u8
+        let _si: str = e2e_test_take(cap)
+        assert fs_exists(look_dst)
+        assert cmd_add(["add", "shader:legacy-pack", "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
+        let _sl: str = e2e_test_take(cap)
     }
 }

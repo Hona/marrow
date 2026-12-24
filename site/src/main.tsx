@@ -243,7 +243,11 @@ const hasPrerenderedDom = rootEl.hasChildNodes() && rootEl.innerHTML.trim() !== 
 const isNonDefaultApi =
   currentPath === "/api" && hasNonDefaultApiSelection(window.location.search, window.location.hash);
 
-if (hasPrerenderedDom && ssrPath !== "" && ssrPath === currentPath && !isNonDefaultApi) {
+const isQueryDrivenRoute =
+  window.location.search.length > 1 &&
+  (currentPath === "/submit" || currentPath === "/packs/shared" || currentPath === "/shaders/shared");
+
+if (hasPrerenderedDom && ssrPath !== "" && ssrPath === currentPath && !isNonDefaultApi && !isQueryDrivenRoute) {
   releaseApiPending();
   hydrateRoot(rootEl, tree);
 } else {

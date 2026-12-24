@@ -1,26 +1,26 @@
 #!/usr/bin/env bun
 /**
- * Emits minified static JSON for https://marrowmc.com/registry/v1/.
+ * Single-source-of-truth registry generator for marrowmc.com.
  *
  * Reads from REGISTRY_DIR (a checkout of MarrowMC/registry) when present,
- * otherwise falls back to site/src/data/catalogData.ts so standalone builds
- * and PR checks work without network access.
+ * otherwise falls back to site/src/data/catalogSeed.ts for offline builds.
  *
- * Outputs (all minified to keep downloads tiny; Cloudflare adds ETag + gzip/br):
- *   <out>/index.json          compact catalog for search and grids
- *   <out>/mods/<id>.json      full mod entry and version list
- *   <out>/packs/<id>.json     full pack entry and pinned mod lists
- *   <out>/runtime.json        supported MC, Blood, and Marrow ABI metadata
+ * Emits:
+ *   1. Minified static JSON under site/public/registry/v1/ (for launcher & CLI):
+ *      - index.json, runtime.json, mods/<id>.json, packs/<id>.json, shaders/<id>.json
+ *   2. site/src/generated/registry.ts (consumed by the React site & SSR prerender
+ *      so every merged registry PR shows up on /mods, /packs, and /shaders).
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { CATALOG_MC_VERSION, CATALOG_MODS, CATALOG_PACKS } from "../src/data/catalogData";
+import { CATALOG_MC_VERSION, SEED_MODS, SEED_PACKS, SEED_SHADERS } from "../src/data/catalogSeed";
 
 const SITE_DIR = resolve(import.meta.dir, "..");
 const outArgIdx = process.argv.indexOf("--out");
 const OUT_DIR = outArgIdx >= 0 && process.argv[outArgIdx + 1]
   ? resolve(process.argv[outArgIdx + 1])
   : join(SITE_DIR, "public", "registry", "v1");
+const GEN_TS_PATH = join(SITE_DIR, "src", "generated", "registry.ts");
 
 const REGISTRY_DIR = process.env.REGISTRY_DIR ? resolve(process.env.REGISTRY_DIR) : "";
 const ORIGIN = "https://marrowmc.com";
@@ -53,7 +53,7 @@ const useExternal = Boolean(REGISTRY_DIR && existsSync(join(REGISTRY_DIR, "mods"
 
 const mods: any[] = useExternal
   ? loadJsonDir(join(REGISTRY_DIR, "mods"))
-  : CATALOG_MODS.map((m) => ({
+  : SEED_MODS.map((m) => ({
       schema: 1,
       id: m.id,
       name: m.name,
@@ -74,7 +74,7 @@ const mods: any[] = useExternal
 
 const packs: any[] = useExternal
   ? loadJsonDir(join(REGISTRY_DIR, "packs"))
-  : CATALOG_PACKS.map((p) => ({
+  : SEED_PACKS.map((p) => ({
       schema: 1,
       id: p.id,
       name: p.name,
@@ -84,6 +84,7 @@ const packs: any[] = useExternal
       official: p.official,
       mc: p.mc,
       banner: absMedia(p.banner.src),
+      ...(p.recommendedShader ? { recommended_shader: p.recommendedShader } : {}),
       versions: [
         {
           version: p.version,
@@ -97,12 +98,38 @@ const packs: any[] = useExternal
       ],
     }));
 
+const shaders: any[] = useExternal
+  ? loadJsonDir(join(REGISTRY_DIR, "shaders"))
+  : SEED_SHADERS.map((s) => ({
+      schema: 1,
+      id: s.id,
+      name: s.name,
+      summary: s.summary,
+      kind: s.kind,
+      owners: ["Hona"],
+      author: s.author,
+      official: s.official,
+      license: s.license,
+      requires: "bloodstream",
+      before: absMedia(s.beforeSrc),
+      after: absMedia(s.afterSrc),
+      versions: [
+        {
+          version: s.version,
+          mc: s.mc,
+          released: "2026-12-24",
+          notes: "Initial native Bloodstream Look.",
+          yanked: false,
+          params: s.params,
+        },
+      ],
+    }));
+
 const runtime: any =
   useExternal && existsSync(join(REGISTRY_DIR, "runtime.json"))
     ? JSON.parse(readFileSync(join(REGISTRY_DIR, "runtime.json"), "utf8"))
     : { schema: 1, mc: CATALOG_MC_VERSION, blood: "0.0.19", marrow_abi: 1, releases: [] };
 
-// Compact index: only fields needed for catalog grids and search.
 const index = {
   schema: 1,
   mc: runtime.mc ?? CATALOG_MC_VERSION,
@@ -130,15 +157,30 @@ const index = {
       official: Boolean(p.official),
       mc: p.mc,
       banner: p.banner ?? null,
+      recommended_shader: p.recommended_shader ?? null,
       latest: latestVer,
       mod_count: Array.isArray(latestObj?.mods) ? latestObj.mods.length : 0,
     };
   }),
+  shaders: shaders.map((s) => ({
+    id: s.id,
+    name: s.name,
+    summary: s.summary,
+    kind: s.kind,
+    author: s.author,
+    official: Boolean(s.official),
+    license: s.license,
+    requires: s.requires ?? "bloodstream",
+    before: s.before ?? null,
+    after: s.after ?? null,
+    latest: latestNonYanked(s.versions),
+  })),
 };
 
 rmSync(OUT_DIR, { recursive: true, force: true });
 mkdirSync(join(OUT_DIR, "mods"), { recursive: true });
 mkdirSync(join(OUT_DIR, "packs"), { recursive: true });
+mkdirSync(join(OUT_DIR, "shaders"), { recursive: true });
 
 let totalBytes = 0;
 const writeMin = (rel: string, data: unknown) => {
@@ -151,8 +193,19 @@ writeMin("index.json", index);
 writeMin("runtime.json", runtime);
 for (const m of mods) writeMin(join("mods", `${m.id}.json`), m);
 for (const p of packs) writeMin(join("packs", `${p.id}.json`), p);
+for (const s of shaders) writeMin(join("shaders", `${s.id}.json`), s);
+
+mkdirSync(join(SITE_DIR, "src", "generated"), { recursive: true });
+const genTs = [
+  "// Auto-generated by site/scripts/gen_registry.ts. Do not edit by hand.",
+  `export const REGISTRY_MODS = ${JSON.stringify(mods)} as const;`,
+  `export const REGISTRY_PACKS = ${JSON.stringify(packs)} as const;`,
+  `export const REGISTRY_SHADERS = ${JSON.stringify(shaders)} as const;`,
+  "",
+].join("\n");
+writeFileSync(GEN_TS_PATH, genTs, "utf8");
 
 const indexBytes = Buffer.byteLength(JSON.stringify(index), "utf8");
 console.log(
-  `[gen_registry] source=${useExternal ? REGISTRY_DIR : "catalogData.ts"} mods=${mods.length} packs=${packs.length} index=${indexBytes}B total=${totalBytes}B -> ${OUT_DIR}`
+  `[gen_registry] source=${useExternal ? REGISTRY_DIR : "catalogSeed.ts"} mods=${mods.length} packs=${packs.length} shaders=${shaders.length} index=${indexBytes}B total=${totalBytes}B`
 );

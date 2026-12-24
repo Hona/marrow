@@ -1035,3 +1035,168 @@ button.mod-row:hover {
 .modal-note button:hover {
   color: var(--fg);
 }
+/* Shaders grid (before/after SplitCompare cards) */
+.shader-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+
+@media (max-width: 760px) {
+  .shader-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.shader-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border-radius: var(--r-4);
+  box-shadow: inset 0 0 0 1px var(--line-weak);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.shader-card-stage {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--line-weak);
+}
+
+.shader-card-stage .compare,
+.detail-stage .compare {
+  width: 100%;
+  height: 100%;
+}
+
+.shader-card-body {
+  padding: 14px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.shader-card-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.shader-card-copy:hover .mod-card-name {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.cat-footnote {
+  margin: 24px 0 0;
+  font-size: 13px;
+  color: var(--fg-3);
+}
+
+.param-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 600px) {
+  .param-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.param-cell {
+  background: var(--panel);
+  border-radius: var(--r-3);
+  box-shadow: inset 0 0 0 1px var(--line-weak);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.param-k {
+  font-size: 12px;
+  color: var(--fg-3);
+}
+
+.param-v {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--fg);
+}
+
+/* Drop zone for local BLAKE3 + binary check */
+.drop-zone {
+  background: var(--panel);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-3);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out);
+}
+
+.drop-zone:hover,
+.drop-zone[data-dragging="true"] {
+  background: var(--tray);
+  border-color: var(--fg-2);
+}
+
+.drop-zone[data-state="ok"] {
+  border-style: solid;
+  border-color: rgba(107, 213, 134, 0.38);
+}
+
+.drop-zone[data-state="err"] {
+  border-style: solid;
+  border-color: rgba(241, 116, 113, 0.45);
+}
+
+.drop-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--fg);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Look builder sliders */
+.slider-panel {
+  background: var(--panel);
+  border-radius: var(--r-4);
+  box-shadow: inset 0 0 0 1px var(--line-weak);
+  padding: 14px 16px;
+  display: grid;
+  gap: 12px;
+}
+
+.slider-row {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr) 44px;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--fg-2);
+}
+
+.slider-row input[type="range"] {
+  width: 100%;
+  accent-color: var(--fg);
+  cursor: pointer;
+}
+
+.slider-val {
+  text-align: right;
+  font-size: 12.5px;
+  color: var(--fg);
+}
