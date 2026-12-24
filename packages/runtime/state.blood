@@ -3132,6 +3132,14 @@ priv struct PacketScanHit {
     pub plen: u32
 }
 
+/// Write cursor of a `PacketArena` half-ring as its reader may see it: capped at `wire.RING_LIMIT_OFF`.
+pub fn raw_packet_readable_end(half_addr: u64) -> u64 needs { sys.SysC } {
+    // The limit is read first: it never passes the write cursor, which only grows.
+    let limit: u64 = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_LIMIT_OFF)
+    let w: u64 = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_WRITE_OFF)
+    if limit == 0u64 || limit - 1u64 > w { w } else { limit - 1u64 }
+}
+
 priv fn raw_packet_scan_find(
     half_addr: u64,
     want_any: bool,
@@ -3143,7 +3151,7 @@ priv fn raw_packet_scan_find(
     }
     let data_bytes: u64 = wire.PACKET_RING_DATA_BYTES
     let r0: u64 = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_READ_OFF)
-    let w: u64 = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_WRITE_OFF)
+    let w: u64 = raw_packet_readable_end(half_addr)
     if w < r0 || (r0 & 7u64) != 0u64 || (w & 7u64) != 0u64 {
         return .None
     }
@@ -3288,10 +3296,15 @@ pub fn raw_packet_pop_channel_targeted(
     raw_packet_copy_hit(half_addr, hit, mut out)
     let new_r: u64 = hit.start_r + hit.step
     if hit.match_cur > hit.start_r {
-        let prefix_len: u64 = hit.match_cur - hit.start_r
-        let tmp: Vec<u8> = Vec.filled<u8>(prefix_len, 0u8)
-        let _rp: u64 = legacy_ring_read_bytes(data_base, data_bytes, hit.start_r % data_bytes, mut tmp.view_of_mut())
-        let _wp: u64 = legacy_ring_write_bytes(data_base, data_bytes, new_r % data_bytes, tmp.view_of())
+        // Back to front, so no byte is overwritten before it has moved.
+        let chunk: [u8; 1024] = [0u8; 1024]
+        let left: u64 = hit.match_cur - hit.start_r
+        while left > 0u64 {
+            let n: u64 = if left < 1024u64 { left } else { 1024u64 }
+            left -= n
+            let _rp: u64 = legacy_ring_read_bytes(data_base, data_bytes, (hit.start_r + left) % data_bytes, mut chunk[0u64..n])
+            let _wp: u64 = legacy_ring_write_bytes(data_base, data_bytes, (new_r + left) % data_bytes, chunk[0u64..n])
+        }
     }
     sys.SysC.msys_atomic_store_u64_rel(half_addr + wire.RING_READ_OFF, new_r)
     .Some((hit.sender, hit.plen))

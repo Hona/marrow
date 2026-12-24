@@ -3919,6 +3919,7 @@ public final class HostCoreRuntime {
             pendingS2cNotify = false;
             lastNotifiedS2cWriteOff = -1L;
             s2cForwardedWriteOff = 0L;
+            clearS2cReadLimit();
         }
         clearComponentInterns();
         boolean skipChunkDiscard = false;
@@ -8614,6 +8615,7 @@ public final class HostCoreRuntime {
             return false;
         }
         if (sender.isLocalOnly()) {
+            clearS2cReadLimit();
             notifyNetS2cPending();
             return true;
         }
@@ -8794,6 +8796,25 @@ public final class HostCoreRuntime {
         return allOk;
     }
 
+    /**
+     * Moves the scan cursor of a shared arena and lets the local client read up to it. The client may
+     * shift packets it reads past, but only below this limit, so the cursor always sits on a record.
+     */
+    private void setS2cForwarded(OffHeapRegion arena, long writeOff) {
+        s2cForwardedWriteOff = writeOff;
+        arena.storeLongRelease(HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF, writeOff | 1L);
+    }
+
+    /** Lets the local client read every packet: nothing else forwards from its ring. */
+    private void clearS2cReadLimit() {
+        synchronized (packetArenaLock) {
+            OffHeapRegion cur = this.packetArena;
+            if (cur != null) {
+                cur.storeLongRelease(HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF, 0L);
+            }
+        }
+    }
+
     private boolean peekOutboundS2cMeta(boolean sharedLocal, long[] metaOut) {
         if (!sharedLocal) {
             return peekPacketArenaMeta(true, metaOut);
@@ -8806,13 +8827,13 @@ public final class HostCoreRuntime {
             long r = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_READ_OFF);
             long w = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF);
             if ((r & 7L) != 0L || (w & 7L) != 0L || Long.compareUnsigned(w, r) <= 0) {
-                s2cForwardedWriteOff = w;
+                setS2cForwarded(cur, w);
                 return false;
             }
             if (Long.compareUnsigned(s2cForwardedWriteOff, r) < 0
                 || Long.compareUnsigned(s2cForwardedWriteOff, w) > 0
                 || (s2cForwardedWriteOff & 7L) != 0L) {
-                s2cForwardedWriteOff = r;
+                setS2cForwarded(cur, r);
             }
             return peekPacketArenaMetaAt(cur, HostAbi.PACKET_S2C_OFF, s2cForwardedWriteOff, w, metaOut);
         }
@@ -8830,13 +8851,13 @@ public final class HostCoreRuntime {
             long r = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_READ_OFF);
             long w = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF);
             if ((r & 7L) != 0L || (w & 7L) != 0L || Long.compareUnsigned(w, r) <= 0) {
-                s2cForwardedWriteOff = w;
+                setS2cForwarded(cur, w);
                 return null;
             }
             if (Long.compareUnsigned(s2cForwardedWriteOff, r) < 0
                 || Long.compareUnsigned(s2cForwardedWriteOff, w) > 0
                 || (s2cForwardedWriteOff & 7L) != 0L) {
-                s2cForwardedWriteOff = r;
+                setS2cForwarded(cur, r);
             }
             long pos = s2cForwardedWriteOff;
             if (!peekPacketArenaMetaAt(cur, HostAbi.PACKET_S2C_OFF, pos, w, metaOut)) {
@@ -8851,7 +8872,7 @@ public final class HostCoreRuntime {
                 ringReadBytes(cur, dataBase, dataBytes, payloadPos, out, 0, plen);
             }
             long step = HostAbi.PACKET_HEADER_BYTES + ((Integer.toUnsignedLong(plen) + 7L) & ~7L);
-            s2cForwardedWriteOff = pos + step;
+            setS2cForwarded(cur, pos + step);
             return out;
         }
     }
@@ -9000,6 +9021,7 @@ public final class HostCoreRuntime {
             return false;
         }
         long chanHash = Xxh64.hash(channel);
+        clearS2cReadLimit();
         if (pushPacketArenaGuarded(HostAbi.PACKET_S2C_OFF, chanHash, 0, payload, off, len)) {
             this.pendingS2cNotify = true;
             return true;

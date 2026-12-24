@@ -8791,6 +8791,85 @@ test "f1_net_send_server_sender_stamp_and_peek_targeted_pop" {
     }
 }
 
+test "a LAN host's client reads only forwarded packets and never another player's" {
+    provide { sys.SysC, RtC } {
+        let arena: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        let frame: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert arena != 0u64 && frame != 0u64
+        defer RtC.mrt_free(arena)
+        defer RtC.mrt_free(frame)
+        let b0: HostBridge = HostBridge.new()
+        b0.packet_arena_addr = arena
+        b0.frame_addr = frame
+        b0.local_player_entity_id = 7u64
+        b0.time_ns = 5_000_000_000u64
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        defer { let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh) }
+        let s2c: u64 = arena + wire.PACKET_S2C_OFF
+        let voice: u64 = marrow.channel_hash("voice:chan")
+        let other: u64 = marrow.channel_hash("other:chan")
+        assert raw_packet_push(s2c, other, 0u32, "z") && raw_packet_push(s2c, voice, 8u32, "guest")
+        assert raw_packet_push(s2c, voice, 7u32, "host") && raw_packet_push(s2c, voice, 0u32, "all")
+        let sent: u64 = raw_read_u64(s2c + wire.RING_WRITE_OFF)
+        assert raw_packet_push(s2c, voice, 7u32, "early")
+        raw_write_u64(s2c + wire.RING_LIMIT_OFF, sent | 1u64)
+
+        let buf: [u8; 8] = [0u8; 8]
+        provide { RuntimeHost(bh) } {
+            assert RtHost.recv(voice, mut buf) == .Some((7u32, 4u32)) && buf[0u64] == 'h'
+            assert RtHost.recv(voice, mut buf) == .Some((0u32, 3u32)) && buf[0u64] == 'a'
+            assert RtHost.recv(voice, mut buf) is .None
+            // The forwarder's cursor still points at the packet it has not sent.
+            raw_write_u64(s2c + wire.RING_LIMIT_OFF, raw_read_u64(s2c + wire.RING_WRITE_OFF) | 1u64)
+            assert RtHost.recv(voice, mut buf) == .Some((7u32, 5u32)) && buf[0u64] == 'e'
+            assert RtHost.recv(other, mut buf) == .Some((0u32, 1u32)) && buf[0u64] == 'z'
+        }
+
+        // A dedicated server sends client-bound packets on and must not expire them.
+        assert raw_packet_push(s2c, other, 0u32, "z")
+        raw_write_u64(s2c + wire.RING_LIMIT_OFF, 0u64)
+        let b: HostBridge = rt_slot_take<HostBridge>(bh)
+        raw_write_u32(frame + wire.HF_HOST_FLAGS, wire.HOST_FLAG_SERVER)
+        assert rt_net_drop_unread(mut b) == 0u32
+        b.time_ns += NET_UNREAD_DROP_NS
+        assert rt_net_drop_unread(mut b) == 0u32
+        raw_write_u32(frame + wire.HF_HOST_FLAGS, 0u32)
+        assert rt_net_drop_unread(mut b) == 0u32
+        b.time_ns += NET_UNREAD_DROP_NS
+        assert rt_net_drop_unread(mut b) == 1u32
+        rt_slot_put<HostBridge>(bh, move b)
+    }
+}
+
+test "reading past a large unread packet keeps it whole" {
+    provide { sys.SysC, RtC } {
+        let half: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        assert half != 0u64
+        defer RtC.mrt_free(half)
+        let big: Vec<u8> = Vec.filled<u8>(5001u64, 0u8)
+        let i: u64 = 0u64
+        while i < big.len() {
+            big[i] = (i * 7u64 % 251u64).to_u8()
+            i += 1u64
+        }
+        let out: Vec<u8> = Vec.filled<u8>(5001u64, 0u8)
+        // Enough rounds to wrap the ring several times.
+        let round: u32 = 0u32
+        while round < 60u32 {
+            assert raw_packet_push(half, 1u64, round, big.view_of())
+            assert raw_packet_push(half, 2u64, 0u32, "ab")
+            assert raw_packet_pop_channel_targeted(half, 2u64, mut out.view_of_mut()) == .Some((0u32, 2u32))
+            assert raw_packet_pop_channel(half, 1u64, mut out.view_of_mut()) == .Some((round, 5001u32))
+            i = 0u64
+            while i < big.len() {
+                assert out[i] == big[i]
+                i += 1u64
+            }
+            round += 1u32
+        }
+    }
+}
+
 test "one mod's unread messages neither block nor fill the ring for the others" {
     provide { sys.SysC, RtC } {
         let arena: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)

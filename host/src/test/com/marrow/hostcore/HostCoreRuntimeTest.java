@@ -2221,6 +2221,19 @@ public final class HostCoreRuntimeTest {
             check(Arrays.equals("lan1".getBytes(StandardCharsets.UTF_8), sp.popNetS2c("demo:sp")), "i153: lan local reads lan1");
             check(Arrays.equals("lan2".getBytes(StandardCharsets.UTF_8), sp.popNetS2c("demo:sp")), "i153: lan local reads lan2");
             check(sp.popNetS2c("demo:sp") == null, "i153: lan local ring empty");
+
+            long limitOff = HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF;
+            long wOff = HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF;
+            long sentTo = sp.packetArena().loadLongAcquire(wOff);
+            checkEq(sentTo | 1L, sp.packetArena().loadLongAcquire(limitOff), "lan client may read what was forwarded");
+            pushRawPacketArena(sp.packetArena(), HostAbi.PACKET_S2C_OFF, ch, 9, "lan3".getBytes(StandardCharsets.UTF_8));
+            checkEq(sentTo | 1L, sp.packetArena().loadLongAcquire(limitOff), "lan client may not read ahead of the forwarder");
+            check(sp.handleServerNetSendCommand(0, empty, 0, 0), "lan forward to one guest");
+            checkEq(sp.packetArena().loadLongAcquire(wOff) | 1L, sp.packetArena().loadLongAcquire(limitOff), "limit follows the forwarder");
+            sp.onServerStop();
+            checkEq(0L, sp.packetArena().loadLongAcquire(limitOff), "closing the world lifts the limit");
+            check(sp.pushNetS2c("demo:sp", new byte[] {1}, 0, 1), "a packet from a remote server");
+            checkEq(0L, sp.packetArena().loadLongAcquire(limitOff), "a remote client has no limit");
         } finally {
             sp.shutdown();
         }

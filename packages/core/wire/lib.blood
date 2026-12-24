@@ -90,6 +90,11 @@ pub const RING_READ_OFF: u64 = 128u64
 /// Byte offset where the data region starts in every SPSC ring.
 pub const RING_DATA_OFF: u64 = 256u64
 
+/// Read limit of a `PacketArena` half-ring: `0` for none, else a write offset with bit `0` set.
+/// While a world is open to LAN, the host moves it past each client-bound packet it has sent to the
+/// other players, and the local client reads no further, so it never takes a packet too early.
+pub const RING_LIMIT_OFF: u64 = 192u64
+
 /// Byte size of one serialized `EventRecord`.
 pub const EVENT_RECORD_BYTES: u64 = 16u64
 

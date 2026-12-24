@@ -125,12 +125,25 @@ pub const NET_UNREAD_DROP_NS: u64 = 30_000_000_000u64
 /// Age at which they are dropped once the half-ring is at least half full.
 pub const NET_UNREAD_DROP_FULL_NS: u64 = 2_000_000_000u64
 
+/// Whether a client-bound packet for `target` is meant for the player on this machine. While a world
+/// is open to LAN, packets for the other players pass through the same ring.
+priv fn rt_net_is_mine(b: HostBridge, target: u32) -> bool needs { sys.SysC } {
+    let me: u32 = rt_net_local_sender_id(b)
+    b.is_server_hook || target == 0u32 || target == NET_TARGET_TRACKING || me == 0u32 || target == me
+}
+
 /// Drops packets of the channel at the head of the active half-ring when no mod has read that
 /// channel for `NET_UNREAD_DROP_NS`, so a disabled or broken mod cannot fill the ring for the
 /// others. Returns the number of packets dropped.
 pub fn rt_net_drop_unread(mut b: HostBridge) -> u32 needs { sys.SysC } {
     let arena: u64 = b.packet_arena_addr
     if arena == 0u64 {
+        return 0u32
+    }
+    // On a dedicated server the host sends client-bound packets on; nobody reads them here.
+    if !b.is_server_hook && b.frame_addr != 0u64
+        && (raw_read_u32(b.frame_addr + wire.HF_HOST_FLAGS) & wire.HOST_FLAG_SERVER) != 0u32
+    {
         return 0u32
     }
     let half: u64 = arena + (if b.is_server_hook { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF })
@@ -563,6 +576,9 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         let is_srv: bool = b_sl22[0u64].is_server_hook
         let off: u64 = if is_srv { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
         let got: Option<(u32, u32)> = raw_packet_pop_channel_targeted(arena + off, channel, mut out)
+        while got is .Some((target, _len)) && !rt_net_is_mine(b_sl22[0u64], target) {
+            got = raw_packet_pop_channel_targeted(arena + off, channel, mut out)
+        }
         let side: u64 = if is_srv { 1u64 } else { 0u64 }
         if got.is_some() && b_sl22[0u64].net_head_channel[side] == channel {
             b_sl22[0u64].net_head_since_ns[side] = b_sl22[0u64].time_ns

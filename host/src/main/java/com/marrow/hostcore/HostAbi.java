@@ -74,6 +74,8 @@ public final class HostAbi {
     public static final long RING_READ_OFF = 128L;
     /** Legacy v1 ring data region offset. */
     public static final long RING_DATA_OFF = 256L;
+    /** Read limit of a PacketArena half-ring (0 for none, else a write offset with bit 0 set). */
+    public static final long RING_LIMIT_OFF = 192L;
     /** Byte size of one serialized EventRecord. */
     public static final long EVENT_RECORD_BYTES = 16L;
     /** Maximum queued records in a legacy v1 EventRing. */
