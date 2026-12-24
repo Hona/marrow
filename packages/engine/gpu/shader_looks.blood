@@ -245,6 +245,21 @@ pub fn bs_select_custom_look(mut st: ShaderHostState, idx: u32, commit: bool) ->
     true
 }
 
+/// Selects the installed custom Look matching slug `id`, returning `false` if absent.
+pub fn bs_select_custom_look_by_id(mut st: ShaderHostState, id: str, commit: bool) -> bool {
+    if id.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.custom_looks.len() {
+        if st.custom_looks[i].id == id {
+            return bs_select_custom_look(mut st, i.to_u32(), commit)
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Returns the active `PackParams` for `BloodUbo` upload: the selected custom
 /// Look when active and in bounds, otherwise the built-in `pack_params(st.active_pack)`.
 pub fn bs_effective_pack_params(st: ShaderHostState) -> PackParams {

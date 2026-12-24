@@ -91,6 +91,7 @@ test "mrhi ui48 stream emits one instanced draw with color-only pass and nearest
     }
     assert saw_pipe && draws == 1u32
 }
+
 test "mrhi shared arena sends 16B descriptors for 256 KiB texture upload and rotates 3 slabs" {
     provide { sys.SysC, RtC } {
         let slab: u64 = 2u64 * 1024u64 * 1024u64
@@ -159,5 +160,200 @@ test "mrhi shared arena sends 16B descriptors for 256 KiB texture upload and rot
         let b3: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b3.mrhi_arena_slot == 0u32 && b3.mrhi_arena_cursor == 0u64
         rt_slot_put<HostBridge>(bh, move b3)
+    }
+}
+
+test "mrhi look stream is zero-cost when disabled and encodes all 8 Look params when active" {
+    let st: gpu.ShaderHostState = gpu.ShaderHostState.new()
+    st.active_pack = 0u32
+    st.committed_pack = 0u32
+    let buf: [u8; 512] = [0u8; 512]
+    let pc: [u8; 32] = [0u8; 32]
+
+    // Disabled (Off, no custom Look): emits nothing.
+    assert !pack_mrhi_look_push_constants(st, mut pc)
+    assert build_mrhi_look_stream(st, 1280u32, 720u32, mut buf) == 0u64
+
+    // Install and select a custom Look matching the directory schema.
+    let look_json: str = "{\"schema\":1,\"id\":\"amber-dusk\",\"name\":\"Amber Dusk\",\"kind\":\"look\",\"versions\":[{\"version\":\"0.0.1\",\"params\":{\"warmth\":0.28,\"exposure\":1.05,\"bloom\":0.42,\"contrast\":1.08,\"saturation\":1.12,\"fog\":0.38,\"vignette\":0.14,\"tonemap\":\"agx\"}}]}"
+    let .Ok { value: look } = gpu.parse_shader_look_json(look_json) else {
+        assert false
+        return
+    }
+    st.custom_looks.push(move look)
+    assert gpu.bs_select_custom_look_by_id(mut st, "amber-dusk", true)
+
+    // Zero viewport or undersized buffer fails cleanly with 0.
+    assert build_mrhi_look_stream(st, 0u32, 720u32, mut buf) == 0u64
+    assert build_mrhi_look_stream(st, 1280u32, 0u32, mut buf) == 0u64
+    let tiny: [u8; 64] = [0u8; 64]
+    assert build_mrhi_look_stream(st, 1280u32, 720u32, mut tiny) == 0u64
+
+    // External .zip shaderpack suppresses the built-in Look pass.
+    st.active_zip_pack = .Some(0u32)
+    assert build_mrhi_look_stream(st, 1280u32, 720u32, mut buf) == 0u64
+    st.active_zip_pack = .None
+
+    let n: u64 = build_mrhi_look_stream(st, 1280u32, 720u32, mut buf)
+    assert n > rhi.MRHI_HEADER_BYTES && (n & 7u64) == 0u64
+    assert wire.get_u32_le(buf, 0u64) == rhi.MRHI_MAGIC
+    assert wire.get_u32_le(buf, 12u64).to_u64() == n
+
+    let cur: u64 = rhi.MRHI_HEADER_BYTES
+    let saw_pipe: bool = false
+    let saw_u0: bool = false
+    let saw_u1: bool = false
+    let saw_u2: bool = false
+    let saw_pc: bool = false
+    let draws: u32 = 0u32
+    let ends: u32 = 0u32
+    while cur < n {
+        let op: u16 = wire.get_u16_le(buf, cur)
+        let plen: u64 = wire.get_u32_le(buf, cur + 4u64).to_u64()
+        let p: u64 = cur + 8u64
+        if op == rhi.CMD_BEGIN_PASS {
+            // Color-only pass so MAIN_DEPTH can be sampled without a feedback hazard.
+            assert wire.get_u64_le(buf, p + 16u64) == 0u64
+            assert wire.get_u64_le(buf, p + 40u64) == rhi.MRHI_HANDLE_MAIN_COLOR
+        } else if op == rhi.CMD_SET_PIPELINE {
+            assert wire.get_u64_le(buf, p) == rhi.MRHI_HANDLE_PIPE_LOOK_GRADE
+            saw_pipe = true
+        } else if op == rhi.CMD_SET_UNIFORM_BUFFER {
+            assert wire.get_u32_le(buf, p) == 0u32
+            assert wire.get_u64_le(buf, p + 8u64) == rhi.MRHI_HANDLE_FRAME_UBO
+            assert wire.get_u64_le(buf, p + 24u64) == rhi.MRHI_FRAME_UBO_BYTES
+            saw_u0 = true
+        } else if op == rhi.CMD_SET_UNIFORM_TEXTURE {
+            let slot: u32 = wire.get_u32_le(buf, p)
+            let vh: u64 = wire.get_u64_le(buf, p + 8u64)
+            let sh: u64 = wire.get_u64_le(buf, p + 16u64)
+            if slot == 1u32 {
+                assert vh == rhi.MRHI_HANDLE_SCENE_COLOR_COPY
+                assert sh == rhi.MRHI_HANDLE_SAMPLER_LINEAR
+                saw_u1 = true
+            } else if slot == 2u32 {
+                assert vh == rhi.MRHI_HANDLE_MAIN_DEPTH
+                assert sh == rhi.MRHI_HANDLE_SAMPLER_NEAREST
+                saw_u2 = true
+            }
+        } else if op == rhi.CMD_PUSH_CONSTANTS {
+            assert plen == rhi.MRHI_LOOK_GRADE_PUSH_BYTES
+            let warmth: f32 = wire.get_f32_le(buf, p + 0u64)
+            let exposure: f32 = wire.get_f32_le(buf, p + 4u64)
+            let bloom: f32 = wire.get_f32_le(buf, p + 8u64)
+            let contrast: f32 = wire.get_f32_le(buf, p + 12u64)
+            let sat: f32 = wire.get_f32_le(buf, p + 16u64)
+            let fog: f32 = wire.get_f32_le(buf, p + 20u64)
+            let vig: f32 = wire.get_f32_le(buf, p + 24u64)
+            let tm: f32 = wire.get_f32_le(buf, p + 28u64)
+            assert warmth > 0.279f32 && warmth < 0.281f32
+            assert exposure > 1.049f32 && exposure < 1.051f32
+            assert bloom > 0.419f32 && bloom < 0.421f32
+            assert contrast > 1.079f32 && contrast < 1.081f32
+            assert sat > 1.119f32 && sat < 1.121f32
+            assert fog > 0.379f32 && fog < 0.381f32
+            assert vig > 0.139f32 && vig < 0.141f32
+            assert tm == gpu.TONEMAP_AGX.to_f32()
+            saw_pc = true
+        } else if op == rhi.CMD_DRAW {
+            assert wire.get_u32_le(buf, p) == 3u32
+            assert wire.get_u32_le(buf, p + 4u64) == 1u32
+            draws += 1u32
+        } else if op == rhi.CMD_END_PASS {
+            ends += 1u32
+        }
+        cur += ((8u64 + plen + 7u64) / 8u64) * 8u64
+    }
+    assert saw_pipe && saw_u0 && saw_u1 && saw_u2 && saw_pc && draws == 1u32 && ends == 1u32
+
+    // FX toggles, knob multipliers, and non-finite inputs sanitize safely.
+    st.fx_bloom = false
+    st.fx_vignette = false
+    st.exposure_mul = std.f32.NAN
+    st.sat_mul = 10.0f32
+    st.fog_mul = std.f32.INFINITY
+    assert pack_mrhi_look_push_constants(st, mut pc)
+    assert wire.get_f32_le(pc, 4u64) > 1.049f32 && wire.get_f32_le(pc, 4u64) < 1.051f32
+    assert wire.get_f32_le(pc, 8u64) == 0.0f32
+    assert wire.get_f32_le(pc, 16u64) == 2.5f32
+    assert wire.get_f32_le(pc, 20u64) > 0.379f32 && wire.get_f32_le(pc, 20u64) < 0.381f32
+    assert wire.get_f32_le(pc, 24u64) == 0.0f32
+}
+
+test "HOOK_WORLD_POST submits MRHI Look pass for bloodstream.look and skips when disabled" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        test_init_offheap_frame(f_addr, 0u64, cmd_addr, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+        raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        // Drain any boot commands, then confirm Off emits zero CMD_MRHI_SUBMIT on HOOK_WORLD_POST.
+        while test_pop_cmd_raw(cmd_addr) is .Some(_) {}
+        let _w0: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_POST)
+        while test_pop_cmd_raw(cmd_addr) is .Some((op, _fl, _raw)) {
+            assert op != wire.CMD_MRHI_SUBMIT
+        }
+
+        // Seed an installed Look into core.shader_host and select it by slug via bloodstream.look.
+        let look_json: str = "{\"schema\":1,\"id\":\"crisp-horizon\",\"name\":\"Crisp Horizon\",\"kind\":\"look\",\"versions\":[{\"version\":\"0.0.1\",\"params\":{\"warmth\":0.08,\"exposure\":1.02,\"bloom\":0.28,\"contrast\":1.14,\"saturation\":1.06,\"fog\":0.32,\"vignette\":0.12,\"tonemap\":\"agx\"}}]}"
+        let .Ok { value: look } = gpu.parse_shader_look_json(look_json) else {
+            assert false
+            return
+        }
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        c0.shader_host.custom_looks.clear()
+        c0.shader_host.custom_looks.push(move look)
+        c0.shader_host_scanned = true
+        rt_slot_put<RuntimeCore>(ch, move c0)
+
+        assert test_set_cfg(0u64, "bloodstream.look", "crisp-horizon") == 0i32
+        let c1: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        assert c1.shader_host.active_look == .Some(0u32)
+        assert c1.agent.active_pack == gpu.BS_LOOK_PACK_ID_BASE
+        rt_slot_put<RuntimeCore>(ch, move c1)
+
+        while test_pop_cmd_raw(cmd_addr) is .Some(_) {}
+        let _w1: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_POST)
+        let saw_submit: bool = false
+        while test_pop_cmd_raw(cmd_addr) is .Some((op, fl, raw)) {
+            if op == wire.CMD_MRHI_SUBMIT {
+                assert (fl & rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR) != 0u16
+                assert (fl & rhi.MRHI_SUBMIT_FLAG_POST_GUI) == 0u16
+                assert raw.len() > rhi.MRHI_HEADER_BYTES
+                assert wire.get_u32_le(raw, 0u64) == rhi.MRHI_MAGIC
+                saw_submit = true
+            }
+        }
+        assert saw_submit
+
+        // Clearing bloodstream.look returns to Off and stops emitting CMD_MRHI_SUBMIT.
+        assert test_set_cfg(0u64, "bloodstream.look", "") == 0i32
+        let _w2: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_POST)
+        while test_pop_cmd_raw(cmd_addr) is .Some((op, _fl, _raw)) {
+            assert op != wire.CMD_MRHI_SUBMIT
+        }
+
+        // Selecting via effective pack ID (500 + idx) also selects the custom Look instead of clamping to 30.
+        assert test_set_cfg(0u64, "bloodstream.pack", "500") == 0i32
+        let c2: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        assert c2.shader_host.active_look == .Some(0u32)
+        assert c2.agent.active_pack == gpu.BS_LOOK_PACK_ID_BASE
+        rt_slot_put<RuntimeCore>(ch, move c2)
+
+        // Disabling bloodstream.enabled suppresses emission even while a Look is selected.
+        assert test_set_cfg(0u64, "bloodstream.enabled", "false") == 0i32
+        let _w3: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_POST)
+        while test_pop_cmd_raw(cmd_addr) is .Some((op, _fl, _raw)) {
+            assert op != wire.CMD_MRHI_SUBMIT
+        }
     }
 }

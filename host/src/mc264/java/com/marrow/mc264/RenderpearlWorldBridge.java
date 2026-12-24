@@ -97,6 +97,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final long HANDLE_TEX_UI_KIT = 0x4000_0003L;
     /** Matches {@code rhi.MRHI_HANDLE_TEX_UI_ITEM}. */
     public static final long HANDLE_TEX_UI_ITEM = 0x4000_0004L;
+    /** Matches {@code rhi.MRHI_HANDLE_PIPE_LOOK_GRADE}. */
+    public static final long HANDLE_PIPE_LOOK_GRADE = 0x4000_0005L;
     /** Matches {@code rhi.MRHI_FIRST_USER_HANDLE}. */
     public static final long FIRST_USER_HANDLE = 16L;
     /** Matches {@code rhi.MRHI_FRAME_UBO_BYTES}. */
@@ -198,6 +200,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private CompiledRenderPipeline pipeV32Opaque;
     private CompiledRenderPipeline pipeDecalAlpha;
     private CompiledRenderPipeline pipeUi48;
+    private CompiledRenderPipeline pipeLookGrade;
 
     // Borrowed per-frame views from Minecraft's mainRenderTarget (never closed here).
     private GpuTextureView mainColorView;
@@ -890,6 +893,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (pipeV32Opaque != null) { pipeV32Opaque.close(); pipeV32Opaque = null; }
         if (pipeDecalAlpha != null) { pipeDecalAlpha.close(); pipeDecalAlpha = null; }
         if (pipeUi48 != null) { pipeUi48.close(); pipeUi48 = null; }
+        if (pipeLookGrade != null) { pipeLookGrade.close(); pipeLookGrade = null; }
     }
 
     private RenderPassLayout mainLayout() {
@@ -1009,6 +1013,13 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                         pipeUi48 = RenderpearlBuiltinPipelines.compileUi48(activeDevice, colorOnly);
                     }
                     return pipeUi48;
+                }
+                if (handle == HANDLE_PIPE_LOOK_GRADE) {
+                    if (pipeLookGrade == null) {
+                        RenderPassLayout colorOnly = renderPassLayout(new GpuTextureView[] { mainColorView }, 1, null);
+                        pipeLookGrade = RenderpearlBuiltinPipelines.compileLookGrade(activeDevice, colorOnly);
+                    }
+                    return pipeLookGrade;
                 }
                 if (handle == HANDLE_PIPE_DECAL_ALPHA) {
                     if (pipeDecalAlpha == null) {

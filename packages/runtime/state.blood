@@ -914,6 +914,8 @@ pub struct RuntimeCore {
     pub shader_host_last_gbuf_cfg: str
     /// Last trimmed `bloodstream.pack` (or `pack`) value synced from `HostBridge.config`.
     pub shader_host_last_pack_cfg: str
+    /// Last trimmed `bloodstream.look` slug synced from `HostBridge.config`.
+    pub shader_host_last_look_cfg: str
     /// `true` when `pr_ensure_gbuffer_targets` must run on the next GL world post.
     pub shader_host_gbuf_dirty: bool
     /// `true` once boot `shaderpacks/` autoscan completed for the current `game_dir`.
@@ -1804,6 +1806,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         shader_host_last_zip_cfg: "",
         shader_host_last_gbuf_cfg: "",
         shader_host_last_pack_cfg: "",
+        shader_host_last_look_cfg: "",
         shader_host_gbuf_dirty: false,
         shader_host_scanned: false,
     }

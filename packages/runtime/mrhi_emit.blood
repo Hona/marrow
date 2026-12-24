@@ -884,6 +884,119 @@ pub fn build_mrhi_post_stream(passes: [marrow.SimPostPass], width: u32, height: 
     w.byte_len()
 }
 
+/// Encodes the 8 active Bloodstream Look / preset grading parameters from `st` into a
+/// 32-byte little-endian push-constant block matching `look_grade.frag`:
+/// `p0 = (warmth, exposure, bloom, contrast)`, `p1 = (saturation, fog, vignette, tonemap_mode)`.
+/// Returns `false` (leaving `out` untouched) when no Look or built-in preset is active
+/// or when an external `.zip` shaderpack is active.
+@budget(max_heap_allocs: 0)
+pub fn pack_mrhi_look_push_constants(st: gpu.ShaderHostState, mut out: [u8; 32]) -> bool {
+    if st.active_zip_pack.is_some() {
+        return false
+    }
+    let has_look: bool = match st.active_look {
+        .Some(idx) => idx.to_u64() < st.custom_looks.len(),
+        .None => false,
+    }
+    if !has_look && st.active_pack == 0u32 {
+        return false
+    }
+    let p: gpu.PackParams = gpu.bs_effective_pack_params(st)
+    let exp_mul: f32 = if std.f32.is_finite(st.exposure_mul) { st.exposure_mul } else { 1.0f32 }
+    let blm_mul: f32 = if std.f32.is_finite(st.bloom_mul) { st.bloom_mul } else { 1.0f32 }
+    let sat_mul: f32 = if std.f32.is_finite(st.sat_mul) { st.sat_mul } else { 1.0f32 }
+    let fog_mul: f32 = if std.f32.is_finite(st.fog_mul) { st.fog_mul } else { 1.0f32 }
+
+    let warmth_raw: f32 = if std.f32.is_finite(p.warmth) { p.warmth } else { 0.0f32 }
+    let exp_raw: f32 = if std.f32.is_finite(p.exposure * exp_mul) { p.exposure * exp_mul } else { 1.0f32 }
+    let blm_raw: f32 = if !st.fx_bloom {
+        0.0f32
+    } else if std.f32.is_finite(p.bloom_strength * blm_mul) {
+        p.bloom_strength * blm_mul
+    } else {
+        0.0f32
+    }
+    let con_raw: f32 = if std.f32.is_finite(p.contrast) { p.contrast } else { 1.0f32 }
+    let sat_raw: f32 = if std.f32.is_finite(p.sat * sat_mul) { p.sat * sat_mul } else { 1.0f32 }
+    let fog_raw: f32 = if std.f32.is_finite(p.fog_density * fog_mul) { p.fog_density * fog_mul } else { 0.0f32 }
+    let vig_raw: f32 = if !st.fx_vignette {
+        0.0f32
+    } else if std.f32.is_finite(p.vignette) {
+        p.vignette
+    } else {
+        0.0f32
+    }
+    let tm_u32: u32 = if p.tonemap_mode <= gpu.TONEMAP_AGX { p.tonemap_mode } else { gpu.TONEMAP_ACES }
+
+    let warmth: f32 = math.clamp_f32(warmth_raw, -0.8f32, 0.8f32)
+    let exposure: f32 = math.clamp_f32(exp_raw, 0.25f32, 3.0f32)
+    let bloom: f32 = math.clamp_f32(blm_raw, 0.0f32, 3.0f32)
+    let contrast: f32 = math.clamp_f32(con_raw, 0.5f32, 2.0f32)
+    let sat: f32 = math.clamp_f32(sat_raw, 0.0f32, 2.5f32)
+    let fog: f32 = math.clamp_f32(fog_raw, 0.0f32, 3.0f32)
+    let vignette: f32 = math.clamp_f32(vig_raw, 0.0f32, 1.0f32)
+    let tonemap: f32 = tm_u32.to_f32()
+
+    wire.put_u32_le(mut out, 0u64, warmth.to_bits())
+    wire.put_u32_le(mut out, 4u64, exposure.to_bits())
+    wire.put_u32_le(mut out, 8u64, bloom.to_bits())
+    wire.put_u32_le(mut out, 12u64, contrast.to_bits())
+    wire.put_u32_le(mut out, 16u64, sat.to_bits())
+    wire.put_u32_le(mut out, 20u64, fog.to_bits())
+    wire.put_u32_le(mut out, 24u64, vignette.to_bits())
+    wire.put_u32_le(mut out, 28u64, tonemap.to_bits())
+    true
+}
+
+/// Encodes the built-in fullscreen Look grading pass into a color-only `MRHI` v1 stream
+/// sampling `MRHI_HANDLE_SCENE_COLOR_COPY` at `u1` and `MRHI_HANDLE_MAIN_DEPTH` at `u2`.
+/// Returns `0` when no Look/preset is active, dimensions are zero, or `out` is too small.
+/// Submit with `rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR`.
+@budget(max_heap_allocs: 0)
+pub fn build_mrhi_look_stream(st: gpu.ShaderHostState, width: u32, height: u32, mut out: [u8]) -> u64 {
+    if width == 0u32 || height == 0u32 { return 0u64 }
+    let pc: [u8; 32] = [0u8; 32]
+    if !pack_mrhi_look_push_constants(st, mut pc) { return 0u64 }
+    let .Some(w) = rhi.CmdWriter.begin(mut out) else { return 0u64 }
+    let rpd: rhi.RenderPassDesc = rhi.RenderPassDesc {
+        x: 0u32, y: 0u32, width: width, height: height,
+        depth: rhi.DepthAttachmentDesc.none(),
+    }
+    let col: [rhi.ColorAttachmentDesc; 1] = [rhi.ColorAttachmentDesc {
+        view: rhi.MRHI_HANDLE_MAIN_COLOR,
+        load_op: .Load,
+        store_op: .Store,
+        clear_rgba: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    }]
+    if !rhi.CmdWriter.begin_render_pass(mut w, mut out, rpd, col) { return 0u64 }
+    let frame_sl: rhi.BufferSlice = rhi.BufferSlice { buffer: rhi.MRHI_HANDLE_FRAME_UBO, offset: 0u64, length: rhi.MRHI_FRAME_UBO_BYTES }
+    if !rhi.CmdWriter.set_pipeline(mut w, mut out, rhi.MRHI_HANDLE_PIPE_LOOK_GRADE) { return 0u64 }
+    if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, 0u32, frame_sl) { return 0u64 }
+    if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 1u32, rhi.MRHI_HANDLE_SCENE_COLOR_COPY, rhi.MRHI_HANDLE_SAMPLER_LINEAR) { return 0u64 }
+    if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 2u32, rhi.MRHI_HANDLE_MAIN_DEPTH, rhi.MRHI_HANDLE_SAMPLER_NEAREST) { return 0u64 }
+    if !rhi.CmdWriter.push_constants(mut w, mut out, pc) { return 0u64 }
+    if !rhi.CmdWriter.draw(mut w, mut out, 3u32, 1u32, 0u32, 0u32) { return 0u64 }
+    if !rhi.CmdWriter.end_render_pass(mut w, mut out) { return 0u64 }
+    w.byte_len()
+}
+
+/// Submits the built-in fullscreen Look grading pass on `HOOK_WORLD_POST` when a Look or
+/// built-in preset is active. Routes directly from `frame_bytes` so it works even when no
+/// mod subscribes to `HOOK_WORLD_RENDER_INSTANCED`. Zero-cost no-op when disabled.
+pub fn rt_flush_mrhi_look(routes: RingRoutes, st: gpu.ShaderHostState, fbw: i32, fbh: i32) -> bool needs { sys.SysC } {
+    if fbw <= 0i32 || fbh <= 0i32 { return false }
+    let buf: [u8; 512] = [0u8; 512]
+    let n: u64 = build_mrhi_look_stream(st, fbw.to_u32(), fbh.to_u32(), mut buf)
+    if n < rhi.MRHI_HEADER_BYTES { return false }
+    if routes.is_dual {
+        if routes.client_cmd == 0u64 { return false }
+        dual_ring_cmd_push(routes.client_cmd, wire.CMD_MRHI_SUBMIT, rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR, buf[0u64..n])
+    } else {
+        if routes.legacy_cmd == 0u64 { return false }
+        legacy_cmd_push(routes.legacy_cmd, wire.CMD_MRHI_SUBMIT, rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR, buf[0u64..n])
+    }
+}
+
 /// Drains all queued 3D resources, draws, post passes, and camera impulses on non-GL (`Renderpearl`) hosts.
 pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
     if bh == 0u64 { return }

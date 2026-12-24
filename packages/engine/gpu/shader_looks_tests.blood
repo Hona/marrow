@@ -61,5 +61,14 @@ test "shader_looks_scan_select_and_clear" {
         assert st.active_look is .None
         assert st.committed_look is .None
         assert bs_active_pack_effective(st) == 0u32
+
+        // Selecting by slug id handles empty, missing, and matching Looks.
+        assert !bs_select_custom_look_by_id(mut st, "", true)
+        assert !bs_select_custom_look_by_id(mut st, "missing-look", true)
+        assert st.active_look is .None
+        assert bs_select_custom_look_by_id(mut st, "amber-dusk", true)
+        assert st.active_look == .Some(0u32)
+        assert st.committed_look == .Some(0u32)
+        assert bs_active_pack_effective(st) == BS_LOOK_PACK_ID_BASE
     }
 }

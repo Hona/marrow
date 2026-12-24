@@ -3412,7 +3412,11 @@ priv fn apply_pack_and_knobs(
 ) {
     if pack_idx >= 0i32 {
         let pidx: u32 = pack_idx.to_u32()
-        gpu.select_pack_logical(mut core.shader_host, pidx, true, instant)
+        if pidx >= gpu.BS_LOOK_PACK_ID_BASE && pidx < gpu.BS_LOOK_PACK_ID_BASE + gpu.BS_MAX_CUSTOM_LOOKS.to_u32() {
+            let _ok: bool = gpu.bs_select_custom_look(mut core.shader_host, pidx - gpu.BS_LOOK_PACK_ID_BASE, true)
+        } else {
+            gpu.select_pack_logical(mut core.shader_host, pidx, true, instant)
+        }
         core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
     }
     let i: u64 = 0u64
@@ -4062,6 +4066,7 @@ priv fn rt_shader_host_active(core: RuntimeCore) -> bool needs { sys.SysC, RtC }
         || core.shader_host.drawer_open
         || core.shader_host_explicit_on
         || core.shader_host.active_pack > 0u32
+        || core.shader_host.active_look.is_some()
         || core.shader_host.transition.active
         || core.shader_host.active_zip_pack.is_some()
         || !core.shader_host.pending_zip_pack_id.is_empty()
@@ -4194,6 +4199,7 @@ priv fn rt_sync_shader_host_cfg(
         core.shader_host_last_zip_cfg = raw_zip.clone()
         if gpu.apply_host_zip_config(mut core.shader_host, raw_zip.clone()) && raw_zip.len() == 0u64 {
             core.shader_host_last_pack_cfg = ""
+            core.shader_host_last_look_cfg = ""
         }
     }
     if raw_prof.trim().len() > 0u64 {
@@ -4225,14 +4231,44 @@ priv fn rt_sync_shader_host_cfg(
             || (core.shader_host.active_zip_pack.is_none() && core.shader_host.pending_zip_pack_id.is_empty())
         {
             if parse_u32_strict(raw_pack) is .Some(pidx) {
+                let is_look_id: bool = pidx >= gpu.BS_LOOK_PACK_ID_BASE
+                    && pidx < gpu.BS_LOOK_PACK_ID_BASE + gpu.BS_MAX_CUSTOM_LOOKS.to_u32()
                 let pcnt: u32 = gpu.pack_count()
-                let safe_p: u32 = if pcnt > 0u32 && pidx >= pcnt { pcnt - 1u32 } else { pidx }
+                let safe_p: u32 = if is_look_id {
+                    pidx
+                } else if pcnt > 0u32 && pidx >= pcnt {
+                    pcnt - 1u32
+                } else {
+                    pidx
+                }
                 if safe_p != 0u32
                     || (core.shader_host.active_zip_pack.is_none() && core.shader_host.pending_zip_pack_id.is_empty())
                 {
                     let empty_k: Vec<(str, f32)> = Vec.new<(str, f32)>()
                     apply_pack_and_knobs(mut core, safe_p.to_i32(), true, empty_k)
                 }
+            }
+        }
+    }
+    let raw_look: str = match b.config.lookup("bloodstream.look") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    if raw_look != core.shader_host_last_look_cfg {
+        if raw_zip.len() == 0u64
+            || (core.shader_host.active_zip_pack.is_none() && core.shader_host.pending_zip_pack_id.is_empty())
+        {
+            if raw_look.is_empty() {
+                core.shader_host_last_look_cfg = ""
+                if core.shader_host.active_look.is_some() {
+                    gpu.select_pack_logical(mut core.shader_host, 0u32, true, true)
+                    core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
+                }
+            } else if gpu.bs_select_custom_look_by_id(mut core.shader_host, raw_look, true) {
+                core.shader_host_last_look_cfg = raw_look.clone()
+                core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
+            } else if core.shader_host_scanned {
+                core.shader_host_last_look_cfg = raw_look.clone()
             }
         }
     }
@@ -4265,6 +4301,7 @@ priv fn rt_sync_shader_host_tick(
             rt_box_put<HostBridge>(bh, move b_mh_bx43)
             if !mh.is_empty() {
                 let _looks: u32 = gpu.bs_load_custom_looks(mut core.shader_host, std.path.join(std.path.join(mh, "shaders"), "looks"))
+                core.shader_host_last_look_cfg = ""
             }
         }
         core.shader_host_scanned = true
@@ -6753,6 +6790,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core_sl56[0u64].shader_host_last_zip_cfg = ""
     core_sl56[0u64].shader_host_last_gbuf_cfg = ""
     core_sl56[0u64].shader_host_last_pack_cfg = ""
+    core_sl56[0u64].shader_host_last_look_cfg = ""
     core_sl56[0u64].shader_host_gbuf_dirty = false
     core_sl56[0u64].shader_host_scanned = false
     gpu.BeamRenderer.clear(mut core_sl56[0u64].beams)
@@ -6903,6 +6941,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
             let mh: str = mh_raw.trim().clone()
             if !mh.is_empty() {
                 let _looks: u32 = gpu.bs_load_custom_looks(mut core_sl56[0u64].shader_host, std.path.join(std.path.join(mh, "shaders"), "looks"))
+                core_sl56[0u64].shader_host_last_look_cfg = ""
             }
         }
         core_sl56[0u64].shader_host_scanned = true
@@ -7037,6 +7076,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].shader_host_last_zip_cfg = ""
     core_sl59[0u64].shader_host_last_gbuf_cfg = ""
     core_sl59[0u64].shader_host_last_pack_cfg = ""
+    core_sl59[0u64].shader_host_last_look_cfg = ""
     core_sl59[0u64].shader_host_gbuf_dirty = false
     core_sl59[0u64].shader_host_scanned = false
     core_sl59[0u64].shader_host.drawer_open = false
@@ -7471,6 +7511,14 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         }
     } else if hook_bit == wire.HOOK_WORLD_POST {
         maybe_init_gl(mut core, false)
+        if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && rt_shader_host_active(core) {
+            let l_fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
+            let l_fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
+            let l_routes: RingRoutes = ring_routes_from_frame(core.frame.bytes)
+            if rt_flush_mrhi_look(l_routes, core.shader_host, l_fbw, l_fbh) {
+                agent.record_draw_calls(mut core.agent, 1u32)
+            }
+        }
         core.agent.last_gpu_ns = 0u64
         rt_reset_gbuffer_frame_flags()
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
@@ -8827,6 +8875,7 @@ priv fn apply_config_inner(
         || key == "bloodstream.zip_profile"
         || key == "bloodstream.gbuffers_enabled"
         || key == "bloodstream.pack"
+        || key == "bloodstream.look"
         || key == "pack"
     let is_svc_caps_key: bool = key == CFG_HOST_SVC_CAPS_MASK
     let bh: u64 = bridge_handle()
