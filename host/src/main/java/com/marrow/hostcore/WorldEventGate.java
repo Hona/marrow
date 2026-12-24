@@ -8,6 +8,8 @@ import java.util.Objects;
  * <p>Drops client-side ({@code isClientSide == true}) events immediately,
  * suppresses passive removal callbacks nested inside an active player destroy
  * call, deduplicates {@code (serverTick, eventKind, playerEntityId, blockPos64)}
+ * (plus passive anonymous {@code playerEntityId == 0L} follow-ups matching any
+ * already-recorded player at the same {@code (serverTick, eventKind, blockPos64)})
  * in a zero-allocation fixed 256-slot ring buffer, and resolves the Marrow block
  * {@code defId} upfront on the first accepted interception point (non-zero for
  * proxy blocks, {@code 0} for vanilla blocks).
@@ -211,6 +213,19 @@ public final class WorldEventGate {
         return -1;
     }
 
+    private boolean hasAnyDedupSlot(long serverTick, int eventKind, long blockPos64) {
+        int limit = filled;
+        for (int i = 0; i < limit; i++) {
+            if (ringOccupied[i]
+                    && ringTick[i] == serverTick
+                    && ringKind[i] == eventKind
+                    && ringPos[i] == blockPos64) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Reuses released slots before evicting live entries and evicts the oldest live key (FIFO)
     // when all 256 slots are occupied, keeping every other live slot index stable.
     private int insertDedupSlot(long serverTick, int eventKind, long playerEntityId, long blockPos64, int defId) {
@@ -288,6 +303,11 @@ public final class WorldEventGate {
                 ringSeq[slot] = ++nextSeq;
                 return slot | ACQUIRE_UPGRADED_FLAG;
             }
+            droppedDedupCount++;
+            return -1;
+        }
+        if (fromPassiveRemoval && playerEntityId == 0L
+                && hasAnyDedupSlot(serverTick, eventKind, blockPos64)) {
             droppedDedupCount++;
             return -1;
         }
@@ -411,6 +431,11 @@ public final class WorldEventGate {
         }
         int slot = findDedupSlot(serverTick, eventKind, playerEntityId, blockPos64);
         if (slot >= 0 && !canUpgradeSlot(eventKind, ringDefId[slot])) {
+            droppedDedupCount++;
+            return 0;
+        }
+        if (slot < 0 && fromPassiveRemoval && playerEntityId == 0L
+                && hasAnyDedupSlot(serverTick, eventKind, blockPos64)) {
             droppedDedupCount++;
             return 0;
         }

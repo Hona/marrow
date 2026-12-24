@@ -63,6 +63,7 @@ public final class EventAndComponentTest {
         testWorldEventGateRingWraparound256();
         testWorldEventGateReleasedSlotReuseAndFifo();
         testWorldEventGatePassiveDestroyAndHelpers();
+        testWorldEventGatePassiveFollowUpSuppressedByPlayer();
         testWorldEventGateEventFlagsAndCreative();
 
         testXxh64Vectors();
@@ -1680,6 +1681,107 @@ public final class EventAndComponentTest {
             lastEventFlags = eventFlags;
             return returnFlags;
         }
+    }
+
+    private static void testWorldEventGatePassiveFollowUpSuppressedByPlayer() {
+        WorldEventGate gate = new WorldEventGate();
+        RecordingSink sink = new RecordingSink();
+        sink.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        final int[] resolveCalls = new int[1];
+        DefIdResolver countingResolver = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                resolveCalls[0]++;
+                return FAKE_RESOLVER.resolveDefId(blockStateOrBlock);
+            }
+        };
+
+        long tick = 700L;
+        long posBreak = WorldEventGate.packBlockPos(11, 64, -4);
+        long posBreak2 = WorldEventGate.packBlockPos(12, 64, -4);
+        long posPlace = WorldEventGate.packBlockPos(13, 64, -4);
+        long posPlaceZero = WorldEventGate.packBlockPos(14, 64, -4);
+        long posOther = WorldEventGate.packBlockPos(15, 64, -4);
+        FakeBlockState proxy = new FakeBlockState(42, 0);
+
+        // Authoritative player event suppresses same-tick passive playerId=0 follow-up (fireWithDefId).
+        eq(gate.fireWithDefId(sink, false, false, tick, WorldEventGate.EV_BLOCK_BREAK,
+                7L, 0, posBreak, 0, 42, 0, 0, false, null),
+                WorldEventGate.OUT_CANCEL_EVENT, "authoritative player break fires");
+        eq(gate.ringCount(), 1, "authoritative break inserts one slot");
+        eq(gate.fireWithDefId(sink, false, true, tick, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, posBreak, 0, 42, 0, 0, false, null),
+                0, "passive playerId=0 break follow-up suppressed");
+        eq(sink.count, 1, "suppressed passive follow-up does not dispatch");
+        eq(gate.ringCount(), 1, "suppressed passive follow-up does not insert slot");
+        eq(gate.droppedDedupCount(), 1L, "suppressed passive follow-up increments droppedDedupCount");
+        check(!gate.tryAcquire(false, true, tick, WorldEventGate.EV_BLOCK_BREAK, 0L, posBreak),
+                "tryAcquire rejects passive playerId=0 follow-up");
+        eq(gate.droppedDedupCount(), 2L, "tryAcquire passive suppression increments droppedDedupCount");
+
+        // Same check through fire(): resolver must not run on suppressed passive follow-up.
+        eq(gate.fire(sink, countingResolver, false, false, tick, WorldEventGate.EV_BLOCK_BREAK,
+                7L, 0, posBreak2, 0, proxy, 0, false, null),
+                WorldEventGate.OUT_CANCEL_EVENT, "authoritative fire() break fires");
+        eq(resolveCalls[0], 1, "resolver ran once for authoritative break");
+        eq(gate.fire(sink, countingResolver, false, true, tick, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, posBreak2, 0, proxy, 0, false, null),
+                0, "fire() passive playerId=0 follow-up suppressed");
+        eq(resolveCalls[0], 1, "resolver skipped for suppressed passive follow-up");
+        eq(gate.droppedDedupCount(), 3L, "fire() passive suppression increments droppedDedupCount");
+
+        // EV_BLOCK_PLACE: passive playerId=0 follow-up is suppressed for both non-zero and zero player slots.
+        eq(gate.fireWithDefId(sink, false, false, tick, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, posPlace, 1, 42, 0, 0, false, "stack"),
+                WorldEventGate.OUT_CANCEL_EVENT, "authoritative place(42) fires");
+        eq(gate.fireWithDefId(sink, false, true, tick, WorldEventGate.EV_BLOCK_PLACE,
+                0L, 0, posPlace, 1, 42, 0, 0, false, null),
+                0, "passive place(42) playerId=0 follow-up suppressed");
+        eq(gate.fireWithDefId(sink, false, false, tick, WorldEventGate.EV_BLOCK_PLACE,
+                7L, 0, posPlaceZero, 1, 0, 0, 0, false, null),
+                WorldEventGate.OUT_CANCEL_EVENT, "authoritative place(0) fires");
+        eq(gate.fireWithDefId(sink, false, true, tick, WorldEventGate.EV_BLOCK_PLACE,
+                0L, 0, posPlaceZero, 1, 42, 0, 0, false, null),
+                0, "passive place(42) playerId=0 does not duplicate or upgrade player 7 slot");
+        eq(gate.droppedDedupCount(), 5L, "both passive place follow-ups counted as dedup drops");
+
+        // Distinct player, non-passive 0L, different kind, different pos, and next tick still fire.
+        eq(gate.fireWithDefId(sink, false, false, tick, WorldEventGate.EV_BLOCK_BREAK,
+                8L, 0, posBreak, 0, 42, 0, 0, false, null),
+                WorldEventGate.OUT_CANCEL_EVENT, "distinct player 8 still fires");
+        eq(gate.fireWithDefId(sink, false, false, tick, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, posBreak, 0, 42, 0, 0, false, null),
+                WorldEventGate.OUT_CANCEL_EVENT, "non-passive playerId=0 still fires");
+        eq(gate.fireWithDefId(sink, false, true, tick, WorldEventGate.EV_BLOCK_INTERACT,
+                0L, 0, posBreak, 0, 42, 0, 0, false, null),
+                WorldEventGate.OUT_CANCEL_EVENT, "different event kind still fires");
+        eq(gate.fireWithDefId(sink, false, true, tick, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, posOther, 0, 42, 0, 0, false, null),
+                WorldEventGate.OUT_CANCEL_EVENT, "different position still fires");
+        eq(gate.fireWithDefId(sink, false, true, tick + 1L, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, posBreak, 0, 42, 0, 0, false, null),
+                WorldEventGate.OUT_CANCEL_EVENT, "next tick passive break still fires");
+
+        // Reentrant authoritative player event during resolveDefId suppresses outer passive 0L call.
+        final WorldEventGate reGate = new WorldEventGate();
+        final RecordingSink reSink = new RecordingSink();
+        reSink.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        final long rePos = WorldEventGate.packBlockPos(21, 64, -4);
+        DefIdResolver reentrantPlayer = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                eq(reGate.fireWithDefId(reSink, false, false, tick, WorldEventGate.EV_BLOCK_BREAK,
+                        7L, 0, rePos, 0, 42, 0, 0, false, null),
+                        WorldEventGate.OUT_CANCEL_EVENT, "reentrant authoritative player break fires");
+                return 42;
+            }
+        };
+        eq(reGate.fire(reSink, reentrantPlayer, false, true, tick, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, rePos, 0, "blk", 0, false, null),
+                0, "outer passive playerId=0 break suppressed after reentrant player event");
+        eq(reSink.count, 1, "only reentrant authoritative event dispatched");
+        eq(reSink.lastPlayer, 7L, "dispatched event belongs to player 7");
+        eq(reGate.droppedDedupCount(), 1L, "outer passive suppression counted once");
     }
 
     private static void testWorldEventGateEventFlagsAndCreative() {
