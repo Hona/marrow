@@ -1328,6 +1328,8 @@ public final class HostCoreRuntime {
     private volatile McntDefs.EffectDef[] effectDefs = new McntDefs.EffectDef[0];
     private volatile McntDefs.SoundDef[] soundDefs = new McntDefs.SoundDef[0];
     private volatile McntDefs.CreativeTabDef[] creativeTabDefs = new McntDefs.CreativeTabDef[0];
+    private volatile McntDefs.KeybindDef[] keybindDefs = new McntDefs.KeybindDef[0];
+    private volatile Map<Integer, McntDefs.ItemMeta> itemMetaByDefId = Collections.emptyMap();
     private volatile Map<Long, ItemDef88> itemDefsByHash = Collections.emptyMap();
 
     private volatile Path worldDir;
@@ -1340,6 +1342,8 @@ public final class HostCoreRuntime {
     static final int EV_MOD_CREATIVE = 1 << 5;
     /** EventRecord.mods bit 6 (after EV_MOD_CREATIVE) for committed EV_BLOCK_BREAK. */
     static final int EV_MOD_COMMITTED = 1 << 6;
+    /** EventRecord.mods bit 7 (after EV_MOD_COMMITTED) for Player.hasCorrectToolForDrops on EV_BLOCK_BREAK. */
+    static final int EV_MOD_CAN_HARVEST = 1 << 7;
 
     private static final Object OLD_LIGHTING_LOCK = new Object();
     private static int oldLightingDisableOwners;
@@ -1499,6 +1503,10 @@ public final class HostCoreRuntime {
                 if (eventKind == HostAbi.EV_BLOCK_BREAK && (eventFlags & EV_FLAG_COMMITTED) != 0) {
                     interactFlags |= EV_FLAG_COMMITTED;
                     mods |= EV_MOD_COMMITTED;
+                }
+                if (eventKind == HostAbi.EV_BLOCK_BREAK && (eventFlags & WorldEventGate.EV_FLAG_CAN_HARVEST) != 0) {
+                    interactFlags |= WorldEventGate.EV_FLAG_CAN_HARVEST;
+                    mods |= EV_MOD_CAN_HARVEST;
                 }
             }
             int lo = (int) blockPos64;
@@ -3925,6 +3933,8 @@ public final class HostCoreRuntime {
             this.effectDefs = new McntDefs.EffectDef[0];
             this.soundDefs = new McntDefs.SoundDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
+            this.keybindDefs = new McntDefs.KeybindDef[0];
+            this.itemMetaByDefId = Collections.emptyMap();
             this.shapeReader = Msh2ShapeReader.empty();
         }
         int nextBase = baseDefIndex;
@@ -3969,6 +3979,16 @@ public final class HostCoreRuntime {
                     McntDefs.rebaseCreativeTabId(it.tabId, packTabCount, prevTabs.length));
             }
             installItemDefs(decodedItems, replaceExisting);
+            try {
+                Map<Integer, McntDefs.ItemMeta> parsedMeta = McntDefs.parseItemMeta(mcntRaw, decodedItems.length, baseDefIndex);
+                if (!parsedMeta.isEmpty()) {
+                    HashMap<Integer, McntDefs.ItemMeta> mergedMeta = new HashMap<>(this.itemMetaByDefId);
+                    mergedMeta.putAll(parsedMeta);
+                    this.itemMetaByDefId = Collections.unmodifiableMap(mergedMeta);
+                }
+            } catch (IllegalArgumentException e) {
+                diagRing.warn("MCNT_ITEM_META_PARSE_FAIL", "Failed parsing MCNT MITM table: " + e.getMessage());
+            }
             nextBase = baseDefIndex + decodedItems.length;
         }
         try {
@@ -4024,6 +4044,19 @@ public final class HostCoreRuntime {
                 this.creativeTabDefs = merged;
             }
         }
+        try {
+            McntDefs.KeybindDef[] prevKb = this.keybindDefs;
+            McntDefs.KeybindDef[] decodedKb = McntDefs.parseKeybinds(mcntRaw, prevKb.length);
+            if (prevKb.length == 0) {
+                this.keybindDefs = decodedKb;
+            } else if (decodedKb.length > 0) {
+                McntDefs.KeybindDef[] merged = java.util.Arrays.copyOf(prevKb, prevKb.length + decodedKb.length);
+                System.arraycopy(decodedKb, 0, merged, prevKb.length, decodedKb.length);
+                this.keybindDefs = merged;
+            }
+        } catch (IllegalArgumentException e) {
+            diagRing.warn("MCNT_KEYBIND_PARSE_FAIL", "Failed parsing MCNT keybind table: " + e.getMessage());
+        }
         if (blocksParsed) {
             try {
                 Msh2ShapeReader shapes = Msh2ShapeReader.parseAllFromMcnt(mcntRaw);
@@ -4073,6 +4106,8 @@ public final class HostCoreRuntime {
         this.effectDefs = new McntDefs.EffectDef[0];
         this.soundDefs = new McntDefs.SoundDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
+        this.keybindDefs = new McntDefs.KeybindDef[0];
+        this.itemMetaByDefId = Collections.emptyMap();
         this.shapeReader = Msh2ShapeReader.empty();
         this.contentLoaded = false;
         this.hasContentDefs = false;
@@ -9434,6 +9469,10 @@ public final class HostCoreRuntime {
     public McntDefs.EffectDef[] effectDefs() { return effectDefs.clone(); }
     public McntDefs.SoundDef[] soundDefs() { return soundDefs.clone(); }
     public McntDefs.CreativeTabDef[] creativeTabDefs() { return creativeTabDefs.clone(); }
+    /** Returns a copy of decoded {@code MCNT} {@code TBL_KEYBIND} definitions. */
+    public McntDefs.KeybindDef[] keybindDefs() { return keybindDefs.clone(); }
+    /** Returns optional {@code MITM} metadata for {@code defId}, or {@code null} when absent. */
+    public McntDefs.ItemMeta itemMeta(int defId) { return itemMetaByDefId.get(Integer.valueOf(defId)); }
     public PortMirrorContainer.Store portStore() { return portStore; }
     public InputDpiNormalizer inputNormalizer() { return inputNormalizer; }
     public RenderFrameSync renderFrameSync() { return renderFrameSync; }

@@ -299,6 +299,14 @@ pub struct EventContext {
 /// a mod entity; `event_target_entity(ev)` returns the target `ai.EntityId` and `block_state_id` holds
 /// the entity's zero-based `MCNT` `def_id`.
 pub const EV_FLAG_ENTITY_INTERACT: u32 = 1u32 << 5u32
+/// `EventContext.flags` bit 6 on `HOOK_BLOCK_BREAK`: the breaking player's tool satisfies `Player.hasCorrectToolForDrops(state)`.
+pub const EV_FLAG_CAN_HARVEST: u32 = 1u32 << 6u32
+
+/// Returns `true` when `EV_FLAG_CAN_HARVEST` is set on a `HOOK_BLOCK_BREAK` `EventContext`.
+@budget(max_heap_allocs: 0)
+pub fn event_can_harvest(ev: EventContext) -> bool {
+    (ev.flags & EV_FLAG_CAN_HARVEST) != 0u32
+}
 
 /// Returns the target `ai.EntityId` when `ev` is an entity-interact `HOOK_ITEM_ACTION`
 /// (`(ev.flags & EV_FLAG_ENTITY_INTERACT) != 0`), or `ai.ENTITY_NULL` otherwise.
@@ -2201,8 +2209,34 @@ pub const ITEM_FLAG_STORED_ENCHANTS: u32 = 8u32
 /// `ItemDetails.flags` bit 4: stack shows the enchantment glow (`ItemStack.hasFoil`). Follows
 /// `DataComponents.ENCHANTMENT_GLINT_OVERRIDE` when present, so it can be set without enchantments and clear with them.
 pub const ITEM_FLAG_GLINT: u32 = 16u32
-/// Bitmask of all defined `ITEM_FLAG_*` bits.
-pub const ITEM_FLAG_MASK: u32 = 31u32
+/// Bit shift of the 3-bit `DataComponents.EQUIPPABLE` slot code (`ITEM_EQUIP_*`) inside `ItemDetails.flags` (bits `5..7`).
+pub const ITEM_FLAG_EQUIP_SLOT_SHIFT: u32 = 5u32
+/// Bitmask of the 3-bit `DataComponents.EQUIPPABLE` slot code inside `ItemDetails.flags` (bits `5..7`).
+pub const ITEM_FLAG_EQUIP_SLOT_MASK: u32 = 7u32 << 5u32
+/// `ItemDetails` equippable slot code: no `DataComponents.EQUIPPABLE` component.
+pub const ITEM_EQUIP_NONE: u8 = 0u8
+/// `ItemDetails` equippable slot code: `HEAD` (matches `content.ARMOR_HEAD`).
+pub const ITEM_EQUIP_HEAD: u8 = 1u8
+/// `ItemDetails` equippable slot code: `CHEST` (matches `content.ARMOR_CHEST`).
+pub const ITEM_EQUIP_CHEST: u8 = 2u8
+/// `ItemDetails` equippable slot code: `LEGS` (matches `content.ARMOR_LEGS`).
+pub const ITEM_EQUIP_LEGS: u8 = 3u8
+/// `ItemDetails` equippable slot code: `FEET` (matches `content.ARMOR_FEET`).
+pub const ITEM_EQUIP_FEET: u8 = 4u8
+/// `ItemDetails` equippable slot code: `BODY` (animal armor).
+pub const ITEM_EQUIP_BODY: u8 = 5u8
+/// `ItemDetails` equippable slot code: `SADDLE`.
+pub const ITEM_EQUIP_SADDLE: u8 = 6u8
+/// `ItemDetails` equippable slot code: `MAINHAND` or `OFFHAND`.
+pub const ITEM_EQUIP_HAND: u8 = 7u8
+/// Bitmask of all defined `ITEM_FLAG_*` bits (including `ITEM_FLAG_EQUIP_SLOT_MASK`).
+pub const ITEM_FLAG_MASK: u32 = 255u32
+
+/// Extracts the 3-bit `ITEM_EQUIP_*` slot code from `ItemDetails.flags`.
+@budget(max_heap_allocs: 0)
+pub fn item_equippable_slot(flags: u32) -> u8 {
+    ((flags & ITEM_FLAG_EQUIP_SLOT_MASK) >> ITEM_FLAG_EQUIP_SLOT_SHIFT).to_u8()
+}
 
 /// Text `kind` for `player_item_text` and `menu_item_text`: effective display/hover name (`index` must be `0`).
 pub const ITEM_TEXT_DISPLAY_NAME: u8 = 0u8

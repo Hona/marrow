@@ -2,6 +2,7 @@ package com.marrow.mc264;
 
 import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.ItemDef88;
+import com.marrow.hostcore.McntDefs;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -9,7 +10,12 @@ import net.minecraft.core.HolderLookup;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.references.BlockItemIds;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.item.enchantment.Repairable;
+import net.minecraft.world.item.equipment.EquipmentAssets;
+import net.minecraft.world.item.equipment.Equippable;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -58,11 +64,26 @@ public final class Mc264ItemProps {
 
     /** Builds a fresh {@link Item.Properties} populated from {@code it}. */
     public static Item.Properties buildItemProperties(ItemDef88 it, HostDiagRing diag) {
-        return applyItemProperties(new Item.Properties(), it, diag);
+        return applyItemProperties(new Item.Properties(), it, null, diag);
+    }
+
+    /** Builds a fresh {@link Item.Properties} populated from {@code it} and optional {@code MITM} {@code meta}. */
+    public static Item.Properties buildItemProperties(ItemDef88 it, McntDefs.ItemMeta meta, HostDiagRing diag) {
+        return applyItemProperties(new Item.Properties(), it, meta, diag);
     }
 
     /** Applies all {@link ItemDef88} fields onto {@code props} and returns it. */
     static Item.Properties applyItemProperties(Item.Properties props, ItemDef88 it, HostDiagRing diag) {
+        return applyItemProperties(props, it, null, diag);
+    }
+
+    /** Applies all {@link ItemDef88} and optional {@link McntDefs.ItemMeta} fields onto {@code props}. */
+    static Item.Properties applyItemProperties(
+        Item.Properties props,
+        ItemDef88 it,
+        McntDefs.ItemMeta meta,
+        HostDiagRing diag
+    ) {
         Objects.requireNonNull(props, "props");
         Objects.requireNonNull(it, "it");
 
@@ -111,7 +132,7 @@ public final class Mc264ItemProps {
         ItemAttributeModifiers.Builder attrs = null;
         EquipmentSlot armorSlot = resolveArmorSlot(it.armorSlot);
         if (armorSlot != null) {
-            props.equippable(armorSlot);
+            applyEquippable(props, it.id, armorSlot, meta, diag);
             EquipmentSlotGroup group = EquipmentSlotGroup.bySlot(armorSlot);
             Identifier modId = Identifier.fromNamespaceAndPath("marrow", "armor." + armorSlot.getName());
             if (Float.isFinite(it.armorDefense) && it.armorDefense > 0.0f) {
@@ -206,7 +227,84 @@ public final class Mc264ItemProps {
             }
         }
 
+        if (meta != null && !meta.repairIngredient().isEmpty()) {
+            applyRepairable(props, it.id, meta.repairIngredient(), diag);
+        }
+
         return props;
+    }
+
+    private static void applyEquippable(
+        Item.Properties props,
+        String itemId,
+        EquipmentSlot slot,
+        McntDefs.ItemMeta meta,
+        HostDiagRing diag
+    ) {
+        if (meta == null || (meta.equipAsset().isEmpty() && meta.equipSound().isEmpty())) {
+            props.equippable(slot);
+            return;
+        }
+        final Identifier assetId = meta.equipAsset().isEmpty() ? null : Identifier.tryParse(meta.equipAsset());
+        if (!meta.equipAsset().isEmpty() && assetId == null && diag != null) {
+            diag.warn("MCNT_ITEM_EQUIP_ASSET", "Item " + itemId + " has invalid equip asset ID: " + meta.equipAsset());
+        }
+        final Identifier soundId = meta.equipSound().isEmpty() ? null : Identifier.tryParse(meta.equipSound());
+        if (!meta.equipSound().isEmpty() && soundId == null && diag != null) {
+            diag.warn("MCNT_ITEM_EQUIP_SOUND", "Item " + itemId + " has invalid equip sound ID: " + meta.equipSound());
+        }
+        if (soundId != null) {
+            // Delayed so custom TBL_SOUND events registered after TBL_ITEM resolve cleanly.
+            props.delayedComponent(DataComponents.EQUIPPABLE, registries -> {
+                Equippable.Builder eb = Equippable.builder(slot);
+                if (assetId != null) {
+                    eb.setAsset(ResourceKey.create(EquipmentAssets.ROOT_ID, assetId));
+                }
+                registries.lookup(Registries.SOUND_EVENT)
+                    .flatMap(reg -> reg.get(ResourceKey.create(Registries.SOUND_EVENT, soundId)))
+                    .ifPresent(eb::setEquipSound);
+                return eb.build();
+            });
+        } else if (assetId != null) {
+            props.component(
+                DataComponents.EQUIPPABLE,
+                Equippable.builder(slot).setAsset(ResourceKey.create(EquipmentAssets.ROOT_ID, assetId)).build()
+            );
+        } else {
+            props.equippable(slot);
+        }
+    }
+
+    private static void applyRepairable(
+        Item.Properties props,
+        String itemId,
+        String ingredient,
+        HostDiagRing diag
+    ) {
+        if (ingredient.startsWith("#")) {
+            Identifier tagId = Identifier.tryParse(ingredient.substring(1));
+            if (tagId == null) {
+                if (diag != null) {
+                    diag.warn("MCNT_ITEM_REPAIRABLE", "Item " + itemId + " has invalid repair tag: " + ingredient);
+                }
+                return;
+            }
+            props.repairable(TagKey.create(Registries.ITEM, tagId));
+            return;
+        }
+        Identifier targetId = Identifier.tryParse(ingredient);
+        if (targetId == null) {
+            if (diag != null) {
+                diag.warn("MCNT_ITEM_REPAIRABLE", "Item " + itemId + " has invalid repair item: " + ingredient);
+            }
+            return;
+        }
+        props.delayedComponent(DataComponents.REPAIRABLE, registries ->
+            registries.lookup(Registries.ITEM)
+                .flatMap(reg -> reg.get(ResourceKey.create(Registries.ITEM, targetId)))
+                .map(holder -> new Repairable(HolderSet.direct(holder)))
+                .orElseGet(() -> new Repairable(HolderSet.empty()))
+        );
     }
 
     /** Maps an {@link ItemDef88} {@code ARMOR_*} constant to {@link EquipmentSlot}, or {@code null}. */

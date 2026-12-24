@@ -87,6 +87,8 @@ pub const BLK_EMITS_REDSTONE: u32 = 1u32 << 6u32
 pub const BLK_FACE_CLICKED: u32 = 1u32 << 7u32
 /// `BlockDef.flags`: block has no physical entity collision (`Properties.noCollision()`).
 pub const BLK_NO_COLLISION: u32 = 1u32 << 8u32
+/// Block flag: 2-block-tall block; rejects placement at build ceiling or when the block above cannot be replaced.
+pub const BLK_DOUBLE_TALL: u32 = 1u32 << 9u32
 
 /// `BlockDef.state_bits`: block carries a horizontal `facing` state property (`NORTH..EAST`).
 pub const STATE_FACING: u16 = 1u16 << 0u16
@@ -106,6 +108,8 @@ pub const STATE_WATERLOGGED: u16 = 1u16 << 6u16
 pub const STATE_ACTIVE: u16 = 1u16 << 7u16
 /// `BlockDef.state_bits`: block carries a 6-way `facing` state property (`DOWN..EAST`).
 pub const STATE_FACING_6: u16 = 1u16 << 8u16
+/// Built-in block-state bit: vanilla `half=lower|upper` (`DoubleBlockHalf`, default `lower`, implies 2-block-tall placement veto).
+pub const STATE_DOUBLE_HALF: u16 = 1u16 << 9u16
 
 /// `MBLB` block-base kind: default standalone `MarrowBlock` (never stored in `MBLB`).
 pub const BLOCK_BASE_NONE: u8 = 0u8
@@ -428,8 +432,29 @@ pub struct BlockDef {
     pub model_id: u32
     /// Associated loot table identifier.
     pub loot_table_id: u32
-    /// Map color in `0xAARRGGBB` or `0xRRGGBBAA` pack convention.
+    /// Map color in `0xAARRGGBB` (canonical) or opaque `0xRRGGBBFF` pack convention (`0` leaves default `MapColor.NONE`).
     pub map_color: u32
+}
+
+/// Sparse optional `MITM` v1 metadata record attached to a sorted `TBL_ITEM` entry.
+@derive(Copy, Eq)
+pub struct ItemMetaEntry {
+    /// Zero-based index into the sorted `TBL_ITEM` table.
+    pub item_idx: u32
+    /// Reserved flags (must be `0`).
+    pub flags: u32
+    /// String-pool byte offset of the anvil repair ingredient (`"#ns:tag"` or `"ns:item"`).
+    pub repair_off: u32
+    /// String-pool byte length of the anvil repair ingredient (`0` when unset).
+    pub repair_len: u32
+    /// String-pool byte offset of the `Equippable` asset ID (`"ns:path"`).
+    pub equip_asset_off: u32
+    /// String-pool byte length of the `Equippable` asset ID (`0` when unset).
+    pub equip_asset_len: u32
+    /// String-pool byte offset of the `Equippable` equip sound ID (`"ns:path"`).
+    pub equip_sound_off: u32
+    /// String-pool byte length of the `Equippable` equip sound ID (`0` when unset).
+    pub equip_sound_len: u32
 }
 
 /// Optional vanilla Minecraft block behaviour class backing a `BlockDef`.

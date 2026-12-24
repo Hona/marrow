@@ -33,6 +33,7 @@ public final class McntDefs {
     public static final int BLK_EMITS_REDSTONE = 1 << 6;
     public static final int BLK_FACE_CLICKED = 1 << 7;
     public static final int BLK_NO_COLLISION = 1 << 8;
+    public static final int BLK_DOUBLE_TALL = 1 << 9;
     /** {@code BlockDef.stateBits} flags matching {@code packages/game/content/defs.blood}. */
     public static final int STATE_FACING = 1 << 0;
     public static final int STATE_LIT = 1 << 1;
@@ -43,8 +44,54 @@ public final class McntDefs {
     public static final int STATE_WATERLOGGED = 1 << 6;
     public static final int STATE_ACTIVE = 1 << 7;
     public static final int STATE_FACING_6 = 1 << 8;
+    public static final int STATE_DOUBLE_HALF = 1 << 9;
     /** Table directory index for {@code FluidDef} records (2); its {@code +12} slot points to {@code MBLB}. */
     public static final int TBL_FLUID = 2;
+    /** Table directory index for {@code ChemicalDef} records (3); its {@code +12} slot points to {@code MITM}. */
+    public static final int TBL_CHEMICAL = 3;
+    /** Table directory index for {@code KeybindDef} records (13). */
+    public static final int TBL_KEYBIND = 13;
+    /** Fixed serialized byte stride of one {@code KeybindDef} record (32 bytes). */
+    public static final int STRIDE_KEYBIND = 32;
+    /** Table directory index for {@code StatePropSpec} records (15); its {@code +12} slot points to {@code MBSP}. */
+    public static final int TBL_STATE_PROP = 15;
+    /** Fixed serialized byte stride of one {@code StatePropSpec} record (32 bytes). */
+    public static final int STRIDE_STATE_PROP = 32;
+    /** {@code MCNT} header flag indicating an optional trailing {@code MBSP} block-state-property linkage table. */
+    public static final int MCNT_FLAG_BLOCK_STATE_PROPS = 1 << 3;
+    /** Little-endian {@code "MBSP"} magic word ({@code 0x5053424D}). */
+    public static final int MBSP_MAGIC = 0x5053424D;
+    /** Fixed {@code MBSP} header size in bytes ({@code 16}). */
+    public static final int MBSP_HEADER_BYTES = 16;
+    /** Fixed {@code MBSP} block-linkage entry stride in bytes ({@code 8}). */
+    public static final int STRIDE_MBSP_ENTRY = 8;
+    /** Byte offset of the {@code MBSP} extension offset field inside {@code MCNT} ({@code 0x13C}). */
+    public static final int MCNT_MBSP_DIR_EXT_OFF =
+        ItemDef88.MCNT_HEADER_BYTES + TBL_STATE_PROP * ItemDef88.MCNT_DIR_ENTRY_BYTES + 12;
+    /** {@code MCNT} header flag indicating an optional trailing {@code MITM} item metadata table. */
+    public static final int MCNT_FLAG_ITEM_META = 1 << 6;
+    /** Little-endian {@code "MITM"} magic word ({@code 0x4D54494D}). */
+    public static final int MITM_MAGIC = 0x4D54494D;
+    /** {@code MITM} format version ({@code 1}). */
+    public static final int MITM_VERSION = 1;
+    /** Fixed {@code MITM} header size in bytes ({@code 16}). */
+    public static final int MITM_HEADER_BYTES = 16;
+    /** Fixed {@code MITM} record stride in bytes ({@code 32}). */
+    public static final int STRIDE_ITEM_META = 32;
+    /** Byte offset of the {@code MITM} extension offset field inside {@code MCNT} ({@code 0x7C}). */
+    public static final int MCNT_MITM_DIR_EXT_OFF =
+        ItemDef88.MCNT_HEADER_BYTES + TBL_CHEMICAL * ItemDef88.MCNT_DIR_ENTRY_BYTES + 12;
+    /** {@code StatePropSpec.kind} values matching {@code packages/game/content/defs.blood}. */
+    public static final int PROP_BOOL = 0;
+    public static final int PROP_INT = 1;
+    public static final int PROP_ENUM = 2;
+    public static final int PROP_DIR = 3;
+    public static final int PROP_AXIS = 4;
+    /** {@code KeybindDef.context} values matching {@code packages/game/content/defs.blood}. */
+    public static final int KEYCTX_INGAME = 0;
+    public static final int KEYCTX_GUI = 1;
+    public static final int KEYCTX_UNIVERSAL = 2;
+    public static final int KEYCTX_ANY = 3;
     /** {@code MCNT} header flag indicating an optional trailing {@code MBLB} vanilla block-base table. */
     public static final int MCNT_FLAG_BLOCK_BASES = 1 << 4;
     /** Little-endian {@code "MBLB"} magic word ({@code 0x424C424D}). */
@@ -100,7 +147,173 @@ public final class McntDefs {
         }
     }
 
-    /** Decoded 48-byte {@code MCNT} {@code TBL_BLOCK} record plus optional {@code MBLB} {@link BlockBase}. */
+    /** Returns {@code true} when {@code s} matches Minecraft's {@code [a-z0-9_]+} block-state property/value grammar. */
+    public static boolean isValidPropertyToken(String s) {
+        if (s == null || s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Extracts 24-bit {@code 0xRRGGBB} from a {@code BlockDef.mapColor} word, accepting canonical
+     * {@code 0xAARRGGBB} (and {@code 0x00RRGGBB}) as well as opaque {@code 0xRRGGBBFF}. Returns
+     * {@code -1} when {@code raw == 0} (unspecified, leave default {@code MapColor.NONE}).
+     */
+    public static int extractMapColorRgb(int raw) {
+        if (raw == 0) {
+            return -1;
+        }
+        int hi = raw >>> 24;
+        int lo = raw & 0xFF;
+        if (hi != 0 && hi != 0xFF && lo == 0xFF) {
+            return (raw >>> 8) & 0x00FF_FFFF;
+        }
+        return raw & 0x00FF_FFFF;
+    }
+
+    /**
+     * Normalizes a {@code TBL_KEYBIND} category string into a {@code "ns:path"} identifier string
+     * for {@code KeyMapping.Category.register} (whose label is {@code key.category.<ns>.<path>}).
+     */
+    public static String normalizeKeybindCategoryId(String keybindId, String category) {
+        String ns = "marrow";
+        if (keybindId != null) {
+            int col = keybindId.indexOf(':');
+            if (col > 0) {
+                ns = keybindId.substring(0, col).toLowerCase(Locale.ROOT);
+            }
+        }
+        if (category != null && !category.isEmpty()) {
+            String c = category.trim().toLowerCase(Locale.ROOT);
+            if (c.indexOf(':') > 0) {
+                return c;
+            }
+            if (c.startsWith("key.category.")) {
+                String rest = c.substring("key.category.".length());
+                int dot = rest.indexOf('.');
+                if (dot > 0 && dot + 1 < rest.length()) {
+                    return rest.substring(0, dot) + ":" + rest.substring(dot + 1);
+                }
+                if (!rest.isEmpty()) {
+                    return rest + ":keys";
+                }
+            }
+            if (c.startsWith("key.categories.")) {
+                String rest = c.substring("key.categories.".length());
+                return switch (rest) {
+                    case "movement", "misc", "multiplayer", "gameplay", "inventory",
+                         "creative", "spectator", "debug" -> "minecraft:" + rest;
+                    default -> {
+                        int dot = rest.indexOf('.');
+                        if (dot > 0 && dot + 1 < rest.length()) {
+                            yield rest.substring(0, dot) + ":" + rest.substring(dot + 1);
+                        }
+                        yield rest.isEmpty() ? (ns + ":keys") : (rest + ":main");
+                    }
+                };
+            }
+        }
+        return ns + ":keys";
+    }
+
+    /** Decoded 32-byte {@code MCNT} {@code TBL_STATE_PROP} (table 15) specification. */
+    public record StatePropDef(
+        int propIdx,
+        String id,
+        String propName,
+        long idHash,
+        int kind,
+        int bitWidth,
+        int valueCount,
+        int minVal,
+        int defaultVal,
+        List<String> enumValues
+    ) {
+        public StatePropDef {
+            id = id == null ? "" : id;
+            propName = propName == null ? "" : propName;
+            enumValues = enumValues == null ? List.of() : List.copyOf(enumValues);
+        }
+
+        /** Returns {@code true} when this property represents vanilla {@code half=lower|upper}. */
+        public boolean isDoubleBlockHalf() {
+            return kind == PROP_ENUM
+                && "half".equals(propName)
+                && enumValues.size() == 2
+                && enumValues.contains("lower")
+                && enumValues.contains("upper");
+        }
+
+        /** Returns the set of legal serialized blockstate value strings for {@code VirtualPackV2}. */
+        public Set<String> allowedValueStrings() {
+            return switch (kind) {
+                case PROP_BOOL -> Set.of("false", "true");
+                case PROP_INT -> {
+                    if (valueCount <= 0 || valueCount > 256 || minVal < 0) {
+                        yield Set.of();
+                    }
+                    LinkedHashSet<String> s = new LinkedHashSet<>(valueCount * 2);
+                    for (int i = 0; i < valueCount; i++) {
+                        s.add(Integer.toString(minVal + i));
+                    }
+                    yield Collections.unmodifiableSet(s);
+                }
+                case PROP_ENUM -> {
+                    if (enumValues.isEmpty()) {
+                        yield Set.of();
+                    }
+                    LinkedHashSet<String> s = new LinkedHashSet<>(enumValues);
+                    yield Collections.unmodifiableSet(s);
+                }
+                case PROP_DIR -> Set.of("down", "up", "north", "south", "west", "east");
+                case PROP_AXIS -> Set.of("x", "y", "z");
+                default -> Set.of();
+            };
+        }
+    }
+
+    /** Optional {@code MITM} v1 metadata attached to an {@link ItemDef88} (repairable + equippable). */
+    public record ItemMeta(String repairIngredient, String equipAsset, String equipSound) {
+        /** Empty metadata sentinel. */
+        public static final ItemMeta NONE = new ItemMeta("", "", "");
+
+        public ItemMeta {
+            repairIngredient = repairIngredient == null ? "" : repairIngredient;
+            equipAsset = equipAsset == null ? "" : equipAsset;
+            equipSound = equipSound == null ? "" : equipSound;
+        }
+
+        /** Returns {@code true} when no field is set. */
+        public boolean isEmpty() {
+            return repairIngredient.isEmpty() && equipAsset.isEmpty() && equipSound.isEmpty();
+        }
+    }
+
+    /** Decoded 32-byte {@code MCNT} {@code TBL_KEYBIND} (table 13) record. */
+    public record KeybindDef(
+        int defId,
+        String id,
+        long idHash,
+        String category,
+        int defaultKey,
+        int modMask,
+        int context
+    ) {
+        public KeybindDef {
+            id = id == null ? "" : id;
+            category = category == null ? "" : category;
+        }
+    }
+
+    /** Decoded 48-byte {@code MCNT} {@code TBL_BLOCK} record plus optional {@code MBLB} and {@code MBSP}. */
     public record BlockDef(
         int defId,
         String id,
@@ -116,10 +329,12 @@ public final class McntDefs {
         int modelId,
         int lootTableId,
         int mapColor,
-        BlockBase base
+        BlockBase base,
+        List<StatePropDef> stateProps
     ) {
         public BlockDef {
             base = base == null ? BlockBase.NONE : base;
+            stateProps = stateProps == null ? List.of() : List.copyOf(stateProps);
         }
 
         public BlockDef(
@@ -139,7 +354,30 @@ public final class McntDefs {
             int mapColor
         ) {
             this(defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
-                renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor, BlockBase.NONE);
+                renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor,
+                BlockBase.NONE, List.of());
+        }
+
+        public BlockDef(
+            int defId,
+            String id,
+            long idHash,
+            float hardness,
+            float blastRes,
+            int lightLevel,
+            int minToolTier,
+            int renderLayer,
+            int toolKindMask,
+            int stateBits,
+            int flags,
+            int modelId,
+            int lootTableId,
+            int mapColor,
+            BlockBase base
+        ) {
+            this(defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
+                renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor,
+                base, List.of());
         }
 
         /** Returns {@code true} when the block is axe-effective and not pickaxe-effective (wood-like). */
@@ -150,7 +388,16 @@ public final class McntDefs {
         BlockDef withBase(BlockBase newBase) {
             return new BlockDef(
                 defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
-                renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor, newBase
+                renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor,
+                newBase, stateProps
+            );
+        }
+
+        BlockDef withStateProps(List<StatePropDef> newProps) {
+            return new BlockDef(
+                defId, id, idHash, hardness, blastRes, lightLevel, minToolTier,
+                renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor,
+                base, newProps
             );
         }
     }
@@ -241,8 +488,231 @@ public final class McntDefs {
                 renderLayer, toolKindMask, stateBits, flags, modelId, lootTableId, mapColor
             );
         }
+        if ((hdrFlags & MCNT_FLAG_BLOCK_STATE_PROPS) != 0) {
+            applyBlockStateProps(mcnt, total, poolOff, poolLen, out);
+        }
         if ((hdrFlags & MCNT_FLAG_BLOCK_BASES) != 0) {
             applyBlockBases(mcnt, total, poolOff, poolLen, out, decoder);
+        }
+        return out;
+    }
+
+    private static long computeMcntTablesEnd(byte[] mcnt, long total, long poolOff, long poolLen) {
+        long maxEnd = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        if (poolLen > 0L && poolOff + poolLen > maxEnd) {
+            maxEnd = poolOff + poolLen;
+        }
+        for (int t = 0; t < ItemDef88.MCNT_TABLE_COUNT; t++) {
+            int db = ItemDef88.MCNT_HEADER_BYTES + t * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+            long tOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, db));
+            long tCnt = Integer.toUnsignedLong(Xxh64.le32(mcnt, db + 4));
+            long tStr = Integer.toUnsignedLong(Xxh64.le32(mcnt, db + 8));
+            if (tCnt > 0L && tStr > 0L && tOff <= total && tCnt <= (total - tOff) / tStr) {
+                long end = tOff + tCnt * tStr;
+                if (end > maxEnd) {
+                    maxEnd = end;
+                }
+            }
+        }
+        return maxEnd;
+    }
+
+    /** Parses {@code TBL_STATE_PROP} (table 15, stride 32) from an {@code MCNT} v1 image. */
+    public static StatePropDef[] parseStateProps(byte[] mcntRaw) {
+        TableSlice slice = resolveTable(mcntRaw, TBL_STATE_PROP, STRIDE_STATE_PROP, "TBL_STATE_PROP", 0);
+        StatePropDef[] out = new StatePropDef[slice.count];
+        for (int i = 0; i < slice.count; i++) {
+            int at = slice.offset + i * STRIDE_STATE_PROP;
+            String id = readUtf8Checked(mcntRaw, slice.poolOffset, slice.poolLength,
+                le32(mcntRaw, at + 8), le32(mcntRaw, at + 12));
+            int col = id.indexOf(':');
+            String propName = (col >= 0 && col + 1 < id.length()) ? id.substring(col + 1) : id;
+            int valLen = le32(mcntRaw, at + 20);
+            String valuesRaw = valLen == 0 ? "" : readUtf8Checked(
+                mcntRaw, slice.poolOffset, slice.poolLength, le32(mcntRaw, at + 16), valLen);
+            int kind = mcntRaw[at + 24] & 0xFF;
+            int bitWidth = mcntRaw[at + 25] & 0xFF;
+            int valueCount = le16u(mcntRaw, at + 26);
+            int minVal = (short) le16u(mcntRaw, at + 28);
+            int defaultVal = le16u(mcntRaw, at + 30);
+            List<String> enumValues = List.of();
+            if (kind == PROP_ENUM && !valuesRaw.isEmpty()) {
+                String[] parts = valuesRaw.split(",", -1);
+                ArrayList<String> vals = new ArrayList<>(parts.length);
+                for (String p : parts) {
+                    String trimmed = p.trim();
+                    if (!trimmed.isEmpty() && !vals.contains(trimmed)) {
+                        vals.add(trimmed);
+                    }
+                }
+                enumValues = List.copyOf(vals);
+            }
+            out[i] = new StatePropDef(
+                i, id, propName, le64(mcntRaw, at), kind, bitWidth, valueCount, minVal, defaultVal, enumValues);
+        }
+        return out;
+    }
+
+    private static void applyBlockStateProps(
+        byte[] mcnt,
+        long total,
+        long poolOff,
+        long poolLen,
+        BlockDef[] blocks
+    ) {
+        long maxEnd = computeMcntTablesEnd(mcnt, total, poolOff, poolLen);
+        long extOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, MCNT_MBSP_DIR_EXT_OFF));
+        if (extOff < maxEnd || (extOff & 7L) != 0L || extOff > total || MBSP_HEADER_BYTES > total - extOff) {
+            throw new IllegalArgumentException("MBSP table offset out of bounds or unaligned: " + extOff);
+        }
+        int eo = (int) extOff;
+        if (Xxh64.le32(mcnt, eo) != MBSP_MAGIC) {
+            throw new IllegalArgumentException("bad MBSP magic");
+        }
+        long entryCount = Integer.toUnsignedLong(Xxh64.le32(mcnt, eo + 4));
+        int stride = Xxh64.le32(mcnt, eo + 8);
+        long indexCount = Integer.toUnsignedLong(Xxh64.le32(mcnt, eo + 12));
+        if (stride != STRIDE_MBSP_ENTRY) {
+            throw new IllegalArgumentException("bad MBSP stride: " + stride);
+        }
+        long rem = total - extOff - MBSP_HEADER_BYTES;
+        if (entryCount > blocks.length || entryCount > rem / STRIDE_MBSP_ENTRY) {
+            throw new IllegalArgumentException("MBSP entry count out of bounds: " + entryCount);
+        }
+        long afterEntries = rem - entryCount * STRIDE_MBSP_ENTRY;
+        if (indexCount > afterEntries / 4L) {
+            throw new IllegalArgumentException("MBSP index pool out of bounds: " + indexCount);
+        }
+        if (entryCount == 0L) {
+            return;
+        }
+        StatePropDef[] props = parseStateProps(mcnt);
+        int entriesOff = eo + MBSP_HEADER_BYTES;
+        int idxPoolOff = entriesOff + (int) entryCount * STRIDE_MBSP_ENTRY;
+        int prevBlk = -1;
+        for (int i = 0; i < (int) entryCount; i++) {
+            int rec = entriesOff + i * STRIDE_MBSP_ENTRY;
+            long blkIdxL = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec));
+            if (blkIdxL >= blocks.length || (int) blkIdxL <= prevBlk) {
+                throw new IllegalArgumentException("MBSP block_idx out of bounds or unsorted: " + blkIdxL);
+            }
+            int blkIdx = (int) blkIdxL;
+            int propStart = le16u(mcnt, rec + 4);
+            int propCount = mcnt[rec + 6] & 0xFF;
+            int reserved = mcnt[rec + 7] & 0xFF;
+            if (reserved != 0 || (long) propStart + propCount > indexCount) {
+                throw new IllegalArgumentException("MBSP entry span out of bounds or reserved != 0");
+            }
+            if (propCount > 0) {
+                ArrayList<StatePropDef> linked = new ArrayList<>(propCount);
+                for (int k = 0; k < propCount; k++) {
+                    long pidx = Integer.toUnsignedLong(Xxh64.le32(mcnt, idxPoolOff + (propStart + k) * 4));
+                    if (pidx >= props.length) {
+                        throw new IllegalArgumentException("MBSP prop_idx out of bounds: " + pidx);
+                    }
+                    linked.add(props[(int) pidx]);
+                }
+                blocks[blkIdx] = blocks[blkIdx].withStateProps(linked);
+            }
+            prevBlk = blkIdx;
+        }
+    }
+
+    /**
+     * Parses the optional trailing {@code MITM} v1 item metadata table from an {@code MCNT} v1
+     * image, keyed by rebased item {@code defId = baseDefIndex + item_idx}.
+     */
+    public static Map<Integer, ItemMeta> parseItemMeta(byte[] mcnt, int itemCount, int baseDefIndex) {
+        if (mcnt == null || mcnt.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || itemCount <= 0) {
+            return Map.of();
+        }
+        if (Xxh64.le32(mcnt, 0) != ItemDef88.MCNT_MAGIC) {
+            throw new IllegalArgumentException("bad MCNT magic");
+        }
+        int hdrFlags = Xxh64.le32(mcnt, 8);
+        if ((hdrFlags & MCNT_FLAG_ITEM_META) == 0) {
+            return Map.of();
+        }
+        long total = Xxh64.le64(mcnt, 16);
+        if (total < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || total > mcnt.length) {
+            throw new IllegalArgumentException("bad MCNT total length: " + total);
+        }
+        long poolOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, 24));
+        long poolLen = Integer.toUnsignedLong(Xxh64.le32(mcnt, 28));
+        if (poolLen > 0L && (poolOff < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || poolOff > total || poolLen > total - poolOff)) {
+            throw new IllegalArgumentException("MCNT string pool out of bounds");
+        }
+        long maxEnd = computeMcntTablesEnd(mcnt, total, poolOff, poolLen);
+        long extOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, MCNT_MITM_DIR_EXT_OFF));
+        if (extOff < maxEnd || (extOff & 7L) != 0L || extOff > total || MITM_HEADER_BYTES > total - extOff) {
+            throw new IllegalArgumentException("MITM table offset out of bounds or unaligned: " + extOff);
+        }
+        int eo = (int) extOff;
+        if (Xxh64.le32(mcnt, eo) != MITM_MAGIC) {
+            throw new IllegalArgumentException("bad MITM magic");
+        }
+        long entryCount = Integer.toUnsignedLong(Xxh64.le32(mcnt, eo + 4));
+        int stride = Xxh64.le32(mcnt, eo + 8);
+        int version = Xxh64.le32(mcnt, eo + 12);
+        if (stride != STRIDE_ITEM_META || version != MITM_VERSION) {
+            throw new IllegalArgumentException("bad MITM stride/version: " + stride + "/" + version);
+        }
+        long rem = total - extOff - MITM_HEADER_BYTES;
+        if (entryCount > itemCount || entryCount > rem / STRIDE_ITEM_META) {
+            throw new IllegalArgumentException("MITM entry count out of bounds: " + entryCount);
+        }
+        LinkedHashMap<Integer, ItemMeta> out = new LinkedHashMap<>((int) entryCount * 2 + 1);
+        int entriesOff = eo + MITM_HEADER_BYTES;
+        int po = (int) poolOff;
+        int pl = (int) poolLen;
+        int prev = -1;
+        for (int i = 0; i < (int) entryCount; i++) {
+            int rec = entriesOff + i * STRIDE_ITEM_META;
+            long idxL = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec));
+            if (idxL >= itemCount || (int) idxL <= prev) {
+                throw new IllegalArgumentException("MITM item_idx out of bounds or unsorted: " + idxL);
+            }
+            if (Xxh64.le32(mcnt, rec + 4) != 0) {
+                throw new IllegalArgumentException("MITM reserved flags non-zero");
+            }
+            String rep = readOptUtf8(mcnt, po, pl, le32(mcnt, rec + 8), le32(mcnt, rec + 12));
+            String ast = readOptUtf8(mcnt, po, pl, le32(mcnt, rec + 16), le32(mcnt, rec + 20));
+            String snd = readOptUtf8(mcnt, po, pl, le32(mcnt, rec + 24), le32(mcnt, rec + 28));
+            out.put(Integer.valueOf(baseDefIndex + (int) idxL), new ItemMeta(rep, ast, snd));
+            prev = (int) idxL;
+        }
+        return out;
+    }
+
+    private static String readOptUtf8(byte[] raw, int poolOff, int poolLen, int off, int len) {
+        if (len == 0) {
+            if (off != 0) {
+                throw new IllegalArgumentException("MITM empty string span has non-zero offset: " + off);
+            }
+            return "";
+        }
+        return readUtf8Checked(raw, poolOff, poolLen, off, len);
+    }
+
+    /** Parses {@code TBL_KEYBIND} (table 13, stride 32) from an {@code MCNT} v1 image. */
+    public static KeybindDef[] parseKeybinds(byte[] mcntRaw, int baseDefIndex) {
+        TableSlice slice = resolveTable(mcntRaw, TBL_KEYBIND, STRIDE_KEYBIND, "TBL_KEYBIND", baseDefIndex);
+        KeybindDef[] out = new KeybindDef[slice.count];
+        for (int i = 0; i < slice.count; i++) {
+            int at = slice.offset + i * STRIDE_KEYBIND;
+            String id = readUtf8Checked(mcntRaw, slice.poolOffset, slice.poolLength,
+                le32(mcntRaw, at + 8), le32(mcntRaw, at + 12));
+            int catLen = le32(mcntRaw, at + 20);
+            String cat = catLen == 0 ? "" : readUtf8Checked(
+                mcntRaw, slice.poolOffset, slice.poolLength, le32(mcntRaw, at + 16), catLen);
+            out[i] = new KeybindDef(
+                baseDefIndex + i,
+                id,
+                le64(mcntRaw, at),
+                cat,
+                le16u(mcntRaw, at + 24),
+                le16u(mcntRaw, at + 26),
+                mcntRaw[at + 28] & 0xFF);
         }
         return out;
     }

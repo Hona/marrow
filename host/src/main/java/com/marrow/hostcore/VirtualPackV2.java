@@ -10659,6 +10659,18 @@ public final class VirtualPackV2 {
         if ((bits & McntDefs.STATE_ACTIVE) != 0) {
             out.put("active", PROP_BOOL);
         }
+        if ((bits & McntDefs.STATE_DOUBLE_HALF) != 0) {
+            out.put("half", PROP_HALF_UL);
+        }
+        for (McntDefs.StatePropDef sp : bd.stateProps()) {
+            if (sp == null || !McntDefs.isValidPropertyToken(sp.propName())) {
+                continue;
+            }
+            Set<String> vals = sp.allowedValueStrings();
+            if (!vals.isEmpty()) {
+                out.putIfAbsent(sp.propName(), vals);
+            }
+        }
         return out;
     }
 

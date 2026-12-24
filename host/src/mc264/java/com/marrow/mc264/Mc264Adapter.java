@@ -352,6 +352,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final ConcurrentHashMap<EntityType<?>, McntDefs.EntityDef> registeredEntityDefsByType = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<EntityType<?>, AttributeSupplier> entityAttributes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<CreativeModeTab, List<Item>> creativeTabItems = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Identifier, List<Item>> vanillaCreativeTabItems = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Integer> transientToMcId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<EntityType<?>, Long> entityTypeHashes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<MobEffect, Long> mobEffectHashes = new ConcurrentHashMap<>();
@@ -729,7 +730,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             @Override
             public int resolveStateMeta(Object obj) {
                 if (obj instanceof BlockState bs && bs.getBlock() instanceof MarrowBlock mb) {
-                    int sk = MarrowBlock.stateKeyFor(bs, mb.stateBits());
+                    int sk = mb.stateKeyFor(bs);
                     return sk == Msh2ShapeReader.STATE_DEFAULT ? 0 : sk;
                 }
                 return 0;
@@ -5033,10 +5034,131 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return block;
     }
 
+    private static final ConcurrentHashMap<Identifier, KeyMapping.Category> KEY_CATEGORIES = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, KeyMapping> REGISTERED_KEY_MAPPINGS = new ConcurrentHashMap<>();
+
+    private static KeyMapping.Category resolveKeyCategory(String keybindId, String rawCategory) {
+        String norm = McntDefs.normalizeKeybindCategoryId(keybindId, rawCategory);
+        Identifier id = Identifier.tryParse(norm);
+        if (id == null) {
+            return KeyMapping.Category.MISC;
+        }
+        if ("minecraft".equals(id.getNamespace())) {
+            return switch (id.getPath()) {
+                case "movement" -> KeyMapping.Category.MOVEMENT;
+                case "misc" -> KeyMapping.Category.MISC;
+                case "multiplayer" -> KeyMapping.Category.MULTIPLAYER;
+                case "gameplay" -> KeyMapping.Category.GAMEPLAY;
+                case "inventory" -> KeyMapping.Category.INVENTORY;
+                case "creative" -> KeyMapping.Category.CREATIVE;
+                case "spectator" -> KeyMapping.Category.SPECTATOR;
+                case "debug" -> KeyMapping.Category.DEBUG;
+                default -> KEY_CATEGORIES.computeIfAbsent(id, KeyMapping.Category::register);
+            };
+        }
+        return KEY_CATEGORIES.computeIfAbsent(id, KeyMapping.Category::register);
+    }
+
+    /**
+     * Redirect hook on the second {@code Stream.toArray(IntFunction)} in {@code Options.<init>}
+     * (building {@code Options.keyMappings} before {@code Options.load()}). Appends
+     * {@code TBL_KEYBIND} entries so players can view, rebind, and persist them in
+     * {@code options.txt}.
+     */
+    @SuppressWarnings("unchecked")
+    public static Object[] appendModKeyMappings(
+        java.util.stream.Stream<?> stream,
+        java.util.function.IntFunction<?> generator
+    ) {
+        Object[] base = ((java.util.stream.Stream<Object>) stream)
+            .toArray((java.util.function.IntFunction<Object[]>) generator);
+        Mc264Adapter ad = active;
+        if (ad == null || ad.runtime == null || ad.runtime.isDedicatedServer() || !(base instanceof KeyMapping[] vanilla)) {
+            return base;
+        }
+        McntDefs.KeybindDef[] defs = ad.runtime.keybindDefs();
+        if (defs.length == 0) {
+            return base;
+        }
+        ArrayList<KeyMapping> added = new ArrayList<>(defs.length);
+        for (McntDefs.KeybindDef kd : defs) {
+            Identifier parsed = Identifier.tryParse(kd.id());
+            if (parsed == null) {
+                ad.runtime.diagnostics().warn("MCNT_KEYBIND_ID", "Skipping invalid keybind ID: " + kd.id());
+                continue;
+            }
+            String name = "key." + parsed.getNamespace() + "." + parsed.getPath().replace('/', '.');
+            KeyMapping existing = KeyMapping.get(name);
+            if (existing != null) {
+                REGISTERED_KEY_MAPPINGS.put(Long.valueOf(kd.idHash()), existing);
+                continue;
+            }
+            int sdlKey = InputConstants.UNKNOWN.getValue();
+            if (kd.defaultKey() != 0) {
+                int mapped = com.marrow.hostcore.InputDpiNormalizer.glfwToSdlScancode(kd.defaultKey());
+                if (mapped > 0) {
+                    sdlKey = mapped;
+                }
+            }
+            KeyMapping.Category cat = resolveKeyCategory(kd.id(), kd.category());
+            KeyMapping km = new KeyMapping(name, sdlKey, cat);
+            REGISTERED_KEY_MAPPINGS.put(Long.valueOf(kd.idHash()), km);
+            added.add(km);
+        }
+        if (added.isEmpty()) {
+            return base;
+        }
+        KeyMapping[] merged = java.util.Arrays.copyOf(vanilla, vanilla.length + added.size());
+        for (int i = 0; i < added.size(); i++) {
+            merged[vanilla.length + i] = added.get(i);
+        }
+        return merged;
+    }
+
+    /** Returns the registered {@link KeyMapping} for a {@code TBL_KEYBIND} {@code idHash}, or {@code null}. */
+    static KeyMapping registeredKeyMapping(long idHash) {
+        return REGISTERED_KEY_MAPPINGS.get(Long.valueOf(idHash));
+    }
+
+    /** Maps a {@code BlockDef.mapColor} word to the nearest vanilla {@link net.minecraft.world.level.material.MapColor}. */
+    static net.minecraft.world.level.material.MapColor resolveMapColor(int raw) {
+        int rgb = McntDefs.extractMapColorRgb(raw);
+        if (rgb < 0) {
+            return net.minecraft.world.level.material.MapColor.NONE;
+        }
+        int r = (rgb >>> 16) & 0xFF;
+        int g = (rgb >>> 8) & 0xFF;
+        int b = rgb & 0xFF;
+        net.minecraft.world.level.material.MapColor best = net.minecraft.world.level.material.MapColor.NONE;
+        int bestDist = Integer.MAX_VALUE;
+        for (int i = 1; i < 64; i++) {
+            net.minecraft.world.level.material.MapColor mc = net.minecraft.world.level.material.MapColor.byId(i);
+            if (mc == null || mc == net.minecraft.world.level.material.MapColor.NONE) {
+                continue;
+            }
+            int dr = r - ((mc.col >>> 16) & 0xFF);
+            int dg = g - ((mc.col >>> 8) & 0xFF);
+            int db = b - (mc.col & 0xFF);
+            int dist = dr * dr + dg * dg + db * db;
+            if (dist < bestDist) {
+                bestDist = dist;
+                best = mc;
+                if (dist == 0) {
+                    break;
+                }
+            }
+        }
+        return best;
+    }
+
     private static BlockBehaviour.Properties buildBlockProperties(McntDefs.BlockDef bd) {
         float hardness = Float.isFinite(bd.hardness()) ? bd.hardness() : 1.5f;
         float blastRes = Float.isFinite(bd.blastRes()) && bd.blastRes() >= 0.0f ? bd.blastRes() : Math.max(0.0f, hardness);
         BlockBehaviour.Properties props = BlockBehaviour.Properties.of().strength(hardness, blastRes);
+        net.minecraft.world.level.material.MapColor mapColor = resolveMapColor(bd.mapColor());
+        if (mapColor != net.minecraft.world.level.material.MapColor.NONE) {
+            props.mapColor(mapColor);
+        }
         int light = Math.clamp(bd.lightLevel(), 0, 15);
         if (light > 0) {
             if (bd.base().isNone() && (bd.stateBits() & McntDefs.STATE_LIT) != 0) {
@@ -5188,9 +5310,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         collision = Shapes.empty();
                     }
                     ResourceKey<Block> key = ResourceKey.create(Registries.BLOCK, parsed);
-                    MarrowBlock mb = new MarrowBlock(
-                        bd.defId(), bd.stateBits(), faceClicked, props.setId(key), signalSource,
-                        outline, collision, blockShapes, runtime);
+                    boolean doubleTall = (bd.flags() & McntDefs.BLK_DOUBLE_TALL) != 0;
+                    MarrowBlock mb = MarrowBlock.create(
+                        bd.defId(), bd.stateBits(), faceClicked, doubleTall, bd.stateProps(),
+                        props.setId(key), signalSource, outline, collision, blockShapes, runtime);
                     blk = registerBlockInstance(bd.defId(), key, mb);
                 } else {
                     BlockState stairBase = null;
@@ -5236,7 +5359,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 itemsByDefId.put(it.defId, existing);
                 continue;
             }
-            Item.Properties props = Mc264ItemProps.buildItemProperties(it, runtime.diagnostics());
+            Item.Properties props = Mc264ItemProps.buildItemProperties(it, runtime.itemMeta(it.defId), runtime.diagnostics());
             Block paired = byId.get(it.id);
             if (paired == null && it.category == ItemDef88.ITEM_BLOCK_ITEM) {
                 paired = byDefId.get(it.blockId);
@@ -5406,8 +5529,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 continue;
             }
             if (BuiltInRegistries.CREATIVE_MODE_TAB.containsKey(parsed)) {
-                if (assigned != null) {
-                    unassigned.addAll(assigned);
+                if (assigned != null && !assigned.isEmpty()) {
+                    // Key by Identifier because vanilla CREATIVE_MODE_TAB holders remain unbound until freeze().
+                    vanillaCreativeTabItems.compute(parsed, (k, prev) -> {
+                        LinkedHashSet<Item> merged = new LinkedHashSet<>();
+                        if (prev != null) {
+                            merged.addAll(prev);
+                        }
+                        merged.addAll(assigned);
+                        return sortItemsByRegistryId(merged);
+                    });
                 }
                 continue;
             }
@@ -5481,16 +5612,24 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         List<Item> items = ad.creativeTabItems.get(tab);
-        if (items == null || items.isEmpty()) {
+        Identifier tabKey = ad.vanillaCreativeTabItems.isEmpty() ? null : BuiltInRegistries.CREATIVE_MODE_TAB.getKey(tab);
+        List<Item> appended = tabKey != null ? ad.vanillaCreativeTabItems.get(tabKey) : null;
+        if ((items == null || items.isEmpty()) && (appended == null || appended.isEmpty())) {
             return;
         }
         java.util.Collection<ItemStack> display = tab.getDisplayItems();
         java.util.Collection<ItemStack> search = tab.getSearchTabDisplayItems();
-        for (Item item : items) {
-            if (item != null && item != Items.AIR && item.isEnabled(params.enabledFeatures())) {
-                ItemStack stack = new ItemStack(item);
-                display.add(stack);
-                search.add(stack.copy());
+        for (int pass = 0; pass < 2; pass++) {
+            List<Item> src = pass == 0 ? items : appended;
+            if (src == null) {
+                continue;
+            }
+            for (Item item : src) {
+                if (item != null && item != Items.AIR && item.isEnabled(params.enabledFeatures())) {
+                    ItemStack stack = new ItemStack(item);
+                    display.add(stack);
+                    search.add(stack.copy());
+                }
             }
         }
     }
@@ -9271,7 +9410,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private static final int MAX_WATCHED_REDSTONE = 4096;
     private static final int MAX_REDSTONE_ACTIONS_PER_TICK = 1024;
-    private final Map<HostCoreRuntime.RedstonePos, Integer> watchedRedstone = new HashMap<>();
+    private final Map<HostCoreRuntime.RedstonePos, Integer> watchedRedstone =
+        new java.util.LinkedHashMap<>(64, 0.75f, true) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<HostCoreRuntime.RedstonePos, Integer> eldest) {
+                return size() > MAX_WATCHED_REDSTONE;
+            }
+        };
     private final byte[] redstoneActionScratch = new byte[HostCoreRuntime.REDSTONE_REC_BYTES];
     private boolean warnedNonMarrowRedstoneSet;
     private MinecraftServer lastTagsServer;
@@ -9714,7 +9861,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
             } else if (op == HostCoreRuntime.REDSTONE_OP_WATCH) {
                 HostCoreRuntime.RedstonePos rp = new HostCoreRuntime.RedstonePos(dim, x, y, z);
-                if (!watchedRedstone.containsKey(rp) && watchedRedstone.size() < MAX_WATCHED_REDSTONE) {
+                // get() promotes an existing watch to MRU; put() evicts the LRU entry past MAX_WATCHED_REDSTONE.
+                if (watchedRedstone.get(rp) == null) {
                     watchedRedstone.put(rp, Integer.valueOf(-1));
                 }
             }
@@ -10832,6 +10980,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         // Clear any stale latch in case WorldEventGate deduplicates this call.
         ad.runtime.consumeLastBlockBreakSuppressVanillaDrops();
         int flags = player.isCreative() ? WorldEventGate.EV_FLAG_CREATIVE : 0;
+        if (player.hasCorrectToolForDrops(state)) {
+            flags |= WorldEventGate.EV_FLAG_CAN_HARVEST;
+        }
         int rc = ad.runtime.onBlockEvent(
             false,
             false,

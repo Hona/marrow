@@ -3679,7 +3679,7 @@ test "issue_255_mid1_codec_store_bounds_and_player_mirror" {
     bad[5u64] = 9u8
     assert !item_details_apply_mid1(mut store, bad.view_of(), 42u32, false, true, 0u64)
     bad = rec.clone()
-    bad[32u64] = 0x80u8
+    bad[33u64] = 0x01u8 // bit 8 (0x100) is outside ITEM_FLAG_MASK (0xFF)
     assert !item_details_apply_mid1(mut store, bad.view_of(), 42u32, false, true, 0u64)
     bad = rec.clone()
     bad[58u64] = 1u8
@@ -3949,7 +3949,7 @@ test "issue_329_eex1_entity_extras_codec_lifecycle_and_zero_alloc" {
     let bd_w: u64 = encode_eex1_set(mut bad_det, 16u64, eid_cow, .None, false, empty_bytes, .Some((sword, sword_det)), .None)
     assert bd_w == 72u64
     assert encode_eex1_header(mut bad_det, 0u64, 0u8, 1u32, 2u32)
-    wire.put_u32_le(mut bad_det, 16u64 + 12u64 + 24u64 + 12u64, 0x80u32)
+    wire.put_u32_le(mut bad_det, 16u64 + 12u64 + 24u64 + 12u64, ITEM_FLAG_MASK + 1u32)
     assert decode_entity_extras_batch(mut wm.entities, bad_det[0u64..16u64 + bd_w]) is .None
     assert entity_extras_len(wm.entities) == 5u64
 

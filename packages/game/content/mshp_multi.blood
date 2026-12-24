@@ -69,8 +69,8 @@ pub const MSH2_MIN_COORD: i16 = -32i16
 /// Maximum coordinate of the canonical extended voxel range (`96` = `24` pixels).
 pub const MSH2_MAX_COORD: i16 = 96i16
 
-/// Highest standard 6-bit block-state key (`63`, covering `0..=63`).
-pub const MSH2_MAX_STATE_KEY: u16 = 63u16
+/// Highest standard 12-bit block-state key (`4095`, covering `0..=4095`, matching `stateMeta` width).
+pub const MSH2_MAX_STATE_KEY: u16 = 4095u16
 
 /// Fallback `state_key` matching any state without an explicit index entry (`0xFFFF`).
 pub const MSH2_STATE_DEFAULT: u16 = 0xFFFFu16
@@ -138,7 +138,7 @@ pub struct QuarterBox {
 pub struct ShapeKey {
     /// Zero-based block index in the sorted block definition table.
     pub block_idx: u32
-    /// State selector (`0..=63` standard, or `MSH2_STATE_DEFAULT` = `0xFFFF`).
+    /// State selector (`0..=4095` standard, or `MSH2_STATE_DEFAULT` = `0xFFFF`).
     pub state_key: u16
 }
 

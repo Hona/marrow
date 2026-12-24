@@ -1,0 +1,128 @@
+namespace content
+
+priv fn im_t_item(cat: u8, armor_slot: u8) -> ItemDef {
+    ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 1u16
+        durability: 165u32
+        rarity: 0u8
+        category: cat
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 0.0f32
+        harvest_tier: 0u8
+        enchantability: 9u16
+        armor_slot: armor_slot
+        armor_pts: 2.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: 0u32
+        block_id: 0u32
+        model_id: 0u32
+        tab_id: CREATIVE_TAB_UNASSIGNED
+    }
+}
+
+priv fn im_t_tab() -> CreativeTabDef {
+    CreativeTabDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        title_off: 0u32
+        title_len: 0u32
+        icon_item_id: CREATIVE_TAB_ICON_NONE
+        sort_order: 0u16
+        flags: 0u16
+    }
+}
+
+priv fn im_t_str(v: ContentPackView, raw: [u8], off: u32, len: u32) -> str {
+    if len == 0u32 { return "" }
+    let sl: [u8] = v.read_str(raw, off, len)
+    try { std.text.from_utf8_slice(sl)? } catch { std.Malformed { .. } => "" }
+}
+
+test "mcnt MITM item metadata round-trip, validation, merge, and shared vanilla creative tabs" {
+    // Plain item pack omits MITM flag and bytes.
+    let bp: ContentPackBuilder = ContentPackBuilder.new()
+    bp.add_item("demo", "plain", im_t_item(ITEM_PLAIN, ARMOR_NONE))
+    let plain: Vec<u8> = bp.finish()
+    assert (wire.get_u32_le(plain.view_of(), 8u64) & CONTENT_FLAG_ITEM_META) == 0u32
+
+    // Pack 1: wand with repair tag + helmet with armor material (separate calls merge cleanly).
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_creative_tab("minecraft", "tools_and_utilities", "", im_t_tab())
+    b1.add_item_in_tab("wand", "iron_wand", im_t_item(ITEM_TOOL, ARMOR_NONE), "minecraft", "tools_and_utilities")
+    assert b1.set_item_repairable("wand", "iron_wand", "#minecraft:iron_tool_materials")
+    assert !b1.set_item_repairable("wand", "missing", "#minecraft:iron_tool_materials")
+    b1.add_item("top", "iron_helmet_probe", im_t_item(ITEM_ARMOR, ARMOR_HEAD))
+    assert b1.set_item_repairable("top", "iron_helmet_probe", "minecraft:iron_ingot")
+    assert b1.set_item_armor_material("top", "iron_helmet_probe", "minecraft:iron", "minecraft:item.armor.equip_iron", "")
+    b1.add_item("top", "note", im_t_item(ITEM_PLAIN, ARMOR_NONE))
+    let r1: Vec<u8> = b1.finish()
+    assert (wire.get_u32_le(r1.view_of(), 8u64) & CONTENT_FLAG_ITEM_META) != 0u32
+    let .Ok(v1) = ContentPackView.open(r1.view_of()) else { assert false; return }
+    assert v1.item_meta_count() == 2u32
+
+    // Corrupt MITM magic and non-zero reserved flags are rejected.
+    let mitm_off: u64 = wire.get_u32_le(r1.view_of(), CONTENT_HEADER_BYTES + TBL_CHEMICAL * 16u64 + 12u64).to_u64()
+    let bad_magic: Vec<u8> = r1.clone()
+    wire.put_u32_le(mut bad_magic.view_of_mut(), mitm_off, 0xDEAD_BEEFu32)
+    assert ContentPackView.open_fast(bad_magic.view_of()) is .Err(.BadMagic)
+    let bad_flags: Vec<u8> = r1.clone()
+    wire.put_u32_le(mut bad_flags.view_of_mut(), mitm_off + ITEM_META_HEADER_BYTES + 4u64, 1u32)
+    assert ContentPackView.open_fast(bad_flags.view_of()) is .Err(.MalformedPacket)
+
+    // Pack 2 also targets minecraft:tools_and_utilities; strict merge succeeds and preserves MITM.
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_creative_tab("minecraft", "tools_and_utilities", "", im_t_tab())
+    b2.add_item_in_tab("other", "gold_helmet", im_t_item(ITEM_ARMOR, ARMOR_HEAD), "minecraft", "tools_and_utilities")
+    assert b2.set_item_armor_material("other", "gold_helmet", "minecraft:gold", "minecraft:item.armor.equip_gold", "#minecraft:repairs_gold_armor")
+    let r2: Vec<u8> = b2.finish()
+
+    let .Ok(merged) = merge_content_packs_strict([r1, r2]) else { assert false; return }
+    let mr: [u8] = merged.view_of()
+    let .Ok(vm) = ContentPackView.open(mr) else { assert false; return }
+    assert vm.count(TBL_CREATIVE_TAB) == 1u32
+    assert vm.item_meta_count() == 3u32
+
+    let .Some(wi) = find_index(mr, TBL_ITEM, id_hash("wand", "iron_wand")) else { assert false; return }
+    let .Some(wm) = vm.item_meta(mr, wi) else { assert false; return }
+    assert im_t_str(vm, mr, wm.repair_off, wm.repair_len) == "#minecraft:iron_tool_materials"
+    assert wm.equip_asset_len == 0u32 && wm.equip_sound_len == 0u32
+
+    let .Some(hi) = find_index(mr, TBL_ITEM, id_hash("top", "iron_helmet_probe")) else { assert false; return }
+    let .Some(hm) = vm.item_meta(mr, hi) else { assert false; return }
+    assert im_t_str(vm, mr, hm.repair_off, hm.repair_len) == "minecraft:iron_ingot"
+    assert im_t_str(vm, mr, hm.equip_asset_off, hm.equip_asset_len) == "minecraft:iron"
+    assert im_t_str(vm, mr, hm.equip_sound_off, hm.equip_sound_len) == "minecraft:item.armor.equip_iron"
+
+    let .Some(ni) = find_index(mr, TBL_ITEM, id_hash("top", "note")) else { assert false; return }
+    assert vm.item_meta(mr, ni).is_none()
+
+    // Duplicate non-minecraft creative tab is still rejected in strict merge.
+    let d1: ContentPackBuilder = ContentPackBuilder.new()
+    d1.add_creative_tab("dup", "main", "Dup", im_t_tab())
+    let d2: ContentPackBuilder = ContentPackBuilder.new()
+    d2.add_creative_tab("dup", "main", "Dup", im_t_tab())
+    assert merge_content_packs_strict([d1.finish(), d2.finish()]) is .Err(.DuplicateId { .. })
+}
+
+test "MSH2_MAX_STATE_KEY supports 12-bit state keys up to 4095" {
+    assert MSH2_MAX_STATE_KEY == 4095u16
+    let b: Msh2Builder = Msh2Builder.new()
+    let low: [QuarterBox; 1] = [QuarterBox.new(0i16, 0i16, 0i16, 64i16, 32i16, 64i16)]
+    let hi: [QuarterBox; 1] = [QuarterBox.new(8i16, 0i16, 8i16, 56i16, 64i16, 56i16)]
+    assert b.add_shape_channel(0u32, 127u16, MSH2_CH_OUTLINE, low)
+    assert b.add_shape_channel(0u32, 4095u16, MSH2_CH_OUTLINE, hi)
+    let raw: Vec<u8> = b.finish()
+    assert msh2_verify(raw.view_of())
+    assert msh2_lookup(raw.view_of(), 0u32, 127u16).is_some()
+    assert msh2_lookup(raw.view_of(), 0u32, 4095u16).is_some()
+    assert msh2_lookup(raw.view_of(), 0u32, 128u16).is_none()
+}

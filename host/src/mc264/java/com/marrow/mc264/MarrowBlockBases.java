@@ -204,6 +204,9 @@ public final class MarrowBlockBases {
             return;
         }
         int flags = (player != null && player.isCreative()) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
+        if (player != null && state != null && player.hasCorrectToolForDrops(state)) {
+            flags |= WorldEventGate.EV_FLAG_CAN_HARVEST;
+        }
         runtime.onBlockEvent(
             level.isClientSide(),
             false,

@@ -136,3 +136,69 @@ test "rt_decode_server_event populates vanilla block_hash from HF_COMBAT_LOOT_TA
         assert ctx_miss.block_hash == 0u64
     }
 }
+
+test "EV_FLAG_CAN_HARVEST decodes strictly on EV_BLOCK_BREAK and item_equippable_slot unpacks bits 5..7" {
+    provide { sys.SysC, RtC } {
+        let frame: Vec<u8> = Vec.filled<u8>(wire.HOST_FRAME_BYTES, 0u8)
+        let z: [u64; 256] = [0u64; 256]
+        let brk: wire.EventRecord = wire.EventRecord {
+            kind: wire.EV_BLOCK_BREAK
+            mods: RT_EV_MOD_CAN_HARVEST
+            a: 0i32
+            b: 0i32
+            c: 0u32
+        }
+        let (_, ctx_b): (u64, marrow.EventContext) = rt_decode_server_event(brk, frame.view_of(), 0u64, z, z, z)
+        assert marrow.event_can_harvest(ctx_b)
+        assert (ctx_b.flags & marrow.EV_FLAG_CAN_HARVEST) == 64u32
+
+        let inter: wire.EventRecord = wire.EventRecord {
+            kind: wire.EV_BLOCK_INTERACT
+            mods: RT_EV_MOD_CAN_HARVEST
+            a: 0i32
+            b: 0i32
+            c: 0u32
+        }
+        let (_, ctx_i): (u64, marrow.EventContext) = rt_decode_server_event(inter, frame.view_of(), 0u64, z, z, z)
+        assert !marrow.event_can_harvest(ctx_i)
+
+        let fl: u32 = marrow.ITEM_FLAG_GLINT | (marrow.ITEM_EQUIP_HEAD.to_u32() << marrow.ITEM_FLAG_EQUIP_SLOT_SHIFT)
+        assert (fl & marrow.ITEM_FLAG_MASK) == fl
+        assert marrow.item_equippable_slot(fl) == marrow.ITEM_EQUIP_HEAD
+        assert marrow.item_equippable_slot(marrow.ITEM_FLAG_GLINT) == marrow.ITEM_EQUIP_NONE
+        assert marrow.ITEM_FLAG_MASK == world_mirror.ITEM_FLAG_MASK
+    }
+}
+
+test "rtw_redstone_get evicts oldest watched position past RT_REDSTONE_MAX_WATCHED" {
+    provide { sys.SysC, RtC } {
+        let b: HostBridge = HostBridge.new()
+        b.is_headless_sim = false
+        b.ring_routes.is_dual = true
+        let i: i32 = 0i32
+        while i.to_u64() < RT_REDSTONE_MAX_WATCHED {
+            let _ = rtw_redstone_get(mut b, 0i32, i, 64i32, 0i32)
+            i += 1i32
+        }
+        assert world_mirror.redstone_override_count(b.redstone_watched) == RT_REDSTONE_MAX_WATCHED
+        assert world_mirror.redstone_override_set(mut b.world_mirror.redstone_overrides, 0i32, 0i32, 64i32, 0i32, 15u8)
+        b.pending_redstone_actions.clear()
+
+        // Watching position 4096 evicts oldest position 0 (and its stale mirrored value) and stays capped at 4096.
+        let _ = rtw_redstone_get(mut b, 0i32, 4096i32, 64i32, 0i32)
+        assert world_mirror.redstone_override_count(b.redstone_watched) == RT_REDSTONE_MAX_WATCHED
+        assert world_mirror.redstone_override_get(b.redstone_watched, 0i32, 0i32, 64i32, 0i32).is_none()
+        assert world_mirror.redstone_override_get(b.world_mirror.redstone_overrides, 0i32, 0i32, 64i32, 0i32).is_none()
+        assert world_mirror.redstone_override_get(b.redstone_watched, 0i32, 4096i32, 64i32, 0i32).is_some()
+        assert b.pending_redstone_actions.len() == 1u64
+
+        // Re-querying evicted position 0 re-subscribes it and evicts position 1.
+        let _ = rtw_redstone_get(mut b, 0i32, 0i32, 64i32, 0i32)
+        assert world_mirror.redstone_override_get(b.redstone_watched, 0i32, 0i32, 64i32, 0i32).is_some()
+        assert world_mirror.redstone_override_get(b.redstone_watched, 0i32, 1i32, 64i32, 0i32).is_none()
+        assert b.pending_redstone_actions.len() == 2u64
+
+        rt_pending_redstone_clear(mut b)
+        assert b.redstone_watch_order.len() == 0u64 && b.redstone_watch_head == 0u64
+    }
+}

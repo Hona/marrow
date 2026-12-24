@@ -958,6 +958,10 @@ pub struct HostBridge {
     pub pending_redstone_actions: Vec<PendingRedstoneAction>
     /// Distinct `(dim, x, y, z)` positions already sent an `RT_REDSTONE_OP_WATCH` subscription.
     pub redstone_watched: world_mirror.RedstoneOverrides
+    /// Bounded FIFO insertion ring (up to `RT_REDSTONE_MAX_WATCHED`) for evicting oldest watched redstone positions.
+    pub redstone_watch_order: Vec<(i32, i32, i32, i32)>
+    /// Next overwrite index inside `redstone_watch_order` once full.
+    pub redstone_watch_head: u64
     /// Cached off-heap `DualSpscRing` address parsed from `CFG_AUDIO_MIRROR_RING` (`0` when unset).
     pub audio_mirror_ring_addr: u64
     /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_AUDIO_MIRROR_RING`.
@@ -1605,6 +1609,8 @@ pub fn HostBridge.new() -> HostBridge {
         redstone_action_ring_cfg: "",
         pending_redstone_actions: Vec.new<PendingRedstoneAction>(),
         redstone_watched: world_mirror.RedstoneOverrides.with_capacity(4u64),
+        redstone_watch_order: Vec.new<(i32, i32, i32, i32)>(),
+        redstone_watch_head: 0u64,
         audio_mirror_ring_addr: 0u64,
         audio_mirror_ring_len: 0u64,
         audio_mirror_ring_cfg: "",

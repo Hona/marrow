@@ -11,6 +11,7 @@ priv const MCNT_MSH2_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_ITEM * MCNT_D
 priv const MCNT_MBSP_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_STATE_PROP * MCNT_DIR_ENTRY_BYTES + 12u64
 priv const MCNT_MBLB_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_FLUID * MCNT_DIR_ENTRY_BYTES + 12u64
 priv const MCNT_MSET_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_ENTITY * MCNT_DIR_ENTRY_BYTES + 12u64
+priv const MCNT_MITM_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_CHEMICAL * MCNT_DIR_ENTRY_BYTES + 12u64
 priv const MBSP_MAX_BLOCK_PROPS: u64 = 255u64
 priv const MBSP_INDEX_BYTES: u64 = 4u64
 priv const MCNT_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
@@ -86,6 +87,14 @@ priv struct MblbBuildEntry {
 }
 
 @derive(Copy, Eq)
+priv struct ItemMetaStaged {
+    pub item_seq: u64
+    pub repair_sid: u32
+    pub equip_asset_sid: u32
+    pub equip_sound_sid: u32
+}
+
+@derive(Copy, Eq)
 priv struct EntitySeatLink {
     pub entity_seq: u64
     pub first_seat: u64
@@ -152,6 +161,7 @@ pub struct ContentPackBuilder {
     priv block_bases: Vec<BlockBaseStaged>
     priv entity_seat_links: Vec<EntitySeatLink>
     priv entity_seat_pool: Vec<EntitySeat>
+    priv item_metas: Vec<ItemMetaStaged>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -177,6 +187,7 @@ pub struct ContentPackView {
     priv prop_links: MbspSpan
     priv bases: TableSpan
     priv entity_seats: MsetSpan
+    priv item_metas: TableSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -385,6 +396,7 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         block_bases: Vec.new<BlockBaseStaged>()
         entity_seat_links: Vec.new<EntitySeatLink>()
         entity_seat_pool: Vec.new<EntitySeat>()
+        item_metas: Vec.new<ItemMetaStaged>()
     }
 }
 
@@ -769,6 +781,81 @@ pub fn ContentPackBuilder.set_item_creative_tab_hash(
             b.items[rem].tab_hash = .Some(tab_hash)
             return true
         }
+    }
+    false
+}
+
+priv fn stage_item_meta(
+    mut b: ContentPackBuilder,
+    seq: u64,
+    repair: str,
+    equip_asset: str,
+    equip_sound: str,
+    keep_existing_repair: bool,
+    keep_existing_equip: bool,
+) {
+    let r_sid: u32 = if repair.len() > 0u64 { intern_string(mut b.pool_strs, mut b.pool_map, repair) } else { EMPTY_STR_ID }
+    let a_sid: u32 = if equip_asset.len() > 0u64 { intern_string(mut b.pool_strs, mut b.pool_map, equip_asset) } else { EMPTY_STR_ID }
+    let s_sid: u32 = if equip_sound.len() > 0u64 { intern_string(mut b.pool_strs, mut b.pool_map, equip_sound) } else { EMPTY_STR_ID }
+    let i: u64 = 0u64
+    while i < b.item_metas.len() {
+        if b.item_metas[i].item_seq == seq {
+            if !keep_existing_repair || r_sid != EMPTY_STR_ID {
+                b.item_metas[i].repair_sid = r_sid
+            }
+            if !keep_existing_equip || a_sid != EMPTY_STR_ID {
+                b.item_metas[i].equip_asset_sid = a_sid
+            }
+            if !keep_existing_equip || s_sid != EMPTY_STR_ID {
+                b.item_metas[i].equip_sound_sid = s_sid
+            }
+            return
+        }
+        i += 1u64
+    }
+    b.item_metas.push(ItemMetaStaged {
+        item_seq: seq
+        repair_sid: r_sid
+        equip_asset_sid: a_sid
+        equip_sound_sid: s_sid
+    })
+}
+
+/// Sets the anvil repair ingredient (`"#ns:tag"` or `"ns:item"`) for the most recently added item
+/// matching `(ns, path)`, emitted in the optional trailing `MITM` table on build.
+///
+/// Preserves any previously configured `Equippable` asset or equip sound on the same item.
+/// Returns `false` when no matching item exists in the builder.
+pub fn ContentPackBuilder.set_item_repairable(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    ingredient: str,
+) -> bool {
+    if find_latest_item_seq(b, ns, path) is .Some(seq) {
+        stage_item_meta(mut b, seq, ingredient, "", "", false, true)
+        return true
+    }
+    false
+}
+
+/// Sets the `Equippable` 3D equipment asset ID (`"ns:path"`, for example `"minecraft:iron"`),
+/// equip sound event ID (`"ns:path"`, for example `"minecraft:item.armor.equip_iron"`), and
+/// optional anvil repair ingredient (`"#ns:tag"` or `"ns:item"`; empty preserves any prior value)
+/// for the most recently added item matching `(ns, path)`.
+///
+/// Returns `false` when no matching item exists in the builder.
+pub fn ContentPackBuilder.set_item_armor_material(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    asset_id: str,
+    equip_sound_id: str,
+    repair_ingredient: str,
+) -> bool {
+    if find_latest_item_seq(b, ns, path) is .Some(seq) {
+        stage_item_meta(mut b, seq, repair_ingredient, asset_id, equip_sound_id, repair_ingredient.len() == 0u64, false)
+        return true
     }
     false
 }
@@ -2213,6 +2300,69 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             }
         }
     }
+    // 3g. Append optional trailing MITM item metadata table (8-byte aligned).
+    let mitm_off: u32 = 0u32
+    let item_len: u64 = b.items.len()
+    let meta_n: u64 = b.item_metas.len()
+    if meta_n > 0u64 && item_len > 0u64 {
+        let meta_by_seq: Vec<u64> = Vec.filled<u64>(item_len, 0u64)
+        let lmi: u64 = 0u64
+        while lmi < meta_n {
+            let sq: u64 = b.item_metas[lmi].item_seq
+            if sq < item_len {
+                meta_by_seq[sq] = lmi + 1u64
+            }
+            lmi += 1u64
+        }
+        let mitm_entries: Vec<ItemMetaEntry> = Vec.new<ItemMetaEntry>()
+        let ii: u64 = 0u64
+        while ii < item_len {
+            let slot: u64 = meta_by_seq[b.items[ii].seq]
+            if slot > 0u64 {
+                let st: ItemMetaStaged = b.item_metas[slot - 1u64]
+                if st.repair_sid != EMPTY_STR_ID || st.equip_asset_sid != EMPTY_STR_ID || st.equip_sound_sid != EMPTY_STR_ID {
+                    let rsp: StrSpan = if st.repair_sid != EMPTY_STR_ID { resolve_span(spans, st.repair_sid) } else { StrSpan { off: 0u32, len: 0u32 } }
+                    let asp: StrSpan = if st.equip_asset_sid != EMPTY_STR_ID { resolve_span(spans, st.equip_asset_sid) } else { StrSpan { off: 0u32, len: 0u32 } }
+                    let ssp: StrSpan = if st.equip_sound_sid != EMPTY_STR_ID { resolve_span(spans, st.equip_sound_sid) } else { StrSpan { off: 0u32, len: 0u32 } }
+                    mitm_entries.push(ItemMetaEntry {
+                        item_idx: ii.to_u32()
+                        flags: 0u32
+                        repair_off: rsp.off
+                        repair_len: rsp.len
+                        equip_asset_off: asp.off
+                        equip_asset_len: asp.len
+                        equip_sound_off: ssp.off
+                        equip_sound_len: ssp.len
+                    })
+                }
+            }
+            ii += 1u64
+        }
+        if mitm_entries.len() > 0u64 {
+            pad_8(mut out)
+            if out.len() > MCNT_U32_MAX_U64 {
+                return .Err(.TableOutOfBounds)
+            }
+            mitm_off = out.len().to_u32()
+            out.push_u32_le(ITEM_META_MAGIC)
+            out.push_u32_le(mitm_entries.len().to_u32())
+            out.push_u32_le(STRIDE_ITEM_META)
+            out.push_u32_le(ITEM_META_VERSION)
+            let ei: u64 = 0u64
+            while ei < mitm_entries.len() {
+                let me: ItemMetaEntry = mitm_entries[ei]
+                out.push_u32_le(me.item_idx)
+                out.push_u32_le(me.flags)
+                out.push_u32_le(me.repair_off)
+                out.push_u32_le(me.repair_len)
+                out.push_u32_le(me.equip_asset_off)
+                out.push_u32_le(me.equip_asset_len)
+                out.push_u32_le(me.equip_sound_off)
+                out.push_u32_le(me.equip_sound_len)
+                ei += 1u64
+            }
+        }
+    }
     let total: u64 = out.len()
 
     // 4. Patch MCNT v1 header (0x00..0x1F) and 16 directory entries (0x40..0x13F).
@@ -2222,6 +2372,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     if mbsp_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_BLOCK_STATE_PROPS }
     if mblb_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_BLOCK_BASES }
     if mset_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ENTITY_SEATS }
+    if mitm_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ITEM_META }
     out.put_u32_le(0u64, CONTENT_MAGIC)
     out.put_u32_le(4u64, CONTENT_VERSION)
     out.put_u32_le(8u64, header_flags)
@@ -2239,6 +2390,8 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             msh2_off
         } else if i == TBL_FLUID {
             mblb_off
+        } else if i == TBL_CHEMICAL {
+            mitm_off
         } else if i == TBL_ENTITY {
             mset_off
         } else if i == TBL_STATE_PROP {
@@ -2441,6 +2594,10 @@ priv struct TrailingSpans {
     pub mblb_end: u64
     pub mblb: TableSpan
     pub mset: MsetSpan
+    pub has_mitm: bool
+    pub mitm_off: u64
+    pub mitm_end: u64
+    pub mitm: TableSpan
 }
 
 @derive(Copy, Eq)
@@ -2625,12 +2782,130 @@ priv fn ranges_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
     a0 < b1 && b0 < a1
 }
 
+priv fn validate_mitm_header(raw: [u8], layout: DirLayout) -> Result<(u64, u64, TableSpan), ContentError> {
+    let ext_off: u64 = wire.get_u32_le(raw, MCNT_MITM_DIR_EXT_OFF).to_u64()
+    if ext_off < layout.max_end
+        || (ext_off & MCNT_ALIGN_MASK) != 0u64
+        || ext_off > layout.total
+        || ITEM_META_HEADER_BYTES > layout.total - ext_off
+    {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, ext_off) != ITEM_META_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let entry_count: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
+    let stride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
+    if stride != STRIDE_ITEM_META {
+        return .Err(.BadStride)
+    }
+    let ver: u32 = wire.get_u32_le(raw, ext_off + 12u64)
+    if ver != ITEM_META_VERSION {
+        return .Err(.BadVersion)
+    }
+    if entry_count > layout.tab_cnt[TBL_ITEM] {
+        return .Err(.TableOutOfBounds)
+    }
+    let s64: u64 = STRIDE_ITEM_META.to_u64()
+    let rem: u64 = layout.total - ext_off - ITEM_META_HEADER_BYTES
+    if entry_count > rem / s64 {
+        return .Err(.TableOutOfBounds)
+    }
+    let entries_off: u64 = ext_off + ITEM_META_HEADER_BYTES
+    let end_off: u64 = entries_off + entry_count * s64
+    .Ok((ext_off, end_off, TableSpan { off: entries_off, count: entry_count, stride: s64 }))
+}
+
+priv fn validate_mitm_opt_span(raw: [u8], po: u64, pl: u64, off: u64, len: u64) -> Result<(), ContentError> {
+    if len == 0u64 {
+        if off != 0u64 {
+            return .Err(.PoolOutOfBounds)
+        }
+        return .Ok(())
+    }
+    check_pool_span(raw, po, pl, off, len)
+}
+
+priv fn validate_mitm_body(raw: [u8], layout: DirLayout, span: TableSpan) -> Result<(), ContentError> {
+    let item_cnt: u64 = layout.tab_cnt[TBL_ITEM]
+    let po: u64 = layout.pool_off
+    let pl: u64 = layout.pool_len
+    let prev_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < span.count {
+        let rec: u64 = span.off + i * span.stride
+        let cur: u64 = wire.get_u32_le(raw, rec).to_u64()
+        if cur >= item_cnt || (i > 0u64 && cur <= prev_idx) {
+            return .Err(.TableOutOfBounds)
+        }
+        if wire.get_u32_le(raw, rec + 4u64) != 0u32 {
+            return .Err(.MalformedPacket)
+        }
+        let ro: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
+        let rl: u64 = wire.get_u32_le(raw, rec + 12u64).to_u64()
+        let ao: u64 = wire.get_u32_le(raw, rec + 16u64).to_u64()
+        let al: u64 = wire.get_u32_le(raw, rec + 20u64).to_u64()
+        let so: u64 = wire.get_u32_le(raw, rec + 24u64).to_u64()
+        let sl: u64 = wire.get_u32_le(raw, rec + 28u64).to_u64()
+        match validate_mitm_opt_span(raw, po, pl, ro, rl) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+        match validate_mitm_opt_span(raw, po, pl, ao, al) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+        match validate_mitm_opt_span(raw, po, pl, so, sl) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+        prev_idx = cur
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn lookup_mitm_entry(raw: [u8], span: TableSpan, item_idx: u32) -> Option<ItemMetaEntry> {
+    if span.count == 0u64 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = span.count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let cur: u32 = wire.get_u32_le(raw, span.off + mid * span.stride)
+        if cur < item_idx {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= span.count {
+        return .None
+    }
+    let rec: u64 = span.off + lo * span.stride
+    if wire.get_u32_le(raw, rec) != item_idx {
+        return .None
+    }
+    .Some(ItemMetaEntry {
+        item_idx: item_idx
+        flags: wire.get_u32_le(raw, rec + 4u64)
+        repair_off: wire.get_u32_le(raw, rec + 8u64)
+        repair_len: wire.get_u32_le(raw, rec + 12u64)
+        equip_asset_off: wire.get_u32_le(raw, rec + 16u64)
+        equip_asset_len: wire.get_u32_le(raw, rec + 20u64)
+        equip_sound_off: wire.get_u32_le(raw, rec + 24u64)
+        equip_sound_len: wire.get_u32_le(raw, rec + 28u64)
+    })
+}
+
 priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<TrailingSpans, ContentError> {
     let has_mshp: bool = (layout.flags & CONTENT_FLAG_BLOCK_SHAPES) != 0u32
     let has_msh2: bool = (layout.flags & CONTENT_FLAG_BLOCK_SHAPES_V2) != 0u32
     let has_mbsp: bool = (layout.flags & CONTENT_FLAG_BLOCK_STATE_PROPS) != 0u32
     let has_mblb: bool = (layout.flags & CONTENT_FLAG_BLOCK_BASES) != 0u32
     let has_mset: bool = (layout.flags & CONTENT_FLAG_ENTITY_SEATS) != 0u32
+    let has_mitm: bool = (layout.flags & CONTENT_FLAG_ITEM_META) != 0u32
     let mshp_off: u64 = 0u64
     let mshp_end: u64 = 0u64
     let mshp: TableSpan = empty_span()
@@ -2708,6 +2983,34 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
             return .Err(.TableOutOfBounds)
         }
     }
+    let mitm_off: u64 = 0u64
+    let mitm_end: u64 = 0u64
+    let mitm: TableSpan = empty_span()
+    if has_mitm {
+        match validate_mitm_header(raw, layout) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => {
+                mitm_off = value.0
+                mitm_end = value.1
+                mitm = value.2
+            },
+        }
+        if has_mshp && ranges_overlap(mshp_off, mshp_end, mitm_off, mitm_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if msh2.present && ranges_overlap(msh2.off, msh2.off + msh2.len, mitm_off, mitm_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if mbsp.present && ranges_overlap(mbsp.off, mbsp.off + mbsp.len, mitm_off, mitm_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if has_mblb && ranges_overlap(mblb_off, mblb_end, mitm_off, mitm_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if mset.present && ranges_overlap(mset.off, mset.off + mset.len, mitm_off, mitm_end) {
+            return .Err(.TableOutOfBounds)
+        }
+    }
     .Ok(TrailingSpans {
         has_mshp: has_mshp
         mshp_off: mshp_off
@@ -2720,6 +3023,10 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
         mblb_end: mblb_end
         mblb: mblb
         mset: mset
+        has_mitm: has_mitm
+        mitm_off: mitm_off
+        mitm_end: mitm_end
+        mitm: mitm
     })
 }
 
@@ -2857,6 +3164,12 @@ priv fn validate_trailing_bodies(raw: [u8], layout: DirLayout, tr: TrailingSpans
     }
     if tr.mset.present {
         match validate_mset_body(raw, tr.mset, layout.tab_cnt[TBL_ENTITY]) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+    }
+    if tr.has_mitm {
+        match validate_mitm_body(raw, layout, tr.mitm) {
             .Err { error } => return .Err(error),
             .Ok { value } => { let _ = value },
         }
@@ -3150,6 +3463,7 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         prop_links: trailing.mbsp
         bases: trailing.mblb
         entity_seats: trailing.mset
+        item_metas: trailing.mitm
     }
 }
 
@@ -3233,6 +3547,20 @@ pub fn ContentPackView.block_base_count(v: ContentPackView) -> u32 {
 /// Returns how many block-to-state-property links the pack holds, out of `BLOCK_STATE_PROP_MAX_LINKS`.
 pub fn ContentPackView.state_prop_link_count(v: ContentPackView) -> u32 {
     v.prop_links.index_count.to_u32()
+}
+
+/// Returns the optional `MITM` `ItemMetaEntry` for sorted `TBL_ITEM` index `item_idx` in `O(log N)`,
+/// or `.None` when the item has no `MITM` metadata.
+pub fn ContentPackView.item_meta(v: ContentPackView, raw: [u8], item_idx: u32) -> Option<ItemMetaEntry> {
+    if raw.len() < v.total_bytes {
+        return .None
+    }
+    lookup_mitm_entry(raw, v.item_metas, item_idx)
+}
+
+/// Returns the number of sparse `MITM` item metadata entries stored in this pack.
+pub fn ContentPackView.item_meta_count(v: ContentPackView) -> u32 {
+    v.item_metas.count.to_u32()
 }
 
 /// Returns the declared `EntitySeatSpan` for sorted `TBL_ENTITY` index `entity_idx` in `O(log N)`,

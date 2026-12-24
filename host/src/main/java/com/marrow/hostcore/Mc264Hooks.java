@@ -37,6 +37,7 @@ public final class Mc264Hooks {
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
     public static final String CLS_MINECRAFT = "net/minecraft/client/Minecraft";
+    public static final String CLS_OPTIONS = "net/minecraft/client/Options";
     public static final String CLS_WINDOW = "com/mojang/blaze3d/platform/Window";
     public static final String CLS_INPUT_CONSTANTS = "com/mojang/blaze3d/platform/InputConstants";
     public static final String CLS_TEXT_INPUT_MANAGER = "com/mojang/blaze3d/platform/TextInputManager";
@@ -602,6 +603,16 @@ public final class Mc264Hooks {
     );
 
     private static final Map<String, List<Hook>> CLIENT_HOOKS = Map.ofEntries(
+        Map.entry(CLS_OPTIONS, List.of(
+            // Append TBL_KEYBIND KeyMapping instances to Options.keyMappings (second Stream.toArray;
+            // ordinal 0 builds debugKeys) before Options.load() reads options.txt.
+            Hook.redirectInvoke(
+                "<init>",
+                "(Lnet/minecraft/client/Minecraft;Ljava/io/File;)V",
+                new InvokeMatch("java/util/stream/Stream", "toArray", "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;", 1),
+                ADAPTER, "appendModKeyMappings",
+                "(Ljava/util/stream/Stream;Ljava/util/function/IntFunction;)[Ljava/lang/Object;")
+        )),
         Map.entry(CLS_MINECRAFT, List.of(
             Hook.tail("<init>", "(Lnet/minecraft/client/main/GameConfig;)V",
                 ADAPTER, "onClientInit", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS),
