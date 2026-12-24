@@ -1027,3 +1027,634 @@ test "cli_mc_driver_playtest_multi_clot_scenarios_ready_and_report" {
         assert warns.len() == 1u64 && warns[0u64].contains("failed to write contact sheet")
     }
 }
+
+priv fn md_test_count_option_key(options_txt: str, key: str) -> u64 {
+    let prefix: str = "${key}:"
+    let lines: Vec<str> = doc_split_lines(options_txt)
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if lines[i].starts_with(prefix) {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn md_test_has_duplicate_option_keys(options_txt: str) -> bool {
+    let seen: Vec<str> = Vec.new<str>()
+    let lines: Vec<str> = doc_split_lines(options_txt)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        if line.len() > 0u64 {
+            let colon_opt: Option<u64> = try {
+                .Some(line.find(":")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            if colon_opt is .Some(pos) {
+                let raw: [u8] = line
+                let k: str = slice_to_str_lossy(raw[0u64..pos])
+                if str_vec_contains(seen, k) {
+                    return true
+                }
+                seen.push(move k)
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn md_test_option_line_index(options_txt: str, key: str) -> Option<u64> {
+    let prefix: str = "${key}:"
+    let lines: Vec<str> = doc_split_lines(options_txt)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if lines[i].starts_with(prefix) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn md_test_parse_fov(num_json: str) -> Result<str, str> {
+    let doc: str = "{\"options\":{\"fov\":${num_json}}}"
+    let ex: McDriverScenarioExtra = mc_driver_parse_scenario_lifecycle(doc, "", 0.015f64, 0.015f64)?
+    if ex.options.len() != 1u64 {
+        return .Err("expected 1 option")
+    }
+    .Ok(ex.options[0u64].value.clone())
+}
+
+test "cli_mc_driver_scenario_options_merge_and_formatting" {
+    let base: str = mc_driver_render_options_txt("26.4.1", false, 1280u32, 720u32)
+    let empty_warns: Vec<str> = Vec.new<str>()
+    match mc_driver_render_options_txt_with_overrides("26.4.1", false, 1280u32, 720u32, [], mut empty_warns) {
+        .Ok(txt) => assert txt == base,
+        .Err(_) => assert false,
+    }
+    assert empty_warns.len() == 0u64
+
+    // Null or omitted options produce empty overrides.
+    match mc_driver_parse_scenario_lifecycle("{\"options\":null}", "", 0.015f64, 0.015f64) {
+        .Ok(ex) => assert ex.options.len() == 0u64,
+        .Err(_) => assert false,
+    }
+
+    // Two JSON objects with different field orders produce byte-identical options.txt,
+    // overriding defaults in place and appending new keys in sorted order.
+    let doc_a: str = "{\"options\":{\"renderClouds\":\"false\",\"guiScale\":3,\"fov\":110,\"bobView\":false,\"gamma\":0.5,\"graphicsMode\":1,\"renderDistance\":12,\"pauseOnLostFocus\":true,\"fboEnable\":true,\"inactivityFpsLimit\":\"afk\",\"graphicsPreset\":\"fancy\",\"soundDevice\":\"\",\"lang\":\"en_us\",\"lastServer\":\"127.0.0.1:25565\",\"overrideWidth\":1280,\"overrideHeight\":720}}"
+    let doc_b: str = "{\"options\":{\"bobView\":false,\"overrideHeight\":720,\"lastServer\":\"127.0.0.1:25565\",\"lang\":\"en_us\",\"soundDevice\":\"\",\"graphicsPreset\":\"fancy\",\"inactivityFpsLimit\":\"afk\",\"fboEnable\":true,\"pauseOnLostFocus\":true,\"renderDistance\":12,\"graphicsMode\":1,\"gamma\":0.5,\"fov\":110,\"guiScale\":3,\"renderClouds\":\"false\",\"overrideWidth\":1280}}"
+    let ex_a: McDriverScenarioExtra = match mc_driver_parse_scenario_lifecycle(doc_a, "", 0.015f64, 0.015f64) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    let ex_b: McDriverScenarioExtra = match mc_driver_parse_scenario_lifecycle(doc_b, "", 0.015f64, 0.015f64) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    let wa: Vec<str> = Vec.new<str>()
+    let wb: Vec<str> = Vec.new<str>()
+    let txt_a: str = match mc_driver_render_options_txt_with_overrides("26.4.1", false, 1280u32, 720u32, ex_a.options.view_of(), mut wa) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    let txt_b: str = match mc_driver_render_options_txt_with_overrides("26.4.1", false, 1280u32, 720u32, ex_b.options.view_of(), mut wb) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    assert wa.len() == 0u64 && wb.len() == 0u64
+    assert txt_a == txt_b
+    assert !md_test_has_duplicate_option_keys(txt_a)
+    assert !txt_a.contains("\r")
+    assert txt_a.ends_with("\n")
+
+    // Default keys are updated in place at their original line indices.
+    assert md_test_option_line_index(txt_a, "guiScale") == md_test_option_line_index(base, "guiScale")
+    assert md_test_option_line_index(txt_a, "renderDistance") == md_test_option_line_index(base, "renderDistance")
+    assert md_test_option_line_index(txt_a, "pauseOnLostFocus") == md_test_option_line_index(base, "pauseOnLostFocus")
+    assert md_test_option_line_index(txt_a, "inactivityFpsLimit") == md_test_option_line_index(base, "inactivityFpsLimit")
+    assert md_test_count_option_key(txt_a, "guiScale") == 1u64
+    assert md_test_count_option_key(txt_a, "fboEnable") == 1u64
+    assert md_test_count_option_key(txt_a, "inactivityFpsLimit") == 1u64
+
+    assert txt_a.contains("guiScale:3\n")
+    assert txt_a.contains("renderDistance:12\n")
+    assert txt_a.contains("pauseOnLostFocus:true\n")
+    assert txt_a.contains("inactivityFpsLimit:\"afk\"\n")
+    assert txt_a.contains("renderClouds:\"false\"\n")
+    assert txt_a.contains("graphicsPreset:\"fancy\"\n")
+    assert txt_a.contains("soundDevice:\"\"\n")
+    assert txt_a.contains("fov:1.0\n")
+    assert txt_a.contains("bobView:false\n")
+    assert txt_a.contains("gamma:0.5\n")
+    assert txt_a.contains("graphicsMode:1\n")
+    assert txt_a.contains("lang:en_us\n")
+    assert txt_a.contains("lastServer:127.0.0.1:25565\n")
+    assert txt_a.contains("overrideWidth:1280\n")
+    assert txt_a.contains("overrideHeight:720\n")
+
+    // Appended keys are sorted lexicographically.
+    let i_bob: u64 = md_test_option_line_index(txt_a, "bobView") ?? 0u64
+    let i_fov: u64 = md_test_option_line_index(txt_a, "fov") ?? 0u64
+    let i_gam: u64 = md_test_option_line_index(txt_a, "gamma") ?? 0u64
+    let i_rc: u64 = md_test_option_line_index(txt_a, "renderClouds") ?? 0u64
+    let i_sd: u64 = md_test_option_line_index(txt_a, "soundDevice") ?? 0u64
+    assert i_bob < i_fov && i_fov < i_gam && i_gam < i_rc && i_rc < i_sd
+
+    // Duplicate key in the same JSON object deduplicates (last-write-wins).
+    match mc_driver_parse_scenario_lifecycle("{\"options\":{\"gamma\":0.2,\"gamma\":0.8}}", "", 0.015f64, 0.015f64) {
+        .Ok(ex) => {
+            assert ex.options.len() == 1u64
+            assert ex.options[0u64].value == "0.8"
+        },
+        .Err(_) => assert false,
+    }
+
+    // 26.4.1 Options.fov encoding: (deg - 70.0) / 40.0 for 30..=110, pass-through for -1.0..=1.0.
+    assert md_test_parse_fov("30") == .Ok("-1.0")
+    assert md_test_parse_fov("70") == .Ok("0.0")
+    assert md_test_parse_fov("71") == .Ok("0.025")
+    assert md_test_parse_fov("80") == .Ok("0.25")
+    assert md_test_parse_fov("90") == .Ok("0.5")
+    assert md_test_parse_fov("110") == .Ok("1.0")
+    assert md_test_parse_fov("-1") == .Ok("-1.0")
+    assert md_test_parse_fov("0") == .Ok("0.0")
+    assert md_test_parse_fov("0.5") == .Ok("0.5")
+    assert md_test_parse_fov("1.0") == .Ok("1.0")
+    for bad_fov in ["29", "111", "-1.5", "15", "200", "\"70\"", "true"] {
+        assert md_test_parse_fov(bad_fov) is .Err(_)
+    }
+
+    // renderClouds accepts "false", "fast", "true", and booleans; rejects unknown values.
+    let rc_cases: [(str, str); 5] = [
+        ("\"false\"", "\"false\""),
+        ("\"fast\"", "\"fast\""),
+        ("\"true\"", "\"true\""),
+        ("false", "\"false\""),
+        ("true", "\"true\""),
+    ]
+    let rci: u64 = 0u64
+    while rci < 5u64 {
+        let (inp, want) = rc_cases[rci]
+        match mc_driver_parse_scenario_lifecycle("{\"options\":{\"renderClouds\":${inp}}}", "", 0.015f64, 0.015f64) {
+            .Ok(ex) => assert ex.options.len() == 1u64 && ex.options[0u64].value == want,
+            .Err(_) => assert false,
+        }
+        rci += 1u64
+    }
+    for bad_rc in ["\"fancy\"", "\"off\"", "1", "[]"] {
+        assert mc_driver_parse_scenario_lifecycle("{\"options\":{\"renderClouds\":${bad_rc}}}", "", 0.015f64, 0.015f64) is .Err(_)
+    }
+}
+
+test "cli_mc_driver_scenario_options_safety_and_audio_lock" {
+    // Reject invalid options container, non-scalar values, empty/bad keys, and control-byte injection.
+    let bad_docs: [str; 19] = [
+        "{\"options\":[]}",
+        "{\"options\":\"fov:70\"}",
+        "{\"options\":42}",
+        "{\"options\":{\"gamma\":null}}",
+        "{\"options\":{\"resourcePacks\":[\"vanilla\"]}}",
+        "{\"options\":{\"nested\":{\"a\":1}}}",
+        "{\"options\":{\"\":1}}",
+        "{\"options\":{\" gamma\":1}}",
+        "{\"options\":{\"gamma \":1}}",
+        "{\"options\":{\"#comment\":1}}",
+        "{\"options\":{\"a:b\":1}}",
+        "{\"options\":{\"bad\\nkey\":1}}",
+        "{\"options\":{\"bad\\rkey\":1}}",
+        "{\"options\":{\"bad\\u0000key\":1}}",
+        "{\"options\":{\"lang\":\"en_us\\nsoundCategory_master:1.0\"}}",
+        "{\"options\":{\"lang\":\"en_us\\rsoundCategory_master:1.0\"}}",
+        "{\"options\":{\"lang\":\"en_us\\u0000\"}}",
+        "{\"options\":{\"lang\":\"en_us\\t\"}}",
+        "{\"options\":{\"lang\":\"en_us\\u007f\"}}",
+    ]
+    let bi: u64 = 0u64
+    while bi < 19u64 {
+        assert mc_driver_parse_scenario_lifecycle(bad_docs[bi], "", 0.015f64, 0.015f64) is .Err(_)
+        bi += 1u64
+    }
+    assert mc_driver_parse_scenario_lifecycle("{\"options\":{\"soundCategory_master\":1.5}}", "", 0.015f64, 0.015f64) is .Err(_)
+    assert mc_driver_parse_scenario_lifecycle("{\"options\":{\"soundCategory_master\":-0.1}}", "", 0.015f64, 0.015f64) is .Err(_)
+    assert mc_driver_parse_scenario_lifecycle("{\"options\":{\"soundCategory_master\":\"loud\"}}", "", 0.015f64, 0.015f64) is .Err(_)
+
+    // Direct renderer call also rejects injected keys/values.
+    let dw: Vec<str> = Vec.new<str>()
+    assert mc_driver_render_options_txt_with_overrides("26.4.1", false, 1280u32, 720u32, [McDriverOptionEntry { key: "a:b", value: "1" }], mut dw) is .Err(_)
+    assert mc_driver_render_options_txt_with_overrides("26.4.1", false, 1280u32, 720u32, [McDriverOptionEntry { key: "lang", value: "en\nsoundCategory_master:1.0" }], mut dw) is .Err(_)
+    assert mc_driver_render_options_txt_with_overrides("26.4.1", false, 1280u32, 720u32, [McDriverOptionEntry { key: "", value: "1" }], mut dw) is .Err(_)
+
+    // Matching safe defaults (including integer 0 for soundCategory_master) emit zero warnings.
+    let safe_ex: McDriverScenarioExtra = match mc_driver_parse_scenario_lifecycle(
+        "{\"options\":{\"soundCategory_master\":0,\"narrator\":0,\"tutorialStep\":\"none\"}}",
+        "",
+        0.015f64,
+        0.015f64,
+    ) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    let sw: Vec<str> = Vec.new<str>()
+    let safe_txt: str = match mc_driver_render_options_txt_with_overrides("26.4.1", false, 1280u32, 720u32, safe_ex.options.view_of(), mut sw) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    assert sw.len() == 0u64
+    assert safe_txt.contains("soundCategory_master:0.0\n")
+    assert safe_txt.contains("narrator:0\n")
+    assert safe_txt.contains("tutorialStep:none\n")
+    assert !md_test_has_duplicate_option_keys(safe_txt)
+
+    // Silent headless mode blocks overrides to soundCategory_master, narrator, and tutorialStep with warnings.
+    let loud_ex: McDriverScenarioExtra = match mc_driver_parse_scenario_lifecycle(
+        "{\"options\":{\"soundCategory_master\":0.75,\"narrator\":2,\"tutorialStep\":\"movement\",\"gamma\":0.8}}",
+        "",
+        0.015f64,
+        0.015f64,
+    ) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    let lw: Vec<str> = Vec.new<str>()
+    let muted_txt: str = match mc_driver_render_options_txt_with_overrides("26.4.1", false, 1280u32, 720u32, loud_ex.options.view_of(), mut lw) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    assert lw.len() == 3u64
+    assert lw[0u64].contains("soundCategory_master")
+    assert lw[1u64].contains("narrator")
+    assert lw[2u64].contains("tutorialStep")
+    assert muted_txt.contains("soundCategory_master:0.0\n")
+    assert muted_txt.contains("narrator:0\n")
+    assert muted_txt.contains("tutorialStep:none\n")
+    assert muted_txt.contains("gamma:0.8\n")
+    assert !md_test_has_duplicate_option_keys(muted_txt)
+
+    // Offline WAV recording mode honors soundCategory_master, while keeping narrator and tutorialStep locked.
+    let ww: Vec<str> = Vec.new<str>()
+    let wav_txt: str = match mc_driver_render_options_txt_with_overrides("26.4.1", true, 1280u32, 720u32, loud_ex.options.view_of(), mut ww) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    assert ww.len() == 2u64
+    assert ww[0u64].contains("narrator")
+    assert ww[1u64].contains("tutorialStep")
+    assert wav_txt.contains("soundCategory_master:0.75\n")
+    assert wav_txt.contains("narrator:0\n")
+    assert wav_txt.contains("tutorialStep:none\n")
+    assert !md_test_has_duplicate_option_keys(wav_txt)
+}
+
+priv struct MdActMockState {
+    pub req_lines: Vec<str>
+    pub req_bodies: Vec<str>
+    pub fail_on_index: Option<u64>
+    pub fail_status: u32
+    pub fail_err_code: i32
+}
+
+priv fn md_mock_http_body(req: [u8]) -> str {
+    let n: u64 = req.len()
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if req[i] == '\r' && req[i + 1u64] == '\n' && req[i + 2u64] == '\r' && req[i + 3u64] == '\n' {
+            return slice_to_str_lossy(req[(i + 4u64)..n])
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv layer MdActMockRawHttp(state: std.sync.Shared<std.sync.Mutex<MdActMockState>>): E2eRawHttp {
+    fn exchange(_port: u32, req: [u8], mut resp_out: [u8], _timeout_ms: u32) -> i32 {
+        let line: str = md_mock_first_line(req)
+        let body: str = md_mock_http_body(req)
+        let (should_fail, st_code, err_code): (bool, u32, i32) = std.sync.Shared.with_mutex(state) { mut s =>
+            let idx: u64 = s.req_lines.len()
+            s.req_lines.push(line.clone())
+            s.req_bodies.push(body.clone())
+            (s.fail_on_index == .Some(idx), s.fail_status, s.fail_err_code)
+        }
+        if should_fail {
+            if err_code < 0i32 {
+                return err_code
+            }
+            md_mock_write_resp(st_code, "{\"ok\":false,\"error\":\"boom\"}", mut resp_out)
+        } else {
+            md_mock_write_resp(200u32, "{\"ok\":true}", mut resp_out)
+        }
+    }
+}
+
+priv layer MdCaptureOutErrStdio(
+    out_buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+    err_buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(out_buf) { mut b =>
+            b.push_bytes(bytes)
+        }
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(err_buf) { mut b =>
+            b.push_bytes(bytes)
+        }
+    }
+    fn eprintln(s: str) {
+        std.sync.Shared.with_mutex(err_buf) { mut b =>
+            b.push_str(s)
+            b.push_byte('\n')
+        }
+    }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "cli_mc_driver_scenario_world_parse_and_commands" {
+    // Valid world.time integers and named values (sunrise/sunset map to 26.4.1 ticks).
+    let time_cases: [(str, str); 10] = [
+        ("0", "0"),
+        ("6000", "6000"),
+        ("24000", "24000"),
+        ("2147483647", "2147483647"),
+        ("\"day\"", "day"),
+        ("\"noon\"", "noon"),
+        ("\"night\"", "night"),
+        ("\"midnight\"", "midnight"),
+        ("\"sunrise\"", "23000"),
+        ("\"sunset\"", "12000"),
+    ]
+    let ti: u64 = 0u64
+    while ti < 10u64 {
+        let (inp, want) = time_cases[ti]
+        match mc_driver_parse_scenario_lifecycle("{\"world\":{\"time\":${inp}}}", "", 0.015f64, 0.015f64) {
+            .Ok(ex) => assert ex.world_time == want && ex.warnings.len() == 0u64,
+            .Err(_) => assert false,
+        }
+        ti += 1u64
+    }
+    for bad_t in ["-1", "6000.5", "1e3", "2147483648", "\"dawn\"", "\"6000\"", "true", "[]", "\"day\\n\""] {
+        assert mc_driver_parse_scenario_lifecycle("{\"world\":{\"time\":${bad_t}}}", "", 0.015f64, 0.015f64) is .Err(_)
+    }
+
+    // Valid and invalid weather, difficulty, mode, cheats, and container types.
+    for w in ["clear", "rain", "thunder"] {
+        match mc_driver_parse_scenario_lifecycle("{\"world\":{\"weather\":\"${w}\"}}", "", 0.015f64, 0.015f64) {
+            .Ok(ex) => assert ex.world_weather == w,
+            .Err(_) => assert false,
+        }
+    }
+    for bad_w in ["\"storm\"", "\"CLEAR\"", "1", "true", "\"clear\\r\""] {
+        assert mc_driver_parse_scenario_lifecycle("{\"world\":{\"weather\":${bad_w}}}", "", 0.015f64, 0.015f64) is .Err(_)
+    }
+    for d in ["peaceful", "easy", "normal", "hard"] {
+        match mc_driver_parse_scenario_lifecycle("{\"world\":{\"difficulty\":\"${d}\"}}", "", 0.015f64, 0.015f64) {
+            .Ok(ex) => assert ex.world_difficulty == d,
+            .Err(_) => assert false,
+        }
+    }
+    for bad_d in ["\"hardcore\"", "0", "false", "\"easy\\n\""] {
+        assert mc_driver_parse_scenario_lifecycle("{\"world\":{\"difficulty\":${bad_d}}}", "", 0.015f64, 0.015f64) is .Err(_)
+    }
+    assert md_world_mode_to_game_type("survival") == .Some(0i32)
+    assert md_world_mode_to_game_type("creative") == .Some(1i32)
+    assert md_world_mode_to_game_type("adventure") == .Some(2i32)
+    assert md_world_mode_to_game_type("spectator") == .Some(3i32)
+    assert mc_driver_parse_scenario_lifecycle("{\"world\":{\"mode\":\"hardcore\"}}", "", 0.015f64, 0.015f64) is .Err(_)
+    assert mc_driver_parse_scenario_lifecycle("{\"world\":{\"cheats\":\"yes\"}}", "", 0.015f64, 0.015f64) is .Err(_)
+    assert mc_driver_parse_scenario_lifecycle("{\"world\":\"flat\"}", "", 0.015f64, 0.015f64) is .Err(_)
+    assert mc_driver_parse_scenario_lifecycle("{\"world\":{\"name\":123}}", "", 0.015f64, 0.015f64) is .Err(_)
+    assert mc_driver_parse_scenario_lifecycle("{\"world\":{\"preset\":true}}", "", 0.015f64, 0.015f64) is .Err(_)
+    assert mc_driver_parse_scenario_lifecycle("{\"world\":{\"bad\\nkey\":1}}", "", 0.015f64, 0.015f64) is .Err(_)
+
+    // Full world block + unrecognized keys warn instead of being silently dropped.
+    let full_ex: McDriverScenarioExtra = match mc_driver_parse_scenario_lifecycle(
+        "{\"world\":{\"name\":\"w_test\",\"preset\":\"superflat\",\"mode\":\"survival\",\"cheats\":false,\"time\":6000,\"weather\":\"rain\",\"difficulty\":\"hard\",\"doDaylightCycle\":false,\"gamerules\":{\"x\":1}}}",
+        "",
+        0.015f64,
+        0.015f64,
+    ) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    assert full_ex.world_mode == "survival"
+    assert full_ex.world_cheats == .Some(false)
+    assert full_ex.warnings.len() == 2u64
+    assert full_ex.warnings[0u64].contains("world.doDaylightCycle")
+    assert full_ex.warnings[1u64].contains("world.gamerules")
+
+    let cmds: Vec<str> = mc_driver_world_setup_commands(full_ex)
+    assert cmds.len() == 3u64
+    assert cmds[0u64] == "/time set 6000"
+    assert cmds[1u64] == "/weather rain"
+    assert cmds[2u64] == "/difficulty hard"
+
+    // HTTP dispatch sends ordered POST /act cmd payloads, stops on HTTP/transport failure,
+    // and warns without sending requests when no world was opened.
+    let ctrl: ControlInfo = ControlInfo { port: 18083u32, token: "test-token-123456" }
+    let mock: std.sync.Shared<std.sync.Mutex<MdActMockState>> = std.sync.Shared.new_mutex<MdActMockState>(MdActMockState {
+        req_lines: Vec.new<str>()
+        req_bodies: Vec.new<str>()
+        fail_on_index: .None
+        fail_status: 500u32
+        fail_err_code: 0i32
+    })
+    defer std.sync.Shared.release_mutex(move mock)
+
+    let ws_warns: Vec<str> = Vec.new<str>()
+    provide { MdActMockRawHttp(mock) } {
+        assert md_apply_world_setup_with_http(ctrl, 5000u32, full_ex, true, "sc1", mut ws_warns) is .Ok(_)
+    }
+    assert ws_warns.len() == 0u64
+    std.sync.Shared.with_mutex(mock) { mut s =>
+        assert s.req_lines.len() == 3u64
+        assert s.req_lines[0u64].starts_with("POST /act ")
+        assert s.req_lines[1u64].starts_with("POST /act ")
+        assert s.req_lines[2u64].starts_with("POST /act ")
+        assert s.req_bodies[0u64] == "{\"type\":\"cmd\",\"text\":\"/time set 6000\"}"
+        assert s.req_bodies[1u64] == "{\"type\":\"cmd\",\"text\":\"/weather rain\"}"
+        assert s.req_bodies[2u64] == "{\"type\":\"cmd\",\"text\":\"/difficulty hard\"}"
+        s.req_lines.clear()
+        s.req_bodies.clear()
+        s.fail_on_index = .Some(1u64)
+        s.fail_status = 500u32
+        s.fail_err_code = 0i32
+    }
+    provide { MdActMockRawHttp(mock) } {
+        match md_apply_world_setup_with_http(ctrl, 5000u32, full_ex, true, "sc1", mut ws_warns) {
+            .Err(msg) => assert msg.contains("/weather rain") && msg.contains("500"),
+            .Ok(_) => assert false,
+        }
+    }
+    std.sync.Shared.with_mutex(mock) { mut s =>
+        assert s.req_lines.len() == 2u64
+        s.req_lines.clear()
+        s.req_bodies.clear()
+        s.fail_on_index = .Some(0u64)
+        s.fail_err_code = -3i32
+    }
+    provide { MdActMockRawHttp(mock) } {
+        assert md_apply_world_setup_with_http(ctrl, 5000u32, full_ex, true, "sc1", mut ws_warns) is .Err(_)
+    }
+    std.sync.Shared.with_mutex(mock) { mut s =>
+        assert s.req_lines.len() == 1u64
+        s.req_lines.clear()
+        s.req_bodies.clear()
+        s.fail_on_index = .None
+    }
+    provide { MdActMockRawHttp(mock) } {
+        assert md_apply_world_setup_with_http(ctrl, 5000u32, full_ex, false, "sc_noworld", mut ws_warns) is .Ok(_)
+    }
+    assert ws_warns.len() == 1u64 && ws_warns[0u64].contains("sc_noworld")
+    assert std.sync.Shared.with_mutex(mock) { mut s => s.req_lines.len() } == 0u64
+
+    // End-to-end --dry-run planning, stderr warnings (keeping stdout valid JSON),
+    // multi-scenario option conflict warning, and staging options.txt to disk.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, sys.SysC } {
+        let tmp: str = pjoin(std.sys.temp_dir(), "marrow-md-opts-${std.sys.Clock.now()}")
+        let tmp_cleanup: str = tmp.clone()
+        defer fs_remove_tree_quiet(tmp_cleanup)
+        assert fs_mkdir_all(tmp)
+        let fake_prism: str = pjoin(tmp, "prism")
+        let sc1: str = pjoin(tmp, "01.json")
+        let sc2: str = pjoin(tmp, "02.json")
+        assert fs_write_text(
+            sc1,
+            "{\"id\":\"s1\",\"mc_versions\":[\"26.4.1\"],\"options\":{\"fov\":110,\"renderClouds\":\"false\",\"bobView\":false,\"soundCategory_master\":1},\"world\":{\"name\":\"w1\",\"preset\":\"superflat\",\"time\":\"sunset\",\"weather\":\"clear\",\"difficulty\":\"peaceful\",\"extra_key\":true},\"steps\":[{\"method\":\"GET\",\"path\":\"/state\"}],\"assertions\":[]}",
+        )
+        assert fs_write_text(
+            sc2,
+            "{\"id\":\"s2\",\"mc_versions\":[\"26.4.1\"],\"options\":{\"fov\":90,\"gamma\":0.25},\"steps\":[{\"method\":\"GET\",\"path\":\"/state\"}],\"assertions\":[]}",
+        )
+        let o: McDriverOptions = mc_driver_default_options()
+        o.prism_dir = fake_prism.clone()
+        o.dry_run = true
+        o.scenario_paths = [sc1.clone(), sc2.clone()]
+        let rwarns: Vec<str> = Vec.new<str>()
+        match md_run_mc_driver_with_warnings(o, ".", mut rwarns) {
+            .Ok((_rows, plans)) => {
+                assert plans.len() == 1u64
+                let p: McDriverLaunchSpec = plans[0u64]
+                assert p.options_txt.contains("fov:1.0\n")
+                assert p.options_txt.contains("renderClouds:\"false\"\n")
+                assert p.options_txt.contains("bobView:false\n")
+                assert p.options_txt.contains("gamma:0.25\n")
+                assert p.options_txt.contains("soundCategory_master:0.0\n")
+                assert !md_test_has_duplicate_option_keys(p.options_txt)
+                // Stage gamedir writes the merged options.txt and superflat world with mode/cheats.
+                let gd: str = pjoin(tmp, "staged")
+                let stage_plan: McDriverLaunchSpec = p
+                stage_plan.game_dir = gd.clone()
+                stage_plan.natives_dir = pjoin(gd, "natives")
+                let st_w: Vec<str> = Vec.new<str>()
+                assert md_stage_gamedir(stage_plan, o, "w1", "superflat", "survival", .Some(false), mut st_w) is .Ok(_)
+                match fs_read_text(pjoin(gd, "options.txt")) {
+                    .Some(disk_txt) => assert disk_txt.contains("fov:1.0\n") && disk_txt.contains("soundCategory_master:0.0\n"),
+                    .None => assert false,
+                }
+                assert fs_exists(pjoin(pjoin(pjoin(gd, "saves"), "w1"), "level.dat"))
+            },
+            .Err(_) => assert false,
+        }
+        let joined_w: str = bab_join_str(rwarns, "\n")
+        assert joined_w.contains("world.extra_key")
+        assert joined_w.contains("soundCategory_master")
+        assert joined_w.contains("fov=0.5")
+
+        // cmd_mc_driver emits warnings on stderr while keeping --json stdout valid JSON.
+        let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer { std.sync.Shared.release_mutex(move out_cap) }
+        defer { std.sync.Shared.release_mutex(move err_cap) }
+        provide { MdCaptureOutErrStdio(out_cap, err_cap) } {
+            let rc: i32 = cmd_mc_driver(["mc-driver", "--mc", "26.4.1", "--prism", fake_prism, "--scenario", sc1, "--dry-run", "--json"])
+            assert rc == 0i32
+            let stdout_s: str = tt_take_buf(out_cap)
+            let stderr_s: str = tt_take_buf(err_cap)
+            assert eb_json_is_object(stdout_s.trim())
+            assert stdout_s.contains("world.extra_key")
+            assert stderr_s.contains("warning:")
+            assert stderr_s.contains("soundCategory_master")
+            assert stderr_s.contains("world.extra_key")
+        }
+    }
+}
+
+test "cli_mc_driver_parses_all_repo_scenarios" {
+    provide { std.sys.SystemFs } {
+        let ws_root: str = eb_find_workspace_ancestor(".") ?? "."
+        let top_dir: str = pjoin(ws_root, "tests/e2e/scenarios")
+        let pt_dir: str = pjoin(top_dir, "playtest")
+        let top_files: Vec<str> = match e2e_collect_dir_json_files(top_dir) {
+            .Ok(v) => move v,
+            .Err(_) => { assert false; return },
+        }
+        let pt_files: Vec<str> = match e2e_collect_dir_json_files(pt_dir) {
+            .Ok(v) => move v,
+            .Err(_) => { assert false; return },
+        }
+        let all_files: Vec<str> = Vec.with_capacity<str>(top_files.len() + pt_files.len())
+        let i: u64 = 0u64
+        while i < top_files.len() {
+            all_files.push(top_files[i].clone())
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < pt_files.len() {
+            all_files.push(pt_files[j].clone())
+            j += 1u64
+        }
+        assert all_files.len() == 9u64
+
+        let fi: u64 = 0u64
+        while fi < all_files.len() {
+            let path: str = all_files[fi].clone()
+            let .Some(raw) = fs_read_text(path) else {
+                assert false
+                return
+            }
+            let ex: McDriverScenarioExtra = match mc_driver_parse_scenario_lifecycle(raw, "", 0.015f64, 0.015f64) {
+                .Ok(v) => move v,
+                .Err(_) => { assert false; return },
+            }
+            assert ex.options.len() > 0u64
+            assert ex.warnings.len() == 0u64
+            let warns: Vec<str> = Vec.new<str>()
+            let rendered: str = match mc_driver_render_options_txt_with_overrides("26.4.1", false, 1280u32, 720u32, ex.options.view_of(), mut warns) {
+                .Ok(v) => move v,
+                .Err(_) => { assert false; return },
+            }
+            assert warns.len() == 0u64
+            assert !md_test_has_duplicate_option_keys(rendered)
+            assert rendered.contains("soundCategory_master:0.0\n")
+            assert rendered.contains("narrator:0\n")
+            assert rendered.contains("tutorialStep:none\n")
+            assert rendered.contains("renderClouds:\"false\"\n")
+            assert rendered.contains("bobView:false\n")
+            if path.ends_with("hostcore_smoke.json") || path.contains("playtest") {
+                assert rendered.contains("fov:0.0\n")
+                assert rendered.contains("gamma:0.5\n")
+                assert rendered.contains("graphicsMode:1\n")
+                assert ex.world_time == "6000"
+                assert ex.world_weather == "clear"
+                assert ex.world_mode == "creative"
+                assert ex.world_cheats == .Some(true)
+            }
+            if path.ends_with("mc_1710_live_smoke.json") || path.ends_with("mc_2612_live_smoke.json") {
+                assert ex.world_time == "6000"
+                assert ex.world_weather == "clear"
+                assert ex.world_difficulty == "peaceful"
+                let cmds: Vec<str> = mc_driver_world_setup_commands(ex)
+                assert cmds.len() == 3u64
+                assert cmds[2u64] == "/difficulty peaceful"
+            }
+            fi += 1u64
+        }
+    }
+}
