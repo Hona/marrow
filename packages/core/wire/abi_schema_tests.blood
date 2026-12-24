@@ -1034,6 +1034,11 @@ test "HostStatus metadata tracks MC_LATEST and is excluded from ABI_SCHEMA_HASH"
     assert (wired_mask & HOOK_CHUNK_LOAD) != 0u64
     assert (wired_mask & HOOK_CHUNK_UNLOAD) != 0u64
     assert (wired_mask & HOOK_ITEM_ACTION) != 0u64
+    assert (wired_mask & HOOK_TERRAIN_REBUILD) != 0u64
+    assert (wired_mask & HOOK_TERRAIN_DRAW) != 0u64
+    assert (wired_mask & HOOK_ENTITY_CULL) != 0u64
+    assert (wired_mask & HOOK_HUD_CACHE) != 0u64
+    assert (wired_mask & HOOK_STATE_DEDUP) != 0u64
 
     assert schema_cmd_is_wired(s, CMD_SET_BLOCK)
     assert schema_cmd_is_wired(s, CMD_OPEN_SCREEN)

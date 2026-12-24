@@ -201,13 +201,34 @@ public final class RenderAccelState {
         if (cached >= 0) {
             return cached == 1;
         }
-        boolean found = scanClotProp(System.getProperty("marrow.clot"))
-            || scanClotProp(Mc264RenderAccelHooks.clotPaths());
+        boolean found = scanClotProp(System.getProperty("marrow.clot"), HOOK_STATE_DEDUP)
+            || scanClotProp(Mc264RenderAccelHooks.clotPaths(), HOOK_STATE_DEDUP);
         earlyClotCheck = found ? 1 : 0;
         return found;
     }
 
-    private static boolean scanClotProp(String prop) {
+    /**
+     * Returns {@code true} when {@code -Dmarrow.accel.force=true} is set (for perf hook bits
+     * {@code 40..44}), {@link MarrowBridge#activeHooksMask} contains {@code hookBit}, or any
+     * mounted {@code .clot} mod table declares {@code hookBit} before native init completes.
+     */
+    public static boolean isEarlyHookRequested(long hookBit) {
+        if (hookBit == 0L) {
+            return false;
+        }
+        long perfMask = HostAbi.HOOK_TERRAIN_REBUILD | HostAbi.HOOK_TERRAIN_DRAW
+            | HostAbi.HOOK_ENTITY_CULL | HostAbi.HOOK_HUD_CACHE | HostAbi.HOOK_STATE_DEDUP;
+        if (FORCE && (hookBit & perfMask) != 0L) {
+            return true;
+        }
+        if ((MarrowBridge.activeHooksMask & hookBit) != 0L) {
+            return true;
+        }
+        return scanClotProp(System.getProperty("marrow.clot"), hookBit)
+            || scanClotProp(Mc264RenderAccelHooks.clotPaths(), hookBit);
+    }
+
+    private static boolean scanClotProp(String prop, long hookBit) {
         if (prop == null || prop.isBlank()) {
             return false;
         }
@@ -219,7 +240,7 @@ public final class RenderAccelState {
                 j = len;
             }
             String seg = prop.substring(i, j).trim();
-            if (!seg.isEmpty() && clotDeclaresHook(Path.of(seg), HOOK_STATE_DEDUP)) {
+            if (!seg.isEmpty() && clotDeclaresHook(Path.of(seg), hookBit)) {
                 return true;
             }
         }

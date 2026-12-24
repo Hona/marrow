@@ -395,7 +395,10 @@ public final class RenderpearlTerrainAccel {
         lastResortVisEpoch = -1L;
         lastResortMeshEpoch = -1L;
         resortVisitedSinceChange = 0;
-        publishAnimatedSprites(Collections.emptySet());
+        visibleAnimatedSpriteSet = Set.of();
+        visibleAnimatedSprites = new Object[0];
+        visibleAnimatedSpritesEpoch = 0L;
+        AnimatedSpriteAccel.updateVisibleTerrainSprites(null, 0L);
     }
 
     /** Releases GPU ring buffers and prints shutdown statistics when enabled. */
@@ -476,7 +479,8 @@ public final class RenderpearlTerrainAccel {
     // -------------------------------------------------------------------------
 
     private static boolean useCompactHeaps() {
-        if (!terrainRebuildEnabled || DISABLE_HEAP_SIZE) {
+        if (DISABLE_HEAP_SIZE
+            || (!terrainRebuildEnabled && !RenderAccelState.isEarlyHookRequested(HostAbi.HOOK_TERRAIN_REBUILD))) {
             return false;
         }
         if (Runtime.getRuntime().maxMemory() <= LOW_MEM_THRESHOLD_BYTES) {
@@ -1508,10 +1512,12 @@ public final class RenderpearlTerrainAccel {
     private static void publishAnimatedSprites(Set<SpriteContents> next) {
         Set<SpriteContents> prev = visibleAnimatedSpriteSet;
         if (next.isEmpty()) {
-            if (!prev.isEmpty()) {
+            if (!prev.isEmpty() || visibleAnimatedSpritesEpoch == 0L) {
+                Object[] empty = new Object[0];
                 visibleAnimatedSpriteSet = Set.of();
-                visibleAnimatedSprites = new Object[0];
-                visibleAnimatedSpritesEpoch++;
+                visibleAnimatedSprites = empty;
+                long ep = ++visibleAnimatedSpritesEpoch;
+                AnimatedSpriteAccel.updateVisibleTerrainSprites(empty, ep);
             }
             return;
         }
@@ -1525,7 +1531,8 @@ public final class RenderpearlTerrainAccel {
         if (arr.length > statPeakAnimSprites) {
             statPeakAnimSprites = arr.length;
         }
-        visibleAnimatedSpritesEpoch++;
+        long ep = ++visibleAnimatedSpritesEpoch;
+        AnimatedSpriteAccel.updateVisibleTerrainSprites(arr, ep);
     }
 
     private static boolean isSorted(long[] arr, int len) {

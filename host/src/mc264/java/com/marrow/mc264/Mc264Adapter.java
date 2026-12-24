@@ -342,6 +342,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final ChunkIngestQueue chunkIngestQueue = new ChunkIngestQueue();
     // Lock-free fast-path guard: stays false until a chunk event is actually enqueued.
     private volatile boolean chunkIngestTouched;
+    private long lastSyncedAccelMask = Long.MIN_VALUE;
+    private long lastDispatchedMeshEpoch;
+    private long lastDispatchedVisEpoch;
     // Scratch buffers below are only accessed inside chunkIngestQueue.drain (serialized by its drainLock).
     private final ChunkIngestBridge.SectionEncoder chunkEncoder = new ChunkIngestBridge.SectionEncoder();
     private final short[] chunkStatesScratch = new short[ChunkIngestBridge.SECTION_VOLUME];
@@ -3548,9 +3551,50 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.init(0L);
             if (ad.runtime.isInitialized()) {
                 ad.worldBridge.setItemIconResolver(ad::resolveItemStackForIcon);
-        ad.runtime.setConfig(RenderpearlWorldBridge.CFG_MRHI_ARENA_REGION, ad.worldBridge.ensureSharedArenaConfig());
+                ad.runtime.setConfig(RenderpearlWorldBridge.CFG_MRHI_ARENA_REGION, ad.worldBridge.ensureSharedArenaConfig());
+                ad.runtime.setConfig("render.accel.host", "1");
+                ad.syncPerfAccelHooks();
             }
+        } else if (ad.runtime.isInitialized()) {
+            ad.syncPerfAccelHooks();
         }
+    }
+
+    private void syncPerfAccelHooks() {
+        long mask = runtime.activeHooksMask();
+        if (mask == lastSyncedAccelMask) {
+            return;
+        }
+        lastSyncedAccelMask = mask;
+        boolean force = RenderAccelState.FORCE;
+        RenderAccelState.syncFromHooksMask(mask);
+        RenderpearlTerrainAccel.syncFromHooksMask(mask);
+        EntityCullBridge.enabled = force || (mask & HostAbi.HOOK_ENTITY_CULL) != 0L;
+        HudCacheBridge.enabled = force || (mask & HostAbi.HOOK_HUD_CACHE) != 0L;
+        AnimatedSpriteAccel.enabled = force
+            || (mask & (HostAbi.HOOK_STATE_DEDUP | HostAbi.HOOK_TERRAIN_DRAW)) != 0L;
+    }
+
+    private void dispatchPerfHooksOnTick() {
+        long mask = runtime.activeHooksMask();
+        long perfBits = HostAbi.HOOK_TERRAIN_REBUILD | HostAbi.HOOK_TERRAIN_DRAW
+            | HostAbi.HOOK_ENTITY_CULL | HostAbi.HOOK_HUD_CACHE | HostAbi.HOOK_STATE_DEDUP;
+        if ((mask & perfBits) == 0L || !runtime.isInitialized()) {
+            return;
+        }
+        long meshEp = RenderpearlTerrainAccel.meshUploadEpoch;
+        if (meshEp != lastDispatchedMeshEpoch) {
+            lastDispatchedMeshEpoch = meshEp;
+            runtime.dispatchIfActive(HostAbi.HOOK_TERRAIN_REBUILD);
+        }
+        long visEp = RenderpearlTerrainAccel.visibleSectionsEpoch;
+        if (visEp != lastDispatchedVisEpoch) {
+            lastDispatchedVisEpoch = visEp;
+            runtime.dispatchIfActive(HostAbi.HOOK_TERRAIN_DRAW);
+        }
+        runtime.dispatchIfActive(HostAbi.HOOK_ENTITY_CULL);
+        runtime.dispatchIfActive(HostAbi.HOOK_HUD_CACHE);
+        runtime.dispatchIfActive(HostAbi.HOOK_STATE_DEDUP);
     }
 
     public static void onClientTick(Minecraft mc) {
@@ -3606,7 +3650,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.drainChunkUnloadsOnly();
             }
         }
+        ad.syncPerfAccelHooks();
         int out = ad.runtime.onClientTick(mc, HostAbi.MC_26_4_1);
+        ad.dispatchPerfHooksOnTick();
         if (remoteOnly && ad.activeRemoteServerDir != null
             && ++ad.remoteSaveTickCounter >= REMOTE_AUTOSAVE_INTERVAL_TICKS) {
             ad.remoteSaveTickCounter = 0;
@@ -3987,6 +4033,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public static void onFrameBegin() {
         Mc264Adapter ad = active;
         if (ad != null) {
+            ad.syncPerfAccelHooks();
             ad.syncViewport(ad.client);
             boolean renderActive = ad.runtime.isRenderFrameActive() || ad.runtime.isAgentEnabled();
             if (renderActive || (ad.runtime.activeHooksMask() & (HostAbi.HOOK_INPUT | HostAbi.HOOK_CLIENT_TICK)) != 0L) {
@@ -4321,7 +4368,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || chunk == null || chunk.isEmpty()) {
             return;
         }
-        if (loaded ? !ad.shouldEnqueueChunkIngest() : (!ad.chunkIngestTouched && !ad.runtime.isTerrainIngestActive())) {
+        boolean wantIngest = loaded
+            ? ad.shouldEnqueueChunkIngest()
+            : (ad.chunkIngestTouched || ad.runtime.isTerrainIngestActive());
+        boolean wantHook = ad.runtime.isInitialized()
+            && (ad.runtime.activeHooksMask() & (HostAbi.HOOK_CHUNK_LOAD | HostAbi.HOOK_CHUNK_UNLOAD)) != 0L;
+        if (!wantIngest && !wantHook) {
             return;
         }
         Level level = chunk.getLevel();
@@ -4330,18 +4382,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ChunkPos pos = chunk.getPos();
         int dim = dimensionId(level);
-        if (loaded) {
-            ad.chunkIngestTouched = true;
-            if (!ad.chunkIngestQueue.enqueueColumnLoad(
-                dim, pos.x(), pos.z(), chunk.getMinSectionY(), chunk.getMaxSectionY()
-            )) {
+        if (wantIngest) {
+            if (loaded) {
+                ad.chunkIngestTouched = true;
+                if (!ad.chunkIngestQueue.enqueueColumnLoad(
+                    dim, pos.x(), pos.z(), chunk.getMinSectionY(), chunk.getMaxSectionY()
+                )) {
+                    ad.warnIfChunkQueueOverflowed();
+                }
+            } else {
+                ad.chunkIngestQueue.enqueueColumnUnload(dim, pos.x(), pos.z());
                 ad.warnIfChunkQueueOverflowed();
             }
-        } else {
-            ad.chunkIngestQueue.enqueueColumnUnload(dim, pos.x(), pos.z());
-            ad.warnIfChunkQueueOverflowed();
         }
-        if (ad.runtime.isInitialized()) {
+        if (wantHook) {
             ad.runtime.onChunkLoadEvent(dim, pos.x(), pos.z(), loaded);
         }
     }

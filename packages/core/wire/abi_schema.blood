@@ -2020,11 +2020,11 @@ priv fn as_build_hooks() -> Vec<AbiHookSpec> {
     as_push_h(mut h, 37u8, "HOOK_LOOT_MODIFY", "", "on_loot_modify", .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "Loot drop modification hook using HF_COMBAT_LOOT_MAILBOX.")
     as_push_h(mut h, 38u8, "HOOK_CONFIG_RELOAD", "", "on_config_reload", .Shared, ABI_CAP_NONE, .Wired, "Live configuration sync reload notification.")
     as_push_h(mut h, 39u8, "HOOK_COMMAND_EXEC", "", "on_command_exec", .Server, ABI_CAP_WORLD_READ, .Wired, "Brigadier CommandDef execution callback.")
-    as_push_h(mut h, 40u8, "HOOK_TERRAIN_REBUILD", "HOOK_VESSEL_TERRAIN_REBUILD", "on_terrain_rebuild", .Client, ABI_CAP_RENDER, .SimOnly, "Terrain section rebuild dispatch hook.")
-    as_push_h(mut h, 41u8, "HOOK_TERRAIN_DRAW", "HOOK_VESSEL_TERRAIN_DRAW", "on_terrain_draw", .Client, ABI_CAP_RENDER, .SimOnly, "Terrain layer draw dispatch hook.")
-    as_push_h(mut h, 42u8, "HOOK_ENTITY_CULL", "HOOK_VESSEL_ENTITY_CULL", "on_entity_cull", .Client, ABI_CAP_RENDER, .SimOnly, "Batch entity and block-entity culling hook.")
-    as_push_h(mut h, 43u8, "HOOK_HUD_CACHE", "HOOK_VESSEL_HUD_CACHE", "on_hud_cache", .Client, ABI_CAP_RENDER | ABI_CAP_HUD, .SimOnly, "HUD offscreen cache pre-pass hook.")
-    as_push_h(mut h, 44u8, "HOOK_STATE_DEDUP", "HOOK_VESSEL_STATE_DEDUP", "on_state_dedup", .Client, ABI_CAP_RENDER, .SimOnly, "Render state deduplication boundary hook.")
+    as_push_h(mut h, 40u8, "HOOK_TERRAIN_REBUILD", "HOOK_VESSEL_TERRAIN_REBUILD", "on_terrain_rebuild", .Client, ABI_CAP_RENDER, .Wired, "Terrain section rebuild dispatch hook.")
+    as_push_h(mut h, 41u8, "HOOK_TERRAIN_DRAW", "HOOK_VESSEL_TERRAIN_DRAW", "on_terrain_draw", .Client, ABI_CAP_RENDER, .Wired, "Terrain layer draw dispatch hook.")
+    as_push_h(mut h, 42u8, "HOOK_ENTITY_CULL", "HOOK_VESSEL_ENTITY_CULL", "on_entity_cull", .Client, ABI_CAP_RENDER, .Wired, "Batch entity and block-entity culling hook.")
+    as_push_h(mut h, 43u8, "HOOK_HUD_CACHE", "HOOK_VESSEL_HUD_CACHE", "on_hud_cache", .Client, ABI_CAP_RENDER | ABI_CAP_HUD, .Wired, "HUD offscreen cache pre-pass hook.")
+    as_push_h(mut h, 44u8, "HOOK_STATE_DEDUP", "HOOK_VESSEL_STATE_DEDUP", "on_state_dedup", .Client, ABI_CAP_RENDER, .Wired, "Render state deduplication boundary hook.")
     h
 }
 

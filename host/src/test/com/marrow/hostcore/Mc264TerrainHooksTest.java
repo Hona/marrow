@@ -179,15 +179,24 @@ public final class Mc264TerrainHooksTest {
                 List<VerifyError> errs = cf.verify(patched);
                 check(errs.isEmpty(), "ClassFile.verify standalone " + internal + ": " + errs);
 
-                // 2. Chained after Mc264Hooks.patchClass + verify.
-                byte[] afterCore = Mc264Hooks.isTargetClass(internal, false)
-                    ? Mc264Hooks.patchClass(internal, raw, false, resolver)
-                    : null;
-                byte[] chained = Mc264TerrainHooks.patchClass(
-                    internal, afterCore != null ? afterCore : raw, false, resolver);
+                // 2. Full 4-way chain (Mc264Hooks -> Mc264RenderAccelHooks -> Mc264TerrainHooks -> Mc264SceneHooks).
+                byte[] cur = raw;
+                if (Mc264Hooks.isTargetClass(internal, false)) {
+                    byte[] p = Mc264Hooks.patchClass(internal, cur, false, resolver);
+                    if (p != null) cur = p;
+                }
+                if (Mc264RenderAccelHooks.isTargetClass(internal, false)) {
+                    byte[] p = Mc264RenderAccelHooks.patchClass(internal, cur, false, resolver);
+                    if (p != null) cur = p;
+                }
+                byte[] chained = Mc264TerrainHooks.patchClass(internal, cur, false, resolver);
                 check(chained != null && chained.length > 0, "chained non-null: " + internal);
+                if (Mc264SceneHooks.isTargetClass(internal, false)) {
+                    byte[] p = Mc264SceneHooks.patchClass(internal, chained, false, resolver);
+                    if (p != null) chained = p;
+                }
                 List<VerifyError> chainErrs = cf.verify(chained);
-                check(chainErrs.isEmpty(), "ClassFile.verify chained " + internal + ": " + chainErrs);
+                check(chainErrs.isEmpty(), "ClassFile.verify 4-way chained " + internal + ": " + chainErrs);
 
                 // 3. Verify every injected invokestatic matches a real public static method when compiled.
                 ClassModel pm = cf.parse(chained);

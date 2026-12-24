@@ -262,13 +262,16 @@ public final class TerrainShaderAccel {
             return true;
         }
         HostCoreRuntime rt = HostCoreAgent.Boot.activeRuntime();
-        return rt != null && (rt.activeHooksMask() & HostAbi.HOOK_WORLD_GBUFFER) != 0L;
+        if (rt != null && (rt.activeHooksMask() & HostAbi.HOOK_WORLD_GBUFFER) != 0L) {
+            return true;
+        }
+        return RenderAccelState.isEarlyHookRequested(HostAbi.HOOK_WORLD_GBUFFER);
     }
 
     /**
      * Returns {@code true} when terrain shader rewrites should run during resource reload.
-     * Also checks the mounted runtime's {@link HostAbi#HOOK_TERRAIN_DRAW} bit in case shaders
-     * reload before the adapter mirrors the hook mask onto {@link RenderpearlTerrainAccel}.
+     * Also checks the mounted runtime and {@code .clot} headers for {@link HostAbi#HOOK_TERRAIN_DRAW}
+     * in case shaders reload before the adapter mirrors the hook mask onto {@link RenderpearlTerrainAccel}.
      */
     public static boolean shouldTransformShaders() {
         if (RenderpearlTerrainAccel.DISABLE_TERRAIN_SHADER || isShaderpackOrGbufferActive()) {
@@ -278,7 +281,10 @@ public final class TerrainShaderAccel {
             return true;
         }
         HostCoreRuntime rt = HostCoreAgent.Boot.activeRuntime();
-        return rt != null && (rt.activeHooksMask() & HostAbi.HOOK_TERRAIN_DRAW) != 0L;
+        if (rt != null && (rt.activeHooksMask() & HostAbi.HOOK_TERRAIN_DRAW) != 0L) {
+            return true;
+        }
+        return RenderAccelState.isEarlyHookRequested(HostAbi.HOOK_TERRAIN_DRAW);
     }
 
     /** Hook called from {@code ShaderManager.loadShader} immediately after reading shader text. */
