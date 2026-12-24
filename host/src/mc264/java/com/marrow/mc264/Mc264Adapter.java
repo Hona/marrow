@@ -192,7 +192,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         });
         runtime.setServerCommandListener(this);
-        runtime.setPackSourceWrapper(sources -> MarrowPackResources.wrapSources(sources, runtime.getVirtualPack()));
+        runtime.setPackSourceWrapper(sources -> {
+            runtime.ensureContentLoaded();
+            return MarrowPackResources.wrapSources(sources, runtime.getVirtualPack());
+        });
+        runtime.installIntoBridge();
         active = this;
     }
 
@@ -797,6 +801,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         MarrowBlock block = new MarrowBlock(defId, props.setId(key), signalSource, outline, collision, runtime);
         Registry.register(BuiltInRegistries.BLOCK, key, block);
         for (BlockState state : block.getStateDefinition().getPossibleStates()) {
+            if (Block.BLOCK_STATE_REGISTRY.getId(state) == -1) {
+                Block.BLOCK_STATE_REGISTRY.add(state);
+            }
             state.initCache();
         }
         return block;
@@ -813,7 +820,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public MarrowBlockItem registerBlockItem(int defId, String id, Block block, Item.Properties props) {
         ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, Identifier.parse(id));
         MarrowBlockItem item = new MarrowBlockItem(defId, block, props.setId(key).useBlockDescriptionPrefix());
-        return Registry.register(BuiltInRegistries.ITEM, key, item);
+        MarrowBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, item);
+        reg.registerBlocks(Item.BY_BLOCK, reg);
+        return reg;
     }
 
     // -----------------------------------------------------------------------
