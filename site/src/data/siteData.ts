@@ -536,7 +536,7 @@ pub fn build_ember_mcnt_clot() -> Vec<u8> {
     pack.ClotBuilder.finish(move clot)
 }`,
     delta: "Flat machine defs",
-    summary: "Define blocks and machine state as plain data instead of subclassing Block and TileEntity.",
+    summary: "Porting to 26.4.1: define blocks and machine state as plain data instead of subclassing Block and TileEntity.",
     guideSlug: "coming-from-forge-1710",
   },
   {

@@ -132,7 +132,7 @@ export function ModsShowcaseBeat() {
       </div>
 
       <p className="hero-caption">
-        Captured on Marrow (Minecraft 1.21.1). Each port lives in its own repo under{" "}
+        Captured on an earlier Marrow build (Minecraft 1.21.1; current releases target 26.4.1). Each port lives in its own repo under{" "}
         <a href="https://github.com/MarrowMC" target="_blank" rel="noopener noreferrer" className="text-link">
           github.com/MarrowMC
         </a>

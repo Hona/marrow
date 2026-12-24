@@ -176,4 +176,4 @@ marrow drive shot --stage ui -o first-spark-toast.png
 
 ![First Spark advancement toast](/media/docs/first-advancement-toast.webp)
 
-Integer-aligned First Spark advancement toast rendered over vanilla 26.1.2.
+Integer-aligned First Spark advancement toast rendered on an earlier Marrow build (Minecraft 26.1.2; 26.4.1 recapture pending).

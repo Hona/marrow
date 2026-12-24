@@ -5,6 +5,9 @@ description: Leave behind Forge 1.7.10, TileEntity HashMaps, OreDictionary, GuiC
 
 ← **Coming from hub:** [compare all 16 ecosystems and search concepts](coming-from.md).
 
+> [!IMPORTANT] Minecraft 26.4.1 only
+> Marrow no longer supports Minecraft `1.7.10`, `1.21.1`, or `26.1.2`, and it does not load Forge JARs or run existing `1.7.10` modpacks. Earlier multi-version support (Java 8, JNI, and `MVMAP`) was removed from `main` and archived on [`archive/legacy-multi-version`](https://github.com/MarrowMC/marrow/tree/archive/legacy-multi-version). Use this guide to rewrite a Forge `1.7.10` mod in Blood for Minecraft `26.4.1`.
+
 This guide translates Forge `1.7.10` concepts to Marrow on unmodified vanilla Minecraft `26.4.1` (JDK 25 FFM, SDK v3) with zero Forge, ASM, Mixin, or LWJGL3ify.
 
 ## At a glance
@@ -20,7 +23,7 @@ This guide translates Forge `1.7.10` concepts to Marrow on unmodified vanilla Mi
 | GuiContainer + Container | `kit_vanilla` + `marrow.Ui` | Immediate-mode 9-slice stone or dark-slate screens; no UV sheet math. |
 | LWJGL 2 / RetroFuturaGradle | `marrow` CLI + `marrow-agent-core.jar` (JDK 25 FFM) | No Gradle or LWJGL 2; `26.4.1` uses SDL3 and `marrow.Input` key/action reads. |
 
-## 1. One codebase for Minecraft 26.4.1 {#one-codebase}
+## 1. Targeting Minecraft 26.4.1 {#one-codebase}
 
 Instead of `@Mod` annotations and a separate `1.7.10` fork, declare `sdk:` and `mc: ["26.4.1"]` in `marrow.blood`. Because Minecraft `26.4.1` is unobfuscated, `marrow-agent-core.jar` needs no mapping table and bridges the 10-function native C ABI over JDK 25 FFM.
 

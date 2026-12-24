@@ -246,13 +246,13 @@ export function ShaderWipeBeat() {
 
       <div className="hero-caption-stack">
         <p className={`hero-caption ${isBsl ? "" : "is-hidden"}`} aria-hidden={!isBsl || undefined}>
-          Live BSL v10.1.1: volumetric clouds match Iris.
+          BSL v10.1.1 vs Iris (earlier Minecraft 1.21.1 OpenGL capture).
         </p>
         <p className={`hero-caption ${isMakeup ? "" : "is-hidden"}`} aria-hidden={!isMakeup || undefined}>
-          Live MakeUp 9.6b: Iris vs Marrow.
+          MakeUp 9.6b vs Iris (earlier Minecraft 1.21.1 OpenGL capture).
         </p>
         <p className={`hero-caption ${isCompare ? "" : "is-hidden"}`} aria-hidden={!isCompare || undefined}>
-          Built-in color-grading presets on Minecraft 26.1.2.
+          Built-in color-grading presets (earlier Minecraft 26.1.2 capture).
         </p>
         <p className={`hero-caption ${isDrawer ? "" : "is-hidden"}`} aria-hidden={!isDrawer || undefined}>
           Press B for 30 built-in presets.

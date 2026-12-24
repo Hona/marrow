@@ -9,7 +9,8 @@
 <p align="center">
   Native Blood execution, compact <code>.clot</code> modpacks, and deny-by-default sandboxing.<br />
   Attaches directly to unmodified vanilla Minecraft with zero Forge, Fabric, NeoForge, ASM, or Mixin.<br />
-  <code>main</code> targets latest stable Minecraft <strong>26.4.1</strong> (JDK 25), with one LTS track planned starting at 27.1.
+  <code>main</code> targets latest stable Minecraft <strong>26.4.1</strong> only (JDK 25), with one LTS track planned starting at 27.1.<br />
+  Earlier 1.7.10, 1.21.1, and 26.1.2 multi-version support (Java 8, JNI, MVMAP) is no longer supported and is archived on <a href="https://github.com/MarrowMC/marrow/tree/archive/legacy-multi-version"><code>archive/legacy-multi-version</code></a>.
 </p>
 
 <p align="center">
@@ -27,10 +28,10 @@
 <p align="center">
   <img src="site/public/media/standalone-sunset-comp.webp" alt="Ember Shrine at sunset on unmodified vanilla Minecraft 26.1.2 running standalone Marrow with Bloodstream's built-in Complementary Reimagined grading preset" />
 </p>
-<p align="center"><sub>Captured on standalone Marrow running on unmodified vanilla Minecraft 26.1.2 using Bloodstream's built-in Complementary Reimagined single-pass LDR grading preset.</sub></p>
+<p align="center"><sub>Captured on an earlier standalone Marrow build (unmodified vanilla Minecraft 26.1.2; 26.4.1 recapture pending) using Bloodstream's built-in Complementary Reimagined single-pass LDR grading preset.</sub></p>
 
 <details>
-<summary>Compare Vanilla vs. Bloodstream and live standalone captures (Minecraft 1.7.10 and 26.1.2)</summary>
+<summary>Compare Vanilla vs. Bloodstream and earlier standalone captures (Minecraft 26.1.2)</summary>
 <br />
 <table>
   <tr>
@@ -39,20 +40,17 @@
   </tr>
   <tr>
     <td><img src="site/public/media/standalone-drawer.webp" alt="Bloodstream live in-game shader drawer showing Off and 30 built-in presets beside the Ember Shrine on unmodified vanilla Minecraft 26.1.2" /><br /><sub><strong>Bloodstream drawer:</strong> switch between Off (default) and 30 built-in LDR grading presets over a live, unblurred world.</sub></td>
-    <td><img src="site/public/media/standalone-1710-factory.webp" alt="Unmodified vanilla Minecraft 1.7.10 running an 18-mod cross-mod factory in world at 305 FPS on Java 8 with zero Forge" /><br /><sub><strong>Vanilla 1.7.10 (Java 8):</strong> 18-mod cross-mod factory running live in world at 305 FPS with zero Forge.</sub></td>
+    <td><img src="site/public/media/standalone-laserio-gui.webp" alt="Classic stone Laser Node North screen with six-face tabs and docked Holder drawer preview on unmodified vanilla Minecraft 26.1.2" /><br /><sub><strong>Classic stone screens:</strong> Laser Node screen preview with six-face tabs and docked Holder drawer.</sub></td>
   </tr>
   <tr>
     <td><img src="site/public/media/standalone-showcase-dark.webp" alt="Dark-slate Ember Forge machine screen with gauges and side I/O grid beside the Marrow Inspector drawer and Probe HUD on unmodified vanilla Minecraft 26.1.2" /><br /><sub><strong>Minecraft-native UI kits:</strong> integer-snapped dark-slate showcase screen, Inspector, and Probe HUD.</sub></td>
     <td><img src="site/public/media/standalone-laserio-beams.webp" alt="Early LaserIO preview showing depth-occluded dual-core beams on unmodified vanilla Minecraft 26.1.2" /><br /><sub><strong>LaserIO (unofficial port):</strong> depth-occluded dual-core laser beams rendered in Blood (preview capture).</sub></td>
   </tr>
-  <tr>
-    <td colspan="2" align="center"><img src="site/public/media/standalone-laserio-gui.webp" alt="Classic stone Laser Node North screen with six-face tabs and docked Holder drawer preview on unmodified vanilla Minecraft 26.1.2" /><br /><sub><strong>Classic stone screens:</strong> Laser Node screen preview with six-face tabs and docked Holder drawer.</sub></td>
-  </tr>
 </table>
-<p align="center"><sub>All stills captured directly on standalone Marrow running on unmodified vanilla Minecraft.</sub></p>
+<p align="center"><sub>Earlier standalone Marrow captures on unmodified vanilla Minecraft 26.1.2 (26.4.1 recaptures in progress).</sub></p>
 </details>
 
-> **Media & benchmark note:** All stills and videos are captured directly on standalone Marrow running on unmodified vanilla Minecraft (`1.7.10`, `1.21.1`, and `26.1.2`) with zero Forge, Fabric, NeoForge, ASM, or Mixin. Earlier shader FPS runs captured inside NeoForge with Sodium are excluded from standalone claims.
+> **Version & media note:** Marrow targets Minecraft `26.4.1` only and does not load Forge, Fabric, or NeoForge JARs. Earlier multi-version support (`1.7.10`, `1.21.1`, and `26.1.2`, plus Java 8, JNI, and `MVMAP`) was removed from `main` and archived on [`archive/legacy-multi-version`](https://github.com/MarrowMC/marrow/tree/archive/legacy-multi-version). The stills above were captured on earlier standalone Marrow builds on unmodified vanilla Minecraft `26.1.2` (`26.4.1` recaptures are in progress).
 
 ## Why Marrow
 

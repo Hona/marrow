@@ -3,7 +3,7 @@ title: Quickstart
 description: Install the Marrow CLI onto PATH, verify your setup, attach to vanilla Minecraft, and scaffold a tested mod in a minute.
 ---
 
-Marrow targets the latest stable Minecraft Java Edition release: unmodified vanilla **Minecraft `26.4.1`** (JDK 25, FFM only), with no other mod loader, Gradle wrapper, or mapping cache. Players only need **JDK 25** (and PrismLauncher); mod authors building from source also need Blood `0.0.22` and Git. Marrow follows a two-track policy (`latest` plus one `lts` drop for fixes starting at `27.1`; see [VERSIONING.md](https://github.com/MarrowMC/marrow/blob/main/site/docs/specs/VERSIONING.md)).
+Marrow targets the latest stable Minecraft Java Edition release: unmodified vanilla **Minecraft `26.4.1`** (JDK 25, FFM only), with no other mod loader, Gradle wrapper, or mapping cache. Players only need **JDK 25** (and PrismLauncher); mod authors building from source also need Blood `0.0.22` and Git. Marrow follows a two-track policy (`latest` plus one `lts` drop for fixes starting at `27.1`; see [VERSIONING.md](https://github.com/MarrowMC/marrow/blob/main/site/docs/specs/VERSIONING.md)). Earlier multi-version support for `1.7.10`, `1.21.1`, and `26.1.2` (Java 8, JNI, and `MVMAP`) is no longer supported and is archived on [`archive/legacy-multi-version`](https://github.com/MarrowMC/marrow/tree/archive/legacy-multi-version).
 
 ## 1. Install the CLI {#install-cli}
 

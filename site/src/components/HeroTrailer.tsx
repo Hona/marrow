@@ -396,7 +396,7 @@ export function HeroTrailer() {
       </div>
 
       <p className="hero-caption">
-        Captured on Marrow (Minecraft {HERO_TRAILER.mcVersion}) · Music: {HERO_TRAILER.musicCredit}
+        Earlier build (Minecraft {HERO_TRAILER.mcVersion}); current releases target 26.4.1 only · Music: {HERO_TRAILER.musicCredit}
       </p>
     </div>
   );

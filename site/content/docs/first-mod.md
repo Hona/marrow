@@ -163,4 +163,4 @@ Start Minecraft with `--agent --headless` using your `pack.clot`, verify the `co
 
 ![Coordinates HUD panel (top-left)](/media/docs/first-mod-coords-hud.webp)
 
-Live Position HUD panel rendered over unmodified vanilla Minecraft 1.21.1.
+Position HUD panel rendered on an earlier standalone Marrow build (Minecraft 1.21.1; 26.4.1 recapture pending).

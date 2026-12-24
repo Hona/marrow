@@ -174,7 +174,7 @@ Play the recorded impact right here. No manual aiming, screen recorder, or windo
 
 ![Ember Blade: crimson slash](/media/docs/first-weapon-crimson.webm)
 
-Fixed-step crimson slash burst recorded headlessly on vanilla 26.1.2.
+Fixed-step crimson slash burst recorded headlessly on an earlier Marrow build (Minecraft 26.1.2; 26.4.1 recapture pending).
 
 ## 6. Change one line: crimson → ice blue {#tweak}
 

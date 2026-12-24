@@ -60,7 +60,7 @@ export function HomePage() {
             <div className="hero-lead">
               <h1 className="hero-title">A Minecraft mod loader built in Blood</h1>
               <p className="hero-sub">
-                Mods compile to native code and pack into a single file, with shaderpacks and live reload built in.
+                Mods compile to native code and pack into a single file, with shaderpacks and live reload built in. Targets Minecraft 26.4.1 only.
               </p>
             </div>
             <div className="hero-actions">
@@ -222,10 +222,10 @@ export function HomePage() {
 
           <div className="sec-head" style={{ marginTop: 56 }}>
             <h3 className="sec-title" style={{ fontSize: "clamp(19px, 2vw, 24px)" }}>
-              Frame rate on Minecraft 1.21.1
+              Frame rate on Minecraft 1.21.1 (archived build)
             </h3>
             <p className="sec-sub">
-              On OpenGL 1.21.1, Marrow with Vessel beats stock Minecraft and still trails Sodium and Iris. These are preliminary 10 s unified-probe runs while we move the renderer to Vulkan and Metal on 26.4.1.
+              On our archived OpenGL 1.21.1 build, Marrow with Vessel beat stock Minecraft and trailed Sodium and Iris. Current releases target Minecraft 26.4.1 only on Vulkan and Metal; 26.4.1 benchmarks are pending.
             </p>
           </div>
           <LiveBenchBeat />

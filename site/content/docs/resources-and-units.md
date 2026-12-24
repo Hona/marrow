@@ -22,7 +22,7 @@ Simulation math always runs in integer base units so nothing ever drifts or lose
 
 ## Create keys and stacks {#keys}
 
-`resource.ResourceKind` covers all eight domains (`Item`, `Fluid`, `Chemical`, `Energy`, `Heat`, `Redstone`, `Mana`, `Experience`). For cross-mod string identity, use `content.CanonicalKey` (`(kind: u8, id_hash: u64)` where `id_hash = xxh64("namespace:path", 0)` and bare names normalize to `minecraft:<path>`), and pair non-empty item metadata with `component.ComponentInternTable` (`MCP1` lossless patches, `!removed` tombstones, and the `1.7.10` NBT bridge). See [Data components and legacy NBT](data-components-and-nbt.md). Use `checked_add_i64` and `sat_sub_i64` whenever adding or draining stacks so overflow is impossible.
+`resource.ResourceKind` covers all eight domains (`Item`, `Fluid`, `Chemical`, `Energy`, `Heat`, `Redstone`, `Mana`, `Experience`). For cross-mod string identity, use `content.CanonicalKey` (`(kind: u8, id_hash: u64)` where `id_hash = xxh64("namespace:path", 0)` and bare names normalize to `minecraft:<path>`), and pair non-empty item metadata with `component.ComponentInternTable` (`MCP1` lossless patches, `!removed` tombstones, and the legacy `1.7.10` NBT import converter). See [Data components and legacy NBT](data-components-and-nbt.md). Use `checked_add_i64` and `sat_sub_i64` whenever adding or draining stacks so overflow is impossible.
 
 ```blood title=ember/units.blood
 namespace ember

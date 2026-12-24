@@ -110,7 +110,7 @@ export function DownloadPage() {
       <div className="cat-page dl-page">
         <header className="dl-head">
           <h1 className="cat-title">Download</h1>
-          <p className="cat-sub">For Minecraft {mc}</p>
+          <p className="cat-sub">For Minecraft {mc} only</p>
         </header>
 
         {/* Launcher placeholder */}
@@ -281,6 +281,13 @@ export function DownloadPage() {
             </ul>
           )}
 
+          <p className="dl-footnote">
+            Earlier 1.7.10, 1.21.1, and 26.1.2 multi-version support is no longer maintained and is archived on{" "}
+            <a href="https://github.com/MarrowMC/marrow/tree/archive/legacy-multi-version" target="_blank" rel="noopener noreferrer">
+              GitHub
+            </a>
+            . Marrow does not load Forge, Fabric, or NeoForge JARs.
+          </p>
         </section>
       </div>
     </div>

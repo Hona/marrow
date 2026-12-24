@@ -10,7 +10,7 @@ description: Add the Ember Pickaxe and an energy-shielded Ember Chestplate with 
 
 ## 1. Where every file lives {#files}
 
-Keep item definitions and combat helpers in `ember/gear.blood`, unit tests in `ember/gear_tests.blood`, and standard textures and models under `assets/ember/`. Identify items across mods with `content.CanonicalKey` (`(kind, id_hash)` using `xxh64("namespace:path", 0)`), and store durability, enchantments, lore, and `!removed` tombstones in `component.ComponentInternTable` (`MCP1` lossless patches with a `1.7.10` NBT bridge). See [Data components and legacy NBT](data-components-and-nbt.md).
+Keep item definitions and combat helpers in `ember/gear.blood`, unit tests in `ember/gear_tests.blood`, and standard textures and models under `assets/ember/`. Identify items across mods with `content.CanonicalKey` (`(kind, id_hash)` using `xxh64("namespace:path", 0)`), and store durability, enchantments, lore, and `!removed` tombstones in `component.ComponentInternTable` (`MCP1` lossless patches with a legacy `1.7.10` NBT import converter). See [Data components and legacy NBT](data-components-and-nbt.md).
 
 :::files
 - `ember/`

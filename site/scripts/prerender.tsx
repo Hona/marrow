@@ -357,7 +357,7 @@ function buildLlmsTxt(): string {
 16. \`marrow.SimHost\`: deterministic in-memory test layer providing all 15 SDK v3 services without a JVM.
 
 ## Platform & Bundled Modules
-- **Minecraft 26.4.1 (JDK 25 FFM):** attach directly to unmodified vanilla via \`marrow-agent-core.jar\` (typed \`com.marrow.mc264\` + \`java.lang.classfile\` hooks, zero Forge, Fabric, Mixin, ASM, or JNI).
+- **Minecraft 26.4.1 only (JDK 25 FFM):** attach directly to unmodified vanilla via \`marrow-agent-core.jar\` (typed \`com.marrow.mc264\` + \`java.lang.classfile\` hooks, zero Forge, Fabric, Mixin, ASM, or JNI). Earlier multi-version support for 1.7.10, 1.21.1, and 26.1.2 (Java 8, JNI, MVMAP) is dropped and archived on \`archive/legacy-multi-version\`; Marrow does not load Forge, Fabric, or NeoForge JARs.
 - **CLI (\`cli\`, ${CLI_COMMAND_COUNT} commands):** ${CLI_COMMANDS.map((c) => `\`${c}\``).join(", ")}.
 - **Bloodstream ([MarrowMC/bloodstream](https://github.com/MarrowMC/bloodstream)):** ${SITE_COUNTS.gradingPresets} built-in instant-swap grading presets plus a GLSL \`330\`/\`410\` Core compiler for external OptiFine and Iris \`.zip\` shaderpacks.
 - **Vessel & Mod Ports:** performance modules ([MarrowMC/vessel](https://github.com/MarrowMC/vessel)) and five unofficial ports (\`LaserIO\`, \`JEI\`, \`Refined Storage 2\`, \`Ender IO\`, \`Mekanism\`) live under https://github.com/MarrowMC.
