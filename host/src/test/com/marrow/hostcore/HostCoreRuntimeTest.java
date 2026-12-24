@@ -54,6 +54,7 @@ public final class HostCoreRuntimeTest {
             testOnWorldSaveSyncsWorldDirConfig(tmp);
             testClotSlotLimit256AndOrderIndependentPackHash(tmp);
             testIssue155LiveSdkHostBridges(tmp);
+            testIssue153CmdNetSendRoutingAndRoundTrip(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -1326,6 +1327,323 @@ public final class HostCoreRuntimeTest {
         }
         checkEq(0L, srvRt.redstoneMirrorRingAddress(), "redstone mirror ring cleared on shutdown");
         checkEq(0L, srvRt.redstoneActionRingAddress(), "redstone action ring cleared on shutdown");
+    }
+
+    private static void pushRawPacketArena(
+        OffHeapRegion arena, long halfOff, long chanHash, int senderOrTarget, byte[] body
+    ) {
+        long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
+        long w = arena.loadLongAcquire(halfOff + HostAbi.RING_WRITE_OFF);
+        long dataBase = halfOff + HostAbi.RING_DATA_OFF;
+        long pos = Long.remainderUnsigned(w, dataBytes);
+        byte[] hdr = new byte[(int) HostAbi.PACKET_HEADER_BYTES];
+        ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(0, chanHash)
+            .putInt(8, senderOrTarget)
+            .putInt(12, body.length);
+        for (int i = 0; i < hdr.length; i++) {
+            arena.putByte(dataBase + ((pos + i) % dataBytes), hdr[i]);
+        }
+        long pPos = pos + hdr.length;
+        for (int i = 0; i < body.length; i++) {
+            arena.putByte(dataBase + ((pPos + i) % dataBytes), body[i]);
+        }
+        long step = HostAbi.PACKET_HEADER_BYTES + ((body.length + 7L) & ~7L);
+        arena.storeLongRelease(halfOff + HostAbi.RING_WRITE_OFF, w + step);
+    }
+
+    private static byte[] encodeTrackingPayload(int dim, int cx, int cz) {
+        byte[] out = new byte[HostCoreRuntime.NET_SEND_TRACKING_BYTES];
+        ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(0, dim)
+            .putInt(4, cx)
+            .putInt(8, cz);
+        return out;
+    }
+
+    private static boolean hasDiag(HostCoreRuntime rt, String code, HostDiagRing.Severity sev) {
+        for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+            if (code.equals(e.code()) && e.severity() == sev) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void testIssue153CmdNetSendRoutingAndRoundTrip(Path tmp) throws Exception {
+        final class SentS2c {
+            final boolean tracking;
+            final long playerId;
+            final int dim;
+            final int cx;
+            final int cz;
+            final String channel;
+            final byte[] data;
+            SentS2c(boolean tracking, long playerId, int dim, int cx, int cz, String channel, byte[] data) {
+                this.tracking = tracking;
+                this.playerId = playerId;
+                this.dim = dim;
+                this.cx = cx;
+                this.cz = cz;
+                this.channel = channel;
+                this.data = data;
+            }
+        }
+        final class SentC2s {
+            final String channel;
+            final byte[] data;
+            SentC2s(String channel, byte[] data) {
+                this.channel = channel;
+                this.data = data;
+            }
+        }
+
+        byte[] empty = new byte[0];
+        byte[] bell0 = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_NET_SEND, 0, empty, 0, 0);
+
+        // 1. Dedicated server S2C + remote client C2S routing and full round-trip framing.
+        MockBackend srvB = new MockBackend();
+        srvB.hooksMask = HostAbi.HOOK_NET_C2S;
+        MockBackend cliB = new MockBackend();
+        cliB.hooksMask = HostAbi.HOOK_NET_S2C;
+        HostCoreRuntime srv = new HostCoreRuntime(srvB, tmp.resolve("i153-srv"), HostAbi.MC_26_4_1, true, false, true);
+        HostCoreRuntime cli = new HostCoreRuntime(cliB, tmp.resolve("i153-cli"), HostAbi.MC_26_4_1, true, false, false);
+        try {
+            srv.init(0L);
+            cli.init(0L);
+
+            // 1a. No sender installed -> ERROR diagnostic and false return (never silently dropped).
+            check(!srv.handleServerNetSendCommand(0, empty, 0, 0), "i153: server CMD_NET_SEND without sender returns false");
+            check(hasDiag(srv, "NET_S2C_NO_SENDER", HostDiagRing.Severity.ERROR), "i153: NET_S2C_NO_SENDER logged as ERROR");
+            check(!cli.handleClientNetSendCommand(0, empty, 0, 0), "i153: client CMD_NET_SEND without sender returns false");
+            check(hasDiag(cli, "NET_C2S_NO_SENDER", HostDiagRing.Severity.ERROR), "i153: NET_C2S_NO_SENDER logged as ERROR");
+
+            // 1b. Default sender install/clear does not clobber explicit sender.
+            List<SentS2c> s2cSent = new ArrayList<>();
+            HostCoreRuntime.NetS2cSender s2cDefault = new HostCoreRuntime.NetS2cSender() {
+                @Override
+                public boolean sendS2c(long playerEntityId, String channel, byte[] payload, int off, int len) {
+                    s2cSent.add(new SentS2c(false, playerEntityId, 0, 0, 0, channel,
+                        Arrays.copyOfRange(payload, off, off + len)));
+                    return true;
+                }
+                @Override
+                public boolean sendS2cTracking(int dim, int cx, int cz, String channel, byte[] payload, int off, int len) {
+                    s2cSent.add(new SentS2c(true, 0L, dim, cx, cz, channel,
+                        Arrays.copyOfRange(payload, off, off + len)));
+                    return true;
+                }
+            };
+            HostCoreRuntime.NetS2cSender s2cOther = (p, ch, b, o, l) -> true;
+            srv.setNetS2cSender(s2cOther);
+            srv.installDefaultNetS2cSender(s2cDefault);
+            check(srv.netS2cSender() == s2cOther, "i153: installDefaultNetS2cSender preserves explicit sender");
+            srv.clearDefaultNetS2cSender(s2cDefault);
+            check(srv.netS2cSender() == s2cOther, "i153: clearDefaultNetS2cSender preserves explicit sender");
+            srv.setNetS2cSender(null);
+            srv.installDefaultNetS2cSender(s2cDefault);
+            check(srv.netS2cSender() == s2cDefault, "i153: installDefaultNetS2cSender installs when unset");
+
+            List<SentC2s> c2sSent = new ArrayList<>();
+            HostCoreRuntime.NetC2sSender c2sDefault = (channel, payload, off, len) -> {
+                c2sSent.add(new SentC2s(channel, Arrays.copyOfRange(payload, off, off + len)));
+                return true;
+            };
+            cli.installDefaultNetC2sSender(c2sDefault);
+            check(cli.netC2sSender() == c2sDefault, "i153: installDefaultNetC2sSender installs when unset");
+
+            // 1c. Interleaved S2C: player(7), tracking(-1,12,-34), tracking(1,-5,99), all(0), broadcast(-1), direct channel.
+            long chA = Xxh64.hash("demo:alpha");
+            long chB = Xxh64.hash("demo:beta");
+            long chCt = Xxh64.hash(ContainerTransfer.CHANNEL);
+            OffHeapRegion srvArena = srv.packetArena();
+            pushRawPacketArena(srvArena, HostAbi.PACKET_S2C_OFF, chA, 7, "p7".getBytes(StandardCharsets.UTF_8));
+            pushRawPacketArena(srvArena, HostAbi.PACKET_S2C_OFF, chB, HostCoreRuntime.NET_TARGET_TRACKING, "t1".getBytes(StandardCharsets.UTF_8));
+            pushRawPacketArena(srvArena, HostAbi.PACKET_S2C_OFF, chB, HostCoreRuntime.NET_TARGET_TRACKING, "t2".getBytes(StandardCharsets.UTF_8));
+            pushRawPacketArena(srvArena, HostAbi.PACKET_S2C_OFF, chA, 0, "all0".getBytes(StandardCharsets.UTF_8));
+            pushRawPacketArena(srvArena, HostAbi.PACKET_S2C_OFF, chA, HostCoreRuntime.NET_TARGET_BROADCAST, "allF".getBytes(StandardCharsets.UTF_8));
+            pushRawPacketArena(srvArena, HostAbi.PACKET_S2C_OFF, chCt, 9, "ct".getBytes(StandardCharsets.UTF_8));
+
+            byte[] trk1 = encodeTrackingPayload(-1, 12, -34);
+            byte[] trk2 = encodeTrackingPayload(1, -5, 99);
+            byte[] bellT1 = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_NET_SEND, HostCoreRuntime.NET_SEND_FLAG_TRACKING, trk1, 0, trk1.length);
+            byte[] bellT2 = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_NET_SEND, HostCoreRuntime.NET_SEND_FLAG_TRACKING, trk2, 0, trk2.length);
+            check(srv.rings().serverCmd.tryPush(bell0, 0, bell0.length), "i153: push bell0");
+            check(srv.rings().serverCmd.tryPush(bellT1, 0, bellT1.length), "i153: push bellT1");
+            check(srv.rings().serverCmd.tryPush(bellT2, 0, bellT2.length), "i153: push bellT2");
+            check(srv.rings().serverCmd.tryPush(bell0, 0, bell0.length), "i153: push bell0 (all0)");
+            check(srv.rings().serverCmd.tryPush(bell0, 0, bell0.length), "i153: push bell0 (allF)");
+            check(srv.rings().serverCmd.tryPush(bell0, 0, bell0.length), "i153: push bell0 (ct)");
+            srv.drainServerCommands();
+
+            checkEq(6, s2cSent.size(), "i153: all 6 S2C packets dispatched");
+            check(!s2cSent.get(0).tracking && s2cSent.get(0).playerId == 7L
+                && HostCoreRuntime.CHANNEL_MARROW_RAW.equals(s2cSent.get(0).channel), "i153: pkt0 player 7 marrow:raw");
+            check(s2cSent.get(1).tracking && s2cSent.get(1).dim == -1 && s2cSent.get(1).cx == 12 && s2cSent.get(1).cz == -34,
+                "i153: pkt1 tracking (-1, 12, -34)");
+            check(s2cSent.get(2).tracking && s2cSent.get(2).dim == 1 && s2cSent.get(2).cx == -5 && s2cSent.get(2).cz == 99,
+                "i153: pkt2 tracking (1, -5, 99)");
+            check(!s2cSent.get(3).tracking && s2cSent.get(3).playerId == 0L, "i153: pkt3 broadcast 0");
+            check(!s2cSent.get(4).tracking && s2cSent.get(4).playerId == 0L, "i153: pkt4 broadcast NET_TARGET_BROADCAST -> 0");
+            check(!s2cSent.get(5).tracking && s2cSent.get(5).playerId == 9L
+                && ContainerTransfer.CHANNEL.equals(s2cSent.get(5).channel)
+                && Arrays.equals("ct".getBytes(StandardCharsets.UTF_8), s2cSent.get(5).data),
+                "i153: pkt5 direct ContainerTransfer channel");
+
+            // Round-trip S2C frames into client via decodeAndEnqueueRemotePayload (Mc264Adapter.onClientCustomPayload path).
+            for (SentS2c s : s2cSent) {
+                check(cli.decodeAndEnqueueRemotePayload(true, 0L, s.channel, s.data), "i153: client decode S2C " + s.channel);
+            }
+            cli.onClientTick(null, HostAbi.MC_26_4_1);
+            checkEq(1, countHook(cliB, HostAbi.HOOK_NET_S2C), "i153: decoded S2C triggers HOOK_NET_S2C");
+
+            long[] meta = new long[3];
+            String[] expBodies = { "p7", "t1", "t2", "all0", "allF", "ct" };
+            long[] expChans = { chA, chB, chB, chA, chA, chCt };
+            long[] expPeers = { 7L, 0L, 0L, 0L, 0L, 0L };
+            for (int i = 0; i < expBodies.length; i++) {
+                byte[] got = cli.popAnyPacketArena(true, meta);
+                check(got != null && Arrays.equals(expBodies[i].getBytes(StandardCharsets.UTF_8), got),
+                    "i153: client decoded body #" + i);
+                checkEq(expChans[i], meta[2], "i153: client decoded chanHash #" + i);
+                checkEq(expPeers[i], meta[0], "i153: client decoded peer #" + i);
+            }
+            check(cli.popAnyPacketArena(true, meta) == null, "i153: client S2C ring drained");
+
+            // 1d. C2S round-trip with authoritative sender override and 32,767 B wire limit.
+            OffHeapRegion cliArena = cli.packetArena();
+            pushRawPacketArena(cliArena, HostAbi.PACKET_C2S_OFF, chA, 999, "hello-srv".getBytes(StandardCharsets.UTF_8));
+            check(cli.rings().clientCmd.tryPush(bell0, 0, bell0.length), "i153: push client bell0");
+            cli.drainClientCommands();
+            checkEq(1, c2sSent.size(), "i153: 1 C2S packet sent");
+            check(HostCoreRuntime.CHANNEL_MARROW_RAW.equals(c2sSent.get(0).channel), "i153: C2S uses marrow:raw");
+            check(srv.decodeAndEnqueueRemotePayload(false, 42L, c2sSent.get(0).channel, c2sSent.get(0).data),
+                "i153: server decodes C2S marrow:raw");
+            byte[] srvGot = srv.popAnyPacketArena(false, meta);
+            check(Arrays.equals("hello-srv".getBytes(StandardCharsets.UTF_8), srvGot), "i153: server decoded C2S body");
+            checkEq(chA, meta[2], "i153: server decoded C2S chanHash");
+            checkEq(42L, meta[0], "i153: server overwrites spoofed sender 999 with 42");
+
+            // Exact C2S max wire boundary: 32,751 B body + 16 B header = 32,767 B (accepted); 32,752 B body (rejected).
+            c2sSent.clear();
+            byte[] maxBody = new byte[HostCoreRuntime.MAX_C2S_PAYLOAD_BYTES - (int) HostAbi.PACKET_HEADER_BYTES];
+            Arrays.fill(maxBody, (byte) 0x5A);
+            pushRawPacketArena(cliArena, HostAbi.PACKET_C2S_OFF, chA, 1, maxBody);
+            check(cli.handleClientNetSendCommand(0, empty, 0, 0), "i153: exact 32,767 B C2S wire accepted");
+            checkEq(1, c2sSent.size(), "i153: exact max C2S sent");
+            checkEq(HostCoreRuntime.MAX_C2S_PAYLOAD_BYTES, c2sSent.get(0).data.length, "i153: exact max C2S wire len");
+
+            c2sSent.clear();
+            byte[] overBody = new byte[maxBody.length + 1];
+            pushRawPacketArena(cliArena, HostAbi.PACKET_C2S_OFF, chA, 1, overBody);
+            check(!cli.handleClientNetSendCommand(0, empty, 0, 0), "i153: 32,768 B C2S wire rejected");
+            checkEq(0, c2sSent.size(), "i153: oversized C2S not passed to sender");
+            check(hasDiag(cli, "NET_C2S_TOO_LARGE", HostDiagRing.Severity.ERROR), "i153: NET_C2S_TOO_LARGE ERROR");
+
+            // 1e. Malformed CMD_NET_SEND and sender failure diagnostics.
+            check(!srv.handleServerNetSendCommand(0x4, empty, 0, 0), "i153: unknown S2C flags rejected");
+            check(hasDiag(srv, "NET_S2C_BAD_FLAGS", HostDiagRing.Severity.ERROR), "i153: NET_S2C_BAD_FLAGS ERROR");
+            check(!srv.handleServerNetSendCommand(HostCoreRuntime.NET_SEND_FLAG_TRACKING, new byte[8], 0, 8),
+                "i153: short tracking payload rejected");
+            check(hasDiag(srv, "NET_S2C_BAD_TRACKING", HostDiagRing.Severity.ERROR), "i153: NET_S2C_BAD_TRACKING ERROR");
+            check(!srv.handleServerNetSendCommand(HostCoreRuntime.NET_SEND_FLAG_TRACKING, trk1, 0, trk1.length),
+                "i153: tracking CMD_NET_SEND without queued packet rejected");
+            check(hasDiag(srv, "NET_S2C_TRACKING_MISSING", HostDiagRing.Severity.ERROR), "i153: NET_S2C_TRACKING_MISSING ERROR");
+            check(!cli.handleClientNetSendCommand(1, empty, 0, 0), "i153: client non-zero flags rejected");
+            check(hasDiag(cli, "NET_C2S_BAD_CMD", HostDiagRing.Severity.ERROR), "i153: NET_C2S_BAD_CMD ERROR");
+
+            srv.setNetS2cSender((p, ch, b, o, l) -> false);
+            pushRawPacketArena(srvArena, HostAbi.PACKET_S2C_OFF, chA, 7, "fail".getBytes(StandardCharsets.UTF_8));
+            check(!srv.handleServerNetSendCommand(0, empty, 0, 0), "i153: sender returning false returns false");
+            check(hasDiag(srv, "NET_S2C_SEND_FAIL", HostDiagRing.Severity.ERROR), "i153: NET_S2C_SEND_FAIL ERROR");
+
+            srv.setNetS2cSender((p, ch, b, o, l) -> { throw new IllegalStateException("boom"); });
+            pushRawPacketArena(srvArena, HostAbi.PACKET_S2C_OFF, chA, 7, "boom".getBytes(StandardCharsets.UTF_8));
+            check(!srv.handleServerNetSendCommand(0, empty, 0, 0), "i153: throwing sender returns false");
+            check(hasDiag(srv, "NET_S2C_SENDER_FAIL", HostDiagRing.Severity.ERROR), "i153: NET_S2C_SENDER_FAIL ERROR");
+
+            cli.clearDefaultNetC2sSender(c2sDefault);
+            check(cli.netC2sSender() == null, "i153: clearDefaultNetC2sSender clears default");
+        } finally {
+            srv.shutdown();
+            cli.shutdown();
+        }
+
+        // 2. Singleplayer (isLocalOnly == true): no wire send, no double delivery.
+        MockBackend spB = new MockBackend();
+        spB.hooksMask = HostAbi.HOOK_NET_S2C;
+        HostCoreRuntime sp = new HostCoreRuntime(spB, tmp.resolve("i153-sp"), HostAbi.MC_26_4_1, true, false, false);
+        try {
+            sp.init(0L);
+            AtomicInteger wireS2c = new AtomicInteger();
+            AtomicInteger wireC2s = new AtomicInteger();
+            sp.installDefaultNetS2cSender(new HostCoreRuntime.NetS2cSender() {
+                @Override
+                public boolean sendS2c(long p, String ch, byte[] b, int o, int l) { wireS2c.incrementAndGet(); return true; }
+                @Override
+                public boolean isLocalOnly() { return true; }
+                @Override
+                public boolean sharesLocalPacketArena() { return true; }
+            });
+            sp.installDefaultNetC2sSender(new HostCoreRuntime.NetC2sSender() {
+                @Override
+                public boolean sendC2s(String ch, byte[] b, int o, int l) { wireC2s.incrementAndGet(); return true; }
+                @Override
+                public boolean isLocalOnly() { return true; }
+            });
+            long ch = Xxh64.hash("demo:sp");
+            pushRawPacketArena(sp.packetArena(), HostAbi.PACKET_S2C_OFF, ch, 1, "sp-s2c".getBytes(StandardCharsets.UTF_8));
+            check(sp.handleServerNetSendCommand(0, empty, 0, 0), "i153: sp S2C local-only ok");
+            checkEq(0, wireS2c.get(), "i153: sp S2C skips wire");
+            check(Arrays.equals("sp-s2c".getBytes(StandardCharsets.UTF_8), sp.popNetS2c("demo:sp")), "i153: sp S2C delivered once");
+            check(sp.popNetS2c("demo:sp") == null, "i153: sp S2C not duplicated");
+
+            check(sp.sendNetS2c(1L, "demo:sp", "api".getBytes(StandardCharsets.UTF_8)), "i153: sp sendNetS2c local-only ok");
+            checkEq(0, wireS2c.get(), "i153: sp sendNetS2c skips wire");
+            check(Arrays.equals("api".getBytes(StandardCharsets.UTF_8), sp.popNetS2c("demo:sp")), "i153: sp sendNetS2c delivered once");
+
+            pushRawPacketArena(sp.packetArena(), HostAbi.PACKET_C2S_OFF, ch, 1, "sp-c2s".getBytes(StandardCharsets.UTF_8));
+            check(sp.handleClientNetSendCommand(0, empty, 0, 0), "i153: sp C2S local-only ok");
+            checkEq(0, wireC2s.get(), "i153: sp C2S skips wire");
+            long[] meta = new long[3];
+            check(Arrays.equals("sp-c2s".getBytes(StandardCharsets.UTF_8), sp.popAnyPacketArena(false, meta)), "i153: sp C2S delivered once");
+            check(sp.popAnyPacketArena(false, meta) == null, "i153: sp C2S not duplicated");
+
+            // 3. Integrated server opened to LAN (sharesLocalPacketArena == true, isLocalOnly == false):
+            // forwards each record once without advancing RING_READ_OFF so local client still reads it once.
+            List<SentS2c> lanSent = new ArrayList<>();
+            sp.setNetS2cSender(new HostCoreRuntime.NetS2cSender() {
+                @Override
+                public boolean sendS2c(long p, String c, byte[] b, int o, int l) {
+                    lanSent.add(new SentS2c(false, p, 0, 0, 0, c, Arrays.copyOfRange(b, o, o + l)));
+                    return true;
+                }
+                @Override
+                public boolean sendS2cTracking(int d, int x, int z, String c, byte[] b, int o, int l) {
+                    lanSent.add(new SentS2c(true, 0L, d, x, z, c, Arrays.copyOfRange(b, o, o + l)));
+                    return true;
+                }
+                @Override
+                public boolean sharesLocalPacketArena() { return true; }
+            });
+            long rBefore = sp.packetArena().loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_READ_OFF);
+            pushRawPacketArena(sp.packetArena(), HostAbi.PACKET_S2C_OFF, ch, 0, "lan1".getBytes(StandardCharsets.UTF_8));
+            pushRawPacketArena(sp.packetArena(), HostAbi.PACKET_S2C_OFF, ch, HostCoreRuntime.NET_TARGET_TRACKING, "lan2".getBytes(StandardCharsets.UTF_8));
+            byte[] lanTrk = encodeTrackingPayload(0, 4, -8);
+            check(sp.handleServerNetSendCommand(0, empty, 0, 0), "i153: lan forward non-tracking");
+            check(sp.handleServerNetSendCommand(HostCoreRuntime.NET_SEND_FLAG_TRACKING, lanTrk, 0, lanTrk.length), "i153: lan forward tracking");
+            check(sp.handleServerNetSendCommand(0, empty, 0, 0), "i153: lan repeat doorbell no-op");
+            checkEq(2, lanSent.size(), "i153: lan forwarded each packet exactly once");
+            check(!lanSent.get(0).tracking && lanSent.get(1).tracking && lanSent.get(1).cx == 4 && lanSent.get(1).cz == -8,
+                "i153: lan tracking coords preserved");
+            long rAfter = sp.packetArena().loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_READ_OFF);
+            checkEq(rBefore, rAfter, "i153: lan scan does not advance SPSC RING_READ_OFF");
+            check(Arrays.equals("lan1".getBytes(StandardCharsets.UTF_8), sp.popNetS2c("demo:sp")), "i153: lan local reads lan1");
+            check(Arrays.equals("lan2".getBytes(StandardCharsets.UTF_8), sp.popNetS2c("demo:sp")), "i153: lan local reads lan2");
+            check(sp.popNetS2c("demo:sp") == null, "i153: lan local ring empty");
+        } finally {
+            sp.shutdown();
+        }
     }
 
     private static void deleteRecursive(Path root) throws IOException {

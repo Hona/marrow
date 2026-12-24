@@ -4763,14 +4763,18 @@ test "issue_20_21_s2c_doorbell_broadcast_and_vanilla_effects" {
         provide { RuntimeHost(bh) } {
             assert RtHost.send_to(1u32, ch, "a")
             assert RtHost.send_all(ch, "b")
-            assert RtHost.send_tracking(0i32, 0i32, 0i32, ch, "c")
+            assert RtHost.send_tracking(-1i32, 12i32, -34i32, ch, "c")
         }
-        let s_bells: u32 = 0u32
-        while dual_ring_cmd_pop(sc, mut buf) is .Some((s_op, s_fl, s_n)) {
-            assert s_op == wire.CMD_NET_SEND && s_fl == 0u16 && s_n == 0u32
-            s_bells += 1u32
-        }
-        assert s_bells == 3u32
+        let .Some((s0_op, s0_fl, s0_n)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert s0_op == wire.CMD_NET_SEND && s0_fl == 0u16 && s0_n == 0u32
+        let .Some((s1_op, s1_fl, s1_n)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert s1_op == wire.CMD_NET_SEND && s1_fl == 0u16 && s1_n == 0u32
+        let .Some((s2_op, s2_fl, s2_n)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert s2_op == wire.CMD_NET_SEND && s2_fl == NET_SEND_FLAG_TRACKING && s2_n == NET_SEND_TRACKING_BYTES.to_u32()
+        assert wire.get_i32_le(buf, 0u64) == -1i32
+        assert wire.get_i32_le(buf, 4u64) == 12i32
+        assert wire.get_i32_le(buf, 8u64) == -34i32
+        assert dual_ring_cmd_pop(sc, mut buf).is_none()
         assert dual_ring_cmd_pop(cc, mut buf).is_none()
 
         // All 39 canonical vanilla effects resolve 1..=39 against content.id_hash.
@@ -8294,6 +8298,111 @@ test "f1_drop_item_accepts_canonical_xxh64_and_known_zero_id_hash" {
         let .Some((op2, _f2, l2)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
         assert op2 == wire.CMD_DROP_ITEMS && l2 == 32u32 && wire.get_u64_le(out, 16u64) == h_known_zero_id
         let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+    }
+}
+
+test "issue_153_net_send_tracking_target_and_c2s_limit" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+        let sc: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let dg: u64 = lt_alloc_ring(4096u64)
+        let arena: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        assert arena != 0u64
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(arena)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.is_server_hook = true
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.server_cmd = sc
+        b0.ring_routes.client_cmd = cc
+        b0.diag_ring_addr = dg
+        b0.packet_arena_addr = arena
+        rt_slot_put<HostBridge>(bh, move b0)
+
+        let ch: u64 = marrow.channel_hash("demo:track")
+        let buf: [u8; 64] = [0u8; 64]
+
+        // send_to refuses the reserved NET_TARGET_TRACKING sentinel.
+        provide { RuntimeHost(bh) } {
+            assert !RtHost.send_to(NET_TARGET_TRACKING, ch, "nope")
+        }
+        assert dual_ring_cmd_pop(sc, mut buf).is_none()
+
+        // OP_NET_SEND_TRACKING carries (dim, cx, cz) in CMD_NET_SEND and stamps NET_TARGET_TRACKING.
+        let req: [u8; 27] = [0u8; 27]
+        wire.put_i32_le(mut req, 0u64, -1i32)
+        wire.put_i32_le(mut req, 4u64, -1024i32)
+        wire.put_i32_le(mut req, 8u64, 2048i32)
+        wire.put_u64_le(mut req, 12u64, ch)
+        wire.put_u32_le(mut req, 20u64, 3u32)
+        req[24u64] = 't'
+        req[25u64] = 'r'
+        req[26u64] = 'k'
+        let out_mem: u64 = RtC.mrt_alloc_zero(16u64)
+        assert out_mem != 0u64
+        defer RtC.mrt_free(out_mem)
+        assert svc_dispatch_net(bh, marrow.OP_NET_SEND_TRACKING, req, out_mem, 16u32) == 1i32
+        assert (raw_read_u32(out_mem) & 0xFFu32) == 1u32
+
+        let .Some((op, fl, n)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert op == wire.CMD_NET_SEND && fl == NET_SEND_FLAG_TRACKING && n == 12u32
+        assert wire.get_i32_le(buf, 0u64) == -1i32
+        assert wire.get_i32_le(buf, 4u64) == -1024i32
+        assert wire.get_i32_le(buf, 8u64) == 2048i32
+
+        // Raw S2C ring stores NET_TARGET_TRACKING for HostCoreRuntime to pair with CMD_NET_SEND.
+        let pbuf: [u8; 16] = [0u8; 16]
+        let .Some((raw_ch, raw_sender, raw_len)) = raw_packet_peek_head(arena + wire.PACKET_S2C_OFF, mut pbuf) else {
+            assert false
+            return
+        }
+        assert raw_ch == ch && raw_sender == NET_TARGET_TRACKING && raw_len == 3u32
+
+        // Client-side peek and recv normalize NET_TARGET_TRACKING to 0 for singleplayer parity.
+        let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+        bc.is_server_hook = false
+        let .Some((pk_ch, pk_sender, pk_len)) = rt_net_peek_head(bc, mut pbuf) else {
+            rt_slot_put<HostBridge>(bh, move bc)
+            assert false
+            return
+        }
+        assert pk_ch == ch && pk_sender == 0u32 && pk_len == 3u32
+        assert rt_net_recv_with_flags(bc, ch, NET_RECV_FLAG_PEEK, mut pbuf) is .Some((0u32, 3u32))
+        rt_slot_put<HostBridge>(bh, move bc)
+
+        provide { RuntimeHost(bh) } {
+            assert RtHost.recv(ch, mut pbuf) is .Some((0u32, 3u32))
+            assert pbuf[0u64] == 't' && pbuf[1u64] == 'r' && pbuf[2u64] == 'k'
+
+            // send_server accepts NET_C2S_MAX_PAYLOAD_BYTES (32,751) and rejects 32,752.
+            let too_big: Vec<u8> = Vec.filled<u8>(NET_C2S_MAX_PAYLOAD_BYTES + 1u64, 0xABu8)
+            assert !RtHost.send_server(ch, too_big.view_of())
+            assert dual_ring_cmd_pop(cc, mut buf).is_none()
+            assert raw_packet_peek_head(arena + wire.PACKET_C2S_OFF, mut pbuf).is_none()
+
+            let exact_max: Vec<u8> = Vec.filled<u8>(NET_C2S_MAX_PAYLOAD_BYTES, 0x5Au8)
+            assert RtHost.send_server(ch, exact_max.view_of())
+        }
+        let .Some((c_op, c_fl, c_n)) = dual_ring_cmd_pop(cc, mut buf) else { assert false; return }
+        assert c_op == wire.CMD_NET_SEND && c_fl == 0u16 && c_n == 0u32
+
+        // Unbound domain ring returns false instead of silently reporting true.
+        let bu: HostBridge = rt_slot_take<HostBridge>(bh)
+        bu.ring_routes.client_cmd = 0u64
+        rt_slot_put<HostBridge>(bh, move bu)
+        provide { RuntimeHost(bh) } {
+            assert !RtHost.send_server(ch, "drop")
+        }
     }
 }
 

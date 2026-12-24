@@ -13,7 +13,10 @@ import net.minecraft.resources.Identifier;
  * @param data raw payload bytes (bounded by {@link #MAX_PAYLOAD_BYTES})
  */
 public record MarrowPayload(Type<MarrowPayload> type, byte[] data) implements CustomPacketPayload {
+    /** Matches Minecraft 26.4.1 {@code ClientboundCustomPayloadPacket.MAX_PAYLOAD_SIZE} (1 MiB). */
     public static final int MAX_PAYLOAD_BYTES = 1024 * 1024;
+    /** Matches Minecraft 26.4.1 {@code ServerboundCustomPayloadPacket.MAX_PAYLOAD_SIZE} (32,767 B). */
+    public static final int MAX_C2S_PAYLOAD_BYTES = 32_767;
 
     public MarrowPayload {
         Objects.requireNonNull(type, "type");

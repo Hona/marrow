@@ -136,6 +136,23 @@ pub const NET_RECV_FLAG_PEEK: u32 = 1u32 << 0u32
 /// unrelated head-of-line channels in the active `PacketArena` half-ring.
 pub const NET_RECV_FLAG_SCAN: u32 = 1u32 << 1u32
 
+/// `CMD_NET_SEND` flag bit carrying a 12-byte `(dim: i32, cx: i32, cz: i32)` chunk-tracking
+/// target paired with the next `NET_TARGET_TRACKING` record in `PACKET_S2C_OFF`.
+pub const NET_SEND_FLAG_TRACKING: u16 = 1u16 << 0u16
+
+/// Byte length of the `(dim: i32, cx: i32, cz: i32)` payload on a tracking `CMD_NET_SEND`.
+pub const NET_SEND_TRACKING_BYTES: u64 = 12u64
+
+/// Sentinel `PacketArena` S2C target value marking a packet queued by `Net.send_tracking`.
+/// Matches `HostCoreRuntime.NET_TARGET_TRACKING` (`0x80000000`).
+pub const NET_TARGET_TRACKING: u32 = 0x8000_0000u32
+
+/// Maximum wire byte length of a Minecraft 26.4.1 `ServerboundCustomPayloadPacket` payload.
+pub const NET_C2S_MAX_WIRE_BYTES: u64 = 32767u64
+
+/// Maximum `Net.send_server` body byte length after the 16-byte `marrow:raw` envelope header.
+pub const NET_C2S_MAX_PAYLOAD_BYTES: u64 = 32751u64
+
 /// Sentinel `active_mod_slot` value when no explicit slot index is latched on `HostBridge`.
 pub const NO_ACTIVE_MOD_SLOT: u32 = 0xFFFF_FFFFu32
 

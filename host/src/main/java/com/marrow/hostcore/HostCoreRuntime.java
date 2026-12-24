@@ -94,6 +94,15 @@ public final class HostCoreRuntime {
     static final String CHANNEL_MARROW_RAW = "marrow:raw";
     static final int NET_TARGET_BROADCAST = 0xFFFFFFFF;
     static final int NET_TARGET_TRACKING = 0x80000000;
+    /** {@code CMD_NET_SEND} flag bit carrying a 12-byte {@code (dim, cx, cz)} chunk-tracking target. */
+    public static final int NET_SEND_FLAG_TRACKING = 1;
+    /** Byte length of the little-endian {@code (dim: i32, cx: i32, cz: i32)} tracking payload. */
+    public static final int NET_SEND_TRACKING_BYTES = 12;
+    /** Maximum wire byte length of a Minecraft 26.4.1 {@code ServerboundCustomPayloadPacket} payload. */
+    public static final int MAX_C2S_PAYLOAD_BYTES = 32_767;
+    /** Maximum wire byte length of a Minecraft 26.4.1 {@code ClientboundCustomPayloadPacket} payload. */
+    public static final int MAX_S2C_PAYLOAD_BYTES = 1024 * 1024;
+    private static final int MAX_NET_DRAIN_PER_CMD = 8192;
 
     /** Setting (config key or system property) that lets native terrain draw into an active shader pack's G-buffer. */
     static final String CFG_TERRAIN_SHADED_MDI = "terrain.shaded_mdi";
@@ -504,9 +513,55 @@ public final class HostCoreRuntime {
         }
     }
 
-    /** Host-side transport delivering server-to-client custom payloads to a connected player. */
+    /** Host-side transport delivering server-to-client custom payloads to connected players. */
     public interface NetS2cSender {
+        /**
+         * Sends a custom payload to {@code playerEntityId}, or broadcasts to all connected players
+         * when {@code playerEntityId == 0L}.
+         */
         boolean sendS2c(long playerEntityId, String channel, byte[] payload, int off, int len);
+
+        /**
+         * Sends a custom payload only to players currently tracking chunk {@code (cx, cz)} in
+         * dimension {@code dim}.
+         */
+        default boolean sendS2cTracking(int dim, int cx, int cz, String channel, byte[] payload, int off, int len) {
+            return false;
+        }
+
+        /**
+         * Returns {@code true} when the server is an unpublished integrated server sharing this
+         * JVM's {@code PacketArena} with its sole local client, so outbound S2C records remain in
+         * {@code PacketArena} without network round-tripping or double delivery.
+         */
+        default boolean isLocalOnly() {
+            return false;
+        }
+
+        /**
+         * Returns {@code true} when a local client in this JVM also consumes {@code PACKET_S2C_OFF}
+         * directly (for example an integrated server opened to LAN). Outbound forwarding then scans
+         * without advancing {@code RING_READ_OFF} so the SPSC consumer stays single-threaded and
+         * the local owner is not double-delivered.
+         */
+        default boolean sharesLocalPacketArena() {
+            return false;
+        }
+    }
+
+    /** Host-side transport delivering client-to-server custom payloads to the connected server. */
+    public interface NetC2sSender {
+        /** Sends a custom payload from the local client to the connected server. */
+        boolean sendC2s(String channel, byte[] payload, int off, int len);
+
+        /**
+         * Returns {@code true} when the client is connected to an integrated server in the same JVM
+         * sharing {@code PacketArena}, so outbound C2S records stay in {@code PacketArena} without
+         * network round-tripping or double delivery.
+         */
+        default boolean isLocalOnly() {
+            return false;
+        }
     }
 
     private final NativeBackend backend;
@@ -538,6 +593,7 @@ public final class HostCoreRuntime {
     private final ArrayDeque<LocalS2cPacket> localS2cQueue = new ArrayDeque<LocalS2cPacket>();
     private volatile boolean pendingS2cNotify;
     private volatile long lastNotifiedS2cWriteOff = -1L;
+    private long s2cForwardedWriteOff;
     private volatile long warnedUnhandledServerOpcodes;
     private volatile long warnedUnhandledClientOpcodes;
     private final Object queryLock = new Object();
@@ -797,6 +853,8 @@ public final class HostCoreRuntime {
     private volatile ComponentInternBridge.StackSerializer<Object> portBusBoundSerializer;
     private volatile NetS2cSender netS2cSender;
     private volatile NetS2cSender adapterDefaultNetS2cSender;
+    private volatile NetC2sSender netC2sSender;
+    private volatile NetC2sSender adapterDefaultNetC2sSender;
     private String cachedMrcpSourceKey;
     private byte[] cachedMrcpDigest;
 
@@ -1133,7 +1191,8 @@ public final class HostCoreRuntime {
         }
     }
 
-    void installDefaultNetS2cSender(NetS2cSender sender) {
+    /** Installs the adapter's default S2C transport without overriding an explicit caller sender. */
+    public void installDefaultNetS2cSender(NetS2cSender sender) {
         if (sender == null) {
             return;
         }
@@ -1145,7 +1204,8 @@ public final class HostCoreRuntime {
         }
     }
 
-    void clearDefaultNetS2cSender(NetS2cSender sender) {
+    /** Clears the adapter's default S2C transport if it is still the registered instance. */
+    public void clearDefaultNetS2cSender(NetS2cSender sender) {
         if (sender == null) {
             return;
         }
@@ -1162,6 +1222,46 @@ public final class HostCoreRuntime {
     /** Returns the installed host-side S2C transport, or {@code null} when unset. */
     public NetS2cSender netS2cSender() {
         return netS2cSender;
+    }
+
+    /** Sets the host-side C2S transport for outbound client custom payloads. */
+    public void setNetC2sSender(NetC2sSender sender) {
+        synchronized (netS2cLock) {
+            this.netC2sSender = sender;
+        }
+    }
+
+    /** Installs the adapter's default C2S transport without overriding an explicit caller sender. */
+    public void installDefaultNetC2sSender(NetC2sSender sender) {
+        if (sender == null) {
+            return;
+        }
+        synchronized (netS2cLock) {
+            this.adapterDefaultNetC2sSender = sender;
+            if (this.netC2sSender == null) {
+                this.netC2sSender = sender;
+            }
+        }
+    }
+
+    /** Clears the adapter's default C2S transport if it is still the registered instance. */
+    public void clearDefaultNetC2sSender(NetC2sSender sender) {
+        if (sender == null) {
+            return;
+        }
+        synchronized (netS2cLock) {
+            if (this.adapterDefaultNetC2sSender == sender) {
+                this.adapterDefaultNetC2sSender = null;
+            }
+            if (this.netC2sSender == sender) {
+                this.netC2sSender = null;
+            }
+        }
+    }
+
+    /** Returns the installed host-side C2S transport, or {@code null} when unset. */
+    public NetC2sSender netC2sSender() {
+        return netC2sSender;
     }
 
     /**
@@ -3569,6 +3669,7 @@ public final class HostCoreRuntime {
             localS2cQueue.clear();
             pendingS2cNotify = false;
             lastNotifiedS2cWriteOff = -1L;
+            s2cForwardedWriteOff = 0L;
         }
         clearComponentInterns();
         boolean skipChunkDiscard = false;
@@ -3656,6 +3757,7 @@ public final class HostCoreRuntime {
             localS2cQueue.clear();
             pendingS2cNotify = false;
             lastNotifiedS2cWriteOff = -1L;
+            s2cForwardedWriteOff = 0L;
         }
         clearComponentDeltaRingOnShutdown();
         clearPortMirrorRingOnShutdown();
@@ -4382,13 +4484,9 @@ public final class HostCoreRuntime {
                     }
                     forwardToServerCommandListener(opcode, flags, buf, payloadOff, payloadLen);
                     break;
-                case HostAbi.CMD_NET_SEND: {
-                    ServerCommandListener netListener = serverCommandListener;
-                    if (netListener != null) {
-                        netListener.onServerCommand(opcode, flags, buf, payloadOff, payloadLen);
-                    }
+                case HostAbi.CMD_NET_SEND:
+                    handleServerNetSendCommand(flags, buf, payloadOff, payloadLen);
                     break;
-                }
                 case HostAbi.CMD_SOUND:
                 case HostAbi.CMD_PLAY_SOUND_OGG:
                     diagRing.warn(
@@ -4658,13 +4756,9 @@ public final class HostCoreRuntime {
                 case HostAbi.CMD_OPEN_SCREEN:
                     handleOpenScreenCommand(flags, buf, payloadOff, payloadLen);
                     break;
-                case HostAbi.CMD_NET_SEND: {
-                    ClientCommandListener netListener = clientCommandListener;
-                    if (netListener != null) {
-                        netListener.onClientCommand(opcode, flags, buf, payloadOff, payloadLen);
-                    }
+                case HostAbi.CMD_NET_SEND:
+                    handleClientNetSendCommand(flags, buf, payloadOff, payloadLen);
                     break;
-                }
                 case HostAbi.CMD_SET_PLAYER_SLOT:
                 case HostAbi.CMD_SET_CARRIED:
                 case HostAbi.CMD_DROP_ITEM:
@@ -7361,28 +7455,328 @@ public final class HostCoreRuntime {
         boolean delivered = false;
         NetS2cSender sender = this.netS2cSender;
         boolean isAdapterDefault = (sender != null && sender == this.adapterDefaultNetS2cSender);
-        if (sender != null) {
+        boolean localOnly = (sender != null && sender.isLocalOnly());
+        boolean sharedLocal = (sender != null && sender.sharesLocalPacketArena());
+        if (sender != null && !localOnly) {
             try {
                 delivered = sender.sendS2c(playerEntityId, channel, payload, off, len);
             } catch (Throwable t) {
                 if (t instanceof VirtualMachineError) {
                     throw (VirtualMachineError) t;
                 }
-                diagRing.warn("NET_S2C_SENDER_FAIL", "NetS2cSender threw for channel='" + channel + "': " + t);
+                diagRing.error("NET_S2C_SENDER_FAIL", "NetS2cSender threw for channel='" + channel + "': " + t);
             }
-        } else if (dedicatedServer) {
-            diagRing.warn(
+        } else if (sender == null && dedicatedServer) {
+            diagRing.error(
                 "NET_S2C_NO_SENDER",
                 "Dropped S2C packet on dedicated server (no NetS2cSender) channel='" + channel
                     + "' player=" + playerEntityId + " len=" + len
             );
         }
-        if (!dedicatedServer && !isAdapterDefault) {
+        if (!dedicatedServer && (!isAdapterDefault || localOnly || sharedLocal)) {
             if (enqueueNetS2cLocal(playerEntityId, channel, payload, off, len)) {
                 delivered = true;
             }
         }
         return delivered;
+    }
+
+    /**
+     * Handles a server-domain {@code CMD_NET_SEND} doorbell, draining (or scanning when sharing
+     * {@code PacketArena} with a local client) queued S2C records and routing them through the
+     * installed {@link NetS2cSender}. Logs an error diagnostic and returns {@code false} when
+     * malformed, oversized, unhandled, or rejected by the sender.
+     */
+    boolean handleServerNetSendCommand(int flags, byte[] buf, int payloadOff, int payloadLen) {
+        if (shutdownDone) {
+            return false;
+        }
+        if ((flags & ~NET_SEND_FLAG_TRACKING) != 0) {
+            diagRing.error(
+                "NET_S2C_BAD_FLAGS",
+                "Rejected server CMD_NET_SEND with unknown flags=0x" + Integer.toHexString(flags)
+            );
+            return false;
+        }
+        boolean isTracking = (flags & NET_SEND_FLAG_TRACKING) != 0;
+        int dim = 0;
+        int cx = 0;
+        int cz = 0;
+        if (isTracking) {
+            if (buf == null || payloadLen != NET_SEND_TRACKING_BYTES
+                || payloadOff < 0 || payloadOff > buf.length - payloadLen) {
+                diagRing.error(
+                    "NET_S2C_BAD_TRACKING",
+                    "Rejected tracking CMD_NET_SEND payloadLen=" + payloadLen
+                        + " expected=" + NET_SEND_TRACKING_BYTES
+                );
+                return false;
+            }
+            dim = Xxh64.le32(buf, payloadOff);
+            cx = Xxh64.le32(buf, payloadOff + 4);
+            cz = Xxh64.le32(buf, payloadOff + 8);
+        } else if (payloadLen != 0) {
+            diagRing.error(
+                "NET_S2C_BAD_PAYLOAD",
+                "Rejected non-tracking server CMD_NET_SEND payloadLen=" + payloadLen + " expected=0"
+            );
+            return false;
+        }
+
+        NetS2cSender sender = this.netS2cSender;
+        if (sender == null) {
+            ServerCommandListener listener = this.serverCommandListener;
+            if (listener != null && listener.onServerCommand(HostAbi.CMD_NET_SEND, flags, buf, payloadOff, payloadLen)) {
+                return true;
+            }
+            diagRing.error(
+                "NET_S2C_NO_SENDER",
+                "Unhandled server CMD_NET_SEND (no NetS2cSender installed) flags=0x"
+                    + Integer.toHexString(flags) + " dedicated=" + dedicatedServer
+            );
+            return false;
+        }
+        if (sender.isLocalOnly()) {
+            notifyNetS2cPending();
+            return true;
+        }
+
+        boolean sharedLocal = !dedicatedServer && sender.sharesLocalPacketArena();
+        long[] meta = new long[3];
+        boolean allOk = true;
+        boolean sentTracking = false;
+        int drained = 0;
+        while (drained < MAX_NET_DRAIN_PER_CMD) {
+            if (!peekOutboundS2cMeta(sharedLocal, meta)) {
+                break;
+            }
+            int target = (int) meta[0];
+            if (target == NET_TARGET_TRACKING && !isTracking) {
+                // Leave the tracking record at the head for its paired CMD_NET_SEND(dim, cx, cz).
+                break;
+            }
+            byte[] body = readOutboundS2c(sharedLocal, meta);
+            if (body == null) {
+                break;
+            }
+            drained++;
+            target = (int) meta[0];
+            long chanHash = meta[2];
+            String wireChannel = resolvePacketChannelName(chanHash);
+            boolean pktTracking = (target == NET_TARGET_TRACKING);
+            int wirePeer = (pktTracking || target == NET_TARGET_BROADCAST) ? 0 : target;
+            byte[] wireBytes = CHANNEL_MARROW_RAW.equals(wireChannel)
+                ? encodeMarrowRawFrame(chanHash, wirePeer, body)
+                : body;
+            if (wireBytes == null || wireBytes.length > MAX_S2C_PAYLOAD_BYTES) {
+                diagRing.error(
+                    "NET_S2C_TOO_LARGE",
+                    "Dropped oversized S2C packet channel='" + wireChannel
+                        + "' wireLen=" + (wireBytes != null ? wireBytes.length : -1)
+                        + " max=" + MAX_S2C_PAYLOAD_BYTES
+                );
+                allOk = false;
+                if (pktTracking) {
+                    sentTracking = true;
+                    break;
+                }
+                continue;
+            }
+            boolean ok = false;
+            try {
+                if (pktTracking) {
+                    ok = sender.sendS2cTracking(dim, cx, cz, wireChannel, wireBytes, 0, wireBytes.length);
+                } else {
+                    long playerArg = (target == NET_TARGET_BROADCAST) ? 0L : Integer.toUnsignedLong(target);
+                    ok = sender.sendS2c(playerArg, wireChannel, wireBytes, 0, wireBytes.length);
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                diagRing.error(
+                    "NET_S2C_SENDER_FAIL",
+                    "NetS2cSender threw for channel='" + wireChannel + "': " + t
+                );
+                allOk = false;
+                if (pktTracking) {
+                    sentTracking = true;
+                    break;
+                }
+                continue;
+            }
+            if (!ok) {
+                diagRing.error(
+                    "NET_S2C_SEND_FAIL",
+                    pktTracking
+                        ? "Failed to send tracking S2C packet channel='" + wireChannel
+                            + "' dim=" + dim + " cx=" + cx + " cz=" + cz + " len=" + wireBytes.length
+                        : "Failed to send S2C packet channel='" + wireChannel
+                            + "' target=" + Integer.toUnsignedLong(target) + " len=" + wireBytes.length
+                );
+                allOk = false;
+            }
+            if (pktTracking) {
+                sentTracking = true;
+                break;
+            }
+        }
+        if (sharedLocal) {
+            notifyNetS2cPending();
+        } else if (isTracking && !sentTracking) {
+            diagRing.error(
+                "NET_S2C_TRACKING_MISSING",
+                "Tracking CMD_NET_SEND had no queued NET_TARGET_TRACKING packet dim="
+                    + dim + " cx=" + cx + " cz=" + cz
+            );
+            return false;
+        }
+        return allOk;
+    }
+
+    /**
+     * Handles a client-domain {@code CMD_NET_SEND} doorbell, draining queued C2S records from
+     * {@code PacketArena} and sending them through the installed {@link NetC2sSender}. Logs an
+     * error diagnostic and returns {@code false} when malformed, oversized, unhandled, or rejected.
+     */
+    boolean handleClientNetSendCommand(int flags, byte[] buf, int payloadOff, int payloadLen) {
+        if (shutdownDone) {
+            return false;
+        }
+        if (flags != 0 || payloadLen != 0) {
+            diagRing.error(
+                "NET_C2S_BAD_CMD",
+                "Rejected client CMD_NET_SEND flags=0x" + Integer.toHexString(flags)
+                    + " payloadLen=" + payloadLen
+            );
+            return false;
+        }
+        NetC2sSender sender = this.netC2sSender;
+        if (sender == null) {
+            ClientCommandListener listener = this.clientCommandListener;
+            if (listener != null && listener.onClientCommand(HostAbi.CMD_NET_SEND, flags, buf, payloadOff, payloadLen)) {
+                return true;
+            }
+            diagRing.error(
+                "NET_C2S_NO_SENDER",
+                "Unhandled client CMD_NET_SEND (no NetC2sSender installed)"
+            );
+            return false;
+        }
+        if (sender.isLocalOnly()) {
+            return true;
+        }
+
+        long[] meta = new long[3];
+        boolean allOk = true;
+        int drained = 0;
+        while (drained < MAX_NET_DRAIN_PER_CMD) {
+            byte[] body = popAnyPacketArena(false, meta);
+            if (body == null) {
+                break;
+            }
+            drained++;
+            int senderId = (int) meta[0];
+            long chanHash = meta[2];
+            String wireChannel = resolvePacketChannelName(chanHash);
+            byte[] wireBytes = CHANNEL_MARROW_RAW.equals(wireChannel)
+                ? encodeMarrowRawFrame(chanHash, senderId, body)
+                : body;
+            if (wireBytes == null || wireBytes.length > MAX_C2S_PAYLOAD_BYTES) {
+                diagRing.error(
+                    "NET_C2S_TOO_LARGE",
+                    "Dropped oversized C2S packet channel='" + wireChannel
+                        + "' wireLen=" + (wireBytes != null ? wireBytes.length : -1)
+                        + " max=" + MAX_C2S_PAYLOAD_BYTES
+                );
+                allOk = false;
+                continue;
+            }
+            boolean ok = false;
+            try {
+                ok = sender.sendC2s(wireChannel, wireBytes, 0, wireBytes.length);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                diagRing.error(
+                    "NET_C2S_SENDER_FAIL",
+                    "NetC2sSender threw for channel='" + wireChannel + "': " + t
+                );
+                allOk = false;
+                continue;
+            }
+            if (!ok) {
+                diagRing.error(
+                    "NET_C2S_SEND_FAIL",
+                    "Failed to send C2S packet channel='" + wireChannel + "' len=" + wireBytes.length
+                );
+                allOk = false;
+            }
+        }
+        return allOk;
+    }
+
+    private boolean peekOutboundS2cMeta(boolean sharedLocal, long[] metaOut) {
+        if (!sharedLocal) {
+            return peekPacketArenaMeta(true, metaOut);
+        }
+        synchronized (packetArenaLock) {
+            OffHeapRegion cur = this.packetArena;
+            if (cur == null) {
+                return false;
+            }
+            long r = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_READ_OFF);
+            long w = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF);
+            if ((r & 7L) != 0L || (w & 7L) != 0L || Long.compareUnsigned(w, r) <= 0) {
+                s2cForwardedWriteOff = w;
+                return false;
+            }
+            if (Long.compareUnsigned(s2cForwardedWriteOff, r) < 0
+                || Long.compareUnsigned(s2cForwardedWriteOff, w) > 0
+                || (s2cForwardedWriteOff & 7L) != 0L) {
+                s2cForwardedWriteOff = r;
+            }
+            return peekPacketArenaMetaAt(cur, HostAbi.PACKET_S2C_OFF, s2cForwardedWriteOff, w, metaOut);
+        }
+    }
+
+    private byte[] readOutboundS2c(boolean sharedLocal, long[] metaOut) {
+        if (!sharedLocal) {
+            return popAnyPacketArena(true, metaOut);
+        }
+        synchronized (packetArenaLock) {
+            OffHeapRegion cur = this.packetArena;
+            if (cur == null) {
+                return null;
+            }
+            long r = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_READ_OFF);
+            long w = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF);
+            if ((r & 7L) != 0L || (w & 7L) != 0L || Long.compareUnsigned(w, r) <= 0) {
+                s2cForwardedWriteOff = w;
+                return null;
+            }
+            if (Long.compareUnsigned(s2cForwardedWriteOff, r) < 0
+                || Long.compareUnsigned(s2cForwardedWriteOff, w) > 0
+                || (s2cForwardedWriteOff & 7L) != 0L) {
+                s2cForwardedWriteOff = r;
+            }
+            long pos = s2cForwardedWriteOff;
+            if (!peekPacketArenaMetaAt(cur, HostAbi.PACKET_S2C_OFF, pos, w, metaOut)) {
+                return null;
+            }
+            long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
+            long dataBase = HostAbi.PACKET_S2C_OFF + HostAbi.RING_DATA_OFF;
+            int plen = (int) metaOut[1];
+            byte[] out = new byte[plen];
+            if (plen > 0) {
+                long payloadPos = Long.remainderUnsigned(pos + HostAbi.PACKET_HEADER_BYTES, dataBytes);
+                ringReadBytes(cur, dataBase, dataBytes, payloadPos, out, 0, plen);
+            }
+            long step = HostAbi.PACKET_HEADER_BYTES + ((Integer.toUnsignedLong(plen) + 7L) & ~7L);
+            s2cForwardedWriteOff = pos + step;
+            return out;
+        }
     }
 
     /** Registers a validated {@code namespace:path} custom network channel for codec synthesis. */
@@ -7433,7 +7827,7 @@ public final class HostCoreRuntime {
      * {@code PacketArena} half-ring. On C2S packets, {@code authSenderEntityId} overrides any
      * wire-supplied peer identifier so clients cannot spoof sender identity.
      */
-    boolean decodeAndEnqueueRemotePayload(
+    public boolean decodeAndEnqueueRemotePayload(
         boolean serverToClient, long authSenderEntityId, String channel, byte[] wireData
     ) {
         if (shutdownDone || channel == null || channel.isEmpty() || wireData == null) {
@@ -7787,9 +8181,15 @@ public final class HostCoreRuntime {
     }
 
     private static boolean peekPacketArenaMeta(OffHeapRegion arena, long halfOff, long[] metaOut) {
-        long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
         long r = arena.loadLongAcquire(halfOff + HostAbi.RING_READ_OFF);
         long w = arena.loadLongAcquire(halfOff + HostAbi.RING_WRITE_OFF);
+        return peekPacketArenaMetaAt(arena, halfOff, r, w, metaOut);
+    }
+
+    private static boolean peekPacketArenaMetaAt(
+        OffHeapRegion arena, long halfOff, long r, long w, long[] metaOut
+    ) {
+        long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
         if ((r & 7L) != 0L || (w & 7L) != 0L || Long.compareUnsigned(w, r) <= 0) {
             return false;
         }

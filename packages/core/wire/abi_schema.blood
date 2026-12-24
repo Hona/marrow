@@ -2027,7 +2027,7 @@ priv fn as_build_cmds() -> Vec<AbiCmdSpec> {
     as_push_c(mut c, 4u16, "CMD_TELEPORT", 40u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "40 B: x:f64, y:f64, z:f64, dim:i32, yaw:f32, pitch:f32, player_id:u32.")
     as_push_c(mut c, 5u16, "CMD_EXEC", 0u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "Variable UTF-8 Minecraft command string.")
     as_push_c(mut c, 6u16, "CMD_CURSOR", 0u16, .Client, ABI_CAP_INPUT, .SimOnly, "0 B: CmdHeader.flags bit 0 releases (1) or grabs (0) cursor.")
-    as_push_c(mut c, 7u16, "CMD_NET_SEND", 0u16, .Shared, ABI_CAP_NET, .SimOnly, "0 B doorbell flushing queued marrow:raw packets in PacketArena.")
+    as_push_c(mut c, 7u16, "CMD_NET_SEND", 0u16, .Shared, ABI_CAP_NET, .Wired, "0 B doorbell (or 12 B dim, cx, cz when flags bit 0 is set) flushing queued marrow:raw packets in PacketArena.")
     as_push_c(mut c, 8u16, "CMD_BLOCK_BATCH", 16u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "v2 header (16 B + count * 16 B BlockEdit): dim:i32, count:u32, flags:u32, pad:u32.")
     as_push_c(mut c, 9u16, "CMD_INVENTORY_DELTA", 16u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "16 B header + count * 24 B entries: target:u8, dim_or_player:u8, count:u16, pad:u32, pos64:u64.")
     as_push_c(mut c, 10u16, "CMD_DROP_ITEMS", 16u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "16 B header + count * 16 B ResourceStack: dim:i16, count:u16, vel_packed:u32, pos64:u64.")

@@ -808,7 +808,7 @@ public final class HostAbi {
 
     // CmdHeader.opcode discriminants
     /** Bitmask of command opcodes (< 64) marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
-    public static final long CMD_WIRED_MASK = 0x000001EC211F9D3EL;
+    public static final long CMD_WIRED_MASK = 0x000001EC211F9DBEL;
     /** Bitmask of command opcodes (< 64) owned by the Shared domain. */
     public static final long CMD_DOMAIN_SHARED_MASK = 0x0000000000000080L;
     /** Bitmask of command opcodes (< 64) owned by the Client domain. */
@@ -827,7 +827,7 @@ public final class HostAbi {
     public static final int CMD_EXEC = 5;
     /** 0 B: CmdHeader.flags bit 0 releases (1) or grabs (0) cursor. */
     public static final int CMD_CURSOR = 6;
-    /** 0 B doorbell flushing queued marrow:raw packets in PacketArena. */
+    /** 0 B doorbell (or 12 B dim, cx, cz when flags bit 0 is set) flushing queued marrow:raw packets in PacketArena. */
     public static final int CMD_NET_SEND = 7;
     /** v2 header (16 B + count * 16 B BlockEdit): dim:i32, count:u32, flags:u32, pad:u32. */
     public static final int CMD_BLOCK_BATCH = 8;

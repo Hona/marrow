@@ -73,6 +73,7 @@ import net.minecraft.world.WorldlyContainer;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
+import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
@@ -114,6 +115,7 @@ import net.minecraft.world.item.crafting.display.RecipeDisplayId;
 import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.item.trading.MerchantOffers;
 import net.minecraft.world.item.Rarity;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -361,6 +363,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         });
         runtime.setServerCommandListener(this);
+        runtime.installDefaultNetS2cSender(defaultNetS2cSender);
+        if (!runtime.isDedicatedServer()) {
+            runtime.installDefaultNetC2sSender(defaultNetC2sSender);
+        }
         runtime.setPackSourceWrapper(sources -> {
             runtime.ensureContentLoaded();
             return MarrowPackResources.wrapSources(sources, runtime.getVirtualPack());
@@ -374,6 +380,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         desiredModHoldMask = 0;
         physicalMouseButtons = 0;
         hasSentActionState = false;
+        runtime.clearDefaultNetS2cSender(defaultNetS2cSender);
+        runtime.clearDefaultNetC2sSender(defaultNetC2sSender);
         runtime.setPackSourceWrapper(null);
         runtime.setServerCommandListener(null);
         runtime.setClientCommandListener(null);
@@ -3358,8 +3366,232 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             // Drop C2S mod payloads until the client passes marrow:handshake.
             return true;
         }
-        long senderId = listener instanceof ServerGamePacketListenerImpl game ? game.player.getId() : 0L;
-        ad.runtime.pushNetC2s(senderId, channel, data, 0, data.length);
+        if (data.length > MarrowPayload.MAX_C2S_PAYLOAD_BYTES) {
+            ad.runtime.diagnostics().error(
+                "NET_C2S_TOO_LARGE",
+                "Rejected oversized inbound C2S payload channel='" + channel
+                    + "' len=" + data.length + " max=" + MarrowPayload.MAX_C2S_PAYLOAD_BYTES
+            );
+            return true;
+        }
+        long senderId = listener instanceof ServerGamePacketListenerImpl game && game.player != null
+            ? Integer.toUnsignedLong(game.player.getId())
+            : 0L;
+        if (!ad.runtime.decodeAndEnqueueRemotePayload(false, senderId, channel, data)) {
+            ad.runtime.diagnostics().error(
+                "NET_C2S_RECV_DROP",
+                "Dropped inbound C2S payload channel='" + channel
+                    + "' len=" + data.length + " sender=" + senderId
+            );
+        }
+        return true;
+    }
+
+    private final HostCoreRuntime.NetS2cSender defaultNetS2cSender = new HostCoreRuntime.NetS2cSender() {
+        @Override
+        public boolean sendS2c(long playerEntityId, String channel, byte[] payload, int off, int len) {
+            return sendS2cWire(playerEntityId, channel, payload, off, len);
+        }
+
+        @Override
+        public boolean sendS2cTracking(int dim, int cx, int cz, String channel, byte[] payload, int off, int len) {
+            return sendS2cTrackingWire(dim, cx, cz, channel, payload, off, len);
+        }
+
+        @Override
+        public boolean isLocalOnly() {
+            MinecraftServer srv = server;
+            return srv != null && !srv.isDedicatedServer() && !srv.isPublished();
+        }
+
+        @Override
+        public boolean sharesLocalPacketArena() {
+            MinecraftServer srv = server;
+            return srv != null && !srv.isDedicatedServer();
+        }
+    };
+
+    private final HostCoreRuntime.NetC2sSender defaultNetC2sSender = new HostCoreRuntime.NetC2sSender() {
+        @Override
+        public boolean sendC2s(String channel, byte[] payload, int off, int len) {
+            return sendC2sWire(channel, payload, off, len);
+        }
+
+        @Override
+        public boolean isLocalOnly() {
+            Minecraft mc = client;
+            if (mc == null) {
+                return false;
+            }
+            if (mc.isLocalServer() || mc.hasSingleplayerServer()) {
+                return true;
+            }
+            ClientPacketListener conn = mc.getConnection();
+            Connection netConn = conn != null ? conn.getConnection() : null;
+            return netConn != null && netConn.isMemoryConnection();
+        }
+    };
+
+    private static byte[] copyPayloadSlice(byte[] payload, int off, int len) {
+        return (off == 0 && len == payload.length)
+            ? payload.clone()
+            : java.util.Arrays.copyOfRange(payload, off, off + len);
+    }
+
+    private boolean validateS2cSlice(String channel, byte[] payload, int off, int len) {
+        if (channel == null || channel.isEmpty() || payload == null
+            || off < 0 || len < 0 || off > payload.length - len) {
+            runtime.diagnostics().error(
+                "NET_S2C_BAD_SLICE",
+                "Rejected outbound S2C slice channel='" + channel + "' len=" + len
+            );
+            return false;
+        }
+        if (len > MarrowPayload.MAX_PAYLOAD_BYTES) {
+            runtime.diagnostics().error(
+                "NET_S2C_TOO_LARGE",
+                "Rejected oversized outbound S2C payload channel='" + channel
+                    + "' len=" + len + " max=" + MarrowPayload.MAX_PAYLOAD_BYTES
+            );
+            return false;
+        }
+        return true;
+    }
+
+    private boolean sendS2cWire(long playerEntityId, String channel, byte[] payload, int off, int len) {
+        if (!validateS2cSlice(channel, payload, off, len)) {
+            return false;
+        }
+        MinecraftServer srv = this.server;
+        if (srv == null || srv.getPlayerList() == null) {
+            runtime.diagnostics().error(
+                "NET_S2C_NO_SERVER",
+                "No active MinecraftServer for outbound S2C channel='" + channel + "' len=" + len
+            );
+            return false;
+        }
+        boolean integrated = !srv.isDedicatedServer();
+        List<ServerPlayer> players = srv.getPlayerList().getPlayers();
+        if (playerEntityId == 0L) {
+            ClientboundCustomPayloadPacket pkt = null;
+            for (ServerPlayer sp : players) {
+                if (sp == null || sp.connection == null) {
+                    continue;
+                }
+                if (integrated && srv.isSingleplayerOwner(sp.nameAndId())) {
+                    continue;
+                }
+                if (pkt == null) {
+                    pkt = new ClientboundCustomPayloadPacket(
+                        new MarrowPayload(MarrowPayload.typeFor(channel), copyPayloadSlice(payload, off, len))
+                    );
+                }
+                sp.connection.send(pkt);
+            }
+            return true;
+        }
+        int targetMcId = (int) playerEntityId;
+        for (ServerPlayer sp : players) {
+            if (sp != null && sp.getId() == targetMcId) {
+                if (integrated && srv.isSingleplayerOwner(sp.nameAndId())) {
+                    return true;
+                }
+                if (sp.connection == null) {
+                    break;
+                }
+                sp.connection.send(new ClientboundCustomPayloadPacket(
+                    new MarrowPayload(MarrowPayload.typeFor(channel), copyPayloadSlice(payload, off, len))
+                ));
+                return true;
+            }
+        }
+        runtime.diagnostics().error(
+            "NET_S2C_NO_PLAYER",
+            "Target player entityId=" + playerEntityId + " is not connected for channel='" + channel + "'"
+        );
+        return false;
+    }
+
+    private boolean sendS2cTrackingWire(int dim, int cx, int cz, String channel, byte[] payload, int off, int len) {
+        if (!validateS2cSlice(channel, payload, off, len)) {
+            return false;
+        }
+        MinecraftServer srv = this.server;
+        if (srv == null) {
+            runtime.diagnostics().error(
+                "NET_S2C_NO_SERVER",
+                "No active MinecraftServer for tracking S2C channel='" + channel + "' len=" + len
+            );
+            return false;
+        }
+        ServerLevel lvl = levelForDim(dim);
+        if (lvl == null) {
+            runtime.diagnostics().error(
+                "NET_S2C_BAD_DIM",
+                "No ServerLevel for dim=" + dim + " (cx=" + cx + " cz=" + cz + " channel='" + channel + "')"
+            );
+            return false;
+        }
+        List<ServerPlayer> trackers = lvl.getChunkSource().chunkMap.getPlayers(new ChunkPos(cx, cz), false);
+        if (trackers == null || trackers.isEmpty()) {
+            return true;
+        }
+        boolean integrated = !srv.isDedicatedServer();
+        ClientboundCustomPayloadPacket pkt = null;
+        for (ServerPlayer sp : trackers) {
+            if (sp == null || sp.connection == null) {
+                continue;
+            }
+            if (integrated && srv.isSingleplayerOwner(sp.nameAndId())) {
+                continue;
+            }
+            if (pkt == null) {
+                pkt = new ClientboundCustomPayloadPacket(
+                    new MarrowPayload(MarrowPayload.typeFor(channel), copyPayloadSlice(payload, off, len))
+                );
+            }
+            sp.connection.send(pkt);
+        }
+        return true;
+    }
+
+    private boolean sendC2sWire(String channel, byte[] payload, int off, int len) {
+        if (channel == null || channel.isEmpty() || payload == null
+            || off < 0 || len < 0 || off > payload.length - len) {
+            runtime.diagnostics().error(
+                "NET_C2S_BAD_SLICE",
+                "Rejected outbound C2S slice channel='" + channel + "' len=" + len
+            );
+            return false;
+        }
+        if (len > MarrowPayload.MAX_C2S_PAYLOAD_BYTES) {
+            runtime.diagnostics().error(
+                "NET_C2S_TOO_LARGE",
+                "Rejected oversized outbound C2S payload channel='" + channel
+                    + "' len=" + len + " max=" + MarrowPayload.MAX_C2S_PAYLOAD_BYTES
+            );
+            return false;
+        }
+        Minecraft mc = this.client;
+        ClientPacketListener conn = mc != null ? mc.getConnection() : null;
+        if (conn == null) {
+            runtime.diagnostics().error(
+                "NET_C2S_NO_CONN",
+                "No active client connection for outbound C2S channel='" + channel + "' len=" + len
+            );
+            return false;
+        }
+        Connection netConn = conn.getConnection();
+        if (netConn != null && !netConn.isConnected()) {
+            runtime.diagnostics().error(
+                "NET_C2S_DISCONNECTED",
+                "Client connection is closed for outbound C2S channel='" + channel + "' len=" + len
+            );
+            return false;
+        }
+        conn.send(new ServerboundCustomPayloadPacket(
+            new MarrowPayload(MarrowPayload.typeFor(channel), copyPayloadSlice(payload, off, len))
+        ));
         return true;
     }
 
@@ -3417,7 +3649,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             return true;
         }
-        ad.runtime.pushNetS2c(channel, data, 0, data.length);
+        if (data.length > MarrowPayload.MAX_PAYLOAD_BYTES) {
+            ad.runtime.diagnostics().error(
+                "NET_S2C_TOO_LARGE",
+                "Rejected oversized inbound S2C payload channel='" + channel
+                    + "' len=" + data.length + " max=" + MarrowPayload.MAX_PAYLOAD_BYTES
+            );
+            return true;
+        }
+        if (!ad.runtime.decodeAndEnqueueRemotePayload(true, 0L, channel, data)) {
+            ad.runtime.diagnostics().error(
+                "NET_S2C_RECV_DROP",
+                "Dropped inbound S2C payload channel='" + channel + "' len=" + data.length
+            );
+        }
         return true;
     }
 

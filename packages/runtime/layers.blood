@@ -69,6 +69,21 @@ pub fn rt_net_local_sender_id(b: HostBridge) -> u32 needs { sys.SysC } {
     (raw & 0xFFFF_FFFFu64).to_u32()
 }
 
+priv fn rt_net_normalize_sender(is_server_hook: bool, sender: u32) -> u32 {
+    if !is_server_hook && sender == NET_TARGET_TRACKING {
+        0u32
+    } else {
+        sender
+    }
+}
+
+priv fn rt_net_normalize_recv(is_server_hook: bool, got: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    match got {
+        .Some((sender, plen)) => .Some((rt_net_normalize_sender(is_server_hook, sender), plen)),
+        .None => .None,
+    }
+}
+
 /// Non-destructively peeks the head packet in the active `PacketArena` half-ring
 /// (`PACKET_C2S_OFF` during server hooks, `PACKET_S2C_OFF` otherwise), returning
 /// `(channel_hash, sender, total_payload_len)`.
@@ -78,7 +93,10 @@ pub fn rt_net_peek_head(b: HostBridge, mut out: [u8]) -> Option<(u64, u32, u32)>
         return .None
     }
     let off: u64 = if b.is_server_hook { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
-    raw_packet_peek_head(arena + off, mut out)
+    match raw_packet_peek_head(arena + off, mut out) {
+        .Some((ch, sender, plen)) => .Some((ch, rt_net_normalize_sender(b.is_server_hook, sender), plen)),
+        .None => .None,
+    }
 }
 
 /// Non-destructively peeks the active `PacketArena` half-ring for `channel` without consuming it.
@@ -94,11 +112,12 @@ pub fn rt_net_peek(
         return .None
     }
     let off: u64 = if b.is_server_hook { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
-    if scan {
+    let got: Option<(u32, u32)> = if scan {
         raw_packet_peek_channel_scan(arena + off, channel, mut out)
     } else {
         raw_packet_peek_channel(arena + off, channel, mut out)
     }
+    rt_net_normalize_recv(b.is_server_hook, got)
 }
 
 /// Reads or peeks a packet for `channel` from the active `PacketArena` half-ring using
@@ -116,7 +135,7 @@ pub fn rt_net_recv_with_flags(
     let off: u64 = if b.is_server_hook { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
     let peek: bool = (flags & NET_RECV_FLAG_PEEK) != 0u32
     let scan: bool = (flags & NET_RECV_FLAG_SCAN) != 0u32
-    if peek && scan {
+    let got: Option<(u32, u32)> = if peek && scan {
         raw_packet_peek_channel_scan(arena + off, channel, mut out)
     } else if peek {
         raw_packet_peek_channel(arena + off, channel, mut out)
@@ -125,6 +144,7 @@ pub fn rt_net_recv_with_flags(
     } else {
         raw_packet_pop_channel(arena + off, channel, mut out)
     }
+    rt_net_normalize_recv(b.is_server_hook, got)
 }
 
 // Internal-only runtime dispatch services (not part of the public marrow SDK).
@@ -419,13 +439,15 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx18)
         let b_sl18: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx18)
         let arena: u64 = b_sl18[0u64].packet_arena_addr
-        if arena == 0u64 {
+        if arena == 0u64 || player_id == NET_TARGET_TRACKING {
             return false
         }
         let ok: bool = raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, player_id, payload)
         if ok && rt_bridge_has_cmd_ring(b_sl18[0u64]) {
             let empty: [u8; 0] = []
-            let _d: bool = rt_bridge_cmd_push(b_sl18[0u64], wire.CMD_NET_SEND, 0u16, empty)
+            if !rt_bridge_cmd_push(b_sl18[0u64], wire.CMD_NET_SEND, 0u16, empty) {
+                return false
+            }
         }
         ok
     }
@@ -440,11 +462,13 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         let ok: bool = raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, 0u32, payload)
         if ok && rt_bridge_has_cmd_ring(b_sl19[0u64]) {
             let empty: [u8; 0] = []
-            let _d: bool = rt_bridge_cmd_push(b_sl19[0u64], wire.CMD_NET_SEND, 0u16, empty)
+            if !rt_bridge_cmd_push(b_sl19[0u64], wire.CMD_NET_SEND, 0u16, empty) {
+                return false
+            }
         }
         ok
     }
-    fn send_tracking(_dim: i32, _cx: i32, _cz: i32, channel: u64, payload: [u8]) -> bool {
+    fn send_tracking(dim: i32, cx: i32, cz: i32, channel: u64, payload: [u8]) -> bool {
         let b_bx20: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx20)
         let b_sl20: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx20)
@@ -452,10 +476,15 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         if arena == 0u64 {
             return false
         }
-        let ok: bool = raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, 0u32, payload)
+        let ok: bool = raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, NET_TARGET_TRACKING, payload)
         if ok && rt_bridge_has_cmd_ring(b_sl20[0u64]) {
-            let empty: [u8; 0] = []
-            let _d: bool = rt_bridge_cmd_push(b_sl20[0u64], wire.CMD_NET_SEND, 0u16, empty)
+            let meta: [u8; 12] = [0u8; 12]
+            wire.put_i32_le(mut meta, 0u64, dim)
+            wire.put_i32_le(mut meta, 4u64, cx)
+            wire.put_i32_le(mut meta, 8u64, cz)
+            if !rt_bridge_cmd_push(b_sl20[0u64], wire.CMD_NET_SEND, NET_SEND_FLAG_TRACKING, meta) {
+                return false
+            }
         }
         ok
     }
@@ -464,14 +493,16 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx21)
         let b_sl21: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx21)
         let arena: u64 = b_sl21[0u64].packet_arena_addr
-        if arena == 0u64 {
+        if arena == 0u64 || payload.len() > NET_C2S_MAX_PAYLOAD_BYTES {
             return false
         }
         let sender: u32 = rt_net_local_sender_id(b_sl21[0u64])
         let ok: bool = raw_packet_push(arena + wire.PACKET_C2S_OFF, channel, sender, payload)
         if ok && rt_bridge_has_cmd_ring(b_sl21[0u64]) {
             let empty: [u8; 0] = []
-            let _d: bool = rt_bridge_cmd_push(b_sl21[0u64], wire.CMD_NET_SEND, 0u16, empty)
+            if !rt_bridge_cmd_push(b_sl21[0u64], wire.CMD_NET_SEND, 0u16, empty) {
+                return false
+            }
         }
         ok
     }
@@ -483,8 +514,9 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         if arena == 0u64 {
             return .None
         }
-        let off: u64 = if b_sl22[0u64].is_server_hook { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
-        raw_packet_pop_channel(arena + off, channel, mut out)
+        let is_srv: bool = b_sl22[0u64].is_server_hook
+        let off: u64 = if is_srv { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
+        rt_net_normalize_recv(is_srv, raw_packet_pop_channel(arena + off, channel, mut out))
     }
     fn asset(path_hash: u64, mut out: [u8]) -> i64 {
         let b_bx23: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
