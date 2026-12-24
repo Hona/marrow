@@ -158,7 +158,51 @@ marrow inspect pack.clot --json
 - **`marrow.lock` (v2):** Written beside `pack.clot` (override with `--lock`). Contains `format_version: 2`, `union_hooks_mask`, `union_caps_mask`, and each `LockedMod` entry's 64-character lowercase `blake3_hex` digest, `caps_mask`, `hooks_mask`, and `deps`.
 - **`generated_dispatch.blood`:** Written beside `pack.clot` (override with `--dispatch`). Wraps each 0-arg hook call inside its capability-scoped `provide { ... }` block. `marrow fuse --compile` defaults to `--release` (pass `--dev` for faster unoptimized builds), auto-harvests `MCNT`, and supports `--assets-from` and `--merge-clot`; omit `--compile` to pack manifests and `assets/` only.
 
-## 5. Capture a screenshot headlessly {#capture}
+## 5. Ship data files with your mod {#data-files}
+
+Put non-code files under `assets/<mod_id>/` in the mod folder. `marrow fuse --compile` packs them into the `.clot` `ASSET_VFS`, and the mod reads them by path hash with `marrow.Assets.read_asset` without a filesystem capability. Add `.Assets` to `marrow.blood` (`caps: [.Assets]`); keep `Dep { name: "marrow", caps: [] }` in `package.blood`.
+
+```text title=sample/
+sample/
+  assets/sample/data/table.tsv
+  lib.blood
+  marrow.blood
+  package.blood
+```
+
+```blood title=sample/lib.blood
+namespace sample
+
+/// Reads one packed file staged under assets/sample/.
+fn read_asset(path: str) -> Result<Vec<u8>, str> needs { marrow.Assets } {
+    let h: u64 = std.hash.xxh64(path, 0u64)
+    if !marrow.Assets.asset_exists(h) {
+        return .Err("missing asset: ${path}")
+    }
+    let probe: [u8; 1] = [0u8; 1]
+    let total: i64 = marrow.Assets.read_asset(h, mut probe[0u64..0u64])
+    if total < 0i64 {
+        return .Err("could not read asset: ${path}")
+    }
+    let n: u64 = total.to_u64()
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    if n > 0u64 && marrow.Assets.read_asset(h, mut out.view_of_mut()) != total {
+        return .Err("short read of asset: ${path}")
+    }
+    .Ok(move out)
+}
+
+pub fn on_init() needs { marrow.Core, marrow.Assets } {
+    match read_asset("assets/sample/data/table.tsv") {
+        .Ok(bytes) => marrow.Core.log(marrow.LogLevel.Info, "sample: loaded ${bytes.len()} bytes"),
+        .Err(msg) => marrow.Core.log(marrow.LogLevel.Warn, "sample: ${msg}"),
+    }
+}
+```
+
+The hash input is the full packed path `assets/<mod_id>/...`, not a bare file name. One `read_asset` reply carries at most `BMOD_MAX_RESP_BYTES - 12` bytes (`16,777,204`); a zero-length probe returns the total length so you can allocate once. In tests without a game, insert the same file bytes into `marrow.SimState.assets` keyed by the same hash and call `read_asset` under `provide { marrow.SimHost(s) }`.
+
+## 6. Capture a screenshot headlessly {#capture}
 
 Start Minecraft with `--agent --headless` using your `pack.clot`, verify the `coords` node appears in `/tree`, and capture the final frame. See [Headless scripting, video & MCP](agents.md) for all drive verbs and [Live reload on save](hot-reload.md) for `marrow dev`.
 
