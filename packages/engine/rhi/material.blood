@@ -109,7 +109,7 @@ pub fn MaterialDesc.opaque() -> MaterialDesc {
         queue: .Opaque,
         blend: .Opaque,
         topology: .Triangles,
-        depth_compare: .LessThanOrEqual,
+        depth_compare: .GreaterThanOrEqual, // Minecraft 26.4.1 uses reverse-Z (near=1, far=0)
         depth_write: true,
         double_sided: false,
         reads_scene_depth: false,
@@ -125,7 +125,7 @@ pub fn MaterialDesc.additive_vfx() -> MaterialDesc {
         queue: .Additive,
         blend: .Additive,
         topology: .Triangles,
-        depth_compare: .LessThanOrEqual,
+        depth_compare: .GreaterThanOrEqual, // Minecraft 26.4.1 uses reverse-Z (near=1, far=0)
         depth_write: false,
         double_sided: true,
         reads_scene_depth: false,

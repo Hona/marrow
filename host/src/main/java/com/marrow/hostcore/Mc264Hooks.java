@@ -103,7 +103,14 @@ public final class Mc264Hooks {
         ),
         CLS_GAME_RENDERER, List.of(
             Hook.head("render", "()V", ADAPTER, "onFrameBegin", "()V"),
-            Hook.tail("renderLevel", "()V", ADAPTER, "onWorldPost", "()V"),
+            // Fire right after LevelRenderer.render and BEFORE render3dHud clears the world depth buffer for the hand.
+            Hook.afterInvoke(
+                "renderLevel", "()V",
+                InvokeMatch.first(
+                    "net/minecraft/client/renderer/LevelRenderer",
+                    "render",
+                    "(Lcom/mojang/blaze3d/resource/GraphicsResourceAllocator;ZLnet/minecraft/client/renderer/state/level/CameraRenderState;Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;Z)V"),
+                ADAPTER, "onWorldPost", "()V"),
             Hook.tail("render", "()V", ADAPTER, "onFrameEnd", "()V")
         ),
         CLS_GUI, List.of(

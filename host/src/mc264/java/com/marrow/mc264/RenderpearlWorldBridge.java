@@ -56,10 +56,38 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final long HANDLE_SAMPLER_NEAREST = 4L;
     /** Matches {@code rhi.MRHI_HANDLE_SAMPLER_LINEAR}. */
     public static final long HANDLE_SAMPLER_LINEAR = 5L;
+    /** Matches {@code rhi.MRHI_HANDLE_PIPE_VFX_ALPHA}. */
+    public static final long HANDLE_PIPE_VFX_ALPHA = 6L;
+    /** Matches {@code rhi.MRHI_HANDLE_PIPE_VFX_ADDITIVE}. */
+    public static final long HANDLE_PIPE_VFX_ADDITIVE = 7L;
+    /** Matches {@code rhi.MRHI_HANDLE_PIPE_V32_OPAQUE}. */
+    public static final long HANDLE_PIPE_V32_OPAQUE = 8L;
+    /** Matches {@code rhi.MRHI_HANDLE_PIPE_DECAL_ALPHA}. */
+    public static final long HANDLE_PIPE_DECAL_ALPHA = 9L;
+    /** Matches {@code rhi.MRHI_HANDLE_TEX_WHITE}. */
+    public static final long HANDLE_TEX_WHITE = 10L;
+    /** Matches {@code rhi.MRHI_HANDLE_DYN_VBO}. */
+    public static final long HANDLE_DYN_VBO = 11L;
+    /** Matches {@code rhi.MRHI_HANDLE_DYN_IBO}. */
+    public static final long HANDLE_DYN_IBO = 12L;
+    /** Matches {@code rhi.MRHI_HANDLE_LIGHTS_UBO}. */
+    public static final long HANDLE_LIGHTS_UBO = 13L;
+    /** Matches {@code rhi.MRHI_HANDLE_BONES_UBO}. */
+    public static final long HANDLE_BONES_UBO = 14L;
     /** Matches {@code rhi.MRHI_FIRST_USER_HANDLE}. */
     public static final long FIRST_USER_HANDLE = 16L;
     /** Matches {@code rhi.MRHI_FRAME_UBO_BYTES}. */
     public static final int FRAME_UBO_BYTES = 128;
+    /** Matches {@code rhi.MRHI_LIGHTS_UBO_BYTES} (16 B header + 16 * 32 B lights). */
+    public static final int LIGHTS_UBO_BYTES = 528;
+    /** Matches {@code rhi.MRHI_BONES_UBO_BYTES} (256 * 48 B row-major mat3x4). */
+    public static final int BONES_UBO_BYTES = 12_288;
+    /** Per-slot capacity of {@link #HANDLE_DYN_VBO} (1 MiB). */
+    public static final int DYN_VBO_BYTES = 1024 * 1024;
+    /** Per-slot capacity of {@link #HANDLE_DYN_IBO} (256 KiB). */
+    public static final int DYN_IBO_BYTES = 256 * 1024;
+    /** Ring-buffer depth eliminating write-after-read hazards across in-flight frames. */
+    private static final int RING_FRAMES = 3;
     /** SPIR-V little-endian magic word. */
     public static final int SPIRV_MAGIC = 0x0723_0203;
     private static final int MAX_UNIFORM_SLOTS = 32;
@@ -81,10 +109,24 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private final float[] mat16Scratch = new float[16];
     private final ByteBuffer frameUboScratch = ByteBuffer.allocateDirect(FRAME_UBO_BYTES).order(ByteOrder.LITTLE_ENDIAN);
 
-    // Host-owned builtins (created lazily on first non-empty flush).
-    private GpuBuffer frameUbo;
+    // Host-owned builtins (created lazily on first non-empty flush; dynamic buffers are 3-frame ringed).
+    private final GpuBuffer[] frameUboRing = new GpuBuffer[RING_FRAMES];
+    private final GpuBuffer[] dynVboRing = new GpuBuffer[RING_FRAMES];
+    private final GpuBuffer[] dynIboRing = new GpuBuffer[RING_FRAMES];
+    private final GpuBuffer[] lightsUboRing = new GpuBuffer[RING_FRAMES];
+    private GpuBuffer bonesUbo;
+    private int ringSlot;
     private GpuSampler nearestSampler;
     private GpuSampler linearSampler;
+    private GpuTexture whiteTex;
+    private GpuTextureView whiteTexView;
+    private GpuDevice activeDevice;
+    private GpuFormat pipeColorFmt;
+    private GpuFormat pipeDepthFmt;
+    private CompiledRenderPipeline pipeVfxAlpha;
+    private CompiledRenderPipeline pipeVfxAdditive;
+    private CompiledRenderPipeline pipeV32Opaque;
+    private CompiledRenderPipeline pipeDecalAlpha;
 
     // Borrowed per-frame views from Minecraft's mainRenderTarget (never closed here).
     private GpuTextureView mainColorView;
@@ -292,12 +334,15 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         HostCoreRuntime runtime
     ) {
         if (pendingStreams.isEmpty()) return 0;
-        ensureBuiltins(device);
+        ringSlot = (ringSlot + 1) % RING_FRAMES;
+        activeDevice = device;
         mainColorView = color;
         mainDepthView = depth;
         int totalCmds = 0;
         try {
             CommandEncoder encoder = device.createCommandEncoder();
+            ensureBuiltins(device, encoder);
+            ensurePipelineFormats(color, depth);
             writeFrameUbo(encoder, width, height, rfs);
             MemorySegment stream;
             while ((stream = pendingStreams.poll()) != null) {
@@ -318,19 +363,54 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             }
             encoder.submit();
         } finally {
+            activeDevice = null;
             mainColorView = null;
             mainDepthView = null;
         }
         return totalCmds;
     }
 
-    private void ensureBuiltins(GpuDevice device) {
-        if (frameUbo == null) {
-            frameUbo = device.createBuffer(
-                () -> "marrow_frame_ubo",
+    private void ensureBuiltins(GpuDevice device, CommandEncoder encoder) {
+        if (frameUboRing[ringSlot] == null) {
+            frameUboRing[ringSlot] = device.createBuffer(
+                () -> "marrow_frame_ubo_" + ringSlot,
                 GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST,
                 FRAME_UBO_BYTES
             );
+        }
+        if (lightsUboRing[ringSlot] == null) {
+            lightsUboRing[ringSlot] = device.createBuffer(
+                () -> "marrow_lights_ubo_" + ringSlot,
+                GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST,
+                LIGHTS_UBO_BYTES
+            );
+            ByteBuffer z = ByteBuffer.allocateDirect(LIGHTS_UBO_BYTES);
+            encoder.writeToBuffer(lightsUboRing[ringSlot].slice(), z);
+        }
+        if (bonesUbo == null) {
+            bonesUbo = device.createBuffer(
+                () -> "marrow_bones_ubo",
+                GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST,
+                BONES_UBO_BYTES
+            );
+            ByteBuffer id = ByteBuffer.allocateDirect(BONES_UBO_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+            for (int b = 0; b < 256; b++) {
+                id.putFloat(1f).putFloat(0f).putFloat(0f).putFloat(0f);
+                id.putFloat(0f).putFloat(1f).putFloat(0f).putFloat(0f);
+                id.putFloat(0f).putFloat(0f).putFloat(1f).putFloat(0f);
+            }
+            id.flip();
+            encoder.writeToBuffer(bonesUbo.slice(), id);
+        }
+        if (whiteTex == null) {
+            whiteTex = device.createTexture(
+                "marrow_white_1x1",
+                GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_DST,
+                GpuFormat.RGBA8_UNORM, 1, 1, 1, 1
+            );
+            ByteBuffer px = ByteBuffer.allocateDirect(4).putInt(0xFFFF_FFFF).flip();
+            encoder.writeToTexture(whiteTex, px, 0, 0, 0, 0, 1, 1);
+            whiteTexView = device.createTextureView(whiteTex);
         }
         if (nearestSampler == null) {
             nearestSampler = device.createSampler(
@@ -344,6 +424,27 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 FilterMode.LINEAR, FilterMode.LINEAR, 1, OptionalDouble.empty()
             );
         }
+    }
+
+    private void ensurePipelineFormats(GpuTextureView color, GpuTextureView depth) {
+        GpuFormat cf = color != null ? color.texture().getFormat() : null;
+        GpuFormat df = depth != null ? depth.texture().getFormat() : null;
+        if (cf != pipeColorFmt || df != pipeDepthFmt) {
+            closeBuiltinPipelines();
+            pipeColorFmt = cf;
+            pipeDepthFmt = df;
+        }
+    }
+
+    private void closeBuiltinPipelines() {
+        if (pipeVfxAlpha != null) { pipeVfxAlpha.close(); pipeVfxAlpha = null; }
+        if (pipeVfxAdditive != null) { pipeVfxAdditive.close(); pipeVfxAdditive = null; }
+        if (pipeV32Opaque != null) { pipeV32Opaque.close(); pipeV32Opaque = null; }
+        if (pipeDecalAlpha != null) { pipeDecalAlpha.close(); pipeDecalAlpha = null; }
+    }
+
+    private RenderPassLayout mainLayout() {
+        return renderPassLayout(new GpuTextureView[] { mainColorView }, mainColorView != null ? 1 : 0, mainDepthView);
     }
 
     private void writeFrameUbo(CommandEncoder encoder, int width, int height, RenderFrameSync rfs) {
@@ -376,12 +477,34 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         // Final 16-byte pad (bytes 112..128).
         frameUboScratch.putLong(0L).putLong(0L);
         frameUboScratch.flip();
-        encoder.writeToBuffer(frameUbo.slice(), frameUboScratch);
+        encoder.writeToBuffer(frameUboRing[ringSlot].slice(), frameUboScratch);
     }
 
     @Override
     public GpuBuffer buffer(long handle) {
-        if (handle == HANDLE_FRAME_UBO) return frameUbo;
+        if (handle == HANDLE_FRAME_UBO) return frameUboRing[ringSlot];
+        if (handle == HANDLE_LIGHTS_UBO) return lightsUboRing[ringSlot];
+        if (handle == HANDLE_BONES_UBO) return bonesUbo;
+        if (handle == HANDLE_DYN_VBO) {
+            if (dynVboRing[ringSlot] == null && activeDevice != null) {
+                dynVboRing[ringSlot] = activeDevice.createBuffer(
+                    () -> "marrow_dyn_vbo_" + ringSlot,
+                    GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_COPY_DST,
+                    DYN_VBO_BYTES
+                );
+            }
+            return dynVboRing[ringSlot];
+        }
+        if (handle == HANDLE_DYN_IBO) {
+            if (dynIboRing[ringSlot] == null && activeDevice != null) {
+                dynIboRing[ringSlot] = activeDevice.createBuffer(
+                    () -> "marrow_dyn_ibo_" + ringSlot,
+                    GpuBuffer.USAGE_INDEX | GpuBuffer.USAGE_COPY_DST,
+                    DYN_IBO_BYTES
+                );
+            }
+            return dynIboRing[ringSlot];
+        }
         return buffers.get(handle);
     }
 
@@ -389,6 +512,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public GpuTextureView textureView(long handle) {
         if (handle == HANDLE_MAIN_COLOR) return mainColorView;
         if (handle == HANDLE_MAIN_DEPTH) return mainDepthView;
+        if (handle == HANDLE_TEX_WHITE) return whiteTexView;
         return views.get(handle);
     }
 
@@ -401,6 +525,42 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
 
     @Override
     public CompiledRenderPipeline pipeline(long handle) {
+        if (activeDevice != null && mainColorView != null) {
+            try {
+                if (handle == HANDLE_PIPE_VFX_ALPHA) {
+                    if (pipeVfxAlpha == null) {
+                        pipeVfxAlpha = RenderpearlBuiltinPipelines.compileVfx(
+                            activeDevice, "marrow:vfx_alpha", mainLayout(),
+                            com.mojang.renderpearl.api.pipeline.BlendFunction.TRANSLUCENT, 0.0f, 0.0f);
+                    }
+                    return pipeVfxAlpha;
+                }
+                if (handle == HANDLE_PIPE_VFX_ADDITIVE) {
+                    if (pipeVfxAdditive == null) {
+                        pipeVfxAdditive = RenderpearlBuiltinPipelines.compileVfx(
+                            activeDevice, "marrow:vfx_additive", mainLayout(),
+                            com.mojang.renderpearl.api.pipeline.BlendFunction.ADDITIVE, 0.0f, 0.0f);
+                    }
+                    return pipeVfxAdditive;
+                }
+                if (handle == HANDLE_PIPE_V32_OPAQUE) {
+                    if (pipeV32Opaque == null) {
+                        pipeV32Opaque = RenderpearlBuiltinPipelines.compileV32Opaque(activeDevice, mainLayout());
+                    }
+                    return pipeV32Opaque;
+                }
+                if (handle == HANDLE_PIPE_DECAL_ALPHA) {
+                    if (pipeDecalAlpha == null) {
+                        pipeDecalAlpha = RenderpearlBuiltinPipelines.compileVfx(
+                            activeDevice, "marrow:decal_alpha", mainLayout(),
+                            com.mojang.renderpearl.api.pipeline.BlendFunction.TRANSLUCENT, 1.0f, 1.0f);
+                    }
+                    return pipeDecalAlpha;
+                }
+            } catch (ShaderCompileException ex) {
+                throw new RenderpearlMrhiReplayer.MrhiException("Built-in pipeline compile failed: " + ex.getMessage(), 0);
+            }
+        }
         return pipelines.get(handle);
     }
 
@@ -448,7 +608,18 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         samplers.clear();
         for (GpuBuffer b : buffers.values()) b.close();
         buffers.clear();
-        if (frameUbo != null) { frameUbo.close(); frameUbo = null; }
+        closeBuiltinPipelines();
+        pipeColorFmt = null;
+        pipeDepthFmt = null;
+        for (int i = 0; i < RING_FRAMES; i++) {
+            if (frameUboRing[i] != null) { frameUboRing[i].close(); frameUboRing[i] = null; }
+            if (dynVboRing[i] != null) { dynVboRing[i].close(); dynVboRing[i] = null; }
+            if (dynIboRing[i] != null) { dynIboRing[i].close(); dynIboRing[i] = null; }
+            if (lightsUboRing[i] != null) { lightsUboRing[i].close(); lightsUboRing[i] = null; }
+        }
+        if (bonesUbo != null) { bonesUbo.close(); bonesUbo = null; }
+        if (whiteTexView != null) { whiteTexView.close(); whiteTexView = null; }
+        if (whiteTex != null) { whiteTex.close(); whiteTex = null; }
         if (nearestSampler != null) { nearestSampler.close(); nearestSampler = null; }
         if (linearSampler != null) { linearSampler.close(); linearSampler = null; }
         layoutCache.clear();

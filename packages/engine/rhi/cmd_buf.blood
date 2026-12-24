@@ -38,6 +38,28 @@ pub const MRHI_HANDLE_FRAME_UBO: u64 = 3u64
 pub const MRHI_HANDLE_SAMPLER_NEAREST: u64 = 4u64
 /// Reserved `MRHI` sampler handle for clamp-to-edge linear filtering.
 pub const MRHI_HANDLE_SAMPLER_LINEAR: u64 = 5u64
+/// Reserved `MRHI` pipeline handle for 24 B `RibbonVertex` alpha-blended VFX.
+pub const MRHI_HANDLE_PIPE_VFX_ALPHA: u64 = 6u64
+/// Reserved `MRHI` pipeline handle for 24 B `RibbonVertex` additive VFX.
+pub const MRHI_HANDLE_PIPE_VFX_ADDITIVE: u64 = 7u64
+/// Reserved `MRHI` pipeline handle for 32 B `Vertex32` opaque skinned/lit meshes.
+pub const MRHI_HANDLE_PIPE_V32_OPAQUE: u64 = 8u64
+/// Reserved `MRHI` pipeline handle for 24 B depth-biased alpha-blended decals.
+pub const MRHI_HANDLE_PIPE_DECAL_ALPHA: u64 = 9u64
+/// Reserved `MRHI` texture-view handle for a 1x1 opaque white RGBA8 texture.
+pub const MRHI_HANDLE_TEX_WHITE: u64 = 10u64
+/// Reserved `MRHI` buffer handle for the ring-buffered 1 MiB dynamic vertex buffer.
+pub const MRHI_HANDLE_DYN_VBO: u64 = 11u64
+/// Reserved `MRHI` buffer handle for the ring-buffered 256 KiB dynamic index buffer.
+pub const MRHI_HANDLE_DYN_IBO: u64 = 12u64
+/// Reserved `MRHI` uniform-buffer handle for 16 dynamic point lights (528 B `std140`).
+pub const MRHI_HANDLE_LIGHTS_UBO: u64 = 13u64
+/// Reserved `MRHI` uniform-buffer handle for 256 `mat3x4` bone matrices (12,288 B `std140`).
+pub const MRHI_HANDLE_BONES_UBO: u64 = 14u64
+/// Byte size of `MRHI_HANDLE_LIGHTS_UBO` (16 B header + 16 * 32 B lights).
+pub const MRHI_LIGHTS_UBO_BYTES: u64 = 528u64
+/// Byte size of `MRHI_HANDLE_BONES_UBO` (256 * 48 B row-major `mat3x4`).
+pub const MRHI_BONES_UBO_BYTES: u64 = 12288u64
 /// Lowest handle ID valid for mod- or runtime-owned `MRHI` resources (`0..15` are reserved).
 pub const MRHI_FIRST_USER_HANDLE: u64 = 16u64
 /// Byte size of the host-managed `std140` frame UBO bound at `MRHI_HANDLE_FRAME_UBO`.

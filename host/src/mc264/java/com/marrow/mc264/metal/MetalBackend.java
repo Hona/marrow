@@ -619,7 +619,21 @@ public final class MetalBackend implements GpuBackend {
             mtl.clearStencilTexture(((MetalTexture) tex).id, Byte.toUnsignedInt(s));
         }
         @Override public void writeToBuffer(GpuBufferSlice dst, ByteBuffer data) {
-            mtl.writeBuffer(((MetalBuffer) dst.buffer()).id, dst.offset(), data);
+            int rem = data.remaining();
+            if (rem == 0) return;
+            long dstOff = dst.offset();
+            long dstId = ((MetalBuffer) dst.buffer()).id;
+            // Stage 4-byte-aligned writes through the fence-gated transient slab ring and copy on
+            // the GPU timeline so in-flight frames never suffer CPU/GPU write-after-read tearing.
+            if ((rem & 3) == 0 && (dstOff & 3L) == 0L) {
+                GpuBufferSlice.MappedView mv = transientMem.allocateStaging(rem, 16L, GpuBuffer.USAGE_COPY_SRC, 0L, 0L);
+                mv.data().put(data.duplicate());
+                mv.close();
+                GpuBufferSlice st = mv.slice();
+                mtl.copyBuffer(((MetalBuffer) st.buffer()).id, st.offset(), dstId, dstOff, rem);
+                return;
+            }
+            mtl.writeBuffer(dstId, dstOff, data);
         }
         @Override public void copyToBuffer(GpuBufferSlice src, GpuBufferSlice dst) {
             mtl.copyBuffer(((MetalBuffer) src.buffer()).id, src.offset(), ((MetalBuffer) dst.buffer()).id, dst.offset(), src.length());

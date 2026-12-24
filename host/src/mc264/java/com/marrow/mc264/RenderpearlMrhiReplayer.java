@@ -66,6 +66,14 @@ public final class RenderpearlMrhiReplayer {
 
     private RenderpearlMrhiReplayer() {}
 
+    /** Ensures LWJGL/Vulkan always receives a direct {@link ByteBuffer} even for heap-backed streams. */
+    private static ByteBuffer ensureDirect(ByteBuffer bb) {
+        if (bb.isDirect()) return bb;
+        ByteBuffer d = ByteBuffer.allocateDirect(bb.remaining()).order(ByteOrder.LITTLE_ENDIAN);
+        d.put(bb.duplicate()).flip();
+        return d;
+    }
+
     /** Resolves opaque 64-bit {@code rhi} handles and binding slots to live Renderpearl objects. */
     public interface ResourceTable {
         GpuBuffer buffer(long handle);
@@ -142,7 +150,7 @@ public final class RenderpearlMrhiReplayer {
                         long slen = stream.get(I64_LE, p + 16L);
                         long dlen = plen - 24L;
                         if (off < 0L || slen < 0L || dlen > slen) throw new MrhiException("CMD_WRITE_BUFFER out of bounds", seen);
-                        ByteBuffer data = stream.asSlice(p + 24L, dlen).asByteBuffer();
+                        ByteBuffer data = ensureDirect(stream.asSlice(p + 24L, dlen).asByteBuffer());
                         encoder.writeToBuffer(new GpuBufferSlice(buf, off, dlen), data);
                     }
                     case CMD_COPY_BUFFER -> {
@@ -232,7 +240,7 @@ public final class RenderpearlMrhiReplayer {
                     }
                     case CMD_PUSH_CONSTANTS -> {
                         if (plen > MAX_PUSH_CONSTANT_BYTES || (plen & 3L) != 0L) throw badLen(op, plen, seen);
-                        requirePass(pass, op, seen).pushConstants(stream.asSlice(p, plen).asByteBuffer());
+                        requirePass(pass, op, seen).pushConstants(ensureDirect(stream.asSlice(p, plen).asByteBuffer()));
                     }
                     case CMD_SET_VIEWPORT -> {
                         if (plen != 16L) throw badLen(op, plen, seen);

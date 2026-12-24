@@ -111,8 +111,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         runtime.diagnostics().warn("MRHI_SUBMIT_BAD", "Dropped malformed CMD_MRHI_SUBMIT len=" + length);
                         return true;
                     }
-                    byte[] copy = java.util.Arrays.copyOfRange(payload, offset, offset + length);
-                    worldBridge.enqueueStream(java.lang.foreign.MemorySegment.ofArray(copy));
+                    java.nio.ByteBuffer direct = java.nio.ByteBuffer.allocateDirect(length);
+                    direct.put(payload, offset, length).flip();
+                    worldBridge.enqueueStream(java.lang.foreign.MemorySegment.ofBuffer(direct));
                     return true;
                 }
                 return opcode == HostAbi.CMD_OPEN_SCREEN;
