@@ -69,6 +69,10 @@ pub const QUERY_SHADER_SHADOW_CFG: u64 = 18u64
 /// Byte length of the packed `QUERY_SHADER_SHADOW_CFG` response buffer (`12` bytes).
 pub const QUERY_SHADER_SHADOW_CFG_BYTES: u64 = 12u64
 
+/// Query opcode `19`: returns the packed little-endian list of requested agent block-probe
+/// positions (`16` bytes each: `dim: i32`, `x: i32`, `y: i32`, `z: i32`), or `0` when empty.
+pub const QUERY_AGENT_PROBE_BLOCKS: u64 = 19u64
+
 priv fn clamp_viewport_dim(px: i32, scale: f32) -> i32 {
     let base: i32 = if px > 0i32 { px } else { 1i32 }
     if !std.f32.is_finite(scale) || !(scale > 0.0f32) {
@@ -8404,6 +8408,17 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
                 let written: u64 = gpu.sh_export_block_entity_lut_bytes(core_sl79[0u64].shader_host, mut buf.view_of_mut())
                 write_query_bytes(buf.view_of()[0u64..written], out_ptr, out_len)
             }
+        }
+    } else if kind == QUERY_AGENT_PROBE_BLOCKS {
+        let need: u64 = agent.probe_blocks_byte_len(core_sl79[0u64].agent)
+        if need == 0u64 {
+            0i64
+        } else if out_ptr == 0u64 || out_len < need {
+            need.to_i64()
+        } else {
+            let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
+            let written: u64 = agent.export_probe_blocks_bytes(core_sl79[0u64].agent, mut buf.view_of_mut())
+            write_query_bytes(buf.view_of()[0u64..written], out_ptr, out_len)
         }
     } else {
         -1i64

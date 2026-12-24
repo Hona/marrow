@@ -422,3 +422,99 @@ test "GET /trace/export emits valid Chrome/Perfetto JSON when empty and populate
     }
     assert wrap_ok
 }
+
+test "POST /probe validates coords, deduplicates, enforces auth/cap, and exports LE wire bytes (pure)" {
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, 40106u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // 1. Auth firewall: 401 missing/wrong token, 403 Origin/Host, 405 wrong method.
+    let no_auth: Vec<u8> = make_req_custom_auth("POST", "/probe", "127.0.0.1:40106", false, "", "", "{\"blocks\":[[0,-60,3]]}")
+    assert send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, no_auth.view_of()).0 == 401u16
+    let bad_tok: Vec<u8> = make_req_custom_auth("POST", "/probe", "127.0.0.1:40106", true, "wrong", "", "{\"blocks\":[[0,-60,3]]}")
+    assert send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, bad_tok.view_of()).0 == 401u16
+    let bad_origin: Vec<u8> = make_req_custom_auth("POST", "/probe", "127.0.0.1:40106", true, TEST_TOKEN, "Origin: https://evil.test\r\n", "{\"blocks\":[[0,-60,3]]}")
+    assert send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, bad_origin.view_of()).0 == 403u16
+    let bad_host: Vec<u8> = make_req_custom_auth("POST", "/probe", "evil.test:40106", true, TEST_TOKEN, "", "{\"blocks\":[[0,-60,3]]}")
+    assert send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, bad_host.view_of()).0 == 403u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/probe", 0u64, "").0 == 405u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "PUT", "/probe", 0u64, "{\"blocks\":[]}").0 == 405u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "DELETE", "/probe", 0u64, "").0 == 405u16
+    assert probe_blocks_len(srv) == 0u64
+    assert probe_blocks_byte_len(srv) == 0u64
+
+    // 2. Valid tuple + object entries, boundary coords, and deduplication.
+    let (s1, b1) = send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx,
+        "POST", "/probe", 0u64,
+        "{\"blocks\":[[0,-60,3],{\"dim\":-1,\"pos\":[30000000,-2048,-30000000]},{\"pos\":[0,-60,3]},{\"dim\":1,\"pos\":[-30000000,2047,30000000]}]}",
+    )
+    assert s1 == 200u16
+    assert b1 == "{\"ok\":true,\"count\":3,\"added\":3}"
+    assert probe_blocks_len(srv) == 3u64
+    assert probe_blocks_byte_len(srv) == 48u64
+
+    // Export LE wire bytes; undersized buffer returns 0.
+    let small: Vec<u8> = Vec.filled<u8>(47u64, 0u8)
+    assert export_probe_blocks_bytes(srv, mut small.view_of_mut()) == 0u64
+    let raw: Vec<u8> = Vec.filled<u8>(48u64, 0u8)
+    assert export_probe_blocks_bytes(srv, mut raw.view_of_mut()) == 48u64
+    let rv: [u8] = raw.view_of()
+    assert wire.get_i32_le(rv, 0u64) == 0i32 && wire.get_i32_le(rv, 4u64) == 0i32 && wire.get_i32_le(rv, 8u64) == -60i32 && wire.get_i32_le(rv, 12u64) == 3i32
+    assert wire.get_i32_le(rv, 16u64) == -1i32 && wire.get_i32_le(rv, 20u64) == 30_000_000i32 && wire.get_i32_le(rv, 24u64) == -2048i32 && wire.get_i32_le(rv, 28u64) == -30_000_000i32
+    assert wire.get_i32_le(rv, 32u64) == 1i32 && wire.get_i32_le(rv, 36u64) == -30_000_000i32 && wire.get_i32_le(rv, 40u64) == 2047i32 && wire.get_i32_le(rv, 44u64) == 30_000_000i32
+
+    // 3. Invalid payloads are rejected atomically without mutating existing entries.
+    let bad_bodies: [str; 17] = [
+        "",
+        "{",
+        "[]",
+        "{}",
+        "{\"blocks\":[]} junk",
+        "{\"blocks\":\"nope\"}",
+        "{\"blocks\":[[0,64]]}",
+        "{\"blocks\":[[0,64,2,9]]}",
+        "{\"blocks\":[[0.5,64,2]]}",
+        "{\"blocks\":[[\"0\",64,2]]}",
+        "{\"blocks\":[[30000001,64,0]]}",
+        "{\"blocks\":[[-30000001,64,0]]}",
+        "{\"blocks\":[[0,-2049,0]]}",
+        "{\"blocks\":[[0,2048,0]]}",
+        "{\"blocks\":[[0,64,30000001]]}",
+        "{\"blocks\":[{\"dim\":2147483648,\"pos\":[0,64,0]}]}",
+        "{\"blocks\":[[1,2,3]],\"replace\":\"yes\"}",
+    ]
+    for bb in bad_bodies {
+        assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/probe", 0u64, bb).0 == 400u16
+    }
+    // Partial valid + trailing invalid leaves count at 3.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/probe", 0u64, "{\"blocks\":[[5,6,7],[0,9999,0]]}").0 == 400u16
+    assert probe_blocks_len(srv) == 3u64
+
+    // 4. Replace clears, then 256 cap is enforced strictly.
+    let (sr, br) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/probe", 0u64, "{\"blocks\":[],\"replace\":true}")
+    assert sr == 200u16 && br == "{\"ok\":true,\"count\":0,\"added\":0}"
+    let fill: std.bytes.Bytes = std.bytes.Bytes.new()
+    fill.push_str("{\"blocks\":[")
+    let i: u64 = 0u64
+    while i < MAX_PROBE_BLOCKS {
+        if i > 0u64 { fill.push_byte(',') }
+        fill.push_byte('[')
+        push_dec_u64(mut fill, i)
+        fill.push_str(",64,0]")
+        i += 1u64
+    }
+    fill.push_str("]}")
+    let (sf, bf) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/probe", 0u64, finish_utf8(fill))
+    assert sf == 200u16 && bf == "{\"ok\":true,\"count\":256,\"added\":256}"
+    // Duplicate at cap succeeds with added=0; new entry fails with 400 too_many_probes.
+    let (sd, bd) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/probe", 0u64, "{\"blocks\":[[0,64,0]]}")
+    assert sd == 200u16 && bd == "{\"ok\":true,\"count\":256,\"added\":0}"
+    let (so, bo) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/probe", 0u64, "{\"blocks\":[[256,64,0]]}")
+    assert so == 400u16 && bo == "{\"error\":\"too_many_probes\",\"max\":256}"
+    assert probe_blocks_len(srv) == 256u64
+
+    clear_probe_blocks(mut srv)
+    assert probe_blocks_len(srv) == 0u64
+}

@@ -56,6 +56,7 @@ public final class HostCoreRuntimeTest {
             testIssue155LiveSdkHostBridges(tmp);
             testIssue153CmdNetSendRoutingAndRoundTrip(tmp);
             testIssues172And173RemoteClientAndInventoryMirror(tmp);
+            testIssue163AgentBlockStateProbes(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -323,6 +324,9 @@ public final class HostCoreRuntimeTest {
         final AtomicInteger shaderStageFbosQueries = new AtomicInteger();
         volatile byte[] shaderPackMetaResponse;
         final AtomicInteger shaderPackMetaQueries = new AtomicInteger();
+        volatile byte[] agentProbeBlocksResponse;
+        volatile long agentProbeBlocksOverrideStatus = Long.MIN_VALUE;
+        final AtomicInteger agentProbeBlocksQueries = new AtomicInteger();
         volatile byte[] shaderBlockEntityLutResponse;
         volatile long shaderBlockEntityLutOverrideProbe = Long.MIN_VALUE;
         final AtomicInteger shaderBlockEntityLutProbeQueries = new AtomicInteger();
@@ -415,6 +419,22 @@ public final class HostCoreRuntimeTest {
             if (kind == HostAbi.QUERY_SHADER_STAGE_FBOS) {
                 shaderStageFbosQueries.incrementAndGet();
                 byte[] resp = shaderStageFbosResponse;
+                if (resp == null) {
+                    return 0L;
+                }
+                HeapRegion dst = regions.get(Long.valueOf(outAddr));
+                if (dst != null && outCap >= resp.length) {
+                    dst.putBytes(0L, resp, 0, resp.length);
+                }
+                return resp.length;
+            }
+            if (kind == HostCoreRuntime.QUERY_AGENT_PROBE_BLOCKS) {
+                agentProbeBlocksQueries.incrementAndGet();
+                long ov = agentProbeBlocksOverrideStatus;
+                if (ov != Long.MIN_VALUE) {
+                    return ov;
+                }
+                byte[] resp = agentProbeBlocksResponse;
                 if (resp == null) {
                     return 0L;
                 }
@@ -1802,6 +1822,113 @@ public final class HostCoreRuntimeTest {
         } finally {
             sp.shutdown();
         }
+    }
+
+    private static void testIssue163AgentBlockStateProbes(Path tmp) throws Exception {
+        // 1. Coordinate bounds and packed LE decoding.
+        check(HostCoreRuntime.isValidProbeCoord(0, -60, 3), "valid overworld coord");
+        check(HostCoreRuntime.isValidProbeCoord(30_000_000, 2047, -30_000_000), "valid upper/lower boundary");
+        check(HostCoreRuntime.isValidProbeCoord(-30_000_000, -2048, 30_000_000), "valid min-y boundary");
+        check(!HostCoreRuntime.isValidProbeCoord(30_000_001, 0, 0), "reject x > 30M");
+        check(!HostCoreRuntime.isValidProbeCoord(0, -2049, 0), "reject y < -2048");
+        check(!HostCoreRuntime.isValidProbeCoord(0, 2048, 0), "reject y > 2047");
+        check(!HostCoreRuntime.isValidProbeCoord(0, 0, -30_000_001), "reject z < -30M");
+
+        check(HostCoreRuntime.decodeAgentProbeBlocks(null) == null, "null payload -> null");
+        List<HostCoreRuntime.ProbeBlockPos> emptyDec = HostCoreRuntime.decodeAgentProbeBlocks(new byte[0]);
+        check(emptyDec != null && emptyDec.isEmpty(), "empty payload -> empty list");
+        check(HostCoreRuntime.decodeAgentProbeBlocks(new byte[15]) == null, "misaligned payload rejected");
+        check(HostCoreRuntime.decodeAgentProbeBlocks(new byte[(HostCoreRuntime.MAX_AGENT_PROBE_BLOCKS + 1) * 16]) == null, "oversized payload rejected");
+
+        byte[] badCoord = new byte[16];
+        ByteBuffer.wrap(badCoord).order(ByteOrder.LITTLE_ENDIAN).putInt(0).putInt(0).putInt(5000).putInt(0);
+        check(HostCoreRuntime.decodeAgentProbeBlocks(badCoord) == null, "out-of-range y payload rejected");
+
+        byte[] two = new byte[32];
+        ByteBuffer.wrap(two).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(0).putInt(0).putInt(-60).putInt(3)
+            .putInt(-1).putInt(-128).putInt(70).putInt(256);
+
+        // 2. Agent-disabled runtime skips querying native backend entirely.
+        MockBackend offBackend = new MockBackend();
+        HostCoreRuntime offRt = new HostCoreRuntime(offBackend, tmp.resolve("i163-off"), HostAbi.MC_26_4_1, true, false, false);
+        try {
+            check(offRt.init(0L), "i163 agent-off init succeeds");
+            check(offRt.pollAgentProbeBlocks() == null, "agent-off poll returns null");
+            checkEq(0, offBackend.agentProbeBlocksQueries.get(), "agent-off issues zero probe queries");
+        } finally {
+            offRt.shutdown();
+        }
+
+        // 3. Agent-enabled runtime distinguishes empty (0), busy (-4), invalid, and valid payloads.
+        MockBackend onBackend = new MockBackend();
+        HostCoreRuntime onRt = new HostCoreRuntime(onBackend, tmp.resolve("i163-on"), HostAbi.MC_26_4_1, true, true, false);
+        try {
+            check(onRt.init(0L), "i163 agent-on init succeeds");
+            List<HostCoreRuntime.ProbeBlockPos> p0 = onRt.pollAgentProbeBlocks();
+            check(p0 != null && p0.isEmpty(), "0-byte query returns empty list");
+
+            onBackend.agentProbeBlocksOverrideStatus = -4L;
+            check(onRt.pollAgentProbeBlocks() == null, "re-entrant -4 returns null");
+            onBackend.agentProbeBlocksOverrideStatus = 17L;
+            check(onRt.pollAgentProbeBlocks() == null, "misaligned probe length returns null");
+            onBackend.agentProbeBlocksOverrideStatus = Long.MIN_VALUE;
+
+            onBackend.agentProbeBlocksResponse = two;
+            List<HostCoreRuntime.ProbeBlockPos> p2 = onRt.pollAgentProbeBlocks();
+            check(p2 != null && p2.size() == 2, "two probe positions decoded");
+            check(new HostCoreRuntime.ProbeBlockPos(0, 0, -60, 3).equals(p2.get(0)), "probe[0]");
+            check(new HostCoreRuntime.ProbeBlockPos(-1, -128, 70, 256).equals(p2.get(1)), "probe[1]");
+
+            // 4. publishWorldProbeJson deduplicates, handles rejection, and resets on stop/disconnect.
+            String snap = "{\"blocks\":[{\"dim\":0,\"pos\":[0,-60,3],\"block\":\"minecraft:stone\"}]}";
+            check(onRt.publishWorldProbeJson(snap), "first publish succeeds");
+            checkEq(snap, onBackend.configs.get(HostCoreRuntime.CFG_AGENT_WORLD_PROBE_JSON), "config stored");
+            int calls = onBackend.setConfigCalls.get();
+            check(onRt.publishWorldProbeJson(snap), "duplicate publish returns true");
+            checkEq(calls, onBackend.setConfigCalls.get(), "duplicate publish skips setConfig");
+
+            onBackend.rejectConfigKey = HostCoreRuntime.CFG_AGENT_WORLD_PROBE_JSON;
+            String snap2 = "{\"blocks\":[{\"dim\":0,\"pos\":[0,-60,3],\"block\":\"minecraft:dirt\"}]}";
+            check(!onRt.publishWorldProbeJson(snap2), "rejected publish returns false");
+            onBackend.rejectConfigKey = null;
+            check(onRt.publishWorldProbeJson(snap2), "retry after rejection forwards and succeeds");
+            checkEq(snap2, onBackend.configs.get(HostCoreRuntime.CFG_AGENT_WORLD_PROBE_JSON), "updated config stored");
+
+            onRt.onServerStop();
+            int beforeStop = onBackend.setConfigCalls.get();
+            check(onRt.publishWorldProbeJson(snap2), "publish after onServerStop succeeds");
+            checkEq(beforeStop + 1, onBackend.setConfigCalls.get(), "onServerStop clears dedup cache");
+
+            onRt.onDisconnect();
+            int beforeDisc = onBackend.setConfigCalls.get();
+            check(onRt.publishWorldProbeJson(snap2), "publish after onDisconnect succeeds");
+            checkEq(beforeDisc + 1, onBackend.setConfigCalls.get(), "onDisconnect clears dedup cache");
+        } finally {
+            onRt.shutdown();
+        }
+
+        // 5. JSON formatting helpers: prefix, null block fallback, typed props, and escaping.
+        StringBuilder sb = new StringBuilder();
+        HostCoreRuntime.appendWorldProbeBlockPrefix(sb, -1, 4, 64, 2, "minecraft:furnace");
+        sb.append(",\"props\":{\"lit\":");
+        HostCoreRuntime.appendWorldProbePropValue(sb, Boolean.TRUE, "true");
+        sb.append(",\"age\":");
+        HostCoreRuntime.appendWorldProbePropValue(sb, Integer.valueOf(7), "7");
+        sb.append(",\"facing\":");
+        HostCoreRuntime.appendWorldProbePropValue(sb, "NORTH", "north");
+        sb.append(",\"weird\":");
+        HostCoreRuntime.appendJsonString(sb, "a\"b\\c\n\u0001");
+        sb.append("}}");
+        checkEq(
+            "{\"dim\":-1,\"pos\":[4,64,2],\"block\":\"minecraft:furnace\",\"props\":{\"lit\":true,\"age\":7,\"facing\":\"north\",\"weird\":\"a\\\"b\\\\c\\n\\u0001\"}}",
+            sb.toString(),
+            "formatted block probe JSON"
+        );
+        StringBuilder airSb = new StringBuilder();
+        HostCoreRuntime.appendWorldProbeBlockPrefix(airSb, 0, 0, 0, 0, null);
+        airSb.append('}');
+        checkEq("{\"dim\":0,\"pos\":[0,0,0],\"block\":\"minecraft:air\"}", airSb.toString(), "null block defaults to air");
     }
 
     private static void deleteRecursive(Path root) throws IOException {

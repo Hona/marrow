@@ -667,6 +667,24 @@ public final class HostCoreRuntime {
     private boolean hasShaderStageFbos;
     static final long QUERY_SHADER_SHADOW_CFG = 18L;
     static final int SHADER_SHADOW_CFG_BYTES = 12;
+    /** Additive {@code marrow_query} opcode returning requested agent block-probe positions. */
+    public static final long QUERY_AGENT_PROBE_BLOCKS = 19L;
+    /** Maximum unique block positions accepted by {@code POST /probe} and decoded by the host. */
+    public static final int MAX_AGENT_PROBE_BLOCKS = 256;
+    /** Byte size of one packed little-endian {@link ProbeBlockPos} ({@code dim, x, y, z} as {@code i32}). */
+    public static final int AGENT_PROBE_BLOCK_BYTES = 16;
+    /** Maximum absolute horizontal block coordinate ({@code x} or {@code z}) accepted for probing. */
+    public static final int PROBE_MAX_HORIZ = 30_000_000;
+    /** Minimum block {@code y} coordinate accepted for probing. */
+    public static final int PROBE_MIN_Y = -2048;
+    /** Maximum block {@code y} coordinate accepted for probing. */
+    public static final int PROBE_MAX_Y = 2047;
+    /** Config key used to publish live sampled world-probe JSON into the agent's {@code GET /state}. */
+    public static final String CFG_AGENT_WORLD_PROBE_JSON = "agent.world_probe_json";
+    private volatile String lastPublishedWorldProbeJson;
+
+    /** One requested {@code (dim, x, y, z)} block position sampled for the agent's {@code GET /state}. */
+    public record ProbeBlockPos(int dim, int x, int y, int z) {}
     static final String CFG_SHADER_MSFU_REGION = "shader.msfu_region";
     static final int MSFU_REGION_HEADER_BYTES = 8;
     private OffHeapRegion shaderMsfuRegion;
@@ -3723,6 +3741,7 @@ public final class HostCoreRuntime {
 
     private void stopServerInternal(boolean preservePendingWorldLoadChunks, Path targetWorldDir) {
         flushAndClearWorldDir(targetWorldDir);
+        lastPublishedWorldProbeJson = null;
         lastBlockBreakSuppressVanillaDrops.set(false);
         resetPlayerDestroyScopesOnTick();
         synchronized (packetArenaLock) {
@@ -3789,6 +3808,7 @@ public final class HostCoreRuntime {
             return;
         }
         shutdownDone = true;
+        this.lastPublishedWorldProbeJson = null;
         this.blockEntityLutListener = null;
         this.blockEntityLutBytesScratch = null;
         this.blockEntityLutScratch = null;
@@ -5043,6 +5063,183 @@ public final class HostCoreRuntime {
             byte[] out = new byte[(int) need];
             queryBuf.getBytes(0L, out, 0, out.length);
             return out;
+        }
+    }
+
+    /** Returns {@code true} when {@code (x, y, z)} lies within supported Minecraft block-probe bounds. */
+    public static boolean isValidProbeCoord(int x, int y, int z) {
+        return x >= -PROBE_MAX_HORIZ && x <= PROBE_MAX_HORIZ
+            && y >= PROBE_MIN_Y && y <= PROBE_MAX_Y
+            && z >= -PROBE_MAX_HORIZ && z <= PROBE_MAX_HORIZ;
+    }
+
+    /**
+     * Decodes a packed little-endian {@link #QUERY_AGENT_PROBE_BLOCKS} buffer into validated
+     * {@link ProbeBlockPos} entries. Returns {@code null} when {@code raw} is {@code null},
+     * misaligned, exceeds {@link #MAX_AGENT_PROBE_BLOCKS}, or contains an out-of-range coordinate.
+     */
+    public static java.util.List<ProbeBlockPos> decodeAgentProbeBlocks(byte[] raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw.length == 0) {
+            return java.util.List.of();
+        }
+        if ((raw.length % AGENT_PROBE_BLOCK_BYTES) != 0) {
+            return null;
+        }
+        int count = raw.length / AGENT_PROBE_BLOCK_BYTES;
+        if (count > MAX_AGENT_PROBE_BLOCKS) {
+            return null;
+        }
+        java.util.ArrayList<ProbeBlockPos> out = new java.util.ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            int off = i * AGENT_PROBE_BLOCK_BYTES;
+            int dim = readLe32(raw, off);
+            int x = readLe32(raw, off + 4);
+            int y = readLe32(raw, off + 8);
+            int z = readLe32(raw, off + 12);
+            if (!isValidProbeCoord(x, y, z)) {
+                return null;
+            }
+            out.add(new ProbeBlockPos(dim, x, y, z));
+        }
+        return out;
+    }
+
+    private static int readLe32(byte[] raw, int off) {
+        return (raw[off] & 0xFF)
+            | ((raw[off + 1] & 0xFF) << 8)
+            | ((raw[off + 2] & 0xFF) << 16)
+            | ((raw[off + 3] & 0xFF) << 24);
+    }
+
+    /**
+     * Polls the native agent's currently registered {@code POST /probe} block positions.
+     *
+     * <p>Returns an empty list when zero positions are registered, or {@code null} when the agent
+     * is disabled, the runtime is unbound/uninitialized, the query is transiently busy
+     * (negative status such as re-entrant lock), or the payload is invalid.
+     */
+    public java.util.List<ProbeBlockPos> pollAgentProbeBlocks() {
+        if (!agentEnabled || !initialized || !backend.isBound()) {
+            return null;
+        }
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            ensureOffHeapAddressesBound();
+        }
+        final long maxBytes = (long) MAX_AGENT_PROBE_BLOCKS * AGENT_PROBE_BLOCK_BYTES;
+        byte[] raw;
+        synchronized (queryLock) {
+            long need = backend.query(QUERY_AGENT_PROBE_BLOCKS, 0L, 0L, 0L);
+            if (need == 0L) {
+                return java.util.List.of();
+            }
+            if (need < 0L || need > maxBytes || (need % AGENT_PROBE_BLOCK_BYTES) != 0L) {
+                return null;
+            }
+            if (queryBuf.byteSize() < need) {
+                long cap = queryBuf.byteSize();
+                while (cap < need && cap < MAX_QUERY_BYTES) {
+                    cap = Math.min(MAX_QUERY_BYTES, cap * 2L);
+                }
+                if (cap < need) {
+                    cap = need;
+                }
+                queryBuf = backend.allocAligned(cap, HostAbi.ALIGNMENT);
+            }
+            if (queryBuf.address() == 0L) {
+                return null;
+            }
+            long got = backend.query(QUERY_AGENT_PROBE_BLOCKS, 0L, queryBuf.address(), need);
+            if (got != need) {
+                return null;
+            }
+            raw = new byte[(int) need];
+            queryBuf.getBytes(0L, raw, 0, raw.length);
+        }
+        return decodeAgentProbeBlocks(raw);
+    }
+
+    /**
+     * Publishes a world-probe JSON snapshot (or {@code ""} to clear) via
+     * {@value #CFG_AGENT_WORLD_PROBE_JSON}, skipping redundant {@code setConfig} calls when the
+     * snapshot matches the last accepted payload.
+     */
+    public boolean publishWorldProbeJson(String json) {
+        String safe = json != null ? json : "";
+        if (!backend.isBound()) {
+            return false;
+        }
+        if (safe.equals(lastPublishedWorldProbeJson)) {
+            return true;
+        }
+        if (setConfig(CFG_AGENT_WORLD_PROBE_JSON, safe) == 0) {
+            lastPublishedWorldProbeJson = safe;
+            return true;
+        }
+        return false;
+    }
+
+    /** Appends {@code value} as a properly escaped JSON string literal (including quotes). */
+    public static void appendJsonString(StringBuilder sb, String value) {
+        sb.append('"');
+        if (value != null) {
+            for (int i = 0; i < value.length(); i++) {
+                char ch = value.charAt(i);
+                switch (ch) {
+                    case '"' -> sb.append("\\\"");
+                    case '\\' -> sb.append("\\\\");
+                    case '\b' -> sb.append("\\b");
+                    case '\f' -> sb.append("\\f");
+                    case '\n' -> sb.append("\\n");
+                    case '\r' -> sb.append("\\r");
+                    case '\t' -> sb.append("\\t");
+                    default -> {
+                        if (ch < 0x20) {
+                            sb.append("\\u00");
+                            final String hex = "0123456789abcdef";
+                            sb.append(hex.charAt((ch >> 4) & 0xF));
+                            sb.append(hex.charAt(ch & 0xF));
+                        } else {
+                            sb.append(ch);
+                        }
+                    }
+                }
+            }
+        }
+        sb.append('"');
+    }
+
+    /**
+     * Appends the opening fields of one {@code blocks} entry (without the closing {@code '}'}) so
+     * callers can optionally append {@code ,"props":{...}} before closing the object.
+     */
+    public static void appendWorldProbeBlockPrefix(
+        StringBuilder sb,
+        int dim,
+        int x,
+        int y,
+        int z,
+        String blockId
+    ) {
+        sb.append("{\"dim\":").append(dim)
+          .append(",\"pos\":[").append(x).append(',').append(y).append(',').append(z)
+          .append("],\"block\":");
+        appendJsonString(sb, blockId != null && !blockId.isEmpty() ? blockId : "minecraft:air");
+    }
+
+    /**
+     * Appends one typed JSON block-state property value: JSON boolean for {@link Boolean}, JSON
+     * integer for {@link Integer}, and an escaped JSON string using {@code fallbackName} otherwise.
+     */
+    public static void appendWorldProbePropValue(StringBuilder sb, Object value, String fallbackName) {
+        if (value instanceof Boolean b) {
+            sb.append(b.booleanValue() ? "true" : "false");
+        } else if (value instanceof Integer n) {
+            sb.append(n.intValue());
+        } else {
+            appendJsonString(sb, fallbackName != null ? fallbackName : String.valueOf(value));
         }
     }
 

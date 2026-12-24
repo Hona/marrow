@@ -1287,3 +1287,157 @@ priv fn handle_config_post(mut srv: AgentServer, body: [u8]) -> std.bytes.Bytes 
     srv.pending_configs.push(ConfigUpdate { key: move key, value: move val })
     build_json_response(200u16, finish_utf8(out))
 }
+
+priv fn parse_probe_xyz(arr: std.json.Cursor) -> Option<(i32, i32, i32)> {
+    let k: std.json.Kind = try { arr.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k != .Array {
+        return .None
+    }
+    let it: std.json.Cursor = arr
+    let x_raw: i64 = try {
+        let .Some(e0) = it.next_elem()? else { return .None }
+        e0.as_i64()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let y_raw: i64 = try {
+        let .Some(e1) = it.next_elem()? else { return .None }
+        e1.as_i64()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let z_raw: i64 = try {
+        let .Some(e2) = it.next_elem()? else { return .None }
+        e2.as_i64()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let extra: bool = try {
+        it.next_elem()? is .Some
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if extra {
+        return .None
+    }
+    if x_raw < -PROBE_MAX_HORIZ || x_raw > PROBE_MAX_HORIZ {
+        return .None
+    }
+    if y_raw < PROBE_MIN_Y || y_raw > PROBE_MAX_Y {
+        return .None
+    }
+    if z_raw < -PROBE_MAX_HORIZ || z_raw > PROBE_MAX_HORIZ {
+        return .None
+    }
+    .Some((x_raw.to_i32(), y_raw.to_i32(), z_raw.to_i32()))
+}
+
+priv fn parse_probe_entry(el: std.json.Cursor) -> Option<ProbeBlockPos> {
+    let k: std.json.Kind = try { el.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k == .Array {
+        let .Some((x, y, z)) = parse_probe_xyz(el) else { return .None }
+        return .Some(ProbeBlockPos { dim: 0i32, x: x, y: y, z: z })
+    }
+    if k != .Object {
+        return .None
+    }
+    let dim: i32 = try {
+        match el.opt_field("dim")? {
+            .None => 0i32,
+            .Some(dc) => {
+                let .Some(dv) = i64_to_i32_checked(dc.as_i64()?) else { return .None }
+                dv
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let pos_cur: std.json.Cursor = try {
+        el.field("pos")?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some((x, y, z)) = parse_probe_xyz(pos_cur) else { return .None }
+    .Some(ProbeBlockPos { dim: dim, x: x, y: y, z: z })
+}
+
+priv fn probe_list_contains(items: [ProbeBlockPos], target: ProbeBlockPos) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn handle_probe_post(mut srv: AgentServer, body: [u8]) -> std.bytes.Bytes {
+    if !json_object_is_complete(body) {
+        return build_json_response(400u16, "{\"error\":\"bad_probe\"}")
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let replace: bool = try {
+        match c.opt_field("replace")? {
+            .None => false,
+            .Some(rc) => rc.as_bool()?,
+        }
+    } catch {
+        std.json.Bad { .. } => return build_json_response(400u16, "{\"error\":\"bad_probe\"}"),
+    }
+    let blocks_cur: std.json.Cursor = try {
+        c.field("blocks")?
+    } catch {
+        std.json.Bad { .. } => return build_json_response(400u16, "{\"error\":\"bad_probe\"}"),
+    }
+    let bk: std.json.Kind = try {
+        blocks_cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return build_json_response(400u16, "{\"error\":\"bad_probe\"}"),
+    }
+    if bk != .Array {
+        return build_json_response(400u16, "{\"error\":\"bad_probe\"}")
+    }
+    let staged: Vec<ProbeBlockPos> = Vec.new<ProbeBlockPos>()
+    if !replace {
+        let ei: u64 = 0u64
+        while ei < srv.probe_blocks.len() {
+            staged.push(srv.probe_blocks[ei])
+            ei += 1u64
+        }
+    }
+    let it: std.json.Cursor = blocks_cur
+    let raw_count: u64 = 0u64
+    let added: u64 = 0u64
+    while true {
+        let eo: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return build_json_response(400u16, "{\"error\":\"bad_probe\"}"),
+        }
+        let .Some(el) = eo else { break }
+        raw_count += 1u64
+        if raw_count > MAX_PROBE_BLOCKS {
+            return build_json_response(400u16, "{\"error\":\"too_many_probes\",\"max\":256}")
+        }
+        let .Some(pos) = parse_probe_entry(el) else {
+            return build_json_response(400u16, "{\"error\":\"bad_probe\"}")
+        }
+        if !probe_list_contains(staged.view_of(), pos) {
+            if staged.len() >= MAX_PROBE_BLOCKS {
+                return build_json_response(400u16, "{\"error\":\"too_many_probes\",\"max\":256}")
+            }
+            staged.push(pos)
+            added += 1u64
+        }
+    }
+    let total: u64 = staged.len()
+    srv.probe_blocks = move staged
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str("{\"ok\":true,\"count\":")
+    push_dec_u64(mut out, total)
+    out.push_str(",\"added\":")
+    push_dec_u64(mut out, added)
+    out.push_byte('}')
+    build_json_response(200u16, finish_utf8(out))
+}

@@ -132,6 +132,7 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -2862,6 +2863,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.applyModInput(mc);
         ad.drainMenuActions(mc);
+        if (ad.runtime.isInitialized()
+            && ad.server == null
+            && mc.level != null
+            && !mc.isLocalServer()
+            && !mc.hasSingleplayerServer()) {
+            ad.syncClientWorldProbes(mc.level);
+        }
         if (mc.player != null && frame != null && frame.address() != 0L
             && ((out | ad.runtime.lastOutFlags()) & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0) {
             int moveFlags = frame.getInt(HostAbi.HF_OUT_MOVE_FLAGS);
@@ -3387,6 +3395,41 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.onWorldLoad(worldDir);
     }
 
+    private boolean hadPublishedWorldProbe;
+
+    private static <T extends Comparable<T>> void appendBlockProperty(StringBuilder sb, BlockState st, Property<T> prop) {
+        T val = st.getValue(prop);
+        HostCoreRuntime.appendJsonString(sb, prop.getName());
+        sb.append(':');
+        HostCoreRuntime.appendWorldProbePropValue(sb, val, prop.getName(val));
+    }
+
+    private static void appendBlockProbeEntry(StringBuilder sb, int dim, BlockPos pos, BlockState st) {
+        Identifier key = BuiltInRegistries.BLOCK.getKey(st.getBlock());
+        HostCoreRuntime.appendWorldProbeBlockPrefix(
+            sb,
+            dim,
+            pos.getX(),
+            pos.getY(),
+            pos.getZ(),
+            key != null ? key.toString() : "minecraft:air"
+        );
+        java.util.Collection<Property<?>> props = st.getProperties();
+        if (!props.isEmpty()) {
+            sb.append(",\"props\":{");
+            boolean first = true;
+            for (Property<?> prop : props) {
+                if (!first) {
+                    sb.append(',');
+                }
+                first = false;
+                appendBlockProperty(sb, st, prop);
+            }
+            sb.append('}');
+        }
+        sb.append('}');
+    }
+
     /**
      * Returns {@code true} when the client thread owns {@code ChunkIngestRing} (remote server
      * connection with no integrated server in this JVM). In singleplayer and on dedicated servers,
@@ -3788,30 +3831,101 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     /**
-     * Resolves vanilla and modded block IDs at {@code positions} in {@code level} and publishes
-     * them into the agent's {@code GET /state} snapshot via {@code agent.world_probe_json}.
+     * Resolves vanilla and modded block IDs (and block-state properties) at {@code positions} in
+     * {@code level} and publishes them into the agent's {@code GET /state} snapshot via
+     * {@code agent.world_probe_json}.
      */
     public boolean publishWorldProbe(ServerLevel level, java.util.List<net.minecraft.core.BlockPos> positions) {
+        return publishWorldProbeLevel(level, positions);
+    }
+
+    private boolean publishWorldProbeLevel(Level level, List<BlockPos> positions) {
         if (level == null || positions == null) {
             return false;
         }
-        StringBuilder sb = new StringBuilder(64 + positions.size() * 64);
+        int limit = Math.min(positions.size(), HostCoreRuntime.MAX_AGENT_PROBE_BLOCKS);
+        int dim = dimensionId(level);
+        StringBuilder sb = new StringBuilder(64 + limit * 80);
         sb.append("{\"blocks\":[");
-        for (int i = 0; i < positions.size(); i++) {
-            net.minecraft.core.BlockPos p = positions.get(i);
+        for (int i = 0; i < limit; i++) {
+            BlockPos p = positions.get(i);
             if (i > 0) {
                 sb.append(',');
             }
-            BlockState st = level.getBlockState(p);
-            Identifier key = BuiltInRegistries.BLOCK.getKey(st.getBlock());
-            sb.append("{\"pos\":[")
-              .append(p.getX()).append(',').append(p.getY()).append(',').append(p.getZ())
-              .append("],\"block\":\"")
-              .append(key != null ? key.toString() : "minecraft:air")
-              .append("\"}");
+            appendBlockProbeEntry(sb, dim, p, level.getBlockState(p));
         }
         sb.append("]}");
-        return runtime.setConfig("agent.world_probe_json", sb.toString()) == 0;
+        boolean ok = runtime.publishWorldProbeJson(sb.toString());
+        if (ok) {
+            hadPublishedWorldProbe = true;
+        }
+        return ok;
+    }
+
+    private void syncServerWorldProbes() {
+        List<HostCoreRuntime.ProbeBlockPos> probes = runtime.pollAgentProbeBlocks();
+        if (probes == null) {
+            return;
+        }
+        if (probes.isEmpty()) {
+            if (hadPublishedWorldProbe && runtime.publishWorldProbeJson("")) {
+                hadPublishedWorldProbe = false;
+            }
+            return;
+        }
+        StringBuilder sb = new StringBuilder(64 + probes.size() * 80);
+        sb.append("{\"blocks\":[");
+        boolean first = true;
+        for (int i = 0; i < probes.size(); i++) {
+            HostCoreRuntime.ProbeBlockPos p = probes.get(i);
+            ServerLevel lvl = levelForDim(p.dim());
+            if (lvl == null || !lvl.hasChunk(p.x() >> 4, p.z() >> 4)) {
+                continue;
+            }
+            if (!first) {
+                sb.append(',');
+            }
+            first = false;
+            BlockPos bp = new BlockPos(p.x(), p.y(), p.z());
+            appendBlockProbeEntry(sb, p.dim(), bp, lvl.getBlockState(bp));
+        }
+        sb.append("]}");
+        if (runtime.publishWorldProbeJson(sb.toString())) {
+            hadPublishedWorldProbe = true;
+        }
+    }
+
+    private void syncClientWorldProbes(Level clientLevel) {
+        List<HostCoreRuntime.ProbeBlockPos> probes = runtime.pollAgentProbeBlocks();
+        if (probes == null) {
+            return;
+        }
+        if (probes.isEmpty()) {
+            if (hadPublishedWorldProbe && runtime.publishWorldProbeJson("")) {
+                hadPublishedWorldProbe = false;
+            }
+            return;
+        }
+        int curDim = dimensionId(clientLevel);
+        StringBuilder sb = new StringBuilder(64 + probes.size() * 80);
+        sb.append("{\"blocks\":[");
+        boolean first = true;
+        for (int i = 0; i < probes.size(); i++) {
+            HostCoreRuntime.ProbeBlockPos p = probes.get(i);
+            if (p.dim() != curDim || !clientLevel.hasChunk(p.x() >> 4, p.z() >> 4)) {
+                continue;
+            }
+            if (!first) {
+                sb.append(',');
+            }
+            first = false;
+            BlockPos bp = new BlockPos(p.x(), p.y(), p.z());
+            appendBlockProbeEntry(sb, curDim, bp, clientLevel.getBlockState(bp));
+        }
+        sb.append("]}");
+        if (runtime.publishWorldProbeJson(sb.toString())) {
+            hadPublishedWorldProbe = true;
+        }
     }
 
     private static final int MAX_WATCHED_REDSTONE = 4096;
@@ -3982,6 +4096,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.onServerTick(srv);
         if (ad.runtime.isInitialized()) {
             ad.drainRedstoneActions();
+            ad.syncServerWorldProbes();
         }
     }
 
@@ -4007,6 +4122,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.watchedRedstone.clear();
         ad.runtime.clearEmittedRedstone();
         ad.warnedNonMarrowRedstoneSet = false;
+        ad.hadPublishedWorldProbe = false;
         ad.lastTagsServer = null;
         ad.damageTypeByHash = null;
         ad.server = null;

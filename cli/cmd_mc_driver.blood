@@ -1825,12 +1825,13 @@ priv fn md_auto_quit_with_http(
     mut st: E2eRunState,
     mut idx: u64,
     mut failures: Vec<str>,
-) needs { E2eRawHttp } {
+) needs { std.sys.Clock, E2eRawHttp } {
     if st.quit_sent {
         return
     }
+    let ltimeout: u32 = e2e_effective_timeout_ms(0u64, sc.timeout_ms, timeout_ms)
+    e2e_sync_block_probes_before_quit(sc, ctrl, ltimeout, mut st)
     if sc.forbidden_log_patterns.len() > 0u64 {
-        let ltimeout: u32 = e2e_effective_timeout_ms(0u64, sc.timeout_ms, timeout_ms)
         if e2e_check_forbidden_logs_before_quit(ctrl, ltimeout, sc.forbidden_log_patterns.view_of(), mut st) is .Err(msg) {
             failures.push("forbidden_log_patterns: ${msg}")
             idx += 1u64
@@ -1858,9 +1859,23 @@ priv fn md_auto_quit(
     mut st: E2eRunState,
     mut idx: u64,
     mut failures: Vec<str>,
-) needs { sys.SysC } {
+) needs { std.sys.Clock, sys.SysC } {
     provide { E2eSysRawHttp } {
         md_auto_quit_with_http(sc, ctrl, timeout_ms, mut st, mut idx, mut failures)
+    }
+}
+
+priv fn md_preregister_probes(
+    ctrl: ControlInfo,
+    timeout_ms: u32,
+    positions: [(i32, i32, i32, i32)],
+    mut st: E2eRunState,
+) needs { sys.SysC } {
+    if positions.len() == 0u64 {
+        return
+    }
+    provide { E2eSysRawHttp } {
+        e2e_preregister_probe_lists(ctrl, timeout_ms, positions, mut st)
     }
 }
 
@@ -1967,6 +1982,13 @@ priv fn md_run_scenario_live(
     let passed: u64 = 0u64
     let failures: Vec<str> = Vec.new<str>()
 
+    let ptimeout1: u32 = e2e_effective_timeout_ms(0u64, sc.timeout_ms, timeout_ms)
+    let probes1: Vec<(i32, i32, i32, i32)> = Vec.new<(i32, i32, i32, i32)>()
+    e2e_collect_block_state_probes(extra.preamble.view_of(), mut probes1)
+    e2e_collect_block_state_probes(sc.steps.view_of(), mut probes1)
+    e2e_collect_block_state_probes(sc.assertions.view_of(), mut probes1)
+    md_preregister_probes(ctrl1, ptimeout1, probes1.view_of(), mut st)
+
     md_exec_step_list(sc, extra.preamble.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures)
     md_exec_step_list(sc, sc.steps.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures)
 
@@ -2000,6 +2022,12 @@ priv fn md_run_scenario_live(
             .Ok(child2) => {
                 match md_wait_for_scenario_start(plan, child2.pid().to_u64(), opts.timeout_sec) {
                     .Ok(ctrl2) => {
+                        st.registered_probes.clear()
+                        st.state_dirty = true
+                        let probes2: Vec<(i32, i32, i32, i32)> = Vec.new<(i32, i32, i32, i32)>()
+                        e2e_collect_block_state_probes(extra.reload_steps.view_of(), mut probes2)
+                        e2e_collect_block_state_probes(sc.assertions.view_of(), mut probes2)
+                        md_preregister_probes(ctrl2, ptimeout1, probes2.view_of(), mut st)
                         md_exec_step_list(sc, extra.reload_steps.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures)
                         if !st.quit_sent {
                             md_auto_quit(sc, ctrl2, timeout_ms, mut st, mut idx, mut failures)

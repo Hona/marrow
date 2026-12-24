@@ -65,6 +65,34 @@ pub const MOUSE_ACTION_MOVE: u8 = 2u8
 /// Maximum number of queued `POST /config` updates retained in `pending_configs`.
 pub const MAX_PENDING_CONFIGS: u64 = 256u64
 
+/// Maximum number of unique `(dim, x, y, z)` block positions retained for `POST /probe`.
+pub const MAX_PROBE_BLOCKS: u64 = 256u64
+
+/// Byte length of one packed little-endian `ProbeBlockPos` record (`dim, x, y, z` as `i32`).
+pub const PROBE_BLOCK_WIRE_BYTES: u64 = 16u64
+
+/// Maximum absolute horizontal block coordinate (`x` or `z`) accepted by `POST /probe`.
+pub const PROBE_MAX_HORIZ: i64 = 30_000_000i64
+
+/// Minimum block `y` coordinate accepted by `POST /probe`.
+pub const PROBE_MIN_Y: i64 = -2048i64
+
+/// Maximum block `y` coordinate accepted by `POST /probe`.
+pub const PROBE_MAX_Y: i64 = 2047i64
+
+/// One requested `(dim, x, y, z)` block position sampled by the host for `GET /state`.
+@derive(Copy, Eq)
+pub struct ProbeBlockPos {
+    /// Numeric dimension ID (`0` overworld, `-1` nether, `1` end, or custom dimension ID).
+    pub dim: i32
+    /// Block X coordinate in `[-30_000_000, 30_000_000]`.
+    pub x: i32
+    /// Block Y coordinate in `[-2048, 2047]`.
+    pub y: i32
+    /// Block Z coordinate in `[-30_000_000, 30_000_000]`.
+    pub z: i32
+}
+
 /// Maximum number of queued world-mutation actions retained in `pending_world_actions`.
 pub const MAX_PENDING_WORLD_ACTIONS: u64 = 1024u64
 
@@ -408,6 +436,8 @@ pub struct AgentServer {
     priv host_diag_json: str
     /// Validated inner JSON object members for world-probe fields merged into `GET /state`.
     priv world_probe_body: str
+    /// Deduplicated `(dim, x, y, z)` block positions requested via `POST /probe` (capped at `MAX_PROBE_BLOCKS`).
+    priv probe_blocks: Vec<ProbeBlockPos>
     /// Bitmask of well-known optional keys currently owned by `extra_state_body`.
     priv extra_state_mask: u16
     /// Circular ring buffer of recorded `HF_DT_SEC` frame deltas in nanoseconds.
@@ -1408,6 +1438,7 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         pending_shots: Vec.new<PendingScreenshot>(),
         next_shot_seq: 1u32,
         world_probe_body: "",
+        probe_blocks: Vec.new<ProbeBlockPos>(),
         extra_state_mask: 0u16,
         bench_frame_ns: Vec.with_capacity<u64>(MAX_BENCH_FRAMES),
         bench_frame_ids: Vec.with_capacity<u64>(MAX_BENCH_FRAMES),
@@ -1850,6 +1881,43 @@ pub fn set_world_probe_json(mut srv: AgentServer, json_obj: str) -> bool {
     }
     srv.world_probe_body = copy_slice_to_str(inner)
     true
+}
+
+/// Returns the number of unique block positions currently registered via `POST /probe`.
+pub fn probe_blocks_len(srv: AgentServer) -> u64 {
+    srv.probe_blocks.len()
+}
+
+/// Returns the packed wire byte length (`len * PROBE_BLOCK_WIRE_BYTES`) of registered probe positions.
+pub fn probe_blocks_byte_len(srv: AgentServer) -> u64 {
+    srv.probe_blocks.len() * PROBE_BLOCK_WIRE_BYTES
+}
+
+/// Encodes all registered `POST /probe` positions into `dst` as packed little-endian `i32`
+/// `(dim, x, y, z)` records (`16` bytes each). Returns the number of bytes written, or `0`
+/// when `dst` is smaller than `probe_blocks_byte_len(srv)`.
+pub fn export_probe_blocks_bytes(srv: AgentServer, mut dst: [u8]) -> u64 {
+    let n: u64 = srv.probe_blocks.len()
+    let need: u64 = n * PROBE_BLOCK_WIRE_BYTES
+    if need == 0u64 || dst.len() < need {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let p: ProbeBlockPos = srv.probe_blocks[i]
+        let off: u64 = i * PROBE_BLOCK_WIRE_BYTES
+        wire.put_i32_le(mut dst, off, p.dim)
+        wire.put_i32_le(mut dst, off + 4u64, p.x)
+        wire.put_i32_le(mut dst, off + 8u64, p.y)
+        wire.put_i32_le(mut dst, off + 12u64, p.z)
+        i += 1u64
+    }
+    need
+}
+
+/// Clears all registered `POST /probe` block positions without reallocating.
+pub fn clear_probe_blocks(mut srv: AgentServer) {
+    srv.probe_blocks.clear()
 }
 
 /// Sets an optional JSON object whose top-level fields are merged into `GET /state`.
@@ -4181,6 +4249,10 @@ priv fn dispatch_http_core(
     if eq_str_bytes("/config", path) {
         if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
         return .Reply(handle_config_post(mut srv, body))
+    }
+    if eq_str_bytes("/probe", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(handle_probe_post(mut srv, body))
     }
 
     .Reply(build_json_response(404u16, "{\"error\":\"not_found\"}"))

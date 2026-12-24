@@ -355,6 +355,7 @@ priv struct E2eRunState {
     pub game_dir: str
     pub http_records: Vec<E2eHttpRecord>
     pub saved_shots: Vec<E2eSavedShot>
+    pub registered_probes: Vec<(i32, i32, i32, i32)>
 }
 
 // ---------------------------------------------------------------------------
@@ -461,6 +462,7 @@ priv fn e2e_new_run_state(game_dir: str) -> E2eRunState {
         game_dir: game_dir.clone(),
         http_records: Vec.new<E2eHttpRecord>(),
         saved_shots: Vec.new<E2eSavedShot>(),
+        registered_probes: Vec.new<(i32, i32, i32, i32)>(),
     }
 }
 
@@ -2389,9 +2391,39 @@ priv fn e2e_parse_region_pixel_delta(obj: std.json.Cursor, is_assertion: bool, c
     .Ok(move step)
 }
 
+priv const E2E_MAX_PROBE_BLOCKS: u64 = 256u64
+priv const E2E_PROBE_MAX_HORIZ: i64 = 30_000_000i64
+priv const E2E_PROBE_MIN_Y: i64 = -2048i64
+priv const E2E_PROBE_MAX_Y: i64 = 2047i64
+priv const E2E_PROBE_POLL_MS: i64 = 50i64
+priv const E2E_PROBE_WAIT_MISSING_MAX_MS: u64 = 2000u64
+priv const E2E_PROBE_WAIT_DIRTY_MAX_MS: u64 = 500u64
+
+priv fn e2e_validate_block_probe_coords(dim: i64, bx: i64, by: i64, bz: i64, ctx: str) -> Result<(i32, i32, i32, i32), str> {
+    if dim < -2147483648i64 || dim > 2147483647i64 {
+        return .Err("${ctx}.dim: out of i32 range (${dim})")
+    }
+    if bx < -E2E_PROBE_MAX_HORIZ || bx > E2E_PROBE_MAX_HORIZ
+        || by < E2E_PROBE_MIN_Y || by > E2E_PROBE_MAX_Y
+        || bz < -E2E_PROBE_MAX_HORIZ || bz > E2E_PROBE_MAX_HORIZ
+    {
+        return .Err("${ctx}.pos: out of supported block-probe range [${e2e_fmt_pos3(bx, by, bz)}]")
+    }
+    .Ok((dim.to_i32(), bx.to_i32(), by.to_i32(), bz.to_i32()))
+}
+
 priv fn e2e_parse_block_state(obj: std.json.Cursor, is_assertion: bool, ctx: str) -> Result<E2eStep, str> {
     let (bx, by, bz) = match e2e_req_i64_triple(obj, "pos", ctx) {
         .Ok(t) => t,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let dim_raw: i64 = match e2e_opt_i64_field(obj, "dim", ctx) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => 0i64,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    match e2e_validate_block_probe_coords(dim_raw, bx, by, bz, ctx) {
+        .Ok(_) => (),
         .Err(msg) => return .Err(msg.clone()),
     }
     let blk: str = match e2e_req_nonempty_str(obj, "block", ctx) {
@@ -5164,6 +5196,54 @@ pub fn eval_e2e_region_pixel_delta(
     .Ok(move summary)
 }
 
+priv fn e2e_find_block_entry_by_dim_pos(
+    container_json: str,
+    want_dim: i64,
+    x: i64,
+    y: i64,
+    z: i64,
+) -> Option<str> {
+    let cur: std.json.Cursor = std.json.Cursor.new(container_json)
+    let ck: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if ck == .Object {
+        if want_dim != 0i64 {
+            return .None
+        }
+        return e2e_find_entry_by_pos(container_json, x, y, z, "pos", "")
+    }
+    if ck != .Array {
+        return .None
+    }
+    let it: std.json.Cursor = cur
+    while true {
+        let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(el) = eo else { break }
+        let ek: std.json.Kind = try { el.kind()? } catch { std.json.Bad { .. } => continue }
+        if ek != .Object {
+            continue
+        }
+        let entry_dim: i64 = match e2e_opt_i64_field(el, "dim", "entry") {
+            .Ok(.Some(dv)) => dv,
+            .Ok(.None) => 0i64,
+            .Err(_) => continue,
+        }
+        if entry_dim != want_dim {
+            continue
+        }
+        let po: Option<std.json.Cursor> = try { el.opt_field("pos")? } catch { std.json.Bad { .. } => .None }
+        if po is .Some(pc) {
+            if e2e_read_i64_triple_cursor(pc, "pos") is .Ok((ex, ey, ez)) {
+                if ex == x && ey == y && ez == z {
+                    if e2e_raw_cursor_str(el, "entry") is .Ok(raw) {
+                        return .Some(move raw)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
 /// Evaluates a `block_state` assertion against `/state` (`.blocks`) or `/events` (`block_update`).
 pub fn eval_e2e_block_state(state_json: str, events_json: str, spec_json: str) -> Result<str, str> {
     if !e2e_is_valid_json_object(spec_json) {
@@ -5174,15 +5254,24 @@ pub fn eval_e2e_block_state(state_json: str, events_json: str, spec_json: str) -
         .Ok(t) => t,
         .Err(msg) => return .Err(msg.clone()),
     }
+    let want_dim: i64 = match e2e_opt_i64_field(sc, "dim", "block_state") {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => 0i64,
+        .Err(msg) => return .Err(msg.clone()),
+    }
     let want_blk: str = match e2e_req_nonempty_str(sc, "block", "block_state") {
         .Ok(s) => move s,
         .Err(msg) => return .Err(msg.clone()),
     }
-    let pos_s: str = e2e_fmt_pos3(bx, by, bz)
+    let pos_s: str = if want_dim == 0i64 {
+        e2e_fmt_pos3(bx, by, bz)
+    } else {
+        "dim=${want_dim},${e2e_fmt_pos3(bx, by, bz)}"
+    }
     let found_raw: Option<str> = .None
     if state_json.len() > 0u64 {
         if e2e_extract_object_field_raw(state_json, "blocks") is .Ok(.Some(blocks_raw)) {
-            found_raw = e2e_find_entry_by_pos(blocks_raw, bx, by, bz, "pos", "")
+            found_raw = e2e_find_block_entry_by_dim_pos(blocks_raw, want_dim, bx, by, bz)
         }
     }
     if found_raw is .None && events_json.len() > 0u64 {
@@ -5192,7 +5281,11 @@ pub fn eval_e2e_block_state(state_json: str, events_json: str, spec_json: str) -
             let d: str = evs[ei].clone()
             if e2e_is_valid_json_object(d) {
                 let dc: std.json.Cursor = std.json.Cursor.new(d)
-                let pos_hit: bool = match e2e_req_i64_triple(dc, "pos", "ev") {
+                let ev_dim: i64 = match e2e_opt_i64_field(dc, "dim", "ev") {
+                    .Ok(.Some(dv)) => dv,
+                    _ => 0i64,
+                }
+                let pos_hit: bool = ev_dim == want_dim && match e2e_req_i64_triple(dc, "pos", "ev") {
                     .Ok((ex, ey, ez)) => ex == bx && ey == by && ez == bz,
                     .Err(_) => {
                         let ox: Option<i64> = match e2e_opt_i64_field(dc, "x", "ev") { .Ok(v) => v, .Err(_) => .None }
@@ -6840,21 +6933,25 @@ priv fn e2e_check_step_expect_json(step: E2eStep, body: str) -> Result<(), str> 
     .Ok(())
 }
 
-priv fn e2e_ensure_state(
+priv fn e2e_fetch_state_fresh(
     ctrl: ControlInfo,
     timeout_ms: u32,
-    force_if_dirty: bool,
     mut st: E2eRunState,
-) -> Result<(), str> needs { sys.SysC } {
-    if st.last_state_json.len() > 0u64 && (st.quit_sent || !force_if_dirty || !st.state_dirty) {
-        return .Ok(())
-    }
+) -> Result<(), str> needs { E2eRawHttp } {
     if st.quit_sent {
         return .Err("cannot auto-fetch GET /state after quit; no cached /state snapshot")
     }
-    match http_local_request(ctrl.port, ctrl.token, "GET", "/state", "", E2E_TEXT_MAX_RESP, timeout_ms) {
+    let spec: E2eHttpRequest = E2eHttpRequest {
+        port: ctrl.port,
+        token: ctrl.token.clone(),
+        method: "GET",
+        path: "/state",
+        body: "",
+        origin: "",
+    }
+    match e2e_http_send(spec, E2E_TEXT_MAX_RESP, timeout_ms) {
         .Err(msg) => .Err("auto-fetch GET /state failed: ${msg}"),
-        .Ok(resp) => {
+        .Ok((resp, _ct)) => {
             if resp.status != 200u32 {
                 return .Err("auto-fetch GET /state returned HTTP ${resp.status}")
             }
@@ -6866,6 +6963,272 @@ priv fn e2e_ensure_state(
             st.state_dirty = false
             .Ok(())
         },
+    }
+}
+
+priv fn e2e_ensure_state(
+    ctrl: ControlInfo,
+    timeout_ms: u32,
+    force_if_dirty: bool,
+    mut st: E2eRunState,
+) -> Result<(), str> needs { E2eRawHttp } {
+    if st.last_state_json.len() > 0u64 && (st.quit_sent || !force_if_dirty || !st.state_dirty) {
+        return .Ok(())
+    }
+    if st.quit_sent {
+        return .Err("cannot auto-fetch GET /state after quit; no cached /state snapshot")
+    }
+    e2e_fetch_state_fresh(ctrl, timeout_ms, mut st)
+}
+
+priv fn e2e_probe_pos_contains(items: [(i32, i32, i32, i32)], target: (i32, i32, i32, i32)) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        let cur: (i32, i32, i32, i32) = items[i]
+        if cur.0 == target.0 && cur.1 == target.1 && cur.2 == target.2 && cur.3 == target.3 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn e2e_block_state_spec_pos(spec_json: str) -> Result<(i32, i32, i32, i32), str> {
+    if !e2e_is_valid_json_object(spec_json) {
+        return .Err("block_state: invalid assertion spec")
+    }
+    let sc: std.json.Cursor = std.json.Cursor.new(spec_json)
+    let (bx, by, bz) = match e2e_req_i64_triple(sc, "pos", "block_state") {
+        .Ok(t) => t,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let dim_raw: i64 = match e2e_opt_i64_field(sc, "dim", "block_state") {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => 0i64,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    e2e_validate_block_probe_coords(dim_raw, bx, by, bz, "block_state")
+}
+
+priv fn e2e_collect_block_state_probes(steps: [E2eStep], mut out: Vec<(i32, i32, i32, i32)>) {
+    let i: u64 = 0u64
+    while i < steps.len() && out.len() < E2E_MAX_PROBE_BLOCKS {
+        if steps[i].kind == .BlockState {
+            if e2e_block_state_spec_pos(steps[i].spec_json) is .Ok(pos) {
+                if !e2e_probe_pos_contains(out.view_of(), pos) {
+                    out.push(pos)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn e2e_build_probe_body(positions: [(i32, i32, i32, i32)]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64 + positions.len() * 36u64)
+    b.push_str("{\"blocks\":[")
+    let i: u64 = 0u64
+    while i < positions.len() {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        let p: (i32, i32, i32, i32) = positions[i]
+        b.push_str("{\"dim\":")
+        b.push_i64(p.0.to_i64())
+        b.push_str(",\"pos\":[")
+        b.push_i64(p.1.to_i64())
+        b.push_byte(',')
+        b.push_i64(p.2.to_i64())
+        b.push_byte(',')
+        b.push_i64(p.3.to_i64())
+        b.push_str("]}")
+        i += 1u64
+    }
+    b.push_str("]}")
+    slice_to_str_lossy(b.view_of())
+}
+
+priv fn e2e_register_block_probes(
+    ctrl: ControlInfo,
+    timeout_ms: u32,
+    positions: [(i32, i32, i32, i32)],
+    mut st: E2eRunState,
+) -> Result<bool, str> needs { E2eRawHttp } {
+    if st.quit_sent || positions.len() == 0u64 {
+        return .Ok(false)
+    }
+    let pending: Vec<(i32, i32, i32, i32)> = Vec.new<(i32, i32, i32, i32)>()
+    let i: u64 = 0u64
+    while i < positions.len() {
+        let p: (i32, i32, i32, i32) = positions[i]
+        if !e2e_probe_pos_contains(st.registered_probes.view_of(), p)
+            && !e2e_probe_pos_contains(pending.view_of(), p)
+        {
+            pending.push(p)
+        }
+        i += 1u64
+    }
+    if pending.len() == 0u64 {
+        return .Ok(false)
+    }
+    let body: str = e2e_build_probe_body(pending.view_of())
+    let spec: E2eHttpRequest = E2eHttpRequest {
+        port: ctrl.port,
+        token: ctrl.token.clone(),
+        method: "POST",
+        path: "/probe",
+        body: move body,
+        origin: "",
+    }
+    match e2e_http_send(spec, E2E_TEXT_MAX_RESP, timeout_ms) {
+        .Err(msg) => .Err("POST /probe failed: ${msg}"),
+        .Ok((resp, _ct)) => {
+            if resp.status != 200u32 {
+                return .Err("POST /probe returned HTTP ${resp.status}")
+            }
+            let j: u64 = 0u64
+            while j < pending.len() {
+                st.registered_probes.push(pending[j])
+                j += 1u64
+            }
+            .Ok(true)
+        },
+    }
+}
+
+priv fn e2e_state_has_block_pos(state_json: str, pos: (i32, i32, i32, i32)) -> bool {
+    if state_json.len() == 0u64 {
+        return false
+    }
+    if e2e_extract_object_field_raw(state_json, "blocks") is .Ok(.Some(blocks_raw)) {
+        return e2e_find_block_entry_by_dim_pos(
+            blocks_raw,
+            pos.0.to_i64(),
+            pos.1.to_i64(),
+            pos.2.to_i64(),
+            pos.3.to_i64(),
+        ) is .Some
+    }
+    false
+}
+
+priv fn e2e_state_has_all_block_poses(state_json: str, positions: [(i32, i32, i32, i32)]) -> bool {
+    let i: u64 = 0u64
+    while i < positions.len() {
+        if !e2e_state_has_block_pos(state_json, positions[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn e2e_all_block_assertions_match(state_json: str, assertions: [E2eStep]) -> bool {
+    let i: u64 = 0u64
+    while i < assertions.len() {
+        if assertions[i].kind == .BlockState {
+            if eval_e2e_block_state(state_json, "", assertions[i].spec_json) is .Err {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn e2e_preregister_probe_lists(
+    ctrl: ControlInfo,
+    timeout_ms: u32,
+    positions: [(i32, i32, i32, i32)],
+    mut st: E2eRunState,
+) needs { E2eRawHttp } {
+    if positions.len() == 0u64 || st.quit_sent {
+        return
+    }
+    let _ = e2e_register_block_probes(ctrl, timeout_ms, positions, mut st)
+}
+
+priv fn e2e_wait_for_block_state_probe(
+    ctrl: ControlInfo,
+    timeout_ms: u32,
+    spec_json: str,
+    pos: (i32, i32, i32, i32),
+    just_reg: bool,
+    mut st: E2eRunState,
+) -> Result<(), str> needs { std.sys.Clock, E2eRawHttp } {
+    let was_dirty: bool = st.state_dirty
+    if !just_reg && !was_dirty && e2e_state_has_block_pos(st.last_state_json, pos) {
+        return .Ok(())
+    }
+    let t_ms: u64 = timeout_ms.to_u64()
+    let missing_budget: u64 = if t_ms < E2E_PROBE_WAIT_MISSING_MAX_MS { t_ms } else { E2E_PROBE_WAIT_MISSING_MAX_MS }
+    let dirty_budget: u64 = if t_ms < E2E_PROBE_WAIT_DIRTY_MAX_MS { t_ms } else { E2E_PROBE_WAIT_DIRTY_MAX_MS }
+    let t0: u64 = std.sys.Clock.now()
+    while true {
+        match e2e_fetch_state_fresh(ctrl, timeout_ms, mut st) {
+            .Err(msg) => return .Err(move msg),
+            .Ok(_) => (),
+        }
+        if eval_e2e_block_state(st.last_state_json, "", spec_json) is .Ok {
+            return .Ok(())
+        }
+        let elapsed: u64 = e2e_elapsed_ms(t0, std.sys.Clock.now())
+        let present: bool = e2e_state_has_block_pos(st.last_state_json, pos)
+        if !present {
+            if elapsed >= missing_budget {
+                return .Ok(())
+            }
+        } else if !was_dirty || elapsed >= dirty_budget {
+            return .Ok(())
+        }
+        std.sys.Clock.sleep(std.time.millis(E2E_PROBE_POLL_MS))
+    }
+    .Ok(())
+}
+
+priv fn e2e_sync_block_probes_before_quit(
+    sc: E2eScenario,
+    ctrl: ControlInfo,
+    timeout_ms: u32,
+    mut st: E2eRunState,
+) needs { std.sys.Clock, E2eRawHttp } {
+    if st.quit_sent {
+        return
+    }
+    let positions: Vec<(i32, i32, i32, i32)> = Vec.new<(i32, i32, i32, i32)>()
+    e2e_collect_block_state_probes(sc.assertions.view_of(), mut positions)
+    if positions.len() == 0u64 {
+        return
+    }
+    let just_reg: bool = match e2e_register_block_probes(ctrl, timeout_ms, positions.view_of(), mut st) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    let was_dirty: bool = st.state_dirty
+    if !just_reg && !was_dirty && e2e_state_has_all_block_poses(st.last_state_json, positions.view_of()) {
+        return
+    }
+    let t_ms: u64 = timeout_ms.to_u64()
+    let missing_budget: u64 = if t_ms < E2E_PROBE_WAIT_MISSING_MAX_MS { t_ms } else { E2E_PROBE_WAIT_MISSING_MAX_MS }
+    let dirty_budget: u64 = if t_ms < E2E_PROBE_WAIT_DIRTY_MAX_MS { t_ms } else { E2E_PROBE_WAIT_DIRTY_MAX_MS }
+    let t0: u64 = std.sys.Clock.now()
+    while true {
+        if e2e_fetch_state_fresh(ctrl, timeout_ms, mut st) is .Err {
+            return
+        }
+        let all_present: bool = e2e_state_has_all_block_poses(st.last_state_json, positions.view_of())
+        if all_present && (!was_dirty || e2e_all_block_assertions_match(st.last_state_json, sc.assertions.view_of())) {
+            return
+        }
+        let elapsed: u64 = e2e_elapsed_ms(t0, std.sys.Clock.now())
+        if !all_present {
+            if elapsed >= missing_budget {
+                return
+            }
+        } else if elapsed >= dirty_budget {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(E2E_PROBE_POLL_MS))
     }
 }
 
@@ -7119,11 +7482,13 @@ priv fn e2e_exec_one_step_with_http(
             if authed
                 && want_status == 200u32
                 && !st.quit_sent
-                && sc.forbidden_log_patterns.len() > 0u64
                 && e2e_is_quit_action_body(step.body_json)
             {
-                if e2e_check_forbidden_logs_before_quit(ctrl, timeout_ms, sc.forbidden_log_patterns.view_of(), mut st) is .Err(msg) {
-                    pre_quit_log_err = move msg
+                e2e_sync_block_probes_before_quit(sc, ctrl, timeout_ms, mut st)
+                if sc.forbidden_log_patterns.len() > 0u64 {
+                    if e2e_check_forbidden_logs_before_quit(ctrl, timeout_ms, sc.forbidden_log_patterns.view_of(), mut st) is .Err(msg) {
+                        pre_quit_log_err = move msg
+                    }
                 }
             }
             match e2e_http_send_step(ctrl, tok, step, E2E_TEXT_MAX_RESP, timeout_ms) {
@@ -7629,7 +7994,18 @@ priv fn e2e_exec_one_step_with_http(
             }
         },
         .BlockState => {
-            match e2e_ensure_state(ctrl, timeout_ms, step.is_assertion, mut st) {
+            let prep: Result<(), str> = if st.quit_sent {
+                e2e_ensure_state(ctrl, timeout_ms, step.is_assertion, mut st)
+            } else {
+                match e2e_block_state_spec_pos(step.spec_json) {
+                    .Err(msg) => .Err(move msg),
+                    .Ok(pos) => match e2e_register_block_probes(ctrl, timeout_ms, [pos], mut st) {
+                        .Err(msg) => .Err(move msg),
+                        .Ok(just_reg) => e2e_wait_for_block_state_probe(ctrl, timeout_ms, step.spec_json, pos, just_reg, mut st),
+                    },
+                }
+            }
+            match prep {
                 .Err(msg) => { detail = msg.clone() },
                 .Ok(_) => {
                     let first: Result<str, str> = eval_e2e_block_state(st.last_state_json, st.last_events_json, step.spec_json)
@@ -7844,6 +8220,14 @@ priv fn run_e2e_scenario_with_http(
     let passed: u64 = 0u64
     let failed: u64 = 0u64
     let idx: u64 = 0u64
+
+    let pre_probes: Vec<(i32, i32, i32, i32)> = Vec.new<(i32, i32, i32, i32)>()
+    e2e_collect_block_state_probes(sc.steps.view_of(), mut pre_probes)
+    e2e_collect_block_state_probes(sc.assertions.view_of(), mut pre_probes)
+    if pre_probes.len() > 0u64 {
+        let ptimeout: u32 = e2e_effective_timeout_ms(0u64, sc.timeout_ms, cli_timeout_ms)
+        e2e_preregister_probe_lists(ctrl, ptimeout, pre_probes.view_of(), mut st)
+    }
 
     let i: u64 = 0u64
     while i < sc.steps.len() {
@@ -9404,6 +9788,219 @@ test "cli_e2e_forbidden_log_guard_fetches_fresh_and_always_runs" {
                 let reqs5: Vec<str> = e2e_mock_take_reqs(mock)
                 assert r5.passed == 1u64 && r5.failed == 0u64 && r5.total_steps == 1u64
                 assert e2e_mock_count_prefix(reqs5.view_of(), "GET /logs?since=0 ") == 2u64
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+priv struct E2eProbeMockState {
+    pub req_lines: Vec<str>
+    pub probe_bodies: Vec<str>
+    pub probe_status: u32
+    pub state_bodies: Vec<str>
+    pub state_idx: u64
+}
+
+priv fn e2e_probe_mock_body(req: [u8]) -> str {
+    let i: u64 = 0u64
+    while i + 3u64 < req.len() {
+        if req[i] == '\r' && req[i + 1u64] == '\n' && req[i + 2u64] == '\r' && req[i + 3u64] == '\n' {
+            return slice_to_str_lossy(req[i + 4u64..req.len()])
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv layer E2eProbeMockRawHttp(state: std.sync.Shared<std.sync.Mutex<E2eProbeMockState>>): E2eRawHttp {
+    fn exchange(_port: u32, req: [u8], mut resp_out: [u8], _timeout_ms: u32) -> i32 {
+        let line: str = e2e_mock_first_line(req)
+        let req_body: str = e2e_probe_mock_body(req)
+        let (status, body) = std.sync.Shared.with_mutex(state) { mut s =>
+            s.req_lines.push(line.clone())
+            if line.starts_with("POST /probe ") {
+                s.probe_bodies.push(req_body.clone())
+                if s.probe_status == 200u32 {
+                    (200u32, "{\"ok\":true,\"count\":1,\"added\":1}")
+                } else {
+                    (s.probe_status, "{\"error\":\"bad_probe\"}")
+                }
+            } else if line.starts_with("GET /state ") {
+                if s.state_bodies.len() == 0u64 {
+                    (200u32, "{}")
+                } else {
+                    let idx: u64 = if s.state_idx < s.state_bodies.len() {
+                        s.state_idx
+                    } else {
+                        s.state_bodies.len() - 1u64
+                    }
+                    s.state_idx += 1u64
+                    (200u32, s.state_bodies[idx].clone())
+                }
+            } else if line.starts_with("POST /act ") {
+                (200u32, "{\"ok\":true}")
+            } else {
+                (200u32, "{\"entries\":[],\"events\":[]}")
+            }
+        }
+        let reason: str = if status == 200u32 { "OK" } else { "Bad Request" }
+        let raw_body: [u8] = body
+        let wire: str = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${raw_body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let wb: [u8] = wire
+        if wb.len() > resp_out.len() {
+            return -5i32
+        }
+        let i: u64 = 0u64
+        while i < wb.len() {
+            resp_out[i] = wb[i]
+            i += 1u64
+        }
+        wb.len().to_i64().to_i32()
+    }
+}
+
+test "cli_e2e_block_state_probe_registration_dim_and_pre_quit_sync" {
+    // 1. Dimension-scoped evaluation and typed props (bool, int, string).
+    let multi_state: str = "{\"blocks\":[{\"dim\":0,\"pos\":[0,-60,3],\"block\":\"minecraft:stone\"},{\"dim\":-1,\"pos\":[0,-60,3],\"block\":\"minecraft:furnace\",\"props\":{\"lit\":true,\"facing\":\"north\",\"tier\":2}}]}"
+    assert eval_e2e_block_state(multi_state, "", "{\"pos\":[0,-60,3],\"block\":\"minecraft:stone\"}") is .Ok
+    assert eval_e2e_block_state(multi_state, "", "{\"dim\":-1,\"pos\":[0,-60,3],\"block\":\"minecraft:furnace\",\"props\":{\"lit\":true,\"facing\":\"north\",\"tier\":2}}") is .Ok
+    assert eval_e2e_block_state(multi_state, "", "{\"dim\":1,\"pos\":[0,-60,3],\"block\":\"minecraft:stone\"}") is .Err
+    // Legacy entry without dim matches dim=0 only.
+    assert eval_e2e_block_state("{\"blocks\":[{\"pos\":[1,2,3],\"block\":\"minecraft:dirt\"}]}", "", "{\"dim\":-1,\"pos\":[1,2,3],\"block\":\"minecraft:dirt\"}") is .Err
+    // Out-of-range coords and dim rejected at parse time.
+    assert parse_e2e_scenario_json("{\"id\":\"bad_x\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[{\"type\":\"block_state\",\"pos\":[30000001,0,0],\"block\":\"minecraft:stone\"}]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"bad_y\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[{\"type\":\"block_state\",\"pos\":[0,-2049,0],\"block\":\"minecraft:stone\"}]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"bad_dim\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[{\"type\":\"block_state\",\"dim\":2147483648,\"pos\":[0,64,0],\"block\":\"minecraft:stone\"}]}") is .Err
+
+    let ctrl: ControlInfo = ControlInfo { port: 18081u32, token: "tok" }
+    let mock: std.sync.Shared<std.sync.Mutex<E2eProbeMockState>> = std.sync.Shared.new_mutex<E2eProbeMockState>(
+        E2eProbeMockState {
+            req_lines: Vec.new<str>(),
+            probe_bodies: Vec.new<str>(),
+            probe_status: 200u32,
+            state_bodies: Vec.new<str>(),
+            state_idx: 0u64,
+        },
+    )
+    defer std.sync.Shared.release_mutex(move mock)
+
+    provide { std.sys.SystemFs, std.sys.Clock.Live, sys.SysC, E2eProbeMockRawHttp(mock) } {
+        // 2. Live scenario: pre-registers via POST /probe and polls GET /state past unsampled and stale ticks.
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            s.req_lines.clear()
+            s.probe_bodies.clear()
+            s.probe_status = 200u32
+            s.state_bodies.clear()
+            s.state_bodies.push("{}")
+            s.state_bodies.push("{\"blocks\":[{\"dim\":0,\"pos\":[0,-60,3],\"block\":\"minecraft:air\"}]}")
+            s.state_bodies.push("{\"blocks\":[{\"dim\":0,\"pos\":[0,-60,3],\"block\":\"minecraft:stone\"}]}")
+            s.state_idx = 0u64
+        }
+        let sc1_doc: str = """
+        {
+          "id": "probe_live_setblock",
+          "mc_versions": ["26.4.1"],
+          "steps": [
+            {"method": "POST", "path": "/act", "body": {"type": "cmd", "text": "/setblock 0 -60 3 minecraft:stone"}}
+          ],
+          "assertions": [
+            {"type": "block_state", "pos": [0, -60, 3], "block": "minecraft:stone"}
+          ]
+        }
+        """
+        match parse_e2e_scenario_json(sc1_doc) {
+            .Ok(sc1) => {
+                let r1: E2eScenarioReport = run_e2e_scenario_with_http(sc1, "mem", ctrl, "", "", 2000u64)
+                assert r1.passed == 2u64 && r1.failed == 0u64
+                let ok1: bool = std.sync.Shared.with_mutex(mock) { s =>
+                    s.probe_bodies.len() == 1u64
+                        && s.probe_bodies[0u64] == "{\"blocks\":[{\"dim\":0,\"pos\":[0,-60,3]}]}"
+                        && s.req_lines[0u64].starts_with("POST /probe ")
+                        && s.state_idx == 3u64
+                }
+                assert ok1
+            },
+            .Err(_) => assert false,
+        }
+
+        // 3. Scenario ending in quit before block_state assertion syncs /state before sending quit.
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            s.req_lines.clear()
+            s.probe_bodies.clear()
+            s.probe_status = 200u32
+            s.state_bodies.clear()
+            s.state_bodies.push("{\"blocks\":[{\"dim\":-1,\"pos\":[2,70,-4],\"block\":\"minecraft:netherrack\"}]}")
+            s.state_idx = 0u64
+        }
+        let sc2_doc: str = """
+        {
+          "id": "probe_before_quit",
+          "mc_versions": ["26.4.1"],
+          "steps": [
+            {"method": "POST", "path": "/act", "body": {"type": "quit"}}
+          ],
+          "assertions": [
+            {"type": "block_state", "dim": -1, "pos": [2, 70, -4], "block": "minecraft:netherrack"}
+          ]
+        }
+        """
+        match parse_e2e_scenario_json(sc2_doc) {
+            .Ok(sc2) => {
+                let r2: E2eScenarioReport = run_e2e_scenario_with_http(sc2, "mem", ctrl, "", "", 1000u64)
+                assert r2.passed == 2u64 && r2.failed == 0u64
+                let ok2: bool = std.sync.Shared.with_mutex(mock) { s =>
+                    s.req_lines.len() == 3u64
+                        && s.req_lines[0u64].starts_with("POST /probe ")
+                        && s.req_lines[1u64].starts_with("GET /state ")
+                        && s.req_lines[2u64].starts_with("POST /act ")
+                }
+                assert ok2
+            },
+            .Err(_) => assert false,
+        }
+
+        // 4. POST /probe HTTP 400 fails the block_state assertion cleanly (no silent fallback).
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            s.req_lines.clear()
+            s.probe_bodies.clear()
+            s.probe_status = 400u32
+            s.state_bodies.clear()
+            s.state_idx = 0u64
+        }
+        match parse_e2e_scenario_json(sc1_doc) {
+            .Ok(sc3) => {
+                let r3: E2eScenarioReport = run_e2e_scenario_with_http(sc3, "mem", ctrl, "", "", 500u64)
+                assert r3.passed == 1u64 && r3.failed == 1u64
+                assert r3.results[1u64].detail.contains("POST /probe returned HTTP 400")
+            },
+            .Err(_) => assert false,
+        }
+
+        // 5. md_auto_quit_with_http registers and fetches /state before sending quit.
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            s.req_lines.clear()
+            s.probe_bodies.clear()
+            s.probe_status = 200u32
+            s.state_bodies.clear()
+            s.state_bodies.push("{\"blocks\":[{\"dim\":-1,\"pos\":[2,70,-4],\"block\":\"minecraft:netherrack\"}]}")
+            s.state_idx = 0u64
+        }
+        match parse_e2e_scenario_json(sc2_doc) {
+            .Ok(sc4) => {
+                let st4: E2eRunState = e2e_new_run_state("")
+                let idx4: u64 = 0u64
+                let fails4: Vec<str> = Vec.new<str>()
+                md_auto_quit_with_http(sc4, ctrl, 1000u64, mut st4, mut idx4, mut fails4)
+                assert st4.quit_sent && fails4.len() == 0u64
+                let ok4: bool = std.sync.Shared.with_mutex(mock) { s =>
+                    s.req_lines.len() == 3u64
+                        && s.req_lines[0u64].starts_with("POST /probe ")
+                        && s.req_lines[1u64].starts_with("GET /state ")
+                        && s.req_lines[2u64].starts_with("POST /act ")
+                }
+                assert ok4
+                assert eval_e2e_block_state(st4.last_state_json, "", sc4.assertions[0u64].spec_json) is .Ok
             },
             .Err(_) => assert false,
         }
