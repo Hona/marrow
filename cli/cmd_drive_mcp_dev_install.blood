@@ -856,7 +856,8 @@ priv fn fingerprint_blood_sources(dir: str, rel: str, seed: u64) -> u64 needs { 
             let full: str = pjoin(dir, next_rel)
             if fs_is_dir(full) {
                 h = fingerprint_blood_sources(dir, next_rel, h)
-            } else if nm.ends_with(".blood") {
+            } else if nm.ends_with(".blood") && !is_sdk_test_file(nm) {
+                // Test files are left out of the build, so saving one must not reload the game.
                 h = std.hash.xxh64(next_rel, h)
                 let st_opt: Option<std.sys.Stat> = try {
                     .Some(std.sys.Fs.stat(full)?)
