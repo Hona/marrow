@@ -71,10 +71,15 @@ public final class VirtualPackV2Test {
             testMc26ClientItemDefSynthesis();
             testMc26BlockBaseSynthesis();
             testUnloadedServerDataReasonsAndReport();
+            testMultiSlotTagMerge();
+            testMc264BlockToolTagSynthesis();
             testMc264AdvancementNormalizationAndDeferral();
+            testMc264LootTableNormalization();
+            testMc264MarrowLootTablePromotion();
             testMc264CookingTimeDefaults();
             testMc264BlockstateAdaptation();
             testMc264EmptyAnimationFrames();
+            testMc26CustomLoaderModelParentUnwrap();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -6226,7 +6231,7 @@ public final class VirtualPackV2Test {
         VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
         vp.mountClotImage(0, clot, true);
 
-        // Default tags (including wood vs stone, item-tag gating, opt-out, and no overwrite).
+        // Default tags (including wood vs stone, item-tag gating, opt-out, and merge with mod-supplied tags).
         checkStr("{\"replace\":false,\"values\":[\"arch:marble_stairs\"]}",
             vp.getResource(true, "minecraft", "tags/block/stairs.json"), "block stairs tag");
         checkStr("{\"replace\":false,\"values\":[\"arch:marble_stairs\"]}",
@@ -6234,7 +6239,8 @@ public final class VirtualPackV2Test {
         checkStr("{\"replace\":false,\"values\":[\"arch:marble_slab\"]}",
             vp.getResource(true, "minecraft", "tags/block/slabs.json"), "block slabs tag excludes quiet_slab");
         check(!vp.resourceExists(true, "minecraft", "tags/item/slabs.json"), "no item slabs tag without ItemDef");
-        checkStr(customWallsTag, vp.getResource(true, "minecraft", "tags/block/walls.json"), "mod-supplied walls tag preserved");
+        checkStr("{\"replace\":false,\"values\":[\"arch:marble_wall\",\"arch:custom_wall\"]}",
+            vp.getResource(true, "minecraft", "tags/block/walls.json"), "mod-supplied walls tag merged with synthesized default");
         checkStr("{\"replace\":false,\"values\":[\"arch:oak_fence\"]}",
             vp.getResource(true, "minecraft", "tags/block/wooden_fences.json"), "wooden_fences block tag");
         checkStr("{\"replace\":false,\"values\":[\"arch:oak_fence\"]}",
@@ -6464,11 +6470,32 @@ public final class VirtualPackV2Test {
             + "{\"condition\":\"minecraft:block_state_property\",\"block\":\"demo:bank_a\"},"
             + "{\"condition\":\"minecraft:weather_check\",\"raining\":true}"
             + "]}}}}";
-        String advUntranslatable = "{\"criteria\":{\"summon\":{\"trigger\":\"minecraft:summoned_entity\","
+        String advSummonGolem = "{\"criteria\":{\"summon\":{\"trigger\":\"minecraft:summoned_entity\","
             + "\"conditions\":{\"entity\":[{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\","
             + "\"predicate\":{\"type\":\"minecraft:iron_golem\"}}]}}}}";
+        String advUntranslatable = "{\"criteria\":{\"summon\":{\"trigger\":\"minecraft:summoned_entity\","
+            + "\"conditions\":{\"entity\":[{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\","
+            + "\"predicate\":{\"type_specific\":{\"type\":\"minecraft:player\"}}}]}}}}";
+        String advUntranslatableScore = "{\"criteria\":{\"c\":{\"trigger\":\"minecraft:summoned_entity\","
+            + "\"conditions\":{\"entity\":[{\"condition\":\"minecraft:entity_scores\",\"entity\":\"this\","
+            + "\"scores\":{\"kills\":1}}]}}}}";
         String advEmptyLoc = "{\"criteria\":{\"place\":{\"trigger\":\"minecraft:placed_block\","
             + "\"conditions\":{\"location\":[]}}}}";
+        String advBgMod = "{\"display\":{\"icon\":{\"id\":\"minecraft:stone\"},"
+            + "\"background\":\"demo:textures/block/panel.png\","
+            + "\"title\":{\"text\":\"T\"},\"description\":{\"text\":\"D\"}},"
+            + "\"criteria\":{\"c\":{\"trigger\":\"minecraft:impossible\"}}}";
+        String advBgVanilla = "{\"display\":{\"icon\":{\"id\":\"minecraft:stone\"},"
+            + "\"background\":\"minecraft:textures/gui/advancements/backgrounds/stone.png\","
+            + "\"title\":{\"text\":\"T\"},\"description\":{\"text\":\"D\"}},"
+            + "\"criteria\":{\"c\":{\"trigger\":\"minecraft:impossible\"}}}";
+        String advBgBare = "{\"display\":{\"icon\":{\"id\":\"minecraft:stone\"},"
+            + "\"background\":\"textures/block/bar.png\","
+            + "\"title\":{\"text\":\"T\"},\"description\":{\"text\":\"D\"}},"
+            + "\"criteria\":{\"c\":{\"trigger\":\"minecraft:impossible\"}}}";
+        String advBgAlready = "{\n  \"display\": { \"icon\": { \"id\": \"minecraft:stone\" },"
+            + " \"background\": \"demo:gui/advancements\" },\n"
+            + "  \"criteria\": { \"c\": { \"trigger\": \"minecraft:impossible\" } }\n}\n";
 
         VfsSection vfs = buildVfs(
             entry("data/demo/recipe/wrench.json", okRecipe),
@@ -6479,8 +6506,14 @@ public final class VirtualPackV2Test {
             entry("data/demo/advancement/recipes/missing_child.json", advChildOfMissing),
             entry("data/demo/advancement/place_bank.json", advPlaced),
             entry("data/demo/advancement/place_multi.json", advMultiLoc),
+            entry("data/demo/advancement/summon_golem.json", advSummonGolem),
             entry("data/demo/advancement/summon_bad.json", advUntranslatable),
-            entry("data/demo/advancement/empty_loc.json", advEmptyLoc)
+            entry("data/demo/advancement/score_bad.json", advUntranslatableScore),
+            entry("data/demo/advancement/empty_loc.json", advEmptyLoc),
+            entry("data/demo/advancement/bg_mod.json", advBgMod),
+            entry("data/demo/advancement/bg_vanilla.json", advBgVanilla),
+            entry("data/demo/advancement/bg_bare.json", advBgBare),
+            entry("data/demo/advancement/bg_already.json", advBgAlready)
         );
         VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
         vp.mountSlot(0, vfs.vfs, vfs.arena);
@@ -6501,10 +6534,30 @@ public final class VirtualPackV2Test {
         String gotMulti = new String(vp.getResource(true, "demo", "advancement/place_multi.json"), StandardCharsets.UTF_8);
         check(gotMulti.contains("\"location\":{\"type\":\"minecraft:all_of\",\"terms\":["), "26.4 wraps multi location in all_of: " + gotMulti);
 
+        String gotGolem = new String(vp.getResource(true, "demo", "advancement/summon_golem.json"), StandardCharsets.UTF_8);
+        check(gotGolem.contains("\"entity\":{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\","
+            + "\"predicate\":{\"minecraft:entity_type\":\"minecraft:iron_golem\"}}"),
+            "26.4 rewrites entity_properties predicate.type -> minecraft:entity_type: " + gotGolem);
+
+        String gotBgMod = new String(vp.getResource(true, "demo", "advancement/bg_mod.json"), StandardCharsets.UTF_8);
+        check(gotBgMod.contains("\"background\":\"demo:block/panel\""), "26.4 strips mod display.background: " + gotBgMod);
+        String gotBgVan = new String(vp.getResource(true, "demo", "advancement/bg_vanilla.json"), StandardCharsets.UTF_8);
+        check(gotBgVan.contains("\"background\":\"minecraft:gui/advancements/backgrounds/stone\""),
+            "26.4 strips vanilla display.background: " + gotBgVan);
+        String gotBgBare = new String(vp.getResource(true, "demo", "advancement/bg_bare.json"), StandardCharsets.UTF_8);
+        check(gotBgBare.contains("\"background\":\"block/bar\""), "26.4 strips unnamespaced display.background: " + gotBgBare);
+        checkStr(advBgAlready, vp.getResource(true, "demo", "advancement/bg_already.json"),
+            "26.4 already-normalized display.background stays byte-identical");
+
+        // 26.1.2 leaves display.background untouched.
+        VirtualPackV2 vp261 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vp261.mountSlot(0, vfs.vfs, vfs.arena);
+        checkStr(advBgMod, vp261.getResource(true, "demo", "advancement/bg_mod.json"), "26.1.2 display.background untouched");
+
         // Verify listResources serves rewritten bytes too.
         Map<String, String> listed = new java.util.HashMap<String, String>();
         vp.listResources(true, "demo", "advancement", (rel, bytes) -> listed.put(rel, new String(bytes, StandardCharsets.UTF_8)));
-        checkEq(4, listed.size(), "26.4 lists only 4 valid advancements");
+        checkEq(9, listed.size(), "26.4 lists only 9 valid advancements");
         check(listed.get("advancement/recipes/wrench.json").contains("\"recipes\":\"demo:wrench\""),
             "listResources serves rewritten advancement");
 
@@ -6512,6 +6565,7 @@ public final class VirtualPackV2Test {
         check(vp.getResource(true, "demo", "advancement/recipes/missing.json") == null, "missing recipe adv excluded");
         check(vp.getResource(true, "demo", "advancement/recipes/missing_child.json") == null, "child of missing recipe adv excluded");
         check(vp.getResource(true, "demo", "advancement/summon_bad.json") == null, "untranslatable entity adv excluded");
+        check(vp.getResource(true, "demo", "advancement/score_bad.json") == null, "untranslatable entity_scores adv excluded");
         check(vp.getResource(true, "demo", "advancement/empty_loc.json") == null, "empty location adv excluded");
         Map<String, String> unloaded = vp.unloadedServerData();
         check(unloaded.get("data/demo/advancement/recipes/missing.json").contains("demo:deferred_rec"),
@@ -6519,9 +6573,79 @@ public final class VirtualPackV2Test {
         check(unloaded.get("data/demo/advancement/recipes/missing_child.json").contains("parent advancement"),
             "unloaded reason records cascade parent");
         check(unloaded.get("data/demo/advancement/summon_bad.json").contains("untranslatable"),
+            "unloaded reason records untranslatable entity_properties predicate");
+        check(unloaded.get("data/demo/advancement/score_bad.json").contains("untranslatable"),
             "unloaded reason records untranslatable condition");
         check(unloaded.get("data/demo/advancement/empty_loc.json").contains("untranslatable"),
             "unloaded reason records empty location list");
+
+        // MCNT TBL_ENTITY: registered mod entity IDs allowed inside entity_properties, unknown rejected.
+        String advBotLegacy = "{\"criteria\":{\"summon\":{\"trigger\":\"minecraft:summoned_entity\","
+            + "\"conditions\":{\"entity\":[{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\","
+            + "\"predicate\":{\"type\":\"demo:bot\"}}]}}}}";
+        String advGhostLegacy = "{\"criteria\":{\"summon\":{\"trigger\":\"minecraft:summoned_entity\","
+            + "\"conditions\":{\"entity\":[{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\","
+            + "\"predicate\":{\"type\":\"demo:ghost\"}}]}}}}";
+        String advBot264 = "{\n  \"criteria\": {\"summon\": {\"trigger\": \"minecraft:summoned_entity\","
+            + "\"conditions\": {\"entity\": {\"type\": \"minecraft:entity_properties\", \"entity\": \"this\","
+            + "\"predicate\": {\"minecraft:entity_type\": \"demo:bot\"}}}}}\n}";
+        String advGhost264 = "{\"criteria\":{\"summon\":{\"trigger\":\"minecraft:summoned_entity\","
+            + "\"conditions\":{\"entity\":{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\","
+            + "\"predicate\":{\"minecraft:entity_type\":\"demo:ghost\"}}}}}}";
+        String advListOk = "{\"criteria\":{\"summon\":{\"trigger\":\"minecraft:summoned_entity\","
+            + "\"conditions\":{\"entity\":[{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\","
+            + "\"predicate\":{\"type\":[\"demo:bot\",\"minecraft:iron_golem\"]}}]}}}}";
+        String advListBad = "{\"criteria\":{\"summon\":{\"trigger\":\"minecraft:summoned_entity\","
+            + "\"conditions\":{\"entity\":[{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\","
+            + "\"predicate\":{\"type\":[\"demo:bot\",\"demo:ghost\"]}}]}}}}";
+        String advNonEntityCond = "{\"criteria\":{\"c\":{\"trigger\":\"minecraft:summoned_entity\","
+            + "\"conditions\":{\"entity\":{\"type\":\"demo:bot\"}}}}}";
+        VfsSection entVfs = buildVfs(
+            entry("data/demo/advancement/bot_legacy.json", advBotLegacy),
+            entry("data/demo/advancement/ghost_legacy.json", advGhostLegacy),
+            entry("data/demo/advancement/bot_264.json", advBot264),
+            entry("data/demo/advancement/ghost_264.json", advGhost264),
+            entry("data/demo/advancement/list_ok.json", advListOk),
+            entry("data/demo/advancement/list_bad.json", advListBad),
+            entry("data/demo/advancement/non_entity_cond.json", advNonEntityCond)
+        );
+        byte[] entClot = buildClotImageWithMcnt(entVfs.vfs, entVfs.count, entVfs.arena, buildMcntWithEntities("demo:bot"));
+        VirtualPackV2 vpEnt = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpEnt.mountClotImage(0, entClot, true);
+
+        String gotBot = new String(vpEnt.getResource(true, "demo", "advancement/bot_legacy.json"), StandardCharsets.UTF_8);
+        check(gotBot.contains("\"predicate\":{\"minecraft:entity_type\":\"demo:bot\"}"),
+            "registered MCNT entity accepted and rewritten: " + gotBot);
+        checkStr(advBot264, vpEnt.getResource(true, "demo", "advancement/bot_264.json"),
+            "registered MCNT entity in 26.4.1 form kept byte-identical");
+        String gotListOk = new String(vpEnt.getResource(true, "demo", "advancement/list_ok.json"), StandardCharsets.UTF_8);
+        check(gotListOk.contains("\"minecraft:entity_type\":[\"demo:bot\",\"minecraft:iron_golem\"]"),
+            "registered MCNT entity list accepted and rewritten: " + gotListOk);
+        check(vpEnt.getResource(true, "demo", "advancement/ghost_legacy.json") == null, "unknown legacy entity rejected");
+        check(vpEnt.getResource(true, "demo", "advancement/ghost_264.json") == null, "unknown 26.4.1 entity rejected");
+        check(vpEnt.getResource(true, "demo", "advancement/list_bad.json") == null, "entity list with unknown ID rejected");
+        check(vpEnt.getResource(true, "demo", "advancement/non_entity_cond.json") == null, "entity ID rejected as condition type");
+        Map<String, String> entUnloaded = vpEnt.unloadedServerData();
+        check(entUnloaded.get("data/demo/advancement/ghost_legacy.json").contains("demo:ghost"),
+            "unloaded reason names unregistered legacy entity");
+        check(entUnloaded.get("data/demo/advancement/ghost_264.json").contains("demo:ghost"),
+            "unloaded reason names unregistered 26.4.1 entity");
+
+        // Also verify mountClotFile loads TBL_ENTITY identically.
+        try {
+            Path tmpClot = Files.createTempFile("marrow-vpack-ent-", ".clot");
+            try {
+                Files.write(tmpClot, entClot);
+                VirtualPackV2 vpFile = new VirtualPackV2(HostAbi.MC_26_4_1);
+                vpFile.mountClotFile(0, tmpClot);
+                check(vpFile.getResource(true, "demo", "advancement/bot_legacy.json") != null, "mountClotFile accepts MCNT entity");
+                check(vpFile.getResource(true, "demo", "advancement/ghost_legacy.json") == null, "mountClotFile rejects unknown entity");
+            } finally {
+                Files.deleteIfExists(tmpClot);
+            }
+        } catch (IOException e) {
+            throw new AssertionError("temp clot IO failed", e);
+        }
     }
 
     private static void testMc264EmptyAnimationFrames() {
@@ -6716,6 +6840,689 @@ public final class VirtualPackV2Test {
         );
         String gotWeighted = new String(expVp.getResource(false, "demo", "blockstates/weighted.json"), StandardCharsets.UTF_8);
         check(gotWeighted.contains("\"facing=east\":[{\"model\":\"demo:block/a\",\"weight\":2,\"y\":90},{\"model\":\"demo:block/b\",\"y\":90}]"), "weighted east: " + gotWeighted);
+    }
+
+    private static byte[] buildMcntWithEntities(String... entityIds) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] offs = new int[entityIds.length];
+        int[] lens = new int[entityIds.length];
+        for (int i = 0; i < entityIds.length; i++) {
+            byte[] b = entityIds[i].getBytes(StandardCharsets.UTF_8);
+            offs[i] = pool.size();
+            lens[i] = b.length;
+            pool.write(b, 0, b.length);
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int entOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int poolOff = entOff + entityIds.length * McntDefs.STRIDE_ENTITY;
+        int total = poolOff + poolBytes.length;
+        byte[] mcnt = new byte[total];
+        Xxh64.putLe32(mcnt, 0, McntDefs.MCNT_MAGIC);
+        Xxh64.putLe32(mcnt, 4, McntDefs.MCNT_VERSION);
+        Xxh64.putLe32(mcnt, 12, McntDefs.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(mcnt, 16, total);
+        Xxh64.putLe32(mcnt, 24, poolOff);
+        Xxh64.putLe32(mcnt, 28, poolBytes.length);
+        int entDir = McntDefs.MCNT_HEADER_BYTES + McntDefs.TBL_ENTITY * McntDefs.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(mcnt, entDir, entityIds.length == 0 ? 0 : entOff);
+        Xxh64.putLe32(mcnt, entDir + 4, entityIds.length);
+        Xxh64.putLe32(mcnt, entDir + 8, McntDefs.STRIDE_ENTITY);
+        int itemDir = ItemDef88.MCNT_HEADER_BYTES + ItemDef88.TBL_ITEM * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(mcnt, itemDir + 8, ItemDef88.STRIDE);
+        for (int i = 0; i < entityIds.length; i++) {
+            int rec = entOff + i * McntDefs.STRIDE_ENTITY;
+            HostCoreRuntime.putLe64(mcnt, rec, Xxh64.hash(entityIds[i]));
+            Xxh64.putLe32(mcnt, rec + 8, offs[i]);
+            Xxh64.putLe32(mcnt, rec + 12, lens[i]);
+            Xxh64.putLe32(mcnt, rec + 16, Float.floatToRawIntBits(0.6f));
+            Xxh64.putLe32(mcnt, rec + 20, Float.floatToRawIntBits(1.0f));
+            Xxh64.putLe32(mcnt, rec + 28, Float.floatToRawIntBits(20.0f));
+        }
+        System.arraycopy(poolBytes, 0, mcnt, poolOff, poolBytes.length);
+        return mcnt;
+    }
+
+    private static byte[] buildMcntWithBlockBases(String[] blockIds, int[] stateBits, int[] baseKinds) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] offs = new int[blockIds.length];
+        int[] lens = new int[blockIds.length];
+        int baseCount = 0;
+        for (int i = 0; i < blockIds.length; i++) {
+            byte[] b = blockIds[i].getBytes(StandardCharsets.UTF_8);
+            offs[i] = pool.size();
+            lens[i] = b.length;
+            pool.write(b, 0, b.length);
+            if (baseKinds[i] != 0) {
+                baseCount++;
+            }
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int poolOff = blkOff + blockIds.length * McntDefs.STRIDE_BLOCK;
+        int mblbOff = (poolOff + poolBytes.length + 7) & ~7;
+        int total = baseCount == 0
+            ? (poolOff + poolBytes.length)
+            : (mblbOff + McntDefs.MBLB_HEADER_BYTES + baseCount * McntDefs.STRIDE_BLOCK_BASE);
+        byte[] mcnt = new byte[total];
+        Xxh64.putLe32(mcnt, 0, ItemDef88.MCNT_MAGIC);
+        Xxh64.putLe32(mcnt, 4, ItemDef88.MCNT_VERSION);
+        if (baseCount > 0) {
+            Xxh64.putLe32(mcnt, 8, McntDefs.MCNT_FLAG_BLOCK_BASES);
+        }
+        Xxh64.putLe32(mcnt, 12, ItemDef88.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(mcnt, 16, total);
+        Xxh64.putLe32(mcnt, 24, poolOff);
+        Xxh64.putLe32(mcnt, 28, poolBytes.length);
+        int blkDir = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_BLOCK * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(mcnt, blkDir, blkOff);
+        Xxh64.putLe32(mcnt, blkDir + 4, blockIds.length);
+        Xxh64.putLe32(mcnt, blkDir + 8, McntDefs.STRIDE_BLOCK);
+        int itemDir = ItemDef88.MCNT_HEADER_BYTES + ItemDef88.TBL_ITEM * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(mcnt, itemDir + 8, ItemDef88.STRIDE);
+        for (int i = 0; i < blockIds.length; i++) {
+            int rec = blkOff + i * McntDefs.STRIDE_BLOCK;
+            HostCoreRuntime.putLe64(mcnt, rec, Xxh64.hash(blockIds[i]));
+            Xxh64.putLe32(mcnt, rec + 8, offs[i]);
+            Xxh64.putLe32(mcnt, rec + 12, lens[i]);
+            mcnt[rec + 28] = (byte) McntDefs.TOOL_PICKAXE;
+            mcnt[rec + 30] = (byte) (stateBits[i] & 0xFF);
+            mcnt[rec + 31] = (byte) ((stateBits[i] >>> 8) & 0xFF);
+        }
+        System.arraycopy(poolBytes, 0, mcnt, poolOff, poolBytes.length);
+        if (baseCount > 0) {
+            Xxh64.putLe32(mcnt, McntDefs.MCNT_MBLB_DIR_EXT_OFF, mblbOff);
+            Xxh64.putLe32(mcnt, mblbOff, McntDefs.MBLB_MAGIC);
+            Xxh64.putLe32(mcnt, mblbOff + 4, baseCount);
+            Xxh64.putLe32(mcnt, mblbOff + 8, McntDefs.STRIDE_BLOCK_BASE);
+            Xxh64.putLe32(mcnt, mblbOff + 12, McntDefs.MBLB_VERSION);
+            int bi = 0;
+            for (int i = 0; i < blockIds.length; i++) {
+                if (baseKinds[i] == 0) {
+                    continue;
+                }
+                int rec = mblbOff + McntDefs.MBLB_HEADER_BYTES + bi * McntDefs.STRIDE_BLOCK_BASE;
+                Xxh64.putLe32(mcnt, rec, i);
+                mcnt[rec + 4] = (byte) baseKinds[i];
+                bi++;
+            }
+        }
+        return mcnt;
+    }
+
+    private static void testMultiSlotTagMerge() {
+        String singlePretty = "{\n  \"values\": [\n    \"alpha:only\"\n  ]\n}\n";
+        String pick0 = "{\"replace\":false,\"values\":[\"alpha:ore\",\"shared:block\","
+            + "{\"id\":\"shared:opt_to_req\",\"required\":true},"
+            + "{\"id\":\"shared:req_to_opt\",\"required\":false},"
+            + "{\"id\":\"shared:both_opt\",\"required\":false},"
+            + "\"#alpha:sub\",\"stone\"]}";
+        String pick1 = "{\"values\":[\"beta:ore\",\"shared:block\","
+            + "{\"id\":\"shared:opt_to_req\",\"required\":false},"
+            + "\"shared:req_to_opt\","
+            + "{\"id\":\"shared:both_opt\",\"required\":false},"
+            + "\"alpha:sub\",\"minecraft:stone\"]}";
+        String pick255 = "{\"replace\":false,\"values\":[\"gamma:ore\"]}";
+
+        String repTop0 = "{\"replace\":true,\"values\":[\"alpha:winner\"]}";
+        String repTop1 = "{\"replace\":false,\"values\":[\"beta:dropped\"]}";
+
+        String repMid0 = "{\"replace\":false,\"values\":[\"alpha:added\"]}";
+        String repMid1 = "{\"replace\":true,\"values\":[\"beta:reset\"]}";
+        String repMid255 = "{\"replace\":false,\"values\":[\"gamma:dropped\"]}";
+
+        String twoSlot0 = "{\"values\":[\"alpha:ingot\"]}";
+        String twoSlot1 = "{\"values\":[\"beta:ingot\"]}";
+
+        String badSlot0 = "{not-json";
+        String goodSlot1 = "{\"values\":[\"beta:ok\"]}";
+
+        VfsSection s0 = buildVfs(
+            entry("data/minecraft/tags/block/mineable/pickaxe.json", pick0),
+            entry("data/minecraft/tags/block/rep_top.json", repTop0),
+            entry("data/minecraft/tags/block/rep_mid.json", repMid0),
+            entry("data/alpha/tags/item/two.json", twoSlot0),
+            entry("data/alpha/tags/item/bad.json", badSlot0)
+        );
+        VfsSection s1 = buildVfs(
+            entry("data/minecraft/tags/block/mineable/pickaxe.json", pick1),
+            entry("data/minecraft/tags/block/rep_top.json", repTop1),
+            entry("data/minecraft/tags/block/rep_mid.json", repMid1),
+            entry("data/alpha/tags/item/two.json", twoSlot1),
+            entry("data/alpha/tags/item/single.json", singlePretty),
+            entry("data/alpha/tags/item/bad.json", goodSlot1)
+        );
+        VfsSection s255 = buildVfs(
+            entry("data/minecraft/tags/block/mineable/pickaxe.json", pick255),
+            entry("data/minecraft/tags/block/rep_mid.json", repMid255)
+        );
+
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountSlot(0, s0.vfs, s0.arena);
+        vp.mountSlot(1, s1.vfs, s1.arena);
+        vp.mountSlot(255, s255.vfs, s255.arena);
+
+        // No c: tag mounted -> getNamespaces stays free of c.
+        checkEq(setOf("alpha", "minecraft"), vp.getNamespaces(true), "no spurious c namespace added");
+
+        // Single-source tag stays byte-identical.
+        checkStr(singlePretty, vp.getResource(true, "alpha", "tags/item/single.json"), "single-slot tag byte-identical");
+
+        // 2-slot merge (lowest to highest: slot 1 then slot 0).
+        String expectedTwo = "{\"replace\":false,\"values\":[\"beta:ingot\",\"alpha:ingot\"]}";
+        check(vp.resourceExists(true, "alpha", "tags/item/two.json"), "merged 2-slot tag exists");
+        checkStr(expectedTwo, vp.getResource(true, "alpha", "tags/item/two.json"), "2-slot tag merged");
+        checkStr(twoSlot0, vp.getRaw("data/alpha/tags/item/two.json"), "getRaw keeps slot 0 raw tag");
+
+        // 3-slot merge with dedup, required:true winning over required:false, #tag vs element distinct, and namespace dedup.
+        String expectedPick = "{\"replace\":false,\"values\":["
+            + "\"gamma:ore\",\"beta:ore\",\"shared:block\","
+            + "\"shared:opt_to_req\",\"shared:req_to_opt\","
+            + "{\"id\":\"shared:both_opt\",\"required\":false},"
+            + "\"alpha:sub\",\"minecraft:stone\",\"alpha:ore\",\"#alpha:sub\"]}";
+        byte[] gotPick = vp.getResource(true, "minecraft", "tags/block/mineable/pickaxe.json");
+        checkStr(expectedPick, gotPick, "3-slot pickaxe tag merged and deduplicated");
+        gotPick[0] = 'X';
+        checkStr(expectedPick, vp.getResource(true, "minecraft", "tags/block/mineable/pickaxe.json"),
+            "merged tag returns defensive copy");
+
+        // replace:true in highest-precedence slot 0 clears lower slots.
+        checkStr("{\"replace\":true,\"values\":[\"alpha:winner\"]}",
+            vp.getResource(true, "minecraft", "tags/block/rep_top.json"), "slot 0 replace:true clears slot 1");
+
+        // replace:true in middle slot 1 clears slot 255, slot 0 appends on top with replace:true preserved.
+        checkStr("{\"replace\":true,\"values\":[\"beta:reset\",\"alpha:added\"]}",
+            vp.getResource(true, "minecraft", "tags/block/rep_mid.json"), "slot 1 replace:true keeps slot 0 append");
+
+        // Malformed colliding source is skipped while valid source survives.
+        checkStr("{\"replace\":false,\"values\":[\"beta:ok\"]}",
+            vp.getResource(true, "alpha", "tags/item/bad.json"), "malformed tag source skipped during merge");
+
+        // listResources serves merged payloads.
+        Map<String, String> listed = new LinkedHashMap<String, String>();
+        vp.listResources(true, "minecraft", "tags/block/", (rel, bytes) -> listed.put(rel, new String(bytes, StandardCharsets.UTF_8)));
+        checkEq(expectedPick, listed.get("tags/block/mineable/pickaxe.json"), "listResources serves merged pickaxe tag");
+        checkEq("{\"replace\":true,\"values\":[\"alpha:winner\"]}", listed.get("tags/block/rep_top.json"),
+            "listResources serves replace:true merged tag");
+
+        // Unmounting slot 0 leaves two.json single-source and byte-identical to slot 1.
+        vp.unmountSlot(0);
+        checkStr(twoSlot1, vp.getResource(true, "alpha", "tags/item/two.json"),
+            "unmount slot 0 reverts tag to byte-identical slot 1");
+
+        // BlockBaseAssets collision across 2 slots (replace:false merges, replace:true overrides).
+        byte[] wallMcnt = buildMcntWithBlockBases(
+            new String[] { "beta:stone_wall" }, new int[] { 0 }, new int[] { McntDefs.BLOCK_BASE_WALL }
+        );
+        byte[] wallClot = buildMcntOnlyClotImage(wallMcnt);
+        VfsSection wallModAppend = buildVfs(
+            entry("data/minecraft/tags/block/walls.json", "{\"replace\":false,\"values\":[\"alpha:brick_wall\"]}")
+        );
+        VirtualPackV2 vpWall = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpWall.mountSlot(0, wallModAppend.vfs, wallModAppend.arena);
+        vpWall.mountClotImage(1, wallClot, true);
+        checkStr("{\"replace\":false,\"values\":[\"beta:stone_wall\",\"alpha:brick_wall\"]}",
+            vpWall.getResource(true, "minecraft", "tags/block/walls.json"),
+            "BlockBaseAssets wall tag merges with slot 0 mod tag");
+
+        VfsSection wallModReplace = buildVfs(
+            entry("data/minecraft/tags/block/walls.json", "{\"replace\":true,\"values\":[\"alpha:only_wall\"]}")
+        );
+        vpWall.mountSlot(0, wallModReplace.vfs, wallModReplace.arena);
+        checkStr("{\"replace\":true,\"values\":[\"alpha:only_wall\"]}",
+            vpWall.getResource(true, "minecraft", "tags/block/walls.json"),
+            "slot 0 replace:true overrides synthesized BlockBaseAssets wall tag");
+    }
+
+    private static void testMc264LootTableNormalization() {
+        String ore = "{\"type\":\"minecraft:block\",\"pools\":[{\"bonus_rolls\":0.0,\"entries\":[{"
+            + "\"type\":\"minecraft:alternatives\",\"children\":["
+            + "{\"type\":\"minecraft:item\",\"conditions\":[{\"condition\":\"minecraft:match_tool\","
+            + "\"predicate\":{\"predicates\":{\"minecraft:enchantments\":[{\"enchantments\":\"minecraft:silk_touch\","
+            + "\"levels\":{\"min\":1}}]}}}],\"name\":\"demo:ore\"},"
+            + "{\"type\":\"minecraft:item\",\"functions\":["
+            + "{\"add\":false,\"count\":{\"type\":\"minecraft:uniform\",\"max\":4.0,\"min\":2.0},\"function\":\"minecraft:set_count\"},"
+            + "{\"enchantment\":\"minecraft:fortune\",\"formula\":\"minecraft:ore_drops\",\"function\":\"minecraft:apply_bonus\"},"
+            + "{\"function\":\"minecraft:explosion_decay\"}"
+            + "],\"name\":\"demo:gem\"}"
+            + "]}],\"rolls\":1.0}],\"random_sequence\":\"demo:blocks/ore\"}";
+
+        String rootCopy = "{\"type\":\"minecraft:block\",\"functions\":["
+            + "{\"function\":\"minecraft:copy_components\",\"include\":[\"minecraft:custom_name\",\"demo:energy\"],\"source\":\"block_entity\"}"
+            + "],\"pools\":[{\"conditions\":[{\"condition\":\"minecraft:survives_explosion\"}],"
+            + "\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"demo:machine\"}],\"rolls\":1.0}]}";
+
+        String copyAllMod = "{\"type\":\"minecraft:block\",\"functions\":["
+            + "{\"function\":\"minecraft:copy_components\",\"include\":[\"demo:energy\",\"other:cfg\"],\"source\":\"block_entity\"}"
+            + "],\"pools\":[{\"entries\":[{\"type\":\"minecraft:item\",\"functions\":["
+            + "{\"function\":\"minecraft:copy_components\",\"include\":[\"demo:only\"],\"source\":\"block_entity\"},"
+            + "{\"function\":\"minecraft:explosion_decay\"}"
+            + "],\"name\":\"demo:machine\"}],\"rolls\":1.0}]}";
+
+        String copyNoInclude = "{\"type\":\"minecraft:block\",\"pools\":[{\"entries\":[{\"type\":\"minecraft:item\","
+            + "\"functions\":[{\"function\":\"minecraft:copy_components\",\"source\":\"block_entity\","
+            + "\"exclude\":[\"demo:secret\",\"minecraft:lock\"]}],\"name\":\"demo:machine\"}],\"rolls\":1.0}]}";
+
+        String copyExcludeOnlyMod = "{\"type\":\"minecraft:block\",\"pools\":[{\"entries\":[{\"type\":\"minecraft:item\","
+            + "\"functions\":[{\"function\":\"minecraft:copy_components\",\"source\":\"block_entity\","
+            + "\"exclude\":[\"demo:secret\"]}],\"name\":\"demo:machine\"}],\"rolls\":1.0}]}";
+
+        String multiAndEmpty = "{\"type\":\"minecraft:chest\",\"functions\":[],\"pools\":[{"
+            + "\"conditions\":[{\"condition\":\"minecraft:survives_explosion\"},{\"condition\":\"minecraft:random_chance\",\"chance\":0.25}],"
+            + "\"functions\":[{\"function\":\"minecraft:set_count\",\"count\":2,\"add\":false}],"
+            + "\"entries\":[{\"type\":\"minecraft:item\",\"conditions\":[],\"functions\":[],\"name\":\"demo:gem\"},"
+            + "{\"type\":\"minecraft:item\",\"conditions\":[{\"condition\":\"minecraft:table_bonus\","
+            + "\"enchantment\":\"minecraft:fortune\",\"chances\":[0.1,0.2]}],\"name\":\"demo:ore\"}],\"rolls\":1}]}";
+
+        String seqFn = "{\"type\":\"minecraft:block\",\"pools\":[{\"entries\":[{\"type\":\"minecraft:item\","
+            + "\"functions\":[{\"function\":\"minecraft:sequence\",\"functions\":["
+            + "{\"function\":\"minecraft:set_count\",\"count\":3},{\"function\":\"minecraft:explosion_decay\"}"
+            + "]}],\"name\":\"demo:gem\"}],\"rolls\":1}]}";
+
+        String plainDoor = "{\"type\":\"minecraft:block\",\"pools\":[{\"conditions\":[{\"condition\":\"minecraft:survives_explosion\"}],"
+            + "\"entries\":[{\"type\":\"minecraft:item\",\"conditions\":[{\"condition\":\"minecraft:block_state_property\","
+            + "\"block\":\"demo:plain_door\",\"properties\":{\"half\":\"lower\"}}],\"name\":\"demo:plain_door\"}],\"rolls\":1.0}]}";
+
+        String realDoor = "{\"type\":\"minecraft:block\",\"pools\":[{\"entries\":[{\"type\":\"minecraft:item\","
+            + "\"conditions\":[{\"condition\":\"minecraft:block_state_property\","
+            + "\"block\":\"demo:real_door\",\"properties\":{\"half\":\"lower\"}}],\"name\":\"demo:real_door\"}],\"rolls\":1.0}]}";
+
+        String litMixed = "{\"type\":\"minecraft:block\",\"pools\":[{\"entries\":[{\"type\":\"minecraft:item\","
+            + "\"conditions\":[{\"condition\":\"minecraft:block_state_property\","
+            + "\"block\":\"demo:lamp\",\"properties\":{\"lit\":\"true\",\"half\":\"lower\"}}],\"name\":\"demo:lamp\"}],\"rolls\":1.0}]}";
+
+        String plainSlab = "{\"type\":\"minecraft:block\",\"pools\":[{\"entries\":[{\"type\":\"minecraft:item\","
+            + "\"functions\":[{\"function\":\"minecraft:set_count\",\"count\":2,"
+            + "\"conditions\":[{\"condition\":\"minecraft:block_state_property\",\"block\":\"demo:plain_slab\","
+            + "\"properties\":{\"type\":\"double\"}}]},{\"function\":\"minecraft:explosion_decay\"}],"
+            + "\"name\":\"demo:plain_slab\"}],\"rolls\":1.0}]}";
+
+        String realSlab = "{\"type\":\"minecraft:block\",\"pools\":[{\"entries\":[{\"type\":\"minecraft:item\","
+            + "\"functions\":[{\"function\":\"minecraft:set_count\",\"count\":2,"
+            + "\"conditions\":[{\"condition\":\"minecraft:block_state_property\",\"block\":\"demo:real_slab\","
+            + "\"properties\":{\"type\":\"double\"}}]},{\"function\":\"minecraft:explosion_decay\"}],"
+            + "\"name\":\"demo:real_slab\"}],\"rolls\":1.0}]}";
+
+        String invertedDoor = "{\"type\":\"minecraft:block\",\"pools\":[{\"entries\":[{\"type\":\"minecraft:item\","
+            + "\"conditions\":[{\"condition\":\"minecraft:inverted\",\"term\":{\"condition\":\"minecraft:block_state_property\","
+            + "\"block\":\"demo:plain_door\",\"properties\":{\"half\":\"upper\"}}}],\"name\":\"demo:plain_door\"}],\"rolls\":1.0}]}";
+
+        String already264 = "{\n  \"type\": \"minecraft:block\",\n  \"pools\": [\n    {\n"
+            + "      \"condition\": \"minecraft:tool/can_silk_touch\",\n"
+            + "      \"entries\": [ { \"type\": \"minecraft:item\", \"name\": \"demo:ore\","
+            + " \"modifier\": { \"type\": \"minecraft:explosion_decay\" } } ],\n"
+            + "      \"rolls\": 1\n    }\n  ]\n}\n";
+
+        String badCond = "{\"type\":\"minecraft:block\",\"pools\":[{\"conditions\":["
+            + "{\"condition\":\"minecraft:entity_scores\",\"entity\":\"this\",\"scores\":{\"x\":1}}],"
+            + "\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"demo:ore\"}],\"rolls\":1}]}";
+
+        VfsSection vfs = buildVfs(
+            entry("data/demo/loot_table/blocks/ore.json", ore),
+            entry("data/demo/loot_table/blocks/root_copy.json", rootCopy),
+            entry("data/demo/loot_table/blocks/copy_all_mod.json", copyAllMod),
+            entry("data/demo/loot_table/blocks/copy_no_include.json", copyNoInclude),
+            entry("data/demo/loot_table/blocks/copy_exclude_only_mod.json", copyExcludeOnlyMod),
+            entry("data/demo/loot_table/chests/multi.json", multiAndEmpty),
+            entry("data/demo/loot_table/blocks/seq.json", seqFn),
+            entry("data/demo/loot_table/blocks/plain_door.json", plainDoor),
+            entry("data/demo/loot_table/blocks/real_door.json", realDoor),
+            entry("data/demo/loot_table/blocks/lit_mixed.json", litMixed),
+            entry("data/demo/loot_table/blocks/plain_slab.json", plainSlab),
+            entry("data/demo/loot_table/blocks/real_slab.json", realSlab),
+            entry("data/demo/loot_table/blocks/inverted_door.json", invertedDoor),
+            entry("data/demo/loot_table/blocks/already_264.json", already264),
+            entry("data/demo/loot_table/blocks/bad_cond.json", badCond)
+        );
+        byte[] mcnt = buildMcntWithBlockBases(
+            new String[] { "demo:plain_door", "demo:real_door", "demo:lamp", "demo:plain_slab", "demo:real_slab" },
+            new int[] { 0, 0, McntDefs.STATE_LIT, 0, 0 },
+            new int[] { 0, McntDefs.BLOCK_BASE_DOOR, 0, 0, McntDefs.BLOCK_BASE_SLAB }
+        );
+        byte[] clot = buildClotImageWithMcnt(vfs.vfs, vfs.count, vfs.arena, mcnt);
+
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountClotImage(0, clot, true);
+
+        String gotOre = new String(vp.getResource(true, "demo", "loot_table/blocks/ore.json"), StandardCharsets.UTF_8);
+        check(!gotOre.contains("\"conditions\"") && !gotOre.contains("\"functions\"") && !gotOre.contains("\"function\""),
+            "ore drops legacy keys: " + gotOre);
+        check(gotOre.contains("\"condition\":{\"type\":\"minecraft:match_tool\",\"predicate\":{\"predicates\":{\"minecraft:enchantments\":"),
+            "ore translates match_tool: " + gotOre);
+        check(gotOre.contains("\"modifier\":[{\"type\":\"minecraft:set_count\""), "ore uses modifier array: " + gotOre);
+        check(gotOre.contains("\"type\":\"minecraft:apply_bonus\",\"enchantment\":\"minecraft:fortune\",\"formula\":\"minecraft:ore_drops\""),
+            "ore keeps apply_bonus: " + gotOre);
+        check(gotOre.contains("{\"type\":\"minecraft:explosion_decay\"}"), "ore keeps explosion_decay: " + gotOre);
+        checkStr(ore, vp.getRaw("data/demo/loot_table/blocks/ore.json"), "getRaw keeps original loot table");
+
+        String gotRoot = new String(vp.getResource(true, "demo", "loot_table/blocks/root_copy.json"), StandardCharsets.UTF_8);
+        check(gotRoot.contains("\"modifier\":{\"type\":\"minecraft:copy_components\",\"include\":[\"minecraft:custom_name\"],\"source\":\"block_entity\"}"),
+            "root copy_components filters mod component and becomes single modifier: " + gotRoot);
+        check(!gotRoot.contains("demo:energy"), "root copy_components drops unregistered component: " + gotRoot);
+        check(gotRoot.contains("\"condition\":{\"type\":\"minecraft:survives_explosion\"}"),
+            "pool survives_explosion translated: " + gotRoot);
+
+        String gotAllMod = new String(vp.getResource(true, "demo", "loot_table/blocks/copy_all_mod.json"), StandardCharsets.UTF_8);
+        check(!gotAllMod.contains("copy_components"), "empty-after-filter copy_components dropped: " + gotAllMod);
+        check(gotAllMod.contains("\"modifier\":{\"type\":\"minecraft:explosion_decay\"}"),
+            "sibling function collapses to single modifier object: " + gotAllMod);
+
+        String gotNoInc = new String(vp.getResource(true, "demo", "loot_table/blocks/copy_no_include.json"), StandardCharsets.UTF_8);
+        check(gotNoInc.contains("\"modifier\":{\"type\":\"minecraft:copy_components\",\"source\":\"block_entity\",\"exclude\":[\"minecraft:lock\"]}"),
+            "copy_components without include keeps vanilla exclude: " + gotNoInc);
+
+        String gotExcMod = new String(vp.getResource(true, "demo", "loot_table/blocks/copy_exclude_only_mod.json"), StandardCharsets.UTF_8);
+        check(gotExcMod.contains("\"modifier\":{\"type\":\"minecraft:copy_components\",\"source\":\"block_entity\"}"),
+            "copy_components omits empty exclude without dropping modifier: " + gotExcMod);
+
+        String gotMulti = new String(vp.getResource(true, "demo", "loot_table/chests/multi.json"), StandardCharsets.UTF_8);
+        check(gotMulti.contains("\"condition\":{\"type\":\"minecraft:all_of\",\"terms\":[{\"type\":\"minecraft:survives_explosion\"},"
+            + "{\"type\":\"minecraft:random_chance\",\"chance\":0.25}]}"), "multi conditions wrapped in all_of: " + gotMulti);
+        check(gotMulti.contains("\"modifier\":{\"type\":\"minecraft:set_count\",\"count\":2,\"add\":false}"),
+            "pool-level functions rewritten: " + gotMulti);
+        check(gotMulti.contains("\"type\":\"minecraft:table_bonus\""), "table_bonus rewritten: " + gotMulti);
+        check(!gotMulti.contains("\"conditions\"") && !gotMulti.contains("\"functions\""),
+            "empty conditions/functions omitted: " + gotMulti);
+
+        String gotSeq = new String(vp.getResource(true, "demo", "loot_table/blocks/seq.json"), StandardCharsets.UTF_8);
+        check(gotSeq.contains("\"modifier\":{\"type\":\"minecraft:sequence\",\"functions\":["
+            + "{\"type\":\"minecraft:set_count\",\"count\":3},{\"type\":\"minecraft:explosion_decay\"}]}"),
+            "sequence keeps inner functions key with type-tagged items: " + gotSeq);
+
+        String gotPlainDoor = new String(vp.getResource(true, "demo", "loot_table/blocks/plain_door.json"), StandardCharsets.UTF_8);
+        check(gotPlainDoor.contains("\"condition\":{\"type\":\"minecraft:match_block\",\"blocks\":\"demo:plain_door\"}"),
+            "plain_door drops unregistered half property: " + gotPlainDoor);
+        check(!gotPlainDoor.contains("\"state\""), "plain_door omits empty state: " + gotPlainDoor);
+
+        String gotRealDoor = new String(vp.getResource(true, "demo", "loot_table/blocks/real_door.json"), StandardCharsets.UTF_8);
+        check(gotRealDoor.contains("\"state\":{\"half\":\"lower\"}"), "real_door keeps registered half property: " + gotRealDoor);
+
+        String gotLit = new String(vp.getResource(true, "demo", "loot_table/blocks/lit_mixed.json"), StandardCharsets.UTF_8);
+        check(gotLit.contains("\"state\":{\"lit\":\"true\"}"), "lamp keeps lit and drops half: " + gotLit);
+
+        String gotPlainSlab = new String(vp.getResource(true, "demo", "loot_table/blocks/plain_slab.json"), StandardCharsets.UTF_8);
+        check(!gotPlainSlab.contains("set_count"), "plain_slab drops conditional set_count on missing type property: " + gotPlainSlab);
+        check(gotPlainSlab.contains("\"modifier\":{\"type\":\"minecraft:explosion_decay\"}"),
+            "plain_slab keeps explosion_decay: " + gotPlainSlab);
+
+        String gotRealSlab = new String(vp.getResource(true, "demo", "loot_table/blocks/real_slab.json"), StandardCharsets.UTF_8);
+        check(gotRealSlab.contains("\"type\":\"minecraft:set_count\",\"count\":2,\"condition\":{\"type\":\"minecraft:match_block\","
+            + "\"blocks\":\"demo:real_slab\",\"state\":{\"type\":\"double\"}}"),
+            "real_slab keeps conditional set_count: " + gotRealSlab);
+
+        String gotInv = new String(vp.getResource(true, "demo", "loot_table/blocks/inverted_door.json"), StandardCharsets.UTF_8);
+        check(gotInv.contains("\"state\":{\"half\":\"upper\"}"), "inverted condition preserves missing property: " + gotInv);
+
+        checkStr(already264, vp.getResource(true, "demo", "loot_table/blocks/already_264.json"),
+            "already-26.4.1 loot table stays byte-identical");
+
+        check(vp.getResource(true, "demo", "loot_table/blocks/bad_cond.json") == null, "untranslatable loot condition deferred");
+        check(vp.unloadedServerData().get("data/demo/loot_table/blocks/bad_cond.json").contains("untranslatable"),
+            "unloaded reason records untranslatable loot condition");
+
+        // listResources serves rewritten bytes.
+        Map<String, String> listed = new LinkedHashMap<String, String>();
+        vp.listResources(true, "demo", "loot_table/blocks/", (rel, bytes) -> listed.put(rel, new String(bytes, StandardCharsets.UTF_8)));
+        checkEq(gotOre, listed.get("loot_table/blocks/ore.json"), "listResources serves rewritten loot table");
+        checkEq(already264, listed.get("loot_table/blocks/already_264.json"), "listResources keeps 26.4.1 loot table verbatim");
+
+        // 26.1.2 leaves legacy loot tables untouched byte-for-byte.
+        VirtualPackV2 vp261 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vp261.mountClotImage(0, clot, true);
+        checkStr(ore, vp261.getResource(true, "demo", "loot_table/blocks/ore.json"), "26.1.2 loot table untouched");
+        checkStr(rootCopy, vp261.getResource(true, "demo", "loot_table/blocks/root_copy.json"), "26.1.2 root functions untouched");
+    }
+
+    private static void testMc26CustomLoaderModelParentUnwrap() {
+        String target = "{\"parent\":\"block/cube_all\",\"textures\":{\"all\":\"demo:block/t\",\"particle\":\"demo:block/t\"}}";
+        String wrapped = "{\"loader\":\"demo:wrapper\",\"model\":{\"parent\":\"demo:block/target\"}}";
+        String missing = "{\"loader\":\"demo:wrapper\",\"model\":{\"parent\":\"demo:block/missing\"}}";
+        String unsafe = "{\"loader\":\"demo:wrapper\",\"model\":{\"parent\":\"demo:block/../target\"}}";
+        String self = "{\"loader\":\"demo:wrapper\",\"model\":{\"parent\":\"demo:item/self\"}}";
+        String cycA = "{\"loader\":\"demo:wrapper\",\"model\":{\"parent\":\"demo:item/cyc_b\"}}";
+        String cycB = "{\"loader\":\"demo:wrapper\",\"model\":{\"parent\":\"demo:item/cyc_a\"}}";
+        String chainA = "{\"loader\":\"demo:wrapper\",\"model\":{\"parent\":\"demo:item/chain_b\"}}";
+        String chainB = "{\"loader\":\"demo:wrapper\",\"model\":{\"parent\":\"demo:block/target\"}}";
+        String strModel = "{\"loader\":\"demo:obj\",\"model\":\"demo:models/block/x.obj\"}";
+        String noDataWins = "{\"loader\":\"demo:wrapper\",\"no_data\":\"demo:block/other\",\"model\":{\"parent\":\"demo:block/target\"}}";
+        String fbWrapped = "{\"loader\":\"demo:wrapper\",\"model\":{\"parent\":\"demo:block/target\"}}";
+        String fbModel = "{\"parent\":\"minecraft:block/stone\"}";
+
+        VfsSection vfs = buildVfs(
+            entry("assets/demo/models/block/target.json", target),
+            entry("assets/demo/models/block/other.json", target),
+            entry("assets/demo/models/item/wrapped.json", wrapped),
+            entry("assets/demo/models/item/missing.json", missing),
+            entry("assets/demo/models/item/unsafe.json", unsafe),
+            entry("assets/demo/models/item/self.json", self),
+            entry("assets/demo/models/item/cyc_a.json", cycA),
+            entry("assets/demo/models/item/cyc_b.json", cycB),
+            entry("assets/demo/models/item/chain_a.json", chainA),
+            entry("assets/demo/models/item/chain_b.json", chainB),
+            entry("assets/demo/models/item/str_model.json", strModel),
+            entry("assets/demo/models/item/no_data_wins.json", noDataWins),
+            entry("assets/demo/models/item/with_fb.json", fbWrapped),
+            entry("assets/demo/models/marrow_fallback/item/with_fb.json", fbModel)
+        );
+
+        for (int ver : new int[] { HostAbi.MC_26_1_2, HostAbi.MC_26_4_1 }) {
+            VirtualPackV2 vp = new VirtualPackV2(ver);
+            vp.mountSlot(0, vfs.vfs, vfs.arena);
+            checkStr("{\"parent\":\"demo:block/target\"}", vp.getResource(false, "demo", "models/item/wrapped.json"),
+                ver + " model.parent unwrapped");
+            checkStr(missing, vp.getResource(false, "demo", "models/item/missing.json"), ver + " missing model.parent untouched");
+            checkStr(unsafe, vp.getResource(false, "demo", "models/item/unsafe.json"), ver + " unsafe model.parent untouched");
+            checkStr(self, vp.getResource(false, "demo", "models/item/self.json"), ver + " self model.parent rejected");
+            checkStr(cycA, vp.getResource(false, "demo", "models/item/cyc_a.json"), ver + " mutual cycle A rejected");
+            checkStr(cycB, vp.getResource(false, "demo", "models/item/cyc_b.json"), ver + " mutual cycle B rejected");
+            checkStr("{\"parent\":\"demo:block/target\"}", vp.getResource(false, "demo", "models/item/chain_a.json"),
+                ver + " acyclic model.parent chain resolves to terminal");
+            checkStr(strModel, vp.getResource(false, "demo", "models/item/str_model.json"), ver + " string model untouched");
+            checkStr("{\"parent\":\"demo:block/other\"}", vp.getResource(false, "demo", "models/item/no_data_wins.json"),
+                ver + " no_data preferred over model.parent");
+            checkStr(fbModel, vp.getResource(false, "demo", "models/item/with_fb.json"), ver + " marrow_fallback wins");
+        }
+
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vp21.mountSlot(0, vfs.vfs, vfs.arena);
+        checkStr(wrapped, vp21.getResource(false, "demo", "models/item/wrapped.json"), "1.21.1 model.parent untouched");
+    }
+
+    private static byte[] buildMcntWithBlockTools(String[] blockIds, int[] toolMasks, int[] minTiers) {
+        byte[] mcnt = buildMcntWithBlocks(blockIds);
+        int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        for (int i = 0; i < blockIds.length; i++) {
+            int rec = blkOff + i * McntDefs.STRIDE_BLOCK;
+            mcnt[rec + 25] = (byte) (minTiers[i] & 0xFF);
+            mcnt[rec + 28] = (byte) (toolMasks[i] & 0xFF);
+            mcnt[rec + 29] = (byte) ((toolMasks[i] >>> 8) & 0xFF);
+        }
+        return mcnt;
+    }
+
+    private static void testMc264BlockToolTagSynthesis() {
+        // BlockDef.minToolTier: 0 hand, 1 wood, 2 stone, 3 iron, 4+ diamond.
+        byte[] mcnt0 = buildMcntWithBlockTools(
+            new String[] {
+                "demo:cable", "demo:wood_pick", "demo:stone_ore", "demo:iron_ore",
+                "demo:diamond_blk", "demo:crate", "demo:salt", "demo:moss",
+                "demo:multi", "demo:fluid_like"
+            },
+            new int[] {
+                McntDefs.TOOL_PICKAXE, McntDefs.TOOL_PICKAXE, McntDefs.TOOL_PICKAXE, McntDefs.TOOL_PICKAXE,
+                McntDefs.TOOL_PICKAXE, McntDefs.TOOL_AXE, McntDefs.TOOL_SHOVEL, McntDefs.TOOL_HOE,
+                McntDefs.TOOL_PICKAXE | McntDefs.TOOL_AXE, 0
+            },
+            new int[] { 0, 1, 2, 3, 4, 0, 0, 0, 5, 0 }
+        );
+        // Slot 1 supplies an explicit mineable/pickaxe.json (with optional duplicate + extra block)
+        // and a duplicate demo:cable with TOOL_SHOVEL that slot 0's BlockDef must shadow.
+        byte[] mcnt1 = buildMcntWithBlockTools(
+            new String[] { "demo:cable", "other:pipe" },
+            new int[] { McntDefs.TOOL_SHOVEL, McntDefs.TOOL_PICKAXE },
+            new int[] { 4, 0 }
+        );
+        VfsSection modTags = buildVfs(
+            entry("data/minecraft/tags/block/mineable/pickaxe.json",
+                "{\"replace\":false,\"values\":[{\"id\":\"demo:stone_ore\",\"required\":false},\"other:explicit\"]}"),
+            entry("data/minecraft/tags/block/needs_stone_tool.json",
+                "{\"replace\":false,\"values\":[\"other:stone_req\"]}")
+        );
+
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountClotImage(0, buildMcntOnlyClotImage(mcnt0), true);
+        vp.mountClotImage(1, buildClotImageWithMcnt(modTags.vfs, modTags.count, modTags.arena, mcnt1), true);
+
+        checkStr(
+            "{\"replace\":false,\"values\":[\"demo:cable\",\"demo:diamond_blk\",\"demo:iron_ore\","
+                + "\"demo:multi\",\"demo:stone_ore\",\"demo:wood_pick\",\"other:pipe\",\"other:explicit\"]}",
+            vp.getResource(true, "minecraft", "tags/block/mineable/pickaxe.json"),
+            "mineable/pickaxe synthesized sorted and merged with mod tag"
+        );
+        checkStr("{\"replace\":false,\"values\":[\"demo:crate\",\"demo:multi\"]}",
+            vp.getResource(true, "minecraft", "tags/block/mineable/axe.json"), "mineable/axe synthesized");
+        checkStr("{\"replace\":false,\"values\":[\"demo:salt\"]}",
+            vp.getResource(true, "minecraft", "tags/block/mineable/shovel.json"),
+            "mineable/shovel excludes slot-1 shadowed demo:cable");
+        checkStr("{\"replace\":false,\"values\":[\"demo:moss\"]}",
+            vp.getResource(true, "minecraft", "tags/block/mineable/hoe.json"), "mineable/hoe synthesized");
+        checkStr("{\"replace\":false,\"values\":[\"demo:stone_ore\",\"other:stone_req\"]}",
+            vp.getResource(true, "minecraft", "tags/block/needs_stone_tool.json"),
+            "needs_stone_tool (tier 2) merged with mod tag");
+        checkStr("{\"replace\":false,\"values\":[\"demo:iron_ore\"]}",
+            vp.getResource(true, "minecraft", "tags/block/needs_iron_tool.json"),
+            "needs_iron_tool (tier 3) synthesized");
+        checkStr("{\"replace\":false,\"values\":[\"demo:diamond_blk\",\"demo:multi\"]}",
+            vp.getResource(true, "minecraft", "tags/block/needs_diamond_tool.json"),
+            "needs_diamond_tool (tier 4+) synthesized");
+        check(vp.resourceExists(true, "minecraft", "tags/block/mineable/hoe.json"), "resourceExists true for hoe tag");
+        check(vp.listPaths(true, "minecraft", "tags/block/mineable/").contains("tags/block/mineable/pickaxe.json"),
+            "listPaths lists synthesized mineable/pickaxe");
+
+        // Zero-tool, zero-tier blocks emit no tags and do not add the minecraft namespace.
+        byte[] mcntEmpty = buildMcntWithBlockTools(new String[] { "demo:plain" }, new int[] { 0 }, new int[] { 1 });
+        VirtualPackV2 vpEmpty = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpEmpty.mountClotImage(0, buildMcntOnlyClotImage(mcntEmpty), true);
+        checkEq(Collections.emptySet(), vpEmpty.getNamespaces(true), "no empty tool tags synthesized");
+
+        // replace:true in a mod tag overrides synthesized tool tag.
+        VfsSection repVfs = buildVfs(
+            entry("data/minecraft/tags/block/mineable/axe.json", "{\"replace\":true,\"values\":[\"other:only\"]}")
+        );
+        VirtualPackV2 vpRep = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpRep.mountSlot(0, repVfs.vfs, repVfs.arena);
+        vpRep.mountClotImage(1, buildMcntOnlyClotImage(mcnt0), true);
+        checkStr("{\"replace\":true,\"values\":[\"other:only\"]}",
+            vpRep.getResource(true, "minecraft", "tags/block/mineable/axe.json"),
+            "replace:true overrides synthesized mineable/axe");
+
+        // 26.1.2 does not synthesize block tool tags.
+        VirtualPackV2 vp261 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vp261.mountClotImage(0, buildMcntOnlyClotImage(mcnt0), true);
+        check(!vp261.resourceExists(true, "minecraft", "tags/block/mineable/pickaxe.json"),
+            "26.1.2 does not synthesize tool tags");
+    }
+
+    private static void testMc264MarrowLootTablePromotion() {
+        String infuser = "{\"type\":\"minecraft:block\",\"pools\":[{\"bonus_rolls\":0.0,\"entries\":[{"
+            + "\"type\":\"minecraft:item\",\"functions\":["
+            + "{\"function\":\"minecraft:copy_name\",\"source\":\"block_entity\"},"
+            + "{\"function\":\"minecraft:copy_components\",\"include\":[\"demo:energy\",\"demo:items\"],\"source\":\"block_entity\"}"
+            + "],\"name\":\"demo:infuser\"}],\"rolls\":1.0}]}";
+        String controller = "{\"type\":\"minecraft:block\",\"functions\":["
+            + "{\"function\":\"demo:energy_fn\"},"
+            + "{\"function\":\"minecraft:copy_components\",\"include\":[\"minecraft:custom_name\",\"demo:cfg\"],\"source\":\"block_entity\"}"
+            + "],\"pools\":[{\"conditions\":[{\"condition\":\"minecraft:survives_explosion\"},{\"condition\":\"demo:custom_cond\"}],"
+            + "\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"demo:controller\"}],\"rolls\":1.0}]}";
+        String painted = "{\"type\":\"minecraft:block\",\"pools\":[{\"conditions\":[{\"condition\":\"minecraft:survives_explosion\"}],"
+            + "\"entries\":[{\"type\":\"minecraft:item\",\"functions\":["
+            + "{\"function\":\"demo:copy_paint\",\"primary\":true},"
+            + "{\"function\":\"minecraft:set_count\",\"count\":5,\"conditions\":[{\"condition\":\"demo:only_when\"}]}"
+            + "],\"name\":\"demo:painted\"}],\"rolls\":1.0}]}";
+        String explicitExisting = "{\"type\":\"minecraft:block\",\"pools\":[{\"entries\":["
+            + "{\"type\":\"minecraft:item\",\"name\":\"demo:infuser\"}],\"rolls\":1}]}";
+        String shadowedQuarantined = "{\"type\":\"minecraft:block\",\"pools\":[{\"entries\":["
+            + "{\"type\":\"minecraft:item\",\"name\":\"demo:painted\"}],\"rolls\":1}]}";
+        String badEntry = "{\"type\":\"minecraft:block\",\"pools\":[{\"entries\":["
+            + "{\"type\":\"demo:custom_entry\",\"name\":\"demo:infuser\"}],\"rolls\":1}]}";
+        String badSetComp = "{\"type\":\"minecraft:block\",\"pools\":[{\"entries\":["
+            + "{\"type\":\"minecraft:item\",\"functions\":[{\"function\":\"minecraft:set_components\","
+            + "\"components\":{\"demo:x\":1}}],\"name\":\"demo:infuser\"}],\"rolls\":1}]}";
+        String badUnkItem = "{\"type\":\"minecraft:block\",\"pools\":[{\"entries\":["
+            + "{\"type\":\"minecraft:item\",\"name\":\"demo:missing_item\"}],\"rolls\":1}]}";
+        String bad264Copy = "{\"type\":\"minecraft:block\",\"pools\":[{\"entries\":["
+            + "{\"type\":\"minecraft:item\",\"modifier\":{\"type\":\"minecraft:copy_components\","
+            + "\"source\":\"block_entity\",\"include\":[\"demo:secret\"]},\"name\":\"demo:infuser\"}],\"rolls\":1}]}";
+        String chest = "{\"type\":\"minecraft:chest\",\"pools\":[{\"entries\":["
+            + "{\"type\":\"minecraft:item\",\"functions\":[{\"function\":\"demo:roll\"}],\"name\":\"demo:infuser\"}],\"rolls\":1}]}";
+
+        VfsSection vfs = buildVfs(
+            entry("data/demo/marrow_loot_table/blocks/infuser.json", infuser),
+            entry("data/demo/marrow_loot_table/blocks/controller.json", controller),
+            entry("data/demo/marrow_loot_table/blocks/painted.json", painted),
+            entry("data/demo/loot_table/blocks/existing.json", explicitExisting),
+            entry("data/demo/marrow_loot_table/blocks/existing.json", shadowedQuarantined),
+            entry("data/demo/marrow_loot_table/blocks/bad_entry.json", badEntry),
+            entry("data/demo/marrow_loot_table/blocks/bad_set_comp.json", badSetComp),
+            entry("data/demo/marrow_loot_table/blocks/bad_unk_item.json", badUnkItem),
+            entry("data/demo/marrow_loot_table/blocks/bad_264_copy.json", bad264Copy),
+            entry("data/demo/marrow_loot_table/chests/common.json", chest)
+        );
+        byte[] mcnt = buildMinimalMcnt("demo:infuser", "demo:controller", "demo:painted");
+        byte[] clot = buildClotImageWithMcnt(vfs.vfs, vfs.count, vfs.arena, mcnt);
+
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountClotImage(0, clot, true);
+
+        check(vp.resourceExists(true, "demo", "loot_table/blocks/infuser.json"), "promoted infuser exists");
+        String gotInf = new String(vp.getResource(true, "demo", "loot_table/blocks/infuser.json"), StandardCharsets.UTF_8);
+        check(gotInf.contains("\"modifier\":{\"type\":\"minecraft:copy_name\",\"source\":\"block_entity\"}"),
+            "infuser keeps copy_name and drops mod-only copy_components: " + gotInf);
+        check(!gotInf.contains("copy_components") && !gotInf.contains("demo:energy"),
+            "infuser stripped mod components: " + gotInf);
+        checkStr(infuser, vp.getRaw("data/demo/marrow_loot_table/blocks/infuser.json"),
+            "raw marrow_loot_table kept intact");
+        check(vp.getRaw("data/demo/loot_table/blocks/infuser.json") == null,
+            "getRaw stays null for promoted loot_table");
+
+        String gotCtrl = new String(vp.getResource(true, "demo", "loot_table/blocks/controller.json"), StandardCharsets.UTF_8);
+        check(!gotCtrl.contains("demo:energy_fn") && !gotCtrl.contains("demo:custom_cond") && !gotCtrl.contains("demo:cfg"),
+            "controller strips non-vanilla fn, cond, and component: " + gotCtrl);
+        check(gotCtrl.contains("\"modifier\":{\"type\":\"minecraft:copy_components\",\"include\":[\"minecraft:custom_name\"],\"source\":\"block_entity\"}"),
+            "controller keeps vanilla custom_name copy_components: " + gotCtrl);
+        check(gotCtrl.contains("\"condition\":{\"type\":\"minecraft:survives_explosion\"}"),
+            "controller keeps survives_explosion: " + gotCtrl);
+
+        String gotPainted = new String(vp.getResource(true, "demo", "loot_table/blocks/painted.json"), StandardCharsets.UTF_8);
+        check(!gotPainted.contains("modifier") && !gotPainted.contains("set_count") && !gotPainted.contains("copy_paint"),
+            "painted drops custom fn and custom-condition-gated set_count: " + gotPainted);
+
+        // Explicit loot_table wins; invalid candidates and non-block tables are not promoted.
+        checkStr(explicitExisting, vp.getResource(true, "demo", "loot_table/blocks/existing.json"),
+            "explicit loot_table not overwritten by marrow_loot_table");
+        check(!vp.resourceExists(true, "demo", "loot_table/blocks/bad_entry.json"), "non-vanilla entry not promoted");
+        check(!vp.resourceExists(true, "demo", "loot_table/blocks/bad_set_comp.json"), "non-vanilla set_components not promoted");
+        check(!vp.resourceExists(true, "demo", "loot_table/blocks/bad_unk_item.json"), "unregistered item not promoted");
+        check(!vp.resourceExists(true, "demo", "loot_table/blocks/bad_264_copy.json"), "unstripped 26.4 copy_components not promoted");
+        check(!vp.resourceExists(true, "demo", "loot_table/chests/common.json"), "non-block chest table not promoted");
+
+        checkEq(
+            Arrays.asList(
+                "loot_table/blocks/controller.json",
+                "loot_table/blocks/existing.json",
+                "loot_table/blocks/infuser.json",
+                "loot_table/blocks/painted.json"
+            ),
+            vp.listPaths(true, "demo", "loot_table/"),
+            "listPaths exposes promoted block loot tables"
+        );
+        Map<String, String> listed = new LinkedHashMap<String, String>();
+        vp.listResources(true, "demo", "loot_table/blocks/", (rel, bytes) -> listed.put(rel, new String(bytes, StandardCharsets.UTF_8)));
+        checkEq(gotInf, listed.get("loot_table/blocks/infuser.json"), "listResources serves promoted infuser");
+
+        // 26.1.2 does not promote marrow_loot_table.
+        VirtualPackV2 vp261 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vp261.mountClotImage(0, clot, true);
+        check(!vp261.resourceExists(true, "demo", "loot_table/blocks/infuser.json"), "26.1.2 does not promote");
     }
 
     private static void checkEq(Object expected, Object actual, String msg) {
