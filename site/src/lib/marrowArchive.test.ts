@@ -346,6 +346,7 @@ describe("parseMarrowManifest", () => {
       '  deps: ["echo", Dep { id: "vessel", req: "^0.1.0", },],\r\n' +
       '  optional_deps: ["jei"],\r\n' +
       '  keeps_state: true,\r\n' +
+      '  has_jobs: true,\r\n' +
       '}\r\n// trailing comment\r\n';
     const res = parseMarrowManifest(src);
     expect(res.ok).toBe(true);
@@ -393,6 +394,8 @@ describe("parseMarrowManifest", () => {
       'Mod { id: "ok" version: "0.1.0" deps: ["a", "a"] }',
       'Library { id: "ok" version: "0.1.0" kind: .Mod }',
       'Mod { id: "ok" version: "0.1.0" keeps_state: yes }',
+      'Mod { id: "ok" version: "0.1.0" has_jobs: yes }',
+      'Mod { id: "ok" version: "0.1.0" has_jobs: true has_jobs: true }',
       'Mod { id: "ok" version: "0.1.0"',
     ];
     for (const src of badCases) {
