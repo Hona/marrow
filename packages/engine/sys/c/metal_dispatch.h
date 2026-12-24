@@ -22,6 +22,11 @@ extern "C" {
 #define MSYS_MTL_ERR_NO_ACTIVE_PASS  -9
 #define MSYS_MTL_ERR_SHADER_COMPILE -10
 #define MSYS_MTL_ERR_OUT_OF_MEMORY  -11
+#define MSYS_MTL_ERR_BAD_STREAM     -12
+
+// MRHI v1 binary command-stream constants (matches packages/engine/rhi/cmd_buf.blood).
+#define MSYS_MRHI_MAGIC   0x4948524Du
+#define MSYS_MRHI_VERSION 1u
 
 // Exact Minecraft 26.4.1 Renderpearl GpuBuffer usage bits (matches rhi.BUF_USAGE_*).
 #define MSYS_MTL_BUF_MAP_READ         1u
@@ -194,6 +199,11 @@ int32_t msys_mtl_wait_fence(uint64_t id, uint64_t timeout_ns, int32_t *out_signa
 int32_t msys_mtl_destroy_fence(uint64_t id);
 int32_t msys_mtl_configure_layer(void *ca_metal_layer, uint32_t width, uint32_t height, int32_t vsync);
 int32_t msys_mtl_present_layer(void *ca_metal_layer, uint64_t src_tex_id);
+
+// Validates and replays an entire MRHI v1 binary command stream in one call.
+// On success returns MSYS_MTL_OK and stores the executed command count in *out_executed (if non-NULL).
+// On failure stops at the first bad record or Metal error and stores the count completed before it.
+int32_t msys_mtl_replay_mrhi(const uint8_t *stream, uint64_t len, uint32_t *out_executed);
 
 #ifdef __cplusplus
 }

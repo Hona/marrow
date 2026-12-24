@@ -905,3 +905,183 @@ int32_t msys_mtl_present_layer(void *ca_metal_layer, uint64_t src_tex_id) {
         return MSYS_MTL_OK;
     }
 }
+static uint16_t rd_u16_le(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t rd_u64_le(const uint8_t *p) {
+    return (uint64_t)rd_u32_le(p) | ((uint64_t)rd_u32_le(p + 4) << 32);
+}
+
+static float rd_f32_le(const uint8_t *p) {
+    uint32_t bits = rd_u32_le(p);
+    float f = 0.0f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static double rd_f64_le(const uint8_t *p) {
+    uint64_t bits = rd_u64_le(p);
+    double d = 0.0;
+    memcpy(&d, &bits, sizeof(d));
+    return d;
+}
+
+int32_t msys_mtl_replay_mrhi(const uint8_t *stream, uint64_t len, uint32_t *out_executed) {
+    if (out_executed) *out_executed = 0;
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    if (!stream || len < 16u) return MSYS_MTL_ERR_BAD_STREAM;
+    if (rd_u32_le(stream) != MSYS_MRHI_MAGIC) return MSYS_MTL_ERR_BAD_STREAM;
+    if (rd_u16_le(stream + 4) != MSYS_MRHI_VERSION) return MSYS_MTL_ERR_BAD_STREAM;
+    if (rd_u16_le(stream + 6) != 0u) return MSYS_MTL_ERR_BAD_STREAM;
+    uint32_t want_count = rd_u32_le(stream + 8);
+    uint64_t total = (uint64_t)rd_u32_le(stream + 12);
+    if (total < 16u || total > len || (total & 7u) != 0u) return MSYS_MTL_ERR_BAD_STREAM;
+
+    uint64_t cur = 16u;
+    uint32_t seen = 0u;
+    MsysMtlColorAtt colors[MSYS_MTL_MAX_COLOR_ATTS];
+
+    @autoreleasepool {
+        while (cur < total) {
+            if (total - cur < 8u) { if (out_executed) *out_executed = seen; return MSYS_MTL_ERR_BAD_STREAM; }
+            const uint8_t *hdr = stream + cur;
+            uint16_t op = rd_u16_le(hdr);
+            uint16_t fl = rd_u16_le(hdr + 2);
+            uint64_t plen = (uint64_t)rd_u32_le(hdr + 4);
+            if (fl != 0u || plen > UINT64_MAX - 7u) { if (out_executed) *out_executed = seen; return MSYS_MTL_ERR_BAD_STREAM; }
+            uint64_t padded = (plen + 7u) & ~7ULL;
+            uint64_t p_off = cur + 8u;
+            if (padded > total - p_off || seen >= want_count) {
+                if (out_executed) *out_executed = seen;
+                return MSYS_MTL_ERR_BAD_STREAM;
+            }
+            const uint8_t *p = stream + p_off;
+            int32_t rc = MSYS_MTL_ERR_BAD_STREAM;
+
+            switch (op) {
+                case 1: { // CMD_WRITE_BUFFER
+                    if (plen < 24u) break;
+                    uint64_t buf = rd_u64_le(p);
+                    uint64_t off = rd_u64_le(p + 8);
+                    uint64_t slen = rd_u64_le(p + 16);
+                    uint64_t dlen = plen - 24u;
+                    if (dlen > slen) { rc = MSYS_MTL_ERR_OUT_OF_BOUNDS; break; }
+                    rc = msys_mtl_write_buffer(buf, off, p + 24, dlen);
+                    break;
+                }
+                case 2: // CMD_COPY_BUFFER
+                    if (plen != 40u) break;
+                    rc = msys_mtl_copy_buffer(rd_u64_le(p), rd_u64_le(p + 8), rd_u64_le(p + 16), rd_u64_le(p + 24), rd_u64_le(p + 32));
+                    break;
+                case 3: { // CMD_BEGIN_PASS
+                    if (plen < 40u) break;
+                    uint32_t cc = p[27];
+                    if (cc > MSYS_MTL_MAX_COLOR_ATTS || plen != 40u + (uint64_t)cc * 32u) break;
+                    MsysMtlRenderPassDesc rpd;
+                    rpd.x = rd_u32_le(p);
+                    rpd.y = rd_u32_le(p + 4);
+                    rpd.width = rd_u32_le(p + 8);
+                    rpd.height = rd_u32_le(p + 12);
+                    rpd.depth_view_id = rd_u64_le(p + 16);
+                    rpd.depth_load_op = p[24];
+                    rpd.depth_store_op = p[25];
+                    rpd.clear_stencil = p[26];
+                    rpd.clear_depth = rd_f64_le(p + 32);
+                    for (uint32_t i = 0; i < cc; i++) {
+                        const uint8_t *cp = p + 40u + (uint64_t)i * 32u;
+                        colors[i].view_id = rd_u64_le(cp);
+                        colors[i].load_op = cp[8];
+                        colors[i].store_op = cp[9];
+                        colors[i].clear_rgba[0] = rd_f32_le(cp + 16);
+                        colors[i].clear_rgba[1] = rd_f32_le(cp + 20);
+                        colors[i].clear_rgba[2] = rd_f32_le(cp + 24);
+                        colors[i].clear_rgba[3] = rd_f32_le(cp + 28);
+                    }
+                    rc = msys_mtl_begin_render_pass(&rpd, colors, cc);
+                    break;
+                }
+                case 4: // CMD_NEXT_SUBPASS
+                    if (plen != 0u) break;
+                    rc = MSYS_MTL_ERR_UNSUPPORTED;
+                    break;
+                case 5: // CMD_END_PASS
+                    if (plen != 0u) break;
+                    rc = msys_mtl_end_render_pass();
+                    break;
+                case 6: // CMD_SET_PIPELINE
+                    if (plen != 8u) break;
+                    rc = msys_mtl_set_pipeline(rd_u64_le(p));
+                    break;
+                case 7: // CMD_SET_UNIFORM_BUFFER
+                    if (plen != 32u) break;
+                    rc = msys_mtl_set_uniform_buffer(rd_u32_le(p), rd_u64_le(p + 8), rd_u64_le(p + 16), rd_u64_le(p + 24));
+                    break;
+                case 8: // CMD_SET_UNIFORM_TEXTURE
+                    if (plen != 24u) break;
+                    rc = msys_mtl_set_uniform_texture(rd_u32_le(p), rd_u64_le(p + 8), rd_u64_le(p + 16));
+                    break;
+                case 9: // CMD_PUSH_CONSTANTS
+                    if (plen > MSYS_MTL_MAX_PUSH_CONST) break;
+                    rc = msys_mtl_push_constants(p, plen);
+                    break;
+                case 10: // CMD_SET_VIEWPORT
+                    if (plen != 16u) break;
+                    rc = msys_mtl_set_viewport((int32_t)rd_u32_le(p), (int32_t)rd_u32_le(p + 4), rd_u32_le(p + 8), rd_u32_le(p + 12));
+                    break;
+                case 11: // CMD_ENABLE_SCISSOR
+                    if (plen != 16u) break;
+                    rc = msys_mtl_enable_scissor((int32_t)rd_u32_le(p), (int32_t)rd_u32_le(p + 4), rd_u32_le(p + 8), rd_u32_le(p + 12));
+                    break;
+                case 12: // CMD_DISABLE_SCISSOR
+                    if (plen != 0u) break;
+                    rc = msys_mtl_disable_scissor();
+                    break;
+                case 13: // CMD_SET_VERTEX_BUFFER
+                    if (plen != 32u) break;
+                    rc = msys_mtl_set_vertex_buffer(rd_u32_le(p), rd_u64_le(p + 8), rd_u64_le(p + 16), rd_u64_le(p + 24));
+                    break;
+                case 14: // CMD_SET_INDEX_BUFFER
+                    if (plen != 16u) break;
+                    rc = msys_mtl_set_index_buffer(rd_u64_le(p), rd_u32_le(p + 8));
+                    break;
+                case 15: // CMD_DRAW
+                    if (plen != 16u) break;
+                    rc = msys_mtl_draw(rd_u32_le(p), rd_u32_le(p + 4), rd_u32_le(p + 8), rd_u32_le(p + 12));
+                    break;
+                case 16: // CMD_DRAW_INDEXED
+                    if (plen != 24u) break;
+                    rc = msys_mtl_draw_indexed(rd_u32_le(p), rd_u32_le(p + 4), rd_u32_le(p + 8), (int32_t)rd_u32_le(p + 12), rd_u32_le(p + 16));
+                    break;
+                case 17: // CMD_DRAW_INDIRECT
+                    if (plen != 32u) break;
+                    rc = msys_mtl_draw_indirect(rd_u64_le(p), rd_u64_le(p + 8), rd_u64_le(p + 16), rd_u32_le(p + 24));
+                    break;
+                case 18: // CMD_DRAW_INDEXED_INDIRECT
+                    if (plen != 32u) break;
+                    rc = msys_mtl_draw_indexed_indirect(rd_u64_le(p), rd_u64_le(p + 8), rd_u64_le(p + 16), rd_u32_le(p + 24));
+                    break;
+                case 19: // CMD_SUBMIT
+                    if (plen != 0u) break;
+                    rc = msys_mtl_submit();
+                    break;
+                default:
+                    rc = MSYS_MTL_ERR_BAD_STREAM;
+                    break;
+            }
+            if (rc != MSYS_MTL_OK) {
+                if (out_executed) *out_executed = seen;
+                return rc;
+            }
+            seen++;
+            cur = p_off + padded;
+        }
+    }
+
+    if (out_executed) *out_executed = seen;
+    return seen == want_count ? MSYS_MTL_OK : MSYS_MTL_ERR_BAD_STREAM;
+}

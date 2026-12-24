@@ -112,6 +112,62 @@ int main(void) {
     assert(left[0] == 0 && left[1] == 255 && left[2] == 0 && left[3] == 255);
     assert(right[0] == 0 && right[1] == 0 && right[2] == 255 && right[3] == 255);
 
+    // 2b. Replay a batched MRHI v1 stream in ONE call (clear blue, scissor right half, draw red indirect).
+    {
+        uint8_t s[512];
+        memset(s, 0, sizeof(s));
+        uint64_t c = 16;
+        uint32_t n = 0;
+        #define WR_U16(o, v) do { uint16_t _v = (uint16_t)(v); memcpy(s + (o), &_v, 2); } while (0)
+        #define WR_U32(o, v) do { uint32_t _v = (uint32_t)(v); memcpy(s + (o), &_v, 4); } while (0)
+        #define WR_U64(o, v) do { uint64_t _v = (uint64_t)(v); memcpy(s + (o), &_v, 8); } while (0)
+        #define WR_F32(o, v) do { float _v = (float)(v); memcpy(s + (o), &_v, 4); } while (0)
+        #define BEG_REC(op, pl) WR_U16(c, op); WR_U16(c + 2, 0); WR_U32(c + 4, pl); uint64_t _p = c + 8; c += 8 + (((uint64_t)(pl) + 7u) & ~7ULL); n++
+
+        { BEG_REC(3, 72); // CMD_BEGIN_PASS (1 color att, clear blue)
+          WR_U32(_p + 8, 16); WR_U32(_p + 12, 16);
+          s[_p + 24] = 2; s[_p + 25] = 1; s[_p + 27] = 1;
+          WR_U64(_p + 40, view); s[_p + 48] = 1; s[_p + 49] = 0;
+          WR_F32(_p + 56, 0.0f); WR_F32(_p + 60, 0.0f); WR_F32(_p + 64, 1.0f); WR_F32(_p + 68, 1.0f); }
+        { BEG_REC(6, 8); WR_U64(_p, pipe); } // CMD_SET_PIPELINE
+        { BEG_REC(13, 32); WR_U32(_p, 0); WR_U64(_p + 8, vbo); WR_U64(_p + 16, 0); WR_U64(_p + 24, sizeof(verts)); }
+        { BEG_REC(14, 16); WR_U64(_p, ibo); WR_U32(_p + 8, 1); }
+        { BEG_REC(9, 16); WR_F32(_p, 1.0f); WR_F32(_p + 4, 0.0f); WR_F32(_p + 8, 0.0f); WR_F32(_p + 12, 1.0f); }
+        { BEG_REC(11, 16); WR_U32(_p, 8); WR_U32(_p + 4, 0); WR_U32(_p + 8, 8); WR_U32(_p + 12, 16); }
+        { BEG_REC(18, 32); WR_U64(_p, ind); WR_U64(_p + 8, 0); WR_U64(_p + 16, 40); WR_U32(_p + 24, 1); }
+        { BEG_REC(5, 0); (void)_p; } // CMD_END_PASS
+
+        WR_U32(0, MSYS_MRHI_MAGIC); WR_U16(4, MSYS_MRHI_VERSION); WR_U16(6, 0);
+        WR_U32(8, n); WR_U32(12, (uint32_t)c);
+
+        // Malformed magic rejected cleanly.
+        s[0] = 0;
+        uint32_t exec_n = 99;
+        assert(msys_mtl_replay_mrhi(s, c, &exec_n) == MSYS_MTL_ERR_BAD_STREAM && exec_n == 0);
+        s[0] = 'M';
+
+        assert(msys_mtl_replay_mrhi(s, c, &exec_n) == MSYS_MTL_OK && exec_n == 8);
+        uint64_t f2 = 0;
+        assert(msys_mtl_create_fence(&f2) == MSYS_MTL_OK);
+        assert(msys_mtl_submit() == MSYS_MTL_OK);
+        sig = 0;
+        assert(msys_mtl_wait_fence(f2, 5000000000ULL, &sig) == MSYS_MTL_OK && sig == 1);
+        assert(msys_mtl_destroy_fence(f2) == MSYS_MTL_OK);
+
+        memset(px, 0, sizeof(px));
+        assert(msys_mtl_read_texture(tex, 0, 0, 0, 0, 16, 16, px, sizeof(px)) == MSYS_MTL_OK);
+        printf("[metal_test] MRHI replay (%u cmds, %llu B): left=(%u,%u,%u,%u) right=(%u,%u,%u,%u)\n",
+               exec_n, (unsigned long long)c,
+               left[0], left[1], left[2], left[3], right[0], right[1], right[2], right[3]);
+        assert(left[0] == 0 && left[1] == 0 && left[2] == 255 && left[3] == 255);
+        assert(right[0] == 255 && right[1] == 0 && right[2] == 0 && right[3] == 255);
+        #undef WR_U16
+        #undef WR_U32
+        #undef WR_U64
+        #undef WR_F32
+        #undef BEG_REC
+    }
+
     // 3. Clean teardown & zero-leak check.
     assert(msys_mtl_destroy_fence(f1) == MSYS_MTL_OK);
     assert(msys_mtl_destroy_fence(f0) == MSYS_MTL_OK);
