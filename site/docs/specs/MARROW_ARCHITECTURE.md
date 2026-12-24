@@ -123,7 +123,7 @@ Every mod crosses two capability firewalls:
 | `5` | `Ui` | 54 | `.Hud` | Client |
 | `6` | `Gpu` | 25 | `.Render` | Client |
 | `7` | `WorldRead` | 37 | `.WorldRead` | Common |
-| `8` | `WorldWrite` | 31 | `.WorldWrite` | Server |
+| `8` | `WorldWrite` | 32 | `.WorldWrite` | Server |
 | `9` | `Save` | 5 | `.Save` (or `.WorldWrite`) | Common |
 | `10` | `Data` | 6 | `.WorldRead`, `.Assets`, `.Gen`, or `.Machine` | Common |
 | `11` | `InputWrite` | 5 | `.InputWrite` | Client |

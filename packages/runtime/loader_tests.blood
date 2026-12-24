@@ -11829,7 +11829,10 @@ test "entity_riding_vtable_opcodes_mem1_cmd_sync_and_entity_interact_ctx" {
         assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_SET_POSE, in_addr, 40u32, out_addr, 16u32, 0u64, bh) == 1i32
         assert (raw_read_u32(out_addr) & 0xFFu32) == 1u32
 
-        // OP_WW_ENTITY_SET_VELOCITY (non-finite fails loudly with SVC_ERR_BAD_ARG; finite succeeds)
+        // OP_WW_ENTITY_SET_VELOCITY (non-finite fails loudly with SVC_ERR_BAD_ARG; finite succeeds on server hook)
+        let b_srv_vel: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_srv_vel.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move b_srv_vel)
         raw_write_u64(in_addr, v_id)
         raw_write_u32(in_addr + 8u64, 0x7FC0_0000u32)
         raw_write_u32(in_addr + 12u64, 0.0f32.to_bits())
@@ -11892,14 +11895,22 @@ test "entity_set_velocity_live_rejects_players_and_requires_cmd_ring" {
         defer RtC.mrt_free(out_addr)
 
         let player_id: u64 = (1u64 << 32u64) | 7u64
+        let local_only_player_id: u64 = (1u64 << 32u64) | 8u64
         let mob_id: u64 = (1u64 << 32u64) | 55u64
+        let unknown_id: u64 = (1u64 << 32u64) | 999u64
+        let transient_id: u64 = (RT_TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | 3u64
+        let transient_zero: u64 = RT_TRANSIENT_ENTITY_GEN.to_u64() << 32u64
         let b: HostBridge = HostBridge.new()
         b.world_borrowed = true
         b.is_headless_sim = false
+        b.is_server_hook = true
+        b.local_player_entity_id = local_only_player_id
         b.ring_routes.is_dual = true
         b.ring_routes.server_cmd = sc
         let pl: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(player_id, 1u64, 2u64, "Alex")
         assert world_mirror.upsert_player(mut b.world_mirror.players, pl)
+        let lp_ent: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(local_only_player_id, 0x1111u64, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.3f64, 1.8f64, 20.0f32)
+        assert world_mirror.upsert_entity(mut b.world_mirror.entities, lp_ent)
         let mob: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(mob_id, 0x9999u64, 0i32, 5.0f64, 64.0f64, 5.0f64, 0.5f64, 1.0f64, 20.0f32)
         assert world_mirror.upsert_entity(mut b.world_mirror.entities, mob)
         let bh: u64 = rt_slot_new<HostBridge>(move b)
@@ -11910,16 +11921,37 @@ test "entity_set_velocity_live_rejects_players_and_requires_cmd_ring" {
         let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
         let cbuf: [u8; 64] = [0u8; 64]
 
-        // A mirrored player id is rejected in live mode and emits no command.
-        raw_write_u64(in_addr, player_id)
-        raw_write_u32(in_addr + 8u64, 1.0f32.to_bits())
-        raw_write_u32(in_addr + 12u64, 2.0f32.to_bits())
-        raw_write_u32(in_addr + 16u64, 3.0f32.to_bits())
-        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_SET_VELOCITY, in_addr, 20u32, out_addr, 16u32, 0u64, bh) == 1i32
-        assert (raw_read_u32(out_addr) & 0xFFu32) == 0u32
+        // Wire framing, capability, and non-finite component checks (vx/vy/vz).
+        raw_write_u64(in_addr, mob_id)
+        raw_write_u32(in_addr + 8u64, 0.25f32.to_bits())
+        raw_write_u32(in_addr + 12u64, (-0.5f32).to_bits())
+        raw_write_u32(in_addr + 16u64, 1.5f32.to_bits())
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_SET_VELOCITY, in_addr, 19u32, out_addr, 16u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_SET_VELOCITY, in_addr, 21u32, out_addr, 16u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_SET_VELOCITY, in_addr, 20u32, out_addr, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_SET_VELOCITY, in_addr, 20u32, out_addr, 16u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        raw_write_u32(in_addr + 12u64, 0x7F80_0000u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_SET_VELOCITY, in_addr, 20u32, out_addr, 16u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        raw_write_u32(in_addr + 12u64, 0.0f32.to_bits())
+        raw_write_u32(in_addr + 16u64, 0xFF80_0000u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_SET_VELOCITY, in_addr, 20u32, out_addr, 16u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
         assert dual_ring_cmd_pop(sc, mut cbuf) is .None
 
-        // A mirrored non-player succeeds and emits one 28-byte velocity frame.
+        // Null, unknown, zero-index transient, mirrored player, and local player IDs are rejected.
+        let rejected: [u64; 5] = [0u64, unknown_id, transient_zero, player_id, local_only_player_id]
+        let ri: u64 = 0u64
+        while ri < rejected.len() {
+            raw_write_u64(in_addr, rejected[ri])
+            raw_write_u32(in_addr + 8u64, 1.0f32.to_bits())
+            raw_write_u32(in_addr + 12u64, 2.0f32.to_bits())
+            raw_write_u32(in_addr + 16u64, 3.0f32.to_bits())
+            assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_SET_VELOCITY, in_addr, 20u32, out_addr, 16u32, 0u64, bh) == 1i32
+            assert (raw_read_u32(out_addr) & 0xFFu32) == 0u32
+            assert dual_ring_cmd_pop(sc, mut cbuf) is .None
+            ri += 1u64
+        }
+
+        // A mirrored non-player succeeds, emits one 28-byte velocity frame, and updates the mirror.
         raw_write_u64(in_addr, mob_id)
         raw_write_u32(in_addr + 8u64, 0.25f32.to_bits())
         raw_write_u32(in_addr + 12u64, (-0.5f32).to_bits())
@@ -11931,15 +11963,48 @@ test "entity_set_velocity_live_rejects_players_and_requires_cmd_ring" {
         assert wire.get_u16_le(cbuf, 4u64) == 0x0800u16 && wire.get_u64_le(cbuf, 8u64) == mob_id
         assert wire.get_f32_le(cbuf, 16u64) == 0.25f32 && wire.get_f32_le(cbuf, 20u64) == -0.5f32 && wire.get_f32_le(cbuf, 24u64) == 1.5f32
         assert dual_ring_cmd_pop(sc, mut cbuf) is .None
+        provide { RuntimeWorldRead(bh) } {
+            let .Some(info) = marrow.WorldRead.entity_get(ai.EntityId { bits: mob_id }) else { assert false; return }
+            assert info.vel.x == 0.25f64 && info.vel.y == -0.5f64 && info.vel.z == 1.5f64
+        }
 
-        // Without a command ring the live path returns false and sends nothing.
+        // A transient spawn_entity handle (same tick, before MEM1 sync) is accepted and forwarded.
+        raw_write_u64(in_addr, transient_id)
+        raw_write_u32(in_addr + 8u64, 0.0f32.to_bits())
+        raw_write_u32(in_addr + 12u64, 0.75f32.to_bits())
+        raw_write_u32(in_addr + 16u64, 0.0f32.to_bits())
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_SET_VELOCITY, in_addr, 20u32, out_addr, 16u32, 0u64, bh) == 1i32
+        assert (raw_read_u32(out_addr) & 0xFFu32) == 1u32
+        let .Some((top, _tf, tn)) = dual_ring_cmd_pop(sc, mut cbuf) else { assert false; return }
+        assert top == wire.CMD_ENTITY_SYNC && tn == 28u32
+        assert wire.get_u16_le(cbuf, 4u64) == 0x0800u16 && wire.get_u64_le(cbuf, 8u64) == transient_id
+        assert wire.get_f32_le(cbuf, 20u64) == 0.75f32
+
+        // Outside a server hook in live mode, both vtable (SVC_ERR_DENIED) and direct layer refuse.
+        let b_cli: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_cli.is_server_hook = false
+        rt_slot_put<HostBridge>(bh, move b_cli)
+        raw_write_u64(in_addr, mob_id)
+        raw_write_u32(in_addr + 8u64, 4.0f32.to_bits())
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_SET_VELOCITY, in_addr, 20u32, out_addr, 16u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        provide { RuntimeWorldWrite(bh) } {
+            assert !marrow.WorldWrite.entity_set_velocity(ai.EntityId { bits: mob_id }, 4.0f32, 0.0f32, 0.0f32)
+        }
+        assert dual_ring_cmd_pop(sc, mut cbuf) is .None
+
+        // Without a command ring the live path returns false, sends nothing, and keeps prior mirror vel.
         let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        b2.is_server_hook = true
         b2.ring_routes.is_dual = false
         b2.ring_routes.server_cmd = 0u64
         rt_slot_put<HostBridge>(bh, move b2)
         assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_SET_VELOCITY, in_addr, 20u32, out_addr, 16u32, 0u64, bh) == 1i32
         assert (raw_read_u32(out_addr) & 0xFFu32) == 0u32
         assert dual_ring_cmd_pop(sc, mut cbuf) is .None
+        provide { RuntimeWorldRead(bh) } {
+            let .Some(info2) = marrow.WorldRead.entity_get(ai.EntityId { bits: mob_id }) else { assert false; return }
+            assert info2.vel.x == 0.25f64 && info2.vel.y == -0.5f64 && info2.vel.z == 1.5f64
+        }
     }
 }
 

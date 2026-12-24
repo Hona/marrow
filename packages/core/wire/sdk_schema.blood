@@ -478,7 +478,7 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     if cur != 0u64 {
         out.push(cur)
     }
-    // 221-opcode ABI v4 snapshot.
+    // 220-opcode ABI v4 snapshot (16 services, #314/#318 WorldRead.world_info, sign_text, and Ui.server_address).
     let p220_counts: [u32; 16] = [17u32, 12u32, 3u32, 4u32, 4u32, 54u32, 25u32, 37u32, 31u32, 5u32, 6u32, 5u32, 4u32, 6u32, 5u32, 2u32]
     if sdk_schema_hash_prefix(schema, p220_counts) is .Some(h220) {
         if !out.contains(h220) {
@@ -856,10 +856,6 @@ test "sdk_schema_hash_prefix accepts additive prefixes and rejects newer or muta
     assert sdk_schema_hash_prefix(schema, p207) == .Some(0xFC08_40D1_4B39_C34Du64)
     assert sdk_schema_is_compat_prefix_63(schema, p207, 0xFC08_40D1_4B39_C34Du64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_abi_v4_prefix(schema, p207, 0xFC08_40D1_4B39_C34Du64)
-    let p220: [u32; 16] = [17u32, 12u32, 3u32, 4u32, 4u32, 54u32, 25u32, 37u32, 31u32, 5u32, 6u32, 5u32, 4u32, 6u32, 5u32, 2u32]
-    assert sdk_schema_hash_prefix(schema, p220) == .Some(0x3306_5381_A592_80E0u64)
-    assert sdk_schema_is_compat_prefix_63(schema, p220, 0x3306_5381_A592_80E0u64 & 0x7FFF_FFFF_FFFF_FFFFu64)
-    assert sdk_schema_is_compat_abi_v4_prefix(schema, p220, 0x3306_5381_A592_80E0u64)
     let p209: [u32; 16] = [17u32, 12u32, 3u32, 4u32, 4u32, 50u32, 25u32, 34u32, 30u32, 5u32, 5u32, 3u32, 4u32, 6u32, 5u32, 2u32]
     assert sdk_schema_hash_prefix(schema, p209) == .Some(0x664D_7325_EBF4_54C9u64)
     assert sdk_schema_is_compat_prefix_63(schema, p209, 0x664D_7325_EBF4_54C9u64 & 0x7FFF_FFFF_FFFF_FFFFu64)
@@ -880,6 +876,10 @@ test "sdk_schema_hash_prefix accepts additive prefixes and rejects newer or muta
     assert sdk_schema_hash_prefix(schema, p217) == .Some(0xA6D5_9BC4_56BD_CE2Cu64)
     assert sdk_schema_is_compat_prefix_63(schema, p217, 0xA6D5_9BC4_56BD_CE2Cu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_abi_v4_prefix(schema, p217, 0xA6D5_9BC4_56BD_CE2Cu64)
+    let p220: [u32; 16] = [17u32, 12u32, 3u32, 4u32, 4u32, 54u32, 25u32, 37u32, 31u32, 5u32, 6u32, 5u32, 4u32, 6u32, 5u32, 2u32]
+    assert sdk_schema_hash_prefix(schema, p220) == .Some(0x3306_5381_A592_80E0u64)
+    assert sdk_schema_is_compat_prefix_63(schema, p220, 0x3306_5381_A592_80E0u64 & 0x7FFF_FFFF_FFFF_FFFFu64)
+    assert sdk_schema_is_compat_abi_v4_prefix(schema, p220, 0x3306_5381_A592_80E0u64)
     assert sdk_schema_is_compat_prefix_63(schema, p153, 0x8609_CD48_96C8_48AFu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p169, 0xADA5_1886_094E_9D5Du64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p174, 0xB0DC_C11B_2FC9_317Au64 & 0x7FFF_FFFF_FFFF_FFFFu64)

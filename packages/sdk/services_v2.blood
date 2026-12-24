@@ -2065,10 +2065,11 @@ pub shareable service WorldWrite {
     /// a client asks for before you pass it on: mana, cooldown, which spell.
     fn act(player_id: u32, a: Act) -> ActReply
     /// Sets `entity`'s server velocity `(vx, vy, vz)` in blocks per tick. Rejects null IDs,
-    /// players, and non-finite values (`SVC_ERR_BAD_ARG` across the vtable). The velocity is
-    /// applied by vanilla movement physics: horizontal motion slows by ground friction or air
-    /// drag, gravity pulls it down unless the entity ignores gravity, and upward velocity
-    /// rises then falls. Call every tick to maintain a speed.
+    /// unknown entities, players (use `player_set_velocity`), and non-finite values
+    /// (`SVC_ERR_BAD_ARG` across the vtable). On a live host, calls outside a server hook are
+    /// denied (`SVC_ERR_DENIED` across the vtable) and calls return `false` when no command ring
+    /// can queue the update. Vanilla movement physics applies friction, air drag, collisions, and
+    /// gravity (unless the entity ignores gravity); call every tick to maintain a speed.
     fn entity_set_velocity(entity: ai.EntityId, vx: f32, vy: f32, vz: f32) -> bool
 }
 

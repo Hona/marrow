@@ -1076,6 +1076,30 @@ public final class HostCoreRuntimeTest {
             check(rt.rings().clientCmd.tryPush(skRec, 0, skRec.length), "push CMD_SYNTH_KEY to clientCmd");
             rt.drainClientCommands();
             checkEq(1, cliSynthKeySeen[0], "CMD_SYNTH_KEY forwarded to client listener");
+
+            // Server-only CMD_ENTITY_SYNC is rejected on clientCmd with CMD_WRONG_DOMAIN.
+            final int[] cliEntitySyncSeen = { 0 };
+            rt.setClientCommandListener((op, fl, p, off, len) -> {
+                if (op == HostAbi.CMD_ENTITY_SYNC) {
+                    cliEntitySyncSeen[0]++;
+                    return true;
+                }
+                return false;
+            });
+            byte[] esPayload = new byte[28];
+            esPayload[4] = 0x00;
+            esPayload[5] = 0x08; // SYNC_ENTITY_VELOCITY
+            byte[] esRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_ENTITY_SYNC, 0, esPayload, 0, esPayload.length);
+            check(rt.rings().clientCmd.tryPush(esRec, 0, esRec.length), "push CMD_ENTITY_SYNC to clientCmd");
+            rt.drainClientCommands();
+            checkEq(0, cliEntitySyncSeen[0], "CMD_ENTITY_SYNC never forwarded to client listener");
+            boolean sawEsWrongDomain = false;
+            for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                if ("CMD_WRONG_DOMAIN".equals(e.code()) && e.message().contains("opcode=" + HostAbi.CMD_ENTITY_SYNC)) {
+                    sawEsWrongDomain = true;
+                }
+            }
+            check(sawEsWrongDomain, "CMD_ENTITY_SYNC on clientCmd logs CMD_WRONG_DOMAIN");
         } finally {
             rt.shutdown();
         }

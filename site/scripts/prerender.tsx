@@ -347,7 +347,7 @@ function buildLlmsTxt(): string {
 6. \`marrow.Ui\`: immediate-mode kit primitives, clipping, layers, tooltips, local screen close, clipboard, chat, connected server address, and composition for Minecraft-native, integer-snapped UIs emitting a semantic UI tree.
 7. \`marrow.Gpu\`: meshes, skeletal bones, particles, VFX, camera overrides, FOV, textures, lines, and volumetric beams.
 8. \`marrow.WorldRead\`: read-only dimension-aware blocks, world info (time, weather, difficulty, height), sign text, chunk load state, raycasts, lighting, biomes, redstone, entities, players, and inventory slot reads.
-9. \`marrow.WorldWrite\`: mutating blocks, fills, entities, damage, audio, player inventory, storage transfers, dirty chunk sections, and screens.
+9. \`marrow.WorldWrite\`: mutating blocks, fills, entities, entity velocity, damage, audio, player inventory, storage transfers, dirty chunk sections, and screens.
 10. \`marrow.Save\`: per-world opaque blob persistence, dirty flags, and string config key/value storage.
 11. \`marrow.Data\`: tag checks, recipe counts, definition IDs, canonical hashes, packed \`.clot\` sections, and registry ID listings.
 12. \`marrow.InputWrite\` (client-only): logical player action holds/clicks, local view turning, and death/sleeping screen button presses.

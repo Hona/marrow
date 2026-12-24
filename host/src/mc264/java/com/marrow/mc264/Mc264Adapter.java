@@ -2603,14 +2603,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     float vx = Float.intBitsToFloat(le32(payload, offset + 16));
                     float vy = Float.intBitsToFloat(le32(payload, offset + 20));
                     float vz = Float.intBitsToFloat(le32(payload, offset + 24));
-                    if (!Float.isFinite(vx) || !Float.isFinite(vy) || !Float.isFinite(vz)) {
+                    if (entityBits == 0L || !Float.isFinite(vx) || !Float.isFinite(vy) || !Float.isFinite(vz)) {
                         yield false;
                     }
                     Entity target = resolveTargetEntity(srv, entityBits, (int) entityBits);
-                    if (target == null || target instanceof ServerPlayer) {
+                    if (target == null || target.isRemoved() || target instanceof ServerPlayer) {
                         yield false;
                     }
-                    target.setDeltaMovement(new Vec3(vx, vy, vz));
+                    target.setDeltaMovement(vx, vy, vz);
+                    target.needsSync = true;
+                    target.syncVelocity = true;
                     yield true;
                 }
                 if ((mask & SYNC_PLAYER_LOCOMOTION) == 0 || length < 34) {

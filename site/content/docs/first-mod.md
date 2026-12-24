@@ -102,7 +102,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 12 SDK v3 serv
 | `marrow.Ui` | `.Hud` | 2D HUD surfaces, glyph runs, 9-slice sprites, slots, inputs, tooltips, semantic UI tree, open screen, clipboard, `send_chat`, `server_address` |
 | `marrow.Gpu` | `.Render` | FOV, camera pose and override, meshes, instanced draws, lines, beams, particles, textures |
 | `marrow.WorldRead` | `.WorldRead` | Read blocks, world info, sign text, raycasts, light, biomes, redstone, entities, players, storage ports |
-| `marrow.WorldWrite` | `.WorldWrite` | Mutate blocks, spawn entities, damage, sound, drops, inventories, storage ports |
+| `marrow.WorldWrite` | `.WorldWrite` | Mutate blocks, spawn entities, entity velocity, damage, sound, drops, inventories, storage ports |
 | `marrow.Save` | `.Save` (or `.WorldWrite`) | Per-world binary blobs (`save_blob`, `load_blob`), dirty mark, config writes |
 | `marrow.Data` | Any of `.WorldRead`, `.Assets`, `.Gen`, `.Machine` | Tags, recipe counts, definition IDs, canonical hashes, packed `.clot` sections, registry ID listings |
 | `marrow.InputWrite` | `.InputWrite` | Client-only logical action holds/clicks (`action_set_held`, `action_click`), local view turning (`turn_view`), and death/sleeping screen buttons (`respawn`, `leave_bed`) |

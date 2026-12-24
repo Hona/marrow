@@ -6885,9 +6885,14 @@ priv fn svc_dispatch_world_write(
         if !std.f32.is_finite(vx) || !std.f32.is_finite(vy) || !std.f32.is_finite(vz) {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let ok: bool = provide { RuntimeWorldWrite(bh) } {
-            marrow.WorldWrite.entity_set_velocity(entity, vx, vy, vz)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
         }
+        let ok: bool = rtw_entity_set_velocity(mut b_sl[0u64], entity, vx, vy, vz)
+        rt_box_put<HostBridge>(bh, move b_bx)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP

@@ -2067,11 +2067,15 @@ public final class Mc264HooksTest {
             "Mc264Adapter preserves saveable passengers via Entity.saveAsPassenger");
         boolean sawMountFailDiag = false;
         boolean onPlayerLeaveStopsRiding = false;
+        boolean onServerCmdSetsNeedsSync = false;
+        boolean onServerCmdSetsSyncVelocity = false;
         for (java.lang.classfile.MethodModel mm : am.methods()) {
             if (mm.code().isEmpty()) {
                 continue;
             }
-            boolean isLeave = "onPlayerLeave".equals(mm.methodName().stringValue());
+            String mn = mm.methodName().stringValue();
+            boolean isLeave = "onPlayerLeave".equals(mn);
+            boolean isSrvCmd = "onServerCommand".equals(mn);
             for (java.lang.classfile.CodeElement ce : mm.code().get()) {
                 if (ce instanceof java.lang.classfile.instruction.ConstantInstruction ci
                     && "ENTITY_MOUNT_FAIL".equals(ci.constantValue())) {
@@ -2081,10 +2085,21 @@ public final class Mc264HooksTest {
                     && "stopRiding".equals(ii.name().stringValue())) {
                     onPlayerLeaveStopsRiding = true;
                 }
+                if (isSrvCmd && ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                    && fi.opcode() == java.lang.classfile.Opcode.PUTFIELD
+                    && "net/minecraft/world/entity/Entity".equals(fi.owner().asInternalName())) {
+                    if ("needsSync".equals(fi.name().stringValue())) {
+                        onServerCmdSetsNeedsSync = true;
+                    } else if ("syncVelocity".equals(fi.name().stringValue())) {
+                        onServerCmdSetsSyncVelocity = true;
+                    }
+                }
             }
         }
         check(sawMountFailDiag, "Mc264Adapter emits ENTITY_MOUNT_FAIL diagnostic");
         check(onPlayerLeaveStopsRiding, "Mc264Adapter.onPlayerLeave dismounts non-saveable MarrowEntity riders");
+        check(onServerCmdSetsNeedsSync && onServerCmdSetsSyncVelocity,
+            "Mc264Adapter.onServerCommand marks Entity.needsSync and Entity.syncVelocity for SYNC_ENTITY_VELOCITY");
 
         Path entityClass = adapterClass.resolveSibling("MarrowEntity.class");
         if (Files.isRegularFile(entityClass)) {

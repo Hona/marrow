@@ -2458,15 +2458,23 @@ test "entity riding, seats, rider_input codec, entity_set_pose, and event_target
         assert !WorldWrite.entity_set_pose(veh, 1.0f64, 64.0f64, 2.0f64, inf32, 0.0f32)
         assert WorldWrite.entity_set_pose(veh, 12.5f64, 65.0f64, -3.25f64, 90.0f32, -5.0f32)
 
-        // Velocity rejects non-finite values and players, and stores finite values for entities.
+        // Velocity rejects null/unknown IDs, non-finite values, and players, and stores finite values for entities.
         let nan32: f32 = std.f32.from_bits(0x7FC0_0000u32)
+        let ninf32: f32 = std.f32.from_bits(0xFF80_0000u32)
+        let missing_eid: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 9999u64 }
         assert !WorldWrite.entity_set_velocity(veh, nan32, 0.0f32, 0.0f32)
+        assert !WorldWrite.entity_set_velocity(veh, 0.0f32, nan32, 0.0f32)
+        assert !WorldWrite.entity_set_velocity(veh, 0.0f32, 0.0f32, ninf32)
         assert !WorldWrite.entity_set_velocity(ai.ENTITY_NULL, 1.0f32, 2.0f32, 3.0f32)
+        assert !WorldWrite.entity_set_velocity(missing_eid, 1.0f32, 2.0f32, 3.0f32)
+        assert sim_entity_velocity(s, missing_eid) is .None
         assert !WorldWrite.entity_set_velocity(veh, inf32, 0.0f32, 0.0f32)
         assert !WorldWrite.entity_set_velocity(player_eid, 1.0f32, 2.0f32, 3.0f32)
         assert sim_entity_velocity(s, player_eid) == .Some((0.0f32, 0.0f32, 0.0f32))
-        assert WorldWrite.entity_set_velocity(veh, 0.2f32, -0.1f32, 0.35f32)
-        assert sim_entity_velocity(s, veh) == .Some((0.2f32, -0.1f32, 0.35f32))
+        assert WorldWrite.entity_set_velocity(veh, 0.25f32, -0.5f32, 0.75f32)
+        assert sim_entity_velocity(s, veh) == .Some((0.25f32, -0.5f32, 0.75f32))
+        let .Some(veh_info) = WorldRead.entity_get(veh) else { assert false; return }
+        assert veh_info.vel.x == 0.25f64 && veh_info.vel.y == -0.5f64 && veh_info.vel.z == 0.75f64
 
         assert WorldWrite.entity_dismount(r2)
         assert !WorldWrite.entity_dismount(r2)

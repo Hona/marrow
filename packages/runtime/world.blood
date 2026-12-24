@@ -5024,18 +5024,33 @@ priv fn rtw_entity_set_velocity(
     wire.put_f32_le(mut payload, 20u64, vy)
     wire.put_f32_le(mut payload, 24u64, vz)
     if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook {
+            return false
+        }
         let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
         let is_transient: bool = (entity.bits >> 32u64).to_u32() == RT_TRANSIENT_ENTITY_GEN
             && (entity.bits & 0xFFFF_FFFFu64) != 0u64
-        if world_mirror.player_exists(b.world_mirror.players, entity.bits) {
+        if world_mirror.player_exists(b.world_mirror.players, entity.bits)
+            || (b.local_player_entity_id != 0u64 && entity.bits == b.local_player_entity_id)
+        {
             return false
         }
-        let known: bool = is_transient
-            || world_mirror.get_entity(b.world_mirror.entities, entity.bits).is_some()
+        let mirrored: Option<world_mirror.MirroredEntity> = world_mirror.get_entity(b.world_mirror.entities, entity.bits)
+        let known: bool = is_transient || mirrored.is_some()
         if !known || !rt_bridge_has_cmd_ring(b) {
             return false
         }
-        return rt_bridge_cmd_push(b, wire.CMD_ENTITY_SYNC, 0u16, payload)
+        if !rt_bridge_cmd_push(b, wire.CMD_ENTITY_SYNC, 0u16, payload) {
+            return false
+        }
+        if mirrored is .Some(cur) {
+            let next: world_mirror.MirroredEntity = cur
+            next.vx = vx.to_f64()
+            next.vy = vy.to_f64()
+            next.vz = vz.to_f64()
+            let _u: bool = world_mirror.upsert_entity(mut b.world_mirror.entities, next)
+        }
+        return true
     }
     let ok: bool = marrow.sim_entity_set_velocity_locked(mut b.sim, entity, vx, vy, vz)
     if ok && rt_bridge_has_cmd_ring(b) {
