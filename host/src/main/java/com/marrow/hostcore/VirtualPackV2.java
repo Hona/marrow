@@ -1126,6 +1126,324 @@ public final class VirtualPackV2 {
         return false;
     }
 
+    private static final int MAX_DEV_ASSET_JSON_DEPTH = 128;
+    private static final int MAX_DEV_ASSET_MODEL_REFS = 64;
+    private static final byte[] PNG_SIGNATURE = new byte[] {
+        (byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
+    };
+
+    /** Result of pre-apply validation and model-reference extraction for one dev asset payload. */
+    static final class DevAssetInspection {
+        static final DevAssetInspection OK = new DevAssetInspection(null, Collections.<String>emptyList());
+        final String error;
+        final List<String> referencedModels;
+
+        DevAssetInspection(String error, List<String> referencedModels) {
+            this.error = error;
+            this.referencedModels = referencedModels;
+        }
+    }
+
+    /**
+     * Validates a staged live dev asset payload before replacing any existing override.
+     *
+     * <p>For {@code .json} and {@code .mcmeta} files, requires valid UTF-8 and strict RFC 8259 JSON
+     * with no trailing content (and a root JSON object for {@code .mcmeta} and structured Minecraft
+     * asset directories such as {@code models/}, {@code blockstates/}, {@code items/},
+     * {@code lang/}, and {@code sounds.json}; {@code lang/*.json} values must also be JSON
+     * primitives so vanilla's language loader does not abort the reload). For {@code .png} files,
+     * requires the 8-byte PNG signature, a valid 13-byte {@code IHDR} chunk with positive
+     * dimensions, intact chunk framing, at least one {@code IDAT} chunk, and a zero-length
+     * {@code IEND} chunk.
+     *
+     * @return {@code null} when valid, or a concise single-line error message when invalid
+     */
+    public static String validateDevAssetBytes(String key, byte[] data) {
+        return inspectDevAsset(key, data).error;
+    }
+
+    static DevAssetInspection inspectDevAsset(String key, byte[] data) {
+        if (!isSafeDevAssetPath(key)) {
+            return new DevAssetInspection("invalid dev asset path", Collections.<String>emptyList());
+        }
+        if (data == null) {
+            return new DevAssetInspection("null dev asset payload in " + key, Collections.<String>emptyList());
+        }
+        int nsSlash = key.indexOf('/', 7);
+        String rel = key.substring(nsSlash + 1);
+        String lower = key.toLowerCase(Locale.ROOT);
+        String relLower = rel.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".json") || lower.endsWith(".mcmeta")) {
+            return inspectDevJsonAsset(key, relLower, lower.endsWith(".mcmeta"), data);
+        }
+        if (lower.endsWith(".png")) {
+            String pngErr = validateDevPngBytes(key, data);
+            return pngErr == null
+                ? DevAssetInspection.OK
+                : new DevAssetInspection(pngErr, Collections.<String>emptyList());
+        }
+        return DevAssetInspection.OK;
+    }
+
+    private static DevAssetInspection inspectDevJsonAsset(
+        String key,
+        String relLower,
+        boolean isMcmeta,
+        byte[] data
+    ) {
+        if (data.length == 0) {
+            return new DevAssetInspection(
+                "invalid JSON in " + key + ": empty file",
+                Collections.<String>emptyList()
+            );
+        }
+        String text = decodeStrictUtf8(data);
+        if (text == null) {
+            return new DevAssetInspection(
+                "invalid JSON in " + key + ": invalid UTF-8",
+                Collections.<String>emptyList()
+            );
+        }
+        StrictJsonParser parser = new StrictJsonParser(text, MAX_DEV_ASSET_JSON_DEPTH);
+        JsonVal val = parser.parse();
+        if (val == null) {
+            return new DevAssetInspection(
+                "invalid JSON in " + key + ": " + parser.describeError(),
+                Collections.<String>emptyList()
+            );
+        }
+        boolean requireObject = isMcmeta || requiresJsonObjectDevAsset(relLower);
+        if (requireObject && !(val instanceof JsonObj)) {
+            return new DevAssetInspection(
+                "invalid JSON in " + key + ": expected a JSON object",
+                Collections.<String>emptyList()
+            );
+        }
+        if (!isMcmeta && val instanceof JsonObj obj) {
+            if (relLower.startsWith("lang/")) {
+                for (Map.Entry<String, JsonVal> e : obj.fields.entrySet()) {
+                    JsonVal v = e.getValue();
+                    if (v instanceof JsonObj || v instanceof JsonArr || v instanceof JsonNull) {
+                        return new DevAssetInspection(
+                            "invalid JSON in " + key + ": translation value for '"
+                                + sanitizeShortLabel(e.getKey()) + "' must be a string",
+                            Collections.<String>emptyList()
+                        );
+                    }
+                }
+            }
+            List<String> refs = extractDevModelRefs(relLower, obj);
+            if (!refs.isEmpty()) {
+                return new DevAssetInspection(null, refs);
+            }
+        }
+        return DevAssetInspection.OK;
+    }
+
+    private static boolean requiresJsonObjectDevAsset(String relLower) {
+        return relLower.equals("sounds.json")
+            || relLower.equals("gpu_warnlist.json")
+            || relLower.equals("regional_compliancies.json")
+            || relLower.startsWith("models/")
+            || relLower.startsWith("blockstates/")
+            || relLower.startsWith("items/")
+            || relLower.startsWith("lang/")
+            || relLower.startsWith("font/")
+            || relLower.startsWith("atlases/")
+            || relLower.startsWith("particles/")
+            || relLower.startsWith("equipment/")
+            || relLower.startsWith("post_effect/");
+    }
+
+    private static String sanitizeShortLabel(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        int limit = Math.min(raw.length(), 64);
+        StringBuilder sb = new StringBuilder(limit);
+        for (int i = 0; i < limit; i++) {
+            char c = raw.charAt(i);
+            sb.append((c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F)) ? ' ' : c);
+        }
+        if (raw.length() > limit) {
+            sb.append("...");
+        }
+        return sb.toString();
+    }
+
+    private static List<String> extractDevModelRefs(String relLower, JsonObj root) {
+        LinkedHashSet<String> out = new LinkedHashSet<String>();
+        if (relLower.startsWith("models/")) {
+            addNormalizedModelRef(out, root.getString("parent"));
+        } else if (relLower.startsWith("blockstates/")) {
+            JsonObj variants = root.getObject("variants");
+            if (variants != null) {
+                for (JsonVal v : variants.fields.values()) {
+                    collectBlockstateVariantModelRefs(out, v);
+                    if (out.size() >= MAX_DEV_ASSET_MODEL_REFS) {
+                        break;
+                    }
+                }
+            }
+            JsonArr multipart = root.getArray("multipart");
+            if (multipart != null && out.size() < MAX_DEV_ASSET_MODEL_REFS) {
+                for (JsonVal item : multipart.items) {
+                    if (item instanceof JsonObj part) {
+                        collectBlockstateVariantModelRefs(out, part.get("apply"));
+                        if (out.size() >= MAX_DEV_ASSET_MODEL_REFS) {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if (relLower.startsWith("items/")) {
+            collectItemModelRefs(out, root.get("model"), 0);
+        }
+        return out.isEmpty() ? Collections.<String>emptyList() : new ArrayList<String>(out);
+    }
+
+    private static void collectBlockstateVariantModelRefs(Set<String> out, JsonVal node) {
+        if (node instanceof JsonObj obj) {
+            addNormalizedModelRef(out, obj.getString("model"));
+        } else if (node instanceof JsonArr arr) {
+            for (JsonVal elem : arr.items) {
+                if (elem instanceof JsonObj obj) {
+                    addNormalizedModelRef(out, obj.getString("model"));
+                    if (out.size() >= MAX_DEV_ASSET_MODEL_REFS) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    private static void collectItemModelRefs(Set<String> out, JsonVal node, int depth) {
+        if (node == null || depth > 32 || out.size() >= MAX_DEV_ASSET_MODEL_REFS) {
+            return;
+        }
+        if (node instanceof JsonObj obj) {
+            addNormalizedModelRef(out, obj.getString("model"));
+            addNormalizedModelRef(out, obj.getString("base"));
+            for (JsonVal child : obj.fields.values()) {
+                if (child instanceof JsonObj || child instanceof JsonArr) {
+                    collectItemModelRefs(out, child, depth + 1);
+                    if (out.size() >= MAX_DEV_ASSET_MODEL_REFS) {
+                        return;
+                    }
+                }
+            }
+        } else if (node instanceof JsonArr arr) {
+            for (JsonVal child : arr.items) {
+                if (child instanceof JsonObj || child instanceof JsonArr) {
+                    collectItemModelRefs(out, child, depth + 1);
+                    if (out.size() >= MAX_DEV_ASSET_MODEL_REFS) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    private static void addNormalizedModelRef(Set<String> out, String raw) {
+        if (raw == null || raw.isEmpty() || raw.length() > 512 || out.size() >= MAX_DEV_ASSET_MODEL_REFS) {
+            return;
+        }
+        int colon = -1;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c == ':') {
+                if (colon >= 0) {
+                    return;
+                }
+                colon = i;
+            } else if (!((c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9')
+                || c == '_' || c == '.' || c == '-' || c == '/')) {
+                return;
+            }
+        }
+        if (colon == 0 || colon == raw.length() - 1) {
+            return;
+        }
+        if (colon > 0 && raw.indexOf('/') >= 0 && raw.indexOf('/') < colon) {
+            return;
+        }
+        out.add(colon < 0 ? ("minecraft:" + raw) : raw);
+    }
+
+    private static String validateDevPngBytes(String key, byte[] data) {
+        if (data.length < PNG_SIGNATURE.length) {
+            return "invalid PNG in " + key + ": truncated file (" + data.length + " bytes)";
+        }
+        for (int i = 0; i < PNG_SIGNATURE.length; i++) {
+            if (data[i] != PNG_SIGNATURE[i]) {
+                return "invalid PNG in " + key + ": bad PNG signature";
+            }
+        }
+        if (data.length < 33) {
+            return "invalid PNG in " + key + ": truncated IHDR chunk (" + data.length + " bytes)";
+        }
+        long ihdrLen = readBeU32(data, 8);
+        if (ihdrLen != 13L
+            || data[12] != 'I' || data[13] != 'H' || data[14] != 'D' || data[15] != 'R') {
+            return "invalid PNG in " + key + ": missing or invalid IHDR chunk";
+        }
+        long width = readBeU32(data, 16);
+        long height = readBeU32(data, 20);
+        if (width <= 0L || width > 0x7FFF_FFFFL || height <= 0L || height > 0x7FFF_FFFFL) {
+            return "invalid PNG in " + key + ": invalid dimensions " + width + "x" + height;
+        }
+        boolean sawIdat = false;
+        boolean sawIend = false;
+        int off = 33;
+        while (off < data.length) {
+            int rem = data.length - off;
+            if (rem < 12) {
+                return "invalid PNG in " + key + ": truncated chunk header at byte " + off;
+            }
+            long chunkLen = readBeU32(data, off);
+            if (chunkLen > 0x7FFF_FFFFL || chunkLen > (long) (rem - 12)) {
+                return "invalid PNG in " + key + ": truncated chunk at byte " + off;
+            }
+            byte t0 = data[off + 4];
+            byte t1 = data[off + 5];
+            byte t2 = data[off + 6];
+            byte t3 = data[off + 7];
+            if (!isPngChunkTypeByte(t0) || !isPngChunkTypeByte(t1)
+                || !isPngChunkTypeByte(t2) || !isPngChunkTypeByte(t3)) {
+                return "invalid PNG in " + key + ": invalid chunk type at byte " + off;
+            }
+            if (t0 == 'I' && t1 == 'D' && t2 == 'A' && t3 == 'T') {
+                sawIdat = true;
+            } else if (t0 == 'I' && t1 == 'E' && t2 == 'N' && t3 == 'D') {
+                if (chunkLen != 0L) {
+                    return "invalid PNG in " + key + ": invalid IEND chunk length";
+                }
+                sawIend = true;
+                break;
+            }
+            off += (int) (12L + chunkLen);
+        }
+        if (!sawIdat) {
+            return "invalid PNG in " + key + ": missing IDAT chunk";
+        }
+        if (!sawIend) {
+            return "invalid PNG in " + key + ": missing IEND chunk (truncated file)";
+        }
+        return null;
+    }
+
+    private static boolean isPngChunkTypeByte(byte b) {
+        return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z');
+    }
+
+    private static long readBeU32(byte[] data, int off) {
+        return ((long) (data[off] & 0xFF) << 24)
+            | ((long) (data[off + 1] & 0xFF) << 16)
+            | ((long) (data[off + 2] & 0xFF) << 8)
+            | (long) (data[off + 3] & 0xFF);
+    }
+
     /**
      * Atomically applies a batch of live in-memory client asset overrides and removals without
      * modifying any mounted {@code .clot} file.
@@ -12746,6 +13064,9 @@ public final class VirtualPackV2 {
         private final int maxDepth;
         private int pos;
         private boolean invalid;
+        private boolean empty;
+        private boolean trailing;
+        private boolean depthExceeded;
 
         StrictJsonParser(String s, int maxDepth) {
             this.s = s;
@@ -12756,6 +13077,7 @@ public final class VirtualPackV2 {
         JsonVal parse() {
             skipWs();
             if (pos >= len) {
+                empty = true;
                 return null;
             }
             JsonVal v = parseValue(0);
@@ -12763,11 +13085,58 @@ public final class VirtualPackV2 {
                 return null;
             }
             skipWs();
-            return pos == len ? v : null;
+            if (pos != len) {
+                trailing = true;
+                return null;
+            }
+            return v;
+        }
+
+        String describeError() {
+            if (empty) {
+                return "empty file";
+            }
+            if (depthExceeded) {
+                return "nesting depth exceeds " + maxDepth + " at " + formatLineCol(pos);
+            }
+            if (trailing) {
+                return "unexpected trailing content at " + formatLineCol(pos);
+            }
+            if (pos >= len) {
+                return "unexpected end of input at " + formatLineCol(len);
+            }
+            return "syntax error at " + formatLineCol(pos);
+        }
+
+        private String formatLineCol(int offset) {
+            int end = Math.max(0, Math.min(offset, len));
+            int line = 1;
+            int col = 1;
+            for (int i = 0; i < end; i++) {
+                char c = s.charAt(i);
+                if (c == '\n') {
+                    line++;
+                    col = 1;
+                } else if (c == '\r') {
+                    line++;
+                    col = 1;
+                    if (i + 1 < end && s.charAt(i + 1) == '\n') {
+                        i++;
+                    }
+                } else {
+                    col++;
+                }
+            }
+            return "line " + line + " column " + col;
         }
 
         private JsonVal parseValue(int depth) {
-            if (depth > maxDepth || pos >= len) {
+            if (depth > maxDepth) {
+                depthExceeded = true;
+                invalid = true;
+                return null;
+            }
+            if (pos >= len) {
                 invalid = true;
                 return null;
             }

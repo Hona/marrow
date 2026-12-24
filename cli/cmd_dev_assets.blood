@@ -518,11 +518,107 @@ priv fn dev_format_assets_fail_plain(files: Vec<str>, reason: str) -> str {
     "dev: ${n} resource ${noun} not reloaded (${summary}): ${reason}"
 }
 
+priv fn dev_sanitize_single_line(s: str) -> str {
+    let raw: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let prev_space: bool = true
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+        i += 1u64
+    }
+    let text: str = bytes_to_str_lossy(out)
+    text.trim().clone()
+}
+
+priv fn dev_format_assets_failed_json(
+    files: Vec<str>,
+    failed: Vec<str>,
+    needs_restart: Vec<str>,
+    assets_reloaded: bool,
+    dt_ms: f64,
+    reason: str,
+) -> str {
+    let clean_reason: str = dev_sanitize_single_line(reason)
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"event\":\"assets\",\"reloaded\":false,\"assets_reloaded\":")
+    jb.push_str(if assets_reloaded { "true" } else { "false" })
+    jb.push_str(",\"ms\":")
+    json_push_f64(mut jb, dt_ms, 2u8)
+    jb.push_str(",\"files\":")
+    dev_push_mod_ids_json(mut jb, files)
+    jb.push_str(",\"failed\":")
+    dev_push_mod_ids_json(mut jb, failed)
+    jb.push_str(",\"reason\":")
+    json_push_str(mut jb, clean_reason)
+    jb.push_str(",\"needs_restart\":")
+    dev_push_mod_ids_json(mut jb, needs_restart)
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+priv fn dev_format_assets_failed_plain(
+    failed: Vec<str>,
+    needs_restart: Vec<str>,
+    assets_reloaded: bool,
+    reloaded_count: u64,
+    dt_ms: f64,
+    reason: str,
+) -> str {
+    let fn_count: u64 = failed.len()
+    let fnoun: str = if fn_count == 1u64 { "file" } else { "files" }
+    let fsummary: str = dev_format_file_summary(failed)
+    let clean_reason: str = dev_sanitize_single_line(reason)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("dev: ${fn_count} asset ${fnoun} failed to load (${fsummary})")
+    if clean_reason.len() > 0u64 {
+        out.push_str(": ${clean_reason}")
+    }
+    if assets_reloaded && reloaded_count > 0u64 {
+        let rnoun: str = if reloaded_count == 1u64 { "file" } else { "files" }
+        out.push_str("; reloaded ${reloaded_count} other asset ${rnoun} in ${fmt_f64_2(dt_ms)} ms")
+    }
+    if !needs_restart.is_empty() {
+        let nr: u64 = needs_restart.len()
+        let nrnoun: str = if nr == 1u64 { "file" } else { "files" }
+        let nrverb: str = if nr == 1u64 { "needs" } else { "need" }
+        let nrsummary: str = dev_format_file_summary(needs_restart)
+        out.push_str("; ${nr} ${nrnoun} ${nrverb} a restart (${nrsummary})")
+    }
+    bytes_to_str_lossy(out)
+}
+
 priv fn dev_emit_assets_fail(files: Vec<str>, needs_restart: Vec<str>, reason: str, as_json: bool) needs { std.sys.Stdio } {
     if as_json {
         out_line(dev_format_assets_fail_json(files, needs_restart, reason))
     } else {
         out_line(dev_format_assets_fail_plain(files, reason))
+    }
+}
+
+priv fn dev_emit_assets_failed(
+    files: Vec<str>,
+    failed: Vec<str>,
+    needs_restart: Vec<str>,
+    assets_reloaded: bool,
+    reloaded_count: u64,
+    dt_ms: f64,
+    reason: str,
+    as_json: bool,
+) needs { std.sys.Stdio } {
+    if as_json {
+        out_line(dev_format_assets_failed_json(files, failed, needs_restart, assets_reloaded, dt_ms, reason))
+    } else {
+        out_line(dev_format_assets_failed_plain(failed, needs_restart, assets_reloaded, reloaded_count, dt_ms, reason))
     }
 }
 
@@ -632,6 +728,68 @@ priv fn dev_cleanup_staged_assets(game_dir: str, rels: Vec<str>) needs { std.sys
     }
 }
 
+priv fn dev_vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dev_merge_sorted_unique(mut dst: Vec<str>, extra: Vec<str>) {
+    let i: u64 = 0u64
+    let added: bool = false
+    while i < extra.len() {
+        if !dev_vec_contains_str(dst, extra[i]) {
+            dst.push(extra[i].clone())
+            added = true
+        }
+        i += 1u64
+    }
+    if added {
+        dst.sort_by { a, b => dev_cmp_str(a, b) }
+    }
+}
+
+priv fn dev_extract_asset_reply_failed(reply: str) -> Vec<str> {
+    let elems: Vec<str> = eb_json_field_arr_elems(reply, "failed")
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < elems.len() {
+        if eb_json_as_str(elems[i]) is .Some(p) {
+            if is_safe_dev_asset_path(p) && !dev_vec_contains_str(out, p) {
+                out.push(move p)
+            }
+        }
+        i += 1u64
+    }
+    out.sort_by { a, b => dev_cmp_str(a, b) }
+    out
+}
+
+priv fn dev_compute_failed_needs_restart(
+    all_files: Vec<str>,
+    data_changed: Vec<str>,
+    failed: Vec<str>,
+    assets_reloaded: bool,
+) -> Vec<str> {
+    if assets_reloaded {
+        return data_changed.clone()
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < all_files.len() {
+        if !dev_vec_contains_str(failed, all_files[i]) {
+            out.push(all_files[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
 priv fn dev_extract_asset_reply_reason(status: u32, reply: str) -> str {
     if eb_json_field_str(reply, "reason") is .Some(r) && r.len() > 0u64 {
         return r
@@ -717,6 +875,10 @@ priv fn dev_handle_resource_diff(
         },
     }
 
+    let all_failed: Vec<str> = Vec.new<str>()
+    let first_fail_reason: str = ""
+    let last_assets_reloaded: bool = false
+    let last_fail_reason: str = ""
     let ci_idx: u64 = 0u64
     while ci_idx < chunks.len() {
         let body: str = chunks[ci_idx].0.clone()
@@ -740,26 +902,68 @@ priv fn dev_handle_resource_diff(
             },
         }
         let reply: str = slice_to_str_lossy(resp.body.view_of())
+        let chunk_failed: Vec<str> = dev_extract_asset_reply_failed(reply)
+        if !chunk_failed.is_empty() {
+            dev_merge_sorted_unique(mut all_failed, chunk_failed)
+            if first_fail_reason.len() == 0u64 {
+                first_fail_reason = dev_extract_asset_reply_reason(resp.status, reply)
+            }
+        }
         if !is_last {
             let staged_ok: bool = resp.status == 200u32
                 && (eb_json_field_bool(reply, "staged") ?? false)
             if !staged_ok {
                 dev_cleanup_staged_assets(game_dir, staged_rels)
                 let reason: str = dev_extract_asset_reply_reason(resp.status, reply)
-                dev_emit_assets_fail(diff.all_files, diff.all_files, reason, as_json)
+                if all_failed.is_empty() {
+                    dev_emit_assets_fail(diff.all_files, diff.all_files, reason, as_json)
+                } else {
+                    let dt_err: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0f64
+                    let nr: Vec<str> = dev_compute_failed_needs_restart(diff.all_files, diff.data_changed, all_failed, false)
+                    dev_emit_assets_failed(diff.all_files, all_failed, nr, false, 0u64, dt_err, reason, as_json)
+                }
                 return false
             }
         } else {
             dev_cleanup_staged_assets(game_dir, staged_rels)
-            let reloaded_ok: bool = resp.status == 200u32
+            let reply_reloaded: bool = resp.status == 200u32
                 && (eb_json_field_bool(reply, "reloaded") ?? false)
+            let reply_assets_reloaded: bool = resp.status == 200u32
+                && (reply_reloaded || (eb_json_field_bool(reply, "assets_reloaded") ?? false))
+            let reloaded_ok: bool = reply_reloaded && all_failed.is_empty()
             if !reloaded_ok {
-                let reason: str = dev_extract_asset_reply_reason(resp.status, reply)
-                dev_emit_assets_fail(diff.all_files, diff.all_files, reason, as_json)
-                return false
+                if all_failed.is_empty() {
+                    let reason: str = dev_extract_asset_reply_reason(resp.status, reply)
+                    dev_emit_assets_fail(diff.all_files, diff.all_files, reason, as_json)
+                    return false
+                }
+                last_assets_reloaded = reply_assets_reloaded
+                    && (diff.assets_deleted.len() > 0u64 || all_failed.len() < asset_count)
+                if !reply_assets_reloaded && chunk_failed.is_empty() {
+                    last_fail_reason = dev_extract_asset_reply_reason(resp.status, reply)
+                }
             }
         }
         ci_idx += 1u64
+    }
+
+    if !all_failed.is_empty() {
+        let dt_fail: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0f64
+        let reason: str = if last_fail_reason.len() > 0u64 && first_fail_reason.len() > 0u64 && last_fail_reason != first_fail_reason {
+            "${last_fail_reason}; ${first_fail_reason}"
+        } else if first_fail_reason.len() > 0u64 {
+            first_fail_reason
+        } else {
+            last_fail_reason
+        }
+        let nr: Vec<str> = dev_compute_failed_needs_restart(diff.all_files, diff.data_changed, all_failed, last_assets_reloaded)
+        let reloaded_count: u64 = if last_assets_reloaded && asset_count > all_failed.len() {
+            asset_count - all_failed.len()
+        } else {
+            0u64
+        }
+        dev_emit_assets_failed(diff.all_files, all_failed, nr, last_assets_reloaded, reloaded_count, dt_fail, reason, as_json)
+        return false
     }
 
     let dt_ms: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0f64

@@ -394,6 +394,21 @@ priv fn clone_pending_asset_reload(p: PendingAssetReload) -> PendingAssetReload 
     }
 }
 
+priv const MAX_ASSET_RELOAD_FAILED_JSON_BYTES: u64 = 48_000u64
+
+priv fn asset_cmp_str(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+        i += 1u64
+    }
+    if ab.len() < bb.len() { .Less } else if ab.len() > bb.len() { .Greater } else { .Equal }
+}
+
 priv fn is_allowed_asset_reload_status(code: u64) -> bool {
     code == 200u64 || code == 400u64 || code == 403u64 || code == 413u64 || code == 503u64
 }
@@ -427,6 +442,20 @@ pub fn resolve_asset_reload_result(
     } catch {
         std.json.Bad { .. } => return .Err(()),
     }
+    let assets_reloaded: bool = try {
+        match c.opt_field("assets_reloaded")? {
+            .None => false,
+            .Some(arc) => arc.as_bool()?,
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err(()),
+    }
+    let failed: Vec<str> = Vec.new<str>()
+    let failed_total: u64 = 0u64
+    if parse_asset_path_array(c, "failed", mut failed_total, mut failed) is .Some(_) {
+        return .Err(())
+    }
+    failed.sort_by { a, b => asset_cmp_str(a, b) }
     let ms: u64 = try {
         match c.opt_field("ms")? {
             .None => 0u64,
@@ -478,14 +507,21 @@ pub fn resolve_asset_reload_result(
     srv.pending_asset_reloads = move kept
 
     let status: u16 = status_u64.to_u16()
-    let ok: bool = status == 200u16 && (reloaded || staged)
+    let has_failed: bool = !failed.is_empty()
+    let effective_reloaded: bool = status == 200u16 && reloaded && !has_failed
+    let effective_assets_reloaded: bool = status == 200u16 && (effective_reloaded || assets_reloaded)
+    let ok: bool = status == 200u16 && !has_failed && (effective_reloaded || staged)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str("{\"ok\":")
     out.push_str(if ok { "true" } else { "false" })
     out.push_str(",\"reloaded\":")
-    out.push_str(if status == 200u16 && reloaded { "true" } else { "false" })
+    out.push_str(if effective_reloaded { "true" } else { "false" })
     if staged {
         out.push_str(",\"staged\":true")
+    }
+    if has_failed || (status == 200u16 && assets_reloaded && !effective_reloaded) {
+        out.push_str(",\"assets_reloaded\":")
+        out.push_str(if effective_assets_reloaded { "true" } else { "false" })
     }
     out.push_str(",\"ms\":")
     push_dec_u64(mut out, ms)
@@ -493,6 +529,28 @@ pub fn resolve_asset_reload_result(
     push_dec_u64(mut out, applied)
     out.push_str(",\"deleted\":")
     push_dec_u64(mut out, deleted)
+    if has_failed {
+        out.push_str(",\"failed\":[")
+        let fi: u64 = 0u64
+        let emitted: u64 = 0u64
+        let used: u64 = 0u64
+        while fi < failed.len() {
+            let entry: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_json_str(mut entry, failed[fi], MAX_PATH_STR_BYTES)
+            let add: u64 = entry.len() + (if emitted > 0u64 { 1u64 } else { 0u64 })
+            if emitted > 0u64 && used + add > MAX_ASSET_RELOAD_FAILED_JSON_BYTES {
+                break
+            }
+            if emitted > 0u64 {
+                out.push_byte(',')
+            }
+            out.push_bytes(entry.view_of())
+            used += add
+            emitted += 1u64
+            fi += 1u64
+        }
+        out.push_byte(']')
+    }
     if status != 200u16 {
         let err_code: str = if status == 413u16 {
             "payload_too_large"

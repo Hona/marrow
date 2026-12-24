@@ -83,6 +83,7 @@ public final class VirtualPackV2Test {
             testMc264EmptyAnimationFrames();
             testMc26CustomLoaderModelParentUnwrap();
             testDevAssetOverrides();
+            testIssue341DevAssetValidation();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -6824,6 +6825,164 @@ public final class VirtualPackV2Test {
         vp.clear();
         checkEq(0, vp.devAssetOverrideCount(), "clear() drops dev overrides");
         checkEq(0L, vp.devAssetOverrideBytes(), "clear() resets dev override bytes");
+    }
+
+    private static byte[] minimalValid1x1Png() {
+        // Real 1x1 transparent RGBA PNG (8-byte signature + IHDR + IDAT + IEND).
+        return java.util.Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBASc4220AAAAASUVORK5CYII="
+        );
+    }
+
+    private static void testIssue341DevAssetValidation() {
+        // Valid JSON objects across structured Minecraft asset paths.
+        check(VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/models/block/cube.json",
+            "{\"parent\":\"minecraft:block/cube_all\"}".getBytes(StandardCharsets.UTF_8)) == null,
+            "i341 valid model json");
+        check(VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/blockstates/cube.json",
+            "{\"variants\":{\"\":{\"model\":\"devprobe:block/cube\"}}}".getBytes(StandardCharsets.UTF_8)) == null,
+            "i341 valid blockstate json");
+        check(VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/items/cube.json",
+            "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"devprobe:block/cube\"}}".getBytes(StandardCharsets.UTF_8)) == null,
+            "i341 valid item json");
+        check(VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/lang/en_us.json",
+            "{\"block.devprobe.cube\":\"Cube\"}".getBytes(StandardCharsets.UTF_8)) == null,
+            "i341 valid lang json");
+        check(VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/sounds.json",
+            "{\"ping\":{\"sounds\":[\"devprobe:ping\"]}}".getBytes(StandardCharsets.UTF_8)) == null,
+            "i341 valid sounds.json");
+        check(VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/textures/block/cube.png.mcmeta",
+            "{\"animation\":{\"frametime\":2}}".getBytes(StandardCharsets.UTF_8)) == null,
+            "i341 valid mcmeta");
+        // Non-object JSON is allowed for unstructured paths such as texts/credits.json.
+        check(VirtualPackV2.validateDevAssetBytes(
+            "assets/minecraft/texts/credits.json",
+            "[{\"section\":\"Thanks\"}]".getBytes(StandardCharsets.UTF_8)) == null,
+            "i341 valid credits.json array");
+        check(VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/custom/list.json",
+            "[1, 2, 3]".getBytes(StandardCharsets.UTF_8)) == null,
+            "i341 valid custom json array");
+
+        // Half-saved JSON from #341 repro: {"parent":
+        String halfErr = VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/models/block/cube.json",
+            "{\"parent\":".getBytes(StandardCharsets.UTF_8));
+        check(halfErr != null
+            && halfErr.startsWith("invalid JSON in assets/devprobe/models/block/cube.json:")
+            && halfErr.contains("line 1 column 11"),
+            "i341 half-saved model rejected with line/col: " + halfErr);
+
+        // Trailing garbage, trailing comma, empty/whitespace, invalid UTF-8, multiline error line/col.
+        String trailErr = VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/models/block/cube.json",
+            "{\"a\":1} trailing".getBytes(StandardCharsets.UTF_8));
+        check(trailErr != null && trailErr.contains("trailing content") && trailErr.contains("line 1 column 9"),
+            "i341 trailing garbage rejected: " + trailErr);
+        String commaErr = VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/models/block/cube.json",
+            "{\n  \"a\": 1,\n}".getBytes(StandardCharsets.UTF_8));
+        check(commaErr != null && commaErr.contains("line 3 column 1"),
+            "i341 trailing comma rejected: " + commaErr);
+        String emptyErr = VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/models/block/cube.json", new byte[0]);
+        check(emptyErr != null && emptyErr.contains("empty file"), "i341 empty json rejected: " + emptyErr);
+        String wsErr = VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/models/block/cube.json", "  \r\n\t ".getBytes(StandardCharsets.UTF_8));
+        check(wsErr != null && wsErr.contains("empty file"), "i341 whitespace json rejected: " + wsErr);
+        String utf8Err = VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/lang/en_us.json", new byte[] { '{', '"', 'a', '"', ':', '"', (byte) 0xFF, '"', '}' });
+        check(utf8Err != null && utf8Err.contains("invalid UTF-8"), "i341 invalid UTF-8 rejected: " + utf8Err);
+
+        // Invalid .mcmeta and non-object roots for structured asset JSONs.
+        String badMcmeta = VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/textures/block/cube.png.mcmeta",
+            "{\"animation\":".getBytes(StandardCharsets.UTF_8));
+        check(badMcmeta != null && badMcmeta.contains("invalid JSON in assets/devprobe/textures/block/cube.png.mcmeta"),
+            "i341 truncated mcmeta rejected: " + badMcmeta);
+        String arrMcmeta = VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/textures/block/cube.png.mcmeta",
+            "[]".getBytes(StandardCharsets.UTF_8));
+        check(arrMcmeta != null && arrMcmeta.contains("expected a JSON object"),
+            "i341 array mcmeta rejected: " + arrMcmeta);
+        for (String objPath : new String[] {
+            "assets/devprobe/models/block/cube.json",
+            "assets/devprobe/blockstates/cube.json",
+            "assets/devprobe/items/cube.json",
+            "assets/devprobe/lang/en_us.json",
+            "assets/devprobe/sounds.json",
+            "assets/devprobe/font/default.json",
+            "assets/devprobe/atlases/blocks.json",
+            "assets/devprobe/particles/spark.json"
+        }) {
+            String err = VirtualPackV2.validateDevAssetBytes(objPath, "[]".getBytes(StandardCharsets.UTF_8));
+            check(err != null && err.contains("expected a JSON object"),
+                "i341 non-object rejected for " + objPath + ": " + err);
+        }
+
+        // lang/*.json rejects object/array/null translation values (which crash Language.loadFromJson).
+        String badLangObj = VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/lang/en_us.json",
+            "{\"k\":{\"nested\":1}}".getBytes(StandardCharsets.UTF_8));
+        check(badLangObj != null && badLangObj.contains("must be a string"),
+            "i341 lang object value rejected: " + badLangObj);
+        String badLangNull = VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/lang/en_us.json",
+            "{\"k\":null}".getBytes(StandardCharsets.UTF_8));
+        check(badLangNull != null && badLangNull.contains("must be a string"),
+            "i341 lang null value rejected: " + badLangNull);
+
+        // Model reference extraction normalizes implicit minecraft: namespace.
+        VirtualPackV2.DevAssetInspection mi = VirtualPackV2.inspectDevAsset(
+            "assets/devprobe/models/block/cube.json",
+            "{\"parent\":\"block/nope\"}".getBytes(StandardCharsets.UTF_8));
+        check(mi.error == null && mi.referencedModels.equals(List.of("minecraft:block/nope")),
+            "i341 model parent ref normalized: " + mi.referencedModels);
+
+        // PNG validation: valid 1x1, empty, bad sig, truncated IHDR, zero dims, missing IDAT, truncated/missing IEND.
+        byte[] goodPng = minimalValid1x1Png();
+        String pngPath = "assets/devprobe/textures/block/cube.png";
+        check(VirtualPackV2.validateDevAssetBytes(pngPath, goodPng) == null, "i341 valid 1x1 png accepted");
+        check(VirtualPackV2.validateDevAssetBytes(pngPath, new byte[0]) != null, "i341 empty png rejected");
+        check(VirtualPackV2.validateDevAssetBytes(pngPath, "not-a-png-file".getBytes(StandardCharsets.UTF_8)) != null,
+            "i341 bad png signature rejected");
+        check(VirtualPackV2.validateDevAssetBytes(pngPath, Arrays.copyOf(goodPng, 20)) != null,
+            "i341 truncated IHDR rejected");
+        check(VirtualPackV2.validateDevAssetBytes(pngPath, Arrays.copyOf(goodPng, 33)) != null,
+            "i341 IHDR-only png rejected");
+        check(VirtualPackV2.validateDevAssetBytes(pngPath, Arrays.copyOf(goodPng, goodPng.length - 12)) != null,
+            "i341 missing IEND png rejected");
+        check(VirtualPackV2.validateDevAssetBytes(pngPath, Arrays.copyOf(goodPng, goodPng.length - 3)) != null,
+            "i341 truncated IEND png rejected");
+        byte[] zeroW = goodPng.clone();
+        zeroW[16] = 0; zeroW[17] = 0; zeroW[18] = 0; zeroW[19] = 0;
+        String zwErr = VirtualPackV2.validateDevAssetBytes(pngPath, zeroW);
+        check(zwErr != null && zwErr.contains("invalid dimensions"), "i341 zero-width png rejected: " + zwErr);
+        byte[] zeroH = goodPng.clone();
+        zeroH[20] = 0; zeroH[21] = 0; zeroH[22] = 0; zeroH[23] = 0;
+        String zhErr = VirtualPackV2.validateDevAssetBytes(pngPath, zeroH);
+        check(zhErr != null && zhErr.contains("invalid dimensions"), "i341 zero-height png rejected: " + zhErr);
+        byte[] noIdat = new byte[33 + 12];
+        System.arraycopy(goodPng, 0, noIdat, 0, 33);
+        System.arraycopy(goodPng, goodPng.length - 12, noIdat, 33, 12);
+        String niErr = VirtualPackV2.validateDevAssetBytes(pngPath, noIdat);
+        check(niErr != null && niErr.contains("missing IDAT"), "i341 png without IDAT rejected: " + niErr);
+        // Corrupt IDAT payload with intact chunk framing passes header validation (caught at reload time).
+        byte[] corruptIdat = goodPng.clone();
+        corruptIdat[42] ^= (byte) 0xFF;
+        check(VirtualPackV2.validateDevAssetBytes(pngPath, corruptIdat) == null,
+            "i341 corrupt-IDAT framed png proceeds to reload-time check");
+
+        // Non-JSON/PNG assets (e.g. .txt) pass pre-validation cleanly.
+        check(VirtualPackV2.validateDevAssetBytes(
+            "assets/devprobe/texts/splashes.txt", "Hello!\n".getBytes(StandardCharsets.UTF_8)) == null,
+            "i341 txt asset allowed");
     }
 
     private static void testMc264EmptyAnimationFrames() {

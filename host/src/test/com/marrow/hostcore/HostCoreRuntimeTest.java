@@ -63,6 +63,7 @@ public final class HostCoreRuntimeTest {
             testIssues172And173RemoteClientAndInventoryMirror(tmp);
             testIssue163AgentBlockStateProbes(tmp);
             testIssue294AgentAssetReload(tmp);
+            testIssue341AgentAssetReloadErrors(tmp);
             testIssue193Mem1PlayerNameEncoding();
             testIssue199PlayerInvWritesAndForceRepublish(tmp);
             testIssue200Mem1PlayerVitalsAndEffectsEncoding();
@@ -5067,6 +5068,307 @@ public final class HostCoreRuntimeTest {
         } finally {
             cliRt.shutdown();
         }
+    }
+
+    private static void testIssue341AgentAssetReloadErrors(Path tmp) throws Exception {
+        // 1. AssetReloadResult invariants: sorted, deduplicated, forces reloaded=false, sanitizes/bounds reason.
+        String longDirty = "bad\nline\twith\u0000ctrl " + "x".repeat(700);
+        HostCoreRuntime.AssetReloadResult res = new HostCoreRuntime.AssetReloadResult(
+            1L, 200, true, false, true, 12L, 1, 0, longDirty,
+            List.of(
+                "assets/devprobe/models/block/z.json",
+                "assets/devprobe/models/block/a.json",
+                "assets/devprobe/models/block/z.json"
+            )
+        );
+        check(!res.reloaded(), "i341 non-empty failed forces reloaded=false");
+        check(res.assetsReloaded(), "i341 preserves assetsReloaded=true");
+        check(List.of("assets/devprobe/models/block/a.json", "assets/devprobe/models/block/z.json").equals(res.failed()),
+            "i341 failed sorted and deduplicated: " + res.failed());
+        check(res.reason().length() <= HostCoreRuntime.MAX_ASSET_RELOAD_REASON_CHARS
+            && !res.reason().contains("\n") && !res.reason().contains("\t") && res.reason().indexOf('\0') < 0,
+            "i341 reason bounded and control-free: " + res.reason());
+        String resJson = res.toJson();
+        check(resJson.contains("\"reloaded\":false")
+            && resJson.contains("\"assets_reloaded\":true")
+            && resJson.contains("\"failed\":[\"assets/devprobe/models/block/a.json\",\"assets/devprobe/models/block/z.json\"]"),
+            "i341 toJson encodes failed + assets_reloaded: " + resJson);
+
+        // 2. Direct unit tests for vanilla 26.4.1 reload-time log matcher.
+        String sampleLog = String.join("\r\n",
+            "[12:00:00] [Render thread/INFO]: [System] [CHAT] [Worker-Main-1/ERROR]: Failed to load model devprobe:models/block/ok.json",
+            "[12:00:00] [Worker-Main-1/ERROR]: Failed to load model othermod:models/block/cube.json",
+            "[12:00:00] [Worker-Main-1/ERROR]: Failed to load model devprobe:models/block/unchanged.json",
+            "[12:00:00] [Worker-Main-1/ERROR]: Failed to load model devprobe:models/block/ok.json.bak",
+            "[12:00:00] [Worker-Main-1/WARN]: Missing block model: devprobe:block/ok_top",
+            "[12:00:00] [Worker-Main-1/WARN]: Missing block model: mydevprobe:block/ok",
+            "[12:00:00] [Worker-Main-1/WARN]: Texture devprobe:block/ok with size 16x16 limits mip level from 4 to 0",
+            "[12:00:00] [Worker-Main-1/WARN]: Invalid sounds.json in resourcepack: 'file/other.zip'",
+            "[12:00:00] [Worker-Main-1/WARN]: Failed to load translations for en_us from pack file/other.zip",
+            "[Worker-Main-2/ERROR]: Failed to load model devprobe:models/block/cube.json",
+            "com.google.gson.JsonSyntaxException: Expected elements to be a JsonArray, was \"bad\"",
+            "\tat net.minecraft.client.resources.model.ModelManager.load(ModelManager.java:1)",
+            "[12:00:01] [Worker-Main-2/WARN]: Missing block model: devprobe:block/cube",
+            "[12:00:01] [Worker-Main-2/WARN]: Missing block model: minecraft:block/nope",
+            "[12:00:01] [Worker-Main-3/ERROR]: Failed to load blockstate definition devprobe:bad_bs from pack marrow:virtual",
+            "[12:00:01] [Worker-Main-3/ERROR]: Couldn't parse item model 'devprobe:items/wand.json' from pack 'marrow:virtual': bad type",
+            "[12:00:01] [Worker-Main-3/ERROR]: Using missing texture, unable to load devprobe:block/corrupt",
+            "[12:00:01] [Worker-Main-3/ERROR]: Unable to parse metadata from devprobe:block/anim",
+            "[12:00:01] [Worker-Main-3/WARN]: Invalid sounds.json in resourcepack: 'marrow:virtual'",
+            "[12:00:01] [Worker-Main-3/WARN]: Failed to load translations for en_us from pack marrow:virtual",
+            "[12:00:01] [Worker-Main-3/WARN]: Model devprobe:block/loop ignored due to cyclic dependency"
+        );
+        List<String> changed = List.of(
+            "assets/devprobe/models/block/ok.json",
+            "assets/devprobe/textures/block/ok.png",
+            "assets/devprobe/models/block/cube.json",
+            "assets/devprobe/blockstates/cube.json",
+            "assets/devprobe/models/block/child.json",
+            "assets/devprobe/blockstates/bad_bs.json",
+            "assets/devprobe/items/wand.json",
+            "assets/devprobe/textures/block/corrupt.png",
+            "assets/devprobe/textures/block/anim.png",
+            "assets/devprobe/textures/block/anim.png.mcmeta",
+            "assets/devprobe/sounds.json",
+            "assets/devprobe/lang/en_us.json",
+            "assets/devprobe/models/block/loop.json"
+        );
+        Map<String, List<String>> refs = Map.of(
+            "devprobe:block/cube", List.of("assets/devprobe/blockstates/cube.json"),
+            "minecraft:block/nope", List.of("assets/devprobe/models/block/child.json")
+        );
+        java.util.TreeMap<String, String> hits = HostCoreRuntime.matchAssetReloadLogErrors(sampleLog, changed, refs);
+        check(!hits.containsKey("assets/devprobe/models/block/ok.json"), "i341 ignores chat spoof and prefix collisions");
+        check(!hits.containsKey("assets/devprobe/textures/block/ok.png"), "i341 ignores harmless mipmap warning");
+        check(!hits.containsKey("assets/devprobe/blockstates/cube.json"),
+            "i341 does not blame blockstate when referenced model itself failed");
+        check(!hits.containsKey("assets/devprobe/textures/block/anim.png"),
+            "i341 metadata error blames .mcmeta not .png");
+        check(hits.get("assets/devprobe/models/block/cube.json") != null
+            && hits.get("assets/devprobe/models/block/cube.json").contains("Failed to load model devprobe:models/block/cube.json")
+            && hits.get("assets/devprobe/models/block/cube.json").contains("JsonSyntaxException"),
+            "i341 captures model error + exception summary: " + hits.get("assets/devprobe/models/block/cube.json"));
+        check(hits.containsKey("assets/devprobe/models/block/child.json"), "i341 maps missing parent model to child");
+        check(hits.containsKey("assets/devprobe/blockstates/bad_bs.json"), "i341 captures blockstate error");
+        check(hits.containsKey("assets/devprobe/items/wand.json"), "i341 captures item model error");
+        check(hits.containsKey("assets/devprobe/textures/block/corrupt.png"), "i341 captures corrupt png error");
+        check(hits.containsKey("assets/devprobe/textures/block/anim.png.mcmeta"), "i341 captures mcmeta error");
+        check(hits.containsKey("assets/devprobe/sounds.json"), "i341 captures marrow:virtual sounds.json error");
+        check(hits.containsKey("assets/devprobe/lang/en_us.json"), "i341 captures marrow:virtual lang error");
+        check(hits.containsKey("assets/devprobe/models/block/loop.json"), "i341 captures cyclic model error");
+        checkEq(9, hits.size(), "i341 exact hit count without unrelated mods");
+
+        // Unrelated pack errors alone do not flag sounds.json or lang/en_us.json.
+        String otherPackLog =
+            "[12:00:00] [Worker-Main-1/WARN]: Invalid sounds.json in resourcepack: 'file/other.zip'\n"
+            + "[12:00:00] [Worker-Main-1/WARN]: Failed to load translations for en_us from pack file/other.zip\n"
+            + "[12:00:00] [Worker-Main-1/ERROR]: Failed to load model othermod:models/block/cube.json\n";
+        check(HostCoreRuntime.matchAssetReloadLogErrors(
+            otherPackLog,
+            List.of("assets/devprobe/sounds.json", "assets/devprobe/lang/en_us.json", "assets/devprobe/models/block/cube.json"),
+            Map.of()
+        ).isEmpty(), "i341 ignores other resourcepack and other mod errors");
+
+        // 3. End-to-end HostCoreRuntime flow: preserve previous good override, mixed batch, logs/latest.log delta.
+        MockBackend cliB = new MockBackend();
+        Path cliDir = tmp.resolve("i341-cli");
+        Path latestLog = cliDir.resolve("logs/latest.log");
+        Files.createDirectories(latestLog.getParent());
+        // Pre-existing error BEFORE the reload window must be ignored.
+        Files.writeString(latestLog,
+            "[11:59:59] [Worker-Main-1/ERROR]: Failed to load model devprobe:models/block/cube.json\n",
+            StandardCharsets.UTF_8);
+
+        Path cubeFile = cliDir.resolve(".marrow/dev/assets/devprobe/models/block/cube.json");
+        Path langFile = cliDir.resolve(".marrow/dev/assets/devprobe/lang/en_us.json");
+        Path texFile = cliDir.resolve(".marrow/dev/assets/devprobe/textures/block/cube.png");
+        Path metaFile = cliDir.resolve(".marrow/dev/assets/devprobe/textures/block/cube.png.mcmeta");
+        Files.createDirectories(cubeFile.getParent());
+        Files.createDirectories(langFile.getParent());
+        Files.createDirectories(texFile.getParent());
+
+        byte[] goodPng = java.util.Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBASc4220AAAAASUVORK5CYII="
+        );
+        String goodCube = "{\"parent\":\"minecraft:block/cube_all\"}";
+        Files.writeString(cubeFile, goodCube, StandardCharsets.UTF_8);
+        Files.write(texFile, goodPng);
+
+        HostCoreRuntime cliRt = new HostCoreRuntime(cliB, cliDir, HostAbi.MC_26_4_1, true, true, false);
+        try {
+            check(cliRt.init(0L), "i341 init");
+            AtomicInteger reloadCalls = new AtomicInteger();
+            final List<java.util.concurrent.CompletableFuture<Void>> futBox =
+                new ArrayList<java.util.concurrent.CompletableFuture<Void>>();
+            cliRt.setClientResourceReloader(() -> {
+                reloadCalls.incrementAndGet();
+                return futBox.get(futBox.size() - 1);
+            });
+
+            // 3a. Initial valid model + PNG reload succeeds (pre-existing log error before offset is ignored).
+            futBox.add(java.util.concurrent.CompletableFuture.completedFuture(null));
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                1L, 1, List.of("assets/devprobe/models/block/cube.json", "assets/devprobe/textures/block/cube.png"), List.of());
+            cliRt.servicePendingAssetReloads(1_000_000_000L);
+            String r1 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r1 != null && r1.contains("\"reloaded\":true") && !r1.contains("\"failed\""),
+                "i341 clean reload ignores prior log error: " + r1);
+            checkEq(1, reloadCalls.get(), "i341 reload called once");
+
+            // 3b. Half-saved {"parent": is rejected without overwriting previous good override or calling reloader.
+            Files.writeString(cubeFile, "{\"parent\":", StandardCharsets.UTF_8);
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                2L, 1, List.of("assets/devprobe/models/block/cube.json"), List.of());
+            cliRt.servicePendingAssetReloads(2_000_000_000L);
+            String r2 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r2 != null && r2.contains("\"seq\":2") && r2.contains("\"status\":200")
+                && r2.contains("\"reloaded\":false") && r2.contains("\"assets_reloaded\":false")
+                && r2.contains("\"failed\":[\"assets/devprobe/models/block/cube.json\"]")
+                && r2.contains("invalid JSON in assets/devprobe/models/block/cube.json"),
+                "i341 half-saved model rejected: " + r2);
+            checkEq(1, reloadCalls.get(), "i341 all-invalid batch skips reloader");
+            checkEq(goodCube,
+                new String(cliRt.getVirtualPack().getResource("devprobe", "models/block/cube.json"), StandardCharsets.UTF_8),
+                "i341 previous good model preserved");
+
+            // 3c. Mixed batch: valid lang + trailing-garbage model + truncated PNG + bad mcmeta.
+            Files.writeString(langFile, "{\"block.devprobe.cube\":\"Cube\"}", StandardCharsets.UTF_8);
+            Files.writeString(cubeFile, "{} junk", StandardCharsets.UTF_8);
+            Files.write(texFile, Arrays.copyOf(goodPng, 16));
+            Files.writeString(metaFile, "[]", StandardCharsets.UTF_8);
+            futBox.add(java.util.concurrent.CompletableFuture.completedFuture(null));
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                3L, 1,
+                List.of(
+                    "assets/devprobe/textures/block/cube.png.mcmeta",
+                    "assets/devprobe/lang/en_us.json",
+                    "assets/devprobe/textures/block/cube.png",
+                    "assets/devprobe/models/block/cube.json"
+                ),
+                List.of());
+            cliRt.servicePendingAssetReloads(3_000_000_000L);
+            String r3 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r3 != null && r3.contains("\"seq\":3")
+                && r3.contains("\"reloaded\":false")
+                && r3.contains("\"assets_reloaded\":true")
+                && r3.contains("\"applied\":1")
+                && r3.contains("\"failed\":[\"assets/devprobe/models/block/cube.json\","
+                    + "\"assets/devprobe/textures/block/cube.png\","
+                    + "\"assets/devprobe/textures/block/cube.png.mcmeta\"]")
+                && r3.contains("(+2 more failed)"),
+                "i341 mixed batch reloads valid and lists sorted failed: " + r3);
+            checkEq(2, reloadCalls.get(), "i341 mixed batch invokes reloader for valid file");
+            checkEq("{\"block.devprobe.cube\":\"Cube\"}",
+                new String(cliRt.getVirtualPack().getResource("devprobe", "lang/en_us.json"), StandardCharsets.UTF_8),
+                "i341 valid lang applied");
+            checkEq(goodCube,
+                new String(cliRt.getVirtualPack().getResource("devprobe", "models/block/cube.json"), StandardCharsets.UTF_8),
+                "i341 previous good model still preserved");
+            check(Arrays.equals(goodPng, cliRt.getVirtualPack().getResource("devprobe", "textures/block/cube.png")),
+                "i341 previous good png preserved");
+            check(cliRt.getVirtualPack().getResource("devprobe", "textures/block/cube.png.mcmeta") == null,
+                "i341 invalid new mcmeta not installed");
+
+            // 3d. Syntactically valid JSON rejected by vanilla during async reload (captured via latest.log delta).
+            Files.writeString(cubeFile, "{\"elements\":\"bad\"}", StandardCharsets.UTF_8);
+            java.util.concurrent.CompletableFuture<Void> f4 = new java.util.concurrent.CompletableFuture<>();
+            futBox.add(f4);
+            cliB.configs.remove(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                4L, 1, List.of("assets/devprobe/models/block/cube.json"), List.of());
+            cliRt.servicePendingAssetReloads(4_000_000_000L);
+            Files.writeString(latestLog,
+                "[12:00:04] [Worker-Main-2/ERROR]: Failed to load model othermod:models/block/x.json\n"
+                + "[12:00:04] [Worker-Main-2/ERROR]: Failed to load model devprobe:models/block/cube.json\n"
+                + "com.google.gson.JsonSyntaxException: Expected elements to be a JsonArray\n",
+                StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.APPEND);
+            f4.complete(null);
+            cliRt.servicePendingAssetReloads(4_500_000_000L);
+            String r4 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r4 != null && r4.contains("\"seq\":4")
+                && r4.contains("\"reloaded\":false")
+                && r4.contains("\"assets_reloaded\":false")
+                && r4.contains("\"failed\":[\"assets/devprobe/models/block/cube.json\"]")
+                && r4.contains("Failed to load model devprobe:models/block/cube.json")
+                && r4.contains("JsonSyntaxException"),
+                "i341 reload-time log error captured: " + r4);
+
+            // 3e. Missing parent model (implicit minecraft: namespace) mapped back to changed model file.
+            Files.writeString(cubeFile, "{\"parent\":\"block/does_not_exist\"}", StandardCharsets.UTF_8);
+            java.util.concurrent.CompletableFuture<Void> f5 = new java.util.concurrent.CompletableFuture<>();
+            futBox.add(f5);
+            cliB.configs.remove(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                5L, 1, List.of("assets/devprobe/models/block/cube.json"), List.of());
+            cliRt.servicePendingAssetReloads(5_000_000_000L);
+            Files.writeString(latestLog,
+                "[12:00:05] [Worker-Main-2/WARN]: Missing block model: minecraft:block/does_not_exist\n",
+                StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.APPEND);
+            f5.complete(null);
+            cliRt.servicePendingAssetReloads(5_200_000_000L);
+            String r5 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r5 != null && r5.contains("\"reloaded\":false")
+                && r5.contains("\"failed\":[\"assets/devprobe/models/block/cube.json\"]")
+                && r5.contains("minecraft:block/does_not_exist"),
+                "i341 missing parent model captured: " + r5);
+
+            // 3f. Saving a fixed model recovers cleanly even if another mod still logs an error.
+            Files.writeString(cubeFile, goodCube, StandardCharsets.UTF_8);
+            java.util.concurrent.CompletableFuture<Void> f6 = new java.util.concurrent.CompletableFuture<>();
+            futBox.add(f6);
+            cliB.configs.remove(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                6L, 1, List.of("assets/devprobe/models/block/cube.json"), List.of());
+            cliRt.servicePendingAssetReloads(6_000_000_000L);
+            Files.writeString(latestLog,
+                "[12:00:06] [Worker-Main-2/ERROR]: Failed to load model othermod:models/block/x.json\n",
+                StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.APPEND);
+            f6.complete(null);
+            cliRt.servicePendingAssetReloads(6_100_000_000L);
+            String r6 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r6 != null && r6.contains("\"reloaded\":true") && !r6.contains("\"failed\""),
+                "i341 fixed model recovers and ignores unrelated mod error: " + r6);
+
+            // 3g. Multi-chunk: chunk 1 stages valid file (reload:false), chunk 2 has only invalid file (reload:true)
+            // -> reloader still runs for chunk 1's valid file and reports assets_reloaded:true + chunk 2's failed.
+            Files.writeString(langFile, "{\"block.devprobe.cube\":\"Cube v2\"}", StandardCharsets.UTF_8);
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                7L, 0, List.of("assets/devprobe/lang/en_us.json"), List.of());
+            cliRt.servicePendingAssetReloads(7_000_000_000L);
+            int callsBefore8 = reloadCalls.get();
+            Files.writeString(cubeFile, "{\"parent\":", StandardCharsets.UTF_8);
+            futBox.add(java.util.concurrent.CompletableFuture.completedFuture(null));
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                8L, 1, List.of("assets/devprobe/models/block/cube.json"), List.of());
+            cliRt.servicePendingAssetReloads(7_100_000_000L);
+            String r8 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            checkEq(callsBefore8 + 1, reloadCalls.get(), "i341 multi-chunk reloads staged valid file");
+            check(r8 != null && r8.contains("\"reloaded\":false")
+                && r8.contains("\"assets_reloaded\":true")
+                && r8.contains("\"failed\":[\"assets/devprobe/models/block/cube.json\"]"),
+                "i341 multi-chunk mixed result: " + r8);
+
+            // 3h. Log rotation (file shrinks during reload) still captures the new error.
+            Files.writeString(cubeFile, "{\"elements\":\"bad\"}", StandardCharsets.UTF_8);
+            java.util.concurrent.CompletableFuture<Void> f9 = new java.util.concurrent.CompletableFuture<>();
+            futBox.add(f9);
+            cliB.configs.remove(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                9L, 1, List.of("assets/devprobe/models/block/cube.json"), List.of());
+            cliRt.servicePendingAssetReloads(8_000_000_000L);
+            Files.writeString(latestLog,
+                "[00:00:01] [Worker-Main-1/ERROR]: Failed to load model devprobe:models/block/cube.json\n",
+                StandardCharsets.UTF_8);
+            f9.complete(null);
+            cliRt.servicePendingAssetReloads(8_100_000_000L);
+            String r9 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r9 != null && r9.contains("\"reloaded\":false")
+                && r9.contains("\"failed\":[\"assets/devprobe/models/block/cube.json\"]"),
+                "i341 rotated log still captured: " + r9);
+        } finally {
+            cliRt.shutdown();
+        }
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i341: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue314WorldMetaAndServerAddress(Path tmp) throws Exception {

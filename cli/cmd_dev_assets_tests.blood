@@ -86,6 +86,100 @@ test "issue_294_dev_building_and_assets_event_formats" {
     assert !fail_p.contains("\n") && fail_p.contains("2 resource files not reloaded") && fail_p.contains("+1 more")
 }
 
+test "issue_341_dev_assets_failed_event_formats_and_parsing" {
+    // Single broken asset: reloaded:false, assets_reloaded:false, failed:[...], needs_restart:[].
+    let cube: str = "assets/devprobe/models/block/cube.json"
+    let lang: str = "assets/devprobe/lang/en_us.json"
+    let rec: str = "data/devprobe/recipe/cube.json"
+    let j1: str = dev_format_assets_failed_json(
+        [cube.clone()],
+        [cube.clone()],
+        [],
+        false,
+        3.25f64,
+        "invalid JSON in assets/devprobe/models/block/cube.json:\n  unexpected end\tof input",
+    )
+    assert_valid_json_str(j1)
+    assert !j1.contains("\n")
+    assert j1.contains("\"event\":\"assets\"")
+    assert j1.contains("\"reloaded\":false")
+    assert j1.contains("\"assets_reloaded\":false")
+    assert j1.contains("\"ms\":3.25")
+    assert j1.contains("\"failed\":[\"assets/devprobe/models/block/cube.json\"]")
+    assert j1.contains("\"needs_restart\":[]")
+    assert j1.contains("unexpected end of input")
+
+    let p1: str = dev_format_assets_failed_plain(
+        [cube.clone()],
+        [],
+        false,
+        0u64,
+        3.25f64,
+        "invalid JSON\r\nat line 1 column 11",
+    )
+    assert !p1.contains("\n") && !p1.contains("\r")
+    assert p1.contains("1 asset file failed to load")
+    assert p1.contains(cube)
+    assert p1.contains("invalid JSON at line 1 column 11")
+    assert !p1.contains("restart")
+
+    // Mixed batch: 1 valid asset reloaded, 1 broken asset failed, 1 data/ file needs restart.
+    let nr_mixed: Vec<str> = dev_compute_failed_needs_restart(
+        [lang.clone(), cube.clone(), rec.clone()],
+        [rec.clone()],
+        [cube.clone()],
+        true,
+    )
+    assert nr_mixed.len() == 1u64 && nr_mixed[0u64] == rec
+
+    let j2: str = dev_format_assets_failed_json(
+        [lang.clone(), cube.clone(), rec.clone()],
+        [cube.clone()],
+        nr_mixed,
+        true,
+        112.5f64,
+        "Failed to load model devprobe:models/block/cube.json",
+    )
+    assert_valid_json_str(j2)
+    assert j2.contains("\"reloaded\":false") && j2.contains("\"assets_reloaded\":true")
+    assert j2.contains("\"failed\":[\"assets/devprobe/models/block/cube.json\"]")
+    assert j2.contains("\"needs_restart\":[\"data/devprobe/recipe/cube.json\"]")
+
+    let p2: str = dev_format_assets_failed_plain(
+        [cube.clone()],
+        nr_mixed,
+        true,
+        1u64,
+        112.5f64,
+        "Failed to load model devprobe:models/block/cube.json",
+    )
+    assert !p2.contains("\n")
+    assert p2.contains("1 asset file failed to load") && p2.contains(cube)
+    assert p2.contains("reloaded 1 other asset file in 112.50 ms")
+    assert p2.contains("1 file needs a restart") && p2.contains(rec)
+
+    // Fixable-only failure keeps needs_restart empty; reloader-not-ready keeps valid asset in needs_restart.
+    let nr_only_bad: Vec<str> = dev_compute_failed_needs_restart([cube.clone()], [], [cube.clone()], false)
+    assert nr_only_bad.is_empty()
+    let nr_not_ready: Vec<str> = dev_compute_failed_needs_restart([lang.clone(), cube.clone()], [], [cube.clone()], false)
+    assert nr_not_ready.len() == 1u64 && nr_not_ready[0u64] == lang
+
+    // Reply parser extracts, filters unsafe paths, deduplicates, and sorts `failed`.
+    let parsed: Vec<str> = dev_extract_asset_reply_failed(
+        "{\"ok\":false,\"reloaded\":false,\"failed\":[\"assets/devprobe/models/block/z.json\",\"assets/devprobe/../evil.json\",\"assets/devprobe/models/block/a.json\",\"assets/devprobe/models/block/z.json\"]}",
+    )
+    assert parsed.len() == 2u64
+    assert parsed[0u64] == "assets/devprobe/models/block/a.json"
+    assert parsed[1u64] == "assets/devprobe/models/block/z.json"
+
+    let merged: Vec<str> = parsed
+    dev_merge_sorted_unique(mut merged, ["assets/devprobe/models/block/m.json", "assets/devprobe/models/block/a.json"])
+    assert merged.len() == 3u64
+    assert merged[0u64] == "assets/devprobe/models/block/a.json"
+    assert merged[1u64] == "assets/devprobe/models/block/m.json"
+    assert merged[2u64] == "assets/devprobe/models/block/z.json"
+}
+
 test "issue_294_dev_watcher_scan_diff_symlinks_staging_and_events" {
     let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
         std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())

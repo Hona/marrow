@@ -876,6 +876,16 @@ public final class HostCoreRuntime {
     public static final int MAX_AGENT_ASSET_RELOAD_QUERY_BYTES = 1024 * 1024;
     /** Host-side timeout (25 s) before an unfinished client resource reload reports {@code reloaded: false}. */
     public static final long AGENT_ASSET_RELOAD_TIMEOUT_NANOS = 25_000_000_000L;
+    /** Maximum single-line character length of {@link AssetReloadResult#reason()}. */
+    public static final int MAX_ASSET_RELOAD_REASON_CHARS = 512;
+    /** Maximum {@code logs/latest.log} delta bytes scanned per client resource reload (4 MiB). */
+    private static final int MAX_ASSET_RELOAD_LOG_DELTA_BYTES = 4 * 1024 * 1024;
+    /** Maximum serialized JSON byte budget for the {@code failed} array in {@link AssetReloadResult#toJson()}. */
+    private static final int MAX_ASSET_RELOAD_FAILED_JSON_BYTES = 48_000;
+    /** Maximum staged {@code reload:false} asset paths tracked across chunks for log matching. */
+    private static final int MAX_PENDING_STAGED_ASSET_PATHS = 4096;
+    /** Pack ID reported by {@code MarrowPackResources} in vanilla resource-reload logs. */
+    private static final String VIRTUAL_PACK_LOG_ID = "marrow:virtual";
 
     /** Decoded {@code POST /assets/reload} request claimed from {@link #QUERY_AGENT_ASSET_RELOAD}. */
     public record AssetReloadRequest(long seq, boolean reload, List<String> updated, List<String> deleted) {}
@@ -886,33 +896,101 @@ public final class HostCoreRuntime {
         int status,
         boolean reloaded,
         boolean staged,
+        boolean assetsReloaded,
         long ms,
         int applied,
         int deleted,
-        String reason
+        String reason,
+        List<String> failed
     ) {
+        /** Normalizes {@code failed} (sorted, deduplicated), forces {@code reloaded=false} on failure, and sanitizes {@code reason}. */
+        public AssetReloadResult {
+            if (failed == null || failed.isEmpty()) {
+                failed = List.of();
+            } else {
+                java.util.TreeSet<String> sorted = new java.util.TreeSet<String>();
+                for (String p : failed) {
+                    if (p != null && VirtualPackV2.isSafeDevAssetPath(p)) {
+                        sorted.add(p);
+                    }
+                }
+                failed = sorted.isEmpty() ? List.of() : List.copyOf(sorted);
+            }
+            if (!failed.isEmpty()) {
+                reloaded = false;
+            }
+            reason = sanitizeAssetReloadReason(reason);
+        }
+
+        /** Convenience constructor for outcomes without per-file {@code failed} entries. */
+        public AssetReloadResult(
+            long seq,
+            int status,
+            boolean reloaded,
+            boolean staged,
+            long ms,
+            int applied,
+            int deleted,
+            String reason
+        ) {
+            this(seq, status, reloaded, staged, reloaded, ms, applied, deleted, reason, List.of());
+        }
+
         /** Encodes this outcome as a compact JSON object matching {@code agent.resolve_asset_reload_result}. */
         public String toJson() {
-            StringBuilder sb = new StringBuilder(128);
+            StringBuilder sb = new StringBuilder(160);
             sb.append("{\"seq\":").append(seq)
                 .append(",\"status\":").append(status)
                 .append(",\"reloaded\":").append(reloaded)
-                .append(",\"staged\":").append(staged)
-                .append(",\"ms\":").append(ms)
+                .append(",\"staged\":").append(staged);
+            if (assetsReloaded || !failed.isEmpty()) {
+                sb.append(",\"assets_reloaded\":").append(assetsReloaded);
+            }
+            sb.append(",\"ms\":").append(ms)
                 .append(",\"applied\":").append(applied)
-                .append(",\"deleted\":").append(deleted)
-                .append(",\"reason\":");
-            appendJsonString(sb, reason != null ? reason : "");
+                .append(",\"deleted\":").append(deleted);
+            if (!failed.isEmpty()) {
+                sb.append(",\"failed\":[");
+                int emitted = 0;
+                int usedBytes = 0;
+                for (String p : failed) {
+                    if (emitted >= MAX_AGENT_ASSET_RELOAD_ENTRIES) {
+                        break;
+                    }
+                    StringBuilder entry = new StringBuilder(p.length() + 4);
+                    appendJsonString(entry, p);
+                    int entryBytes = entry.toString().getBytes(StandardCharsets.UTF_8).length + (emitted > 0 ? 1 : 0);
+                    if (emitted > 0 && usedBytes + entryBytes > MAX_ASSET_RELOAD_FAILED_JSON_BYTES) {
+                        break;
+                    }
+                    if (emitted > 0) {
+                        sb.append(',');
+                    }
+                    sb.append(entry);
+                    usedBytes += entryBytes;
+                    emitted++;
+                }
+                sb.append(']');
+            }
+            sb.append(",\"reason\":");
+            appendJsonString(sb, reason);
             sb.append('}');
             return sb.toString();
         }
     }
+
+    private record AssetReloadLogCursor(Path path, long startOffset) {}
 
     private static final class InFlightAssetReload {
         final long seq;
         final long startedNanos;
         final int applied;
         final int deleted;
+        final int totalDeleted;
+        final List<String> changedUpdated;
+        final Map<String, List<String>> modelRefs;
+        final java.util.TreeMap<String, String> preFailures;
+        final List<AssetReloadLogCursor> logCursors;
         final java.util.concurrent.CompletableFuture<Void> future;
 
         InFlightAssetReload(
@@ -920,12 +998,22 @@ public final class HostCoreRuntime {
             long startedNanos,
             int applied,
             int deleted,
+            int totalDeleted,
+            List<String> changedUpdated,
+            Map<String, List<String>> modelRefs,
+            java.util.TreeMap<String, String> preFailures,
+            List<AssetReloadLogCursor> logCursors,
             java.util.concurrent.CompletableFuture<Void> future
         ) {
             this.seq = seq;
             this.startedNanos = startedNanos;
             this.applied = applied;
             this.deleted = deleted;
+            this.totalDeleted = totalDeleted;
+            this.changedUpdated = changedUpdated;
+            this.modelRefs = modelRefs;
+            this.preFailures = preFailures;
+            this.logCursors = logCursors;
             this.future = future;
         }
     }
@@ -942,6 +1030,12 @@ public final class HostCoreRuntime {
     private final Object assetReloadLock = new Object();
     private final ArrayDeque<QueuedAssetReloadResult> pendingAssetReloadResults =
         new ArrayDeque<QueuedAssetReloadResult>();
+    private final java.util.LinkedHashSet<String> pendingStagedAssetPaths =
+        new java.util.LinkedHashSet<String>();
+    private final Map<String, List<String>> pendingStagedModelRefs =
+        new HashMap<String, List<String>>();
+    private int pendingStagedDeletedCount;
+    private boolean pendingStagedHasChanges;
     private InFlightAssetReload inFlightAssetReload;
     private volatile java.util.function.Supplier<java.util.concurrent.CompletableFuture<Void>> clientResourceReloader;
     /** Maximum unique block positions accepted by {@code POST /probe} and decoded by the host. */
@@ -4380,6 +4474,7 @@ public final class HostCoreRuntime {
         synchronized (assetReloadLock) {
             inFlightAssetReload = null;
             pendingAssetReloadResults.clear();
+            clearPendingStagedAssetsLocked();
         }
         clientResourceReloader = null;
         if (shutdownDone) {
@@ -6501,15 +6596,21 @@ public final class HostCoreRuntime {
                 } else if (nowNanos - active.startedNanos >= AGENT_ASSET_RELOAD_TIMEOUT_NANOS) {
                     this.inFlightAssetReload = null;
                     long ms = Math.max(0L, (nowNanos - active.startedNanos) / 1_000_000L);
+                    String timeoutMsg = "resource reload timed out (or failed and rolled back in Minecraft; check game logs)";
+                    if (!active.preFailures.isEmpty()) {
+                        timeoutMsg = timeoutMsg + "; " + summarizeAssetFailures(active.preFailures);
+                    }
                     enqueueAssetReloadResultLocked(new AssetReloadResult(
                         active.seq,
                         200,
                         false,
                         false,
+                        false,
                         ms,
                         active.applied,
                         active.deleted,
-                        "resource reload timed out (or failed and rolled back in Minecraft; check game logs)"
+                        timeoutMsg,
+                        new ArrayList<String>(active.preFailures.keySet())
                     ));
                     flushPendingAssetReloadResultsLocked();
                 } else {
@@ -6544,11 +6645,18 @@ public final class HostCoreRuntime {
         }
     }
 
+    private void clearPendingStagedAssetsLocked() {
+        pendingStagedAssetPaths.clear();
+        pendingStagedModelRefs.clear();
+        pendingStagedDeletedCount = 0;
+        pendingStagedHasChanges = false;
+    }
+
     private static AssetReloadResult finishInFlightAssetReload(InFlightAssetReload active, long nowNanos) {
         long ms = Math.max(0L, (nowNanos - active.startedNanos) / 1_000_000L);
+        java.util.TreeMap<String, String> failures = new java.util.TreeMap<String, String>(active.preFailures);
         try {
             active.future.getNow(null);
-            return new AssetReloadResult(active.seq, 200, true, false, ms, active.applied, active.deleted, "");
         } catch (Throwable t) {
             Throwable cause = t;
             while ((cause instanceof java.util.concurrent.CompletionException
@@ -6560,8 +6668,43 @@ public final class HostCoreRuntime {
             String reason = (msg != null && !msg.isBlank())
                 ? msg
                 : ("resource reload failed: " + cause.getClass().getSimpleName());
-            return new AssetReloadResult(active.seq, 200, false, false, ms, active.applied, active.deleted, reason);
+            if (!failures.isEmpty()) {
+                reason = reason + "; " + summarizeAssetFailures(failures);
+            }
+            return new AssetReloadResult(
+                active.seq, 200, false, false, false, ms, active.applied, active.deleted,
+                reason, new ArrayList<String>(failures.keySet())
+            );
         }
+        if (!active.changedUpdated.isEmpty() && !active.logCursors.isEmpty()) {
+            for (AssetReloadLogCursor cursor : active.logCursors) {
+                String delta = readAssetReloadLogDelta(cursor);
+                if (!delta.isEmpty()) {
+                    Map<String, String> logHits = matchAssetReloadLogErrors(
+                        delta, active.changedUpdated, active.modelRefs
+                    );
+                    for (Map.Entry<String, String> e : logHits.entrySet()) {
+                        failures.putIfAbsent(e.getKey(), e.getValue());
+                    }
+                }
+            }
+        }
+        if (failures.isEmpty()) {
+            return new AssetReloadResult(active.seq, 200, true, false, true, ms, active.applied, active.deleted, "", List.of());
+        }
+        boolean anyValidReloaded = active.totalDeleted > 0;
+        if (!anyValidReloaded) {
+            for (String p : active.changedUpdated) {
+                if (!failures.containsKey(p)) {
+                    anyValidReloaded = true;
+                    break;
+                }
+            }
+        }
+        return new AssetReloadResult(
+            active.seq, 200, false, false, anyValidReloaded, ms, active.applied, active.deleted,
+            summarizeAssetFailures(failures), new ArrayList<String>(failures.keySet())
+        );
     }
 
     private void startAssetReloadLocked(AssetReloadRequest req, long nowNanos) {
@@ -6613,9 +6756,11 @@ public final class HostCoreRuntime {
             }
         }
         Map<String, byte[]> loaded = new LinkedHashMap<String, byte[]>();
+        Map<String, List<String>> loadedModelRefs = new HashMap<String, List<String>>();
+        java.util.TreeMap<String, String> preFailures = new java.util.TreeMap<String, String>();
         long batchBytes = 0L;
         for (String p : req.updated()) {
-            if (loaded.containsKey(p)) {
+            if (loaded.containsKey(p) || preFailures.containsKey(p)) {
                 continue;
             }
             if (!isConfinedDevAssetNoSymlink(base, p, true)) {
@@ -6686,38 +6831,104 @@ public final class HostCoreRuntime {
                 ));
                 return;
             }
+            VirtualPackV2.DevAssetInspection inspection = VirtualPackV2.inspectDevAsset(p, bytes);
+            if (inspection.error != null) {
+                preFailures.put(p, inspection.error);
+                continue;
+            }
             loaded.put(p, bytes);
+            if (!inspection.referencedModels.isEmpty()) {
+                loadedModelRefs.put(p, inspection.referencedModels);
+            }
         }
-        try {
-            virtualPack.applyDevAssetOverrides(loaded, req.deleted());
-        } catch (VirtualPackV2.DevAssetLimitException ex) {
-            enqueueAssetReloadResultLocked(new AssetReloadResult(
-                req.seq(), 413, false, false, 0L, 0, 0, ex.getMessage()
-            ));
-            return;
-        } catch (IllegalArgumentException ex) {
-            enqueueAssetReloadResultLocked(new AssetReloadResult(
-                req.seq(), 400, false, false, 0L, 0, 0, ex.getMessage()
-            ));
-            return;
+        if (!loaded.isEmpty() || !req.deleted().isEmpty()) {
+            try {
+                virtualPack.applyDevAssetOverrides(loaded, req.deleted());
+            } catch (VirtualPackV2.DevAssetLimitException ex) {
+                enqueueAssetReloadResultLocked(new AssetReloadResult(
+                    req.seq(), 413, false, false, 0L, 0, 0, ex.getMessage()
+                ));
+                return;
+            } catch (IllegalArgumentException ex) {
+                enqueueAssetReloadResultLocked(new AssetReloadResult(
+                    req.seq(), 400, false, false, 0L, 0, 0, ex.getMessage()
+                ));
+                return;
+            }
         }
         int appliedCount = loaded.size();
         int deletedCount = req.deleted().size();
+        for (String del : req.deleted()) {
+            pendingStagedAssetPaths.remove(del);
+            pendingStagedModelRefs.remove(del);
+        }
         if (!req.reload()) {
+            for (String p : loaded.keySet()) {
+                if (pendingStagedAssetPaths.size() < MAX_PENDING_STAGED_ASSET_PATHS) {
+                    pendingStagedAssetPaths.add(p);
+                }
+                List<String> refs = loadedModelRefs.get(p);
+                if (refs != null && pendingStagedModelRefs.size() < MAX_PENDING_STAGED_ASSET_PATHS) {
+                    pendingStagedModelRefs.put(p, refs);
+                } else if (refs == null) {
+                    pendingStagedModelRefs.remove(p);
+                }
+            }
+            pendingStagedDeletedCount = (int) Math.min(
+                (long) Integer.MAX_VALUE, (long) pendingStagedDeletedCount + deletedCount
+            );
+            if (appliedCount > 0 || deletedCount > 0) {
+                pendingStagedHasChanges = true;
+            }
+            String stageReason = preFailures.isEmpty() ? "staged" : summarizeAssetFailures(preFailures);
             enqueueAssetReloadResultLocked(new AssetReloadResult(
-                req.seq(), 200, false, true, 0L, appliedCount, deletedCount, "staged"
+                req.seq(), 200, false, true, false, 0L, appliedCount, deletedCount,
+                stageReason, new ArrayList<String>(preFailures.keySet())
             ));
             return;
         }
+        boolean hasChangesToReload = appliedCount > 0 || deletedCount > 0 || pendingStagedHasChanges;
+        if (!hasChangesToReload) {
+            clearPendingStagedAssetsLocked();
+            String reason = preFailures.isEmpty() ? "no valid asset changes to reload" : summarizeAssetFailures(preFailures);
+            enqueueAssetReloadResultLocked(new AssetReloadResult(
+                req.seq(), 200, false, false, false, 0L, 0, 0,
+                reason, new ArrayList<String>(preFailures.keySet())
+            ));
+            return;
+        }
+        java.util.LinkedHashSet<String> allChangedUpdated =
+            new java.util.LinkedHashSet<String>(pendingStagedAssetPaths);
+        allChangedUpdated.addAll(loaded.keySet());
+        Map<String, List<String>> refsByOwner = new HashMap<String, List<String>>(pendingStagedModelRefs);
+        for (String p : loaded.keySet()) {
+            List<String> refs = loadedModelRefs.get(p);
+            if (refs != null) {
+                refsByOwner.put(p, refs);
+            } else {
+                refsByOwner.remove(p);
+            }
+        }
+        Map<String, List<String>> ownersByModelRef = invertModelRefs(refsByOwner);
+        int totalDeleted = (int) Math.min(
+            (long) Integer.MAX_VALUE, (long) pendingStagedDeletedCount + deletedCount
+        );
+        clearPendingStagedAssetsLocked();
+
         java.util.function.Supplier<java.util.concurrent.CompletableFuture<Void>> reloader =
             this.clientResourceReloader;
         if (reloader == null) {
+            String reason = "client resource reloader is not ready";
+            if (!preFailures.isEmpty()) {
+                reason = reason + "; " + summarizeAssetFailures(preFailures);
+            }
             enqueueAssetReloadResultLocked(new AssetReloadResult(
-                req.seq(), 200, false, false, 0L, appliedCount, deletedCount,
-                "client resource reloader is not ready"
+                req.seq(), 200, false, false, false, 0L, appliedCount, deletedCount,
+                reason, new ArrayList<String>(preFailures.keySet())
             ));
             return;
         }
+        List<AssetReloadLogCursor> logCursors = snapshotAssetReloadLogs(base);
         java.util.concurrent.CompletableFuture<Void> fut;
         try {
             fut = reloader.get();
@@ -6726,26 +6937,627 @@ public final class HostCoreRuntime {
             String reason = (msg != null && !msg.isBlank())
                 ? msg
                 : ("resource reload failed: " + t.getClass().getSimpleName());
+            if (!preFailures.isEmpty()) {
+                reason = reason + "; " + summarizeAssetFailures(preFailures);
+            }
             enqueueAssetReloadResultLocked(new AssetReloadResult(
-                req.seq(), 200, false, false, 0L, appliedCount, deletedCount, reason
+                req.seq(), 200, false, false, false, 0L, appliedCount, deletedCount,
+                reason, new ArrayList<String>(preFailures.keySet())
             ));
             return;
         }
         if (fut == null) {
+            String reason = "client resource reloader returned no future";
+            if (!preFailures.isEmpty()) {
+                reason = reason + "; " + summarizeAssetFailures(preFailures);
+            }
             enqueueAssetReloadResultLocked(new AssetReloadResult(
-                req.seq(), 200, false, false, 0L, appliedCount, deletedCount,
-                "client resource reloader returned no future"
+                req.seq(), 200, false, false, false, 0L, appliedCount, deletedCount,
+                reason, new ArrayList<String>(preFailures.keySet())
             ));
             return;
         }
         InFlightAssetReload active = new InFlightAssetReload(
-            req.seq(), nowNanos, appliedCount, deletedCount, fut
+            req.seq(), nowNanos, appliedCount, deletedCount, totalDeleted,
+            new ArrayList<String>(allChangedUpdated), ownersByModelRef, preFailures, logCursors, fut
         );
         if (fut.isDone()) {
             enqueueAssetReloadResultLocked(finishInFlightAssetReload(active, nowNanos));
         } else {
             this.inFlightAssetReload = active;
         }
+    }
+
+    private static Map<String, List<String>> invertModelRefs(Map<String, List<String>> refsByOwner) {
+        if (refsByOwner.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<String, List<String>> out = new HashMap<String, List<String>>();
+        for (Map.Entry<String, List<String>> e : refsByOwner.entrySet()) {
+            String owner = e.getKey();
+            for (String ref : e.getValue()) {
+                out.computeIfAbsent(ref, k -> new ArrayList<String>(2)).add(owner);
+            }
+        }
+        return out;
+    }
+
+    private static String summarizeAssetFailures(java.util.TreeMap<String, String> failures) {
+        if (failures == null || failures.isEmpty()) {
+            return "";
+        }
+        String first = sanitizeAssetReloadReason(failures.firstEntry().getValue());
+        int extra = failures.size() - 1;
+        if (extra <= 0) {
+            return first;
+        }
+        String suffix = " (+" + extra + " more failed)";
+        int maxFirst = Math.max(16, MAX_ASSET_RELOAD_REASON_CHARS - suffix.length());
+        if (first.length() > maxFirst) {
+            first = truncateUtf16Safe(first, maxFirst - 3) + "...";
+        }
+        return first + suffix;
+    }
+
+    /** Sanitizes an asset-reload reason into a single bounded line with no control characters. */
+    static String sanitizeAssetReloadReason(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(Math.min(raw.length(), MAX_ASSET_RELOAD_REASON_CHARS));
+        boolean prevSpace = true;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            boolean isCtrlOrWs = c <= 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F)
+                || c == '\u2028' || c == '\u2029';
+            if (isCtrlOrWs) {
+                if (!prevSpace) {
+                    sb.append(' ');
+                    prevSpace = true;
+                }
+            } else {
+                sb.append(c);
+                prevSpace = false;
+            }
+            if (sb.length() > MAX_ASSET_RELOAD_REASON_CHARS + 8) {
+                break;
+            }
+        }
+        int end = sb.length();
+        while (end > 0 && sb.charAt(end - 1) == ' ') {
+            end--;
+        }
+        String clean = sb.substring(0, end);
+        if (clean.length() > MAX_ASSET_RELOAD_REASON_CHARS) {
+            return truncateUtf16Safe(clean, MAX_ASSET_RELOAD_REASON_CHARS - 3) + "...";
+        }
+        return clean;
+    }
+
+    private static String truncateUtf16Safe(String s, int maxChars) {
+        if (maxChars <= 0) {
+            return "";
+        }
+        if (s.length() <= maxChars) {
+            return s;
+        }
+        int cut = maxChars;
+        if (Character.isHighSurrogate(s.charAt(cut - 1))) {
+            cut--;
+        }
+        return s.substring(0, cut);
+    }
+
+    private static List<AssetReloadLogCursor> snapshotAssetReloadLogs(Path gameDir) {
+        List<Path> candidates = new ArrayList<Path>(2);
+        if (gameDir != null) {
+            candidates.add(gameDir.resolve("logs").resolve("latest.log").toAbsolutePath().normalize());
+        }
+        try {
+            Path cwdLog = Paths.get("logs", "latest.log").toAbsolutePath().normalize();
+            if (!candidates.contains(cwdLog)) {
+                candidates.add(cwdLog);
+            }
+        } catch (InvalidPathException ignored) {
+            // Skip if user.dir cannot produce a valid path.
+        }
+        List<AssetReloadLogCursor> cursors = new ArrayList<AssetReloadLogCursor>(candidates.size());
+        for (Path p : candidates) {
+            long offset = 0L;
+            if (isSafeRegularLogFile(p)) {
+                try {
+                    offset = Math.max(0L, Files.size(p));
+                } catch (IOException ignored) {
+                    offset = 0L;
+                }
+            }
+            cursors.add(new AssetReloadLogCursor(p, offset));
+        }
+        return cursors;
+    }
+
+    private static boolean isSafeRegularLogFile(Path logFile) {
+        Path parent = logFile.getParent();
+        return parent != null && lstatKind(parent) == 2 && lstatKind(logFile) == 3;
+    }
+
+    private static String readAssetReloadLogDelta(AssetReloadLogCursor cursor) {
+        if (cursor == null || !isSafeRegularLogFile(cursor.path())) {
+            return "";
+        }
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+            cursor.path(), java.nio.file.StandardOpenOption.READ
+        )) {
+            long size = ch.size();
+            long start = cursor.startOffset();
+            if (size < start) {
+                // Log rotated or was truncated during the reload window.
+                start = 0L;
+            }
+            if (size <= start) {
+                return "";
+            }
+            int toRead = (int) Math.min(size - start, (long) MAX_ASSET_RELOAD_LOG_DELTA_BYTES);
+            byte[] buf = new byte[toRead];
+            ByteBuffer bb = ByteBuffer.wrap(buf);
+            ch.position(start);
+            while (bb.hasRemaining()) {
+                int n = ch.read(bb);
+                if (n < 0) {
+                    break;
+                }
+            }
+            return new String(buf, 0, bb.position(), StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+            return "";
+        }
+    }
+
+    private enum DevAssetKind {
+        MODEL, BLOCKSTATE, ITEM, TEXTURE_PNG, MCMETA, LANG, SOUNDS_JSON, SOUND_OGG,
+        ATLAS, FONT, PARTICLE, SHADER, POST_EFFECT, OTHER
+    }
+
+    private static final class ChangedAssetTarget {
+        final String path;
+        final String ns;
+        final String fullId;
+        final String shortId;
+        final String baseFullId;
+        final String langCode;
+        final DevAssetKind kind;
+
+        ChangedAssetTarget(String path) {
+            this.path = path;
+            int nsSlash = path.indexOf('/', 7);
+            this.ns = path.substring(7, nsSlash);
+            String rel = path.substring(nsSlash + 1);
+            this.fullId = ns + ":" + rel;
+            if (rel.endsWith(".mcmeta")) {
+                this.kind = DevAssetKind.MCMETA;
+                String base = rel.substring(0, rel.length() - 7);
+                this.baseFullId = ns + ":" + base;
+                this.shortId = (base.startsWith("textures/") && base.endsWith(".png"))
+                    ? (ns + ":" + base.substring(9, base.length() - 4))
+                    : null;
+                this.langCode = null;
+            } else if (rel.startsWith("models/") && rel.endsWith(".json")) {
+                this.kind = DevAssetKind.MODEL;
+                this.shortId = ns + ":" + rel.substring(7, rel.length() - 5);
+                this.baseFullId = null;
+                this.langCode = null;
+            } else if (rel.startsWith("blockstates/") && rel.endsWith(".json")) {
+                this.kind = DevAssetKind.BLOCKSTATE;
+                this.shortId = ns + ":" + rel.substring(12, rel.length() - 5);
+                this.baseFullId = null;
+                this.langCode = null;
+            } else if (rel.startsWith("items/") && rel.endsWith(".json")) {
+                this.kind = DevAssetKind.ITEM;
+                this.shortId = ns + ":" + rel.substring(6, rel.length() - 5);
+                this.baseFullId = null;
+                this.langCode = null;
+            } else if (rel.startsWith("textures/") && rel.endsWith(".png")) {
+                this.kind = DevAssetKind.TEXTURE_PNG;
+                this.shortId = ns + ":" + rel.substring(9, rel.length() - 4);
+                this.baseFullId = null;
+                this.langCode = null;
+            } else if (rel.startsWith("lang/") && rel.endsWith(".json")) {
+                this.kind = DevAssetKind.LANG;
+                this.langCode = rel.substring(5, rel.length() - 5);
+                this.shortId = null;
+                this.baseFullId = null;
+            } else if (rel.equals("sounds.json")) {
+                this.kind = DevAssetKind.SOUNDS_JSON;
+                this.shortId = null;
+                this.baseFullId = null;
+                this.langCode = null;
+            } else if (rel.startsWith("sounds/") && rel.endsWith(".ogg")) {
+                this.kind = DevAssetKind.SOUND_OGG;
+                this.shortId = ns + ":" + rel.substring(7, rel.length() - 4);
+                this.baseFullId = null;
+                this.langCode = null;
+            } else if (rel.startsWith("atlases/") && rel.endsWith(".json")) {
+                this.kind = DevAssetKind.ATLAS;
+                this.shortId = ns + ":" + rel.substring(8, rel.length() - 5);
+                this.baseFullId = null;
+                this.langCode = null;
+            } else if (rel.startsWith("font/") && rel.endsWith(".json")) {
+                this.kind = DevAssetKind.FONT;
+                this.shortId = ns + ":" + rel.substring(5, rel.length() - 5);
+                this.baseFullId = null;
+                this.langCode = null;
+            } else if (rel.startsWith("particles/") && rel.endsWith(".json")) {
+                this.kind = DevAssetKind.PARTICLE;
+                this.shortId = ns + ":" + rel.substring(10, rel.length() - 5);
+                this.baseFullId = null;
+                this.langCode = null;
+            } else if (rel.startsWith("shaders/")) {
+                this.kind = DevAssetKind.SHADER;
+                this.shortId = null;
+                this.baseFullId = null;
+                this.langCode = null;
+            } else if (rel.startsWith("post_effect/") && rel.endsWith(".json")) {
+                this.kind = DevAssetKind.POST_EFFECT;
+                this.shortId = ns + ":" + rel.substring(12, rel.length() - 5);
+                this.baseFullId = null;
+                this.langCode = null;
+            } else {
+                this.kind = DevAssetKind.OTHER;
+                this.shortId = null;
+                this.baseFullId = null;
+                this.langCode = null;
+            }
+        }
+    }
+
+    /**
+     * Scans vanilla Minecraft 26.4.1 log lines captured during a {@code reloadResourcePacks()}
+     * window and returns a sorted map of {@code assets/<ns>/<rel> -> reason} for errors matching
+     * the changed assets in {@code changedUpdated} (ignoring unrelated mods and unchanged files).
+     */
+    static java.util.TreeMap<String, String> matchAssetReloadLogErrors(
+        String logDelta,
+        java.util.Collection<String> changedUpdated,
+        Map<String, List<String>> ownersByModelRef
+    ) {
+        java.util.TreeMap<String, String> failures = new java.util.TreeMap<String, String>();
+        if (logDelta == null || logDelta.isEmpty() || changedUpdated == null || changedUpdated.isEmpty()) {
+            return failures;
+        }
+        List<ChangedAssetTarget> targets = new ArrayList<ChangedAssetTarget>(changedUpdated.size());
+        for (String p : changedUpdated) {
+            if (VirtualPackV2.isSafeDevAssetPath(p)) {
+                targets.add(new ChangedAssetTarget(p));
+            }
+        }
+        if (targets.isEmpty()) {
+            return failures;
+        }
+        List<String> missingModelIds = new ArrayList<String>();
+        String[] lines = logDelta.split("\n", -1);
+        for (int i = 0; i < lines.length; i++) {
+            String raw = lines[i];
+            if (!raw.isEmpty() && raw.charAt(raw.length() - 1) == '\r') {
+                raw = raw.substring(0, raw.length() - 1);
+            }
+            if (raw.isEmpty() || raw.charAt(0) != '[') {
+                continue;
+            }
+            int[] meta = parseLogHeader(raw);
+            if (meta == null) {
+                continue;
+            }
+            boolean isError = meta[0] == 2;
+            String msg = raw.substring(meta[1]).trim();
+            if (msg.isEmpty()) {
+                continue;
+            }
+            String detail = null;
+            if (i + 1 < lines.length) {
+                detail = extractExceptionSummaryLine(lines[i + 1]);
+            }
+            String formatted = detail != null ? (msg + ": " + detail) : msg;
+            if (msg.startsWith("Missing block model: ")) {
+                String missingId = msg.substring("Missing block model: ".length()).trim();
+                if (!missingId.isEmpty()) {
+                    missingModelIds.add(missingId);
+                }
+            }
+            for (ChangedAssetTarget t : targets) {
+                if (failures.containsKey(t.path)) {
+                    continue;
+                }
+                if (matchesChangedAssetLog(t, msg, isError)) {
+                    failures.put(t.path, sanitizeAssetReloadReason(formatted));
+                }
+            }
+        }
+        if (!missingModelIds.isEmpty() && ownersByModelRef != null && !ownersByModelRef.isEmpty()) {
+            for (String missingId : missingModelIds) {
+                String targetPath = modelIdToAssetPath(missingId);
+                if (targetPath != null && failures.containsKey(targetPath)) {
+                    continue;
+                }
+                List<String> owners = ownersByModelRef.get(missingId);
+                if (owners == null) {
+                    continue;
+                }
+                for (String owner : owners) {
+                    if (!failures.containsKey(owner)) {
+                        failures.put(
+                            owner,
+                            sanitizeAssetReloadReason(
+                                "Missing block model: " + missingId + " (referenced by " + owner + ")"
+                            )
+                        );
+                    }
+                }
+            }
+        }
+        return failures;
+    }
+
+    /**
+     * Parses a Log4j2 {@code [HH:mm:ss] [thread/LEVEL]: msg} (or {@code [thread/LEVEL]: msg}) header.
+     * Returns {@code {severity, msgStart}} where severity is {@code 1} for WARN and {@code 2} for
+     * ERROR/FATAL, or {@code null} for INFO/DEBUG/non-header lines (preventing chat-line spoofing).
+     */
+    private static int[] parseLogHeader(String line) {
+        int n = line.length();
+        int pos = 0;
+        int severity = 0;
+        int brackets = 0;
+        while (pos < n && line.charAt(pos) == '[' && brackets < 4) {
+            int close = line.indexOf(']', pos + 1);
+            if (close < 0) {
+                return null;
+            }
+            String inside = line.substring(pos + 1, close);
+            if (severity == 0) {
+                int lvl = classifyLogLevelBracket(inside);
+                if (lvl < 0) {
+                    return null;
+                }
+                severity = lvl;
+            }
+            brackets++;
+            pos = close + 1;
+            if (pos + 1 < n && line.charAt(pos) == ':' && line.charAt(pos + 1) == ' ') {
+                return severity > 0 ? new int[] { severity, pos + 2 } : null;
+            }
+            if (pos < n && line.charAt(pos) == ' ') {
+                pos++;
+            } else {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /** Returns 2 for ERROR/FATAL, 1 for WARN, -1 for INFO/DEBUG/TRACE, and 0 for non-level brackets. */
+    private static int classifyLogLevelBracket(String inside) {
+        if (inside.equals("ERROR") || inside.equals("FATAL")
+            || inside.endsWith("/ERROR") || inside.endsWith("/FATAL")
+            || inside.endsWith(" ERROR") || inside.endsWith(" FATAL")) {
+            return 2;
+        }
+        if (inside.equals("WARN") || inside.endsWith("/WARN") || inside.endsWith(" WARN")) {
+            return 1;
+        }
+        if (inside.equals("INFO") || inside.equals("DEBUG") || inside.equals("TRACE")
+            || inside.endsWith("/INFO") || inside.endsWith("/DEBUG") || inside.endsWith("/TRACE")
+            || inside.endsWith(" INFO") || inside.endsWith(" DEBUG") || inside.endsWith(" TRACE")) {
+            return -1;
+        }
+        return 0;
+    }
+
+    private static String extractExceptionSummaryLine(String nextRaw) {
+        if (nextRaw == null || nextRaw.isEmpty()) {
+            return null;
+        }
+        String s = nextRaw.charAt(nextRaw.length() - 1) == '\r'
+            ? nextRaw.substring(0, nextRaw.length() - 1)
+            : nextRaw;
+        if (s.isEmpty() || s.charAt(0) == '[' || s.charAt(0) == '\t' || s.charAt(0) == ' '
+            || s.startsWith("at ") || s.startsWith("Caused by:") || s.startsWith("... ")) {
+            return null;
+        }
+        int colon = s.indexOf(':');
+        String cls = colon >= 0 ? s.substring(0, colon) : s;
+        if (cls.indexOf(' ') >= 0 || (!cls.endsWith("Exception") && !cls.endsWith("Error"))) {
+            return null;
+        }
+        int dot = cls.lastIndexOf('.');
+        String simple = dot >= 0 ? cls.substring(dot + 1) : cls;
+        return colon >= 0 ? (simple + s.substring(colon)) : simple;
+    }
+
+    private static boolean matchesChangedAssetLog(ChangedAssetTarget t, String msg, boolean isError) {
+        switch (t.kind) {
+            case MODEL -> {
+                if (msg.startsWith("Failed to load model ") && containsIdToken(msg, t.fullId)) {
+                    return true;
+                }
+                if (msg.startsWith("Model ") && msg.contains("ignored due to cyclic dependency")
+                    && containsIdToken(msg, t.shortId)) {
+                    return true;
+                }
+                if (msg.startsWith("Missing block model: ") && containsIdToken(msg, t.shortId)) {
+                    return true;
+                }
+                if ((msg.startsWith("Unresolved texture references in ")
+                    || msg.startsWith("Missing texture references in model ")
+                    || msg.startsWith("Missing textures in model "))
+                    && containsIdToken(msg, t.shortId)) {
+                    return true;
+                }
+                if ((msg.startsWith("Unable to bake model: ") || msg.startsWith("Unable to bake item model: "))
+                    && containsIdToken(msg, t.shortId)) {
+                    return true;
+                }
+            }
+            case BLOCKSTATE -> {
+                if (msg.startsWith("Failed to load blockstate definition ")
+                    && (containsIdToken(msg, t.shortId) || containsIdToken(msg, t.fullId))) {
+                    return true;
+                }
+                if ((msg.startsWith("Missing model for variant: ") || msg.startsWith("Unable to bake model: "))
+                    && containsIdToken(msg, t.shortId)) {
+                    return true;
+                }
+            }
+            case ITEM -> {
+                if ((msg.startsWith("Failed to open item model ")
+                    || msg.startsWith("Couldn't parse item model ")
+                    || msg.startsWith("Unable to bake item model: "))
+                    && (containsIdToken(msg, t.fullId) || containsIdToken(msg, t.shortId))) {
+                    return true;
+                }
+            }
+            case TEXTURE_PNG -> {
+                if ((msg.startsWith("Using missing texture, unable to load ")
+                    || msg.startsWith("Couldn't load texture ")
+                    || msg.startsWith("Failed to load palette image ")
+                    || msg.startsWith("Unable to find texture ")
+                    || msg.startsWith("Missing sprite: "))
+                    && (containsIdToken(msg, t.shortId) || containsIdToken(msg, t.fullId))) {
+                    return true;
+                }
+                if (msg.startsWith("Image ") && msg.contains(" is not multiple of frame size ")
+                    && (containsIdToken(msg, t.shortId) || containsIdToken(msg, t.fullId))) {
+                    return true;
+                }
+            }
+            case MCMETA -> {
+                if (msg.startsWith("Unable to parse metadata from ")
+                    && ((t.shortId != null && containsIdToken(msg, t.shortId))
+                        || containsIdToken(msg, t.baseFullId)
+                        || containsIdToken(msg, t.fullId))) {
+                    return true;
+                }
+                if (t.shortId != null && msg.startsWith("Image ")
+                    && msg.contains(" is not multiple of frame size ")
+                    && containsIdToken(msg, t.shortId)) {
+                    return true;
+                }
+            }
+            case LANG -> {
+                if (msg.equals("Failed to load translations for " + t.langCode + " from pack " + VIRTUAL_PACK_LOG_ID)) {
+                    return true;
+                }
+                if (msg.startsWith("Couldn't read strings from ")
+                    && (containsIdToken(msg, t.fullId) || containsIdToken(msg, t.path))) {
+                    return true;
+                }
+            }
+            case SOUNDS_JSON -> {
+                if (msg.equals("Invalid sounds.json in resourcepack: '" + VIRTUAL_PACK_LOG_ID + "'")) {
+                    return true;
+                }
+                int evIdx = msg.indexOf(" does not exist, cannot add it to event ");
+                if (msg.startsWith("File ") && evIdx > 0) {
+                    String ev = msg.substring(evIdx + " does not exist, cannot add it to event ".length()).trim();
+                    if (ev.startsWith(t.ns + ":")) {
+                        return true;
+                    }
+                }
+            }
+            case SOUND_OGG -> {
+                if (msg.startsWith("File ") && msg.contains(" does not exist")
+                    && containsIdToken(msg, t.fullId)) {
+                    return true;
+                }
+                if ((msg.contains("Invalid Ogg") || msg.contains("Ogg stream")
+                    || msg.contains("Corrupt or missing data in bitstream")
+                    || msg.startsWith("Failed to ") || msg.startsWith("Unable to ")
+                    || msg.startsWith("Couldn't "))
+                    && (containsIdToken(msg, t.fullId) || containsIdToken(msg, t.path))) {
+                    return true;
+                }
+            }
+            case ATLAS -> {
+                if (msg.startsWith("Failed to parse atlas definition ")
+                    && (containsIdToken(msg, t.fullId) || containsIdToken(msg, t.shortId))) {
+                    return true;
+                }
+            }
+            case FONT -> {
+                if ((msg.startsWith("Unable to load font ") || msg.startsWith("Failed to load builder "))
+                    && (containsIdToken(msg, t.shortId) || containsIdToken(msg, t.fullId))) {
+                    return true;
+                }
+            }
+            case PARTICLE -> {
+                if (msg.startsWith("Missing particle sprites: ") && containsIdToken(msg, t.shortId)) {
+                    return true;
+                }
+            }
+            case SHADER -> {
+                if ((msg.startsWith("Failed to load shader source at ")
+                    || msg.startsWith("Couldn't read shader file "))
+                    && containsIdToken(msg, t.fullId)) {
+                    return true;
+                }
+            }
+            case POST_EFFECT -> {
+                if ((msg.startsWith("Failed to parse post chain at ")
+                    || msg.startsWith("Failed to load post chain: "))
+                    && (containsIdToken(msg, t.fullId) || containsIdToken(msg, t.shortId))) {
+                    return true;
+                }
+            }
+            case OTHER -> {
+                // Handled by the exact full-ID check below.
+            }
+        }
+        if (t.kind == DevAssetKind.TEXTURE_PNG && msg.startsWith("Unable to parse metadata from ")) {
+            return false;
+        }
+        if (msg.startsWith("Couldn't parse data file ") && containsIdToken(msg, t.fullId)) {
+            return true;
+        }
+        return isError && (containsIdToken(msg, t.fullId) || containsIdToken(msg, t.path));
+    }
+
+    private static boolean containsIdToken(String text, String token) {
+        if (token == null || token.isEmpty()) {
+            return false;
+        }
+        int from = 0;
+        int tlen = token.length();
+        int n = text.length();
+        while (from <= n - tlen) {
+            int idx = text.indexOf(token, from);
+            if (idx < 0) {
+                return false;
+            }
+            boolean leftOk = idx == 0 || !isIdChar(text.charAt(idx - 1), true);
+            int end = idx + tlen;
+            boolean rightOk = end == n || !isIdChar(text.charAt(end), false);
+            if (leftOk && rightOk) {
+                return true;
+            }
+            from = idx + 1;
+        }
+        return false;
+    }
+
+    private static boolean isIdChar(char c, boolean includeColon) {
+        return (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_' || c == '.' || c == '/' || c == '-'
+            || (includeColon && c == ':');
+    }
+
+    private static String modelIdToAssetPath(String modelId) {
+        int colon = modelId.indexOf(':');
+        if (colon <= 0 || colon + 1 >= modelId.length()) {
+            return null;
+        }
+        String candidate = "assets/" + modelId.substring(0, colon) + "/models/" + modelId.substring(colon + 1) + ".json";
+        return VirtualPackV2.isSafeDevAssetPath(candidate) ? candidate : null;
     }
 
     private static boolean isConfinedDevAssetNoSymlink(Path gameDir, String rel, boolean requireExistingFile) {

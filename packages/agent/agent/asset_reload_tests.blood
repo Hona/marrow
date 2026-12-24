@@ -293,3 +293,81 @@ test "issue_294_assets_reload_fs_staging_checks_and_413" {
         try { std.sys.Fs.remove_tree(tmp)? } catch { _ => () }
     }
 }
+
+test "issue_341_assets_reload_failed_and_partial_results" {
+    let port: u32 = 40341u32
+    let srv: AgentServer = new_offline(".", "26.4.1", TEST_TOKEN, port)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    srv.host_asset_reload_mode = ASSET_RELOAD_MODE_CLIENT
+
+    let body: str = "{\"updated\":[\"assets/devprobe/models/block/cube.json\",\"assets/devprobe/lang/en_us.json\"]}"
+    let req: Vec<u8> = make_req("POST", "/assets/reload", port, TEST_TOKEN, "", body)
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 100u64, req.view_of()) is .None
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 2i32, 200u64, req.view_of()) is .None
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 3i32, 300u64, req.view_of()) is .None
+
+    // Reject malformed or unsafe failed entries without dropping the parked request.
+    assert resolve_asset_reload_result(
+        mut srv,
+        "{\"seq\":1,\"status\":200,\"reloaded\":false,\"failed\":\"nope\"}",
+    ) is .Err
+    assert resolve_asset_reload_result(
+        mut srv,
+        "{\"seq\":1,\"status\":200,\"reloaded\":false,\"failed\":[\"assets/devprobe/../evil.json\"]}",
+    ) is .Err
+    assert resolve_asset_reload_result(
+        mut srv,
+        "{\"seq\":1,\"status\":200,\"reloaded\":false,\"assets_reloaded\":\"yes\"}",
+    ) is .Err
+    assert srv.pending_asset_reloads.len() == 3u64
+
+    // Non-empty failed forces ok:false and reloaded:false even if host payload says reloaded:true;
+    // entries are deduplicated and sorted.
+    let .Ok { value: .Some((cid1, resp1)) } = resolve_asset_reload_result(
+        mut srv,
+        "{\"seq\":1,\"status\":200,\"reloaded\":true,\"assets_reloaded\":false,\"ms\":5,\"applied\":0,\"deleted\":0,\"failed\":[\"assets/devprobe/models/block/z.json\",\"assets/devprobe/models/block/a.json\",\"assets/devprobe/models/block/z.json\"],\"reason\":\"invalid JSON in assets/devprobe/models/block/a.json: unexpected end of input at line 1 column 11\"}",
+    ) else {
+        assert false
+        return
+    }
+    assert cid1 == 1i32
+    let (rc1, _, rb1) = split_resp(resp1.view_of())
+    assert rc1 == 200u16
+    assert json_object_is_complete(rb1)
+    assert rb1.contains("\"ok\":false") && rb1.contains("\"reloaded\":false") && rb1.contains("\"assets_reloaded\":false")
+    assert rb1.contains("\"failed\":[\"assets/devprobe/models/block/a.json\",\"assets/devprobe/models/block/z.json\"]")
+    assert rb1.contains("invalid JSON in assets/devprobe/models/block/a.json")
+
+    // Mixed batch: valid files reloaded, one failed -> assets_reloaded:true, reloaded:false, ok:false.
+    let .Ok { value: .Some((cid2, resp2)) } = resolve_asset_reload_result(
+        mut srv,
+        "{\"seq\":2,\"status\":200,\"reloaded\":false,\"assets_reloaded\":true,\"ms\":88,\"applied\":1,\"deleted\":0,\"failed\":[\"assets/devprobe/models/block/cube.json\"],\"reason\":\"Failed to load model devprobe:models/block/cube.json\"}",
+    ) else {
+        assert false
+        return
+    }
+    assert cid2 == 2i32
+    let (rc2, _, rb2) = split_resp(resp2.view_of())
+    assert rc2 == 200u16
+    assert json_object_is_complete(rb2)
+    assert rb2.contains("\"ok\":false") && rb2.contains("\"reloaded\":false") && rb2.contains("\"assets_reloaded\":true")
+    assert rb2.contains("\"failed\":[\"assets/devprobe/models/block/cube.json\"]")
+
+    // Mixed stage-only chunk keeps staged:true so multi-chunk callers continue to the final chunk.
+    let .Ok { value: .Some((cid3, resp3)) } = resolve_asset_reload_result(
+        mut srv,
+        "{\"seq\":3,\"status\":200,\"reloaded\":false,\"staged\":true,\"assets_reloaded\":false,\"ms\":0,\"applied\":1,\"deleted\":0,\"failed\":[\"assets/devprobe/models/block/cube.json\"],\"reason\":\"invalid JSON\"}",
+    ) else {
+        assert false
+        return
+    }
+    assert cid3 == 3i32
+    let (rc3, _, rb3) = split_resp(resp3.view_of())
+    assert rc3 == 200u16
+    assert json_object_is_complete(rb3)
+    assert rb3.contains("\"ok\":false") && rb3.contains("\"staged\":true") && rb3.contains("\"reloaded\":false")
+    assert rb3.contains("\"failed\":[\"assets/devprobe/models/block/cube.json\"]")
+    assert srv.pending_asset_reloads.is_empty()
+}
