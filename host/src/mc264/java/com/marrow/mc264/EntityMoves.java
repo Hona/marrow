@@ -5,6 +5,7 @@ import it.unimi.dsi.fastutil.doubles.DoubleList;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.ref.WeakReference;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -64,8 +65,8 @@ public final class EntityMoves {
     /** A move of a few blocks meets at most this many sections. */
     private static final int MOST_FILLS = 64;
 
-    private static final int DONE = 0;
-    private static final int MISSING = 1;
+    private static final int DONE = 1;
+    private static final int MISSING = 2;
 
     private static final long MOVE_BYTES = 128;
     private static final long CUT_BYTES = 3L * MOST_CUTS * Double.BYTES;
@@ -96,24 +97,23 @@ public final class EntityMoves {
         final int id;
         /** Tracked entities whose class can be solid. While zero, no move has to look for them. */
         int solid;
-        long borderTick = Long.MIN_VALUE;
-        double borderMinX;
-        double borderMaxX;
-        double borderMinZ;
-        double borderMaxZ;
+        /** Widest section Y range stored for this level, including air markers past build height. */
+        int seenMinY = Integer.MAX_VALUE;
+        int seenMaxY = Integer.MIN_VALUE;
 
         LevelState(int id) {
             this.id = id;
         }
     }
 
-    // One server at a time, and only its own thread touches the state below.
-    private static MinecraftServer server;
-    private static Thread serverThread;
-    /** The server that has stopped. Moves and entity removals can still come in after that. */
-    private static MinecraftServer closed;
+    // One server at a time, and only its own thread mutates the state below. The four volatile
+    // fields are read before the thread check in hooks that other threads can also enter.
+    private static volatile MinecraftServer server;
+    private static volatile Thread serverThread;
+    /** The server that has stopped or cannot use move worlds (weak so teardown can GC it). */
+    private static volatile WeakReference<MinecraftServer> closed;
     private static NativeBackend backend;
-    private static long world;
+    private static volatile long world;
     private static final Map<ServerLevel, LevelState> LEVELS = new IdentityHashMap<>();
     private static ServerLevel lastLevel;
     private static LevelState lastState;
@@ -134,18 +134,26 @@ public final class EntityMoves {
 
     /** Hook at the head of {@code Entity.collide}. Null leaves the move to the game. */
     public static Vec3 collide(Entity entity, Vec3 move) {
-        if (!ENABLED || !(entity.level() instanceof ServerLevel level)) {
+        // Kept tiny so the JIT always inlines and folds this call away when disabled.
+        if (!ENABLED) {
+            return null;
+        }
+        return collideEnabled(entity, move);
+    }
+
+    private static Vec3 collideEnabled(Entity entity, Vec3 move) {
+        if (!(entity.level() instanceof ServerLevel level)) {
             return null;
         }
         MinecraftServer srv = level.getServer();
-        if (srv == null || srv == closed) {
+        if (srv == null || isClosed(srv)) {
             return null;
         }
         Thread cur = Thread.currentThread();
         if (srv == server ? cur != serverThread : cur != srv.getRunningThread()) {
             return null;
         }
-        if (move.x == 0.0 && move.y == 0.0 && move.z == 0.0) {
+        if (move.lengthSqr() == 0.0) {
             return move;
         }
         LevelState state = stateOf(srv, level);
@@ -155,20 +163,13 @@ public final class EntityMoves {
         AABB box = entity.getBoundingBox();
         double reach = Math.max(1.0, Math.max(
             box.getXsize() + Math.abs(move.x), box.getZsize() + Math.abs(move.z)));
-        long tick = srv.getTickCount();
-        if (state.borderTick != tick) {
-            WorldBorder border = level.getWorldBorder();
-            state.borderMinX = border.getMinX();
-            state.borderMaxX = border.getMaxX();
-            state.borderMinZ = border.getMinZ();
-            state.borderMaxZ = border.getMaxZ();
-            state.borderTick = tick;
-        }
-        double margin = 2.0 * reach;
+        // Read directly so mid-tick border changes take effect at once; negate so NaN bails out.
+        WorldBorder border = level.getWorldBorder();
+        double margin = 2.0 * reach + 1.0;
         double ex = entity.getX();
         double ez = entity.getZ();
-        if (ex - state.borderMinX < margin || state.borderMaxX - ex < margin
-            || ez - state.borderMinZ < margin || state.borderMaxZ - ez < margin) {
+        if (!(ex - border.getMinX() >= margin && border.getMaxX() - ex >= margin
+            && ez - border.getMinZ() >= margin && border.getMaxZ() - ez >= margin)) {
             return null;
         }
         int traits = TRAITS.get(entity.getClass());
@@ -222,18 +223,19 @@ public final class EntityMoves {
             return;
         }
         MinecraftServer srv = level.getServer();
-        Thread cur = Thread.currentThread();
-        if (srv == server ? cur != serverThread : cur != srv.getRunningThread()) {
+        if (srv == null || srv != server) {
+            return;
+        }
+        if (Thread.currentThread() != serverThread) {
             STALE.add(chunk);
             hasStale = true;
             return;
         }
-        if (srv != server) {
-            return;
-        }
         LevelState state = stateOf(srv, level);
         if (state != null) {
-            backend.moveBlock(world, state.id, pos.getX(), pos.getY(), pos.getZ(), shapeOf(now));
+            int wx = (chunk.getPos().x() << 4) | (pos.getX() & 15);
+            int wz = (chunk.getPos().z() << 4) | (pos.getZ() & 15);
+            backend.moveBlock(world, state.id, wx, pos.getY(), wz, shapeOf(now));
         }
     }
 
@@ -242,7 +244,11 @@ public final class EntityMoves {
         if (!ENABLED || world == 0L || !(chunk.getLevel() instanceof ServerLevel level)) {
             return;
         }
-        if (Thread.currentThread() != level.getServer().getRunningThread()) {
+        MinecraftServer srv = level.getServer();
+        if (srv == null || srv != server) {
+            return;
+        }
+        if (Thread.currentThread() != serverThread) {
             STALE.add(chunk);
             hasStale = true;
         } else {
@@ -252,8 +258,11 @@ public final class EntityMoves {
 
     /** Hook at the head of {@code OreFeature.place}, the one feature that writes past the chunk. */
     public static void onOrePlace(LevelAccessor access, BlockPos origin) {
-        if (!ENABLED || world == 0L || !(access instanceof ServerLevel level)
-            || Thread.currentThread() != level.getServer().getRunningThread()) {
+        if (!ENABLED || world == 0L || !(access instanceof ServerLevel level)) {
+            return;
+        }
+        MinecraftServer srv = level.getServer();
+        if (srv == null || srv != server || Thread.currentThread() != serverThread) {
             return;
         }
         int cx = SectionPos.blockToSectionCoord(origin.getX());
@@ -277,12 +286,21 @@ public final class EntityMoves {
 
     private static void countSolid(Entity entity, int by) {
         if (!ENABLED || (TRAITS.get(entity.getClass()) & IS_SOLID) == 0
-            || !(entity.level() instanceof ServerLevel level) || level.getServer() == closed) {
+            || !(entity.level() instanceof ServerLevel level)) {
             return;
         }
-        LevelState state = stateOf(level.getServer(), level);
+        MinecraftServer srv = level.getServer();
+        if (srv == null || isClosed(srv)) {
+            return;
+        }
+        Thread cur = Thread.currentThread();
+        if (srv == server ? cur != serverThread : cur != srv.getRunningThread()) {
+            return;
+        }
+        LevelState state = stateOf(srv, level);
         if (state != null) {
-            state.solid += by;
+            int next = state.solid + by;
+            state.solid = Math.max(0, next);
         }
     }
 
@@ -291,16 +309,27 @@ public final class EntityMoves {
         if (!ENABLED) {
             return;
         }
-        closed = srv;
+        MinecraftServer cur = server;
+        if (srv != null && cur != null && srv != cur) {
+            return;
+        }
+        closed = srv != null ? new WeakReference<>(srv) : null;
         forget();
     }
 
+    private static boolean isClosed(MinecraftServer srv) {
+        WeakReference<MinecraftServer> ref = closed;
+        return ref != null && ref.get() == srv;
+    }
+
     private static void forget() {
-        if (world != 0L) {
-            backend.moveFree(world);
-        }
+        long w = world;
+        NativeBackend b = backend;
         world = 0L;
         backend = null;
+        if (w != 0L && b != null) {
+            b.moveFree(w);
+        }
         server = null;
         serverThread = null;
         lastLevel = null;
@@ -318,8 +347,8 @@ public final class EntityMoves {
         }
         if (srv != server) {
             forget();
-            server = srv;
             serverThread = srv.getRunningThread();
+            server = srv;
             closed = null;
         }
         LevelState state = LEVELS.get(level);
@@ -344,23 +373,30 @@ public final class EntityMoves {
         if (adapter == null) {
             return false;
         }
+        NativeBackend b = adapter.runtime().backend();
+        if (b == null || !b.isBound()) {
+            return false;
+        }
         if (memory == null) {
             memory = Arena.global().allocate(MOVE_BYTES + CUT_BYTES + MOST_CELLS, 64);
             memoryAddr = memory.address();
         }
-        backend = adapter.runtime().backend();
-        world = backend.moveNew();
-        if (world == 0L) {
-            closed = srv;
+        long created = b.moveNew();
+        if (created == 0L) {
+            closed = new WeakReference<>(srv);
             return false;
         }
+        backend = b;
+        world = created;
         return true;
     }
 
     private static void drop(ServerLevel level, int x, int z) {
         LevelState state = LEVELS.get(level);
         if (state != null) {
-            backend.moveDrop(world, state.id, x, z, level.getMinSectionY(), level.getMaxSectionY());
+            int minY = Math.min(level.getMinSectionY(), state.seenMinY);
+            int maxY = Math.max(level.getMaxSectionY(), state.seenMaxY);
+            backend.moveDrop(world, state.id, x, z, minY, maxY);
         }
     }
 
@@ -380,30 +416,42 @@ public final class EntityMoves {
         }
         int index = level.getSectionIndexFromSectionY(y);
         LevelChunkSection[] sections = chunk.getSections();
+        boolean ok;
         // Above and below the world there is only air, whatever the chunk does.
-        if (index < 0 || index >= sections.length) {
-            return backend.moveSection(world, state.id, x, y, z, memoryAddr, 0);
-        }
-        LevelChunkSection section = sections[index];
-        if (section.hasOnlyAir()) {
-            return backend.moveSection(world, state.id, x, y, z, memoryAddr, 0);
-        }
-        BlockState last = null;
-        int id = 0;
-        boolean any = false;
-        // The runtime's block order: y, then z, then x.
-        for (int i = 0; i < SECTION_BLOCKS; i++) {
-            BlockState now = section.getBlockState(i & 15, i >> 8, (i >> 4) & 15);
-            if (now != last) {
-                last = now;
-                id = shapeOf(now);
-                any |= id != 0;
+        if (index < 0 || index >= sections.length || sections[index].hasOnlyAir()) {
+            ok = backend.moveSection(world, state.id, x, y, z, memoryAddr, 0);
+        } else {
+            LevelChunkSection section = sections[index];
+            BlockState last = null;
+            int id = 0;
+            boolean any = false;
+            // The runtime's block order: y, then z, then x.
+            for (int i = 0; i < SECTION_BLOCKS; i++) {
+                BlockState now = section.getBlockState(i & 15, i >> 8, (i >> 4) & 15);
+                if (now != last) {
+                    last = now;
+                    id = shapeOf(now);
+                    any |= id != 0;
+                }
+                IDS[i] = (short) id;
             }
-            IDS[i] = (short) id;
+            if (any) {
+                long at = MOVE_BYTES + CUT_BYTES;
+                MemorySegment.copy(IDS, 0, memory, ValueLayout.JAVA_SHORT, at, SECTION_BLOCKS);
+                ok = backend.moveSection(world, state.id, x, y, z, memoryAddr + at, SECTION_BLOCKS);
+            } else {
+                ok = backend.moveSection(world, state.id, x, y, z, memoryAddr, 0);
+            }
         }
-        long at = MOVE_BYTES + CUT_BYTES;
-        MemorySegment.copy(IDS, 0, memory, ValueLayout.JAVA_SHORT, at, SECTION_BLOCKS);
-        return backend.moveSection(world, state.id, x, y, z, memoryAddr + at, any ? SECTION_BLOCKS : 0);
+        if (ok) {
+            if (y < state.seenMinY) {
+                state.seenMinY = y;
+            }
+            if (y > state.seenMaxY) {
+                state.seenMaxY = y;
+            }
+        }
+        return ok;
     }
 
     private static int shapeOf(BlockState state) {
@@ -424,8 +472,12 @@ public final class EntityMoves {
 
     private static int readShape(BlockState state) {
         // Solid only for those that stand on fluid, and those moves never get here.
-        if (state.getBlock().getClass() == LiquidBlock.class) {
+        Block block = state.getBlock();
+        if (block.getClass() == LiquidBlock.class) {
             return 0;
+        }
+        if (block.hasDynamicShape()) {
+            return ASK_GAME;
         }
         Asked asked = new Asked();
         VoxelShape shape;
@@ -453,19 +505,33 @@ public final class EntityMoves {
         int nx = xs.size() - 1;
         int ny = ys.size() - 1;
         int nz = zs.size() - 1;
-        if (Math.max(nx, Math.max(ny, nz)) >= MOST_CUTS) {
+        if (nx <= 0 || ny <= 0 || nz <= 0 || Math.max(nx, Math.max(ny, nz)) >= MOST_CUTS) {
             return ASK_GAME;
         }
         byte[] cells = new byte[nx * ny * nz];
+        boolean[] bad = new boolean[1];
         shape.forAllBoxes((x1, y1, z1, x2, y2, z2) -> {
-            for (int x = xs.indexOf(x1); x < xs.indexOf(x2); x++) {
-                for (int y = ys.indexOf(y1); y < ys.indexOf(y2); y++) {
-                    for (int z = zs.indexOf(z1); z < zs.indexOf(z2); z++) {
+            int ix1 = xs.indexOf(x1);
+            int ix2 = xs.indexOf(x2);
+            int iy1 = ys.indexOf(y1);
+            int iy2 = ys.indexOf(y2);
+            int iz1 = zs.indexOf(z1);
+            int iz2 = zs.indexOf(z2);
+            if (ix1 < 0 || ix2 < ix1 || iy1 < 0 || iy2 < iy1 || iz1 < 0 || iz2 < iz1) {
+                bad[0] = true;
+                return;
+            }
+            for (int x = ix1; x < ix2; x++) {
+                for (int y = iy1; y < iy2; y++) {
+                    for (int z = iz1; z < iz2; z++) {
                         cells[(x * ny + y) * nz + z] = 1;
                     }
                 }
             }
         });
+        if (bad[0]) {
+            return ASK_GAME;
+        }
         String key = xs + "/" + ys + "/" + zs + "/" + Arrays.toString(cells);
         Integer known = SHAPE_IDS.get(key);
         if (known != null) {

@@ -316,3 +316,74 @@ test "a move allocates nothing" {
     st_set(mut g, 9i64, 0i64, 9i64, slab)
     assert st_no_alloc(g, t, mut m)
 }
+test "section Y outside the 10-bit key declines instead of wrapping" {
+    let (t, _, _, _) = st_table()
+    let g: SectionStore = st_floor()
+    let m: MoveScratch = MoveScratch.new()
+    // y = 16384 is section y = 1024, which would wrap to 0 (and 1023 to -1) without section_ok.
+    let high: Aabb = st_player(2.5f64, 16384.0f64, 2.5f64)
+    assert move_with_step(high, g, 0u32, t, 0.0f64, -1.0f64, 0.0f64, 0.6f32, false, mut m) is .Declined
+    let low: Aabb = st_player(2.5f64, -8193.0f64, 2.5f64)
+    assert move_with_step(low, g, 0u32, t, 0.0f64, -1.0f64, 0.0f64, 0.6f32, false, mut m) is .Declined
+    // Single-section move right at section y = 512 (block y = 8192) also declines.
+    let edge: Aabb = st_player(5.5f64, 8196.0f64, 5.5f64)
+    assert move_with_step(edge, g, 0u32, t, 0.0f64, -0.5f64, 0.0f64, 0.0f32, false, mut m) is .Declined
+}
+
+test "unknown shape on a two-rim edge declines, three-rim corner is ignored" {
+    let (t, _, _, _) = st_table()
+    let g: SectionStore = st_floor()
+    let m: MoveScratch = MoveScratch.new()
+    // Box in [5.2, 5.8] x [5.0, 6.8] x [5.2, 5.8], moving to y = 4.5.
+    // Cursor spans x in 4..=6, y in 3..=7, z in 4..=6 (all inside section (0, 0, 0)).
+    let p: Aabb = st_player(5.5f64, 5.0f64, 5.5f64)
+    // Three-rim corner (4, 3, 4): vanilla skips it even for MOVING_PISTON.
+    st_set(mut g, 4i64, 3i64, 4i64, SHAPE_UNKNOWN)
+    assert st_moved(move_with_step(p, g, 0u32, t, 0.0f64, -0.5f64, 0.0f64, 0.0f32, false, mut m)) == (0.0f64, -0.5f64, 0.0f64)
+    // Two-rim edge (4, 5, 4): a normal cube is ignored, an unknown shape (e.g. MOVING_PISTON) declines.
+    st_set(mut g, 4i64, 5i64, 4i64, SHAPE_CUBE)
+    assert st_moved(move_with_step(p, g, 0u32, t, 0.0f64, -0.5f64, 0.0f64, 0.0f32, false, mut m)) == (0.0f64, -0.5f64, 0.0f64)
+    st_set(mut g, 4i64, 5i64, 4i64, SHAPE_UNKNOWN)
+    assert move_with_step(p, g, 0u32, t, 0.0f64, -0.5f64, 0.0f64, 0.0f32, false, mut m) is .Declined
+    // Same check on the multi-section path: box at y = 0.0 crosses section y = -1 and 0.
+    // Cursor spans x in 4..=6, y in -2..=2, z in 4..=6.
+    let q: Aabb = st_player(5.5f64, 0.0f64, 5.5f64)
+    st_set(mut g, 4i64, 1i64, 4i64, SHAPE_UNKNOWN)
+    assert move_with_step(q, g, 0u32, t, 0.0f64, -0.5f64, 0.0f64, 0.0f32, true, mut m) is .Declined
+}
+
+test "shape table reserves SHAPE_UNKNOWN so overflow still declines" {
+    let t: ShapeTable = ShapeTable.new()
+    let unit: [f64; 2] = [0.0f64, 1.0f64]
+    let one: [bool; 1] = [true]
+    while ShapeTable.len(t) < SHAPE_UNKNOWN.to_u64() {
+        let added: Option<u16> = ShapeTable.add(mut t, unit, unit, unit, one)
+        assert added is .Some(_)
+        assert (added ?? SHAPE_UNKNOWN) < SHAPE_UNKNOWN
+    }
+    assert ShapeTable.len(t) == SHAPE_UNKNOWN.to_u64()
+    assert ShapeTable.add(mut t, unit, unit, unit, one) is .None
+    assert ShapeTable.len(t) == SHAPE_UNKNOWN.to_u64()
+    let g: SectionStore = st_floor()
+    let m: MoveScratch = MoveScratch.new()
+    st_set(mut g, 3i64, 0i64, 2i64, SHAPE_UNKNOWN)
+    let p: Aabb = st_player(2.5f64, 0.0f64, 2.5f64)
+    assert move_with_step(p, g, 0u32, t, 1.0f64, 0.0f64, 0.0f64, 0.0f32, true, mut m) is .Declined
+}
+
+test "degenerate boxes, subnormal moves and negative zero match vanilla" {
+    let (t, slab, _, _) = st_table()
+    let g: SectionStore = st_floor()
+    let m: MoveScratch = MoveScratch.new()
+    st_set(mut g, 5i64, 2i64, 5i64, slab)
+    // Zero-width box produces Shapes.empty() in vanilla, so it does not hit non-cube shapes.
+    let thin: Aabb = Aabb.new(5.5f64, 2.6f64, 5.5f64, 5.5f64, 3.0f64, 5.5f64)
+    assert st_moved(move_with_step(thin, g, 0u32, t, 0.0f64, -0.5f64, 0.0f64, 0.0f32, false, mut m)) == (0.0f64, -0.5f64, 0.0f64)
+    // A move whose lengthSqr underflows to 0.0 is returned unchanged.
+    let p: Aabb = st_player(2.5f64, 0.0f64, 2.5f64)
+    let tiny: f64 = 1.0e-200f64
+    assert st_moved(move_with_step(p, g, 0u32, t, tiny, 0.0f64, 0.0f64, 0.0f32, true, mut m)) == (tiny, 0.0f64, 0.0f64)
+    // When at least one block is hit, a -0.0 axis normalizes to +0.0 (vanilla starts from Vec3.ZERO).
+    let (rx, ry, rz) = st_moved(move_with_step(p, g, 0u32, t, -0.0f64, -0.1f64, -0.0f64, 0.0f32, true, mut m))
+    assert ry == 0.0f64 && (1.0f64 / rx) > 0.0f64 && (1.0f64 / rz) > 0.0f64
+}

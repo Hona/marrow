@@ -65,7 +65,7 @@ External `MarrowMC/*` mod repositories live outside this repo: `bloodstream`, `v
 
 ---
 
-## 2. Binary Wire ABI & 10-Function C ABI
+## 2. Binary Wire ABI & 17-Function C ABI
 
 `packages/core/wire/abi_schema.blood` is the single source of truth for the Java-to-Blood wire layout, checked with `marrow abi-gen --check`:
 - `wire.ABI_VERSION = 1`

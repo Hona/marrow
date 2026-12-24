@@ -3,8 +3,10 @@ namespace runtime
 // C ABI for entity movement against blocks (`collide.MoveWorld`).
 //
 // A move world is independent of the runtime started by `marrow_init`: the host makes one for a
-// server and uses it from that server's thread only. Using one handle from two threads at once is
-// a caller error and stops the process, as for every shared `std.hot` box.
+// server and uses it from that server's thread only. Handles are generation-tagged `std.hot` shared
+// boxes leased with `try_box_take`, so null, stale, freed, wrong-type, or concurrently-held handles
+// fail closed without trapping. Return codes also place failure/decline at `0` because Blood
+// `--cdylib` entrypoints return `0` if a trap occurs.
 
 /// Length of the `f64` array `marrow_move` reads and writes.
 ///
@@ -13,22 +15,31 @@ namespace runtime
 /// section coordinates of the section to add.
 pub const MOVE_WORDS: u64 = 15u64
 
+/// `marrow_move` cannot answer; use the game's own code. Zero so a trapped cdylib call fails closed.
+pub const MOVE_DECLINED: i32 = 0i32
+
 /// `marrow_move` wrote the movement left.
-pub const MOVE_DONE: i32 = 0i32
+pub const MOVE_DONE: i32 = 1i32
 
 /// `marrow_move` wrote which section it needs.
-pub const MOVE_MISSING: i32 = 1i32
+pub const MOVE_MISSING: i32 = 2i32
 
-/// `marrow_move` cannot answer; use the game's own code.
-pub const MOVE_DECLINED: i32 = 2i32
+/// Lowest section Y accepted by `collide.SectionStore`.
+priv const MIN_SECTION_Y: i64 = -512i64
 
-/// C ABI: makes an empty move world and returns its handle.
+/// Highest section Y accepted by `collide.SectionStore`.
+priv const MAX_SECTION_Y: i64 = 511i64
+
+/// C ABI: makes an empty move world and returns its handle, or `0` on failure.
 @export("marrow_move_new")
 pub fn c_move_new() -> u64 {
-    rt_slot_new<collide.MoveWorld>(collide.MoveWorld.new())
+    match rt_slot_try_new<collide.MoveWorld>(collide.MoveWorld.new()) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
 }
 
-/// C ABI: frees a move world. `world` must not be used again. Zero is ignored.
+/// C ABI: frees a move world. `world` must not be used again. Zero and already-freed handles are ignored.
 @export("marrow_move_free")
 pub fn c_move_free(world: u64) {
     if world != 0u64 {
@@ -36,19 +47,30 @@ pub fn c_move_free(world: u64) {
     }
 }
 
-/// C ABI: adds a collision shape and returns its id, or `-1` when it is not usable.
+/// C ABI: adds a collision shape and returns its id (`>= 2`), or `-1` when it is not usable.
 /// `xs`, `ys` and `zs` are the cuts along each axis; `cells` is non-zero where solid, ordered as
 /// `collide.ShapeTable.add` wants it.
 @export("marrow_move_shape")
 pub fn c_move_shape(world: u64, xs: [f64], ys: [f64], zs: [f64], cells: [u8]) -> i32 {
-    if world == 0u64 {
+    let max_cuts: u64 = collide.MAX_SHAPE_CELLS + 1u64
+    if world == 0u64
+        || xs.len() < 2u64 || xs.len() > max_cuts
+        || ys.len() < 2u64 || ys.len() > max_cuts
+        || zs.len() < 2u64 || zs.len() > max_cuts
+    {
         return -1i32
     }
-    let solid: Vec<bool> = Vec.new<bool>()
+    let expected: u64 = (xs.len() - 1u64) * (ys.len() - 1u64) * (zs.len() - 1u64)
+    if cells.len() != expected {
+        return -1i32
+    }
+    let solid: Vec<bool> = Vec.with_capacity<bool>(expected)
     for c in cells {
         solid.push(c != 0u8)
     }
-    let bx: std.Box<collide.MoveWorld> = rt_box_take<collide.MoveWorld>(world)
+    let .Some(bx) = std.hot.try_box_take<std.Box<collide.MoveWorld>>(world) else {
+        return -1i32
+    }
     let id: i32 = {
         let view: [collide.MoveWorld] = std.Box.view_of_mut<collide.MoveWorld>(mut bx)
         match collide.ShapeTable.add(mut view[0].shapes, xs, ys, zs, solid) {
@@ -56,69 +78,88 @@ pub fn c_move_shape(world: u64, xs: [f64], ys: [f64], zs: [f64], cells: [u8]) ->
             .None => -1i32,
         }
     }
-    rt_box_put<collide.MoveWorld>(world, move bx)
+    let _: Option<std.Box<collide.MoveWorld>> = std.hot.try_box_put<std.Box<collide.MoveWorld>>(world, move bx)
     id
 }
 
 /// C ABI: stores the shape ids of one section, or a section of only air when `ids` is empty.
-/// Returns `0`, or `-1` when it cannot be stored.
+/// Scalar arguments are 64-bit because this `@export` also takes a slice (MARROW_ARCHITECTURE.md Section 0).
+/// Returns `1` on success, or `0` when it cannot be stored (so a trapped cdylib call fails closed).
 @export("marrow_move_section")
-pub fn c_move_section(world: u64, dim: i32, x: i32, y: i32, z: i32, ids: [u16]) -> i32 {
-    if world == 0u64 || dim < 0i32 {
-        return -1i32
+pub fn c_move_section(world: u64, dim: i64, x: i64, y: i64, z: i64, ids: [u16]) -> i32 {
+    if world == 0u64 || dim < 0i64 || dim >= collide.MAX_DIMS.to_i64() {
+        return 0i32
     }
-    let bx: std.Box<collide.MoveWorld> = rt_box_take<collide.MoveWorld>(world)
+    let .Some(bx) = std.hot.try_box_take<std.Box<collide.MoveWorld>>(world) else {
+        return 0i32
+    }
     let ok: bool = {
         let view: [collide.MoveWorld] = std.Box.view_of_mut<collide.MoveWorld>(mut bx)
-        collide.SectionStore.put(mut view[0].sections, dim.to_u32(), x.to_i64(), y.to_i64(), z.to_i64(), ids)
+        collide.SectionStore.put(mut view[0].sections, dim.to_u32(), x, y, z, ids)
     }
-    rt_box_put<collide.MoveWorld>(world, move bx)
-    if ok { 0i32 } else { -1i32 }
+    let _: Option<std.Box<collide.MoveWorld>> = std.hot.try_box_put<std.Box<collide.MoveWorld>>(world, move bx)
+    if ok { 1i32 } else { 0i32 }
 }
 
 /// C ABI: records that the block at a world position now has collision shape `shape`.
+/// Values outside `0..0xFFFF` are stored as `collide.SHAPE_UNKNOWN` so the host answers for them.
 @export("marrow_move_block")
 pub fn c_move_block(world: u64, dim: i32, x: i32, y: i32, z: i32, shape: i32) {
     if world == 0u64 || dim < 0i32 {
         return
     }
-    let bx: std.Box<collide.MoveWorld> = rt_box_take<collide.MoveWorld>(world)
+    let id: u16 = if shape < 0i32 || shape >= collide.SHAPE_UNKNOWN.to_i32() {
+        collide.SHAPE_UNKNOWN
+    } else {
+        shape.to_u16()
+    }
+    let .Some(bx) = std.hot.try_box_take<std.Box<collide.MoveWorld>>(world) else {
+        return
+    }
     {
         let view: [collide.MoveWorld] = std.Box.view_of_mut<collide.MoveWorld>(mut bx)
         collide.SectionStore.set_block(
-            mut view[0].sections, dim.to_u32(), x.to_i64(), y.to_i64(), z.to_i64(),
-            (shape & 0xFFFFi32).to_u16(),
+            mut view[0].sections, dim.to_u32(), x.to_i64(), y.to_i64(), z.to_i64(), id,
         )
     }
-    rt_box_put<collide.MoveWorld>(world, move bx)
+    let _: Option<std.Box<collide.MoveWorld>> = std.hot.try_box_put<std.Box<collide.MoveWorld>>(world, move bx)
 }
 
-/// C ABI: forgets the sections `min_y..=max_y` of one chunk.
+/// C ABI: forgets the sections `min_y..=max_y` of one chunk, clamped to the store's Y range.
 @export("marrow_move_drop")
 pub fn c_move_drop(world: u64, dim: i32, x: i32, z: i32, min_y: i32, max_y: i32) {
-    if world == 0u64 || dim < 0i32 || min_y < -512i32 || max_y > 511i32 {
+    if world == 0u64 || dim < 0i32 || min_y > max_y {
         return
     }
-    let bx: std.Box<collide.MoveWorld> = rt_box_take<collide.MoveWorld>(world)
+    let lo: i64 = if min_y.to_i64() < MIN_SECTION_Y { MIN_SECTION_Y } else { min_y.to_i64() }
+    let hi: i64 = if max_y.to_i64() > MAX_SECTION_Y { MAX_SECTION_Y } else { max_y.to_i64() }
+    if lo > hi {
+        return
+    }
+    let .Some(bx) = std.hot.try_box_take<std.Box<collide.MoveWorld>>(world) else {
+        return
+    }
     {
         let view: [collide.MoveWorld] = std.Box.view_of_mut<collide.MoveWorld>(mut bx)
-        let y: i64 = min_y.to_i64()
-        while y <= max_y.to_i64() {
+        let y: i64 = lo
+        while y <= hi {
             collide.SectionStore.remove(mut view[0].sections, dim.to_u32(), x.to_i64(), y, z.to_i64())
             y += 1i64
         }
     }
-    rt_box_put<collide.MoveWorld>(world, move bx)
+    let _: Option<std.Box<collide.MoveWorld>> = std.hot.try_box_put<std.Box<collide.MoveWorld>>(world, move bx)
 }
 
 /// C ABI: works out one move. `m` holds `MOVE_WORDS` values.
-/// Returns `MOVE_DONE`, `MOVE_MISSING` or `MOVE_DECLINED`.
+/// Returns `MOVE_DECLINED` (`0`), `MOVE_DONE` (`1`) or `MOVE_MISSING` (`2`).
 @export("marrow_move")
 pub fn c_move(world: u64, mut m: [f64]) -> i32 {
     if world == 0u64 || m.len() < MOVE_WORDS || !(m[11] >= 0.0f64 && m[11] < 1024.0f64) {
         return MOVE_DECLINED
     }
-    let bx: std.Box<collide.MoveWorld> = rt_box_take<collide.MoveWorld>(world)
+    let .Some(bx) = std.hot.try_box_take<std.Box<collide.MoveWorld>>(world) else {
+        return MOVE_DECLINED
+    }
     let out: collide.MoveOutcome = {
         let view: [collide.MoveWorld] = std.Box.view_of_mut<collide.MoveWorld>(mut bx)
         collide.MoveWorld.resolve(
@@ -132,7 +173,7 @@ pub fn c_move(world: u64, mut m: [f64]) -> i32 {
             m[10] != 0.0f64,
         )
     }
-    rt_box_put<collide.MoveWorld>(world, move bx)
+    let _: Option<std.Box<collide.MoveWorld>> = std.hot.try_box_put<std.Box<collide.MoveWorld>>(world, move bx)
     match out {
         .Moved(x, y, z) => {
             m[12] = x
@@ -152,18 +193,21 @@ pub fn c_move(world: u64, mut m: [f64]) -> i32 {
 
 test "move world: shapes, missing sections, block changes and bad handles" {
     let w: u64 = c_move_new()
+    assert w != 0u64
     let unit: [f64; 2] = [0.0f64, 1.0f64]
     let half: [f64; 2] = [0.0f64, 0.5f64]
     let one: [u8; 1] = [1u8]
+    let two: [u8; 2] = [1u8, 1u8]
     let slab: i32 = c_move_shape(w, unit, half, unit, one)
     assert slab == 2i32
     assert c_move_shape(w, half, unit, one_cut(), one) == -1i32
+    assert c_move_shape(w, unit, unit, unit, two) == -1i32
     let m: [f64; 15] = [0.0f64; 15]
     move_input(mut m)
     let filled: u64 = 0u64
     while c_move(w, mut m) == MOVE_MISSING {
         let none: [u16; 0] = []
-        assert c_move_section(w, 0i32, m[12].to_i32(), m[13].to_i32(), m[14].to_i32(), none) == 0i32
+        assert c_move_section(w, 0i64, m[12].to_i64(), m[13].to_i64(), m[14].to_i64(), none) == 1i32
         filled += 1u64
         assert filled < 9u64
     }
@@ -174,20 +218,35 @@ test "move world: shapes, missing sections, block changes and bad handles" {
     assert c_move(w, mut m) == MOVE_MISSING
     let ids: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
     ids[4u64 * 256u64 + 5u64 * 16u64 + 5u64] = slab.to_u16()
-    assert c_move_section(w, 0i32, 0i32, 0i32, 0i32, ids) == 0i32
+    assert c_move_section(w, 0i64, 0i64, 0i64, 0i64, ids) == 1i32
     assert c_move(w, mut m) == MOVE_DONE && m[13] == -0.5f64
-    // Now a change in place, then a dropped chunk.
+    // Now a change in place, out-of-range shapes clamped to SHAPE_UNKNOWN, then a clamped drop.
     c_move_block(w, 0i32, 5i32, 4i32, 5i32, 1i32)
     assert c_move(w, mut m) == MOVE_DONE && m[13] == 0.0f64
     c_move_block(w, 0i32, 5i32, 4i32, 5i32, 0xFFFFi32)
     assert c_move(w, mut m) == MOVE_DECLINED
-    c_move_drop(w, 0i32, 0i32, 0i32, -5i32, 20i32)
+    c_move_block(w, 0i32, 5i32, 4i32, 5i32, 0x1_0001i32)
+    assert c_move(w, mut m) == MOVE_DECLINED
+    c_move_block(w, 0i32, 5i32, 4i32, 5i32, -1i32)
+    assert c_move(w, mut m) == MOVE_DECLINED
+    c_move_drop(w, 0i32, 0i32, 0i32, -1000i32, 1000i32)
     assert c_move(w, mut m) == MOVE_MISSING
+    let none: [u16; 0] = []
+    assert c_move_section(w, -1i64, 0i64, 0i64, 0i64, none) == 0i32
+    assert c_move_section(w, 1024i64, 0i64, 0i64, 0i64, none) == 0i32
     m[11] = -1.0f64
     assert c_move(w, mut m) == MOVE_DECLINED
+    m[11] = 0.0f64
     assert c_move(0u64, mut m) == MOVE_DECLINED
+    // Double-free and use-after-free fail closed without trapping.
+    c_move_free(w)
     c_move_free(w)
     c_move_free(0u64)
+    assert c_move(w, mut m) == MOVE_DECLINED
+    assert c_move_shape(w, unit, half, unit, one) == -1i32
+    assert c_move_section(w, 0i64, 0i64, 0i64, 0i64, none) == 0i32
+    c_move_block(w, 0i32, 5i32, 4i32, 5i32, 1i32)
+    c_move_drop(w, 0i32, 0i32, 0i32, -5i32, 20i32)
 }
 
 priv fn one_cut() -> [f64; 1] {

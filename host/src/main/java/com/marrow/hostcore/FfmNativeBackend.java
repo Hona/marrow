@@ -166,8 +166,8 @@ final class FfmNativeBackend implements NativeBackend {
             SymbolLookup lib = SymbolLookup.libraryLookup(path, Arena.global());
             Linker linker = Linker.nativeLinker();
 
-            // critical(false) is applied strictly to marrow_abi_version because it is a guaranteed
-            // constant-return leaf (wire.ABI_VERSION) with no locks, I/O, OpenGL, or upcalls.
+            // critical(false) is applied strictly to short, lock-free leaf calls with no I/O or
+            // upcalls: marrow_abi_version here, plus marrow_move and marrow_move_block in bindMoves.
             // marrow_dispatch and all other marrow_* downcalls intentionally stay non-critical:
             // marrow_dispatch acquires runtime reentrancy/state locks, invokes OpenGL drivers,
             // performs filesystem or clock calls, and executes mod/shader hooks that can run longer
@@ -231,11 +231,12 @@ final class FfmNativeBackend implements NativeBackend {
                 );
             }
 
+            MoveHandles fnMoves = bindMoves(linker, lib);
             this.handles = new Handles(
                 fnAbi, fnInit, fnShutdown, fnDispatch, fnResize, fnPoll,
                 fnReload, fnMmap, fnQuery, fnSetCfg, fnThreadEnter, fnThreadLeave, fnLastTrap
             );
-            this.moves = bindMoves(linker, lib);
+            this.moves = fnMoves;
             this.bound.set(true);
             return true;
         } catch (Throwable t) {
@@ -266,7 +267,7 @@ final class FfmNativeBackend implements NativeBackend {
                 JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG,
                 JAVA_LONG, JAVA_LONG)),
             linker.downcallHandle(lib.findOrThrow("marrow_move_section"), FunctionDescriptor.of(
-                JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_LONG)),
+                JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG)),
             linker.downcallHandle(lib.findOrThrow("marrow_move_block"), FunctionDescriptor.ofVoid(
                 JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT), leaf),
             linker.downcallHandle(lib.findOrThrow("marrow_move_drop"), FunctionDescriptor.ofVoid(
@@ -306,14 +307,16 @@ final class FfmNativeBackend implements NativeBackend {
     @Override
     public int moveShape(long world, long cutsAddr, int nx, int ny, int nz, long cellsAddr, int cells) {
         MoveHandles h = this.moves;
-        if (h == null) {
+        if (h == null || world == 0L || cutsAddr == 0L || cellsAddr == 0L
+            || nx < 2 || ny < 2 || nz < 2 || cells <= 0) {
             return -1;
         }
         long ys = cutsAddr + 8L * nx;
         long zs = ys + 8L * ny;
         try {
-            return (int) h.shape.invokeExact(
+            int rc = (int) h.shape.invokeExact(
                 world, cutsAddr, (long) nx, ys, (long) ny, zs, (long) nz, cellsAddr, (long) cells);
+            return rc >= 2 ? rc : -1;
         } catch (Throwable t) {
             handleError("moveShape", t);
             return -1;
@@ -323,11 +326,12 @@ final class FfmNativeBackend implements NativeBackend {
     @Override
     public boolean moveSection(long world, int dim, int x, int y, int z, long idsAddr, int count) {
         MoveHandles h = this.moves;
-        if (h == null) {
+        if (h == null || world == 0L || count < 0 || (count > 0 && idsAddr == 0L)) {
             return false;
         }
         try {
-            return (int) h.section.invokeExact(world, dim, x, y, z, idsAddr, (long) count) == 0;
+            return (int) h.section.invokeExact(
+                world, (long) dim, (long) x, (long) y, (long) z, idsAddr, (long) count) == 1;
         } catch (Throwable t) {
             handleError("moveSection", t);
             return false;
@@ -363,14 +367,14 @@ final class FfmNativeBackend implements NativeBackend {
     @Override
     public int move(long world, long addr) {
         MoveHandles h = this.moves;
-        if (h == null) {
-            return 2;
+        if (h == null || world == 0L || addr == 0L) {
+            return 0;
         }
         try {
             return (int) h.move.invokeExact(world, addr, 15L);
         } catch (Throwable t) {
             handleError("move", t);
-            return 2;
+            return 0;
         }
     }
 

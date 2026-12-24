@@ -85,11 +85,11 @@ public interface NativeBackend {
 
     /**
      * Works out one move from the {@code 15} doubles at {@code addr}; see
-     * {@code packages/runtime/moves.blood}. Returns {@code 0} done, {@code 1} section missing,
-     * {@code 2} declined.
+     * {@code packages/runtime/moves.blood}. Returns {@code 0} declined (also the value returned if
+     * a native entry traps), {@code 1} done, or {@code 2} section missing.
      */
     default int move(long world, long addr) {
-        return 2;
+        return 0;
     }
 
     default int takeLastTrap() {

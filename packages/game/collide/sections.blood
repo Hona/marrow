@@ -73,6 +73,9 @@ pub fn SectionStore.put(mut s: SectionStore, dim: u32, x: i64, y: i64, z: i64, i
         return true
     }
     let slot: u32 = if s.free.is_empty() {
+        if s.pages.len() >= SLOT_UNCACHED.to_u64() {
+            return false
+        }
         s.pages.push(Vec.filled<u16>(SECTION_BLOCKS, SHAPE_AIR))
         (s.pages.len() - 1u64).to_u32()
     } else {

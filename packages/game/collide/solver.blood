@@ -12,6 +12,9 @@ pub const SHAPE_AIR: u16 = 0u16
 /// Shape id of a full cube. Always present in a `ShapeTable`.
 pub const SHAPE_CUBE: u16 = 1u16
 
+/// Reserved shape id for a block the host must answer itself. Never returned by `ShapeTable.add`.
+pub const SHAPE_UNKNOWN: u16 = 0xFFFFu16
+
 /// Most cells a shape may have along one axis (blocks are modelled in sixteenths).
 pub const MAX_SHAPE_CELLS: u64 = 32u64
 
@@ -86,7 +89,7 @@ priv fn cuts_ok(c: [f64]) -> bool {
 /// Adds a shape cut at `xs`, `ys` and `zs` (rising, relative to the block) and returns its id.
 /// `solid` holds one flag per cell, ordered `(x * ny + y) * nz + z`. Returns `.None` on malformed input.
 pub fn ShapeTable.add(mut t: ShapeTable, xs: [f64], ys: [f64], zs: [f64], solid: [bool]) -> Option<u16> {
-    if !cuts_ok(xs) || !cuts_ok(ys) || !cuts_ok(zs) || t.infos.len() > 65_535u64 {
+    if !cuts_ok(xs) || !cuts_ok(ys) || !cuts_ok(zs) || t.infos.len() >= SHAPE_UNKNOWN.to_u64() {
         return .None
     }
     let nx: u64 = xs.len() - 1u64
@@ -200,6 +203,10 @@ priv fn clamp_cell(v: i64, lo: i64, hi: i64) -> i64 {
 
 /// Returns `true` when a solid cell of `s` at block `(x, y, z)` overlaps `b` by more than `COLLIDE_EPS`.
 priv fn shape_touches(t: ShapeTable, s: ShapeInfo, x: f64, y: f64, z: f64, b: Aabb) -> bool {
+    // Matches Shapes.create(AABB), which returns an empty shape when any side is below 1e-7.
+    if b.max_x - b.min_x < COLLIDE_EPS || b.max_y - b.min_y < COLLIDE_EPS || b.max_z - b.min_z < COLLIDE_EPS {
+        return false
+    }
     let cy: u64 = s.cuts + s.nx + 1u64
     let cz: u64 = cy + s.ny + 1u64
     let x1: i64 = clamp_cell(cut_at(t.cuts, s.cuts, s.nx, x, b.max_x - COLLIDE_EPS), -1i64, s.nx.to_i64() - 1i64)
@@ -242,7 +249,9 @@ priv fn collect_hits(w: SectionStore, t: ShapeTable, dim: u32, b: Aabb, mut m: M
     let sx1: i64 = x1 >> 4i64
     let sy1: i64 = y1 >> 4i64
     let sz1: i64 = z1 >> 4i64
-    if sx1 - sx0 > 2i64 || sy1 - sy0 > 2i64 || sz1 - sz0 > 2i64 {
+    if sx1 - sx0 > 2i64 || sy1 - sy0 > 2i64 || sz1 - sz0 > 2i64
+        || !section_ok(dim, sx0, sy0, sz0) || !section_ok(dim, sx1, sy1, sz1)
+    {
         return .Declined
     }
     // Fast path: move stays inside a single section.
@@ -267,12 +276,17 @@ priv fn collect_hits(w: SectionStore, t: ShapeTable, dim: u32, b: Aabb, mut m: M
                 while x <= x1 {
                     let id: u16 = page[row + (x & 15i64).to_u64()]
                     let out: u32 = rim + if x == x0 || x == x1 { 1u32 } else { 0u32 }
-                    if id == SHAPE_AIR || out > 1u32 {
+                    if id == SHAPE_AIR || out >= 3u32 {
                         x += 1i64
                         continue
                     }
+                    // Unknown shapes (such as moving pistons) are still checked on two-rim edges.
                     if id.to_u64() >= t.infos.len() {
                         return .Declined
+                    }
+                    if out == 2u32 {
+                        x += 1i64
+                        continue
                     }
                     let s: ShapeInfo = t.infos[id.to_u64()]
                     if out == 1u32 && !s.tall {
@@ -354,13 +368,18 @@ priv fn collect_hits(w: SectionStore, t: ShapeTable, dim: u32, b: Aabb, mut m: M
                 while x <= end {
                     let id: u16 = page[row + (x & 15i64).to_u64()]
                     let out: u32 = rim + if x == x0 || x == x1 { 1u32 } else { 0u32 }
-                    // On two or more rims at once the game never looks.
-                    if id == SHAPE_AIR || out > 1u32 {
+                    // Three-rim corners are never checked; two-rim edges only check moving pistons.
+                    if id == SHAPE_AIR || out >= 3u32 {
                         x += 1i64
                         continue
                     }
+                    // Unknown shapes (such as moving pistons) are still checked on two-rim edges.
                     if id.to_u64() >= t.infos.len() {
                         return .Declined
+                    }
+                    if out == 2u32 {
+                        x += 1i64
+                        continue
                     }
                     let s: ShapeInfo = t.infos[id.to_u64()]
                     // Outside the box on one axis only tall shapes can reach in.
@@ -523,15 +542,15 @@ priv fn move_through_hits(t: ShapeTable, m: MoveScratch, b: Aabb, dx: f64, dy: f
     if m.hit_count == 0u64 {
         return (dx, dy, dz)
     }
-    let ry: f64 = if dy == 0.0f64 { dy } else { sweep_hits(t, m, b, 1u32, dy) }
+    let ry: f64 = if dy == 0.0f64 { 0.0f64 } else { sweep_hits(t, m, b, 1u32, dy) }
     let cur: Aabb = Aabb.offset(b, 0.0f64, ry, 0.0f64)
     if std.f64.abs(dx) < std.f64.abs(dz) {
         let rz: f64 = sweep_hits(t, m, cur, 2u32, dz)
-        let rx: f64 = if dx == 0.0f64 { dx } else { sweep_hits(t, m, Aabb.offset(cur, 0.0f64, 0.0f64, rz), 0u32, dx) }
+        let rx: f64 = if dx == 0.0f64 { 0.0f64 } else { sweep_hits(t, m, Aabb.offset(cur, 0.0f64, 0.0f64, rz), 0u32, dx) }
         (rx, ry, rz)
     } else {
-        let rx: f64 = if dx == 0.0f64 { dx } else { sweep_hits(t, m, cur, 0u32, dx) }
-        let rz: f64 = if dz == 0.0f64 { dz } else { sweep_hits(t, m, Aabb.offset(cur, rx, 0.0f64, 0.0f64), 2u32, dz) }
+        let rx: f64 = if dx == 0.0f64 { 0.0f64 } else { sweep_hits(t, m, cur, 0u32, dx) }
+        let rz: f64 = if dz == 0.0f64 { 0.0f64 } else { sweep_hits(t, m, Aabb.offset(cur, rx, 0.0f64, 0.0f64), 2u32, dz) }
         (rx, ry, rz)
     }
 }
@@ -618,7 +637,7 @@ pub fn move_with_step(
     {
         return .Declined
     }
-    if dx == 0.0f64 && dy == 0.0f64 && dz == 0.0f64 {
+    if dx * dx + dy * dy + dz * dz == 0.0f64 {
         return .Moved(dx, dy, dz)
     }
     match collect_hits(w, t, dim, swept_box(b, dx, dy, dz), mut m) {

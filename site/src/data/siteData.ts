@@ -33,8 +33,8 @@ export const LOOK_BY_ID = Object.fromEntries(
 // packages/core/pack/lib.blood (MAX_SECTIONS), and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
 export const SITE_COUNTS = {
   cliCommands: 47,
-  workspacePackages: 66,
-  workspaceEdges: 256,
+  workspacePackages: 67,
+  workspaceEdges: 258,
   hooks: 46,
   sdkV2Opcodes: 226,
   hostCoreSuites: 21,
