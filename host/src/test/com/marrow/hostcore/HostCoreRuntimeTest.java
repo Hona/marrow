@@ -76,6 +76,7 @@ public final class HostCoreRuntimeTest {
             testIssue314WorldMetaAndServerAddress(tmp);
             testIssue351BlockAcksCodecTrackerAndGating(tmp);
             testIssue368WorldIdentityCodecPersistenceAndSpoofBlock(tmp);
+            testIssue359LodBridgeCodecRingsAndProps(tmp);
             testIssue336ClientCommandHookAndIsolation(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
@@ -6559,6 +6560,156 @@ public final class HostCoreRuntimeTest {
             throw new AssertionError("findStringWithHash failed for " + target + ": got " + s.hashCode());
         }
         return s;
+    }
+
+    private static void testIssue359LodBridgeCodecRingsAndProps(Path tmp) throws Exception {
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i359: ABI_SCHEMA_HASH preserved");
+        checkEq(0x3144_4C4D, LodBridgeCodec.MLD1_MAGIC, "i359: MLD1 magic");
+        checkEq(0x314D_474D, LodBridgeCodec.MGM1_MAGIC, "i359: MGM1 magic");
+        checkEq(80, LodBridgeCodec.DESC_BYTES, "i359: desc 80 B");
+        checkEq(96, LodBridgeCodec.UPSERT_HEADER_BYTES, "i359: upsert hdr 96 B");
+        checkEq(84, LodBridgeCodec.MEM_INFO_WIRE_BYTES, "i359: mem info 84 B");
+        checkEq(100, LodBridgeCodec.MGM1_MEM_INFO_BYTES, "i359: MGM1 mem info 100 B");
+
+        // 1. MLD1 round-trips and validation.
+        LodBridgeCodec.RegionDesc d = new LodBridgeCodec.RegionDesc(
+            0xDEAD_BEEF_0000_0001L, -1,
+            LodBridgeCodec.PASS_TRANSLUCENT, LodBridgeCodec.FMT_QUAD_V16, 7,
+            LodBridgeCodec.FLAG_HIDDEN | LodBridgeCodec.FLAG_AUTO_SEAM_MASK | LodBridgeCodec.FLAG_DOUBLE_SIDED,
+            29_999_990.5, -64.0, -29_999_980.25,
+            2.0f, 0.5f, -1.0f, 0.0f, -2.0f, 256.0f, 384.0f, 256.0f, 64.0f, 4096.0f
+        );
+        byte[] verts = new byte[64];
+        for (int i = 0; i < verts.length; i++) verts[i] = (byte) (i * 3 + 1);
+        byte[] buf = new byte[256];
+        int upLen = LodBridgeCodec.encodeUpsert(buf, 0, 5, d, verts, 0, verts.length);
+        checkEq(160, upLen, "i359: upsert len");
+        check(LodBridgeCodec.hasValidMld1Header(buf, 0, upLen), "i359: valid MLD1 header");
+        checkEq(LodBridgeCodec.OP_UPSERT, LodBridgeCodec.getIntLE(buf, 4), "i359: op upsert");
+        checkEq(5, LodBridgeCodec.getIntLE(buf, 8), "i359: mod slot");
+        checkEq(64, LodBridgeCodec.getIntLE(buf, 12), "i359: vert bytes");
+        check(d.equals(LodBridgeCodec.decodeDesc(buf, LodBridgeCodec.MLD1_HEADER_BYTES)), "i359: desc round-trip");
+        check(LodBridgeCodec.isValidUpsert(d, 64), "i359: valid quad upsert");
+        check(LodBridgeCodec.isValidUpsert(d, LodBridgeCodec.MAX_UPSERT_BYTES), "i359: max 16 MiB quad");
+        check(!LodBridgeCodec.isValidUpsert(d, 0), "i359: empty rejected");
+        check(!LodBridgeCodec.isValidUpsert(d, 48), "i359: 48 B rejected for quad");
+        check(!LodBridgeCodec.isValidUpsert(d, LodBridgeCodec.MAX_UPSERT_BYTES + 64), "i359: >16 MiB rejected");
+
+        LodBridgeCodec.RegionDesc dTri = new LodBridgeCodec.RegionDesc(
+            0L, 0, 0, LodBridgeCodec.FMT_TRI_V16, 0, 0, 0, 0, 0, 1f, 1f, 0, 0, 0, 1, 1, 1, 0f, 0f);
+        check(LodBridgeCodec.isValidUpsert(dTri, 48), "i359: id=0 tri 48 B valid");
+        check(!LodBridgeCodec.isValidUpsert(dTri, 64), "i359: tri 64 B rejected");
+        LodBridgeCodec.RegionDesc dBad = new LodBridgeCodec.RegionDesc(
+            0L, 0, 0, 0, 0, 8, Double.NaN, 0, 0, 1f, 1f, 0, 0, 0, 1, 1, 1, 0f, 0f);
+        check(!LodBridgeCodec.isValidUpsert(dBad, 64), "i359: bad flag/NaN rejected");
+        checkEq(-1, LodBridgeCodec.encodeUpsert(new byte[159], 0, 0, d, verts, 0, 64), "i359: short dst");
+
+        checkEq(24, LodBridgeCodec.encodeRemove(buf, 0, 3, 99L), "i359: remove len");
+        checkEq(99L, LodBridgeCodec.getLongLE(buf, 16), "i359: remove id");
+        checkEq(32, LodBridgeCodec.encodeSetVisible(buf, 0, 3, 99L, true, 0.25f), "i359: setVisible len");
+        checkEq(1, LodBridgeCodec.getIntLE(buf, 12), "i359: setVisible flag");
+        check(Float.intBitsToFloat(LodBridgeCodec.getIntLE(buf, 24)) == 0.25f, "i359: setVisible fade");
+        checkEq(16, LodBridgeCodec.encodeClearMod(buf, 0, 7), "i359: clearMod len");
+        checkEq(16, LodBridgeCodec.encodeClearAll(buf, 0), "i359: clearAll len");
+        checkEq(LodBridgeCodec.ALL_SLOTS, LodBridgeCodec.getIntLE(buf, 8), "i359: clearAll sentinel");
+
+        // 2. MGM1 MEM_INFO round-trip.
+        byte[] mb = new byte[LodBridgeCodec.MGM1_MEM_INFO_BYTES];
+        checkEq(100, LodBridgeCodec.encodeMemInfo(
+            mb, 0, 4, 16L << 30, 3L << 30, 2L << 30, 1234L, 567L, 64L << 20, 8192L,
+            16 << 20, 42, 30, 9_876_543_210L,
+            LodBridgeCodec.GPU_MEM_FLAG_OS_BUDGET | LodBridgeCodec.GPU_MEM_FLAG_UNIFIED
+        ), "i359: encodeMemInfo");
+        LodBridgeCodec.MemInfo mi = LodBridgeCodec.decodeMemInfo(mb, 0, 100);
+        check(mi != null && mi.worldEpoch() == 4 && mi.deviceBudgetBytes() == (16L << 30)
+            && mi.lodTrisDrawn() == 9_876_543_210L && mi.flags() == 3 && mi.reserved() == 0,
+            "i359: decodeMemInfo");
+        check(LodBridgeCodec.decodeMemInfo(mb, 0, 99) == null, "i359: truncated MGM1 rejected");
+
+        // 3. Budget calculation & property parsing.
+        checkEq(512L << 20, LodBridgeCodec.computeLodBudgetBytes(0L, null), "i359: fallback 512 MiB");
+        checkEq(1L << 30, LodBridgeCodec.computeLodBudgetBytes(2L << 30, null), "i359: half of 2 GiB");
+        checkEq(2L << 30, LodBridgeCodec.computeLodBudgetBytes(16L << 30, null), "i359: capped at 2 GiB");
+        checkEq(1024L << 20, LodBridgeCodec.computeLodBudgetBytes(16L << 30, "1024"), "i359: override 1024 MiB");
+        checkEq(16L << 20, LodBridgeCodec.computeLodBudgetBytes(16L << 30, "4"), "i359: override clamped min 16 MiB");
+        checkEq(2L << 30, LodBridgeCodec.computeLodBudgetBytes(16L << 30, "bad"), "i359: invalid override ignored");
+        checkEq(16 << 20, LodBridgeCodec.parseUploadBudgetBytes(null), "i359: default upload 16 MiB");
+        checkEq(32 << 20, LodBridgeCodec.parseUploadBudgetBytes("32"), "i359: upload 32 MiB");
+        checkEq(16 << 20, LodBridgeCodec.parseUploadBudgetBytes("-5"), "i359: invalid upload ignored");
+
+        // 4. HostCoreRuntime lazy rings, dedicated-server gating, and known host-only properties.
+        for (boolean dedicated : new boolean[] { false, true }) {
+            MockBackend b = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(
+                b, tmp.resolve(dedicated ? "i359-srv" : "i359-cli"), HostAbi.MC_26_4_1, true, false, dedicated
+            );
+            try {
+                rt.init(1L);
+                checkEq(0L, rt.lodCmdRingAddress(), "i359: lodCmd lazy (unallocated at init)");
+                checkEq(0L, rt.gpuMetaRingAddress(), "i359: gpuMeta lazy (unallocated at init)");
+                checkEq(-1, rt.peekLodCommandLength(), "i359: peek empty when unallocated");
+                checkEq(0L, rt.lodCmdRingUsedBytes(), "i359: used 0 when unallocated");
+                check(!rt.isRenderCapActive(), "i359: render cap off initially");
+
+                rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_RENDER);
+                rt.syncHooksMask();
+                if (dedicated) {
+                    check(!rt.isRenderCapActive(), "i359: render cap false on dedicated server");
+                    check(rt.lodCmdRing() == null, "i359: lodCmd null on dedicated server");
+                    check(rt.gpuMetaRing() == null, "i359: gpuMeta null on dedicated server");
+                    check(!rt.publishGpuMetaRecord(mb, 0, mb.length), "i359: publishGpuMeta blocked on server");
+                } else {
+                    check(rt.isRenderCapActive(), "i359: render cap active on client");
+                    OffHeapRegion cmdReg = rt.lodCmdRing();
+                    OffHeapRegion metaReg = rt.gpuMetaRing();
+                    check(cmdReg != null && cmdReg.byteSize() == DualSpscRing.totalBytesForCapacity(32L << 20),
+                        "i359: lodCmd 32 MiB");
+                    check(metaReg != null && metaReg.byteSize() == DualSpscRing.totalBytesForCapacity(64L << 10),
+                        "i359: gpuMeta 64 KiB");
+                    check(b.configs.containsKey(HostCoreRuntime.CFG_LOD_CMD_RING), "i359: lodCmd published");
+                    check(b.configs.containsKey(HostCoreRuntime.CFG_GPU_META_RING), "i359: gpuMeta published");
+
+                    DualSpscRing cmdRing = DualSpscRing.attach(cmdReg);
+                    byte[] clr = new byte[16];
+                    LodBridgeCodec.encodeClearMod(clr, 0, 2);
+                    check(cmdRing.tryPush(clr), "i359: push MLD1");
+                    checkEq(16, rt.peekLodCommandLength(), "i359: peek 16 B");
+                    checkEq(20L, rt.lodCmdRingUsedBytes(), "i359: used 20 B (4+16)");
+                    byte[] out = new byte[64];
+                    checkEq(16, rt.pollLodCommand(out), "i359: poll 16 B");
+                    checkEq(LodBridgeCodec.OP_CLEAR_MOD, LodBridgeCodec.getIntLE(out, 4), "i359: polled op");
+                    checkEq(-1, rt.peekLodCommandLength(), "i359: empty after poll");
+
+                    check(rt.publishGpuMetaRecord(mb, 0, mb.length), "i359: publish MGM1");
+                    DualSpscRing metaRing = DualSpscRing.attach(metaReg);
+                    byte[] mp = new byte[128];
+                    checkEq(100, metaRing.tryPop(mp), "i359: pop MGM1");
+                    check(LodBridgeCodec.decodeMemInfo(mp, 0, 100) != null, "i359: popped MGM1 valid");
+
+                    // Known host-only marrow.lod.* properties stay silent and are not forwarded; typo warns.
+                    java.util.Properties props = new java.util.Properties();
+                    props.setProperty(LodBridgeCodec.PROP_MAX_VRAM_MB, "1024");
+                    props.setProperty(LodBridgeCodec.PROP_UPLOAD_BUDGET_MB, "8");
+                    props.setProperty("marrow.lod.max_vram_bm", "512");
+                    ByteArrayOutputStream pb = new ByteArrayOutputStream();
+                    java.io.PrintStream prevErr = System.err;
+                    System.setErr(new java.io.PrintStream(pb, true, StandardCharsets.UTF_8));
+                    try {
+                        rt.forwardSystemProperties(props);
+                    } finally {
+                        System.setErr(prevErr);
+                    }
+                    String pt = pb.toString(StandardCharsets.UTF_8);
+                    check(!b.configs.containsKey("lod.max_vram_mb"), "i359: max_vram_mb not forwarded");
+                    check(!b.configs.containsKey("lod.upload_budget_mb"), "i359: upload_budget_mb not forwarded");
+                    check(!pt.contains("marrow.lod.max_vram_mb"), "i359: max_vram_mb no IGNORED_PROPERTY");
+                    check(!pt.contains("marrow.lod.upload_budget_mb"), "i359: upload_budget_mb no IGNORED_PROPERTY");
+                    check(pt.contains("marrow.lod.max_vram_bm"), "i359: typo warns");
+                }
+            } finally {
+                rt.shutdown();
+            }
+        }
     }
 
     private static void deleteRecursive(Path root) throws IOException {

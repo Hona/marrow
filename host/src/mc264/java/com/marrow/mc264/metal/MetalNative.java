@@ -64,6 +64,7 @@ public final class MetalNative {
         static final MethodHandle MAX_BUF_LEN = crit("msys_mtl_max_buffer_length", FunctionDescriptor.of(I64));
         static final MethodHandle MIN_UBO_ALIGN = crit("msys_mtl_min_uniform_alignment", FunctionDescriptor.of(I32));
         static final MethodHandle LIVE_COUNT = crit("msys_mtl_live_handle_count", FunctionDescriptor.of(I64));
+        static final MethodHandle MEMORY_INFO = optFn("msys_mtl_memory_info", FunctionDescriptor.of(I32, PTR, PTR, PTR));
         static final MethodHandle LAST_ERR = fn("msys_mtl_last_error", FunctionDescriptor.of(I32, PTR, I64));
 
         // Buffers.
@@ -151,6 +152,11 @@ public final class MetalNative {
         }
 
         @SuppressWarnings("restricted")
+        private static MethodHandle optFn(String name, FunctionDescriptor fd) {
+            return SYM.find(name).map(addr -> LK.downcallHandle(addr, fd)).orElse(null);
+        }
+
+        @SuppressWarnings("restricted")
         private static MethodHandle crit(String name, FunctionDescriptor fd) {
             MemorySegment addr = SYM.find(name).orElseThrow(() -> new UnsatisfiedLinkError("Missing symbol: " + name));
             return LK.downcallHandle(addr, fd, CRIT);
@@ -177,6 +183,11 @@ public final class MetalNative {
         MetalNative created = new MetalNative();
         instance = created;
         return created;
+    }
+
+    /** Returns the already-loaded {@link MetalNative} instance, or {@code null} if not loaded. */
+    public static MetalNative loadedInstance() {
+        return instance;
     }
 
     /** Maps a Renderpearl {@link GpuFormat} to {@code MsysMtlFormat} (0 when unsupported). */
@@ -239,6 +250,40 @@ public final class MetalNative {
     public long maxBufferLength() { try { return (long) Handles.MAX_BUF_LEN.invokeExact(); } catch (Throwable t) { throw wrap(t); } }
     public int minUniformAlignment() { try { return (int) Handles.MIN_UBO_ALIGN.invokeExact(); } catch (Throwable t) { throw wrap(t); } }
     public long liveHandleCount() { try { return (long) Handles.LIVE_COUNT.invokeExact(); } catch (Throwable t) { throw wrap(t); } }
+
+    /**
+     * Queries Metal device memory into {@code out3 = [budgetBytes, usedBytes, flags]}.
+     * Returns {@code false} (and zeroes {@code out3}) on older dylibs without
+     * {@code msys_mtl_memory_info} or when the device is not ready.
+     */
+    public boolean queryMemoryInfo(long[] out3) {
+        if (out3 == null || out3.length < 3) {
+            return false;
+        }
+        out3[0] = 0L;
+        out3[1] = 0L;
+        out3[2] = 0L;
+        MethodHandle mh = Handles.MEMORY_INFO;
+        if (mh == null) {
+            return false;
+        }
+        try {
+            MemorySegment seg = SCRATCH.get().seg;
+            MemorySegment pBudget = seg.asSlice(0, 8);
+            MemorySegment pUsed = seg.asSlice(8, 8);
+            MemorySegment pFlags = seg.asSlice(16, 4);
+            int rc = (int) mh.invokeExact(pBudget, pUsed, pFlags);
+            if (rc != OK) {
+                return false;
+            }
+            out3[0] = seg.get(I64, 0);
+            out3[1] = seg.get(I64, 8);
+            out3[2] = seg.get(I32, 16) & 0xFFFF_FFFFL;
+            return true;
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
 
     public String deviceName() { return readStr(Handles.DEVICE_NAME, 256); }
     public String lastError() { return readStr(Handles.LAST_ERR, 512); }

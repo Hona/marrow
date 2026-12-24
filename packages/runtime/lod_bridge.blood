@@ -1,0 +1,988 @@
+namespace runtime
+
+// Off-heap distant-terrain LOD command ring (`MLD1`, Blood -> Java, `marrow.lod_cmd_ring`)
+// and GPU metadata mirror ring (`MGM1`, Java -> Blood, `marrow.gpu_meta_ring`).
+//
+// All `upsert`, `remove`, `set_visible`, `clear_mod`, and `clear_all` commands travel strictly
+// FIFO over `marrow.lod_cmd_ring`. When the ring is full or unbound, `rt_lod_upsert` returns
+// `marrow.LOD_BUSY` without dropping, leaking, or mutating local accounting.
+
+/// Four-byte little-endian magic `"MLD1"` (`0x31444C4D`) for LOD command records.
+pub const MLD1_MAGIC: u32 = 0x3144_4C4Du32
+/// Fixed byte size of the common `MLD1` header (`magic: u32, op: u32, mod_slot: u32, arg0: u32`).
+pub const MLD1_HEADER_BYTES: u64 = 16u64
+/// `MLD1` opcode: insert or replace one LOD region (`96 + vert_bytes` bytes; `arg0 = vert_bytes`).
+pub const MLD1_OP_UPSERT: u32 = 1u32
+/// `MLD1` opcode: remove one LOD region (`24` bytes).
+pub const MLD1_OP_REMOVE: u32 = 2u32
+/// `MLD1` opcode: update visibility and fade (`32` bytes; `arg0 = visible ? 1 : 0`).
+pub const MLD1_OP_SET_VISIBLE: u32 = 3u32
+/// `MLD1` opcode: remove all LOD regions owned by `mod_slot` (`16` bytes).
+pub const MLD1_OP_CLEAR_MOD: u32 = 4u32
+/// `MLD1` opcode: remove all LOD regions across all mods (`16` bytes; `mod_slot = 0xFFFF_FFFF`).
+pub const MLD1_OP_CLEAR_ALL: u32 = 5u32
+
+/// Byte size of an `MLD1_OP_UPSERT` header (`16 B` common header + `80 B` `LodRegionDesc`).
+pub const MLD1_UPSERT_HEADER_BYTES: u64 = 96u64
+/// Exact byte size of an `MLD1_OP_REMOVE` record.
+pub const MLD1_REMOVE_BYTES: u64 = 24u64
+/// Exact byte size of an `MLD1_OP_SET_VISIBLE` record.
+pub const MLD1_SET_VISIBLE_BYTES: u64 = 32u64
+/// Exact byte size of an `MLD1_OP_CLEAR_MOD` or `MLD1_OP_CLEAR_ALL` record.
+pub const MLD1_CLEAR_BYTES: u64 = 16u64
+/// Sentinel `mod_slot` written in `MLD1_OP_CLEAR_ALL` records.
+pub const MLD1_ALL_SLOTS: u32 = 0xFFFF_FFFFu32
+/// Bytes reserved in `marrow.lod_cmd_ring` (when `cap >= 64 KiB`) so `UPSERT` cannot starve clears/removes.
+pub const MLD1_CTRL_RESERVE_BYTES: u64 = 8192u64
+
+/// Four-byte little-endian magic `"MGM1"` (`0x314D474D`) for GPU metadata mirror records.
+pub const MGM1_MAGIC: u32 = 0x314D_474Du32
+/// Fixed byte size of the common `MGM1` header (`magic: u32, op: u32`).
+pub const MGM1_HEADER_BYTES: u64 = 8u64
+/// `MGM1` opcode: GPU memory and LOD renderer telemetry snapshot (`100` bytes).
+pub const MGM1_OP_MEM_INFO: u32 = 1u32
+/// Exact byte size of an `MGM1_OP_MEM_INFO` record (`8 B` hdr + `world_epoch: u32` + `pad: u32` + `84 B` `GpuMemoryInfo`).
+pub const MGM1_MEM_INFO_BYTES: u64 = 100u64
+/// Maximum byte size accepted when draining a single `MGM1` record.
+pub const MGM1_MAX_RECORD_BYTES: u64 = 4096u64
+/// Maximum `MGM1` records drained in one sync call.
+pub const RT_GPU_META_DRAIN_MAX: u32 = 128u32
+
+/// Chunk size (bytes) used by the leaf streaming copier for large `lod_upsert` payloads.
+priv const LOD_STREAM_CHUNK_BYTES: u64 = 4096u64
+
+/// Ownership key `(mod_slot, region_id)` for one live LOD region.
+@derive(Copy, Eq, Hash)
+pub struct LodRegionKey {
+    /// Owning mod slot (`0..MAX_MOD_SLOTS`).
+    pub mod_slot: u32
+    /// Mod-local region identifier.
+    pub id: u64
+}
+
+/// Compact runtime-side LOD region accounting and `MGM1` mirror state stored on `HostBridge`.
+///
+/// Kept small (no large inline arrays; `Vec`s allocate lazily on first `lod_upsert`) for `BLD-042`.
+pub struct LodBridgeState {
+    /// Live `(mod_slot, id) -> vert_bytes` table (capped at `marrow.LOD_MAX_REGIONS`).
+    pub regions: Map<LodRegionKey, u32>
+    /// Per-slot live vertex bytes (empty until first `lod_upsert`, then length `MAX_MOD_SLOTS`).
+    pub slot_used_bytes: Vec<u64>
+    /// Per-slot live region counts (empty until first `lod_upsert`, then length `MAX_MOD_SLOTS`).
+    pub slot_region_count: Vec<u32>
+    /// Total live vertex bytes across all slots.
+    pub total_used_bytes: u64
+    /// Total live regions across all slots.
+    pub total_regions: u32
+    /// `true` once a local `lod_*` mutation ran in the current `world_epoch`.
+    pub local_touched: bool
+    /// `true` when an `MLD1_OP_CLEAR_ALL` must be flushed before any further `MLD1` command.
+    pub pending_clear_all: bool
+    /// 256-bit mask of mod slots with a pending `MLD1_OP_CLEAR_MOD` to flush in order.
+    pub pending_clear_slots: [u64; 4]
+    /// Latest `GpuMemoryInfo` snapshot received from `marrow.gpu_meta_ring`.
+    pub host_mem: marrow.GpuMemoryInfo
+    /// `true` once at least one `MGM1_OP_MEM_INFO` record has been applied.
+    pub has_host_mem: bool
+    /// Latest non-zero host `world_epoch` observed from `MGM1_OP_MEM_INFO` (`0` before first snapshot).
+    pub world_epoch: u32
+}
+
+/// Creates an empty `LodBridgeState` with zero heap allocations.
+pub fn rt_lod_state_new() -> LodBridgeState {
+    let mem: marrow.GpuMemoryInfo = marrow.gpu_memory_info_empty()
+    mem.lod_budget_bytes = marrow.LOD_DEFAULT_FALLBACK_BUDGET_BYTES
+    mem.upload_budget_per_frame = marrow.LOD_DEFAULT_UPLOAD_BUDGET_BYTES
+    LodBridgeState {
+        regions: Map.new<LodRegionKey, u32>(),
+        slot_used_bytes: Vec.new<u64>(),
+        slot_region_count: Vec.new<u32>(),
+        total_used_bytes: 0u64,
+        total_regions: 0u32,
+        local_touched: false,
+        pending_clear_all: false,
+        pending_clear_slots: [0u64; 4],
+        host_mem: mem,
+        has_host_mem: false,
+        world_epoch: 0u32,
+    }
+}
+
+priv fn lod_ensure_slot_vecs(mut st: LodBridgeState) {
+    let n: u64 = MAX_MOD_SLOTS.to_u64()
+    if st.slot_used_bytes.len() < n {
+        while st.slot_used_bytes.len() < n {
+            st.slot_used_bytes.push(0u64)
+        }
+    }
+    if st.slot_region_count.len() < n {
+        while st.slot_region_count.len() < n {
+            st.slot_region_count.push(0u32)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lod_has_pending_clears(st: LodBridgeState) -> bool {
+    st.pending_clear_all
+        || st.pending_clear_slots[0u64] != 0u64
+        || st.pending_clear_slots[1u64] != 0u64
+        || st.pending_clear_slots[2u64] != 0u64
+        || st.pending_clear_slots[3u64] != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lod_mark_pending_clear_slot(mut st: LodBridgeState, slot: u32) {
+    if slot >= MAX_MOD_SLOTS || st.pending_clear_all {
+        return
+    }
+    let word: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    st.pending_clear_slots[word] = st.pending_clear_slots[word] | bit
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lod_effective_budget(st: LodBridgeState) -> u64 {
+    if st.has_host_mem && st.host_mem.lod_budget_bytes > 0u64 {
+        st.host_mem.lod_budget_bytes
+    } else {
+        marrow.LOD_DEFAULT_FALLBACK_BUDGET_BYTES
+    }
+}
+
+priv fn lod_drop_local_all(mut st: LodBridgeState) {
+    st.regions.clear()
+    let i: u64 = 0u64
+    while i < st.slot_used_bytes.len() {
+        st.slot_used_bytes[i] = 0u64
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < st.slot_region_count.len() {
+        st.slot_region_count[j] = 0u32
+        j += 1u64
+    }
+    st.total_used_bytes = 0u64
+    st.total_regions = 0u32
+}
+
+priv fn lod_drop_local_slot(mut st: LodBridgeState, slot: u32) -> u32 {
+    if slot >= MAX_MOD_SLOTS {
+        return 0u32
+    }
+    let si: u64 = slot.to_u64()
+    if si >= st.slot_region_count.len() || st.slot_region_count[si] == 0u32 {
+        return 0u32
+    }
+    let to_drop: Vec<LodRegionKey> = Vec.with_capacity<LodRegionKey>(st.slot_region_count[si].to_u64())
+    let keys: [LodRegionKey] = st.regions.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i].mod_slot == slot {
+            to_drop.push(keys[i])
+        }
+        i += 1u64
+    }
+    let removed: u32 = 0u32
+    let k: u64 = 0u64
+    while k < to_drop.len() {
+        if st.regions.remove(to_drop[k]) is .Some(vb) {
+            let vbu: u64 = vb.to_u64()
+            st.total_used_bytes = if st.total_used_bytes >= vbu { st.total_used_bytes - vbu } else { 0u64 }
+            if st.total_regions > 0u32 {
+                st.total_regions -= 1u32
+            }
+            removed += 1u32
+        }
+        k += 1u64
+    }
+    if si < st.slot_used_bytes.len() {
+        st.slot_used_bytes[si] = 0u64
+    }
+    st.slot_region_count[si] = 0u32
+    removed
+}
+
+/// Encodes the 96-byte `MLD1_OP_UPSERT` header into `out[0..96]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mld1_encode_upsert_hdr(
+    mut out: [u8],
+    mod_slot: u32,
+    desc: marrow.LodRegionDesc,
+    vert_bytes: u32,
+) -> bool {
+    if out.len() < MLD1_UPSERT_HEADER_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MLD1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MLD1_OP_UPSERT)
+    wire.put_u32_le(mut out, 8u64, mod_slot)
+    wire.put_u32_le(mut out, 12u64, vert_bytes)
+    marrow.encode_lod_region_desc(mut out[MLD1_HEADER_BYTES..MLD1_UPSERT_HEADER_BYTES], desc)
+}
+
+/// Encodes a 24-byte `MLD1_OP_REMOVE` record into `out[0..24]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mld1_encode_remove(mut out: [u8], mod_slot: u32, id: u64) -> bool {
+    if out.len() < MLD1_REMOVE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MLD1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MLD1_OP_REMOVE)
+    wire.put_u32_le(mut out, 8u64, mod_slot)
+    wire.put_u32_le(mut out, 12u64, 0u32)
+    wire.put_u64_le(mut out, 16u64, id)
+    true
+}
+
+/// Encodes a 32-byte `MLD1_OP_SET_VISIBLE` record into `out[0..32]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mld1_encode_set_visible(
+    mut out: [u8],
+    mod_slot: u32,
+    id: u64,
+    visible: bool,
+    fade: f32,
+) -> bool {
+    if out.len() < MLD1_SET_VISIBLE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MLD1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MLD1_OP_SET_VISIBLE)
+    wire.put_u32_le(mut out, 8u64, mod_slot)
+    wire.put_u32_le(mut out, 12u64, if visible { 1u32 } else { 0u32 })
+    wire.put_u64_le(mut out, 16u64, id)
+    wire.put_f32_le(mut out, 24u64, fade)
+    wire.put_u32_le(mut out, 28u64, 0u32)
+    true
+}
+
+/// Encodes a 16-byte `MLD1_OP_CLEAR_MOD` record into `out[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mld1_encode_clear_mod(mut out: [u8], mod_slot: u32) -> bool {
+    if out.len() < MLD1_CLEAR_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MLD1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MLD1_OP_CLEAR_MOD)
+    wire.put_u32_le(mut out, 8u64, mod_slot)
+    wire.put_u32_le(mut out, 12u64, 0u32)
+    true
+}
+
+/// Encodes a 16-byte `MLD1_OP_CLEAR_ALL` record into `out[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mld1_encode_clear_all(mut out: [u8]) -> bool {
+    if out.len() < MLD1_CLEAR_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MLD1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MLD1_OP_CLEAR_ALL)
+    wire.put_u32_le(mut out, 8u64, MLD1_ALL_SLOTS)
+    wire.put_u32_le(mut out, 12u64, 0u32)
+    true
+}
+
+/// Encodes a 100-byte `MGM1_OP_MEM_INFO` record into `out[0..100]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mgm1_encode_mem_info(mut out: [u8], world_epoch: u32, info: marrow.GpuMemoryInfo) -> bool {
+    if out.len() < MGM1_MEM_INFO_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MGM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MGM1_OP_MEM_INFO)
+    wire.put_u32_le(mut out, 8u64, world_epoch)
+    wire.put_u32_le(mut out, 12u64, 0u32)
+    marrow.encode_gpu_memory_info(mut out[16u64..MGM1_MEM_INFO_BYTES], info)
+}
+
+/// Validates and applies one `MGM1` record to `st`. Unknown future `MGM1` ops return `false` cleanly.
+pub fn rt_gpu_meta_apply_record(mut st: LodBridgeState, src: [u8]) -> bool {
+    if src.len() < MGM1_HEADER_BYTES || wire.get_u32_le(src, 0u64) != MGM1_MAGIC {
+        return false
+    }
+    let op: u32 = wire.get_u32_le(src, 4u64)
+    if op == MGM1_OP_MEM_INFO {
+        if src.len() != MGM1_MEM_INFO_BYTES {
+            return false
+        }
+        let epoch: u32 = wire.get_u32_le(src, 8u64)
+        let .Some(info) = marrow.decode_gpu_memory_info(src[16u64..MGM1_MEM_INFO_BYTES]) else {
+            return false
+        }
+        if epoch != 0u32 && st.world_epoch != 0u32 && epoch != st.world_epoch {
+            lod_drop_local_all(mut st)
+            st.pending_clear_all = false
+            st.pending_clear_slots = [0u64; 4]
+            st.local_touched = false
+        }
+        if epoch != 0u32 {
+            st.world_epoch = epoch
+        }
+        st.host_mem = info
+        st.has_host_mem = true
+        return true
+    }
+    false
+}
+
+priv fn lod_ring_valid_cap(ring_addr: u64, ring_len: u64) -> u64 needs { sys.SysC } {
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u64
+    }
+    let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u64
+    }
+    cap
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lod_upsert_reserve_for_cap(cap: u64) -> u64 {
+    if cap >= 65536u64 { MLD1_CTRL_RESERVE_BYTES } else { 0u64 }
+}
+
+// Non-dropping push of `hdr || body` into `marrow.lod_cmd_ring`, keeping `reserve` bytes free.
+// Does NOT increment `RING_OFF_DROPPED` when full because callers return `LOD_BUSY` / `false`.
+priv fn lod_ring_try_push_slice(
+    ring_addr: u64,
+    ring_len: u64,
+    hdr: [u8],
+    body: [u8],
+    reserve: u64,
+) -> bool needs { sys.SysC } {
+    let cap: u64 = lod_ring_valid_cap(ring_addr, ring_len)
+    if cap == 0u64 {
+        return false
+    }
+    let max_payload: u64 = cap - DUAL_RING_PREFIX_BYTES
+    if hdr.len() > max_payload || body.len() > max_payload - hdr.len() {
+        return false
+    }
+    let payload_len: u64 = hdr.len() + body.len()
+    let total: u64 = DUAL_RING_PREFIX_BYTES + payload_len
+    let need: u64 = std.u64.saturating_add(total, reserve)
+    if need > cap {
+        return false
+    }
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
+    let used: u64 = u64_wrap_sub(head, tail)
+    if used > cap || cap - used < need {
+        return false
+    }
+    let mask: u64 = cap - 1u64
+    let data_base: u64 = ring_addr + wire.RING_HEADER_BYTES
+    let pos: u64 = head & mask
+    dual_ring_write_prefix(data_base, cap, mask, pos, payload_len.to_u32())
+    let p: u64 = (pos + DUAL_RING_PREFIX_BYTES) & mask
+    p = dual_ring_write_bytes(data_base, cap, mask, p, hdr)
+    let _p: u64 = dual_ring_write_bytes(data_base, cap, mask, p, body)
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_HEAD, u64_wrap_add(head, total))
+    true
+}
+
+// Leaf streaming push of `hdr || [src_addr .. src_addr + body_len)` with a 4 KiB stack chunk
+// and zero heap allocation (avoids copying up to 16 MiB into a temporary `Vec<u8>`).
+priv fn lod_ring_try_push_from_addr(
+    ring_addr: u64,
+    ring_len: u64,
+    hdr: [u8],
+    src_addr: u64,
+    body_len: u64,
+    reserve: u64,
+) -> bool needs { sys.SysC } {
+    if body_len > 0u64 && (src_addr == 0u64 || src_addr > std.u64.MAX - body_len) {
+        return false
+    }
+    let cap: u64 = lod_ring_valid_cap(ring_addr, ring_len)
+    if cap == 0u64 {
+        return false
+    }
+    let max_payload: u64 = cap - DUAL_RING_PREFIX_BYTES
+    if hdr.len() > max_payload || body_len > max_payload - hdr.len() {
+        return false
+    }
+    let payload_len: u64 = hdr.len() + body_len
+    let total: u64 = DUAL_RING_PREFIX_BYTES + payload_len
+    let need: u64 = std.u64.saturating_add(total, reserve)
+    if need > cap {
+        return false
+    }
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
+    let used: u64 = u64_wrap_sub(head, tail)
+    if used > cap || cap - used < need {
+        return false
+    }
+    let mask: u64 = cap - 1u64
+    let data_base: u64 = ring_addr + wire.RING_HEADER_BYTES
+    let pos: u64 = head & mask
+    dual_ring_write_prefix(data_base, cap, mask, pos, payload_len.to_u32())
+    let p: u64 = (pos + DUAL_RING_PREFIX_BYTES) & mask
+    p = dual_ring_write_bytes(data_base, cap, mask, p, hdr)
+    let chunk: [u8; 4096] = [0u8; 4096]
+    let off: u64 = 0u64
+    while off < body_len {
+        let rem: u64 = body_len - off
+        let n: u64 = if rem < LOD_STREAM_CHUNK_BYTES { rem } else { LOD_STREAM_CHUNK_BYTES }
+        sys.SysC.msys_mem_copy(src_addr + off, mut chunk[0u64..n])
+        p = dual_ring_write_bytes(data_base, cap, mask, p, chunk[0u64..n])
+        off += n
+    }
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_HEAD, u64_wrap_add(head, total))
+    true
+}
+
+/// Refreshes cached `MLD1` and `MGM1` ring descriptors when `marrow_set_config` updates either key.
+pub fn rt_lod_refresh_cfg_key(mut b: HostBridge, key: str, val: str) {
+    if key == CFG_LOD_CMD_RING {
+        rt_refresh_menu_ring_cfg(
+            .Some(val.clone()),
+            mut b.lod_cmd_ring_cfg,
+            mut b.lod_cmd_ring_addr,
+            mut b.lod_cmd_ring_len,
+        )
+    } else if key == CFG_GPU_META_RING {
+        rt_refresh_menu_ring_cfg(
+            .Some(val.clone()),
+            mut b.gpu_meta_ring_cfg,
+            mut b.gpu_meta_ring_addr,
+            mut b.gpu_meta_ring_len,
+        )
+    }
+}
+
+priv fn lod_refresh_cmd_ring_from_cfg(mut b: HostBridge) {
+    let cfg_opt: Option<str> = b.config.lookup(CFG_LOD_CMD_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.lod_cmd_ring_cfg,
+        mut b.lod_cmd_ring_addr,
+        mut b.lod_cmd_ring_len,
+    )
+}
+
+/// Drains up to `max_records` `MGM1` records from `ring_addr` into `st`.
+pub fn rt_drain_gpu_meta_ring(
+    mut st: LodBridgeState,
+    ring_addr: u64,
+    ring_len: u64,
+    max_records: u32,
+) -> u32 needs { sys.SysC } {
+    if max_records == 0u32 || lod_ring_valid_cap(ring_addr, ring_len) == 0u64 {
+        return 0u32
+    }
+    let first_len: i64 = dual_ring_peek_len(ring_addr)
+    if first_len == DUAL_RING_EMPTY || first_len == DUAL_RING_CORRUPT {
+        return 0u32
+    }
+    let small: [u8; 256] = [0u8; 256]
+    let buf: Vec<u8> = Vec.new<u8>()
+    let applied: u32 = 0u32
+    let seen: u32 = 0u32
+    let cur_len: i64 = first_len
+    while seen < max_records && cur_len >= 0i64 {
+        seen += 1u32
+        let rec_len: u64 = cur_len.to_u64()
+        if rec_len < MGM1_HEADER_BYTES || rec_len > MGM1_MAX_RECORD_BYTES {
+            let drop_buf: [u8; 0] = []
+            let _d: i64 = dual_ring_pop(ring_addr, mut drop_buf)
+        } else if rec_len <= 256u64 {
+            let got: i64 = dual_ring_pop(ring_addr, mut small[0u64..rec_len])
+            if got == cur_len {
+                if rt_gpu_meta_apply_record(mut st, small[0u64..rec_len]) {
+                    applied += 1u32
+                }
+            } else if got == DUAL_RING_CORRUPT {
+                break
+            }
+        } else {
+            while buf.len() < rec_len {
+                buf.push(0u8)
+            }
+            let bv = buf.view_of_mut()
+            let got: i64 = dual_ring_pop(ring_addr, mut bv[0u64..rec_len])
+            if got == cur_len {
+                if rt_gpu_meta_apply_record(mut st, buf.view_of()[0u64..rec_len]) {
+                    applied += 1u32
+                }
+            } else if got == DUAL_RING_CORRUPT {
+                break
+            }
+        }
+        cur_len = dual_ring_peek_len(ring_addr)
+    }
+    applied
+}
+
+/// Drains `b.lod` GPU metadata from the cached `gpu_meta_ring_addr` without a config map lookup.
+pub fn rt_drain_gpu_meta_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    if b.gpu_meta_ring_addr == 0u64 {
+        return 0u32
+    }
+    let applied: u32 = rt_drain_gpu_meta_ring(
+        mut b.lod,
+        b.gpu_meta_ring_addr,
+        b.gpu_meta_ring_len,
+        RT_GPU_META_DRAIN_MAX,
+    )
+    if applied == 0u32
+        && b.diag_ring_addr != 0u64
+        && dual_ring_peek_len(b.gpu_meta_ring_addr) == DUAL_RING_CORRUPT
+    {
+        let _d: bool = dual_ring_diag_push(
+            b.diag_ring_addr,
+            DIAG_SEV_WARN,
+            DIAG_NO_MOD_SLOT,
+            "GPU_META_RING_CORRUPT",
+            "corrupt header or record framing in marrow.gpu_meta_ring",
+        )
+    }
+    applied
+}
+
+/// Refreshes `CFG_GPU_META_RING` and drains queued `MGM1` records into `b.lod`.
+pub fn rt_sync_gpu_meta_from_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    let cfg_opt: Option<str> = b.config.lookup(CFG_GPU_META_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.gpu_meta_ring_cfg,
+        mut b.gpu_meta_ring_addr,
+        mut b.gpu_meta_ring_len,
+    )
+    rt_drain_gpu_meta_if_bound(mut b)
+}
+
+/// Drops all LOD regions owned by `slot` locally and schedules an `MLD1_OP_CLEAR_MOD` flush.
+/// Safe to call from pure slot-reset paths without `sys.SysC`.
+pub fn rt_lod_clear_slot(mut b: HostBridge, slot: u32) -> u32 {
+    if slot >= MAX_MOD_SLOTS {
+        return 0u32
+    }
+    let removed: u32 = lod_drop_local_slot(mut b.lod, slot)
+    if removed > 0u32 {
+        b.lod.local_touched = true
+        lod_mark_pending_clear_slot(mut b.lod, slot)
+    }
+    removed
+}
+
+/// Drops all LOD regions owned by slots `[base_slot, base_slot + count)` and schedules clears.
+pub fn rt_lod_clear_range(mut b: HostBridge, base_slot: u32, count: u32) -> u32 {
+    if base_slot >= MAX_MOD_SLOTS || count == 0u32 {
+        return 0u32
+    }
+    let max_n: u32 = MAX_MOD_SLOTS - base_slot
+    let lim: u32 = if count < max_n { count } else { max_n }
+    let total: u32 = 0u32
+    let i: u32 = 0u32
+    while i < lim {
+        total += rt_lod_clear_slot(mut b, base_slot + i)
+        i += 1u32
+    }
+    total
+}
+
+/// Drops all LOD regions across every mod slot locally, optionally scheduling `MLD1_OP_CLEAR_ALL`.
+pub fn rt_lod_clear_all(mut b: HostBridge, emit_host_clear: bool) {
+    let had_any: bool = b.lod.total_regions > 0u32 || lod_has_pending_clears(b.lod)
+    lod_drop_local_all(mut b.lod)
+    b.lod.pending_clear_slots = [0u64; 4]
+    if emit_host_clear && (had_any || b.lod_cmd_ring_addr != 0u64) {
+        b.lod.pending_clear_all = true
+        b.lod.local_touched = true
+    } else {
+        b.lod.pending_clear_all = false
+        b.lod.local_touched = false
+    }
+}
+
+/// Flushes any pending `MLD1_OP_CLEAR_ALL` / `MLD1_OP_CLEAR_MOD` records onto `marrow.lod_cmd_ring`.
+/// Returns the number of records pushed.
+pub fn rt_flush_pending_lod(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if !lod_has_pending_clears(b.lod) {
+        return 0u64
+    }
+    if b.lod_cmd_ring_addr == 0u64 {
+        lod_refresh_cmd_ring_from_cfg(mut b)
+    }
+    let ring_addr: u64 = b.lod_cmd_ring_addr
+    let ring_len: u64 = b.lod_cmd_ring_len
+    if lod_ring_valid_cap(ring_addr, ring_len) == 0u64 {
+        return 0u64
+    }
+    let rec: [u8; 16] = [0u8; 16]
+    let empty: [u8; 0] = []
+    let pushed: u64 = 0u64
+    if b.lod.pending_clear_all {
+        let _ok: bool = rt_mld1_encode_clear_all(mut rec)
+        if !lod_ring_try_push_slice(ring_addr, ring_len, rec, empty, 0u64) {
+            return pushed
+        }
+        b.lod.pending_clear_all = false
+        b.lod.pending_clear_slots = [0u64; 4]
+        return 1u64
+    }
+    let w: u64 = 0u64
+    while w < 4u64 {
+        let mask: u64 = b.lod.pending_clear_slots[w]
+        if mask != 0u64 {
+            let bit_idx: u32 = 0u32
+            while bit_idx < 64u32 {
+                let bit: u64 = 1u64 << bit_idx.to_u64()
+                if (mask & bit) != 0u64 {
+                    let slot: u32 = (w.to_u32() << 6u32) | bit_idx
+                    let _ok: bool = rt_mld1_encode_clear_mod(mut rec, slot)
+                    if !lod_ring_try_push_slice(ring_addr, ring_len, rec, empty, 0u64) {
+                        return pushed
+                    }
+                    b.lod.pending_clear_slots[w] = b.lod.pending_clear_slots[w] & (std.u64.MAX ^ bit)
+                    pushed += 1u64
+                }
+                bit_idx += 1u32
+            }
+        }
+        w += 1u64
+    }
+    pushed
+}
+
+priv fn lod_upsert_precheck(
+    mut b: HostBridge,
+    mod_slot: u32,
+    desc: marrow.LodRegionDesc,
+    vert_bytes: u64,
+) -> (u32, u64, bool, u64) needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS || !marrow.lod_upsert_args_ok(desc, vert_bytes) {
+        return (marrow.LOD_BAD_ARG, 0u64, false, 0u64)
+    }
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    if b.lod_cmd_ring_addr == 0u64 {
+        lod_refresh_cmd_ring_from_cfg(mut b)
+    }
+    let _fl: u64 = rt_flush_pending_lod(mut b)
+    if lod_has_pending_clears(b.lod) {
+        return (marrow.LOD_BUSY, 0u64, false, 0u64)
+    }
+    let key: LodRegionKey = LodRegionKey { mod_slot: mod_slot, id: desc.id }
+    let (exists, old_bytes): (bool, u64) = match b.lod.regions.lookup(key) {
+        .Some(prev) => (true, prev.to_u64()),
+        .None => (false, 0u64),
+    }
+    if !exists && b.lod.total_regions >= marrow.LOD_MAX_REGIONS {
+        return (marrow.LOD_OVER_BUDGET, 0u64, false, 0u64)
+    }
+    let base_used: u64 = if b.lod.total_used_bytes >= old_bytes {
+        b.lod.total_used_bytes - old_bytes
+    } else {
+        0u64
+    }
+    let budget: u64 = lod_effective_budget(b.lod)
+    if vert_bytes > budget || base_used > budget - vert_bytes {
+        return (marrow.LOD_OVER_BUDGET, 0u64, false, 0u64)
+    }
+    let cap: u64 = lod_ring_valid_cap(b.lod_cmd_ring_addr, b.lod_cmd_ring_len)
+    if cap == 0u64 {
+        return (marrow.LOD_BUSY, 0u64, false, 0u64)
+    }
+    (marrow.LOD_OK, old_bytes, exists, lod_upsert_reserve_for_cap(cap))
+}
+
+priv fn lod_upsert_commit(
+    mut st: LodBridgeState,
+    mod_slot: u32,
+    id: u64,
+    vert_bytes: u64,
+    old_bytes: u64,
+    exists: bool,
+) {
+    lod_ensure_slot_vecs(mut st)
+    let key: LodRegionKey = LodRegionKey { mod_slot: mod_slot, id: id }
+    st.regions.insert(key, vert_bytes.to_u32())
+    let si: u64 = mod_slot.to_u64()
+    let prev_slot: u64 = st.slot_used_bytes[si]
+    let base_slot: u64 = if prev_slot >= old_bytes { prev_slot - old_bytes } else { 0u64 }
+    st.slot_used_bytes[si] = base_slot + vert_bytes
+    let base_total: u64 = if st.total_used_bytes >= old_bytes { st.total_used_bytes - old_bytes } else { 0u64 }
+    st.total_used_bytes = base_total + vert_bytes
+    if !exists {
+        st.slot_region_count[si] += 1u32
+        st.total_regions += 1u32
+    }
+    st.local_touched = true
+}
+
+/// Enqueues one `MLD1_OP_UPSERT` from a slice `verts_16b`, returning a `marrow.LOD_*` status code.
+pub fn rt_lod_upsert(
+    mut b: HostBridge,
+    mod_slot: u32,
+    desc: marrow.LodRegionDesc,
+    verts_16b: [u8],
+) -> u32 needs { sys.SysC } {
+    let vb: u64 = verts_16b.len()
+    let (rc, old_bytes, exists, reserve): (u32, u64, bool, u64) =
+        lod_upsert_precheck(mut b, mod_slot, desc, vb)
+    if rc != marrow.LOD_OK {
+        return rc
+    }
+    let hdr: [u8; 96] = [0u8; 96]
+    let _ok: bool = rt_mld1_encode_upsert_hdr(mut hdr, mod_slot, desc, vb.to_u32())
+    if !lod_ring_try_push_slice(b.lod_cmd_ring_addr, b.lod_cmd_ring_len, hdr, verts_16b, reserve) {
+        return marrow.LOD_BUSY
+    }
+    lod_upsert_commit(mut b.lod, mod_slot, desc.id, vb, old_bytes, exists)
+    marrow.LOD_OK
+}
+
+/// Enqueues one `MLD1_OP_UPSERT` streaming `vert_bytes` directly from `verts_addr` into `MLD1`.
+pub fn rt_lod_upsert_from_addr(
+    mut b: HostBridge,
+    mod_slot: u32,
+    desc: marrow.LodRegionDesc,
+    verts_addr: u64,
+    vert_bytes: u64,
+) -> u32 needs { sys.SysC } {
+    let (rc, old_bytes, exists, reserve): (u32, u64, bool, u64) =
+        lod_upsert_precheck(mut b, mod_slot, desc, vert_bytes)
+    if rc != marrow.LOD_OK {
+        return rc
+    }
+    let hdr: [u8; 96] = [0u8; 96]
+    let _ok: bool = rt_mld1_encode_upsert_hdr(mut hdr, mod_slot, desc, vert_bytes.to_u32())
+    if !lod_ring_try_push_from_addr(
+        b.lod_cmd_ring_addr,
+        b.lod_cmd_ring_len,
+        hdr,
+        verts_addr,
+        vert_bytes,
+        reserve,
+    ) {
+        return marrow.LOD_BUSY
+    }
+    lod_upsert_commit(mut b.lod, mod_slot, desc.id, vert_bytes, old_bytes, exists)
+    marrow.LOD_OK
+}
+
+/// Enqueues one `MLD1_OP_REMOVE` for `(mod_slot, id)`. Returns `false` if absent or ring is full.
+pub fn rt_lod_remove(mut b: HostBridge, mod_slot: u32, id: u64) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS {
+        return false
+    }
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    if b.lod_cmd_ring_addr == 0u64 {
+        lod_refresh_cmd_ring_from_cfg(mut b)
+    }
+    let _fl: u64 = rt_flush_pending_lod(mut b)
+    if lod_has_pending_clears(b.lod) {
+        return false
+    }
+    let key: LodRegionKey = LodRegionKey { mod_slot: mod_slot, id: id }
+    if b.lod.regions.lookup(key).is_none() {
+        return false
+    }
+    let rec: [u8; 24] = [0u8; 24]
+    let empty: [u8; 0] = []
+    let _ok: bool = rt_mld1_encode_remove(mut rec, mod_slot, id)
+    if !lod_ring_try_push_slice(b.lod_cmd_ring_addr, b.lod_cmd_ring_len, rec, empty, 0u64) {
+        return false
+    }
+    if b.lod.regions.remove(key) is .Some(vb) {
+        let vbu: u64 = vb.to_u64()
+        let si: u64 = mod_slot.to_u64()
+        if si < b.lod.slot_used_bytes.len() {
+            let ps: u64 = b.lod.slot_used_bytes[si]
+            b.lod.slot_used_bytes[si] = if ps >= vbu { ps - vbu } else { 0u64 }
+        }
+        if si < b.lod.slot_region_count.len() && b.lod.slot_region_count[si] > 0u32 {
+            b.lod.slot_region_count[si] -= 1u32
+        }
+        b.lod.total_used_bytes = if b.lod.total_used_bytes >= vbu { b.lod.total_used_bytes - vbu } else { 0u64 }
+        if b.lod.total_regions > 0u32 {
+            b.lod.total_regions -= 1u32
+        }
+        b.lod.local_touched = true
+    }
+    true
+}
+
+/// Enqueues one `MLD1_OP_SET_VISIBLE` for `(mod_slot, id)`. Returns `false` if absent, non-finite, or full.
+pub fn rt_lod_set_visible(
+    mut b: HostBridge,
+    mod_slot: u32,
+    id: u64,
+    visible: bool,
+    fade: f32,
+) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS || !std.f32.is_finite(fade) {
+        return false
+    }
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    if b.lod_cmd_ring_addr == 0u64 {
+        lod_refresh_cmd_ring_from_cfg(mut b)
+    }
+    let _fl: u64 = rt_flush_pending_lod(mut b)
+    if lod_has_pending_clears(b.lod) {
+        return false
+    }
+    let key: LodRegionKey = LodRegionKey { mod_slot: mod_slot, id: id }
+    if b.lod.regions.lookup(key).is_none() {
+        return false
+    }
+    let cf: f32 = std.num.clamp(fade, 0.0f32, 1.0f32)
+    let rec: [u8; 32] = [0u8; 32]
+    let empty: [u8; 0] = []
+    let _ok: bool = rt_mld1_encode_set_visible(mut rec, mod_slot, id, visible, cf)
+    lod_ring_try_push_slice(b.lod_cmd_ring_addr, b.lod_cmd_ring_len, rec, empty, 0u64)
+}
+
+/// Enqueues `MLD1_OP_CLEAR_MOD` for `mod_slot` and drops its local accounting.
+pub fn rt_lod_clear(mut b: HostBridge, mod_slot: u32) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS {
+        return false
+    }
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    if b.lod_cmd_ring_addr == 0u64 {
+        lod_refresh_cmd_ring_from_cfg(mut b)
+    }
+    let _fl: u64 = rt_flush_pending_lod(mut b)
+    if lod_has_pending_clears(b.lod) {
+        return false
+    }
+    let si: u64 = mod_slot.to_u64()
+    let has_live: bool = si < b.lod.slot_region_count.len() && b.lod.slot_region_count[si] > 0u32
+    if !has_live {
+        return true
+    }
+    let rec: [u8; 16] = [0u8; 16]
+    let empty: [u8; 0] = []
+    let _ok: bool = rt_mld1_encode_clear_mod(mut rec, mod_slot)
+    if !lod_ring_try_push_slice(b.lod_cmd_ring_addr, b.lod_cmd_ring_len, rec, empty, 0u64) {
+        return false
+    }
+    let _removed: u32 = lod_drop_local_slot(mut b.lod, mod_slot)
+    b.lod.local_touched = true
+    true
+}
+
+/// Returns the latest `GpuMemoryInfo` snapshot with `mod_used_bytes` scoped to `mod_slot`.
+pub fn rt_lod_memory_info(mut b: HostBridge, mod_slot: u32) -> marrow.GpuMemoryInfo needs { sys.SysC } {
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    let out: marrow.GpuMemoryInfo = b.lod.host_mem
+    out.lod_budget_bytes = lod_effective_budget(b.lod)
+    if !b.lod.has_host_mem && out.upload_budget_per_frame == 0u32 {
+        out.upload_budget_per_frame = marrow.LOD_DEFAULT_UPLOAD_BUDGET_BYTES
+    }
+    if b.lod.local_touched || !b.lod.has_host_mem {
+        out.lod_used_bytes = b.lod.total_used_bytes
+        out.lod_regions_live = b.lod.total_regions
+    }
+    let si: u64 = mod_slot.to_u64()
+    out.mod_used_bytes = if si < b.lod.slot_used_bytes.len() {
+        b.lod.slot_used_bytes[si]
+    } else {
+        0u64
+    }
+    out.reserved = 0u32
+    out
+}
+
+/// Fast-path dispatcher for `OP_GPU_LOD_UPSERT` when `in_len > SVC_IN_STACK_BYTES`,
+/// streaming vertex bytes directly from `in_ptr` into `marrow.lod_cmd_ring` without a heap copy.
+pub fn rt_svc_dispatch_gpu_lod_upsert_raw(
+    bh: u64,
+    mod_slot: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let hdr_n: u64 = marrow.LOD_UPSERT_HDR_WIRE_BYTES
+    if in_len.to_u64() < hdr_n {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let hdr: [u8; 84] = [0u8; 84]
+    sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+    let decl: u64 = wire.get_u32_le(hdr, marrow.LOD_REGION_DESC_WIRE_BYTES).to_u64()
+    if decl != in_len.to_u64() - hdr_n {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < 4u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let .Some(desc) = marrow.decode_lod_region_desc(hdr[0u64..marrow.LOD_REGION_DESC_WIRE_BYTES]) else {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let rc: u32 = rt_lod_upsert_from_addr(mut b_sl[0u64], mod_slot, desc, in_ptr + hdr_n, decl)
+    svc_reply_u32(out_ptr, out_cap, rc)
+}
+
+/// Dispatches `Gpu` LOD and memory-info opcodes (`26..30`) in a dedicated frame for `BLD-042`.
+pub fn rt_svc_dispatch_gpu_lod(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_GPU_LOD_UPSERT {
+        let .Some((desc, decl)) = marrow.decode_lod_upsert_hdr(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let start: u64 = marrow.LOD_UPSERT_HDR_WIRE_BYTES
+        let rc: u32 = rt_lod_upsert(mut b_sl[0u64], mod_slot, desc, in_bytes[start..(start + decl)])
+        svc_reply_u32(out_ptr, out_cap, rc)
+    } else if op == marrow.OP_GPU_LOD_REMOVE {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let id: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let ok: bool = rt_lod_remove(mut b_sl[0u64], mod_slot, id)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_LOD_SET_VISIBLE {
+        let .Some((id, vis, fade)) = marrow.decode_lod_set_visible_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let ok: bool = rt_lod_set_visible(mut b_sl[0u64], mod_slot, id, vis, fade)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_LOD_CLEAR {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let ok: bool = rt_lod_clear(mut b_sl[0u64], mod_slot)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_MEMORY_INFO {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.GPU_MEMORY_INFO_WIRE_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let info: marrow.GpuMemoryInfo = rt_lod_memory_info(mut b_sl[0u64], mod_slot)
+        let out_buf: [u8; 84] = [0u8; 84]
+        let _ok: bool = marrow.encode_gpu_memory_info(mut out_buf, info)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}

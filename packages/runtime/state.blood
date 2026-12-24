@@ -112,6 +112,14 @@ pub const CFG_BLOCK_CHANGE_RING: str = "marrow.block_change_ring"
 /// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_WORLD_META_RING: str = "marrow.world_meta_ring"
 
+/// Config key carrying the host-published off-heap distant-terrain LOD command (`MLD1`)
+/// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_LOD_CMD_RING: str = "marrow.lod_cmd_ring"
+
+/// Config key carrying the host-published off-heap GPU metadata mirror (`MGM1`)
+/// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_GPU_META_RING: str = "marrow.gpu_meta_ring"
+
 /// Config key carrying the unsigned decimal `abi_vtable.SVC_BIT_*` mask advertised by the
 /// active host adapter for `Core.host_caps_mask` (empty resets to the `host_flags` default).
 pub const CFG_HOST_SVC_CAPS_MASK: str = "marrow.host_svc_caps_mask"
@@ -901,6 +909,20 @@ pub struct HostBridge {
     pub world_meta_ring_cfg: str
     /// Bounded mirrored per-dimension `WorldInfo` and chunk-indexed sign text state.
     pub world_meta: WorldMetaState
+    /// Cached off-heap `DualSpscRing` address parsed from `CFG_LOD_CMD_RING` (`0` when unset).
+    pub lod_cmd_ring_addr: u64
+    /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_LOD_CMD_RING`.
+    pub lod_cmd_ring_len: u64
+    /// Cached raw `CFG_LOD_CMD_RING` descriptor matching `(lod_cmd_ring_addr, lod_cmd_ring_len)`.
+    pub lod_cmd_ring_cfg: str
+    /// Cached off-heap `DualSpscRing` address parsed from `CFG_GPU_META_RING` (`0` when unset).
+    pub gpu_meta_ring_addr: u64
+    /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_GPU_META_RING`.
+    pub gpu_meta_ring_len: u64
+    /// Cached raw `CFG_GPU_META_RING` descriptor matching `(gpu_meta_ring_addr, gpu_meta_ring_len)`.
+    pub gpu_meta_ring_cfg: str
+    /// Persistent LOD region accounting and `MGM1` GPU memory mirror state.
+    pub lod: LodBridgeState
     /// Channel of the oldest unread packet, per `PacketArena` half (`0` client-bound, `1` server-bound).
     pub net_head_channel: [u64; 2]
     /// `time_ns` when `net_head_channel` reached the head or was last read, per half.
@@ -1462,6 +1484,13 @@ pub fn HostBridge.new() -> HostBridge {
         world_meta_ring_len: 0u64,
         world_meta_ring_cfg: "",
         world_meta: rt_world_meta_state_new(),
+        lod_cmd_ring_addr: 0u64,
+        lod_cmd_ring_len: 0u64,
+        lod_cmd_ring_cfg: "",
+        gpu_meta_ring_addr: 0u64,
+        gpu_meta_ring_len: 0u64,
+        gpu_meta_ring_cfg: "",
+        lod: rt_lod_state_new(),
         net_head_channel: [0u64; 2],
         net_head_since_ns: [0u64; 2],
     }

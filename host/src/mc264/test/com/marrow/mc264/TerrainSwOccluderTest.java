@@ -453,10 +453,239 @@ public final class TerrainSwOccluderTest {
         }
     }
 
+    private static void checkSpirvHeader(byte[] spv, String label) {
+        check(spv != null && spv.length >= 20 && (spv.length & 3) == 0, label + " length aligned >= 20");
+        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(spv).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        check(bb.getInt(0) == 0x0723_0203, label + " SPIR-V magic");
+        check(bb.getInt(4) == 0x0001_0000, label + " SPIR-V 1.0 version");
+        check(bb.getInt(12) > 0, label + " SPIR-V bound > 0");
+    }
+
+    private static com.marrow.hostcore.LodBridgeCodec.RegionDesc lodDesc(
+        long id, int dim, int pass, int fmt, int flags,
+        double ox, double oy, double oz, float minD, float maxD
+    ) {
+        return new com.marrow.hostcore.LodBridgeCodec.RegionDesc(
+            id, dim, pass, fmt, 2, flags,
+            ox, oy, oz, 1.0f, 1.0f,
+            0.0f, 0.0f, 0.0f, 16.0f, 16.0f, 16.0f,
+            minD, maxD
+        );
+    }
+
+    private static void testLodRendererMathAndShaders() {
+        // 1. Reversed-Z finite & infinite-far 6-plane frustum culling (looking down -Z, z in [0, 1]).
+        Matrix4f revZ = new Matrix4f().setPerspective((float) Math.toRadians(90.0), 1.0f, 1000.0f, 0.1f, true);
+        float[] planes = new float[24];
+        Mc264LodRenderer.extractFrustumPlanes(revZ, true, planes);
+        check(Mc264LodRenderer.isAabbInFrustum(planes, -8f, -8f, -100f, 8f, 8f, -80f), "lod frustum: ahead visible");
+        check(!Mc264LodRenderer.isAabbInFrustum(planes, -8f, -8f, 10f, 8f, 8f, 30f), "lod frustum: behind culled");
+        check(!Mc264LodRenderer.isAabbInFrustum(planes, 200f, -8f, -100f, 220f, 8f, -80f), "lod frustum: right culled");
+        check(!Mc264LodRenderer.isAabbInFrustum(planes, -220f, -8f, -100f, -200f, 8f, -80f), "lod frustum: left culled");
+        check(!Mc264LodRenderer.isAabbInFrustum(planes, -8f, 200f, -100f, 8f, 220f, -80f), "lod frustum: top culled");
+        check(!Mc264LodRenderer.isAabbInFrustum(planes, -8f, -220f, -100f, 8f, -200f, -80f), "lod frustum: bottom culled");
+        check(!Mc264LodRenderer.isAabbInFrustum(planes, -8f, -8f, -1200f, 8f, 8f, -1050f), "lod frustum: beyond far culled");
+        check(Mc264LodRenderer.isAabbInFrustum(planes, -8f, -8f, -10f, 8f, 8f, 10f), "lod frustum: straddling near kept");
+
+        // Infinite reversed-Z far plane: row2 = (0, 0, 0, near).
+        Matrix4f infRevZ = new Matrix4f(
+            1f, 0f, 0f, 0f,
+            0f, 1f, 0f, 0f,
+            0f, 0f, 0f, -1f,
+            0f, 0f, 0.05f, 0f
+        );
+        Mc264LodRenderer.extractFrustumPlanes(infRevZ, true, planes);
+        check(Mc264LodRenderer.isAabbInFrustum(planes, -16f, -16f, -32000f, 16f, 16f, -31900f), "lod inf revZ: 32km visible");
+        check(!Mc264LodRenderer.isAabbInFrustum(planes, -16f, -16f, 1f, 16f, 16f, 10f), "lod inf revZ: behind culled");
+
+        // 2. Distance band (double precision, no overflow at 30M blocks).
+        check(Mc264LodRenderer.isAabbInDistanceBand(100, 0, 0, 116, 16, 16, 50f, 200f), "lod dist: inside");
+        check(!Mc264LodRenderer.isAabbInDistanceBand(250, 0, 0, 266, 16, 16, 50f, 200f), "lod dist: beyond max");
+        check(!Mc264LodRenderer.isAabbInDistanceBand(0, 0, 0, 10, 10, 10, 50f, 200f), "lod dist: inside min");
+        check(Mc264LodRenderer.isAabbInDistanceBand(3.0e7, 0, 0, 3.0e7 + 16, 16, 16, 50f, 0f), "lod dist: unbounded max at 30M");
+        check(!Mc264LodRenderer.isAabbInDistanceBand(3.0e7, 0, 0, 3.0e7 + 16, 16, 16, 0f, 4096f), "lod dist: 30M culled");
+
+        // 3. f64 camera-relative origin (zero jitter at 30,000,000 blocks) and 32 B instance packing.
+        java.nio.ByteBuffer inst = java.nio.ByteBuffer.allocate(32).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        Mc264LodRenderer.putInstance32(
+            inst, 29_999_990.125, 64.5, -29_999_990.25,
+            29_999_990.0, 64.0, -29_999_990.0,
+            4.0f, 2.0f, 5, 0.75f, com.marrow.hostcore.LodBridgeCodec.FLAG_DOUBLE_SIDED
+        );
+        check(inst.position() == 32, "lod instance size 32 B");
+        check(inst.getFloat(0) == 0.125f, "lod f64 relX exact at 30M: " + inst.getFloat(0));
+        check(inst.getFloat(4) == 0.5f, "lod f64 relY exact");
+        check(inst.getFloat(8) == -0.25f, "lod f64 relZ exact at -30M: " + inst.getFloat(8));
+        check(inst.getFloat(12) == 4.0f && inst.getFloat(16) == 2.0f, "lod instance scales");
+        check(inst.getFloat(20) == 5.0f && inst.getFloat(24) == 0.75f, "lod instance lod/fade");
+        check(inst.getInt(28) == com.marrow.hostcore.LodBridgeCodec.FLAG_DOUBLE_SIDED, "lod instance flags");
+
+        // 4. Sequential u32 quad IBO (0, 1, 2, 2, 3, 0).
+        java.nio.ByteBuffer ibo = java.nio.ByteBuffer.allocate(2 * 6 * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        Mc264LodRenderer.fillSequentialQuadIndices(ibo, 2);
+        int[] expectIdx = { 0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4 };
+        for (int i = 0; i < expectIdx.length; i++) {
+            check(ibo.getInt(i * 4) == expectIdx[i], "lod quad ibo[" + i + "]");
+        }
+
+        // 5. Graceful memory-info queries when neither Vulkan nor Metal is initialized.
+        long[] mem3 = { 99L, 99L, 99L };
+        check(!RenderpearlVulkanAccel.queryMemoryInfo(mem3) && mem3[0] == 0L && mem3[1] == 0L && mem3[2] == 0L,
+            "vulkan queryMemoryInfo inactive zeroes out3");
+        mem3[0] = 99L; mem3[1] = 99L; mem3[2] = 99L;
+        check(!com.marrow.mc264.metal.MetalBackend.queryMemoryInfo(mem3) && mem3[0] == 0L && mem3[1] == 0L && mem3[2] == 0L,
+            "metal queryMemoryInfo unloaded zeroes out3");
+
+        // 6. Embedded SPIR-V header checks (always run) + shaderc compile/validate & MSL (when natives present).
+        byte[] vsSpv = Mc264LodRenderer.lodV16VertSpv();
+        byte[] fsSpv = Mc264LodRenderer.lodV16FragSpv();
+        byte[] fdSpv = Mc264LodRenderer.lodV16DitherFragSpv();
+        checkSpirvHeader(vsSpv, "lod_v16.vert");
+        checkSpirvHeader(fsSpv, "lod_v16.frag");
+        checkSpirvHeader(fdSpv, "lod_v16_dither.frag");
+
+        try {
+            var env = com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.TargetEnv.VULKAN_1_0;
+            com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.validateSpirv("lod_v16.vert", vsSpv, env);
+            com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.validateSpirv("lod_v16.frag", fsSpv, env);
+            com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.validateSpirv("lod_v16_dither.frag", fdSpv, env);
+            java.nio.file.Path vPath = java.nio.file.Path.of("host/src/mc264/shaders/lod_v16.vert");
+            java.nio.file.Path fPath = java.nio.file.Path.of("host/src/mc264/shaders/lod_v16.frag");
+            if (java.nio.file.Files.isRegularFile(vPath) && java.nio.file.Files.isRegularFile(fPath)) {
+                String vSrc = java.nio.file.Files.readString(vPath, java.nio.charset.StandardCharsets.UTF_8);
+                String fSrc = java.nio.file.Files.readString(fPath, java.nio.charset.StandardCharsets.UTF_8);
+                String fdSrc = fSrc.replaceFirst("#version 450", "#version 450\n#define LOD_DITHER 1");
+                byte[] cv = com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.compileSingle(
+                    "lod_v16.vert", com.mojang.renderpearl.api.pipeline.ShaderType.VERTEX, vSrc, null, env);
+                byte[] cf = com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.compileSingle(
+                    "lod_v16.frag", com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT, fSrc, null, env);
+                byte[] cfd = com.marrow.mc264.bloodstream.zip.BloodstreamShaderc.compileSingle(
+                    "lod_v16_dither.frag", com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT, fdSrc, null, env);
+                checkSpirvHeader(cv, "shaderc lod_v16.vert");
+                checkSpirvHeader(cf, "shaderc lod_v16.frag");
+                checkSpirvHeader(cfd, "shaderc lod_v16_dither.frag");
+                System.out.println("[TerrainSwOccluderTest] shaderc validated lod_v16 ("
+                    + cv.length + "/" + cf.length + "/" + cfd.length + " B)");
+            }
+        } catch (UnsatisfiedLinkError | NoClassDefFoundError | ExceptionInInitializerError skip) {
+            System.out.println("[TerrainSwOccluderTest] SKIP shaderc native validation: " + skip.getClass().getSimpleName());
+        } catch (Exception ex) {
+            throw new AssertionError("FAIL: lod_v16 shaderc validation failed", ex);
+        }
+
+        try {
+            var mv = com.marrow.mc264.metal.SpvcMslTranslator.translate(
+                java.nio.ByteBuffer.wrap(vsSpv), com.mojang.renderpearl.api.pipeline.ShaderType.VERTEX, "main", "lod_v16.vert");
+            var mf = com.marrow.mc264.metal.SpvcMslTranslator.translate(
+                java.nio.ByteBuffer.wrap(fsSpv), com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT, "main", "lod_v16.frag");
+            var mfd = com.marrow.mc264.metal.SpvcMslTranslator.translate(
+                java.nio.ByteBuffer.wrap(fdSpv), com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT, "main", "lod_v16_dither.frag");
+            check(!mv.source().isEmpty() && !mf.source().isEmpty() && !mfd.source().isEmpty(), "spvc MSL non-empty");
+            System.out.println("[TerrainSwOccluderTest] spvc MSL 3.0 translated lod_v16");
+        } catch (UnsatisfiedLinkError | NoClassDefFoundError | ExceptionInInitializerError skip) {
+            System.out.println("[TerrainSwOccluderTest] SKIP spvc native translation: " + skip.getClass().getSimpleName());
+        }
+
+        // 7. Full Mc264LodRenderer + vanilla TlsfAllocator lifecycle (requires LogUtils + slf4j on runtime CP).
+        boolean hasLogging = TerrainSwOccluderTest.class.getClassLoader().getResource("org/slf4j/Logger.class") != null
+            && TerrainSwOccluderTest.class.getClassLoader().getResource("com/mojang/logging/LogUtils.class") != null;
+        if (!hasLogging) {
+            System.out.println("[TerrainSwOccluderTest] SKIP TlsfAllocator lifecycle (slf4j/logging not on compile-only CP)");
+            return;
+        }
+        testLodRendererLifecycle(revZ);
+    }
+
+    private static void testLodRendererLifecycle(Matrix4f revZ) {
+        final int heapBytes = 4096;
+        final int uploadBudget = 256;
+        com.marrow.hostcore.NativeBackend nb = com.marrow.hostcore.NativeBackend.create();
+        com.marrow.hostcore.DualSpscRing ring = com.marrow.hostcore.DualSpscRing.allocate(nb, 16384L);
+        byte[] rec = new byte[2048];
+        byte[] q192 = new byte[192]; // 3 quads
+        byte[] q64 = new byte[64];   // 1 quad
+        byte[] t48 = new byte[48];   // 1 tri
+
+        try (Mc264LodRenderer lr = new Mc264LodRenderer(heapBytes, null, uploadBudget)) {
+            lr.setLodBudgetForTest(4096L);
+            // Queue 3 upserts (192 + 192 + 64) + set_visible + remove in FIFO order.
+            int n = com.marrow.hostcore.LodBridgeCodec.encodeUpsert(
+                rec, 0, 1, lodDesc(0L, 0, 0, 0, 0, 3.0e7 - 8.0, -8.0, -3.0e7 - 100.0, 0f, 0f), q192, 0, q192.length);
+            check(ring.tryPush(rec, 0, n), "push u1");
+            n = com.marrow.hostcore.LodBridgeCodec.encodeUpsert(
+                rec, 0, 1, lodDesc(1L, 0, 0, 0, com.marrow.hostcore.LodBridgeCodec.FLAG_DOUBLE_SIDED,
+                    3.0e7 - 8.0, -8.0, -3.0e7 - 120.0, 0f, 0f), q192, 0, q192.length);
+            check(ring.tryPush(rec, 0, n), "push u2");
+            n = com.marrow.hostcore.LodBridgeCodec.encodeUpsert(
+                rec, 0, 2, lodDesc(0L, 0, 1, 1, 0, 3.0e7 - 8.0, -8.0, -3.0e7 - 140.0, 0f, 0f), t48, 0, t48.length);
+            check(ring.tryPush(rec, 0, n), "push u3");
+            n = com.marrow.hostcore.LodBridgeCodec.encodeSetVisible(rec, 0, 1, 0L, true, 0.5f);
+            check(ring.tryPush(rec, 0, n), "push sv");
+
+            // Frame 1: upload budget 256 B accepts u1 (192 B), stops before u2 (192 + 192 > 256).
+            check(lr.drainRingForTest(ring) == 1, "frame 1 drains 1 upsert within budget");
+            check(lr.regionCountForTest() == 1 && lr.lodUsedBytesForTest() == 192L, "frame 1 accounting");
+            check(lr.fadeForTest(1, 0L) == 1.0f, "sv stayed strictly FIFO behind u2");
+
+            // Frame 2: u2 (192) + u3 (48) = 240 <= 256, plus control sv (0 upload bytes).
+            lr.advanceFrameSlot();
+            check(lr.drainRingForTest(ring) == 3, "frame 2 drains u2, u3, sv");
+            check(lr.regionCountForTest() == 3 && lr.lodUsedBytesForTest() == 432L, "frame 2 accounting");
+            check(lr.fadeForTest(1, 0L) == 0.5f, "sv applied after u2/u3");
+
+            // Add wrong-dim and hidden regions.
+            n = com.marrow.hostcore.LodBridgeCodec.encodeUpsert(
+                rec, 0, 2, lodDesc(9L, -1, 0, 0, 0, 3.0e7 - 8.0, -8.0, -3.0e7 - 100.0, 0f, 0f), q64, 0, q64.length);
+            check(lr.applyCommand(rec, n, null, null) == 64, "upsert nether region");
+            n = com.marrow.hostcore.LodBridgeCodec.encodeUpsert(
+                rec, 0, 2, lodDesc(10L, 0, 0, 0, com.marrow.hostcore.LodBridgeCodec.FLAG_HIDDEN,
+                    3.0e7 - 8.0, -8.0, -3.0e7 - 100.0, 0f, 0f), q64, 0, q64.length);
+            check(lr.applyCommand(rec, n, null, null) == 64, "upsert hidden region");
+
+            // Cull at camera (3e7, 0, -3e7) in dim 0.
+            int maxQ = lr.cullAndBucket(0, 3.0e7, 0.0, -3.0e7, revZ, true);
+            check(maxQ == 3, "maxQuads == 3, got " + maxQ);
+            check(lr.preparedVisCountForTest() == 3, "3 visible regions");
+            check(lr.preparedOpaqueCountForTest() == 2 && lr.preparedTranslucentCountForTest() == 1, "2 opaque, 1 trans");
+            check(lr.bucketCountForTest(Mc264LodRenderer.VAR_OPAQUE_DITHER_CULL, 0, 0) == 1, "dither quad bucket");
+            check(lr.bucketCountForTest(Mc264LodRenderer.VAR_OPAQUE_DOUBLE, 0, 0) == 1, "double-sided quad bucket");
+            check(lr.bucketCountForTest(Mc264LodRenderer.VAR_TRANS_CULL, 1, 0) == 1, "translucent tri bucket");
+            check(lr.sortedRelXForTest(0) == -8.0f, "f64 camera-relative X exact at 30M");
+
+            // 3-frame deferred-free ring: removing (1, 0) keeps its 192 B deferred for 2 advances, frees on 3rd.
+            int fv0 = lr.firstVertexForTest(1, 0L);
+            check(fv0 >= 0, "valid firstVertex");
+            check(lr.removeRegion(1, 0L), "remove (1, 0)");
+            check(lr.deferredFreeBytesForTest() == 192L, "deferred 192 B immediately after remove");
+            lr.advanceFrameSlot();
+            check(lr.deferredFreeBytesForTest() == 192L, "still deferred after 1 frame");
+            lr.advanceFrameSlot();
+            check(lr.deferredFreeBytesForTest() == 192L, "still deferred after 2 frames");
+            lr.advanceFrameSlot();
+            check(lr.deferredFreeBytesForTest() == 0L, "freed on 3rd frame advance");
+
+            // Per-mod clearMod leaves mod 2 untouched.
+            check(lr.clearMod(1) == 1, "clearMod(1) removed 1");
+            check(lr.regionCountForTest() == 3, "mod 2's 3 regions remain");
+
+            // World change bumps epoch and clears all regions; deferred frees drain cleanly.
+            int ep0 = lr.worldEpochForTest();
+            lr.onWorldChanged(null);
+            check(lr.worldEpochForTest() == ep0 + 1, "worldEpoch incremented");
+            check(lr.regionCountForTest() == 0 && lr.lodUsedBytesForTest() == 0L, "world change cleared all");
+            lr.advanceFrameSlot();
+            lr.advanceFrameSlot();
+            lr.advanceFrameSlot();
+            check(lr.deferredFreeBytesForTest() == 0L, "all deferred frees drained after world change");
+            System.out.println("[TerrainSwOccluderTest] Mc264LodRenderer + TlsfAllocator lifecycle PASS");
+        }
+    }
+
     public static void main(String[] args) {
         testInvalidMatricesAndEdgeCases();
         testRandomBoxFuzz();
         testTerraceGridFuzz();
+        testLodRendererMathAndShaders();
         for (String a : args) {
             if ("--bench".equals(a)) {
                 runMicrobench();

@@ -2900,6 +2900,63 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         let _p: u64 = copy_bytes_into(push_bytes, mut req[(16u64 + frag_spv.len())..total])
         bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_POST_PASS, req.view_of())
     }
+    fn lod_upsert(desc: LodRegionDesc, verts_16b: [u8]) -> u32 {
+        if !vtable_call_ctx_allows(ctx, abi_vtable.SVC_GPU) {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_GPU, OP_GPU_LOD_UPSERT, abi_vtable.SVC_ERR_DENIED)
+            return LOD_DENIED
+        }
+        if ctx.vtable_addr == 0u64 {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_GPU, OP_GPU_LOD_UPSERT, abi_vtable.SVC_ERR_BAD_ARG)
+            return LOD_DENIED
+        }
+        if !lod_upsert_args_ok(desc, verts_16b.len()) {
+            return LOD_BAD_ARG
+        }
+        let req: Vec<u8> = encode_lod_upsert_req(desc, verts_16b)
+        let out: [u8; 4] = [0u8; 4]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_GPU, OP_GPU_LOD_UPSERT, req.view_of(), mut out)
+        if rc == abi_vtable.SVC_ERR_DENIED {
+            return LOD_DENIED
+        }
+        if rc == abi_vtable.SVC_ERR_BAD_ARG {
+            return LOD_BAD_ARG
+        }
+        if rc < 0i32 {
+            return LOD_DENIED
+        }
+        let n: u64 = if rc == 0i32 { 4u64 } else { rc.to_u64() }
+        if n > 4u64 {
+            return LOD_BAD_ARG
+        }
+        decode_u32_resp(out[0u64..n]) ?? LOD_BAD_ARG
+    }
+    fn lod_remove(id: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, id)
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_LOD_REMOVE, req)
+    }
+    fn lod_set_visible(id: u64, visible: bool, fade: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        if !std.f32.is_finite(fade) { return false }
+        let req: [u8; 16] = [0u8; 16]
+        let _ok: bool = encode_lod_set_visible_req(mut req, id, visible, fade)
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_LOD_SET_VISIBLE, req)
+    }
+    fn lod_clear() -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        let empty: [u8; 0] = []
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_LOD_CLEAR, empty)
+    }
+    fn memory_info() -> GpuMemoryInfo {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return gpu_memory_info_empty() }
+        let empty: [u8; 0] = []
+        let out: [u8; 84] = [0u8; 84]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_GPU, OP_GPU_MEMORY_INFO, empty, mut out) else {
+            return gpu_memory_info_empty()
+        }
+        decode_gpu_memory_info(out[0u64..n]) ?? gpu_memory_info_empty()
+    }
 }
 
 // ---------------------------------------------------------------------------

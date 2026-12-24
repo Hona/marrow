@@ -223,6 +223,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final Mc264ClientRecipes clientRecipes;
     // Lazily constructed on the client so dedicated servers never load Renderpearl classes.
     private volatile com.marrow.mc264.bloodstream.BloodstreamEngine bloodstream;
+    private volatile Mc264LodRenderer lodRenderer;
     private final MarrowOpenAlAudio audio;
     private final Mc264StackSerializer stackSerializer;
     private static final int PATCH_META_CACHE_MAX = 2048;
@@ -867,6 +868,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264AgentDriver.reset(true);
             runtime.inputNormalizer().setKeyModsMask(0);
         }
+        closeLodRenderer();
         closeBloodstream();
         if (worldBridge != null) {
             worldBridge.close();
@@ -5563,6 +5565,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.clientRecipes.sync(mc, ad.runtime, ad::itemHash);
         }
         ad.audio.syncBeforeHooks(mc);
+        ad.syncLodBeforeHooks();
         ad.syncLocalPlayerId(mc);
         OffHeapRegion frame = ad.runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
@@ -6597,6 +6600,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (bs != null) {
             bs.onLevelChanged();
         }
+        Mc264LodRenderer lod = ad.lodRenderer;
+        if (lod != null) {
+            lod.onWorldChanged(ad.runtime);
+        }
         ad.audio.onWorldClosed();
         if (ad.runtime.isAgentEnabled()) {
             Mc264AgentDriver.reset(false);
@@ -6641,6 +6648,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
         ad.audio.shutdown();
+        ad.closeLodRenderer();
         ad.closeBloodstream();
         ad.worldBridge.close();
         if (ad.lightPass != null) {
@@ -6679,6 +6687,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.syncScreenOpenFlag(ad.client);
                 ad.syncLogicalInput(ad.client);
                 ad.audio.syncBeforeHooks(ad.client);
+                ad.syncLodBeforeHooks();
                 ad.worldBridge.syncCamera(ad.client, ad.runtime.renderFrameSync());
             }
             int fbFlags = ad.runtime.onFrameBegin(ad.client);
@@ -6735,11 +6744,90 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         org.joml.Matrix4f proj
     ) {
         Mc264Adapter ad = active;
+        if (ad != null) {
+            Mc264LodRenderer lod = ad.lodRenderer;
+            if (lod != null) {
+                lod.captureProjectionMatrix(proj);
+            }
+        }
         com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad != null ? ad.bloodstream : null;
         if (bs == null) {
             return buf.getBuffer(proj);
         }
         return bs.onProjectionMatrix(ad.client, buf, proj);
+    }
+
+    private Mc264LodRenderer ensureLodRenderer() {
+        Mc264LodRenderer lr = this.lodRenderer;
+        if (lr == null) {
+            synchronized (this) {
+                lr = this.lodRenderer;
+                if (lr == null) {
+                    lr = new Mc264LodRenderer();
+                    this.lodRenderer = lr;
+                }
+            }
+        }
+        return lr;
+    }
+
+    private void syncLodBeforeHooks() {
+        if (runtime.isDedicatedServer() || !runtime.isRenderCapActive()) {
+            return;
+        }
+        ensureLodRenderer().syncBeforeHooks(runtime);
+    }
+
+    private void closeLodRenderer() {
+        Mc264LodRenderer lr = this.lodRenderer;
+        this.lodRenderer = null;
+        if (lr != null) {
+            lr.close();
+        }
+    }
+
+    /** Drains {@code MLD1} uploads and prepares LOD draw buffers before the main {@code RenderPass} opens. */
+    public static void onLodPrepare(net.minecraft.client.renderer.state.level.LevelRenderState levelRenderState) {
+        Mc264Adapter ad = active;
+        if (ad == null || ad.runtime.isDedicatedServer()) {
+            return;
+        }
+        Mc264LodRenderer lr = ad.lodRenderer;
+        if (lr == null) {
+            if (!ad.runtime.isRenderCapActive()) {
+                return;
+            }
+            lr = ad.ensureLodRenderer();
+        }
+        Minecraft mc = ad.client;
+        if (mc == null || mc.level == null) {
+            return;
+        }
+        lr.prepareFrame(mc, ad.runtime, levelRenderState, dimensionId(asLevel(mc.level)));
+    }
+
+    /** Draws opaque LOD regions right after {@code LevelRenderer.executeSolid} and before {@code blitSky}. */
+    public static void onLodRenderOpaque(
+        com.mojang.renderpearl.api.commands.RenderPass renderPass,
+        net.minecraft.client.renderer.state.level.LevelRenderState levelRenderState
+    ) {
+        Mc264Adapter ad = active;
+        Mc264LodRenderer lr = ad != null ? ad.lodRenderer : null;
+        if (lr != null && levelRenderState != null) {
+            lr.renderPass(ad.client, renderPass, com.marrow.hostcore.LodBridgeCodec.PASS_OPAQUE);
+        }
+    }
+
+    /** Draws translucent LOD regions after {@code blitSky} and before {@code executeClassicTransparency}. */
+    public static void onLodRenderTranslucent(
+        com.mojang.renderpearl.api.commands.RenderPass renderPass,
+        net.minecraft.client.renderer.state.level.LevelRenderState levelRenderState
+    ) {
+        Mc264Adapter ad = active;
+        Mc264LodRenderer lr = ad != null ? ad.lodRenderer : null;
+        if (lr != null && levelRenderState != null) {
+            lr.renderPass(ad.client, renderPass, com.marrow.hostcore.LodBridgeCodec.PASS_TRANSLUCENT);
+        }
     }
 
     public static boolean onBloodstreamMainPass(
@@ -8111,6 +8199,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             if (ad.lightPass != null) {
                 ad.lightPass.clearLevel();
+            }
+            Mc264LodRenderer lod = ad.lodRenderer;
+            if (lod != null) {
+                lod.onWorldChanged(ad.runtime);
+            }
+            if (newLevel != null) {
+                ad.syncLodBeforeHooks();
             }
             if (ad.clientRecipes != null) {
                 ad.clientRecipes.clear(ad.runtime);

@@ -4473,8 +4473,10 @@ priv fn reload_slot_with_dyn(
         if reload_drop_len > 0u32 {
             let _mdrop: u32 = rt_menu_actions_drop_range(mut b_sl32[0u64], root, reload_drop_len)
             let _adrop: u32 = rt_audio_close_range(mut b_sl32[0u64], root, reload_drop_len)
+            let _loddrop: u32 = rt_lod_clear_range(mut b_sl32[0u64], root, reload_drop_len)
             rt_acts_cancel_range(mut b_sl32[0u64], root, reload_drop_len)
             let _af: u64 = rt_flush_pending_audio(mut b_sl32[0u64])
+            let _lodf: u64 = rt_flush_pending_lod(mut b_sl32[0u64])
             let _acf: u64 = rt_flush_pending_act_cancels(mut b_sl32[0u64])
         }
         sync_loader_mods_into_tables(mut core, mut b_sl32[0u64])
@@ -5008,9 +5010,11 @@ priv fn drain_agent_actions(
                     let _md: u32 = rt_menu_actions_drop_slot(mut tb_sl35[0u64], slot)
                     let _ld: u32 = rt_lights_drop_slot(mut tb_sl35[0u64], slot)
                     let _ad: u32 = rt_audio_close_slot(mut tb_sl35[0u64], slot)
+                    let _lodd: u32 = rt_lod_clear_slot(mut tb_sl35[0u64], slot)
                     rt_acts_cancel_slot(mut tb_sl35[0u64], slot)
                     let _iw_ok: bool = rt_flush_pending_input_write(mut tb_sl35[0u64])
                     let _af: u64 = rt_flush_pending_audio(mut tb_sl35[0u64])
+                    let _lodf: u64 = rt_flush_pending_lod(mut tb_sl35[0u64])
                     let _acf: u64 = rt_flush_pending_act_cancels(mut tb_sl35[0u64])
                     if !rt_shader_host_active(core)
                         && (core.shader_host.drawer_open || core.shader_host.peek_vanilla)
@@ -5233,6 +5237,7 @@ priv fn flush_bridge_outputs(
             let _std: u32 = rt_screen_text_drop_slot(mut b_sl37[0u64], toggles[mti].0)
             let _ld: u32 = rt_lights_drop_slot(mut b_sl37[0u64], toggles[mti].0)
             let _ad: u32 = rt_audio_close_slot(mut b_sl37[0u64], toggles[mti].0)
+            let _lodd: u32 = rt_lod_clear_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_acts_cancel_slot(mut b_sl37[0u64], toggles[mti].0)
         }
         mti += 1u64
@@ -5242,6 +5247,8 @@ priv fn flush_bridge_outputs(
     }
     let _menu_n: u64 = rt_flush_pending_menu_actions(mut b_sl37[0u64])
     let _audio_n: u64 = rt_flush_pending_audio(mut b_sl37[0u64])
+    let _lod_n: u64 = rt_flush_pending_lod(mut b_sl37[0u64])
+    let _gm_n: u32 = rt_drain_gpu_meta_if_bound(mut b_sl37[0u64])
     let _act_cancel_n: u64 = rt_flush_pending_act_cancels(mut b_sl37[0u64])
     let _hud_n: u32 = rt_drain_hud_mirror_if_bound(mut b_sl37[0u64])
     let _st_n: u64 = rt_flush_pending_screen_text(mut b_sl37[0u64])
@@ -5300,9 +5307,11 @@ priv fn flush_bridge_outputs(
                 rt_input_write_clear_slot(mut tb_sl38[0u64], s)
                 let _ld: u32 = rt_lights_drop_slot(mut tb_sl38[0u64], s)
                 let _ad: u32 = rt_audio_close_slot(mut tb_sl38[0u64], s)
+                let _lodd: u32 = rt_lod_clear_slot(mut tb_sl38[0u64], s)
                 rt_acts_cancel_slot(mut tb_sl38[0u64], s)
                 let _iw_ok: bool = rt_flush_pending_input_write(mut tb_sl38[0u64])
                 let _af: u64 = rt_flush_pending_audio(mut tb_sl38[0u64])
+                let _lodf: u64 = rt_flush_pending_lod(mut tb_sl38[0u64])
                 let _acf: u64 = rt_flush_pending_act_cancels(mut tb_sl38[0u64])
                 if !rt_shader_host_active(core)
                     && (core.shader_host.drawer_open || core.shader_host.peek_vanilla)
@@ -8899,6 +8908,15 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].world_meta_ring_addr = 0u64
     b_sl62[0u64].world_meta_ring_len = 0u64
     b_sl62[0u64].world_meta_ring_cfg = ""
+    rt_lod_clear_all(mut b_sl62[0u64], true)
+    let _lodf_shut: u64 = rt_flush_pending_lod(mut b_sl62[0u64])
+    rt_lod_clear_all(mut b_sl62[0u64], false)
+    b_sl62[0u64].lod_cmd_ring_addr = 0u64
+    b_sl62[0u64].lod_cmd_ring_len = 0u64
+    b_sl62[0u64].lod_cmd_ring_cfg = ""
+    b_sl62[0u64].gpu_meta_ring_addr = 0u64
+    b_sl62[0u64].gpu_meta_ring_len = 0u64
+    b_sl62[0u64].gpu_meta_ring_cfg = ""
     rt_audio_close_all(mut b_sl62[0u64], true)
     let _af_shut: u64 = rt_flush_pending_audio(mut b_sl62[0u64])
     rt_audio_close_all(mut b_sl62[0u64], false)
@@ -11397,6 +11415,8 @@ priv fn apply_config_inner(
             world_mirror.item_details_clear_all(mut b_sl87[0u64].menu.item_details)
             rt_audio_close_all(mut b_sl87[0u64], true)
             let _af_wd: u64 = rt_flush_pending_audio(mut b_sl87[0u64])
+            rt_lod_clear_all(mut b_sl87[0u64], true)
+            let _lodf_wd: u64 = rt_flush_pending_lod(mut b_sl87[0u64])
             rt_acts_cancel_all(mut b_sl87[0u64], true)
             let _ac_wd: u64 = rt_flush_pending_act_cancels(mut b_sl87[0u64])
             let had_prev_wd: bool = core.shader_prev_drawer_open
@@ -11418,6 +11438,7 @@ priv fn apply_config_inner(
     }
     rt_hud_refresh_cfg_key(mut b_sl87[0u64], key, val)
     rt_world_meta_refresh_cfg_key(mut b_sl87[0u64], key, val)
+    rt_lod_refresh_cfg_key(mut b_sl87[0u64], key, val)
     b_sl87[0u64].config.insert(key, val)
     if clear_stale_look {
         b_sl87[0u64].config.insert("bloodstream.look", "")

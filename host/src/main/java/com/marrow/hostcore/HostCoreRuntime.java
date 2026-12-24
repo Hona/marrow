@@ -270,6 +270,24 @@ public final class HostCoreRuntime {
     public static final long WORLD_META_RING_CAPACITY = 512L * 1024L;
 
     /**
+     * Native config key publishing the lazy off-heap distant-terrain LOD command ({@code MLD1})
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_LOD_CMD_RING = "marrow.lod_cmd_ring";
+
+    /** Circular data byte capacity of the off-heap LOD command ring ({@code 32 MiB}). */
+    public static final long LOD_CMD_RING_CAPACITY = 32L * 1024L * 1024L;
+
+    /**
+     * Native config key publishing the lazy off-heap GPU metadata mirror ({@code MGM1})
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_GPU_META_RING = "marrow.gpu_meta_ring";
+
+    /** Circular data byte capacity of the off-heap GPU metadata mirror ring ({@code 64 KiB}). */
+    public static final long GPU_META_RING_CAPACITY = 64L * 1024L;
+
+    /**
      * Native config key carrying the unsigned decimal {@code abi_vtable.SVC_BIT_*} mask
      * advertised by {@code Core.host_caps_mask}.
      */
@@ -827,6 +845,10 @@ public final class HostCoreRuntime {
         new SidebandRing(CFG_BLOCK_CHANGE_RING, "BLOCK_CHANGE", BLOCK_CHANGE_RING_CAPACITY);
     private final SidebandRing worldMetaMirror =
         new SidebandRing(CFG_WORLD_META_RING, "WORLD_META", WORLD_META_RING_CAPACITY);
+    private final SidebandRing lodCmd =
+        new SidebandRing(CFG_LOD_CMD_RING, "LOD_CMD", LOD_CMD_RING_CAPACITY);
+    private final SidebandRing gpuMetaMirror =
+        new SidebandRing(CFG_GPU_META_RING, "GPU_META", GPU_META_RING_CAPACITY);
     private final Object worldMetaLock = new Object();
     private volatile long worldMetaClearSeq;
     private final byte[] blockAcksScratch = new byte[WorldMetaCodec.BLOCK_ACKS_SET_BYTES];
@@ -1916,6 +1938,10 @@ public final class HostCoreRuntime {
             if (bcRb > 0) { reboundAny = true; } else if (bcRb < 0) { allNonZero = false; }
             int wmRb = worldMetaMirror.rebindIfZeroLocked();
             if (wmRb > 0) { reboundAny = true; } else if (wmRb < 0) { allNonZero = false; }
+            int lcRb = lodCmd.rebindIfZeroLocked();
+            if (lcRb > 0) { reboundAny = true; } else if (lcRb < 0) { allNonZero = false; }
+            int gmRb = gpuMetaMirror.rebindIfZeroLocked();
+            if (gmRb > 0) { reboundAny = true; } else if (gmRb < 0) { allNonZero = false; }
         }
 
         synchronized (chunkIngestLock) {
@@ -2234,6 +2260,12 @@ public final class HostCoreRuntime {
         if (worldMetaMirror.isAllocated()) {
             worldMetaMirror.publishIfNeeded();
         }
+        if (lodCmd.isAllocated()) {
+            lodCmd.publishIfNeeded();
+        }
+        if (gpuMetaMirror.isAllocated()) {
+            gpuMetaMirror.publishIfNeeded();
+        }
         if (!hasContentDefs) {
             contentLoaded = false;
         }
@@ -2266,6 +2298,8 @@ public final class HostCoreRuntime {
         "marrow.gamedir",
         "marrow.handshakeTimeoutTicks",
         "marrow.home",
+        LodBridgeCodec.PROP_MAX_VRAM_MB,
+        LodBridgeCodec.PROP_UPLOAD_BUDGET_MB,
         "marrow.log.level",
         "marrow.mc",
         "marrow.mcpt",
@@ -2436,6 +2470,7 @@ public final class HostCoreRuntime {
             || "cache".equals(ns)
             || "host".equals(ns)
             || "bridge".equals(ns)
+            || "lod".equals(ns)
             || "log".equals(ns)
             || "java".equals(ns);
     }
@@ -4257,6 +4292,12 @@ public final class HostCoreRuntime {
             if (worldMetaMirror.isAllocated()) {
                 worldMetaMirror.publishIfNeeded();
             }
+            if (lodCmd.isAllocated()) {
+                lodCmd.publishIfNeeded();
+            }
+            if (gpuMetaMirror.isAllocated()) {
+                gpuMetaMirror.publishIfNeeded();
+            }
         }
         // Do not discard unread ChunkIngestRing records at loadLevel completion: spawn chunks
         // published during loadLevel must survive for the first tick (stale records from a prior
@@ -4471,6 +4512,8 @@ public final class HostCoreRuntime {
         clearRegistryIdsDynamicRegion();
         clearBlockChangeMirror();
         clearWorldMetaMirror();
+        lodCmd.clear();
+        gpuMetaMirror.clear();
         emittedRedstone.clear();
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
@@ -4553,6 +4596,8 @@ public final class HostCoreRuntime {
         hudMirror.clearOnShutdown();
         blockChangeMirror.clearOnShutdown();
         worldMetaMirror.clearOnShutdown();
+        lodCmd.clearOnShutdown();
+        gpuMetaMirror.clearOnShutdown();
         emittedRedstone.clear();
         publishedHostSvcCapsMask = -1L;
         blockFactsRegion.clearOnShutdown();
@@ -4745,6 +4790,12 @@ public final class HostCoreRuntime {
         }
         if (worldMetaMirror.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             worldMetaMirror.publishIfNeeded();
+        }
+        if (lodCmd.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            lodCmd.publishIfNeeded();
+        }
+        if (gpuMetaMirror.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            gpuMetaMirror.publishIfNeeded();
         }
         if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
             worldGbufferDispatchedThisFrame = true;
@@ -8412,6 +8463,11 @@ public final class HostCoreRuntime {
         return (activeHooksMask & RENDER_FRAME_HOOKS_MASK) != 0L;
     }
 
+    /** Returns {@code true} on a client when any enabled, non-quarantined mod holds {@link HostAbi#CAP_RENDER}. */
+    public boolean isRenderCapActive() {
+        return !isDedicatedServer() && (activeCapsMask & HostAbi.CAP_RENDER) != 0L;
+    }
+
     /** Returns {@code true} when native terrain draw dispatch ({@link HostAbi#HOOK_TERRAIN_DRAW}) is active. */
     boolean isTerrainDrawActive() {
         return (activeHooksMask & HostAbi.HOOK_TERRAIN_DRAW) != 0L;
@@ -9930,6 +9986,84 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Returns the off-heap LOD command ({@code MLD1}) {@link DualSpscRing} backing region,
+     * lazily allocating it (32 MiB, {@code Arena.global()}), or {@code null} on a dedicated
+     * server or after shutdown.
+     */
+    public OffHeapRegion lodCmdRing() {
+        if (dedicatedServer) {
+            return null;
+        }
+        DualSpscRing ring = lodCmd.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            lodCmd.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of the LOD command ring, or {@code 0L} when unallocated. */
+    public long lodCmdRingAddress() {
+        return lodCmd.address();
+    }
+
+    /** Returns the next queued {@code MLD1} record length without consuming it, or {@code -1}. */
+    public int peekLodCommandLength() {
+        return lodCmd.peekLength();
+    }
+
+    /** Returns queued unread bytes in {@value #CFG_LOD_CMD_RING}, or {@code 0L} when unallocated. */
+    public long lodCmdRingUsedBytes() {
+        return lodCmd.usedBytes();
+    }
+
+    /**
+     * Pops one raw {@code MLD1} command record from {@value #CFG_LOD_CMD_RING} into {@code dst}
+     * (render thread only), returning the original record length or {@code -1} when empty.
+     */
+    public int pollLodCommand(byte[] dst) {
+        return lodCmd.poll(dst);
+    }
+
+    /** Discards all unread {@code MLD1} records from {@value #CFG_LOD_CMD_RING}. */
+    public void clearLodCmdRing() {
+        lodCmd.clear();
+    }
+
+    /**
+     * Returns the off-heap GPU metadata mirror ({@code MGM1}) {@link DualSpscRing} backing region,
+     * lazily allocating it (64 KiB, {@code Arena.global()}), or {@code null} on a dedicated
+     * server or after shutdown.
+     */
+    public OffHeapRegion gpuMetaRing() {
+        if (dedicatedServer) {
+            return null;
+        }
+        DualSpscRing ring = gpuMetaMirror.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            gpuMetaMirror.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of the GPU metadata mirror ring, or {@code 0L} when unallocated. */
+    public long gpuMetaRingAddress() {
+        return gpuMetaMirror.address();
+    }
+
+    /** Pushes one raw {@code MGM1} record into {@value #CFG_GPU_META_RING} (client only). */
+    public boolean publishGpuMetaRecord(byte[] buf, int off, int len) {
+        if (shutdownDone || dedicatedServer) {
+            return false;
+        }
+        return gpuMetaMirror.tryPush(buf, off, len, 0L);
+    }
+
+    /** Discards all unread {@code MGM1} records from {@value #CFG_GPU_META_RING}. */
+    public void clearGpuMetaRing() {
+        gpuMetaMirror.clear();
+    }
+
+    /**
      * Returns the off-heap client HUD mirror ({@code MHD1}) {@link DualSpscRing} backing region,
      * lazily allocating it, or {@code null} after shutdown.
      */
@@ -10503,6 +10637,34 @@ public final class HostCoreRuntime {
                 }
                 return pushed;
             }
+        }
+
+        int peekLength() {
+            if (shutdownDone) {
+                return -1;
+            }
+            synchronized (lock) {
+                DualSpscRing r = this.ring;
+                if (r == null) {
+                    return -1;
+                }
+                try {
+                    return r.peekLength();
+                } catch (IllegalStateException ex) {
+                    diagRing.warn(tag + "_RING_CORRUPT", "Resetting corrupt " + cfgKey + ": " + ex.getMessage());
+                    r.reset();
+                    return -1;
+                }
+            }
+        }
+
+        long usedBytes() {
+            DualSpscRing r = this.ring;
+            if (r == null || shutdownDone) {
+                return 0L;
+            }
+            long used = r.usedBytes();
+            return Long.compareUnsigned(used, r.capacity()) > 0 ? 0L : used;
         }
 
         int poll(byte[] dst) {

@@ -1198,6 +1198,22 @@ uint64_t msys_mtl_live_handle_count(void) {
     return total;
 }
 
+int32_t msys_mtl_memory_info(uint64_t *out_budget, uint64_t *out_used, uint32_t *out_flags) {
+    if (out_budget) *out_budget = 0u;
+    if (out_used) *out_used = 0u;
+    if (out_flags) *out_flags = 0u;
+    if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+    uint64_t mem_budget = (uint64_t)g_dev.recommendedMaxWorkingSetSize;
+    uint64_t mem_used = (uint64_t)g_dev.currentAllocatedSize;
+    uint32_t mem_flags = 0u;
+    if (mem_budget > 0u) mem_flags |= 1u; // GPU_MEM_FLAG_OS_BUDGET
+    if (g_dev.hasUnifiedMemory) mem_flags |= 2u; // GPU_MEM_FLAG_UNIFIED
+    if (out_budget) *out_budget = mem_budget;
+    if (out_used) *out_used = mem_used;
+    if (out_flags) *out_flags = mem_flags;
+    return MSYS_MTL_OK;
+}
+
 int32_t msys_mtl_last_error(char *out, uint64_t cap) {
     os_unfair_lock_lock(&g_lock);
     size_t n = strlen(g_last_err);

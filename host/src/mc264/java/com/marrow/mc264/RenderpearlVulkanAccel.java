@@ -51,8 +51,14 @@ import java.util.concurrent.locks.LockSupport;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import com.marrow.hostcore.LodBridgeCodec;
+import com.mojang.renderpearl.api.device.DeviceInfo;
 import org.lwjgl.util.vma.Vma;
+import org.lwjgl.util.vma.VmaBudget;
 import org.lwjgl.vulkan.KHRSwapchain;
+import org.lwjgl.vulkan.VK10;
+import org.lwjgl.vulkan.VkPhysicalDevice;
+import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
 import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.KHRUnifiedImageLayouts;
 import org.lwjgl.vulkan.VK12;
@@ -2154,8 +2160,84 @@ public final class RenderpearlVulkanAccel {
     // VulkanDevice shutdown cleanup
     // =========================================================================
 
+    private static volatile VulkanDevice activeVulkanDevice;
+
+    /** {@code TAIL} on {@code VulkanDevice.<init>}: captures the live device for VRAM budget queries. */
+    public static void onDeviceInitTail(VulkanDevice device) {
+        if (device != null) {
+            activeVulkanDevice = device;
+        }
+    }
+
+    /** Returns the live {@link VulkanDevice}, or {@code null} when not running on Vulkan or closed. */
+    public static VulkanDevice activeDevice() {
+        return activeVulkanDevice;
+    }
+
+    /**
+     * Queries device-local VMA heap budgets into {@code out3 = [budgetBytes, usedBytes, flags]}
+     * using {@link MemoryStack} with zero heap allocation. Returns {@code false} when no Vulkan
+     * device is active.
+     */
+    public static boolean queryMemoryInfo(long[] out3) {
+        if (out3 == null || out3.length < 3) {
+            return false;
+        }
+        out3[0] = 0L;
+        out3[1] = 0L;
+        out3[2] = 0L;
+        VulkanDevice dev = activeVulkanDevice;
+        if (dev == null) {
+            return false;
+        }
+        long vma = dev.vma();
+        VkDevice vkDev = dev.vkDevice();
+        if (vma == 0L || vkDev == null) {
+            return false;
+        }
+        VkPhysicalDevice phys = vkDev.getPhysicalDevice();
+        if (phys == null) {
+            return false;
+        }
+        long totalBudget = 0L;
+        long totalUsed = 0L;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkPhysicalDeviceMemoryProperties props = VkPhysicalDeviceMemoryProperties.malloc(stack);
+            VK10.vkGetPhysicalDeviceMemoryProperties(phys, props);
+            int heapCount = Math.max(0, Math.min(props.memoryHeapCount(), VK10.VK_MAX_MEMORY_HEAPS));
+            VmaBudget.Buffer budgets = VmaBudget.calloc(VK10.VK_MAX_MEMORY_HEAPS, stack);
+            Vma.vmaGetHeapBudgets(vma, budgets);
+            for (int i = 0; i < heapCount; i++) {
+                if ((props.memoryHeaps(i).flags() & VK10.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                    VmaBudget b = budgets.get(i);
+                    long hb = b.budget();
+                    long hu = b.usage();
+                    if (hb > 0L) {
+                        totalBudget = (Long.MAX_VALUE - totalBudget < hb) ? Long.MAX_VALUE : (totalBudget + hb);
+                    }
+                    if (hu > 0L) {
+                        totalUsed = (Long.MAX_VALUE - totalUsed < hu) ? Long.MAX_VALUE : (totalUsed + hu);
+                    }
+                }
+            }
+        }
+        int flags = 0;
+        DeviceInfo info = dev.getDeviceInfo();
+        if (info != null && info.underlyingExtensions() != null
+            && info.underlyingExtensions().contains("VK_EXT_memory_budget")) {
+            flags |= LodBridgeCodec.GPU_MEM_FLAG_OS_BUDGET;
+        }
+        out3[0] = totalBudget;
+        out3[1] = totalUsed;
+        out3[2] = flags;
+        return true;
+    }
+
     /** {@code HEAD} on {@code VulkanDevice.close()} (before {@code commandEncoder.destroy()}). */
     public static void onDeviceCloseHead(VulkanDevice device) {
+        if (activeVulkanDevice == device) {
+            activeVulkanDevice = null;
+        }
         shutdownAsyncDxgiPresent();
         shutdownAsyncPresent();
         if (device == null) {

@@ -139,6 +139,13 @@ public final class Mc264Hooks {
         + "Lcom/mojang/renderpearl/api/pipeline/RenderPassLayout$Subpass;)"
         + "Lcom/mojang/renderpearl/api/pipeline/CompiledRenderPipeline;";
 
+    public static final String DESC_LOD_PREPARE =
+        "(Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V";
+
+    public static final String DESC_LOD_RENDER_PASS =
+        "(Lcom/mojang/renderpearl/api/commands/RenderPass;"
+        + "Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V";
+
     private static final String DESC_LR_MAIN_LAMBDA =
         "(Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;"
         + "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;"
@@ -1074,7 +1081,9 @@ public final class Mc264Hooks {
             "net/minecraft/client/renderer/LevelTargetBundle");
         java.lang.constant.ClassDesc cdAdapter = java.lang.constant.ClassDesc.ofInternalName(ADAPTER);
         java.lang.constant.MethodTypeDesc mtdMain = java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_BS_MAIN_PASS);
-        boolean[] seen = new boolean[2];
+        java.lang.constant.MethodTypeDesc mtdLodPrep = java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_LOD_PREPARE);
+        java.lang.constant.MethodTypeDesc mtdLodPass = java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_LOD_RENDER_PASS);
+        boolean[] seen = new boolean[4];
 
         java.lang.classfile.CodeTransform tx = new java.lang.classfile.CodeTransform() {
             private java.lang.classfile.Label toOutline;
@@ -1085,8 +1094,11 @@ public final class Mc264Hooks {
                     && CLS_LEVEL_RENDERER.equals(inv.owner().asInternalName())) {
                     String name = inv.name().stringValue();
                     if (!seen[0] && "getImprovedFogTextures".equals(name)) {
-                        // Operand stack currently holds [this].
+                        // Operand stack currently holds [this]. Drain/upload LOD buffers before createRenderPass.
                         seen[0] = true;
+                        cb.aload(0);
+                        cb.getfield(cdLr, "levelRenderState", cdLrs);
+                        cb.invokestatic(cdAdapter, "onLodPrepare", mtdLodPrep);
                         toOutline = cb.newLabel();
                         java.lang.classfile.Label fallthrough = cb.newLabel();
                         cb.aload(0);
@@ -1107,6 +1119,26 @@ public final class Mc264Hooks {
                         cb.with(el);
                         return;
                     }
+                    if (seen[0] && !seen[2] && "executeSolid".equals(name)) {
+                        // Draw opaque LOD right after executeSolid and before blitSky inside the open RenderPass.
+                        seen[2] = true;
+                        cb.with(el);
+                        cb.aload(14); // active main RenderPass
+                        cb.aload(0);
+                        cb.getfield(cdLr, "levelRenderState", cdLrs);
+                        cb.invokestatic(cdAdapter, "onLodRenderOpaque", mtdLodPass);
+                        return;
+                    }
+                    if (seen[2] && !seen[3] && "executeClassicTransparency".equals(name)) {
+                        // Draw distant translucent LOD after blitSky and before near vanilla translucents.
+                        seen[3] = true;
+                        cb.aload(14); // active main RenderPass
+                        cb.aload(0);
+                        cb.getfield(cdLr, "levelRenderState", cdLrs);
+                        cb.invokestatic(cdAdapter, "onLodRenderTranslucent", mtdLodPass);
+                        cb.with(el);
+                        return;
+                    }
                     if (seen[0] && !seen[1] && "executeOutline".equals(name)) {
                         // Operand stack currently holds [this, preparedFrame].
                         seen[1] = true;
@@ -1122,9 +1154,10 @@ public final class Mc264Hooks {
             mm -> "lambda$addMainPass$0".equals(mm.methodName().stringValue())
                 && DESC_LR_MAIN_LAMBDA.equals(mm.methodType().stringValue()),
             tx));
-        if (!seen[0] || !seen[1]) {
+        if (!seen[0] || !seen[1] || !seen[2] || !seen[3]) {
             throw new IllegalArgumentException(
-                "LevelRenderer.lambda$addMainPass$0 anchor mismatch (fog=" + seen[0] + ", outline=" + seen[1] + ")");
+                "LevelRenderer.lambda$addMainPass$0 anchor mismatch (fog=" + seen[0]
+                    + ", outline=" + seen[1] + ", solid=" + seen[2] + ", classicTrans=" + seen[3] + ")");
         }
         return out;
     }

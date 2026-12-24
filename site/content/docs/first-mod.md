@@ -100,7 +100,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 12 SDK v3 serv
 | `marrow.Net` | `.Net` | Framed custom channel packets (`send_server`, `send_player`, `send_tracking`, `recv`) |
 | `marrow.Admin` | `.Host` | Server commands (`exec_cmd`), weather, time, broadcast chat |
 | `marrow.Ui` | `.Hud` | 2D HUD surfaces, glyph runs, 9-slice sprites, slots, inputs, tooltips, semantic UI tree, open screen, clipboard, `send_chat`, `server_address`, `sign_editor`, `book_editor` |
-| `marrow.Gpu` | `.Render` | FOV, camera pose and override, meshes, instanced draws, lines, beams, particles, textures |
+| `marrow.Gpu` | `.Render` | FOV, camera pose and override, meshes, instanced draws, persistent LOD terrain (`lod_upsert`/`lod_remove`/`lod_set_visible`/`lod_clear`), `memory_info`, lines, beams, particles, textures |
 | `marrow.WorldRead` | `.WorldRead` | Read blocks, block-action acks (`block_acks`, client), world info, world and dimension identity (`world_identity`, `dimension_name`, `dimension_list`), sign text, shape-aware raycasts, light, biomes, redstone, entities (including UUID, custom name, held/dropped items), players, storage ports |
 | `marrow.WorldWrite` | `.WorldWrite` | Mutate blocks, spawn entities, entity velocity, damage, sound, drops, inventories, storage ports |
 | `marrow.Save` | `.Save` (or `.WorldWrite`) | Per-world binary blobs (`save_blob`, `load_blob`), dirty mark, config writes |
@@ -113,7 +113,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 12 SDK v3 serv
 
 ## 3. Test in memory with SimHost {#test}
 
-`marrow.SimHost` implements all 237 opcodes across the 16 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
+`marrow.SimHost` implements all 242 opcodes across the 16 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
 
 ```blood title=coords/tests.blood
 namespace coords

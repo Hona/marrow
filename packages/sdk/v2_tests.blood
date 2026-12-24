@@ -1397,6 +1397,11 @@ priv layer MinimalGpuV2Compat: Gpu {
     fn light_emit(_lights_32b: [u8]) -> bool { false }
     fn light_draw(_lights: [Light]) {}
     fn post_pass(_priority: i32, _blend: u8, _reads_depth: bool, _frag_spv: [u8], _push_bytes: [u8]) -> u32 { 0u32 }
+    fn lod_upsert(_desc: LodRegionDesc, _verts_16b: [u8]) -> u32 { LOD_DENIED }
+    fn lod_remove(_id: u64) -> bool { false }
+    fn lod_set_visible(_id: u64, _visible: bool, _fade: f32) -> bool { false }
+    fn lod_clear() -> bool { false }
+    fn memory_info() -> GpuMemoryInfo { gpu_memory_info_empty() }
 }
 
 priv fn v2t_demo_palette_atlas_rgba8() -> [u8; 32] {
@@ -4083,7 +4088,7 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 237u32
+    assert SDK_OP_COUNT == 242u32
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
     assert is_compatible_sdk_schema_hash(0xF8D420A21541E146u64)
     assert is_compatible_sdk_schema_hash(0x67E8573C303F5493u64)

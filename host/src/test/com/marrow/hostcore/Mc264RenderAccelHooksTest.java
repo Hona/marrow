@@ -177,6 +177,11 @@ public final class Mc264RenderAccelHooksTest {
             "acquireMovingBlockRenderer(ZZLnet/minecraft/client/color/block/BlockColors;)"
                 + "Lnet/minecraft/client/renderer/block/ModelBlockRenderer;"),
             "exports acquireMovingBlockRenderer");
+        check(exports.get(Mc264RenderAccelHooks.VK_ACCEL).contains(
+            "onDeviceInitTail(Lcom/mojang/renderpearl/backend/vulkan/VulkanDevice;)V"),
+            "exports onDeviceInitTail");
+        check(exports.get(Mc264RenderAccelHooks.VK_ACCEL).contains("queryMemoryInfo([J)Z"),
+            "exports queryMemoryInfo");
         check(exports.get(Mc264RenderAccelHooks.VK_ACCEL).contains("onEmptyTransientSkipped()V"),
             "exports onEmptyTransientSkipped");
         check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(

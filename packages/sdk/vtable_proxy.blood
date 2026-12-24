@@ -3466,6 +3466,36 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             SimGpuVfxState.push_post_pass(mut st.vfx, priority, blend, reads_depth, frag_spv, push_bytes)
         })
     }
+    fn lod_upsert(desc: LodRegionDesc, verts_16b: [u8]) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_lod_upsert(mut st.lod, slot, desc, verts_16b)
+        })
+    }
+    fn lod_remove(id: u64) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_lod_remove(mut st.lod, slot, id)
+        })
+    }
+    fn lod_set_visible(id: u64, visible: bool, fade: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_lod_set_visible(mut st.lod, slot, id, visible, fade)
+        })
+    }
+    fn lod_clear() -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_lod_clear(mut st.lod, slot)
+        })
+    }
+    fn memory_info() -> GpuMemoryInfo {
+        std.sync.Shared.with_mutex<SimState, GpuMemoryInfo>(s, |mut st: SimState| -> GpuMemoryInfo {
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_lod_memory_info(st.lod, slot)
+        })
+    }
 
     // --- 7: WorldRead ---
     fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32 {

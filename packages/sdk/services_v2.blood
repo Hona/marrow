@@ -1382,6 +1382,22 @@ pub shareable service Gpu {
     /// on surfaces and air, and their shadows from blocks and from what is on the screen. Call it
     /// every frame from `on_world_render_instanced`.
     fn light_draw(_lights: [Light])
+    /// Inserts or replaces a persistent distant-terrain LOD region owned by the calling mod.
+    ///
+    /// `verts_16b` holds packed 16-byte `LodVertex16` vertices (`64`-byte multiple for
+    /// `LOD_FMT_QUAD_V16`, `48`-byte multiple for `LOD_FMT_TRI_V16`, up to `LOD_MAX_UPSERT_BYTES`).
+    /// Returns `LOD_OK` (`0`), `LOD_BUSY` (`1`), `LOD_OVER_BUDGET` (`2`), `LOD_BAD_ARG` (`3`),
+    /// or `LOD_DENIED` (`4`).
+    fn lod_upsert(desc: LodRegionDesc, verts_16b: [u8]) -> u32
+    /// Removes a persistent LOD region owned by the calling mod. Returns `true` if queued/removed.
+    fn lod_remove(id: u64) -> bool
+    /// Sets visibility and fade (`0.0..=1.0`, clamped; non-finite rejected) on a live LOD region
+    /// owned by the calling mod. Returns `true` if queued/updated.
+    fn lod_set_visible(id: u64, visible: bool, fade: f32) -> bool
+    /// Removes all persistent LOD regions owned by the calling mod (other mods are untouched).
+    fn lod_clear() -> bool
+    /// Returns a snapshot of device, LOD heap, and calling-mod GPU memory usage.
+    fn memory_info() -> GpuMemoryInfo
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

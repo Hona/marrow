@@ -181,6 +181,7 @@ uint32_t msys_mtl_max_texture_size(void);
 uint64_t msys_mtl_max_buffer_length(void);
 uint32_t msys_mtl_min_uniform_alignment(void);
 uint64_t msys_mtl_live_handle_count(void);
+int32_t  msys_mtl_memory_info(uint64_t *out_budget, uint64_t *out_used, uint32_t *out_flags);
 int32_t  msys_mtl_last_error(char *out, uint64_t cap);
 
 // Buffers.

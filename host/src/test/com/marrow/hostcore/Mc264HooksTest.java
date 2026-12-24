@@ -5688,6 +5688,35 @@ public final class Mc264HooksTest {
                         .filter(e -> !baseline.contains(String.valueOf(e.getMessage()).replaceAll(" @\\d+", " @*")))
                         .toList();
                     check(newErrs.isEmpty(), "ClassFile.verify introduced errors in " + internal + ": " + newErrs);
+                    if (Mc264Hooks.CLS_LEVEL_RENDERER.equals(internal)) {
+                        List<String> seq = new ArrayList<>();
+                        ClassModel lrm = ClassFile.of().parse(patched);
+                        for (java.lang.classfile.MethodModel mm : lrm.methods()) {
+                            if ("lambda$addMainPass$0".equals(mm.methodName().stringValue()) && mm.code().isPresent()) {
+                                for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                                    if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                        String n = inv.name().stringValue();
+                                        if (Set.of(
+                                            "onLodPrepare", "onBloodstreamMainPass", "getImprovedFogTextures",
+                                            "executeSolid", "onLodRenderOpaque", "blitSky",
+                                            "onLodRenderTranslucent", "executeClassicTransparency", "executeOutline"
+                                        ).contains(n)) {
+                                            seq.add(n);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        List<String> expected = List.of(
+                            "onLodPrepare", "onBloodstreamMainPass", "getImprovedFogTextures",
+                            "executeSolid", "onLodRenderOpaque", "blitSky",
+                            "onLodRenderTranslucent", "executeClassicTransparency", "executeOutline"
+                        );
+                        check(expected.equals(seq),
+                            "patched 26.4.1 LevelRenderer.lambda$addMainPass$0 LOD hook order: " + seq);
+                        check(Mc264Hooks.patchLevelRendererMainPass(patched, resolver) == null,
+                            "patchLevelRendererMainPass is idempotent");
+                    }
                     if (Mc264Hooks.CLS_ENTITY.equals(internal)) {
                         Set<String> inv = methodInvokes(patched, "startRiding", "(Lnet/minecraft/world/entity/Entity;ZZ)Z");
                         check(inv.contains(Mc264Hooks.ADAPTER + ".canEntityAcceptServerRider")
@@ -6033,6 +6062,12 @@ public final class Mc264HooksTest {
                 "Mc264Adapter exports public static onBloodstreamMainPass" + Mc264Hooks.DESC_BS_MAIN_PASS);
             check(adapterExported.contains("onBloodstreamRedirectPipeline" + Mc264Hooks.DESC_BS_REDIRECT_PIPELINE),
                 "Mc264Adapter exports public static onBloodstreamRedirectPipeline" + Mc264Hooks.DESC_BS_REDIRECT_PIPELINE);
+            check(adapterExported.contains("onLodPrepare" + Mc264Hooks.DESC_LOD_PREPARE),
+                "Mc264Adapter exports public static onLodPrepare" + Mc264Hooks.DESC_LOD_PREPARE);
+            check(adapterExported.contains("onLodRenderOpaque" + Mc264Hooks.DESC_LOD_RENDER_PASS),
+                "Mc264Adapter exports public static onLodRenderOpaque" + Mc264Hooks.DESC_LOD_RENDER_PASS);
+            check(adapterExported.contains("onLodRenderTranslucent" + Mc264Hooks.DESC_LOD_RENDER_PASS),
+                "Mc264Adapter exports public static onLodRenderTranslucent" + Mc264Hooks.DESC_LOD_RENDER_PASS);
             testMc264AdapterRegistrationContract(adapterClass, am);
             // Deferred HOOK_CHUNK_GEN writes must never invoke Level/ServerLevel.setBlock (cascading worldgen).
             boolean sawDeferredApply = false;

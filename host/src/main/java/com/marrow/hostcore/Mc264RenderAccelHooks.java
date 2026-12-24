@@ -263,8 +263,15 @@ public final class Mc264RenderAccelHooks {
                 VK_ACCEL, "persistentVmaUnmap", "(JJ)V")
         )),
 
-        // ---- VulkanDevice: shutdown cleanup & pipeline cache save ----
+        // ---- VulkanDevice: live device capture, shutdown cleanup & pipeline cache save ----
         Map.entry(CLS_VK_DEVICE, List.of(
+            Hook.tail("<init>",
+                "(Lcom/mojang/renderpearl/backend/vulkan/VulkanInstance;"
+                    + "Lcom/mojang/renderpearl/backend/vulkan/VulkanPhysicalDevice;"
+                    + "Lcom/mojang/renderpearl/backend/vulkan/init/FeatureSet;"
+                    + D_VK_DEV + "J"
+                    + "Lcom/mojang/renderpearl/backend/vulkan/checkpoints/CheckpointExtension;)V",
+                VK_ACCEL, "onDeviceInitTail", "(" + D_VK_DEVICE + ")V", Arg.THIS),
             Hook.head("close", "()V",
                 VK_ACCEL, "onDeviceCloseHead", "(" + D_VK_DEVICE + ")V", Arg.THIS),
             Hook.beforeInvoke("close", "()V",

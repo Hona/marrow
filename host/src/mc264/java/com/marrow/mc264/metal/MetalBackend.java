@@ -199,6 +199,21 @@ public final class MetalBackend implements GpuBackend {
         return mtl;
     }
 
+    /**
+     * Queries the active Metal 3 device's memory into {@code out3 = [budgetBytes, usedBytes, flags]}.
+     * Returns {@code false} (and zeroes {@code out3}) when Metal is not loaded or the dylib
+     * predates {@code msys_mtl_memory_info}.
+     */
+    public static boolean queryMemoryInfo(long[] out3) {
+        if (out3 != null && out3.length >= 3) {
+            out3[0] = 0L;
+            out3[1] = 0L;
+            out3[2] = 0L;
+        }
+        MetalNative loaded = MetalNative.loadedInstance();
+        return loaded != null && loaded.queryMemoryInfo(out3);
+    }
+
     static final class MetalBuffer extends BaseGpuBuffer {
         final MetalNative mtl;
         final long id;

@@ -1,0 +1,341 @@
+namespace marrow
+
+priv fn lod_test_desc(id: u64, fmt: u8) -> LodRegionDesc {
+    LodRegionDesc {
+        id: id,
+        dim: 0i32,
+        pass: LOD_PASS_OPAQUE,
+        format: fmt,
+        lod_level: 3u8,
+        flags: 0u8,
+        origin_x: 29999990.5,
+        origin_y: -64.0,
+        origin_z: -29999980.25,
+        scale_xz: 2.0f32,
+        scale_y: 1.0f32,
+        aabb_min: [0.0f32, 0.0f32, 0.0f32],
+        aabb_max: [256.0f32, 384.0f32, 256.0f32],
+        min_dist: 64.0f32,
+        max_dist: 4096.0f32,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lod_v16_zero_alloc_roundtrip(v: LodVertex16) -> bool {
+    let words: [u32; 4] = lod_vertex16_pack_words(v)
+    let u1: LodVertex16 = lod_vertex16_unpack_words(words)
+    let bytes: [u8; 16] = lod_vertex16_pack_bytes(v)
+    let .Some(u2) = lod_vertex16_unpack(bytes, 0u64) else {
+        return false
+    }
+    let buf: [u8; 32] = [0u8; 32]
+    if !lod_vertex16_pack_into(v, mut buf, 16u64) {
+        return false
+    }
+    if lod_vertex16_pack_into(v, mut buf, 17u64) {
+        return false
+    }
+    if lod_vertex16_unpack(buf, 17u64).is_some() {
+        return false
+    }
+    let .Some(u3) = lod_vertex16_unpack(buf, 16u64) else {
+        return false
+    }
+    u1 == u2 && u2 == u3
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lod_oct_axis_ok(nx: f32, ny: f32, nz: f32, ex: i8, ey: i8) -> bool {
+    let (ox, oy): (i8, i8) = lod_oct_encode(nx, ny, nz)
+    if ox != ex || oy != ey {
+        return false
+    }
+    let d: [f32; 3] = lod_oct_decode(ox, oy)
+    d[0u64] == nx && d[1u64] == ny && d[2u64] == nz
+}
+
+test "lod_vertex16 pack/unpack, bit layout, and zero-alloc octahedral normals" {
+    let v: LodVertex16 = LodVertex16 {
+        x: 0x1234u16,
+        y: 0xABCDu16,
+        z: 0x5678u16,
+        oct_nx: -127i8,
+        oct_ny: 64i8,
+        rgba: lod_pack_rgba8(0x11u8, 0x22u8, 0x33u8, 0xFEu8),
+        block_light: 13u8,
+        sky_light: 9u8,
+        ao: 200u8,
+        emissive: 11u8,
+        mat_kind: LOD_MAT_STONE_METAL,
+        flags: LOD_VFLAG_NO_FACE_SHADE,
+    }
+    assert lod_v16_zero_alloc_roundtrip(v)
+    let raw: [u8; 16] = lod_vertex16_pack_bytes(v)
+    assert raw[0u64] == 0x34u8 && raw[1u64] == 0x12u8
+    assert raw[2u64] == 0xCDu8 && raw[3u64] == 0xABu8
+    assert raw[4u64] == 0x78u8 && raw[5u64] == 0x56u8
+    assert raw[6u64] == 0x81u8 && raw[7u64] == 0x40u8
+    assert raw[8u64] == 0x11u8 && raw[9u64] == 0x22u8 && raw[10u64] == 0x33u8 && raw[11u64] == 0xFEu8
+    assert raw[12u64] == (13u8 | (9u8 << 4u8))
+    assert raw[13u64] == 200u8
+    assert raw[14u64] == (11u8 | (LOD_MAT_STONE_METAL << 4u8))
+    assert raw[15u64] == LOD_VFLAG_NO_FACE_SHADE
+    assert lod_vertex16_unpack(raw, 0u64) == .Some(v)
+
+    // Nibbles mask cleanly without spilling into adjacent fields; -128 round-trips in i8.
+    let v_mask: LodVertex16 = LodVertex16 {
+        x: 65535u16, y: 0u16, z: 65535u16,
+        oct_nx: -128i8, oct_ny: 127i8,
+        rgba: 0xFFFF_FFFFu32,
+        block_light: 0xFFu8, sky_light: 0x00u8,
+        ao: 0u8, emissive: 0xF5u8, mat_kind: 0xE2u8, flags: 0xA5u8,
+    }
+    let um: LodVertex16 = lod_vertex16_unpack_words(lod_vertex16_pack_words(v_mask))
+    assert um.oct_nx == -128i8 && um.oct_ny == 127i8
+    assert um.block_light == 15u8 && um.sky_light == 0u8 && um.ao == 0u8
+    assert um.emissive == 5u8 && um.mat_kind == 2u8 && um.flags == 0xA5u8
+
+    // Exact 6 cardinal axes.
+    assert lod_oct_axis_ok(1.0f32, 0.0f32, 0.0f32, 127i8, 0i8)
+    assert lod_oct_axis_ok(-1.0f32, 0.0f32, 0.0f32, -127i8, 0i8)
+    assert lod_oct_axis_ok(0.0f32, 1.0f32, 0.0f32, 0i8, 127i8)
+    assert lod_oct_axis_ok(0.0f32, -1.0f32, 0.0f32, 0i8, -127i8)
+    assert lod_oct_axis_ok(0.0f32, 0.0f32, 1.0f32, 0i8, 0i8)
+    assert lod_oct_axis_ok(0.0f32, 0.0f32, -1.0f32, 127i8, 127i8)
+
+    // -128 clamps cleanly to -1.0 like -127.
+    let d_min: [f32; 3] = lod_oct_decode(-128i8, 0i8)
+    assert d_min[0u64] == -1.0f32 && d_min[1u64] == 0.0f32 && d_min[2u64] == 0.0f32
+
+    // Zero / NaN fallback to +Y.
+    assert lod_oct_encode(0.0f32, 0.0f32, 0.0f32) == (0i8, 127i8)
+    assert lod_oct_encode(std.f32.from_bits(0x7FC0_0000u32), 0.0f32, 1.0f32) == (0i8, 127i8)
+
+    // Smooth diagonal normals in both +Z and -Z hemispheres stay within ~0.02 of unit input.
+    let inv3: f32 = 1.0f32 / std.f32.sqrt(3.0f32)
+    let (ox1, oy1): (i8, i8) = lod_oct_encode(inv3, inv3, -inv3)
+    let d1: [f32; 3] = lod_oct_decode(ox1, oy1)
+    assert std.f32.abs(d1[0u64] - inv3) < 0.02f32
+    assert std.f32.abs(d1[1u64] - inv3) < 0.02f32
+    assert std.f32.abs(d1[2u64] + inv3) < 0.02f32
+}
+
+test "lod wire codecs and validation edge cases" {
+    let d: LodRegionDesc = lod_test_desc(0xDEAD_BEEF_CAFE_0001u64, LOD_FMT_QUAD_V16)
+    d.dim = -1i32
+    d.pass = LOD_PASS_TRANSLUCENT
+    d.flags = LOD_FLAG_HIDDEN | LOD_FLAG_AUTO_SEAM_MASK | LOD_FLAG_DOUBLE_SIDED
+    let buf: [u8; 80] = [0u8; 80]
+    let short79: [u8; 79] = [0u8; 79]
+    assert !encode_lod_region_desc(mut short79, d)
+    assert decode_lod_region_desc(short79).is_none()
+    assert encode_lod_region_desc(mut buf, d)
+    assert decode_lod_region_desc(buf) == .Some(d)
+
+    // Validation: id == 0 is allowed, quad=64B multiple, tri=48B multiple, max=16 MiB.
+    let d0: LodRegionDesc = lod_test_desc(0u64, LOD_FMT_QUAD_V16)
+    assert lod_upsert_args_ok(d0, 64u64)
+    assert lod_upsert_args_ok(d0, LOD_MAX_UPSERT_BYTES)
+    assert !lod_upsert_args_ok(d0, 0u64)
+    assert !lod_upsert_args_ok(d0, 48u64)
+    assert !lod_upsert_args_ok(d0, 16u64)
+    assert !lod_upsert_args_ok(d0, LOD_MAX_UPSERT_BYTES + 64u64)
+
+    let dt: LodRegionDesc = lod_test_desc(1u64, LOD_FMT_TRI_V16)
+    assert lod_upsert_args_ok(dt, 48u64)
+    assert !lod_upsert_args_ok(dt, 64u64)
+
+    let bad: LodRegionDesc = d0
+    bad.pass = 2u8
+    assert !lod_region_desc_valid(bad)
+    bad = d0; bad.format = 2u8
+    assert !lod_region_desc_valid(bad)
+    bad = d0; bad.flags = 8u8
+    assert !lod_region_desc_valid(bad)
+    bad = d0; bad.scale_xz = 0.0f32
+    assert !lod_region_desc_valid(bad)
+    bad = d0; bad.scale_y = -1.0f32
+    assert !lod_region_desc_valid(bad)
+    bad = d0; bad.origin_x = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+    assert !lod_region_desc_valid(bad)
+    bad = d0; bad.aabb_min = [10.0f32, 0.0f32, 0.0f32]; bad.aabb_max = [9.0f32, 1.0f32, 1.0f32]
+    assert !lod_region_desc_valid(bad)
+    bad = d0; bad.min_dist = -0.1f32
+    assert !lod_region_desc_valid(bad)
+    bad = d0; bad.min_dist = 100.0f32; bad.max_dist = 50.0f32
+    assert !lod_region_desc_valid(bad)
+    bad = d0; bad.min_dist = 100.0f32; bad.max_dist = 0.0f32
+    assert lod_region_desc_valid(bad)
+
+    // Upsert header framing.
+    let q: [u8; 64] = [0x5Au8; 64]
+    let req: Vec<u8> = encode_lod_upsert_req(d0, q)
+    assert req.len() == 148u64
+    assert decode_lod_upsert_hdr(req.view_of()) == .Some((d0, 64u64))
+    assert decode_lod_upsert_hdr(req.view_of()[0u64..147u64]).is_none()
+
+    // set_visible framing.
+    let sv: [u8; 16] = [0u8; 16]
+    assert encode_lod_set_visible_req(mut sv, 42u64, true, 0.5f32)
+    assert decode_lod_set_visible_req(sv) == .Some((42u64, true, 0.5f32))
+    sv[8u64] = 2u8
+    assert decode_lod_set_visible_req(sv).is_none()
+    sv[8u64] = 1u8; sv[9u64] = 1u8
+    assert decode_lod_set_visible_req(sv).is_none()
+
+    // GpuMemoryInfo 84 B round-trip.
+    let mi: GpuMemoryInfo = GpuMemoryInfo {
+        device_budget_bytes: 16u64 * 1024u64 * 1024u64 * 1024u64,
+        device_used_bytes: 3u64 * 1024u64 * 1024u64 * 1024u64,
+        lod_budget_bytes: LOD_DEFAULT_MAX_BUDGET_BYTES,
+        lod_used_bytes: 123456u64,
+        mod_used_bytes: 65432u64,
+        marrow_used_bytes: 67108864u64,
+        upload_pending_bytes: 4096u64,
+        upload_budget_per_frame: LOD_DEFAULT_UPLOAD_BUDGET_BYTES,
+        lod_regions_live: 17u32,
+        lod_regions_drawn: 12u32,
+        lod_tris_drawn: 9876543210u64,
+        flags: GPU_MEM_FLAG_OS_BUDGET | GPU_MEM_FLAG_UNIFIED,
+        reserved: 0u32,
+    }
+    let mb: [u8; 84] = [0u8; 84]
+    assert encode_gpu_memory_info(mut mb, mi)
+    assert decode_gpu_memory_info(mb) == .Some(mi)
+    assert decode_gpu_memory_info(mb[0u64..83u64]).is_none()
+}
+
+test "SimHost Gpu.lod_* lifecycle, budget, busy, and per-mod isolation" {
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    sim_set_lod_budget(s, 192u64)
+    let q64: [u8; 64] = [1u8; 64]
+    let q128: [u8; 128] = [2u8; 128]
+    let t48: [u8; 48] = [3u8; 48]
+
+    provide { SimHost(s) } {
+        // Bad arg rejected.
+        assert Gpu.lod_upsert(lod_test_desc(0u64, LOD_FMT_QUAD_V16), t48) == LOD_BAD_ARG
+        // id == 0 accepted.
+        assert Gpu.lod_upsert(lod_test_desc(0u64, LOD_FMT_QUAD_V16), q64) == LOD_OK
+        // Replace with 128 B fits in 192 B (old 64 B freed).
+        assert Gpu.lod_upsert(lod_test_desc(0u64, LOD_FMT_QUAD_V16), q128) == LOD_OK
+        // Second 128 B exceeds 192 B.
+        assert Gpu.lod_upsert(lod_test_desc(1u64, LOD_FMT_QUAD_V16), q128) == LOD_OVER_BUDGET
+        // Busy flag.
+        sim_set_lod_busy(s, true)
+        assert Gpu.lod_upsert(lod_test_desc(1u64, LOD_FMT_TRI_V16), t48) == LOD_BUSY
+        sim_set_lod_busy(s, false)
+        // set_visible clamps finite and rejects NaN / missing.
+        assert Gpu.lod_set_visible(0u64, true, 0.25f32)
+        assert !Gpu.lod_set_visible(0u64, true, std.f32.from_bits(0x7FC0_0000u32))
+        assert !Gpu.lod_set_visible(999u64, false, 0.0f32)
+
+        // Switch to mod slot 2: same id == 0 is isolated and fits (128 + 48 = 176 <= 192).
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 2u16 })
+        assert Gpu.lod_upsert(lod_test_desc(0u64, LOD_FMT_TRI_V16), t48) == LOD_OK
+        let m2: GpuMemoryInfo = Gpu.memory_info()
+        assert m2.lod_used_bytes == 176u64 && m2.mod_used_bytes == 48u64 && m2.lod_regions_live == 2u32
+        assert Gpu.lod_clear()
+        let m2b: GpuMemoryInfo = Gpu.memory_info()
+        assert m2b.lod_used_bytes == 128u64 && m2b.mod_used_bytes == 0u64 && m2b.lod_regions_live == 1u32
+
+        // Back to slot 0: region 0 still intact, then remove.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 0u16 })
+        assert Gpu.lod_remove(0u64)
+        assert !Gpu.lod_remove(0u64)
+        assert sim_lod_region_count(s) == 0u32
+    }
+}
+
+priv struct Lod359MockState {
+    priv calls: u32
+    priv denied: u32
+    priv mode: u32
+}
+
+priv layer Lod359MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Lod359MockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        if code == abi_vtable.SVC_ERR_DENIED {
+            std.sync.Shared.with_mutex<Lod359MockState, ()>(ms, |mut st: Lod359MockState| {
+                st.denied += 1u32
+            })
+        }
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_GPU
+        let mode: u32 = std.sync.Shared.with_mutex<Lod359MockState, u32>(ms, |mut st: Lod359MockState| -> u32 {
+            st.calls += 1u32
+            st.mode
+        })
+        if mode == 1u32 {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if op == OP_GPU_LOD_UPSERT {
+            assert decode_lod_upsert_hdr(in_bytes).is_some()
+            wire.put_u32_le(mut out_buf, 0u64, if mode == 2u32 { LOD_BUSY } else { LOD_OK })
+            return 4i32
+        }
+        if op == OP_GPU_LOD_REMOVE {
+            assert in_bytes.len() == 8u64
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if op == OP_GPU_LOD_SET_VISIBLE {
+            assert decode_lod_set_visible_req(in_bytes).is_some()
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if op == OP_GPU_LOD_CLEAR {
+            assert in_bytes.len() == 0u64
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if op == OP_GPU_MEMORY_INFO {
+            assert in_bytes.len() == 0u64 && out_buf.len() == GPU_MEMORY_INFO_WIRE_BYTES
+            let info: GpuMemoryInfo = gpu_memory_info_empty()
+            info.lod_budget_bytes = 1234u64
+            info.flags = GPU_MEM_FLAG_OS_BUDGET
+            assert encode_gpu_memory_info(mut out_buf, info)
+            return 84i32
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+test "BmodGpuLayer lod_upsert returns LOD_DENIED (not LOD_OK) on denial and routes 26..30" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_GPU)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let ms = std.sync.Shared.new_mutex<Lod359MockState>(Lod359MockState { calls: 0u32, denied: 0u32, mode: 0u32 })
+    defer std.sync.Shared.release_mutex<Lod359MockState>(move ms)
+    let q64: [u8; 64] = [0u8; 64]
+    let d: LodRegionDesc = lod_test_desc(7u64, LOD_FMT_QUAD_V16)
+
+    provide { VtableInvoker = Lod359MockInvoker(ms) } {
+        // Missing CAP_GPU -> LOD_DENIED (4), never LOD_OK (0).
+        provide { Gpu = BmodGpuLayer(ctx_no) } {
+            assert Gpu.lod_upsert(d, q64) == LOD_DENIED
+            assert !Gpu.lod_remove(7u64)
+            assert !Gpu.lod_set_visible(7u64, true, 1.0f32)
+            assert !Gpu.lod_clear()
+            assert Gpu.memory_info() == gpu_memory_info_empty()
+        }
+        // Granted CAP_GPU, normal + busy + bad-arg + host SVC_ERR_DENIED.
+        provide { Gpu = BmodGpuLayer(ctx) } {
+            assert Gpu.lod_upsert(d, q64) == LOD_OK
+            assert Gpu.lod_upsert(d, [0u8; 16]) == LOD_BAD_ARG
+            assert Gpu.lod_set_visible(7u64, false, 0.5f32)
+            assert !Gpu.lod_set_visible(7u64, true, std.f32.from_bits(0x7F80_0000u32))
+            assert Gpu.lod_remove(7u64)
+            assert Gpu.lod_clear()
+            let mi: GpuMemoryInfo = Gpu.memory_info()
+            assert mi.lod_budget_bytes == 1234u64 && mi.flags == GPU_MEM_FLAG_OS_BUDGET
+
+            std.sync.Shared.with_mutex<Lod359MockState, ()>(ms, |mut st: Lod359MockState| { st.mode = 2u32 })
+            assert Gpu.lod_upsert(d, q64) == LOD_BUSY
+
+            std.sync.Shared.with_mutex<Lod359MockState, ()>(ms, |mut st: Lod359MockState| { st.mode = 1u32 })
+            assert Gpu.lod_upsert(d, q64) == LOD_DENIED
+        }
+    }
+}

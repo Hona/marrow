@@ -1,0 +1,293 @@
+namespace runtime
+
+priv fn lt359_desc(id: u64, fmt: u8) -> marrow.LodRegionDesc {
+    marrow.LodRegionDesc {
+        id: id,
+        dim: 0i32,
+        pass: marrow.LOD_PASS_OPAQUE,
+        format: fmt,
+        lod_level: 2u8,
+        flags: 0u8,
+        origin_x: 30000000.0,
+        origin_y: 64.0,
+        origin_z: -30000000.0,
+        scale_xz: 1.0f32,
+        scale_y: 0.5f32,
+        aabb_min: [0.0f32, 0.0f32, 0.0f32],
+        aabb_max: [64.0f32, 128.0f32, 64.0f32],
+        min_dist: 0.0f32,
+        max_dist: 0.0f32,
+    }
+}
+
+test "issue_359_mld1_mgm1_fifo_busy_budget_and_cleanup" {
+    provide { sys.SysC, RtC } {
+        // Small 512 B command ring (no control reserve since < 64 KiB) to exercise LOD_BUSY cleanly.
+        let cmd_cap: u64 = 512u64
+        let cmd_len: u64 = dual_ring_total_bytes(cmd_cap)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(cmd_len)
+        let meta_cap: u64 = 4096u64
+        let meta_len: u64 = dual_ring_total_bytes(meta_cap)
+        let meta_addr: u64 = RtC.mrt_alloc_zero(meta_len)
+        assert cmd_addr != 0u64 && meta_addr != 0u64
+        defer RtC.mrt_free(cmd_addr)
+        defer RtC.mrt_free(meta_addr)
+        assert dual_ring_init(cmd_addr, cmd_cap)
+        assert dual_ring_init(meta_addr, meta_cap)
+
+        let b: HostBridge = HostBridge.new()
+        let q64: [u8; 64] = [0xABu8; 64]
+        let t48: [u8; 48] = [0xCDu8; 48]
+
+        // Unbound ring returns LOD_BUSY without mutating accounting.
+        assert rt_lod_upsert(mut b, 1u32, lt359_desc(0u64, marrow.LOD_FMT_QUAD_V16), q64) == marrow.LOD_BUSY
+        assert b.lod.total_regions == 0u32 && b.lod.total_used_bytes == 0u64
+        // Empty clear succeeds cleanly even before ring is bound.
+        assert rt_lod_clear(mut b, 1u32)
+
+        // Bind both rings via config refresh (and config map).
+        let cmd_cfg: str = "${cmd_addr}:${cmd_len}"
+        let meta_cfg: str = "${meta_addr}:${meta_len}"
+        b.config.insert(CFG_LOD_CMD_RING.clone(), cmd_cfg.clone())
+        b.config.insert(CFG_GPU_META_RING.clone(), meta_cfg.clone())
+        rt_lod_refresh_cfg_key(mut b, CFG_LOD_CMD_RING, cmd_cfg)
+        rt_lod_refresh_cfg_key(mut b, CFG_GPU_META_RING, meta_cfg)
+
+        // Publish MGM1 MEM_INFO (epoch 1, budget 256 B) + an unknown future op 2 (ignored cleanly).
+        let unk: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut unk, 0u64, MGM1_MAGIC)
+        wire.put_u32_le(mut unk, 4u64, 2u32)
+        assert dual_ring_push(meta_addr, unk)
+
+        let mi_in: marrow.GpuMemoryInfo = marrow.gpu_memory_info_empty()
+        mi_in.device_budget_bytes = 8192u64
+        mi_in.device_used_bytes = 2048u64
+        mi_in.lod_budget_bytes = 256u64
+        mi_in.marrow_used_bytes = 4096u64
+        mi_in.upload_budget_per_frame = 1024u32
+        mi_in.lod_regions_drawn = 5u32
+        mi_in.lod_tris_drawn = 1000u64
+        mi_in.flags = marrow.GPU_MEM_FLAG_OS_BUDGET
+        let mrec: [u8; 100] = [0u8; 100]
+        assert rt_mgm1_encode_mem_info(mut mrec, 1u32, mi_in)
+        assert dual_ring_push(meta_addr, mrec)
+
+        let m0: marrow.GpuMemoryInfo = rt_lod_memory_info(mut b, 1u32)
+        assert m0.device_budget_bytes == 8192u64 && m0.lod_budget_bytes == 256u64
+        assert m0.lod_regions_drawn == 5u32 && m0.lod_tris_drawn == 1000u64
+        assert m0.flags == marrow.GPU_MEM_FLAG_OS_BUDGET && b.lod.world_epoch == 1u32
+
+        // Bad arg rejected.
+        assert rt_lod_upsert(mut b, 1u32, lt359_desc(0u64, marrow.LOD_FMT_QUAD_V16), t48) == marrow.LOD_BAD_ARG
+        assert rt_lod_upsert(mut b, MAX_MOD_SLOTS, lt359_desc(0u64, marrow.LOD_FMT_QUAD_V16), q64) == marrow.LOD_BAD_ARG
+
+        // Each 64 B upsert takes 4 + 96 + 64 = 164 B on the 512 B ring: 3 fit (492 B), 4th is LOD_BUSY!
+        assert rt_lod_upsert(mut b, 1u32, lt359_desc(0u64, marrow.LOD_FMT_QUAD_V16), q64) == marrow.LOD_OK
+        assert rt_lod_upsert(mut b, 1u32, lt359_desc(1u64, marrow.LOD_FMT_QUAD_V16), q64) == marrow.LOD_OK
+        assert rt_lod_upsert(mut b, 2u32, lt359_desc(0u64, marrow.LOD_FMT_QUAD_V16), q64) == marrow.LOD_OK
+        // 4th fits in 256 B budget (192 + 64 = 256) but NOT in 20 B remaining ring space -> LOD_BUSY, 0 dropped!
+        assert rt_lod_upsert(mut b, 2u32, lt359_desc(1u64, marrow.LOD_FMT_QUAD_V16), q64) == marrow.LOD_BUSY
+        assert dual_ring_dropped(cmd_addr) == 0u64
+        assert b.lod.total_regions == 3u32 && b.lod.total_used_bytes == 192u64
+
+        // Per-mod memory_info scoping.
+        assert rt_lod_memory_info(mut b, 1u32).mod_used_bytes == 128u64
+        assert rt_lod_memory_info(mut b, 2u32).mod_used_bytes == 64u64
+        assert rt_lod_memory_info(mut b, 3u32).mod_used_bytes == 0u64
+
+        // Drain the 3 upserts and verify strict FIFO ordering and exact payload.
+        let pop: [u8; 256] = [0u8; 256]
+        assert dual_ring_pop(cmd_addr, mut pop) == 160i64
+        assert wire.get_u32_le(pop, 0u64) == MLD1_MAGIC && wire.get_u32_le(pop, 4u64) == MLD1_OP_UPSERT
+        assert wire.get_u32_le(pop, 8u64) == 1u32 && wire.get_u64_le(pop, 16u64) == 0u64
+        assert pop[96u64] == 0xABu8 && pop[159u64] == 0xABu8
+        assert dual_ring_pop(cmd_addr, mut pop) == 160i64
+        assert wire.get_u32_le(pop, 8u64) == 1u32 && wire.get_u64_le(pop, 16u64) == 1u64
+        assert dual_ring_pop(cmd_addr, mut pop) == 160i64
+        assert wire.get_u32_le(pop, 8u64) == 2u32 && wire.get_u64_le(pop, 16u64) == 0u64
+        assert dual_ring_peek_len(cmd_addr) == DUAL_RING_EMPTY
+
+        // Now 4th (64 B) fits -> 256/256 B; 5th (48 B) -> LOD_OVER_BUDGET.
+        assert rt_lod_upsert(mut b, 2u32, lt359_desc(1u64, marrow.LOD_FMT_QUAD_V16), q64) == marrow.LOD_OK
+        assert rt_lod_upsert(mut b, 2u32, lt359_desc(2u64, marrow.LOD_FMT_TRI_V16), t48) == marrow.LOD_OVER_BUDGET
+        // Replacing existing (2, 1) with 48 B succeeds and reduces used bytes to 240 B.
+        assert rt_lod_upsert(mut b, 2u32, lt359_desc(1u64, marrow.LOD_FMT_TRI_V16), t48) == marrow.LOD_OK
+        assert b.lod.total_used_bytes == 240u64 && b.lod.total_regions == 4u32
+
+        // FIFO: set_visible, remove, clear_mod(1) via rt_lod_clear_slot (pure) + flush.
+        assert rt_lod_set_visible(mut b, 2u32, 1u64, false, 1.5f32)
+        assert rt_lod_remove(mut b, 2u32, 1u64)
+        assert !rt_lod_remove(mut b, 2u32, 1u64)
+        assert rt_lod_clear_slot(mut b, 1u32) == 2u32
+        assert b.lod.total_regions == 1u32 && b.lod.total_used_bytes == 64u64
+        assert rt_flush_pending_lod(mut b) == 1u64
+
+        assert dual_ring_pop(cmd_addr, mut pop) == 160i64 && wire.get_u32_le(pop, 4u64) == MLD1_OP_UPSERT
+        assert dual_ring_pop(cmd_addr, mut pop) == 144i64 && wire.get_u32_le(pop, 4u64) == MLD1_OP_UPSERT
+        assert dual_ring_pop(cmd_addr, mut pop) == 32i64 && wire.get_u32_le(pop, 4u64) == MLD1_OP_SET_VISIBLE
+        assert wire.get_u32_le(pop, 12u64) == 0u32 && wire.get_f32_le(pop, 24u64) == 1.0f32
+        assert dual_ring_pop(cmd_addr, mut pop) == 24i64 && wire.get_u32_le(pop, 4u64) == MLD1_OP_REMOVE
+        assert dual_ring_pop(cmd_addr, mut pop) == 16i64 && wire.get_u32_le(pop, 4u64) == MLD1_OP_CLEAR_MOD
+        assert wire.get_u32_le(pop, 8u64) == 1u32
+
+        // World epoch bump (1 -> 2) via MGM1 resets local accounting cleanly.
+        let mi_reset: marrow.GpuMemoryInfo = mi_in
+        mi_reset.lod_used_bytes = 0u64
+        mi_reset.lod_regions_live = 0u32
+        assert rt_mgm1_encode_mem_info(mut mrec, 2u32, mi_reset)
+        assert dual_ring_push(meta_addr, mrec)
+        let m_after: marrow.GpuMemoryInfo = rt_lod_memory_info(mut b, 2u32)
+        assert b.lod.world_epoch == 2u32 && m_after.lod_regions_live == 0u32 && m_after.mod_used_bytes == 0u64
+
+        // Clearing config key resets cached pointers.
+        rt_lod_refresh_cfg_key(mut b, CFG_LOD_CMD_RING, "")
+        rt_lod_refresh_cfg_key(mut b, CFG_GPU_META_RING, "")
+        assert b.lod_cmd_ring_addr == 0u64 && b.gpu_meta_ring_addr == 0u64
+    }
+}
+
+test "issue_359_vtable_dispatch_streaming_wrap_and_server_denial" {
+    provide { sys.SysC, RtC } {
+        assert svc_max_in_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_LOD_UPSERT)
+            == SVC_MAX_IN_BYTES + marrow.LOD_UPSERT_HDR_WIRE_BYTES.to_u32()
+        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+
+        // 16 KiB ring to test > 4 KiB streaming copy AND wraparound.
+        let cmd_cap: u64 = 16384u64
+        let cmd_len: u64 = dual_ring_total_bytes(cmd_cap)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(cmd_len)
+        assert cmd_addr != 0u64
+        defer RtC.mrt_free(cmd_addr)
+        assert dual_ring_init(cmd_addr, cmd_cap)
+
+        // Advance ring cursor near the end (12000 B) so a 10240 B payload wraps cleanly.
+        let pad: Vec<u8> = Vec.filled<u8>(12000u64, 0u8)
+        assert dual_ring_push(cmd_addr, pad.view_of())
+        let drop0: [u8; 0] = []
+        assert dual_ring_pop(cmd_addr, mut drop0) == 12000i64
+
+        let b0: HostBridge = HostBridge.new()
+        b0.config.insert(CFG_LOD_CMD_RING.clone(), "${cmd_addr}:${cmd_len}")
+        rt_lod_refresh_cfg_key(mut b0, CFG_LOD_CMD_RING, "${cmd_addr}:${cmd_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        defer {
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        // Build a 10,240 B (160 quads, > 2 * 4096 B chunk) request in off-heap memory.
+        let vb: u64 = 10240u64
+        let verts: Vec<u8> = Vec.with_capacity<u8>(vb)
+        let i: u64 = 0u64
+        while i < vb {
+            verts.push(((i * 31u64 + 7u64) & 0xFFu64).to_u8())
+            i += 1u64
+        }
+        let req: Vec<u8> = marrow.encode_lod_upsert_req(lt359_desc(77u64, marrow.LOD_FMT_QUAD_V16), verts.view_of())
+        let p_in: u64 = RtC.mrt_alloc_zero(req.len())
+        let p_out: u64 = RtC.mrt_alloc_zero(128u64)
+        assert p_in != 0u64 && p_out != 0u64
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        sys.SysC.msys_mem_write(p_in, req.view_of())
+
+        // Server hook denies all 5 ops with SVC_ERR_DENIED (including raw > 256 B fast path).
+        {
+            let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+            bs.is_server_hook = true
+            rt_slot_put<HostBridge>(bh, move bs)
+        }
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            0u32, marrow.OP_GPU_LOD_UPSERT, p_in, req.len().to_u32(), p_out, 4u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            0u32, marrow.OP_GPU_LOD_REMOVE, p_in, 8u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            0u32, marrow.OP_GPU_LOD_SET_VISIBLE, p_in, 16u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            0u32, marrow.OP_GPU_LOD_CLEAR, 0u64, 0u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            0u32, marrow.OP_GPU_MEMORY_INFO, 0u64, 0u32, p_out, 84u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+
+        // Dedicated server (HOST_FLAG_SERVER) also denies.
+        {
+            let bs2: HostBridge = rt_slot_take<HostBridge>(bh)
+            bs2.is_server_hook = false
+            bs2.host_flags = wire.HOST_FLAG_SERVER
+            rt_slot_put<HostBridge>(bh, move bs2)
+        }
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            0u32, marrow.OP_GPU_MEMORY_INFO, 0u64, 0u32, p_out, 84u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+
+        // Client hook: streaming > 256 B upsert succeeds and preserves every byte across wraparound.
+        {
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+            bc.host_flags = 0u32
+            rt_slot_put<HostBridge>(bh, move bc)
+        }
+        let rc_up: i32 = svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            3u32, marrow.OP_GPU_LOD_UPSERT, p_in, req.len().to_u32(), p_out, 4u32, 0u64, bh
+        )
+        assert rc_up == 4i32
+        let out4: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(p_out, mut out4)
+        assert wire.get_u32_le(out4, 0u64) == marrow.LOD_OK
+
+        let popped: Vec<u8> = Vec.filled<u8>(MLD1_UPSERT_HEADER_BYTES + vb, 0u8)
+        let pv = popped.view_of_mut()
+        assert dual_ring_pop(cmd_addr, mut pv) == (MLD1_UPSERT_HEADER_BYTES + vb).to_i64()
+        assert wire.get_u32_le(popped.view_of(), 8u64) == 3u32
+        assert wire.get_u32_le(popped.view_of(), 12u64) == vb.to_u32()
+        let j: u64 = 0u64
+        while j < vb {
+            assert popped[MLD1_UPSERT_HEADER_BYTES + j] == verts[j]
+            j += 1u64
+        }
+
+        // memory_info via vtable returns 84 B with mod_used_bytes == 10240 for slot 3, 0 for slot 0.
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            3u32, marrow.OP_GPU_MEMORY_INFO, 0u64, 0u32, p_out, 84u32, 0u64, bh
+        ) == 84i32
+        let out84: [u8; 84] = [0u8; 84]
+        sys.SysC.msys_mem_copy(p_out, mut out84)
+        let .Some(mi3) = marrow.decode_gpu_memory_info(out84) else { assert false; return }
+        assert mi3.mod_used_bytes == vb && mi3.lod_used_bytes == vb && mi3.lod_regions_live == 1u32
+        assert mi3.lod_budget_bytes == marrow.LOD_DEFAULT_FALLBACK_BUDGET_BYTES
+
+        // Truncated out_cap returns SVC_ERR_TOO_SMALL.
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            3u32, marrow.OP_GPU_MEMORY_INFO, 0u64, 0u32, p_out, 83u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Control reserve on 64 KiB ring: upsert stops with LOD_BUSY while CLEAR_MOD still fits.
+        let big_cap: u64 = 65536u64
+        let big_len: u64 = dual_ring_total_bytes(big_cap)
+        let big_addr: u64 = RtC.mrt_alloc_zero(big_len)
+        assert big_addr != 0u64
+        defer RtC.mrt_free(big_addr)
+        assert dual_ring_init(big_addr, big_cap)
+        let br: HostBridge = HostBridge.new()
+        rt_lod_refresh_cfg_key(mut br, CFG_LOD_CMD_RING, "${big_addr}:${big_len}")
+        br.config.insert(CFG_LOD_CMD_RING.clone(), "${big_addr}:${big_len}")
+        let fill_v: Vec<u8> = Vec.filled<u8>(57024u64, 0x11u8) // 891 quads; +100 = 57124; leaves 8412 >= 8192
+        assert rt_lod_upsert(mut br, 5u32, lt359_desc(1u64, marrow.LOD_FMT_QUAD_V16), fill_v.view_of()) == marrow.LOD_OK
+        let extra_v: Vec<u8> = Vec.filled<u8>(512u64, 0x22u8) // would dip into 8192 B reserve
+        assert rt_lod_upsert(mut br, 5u32, lt359_desc(2u64, marrow.LOD_FMT_QUAD_V16), extra_v.view_of()) == marrow.LOD_BUSY
+        // Yet clear still succeeds immediately inside the reserve!
+        assert rt_lod_clear(mut br, 5u32)
+        assert br.lod.total_regions == 0u32
+    }
+}

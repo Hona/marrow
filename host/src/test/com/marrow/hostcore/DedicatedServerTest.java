@@ -57,6 +57,7 @@ public final class DedicatedServerTest {
         "MarrowScreen",
         "Mc264AgentDriver",
         "Mc264ClientRecipes",
+        "Mc264LodRenderer",
         "Mc264ScreenFlags",
         "Mc264ScreenText",
         "Mc264WorldIdentityClient",

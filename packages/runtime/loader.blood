@@ -666,6 +666,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     let _menu_drop: u32 = rt_menu_actions_drop_slot(mut b, slot)
     let _light_drop: u32 = rt_lights_drop_slot(mut b, slot)
     let _audio_drop: u32 = rt_audio_close_slot(mut b, slot)
+    let _lod_drop: u32 = rt_lod_clear_slot(mut b, slot)
     rt_acts_cancel_slot(mut b, slot)
     rt_slot_mod_id_clear(mut b, slot)
 }
@@ -719,6 +720,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     let _menu_drop: u32 = rt_menu_actions_drop_slot(mut b_sl5[0u64], slot)
     let _light_drop: u32 = rt_lights_drop_slot(mut b_sl5[0u64], slot)
     let _audio_drop: u32 = rt_audio_close_slot(mut b_sl5[0u64], slot)
+    let _lod_drop: u32 = rt_lod_clear_slot(mut b_sl5[0u64], slot)
     rt_acts_cancel_slot(mut b_sl5[0u64], slot)
 }
 
@@ -741,6 +743,7 @@ priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC }
         let _mdrop: u32 = rt_menu_actions_drop_slot(mut b_sl6[0u64], base_slot + i)
         let _ldrop: u32 = rt_lights_drop_slot(mut b_sl6[0u64], base_slot + i)
         let _adrop: u32 = rt_audio_close_slot(mut b_sl6[0u64], base_slot + i)
+        let _loddrop: u32 = rt_lod_clear_slot(mut b_sl6[0u64], base_slot + i)
         rt_acts_cancel_slot(mut b_sl6[0u64], base_slot + i)
         i += 1u32
     }
@@ -769,6 +772,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_pending_chats_clear(mut b_sl7[0u64])
     rt_menu_actions_clear(mut b_sl7[0u64])
     rt_audio_close_all(mut b_sl7[0u64], true)
+    rt_lod_clear_all(mut b_sl7[0u64], true)
     rt_acts_cancel_all(mut b_sl7[0u64], true)
     rt_pending_component_interns_clear(mut b_sl7[0u64])
     rt_clear_bridge_terrain_state(mut b_sl7[0u64])
@@ -2885,6 +2889,9 @@ priv fn svc_max_in_for_op(svc_id: u32, op: u32) -> u32 {
         }
         if op == marrow.OP_GPU_TERRAIN_REGION_SUBMIT {
             return SVC_MAX_IN_BYTES + marrow.TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES.to_u32()
+        }
+        if op == marrow.OP_GPU_LOD_UPSERT {
+            return SVC_MAX_IN_BYTES + marrow.LOD_UPSERT_HDR_WIRE_BYTES.to_u32()
         }
     }
     SVC_MAX_IN_BYTES
@@ -5486,6 +5493,13 @@ priv fn svc_dispatch_gpu(
         let ok: bool = rt_lights_queue_batch(mut b_sl65[0u64], mod_slot, in_bytes)
         rt_box_put<HostBridge>(bh, move b_bx65)
         if ok { abi_vtable.SVC_ERR_OK } else { abi_vtable.SVC_ERR_BAD_ARG }
+    } else if op == marrow.OP_GPU_LOD_UPSERT
+        || op == marrow.OP_GPU_LOD_REMOVE
+        || op == marrow.OP_GPU_LOD_SET_VISIBLE
+        || op == marrow.OP_GPU_LOD_CLEAR
+        || op == marrow.OP_GPU_MEMORY_INFO
+    {
+        rt_svc_dispatch_gpu_lod(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -9133,6 +9147,9 @@ priv fn svc_dispatch_with_handles_aux(
         if reject {
             return svc_reply_u32(out_ptr, out_cap, 0u32)
         }
+    }
+    if svc_id == abi_vtable.SVC_GPU && op == marrow.OP_GPU_LOD_UPSERT {
+        return rt_svc_dispatch_gpu_lod_upsert_raw(bh, mod_slot, in_ptr, in_len, out_ptr, out_cap)
     }
     let req: Vec<u8> = svc_read_in_bytes(in_ptr, in_len)
     svc_dispatch_decoded(svc_id, mod_slot, op, req.view_of(), out_ptr, out_cap, uh, bh, ah)

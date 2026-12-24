@@ -1,0 +1,774 @@
+namespace marrow
+
+// Persistent 16-byte distant-terrain LOD regions and GPU memory reporting:
+// `Gpu.lod_upsert`, `Gpu.lod_remove`, `Gpu.lod_set_visible`, `Gpu.lod_clear`, and `Gpu.memory_info`.
+
+/// Opaque LOD render pass (drawn after vanilla solid terrain, before sky blit, depth write on).
+pub const LOD_PASS_OPAQUE: u8 = 0u8
+/// Translucent LOD render pass (alpha-blended, depth test on, depth write off).
+pub const LOD_PASS_TRANSLUCENT: u8 = 1u8
+
+/// Unindexed 16-byte quad vertex stream (4 vertices per quad, expanded via a shared `u32` IBO).
+pub const LOD_FMT_QUAD_V16: u8 = 0u8
+/// Unindexed 16-byte triangle vertex stream (3 vertices per triangle).
+pub const LOD_FMT_TRI_V16: u8 = 1u8
+
+/// Region flag: keep the region resident in GPU memory without drawing it.
+pub const LOD_FLAG_HIDDEN: u8 = 1u8
+/// Region flag: opt into automatic vanilla-chunk seam masking when active on the host.
+pub const LOD_FLAG_AUTO_SEAM_MASK: u8 = 2u8
+/// Region flag: disable backface culling for this region.
+pub const LOD_FLAG_DOUBLE_SIDED: u8 = 4u8
+/// Bitmask of all recognized `LodRegionDesc.flags` bits.
+pub const LOD_FLAG_VALID_MASK: u8 = LOD_FLAG_HIDDEN | LOD_FLAG_AUTO_SEAM_MASK | LOD_FLAG_DOUBLE_SIDED
+
+/// `Gpu.lod_upsert` status: region accepted and queued for upload.
+pub const LOD_OK: u32 = 0u32
+/// `Gpu.lod_upsert` status: command ring is full or not yet attached; retry on a later frame.
+pub const LOD_BUSY: u32 = 1u32
+/// `Gpu.lod_upsert` status: upload would exceed `lod_budget_bytes` or `LOD_MAX_REGIONS`.
+pub const LOD_OVER_BUDGET: u32 = 2u32
+/// `Gpu.lod_upsert` status: invalid descriptor, non-finite float, empty/oversized, or misaligned vertices.
+pub const LOD_BAD_ARG: u32 = 3u32
+/// `Gpu.lod_upsert` status: caller lacks `Gpu` capability or invoked from a `.Server` hook.
+pub const LOD_DENIED: u32 = 4u32
+
+/// `GpuMemoryInfo.flags` bit: `device_budget_bytes` and `device_used_bytes` come from an OS budget query.
+pub const GPU_MEM_FLAG_OS_BUDGET: u32 = 1u32
+/// `GpuMemoryInfo.flags` bit: GPU shares unified system memory with the CPU (for example Apple Silicon).
+pub const GPU_MEM_FLAG_UNIFIED: u32 = 2u32
+
+/// `LodVertex16.mat_kind`: default solid terrain.
+pub const LOD_MAT_SOLID: u8 = 0u8
+/// `LodVertex16.mat_kind`: leaves, grass, and foliage.
+pub const LOD_MAT_FOLIAGE: u8 = 1u8
+/// `LodVertex16.mat_kind`: water surface.
+pub const LOD_MAT_WATER: u8 = 2u8
+/// `LodVertex16.mat_kind`: non-water translucent block (glass, ice, slime).
+pub const LOD_MAT_TRANSLUCENT: u8 = 3u8
+/// `LodVertex16.mat_kind`: lava or molten surface.
+pub const LOD_MAT_LAVA: u8 = 4u8
+/// `LodVertex16.mat_kind`: snow or packed ice.
+pub const LOD_MAT_SNOW_ICE: u8 = 5u8
+/// `LodVertex16.mat_kind`: stone, ore, or metal.
+pub const LOD_MAT_STONE_METAL: u8 = 6u8
+
+/// `LodVertex16.flags` bit: skip cardinal directional face shading for this vertex.
+pub const LOD_VFLAG_NO_FACE_SHADE: u8 = 1u8
+
+/// Byte size of one packed `LodVertex16` (`4 x u32 = 16` bytes).
+pub const LOD_VERTEX_BYTES: u64 = 16u64
+/// Byte size of one `LOD_FMT_QUAD_V16` quad (`4 x 16 = 64` bytes).
+pub const LOD_QUAD_BYTES: u64 = 64u64
+/// Byte size of one `LOD_FMT_TRI_V16` triangle (`3 x 16 = 48` bytes).
+pub const LOD_TRI_BYTES: u64 = 48u64
+/// Exact little-endian wire byte size of `LodRegionDesc` (`80` bytes).
+pub const LOD_REGION_DESC_WIRE_BYTES: u64 = 80u64
+/// Exact little-endian request header byte size of `Gpu.lod_upsert` (`80 B` desc + `u32 vert_bytes`).
+pub const LOD_UPSERT_HDR_WIRE_BYTES: u64 = 84u64
+/// Exact little-endian request byte size of `Gpu.lod_set_visible` (`id: u64, visible: u8, pad: [u8; 3], fade: f32`).
+pub const LOD_SET_VISIBLE_WIRE_BYTES: u64 = 16u64
+/// Exact little-endian wire byte size of `GpuMemoryInfo` (`84` bytes).
+pub const GPU_MEMORY_INFO_WIRE_BYTES: u64 = 84u64
+
+/// Maximum total live LOD regions across all mods (`65,536`).
+pub const LOD_MAX_REGIONS: u32 = 65536u32
+/// Maximum raw vertex byte payload accepted by a single `Gpu.lod_upsert` call (`16 MiB`).
+pub const LOD_MAX_UPSERT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+/// Default per-frame GPU upload budget for LOD terrain (`16 MiB`).
+pub const LOD_DEFAULT_UPLOAD_BUDGET_BYTES: u32 = 16u32 * 1024u32 * 1024u32
+/// Fallback LOD VRAM budget when the GPU backend reports `device_budget_bytes == 0` (`512 MiB`).
+pub const LOD_DEFAULT_FALLBACK_BUDGET_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+/// Default upper cap on automatic LOD VRAM budget (`2 GiB`).
+pub const LOD_DEFAULT_MAX_BUDGET_BYTES: u64 = 2u64 * 1024u64 * 1024u64 * 1024u64
+
+/// Descriptor for one persistent, mod-owned distant-terrain LOD region (`80` bytes on the wire).
+///
+/// Regions are owned by `(mod_slot, id)` and scoped to `dim`. All `u64` IDs (including `0`) are valid.
+/// Local vertex coordinates `(x, y, z)` are scaled by `(scale_xz, scale_y, scale_xz)` and added to
+/// `origin - camera_pos` (subtracted in `f64` on the CPU for jitter-free rendering at 30M blocks).
+@derive(Copy, Eq)
+pub struct LodRegionDesc {
+    /// Mod-local unique region identifier (all `u64` values including `0` are valid).
+    pub id: u64
+    /// Dimension identifier (`0` overworld, `-1` nether, `1` end, or custom dimension ID).
+    pub dim: i32
+    /// Render pass (`LOD_PASS_OPAQUE` = `0`, `LOD_PASS_TRANSLUCENT` = `1`).
+    pub pass: u8
+    /// Vertex topology format (`LOD_FMT_QUAD_V16` = `0`, `LOD_FMT_TRI_V16` = `1`).
+    pub format: u8
+    /// Detail level tag (`0..=255`, forwarded to the shader as `f32`).
+    pub lod_level: u8
+    /// Bitmask of `LOD_FLAG_*` bits (`1=HIDDEN`, `2=AUTO_SEAM_MASK`, `4=DOUBLE_SIDED`).
+    pub flags: u8
+    /// World-space region origin X in blocks (`f64`).
+    pub origin_x: f64
+    /// World-space region origin Y in blocks (`f64`).
+    pub origin_y: f64
+    /// World-space region origin Z in blocks (`f64`).
+    pub origin_z: f64
+    /// Horizontal scale in blocks per `u16` local X/Z unit (must be finite and `> 0.0`).
+    pub scale_xz: f32
+    /// Vertical scale in blocks per `u16` local Y unit (must be finite and `> 0.0`).
+    pub scale_y: f32
+    /// Local bounding-box minimum corner in blocks, relative to `origin`.
+    pub aabb_min: [f32; 3]
+    /// Local bounding-box maximum corner in blocks, relative to `origin`.
+    pub aabb_max: [f32; 3]
+    /// Minimum draw distance in blocks (`0.0` = unbounded).
+    pub min_dist: f32
+    /// Maximum draw distance in blocks (`0.0` = unbounded).
+    pub max_dist: f32
+}
+
+/// Snapshot of device, LOD heap, and calling-mod GPU memory usage returned by `Gpu.memory_info`.
+@derive(Copy, Eq)
+pub struct GpuMemoryInfo {
+    /// Device-local GPU memory budget in bytes (`0` when unavailable).
+    pub device_budget_bytes: u64
+    /// Device-local GPU memory currently in use in bytes (`0` when unavailable).
+    pub device_used_bytes: u64
+    /// Active VRAM budget in bytes reserved for persistent LOD terrain regions.
+    pub lod_budget_bytes: u64
+    /// Total live LOD region vertex bytes across all mods.
+    pub lod_used_bytes: u64
+    /// Live LOD region vertex bytes owned by the calling mod.
+    pub mod_used_bytes: u64
+    /// Total GPU buffer bytes currently allocated by Marrow's LOD renderer (heaps, IBO, rings).
+    pub marrow_used_bytes: u64
+    /// Bytes of queued LOD commands/uploads waiting to be drained to the GPU.
+    pub upload_pending_bytes: u64
+    /// Per-frame LOD vertex upload budget in bytes.
+    pub upload_budget_per_frame: u32
+    /// Total live LOD regions across all mods.
+    pub lod_regions_live: u32
+    /// Number of LOD regions drawn in the most recently rendered frame.
+    pub lod_regions_drawn: u32
+    /// Number of LOD triangles drawn in the most recently rendered frame.
+    pub lod_tris_drawn: u64
+    /// Bitmask of `GPU_MEM_FLAG_*` bits (`1=OS_BUDGET`, `2=UNIFIED`).
+    pub flags: u32
+    /// Reserved for future use (always `0`).
+    pub reserved: u32
+}
+
+/// Unpacked representation of one 16-byte (`4 x u32`) LOD terrain vertex.
+///
+/// Wire layout (little-endian):
+/// - `0x00`: `x: u16` (bits `0..15`), `y: u16` (bits `16..31`)
+/// - `0x04`: `z: u16` (bits `0..15`), `oct_nx: i8` (bits `16..23`), `oct_ny: i8` (bits `24..31`)
+/// - `0x08`: `rgba: u32` (sRGB `R8G8B8A8`, `R` in bits `0..7`, `A` in bits `24..31`)
+/// - `0x0C`: `bl: u4 | sl: u4 | ao: u8 | emissive: u4 | mat_kind: u4 | flags: u8`
+@derive(Copy, Eq)
+pub struct LodVertex16 {
+    /// Local X coordinate in `0..=65535`, scaled by `LodRegionDesc.scale_xz`.
+    pub x: u16
+    /// Local Y coordinate in `0..=65535`, scaled by `LodRegionDesc.scale_y`.
+    pub y: u16
+    /// Local Z coordinate in `0..=65535`, scaled by `LodRegionDesc.scale_xz`.
+    pub z: u16
+    /// Signed octahedral normal X in `-127..=127` (see `lod_oct_encode`).
+    pub oct_nx: i8
+    /// Signed octahedral normal Y in `-127..=127` (see `lod_oct_encode`).
+    pub oct_ny: i8
+    /// Packed sRGB `R8G8B8A8` color (`R` in bits `0..7`, `G` `8..15`, `B` `16..23`, `A` `24..31`).
+    pub rgba: u32
+    /// Block light level in `0..=15` (masked to low 4 bits on pack).
+    pub block_light: u8
+    /// Sky light level in `0..=15` (masked to low 4 bits on pack).
+    pub sky_light: u8
+    /// Ambient occlusion multiplier in `0..=255` (`255` = unoccluded).
+    pub ao: u8
+    /// Emissive boost in `0..=15` (masked to low 4 bits on pack; `15` = fullbright).
+    pub emissive: u8
+    /// Material kind in `0..=15` (`LOD_MAT_*`, masked to low 4 bits on pack).
+    pub mat_kind: u8
+    /// Per-vertex flags (`LOD_VFLAG_NO_FACE_SHADE = 1`).
+    pub flags: u8
+}
+
+/// Returns a zeroed `GpuMemoryInfo` snapshot.
+@budget(max_heap_allocs: 0)
+pub fn gpu_memory_info_empty() -> GpuMemoryInfo {
+    GpuMemoryInfo {
+        device_budget_bytes: 0u64,
+        device_used_bytes: 0u64,
+        lod_budget_bytes: 0u64,
+        lod_used_bytes: 0u64,
+        mod_used_bytes: 0u64,
+        marrow_used_bytes: 0u64,
+        upload_pending_bytes: 0u64,
+        upload_budget_per_frame: 0u32,
+        lod_regions_live: 0u32,
+        lod_regions_drawn: 0u32,
+        lod_tris_drawn: 0u64,
+        flags: 0u32,
+        reserved: 0u32,
+    }
+}
+
+/// Packs sRGB `(r, g, b, a)` bytes into `LodVertex16.rgba` (`R` in bits `0..7`, `A` in bits `24..31`).
+@budget(max_heap_allocs: 0)
+pub fn lod_pack_rgba8(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lod_i8_to_u32_byte(v: i8) -> u32 {
+    let i: i32 = v.to_i32()
+    if i < 0i32 { (i + 256i32).to_u32() } else { i.to_u32() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lod_u32_byte_to_i8(b: u32) -> i8 {
+    let u: u32 = b & 0xFFu32
+    if u >= 128u32 { (u.to_i32() - 256i32).to_i8() } else { u.to_i8() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lod_snorm8_from_f32(v: f32) -> i8 {
+    let c: f32 = if v < -1.0f32 { -1.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+    let r: f32 = std.f32.round(c * 127.0f32)
+    let iv: i32 = r.to_i32()
+    let ci: i32 = if iv < -127i32 { -127i32 } else if iv > 127i32 { 127i32 } else { iv }
+    ci.to_i8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lod_snorm8_to_f32(v: i8) -> f32 {
+    let i: i32 = v.to_i32()
+    let ci: i32 = if i < -127i32 { -127i32 } else { i }
+    ci.to_f32() / 127.0f32
+}
+
+/// Encodes a 3D normal `(nx, ny, nz)` into signed 8-bit octahedral coordinates in `-127..=127`.
+///
+/// All six cardinal axes encode and decode exactly: `+X=(127,0)`, `-X=(-127,0)`, `+Y=(0,127)`,
+/// `-Y=(0,-127)`, `+Z=(0,0)`, `-Z=(127,127)`. Zero or non-finite inputs map to `+Y`.
+@budget(max_heap_allocs: 0)
+pub fn lod_oct_encode(nx: f32, ny: f32, nz: f32) -> (i8, i8) {
+    if !std.f32.is_finite(nx) || !std.f32.is_finite(ny) || !std.f32.is_finite(nz) {
+        return (0i8, 127i8)
+    }
+    let l1: f32 = std.f32.abs(nx) + std.f32.abs(ny) + std.f32.abs(nz)
+    if l1 <= 0.0f32 || !std.f32.is_finite(l1) {
+        return (0i8, 127i8)
+    }
+    let px: f32 = nx / l1
+    let py: f32 = ny / l1
+    let ox: f32 = px
+    let oy: f32 = py
+    if nz < 0.0f32 {
+        let sx: f32 = if px >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy: f32 = if py >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        ox = (1.0f32 - std.f32.abs(py)) * sx
+        oy = (1.0f32 - std.f32.abs(px)) * sy
+    }
+    (lod_snorm8_from_f32(ox), lod_snorm8_from_f32(oy))
+}
+
+/// Decodes signed 8-bit octahedral coordinates `(oct_nx, oct_ny)` into a unit 3D normal `[nx, ny, nz]`.
+@budget(max_heap_allocs: 0)
+pub fn lod_oct_decode(oct_nx: i8, oct_ny: i8) -> [f32; 3] {
+    let ex: f32 = lod_snorm8_to_f32(oct_nx)
+    let ey: f32 = lod_snorm8_to_f32(oct_ny)
+    let vx: f32 = ex
+    let vy: f32 = ey
+    let vz: f32 = 1.0f32 - std.f32.abs(ex) - std.f32.abs(ey)
+    if vz < 0.0f32 {
+        let sx: f32 = if vx >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy: f32 = if vy >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let nx: f32 = (1.0f32 - std.f32.abs(vy)) * sx
+        let ny: f32 = (1.0f32 - std.f32.abs(vx)) * sy
+        vx = nx
+        vy = ny
+    }
+    let len_sq: f32 = vx * vx + vy * vy + vz * vz
+    if len_sq <= 0.0f32 {
+        return [0.0f32, 1.0f32, 0.0f32]
+    }
+    let inv: f32 = 1.0f32 / std.f32.sqrt(len_sq)
+    [vx * inv, vy * inv, vz * inv]
+}
+
+/// Packs one `LodVertex16` into four `u32` words matching the GPU `RGBA32_UINT` layout.
+@budget(max_heap_allocs: 0)
+pub fn lod_vertex16_pack_words(v: LodVertex16) -> [u32; 4] {
+    let w0: u32 = v.x.to_u32() | (v.y.to_u32() << 16u32)
+    let w1: u32 = v.z.to_u32()
+        | (lod_i8_to_u32_byte(v.oct_nx) << 16u32)
+        | (lod_i8_to_u32_byte(v.oct_ny) << 24u32)
+    let w2: u32 = v.rgba
+    let w3: u32 = (v.block_light.to_u32() & 0xFu32)
+        | ((v.sky_light.to_u32() & 0xFu32) << 4u32)
+        | (v.ao.to_u32() << 8u32)
+        | ((v.emissive.to_u32() & 0xFu32) << 16u32)
+        | ((v.mat_kind.to_u32() & 0xFu32) << 20u32)
+        | (v.flags.to_u32() << 24u32)
+    [w0, w1, w2, w3]
+}
+
+/// Unpacks four `u32` words from the GPU `RGBA32_UINT` layout into a `LodVertex16`.
+@budget(max_heap_allocs: 0)
+pub fn lod_vertex16_unpack_words(words: [u32; 4]) -> LodVertex16 {
+    let w0: u32 = words[0u64]
+    let w1: u32 = words[1u64]
+    let w2: u32 = words[2u64]
+    let w3: u32 = words[3u64]
+    LodVertex16 {
+        x: (w0 & 0xFFFFu32).to_u16(),
+        y: ((w0 >> 16u32) & 0xFFFFu32).to_u16(),
+        z: (w1 & 0xFFFFu32).to_u16(),
+        oct_nx: lod_u32_byte_to_i8(w1 >> 16u32),
+        oct_ny: lod_u32_byte_to_i8(w1 >> 24u32),
+        rgba: w2,
+        block_light: (w3 & 0xFu32).to_u8(),
+        sky_light: ((w3 >> 4u32) & 0xFu32).to_u8(),
+        ao: ((w3 >> 8u32) & 0xFFu32).to_u8(),
+        emissive: ((w3 >> 16u32) & 0xFu32).to_u8(),
+        mat_kind: ((w3 >> 20u32) & 0xFu32).to_u8(),
+        flags: ((w3 >> 24u32) & 0xFFu32).to_u8(),
+    }
+}
+
+/// Packs one `LodVertex16` as 16 little-endian bytes into `out[at .. at + 16]`.
+/// Returns `false` if `out` does not have 16 bytes remaining at `at`.
+@budget(max_heap_allocs: 0)
+pub fn lod_vertex16_pack_into(v: LodVertex16, mut out: [u8], at: u64) -> bool {
+    if at > out.len() || out.len() - at < LOD_VERTEX_BYTES {
+        return false
+    }
+    let w: [u32; 4] = lod_vertex16_pack_words(v)
+    wire.put_u32_le(mut out, at, w[0u64])
+    wire.put_u32_le(mut out, at + 4u64, w[1u64])
+    wire.put_u32_le(mut out, at + 8u64, w[2u64])
+    wire.put_u32_le(mut out, at + 12u64, w[3u64])
+    true
+}
+
+/// Packs one `LodVertex16` into a 16-byte little-endian array.
+@budget(max_heap_allocs: 0)
+pub fn lod_vertex16_pack_bytes(v: LodVertex16) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let _ok: bool = lod_vertex16_pack_into(v, mut out, 0u64)
+    out
+}
+
+/// Unpacks one `LodVertex16` from 16 little-endian bytes at `src[at .. at + 16]`.
+@budget(max_heap_allocs: 0)
+pub fn lod_vertex16_unpack(src: [u8], at: u64) -> Option<LodVertex16> {
+    if at > src.len() || src.len() - at < LOD_VERTEX_BYTES {
+        return .None
+    }
+    let w: [u32; 4] = [
+        wire.get_u32_le(src, at),
+        wire.get_u32_le(src, at + 4u64),
+        wire.get_u32_le(src, at + 8u64),
+        wire.get_u32_le(src, at + 12u64),
+    ]
+    .Some(lod_vertex16_unpack_words(w))
+}
+
+/// Returns `true` when every field of `desc` is in range and finite.
+@budget(max_heap_allocs: 0)
+pub fn lod_region_desc_valid(desc: LodRegionDesc) -> bool {
+    if desc.pass > LOD_PASS_TRANSLUCENT || desc.format > LOD_FMT_TRI_V16 {
+        return false
+    }
+    if (desc.flags & LOD_FLAG_VALID_MASK) != desc.flags {
+        return false
+    }
+    if !std.f64.is_finite(desc.origin_x)
+        || !std.f64.is_finite(desc.origin_y)
+        || !std.f64.is_finite(desc.origin_z)
+    {
+        return false
+    }
+    if !std.f32.is_finite(desc.scale_xz) || desc.scale_xz <= 0.0f32
+        || !std.f32.is_finite(desc.scale_y) || desc.scale_y <= 0.0f32
+    {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let lo: f32 = desc.aabb_min[i]
+        let hi: f32 = desc.aabb_max[i]
+        if !std.f32.is_finite(lo) || !std.f32.is_finite(hi) || lo > hi {
+            return false
+        }
+        i += 1u64
+    }
+    if !std.f32.is_finite(desc.min_dist) || desc.min_dist < 0.0f32
+        || !std.f32.is_finite(desc.max_dist) || desc.max_dist < 0.0f32
+    {
+        return false
+    }
+    if desc.max_dist > 0.0f32 && desc.min_dist > desc.max_dist {
+        return false
+    }
+    true
+}
+
+/// Returns `true` when `desc` and `vert_bytes` satisfy all `Gpu.lod_upsert` validation rules.
+@budget(max_heap_allocs: 0)
+pub fn lod_upsert_args_ok(desc: LodRegionDesc, vert_bytes: u64) -> bool {
+    if !lod_region_desc_valid(desc) {
+        return false
+    }
+    if vert_bytes == 0u64 || vert_bytes > LOD_MAX_UPSERT_BYTES {
+        return false
+    }
+    let stride: u64 = if desc.format == LOD_FMT_QUAD_V16 { LOD_QUAD_BYTES } else { LOD_TRI_BYTES }
+    (vert_bytes % stride) == 0u64
+}
+
+/// Encodes `desc` as 80 little-endian bytes into `out[0..80]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_lod_region_desc(mut out: [u8], desc: LodRegionDesc) -> bool {
+    if out.len() < LOD_REGION_DESC_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, desc.id)
+    wire.put_i32_le(mut out, 8u64, desc.dim)
+    out[12u64] = desc.pass
+    out[13u64] = desc.format
+    out[14u64] = desc.lod_level
+    out[15u64] = desc.flags
+    wire.put_f64_le(mut out, 16u64, desc.origin_x)
+    wire.put_f64_le(mut out, 24u64, desc.origin_y)
+    wire.put_f64_le(mut out, 32u64, desc.origin_z)
+    wire.put_f32_le(mut out, 40u64, desc.scale_xz)
+    wire.put_f32_le(mut out, 44u64, desc.scale_y)
+    wire.put_f32_le(mut out, 48u64, desc.aabb_min[0u64])
+    wire.put_f32_le(mut out, 52u64, desc.aabb_min[1u64])
+    wire.put_f32_le(mut out, 56u64, desc.aabb_min[2u64])
+    wire.put_f32_le(mut out, 60u64, desc.aabb_max[0u64])
+    wire.put_f32_le(mut out, 64u64, desc.aabb_max[1u64])
+    wire.put_f32_le(mut out, 68u64, desc.aabb_max[2u64])
+    wire.put_f32_le(mut out, 72u64, desc.min_dist)
+    wire.put_f32_le(mut out, 76u64, desc.max_dist)
+    true
+}
+
+/// Decodes an 80-byte little-endian `LodRegionDesc` from `src[0..80]` (without range validation).
+@budget(max_heap_allocs: 0)
+pub fn decode_lod_region_desc(src: [u8]) -> Option<LodRegionDesc> {
+    if src.len() < LOD_REGION_DESC_WIRE_BYTES {
+        return .None
+    }
+    .Some(LodRegionDesc {
+        id: wire.get_u64_le(src, 0u64),
+        dim: wire.get_i32_le(src, 8u64),
+        pass: src[12u64],
+        format: src[13u64],
+        lod_level: src[14u64],
+        flags: src[15u64],
+        origin_x: wire.get_f64_le(src, 16u64),
+        origin_y: wire.get_f64_le(src, 24u64),
+        origin_z: wire.get_f64_le(src, 32u64),
+        scale_xz: wire.get_f32_le(src, 40u64),
+        scale_y: wire.get_f32_le(src, 44u64),
+        aabb_min: [
+            wire.get_f32_le(src, 48u64),
+            wire.get_f32_le(src, 52u64),
+            wire.get_f32_le(src, 56u64),
+        ],
+        aabb_max: [
+            wire.get_f32_le(src, 60u64),
+            wire.get_f32_le(src, 64u64),
+            wire.get_f32_le(src, 68u64),
+        ],
+        min_dist: wire.get_f32_le(src, 72u64),
+        max_dist: wire.get_f32_le(src, 76u64),
+    })
+}
+
+/// Encodes a `Gpu.lod_upsert` request (`84`-byte header + raw `verts_16b`).
+pub fn encode_lod_upsert_req(desc: LodRegionDesc, verts_16b: [u8]) -> Vec<u8> {
+    let total: u64 = LOD_UPSERT_HDR_WIRE_BYTES + verts_16b.len()
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let _ok: bool = encode_lod_region_desc(mut out[0u64..LOD_REGION_DESC_WIRE_BYTES], desc)
+    wire.put_u32_le(mut out, LOD_REGION_DESC_WIRE_BYTES, verts_16b.len().to_u32())
+    let _n: u64 = copy_bytes_into(verts_16b, mut out[LOD_UPSERT_HDR_WIRE_BYTES..total])
+    out
+}
+
+/// Validates framing and decodes the 84-byte header of a `Gpu.lod_upsert` request `(desc, vert_bytes)`.
+@budget(max_heap_allocs: 0)
+pub fn decode_lod_upsert_hdr(src: [u8]) -> Option<(LodRegionDesc, u64)> {
+    if src.len() < LOD_UPSERT_HDR_WIRE_BYTES {
+        return .None
+    }
+    let decl: u64 = wire.get_u32_le(src, LOD_REGION_DESC_WIRE_BYTES).to_u64()
+    if decl != src.len() - LOD_UPSERT_HDR_WIRE_BYTES {
+        return .None
+    }
+    let .Some(desc) = decode_lod_region_desc(src[0u64..LOD_REGION_DESC_WIRE_BYTES]) else {
+        return .None
+    }
+    .Some((desc, decl))
+}
+
+/// Encodes a 16-byte `Gpu.lod_set_visible` request into `out[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_lod_set_visible_req(mut out: [u8], id: u64, visible: bool, fade: f32) -> bool {
+    if out.len() < LOD_SET_VISIBLE_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, id)
+    out[8u64] = if visible { 1u8 } else { 0u8 }
+    out[9u64] = 0u8
+    out[10u64] = 0u8
+    out[11u64] = 0u8
+    wire.put_f32_le(mut out, 12u64, fade)
+    true
+}
+
+/// Decodes a 16-byte `Gpu.lod_set_visible` request `(id, visible, fade)` from `src`.
+@budget(max_heap_allocs: 0)
+pub fn decode_lod_set_visible_req(src: [u8]) -> Option<(u64, bool, f32)> {
+    if src.len() != LOD_SET_VISIBLE_WIRE_BYTES {
+        return .None
+    }
+    let vis_b: u8 = src[8u64]
+    if vis_b > 1u8 || src[9u64] != 0u8 || src[10u64] != 0u8 || src[11u64] != 0u8 {
+        return .None
+    }
+    .Some((wire.get_u64_le(src, 0u64), vis_b == 1u8, wire.get_f32_le(src, 12u64)))
+}
+
+/// Encodes `info` as 84 little-endian bytes into `out[0..84]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_gpu_memory_info(mut out: [u8], info: GpuMemoryInfo) -> bool {
+    if out.len() < GPU_MEMORY_INFO_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, info.device_budget_bytes)
+    wire.put_u64_le(mut out, 8u64, info.device_used_bytes)
+    wire.put_u64_le(mut out, 16u64, info.lod_budget_bytes)
+    wire.put_u64_le(mut out, 24u64, info.lod_used_bytes)
+    wire.put_u64_le(mut out, 32u64, info.mod_used_bytes)
+    wire.put_u64_le(mut out, 40u64, info.marrow_used_bytes)
+    wire.put_u64_le(mut out, 48u64, info.upload_pending_bytes)
+    wire.put_u32_le(mut out, 56u64, info.upload_budget_per_frame)
+    wire.put_u32_le(mut out, 60u64, info.lod_regions_live)
+    wire.put_u32_le(mut out, 64u64, info.lod_regions_drawn)
+    wire.put_u64_le(mut out, 68u64, info.lod_tris_drawn)
+    wire.put_u32_le(mut out, 76u64, info.flags)
+    wire.put_u32_le(mut out, 80u64, info.reserved)
+    true
+}
+
+/// Decodes an 84-byte little-endian `GpuMemoryInfo` from `src[0..84]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_gpu_memory_info(src: [u8]) -> Option<GpuMemoryInfo> {
+    if src.len() != GPU_MEMORY_INFO_WIRE_BYTES {
+        return .None
+    }
+    .Some(GpuMemoryInfo {
+        device_budget_bytes: wire.get_u64_le(src, 0u64),
+        device_used_bytes: wire.get_u64_le(src, 8u64),
+        lod_budget_bytes: wire.get_u64_le(src, 16u64),
+        lod_used_bytes: wire.get_u64_le(src, 24u64),
+        mod_used_bytes: wire.get_u64_le(src, 32u64),
+        marrow_used_bytes: wire.get_u64_le(src, 40u64),
+        upload_pending_bytes: wire.get_u64_le(src, 48u64),
+        upload_budget_per_frame: wire.get_u32_le(src, 56u64),
+        lod_regions_live: wire.get_u32_le(src, 60u64),
+        lod_regions_drawn: wire.get_u32_le(src, 64u64),
+        lod_tris_drawn: wire.get_u64_le(src, 68u64),
+        flags: wire.get_u32_le(src, 76u64),
+        reserved: wire.get_u32_le(src, 80u64),
+    })
+}
+
+/// Recorded persistent LOD region stored inside `SimHost` for in-memory mod testing.
+pub struct SimLodRegion {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Latest descriptor passed to `Gpu.lod_upsert`.
+    pub desc: LodRegionDesc
+    /// Current visibility (`false` when `LOD_FLAG_HIDDEN` is set or `lod_set_visible(..., false, _)`).
+    pub visible: bool
+    /// Current fade factor clamped to `0.0..=1.0`.
+    pub fade: f32
+    /// Copy of the latest uploaded 16-byte vertex payload.
+    pub verts: Vec<u8>
+}
+
+/// In-memory LOD region and GPU memory state used by `SimHost`.
+pub struct SimLodState {
+    /// Live LOD regions across all simulated mod slots.
+    pub regions: Vec<SimLodRegion>
+    /// Total live vertex bytes across `regions`.
+    pub used_bytes: u64
+    /// Base `GpuMemoryInfo` snapshot (with `lod_used_bytes`, `mod_used_bytes`, `lod_regions_live` filled dynamically).
+    pub mem_info: GpuMemoryInfo
+    /// When `true`, `Gpu.lod_upsert` returns `LOD_BUSY` to test backpressure handling.
+    pub force_busy: bool
+}
+
+/// Creates a default `SimLodState` with the `512 MiB` fallback budget and `16 MiB` upload budget.
+pub fn sim_lod_state_new() -> SimLodState {
+    let info: GpuMemoryInfo = gpu_memory_info_empty()
+    info.lod_budget_bytes = LOD_DEFAULT_FALLBACK_BUDGET_BYTES
+    info.upload_budget_per_frame = LOD_DEFAULT_UPLOAD_BUDGET_BYTES
+    SimLodState {
+        regions: Vec.new<SimLodRegion>(),
+        used_bytes: 0u64,
+        mem_info: info,
+        force_busy: false,
+    }
+}
+
+priv fn sim_lod_find(st: SimLodState, owner_slot: u32, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.regions.len() {
+        if st.regions[i].owner_slot == owner_slot && st.regions[i].desc.id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Inserts or replaces one LOD region in `SimLodState`, returning a `LOD_*` status code.
+pub fn sim_lod_upsert(mut st: SimLodState, owner_slot: u32, desc: LodRegionDesc, verts_16b: [u8]) -> u32 {
+    let vb: u64 = verts_16b.len()
+    if !lod_upsert_args_ok(desc, vb) {
+        return LOD_BAD_ARG
+    }
+    if st.force_busy {
+        return LOD_BUSY
+    }
+    let existing: Option<u64> = sim_lod_find(st, owner_slot, desc.id)
+    let old_bytes: u64 = match existing {
+        .Some(idx) => st.regions[idx].verts.len(),
+        .None => {
+            if st.regions.len() >= LOD_MAX_REGIONS.to_u64() {
+                return LOD_OVER_BUDGET
+            }
+            0u64
+        },
+    }
+    let base_used: u64 = if st.used_bytes >= old_bytes { st.used_bytes - old_bytes } else { 0u64 }
+    let budget: u64 = st.mem_info.lod_budget_bytes
+    if vb > budget || base_used > budget - vb {
+        return LOD_OVER_BUDGET
+    }
+    let copied: Vec<u8> = Vec.filled<u8>(vb, 0u8)
+    let _n: u64 = copy_bytes_into(verts_16b, mut copied[0u64..vb])
+    let vis: bool = (desc.flags & LOD_FLAG_HIDDEN) == 0u8
+    let rec: SimLodRegion = SimLodRegion {
+        owner_slot: owner_slot,
+        desc: desc,
+        visible: vis,
+        fade: 1.0f32,
+        verts: move copied,
+    }
+    match existing {
+        .Some(idx) => {
+            st.regions[idx] = move rec
+        },
+        .None => {
+            st.regions.push(move rec)
+        },
+    }
+    st.used_bytes = base_used + vb
+    LOD_OK
+}
+
+/// Removes one LOD region owned by `owner_slot` from `SimLodState`.
+pub fn sim_lod_remove(mut st: SimLodState, owner_slot: u32, id: u64) -> bool {
+    let .Some(idx) = sim_lod_find(st, owner_slot, id) else {
+        return false
+    }
+    let vb: u64 = st.regions[idx].verts.len()
+    let last: u64 = st.regions.len() - 1u64
+    if idx != last {
+        let _: Option<SimLodRegion> = try { .Some(st.regions.swap_remove(idx)?) } catch { NotFound { .. } => .None }
+    } else {
+        let _: Option<SimLodRegion> = try { .Some(st.regions.pop()?) } catch { NotFound { .. } => .None }
+    }
+    st.used_bytes = if st.used_bytes >= vb { st.used_bytes - vb } else { 0u64 }
+    true
+}
+
+/// Updates visibility and fade (`0.0..=1.0`) for one LOD region owned by `owner_slot`.
+pub fn sim_lod_set_visible(mut st: SimLodState, owner_slot: u32, id: u64, visible: bool, fade: f32) -> bool {
+    if !std.f32.is_finite(fade) {
+        return false
+    }
+    let .Some(idx) = sim_lod_find(st, owner_slot, id) else {
+        return false
+    }
+    let cf: f32 = std.num.clamp(fade, 0.0f32, 1.0f32)
+    st.regions[idx].visible = visible
+    st.regions[idx].fade = cf
+    if visible {
+        st.regions[idx].desc.flags = st.regions[idx].desc.flags & (LOD_FLAG_VALID_MASK ^ LOD_FLAG_HIDDEN)
+    } else {
+        st.regions[idx].desc.flags = st.regions[idx].desc.flags | LOD_FLAG_HIDDEN
+    }
+    true
+}
+
+/// Removes all LOD regions owned by `owner_slot` from `SimLodState`.
+pub fn sim_lod_clear(mut st: SimLodState, owner_slot: u32) -> bool {
+    let i: u64 = st.regions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.regions[i].owner_slot == owner_slot {
+            let vb: u64 = st.regions[i].verts.len()
+            let _: Option<SimLodRegion> = try { .Some(st.regions.swap_remove(i)?) } catch { NotFound { .. } => .None }
+            st.used_bytes = if st.used_bytes >= vb { st.used_bytes - vb } else { 0u64 }
+        }
+    }
+    true
+}
+
+/// Computes `GpuMemoryInfo` for `owner_slot` from `SimLodState`.
+pub fn sim_lod_memory_info(st: SimLodState, owner_slot: u32) -> GpuMemoryInfo {
+    let mod_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.regions.len() {
+        if st.regions[i].owner_slot == owner_slot {
+            mod_bytes += st.regions[i].verts.len()
+        }
+        i += 1u64
+    }
+    let out: GpuMemoryInfo = st.mem_info
+    out.lod_used_bytes = st.used_bytes
+    out.mod_used_bytes = mod_bytes
+    out.lod_regions_live = st.regions.len().to_u32()
+    out.reserved = 0u32
+    out
+}
+
+/// Sets the base `GpuMemoryInfo` snapshot returned by `Gpu.memory_info` on `SimHost`.
+pub fn sim_set_gpu_memory_info(s: std.sync.Shared<std.sync.Mutex<SimState>>, info: GpuMemoryInfo) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.lod.mem_info = info
+    })
+}
+
+/// Sets the LOD VRAM budget (in bytes) enforced by `Gpu.lod_upsert` on `SimHost`.
+pub fn sim_set_lod_budget(s: std.sync.Shared<std.sync.Mutex<SimState>>, budget_bytes: u64) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.lod.mem_info.lod_budget_bytes = budget_bytes
+    })
+}
+
+/// Forces `Gpu.lod_upsert` on `SimHost` to return `LOD_BUSY` when `busy` is `true`.
+pub fn sim_set_lod_busy(s: std.sync.Shared<std.sync.Mutex<SimState>>, busy: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.lod.force_busy = busy
+    })
+}
+
+/// Returns the total number of live LOD regions stored in `SimHost`.
+pub fn sim_lod_region_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        st.lod.regions.len().to_u32()
+    })
+}
