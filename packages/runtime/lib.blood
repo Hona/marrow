@@ -18,6 +18,7 @@ priv const SHADER_BLOCK_STATES_REGION_MAX_BYTES: u64 = 16_777_216u64
 priv const CFG_BLOODSTREAM_GEOM_DRAWN: str = "bloodstream.geom_drawn"
 priv const CFG_HOST_DIAG: str = "host.diag"
 priv const CFG_GL_HOST_SHADOW_ADDR: str = "gl.host_shadow_addr"
+priv const CFG_MRHI_ARENA_REGION: str = "mrhi.arena_region"
 priv const RT_POLL_CONTROL_IDLE_INTERVAL_NS: u64 = 50_000_000u64
 // EventContext.flags / HF_INTERACT_FLAGS bit 2 for creative-mode EV_BLOCK_BREAK.
 priv const RT_EV_FLAG_CREATIVE: u32 = 4u32
@@ -3743,6 +3744,7 @@ priv fn drain_agent_actions(
         let want_reload: bool = core.initialized
             && ck != CFG_SHADER_MSFU_HEX
             && ck != CFG_SHADER_MSFU_REGION
+            && ck != CFG_MRHI_ARENA_REGION
             && ck != CFG_SHADER_BLOCK_STATES_REGION
             && ck != CFG_BLOODSTREAM_GEOM_DRAWN
             && ck != CFG_GL_HOST_SHADOW_ADDR
@@ -8547,6 +8549,18 @@ priv fn apply_config_inner(
             return -2i32
         }
         return 0i32
+    } else if key == CFG_MRHI_ARENA_REGION {
+        if val.len() == 0u64 || val == "0" {
+            rt_set_mrhi_arena(bridge_handle(), 0u64, 0u64)
+            return 0i32
+        }
+        let .Some((addr, slen)) = rt_parse_ring_desc(val) else {
+            return -2i32
+        }
+        if !rt_set_mrhi_arena(bridge_handle(), addr, slen) {
+            return -2i32
+        }
+        return 0i32
     } else if key == CFG_SHADER_MSFU_REGION {
         if val.len() == 0u64 || val == "0" {
             rt_gl_aux_set_msfu_region(0u64)
@@ -8923,6 +8937,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
     let want_reload: bool = core_sl89[0u64].initialized
         && key != CFG_SHADER_MSFU_HEX
         && key != CFG_SHADER_MSFU_REGION
+        && key != CFG_MRHI_ARENA_REGION
         && key != CFG_SHADER_BLOCK_STATES_REGION
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
         && key != CFG_GL_HOST_SHADOW_ADDR

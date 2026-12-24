@@ -64,6 +64,13 @@ pub const MRHI_HANDLE_SCENE_COLOR_COPY: u64 = 15u64
 pub const MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR: u16 = 1u16
 /// `CMD_MRHI_SUBMIT` flag bit 1: defer replay until after vanilla `GuiRenderer.render()` (for 2D HUD/UI).
 pub const MRHI_SUBMIT_FLAG_POST_GUI: u16 = 2u16
+/// `CMD_MRHI_SUBMIT` / `CMD_MRHI_RESOURCE` flag: payload is a 16-byte `(slot, offset, len, reserved=0)`
+/// descriptor referencing the host-registered 3-frame shared-memory `MRHI` arena (zero raw pointers).
+pub const MRHI_SUBMIT_FLAG_ARENA: u16 = 4u16
+/// Number of rotating frame slabs in the shared-memory `MRHI` arena.
+pub const MRHI_ARENA_SLABS: u32 = 3u32
+/// Byte size of an arena descriptor payload (`slot: u32, offset: u32, len: u32, reserved: u32`; matches `cmdMinPayloadBytes == 16`).
+pub const MRHI_ARENA_DESC_BYTES: u64 = 16u64
 /// Built-in `MRHI` pipeline handle for single-draw-call instanced 48-byte `UiInstance48` 2D UI.
 pub const MRHI_HANDLE_PIPE_UI48: u64 = 0x4000_0001u64
 /// Well-known `MRHI` texture handle for the UI bitmap font atlas (uploaded via `CMD_MRHI_RESOURCE`).

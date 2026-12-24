@@ -91,3 +91,73 @@ test "mrhi ui48 stream emits one instanced draw with color-only pass and nearest
     }
     assert saw_pipe && draws == 1u32
 }
+test "mrhi shared arena sends 16B descriptors for 256 KiB texture upload and rotates 3 slabs" {
+    provide { sys.SysC, RtC } {
+        let slab: u64 = 2u64 * 1024u64 * 1024u64
+        let total: u64 = slab * 3u64
+        let arena: u64 = RtC.mrt_alloc_zero(total)
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(65536u64))
+        assert arena != 0u64 && cc != 0u64
+        defer RtC.mrt_free(arena)
+        defer RtC.mrt_free(cc)
+        dual_ring_init(cc, 65536u64)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        // Reject misaligned or undersized arenas.
+        assert !rt_set_mrhi_arena(bh, arena + 4u64, total)
+        assert !rt_set_mrhi_arena(bh, arena, 1024u64)
+        assert rt_set_mrhi_arena(bh, arena, total)
+
+        // Queue a 256x256 RGBA8 (256 KiB) texture: must drain in ONE 16-byte arena descriptor (plus 16 B CREATE).
+        let px: Vec<u8> = Vec.filled<u8>(256u64 * 256u64 * 4u64, 0xABu8)
+        px[0u64] = 0x11u8
+        px[px.len() - 1u64] = 0xEEu8
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            mrhi_queue_tex(mut sl[0u64], 0x3000_0001u32, 256u32, 256u32, move px)
+            mrhi_drain_uploads(mut sl[0u64])
+            assert sl[0u64].mrhi_uploads.len() == 0u64
+            // Also submit a > 60 KiB payload (128 KiB) with odd length to verify 8-byte alignment.
+            let big: Vec<u8> = Vec.filled<u8>(131075u64, 0x55u8)
+            assert mrhi_push_submit(mut sl[0u64], rhi.MRHI_SUBMIT_FLAG_POST_GUI, big.view_of())
+            assert (sl[0u64].mrhi_arena_cursor & 7u64) == 0u64
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let out: [u8; 64] = [0u8; 64]
+        let .Some((op0, fl0, l0)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op0 == wire.CMD_MRHI_RESOURCE && fl0 == 0u16 && l0 == 16u32
+        let .Some((op1, fl1, l1)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op1 == wire.CMD_MRHI_RESOURCE && fl1 == rhi.MRHI_SUBMIT_FLAG_ARENA && l1 == 16u32
+        let s1: u32 = wire.get_u32_le(out, 0u64)
+        let o1: u32 = wire.get_u32_le(out, 4u64)
+        let n1: u32 = wire.get_u32_le(out, 8u64)
+        assert s1 == 0u32 && o1 == 0u32 && n1 == (16u32 + 256u32 * 256u32 * 4u32)
+        let head: [u8; 17] = [0u8; 17]
+        sys.SysC.msys_mem_copy(arena + o1.to_u64(), mut head)
+        assert wire.get_u32_le(head, 0u64) == MRHI_RES_WRITE_TEXTURE_ROWS && head[16u64] == 0x11u8
+        let tail: [u8; 1] = [0u8; 1]
+        sys.SysC.msys_mem_copy(arena + n1.to_u64() - 1u64, mut tail)
+        assert tail[0u64] == 0xEEu8
+
+        let .Some((op2, fl2, l2)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op2 == wire.CMD_MRHI_SUBMIT && fl2 == (rhi.MRHI_SUBMIT_FLAG_POST_GUI | rhi.MRHI_SUBMIT_FLAG_ARENA) && l2 == 16u32
+        assert wire.get_u32_le(out, 8u64) == 131075u32
+
+        // Rotate across 3 frames: 0 -> 1 -> 2 -> 0, resetting cursor each frame.
+        rt_step_mrhi_camera(bh)
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b1.mrhi_arena_slot == 1u32 && b1.mrhi_arena_cursor == 0u64
+        rt_slot_put<HostBridge>(bh, move b1)
+        rt_step_mrhi_camera(bh)
+        rt_step_mrhi_camera(bh)
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b3.mrhi_arena_slot == 0u32 && b3.mrhi_arena_cursor == 0u64
+        rt_slot_put<HostBridge>(bh, move b3)
+    }
+}

@@ -19,6 +19,7 @@ import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.util.ShaderCompileException;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -80,6 +81,14 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int SUBMIT_FLAG_COPY_SCENE_COLOR = 1;
     /** Matches {@code rhi.MRHI_SUBMIT_FLAG_POST_GUI}. */
     public static final int SUBMIT_FLAG_POST_GUI = 2;
+    /** {@code CMD_MRHI_SUBMIT} / {@code CMD_MRHI_RESOURCE} flag: 16-byte {@code (slot, offset, len, reserved=0)} arena descriptor. */
+    public static final int SUBMIT_FLAG_ARENA = 4;
+    /** Byte size of an arena descriptor payload. */
+    public static final int ARENA_DESC_BYTES = 16;
+    /** Per-slab size of the 3-frame shared-memory {@code MRHI} arena (4 MiB x 3 = 12 MiB). */
+    public static final int ARENA_SLAB_BYTES = 4 * 1024 * 1024;
+    /** Native config key registering the 3-frame shared-memory {@code MRHI} arena. */
+    public static final String CFG_MRHI_ARENA_REGION = "mrhi.arena_region";
     /** Matches {@code rhi.MRHI_HANDLE_PIPE_UI48}. */
     public static final long HANDLE_PIPE_UI48 = 0x4000_0001L;
     /** Matches {@code rhi.MRHI_HANDLE_TEX_UI_FONT}. */
@@ -152,7 +161,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private final ConcurrentLinkedQueue<QueuedStream> pendingStreams = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<QueuedStream> pendingUiStreams = new ConcurrentLinkedQueue<>();
     private volatile CameraOffset cameraOffset = CameraOffset.NEUTRAL;
-    private final ConcurrentLinkedQueue<byte[]> pendingResources = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<MemorySegment> pendingResources = new ConcurrentLinkedQueue<>();
+    // Lazily allocated in Arena.global() so it outlives the never-unloaded Blood runtime cdylib (BLD-001).
+    private volatile MemorySegment sharedArena;
     private final ConcurrentLinkedQueue<ScreenshotReq> pendingScreenshots = new ConcurrentLinkedQueue<>();
     private final AtomicLong nextHandle = new AtomicLong(FIRST_USER_HANDLE);
     private final long startNanos = System.nanoTime();
@@ -486,27 +497,62 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         out.writeBytes(crcB);
     }
 
+    /** Allocates (once) and returns the {@code "addr:len"} config string for the 3-frame shared {@code MRHI} arena. */
+    public synchronized String ensureSharedArenaConfig() {
+        MemorySegment seg = this.sharedArena;
+        if (seg == null) {
+            seg = Arena.global().allocate((long) RING_FRAMES * (long) ARENA_SLAB_BYTES, 16L);
+            this.sharedArena = seg;
+        }
+        return Long.toUnsignedString(seg.address()) + ":" + seg.byteSize();
+    }
+
+    /**
+     * Validates a 16-byte {@code (slot, offset, len, reserved=0)} descriptor and returns a zero-copy native slice
+     * of the shared {@code MRHI} arena, or {@code null} if invalid or out of bounds.
+     */
+    public MemorySegment resolveArenaSlice(byte[] payload, int offset, int length, int minBytes) {
+        MemorySegment seg = this.sharedArena;
+        if (seg == null || payload == null || length != ARENA_DESC_BYTES || offset < 0 || offset + length > payload.length) {
+            return null;
+        }
+        ByteBuffer bb = ByteBuffer.wrap(payload, offset, length).order(ByteOrder.LITTLE_ENDIAN);
+        long slot = Integer.toUnsignedLong(bb.getInt());
+        long off = Integer.toUnsignedLong(bb.getInt());
+        long len = Integer.toUnsignedLong(bb.getInt());
+        int reserved = bb.getInt();
+        if (reserved != 0 || slot >= RING_FRAMES || (off & 7L) != 0L || len < minBytes || off > ARENA_SLAB_BYTES || len > ARENA_SLAB_BYTES - off) {
+            return null;
+        }
+        return seg.asSlice(slot * (long) ARENA_SLAB_BYTES + off, len);
+    }
+
     /** Queues a {@code CMD_MRHI_RESOURCE} record (applying {@link #RES_CAMERA_OFFSET} immediately). */
     public void enqueueResourceCommand(byte[] record) {
         Objects.requireNonNull(record, "record");
-        if (record.length >= 24) {
-            ByteBuffer bb0 = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN);
-            if (bb0.getInt(0) == RES_CAPTURE_SCREENSHOT) {
+        enqueueResourceSegment(MemorySegment.ofArray(record));
+    }
+
+    /** Queues a {@code CMD_MRHI_RESOURCE} {@link MemorySegment} (zero-copy when backed by the shared arena). */
+    public void enqueueResourceSegment(MemorySegment record) {
+        Objects.requireNonNull(record, "record");
+        long rlen = record.byteSize();
+        if (rlen >= 24L && rlen <= Integer.MAX_VALUE) {
+            ByteBuffer bb0 = record.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
+            int sub = bb0.getInt(0);
+            if (sub == RES_CAPTURE_SCREENSHOT) {
                 long seq = Integer.toUnsignedLong(bb0.getInt(4));
                 pendingScreenshots.add(new ScreenshotReq(seq, bb0.getInt(8), bb0.getInt(12), bb0.getInt(16), bb0.getInt(20)));
                 return;
             }
-        }
-        if (record.length >= 36) {
-            ByteBuffer bb = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN);
-            if (bb.getInt(0) == RES_CAMERA_OFFSET) {
-                int fl = bb.getInt(4);
+            if (sub == RES_CAMERA_OFFSET && rlen >= 36L) {
+                int fl = bb0.getInt(4);
                 boolean active = (fl & 1) != 0;
                 if (!active) {
                     cameraOffset = CameraOffset.NEUTRAL;
                 } else {
-                    float yaw = bb.getFloat(8), pitch = bb.getFloat(12), roll = bb.getFloat(16);
-                    float fov = bb.getFloat(20), ox = bb.getFloat(24), oy = bb.getFloat(28), oz = bb.getFloat(32);
+                    float yaw = bb0.getFloat(8), pitch = bb0.getFloat(12), roll = bb0.getFloat(16);
+                    float fov = bb0.getFloat(20), ox = bb0.getFloat(24), oy = bb0.getFloat(28), oz = bb0.getFloat(32);
                     if (Float.isFinite(yaw) && Float.isFinite(pitch) && Float.isFinite(roll)
                         && Float.isFinite(fov) && Float.isFinite(ox) && Float.isFinite(oy) && Float.isFinite(oz)) {
                         cameraOffset = new CameraOffset(true, (fl & 2) != 0, yaw, pitch, roll, fov, ox, oy, oz);
@@ -518,22 +564,31 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         pendingResources.add(record);
     }
 
+    private static ByteBuffer directSlice(MemorySegment seg, int off, int len) {
+        ByteBuffer slice = seg.asSlice(off, len).asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
+        if (slice.isDirect()) return slice;
+        ByteBuffer d = ByteBuffer.allocateDirect(len).order(ByteOrder.LITTLE_ENDIAN);
+        d.put(slice).flip();
+        return d;
+    }
+
     private boolean drainResourceCommands(GpuDevice device, CommandEncoder encoder, HostCoreRuntime runtime) {
         boolean encoded = false;
-        byte[] rec;
+        MemorySegment rec;
         while ((rec = pendingResources.poll()) != null) {
-            if (rec.length < 16) continue;
-            ByteBuffer bb = ByteBuffer.wrap(rec).order(ByteOrder.LITTLE_ENDIAN);
+            if (rec.byteSize() < 16L || rec.byteSize() > Integer.MAX_VALUE) continue;
+            int recLen = (int) rec.byteSize();
+            ByteBuffer bb = rec.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
             int subop = bb.getInt();
             long handle = Integer.toUnsignedLong(bb.getInt());
             if (handle < FIRST_USER_HANDLE) continue;
             try {
-                if (subop == RES_CREATE_MATERIAL_VFX && rec.length >= 24) {
+                if (subop == RES_CREATE_MATERIAL_VFX && recLen >= 24) {
                     int flags = bb.getInt();
                     int pushBytes = bb.getInt();
                     int vlen = bb.getInt();
                     int flen = bb.getInt();
-                    if (vlen < 20 || flen < 20 || vlen > rec.length - 24 || flen > rec.length - 24 - vlen) continue;
+                    if (vlen < 20 || flen < 20 || vlen > recLen - 24 || flen > recLen - 24 - vlen) continue;
                     byte[] vspv = new byte[vlen];
                     byte[] fspv = new byte[flen];
                     bb.get(vspv).get(fspv);
@@ -545,12 +600,12 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     CompiledRenderPipeline p = RenderpearlBuiltinPipelines.compileCustomVfx(
                         device, "marrow:mat_" + handle, mainLayout(), vspv, fspv, blend, cmp, depthWrite, doubleSided, pushBytes);
                     registerPipeline(handle, p);
-                } else if (subop == RES_CREATE_POST_PASS && rec.length >= 24) {
+                } else if (subop == RES_CREATE_POST_PASS && recLen >= 24) {
                     bb.getInt(); // priority (ordered by runtime emitter)
                     int flags = bb.getInt();
                     int pushBytes = bb.getInt();
                     int flen = bb.getInt();
-                    if (flen < 20 || flen > rec.length - 24) continue;
+                    if (flen < 20 || flen > recLen - 24) continue;
                     byte[] fspv = new byte[flen];
                     bb.get(fspv);
                     var blend = RenderpearlBuiltinPipelines.mapBlendPreset(flags & 0xFF);
@@ -573,9 +628,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     long off = Integer.toUnsignedLong(bb.getInt());
                     int len = bb.getInt();
                     GpuBuffer dst = buffers.get(handle);
-                    if (dst == null || len <= 0 || len > rec.length - 16 || off > dst.size() || len > dst.size() - off) continue;
-                    ByteBuffer d = ByteBuffer.allocateDirect(len);
-                    d.put(rec, 16, len).flip();
+                    if (dst == null || len <= 0 || len > recLen - 16 || off > dst.size() || len > dst.size() - off) continue;
+                    ByteBuffer d = directSlice(rec, 16, len);
                     encoder.writeToBuffer(new com.mojang.renderpearl.api.buffers.GpuBufferSlice(dst, off, len), d);
                     encoded = true;
                 } else if (subop == RES_DESTROY_BUFFER) {
@@ -597,9 +651,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     int tw = t.getWidth(0), th = t.getHeight(0);
                     if (y > th || rows > th - y) continue;
                     long need = (long) tw * (long) rows * 4L;
-                    if (need != (long) (rec.length - 16)) continue;
-                    ByteBuffer d = ByteBuffer.allocateDirect((int) need);
-                    d.put(rec, 16, (int) need).flip();
+                    if (need != (long) (recLen - 16)) continue;
+                    ByteBuffer d = directSlice(rec, 16, (int) need);
                     encoder.writeToTexture(t, d, 0, 0, 0, y, tw, rows);
                     encoded = true;
                 } else if (subop == RES_DESTROY_TEXTURE) {

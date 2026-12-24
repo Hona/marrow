@@ -21,9 +21,108 @@ priv const MRHI_RES_CAMERA_OFFSET: u32 = 10u32
 priv const MRHI_RES_CAPTURE_SCREENSHOT: u32 = 11u32
 priv const MRHI_UPLOAD_RESERVE_BYTES: u64 = 4096u64
 
-priv const MRHI_CHUNK_BYTES: u64 = 16384u64 // 16 KiB so uploads and frame draws share the 64 KiB ring cleanly
-priv const MRHI_UI_MAX_BATCH_INSTS: u32 = 1000u32 // 1000 * 48 B = 48 KiB per CMD_MRHI_SUBMIT
+priv const MRHI_CHUNK_BYTES: u64 = 16384u64 // 16 KiB inline fallback when no shared arena is registered
+priv const MRHI_ARENA_CHUNK_BYTES: u64 = 2_097_152u64 // 2 MiB per upload descriptor when arena is active
+priv const MRHI_ARENA_UPLOAD_RESERVE_BYTES: u64 = 1_048_576u64 // Keep 1 MiB per slab for same-frame 3D/UI submits
+priv const MRHI_ARENA_MIN_SLAB_BYTES: u64 = 262_144u64
+priv const MRHI_ARENA_MAX_TOTAL_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+priv const MRHI_UI_MAX_BATCH_INSTS: u32 = 1000u32 // 1000 * 48 B = 48 KiB inline
+priv const MRHI_ARENA_UI_MAX_BATCH_INSTS: u32 = 16384u32 // 16384 * 48 B = 768 KiB in one draw call
 priv const MRHI_EMIT_BUF_BYTES: u64 = 61440u64
+priv const MRHI_ARENA_EMIT_BUF_BYTES: u64 = 1_048_576u64
+
+/// Registers or clears the host-owned 3-frame shared-memory `MRHI` arena (`addr == 0` clears).
+/// Requires 8-byte alignment, `total_bytes >= 3 * 256 KiB`, and `total_bytes <= 256 MiB`.
+pub fn rt_set_mrhi_arena(bh: u64, addr: u64, total_bytes: u64) -> bool {
+    if bh == 0u64 { return false }
+    if addr == 0u64 || total_bytes == 0u64 {
+        let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+        sl[0u64].mrhi_arena_addr = 0u64
+        sl[0u64].mrhi_arena_slab_bytes = 0u64
+        sl[0u64].mrhi_arena_slot = 0u32
+        sl[0u64].mrhi_arena_cursor = 0u64
+        rt_box_put<HostBridge>(bh, move bx)
+        return true
+    }
+    let slabs: u64 = rhi.MRHI_ARENA_SLABS.to_u64()
+    if (addr & 7u64) != 0u64 || total_bytes > MRHI_ARENA_MAX_TOTAL_BYTES || total_bytes > std.u64.MAX - addr {
+        return false
+    }
+    let slab: u64 = (total_bytes / slabs) & (~7u64)
+    if slab < MRHI_ARENA_MIN_SLAB_BYTES || slab > 0xFFFF_FFF8u64 {
+        return false
+    }
+    let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+    sl[0u64].mrhi_arena_addr = addr
+    sl[0u64].mrhi_arena_slab_bytes = slab
+    sl[0u64].mrhi_arena_slot = 0u32
+    sl[0u64].mrhi_arena_cursor = 0u64
+    rt_box_put<HostBridge>(bh, move bx)
+    true
+}
+
+priv fn mrhi_arena_rotate(mut b: HostBridge) {
+    if b.mrhi_arena_addr == 0u64 { return }
+    b.mrhi_arena_slot = (b.mrhi_arena_slot + 1u32) % rhi.MRHI_ARENA_SLABS
+    b.mrhi_arena_cursor = 0u64
+}
+
+// Writes `hdr` followed by `body` into the active 8-byte-aligned arena slab and pushes a
+// 16-byte `(slot, offset, len, reserved=0)` descriptor onto `clientCmd` with `MRHI_SUBMIT_FLAG_ARENA`.
+// Leaves `mrhi_arena_cursor` unchanged on overflow or ring backpressure.
+priv fn mrhi_try_push_arena_parts(
+    mut b: HostBridge,
+    opcode: u16,
+    flags: u16,
+    hdr: [u8],
+    body: [u8],
+    slab_reserve: u64,
+    ring_reserve: u64,
+) -> bool needs { sys.SysC } {
+    let base: u64 = b.mrhi_arena_addr
+    let slab: u64 = b.mrhi_arena_slab_bytes
+    if base == 0u64 || slab == 0u64 { return false }
+    let total: u64 = hdr.len() + body.len()
+    if total == 0u64 || total > 0xFFFF_FFFFu64 { return false }
+    let aligned: u64 = (total + 7u64) & (~7u64)
+    let cur: u64 = (b.mrhi_arena_cursor + 7u64) & (~7u64)
+    let limit: u64 = if slab > slab_reserve { slab - slab_reserve } else { 0u64 }
+    if cur > limit || aligned > limit - cur { return false }
+    if ring_reserve > 0u64 && b.ring_routes.is_dual {
+        let target: u64 = b.ring_routes.client_cmd
+        if target == 0u64 || !dual_ring_cmd_has_space(target, rhi.MRHI_ARENA_DESC_BYTES, ring_reserve) {
+            return false
+        }
+    }
+    let slot: u32 = b.mrhi_arena_slot % rhi.MRHI_ARENA_SLABS
+    let dst: u64 = base + slot.to_u64() * slab + cur
+    if hdr.len() > 0u64 {
+        sys.SysC.msys_mem_write(dst, hdr)
+    }
+    if body.len() > 0u64 {
+        sys.SysC.msys_mem_write(dst + hdr.len(), body)
+    }
+    let desc: [u8; 16] = [0u8; 16]
+    wire.put_u32_le(mut desc, 0u64, slot)
+    wire.put_u32_le(mut desc, 4u64, cur.to_u32())
+    wire.put_u32_le(mut desc, 8u64, total.to_u32())
+    wire.put_u32_le(mut desc, 12u64, 0u32)
+    if !mrhi_push_client_cmd_fl(b, opcode, flags | rhi.MRHI_SUBMIT_FLAG_ARENA, desc) {
+        return false
+    }
+    b.mrhi_arena_cursor = cur + aligned
+    true
+}
+
+priv fn mrhi_push_submit(mut b: HostBridge, flags: u16, payload: [u8]) -> bool needs { sys.SysC } {
+    if b.mrhi_arena_addr != 0u64 {
+        let empty: [u8; 0] = []
+        return mrhi_try_push_arena_parts(mut b, wire.CMD_MRHI_SUBMIT, flags, empty, payload, 0u64, 0u64)
+    }
+    mrhi_push_client_cmd_fl(b, wire.CMD_MRHI_SUBMIT, flags, payload)
+}
 
 priv fn mrhi_push_client_cmd_fl(b: HostBridge, opcode: u16, flags: u16, payload: [u8]) -> bool needs { sys.SysC } {
     if b.ring_routes.is_dual {
@@ -212,22 +311,51 @@ pub fn mrhi_drain_uploads(mut b: HostBridge) needs { sys.SysC } {
             if !mrhi_try_push_upload(b, hdr) { full = true; break }
             b.mrhi_uploads[done].created = true
         }
+        let use_arena: bool = b.mrhi_arena_addr != 0u64
+        let chunk_cap: u64 = if use_arena {
+            let avail: u64 = if b.mrhi_arena_slab_bytes > MRHI_ARENA_UPLOAD_RESERVE_BYTES + 16u64 {
+                b.mrhi_arena_slab_bytes - MRHI_ARENA_UPLOAD_RESERVE_BYTES - 16u64
+            } else {
+                MRHI_CHUNK_BYTES
+            }
+            if avail < MRHI_ARENA_CHUNK_BYTES { avail } else { MRHI_ARENA_CHUNK_BYTES }
+        } else {
+            MRHI_CHUNK_BYTES
+        }
+        let slab_res: u64 = if b.mrhi_arena_slab_bytes > MRHI_ARENA_UPLOAD_RESERVE_BYTES + MRHI_CHUNK_BYTES {
+            MRHI_ARENA_UPLOAD_RESERVE_BYTES
+        } else {
+            0u64
+        }
         if kind == 0u8 {
             let total: u64 = b.mrhi_uploads[done].data.len()
+            let data_tmp: Vec<u8> = std.mem.replace<Vec<u8>>(mut b.mrhi_uploads[done].data, Vec.new<u8>())
             while b.mrhi_uploads[done].cursor < total {
                 let off: u64 = b.mrhi_uploads[done].cursor
                 let rem: u64 = total - off
-                let take: u64 = if rem > MRHI_CHUNK_BYTES { MRHI_CHUNK_BYTES } else { rem }
-                let rec: Vec<u8> = Vec.filled<u8>(16u64 + take, 0u8)
-                wire.put_u32_le(mut rec, 0u64, MRHI_RES_WRITE_BUFFER)
-                wire.put_u32_le(mut rec, 4u64, handle)
-                wire.put_u32_le(mut rec, 8u64, off.to_u32())
-                wire.put_u32_le(mut rec, 12u64, take.to_u32())
-                let i: u64 = 0u64
-                while i < take { rec[16u64 + i] = b.mrhi_uploads[done].data[off + i]; i += 1u64 }
-                if !mrhi_try_push_upload(b, rec.view_of()) { full = true; break }
+                let take: u64 = if rem > chunk_cap { chunk_cap } else { rem }
+                if use_arena {
+                    let wh: [u8; 16] = [0u8; 16]
+                    wire.put_u32_le(mut wh, 0u64, MRHI_RES_WRITE_BUFFER)
+                    wire.put_u32_le(mut wh, 4u64, handle)
+                    wire.put_u32_le(mut wh, 8u64, off.to_u32())
+                    wire.put_u32_le(mut wh, 12u64, take.to_u32())
+                    if !mrhi_try_push_arena_parts(mut b, wire.CMD_MRHI_RESOURCE, 0u16, wh, data_tmp.view_of()[off..off + take], slab_res, MRHI_UPLOAD_RESERVE_BYTES) {
+                        full = true; break
+                    }
+                } else {
+                    let rec: Vec<u8> = Vec.filled<u8>(16u64 + take, 0u8)
+                    wire.put_u32_le(mut rec, 0u64, MRHI_RES_WRITE_BUFFER)
+                    wire.put_u32_le(mut rec, 4u64, handle)
+                    wire.put_u32_le(mut rec, 8u64, off.to_u32())
+                    wire.put_u32_le(mut rec, 12u64, take.to_u32())
+                    let i: u64 = 0u64
+                    while i < take { rec[16u64 + i] = data_tmp[off + i]; i += 1u64 }
+                    if !mrhi_try_push_upload(b, rec.view_of()) { full = true; break }
+                }
                 b.mrhi_uploads[done].cursor = off + take
             }
+            b.mrhi_uploads[done].data = move data_tmp
             if !full {
                 let mid: u32 = b.mrhi_uploads[done].mesh_id
                 if mid != 0u32 {
@@ -238,22 +366,35 @@ pub fn mrhi_drain_uploads(mut b: HostBridge) needs { sys.SysC } {
         } else {
             let rb: u64 = aux0.to_u64() * 4u64
             let h: u64 = aux1.to_u64()
-            let max_rows: u64 = if rb >= MRHI_CHUNK_BYTES { 1u64 } else { MRHI_CHUNK_BYTES / rb }
+            let max_rows: u64 = if rb >= chunk_cap { 1u64 } else { chunk_cap / rb }
+            let data_tmp: Vec<u8> = std.mem.replace<Vec<u8>>(mut b.mrhi_uploads[done].data, Vec.new<u8>())
             while b.mrhi_uploads[done].cursor < h {
                 let y: u64 = b.mrhi_uploads[done].cursor
                 let rows: u64 = if h - y > max_rows { max_rows } else { h - y }
                 let nb: u64 = rows * rb
-                let rec: Vec<u8> = Vec.filled<u8>(16u64 + nb, 0u8)
-                wire.put_u32_le(mut rec, 0u64, MRHI_RES_WRITE_TEXTURE_ROWS)
-                wire.put_u32_le(mut rec, 4u64, handle)
-                wire.put_u32_le(mut rec, 8u64, y.to_u32())
-                wire.put_u32_le(mut rec, 12u64, rows.to_u32())
                 let so: u64 = y * rb
-                let i: u64 = 0u64
-                while i < nb { rec[16u64 + i] = b.mrhi_uploads[done].data[so + i]; i += 1u64 }
-                if !mrhi_try_push_upload(b, rec.view_of()) { full = true; break }
+                if use_arena {
+                    let wh: [u8; 16] = [0u8; 16]
+                    wire.put_u32_le(mut wh, 0u64, MRHI_RES_WRITE_TEXTURE_ROWS)
+                    wire.put_u32_le(mut wh, 4u64, handle)
+                    wire.put_u32_le(mut wh, 8u64, y.to_u32())
+                    wire.put_u32_le(mut wh, 12u64, rows.to_u32())
+                    if !mrhi_try_push_arena_parts(mut b, wire.CMD_MRHI_RESOURCE, 0u16, wh, data_tmp.view_of()[so..so + nb], slab_res, MRHI_UPLOAD_RESERVE_BYTES) {
+                        full = true; break
+                    }
+                } else {
+                    let rec: Vec<u8> = Vec.filled<u8>(16u64 + nb, 0u8)
+                    wire.put_u32_le(mut rec, 0u64, MRHI_RES_WRITE_TEXTURE_ROWS)
+                    wire.put_u32_le(mut rec, 4u64, handle)
+                    wire.put_u32_le(mut rec, 8u64, y.to_u32())
+                    wire.put_u32_le(mut rec, 12u64, rows.to_u32())
+                    let i: u64 = 0u64
+                    while i < nb { rec[16u64 + i] = data_tmp[so + i]; i += 1u64 }
+                    if !mrhi_try_push_upload(b, rec.view_of()) { full = true; break }
+                }
                 b.mrhi_uploads[done].cursor = y + rows
             }
+            b.mrhi_uploads[done].data = move data_tmp
             if !full { done += 1u64 }
         }
     }
@@ -281,6 +422,7 @@ pub fn rt_step_mrhi_camera(bh: u64) needs { sys.SysC } {
     if bh == 0u64 { return }
     let b_bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx2)
+    mrhi_arena_rotate(mut b_sl2[0u64])
     mrhi_step_camera(mut b_sl2[0u64])
     rt_box_put<HostBridge>(bh, move b_bx2)
 }
@@ -813,9 +955,10 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
             || b_sl3[0u64].sim.bone_uploads.len() > 0u64
             || b_sl3[0u64].sim.mesh_draws.len() > 0u64
         if has_world || b_sl3[0u64].sim.vfx.post_passes.len() > 0u64 {
+            let want_cap: u64 = if b_sl3[0u64].mrhi_arena_addr != 0u64 { MRHI_ARENA_EMIT_BUF_BYTES } else { MRHI_EMIT_BUF_BYTES }
             let buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut b_sl3[0u64].mrhi_scratch, Vec.new<u8>())
-            if buf.len() < MRHI_EMIT_BUF_BYTES {
-                buf = Vec.filled<u8>(MRHI_EMIT_BUF_BYTES, 0u8)
+            if buf.len() < want_cap {
+                buf = Vec.filled<u8>(want_cap, 0u8)
             }
             if has_world {
                 let n: u64 = build_mrhi_world_stream(
@@ -824,13 +967,13 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
                     fbw.to_u32(), fbh.to_u32(), mut buf,
                 )
                 if n >= rhi.MRHI_HEADER_BYTES {
-                    let _ok: bool = mrhi_push_client_cmd(b_sl3[0u64], wire.CMD_MRHI_SUBMIT, buf[0u64..n])
+                    let _ok: bool = mrhi_push_submit(mut b_sl3[0u64], 0u16, buf[0u64..n])
                 }
             }
             if b_sl3[0u64].sim.vfx.post_passes.len() > 0u64 {
                 let pn: u64 = build_mrhi_post_stream(b_sl3[0u64].sim.vfx.post_passes.view_of(), fbw.to_u32(), fbh.to_u32(), mut buf)
                 if pn >= rhi.MRHI_HEADER_BYTES {
-                    let _ok: bool = mrhi_push_client_cmd_fl(b_sl3[0u64], wire.CMD_MRHI_SUBMIT, rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR, buf[0u64..pn])
+                    let _ok: bool = mrhi_push_submit(mut b_sl3[0u64], rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR, buf[0u64..pn])
                 }
             }
             b_sl3[0u64].mrhi_scratch = move buf
@@ -923,19 +1066,22 @@ pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sy
         let vw: f32 = if ctx_sl4[0u64].width > 0i32 { ctx_sl4[0u64].width.to_f32() } else { fbw.to_f32() }
         let vh: f32 = if ctx_sl4[0u64].height > 0i32 { ctx_sl4[0u64].height.to_f32() } else { fbh.to_f32() }
         let gs: f32 = if ctx_sl4[0u64].gui_scale > 0.0f32 && std.f32.is_finite(ctx_sl4[0u64].gui_scale) { ctx_sl4[0u64].gui_scale } else { 1.0f32 }
+        let use_arena_ui: bool = b_sl5[0u64].mrhi_arena_addr != 0u64
+        let want_cap: u64 = if use_arena_ui { MRHI_ARENA_EMIT_BUF_BYTES } else { MRHI_EMIT_BUF_BYTES }
+        let max_batch: u32 = if use_arena_ui { MRHI_ARENA_UI_MAX_BATCH_INSTS } else { MRHI_UI_MAX_BATCH_INSTS }
         let buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut b_sl5[0u64].mrhi_scratch, Vec.new<u8>())
-        if buf.len() < MRHI_EMIT_BUF_BYTES {
-            buf = Vec.filled<u8>(MRHI_EMIT_BUF_BYTES, 0u8)
+        if buf.len() < want_cap {
+            buf = Vec.filled<u8>(want_cap, 0u8)
         }
         let start: u32 = 0u32
         while start < count {
             let rem: u32 = count - start
-            let take: u32 = if rem > MRHI_UI_MAX_BATCH_INSTS { MRHI_UI_MAX_BATCH_INSTS } else { rem }
+            let take: u32 = if rem > max_batch { max_batch } else { rem }
             let bo: u64 = start.to_u64() * 48u64
             let be: u64 = bo + take.to_u64() * 48u64
             let n: u64 = build_mrhi_ui_stream(ctx_sl4[0u64].inst_bytes_48.view_of()[bo..be], take, fbw.to_u32(), fbh.to_u32(), vw, vh, gs, mut buf)
             if n >= rhi.MRHI_HEADER_BYTES {
-                if mrhi_push_client_cmd_fl(b_sl5[0u64], wire.CMD_MRHI_SUBMIT, rhi.MRHI_SUBMIT_FLAG_POST_GUI, buf[0u64..n]) {
+                if mrhi_push_submit(mut b_sl5[0u64], rhi.MRHI_SUBMIT_FLAG_POST_GUI, buf[0u64..n]) {
                     drew = true
                 }
             }

@@ -320,6 +320,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             @Override
             public boolean onClientCommand(int opcode, int flags, byte[] payload, int offset, int length) {
                 if (opcode == HostAbi.CMD_MRHI_SUBMIT) {
+                    boolean copyScene = (flags & RenderpearlWorldBridge.SUBMIT_FLAG_COPY_SCENE_COLOR) != 0;
+                    boolean postGui = (flags & RenderpearlWorldBridge.SUBMIT_FLAG_POST_GUI) != 0;
+                    if ((flags & RenderpearlWorldBridge.SUBMIT_FLAG_ARENA) != 0) {
+                        java.lang.foreign.MemorySegment slice = worldBridge.resolveArenaSlice(
+                            payload, offset, length, RenderpearlMrhiReplayer.HEADER_BYTES);
+                        if (slice == null) {
+                            runtime.diagnostics().warn("MRHI_SUBMIT_BAD", "Dropped invalid arena CMD_MRHI_SUBMIT len=" + length);
+                            return true;
+                        }
+                        worldBridge.enqueueStream(slice, copyScene, postGui);
+                        return true;
+                    }
                     if (payload == null || length < RenderpearlMrhiReplayer.HEADER_BYTES
                         || offset < 0 || offset + length > payload.length) {
                         runtime.diagnostics().warn("MRHI_SUBMIT_BAD", "Dropped malformed CMD_MRHI_SUBMIT len=" + length);
@@ -327,12 +339,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     }
                     java.nio.ByteBuffer direct = java.nio.ByteBuffer.allocateDirect(length);
                     direct.put(payload, offset, length).flip();
-                    boolean copyScene = (flags & RenderpearlWorldBridge.SUBMIT_FLAG_COPY_SCENE_COLOR) != 0;
-                    boolean postGui = (flags & RenderpearlWorldBridge.SUBMIT_FLAG_POST_GUI) != 0;
                     worldBridge.enqueueStream(java.lang.foreign.MemorySegment.ofBuffer(direct), copyScene, postGui);
                     return true;
                 }
                 if (opcode == HostAbi.CMD_MRHI_RESOURCE) {
+                    if ((flags & RenderpearlWorldBridge.SUBMIT_FLAG_ARENA) != 0) {
+                        java.lang.foreign.MemorySegment slice = worldBridge.resolveArenaSlice(payload, offset, length, 16);
+                        if (slice == null) {
+                            runtime.diagnostics().warn("MRHI_RES_BAD", "Dropped invalid arena CMD_MRHI_RESOURCE len=" + length);
+                            return true;
+                        }
+                        worldBridge.enqueueResourceSegment(slice);
+                        return true;
+                    }
                     if (payload == null || length < 16 || offset < 0 || offset + length > payload.length) {
                         runtime.diagnostics().warn("MRHI_RES_BAD", "Dropped malformed CMD_MRHI_RESOURCE len=" + length);
                         return true;
@@ -2555,6 +2574,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.flushInputToHostFrame();
         if (!ad.runtime.isInitialized() && ad.runtime.backend().isBound()) {
             ad.runtime.init(0L);
+            if (ad.runtime.isInitialized()) {
+                ad.runtime.setConfig(RenderpearlWorldBridge.CFG_MRHI_ARENA_REGION, ad.worldBridge.ensureSharedArenaConfig());
+            }
         }
     }
 
