@@ -55,3 +55,10 @@ export function PxBook({ size = 48 }: { size?: number }) {
     </svg>
   );
 }
+export function PxArrowRight({ size = 12 }: { size?: number }) {
+  return (
+    <svg className="mc-px-icon" width={size} height={size} viewBox="0 0 10 10" fill="currentColor" aria-hidden="true">
+      <path d="M1 4h6v2H1zm4-2h1v1H5zm1 1h1v1H6zm1 1h2v2H7zM6 6h1v1H6zM5 7h1v1H5z" />
+    </svg>
+  );
+}

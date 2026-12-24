@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { GLSL_VERIFIED_PACKS } from "../data/siteData";
 import { Link } from "../lib/router";
-import { IconArrowRight } from "./Icons";
+import { PxArrowRight } from "./PixelIcons";
 
 export function GlslCompilerBeat() {
   const [open, setOpen] = useState(false);
@@ -25,7 +25,7 @@ export function GlslCompilerBeat() {
           </button>
           <Link href="/docs/first-shaderpack-glsl/" className="text-link">
             <span>Docs</span>
-            <IconArrowRight size={12} />
+            <PxArrowRight size={10} />
           </Link>
         </span>
       </div>

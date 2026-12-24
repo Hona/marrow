@@ -3,7 +3,7 @@ import { ComingFromCodeBeat } from "../components/ComingFromCodeBeat";
 import { Ember3dBeat } from "../components/Ember3dBeat";
 import { GlslCompilerBeat } from "../components/GlslCompilerBeat";
 import { HeroTrailer } from "../components/HeroTrailer";
-import { IconArrowRight } from "../components/Icons";
+import { PxArrowRight } from "../components/PixelIcons";
 import { InstallMatrix } from "../components/InstallMatrix";
 import { LiveBenchBeat } from "../components/LiveBenchBeat";
 import { ModsShowcaseBeat } from "../components/ModsShowcaseBeat";
@@ -71,8 +71,14 @@ export function HomePage() {
 
       <section className="sec" id="mods">
         <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">Mods running on Marrow</h2>
+          <div className="sec-head" style={{ maxWidth: "none" }}>
+            <div className="sec-head-row">
+              <h2 className="sec-title">Mods running on Marrow</h2>
+              <Link href="/mods/" className="text-link">
+                <span>Browse mods</span>
+                <PxArrowRight size={10} />
+              </Link>
+            </div>
             <p className="sec-sub">
               We ported five open-source mods to Blood to put the loader through real gameplay. All five are unofficial ports under MIT or CC0.
             </p>
@@ -83,8 +89,14 @@ export function HomePage() {
 
       <section className="sec" id="shaders">
         <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">Regular shaderpacks work here too</h2>
+          <div className="sec-head" style={{ maxWidth: "none" }}>
+            <div className="sec-head-row">
+              <h2 className="sec-title">Regular shaderpacks work here too</h2>
+              <Link href="/shaders/" className="text-link">
+                <span>Browse shaders</span>
+                <PxArrowRight size={10} />
+              </Link>
+            </div>
             <p className="sec-sub">
               Bloodstream loads standard GLSL shaderpack zips alongside 30 built-in presets. Drag the slider to compare Marrow against Iris on the same scene.
             </p>
@@ -138,7 +150,7 @@ export function HomePage() {
                 ))}
                 <Link href="/docs/coming-from/" className="cf-all">
                   <span>All {COMING_FROM_COUNT}</span>
-                  <IconArrowRight size={12} />
+                  <PxArrowRight size={10} />
                 </Link>
               </nav>
             </div>
@@ -174,7 +186,7 @@ export function HomePage() {
                 <p className="home-pillar-body">{item.body}</p>
                 <Link href={item.href} className="text-link home-pillar-link">
                   <span>{item.linkLabel}</span>
-                  <IconArrowRight size={12} />
+                  <PxArrowRight size={10} />
                 </Link>
               </article>
             ))}
@@ -214,7 +226,7 @@ export function HomePage() {
             <span>3-trial interleaved receipts are pending.</span>
             <Link href="/docs/vessel-and-aot-patching/" className="text-link">
               <span>Performance docs</span>
-              <IconArrowRight size={12} />
+              <PxArrowRight size={10} />
             </Link>
           </div>
         </div>

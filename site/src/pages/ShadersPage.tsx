@@ -133,7 +133,7 @@ function ShadersCatalog() {
                     srcSet: mediaSrcSet(s.beforeSrc),
                     sizes: "(min-width: 721px) 520px, 92vw",
                     alt: "Vanilla Minecraft sunset",
-                    eager: i < 2,
+                    eager: i === 0,
                   }}
                   right={
                     s.afterSrc
@@ -142,7 +142,7 @@ function ShadersCatalog() {
                           srcSet: mediaSrcSet(s.afterSrc),
                           sizes: "(min-width: 721px) 520px, 92vw",
                           alt: `${s.name} Bloodstream Look`,
-                          eager: i < 2,
+                          eager: i === 0,
                         }
                       : <LookApproxPane src={s.beforeSrc} params={s.params} alt={`${s.name} preview`} />
                   }

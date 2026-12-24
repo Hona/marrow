@@ -5,9 +5,9 @@ import { CAP_DEFS, CLOT_SECTIONS, HOOK_DEFS } from "../data/siteData";
 const INITIAL_MANIFEST = `Mod {
     id: "compass"
     name: "Compass & Waypoints"
-    version: "0.2.0"
+    version: "0.0.1"
     side: .Client
-    mc: ["1.21.1", "26.1.2"]
+    mc: ["26.4.1"]
     caps: [.Hud, .Input, .Render]
     deps: []
 }`;
@@ -119,7 +119,8 @@ ${arms}
   }, [parsed, hooks]);
 
   return (
-    <div className="wrap">
+    <div className="cat-shell">
+    <div className="wrap" style={{ paddingBottom: 64 }}>
       <div className="pg-head">
         <h1 className="docs-h1">Manifest &amp; .clot playground</h1>
         <p className="sec-sub">
@@ -268,6 +269,7 @@ ${arms}
           </div>
         </section>
       </div>
+    </div>
     </div>
   );
 }

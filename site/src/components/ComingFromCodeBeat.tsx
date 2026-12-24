@@ -1,9 +1,8 @@
 import { useId, useState, type KeyboardEvent } from "react";
-import { COMING_FROM_COUNT as MIGRATION_GUIDE_COUNT } from "../generated/docs";
 import { COMING_FROM_DIFFS } from "../data/siteData";
 import type { CodeLang } from "../lib/highlight";
 import { Link } from "../lib/router";
-import { IconArrowRight } from "./Icons";
+import { PxArrowRight } from "./PixelIcons";
 import { CodeCompareBlock } from "./Primitives";
 import { StatusTag } from "./StatusTag";
 
@@ -93,14 +92,12 @@ export function ComingFromCodeBeat() {
         <CodeCompareBlock
           defaultMode="split"
           left={{
-            badge: "Legacy",
             label: active.legacyTitle,
             filename: active.legacyTitle,
             lang: resolveLegacyLang(active.legacyLang),
             code: active.legacyCode,
           }}
           right={{
-            badge: "Marrow",
             label: active.bloodTitle,
             filename: active.bloodTitle,
             lang: "blood",
@@ -116,11 +113,7 @@ export function ComingFromCodeBeat() {
         <nav className="cf-diff-links" aria-label="Migration guides" style={{ display: "inline-flex", alignItems: "center", gap: 18, flexWrap: "wrap" }}>
           <Link href={`/docs/${active.guideSlug}/`} className="text-link">
             <span>{active.label} migration guide</span>
-            <IconArrowRight size={13} />
-          </Link>
-          <Link href="/docs/coming-from/" className="text-link cf-diff-all">
-            <span className="tnum">All {MIGRATION_GUIDE_COUNT} migration guides</span>
-            <IconArrowRight size={13} />
+            <PxArrowRight size={10} />
           </Link>
         </nav>
       </div>

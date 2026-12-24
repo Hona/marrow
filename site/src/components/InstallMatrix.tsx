@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 
 import type { OsId } from "../data/siteData";
 import { highlightCode } from "../lib/highlight";
 import { Link } from "../lib/router";
-import { IconArrowRight } from "./Icons";
+import { PxArrowRight } from "./PixelIcons";
 import { CopyButton } from "./Primitives";
 
 type InstallMode = "play" | "build";
@@ -24,9 +24,9 @@ function buildCmd(mode: InstallMode, os: OsId): string {
       ? "irm https://marrowmc.com/install.ps1 | iex"
       : "curl -fsSL https://marrowmc.com/install.sh | sh";
   if (mode === "play") {
-    return `${bootstrap}\nmarrow install --prism <instance-dir> --mc 26.1.2`;
+    return `${bootstrap}\nmarrow install --prism <instance-dir> --mc 26.4.1`;
   }
-  return `${bootstrap}\nmarrow new my-mod\nmarrow test my-mod\nmarrow fuse --compile my-mod -o pack.clot --mc 26.1.2`;
+  return `${bootstrap}\nmarrow new my-mod\nmarrow test my-mod\nmarrow fuse --compile my-mod -o pack.clot --mc 26.4.1`;
 }
 
 function moveTabIndex(key: string, idx: number, len: number): number | null {
@@ -172,7 +172,7 @@ export function InstallMatrix() {
 
         <Link href="/docs/quickstart/" className="text-link">
           <span>Read the quickstart</span>
-          <IconArrowRight size={13} />
+          <PxArrowRight size={10} />
         </Link>
       </div>
     </div>

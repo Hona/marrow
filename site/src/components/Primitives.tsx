@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { highlightCode, splitHighlightedLines, type CodeLang } from "../lib/highlight";
-import { IconCheck, IconChevron, IconCopy } from "./Icons";
+import { IconChevron } from "./Icons";
+import { PxCheck, PxCopy } from "./PixelIcons";
 import "../styles/code.css";
 
 interface CodePane {
@@ -105,7 +106,7 @@ export function CopyButton({
       onClick={onCopy}
       aria-label={copied ? "Copied" : buttonLabel}
     >
-      {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+      {copied ? <PxCheck size={10} /> : <PxCopy size={11} />}
       <span className="copy-btn-lbl">
         <span className={copied ? "is-hidden" : undefined}>{label}</span>
         <span className={copied ? undefined : "is-hidden"} aria-hidden={!copied}>
@@ -295,7 +296,7 @@ export function CodeCompareBlock({
                     }
                   }}
                 >
-                  {meta.badge ? (
+                  {meta.badge && meta.badge !== meta.title ? (
                     <>
                       <span className="code-tab-badge">{meta.badge}</span>
                       <span className="code-tab-file mono">{meta.title}</span>

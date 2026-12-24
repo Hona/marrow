@@ -678,3 +678,202 @@
   letter-spacing: 0.01em;
   text-shadow: 3px 3px 0 var(--mc-outline);
 }
+/* ---------- v1.3 Polish: Sticky footer, pixel scrollbars, /playground, & zero rounded corners ---------- */
+
+#root {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+
+#root > main {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.home-root {
+  flex: 1 0 auto;
+}
+
+/* Square the last 3 rounded elements on / */
+.home-root .hero-chapter,
+.home-root .copy-btn,
+.home-root .cf-strip,
+.pg-stack .copy-btn {
+  border-radius: 0;
+}
+
+/* Final WCAG AA contrast fix on / (AgentTreeBeat dimension labels: 4.29 -> ~6.5:1) */
+.home-root .bench-mini-meta {
+  color: #9a9a95;
+}
+
+/* Keep all 5 Java-vs-Blood tabs on one row & avoid orphan "All 16" */
+@media (max-width: 920px) {
+  .home-root .cf-diff-bar {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+}
+
+.home-root .cf-links {
+  gap: 6px 12px;
+}
+
+.home-root .cf-chip,
+.home-root .cf-all {
+  font-size: 11px;
+}
+
+.home-root .cf-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* Keep .bench-bar from covering the panel's top-left inner bevel */
+.home-root .bench-bar,
+.pg-stack .bench-bar {
+  margin: 2px 2px 0;
+  background: var(--mc-grain), #1c1c1c;
+  box-shadow: inset 0 -2px 0 var(--mc-outline);
+}
+
+/* Full Minecraft polish for /playground/ */
+.pg-stack .pg-bar-title {
+  font-family: var(--mc-font);
+  font-size: 15px;
+  font-weight: 400;
+  color: var(--mc-ink);
+  text-shadow: var(--mc-shadow-sm);
+}
+
+.pg-stack .pg-bar-meta {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--mc-ink-3);
+  text-shadow: none;
+}
+
+.pg-stack .clot-map {
+  border-radius: 0;
+  background: #101010;
+  border: 2px solid;
+  border-color: var(--mc-well-lo) var(--mc-well-hi) var(--mc-well-hi) var(--mc-well-lo);
+  box-shadow: none;
+  padding: 3px;
+  gap: 2px;
+}
+
+.pg-stack .clot-seg {
+  border-radius: 0;
+}
+
+.pg-stack .clot-seg[data-active="true"] {
+  outline: 2px solid var(--mc-ink);
+  outline-offset: -2px;
+}
+
+.pg-stack .pg-sect-rec,
+.pg-stack .pg-textarea,
+.pg-stack .share-bar,
+.pg-stack .share-bar-fill {
+  border-radius: 0;
+}
+
+.pg-stack .pg-textarea {
+  background: #101010;
+}
+
+.pg-stack .whisper {
+  border-radius: 0;
+  font-family: var(--mc-font);
+  font-size: 11px;
+  font-weight: 400;
+  height: 28px;
+  padding: 0 9px;
+  border: 2px solid transparent;
+  color: var(--mc-ink-2);
+  text-shadow: var(--mc-shadow-sm);
+}
+
+.pg-stack .whisper:hover {
+  background: #2a2a2a;
+  border-color: #666666;
+  color: var(--mc-ink);
+}
+
+.pg-stack .whisper[data-active="true"] {
+  background: var(--mc-grain), #383838;
+  border-color: var(--mc-outline);
+  box-shadow: inset 2px 2px 0 #646464, inset -2px -2px 0 #181818;
+  color: #ffffff;
+}
+
+.pg-stack .pg-editor-grid {
+  margin: 0 2px 2px;
+}
+
+.pg-stack .pg-editor-right .code-wrap {
+  border: 0;
+  box-shadow: none;
+}
+
+/* Chunky 10px square beveled Minecraft scrollbars inside wells & code panes */
+.home-root .agent-stage-nodes,
+.pg-stack .code-pre,
+.pg-stack .pg-textarea,
+.mc-modal-list,
+.cmd-list {
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+}
+
+.cat-page *::-webkit-scrollbar,
+.mc-modal *::-webkit-scrollbar,
+.cmd-list::-webkit-scrollbar,
+.home-root *::-webkit-scrollbar,
+.pg-stack *::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.cat-page *::-webkit-scrollbar-track,
+.mc-modal *::-webkit-scrollbar-track,
+.cmd-list::-webkit-scrollbar-track,
+.home-root *::-webkit-scrollbar-track,
+.pg-stack *::-webkit-scrollbar-track {
+  background: #0c0c0c;
+  border-left: 1px solid #060606;
+}
+
+.cat-page *::-webkit-scrollbar-thumb,
+.mc-modal *::-webkit-scrollbar-thumb,
+.cmd-list::-webkit-scrollbar-thumb,
+.home-root *::-webkit-scrollbar-thumb,
+.pg-stack *::-webkit-scrollbar-thumb {
+  background: #383838;
+  border: 1px solid #060606;
+  box-shadow: inset 1px 1px 0 #606060, inset -1px -1px 0 #1a1a1a;
+  border-radius: 0;
+}
+
+.cat-page *::-webkit-scrollbar-thumb:hover,
+.mc-modal *::-webkit-scrollbar-thumb:hover,
+.cmd-list::-webkit-scrollbar-thumb:hover,
+.home-root *::-webkit-scrollbar-thumb:hover,
+.pg-stack *::-webkit-scrollbar-thumb:hover {
+  background: #4a4a4a;
+}
+
+.cat-page *::-webkit-scrollbar-button,
+.mc-modal *::-webkit-scrollbar-button,
+.cmd-list::-webkit-scrollbar-button,
+.home-root *::-webkit-scrollbar-button,
+.pg-stack *::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}

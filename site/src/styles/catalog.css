@@ -61,7 +61,7 @@
 }
 
 .cat-shell {
-  min-height: calc(100vh - var(--nav-h) - 120px);
+  flex: 1 0 auto;
   background-color: #0c0c0c;
   background-image:
     linear-gradient(to right, rgba(255, 255, 255, 0.02) 1px, transparent 1px),
@@ -215,10 +215,11 @@
   line-height: 1;
   color: var(--mc-ink-2);
   text-shadow: var(--mc-shadow-sm);
-  background: var(--mc-well);
-  border: 2px solid;
-  border-color: var(--mc-well-lo) var(--mc-well-hi) var(--mc-well-hi) var(--mc-well-lo);
-  box-shadow: none;
+  background: var(--mc-grain), #1e1e1e;
+  border: 2px solid var(--mc-outline);
+  box-shadow:
+    inset 1px 1px 0 #3a3a3a,
+    inset -1px -1px 0 #101010;
   border-radius: 0;
   white-space: nowrap;
 }

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { IconArrowRight } from "./Icons";
+import { PxArrowRight } from "./PixelIcons";
 import { mediaSrcSet, mediaThumb } from "../data/catalogSeed";
 import { LazyVideo } from "./LazyVideo";
 
@@ -121,7 +121,7 @@ export function ModsShowcaseBeat() {
                       className="text-link"
                     >
                       <span>Source</span>
-                      <IconArrowRight size={12} />
+                      <PxArrowRight size={10} />
                     </a>
                   </>
                 )}
