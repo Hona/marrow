@@ -2051,7 +2051,9 @@ test "SimHost Input logical actions and InputWrite actuation" {
     assert ACTION_FORWARD == 0u32 && ACTION_BACK == 1u32 && ACTION_LEFT == 2u32
     assert ACTION_RIGHT == 3u32 && ACTION_JUMP == 4u32 && ACTION_SNEAK == 5u32
     assert ACTION_SPRINT == 6u32 && ACTION_ATTACK == 7u32 && ACTION_USE == 8u32
-    assert ACTION_COUNT == 9u32 && ACTION_VALID_MASK == 0x1FFu32
+    assert ACTION_HOTBAR_1 == 9u32 && ACTION_HOTBAR_9 == 17u32 && ACTION_DROP == 18u32
+    assert ACTION_SWAP_HANDS == 19u32 && ACTION_INVENTORY == 20u32
+    assert ACTION_COUNT == 21u32 && ACTION_VALID_MASK == 0x1FFFFFu32
 
     let s = sim_new()
     defer sim_close(move s)

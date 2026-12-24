@@ -1569,7 +1569,7 @@ test "CMD_INPUT_WRITE, EV_ACTION_STATE, and ABI_CAP_INPUT_WRITE preserve ABI_SCH
     assert ABI_CAP_MIC == (1u64 << 14u64)
     assert ABI_CAP_ENGINE_MASK == 0x0000_7FFFu64
     assert ABI_CAP_VALID_MASK == 0x0007_7FFFu64
-    assert ACTION_COUNT == 9u32 && ACTION_VALID_MASK == 0x1FFu32
+    assert ACTION_COUNT == 21u32 && ACTION_VALID_MASK == 0x1FFFFFu32
     assert EV_ACTION_STATE == 24u16
     assert CMD_INPUT_WRITE == 40u16 && CMD_INPUT_WRITE_BYTES == 16u64
 
@@ -1580,8 +1580,8 @@ test "CMD_INPUT_WRITE, EV_ACTION_STATE, and ABI_CAP_INPUT_WRITE preserve ABI_SCH
     let inf_f: f32 = std.f32.from_bits(0x7F80_0000u32)
     let ninf_f: f32 = std.f32.from_bits(0xFF80_0000u32)
     let bad_cmds: [InputWriteCmd; 5] = [
-        InputWriteCmd { hold_mask: 0x200u32, click_mask: 0u32, delta_yaw: 0.0f32, delta_pitch: 0.0f32 },
-        InputWriteCmd { hold_mask: 0u32, click_mask: 0x200u32, delta_yaw: 0.0f32, delta_pitch: 0.0f32 },
+        InputWriteCmd { hold_mask: 0x20_0000u32, click_mask: 0u32, delta_yaw: 0.0f32, delta_pitch: 0.0f32 },
+        InputWriteCmd { hold_mask: 0u32, click_mask: 0x20_0000u32, delta_yaw: 0.0f32, delta_pitch: 0.0f32 },
         InputWriteCmd { hold_mask: 0u32, click_mask: 0u32, delta_yaw: nan_f, delta_pitch: 0.0f32 },
         InputWriteCmd { hold_mask: 0u32, click_mask: 0u32, delta_yaw: 0.0f32, delta_pitch: inf_f },
         InputWriteCmd { hold_mask: 0u32, click_mask: 0u32, delta_yaw: ninf_f, delta_pitch: 0.0f32 },
@@ -1599,7 +1599,7 @@ test "CMD_INPUT_WRITE, EV_ACTION_STATE, and ABI_CAP_INPUT_WRITE preserve ABI_SCH
     assert decode_cmd_input_write(short_buf) is .None
     assert decode_cmd_input_write(long_buf) is .None
     let raw_bad: [u8; 16] = [0u8; 16]
-    put_u32_le(mut raw_bad, CMD_INPUT_WRITE_OFF_HOLD_MASK, 0x200u32)
+    put_u32_le(mut raw_bad, CMD_INPUT_WRITE_OFF_HOLD_MASK, 0x20_0000u32)
     assert decode_cmd_input_write(raw_bad) is .None
     put_u32_le(mut raw_bad, CMD_INPUT_WRITE_OFF_HOLD_MASK, 0u32)
     put_u32_le(mut raw_bad, CMD_INPUT_WRITE_OFF_DELTA_PITCH, 0x7FC0_0001u32)

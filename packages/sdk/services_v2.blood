@@ -490,10 +490,34 @@ pub const ACTION_SPRINT: u32 = 6u32
 pub const ACTION_ATTACK: u32 = 7u32
 /// Logical player action: use item / place block (bound `Options.keyUse`).
 pub const ACTION_USE: u32 = 8u32
-/// Total number of canonical logical player actions (`ACTION_FORWARD..=ACTION_USE`).
-pub const ACTION_COUNT: u32 = 9u32
-/// Bitmask covering all valid logical player action bits (`0x1FF`).
-pub const ACTION_VALID_MASK: u32 = 0x1FFu32
+/// Logical player action: select hotbar slot 1 (bound `Options.keyHotbarSlots[0]`). A click action.
+pub const ACTION_HOTBAR_1: u32 = 9u32
+/// Logical player action: select hotbar slot 2 (bound `Options.keyHotbarSlots[1]`). A click action.
+pub const ACTION_HOTBAR_2: u32 = 10u32
+/// Logical player action: select hotbar slot 3 (bound `Options.keyHotbarSlots[2]`). A click action.
+pub const ACTION_HOTBAR_3: u32 = 11u32
+/// Logical player action: select hotbar slot 4 (bound `Options.keyHotbarSlots[3]`). A click action.
+pub const ACTION_HOTBAR_4: u32 = 12u32
+/// Logical player action: select hotbar slot 5 (bound `Options.keyHotbarSlots[4]`). A click action.
+pub const ACTION_HOTBAR_5: u32 = 13u32
+/// Logical player action: select hotbar slot 6 (bound `Options.keyHotbarSlots[5]`). A click action.
+pub const ACTION_HOTBAR_6: u32 = 14u32
+/// Logical player action: select hotbar slot 7 (bound `Options.keyHotbarSlots[6]`). A click action.
+pub const ACTION_HOTBAR_7: u32 = 15u32
+/// Logical player action: select hotbar slot 8 (bound `Options.keyHotbarSlots[7]`). A click action.
+pub const ACTION_HOTBAR_8: u32 = 16u32
+/// Logical player action: select hotbar slot 9 (bound `Options.keyHotbarSlots[8]`). A click action.
+pub const ACTION_HOTBAR_9: u32 = 17u32
+/// Logical player action: drop one item of the held stack (bound `Options.keyDrop`). A click action.
+pub const ACTION_DROP: u32 = 18u32
+/// Logical player action: swap the main and off hand (bound `Options.keySwapOffhand`). A click action.
+pub const ACTION_SWAP_HANDS: u32 = 19u32
+/// Logical player action: open the inventory (bound `Options.keyInventory`). A click action.
+pub const ACTION_INVENTORY: u32 = 20u32
+/// Total number of canonical logical player actions (`ACTION_FORWARD..=ACTION_INVENTORY`).
+pub const ACTION_COUNT: u32 = 21u32
+/// Bitmask covering all valid logical player action bits (`0x1FFFFF`).
+pub const ACTION_VALID_MASK: u32 = 0x1FFFFFu32
 
 /// Service `1` (`abi_vtable.SVC_INPUT`): keyboard, pointer, scroll, typed characters,
 /// active modifier keys, logical player action reads, and local player view angles.
@@ -1432,12 +1456,16 @@ pub shareable service Data {
 /// player's physical key. A mod's holds and queued clicks/turns are cleared automatically on
 /// quarantine, hot reload, disable, and unload, and suppressed while a GUI screen is open.
 pub shareable service InputWrite {
+    // The game acts on the hotbar, drop, swap and inventory keys per click: use `action_click` for them.
     /// Sets or clears this mod's hold on logical player `action` (`ACTION_*`).
     /// Releasing never clears the physical player key or another mod's hold.
+    /// Holding does nothing for `ACTION_HOTBAR_1` to `ACTION_INVENTORY`, which the game reads as clicks.
     /// Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
     fn action_set_held(action: u32, held: bool)
     /// Queues a single press / click impulse on logical player `action` (`ACTION_*`),
-    /// such as `ACTION_ATTACK` or `ACTION_USE`. Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
+    /// such as `ACTION_ATTACK`, `ACTION_HOTBAR_3` or `ACTION_DROP`. Clicks of one action within a tick
+    /// count once, and are dropped while a screen is open, so `ACTION_INVENTORY` only opens. A key the
+    /// player left unbound does nothing. `ACTION_DROP` drops one item, or the stack while Ctrl is down. Fails with `SVC_ERR_BAD_ARG` when `action >= ACTION_COUNT`.
     fn action_click(action: u32)
     /// Accumulates a relative local player view rotation `(delta_yaw, delta_pitch)` in degrees,
     /// applied like mouse look with pitch clamped to `[-90, 90]`.

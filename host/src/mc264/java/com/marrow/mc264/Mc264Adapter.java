@@ -573,6 +573,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             case 6 -> opts.keySprint;
             case 7 -> opts.keyAttack;
             case 8 -> opts.keyUse;
+            case 9, 10, 11, 12, 13, 14, 15, 16, 17 -> opts.keyHotbarSlots[action - 9];
+            case 18 -> opts.keyDrop;
+            case 19 -> opts.keySwapOffhand;
+            case 20 -> opts.keyInventory;
             default -> null;
         };
     }

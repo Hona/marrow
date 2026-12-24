@@ -210,10 +210,10 @@ pub const CMD_CHUNK_FORCE_OFF_FORCE: u64 = 12u64
 /// Byte offset of reserved zero `pad: [u8; 3]` inside a `CMD_CHUNK_FORCE` payload.
 pub const CMD_CHUNK_FORCE_OFF_PAD: u64 = 13u64
 
-/// Number of canonical logical player actions (`0..8`).
-pub const ACTION_COUNT: u32 = 9u32
-/// Bitmask covering all valid logical player action bits (`0x1FF`).
-pub const ACTION_VALID_MASK: u32 = 0x1FFu32
+/// Number of canonical logical player actions (`0..20`).
+pub const ACTION_COUNT: u32 = 21u32
+/// Bitmask covering all valid logical player action bits (`0x1FFFFF`).
+pub const ACTION_VALID_MASK: u32 = 0x1FFFFFu32
 /// Exact byte size of one `CMD_INPUT_WRITE` (`opcode = 40`) payload.
 pub const CMD_INPUT_WRITE_BYTES: u64 = 16u64
 /// Byte offset of `hold_mask: u32` inside a `CMD_INPUT_WRITE` payload.

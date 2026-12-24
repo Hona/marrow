@@ -197,10 +197,10 @@ public final class HostAbi {
     public static final int CMD_CHUNK_FORCE_OFF_FORCE = 12;
     /** Byte offset of reserved zero pad: [u8; 3] inside a CMD_CHUNK_FORCE payload. */
     public static final int CMD_CHUNK_FORCE_OFF_PAD = 13;
-    /** Number of canonical logical player actions (0..8). */
-    public static final int ACTION_COUNT = 9;
-    /** Bitmask covering all valid logical player action bits (0x1FF). */
-    public static final int ACTION_VALID_MASK = 511;
+    /** Number of canonical logical player actions (0..20). */
+    public static final int ACTION_COUNT = 21;
+    /** Bitmask covering all valid logical player action bits (0x1FFFFF). */
+    public static final int ACTION_VALID_MASK = 2097151;
     /** Exact byte size of one CMD_INPUT_WRITE (opcode 40) payload. */
     public static final int CMD_INPUT_WRITE_BYTES = 16;
     /** Byte offset of hold_mask: u32 inside a CMD_INPUT_WRITE payload. */

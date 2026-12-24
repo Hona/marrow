@@ -994,8 +994,8 @@ public final class InputDpiSyncTest {
         eq(HostAbi.CAP_MIC, 1L << 14, "CAP_MIC bit");
         eq(HostAbi.CAP_ENGINE_MASK, 0x0000_7FFFL, "CAP_ENGINE_MASK includes bits 0..14");
         eq(HostAbi.CAP_VALID_MASK, 0x0007_7FFFL, "CAP_VALID_MASK includes bits 0..14 and 16..18");
-        eq(HostAbi.ACTION_COUNT, 9, "ACTION_COUNT");
-        eq(HostAbi.ACTION_VALID_MASK, 0x1FF, "ACTION_VALID_MASK");
+        eq(HostAbi.ACTION_COUNT, 21, "ACTION_COUNT");
+        eq(HostAbi.ACTION_VALID_MASK, 0x1FFFFF, "ACTION_VALID_MASK");
         eq(HostAbi.EV_ACTION_STATE, 24, "EV_ACTION_STATE opcode");
         eq(HostAbi.CMD_INPUT_WRITE, 40, "CMD_INPUT_WRITE opcode");
         eq(HostAbi.CMD_INPUT_WRITE_BYTES, 16, "CMD_INPUT_WRITE_BYTES");

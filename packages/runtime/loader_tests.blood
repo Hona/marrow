@@ -9565,8 +9565,8 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
         }
 
         // 3. Invalid action IDs, bad held byte, and NaN/Inf turn deltas return SVC_ERR_BAD_ARG.
-        let bad_act: [u8; 4] = [9u8, 0u8, 0u8, 0u8]
-        let bad_hold_act: [u8; 5] = [9u8, 0u8, 0u8, 0u8, 1u8]
+        let bad_act: [u8; 4] = [21u8, 0u8, 0u8, 0u8]
+        let bad_hold_act: [u8; 5] = [21u8, 0u8, 0u8, 0u8, 1u8]
         let bad_hold_bool: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 2u8]
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, slot_a, marrow.OP_INPUT_ACTION_DOWN, bad_act, mut out1) == abi_vtable.SVC_ERR_BAD_ARG
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, slot_a, marrow.OP_INPUT_ACTION_RAW_DOWN, bad_act, mut out1) == abi_vtable.SVC_ERR_BAD_ARG
@@ -9640,6 +9640,37 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
         let .Some(dec2) = wire.decode_cmd_input_write(cbuf[0u64..16u64]) else { assert false; return }
         assert dec2.hold_mask == 0u32 && dec2.click_mask == 0u32 && dec2.delta_yaw == 0.0f32 && dec2.delta_pitch == 0.0f32
 
+        // 6b. The hotbar, drop, swap and inventory actions reach the host, and a screen releases them.
+        let keys: [u8; 4] = [9u8, 18u8, 19u8, 20u8]
+        let ki: u64 = 0u64
+        while ki < 4u64 {
+            let req: [u8; 4] = [keys[ki], 0u8, 0u8, 0u8]
+            assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_ACTION_CLICK, req, mut empty_out) == abi_vtable.SVC_ERR_OK
+            ki += 1u64
+        }
+        let hold_9_on: [u8; 5] = [17u8, 0u8, 0u8, 0u8, 1u8]
+        let hold_9_off: [u8; 5] = [17u8, 0u8, 0u8, 0u8, 0u8]
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_9_on, mut empty_out) == abi_vtable.SVC_ERR_OK
+        let want_clicks: u32 = (1u32 << 9u32) | (1u32 << 18u32) | (1u32 << 19u32) | (1u32 << 20u32)
+        let screens: [bool; 2] = [false, true]
+        let si: u64 = 0u64
+        while si < 2u64 {
+            {
+                let bf: HostBridge = rt_slot_take<HostBridge>(bh)
+                bf.screen_open = screens[si]
+                assert rt_flush_pending_input_write(mut bf)
+                bf.screen_open = false
+                rt_slot_put<HostBridge>(bh, move bf)
+            }
+            let .Some((_op3, _fl3, _n3)) = dual_ring_cmd_pop(cc, mut cbuf) else { assert false; return }
+            let .Some(dec3) = wire.decode_cmd_input_write(cbuf[0u64..16u64]) else { assert false; return }
+            let want_hold: u32 = if screens[si] { 0u32 } else { 1u32 | (1u32 << 17u32) }
+            let want_click: u32 = if screens[si] { 0u32 } else { want_clicks }
+            assert dec3.hold_mask == want_hold && dec3.click_mask == want_click
+            si += 1u64
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_9_off, mut empty_out) == abi_vtable.SVC_ERR_OK
+
         // 7. Quarantine clears stuck holds, queued clicks, and queued turns for slot_b only.
         let ldr: BmodLoader = BmodLoader.new()
         ldr.slots[slot_a.to_u64()].active = true
@@ -9689,7 +9720,7 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
         apply_client_event(mut core, wire.EventRecord {
             kind: wire.EV_ACTION_STATE,
             mods: 0u16,
-            a: 0x0000_0205i32, // bit 9 (0x200) must be masked off by ACTION_VALID_MASK
+            a: 0x0020_0005i32, // bit 21 must be masked off by ACTION_VALID_MASK
             b: wire.get_i32_le(yaw_bits, 0u64),
             c: (22.25f32).to_bits(),
         }, true)
