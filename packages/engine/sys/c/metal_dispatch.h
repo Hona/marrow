@@ -83,7 +83,21 @@ typedef enum MsysMtlFormat {
     MSYS_MTL_FMT_D32_FLOAT = 16,
     MSYS_MTL_FMT_D32_FLOAT_S8_UINT = 17,
     MSYS_MTL_FMT_D24_UNORM_S8_UINT = 18,
-    MSYS_MTL_FMT_S8_UINT = 19
+    MSYS_MTL_FMT_S8_UINT = 19,
+    MSYS_MTL_FMT_R32_SINT = 20,
+    MSYS_MTL_FMT_RG32_UINT = 21,
+    MSYS_MTL_FMT_RG32_SINT = 22,
+    MSYS_MTL_FMT_RGBA32_SINT = 23,
+    MSYS_MTL_FMT_RGBA16_UINT = 24,
+    MSYS_MTL_FMT_RGBA16_SINT = 25,
+    MSYS_MTL_FMT_RGBA8_UINT = 26,
+    MSYS_MTL_FMT_RGBA8_SINT = 27,
+    MSYS_MTL_FMT_R16_UINT = 28,
+    MSYS_MTL_FMT_R16_SINT = 29,
+    MSYS_MTL_FMT_RG16_UINT = 30,
+    MSYS_MTL_FMT_RG16_SINT = 31,
+    MSYS_MTL_FMT_R8_UINT = 32,
+    MSYS_MTL_FMT_R8_SINT = 33
 } MsysMtlFormat;
 
 typedef struct MsysMtlTextureDesc {
@@ -271,6 +285,7 @@ int32_t msys_mtl_begin_render_pass(const MsysMtlRenderPassDesc *desc, const Msys
 int32_t msys_mtl_end_render_pass(void);
 int32_t msys_mtl_set_pipeline(uint64_t pipe_id);
 int32_t msys_mtl_set_uniform_buffer(uint32_t slot, uint64_t buf_id, uint64_t off, uint64_t len);
+int32_t msys_mtl_set_texel_buffer(uint32_t slot, uint64_t buf_id, uint64_t off, uint64_t len, uint32_t fmt);
 int32_t msys_mtl_set_uniform_texture(uint32_t slot, uint64_t view_id, uint64_t sampler_id);
 int32_t msys_mtl_push_constants(const void *data, uint64_t len);
 int32_t msys_mtl_set_viewport(int32_t x, int32_t y, uint32_t w, uint32_t h);

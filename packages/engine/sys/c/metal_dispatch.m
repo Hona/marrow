@@ -116,6 +116,20 @@ static MTLPixelFormat map_format(uint32_t fmt, uint32_t *out_bpp, int *out_depth
             // Unsupported on Apple Silicon and deprecated in macOS 27; callers use D32_FLOAT_S8_UINT.
             break;
         case MSYS_MTL_FMT_S8_UINT:           pf = MTLPixelFormatStencil8; bpp = 1; stn = 1; break;
+        case MSYS_MTL_FMT_R32_SINT:          pf = MTLPixelFormatR32Sint; bpp = 4; break;
+        case MSYS_MTL_FMT_RG32_UINT:         pf = MTLPixelFormatRG32Uint; bpp = 8; break;
+        case MSYS_MTL_FMT_RG32_SINT:         pf = MTLPixelFormatRG32Sint; bpp = 8; break;
+        case MSYS_MTL_FMT_RGBA32_SINT:       pf = MTLPixelFormatRGBA32Sint; bpp = 16; break;
+        case MSYS_MTL_FMT_RGBA16_UINT:       pf = MTLPixelFormatRGBA16Uint; bpp = 8; break;
+        case MSYS_MTL_FMT_RGBA16_SINT:       pf = MTLPixelFormatRGBA16Sint; bpp = 8; break;
+        case MSYS_MTL_FMT_RGBA8_UINT:        pf = MTLPixelFormatRGBA8Uint; bpp = 4; break;
+        case MSYS_MTL_FMT_RGBA8_SINT:        pf = MTLPixelFormatRGBA8Sint; bpp = 4; break;
+        case MSYS_MTL_FMT_R16_UINT:          pf = MTLPixelFormatR16Uint; bpp = 2; break;
+        case MSYS_MTL_FMT_R16_SINT:          pf = MTLPixelFormatR16Sint; bpp = 2; break;
+        case MSYS_MTL_FMT_RG16_UINT:         pf = MTLPixelFormatRG16Uint; bpp = 4; break;
+        case MSYS_MTL_FMT_RG16_SINT:         pf = MTLPixelFormatRG16Sint; bpp = 4; break;
+        case MSYS_MTL_FMT_R8_UINT:           pf = MTLPixelFormatR8Uint; bpp = 1; break;
+        case MSYS_MTL_FMT_R8_SINT:           pf = MTLPixelFormatR8Sint; bpp = 1; break;
         default: break;
     }
     if (out_bpp) *out_bpp = bpp;
@@ -827,6 +841,42 @@ int32_t msys_mtl_set_uniform_buffer(uint32_t slot, uint64_t buf_id, uint64_t off
     [g_enc setVertexBuffer:e.buf offset:(NSUInteger)off atIndex:slot];
     [g_enc setFragmentBuffer:e.buf offset:(NSUInteger)off atIndex:slot];
     return MSYS_MTL_OK;
+}
+
+int32_t msys_mtl_set_texel_buffer(uint32_t slot, uint64_t buf_id, uint64_t off, uint64_t len, uint32_t fmt) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (!g_enc) return MSYS_MTL_ERR_NO_ACTIVE_PASS;
+        MsysMtlBufEntry *e = g_bufs[@(buf_id)];
+        if (!e) return MSYS_MTL_ERR_INVALID_HANDLE;
+        if ((e.usage & MSYS_MTL_BUF_TEXEL_BUFFER) == 0) return MSYS_MTL_ERR_MISSING_USAGE;
+        if (off > e.size || len > e.size - off) return MSYS_MTL_ERR_OUT_OF_BOUNDS;
+        uint32_t bpp = 0;
+        MTLPixelFormat pf = map_format(fmt, &bpp, NULL, NULL);
+        if (pf == MTLPixelFormatInvalid || bpp == 0) return MSYS_MTL_ERR_UNSUPPORTED;
+        NSUInteger align = [g_dev minimumLinearTextureAlignmentForPixelFormat:pf];
+        if (align > 0 && (off % align) != 0) return MSYS_MTL_ERR_INVALID_ARG;
+        NSUInteger count = (NSUInteger)(len / bpp);
+        if (count == 0) count = 1;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:pf
+                                                                                          width:count
+                                                                                resourceOptions:MTLResourceStorageModeShared
+                                                                                          usage:MTLTextureUsageShaderRead];
+        NSUInteger raw_row = count * bpp;
+        NSUInteger row = (align > 1) ? ((raw_row + align - 1) & ~(align - 1)) : raw_row;
+        if (off + row > e.size) {
+            // Clamp element count down only when the tail isn't padded to align.
+            NSUInteger avail = (NSUInteger)(e.size - off);
+            row = (align > 1) ? (avail & ~(align - 1)) : avail;
+            if (row < bpp) row = raw_row;
+            td.width = row / bpp;
+        }
+        id<MTLTexture> tb = [e.buf newTextureWithDescriptor:td offset:(NSUInteger)off bytesPerRow:row];
+        if (!tb) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        [g_enc setVertexTexture:tb atIndex:slot];
+        [g_enc setFragmentTexture:tb atIndex:slot];
+        return MSYS_MTL_OK;
+    }
 }
 
 int32_t msys_mtl_set_uniform_texture(uint32_t slot, uint64_t view_id, uint64_t sampler_id) {

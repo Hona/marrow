@@ -35,7 +35,7 @@ public final class MetalNative {
     private final MethodHandle clearColor, clearDepth, copyTexToBuf, copyBufToTex, copyTexToTex;
     public static final int VBO_SLOT_BASE = 16;
     private final MethodHandle createLib, destroyLib, compilePipe, compilePipeEx, destroyPipe;
-    private final MethodHandle beginPass, endPass, setPipe, setUbo, setTex, pushConst, setVp, enScissor, disScissor;
+    private final MethodHandle beginPass, endPass, setPipe, setUbo, setTexelBuf, setTex, pushConst, setVp, enScissor, disScissor;
     private final MethodHandle setVbo, setIbo, draw, drawIdx, drawInd, drawIdxInd;
     private final MethodHandle submit, createFence, waitFence, destroyFence, cfgLayer, presentLayer, replayMrhi;
 
@@ -83,6 +83,7 @@ public final class MetalNative {
         endPass = fn(lk, sym, "msys_mtl_end_render_pass", FunctionDescriptor.of(I32));
         setPipe = fn(lk, sym, "msys_mtl_set_pipeline", FunctionDescriptor.of(I32, I64));
         setUbo = fn(lk, sym, "msys_mtl_set_uniform_buffer", FunctionDescriptor.of(I32, I32, I64, I64, I64));
+        setTexelBuf = fn(lk, sym, "msys_mtl_set_texel_buffer", FunctionDescriptor.of(I32, I32, I64, I64, I64, I32));
         setTex = fn(lk, sym, "msys_mtl_set_uniform_texture", FunctionDescriptor.of(I32, I32, I64, I64));
         pushConst = fn(lk, sym, "msys_mtl_push_constants", FunctionDescriptor.of(I32, PTR, I64));
         setVp = fn(lk, sym, "msys_mtl_set_viewport", FunctionDescriptor.of(I32, I32, I32, I32, I32));
@@ -139,6 +140,20 @@ public final class MetalNative {
             case D32_FLOAT_S8_UINT -> 17;
             case D24_UNORM_S8_UINT -> 18;
             case S8_UINT -> 19;
+            case R32_SINT -> 20;
+            case RG32_UINT -> 21;
+            case RG32_SINT -> 22;
+            case RGBA32_SINT -> 23;
+            case RGBA16_UINT -> 24;
+            case RGBA16_SINT -> 25;
+            case RGBA8_UINT -> 26;
+            case RGBA8_SINT -> 27;
+            case R16_UINT -> 28;
+            case R16_SINT -> 29;
+            case RG16_UINT -> 30;
+            case RG16_SINT -> 31;
+            case R8_UINT -> 32;
+            case R8_SINT -> 33;
             default -> 0;
         };
     }
@@ -374,6 +389,9 @@ public final class MetalNative {
     public void setPipeline(long id) { try { check((int) setPipe.invokeExact(id), "set_pipeline"); } catch (Throwable t) { throw wrap(t); } }
     public void setUniformBuffer(int slot, long buf, long off, long len) {
         try { check((int) setUbo.invokeExact(slot, buf, off, len), "set_uniform_buffer"); } catch (Throwable t) { throw wrap(t); }
+    }
+    public void setTexelBuffer(int slot, long buf, long off, long len, int fmt) {
+        try { check((int) setTexelBuf.invokeExact(slot, buf, off, len, fmt), "set_texel_buffer"); } catch (Throwable t) { throw wrap(t); }
     }
     public void setUniformTexture(int slot, long view, long samp) {
         try { check((int) setTex.invokeExact(slot, view, samp), "set_uniform_texture"); } catch (Throwable t) { throw wrap(t); }

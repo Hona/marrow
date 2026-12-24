@@ -26,6 +26,7 @@ import com.mojang.renderpearl.api.pipeline.PolygonMode;
 import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.api.pipeline.SpvModule;
+import com.mojang.renderpearl.api.pipeline.UniformType;
 import com.mojang.renderpearl.api.textures.AddressMode;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuSampler;
@@ -245,12 +246,14 @@ public final class MetalBackend implements GpuBackend {
     static final class MetalRenderPipeline implements BackendRenderPipeline {
         final MetalNative mtl;
         final long id;
+        final int[] texelFmtByBinding;
         private final long vertLib;
         private final long fragLib;
         private boolean closed;
 
-        MetalRenderPipeline(MetalNative mtl, long id, long vertLib, long fragLib) {
+        MetalRenderPipeline(MetalNative mtl, long id, long vertLib, long fragLib, int[] texelFmtByBinding) {
             this.mtl = mtl; this.id = id; this.vertLib = vertLib; this.fragLib = fragLib;
+            this.texelFmtByBinding = texelFmtByBinding;
         }
 
         @Override public boolean isClosed() { return closed; }
@@ -357,18 +360,34 @@ public final class MetalBackend implements GpuBackend {
 
     static final class MetalRenderPassBackend implements RenderPassBackend {
         private final MetalNative mtl;
+        private MetalRenderPipeline currentPipe;
         MetalRenderPassBackend(MetalNative mtl) { this.mtl = mtl; }
 
         @Override public void nextSubpass() { throw new UnsupportedOperationException("Metal backend does not support multi-subpass"); }
         @Override public void pushDebugGroup(Supplier<String> label) {}
         @Override public void popDebugGroup() {}
-        @Override public void setPipeline(BackendRenderPipeline pipe) { mtl.setPipeline(((MetalRenderPipeline) pipe).id); }
+        @Override public void setPipeline(BackendRenderPipeline pipe) {
+            currentPipe = (MetalRenderPipeline) pipe;
+            mtl.setPipeline(currentPipe.id);
+        }
+        private void bindBuf(int slot, MetalBuffer mb, long off, long len) {
+            int tf = (currentPipe != null && slot >= 0 && slot < currentPipe.texelFmtByBinding.length)
+                ? currentPipe.texelFmtByBinding[slot] : 0;
+            if (tf != 0) {
+                mtl.setTexelBuffer(slot, mb.id, off, len, tf);
+            } else if ((mb.usage() & GpuBuffer.USAGE_UNIFORM) == 0 && (mb.usage() & GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER) != 0) {
+                // Default to RGBA32_UINT if bound before setPipeline.
+                mtl.setTexelBuffer(slot, mb.id, off, len, MetalNative.mapFormat(GpuFormat.RGBA32_UINT));
+            } else {
+                mtl.setUniformBuffer(slot, mb.id, off, len);
+            }
+        }
         @Override public void setUniform(int slot, Object value) {
             if (value == null) return;
             if (value instanceof GpuBufferSlice sl) {
-                mtl.setUniformBuffer(slot, ((MetalBuffer) sl.buffer()).id, sl.offset(), sl.length());
+                bindBuf(slot, (MetalBuffer) sl.buffer(), sl.offset(), sl.length());
             } else if (value instanceof MetalBuffer mb) {
-                mtl.setUniformBuffer(slot, mb.id, 0L, mb.size());
+                bindBuf(slot, mb, 0L, mb.size());
             } else if (value instanceof TextureViewAndSampler tvs) {
                 mtl.setUniformTexture(slot, ((MetalTextureView) tvs.view()).id, ((MetalSampler) tvs.sampler()).id);
             } else {
@@ -527,7 +546,7 @@ public final class MetalBackend implements GpuBackend {
             );
             DeviceLimits limits = new DeviceLimits(
                 16, mtl.minUniformAlignment(), mtl.maxTextureSize(),
-                mtl.maxBufferLength(), 0, 1, 65_536
+                mtl.maxBufferLength(), 0, 1, 67_108_864
             );
             this.info = new DeviceInfo(
                 mtl.deviceName(), "Apple", "Metal 3 (Marrow native)", true, "Metal",
@@ -646,7 +665,19 @@ public final class MetalBackend implements GpuBackend {
                     ci.pushConstantsSize(), vbs, vbList.size(), vas, vaList.size(), bl
                 );
             }
-            MetalRenderPipeline pipe = new MetalRenderPipeline(mtl, pid, vlib, flib);
+            int maxB = -1;
+            for (var u : ci.uniforms()) {
+                if (u.type() == UniformType.TEXEL_BUFFER && u.binding() > maxB) maxB = u.binding();
+            }
+            int[] tfMap = maxB >= 0 ? new int[maxB + 1] : new int[0];
+            for (var u : ci.uniforms()) {
+                if (u.type() == UniformType.TEXEL_BUFFER) {
+                    int mf = MetalNative.mapFormat(u.gpuFormat());
+                    if (mf == 0) throw new UnsupportedOperationException("Unsupported Metal texel buffer format " + u.gpuFormat() + " in " + ci.name());
+                    tfMap[u.binding()] = mf;
+                }
+            }
+            MetalRenderPipeline pipe = new MetalRenderPipeline(mtl, pid, vlib, flib, tfMap);
             return () -> pipe;
         }
 
