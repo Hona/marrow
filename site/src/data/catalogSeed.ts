@@ -246,8 +246,8 @@ export const SEED_MODS: readonly CatalogMod[] = [
     cover: {
       src: "/media/mod-mekanism-windgen.webp",
       alt: "Mekanism wind generator placed in Minecraft",
-      focus: "50% 48%",
-      zoom: 1.25,
+      focus: "28% 32%",
+      zoom: 1.5,
     },
     gallery: [
       {
@@ -314,8 +314,8 @@ export const SEED_MODS: readonly CatalogMod[] = [
     cover: {
       src: "/media/mod-enderio-conduit.webp",
       alt: "Ender IO conduits bundled inside a single block space",
-      focus: "50% 52%",
-      zoom: 1.3,
+      focus: "35% 30%",
+      zoom: 1.52,
     },
     gallery: [
       {
@@ -377,8 +377,8 @@ export const SEED_MODS: readonly CatalogMod[] = [
     cover: {
       src: "/media/mod-rs2-blocks.webp",
       alt: "Refined Storage controller, disk drive, and grid blocks",
-      focus: "50% 52%",
-      zoom: 1.25,
+      focus: "28% 32%",
+      zoom: 1.5,
     },
     gallery: [
       {

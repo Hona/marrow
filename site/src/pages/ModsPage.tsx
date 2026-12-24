@@ -7,8 +7,8 @@ import {
   type CatalogMod,
   type ModCategory,
 } from "../data/catalogData";
-import { IconCheck, IconChevron, IconCopy, IconPlay, IconSearch } from "../components/Icons";
 import { InstallModal, type InstallTarget } from "../components/InstallModal";
+import { PxBook, PxCheck, PxCopy, PxPlay, PxSearch } from "../components/PixelIcons";
 import { Link } from "../lib/router";
 import { NotFoundPage } from "./NotFoundPage";
 
@@ -22,16 +22,14 @@ const FILTERS: readonly { id: "all" | ModCategory; label: string }[] = [
 
 export function ModCard({
   mod,
-  installed,
   href,
 }: {
-  mod: Pick<CatalogMod, "id" | "name" | "summary" | "categoryLabel" | "cover">;
-  installed?: boolean;
+  mod: Pick<CatalogMod, "id" | "name" | "summary" | "cover">;
   href?: string;
 }) {
   const inner = (
     <>
-      <div className="mod-card-media">
+      <div className="mod-card-slot">
         {mod.cover ? (
           <img
             src={mod.cover.src}
@@ -40,41 +38,25 @@ export function ModCard({
             style={
               {
                 objectPosition: mod.cover.focus ?? "50% 50%",
+                "--card-origin": mod.cover.focus ?? "50% 50%",
                 "--card-zoom": String(mod.cover.zoom ?? 1),
               } as CSSProperties
             }
           />
         ) : (
           <div className="mod-card-blank">
-            <span className="mod-card-blank-mark">{mod.name || "Untitled"}</span>
-            <span className="mod-card-blank-sub">{mod.categoryLabel}</span>
+            <PxBook size={64} />
           </div>
         )}
       </div>
       <div className="mod-card-body">
-        <div className="mod-card-top">
-          <h2 className="mod-card-name">{mod.name || "Untitled mod"}</h2>
-          <span className="mod-card-meta" data-installed={installed || undefined}>
-            {installed ? (
-              <>
-                <IconCheck size={12} />
-                Installed
-              </>
-            ) : (
-              mod.categoryLabel
-            )}
-          </span>
-        </div>
-        <p className="mod-card-desc">
-          {mod.summary || "Short one-line description of what your mod does."}
-        </p>
+        <h2 className="mod-card-name">{mod.name || "Untitled"}</h2>
+        <p className="mod-card-desc">{mod.summary}</p>
       </div>
     </>
   );
 
-  if (!href) {
-    return <div className="mod-card">{inner}</div>;
-  }
+  if (!href) return <div className="mod-card">{inner}</div>;
   return (
     <Link href={href} className="mod-card">
       {inner}
@@ -109,30 +91,26 @@ function ModsCatalog() {
   }, [query, filter]);
 
   return (
-    <div className="wrap cat-page">
-      <div className="cat-head">
-        <div>
-          <h1 className="cat-title">Mods</h1>
-          <p className="cat-sub">
-            Built for Minecraft {CATALOG_MC_VERSION}. Downloaded once, shared across every pack.
-          </p>
-        </div>
-        <div className="cat-head-actions">
-          <Link href="/submit/" className="btn btn-sm">
+    <div className="cat-shell">
+      <div className="wrap cat-page">
+        <div className="cat-head">
+          <div>
+            <h1 className="cat-title">Mods</h1>
+            <p className="cat-sub">Minecraft {CATALOG_MC_VERSION}. Shared across every pack.</p>
+          </div>
+          <Link href="/submit/" className="mc-btn mc-btn-sm">
             Submit
           </Link>
         </div>
-      </div>
 
-      <div className="cat-toolbar">
-        <div className="tabs" role="tablist" aria-label="Category">
+        <div className="mc-tabs" role="tablist" aria-label="Category">
           {FILTERS.map((f) => (
             <button
               key={f.id}
               type="button"
               role="tab"
               aria-selected={filter === f.id}
-              className="tab"
+              className="mc-tab"
               data-active={filter === f.id || undefined}
               onClick={() => setFilter(f.id)}
             >
@@ -141,44 +119,47 @@ function ModsCatalog() {
           ))}
         </div>
 
-        <label className="cat-search">
-          <IconSearch size={14} />
-          <input
-            type="search"
-            className="cat-input"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search mods"
-            aria-label="Search mods"
-          />
-        </label>
-      </div>
+        <div className="mc-panel cat-frame">
+          <div className="cat-frame-bar">
+            <label className="cat-search">
+              <PxSearch size={12} />
+              <input
+                type="search"
+                className="mc-input"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search mods..."
+                aria-label="Search mods"
+              />
+            </label>
+            <span className="cat-count">
+              {filtered.length} {filtered.length === 1 ? "mod" : "mods"}
+            </span>
+          </div>
 
-      {filtered.length === 0 ? (
-        <div className="cat-empty">
-          <p style={{ margin: 0 }}>No mods match &ldquo;{query}&rdquo;.</p>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => {
-              setQuery("");
-              setFilter("all");
-            }}
-          >
-            Clear filters
-          </button>
+          {filtered.length === 0 ? (
+            <div className="mc-well cat-empty">
+              <p style={{ margin: 0 }}>No mods match &ldquo;{query}&rdquo;.</p>
+              <button
+                type="button"
+                className="mc-btn mc-btn-sm"
+                onClick={() => {
+                  setQuery("");
+                  setFilter("all");
+                }}
+              >
+                Clear
+              </button>
+            </div>
+          ) : (
+            <div className="mod-grid">
+              {filtered.map((mod) => (
+                <ModCard key={mod.id} mod={mod} href={`/mods/${mod.id}/`} />
+              ))}
+            </div>
+          )}
         </div>
-      ) : (
-        <div className="mod-grid">
-          {filtered.map((mod) => (
-            <ModCard
-              key={mod.id}
-              mod={mod}
-              href={`/mods/${mod.id}/`}
-            />
-          ))}
-        </div>
-      )}
+      </div>
     </div>
   );
 }
@@ -205,119 +186,114 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
     } catch {
-      // Ignore clipboard failure in restricted contexts.
+      // Ignore clipboard failure.
     }
   };
 
   return (
-    <div className="wrap cat-page">
-      <nav className="cat-crumb" aria-label="Breadcrumb">
-        <Link href="/mods/">Mods</Link>
-        <IconChevron size={12} />
-        <span>{mod.name}</span>
-      </nav>
+    <div className="cat-shell">
+      <div className="wrap cat-page">
+        <Link href="/mods/" className="cat-crumb">
+          &lt; Mods
+        </Link>
 
-      <div className="detail-head">
-        <div className="detail-head-copy">
-          <div className="detail-title-row">
-            <h1 className="detail-title">{mod.name}</h1>
-            {mod.upstream && <span className="tag">Unofficial port</span>}
-            {mod.category === "library" && <span className="tag">Library</span>}
+        <div className="detail-head">
+          <div className="detail-head-copy">
+            <div className="detail-title-row">
+              <h1 className="detail-title">{mod.name}</h1>
+              {mod.upstream && <span className="mc-tag">Unofficial port</span>}
+              {mod.category === "library" && <span className="mc-tag">Library</span>}
+            </div>
+            <p className="detail-sub">{mod.summary}</p>
           </div>
-          <p className="detail-sub">{mod.summary}</p>
-          <div className="detail-byline">
-            <span>By {mod.author}</span>
-            <span aria-hidden="true">&middot;</span>
-            <span className="tnum">v{mod.version}</span>
-            <span aria-hidden="true">&middot;</span>
-            <span>{mod.side}</span>
+
+          <div className="detail-actions">
+            <button
+              type="button"
+              className="mc-btn mc-btn-primary"
+              onClick={() =>
+                setModalTarget({
+                  kind: "mod",
+                  id: mod.id,
+                  name: mod.name,
+                  modIds: [mod.id],
+                  cliCommand,
+                  deepLink: `marrow://install/mod/${mod.id}`,
+                })
+              }
+            >
+              Install
+            </button>
+            <button
+              type="button"
+              className="mc-btn mc-btn-icon"
+              onClick={copyCommand}
+              aria-label={`Copy ${cliCommand}`}
+              title={copied ? "Copied" : `Copy "${cliCommand}"`}
+            >
+              {copied ? <PxCheck size={12} /> : <PxCopy size={14} />}
+            </button>
           </div>
         </div>
 
-        <div className="detail-actions">
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() =>
-              setModalTarget({
-                kind: "mod",
-                id: mod.id,
-                name: mod.name,
-                modIds: [mod.id],
-                cliCommand,
-                deepLink: `marrow://install/mod/${mod.id}`,
-              })
-            }
-          >
-            Install
-          </button>
-          <button
-            type="button"
-            className="btn btn-icon"
-            onClick={copyCommand}
-            aria-label={`Copy ${cliCommand}`}
-            title={copied ? "Copied" : `Copy "${cliCommand}"`}
-          >
-            {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
-          </button>
-        </div>
-      </div>
-
-      {activeMedia && (
-        <div>
-          <div className="detail-stage">
-            {activeMedia.videoWebm || activeMedia.videoMp4 ? (
-              <video
-                key={activeMedia.src}
-                poster={activeMedia.src}
-                autoPlay
-                loop
-                muted
-                playsInline
-                preload="metadata"
-                aria-label={activeMedia.alt}
-              >
-                {activeMedia.videoWebm && <source src={activeMedia.videoWebm} type="video/webm" />}
-                {activeMedia.videoMp4 && <source src={activeMedia.videoMp4} type="video/mp4" />}
-              </video>
-            ) : (
-              <img src={activeMedia.src} alt={activeMedia.alt} />
+        {activeMedia && (
+          <div className="mc-panel detail-media-panel">
+            <div className="detail-stage">
+              {activeMedia.videoWebm || activeMedia.videoMp4 ? (
+                <video
+                  key={activeMedia.src}
+                  poster={activeMedia.src}
+                  autoPlay
+                  loop
+                  muted
+                  playsInline
+                  preload="metadata"
+                  aria-label={activeMedia.alt}
+                >
+                  {activeMedia.videoWebm && <source src={activeMedia.videoWebm} type="video/webm" />}
+                  {activeMedia.videoMp4 && <source src={activeMedia.videoMp4} type="video/mp4" />}
+                </video>
+              ) : (
+                <img src={activeMedia.src} alt={activeMedia.alt} />
+              )}
+            </div>
+            {(mod.gallery.length > 1 || activeMedia.caption) && (
+              <div className="detail-media-bar">
+                {mod.gallery.length > 1 && (
+                  <div className="detail-thumbs" aria-label="Screenshots">
+                    {mod.gallery.map((item, i) => (
+                      <button
+                        key={item.src}
+                        type="button"
+                        className="detail-thumb"
+                        data-active={i === mediaIdx || undefined}
+                        onClick={() => setMediaIdx(i)}
+                        aria-label={`View ${i + 1}: ${item.alt}`}
+                      >
+                        <img src={item.src} alt="" loading="lazy" />
+                        {(item.videoWebm || item.videoMp4) && (
+                          <span className="detail-thumb-play" aria-hidden="true">
+                            <PxPlay size={12} />
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {activeMedia.caption && <span className="detail-caption">{activeMedia.caption}</span>}
+              </div>
             )}
           </div>
-          {activeMedia.caption && <div className="detail-stage-caption">{activeMedia.caption}</div>}
-          {mod.gallery.length > 1 && (
-            <div className="detail-thumbs" aria-label="Screenshots">
-              {mod.gallery.map((item, i) => (
-                <button
-                  key={item.src}
-                  type="button"
-                  className="detail-thumb"
-                  data-active={i === mediaIdx || undefined}
-                  onClick={() => setMediaIdx(i)}
-                  aria-label={`View media ${i + 1}: ${item.alt}`}
-                >
-                  <img src={item.src} alt="" loading="lazy" />
-                  {(item.videoWebm || item.videoMp4) && (
-                    <span className="detail-thumb-play" aria-hidden="true">
-                      <IconPlay size={14} />
-                    </span>
-                  )}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+        )}
 
-      <div className="detail-body">
-        <div style={{ minWidth: 0 }}>
-          <div className="detail-tabs">
-            <div className="tabs" role="tablist">
+        <div className="detail-body">
+          <div style={{ minWidth: 0 }}>
+            <div className="mc-tabs" role="tablist">
               <button
                 type="button"
                 role="tab"
                 aria-selected={tab === "overview"}
-                className="tab"
+                className="mc-tab"
                 data-active={tab === "overview" || undefined}
                 onClick={() => setTab("overview")}
               >
@@ -327,144 +303,141 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
                 type="button"
                 role="tab"
                 aria-selected={tab === "versions"}
-                className="tab"
+                className="mc-tab"
                 data-active={tab === "versions" || undefined}
                 onClick={() => setTab("versions")}
               >
                 Versions
               </button>
             </div>
+
+            <div className="mc-panel detail-main-panel">
+              {tab === "overview" ? (
+                <>
+                  <div className="detail-prose">
+                    {mod.overview.map((p, i) => (
+                      <p key={i}>{p}</p>
+                    ))}
+                    {mod.highlights.length > 0 && (
+                      <ul className="detail-list">
+                        {mod.highlights.map((h) => (
+                          <li key={h}>{h}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+
+                  {inPacks.length > 0 && (
+                    <>
+                      <h2 className="mc-sec-label">In packs</h2>
+                      <div className="mc-well">
+                        {inPacks.map((pack) => (
+                          <Link key={pack.id} href={`/packs/${pack.id}/`} className="mc-row">
+                            <div className="mc-row-thumb">
+                              <img src={pack.banner.src} alt="" loading="lazy" />
+                            </div>
+                            <div className="mc-row-copy">
+                              <div className="mc-row-name">{pack.name}</div>
+                              <div className="mc-row-sub">{pack.summary}</div>
+                            </div>
+                            <span className="mc-row-end">{pack.modIds.length} mods</span>
+                          </Link>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </>
+              ) : (
+                <div className="mc-well">
+                  {mod.versions.map((v) => (
+                    <div key={v.version} className="ver-row">
+                      <div className="ver-top">
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <span className="ver-num">v{v.version}</span>
+                          <span className="mc-tag">MC {v.mc}</span>
+                          <span style={{ fontSize: 12, color: "var(--mc-ink-3)" }}>{v.released}</span>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                          <button
+                            type="button"
+                            className="mc-link-btn"
+                            onClick={() => setShowParts((s) => !s)}
+                          >
+                            {showParts ? "Hide files" : "Files"}
+                          </button>
+                          <a href={v.sourceUrl} target="_blank" rel="noopener noreferrer" className="mc-link-btn">
+                            GitHub
+                          </a>
+                        </div>
+                      </div>
+                      {v.notes && <p className="ver-notes">{v.notes}</p>}
+                      {showParts && (
+                        <div className="ver-parts">
+                          {v.parts.map((part) => (
+                            <div key={part.label} className="ver-part-row">
+                              <span style={{ color: "var(--mc-ink)" }}>{part.label}</span>
+                              <span style={{ color: "var(--mc-ink-3)" }}>{part.note}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
-          {tab === "overview" ? (
-            <>
-              <div className="detail-prose">
-                {mod.overview.map((p, i) => (
-                  <p key={i}>{p}</p>
-                ))}
-                <ul className="detail-list">
-                  {mod.highlights.map((h) => (
-                    <li key={h}>{h}</li>
-                  ))}
-                </ul>
+          <aside className="mc-panel detail-rail has-tabs-offset">
+            <div className="rail-block">
+              <h2 className="rail-title">Permissions</h2>
+              <div className="rail-safe">
+                <span className="mc-dot" data-tone={mod.needsPcAccess ? "warn" : undefined} />
+                <span>{mod.needsPcAccess ? "Asks for PC access" : "Stays inside Minecraft"}</span>
               </div>
-
-              {inPacks.length > 0 && (
-                <>
-                  <h2 className="detail-section-label">Included in</h2>
-                  <div className="row-panel">
-                    {inPacks.map((pack) => (
-                      <Link key={pack.id} href={`/packs/${pack.id}/`} className="mod-row">
-                        <div className="mod-row-thumb">
-                          <img src={pack.banner.src} alt="" loading="lazy" />
-                        </div>
-                        <div className="mod-row-copy">
-                          <div className="mod-row-name">{pack.name}</div>
-                          <div className="mod-row-sub">{pack.summary}</div>
-                        </div>
-                        <span className="mod-row-end tnum">{pack.modIds.length} mods</span>
-                      </Link>
-                    ))}
-                  </div>
-                </>
-              )}
-            </>
-          ) : (
-            <div style={{ display: "grid", gap: 12 }}>
-              {mod.versions.map((v) => (
-                <div key={v.version} className="ver-card">
-                  <div className="ver-top">
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <strong className="tnum" style={{ fontSize: 14.5 }}>
-                        {v.version}
-                      </strong>
-                      <span className="tag">MC {v.mc}</span>
-                      <span style={{ fontSize: 12.5, color: "var(--fg-3)" }}>{v.released}</span>
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <button
-                        type="button"
-                        className="whisper"
-                        onClick={() => setShowParts((s) => !s)}
-                      >
-                        {showParts ? "Hide files" : "Files"}
-                      </button>
-                      <a
-                        href={v.sourceUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="whisper"
-                      >
-                        GitHub
-                      </a>
-                    </div>
-                  </div>
-                  <p className="ver-notes">{v.notes}</p>
-                  {showParts && (
-                    <div className="ver-parts">
-                      {v.parts.map((part) => (
-                        <div key={part.label} className="ver-part-row">
-                          <span style={{ color: "var(--fg)" }}>{part.label}</span>
-                          <span style={{ color: "var(--fg-3)" }}>{part.note}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ))}
+              <ul className="rail-perms">
+                {mod.permissions.map((perm) => (
+                  <li key={perm}>{perm}</li>
+                ))}
+              </ul>
             </div>
-          )}
+
+            <div className="rail-block">
+              <h2 className="rail-title">Details</h2>
+              <dl className="rail-dl">
+                <dt>Version</dt>
+                <dd className="tnum">{mod.version}</dd>
+                <dt>Minecraft</dt>
+                <dd className="tnum">{mod.mc}</dd>
+                <dt>Runs on</dt>
+                <dd>{mod.side}</dd>
+                <dt>Author</dt>
+                <dd>{mod.author}</dd>
+                <dt>License</dt>
+                <dd>{mod.license}</dd>
+                {mod.upstream && (
+                  <>
+                    <dt>Original</dt>
+                    <dd>
+                      <a href={mod.upstream.url} target="_blank" rel="noopener noreferrer">
+                        {mod.upstream.repo}
+                      </a>
+                    </dd>
+                  </>
+                )}
+                <dt>Source</dt>
+                <dd>
+                  <a href={mod.repoUrl} target="_blank" rel="noopener noreferrer">
+                    GitHub
+                  </a>
+                </dd>
+              </dl>
+            </div>
+          </aside>
         </div>
 
-        <aside className="detail-rail">
-          <div className="rail-group">
-            <h2 className="rail-title">Permissions</h2>
-            <div className="rail-safe">
-              <span className="cat-dot" data-tone={mod.needsPcAccess ? "warn" : undefined} />
-              <span>
-                {mod.needsPcAccess ? "Asks for PC access" : "Stays inside Minecraft"}
-              </span>
-            </div>
-            <ul className="rail-perms">
-              {mod.permissions.map((perm) => (
-                <li key={perm}>{perm}</li>
-              ))}
-            </ul>
-          </div>
-
-          <div className="rail-group">
-            <h2 className="rail-title">Details</h2>
-            <dl className="rail-dl">
-              <dt>Minecraft</dt>
-              <dd className="tnum">{mod.mc}</dd>
-              <dt>Runs on</dt>
-              <dd>{mod.side}</dd>
-              <dt>License</dt>
-              <dd>{mod.license}</dd>
-              {mod.upstream && (
-                <>
-                  <dt>Original</dt>
-                  <dd>
-                    <a href={mod.upstream.url} target="_blank" rel="noopener noreferrer">
-                      {mod.upstream.repo}
-                    </a>
-                  </dd>
-                </>
-              )}
-              <dt>Source</dt>
-              <dd>
-                <a href={mod.repoUrl} target="_blank" rel="noopener noreferrer">
-                  GitHub
-                </a>
-              </dd>
-            </dl>
-          </div>
-        </aside>
+        {modalTarget && <InstallModal target={modalTarget} onClose={() => setModalTarget(null)} />}
       </div>
-
-      {modalTarget && (
-        <InstallModal target={modalTarget} onClose={() => setModalTarget(null)} />
-      )}
     </div>
   );
 }

@@ -1,0 +1,102 @@
+# Marrow Design Bible
+
+Authoritative visual and interaction guide for everything Marrow: in-game UI, `marrowmc.com` product pages, and the Marrow launcher.
+
+## 1. Core Philosophy
+
+**Minecraft's tactile pixel-art grammar, edited with Anomaly Design restraint.**
+
+- **Not a 2012 fan site:** No dirt-block wallpapers, no neon `#55ff55` glow, no spinning 3D renders, no cluttered badge soup.
+- **Not a generic SaaS template:** No rounded `8px` cards, no frosted-glass `backdrop-filter: blur`, no soft drop shadows, no pill toggles, no smooth browser-default form widgets.
+- **One goal per screen:** Start with the fewest controls possible and be forced to add more. Tuck secondary details (hashes, JSON, file splits, extra form fields) behind quiet triggers.
+- **Real media leads:** Keep chrome 85 to 95% neutral deepslate so actual Minecraft screenshots and videos carry the color.
+
+## 2. Scope by Surface
+
+| Surface | Style | Notes |
+|---|---|---|
+| **In-game UI** (mods, HUDs, drawers, machines) | Strict Minecraft native | `GL_NEAREST`, snapped to integer `gui_scale`, classic `#C6C6C6` light stone or dark deepslate, Mojangles only. |
+| **Web product pages** (`/`, `/mods`, `/packs`, `/shaders`, `/submit`, `/playground`, `/404`, `TopNav`, `Footer`, `CommandPalette`, `InstallModal`) | Minecraft deepslate x Anomaly restraint | Shared tokens in `site/src/styles/minecraft-theme.css` and `site/src/styles/catalog.css`. |
+| **Docs & API** (`/docs`, `/api`) | Deferred (clean long-form reading) | Auto-generated content stays on `Geist` / `Geist Mono` for now, framed by the shared `TopNav` and `Footer`. |
+| **Marrow Launcher** | Matches web product + in-game grammar | Same neutral deepslate palette, `0px` corners, `2px` bevels, Mojangles UI text, one crimson primary CTA. |
+
+## 3. Color Palette (Neutral Deepslate + One Accent)
+
+Keep every neutral **strictly achromatic** (no cool-blue slate tint; blue-grey clashes with `#0c0c0c` obsidian). Never put a pure `#000000` void inside a raised panel.
+
+| Token | Hex | Role |
+|---|---|---|
+| `--mc-outline` | `#060606` | `2px` outer pixel border on every panel, button, tab, slot, and dialog |
+| `--mc-bg` | `#0c0c0c` | Page canvas (with subtle `32px` grid at `rgba(255,255,255,0.02)`) |
+| `--mc-well` | `#141414` | Recessed inset well (lists, slots, code, screenshots) |
+| `--mc-well-lo` / `--mc-well-hi` | `#090909` / `#383838` | `2px` top-left shadow / bottom-right rim of a recessed well |
+| `--mc-panel` | `#222222` | Primary raised deepslate panel |
+| `--mc-panel-hi` / `--mc-panel-lo` | `#3e3e3e` / `#121212` | `2px` top-left highlight / bottom-right shadow of a raised panel |
+| `--mc-btn` / `--mc-btn-hover` | `#343434` / `#444444` | Secondary beveled stone button (hover adds `#f2f2ef` outer border) |
+| `--mc-btn-hi` / `--mc-btn-lo` | `#5c5c5c` / `#1a1a1a` | `2px` button bevels (flip on `:active` to depress) |
+| `--mc-red` / `--mc-red-hover` | `#b81d34` / `#cf253e` | **Single brand accent:** primary CTA only (Install, Play, Open in Marrow) |
+| `--mc-red-hi` / `--mc-red-lo` | `#ea5269` / `#610c19` | Primary button bevels (`text-shadow: 2px 2px 0 #3f060f`) |
+| `--mc-ink` / `--mc-ink-2` / `--mc-ink-3` | `#f2f2ef` / `#b5b5b0` / `#80807c` | Primary, secondary, and muted warm-bone ink |
+| `--mc-ok` / `--mc-warn` / `--mc-danger` | `#6bd586` / `#f2cf76` / `#f17471` | Calm semantic status (never neon `#55ff55`) |
+
+Add a whisper-quiet `4px` checkerboard stone grain (`repeating-conic-gradient(rgba(255,255,255,0.014) 0% 25%, transparent 0% 50%) 0 0 / 4px 4px`) on raised panels and buttons so they feel like stone, not flat plastic.
+
+## 4. Pixel Grid & Geometry
+
+- **Zero border radius:** `border-radius: 0` on every box, button, input, tab, tag, tooltip, slider, image frame, and modal.
+- **Pixel unit:** `2px` for outer outlines and 9-slice bevels.
+- **Spacing grid:** Multiples of `4px` (`4`, `8`, `12`, `16`, `20`, `24`, `32`).
+- **Icons:** Integer-grid pixel SVGs with `shape-rendering="crispEdges"` (see `site/src/components/PixelIcons.tsx`), scaled at integer multiples (for example `16x16` -> `64px`).
+- **Separators:** Use a `4px x 4px` square pixel dot or `·` between metadata items. Never use `/` or `|` between unrelated concepts.
+- **No blur:** Modal backdrops use a flat `rgba(0, 0, 0, 0.74)` dim, matching Minecraft's paused/menu screen.
+
+## 5. Typography
+
+- **UI & display font: `Mojangles` Regular (`400`) only.**
+  - Source: `site/public/fonts/minecraft.otf` (clean-room rendition by Idrees Hassan, `IdreesInc/Minecraft-Font`, SIL OFL 1.1; license kept at `site/public/fonts/minecraft-OFL.txt`).
+  - **Never use `Mojangles` Bold (`700`) and always set `font-synthesis: none`.** Doubling vertical pixel strokes closes the counters in `M`, `m`, `w`, and `n` (turning `Mods` into `Hods` and `New look` into `Neu look`).
+  - **Never apply negative `letter-spacing` to `Mojangles`.** Use `0` to `0.02em` so pixel glyphs never collide.
+  - **Sizes:** Stick to crisp even sizes: `32px` (page `h1`), `24px` (section `h2` / stat), `20px` (pack/modal title), `16px` (card title / primary button / brand), `14px` (tabs / inputs / small buttons / nav / sliders), `12px` (labels / meta / tags / footer).
+  - **Hard pixel drop shadows:** `3px 3px 0 #060606` on `32px+` headings, `2px 2px 0 #060606` on `16-24px` titles and buttons, `1px 1px 0 #060606` on `12-14px` labels. Never blur a text shadow.
+- **Reading prose: `Geist` (antialiased).** Use for multi-sentence descriptions, subtitles, and paragraphs where long-form scan speed matters.
+- **Code & commands: `Geist Mono`.** Strictly for code blocks, CLI commands, hashes, and file paths.
+- **Sentence case everywhere.** No `ALL CAPS MONO` section headers.
+
+## 6. The Seven Primitives
+
+Do not invent an eighth container when one of these fits:
+
+1. **Beveled Panel (`.mc-panel`):** `2px` `#060606` border, `2px` top-left `#3e3e3e` highlight, `2px` bottom-right `#121212` shadow, subtle stone grain.
+2. **Recessed Well (`.mc-well`):** `2px` `#060606` border, inverted bevel (`#090909` top-left, `#383838` bottom-right). Put scrollable lists inside **one** well with flat borderless rows and a sharp rectangular hover fill (`#242424`).
+3. **Beveled Button (`.mc-btn`, `.mc-btn-primary`):** Stone for secondary, Marrow crimson for the single primary action per view/card. Hover switches the `2px` outer border to `#f2f2ef` (classic Minecraft Java focus). Active flips the bevel and shifts content down `2px`.
+4. **Fused Creative Tab (`.mc-tabs`, `.mc-tab`):** Sits `margin-bottom: -2px` on top of a `.mc-panel`. The active tab is `4px` taller and uses a `::after` strip (`bottom: -4px; height: 4px; left: 2px; right: 2px; background: var(--mc-panel)`) to erase the panel's `2px` top inner bevel so the tab truly melts into the panel.
+5. **Recessed Input & Pixel Select (`.mc-input`, `.mc-select`):** `#101010` fill, `2px solid #4d4d4d` (`#f2f2ef` on focus), `inset 2px 2px 0 #060606`. Selects use `appearance: none` with a `crispEdges` pixel down-arrow.
+6. **Minecraft Options Slider (`.mc-slider`):** `36px` recessed dark track, `16px` raised stone thumb (`#4a4a4a`, `#787878` top-left, `#242424` bottom-right), and `Label: value` centered inside with a crisp `1px` dark pixel outline so text stays readable directly over the thumb. Pair enum options with a cycling beveled button (for example `Tonemap: ACES`).
+7. **Jade/F3 Plate & Dialog (`.stage-label`, `.mc-modal`, `.cmd-dialog`):** Sharp `0px` overlay plates (`rgba(16, 12, 20, 0.9)`, `2px` `#060606` border, `1px` subtle inner rim) and beveled dialogs over a flat `rgba(0, 0, 0, 0.74)` dim.
+
+## 7. Layout & Media Rules
+
+- **Never nest three bevels deep:** Inside a raised `.mc-panel`, child cards are **flat recessed slots** (like items inside a Creative inventory), never raised mini-panels wrapping another bordered box.
+- **Zero orphan grid holes:** Match column counts to natural content (`4x2` / `2x4` for 8 mods, `2x2` for 4 shaders, horizontal Select-World plates for packs so 3 or 300 packs always look balanced).
+- **Never smear text over busy screenshots:** Keep titles, summaries, and buttons in the panel below or beside the image instead of over a muddy dark gradient scrim.
+- **Match intrinsic aspect ratios:** Keep `SplitCompare` containers at exact `16 / 9` so no dead bar appears beneath the image.
+- **Crop out HUD clutter:** Frame compact card screenshots tightly on the subject to remove player hands, hotbars, hearts, and FPS overlays.
+- **Never fake a screenshot:** If a library has no in-game screenshot yet (like `Echo`), render a crisp pixel-art icon inside a subtle recessed slot.
+- **Never truncate card descriptions mid-sentence:** Give descriptions full card width or write shorter copy instead of cutting off with `...`.
+- **Keep live previews visible while editing:** On builders like `/submit/?type=shader`, place the live preview above the controls so dragging a slider shows the change without scrolling.
+
+## 8. Copy & Writing Rules
+
+- **No em dashes (U+2014).**
+- **One word over three** for buttons, tabs, and headers (`Submit`, `Play`, `Install`, `Mods`, `Clear`).
+- **Plain human language** for players: say `Stays inside Minecraft` instead of `caps: []` or `CAP_FS`.
+- **No fake numbers:** Never invent download counts, file sizes, or benchmark results.
+- **Always explicit consent:** Never auto-install or auto-update. Label browser-only shader previews honestly as `Approximate browser preview`.
+
+## 9. Iteration Log
+
+- **v1 (2026-12-24):** Established neutral deepslate palette (replacing cool-blue slate to match `#0c0c0c`), banned `Mojangles` Bold `700` after `M`/`m`/`w`/`n` counter collapse, added the `::after` fused-tab bevel-cover rule, flattened `/mods/` cards from 3 nested bevels to recessed inventory slots, switched `/packs/` from scrim-covered hero cards to Select-World horizontal plates, added Minecraft Options-style sliders on `/submit/?type=shader`, and unified `TopNav`, `Footer`, `CommandPalette`, `HomePage`, `PlaygroundPage`, and `NotFoundPage`.
+- **v1.1 (2026-12-24):** Added two width and accent rules after visual review:
+  - **Account for Mojangles width (~15% wider than Geist):** Collapse `.nav-search` to a `30x30` icon-only recessed button at `<= 960px` and hide duplicate social icons (already in the footer) at `<= 680px` so nav items never collide.
+  - **Reserve crimson strictly for primary CTAs:** Active nav links use a depressed neutral deepslate slot (inverted bevel), and selected command-palette rows use a crisp `#f2f2ef` left pixel bar, never a red underline.
+  - **Keep homepage grids compact at tablet widths:** `.home-pillars` stays `2x2` and `.home-stats` stays `3` columns down to `600px`.

@@ -72,6 +72,10 @@ function getBaseIndex(): BaseSearchIndex {
   const quickstart = DOC_PAGES.find((d) => d.slug === "quickstart");
   const navItems: IndexedItem[] = [
     makeItem({ id: "go-home", label: "Home", group: "Pages", hint: "/", action: { kind: "route", to: "/" } }),
+    makeItem({ id: "go-mods", label: "Mods", group: "Pages", hint: "/mods/", keywords: "catalog install", action: { kind: "route", to: "/mods/" } }),
+    makeItem({ id: "go-packs", label: "Packs", group: "Pages", hint: "/packs/", keywords: "modpacks play", action: { kind: "route", to: "/packs/" } }),
+    makeItem({ id: "go-shaders", label: "Shaders", group: "Pages", hint: "/shaders/", keywords: "bloodstream looks", action: { kind: "route", to: "/shaders/" } }),
+    makeItem({ id: "go-submit", label: "Submit", group: "Pages", hint: "/submit/", keywords: "publish upload new pack look", action: { kind: "route", to: "/submit/" } }),
     makeItem({
       id: "go-docs",
       label: "Quickstart",

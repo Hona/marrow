@@ -5,6 +5,7 @@ import "./styles/global.css";
 import "./styles/pages.css";
 import "./styles/catalog.css";
 import { App } from "./App";
+import "./styles/minecraft-theme.css";
 
 const API_PENDING_TIMEOUT_MS = 3000;
 

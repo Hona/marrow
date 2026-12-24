@@ -1,0 +1,633 @@
+/* ==========================================================================
+   Marrow Site-Wide Minecraft Theme (follows site/docs/specs/DESIGN_BIBLE.md)
+   Applies to: TopNav, Footer, CommandPalette, HomePage (.home-root),
+   NotFoundPage (.notfound), and PlaygroundPage (.pg-head / .pg-stack).
+   Catalog pages live in catalog.css. /docs and /api bodies are intentionally
+   left untouched for now.
+   ========================================================================== */
+
+:root {
+  --mc-font: "Mojangles", var(--font-mono);
+  --mc-outline: #060606;
+  --mc-bg: #0c0c0c;
+  --mc-well: #141414;
+  --mc-well-hi: #383838;
+  --mc-well-lo: #090909;
+  --mc-panel: #222222;
+  --mc-panel-hi: #3e3e3e;
+  --mc-panel-lo: #121212;
+  --mc-btn: #343434;
+  --mc-btn-hover: #444444;
+  --mc-btn-hi: #5c5c5c;
+  --mc-btn-lo: #1a1a1a;
+  --mc-red: #b81d34;
+  --mc-red-hover: #cf253e;
+  --mc-red-hi: #ea5269;
+  --mc-red-lo: #610c19;
+  --mc-ink: #f2f2ef;
+  --mc-ink-2: #b5b5b0;
+  --mc-ink-3: #80807c;
+  --mc-shadow: 2px 2px 0 #060606;
+  --mc-shadow-sm: 1px 1px 0 #060606;
+  --mc-grain: repeating-conic-gradient(rgba(255, 255, 255, 0.014) 0% 25%, transparent 0% 50%) 0 0 / 4px 4px;
+}
+
+/* ---------- TopNav ---------- */
+
+.topnav {
+  background: var(--mc-grain), #141414;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border-bottom: 2px solid var(--mc-outline);
+  box-shadow: inset 0 -2px 0 #2a2a2a;
+  font-synthesis: none;
+}
+
+.brand-link {
+  font-family: var(--mc-font);
+  font-size: 16px;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  color: var(--mc-ink);
+  text-shadow: var(--mc-shadow);
+  gap: 8px;
+}
+
+.nav-links {
+  gap: 2px;
+}
+
+.nav-link {
+  font-family: var(--mc-font);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 0;
+  color: var(--mc-ink-2);
+  text-shadow: var(--mc-shadow-sm);
+  border: 2px solid transparent;
+}
+
+.nav-link:hover {
+  color: var(--mc-ink);
+  background: #222222;
+  border-color: var(--mc-outline);
+  box-shadow: inset 2px 2px 0 #343434, inset -2px -2px 0 #111111;
+}
+
+.nav-link[data-active="true"] {
+  color: #ffffff;
+  background: #262626;
+  border-color: var(--mc-outline);
+  box-shadow: inset 2px 2px 0 #0e0e0e, inset -2px -2px 0 #444444;
+}
+
+.nav-icon-link {
+  width: 30px;
+  padding: 0;
+}
+
+.nav-icon-link::after {
+  border-radius: 0;
+  background: rgba(16, 12, 20, 0.94);
+  border: 2px solid var(--mc-outline);
+  box-shadow: inset 0 0 0 1px rgba(242, 242, 239, 0.22);
+  font-family: var(--mc-font);
+  font-size: 11px;
+  font-weight: 400;
+  text-shadow: var(--mc-shadow-sm);
+}
+
+.nav-search {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 0;
+  background: #0c0c0c;
+  border: 2px solid #444444;
+  box-shadow: inset 2px 2px 0 #050505;
+  color: var(--mc-ink-3);
+  font-family: var(--mc-font);
+  font-size: 12px;
+}
+
+.nav-search:hover {
+  background: #101010;
+  border-color: var(--mc-ink);
+  box-shadow: inset 2px 2px 0 #050505;
+  color: var(--mc-ink);
+}
+
+.nav-search-label {
+  margin-right: 8px;
+}
+
+.nav-search-key {
+  font-family: var(--mc-font);
+  font-size: 10px;
+  color: var(--mc-ink-3);
+}
+
+/* Mojangles is ~15% wider than Geist: collapse search to icon-only earlier so nav never overlaps. */
+@media (max-width: 960px) {
+  .topnav .nav-right {
+    gap: 8px;
+  }
+  .topnav .nav-link {
+    padding: 0 7px;
+    font-size: 12px;
+  }
+  .topnav .nav-icon-link {
+    width: 28px;
+    padding: 0;
+  }
+  .topnav .nav-search {
+    width: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+  .topnav .nav-search-label,
+  .topnav .nav-search-key {
+    display: none;
+  }
+}
+
+@media (max-width: 680px) {
+  .topnav .nav-icon-link {
+    display: none;
+  }
+  .topnav .nav-link {
+    padding: 0 6px;
+    font-size: 11px;
+  }
+}
+
+/* ---------- Footer ---------- */
+
+.footer {
+  padding: 20px 0 24px;
+  background: #101010;
+  border-top: 2px solid var(--mc-outline);
+  box-shadow: inset 0 2px 0 #262626;
+  font-synthesis: none;
+}
+
+.footer-inner {
+  font-family: var(--mc-font);
+  font-size: 11px;
+  color: var(--mc-ink-3);
+  text-shadow: var(--mc-shadow-sm);
+  gap: 10px 16px;
+}
+
+.footer-links {
+  gap: 6px 14px;
+}
+
+.footer-brand {
+  color: var(--mc-ink);
+  font-weight: 400;
+  font-size: 14px;
+}
+
+.footer-links a:hover {
+  color: var(--mc-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* ---------- Command Palette (Ctrl K) ---------- */
+
+.cmd-scrim {
+  background: rgba(0, 0, 0, 0.74);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  font-synthesis: none;
+}
+
+.cmd-dialog {
+  border-radius: 0;
+  background: var(--mc-grain), var(--mc-panel);
+  border: 2px solid var(--mc-outline);
+  box-shadow:
+    inset 2px 2px 0 var(--mc-panel-hi),
+    inset -2px -2px 0 var(--mc-panel-lo),
+    0 16px 0 rgba(0, 0, 0, 0.35);
+  padding: 10px;
+  gap: 8px;
+}
+
+.cmd-input-row {
+  padding: 8px 10px;
+  background: #0f0f0f;
+  border: 2px solid #525252;
+  box-shadow: inset 2px 2px 0 #050505;
+}
+
+.cmd-input-row:focus-within {
+  border-color: var(--mc-ink);
+}
+
+.cmd-input {
+  font-family: var(--mc-font);
+  font-size: 14px;
+  color: var(--mc-ink);
+}
+
+.cmd-list {
+  padding: 4px;
+  background: var(--mc-well);
+  border: 2px solid var(--mc-outline);
+  box-shadow:
+    inset 2px 2px 0 var(--mc-well-lo),
+    inset -2px -2px 0 var(--mc-well-hi);
+  gap: 0;
+}
+
+.cmd-item {
+  border-radius: 0;
+  padding: 8px 10px;
+  color: var(--mc-ink-2);
+}
+
+.cmd-item:hover,
+.cmd-item[data-selected="true"] {
+  background: #2a2a2a;
+  color: #ffffff;
+  box-shadow: inset 2px 0 0 var(--mc-ink);
+}
+
+.cmd-item-label {
+  font-family: var(--mc-font);
+  font-size: 13px;
+  text-shadow: var(--mc-shadow-sm);
+}
+
+.cmd-dialog .kbd,
+.cmd-dialog .tag {
+  border-radius: 0;
+  border: 1px solid var(--mc-outline);
+  box-shadow: none;
+  background: #181818;
+  font-family: var(--mc-font);
+  font-size: 10px;
+}
+
+/* ---------- HomePage (.home-root), NotFound (.notfound), Playground (.pg-*) ---------- */
+
+.home-root {
+  background-color: #0c0c0c;
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
+  background-size: 32px 32px;
+  font-synthesis: none;
+}
+
+.home-root .hero-title {
+  font-family: var(--mc-font);
+  font-size: clamp(28px, 3.6vw, 40px);
+  font-weight: 400;
+  line-height: 1.18;
+  letter-spacing: 0.01em;
+  color: var(--mc-ink);
+  text-shadow: 3px 3px 0 var(--mc-outline);
+}
+
+.home-root .sec-title {
+  font-family: var(--mc-font);
+  font-size: 24px;
+  font-weight: 400;
+  line-height: 1.22;
+  letter-spacing: 0.01em;
+  color: var(--mc-ink);
+  text-shadow: 2px 2px 0 var(--mc-outline);
+}
+
+.home-root .home-pillar-title,
+.home-root .gameplay-row-title,
+.home-root .home-mod-cap-title,
+.home-root .home-mods-name {
+  font-family: var(--mc-font);
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  text-shadow: var(--mc-shadow-sm);
+}
+
+.home-root .home-pillar-title {
+  font-size: 16px;
+}
+
+.home-root .home-stat-val {
+  font-family: var(--mc-font);
+  font-weight: 400;
+  font-size: clamp(20px, 2.4vw, 26px);
+  letter-spacing: 0.01em;
+  color: var(--mc-ink);
+  text-shadow: var(--mc-shadow);
+}
+
+/* Shared beveled Minecraft buttons on Home, 404, and Playground */
+.home-root .btn,
+.notfound .btn,
+.pg-stack .btn {
+  height: 38px;
+  padding: 0 18px;
+  border-radius: 0;
+  font-family: var(--mc-font);
+  font-size: 15px;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  color: var(--mc-ink);
+  text-shadow: var(--mc-shadow);
+  background: var(--mc-grain), var(--mc-btn);
+  border: 2px solid var(--mc-outline);
+  box-shadow:
+    inset 2px 2px 0 var(--mc-btn-hi),
+    inset -2px -2px 0 var(--mc-btn-lo);
+}
+
+.home-root .btn:hover,
+.notfound .btn:hover,
+.pg-stack .btn:hover {
+  background: var(--mc-grain), var(--mc-btn-hover);
+  border-color: var(--mc-ink);
+  color: #ffffff;
+  box-shadow:
+    inset 2px 2px 0 var(--mc-btn-hi),
+    inset -2px -2px 0 var(--mc-btn-lo);
+}
+
+.home-root .btn:active,
+.notfound .btn:active,
+.pg-stack .btn:active {
+  box-shadow:
+    inset 2px 2px 0 var(--mc-btn-lo),
+    inset -2px -2px 0 var(--mc-btn-hi);
+  padding-top: 2px;
+}
+
+.home-root .btn-primary,
+.notfound .btn-primary,
+.pg-stack .btn-primary {
+  background: var(--mc-grain), var(--mc-red);
+  color: var(--mc-ink);
+  text-shadow: 2px 2px 0 #3f060f;
+  box-shadow:
+    inset 2px 2px 0 var(--mc-red-hi),
+    inset -2px -2px 0 var(--mc-red-lo);
+}
+
+.home-root .btn-primary:hover,
+.notfound .btn-primary:hover,
+.pg-stack .btn-primary:hover {
+  background: var(--mc-grain), var(--mc-red-hover);
+  border-color: var(--mc-ink);
+  color: #ffffff;
+  box-shadow:
+    inset 2px 2px 0 var(--mc-red-hi),
+    inset -2px -2px 0 var(--mc-red-lo);
+}
+
+/* Media frames: crisp 0px beveled deepslate borders */
+.home-root .stage-frame,
+.home-root .home-media-fig .stage-frame,
+.home-root .hero-trailer-frame {
+  border-radius: 0;
+  border: 2px solid var(--mc-outline);
+  box-shadow:
+    0 0 0 2px #2e2e2e,
+    0 0 0 4px var(--mc-outline);
+  background: var(--mc-well);
+}
+
+.home-root .stage-frame::after {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* Trailer controls & chapter progress bars */
+.home-root .hero-trailer-btn,
+.home-root .hero-trailer-center-play,
+.home-root .lazy-video-toggle {
+  border-radius: 0;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--mc-grain), rgba(40, 40, 40, 0.94);
+  border: 2px solid var(--mc-outline);
+  box-shadow:
+    inset 2px 2px 0 #5a5a5a,
+    inset -2px -2px 0 #161616;
+  font-family: var(--mc-font);
+  font-size: 12px;
+  color: var(--mc-ink);
+  text-shadow: var(--mc-shadow-sm);
+}
+
+.home-root .hero-trailer-btn:hover,
+.home-root .hero-trailer-center-play:hover,
+.home-root .lazy-video-toggle:hover {
+  border-color: var(--mc-ink);
+  background: var(--mc-grain), #444444;
+}
+
+.home-root .hero-chapter-track {
+  height: 4px;
+  border-radius: 0;
+  background: #1a1a1a;
+  box-shadow: 0 0 0 1px var(--mc-outline);
+}
+
+.home-root .hero-chapter-fill {
+  border-radius: 0;
+  background: var(--mc-red-hi);
+}
+
+.home-root .hero-chapter-label {
+  font-family: var(--mc-font);
+  font-size: 12px;
+  font-weight: 400;
+  text-shadow: var(--mc-shadow-sm);
+}
+
+/* SplitCompare on HomePage matches /shaders/ identically */
+.home-root .split-compare {
+  border-radius: 0;
+}
+
+.home-root .split-compare .stage-divider {
+  width: 2px;
+  background: #f2f2ef;
+  box-shadow: -1px 0 0 #060606, 1px 0 0 #060606;
+  transform: translateX(-1px);
+}
+
+.home-root .split-compare .stage-handle {
+  width: 20px;
+  height: 32px;
+  border-radius: 0;
+  background: var(--mc-grain), var(--mc-btn);
+  border: 2px solid var(--mc-outline);
+  box-shadow:
+    inset 2px 2px 0 var(--mc-btn-hi),
+    inset -2px -2px 0 var(--mc-btn-lo);
+  color: var(--mc-ink);
+}
+
+.home-root .split-compare .stage-label {
+  border-radius: 0;
+  background: rgba(16, 12, 20, 0.9);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border: 2px solid var(--mc-outline);
+  box-shadow: inset 0 0 0 1px rgba(242, 242, 239, 0.22);
+  font-family: var(--mc-font);
+  font-size: 11px;
+  text-shadow: var(--mc-shadow-sm);
+}
+
+/* Panels, code blocks, tabs, tags, pillars, and stats on Home & Playground */
+.home-root .bench,
+.pg-stack .bench {
+  border-radius: 0;
+  background: var(--mc-grain), var(--mc-panel);
+  border: 2px solid var(--mc-outline);
+  box-shadow:
+    inset 2px 2px 0 var(--mc-panel-hi),
+    inset -2px -2px 0 var(--mc-panel-lo);
+}
+
+.home-root .bench-bar,
+.pg-stack .bench-bar {
+  background: #1a1a1a;
+  box-shadow: inset 0 -2px 0 var(--mc-outline);
+}
+
+.home-root .tray,
+.pg-stack .tray,
+.home-root .code-wrap,
+.pg-stack .code-wrap {
+  border-radius: 0;
+  background: var(--mc-well);
+  border: 2px solid var(--mc-outline);
+  box-shadow:
+    inset 2px 2px 0 var(--mc-well-lo),
+    inset -2px -2px 0 var(--mc-well-hi);
+}
+
+.home-root .home-pillars {
+  gap: 12px;
+}
+
+@media (min-width: 600px) {
+  .home-root .home-pillars {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .home-root .home-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.home-root .home-pillar {
+  padding: 16px;
+  background: var(--mc-grain), var(--mc-panel);
+  border: 2px solid var(--mc-outline);
+  box-shadow:
+    inset 2px 2px 0 var(--mc-panel-hi),
+    inset -2px -2px 0 var(--mc-panel-lo);
+}
+
+.home-root .home-stats {
+  gap: 12px;
+  border: 0;
+  padding: 0;
+  margin-top: 16px;
+}
+
+.home-root .home-stat {
+  padding: 14px 16px;
+  background: var(--mc-well);
+  border: 2px solid var(--mc-outline);
+  box-shadow:
+    inset 2px 2px 0 var(--mc-well-lo),
+    inset -2px -2px 0 var(--mc-well-hi);
+}
+
+.home-root .tab,
+.pg-stack .tab {
+  border-radius: 0;
+  font-family: var(--mc-font);
+  font-size: 13px;
+  font-weight: 400;
+  height: 32px;
+  padding: 0 12px;
+  color: var(--mc-ink-2);
+  text-shadow: var(--mc-shadow-sm);
+  background: #1a1a1a;
+  border: 2px solid var(--mc-outline);
+  box-shadow: inset 2px 2px 0 #2e2e2e, inset -2px -2px 0 #0e0e0e;
+}
+
+.home-root .tab:hover,
+.pg-stack .tab:hover {
+  color: var(--mc-ink);
+  background: #2a2a2a;
+  border-color: #777777;
+}
+
+.home-root .tab[data-active="true"],
+.pg-stack .tab[data-active="true"] {
+  color: var(--mc-ink);
+  background: var(--mc-grain), var(--mc-btn);
+  border-color: var(--mc-ink);
+  box-shadow: inset 2px 2px 0 var(--mc-btn-hi), inset -2px -2px 0 var(--mc-btn-lo);
+}
+
+.home-root .whisper,
+.home-root .tag,
+.home-root .kbd,
+.pg-stack .tag,
+.pg-stack .kbd {
+  border-radius: 0;
+}
+
+.home-root .cf-band {
+  border-top: 2px solid #262626;
+  border-bottom: 2px solid #262626;
+}
+
+.home-root .cf-label,
+.home-root .cf-chip,
+.home-root .cf-all {
+  font-family: var(--mc-font);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.home-root .text-link {
+  font-family: var(--mc-font);
+  font-size: 13px;
+  font-weight: 400;
+  text-shadow: var(--mc-shadow-sm);
+}
+
+/* 404 & Playground headings */
+.notfound {
+  font-synthesis: none;
+}
+
+.notfound .notfound-code {
+  font-family: var(--mc-font);
+  font-size: 20px;
+  color: var(--mc-red-hi);
+  text-shadow: var(--mc-shadow);
+}
+
+.notfound h1,
+.pg-head .docs-h1 {
+  font-family: var(--mc-font);
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  text-shadow: 3px 3px 0 var(--mc-outline);
+}

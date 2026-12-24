@@ -10,8 +10,8 @@ import {
   type CatalogShader,
   type LookParams,
 } from "../data/catalogData";
-import { IconCheck, IconChevron, IconCopy } from "../components/Icons";
 import { InstallModal, type InstallTarget } from "../components/InstallModal";
+import { PxCheck, PxCopy } from "../components/PixelIcons";
 import { SplitCompare } from "../components/SplitCompare";
 import { Link, useRoute } from "../lib/router";
 import { NotFoundPage } from "./NotFoundPage";
@@ -72,9 +72,7 @@ function SharedShaderView({ fullPath }: { fullPath: string }) {
     const qIdx = fullPath.indexOf("?");
     const q = new URLSearchParams(qIdx >= 0 ? fullPath.slice(qIdx + 1) : "");
     const name = (q.get("name") ?? "").trim().slice(0, 60) || "Shared Look";
-    const summary =
-      (q.get("desc") ?? "").trim().slice(0, 140) ||
-      "A custom Bloodstream Look shared by link. No PR needed.";
+    const summary = (q.get("desc") ?? "").trim().slice(0, 140) || "Custom Bloodstream Look shared by link.";
     const params = clampLookParams({
       warmth: q.get("warmth"),
       exposure: q.get("exposure"),
@@ -99,7 +97,7 @@ function SharedShaderView({ fullPath }: { fullPath: string }) {
       afterSrc: null,
       params,
       overview: [
-        "Someone shared this Bloodstream Look directly with you. It is pure visual settings with no code, and shows up in the B drawer across every pack once installed.",
+        "Pure visual settings with no code. Appears in the B drawer across every pack once installed.",
       ],
     };
   }, [fullPath]);
@@ -111,69 +109,69 @@ function ShadersCatalog() {
   const [modalTarget, setModalTarget] = useState<InstallTarget | null>(null);
 
   return (
-    <div className="wrap cat-page">
-      <div className="cat-head">
-        <div>
-          <h1 className="cat-title">Shaders</h1>
-          <p className="cat-sub">
-            Native Bloodstream Looks. Install once, swap live with B in every pack.
-          </p>
-        </div>
-        <div className="cat-head-actions">
-          <Link href="/submit/?type=shader" className="btn btn-sm">
+    <div className="cat-shell">
+      <div className="wrap cat-page">
+        <div className="cat-head">
+          <div>
+            <h1 className="cat-title">Shaders</h1>
+            <p className="cat-sub">Native Bloodstream Looks. Swap live with B in every pack.</p>
+          </div>
+          <Link href="/submit/?type=shader" className="mc-btn mc-btn-sm">
             New look
           </Link>
         </div>
-      </div>
 
-      <div className="shader-grid">
-        {CATALOG_SHADERS.map((s) => (
-          <article key={s.id} className="shader-card">
-            <div className="shader-card-stage">
-              <SplitCompare
-                left={{ src: s.beforeSrc, alt: "Vanilla Minecraft sunset" }}
-                right={
-                  s.afterSrc
-                    ? { src: s.afterSrc, alt: `${s.name} Bloodstream Look` }
-                    : <LookApproxPane src={s.beforeSrc} params={s.params} alt={`${s.name} preview`} />
-                }
-                leftLabel="Vanilla"
-                rightLabel={s.name}
-                defaultSplit={38}
-                ariaLabel={`Compare Vanilla with ${s.name}`}
-              />
-            </div>
-            <div className="shader-card-body">
-              <Link href={`/shaders/${s.id}/`} className="shader-card-copy">
-                <h2 className="mod-card-name">{s.name}</h2>
+        <div className="shader-grid">
+          {CATALOG_SHADERS.map((s) => (
+            <article key={s.id} className="shader-card">
+              <div className="shader-card-stage">
+                <SplitCompare
+                  left={{ src: s.beforeSrc, alt: "Vanilla Minecraft sunset" }}
+                  right={
+                    s.afterSrc
+                      ? { src: s.afterSrc, alt: `${s.name} Bloodstream Look` }
+                      : <LookApproxPane src={s.beforeSrc} params={s.params} alt={`${s.name} preview`} />
+                  }
+                  leftLabel="Vanilla"
+                  rightLabel={s.name}
+                  defaultSplit={38}
+                  ariaLabel={`Compare Vanilla with ${s.name}`}
+                />
+              </div>
+              <div className="shader-card-foot">
+                <div className="shader-card-top">
+                  <Link href={`/shaders/${s.id}/`} className="shader-card-copy">
+                    <h2 className="mod-card-name">{s.name}</h2>
+                  </Link>
+                  <button
+                    type="button"
+                    className="mc-btn mc-btn-sm mc-btn-primary"
+                    onClick={() =>
+                      setModalTarget({
+                        kind: "shader",
+                        id: s.id,
+                        name: s.name,
+                        modIds: [],
+                        cliCommand: `marrow add shader:${s.id}`,
+                        deepLink: `marrow://install/shader/${s.id}`,
+                      })
+                    }
+                  >
+                    Install
+                  </button>
+                </div>
                 <p className="mod-card-desc">{s.summary}</p>
-              </Link>
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                onClick={() =>
-                  setModalTarget({
-                    kind: "shader",
-                    id: s.id,
-                    name: s.name,
-                    modIds: [],
-                    cliCommand: `marrow add shader:${s.id}`,
-                    deepLink: `marrow://install/shader/${s.id}`,
-                  })
-                }
-              >
-                Install
-              </button>
-            </div>
-          </article>
-        ))}
+              </div>
+            </article>
+          ))}
+        </div>
+
+        <p className="cat-footnote">
+          Native Bloodstream only. Full custom shader packs open with the Vulkan and Metal format.
+        </p>
+
+        {modalTarget && <InstallModal target={modalTarget} onClose={() => setModalTarget(null)} />}
       </div>
-
-      <p className="cat-footnote">
-        Native Bloodstream only, no legacy Iris or OptiFine zips. Full custom shader packs open once the Vulkan and Metal format lands.
-      </p>
-
-      {modalTarget && <InstallModal target={modalTarget} onClose={() => setModalTarget(null)} />}
     </div>
   );
 }
@@ -210,162 +208,157 @@ function ShaderDetail({ shader, isShared = false }: { shader: CatalogShader; isS
   ];
 
   return (
-    <div className="wrap cat-page">
-      <nav className="cat-crumb" aria-label="Breadcrumb">
-        <Link href="/shaders/">Shaders</Link>
-        <IconChevron size={12} />
-        <span>{shader.name}</span>
-      </nav>
+    <div className="cat-shell">
+      <div className="wrap cat-page">
+        <Link href="/shaders/" className="cat-crumb">
+          &lt; Shaders
+        </Link>
 
-      <div className="detail-head">
-        <div className="detail-head-copy">
-          <div className="detail-title-row">
-            <h1 className="detail-title">{shader.name}</h1>
-            <span className="tag">{isShared ? "Shared look" : "Look"}</span>
+        <div className="detail-head">
+          <div className="detail-head-copy">
+            <div className="detail-title-row">
+              <h1 className="detail-title">{shader.name}</h1>
+              <span className="mc-tag">{isShared ? "Shared look" : "Look"}</span>
+            </div>
+            <p className="detail-sub">{shader.summary}</p>
           </div>
-          <p className="detail-sub">{shader.summary}</p>
-          <div className="detail-byline tnum">
-            <span>{isShared ? "Private share" : `By ${shader.author}`}</span>
-            <span aria-hidden="true">&middot;</span>
-            <span>{isShared ? "Custom" : `v${shader.version}`}</span>
-            <span aria-hidden="true">&middot;</span>
-            <span>Works in every pack</span>
+
+          <div className="detail-actions">
+            <button
+              type="button"
+              className="mc-btn mc-btn-primary"
+              onClick={() =>
+                setModalTarget({
+                  kind: "shader",
+                  id: shader.id,
+                  name: shader.name,
+                  modIds: [],
+                  cliCommand,
+                  deepLink,
+                })
+              }
+            >
+              Install
+            </button>
+            <button
+              type="button"
+              className="mc-btn mc-btn-icon"
+              onClick={copyShare}
+              aria-label="Copy share link"
+              title={copied ? "Copied" : "Copy share link"}
+            >
+              {copied ? <PxCheck size={12} /> : <PxCopy size={14} />}
+            </button>
           </div>
         </div>
 
-        <div className="detail-actions">
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() =>
-              setModalTarget({
-                kind: "shader",
-                id: shader.id,
-                name: shader.name,
-                modIds: [],
-                cliCommand,
-                deepLink,
-              })
-            }
-          >
-            Install
-          </button>
-          <button
-            type="button"
-            className="btn btn-icon"
-            onClick={copyShare}
-            aria-label="Copy share link"
-            title={copied ? "Link copied" : "Copy share link"}
-          >
-            {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
-          </button>
-        </div>
-      </div>
-
-      <div className="detail-stage">
-        <SplitCompare
-          left={{ src: shader.beforeSrc, alt: "Vanilla Minecraft sunset", eager: true }}
-          right={
-            shader.afterSrc
-              ? { src: shader.afterSrc, alt: `${shader.name} Bloodstream Look`, eager: true }
-              : <LookApproxPane src={shader.beforeSrc} params={shader.params} alt={`${shader.name} approximate preview`} />
-          }
-          leftLabel="Vanilla"
-          rightLabel={shader.name}
-          defaultSplit={42}
-          ariaLabel={`Compare Vanilla with ${shader.name}`}
-        />
-      </div>
-      {!shader.afterSrc && (
-        <div className="detail-stage-caption">
-          Approximate browser preview. Exact lighting and bloom render inside Bloodstream.
-        </div>
-      )}
-
-      <div className="detail-body">
-        <div style={{ minWidth: 0 }}>
-          <div className="detail-prose">
-            {shader.overview.map((p, i) => (
-              <p key={i}>{p}</p>
-            ))}
+        <div className="mc-panel detail-media-panel">
+          <div className="detail-stage">
+            <SplitCompare
+              left={{ src: shader.beforeSrc, alt: "Vanilla Minecraft sunset", eager: true }}
+              right={
+                shader.afterSrc
+                  ? { src: shader.afterSrc, alt: `${shader.name} Bloodstream Look`, eager: true }
+                  : <LookApproxPane src={shader.beforeSrc} params={shader.params} alt={`${shader.name} preview`} />
+              }
+              leftLabel="Vanilla"
+              rightLabel={shader.name}
+              defaultSplit={42}
+              ariaLabel={`Compare Vanilla with ${shader.name}`}
+            />
           </div>
-
-          <h2 className="detail-section-label">Settings</h2>
-          <div className="param-grid">
-            {rows.map(([k, v]) => (
-              <div key={k} className="param-cell">
-                <span className="param-k">{k}</span>
-                <span className="param-v tnum">{v}</span>
-              </div>
-            ))}
-          </div>
-
-          {usedByPacks.length > 0 && (
-            <>
-              <h2 className="detail-section-label">Recommended by</h2>
-              <div className="row-panel">
-                {usedByPacks.map((pack) => (
-                  <Link key={pack.id} href={`/packs/${pack.id}/`} className="mod-row">
-                    <div className="mod-row-thumb">
-                      <img src={pack.banner.src} alt="" loading="lazy" />
-                    </div>
-                    <div className="mod-row-copy">
-                      <div className="mod-row-name">{pack.name}</div>
-                      <div className="mod-row-sub">{pack.summary}</div>
-                    </div>
-                    <span className="mod-row-end">Optional</span>
-                  </Link>
-                ))}
-              </div>
-            </>
+          {!shader.afterSrc && (
+            <div className="detail-media-bar">
+              <span className="detail-caption">Approximate browser preview.</span>
+            </div>
           )}
         </div>
 
-        <aside className="detail-rail">
-          <div className="rail-group">
-            <h2 className="rail-title">Permissions</h2>
-            <div className="rail-safe">
-              <span className="cat-dot" />
-              <span>Visuals only</span>
+        <div className="detail-body">
+          <div className="mc-panel detail-main-panel">
+            <div className="detail-prose">
+              {shader.overview.map((p, i) => (
+                <p key={i}>{p}</p>
+              ))}
             </div>
-            <p style={{ margin: 0, fontSize: 13, color: "var(--fg-2)" }}>
-              Pure settings with no executable code. Cannot touch your PC, files, or world.
-            </p>
+
+            <h2 className="mc-sec-label">Settings</h2>
+            <div className="param-grid">
+              {rows.map(([k, v]) => (
+                <div key={k} className="mc-well param-slot">
+                  <span className="param-k">{k}</span>
+                  <span className="param-v">{v}</span>
+                </div>
+              ))}
+            </div>
+
+            {usedByPacks.length > 0 && (
+              <>
+                <h2 className="mc-sec-label">Recommended by</h2>
+                <div className="mc-well">
+                  {usedByPacks.map((pack) => (
+                    <Link key={pack.id} href={`/packs/${pack.id}/`} className="mc-row">
+                      <div className="mc-row-thumb">
+                        <img src={pack.banner.src} alt="" loading="lazy" />
+                      </div>
+                      <div className="mc-row-copy">
+                        <div className="mc-row-name">{pack.name}</div>
+                        <div className="mc-row-sub">{pack.summary}</div>
+                      </div>
+                      <span className="mc-row-end">Optional</span>
+                    </Link>
+                  ))}
+                </div>
+              </>
+            )}
           </div>
 
-          <div className="rail-group">
-            <h2 className="rail-title">Details</h2>
-            <dl className="rail-dl">
-              <dt>Requires</dt>
-              <dd>
-                <Link href="/mods/bloodstream/">Bloodstream</Link>
-              </dd>
-              <dt>Minecraft</dt>
-              <dd className="tnum">{shader.mc}</dd>
-              <dt>License</dt>
-              <dd>{shader.license}</dd>
-              <dt>Storage</dt>
-              <dd>Under 1 KB, inline</dd>
-            </dl>
-          </div>
+          <aside className="mc-panel detail-rail">
+            <div className="rail-block">
+              <h2 className="rail-title">Permissions</h2>
+              <div className="rail-safe">
+                <span className="mc-dot" />
+                <span>Visuals only</span>
+              </div>
+              <p style={{ margin: 0, fontSize: 13, color: "var(--mc-ink-2)" }}>
+                No code. Cannot touch your PC, files, or world.
+              </p>
+            </div>
 
-          <div className="rail-group">
-            <Link
-              href={
-                isShared
-                  ? `/submit/?type=shader&${query}`
-                  : `/submit/?type=shader&from=${encodeURIComponent(shader.id)}`
-              }
-              className="btn btn-sm"
-              style={{ width: "100%" }}
-            >
-              Remix this look
-            </Link>
-          </div>
-        </aside>
+            <div className="rail-block">
+              <h2 className="rail-title">Details</h2>
+              <dl className="rail-dl">
+                <dt>Requires</dt>
+                <dd>
+                  <Link href="/mods/bloodstream/">Bloodstream</Link>
+                </dd>
+                <dt>Version</dt>
+                <dd className="tnum">{shader.version}</dd>
+                <dt>Minecraft</dt>
+                <dd className="tnum">{shader.mc}</dd>
+                <dt>License</dt>
+                <dd>{shader.license}</dd>
+              </dl>
+            </div>
+
+            <div className="rail-block">
+              <Link
+                href={
+                  isShared
+                    ? `/submit/?type=shader&${query}`
+                    : `/submit/?type=shader&from=${encodeURIComponent(shader.id)}`
+                }
+                className="mc-btn mc-btn-sm"
+                style={{ width: "100%" }}
+              >
+                Remix look
+              </Link>
+            </div>
+          </aside>
+        </div>
+
+        {modalTarget && <InstallModal target={modalTarget} onClose={() => setModalTarget(null)} />}
       </div>
-
-      {modalTarget && <InstallModal target={modalTarget} onClose={() => setModalTarget(null)} />}
     </div>
   );
 }

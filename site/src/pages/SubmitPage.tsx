@@ -16,25 +16,22 @@ import {
   type LookTonemap,
   type ModCategory,
 } from "../data/catalogData";
-import { IconArrowRight, IconCheck, IconCopy } from "../components/Icons";
+import { PxBook, PxCheck, PxCopy } from "../components/PixelIcons";
 import { SplitCompare } from "../components/SplitCompare";
 import { formatBytes, inspectModArchive, type InspectedArchive } from "../lib/blake3";
 import { Link, useRoute } from "../lib/router";
-import { ModCard } from "./ModsPage";
 import { LookApproxPane, lookParamsToQuery } from "./ShadersPage";
 
 type SubmitMode = "mod" | "pack" | "shader";
 
-const CATEGORY_LABELS: Record<ModCategory, string> = {
-  tech: "Tech",
-  visuals: "Visuals",
-  utility: "Utility",
-  library: "Library",
-};
-
 function modeFromParam(raw: string | null): SubmitMode {
   if (raw === "pack" || raw === "shader") return raw;
   return "mod";
+}
+
+function inferOwnerFromRepo(url: string): string {
+  const m = url.trim().match(/^https?:\/\/(?:github\.com|codeberg\.org|gitlab\.com)\/([A-Za-z0-9-]+)\//i);
+  return m ? m[1] : "";
 }
 
 export function SubmitPage() {
@@ -51,55 +48,63 @@ export function SubmitPage() {
     if (t === "mod" || t === "pack" || t === "shader") setMode(t);
   }, [params]);
 
-  const title = mode === "mod" ? "Submit a mod" : mode === "pack" ? "Make a pack" : "Make a look";
+  const title = mode === "mod" ? "Submit mod" : mode === "pack" ? "New pack" : "New look";
   const sub =
     mode === "mod"
-      ? "No account or upload needed. Keep your files on GitHub and open a one-file PR."
+      ? "Keep your files on GitHub. Opens a single-file PR, no account needed."
       : mode === "pack"
-        ? "Pick your mods, share a link with friends, or publish it to Marrow."
-        : "Tune a native Bloodstream Look. Share a link instantly or publish with zero file hosting.";
+        ? "Pick mods to share by link, or publish to Marrow."
+        : "Tune a Bloodstream Look. Share by link or publish with zero hosting.";
 
   return (
-    <div className="wrap cat-page">
-      <div className="cat-head">
-        <div>
-          <h1 className="cat-title">{title}</h1>
-          <p className="cat-sub">{sub}</p>
-        </div>
-        <div className="tabs" role="tablist" aria-label="Submission type">
-          {(["mod", "pack", "shader"] as const).map((m) => (
-            <button
-              key={m}
-              type="button"
-              role="tab"
-              aria-selected={mode === m}
-              className="tab"
-              data-active={mode === m || undefined}
-              onClick={() => setMode(m)}
-            >
-              {m === "mod" ? "Mod" : m === "pack" ? "Pack" : "Shader"}
-            </button>
-          ))}
+    <div className="cat-shell">
+      <div className="wrap cat-page">
+        <div className="wb-narrow" style={{ marginInline: "auto" }}>
+          <div className="cat-head">
+            <div>
+              <h1 className="cat-title">{title}</h1>
+              <p className="cat-sub">{sub}</p>
+            </div>
+          </div>
+
+          <div className="mc-tabs" role="tablist" aria-label="Type">
+            {(["mod", "pack", "shader"] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                role="tab"
+                aria-selected={mode === m}
+                className="mc-tab"
+                data-active={mode === m || undefined}
+                onClick={() => setMode(m)}
+              >
+                {m === "mod" ? "Mod" : m === "pack" ? "Pack" : "Shader"}
+              </button>
+            ))}
+          </div>
+
+          <div className="mc-panel wb-panel">
+            {mode === "mod" && <SubmitModForm />}
+            {mode === "pack" && <BuildPackForm params={params} />}
+            {mode === "shader" && <BuildShaderForm params={params} />}
+          </div>
         </div>
       </div>
-
-      {mode === "mod" && <SubmitModForm />}
-      {mode === "pack" && <BuildPackForm params={params} />}
-      {mode === "shader" && <BuildShaderForm params={params} />}
     </div>
   );
 }
 
 function SubmitModForm() {
   const [name, setName] = useState("");
-  const [owner, setOwner] = useState("");
   const [summary, setSummary] = useState("");
   const [repoUrl, setRepoUrl] = useState("");
   const [downloadUrl, setDownloadUrl] = useState("");
+  const [ownerOverride, setOwnerOverride] = useState("");
   const [version, setVersion] = useState("0.0.1");
   const [category, setCategory] = useState<ModCategory>("tech");
   const [license, setLicense] = useState("MIT");
   const [imageUrl, setImageUrl] = useState("");
+  const [moreOpen, setMoreOpen] = useState(false);
   const [codeFile, setCodeFile] = useState<{ name: string; info: InspectedArchive } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [showJson, setShowJson] = useState(false);
@@ -109,8 +114,7 @@ function SubmitModForm() {
   const handleFile = async (file: File | undefined) => {
     if (!file) return;
     const buf = new Uint8Array(await file.arrayBuffer());
-    const info = inspectModArchive(buf, true);
-    setCodeFile({ name: file.name, info });
+    setCodeFile({ name: file.name, info: inspectModArchive(buf, true) });
   };
 
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
@@ -120,10 +124,10 @@ function SubmitModForm() {
   };
 
   const id = slugifyId(name || "my-mod");
+  const owner = ownerOverride.trim() || inferOwnerFromRepo(repoUrl) || "your-github-username";
   const filename = `mods/${id}.json`;
   const hasUrl = downloadUrl.trim().length > 0;
-  const hasVerifiedFile = Boolean(codeFile?.info.ok);
-  const needsFileCheck = hasUrl && !hasVerifiedFile;
+  const needsFileCheck = hasUrl && !codeFile?.info.ok;
 
   const json = useMemo(
     () =>
@@ -134,12 +138,12 @@ function SubmitModForm() {
           name: name.trim() || "My Mod",
           summary: summary.trim() || "Short description of what this mod does.",
           category,
-          owners: [owner.trim() || "your-github-username"],
-          author: owner.trim() || "your-github-username",
+          owners: [owner],
+          author: owner,
           official: false,
           license: license.trim() || "MIT",
           side: "both",
-          repo: repoUrl.trim() || `https://github.com/${owner.trim() || "you"}/${id}`,
+          repo: repoUrl.trim() || `https://github.com/${owner}/${id}`,
           cover: imageUrl.trim() || null,
           permissions: [],
           needs_pc_access: false,
@@ -172,9 +176,6 @@ function SubmitModForm() {
   );
 
   const prUrl = buildGitHubNewFileUrl(filename, json, `Add mod: ${name.trim() || id}`);
-  const safeCover = /^https:\/\//i.test(imageUrl.trim())
-    ? { src: imageUrl.trim(), alt: name.trim() || "Mod preview" }
-    : null;
 
   const copyJson = async () => {
     try {
@@ -187,36 +188,40 @@ function SubmitModForm() {
   };
 
   return (
-    <div className="submit-grid">
-      <div>
-        <div className="field-row">
-          <div className="field">
+    <>
+      <div className="wb-fields">
+        <div className="wb-row-2">
+          <div className="wb-field">
             <label htmlFor="mod-name">Name</label>
             <input
               id="mod-name"
-              className="cat-input"
+              className="mc-input"
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Vein"
             />
           </div>
-          <div className="field">
-            <label htmlFor="mod-owner">GitHub username</label>
-            <input
-              id="mod-owner"
-              className="cat-input"
-              value={owner}
-              onChange={(e) => setOwner(e.target.value)}
-              placeholder="yourname"
-            />
+          <div className="wb-field">
+            <label htmlFor="mod-cat">Category</label>
+            <select
+              id="mod-cat"
+              className="mc-select"
+              value={category}
+              onChange={(e) => setCategory(e.target.value as ModCategory)}
+            >
+              <option value="tech">Tech</option>
+              <option value="visuals">Visuals</option>
+              <option value="utility">Utility</option>
+              <option value="library">Library</option>
+            </select>
           </div>
         </div>
 
-        <div className="field">
-          <label htmlFor="mod-summary">One-line description</label>
+        <div className="wb-field">
+          <label htmlFor="mod-summary">Summary</label>
           <input
             id="mod-summary"
-            className="cat-input"
+            className="mc-input"
             value={summary}
             onChange={(e) => setSummary(e.target.value)}
             placeholder="Mine whole ore veins while holding sneak."
@@ -224,37 +229,22 @@ function SubmitModForm() {
           />
         </div>
 
-        <div className="field">
-          <label htmlFor="mod-repo">Source repo</label>
+        <div className="wb-field">
+          <label htmlFor="mod-repo">Repo URL</label>
           <input
             id="mod-repo"
             type="url"
-            className="cat-input"
+            className="mc-input"
             value={repoUrl}
             onChange={(e) => setRepoUrl(e.target.value)}
             placeholder="https://github.com/you/vein"
           />
         </div>
 
-        <div className="field">
-          <label htmlFor="mod-dl">Release download link (optional for listing)</label>
-          <input
-            id="mod-dl"
-            type="url"
-            className="cat-input"
-            value={downloadUrl}
-            onChange={(e) => setDownloadUrl(e.target.value)}
-            placeholder="https://github.com/you/vein/releases/download/v0.0.1/vein-0.0.1.marrow"
-          />
-          <span className="field-hint">
-            GitHub Releases, Codeberg, or GitLab over HTTPS.
-          </span>
-        </div>
-
-        <div className="field">
-          <label>Verify your .marrow file</label>
+        <div className="wb-field">
+          <label htmlFor="mod-dl">Release file (optional)</label>
           <div
-            className="drop-zone"
+            className="mc-drop"
             data-dragging={dragging || undefined}
             data-state={codeFile ? (codeFile.info.ok ? "ok" : "err") : undefined}
             role="button"
@@ -282,124 +272,104 @@ function SubmitModForm() {
             />
             {!codeFile && (
               <>
-                <span className="drop-title">Drop your .marrow file here, or click to choose</span>
-                <span className="field-hint">
-                  Computes BLAKE3 and size in your browser and checks for blocked binaries. Nothing is uploaded.
-                </span>
+                <span className="mc-drop-title">Drop .marrow file to verify</span>
+                <span className="wb-hint">Hashed locally, never uploaded</span>
               </>
             )}
             {codeFile && codeFile.info.ok && (
               <>
-                <span className="drop-title" style={{ color: "var(--ok)" }}>
-                  <IconCheck size={13} /> {codeFile.name} &middot; {formatBytes(codeFile.info.size)} &middot; {codeFile.info.entries} files
+                <span className="mc-drop-title" style={{ color: "var(--mc-ok)" }}>
+                  <PxCheck size={12} /> {codeFile.name}
                 </span>
-                <span className="field-hint mono">
-                  blake3: {codeFile.info.blake3.slice(0, 16)}...{codeFile.info.blake3.slice(-8)}
+                <span className="wb-hint mono">
+                  {formatBytes(codeFile.info.size)} / {codeFile.info.blake3.slice(0, 10)}...
                 </span>
               </>
             )}
             {codeFile && !codeFile.info.ok && (
-              <>
-                <span className="drop-title" style={{ color: "var(--danger)" }}>
-                  {codeFile.info.error}
-                </span>
-                <span className="field-hint">Click to choose a different file.</span>
-              </>
+              <span className="mc-drop-title" style={{ color: "var(--mc-danger)" }}>
+                {codeFile.info.error}
+              </span>
             )}
           </div>
-        </div>
-
-        <div className="field-row">
-          <div className="field">
-            <label htmlFor="mod-cat">Category</label>
-            <select
-              id="mod-cat"
-              className="cat-select"
-              value={category}
-              onChange={(e) => setCategory(e.target.value as ModCategory)}
-            >
-              <option value="tech">Tech</option>
-              <option value="visuals">Visuals</option>
-              <option value="utility">Utility</option>
-              <option value="library">Library</option>
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="mod-ver">Version</label>
+          {(codeFile?.info.ok || hasUrl) && (
             <input
-              id="mod-ver"
-              className="cat-input"
-              value={version}
-              onChange={(e) => setVersion(e.target.value)}
-              placeholder="0.0.1"
-            />
-          </div>
-        </div>
-
-        <div className="field-row">
-          <div className="field">
-            <label htmlFor="mod-lic">License</label>
-            <input
-              id="mod-lic"
-              className="cat-input"
-              value={license}
-              onChange={(e) => setLicense(e.target.value)}
-              placeholder="MIT"
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="mod-img">Screenshot URL (optional)</label>
-            <input
-              id="mod-img"
+              id="mod-dl"
               type="url"
-              className="cat-input"
-              value={imageUrl}
-              onChange={(e) => setImageUrl(e.target.value)}
-              placeholder="https://..."
+              className="mc-input"
+              value={downloadUrl}
+              onChange={(e) => setDownloadUrl(e.target.value)}
+              placeholder="https://github.com/you/vein/releases/download/v0.0.1/vein-0.0.1.marrow"
+              aria-label="Release download URL"
             />
-          </div>
+          )}
         </div>
+
+        <div>
+          <button type="button" className="mc-link-btn" onClick={() => setMoreOpen((o) => !o)}>
+            {moreOpen ? "- Less options" : "+ More options (version, license, screenshot)"}
+          </button>
+        </div>
+
+        {moreOpen && (
+          <div className="wb-fields">
+            <div className="wb-row-3">
+              <div className="wb-field">
+                <label htmlFor="mod-ver">Version</label>
+                <input id="mod-ver" className="mc-input" value={version} onChange={(e) => setVersion(e.target.value)} />
+              </div>
+              <div className="wb-field">
+                <label htmlFor="mod-lic">License</label>
+                <input id="mod-lic" className="mc-input" value={license} onChange={(e) => setLicense(e.target.value)} />
+              </div>
+              <div className="wb-field">
+                <label htmlFor="mod-owner">Owner</label>
+                <input
+                  id="mod-owner"
+                  className="mc-input"
+                  value={ownerOverride}
+                  onChange={(e) => setOwnerOverride(e.target.value)}
+                  placeholder={inferOwnerFromRepo(repoUrl) || "github-user"}
+                />
+              </div>
+            </div>
+            <div className="wb-field">
+              <label htmlFor="mod-img">Screenshot URL</label>
+              <input
+                id="mod-img"
+                type="url"
+                className="mc-input"
+                value={imageUrl}
+                onChange={(e) => setImageUrl(e.target.value)}
+                placeholder="https://..."
+              />
+            </div>
+          </div>
+        )}
       </div>
 
-      <div className="submit-preview-col">
-        <div className="rail-title" style={{ margin: 0 }}>
-          Preview
-        </div>
-        <ModCard
-          mod={{
-            id,
-            name: name.trim(),
-            summary: summary.trim(),
-            categoryLabel: CATEGORY_LABELS[category],
-            cover: safeCover,
-          }}
-        />
-
-        <div className="submit-actions">
+      <div className="wb-actions">
+        <div className="wb-actions-left">
           {needsFileCheck ? (
-            <button type="button" className="btn btn-primary" disabled style={{ opacity: 0.5, cursor: "not-allowed" }}>
-              Drop your .marrow file to verify
+            <button type="button" className="mc-btn mc-btn-primary" disabled>
+              Drop .marrow to verify
             </button>
           ) : (
-            <a href={prUrl} target="_blank" rel="noopener noreferrer" className="btn btn-primary">
+            <a href={prUrl} target="_blank" rel="noopener noreferrer" className="mc-btn mc-btn-primary">
               Open PR on GitHub
-              <IconArrowRight size={14} />
             </a>
           )}
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <button type="button" className="whisper" onClick={() => setShowJson((s) => !s)}>
-              {showJson ? "Hide file" : `View ${filename}`}
-            </button>
-            <button type="button" className="whisper" onClick={copyJson}>
-              {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
-              <span style={{ marginLeft: 5 }}>{copied ? "Copied" : "Copy"}</span>
-            </button>
-          </div>
+          <button type="button" className="mc-btn mc-btn-icon" onClick={copyJson} aria-label="Copy JSON" title={copied ? "Copied" : "Copy JSON"}>
+            {copied ? <PxCheck size={12} /> : <PxCopy size={13} />}
+          </button>
         </div>
-
-        {showJson && <pre className="submit-json">{json}</pre>}
+        <button type="button" className="mc-link-btn" onClick={() => setShowJson((s) => !s)}>
+          {showJson ? "Hide JSON" : filename}
+        </button>
       </div>
-    </div>
+
+      {showJson && <pre className="mc-well wb-json">{json}</pre>}
+    </>
   );
 }
 
@@ -411,7 +381,6 @@ function BuildPackForm({ params }: { params: URLSearchParams }) {
     .filter((id) => id in MOD_BY_ID);
 
   const [name, setName] = useState(fromPack ? `${fromPack.name} Remix` : "");
-  const [owner, setOwner] = useState("");
   const [summary, setSummary] = useState(fromPack ? fromPack.summary : "");
   const [bannerIdx, setBannerIdx] = useState(0);
   const [recShader, setRecShader] = useState(fromPack?.recommendedShader ?? "");
@@ -446,8 +415,8 @@ function BuildPackForm({ params }: { params: URLSearchParams }) {
           id,
           name: name.trim() || "My Pack",
           summary: summary.trim() || "Custom Marrow modpack.",
-          owners: [owner.trim() || "your-github-username"],
-          author: owner.trim() || "your-github-username",
+          owners: ["your-github-username"],
+          author: "your-github-username",
           official: false,
           mc: CATALOG_MC_VERSION,
           banner: `https://marrowmc.com${banner.src}`,
@@ -466,7 +435,7 @@ function BuildPackForm({ params }: { params: URLSearchParams }) {
         null,
         2
       ),
-    [id, owner, name, summary, banner.src, recShader, selected]
+    [id, name, summary, banner.src, recShader, selected]
   );
 
   const prUrl = buildGitHubNewFileUrl(filename, json, `Add pack: ${name.trim() || id}`);
@@ -483,36 +452,42 @@ function BuildPackForm({ params }: { params: URLSearchParams }) {
   };
 
   return (
-    <div className="submit-grid">
-      <div>
-        <div className="field-row">
-          <div className="field">
-            <label htmlFor="pack-name">Pack name</label>
+    <>
+      <div className="wb-fields">
+        <div className="wb-row-2">
+          <div className="wb-field">
+            <label htmlFor="pack-name">Name</label>
             <input
               id="pack-name"
-              className="cat-input"
+              className="mc-input"
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Friday Night SMP"
             />
           </div>
-          <div className="field">
-            <label htmlFor="pack-owner">GitHub username (for PR)</label>
-            <input
-              id="pack-owner"
-              className="cat-input"
-              value={owner}
-              onChange={(e) => setOwner(e.target.value)}
-              placeholder="yourname"
-            />
+          <div className="wb-field">
+            <label htmlFor="pack-shader">Shader (optional)</label>
+            <select
+              id="pack-shader"
+              className="mc-select"
+              value={recShader}
+              onChange={(e) => setRecShader(e.target.value)}
+            >
+              <option value="">None</option>
+              {CATALOG_SHADERS.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
           </div>
         </div>
 
-        <div className="field">
-          <label htmlFor="pack-summary">One-line description</label>
+        <div className="wb-field">
+          <label htmlFor="pack-summary">Summary</label>
           <input
             id="pack-summary"
-            className="cat-input"
+            className="mc-input"
             value={summary}
             onChange={(e) => setSummary(e.target.value)}
             placeholder="Light tech and shaders for our server."
@@ -520,69 +495,53 @@ function BuildPackForm({ params }: { params: URLSearchParams }) {
           />
         </div>
 
-        <div className="field">
+        <div className="wb-field">
           <label>Banner</label>
-          <div className="banner-picks">
+          <div className="banner-slots">
             {PACK_BANNERS.map((b, i) => (
               <button
                 key={b.src}
                 type="button"
-                className="banner-pick"
+                className="banner-slot"
                 data-active={i === bannerIdx || undefined}
                 onClick={() => setBannerIdx(i)}
-                aria-label={`Choose banner ${i + 1}`}
+                aria-label={`Banner ${i + 1}`}
               >
-                <img src={b.src} alt="" />
+                <img
+                  src={b.src}
+                  alt=""
+                  style={{
+                    objectPosition: b.focus ?? "50% 50%",
+                    ["--card-zoom" as string]: String(b.zoom ?? 1),
+                  }}
+                />
               </button>
             ))}
           </div>
         </div>
 
-        <div className="field">
-          <label htmlFor="pack-shader">Recommended shader (optional)</label>
-          <select
-            id="pack-shader"
-            className="cat-select"
-            value={recShader}
-            onChange={(e) => setRecShader(e.target.value)}
-          >
-            <option value="">None (vanilla look by default)</option>
-            {CATALOG_SHADERS.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name}
-              </option>
-            ))}
-          </select>
-          <span className="field-hint">Never forced. Players on weaker laptops can leave it off.</span>
-        </div>
-
-        <div className="field">
-          <label>Mods ({selected.length} selected)</label>
-          <div className="row-panel">
+        <div className="wb-field">
+          <label>Mods ({selected.length})</label>
+          <div className="mc-well">
             {CATALOG_MODS.map((mod) => {
               const checked = selected.includes(mod.id);
               return (
                 <button
                   key={mod.id}
                   type="button"
-                  className="mod-row"
-                  style={{ width: "100%" }}
+                  className="mc-row"
                   aria-pressed={checked}
                   onClick={() => toggle(mod.id)}
                 >
-                  <span className="check-box" data-checked={checked || undefined}>
-                    {checked && <IconCheck size={11} />}
+                  <span className="mc-check" data-checked={checked || undefined}>
+                    {checked && <PxCheck size={10} />}
                   </span>
-                  <div className="mod-row-thumb">
-                    {mod.cover ? (
-                      <img src={mod.cover.src} alt="" loading="lazy" />
-                    ) : (
-                      <span>{mod.name.slice(0, 2)}</span>
-                    )}
+                  <div className="mc-row-thumb">
+                    {mod.cover ? <img src={mod.cover.src} alt="" loading="lazy" /> : <PxBook size={20} />}
                   </div>
-                  <div className="mod-row-copy">
-                    <div className="mod-row-name">{mod.name}</div>
-                    <div className="mod-row-sub">{mod.summary}</div>
+                  <div className="mc-row-copy">
+                    <div className="mc-row-name">{mod.name}</div>
+                    <div className="mc-row-sub">{mod.summary}</div>
                   </div>
                 </button>
               );
@@ -591,72 +550,44 @@ function BuildPackForm({ params }: { params: URLSearchParams }) {
         </div>
       </div>
 
-      <div className="submit-preview-col">
-        <div className="rail-title" style={{ margin: 0 }}>
-          Preview
-        </div>
-        <div className="pack-card">
-          <div className="pack-card-banner">
-            <img
-              src={banner.src}
-              alt={banner.alt}
-              style={{
-                objectPosition: banner.focus ?? "50% 50%",
-                ["--card-zoom" as string]: String(banner.zoom ?? 1),
-              }}
-            />
-            <div className="pack-card-scrim" />
-            <div className="pack-card-overlay">
-              <h2 className="pack-card-name">{name.trim() || "Untitled pack"}</h2>
-              <p className="pack-card-desc">
-                {summary.trim() || "Short description for your friends or the catalog."}
-              </p>
-            </div>
-          </div>
-          <div className="pack-card-foot">
-            <span className="tnum">{selected.length} mods</span>
-            <span>MC {CATALOG_MC_VERSION}</span>
-          </div>
-        </div>
-
-        <div className="submit-actions">
-          <div style={{ display: "flex", gap: 8 }}>
-            <button
-              type="button"
-              className="btn btn-primary"
-              style={{ flex: 1 }}
-              disabled={selected.length === 0}
-              onClick={copyShareLink}
-            >
-              {copiedLink ? <IconCheck size={14} /> : <IconCopy size={14} />}
-              {copiedLink ? "Link copied" : "Copy share link"}
-            </button>
-            {selected.length > 0 && (
-              <Link href={sharePath} className="btn">
-                Open
-              </Link>
-            )}
-          </div>
-          <a href={prUrl} target="_blank" rel="noopener noreferrer" className="btn">
-            Publish via GitHub PR
-            <IconArrowRight size={14} />
+      <div className="wb-actions">
+        <div className="wb-actions-left">
+          <button
+            type="button"
+            className="mc-btn mc-btn-primary"
+            disabled={selected.length === 0}
+            onClick={copyShareLink}
+          >
+            {copiedLink ? "Link copied" : "Copy share link"}
+          </button>
+          {selected.length > 0 && (
+            <Link href={sharePath} className="mc-btn">
+              Open
+            </Link>
+          )}
+          <a href={prUrl} target="_blank" rel="noopener noreferrer" className="mc-btn">
+            Publish PR
           </a>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <span className="field-hint">Share links work right away. No PR needed.</span>
-            <button type="button" className="whisper" onClick={() => setShowJson((s) => !s)}>
-              {showJson ? "Hide file" : "View file"}
-            </button>
-          </div>
         </div>
-
-        {showJson && <pre className="submit-json">{json}</pre>}
+        <button type="button" className="mc-link-btn" onClick={() => setShowJson((s) => !s)}>
+          {showJson ? "Hide JSON" : "JSON"}
+        </button>
       </div>
-    </div>
+
+      {showJson && <pre className="mc-well wb-json">{json}</pre>}
+    </>
   );
 }
 
-const SLIDERS: readonly { key: Exclude<keyof LookParams, "tonemap">; label: string; min: number; max: number; step: number }[] = [
-  { key: "warmth", label: "Warmth", min: -0.8, max: 0.8, step: 0.02 },
+const SLIDERS: readonly {
+  key: Exclude<keyof LookParams, "tonemap">;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  signed?: boolean;
+}[] = [
+  { key: "warmth", label: "Warmth", min: -0.8, max: 0.8, step: 0.02, signed: true },
   { key: "exposure", label: "Exposure", min: 0.5, max: 2.0, step: 0.02 },
   { key: "bloom", label: "Bloom", min: 0.0, max: 1.5, step: 0.02 },
   { key: "contrast", label: "Contrast", min: 0.7, max: 1.5, step: 0.02 },
@@ -665,10 +596,49 @@ const SLIDERS: readonly { key: Exclude<keyof LookParams, "tonemap">; label: stri
   { key: "vignette", label: "Vignette", min: 0.0, max: 1.0, step: 0.02 },
 ];
 
+const TONEMAPS: readonly LookTonemap[] = ["aces", "agx", "neutral"];
+
+function McSlider({
+  label,
+  value,
+  min,
+  max,
+  step,
+  signed,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  signed?: boolean;
+  onChange: (v: number) => void;
+}) {
+  const pct = Math.max(0, Math.min(1, (value - min) / (max - min)));
+  const formatted = signed && value > 0 ? `+${value.toFixed(2)}` : value.toFixed(2);
+  return (
+    <div className="mc-slider">
+      <div className="mc-slider-thumb" style={{ left: `calc(${(pct * 100).toFixed(2)}% - ${(pct * 16).toFixed(2)}px)` }} />
+      <span className="mc-slider-label">
+        {label}: {formatted}
+      </span>
+      <input
+        type="range"
+        aria-label={label}
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+      />
+    </div>
+  );
+}
+
 function BuildShaderForm({ params }: { params: URLSearchParams }) {
   const fromShader = params.get("from") ? SHADER_BY_ID[params.get("from")!] : undefined;
   const [name, setName] = useState(fromShader ? `${fromShader.name} Remix` : params.get("name") ?? "");
-  const [owner, setOwner] = useState("");
   const [summary, setSummary] = useState(fromShader ? fromShader.summary : params.get("desc") ?? "");
   const [look, setLook] = useState<LookParams>(() =>
     fromShader
@@ -689,6 +659,11 @@ function BuildShaderForm({ params }: { params: URLSearchParams }) {
   const [showJson, setShowJson] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
 
+  const cycleTonemap = () => {
+    const next = TONEMAPS[(TONEMAPS.indexOf(look.tonemap) + 1) % TONEMAPS.length];
+    setLook((prev) => ({ ...prev, tonemap: next }));
+  };
+
   const id = slugifyId(name || "my-look");
   const filename = `shaders/${id}.json`;
   const sharePath = `/shaders/shared/?${lookParamsToQuery(name, summary, look)}`;
@@ -702,8 +677,8 @@ function BuildShaderForm({ params }: { params: URLSearchParams }) {
           name: name.trim() || "My Look",
           summary: summary.trim() || "Custom native Bloodstream Look.",
           kind: "look",
-          owners: [owner.trim() || "your-github-username"],
-          author: owner.trim() || "your-github-username",
+          owners: ["your-github-username"],
+          author: "your-github-username",
           official: false,
           license: "MIT",
           requires: "bloodstream",
@@ -722,7 +697,7 @@ function BuildShaderForm({ params }: { params: URLSearchParams }) {
         null,
         2
       ),
-    [id, owner, name, summary, look]
+    [id, name, summary, look]
   );
 
   const prUrl = buildGitHubNewFileUrl(filename, json, `Add shader look: ${name.trim() || id}`);
@@ -739,131 +714,83 @@ function BuildShaderForm({ params }: { params: URLSearchParams }) {
   };
 
   return (
-    <div className="submit-grid">
+    <>
       <div>
-        <div className="field-row">
-          <div className="field">
-            <label htmlFor="sh-name">Look name</label>
-            <input
-              id="sh-name"
-              className="cat-input"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Cold Morning"
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="sh-owner">GitHub username (for PR)</label>
-            <input
-              id="sh-owner"
-              className="cat-input"
-              value={owner}
-              onChange={(e) => setOwner(e.target.value)}
-              placeholder="yourname"
-            />
-          </div>
+        <div className="shader-card-stage">
+          <SplitCompare
+            left={{ src: VANILLA_SHADER_BEFORE, alt: "Vanilla Minecraft sunset" }}
+            right={<LookApproxPane src={VANILLA_SHADER_BEFORE} params={look} alt="Custom Look preview" />}
+            leftLabel="Vanilla"
+            rightLabel={name.trim() || "Preview"}
+            defaultSplit={45}
+            ariaLabel="Preview your custom Look"
+          />
         </div>
+        <div className="wb-hint" style={{ marginTop: 6, textAlign: "right" }}>
+          Approximate browser preview
+        </div>
+      </div>
 
-        <div className="field">
-          <label htmlFor="sh-summary">One-line description</label>
+      <div className="mc-slider-grid">
+        {SLIDERS.map((s) => (
+          <McSlider
+            key={s.key}
+            label={s.label}
+            value={look[s.key]}
+            min={s.min}
+            max={s.max}
+            step={s.step}
+            signed={s.signed}
+            onChange={(v) => setLook((prev) => ({ ...prev, [s.key]: v }))}
+          />
+        ))}
+        <button type="button" className="mc-btn" style={{ fontSize: 14 }} onClick={cycleTonemap}>
+          Tonemap: {look.tonemap.toUpperCase()}
+        </button>
+      </div>
+
+      <div className="wb-row-2">
+        <div className="wb-field">
+          <label htmlFor="sh-name">Name</label>
+          <input
+            id="sh-name"
+            className="mc-input"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Cold Morning"
+          />
+        </div>
+        <div className="wb-field">
+          <label htmlFor="sh-summary">Summary</label>
           <input
             id="sh-summary"
-            className="cat-input"
+            className="mc-input"
             value={summary}
             onChange={(e) => setSummary(e.target.value)}
-            placeholder="Crisp pale sky with subtle bloom and soft fog."
+            placeholder="Crisp pale sky, soft fog."
             maxLength={140}
           />
         </div>
-
-        <div className="slider-panel">
-          {SLIDERS.map((s) => (
-            <label key={s.key} className="slider-row">
-              <span>{s.label}</span>
-              <input
-                type="range"
-                min={s.min}
-                max={s.max}
-                step={s.step}
-                value={look[s.key]}
-                onChange={(e) => setLook((prev) => ({ ...prev, [s.key]: Number(e.target.value) }))}
-              />
-              <span className="tnum slider-val">{look[s.key].toFixed(2)}</span>
-            </label>
-          ))}
-          <div className="slider-row">
-            <span>Tonemap</span>
-            <select
-              className="cat-select"
-              style={{ gridColumn: "2 / 4", height: 32, padding: "4px 10px" }}
-              value={look.tonemap}
-              onChange={(e) => setLook((prev) => ({ ...prev, tonemap: e.target.value as LookTonemap }))}
-              aria-label="Tonemap"
-            >
-              <option value="aces">ACES</option>
-              <option value="agx">AgX</option>
-              <option value="neutral">Neutral</option>
-            </select>
-          </div>
-        </div>
-
-        <p className="field-hint" style={{ marginTop: 12 }}>
-          Full custom shader packs (custom passes and textures) open once the native Vulkan and Metal format lands.
-        </p>
       </div>
 
-      <div className="submit-preview-col">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
-          <span className="rail-title" style={{ margin: 0 }}>Preview</span>
-          <span className="field-hint">Approximate in browser</span>
-        </div>
-
-        <div className="shader-card">
-          <div className="shader-card-stage">
-            <SplitCompare
-              left={{ src: VANILLA_SHADER_BEFORE, alt: "Vanilla Minecraft sunset" }}
-              right={<LookApproxPane src={VANILLA_SHADER_BEFORE} params={look} alt="Custom Look preview" />}
-              leftLabel="Vanilla"
-              rightLabel={name.trim() || "Your look"}
-              defaultSplit={45}
-              ariaLabel="Preview your custom Look"
-            />
-          </div>
-          <div className="mod-card-body">
-            <div className="mod-card-top">
-              <h2 className="mod-card-name">{name.trim() || "Untitled look"}</h2>
-              <span className="mod-card-meta">Look</span>
-            </div>
-            <p className="mod-card-desc">
-              {summary.trim() || "Short description of your lighting and color feel."}
-            </p>
-          </div>
-        </div>
-
-        <div className="submit-actions">
-          <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" className="btn btn-primary" style={{ flex: 1 }} onClick={copyShareLink}>
-              {copiedLink ? <IconCheck size={14} /> : <IconCopy size={14} />}
-              {copiedLink ? "Link copied" : "Copy share link"}
-            </button>
-            <Link href={sharePath} className="btn">
-              Open
-            </Link>
-          </div>
-          <a href={prUrl} target="_blank" rel="noopener noreferrer" className="btn">
-            Publish via GitHub PR
-            <IconArrowRight size={14} />
+      <div className="wb-actions">
+        <div className="wb-actions-left">
+          <button type="button" className="mc-btn mc-btn-primary" onClick={copyShareLink}>
+            {copiedLink ? "Link copied" : "Copy share link"}
+          </button>
+          <Link href={sharePath} className="mc-btn">
+            Open
+          </Link>
+          <a href={prUrl} target="_blank" rel="noopener noreferrer" className="mc-btn">
+            Publish PR
           </a>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <span className="field-hint">Stored inline (under 1 KB). Zero link rot.</span>
-            <button type="button" className="whisper" onClick={() => setShowJson((s) => !s)}>
-              {showJson ? "Hide file" : "View file"}
-            </button>
-          </div>
         </div>
-
-        {showJson && <pre className="submit-json">{json}</pre>}
+        <button type="button" className="mc-link-btn" onClick={() => setShowJson((s) => !s)}>
+          {showJson ? "Hide JSON" : "JSON"}
+        </button>
       </div>
-    </div>
+
+      {showJson && <pre className="mc-well wb-json">{json}</pre>}
+    </>
   );
 }

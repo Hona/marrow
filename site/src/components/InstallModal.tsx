@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { MOD_BY_ID } from "../data/catalogData";
-import { IconArrowRight, IconCheck, IconCopy } from "./Icons";
+import { PxCheck, PxClose, PxCopy } from "./PixelIcons";
 
 export interface InstallTarget {
   kind: "mod" | "pack" | "shader";
@@ -11,11 +11,6 @@ export interface InstallTarget {
   deepLink: string;
 }
 
-/**
- * Launcher handoff dialog for `marrow://` URL hooks.
- * Never downloads or installs automatically: the user clicks Open in Marrow,
- * and the launcher asks for confirmation before fetching missing files.
- */
 export function InstallModal({
   target,
   onClose,
@@ -45,10 +40,15 @@ export function InstallModal({
   };
 
   const isPack = target.kind === "pack";
+  const subtitle = launched
+    ? "Your browser should ask to open Marrow. Confirm inside the launcher."
+    : target.kind === "shader"
+      ? "Adds to your shared Bloodstream library for every pack."
+      : "Opens the Marrow launcher. Mods already on your PC are skipped.";
 
   return (
     <div
-      className="modal-backdrop"
+      className="mc-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-labelledby="install-modal-title"
@@ -56,34 +56,33 @@ export function InstallModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal-panel">
-        <div className="modal-head">
+      <div className="mc-modal">
+        <div className="mc-modal-head">
           <div>
-            <h2 className="modal-title" id="install-modal-title">
+            <h2 className="mc-modal-title" id="install-modal-title">
               {isPack ? `Play ${target.name}` : `Install ${target.name}`}
             </h2>
-            <p className="modal-sub">
-              {launched
-                ? "Your browser should ask to open Marrow. Confirm inside the launcher to start."
-                : target.kind === "shader"
-                  ? "Adds to your shared Bloodstream library so it works in every pack. Nothing installs until you confirm."
-                  : "Opens the Marrow launcher. Nothing downloads until you confirm, and mods already on your PC are skipped."}
-            </p>
+            <p className="mc-modal-sub">{subtitle}</p>
           </div>
-          <button type="button" className="modal-close" onClick={onClose} aria-label="Close">
-            &times;
+          <button
+            type="button"
+            className="mc-btn mc-btn-sm mc-btn-icon"
+            onClick={onClose}
+            aria-label="Close"
+          >
+            <PxClose size={10} />
           </button>
         </div>
 
         {isPack && (
-          <div className="modal-list">
+          <div className="mc-well mc-modal-list">
             {target.modIds.map((id) => {
               const mod = MOD_BY_ID[id];
               if (!mod) return null;
               return (
-                <div className="modal-list-row" key={id}>
+                <div className="mc-modal-row" key={id}>
                   <span>{mod.name}</span>
-                  <span className="mod-row-end tnum">v{mod.version}</span>
+                  <span style={{ color: "var(--mc-ink-3)", fontSize: 12 }}>v{mod.version}</span>
                 </div>
               );
             })}
@@ -92,44 +91,30 @@ export function InstallModal({
 
         <a
           href={target.deepLink}
-          className="btn btn-primary"
+          className="mc-btn mc-btn-primary"
           onClick={() => setLaunched(true)}
         >
-          {launched ? "Try opening Marrow again" : "Open in Marrow"}
-          <IconArrowRight size={14} />
+          {launched ? "Open Marrow again" : "Open in Marrow"}
         </a>
 
-        <div>
-          <div className="modal-note" style={{ marginBottom: 6 }}>
-            No launcher yet? Run in your terminal
-          </div>
-          <div className="modal-cmd">
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {target.cliCommand}
-            </span>
-            <button
-              type="button"
-              className="whisper"
-              onClick={copyCmd}
-              aria-label="Copy command"
-              title="Copy command"
-            >
-              {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
-            </button>
-          </div>
+        <div className="mc-cmd-slot">
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {target.cliCommand}
+          </span>
+          <button
+            type="button"
+            className="mc-btn mc-btn-sm mc-btn-icon"
+            onClick={copyCmd}
+            aria-label="Copy command"
+            title={copied ? "Copied" : "Copy command"}
+          >
+            {copied ? <PxCheck size={11} /> : <PxCopy size={12} />}
+          </button>
         </div>
 
-        <div className="modal-foot">
-          <span className="modal-note" title={target.deepLink}>
-            Marrow never auto-installs or auto-updates.
-          </span>
-          <a
-            href="https://github.com/MarrowMC/marrow"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="modal-note"
-            style={{ textDecoration: "underline", textUnderlineOffset: 2 }}
-          >
+        <div className="mc-modal-foot">
+          <span>Nothing installs until you confirm.</span>
+          <a href="https://github.com/MarrowMC/marrow" target="_blank" rel="noopener noreferrer">
             Get Marrow
           </a>
         </div>
