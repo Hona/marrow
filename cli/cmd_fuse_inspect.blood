@@ -162,7 +162,7 @@ priv fn encode_mmet_v1(mc_code: u32, both_mods_hash: u64, mcnt_bytes: [u8]) -> V
     out.push_u32_le(wire.FOURCC_MMET)
     out.push_u32_le(wire.MMET_FORMAT_VERSION)
     out.push_u32_le(mc_code)
-    out.push_u32_le(3u32)
+    out.push_u32_le(4u32)
     out.push_u32_le(marrow.SDK_VERSION)
     out.push_u32_le(wire.NET_ABI_VERSION)
     out.push_u64_le(marrow.SDK_SCHEMA_HASH)
@@ -6503,7 +6503,7 @@ test "cli_inspect_shows_which_minecraft_version_a_pack_is_for" {
             assert cmd_inspect(["inspect", clot.clone(), "--json"]) == 0u8
             let jout: str = install_capture_take(out_cap)
             assert jout.contains("\"marrow_version\":\"${wire.MARROW_VERSION}\"")
-            assert jout.contains("\"bmod_abi\":3")
+            assert jout.contains("\"bmod_abi\":4")
             assert jout.contains("\"sdk_schema_hash\":\"0x")
             assert jout.contains("\"required_pack_hash\":\"0x")
             assert cmd_inspect(["inspect", clot.clone()]) == 0u8

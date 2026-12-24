@@ -420,7 +420,9 @@ pub fn select_layers_for_host(
             version_sdk_hash.clone()
         }
         if parse_sdk_schema_hash(eff) is .Some(got) {
-            if got == want_sdk_hash {
+            let compat: bool = got == want_sdk_hash
+                || (want_sdk_hash == marrow.SDK_SCHEMA_HASH && marrow.is_compatible_sdk_schema_hash(got))
+            if compat {
                 let chosen: RegLayer = clone_reg_layer(layers[i])
                 chosen.sdk_schema_hash = move eff
                 out.push(move chosen)

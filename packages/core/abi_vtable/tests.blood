@@ -64,7 +64,8 @@ test "service error codes match the trampolines compiled into mods" {
     assert SVC_ERR_TOO_SMALL == -4i32
     assert SVC_ERR_UNSUPPORTED == -5i32
     assert SVC_ERR_TRAP == -6i32
-    assert ABI_VTABLE_VERSION == 3u32
+    assert ABI_VTABLE_VERSION == 4u32
+    assert VTABLE_BYTES == VTABLE_HEADER_BYTES + SVC_COUNT.to_u64() * 8u64
 }
 
 test "BmodHeader puts every field at the offset compiled mods write it" {
@@ -76,7 +77,7 @@ test "BmodHeader puts every field at the offset compiled mods write it" {
     assert bmod_header_encode(hdr, mut buf)
 
     assert buf[0u64] == '1' && buf[1u64] == 'T' && buf[2u64] == 'V' && buf[3u64] == 'M'
-    assert wire.get_u32_le(buf, 4u64) == 3u32
+    assert wire.get_u32_le(buf, 4u64) == 4u32
     assert wire.get_u32_le(buf, 8u64) == 88u32
     assert wire.get_u32_le(buf, 12u64) == 0x7172_7374u32
     let words: [u64; 9] = [
@@ -102,7 +103,7 @@ test "MarrowServiceVtable puts every field at the offset compiled mods read it" 
     assert vtable_encode(vt, mut buf)
 
     assert wire.get_u32_le(buf, 0u64) == 0x4D56_5431u32
-    assert wire.get_u32_le(buf, 4u64) == 3u32
+    assert wire.get_u32_le(buf, 4u64) == 4u32
     assert wire.get_u32_le(buf, 8u64) == 168u32
     assert wire.get_u32_le(buf, 12u64) == 7u32
     assert wire.get_u64_le(buf, 16u64) == 0x1FFFu64
@@ -110,8 +111,10 @@ test "MarrowServiceVtable puts every field at the offset compiled mods read it" 
     assert wire.get_u64_le(buf, 32u64) == vt.host_caps_mask
     assert wire.get_u32_le(buf, 40u64) == wire.MC_26_1_2
     assert wire.get_u32_le(buf, 44u64) == 0x7172_7374u32
-    for slot in 0u64..15u64 {
-        std.r#test.assert_msg(wire.get_u64_le(buf, 48u64 + slot * 8u64) == 0x1001u64 + slot, "trampoline slot ${slot} moved")
+    assert wire.get_u64_le(buf, 48u64) == 0x100Eu64
+    assert wire.get_u64_le(buf, 56u64) == 0x100Fu64
+    for slot in 0u64..13u64 {
+        std.r#test.assert_msg(wire.get_u64_le(buf, 64u64 + slot * 8u64) == 0x1001u64 + slot, "trampoline slot ${slot} moved")
     }
     assert wire.get_u64_le(buf, 168u64) == 0x5A5A_5A5A_5A5A_5A5Au64
 
@@ -274,6 +277,12 @@ test "a service table is refused when it is malformed or over-granted" {
     assert check_service_vtable(vt) == .ReservedNonZero
     vt.struct_size = 88u32
     assert check_service_vtable(vt) == .BadSize
+    let grown: MarrowServiceVtable = sample_vtable()
+    grown.reserved = 0u32
+    grown.struct_size = 176u32
+    assert check_service_vtable(grown) == .Ok
+    grown.struct_size = 172u32
+    assert check_service_vtable(grown) == .BadSize
     vt.abi_version = 2u32
     assert check_service_vtable(vt) == .BadVersion
     vt.magic = wire.FRAME_MAGIC
@@ -284,7 +293,7 @@ test "a granted service without a trampoline is refused, an ungranted one is not
     for svc in 0u64..13u64 {
         let buf: [u8; 168] = [0u8; 168]
         assert vtable_encode(sample_vtable(), mut buf)
-        wire.put_u64_le(mut buf, 48u64 + svc * 8u64, 0u64)
+        wire.put_u64_le(mut buf, 64u64 + svc * 8u64, 0u64)
         std.r#test.assert_msg(vtable_validate_bytes(buf) == .NullServiceSlot, "service ${svc} granted without a trampoline")
         wire.put_u64_le(mut buf, 16u64, SVC_ALL_MASK & (~(1u64 << svc)))
         std.r#test.assert_msg(vtable_validate_bytes(buf) == .Ok, "service ${svc} is not granted")

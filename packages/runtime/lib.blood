@@ -1215,8 +1215,10 @@ priv fn rt_load_clot_bmod_slot_with_dyn(
         abi_vtable.SVC_ALL_MASK,
         core.mc_version,
     )
-    if loaded_slot < 0i32 && loaded_slot != LOADER_ERR_NOT_FOUND {
-        log_load_failure(core.loader, pre_label)
+    if loaded_slot >= 0i32 {
+        clear_failed_mod_id(mut core.loader, pre_label)
+    } else if loaded_slot != LOADER_ERR_NOT_FOUND {
+        log_load_failure(mut core.loader, pre_label)
     }
     // A pack whose module was rejected or failed to start still owns its quarantined slot, so the
     // mod can be found and reloaded there.
@@ -3221,6 +3223,7 @@ priv fn rt_has_open_marrow_panel(core: RuntimeCore) -> bool needs { RtC } {
 }
 
 priv fn rt_sync_agent_state_telemetry(mut core: RuntimeCore) needs { sys.SysC, RtC } {
+    sync_agent_mod_health(mut core)
     core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
     let was_synced: bool = core.agent.has_ring_counters
     let dropped: u64 = total_dropped_commands(core)
@@ -6766,6 +6769,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     let elapsed: u64 = elapsed_us(t0, std.sys.Clock.now())
     core.boot_us = if elapsed == 0u64 { 1u64 } else { elapsed }
     agent.set_boot_metrics(mut core.agent, core.boot_us, core.clot_mmap_us, core.clot_len, core.mod_count)
+    sync_agent_mod_health(mut core)
 
     let bh: u64 = bridge_handle()
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
@@ -6777,6 +6781,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     sync_clot_mod_tables(mut core, mut b)
     flush_pending_logs_from_bridge(mut core, mut b)
     agent.set_boot_metrics(mut core.agent, core.boot_us, core.clot_mmap_us, core.clot_len, core.mod_count)
+    sync_agent_mod_health(mut core)
     let wp_threads: u32 = match b.config.lookup(CFG_VESSEL_WORKER_THREADS) {
         .Some(raw_wt) => worker_pool_parse_threads(raw_wt) ?? DEFAULT_WORKER_THREADS,
         .None => DEFAULT_WORKER_THREADS,
@@ -6902,6 +6907,9 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core.active_hooks_mask = 0u64
     core.active_caps_mask = 0u64
     core.mod_count = BUILTIN_MOD_COUNT
+    core.loader.failed_mod_ids.clear()
+    core.agent.active_mods = 0u32
+    core.agent.failed_mods = 0u32
     core.bot_driving = false
     core.bot_hotbar_key = 0u32
     rt_reset_agent_mouse_mirror()

@@ -6816,6 +6816,25 @@ pub fn build_mod_info(mods: [ModMeta], slot: u32) -> marrow.ModInfo {
     }
 }
 
+/// Updates `core.agent.active_mods` and `core.agent.failed_mods` from live loader state.
+pub fn sync_agent_mod_health(mut core: RuntimeCore) {
+    let active: u32 = 0u32
+    let si: u64 = 0u64
+    let n: u64 = core.loader.slots.len()
+    while si < n {
+        if core.loader.slots[si].active
+            && core.loader.slots[si].enabled
+            && !core.loader.slots[si].quarantined
+            && !core.agent.traps.quarantined[si]
+        {
+            active += 1u32
+        }
+        si += 1u64
+    }
+    core.agent.active_mods = active
+    core.agent.failed_mods = core.loader.failed_mod_ids.len().to_u32()
+}
+
 /// Ensures `bridge.mods` contains an entry for every slot up to `count` and syncs `agent.mod_ids`.
 pub fn sync_mod_tables(mut core: RuntimeCore, mut bridge: HostBridge) {
     while bridge.mods.len() < core.mod_count.to_u64() {
@@ -6832,6 +6851,7 @@ pub fn sync_mod_tables(mut core: RuntimeCore, mut bridge: HostBridge) {
         })
     }
     core.agent.mod_count = core.mod_count
+    sync_agent_mod_health(mut core)
     core.agent.mod_ids.clear()
     let i: u64 = 0u64
     while i < bridge.mods.len() {

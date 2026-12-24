@@ -33,7 +33,7 @@ namespace abi_vtable
 pub const ABI_VTABLE_MAGIC: u32 = 0x4D56_5431u32
 
 /// Current binary vtable ABI version (`1`, matching `wire.ABI_VERSION`).
-pub const ABI_VTABLE_VERSION: u32 = 3u32
+pub const ABI_VTABLE_VERSION: u32 = 4u32
 
 /// Exported C symbol name resolved by `msys_dyn_load_slot` in every `.bmod` library.
 pub const BMOD_ENTRY_SYMBOL: str = "bmod_entry"
@@ -325,50 +325,54 @@ pub const VTABLE_OFF_MC_CODE: u64 = 40u64
 /// Byte offset of `MarrowServiceVtable.reserved` (`u32`, `0x2C`, must be `0`).
 pub const VTABLE_OFF_RESERVED: u64 = 44u64
 
-/// Byte offset of `MarrowServiceVtable.fn_core_call` (`u64`, `0x30`).
-pub const VTABLE_OFF_FN_CORE_CALL: u64 = 48u64
+/// Byte offset of `MarrowServiceVtable.fn_log_call` (`u64`, `0x30`). Fixed header slot in ABI v4+
+/// so appending new service slots at the tail never shifts existing offsets.
+pub const VTABLE_OFF_FN_LOG_CALL: u64 = 48u64
 
-/// Byte offset of `MarrowServiceVtable.fn_input_call` (`u64`, `0x38`).
-pub const VTABLE_OFF_FN_INPUT_CALL: u64 = 56u64
+/// Byte offset of `MarrowServiceVtable.fn_alloc_scratch` (`u64`, `0x38`). Fixed header slot in ABI v4+.
+pub const VTABLE_OFF_FN_ALLOC_SCRATCH: u64 = 56u64
 
-/// Byte offset of `MarrowServiceVtable.fn_assets_call` (`u64`, `0x40`).
-pub const VTABLE_OFF_FN_ASSETS_CALL: u64 = 64u64
+/// Fixed header byte size preceding the append-only service trampoline array (`64 + 8 * svc_id`).
+pub const VTABLE_HEADER_BYTES: u64 = 64u64
 
-/// Byte offset of `MarrowServiceVtable.fn_net_call` (`u64`, `0x48`).
-pub const VTABLE_OFF_FN_NET_CALL: u64 = 72u64
+/// Byte offset of `MarrowServiceVtable.fn_core_call` (`u64`, `0x40`).
+pub const VTABLE_OFF_FN_CORE_CALL: u64 = 64u64
 
-/// Byte offset of `MarrowServiceVtable.fn_admin_call` (`u64`, `0x50`).
-pub const VTABLE_OFF_FN_ADMIN_CALL: u64 = 80u64
+/// Byte offset of `MarrowServiceVtable.fn_input_call` (`u64`, `0x48`).
+pub const VTABLE_OFF_FN_INPUT_CALL: u64 = 72u64
 
-/// Byte offset of `MarrowServiceVtable.fn_ui_call` (`u64`, `0x58`).
-pub const VTABLE_OFF_FN_UI_CALL: u64 = 88u64
+/// Byte offset of `MarrowServiceVtable.fn_assets_call` (`u64`, `0x50`).
+pub const VTABLE_OFF_FN_ASSETS_CALL: u64 = 80u64
 
-/// Byte offset of `MarrowServiceVtable.fn_gpu_call` (`u64`, `0x60`).
-pub const VTABLE_OFF_FN_GPU_CALL: u64 = 96u64
+/// Byte offset of `MarrowServiceVtable.fn_net_call` (`u64`, `0x58`).
+pub const VTABLE_OFF_FN_NET_CALL: u64 = 88u64
 
-/// Byte offset of `MarrowServiceVtable.fn_world_read_call` (`u64`, `0x68`).
-pub const VTABLE_OFF_FN_WORLD_READ_CALL: u64 = 104u64
+/// Byte offset of `MarrowServiceVtable.fn_admin_call` (`u64`, `0x60`).
+pub const VTABLE_OFF_FN_ADMIN_CALL: u64 = 96u64
 
-/// Byte offset of `MarrowServiceVtable.fn_world_write_call` (`u64`, `0x70`).
-pub const VTABLE_OFF_FN_WORLD_WRITE_CALL: u64 = 112u64
+/// Byte offset of `MarrowServiceVtable.fn_ui_call` (`u64`, `0x68`).
+pub const VTABLE_OFF_FN_UI_CALL: u64 = 104u64
 
-/// Byte offset of `MarrowServiceVtable.fn_save_call` (`u64`, `0x78`).
-pub const VTABLE_OFF_FN_SAVE_CALL: u64 = 120u64
+/// Byte offset of `MarrowServiceVtable.fn_gpu_call` (`u64`, `0x70`).
+pub const VTABLE_OFF_FN_GPU_CALL: u64 = 112u64
 
-/// Byte offset of `MarrowServiceVtable.fn_data_call` (`u64`, `0x80`).
-pub const VTABLE_OFF_FN_DATA_CALL: u64 = 128u64
+/// Byte offset of `MarrowServiceVtable.fn_world_read_call` (`u64`, `0x78`).
+pub const VTABLE_OFF_FN_WORLD_READ_CALL: u64 = 120u64
 
-/// Byte offset of `MarrowServiceVtable.fn_input_write_call` (`u64`, `0x88`).
-pub const VTABLE_OFF_FN_INPUT_WRITE_CALL: u64 = 136u64
+/// Byte offset of `MarrowServiceVtable.fn_world_write_call` (`u64`, `0x80`).
+pub const VTABLE_OFF_FN_WORLD_WRITE_CALL: u64 = 128u64
 
-/// Byte offset of `MarrowServiceVtable.fn_menu_write_call` (`u64`, `0x90`).
-pub const VTABLE_OFF_FN_MENU_WRITE_CALL: u64 = 144u64
+/// Byte offset of `MarrowServiceVtable.fn_save_call` (`u64`, `0x88`).
+pub const VTABLE_OFF_FN_SAVE_CALL: u64 = 136u64
 
-/// Byte offset of `MarrowServiceVtable.fn_log_call` (`u64`, `0x98`).
-pub const VTABLE_OFF_FN_LOG_CALL: u64 = 152u64
+/// Byte offset of `MarrowServiceVtable.fn_data_call` (`u64`, `0x90`).
+pub const VTABLE_OFF_FN_DATA_CALL: u64 = 144u64
 
-/// Byte offset of `MarrowServiceVtable.fn_alloc_scratch` (`u64`, `0xA0`).
-pub const VTABLE_OFF_FN_ALLOC_SCRATCH: u64 = 160u64
+/// Byte offset of `MarrowServiceVtable.fn_input_write_call` (`u64`, `0x98`).
+pub const VTABLE_OFF_FN_INPUT_WRITE_CALL: u64 = 152u64
+
+/// Byte offset of `MarrowServiceVtable.fn_menu_write_call` (`u64`, `0xA0`).
+pub const VTABLE_OFF_FN_MENU_WRITE_CALL: u64 = 160u64
 
 /// Host-provided `@repr(C)` service dispatch table handed to a dynamic `.bmod` (`168` bytes).
 ///
@@ -396,9 +400,14 @@ pub struct MarrowServiceVtable {
     pub host_caps_mask: u64
     /// Packed Minecraft version code (for example `wire.MC_1_7_10`, `MC_1_21_1`, `MC_26_1_2`).
     pub mc_code: u32
-    /// Explicit alignment padding; must be `0` in ABI v1.
+    /// Explicit alignment padding; must be `0`.
     pub reserved: u32
+    /// Direct host logging trampoline pointer for fast diagnostics (`0` if unavailable).
+    pub fn_log_call: u64
+    /// Direct host scratch-buffer allocator trampoline pointer (`0` if unavailable).
+    pub fn_alloc_scratch: u64
     /// Trampoline pointer for `SVC_CORE` calls (`0` if unavailable or denied).
+    /// Append-only service slots start here at offset `64 + 8 * svc_id`.
     pub fn_core_call: u64
     /// Trampoline pointer for `SVC_INPUT` calls (`0` if unavailable or denied).
     pub fn_input_call: u64
@@ -424,10 +433,6 @@ pub struct MarrowServiceVtable {
     pub fn_input_write_call: u64
     /// Trampoline pointer for `SVC_MENU_WRITE` calls (`0` if unavailable or denied).
     pub fn_menu_write_call: u64
-    /// Direct host logging trampoline pointer for fast diagnostics (`0` if unavailable).
-    pub fn_log_call: u64
-    /// Direct host scratch-buffer allocator trampoline pointer (`0` if unavailable).
-    pub fn_alloc_scratch: u64
 }
 
 // ---------------------------------------------------------------------------
@@ -781,7 +786,8 @@ pub fn check_service_vtable(vt: MarrowServiceVtable) -> VtableErr {
     if vt.abi_version != ABI_VTABLE_VERSION {
         return .BadVersion
     }
-    if vt.struct_size.to_u64() != VTABLE_BYTES {
+    // Allow a larger host vtable (8-byte aligned) when newer hosts append service slots at the tail.
+    if vt.struct_size.to_u64() < VTABLE_BYTES || (vt.struct_size.to_u64() & 7u64) != 0u64 {
         return .BadSize
     }
     if vt.reserved != 0u32 {

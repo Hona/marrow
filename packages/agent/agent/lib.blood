@@ -318,6 +318,10 @@ pub struct AgentServer {
     pub clot_mmap_us: u64
     /// Count of loaded mods reported by `runtime`.
     pub mod_count: u32
+    /// Count of dynamic mod slots currently active, enabled, and not quarantined.
+    pub active_mods: u32
+    /// Count of distinct mods or packs that failed to load or start (check `GET /logs`).
+    pub failed_mods: u32
     /// Circular ring buffer of structured log entries (bounded to `MAX_LOGS`).
     pub logs: Vec<LogEntry>
     /// Sequence number assigned to the next log entry appended (`1`-based).
@@ -1356,6 +1360,8 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         boot_us: 0u64,
         clot_mmap_us: 0u64,
         mod_count: 0u32,
+        active_mods: 0u32,
+        failed_mods: 0u32,
         logs: Vec.with_capacity<LogEntry>(MAX_LOGS),
         next_log_seq: 1u64,
         traps: TrapTracker.new(),
@@ -1694,6 +1700,8 @@ priv fn is_reserved_state_key(key: str) -> bool {
         || key == "boot_us"
         || key == "clot_mmap_us"
         || key == "mod_count"
+        || key == "active_mods"
+        || key == "failed_mods"
         || key == "trap_count"
         || key == "quarantined_count"
         || key == "clock_mode"
@@ -2889,6 +2897,10 @@ priv fn encode_state_json(
     push_dec_u64(mut out, srv.clot_mmap_us)
     out.push_str(",\"mod_count\":")
     push_dec_u64(mut out, srv.mod_count.to_u64())
+    out.push_str(",\"active_mods\":")
+    push_dec_u64(mut out, srv.active_mods.to_u64())
+    out.push_str(",\"failed_mods\":")
+    push_dec_u64(mut out, srv.failed_mods.to_u64())
     out.push_str(",\"trap_count\":")
     push_dec_u64(mut out, srv.traps.total_traps.to_u64())
     out.push_str(",\"quarantined_count\":")
@@ -3326,6 +3338,10 @@ priv fn state_field_equals(srv: AgentServer, frame: wire.HostFrame, field: str, 
         push_dec_i64(mut buf, wire.get_i32_le(frame.bytes, wire.HF_DIMENSION_ID).to_i64())
     } else if field == "mod_count" {
         push_dec_u64(mut buf, srv.mod_count.to_u64())
+    } else if field == "active_mods" {
+        push_dec_u64(mut buf, srv.active_mods.to_u64())
+    } else if field == "failed_mods" {
+        push_dec_u64(mut buf, srv.failed_mods.to_u64())
     } else if field == "quarantined_count" {
         push_dec_u64(mut buf, srv.traps.quarantined_count.to_u64())
     } else if field == "trap_count" {

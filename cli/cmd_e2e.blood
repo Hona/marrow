@@ -7087,7 +7087,13 @@ priv fn e2e_exec_one_step_with_http(
                             if !e2e_is_valid_json_object(body) {
                                 detail = "response is not a valid JSON object"
                             } else {
-                                let ej_res: Result<(), str> = e2e_check_step_expect_json(step, body)
+                                let fm_val: u64 = eb_json_field_u64(body, "failed_mods") ?? 0u64
+                                let allows_failed: bool = step.spec_json.contains("\"failed_mods\"")
+                                let ej_res: Result<(), str> = if fm_val > 0u64 && !allows_failed {
+                                    .Err("/state reported failed_mods=${fm_val} (check GET /logs)")
+                                } else {
+                                    e2e_check_step_expect_json(step, body)
+                                }
                                 let nbytes: u64 = body.len()
                                 st.last_state_json = move body
                                 st.state_dirty = false

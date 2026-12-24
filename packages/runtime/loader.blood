@@ -144,6 +144,8 @@ pub struct BmodLoader {
     pub parent_slot: [u16; 256]
     /// `true` on the base slot of a fused pack whose header advertises `abi_vtable.BMOD_FN_DISPATCH_PER_SLOT`.
     pub per_slot_dispatch: [bool; 256]
+    /// Deduplicated labels of mods or packs whose most recent load attempt failed.
+    pub failed_mod_ids: Vec<str>
 }
 
 /// Returns a zero-initialized, inactive `BmodSlot`.
@@ -188,6 +190,7 @@ pub fn BmodLoader.new() -> BmodLoader {
         sibling_count: [0u16; 256],
         parent_slot: [0u16; 256],
         per_slot_dispatch: [false; 256],
+        failed_mod_ids: Vec.new<str>(),
     }
 }
 
@@ -1302,6 +1305,57 @@ priv fn stage_module(
     checked
 }
 
+// Verifies whether a module compiled against an older additive SDK schema is a valid
+// per-service prefix of the host's canonical schema (SDK1 protocol on BMOD_OP_ABI_VER a0=2,3).
+priv fn check_bmod_sdk_prefix_compat(
+    dyn_slot: u32,
+    hash_rc: i64,
+    want_hash: i64,
+) -> Result<(), str> needs { LoaderDyn } {
+    let mismatch: str = "bmod SDK schema hash mismatch: got ${hash_rc}, expected ${want_hash}"
+    if hash_rc <= 0i64 {
+        return .Err(move mismatch)
+    }
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let tag_rc: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_ABI_VER, 2u64, 0u64, mut trap_buf)
+    if trap_buf[0u64] != 0u8 {
+        return .Err(cbuf_to_str(trap_buf))
+    }
+    if tag_rc <= 0i64 {
+        return .Err(move mismatch)
+    }
+    let tag_u: u64 = tag_rc.to_u64()
+    if (tag_u & 0xFFFF_FFFF_0000_0000u64) != wire.BMOD_SCHEMA_PREFIX_TAG {
+        return .Err(move mismatch)
+    }
+    let mod_svcs: u64 = tag_u & 0xFFFFu64
+    let schema: wire.SdkSchema = wire.canonical_sdk_schema()
+    let host_svcs: u64 = schema.services.len()
+    if mod_svcs == 0u64 || mod_svcs > host_svcs {
+        return .Err("bmod SDK schema requires ${mod_svcs} services, host provides ${host_svcs}")
+    }
+    let counts: Vec<u32> = Vec.with_capacity<u32>(mod_svcs)
+    let s: u64 = 0u64
+    while s < mod_svcs {
+        trap_buf[0u64] = 0u8
+        let c_rc: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_ABI_VER, 3u64, s, mut trap_buf)
+        if trap_buf[0u64] != 0u8 {
+            return .Err(cbuf_to_str(trap_buf))
+        }
+        let host_c: u32 = schema.services[s].op_count
+        if c_rc < 0i64 || c_rc > host_c.to_i64() {
+            return .Err("bmod SDK schema requires ${schema.services[s].name} op count ${c_rc}, host provides ${host_c}")
+        }
+        counts.push(c_rc.to_u32())
+        s += 1u64
+    }
+    if wire.sdk_schema_is_compat_prefix_63(schema, counts.view_of(), hash_rc.to_u64()) {
+        .Ok(())
+    } else {
+        .Err(move mismatch)
+    }
+}
+
 priv fn check_staged_module(
     ldr: BmodLoader,
     slot: u32,
@@ -1323,13 +1377,13 @@ priv fn check_staged_module(
     trap_buf[0u64] = 0u8
     let want_hash: i64 = (marrow.SDK_SCHEMA_HASH & 0x7FFF_FFFF_FFFF_FFFFu64).to_i64()
     let hash_rc: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_ABI_VER, 1u64, 0u64, mut trap_buf)
-    if trap_buf[0u64] != 0u8 || hash_rc != want_hash {
-        let msg: str = if trap_buf[0u64] != 0u8 {
-            cbuf_to_str(trap_buf)
-        } else {
-            "bmod SDK schema hash mismatch: got ${hash_rc}, expected ${want_hash}"
+    if trap_buf[0u64] != 0u8 {
+        return .Err(BmodLoadError { code: LOADER_ERR_ABI, msg: cbuf_to_str(trap_buf) })
+    }
+    if hash_rc != want_hash {
+        if check_bmod_sdk_prefix_compat(dyn_slot, hash_rc, want_hash) is .Err(msg) {
+            return .Err(BmodLoadError { code: LOADER_ERR_ABI, msg: move msg })
         }
-        return .Err(BmodLoadError { code: LOADER_ERR_ABI, msg: move msg })
     }
 
     let hdr_buf_addr: u64 = RtC.mrt_alloc_zero(abi_vtable.BMOD_HEADER_BYTES)
@@ -2250,7 +2304,30 @@ pub fn list_bmod_files_sorted(mods_dir: str) -> Vec<str> needs { std.sys.Fs } {
 
 // Queues the reason of a failed first load on the bridge. At boot no log exists yet: it is created
 // with the agent, after the mods have loaded.
-priv fn log_load_failure(ldr: BmodLoader, mod_name: str) needs { RtC } {
+priv fn record_failed_mod_id(mut ldr: BmodLoader, mod_name: str) {
+    let i: u64 = 0u64
+    while i < ldr.failed_mod_ids.len() {
+        if ldr.failed_mod_ids[i] == mod_name {
+            return
+        }
+        i += 1u64
+    }
+    ldr.failed_mod_ids.push(mod_name.clone())
+}
+
+priv fn clear_failed_mod_id(mut ldr: BmodLoader, mod_name: str) {
+    let i: u64 = 0u64
+    while i < ldr.failed_mod_ids.len() {
+        if ldr.failed_mod_ids[i] == mod_name {
+            let _ = try { ldr.failed_mod_ids.swap_remove(i)? } catch { std.NotFound { .. } => "" }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn log_load_failure(mut ldr: BmodLoader, mod_name: str) needs { RtC } {
+    record_failed_mod_id(mut ldr, mod_name)
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
         return
@@ -2291,9 +2368,10 @@ pub fn scan_and_load_mods_dir(
             let full: str = path_join(mods_dir, names[i])
             let rc: i32 = load_bmod_file(mut ldr, full, frame_addr, allowed_caps, host_caps_mask, mc_code)
             if rc >= 0i32 {
+                clear_failed_mod_id(mut ldr, names[i])
                 loaded += 1u32
             } else {
-                log_load_failure(ldr, names[i])
+                log_load_failure(mut ldr, names[i])
             }
         }
         i += 1u64

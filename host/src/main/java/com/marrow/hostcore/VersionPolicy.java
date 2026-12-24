@@ -22,7 +22,7 @@ public final class VersionPolicy {
     /** Canonical Marrow SemVer string (mirrors {@code wire.MARROW_VERSION}). */
     public static final String MARROW_VERSION = "0.3.3";
     /** Expected {@code .bmod} vtable ABI version (mirrors {@code abi_vtable.ABI_VTABLE_VERSION}). */
-    public static final int BMOD_ABI_VERSION = 3;
+    public static final int BMOD_ABI_VERSION = 4;
     /** Multiplayer handshake protocol version (mirrors {@code wire.NET_ABI_VERSION}). */
     public static final int NET_ABI_VERSION = 1;
 

@@ -371,7 +371,7 @@ jobs:
             "jdk": 25,
             "blood": "0.0.22",
             "host_abi": 1,
-            "bmod_abi": 3,
+            "bmod_abi": 4,
             "net_abi": 1,
             "sdk_version": 3,
             "sdk_schema_hash": "${SDK_SCHEMA_HASH}"

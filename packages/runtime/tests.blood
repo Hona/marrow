@@ -7569,7 +7569,10 @@ test "a pack or loose mod that does not start at boot says why in the log" {
                 if e.mod_id == "alpha" { pack_said = e.msg.clone() }
                 if e.msg.contains(loose) { loose_said = e.msg.clone() }
             }
+            let am: u32 = core.agent.active_mods
+            let fm: u32 = core.agent.failed_mods
             std.hot.box_put<RuntimeCore>(ch, move core)
+            assert am == 0u32 && fm == 2u32
             assert pack_said.contains("did not start: bmod header rejected")
             assert loose_said.contains("did not start: load_bmod_file: msys_dyn_load_slot failed (-3)")
         }

@@ -1683,6 +1683,8 @@ priv fn md_run_builtin_smoke(
                     },
                 }
                 let tc: u64 = eb_json_field_u64(body, "trap_count") ?? (eb_json_field_u64(body, "traps") ?? 0u64)
+                let am: u64 = eb_json_field_u64(body, "active_mods") ?? 0u64
+                let fm: u64 = eb_json_field_u64(body, "failed_mods") ?? 0u64
                 let boot_us: u64 = eb_json_field_u64(body, "boot_us") ?? 0u64
                 traps = .Some(tc)
                 boot_ms = if boot_us > 0u64 {
@@ -1691,8 +1693,8 @@ priv fn md_run_builtin_smoke(
                     .Some(e2e_elapsed_ms(t_launch, std.sys.Clock.now()).to_f64())
                 }
                 fps = md_read_num_any(body, ["fps", "fps_ewma"])
-                let ok: bool = ver_ok && tc == 0u64 && boot_us > 0u64
-                let r: McDriverRow = md_row(plan.version, "state", if ok { "pass" } else { "fail" }, e2e_elapsed_ms(ts0, std.sys.Clock.now()), "port=${ctrl.port} boot_us=${boot_us} traps=${tc}")
+                let ok: bool = ver_ok && tc == 0u64 && fm == 0u64 && boot_us > 0u64
+                let r: McDriverRow = md_row(plan.version, "state", if ok { "pass" } else { "fail" }, e2e_elapsed_ms(ts0, std.sys.Clock.now()), "port=${ctrl.port} boot_us=${boot_us} active_mods=${am} failed_mods=${fm} traps=${tc}")
                 r.boot_ms = boot_ms
                 r.fps = fps
                 r.traps = traps

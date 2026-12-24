@@ -321,15 +321,40 @@ priv fn sdk_fnv_str(mut h: u64, s: str) {
     }
 }
 
-/// Computes a deterministic 64-bit FNV-1a fingerprint over every service and opcode in `schema`.
+/// Wire-format epoch for existing SDK opcodes. Bump ONLY when changing the request/response
+/// encoding of an already-published opcode; additive opcodes and services keep this unchanged.
+pub const SDK_WIRE_EPOCH: u32 = 1u32
+
+/// Upper-32-bit magic tag (`"SDK1"`) returned by `bmod_entry(BMOD_OP_ABI_VER, 2, 0)` OR'd with
+/// the module's compiled `SDK_SERVICE_COUNT` in the low 16 bits (always non-negative as `i64`).
+pub const BMOD_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
+
+/// Computes the deterministic 64-bit FNV-1a fingerprint of `schema` truncated to the first
+/// `svc_op_counts.len()` services and the first `svc_op_counts[s]` opcodes of each service `s`.
 ///
-/// Any added, removed, renamed, reordered, or side-changed service/opcode changes this hash
-/// automatically so callers never rely solely on remembering to bump a version integer.
-pub fn sdk_schema_hash(schema: SdkSchema) -> u64 {
+/// Returns `.None` when `svc_op_counts` is empty, requests more services than `schema` provides,
+/// or requests more opcodes for any service than `schema` provides.
+pub fn sdk_schema_hash_prefix(schema: SdkSchema, svc_op_counts: [u32]) -> Option<u64> {
+    let n_svc: u64 = svc_op_counts.len()
+    if n_svc == 0u64 || n_svc > schema.services.len() {
+        return .None
+    }
+    let total_ops: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < n_svc {
+        if svc_op_counts[ci] > schema.services[ci].op_count {
+            return .None
+        }
+        total_ops += svc_op_counts[ci].to_u64()
+        ci += 1u64
+    }
     let h: u64 = 0xCBF2_9CE4_8422_2325u64
-    sdk_fnv_u64(mut h, schema.services.len())
+    if SDK_WIRE_EPOCH != 1u32 {
+        sdk_fnv_u64(mut h, SDK_WIRE_EPOCH.to_u64())
+    }
+    sdk_fnv_u64(mut h, n_svc)
     let si: u64 = 0u64
-    while si < schema.services.len() {
+    while si < n_svc {
         sdk_fnv_u64(mut h, schema.services[si].id.to_u64())
         sdk_fnv_str(mut h, schema.services[si].name)
         let side_tag: u8 = match schema.services[si].side {
@@ -339,18 +364,65 @@ pub fn sdk_schema_hash(schema: SdkSchema) -> u64 {
         }
         sdk_fnv_byte(mut h, side_tag)
         sdk_fnv_u64(mut h, schema.services[si].cap_bit)
-        sdk_fnv_u64(mut h, schema.services[si].op_count.to_u64())
+        sdk_fnv_u64(mut h, svc_op_counts[si].to_u64())
         si += 1u64
     }
-    sdk_fnv_u64(mut h, schema.ops.len())
+    sdk_fnv_u64(mut h, total_ops)
     let oi: u64 = 0u64
     while oi < schema.ops.len() {
-        sdk_fnv_u64(mut h, schema.ops[oi].svc_id.to_u64())
-        sdk_fnv_u64(mut h, schema.ops[oi].local_idx.to_u64())
-        sdk_fnv_str(mut h, schema.ops[oi].name)
+        let sid: u64 = schema.ops[oi].svc_id.to_u64()
+        if sid < n_svc && schema.ops[oi].local_idx <= svc_op_counts[sid] {
+            sdk_fnv_u64(mut h, sid)
+            sdk_fnv_u64(mut h, schema.ops[oi].local_idx.to_u64())
+            sdk_fnv_str(mut h, schema.ops[oi].name)
+        }
         oi += 1u64
     }
-    h
+    .Some(h)
+}
+
+/// Returns `true` when `mod_hash_63` matches the 63-bit fingerprint of `schema` truncated to
+/// `svc_op_counts`. Accepts strictly additive host growth (new services or appended opcodes)
+/// and fails closed if any existing service/opcode changed or if the module is newer than `schema`.
+pub fn sdk_schema_is_compat_prefix_63(schema: SdkSchema, svc_op_counts: [u32], mod_hash_63: u64) -> bool {
+    match sdk_schema_hash_prefix(schema, svc_op_counts) {
+        .Some(h) => (h & 0x7FFF_FFFF_FFFF_FFFFu64) == (mod_hash_63 & 0x7FFF_FFFF_FFFF_FFFFu64),
+        .None => false,
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a fingerprint over every service and opcode in `schema`.
+///
+/// Any added, removed, renamed, reordered, or side-changed service/opcode changes this hash
+/// automatically; older modules stay compatible via `sdk_schema_hash_prefix`.
+pub fn sdk_schema_hash(schema: SdkSchema) -> u64 {
+    let counts: Vec<u32> = Vec.with_capacity<u32>(schema.services.len())
+    let si: u64 = 0u64
+    while si < schema.services.len() {
+        counts.push(schema.services[si].op_count)
+        si += 1u64
+    }
+    sdk_schema_hash_prefix(schema, counts.view_of()) ?? 0u64
+}
+
+/// Returns every ABI-v4-compatible historical `SDK_SCHEMA_HASH` snapshot computed directly from
+/// `schema`'s current prefix (plus the full current hash). Because hashes are recomputed from
+/// `schema`, mutating any previously published opcode invalidates its snapshot automatically.
+/// Append each released `0.3.x` per-service `op_count` tuple here when publishing registry `clot-*` layers.
+pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let cur: u64 = sdk_schema_hash(schema)
+    if cur != 0u64 {
+        out.push(cur)
+    }
+    // Baseline ABI v4 snapshot (13 services, 169 opcodes).
+    let v034_counts: [u32; 13] = [17u32, 12u32, 3u32, 4u32, 4u32, 43u32, 24u32, 18u32, 27u32, 5u32, 5u32, 3u32, 4u32]
+    if sdk_schema_hash_prefix(schema, v034_counts) is .Some(h) {
+        if h != cur {
+            out.push(h)
+        }
+    }
+    out
 }
 
 /// Emits `packages/sdk/opcodes_gen.blood` from a validated `SdkSchema`.
@@ -373,11 +445,23 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
         out.push_str("u32\n")
         i += 1u64
     }
-    out.push_str("\n/// Total number of canonical SDK v3 opcodes across all services.\npub const SDK_OP_COUNT: u32 = ")
+    out.push_str("\n/// Total number of canonical SDK services.\npub const SDK_SERVICE_COUNT: u32 = ")
+    out.push_u64(schema.services.len())
+    out.push_str("u32\n\n/// Upper-32-bit magic tag (`\"SDK1\"`) returned by `bmod_entry(0, 2, 0)` for additive prefix checks.\npub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64\n\n/// Total number of canonical SDK v3 opcodes across all services.\npub const SDK_OP_COUNT: u32 = ")
     out.push_u64(schema.ops.len())
     out.push_str("u32\n\n/// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.\npub const SDK_SCHEMA_HASH: u64 = 0x")
     out.push_hex(sdk_schema_hash(schema), 16u64, std.enc.Case.Upper)
     out.push_str("u64\n\n")
+    let compat: Vec<u64> = sdk_compat_schema_hashes(schema)
+    out.push_str("/// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.\npub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {\n    match hash {\n")
+    let hi: u64 = 0u64
+    while hi < compat.len() {
+        out.push_str("        0x")
+        out.push_hex(compat[hi], 16u64, std.enc.Case.Upper)
+        out.push_str("u64 => true,\n")
+        hi += 1u64
+    }
+    out.push_str("        _ => false,\n    }\n}\n\n")
     out.push_str("/// Returns the service group ID encoded in the upper bits of `op` (`op >> 8`).\n")
     out.push_str("pub fn op_service_id(op: u32) -> u32 {\n    op >> 8u32\n}\n\n")
     out.push_str("/// Returns the local method index encoded in the low byte of `op` (`op & 0xFF`).\n")
@@ -427,4 +511,36 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const SDK_OP_COUNT: u32 = 169u32")
     assert emitted.contains("pub const OP_GPU_POST_PASS: u32 = 0x0618u32")
     assert emitted.contains("pub const SDK_SCHEMA_HASH: u64 = 0x")
+    assert emitted.contains("pub const SDK_SERVICE_COUNT: u32 = 13u32")
+    assert emitted.contains("pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool")
+}
+
+test "sdk_schema_hash_prefix accepts additive prefixes and rejects newer or mutated schemas" {
+    let schema: SdkSchema = canonical_sdk_schema()
+    let full: Vec<u32> = Vec.with_capacity<u32>(schema.services.len())
+    let si: u64 = 0u64
+    while si < schema.services.len() {
+        full.push(schema.services[si].op_count)
+        si += 1u64
+    }
+    assert sdk_schema_hash_prefix(schema, full.view_of()) == .Some(sdk_schema_hash(schema))
+    // Historical 153-op (v0.3.3), 160-op (#130), and 167-op (#139) prefixes match their exact prior hashes.
+    let p153: [u32; 11] = [17u32, 8u32, 3u32, 4u32, 4u32, 38u32, 24u32, 18u32, 27u32, 5u32, 5u32]
+    let p160: [u32; 12] = [17u32, 12u32, 3u32, 4u32, 4u32, 38u32, 24u32, 18u32, 27u32, 5u32, 5u32, 3u32]
+    let p167: [u32; 13] = [17u32, 12u32, 3u32, 4u32, 4u32, 42u32, 24u32, 18u32, 27u32, 5u32, 5u32, 3u32, 3u32]
+    assert sdk_schema_hash_prefix(schema, p153) == .Some(0x8609_CD48_96C8_48AFu64)
+    assert sdk_schema_hash_prefix(schema, p160) == .Some(0xCB01_C6DB_2DD7_8A1Cu64)
+    assert sdk_schema_hash_prefix(schema, p167) == .Some(0x13E4_72F0_4371_61D7u64)
+    assert sdk_schema_is_compat_prefix_63(schema, p153, 0x8609_CD48_96C8_48AFu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
+    let newer_op: Vec<u32> = full.clone()
+    newer_op[5u64] = newer_op[5u64] + 1u32
+    let newer_svc: Vec<u32> = full.clone()
+    newer_svc.push(1u32)
+    let empty: [u32; 0] = []
+    assert sdk_schema_hash_prefix(schema, newer_op.view_of()) is .None
+    assert sdk_schema_hash_prefix(schema, newer_svc.view_of()) is .None
+    assert sdk_schema_hash_prefix(schema, empty) is .None
+    let mutated: SdkSchema = canonical_sdk_schema()
+    mutated.ops[0u64].name = "OP_CORE_TICK_RENAMED"
+    assert !sdk_schema_is_compat_prefix_63(mutated, p153, 0x8609_CD48_96C8_48AFu64)
 }
